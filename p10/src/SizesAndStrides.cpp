@@ -32,7 +32,8 @@ SizesAndStrides::SizesAndStrides(const SizesAndStrides& other)
       inline_sizes_{},
       inline_strides_{},
       heap_sizes_(other.is_heap() ? std::unique_ptr<int64_t[]>(new int64_t[other.size_]) : nullptr),
-      heap_strides_(other.is_heap() ? std::unique_ptr<int64_t[]>(new int64_t[other.size_]) : nullptr) {
+      heap_strides_(other.is_heap() ? std::unique_ptr<int64_t[]>(new int64_t[other.size_]) : nullptr),
+      numel_cache_(other.numel_cache_) {
     if (size_ == 0) return;
     if (is_heap()) {
         std::copy(other.sizes_data(), other.sizes_data() + size_, heap_sizes_.get());
@@ -48,7 +49,8 @@ SizesAndStrides::SizesAndStrides(SizesAndStrides&& other) noexcept
       inline_sizes_{},
       inline_strides_{},
       heap_sizes_(std::move(other.heap_sizes_)),
-      heap_strides_(std::move(other.heap_strides_)) {
+      heap_strides_(std::move(other.heap_strides_)),
+      numel_cache_(other.numel_cache_) {
     if (!is_heap() && size_ > 0) {
         std::copy(other.inline_sizes_, other.inline_sizes_ + size_, inline_sizes_);
         std::copy(other.inline_strides_, other.inline_strides_ + size_, inline_strides_);
@@ -84,6 +86,7 @@ void SizesAndStrides::set_extent(size_t new_size) {
         heap_strides_.reset();
     }
     size_ = new_size;
+    numel_cache_ = -1;
 }
 
 void SizesAndStrides::resize(const std::vector<int64_t>& new_sizes) {
@@ -115,6 +118,7 @@ void SizesAndStrides::set_size(size_t dim, int64_t new_size) {
     }
 
     sizes_data()[dim] = new_size;
+    numel_cache_ = -1;
     // Note: We don't automatically recompute strides here to preserve custom strides
 }
 
@@ -127,16 +131,15 @@ void SizesAndStrides::set_stride(size_t dim, int64_t new_stride) {
 }
 
 int64_t SizesAndStrides::numel() const {
-    if (size_ == 0) {
-        // 0-dimensional tensor has 1 element (scalar)
-        return 1;
-    }
+    if (TP_LIKELY(numel_cache_ >= 0)) return numel_cache_;
 
     int64_t result = 1;
     for (size_t i = 0; i < size_; ++i) {
         result *= sizes_data()[i];
     }
-
+    // A rank-0 tensor is a scalar: the empty product is one, which the loop
+    // above already produces.
+    numel_cache_ = result;
     return result;
 }
 

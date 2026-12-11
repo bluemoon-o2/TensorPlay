@@ -40,6 +40,7 @@ public:
         }
         swap(a.heap_sizes_, b.heap_sizes_);
         swap(a.heap_strides_, b.heap_strides_);
+        swap(a.numel_cache_, b.numel_cache_);
     }
 
     // Non-owning views over the size and stride storage.
@@ -129,6 +130,9 @@ private:
     int64_t inline_strides_[kInlineSize] = {};
     std::unique_ptr<int64_t[]> heap_sizes_;   // null while rank <= kInlineSize
     std::unique_ptr<int64_t[]> heap_strides_;
+    // Product of the sizes, computed on first use and reused until a size
+    // changes. -1 means "not computed yet" (a real numel is never negative).
+    mutable int64_t numel_cache_ = -1;
 };
 
 } // namespace tensorplay

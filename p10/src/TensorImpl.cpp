@@ -135,7 +135,32 @@ TensorImpl::TensorImpl(const TensorImpl& other)
       transform_batch_dim_(other.transform_batch_dim_),
       transform_level_(other.transform_level_),
       quantizer_(other.quantizer_) {}
-TensorImpl::TensorImpl(TensorImpl&& other) noexcept = default;
+TensorImpl::TensorImpl(TensorImpl&& other) noexcept
+    : storage_offset_(other.storage_offset_),
+      sizes_and_strides_(std::move(other.sizes_and_strides_)),
+      dtype_(other.dtype_),
+      device_(std::move(other.device_)),
+      version_counter_(std::move(other.version_counter_)),
+      inference_tensor_(other.inference_tensor_),
+      is_contiguous_(other.is_contiguous_),
+      memory_format_(other.memory_format_),
+      autograd_meta_(std::move(other.autograd_meta_)),
+      is_view_(other.is_view_),
+      is_wrapped_number_(other.is_wrapped_number_),
+      storage_(std::move(other.storage_)),
+      shared_state_(std::move(other.shared_state_)),
+      sparse_state_(std::move(other.sparse_state_)),
+      nested_state_(std::move(other.nested_state_)),
+      transform_value_(std::move(other.transform_value_)),
+      transform_batch_dim_(other.transform_batch_dim_),
+      transform_level_(other.transform_level_),
+      quantizer_(std::move(other.quantizer_)),
+      key_set_cache_(other.key_set_cache_),
+      key_set_cache_valid_(other.key_set_cache_valid_) {
+    // The wrapper slot belongs to the source object; a moved impl starts with
+    // no Python identity of its own.
+    other.pyobj_ = nullptr;
+}
 TensorImpl& TensorImpl::operator=(const TensorImpl& other) = default;
 TensorImpl& TensorImpl::operator=(TensorImpl&& other) noexcept = default;
 
@@ -168,6 +193,7 @@ void TensorImpl::copy_metadata_from(const TensorImpl& other) {
     transform_batch_dim_ = other.transform_batch_dim_;
     transform_level_ = other.transform_level_;
     quantizer_ = other.quantizer_;
+    invalidate_key_set();
 }
 
 } // namespace tensorplay

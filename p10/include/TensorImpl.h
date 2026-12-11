@@ -119,6 +119,20 @@ private:
     // Plain integer tensors over the same storage keep this null.
     std::shared_ptr<Quantizer> quantizer_;
 
+    // Dispatch-key set is derived from device/layout/batching mode.  It is
+    // stable for the life of those properties, so compute it once on the first
+    // lookup and reuse it until a setter below invalidates it.
+    mutable DispatchKeySet key_set_cache_{};
+    mutable bool key_set_cache_valid_ = false;
+
+    // Opaque slot owned by the binding layer: it holds the Python wrapper
+    // object for this impl so repeated returns hand back the same object
+    // without an external lookup table.  The binding layer clears it when the
+    // wrapper dies and accesses it under the interpreter lock.
+    void* pyobj_ = nullptr;
+
+    void invalidate_key_set() const { key_set_cache_valid_ = false; }
+
 protected:
     // Frees the byte buffer and lightweight metadata when only weak
     // references remain, so device memory is not pinned by an observer.
@@ -180,6 +194,7 @@ public:
     // dense backend, so sparse registrations are selected ahead of the
     // dense kernels a plain device lookup would find.
     DispatchKeySet key_set() const {
+        if (TP_LIKELY(key_set_cache_valid_)) return key_set_cache_;
         const DispatchKey backend = sparse_state_
             ? (device_.is_cuda() ? DispatchKey::SparseCUDA
                : device_.is_cpu() ? DispatchKey::SparseCPU
@@ -189,13 +204,19 @@ public:
         ks.add(backend);
         if (is_batched()) {
             ks.add(toVmapKey(backend));
-            return ks;
-        }
-        if (!inference_tensor_) {
+        } else if (!inference_tensor_) {
             ks.add(toAutogradKey(backend));
         }
-        return ks;
+        key_set_cache_ = ks;
+        key_set_cache_valid_ = true;
+        return key_set_cache_;
     }
+
+    // Binding-layer wrapper slot. A plain opaque pointer keeps the core
+    // independent of any interpreter headers; lifetime is managed on the
+    // binding side.
+    void* pyobj() const { return pyobj_; }
+    void set_pyobj(void* obj) { pyobj_ = obj; }
 
     bool is_inference() const { return inference_tensor_; }
 
@@ -237,11 +258,13 @@ public:
         transform_value_ = std::move(value);
         transform_batch_dim_ = batch_dim;
         transform_level_ = level;
+        invalidate_key_set();
     }
     void clear_transform_value() {
         transform_value_.reset();
         transform_batch_dim_ = -1;
         transform_level_ = -1;
+        invalidate_key_set();
     }
     
     size_t itemsize() const { return elementSize(dtype_); }
@@ -276,14 +299,34 @@ public:
     // Stride-set equality against `format`'s canonical layout; singleton
     // dimensions are not special-cased here.
     bool is_contiguous_in(MemoryFormat format) const {
-        const auto sz = sizes_and_strides_.sizes().vec();
-        const auto st = sizes_and_strides_.strides().vec();
         switch (format) {
-            case MemoryFormat::Preserve:
-                return is_contiguous_;
             case MemoryFormat::ChannelsLast:
-            case MemoryFormat::ChannelsLast3d:
-                return st == get_channels_last_strides(sz);
+            case MemoryFormat::ChannelsLast3d: {
+                const IntArrayRef sz = sizes_and_strides_.sizes();
+                const IntArrayRef st = sizes_and_strides_.strides();
+                const int64_t ndim = static_cast<int64_t>(sz.size());
+                // Build each canonical stride as it is needed and compare in
+                // place; no size or stride vector is materialized.
+                if (ndim < 3) {
+                    int64_t expected = 1;
+                    for (int64_t i = ndim - 1; i >= 0; --i) {
+                        if (st[static_cast<size_t>(i)] != expected) return false;
+                        expected *= sz[static_cast<size_t>(i)];
+                    }
+                    return true;
+                }
+                if (st[1] != 1) return false;
+                int64_t expected = sz[1];
+                if (st[static_cast<size_t>(ndim - 1)] != expected) return false;
+                for (int64_t i = ndim - 2; i >= 2; --i) {
+                    expected *= sz[static_cast<size_t>(i + 1)];
+                    if (st[static_cast<size_t>(i)] != expected) return false;
+                }
+                // Outermost stride is the volume of the trailing block.
+                expected *= sz[2];
+                return st[0] == expected;
+            }
+            case MemoryFormat::Preserve:
             default:
                 return is_contiguous_;
         }
@@ -352,6 +395,7 @@ public:
         is_contiguous_ = false;
         storage_offset_ = 0;
         clear_storage();
+        invalidate_key_set();
     }
 
     // CSR layout constructor (2D only): `crow` has rows+1 entries, `col` and
@@ -392,6 +436,7 @@ public:
         is_contiguous_ = false;
         storage_offset_ = 0;
         clear_storage();
+        invalidate_key_set();
     }
 
     // the counter with their base via share_version_counter().
@@ -432,6 +477,7 @@ public:
         version_counter_ = other.inference_tensor_
             ? VariableVersion(false)
             : other.version_counter_;
+        invalidate_key_set();
     }
     
     // Copy metadata (storage, sizes, strides, dtype, device) from another TensorImpl

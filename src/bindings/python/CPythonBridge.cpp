@@ -1951,38 +1951,11 @@ std::optional<DType> tpx_py_opt_dtype(PyObject* obj) {
 
 namespace {
 
-// Identity cache for returned wrappers, keyed by TensorImpl pointer:
-// re-wrapping the same impl yields the *same* Python object instead of a fresh
-// copy each call.  Invalidation needs no p10 changes -- each cached object
-// carries an attribute capsule whose destructor runs when the wrapper dies and
-// erases the entry.  The map stores borrowed pointers only (the owning
-// reference is the object's own); all access happens under the GIL.
-//
-// A wrapper can outlive the impl it was cached under: assigning a different
-// tensor into a live wrapper (out= kernels that rebind their destination do
-// exactly this) releases the old impl while the capsule, and therefore the
-// cache entry, stays keyed on its address.  The allocator is free to hand
-// that address to the next impl, so every hit is re-checked against the
-// wrapper's current value before it is handed back.
-std::unordered_map<const void*, PyObject*> g_wrap_cache;
-
-// Erase only the entry this capsule installed.  A wrapper that outlives the
-// impl it was cached under leaves its capsule alive while the address may
-// already serve a newer impl; erasing by address alone would then drop the
-// newer impl's entry, and every later wrap of that live impl would build a
-// second wrapper.  The context slot carries the wrapper that owns the entry.
-void wrap_cache_capsule_destructor(PyObject* caps) {
-    auto* impl = PyCapsule_GetPointer(caps, nullptr);
-    auto* owner = static_cast<PyObject*>(PyCapsule_GetContext(caps));
-    auto it = g_wrap_cache.find(impl);
-    if (it != g_wrap_cache.end() && it->second == owner) {
-        g_wrap_cache.erase(it);
-    }
-}
-
 // True when `wrapper` is a plain tensor wrapper whose current value still
 // points at `impl`.  A wrapper that has since been rebound reports false and
-// its stale cache entry is dropped.
+// the stale slot is dropped.  A rebind releases the old impl while the wrapper
+// lives on, so the slot's address can already serve a newer impl by the time
+// it is read.
 bool wrapper_still_holds(PyObject* wrapper, const void* impl) {
     if (wrapper == nullptr || g_tensor_type == nullptr ||
         !PyObject_TypeCheck(wrapper, g_tensor_type)) {
@@ -1996,44 +1969,30 @@ bool wrapper_still_holds(PyObject* wrapper, const void* impl) {
     return held->unsafeGetTensorImpl().get() == impl;
 }
 
-constexpr char kWrapCacheAttr[] = "__tp_impl_capsule__";
-
-// The attribute is installed on every fresh wrapper, so the name is interned
-// once instead of being built from the literal each time.
-PyObject* wrap_cache_attr_name() {
-    static PyObject* name = PyUnicode_InternFromString(kWrapCacheAttr);
-    return name;
+// The binding layer owns a single wrapper pointer per impl (stored in the
+// impl itself), so a hit needs one load and a reference-count bump.  There is
+// no side table, capsule, or per-wrapper attribute to allocate.
+PyObject* cached_wrapper(const Tensor& t) {
+    auto* impl = t.unsafeGetTensorImpl().get();
+    if (impl == nullptr) return nullptr;
+    auto* cached = static_cast<PyObject*>(impl->pyobj());
+    if (cached == nullptr) return nullptr;
+    if (wrapper_still_holds(cached, impl)) {
+        Py_INCREF(cached);
+        return cached;
+    }
+    impl->set_pyobj(nullptr);
+    return nullptr;
 }
 
 }  // namespace
 
 PyObject* tpx_py_wrap(const Tensor& t) {
-    const void* impl = t.unsafeGetTensorImpl().get();
-    auto it = g_wrap_cache.find(impl);
-    if (it != g_wrap_cache.end()) {
-        if (wrapper_still_holds(it->second, impl)) {
-            Py_INCREF(it->second);
-            return it->second;
-        }
-        g_wrap_cache.erase(it);
-    }
+    if (PyObject* cached = cached_wrapper(t)) return cached;
     PyObject* wrapped = py::cast(t).release().ptr();
     if (wrapped == nullptr) return nullptr;
-
-    // Undefined tensors carry a null impl; the invalidation capsule is just
-    // a caching optimization, so skip it instead of tripping the
-    // "PyCapsule_New called with null pointer" interpreter error.
-    PyObject* caps = impl != nullptr
-        ? PyCapsule_New(const_cast<void*>(impl), nullptr,
-                        &wrap_cache_capsule_destructor)
-        : nullptr;
-    if (caps != nullptr) {
-        PyCapsule_SetContext(caps, wrapped);
-        PyObject* attr = wrap_cache_attr_name();
-        if (attr != nullptr && PyObject_SetAttr(wrapped, attr, caps) == 0) {
-            g_wrap_cache.emplace(impl, wrapped);  // borrowed; owned by obj
-        }
-        Py_DECREF(caps);  // object holds its own reference via the attribute
+    if (auto* impl = t.unsafeGetTensorImpl().get()) {
+        impl->set_pyobj(wrapped);
     }
     return wrapped;
 }
@@ -2041,22 +2000,12 @@ PyObject* tpx_py_wrap(const Tensor& t) {
 namespace {
 
 // Results handed back inside a list or tuple are, in the common case, freshly
-// built aliases (unbind, split, topk, ...): the identity table has no entry
-// for them yet, so registering one would only add a capsule, an instance dict
-// and a table node to each element.  A live wrapper for the same impl still
-// wins the lookup, so identity is preserved wherever a wrapper already exists.
+// built aliases (unbind, split, topk, ...): registering a wrapper for each one
+// would only add identity state nobody can observe yet.  A live wrapper for
+// the same impl still wins the lookup, so identity is preserved wherever a
+// wrapper already exists.
 PyObject* wrap_unregistered(const Tensor& t) {
-    const void* impl = t.unsafeGetTensorImpl().get();
-    if (impl != nullptr) {
-        auto it = g_wrap_cache.find(impl);
-        if (it != g_wrap_cache.end()) {
-            if (wrapper_still_holds(it->second, impl)) {
-                Py_INCREF(it->second);
-                return it->second;
-            }
-            g_wrap_cache.erase(it);
-        }
-    }
+    if (PyObject* cached = cached_wrapper(t)) return cached;
     return py::cast(t).release().ptr();
 }
 
