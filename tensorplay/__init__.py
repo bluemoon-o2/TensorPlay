@@ -38,8 +38,7 @@ from typing import (
 )
 from typing_extensions import TypeIs as _TypeIs
 
-# Generated at build time by tools/generate_tensorplay_version.py (CMake
-# generated version module.
+# The version module is produced during the build from the project metadata.
 from tensorplay.version import __version__ as __version__
 
 # The OpenMP runtime parks its worker team only after a fixed spin-out, which
@@ -214,47 +213,65 @@ elif sys.platform.startswith('linux'):
         if required:
             raise ImportError(f'{lib_name} not found in TensorPlay CUDA dependency paths')
 
-    def _preload_cuda_deps(err=None):
+    def _preload_cuda_deps(err=None, required=False):
+        cuda_libs = (
+            # The Lt library goes first: loading the main BLAS library before
+            # it can pick up a mismatched copy through a transitive search path.
+            ('cublas', 'libcublasLt.so.*[0-9]'),
+            ('cublas', 'libcublas.so.*[0-9]'),
+            ('cudnn', 'libcudnn.so.*[0-9]'),
+            ('cuda_nvrtc', 'libnvrtc.so.*[0-9]'),
+            ('cuda_nvrtc', 'libnvrtc-builtins.so.*[0-9]'),
+            ('cuda_runtime', 'libcudart.so.*[0-9]'),
+            ('cuda_cupti', 'libcupti.so.*[0-9]'),
+            ('cufft', 'libcufft.so.*[0-9]'),
+            ('curand', 'libcurand.so.*[0-9]'),
+            ('nvjitlink', 'libnvJitLink.so.*[0-9]'),
+            ('cusparse', 'libcusparse.so.*[0-9]'),
+            ('cusparselt', 'libcusparseLt.so.*[0-9]'),
+            ('cusolver', 'libcusolver.so.*[0-9]'),
+            ('nccl', 'libnccl.so.*[0-9]'),
+            ('nvshmem', 'libnvshmem_host.so.*[0-9]'),
+            ('cufile', 'libcufile.so.*[0-9]'),
+            ('nvjpeg', 'libnvjpeg.so.*[0-9]'),
+        )
+        mentioned = ()
         if err is not None:
             message = str(err)
-            # The package later rebinds any() to the tensor reduction.
+            # The package rebinds any() to the tensor reduction later on.
             cuda_error = builtins.any(
-                token in message
-                for token in ('libcud', 'libcublas', 'libcurand', 'libnvrtc', 'libnvjpeg')
+                lib_name.split('.', 1)[0] in message
+                for _, lib_name in cuda_libs
             )
             if not cuda_error:
                 raise err
+            # Only the libraries named by the failure need strict handling;
+            # unrelated component wheels stay best-effort so a partial
+            # installation cannot mask the genuine missing-soname error.
+            mentioned = tuple(
+                lib_name.split('.', 1)[0]
+                for _, lib_name in cuda_libs
+                if lib_name.split('.', 1)[0] in message
+            )
 
-        # a mixed CUDA installation through cublas' transitive RUNPATH.
-        for lib_folder, lib_name, required in (
-            ('cublas', 'libcublasLt.so.*[0-9]', True),
-            ('cublas', 'libcublas.so.*[0-9]', True),
-            ('cudnn', 'libcudnn.so.*[0-9]', True),
-            ('cuda_nvrtc', 'libnvrtc.so.*[0-9]', False),
-            ('cuda_runtime', 'libcudart.so.*[0-9]', True),
-            ('curand', 'libcurand.so.*[0-9]', True),
-            # The image IO bindings link nvjpeg; a toolkit without it
-            # surfaces the honest missing-soname error on the retry.
-            ('nvjpeg', 'libnvjpeg.so.*[0-9]', False),
-        ):
-            _preload_cuda_lib(lib_folder, lib_name, required=required)
-
-# -------------------------------------------------------------------------
-# Worker wait
-# -------------------------------------------------------------------------
-# How long an idle worker thread keeps polling for the next parallel region
-# before it goes to sleep is read by the threading runtime once, when it is
-# loaded.  Left unsaid, some builds of the runtime sleep at once: every region
-# then starts by waking its workers, and a training step made of a thousand
-# short regions spends a fifth of its time doing that.  A few milliseconds of
-# polling is the runtime's long-standing default, so it is asked for by name
-# unless the environment already says how workers should wait.
-if "GOMP_SPINCOUNT" not in os.environ and "OMP_WAIT_POLICY" not in os.environ:
-    os.environ["GOMP_SPINCOUNT"] = "300000"
+        for lib_folder, lib_name in cuda_libs:
+            strict = required or lib_name.split('.', 1)[0] in mentioned
+            _preload_cuda_lib(lib_folder, lib_name, required=strict)
+        # A toolkit without the legacy tools extension still works.
+        _preload_cuda_lib('nvtx', 'libnvToolsExt.so.*[0-9]', required=False)
 
 # -------------------------------------------------------------------------
 # Core Imports
 # -------------------------------------------------------------------------
+# Front-load component wheels so their SONAMEs are already resident when the
+# extension's DT_NEEDED entries are resolved.  A build with no toolkit version
+# in its metadata is a CPU-only build and skips this entirely.
+if sys.platform.startswith('linux') and _tp_cuda_wheel_dir is not None:
+    try:
+        _preload_cuda_deps(required=False)
+    except Exception:
+        pass
+
 try:
     from . import _C as _C
 except (ImportError, OSError) as _load_error:
@@ -604,8 +621,8 @@ for __attr_name in dir(_C):
                          # Overwrite a name already installed by the native binding.
                          if __attr_name in globals():
                              globals()[__attr_name] = wrapper
-            if __attr_name not in globals():
-                globals()[__attr_name] = __obj
+        if __attr_name not in globals():
+            globals()[__attr_name] = __obj
 
     elif __attr_name == "TensorBase":
         if hasattr(sys.modules[__name__], __attr_name):
@@ -873,7 +890,7 @@ def as_tensor(data, dtype=None, device=None):
 
 _GLOBAL_DEVICE_CONTEXT = threading.local()
 
-# thread-local mode stack semantics); _GLOBAL_DEVICE_CONTEXT is kept for API
+# Kept for callers that inspect the thread-local device context.
 
 
 def get_default_device() -> "tensorplay.device":
@@ -1228,9 +1245,6 @@ from tensorplay.functional import (
     _safe_softmax as _safe_softmax,
 )
 
-# Keep package-level dtype aliases and composite signatures after importing
-# the generated function surface.
-chalf = DType.complex32
 from tensorplay._shape_funcs import (
     block_diag as block_diag,
     broadcast_tensors as broadcast_tensors,
@@ -1302,8 +1316,6 @@ del _foreach_name
 # reduction faces only, so the binary face and the named-tuple contract are
 # restored here at the package boundary.
 # -------------------------------------------------------------------------
-import collections as _collections
-
 from ._return_types import (  # noqa: E402
     aminmax_return_type as _aminmax_return_type,
     cummax_return_type as _cummax_return_type,
@@ -1844,6 +1856,10 @@ def _polish_public_surface():
                 continue
             vars(module)[name] = _CleanFunction(obj, name)
 
+
+# Dynamic extension scans and repeated extends can add a name more than once;
+# keep the surface unique and ordered so star-imports stay deterministic.
+__all__ = sorted(set(__all__))
 
 # `_import_device_backends` should be kept at the end to ensure
 # all the other functions in this module that may be accessed by
