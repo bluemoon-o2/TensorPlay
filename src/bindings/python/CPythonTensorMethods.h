@@ -330,6 +330,68 @@ inline PyObject* forward_to(PyObject* self_obj, PyObject* const* args,
     return forward(g_forwarded[kToMethod], self_obj, args, nargs, kwnames);
 }
 
+// Arithmetic between two tensor wrappers is the hottest eager operation. The
+// general overload set has to try several operand spellings for each side;
+// with two plain tensor wrappers the answer is one kernel call.  Each name
+// keeps its original callable so scalars, foreign operands and reflected
+// fallback behave exactly as before.
+inline constexpr int kArithmeticMethods = 8;
+inline PyObject* g_arithmetic[kArithmeticMethods] = {};
+
+enum class ArithOp { Add, Sub, Mul, Div };
+
+inline PyObject* arithmetic_call(PyObject* self_obj, PyObject* const* args,
+                                 Py_ssize_t nargs, PyObject* kwnames,
+                                 int index, ArithOp op, bool reflected) {
+    if (nargs == 1 && (kwnames == nullptr || PyTuple_GET_SIZE(kwnames) == 0)) {
+        PyObject* other = args[0];
+        if (Py_TYPE(self_obj) == Py_TYPE(other) &&
+            !tensorplay::impl::python_dispatch_active()) {
+            try {
+                const Tensor& lhs = tpx_py_tensor_cref(self_obj);
+                const Tensor& rhs = tpx_py_tensor_cref(other);
+                const Tensor& a = reflected ? rhs : lhs;
+                const Tensor& b = reflected ? lhs : rhs;
+                if (a.defined() && b.defined()) {
+                    Tensor result;
+                    {
+                        py::gil_scoped_release release;
+                        switch (op) {
+                            case ArithOp::Add: result = a.add(b); break;
+                            case ArithOp::Sub: result = a.sub(b); break;
+                            case ArithOp::Mul: result = a.mul(b); break;
+                            case ArithOp::Div: result = a.div(b); break;
+                        }
+                    }
+                    return tpx_py_wrap(result);
+                }
+            } catch (const std::exception& e) {
+                tpx_py_set_error(e);
+                return nullptr;
+            }
+        }
+    }
+    return forward(g_arithmetic[index], self_obj, args, nargs, kwnames);
+}
+
+#define TPX_ARITH_TRAMPOLINE(name, index, op, reflected)                    \
+    inline PyObject* arith_##name(PyObject* self_obj, PyObject* const* args, \
+                                  Py_ssize_t nargs, PyObject* kwnames) {     \
+        return arithmetic_call(self_obj, args, nargs, kwnames, index, op,    \
+                               reflected);                                  \
+    }
+
+TPX_ARITH_TRAMPOLINE(add, 0, ArithOp::Add, false)
+TPX_ARITH_TRAMPOLINE(sub, 1, ArithOp::Sub, false)
+TPX_ARITH_TRAMPOLINE(mul, 2, ArithOp::Mul, false)
+TPX_ARITH_TRAMPOLINE(truediv, 3, ArithOp::Div, false)
+TPX_ARITH_TRAMPOLINE(radd, 4, ArithOp::Add, true)
+TPX_ARITH_TRAMPOLINE(rsub, 5, ArithOp::Sub, true)
+TPX_ARITH_TRAMPOLINE(rmul, 6, ArithOp::Mul, true)
+TPX_ARITH_TRAMPOLINE(rtruediv, 7, ArithOp::Div, true)
+
+#undef TPX_ARITH_TRAMPOLINE
+
 }  // namespace detail
 
 // Restates the remaining hand-written methods as method descriptors, in the
@@ -398,6 +460,58 @@ inline int install_forwarded_methods(PyObject* type_obj) {
             if (std::getenv("TP_DEBUG_DESC") != nullptr) PyErr_Print();
             PyErr_Clear();
         }
+    }
+    return 0;
+}
+
+// Restates the arithmetic dunders as method descriptors with a direct path
+// for two tensor wrappers. Anything the direct path cannot answer is handed
+// to the original overload set, captured before the name is replaced.
+inline int install_arithmetic_methods(PyObject* type_obj) {
+    static const char* const names[] = {
+        "__add__", "__sub__", "__mul__", "__truediv__",
+        "__radd__", "__rsub__", "__rmul__", "__rtruediv__",
+    };
+    using Fn = PyObject* (*)(PyObject*, PyObject* const*, Py_ssize_t,
+                             PyObject*);
+    static const Fn fns[] = {
+        detail::arith_add, detail::arith_sub,
+        detail::arith_mul, detail::arith_truediv,
+        detail::arith_radd, detail::arith_rsub,
+        detail::arith_rmul, detail::arith_rtruediv,
+    };
+    static PyMethodDef table[detail::kArithmeticMethods + 1];
+    static bool built = false;
+    if (!built) {
+        for (int i = 0; i < detail::kArithmeticMethods; ++i) {
+            table[i].ml_name = const_cast<char*>(names[i]);
+            table[i].ml_meth = reinterpret_cast<PyCFunction>(
+                reinterpret_cast<void (*)()>(fns[i]));
+            table[i].ml_flags = METH_FASTCALL | METH_KEYWORDS;
+            table[i].ml_doc = nullptr;
+        }
+        table[detail::kArithmeticMethods].ml_name = nullptr;
+        built = true;
+    }
+
+    auto* type = reinterpret_cast<PyTypeObject*>(type_obj);
+    for (int i = 0; i < detail::kArithmeticMethods; ++i) {
+        PyObject* current = PyDict_GetItemString(type->tp_dict, names[i]);
+        if (current == nullptr) continue;
+        if (PyObject_TypeCheck(current, &PyInstanceMethod_Type) == 0) continue;
+        PyObject* operation = PyInstanceMethod_GET_FUNCTION(current);
+        if (operation == nullptr) continue;
+        Py_INCREF(operation);
+        detail::g_arithmetic[i] = operation;
+        PyObject* descr = PyDescr_NewMethod(type, &table[i]);
+        if (descr == nullptr) {
+            Py_DECREF(operation);
+            PyErr_Clear();
+            continue;
+        }
+        int rc = PyObject_SetAttrString(type_obj, names[i], descr);
+        Py_DECREF(descr);
+        if (rc != 0) PyErr_Clear();
     }
     return 0;
 }

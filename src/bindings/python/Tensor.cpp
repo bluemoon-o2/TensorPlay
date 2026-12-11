@@ -3736,4 +3736,10 @@ void init_tensor(py::module_& m) {
     if (tensorplay::python_c::install_indexing_methods(tensor.ptr()) != 0) {
         throw py::error_already_set();
     }
+
+    // Arithmetic goes in last so the direct tensor-tensor path is the one the
+    // interpreter finds; every other spelling falls back to the bindings.
+    if (tensorplay::python_c::install_arithmetic_methods(tensor.ptr()) != 0) {
+        throw py::error_already_set();
+    }
 }
