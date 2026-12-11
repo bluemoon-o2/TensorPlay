@@ -196,6 +196,20 @@ bool tensor_has_nan(const Tensor& t) {
 }
 } // namespace
 
+namespace {
+// The thread that starts a top-level pass drains this queue itself, so it is
+// private to that thread. Device workers hold their own queues and route CPU
+// follow-ups through the graph's memoized queue instead.
+thread_local std::shared_ptr<ReadyQueue> tls_local_ready_queue;
+
+void init_local_ready_queue() {
+    if (!tls_local_ready_queue) {
+        tls_local_ready_queue = std::make_shared<ReadyQueue>();
+        tls_local_ready_queue->reserve(64);
+    }
+}
+}  // namespace
+
 Engine& Engine::get_default_engine() {
     // Deliberately leaked: worker threads and queued tasks may outlive static
     static Engine* engine = new Engine();
@@ -203,12 +217,6 @@ Engine& Engine::get_default_engine() {
 }
 
 ReadyQueue* Engine::queue_for_device(int device_index) {
-    if (device_index == -1) {
-        // CPU queue is created on first use and never replaced.
-        if (ReadyQueue* cached = cpu_queue_cache_.load(std::memory_order_acquire)) {
-            return cached;
-        }
-    }
     std::lock_guard<std::mutex> lock(queues_mutex_);
     auto it = ready_queues_.find(device_index);
     if (it != ready_queues_.end()) return it->second;
@@ -216,13 +224,9 @@ ReadyQueue* Engine::queue_for_device(int device_index) {
     auto* queue = new ReadyQueue();
     queue->reserve(64);
     ready_queues_[device_index] = queue;
-    if (device_index >= 0) {
-        // Spawn one persistent worker per CUDA device on first use, matching
-        device_threads_.emplace(
-            device_index, std::thread([this, queue] { worker_main(*queue); }));
-    } else {
-        cpu_queue_cache_.store(queue, std::memory_order_release);
-    }
+    // Spawn one persistent worker per CUDA device on first use.
+    device_threads_.emplace(
+        device_index, std::thread([this, queue] { worker_main(*queue); }));
     return queue;
 }
 
@@ -233,14 +237,11 @@ void Engine::worker_main(ReadyQueue& queue) {
     tensorplay::parallel::init_num_threads();
     TP_ENGINE_TRACE("worker started");
     for (;;) {
-        auto task = queue.pop_until([] { return false; });
-        if (!task) continue; // spurious wakeup; keep waiting
-        execute_task(std::move(*task), queue, nullptr);
+        execute_task(queue.pop());
     }
 }
 
-void Engine::execute_task(ReadyQueue::NodeTask&& task, ReadyQueue& cpu_queue,
-                          ReadyQueue* local_queue) {
+void Engine::execute_task(ReadyQueue::NodeTask&& task) {
     GraphTask& graph = *task.graph_;
 #ifdef USE_CUDA
     const int task_device = task.input_buffer_.device_index();
@@ -272,14 +273,15 @@ void Engine::execute_task(ReadyQueue::NodeTask&& task, ReadyQueue& cpu_queue,
             graph.note_cuda_stream(cuda::getCurrentCUDAStream(task_device));
         }
 #endif
-        evaluate_function(graph, task.fn_.get(), task.input_buffer_, cpu_queue, local_queue);
+        evaluate_function(graph, task.fn_.get(), task.input_buffer_);
     } catch (...) {
         // A failing node must not hang the whole backward: record the error
         // and account for this task so the graph still drains naturally; the
         // initiator rethrows once every queued task has been evaluated.
         graph.record_exception(std::current_exception());
+        auto owner = graph.cpu_ready_queue_;  // keep alive past completion
         if (graph.task_completed()) {
-            queue_for_device(-1)->notify();
+            owner->push(ReadyQueue::NodeTask(nullptr, InputBuffer(), nullptr));
         }
     }
 }
@@ -472,8 +474,7 @@ Tensor sum_to_symint(const Tensor& grad, const std::vector<SymInt>& target) {
     return cur;
 }
 
-void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs,
-                               ReadyQueue& cpu_queue, ReadyQueue* local_queue) {
+void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs) {
     auto& exec_info_ = task.exec_info_;
 
     // Worker threads must honor this graph's create_graph decision regardless
@@ -533,8 +534,9 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs,
         }
         if (!fn_info.needed_) {
             // Skip execution if we don't need to execute the function.
+            auto owner = task.cpu_ready_queue_;
             if (task.task_completed()) {
-                queue_for_device(-1)->notify();
+                owner->push(ReadyQueue::NodeTask(nullptr, InputBuffer(), nullptr));
             }
             return;
         }
@@ -750,7 +752,7 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs,
                                   from, to,
                                   static_cast<size_t>(next.input_nr));
             }
-            enqueue_task(task, std::move(*pending), cpu_queue, local_queue);
+            enqueue_task(task, std::move(*pending));
         } else if (EngineTrace::level() >= 2 && next.is_valid()) {
             char from[128], to[128];
             EngineTrace::node_label(from, sizeof(from), func);
@@ -767,25 +769,23 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs,
 
     if (task.task_completed()) {
         // The graph just finished on this (possibly device-worker) thread.
-        // Wake the initiating thread, which blocks in pop_until() on the CPU
-        // queue (queue_for_device(-1)). Completion only signalled task.cv_, so
-        // without this the initiator would wait out a full poll interval. Note
-        // the local `cpu_queue` param is the *device* queue when running on a
-        // device worker (see worker_main), so notify the true CPU queue.
-        queue_for_device(-1)->notify();
+        // Completion only signals the task's own condition variable; the
+        // owner is blocked on its CPU queue, so enqueue a marker to wake it.
+        // Copy the queue first: the owner may destroy the task as soon as the
+        // completed flag is set.
+        auto owner = task.cpu_ready_queue_;
+        owner->push(ReadyQueue::NodeTask(nullptr, InputBuffer(), nullptr));
     }
 }
 
-void Engine::enqueue_task(GraphTask& task, ReadyQueue::NodeTask&& node_task,
-                          ReadyQueue& cpu_queue, ReadyQueue* local_queue) {
+void Engine::enqueue_task(GraphTask& task, ReadyQueue::NodeTask&& node_task) {
     task.task_enqueued();
-    if (local_queue != nullptr) {
-        local_queue->push(std::move(node_task));
-        return;
-    }
     int dev = node_task.input_buffer_.device_index();
-    ReadyQueue* target = (dev >= 0) ? queue_for_device(dev) : &cpu_queue;
-    target->push(std::move(node_task));
+    if (dev >= 0) {
+        queue_for_device(dev)->push(std::move(node_task));
+    } else {
+        task.cpu_ready_queue_->push(std::move(node_task));
+    }
 }
 
 variable_list Engine::execute(const edge_list& root_edges, const variable_list& inputs,
@@ -855,41 +855,39 @@ variable_list Engine::execute(const edge_list& root_edges, const variable_list& 
     const bool nested = nested_depth() > 0 || current_graph_task != nullptr ||
                         current_cuda_stream_is_capturing();
 
-    // Queue the root. In nested mode every task stays on a local queue that
-    // only this thread drains, so reentrant backward can never deadlock
-    // against workers busy with the outer graph.
-    ReadyQueue local_queue;
-    ReadyQueue& cpu_queue = *queue_for_device(-1);
+    // CPU work belongs to this pass. A top-level call drains the calling
+    // thread's own queue, so concurrent passes cannot steal one another's
+    // tasks. A nested call uses a stack-local queue that it drains itself:
+    // the thread's usual queue still holds work for the outer pass.
+    ReadyQueue stack_queue;
+    if (nested) {
+        graph_task.cpu_ready_queue_ =
+            std::shared_ptr<ReadyQueue>(&stack_queue, [](ReadyQueue*) {});
+    } else {
+        init_local_ready_queue();
+        graph_task.cpu_ready_queue_ = tls_local_ready_queue;
+    }
+
     if (skip_dummy_node) {
         InputBuffer input_buffer(root_edges.at(0).function->num_inputs());
         input_buffer.add(root_edges.at(0).input_nr, Tensor(inputs.at(0)), create_graph);
         enqueue_task(graph_task,
-                     ReadyQueue::NodeTask(root_edges.at(0).function, std::move(input_buffer), &graph_task),
-                     cpu_queue, nested ? &local_queue : nullptr);
+                     ReadyQueue::NodeTask(root_edges.at(0).function, std::move(input_buffer), &graph_task));
     } else {
         enqueue_task(graph_task,
-                     ReadyQueue::NodeTask(graph_root, InputBuffer(), &graph_task),
-                     cpu_queue, nested ? &local_queue : nullptr);
+                     ReadyQueue::NodeTask(graph_root, InputBuffer(), &graph_task));
     }
 
     DepthGuard depth_guard(nested_depth());
     TP_ENGINE_TRACE(nested ? "execute nested" : "execute top-level");
-    if (nested) {
-        while (!graph_task.is_completed()) {
-            auto t = local_queue.pop_until([] { return false; });
-            if (!t) break;
-            execute_task(std::move(*t), cpu_queue, &local_queue);
-        }
-    } else {
-        // The initiating thread participates by draining the CPU queue; CUDA
-        // tasks are picked up by their dedicated workers.
-        while (!graph_task.is_completed()) {
-            auto t = cpu_queue.pop_until([&graph_task] { return graph_task.is_completed(); });
-            if (!t) break; // graph completed while waiting
-            execute_task(std::move(*t), cpu_queue, nullptr);
-        }
-        graph_task.wait_for_completion();
+    ReadyQueue& drain = *graph_task.cpu_ready_queue_;
+    while (!graph_task.is_completed()) {
+        auto task = drain.pop();
+        // A marker only wakes a blocked owner; the loop rechecks completion.
+        if (!task.fn_) continue;
+        execute_task(std::move(task));
     }
+    graph_task.wait_for_completion();
 
     graph_task.synchronize_cuda_streams();
     graph_task.release_deferred_nodes();

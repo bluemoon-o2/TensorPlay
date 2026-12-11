@@ -22,6 +22,8 @@
 namespace tensorplay {
 namespace tpx {
 
+class ReadyQueue;
+
 // Holds metadata for a single execution of backward()/grad().
 // several worker threads may evaluate functions of one GraphTask
 // concurrently, so the shared bookkeeping is guarded by mutex_.
@@ -71,6 +73,12 @@ struct GraphTask {
     // fills exec_info_ only for grad(), so membership of a root has to be
     // recorded separately for the engine-introspection queries.
     std::vector<Node*> roots_;
+
+    // CPU work for this pass is drained by the thread that started it, on a
+    // queue that belongs to the pass.  Device workers push CPU follow-ups here
+    // instead of onto a process-wide queue other passes might be draining.
+    // Defined in Engine.h; all GraphTask instances are created there.
+    std::shared_ptr<ReadyQueue> cpu_ready_queue_;
 
     // Callbacks queued while this graph is executing. The callback may queue
     // another callback, so execution consumes the vector by index.
