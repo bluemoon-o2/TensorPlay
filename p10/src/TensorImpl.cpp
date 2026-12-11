@@ -156,11 +156,7 @@ TensorImpl::TensorImpl(TensorImpl&& other) noexcept
       transform_level_(other.transform_level_),
       quantizer_(std::move(other.quantizer_)),
       key_set_cache_(other.key_set_cache_),
-      key_set_cache_valid_(other.key_set_cache_valid_) {
-    // The wrapper slot belongs to the source object; a moved impl starts with
-    // no Python identity of its own.
-    other.pyobj_ = nullptr;
-}
+      key_set_cache_valid_(other.key_set_cache_valid_) {}
 TensorImpl& TensorImpl::operator=(const TensorImpl& other) = default;
 TensorImpl& TensorImpl::operator=(TensorImpl&& other) noexcept = default;
 

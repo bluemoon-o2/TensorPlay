@@ -79,6 +79,9 @@ struct GraphTask {
     // instead of onto a process-wide queue other passes might be draining.
     // Defined in Engine.h; all GraphTask instances are created there.
     std::shared_ptr<ReadyQueue> cpu_ready_queue_;
+    // A nested pass must keep every task on the queue its caller drains: the
+    // device workers can be busy with the outer pass and cannot make progress.
+    bool nested_ = false;
 
     // Callbacks queued while this graph is executing. The callback may queue
     // another callback, so execution consumes the vector by index.

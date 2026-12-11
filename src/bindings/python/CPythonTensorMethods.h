@@ -365,6 +365,16 @@ inline PyObject* arithmetic_call(PyObject* self_obj, PyObject* const* args,
                     }
                     return tpx_py_wrap(result);
                 }
+            } catch (py::error_already_set& e) {
+                // A Python hook raised while the kernel ran; hand the original
+                // exception back to the interpreter.
+                e.restore();
+                return nullptr;
+            } catch (const PythonError& e) {
+                // A hook or dispatch mode raised in Python; re-raise it as-is
+                // instead of wrapping it in a RuntimeError.
+                e.restore();
+                return nullptr;
             } catch (const std::exception& e) {
                 tpx_py_set_error(e);
                 return nullptr;

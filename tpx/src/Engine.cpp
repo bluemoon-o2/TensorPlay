@@ -780,6 +780,12 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs)
 
 void Engine::enqueue_task(GraphTask& task, ReadyQueue::NodeTask&& node_task) {
     task.task_enqueued();
+    if (task.nested_) {
+        // Reentrant work cannot be parked on a device queue: the worker that
+        // would drain it may be executing the outer pass and waiting on us.
+        task.cpu_ready_queue_->push(std::move(node_task));
+        return;
+    }
     int dev = node_task.input_buffer_.device_index();
     if (dev >= 0) {
         queue_for_device(dev)->push(std::move(node_task));
@@ -860,6 +866,7 @@ variable_list Engine::execute(const edge_list& root_edges, const variable_list& 
     // tasks. A nested call uses a stack-local queue that it drains itself:
     // the thread's usual queue still holds work for the outer pass.
     ReadyQueue stack_queue;
+    graph_task.nested_ = nested;
     if (nested) {
         graph_task.cpu_ready_queue_ =
             std::shared_ptr<ReadyQueue>(&stack_queue, [](ReadyQueue*) {});

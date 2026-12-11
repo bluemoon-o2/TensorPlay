@@ -87,28 +87,6 @@ int tensor_autograd_traverse(PyObject* self, visitproc visit, void* arg) {
     return 0;
 }
 
-namespace {
-// pybind11 installs its instance deallocator before custom type setup runs.
-// Wrap it so the impl's wrapper slot is cleared before the held Tensor (and
-// with it the impl reference) goes away; a stale slot would otherwise hand a
-// dead wrapper back to a later wrap of the same impl.
-void (*g_tensor_base_dealloc)(PyObject*) = nullptr;
-
-void tensor_wrapper_dealloc(PyObject* self) {
-    auto* inst = reinterpret_cast<py::detail::instance*>(self);
-    if (inst->simple_layout && inst->simple_value_holder[0] != nullptr) {
-        auto* held = static_cast<Tensor*>(inst->simple_value_holder[0]);
-        if (held->defined()) {
-            auto* impl = held->unsafeGetTensorImpl().get();
-            if (impl != nullptr && impl->pyobj() == self) {
-                impl->set_pyobj(nullptr);
-            }
-        }
-    }
-    g_tensor_base_dealloc(self);
-}
-}  // namespace
-
 std::string tensor_repr(const Tensor& self) {
     std::string result = self.toString();
     std::string suffix;
@@ -2397,8 +2375,6 @@ void init_tensor(py::module_& m) {
         m, "TensorBase", py::dynamic_attr(),
         py::custom_type_setup([](PyHeapTypeObject* heap) {
             heap->ht_type.tp_traverse = tensor_autograd_traverse;
-            g_tensor_base_dealloc = heap->ht_type.tp_dealloc;
-            heap->ht_type.tp_dealloc = tensor_wrapper_dealloc;
         }));
     tensor.attr("__module__") = "tensorplay._C";
     // The Python layer exports this class under the ``Tensor`` spelling;

@@ -125,12 +125,6 @@ private:
     mutable DispatchKeySet key_set_cache_{};
     mutable bool key_set_cache_valid_ = false;
 
-    // Opaque slot owned by the binding layer: it holds the Python wrapper
-    // object for this impl so repeated returns hand back the same object
-    // without an external lookup table.  The binding layer clears it when the
-    // wrapper dies and accesses it under the interpreter lock.
-    void* pyobj_ = nullptr;
-
     void invalidate_key_set() const { key_set_cache_valid_ = false; }
 
 protected:
@@ -211,12 +205,6 @@ public:
         key_set_cache_valid_ = true;
         return key_set_cache_;
     }
-
-    // Binding-layer wrapper slot. A plain opaque pointer keeps the core
-    // independent of any interpreter headers; lifetime is managed on the
-    // binding side.
-    void* pyobj() const { return pyobj_; }
-    void set_pyobj(void* obj) { pyobj_ = obj; }
 
     bool is_inference() const { return inference_tensor_; }
 

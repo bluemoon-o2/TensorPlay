@@ -1231,6 +1231,13 @@ Tensor sort_values_only_cuda(const Tensor& self, int64_t dim) {
 // oversized path keeps the segmented sort that carries positions, which is
 // the only one able to address more than a 32-bit element count.
 Tensor msort_cuda(const Tensor& self) {
+    // A values-only radix pass has no permutation to hand to the sort
+    // derivative, so a tensor that will be differentiated must take the
+    // dispatcher sort instead; it records the indices for backward while the
+    // no-gradient case keeps the cheaper values-only path.
+    if (self.requires_grad()) {
+        return std::get<0>(self.sort(0, false));
+    }
     if (self.dim() >= 1 && self.numel() <= std::numeric_limits<int>::max()) {
         return sort_values_only_cuda(self, 0);
     }
