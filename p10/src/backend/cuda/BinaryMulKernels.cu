@@ -54,6 +54,10 @@ Tensor mul_kernel(const Tensor& self, const Tensor& other) {
                 self, other, result, 1.0f, BinaryMulVecOp{})) {
             return result;
         }
+        if (try_row_broadcast_convert(n, self, other, result, Scalar(1), BinaryMulVecOp{})) {
+            CUDA_CHECK(cudaGetLastError());
+            return result;
+        }
         Tensor a = (self.dtype() == result_dtype) ? self : self.to(result_dtype);
         Tensor b = (other.dtype() == result_dtype) ? other : other.to(result_dtype);
         if (try_binary_vectorized(n, a, b, result, Scalar(1), BinaryMulVecOp{})) {

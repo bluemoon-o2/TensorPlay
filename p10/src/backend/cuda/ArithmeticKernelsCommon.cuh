@@ -824,8 +824,8 @@ __global__ void binary_row_broadcast_kernel(
     const int64_t b_col_stride = b_desc.strides[b_desc.ndim - 1];
     for (int64_t row = blockIdx.y; row < rows; row += gridDim.y) {
         const int64_t row_lin = row * inner;
-        const int64_t a_base = get_offset(row_lin, a_desc, y_desc);
-        const int64_t b_base = get_offset(row_lin, b_desc, y_desc);
+        const int64_t a_base = get_row_offset(row, a_desc, y_desc);
+        const int64_t b_base = get_row_offset(row, b_desc, y_desc);
         for (int64_t col = col0; col < inner;
              col += static_cast<int64_t>(blockDim.x) * gridDim.x) {
             y[row_lin + col] = static_cast<T>(op(
@@ -885,10 +885,20 @@ __global__ void binary_row_broadcast_vec_kernel(
     const int64_t b_col_stride = b_desc.strides[b_desc.ndim - 1];
     const bool a_packed_load = a_col_stride == 1 && a_packed;
     const bool b_packed_load = b_col_stride == 1;
+    // The row base is the same for every lane of the row, and it is the only
+    // part of the address that needs the coordinate decomposition.  Resolving
+    // it once per row instead of once per lane keeps the divides off the
+    // streaming path, where they otherwise cost more than the loads.
+    __shared__ int64_t row_base[2];
     for (int64_t row = blockIdx.y; row < rows; row += gridDim.y) {
         const int64_t row_lin = row * inner;
-        const int64_t a_base = get_offset(row_lin, a_desc, y_desc);
-        const int64_t b_base = get_offset(row_lin, b_desc, y_desc);
+        if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+            row_base[0] = get_row_offset(row, a_desc, y_desc);
+            row_base[1] = get_row_offset(row, b_desc, y_desc);
+        }
+        __syncthreads();
+        const int64_t a_base = row_base[0];
+        const int64_t b_base = row_base[1];
         const TPVecPack<T, VecSize> av =
             load_row_group<T, VecSize, ASplat>(a, a_base, col, a_col_stride, a_packed_load);
         const TPVecPack<T, VecSize> bv =
@@ -1290,6 +1300,120 @@ inline bool try_row_flat(
     return true;
 }
 
+// A tiled row-segment kernel for outputs whose row is too short to fill a
+// warp: a block owns `blockDim.y` whole rows, `threadIdx.x` picks the vector
+// group inside the row, and the two row bases are resolved once per row into
+// shared memory.  Every lane is on streaming work, and the coordinate
+// decomposition stays off the per-element path.
+template <typename T, int VecSize, bool ASplat, bool BSplat, typename Op>
+__global__ void binary_row_tiled_vec_kernel(
+    int64_t inner, int64_t rows, int64_t vec_inner,
+    const T* __restrict__ a, TensorDesc a_desc,
+    const T* __restrict__ b, TensorDesc b_desc,
+    T* __restrict__ y, TensorDesc y_desc, typename BinaryOpMath<T>::type alpha,
+    Op op, bool a_packed) {
+    using M = typename BinaryOpMath<T>::type;
+    extern __shared__ int64_t row_base[];  // two offsets per row of the block
+    const int64_t row0 = static_cast<int64_t>(blockIdx.x) * blockDim.y;
+    const int64_t row = row0 + threadIdx.y;
+    // The last block can run past the row count.  A padding row is resolved
+    // from the last real row so that every lane of the block reaches the
+    // barrier below, and is dropped afterwards.
+    const int64_t base_row = row < rows ? row : rows - 1;
+    if (threadIdx.x == 0) {
+        row_base[2 * threadIdx.y + 0] = get_row_offset(base_row, a_desc, y_desc);
+        row_base[2 * threadIdx.y + 1] = get_row_offset(base_row, b_desc, y_desc);
+    }
+    __syncthreads();
+    if (row >= rows || static_cast<int64_t>(threadIdx.x) >= vec_inner) return;
+    const int64_t col = static_cast<int64_t>(threadIdx.x) * VecSize;
+    const int64_t a_col_stride = a_desc.strides[a_desc.ndim - 1];
+    const int64_t b_col_stride = b_desc.strides[b_desc.ndim - 1];
+    const TPVecPack<T, VecSize> av = load_row_group<T, VecSize, ASplat>(
+        a, row_base[2 * threadIdx.y + 0], col, a_col_stride,
+        a_col_stride == 1 && a_packed);
+    const TPVecPack<T, VecSize> bv = load_row_group<T, VecSize, BSplat>(
+        b, row_base[2 * threadIdx.y + 1], col, b_col_stride,
+        b_col_stride == 1);
+    TPVecPack<T, VecSize> po;
+#pragma unroll
+    for (int v = 0; v < VecSize; ++v) {
+        po.v[v] = static_cast<T>(op(static_cast<M>(av.v[v]),
+                                    static_cast<M>(bv.v[v]),
+                                    static_cast<M>(alpha)));
+    }
+    *reinterpret_cast<TPVecPack<T, VecSize>*>(y + row * inner + col) = po;
+}
+
+// Launch the tiled kernel when the wide vector group fits inside the row and
+// both operands are reachable with one wide load per group.  Anything else
+// keeps the scalar fallback.
+template <typename T, typename Op>
+inline bool launch_row_broadcast_tiled(
+    int64_t inner, int64_t rows, const Tensor& a, const Tensor& b, Tensor& y,
+    typename BinaryOpMath<T>::type alpha, Op op, cudaStream_t stream) {
+    if (!y.is_contiguous()) return false;
+    constexpr int kVec = 16 / sizeof(T);
+    if (inner % kVec != 0) return false;
+    const int64_t vec_inner = inner / kVec;
+    if (vec_inner <= 0 || vec_inner > 32) return false;
+
+    const TensorDesc y_desc = make_desc(y, static_cast<size_t>(y.dim()));
+    const TensorDesc a_desc = make_desc(a, static_cast<size_t>(y.dim()));
+    const TensorDesc b_desc = make_desc(b, static_cast<size_t>(y.dim()));
+    const int64_t a_col_stride = a_desc.strides[a_desc.ndim - 1];
+    const int64_t b_col_stride = b_desc.strides[b_desc.ndim - 1];
+    // A row-constant operand is read once, a unit-stride one as a wide group;
+    // a strided row would need one load per column, which the scalar fallback
+    // already covers.
+    if ((a_col_stride != 1 && a_col_stride != 0) ||
+        (b_col_stride != 1 && b_col_stride != 0)) {
+        return false;
+    }
+
+    const uintptr_t align_mask = sizeof(T) * kVec - 1;
+    if (reinterpret_cast<uintptr_t>(y.data_ptr<T>()) & align_mask) return false;
+    const auto row_bases_aligned = [&](const Tensor& t, const TensorDesc& d,
+                                       int64_t col_stride) {
+        if (col_stride == 0) return true;
+        if (reinterpret_cast<uintptr_t>(t.data_ptr<T>()) & align_mask) {
+            return false;
+        }
+        for (int dim = 0; dim < d.ndim - 1; ++dim) {
+            if (d.sizes[dim] != 1 && d.strides[dim] % kVec != 0) return false;
+        }
+        return true;
+    };
+    const bool a_packed = row_bases_aligned(a, a_desc, a_col_stride);
+    if (!row_bases_aligned(b, b_desc, b_col_stride)) return false;
+
+    const int threads_y = static_cast<int>(
+        std::max<int64_t>(1, 256 / vec_inner));
+    dim3 block(static_cast<unsigned>(vec_inner), static_cast<unsigned>(threads_y));
+    const int64_t blocks = (rows + threads_y - 1) / threads_y;
+    if (blocks > 2147483647) return false;
+    const dim3 grid(static_cast<unsigned>(blocks));
+    const size_t shared = static_cast<size_t>(threads_y) * 2 * sizeof(int64_t);
+
+    const bool a_splat = a_col_stride == 0;
+    const bool b_splat = b_col_stride == 0;
+#define TP_ROW_TILED(A_SPLAT, B_SPLAT)                                       \
+    binary_row_tiled_vec_kernel<T, kVec, A_SPLAT, B_SPLAT, Op>               \
+        <<<grid, block, shared, stream>>>(                                   \
+            inner, rows, vec_inner, a.data_ptr<T>(), a_desc,                 \
+            b.data_ptr<T>(), b_desc, y.data_ptr<T>(), y_desc, alpha, op,     \
+            a_packed)
+    if (a_splat) {
+        if (b_splat) { TP_ROW_TILED(true, true); }
+        else { TP_ROW_TILED(true, false); }
+    } else {
+        if (b_splat) { TP_ROW_TILED(false, true); }
+        else { TP_ROW_TILED(false, false); }
+    }
+#undef TP_ROW_TILED
+    return true;
+}
+
 // Returns true when the row-segment kernel handled the op.  Eligibility:
 // contiguous output and operands whose dimensions are all full-length or 1
 // (the broadcasting contract), with the output rank <= 1 or an inner row the
@@ -1305,10 +1429,18 @@ inline bool try_binary_row_broadcast(
     const int64_t rows = n / inner;
     // The per-row kernels dedicate one block to a column slice of one row;
     // short inner rows starve most lanes (only `inner` of 256 threads fire)
-    // and the block scheduler pays a full wave per row-slice.  Those shapes
-    // are better served by the generic iterator path, which walks the whole
-    // element range with dense vectorized accesses.
-    if (inner < 256 && rows > 4096) return false;
+    // and the block scheduler pays a full wave per row-slice.  A tiled launch
+    // gives each block several whole rows instead, so the lanes stay busy and
+    // the row coordinates are resolved once per row rather than once per lane.
+    if (inner < 256 && rows > 4096) {
+        if (y.dim() > CUDA_BROADCAST_MAX_DIMS ||
+            a.dim() > static_cast<int>(y.dim()) ||
+            b.dim() > static_cast<int>(y.dim())) {
+            return false;
+        }
+        return launch_row_broadcast_tiled<T>(
+            inner, rows, a, b, y, alpha, op, stream);
+    }
     if (y.dim() > CUDA_BROADCAST_MAX_DIMS || a.dim() > static_cast<int>(y.dim()) ||
         b.dim() > static_cast<int>(y.dim())) {
         return false;
@@ -1423,6 +1555,207 @@ inline bool try_row_broadcast(int64_t n, const Tensor& a, const Tensor& b,
     }
 }
 
+
+// --- Operands stored at different precisions ---------------------------------
+//
+// A promoted binary op reads operands of two widths and writes the wider one.
+// Resolving it in a single pass keeps the converted operand out of memory
+// entirely: materialising the conversion costs a full write plus a read-back,
+// and the arithmetic that follows then streams the widened copy -- together
+// more traffic than the operation itself.  These kernels take one type per
+// operand, convert on load, compute at the result precision, and store once.
+
+template <typename Ta, typename Tb, typename Ty, int VecSize, typename Op>
+__global__ void binary_convert_flat_vec_kernel(
+    int64_t n, const Ta* __restrict__ a, const Tb* __restrict__ b,
+    Ty* __restrict__ y, typename BinaryOpMath<Ty>::type alpha, Op op) {
+    using M = typename BinaryOpMath<Ty>::type;
+    const int64_t vec_n = n / VecSize;
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t i = tid; i < vec_n; i += stride) {
+        const TPVecPack<Ta, VecSize> pa =
+            *reinterpret_cast<const TPVecPack<Ta, VecSize>*>(a + i * VecSize);
+        const TPVecPack<Tb, VecSize> pb =
+            *reinterpret_cast<const TPVecPack<Tb, VecSize>*>(b + i * VecSize);
+        TPVecPack<Ty, VecSize> po;
+#pragma unroll
+        for (int v = 0; v < VecSize; ++v) {
+            po.v[v] = static_cast<Ty>(op(static_cast<M>(pa.v[v]),
+                                         static_cast<M>(pb.v[v]), alpha));
+        }
+        *reinterpret_cast<TPVecPack<Ty, VecSize>*>(y + i * VecSize) = po;
+    }
+}
+
+// Row-tiled variant for the broadcast shapes the flat kernel cannot take.  A
+// block owns `blockDim.y` whole rows, `threadIdx.x` picks the vector group
+// inside the row, and both row bases resolve once per row into shared memory,
+// so a row shorter than a warp still keeps every lane on streaming work.
+template <typename Ta, typename Tb, typename Ty, int VecSize, bool ASplat,
+          bool BSplat, typename Op>
+__global__ void binary_convert_row_vec_kernel(
+    int64_t inner, int64_t rows,
+    const Ta* __restrict__ a, TensorDesc a_desc,
+    const Tb* __restrict__ b, TensorDesc b_desc,
+    Ty* __restrict__ y, TensorDesc y_desc,
+    typename BinaryOpMath<Ty>::type alpha, Op op, bool a_packed, bool b_packed) {
+    using M = typename BinaryOpMath<Ty>::type;
+    extern __shared__ int64_t row_base[];  // two offsets per row of the block
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
+    // A padding row is resolved from the last real row so that every lane of
+    // the block reaches the barrier; it is dropped right after.
+    const int64_t base_row = row < rows ? row : rows - 1;
+    if (threadIdx.x == 0) {
+        row_base[2 * threadIdx.y + 0] = get_row_offset(base_row, a_desc, y_desc);
+        row_base[2 * threadIdx.y + 1] = get_row_offset(base_row, b_desc, y_desc);
+    }
+    __syncthreads();
+    if (row >= rows) return;
+    const int64_t a_base = row_base[2 * threadIdx.y + 0];
+    const int64_t b_base = row_base[2 * threadIdx.y + 1];
+    const int64_t col = static_cast<int64_t>(threadIdx.x) * VecSize;
+    const int64_t a_col_stride = a_desc.strides[a_desc.ndim - 1];
+    const int64_t b_col_stride = b_desc.strides[b_desc.ndim - 1];
+    const TPVecPack<Ta, VecSize> av = load_row_group<Ta, VecSize, ASplat>(
+        a, a_base, col, a_col_stride, a_col_stride == 1 && a_packed);
+    const TPVecPack<Tb, VecSize> bv = load_row_group<Tb, VecSize, BSplat>(
+        b, b_base, col, b_col_stride, b_col_stride == 1 && b_packed);
+    TPVecPack<Ty, VecSize> po;
+#pragma unroll
+    for (int v = 0; v < VecSize; ++v) {
+        po.v[v] = static_cast<Ty>(op(static_cast<M>(av.v[v]),
+                                     static_cast<M>(bv.v[v]), alpha));
+    }
+    *reinterpret_cast<TPVecPack<Ty, VecSize>*>(y + row * inner + col) = po;
+}
+
+// Whether one operand's row bases stay vector aligned for every row it maps
+// to, which a packed group load needs.  A row-constant operand never does.
+template <typename T, int VecSize>
+inline bool convert_row_bases_aligned(const Tensor& t, const TensorDesc& d,
+                                      int64_t col_stride) {
+    if (col_stride == 0) return true;
+    constexpr uintptr_t mask = sizeof(T) * VecSize - 1;
+    if (reinterpret_cast<uintptr_t>(t.data_ptr<T>()) & mask) return false;
+    for (int dim = 0; dim < d.ndim - 1; ++dim) {
+        if (d.sizes[dim] != 1 && d.strides[dim] % VecSize != 0) return false;
+    }
+    return true;
+}
+
+template <typename Ta, typename Tb, typename Ty, typename Op>
+inline bool launch_binary_convert(int64_t n, const Tensor& a, const Tensor& b,
+                                  Tensor& y, float alpha, Op op,
+                                  cudaStream_t stream) {
+    constexpr int kVec = 16 / sizeof(Ty);
+    // Two full-extent contiguous operands are one flat stream.
+    if (n % kVec == 0 && a.numel() == n && b.numel() == n && a.is_contiguous() &&
+        b.is_contiguous() && y.is_contiguous() &&
+        (reinterpret_cast<uintptr_t>(a.data_ptr<Ta>()) & (sizeof(Ta) * kVec - 1)) == 0 &&
+        (reinterpret_cast<uintptr_t>(b.data_ptr<Tb>()) & (sizeof(Tb) * kVec - 1)) == 0 &&
+        (reinterpret_cast<uintptr_t>(y.data_ptr<Ty>()) & (sizeof(Ty) * kVec - 1)) == 0) {
+        const int64_t vec_n = n / kVec;
+        int64_t blocks = (vec_n + 255) / 256;
+        if (blocks > 2147483647) return false;
+        binary_convert_flat_vec_kernel<Ta, Tb, Ty, kVec, Op>
+            <<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+                n, a.data_ptr<Ta>(), b.data_ptr<Tb>(), y.data_ptr<Ty>(), alpha, op);
+        return true;
+    }
+
+    if (!y.is_contiguous()) return false;
+    const int64_t inner = y.dim() > 0 ? y.size(y.dim() - 1) : 1;
+    if (inner <= 0 || n % inner != 0 || inner % kVec != 0) return false;
+    if (y.dim() > CUDA_BROADCAST_MAX_DIMS || a.dim() > static_cast<int>(y.dim()) ||
+        b.dim() > static_cast<int>(y.dim())) {
+        return false;
+    }
+    const int64_t vec_inner = inner / kVec;
+    if (vec_inner <= 0 || vec_inner > 256) return false;
+    const int64_t rows = n / inner;
+
+    const TensorDesc y_desc = make_desc(y, static_cast<size_t>(y.dim()));
+    const TensorDesc a_desc = make_desc(a, static_cast<size_t>(y.dim()));
+    const TensorDesc b_desc = make_desc(b, static_cast<size_t>(y.dim()));
+    const int64_t a_col_stride = a_desc.strides[a_desc.ndim - 1];
+    const int64_t b_col_stride = b_desc.strides[b_desc.ndim - 1];
+    if ((reinterpret_cast<uintptr_t>(y.data_ptr<Ty>()) & (sizeof(Ty) * kVec - 1)) != 0) {
+        return false;
+    }
+    const bool a_packed = convert_row_bases_aligned<Ta, kVec>(a, a_desc, a_col_stride);
+    const bool b_packed = convert_row_bases_aligned<Tb, kVec>(b, b_desc, b_col_stride);
+
+    const int threads_y = static_cast<int>(std::max<int64_t>(1, 256 / vec_inner));
+    dim3 block(static_cast<unsigned>(vec_inner), static_cast<unsigned>(threads_y));
+    const int64_t blocks = (rows + threads_y - 1) / threads_y;
+    if (blocks > 2147483647) return false;
+    const dim3 grid(static_cast<unsigned>(blocks));
+    const size_t shared = static_cast<size_t>(threads_y) * 2 * sizeof(int64_t);
+
+    const bool a_splat = a_col_stride == 0;
+    const bool b_splat = b_col_stride == 0;
+#define TP_CONVERT_ROW(A_SPLAT, B_SPLAT)                                     \
+    binary_convert_row_vec_kernel<Ta, Tb, Ty, kVec, A_SPLAT, B_SPLAT, Op>    \
+        <<<grid, block, shared, stream>>>(                                   \
+            inner, rows, a.data_ptr<Ta>(), a_desc, b.data_ptr<Tb>(), b_desc, \
+            y.data_ptr<Ty>(), y_desc, alpha, op, a_packed, b_packed)
+    if (a_splat) {
+        if (b_splat) { TP_CONVERT_ROW(true, true); }
+        else { TP_CONVERT_ROW(true, false); }
+    } else if (b_splat) {
+        TP_CONVERT_ROW(false, true);
+    } else {
+        TP_CONVERT_ROW(false, false);
+    }
+#undef TP_CONVERT_ROW
+    return true;
+}
+
+// Dispatches a promoted elementwise op across the stored precisions the
+// arithmetic kernels support.  Returns false for a same-precision op, which
+// the direct kernels already serve, and for combinations left to the
+// converting iterator.
+template <typename Op>
+inline bool try_row_broadcast_convert(int64_t n, const Tensor& a,
+                                      const Tensor& b, Tensor& y,
+                                      const Scalar& alpha, Op op) {
+    if (a.dtype() == y.dtype() && b.dtype() == y.dtype()) return false;
+    if (y.dtype() != DType::Float32) return false;
+    const auto stream = getCurrentCUDAStream().stream();
+    const float al = alpha.to<float>();
+    if (a.dtype() == DType::BFloat16) {
+        if (b.dtype() == DType::Float32) {
+            return launch_binary_convert<tensorplay::BFloat16, float, float>(
+                n, a, b, y, al, op, stream);
+        }
+        if (b.dtype() == DType::Float16) {
+            return launch_binary_convert<tensorplay::BFloat16, tensorplay::Half,
+                                         float>(n, a, b, y, al, op, stream);
+        }
+    }
+    if (a.dtype() == DType::Float16) {
+        if (b.dtype() == DType::Float32) {
+            return launch_binary_convert<tensorplay::Half, float, float>(
+                n, a, b, y, al, op, stream);
+        }
+        if (b.dtype() == DType::BFloat16) {
+            return launch_binary_convert<tensorplay::Half, tensorplay::BFloat16,
+                                         float>(n, a, b, y, al, op, stream);
+        }
+    }
+    if (a.dtype() == DType::Float32) {
+        if (b.dtype() == DType::BFloat16) {
+            return launch_binary_convert<float, tensorplay::BFloat16, float>(
+                n, a, b, y, al, op, stream);
+        }
+        if (b.dtype() == DType::Float16) {
+            return launch_binary_convert<float, tensorplay::Half, float>(
+                n, a, b, y, al, op, stream);
+        }
+    }
+    return false;
+}
 
 // Bool arithmetic follows the byte-domain rules used on the CPU side:
 

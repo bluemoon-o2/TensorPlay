@@ -91,9 +91,40 @@ __host__ __device__ inline int64_t get_offset(
     int64_t linear_index,
     const TensorDesc& source,
     const TensorDesc& output) {
+    // Walking the coordinates from the innermost dimension outwards keeps one
+    // running quotient: the element index is a mixed-radix numeral over the
+    // output shape, so each step is a remainder plus a divide by that
+    // dimension's size.  Recomputing a place value per dimension would add a
+    // multiply chain that grows with the rank on every call.
     int64_t offset = 0;
+    int64_t rest = linear_index;
     for (int dim = output.ndim - 1; dim >= 0; --dim) {
-        const int64_t coordinate = get_logical_coordinate(linear_index, output, dim);
+        const int64_t size = output.sizes[dim];
+        if (size <= 1) continue;  // a size-1 dimension contributes nothing
+        const int64_t coordinate = rest % size;
+        rest /= size;
+        if (source.sizes[dim] != 1) {
+            offset += coordinate * source.strides[dim];
+        }
+    }
+    return offset;
+}
+
+// Row-base offset of a row-segment launch: the row index addresses only the
+// dimensions above the innermost one, and the position inside the row is the
+// caller's column, so neither the multiply up to the element index nor the
+// innermost remainder is needed here.
+__host__ __device__ inline int64_t get_row_offset(
+    int64_t row,
+    const TensorDesc& source,
+    const TensorDesc& output) {
+    int64_t offset = 0;
+    int64_t rest = row;
+    for (int dim = output.ndim - 2; dim >= 0; --dim) {
+        const int64_t size = output.sizes[dim];
+        if (size <= 1) continue;
+        const int64_t coordinate = rest % size;
+        rest /= size;
         if (source.sizes[dim] != 1) {
             offset += coordinate * source.strides[dim];
         }
@@ -105,9 +136,12 @@ __host__ __device__ inline int64_t get_output_offset(
     int64_t linear_index,
     const TensorDesc& output) {
     int64_t offset = 0;
+    int64_t rest = linear_index;
     for (int dim = output.ndim - 1; dim >= 0; --dim) {
-        offset += get_logical_coordinate(linear_index, output, dim) *
-            output.strides[dim];
+        const int64_t size = output.sizes[dim];
+        if (size <= 1) continue;
+        offset += (rest % size) * output.strides[dim];
+        rest /= size;
     }
     return offset;
 }

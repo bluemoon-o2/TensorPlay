@@ -123,6 +123,10 @@ Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
                 self, other, result, alpha.to<float>(), BinaryAddVecOp{})) {
             return result;
         }
+        if (try_row_broadcast_convert(n, self, other, result, alpha, BinaryAddVecOp{})) {
+            CUDA_CHECK(cudaGetLastError());
+            return result;
+        }
         Tensor a = (self.dtype() == result_dtype) ? self : self.to(result_dtype);
         Tensor b = (other.dtype() == result_dtype) ? other : other.to(result_dtype);
         if (try_binary_vectorized(n, a, b, result, alpha, BinaryAddVecOp{})) {
