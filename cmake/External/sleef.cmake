@@ -6,16 +6,22 @@
 # install prefix is therefore scoped to a private directory under the build
 # tree so nothing leaks into the project's own install rules.
 #
-# After this file is included, the `sleef` target exists (unless disabled)
-# and p10 links it.  Call sites go through p10/include/cpu/vec/SleefShims.h,
-# which declares the runtime-dispatched entry points directly and therefore
-# does not need sleef.h on the include path.
+# After this file is included, the `sleef` target exists and p10 links it.
+# Call sites go through p10/include/cpu/vec/SleefShims.h, which declares the
+# runtime-dispatched entry points directly and therefore does not need
+# sleef.h on the include path.  The SIMD kernels reference those entry points
+# unconditionally, so SLEEF is a hard dependency: a build without it would
+# link a compute library full of undefined symbols that only fails at load
+# time.  Configure therefore refuses to proceed instead of degrading.
 
 option(USE_SLEEF "Build the vendored SLEEF vector math library" ON)
 option(USE_SYSTEM_SLEEF "Link a system-provided libsleef instead of the vendored one" OFF)
 
 if(NOT USE_SLEEF)
-    return()
+    message(FATAL_ERROR
+        "USE_SLEEF=OFF is not supported: the CPU SIMD kernels call SLEEF "
+        "entry points unconditionally, so the compute library cannot link "
+        "without it. Reconfigure with USE_SLEEF=ON (the default).")
 endif()
 
 if(USE_SYSTEM_SLEEF)
@@ -30,13 +36,14 @@ if(USE_SYSTEM_SLEEF)
 endif()
 
 if(NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../third_party/sleef/CMakeLists.txt")
-    # No vendored checkout (for example a CI build without third_party):
-    # degrade to libm scalar paths instead of failing the configure.
-    message(STATUS
-        "Vendored SLEEF checkout not found at third_party/sleef; "
-        "building without vector math acceleration.")
-    set(USE_SLEEF OFF CACHE BOOL "" FORCE)
-    return()
+    # No vendored checkout: the SIMD kernels still reference the SLEEF entry
+    # points, so proceeding would produce a compute library that fails to
+    # load. Fail here with the remedy instead of silently linking broken.
+    message(FATAL_ERROR
+        "Vendored SLEEF checkout not found at third_party/sleef. The CPU "
+        "SIMD kernels require it; restore the pinned revision with "
+        "`git submodule update --init third_party/sleef` (and its "
+        "submodules/tlfloat) before configuring.")
 endif()
 if(NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../third_party/sleef/submodules/tlfloat/CMakeLists.txt")
     message(FATAL_ERROR
