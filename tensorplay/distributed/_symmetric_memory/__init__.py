@@ -8,10 +8,12 @@ from collections.abc import Callable, Generator, Sequence
 from datetime import timedelta
 from enum import Enum
 from typing import Any, Literal
+from weakref import WeakKeyDictionary
 
 import tensorplay as tp
 from tensorplay.distributed import distributed_core as dist
 from tensorplay.distributed import _functional_collectives as funcol
+from tensorplay.utils.weak import WeakTensorKeyDictionary
 
 __all__ = [
     "empty",
@@ -21,6 +23,8 @@ __all__ = [
     "set_backend",
     "get_backend",
     "get",
+    "put_signal",
+    "wait_signal",
     "set_signal_pad_size",
     "get_signal_pad_size",
     "get_mem_pool",
@@ -31,13 +35,14 @@ __all__ = [
 _group_enabled: set[str] = set()
 _test_enabled = False
 _test_groups: set[str] | None = None
-_tensor_handles: dict[tuple[int, str], "_SymmetricMemory"] = {}
-_symmetric_tensors: set[int] = set()
-_workspace: dict[str, tp.Tensor] = {}
+_tensor_handles = WeakTensorKeyDictionary()
+_allocation_started = False
+_workspace = WeakKeyDictionary()
 _backend: str | None = None
-_signal_pad_size = 0
+_DEFAULT_SIGNAL_PAD_SIZE = 32 * 72 * 4
+_signal_pad_size = _DEFAULT_SIGNAL_PAD_SIZE
 _mem_pools: dict[Any, object] = {}
-_backend_streams: dict[int, Any] = {}
+_backend_streams: dict[Any, Any] = {}
 _lock = threading.RLock()
 
 
@@ -94,26 +99,85 @@ def is_symm_mem_enabled_for_group(group_name: str) -> bool:
     name = _group_name(group_name)
     if _test_enabled:
         return _test_groups is None or name in _test_groups
-    return name in _group_enabled or any(group == name for _, group in _tensor_handles)
+    return name in _group_enabled
 
 
 class _SymmetricMemory:
-    signal_pad_size = 0
+    signal_pad_size = _DEFAULT_SIGNAL_PAD_SIZE
 
-    def __init__(self, tensor: tp.Tensor, group_name: str) -> None:
-        self.tensor = tensor
-        self.group_name = group_name
-        self.world_size = _group_size(group_name)
-        self.rank = _group_rank(None)
+    def __init__(self, tensor: tp.Tensor, group: Any) -> None:
+        # A handle owns the storage, never the weak key used to cache it.
+        self.tensor = tensor.detach()
+        self.group_name = _group_name(group)
+        self.world_size = _group_size(group)
+        self.rank = _group_rank(group)
         self.device = tensor.device
         self.offset = 0
         self.buffer_size = int(tensor.numel()) * int(tensor.element_size())
         self._signals: dict[int, int] = {}
+        self._buffers = [self.tensor]
+        self._pads = []
+        self.signal_pad_size = get_signal_pad_size()
+        if self.world_size > 1:
+            from ._cuda_ipc import map_peers
 
-    def barrier(self, channel: int = 0) -> None:
-        del channel
+            self._buffers, self._pads = map_peers(
+                self.tensor, group, self.get_backend(), self.signal_pad_size
+            )
+        elif self.device.type == "cuda":
+            self._pads = [_new_signal_pad(self.device, self.signal_pad_size)]
+
+    @property
+    def buffer_ptrs(self) -> list[int]:
+        return [tensor.data_ptr() for tensor in self._buffers]
+
+    @property
+    def signal_pad_ptrs(self) -> list[int]:
+        return [pad.data_ptr() for pad in self._pads]
+
+    def barrier(self, channel: int = 0, timeout_ms: int = 0) -> None:
+        if self._pads:
+            for peer in range(self.world_size):
+                if peer != self.rank:
+                    self.put_signal(peer, channel, timeout_ms)
+            for peer in range(self.world_size):
+                if peer != self.rank:
+                    self.wait_signal(peer, channel, timeout_ms)
+            return
         if self.world_size > 1:
             dist.barrier(group=self.group_name)
+
+    def _signal(self, peer, channel, timeout_ms, wait):
+        if not self._pads:
+            raise RuntimeError("Device signals require CUDA symmetric memory")
+        if peer < 0 or peer >= self.world_size:
+            raise ValueError("invalid peer")
+        if channel < 0 or channel >= self.signal_pad_size // (4 * self.world_size):
+            raise ValueError("signal channel is outside the signal pad")
+        if timeout_ms < 0:
+            raise ValueError("timeout_ms must be non-negative")
+        target, slot = (self.rank, peer) if wait else (peer, self.rank)
+        pad = self._pads[target]
+        tp._C._cuda._ipc_signal(
+            pad.untyped_storage(), channel * self.world_size + slot, wait, timeout_ms
+        )
+
+    def put_signal(self, dst_rank: int, channel: int = 0, timeout_ms: int = 0) -> None:
+        self._signal(dst_rank, channel, timeout_ms, False)
+
+    def wait_signal(self, src_rank: int, channel: int = 0, timeout_ms: int = 0) -> None:
+        self._signal(src_rank, channel, timeout_ms, True)
+
+    def get_signal_pad(self, peer: int, shape=None, dtype=None, storage_offset: int = 0) -> tp.Tensor:
+        if peer < 0 or peer >= len(self._pads):
+            raise ValueError("invalid signal pad peer")
+        dtype = tp.uint32 if dtype is None else dtype
+        capacity = self.signal_pad_size // dtype.itemsize
+        shape = (capacity,) if not shape else tuple(shape)
+        if storage_offset < 0 or any(dim < 0 for dim in shape) or storage_offset + math.prod(shape) > capacity:
+            raise ValueError("signal pad range exceeds its capacity")
+        result = tp.empty(0, dtype=dtype, device=self.device)
+        return result.set_(self._pads[peer].untyped_storage(), storage_offset, shape, ())
 
     def get_buffer(self, peer: int, shape: Sequence[int], dtype: Any, storage_offset: int = 0) -> tp.Tensor:
         if peer < 0 or peer >= self.world_size:
@@ -121,12 +185,16 @@ class _SymmetricMemory:
         shape = tuple(int(value) for value in shape)
         if any(value < 0 for value in shape):
             raise ValueError("buffer shape must be non-negative")
-        if dtype is not None and dtype != self.tensor.dtype:
+        dtype = self.tensor.dtype if dtype is None else dtype
+        if self.device.type != "cuda" and dtype != self.tensor.dtype:
             raise ValueError("buffer dtype must match the rendezvous tensor")
         size = math.prod(shape)
-        if storage_offset < 0 or storage_offset + size > self.tensor.numel():
+        if storage_offset < 0 or (storage_offset + size) * dtype.itemsize > self.buffer_size:
             raise ValueError("buffer range exceeds the rendezvous tensor")
-        view = self.tensor.view(-1)[storage_offset:storage_offset + size]
+        if dtype != self.tensor.dtype:
+            result = tp.empty(0, dtype=dtype, device=self.device)
+            return result.set_(self._buffers[peer].untyped_storage(), storage_offset, shape, ())
+        view = self._buffers[peer].view(-1)[storage_offset:storage_offset + size]
         return view.view(shape) if shape else view.reshape(())
 
     def get_remote_tensor(self, peer: int, shape: Sequence[int], dtype: Any) -> tp.Tensor:
@@ -137,18 +205,23 @@ class _SymmetricMemory:
 
 
 def get_symm_mem_workspace(group_name: str, min_size: int) -> _SymmetricMemory:
-    name = _group_name(group_name)
-    tensor = _workspace.get(name)
+    group = dist._resolve_group(group_name)
+    tensor = _workspace.get(group)
     current = 0 if tensor is None else int(tensor.numel()) * int(tensor.element_size())
     if tensor is None or current < min_size:
-        dtype = getattr(tp, "uint8", None)
-        tensor = tp.empty((max(1, int(min_size)),), dtype=dtype, device=getattr(tp, "device", lambda x: "cpu")("cpu"))
-        _workspace[name] = tensor
-        _symmetric_tensors.add(id(tensor))
-    return rendezvous(tensor, name)
+        device = "cuda" if group.backend == dist.Backend.NCCL else "cpu"
+        tensor = empty(max(1, int(min_size)), dtype=tp.uint8, device=device)
+        _workspace[group] = tensor
+    return rendezvous(tensor, group)
 
 
 def _get_backend_stream(priority: int = 0) -> Any:
+    if dist.is_initialized() and dist.get_backend() == dist.Backend.NCCL:
+        key = (tp.cuda.current_device(), priority)
+        with _lock:
+            if key not in _backend_streams:
+                _backend_streams[key] = tp.cuda.Stream(priority=priority)
+            return _backend_streams[key]
     return _backend_streams.setdefault(priority, None)
 
 
@@ -446,25 +519,44 @@ def _should_use_implicit_mempool() -> bool:
     return os.environ.get("TP_SYMM_MEM_IMPLICIT_POOL", "1") == "1"
 
 
+def _allocate(shape, dtype, device):
+    if device.type == "cuda" and _should_use_implicit_mempool():
+        pool = get_mem_pool(device)
+        with tp.cuda.use_mem_pool(pool, device=pool.id[1]):
+            return tp.empty(shape, dtype=dtype, device=device)
+    return tp.empty(shape, dtype=dtype, device=device)
+
+
+def _new_signal_pad(device, size):
+    if size < 4 or size % 4:
+        raise ValueError("The signal pad must contain whole 32-bit words")
+    return _allocate((size // 4,), tp.int32, device).zero_()
+
+
 def empty(*size: Any, dtype: Any | None = None, device: Any | None = None) -> tp.Tensor:
+    """Allocate storage for collective rendezvous, outside graph capture."""
+    global _allocation_started
     shape = tuple(size[0]) if len(size) == 1 and isinstance(size[0], Sequence) else tuple(size)
-    tensor = tp.empty(shape, dtype=dtype, device=device)
-    _symmetric_tensors.add(id(tensor))
+    device = tp.get_default_device() if device is None else tp.device(device)
+    tensor = _allocate(shape, dtype, device)
+    with _lock:
+        _allocation_started = True
+        _tensor_handles[tensor] = (threading.Lock(), WeakKeyDictionary())
     return tensor
 
 
 def rendezvous(tensor: tp.Tensor, group: Any) -> _SymmetricMemory:
+    """Collectively map the peer buffers once, then reuse the per-group handle."""
     if not is_symm_mem_tensor(tensor):
         raise ValueError("tensor was not allocated by symmetric memory")
-    name = _group_name(group)
-    if _group_size(group) > 1:
-        metadata = (tuple(tensor.shape), str(tensor.dtype), str(tensor.device))
-        gathered = [None] * _group_size(group)
-        dist.all_gather_object(gathered, metadata, group=group)
-        if any(value != metadata for value in gathered):
-            raise ValueError("all ranks must rendezvous with matching tensor metadata")
+    group = dist._resolve_group(group)
     with _lock:
-        return _tensor_handles.setdefault((id(tensor), name), _SymmetricMemory(tensor, name))
+        lock, handles = _tensor_handles[tensor]
+    with lock:
+        if group not in handles:
+            handles[group] = _SymmetricMemory(tensor, group)
+            _group_enabled.add(_group_name(group))
+        return handles[group]
 
 
 def is_nvshmem_available() -> bool:
@@ -475,25 +567,28 @@ def set_backend(name: Literal["NVSHMEM", "CUDA", "NCCL"]) -> None:
     global _backend
     if name not in {"NVSHMEM", "CUDA", "NCCL"}:
         raise ValueError(f"unsupported symmetric-memory backend {name!r}")
-    if _backend is not None and _backend != name and _symmetric_tensors:
+    if _allocation_started and (_backend or "CUDA") != name:
         raise RuntimeError("backend cannot change after allocation")
     _backend = name
 
 
 def get_backend(device: Any) -> str | None:
-    del device
+    if _backend is None and device is not None and tp.device(device).type == "cuda":
+        return "CUDA"
     return _backend
 
 
 def get_mempool_allocator(device: Any) -> Any:
-    return _mem_pools.setdefault(device, object())
+    pool = get_mem_pool(device)
+    return pool.allocator if tp.device(device).type == "cuda" else pool
 
 
 def set_signal_pad_size(size: int) -> None:
     global _signal_pad_size
     if size < 0:
         raise ValueError("signal pad size must be non-negative")
-    if _symmetric_tensors and size != _signal_pad_size:
+    size = int(size) or _DEFAULT_SIGNAL_PAD_SIZE
+    if _allocation_started and size != _signal_pad_size:
         raise RuntimeError("signal pad size must be set before allocation")
     _signal_pad_size = int(size)
     _SymmetricMemory.signal_pad_size = int(size)
@@ -504,26 +599,45 @@ def get_signal_pad_size() -> int:
 
 
 def get_mem_pool(device: Any) -> object:
-    return _mem_pools.setdefault(device, object())
+    """Use a private, non-lending CUDA pool with one allocation per segment."""
+    device = tp.device(device)
+    if device.type != "cuda":
+        return _mem_pools.setdefault(str(device), object())
+    index = device.index
+    if index is None or index < 0:
+        index = tp.cuda.current_device()
+    with _lock:
+        if index not in _mem_pools:
+            with tp.cuda.device(index):
+                _mem_pools[index] = tp.cuda.MemPool(use_on_oom=False, no_split=True)
+        return _mem_pools[index]
 
 
 def get(dst: tp.Tensor, hdl: _SymmetricMemory, peer: int, offset: int = 0) -> None:
     if peer < 0 or peer >= hdl.world_size or offset < 0:
         raise ValueError("invalid peer or offset")
-    size = dst.numel()
-    _copy_into(dst, hdl.tensor.view(-1)[offset:offset + size].view(dst.shape))
+    if dst.device != hdl.device or not dst.is_contiguous():
+        raise ValueError("get requires a contiguous destination on the handle device")
+    _copy_into(dst, hdl.get_buffer(peer, dst.shape, dst.dtype, offset))
 
 
 def put_signal(src: tp.Tensor, hdl: _SymmetricMemory, peer: int) -> None:
     if peer < 0 or peer >= hdl.world_size:
         raise ValueError("invalid peer")
-    _copy_into(hdl.tensor.view(src.shape), src)
-    hdl._signals[peer] = hdl._signals.get(peer, 0) + 1
+    if src.device != hdl.device:
+        raise ValueError("put_signal requires a source on the handle device")
+    _copy_into(hdl.get_buffer(peer, src.shape, src.dtype), src)
+    if hdl._pads:
+        hdl.put_signal(peer)
+    else:
+        hdl._signals[peer] = hdl._signals.get(peer, 0) + 1
 
 
 def wait_signal(hdl: _SymmetricMemory, peer: int) -> None:
-    if peer not in hdl._signals:
-        return
+    if hdl._pads:
+        hdl.wait_signal(peer)
+    elif hdl._signals.get(peer, 0):
+        hdl._signals[peer] -= 1
 
 
 def reduce_scatter_offset(input: tp.Tensor, out: list[tp.Tensor], group: Any, *, dim: int, offsets: list[int] | None = None, dst_ranks: list[int] | None = None, red_op: str = "sum") -> None:
@@ -573,7 +687,7 @@ def reduce_scatter_offset(input: tp.Tensor, out: list[tp.Tensor], group: Any, *,
 
 
 def is_symm_mem_tensor(tensor: tp.Tensor) -> bool:
-    return id(tensor) in _symmetric_tensors
+    return tensor in _tensor_handles
 
 
 def all_to_all_nd(input: tp.Tensor, out: tp.Tensor, scatter_dim: int, gather_dim: int, *, group: Any) -> None:

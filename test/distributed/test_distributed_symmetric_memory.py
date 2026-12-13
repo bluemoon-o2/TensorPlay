@@ -5,7 +5,9 @@ allocation registry, the selected backend and the signal-pad size).  Every test
 starts from a clean slate and the previous state is restored afterwards.
 """
 
+import gc
 from types import SimpleNamespace
+import weakref
 
 import pytest
 
@@ -23,6 +25,7 @@ from tensorplay.distributed._symmetric_memory import _shmem_triton_utils
 @pytest.fixture(autouse=True)
 def _fresh_state(monkeypatch, single_rank_group):
     saved = {
+        "started": symmetric._allocation_started,
         "backend": symmetric._backend,
         "pad": symmetric._signal_pad_size,
         "class_pad": symmetric._SymmetricMemory.signal_pad_size,
@@ -32,11 +35,10 @@ def _fresh_state(monkeypatch, single_rank_group):
         "streams": dict(symmetric._backend_streams),
     }
     symmetric._tensor_handles.clear()
-    symmetric._symmetric_tensors.clear()
+    symmetric._allocation_started = False
     symmetric._workspace.clear()
     symmetric._backend = None
-    symmetric._signal_pad_size = 0
-    symmetric._SymmetricMemory.signal_pad_size = 0
+    symmetric.set_signal_pad_size(0)
     symmetric._group_enabled.clear()
     symmetric._test_enabled = False
     symmetric._test_groups = None
@@ -44,7 +46,7 @@ def _fresh_state(monkeypatch, single_rank_group):
         yield
     finally:
         symmetric._tensor_handles.clear()
-        symmetric._symmetric_tensors.clear()
+        symmetric._allocation_started = saved["started"]
         symmetric._workspace.clear()
         symmetric._backend = saved["backend"]
         symmetric._signal_pad_size = saved["pad"]
@@ -169,6 +171,20 @@ def test_rendezvous_caches_handles_per_tensor_and_group():
     assert first.rank == 0
     assert first.buffer_size == 16
     assert first.get_backend() is None
+
+
+def test_rendezvous_cache_does_not_keep_allocations_alive():
+    tensor = symmetric.empty(4)
+    tensor.fill_(9)
+    original = weakref.ref(tensor)
+    handle = symmetric.rendezvous(tensor, dist.group.WORLD)
+    del tensor
+    gc.collect()
+    assert original() is None
+    assert not symmetric._tensor_handles
+    assert handle.get_buffer(0, (4,), tp.float32).tolist() == [9] * 4
+    with pytest.raises(RuntimeError, match="before allocation"):
+        symmetric.set_signal_pad_size(128)
 
 
 def test_rendezvous_marks_the_group_enabled():
@@ -798,11 +814,15 @@ def test_mempool_allocators_are_cached_per_device():
 
     assert pool is symmetric.get_mem_pool("cpu")
     assert pool is symmetric.get_mempool_allocator("cpu")
-    assert symmetric.get_mem_pool("cuda:0") is not pool
+    if tp.cuda.is_available():
+        gpu_pool = symmetric.get_mem_pool("cuda:0")
+        assert isinstance(gpu_pool, tp.cuda.MemPool)
+        assert gpu_pool is symmetric.get_mem_pool(tp.device("cuda:0"))
+        assert gpu_pool is not pool
 
 
 def test_signal_pad_size_round_trip():
-    assert symmetric.get_signal_pad_size() == 0
+    assert symmetric.get_signal_pad_size() == symmetric._SymmetricMemory.signal_pad_size > 0
 
     symmetric.set_signal_pad_size(4)
 
