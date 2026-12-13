@@ -1886,9 +1886,9 @@ def _worker_loop(
 # ---------------------------------------------------------------------------
 # Pin memory
 # ---------------------------------------------------------------------------
-def _pin_memory(data):
+def _pin_memory(data, device=None):
     if isinstance(data, Tensor):
-        return data.pin_memory()
+        return data.pin_memory(device) if device else data.pin_memory()
 
     if hasattr(data, "pin_memory"):
         return data.pin_memory()
@@ -1900,33 +1900,45 @@ def _pin_memory(data):
         try:
             if isinstance(data, MutableMapping):
                 clone = copy.copy(data)
-                clone.update({k: _pin_memory(sample) for k, sample in data.items()})
+                clone.update({k: _pin_memory(sample, device) for k, sample in data.items()})
                 return clone
             else:
-                return type(data)({k: _pin_memory(sample) for k, sample in data.items()})
+                return type(data)({k: _pin_memory(sample, device) for k, sample in data.items()})
         except TypeError:
-            return {k: _pin_memory(sample) for k, sample in data.items()}
+            return {k: _pin_memory(sample, device) for k, sample in data.items()}
 
     if isinstance(data, tuple):
         if hasattr(data, "_fields"):  # namedtuple
-            return type(data)(*(_pin_memory(sample) for sample in data))
-        return type(data)(_pin_memory(sample) for sample in data)
+            return type(data)(*(_pin_memory(sample, device) for sample in data))
+        return type(data)(_pin_memory(sample, device) for sample in data)
 
     if isinstance(data, Sequence):
         try:
             if isinstance(data, MutableSequence):
                 clone = copy.copy(data)
                 for i, item in enumerate(data):
-                    clone[i] = _pin_memory(item)
+                    clone[i] = _pin_memory(item, device)
                 return clone
-            return type(data)([_pin_memory(sample) for sample in data])
+            return type(data)([_pin_memory(sample, device) for sample in data])
         except TypeError:
-            return [_pin_memory(sample) for sample in data]
+            return [_pin_memory(sample, device) for sample in data]
 
     return data
 
 
-def _pin_memory_loop(in_queue, out_queue, done_event) -> None:
+def _pin_memory_loop(in_queue, out_queue, device, done_event) -> None:
+    # Keep the pinning copies from oversubscribing the CPU cores.
+    tp.set_num_threads(1)
+    if device:
+        try:
+            resolved = tp.device(device)
+            if resolved.type == "cuda" and tp.cuda.is_available():
+                tp.cuda.set_device(
+                    resolved.index if resolved.index >= 0
+                    else tp.cuda.current_device())
+        except (RuntimeError, ValueError, TypeError):
+            pass
+
     def do_one_step():
         try:
             r = in_queue.get(timeout=_MP_STATUS_CHECK_INTERVAL)
@@ -1935,9 +1947,10 @@ def _pin_memory_loop(in_queue, out_queue, done_event) -> None:
         idx, data = r
         if not done_event.is_set() and not isinstance(data, ExceptionWrapper):
             try:
-                data = _pin_memory(data)
+                data = _pin_memory(data, device)
             except Exception:
-                data = ExceptionWrapper(where="in pin memory thread")
+                data = ExceptionWrapper(
+                    where=f"in pin memory thread for device {device}")
             r = (idx, data)
         while not done_event.is_set():
             try:
@@ -2203,6 +2216,7 @@ class _MultiProcessDataLoaderIter(_BaseDataLoaderIter):
                 args=(
                     self._worker_result_queue,
                     self._data_queue,
+                    self._pin_memory_device,
                     self._pin_memory_thread_done_event,
                 ),
             )
@@ -2808,7 +2822,7 @@ class DataLoader(Generic[_T_co]):
         # Post-processing applied in the main process after a batch has been
         # skipped when no accelerator is available.
         if self.pin_memory and tp.cuda.is_available():
-            data = _pin_memory(data)
+            data = _pin_memory(data, self.pin_memory_device or None)
         return self._apply_device(data)
 
     def _apply_device(self, data: Any) -> Any:

@@ -525,6 +525,18 @@ class TestDataLoaderFunctional(unittest.TestCase):
         batches = [b.tolist() for b in td.DataLoader(_DS(12), batch_size=3, num_workers=2)]
         self.assertEqual(batches, [[[0], [1], [2]], [[3], [4], [5]], [[6], [7], [8]], [[9], [10], [11]]])
 
+    @unittest.skipUnless(tp.cuda.is_available(), "CUDA not available")
+    def test_pin_memory_device(self):
+        dataset = td.TensorDataset(tp.arange(16, dtype=tp.float32).reshape(8, 2))
+        for workers in (0, 2):
+            loader = td.DataLoader(
+                dataset, batch_size=4, num_workers=workers,
+                pin_memory=True, pin_memory_device="cuda:0")
+            for (batch,) in loader:
+                self.assertTrue(batch.is_pinned())
+                self.assertEqual(batch.device.type, "cpu")
+                self.assertEqual(tuple(batch.shape), (4, 2))
+
     def test_worker_init_fn_and_info(self):
         import multiprocessing
         manager = multiprocessing.Manager()
