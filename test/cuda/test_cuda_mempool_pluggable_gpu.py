@@ -140,6 +140,46 @@ def test_mempool_isolation_reuse_and_nested_contexts():
     gc.collect()
 
 
+def test_mempool_reuse_waits_for_recorded_streams():
+    pool = tp.cuda.MemPool()
+    stream = tp.cuda.Stream()
+    with tp.cuda.use_mem_pool(pool):
+        x = tp.empty(4096, device="cuda")
+        ptr = x.data_ptr()
+        # A second block keeps the allocation below from calling cudaMalloc.
+        spare = tp.empty_like(x)
+        del spare
+        with tp.cuda.stream(stream):
+            tp.cuda._sleep(500_000_000)
+            x.fill_(19)
+            finished = stream.record_event()
+        x.record_stream(stream)
+        del x
+        assert not finished.query()
+        replacement = tp.empty(4096, device="cuda")
+        assert replacement.data_ptr() != ptr
+        replacement.fill_(31)
+        stream.synchronize()
+        reused = tp.empty(4096, device="cuda")
+        assert reused.data_ptr() == ptr
+        assert replacement[0].item() == 31
+
+
+def test_dropped_mempool_is_freed_after_pending_stream():
+    pool = tp.cuda.MemPool()
+    stream = tp.cuda.Stream()
+    with tp.cuda.use_mem_pool(pool):
+        x = tp.empty(4096, device="cuda")
+        ptr = x.data_ptr()
+    with tp.cuda.stream(stream):
+        tp.cuda._sleep(100_000_000)
+        x.fill_(23)
+    x.record_stream(stream)
+    del x, pool
+    tp.cuda.empty_cache()
+    assert all(segment["address"] != ptr for segment in tp.cuda.memory_snapshot())
+
+
 def test_mempool_no_split_prevents_block_splitting():
     pool = tp.cuda.MemPool(no_split=True)
     with tp.cuda.use_mem_pool(pool):

@@ -680,6 +680,14 @@ struct alignas(64) DeviceAllocator {
 };
 
 class AllocatorState {
+    // The final recorded stream can outlive both the tensor and its pool
+    // handle. Retire backing segments under the device mutex, then run CUDA
+    // frees and custom allocator callbacks after unlocking.
+    struct RetiredPools {
+        std::vector<std::tuple<void*, size_t, int>> segments;
+        std::vector<std::pair<uint64_t, std::shared_ptr<CUDAPluggableAllocator>>> pools;
+    };
+
 public:
     static AllocatorState& instance() {
         // Deliberately leaked: DataPtr destructors can run during interpreter
@@ -699,7 +707,17 @@ public:
 
         uint64_t pool_target = 0;
         {
-            std::lock_guard<std::mutex> lock(dev.mutex);
+            std::unique_lock<std::mutex> lock(dev.mutex);
+            if (!dev.pending.empty() &&
+                global_active_captures_.load(std::memory_order_acquire) == 0) {
+                RetiredPools retired;
+                reclaimCompletedLocked(dev, retired);
+                if (!retired.pools.empty()) {
+                    lock.unlock();
+                    freeRetiredPools(device, retired);
+                    lock.lock();
+                }
+            }
             for (const auto& capture : dev.active_captures) {
                 if (capture.stream == allocation_stream) {
                     pool_target = capture.pool_id;
@@ -710,9 +728,6 @@ public:
                 pool_target = currentThreadMemPool(device);
             }
             if (pool_target == 0) {
-                if (global_active_captures_.load(std::memory_order_acquire) == 0) {
-                    reclaimCompletedLocked(dev);
-                }
                 if (auto block = takeCachedLocked(dev, rounded, allocation_stream)) {
                     activateLocked(dev, block, allocation_stream, nbytes);
                     return block;
@@ -970,6 +985,13 @@ public:
                 dev.stats.allocated_bytes[kStatAll].decrease(block->requested_size);
                 dev.stats.allocated_bytes[pool_idx].decrease(block->requested_size);
                 streams.assign(block->streams.begin(), block->streams.end());
+                // Graph-owned dependencies follow capture ordering. Recording
+                // independent runtime events into that capture is invalid.
+                if (block->pool_id != 0) {
+                    for (const auto& capture : dev.active_captures) {
+                        if (capture.pool_id == block->pool_id) streams.clear();
+                    }
+                }
                 allocation_stream = block->allocation_stream;
                 block->streams.clear();
                 prof::mem_record_free(block->ptr,
@@ -990,36 +1012,8 @@ public:
             streams.erase(std::remove(streams.begin(), streams.end(), allocation_stream),
                           streams.end());
 
-            if (block->pool_id != 0) {
-                std::vector<std::tuple<void*, size_t, int>> segments_to_free;
-                {
-                    std::lock_guard<std::mutex> lock(dev.mutex);
-                    auto pit = dev.pools.find(block->pool_id);
-                    if (pit == dev.pools.end()) return;
-                    const StatPool pool_idx = blockStatPool(block.get());
-                    dev.stats.active[kStatAll].decrease(1);
-                    dev.stats.active[pool_idx].decrease(1);
-                    dev.stats.active_bytes[kStatAll].decrease(block->size);
-                    dev.stats.active_bytes[pool_idx].decrease(block->size);
-                    insertGraphCachedLocked(pit->second, block);
-                    recordFreeCompleted(block);
-                    if (pit->second.pending_release) {
-                        tryReleasePendingPoolLocked(dev, block->pool_id, segments_to_free);
-                    }
-                }
-                freeSegmentsUnlocked(segments_to_free);
-                return;
-            }
-
             if (streams.empty()) {
-                std::lock_guard<std::mutex> lock(dev.mutex);
-                const StatPool pool_idx = blockStatPool(block.get());
-                dev.stats.active[kStatAll].decrease(1);
-                dev.stats.active[pool_idx].decrease(1);
-                dev.stats.active_bytes[kStatAll].decrease(block->size);
-                dev.stats.active_bytes[pool_idx].decrease(block->size);
-                recordFreeCompleted(block);
-                insertCachedLocked(dev, block);
+                completeFree(dev, block);
                 return;
             }
 
@@ -1051,16 +1045,10 @@ public:
                 if (cudaDeviceSynchronize() != cudaSuccess) return;
             }
 
-            std::lock_guard<std::mutex> lock(dev.mutex);
             if (block->events.empty()) {
-                const StatPool pool_idx = blockStatPool(block.get());
-                dev.stats.active[kStatAll].decrease(1);
-                dev.stats.active[pool_idx].decrease(1);
-                dev.stats.active_bytes[kStatAll].decrease(block->size);
-                dev.stats.active_bytes[pool_idx].decrease(block->size);
-                recordFreeCompleted(block);
-                insertCachedLocked(dev, block);
+                completeFree(dev, block);
             } else {
+                std::lock_guard<std::mutex> lock(dev.mutex);
                 dev.pending.push_back(block);
             }
         } catch (...) {
@@ -2121,7 +2109,51 @@ private:
                               block->pool_id, block->context_stack);
     }
 
-    void reclaimCompletedLocked(DeviceAllocator& dev) {
+    void freeRetiredPools(int device, const RetiredPools& retired) {
+        if (retired.pools.empty()) return;
+        {
+            std::lock_guard<std::mutex> lock(pool_registry_mutex_);
+            for (const auto& entry : retired.pools) pool_to_device_.erase(entry.first);
+        }
+        for (const auto& [id, allocator] : retired.pools) {
+            if (allocator) allocator->releasePool(device, id);
+        }
+        freeSegmentsUnlocked(retired.segments);
+    }
+
+    void completeFreeLocked(DeviceAllocator& dev, const std::shared_ptr<Block>& block,
+                            RetiredPools& retired) {
+        const StatPool pool_idx = blockStatPool(block.get());
+        dev.stats.active[kStatAll].decrease(1);
+        dev.stats.active[pool_idx].decrease(1);
+        dev.stats.active_bytes[kStatAll].decrease(block->size);
+        dev.stats.active_bytes[pool_idx].decrease(block->size);
+        recordFreeCompleted(block);
+        const uint64_t id = block->pool_id;
+        if (!id) {
+            insertCachedLocked(dev, block);
+            return;
+        }
+        auto& pool = dev.pools.at(id);
+        insertGraphCachedLocked(pool, block);
+        if (pool.pending_release) {
+            auto allocator = pool.custom_allocator;
+            if (tryReleasePendingPoolLocked(dev, id, retired.segments)) {
+                retired.pools.emplace_back(id, std::move(allocator));
+            }
+        }
+    }
+
+    void completeFree(DeviceAllocator& dev, const std::shared_ptr<Block>& block) {
+        RetiredPools retired;
+        {
+            std::lock_guard<std::mutex> lock(dev.mutex);
+            completeFreeLocked(dev, block, retired);
+        }
+        freeRetiredPools(dev.device, retired);
+    }
+
+    void reclaimCompletedLocked(DeviceAllocator& dev, RetiredPools& retired) {
         std::vector<cudaEvent_t> excess_events;
         size_t output = 0;
         for (size_t i = 0; i < dev.pending.size(); ++i) {
@@ -2145,13 +2177,7 @@ private:
                     dev.recycleEventLocked(event, excess_events);
                 }
                 block->events.clear();
-                const StatPool pool_idx = blockStatPool(block.get());
-                dev.stats.active[kStatAll].decrease(1);
-                dev.stats.active[pool_idx].decrease(1);
-                dev.stats.active_bytes[kStatAll].decrease(block->size);
-                dev.stats.active_bytes[pool_idx].decrease(block->size);
-                recordFreeCompleted(block);
-                insertCachedLocked(dev, block);
+                completeFreeLocked(dev, block, retired);
             } else {
                 dev.pending[output++] = block;
             }
@@ -2178,6 +2204,7 @@ private:
             }
         }
 
+        RetiredPools retired;
         std::vector<cudaEvent_t> excess_events;
         {
             std::lock_guard<std::mutex> lock(dev.mutex);
@@ -2186,16 +2213,11 @@ private:
                     dev.recycleEventLocked(event, excess_events);
                 }
                 block->events.clear();
-                const StatPool pool_idx = blockStatPool(block.get());
-                dev.stats.active[kStatAll].decrease(1);
-                dev.stats.active[pool_idx].decrease(1);
-                dev.stats.active_bytes[kStatAll].decrease(block->size);
-                dev.stats.active_bytes[pool_idx].decrease(block->size);
-                recordFreeCompleted(block);
-                insertCachedLocked(dev, block);
+                completeFreeLocked(dev, block, retired);
             }
         }
         destroyEventsUnlocked(device, excess_events);
+        freeRetiredPools(device, retired);
     }
 
     void drainAndFlushForOOM(DeviceAllocator& dev, int device) {
