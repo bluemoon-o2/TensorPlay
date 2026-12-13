@@ -243,3 +243,72 @@ def _split_ddp_worker(rank, tmp_path):
 def test_two_rank_split_ddp_and_trace(tmp_path):
     _needs_two_gpus()
     run_workers(tmp_path, _split_ddp_worker, tmp_path, timeout=120)
+
+
+def test_single_rank_nccl_mem_registration(tmp_path):
+    dist.init_process_group(
+        backend="nccl",
+        init_method=f"file://{tmp_path / 'rendezvous'}",
+        rank=0,
+        world_size=1,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        native = dist.group.WORLD.comm
+        if not native.supports_tensor_alloc():
+            pytest.skip("NCCL memory registration requires NCCL 2.19")
+        device = tp.device("cuda", tp.cuda.current_device())
+        pool = tp.cuda.MemPool(tp.cuda.NCCLMemAllocator(), no_split=True)
+        with tp.cuda.use_mem_pool(pool, device=device):
+            buffer = tp.arange(8, dtype=tp.float32, device="cuda")
+        assert buffer.tolist() == [float(i) for i in range(8)]
+
+        # Tensor registration is idempotent and survives a collective.
+        handle = native.register_mem(buffer)
+        assert handle > 0
+        assert native.register_mem(buffer) == handle
+        dist.all_reduce(buffer)
+        assert buffer.tolist() == [float(i) for i in range(8)]
+        native.deregister_mem(handle)
+        with pytest.raises(RuntimeError, match="Unknown"):
+            native.deregister_mem(handle)
+
+        # Pool registration covers every buffer the allocator owns.
+        native.register_mem_pool(pool)
+        dist.all_reduce(buffer)
+        assert buffer.tolist() == [float(i) for i in range(8)]
+        native.deregister_mem_pool(pool)
+
+        with pytest.raises(RuntimeError, match="CUDA"):
+            native.register_mem(tp.ones(4))
+        assert native.error() == ""
+    finally:
+        dist.destroy_process_group()
+
+
+def _registered_memory_worker(rank):
+    comm = dist.group.WORLD.comm
+    if not comm.supports_tensor_alloc():
+        return
+    device = tp.device("cuda", tp.cuda.current_device())
+    pool = tp.cuda.MemPool(tp.cuda.NCCLMemAllocator(), no_split=True)
+    with tp.cuda.use_mem_pool(pool, device=device):
+        buffer = tp.full((16,), float(rank + 1), dtype=tp.float32, device="cuda")
+
+    handle = comm.register_mem(buffer)
+    dist.all_reduce(buffer)
+    assert buffer.tolist() == [3.0] * 16
+    comm.deregister_mem(handle)
+
+    comm.register_mem_pool(pool)
+    dist.all_reduce(buffer)
+    assert buffer.tolist() == [6.0] * 16
+    comm.deregister_mem_pool(pool)
+    assert comm.error() == ""
+
+
+def test_two_rank_registered_memory(tmp_path):
+    _needs_two_gpus()
+    if not all(tp.cuda.can_device_access_peer(i, 1 - i) for i in range(2)):
+        pytest.skip("Requires bidirectional peer access")
+    run_workers(tmp_path, _registered_memory_worker)

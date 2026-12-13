@@ -48,6 +48,7 @@ __all__ = [
     "mem_get_info",
     "get_allocator_backend",
     "CUDAPluggableAllocator",
+    "NCCLMemAllocator",
     "change_current_allocator",
     "MemPool",
     "use_mem_pool",
@@ -726,6 +727,37 @@ class CUDAPluggableAllocator(_CUDAAllocator):
             raise AssertionError(f"free_fn '{free_fn_name}' resolved to NULL")
         self._cdll = cdll
         self._allocator = custom_fn(alloc_ptr, free_ptr)
+
+
+class NCCLMemAllocator(_CUDAAllocator):
+    r"""CUDA allocator backed by NCCL symmetric memory (``ncclMemAlloc``).
+
+    Buffers obtained through this allocator are shareable and can be
+    registered for zero-copy collectives::
+
+        pg = tensorplay.distributed.group.WORLD.comm
+        pool = tensorplay.cuda.MemPool(tensorplay.cuda.NCCLMemAllocator())
+        with tensorplay.cuda.use_mem_pool(pool):
+            buffer = tensorplay.empty(1024, device="cuda")
+        pg.register_mem_pool(pool)
+
+    The pool is a pass-through in this build: one buffer per allocation, so
+    re-register the pool after allocating more buffers.
+    """
+
+    def __init__(self):
+        dist = getattr(tensorplay._C, "_distributed", None)
+        create = getattr(dist, "_nccl_mem_allocator", None) if dist else None
+        supported = getattr(dist, "_nccl_mem_alloc_supported", None) if dist else None
+        if create is None or supported is None:
+            raise RuntimeError(
+                "NCCL memory allocation is not supported by this TensorPlay build"
+            )
+        if not supported():
+            raise RuntimeError(
+                "NCCL memory allocation requires NCCL 2.19 or newer"
+            )
+        self._allocator = create()
 
 
 def change_current_allocator(allocator) -> None:

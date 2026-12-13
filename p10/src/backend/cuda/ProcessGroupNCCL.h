@@ -71,6 +71,24 @@ public:
     void shutdown();
     void abort();
     void setTimeout(int64_t timeout_ms);
+
+    // User-buffer registration for zero-copy collectives (NCCL >= 2.19).
+    // Returns an opaque registration handle owned by this group.
+    uint64_t registerMem(const Tensor& tensor);
+    void deregisterMem(uint64_t handle);
+    // Registers every buffer currently owned by a private memory pool. A pool
+    // backed by the NCCL allocator reports its live allocations; a native pool
+    // reports its segments. Re-registering a pool picks up buffers allocated
+    // since the previous call; already registered addresses are skipped.
+    void registerMemPool(uint64_t pool_id, int device,
+                         std::shared_ptr<cuda::CUDAPluggableAllocator> allocator);
+    void deregisterMemPool(uint64_t pool_id, int device,
+                           std::shared_ptr<cuda::CUDAPluggableAllocator> allocator);
+
+    // Allocator backed by ncclMemAlloc/ncclMemFree for MemPool creation.
+    std::shared_ptr<cuda::CUDAPluggableAllocator> memAllocator();
+    // True when this build can allocate NCCL-registered buffers.
+    bool supportsTensorAlloc() const;
     int device() const;
     int rank() const;
     int size() const;

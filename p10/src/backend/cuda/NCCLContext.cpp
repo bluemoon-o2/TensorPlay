@@ -231,6 +231,7 @@ bool waitEventWithWatchdog(const cuda::CUDAEvent&, Comm, int64_t, bool,
 void* commRegister(Comm, void*, size_t) {
     TP_THROW(RuntimeError, "TensorPlay was built without collective support");
 }
+bool supportsUserBufferRegistration() { return false; }
 void commDeregister(Comm, void*) {}
 void* memAlloc(size_t) {
     TP_THROW(RuntimeError, "TensorPlay was built without collective support");
@@ -689,6 +690,15 @@ bool waitEventWithWatchdog(const cuda::CUDAEvent& event, Comm comm,
         std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
         if (sleep_us < 1000) sleep_us *= 2;
     }
+}
+
+bool supportsUserBufferRegistration() {
+#if defined(NCCL_VERSION_CODE) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 19, 0) && \
+    !defined(USE_RCCL)
+    return true;
+#else
+    return false;
+#endif
 }
 
 void* commRegister(Comm comm, void* ptr, size_t size) {

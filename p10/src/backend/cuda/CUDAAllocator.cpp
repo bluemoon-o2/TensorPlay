@@ -2964,6 +2964,16 @@ DataPtr CUDAPluggableAllocator::allocate(size_t nbytes, int device,
                    Device(DeviceType::CUDA, device));
 }
 
+std::vector<std::pair<void*, size_t>> CUDAPluggableAllocator::allocations() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::pair<void*, size_t>> out;
+    out.reserve(metadata_.size());
+    for (const auto& [ptr, meta] : metadata_) {
+        out.emplace_back(ptr, meta.size);
+    }
+    return out;
+}
+
 void CUDAPluggableAllocator::freePtr(void* ptr) noexcept {
     if (!ptr) return;
     PluggableAllocationMetadata meta;

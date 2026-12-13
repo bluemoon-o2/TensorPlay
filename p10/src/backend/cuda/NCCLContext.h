@@ -69,6 +69,7 @@ P10_API bool waitEventWithWatchdog(const cuda::CUDAEvent& event, Comm comm,
 #endif
 
 // User buffer registration for zero-copy collectives (NCCL >= 2.19).
+P10_API bool supportsUserBufferRegistration();
 P10_API void* commRegister(Comm comm, void* ptr, size_t size);
 P10_API void commDeregister(Comm comm, void* reg_handle);
 

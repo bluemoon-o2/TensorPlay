@@ -12,6 +12,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #ifdef USE_CUDA
 #include <cuda_runtime_api.h>
@@ -70,6 +71,11 @@ public:
 
     DataPtr allocate(size_t nbytes, int device, cudaStream_t stream);
     void freePtr(void* ptr) noexcept;
+
+    // Live (ptr, size) pairs owned by this allocator. A per-pool pluggable
+    // allocator is a pass-through in this build, so these are exactly the
+    // buffers that collectives can register for zero-copy access.
+    std::vector<std::pair<void*, size_t>> allocations() const;
 
 private:
     AllocFn alloc_fn_;

@@ -37,6 +37,13 @@ void init_nccl_process_group(py::module_& dist) {
     dist.def("_dump_nccl_trace", &nccl::dumpFlightRecorderJson, "only_active"_a = false, Release());
     dist.def("_nccl_supports_split", &nccl::supportsCommSplit);
 
+    // Allocator backed by ncclMemAlloc/ncclMemFree, for private MemPools that
+    // serve zero-copy collectives. Independent of any communicator.
+    dist.def("_nccl_mem_allocator", []() {
+        return nccl::createNcclMemAllocator();
+    }, Release());
+    dist.def("_nccl_mem_alloc_supported", &nccl::supportsUserBufferRegistration);
+
     py::class_<Work>(dist, "WorkNCCL")
         .def("is_completed", &Work::isCompleted, Release())
         .def("wait", &Work::wait, "timeout_ms"_a = -1, Release())
@@ -59,6 +66,23 @@ void init_nccl_process_group(py::module_& dist) {
         .def("shutdown", &PG::shutdown, Release())
         .def("abort", &PG::abort, Release())
         .def("error", &PG::error, Release())
+        .def_property_readonly("mem_allocator", &PG::memAllocator)
+        .def("supports_tensor_alloc", &PG::supportsTensorAlloc)
+        .def("register_mem", &PG::registerMem, "tensor"_a, Release())
+        .def("deregister_mem", &PG::deregisterMem, "handle"_a, Release())
+        .def("register_mem_pool", [](PG& pg, py::object pool) {
+            // Accept both the Python MemPool wrapper and the native handle.
+            if (py::hasattr(pool, "_pool")) pool = pool.attr("_pool");
+            auto& native = pool.cast<tensorplay::cuda::CUDAMemPool&>();
+            pg.registerMemPool(native.pool_id(), native.id().second,
+                               native.allocator());
+        }, "pool"_a)
+        .def("deregister_mem_pool", [](PG& pg, py::object pool) {
+            if (py::hasattr(pool, "_pool")) pool = pool.attr("_pool");
+            auto& native = pool.cast<tensorplay::cuda::CUDAMemPool&>();
+            pg.deregisterMemPool(native.pool_id(), native.id().second,
+                                 native.allocator());
+        }, "pool"_a)
         .def("all_reduce", [](PG& pg, const Tensor& tensor, int op, bool async, Copies copies) {
             return pg.allReduce(tensor, static_cast<Reduction>(op), async, std::move(copies));
         }, "tensor"_a, "op"_a, "async_op"_a, "copies"_a = Copies{}, Release())

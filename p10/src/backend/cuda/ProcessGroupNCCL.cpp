@@ -5,6 +5,7 @@
 #include "backend/cuda/CUDADevice.h"
 #include "CUDAGraph.h"
 #include "Exception.h"
+#include "MemorySnapshot.h"
 
 #include <algorithm>
 #include <chrono>
@@ -14,6 +15,7 @@
 #include <future>
 #include <limits>
 #include <sstream>
+#include <unordered_map>
 
 namespace tensorplay::nccl {
 namespace {
@@ -233,6 +235,20 @@ struct GroupState {
     bool closing = false;
     std::string error;
 
+    // User-buffer registrations for zero-copy collectives. `commRegister`
+    // handles belong to this communicator, so both maps are dropped whenever
+    // the communicator fails or is retired.
+    struct MemRegistration {
+        void* ptr = nullptr;
+        size_t size = 0;
+        void* handle = nullptr;
+        uint64_t pool_id = 0;
+    };
+    std::unordered_map<uint64_t, MemRegistration> mem_regs;
+    std::unordered_map<void*, uint64_t> mem_reg_by_ptr;
+    uint64_t next_mem_reg = 0;
+    std::shared_ptr<cuda::CUDAPluggableAllocator> mem_allocator;
+
     GroupState(std::string name, int device, int rank, int size, int64_t timeout)
         : name(std::move(name)), device(device), rank(rank), size(size),
           stream(cuda::getStreamFromPool(0, device)), timeout_ms(timeout) {
@@ -255,6 +271,36 @@ struct GroupState {
         TP_CHECK(comm && !closing, "NCCL process group has been shut down");
     }
 
+    // Caller holds `mutex`. Registering an address that is already covered is
+    // idempotent, so re-registering a pool after new allocations is safe.
+    uint64_t registerBufferLocked(void* ptr, size_t size, uint64_t pool_id) {
+        if (auto it = mem_reg_by_ptr.find(ptr); it != mem_reg_by_ptr.end()) {
+            const auto& reg = mem_regs.at(it->second);
+            TP_CHECK(size <= reg.size,
+                     "buffer at ", ptr, " is already registered with ",
+                     reg.size, " bytes, which does not cover ", size);
+            return it->second;
+        }
+        void* handle = commRegister(comm, ptr, size);
+        const uint64_t id = ++next_mem_reg;
+        mem_regs.emplace(id, MemRegistration{ptr, size, handle, pool_id});
+        mem_reg_by_ptr.emplace(ptr, id);
+        return id;
+    }
+
+    void deregisterBufferLocked(uint64_t id) {
+        auto it = mem_regs.find(id);
+        if (it == mem_regs.end()) return;
+        void* handle = it->second.handle;
+        mem_reg_by_ptr.erase(it->second.ptr);
+        mem_regs.erase(it);
+        try {
+            commDeregister(comm, handle);
+        } catch (const std::exception& e) {
+            TP_WARN("NCCL buffer deregistration failed: ", e.what());
+        }
+    }
+
     std::string describe(const CollectiveState& work) const {
         std::ostringstream out;
         out << "NCCL group " << name << " rank " << rank << " device " << device
@@ -272,6 +318,9 @@ struct GroupState {
             recordCollectiveEnd(work->trace, work.get() == culprit ? state : "aborted");
         }
         pending.clear();
+        // The abort below invalidates every registration handle.
+        mem_regs.clear();
+        mem_reg_by_ptr.clear();
         closing = true;
         changed.notify_all();
         if (Comm old = std::exchange(comm, nullptr)) {
@@ -559,6 +608,7 @@ void ProcessGroupNCCL::shutdown() {
     std::lock_guard<std::mutex> shutting_down(shutdown_mutex_);
     auto& group = *state_;
     Comm comm = nullptr;
+    std::vector<void*> reg_handles;
     {
         std::lock_guard<std::mutex> lock(group.mutex);
         group.closing = true;
@@ -568,6 +618,12 @@ void ProcessGroupNCCL::shutdown() {
             recordCollectiveEnd(work->trace, "aborted");
         }
         group.pending.clear();
+        for (const auto& [id, reg] : group.mem_regs) {
+            (void)id;
+            if (reg.handle) reg_handles.push_back(reg.handle);
+        }
+        group.mem_regs.clear();
+        group.mem_reg_by_ptr.clear();
         comm = std::exchange(group.comm, nullptr);
         group.changed.notify_all();
     }
@@ -582,9 +638,15 @@ void ProcessGroupNCCL::shutdown() {
     const int device = group.device;
     auto retired = std::make_shared<std::promise<void>>();
     auto future = retired->get_future();
-    std::thread([comm, device, retired] {
+    std::thread([comm, device, reg_handles, retired] {
         try {
             cuda::CUDAGuard guard(device);
+            for (void* handle : reg_handles) {
+                try {
+                    commDeregister(comm, handle);
+                } catch (...) {
+                }
+            }
             commAbort(comm);
         } catch (...) {
         }
@@ -607,6 +669,97 @@ void ProcessGroupNCCL::setTimeout(int64_t timeout_ms) {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->checkOpen();
     state_->timeout_ms = timeout_ms;
+}
+
+namespace {
+
+// Buffers currently owned by a private pool. A pool backed by a pluggable
+// allocator bypasses the caching allocator, so its live allocations are the
+// authoritative list; a native pool is described by its snapshotted segments.
+std::vector<std::pair<void*, size_t>> pool_ranges(
+    int device, uint64_t pool_id,
+    const std::shared_ptr<cuda::CUDAPluggableAllocator>& allocator) {
+    std::vector<std::pair<void*, size_t>> ranges;
+    if (allocator) {
+        ranges = allocator->allocations();
+        return ranges;
+    }
+    for (const auto& segment : cuda::memory_snapshot(device)) {
+        if (segment.pool_id == pool_id && segment.total_size > 0) {
+            ranges.emplace_back(segment.address, segment.total_size);
+        }
+    }
+    return ranges;
+}
+
+}  // namespace
+
+uint64_t ProcessGroupNCCL::registerMem(const Tensor& tensor) {
+    auto& group = *state_;
+    checkTensor(tensor, group.device);
+    const size_t size = static_cast<size_t>(tensor.numel()) * tensor.itemsize();
+    TP_CHECK(size > 0, "Cannot register an empty NCCL buffer");
+    cuda::CUDAGuard guard(group.device);
+    std::lock_guard<std::mutex> lock(group.mutex);
+    group.checkOpen();
+    return group.registerBufferLocked(tensor.data_ptr(), size, 0);
+}
+
+void ProcessGroupNCCL::deregisterMem(uint64_t handle) {
+    auto& group = *state_;
+    std::lock_guard<std::mutex> lock(group.mutex);
+    TP_CHECK(group.mem_regs.count(handle) != 0,
+             "Unknown NCCL memory registration handle ", handle);
+    group.deregisterBufferLocked(handle);
+}
+
+void ProcessGroupNCCL::registerMemPool(
+    uint64_t pool_id, int device,
+    std::shared_ptr<cuda::CUDAPluggableAllocator> allocator) {
+    auto& group = *state_;
+    TP_CHECK(pool_id != 0, "register_mem_pool requires a private memory pool");
+    TP_CHECK(device == group.device,
+             "Memory pool lives on cuda:", device, " but the group is on cuda:",
+             group.device);
+    cuda::CUDAGuard guard(group.device);
+    const auto ranges = pool_ranges(group.device, pool_id, allocator);
+    std::lock_guard<std::mutex> lock(group.mutex);
+    group.checkOpen();
+    for (const auto& [ptr, size] : ranges) {
+        if (ptr && size) group.registerBufferLocked(ptr, size, pool_id);
+    }
+}
+
+void ProcessGroupNCCL::deregisterMemPool(
+    uint64_t pool_id, int device,
+    std::shared_ptr<cuda::CUDAPluggableAllocator>) {
+    auto& group = *state_;
+    TP_CHECK(device == group.device,
+             "Memory pool lives on cuda:", device, " but the group is on cuda:",
+             group.device);
+    cuda::CUDAGuard guard(group.device);
+    std::lock_guard<std::mutex> lock(group.mutex);
+    std::vector<uint64_t> ids;
+    for (const auto& [id, reg] : group.mem_regs) {
+        if (reg.pool_id == pool_id) ids.push_back(id);
+    }
+    for (uint64_t id : ids) group.deregisterBufferLocked(id);
+}
+
+std::shared_ptr<cuda::CUDAPluggableAllocator> ProcessGroupNCCL::memAllocator() {
+    TP_CHECK(supportsTensorAlloc(),
+             "The NCCL memory allocator requires NCCL 2.19 or newer");
+    auto& group = *state_;
+    std::lock_guard<std::mutex> lock(group.mutex);
+    group.checkOpen();
+    if (!group.mem_allocator) {
+        group.mem_allocator = createNcclMemAllocator();
+    }
+    return group.mem_allocator;
+}
+
+bool ProcessGroupNCCL::supportsTensorAlloc() const {
+    return supportsUserBufferRegistration();
 }
 
 int ProcessGroupNCCL::device() const { return state_->device; }

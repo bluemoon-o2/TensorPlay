@@ -1151,6 +1151,7 @@ __all__ = [
     "AcceleratorError",
     "CUDAGraph",
     "CUDAPluggableAllocator",
+    "NCCLMemAllocator",
     "CudaError",
     "DeferredCudaCallError",
     "Event",
