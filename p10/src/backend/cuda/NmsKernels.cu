@@ -155,12 +155,19 @@ Tensor nms_cuda(const Tensor& boxes, const Tensor& scores, double iou_threshold)
         }
     }
     // Greedy walk over the bitmask rows on the host (cheap: n^2/64 bit tests).
+    // The copies must be ordered on the calling stream: a synchronous
+    // cudaMemcpy runs on the legacy default stream and would not wait for
+    // the kernels above when the caller uses a non-blocking stream.
+    const auto stream = getCurrentCUDAStream();
     std::vector<uint64_t> host_mask(n * words_per_row);
-    cudaMemcpy(host_mask.data(), mask.data_ptr<int64_t>(),
-               sizeof(uint64_t) * host_mask.size(), cudaMemcpyDeviceToHost);
+    checkCuda(cudaMemcpyAsync(host_mask.data(), mask.data_ptr<int64_t>(),
+               sizeof(uint64_t) * host_mask.size(), cudaMemcpyDeviceToHost,
+               stream.stream()), "nms mask D2H");
     std::vector<int64_t> host_order(n);
-    cudaMemcpy(host_order.data(), order.data_ptr<int64_t>(), sizeof(int64_t) * n,
-               cudaMemcpyDeviceToHost);
+    checkCuda(cudaMemcpyAsync(host_order.data(), order.data_ptr<int64_t>(),
+               sizeof(int64_t) * n, cudaMemcpyDeviceToHost, stream.stream()),
+               "nms order D2H");
+    stream.synchronize();
     // Greedy walk: the surviving set is one bit per box, and a row clears the
     // words it covers, so a step costs a word per sixty-four candidates
     // instead of a test per candidate.
@@ -186,8 +193,11 @@ Tensor nms_cuda(const Tensor& boxes, const Tensor& scores, double iou_threshold)
     }
     Tensor out = Tensor::empty({static_cast<int64_t>(keep.size())}, DType::Int64, bc.device());
     if (!keep.empty()) {
-        cudaMemcpy(out.data_ptr<int64_t>(), keep.data(),
-                   sizeof(int64_t) * keep.size(), cudaMemcpyHostToDevice);
+        checkCuda(cudaMemcpyAsync(out.data_ptr<int64_t>(), keep.data(),
+                   sizeof(int64_t) * keep.size(), cudaMemcpyHostToDevice,
+                   stream.stream()), "nms keep H2D");
+        // keep is stack storage; the pageable source must outlive the copy.
+        stream.synchronize();
     }
     return out;
 }
