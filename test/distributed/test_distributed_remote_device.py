@@ -47,11 +47,15 @@ def test_a_rank_specification_is_normalized():
     assert repr(device) == "rank:2/cuda:1"
 
 
-def test_a_rank_without_an_index_gets_device_zero():
+def test_a_rank_without_an_index_defers_to_the_remote_current_device():
     device = _remote_device("rank:0/cuda")
 
     assert device.rank() == 0
-    assert device.device() == tp.device("cuda:0")
+    # An unindexed accelerator keeps the current-device marker; the remote
+    # rank resolves it against its own device when the tensor is created.
+    assert device.device() == tp.device("cuda")
+    assert device.device().index is None or device.device().index < 0
+    assert repr(device) == "rank:0/cuda"
 
 
 def test_a_worker_owns_its_device():
