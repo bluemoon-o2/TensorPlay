@@ -111,6 +111,47 @@ def test_single_rank_native_group(tmp_path):
         dist.destroy_process_group()
 
 
+def test_single_rank_graph_capture(tmp_path):
+    dist.init_process_group(
+        backend="nccl",
+        init_method=f"file://{tmp_path / 'rendezvous'}",
+        rank=0,
+        world_size=1,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        t = tp.full((4,), 5.0, device="cuda")
+        dist.all_reduce(t)  # establish the communicator outside capture
+        graph = tp.cuda.CUDAGraph()
+        with tp.cuda.graph(graph):
+            dist.all_reduce(t, async_op=True)
+        t.fill_(7.0)
+        graph.replay()
+        tp.cuda.synchronize()
+        assert t.tolist() == [7.0] * 4
+    finally:
+        dist.destroy_process_group()
+
+
+def _graph_worker(rank):
+    t = tp.full((4,), float(rank + 1), device="cuda")
+    dist.all_reduce(t)  # warmup: connection setup cannot be captured
+    assert t.tolist() == [3.0] * 4
+    graph = tp.cuda.CUDAGraph()
+    with tp.cuda.graph(graph):
+        dist.all_reduce(t, async_op=True)
+    for _ in range(2):
+        t.fill_(float(rank + 1))
+        graph.replay()
+        tp.cuda.synchronize()
+        assert t.tolist() == [3.0] * 4
+
+
+def test_two_rank_graph_capture(tmp_path):
+    _needs_two_gpus()
+    run_workers(tmp_path, _graph_worker, timeout=120)
+
+
 def _watchdog_timeout_worker(rank):
     if rank == 1:
         # The absent peer: never join the collective, then leave.
