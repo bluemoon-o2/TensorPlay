@@ -1182,6 +1182,21 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
     return self;
 }
 
+// Stream-ordered single-element D2H: a synchronous cudaMemcpy would run
+// on the legacy default stream, which does not wait for work queued on
+// non-blocking pool streams (custom caller streams, communication streams),
+// and could read the element before pending kernels produce it.
+template <typename T>
+T item_sync_copy(const void* src) {
+    T v;
+    const auto stream = getCurrentCUDAStream();
+    checkCuda(cudaMemcpyAsync(&v, src, sizeof(T), cudaMemcpyDeviceToHost,
+                              stream.stream()),
+              "item D2H");
+    stream.synchronize();
+    return v;
+}
+
 // Extract the single element of a 1-element device tensor.  The value is
 // staged through a synchronous device-to-host copy so the result reflects all
 // work queued on the current stream.
@@ -1206,92 +1221,92 @@ Scalar item_cuda(const Tensor& self) {
     // irrelevant and data_ptr() already includes the storage offset.
     switch (impl->dtype()) {
         case DType::Float32: {
-            float v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            float v = item_sync_copy<float>(src);
             return Scalar(static_cast<double>(v));
         }
         case DType::Float64: {
-            double v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            double v = item_sync_copy<double>(src);
             return Scalar(v);
         }
         case DType::Float16: {
-            Half v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            Half v = item_sync_copy<Half>(src);
             return Scalar(static_cast<float>(v));
         }
         case DType::BFloat16: {
-            BFloat16 v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            BFloat16 v = item_sync_copy<BFloat16>(src);
             return Scalar(static_cast<float>(v));
         }
         case DType::Float8_e4m3fn: {
-            Float8_e4m3fn v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            Float8_e4m3fn v = item_sync_copy<Float8_e4m3fn>(src);
             return Scalar(static_cast<float>(v));
         }
         case DType::Float8_e5m2: {
-            Float8_e5m2 v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            Float8_e5m2 v = item_sync_copy<Float8_e5m2>(src);
             return Scalar(static_cast<float>(v));
         }
         case DType::Float8_e4m3fnuz: {
-            Float8_e4m3fnuz v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            Float8_e4m3fnuz v = item_sync_copy<Float8_e4m3fnuz>(src);
             return Scalar(static_cast<float>(v));
         }
         case DType::Float8_e5m2fnuz: {
-            Float8_e5m2fnuz v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            Float8_e5m2fnuz v = item_sync_copy<Float8_e5m2fnuz>(src);
             return Scalar(static_cast<float>(v));
         }
         case DType::Float8_e8m0fnu: {
-            Float8_e8m0fnu v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            Float8_e8m0fnu v = item_sync_copy<Float8_e8m0fnu>(src);
             return Scalar(static_cast<float>(v));
         }
         case DType::Int8: {
-            int8_t v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            int8_t v = item_sync_copy<int8_t>(src);
             return Scalar(static_cast<int64_t>(v));
         }
         case DType::Int16: {
-            int16_t v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            int16_t v = item_sync_copy<int16_t>(src);
             return Scalar(static_cast<int64_t>(v));
         }
         case DType::Int32: {
-            int32_t v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            int32_t v = item_sync_copy<int32_t>(src);
             return Scalar(static_cast<int64_t>(v));
         }
         case DType::Int64: {
-            int64_t v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            int64_t v = item_sync_copy<int64_t>(src);
             return Scalar(v);
         }
         case DType::UInt8: {
-            uint8_t v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            uint8_t v = item_sync_copy<uint8_t>(src);
             return Scalar(static_cast<uint64_t>(v));
         }
         case DType::UInt16: {
-            uint16_t v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            uint16_t v = item_sync_copy<uint16_t>(src);
             return Scalar(static_cast<uint64_t>(v));
         }
         case DType::UInt32: {
-            uint32_t v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            uint32_t v = item_sync_copy<uint32_t>(src);
             return Scalar(static_cast<uint64_t>(v));
         }
         case DType::UInt64: {
-            uint64_t v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            uint64_t v = item_sync_copy<uint64_t>(src);
             return Scalar(v);
         }
         case DType::Bool: {
-            bool v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            bool v = item_sync_copy<bool>(src);
             return Scalar(v);
         }
         case DType::ComplexHalf: {
-            tensorplay::complex<Half> v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            tensorplay::complex<Half> v = item_sync_copy<tensorplay::complex<Half>>(src);
             return Scalar(tensorplay::complex<float>(static_cast<float>(v.real()),
                                                      static_cast<float>(v.imag())));
         }
         case DType::ComplexFloat: {
-            tensorplay::complex<float> v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            tensorplay::complex<float> v = item_sync_copy<tensorplay::complex<float>>(src);
             return Scalar(tensorplay::complex<float>(v.real(), v.imag()));
         }
         case DType::ComplexDouble: {
-            tensorplay::complex<double> v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            tensorplay::complex<double> v = item_sync_copy<tensorplay::complex<double>>(src);
             return Scalar(tensorplay::complex<double>(v.real(), v.imag()));
         }
         case DType::BComplex32: {
-            tensorplay::complex<BFloat16> v; checkCuda(cudaMemcpy(&v, src, sizeof(v), cudaMemcpyDeviceToHost), "item D2H");
+            tensorplay::complex<BFloat16> v = item_sync_copy<tensorplay::complex<BFloat16>>(src);
             return Scalar(tensorplay::complex<float>(static_cast<float>(v.real()),
                                                      static_cast<float>(v.imag())));
         }
