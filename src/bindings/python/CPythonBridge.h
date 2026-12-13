@@ -229,6 +229,10 @@ std::optional<Generator> tpx_py_opt_generator(PyObject* obj);
 Storage tpx_py_storage(PyObject* obj);
 Device tpx_py_device(PyObject* obj);
 std::optional<Device> tpx_py_opt_device(PyObject* obj);
+// Device strings from user code: an accelerator spelled without an index
+// keeps the "current device" marker (-1) instead of naming the first slot,
+// so factories and transfers resolve it against the calling thread's device.
+Device tpx_device_from_string(const std::string& text);
 std::vector<int64_t> tpx_py_intlist(PyObject* obj);
 std::vector<double> tpx_py_doublelist(PyObject* obj);
 // Fixed-width bool lists (`bool[3] output_mask` and friends).

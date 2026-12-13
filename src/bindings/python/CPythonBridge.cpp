@@ -1578,6 +1578,18 @@ Storage tpx_py_storage(PyObject* obj) {
         cast_error(obj, "a Storage");
     }
 }
+Device tpx_device_from_string(const std::string& text) {
+    Device device(text);
+    // The C++ parser names the first slot for an unindexed accelerator; user
+    // code instead means "the device this thread is using". Keep the -1
+    // marker the bare DeviceType path already produces and let the runtime
+    // resolve it where storage is allocated or a transfer targets it.
+    if (device.is_cuda() && text.find(':') == std::string::npos) {
+        return Device(DeviceType::CUDA, -1);
+    }
+    return device;
+}
+
 Device tpx_py_device(PyObject* obj) {
     // A missing argument reaches the unpackers as a null slot; the type
     // probe below would dereference it.
@@ -1590,7 +1602,7 @@ Device tpx_py_device(PyObject* obj) {
             PyErr_Clear();
             throw std::invalid_argument("expected a Device or device string");
         }
-        return Device(std::string(text));
+        return tpx_device_from_string(text);
     }
     try {
         return py::cast<Device>(py::reinterpret_borrow<py::object>(obj));

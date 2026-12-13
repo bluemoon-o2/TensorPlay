@@ -1,4 +1,5 @@
 #include "python_bindings.h"
+#include "CPythonBridge.h"
 #include "tensorplay/ops/Config.h"
 #include "Context.h"
 #include "Device.h" // For Device class and cuda namespace declarations
@@ -275,7 +276,7 @@ void init_device(py::module_& m) {
                     "device() takes a str, a Device, a (type, index) pair, or "
                     "a type and index");
             }
-            new (&self) Device(spelling);
+            new (&self) Device(tensorplay::python_c::tpx_device_from_string(spelling));
         })
         .def_property_readonly("type", [](const Device& d) {
             return tensorplay::device_type_name(d.type());

@@ -5,6 +5,7 @@
 #include "tensorplay/ops/TPXOpsGenerated.h"
 namespace ops = tensorplay::tpx::ops;
 #include "TensorImpl.h"
+#include "CUDARuntime.h"
 #include "PrivateUse1Hooks.h"
 #include "Storage.h"
 #include "Quantizer.h"
@@ -1567,6 +1568,14 @@ Tensor Tensor::to(DType dtype, bool non_blocking, bool copy) const {
 }
 
 Tensor Tensor::to(Device device, bool non_blocking, bool copy) const {
+#ifdef USE_CUDA
+    // An unindexed CUDA target means the calling thread's current device;
+    // resolve it before the identity check so a same-device transfer stays
+    // a no-op instead of allocating a fresh copy.
+    if (device.is_cuda() && device.index() < 0) {
+        device = Device(DeviceType::CUDA, cuda::currentDevice());
+    }
+#endif
     if (impl_ && (impl::python_dispatch_active() || is_batched())) {
         return detail::redispatch_to_device_method(
             *this, device, this->dtype(), non_blocking, copy, std::nullopt);
@@ -1608,6 +1617,11 @@ Tensor Tensor::to(Device device, bool non_blocking, bool copy) const {
 }
 
 Tensor Tensor::to(Device device, DType dtype, bool non_blocking, bool copy) const {
+#ifdef USE_CUDA
+    if (device.is_cuda() && device.index() < 0) {
+        device = Device(DeviceType::CUDA, cuda::currentDevice());
+    }
+#endif
     if (impl_ && (impl::python_dispatch_active() || is_batched())) {
         return detail::redispatch_to_device_method(
             *this, device, dtype, non_blocking, copy, std::nullopt);
