@@ -275,6 +275,9 @@ void groupStart() {
 void groupEnd() {
     TP_THROW(RuntimeError, "TensorPlay was built without collective support");
 }
+bool groupEndPending() {
+    TP_THROW(RuntimeError, "TensorPlay was built without collective support");
+}
 void allToAllSingleEqualSplit(const void*, void*, size_t, DType, Comm, void*) {
     TP_THROW(RuntimeError, "TensorPlay was built without collective support");
 }
@@ -892,6 +895,12 @@ void recv(void* buffer, size_t count, DType dtype, int peer,
 
 void groupStart() { checkNccl(ncclGroupStart(), "ncclGroupStart"); }
 void groupEnd() { checkNccl(ncclGroupEnd(), "ncclGroupEnd"); }
+
+bool groupEndPending() {
+    const ncclResult_t result = ncclGroupEnd();
+    checkNccl(result, "ncclGroupEnd");
+    return isInProgressCode(static_cast<int>(result));
+}
 
 void allToAllSingleEqualSplit(const void* sendbuff, void* recvbuff,
                               size_t count_total, DType dtype, Comm comm,

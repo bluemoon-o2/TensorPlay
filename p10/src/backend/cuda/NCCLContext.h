@@ -120,6 +120,11 @@ P10_API void recv(void* buffer, size_t count, DType dtype, int peer,
 // NCCL group.
 P10_API void groupStart();
 P10_API void groupEnd();
+// Group end that reports whether the launch is still being scheduled
+// (nonblocking mode). The return code is the authoritative signal: the
+// communicator async state can still read the previous group's success
+// until the new group registers.
+P10_API bool groupEndPending();
 
 P10_API void allToAllSingleEqualSplit(const void* sendbuff, void* recvbuff,
                                       size_t count_total, DType dtype,

@@ -178,11 +178,10 @@ void launch(const Collective& op, Comm comm, void* stream, int size) {
     }
 }
 
-void launchBatch(const std::vector<Collective>& ops, Comm comm, void* stream, int size) {
-    if (ops.size() == 1) {
-        launch(ops.front(), comm, stream, size);
-        return;
-    }
+// Returns whether the launch is still being scheduled. Every batch runs
+// inside an explicit group so the group-end code covers single operations
+// too; it is the only race-free signal of launch state at submission time.
+bool launchBatch(const std::vector<Collective>& ops, Comm comm, void* stream, int size) {
     groupStart();
     try {
         for (const auto& op : ops) launch(op, comm, stream, size);
@@ -190,7 +189,7 @@ void launchBatch(const std::vector<Collective>& ops, Comm comm, void* stream, in
         try { groupEnd(); } catch (...) {}
         throw;
     }
-    groupEnd();
+    return groupEndPending();
 }
 
 } // namespace
@@ -205,12 +204,6 @@ struct CollectiveState {
     bool barrier = false;
     bool captured = false;
     bool completed = false;
-    // A nonblocking launch can still be scheduling its kernels when the
-    // submission returns. The end event (and any output copies) must follow
-    // those kernels on the communication stream, so they stay deferred here
-    // until the watchdog observes the launch has settled.
-    bool launched = false;
-    OutputCopies copies;
 };
 
 struct GroupState {
@@ -290,28 +283,10 @@ struct GroupState {
         if (pending.empty() || !error.empty() || cuda::isCapturing()) return;
         try {
             checkAsyncError(comm);
-            // The communicator reports one async state for every submission:
-            // once it leaves ncclInProgress, all earlier launches have
-            // settled and their kernels sit on the ordered stream. Record
-            // the deferred output copies and end events in submission order
-            // before querying completion.
-            if (!pending.front()->launched &&
-                !isInProgressCode(commGetAsyncError(comm))) {
-                cuda::CUDAGuard guard(device);
-                cuda::CUDAStreamGuard stream_guard(stream);
-                for (auto& work : pending) {
-                    if (work->launched) break;
-                    for (auto& copy : work->copies) copy.first.copy_(copy.second);
-                    work->copies.clear();
-                    work->end.record(stream);
-                    work->launched = true;
-                }
-            }
             // All ordinary operations end on the same ordered stream. Stop at
             // the first incomplete event, but check deadlines independently
             // because the timeout can change between submissions.
-            while (!pending.empty() && pending.front()->launched &&
-                   pending.front()->end.query()) {
+            while (!pending.empty() && pending.front()->end.query()) {
                 const auto& work = pending.front();
                 work->completed = true;
                 recordCollectiveEnd(work->trace);
@@ -372,20 +347,6 @@ bool WorkNCCL::wait(int64_t timeout_ms) const {
             if (work_->completed || !group_->error.empty()) break;
             if (timeout_ms >= 0 && Clock::now() - work_->start >= Milliseconds(timeout_ms)) {
                 group_->timeout(*work_, timeout_ms);
-                break;
-            }
-            group_->changed.wait_for(lock, Milliseconds(1));
-        }
-    } else if (!work_->captured) {
-        // The caller stream can only wait on an event that exists. When the
-        // launch has not settled yet, wait for the watchdog to record it;
-        // completion itself stays on the stream.
-        std::unique_lock<std::mutex> lock(group_->mutex);
-        while (!work_->launched && group_->error.empty()) {
-            group_->poll();
-            if (work_->launched || !group_->error.empty()) break;
-            if (Clock::now() - work_->start >= Milliseconds(work_->timeout_ms)) {
-                group_->timeout(*work_, work_->timeout_ms);
                 break;
             }
             group_->changed.wait_for(lock, Milliseconds(1));
@@ -494,34 +455,37 @@ WorkNCCL ProcessGroupNCCL::run(std::vector<Collective> ops, bool async_op,
             cuda::CUDAStreamGuard stream_guard(stream);
             // Accessing storage under the stream guard registers every input
             // and output on the communication stream, including temporaries.
-            launchBatch(ops, group.comm, reinterpret_cast<void*>(stream.stream()), group.size);
-            // A nonblocking group end can return while the kernels are still
-            // being scheduled. The end event and output copies must follow
-            // those kernels on the stream, so a launch that has not settled
-            // yet leaves them to the watchdog. Only a captured launch must
-            // settle inside the capture itself; its connections are already
-            // established by the warmup outside capture.
-            int code = commGetAsyncError(group.comm);
-            if (work->captured) {
-                while (isInProgressCode(code)) {
+            bool pending = launchBatch(ops, group.comm,
+                                       reinterpret_cast<void*>(stream.stream()), group.size);
+            // The end event and output copies must follow the kernels on the
+            // stream, and the next submission needs this launch settled, so
+            // wait for the scheduler here. The group-end code told us whether
+            // a wait is needed; once it reported inProgress the async state
+            // tracks this launch, so polling it cannot read a stale success.
+            // A captured launch must settle inside the capture itself.
+            if (pending) {
+                for (;;) {
+                    const int code = commGetAsyncError(group.comm);
+                    if (!isInProgressCode(code)) {
+                        TP_CHECK(!code, "Asynchronous NCCL error: ", errorString(code));
+                        break;
+                    }
                     if (Clock::now() - work->start >= Milliseconds(work->timeout_ms)) {
                         recordCollectiveEnd(work->trace, "timeout");
                         group.timeout(*work, work->timeout_ms);
-                        TP_THROW(RuntimeError, group.error);
+                        if (work->captured) TP_THROW(RuntimeError, group.error);
+                        // An async submission hands back the failed handle:
+                        // wait() and is_completed() surface the error, and the
+                        // next submission refuses through checkOpen().
+                        WorkNCCL failed(state_, std::move(work));
+                        if (!async_op) failed.wait();
+                        return failed;
                     }
                     std::this_thread::sleep_for(std::chrono::microseconds(50));
-                    code = commGetAsyncError(group.comm);
                 }
             }
-            TP_CHECK(!code || isInProgressCode(code),
-                     "Asynchronous NCCL error: ", errorString(code));
-            if (!isInProgressCode(code)) {
-                for (auto& copy : copies) copy.first.copy_(copy.second);
-                work->end.record(stream);
-                work->launched = true;
-            } else {
-                work->copies = std::move(copies);
-            }
+            for (auto& copy : copies) copy.first.copy_(copy.second);
+            work->end.record(stream);
             if (work->captured) {
                 recordCollectiveEnd(work->trace, "captured");
             } else {
@@ -580,12 +544,11 @@ void ProcessGroupNCCL::shutdown() {
         group.closing = true;
         group.changed.notify_all();
     }
+    // Retire forcefully: a graceful destroy can block on a peer that is
+    // itself tearing down, or on captured graphs still referencing the
+    // communicator. The abort clears pending work, so the watchdog exits.
+    abort();
     if (watchdog_.joinable()) watchdog_.join();
-    std::lock_guard<std::mutex> lock(group.mutex);
-    if (group.comm) {
-        cuda::CUDAGuard guard(group.device);
-        commDestroy(std::exchange(group.comm, nullptr));
-    }
 }
 
 void ProcessGroupNCCL::abort() {
