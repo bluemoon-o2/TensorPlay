@@ -205,6 +205,12 @@ struct CollectiveState {
     bool barrier = false;
     bool captured = false;
     bool completed = false;
+    // A nonblocking launch can still be scheduling its kernels when the
+    // submission returns. The end event (and any output copies) must follow
+    // those kernels on the communication stream, so they stay deferred here
+    // until the watchdog observes the launch has settled.
+    bool launched = false;
+    OutputCopies copies;
 };
 
 struct GroupState {
@@ -284,10 +290,28 @@ struct GroupState {
         if (pending.empty() || !error.empty() || cuda::isCapturing()) return;
         try {
             checkAsyncError(comm);
+            // The communicator reports one async state for every submission:
+            // once it leaves ncclInProgress, all earlier launches have
+            // settled and their kernels sit on the ordered stream. Record
+            // the deferred output copies and end events in submission order
+            // before querying completion.
+            if (!pending.front()->launched &&
+                !isInProgressCode(commGetAsyncError(comm))) {
+                cuda::CUDAGuard guard(device);
+                cuda::CUDAStreamGuard stream_guard(stream);
+                for (auto& work : pending) {
+                    if (work->launched) break;
+                    for (auto& copy : work->copies) copy.first.copy_(copy.second);
+                    work->copies.clear();
+                    work->end.record(stream);
+                    work->launched = true;
+                }
+            }
             // All ordinary operations end on the same ordered stream. Stop at
             // the first incomplete event, but check deadlines independently
             // because the timeout can change between submissions.
-            while (!pending.empty() && pending.front()->end.query()) {
+            while (!pending.empty() && pending.front()->launched &&
+                   pending.front()->end.query()) {
                 const auto& work = pending.front();
                 work->completed = true;
                 recordCollectiveEnd(work->trace);
@@ -348,6 +372,20 @@ bool WorkNCCL::wait(int64_t timeout_ms) const {
             if (work_->completed || !group_->error.empty()) break;
             if (timeout_ms >= 0 && Clock::now() - work_->start >= Milliseconds(timeout_ms)) {
                 group_->timeout(*work_, timeout_ms);
+                break;
+            }
+            group_->changed.wait_for(lock, Milliseconds(1));
+        }
+    } else if (!work_->captured) {
+        // The caller stream can only wait on an event that exists. When the
+        // launch has not settled yet, wait for the watchdog to record it;
+        // completion itself stays on the stream.
+        std::unique_lock<std::mutex> lock(group_->mutex);
+        while (!work_->launched && group_->error.empty()) {
+            group_->poll();
+            if (work_->launched || !group_->error.empty()) break;
+            if (Clock::now() - work_->start >= Milliseconds(work_->timeout_ms)) {
+                group_->timeout(*work_, work_->timeout_ms);
                 break;
             }
             group_->changed.wait_for(lock, Milliseconds(1));
@@ -457,21 +495,33 @@ WorkNCCL ProcessGroupNCCL::run(std::vector<Collective> ops, bool async_op,
             // Accessing storage under the stream guard registers every input
             // and output on the communication stream, including temporaries.
             launchBatch(ops, group.comm, reinterpret_cast<void*>(stream.stream()), group.size);
-            // A nonblocking group end may still be scheduling its kernels.
-            // Recording an event before that finishes would report early success.
-            for (;;) {
-                const int code = commGetAsyncError(group.comm);
-                if (!code) break;
-                TP_CHECK(isInProgressCode(code), "Asynchronous NCCL error: ", errorString(code));
-                if (Clock::now() - work->start >= Milliseconds(work->timeout_ms)) {
-                    recordCollectiveEnd(work->trace, "timeout");
-                    group.timeout(*work, work->timeout_ms);
-                    TP_THROW(RuntimeError, group.error);
+            // A nonblocking group end can return while the kernels are still
+            // being scheduled. The end event and output copies must follow
+            // those kernels on the stream, so a launch that has not settled
+            // yet leaves them to the watchdog. Only a captured launch must
+            // settle inside the capture itself; its connections are already
+            // established by the warmup outside capture.
+            int code = commGetAsyncError(group.comm);
+            if (work->captured) {
+                while (isInProgressCode(code)) {
+                    if (Clock::now() - work->start >= Milliseconds(work->timeout_ms)) {
+                        recordCollectiveEnd(work->trace, "timeout");
+                        group.timeout(*work, work->timeout_ms);
+                        TP_THROW(RuntimeError, group.error);
+                    }
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    code = commGetAsyncError(group.comm);
                 }
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
-            for (auto& copy : copies) copy.first.copy_(copy.second);
-            work->end.record(stream);
+            TP_CHECK(!code || isInProgressCode(code),
+                     "Asynchronous NCCL error: ", errorString(code));
+            if (!isInProgressCode(code)) {
+                for (auto& copy : copies) copy.first.copy_(copy.second);
+                work->end.record(stream);
+                work->launched = true;
+            } else {
+                work->copies = std::move(copies);
+            }
             if (work->captured) {
                 recordCollectiveEnd(work->trace, "captured");
             } else {
