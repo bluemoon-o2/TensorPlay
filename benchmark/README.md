@@ -51,3 +51,23 @@ extra compiled-training run.
 The training timer includes image decode and preprocessing so it reflects
 the end-to-end classification loop. The separate inference timer excludes
 filesystem work to make the model performance comparison reproducible.
+
+## Dispatcher lookup
+
+Build the local runtime first. On Linux, use a C++20 compiler and an installed
+reference package with a compatible C++ ABI. Run from the repository root.
+
+```bash
+ref=$(python -c 'from importlib.util import find_spec; print(next(iter(find_spec("torch").submodule_search_locations)))')
+c++ -O3 -DNDEBUG -std=c++20 -pthread -Ip10/include -Itpx/include -Ibuild/generated \
+  -isystem "$ref/include" benchmark/bench_dispatch_lookup.cpp \
+  -L"$PWD/tensorplay/lib" -Wl,-rpath,"$PWD/tensorplay/lib" -lp10 \
+  -L"$ref/lib" -Wl,-rpath,"$ref/lib" -ltorch_cpu -lc10 -o /tmp/bench-dispatch
+/tmp/bench-dispatch 9 131072
+```
+
+The arguments set the number of rounds and lookups per worker. Each row
+reports median wall time divided by total lookups across all workers. The
+four-worker rows measure aggregate throughput. The benchmark checks handle
+names before timing and alternates the order of the two runtimes. It measures
+name lookup alone. Graphs that cache their handles skip this work.

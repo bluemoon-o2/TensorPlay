@@ -1,59 +1,110 @@
 #include "Dispatcher.h"
+
 #include <functional>
-#include <iostream>
+#include <mutex>
 #include <stdexcept>
+#include <string_view>
 
 namespace tensorplay {
+
+struct Dispatcher::Registry {
+    // Writers add one slot at a time under the registry mutex. A published
+    // slot is never moved, cleared or reused. A reader needs only acquire
+    // loads, even when a new set of slots is being populated.
+    struct Index {
+        explicit Index(std::size_t capacity)
+            : mask(capacity - 1),
+              slots(std::make_unique<std::atomic<DispatchTable*>[]>(capacity)) {}
+
+        const std::size_t mask;
+        std::unique_ptr<std::atomic<DispatchTable*>[]> slots;
+        std::unique_ptr<Index> previous;
+
+        DispatchTable* find(std::string_view name) const noexcept {
+            auto pos = std::hash<std::string_view>{}(name) & mask;
+            for (;;) {
+                auto* table = slots[pos].load(std::memory_order_acquire);
+                if (!table || table->name == name) return table;
+                pos = (pos + 1) & mask;
+            }
+        }
+
+        void insert(DispatchTable* table) noexcept {
+            auto pos = std::hash<std::string_view>{}(table->name) & mask;
+            while (slots[pos].load(std::memory_order_relaxed)) {
+                pos = (pos + 1) & mask;
+            }
+            slots[pos].store(table, std::memory_order_release);
+        }
+    };
+
+    std::mutex mutex;
+    std::vector<std::unique_ptr<DispatchTable>> tables;
+    std::unique_ptr<Index> current = std::make_unique<Index>(4096);
+    std::atomic<const Index*> published{current.get()};
+
+    DispatchTable* find(std::string_view name) const noexcept {
+        return published.load(std::memory_order_acquire)->find(name);
+    }
+
+    // Recheck after taking the lock. A miss may have raced an insertion or
+    // seen an older index. Initialize a new table before publishing its name.
+    template <class Update>
+    DispatchTable* update(std::string_view name, Update apply) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (auto* table = current->find(name)) {
+            apply(*table);
+            return table;
+        }
+        const auto capacity = current->mask + 1;
+        if (tables.size() >= capacity / 2) {
+            auto next = std::make_unique<Index>(capacity * 2);
+            for (const auto& table : tables) next->insert(table.get());
+            // A reader may still be probing any earlier generation. Doubling
+            // keeps all retired slot arrays together smaller than the live one.
+            next->previous = std::move(current);
+            current = std::move(next);
+            published.store(current.get(), std::memory_order_release);
+        }
+        auto fresh = std::make_unique<DispatchTable>(std::string(name));
+        apply(*fresh);
+        auto* table = fresh.get();
+        tables.push_back(std::move(fresh));
+        current->insert(table);
+        return table;
+    }
+
+    DispatchTable* resolve(std::string_view name) {
+        if (auto* table = find(name)) return table;
+        return update(name, [](DispatchTable&) {});
+    }
+};
 
 Dispatcher& Dispatcher::singleton() {
     static Dispatcher* instance = new Dispatcher();
     return *instance;
 }
 
-Dispatcher::Dispatcher() {
-    for (auto& slot : op_slots_) {
-        slot.store(nullptr, std::memory_order_relaxed);
-    }
-}
-
-void Dispatcher::install_slot(DispatchTable* table) {
-    const std::size_t mask = kOpSlotCount - 1;
-    std::size_t h = std::hash<std::string>{}(table->name);
-    for (std::size_t probe = 0; probe < kOpSlotCount; ++probe) {
-        std::atomic<DispatchTable*>& slot = op_slots_[(h + probe) & mask];
-        DispatchTable* occupant = slot.load(std::memory_order_relaxed);
-        if (occupant == nullptr) {
-            slot.store(table, std::memory_order_release);
-            return;
-        }
-        if (occupant->name == table->name) {
-            return;
-        }
-    }
-}
+Dispatcher::Dispatcher() : registry_(std::make_unique<Registry>()) {}
+Dispatcher::~Dispatcher() = default;
 
 void Dispatcher::registerKernel(const std::string& op_name, DispatchKey key, KernelFunction kernel,
                                 const std::type_info* signature) {
-    if (dispatchKeyIndex(key) >= kDispatchKeyCount) {
+    const auto index = dispatchKeyIndex(key);
+    if (index >= kDispatchKeyCount) {
         throw std::invalid_argument("invalid dispatch key for operator: " + op_name);
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto& table = operators_[op_name];
-    if (!table) {
-        table = std::make_unique<DispatchTable>(op_name);
-        install_slot(table.get());
-    }
-    table->signatures[dispatchKeyIndex(key)].store(signature, std::memory_order_release);
-    table->kernels[dispatchKeyIndex(key)].store(kernel, std::memory_order_release);
+    registry_->update(op_name, [&](DispatchTable& table) {
+        table.signatures[index].store(signature, std::memory_order_release);
+        table.kernels[index].store(kernel, std::memory_order_release);
+    });
 }
 
 const std::type_info* Dispatcher::signature(const std::string& op_name, DispatchKey key) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = operators_.find(op_name);
-    if (it == operators_.end() || dispatchKeyIndex(key) >= kDispatchKeyCount) {
-        return nullptr;
-    }
-    return it->second->signatures[dispatchKeyIndex(key)].load(std::memory_order_acquire);
+    if (dispatchKeyIndex(key) >= kDispatchKeyCount) return nullptr;
+    auto* table = registry_->find(op_name);
+    return table ? table->signatures[dispatchKeyIndex(key)].load(std::memory_order_acquire)
+                 : nullptr;
 }
 
 KernelFunction Dispatcher::getKernel(const std::string& op_name, DispatchKey key) {
@@ -61,48 +112,28 @@ KernelFunction Dispatcher::getKernel(const std::string& op_name, DispatchKey key
 }
 
 OperatorHandle Dispatcher::findHandle(const std::string& op_name) {
-    // Hot path: registered tables are published once and never reassigned,
-    // so the probe array answers hits without the registry mutex.  A miss
-    // falls back to the mutex and creates the table, keeping handle
-    // identity stable for registrations that land later.
-    const std::size_t mask = kOpSlotCount - 1;
-    std::size_t h = std::hash<std::string>{}(op_name);
-    for (std::size_t probe = 0; probe < kOpSlotCount; ++probe) {
-        DispatchTable* table =
-            op_slots_[(h + probe) & mask].load(std::memory_order_acquire);
-        if (table == nullptr) {
-            break;
-        }
-        if (table->name == op_name) {
-            return OperatorHandle(table);
-        }
-    }
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto& table = operators_[op_name];
-    if (!table) {
-        table = std::make_unique<DispatchTable>(op_name);
-        install_slot(table.get());
-    }
-    return OperatorHandle(table.get());
+    return OperatorHandle(registry_->resolve(op_name));
+}
+
+OperatorHandle Dispatcher::findHandle(const char* op_name) {
+    return OperatorHandle(registry_->resolve(op_name));
 }
 
 std::vector<std::string> Dispatcher::operator_names() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(registry_->mutex);
     std::vector<std::string> names;
-    names.reserve(operators_.size());
-    for (const auto& entry : operators_) {
-        names.push_back(entry.first);
+    names.reserve(registry_->tables.size());
+    for (const auto& table : registry_->tables) {
+        names.push_back(table->name);
     }
     return names;
 }
 
 KernelFunction Dispatcher::direct_kernel(const std::string& op_name, DispatchKey key) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = operators_.find(op_name);
-    if (it == operators_.end() || dispatchKeyIndex(key) >= kDispatchKeyCount) {
-        return nullptr;
-    }
-    return it->second->kernels[dispatchKeyIndex(key)].load(std::memory_order_acquire);
+    if (dispatchKeyIndex(key) >= kDispatchKeyCount) return nullptr;
+    auto* table = registry_->find(op_name);
+    return table ? table->kernels[dispatchKeyIndex(key)].load(std::memory_order_acquire)
+                 : nullptr;
 }
 
 bool Dispatcher::has_kernel(const std::string& op_name, DispatchKey key) const {

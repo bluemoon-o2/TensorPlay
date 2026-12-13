@@ -123,6 +123,7 @@ private:
 class P10_API Dispatcher {
 public:
     static Dispatcher& singleton();
+    ~Dispatcher();
 
     // Register a kernel for a specific operator and dispatch key.  The
     // typed overload records the kernel's exact signature; prefer it.
@@ -146,9 +147,7 @@ public:
     // resolved before a registration still sees the kernels registered
     // into it later.  Hits are lock-free.
     OperatorHandle findHandle(const std::string& op_name);
-    OperatorHandle findHandle(const char* op_name) {
-        return findHandle(std::string(op_name));
-    }
+    OperatorHandle findHandle(const char* op_name);
 
     // Introspection for debugging tools: all registered operator names.
     std::vector<std::string> operator_names() const;
@@ -157,31 +156,16 @@ public:
     // key has no direct registration).  Purely for dump/introspection use.
     KernelFunction direct_kernel(const std::string& op_name, DispatchKey key) const;
 
-    // Nonzero when a kernel is registered under `key` for `op_name`; a null
-    // kernel pointer is a valid registration (catch-all), so presence is
-    // tracked by the slot being non-null-for-registration.  Because slots
-    // store the function pointer itself, a registered catch-all cannot be
-    // distinguished from an empty slot; registrars must therefore always
-    // store a real function pointer.  Returns false for unknown ops.
+    // Only a non-null kernel in this exact slot counts as a registration.
+    // Probing an unknown name does not create an operator.
     bool has_kernel(const std::string& op_name, DispatchKey key) const;
 
 private:
     Dispatcher();
 
-    std::unordered_map<std::string, std::unique_ptr<DispatchTable>> operators_;
-    mutable std::mutex mutex_;
-
-    // Open-addressed mirror of the registry for lock-free lookups: a slot
-    // holds a table pointer once and is never emptied or reassigned, so a
-    // reader probes by hash and stops at the first empty slot.  Tables
-    // themselves stay owned by ``operators_``; slots only observe them.
-    static constexpr std::size_t kOpSlotCount = 1 << 12;
-    std::array<std::atomic<DispatchTable*>, kOpSlotCount> op_slots_;
-
-    // Publish ``table`` in the probe array.  Best effort: a full array
-    // leaves the table reachable only through the registry mutex, and
-    // lookups then take the slow path for that name.
-    void install_slot(DispatchTable* table);
+    // Keep the registry and its growth policy out of callers' object layouts.
+    struct Registry;
+    std::unique_ptr<Registry> registry_;
 };
 // Helper for type-safe dispatch
 template<typename Return, typename... Args>
