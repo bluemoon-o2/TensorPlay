@@ -1430,7 +1430,8 @@ void apply_syevj_batched(const Tensor& values, const Tensor& vectors,
 // but computes through the typed-params entry point that the current
 // cuSOLVER optimizes for large batches.  A solver implementation without that
 // entry point keeps the syevjBatched path below.
-#if !defined(USE_ROCM) && !defined(USE_COREX)
+#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUSOLVER_VERSION) && CUSOLVER_VERSION >= 11701
+#define TP_HAS_XSYEV_BATCHED
 template <typename scalar_t>
 void apply_xsyev_batched(const Tensor& values, const Tensor& vectors,
                          const Tensor& infos, bool upper,
@@ -1484,12 +1485,9 @@ std::tuple<Tensor, Tensor> eigh_impl_cuda(const Tensor& A, bool upper,
     Tensor vectors = clone_batched_column_major(A);
     Tensor values = Tensor::empty(cat_batch(batch, {n}), A.dtype(), A.device());
     Tensor info = Tensor::zeros(batch, DType::Int32, A.device());
-    // The 64-bit typed-params batched driver is the entry point the current
-    // cuSOLVER optimizes for batched eigensolves; it replaces both the
-    // per-matrix syevd loop and the legacy syevjBatched pass.
     run_real(A.dtype(), [&](auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
-#if defined(USE_ROCM) || defined(USE_COREX)
+#ifndef TP_HAS_XSYEV_BATCHED
         apply_syevj_batched<T>(values, vectors, info, upper,
                                compute_eigenvectors);
 #else

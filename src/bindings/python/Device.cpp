@@ -27,7 +27,7 @@
 #ifdef USE_CUDA
 #include "CUDAMemPool.h"
 #include "CUDARuntime.h"
-#include "CUDAContext.h"
+#include "backend/cuda/CUDADevice.h"
 #include "CUDAGenerator.h"
 #include <cuda_runtime.h>
 
