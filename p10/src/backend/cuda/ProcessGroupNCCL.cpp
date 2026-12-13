@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
+#include <future>
 #include <limits>
 #include <sstream>
 
@@ -193,6 +194,7 @@ bool launchBatch(const std::vector<Collective>& ops, Comm comm, void* stream, in
 }
 
 } // namespace
+
 
 struct CollectiveState {
     uint64_t sequence = 0;
@@ -425,7 +427,6 @@ ProcessGroupNCCL::~ProcessGroupNCCL() {
         return;
     }
     try {
-        abort();
         shutdown();
     } catch (...) {}
 }
@@ -557,16 +558,43 @@ std::shared_ptr<ProcessGroupNCCL> ProcessGroupNCCL::split(
 void ProcessGroupNCCL::shutdown() {
     std::lock_guard<std::mutex> shutting_down(shutdown_mutex_);
     auto& group = *state_;
+    Comm comm = nullptr;
     {
         std::lock_guard<std::mutex> lock(group.mutex);
         group.closing = true;
+        // Drop pending work so the watchdog exits; the communicator itself
+        // is retired below, outside the lock.
+        for (const auto& work : group.pending) {
+            recordCollectiveEnd(work->trace, "aborted");
+        }
+        group.pending.clear();
+        comm = std::exchange(group.comm, nullptr);
         group.changed.notify_all();
     }
-    // Retire forcefully: a graceful destroy can block on a peer that is
-    // itself tearing down, or on captured graphs still referencing the
-    // communicator. The abort clears pending work, so the watchdog exits.
-    abort();
     if (watchdog_.joinable()) watchdog_.join();
+    if (!comm) return;
+    // A graceful destroy can wait on a peer that is itself tearing down, and
+    // on some NCCL releases both finalize and abort block indefinitely once
+    // the communicator has been used inside a CUDA graph: the transport
+    // proxy waits on events that will never be recorded again. Attempt the
+    // abort on a helper thread and leak the communicator rather than hang
+    // the teardown when it does not retire promptly.
+    const int device = group.device;
+    auto retired = std::make_shared<std::promise<void>>();
+    auto future = retired->get_future();
+    std::thread([comm, device, retired] {
+        try {
+            cuda::CUDAGuard guard(device);
+            commAbort(comm);
+        } catch (...) {
+        }
+        retired->set_value();
+    }).detach();
+    if (future.wait_for(std::chrono::seconds(5)) == std::future_status::timeout) {
+        TP_WARN("NCCL communicator did not retire within 5s; leaking it. ",
+                "This is known to happen after CUDA graph capture on some ",
+                "NCCL versions.");
+    }
 }
 
 void ProcessGroupNCCL::abort() {
