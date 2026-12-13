@@ -322,10 +322,10 @@ def test_a_hung_process_is_killed(tmp_path):
     assert process.killed is True
 
 
-def test_a_server_starts_without_a_binary(tmp_path):
+def test_a_server_requires_an_etcd_binary(tmp_path):
     server = EtcdServer(str(tmp_path))
-    # No external server binary is launched for this check; the in-memory
-    # client is still reachable through the allocated port.
+    # An implicit in-memory fallback would silently split state between
+    # multi-node ranks, so a missing binary is now a hard error.
     server._etcd_binary_path = "definitely-not-an-available-binary"
 
     assert server.get_host() == "localhost"
@@ -334,12 +334,9 @@ def test_a_server_starts_without_a_binary(tmp_path):
     with pytest.raises(RuntimeError, match="not running"):
         server._get_etcd_server_process()
 
-    server.start()
-    try:
-        assert server.get_port() > 0
-        assert server.get_client().version == "tp-etcd-1"
-    finally:
-        server.stop()
+    with pytest.raises(RuntimeError, match="binary not found"):
+        server.start()
+    assert server.get_port() > 0
 
     with pytest.raises(RuntimeError, match="call start before get_client"):
         server.get_client()

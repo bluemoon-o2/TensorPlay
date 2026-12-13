@@ -1,3 +1,10 @@
+"""Process-local in-memory etcd client used by tests and explicit opt-in.
+
+It never stores anything outside this interpreter, so multi-node rendezvous
+must use :mod:`etcd_client` (etcd v3 gateway) instead. Production code selects
+this client only when ``TP_ELASTIC_ETCD_IN_MEMORY=1`` is set.
+"""
+
 from __future__ import annotations
 
 import threading
@@ -5,49 +12,19 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from .etcd_client import (
+    EtcdAlreadyExist,
+    EtcdCompareFailed,
+    EtcdEventIndexCleared,
+    EtcdException,
+    EtcdKeyNotFound,
+    EtcdResult,
+    EtcdWatchTimedOut,
+)
+
 
 class EtcdStubError(ImportError):
     pass
-
-
-class EtcdAlreadyExist(Exception):
-    pass
-
-
-class EtcdCompareFailed(Exception):
-    pass
-
-
-class EtcdKeyNotFound(Exception):
-    pass
-
-
-class EtcdWatchTimedOut(Exception):
-    pass
-
-
-class EtcdEventIndexCleared(Exception):
-    pass
-
-
-class EtcdException(Exception):
-    pass
-
-
-@dataclass
-class EtcdResult:
-    key: str
-    value: str | None
-    etcd_index: int
-    modifiedIndex: int
-    createdIndex: int
-    dir: bool = False
-    ttl: int | None = None
-    children: list["EtcdResult"] | None = None
-
-    @property
-    def value_bytes(self) -> bytes:
-        return (self.value or "").encode()
 
 
 @dataclass

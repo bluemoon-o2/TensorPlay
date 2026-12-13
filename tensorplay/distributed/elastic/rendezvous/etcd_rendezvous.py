@@ -6,10 +6,7 @@ import threading
 import time
 import uuid
 
-try:
-    import etcd as _etcd
-except ImportError:
-    from . import _etcd_stub as _etcd
+from . import etcd_client as _etcd
 
 from .api import (
     RendezvousClosedError,
@@ -395,7 +392,7 @@ class EtcdRendezvous:
 
 def _create_etcd_client(params: RendezvousParameters):
     host, port = parse_rendezvous_endpoint(params.endpoint, default_port=2379)
-    return _etcd.Client(host, port, read_timeout=params.get_as_int("read_timeout", 60) or 60)
+    return _etcd.create_client(host, port, read_timeout=params.get_as_int("read_timeout", 60) or 60)
 
 
 def create_rdzv_handler(params: RendezvousParameters) -> EtcdRendezvousHandler:

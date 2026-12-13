@@ -202,7 +202,10 @@ def test_the_kv_store_is_scoped_to_the_version():
 # --- creation --------------------------------------------------------------
 
 
-def test_the_handler_can_be_created_from_parameters():
+def test_the_handler_can_be_created_from_parameters(monkeypatch):
+    # The handler performs an initial directory write; keep this creation
+    # check on the explicit in-memory client instead of requiring a server.
+    monkeypatch.setenv("TP_ELASTIC_ETCD_IN_MEMORY", "1")
     parameters = RendezvousParameters(
         "etcd",
         f"{_HOST}:2379",

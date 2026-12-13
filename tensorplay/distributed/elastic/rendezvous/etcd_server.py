@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 
-from . import _etcd_stub
+from . import etcd_client as _etcd
 
 __all__ = ["EtcdServer", "find_free_port", "stop_etcd"]
 
@@ -88,7 +88,10 @@ class EtcdServer:
             else shutil.which(self._etcd_binary_path)
         )
         if not binary:
-            return
+            raise RuntimeError(
+                f"etcd binary not found: {self._etcd_binary_path!r}; install etcd "
+                "or set TORCHELASTIC_ETCD_BINARY_PATH"
+            )
         command = " ".join(
             [
                 binary,
@@ -110,13 +113,14 @@ class EtcdServer:
     def get_client(self):
         if not self._started:
             raise RuntimeError("call start before get_client")
-        return _etcd_stub.Client(self._host, self._port)
+        return _etcd.create_client(self._host, self._port)
 
     def _wait_for_ready(self, timeout: int = 60) -> None:
         deadline = time.monotonic() + timeout
+        client = _etcd.create_client(self._host, self._port, read_timeout=1.0)
         while time.monotonic() < deadline:
             try:
-                self.get_client().version
+                client.probe()
                 return
             except Exception:
                 time.sleep(0.05)

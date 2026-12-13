@@ -3,7 +3,7 @@ from __future__ import annotations
 import binascii
 from base64 import b64decode, b64encode
 
-from . import _etcd_stub as etcd
+from . import etcd_client as etcd
 from .api import RendezvousConnectionError, RendezvousParameters, RendezvousStateError
 from .core_rendezvous_backend import RendezvousBackend, Token
 from .etcd_store import EtcdStore
@@ -65,7 +65,7 @@ def _create_etcd_client(params: RendezvousParameters):
     if timeout is not None and timeout <= 0:
         raise ValueError("read_timeout must be positive")
     try:
-        return etcd.Client(host, port, read_timeout=timeout or 60)
+        return etcd.create_client(host, port, read_timeout=timeout or 60)
     except Exception as exc:
         raise RendezvousConnectionError(f"unable to create etcd client: {exc}") from exc
 

@@ -7,10 +7,7 @@ from base64 import b64decode, b64encode
 
 from tensorplay.distributed import Store, StoreTimeoutError
 
-try:
-    import etcd as _etcd
-except ImportError:
-    from . import _etcd_stub as _etcd
+from . import etcd_client as _etcd
 
 __all__ = ["EtcdStore", "cas_delay"]
 
