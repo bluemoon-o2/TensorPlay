@@ -7,6 +7,7 @@
 #include "MemoryHistory.h"
 #include "MemorySnapshot.h"
 #include "Profiler.h"
+#include "backend/cuda/CUDAIPC.h"
 #include "backend/cuda/DriverApi.h"
 
 #include <cuda_runtime.h>
@@ -444,6 +445,10 @@ struct Block {
     // original request separately because memory_allocated() reports live
     // tensor bytes, whereas memory_reserved() reports backing bytes.
     size_t requested_size = 0;
+#ifdef TP_HAS_CUDA_IPC
+    // Extra owners beyond the one that would normally release this block.
+    size_t ipc_pins = 0;
+#endif
     int device = -1;
     Segment* segment = nullptr;
     size_t offset = 0;
@@ -949,6 +954,39 @@ public:
         }
     }
 
+#ifdef TP_HAS_CUDA_IPC
+    IpcAllocation pinIpc(const Storage& storage) {
+        const int device = static_cast<int>(storage.device().index());
+        auto& dev = deviceAllocator(device);
+        std::lock_guard<std::mutex> lock(dev.mutex);
+        auto it = dev.live_blocks.find(storage.data());
+        TP_CHECK(it != dev.live_blocks.end(),
+                 "CUDA IPC requires storage from the native caching allocator");
+        Block& block = *it->second;
+        TP_CHECK(block.segment && !block.segment->expandable,
+                 "CUDA IPC cannot export expandable segments. Allocate the tensor "
+                 "with expandable_segments:False before sharing.");
+        if (block.pool_id) {
+            const auto& pool = dev.pools.at(block.pool_id);
+            TP_CHECK(!pool.graph_owned, "CUDA IPC cannot export a graph-private allocation");
+            TP_CHECK(!pool.custom_allocator, "CUDA IPC requires a native memory pool");
+        }
+        TP_CHECK(storage.nbytes() <= block.requested_size,
+                 "CUDA IPC storage exceeds the allocated block");
+        IpcAllocation allocation;
+        allocation.base = block.segment->ptr;
+        allocation.size = block.segment->size;
+        allocation.offset = block.offset;
+        allocation.streams.assign(block.streams.begin(), block.streams.end());
+        allocation.streams.push_back(block.allocation_stream);
+        ++block.ipc_pins;
+        allocation.pin = DataPtr(block.ptr, &block, [](void* ctx) {
+            AllocatorState::instance().releaseRaw(static_cast<Block*>(ctx));
+        }, storage.device());
+        return allocation;
+    }
+#endif
+
     // Raw-pointer entry point for DataPtr's function-pointer deleter: the
     // owning shared_ptr is recovered from the device's live-block map.
     void releaseRaw(Block* raw) noexcept {
@@ -961,6 +999,12 @@ public:
             std::lock_guard<std::mutex> lock(dev.mutex);
             auto it = dev.live_blocks.find(raw->ptr);
             if (it == dev.live_blocks.end()) return;
+#ifdef TP_HAS_CUDA_IPC
+            if (raw->ipc_pins) {
+                --raw->ipc_pins;
+                return;
+            }
+#endif
             block = it->second;
         } catch (...) {
             return;
@@ -1069,6 +1113,9 @@ public:
                 return;
             }
         }
+#ifdef TP_HAS_CUDA_IPC
+        recordIpcStream(ptr, stream);
+#endif
         // Slow path: verify whether ptr belongs to a different device so
         // cross-device recordStream calls still report DeviceMismatchError.
         const int count = initializedDeviceCount();
@@ -1160,6 +1207,9 @@ public:
     }
 
     void emptyCache() {
+#ifdef TP_HAS_CUDA_IPC
+        collectIpcExports();
+#endif
         const int count = initializedDeviceCount();
         for (int device = 0; device < count; ++device) emptyCacheDevice(device);
     }
@@ -2221,6 +2271,9 @@ private:
     }
 
     void drainAndFlushForOOM(DeviceAllocator& dev, int device) {
+#ifdef TP_HAS_CUDA_IPC
+        collectIpcExports();
+#endif
         drainPendingSyncUnlocked(dev, device);
         emptyCacheDevice(device);
     }
@@ -2718,6 +2771,12 @@ void set_allocator_settings(const std::string& env) {
 void empty_cache() {
     AllocatorState::instance().emptyCache();
 }
+
+#ifdef TP_HAS_CUDA_IPC
+IpcAllocation pinIpcAllocation(const Storage& storage) {
+    return AllocatorState::instance().pinIpc(storage);
+}
+#endif
 
 void recordStream(void* base_ptr, const CUDAStream& stream) {
     AllocatorState::instance().record(base_ptr, stream);

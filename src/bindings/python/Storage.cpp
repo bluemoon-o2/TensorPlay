@@ -2,6 +2,9 @@
 
 #include "Allocator.h"
 #include "Storage.h"
+#ifdef USE_CUDA
+#include "backend/cuda/CUDAIPC.h"
+#endif
 
 #include <cstdint>
 
@@ -32,6 +35,18 @@ void init_storage(py::module_& m) {
 
     auto storage = py::class_<tensorplay::Storage>(m, "UntypedStorage");
     storage.attr("__module__") = "tensorplay._C";
+#ifdef TP_HAS_CUDA_IPC
+    storage
+        .def("_share_cuda_", &tensorplay::cuda::shareIpcStorage, "consumers"_a = 1)
+        .def_static("_new_shared_cuda", &tensorplay::cuda::openIpcStorage,
+                    "device"_a, "token"_a, py::call_guard<py::gil_scoped_release>());
+    auto cuda = m.attr("_cuda").cast<py::module_>();
+    cuda.def("ipc_collect", &tensorplay::cuda::collectIpcExports,
+             py::call_guard<py::gil_scoped_release>());
+    cuda.def("_cancel_ipc_export", &tensorplay::cuda::cancelIpcExport, "token"_a);
+    cuda.def("_ipc_signal", &tensorplay::cuda::ipcSignal,
+             "pad"_a, "slot"_a, "wait"_a, "timeout_ms"_a);
+#endif
     storage
         .def(py::init<>())
         .def(py::init([](int64_t nbytes, std::optional<Device> device) {

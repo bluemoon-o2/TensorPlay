@@ -233,6 +233,8 @@ set(P10_SOURCES
 if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
     set(TP_CUDA_BACKEND_SOURCES
         src/backend/cuda/CUDAAllocator.cpp
+        src/backend/cuda/CUDAIPC.cpp
+        src/backend/cuda/CUDAIPCSignals.cu
         src/backend/cuda/CUDAContext.cpp
         src/backend/cuda/CUDAGenerator.cpp
         src/backend/cuda/CUDARuntime.cpp

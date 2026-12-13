@@ -3355,7 +3355,9 @@ void init_tensor(py::module_& m) {
              return self_obj;
         })
         .def("is_shared", [](py::object self_obj) {
-             return py::hasattr(self_obj, "_shared_memory");
+             const auto& tensor = py::cast<const Tensor&>(self_obj);
+             return (tensor.defined() && tensor.device().is_cuda()) ||
+                    py::hasattr(self_obj, "_shared_memory");
         })
 
         // Pickling support

@@ -7,7 +7,11 @@ segment instead of a byte copy: the sender moves its data into memory visible
 to other processes (either a named segment or a passed file descriptor), and
 each recipient rebuilds a tensor aliasing those same pages.
 
-Two sharing strategies are supported:
+CUDA tensors share the original device allocation through CUDA IPC. The
+sender must outlive the receiving processes. Use spawn or forkserver, and
+clone a received tensor before forwarding it to a third process.
+
+Two CPU sharing strategies are supported:
 
 - ``file_system``: segments are identified by their name in the shared-memory
   filesystem, so any process that knows the name can attach to them.
@@ -136,6 +140,42 @@ def rebuild_event(device, handle):
 def reduce_event(event):
     handle = event.ipc_handle()
     return (rebuild_event, (event.device, handle))
+
+
+def rebuild_cuda_tensor(cls, shape, strides, offset, dtype, device, token, requires_grad):
+    """Recreate a strided tensor on its original device, keeping the IPC mapping alive."""
+    tensorplay.cuda._lazy_init()
+    storage = tensorplay._C.UntypedStorage._new_shared_cuda(device, token)
+    tensor = tensorplay.empty(0, dtype=DType(dtype), device=storage.device)
+    tensor.set_(storage, offset, shape, strides)
+    if cls is tensorplay.nn.Parameter:
+        return cls(tensor, requires_grad=requires_grad)
+    tensor.requires_grad = requires_grad
+    return tensor
+
+
+def _reduce_cuda_tensor(tensor):
+    if tensor.layout != tensorplay.strided or tensor.dtype.is_quantized:
+        raise RuntimeError("CUDA IPC requires a dense, unquantized tensor")
+    if tensor.is_neg() or tensor.is_conj():
+        raise RuntimeError("Resolve negative and conjugate views before CUDA IPC")
+    tensorplay.cuda._lazy_init()
+    storage = tensor.untyped_storage()
+    if not hasattr(storage, "_share_cuda_"):
+        raise RuntimeError("CUDA IPC tensors are unavailable on this platform")
+    return (
+        rebuild_cuda_tensor,
+        (
+            type(tensor),
+            tuple(tensor.shape),
+            tuple(tensor.stride()),
+            tensor.storage_offset(),
+            int(tensor.dtype),
+            tensor.device.index,
+            storage._share_cuda_(),
+            bool(tensor.requires_grad),
+        ),
+    )
 
 
 def rebuild_empty_tensor(cls, shape, dtype, requires_grad):
@@ -318,9 +358,11 @@ def reduce_tensor(tensor):
 
         warn_if_has_hooks(tensor)
 
+    if tensor.device.type == "cuda":
+        return _reduce_cuda_tensor(tensor)
     if tensor.device.type != "cpu":
         raise RuntimeError(
-            f"Cannot pickle {tensor.device.type} tensor: only CPU tensors "
+            f"Cannot pickle {tensor.device.type} tensor: only CPU and CUDA tensors "
             "support cross-process shared memory"
         )
 

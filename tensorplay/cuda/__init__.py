@@ -950,8 +950,11 @@ def synchronize(device: Any = None) -> None:
 
 
 def ipc_collect():
-    r"""Force collects GPU memory after it has been released by CUDA IPC."""
-    _require_native("ipc_collect")
+    r"""Release exported CUDA allocations no longer held by any consumer."""
+    if not hasattr(_lcuda, "ipc_collect"):
+        _require_native("ipc_collect")
+    _lazy_init()
+    _lcuda.ipc_collect()
 
 
 def current_stream(device: Any = None) -> Stream:
