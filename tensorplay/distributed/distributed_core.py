@@ -1224,6 +1224,7 @@ def split_group(parent_pg=None, split_ranks=None, timeout=None,
 
     inherited_backend = backend if backend is not None else parent.backend
     if (inherited_backend == Backend.NCCL
+            and parent.backend == Backend.NCCL
             and getattr(_C, "_nccl_supports_split", None) is not None
             and _C._nccl_supports_split()):
         return _split_nccl_group(parent, groups, selected, timeout, group_desc)

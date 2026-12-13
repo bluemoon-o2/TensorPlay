@@ -385,6 +385,7 @@ class DistributedDataParallel(Module, Joinable):
         self._c_reducer = None
         if (
             self.device_type == "cuda"
+            and self._comm_handle is not None
             and hasattr(_C, "DDPReducer")
             and not self.find_unused_parameters
             and not self._comm_hooks
