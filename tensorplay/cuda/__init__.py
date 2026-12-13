@@ -116,7 +116,7 @@ _initialization_lock = threading.Lock()
 _queued_calls: list[
     tuple[Callable[[], None], list[str]]
 ] = []  # don't invoke these until initialization occurs
-_is_in_bad_fork = lambda: False  # noqa: E731
+_is_in_bad_fork = getattr(_lcuda, "_is_in_bad_fork", lambda: False)
 
 _HAS_PYNVML = False
 _PYNVML_ERR = None
@@ -552,6 +552,7 @@ def set_device(device: Any) -> None:
     """
     device = _get_device_index(device)
     if device >= 0:
+        _lazy_init()
         _lcuda.set_device(device)
 
 
@@ -632,7 +633,14 @@ def _cached_device_properties(device: int) -> "_CudaDeviceProperties":
 
 def can_device_access_peer(device: Any, peer_device: Any) -> bool:
     r"""Check if peer access between two devices is possible."""
-    _require_native("canDeviceAccessPeer")
+    _lazy_init()
+    device = _get_device_index(device, optional=True)
+    peer_device = _get_device_index(peer_device)
+    if not 0 <= device < device_count():
+        raise AssertionError("Invalid device id")
+    if not 0 <= peer_device < device_count():
+        raise AssertionError("Invalid peer device id")
+    return _lcuda.can_device_access_peer(device, peer_device)
 
 
 class StreamContext:

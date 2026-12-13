@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -279,8 +280,18 @@ struct CUDAEvent::State {
     explicit State(bool timing, bool blocking, bool ipc)
         : enable_timing(timing), blocking_sync(blocking), interprocess(ipc) {}
 
+    void create(int device) {
+        unsigned int flags = enable_timing ? cudaEventDefault : cudaEventDisableTiming;
+        if (blocking_sync) flags |= cudaEventBlockingSync;
+        if (interprocess) flags |= cudaEventInterprocess;
+        CUDAGuard guard(device);
+        checkCuda(cudaEventCreateWithFlags(&event, flags), "cudaEventCreateWithFlags");
+        device_index = device;
+        created = true;
+    }
+
     ~State() {
-        if (!created) return;
+        if (!created || isInBadFork()) return;
         int previous = -1;
         if (cudaGetDevice(&previous) != cudaSuccess) return;
         if (previous != device_index && cudaSetDevice(device_index) != cudaSuccess) return;
@@ -318,13 +329,7 @@ void CUDAEvent::record() {
 void CUDAEvent::record(const CUDAStream& stream) {
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (!state_->created) {
-        unsigned int flags = state_->enable_timing ? cudaEventDefault : cudaEventDisableTiming;
-        if (state_->blocking_sync) flags |= cudaEventBlockingSync;
-        if (state_->interprocess) flags |= cudaEventInterprocess | cudaEventDisableTiming;
-        CUDAGuard guard(stream.device_index());
-        checkCuda(cudaEventCreateWithFlags(&state_->event, flags), "cudaEventCreateWithFlags");
-        state_->device_index = stream.device_index();
-        state_->created = true;
+        state_->create(stream.device_index());
     } else if (state_->device_index != stream.device_index()) {
         TP_THROW(DeviceMismatchError,
                  "CUDA event was created on cuda:" + std::to_string(state_->device_index) +
@@ -337,14 +342,15 @@ void CUDAEvent::record(const CUDAStream& stream) {
 
 void CUDAEvent::block(const CUDAStream& stream) const {
     std::lock_guard<std::mutex> lock(state_->mutex);
-    if (!state_->created || !state_->recorded) return;
+    // A peer may record an IPC event without touching this process's state.
+    if (!state_->created) return;
     CUDAGuard guard(stream.device_index());
     checkCuda(cudaStreamWaitEvent(stream.stream(), state_->event, 0), "cudaStreamWaitEvent");
 }
 
 bool CUDAEvent::query() const {
     std::lock_guard<std::mutex> lock(state_->mutex);
-    if (!state_->created || !state_->recorded) return true;
+    if (!state_->created) return true;
     CUDAGuard guard(state_->device_index);
     cudaError_t error = cudaEventQuery(state_->event);
     if (error == cudaSuccess) return true;
@@ -358,7 +364,7 @@ bool CUDAEvent::query() const {
 
 void CUDAEvent::synchronize() const {
     std::lock_guard<std::mutex> lock(state_->mutex);
-    if (!state_->created || !state_->recorded) return;
+    if (!state_->created) return;
     CUDAGuard guard(state_->device_index);
     checkCuda(cudaEventSynchronize(state_->event), "cudaEventSynchronize");
 }
@@ -381,6 +387,40 @@ float CUDAEvent::elapsed_time(const CUDAEvent& end_event) const {
     checkCuda(cudaEventElapsedTime(&milliseconds, state_->event, end_event.state_->event),
               "cudaEventElapsedTime");
     return milliseconds;
+}
+
+std::string CUDAEvent::ipc_handle() {
+#if defined(__linux__) && !defined(USE_ROCM) && !defined(USE_METAX) && !defined(USE_COREX)
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (!state_->interprocess) {
+        TP_THROW(RuntimeError, "CUDA event export requires interprocess=True");
+    }
+    if (!state_->created) state_->create(currentDevice());
+    CUDAGuard guard(state_->device_index);
+    cudaIpcEventHandle_t handle{};
+    checkCuda(cudaIpcGetEventHandle(&handle, state_->event), "cudaIpcGetEventHandle");
+    return std::string(reinterpret_cast<const char*>(&handle), sizeof(handle));
+#else
+    TP_THROW(RuntimeError, "CUDA IPC events are unavailable on this platform");
+#endif
+}
+
+CUDAEvent CUDAEvent::from_ipc_handle(int device, const std::string& bytes) {
+#if defined(__linux__) && !defined(USE_ROCM) && !defined(USE_METAX) && !defined(USE_COREX)
+    cudaIpcEventHandle_t handle{};
+    TP_CHECK(bytes.size() == sizeof(handle), "Invalid CUDA IPC event handle size: expected ",
+             sizeof(handle), " bytes, got ", bytes.size());
+    std::memcpy(&handle, bytes.data(), sizeof(handle));
+    device = normalizeDevice(device);
+    CUDAGuard guard(device);
+    CUDAEvent result(false, false, true);
+    checkCuda(cudaIpcOpenEventHandle(&result.state_->event, handle), "cudaIpcOpenEventHandle");
+    result.state_->device_index = device;
+    result.state_->created = true;
+    return result;
+#else
+    TP_THROW(RuntimeError, "CUDA IPC events are unavailable on this platform");
+#endif
 }
 
 int CUDAEvent::device_index() const noexcept {

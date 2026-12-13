@@ -212,7 +212,13 @@ class Event(EventBase):
     @classmethod
     def from_ipc_handle(cls, device, handle):
         r"""Reconstruct an event from an IPC handle on the given device."""
-        raise RuntimeError("IPC events are not supported by this TensorPlay build")
+        from . import _lazy_init
+
+        _lazy_init()
+        index = _get_device_index(device, optional=True)
+        self = super().__new__(cls)
+        self._event = _lcuda._CudaEvent.from_ipc_handle(index, handle)
+        return self
 
     @property
     def device(self):
@@ -267,7 +273,10 @@ class Event(EventBase):
 
     def ipc_handle(self):
         r"""Return an IPC handle of this event."""
-        raise RuntimeError("IPC events are not supported by this TensorPlay build")
+        from . import _lazy_init
+
+        _lazy_init()
+        return self._event.ipc_handle()
 
     def __repr__(self) -> str:
         if self.cuda_event:

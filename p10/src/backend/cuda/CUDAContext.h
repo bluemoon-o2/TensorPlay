@@ -47,11 +47,17 @@ private:
 // other bookkeeping use this to avoid initializing CUDA eagerly.
 P10_API bool isCudaInitialized();
 
-// True in a forked child that inherited initialized CUDA state; CUDA calls are
+// True in a forked child that inherited initialized CUDA state.
 P10_API bool isInBadFork();
+
+// Record driver initialization without forcing lazy seed initialization.
+P10_API void noteCudaDriverCall();
 
 // Records that a CUDA runtime call succeeded. Called from checkCuda.
 P10_API void noteCudaRuntimeCall();
+
+// Keep device selection and the calling thread's runtime cache in sync.
+P10_API void setDeviceCached(int device_index);
 
 } // namespace cuda
 } // namespace tensorplay

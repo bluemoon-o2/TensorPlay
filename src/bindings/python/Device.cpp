@@ -27,6 +27,7 @@
 #ifdef USE_CUDA
 #include "CUDAMemPool.h"
 #include "CUDARuntime.h"
+#include "CUDAContext.h"
 #include "CUDAGenerator.h"
 #include <cuda_runtime.h>
 
@@ -319,6 +320,14 @@ void init_device(py::module_& m) {
     py::module_ cuda = m.def_submodule("_cuda", "CUDA computation backend");
     
 #ifdef USE_CUDA
+    cuda.def("_is_in_bad_fork", &tensorplay::cuda::isInBadFork);
+    cuda.def("can_device_access_peer", [](int device, int peer) {
+        int accessible = 0;
+        tensorplay::cuda::checkCuda(cudaDeviceCanAccessPeer(&accessible, device, peer),
+                                    "cudaDeviceCanAccessPeer");
+        return accessible != 0;
+    });
+
     py::class_<CudaDeviceProperties>(cuda, "_CudaDeviceProperties")
         .def_readonly("name", &CudaDeviceProperties::name)
         .def_readonly("major", &CudaDeviceProperties::major)
@@ -354,6 +363,12 @@ void init_device(py::module_& m) {
             event.block(stream.value_or(tensorplay::cuda::getCurrentCUDAStream()));
         }, "stream"_a = py::none())
         .def("query", &tensorplay::cuda::CUDAEvent::query)
+        .def("ipc_handle", [](tensorplay::cuda::CUDAEvent& event) {
+            return py::bytes(event.ipc_handle());
+        })
+        .def_static("from_ipc_handle", [](int device, const py::bytes& handle) {
+            return tensorplay::cuda::CUDAEvent::from_ipc_handle(device, handle);
+        }, "device"_a, "handle"_a)
         .def("synchronize", &tensorplay::cuda::CUDAEvent::synchronize,
              py::call_guard<py::gil_scoped_release>())
         .def("elapsed_time", &tensorplay::cuda::CUDAEvent::elapsed_time, "end_event"_a)
@@ -453,6 +468,7 @@ void init_device(py::module_& m) {
             (void)cudaGetLastError();
             return false;
         }
+        tensorplay::cuda::noteCudaDriverCall();
         return count > 0;
 #else
         return false;
@@ -464,6 +480,7 @@ void init_device(py::module_& m) {
         int count = 0;
         cudaError_t err = cudaGetDeviceCount(&count);
         if (err != cudaSuccess) return 0;
+        tensorplay::cuda::noteCudaDriverCall();
         return count;
 #else
         return 0;
@@ -472,12 +489,7 @@ void init_device(py::module_& m) {
 
     cuda.def("current_device", []() {
 #ifdef USE_CUDA
-        int device = 0;
-        cudaError_t err = cudaGetDevice(&device);
-        if (err != cudaSuccess) {
-            throw std::runtime_error("CUDA error: " + std::string(cudaGetErrorString(err)));
-        }
-        return device;
+        return tensorplay::cuda::currentDevice();
 #else
         throw std::runtime_error("CUDA is not available");
 #endif
@@ -499,10 +511,7 @@ void init_device(py::module_& m) {
 
     cuda.def("set_device", [](int device) {
 #ifdef USE_CUDA
-        cudaError_t err = cudaSetDevice(device);
-        if (err != cudaSuccess) {
-             throw std::runtime_error("CUDA error: " + std::string(cudaGetErrorString(err)));
-        }
+        tensorplay::cuda::setDeviceCached(device);
 #else
         throw std::runtime_error("CUDA is not available");
 #endif
@@ -1410,14 +1419,7 @@ void init_device(py::module_& m) {
             return tensorplay::get_privateuse1_hooks().current_device();
         }
 #ifdef USE_CUDA
-        int device = 0;
-        cudaError_t err = cudaGetDevice(&device);
-        if (err != cudaSuccess) {
-            throw std::runtime_error(
-                std::string("cudaGetDevice failed: ") +
-                cudaGetErrorString(err));
-        }
-        return device;
+        return tensorplay::cuda::currentDevice();
 #else
         throw std::runtime_error("No accelerator device in this build");
 #endif
@@ -1431,12 +1433,7 @@ void init_device(py::module_& m) {
             return;
         }
 #ifdef USE_CUDA
-        cudaError_t err = cudaSetDevice(static_cast<int>(index));
-        if (err != cudaSuccess) {
-            throw std::runtime_error(
-                std::string("cudaSetDevice failed: ") +
-                cudaGetErrorString(err));
-        }
+        tensorplay::cuda::setDeviceCached(static_cast<int>(index));
 #else
         throw std::runtime_error("No accelerator device in this build");
 #endif
@@ -1449,20 +1446,9 @@ void init_device(py::module_& m) {
             return current;
         }
 #ifdef USE_CUDA
-        int current = 0;
-        cudaError_t err = cudaGetDevice(&current);
-        if (err != cudaSuccess) {
-            throw std::runtime_error(
-                std::string("cudaGetDevice failed: ") +
-                cudaGetErrorString(err));
-        }
+        const int current = tensorplay::cuda::currentDevice();
         if (index >= 0 && static_cast<int>(index) != current) {
-            err = cudaSetDevice(static_cast<int>(index));
-            if (err != cudaSuccess) {
-                throw std::runtime_error(
-                    std::string("cudaSetDevice failed: ") +
-                    cudaGetErrorString(err));
-            }
+            tensorplay::cuda::setDeviceCached(static_cast<int>(index));
         }
         return current;
 #else
@@ -1478,20 +1464,9 @@ void init_device(py::module_& m) {
             return current;
         }
 #ifdef USE_CUDA
-        int current = 0;
-        cudaError_t err = cudaGetDevice(&current);
-        if (err != cudaSuccess) {
-            throw std::runtime_error(
-                std::string("cudaGetDevice failed: ") +
-                cudaGetErrorString(err));
-        }
+        const int current = tensorplay::cuda::currentDevice();
         if (index >= 0 && static_cast<int>(index) != current) {
-            err = cudaSetDevice(static_cast<int>(index));
-            if (err != cudaSuccess) {
-                throw std::runtime_error(
-                    std::string("cudaSetDevice failed: ") +
-                    cudaGetErrorString(err));
-            }
+            tensorplay::cuda::setDeviceCached(static_cast<int>(index));
         }
         return current;
 #else

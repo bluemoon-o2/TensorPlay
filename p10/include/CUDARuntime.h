@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "Device.h"
 #include "Macros.h"
@@ -166,6 +167,8 @@ public:
     bool query() const;
     void synchronize() const;
     float elapsed_time(const CUDAEvent& end_event) const;
+    std::string ipc_handle();
+    static CUDAEvent from_ipc_handle(int device, const std::string& handle);
     int device_index() const noexcept;
     bool is_created() const noexcept;
     uintptr_t id() const noexcept;

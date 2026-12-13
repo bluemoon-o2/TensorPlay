@@ -200,6 +200,39 @@ def test_cuda_allocation_tracks_requested_device():
     assert tensor.device.index == requested
 
 
+def test_can_device_access_peer_checks_ordinals():
+    assert tp.cuda.can_device_access_peer(None, tp.cuda.current_device()) is False
+    with pytest.raises(AssertionError, match="Invalid device id"):
+        tp.cuda.can_device_access_peer(-1, 0)
+    with pytest.raises(AssertionError, match="Invalid peer device id"):
+        tp.cuda.can_device_access_peer(0, tp.cuda.device_count())
+
+
+@pytest.mark.skipif(tp.cuda.device_count() < 2, reason="requires at least two CUDA devices")
+def test_device_changes_reach_allocations_streams_and_events():
+    import tensorplay.accelerator as accelerator
+
+    original = tp.cuda.current_device()
+    other = (original + 1) % tp.cuda.device_count()
+    try:
+        for select in (tp.cuda.set_device, accelerator.set_device_index):
+            for index in (other, original):
+                select(index)
+                device = tp.device(f"cuda:{index}")
+                assert tp.cuda.current_device() == index
+                assert accelerator.current_device_index() == index
+                assert tp.cuda.current_stream().device == device
+                tensor = tp.ones(2, device="cuda")
+                assert tensor.device == device
+                event = tp.cuda.Event()
+                event.record()
+                assert event.device == device
+                event.synchronize()
+                assert tensor.tolist() == [1, 1]
+    finally:
+        tp.cuda.set_device(original)
+
+
 @pytest.mark.skipif(tp.cuda.device_count() < 2, reason="requires at least two CUDA devices")
 def test_non_current_device_dispatch_restores_device():
     original = tp.cuda.current_device()

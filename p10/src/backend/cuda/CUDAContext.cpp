@@ -13,6 +13,7 @@
 #define getpid _getpid
 using tp_pid_t = int;
 #else
+#include <pthread.h>
 #include <unistd.h>
 using tp_pid_t = pid_t;
 #endif
@@ -23,11 +24,17 @@ namespace tensorplay {
 namespace cuda {
 namespace {
 
-// CUDA initialization tracking. A forked child inherits unusable CUDA state
-// cudaErrorInitializationError. Seeding must therefore be lazy (never
-// initialize CUDA) and skipped in bad-fork children, preserving
+// A driver probe poisons fork even when lazy runtime setup is still pending.
 std::atomic<bool> g_cuda_initialized{false};
 std::atomic<tp_pid_t> g_cuda_init_pid{0};
+#ifndef _WIN32
+std::atomic<bool> g_bad_fork{false};
+const bool g_fork_hook = pthread_atfork(nullptr, nullptr, [] {
+    if (g_cuda_init_pid.load(std::memory_order_relaxed)) {
+        g_bad_fork.store(true, std::memory_order_relaxed);
+    }
+}) == 0;
+#endif
 
 void checkCublas(cublasStatus_t error, const char* operation) {
     if (error != CUBLAS_STATUS_SUCCESS) {
@@ -162,17 +169,29 @@ bool isCudaInitialized() {
 }
 
 bool isInBadFork() {
-    return isCudaInitialized() &&
-           getpid() != g_cuda_init_pid.load(std::memory_order_relaxed);
+#ifdef _WIN32
+    return false;
+#else
+    if (g_fork_hook) return g_bad_fork.load(std::memory_order_relaxed);
+    const auto pid = g_cuda_init_pid.load(std::memory_order_relaxed);
+    return pid != 0 && pid != getpid();
+#endif
+}
+
+void noteCudaDriverCall() {
+    if (!g_cuda_init_pid.load(std::memory_order_relaxed)) {
+        g_cuda_init_pid.store(getpid(), std::memory_order_relaxed);
+    }
 }
 
 void noteCudaRuntimeCall() {
+    if (isCudaInitialized()) return;
+    noteCudaDriverCall();
     bool expected = false;
     if (!g_cuda_initialized.compare_exchange_strong(expected, true,
                                                     std::memory_order_acq_rel)) {
         return;
     }
-    g_cuda_init_pid.store(getpid(), std::memory_order_relaxed);
     // Apply a seed stashed by a pre-initialization manual_seed call.
     apply_pending_seed();
 }
