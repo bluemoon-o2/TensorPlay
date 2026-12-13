@@ -8,6 +8,7 @@
 
 #ifdef USE_CUDA
 #include "CUDARuntime.h"
+#include "ProcessGroupNCCL.h"
 #include "AccumulateGrad.h"
 #include "AutogradMeta.h"
 #include "tensorplay/ops/TPXOpsGenerated.h"
@@ -20,6 +21,128 @@ namespace py = pybind11;
 
 #ifdef USE_CUDA
 namespace {
+
+void init_nccl_process_group(py::module_& dist) {
+    namespace nccl = tensorplay::nccl;
+    using PG = nccl::ProcessGroupNCCL;
+    using Work = nccl::WorkNCCL;
+    using Op = nccl::Collective;
+    using Kind = Op::Kind;
+    using Copies = nccl::OutputCopies;
+    using Reduction = nccl::ReduceOp;
+    using Release = py::call_guard<py::gil_scoped_release>;
+
+    dist.def("_set_nccl_trace_buffer_size", &nccl::setFlightRecorderEnabled);
+    dist.def("_clear_nccl_trace", &nccl::clearFlightRecorder);
+    dist.def("_dump_nccl_trace", &nccl::dumpFlightRecorderJson, "only_active"_a = false, Release());
+    dist.def("_nccl_supports_split", &nccl::supportsCommSplit);
+
+    py::class_<Work>(dist, "WorkNCCL")
+        .def("is_completed", &Work::isCompleted, Release())
+        .def("wait", &Work::wait, "timeout_ms"_a = -1, Release())
+        .def("block_current_stream", &Work::blockCurrentStream, Release())
+        .def("abort", &Work::abort, Release())
+        .def("error", &Work::error, Release())
+        .def("sequence_number", &Work::sequenceNumber)
+        .def_property_readonly("timeout_ms", &Work::timeoutMs);
+
+    py::class_<PG, std::shared_ptr<PG>>(dist, "ProcessGroupNCCL")
+        .def(py::init<int, int, const std::string&, std::string, int, int64_t>(),
+             "rank"_a, "size"_a, "unique_id"_a, "name"_a, "device"_a, "timeout_ms"_a, Release())
+        .def("rank", &PG::rank)
+        .def("size", &PG::size)
+        .def_property_readonly("device_index", &PG::device)
+        .def("split", &PG::split, "color"_a, "key"_a, "name"_a, "timeout_ms"_a, Release())
+        .def("comm_split_count", &PG::splitCount, Release())
+        .def("sequence_number", &PG::sequenceNumber, Release())
+        .def("set_timeout", &PG::setTimeout, Release())
+        .def("shutdown", &PG::shutdown, Release())
+        .def("abort", &PG::abort, Release())
+        .def("error", &PG::error, Release())
+        .def("all_reduce", [](PG& pg, const Tensor& tensor, int op, bool async, Copies copies) {
+            return pg.allReduce(tensor, static_cast<Reduction>(op), async, std::move(copies));
+        }, "tensor"_a, "op"_a, "async_op"_a, "copies"_a = Copies{}, Release())
+        .def("broadcast", [](PG& pg, const Tensor& tensor, int root, bool async, Copies copies) {
+            return pg.run({{Kind::Broadcast, tensor, {}, Reduction::Sum, root}},
+                          async, std::move(copies));
+        }, "tensor"_a, "root"_a, "async_op"_a, "copies"_a = Copies{}, Release())
+        .def("reduce", [](PG& pg, const Tensor& tensor, int op, int root, bool async, Copies copies) {
+            return pg.run({{Kind::Reduce, tensor, {}, static_cast<Reduction>(op), root}},
+                          async, std::move(copies));
+        }, "tensor"_a, "op"_a, "root"_a, "async_op"_a, "copies"_a = Copies{}, Release())
+        .def("all_gather", [](PG& pg, const Tensor& output, const Tensor& input,
+                             bool async, Copies copies) {
+            return pg.run({{Kind::AllGather, input, output}}, async, std::move(copies));
+        }, "output"_a, "input"_a, "async_op"_a, "copies"_a = Copies{}, Release())
+        .def("reduce_scatter", [](PG& pg, const Tensor& output, const Tensor& input,
+                                 int op, bool async, Copies copies) {
+            return pg.run({{Kind::ReduceScatter, input, output, static_cast<Reduction>(op)}},
+                          async, std::move(copies));
+        }, "output"_a, "input"_a, "op"_a, "async_op"_a, "copies"_a = Copies{}, Release())
+        .def("gather", [](PG& pg, const std::optional<Tensor>& output, const Tensor& input,
+                         int root, bool async, Copies copies) {
+            return pg.run({{Kind::Gather, input, output.value_or(Tensor{}), Reduction::Sum, root}},
+                          async, std::move(copies));
+        }, "output"_a, "input"_a, "root"_a, "async_op"_a, "copies"_a = Copies{}, Release())
+        .def("scatter", [](PG& pg, const Tensor& output, const std::optional<Tensor>& input,
+                          int root, bool async, Copies copies) {
+            return pg.run({{Kind::Scatter, input.value_or(Tensor{}), output, Reduction::Sum, root}},
+                          async, std::move(copies));
+        }, "output"_a, "input"_a, "root"_a, "async_op"_a, "copies"_a = Copies{}, Release())
+        .def("all_to_all", [](PG& pg, const Tensor& output, const Tensor& input,
+                             std::vector<size_t> output_counts, std::vector<size_t> input_counts,
+                             bool async, Copies copies) {
+            return pg.run({{Kind::AllToAll, input, output, Reduction::Sum, -1,
+                            std::move(input_counts), std::move(output_counts)}},
+                          async, std::move(copies));
+        }, "output"_a, "input"_a, "output_counts"_a, "input_counts"_a,
+           "async_op"_a, "copies"_a = Copies{}, Release())
+        .def("barrier", [](PG& pg, const Tensor& flag, bool async) {
+            return pg.run({{Kind::Barrier, flag}}, async);
+        }, "flag"_a, "async_op"_a, Release())
+        .def("p2p", [](PG& pg, const std::vector<Tensor>& buffers, const std::vector<int>& peers,
+                      const std::vector<bool>& sends, Copies copies) {
+            TP_CHECK(buffers.size() == peers.size() && buffers.size() == sends.size(),
+                     "Each point-to-point buffer needs a direction and peer");
+            std::vector<Op> ops;
+            ops.reserve(buffers.size());
+            for (size_t i = 0; i < buffers.size(); ++i) {
+                ops.push_back({sends[i] ? Kind::Send : Kind::Recv, buffers[i], {},
+                               Reduction::Sum, peers[i]});
+            }
+            return pg.run(std::move(ops), true, std::move(copies));
+        }, "buffers"_a, "peers"_a, "sends"_a, "copies"_a = Copies{}, Release())
+        .def("all_reduce_coalesced", [](PG& pg, const std::vector<Tensor>& tensors,
+                                       int op, bool async, Copies copies) {
+            std::vector<Op> ops;
+            ops.reserve(tensors.size());
+            for (const auto& t : tensors) {
+                ops.push_back({Kind::AllReduce, t, {}, static_cast<Reduction>(op)});
+            }
+            return pg.run(std::move(ops), async, std::move(copies));
+        }, "tensors"_a, "op"_a, "async_op"_a, "copies"_a = Copies{}, Release())
+        .def("all_gather_coalesced", [](PG& pg, const std::vector<Tensor>& outputs,
+                                       const std::vector<Tensor>& inputs, bool async, Copies copies) {
+            TP_CHECK(inputs.size() == outputs.size(), "Expected one buffer per all-gather input");
+            std::vector<Op> ops;
+            ops.reserve(inputs.size());
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                ops.push_back({Kind::AllGather, inputs[i], outputs[i]});
+            }
+            return pg.run(std::move(ops), async, std::move(copies));
+        }, "outputs"_a, "inputs"_a, "async_op"_a, "copies"_a = Copies{}, Release())
+        .def("reduce_scatter_coalesced", [](PG& pg, const std::vector<Tensor>& outputs,
+                                           const std::vector<Tensor>& inputs, int op,
+                                           bool async, Copies copies) {
+            TP_CHECK(inputs.size() == outputs.size(), "Expected one buffer per reduce-scatter input");
+            std::vector<Op> ops;
+            ops.reserve(inputs.size());
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                ops.push_back({Kind::ReduceScatter, inputs[i], outputs[i], static_cast<Reduction>(op)});
+            }
+            return pg.run(std::move(ops), async, std::move(copies));
+        }, "outputs"_a, "inputs"_a, "op"_a, "async_op"_a, "copies"_a = Copies{}, Release());
+}
 
 // fast path: find_unused_parameters=False, no comm hook).
 //
@@ -42,9 +165,9 @@ public:
 
     DDPReducer(std::vector<std::vector<Tensor>> bucket_params,
                std::vector<Tensor> bucket_buffers,
-               uint64_t comm, int64_t world_size,
+               std::shared_ptr<tensorplay::nccl::ProcessGroupNCCL> comm, int64_t world_size,
                bool gradient_as_bucket_view)
-        : comm_(reinterpret_cast<tensorplay::nccl::Comm>(comm)),
+        : comm_(std::move(comm)),
           world_size_(world_size),
           gabv_(gradient_as_bucket_view) {
         if (bucket_params.size() != bucket_buffers.size()) {
@@ -193,10 +316,7 @@ private:
         order_ev_.block(comm_stream_);
         {
             tensorplay::cuda::CUDAStreamGuard guard(comm_stream_);
-            nccl::allReduce(b.buffer.data_ptr(),
-                            static_cast<size_t>(b.buffer.numel()),
-                            b.buffer.dtype(), op, comm_,
-                            reinterpret_cast<void*>(comm_stream_.stream()));
+            comm_->allReduce(b.buffer, op, false);
             if (!gabv_) {
                 std::vector<Tensor> dsts;
                 std::vector<Tensor> srcs;
@@ -222,7 +342,7 @@ private:
         }
     }
 
-    tensorplay::nccl::Comm comm_;
+    std::shared_ptr<tensorplay::nccl::ProcessGroupNCCL> comm_;
     int64_t world_size_;
     bool gabv_;
     int device_index_ = 0;
@@ -342,7 +462,7 @@ void init_distributed(py::module_& m) {
 #endif
     }, "comm"_a);
 
-    dist.def("all_reduce", [&](Tensor& t, int op, uint64_t handle) {
+    dist.def("all_reduce", [=](Tensor& t, int op, uint64_t handle) {
 #ifdef USE_CUDA
         void* ptr = require_cuda(t);
         tensorplay::nccl::allReduce(ptr, t.numel(), t.dtype(),
@@ -354,7 +474,7 @@ void init_distributed(py::module_& m) {
 #endif
     }, "tensor"_a, "op"_a, "comm"_a);
 
-    dist.def("broadcast", [&](Tensor& t, int root, uint64_t handle) {
+    dist.def("broadcast", [=](Tensor& t, int root, uint64_t handle) {
 #ifdef USE_CUDA
         void* ptr = require_cuda(t);
         tensorplay::nccl::broadcast(ptr, t.numel(), t.dtype(), root,
@@ -365,7 +485,7 @@ void init_distributed(py::module_& m) {
 #endif
     }, "tensor"_a, "root"_a, "comm"_a);
 
-    dist.def("reduce", [&](Tensor& t, int op, int root, uint64_t handle) {
+    dist.def("reduce", [=](Tensor& t, int op, int root, uint64_t handle) {
 #ifdef USE_CUDA
         void* ptr = require_cuda(t);
         tensorplay::nccl::reduce(ptr, t.numel(), t.dtype(),
@@ -377,7 +497,7 @@ void init_distributed(py::module_& m) {
 #endif
     }, "tensor"_a, "op"_a, "root"_a, "comm"_a);
 
-    dist.def("all_gather", [&](Tensor& recv, Tensor& send, uint64_t handle) {
+    dist.def("all_gather", [=](Tensor& recv, Tensor& send, uint64_t handle) {
 #ifdef USE_CUDA
         void* send_ptr = require_cuda(send);
         void* recv_ptr = require_cuda(recv);
@@ -389,7 +509,7 @@ void init_distributed(py::module_& m) {
 #endif
     }, "recv"_a, "send"_a, "comm"_a);
 
-    dist.def("reduce_scatter", [&](Tensor& recv, Tensor& send, int op, uint64_t handle) {
+    dist.def("reduce_scatter", [=](Tensor& recv, Tensor& send, int op, uint64_t handle) {
 #ifdef USE_CUDA
         void* send_ptr = require_cuda(send);
         void* recv_ptr = require_cuda(recv);
@@ -402,7 +522,7 @@ void init_distributed(py::module_& m) {
 #endif
     }, "recv"_a, "send"_a, "op"_a, "comm"_a);
 
-    dist.def("gather", [&](py::object recv, Tensor& send, int root, uint64_t handle) {
+    dist.def("gather", [=](py::object recv, Tensor& send, int root, uint64_t handle) {
 #ifdef USE_CUDA
         void* send_ptr = require_cuda(send);
         void* recv_ptr = nullptr;
@@ -417,7 +537,7 @@ void init_distributed(py::module_& m) {
 #endif
     }, "recv"_a, "send"_a, "root"_a, "comm"_a);
 
-    dist.def("scatter", [&](Tensor& recv, py::object send, int root, uint64_t handle) {
+    dist.def("scatter", [=](Tensor& recv, py::object send, int root, uint64_t handle) {
 #ifdef USE_CUDA
         void* recv_ptr = require_cuda(recv);
         void* send_ptr = nullptr;
@@ -432,7 +552,7 @@ void init_distributed(py::module_& m) {
 #endif
     }, "recv"_a, "send"_a, "root"_a, "comm"_a);
 
-    dist.def("send", [&](Tensor& t, int peer, uint64_t handle) {
+    dist.def("send", [=](Tensor& t, int peer, uint64_t handle) {
 #ifdef USE_CUDA
         void* ptr = require_cuda(t);
         tensorplay::nccl::send(ptr, t.numel(), t.dtype(), peer,
@@ -443,7 +563,7 @@ void init_distributed(py::module_& m) {
 #endif
     }, "tensor"_a, "peer"_a, "comm"_a);
 
-    dist.def("recv", [&](Tensor& t, int peer, uint64_t handle) {
+    dist.def("recv", [=](Tensor& t, int peer, uint64_t handle) {
 #ifdef USE_CUDA
         void* ptr = require_cuda(t);
         tensorplay::nccl::recv(ptr, t.numel(), t.dtype(), peer,
@@ -474,7 +594,7 @@ void init_distributed(py::module_& m) {
         }
     };
 
-    dist.def("all_to_all_single_equal_split", [&](Tensor& output, Tensor& input, uint64_t handle) {
+    dist.def("all_to_all_single_equal_split", [=](Tensor& output, Tensor& input, uint64_t handle) {
 #ifdef USE_CUDA
         void* send_ptr = require_cuda(input);
         void* recv_ptr = require_cuda(output);
@@ -493,7 +613,7 @@ void init_distributed(py::module_& m) {
     }, "recv"_a, "send"_a, "comm"_a);
 
     dist.def("all_to_all_single_unequal_split",
-             [&](Tensor& output, Tensor& input,
+             [=](Tensor& output, Tensor& input,
                  std::vector<int64_t> output_split_sizes,
                  std::vector<int64_t> input_split_sizes, uint64_t handle) {
 #ifdef USE_CUDA
@@ -545,10 +665,11 @@ void init_distributed(py::module_& m) {
     });
 
 #ifdef USE_CUDA
+    init_nccl_process_group(dist);
     py::class_<DDPReducer, std::shared_ptr<DDPReducer>>(dist, "DDPReducer")
         .def(py::init([](std::vector<std::vector<Tensor>> bucket_params,
                          std::vector<Tensor> bucket_buffers,
-                         uint64_t comm, int64_t world_size,
+                         std::shared_ptr<tensorplay::nccl::ProcessGroupNCCL> comm, int64_t world_size,
                          bool gradient_as_bucket_view) {
                  auto reducer = std::make_shared<DDPReducer>(
                      std::move(bucket_params), std::move(bucket_buffers),

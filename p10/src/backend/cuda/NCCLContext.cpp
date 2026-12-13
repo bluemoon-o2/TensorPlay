@@ -87,9 +87,10 @@ public:
     uint64_t recordStart(const std::string& pg_name,
                          const std::string& collective, Comm comm, int device,
                          int64_t numel, int dtype) {
-        const size_t limit = max_entries_.load(std::memory_order_acquire);
-        if (limit == 0) return 0;
+        if (!enabled()) return 0;
         std::lock_guard<std::mutex> lock(mutex_);
+        const size_t limit = max_entries_.load(std::memory_order_relaxed);
+        if (limit == 0) return 0;
         const uint64_t seq = next_seq_++;
         FlightEntry e;
         e.seq_id = seq;
@@ -122,7 +123,7 @@ public:
         os << "{\"version\":\"1.0\",\"entries\":[";
         bool first = true;
         for (const auto& e : entries_) {
-            if (only_active && e.state == "completed") continue;
+            if (only_active && e.time_completed_ns != 0) continue;
             if (!first) os << ",";
             first = false;
             os << "{\"record_id\":" << e.seq_id
@@ -205,10 +206,11 @@ void getUniqueId(uint8_t*) {
 Comm commInitRank(int, int, const uint8_t*) {
     TP_THROW(RuntimeError, "TensorPlay was built without collective support");
 }
-Comm commInitRankConfig(int, int, const uint8_t*, bool, int, int, int) {
+Comm commInitRankConfig(int, int, const uint8_t*, bool, int, int, int, int64_t) {
     TP_THROW(RuntimeError, "TensorPlay was built without collective support");
 }
-Comm commSplit(Comm, int, int, bool, int) {
+bool supportsCommSplit() { return false; }
+Comm commSplit(Comm, int, int, bool, int, int64_t) {
     TP_THROW(RuntimeError, "TensorPlay was built without collective support");
 }
 void commFinalize(Comm) {}
@@ -323,8 +325,9 @@ void checkNccl(ncclResult_t result, const char* operation) {
     }
 }
 
-void waitNonBlockingReady(ncclComm_t comm, const char* op) {
+void waitNonBlockingReady(ncclComm_t comm, const char* op, int64_t timeout_ms = -1) {
 #if defined(NCCL_VERSION_CODE) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 14, 0)
+    const auto start = std::chrono::steady_clock::now();
     ncclResult_t state = ncclInProgress;
     while (state == ncclInProgress) {
         ncclResult_t err = ncclCommGetAsyncError(comm, &state);
@@ -332,6 +335,10 @@ void waitNonBlockingReady(ncclComm_t comm, const char* op) {
             checkNccl(err, op);
         }
         if (state == ncclInProgress) {
+            if (timeout_ms >= 0 && std::chrono::steady_clock::now() - start >=
+                    std::chrono::milliseconds(timeout_ms)) {
+                TP_THROW(RuntimeError, op, " timed out after ", timeout_ms, " ms");
+            }
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
     }
@@ -339,15 +346,19 @@ void waitNonBlockingReady(ncclComm_t comm, const char* op) {
 #else
     (void)comm;
     (void)op;
+    (void)timeout_ms;
 #endif
 }
 
 ncclDataType_t toNcclDType(DType dtype) {
     switch (dtype) {
         case DType::Int8: return ncclInt8;
+        case DType::Bool:
         case DType::UInt8: return ncclUint8;
         case DType::Int32: return ncclInt32;
+        case DType::UInt32: return ncclUint32;
         case DType::Int64: return ncclInt64;
+        case DType::UInt64: return ncclUint64;
         case DType::Float16: return ncclFloat16;
         case DType::Float32: return ncclFloat32;
         case DType::Float64: return ncclFloat64;
@@ -452,7 +463,7 @@ Comm commInitRank(int rank, int world_size, const uint8_t* uid128) {
 
 Comm commInitRankConfig(int rank, int world_size, const uint8_t* uid128,
                         bool blocking, int split_share, int min_ctas,
-                        int max_ctas) {
+                        int max_ctas, int64_t timeout_ms) {
 #if defined(NCCL_VERSION_CODE) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 14, 0) && \
     !defined(USE_RCCL)
     ncclUniqueId uid;
@@ -474,9 +485,13 @@ Comm commInitRankConfig(int rank, int world_size, const uint8_t* uid128,
     ncclComm_t comm = nullptr;
     ncclResult_t res =
         ncclCommInitRankConfig(&comm, world_size, uid, rank, &config);
-    checkNccl(res, "ncclCommInitRankConfig");
-    if (!blocking && comm != nullptr) {
-        waitNonBlockingReady(comm, "ncclCommInitRankConfig");
+    try {
+        checkNccl(res, "ncclCommInitRankConfig");
+        TP_CHECK(comm, "ncclCommInitRankConfig returned a null communicator");
+        if (!blocking) waitNonBlockingReady(comm, "ncclCommInitRankConfig", timeout_ms);
+    } catch (...) {
+        if (comm) (void)ncclCommAbort(comm);
+        throw;
     }
     return static_cast<Comm>(comm);
 #else
@@ -484,12 +499,22 @@ Comm commInitRankConfig(int rank, int world_size, const uint8_t* uid128,
     (void)split_share;
     (void)min_ctas;
     (void)max_ctas;
+    (void)timeout_ms;
     return commInitRank(rank, world_size, uid128);
 #endif
 }
 
+bool supportsCommSplit() {
+#if defined(NCCL_VERSION_CODE) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 18, 0) && !defined(USE_RCCL)
+    int version = 0;
+    return ncclGetVersion(&version) == ncclSuccess && version >= NCCL_VERSION(2, 18, 0);
+#else
+    return false;
+#endif
+}
+
 Comm commSplit(Comm parent, int color, int key, bool blocking,
-               int split_share) {
+               int split_share, int64_t timeout_ms) {
     TP_CHECK(parent != nullptr, "commSplit: parent communicator is null");
 #if defined(NCCL_VERSION_CODE) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 18, 0) && \
     !defined(USE_RCCL)
@@ -501,8 +526,19 @@ Comm commSplit(Comm parent, int color, int key, bool blocking,
     ncclResult_t res = ncclCommSplit(static_cast<ncclComm_t>(parent),
                                      nccl_color, key, &child, &config);
     checkNccl(res, "ncclCommSplit");
-    if (!blocking && child != nullptr) {
-        waitNonBlockingReady(child, "ncclCommSplit");
+    // The parent publishes the child's handle asynchronously. Ranks with
+    // no color participate in this step as well.
+    if (!blocking) {
+        waitNonBlockingReady(static_cast<ncclComm_t>(parent), "ncclCommSplit", timeout_ms);
+    }
+    if (nccl_color != NCCL_SPLIT_NOCOLOR) {
+        TP_CHECK(child, "ncclCommSplit returned a null communicator");
+        try {
+            if (!blocking) waitNonBlockingReady(child, "ncclCommSplit", timeout_ms);
+        } catch (...) {
+            (void)ncclCommAbort(child);
+            throw;
+        }
     }
     return static_cast<Comm>(child);
 #else
@@ -510,6 +546,7 @@ Comm commSplit(Comm parent, int color, int key, bool blocking,
     (void)key;
     (void)blocking;
     (void)split_share;
+    (void)timeout_ms;
     TP_THROW(NotImplementedError,
              "commSplit requires NCCL 2.18 or newer");
 #endif

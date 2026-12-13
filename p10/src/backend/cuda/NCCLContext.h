@@ -40,9 +40,11 @@ P10_API void getUniqueId(uint8_t* out128);
 P10_API Comm commInitRank(int rank, int world_size, const uint8_t* uid128);
 P10_API Comm commInitRankConfig(int rank, int world_size, const uint8_t* uid128,
                                 bool blocking = true, int split_share = 0,
-                                int min_ctas = -1, int max_ctas = -1);
+                                int min_ctas = -1, int max_ctas = -1,
+                                int64_t timeout_ms = -1);
+P10_API bool supportsCommSplit();
 P10_API Comm commSplit(Comm parent, int color, int key, bool blocking = true,
-                       int split_share = 1);
+                       int split_share = 1, int64_t timeout_ms = -1);
 P10_API void commFinalize(Comm comm);
 P10_API void commDestroy(Comm comm);
 P10_API void commAbort(Comm comm);

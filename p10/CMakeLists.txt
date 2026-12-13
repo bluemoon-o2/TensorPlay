@@ -235,6 +235,7 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/CUDAAllocator.cpp
         src/backend/cuda/CUDAIPC.cpp
         src/backend/cuda/CUDAIPCSignals.cu
+        src/backend/cuda/ProcessGroupNCCL.cpp
         src/backend/cuda/CUDAContext.cpp
         src/backend/cuda/CUDAGenerator.cpp
         src/backend/cuda/CUDARuntime.cpp

@@ -290,10 +290,8 @@ class DistributedDataParallel(Module, Joinable):
             broadcast_buffers=broadcast_buffers,
         )
 
-        # Cache the NCCL communicator handle so bucket all-reduces bypass the
-        # dist.all_reduce wrapper (no per-call group resolution, lock, event
-        # record, or Work allocation); ordering is handled by the comm-stream
-        # joins instead of work.wait().
+        # Keep the native group alive for the reducer and its asynchronous
+        # bucket operations. The group also owns error and timeout handling.
         self._comm_handle = _core._ensure_comm(
             self.process_group, _core.default_pg_timeout.total_seconds())
 
@@ -748,7 +746,7 @@ class DistributedDataParallel(Module, Joinable):
         cur = tp.cuda.current_stream(buffer.device)
         self._comm_stream.wait_stream(cur)
         with tp.cuda.stream(self._comm_stream):
-            _core._C.all_reduce(buffer, int(op), self._comm_handle)
+            self._comm_handle.all_reduce(buffer, int(op), False)
             if not self.gradient_as_bucket_view:
                 self._copy_bucket_back(bstate, buffer)
         if bstate["index"] == len(self._buckets) - 1:

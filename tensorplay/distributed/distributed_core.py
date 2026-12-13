@@ -438,8 +438,9 @@ class ProcessGroup:
         self.group_name = group_name
         self.backend = backend
         self._backend_config = str(backend)
-        # NCCL communicator (cuda backends) / C++ process group (gloo, mpi).
-        self.comm: Optional[int] = None
+        # Native NCCL process group (cuda backends) / C++ process group
+        # (gloo, mpi).
+        self.comm = None
         self.gloo_pg = None
         self.mpi_pg = None
         # Provider object for a device backend registered through
@@ -492,6 +493,8 @@ class ProcessGroup:
         if timeout.total_seconds() < 0:
             raise ValueError("timeout must be non-negative")
         self._timeout_s = timeout.total_seconds()
+        if self.comm is not None:
+            self.comm.set_timeout(int(self._timeout_s * 1000))
         if self.gloo_pg is not None:
             self.gloo_pg.set_timeout(int(self._timeout_s * 1000))
         if self.device_pg is not None:
@@ -517,6 +520,9 @@ if hasattr(_C, "ProcessGroupGloo"):
     Backend.BACKEND_TO_MAP[Backend.GLOO] = _C.ProcessGroupGloo
 if hasattr(_C, "ProcessGroupMPI"):
     Backend.BACKEND_TO_MAP[Backend.MPI] = _C.ProcessGroupMPI
+
+# Native NCCL work type (absent in builds without CUDA / NCCL).
+_WorkNCCL = getattr(_C, "WorkNCCL", None)
 
 
 _world_group: Optional[ProcessGroup] = None
@@ -869,6 +875,31 @@ class _BackendWork(Work):
         abort()
 
 
+class _NCCLWork(_BackendWork):
+    """Work handle for the native NCCL process group.
+
+    ``wait`` blocks the caller's stream on the communication stream.
+    ``get_future`` additionally waits on the host, bounded by the deadline
+    captured at submission, so chained callbacks observe finished data.
+    """
+
+    def get_future(self):
+        from tensorplay import futures as _futures
+
+        fut = _futures.Future()
+
+        def _completer():
+            try:
+                if self._work.wait(self._work.timeout_ms):
+                    self._run_done()
+                fut.set_result(self._result_tensors())
+            except Exception as e:
+                fut.set_exception(e)
+
+        fut._completer = _completer
+        return fut
+
+
 class _ChainedWork(_BackendWork):
     """Completes when every underlying backend work has completed."""
 
@@ -910,14 +941,22 @@ class _ChainedWork(_BackendWork):
             raise first_error
 
 
-def _cpu_finish(work, tensors=None, restore=None, extra=None,
-                async_op: bool = False):
+def _finish_work(work, tensors=None, restore=None, extra=None,
+                 async_op: bool = False):
+    """Wrap or complete a backend work handle (gloo / MPI / NCCL).
+
+    For NCCL, ``wait`` blocks the current stream on the communication
+    stream's completion event; restores and output unpacking are then
+    enqueued after it, so no host synchronize is needed.
+    """
     if async_op:
         def done():
             if restore is not None:
                 restore()
             if extra is not None:
                 extra()
+        if _WorkNCCL is not None and isinstance(work, _WorkNCCL):
+            return _NCCLWork(work, done=done, tensors=tensors)
         return _BackendWork(work, done=done, tensors=tensors)
     work.wait(-1)
     if restore is not None:
@@ -927,7 +966,18 @@ def _cpu_finish(work, tensors=None, restore=None, extra=None,
     return None
 
 
-def _ensure_comm(pg: ProcessGroup, timeout_s: float) -> int:
+def _cpu_finish(work, tensors=None, restore=None, extra=None,
+                async_op: bool = False):
+    return _finish_work(work, tensors=tensors, restore=restore,
+                        extra=extra, async_op=async_op)
+
+
+def _ensure_comm(pg: ProcessGroup, timeout_s: float):
+    """Return the native NCCL process group for ``pg``, creating it lazily.
+
+    The native group owns the communicator, its communication stream, the
+    watchdog that polls completion and deadlines, and the flight recorder.
+    """
     if pg.backend != Backend.NCCL:
         _cpu_pg(pg)
         return None
@@ -943,7 +993,9 @@ def _ensure_comm(pg: ProcessGroup, timeout_s: float) -> int:
             store.set(key, uid.hex())
         else:
             uid = bytes.fromhex(store.get(key, timeout=timeout_s).decode())
-        pg.comm = _C.comm_init_rank(pg.group_rank(_global_rank()), pg.size(), uid)
+        pg.comm = _C.ProcessGroupNCCL(
+            pg.group_rank(_global_rank()), pg.size(), uid, pg.group_name,
+            tp.cuda.current_device(), int(pg._timeout_s * 1000))
         return pg.comm
 
 
@@ -1083,6 +1135,18 @@ def init_process_group(
     _ensure_comm(_world_group, timeout_s)
 
 
+def _destroy_nccl_comm(pg: ProcessGroup) -> None:
+    """Drain pending point-to-point work, then retire the native group."""
+    if pg.comm is None:
+        return
+    try:
+        pg._release_p2p_works()
+    except Exception:
+        pg.comm.abort()
+    pg.comm.shutdown()
+    pg.comm = None
+
+
 def destroy_process_group(group=None) -> None:
     global _world_group, _backend
     if group is GroupMember.NON_GROUP_MEMBER:
@@ -1092,9 +1156,7 @@ def destroy_process_group(group=None) -> None:
             _groups.values()
         )
         for pg in groups:
-            if pg.comm is not None:
-                _C.comm_destroy(pg.comm)
-                pg.comm = None
+            _destroy_nccl_comm(pg)
             pg.gloo_pg = None
             pg.mpi_pg = None
             _teardown_device_pg(pg)
@@ -1106,9 +1168,7 @@ def destroy_process_group(group=None) -> None:
         _backend = ""
         return
     pg = _resolve_group(group)
-    if pg.comm is not None:
-        _C.comm_destroy(pg.comm)
-        pg.comm = None
+    _destroy_nccl_comm(pg)
     pg.gloo_pg = None
     pg.mpi_pg = None
     _teardown_device_pg(pg)
@@ -1163,6 +1223,10 @@ def split_group(parent_pg=None, split_ranks=None, timeout=None,
         raise ValueError("timeout must be non-negative")
 
     inherited_backend = backend if backend is not None else parent.backend
+    if (inherited_backend == Backend.NCCL
+            and getattr(_C, "_nccl_supports_split", None) is not None
+            and _C._nccl_supports_split()):
+        return _split_nccl_group(parent, groups, selected, timeout, group_desc)
     created = []
     for global_ranks in groups:
         child = new_group(
@@ -1175,6 +1239,44 @@ def split_group(parent_pg=None, split_ranks=None, timeout=None,
         )
         if child is not GroupMember.NON_GROUP_MEMBER:
             created.append(child)
+    if selected is None:
+        return GroupMember.NON_GROUP_MEMBER
+    for child in created:
+        if child.ranks == selected:
+            return child
+    raise RuntimeError("failed to create the selected split process group")
+
+
+def _split_nccl_group(parent, groups, selected, timeout, group_desc):
+    """Split the parent communicator once per requested subgroup.
+
+    Every parent rank joins each split call; ranks outside a subgroup pass
+    a negative color and receive no child. Child ranks follow the order of
+    the requested rank list.
+    """
+    global _group_count
+    comm = _ensure_comm(parent, parent._timeout_s)
+    parent_rank = parent.rank()
+    timeout_ms = int(timeout.total_seconds() * 1000)
+    created = []
+    for index, global_ranks in enumerate(groups):
+        values = [parent.group_rank(rank) for rank in global_ranks]
+        _group_count += 1
+        name = str(_group_count)
+        member = parent_rank in values
+        key = values.index(parent_rank) if member else 0
+        child_comm = comm.split(index if member else -1, key, name, timeout_ms)
+        if child_comm is None:
+            continue
+        child = ProcessGroup(global_ranks, group_name=name,
+                             backend=parent.backend)
+        child._backend_config = parent._backend_config
+        child._timeout_s = timeout.total_seconds()
+        if group_desc is not None:
+            child.group_desc = str(group_desc)
+        child.comm = child_comm
+        _groups[name] = child
+        created.append(child)
     if selected is None:
         return GroupMember.NON_GROUP_MEMBER
     for child in created:
@@ -1217,7 +1319,7 @@ def shrink_group(ranks_to_exclude, group=None, shrink_flags=SHRINK_DEFAULT,
             "the current rank is excluded and must not call shrink_group"
         )
     if shrink_flags == SHRINK_ABORT and parent.comm is not None:
-        _C.comm_abort(parent.comm)
+        parent.comm.abort()
 
     timeout = _dt.timedelta(seconds=parent._timeout_s)
     child = new_group(
@@ -1235,8 +1337,7 @@ def shrink_group(ranks_to_exclude, group=None, shrink_flags=SHRINK_DEFAULT,
         old_groups = [candidate for candidate in _groups.values()
                       if candidate is not child]
         for candidate in old_groups:
-            if candidate.comm is not None:
-                _C.comm_destroy(candidate.comm)
+            _destroy_nccl_comm(candidate)
             candidate.gloo_pg = None
             candidate.mpi_pg = None
         _groups.clear()
@@ -1427,9 +1528,9 @@ def broadcast(
                            async_op=async_op)
     comm = _ensure_comm(pg, default_pg_timeout.total_seconds())
     buf, restore = _contiguous_view(tensor_base)
-    _C.broadcast(buf, group_src, comm)
-    return _finish_with_tensors(_record_event(_device_index_of(tensor)),
-                                [tensor], restore=restore, async_op=async_op)
+    work = comm.broadcast(buf, group_src, True)
+    return _finish_work(work, tensors=[tensor], restore=restore,
+                        async_op=async_op)
 
 
 def all_reduce(tensor: tp.Tensor, op: int = ReduceOp.SUM, group=None,
@@ -1449,9 +1550,9 @@ def all_reduce(tensor: tp.Tensor, op: int = ReduceOp.SUM, group=None,
                            async_op=async_op)
     comm = _ensure_comm(pg, default_pg_timeout.total_seconds())
     buf, restore = _contiguous_view(tensor_base)
-    _C.all_reduce(buf, int(op), comm)
-    return _finish_with_tensors(_record_event(_device_index_of(tensor)),
-                                [tensor], restore=restore, async_op=async_op)
+    work = comm.all_reduce(buf, int(op), True)
+    return _finish_work(work, tensors=[tensor], restore=restore,
+                        async_op=async_op)
 
 
 def reduce(
@@ -1475,9 +1576,9 @@ def reduce(
                            async_op=async_op)
     comm = _ensure_comm(pg, default_pg_timeout.total_seconds())
     buf, restore = _contiguous_view(tensor_base)
-    _C.reduce(buf, int(op), group_dst, comm)
-    return _finish_with_tensors(_record_event(_device_index_of(tensor)),
-                                [tensor], restore=restore, async_op=async_op)
+    work = comm.reduce(buf, int(op), group_dst, True)
+    return _finish_work(work, tensors=[tensor], restore=restore,
+                        async_op=async_op)
 
 
 def all_gather(tensor_list: List[tp.Tensor], tensor: tp.Tensor, group=None,
@@ -1516,16 +1617,11 @@ def all_gather(tensor_list: List[tp.Tensor], tensor: tp.Tensor, group=None,
     out = tp.zeros(pg.size() * n, dtype=input_base.dtype,
                    device=tensor.device)
     send_t, restore = _contiguous_view(input_base)
-    _C.all_gather(out, send_t, comm)
-
-    def _split():
-        for i, output_base in enumerate(output_bases):
-            output_base.copy_(
-                out[i * n : (i + 1) * n].view(output_base.shape))
-
-    return _finish_with_tensors(_record_event(_device_index_of(tensor)),
-                                tensor_list, restore=restore,
-                                extra=_split, async_op=async_op)
+    copies = [(output_base, out[i * n:(i + 1) * n].view(output_base.shape))
+              for i, output_base in enumerate(output_bases)]
+    work = comm.all_gather(out, send_t, True, copies)
+    return _finish_work(work, tensors=tensor_list, restore=restore,
+                        async_op=async_op)
 
 
 def gather(
@@ -1568,6 +1664,7 @@ def gather(
     comm = _ensure_comm(pg, default_pg_timeout.total_seconds())
     input_base = _collective_view(tensor)
     recv_obj = None
+    copies = []
     if my_group_rank == group_dst:
         if gather_list is None:
             raise RuntimeError("gather_list must be specified on the destination rank")
@@ -1575,21 +1672,15 @@ def gather(
             raise ValueError("gather_list must have one tensor per process-group rank")
         n = input_base.numel()
         recv_obj = tp.zeros(pg.size() * n, dtype=input_base.dtype, device=tensor.device)
-    send_t, restore = _contiguous_view(input_base)
-    _C.gather(recv_obj, send_t, group_dst, comm)
-    n = input_base.numel()
-
-    def _split():
-        if my_group_rank != group_dst:
-            return
         for i, t in enumerate(gather_list):
             output_base = _collective_view(t)
-            output_base.copy_(
-                recv_obj[i * n : (i + 1) * n].view(output_base.shape))
-
-    return _finish_with_tensors(_record_event(_device_index_of(tensor)),
-                                gather_list or [], restore=restore,
-                                extra=_split, async_op=async_op)
+            copies.append(
+                (output_base,
+                 recv_obj[i * n:(i + 1) * n].view(output_base.shape)))
+    send_t, restore = _contiguous_view(input_base)
+    work = comm.gather(recv_obj, send_t, group_dst, True, copies)
+    return _finish_work(work, tensors=gather_list or [], restore=restore,
+                        async_op=async_op)
 
 
 def gather_single(
@@ -1647,7 +1738,8 @@ def gather_single(
     comm = _ensure_comm(pg, default_pg_timeout.total_seconds())
     out_t, out_restore = _contiguous_view(output_base)
     in_t, in_restore = _contiguous_view(input_base)
-    _C.gather(out_t if my_group_rank == group_dst else None, in_t, group_dst, comm)
+    work = comm.gather(out_t if my_group_rank == group_dst else None,
+                       in_t, group_dst, True)
 
     def _restore():
         if out_restore is not None:
@@ -1656,8 +1748,8 @@ def gather_single(
             in_restore()
 
     tensors = [gather_tensor] if my_group_rank == group_dst else []
-    return _finish_with_tensors(
-        _record_event(_device_index_of(tensor)),
+    return _finish_work(
+        work,
         tensors,
         restore=_restore if (out_restore or in_restore) else None,
         async_op=async_op)
@@ -1727,10 +1819,9 @@ def scatter(
             chunks.append(c.reshape(1, -1))
         send_obj = tp.cat(chunks, 0)
     recv_t, restore = _contiguous_view(_collective_view(tensor))
-    _C.scatter(recv_t, send_obj, group_src, comm)
-
-    return _finish_with_tensors(_record_event(_device_index_of(tensor)),
-                                [tensor], restore=restore, async_op=async_op)
+    work = comm.scatter(recv_t, send_obj, group_src, True)
+    return _finish_work(work, tensors=[tensor], restore=restore,
+                        async_op=async_op)
 
 
 def reduce_scatter(output: tp.Tensor, input_list: List[tp.Tensor],
@@ -1761,10 +1852,9 @@ def reduce_scatter(output: tp.Tensor, input_list: List[tp.Tensor],
         chunks.append(c.reshape(1, -1))
     send_t = tp.cat(chunks, 0)
     recv_t, restore = _contiguous_view(_collective_view(output))
-    _C.reduce_scatter(recv_t, send_t, int(op), comm)
-
-    return _finish_with_tensors(_record_event(_device_index_of(output)),
-                                [output], restore=restore, async_op=async_op)
+    work = comm.reduce_scatter(recv_t, send_t, int(op), True)
+    return _finish_work(work, tensors=[output], restore=restore,
+                        async_op=async_op)
 
 
 def isend(
@@ -1791,8 +1881,8 @@ def isend(
         return pg._retain_p2p_work(work)
     comm = _ensure_comm(pg, default_pg_timeout.total_seconds())
     # NCCL p2p peers are communicator-relative (= group rank).
-    _C.send(buf, group_dst, comm)
-    return Work(_record_event(_device_index_of(tensor)))
+    work = comm.p2p([buf], [group_dst], [True])
+    return _NCCLWork(work)
 
 
 def irecv(
@@ -1825,9 +1915,8 @@ def irecv(
             [buf], group_src, tag), done=restore)
         return pg._retain_p2p_work(work)
     comm = _ensure_comm(pg, default_pg_timeout.total_seconds())
-    _C.recv(buf, group_src, comm)
-    event = _record_event(_device_index_of(tensor))
-    return Work(event, done=restore)
+    work = comm.p2p([buf], [group_src], [False])
+    return _NCCLWork(work, done=restore)
 
 
 def send(
@@ -1890,8 +1979,8 @@ def barrier(group=None, async_op: bool = False, device_ids: Optional[List[int]] 
     comm = _ensure_comm(pg, default_pg_timeout.total_seconds())
     device_index = device_ids[0] if device_ids else tp.cuda.current_device()
     flag = tp.zeros(1, dtype=tp.float32, device=f"cuda:{device_index}")
-    _C.all_reduce(flag, ReduceOp.SUM, comm)
-    return _finish(_record_event(device_index), None, async_op=async_op)
+    work = comm.barrier(flag, True)
+    return _finish_work(work, async_op=async_op)
 
 
 def _record_event(device_index: int):
@@ -2057,7 +2146,7 @@ def all_gather_single(output_tensor: tp.Tensor, input_tensor: tp.Tensor,
     comm = _ensure_comm(pg, default_pg_timeout.total_seconds())
     out_t, out_restore = _contiguous_view(output_base)
     send_t, send_restore = _contiguous_view(input_base)
-    _C.all_gather(out_t, send_t, comm)
+    work = comm.all_gather(out_t, send_t, True)
 
     def _restore():
         if out_restore is not None:
@@ -2065,8 +2154,8 @@ def all_gather_single(output_tensor: tp.Tensor, input_tensor: tp.Tensor,
         if send_restore is not None:
             send_restore()
 
-    return _finish_with_tensors(
-        _record_event(_device_index_of(input_tensor)),
+    return _finish_work(
+        work,
         [output_tensor],
         restore=_restore if (out_restore or send_restore) else None,
         async_op=async_op)
@@ -2229,7 +2318,7 @@ def reduce_scatter_single(output: tp.Tensor, input: tp.Tensor,
     comm = _ensure_comm(pg, default_pg_timeout.total_seconds())
     recv_t, recv_restore = _contiguous_view(output_base)
     send_t, send_restore = _contiguous_view(input_base)
-    _C.reduce_scatter(recv_t, send_t, int(op), comm)
+    work = comm.reduce_scatter(recv_t, send_t, int(op), True)
 
     def _restore():
         if recv_restore is not None:
@@ -2237,8 +2326,8 @@ def reduce_scatter_single(output: tp.Tensor, input: tp.Tensor,
         if send_restore is not None:
             send_restore()
 
-    return _finish_with_tensors(
-        _record_event(_device_index_of(output)),
+    return _finish_work(
+        work,
         [output],
         restore=_restore if (recv_restore or send_restore) else None,
         async_op=async_op)
@@ -2357,30 +2446,25 @@ def all_reduce_coalesced(tensors: List[tp.Tensor], op: int = ReduceOp.SUM,
         return _cpu_finish(work, tensors=list(tensors),
                            restore=_restore, async_op=async_op)
     comm = _ensure_comm(pg, default_pg_timeout.total_seconds())
+    buffers = []
     restores = []
-    _C.group_start()
-    try:
-        for t in tensors:
-            if t.is_complex() and not supports_complex(op):
-                raise RuntimeError(
-                    "reduction operation does not support complex tensors")
-            buf, restore = _contiguous_view(_collective_view(t))
-            restores.append(restore)
-            _C.all_reduce(buf, int(op), comm)
-    except BaseException:
-        _C.group_end()
-        raise
-    _C.group_end()
+    for t in tensors:
+        if t.is_complex() and not supports_complex(op):
+            raise RuntimeError(
+                "reduction operation does not support complex tensors")
+        buf, restore = _contiguous_view(_collective_view(t))
+        buffers.append(buf)
+        restores.append(restore)
+    work = comm.all_reduce_coalesced(buffers, int(op), True)
 
     def _restore():
         for r in restores:
             if r is not None:
                 r()
 
-    dev = _device_index_of(tensors[0]) if tensors else tp.cuda.current_device()
-    return _finish_with_tensors(_record_event(dev), list(tensors),
-                                restore=_restore if any(restores) else None,
-                                async_op=async_op)
+    return _finish_work(work, tensors=list(tensors),
+                        restore=_restore if any(restores) else None,
+                        async_op=async_op)
 
 
 def all_gather_coalesced(output_tensor_lists: List[List[tp.Tensor]],
@@ -2428,44 +2512,39 @@ def all_gather_coalesced(output_tensor_lists: List[List[tp.Tensor]],
             restore=_restore,
             async_op=async_op)
     comm = _ensure_comm(pg, default_pg_timeout.total_seconds())
-    flats = []
+    inputs = []
+    outputs = []
+    copies = []
     restores = []
-    _C.group_start()
-    try:
-        for out_list, tensor in zip(output_tensor_lists, input_tensor_list):
-            if len(out_list) != pg.size():
-                raise RuntimeError(
-                    f"output list length ({len(out_list)}) does not match the "
-                    f"group world size ({pg.size()})"
-                )
-            input_base = _collective_view(tensor)
-            output_bases = [_collective_view(output) for output in out_list]
-            n = input_base.numel()
-            out = tp.zeros(pg.size() * n, dtype=input_base.dtype,
-                           device=tensor.device)
-            send_t, restore = _contiguous_view(input_base)
-            restores.append(restore)
-            _C.all_gather(out, send_t, comm)
-            flats.append((out, output_bases, n))
-    except BaseException:
-        _C.group_end()
-        raise
-    _C.group_end()
+    for out_list, tensor in zip(output_tensor_lists, input_tensor_list):
+        if len(out_list) != pg.size():
+            raise RuntimeError(
+                f"output list length ({len(out_list)}) does not match the "
+                f"group world size ({pg.size()})"
+            )
+        input_base = _collective_view(tensor)
+        output_bases = [_collective_view(output) for output in out_list]
+        n = input_base.numel()
+        out = tp.zeros(pg.size() * n, dtype=input_base.dtype,
+                       device=tensor.device)
+        send_t, restore = _contiguous_view(input_base)
+        restores.append(restore)
+        inputs.append(send_t)
+        outputs.append(out)
+        for i, output_base in enumerate(output_bases):
+            copies.append(
+                (output_base, out[i * n:(i + 1) * n].view(output_base.shape)))
+    work = comm.all_gather_coalesced(outputs, inputs, True, copies)
 
-    def _split():
-        for out, output_bases, n in flats:
-            for i, output_base in enumerate(output_bases):
-                output_base.copy_(
-                    out[i * n:(i + 1) * n].view(output_base.shape))
+    def _restore():
         for r in restores:
             if r is not None:
                 r()
 
-    dev = (_device_index_of(input_tensor_list[0]) if input_tensor_list
-           else tp.cuda.current_device())
     outs = [t for ol in output_tensor_lists for t in ol]
-    return _finish_with_tensors(_record_event(dev), outs, extra=_split,
-                                async_op=async_op)
+    return _finish_work(work, tensors=outs,
+                        restore=_restore if any(restores) else None,
+                        async_op=async_op)
 
 
 def reduce_scatter_coalesced(output_tensor_list: List[tp.Tensor],
@@ -2512,41 +2591,37 @@ def reduce_scatter_coalesced(output_tensor_list: List[tp.Tensor],
                            tensors=list(output_tensor_list),
                            restore=_restore, async_op=async_op)
     comm = _ensure_comm(pg, default_pg_timeout.total_seconds())
+    inputs = []
+    outputs = []
     restores = []
-    _C.group_start()
-    try:
-        for output, in_list in zip(output_tensor_list, input_tensor_lists):
-            if len(in_list) != pg.size():
-                raise RuntimeError(
-                    f"input list length ({len(in_list)}) does not match the "
-                    f"group world size ({pg.size()})"
-                )
-            if (output.is_complex() or any(t.is_complex() for t in in_list)) \
-                    and not supports_complex(op):
-                raise RuntimeError(
-                    "reduction operation does not support complex tensors")
-            flat_in = tp.cat([
-                _collective_view(t).reshape(-1) for t in in_list
-            ])
-            send_t, s_restore = _contiguous_view(flat_in)
-            recv_t, r_restore = _contiguous_view(_collective_view(output))
-            restores.extend([s_restore, r_restore])
-            _C.reduce_scatter(recv_t, send_t, int(op), comm)
-    except BaseException:
-        _C.group_end()
-        raise
-    _C.group_end()
+    for output, in_list in zip(output_tensor_list, input_tensor_lists):
+        if len(in_list) != pg.size():
+            raise RuntimeError(
+                f"input list length ({len(in_list)}) does not match the "
+                f"group world size ({pg.size()})"
+            )
+        if (output.is_complex() or any(t.is_complex() for t in in_list)) \
+                and not supports_complex(op):
+            raise RuntimeError(
+                "reduction operation does not support complex tensors")
+        flat_in = tp.cat([
+            _collective_view(t).reshape(-1) for t in in_list
+        ])
+        send_t, s_restore = _contiguous_view(flat_in)
+        recv_t, r_restore = _contiguous_view(_collective_view(output))
+        restores.extend([s_restore, r_restore])
+        inputs.append(send_t)
+        outputs.append(recv_t)
+    work = comm.reduce_scatter_coalesced(outputs, inputs, int(op), True)
 
     def _restore():
         for r in restores:
             if r is not None:
                 r()
 
-    dev = (_device_index_of(output_tensor_list[0]) if output_tensor_list
-           else tp.cuda.current_device())
-    return _finish_with_tensors(_record_event(dev), list(output_tensor_list),
-                                restore=_restore if any(restores) else None,
-                                async_op=async_op)
+    return _finish_work(work, tensors=list(output_tensor_list),
+                        restore=_restore if any(restores) else None,
+                        async_op=async_op)
 
 
 _mon_barrier_seq = [0]
@@ -3003,12 +3078,7 @@ def all_to_all_single(output: tp.Tensor, input: tp.Tensor,
         out_counts = []
     out_t, out_restore = _contiguous_view(output_base)
     in_t, in_restore = _contiguous_view(input_base)
-    if not (output_split_sizes or input_split_sizes):
-        _C.all_to_all_single_equal_split(out_t, in_t, comm)
-    else:
-        _C.all_to_all_single_unequal_split(
-            out_t, in_t, out_counts, in_counts,
-            comm)
+    work = comm.all_to_all(out_t, in_t, out_counts, in_counts, True)
 
     def _restore():
         if out_restore is not None:
@@ -3016,8 +3086,8 @@ def all_to_all_single(output: tp.Tensor, input: tp.Tensor,
         if in_restore is not None:
             in_restore()
 
-    return _finish(_record_event(_device_index_of(input)), _restore,
-                   async_op=async_op)
+    return _finish_work(work, tensors=[output], restore=_restore,
+                        async_op=async_op)
 
 
 def all_to_all(output_tensor_list: List[tp.Tensor],
@@ -3142,30 +3212,48 @@ class P2POp:
 
 
 def batch_isend_irecv(p2p_op_list: List[P2POp]) -> List[Work]:
-    """
+    """Send and receive a batch of tensors as one grouped NCCL launch.
 
     All operations are treated as a single NCCL group so ordering of sends
     vs receives cannot deadlock. Every rank in ``group`` must participate.
+    Each returned handle completes when the whole batch completes.
     """
     _check_p2p_op_list(p2p_op_list)
     if not p2p_op_list:
         return []
     group = p2p_op_list[0].group
     pg = _resolve_group(group)
-
-    works: List[Work] = []
-    # Grouped launch: enqueue every point-to-point operation in one batch.
-    _C.group_start()
-    try:
+    if pg.backend != Backend.NCCL:
+        works: List[Work] = []
         for p2p_op in p2p_op_list:
             work = p2p_op.op(p2p_op.tensor, p2p_op.peer,
                              group=p2p_op.group, tag=p2p_op.tag)
             if work is not None:
                 works.append(work)
-    finally:
-        _C.group_end()
-    del pg
-    return works
+        return works
+    if _rank_not_in_group(group):
+        _warn_not_in_group("batch_isend_irecv")
+        return []
+    comm = _ensure_comm(pg, default_pg_timeout.total_seconds())
+    buffers = []
+    peers = []
+    sends = []
+    restores = []
+    for p2p_op in p2p_op_list:
+        _check_p2p_tensor(p2p_op.tensor)
+        if p2p_op.op is not isend and p2p_op.op is not irecv:
+            raise ValueError(
+                "Invalid ``op``. Expected ``op`` to be of type "
+                "``tensorplay.distributed.isend`` or "
+                "``tensorplay.distributed.irecv``."
+            )
+        buf, restore = _contiguous_view(_collective_view(p2p_op.tensor))
+        buffers.append(buf)
+        peers.append(p2p_op.group_peer)
+        sends.append(p2p_op.op is isend)
+        restores.append(restore)
+    work = comm.p2p(buffers, peers, sends)
+    return [_NCCLWork(work, done=restore) for restore in restores]
 
 
 # ---------------------------------------------------------------------------
