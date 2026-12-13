@@ -202,7 +202,10 @@ def save(
     )
 
 
-def _load_index(filename: str, map_location, mmap: bool, pickle_load_args: dict):
+def _load_index(
+    filename: str, map_location, mmap: bool, pickle_load_args: dict,
+    weights_only: bool = True,
+):
     with open(filename, "r", encoding="utf-8") as handle:
         try:
             index = json.load(handle)
@@ -225,7 +228,7 @@ def _load_index(filename: str, map_location, mmap: bool, pickle_load_args: dict)
             shard_path,
             map_location=map_location,
             mmap=mmap,
-            weights_only=True,
+            weights_only=weights_only,
             **pickle_load_args,
         )
 
@@ -274,8 +277,9 @@ def load(
         raise TypeError("weights_only must be bool")
     if not weights_only:
         warnings.warn(
-            "TensorPlay checkpoint loading is restricted to registered data types; "
-            "weights_only=False does not enable executable object loading.",
+            "weights_only=False runs the pickle stream with the standard unpickler, "
+            "which can execute arbitrary code embedded in the checkpoint. Only load "
+            "files from sources you trust.",
             stacklevel=2,
         )
     if mmap is None:
@@ -288,12 +292,20 @@ def load(
         raise TypeError("pickle_module must provide Unpickler")
 
     if not _is_path_like(f):
-        return _load_stream(f, map_location, mmap=mmap, pickle_load_args=pickle_load_args)
+        return _load_stream(
+            f,
+            map_location,
+            mmap=mmap,
+            pickle_load_args=pickle_load_args,
+            weights_only=weights_only,
+        )
 
     filename = os.fspath(f)
     lower = filename.lower()
     if lower.endswith(MEGA_INDEX_SUFFIX):
-        return _load_index(filename, map_location, mmap, pickle_load_args)
+        return _load_index(
+            filename, map_location, mmap, pickle_load_args, weights_only=weights_only
+        )
     if not os.path.exists(filename):
         raise FileNotFoundError(f"No such file or directory: {filename!r}")
 
@@ -309,6 +321,7 @@ def load(
                 map_location=map_location,
                 mmap=mmap,
                 pickle_module=pickle_module,
+                weights_only=weights_only,
                 **pickle_load_args,
             )
     if kind == "safetensors":
@@ -323,6 +336,7 @@ def load(
                 map_location=map_location,
                 mmap=False,
                 pickle_module=pickle_module,
+                weights_only=weights_only,
                 **pickle_load_args,
             )
 
@@ -338,7 +352,10 @@ def load(
     )
 
 
-def _load_stream(fileobj, map_location, *, mmap: bool, pickle_load_args: dict):
+def _load_stream(
+    fileobj, map_location, *, mmap: bool, pickle_load_args: dict,
+    weights_only: bool = True,
+):
     position = _file_position(fileobj)
     head = fileobj.read(512)
     fileobj.seek(position)
@@ -364,6 +381,7 @@ def _load_stream(fileobj, map_location, *, mmap: bool, pickle_load_args: dict):
         fileobj,
         map_location=map_location,
         mmap=mmap,
+        weights_only=weights_only,
         **pickle_load_args,
     )
 

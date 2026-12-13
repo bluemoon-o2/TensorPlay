@@ -407,3 +407,58 @@ def test_we_load_real_torch_save(tmp_path: Path):
     assert loaded["header"] == {"version": 1}
     assert list(loaded["encoder.weight"].shape) == [4, 4]
     assert loaded["encoder.weight"].dtype == tp.float32
+
+
+def test_weights_only_false_is_the_trusted_escape_hatch(tmp_path: Path):
+    obj = {"p": Path("/tmp/tp-serialization"), "n": 3}
+    filename = tmp_path / "custom.pt"
+    tp.save(obj, filename)
+
+    with pytest.raises(pickle.UnpicklingError, match="allowlisted"):
+        tp.load(filename)
+
+    with pytest.warns(UserWarning, match="arbitrary code"):
+        loaded = tp.load(filename, weights_only=False)
+
+    assert loaded["p"] == Path("/tmp/tp-serialization")
+    assert loaded["n"] == 3
+
+
+def _restricted_reader(payload: bytes):
+    return st._make_unpickler(
+        io.BytesIO(payload),
+        persistent_load=lambda saved_id: None,
+        resolve_global=st._make_global_resolver(),
+        weights_only=True,
+    )
+
+
+def test_restricted_reader_rejects_appending_to_a_mapping():
+    # OrderedDict(); push 1; APPEND -- the target is a mapping, not a list.
+    payload = b"\x80\x02" b"ccollections\nOrderedDict\n" b")R" b"K\x01" b"a" b"."
+    with pytest.raises(pickle.UnpicklingError, match="append to lists"):
+        _restricted_reader(payload).load()
+
+
+def test_restricted_reader_rejects_items_on_a_list():
+    # []; push 0, 1; SETITEM -- the target is a list, not a mapping.
+    payload = b"\x80\x02" b"]" b"K\x00" b"K\x01" b"s" b"."
+    with pytest.raises(pickle.UnpicklingError, match="assign items"):
+        _restricted_reader(payload).load()
+
+
+def test_restricted_reader_rejects_state_on_an_unadmitted_type():
+    # encode("a") yields bytes; then push a mapping and BUILD -- bytes is not
+    # an admitted build target, so the state must be refused.
+    payload = (
+        b"\x80\x02"
+        b"c_codecs\nencode\n"
+        b"X\x01\x00\x00\x00a"
+        b"\x85"
+        b"R"
+        b"}K\x01K\x02s"
+        b"b"
+        b"."
+    )
+    with pytest.raises(pickle.UnpicklingError, match="build"):
+        _restricted_reader(payload).load()

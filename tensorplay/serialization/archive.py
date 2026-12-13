@@ -18,7 +18,7 @@ from typing import Any, BinaryIO, Mapping
 
 import tensorplay as tp
 
-from .weights_only import WeightsOnlyUnpickler
+from .weights_only import WeightsOnlyUnpickler, _FullUnpickler
 
 __all__ = [
     "read_torch_file",
@@ -473,6 +473,35 @@ def _make_global_resolver():
     return resolve
 
 
+def _make_unpickler(
+    file,
+    *,
+    persistent_load,
+    resolve_global,
+    weights_only: bool = True,
+    **kwargs,
+):
+    """Pick the restricted opcode interpreter unless the caller opts out.
+
+    ``weights_only=False`` is the documented escape hatch for trusted files
+    that contain custom classes; the security guarantee is dropped then, which
+    is why ``load`` warns about it.
+    """
+    if weights_only:
+        return WeightsOnlyUnpickler(
+            file,
+            persistent_load=persistent_load,
+            resolve_global=resolve_global,
+            **kwargs,
+        )
+    return _FullUnpickler(
+        file,
+        persistent_load=persistent_load,
+        resolve_global=resolve_global,
+        **kwargs,
+    )
+
+
 def _convert_numpy_leaves(obj):
     """Replace numpy arrays left in an unpickled structure by tp tensors."""
 
@@ -683,6 +712,7 @@ def _read_zip_archive(
     map_location,
     mmap: bool = False,
     pickle_load_args: dict | None = None,
+    weights_only: bool = True,
 ) -> Any:
     archive = _normalize_torch_zip_root(archive)
     names = set(archive.namelist())
@@ -734,10 +764,11 @@ def _read_zip_archive(
             storage_cache[cache_key] = storage
         return storage
 
-    unpickler = _WeightsOnlyUnpickler(
+    unpickler = _make_unpickler(
         io.BytesIO(archive.read("data.pkl")),
         persistent_load=persistent_load,
         resolve_global=_make_global_resolver(),
+        weights_only=weights_only,
         **(pickle_load_args or {}),
     )
     try:
@@ -760,28 +791,29 @@ def _read_magic_number_stream(
     *,
     map_location,
     pickle_load_args: dict | None = None,
+    weights_only: bool = True,
 ) -> Any:
     state = _ReaderState(map_location)
     load_args = pickle_load_args or {}
 
     trivial_resolver = lambda module, name: None
-    magic = _WeightsOnlyUnpickler(
+    magic = _make_unpickler(
         fileobj, persistent_load=lambda saved_id: None,
-        resolve_global=trivial_resolver,
+        resolve_global=trivial_resolver, weights_only=weights_only,
         **load_args,
     ).load()
     if magic != TORCH_MAGIC_NUMBER:
         raise ValueError(f"bad magic number {magic!r}; corrupt legacy checkpoint?")
-    protocol_version = _WeightsOnlyUnpickler(
+    protocol_version = _make_unpickler(
         fileobj, persistent_load=lambda saved_id: None,
-        resolve_global=trivial_resolver,
+        resolve_global=trivial_resolver, weights_only=weights_only,
         **load_args,
     ).load()
     if protocol_version != TORCH_PROTOCOL_VERSION:
         raise ValueError(f"unsupported legacy protocol version {protocol_version!r}")
-    sys_info = _WeightsOnlyUnpickler(
+    sys_info = _make_unpickler(
         fileobj, persistent_load=lambda saved_id: None,
-        resolve_global=trivial_resolver,
+        resolve_global=trivial_resolver, weights_only=weights_only,
         **load_args,
     ).load()
     if isinstance(sys_info, dict):
@@ -848,9 +880,9 @@ def _read_magic_number_stream(
     unpickler.load()
 
     # Storage payloads follow the pickle stream, consumed in the order of the
-    stored_keys = _WeightsOnlyUnpickler(
+    stored_keys = _make_unpickler(
         fileobj, persistent_load=lambda saved_id: None,
-        resolve_global=trivial_resolver,
+        resolve_global=trivial_resolver, weights_only=False,
         **load_args,
     ).load()
 
@@ -884,9 +916,10 @@ def _read_magic_number_stream(
             fill(pending[key])
     payload_end = fileobj.tell()
     fileobj.seek(object_position)
-    result = _WeightsOnlyUnpickler(
+    result = _make_unpickler(
         fileobj, persistent_load=persistent_load,
-        resolve_global=_make_global_resolver(), **load_args,
+        resolve_global=_make_global_resolver(), weights_only=weights_only,
+        **load_args,
     ).load()
     fileobj.seek(payload_end)
     return _convert_numpy_leaves(result)
@@ -906,15 +939,18 @@ class _PendingStorage:
 # ---------------------------------------------------------------------------
 
 
-def _read_tar_archive(archive: tarfile.TarFile, *, map_location) -> Any:
+def _read_tar_archive(
+    archive: tarfile.TarFile, *, map_location, weights_only: bool = True
+) -> Any:
     state = _ReaderState(map_location)
     slots: OrderedDict[str, dict] = OrderedDict()
 
     def safe_load(stream):
-        return _WeightsOnlyUnpickler(
+        return _make_unpickler(
             stream,
             persistent_load=lambda saved_id: None,
             resolve_global=_make_global_resolver(),
+            weights_only=weights_only,
         ).load()
 
     with archive.extractfile("storages") as handle:
@@ -963,10 +999,11 @@ def _read_tar_archive(archive: tarfile.TarFile, *, map_location) -> Any:
         return rebuilt[str(saved_id)]
 
     with archive.extractfile("pickle") as handle:
-        unpickler = _WeightsOnlyUnpickler(
+        unpickler = _make_unpickler(
             handle,
             persistent_load=persistent_load,
             resolve_global=_make_global_resolver(),
+            weights_only=weights_only,
         )
         result = unpickler.load()
     return _convert_numpy_leaves(result)
@@ -982,6 +1019,7 @@ def read_torch_file(
     map_location=None,
     mmap: bool = False,
     pickle_module=None,
+    weights_only: bool = True,
     **pickle_load_args,
 ) -> Any:
     pickle_load_args.setdefault("encoding", "utf-8")
@@ -995,22 +1033,26 @@ def read_torch_file(
                 map_location=map_location,
                 mmap=bool(mmap),
                 pickle_load_args=pickle_load_args,
+                weights_only=weights_only,
             )
 
     try:
         with tarfile.open(fileobj=fileobj, mode="r:") as archive:
             member_names = {member.name for member in archive.getmembers()}
             if {"storages", "tensors", "pickle"} <= member_names:
-                return _read_tar_archive(archive, map_location=map_location)
+                return _read_tar_archive(
+                    archive, map_location=map_location, weights_only=weights_only
+                )
     except (tarfile.TarError, EOFError, KeyError):
         pass
 
     fileobj.seek(position)
     try:
-        probe = _WeightsOnlyUnpickler(
+        probe = _make_unpickler(
             fileobj,
             persistent_load=lambda saved_id: None,
             resolve_global=lambda module, name: None,
+            weights_only=weights_only,
         ).load()
     except Exception:
         probe = None
@@ -1018,7 +1060,10 @@ def read_torch_file(
         fileobj.seek(position)
     if probe == TORCH_MAGIC_NUMBER:
         return _read_magic_number_stream(
-            fileobj, map_location=map_location, pickle_load_args=pickle_load_args
+            fileobj,
+            map_location=map_location,
+            pickle_load_args=pickle_load_args,
+            weights_only=weights_only,
         )
 
     raise ValueError("unrecognized archive stream")

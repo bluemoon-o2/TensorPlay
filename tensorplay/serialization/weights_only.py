@@ -1,42 +1,298 @@
-"""Restricted pickle reader used for checkpoint metadata."""
+"""Restricted pickle reader used for checkpoint metadata.
+
+Checkpoint files are untrusted input: a pickle stream is a program for the
+pickle virtual machine, and the standard ``Unpickler`` will happily run it.
+Restricting only ``find_class`` is not enough, because the remaining opcodes
+still instantiate arbitrary objects, apply arbitrary state and call any
+allowlisted callable with any arguments.
+
+The reader below is an opcode-level interpreter built on the pure-Python
+pickle machine. It keeps the standard instructions for plain data (ints,
+strings, tuples, lists, dicts) and narrows the ones that can execute code:
+
+* ``GLOBAL``/``STACK_GLOBAL`` resolve through a curated table only;
+* ``REDUCE`` may only call a function that was itself admitted by ``GLOBAL``;
+* ``NEWOBJ``/``NEWOBJ_EX`` may only create an admitted class or a parameter;
+* ``BUILD`` may only fill a tensor, a parameter, an ordered/counted mapping,
+  or an admitted type;
+* ``APPEND``/``APPENDS`` target plain lists;
+* ``SETITEM``/``SETITEMS`` target dict-like containers;
+* persistent ids may only name storages.
+
+Full fidelity loading for trusted files is available through the normal
+unpickler when a caller explicitly asks for it.
+"""
 
 from __future__ import annotations
 
 import pickle
+from collections import Counter, OrderedDict, defaultdict
 
 
-class WeightsOnlyUnpickler(pickle.Unpickler):
-    """Resolve only globals explicitly admitted by the caller or policy."""
+_BLOCKED_MODULES = frozenset({"os", "posix", "nt", "subprocess", "sys"})
+
+
+def _tp():
+    import tensorplay as tp
+
+    return tp
+
+
+def _numpy():
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    return np
+
+
+class WeightsOnlyUnpickler(pickle._Unpickler):
+    """Resolve and run only the globals a checkpoint is allowed to touch."""
+
+    dispatch = pickle._Unpickler.dispatch.copy()
 
     def __init__(self, file, *, persistent_load, resolve_global, **kwargs):
         super().__init__(file, **kwargs)
         self._persistent_load_fn = persistent_load
         self._resolve_global = resolve_global
+        # Objects admitted through GLOBAL, keyed by identity so that REDUCE,
+        # NEWOBJ and BUILD can only use what the resolution table returned.
+        self._admitted: dict[int, object] = {}
 
     def persistent_load(self, saved_id):
         return self._persistent_load_fn(saved_id)
 
+    # -- global resolution --------------------------------------------------
+
     def find_class(self, module, name):
         from _compat_pickle import IMPORT_MAPPING, NAME_MAPPING
+
         if (module, name) in NAME_MAPPING:
             module, name = NAME_MAPPING[(module, name)]
         elif module in IMPORT_MAPPING:
             module = IMPORT_MAPPING[module]
-        if module in {"os", "posix", "nt", "subprocess", "sys"}:
+        if module in _BLOCKED_MODULES:
             raise pickle.UnpicklingError(
-                f"Unsupported global: GLOBAL {module}.{name} was not allowlisted"
+                f"Unsupported global: GLOBAL {module}.{name} was not allowlisted "
+                "(blocked module)"
             )
         resolved = self._resolve_global(module, name)
         if resolved is None:
             from .policy import _get_safe_global
 
             resolved = _get_safe_global(module, name)
-        if resolved is not None:
-            return resolved
-        raise pickle.UnpicklingError(
-            f"Unsupported global: GLOBAL {module}.{name} was not allowlisted by "
-            "the TensorPlay weights-only loader."
-        )
+        if resolved is None:
+            raise pickle.UnpicklingError(
+                f"Unsupported global: GLOBAL {module}.{name} was not allowlisted by "
+                "the TensorPlay weights-only loader."
+            )
+        return resolved
+
+    def _admit(self, module, name):
+        resolved = self.find_class(module, name)
+        self._admitted[id(resolved)] = resolved
+        return resolved
+
+    def _read_global(self):
+        module = self.readline()[:-1].decode("utf-8")
+        name = self.readline()[:-1].decode("utf-8")
+        return module, name
+
+    def load_global(self):
+        module, name = self._read_global()
+        self.append(self._admit(module, name))
+
+    def load_stack_global(self):
+        name = self.stack.pop()
+        module = self.stack.pop()
+        if type(name) is not str or type(module) is not str:
+            raise pickle.UnpicklingError(
+                "STACK_GLOBAL requires str arguments"
+            )
+        self.append(self._admit(module, name))
+
+    # -- object construction ------------------------------------------------
+
+    def _is_parameter(self, value) -> bool:
+        parameter = getattr(_tp().nn, "Parameter", None)
+        return parameter is not None and value is parameter
+
+    def _admitted_value(self, value):
+        return self._admitted.get(id(value))
+
+    def load_reduce(self):
+        stack = self.stack
+        args = stack.pop()
+        func = stack[-1]
+        if self._admitted_value(func) is None:
+            raise pickle.UnpicklingError(
+                f"Trying to call reduce for unrecognized function {func!r}"
+            )
+        stack[-1] = func(*args)
+
+    def load_newobj(self):
+        args = self.stack.pop()
+        cls = self.stack.pop()
+        if self._is_parameter(cls):
+            self.append(cls(*args))
+            return
+        if self._admitted_value(cls) is None or not isinstance(cls, type):
+            raise pickle.UnpicklingError(
+                f"Can only create new objects for admitted classes, got {cls!r}"
+            )
+        self.append(cls.__new__(cls, *args))
+
+    def load_newobj_ex(self):
+        kwargs = self.stack.pop()
+        args = self.stack.pop()
+        cls = self.stack.pop()
+        if self._is_parameter(cls):
+            self.append(cls(*args, **kwargs))
+            return
+        if self._admitted_value(cls) is None or not isinstance(cls, type):
+            raise pickle.UnpicklingError(
+                f"Can only create new objects for admitted classes, got {cls!r}"
+            )
+        self.append(cls.__new__(cls, *args, **kwargs))
+
+    def _tensor_types(self):
+        tp = _tp()
+        parameter = getattr(tp.nn, "Parameter", None)
+        if parameter is None:
+            return (tp.Tensor,)
+        return (tp.Tensor, parameter)
+
+    def _build_target_allowed(self, inst) -> bool:
+        tensor_types = self._tensor_types()
+        if isinstance(inst, tensor_types):
+            return True
+        inst_type = type(inst)
+        if inst_type is OrderedDict or inst_type is Counter or inst_type is defaultdict:
+            return True
+        if self._admitted_value(inst_type) is not None:
+            return True
+        np = _numpy()
+        return np is not None and inst_type is np.ndarray
+
+    def load_build(self):
+        state = self.stack.pop()
+        inst = self.stack[-1]
+        if not self._build_target_allowed(inst):
+            raise pickle.UnpicklingError(
+                "Can only build tensors, parameters, mappings or admitted types, "
+                f"but got {type(inst)!r}"
+            )
+        tp = _tp()
+        if isinstance(inst, tp.Tensor) and type(inst) is tp.Tensor:
+            inst.set_(*state)
+            return
+        setstate = getattr(inst, "__setstate__", None)
+        if setstate is not None:
+            setstate(state)
+            return
+        slotstate = None
+        if isinstance(state, tuple) and len(state) == 2:
+            state, slotstate = state
+        if state:
+            inst.__dict__.update(state)
+        if slotstate:
+            for key, value in slotstate.items():
+                setattr(inst, key, value)
+
+    # -- container mutation -------------------------------------------------
+
+    def _check_append_target(self, target):
+        if type(target) is not list:
+            raise pickle.UnpicklingError(
+                f"Can only append to lists, but got {type(target)!r}"
+            )
+
+    def _check_setitem_target(self, target):
+        if type(target) not in (dict, OrderedDict, Counter):
+            raise pickle.UnpicklingError(
+                "Can only assign items in a dict, collections.OrderedDict or "
+                f"collections.Counter, but got {type(target)!r}"
+            )
+
+    def load_append(self):
+        item = self.stack.pop()
+        target = self.stack[-1]
+        self._check_append_target(target)
+        target.append(item)
+
+    def load_appends(self):
+        items = self.pop_mark()
+        target = self.stack[-1]
+        self._check_append_target(target)
+        target.extend(items)
+
+    def load_setitem(self):
+        value = self.stack.pop()
+        key = self.stack.pop()
+        self._check_setitem_target(self.stack[-1])
+        self.stack[-1][key] = value
+
+    def load_setitems(self):
+        items = self.pop_mark()
+        self._check_setitem_target(self.stack[-1])
+        for index in range(0, len(items), 2):
+            self.stack[-1][items[index]] = items[index + 1]
+
+    # -- persistent ids -----------------------------------------------------
+
+    def _check_persistent_id(self, saved_id):
+        if type(saved_id) is int or type(saved_id) is str:
+            # Legacy streams name storages by raw key; modern streams use the
+            # ("storage", ...) tuple checked below.
+            return
+        if type(saved_id) is not tuple or not saved_id:
+            raise pickle.UnpicklingError(
+                f"persistent id must be a non-empty tuple or int, got {type(saved_id)!r}"
+            )
+        head = saved_id[0]
+        if isinstance(head, bytes):
+            head = head.decode("ascii", "replace")
+        if head != "storage":
+            raise pickle.UnpicklingError(
+                f"persistent ids may only name storages, got {head!r}"
+            )
+
+    def load_persid(self):
+        saved_id = self.readline()[:-1].decode("ascii")
+        self._check_persistent_id(saved_id)
+        self.append(self.persistent_load(saved_id))
+
+    def load_binpersid(self):
+        saved_id = self.stack.pop()
+        self._check_persistent_id(saved_id)
+        self.append(self.persistent_load(saved_id))
+
+    # -- protocol 0/1 object creation is not part of the data format --------
+
+    def load_inst(self):
+        raise pickle.UnpicklingError("the INST opcode is not supported")
+
+    def load_obj(self):
+        raise pickle.UnpicklingError("the OBJ opcode is not supported")
+
+
+for opcode, handler in (
+    (pickle.GLOBAL, WeightsOnlyUnpickler.load_global),
+    (pickle.STACK_GLOBAL, WeightsOnlyUnpickler.load_stack_global),
+    (pickle.REDUCE, WeightsOnlyUnpickler.load_reduce),
+    (pickle.NEWOBJ, WeightsOnlyUnpickler.load_newobj),
+    (pickle.NEWOBJ_EX, WeightsOnlyUnpickler.load_newobj_ex),
+    (pickle.BUILD, WeightsOnlyUnpickler.load_build),
+    (pickle.APPEND, WeightsOnlyUnpickler.load_append),
+    (pickle.APPENDS, WeightsOnlyUnpickler.load_appends),
+    (pickle.SETITEM, WeightsOnlyUnpickler.load_setitem),
+    (pickle.SETITEMS, WeightsOnlyUnpickler.load_setitems),
+    (pickle.PERSID, WeightsOnlyUnpickler.load_persid),
+    (pickle.BINPERSID, WeightsOnlyUnpickler.load_binpersid),
+    (pickle.INST, WeightsOnlyUnpickler.load_inst),
+    (pickle.OBJ, WeightsOnlyUnpickler.load_obj),
+):
+    WeightsOnlyUnpickler.dispatch[opcode[0]] = handler
 
 
 _WeightsOnlyUnpickler = WeightsOnlyUnpickler
@@ -68,6 +324,7 @@ class StorageMetadataUnpickler(pickle._Unpickler):
 
     def load_reduce(self):
         from codecs import encode
+
         args = self.stack.pop()
         func = self.stack[-1]
         self.stack[-1] = encode(*args) if func is encode else _MetadataObject()
@@ -89,8 +346,8 @@ class StorageMetadataUnpickler(pickle._Unpickler):
         self.append(_MetadataObject())
 
     def load_inst(self):
-        module = self.readline()[:-1].decode('ascii')
-        name = self.readline()[:-1].decode('ascii')
+        module = self.readline()[:-1].decode("ascii")
+        name = self.readline()[:-1].decode("ascii")
         self.find_class(module, name)
         self.pop_mark()
         self.append(_MetadataObject())
@@ -103,4 +360,32 @@ class StorageMetadataUnpickler(pickle._Unpickler):
     dispatch[pickle.OBJ[0]] = load_obj
     dispatch[pickle.INST[0]] = load_inst
 
-__all__ = ["WeightsOnlyUnpickler"]
+
+class _FullUnpickler(pickle.Unpickler):
+    """Standard unpickler, used only when a caller disables weight-only mode.
+
+    Known checkpoint globals still go through the resolution table so storage
+    markers keep their internal representation; anything else is imported
+    normally, which is the whole point of the opt-out.
+    """
+
+    def __init__(self, file, *, persistent_load, resolve_global=None, **kwargs):
+        super().__init__(file, **kwargs)
+        self._persistent_load_fn = persistent_load
+        self._resolve_global = resolve_global
+
+    def persistent_load(self, saved_id):
+        return self._persistent_load_fn(saved_id)
+
+    def find_class(self, module, name):
+        if self._resolve_global is not None:
+            try:
+                resolved = self._resolve_global(module, name)
+            except NotImplementedError:
+                resolved = None
+            if resolved is not None:
+                return resolved
+        return super().find_class(module, name)
+
+
+__all__ = ["WeightsOnlyUnpickler", "StorageMetadataUnpickler"]
