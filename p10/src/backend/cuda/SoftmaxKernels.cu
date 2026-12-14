@@ -1307,12 +1307,71 @@ bool try_wide_softmax(const Tensor& self, Tensor& result,
 
 // --- Spatial softmax for slices that sit off the fast dimension ---
 //
-// The row kernels above address a slice with a stride of `inner_size`, so
-// threads of a warp land `inner_size` elements apart and every 32-element
-// transaction carries one useful value.  Here the roles flip: threads that
-// share threadIdx.y each own one inner slice (consecutive threads read
-// consecutive addresses), and the x-threads of the block cooperatively
-// reduce the softmax dim of that slice.
+// Tile adjacent columns together so even a single outer row can occupy many
+// blocks. Each thread keeps a vertical strip in registers across both
+// reductions. Eight adjacent float loads fill one memory sector.
+constexpr int kSpatialColumns = 8;
+
+template <bool IsMax, int Rows, typename T>
+__device__ __forceinline__ T spatial_column_reduce(
+    T value, T (&scratch)[Rows][kSpatialColumns]) {
+  const int x = threadIdx.x, y = threadIdx.y;
+  scratch[y][x] = value;
+#pragma unroll
+  for (int step = Rows / 2; step; step /= 2) {
+    __syncthreads();
+    if (y < step) {
+      const T other = scratch[y + step][x];
+      value = IsMax ? (other > value ? other : value) : value + other;
+      scratch[y][x] = value;
+    }
+  }
+  __syncthreads();
+  return scratch[0][x];
+}
+
+template <int Rows, int Items, bool LogMode, typename scalar_t, typename out_t>
+__global__ void softmax_spatial_tile(
+    out_t* __restrict__ out, const scalar_t* __restrict__ in,
+    int dim, int inner, int tiles) {
+  using T = std::conditional_t<std::is_same_v<scalar_t, double>, double, float>;
+  __shared__ T scratch[Rows][kSpatialColumns];
+  const int outer = blockIdx.x / tiles;
+  const int col = (blockIdx.x % tiles) * kSpatialColumns + threadIdx.x;
+  const int base = outer * dim * inner;
+  T values[Items];
+  T maximum = -std::numeric_limits<T>::infinity();
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    const int row = threadIdx.y + i * Rows;
+    values[i] = col < inner && row < dim
+        ? static_cast<T>(in[base + row * inner + col])
+        : -std::numeric_limits<T>::infinity();
+    maximum = values[i] > maximum ? values[i] : maximum;
+  }
+  maximum = spatial_column_reduce<true>(maximum, scratch);
+  T sum = 0;
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    values[i] -= maximum;
+    const T e = std::exp(values[i]);
+    if constexpr (!LogMode) values[i] = e;
+    sum += e;
+  }
+  // All columns, including a partial tile, must finish reading the max
+  // before the same scratch space is used for the sum.
+  __syncthreads();
+  sum = spatial_column_reduce<false>(sum, scratch);
+  const T norm = LogMode ? std::log(sum) : T(1) / sum;
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    const int row = threadIdx.y + i * Rows;
+    if (col < inner && row < dim) {
+      out[base + row * inner + col] = static_cast<out_t>(
+          LogMode ? values[i] - norm : values[i] * norm);
+    }
+  }
+}
 
 // Block reduction along the x axis only.  Threads that share threadIdx.y
 // collapse their partials through a halved-stride tree inside their own
@@ -1449,6 +1508,28 @@ bool try_spatial_softmax(const Tensor& self, Tensor& result,
                          int64_t inner_size) {
   if (outer_size == 0 || softmax_size == 0 || inner_size == 0) return false;
   if (!self.is_contiguous() || !result.is_contiguous()) return false;
+  // Keep the streaming path for short or very long reductions, narrow
+  // faces and tensors which require wide offsets.
+  if (inner_size >= kSpatialColumns && softmax_size >= 32 &&
+      softmax_size <= 2048 && self.numel() <= INT32_MAX) {
+    const int tiles = (inner_size + kSpatialColumns - 1) / kSpatialColumns;
+    const int blocks = outer_size * tiles;
+    auto launch = [&]<int Rows, int Items>() {
+      softmax_spatial_tile<Rows, Items, LOG_MODE>
+          <<<blocks, dim3(kSpatialColumns, Rows), 0, getCurrentCUDAStream().stream()>>>(
+              result.data_ptr<out_t>(), self.data_ptr<scalar_t>(),
+              static_cast<int>(softmax_size), static_cast<int>(inner_size), tiles);
+    };
+    if (softmax_size <= 128) {
+      launch.template operator()<16, 8>();
+    } else if (softmax_size <= 512) {
+      launch.template operator()<32, 16>();
+    } else {
+      launch.template operator()<64, 32>();
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+  }
   // Block geometry: y-threads cover the inner axis; x-threads team up on the
   // reduction only while the inner axis alone cannot fill a block and the
   // dim is long enough to feed a team.

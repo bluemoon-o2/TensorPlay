@@ -207,10 +207,7 @@ class TestCUDASoftmaxWideOddRows(unittest.TestCase):
 
 
 class TestCUDASoftmaxSpatialInnerDims(unittest.TestCase):
-    """Slices that sit off the fast dimension: the spatial tier gives each
-    inner slice its own y-thread row while an x-team reduces the softmax
-    dim, so consecutive threads read consecutive addresses and the inner
-    axis contributes parallelism instead of stride gaps."""
+    """Reductions over columns, including partial tiles and streaming rows."""
 
     def setUp(self):
         if not tp.cuda.is_available():
@@ -250,6 +247,44 @@ class TestCUDASoftmaxSpatialInnerDims(unittest.TestCase):
     def test_poisoned_rows(self):
         self._check((4, 128, 33), 1, tp.float16, 2e-3, poison=True)
 
+    def test_column_tile_boundaries(self):
+        for width in (31, 32, 127, 128, 129, 511, 512, 513, 2047, 2048, 2049):
+            with self.subTest(width=width):
+                self._check((3, width, 19), -2, tp.float32, 2e-5)
+        self._check((256, 512), 0, tp.float32, 2e-5)
+        self._check((2, 1025, 3, 5), 1, tp.float64, 1e-12)
+        self._check((2, 129, 8), 1, tp.bfloat16, 2e-2)
+
+    def test_column_tile_nonfinite_values_are_local(self):
+        data = np.random.default_rng(42).standard_normal((257, 13), dtype=np.float32)
+        data[:, 1] = -np.inf
+        data[99, 2] = np.inf
+        data[-1, -1] = np.nan
+        data[1:, 5] = -np.inf
+        data[:, 7] += 1.e7
+        x = tp.tensor(data, device=self.device)
+        with np.errstate(invalid="ignore"):
+            for fn, reference in ((tp.softmax, _numpy_softmax),
+                                  (tp.log_softmax, _numpy_log_softmax)):
+                np.testing.assert_allclose(
+                    _to_numpy(fn(x, dim=0)), reference(data, axis=0),
+                    atol=2e-5, rtol=2e-5, equal_nan=True)
+
+    def test_column_tile_backward_on_a_transpose(self):
+        rng = np.random.default_rng(1234)
+        data = rng.standard_normal((2, 35, 257), dtype=np.float32)
+        grad = rng.standard_normal((2, 257, 35), dtype=np.float32)
+        probs = _numpy_softmax(data.transpose(0, 2, 1), axis=1)
+        for fn in (tp.softmax, tp.log_softmax):
+            x = tp.tensor(data, device=self.device).transpose(1, 2).requires_grad_()
+            y = fn(x, dim=1)
+            y.backward(tp.tensor(grad, device=self.device))
+            if fn is tp.softmax:
+                ref = probs * (grad - (grad * probs).sum(axis=1, keepdims=True))
+            else:
+                ref = grad - probs * grad.sum(axis=1, keepdims=True)
+            np.testing.assert_allclose(_to_numpy(x.grad), ref, atol=2e-5, rtol=2e-5)
+
 
 class TestCUDASoftmaxHalfToFloat(unittest.TestCase):
     """The _softmax.out out-variant with half_to_float: fp16 input, fp32
@@ -287,6 +322,7 @@ class TestCUDASoftmaxHalfToFloat(unittest.TestCase):
         self._check((33, 2048), 1, 2e-3)
         self._check((6, 50257), 1, 2e-3)
         self._check((2, 8, 128, 5), 1, 2e-3)
+        self._check((3, 257, 17), 1, 2e-3)
 
     def test_requires_half_input(self):
         x = tp.randn(4, 8, device=self.device)
