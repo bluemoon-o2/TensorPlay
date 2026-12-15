@@ -117,6 +117,16 @@ def _box_break(x):
     return boxed.plus(3).unwrap() + 1
 
 
+def _make_scaled_lambda():
+    scale = tp.tensor([2.0])
+    return lambda x: (_history.append(("lambda", x.shape[0])), x * scale)[1]
+
+
+class _BoundAdder:
+    def apply(self, x):
+        return x * 2 + 1
+
+
 def _numpy_break(x):
     y = x * 2
     array = np.array(y)
@@ -345,8 +355,21 @@ def test_frontend_config_selection_and_validation(monkeypatch):
 
         captured.clear()
         monkeypatch.setattr(compiler_config, "frontend", "frame")
-        compiled_frame = tp.compile(_plain_add, backend="frame_meta_probe")
-        assert compiled_frame(tp.tensor([1.0, 2.0])).tolist() == [2.0, 3.0]
+        compiled_auto = tp.compile(_plain_add, backend="frame_meta_probe")
+        assert compiled_auto(tp.tensor([1.0, 2.0])).tolist() == [2.0, 3.0]
+        assert captured[-1] == "frame"
+
+        captured.clear()
+        compiled_lambda = tp.compile(
+            lambda x: x * 2 + 1, backend="frame_meta_probe"
+        )
+        assert compiled_lambda(tp.tensor([1.0, 2.0])).tolist() == [3.0, 5.0]
+        assert captured[-1] == "frame"
+
+        captured.clear()
+        adder = _BoundAdder()
+        compiled_bound = tp.compile(adder.apply, backend="frame_meta_probe")
+        assert compiled_bound(tp.tensor([1.0, 2.0])).tolist() == [3.0, 5.0]
         assert captured[-1] == "frame"
 
         monkeypatch.setattr(compiler_config, "frontend", "unknown")
@@ -356,9 +379,23 @@ def test_frontend_config_selection_and_validation(monkeypatch):
         tp._stax.unregister_backend("frame_meta_probe")
 
 
+@pytest.mark.parametrize("backend", ["eager", "stax"])
+def test_closure_lambda_replays_effects(backend):
+    _reset_effects()
+    fn = _make_scaled_lambda()
+    compiled = tp.compile(fn, backend=backend)
+    assert compiled(tp.tensor([1.0, 2.0])).tolist() == [2.0, 4.0]
+    assert _history == [("lambda", 2)]
+    _reset_effects()
+    assert compiled(tp.tensor([3.0, 4.0])).tolist() == [6.0, 8.0]
+    assert _history == [("lambda", 2)]
+
+
 def test_uninspectable_callable_falls_back_to_fx(monkeypatch):
+    namespace = {}
+    exec("def generated(x):\n    return x + 2\n", namespace)
     monkeypatch.setattr(compiler_config, "frontend", "frame")
-    compiled = tp.compile(lambda x: x + 2, backend="eager")
+    compiled = tp.compile(namespace["generated"], backend="eager")
     assert compiled(tp.tensor([1.0, 2.0])).tolist() == [3.0, 4.0]
 
 

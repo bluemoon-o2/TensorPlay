@@ -2475,6 +2475,11 @@ def _trace_region(
         with frame_runtime.active(model) as target:
             graph_module = tracer.trace(target, sample_inputs=samples)
     frame_runtime.finalize_graph(graph_module)
+    # The transformed callable is a freshly built function object.  The graph
+    # module's root stays the caller's model so attributes and serialization
+    # refer to the object the caller holds.
+    if graph_module.root is not model:
+        graph_module.root = model
     return graph_module
 
 
@@ -2497,8 +2502,9 @@ def _compile_region(
     from tensorplay.graph import frame_frontend
 
     force_frame = frontend == "frame"
-    prefer_frame = frontend != "fx" and frame_frontend.should_use_frame_frontend(model)
-    skip_region_cache = force_frame or prefer_frame
+    can_frame = frame_frontend.can_use_frame_frontend(model)
+    prefer_frame = frontend != "fx" and can_frame
+    skip_region_cache = force_frame
     stored = None if skip_region_cache else load_region(region_key, model)
     frame_runtime = None
     if stored is not None:
@@ -2542,12 +2548,7 @@ def _compile_region(
                             )
                         tracer = Tracer(execute=True)
 
-                    use_frame = False
-                    if not symbolic and frontend != "fx":
-                        if force_frame or prefer_frame:
-                            use_frame = frame_frontend.can_use_frame_frontend(model)
-                        else:
-                            use_frame = False
+                    use_frame = not symbolic and prefer_frame
                     frame_runtime = (
                         frame_frontend.make_runtime(tracer) if use_frame else None
                     )
@@ -2566,29 +2567,39 @@ def _compile_region(
                             model, samples, tracer, frame_runtime
                         )
                     except Exception as first_error:
-                        if (
-                            symbolic
-                            or frontend == "fx"
-                            or frame_runtime is not None
-                            or not frame_frontend.can_use_frame_frontend(model)
-                        ):
+                        if symbolic or frontend == "fx" or not can_frame:
                             raise
-                        # A program whose body needs a concrete value somewhere
-                        # (a wrapper constructor or a library call that rejects
-                        # a stand-in, for instance) gets a second capture with
-                        # the frame frontend, which turns that call into an
-                        # opaque graph node.  The first error stays authoritative
-                        # if the second capture cannot describe the region.
-                        retry_tracer = Tracer(execute=True)
-                        retry_runtime = frame_frontend.make_runtime(retry_tracer)
-                        try:
-                            graph_module = _trace_region(
-                                model, samples, retry_tracer, retry_runtime
-                            )
-                        except Exception:
-                            raise first_error
-                        tracer = retry_tracer
-                        frame_runtime = retry_runtime
+                        if frame_runtime is not None:
+                            if frontend != "auto":
+                                raise
+                            # A program whose body the transform cannot follow
+                            # keeps the proxy tracer; the first failure is only
+                            # replaced when that retry succeeds.
+                            retry_tracer = Tracer(execute=True)
+                            try:
+                                graph_module = _trace_region(
+                                    model, samples, retry_tracer, None
+                                )
+                            except Exception:
+                                raise first_error
+                            tracer = retry_tracer
+                            frame_runtime = None
+                        else:
+                            # A program whose body needs a concrete value
+                            # somewhere (a wrapper constructor or a library
+                            # call that rejects a stand-in, for instance) gets
+                            # a second capture with the frame frontend, which
+                            # turns that call into an opaque graph node.
+                            retry_tracer = Tracer(execute=True)
+                            retry_runtime = frame_frontend.make_runtime(retry_tracer)
+                            try:
+                                graph_module = _trace_region(
+                                    model, samples, retry_tracer, retry_runtime
+                                )
+                            except Exception:
+                                raise first_error
+                            tracer = retry_tracer
+                            frame_runtime = retry_runtime
                     # Default capture pipeline: canonicalize operators, then constant
                     # folding, then decomposition, common-subexpression elimination
                     # and dead code elimination; fusion hints are stamped last so
@@ -2603,9 +2614,9 @@ def _compile_region(
                     "TensorPlay could not capture the requested compiler region: "
                     f"{exc}"
                 ) from exc
-            if frame_runtime is None:
+            if frame_runtime is None or frame_runtime.can_cache_graph():
                 store_region(region_key, graph_module)
-            else:
+            if frame_runtime is not None:
                 graph_module.meta["frontend"] = "frame"
             tracer._node_samples.clear()
             tracer.sample_inputs.clear()

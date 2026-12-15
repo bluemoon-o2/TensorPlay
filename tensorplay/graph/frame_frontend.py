@@ -581,6 +581,21 @@ def _is_module(value: Any) -> bool:
     )
 
 
+def _is_instrumentable_function(target: Any) -> bool:
+    if not isinstance(target, types.FunctionType):
+        return False
+    module_name = getattr(target, "__module__", "") or ""
+    if module_name == "tensorplay" or module_name.startswith("tensorplay."):
+        return False
+    import sys
+
+    if module_name in getattr(sys, "stdlib_module_names", ()):
+        return False
+    if inspect.isgeneratorfunction(target) or inspect.iscoroutinefunction(target):
+        return False
+    return True
+
+
 def _callable_function(model: Any) -> Any:
     target = model.forward if _is_module(model) else model
     if inspect.ismethod(target):
@@ -605,6 +620,7 @@ class _FrameRuntime:
         self._transformed: dict[int, Any] = {}
         self._originals: dict[int, Any] = {}
         self._state_containers: set[int] = set()
+        self._used_opaque = False
         self._lock = threading.RLock()
         self._finalized = False
         # Bound helper name is injected as a closure free variable so user
@@ -691,14 +707,9 @@ class _FrameRuntime:
     def _should_instrument_function(target: Any) -> bool:
         if not isinstance(target, types.FunctionType):
             return False
-        module_name = getattr(target, "__module__", "") or ""
-        if module_name == "tensorplay" or module_name.startswith("tensorplay."):
-            return False
-        if module_name in getattr(__import__("sys"), "stdlib_module_names", ()):
+        if not _is_instrumentable_function(target):
             return False
         if target in _PURE_BUILTINS:
-            return False
-        if inspect.isgeneratorfunction(target) or inspect.iscoroutinefunction(target):
             return False
         return True
 
@@ -860,6 +871,7 @@ class _FrameRuntime:
         tracer = self.tracer
         if _capture_disabled.get():
             raise RuntimeError("cannot record a fallback call while capture is off")
+        self._used_opaque = True
         graph_target = _OpaqueCall(target, convert_tensor=convert_tensor)
         graph_args = tracer.create_arg(args)
         graph_kwargs = tracer.create_arg(kwargs)
@@ -909,6 +921,11 @@ class _FrameRuntime:
                     module.__dict__["forward"] = method
                     patches.append((module, "forward", previous))
                 yield model
+            elif isinstance(model, types.MethodType):
+                transformed = self._transform_callable(model.__func__)
+                if transformed is None:
+                    raise TypeError("callable has no transformable Python frame")
+                yield types.MethodType(transformed, model.__self__)
             else:
                 transformed = self._transform_callable(model)
                 if transformed is None:
@@ -938,6 +955,18 @@ class _FrameRuntime:
         seen: set[int] = set()
         for root in roots:
             _materialize_captured_value(root, self.tracer, seen)
+
+    def can_cache_graph(self) -> bool:
+        """Whether a stored capture reproduces this region without the runtime.
+
+        A graph whose extra outputs exist only to feed runtime actions is not
+        self-contained: loading it without the wrapper would change its
+        result shape.  Constant-only actions and opaque calls leave the
+        graph shape intact, so an explicitly requested capture cache can
+        still store and reload it.
+        """
+
+        return not self._used_opaque and self.extra_count == 0
 
     def finalize_graph(self, graph_module: Any) -> None:
         if self._finalized:
@@ -1198,6 +1227,56 @@ def _strip_function_metadata(function: ast.FunctionDef) -> ast.FunctionDef:
     return function
 
 
+def _lambda_arguments(node: ast.Lambda) -> list[str]:
+    arguments = node.args
+    names = [
+        item.arg
+        for item in (
+            *arguments.posonlyargs,
+            *arguments.args,
+            *arguments.kwonlyargs,
+        )
+    ]
+    if arguments.vararg is not None:
+        names.append(arguments.vararg.arg)
+    if arguments.kwarg is not None:
+        names.append(arguments.kwarg.arg)
+    return names
+
+
+def _lambda_function(node: ast.Lambda, name: str) -> ast.FunctionDef:
+    function = ast.FunctionDef(
+        name=name,
+        args=node.args,
+        body=[ast.Return(value=node.body)],
+        decorator_list=[],
+        returns=None,
+        type_comment=None,
+    )
+    return ast.copy_location(function, node)
+
+
+def _lambda_matches_code(node: ast.Lambda, code: types.CodeType) -> bool:
+    arguments = node.args
+    positional = [item.arg for item in (*arguments.posonlyargs, *arguments.args)]
+    expected_positional = list(code.co_varnames[: code.co_argcount])
+    if positional != expected_positional:
+        return False
+    keyword_only = [item.arg for item in arguments.kwonlyargs]
+    expected_keyword_only = list(
+        code.co_varnames[
+            code.co_argcount : code.co_argcount + code.co_kwonlyargcount
+        ]
+    )
+    if keyword_only != expected_keyword_only:
+        return False
+    if bool(arguments.vararg) != bool(code.co_flags & inspect.CO_VARARGS):
+        return False
+    if bool(arguments.kwarg) != bool(code.co_flags & inspect.CO_VARKEYWORDS):
+        return False
+    return True
+
+
 def _function_ast(
     fn: types.FunctionType,
 ) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
@@ -1210,15 +1289,50 @@ def _function_ast(
 
     if not isinstance(fn, types.FunctionType):
         return None
-    if fn.__code__.co_flags & (
-        inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
-    ):
+    if not _is_instrumentable_function(fn):
         return None
     try:
         lines, start = inspect.findsource(fn.__code__)
+    except (OSError, TypeError, ValueError):
+        return None
+    code = fn.__code__
+    if code.co_name == "<lambda>":
+        # A lambda can sit inside a call or a multi-line expression, where a
+        # block slice starting at its first line would not parse on its own.
+        # Parse the enclosing module so the expression is found in context.
+        candidates = []
+        try:
+            whole_module = ast.parse("".join(lines))
+        except (IndentationError, SyntaxError, ValueError):
+            whole_module = None
+        if whole_module is not None:
+            candidates = [
+                node
+                for node in ast.walk(whole_module)
+                if isinstance(node, ast.Lambda)
+                and node.lineno == code.co_firstlineno
+                and _lambda_matches_code(node, code)
+            ]
+        if not candidates:
+            try:
+                block = inspect.getblock(lines[start:])
+                module = ast.parse(textwrap.dedent("".join(block)))
+            except (IndentationError, SyntaxError, ValueError):
+                return None
+            candidates = [
+                node
+                for node in ast.walk(module)
+                if isinstance(node, ast.Lambda)
+                and node.lineno + start == code.co_firstlineno
+                and _lambda_matches_code(node, code)
+            ]
+        if len(candidates) != 1:
+            return None
+        return _lambda_function(candidates[0], "__tp_lambda__")
+    try:
         block = inspect.getblock(lines[start:])
         module = ast.parse(textwrap.dedent("".join(block)))
-    except (OSError, TypeError, IndentationError, SyntaxError):
+    except (IndentationError, SyntaxError, ValueError):
         return None
     for node in ast.walk(module):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _source_function(node, fn):
@@ -1227,7 +1341,7 @@ def _function_ast(
 
 
 def _transform_function(fn: types.FunctionType, runtime: _FrameRuntime) -> Any:
-    if not isinstance(fn, types.FunctionType):
+    if not _is_instrumentable_function(fn):
         return None
     code = fn.__code__
     function_node = _function_ast(fn)
