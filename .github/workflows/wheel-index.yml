@@ -128,10 +128,16 @@ jobs:
             echo "::warning::WEBSITE_DEPLOY_TOKEN is not set; the index self-heals on its scheduled refresh."
             exit 0
           fi
-          gh api \
+          # The index repository is private and the deploy token is scoped to
+          # the website repository, so a dispatch can be rejected with 404.
+          # That must not fail release hygiene: the index still refreshes on
+          # its hourly schedule.
+          if ! GH_TOKEN="${DISPATCH_TOKEN}" gh api \
             -X POST \
             "repos/${INDEX_REPO}/dispatches" \
             -f event_type="wheel-publish" \
-            -f "client_payload[source_ref]=${SOURCE_REF}" \
-            -H "Authorization: Bearer ${DISPATCH_TOKEN}"
+            -f "client_payload[source_ref]=${SOURCE_REF}"; then
+            echo "::warning::Unable to dispatch wheel-publish to ${INDEX_REPO}; the index self-heals on its scheduled refresh."
+            exit 0
+          fi
           echo "Dispatched wheel-publish to ${INDEX_REPO}"
