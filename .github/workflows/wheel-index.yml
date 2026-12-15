@@ -68,6 +68,8 @@ jobs:
 
       - name: Find wheels missing from the live index
         shell: bash
+        env:
+          INDEX_TOKEN: ${{ secrets.WEBSITE_DEPLOY_TOKEN }}
         run: |
           set -euo pipefail
           gh api --paginate \
@@ -75,10 +77,11 @@ jobs:
             --jq '[.[] | select(.draft == false) | .assets[]? | select(.name | endswith(".whl")) | .name] | unique | .[]' \
             > release-wheels.txt
 
-          # The site's committed manifest is the source of truth for what is
-          # already indexed. If it cannot be read, treat every wheel as new:
-          # a redundant dispatch is harmless, a missing one is not.
-          if ! gh api \
+          # The site is private, so read its committed manifest with the same
+          # PAT that publishes the website docs. It is the source of truth for
+          # what is already indexed. If it cannot be read, treat every wheel
+          # as new: a redundant dispatch is harmless, a missing one is not.
+          if ! GH_TOKEN="${INDEX_TOKEN:-$GH_TOKEN}" gh api \
               -H 'Accept: application/vnd.github.raw+json' \
               "repos/${INDEX_REPO}/contents/src/data/manifest.json" \
               > site-manifest.json 2>/dev/null; then
@@ -128,10 +131,8 @@ jobs:
             echo "::warning::WEBSITE_DEPLOY_TOKEN is not set; the index self-heals on its scheduled refresh."
             exit 0
           fi
-          # The index repository is private and the deploy token is scoped to
-          # the website repository, so a dispatch can be rejected with 404.
-          # That must not fail release hygiene: the index still refreshes on
-          # its hourly schedule.
+          # A rejected dispatch must not fail release hygiene: the index
+          # still refreshes on its hourly schedule.
           if ! GH_TOKEN="${DISPATCH_TOKEN}" gh api \
             -X POST \
             "repos/${INDEX_REPO}/dispatches" \
