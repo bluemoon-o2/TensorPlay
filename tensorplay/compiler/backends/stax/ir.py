@@ -6634,24 +6634,72 @@ class ExternKernel(InputsKernel):
             self.python_kernel_name = name
         elif module.startswith("tensorplay."):
             module_path = module[len("tensorplay."):]
-            if name.isidentifier():
+            if isinstance(kernel, OpOverload):
+                if name.isidentifier():
+                    self.python_kernel_name = f"tp.{module_path}.{name}"
+                else:
+                    # A namespaced custom op (``capns::foo``) is not reachable
+                    # through attribute syntax in the generated program; hand
+                    # it the op object itself as a module-level constant.  The
+                    # module is the outermost region's, so a call inside a
+                    # piece of it attaches the op there too.
+                    self.python_kernel_name = self._bind_python_kernel_constant(
+                        kernel, "_custom_op_", root_dict="constants"
+                    )
+            elif name.isidentifier() and self._resolves_python_kernel(
+                f"tp.{module_path}.{name}", kernel
+            ):
                 self.python_kernel_name = f"tp.{module_path}.{name}"
             else:
-                # A namespaced custom op (``capns::foo``) is not reachable
-                # through attribute syntax in the generated program; hand it
-                # the op object itself as a module-level constant.  The module
-                # is the outermost region's, so a call inside a piece of it
-                # attaches the op there too.
-                root = V.graph
-                while getattr(root, "parent", None) is not None:
-                    root = root.parent
-                const_name = f"_custom_op_{len(root.constants)}"
-                root.constants[const_name] = kernel
-                self.python_kernel_name = const_name
+                # A callable that is not reachable by attribute lookup along
+                # its module path (an instance wrapping a function, a local
+                # helper) is bound into the generated program directly.
+                self.python_kernel_name = self._bind_python_kernel_constant(
+                    kernel, "_bound_callable_", root_dict="torchbind_constants"
+                )
         elif module.startswith("tensorplay"):
             self.python_kernel_name = f"{module}.{name}"
         else:
             self.python_kernel_name = f"{module}.{name}"
+
+    @staticmethod
+    def _resolves_python_kernel(name: str, kernel: Any) -> bool:
+        parts = name.split(".")
+        if len(parts) < 2 or parts[0] != "tp":
+            return False
+        module_name = "tensorplay." + ".".join(parts[1:-1])
+        attribute = parts[-1]
+        try:
+            import importlib
+
+            module = importlib.import_module(module_name)
+            if getattr(module, attribute, None) is not kernel:
+                return False
+            value: Any = tp
+            for part in parts[1:]:
+                value = getattr(value, part)
+        except Exception:
+            return False
+        return value is kernel
+
+    def _bind_python_kernel_constant(
+        self, kernel: Any, prefix: str, *, root_dict: str
+    ) -> str:
+        root = V.graph
+        while getattr(root, "parent", None) is not None:
+            root = root.parent
+        store = getattr(root, root_dict)
+        for name, existing in store.items():
+            if existing is kernel:
+                return name
+        index = len(store)
+        while True:
+            const_name = f"{prefix}{index}"
+            if const_name not in store:
+                break
+            index += 1
+        store[const_name] = kernel
+        return const_name
 
     def try_get_kernel_name(self) -> str | None:
         """The name this is called by in the code being generated, if it is known.

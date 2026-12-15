@@ -14,6 +14,7 @@ __all__ = [
     "dynamic_shapes",
     "assume_static_by_default",
     "automatic_dynamic_shapes",
+    "frontend",
     "capture_profiler_record_function",
     "recompile_limit",
     "accumulated_recompile_limit",
@@ -24,6 +25,17 @@ __all__ = [
     "force_disable_caches",
     "cache_key_tag",
 ]
+
+
+frontend: str = "auto"
+"""Capture frontend choice: ``"auto"``, ``"fx"`` or ``"frame"``.
+
+``"auto"`` keeps the proxy tracer for programs it can record directly and
+selects the frame frontend for programs with Python-side effects or calls
+whose stand-in execution fails; a failed proxy capture is retried with the
+frame frontend once.  ``"fx"`` selects only the proxy tracer and ``"frame"``
+forces the frame frontend whenever the callable's source is available.
+"""
 
 
 dynamic_shapes: bool | None = None

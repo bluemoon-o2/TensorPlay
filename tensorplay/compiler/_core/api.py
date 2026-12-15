@@ -2446,6 +2446,38 @@ def _reject_overlapping_written_inputs(
     )
 
 
+def _run_capture_passes(graph_module: GraphModule) -> GraphModule:
+    pass_result = PassManager(
+        [
+            NormalizeOperators(),
+            ConstFold(),
+            DecomposePass(),
+            CSEPass(get_CSE_banned_ops()),
+            DeadCodeElimination(),
+            PointwiseFusionHint(),
+        ]
+    )(graph_module)
+    return pass_result.graph_module
+
+
+def _trace_region(
+    model: Callable[..., Any],
+    samples: dict[str, Any] | None,
+    tracer: Any,
+    frame_runtime: Any = None,
+) -> GraphModule:
+    """Run one capture pass with the selected frontend."""
+
+    if frame_runtime is None:
+        with tracer.proxy_mode:
+            return tracer.trace(model, sample_inputs=samples)
+    with tracer.proxy_mode:
+        with frame_runtime.active(model) as target:
+            graph_module = tracer.trace(target, sample_inputs=samples)
+    frame_runtime.finalize_graph(graph_module)
+    return graph_module
+
+
 def _compile_region(
     model: Callable[..., Any],
     compiler_fn: CompilerFn,
@@ -2457,7 +2489,18 @@ def _compile_region(
     region_key: str | None = None,
 ) -> tuple[Callable[..., Any], GraphModule]:
     devices = _generator_devices(example_inputs, example_kwargs)
-    stored = load_region(region_key, model)
+    from tensorplay.compiler import config as compiler_config
+
+    frontend = getattr(compiler_config, "frontend", "auto")
+    if frontend not in ("auto", "fx", "frame"):
+        raise ValueError("compiler config frontend must be 'auto', 'fx', or 'frame'")
+    from tensorplay.graph import frame_frontend
+
+    force_frame = frontend == "frame"
+    prefer_frame = frontend != "fx" and frame_frontend.should_use_frame_frontend(model)
+    skip_region_cache = force_frame or prefer_frame
+    stored = None if skip_region_cache else load_region(region_key, model)
+    frame_runtime = None
     if stored is not None:
         graph_module = stored
     else:
@@ -2483,9 +2526,10 @@ def _compile_region(
                         check_dynamic_shapes(
                             samples, _shape_spec_for_examples(shape_spec, samples)
                         )
-                    if (backend_kwargs or {}).get("dynamic") is True and getattr(
+                    symbolic = (backend_kwargs or {}).get("dynamic") is True and getattr(
                         compiler_fn, "supports_symbolic_shapes", False
-                    ):
+                    )
+                    if symbolic:
                         from tensorplay.graph.experimental._symbolic_trace import SymbolicShapeTracer
 
                         tracer = SymbolicShapeTracer(samples or {}, dim_spec=shape_spec)
@@ -2497,6 +2541,16 @@ def _compile_region(
                                 "supports_symbolic_shapes"
                             )
                         tracer = Tracer(execute=True)
+
+                    use_frame = False
+                    if not symbolic and frontend != "fx":
+                        if force_frame or prefer_frame:
+                            use_frame = frame_frontend.can_use_frame_frontend(model)
+                        else:
+                            use_frame = False
+                    frame_runtime = (
+                        frame_frontend.make_runtime(tracer) if use_frame else None
+                    )
                     # An operator that stands for a region of the program -- rather
                     # than for one operation -- has to be told that a capture is
                     # running, or it runs itself and the region it stands for is
@@ -2507,11 +2561,34 @@ def _compile_region(
                     # follow rewrite the graph that came out, and one of them
                     # evaluates values, which must not be recorded as part of the
                     # region.
-                    with tracer.proxy_mode:
-                        graph_module = tracer.trace(
-                            model,
-                            sample_inputs=samples,
+                    try:
+                        graph_module = _trace_region(
+                            model, samples, tracer, frame_runtime
                         )
+                    except Exception as first_error:
+                        if (
+                            symbolic
+                            or frontend == "fx"
+                            or frame_runtime is not None
+                            or not frame_frontend.can_use_frame_frontend(model)
+                        ):
+                            raise
+                        # A program whose body needs a concrete value somewhere
+                        # (a wrapper constructor or a library call that rejects
+                        # a stand-in, for instance) gets a second capture with
+                        # the frame frontend, which turns that call into an
+                        # opaque graph node.  The first error stays authoritative
+                        # if the second capture cannot describe the region.
+                        retry_tracer = Tracer(execute=True)
+                        retry_runtime = frame_frontend.make_runtime(retry_tracer)
+                        try:
+                            graph_module = _trace_region(
+                                model, samples, retry_tracer, retry_runtime
+                            )
+                        except Exception:
+                            raise first_error
+                        tracer = retry_tracer
+                        frame_runtime = retry_runtime
                     # Default capture pipeline: canonicalize operators, then constant
                     # folding, then decomposition, common-subexpression elimination
                     # and dead code elimination; fusion hints are stamped last so
@@ -2520,23 +2597,16 @@ def _compile_region(
                     # (two gelu sites share one erf chain).  Backends always receive
                     # a folded, linted, hint-annotated graph; ShapeProp below
                     # additionally annotates tensor shapes.
-                    pass_result = PassManager(
-                        [
-                            NormalizeOperators(),
-                            ConstFold(),
-                            DecomposePass(),
-                            CSEPass(get_CSE_banned_ops()),
-                            DeadCodeElimination(),
-                            PointwiseFusionHint(),
-                        ]
-                    )(graph_module)
-                    graph_module = pass_result.graph_module
+                    graph_module = _run_capture_passes(graph_module)
             except GraphCaptureError as exc:
                 raise GraphCaptureError(
                     "TensorPlay could not capture the requested compiler region: "
                     f"{exc}"
                 ) from exc
-            store_region(region_key, graph_module)
+            if frame_runtime is None:
+                store_region(region_key, graph_module)
+            else:
+                graph_module.meta["frontend"] = "frame"
             tracer._node_samples.clear()
             tracer.sample_inputs.clear()
             tracer._samples.clear()
@@ -2641,6 +2711,12 @@ def _compile_region(
             )
 
         compiled._tensorplay_guard = check
+    if frame_runtime is not None:
+        compiled = frame_runtime.wrap_compiled(compiled)
+        try:
+            compiled._tensorplay_frontend = "frame"  # type: ignore[attr-defined]
+        except AttributeError:
+            pass
     _release_recorded_values(graph_module)
     return compiled, graph_module
 

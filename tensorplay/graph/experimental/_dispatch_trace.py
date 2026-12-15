@@ -313,6 +313,25 @@ class ProxyTensorDispatchMode(TensorPlayDispatchMode):
         return out
 
 
+def active_dispatch_tracer() -> DispatchTracer | None:
+    """The tracer of the innermost active recording dispatch mode, if any.
+
+    A plain Python callable whose arguments are tensors is not reached by the
+    dispatcher, so it has no way to learn that those tensors stand for graph
+    nodes unless it asks.  This lets such a callable record itself as one node
+    while the trace is running instead of letting its internals unfold into
+    unrelated nodes over the example values.
+    """
+
+    from tensorplay.utils._dispatch import _get_current_dispatch_mode_stack
+
+    for mode in reversed(_get_current_dispatch_mode_stack()):
+        tracer = getattr(mode, "tracer", None)
+        if tracer is not None and hasattr(tracer, "record"):
+            return tracer
+    return None
+
+
 def dispatch_make_graph(
     f: Callable[..., Any],
     decomposition_table: Mapping[Any, Callable[..., Any]] | None = None,
