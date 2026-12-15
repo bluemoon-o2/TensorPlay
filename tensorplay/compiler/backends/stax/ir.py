@@ -3235,9 +3235,11 @@ class ExpandView(BaseView):
             if len(index) != len(actual):
                 raise AssertionError("Expected len(index) == len(actual)")
             for i in range(len(actual)):
-                if actual[i] == 1:
+                if V.graph.sizevars.is_size_one_or_false(actual[i]):
                     # A dimension of extent one names the same element whatever
-                    # the position along it, so it contributes nothing.
+                    # the position along it, so it contributes nothing.  An
+                    # extent that was guarded to one during broadcast is one
+                    # for this program even when it is written as an expression.
                     index[i] = sympy.S.Zero
             return index
 

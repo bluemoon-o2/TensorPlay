@@ -10170,6 +10170,38 @@ def arange_start(
     )
 
 
+@register("arange")
+def lower_arange_function(*args, dtype=None, device=None, requires_grad=False,
+                          out=None, **kwargs):
+    """A call of the range constructor, by the number of arguments it got.
+
+    The constructor has one form per count: one value names the end, two name
+    the start and end, three name the start, end and step.  A graph that
+    recorded the constructor call keeps that count, so it is turned into the
+    form whose contract it was written as.
+    """
+
+    if out is not None:
+        return None
+    if len(args) == 1:
+        return arange_end(
+            args[0], dtype=dtype, device=device, requires_grad=requires_grad
+        )
+    if len(args) == 2:
+        return arange_start(
+            args[0], args[1],
+            dtype=dtype, device=device, requires_grad=requires_grad,
+        )
+    if len(args) == 3:
+        return arange_start_step(
+            args[0], args[1], args[2],
+            dtype=dtype, device=device, requires_grad=requires_grad,
+        )
+    raise TypeError(
+        f"arange expects one to three positional arguments, got {len(args)}"
+    )
+
+
 @register_lowering(tp_ops.arange.default, type_promotion_kind=None)
 def arange_default(
     start: Any,

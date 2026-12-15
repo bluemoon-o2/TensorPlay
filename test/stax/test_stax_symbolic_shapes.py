@@ -74,6 +74,7 @@ def test_duck_shaped_inputs_do_not_assume_unchecked_equalities():
         lambda x: x.flatten() + 2,
         lambda x: (x * 2).reshape((x * 2).shape[0], -1),
         lambda x: x.sum(-1, keepdim=True).expand(x.shape) + 1,
+        lambda x: x.view(x.shape[0], x.shape[1], 1),
     ],
 )
 def test_shape_arithmetic_stays_dynamic(fn, device):
@@ -556,3 +557,41 @@ def test_backend_variants_respect_recompile_limit():
     compiled(tp.randn(3, 7))
     with pytest.raises(RuntimeError, match="specialization limit"):
         compiled(tp.randn(3, 7).t())
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda x: tp.arange(x.shape[0]),
+        lambda x: tp.arange(2, x.shape[0]),
+        lambda x: tp.arange(1, x.shape[0], 2),
+    ],
+)
+def test_range_constructor_forms_stay_symbolic(fn, device):
+    artifacts = []
+    compiled = tp.compile(
+        fn, backend=_counting_backend(artifacts), dynamic=True, strict_native=True
+    )
+    for size in (5, 8, 3):
+        value = tp.randn(size, device=device)
+        actual, expected = compiled(value), fn(value)
+        assert actual.shape == expected.shape
+        assert tp.equal(actual, expected)
+    assert len(artifacts) == 1
+
+
+def test_broadcast_of_a_guarded_one_extent_expands_one_position():
+    fn = lambda x: tp.arange(2, x.shape[0]).float() + x
+    compiled = tp.compile(fn, dynamic=True, strict_native=True)
+    value = tp.arange(3, dtype=tp.float32)
+    assert tp.equal(compiled(value), fn(value))
+
+
+def test_triton_index_expressions_write_whole_powers_as_products():
+    import sympy
+
+    from tensorplay.compiler.backends.stax.codegen.triton import TritonPrinter
+
+    size = sympy.Symbol("s")
+    assert TritonPrinter().doprint(size**2) == "((s)*(s))"

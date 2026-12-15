@@ -450,6 +450,12 @@ def view_to_reshape(graph: Graph) -> None:
     for node in graph.find_nodes(op="call_function", target=tp_ops.view.default):
         node.target = tp_ops.reshape.default
     for node in graph.find_nodes(op="call_method", target="view"):
+        # A method call carries the extents as separate arguments; the call
+        # form of the same operation carries them as one size.
+        extents = node.args[1:]
+        if len(extents) != 1 or not isinstance(extents[0], (list, tuple)):
+            extents = (tuple(extents),)
+        node.args = (node.args[0], *extents)
         node.target = tp_ops.reshape.default
         node.op = "call_function"
 
