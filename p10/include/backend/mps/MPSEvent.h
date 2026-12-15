@@ -41,7 +41,10 @@ class P10_API MPSEvent {
   bool synchronize();
   // Re-arms a pooled instance for a new stream and timing mode.
   void reset(MPSStream* stream, bool enable_timing);
-  uint32_t id() const {
+  // NB: named event_id(), not id(): Objective-C++ name lookup prefers a
+  // member named `id` over the built-in `id` type, which would shadow every
+  // `id<Protocol>` in this class's member functions.
+  uint32_t event_id() const {
     return m_id;
   }
   // Host timestamp captured when the event's notification fired.

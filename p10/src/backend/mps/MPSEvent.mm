@@ -188,7 +188,7 @@ uint32_t MPSEventPool::acquire_event(bool enable_timing) {
   if (!event) {
     TP_THROW(RuntimeError, "MPS event pool returned no event");
   }
-  const uint32_t event_id = event->id();
+  const uint32_t event_id = event->event_id();
   m_in_use_events.emplace(event_id, std::move(event));
   return event_id;
 }
