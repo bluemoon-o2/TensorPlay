@@ -42,6 +42,7 @@ struct Dispatcher::Registry {
     std::vector<std::unique_ptr<DispatchTable>> tables;
     std::unique_ptr<Index> current = std::make_unique<Index>(4096);
     std::atomic<const Index*> published{current.get()};
+    std::array<std::atomic<BoxedKernelFunction>, kBackendKeyCount> fallbacks{};
 
     DispatchTable* find(std::string_view name) const noexcept {
         return published.load(std::memory_order_acquire)->find(name);
@@ -90,14 +91,94 @@ Dispatcher::~Dispatcher() = default;
 
 void Dispatcher::registerKernel(const std::string& op_name, DispatchKey key, KernelFunction kernel,
                                 const std::type_info* signature) {
+    registerTypedKernel(op_name, key, kernel, signature, nullptr);
+}
+
+void Dispatcher::registerTypedKernel(const std::string& op_name, DispatchKey key,
+                                     KernelFunction kernel, const std::type_info* signature,
+                                     boxed::detail::Adapter adapter) {
     const auto index = dispatchKeyIndex(key);
     if (index >= kDispatchKeyCount) {
         throw std::invalid_argument("invalid dispatch key for operator: " + op_name);
     }
     registry_->update(op_name, [&](DispatchTable& table) {
+        table.adapters[index] = adapter;
         table.signatures[index].store(signature, std::memory_order_release);
         table.kernels[index].store(kernel, std::memory_order_release);
+        table.boxed_kernels[index].store(nullptr, std::memory_order_release);
     });
+}
+
+void Dispatcher::registerBoxedKernel(const std::string& op_name, DispatchKey key,
+                                     BoxedKernelFunction kernel) {
+    if (!is_backend_key(key) && key != DispatchKey::Composite) {
+        throw std::invalid_argument("boxed kernels require a backend or composite key");
+    }
+    const auto index = dispatchKeyIndex(key);
+    registry_->update(op_name, [&](DispatchTable& table) {
+        table.adapters[index] = nullptr;
+        table.signatures[index].store(nullptr, std::memory_order_release);
+        table.boxed_kernels[index].store(kernel, std::memory_order_release);
+        table.kernels[index].store(nullptr, std::memory_order_release);
+    });
+}
+
+BoxedKernelFunction Dispatcher::setBoxedFallback(DispatchKey backend, BoxedKernelFunction kernel) {
+    if (!is_backend_key(backend)) {
+        throw std::invalid_argument("boxed fallback requires a backend key");
+    }
+    return registry_->fallbacks[dispatchKeyIndex(backend)].exchange(kernel, std::memory_order_acq_rel);
+}
+
+BoxedKernelFunction Dispatcher::boxedKernel(const OperatorHandle& handle, DispatchKey key) const {
+    if (!handle || (!is_backend_key(key) && key != DispatchKey::Composite)) return nullptr;
+    const auto index = dispatchKeyIndex(key);
+    const auto& table = *handle.table_;
+    if (table.kernels[index].load(std::memory_order_acquire)) return nullptr;
+    auto fn = table.boxed_kernels[index].load(std::memory_order_acquire);
+    if (fn || key == DispatchKey::Composite) return fn;
+    constexpr auto composite = dispatchKeyIndex(DispatchKey::Composite);
+    if (table.kernels[composite].load(std::memory_order_acquire)) return nullptr;
+    fn = table.boxed_kernels[composite].load(std::memory_order_acquire);
+    return fn ? fn : registry_->fallbacks[index].load(std::memory_order_acquire);
+}
+
+void Dispatcher::callBoxedForDispatchKey(const OperatorHandle& handle, DispatchKey key,
+                                         BoxedStack& stack) const {
+    if (!handle || (!is_backend_key(key) && key != DispatchKey::Composite)) {
+        throw std::invalid_argument("boxed dispatch requires an operator and a backend or composite key");
+    }
+    KernelFunction kernel;
+    boxed::detail::Adapter adapter;
+    BoxedKernelFunction fn;
+    {
+        // Snapshot both parts of the call together. The callback may itself
+        // register operators or redispatch and must run outside this lock.
+        std::lock_guard<std::mutex> lock(registry_->mutex);
+        const auto& table = *handle.table_;
+        auto index = dispatchKeyIndex(key);
+        if (!table.kernels[index].load(std::memory_order_relaxed) &&
+            !table.boxed_kernels[index].load(std::memory_order_relaxed)) {
+            index = dispatchKeyIndex(DispatchKey::Composite);
+        }
+        kernel = table.kernels[index].load(std::memory_order_relaxed);
+        adapter = table.adapters[index];
+        fn = table.boxed_kernels[index].load(std::memory_order_relaxed);
+    }
+    if (kernel) {
+        if (!adapter) {
+            throw std::invalid_argument(std::string("no boxed adapter for operator ") + handle.name());
+        }
+        return adapter(kernel, stack);
+    }
+    if (!fn && is_backend_key(key)) {
+        fn = registry_->fallbacks[dispatchKeyIndex(key)].load(std::memory_order_acquire);
+    }
+    if (!fn) {
+        TP_THROW(NotImplementedError, "Kernel not found for op: ", handle.name(),
+                 " on backend: ", toString(key));
+    }
+    fn(handle, key, stack);
 }
 
 const std::type_info* Dispatcher::signature(const std::string& op_name, DispatchKey key) const {
@@ -137,7 +218,11 @@ KernelFunction Dispatcher::direct_kernel(const std::string& op_name, DispatchKey
 }
 
 bool Dispatcher::has_kernel(const std::string& op_name, DispatchKey key) const {
-    return direct_kernel(op_name, key) != nullptr;
+    const auto index = dispatchKeyIndex(key);
+    if (index >= kDispatchKeyCount) return false;
+    auto* table = registry_->find(op_name);
+    return table && (table->kernels[index].load(std::memory_order_acquire) ||
+                     table->boxed_kernels[index].load(std::memory_order_acquire));
 }
 
 } // namespace tensorplay

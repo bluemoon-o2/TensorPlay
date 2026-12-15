@@ -14,6 +14,7 @@
 #include <utility>
 #include <unordered_map>
 #include <vector>
+#include "BoxedKernel.h"
 #include "DispatchKey.h"
 #include "Device.h"
 #include "Exception.h"
@@ -84,6 +85,11 @@ struct P10_API DispatchTable {
     // type differs is undefined behaviour; the recorded type lets that be
     // detected instead of executed.
     std::array<std::atomic<const std::type_info*>, kDispatchKeyCount> signatures;
+
+    // The common typed hit touches neither array. An adapter and its kernel
+    // are read together under the registry mutex before an explicit boxed call.
+    std::array<std::atomic<BoxedKernelFunction>, kDispatchKeyCount> boxed_kernels{};
+    std::array<boxed::detail::Adapter, kDispatchKeyCount> adapters{};
 };
 
 class P10_API OperatorHandle {
@@ -98,7 +104,8 @@ public:
         // Composite fallthrough: a backend with no kernel of its own is served
         // by the backend-neutral composite registration; an explicit backend
         // kernel overrides it.
-        if (!kernel && is_backend_key(key)) {
+        if (!kernel && is_backend_key(key) &&
+            !table_->boxed_kernels[dispatchKeyIndex(key)].load(std::memory_order_acquire)) {
             constexpr auto kCompositeIdx = dispatchKeyIndex(DispatchKey::Composite);
             static_assert(kCompositeIdx < kDispatchKeyCount, "composite key out of range");
             kernel = table_->kernels[kCompositeIdx].load(std::memory_order_acquire);
@@ -131,9 +138,19 @@ public:
                         const std::type_info* signature = nullptr);
     template <typename Return, typename... Args>
     void registerKernel(const std::string& op_name, DispatchKey key, Return (*kernel)(Args...)) {
-        registerKernel(op_name, key, reinterpret_cast<KernelFunction>(kernel),
-                       &typeid(Return (*)(Args...)));
+        registerTypedKernel(op_name, key, reinterpret_cast<KernelFunction>(kernel),
+                            &typeid(Return (*)(Args...)), boxed::detail::adapter<Return, Args...>());
     }
+
+    // An explicit backend implementation wins over a composite implementation.
+    // Only a miss on both may use a per-backend fallback.
+    void registerBoxedKernel(const std::string& op_name, DispatchKey key, BoxedKernelFunction kernel);
+    BoxedKernelFunction setBoxedFallback(DispatchKey backend, BoxedKernelFunction kernel);
+    BoxedKernelFunction boxedKernel(const OperatorHandle& handle, DispatchKey key) const;
+
+    // The caller has already selected a backend. No thread-local layers are
+    // added here, so a fallback can redispatch to another backend.
+    void callBoxedForDispatchKey(const OperatorHandle& handle, DispatchKey key, BoxedStack& stack) const;
 
     // Signature recorded for ``op_name`` under ``key`` (null when unknown).
     const std::type_info* signature(const std::string& op_name, DispatchKey key) const;
@@ -162,6 +179,8 @@ public:
 
 private:
     Dispatcher();
+    void registerTypedKernel(const std::string& name, DispatchKey key, KernelFunction kernel,
+                             const std::type_info* signature, boxed::detail::Adapter adapter);
 
     // Keep the registry and its growth policy out of callers' object layouts.
     struct Registry;
@@ -210,7 +229,10 @@ public:
                 std::string(handle.name()) + " on key: " + toString(key));
         }
         auto kernel_void = handle.getKernel(key);
-        if (!kernel_void) {
+        if (!kernel_void) [[unlikely]] {
+            if (auto fn = Dispatcher::singleton().boxedKernel(handle, key)) {
+                return boxed::detail::call_boxed<Return, Args...>(fn, handle, key, args...);
+            }
             if (getenv("TP_TRACE_KERNEL_MISS") != nullptr) {
                 fprintf(stderr, "[kernel-miss] op=%s key=%d\n",
                         handle.name(), static_cast<int>(key));
