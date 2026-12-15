@@ -1,7 +1,7 @@
 name: wheel-index
 
 # Keeps the download site's wheel index in sync with this repository's
-# releases. The site lives in lexing-2026/tensorplay-index; its
+# releases. The site lives in bluemoon-o2/tensorplay-index; its
 # refresh-manifest workflow re-reads every non-draft release and republishes
 # the PEP 503 index. This workflow keeps one piece of release hygiene local:
 # the rolling nightly release retains only the newest calendar day of wheels.
@@ -46,7 +46,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      INDEX_REPO: lexing-2026/tensorplay-index
+      INDEX_REPO: bluemoon-o2/tensorplay-index
     steps:
       - uses: actions/checkout@v7
         with:
