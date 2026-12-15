@@ -2209,6 +2209,15 @@ def _adapt_backend_to_region(
     to preserve shape expressions; container inputs still require flattening.
     """
 
+    if (
+        graph_module is not None
+        and getattr(graph_module, "meta", {}).get("data_dependent_extents")
+    ):
+        # A value still computed from a data-decided length has no fixed
+        # extent at trace time.  Hand the captured region to the backend as
+        # written: a lowering that cannot size such a kernel refuses it and
+        # the region runs its own operations, whose lengths follow each call.
+        return compiler_fn
     symbolic_inference = (
         getattr(graph_module, "meta", {}).get("symbolic_shapes")
         and getattr(compiler_fn, "supports_symbolic_shapes", False)
@@ -2457,7 +2466,17 @@ def _run_capture_passes(graph_module: GraphModule) -> GraphModule:
             PointwiseFusionHint(),
         ]
     )(graph_module)
-    return pass_result.graph_module
+    graph_module = pass_result.graph_module
+    if any(
+        (node.meta or {}).get("data_dependent_extent_read")
+        for node in graph_module.graph.nodes
+    ):
+        # A condition that only decided a Python branch has left the graph by
+        # now, with its reads kept in the guard replay.  A read that still
+        # feeds a computed value is a runtime extent the compiler must not
+        # replace with the traced example's length.
+        graph_module.meta["data_dependent_extents"] = True
+    return graph_module
 
 
 def _trace_region(

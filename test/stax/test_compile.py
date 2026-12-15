@@ -291,35 +291,71 @@ def test_symbolic_tracer_still_rejects_data_dependent_control_flow():
         tracer.trace(fn, sample_inputs={"x": tp.tensor([1.0])})
 
 
-def test_data_decided_length_cannot_be_read_while_capturing():
-    """A selected length belongs to the data, so a read of it must refuse.
+@pytest.mark.parametrize("backend", ["eager", "stax"])
+@pytest.mark.parametrize("dynamic", [None, True])
+def test_data_decided_length_specializes_through_guarded_branches(backend, dynamic):
+    """A branch on a selected length is guarded, not baked.
 
-    ``x[x > 0]`` holds as many values as the mask is true for, which the traced
-    example only answers for itself.  Branching on that count would bake one
-    outcome into the region and reuse it for every later input.
+    ``x[x > 0]`` holds as many values as the mask is true for.  Which branch
+    the program took is kept beside the region's guard replay, so a later
+    call re-evaluates the same read on its own data and shape and either
+    reuses the artifact or captures the other branch.
     """
 
-    from tensorplay.graph import GraphCaptureError
-
-    def fn(x):
+    def by_count(x):
         selected = x[x > 0]
         return x + 1 if selected.numel() > 0 else x - 1
-
-    compiled = tp.compile(fn)
-    with pytest.raises(GraphCaptureError, match="depends on the data"):
-        compiled(tp.ones(4))
 
     def by_length(x):
         return x + 1 if len(x[x > 0]) > 0 else x - 1
 
-    with pytest.raises(GraphCaptureError, match="depends on the data"):
-        tp.compile(by_length)(tp.ones(4))
-
     def by_shape(x):
         return x + 1 if x[x > 0].shape[0] > 0 else x - 1
 
-    with pytest.raises(GraphCaptureError, match="depends on the data"):
-        tp.compile(by_shape)(tp.ones(4))
+    for fn in (by_count, by_length, by_shape):
+        compiled = tp.compile(fn, backend=backend, dynamic=dynamic)
+        for values in (
+            [-1.0, 2.0, -3.0, 4.0],
+            [-1.0, -2.0, -3.0],
+            [5.0, 6.0, 7.0],
+            [1.0, 2.0, 3.0, 4.0, 5.0],
+        ):
+            x = tp.tensor(values)
+            assert compiled(x).tolist() == fn(x).tolist()
+
+
+@pytest.mark.parametrize("backend", ["eager", "stax"])
+def test_data_decided_length_used_as_a_value_follows_each_call(backend):
+    """A computed extent kept in the result is measured when the region runs.
+
+    The compiler cannot write a kernel sized by the traced example's selected
+    length; a Stax lowering refuses such a kernel and the region executes as
+    written, both across data values and across input shapes.
+    """
+
+    import warnings
+
+    def fn(x):
+        selected = x[x > 0]
+        return x * 0 + selected.numel()
+
+    compiled = tp.compile(fn, backend=backend)
+    for values in (
+        [-1.0, 2.0, -3.0, 4.0],
+        [-1.0, -2.0, -3.0],
+        [5.0, 6.0, 7.0],
+        [1.0, 2.0, 3.0, 4.0, 5.0],
+    ):
+        x = tp.tensor(values)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            actual = compiled(x)
+        assert actual.tolist() == fn(x).tolist()
+
+    with pytest.raises(RuntimeError, match="depends on the data"):
+        tp.compile(fn, backend="stax", strict_native=True)(
+            tp.tensor([1.0, -1.0, 2.0, -2.0])
+        )
 
 
 def test_operations_sized_from_a_selected_length_do_not_trust_the_example():

@@ -379,6 +379,8 @@ def _snake_case(name: str) -> str:
 def gate_outcome(kind: str, sample: Any) -> Any:
     if kind == "iter":
         return ("iter",) + tuple(sample)
+    if hasattr(sample, "expr") and hasattr(sample, "hint") and sample.hint is not None:
+        sample = sample.hint
     item = sample.item() if hasattr(sample, "item") else sample
     if kind == "bool":
         return bool(item)

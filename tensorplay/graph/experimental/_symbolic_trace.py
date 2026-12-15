@@ -149,6 +149,14 @@ class SymbolicShapeTracer(Tracer):
                 import tensorplay as tp
 
                 item = self.create_proxy("call_function", tp.ops.tp.sym_size.int, (proxy, axis), {})
+                unknown = (
+                    getattr(extent, "free_symbols", set())
+                    & self.dims.unknown.keys()
+                )
+                if unknown or proxy.node.name in getattr(
+                    self, "dynamic_extent_nodes", ()
+                ):
+                    item.node.meta["data_dependent_extent_read"] = True
                 self._node_samples[item.node.name] = SymInt(extent, None, int, self.dims.example(extent))
                 shape.append(item)
             self._shapes[proxy.node.name] = tuple(shape)
@@ -228,6 +236,25 @@ class SymbolicShapeTracer(Tracer):
     def symbolic_gate(self, proxy, kind):
         sample = self._node_samples.get(proxy.node.name)
         if isinstance(sample, SymNode) and sample.hint is not None:
+            unknown = (
+                getattr(sample.expr, "free_symbols", set())
+                & self.dims.unknown.keys()
+            )
+            if unknown:
+                # The extent follows values, so no expression over the input
+                # sizes can state the condition.  Answer from the example and
+                # keep the outcome as a guarded specialization whose replay
+                # graph evaluates the read on the live inputs.
+                self.data_specializations.append((proxy.node.name, kind))
+                self._keep_sample(proxy.node.name)
+                hint = sample.hint
+                if kind == "bool":
+                    return bool(hint)
+                if kind in ("int", "index"):
+                    return int(hint)
+                if kind == "float":
+                    return float(hint)
+                return None
             return self.dims.decide(proxy.node, sample, kind)
         return None
 

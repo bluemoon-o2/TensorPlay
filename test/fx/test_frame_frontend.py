@@ -399,9 +399,18 @@ def test_uninspectable_callable_falls_back_to_fx(monkeypatch):
     assert compiled(tp.tensor([1.0, 2.0])).tolist() == [3.0, 4.0]
 
 
+@pytest.mark.parametrize("backend", ["eager", "stax"])
 @pytest.mark.parametrize("frontend", ["auto", "frame"])
-def test_data_dependent_extent_refusal_survives_frame_capture(monkeypatch, frontend):
+def test_data_dependent_extent_branch_is_guarded_in_frame_capture(
+    monkeypatch, frontend, backend
+):
     monkeypatch.setattr(compiler_config, "frontend", frontend)
-    compiled = tp.compile(_data_dependent_length, backend="eager")
-    with pytest.raises(tp.graph.GraphCaptureError, match="depends on the data"):
-        compiled(tp.ones(4))
+    compiled = tp.compile(_data_dependent_length, backend=backend)
+    for values in (
+        [-1.0, 2.0, -3.0, 4.0],
+        [-1.0, -2.0, -3.0],
+        [5.0, 6.0, 7.0],
+        [1.0, 2.0, 3.0, 4.0],
+    ):
+        x = tp.tensor(values)
+        assert compiled(x).tolist() == _data_dependent_length(x).tolist()

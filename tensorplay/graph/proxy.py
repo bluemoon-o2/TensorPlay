@@ -550,6 +550,42 @@ class Proxy:
     #: Metadata a length the data decides would settle for one input only.
     _EXTENT_METADATA = frozenset({"shape", "stride", "numel", "nelement"})
 
+    def _dynamic_extent_proxies(self) -> tuple[Any, ...] | None:
+        """Graph values for the extents of a result whose length follows data.
+
+        The sample behind the node answers the extent during capture, but a
+        later call may produce a different length.  Recording the extent as a
+        graph read lets a branch on it become a guarded specialization: the
+        guard re-evaluates the read on the live inputs, while the taken branch
+        stays in the compiled region.
+        """
+
+        if self.node.name not in getattr(
+            self.tracer, "dynamic_extent_nodes", ()
+        ):
+            return None
+        if not getattr(self.tracer, "execute", False):
+            return None
+        sample = self._sample()
+        if sample is None:
+            return None
+        shape = getattr(sample, "shape", None)
+        if callable(shape):
+            shape = shape()
+        if shape is None:
+            return None
+        import tensorplay
+
+        size_op = tensorplay.ops.tp.sym_size.int
+        extents = []
+        for axis in range(len(shape)):
+            size = self.tracer.create_proxy(
+                "call_function", size_op, (self, axis), {}
+            )
+            size.node.meta["data_dependent_extent_read"] = True
+            extents.append(size)
+        return tuple(extents)
+
     def _refuse_data_decided_extent(self, name: str) -> None:
         """Fail rather than fix a length the data decides.
 
@@ -594,6 +630,9 @@ class Proxy:
             symbolic = self._symbolic_shape()
             if symbolic is not None:
                 return symbolic
+            dynamic = self._dynamic_extent_proxies()
+            if dynamic is not None:
+                return dynamic
         if name in self._EXTENT_METADATA:
             self._refuse_data_decided_extent(name)
         if sample is not None:
@@ -674,6 +713,13 @@ class Proxy:
             self.tracer.metadata_touches.add((self.node.name, "numel"))
             count: Any = 1
             for size in symbolic:
+                count = count * size
+            return count
+        dynamic = self._dynamic_extent_proxies()
+        if dynamic is not None:
+            self.tracer.metadata_touches.add((self.node.name, "numel"))
+            count: Any = 1
+            for size in dynamic:
                 count = count * size
             return count
         self._refuse_data_decided_extent("numel")
@@ -772,6 +818,9 @@ class Proxy:
         symbolic = self._symbolic_shape()
         if symbolic:
             return operator.index(symbolic[0])
+        dynamic = self._dynamic_extent_proxies()
+        if dynamic:
+            return operator.index(dynamic[0])
         self._refuse_data_decided_extent("len")
         if sample is not None:
             if hasattr(sample, "__len__"):
