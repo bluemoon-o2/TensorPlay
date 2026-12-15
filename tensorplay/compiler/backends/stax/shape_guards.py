@@ -17,6 +17,30 @@ class _GuardPrinter(PythonCodePrinter):
         value, divisor, modulus = map(self._print, expr.args)
         return f"((({value}) // ({divisor})) % ({modulus}))"
 
+    def _exact_quotient(self, expr):
+        numerator, denominator = sympy.fraction(sympy.together(expr.args[0]))
+        if denominator.is_Integer and int(denominator) > 0:
+            return self._print(numerator), int(denominator)
+        return None
+
+    def _print_floor(self, expr):
+        # Sizes and the quotients derived from them are whole numbers, so a
+        # floor is an integer division.  Writing it through floating point
+        # (`floor(x / 7)` as `math.floor((1/7) * x)`) can round a sum such as
+        # 6/7 + 1/7 below the integer it equals and pick the wrong branch.
+        parts = self._exact_quotient(expr)
+        if parts is None:
+            return super()._print_floor(expr)
+        numerator, denominator = parts
+        return f"(({numerator}) // {denominator})"
+
+    def _print_ceiling(self, expr):
+        parts = self._exact_quotient(expr)
+        if parts is None:
+            return super()._print_ceiling(expr)
+        numerator, denominator = parts
+        return f"(-(-({numerator}) // {denominator}))"
+
 
 class _Readings:
     """How the written-out check reads one value's metadata.

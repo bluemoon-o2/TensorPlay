@@ -118,6 +118,21 @@ def channels_last_order(rank: int) -> tuple:
     return tuple(order)
 
 
+def _is_channels_last(sizes, strides) -> bool:
+    """Whether a tensor's strides use the channels-last order for its extents."""
+
+    import sympy
+
+    try:
+        expected = make_channels_last_strides_for(sizes)
+    except RuntimeError:
+        return False
+    return len(expected) == len(strides) and all(
+        sympy.simplify(sympy.sympify(left) - sympy.sympify(right)) == 0
+        for left, right in zip(strides, expected)
+    )
+
+
 def conv_layout(x, weight, bias, stride, padding, dilation, transposed,
                 output_padding, groups, device=None, dtype=None) -> Layout:
     """Where a convolution's result lands, asked rather than derived.
@@ -134,9 +149,68 @@ def conv_layout(x, weight, bias, stride, padding, dilation, transposed,
     to prevent.
     """
 
+    import sympy
     import tensorplay as tp
 
     from ..ir import convert_shape_to_tp, ir_node_to_tensor
+
+    x_sizes = list(x.get_size())
+    weight_sizes = list(weight.get_size())
+    symbolic = any(
+        isinstance(extent, sympy.Expr) and not extent.is_number
+        for extent in (*x_sizes, *weight_sizes)
+    )
+    if symbolic:
+        # The convolution lowering guards the filter's extents before it asks
+        # for a layout, so read the same values rather than letting a symbol
+        # that happens to share the example's value leak into the output
+        # geometry.
+        weight_sizes = list(V.graph.sizevars.guard_int_seq(weight_sizes))
+        # Asking the framework on stand-in tensors of symbolic extents loses
+        # the expressions at the boundary: a concrete tensor cannot hold a
+        # symbolic shape, so the answer would be the example's numbers.  The
+        # geometry is a formula over whole extents, so state it directly and
+        # keep the result symbolic for every call that shares these guards.
+        pair = lambda value, count: (
+            [int(v) for v in value] * count
+            if isinstance(value, int)
+            else ([int(value[0])] * count if len(value) == 1 else [int(v) for v in value])
+        )
+        count = len(weight_sizes) - 2
+        strides = pair(stride, count)
+        pads = pair(padding, count)
+        dilations = pair(dilation, count)
+        extras = pair(output_padding, count)
+        kernels = weight_sizes[2:]
+        if transposed:
+            channels = weight_sizes[1] * groups
+            spatial = [
+                (extent - 1) * step - 2 * pad + dil * (kernel - 1) + extra + 1
+                for extent, kernel, step, pad, dil, extra in zip(
+                    x_sizes[-count:], kernels, strides, pads, dilations, extras
+                )
+            ]
+        else:
+            channels = weight_sizes[0]
+            spatial = [
+                sympy.floor(
+                    (extent + 2 * pad - dil * (kernel - 1) - 1) / step
+                ) + 1
+                for extent, kernel, step, pad, dil in zip(
+                    x_sizes[-count:], kernels, strides, pads, dilations
+                )
+            ]
+        sizes = [*x_sizes[:-count - 1], channels, *spatial]
+        if len(sizes) in (4, 5) and _is_channels_last(x_sizes, x.get_stride()):
+            out_stride = list(make_channels_last_strides_for(sizes))
+        else:
+            out_stride = FlexibleLayout.contiguous_strides(sizes)
+        return FixedLayout(
+            device if device is not None else x.get_device(),
+            dtype if dtype is not None else x.get_dtype(),
+            convert_shape_to_tp(sizes),
+            convert_shape_to_tp(out_stride),
+        )
 
     # We use guard_int_seq rather than size_hints because the output shape
     # depends on these values — if they ever contained symbols, size_hints
@@ -1611,7 +1685,7 @@ def convolution(
             return True
         layout = conv_layout(x, weight, None, **kwargs)
         req_stride_order = ir.get_stride_order(
-            V.graph.sizevars.guarding_hints_or_throw(layout.stride)
+            layout.stride, V.graph.sizevars.shape_env
         )
         return req_stride_order == ir.NHWC_STRIDE_ORDER
 
@@ -1659,7 +1733,7 @@ def convolution(
             x = ir.ExternKernel.require_contiguous(x)
         layout = conv_layout(x, weight, None, **kwargs)
         req_stride_order = ir.get_stride_order(
-            V.graph.sizevars.guarding_hints_or_throw(layout.stride)
+            layout.stride, V.graph.sizevars.shape_env
         )
         x = require_stride_order(x, req_stride_order)
         weight = require_stride_order(weight, req_stride_order)

@@ -10682,7 +10682,12 @@ class FallbackKernel(ExternKernelAlloc):
         current_node = getattr(V.graph, "current_node", None)
         derive_layout = getattr(V.graph, "_fallback_symbolic_layout", None)
         if current_node is not None and derive_layout is not None:
-            symbolic_layout = derive_layout(current_node, tuple(tensor_args))
+            call_args, call_kwargs = unflatten_args(
+                list(tensor_args), list(non_tensor_args)
+            )
+            symbolic_layout = derive_layout(
+                current_node, tuple(call_args), call_kwargs
+            )
 
         def output_layout(output, tensor_index):
             if symbolic_layout is not None and tensor_index < len(symbolic_layout):

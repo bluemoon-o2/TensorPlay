@@ -1210,3 +1210,21 @@ def test_capturing_a_module_again_names_its_constants_afresh():
         program = tp_export.export(model, tp.tensor([[1.0, 1.0]]))
     out = program.module()(tp.tensor([[1.0, 2.0], [0.0, -1.0]]))
     assert out.tolist() == [[3.0, 5.0], [1.0, -4.0]]
+
+
+def test_example_run_prefers_symbolic_samples_over_recorded_ints():
+    import sympy
+    from types import SimpleNamespace
+
+    from tensorplay.export._example_run import ExampleRun
+    from tensorplay.graph.experimental.sym_node import SymNode
+
+    size = sympy.Symbol("n", integer=True, nonnegative=True)
+    example = ExampleRun(
+        None,
+        {"size": SymNode(size + 1, None, int, hint=4)},
+        lambda node: None,
+    )
+    example._values["size"] = 4
+    node = SimpleNamespace(name="size", op="call_function", meta={})
+    assert example._resolve(node) == size + 1

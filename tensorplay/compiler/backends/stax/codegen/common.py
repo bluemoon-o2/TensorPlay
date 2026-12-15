@@ -274,6 +274,26 @@ class PythonPrinter(_PythonPrinter):
         # with the language's own remainder operator.
         return self.stringify(expr.args, " % ", PRECEDENCE["Atom"] - 0.5)
 
+    def _integer_quotient(self, expr: sympy.Expr):
+        numerator, denominator = sympy.fraction(sympy.together(expr.args[0]))
+        if denominator.is_Integer and int(denominator) > 0:
+            return self._print(numerator), int(denominator)
+        return None
+
+    def _print_floor(self, expr: sympy.Expr) -> str:
+        parts = self._integer_quotient(expr)
+        if parts is not None:
+            numerator, denominator = parts
+            return f"(({numerator}) // {denominator})"
+        return f"math.floor({self._print(expr.args[0])})"
+
+    def _print_ceiling(self, expr: sympy.Expr) -> str:
+        parts = self._integer_quotient(expr)
+        if parts is not None:
+            numerator, denominator = parts
+            return f"(-(-({numerator}) // {denominator}))"
+        return f"math.ceil({self._print(expr.args[0])})"
+
     def doprint(self, expr: sympy.Expr, *, simplify: bool = True, p: bool = True) -> str:
         if simplify and isinstance(expr, sympy.Expr) and hasattr(V.graph, "sizevars"):
             expr = V.graph.sizevars.simplify(expr)

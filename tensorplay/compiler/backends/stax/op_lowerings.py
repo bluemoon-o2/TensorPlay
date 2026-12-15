@@ -2336,8 +2336,12 @@ def _flat_window_name(x):
     cursor = node
     while isinstance(cursor, ReinterpretView):
         layout = cursor.get_layout()
-        size = [int(s) for s in cursor.get_size()]
-        if int(layout.offset) != 0 or list(layout.stride) != contiguous_strides(size):
+        size = [sympy.sympify(s) for s in cursor.get_size()]
+        if not V.graph.sizevars.statically_known_equals(
+            layout.offset, 0
+        ) or not V.graph.sizevars.statically_known_list_equals(
+            layout.stride, contiguous_strides(size)
+        ):
             return None
         cursor = cursor.data
     if isinstance(cursor, Buffer) and cursor.layout.is_contiguous():
@@ -2489,19 +2493,23 @@ def _flat_index(index, size):
 
 
 def _unflatten_index(flat, size):
+    extents = [sympy.sympify(extent) for extent in size]
+    strides = [sympy.S.One] * len(extents)
+    running = sympy.S.One
+    for index in range(len(extents) - 1, -1, -1):
+        strides[index] = running
+        running = running * extents[index]
     out = []
-    stride = prod(size)
-    for extent in size:
-        stride //= max(int(extent), 1)
-        if int(extent) == 1:
+    for extent, stride in zip(extents, strides):
+        if extent == 1:
             out.append(sympy.Integer(0))
         elif stride == 1:
-            out.append(modular_indexing(flat, 1, int(extent)) if out else flat)
+            out.append(modular_indexing(flat, 1, extent) if out else flat)
         else:
             out.append(
-                modular_indexing(flat, stride, int(extent))
+                modular_indexing(flat, stride, extent)
                 if out
-                else FloorDiv(flat, sympy.Integer(stride))
+                else FloorDiv(flat, stride)
             )
     return out
 
@@ -2985,11 +2993,16 @@ def lower_stack(tensors, dim=0):
 def lower_cat(tensors, dim=0):
     """Concatenation as one pointwise loop selecting its source per index."""
 
-    size, dtype, device = val_info(node_val())
-    dim = normalize_dim(dim, len(size))
+    _, dtype, device = val_info(node_val())
+    dim = normalize_dim(dim, len(tensors[0].get_size()))
     # A view handed over by another lowering reads as the value it views.
     tensors = [_as_box(t) if isinstance(t, IRNode) else t for t in tensors]
-    inputs = [t for t in tensors if is_tensor_box(t) and t.get_size()[dim] > 0]
+    inputs = [
+        t
+        for t in tensors
+        if is_tensor_box(t)
+        and not V.graph.sizevars.statically_known_equals(t.get_size()[dim], 0)
+    ]
     if not inputs:
         # Every operand was a constant or empty, so there is no source to read
         # per index.  Say so instead of emitting a body that yields nothing.
@@ -2997,29 +3010,41 @@ def lower_cat(tensors, dim=0):
             "cat with no tensor operand to read per index"
             f" (operands={len(tensors)}, dim={dim})"
         )
+    size = list(inputs[0].get_size())
+    # The result's extent along the joined axis is the sum of the operand
+    # extents, which stays symbolic when an operand extent is.  Other axes
+    # come from the operands themselves for the same reason.
+    size[dim] = sympy.Add(
+        *(sympy.sympify(t.get_size()[dim]) for t in inputs)
+    )
     starts = []
-    start = 0
+    start = sympy.S.Zero
     for t in inputs:
         starts.append(start)
-        start += int(t.get_size()[dim])
+        start = sympy.Add(start, t.get_size()[dim])
     loaders = [t.make_loader() for t in inputs]
+
+    def bound(expr):
+        if isinstance(expr, sympy.Expr) and not expr.is_number:
+            return ops.index_expr(expr, tp.int64)
+        return ops.constant(int(expr), tp.int64)
 
     def inner(index):
         position = ops.index_expr(index[dim], tp.int64)
         value = None
         for k in range(len(inputs)):
             lo = starts[k]
-            hi = lo + int(inputs[k].get_size()[dim])
+            hi = sympy.Add(lo, inputs[k].get_size()[dim])
             shifted = list(index)
             shifted[dim] = index[dim] - lo
             if k == 0:
-                cond = ops.lt(position, ops.constant(hi, tp.int64))
+                cond = ops.lt(position, bound(hi))
             elif k == len(inputs) - 1:
-                cond = ops.ge(position, ops.constant(lo, tp.int64))
+                cond = ops.ge(position, bound(lo))
             else:
                 cond = ops.and_(
-                    ops.ge(position, ops.constant(lo, tp.int64)),
-                    ops.lt(position, ops.constant(hi, tp.int64)),
+                    ops.ge(position, bound(lo)),
+                    ops.lt(position, bound(hi)),
                 )
             loaded = ops.masked(cond, lambda k=k, shifted=shifted: loaders[k](shifted), 0.0)
             value = loaded if value is None else ops.where(cond, loaded, value)
@@ -3461,8 +3486,16 @@ class _RowView:
         self.axis = len(self.size) - inner_rank
         self.outer = self.size[: self.axis]
         self.inner = self.size[self.axis :]
-        self.rows = prod(self.outer) if self.outer else 1
-        self.cols = prod(self.inner) if self.inner else 1
+        self.rows = (
+            sympy.prod([sympy.sympify(extent) for extent in self.outer])
+            if self.outer
+            else sympy.Integer(1)
+        )
+        self.cols = (
+            sympy.prod([sympy.sympify(extent) for extent in self.inner])
+            if self.inner
+            else sympy.Integer(1)
+        )
 
     def full(self, row, col):
         return _unflatten_index(row, self.outer) + _unflatten_index(col, self.inner)
@@ -3470,13 +3503,13 @@ class _RowView:
     def row_of(self, index):
         flat = sympy.Integer(0)
         for i, extent in zip(index[: self.axis], self.outer):
-            flat = flat * int(extent) + i
+            flat = flat * sympy.sympify(extent) + i
         return flat
 
     def col_of(self, index):
         flat = sympy.Integer(0)
         for i, extent in zip(index[self.axis :], self.inner):
-            flat = flat * int(extent) + i
+            flat = flat * sympy.sympify(extent) + i
         return flat
 
 
@@ -3491,8 +3524,21 @@ def lower_native_layer_norm(x, normalized_shape, weight, bias, eps):
     """(x - mean) * rstd * weight + bias over the trailing axes, with the
     per-row mean and reciprocal standard deviation as further results."""
 
-    size = _static_ints(x.get_size())
-    if size is None or not normalized_shape or len(normalized_shape) > len(size) or 0 in size:
+    size = [sympy.sympify(extent) for extent in x.get_size()]
+    if (
+        not normalized_shape
+        or len(normalized_shape) > len(size)
+        or any(
+            isinstance(extent, (int, sympy.Integer)) and int(extent) == 0
+            for extent in size
+        )
+    ):
+        return _fallback_layer_norm(x, normalized_shape, weight, bias, eps)
+    inner = size[-len(normalized_shape) :]
+    if any(
+        not (isinstance(extent, (int, sympy.Integer)) and int(extent) > 0)
+        for extent in inner
+    ):
         return _fallback_layer_norm(x, normalized_shape, weight, bias, eps)
     view = _RowView(size, len(normalized_shape))
     device = x.get_device()
@@ -3505,7 +3551,7 @@ def lower_native_layer_norm(x, normalized_shape, weight, bias, eps):
 
     if (
         device.type == "cpu"
-        and view.rows > 1
+        and V.graph.sizevars.statically_known_gt(view.rows, 1)
         and view.cols <= config.cpp.use_two_step_variance_threshold
     ):
         total = _reduce_rows(device, acc, view.rows, view.cols, element, "sum")
@@ -3591,8 +3637,19 @@ def lower_native_layer_norm_backward(
     and bias gradients are Σ grad x̂ and Σ grad down the columns.
     """
 
-    size = _static_ints(x.get_size())
-    if size is None or 0 in size:
+    size = [sympy.sympify(extent) for extent in x.get_size()]
+    if not normalized_shape or len(normalized_shape) > len(size) or any(
+        isinstance(extent, (int, sympy.Integer)) and int(extent) == 0
+        for extent in size
+    ):
+        return _fallback_layer_norm_backward(
+            grad_out, x, normalized_shape, mean, rstd, weight, bias, output_mask
+        )
+    inner = size[-len(normalized_shape) :]
+    if any(
+        not (isinstance(extent, (int, sympy.Integer)) and int(extent) > 0)
+        for extent in inner
+    ):
         return _fallback_layer_norm_backward(
             grad_out, x, normalized_shape, mean, rstd, weight, bias, output_mask
         )

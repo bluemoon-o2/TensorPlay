@@ -98,3 +98,43 @@ def test_vision_caches_stay_out_of_captured_state():
             cache = getattr(module, "_eval_position_bias", None)
             if cache is not None:
                 assert not cache
+
+
+def test_pure_memo_changes_stay_out_of_module_state_guard():
+    from tensorplay.compiler.backends.stax.backend import stax
+    from tensorplay.vision.models.swin_transformer import _PureMemo
+
+    artifacts = []
+
+    def backend(gm, inputs, **kwargs):
+        artifact = stax(gm, inputs, **kwargs)
+        artifacts.append(artifact)
+        return artifact
+
+    backend.lowers_operator_graphs = True
+    backend.supports_symbolic_shapes = True
+    backend.trace_decompositions = stax.trace_decompositions
+
+    class Cached(tp.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(tp.randn(4, 4))
+            self.cache = _PureMemo()
+
+        def forward(self, x):
+            return x @ self.weight
+
+    model = Cached()
+    compiled = tp.compile(
+        model,
+        backend=backend,
+        fullgraph=True,
+        dynamic=True,
+        strict_native=True,
+    )
+    x = tp.randn(2, 4)
+    assert tp.allclose(compiled(x), model(x))
+    model.cache["entry"] = tp.randn(3)
+    assert tp.allclose(compiled(x), model(x))
+    assert len(artifacts) == 1
+    assert len(compiled._tensorplay_cache) == 1

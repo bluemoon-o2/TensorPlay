@@ -68,9 +68,45 @@ def _get_relative_position_bias(
 tensorplay.graph.wrap("_get_relative_position_bias")
 
 
+class _PureMemo:
+    """Pure memo whose entries are derived only from their keys.
+
+    A compiled region builds its own value from the keys it reads, so the
+    map's contents are not part of a capture's state and must not invalidate
+    a specialization when another call fills it for a different key.
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[Any, tensorplay.Tensor] = {}
+
+    def get(self, key: tuple):
+        return self._entries.get(key)
+
+    def __getitem__(self, key: tuple):
+        return self._entries[key]
+
+    def __setitem__(self, key: tuple, value: tensorplay.Tensor) -> None:
+        self._entries[key] = value
+
+    def __contains__(self, key: tuple) -> bool:
+        return key in self._entries
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __bool__(self) -> bool:
+        return bool(self._entries)
+
+    def items(self):
+        return self._entries.items()
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+
 # Attention masks are pure functions of the map extent and the window shift,
 # so every block that shares a stage reuses the one built by the first of them.
-_ATTENTION_MASK_CACHE: dict[tuple, tensorplay.Tensor] = {}
+_ATTENTION_MASK_CACHE = _PureMemo()
 
 
 class PatchMerging(nn.Module):
@@ -372,7 +408,7 @@ class ShiftedWindowAttention(nn.Module):
         # In evaluation the position bias is a constant of the parameter table,
         # so the first call at a given device keeps it and later blocks read it
         # instead of gathering the table again.
-        self._eval_position_bias: dict[str, tensorplay.Tensor] = {}
+        self._eval_position_bias = _PureMemo()
 
     def _position_bias(self, x: Tensor) -> Tensor:
         """The position bias for this block, gathered once while evaluating."""

@@ -114,3 +114,16 @@ def test_the_check_rejects_a_shifted_window():
     a = base[1]
     b = tp.zeros((4, 6))
     assert not validate([a, b])
+
+
+def test_guard_printer_uses_exact_integer_quotients_for_floor_and_ceiling():
+    import sympy
+
+    from tensorplay.compiler.backends.stax.shape_guards import _GuardPrinter
+
+    size = sympy.Symbol("s", integer=True, nonnegative=True)
+    printer = _GuardPrinter()
+    floor_source = printer.doprint(sympy.floor(sympy.Rational(6, 7) * size))
+    ceil_source = printer.doprint(sympy.ceiling(sympy.Rational(6, 7) * size))
+    assert floor_source == "((6*s) // 7)"
+    assert ceil_source == "(-(-(6*s) // 7))"

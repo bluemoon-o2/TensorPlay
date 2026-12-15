@@ -106,15 +106,19 @@ class ExampleRun:
             return MISSING
 
     def _resolve(self, node: Node) -> Any:
-        known = self._values.get(node.name, MISSING)
-        if known is not MISSING:
-            return known
         from ..graph.experimental.sym_node import SymNode
 
+        # A symbolic extent read carries the expression it stands for.  The
+        # example run may also have recorded the integer it evaluated to on the
+        # example, but shape rules need the expression so derived extents stay
+        # symbolic rather than collapsing to the example's number.
         sample = self._samples.get(node.name)
         if isinstance(sample, SymNode):
             expr = sympy.sympify(sample.expr)
             return int(expr) if expr.is_Integer else expr
+        known = self._values.get(node.name, MISSING)
+        if known is not MISSING:
+            return known
         if node.op == "placeholder":
             value = self._placeholder(node, sample)
         elif sample is not None:

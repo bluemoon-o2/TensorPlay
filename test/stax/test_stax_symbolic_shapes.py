@@ -588,10 +588,95 @@ def test_broadcast_of_a_guarded_one_extent_expands_one_position():
     assert tp.equal(compiled(value), fn(value))
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", ["add", "reshape", "permute"])
+def test_dynamic_conv_layouts_reuse_generated_artifacts(device, kind):
+    import tensorplay.nn.functional as F
+
+    weight = tp.randn(4, 3, 3, 3, device=device)
+    if kind == "add":
+        fn = lambda x: F.conv2d(x, weight, None, (1, 1), (1, 1)) + 1
+    elif kind == "reshape":
+        fn = lambda x: F.conv2d(x, weight, None, (1, 1), (1, 1)).flatten(1).relu()
+    else:
+        fn = lambda x: (
+            F.conv2d(x, weight, None, (1, 1), (1, 1))
+            .permute(0, 2, 3, 1)
+            .contiguous()
+        )
+    artifacts = []
+    compiled = tp.compile(
+        fn, backend=_counting_backend(artifacts), dynamic=True, strict_native=True
+    )
+    for shape in ((2, 3, 8, 8), (3, 3, 8, 8), (2, 3, 10, 10), (3, 3, 10, 10)):
+        x = tp.randn(*shape, device=device)
+        actual, expected = compiled(x), fn(x)
+        assert actual.shape == expected.shape
+        assert tp.allclose(actual, expected, atol=1e-4, rtol=1e-4)
+    assert len(artifacts) == 1
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "fn,shapes",
+    [
+        (lambda x: tp.cat([x, x], dim=1), ((2, 3, 8, 8), (3, 3, 8, 8), (2, 5, 8, 8))),
+        (lambda x: tp.nn.functional.pad(x, (0, 0, 1, 2, 3, 1)), ((2, 3, 8, 8), (3, 3, 8, 8), (2, 3, 10, 10), (3, 3, 10, 10))),
+        (lambda x: tp.nn.functional.adaptive_avg_pool2d(x, (1, 1)), ((2, 3, 8, 8), (3, 3, 8, 8), (2, 3, 10, 10), (3, 3, 10, 10))),
+        (lambda x: tp.nn.functional.layer_norm(x, (8,)), ((2, 4, 8), (3, 4, 8), (2, 5, 8))),
+        (lambda x: tp.nn.functional.dropout(x, p=0.5, training=False), ((2, 3, 8, 8), (3, 3, 8, 8), (2, 5, 8, 8))),
+    ],
+    ids=["cat", "pad", "pool", "layer_norm", "dropout_eval"],
+)
+def test_dynamic_symbolic_layouts_reuse_generated_artifacts(device, fn, shapes):
+    artifacts = []
+    compiled = tp.compile(
+        fn, backend=_counting_backend(artifacts), dynamic=True, strict_native=True
+    )
+    for shape in shapes:
+        x = tp.randn(*shape, device=device)
+        untouched = x.clone()
+        actual, expected = compiled(x), fn(x.clone())
+        assert actual.shape == expected.shape
+        assert tp.allclose(actual, expected, atol=1e-5, rtol=1e-5)
+        assert tp.equal(x, untouched)
+    assert len(artifacts) == 1
+
+
 def test_triton_index_expressions_write_whole_powers_as_products():
     import sympy
 
     from tensorplay.compiler.backends.stax.codegen.triton import TritonPrinter
 
     size = sympy.Symbol("s")
-    assert TritonPrinter().doprint(size**2) == "((s)*(s))"
+    printer = TritonPrinter()
+    assert printer.doprint(size**2) == "((s)*(s))"
+    assert printer.doprint(size**0) == "1"
+    printer._get_scalar_float_type = lambda: "tl.float64"
+    fractional = sympy.Pow(size, sympy.Rational(3, 2), evaluate=False)
+    assert printer.doprint(fractional) == (
+        "libdevice.pow((s).to(tl.float64), tl.full([], 1.5, tl.float64))"
+    )
+    negative = sympy.Pow(size, -2, evaluate=False)
+    assert printer.doprint(negative) == (
+        "libdevice.pow((s).to(tl.float64), tl.full([], -2.0, tl.float64))"
+    )
+
+
+def test_cpp_and_python_printers_keep_index_types():
+    import sympy
+
+    from tensorplay.compiler.backends.stax.codegen.common import PythonPrinter
+    from tensorplay.compiler.backends.stax.codegen.cpp_utils import CppPrinter
+
+    size = sympy.Symbol("s", integer=True, nonnegative=True)
+    floor_expr = sympy.floor(sympy.Rational(6, 7) * size)
+    ceil_expr = sympy.ceiling(sympy.Rational(6, 7) * size)
+    cpp = CppPrinter()
+    assert cpp.doprint(size**0) == "1"
+    assert cpp.doprint(size**3) == "((s) * (s) * (s))"
+    assert "floor_divide_integral" in cpp.doprint(floor_expr)
+    assert "floor_divide_integral" in cpp.doprint(ceil_expr)
+    python = PythonPrinter()
+    assert python.doprint(floor_expr) == "((6*s) // 7)"
+    assert python.doprint(ceil_expr) == "(-(-(6*s) // 7))"

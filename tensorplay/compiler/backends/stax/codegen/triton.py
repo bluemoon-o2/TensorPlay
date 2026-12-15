@@ -7250,12 +7250,22 @@ class TritonPrinter(PythonPrinter):
 
     def _print_Pow(self, expr: sympy.Expr) -> str:
         base, exponent = expr.args
-        if exponent.is_Integer and 2 <= int(exponent) <= 16:
+        if exponent.is_Integer and 0 <= int(exponent) <= 64:
             # Triton tensors have no power operator, so a whole power in an
             # index expression is written as the repeated product it is.
+            if int(exponent) == 0:
+                return "1"
             printed = self._print(base)
             return "(" + "*".join(f"({printed})" for _ in range(int(exponent))) + ")"
-        return super()._print_Pow(expr)
+        float_type = self._get_scalar_float_type()
+
+        def as_float(arg: sympy.Expr) -> str:
+            if arg.is_Number:
+                return f"tl.full([], {float(arg)}, {float_type})"
+            # pyrefly: ignore [missing-attribute]
+            return f"({self._print(arg)}).to({float_type})"
+
+        return f"libdevice.pow({as_float(base)}, {as_float(exponent)})"
 
     def _print_PowByNatural(self, expr: sympy.Expr) -> str:
         float_type = self._get_scalar_float_type()

@@ -171,6 +171,46 @@ class CppPrinter(CXX11CodePrinter):
             return f"({self._print(item)})"
         return super().parenthesize(item, level, strict)
 
+    def _print_Pow(self, expr: sympy.Expr) -> str:
+        base, exponent = expr.args
+        if exponent.is_Integer and 0 <= int(exponent) <= 16:
+            # A whole power in a host index or arithmetic expression is the
+            # repeated product it stands for; std::pow would promote the
+            # integer to double and lose the index type.
+            if int(exponent) == 0:
+                return "1"
+            printed = self._print(base)
+            return "(" + " * ".join(f"({printed})" for _ in range(int(exponent))) + ")"
+        return super()._print_Pow(expr)
+
+    def _integer_quotient(self, expr: sympy.Expr):
+        numerator, denominator = sympy.fraction(sympy.together(expr.args[0]))
+        if denominator.is_Integer and int(denominator) > 0:
+            return numerator, int(denominator)
+        return None
+
+    def _print_floor(self, expr: sympy.Expr) -> str:
+        parts = self._integer_quotient(expr)
+        if parts is None:
+            return super()._print_floor(expr)
+        numerator, denominator = parts
+        printed = self.doprint(numerator)
+        return (
+            "tensorplay::generated::floor_divide_integral("
+            f"static_cast<int64_t>({printed}), static_cast<int64_t>({denominator}))"
+        )
+
+    def _print_ceiling(self, expr: sympy.Expr) -> str:
+        parts = self._integer_quotient(expr)
+        if parts is None:
+            return super()._print_ceiling(expr)
+        numerator, denominator = parts
+        printed = self.doprint(numerator)
+        return (
+            "(-tensorplay::generated::floor_divide_integral("
+            f"-static_cast<int64_t>({printed}), static_cast<int64_t>({denominator})))"
+        )
+
     def _print_ModularIndexing(self, expr: sympy.Expr) -> str:
         x, div, mod = expr.args
         x = self.doprint(x)

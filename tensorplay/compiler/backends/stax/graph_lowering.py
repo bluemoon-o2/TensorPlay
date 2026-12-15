@@ -1769,7 +1769,7 @@ class GraphLowering(Interpreter):
             del sizes[-1]
         return tuple(sizes)
 
-    def _fallback_symbolic_layout(self, node, realized_args):
+    def _fallback_symbolic_layout(self, node, realized_args, realized_kwargs=None):
         """Symbolic layouts for a call whose result layout is known by rule.
 
         A call handed to the framework has no lowering to compute its result
@@ -1844,6 +1844,62 @@ class GraphLowering(Interpreter):
             if len(sizes) != len(val.shape):
                 return None
             return [(sizes, contiguous_strides(sizes))]
+        if name == "pad":
+            if not _is_tensor(val) or not val.is_contiguous():
+                return None
+            if len(realized_args) < 2 or not isinstance(realized_args[0], IRNode):
+                return None
+            pad = realized_args[1]
+            if not isinstance(pad, (list, tuple)) or len(pad) % 2:
+                return None
+            input_sizes = list(realized_args[0].get_size())
+            if len(pad) > 2 * len(input_sizes):
+                return None
+            sizes = list(input_sizes)
+            for offset in range(len(pad) // 2):
+                axis = len(sizes) - 1 - offset
+                sizes[axis] = sizes[axis] + sympy.sympify(
+                    pad[2 * offset]
+                ) + sympy.sympify(pad[2 * offset + 1])
+            if len(sizes) != len(val.shape):
+                return None
+            return [(tuple(sizes), contiguous_strides(sizes))]
+        if name in ("softmax.default", "softmax", "_softmax"):
+            if not _is_tensor(val) or not val.is_contiguous():
+                return None
+            if not realized_args or not isinstance(realized_args[0], IRNode):
+                return None
+            sizes = tuple(realized_args[0].get_size())
+            if len(sizes) != len(val.shape):
+                return None
+            return [(sizes, contiguous_strides(sizes))]
+        if name in (
+            "adaptive_avg_pool2d.default",
+            "adaptive_avg_pool2d",
+            "_adaptive_avg_pool2d",
+        ):
+            if not _is_tensor(val) or not val.is_contiguous():
+                return None
+            if len(realized_args) < 2 or not isinstance(realized_args[0], IRNode):
+                return None
+            input_sizes = tuple(realized_args[0].get_size())
+            output_size = (
+                realized_args[1]
+                if len(realized_args) > 1
+                else (realized_kwargs or {}).get("output_size")
+            )
+            if isinstance(output_size, int):
+                spatial = (output_size, output_size)
+            elif isinstance(output_size, (list, tuple)) and len(output_size) == 2:
+                spatial = tuple(sympy.sympify(size) for size in output_size)
+            else:
+                return None
+            if len(input_sizes) < 2:
+                return None
+            sizes = (*input_sizes[:-2], *spatial)
+            if len(sizes) != len(val.shape):
+                return None
+            return [(sizes, contiguous_strides(sizes))]
         if name == "_quantized_packed_run.default":
             if not _is_tensor(val) or not val.is_contiguous():
                 return None
@@ -1892,7 +1948,9 @@ class GraphLowering(Interpreter):
         the receiver leads the inputs and the name is all there is to call by.
         """
 
-        symbolic_layout = self._fallback_symbolic_layout(node, realized_args)
+        symbolic_layout = self._fallback_symbolic_layout(
+            node, realized_args, kwargs
+        )
         from .op_lowerings import refuse_sized_from_sample
 
         refuse_sized_from_sample(node)

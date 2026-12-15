@@ -328,17 +328,19 @@ def embedding(input, weight, padding_idx=None, max_norm=None, norm_type=2.0, sca
 # Add more functionals as needed
 
 def dropout(input, p=0.5, training=True, inplace=False):
-    if _capturing() and not inplace:
-        captured = _capture_call(dropout, (input, p, training, inplace), {})
-        if captured is not None:
-            return captured
     if p < 0 or p > 1:
         raise ValueError("dropout probability has to be between 0 and 1, but got {}".format(p))
     # Nothing is dropped when the layer is not in training mode, so the input
     # is already the answer: handing it back avoids materialising a keep mask
-    # and a full copy of the tensor.
+    # and a full copy of the tensor.  It also keeps the traced value the same
+    # tensor the graph reads, so a later step cannot overwrite the caller's
+    # input through an opaque call result.
     if not training:
         return input
+    if _capturing() and not inplace:
+        captured = _capture_call(dropout, (input, p, training, inplace), {})
+        if captured is not None:
+            return captured
     if inplace:
         return tensorplay.dropout_(input, p, training)
     return _C.dropout(input, p, training)
