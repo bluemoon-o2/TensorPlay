@@ -261,7 +261,10 @@ def _fa3_backward_support_error(
     cum_seq_q: tensorplay.Tensor | None,
     window_size_left: int | None,
     window_size_right: int | None,
+    alibi_slopes: tensorplay.Tensor | None,
 ) -> str | None:
+    if alibi_slopes is not None:
+        return "alibi_slopes not supported"
     # FA3 backward ONLY supports fp16/bf16, NOT fp8
     if query.dtype == float8_e4m3fn:
         return (
@@ -624,6 +627,7 @@ def _fa3_flash_attention_backward_impl(
     scale: float | None = None,
     window_size_left: int | None = None,
     window_size_right: int | None = None,
+    alibi_slopes: tensorplay.Tensor | None = None,
 ):
     """FA3 implementation of _flash_attention_backward."""
     error = _fa3_backward_support_error(
@@ -637,6 +641,7 @@ def _fa3_flash_attention_backward_impl(
         cum_seq_q,
         window_size_left,
         window_size_right,
+        alibi_slopes,
     )
 
     if error is not None:
@@ -779,7 +784,8 @@ def _fa3_scaled_dot_product_flash_attention_backward_impl(
 ):
     """FA3 implementation of _scaled_dot_product_flash_attention_backward."""
     error = _fa3_backward_support_error(
-        grad_out, query, key, value, out, logsumexp, dropout_p, None, None, None
+        grad_out, query, key, value, out, logsumexp, dropout_p, None, None, None,
+        None,
     )
     if error is not None:
         raise RuntimeError(f"FA3 SDPA backward unsupported: {error}")

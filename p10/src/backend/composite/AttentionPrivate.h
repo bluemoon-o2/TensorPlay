@@ -733,7 +733,8 @@ inline std::tuple<Tensor, Tensor, Tensor> flash_backward(
     const Tensor& cum_seq_q, const Tensor& cum_seq_k, int64_t max_q,
     int64_t max_k, double dropout_p, bool is_causal, const Tensor& rng_state,
     const Tensor& unused, std::optional<double> scale,
-    std::optional<int64_t> window_size_left, std::optional<int64_t> window_size_right) {
+    std::optional<int64_t> window_size_left, std::optional<int64_t> window_size_right,
+    const std::optional<Tensor>& alibi_slopes) {
   (void)max_q, (void)max_k, (void)unused;
   if (!grad_out.defined()) return {Tensor(), Tensor(), Tensor()};
   NoGradScope no_grad;
@@ -744,10 +745,12 @@ inline std::tuple<Tensor, Tensor, Tensor> flash_backward(
   BlockSpec spec;
   spec.rule.window_left = window_size_left.value_or(-1);
   spec.rule.window_right = is_causal ? 0 : window_size_right.value_or(-1);
+  if (alibi_slopes.has_value()) spec.alibi = *alibi_slopes;
   std::optional<Generator> generator =
       generator_for(dropout_p, dropout_p > 0.0 ? read_seed(rng_state) : 0);
-  if (!packed && host_kernel_serves(query, key, value, spec.rule.window_left,
-                                    spec.rule.window_right, dropout_p)) {
+  if (!packed && !alibi_slopes.has_value() &&
+      host_kernel_serves(query, key, value, spec.rule.window_left,
+                         spec.rule.window_right, dropout_p)) {
     check_heads(query.size(2), key.size(2));
     auto [grad_q, grad_k, grad_v] =
         ::tensorplay::detail::redispatch__scaled_dot_product_flash_attention_for_cpu_backward_function(
@@ -770,7 +773,15 @@ inline std::tuple<Tensor, Tensor, Tensor> flash_backward(
   auto lse_for = [&](size_t, int64_t start, int64_t length) {
     return ops::slice(logsumexp, 1, start, start + length, 1);
   };
-  auto spec_for = [&](size_t, int64_t, int64_t) { return spec; };
+  auto spec_for = [&](size_t seq, int64_t, int64_t) {
+    BlockSpec entry = spec;
+    if (alibi_slopes.has_value()) {
+      entry.alibi = alibi_slopes->dim() == 2
+                        ? ops::select(*alibi_slopes, 0, static_cast<int64_t>(seq))
+                        : *alibi_slopes;
+    }
+    return entry;
+  };
   PackedGrads g = packed_backward(grad_out, query, key, value, out, bounds,
                                   lse_for, spec_for, s, dropout_p, generator);
   return {g.query, g.key, g.value};
@@ -1125,7 +1136,7 @@ inline std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward(
           ops::transpose(key, 1, 2), ops::transpose(value, 1, 2),
           ops::transpose(out, 1, 2), logsumexp, cum_seq_q, cum_seq_k, max_q,
           max_k, dropout_p, is_causal, philox_seed, philox_offset, scale,
-          std::nullopt, std::nullopt);
+          std::nullopt, std::nullopt, std::nullopt);
   return {ops::transpose(grad_q, 1, 2), ops::transpose(grad_k, 1, 2),
           ops::transpose(grad_v, 1, 2)};
 }

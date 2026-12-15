@@ -529,15 +529,16 @@ std::tuple<Tensor, Tensor, Tensor> flash_attention_backward_corex(
     int64_t max_k, double dropout_p, bool is_causal, const Tensor& rng_state,
     const Tensor& unused, std::optional<double> scale,
     std::optional<int64_t> window_size_left,
-    std::optional<int64_t> window_size_right) {
+    std::optional<int64_t> window_size_right,
+    const std::optional<Tensor>& alibi_slopes) {
   const int64_t left = window_size_left.value_or(-1);
   const int64_t right = is_causal ? 0 : window_size_right.value_or(-1);
   const bool plain_window = left < 0 && (right < 0 || right == 0);
   const bool causal = (right == 0);
 
   if (grad_out.defined() && !cum_seq_q.defined() && !cum_seq_k.defined() &&
-      plain_window && query.dim() == 4 && key.dim() == 4 && value.dim() == 4 &&
-      dropout_p >= 0.0 && dropout_p < 1.0) {
+      !alibi_slopes.has_value() && plain_window && query.dim() == 4 &&
+      key.dim() == 4 && value.dim() == 4 && dropout_p >= 0.0 && dropout_p < 1.0) {
     const int64_t B = query.size(0);
     const int64_t Sq = query.size(1);
     const int64_t Hq = query.size(2);
@@ -581,7 +582,7 @@ std::tuple<Tensor, Tensor, Tensor> flash_attention_backward_corex(
   return composite::attention::flash_backward(
       grad_out, query, key, value, out, logsumexp, cum_seq_q, cum_seq_k, max_q,
       max_k, dropout_p, is_causal, rng_state, unused, scale, window_size_left,
-      window_size_right);
+      window_size_right, alibi_slopes);
 }
 
 }  // namespace

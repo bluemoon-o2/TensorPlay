@@ -199,7 +199,10 @@ def _fa4_backward_support_error(
     logsumexp: tensorplay.Tensor,
     dropout_p: float,
     cum_seq_q: tensorplay.Tensor | None,
+    alibi_slopes: tensorplay.Tensor | None,
 ) -> str | None:
+    if alibi_slopes is not None:
+        return "alibi_slopes not supported"
     if dropout_p != 0.0:
         return "dropout_p must be 0"
     error = _fa4_common_support_error(
@@ -427,6 +430,7 @@ def _fa4_flash_attention_backward_impl(
     scale: float | None = None,
     window_size_left: int | None = None,
     window_size_right: int | None = None,
+    alibi_slopes: tensorplay.Tensor | None = None,
 ):
     error = _fa4_backward_support_error(
         grad_out,
@@ -437,6 +441,7 @@ def _fa4_flash_attention_backward_impl(
         logsumexp,
         dropout_p,
         cum_seq_q,
+        alibi_slopes,
     )
     if error is not None:
         raise RuntimeError(f"FA4 flash_attention backward unsupported: {error}")
@@ -543,6 +548,7 @@ def _fa4_scaled_dot_product_flash_attention_backward_impl(
         out,
         logsumexp,
         dropout_p,
+        None,
         None,
     )
     if error is not None:
