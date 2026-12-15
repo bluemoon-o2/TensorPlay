@@ -438,7 +438,7 @@ inline std::tuple<Tensor, Tensor> native_mha_composite(
 
 // The widest head the fused device tiles are shaped for.  A wider head has no
 // tile to land in, so it stays on the composed reference.
-inline constexpr int64_t kFusedMaxHeadDim = 128;
+inline constexpr int64_t kFusedMaxHeadDim = 256;
 // The head width the fused wide-precision schedule holds on the chip in one
 // tile.  A wider head would need a tile that does not fit a block's shared
 // memory, and a narrower one is left to the schedule that materialises its

@@ -58,6 +58,26 @@ def test_grouped_call_matches_the_repeated_operands(
     assert _relative_error(got, want) <= tolerance
 
 
+@pytest.mark.parametrize("dtype", [tp.float16, tp.bfloat16])
+@pytest.mark.parametrize("width", [192, 256])
+def test_grouped_call_wide_heads_matches_the_repeated_operands(dtype, width):
+    generator = tp.Generator()
+    generator.manual_seed(13)
+    query_heads, key_heads, length = 8, 2, 16
+    shape_q = [1, query_heads, length, width]
+    shape_kv = [1, key_heads, length, width]
+    q = tp.randn(shape_q, generator=generator, device="cuda", dtype=dtype)
+    k = tp.randn(shape_kv, generator=generator, device="cuda", dtype=dtype)
+    v = tp.randn(shape_kv, generator=generator, device="cuda", dtype=dtype)
+
+    got = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+    repeated_k, repeated_v = _expanded(q, k, v)
+    want = F.scaled_dot_product_attention(q, repeated_k, repeated_v, is_causal=True)
+
+    tolerance = 5e-2 if dtype == tp.bfloat16 else 1e-2
+    assert _relative_error(got, want) <= tolerance
+
+
 def test_grouped_gradients_reach_the_key_and_value_once_per_query_head():
     """A repeated key head collects the sum over the query heads it serves."""
     generator = tp.Generator()

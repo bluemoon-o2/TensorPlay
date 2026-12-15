@@ -3460,7 +3460,7 @@ def embedding_bag(
 
 # The widest head the fused attention tiles are shaped for.  A wider head has
 # no tile to land in and stays on the composed reference.
-_FUSED_MAX_HEAD_DIM = 128
+_FUSED_MAX_HEAD_DIM = 256
 
 # Element types the fused cpu attention kernel computes in.
 _CPU_FUSED_DTYPES = frozenset(

@@ -2760,9 +2760,9 @@ Tensor sdpa_kernel_cuda_plain(const Tensor& query, const Tensor& key,
 
   constexpr int kThreads = 256;
 
-  // Default (impl=0) routing: fp16/bf16 with head_dim 32/64/96/128 takes the
-  // tensor-core flash path, which beats the warp-per-row kernel on compact
-  // GPUs; every other supported dtype at head_dim <= 128 keeps the
+  // Default (impl=0) routing: fp16/bf16 with head_dim 32/64/96/128/192/256
+  // takes the tensor-core flash path, which beats the warp-per-row kernel on
+  // compact GPUs; every other supported dtype at head_dim <= 128 keeps the
   // warp-per-row flash kernel, avoiding the naive kernel's float32 upcast.
   // The naive row-per-block kernel stays as the fallback for wider heads.
   auto route = [&]() {
@@ -2770,7 +2770,7 @@ Tensor sdpa_kernel_cuda_plain(const Tensor& query, const Tensor& key,
         (dtype == DType::Float16 || dtype == DType::BFloat16) &&
         (D == 64 || D == 96 || D == 128
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
-         || D == 32
+         || D == 32 || D == 192 || D == 256
 #endif
         )
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
@@ -2785,7 +2785,7 @@ Tensor sdpa_kernel_cuda_plain(const Tensor& query, const Tensor& key,
       TP_CUDA_CHECK(cudaDeviceGetAttribute(
           &major, cudaDevAttrComputeCapabilityMajor,
           getCurrentCUDAStream().device_index()));
-      tensor_cores_available = major >= (D == 32 ? 8 : 7);
+      tensor_cores_available = major >= ((D == 32 || D == 192 || D == 256) ? 8 : 7);
     }
 #endif
     if (impl == 0 && flash_tensor_core_dtype && tensor_cores_available) {
@@ -3027,7 +3027,8 @@ Tensor sdpa_kernel_cuda_plain(const Tensor& query, const Tensor& key,
   } else if (impl == 5 || impl == 6 || impl == 7) {
     bool supported_head_dim = D == 64 || D == 96 || D == 128;
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
-    supported_head_dim = supported_head_dim || D == 32;
+    supported_head_dim =
+        supported_head_dim || D == 32 || D == 192 || D == 256;
 #endif
     const bool wide_flash = dtype == DType::Float32 && (D == 64 || D == 128);
     if ((!wide_flash && dtype != DType::Float16 && dtype != DType::BFloat16) ||
@@ -3399,7 +3400,8 @@ std::tuple<Tensor, Tensor> sdpa_kernel_cuda_with_lse(
       ((query.dtype() == DType::Float32 &&
         (query.size(3) == 64 || query.size(3) == 128)) ||
        ((query.dtype() == DType::Float16 || query.dtype() == DType::BFloat16) &&
-        (query.size(3) == 64 || query.size(3) == 96 || query.size(3) == 128)));
+        (query.size(3) == 64 || query.size(3) == 96 || query.size(3) == 128 ||
+         query.size(3) == 192 || query.size(3) == 256)));
   if (impl == 0 && flash_head && key.dim() == 4 && value.dim() == 4 &&
       query.dtype() == key.dtype() && key.dtype() == value.dtype() &&
       query.shape() == key.shape() && key.shape() == value.shape()) {

@@ -11,6 +11,7 @@ import pytest
 
 import tensorplay as tp
 import tensorplay.nn.functional as F
+from tensorplay.nn.attention import SDPAParams, can_use_flash_attention
 
 pytestmark = pytest.mark.skipif(not tp.cuda.is_available(), reason="needs CUDA")
 
@@ -95,6 +96,62 @@ def test_the_pair_a_compiled_region_calls(shape, causal, dtype):
     ref = _attention_by_hand(q64, k64, v64, causal)
     want = tp.autograd.grad(ref, (q64, k64, v64), grad.double())
     assert ((out.double() - ref).abs().max() / ref.abs().max()).item() < TOLERANCE[dtype]
+    for name, a, b in zip("qkv", got, want):
+        assert a.dtype == dtype and a.shape == b.shape
+        err = ((a.double() - b).abs().max() / (b.abs().max() + 1e-6)).item()
+        assert err < TOLERANCE[dtype], (name, err)
+
+
+@pytest.mark.parametrize("width", [192, 256])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("dtype", [tp.float16, tp.bfloat16])
+def test_wide_head_public_attention_forward_backward(width, causal, dtype):
+    tp.manual_seed(0)
+    shape = (2, 2, 24, width)
+    q, k, v = (
+        tp.randn(*shape, device="cuda").to(dtype).requires_grad_(True)
+        for _ in range(3)
+    )
+    assert can_use_flash_attention(
+        SDPAParams(q.detach(), k.detach(), v.detach(), None, 0.0, causal, False))
+    out = F.scaled_dot_product_attention(q, k, v, is_causal=causal)
+    grad = tp.randn(*shape, device="cuda").to(dtype)
+    got = tp.autograd.grad(out, (q, k, v), grad)
+
+    q64, k64, v64 = (
+        t.detach().double().requires_grad_(True) for t in (q, k, v)
+    )
+    ref = _attention_by_hand(q64, k64, v64, causal)
+    want = tp.autograd.grad(ref, (q64, k64, v64), grad.double())
+    rel = ((out.double() - ref).abs().max() / (ref.abs().max() + 1e-6)).item()
+    assert rel < TOLERANCE[dtype], rel
+    for name, a, b in zip("qkv", got, want):
+        assert a.dtype == dtype and a.shape == b.shape
+        err = ((a.double() - b).abs().max() / (b.abs().max() + 1e-6)).item()
+        assert err < TOLERANCE[dtype], (name, err)
+
+
+@pytest.mark.parametrize("width", [192, 256])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("dtype", [tp.float16, tp.bfloat16])
+def test_wide_head_pair_a_compiled_region_calls(width, causal, dtype):
+    tp.manual_seed(0)
+    shape = (2, 2, 24, width)
+    q, k, v = _operands(shape, dtype, "interleaved")
+    ops = tp.ops.tp
+    out, lse = ops._scaled_dot_product_attention_with_lse(q, k, v, causal, 0)
+    assert lse.shape == shape[:3] and lse.dtype == tp.float32
+    grad = tp.randn(*shape, device="cuda").to(dtype)
+    got = ops._scaled_dot_product_attention_backward_with_lse(
+        grad, q, k, v, out, lse, causal, 0)
+
+    q64, k64, v64 = (
+        t.detach().double().requires_grad_(True) for t in (q, k, v)
+    )
+    ref = _attention_by_hand(q64, k64, v64, causal)
+    want = tp.autograd.grad(ref, (q64, k64, v64), grad.double())
+    rel = ((out.double() - ref).abs().max() / (ref.abs().max() + 1e-6)).item()
+    assert rel < TOLERANCE[dtype], rel
     for name, a, b in zip("qkv", got, want):
         assert a.dtype == dtype and a.shape == b.shape
         err = ((a.double() - b).abs().max() / (b.abs().max() + 1e-6)).item()
