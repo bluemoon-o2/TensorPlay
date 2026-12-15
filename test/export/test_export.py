@@ -83,25 +83,33 @@ def test_export_rejects_data_dependent_control_flow():
         tp_export.export(fn, tp.ones(3))
 
 
-def test_export_has_one_capture_and_refuses_the_other_name_for_it():
-    """Two names for one capture would make one of them a silent no-op.
-
-    The capture behind ``export`` records one execution and refuses the
-    constructs a bytecode-evaluating capture would resume across, so asking
-    for the latter is refused rather than answered with the former.
-    """
+def test_export_supports_strict_and_non_strict_capture():
+    """Both capture names record the same user program."""
 
     def fn(x):
         return x * 2
 
-    program = tp_export.export(fn, tp.ones(3), strict=False)
-    assert program(tp.ones(3)).tolist() == [2.0, 2.0, 2.0]
+    x = tp.ones(3)
+    program = tp_export.export(fn, x, strict=False)
+    assert program(x).tolist() == [2.0, 2.0, 2.0]
 
-    with pytest.raises(GraphCaptureError, match="strict=True"):
-        tp_export.export(fn, tp.ones(3), strict=True)
+    strict_program = tp_export.export(fn, x, strict=True)
+    assert strict_program(x).tolist() == [2.0, 2.0, 2.0]
+    assert strict_program.graph_module.meta.get("frontend") == "frame"
 
     with pytest.raises(TypeError, match="strict must be a bool"):
-        tp_export.export(fn, tp.ones(3), strict=1)
+        tp_export.export(fn, x, strict=1)
+
+
+def test_strict_export_reports_python_side_effect_actions():
+    calls = []
+
+    def fn(x):
+        calls.append(x)
+        return x + 1
+
+    with pytest.raises(GraphCaptureError, match="side-effect actions"):
+        tp_export.export(fn, tp.ones(3), strict=True)
 
 
 def test_export_unrolls_iteration_over_a_fixed_extent():

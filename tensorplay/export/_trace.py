@@ -1168,6 +1168,8 @@ def _capture(
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
     dynamic_shapes: Any,
+    *,
+    strict: bool = False,
 ) -> ExportedProgram:
     from ..graph._pytree import tree_flatten
     from .dynamic_shapes import _check_dynamic_shapes, _combine_args
@@ -1198,9 +1200,29 @@ def _capture(
         symbolic_dims = SymbolicDims.from_spec(sample_inputs, normalized)
     tracer = ExportTracer(symbolic_dims=symbolic_dims)
     from tensorplay.compiler import _exporting_context
+    from tensorplay.graph import frame_frontend
 
+    use_frame = strict and frame_frontend.can_use_frame_frontend(model)
+    frame_runtime = None
     with _exporting_context():
-        graph_module = tracer.trace(model, sample_inputs=sample_inputs)
+        if use_frame:
+            frame_runtime = frame_frontend.make_runtime(tracer)
+            with frame_runtime.active(model) as target:
+                graph_module = tracer.trace(
+                    model if callable(getattr(model, "named_modules", None)) else target,
+                    sample_inputs=sample_inputs,
+                )
+            if frame_runtime.actions:
+                raise GraphCaptureError(
+                    "strict export cannot record Python-side-effect actions "
+                    f"({len(frame_runtime.actions)} actions); keep side effects "
+                    "outside the exported program"
+                )
+            frame_runtime.finalize_graph(graph_module)
+            if graph_module.root is not model:
+                graph_module.root = model
+        else:
+            graph_module = tracer.trace(model, sample_inputs=sample_inputs)
     attributes = _collect_attributes(model)
     _validate_graph(graph_module, attributes)
     placeholders = graph_module.graph.placeholders
@@ -1312,12 +1334,12 @@ def export(
         args/kwargs: example inputs binding argument defaults.
         dynamic_shapes: dimension specification per argument (dict, sequence,
             :class:`ShapesCollection`, or :class:`AdditionalInputs`).
-        strict: whether to select a capture that evaluates the program's
-            bytecode and resumes across graph breaks.  This build records one
-            execution of the program and refuses the constructs such a capture
-            would elide, so only ``strict=False`` names a capture that exists;
-            ``strict=True`` is refused rather than answered with a graph built
-            another way.
+        strict: select the frame-level capture when the program's Python
+            source is available.  The frame capture instruments calls and
+            attribute or container writes explicitly, so unsupported calls
+            become single opaque graph nodes and Python effects are reported
+            instead of being silently evaluated during a proxy run.  Programs
+            without inspectable source keep the ordinary export trace.
         preserve_module_call_signature: submodule paths whose call metadata is
             recorded in ``module_call_graph`` for module-level tooling.
     """
@@ -1326,13 +1348,6 @@ def export(
         raise TypeError(f"model must be callable, got {type(model).__name__}")
     if not isinstance(strict, bool):
         raise TypeError(f"strict must be a bool, got {type(strict).__name__}")
-    if strict:
-        raise GraphCaptureError(
-            "strict=True asks for a capture that evaluates the program's bytecode "
-            "and resumes across graph breaks; this build records one execution of "
-            "the program and refuses what such a capture would elide, so there is "
-            "no second capture to select. Call export with strict=False."
-        )
     if isinstance(model, object) and hasattr(model, "named_modules"):
         known = {name for name, _ in model.named_modules(remove_duplicate=True)}
         unknown = [p for p in preserve_module_call_signature if p not in known]
@@ -1341,7 +1356,7 @@ def export(
                 f"preserve_module_call_signature paths {sorted(unknown)} do not "
                 f"exist on the model; known: {sorted(known)}"
             )
-    program = _capture(model, args, kwargs, dynamic_shapes)
+    program = _capture(model, args, kwargs, dynamic_shapes, strict=strict)
     if preserve_module_call_signature:
         existing = {entry.fqn for entry in program.module_call_graph}
         program.module_call_graph.extend(
