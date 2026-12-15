@@ -1710,6 +1710,162 @@ class GraphLowering(Interpreter):
             return None
         return tuple(int(s) for s in cursor.stride())
 
+    def _broadcast_symbolic_sizes(self, left, right):
+        """The shape two shapes broadcast to, keeping symbolic extents."""
+
+        output = []
+        for x, y in reversed(list(itertools.zip_longest(reversed(left), reversed(right), fillvalue=sympy.S.One))):
+            if self.sizevars.is_size_one_or_false(y):
+                output.append(x)
+            elif self.sizevars.is_size_one_or_false(x):
+                output.append(y)
+            else:
+                self.sizevars.check_equals(x, y)
+                output.append(y if len(sympy.expand(y).free_symbols) < len(sympy.expand(x).free_symbols) else x)
+        return tuple(reversed(output))
+
+    def _matmul_symbolic_sizes(self, left, right):
+        """The result shape of a product of two values, keeping symbols."""
+
+        left = list(left)
+        right = list(right)
+        if not left or not right:
+            return None
+        if len(left) == 1 and len(right) == 1:
+            self.sizevars.check_equals(left[0], right[0])
+            return ()
+        left_1d = len(left) == 1
+        right_1d = len(right) == 1
+        if left_1d:
+            left = [sympy.S.One, *left]
+        if right_1d:
+            right = [*right, sympy.S.One]
+        self.sizevars.check_equals(left[-1], right[-2])
+        left_batch = left[:-2]
+        right_batch = right[:-2]
+        if left_batch and right_batch:
+            batch = self._broadcast_symbolic_sizes(left_batch, right_batch)
+        else:
+            batch = tuple(left_batch or right_batch)
+        sizes = list(batch) + [left[-2], right[-1]]
+        if left_1d:
+            del sizes[-2]
+        if right_1d:
+            del sizes[-1]
+        return tuple(sizes)
+
+    def _fallback_symbolic_layout(self, node, realized_args):
+        """Symbolic layouts for a call whose result layout is known by rule.
+
+        A call handed to the framework has no lowering to compute its result
+        shape, so its recorded example would otherwise fix every axis to the
+        size it had while the region was traced. The rules here express those
+        axes in terms of the operands instead, keeping an input's symbolic
+        extent symbolic through the call. One entry is returned for each tensor
+        output, in the order the outputs appear; a call with no rule still uses
+        its recorded layout with its operand extents guarded.
+        """
+
+        name = target_name(node.target)
+        val = node.meta.get("val")
+        if name == "_make_per_tensor_quantized_tensor.default":
+            if not _is_tensor(val) or not val.is_contiguous():
+                return None
+            if not realized_args or not isinstance(realized_args[0], IRNode):
+                return None
+            sizes = tuple(realized_args[0].get_size())
+            if len(sizes) != len(val.shape):
+                return None
+            return [(sizes, contiguous_strides(sizes))]
+        if name == "_quantized_weight_prepack.default":
+            outputs = val if isinstance(val, (list, tuple)) else (val,)
+            tensor_outputs = [v for v in outputs if _is_tensor(v)]
+            if len(tensor_outputs) != 2 or not all(
+                v.is_contiguous() for v in tensor_outputs
+            ):
+                return None
+            if not realized_args or not isinstance(realized_args[0], IRNode):
+                return None
+            weight_sizes = tuple(realized_args[0].get_size())
+            if not weight_sizes:
+                return None
+            out_features = weight_sizes[0]
+            reduction = sympy.S.One
+            for extent in weight_sizes[1:]:
+                reduction = reduction * extent
+            padded = ((reduction + 31) // 32) * 32
+            packed_sizes = (out_features, padded)
+            offsets_sizes = (out_features,)
+            return [
+                (packed_sizes, contiguous_strides(packed_sizes)),
+                (offsets_sizes, contiguous_strides(offsets_sizes)),
+            ]
+        if name in ("matmul.default", "matmul", "bmm.default", "mm.default"):
+            if not _is_tensor(val) or not val.is_contiguous():
+                return None
+            if len(realized_args) < 2 or not all(
+                isinstance(arg, IRNode) for arg in realized_args[:2]
+            ):
+                return None
+            sizes = self._matmul_symbolic_sizes(
+                realized_args[0].get_size(), realized_args[1].get_size()
+            )
+            if sizes is None or len(sizes) != len(val.shape):
+                return None
+            return [(sizes, contiguous_strides(sizes))]
+        if name in ("linear.default", "linear"):
+            if not _is_tensor(val) or not val.is_contiguous():
+                return None
+            if len(realized_args) < 2 or not all(
+                isinstance(arg, IRNode) for arg in realized_args[:2]
+            ):
+                return None
+            input_sizes = tuple(realized_args[0].get_size())
+            weight_sizes = tuple(realized_args[1].get_size())
+            if not input_sizes or len(weight_sizes) != 2:
+                return None
+            self.sizevars.check_equals(input_sizes[-1], weight_sizes[1])
+            sizes = (*input_sizes[:-1], weight_sizes[0])
+            if len(sizes) != len(val.shape):
+                return None
+            return [(sizes, contiguous_strides(sizes))]
+        if name == "_quantized_packed_run.default":
+            if not _is_tensor(val) or not val.is_contiguous():
+                return None
+            if len(realized_args) < 13 or not isinstance(realized_args[0], IRNode):
+                return None
+            input_node = realized_args[0]
+            weight_sizes = realized_args[6]
+            stride, padding, dilation, groups = realized_args[9:13]
+            if (
+                not isinstance(weight_sizes, (list, tuple))
+                or len(weight_sizes) != 2
+                or stride or padding or dilation
+                or int(groups) != 1
+            ):
+                return None
+            input_sizes = tuple(input_node.get_size())
+            if len(input_sizes) != 2 or len(val.shape) != 2:
+                return None
+            out_features = weight_sizes[0]
+            if not isinstance(out_features, sympy.Basic) and int(val.shape[1]) != int(out_features):
+                return None
+            sizes = (input_sizes[0], out_features)
+            return [(sizes, contiguous_strides(sizes))]
+        return None
+
+    @staticmethod
+    def _operand_symbols(tensor_args, other_args):
+        symbols = set()
+        for value in tensor_args:
+            for expression in (*value.get_size(), *value.get_stride()):
+                if isinstance(expression, sympy.Basic):
+                    symbols.update(expression.free_symbols)
+        for value in other_args:
+            if isinstance(value, sympy.Basic):
+                symbols.update(value.free_symbols)
+        return symbols
+
     def _make_fallback(self, node, kernel_name, realized_args, kwargs):
         """Describe a call that is run rather than written out.
 
@@ -1721,11 +1877,7 @@ class GraphLowering(Interpreter):
         the receiver leads the inputs and the name is all there is to call by.
         """
 
-        if self.shape_env is not None:
-            # Output metadata for a call-out is obtained from its example.
-            # Keep that metadata valid until symbolic inference covers it.
-            for symbol in tuple(self.shape_env.backed_var_to_val):
-                self.shape_env.guarding_hint_or_throw(symbol)
+        symbolic_layout = self._fallback_symbolic_layout(node, realized_args)
         from .op_lowerings import refuse_sized_from_sample
 
         refuse_sized_from_sample(node)
@@ -1748,6 +1900,15 @@ class GraphLowering(Interpreter):
         is_tensor = [isinstance(a, IRNode) for a in flat]
         tensor_args = [a for a in flat if isinstance(a, IRNode)]
         other_args = [a for a in flat if not isinstance(a, IRNode)]
+        if symbolic_layout is None and self.shape_env is not None:
+            # Output metadata for a call-out is obtained from its example.
+            # Guard only the extents this call reads until symbolic inference
+            # covers its result layout.
+            for symbol in sorted(
+                self._operand_symbols(tensor_args, other_args), key=str
+            ):
+                if symbol in self.shape_env.backed_var_to_val:
+                    self.shape_env.guarding_hint_or_throw(symbol)
 
         def unflatten(new_tensor_args, new_non_tensor_args):
             """Put the arguments back the way the call was written."""
@@ -1784,6 +1945,15 @@ class GraphLowering(Interpreter):
             layout = MultiOutputLayout(
                 device=_value_device(tensor_outputs[0]),
             )
+        elif symbolic_layout is not None:
+            sizes, strides = symbolic_layout[0]
+            layout = FixedLayout(
+                _value_device(tensor_outputs[0]),
+                tensor_outputs[0].dtype,
+                tuple(sizes),
+                tuple(strides),
+                0,
+            )
         else:
             layout = self._layout_of(
                 tensor_outputs[0], self._probed_strides(val, probed, tensor_outputs[0])
@@ -1799,6 +1969,8 @@ class GraphLowering(Interpreter):
         )
         kernel.origin_node = node
         kernel.probed_result = probed
+        if symbolic_layout is not None and not _is_tensor(val):
+            kernel.symbolic_output_layouts = tuple(symbolic_layout)
         # A method call that survives to the backend names its operation with
         # a string.  In-place tensor methods carry a trailing underscore: the
         # receiver is mutated and returned, which has to be recorded so memory
@@ -1830,8 +2002,11 @@ class GraphLowering(Interpreter):
         # lone tensor inside a returned tuple or list is an element of what
         # the call returns, and is taken out of it like any other.
         single_output = _is_tensor(val) and count_tensors(val) == 1
+        symbolic_layouts = getattr(kernel, "symbolic_output_layouts", None)
+        symbolic_output = 0
 
         def wrap(item, path):
+            nonlocal symbolic_output
             if _is_absent_tensor(item):
                 # An output the call was asked not to compute is no value.
                 return None
@@ -1840,13 +2015,25 @@ class GraphLowering(Interpreter):
                     # Boxed the way every value is, so that what holds this
                     # result is a place memory can be given.
                     return TensorBox.create(kernel)
-                strides = self._probed_strides(
-                    val,
-                    getattr(kernel, "probed_result", None),
-                    item,
-                    tuple(index for _, index in path),
-                )
-                out = MultiOutput(self._layout_of(item, strides), kernel, path)
+                if symbolic_layouts is not None and symbolic_output < len(symbolic_layouts):
+                    sizes, strides = symbolic_layouts[symbolic_output]
+                    symbolic_output += 1
+                    item_layout = FixedLayout(
+                        _value_device(item),
+                        item.dtype,
+                        tuple(sizes),
+                        tuple(strides),
+                        0,
+                    )
+                else:
+                    strides = self._probed_strides(
+                        val,
+                        getattr(kernel, "probed_result", None),
+                        item,
+                        tuple(index for _, index in path),
+                    )
+                    item_layout = self._layout_of(item, strides)
+                out = MultiOutput(item_layout, kernel, path)
                 out.origin_node = node
                 kernel.outputs.append(out)
                 return TensorBox.create(out)
@@ -2218,7 +2405,10 @@ class GraphLowering(Interpreter):
             self.graph_input_names.append(name)
             return example
 
-        if self.shape_env is None:
+        static_input = bool(
+            getattr(self.current_node, "meta", {}).get("aot_static_input", False)
+        )
+        if self.shape_env is None or static_input:
             sizes, strides = self.static_sizes_strides(example)
             offset = sympy.Integer(example.storage_offset())
         else:

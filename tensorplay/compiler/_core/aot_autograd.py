@@ -40,6 +40,7 @@ from tensorplay.graph._pytree import tree_flatten, tree_unflatten
 import tensorplay.random
 
 from .aot import partition_default, partition_min_cut
+from .subclass import flatten_output, flatten_values
 
 __all__ = [
     "aot_function",
@@ -210,6 +211,14 @@ def min_cut_rematerialization_partition(
 # ---------------------------------------------------------------------------
 
 
+def _mark_static_input_nodes(nodes: Sequence[Any], count: int) -> None:
+    """Mark the leading state inputs whose extents stay concrete."""
+
+    for node in list(nodes)[: max(0, int(count))]:
+        if not node.meta.get("is_backward", False):
+            node.meta["aot_static_input"] = True
+
+
 def _placeholders(tracer: DispatchTracer, values: Sequence[Any], prefix: str, *, backward: bool = False):
     nodes = []
     for index, value in enumerate(values):
@@ -235,6 +244,36 @@ class _TaggingTracer(DispatchTracer):
         self.native_shape_nodes = {}
         self.native_shape_values = {}
         self.static_autograd_metadata = False
+        self.static_tensors: set[int] = set()
+
+    def mark_static_prefix(self, values, count):
+        for value in list(values)[: max(0, int(count))]:
+            if _is_tensor(value):
+                self.static_tensors.add(value._impl_id)
+
+    def _operands_static(self, value):
+        if _is_tensor(value):
+            if self._producer(value) is None:
+                return True
+            return value._impl_id in self.static_tensors
+        if type(value).__name__ in ("SymInt", "SymBool", "SymFloat"):
+            is_symbolic = getattr(value, "is_symbolic", None)
+            return not (is_symbolic() if callable(is_symbolic) else False)
+        if isinstance(value, (tuple, list)):
+            return all(self._operands_static(item) for item in value)
+        if isinstance(value, dict):
+            return all(self._operands_static(item) for item in value.values())
+        return True
+
+    def _record_tensors(self, value, result):
+        if _is_tensor(value):
+            result.append(value)
+        elif isinstance(value, (tuple, list)):
+            for item in value:
+                self._record_tensors(item, result)
+        elif isinstance(value, dict):
+            for item in value.values():
+                self._record_tensors(item, result)
 
     def map_operands(self, value):
         if self.dynamic_shapes and isinstance(value, tensorplay.SymInt):
@@ -245,7 +284,16 @@ class _TaggingTracer(DispatchTracer):
 
     def record(self, func, args, kwargs, out):
         before = len(list(self.graph.nodes))
+        static = self.dynamic_shapes and self._operands_static(args) and self._operands_static(kwargs)
         node = super().record(func, args, kwargs, out)
+        if self.dynamic_shapes:
+            produced = []
+            self._record_tensors(out, produced)
+            for tensor in produced:
+                if static:
+                    self.static_tensors.add(tensor._impl_id)
+                else:
+                    self.static_tensors.discard(tensor._impl_id)
         if self.backward:
             for recorded in list(self.graph.nodes)[before:]:
                 recorded.meta["is_backward"] = True
@@ -396,29 +444,78 @@ def _detach_input_updates(
     return gm, pairs
 
 
-def _trace_forward(fn: Callable[..., Any], primals: Sequence[Any], decompositions):
+def _reconstruct_trace_args(plan: Any, flat_values: Sequence[Any]) -> list[Any]:
+    """Rebuild wrapper inputs for the traced run from their dense copies.
+
+    Rebuilding through ``__tensor_unflatten__`` may adjust the inner tensors'
+    ``requires_grad`` (a parameter subclass commonly marks its storage), so
+    the flags the dense copies were created with are restored afterwards.
+    The restored tensors are the ones the placeholders track.
+    """
+
+    flags = [bool(value.requires_grad) for value in flat_values if _is_tensor(value)]
+    outer = plan.rebuild_all(list(flat_values))
+    position = 0
+    for value in flat_values:
+        if _is_tensor(value):
+            if bool(value.requires_grad) != flags[position]:
+                value.requires_grad_(flags[position])
+            position += 1
+    return outer
+
+
+def _trace_forward(
+    fn: Callable[..., Any],
+    primals: Sequence[Any],
+    decompositions,
+    *,
+    dynamic_shapes: bool = False,
+    input_plan: Any = None,
+    flat_primals: Sequence[Any] | None = None,
+    static_prefix: int = 0,
+):
     # What is recorded is the operation and a description of each result, not
     # the result itself: the run that produces them holds them while it needs
     # them, and the graph they are written onto outlives that run. Keeping the
     # values on the nodes would leave a whole activation set reachable from a
     # graph that only ever gets asked about shapes, dtypes and strides.
-    tracer = DispatchTracer(record_values=False)
-    trace_primals = _trace_inputs(primals)
-    _placeholders(tracer, trace_primals, "primals")
-    with tensorplay.random.fork_rng(devices=_trace_devices(primals)):
-        with ProxyTensorDispatchMode(tracer, decompositions):
-            out = fn(*trace_primals)
-    flat_out, out_spec = tree_flatten(out)
+    if input_plan is None:
+        flat_primals, input_plan = flatten_values(list(primals))
+    tracer = _TaggingTracer(record_values=False, dynamic_shapes=dynamic_shapes)
+    mode_type = ProxyTensorDispatchMode
+    if dynamic_shapes:
+        from tensorplay.graph.experimental._symbolic_dispatch import SymbolicDispatchMode
+
+        mode_type = SymbolicDispatchMode
+    trace_primals = _trace_inputs(flat_primals)
+    primal_nodes = _placeholders(tracer, trace_primals, "primals")
+    if dynamic_shapes:
+        tracer.mark_static_prefix(trace_primals, static_prefix)
+        _mark_static_input_nodes(primal_nodes, static_prefix)
+    trace_args = _reconstruct_trace_args(input_plan, trace_primals)
+    with tensorplay.random.fork_rng(devices=_trace_devices(flat_primals)):
+        with mode_type(tracer, decompositions):
+            out = fn(*trace_args)
+    flat_out, out_plan = flatten_output(out)
     tracer.graph.output(tuple(tracer.map_value(v) for v in flat_out))
     tracer.graph.eliminate_dead_code()
     tracer._tracked.clear()
-    return GraphModule(tracer.root, tracer.graph), out_spec, flat_out
+    return GraphModule(tracer.root, tracer.graph), out_plan, flat_out
 
 
-def _trace_joint(fn: Callable[..., Any], primals: Sequence[Any], decompositions, *, dynamic_shapes=False):
+def _trace_joint(
+    fn: Callable[..., Any],
+    primals: Sequence[Any],
+    decompositions,
+    *,
+    dynamic_shapes=False,
+    input_plan: Any = None,
+    flat_primals: Sequence[Any] | None = None,
+    static_prefix: int = 0,
+):
     """Trace forward + backward into one tagged joint graph.
 
-    Returns ``(joint, out_spec, flat_out, num_fwd_outputs, trace_primals,
+    Returns ``(joint, out_plan, flat_out, num_fwd_outputs, trace_primals,
     tangent_examples, tangent_names, diff_outputs)``.  Tangent placeholders
     are created once the forward outputs are known and placed ahead of every
     operator node.  Their names and the outputs they stand for travel back
@@ -438,8 +535,14 @@ def _trace_joint(fn: Callable[..., Any], primals: Sequence[Any], decompositions,
         from tensorplay.graph.experimental._symbolic_dispatch import SymbolicDispatchMode
 
         mode_type = SymbolicDispatchMode
-    trace_primals = _trace_inputs(primals)
+    if input_plan is None:
+        flat_primals, input_plan = flatten_values(list(primals))
+    trace_primals = _trace_inputs(flat_primals)
     primal_nodes = _placeholders(tracer, trace_primals, "primals")
+    if dynamic_shapes:
+        tracer.mark_static_prefix(trace_primals, static_prefix)
+        _mark_static_input_nodes(primal_nodes, static_prefix)
+    trace_args = _reconstruct_trace_args(input_plan, trace_primals)
     diff_inputs = [p for p in trace_primals if _is_tensor(p) and p.requires_grad]
     # A traced program that reads a random value reads it at a position rather
     # than from a generator, so the position each pass starts from is what the
@@ -458,11 +561,11 @@ def _trace_joint(fn: Callable[..., Any], primals: Sequence[Any], decompositions,
         bwd_seed, bwd_base_offset = as_state((bwd_seed, bwd_base_offset))
         PhiloxStateTracker.record_state(fwd_seed, fwd_base_offset, "forward")
         PhiloxStateTracker.record_state(bwd_seed, bwd_base_offset, "backward")
-    with tensorplay.random.fork_rng(devices=_trace_devices(primals)):
+    with tensorplay.random.fork_rng(devices=_trace_devices(flat_primals)):
         with mode_type(tracer, decompositions):
             with tensorplay.enable_grad():
-                out = fn(*trace_primals)
-            flat_out, out_spec = tree_flatten(out)
+                out = fn(*trace_args)
+            flat_out, out_plan = flatten_output(out)
             # Settled before the backward runs: an operation that hands back
             # the very value it was given (a cast to the type it already has)
             # makes the backward's node the one that value stands for, and a
@@ -496,7 +599,7 @@ def _trace_joint(fn: Callable[..., Any], primals: Sequence[Any], decompositions,
     joint.meta["static_autograd_metadata"] = tracer.static_autograd_metadata
     return (
         joint,
-        out_spec,
+        out_plan,
         flat_out,
         len(fwd_values),
         trace_primals,
@@ -685,37 +788,50 @@ def aot_function(
     bw_compiler = bw_compiler or fw_compiler
     inference_compiler = inference_compiler or fw_compiler
     partition_fn = partition_fn or default_partition
+    flat_primals, input_plan = flatten_values(primals)
+    has_subclass_inputs = input_plan.has_wrapper
+    state_count = getattr(fn, "_tensorplay_state_input_count", 0)
+    flat_state_count = input_plan.flat_count(state_count) if state_count else 0
     needs_grad = tensorplay.is_grad_enabled() and any(
-        _is_tensor(p) and p.requires_grad for p in primals
+        _is_tensor(p) and p.requires_grad for p in flat_primals
     )
 
     if not needs_grad:
         input_updates: list[tuple[int, int]] = []
         with tensorplay.no_grad():
-            fw_module, out_spec, _ = _trace_forward(fn, primals, decompositions)
-            fw_module = _functionalize(fw_module, _trace_inputs(primals))
+            fw_module, out_plan, _ = _trace_forward(
+                fn,
+                primals,
+                decompositions,
+                dynamic_shapes=dynamic_shapes,
+                input_plan=input_plan,
+                flat_primals=flat_primals,
+                static_prefix=flat_state_count,
+            )
+            fw_module = _functionalize(fw_module, _trace_inputs(flat_primals))
             if not keep_inference_input_mutations:
                 fw_module, input_updates = _detach_input_updates(fw_module)
+        has_subclass = has_subclass_inputs or out_plan.has_wrapper
         # A caller that built this region from a module knows how many of the
         # leading arguments are the module's state rather than its inputs.
         # Freezing turns those into constants; the count travels on the graph
         # so the compiler does not have to guess which arguments are weights.
-        state_count = getattr(fn, "_tensorplay_state_input_count", 0)
-        if state_count:
-            fw_module._tensorplay_state_input_count = state_count
-        compiled_fw = inference_compiler(fw_module, primals)
+        if flat_state_count:
+            fw_module._tensorplay_state_input_count = flat_state_count
+        compiled_fw = inference_compiler(fw_module, flat_primals)
         from .api import _release_recorded_values
 
         _release_recorded_values(fw_module)
 
         def run_inference(*args: Any) -> Any:
+            run_args = args if not has_subclass_inputs else input_plan.unwrap_values(args)
             with tensorplay.no_grad():
-                produced = _call(compiled_fw, args)
+                produced = _call(compiled_fw, run_args)
                 if input_updates:
                     for argument, position in input_updates:
-                        args[argument].copy_(produced[position])
+                        run_args[argument].copy_(produced[position])
                     produced = produced[: len(produced) - len(input_updates)]
-                return tree_unflatten(list(produced), out_spec)
+                return out_plan.reconstruct(list(produced))
 
         run_inference._tensorplay_aot_graphs = (fw_module,)  # type: ignore[attr-defined]
         #: The callable a steady-state entry replays.  Everything between the
@@ -723,7 +839,7 @@ def aot_function(
         #: no-grad frame -- is bookkeeping the recording already stands for.
         #: A region whose forward writes back into its inputs is not one of
         #: those: the write is part of the call, so it keeps the full path.
-        if not input_updates:
+        if not input_updates and not has_subclass:
             run_inference._tensorplay_region_callable = (  # type: ignore[attr-defined]
                 compiled_fw
             )
@@ -733,9 +849,21 @@ def aot_function(
         run_inference._tensorplay_backward_codegen = None  # type: ignore[attr-defined]
         guard = getattr(compiled_fw, "_tensorplay_guard", None)
         if guard is not None:
-            run_inference._tensorplay_guard = guard
+            if has_subclass_inputs:
+                compiled_guard = guard
 
-        if not input_updates:
+                def inference_guard(*args):
+                    try:
+                        flat = input_plan.unwrap_values(args)
+                        return compiled_guard(*flat)
+                    except Exception:  # noqa: BLE001 - mismatch does not pass
+                        return False
+
+                run_inference._tensorplay_guard = inference_guard
+            else:
+                run_inference._tensorplay_guard = guard
+
+        if not input_updates and not has_subclass:
             run_inference._replay_entry = (  # type: ignore[attr-defined]
                 lambda *, head, nargs: _native_replay_entry(
                     run_inference, head, nargs, writes_history=False
@@ -745,7 +873,7 @@ def aot_function(
 
     (
         joint,
-        out_spec,
+        out_plan,
         flat_out,
         num_fwd,
         trace_primals,
@@ -753,14 +881,21 @@ def aot_function(
         _tangent_names,
         _diff_outputs,
     ) = _trace_joint(
-        fn, primals, decompositions, dynamic_shapes=dynamic_shapes
+        fn,
+        primals,
+        decompositions,
+        dynamic_shapes=dynamic_shapes,
+        input_plan=input_plan,
+        flat_primals=flat_primals,
+        static_prefix=flat_state_count,
     )
+    has_subclass = has_subclass_inputs or out_plan.has_wrapper
     static_autograd_metadata = joint.meta.get("static_autograd_metadata", False)
     joint = _functionalize(
         joint, _trace_inputs(trace_primals) + [t.clone() for t in tangents]
     )
     diff_out_mask = [_is_tensor(o) and o.requires_grad for o in flat_out]
-    grad_mask = [_is_tensor(p) and p.requires_grad for p in primals]
+    grad_mask = [_is_tensor(p) and p.requires_grad for p in trace_primals]
     # Which differentiable inputs the program reached.  One it never read has
     # no gradient, and the backward graph produces nothing for it: its results
     # are the gradients of the reached inputs alone, in input order.
@@ -935,21 +1070,28 @@ def aot_function(
                 ctx.diff_output_metas = None
             return out
 
+    # A region with non-differentiable tensor outputs attaches its autograd
+    # history through the Python path, which skips the marked outputs.
+    CompiledFunction._tensorplay_python_apply = any(
+        _is_tensor(o) and not o.requires_grad for o in flat_out
+    )
+
     def run_training(*args: Any) -> Any:
+        run_args = args if not has_subclass_inputs else input_plan.unwrap_values(args)
         if not tensorplay.is_grad_enabled():
             # Called under no_grad after a training compile: the forward graph
             # alone produces the outputs.
-            outputs = _call(compiled_fw, [args[i] for i in fw_input_order])
+            outputs = _call(compiled_fw, [run_args[i] for i in fw_input_order])
             if len(outputs) < num_fwd:
                 raise AssertionError(
                     "compiled forward returned fewer outputs than the trace "
                     f"promised: expected at least {num_fwd}, got {len(outputs)}"
                 )
-            return tree_unflatten(list(outputs[:num_fwd]), out_spec)
-        user = CompiledFunction.apply(*args)
+            return out_plan.reconstruct(list(outputs[:num_fwd]))
+        user = CompiledFunction.apply(*run_args)
         if not isinstance(user, tuple):
             user = (user,)
-        return tree_unflatten(list(user), out_spec)
+        return out_plan.reconstruct(list(user))
 
     run_training._tensorplay_aot_graphs = (joint, fw_module, bw_module)  # type: ignore[attr-defined]
     #: A training call is a forward followed, one step later, by its backward:
@@ -957,7 +1099,7 @@ def aot_function(
     #: writes, which a replay cannot stand in for.  The bookkeeping around the
     #: region -- specialization lookup, argument binding, the guard -- is the
     #: same bookkeeping an inference call skips, so the same entry serves it.
-    if not input_updates:
+    if not input_updates and not has_subclass:
         run_training._replay_entry = (  # type: ignore[attr-defined]
             lambda *, head, nargs: _native_replay_entry(
                 run_training, head, nargs, writes_history=True
@@ -970,17 +1112,38 @@ def aot_function(
     # metadata. Their saved sizes require a new joint graph when changed.
     metadata = tuple(
         (i, tuple(value.shape), tuple(value.stride()))
-        for i, value in enumerate(primals) if _is_tensor(value)
+        for i, value in enumerate(flat_primals) if _is_tensor(value)
     )
 
+    def flat_guard_args(args):
+        return args if not has_subclass_inputs else input_plan.unwrap_values(args)
+
     def training_guard(*args):
-        return all(
-            tuple(args[i].shape) == shape and tuple(args[i].stride()) == stride
-            for i, shape, stride in metadata
-        ) and (guard is None or guard(*(args[i] for i in fw_input_order)))
+        try:
+            flat = flat_guard_args(args)
+            for i, shape, stride in metadata:
+                value = flat[i]
+                if (
+                    not _is_tensor(value)
+                    or tuple(value.shape) != shape
+                    or tuple(value.stride()) != stride
+                ):
+                    return False
+            return guard is None or guard(*(flat[i] for i in fw_input_order))
+        except Exception:  # noqa: BLE001 - a mismatched call does not pass the guard
+            return False
+
+    def dynamic_training_guard(*args):
+        if guard is None:
+            return True
+        try:
+            flat = flat_guard_args(args)
+            return guard(*(flat[i] for i in fw_input_order))
+        except Exception:  # noqa: BLE001 - a mismatched call does not pass the guard
+            return False
 
     run_training._tensorplay_guard = (
-        (lambda *args: guard is None or guard(*(args[i] for i in fw_input_order)))
+        dynamic_training_guard
         if dynamic_shapes and not static_autograd_metadata else training_guard
     )
     return run_training

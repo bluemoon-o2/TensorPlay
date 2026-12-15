@@ -10628,6 +10628,23 @@ class FallbackKernel(ExternKernelAlloc):
         non_tensor_args = result.non_tensor_args
         unflatten_args = result.unflatten_args
         unbacked_bindings = result.unbacked_bindings
+        symbolic_layout = None
+        current_node = getattr(V.graph, "current_node", None)
+        derive_layout = getattr(V.graph, "_fallback_symbolic_layout", None)
+        if current_node is not None and derive_layout is not None:
+            symbolic_layout = derive_layout(current_node, tuple(tensor_args))
+
+        def output_layout(output, tensor_index):
+            if symbolic_layout is not None and tensor_index < len(symbolic_layout):
+                sizes, strides = symbolic_layout[tensor_index]
+                return FixedLayout(
+                    output.device,
+                    output.dtype,
+                    tuple(sizes),
+                    tuple(strides),
+                    0,
+                )
+            return cls.tensor_to_layout(output)
 
         device = cls.find_device(tensor_args, example_output)
         if device is None:
@@ -10655,7 +10672,7 @@ class FallbackKernel(ExternKernelAlloc):
 
         packed = FallbackKernel(
             layout=(
-                cls.tensor_to_layout(example_output)
+                output_layout(example_output, 0)
                 if isinstance(example_output, tp.Tensor)
                 else MultiOutputLayout(device=device)
             ),
@@ -10677,7 +10694,10 @@ class FallbackKernel(ExternKernelAlloc):
         # A call that returns several values returns a structure, and each
         # tensor in it is a result of its own: a buffer that says where in the
         # structure it sits, read out of what the call handed back.
+        tensor_index = 0
+
         def generate_output(output, indices):
+            nonlocal tensor_index
             if isinstance(output, (list, tuple)):
                 return type(output)(
                     generate_output(item, [*indices, (type(output), i)])
@@ -10689,7 +10709,9 @@ class FallbackKernel(ExternKernelAlloc):
                     for key, item in output.items()
                 }
             if isinstance(output, tp.Tensor):
-                return MultiOutput(cls.tensor_to_layout(output), packed, indices)
+                layout = output_layout(output, tensor_index)
+                tensor_index += 1
+                return MultiOutput(layout, packed, indices)
             if output is None or isinstance(output, (int, float, bool)):
                 return output
             raise AssertionError(

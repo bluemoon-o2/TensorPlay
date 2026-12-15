@@ -2654,7 +2654,7 @@ def lower_transpose(x, d0, d1):
     return lower_permute(x, dims)
 
 
-@register("t.default")
+@register("t.default", "numpy_T.default")
 def lower_t(x):
     return lower_permute(x, list(reversed(range(len(x.get_size())))))
 
@@ -9512,7 +9512,7 @@ def _is_complex_op(a: Any) -> Any:
     return _is_complex(a.get_dtype())
 
 
-@register_lowering(tp_ops.sym_size.int)
+@register_lowering(tp_ops.sym_size.int, type_promotion_kind=None)
 def sym_size(a: Any, dim: Any) -> Any:
     """How long an axis is, as a number rather than as a value.
 
@@ -9524,7 +9524,7 @@ def sym_size(a: Any, dim: Any) -> Any:
     return a.get_size()[dim]
 
 
-@register_lowering(tp_ops.sym_stride.int)
+@register_lowering(tp_ops.sym_stride.int, type_promotion_kind=None)
 def sym_stride(a: Any, dim: Any) -> Any:
     """How far apart an axis's elements are, as a number rather than as a value.
 
@@ -9535,7 +9535,7 @@ def sym_stride(a: Any, dim: Any) -> Any:
     return a.get_stride()[dim]
 
 
-@register_lowering(tp_ops.sym_numel.default)
+@register_lowering(tp_ops.sym_numel.default, type_promotion_kind=None)
 def sym_numel(a: Any) -> Any:
     """How many positions a value has, as a number rather than as a read.
 

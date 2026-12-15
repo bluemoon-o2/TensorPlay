@@ -439,7 +439,16 @@ class Function(metaclass=FunctionMeta):
                 break
 
         # ---- C++ boundary: ONE crossing ----
-        if _APPLY_ALL is not None and flat and not kwargs and grad_enabled:
+        # Outputs that exclude some tensor slots from tracking need the
+        # Python attachment path, which honors the marked output set.
+        python_apply = getattr(cls, "_tensorplay_python_apply", False)
+        if (
+            _APPLY_ALL is not None
+            and flat
+            and not kwargs
+            and grad_enabled
+            and not python_apply
+        ):
             direct_backward = getattr(cls, "_tensorplay_direct_backward", False)
             applied = _APPLY_ALL(
                 _Context,
@@ -464,6 +473,7 @@ class Function(metaclass=FunctionMeta):
         fast = (
             _FAST_GRAPH and _RUN_FWD is not None and _FAST_ATTACH
             and flat and not kwargs and grad_enabled
+            and not python_apply
         )
 
         ctx = _Context()

@@ -83,9 +83,23 @@ def _stride_signature(value: Any, *, dynamic: bool) -> tuple[Any, ...]:
     return tuple(inferred)
 
 
+_TENSOR_TYPE: Any = None
+
+
+def _is_tensor_value(value: Any) -> bool:
+    """Whether ``value`` is a tensor, including subclasses defined by callers."""
+
+    global _TENSOR_TYPE
+    if _TENSOR_TYPE is None:
+        import tensorplay
+
+        _TENSOR_TYPE = tensorplay.Tensor
+    return isinstance(value, _TENSOR_TYPE)
+
+
 def _tensor_signature(value: Any, *, dynamic: bool) -> tuple[Any, ...] | None:
     module_name = type(value).__module__
-    if not module_name.startswith("tensorplay"):
+    if not module_name.startswith("tensorplay") and not _is_tensor_value(value):
         return None
     shape = getattr(value, "shape", None)
     if callable(shape):
@@ -249,7 +263,7 @@ def _grad_state_component() -> tuple[Any, ...]:
 def _quick_value_signature(value: Any, *, dynamic: bool) -> Any:
     """Build the hot-path guard key without repr-heavy metadata formatting."""
 
-    if type(value).__module__.startswith("tensorplay"):
+    if type(value).__module__.startswith("tensorplay") or _is_tensor_value(value):
         shape = getattr(value, "shape", None)
         try:
             shape_key = ("dynamic", len(shape)) if dynamic else tuple(int(item) for item in shape)
@@ -318,7 +332,7 @@ def _arg_fingerprint(value: Any) -> Any:
     """
 
     module = type(value).__module__
-    if module.startswith("tensorplay"):
+    if module.startswith("tensorplay") or _is_tensor_value(value):
         try:
             version = value._version
         except RuntimeError:
@@ -2200,6 +2214,15 @@ def _adapt_backend_to_region(
         and getattr(compiler_fn, "supports_symbolic_shapes", False)
         and not graph_module.meta.get("static_shape_params")
     )
+    if symbolic_inference:
+        from .subclass import graph_uses_traceable_wrapper
+
+        # A wrapper's operator semantics live in its dispatch hook.  Lowering
+        # its graph directly would run the operator on the wrapper storage
+        # instead, so such a region goes through the autograd boundary that
+        # flattens wrappers into dense tensors.
+        if graph_uses_traceable_wrapper(graph_module, example_inputs, example_kwargs):
+            symbolic_inference = False
     if not _region_is_training(
         example_inputs, example_kwargs, graph_module
     ) and (not getattr(compiler_fn, "lowers_operator_graphs", False) or symbolic_inference):

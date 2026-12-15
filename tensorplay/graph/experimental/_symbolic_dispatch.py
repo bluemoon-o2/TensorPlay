@@ -3,12 +3,347 @@
 from __future__ import annotations
 
 import ast
+import contextvars
 import operator
+import threading
+from typing import Any
 
 import tensorplay as tp
 
 from ._dispatch_trace import ProxyTensorDispatchMode
 from ..interpreter import Interpreter
+
+
+# ---------------------------------------------------------------------------
+# Python-visible metadata while a dispatcher trace is recording
+# ---------------------------------------------------------------------------
+#
+# A dispatcher trace runs the decorated program on real tensors, so a Python
+# decomposition that reads ``tensor.shape`` or passes the result to a
+# shape-taking method would otherwise bake the example's extents into the
+# graph.  While a symbolic trace is active, shape reads on tracked tensors
+# yield symbolic sizes and shape-taking methods route symbolic arguments
+# through the operator contract, so the recorded graph expresses the shape in
+# terms of the inputs instead of the example.
+
+_ACTIVE_MODES: contextvars.ContextVar[tuple[Any, ...]] = contextvars.ContextVar(
+    "tensorplay_symbolic_dispatch_modes", default=()
+)
+_HOOK_LOCK = threading.Lock()
+_HOOK_DEPTH = 0
+_HOOK_ORIGINALS: dict[str, Any] = {}
+
+
+def _current_symbolic_mode() -> "SymbolicDispatchMode | None":
+    stack = _ACTIVE_MODES.get()
+    return stack[-1] if stack else None
+
+
+def _contains_symbolic(value: Any) -> bool:
+    if isinstance(value, tp.SymInt):
+        return True
+    if isinstance(value, (tuple, list)):
+        return any(_contains_symbolic(item) for item in value)
+    if isinstance(value, dict):
+        return any(_contains_symbolic(item) for item in value.values())
+    return False
+
+
+def _symbolic_shape_of(mode: "SymbolicDispatchMode", value: Any) -> Any:
+    tracer = mode.tracer
+    try:
+        entry = tracer._tracked.get(value._impl_id)
+    except Exception:
+        return None
+    if entry is None:
+        return None
+    if not tracer.record_values and entry[0].expired():
+        return None
+    if value._impl_id in getattr(tracer, "static_tensors", ()):
+        return None
+    try:
+        rank = int(value.dim())
+    except Exception:
+        return None
+    return tp.Size(tuple(tp.ops.tp.sym_size.int(value, axis) for axis in range(rank)))
+
+
+def _as_sizes(value: Any) -> list[Any] | None:
+    if isinstance(value, (int, tp.SymInt)) and not isinstance(value, bool):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return None
+
+
+def _size_call_args(name: str, args: tuple[Any, ...], kwargs: dict[str, Any]):
+    key = {"reshape": "shape", "view": "size", "expand": "size", "repeat": "repeats"}.get(name)
+    if key is None:
+        return None
+    if kwargs:
+        if args or set(kwargs) != {key}:
+            return None
+        sizes = _as_sizes(kwargs[key])
+    elif len(args) == 1 and isinstance(args[0], (list, tuple)):
+        sizes = list(args[0])
+    else:
+        sizes = list(args)
+    if sizes is None:
+        return None
+    return sizes
+
+
+def _symbolic_method_call(name: str, self: Any, args: tuple[Any, ...], kwargs: dict[str, Any]):
+    if name in ("reshape", "view", "expand", "repeat"):
+        sizes = _size_call_args(name, args, kwargs)
+        if sizes is None:
+            return NotImplemented
+        packet = getattr(tp.ops.tp, name)
+        return packet.default(self, sizes)
+    if name in ("new_zeros", "new_empty", "new_ones", "new_full"):
+        if args and isinstance(args[0], (list, tuple)):
+            sizes = list(args[0])
+            rest = args[1:]
+        else:
+            sizes = list(args)
+            rest = ()
+        call_kwargs = dict(kwargs)
+        if rest:
+            if name == "new_full":
+                call_kwargs.setdefault("fill_value", rest[0])
+            else:
+                return NotImplemented
+        return getattr(tp.ops.tp, name).default(self, sizes, **call_kwargs)
+    if name == "as_strided":
+        if len(args) >= 2:
+            size, stride = args[0], args[1]
+            offset = args[2] if len(args) > 2 else kwargs.get("storage_offset")
+            return tp.ops.tp.as_strided.default(self, list(size), list(stride), offset)
+        return NotImplemented
+    if name == "__getitem__":
+        return _symbolic_index(self, args[0])
+    return NotImplemented
+
+
+def _symbolic_index(value: Any, index: Any):
+    items = index if isinstance(index, tuple) else (index,)
+    integer_types = (int, tp.SymInt)
+    if any(
+        isinstance(item, bool)
+        or not isinstance(item, (*integer_types, slice, type(None), type(Ellipsis)))
+        for item in items
+    ):
+        return NotImplemented
+    if any(
+        bound is not None and not isinstance(bound, integer_types)
+        for item in items
+        if isinstance(item, slice)
+        for bound in (item.start, item.stop, item.step)
+    ):
+        return NotImplemented
+    consumed = sum(item is not None and item is not Ellipsis for item in items)
+    if consumed > value.ndim or sum(item is Ellipsis for item in items) > 1:
+        return NotImplemented
+    ellipsis_axes = int(value.ndim) - consumed
+    axis = 0
+    for item in items:
+        if item is Ellipsis:
+            axis += ellipsis_axes
+        elif item is None:
+            value = tp.ops.tp.unsqueeze.default(value, axis)
+            axis += 1
+        elif isinstance(item, slice):
+            value = tp.ops.tp.slice.Tensor(
+                value,
+                axis,
+                item.start,
+                item.stop,
+                1 if item.step is None else item.step,
+            )
+            axis += 1
+        else:
+            value = tp.ops.tp.select.int(value, axis, item)
+    return value
+
+
+def _method_hook(name: str, original: Any) -> Any:
+    def method(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if _current_symbolic_mode() is not None and _contains_symbolic((args, kwargs)):
+            result = _symbolic_method_call(name, self, args, kwargs)
+            if result is not NotImplemented:
+                return result
+        return original.__get__(self, type(self))(*args, **kwargs)
+
+    method.__name__ = f"_symbolic_{name}"
+    return method
+
+
+def _factory_hook(name: str, original: Any) -> Any:
+    def factory(*args: Any, **kwargs: Any) -> Any:
+        if _current_symbolic_mode() is not None and _contains_symbolic((args, kwargs)):
+            result = _symbolic_factory_call(name, args, kwargs)
+            if result is not NotImplemented:
+                return result
+        return original(*args, **kwargs)
+
+    factory.__name__ = getattr(original, "__name__", name)
+    return factory
+
+
+def _symbolic_factory_call(name: str, args: tuple[Any, ...], kwargs: dict[str, Any]):
+    if name == "reshape":
+        if args:
+            input = args[0]
+            shape = args[1] if len(args) > 1 else kwargs.get("shape")
+        else:
+            input = kwargs.get("input")
+            shape = kwargs.get("shape")
+        sizes = _as_sizes(shape)
+        if input is None or sizes is None:
+            return NotImplemented
+        return tp.ops.tp.reshape.default(input, sizes)
+    if name in ("zeros", "ones", "empty"):
+        if kwargs.get("out") is not None:
+            return NotImplemented
+        if len(args) == 1 and isinstance(args[0], (list, tuple)):
+            sizes = list(args[0])
+        else:
+            sizes = list(args)
+        if not sizes:
+            sizes = [0]
+        call_kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k in ("dtype", "device", "pin_memory", "requires_grad")
+        }
+        device = call_kwargs.get("device")
+        if isinstance(device, str):
+            call_kwargs["device"] = tp.device(device)
+        if call_kwargs.get("dtype") is None:
+            call_kwargs.pop("dtype", None)
+        return getattr(tp.ops.tp, name).default(sizes, **call_kwargs)
+    if name == "full":
+        if kwargs.get("out") is not None:
+            return NotImplemented
+        if args:
+            size = args[0]
+            fill_value = args[1] if len(args) > 1 else kwargs.get("fill_value")
+        else:
+            size = kwargs.get("size")
+            fill_value = kwargs.get("fill_value")
+        sizes = _as_sizes(size)
+        if sizes is None:
+            return NotImplemented
+        call_kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k in ("dtype", "device", "pin_memory", "requires_grad")
+        }
+        device = call_kwargs.get("device")
+        if isinstance(device, str):
+            call_kwargs["device"] = tp.device(device)
+        if call_kwargs.get("dtype") is None:
+            call_kwargs.pop("dtype", None)
+        return tp.ops.tp.full.default(sizes, fill_value, **call_kwargs)
+    return NotImplemented
+
+
+def _size_hook(original: Any) -> Any:
+    def size(self: Any, *args: Any, **kwargs: Any) -> Any:
+        mode = _current_symbolic_mode()
+        if mode is not None:
+            if not args and not kwargs:
+                shape = _symbolic_shape_of(mode, self)
+                if shape is not None:
+                    return shape
+            elif len(args) == 1 and not kwargs:
+                dim = args[0]
+                if not isinstance(dim, bool) and isinstance(dim, int):
+                    rank = int(self.dim())
+                    if -rank <= dim < rank:
+                        shape = _symbolic_shape_of(mode, self)
+                        if shape is not None:
+                            return shape[dim % rank]
+        return original.__get__(self, type(self))(*args, **kwargs)
+
+    return size
+
+
+_original_shape_getter = tp.Tensor.__dict__["shape"]
+
+
+def _shape_hook(self: Any) -> Any:
+    mode = _current_symbolic_mode()
+    if mode is not None:
+        shape = _symbolic_shape_of(mode, self)
+        if shape is not None:
+            return shape
+    return _original_shape_getter.__get__(self, type(self))
+
+
+def _install_shape_hooks() -> None:
+    global _HOOK_DEPTH
+    with _HOOK_LOCK:
+        _HOOK_DEPTH += 1
+        if _HOOK_DEPTH != 1:
+            return
+        descriptors = {"shape": property(_shape_hook)}
+        descriptors["size"] = _size_hook(tp.Tensor.__dict__["size"])
+        for name in (
+            "reshape",
+            "view",
+            "expand",
+            "repeat",
+            "new_zeros",
+            "new_empty",
+            "new_ones",
+            "new_full",
+            "as_strided",
+            "__getitem__",
+        ):
+            descriptor = tp.Tensor.__dict__.get(name)
+            if descriptor is None:
+                continue
+            descriptors[name] = _method_hook(name, descriptor)
+        for name in ("reshape", "zeros", "ones", "full", "empty"):
+            original = getattr(tp, name, None)
+            if original is None:
+                continue
+            _HOOK_ORIGINALS[f"tensorplay.{name}"] = original
+            setattr(tp, name, _factory_hook(name, original))
+            try:
+                import tensorplay.functional as functional
+
+                functional_original = getattr(functional, name, None)
+                if functional_original is not None:
+                    _HOOK_ORIGINALS[f"functional.{name}"] = functional_original
+                    setattr(functional, name, _factory_hook(name, functional_original))
+            except Exception:
+                pass
+        for name, hook in descriptors.items():
+            _HOOK_ORIGINALS[f"Tensor.{name}"] = tp.Tensor.__dict__[name]
+            setattr(tp.Tensor, name, hook)
+
+
+def _uninstall_shape_hooks() -> None:
+    global _HOOK_DEPTH
+    with _HOOK_LOCK:
+        _HOOK_DEPTH -= 1
+        if _HOOK_DEPTH != 0:
+            return
+        try:
+            import tensorplay.functional as functional
+        except Exception:
+            functional = None
+        for name in list(_HOOK_ORIGINALS):
+            value = _HOOK_ORIGINALS.pop(name)
+            if name.startswith("Tensor."):
+                setattr(tp.Tensor, name.split(".", 1)[1], value)
+            elif name.startswith("functional."):
+                if functional is not None:
+                    setattr(functional, name.split(".", 1)[1], value)
+            elif name.startswith("tensorplay."):
+                setattr(tp, name.split(".", 1)[1], value)
 
 
 class SymbolicGraphInterpreter(Interpreter):
@@ -152,14 +487,23 @@ class SymbolicDispatchMode(ProxyTensorDispatchMode):
         if not hasattr(self, "_call_tokens"):
             self._call_tokens = []
             self._pending_calls = []
+            self._active_tokens = []
         self._call_tokens.append(_symbolic_call_mode.set(self))
+        self._active_tokens.append(_ACTIVE_MODES.set(_ACTIVE_MODES.get() + (self,)))
+        _install_shape_hooks()
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
         from tensorplay._ops import _symbolic_call_mode
 
-        _symbolic_call_mode.reset(self._call_tokens.pop())
-        super().__exit__(exc_type, exc_value, traceback)
+        try:
+            _symbolic_call_mode.reset(self._call_tokens.pop())
+        finally:
+            try:
+                _ACTIVE_MODES.reset(self._active_tokens.pop())
+            finally:
+                _uninstall_shape_hooks()
+                super().__exit__(exc_type, exc_value, traceback)
 
     def call_with_symbolic_args(self, func, args, kwargs):
         from ..node import map_aggregate

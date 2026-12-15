@@ -1088,14 +1088,44 @@ def _unwrap_callable(value: Any) -> tuple[Any, _CallableRecord | None]:
     return record.original, record
 
 
+def _restore_captured_module(module: Any) -> Any:
+    return module
+
+
+class _CapturedModule:
+    """Module view whose ``forward`` carries patched capture globals."""
+
+    def __init__(self, module: Any, forward: Any) -> None:
+        object.__setattr__(self, "_module", module)
+        object.__setattr__(self, "forward", forward)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self.forward(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        module = object.__getattribute__(self, "_module")
+        return getattr(module, name)
+
+    def __repr__(self) -> str:
+        return repr(object.__getattribute__(self, "_module"))
+
+    def __reduce__(self) -> Any:
+        return (_restore_captured_module, (object.__getattribute__(self, "_module"),))
+
+
 def _capture_root(root: Any) -> Any:
     if not any(_record_for(value) is not None for value in _callable_values(root)):
         return root
 
+    module_root = callable(getattr(root, "forward", None)) and callable(
+        getattr(root, "named_children", None)
+    )
     target = _callable_function(root)
     bound_instance = None
     if inspect.ismethod(root):
         bound_instance = root.__self__
+    elif module_root:
+        bound_instance = root
     if not builtins.isinstance(target, types.FunctionType):
         return root
 
@@ -1134,7 +1164,10 @@ def _capture_root(root: Any) -> Any:
     captured.__qualname__ = target.__qualname__
     captured.__doc__ = target.__doc__
     if bound_instance is not None:
-        return types.MethodType(captured, bound_instance)
+        bound_forward = types.MethodType(captured, bound_instance)
+        if module_root:
+            return _CapturedModule(bound_instance, bound_forward)
+        return bound_forward
     return captured
 
 
