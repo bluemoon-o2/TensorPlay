@@ -949,26 +949,6 @@ def aot_function(
 
     from tensorplay.autograd import Function
 
-    #: How many of a backward pass's own inputs the compiled backward reads.
-    #: The rest are the forward's inputs, attached so that a second
-    #: differentiation reaches the error below instead of silently finding no
-    #: gradient.  Both counts are fixed by the graph, so the node that carries
-    #: them is defined once per region rather than once per backward call.
-    backward_inputs = len(bw_module.graph.placeholders)
-
-    class CompiledFunctionBackward(Function):
-        @staticmethod
-        def forward(double_ctx, *args):
-            return _call(compiled_bw_box[0], list(args[:backward_inputs]))
-
-        @staticmethod
-        def backward(double_ctx, *args):
-            raise RuntimeError(
-                "Compiled regions do not support second-order gradients "
-                "(double backward). Run the function without compilation "
-                "to compute higher-order derivatives."
-            )
-
     class CompiledFunction(Function):
         @staticmethod
         def forward(ctx, *run_primals):
@@ -1046,10 +1026,59 @@ def aot_function(
                     compiled_bw_box[0], "_tensorplay_codegen", None
                 )
             if recording:
-                # The saved intermediates were computed without recording.
-                # Connect the first gradients to the original inputs so a
-                # second differentiation reaches the explicit error handler.
-                grads = iter(CompiledFunctionBackward.apply(*inputs, *primals_for_grad))
+                # A higher-order pass needs the first gradients to carry a
+                # differentiable path back to the primal inputs and incoming
+                # tangents.  Recompute the region on the live primals with
+                # autograd recording enabled and take the first derivative
+                # through the ordinary eager engine.  The partition's backward
+                # graph is traced for one derivative only, so running it here
+                # would drop the terms that flow through saved outputs.
+                with tensorplay.enable_grad():
+                    eager_outputs = fn(*primals_for_grad)
+                    eager_flat_out, _ = flatten_output(eager_outputs)
+                    eager_diff_outputs = [
+                        output
+                        for output, differentiable in zip(
+                            eager_flat_out, diff_out_mask
+                        )
+                        if differentiable
+                        and _is_tensor(output)
+                        and output.requires_grad
+                    ]
+                    target_positions = [
+                        index
+                        for index, (needed, primal) in enumerate(
+                            zip(grad_mask, primals_for_grad)
+                        )
+                        if needed and _is_tensor(primal) and primal.requires_grad
+                    ]
+                    target_primals = [
+                        primals_for_grad[index] for index in target_positions
+                    ]
+                    if eager_diff_outputs and target_primals:
+                        computed = tensorplay.autograd.grad(
+                            eager_diff_outputs,
+                            target_primals,
+                            tuple(diff_grads),
+                            allow_unused=True,
+                            create_graph=True,
+                        )
+                    else:
+                        computed = (None,) * len(target_primals)
+                computed_by_position = dict(zip(target_positions, computed))
+                reached_positions = [
+                    index
+                    for index, (needed, reached) in enumerate(
+                        zip(grad_mask, grad_reached)
+                    )
+                    if needed and reached
+                ]
+                grads = iter(
+                    [
+                        computed_by_position.get(index)
+                        for index in reached_positions
+                    ]
+                )
             else:
                 grads = iter(_call(compiled_bw_box[0], inputs))
             reached = iter(grad_reached)

@@ -77,7 +77,7 @@ def test_input_gradients():
 )
 @pytest.mark.parametrize("operation", ["sin", "exp", "composed"])
 @pytest.mark.parametrize("tangent_requires_grad", [False, True])
-def test_compiled_double_backward_reports_unsupported(
+def test_compiled_double_backward_matches_eager(
     backend, operation, tangent_requires_grad
 ):
     def fn(value):
@@ -87,18 +87,32 @@ def test_compiled_double_backward_reports_unsupported(
             return value.exp()
         return value.sin().exp()
 
-    value = tp.tensor([0.3, 0.7], requires_grad=True)
-    tangent = tp.tensor([0.5, 1.5], requires_grad=tangent_requires_grad)
-    expected, = tp.autograd.grad(fn(value), value, tangent, create_graph=True)
-    compiled = tp.compile(fn, backend=backend)
-    actual, = tp.autograd.grad(compiled(value), value, tangent, create_graph=True)
+    def derivatives(fn_to_run):
+        value = tp.tensor([0.3, 0.7], requires_grad=True)
+        tangent = tp.tensor([0.5, 1.5], requires_grad=tangent_requires_grad)
+        first, = tp.autograd.grad(
+            fn_to_run(value), value, tangent, create_graph=True
+        )
+        value_second, = tp.autograd.grad(
+            first.sum(), value, retain_graph=True, create_graph=True
+        )
+        tangent_second = None
+        if tangent_requires_grad:
+            tangent_second, = tp.autograd.grad(
+                first.sum(), tangent, retain_graph=True
+            )
+        return first, value_second, tangent_second
 
-    assert _max_diff(actual, expected) < 1e-6
-    assert actual.requires_grad
-    targets = (value, tangent) if tangent_requires_grad else (value,)
-    for target in targets:
-        with pytest.raises(RuntimeError, match="do not support second-order gradients"):
-            tp.autograd.grad(actual.sum(), target, retain_graph=True)
+    expected_first, expected_value, expected_tangent = derivatives(fn)
+    compiled = tp.compile(fn, backend=backend)
+    actual_first, actual_value, actual_tangent = derivatives(compiled)
+
+    assert _max_diff(actual_first, expected_first) < 1e-6
+    assert actual_first.requires_grad
+    assert _max_diff(actual_value, expected_value) < 1e-6
+    assert actual_value.requires_grad
+    if tangent_requires_grad:
+        assert _max_diff(actual_tangent, expected_tangent) < 1e-6
 
 
 def test_aot_graphs_are_operator_level():

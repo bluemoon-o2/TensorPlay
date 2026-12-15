@@ -152,11 +152,19 @@ def test_training_steady_state_accumulates_gradients_over_fresh_batches():
     )
 
 
-def test_training_region_keeps_refusing_second_order():
+def test_training_region_supports_second_order():
     f = _compiled(lambda x: x.sin())
     value = tp.tensor([0.3, 0.7], requires_grad=True)
     tangent = tp.tensor([0.5, 1.5])
+    expected, = tp.autograd.grad(value.sin(), value, tangent, create_graph=True)
+    expected_second, = tp.autograd.grad(
+        expected.sum(), value, retain_graph=True, create_graph=True
+    )
     actual, = tp.autograd.grad(f(value), value, tangent, create_graph=True)
     assert actual.requires_grad
-    with pytest.raises(RuntimeError, match="do not support second-order gradients"):
-        tp.autograd.grad(actual.sum(), value, retain_graph=True)
+    assert (actual - expected).abs().max().item() < 1e-6
+    actual_second, = tp.autograd.grad(
+        actual.sum(), value, retain_graph=True, create_graph=True
+    )
+    assert actual_second.requires_grad
+    assert (actual_second - expected_second).abs().max().item() < 1e-6
