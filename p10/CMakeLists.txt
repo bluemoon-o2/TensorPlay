@@ -8,6 +8,7 @@ set(P10_SOURCES
     src/DispatchStub.cpp
     src/PrivateUse1Hooks.cpp
     src/HostFallback.cpp
+    src/StableABI.cpp
     src/Exception.cpp
     src/FileCheck.cpp
     src/Generator.cpp

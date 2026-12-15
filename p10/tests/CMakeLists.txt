@@ -17,6 +17,7 @@ add_executable(p10_tests
     dtype_scalar.cpp
     tensor.cpp
     dispatch.cpp
+    stable_abi.cpp
     distributions.cpp
     generator.cpp
     exception.cpp
