@@ -1004,6 +1004,18 @@ class GraphLowering(Interpreter):
         ):
             return True
 
+        if (
+            not is_inference
+            and not config.conv_channels_last_float32_training
+            and all(
+                getattr(n.args[1].meta.get("val"), "dtype", None) == tp.float32
+                for n in conv_nodes
+                if len(n.args) > 1
+            )
+        ):
+            log.debug("Skip layout opt for a single-precision training region")
+            return False
+
         # A region holding little besides these calls is one where the layout
         # is not what the time goes on, so it is not chosen.
         if len(list(gm.graph.nodes)) >= 300 * nconv:

@@ -1435,6 +1435,13 @@ def channels_last_call(x, ndim: int, groups: int, transposed: bool) -> bool:
     mode = config.conv_channels_last_mode
     if groups > 1 and mode not in ("all", "depthwise", "grouped"):
         return False
+    if (
+        ir.get_device_type(x) == "cuda"
+        and not getattr(V.graph, "is_inference", False)
+        and not config.conv_channels_last_float32_training
+        and x.get_dtype() == tp.float32
+    ):
+        return False
     if V.graph.layout_opt:
         return True
     if transposed or ir.get_device_type(x) != "cuda":

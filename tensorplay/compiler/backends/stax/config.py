@@ -117,6 +117,15 @@ conv_channels_last_reduced_precision = (
 #   "all"       - every call, ungrouped ones included.
 conv_channels_last_mode = os.environ.get("TP_STAX_CONV_CHANNELS_LAST_MODE", "grouped")
 
+# Whether a single-precision training region chooses channels last.  Training
+# reads its parameters from row-major buffers and writes row-major gradients,
+# so the layout choice has to repack every filter before each step; at single
+# precision those copies weigh more than the engine difference, while
+# inference still decides from the region's own heuristic.
+conv_channels_last_float32_training = (
+    os.environ.get("TP_STAX_CONV_CHANNELS_LAST_FP32_TRAIN", "0") == "1"
+)
+
 # Whether strides are padded when the extents they belong to are symbolic.
 pad_dynamic_shapes = False
 

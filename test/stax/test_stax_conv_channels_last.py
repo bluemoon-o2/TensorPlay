@@ -141,3 +141,45 @@ def test_generic_convolution_backward_with_channels_last_operands(output_mask):
             assert tp.allclose(result, reference, rtol=1e-2, atol=3e-2)
         else:
             assert not result.defined()
+
+
+def test_float32_training_keeps_row_major_convolution_operands(monkeypatch):
+    from tensorplay.compiler.backends.stax.templates.select_algorithm import (
+        extern_kernels,
+    )
+
+    seen = []
+    convolution = extern_kernels.convolution
+
+    def recording(x, weight, *args, **kwargs):
+        seen.append(
+            (
+                x.is_contiguous(memory_format=tp.channels_last),
+                weight.is_contiguous(memory_format=tp.channels_last),
+            )
+        )
+        return convolution(x, weight, *args, **kwargs)
+
+    monkeypatch.setattr(extern_kernels, "convolution", recording)
+    net = nn.Sequential(
+        nn.Conv2d(96, 128, 3, padding=1),
+        nn.ReLU(),
+        nn.Conv2d(128, 96, 3, padding=1),
+    ).cuda()
+    x = tp.randn(2, 96, 4, 4, device="cuda")
+
+    net.eval().requires_grad_(False)
+    with tp.no_grad():
+        inference = tp.compile(net, strict_native=True)
+        inference(x)
+    assert seen and all(entry == (True, True) for entry in seen), seen
+
+    seen.clear()
+    net.train().requires_grad_(True)
+    training = tp.compile(net, strict_native=True)
+    training(x)
+    assert seen and all(entry == (False, False) for entry in seen), seen
+
+    seen.clear()
+    training(x)
+    assert seen and all(entry == (False, False) for entry in seen), seen
