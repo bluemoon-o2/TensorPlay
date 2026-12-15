@@ -19,7 +19,6 @@
 #include "Generator.h"
 #include "Scalar.h"
 #include "DType.h"
-#include "DTypeNames.h"
 #include "DistributionDispatch.h"
 #include "TypePromotion.h"
 #include "TypeProperties.h"
@@ -308,37 +307,8 @@ void check_floating_fill_dtype(const Tensor& self) {
 
 Tensor& uniform_inplace_kernel(Tensor& self, double from, double to,
                                std::optional<Generator> /*generator*/) {
-    const DType value_dtype = isComplexType(self.dtype())
-                                  ? toRealValueType(self.dtype())
-                                  : self.dtype();
-    if (!isFloatingType(value_dtype)) {
-        TP_THROW(NotImplementedError,
-                 "\"check_uniform_bounds\" not implemented for '",
-                 toString(self.dtype()), "'");
-    }
-    const char* dtype_name = distribution::bounds_dtype_name(value_dtype);
-    distribution::dispatch_dtype(value_dtype, [&](auto tag) {
-        using scalar_t = decltype(tag);
-        const double min = distribution::fp_dtype_lowest<scalar_t>();
-        const double max = distribution::fp_dtype_max<scalar_t>();
-        if (!(from >= min && from <= max)) {
-            TP_THROW(RuntimeError, "from is out of bounds for ", dtype_name);
-        }
-        if (!(to >= min && to <= max)) {
-            TP_THROW(RuntimeError, "to is out of bounds for ", dtype_name);
-        }
-        if (from > to) {
-            TP_THROW(RuntimeError,
-                     "uniform_ expects to return a [from, to) range, but "
-                     "found from=", from, " > to=", to);
-        }
-        if ((to - from) > max) {
-            TP_THROW(RuntimeError,
-                     "uniform_ expects to-from <= std::numeric_limits<",
-                     dtype_name, ">::max(), but found to=", to, " and from=",
-                     from, " which result in to-from to exceed the limit");
-        }
-    });
+    if (isComplexType(self.dtype()) && self.numel() == 0) return self;
+    distribution::check_uniform_bounds(toRealValueType(self.dtype()), from, to);
     if (self.numel() == 0) return self;
     check_random_writable(self);
     return self;

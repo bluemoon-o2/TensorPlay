@@ -1,8 +1,8 @@
 <h1 align="center">
     <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/lexing-2026/TensorPlay/main/docs/images/tensorplay-lockup-dark.png">
-        <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/lexing-2026/TensorPlay/main/docs/images/tensorplay-lockup.png">
-        <img src="https://raw.githubusercontent.com/lexing-2026/TensorPlay/main/docs/images/tensorplay-lockup.png" alt="TensorPlay" width="620">
+        <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/bluemoon-o2/TensorPlay/main/docs/images/tensorplay-lockup-dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/bluemoon-o2/TensorPlay/main/docs/images/tensorplay-lockup.png">
+        <img src="https://raw.githubusercontent.com/bluemoon-o2/TensorPlay/main/docs/images/tensorplay-lockup.png" alt="TensorPlay" width="620">
     </picture>
 </h1>
 
@@ -51,8 +51,8 @@
 <div align="center">
 
 <p>
-    <a href="https://github.com/lexing-2026/TensorPlay/actions/workflows/lint.yml">
-        <img src="https://img.shields.io/github/actions/workflow/status/lexing-2026/TensorPlay/lint.yml?style=flat-square&label=lint&color=23347A&labelColor=11B5D1&logo=githubactions&logoColor=white" alt="Lint">
+    <a href="https://github.com/bluemoon-o2/TensorPlay/actions/workflows/lint.yml">
+        <img src="https://img.shields.io/github/actions/workflow/status/bluemoon-o2/TensorPlay/lint.yml?style=flat-square&label=lint&color=23347A&labelColor=11B5D1&logo=githubactions&logoColor=white" alt="Lint">
     </a>
     <a href="./README.md">
         <img src="https://img.shields.io/badge/English-🇺🇸-23347A?style=flat-square&labelColor=11B5D1" alt="English">
@@ -77,11 +77,11 @@
 
 <!-- CI -->
 <p>
-    <a href="https://github.com/lexing-2026/TensorPlay/actions/workflows/trunk.yml">
+    <a href="https://github.com/bluemoon-o2/TensorPlay/actions/workflows/trunk.yml">
         <img src="https://img.shields.io/badge/build-passing-23347A?style=flat-square&labelColor=11B5D1&logo=githubactions&logoColor=white" alt="Build">
     </a>
     <!-- tp-stats:tests-badge:begin -->
-    <a href="https://github.com/lexing-2026/TensorPlay/actions/workflows/trunk.yml">
+    <a href="https://github.com/bluemoon-o2/TensorPlay/actions/workflows/trunk.yml">
         <img src="https://img.shields.io/badge/tests-3660%20defined-23347A?style=flat-square&labelColor=11B5D1&logo=pytest&logoColor=white" alt="Tests">
     </a>
     <!-- tp-stats:tests-badge:end -->
@@ -89,16 +89,16 @@
 
 <!-- 社区 -->
 <p>
-    <a href="https://github.com/lexing-2026/TensorPlay/stargazers">
-        <img src="https://img.shields.io/github/stars/lexing-2026/TensorPlay?style=flat-square&color=23347A&labelColor=11B5D1&logo=github&logoColor=white" alt="GitHub Stars">
+    <a href="https://github.com/bluemoon-o2/TensorPlay/stargazers">
+        <img src="https://img.shields.io/github/stars/bluemoon-o2/TensorPlay?style=flat-square&color=23347A&labelColor=11B5D1&logo=github&logoColor=white" alt="GitHub Stars">
     </a>
-    <a href="https://github.com/lexing-2026/TensorPlay/commits/main">
-        <img src="https://img.shields.io/github/last-commit/lexing-2026/TensorPlay?style=flat-square&color=23347A&labelColor=11B5D1&logo=git&logoColor=white" alt="Last Commit">
+    <a href="https://github.com/bluemoon-o2/TensorPlay/commits/main">
+        <img src="https://img.shields.io/github/last-commit/bluemoon-o2/TensorPlay?style=flat-square&color=23347A&labelColor=11B5D1&logo=git&logoColor=white" alt="Last Commit">
     </a>
     <a href="https://discord.gg/u6T5e2kGJm">
         <img src="https://img.shields.io/discord/1467167983616000062?style=flat-square&color=23347A&labelColor=11B5D1&label=Discord&logo=discord&logoColor=white" alt="Discord">
     </a>
-    <a href="https://deepwiki.com/lexing-2026/TensorPlay">
+    <a href="https://deepwiki.com/bluemoon-o2/TensorPlay">
         <img src="https://img.shields.io/badge/DeepWiki-ask-23347A?style=flat-square&labelColor=11B5D1" alt="Ask DeepWiki">
     </a>
     <a href="https://www.tensorplay.cn/">
@@ -341,7 +341,7 @@ pip install --pre tensorplay \
 #### 获取源码
 
 ```bash
-git clone https://github.com/lexing-2026/TensorPlay.git
+git clone https://github.com/bluemoon-o2/TensorPlay.git
 cd TensorPlay
 # 如果你更新的是已有 checkout
 git submodule sync
@@ -639,7 +639,7 @@ trace = ActivationPatching(model).causal_trace(clean_ids, corrupted_ids, target_
 ## 基准测试
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/lexing-2026/TensorPlay/main/docs/blogs/assets/bench_readme.png" alt="TensorPlay 基准测试：逐算子吞吐分布、后端算子覆盖率、调度开销" width="820">
+  <img src="https://raw.githubusercontent.com/bluemoon-o2/TensorPlay/main/docs/blogs/assets/bench_readme.png" alt="TensorPlay 基准测试：逐算子吞吐分布、后端算子覆盖率、调度开销" width="820">
 </p>
 
 [benchmark/](benchmark/) 套件度量的是一个「可读的框架」要付出什么代价——同时验证正确性。每项对比都在完全相同的初始权重、确定性数据顺序、相同的优化器与批次设置下运行两套运行时；门槛很严：任何计时开始之前，logits 必须在 `allclose` 容差内一致，Top-1 预测必须完全相同。
@@ -693,19 +693,19 @@ CI 会在每个 PR 和 main 推送上构建完整 wheel 矩阵（Python 3.11–3
 
 我们欢迎各种形式的贡献——bug 修复、文档改进、新功能建议。开发流程与编码规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。第一次参与？先看[新人入口](docs/newcomers.md)：环境搭建、认领入门任务，以及首个 PR 的检查清单。
 
-<a href="https://github.com/lexing-2026/TensorPlay/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=lexing-2026/TensorPlay&columns=10" alt="Contributors" />
+<a href="https://github.com/bluemoon-o2/TensorPlay/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=bluemoon-o2/TensorPlay&columns=10" alt="Contributors" />
 </a>
 
 ## 许可证
 
 TensorPlay 采用 [Apache 2.0 许可证](LICENSE)。
 
-<a href="https://www.star-history.com/?repos=lexing-2026%2FTensorPlay&type=date&legend=top-left">
+<a href="https://www.star-history.com/?repos=bluemoon-o2%2FTensorPlay&type=date&legend=top-left">
  <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=lexing-2026/TensorPlay&type=date&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=lexing-2026/TensorPlay&type=date&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=lexing-2026/TensorPlay&type=date&legend=top-left" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=bluemoon-o2/TensorPlay&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=bluemoon-o2/TensorPlay&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=bluemoon-o2/TensorPlay&type=date&legend=top-left" />
  </picture>
 </a>
 

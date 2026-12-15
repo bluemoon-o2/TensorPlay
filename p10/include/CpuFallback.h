@@ -331,24 +331,5 @@ private:
 template <OpName Name, typename Signature>
 inline constexpr auto kernel = &Kernel<Name, Signature>::call;
 
-namespace detail {
-
-// Register the fallback for one operator when the operator needs it (see
-// register_host_fallbacks).  Used by the generated registration tables.
-template <OpName Name, typename Signature>
-void add_host_fallback(DispatchKey key, int& count) {
-    auto& dispatcher = Dispatcher::singleton();
-    const std::string name(Name.value);
-    if (dispatcher.has_kernel(name, key) ||
-        dispatcher.has_kernel(name, DispatchKey::Composite) ||
-        !dispatcher.has_kernel(name, DispatchKey::CPU)) {
-        return;
-    }
-    dispatcher.registerKernel(name, key, &Kernel<Name, Signature>::call);
-    ++count;
-}
-
-} // namespace detail
-
 } // namespace cpu_fallback
 } // namespace tensorplay

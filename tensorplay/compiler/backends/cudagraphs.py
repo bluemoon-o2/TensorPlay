@@ -31,6 +31,7 @@ from .._core.registry import check_backend_kwargs
 
 
 _TP_MODULE: Any = None
+_TP_TENSOR_TYPE: Any = None
 
 
 def _tp() -> Any:
@@ -115,6 +116,61 @@ def _clone_if_tensor(value: Any) -> Any:
     """A tensor's own storage for a warmup run that must not write through."""
 
     return value.clone() if _looks_tensor(value) else value
+
+
+def _clone_output_values(values: Sequence[Any]) -> list[Any]:
+    """Fresh tensors holding the values of one recorded run's results.
+
+    A recording's outputs live in the graph's private pool, which the next
+    replay overwrites, so every result handed to a caller needs storage of
+    its own.  The pool generally holds many similar contiguous tensors (the
+    gradient list of a backward region, for instance); moving them one
+    ``cudaMemcpyAsync`` at a time costs a launch per tensor, while one
+    grouped copy moves all of them in a single kernel.  Other layouts and
+    mixed dtypes keep the one-at-a-time copy.
+    """
+
+    result = list(values)
+    positions = [
+        index for index, value in enumerate(result) if _looks_tensor(value)
+    ]
+    if not positions:
+        return result
+    groups: dict[Any, list[int]] = {}
+    leftovers: list[int] = []
+    for index in positions:
+        value = result[index]
+        try:
+            key = (value.dtype, value.device, bool(value.is_contiguous()))
+        except Exception:  # noqa: BLE001 - stand-in tensors without layouts
+            leftovers.append(index)
+            continue
+        if key[2]:
+            groups.setdefault(key, []).append(index)
+        else:
+            leftovers.append(index)
+    for group in groups.values():
+        if len(group) < 2:
+            leftovers.extend(group)
+            continue
+        sources = [result[index] for index in group]
+        try:
+            tp = _tp()
+            destinations = [
+                value.new_empty_strided(
+                    tuple(value.shape), tuple(value.stride())
+                )
+                for value in sources
+            ]
+            tp._foreach_copy_(destinations, sources)
+        except Exception:  # noqa: BLE001 - fall back to per-tensor copies
+            leftovers.extend(group)
+            continue
+        for index, destination in zip(group, destinations):
+            result[index] = destination
+    for index in leftovers:
+        result[index] = result[index].clone()
+    return result
 
 
 def _stage_input(value: Any) -> Any:
@@ -252,8 +308,9 @@ def _layout_memo_holds(args: Sequence[Any], memo: List[Tuple]) -> bool:
     describe from the full signature, which names every argument that moved.
     """
 
-    for index, recorded in enumerate(memo):
-        arg = args[index]
+    index = -1
+    for arg, recorded in zip(args, memo):
+        index += 1
         item, holder, shape, stride = recorded
         if arg is holder:
             # The tensor is the captured object: dtype and device are fixed
@@ -705,7 +762,19 @@ def format_default_skip_message(reason: str) -> str:
 
 
 def _is_tensor(value: Any) -> bool:
-    return isinstance(value, _tp().Tensor)
+    """Whether a value is one of the runtime's tensors.
+
+    The type is resolved once: a replay asks this of every output it hands
+    back, and walking the module for it each time would charge a lookup per
+    value for an answer that cannot change.
+    """
+
+    global _TP_TENSOR_TYPE
+    tensor_type = _TP_TENSOR_TYPE
+    if tensor_type is None:
+        tensor_type = _tp().Tensor
+        _TP_TENSOR_TYPE = tensor_type
+    return isinstance(value, tensor_type)
 
 
 def _grad_enabled() -> bool:
@@ -1288,6 +1357,24 @@ class CudagraphCompiledCallable:
             None if visible_outputs is None
             else frozenset(int(index) for index in visible_outputs)
         )
+        # A region that exposes no caller-visible result is an autograd
+        # backward: every result is a gradient handed to the engine.  The
+        # engine adopts a first gradient whose tensor implementation is
+        # uniquely held, so returning a fresh alias over the recording's output
+        # storage avoids both a copy and a second allocation per gradient.
+        # The aliases share storage the next replay overwrites, so their weak
+        # tensor references are checked before every replay and a call whose
+        # previous gradients are still held runs the artifact uncaptured.
+        self._alias_outputs = self._visible == frozenset()
+        self._last_output_refs: Tuple[Any, ...] = ()
+        # One detach implementation and one weak-reference constructor serve
+        # every gradient of every replay; resolving them here keeps the
+        # per-output loop free of attribute walks.
+        runtime = _tp()
+        self._alias_detach = getattr(runtime.Tensor, "detach", None)
+        self._alias_make_ref = getattr(
+            getattr(runtime, "_C", None), "_WeakTensorRef", None
+        )
         if self._trees:
             from .cudagraph_trees import CUDAGraphTreeManager
 
@@ -1321,6 +1408,12 @@ class CudagraphCompiledCallable:
         # versions, and the layout key resolved from them.  See _layout_matches.
         self._layout_memo: Optional[Tuple[Tuple, Tuple]] = None
         self._layout_key_cache: Optional[str] = None
+        # Per-argument layouts behind the cached key.  A training step updates
+        # parameters in place every call, which moves their version counters
+        # without changing any shape, stride, dtype or device; checking the
+        # layouts themselves lets the key be reused instead of rebuilding the
+        # full signature and its text form on every call.
+        self._layout_holders: Optional[List[Tuple]] = None
         # The module write epoch the layout memo was taken under.  A region
         # reads every parameter it was captured against, so the memo's version
         # counters only need re-reading when the module tree they belong to
@@ -1399,7 +1492,7 @@ class CudagraphCompiledCallable:
         the same state ``_replay`` reaches after its own check passes.
         """
 
-        if self._trees:
+        if self._trees or self._alias_outputs:
             return self._replay(args)
         try:
             outputs = self._manager.replay(self._key, *args, verify=False)
@@ -1487,10 +1580,20 @@ class CudagraphCompiledCallable:
     def _resolve_layout(self, args: Tuple[Any, ...]) -> Tuple[str, bool]:
         """The node key for this call, and whether the layout is certified."""
 
+        holders = self._layout_holders
+        if (
+            holders is not None
+            and self._layout_key_cache is not None
+            and len(holders) == len(args)
+            and _layout_memo_holds(args, holders)
+        ):
+            return self._layout_key_cache, True
         if self._layout_matches(args) and self._layout_key_cache is not None:
             return self._layout_key_cache, True
-        key = self._layout_key(args)
+        signature = _shape_signature(args)
+        key = f"{self._key}:{signature!r}"
         self._layout_key_cache = key
+        self._layout_holders = _layout_memo_of(args, signature)
         return key, False
 
     def _capture(self, args: Tuple[Any, ...], key: Optional[str] = None) -> Any:
@@ -1547,20 +1650,80 @@ class CudagraphCompiledCallable:
     def _shape_outputs(self, outputs: Sequence[Any]) -> Any:
         """Give a recorded run's results the shape the caller reads."""
 
-        shaped = [
-            value.clone()
-            if _looks_tensor(value)
-            and (self._visible is None or index in self._visible)
-            else value
-            for index, value in enumerate(outputs)
-        ]
+        if self._alias_outputs:
+            shaped = self._fresh_output_aliases(outputs)
+            if self._single_output:
+                return shaped[0]
+            return tuple(shaped)
+        visible = self._visible
+        if visible is None:
+            shaped = _clone_output_values(outputs)
+        elif not visible:
+            # No caller-visible result: hand over everything the graph wrote.
+            shaped = list(outputs)
+        else:
+            # Only the results the caller reads need their own storage.  The
+            # rest are saved values consumed by another region; scanning them
+            # to decide they are not visible only adds work to every replay.
+            positions = [index for index in range(len(outputs)) if index in visible]
+            clones = _clone_output_values([outputs[index] for index in positions])
+            shaped = list(outputs)
+            for index, clone in zip(positions, clones):
+                shaped[index] = clone
         if self._single_output:
             return shaped[0]
         return tuple(shaped)
 
+    def _fresh_output_aliases(self, outputs: Sequence[Any]) -> list[Any]:
+        """Fresh tensor implementations over the recording's result storage.
+
+        A backward region returns the gradients of its parameters.  When the
+        engine receives a freshly detached implementation it is the sole
+        owner, so the first gradient is adopted without a copy.  The weak
+        references recorded here detect a gradient the caller still holds
+        before the next replay overwrites that storage.
+        """
+
+        detach = self._alias_detach
+        make_ref = self._alias_make_ref
+        aliases: list[Any] = []
+        refs: list[Any] = []
+        append = aliases.append
+        append_ref = refs.append
+        if detach is not None and make_ref is not None:
+            for value in outputs:
+                if not _is_tensor(value):
+                    append(value.clone() if _looks_tensor(value) else value)
+                    continue
+                try:
+                    alias = detach(value)
+                    append_ref(make_ref(alias))
+                except Exception:  # noqa: BLE001 - stand-in or exotic layout
+                    append(value.clone() if _looks_tensor(value) else value)
+                    continue
+                append(alias)
+        else:
+            for value in outputs:
+                append(value.clone() if _looks_tensor(value) else value)
+        self._last_output_refs = tuple(refs)
+        return aliases
+
+    def _output_aliases_live(self) -> bool:
+        """Whether a gradient returned by the last replay is still held."""
+
+        for reference in self._last_output_refs:
+            if not reference.expired():
+                return True
+        return False
+
     def _replay(
         self, args: Tuple[Any, ...], *, key: Optional[str] = None, retry: bool = True
     ) -> Any:
+        if self._alias_outputs and self._output_aliases_live():
+            # A gradient the caller still holds shares the recording's output
+            # storage; replaying would overwrite it, so run the artifact to get
+            # fresh storage for this call.
+            return self._compiled(*args)
         certified = False
         layout_checked = False
         if key is None:
@@ -1645,6 +1808,7 @@ class CudagraphCompiledCallable:
         self._promotions += 1
         self._layout_memo = None
         self._layout_key_cache = None
+        self._layout_holders = None
         # The entry records where its arguments lived: drop it and record
         # again, this time against a private buffer for the moved ones.
         self._manager.clear(self._key)
@@ -1675,6 +1839,7 @@ class CudagraphCompiledCallable:
         self._staged = frozenset()
         self._layout_memo = None
         self._layout_key_cache = None
+        self._layout_holders = None
         log.info(
             "cudagraph inputs moved on every call; switching to staged replay"
         )
@@ -1683,6 +1848,9 @@ class CudagraphCompiledCallable:
     def _replay_flat(self, values: List[Any]) -> List[Any]:
         """Replay the recording against one full argument vector."""
 
+        if self._output_aliases_live():
+            result = self._compiled(*values)
+            return list(result) if isinstance(result, (list, tuple)) else [result]
         if self._trees:
             args = tuple(values)
             # The layout memo answers for the very objects the last call
@@ -1703,6 +1871,10 @@ class CudagraphCompiledCallable:
     ) -> Any:
         """A native steady-state entry over the recording, or None."""
 
+        if self._alias_outputs:
+            # The native trampoline skips the Python output shaper that
+            # records the weak references guarding zero-copy gradient aliases.
+            return None
         try:
             installer = _tp()._C._stax.install_call_trampoline
         except Exception:  # noqa: BLE001 - trampoline is an optional accelerator
@@ -1716,13 +1888,18 @@ class CudagraphCompiledCallable:
             # normally clones each output so it survives the next replay.
             # Replicate that here so the caller's tensor is never aliased to
             # the graph-private buffer the next replay overwrites.
-            return [
-                value.clone()
-                if _looks_tensor(value)
-                and (self._visible is None or index in self._visible)
-                else value
+            visible = self._visible
+            shaped = [
+                value
+                if visible is None or index in visible
+                else None
                 for index, value in enumerate(outputs)
             ]
+            shaped = _clone_output_values(shaped)
+            for index, value in enumerate(outputs):
+                if visible is not None and index not in visible:
+                    shaped[index] = value
+            return shaped
 
         try:
             return installer(
@@ -1750,7 +1927,7 @@ class CudagraphCompiledCallable:
         changes while the region stays live.
         """
 
-        if self._state != "live" or self._trees:
+        if self._state != "live" or self._trees or self._alias_outputs:
             return None
         if self._needs_eager_when_grad and _grad_enabled():
             return None
@@ -1771,11 +1948,12 @@ class CudagraphCompiledCallable:
 
         if self._state != "live":
             return None
-        if self._trees:
+        if self._trees or self._alias_outputs:
             # A staged recording is keyed by the argument layout, which is a
             # signature over every value it reads; naming it again per call is
             # what the Python replay already does, so the entry would only add
-            # a hand-off, not a shortcut.
+            # a hand-off, not a shortcut.  Borrowed backward outputs also need
+            # the liveness check made before every replay.
             return None
         if self._needs_eager_when_grad and _grad_enabled():
             # The recording writes no autograd history, and this call would

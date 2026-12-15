@@ -743,6 +743,122 @@ def canonicalize_quant_mapping(gm: GraphModule):
                 graph.erase_node(first_user)
 
 
+def lower_permute_backward_to_permute(graph) -> int:
+    """Express the adjoint of a permutation without its unused forward input.
+
+    The backward of ``permute(x, dims)`` is ``permute(grad, inverse(dims))``.
+    The recorded ``permute_backward`` operation takes the forward input as its
+    second operand but never reads it; the partitioner counts every operand of
+    a backward node as a value to save, so each permutation would keep its
+    forward input alive and return it from the forward graph.  Rewriting the
+    node to the ``permute`` it computes removes that dependency while keeping
+    the same value and layout, so the forward input is saved only when some
+    other backward operation actually reads it.
+    """
+
+    count = 0
+    target = getattr(tp_ops, "permute_backward", None)
+    if target is None:
+        return 0
+    for node in graph.find_nodes(
+        op="call_function", target=target.default
+    ):
+        if len(node.args) < 3:
+            continue
+        grad, _self, dims = node.args[:3]
+        if not isinstance(grad, Node) or not isinstance(dims, (list, tuple)):
+            continue
+        if not dims or not all(isinstance(dim, int) for dim in dims):
+            continue
+        rank = len(dims)
+        inverse = [0] * rank
+        seen = [False] * rank
+        valid = True
+        for position, dim in enumerate(dims):
+            if dim < 0:
+                dim += rank
+            if dim < 0 or dim >= rank or seen[dim]:
+                valid = False
+                break
+            seen[dim] = True
+            inverse[dim] = position
+        if not valid:
+            continue
+        node.target = tp_ops.permute.default
+        node.args = (grad, inverse)
+        count += 1
+    return count
+
+
+def split_linear_bias(graph) -> int:
+    """Express a biased linear call as a product followed by a broadcast add.
+
+    A linear call is recorded as one operation, and the partitioner treats it
+    as an opaque producer it cannot compute twice.  Written as the product it
+    is followed by the bias add, the add is cheap enough to recompute in the
+    backward, so the forward only keeps the product and the GELU kernel does
+    not have to write both the pre-activation and the activation.
+    """
+
+    linear = getattr(tp_ops, "linear", None)
+    add = getattr(tp_ops, "add", None)
+    if linear is None or add is None:
+        return 0
+    count = 0
+    from tensorplay.graph import Node
+
+    for node in list(graph.find_nodes(op="call_function", target=linear.default)):
+        if node.meta.get("is_backward"):
+            continue
+        if len(node.args) < 3:
+            continue
+        x, weight, bias = node.args[:3]
+        if not isinstance(bias, Node):
+            continue
+        if node.kwargs and any(
+            key not in ("biased",) for key in node.kwargs
+        ):
+            continue
+        out_val = node.meta.get("val")
+        bias_val = bias.meta.get("val")
+        weight_val = getattr(weight, "meta", {}).get("val")
+        if not all(
+            _is_tensor_like(value) for value in (out_val, bias_val, weight_val)
+        ):
+            continue
+        if (
+            out_val.dtype != bias_val.dtype
+            or out_val.device != bias_val.device
+            or len(bias_val.shape) != 1
+            or len(weight_val.shape) != 2
+        ):
+            continue
+        if not statically_known_true(
+            sym_eq(bias_val.shape[0], weight_val.shape[0])
+        ):
+            continue
+        with graph.inserting_before(node):
+            product = graph.call_function(
+                linear.default, (x, weight, None)
+            )
+            product.meta.update(node.meta)
+            added = graph.call_function(add.Tensor, (product, bias))
+            added.meta.update(node.meta)
+        node.replace_all_uses_with(added)
+        graph.erase_node(node)
+        count += 1
+    return count
+
+
+def _is_tensor_like(value: Any) -> bool:
+    return (
+        value is not None
+        and hasattr(value, "shape")
+        and hasattr(value, "dtype")
+        and hasattr(value, "device")
+    )
+
+
 def canonicalize_tp_ir_passes(gm: GraphModule):
     """
     Canonicalization passes that will run immediately after aot autograd
@@ -781,6 +897,12 @@ def joint_graph_passes(
     from .post_grad import remove_noop_ops
 
     GraphTransformObserver(graph, "remove_noop_ops").apply_graph_pass(remove_noop_ops)
+    count += GraphTransformObserver(
+        graph, "lower_permute_backward_to_permute"
+    ).apply_graph_pass(lower_permute_backward_to_permute)
+    count += GraphTransformObserver(
+        graph, "split_linear_bias"
+    ).apply_graph_pass(split_linear_bias)
 
     if config.joint_graph_constant_folding:
         GraphTransformObserver(graph, "constant_fold_uniform_value").apply_gm_pass(

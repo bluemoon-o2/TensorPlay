@@ -164,6 +164,7 @@ def stax(
             use_cuda_codegen=use_cuda_codegen,
             dynamic=dynamic,
             strict_native=strict_native,
+            bind_static_call=not resolved,
         )
     if not cudagraphs_requested or isinstance(compiled, GraphModule):
         return compiled
@@ -253,6 +254,7 @@ def _lower_stax_region(
     use_cuda_codegen: bool,
     dynamic: bool | None,
     strict_native: bool,
+    bind_static_call: bool = False,
 ):
     """Lower one canonical graph and return an executable callable.
 
@@ -327,6 +329,18 @@ def _lower_stax_region(
     from .graph_passes.post_grad import post_grad_passes
 
     post_grad_passes(graph_module, not training, input_device)
+
+    if (
+        bind_static_call and not training and not dynamic_shapes
+        and graph_module.meta.get("aot_inference_leaf")
+        and not config.freezing and not config.max_autotune
+    ):
+        from .dispatch_call import bind_region
+
+        bound = bind_region(graph_module, example_inputs)
+        if bound is not None:
+            _publish_codegen(bound, "stax-dispatch", backward=False)
+            return bound
 
     from tensorplay.graph.experimental.symbolic_shapes import ShapeEnv
 

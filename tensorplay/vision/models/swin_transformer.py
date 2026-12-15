@@ -248,27 +248,28 @@ def shifted_window_attention(
         length = qkv_bias.numel() // 3
         qkv_bias[length : 2 * length].zero_()
     head_dim = C // num_heads
-    qkv = F.linear(x.reshape(B * pad_H * pad_W, C), qkv_weight, None)
+    # The projection takes the whole bias, so its gradient is one reduction
+    # over the full output instead of one per slice.
+    qkv = F.linear(
+        x.reshape(B * pad_H * pad_W, C),
+        qkv_weight,
+        qkv_bias if logit_scale is None else None,
+    )
     qkv = qkv.reshape(B, *grid, 3, num_heads, head_dim)
     if logit_scale is None:
-        def head_stack(index, offset, scale):
+        def head_stack(index, scale):
             # Heads become the outer axis of the stack while the windows are
             # read out, which leaves every head of every window in one
             # contiguous run: the two products below then take the whole batch
             # in a single launch.
             value = qkv[..., index, :, :]  # B, nH, Ws, nW, Ws, NH, hd
-            if qkv_bias is not None:
-                # Each head reads its own slice of the fused bias, so the add
-                # lands on the one tensor it belongs to instead of on the
-                # three-wide product.
-                value = value + qkv_bias[offset : offset + C].view(1, 1, 1, 1, 1, num_heads, head_dim)
             if scale is not None:
                 value = value * scale
             return value.permute(5, 0, 1, 3, 2, 4, 6).reshape(num_heads * rows, tokens, head_dim)
 
-        q = head_stack(0, 0, head_dim ** -0.5)
-        k = head_stack(1, C, None)
-        v = head_stack(2, 2 * C, None)
+        q = head_stack(0, head_dim ** -0.5)
+        k = head_stack(1, None)
+        v = head_stack(2, None)
         attn = q.matmul(k.transpose(-2, -1))
     else:
         qkv = qkv.permute(5, 0, 1, 3, 2, 4, 6, 7).reshape(3, rows, tokens, num_heads, head_dim)

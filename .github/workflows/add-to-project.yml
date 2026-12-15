@@ -1,7 +1,7 @@
 name: add-to-project
 
 # Adds every new issue and PR to the TensorPlay Roadmap project board
-# (https://github.com/users/lexing-2026/projects/3, public).
+# (https://github.com/users/bluemoon-o2/projects/3, public).
 #
 # The default GITHUB_TOKEN cannot write to Projects, so this workflow uses a
 # classic PAT with only the `project` scope, stored as the PROJECT_TOKEN
@@ -39,5 +39,5 @@ jobs:
       - uses: actions/add-to-project@v1.0.2
         if: ${{ steps.check.outputs.enabled == 'true' }}
         with:
-          project-url: https://github.com/users/lexing-2026/projects/3
+          project-url: https://github.com/users/bluemoon-o2/projects/3
           github-token: ${{ secrets.PROJECT_TOKEN }}

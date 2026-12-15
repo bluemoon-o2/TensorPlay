@@ -6931,6 +6931,119 @@ class ExternKernel(InputsKernel):
     #: What this was called when the sorting of arguments was all it did.
     partition_args = process_kernel
 
+    @staticmethod
+    def _view_chain(x: "IRNode"):
+        """The views over a value, innermost first, and what holds the memory.
+
+        Boxes are passed through rather than recorded: they say who may write
+        the value, not how its elements are addressed.
+        """
+
+        views = []
+        node = x
+        while isinstance(node, (BaseView, MutableBox)):
+            if isinstance(node, BaseView):
+                views.append(node)
+            node = node.data
+        views.reverse()
+        return node, views
+
+    @staticmethod
+    def _resolve_view_layout(views, size, stride, offset):
+        """The layout a chain of views reads, when it is a fixed stride each.
+
+        Working from the inside out keeps each shape change alongside the
+        layout it applies to: a reshape of a buffer that already runs
+        consecutively is just the same memory under the new shape, while a
+        reshape that crosses a reordered layout cannot be a window and is
+        refused so the caller copies instead.
+        """
+
+        size = list(size)
+        stride = list(stride)
+        for view in views:
+            if isinstance(view, DtypeView):
+                return None
+            if isinstance(view, ReinterpretView):
+                layout = view.layout
+                size = list(layout.size)
+                stride = list(layout.stride)
+                offset = layout.offset
+                continue
+            if isinstance(view, View) and not isinstance(view, SliceView):
+                if is_contiguous_strides_for_shape(stride, size):
+                    size = list(view.get_size())
+                    stride = list(FlexibleLayout.contiguous_strides(size))
+                    continue
+            new_size = list(view.get_size())
+            index_args, _var_ranges = dependencies.index_vars_squeeze(
+                new_size, prefix="r"
+            )
+            range_vars = index_args[0] if index_args else []
+            try:
+                inner = view.make_reindexer()(range_vars)
+                expr = sympy.sympify(offset)
+                for idx, st in zip(inner, stride):
+                    expr = expr + sympy.sympify(idx) * sympy.sympify(st)
+                expr = sympy.expand(expr)
+            except (AssertionError, NotImplementedError, TypeError, ValueError):
+                return None
+            symbol_vars = [var for var in range_vars if isinstance(var, sympy.Symbol)]
+            new_stride = []
+            if symbol_vars:
+                try:
+                    poly = sympy.Poly(expr, *symbol_vars)
+                except sympy.PolynomialError:
+                    return None
+                if poly.total_degree() > 1:
+                    return None
+                for var in range_vars:
+                    if isinstance(var, sympy.Symbol):
+                        new_stride.append(poly.coeff_monomial(var))
+                    else:
+                        new_stride.append(0)
+                new_offset = poly.coeff_monomial(1)
+            else:
+                new_stride = [0] * len(range_vars)
+                new_offset = expr
+            size = new_size
+            stride = new_stride
+            offset = new_offset
+        return size, stride, offset
+
+    @classmethod
+    def _realize_affine_view_storage(cls, x: "IRNode") -> None:
+        """Settle the memory an affine view reads, if it has none yet.
+
+        A view built over a value that is still only a body keeps the box that
+        owns that body.  Where the view describes the body's elements with a
+        fixed stride each, giving the body memory here lets the view become a
+        window onto the same buffer, so every reader of the value shares one
+        written result instead of each view computing its own copy.
+        """
+
+        views = []
+        node = x
+        box = None
+        while isinstance(node, (BaseView, MutableBox)):
+            if isinstance(node, BaseView):
+                views.append(node)
+            if isinstance(node, StorageBox):
+                box = node
+            node = node.data
+        if (
+            box is None
+            or not isinstance(node, (Pointwise, Reduction, Scan, Sort))
+            or IRNode.is_realized_node(node)
+            or any(isinstance(view, DtypeView) for view in views)
+        ):
+            return
+        views.reverse()
+        base_size = list(node.get_size())
+        base_stride = list(FlexibleLayout.contiguous_strides(base_size))
+        if cls._resolve_view_layout(views, base_size, base_stride, 0) is not None:
+            box.realize()
+
     @classmethod
     def convert_to_reinterpret_view(cls, x: "IRNode") -> "ReinterpretView":
         """This value as a view, so that handing it over costs no copy.
@@ -6949,7 +7062,8 @@ class ExternKernel(InputsKernel):
         # The read/write record is deliberately not asked for here: it fails
         # where the loader inlines the computation, which is exactly the case
         # this is being used in.
-        x_unwrap_view = x.unwrap_view()
+        root, views = cls._view_chain(x)
+        x_unwrap_view = root
         buf = V.graph.get_buffer(x_unwrap_view.get_name())
         if buf is None:
             raise AssertionError("Expected buf is not None")
@@ -6978,52 +7092,73 @@ class ExternKernel(InputsKernel):
         else:
             x_unwrap_view.freeze_layout()
 
-        index_args, var_ranges = dependencies.index_vars_squeeze(
-            x.get_size(), prefix="r"
+        base_layout = x_unwrap_view.get_layout()
+        resolved = cls._resolve_view_layout(
+            views,
+            base_layout.size,
+            base_layout.stride,
+            base_layout.offset,
         )
-        # The strides are the ones worked out above, and a buffer is only
-        # created for them where there is not one already.
-        # The strides and the offset are read off the view's own indexing: a
-        # shape, a stride and an offset describe the value only if reading it
-        # that way lands on the same element, and that is what saying so here
-        # checks.
-        _vars = index_args[0] if index_args else []
-        range_vars = _vars[0] if _vars and isinstance(_vars[0], (list, tuple)) else _vars
-        try:
-            index = sympy.expand(x.make_indexer()(range_vars))
-        except (AssertionError, NotImplementedError, TypeError) as exc:
-            # The view has no indexer over these extents, so there is nothing
-            # to describe; the caller copies the value instead.
-            raise NotImplementedError(
-                f"the view's index could not be evaluated: {exc}"
-            ) from exc
-        strides = []
-        for var in range_vars:
-            if not isinstance(var, sympy.Symbol):
-                # An axis of extent one is squeezed to the constant zero: it
-                # has no position to step through, so its stride is zero.
-                strides.append(0)
-                continue
+        if resolved is None:
+            index_args, var_ranges = dependencies.index_vars_squeeze(
+                x.get_size(), prefix="r"
+            )
+            # The strides are the ones worked out above, and a buffer is only
+            # created for them where there is not one already.
+            # The strides and the offset are read off the view's own indexing: a
+            # shape, a stride and an offset describe the value only if reading it
+            # that way lands on the same element, and that is what saying so here
+            # checks.
+            _vars = index_args[0] if index_args else []
+            range_vars = (
+                _vars[0]
+                if _vars and isinstance(_vars[0], (list, tuple))
+                else _vars
+            )
             try:
-                poly = sympy.Poly(index, var)
-            except sympy.PolynomialError:
+                index = sympy.expand(x.make_indexer()(range_vars))
+            except (AssertionError, NotImplementedError, TypeError) as exc:
+                # The view has no indexer over these extents, so there is nothing
+                # to describe; the caller copies the value instead.
                 raise NotImplementedError(
-                    "the view's index is not a fixed stride per axis"
-                ) from None
-            if poly.total_degree() > 1 or (poly.free_symbols - {var}):
-                raise NotImplementedError(
-                    "the view's index is not a fixed stride per axis"
-                )
-            strides.append(int(poly.coeff_monomial(var)))
-        offset = int(index.subs({var: sympy.S.Zero for var in range_vars}))
+                    f"the view's index could not be evaluated: {exc}"
+                ) from exc
+            strides = []
+            for var in range_vars:
+                if not isinstance(var, sympy.Symbol):
+                    # An axis of extent one is squeezed to the constant zero: it
+                    # has no position to step through, so its stride is zero.
+                    strides.append(0)
+                    continue
+                try:
+                    poly = sympy.Poly(index, var)
+                except sympy.PolynomialError:
+                    raise NotImplementedError(
+                        "the view's index is not a fixed stride per axis"
+                    ) from None
+                if poly.total_degree() > 1 or (poly.free_symbols - {var}):
+                    raise NotImplementedError(
+                        "the view's index is not a fixed stride per axis"
+                    )
+                strides.append(int(poly.coeff_monomial(var)))
+            offset = int(index.subs({var: sympy.S.Zero for var in range_vars}))
+            resolved = (x.get_size(), strides, offset)
+        layout_size, layout_stride, layout_offset = resolved
         return ReinterpretView(
-            data=x.data,
+            data=x_unwrap_view,
             layout=FixedLayout(
                 device=x.get_device_or_error(),
                 dtype=x.get_dtype(),
-                size=x.get_size(),
-                stride=strides,
-                offset=offset,
+                size=layout_size,
+                stride=[
+                    int(s) if getattr(s, "is_Integer", False) else s
+                    for s in layout_stride
+                ],
+                offset=(
+                    int(layout_offset)
+                    if getattr(layout_offset, "is_Integer", False)
+                    else layout_offset
+                ),
                 is_pinned=x_unwrap_view.get_layout().is_pinned,
             ),
         )
@@ -7054,6 +7189,7 @@ class ExternKernel(InputsKernel):
                 data=cls.realize_input(x.data, allow_shared=allow_shared), layout=x.get_layout()
             )
         if isinstance(x, BaseView):
+            cls._realize_affine_view_storage(x)
             try:
                 return cls.convert_to_reinterpret_view(x)
             except NotImplementedError:

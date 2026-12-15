@@ -1,4 +1,5 @@
 #include "QuantNative.h"
+#include "DTypeNames.h"
 #include "QuantTensorOperators.h"
 #include "Tensor.h"
 #include "Dispatcher.h"
@@ -96,7 +97,7 @@ static std::vector<int64_t> expand_pool_param(const std::vector<int64_t>& list,
                 TP_THROW(NotImplementedError,                              \
                     std::string("\"") + NAME +                             \
                     "\" not implemented for '" +                           \
-                    tensorplay::toString(the_type) + "'");                 \
+                    tensorplay::scalarTypeName(the_type) + "'");           \
         }                                                                  \
     }()
 
@@ -138,7 +139,7 @@ static std::vector<int64_t> expand_pool_param(const std::vector<int64_t>& list,
                 TP_THROW(NotImplementedError,                              \
                     std::string("\"") + NAME +                             \
                     "\" not implemented for '" +                           \
-                    tensorplay::toString(the_type) + "'");                 \
+                    tensorplay::scalarTypeName(the_type) + "'");           \
         }                                                                  \
     }()
 
@@ -165,7 +166,7 @@ static std::vector<int64_t> expand_pool_param(const std::vector<int64_t>& list,
                 TP_THROW(NotImplementedError,                              \
                     std::string("\"") + NAME +                             \
                     "\" not implemented for '" +                           \
-                    tensorplay::toString(the_type) + "'");                 \
+                    tensorplay::scalarTypeName(the_type) + "'");           \
         }                                                                  \
     }()
 

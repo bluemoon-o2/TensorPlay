@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Before opening a request, check the [documentation](https://www.tensorplay.cn)
-        and [open feature requests](https://github.com/lexing-2026/TensorPlay/issues?q=is%3Aissue+is%3Aopen+label%3Aenhancement)
+        and [open feature requests](https://github.com/bluemoon-o2/TensorPlay/issues?q=is%3Aissue+is%3Aopen+label%3Aenhancement)
         — well-motivated requests with a clear use case are picked up much faster.
   - type: textarea
     id: problem

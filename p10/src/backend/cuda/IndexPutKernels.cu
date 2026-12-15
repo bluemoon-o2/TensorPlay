@@ -49,6 +49,10 @@ namespace {
 
 constexpr int kAdvancedIndexMaxDims = 16;
 constexpr int kThreads = 256;
+// Most places a segmented fold will take: the binary search that finds each
+// place's run costs a few reads per place, so the destination has to stay
+// small for that to be cheaper than the plain fold.
+constexpr int64_t kSegmentedMaxSlots = 1 << 20;
 
 // Element storage of a given width: plain writes move bytes, so the dtype
 // only matters through its size.
@@ -364,6 +368,86 @@ __global__ void index_put_sorted_kernel(int64_t num_indices,
     }
 }
 
+// The same fold, split across a whole block when one slot has to absorb many
+// duplicates.
+//
+// A run of indices naming one place is a contiguous segment of ``sorted_keys``,
+// so the segment is found by binary search and folded by the block in a fixed
+// order: thread ``t`` takes every ``blockDim``-th element of the segment, the
+// per-thread partials are then combined as a tree.  The answer does not depend
+// on scheduling (every step of the order is fixed), and a slot named by tens of
+// thousands of duplicates -- the ``[MASK]``-heavy case of a masked diffusion
+// language model, where one vocabulary id covers most of the batch -- keeps the
+// whole block busy instead of one thread.
+template <int kBlock, typename scalar_t>
+__global__ void index_put_segmented_kernel(int64_t num_indices,
+                                           int64_t elements_before,
+                                           int64_t slice_size,
+                                           int64_t indexed_numel,
+                                           const int64_t* sorted_keys,
+                                           const int64_t* original_positions,
+                                           const scalar_t* value,
+                                           scalar_t* dst) {
+    using acc_t = typename PutAccumulate<scalar_t>::type;
+    __shared__ acc_t partial[kBlock];
+    const int64_t total_slots = elements_before * indexed_numel * slice_size;
+    const int64_t tid = threadIdx.x;
+    for (int64_t slot = blockIdx.x; slot < total_slots; slot += gridDim.x) {
+        const int64_t s = slot % slice_size;
+        const int64_t rest = slot / slice_size;
+        const int64_t key = rest % indexed_numel;
+        const int64_t b = rest / indexed_numel;
+
+        int64_t lo = 0, hi = num_indices;
+        while (lo < hi) {
+            const int64_t mid = lo + ((hi - lo) >> 1);
+            if (sorted_keys[mid] < key) lo = mid + 1; else hi = mid;
+        }
+        const int64_t begin = lo;
+        hi = num_indices;
+        while (lo < hi) {
+            const int64_t mid = lo + ((hi - lo) >> 1);
+            if (sorted_keys[mid] <= key) lo = mid + 1; else hi = mid;
+        }
+        const int64_t end = lo;
+        if (begin == end) continue;   // nothing names this place
+
+        acc_t acc;
+        if constexpr (std::is_same_v<acc_t, bool>) {
+            acc = false;
+        } else {
+            acc = acc_t(0);
+        }
+        for (int64_t j = begin + tid; j < end; j += blockDim.x) {
+            const acc_t contribution = static_cast<acc_t>(
+                value[(b * num_indices + original_positions[j]) * slice_size + s]);
+            if constexpr (std::is_same_v<acc_t, bool>) {
+                acc = acc || contribution;
+            } else {
+                acc += contribution;
+            }
+        }
+        partial[tid] = acc;
+        __syncthreads();
+        for (int64_t width = blockDim.x >> 1; width > 0; width >>= 1) {
+            if (tid < width) {
+                if constexpr (std::is_same_v<acc_t, bool>) {
+                    partial[tid] = partial[tid] || partial[tid + width];
+                } else {
+                    partial[tid] += partial[tid + width];
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            scalar_t* out = dst + (b * indexed_numel + key) * slice_size + s;
+            const acc_t updated = static_cast<acc_t>(*out) + partial[0];
+            *out = static_cast<scalar_t>(updated);
+        }
+        __syncthreads();   // ``partial`` is reused by the next slot
+    }
+}
+
 // Validates index ranges against the axis and wraps negative entries.
 Tensor wrap_index_once(const Tensor& index, int64_t dim, int64_t dim_size,
                        bool check_range) {
@@ -439,16 +523,36 @@ void index_put_with_sort(Tensor& self,
         auto [sorted_keys, original_positions] =
             tpx::ops::sort(flat, /*stable=*/true, 0, false);
         const int64_t total = num_indices * elements_before * slice_size;
-        const int64_t blocks = std::min<int64_t>((total + kThreads - 1) / kThreads, 65535);
+        const int64_t total_slots = elements_before * indexed_numel * slice_size;
+        // A small destination whose places are named many times is the shape a
+        // serial fold cannot serve: one thread per place, each waiting on its
+        // own run.  Those go one block per place instead.  A destination with
+        // more places than there are indices to scatter has nothing to
+        // parallelise and keeps the plain fold.
+        const bool segmented = accumulate && total_slots > 0 &&
+            total_slots <= kSegmentedMaxSlots && num_indices >= total_slots;
+        const int64_t blocks = segmented
+            ? std::min<int64_t>(total_slots, 65535)
+            : std::min<int64_t>((total + kThreads - 1) / kThreads, 65535);
         auto stream = getCurrentCUDAStream().stream();
 #define TP_PUT_SORTED(ctype, name) \
         case DType::name: \
-            index_put_sorted_kernel<ctype><<<blocks, kThreads, 0, stream>>>( \
-                num_indices, elements_before, slice_size, indexed_numel, \
-                sorted_keys.data_ptr<int64_t>(), \
-                original_positions.data_ptr<int64_t>(), \
-                static_cast<const ctype*>(expanded_value.data_ptr()), \
-                static_cast<ctype*>(src_.data_ptr()), accumulate); \
+            if (segmented) { \
+                index_put_segmented_kernel<kThreads, ctype> \
+                    <<<blocks, kThreads, 0, stream>>>( \
+                        num_indices, elements_before, slice_size, \
+                        indexed_numel, sorted_keys.data_ptr<int64_t>(), \
+                        original_positions.data_ptr<int64_t>(), \
+                        static_cast<const ctype*>(expanded_value.data_ptr()), \
+                        static_cast<ctype*>(src_.data_ptr())); \
+            } else { \
+                index_put_sorted_kernel<ctype><<<blocks, kThreads, 0, stream>>>( \
+                    num_indices, elements_before, slice_size, indexed_numel, \
+                    sorted_keys.data_ptr<int64_t>(), \
+                    original_positions.data_ptr<int64_t>(), \
+                    static_cast<const ctype*>(expanded_value.data_ptr()), \
+                    static_cast<ctype*>(src_.data_ptr()), accumulate); \
+            } \
             break;
         switch (self.dtype()) {
             TENSORPLAY_FORALL_SCALAR_TYPES(TP_PUT_SORTED)

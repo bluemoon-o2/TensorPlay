@@ -262,6 +262,67 @@ def host_fallbacks_are_counted():
 
 
 @case
+def shared_fallback_preserves_inputs_and_outputs():
+    # These operators have no explicit registration in the extension.
+    x = tp.arange(24, dtype=tp.float32).reshape(4, 6)
+    device = tp.device("opentp:1")
+    y = x.to(device)
+    out = tp.empty(4, 6, device=device)
+    with tp.utils.count_host_fallbacks() as calls:
+        values, indices = tp.topk(y, 3, dim=1)
+        result = tp.add(y, y, out=out)
+        inplace = tp.sin_(y)
+    assert calls == {"topk": 1, "add.out": 1, "sin_": 1}, calls
+    expected_values, expected_indices = tp.topk(x, 3, dim=1)
+    assert values.device == indices.device == device
+    assert_close(values, expected_values)
+    assert_close(indices, expected_indices)
+    assert result is out and inplace is y
+    assert_close(out, x + x)
+    assert_close(y, tp.sin(x))
+
+
+@case
+def shared_fallback_handles_lists_and_optionals():
+    device = tp.device("opentp:1")
+    x = tp.arange(12, dtype=tp.float32).reshape(3, 4)
+    y = x.to(device)
+    z = (x + 1).to(device)
+    index = tp.tensor([1, 3], dtype=tp.int64)
+    idx = index.to(device)
+    weight = tp.ones(4, device=device)
+    with tp.utils.count_host_fallbacks() as calls:
+        joined = tp.cat([y, z], dim=1)
+        selected = tp.ops.tp.index.Tensor(y, [None, idx])
+        stats = tp.native_layer_norm(y, [4], weight, None, 1.e-5)
+        products = tp._foreach_mul([y, z], 3.0)
+        tp._foreach_mul_([y, z], 2.0)
+    assert calls == {
+        "cat": 1, "index.Tensor": 1, "native_layer_norm": 1,
+        "_foreach_mul.Scalar": 1, "_foreach_mul_.Scalar": 1,
+    }, calls
+    assert all(t.device == device for t in (joined, selected, *stats, *products))
+    assert_close(joined, tp.cat([x, x + 1], dim=1))
+    assert_close(selected, tp.ops.tp.index.Tensor(x, [None, index]))
+    for actual, expected in zip(stats, tp.native_layer_norm(x, [4], tp.ones(4), None, 1.e-5)):
+        assert_close(actual, expected)
+    assert_close(products[0], x * 3)
+    assert_close(products[1], (x + 1) * 3)
+    assert_close(y, x * 2)
+    assert_close(z, (x + 1) * 2)
+
+
+@case
+def shared_fallback_autograd():
+    x = tp.arange(12, dtype=tp.float32).reshape(3, 4).requires_grad_()
+    y = x.detach().to("opentp:1").requires_grad_()
+    for t in (x, y):
+        tp.sin(t).sum().backward()
+    assert y.grad.device == y.device
+    assert_close(y.grad, x.grad)
+
+
+@case
 def missing_kernel_is_reported():
     # An operator with neither a host kernel (which the fallback could run)
     # nor a composite one.

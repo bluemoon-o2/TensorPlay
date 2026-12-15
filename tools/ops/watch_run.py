@@ -7,7 +7,7 @@ import time
 RUN = sys.argv[1]
 INTERVAL = int(sys.argv[2]) if len(sys.argv) > 2 else 30
 BUDGET = int(sys.argv[3]) if len(sys.argv) > 3 else 1800
-REPO = "lexing-2026/TensorPlay"
+REPO = "bluemoon-o2/TensorPlay"
 
 
 def gh(*args):

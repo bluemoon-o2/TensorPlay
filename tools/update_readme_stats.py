@@ -47,7 +47,7 @@ CLASS_PREFIX = "Test"
 TEST_FALSE = "__test__"
 
 BADGE_STYLE = "style=flat-square&labelColor=11B5D1&logo=pytest&logoColor=white"
-BADGE_LINK = "https://github.com/lexing-2026/TensorPlay/actions/workflows/trunk.yml"
+BADGE_LINK = "https://github.com/bluemoon-o2/TensorPlay/actions/workflows/trunk.yml"
 
 
 def is_test(node: ast.AST) -> bool:

@@ -6,6 +6,7 @@
 // translation unit includes this and instantiates only its own functor.
 
 #include "PointwiseCommon.cuh"
+#include "DTypeNames.h"
 #include "Quantizer.h"
 
 namespace tensorplay {
@@ -14,7 +15,7 @@ namespace cuda {
 // Complex values have no order: lt/le/gt/ge refuse them by name.
 inline void check_orderable(DType dtype) {
     if (isComplexType(dtype)) {
-        TP_THROW(NotImplementedError, "comparison not implemented for '", toString(dtype), "'");
+        TP_THROW(NotImplementedError, "comparison not implemented for '", scalarTypeName(dtype), "'");
     }
 }
 

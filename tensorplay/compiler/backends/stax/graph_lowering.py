@@ -1556,16 +1556,20 @@ class GraphLowering(Interpreter):
         return mean, m2
 
     # -- realization ------------------------------------------------------
-    def realize_input(self, box: TensorBox):
+    def realize_input(self, box: TensorBox, *, allow_shared: bool = False):
         """A buffer or a strided view of one, fit for a library call.
 
         A value that had nowhere to live is given a buffer here, and what
         comes back is that buffer rather than the box it was held in: a
         library call and a caller both want somewhere to read from, and the
         box only says what would be computed, not where it would be.
+
+        When ``allow_shared`` is set, a read-only realization that a library
+        call already made for the same value and layout is reused instead of
+        computing the value again.
         """
 
-        node = IrExternKernel.realize_input(box)
+        node = IrExternKernel.realize_input(box, allow_shared=allow_shared)
         # A value that had nowhere to live is given a buffer, and what a
         # caller wants back is where it now lives rather than the box that
         # holds it: a library call and a graph output both read from memory.
@@ -2359,7 +2363,10 @@ class GraphLowering(Interpreter):
         if storage is None:
             return result
         users = len(node.users)
-        if users > 1 and self._handed_over_to_a_reader(node):
+        if users > 1 and (
+            self._handed_over_to_a_reader(node)
+            or any(user.op == "output" for user in node.users)
+        ):
             # One of the readers is handed the value itself, so it ends up in
             # memory whatever the others do.  Put there as it is made, the
             # other readers read it from memory; left until that reader is
@@ -2713,7 +2720,7 @@ class GraphLowering(Interpreter):
                 self.graph_outputs.append(ir.NoneAsConstantBuffer())
                 continue
             self.graph_outputs.append(
-                self.realize_input(value)
+                self.realize_input(value, allow_shared=True)
             )
         self._separate_aliased_outputs()
         self.single_output = len(self.graph_outputs) == 1

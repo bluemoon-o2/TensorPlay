@@ -72,8 +72,8 @@ META_ORDERED_COMPARISON_KERNEL(ge)
 Tensor isclose_kernel(const Tensor& self, const Tensor& other, double rtol,
                       double atol, bool /*equal_nan*/) {
     if (self.dtype() != other.dtype()) {
-        TP_THROW(RuntimeError, toString(self.dtype()), " did not match ",
-                 toString(other.dtype()));
+        TP_THROW(RuntimeError, scalarTypeName(self.dtype()), " did not match ",
+                 scalarTypeName(other.dtype()));
     }
     if (rtol < 0) {
         TP_THROW(RuntimeError,

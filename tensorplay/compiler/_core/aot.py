@@ -762,6 +762,11 @@ def _is_view(node: Node) -> bool:
     return _op_name(node) in _VIEW_NAMES
 
 
+def _is_layout_reader(node: Node) -> bool:
+    """A view or reshape: reads the storage another value owns."""
+    return _is_view(node) or _op_name(node) == "reshape"
+
+
 def _is_fusible_op(node: Node) -> bool:
     return _is_recomputable(node) or _op_name(node) in _RANDOM_NAMES
 
@@ -863,9 +868,24 @@ def _choose_saved_values(
         while pending:
             cur = pending.pop()
             for user in cur.users:
-                if user not in required_fw and not _can_fuse(cur, user):
+                if user.op == "output":
+                    continue
+                if user in required_fw:
+                    # Forward readers do not materialize the value in the
+                    # backward, but a forward view can be the path through
+                    # which a backward op reaches it.
+                    if _is_view(user) and user not in seen:
+                        seen.add(user)
+                        pending.append(user)
+                    continue
+                if not _can_fuse(cur, user):
                     return True
-                if _is_view(user) and user not in seen:
+                # A view or reshape only re-reads the same memory, so it can
+                # lead to the backward kernel that reads the value without
+                # materializing anything of its own.  Other operations fuse
+                # into the loop of their readers and do not need the value
+                # stored.
+                if _is_layout_reader(user) and user not in seen:
                     seen.add(user)
                     pending.append(user)
         return False

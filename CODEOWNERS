@@ -1,34 +1,34 @@
 # Scopes align with the "release notes: *" label family (see .github/labels.yml).
 
 # Default owner for everything in the repo
-* @lexing-2026
+* @bluemoon-o2
 
 # Python frontend, Tensor API and bindings
-/tensorplay/ @lexing-2026
-/src/bindings/ @lexing-2026
+/tensorplay/ @bluemoon-o2
+/src/bindings/ @bluemoon-o2
 
 # TPX autograd engine
-/tpx/ @lexing-2026
-/config/derivatives.yaml @lexing-2026
+/tpx/ @bluemoon-o2
+/config/derivatives.yaml @bluemoon-o2
 
 # Stax compiler and tensorplay.compile
-/stax/ @lexing-2026
-/tensorplay/_stax/ @lexing-2026
+/stax/ @bluemoon-o2
+/tensorplay/_stax/ @bluemoon-o2
 
 # p10 core library and CPU/CUDA kernels
-/p10/ @lexing-2026
-/config/native_functions.yaml @lexing-2026
+/p10/ @bluemoon-o2
+/config/native_functions.yaml @bluemoon-o2
 
 # CUDA runtime, streams, graphs and caching allocator
-/tensorplay/cuda/ @lexing-2026
+/tensorplay/cuda/ @bluemoon-o2
 
 # Build system, packaging, CI and release tooling
-/CMakeLists.txt @lexing-2026
-/cmake/ @lexing-2026
-/.github/ @lexing-2026
-/tools/ @lexing-2026
-/pyproject.toml @lexing-2026
-/version.txt @lexing-2026
+/CMakeLists.txt @bluemoon-o2
+/cmake/ @bluemoon-o2
+/.github/ @bluemoon-o2
+/tools/ @bluemoon-o2
+/pyproject.toml @bluemoon-o2
+/version.txt @bluemoon-o2
 
 # Documentation
-/docs/ @lexing-2026
+/docs/ @bluemoon-o2

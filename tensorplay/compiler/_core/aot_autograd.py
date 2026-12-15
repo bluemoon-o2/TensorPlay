@@ -355,7 +355,8 @@ def _mark_replays_under_autograd(compiled: Any) -> None:
 
 
 def _native_replay_entry(
-    call: Callable[..., Any], head: Sequence[Any], nargs: int, *, writes_history: bool
+    call: Callable[..., Any], head: Sequence[Any], nargs: int, *, writes_history: bool,
+    direct_call: Callable[[list[Any]], Any] | None = None,
 ) -> Any:
     """A native steady-state entry over a recorded call, or None.
 
@@ -384,7 +385,7 @@ def _native_replay_entry(
     try:
         return installer(
             replay,
-            replay,
+            direct_call if direct_call is not None else replay,
             [],
             tensorplay.Tensor,
             nargs,
@@ -818,6 +819,16 @@ def aot_function(
         # so the compiler does not have to guess which arguments are weights.
         if flat_state_count:
             fw_module._tensorplay_state_input_count = flat_state_count
+        # A leaf result and no writes let a backend consume the positional
+        # input list directly. Structured outputs still need reconstruction.
+        direct_inference = (
+            not input_updates
+            and not flat_state_count
+            and not has_subclass
+            and out_plan.spec.is_leaf()
+        )
+        if direct_inference:
+            fw_module.meta["aot_inference_leaf"] = True
         compiled_fw = inference_compiler(fw_module, flat_primals)
         from .api import _release_recorded_values
 
@@ -864,9 +875,13 @@ def aot_function(
                 run_inference._tensorplay_guard = guard
 
         if not input_updates and not has_subclass:
+            direct_call = (
+                getattr(compiled_fw, "_tensorplay_direct_inference", None)
+                if direct_inference else None
+            )
             run_inference._replay_entry = (  # type: ignore[attr-defined]
                 lambda *, head, nargs: _native_replay_entry(
-                    run_inference, head, nargs, writes_history=False
+                    run_inference, head, nargs, writes_history=False, direct_call=direct_call
                 )
             )
         return run_inference

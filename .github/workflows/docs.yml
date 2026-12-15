@@ -4,7 +4,7 @@ name: docs
 # needs a compiled wheel — but never the source tree: PRs and main-branch
 # pushes install the ready-made nightly CPU wheel, and a published release
 # installs its own wheel from the release assets. Renders are published by
-# pushing the rendered output to lexing-2026/TensorPlay-website (push = deploy;
+# pushing the rendered output to bluemoon-o2/TensorPlay-website (push = deploy;
 # requires the WEBSITE_DEPLOY_TOKEN secret with push access to that repo).
 #
 # Versioned docs: a v* release additionally freezes its render under
@@ -135,7 +135,7 @@ jobs:
       - name: Checkout website repository
         uses: actions/checkout@v7
         with:
-          repository: lexing-2026/TensorPlay-website
+          repository: bluemoon-o2/TensorPlay-website
           token: ${{ secrets.WEBSITE_DEPLOY_TOKEN }}
           path: website
 

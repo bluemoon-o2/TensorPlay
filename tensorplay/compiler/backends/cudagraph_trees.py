@@ -77,6 +77,12 @@ class GraphNode:
         "layout_bound",
         "seen_ptrs",
         "fn",
+        "bound_checks",
+        "staged_positions",
+        "staged_set",
+        "staged_static",
+        "stage_fn",
+        "all_tensor_inputs",
     )
 
     def __init__(
@@ -119,6 +125,26 @@ class GraphNode:
         # The recorded body, kept so a caller can re-record with a different
         # set of bound inputs without running the body through the caller.
         self.fn = fn
+        # The replay-time questions below do not change once a node has been
+        # recorded.  Answer them here rather than rebuilding sorted positions
+        # and static-input address lists on every replay.
+        self.bound_checks = tuple(
+            (position, _input_ptr(static_inputs[position]))
+            for position in sorted(bound_positions)
+        )
+        self.staged_positions = tuple(
+            position for position in tensor_positions
+            if position not in bound_positions
+        )
+        self.staged_set = frozenset(self.staged_positions)
+        self.staged_static = tuple(
+            static_inputs[position] for position in self.staged_positions
+        )
+        self.stage_fn = getattr(graph, "stage_and_launch", None)
+        # When every argument is a tensor the positions name the arguments in
+        # order, so a replay can read the address it already collected by
+        # position instead of asking the tensor again.
+        self.all_tensor_inputs = len(tensor_positions) == len(static_inputs)
 
     def path(self) -> tuple[tuple, ...]:
         """The signatures from the root down to this node."""
@@ -368,7 +394,12 @@ class CUDAGraphTreeManager:
                 reset()
         return node
 
-    def _learn_input_binding(self, node: GraphNode, args: Sequence[Any]) -> GraphNode:
+    def _learn_input_binding(
+        self,
+        node: GraphNode,
+        args: Sequence[Any],
+        ptrs: Optional[tuple] = None,
+    ) -> tuple[GraphNode, tuple]:
         """Bind inputs that stay put and stage the ones that move.
 
         A recording made with every input staged copies the whole argument
@@ -379,31 +410,50 @@ class CUDAGraphTreeManager:
         keeps private buffers only for the moving positions.  An input bound
         this way that later moves is staged again by another recording, so
         the binding only ever reflects what the calls have shown.
+
+        The caller hands over the addresses it already collected for replay's
+        own check, so no second scan of the arguments is needed here.
         """
 
+        if ptrs is None:
+            ptrs = tuple(
+                _input_ptr(args[position]) for position in node.tensor_positions
+            )
         if not self._bind_stable or node.fn is None:
-            return node
+            return node, ptrs
         tensor_positions = node.tensor_positions
-        ptrs = tuple(_input_ptr(args[position]) for position in tensor_positions)
         seen = node.seen_ptrs
         node.seen_ptrs = ptrs
         if seen is None:
-            return node
-        changed = {
-            position
-            for position, previous, current in zip(
-                tensor_positions, seen, ptrs
-            )
-            if previous != current
-        }
+            return node, ptrs
+        if ptrs == seen:
+            # Nothing has moved since the previous call.  A recording that
+            # already reads every argument where the caller keeps it has
+            # nothing left to learn; otherwise the usual path below binds the
+            # rest of them.
+            if not node.staged_positions:
+                return node, ptrs
+            changed: set[int] = set()
+        else:
+            changed = {
+                position
+                for position, previous, current in zip(
+                    tensor_positions, seen, ptrs
+                )
+                if previous != current
+            }
+            # The common training step moves exactly the arguments that are
+            # already staged (a new gradient), so the binding stays as it is.
+            if changed == node.staged_set:
+                return node, ptrs
         # A layout that cannot be staged stays bound; a moved one of those
         # keeps the existing drift answer rather than re-recording forever.
         if node.layout_bound & changed:
-            return node
+            return node, ptrs
         stable = set(tensor_positions) - changed
         desired_bound = frozenset(node.layout_bound | stable)
         if desired_bound == node.bound_positions:
-            return node
+            return node, ptrs
         promoting = any(
             position in node.bound_positions
             and position not in node.layout_bound
@@ -413,7 +463,7 @@ class CUDAGraphTreeManager:
         if not promoting:
             stable_bytes = sum(_input_nbytes(args[position]) for position in stable)
             if stable_bytes < _STABLE_BIND_MIN_BYTES:
-                return node
+                return node, ptrs
         rebound = self.capture(
             node.key,
             node.fn,
@@ -422,7 +472,7 @@ class CUDAGraphTreeManager:
             replace=True,
         )
         rebound.seen_ptrs = ptrs
-        return rebound
+        return rebound, ptrs
 
     def replay(
         self, key: str, *args: Any, verify: bool = True, layout_checked: bool = False
@@ -442,30 +492,32 @@ class CUDAGraphTreeManager:
                     f"node {key!r} recorded for {node.signature}, replay args "
                     f"are {signature}"
                 )
-        node = self._learn_input_binding(node, args)
-        bound = node.bound_positions
-        if bound:
+        ptrs = tuple(
+            _input_ptr(args[position]) for position in node.tensor_positions
+        )
+        node, ptrs = self._learn_input_binding(node, args, ptrs)
+        if node.bound_checks:
             # A bound argument is read where the recording found it, so it
-            # must still be there; every other argument is copied below.
-            for position in sorted(bound):
-                recorded = _input_ptr(node.static_inputs[position])
-                if _input_ptr(args[position]) != recorded:
+            # must still be there; every other argument is copied below.  The
+            # recording's side of the comparison is fixed, and the caller's
+            # addresses were collected above for the binding check already.
+            all_tensors = node.all_tensor_inputs
+            for position, recorded in node.bound_checks:
+                actual = ptrs[position] if all_tensors else _input_ptr(args[position])
+                if actual != recorded:
                     raise CudaGraphInputDrift(
                         f"node {key!r} input at position {position} lives at "
-                        f"{_input_ptr(args[position])!r}, but the recording "
-                        f"reads it at {recorded!r}",
+                        f"{actual!r}, but the recording reads it at "
+                        f"{recorded!r}",
                         (position,),
                     )
-        staged_positions = [
-            position for position in node.tensor_positions
-            if position not in bound
-        ]
-        stage = getattr(node.graph, "stage_and_launch", None)
+        staged_positions = node.staged_positions
+        stage = node.stage_fn
         if stage is not None:
             # One native call stages the moving inputs and launches the graph.
             if staged_positions:
                 stage(
-                    [node.static_inputs[position] for position in staged_positions],
+                    node.staged_static,
                     [args[position] for position in staged_positions],
                 )
             else:
@@ -481,10 +533,11 @@ class CUDAGraphTreeManager:
         # caller that keeps a value gets a buffer of its own.  A caller that
         # knows which of the results are read (see ``copy_outputs``) can have
         # the rest handed over as they lie: they are dead once the call ends.
-        if self._copy_outputs is None:
+        copy = self._copy_outputs
+        if copy is None:
             copy = range(len(node.static_outputs))
-        else:
-            copy = self._copy_outputs
+        elif not copy:
+            return list(node.static_outputs)
         return [
             value.clone() if _looks_tensor(value) and index in copy else value
             for index, value in enumerate(node.static_outputs)

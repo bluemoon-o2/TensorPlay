@@ -71,3 +71,30 @@ reports median wall time divided by total lookups across all workers. The
 four-worker rows measure aggregate throughput. The benchmark checks handle
 names before timing and alternates the order of the two runtimes. It measures
 name lookup alone. Graphs that cache their handles skip this work.
+
+## Static graph matrix
+
+Use the same interpreter, device and thread count for both runtimes. Check
+the recorded `extension` path when testing an in-tree build. An editable
+installation can route extension imports to a different build.
+
+```bash
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+PYTHONPATH=. python benchmark/bench_stax_matrix.py --device cuda --cold \
+  --warmup 15 --iterations 120 --rounds 12 --json-out /tmp/stax-cuda.json
+PYTHONPATH=. python benchmark/bench_stax_matrix.py --device cpu --cold \
+  --warmup 15 --iterations 50 --rounds 12 --json-out /tmp/stax-cpu.json
+```
+
+Each cold row starts a new process with empty compiler cache directories.
+Timing starts after input creation and device initialization. The first
+result includes wrapper creation, lazy compilation, execution and device
+synchronization. Both compilers run in the same worker, with the first
+compiler alternating by row. Omit `--cold` to reuse caches across rows.
+
+Two independent batches must agree on shape, dtype and values. The timed
+loop rotates through both compiled functions and the local eager function.
+The speed ratios divide the comparison time by the Stax time, so values
+above one favor Stax. Check `codegen` to distinguish a bound native call
+from generated loop code. These small regions do not model training or
+whole-network throughput.

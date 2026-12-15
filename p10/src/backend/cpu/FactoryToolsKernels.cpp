@@ -14,6 +14,7 @@
 // All real-valued fills compute in double and cast to the storage dtype.
 
 #include "Tensor.h"
+#include "DTypeNames.h"
 #include "Dispatcher.h"
 #include "Scalar.h"
 #include "Exception.h"
@@ -211,7 +212,7 @@ Tensor& arange_out_kernel(const Scalar& start, const Scalar& end, const Scalar& 
             break;
         default:
             TP_THROW(NotImplementedError,
-                     "\"arange\" not implemented for '", toString(result.dtype()), "'");
+                     "\"arange\" not implemented for '", scalarTypeName(result.dtype()), "'");
     }
     return result;
 }
@@ -333,7 +334,7 @@ void linspace_fill_dispatch(Tensor& r, const Scalar& start, const Scalar& end,
             break;
         default:
             TP_THROW(NotImplementedError,
-                     "\"linspace\" not implemented for '", toString(r.dtype()), "'");
+                     "\"linspace\" not implemented for '", scalarTypeName(r.dtype()), "'");
     }
 }
 
@@ -439,7 +440,7 @@ void logspace_fill_dispatch(Tensor& r, const Scalar& start, const Scalar& end,
             break;
         default:
             TP_THROW(NotImplementedError,
-                     "\"logspace\" not implemented for '", toString(r.dtype()), "'");
+                     "\"logspace\" not implemented for '", scalarTypeName(r.dtype()), "'");
     }
 }
 
@@ -580,7 +581,7 @@ Tensor& eye_out_full_kernel(int64_t n, int64_t m, Tensor& result) {
         TP_EYE_FILL_CASE(complex<tensorplay::BFloat16>, BComplex32)
         default:
             TP_THROW(NotImplementedError,
-                     "\"eye\" not implemented for '", toString(result.dtype()), "'");
+                     "\"eye\" not implemented for '", scalarTypeName(result.dtype()), "'");
     }
 #undef TP_EYE_FILL_CASE
     return result;
@@ -663,7 +664,7 @@ Tensor& complex_out_kernel(const Tensor& real, const Tensor& imag, Tensor& resul
         }
         default:
             TP_THROW(NotImplementedError,
-                     "\"complex\" not implemented for '", toString(real.dtype()), "'");
+                     "\"complex\" not implemented for '", scalarTypeName(real.dtype()), "'");
     }
     return result;
 }
@@ -704,7 +705,7 @@ Tensor& polar_out_kernel(const Tensor& abs, const Tensor& angle, Tensor& result)
         }
         default:
             TP_THROW(NotImplementedError,
-                     "\"polar\" not implemented for '", toString(abs.dtype()), "'");
+                     "\"polar\" not implemented for '", scalarTypeName(abs.dtype()), "'");
     }
     return result;
 }

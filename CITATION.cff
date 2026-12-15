@@ -6,7 +6,7 @@ authors:
   - name: zlx
     email: feedback@tensorplay.org
     affiliation: Shanghai University
-repository-code: "https://github.com/lexing-2026/TensorPlay"
+repository-code: "https://github.com/bluemoon-o2/TensorPlay"
 url: "https://tensorplay.cn"
 license: Apache-2.0
 version: 1.4.0a0

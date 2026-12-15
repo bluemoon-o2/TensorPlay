@@ -1,4 +1,5 @@
 #include "Tensor.h"
+#include "DTypeNames.h"
 #include "Complex.h"
 #include "Dispatcher.h"
 #include "OutWrite.h"
@@ -458,7 +459,7 @@ Tensor comparison_kernel_impl(const Tensor& self, const Tensor& other, Op op) {
     DType common_dtype = promoteTypes(self.dtype(), other.dtype());
 
     if (!kEquality && isComplexType(common_dtype)) {
-        TP_THROW(NotImplementedError, "comparison not implemented for '", toString(common_dtype), "'");
+        TP_THROW(NotImplementedError, "comparison not implemented for '", scalarTypeName(common_dtype), "'");
     }
 
     comparison_pass<kEquality, C>(result, self, other, common_dtype, op);

@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include "DType.h"
+#include "DTypeNames.h"
 #include "DistributionDispatch.h"
 #include "Scalar.h"
 
@@ -27,11 +28,20 @@ TEST(DTypeTest, Classifiers) {
 }
 
 TEST(DTypeTest, MessageSpellings) {
-    // The "not implemented for 'X'" family uses enum-style spellings.
-    EXPECT_STREQ(toString(DType::Int64), "Long");
-    EXPECT_STREQ(toString(DType::Int8), "Char");
-    EXPECT_STREQ(toString(DType::Float32), "Float");
+    // The dtype's own name, as the enum spells it.
+    EXPECT_STREQ(toString(DType::Int64), "Int64");
+    EXPECT_STREQ(toString(DType::Int8), "Int8");
+    EXPECT_STREQ(toString(DType::Float32), "Float32");
     EXPECT_STREQ(toString(DType::BFloat16), "BFloat16");
+    // The "not implemented for 'X'" and "X did not match Y" families use the
+    // scalar kind's short name.
+    EXPECT_STREQ(scalarTypeName(DType::Int64), "Long");
+    EXPECT_STREQ(scalarTypeName(DType::Int8), "Char");
+    EXPECT_STREQ(scalarTypeName(DType::Float32), "Float");
+    EXPECT_STREQ(scalarTypeName(DType::BFloat16), "BFloat16");
+    EXPECT_STREQ(scalarTypeName(DType::Float8_e4m3fn), "Float8_e4m3fn");
+    EXPECT_STREQ(scalarTypeName(DType::QInt8), "QInt8");
+    EXPECT_STREQ(scalarTypeName(DType::Undefined), "Undefined");
     // The "out of bounds for X" family uses C-style spellings.
     using distribution::bounds_dtype_name;
     EXPECT_STREQ(bounds_dtype_name(DType::Int8), "signed char");

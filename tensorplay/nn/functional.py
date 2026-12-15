@@ -335,7 +335,7 @@ def dropout(input, p=0.5, training=True, inplace=False):
     # and a full copy of the tensor.  It also keeps the traced value the same
     # tensor the graph reads, so a later step cannot overwrite the caller's
     # input through an opaque call result.
-    if not training:
+    if not training or p == 0:
         return input
     if _capturing() and not inplace:
         captured = _capture_call(dropout, (input, p, training, inplace), {})

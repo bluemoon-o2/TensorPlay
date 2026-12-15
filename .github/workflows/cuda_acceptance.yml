@@ -1,17 +1,19 @@
 name: cuda_acceptance
 
-# CUDA device acceptance.  No runner in the hosted pool has a CUDA device, so
-# a device build lane can only prove that its wheel imports; the suites that
-# exercise a device therefore run only when someone dispatches this workflow
-# against a runner that has one.  The `runs_on` label must name such a runner,
-# and the toolkit must be one of the variants listed in
-# .github/cuda-variants.json.
-#
-# Nothing here gates a pull request.  Until a device runner is attached,
-# device changes are accepted by running the same suites on the development
-# host, and the lane records the result for the reviewer.
+# Set TP_CUDA_TEST_RUNNER to a dedicated Linux pool with two peer GPUs
+# to run these checks on internal pull requests and nightly builds.
+# Manual runs also support one GPU. Use a homogeneous pool because the
+# device wheel is built for the local GPUs and tested in a separate job.
 
 on:
+  workflow_call:
+    inputs:
+      runs_on:
+        required: true
+        type: string
+      require_two_gpus:
+        type: boolean
+        default: true
   workflow_dispatch:
     inputs:
       runs_on:
@@ -22,6 +24,10 @@ on:
         required: false
         default: "tensorplay-runner"
         type: string
+      require_two_gpus:
+        description: Require two GPUs with peer access and run all NCCL checks
+        default: false
+        type: boolean
       cuda_variant:
         description: Variant tag of the wheel under test
         required: false
@@ -44,13 +50,14 @@ on:
       pytest_extra_args:
         description: >-
           Extra pytest arguments for the device test run (e.g.
-          "-k 'reduction or graph' --tb=long").  Empty runs the full list.
+          "-k 'reduction or graph' --tb=long"). A required two-GPU run
+          must always include the multi-rank acceptance tests.
         required: false
         default: ""
         type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref_name }}
+  group: cuda-acceptance-${{ github.workflow }}-${{ github.ref_name }}
   cancel-in-progress: true
 
 permissions: read-all
@@ -66,7 +73,7 @@ jobs:
         name: Underscore the Python version for the lane names
         shell: bash
         env:
-          PYTHON_VERSION: ${{ inputs.python_version }}
+          PYTHON_VERSION: ${{ inputs.python_version || '3.12' }}
         run: |
           set -euo pipefail
           # Workflow expressions cannot rewrite a string, so the lane names
@@ -84,14 +91,19 @@ jobs:
       attestations: write
     uses: ./.github/workflows/_binary-build-test.yml
     with:
-      build_name: ${{ format('tensorplay-linux-x86_64-py{0}-{1}', needs.build-tags.outputs.python_tag, inputs.cuda_variant) }}
-      build_environment: ${{ format('cuda-acceptance-linux-x86_64-py{0}-{1}', needs.build-tags.outputs.python_tag, inputs.cuda_variant) }}
+      build_name: ${{ format('tensorplay-linux-x86_64-py{0}-{1}', needs.build-tags.outputs.python_tag, inputs.cuda_variant || 'cu130') }}
+      build_environment: ${{ format('cuda-acceptance-linux-x86_64-py{0}-{1}', needs.build-tags.outputs.python_tag, inputs.cuda_variant || 'cu130') }}
       runs_on: ${{ inputs.runs_on }}
-      python_version: ${{ inputs.python_version }}
-      cuda: ${{ inputs.cuda_variant }}
-      cuda_toolkit: ${{ inputs.cuda_toolkit }}
+      python_version: ${{ inputs.python_version || '3.12' }}
+      cuda: ${{ inputs.cuda_variant || 'cu130' }}
+      cuda_toolkit: ${{ inputs.cuda_toolkit || '13.0.2' }}
       run_test_suite: true
-      test_matrix: '[{"name":"device","test_files":"test/cuda/test_cuda_pointwise.py test/cuda/test_cuda_reductions.py test/cuda/test_cuda_backward.py test/cuda/test_cuda_ops.py test/cuda/test_cuda_batch_norm.py test/stax/test_stax_cudagraphs.py test/stax/test_stax_native_lowerings.py test/stax/test_stax_batch_norm_training.py test/stax/test_stax_training_grads_reach.py test/stax/test_runtime_assert_native.py"}]'
-      pytest_extra_args: ${{ inputs.pytest_extra_args }}
+      require_two_gpus: ${{ inputs.require_two_gpus }}
+      test_matrix: >-
+        [{"name":"device","test_files":"test/cuda/test_cuda_pointwise.py test/cuda/test_cuda_reductions.py test/cuda/test_cuda_backward.py test/cuda/test_cuda_ops.py test/cuda/test_cuda_batch_norm.py
+        test/stax/test_stax_cudagraphs.py test/stax/test_stax_dispatch_call.py test/stax/test_stax_native_lowerings.py test/stax/test_stax_batch_norm_training.py test/stax/test_stax_training_grads_reach.py test/stax/test_runtime_assert_native.py
+        test/test_scalar_type_diagnostics.py test/cuda/test_cuda_allocator_hardening.py test/cuda/test_cuda_memory_history_gpu.py test/cuda/test_cuda_mempool_pluggable_gpu.py test/cuda/test_cuda_ipc.py
+        test/distributed/_cuda_workers.py test/distributed/test_cuda_symmetric_memory.py test/distributed/test_nccl_process_group.py test/distributed/test_distributed.py"}]
+      pytest_extra_args: ${{ format('--rootdir . {0}', inputs.pytest_extra_args) }}
       upload_release: false
     secrets: inherit

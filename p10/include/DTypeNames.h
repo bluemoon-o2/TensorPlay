@@ -40,24 +40,16 @@ inline const char* elementTypeName(DType dtype) {
 // The scalar kind by its short name.
 inline const char* scalarTypeName(DType dtype) {
     switch (dtype) {
-        case DType::Bool: return "Bool";
         case DType::UInt8: return "Byte";
         case DType::Int8: return "Char";
-        case DType::UInt16: return "UInt16";
         case DType::Int16: return "Short";
-        case DType::UInt32: return "UInt32";
         case DType::Int32: return "Int";
-        case DType::UInt64: return "UInt64";
         case DType::Int64: return "Long";
         case DType::Float16: return "Half";
-        case DType::BFloat16: return "BFloat16";
         case DType::Float32: return "Float";
         case DType::Float64: return "Double";
-        case DType::ComplexHalf: return "ComplexHalf";
-        case DType::ComplexFloat: return "ComplexFloat";
-        case DType::ComplexDouble: return "ComplexDouble";
         case DType::BComplex32: return "ComplexBFloat16";
-        default: return "Undefined";
+        default: return toString(dtype);
     }
 }
 

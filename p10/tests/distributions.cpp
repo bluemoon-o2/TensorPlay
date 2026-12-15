@@ -105,7 +105,9 @@ TEST(DistributionTest, UniformOnOverlappingViewIsRejected) {
 
 TEST(DistributionTest, UniformHandlesComplexComponents) {
     Tensor t = ops::empty({32}, DType::ComplexFloat, Device(DeviceType::CPU));
-    ops::uniform_(t, -1.0, 1.0);
+    // Check the kernel's own reference before any wrapper returns its input.
+    Tensor& result = detail::redispatch_uniform__method(t, -1.0, 1.0, std::nullopt);
+    EXPECT_EQ(&result, &t);
     const auto* data = static_cast<const std::complex<float>*>(t.data_ptr());
     for (size_t i = 0; i < 32; ++i) {
         EXPECT_GE(data[i].real(), -1.0f);

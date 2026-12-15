@@ -1,22 +1,15 @@
 #include "CpuFallback.h"
+#include "tensorplay/ops/HostFallbackSchemas.h"
 
 #include <algorithm>
+#include <iterator>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 
 namespace tensorplay {
 namespace cpu_fallback {
 namespace detail {
-
-// Generated tables (HostFallbackRegistration_<i>.cpp).
-void register_host_fallbacks_0(DispatchKey key, int& count);
-void register_host_fallbacks_1(DispatchKey key, int& count);
-void register_host_fallbacks_2(DispatchKey key, int& count);
-void register_host_fallbacks_3(DispatchKey key, int& count);
-void register_host_fallbacks_4(DispatchKey key, int& count);
-void register_host_fallbacks_5(DispatchKey key, int& count);
-void register_host_fallbacks_6(DispatchKey key, int& count);
-void register_host_fallbacks_7(DispatchKey key, int& count);
 
 std::atomic<bool> host_call_counting{false};
 
@@ -30,6 +23,85 @@ std::mutex& counts_mutex() {
 std::unordered_map<std::string, int64_t>& counts() {
     static auto* table = new std::unordered_map<std::string, int64_t>;
     return *table;
+}
+
+template <typename T>
+void stage_slot(std::any& slot, Home& home) {
+    slot = Staged<T>::stage(boxed::read<T>(slot), home);
+}
+
+// Keep the caller's stack intact until redispatch and all copies succeed.
+// Borrowed outputs must point to the caller's tensor objects, even when
+// several distinct inputs share storage.
+void host_fallback(const OperatorHandle& handle, DispatchKey, BoxedStack& stack) {
+    const std::string_view name(handle.name());
+    const auto* schema = std::lower_bound(
+        std::begin(host_schemas), std::end(host_schemas), name,
+        [](const HostSchema& entry, std::string_view op) { return entry.name < op; });
+    TP_CHECK(schema != std::end(host_schemas) && schema->name == name &&
+                 schema->args.size() == stack.size(),
+             "invalid host fallback arguments for ", handle.name());
+    if (host_call_counting.load(std::memory_order_relaxed)) count_host_call(handle.name());
+
+    Home home;
+    Written written;
+    BoxedStack staged = stack;
+    std::vector<std::pair<Tensor*, Tensor>> borrows;
+    borrows.reserve(stack.size());
+    size_t index = 0;
+    for (HostArg kind : schema->args) {
+        auto& slot = staged[index++];
+        switch (kind) {
+            case HostArg::Plain: break;
+            case HostArg::Device: stage_slot<Device>(slot, home); break;
+            case HostArg::OptionalDevice: stage_slot<std::optional<Device>>(slot, home); break;
+            case HostArg::Tensor: stage_slot<Tensor>(slot, home); break;
+            case HostArg::OptionalTensor: stage_slot<std::optional<Tensor>>(slot, home); break;
+            case HostArg::List: stage_slot<std::vector<Tensor>>(slot, home); break;
+            case HostArg::OptionalList:
+                stage_slot<std::vector<std::optional<Tensor>>>(slot, home);
+                break;
+            case HostArg::WriteTensor: {
+                Tensor& original = boxed::mutable_ref<Tensor>(slot);
+                auto& copy = borrows.emplace_back(&original, to_host(original, home)).second;
+                written.add(original, copy);
+                slot = std::ref(copy);
+                break;
+            }
+            case HostArg::WriteList: {
+                const auto& original = boxed::read<std::vector<Tensor>>(slot);
+                auto copies = Staged<std::vector<Tensor>>::stage(original, home);
+                for (size_t i = 0; i < original.size(); ++i) written.add(original[i], copies[i]);
+                slot = std::move(copies);
+                break;
+            }
+        }
+    }
+
+    {
+        impl::ExcludeDispatchKeyGuard below(DispatchKeySet::autograd_keys() |
+                                            DispatchKeySet::autocast_keys() |
+                                            DispatchKeySet::vmap_keys());
+        Dispatcher::singleton().callBoxedForDispatchKey(handle, DispatchKey::CPU, staged);
+    }
+    {
+        impl::ExcludeDispatchKeyGuard below(DispatchKeySet::autograd_keys());
+        written.write_back();
+    }
+    for (auto& slot : staged) {
+        if (auto* ref = std::any_cast<std::reference_wrapper<Tensor>>(&slot)) {
+            auto it = std::find_if(borrows.begin(), borrows.end(), [&](const auto& pair) {
+                return &pair.second == &ref->get();
+            });
+            TP_CHECK(it != borrows.end(), "unexpected host fallback alias for ", handle.name());
+            slot = std::ref(*it->first);
+        } else if (auto* tensor = std::any_cast<Tensor>(&slot)) {
+            *tensor = tensor_to_home(*tensor, home, written);
+        } else if (auto* list = std::any_cast<std::vector<Tensor>>(&slot)) {
+            *list = result_to_home(std::move(*list), home, written);
+        }
+    }
+    stack.swap(staged);
 }
 
 } // namespace
@@ -64,14 +136,16 @@ int register_host_fallbacks(DispatchKey key) {
     TP_CHECK(is_backend_key(key) && key != DispatchKey::CPU,
              "register_host_fallbacks: ", toString(key), " is not a device backend key");
     int count = 0;
-    detail::register_host_fallbacks_0(key, count);
-    detail::register_host_fallbacks_1(key, count);
-    detail::register_host_fallbacks_2(key, count);
-    detail::register_host_fallbacks_3(key, count);
-    detail::register_host_fallbacks_4(key, count);
-    detail::register_host_fallbacks_5(key, count);
-    detail::register_host_fallbacks_6(key, count);
-    detail::register_host_fallbacks_7(key, count);
+    auto& dispatcher = Dispatcher::singleton();
+    for (const auto& schema : detail::host_schemas) {
+        const std::string name(schema.name);
+        if (!dispatcher.has_kernel(name, key) &&
+            !dispatcher.has_kernel(name, DispatchKey::Composite) &&
+            dispatcher.has_kernel(name, DispatchKey::CPU)) {
+            dispatcher.registerBoxedKernel(name, key, detail::host_fallback);
+            ++count;
+        }
+    }
     return count;
 }
 

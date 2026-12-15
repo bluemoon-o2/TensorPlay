@@ -1,4 +1,5 @@
 #include "QuantTensorOperators.h"
+#include "DTypeNames.h"
 #include "Tensor.h"
 #include "QuantizedViews.h"
 #include "Dispatcher.h"
@@ -440,7 +441,7 @@ Tensor arange_start_step_cuda(Scalar start, Scalar end, Scalar step,
         dtype == DType::Float16 || dtype == DType::BFloat16;
     if (!arange_dtype_supported) {
         TP_THROW(NotImplementedError,
-                 "\"arange\" not implemented for '" + std::string(toString(dtype)) + "'");
+                 "\"arange\" not implemented for '" + std::string(scalarTypeName(dtype)) + "'");
     }
 
     Tensor t({len}, dtype, dev);
@@ -467,7 +468,7 @@ Tensor arange_start_step_cuda(Scalar start, Scalar end, Scalar step,
         ARANGE_CASE(tensorplay::BFloat16, BFloat16)
         default:
             TP_THROW(NotImplementedError,
-                     "\"arange\" not implemented for '" + std::string(toString(dtype)) + "'");
+                     "\"arange\" not implemented for '" + std::string(scalarTypeName(dtype)) + "'");
     }
     #undef ARANGE_CASE
     return t;
@@ -520,7 +521,7 @@ Tensor linspace_cuda(Scalar start, Scalar end, int64_t steps,
             default:
                 TP_THROW(NotImplementedError,
                          "linspace CUDA does not support dtype '" +
-                         std::string(toString(dtype)) + "'");
+                         std::string(scalarTypeName(dtype)) + "'");
         }
     } else {
         const int64_t halfway = steps / 2;
@@ -558,7 +559,7 @@ Tensor linspace_cuda(Scalar start, Scalar end, int64_t steps,
             default:
                 TP_THROW(NotImplementedError,
                          "linspace CUDA does not support dtype '" +
-                         std::string(toString(dtype)) + "'");
+                         std::string(scalarTypeName(dtype)) + "'");
         }
 #undef LINSPACE_CASE
     }
@@ -602,7 +603,7 @@ Tensor logspace_cuda(Scalar start, Scalar end, int64_t steps, double base,
             default:
                 TP_THROW(NotImplementedError,
                          "logspace CUDA does not support dtype '" +
-                         std::string(toString(dtype)) + "'");
+                         std::string(scalarTypeName(dtype)) + "'");
         }
     } else {
         const int64_t halfway = steps / 2;
@@ -642,7 +643,7 @@ Tensor logspace_cuda(Scalar start, Scalar end, int64_t steps, double base,
             default:
                 TP_THROW(NotImplementedError,
                          "logspace CUDA does not support dtype '" +
-                         std::string(toString(dtype)) + "'");
+                         std::string(scalarTypeName(dtype)) + "'");
         }
 #undef LOGSPACE_CASE
     }

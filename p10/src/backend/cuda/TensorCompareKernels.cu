@@ -1,5 +1,6 @@
 // Tensor comparison operators - CUDA kernels.
 #include "Tensor.h"
+#include "DTypeNames.h"
 #include "Dispatcher.h"
 #include "Utils.h"
 #include "Exception.h"
@@ -177,8 +178,8 @@ void isclose_complex_loop(TensorIterator& iter, double rtol, double atol,
 
 Tensor isclose_cuda(const Tensor& self, const Tensor& other, double rtol, double atol, bool equal_nan) {
     if (self.dtype() != other.dtype()) {
-        TP_THROW(RuntimeError, toString(self.dtype()), " did not match ",
-                 toString(other.dtype()));
+        TP_THROW(RuntimeError, scalarTypeName(self.dtype()), " did not match ",
+                 scalarTypeName(other.dtype()));
     }
     TP_THROW_IF(rtol < 0, RuntimeError,
                 "rtol must be greater than or equal to zero, but got ", rtol);

@@ -273,43 +273,17 @@ Tensor randn_like_kernel_cuda(const Tensor& self, DType dtype, std::optional<Dev
 Tensor& uniform_kernel_cuda(Tensor& self, double from, double to,
                             std::optional<Generator> generator) {
     if (isComplexType(self.dtype())) {
+        if (self.numel() == 0) return self;
         Tensor real_view = tpx::ops::view_as_real(self);
         uniform_kernel_cuda(real_view, from, to, std::move(generator));
         return self;
     }
-    if (self.dtype() != DType::Float16 && self.dtype() != DType::BFloat16 &&
-        self.dtype() != DType::Float32 && self.dtype() != DType::Float64) {
-        TP_THROW(NotImplementedError, "uniform_() only supports floating dtypes on CUDA");
-    }
+    distribution::check_uniform_bounds(self.dtype(), from, to);
     if (!self.is_contiguous()) {
         return fill_via_contiguous(self, [&](Tensor& t) {
             return uniform_kernel_cuda(t, from, to, std::move(generator));
         });
     }
-    const double dtype_max = self.dtype() == DType::Float16
-        ? distribution::fp_dtype_max<Half>()
-        : self.dtype() == DType::BFloat16
-            ? distribution::fp_dtype_max<BFloat16>()
-            : self.dtype() == DType::Float32
-                ? distribution::fp_dtype_max<float>()
-                : distribution::fp_dtype_max<double>();
-    const char* dtype_name = distribution::bounds_dtype_name(self.dtype());
-    TP_THROW_IF(!(from >= -dtype_max && from <= dtype_max), RuntimeError,
-                "from is out of bounds for ", dtype_name);
-    TP_THROW_IF(!(to >= -dtype_max && to <= dtype_max), RuntimeError,
-                "to is out of bounds for ", dtype_name);
-    TP_THROW_IF(from > to, RuntimeError,
-                "uniform_ expects to return a [from, to) range, but found from=",
-                from, " > to=", to);
-    TP_THROW_IF((to - from) > dtype_max,
-                RuntimeError,
-                "uniform_ expects to-from <= std::numeric_limits<",
-                dtype_name,
-                ">::max(), but found to=", to, " and from=", from,
-                " which result in to-from to exceed the limit");
-    from = std::clamp(from, -dtype_max, dtype_max);
-    to = std::clamp(to, -dtype_max, dtype_max);
-
     if (self.numel() == 0) return self;
     int64_t n = self.numel();
     if (self.dtype() == DType::Float32) {

@@ -94,7 +94,7 @@ This map describes responsibilities, not completeness. A few roles are still mis
 
 ## Repositories
 
-- **[TensorPlay](https://github.com/lexing-2026/TensorPlay)** — core runtime, autograd, compiler, `nn`, optimizers, data loading and domain stacks.
+- **[TensorPlay](https://github.com/bluemoon-o2/TensorPlay)** — core runtime, autograd, compiler, `nn`, optimizers, data loading and domain stacks.
 - **[MegaLM](https://github.com/ohtensorplay/megalm)** — LLM inference and serving engine.
 - **[megaTrain](https://github.com/ohtensorplay/megatrain)** — general training core.
 - **[megaRL](https://github.com/ohtensorplay/megarl)** — RL post-training infrastructure.

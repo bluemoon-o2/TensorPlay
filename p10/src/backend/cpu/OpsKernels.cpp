@@ -1,4 +1,5 @@
 #include "QuantTensorOperators.h"
+#include "DTypeNames.h"
 // Elementwise arithmetic, comparison, math, clamp, and activation CPU kernels.
 #include "Tensor.h"
 #include "Dispatcher.h"
@@ -2099,7 +2100,7 @@ inline void check_shrink_dtype(const Tensor& self, const char* name) {
     const DType dtype = self.dtype();
     if (!isFloatingType(dtype) || isFloat8Type(dtype)) {
         TP_THROW(NotImplementedError, name, " not implemented for '",
-                 toString(dtype), "'");
+                 scalarTypeName(dtype), "'");
     }
 }
 

@@ -1,5 +1,6 @@
 // Tensor comparison operators - CPU kernels.
 #include "Tensor.h"
+#include "DTypeNames.h"
 #include "Complex.h"
 #include "Dispatcher.h"
 #include "Utils.h"
@@ -21,8 +22,8 @@ Tensor isclose_cpu(const Tensor& self, const Tensor& other, double rtol, double 
     // Complex inputs keep complex arithmetic: both the equality check and
     // the error use the full two-component value.
     if (self.dtype() != other.dtype()) {
-        TP_THROW(RuntimeError, toString(self.dtype()), " did not match ",
-                 toString(other.dtype()));
+        TP_THROW(RuntimeError, scalarTypeName(self.dtype()), " did not match ",
+                 scalarTypeName(other.dtype()));
     }
     TP_THROW_IF(rtol < 0, RuntimeError,
                 "rtol must be greater than or equal to zero, but got ", rtol);

@@ -4,5 +4,5 @@ contact_links:
     url: https://tensorplay.cn
     about: Documentation, wheel indexes and project overview.
   - name: Security vulnerability
-    url: https://github.com/lexing-2026/TensorPlay/security
+    url: https://github.com/bluemoon-o2/TensorPlay/security
     about: Please report security vulnerabilities privately via GitHub's private vulnerability reporting (see SECURITY.md), not as public issues.

@@ -419,4 +419,4 @@ Apache License 2.0, as the rest of the repository.
 is not affiliated with or endorsed by MetaX Technologies.  The lockup above
 is the vendor's public logo, used to identify the supported hardware.*
 
-[TensorPlay]: https://github.com/lexing-2026/TensorPlay
+[TensorPlay]: https://github.com/bluemoon-o2/TensorPlay

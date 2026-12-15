@@ -183,7 +183,7 @@ KernelFunction implicit_autograd_kernel(const OpEntry& entry,
     if (composite == nullptr) return nullptr;
     // A backend kernel of its own is a primitive the mode has to see.
     const KernelFunction own = dispatcher.direct_kernel(entry.name, backend);
-    if (own != nullptr && own != composite) return nullptr;
+    if (own != composite && dispatcher.has_kernel(entry.name, backend)) return nullptr;
     return composite;
 }
 

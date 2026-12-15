@@ -1,4 +1,5 @@
 #include "Tensor.h"
+#include "DTypeNames.h"
 #include "Dispatcher.h"
 #include "Generator.h"
 #include "DistributionsHelper.h"
@@ -785,7 +786,7 @@ Tensor binomial_kernel(const Tensor& count, const Tensor& prob,
         }
     } else {
         TP_THROW(NotImplementedError, "\"binomial_cpu\" not implemented for '",
-                  toString(count.dtype()), "'");
+                  scalarTypeName(count.dtype()), "'");
     }
     return out;
 }
@@ -793,7 +794,7 @@ Tensor binomial_kernel(const Tensor& count, const Tensor& prob,
 Tensor standard_gamma_kernel(const Tensor& self, std::optional<Generator> generator) {
     if (self.dtype() != DType::Float32 && self.dtype() != DType::Float64) {
         TP_THROW(NotImplementedError, "\"standard_gamma_cpu\" not implemented for '",
-                  toString(self.dtype()), "'");
+                  scalarTypeName(self.dtype()), "'");
     }
     Tensor out(static_cast<std::vector<int64_t>>(self.shape()), self.dtype(), self.device());
     if (self.numel() == 0) {
@@ -842,7 +843,7 @@ Tensor standard_gamma_kernel(const Tensor& self, std::optional<Generator> genera
 Tensor sample_dirichlet_kernel(const Tensor& self, std::optional<Generator> generator) {
     if (self.dtype() != DType::Float32 && self.dtype() != DType::Float64) {
         TP_THROW(NotImplementedError, "\"_sample_dirichlet_cpu\" not implemented for '",
-                  toString(self.dtype()), "'");
+                  scalarTypeName(self.dtype()), "'");
     }
     TP_CHECK(self.dim() >= 1, "dirichlet: expects a tensor with at least one dimension");
     Tensor out(static_cast<std::vector<int64_t>>(self.shape()), self.dtype(), self.device());
@@ -1230,37 +1231,13 @@ Tensor& random_to_kernel(Tensor& self, int64_t to,
 
 Tensor& uniform_kernel(Tensor& self, double from, double to,
                        std::optional<Generator> generator) {
-    // Complex tensors fill both components: recurse over the interleaved
-    // real view, which keeps the [from, to) contract per component.
     if (isComplexType(self.dtype())) {
+        if (self.numel() == 0) return self;
         Tensor real_view = tpx::ops::view_as_real(self);
-        return uniform_kernel(real_view, from, to, std::move(generator));
+        uniform_kernel(real_view, from, to, std::move(generator));
+        return self;
     }
-    if (!isFloatingType(self.dtype())) {
-        TP_THROW(NotImplementedError, "\"check_uniform_bounds\" not implemented for '",
-                 toString(self.dtype()), "'");
-    }
-
-    const char* dtype_name = distribution::bounds_dtype_name(self.dtype());
-    dispatch_floating(self.dtype(), [&](auto tag) {
-        using scalar_t = decltype(tag);
-        const double min = distribution::fp_dtype_lowest<scalar_t>();
-        const double max = distribution::fp_dtype_max<scalar_t>();
-        TP_THROW_IF(!(from >= min && from <= max), RuntimeError,
-                    "from is out of bounds for ", dtype_name);
-        TP_THROW_IF(!(to >= min && to <= max), RuntimeError,
-                    "to is out of bounds for ", dtype_name);
-        TP_THROW_IF(from > to, RuntimeError,
-                    "uniform_ expects to return a [from, to) range, but found from=",
-                    from, " > to=", to);
-        TP_THROW_IF((to - from) > distribution::fp_dtype_max<scalar_t>(), RuntimeError,
-                    "uniform_ expects to-from <= std::numeric_limits<", dtype_name,
-                    ">::max(), but found to=", to, " and from=", from,
-                    " which result in to-from to exceed the limit");
-        from = std::clamp(from, min, max);
-        to = std::clamp(to, min, max);
-    });
-
+    distribution::check_uniform_bounds(self.dtype(), from, to);
     if (self.numel() == 0) return self;
     check_writable_inplace(self);
     auto& gen = generator.has_value() ? *generator : default_generator();

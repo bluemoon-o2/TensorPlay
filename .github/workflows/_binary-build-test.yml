@@ -168,7 +168,7 @@ on:
         type: string
         default: >-
           [{"name":"core","test_files":"test/test_set_native.py test/test_compressed_sparse_constructors.py test/nn/test_embedding.py test/nn/test_pooling.py test/nn/test_nn_utils_norm.py"},
-          {"name":"tensor-core","test_files":"test/test_tensor_creation_ops.py test/test_type_promotion.py test/test_indexing.py test/test_complex.py test/test_view_ops.py test/random/test_random_reproducibility.py test/distributions/test_distribution_semantics.py test/distributions/test_distribution_families.py test/distributions/test_distribution_contracts.py test/distributions/test_distribution_shapes.py test/test_inplace_ops.py test/test_from_file.py test/test_legacy_linalg.py test/test_sgn.py test/test_meta_device.py test/test_unique_dim.py test/test_unique_native.py test/test_topk_native.py test/test_topk_semantics.py test/test_scatter_reduce_semantics.py test/test_reductions.py test/test_sort_native.py test/test_sort_semantics.py test/test_searchsorted_bucketize.py test/test_kthvalue_native.py test/test_median_native.py test/test_nan_reductions.py test/test_binary_arithmetic.py test/test_segment_reduce.py test/test_histogram_edges.py test/test_gradient_rules.py test/nn/test_conv3d_native.py test/numpy_compat/test_numpy_kernels.py"},
+          {"name":"tensor-core","test_files":"test/test_tensor_creation_ops.py test/test_scalar_type_diagnostics.py test/test_type_promotion.py test/test_indexing.py test/test_complex.py test/test_view_ops.py test/random/test_random_reproducibility.py test/distributions/test_distribution_semantics.py test/distributions/test_distribution_families.py test/distributions/test_distribution_contracts.py test/distributions/test_distribution_shapes.py test/test_inplace_ops.py test/test_from_file.py test/test_legacy_linalg.py test/test_sgn.py test/test_meta_device.py test/test_unique_dim.py test/test_unique_native.py test/test_topk_native.py test/test_topk_semantics.py test/test_scatter_reduce_semantics.py test/test_reductions.py test/test_sort_native.py test/test_sort_semantics.py test/test_searchsorted_bucketize.py test/test_kthvalue_native.py test/test_median_native.py test/test_nan_reductions.py test/test_binary_arithmetic.py test/test_segment_reduce.py test/test_histogram_edges.py test/test_gradient_rules.py test/nn/test_conv3d_native.py test/numpy_compat/test_numpy_kernels.py"},
           {"name":"special-functions","test_files":"test/test_special_native.py test/test_special_bessel_airy.py test/out_destination/test_special_out_destination_native.py test/test_incomplete_gamma.py test/test_special_polynomials.py test/test_special_sinc_expit.py"},
           {"name":"module-contracts","test_files":"test/test_module_contracts.py test/test_optimizer_contracts.py test/nn/test_module_hooks.py test/nn/test_lazy_modules.py test/nn/test_dropout.py test/nn/test_packed_sequence.py test/nn/test_load_state_dict.py test/nn/test_multihead_attention.py test/nn/test_parametrization.py test/nn/test_convolution.py test/ao/test_ao_pruning.py"},
           {"name":"optim","test_files":"test/optim/test_optim.py test/optim/test_optim_algorithms.py test/optim/test_optim_stateless.py test/optim/test_optim_swa_utils.py test/optim/test_lr_scheduler.py"},
@@ -187,6 +187,10 @@ on:
           device build lane on a runner without the device only proves the
           wheel imports, so the suites there are asked for by the lane that
           runs on hardware which has it.
+      require_two_gpus:
+        type: boolean
+        default: false
+        description: Require CUDA peer access and multi-rank coverage
       pytest_extra_args:
         required: false
         type: string
@@ -349,23 +353,6 @@ jobs:
           printf '%s\n' 'server_startup_timeout_ms = 120000' > "$sccache_config"
           echo "SCCACHE_CONF=$sccache_config" >> "$GITHUB_ENV"
           echo "SCCACHE_ERROR_LOG=$RUNNER_TEMP/sccache-error.log" >> "$GITHUB_ENV"
-
-      - name: Restore compiler cache
-        id: compiler-cache
-        if: false
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ runner.temp }}/unused-sccache-cache
-          # The lane identity is os+arch+python+cuda. The publishing
-          # workflow prefixes its build_environment differently from the
-          # trunk and nightly ones, so keying on it would wall the caches
-          # off from each other; keying on the lane identity instead lets
-          # every publisher build reuse the caches that the trunk and the
-          # scheduled nightly runs keep warm for the same environment.
-          key: buildcache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.python_version }}-${{ inputs.cuda }}-${{ github.sha }}
-          restore-keys: |
-            buildcache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.python_version }}-${{ inputs.cuda }}-
-            buildcache-${{ runner.os }}-${{ runner.arch }}-
 
       # Release tags pin the exact version. A repair dispatch derives it
       # from the requested tag for the same reason -- the wheels it builds
@@ -538,7 +525,7 @@ jobs:
         env:
           GPU_ARCH_TYPE: ${{ inputs.rocm != '' && 'rocm' || (inputs.cuda != 'cpu' && 'cuda' || 'cpu') }}
           SKBUILD_CMAKE_DEFINE: >-
-            ${{ inputs.rocm != '' && 'USE_CUDA=OFF;USE_ROCM=ON' || (inputs.cuda != 'cpu' && 'USE_CUDA=ON' || 'USE_CUDA=OFF') }};USE_MPI=OFF
+            ${{ inputs.rocm != '' && 'USE_CUDA=OFF;USE_ROCM=ON' || (inputs.cuda != 'cpu' && 'USE_CUDA=ON' || 'USE_CUDA=OFF') }};USE_MPI=OFF${{ inputs.run_test_suite && inputs.cuda != 'cpu' && ';TP_CUDA_ARCH_LIST=Auto' || '' }}
           TP_ROCM_ARCH: ${{ inputs.rocm_arch }}
           MAX_JOBS: ${{ inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && '3' || ((inputs.cuda != 'cpu' || inputs.rocm != '') && (contains(runner.name, 'tensorplay-runner') && '4' || '2') || '')) }}
           CCACHE_MAXSIZE: 2G
@@ -585,6 +572,7 @@ jobs:
       # those instructions outside the dispatcher and kills CPUs without them
       # (Note [Linking ISA-tier kernel copies] in p10/CMakeLists.txt).
       - name: Check the wheel for leaked ISA-tier code
+        id: wheel-layout
         if: ${{ runner.os == 'Linux' && runner.arch == 'X64' }}
         shell: bash
         run: |
@@ -593,6 +581,26 @@ jobs:
           unpacked="$(mktemp -d)"
           python3 -m zipfile -e "${wheels[0]}" "$unpacked"
           python3 tools/check_isa_tier_leaks.py "$unpacked/tensorplay/lib/libp10.so"
+          echo "lib=$unpacked/tensorplay/lib" >> "$GITHUB_OUTPUT"
+
+      - name: Exercise the packaged C++ runtime
+        if: ${{ runner.os == 'Linux' && runner.arch == 'X64' && inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.python_version == '3.12' }}
+        shell: bash
+        env:
+          TP_LIBRARY_DIR: ${{ steps.wheel-layout.outputs.lib }}
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: |
+          set -euo pipefail
+          SUDO=""
+          if [ "$(id -u)" != "0" ]; then SUDO=sudo; fi
+          $SUDO apt-get update -qq
+          $SUDO apt-get install -y -qq --no-install-recommends libgtest-dev
+          tests="$(mktemp -d)"
+          cmake -S p10/tests -B "$tests" -DCMAKE_BUILD_TYPE=Release \
+            -DTP_LIBRARY_DIR="$TP_LIBRARY_DIR"
+          cmake --build "$tests" --parallel 2
+          ctest --test-dir "$tests" --output-on-failure --no-tests=error
 
       # Python resolves the extension's DLLs from tensorplay/lib and System32
       # only. A DLL linked through its import library but left out of the
@@ -607,7 +615,6 @@ jobs:
         if: always()
         shell: bash
         run: |
-          echo "Exact compiler cache hit: ${{ steps.compiler-cache.outputs.cache-hit }}"
           if command -v sccache >/dev/null 2>&1; then
             sccache --show-stats || true
           fi
@@ -617,7 +624,7 @@ jobs:
           fi
 
       - name: Save compiler cache
-        if: ${{ always() && !cancelled() && inputs.save_cache && steps.compiler-cache.outputs.cache-hit != 'true' && !contains(runner.name, 'tensorplay-runner') && env.TP_S3_CACHE != '1' }}
+        if: ${{ always() && !cancelled() && inputs.save_cache && !contains(runner.name, 'tensorplay-runner') && env.TP_S3_CACHE != '1' }}
         uses: actions/cache/save@v6
         with:
           path: ${{ env.CACHE_PATH }}
@@ -755,14 +762,29 @@ jobs:
           print("CPU smoke test ok:", getattr(tp, "__version__", "ok"))
           PY
 
-      - name: Smoke test (CUDA import only)
+      - name: Check CUDA wheel and requested hardware
         if: ${{ inputs.cuda != 'cpu' && inputs.rocm == '' }}
         shell: bash
         working-directory: ${{ runner.temp }}
+        env:
+          DEVICE_SUITE: ${{ inputs.run_test_suite }}
+          REQUIRE_TWO_GPUS: ${{ inputs.require_two_gpus }}
         run: |
           python - <<'PY'
+          import os
+          import sys
           import tensorplay as tp
           print("CUDA wheel import ok:", getattr(tp, "__version__", "ok"))
+          if os.environ["DEVICE_SUITE"] == "true":
+              if sys.platform != "linux" or not tp.version.cuda or not tp.cuda.is_available():
+                  raise SystemExit("Device acceptance requires Linux and a working CUDA wheel")
+              tp.ones(1, device="cuda").sum().item()
+          if os.environ["REQUIRE_TWO_GPUS"] == "true":
+              import tensorplay.distributed as dist
+              if not dist.is_nccl_available() or tp.cuda.device_count() < 2:
+                  raise SystemExit("Multi-rank acceptance requires NCCL and two visible GPUs")
+              if not all(tp.cuda.can_device_access_peer(i, 1 - i) for i in range(2)):
+                  raise SystemExit("GPUs 0 and 1 need bidirectional peer access")
           PY
 
       - name: Smoke test (ROCm import only)
@@ -780,7 +802,7 @@ jobs:
         shell: bash
         env:
           TEST_FILES: ${{ matrix.test_files }}
-          PYTEST_EXTRA_ARGS: ${{ inputs.pytest_extra_args }}
+          PYTEST_ADDOPTS: ${{ inputs.pytest_extra_args }}
           TP_ENGINE_TRACE: ${{ runner.os == 'Windows' && matrix.name == 'autograd' && '3' || '0' }}
         run: |
           set -euo pipefail
@@ -799,9 +821,33 @@ jobs:
           fi
           cd "$test_root"
           python -m pytest . --import-mode=importlib -q \
-            $PYTEST_EXTRA_ARGS \
             --junitxml="$result_root/junit.xml" \
             2>&1 | tee "$result_root/pytest.log"
+
+      - name: Verify that the multi-rank tests actually ran
+        if: ${{ inputs.require_two_gpus }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          required = {
+              "test_single_rank_nccl_mem_registration",
+              "test_two_rank_registered_memory",
+              "test_two_rank_split_ddp_and_trace",
+              "test_two_rank_graph_capture",
+              "test_watchdog_timeout_absent_peer",
+              "test_wait_timeout_absent_peer",
+              "test_symmetric_memory_two_gpus",
+              "test_ipc_strided_views_share_the_original_bytes",
+          }
+          report = ET.parse("ci-test-results/junit.xml")
+          passed = {
+              case.get("name") for case in report.iter("testcase")
+              if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))
+          }
+          if required - passed:
+              raise SystemExit(f"Missing CUDA results {sorted(required - passed)}")
+          PY
 
       - name: Upload test results
         if: ${{ always() && ((inputs.cuda == 'cpu' && inputs.rocm == '') || inputs.run_test_suite) }}

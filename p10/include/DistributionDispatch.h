@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "DType.h"
+#include "DTypeNames.h"
 #include "Exception.h"
 #include "Half.h"
 #include "BFloat16.h"
@@ -72,6 +73,31 @@ template <> inline double fp_dtype_max<BFloat16>() {
 
 template <typename T>
 inline double fp_dtype_lowest() { return -fp_dtype_max<T>(); }
+
+// Validate the real component before the draw, even for an empty destination.
+inline void check_uniform_bounds(DType dtype, double from, double to) {
+    double limit;
+    switch (dtype) {
+        case DType::Float16: limit = fp_dtype_max<Half>(); break;
+        case DType::BFloat16: limit = fp_dtype_max<BFloat16>(); break;
+        case DType::Float32: limit = fp_dtype_max<float>(); break;
+        case DType::Float64: limit = fp_dtype_max<double>(); break;
+        default:
+            TP_THROW(NotImplementedError, "\"check_uniform_bounds\" not implemented for '",
+                     scalarTypeName(dtype), "'");
+    }
+    TP_THROW_IF(!(from >= -limit && from <= limit), RuntimeError,
+                "from is out of bounds for ", bounds_dtype_name(dtype));
+    TP_THROW_IF(!(to >= -limit && to <= limit), RuntimeError,
+                "to is out of bounds for ", bounds_dtype_name(dtype));
+    TP_THROW_IF(from > to, RuntimeError,
+                "uniform_ expects to return a [from, to) range, but found from=",
+                from, " > to=", to);
+    TP_THROW_IF(to - from > limit, RuntimeError,
+                "uniform_ expects to-from <= std::numeric_limits<", scalarTypeName(dtype),
+                ">::max(), but found to=", to, " and from=", from,
+                " which result in to-from to exceed the limit");
+}
 
 // The largest value a draw without an upper bound may take: every integer a
 // floating type represents exactly, or the integer type's own maximum.

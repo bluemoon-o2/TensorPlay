@@ -8,9 +8,9 @@ body:
       value: |
         Thanks for taking the time to fill out this bug report!
 
-        Before submitting, please [search existing issues](https://github.com/lexing-2026/TensorPlay/issues?q=is%3Aissue+is%3Aopen+label%3Abug)
+        Before submitting, please [search existing issues](https://github.com/bluemoon-o2/TensorPlay/issues?q=is%3Aissue+is%3Aopen+label%3Abug)
         to avoid duplicates. Security vulnerabilities must be reported
-        privately via [GitHub Security Advisories](https://github.com/lexing-2026/TensorPlay/security), not here.
+        privately via [GitHub Security Advisories](https://github.com/bluemoon-o2/TensorPlay/security), not here.
   - type: textarea
     id: version
     attributes:

@@ -444,6 +444,14 @@ class Optimizer:
 
     @_disable_capture
     def zero_grad(self, set_to_none=True):
+        if set_to_none:
+            # The grad getter crosses into the tensor binding per parameter;
+            # assigning None unconditionally clears every slot (and is a
+            # no-op for one already cleared) with one fewer call each.
+            for group in self.param_groups:
+                for p in group['params']:
+                    p.grad = None
+            return
         foreach = bool(
             self.defaults.get("foreach", False)
             or self.defaults.get("fused", False)
@@ -453,19 +461,16 @@ class Optimizer:
             for p in group['params']:
                 grad = p.grad
                 if grad is not None:
-                    if set_to_none:
-                        p.grad = None
+                    if grad.grad_fn is not None:
+                        grad.detach_()
                     else:
-                        if grad.grad_fn is not None:
-                            grad.detach_()
-                        else:
-                            grad.requires_grad_(False)
-                        if foreach and not grad.is_sparse:
-                            grouped_grads.setdefault(
-                                (grad.device, grad.dtype), []
-                            ).append(grad)
-                        else:
-                            grad.zero_()
+                        grad.requires_grad_(False)
+                    if foreach and not grad.is_sparse:
+                        grouped_grads.setdefault(
+                            (grad.device, grad.dtype), []
+                        ).append(grad)
+                    else:
+                        grad.zero_()
         if foreach:
             for grads in grouped_grads.values():
                 tp._foreach_zero_(grads)

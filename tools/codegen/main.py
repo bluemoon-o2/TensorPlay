@@ -182,12 +182,11 @@ def _gen_python_dispatch(ctx: CodegenContext) -> None:
 @register_generator("KernelSignatures")
 def _gen_kernel_signatures(ctx: CodegenContext) -> None:
     from .gen_kernel_signatures import (
-        generate_host_fallback_tables,
+        generate_host_fallback_schemas,
         generate_kernel_signatures_header,
     )
     ctx.write("KernelSignatures.h", generate_kernel_signatures_header(ctx.funcs))
-    for name, source in generate_host_fallback_tables(ctx.funcs).items():
-        ctx.write(name, source)
+    ctx.write("HostFallbackSchemas.h", generate_host_fallback_schemas(ctx.funcs))
 
 
 @register_generator("Structured")

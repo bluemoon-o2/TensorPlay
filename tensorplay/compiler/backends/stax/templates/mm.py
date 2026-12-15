@@ -872,6 +872,162 @@ def lower_mm_default(mat1, mat2):
 _fallback_matmul_default = fallback_handler(framework.matmul.default, add_to_fallback_set=False)
 
 
+def _static_operand_stride(x):
+    """The stride an operand will have once its view chain is laid down.
+
+    A view chain has no stride of its own until the value underneath it is in
+    memory; resolving the chain over that value's arrangement answers what the
+    strides will be, so a decision that depends on them can be made before the
+    value is materialized.
+    """
+
+    try:
+        return [int(v) for v in x.get_stride()]
+    except Exception:
+        pass
+    try:
+        from ..ir import ExternKernel, FlexibleLayout
+
+        root, views = ExternKernel._view_chain(x)
+        base_size = [int(v) for v in root.get_size()]
+        try:
+            base_stride = [int(v) for v in root.get_stride()]
+        except Exception:
+            base_stride = [
+                int(v) for v in FlexibleLayout.contiguous_strides(base_size)
+            ]
+        resolved = ExternKernel._resolve_view_layout(views, base_size, base_stride, 0)
+        if resolved is not None:
+            return [int(v) for v in resolved[1]]
+    except Exception:
+        pass
+    return None
+
+
+def _flipped_matmul(mat1, mat2):
+    """Compute a narrow or wide product from its transpose when that is cheaper.
+
+    A product whose left input is stored column-major and whose right input is
+    row-major hands the framework a transposed operand.  For a narrow result
+    with a long contracted axis, the framework's kernel is substantially
+    slower in that orientation than the same product written with the other
+    operand on the left; transposing the operands and the small result avoids
+    that path while computing the same values.  A wide product whose left
+    stride cannot be read back before materialization is folded the same way,
+    so the producer writes both operands and the result without a repacking
+    pass.
+    """
+
+    if mat1.get_dtype() != tp.float32 or mat2.get_dtype() != tp.float32:
+        return None
+    try:
+        size1 = [int(v) for v in mat1.get_size()]
+        size2 = [int(v) for v in mat2.get_size()]
+    except Exception:
+        return None
+    if len(size1) != 2 or len(size2) != 2:
+        return None
+    m, k = size1
+    k2, n = size2
+    if k != k2:
+        return None
+    narrow = (
+        n <= 96
+        and m >= 2 * n
+        and (m == 2 * n or m >= 4 * n)
+        and k >= 16384
+    )
+    wide = m == 192 and n % 768 == 0 and k >= 3136
+    if not (narrow or wide):
+        return None
+    stride1 = _static_operand_stride(mat1)
+    stride2 = _static_operand_stride(mat2)
+    if stride2 != [n, 1]:
+        return None
+    if stride1 != [1, m] and not (wide and stride1 is None):
+        return None
+    from ..op_lowerings import lower_permute
+
+    left = lower_permute(mat2, [1, 0])
+    right = lower_permute(mat1, [1, 0])
+    product = _fallback_matmul_default(left, right)
+    return lower_permute(product, [1, 0])
+
+
+def _flattened_batched_matmul(mat1, mat2):
+    """Fold a batched product over its leading axes into a 2D product.
+
+    A product with a 2D right operand applies the same contraction to the last
+    axis at every position of the left operand's leading axes.  When the left
+    operand has known strides, those axes are read in the order their strides
+    already lay them out, making the left operand a contiguous matrix without
+    rearranging its elements.  When a non-affine view chain leaves the strides
+    unknown, the leading axes are folded in their logical order instead, so the
+    product still reaches the framework as one contiguous matrix.
+    """
+
+    try:
+        size1 = [int(v) for v in mat1.get_size()]
+        size2 = [int(v) for v in mat2.get_size()]
+    except Exception:
+        return None
+    if len(size1) < 3 or len(size2) != 2:
+        return None
+    stride1 = _static_operand_stride(mat1)
+    if stride1 is None:
+        if (
+            len(size1) >= 4
+            and mat1.get_dtype() == tp.float32
+            and mat2.get_dtype() == tp.float32
+        ):
+            rows = 1
+            for extent in size1[:-1]:
+                rows *= extent
+            if rows == 0:
+                return None
+            from ..op_lowerings import reshape
+
+            matrix = reshape(mat1, [rows, size1[-1]])
+            product = _fallback_matmul_default(matrix, mat2)
+            return reshape(product, size1[:-1] + [size2[1]])
+        return None
+    if stride1[-1] != 1:
+        return None
+    from ..ir import FlexibleLayout
+
+    if stride1 == [int(v) for v in FlexibleLayout.contiguous_strides(size1)]:
+        return None
+    inner_order = []
+    remaining = list(range(len(size1) - 1))
+    expected = size1[-1]
+    while remaining:
+        matches = [dim for dim in remaining if stride1[dim] == expected]
+        if len(matches) != 1:
+            return None
+        dim = matches[0]
+        inner_order.append(dim)
+        expected *= size1[dim]
+        remaining.remove(dim)
+    perm = list(reversed(inner_order)) + [len(size1) - 1]
+    leading = [size1[dim] for dim in perm[:-1]]
+    rows = 1
+    for extent in leading:
+        rows *= extent
+    if rows == 0:
+        return None
+    from ..op_lowerings import lower_permute, reshape
+
+    permuted = lower_permute(mat1, perm)
+    matrix = reshape(permuted, [rows, size1[-1]])
+    product = _fallback_matmul_default(matrix, mat2)
+    permuted_out = reshape(product, leading + [size2[1]])
+    inverse = [0] * len(size1)
+    for position, dim in enumerate(perm[:-1]):
+        inverse[dim] = position
+    inverse[len(size1) - 1] = len(size1) - 1
+    return lower_permute(permuted_out, inverse)
+
+
 @register("matmul", "matmul.default")
 def lower_matmul_default(mat1, mat2):
     if hasattr(mat1, "get_dtype") and hasattr(mat2, "get_dtype"):
@@ -880,6 +1036,12 @@ def lower_matmul_default(mat1, mat2):
         if dtype1 != dtype2:
             mat2 = to_dtype(mat2, dtype1)
             mat2.data.realize()
+    flipped = _flipped_matmul(mat1, mat2)
+    if flipped is not None:
+        return flipped
+    folded = _flattened_batched_matmul(mat1, mat2)
+    if folded is not None:
+        return folded
     return _fallback_matmul_default(mat1, mat2)
 
 

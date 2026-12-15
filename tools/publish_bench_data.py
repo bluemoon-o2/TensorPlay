@@ -43,7 +43,7 @@ def main() -> int:
                         help="performance-gate JSON whose violation keys the next run compares against")
     args = parser.parse_args()
 
-    repository = os.environ.get("GITHUB_REPOSITORY", "lexing-2026/TensorPlay")
+    repository = os.environ.get("GITHUB_REPOSITORY", "bluemoon-o2/TensorPlay")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
 
     suites = {}

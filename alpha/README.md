@@ -36,7 +36,7 @@ TP 301 不训练 API 熟练度；它要求学生把 Tensor 存储、VJP、拓扑
 | 贡献 | 算子、后端插件、文档、测试 | 第一个可合并的 PR |
 | 构建 | MegaLM、megaTrain、megaRL、megatensors | 训练、推理、后训练与序列化系统 |
 
-仓库在 [GitHub](https://github.com/lexing-2026/TensorPlay)，文档与教程在 [tensorplay.cn](https://www.tensorplay.cn/)，社区在 [Discord](https://discord.gg/u6T5e2kGJm)。
+仓库在 [GitHub](https://github.com/bluemoon-o2/TensorPlay)，文档与教程在 [tensorplay.cn](https://www.tensorplay.cn/)，社区在 [Discord](https://discord.gg/u6T5e2kGJm)。
 
 生态分层、贡献路径与品牌语言见 [TensorPlay 生态与课程品牌](course/ecosystem.md)。
 

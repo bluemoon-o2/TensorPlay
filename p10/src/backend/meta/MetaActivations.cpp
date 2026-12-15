@@ -9,6 +9,7 @@
 // touch element data that a meta tensor does not own.
 
 #include "MetaCommon.h"
+#include "DTypeNames.h"
 
 #include "Scalar.h"
 #include "TypePromotion.h"
@@ -96,7 +97,7 @@ void check_shrink_dtype(const Tensor& self, const char* name) {
     const DType dtype = self.dtype();
     if (!isFloatingType(dtype) || isFloat8Type(dtype)) {
         TP_THROW(NotImplementedError, name, " not implemented for '",
-                 toString(dtype), "'");
+                 scalarTypeName(dtype), "'");
     }
 }
 
@@ -322,7 +323,7 @@ Tensor frac_kernel(const Tensor& self) {
     // The fractional part has no whole-number pass to run in.
     if (isIntegralType(dt)) {
         TP_THROW(NotImplementedError, "frac is not implemented for '",
-                 toString(dt), "'");
+                 scalarTypeName(dt), "'");
     }
     return unary_meta(self);
 }
@@ -334,7 +335,7 @@ Tensor& frac_inplace_kernel(Tensor& self) {
     }
     if (isIntegralType(dt)) {
         TP_THROW(NotImplementedError, "frac is not implemented for '",
-                 toString(dt), "'");
+                 scalarTypeName(dt), "'");
     }
     return self;
 }

@@ -36,6 +36,9 @@ CASES = [
     "vmap_over_device_tensors",
     "profiler_reports_device_time",
     "host_fallbacks_are_counted",
+    "shared_fallback_preserves_inputs_and_outputs",
+    "shared_fallback_handles_lists_and_optionals",
+    "shared_fallback_autograd",
     "missing_kernel_is_reported",
 ]
 

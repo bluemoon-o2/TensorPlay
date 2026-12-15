@@ -7,7 +7,7 @@ Compile these notes with the following workflow:
    carries a "release notes: *" label (applied automatically from paths via
    .github/labeler.yml, adjust manually when needed). List them with:
 
-     gh pr list --repo lexing-2026/TensorPlay --state merged --limit 200 \
+     gh pr list --repo bluemoon-o2/TensorPlay --state merged --limit 200 \
        --search "label:\"release notes: compiler\" merged:>=<prev-release-date>" \
        --json number,title,labels
 

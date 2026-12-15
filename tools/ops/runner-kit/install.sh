@@ -5,7 +5,7 @@ set -euo pipefail
 KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOKEN="${1:?usage: ./install.sh <registration-token> [runner-name]}"
 RNAME="${2:-tensorplay-runner-1}"
-REPO_URL="https://github.com/lexing-2026/TensorPlay"
+REPO_URL="https://github.com/bluemoon-o2/TensorPlay"
 RELAY="${TP_RELAY:-/tmp/tp-relay}"
 RUNNER_DIR="$RELAY/runner"
 PROXY="http://127.0.0.1:7897"
@@ -42,7 +42,7 @@ if ! grep -q "tp-mirror-rules" "$HOME/.gitconfig" 2>/dev/null; then
     {
         echo "# tp-mirror-rules (managed by install.sh)"
         sed -e "s#/home/bluemoon#$RELAY#g" -e "s#/actions-runner/mirrors#/mirrors#g" "$KIT/gitconfig-vendor.rules"
-        printf '[url "file://%s/mirrors/TensorPlay.git"]\n\tinsteadOf = https://github.com/lexing-2026/TensorPlay\n' "$RELAY"
+        printf '[url "file://%s/mirrors/TensorPlay.git"]\n\tinsteadOf = https://github.com/bluemoon-o2/TensorPlay\n' "$RELAY"
     } >> "$HOME/.gitconfig"
 fi
 

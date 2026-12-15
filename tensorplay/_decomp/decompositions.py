@@ -2284,11 +2284,34 @@ def _chunk_cat(tensors, dim, num_chunks):
     return tp.cat(pieces, dim + 1 if dim >= 0 else dim)
 
 
+# Upper bound on the one_hot(indices) temporary used by
+# ``embedding_dense_backward``: 2**23 elements = 32 MiB in float32.  Small
+# embedding tables (character-level LMs, tiny vocabularies, ...) then get their
+# weight gradient from a single GEMM instead of a scatter-reduce over every
+# lookup, which is several times faster in practice.
+_EMBEDDING_ONEHOT_MAX_ELEMENTS = 1 << 23
+
+
 @register_decomposition(ops.embedding_dense_backward.default)
 def embedding_dense_backward(grad_output, indices, num_weights, padding_idx, scale_grad_by_freq):
     result_dtype = grad_output.dtype
     grad_output = grad_output.to(_computation_dtype(result_dtype))
     indices = indices.to(tp.int64)
+    # Small tables: one GEMM instead of a scatter-reduce over every lookup.
+    # ``one_hot(indices)`` gives 0/1 rows, so out-of-range indices contribute
+    # nothing (same rule as ``valid`` below) and can be masked exactly.
+    if not scale_grad_by_freq and grad_output.dim() == indices.dim() + 1:
+        n = indices.numel()
+        if n * num_weights <= _EMBEDDING_ONEHOT_MAX_ELEMENTS:
+            ar = tp.arange(num_weights, device=indices.device)
+            flat = indices.reshape(n)
+            onehot = flat.unsqueeze(1) == ar.unsqueeze(0)
+            if padding_idx >= 0:
+                onehot = onehot & (ar != padding_idx)
+            trailing = tuple(int(s) for s in grad_output.shape[indices.dim():])
+            value = grad_output.reshape((n,) + trailing)
+            weight_grad = onehot.to(value.dtype).transpose(0, 1) @ value.reshape(n, -1)
+            return weight_grad.reshape((num_weights,) + trailing).to(result_dtype)
     # Out-of-range indices contribute nothing.
     valid = (indices >= 0) & (indices < num_weights)
     if scale_grad_by_freq:

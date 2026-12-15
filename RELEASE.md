@@ -109,7 +109,7 @@ The board exists and is wired up; this section records the current state and
 the token constraint discovered during setup.
 
 - Board: **TensorPlay Roadmap** —
-  <https://github.com/users/lexing-2026/projects/3>, owned by `lexing-2026`,
+  <https://github.com/users/bluemoon-o2/projects/3>, owned by `bluemoon-o2`,
   **public**.
 - Fields: `Status` (Todo / In Progress / In Review / Done), `Priority`
   (High / Medium / Low). Release tracking uses the built-in `Milestone`

@@ -1,6 +1,7 @@
 // Pointwise CUDA kernels: the hard shrink map and its gradient.
 // Activation kernels: the hard and soft shrink maps and their gradients.
 #include "QuantTensorOperators.h"
+#include "DTypeNames.h"
 #include "OpsPointwiseCommon.cuh"
 #include "OpsPointwiseFunctors.cuh"
 #include "PointwiseCommon.cuh"
@@ -30,7 +31,7 @@ inline void check_shrink_dtype(const Tensor& self, const char* name) {
     const DType dtype = self.dtype();
     if (!isFloatingType(dtype) || isFloat8Type(dtype)) {
         TP_THROW(NotImplementedError, name, " not implemented for '",
-                 toString(dtype), "'");
+                 scalarTypeName(dtype), "'");
     }
 }
 

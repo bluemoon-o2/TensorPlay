@@ -264,6 +264,18 @@ def test_layer_norm_with_a_frozen_weight(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_adaptive_avg_pool2d_single_window_backward(device, call_outs):
+    tp.manual_seed(0)
+
+    def fn(x):
+        return F.adaptive_avg_pool2d(x, 1)
+
+    inputs = [tp.randn(4, 8, 7, 7, device=device)]
+    _check(fn, inputs, train=True)
+    assert not call_outs, dict(call_outs)
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_batch_norm_reading_running_statistics(device, call_outs):
     tp.manual_seed(0)
     bn = tp.nn.BatchNorm2d(8).to(device)

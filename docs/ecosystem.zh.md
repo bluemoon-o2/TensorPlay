@@ -94,7 +94,7 @@ flowchart TB
 
 ## 仓库一览
 
-- **[TensorPlay](https://github.com/lexing-2026/TensorPlay)** —— 核心运行时、autograd、编译器、`nn`、优化器、数据加载与领域栈。
+- **[TensorPlay](https://github.com/bluemoon-o2/TensorPlay)** —— 核心运行时、autograd、编译器、`nn`、优化器、数据加载与领域栈。
 - **[MegaLM](https://github.com/ohtensorplay/megalm)** —— LLM 推理与服务引擎。
 - **[megaTrain](https://github.com/ohtensorplay/megatrain)** —— 通用训练内核。
 - **[megaRL](https://github.com/ohtensorplay/megarl)** —— RL 后训练基础设施。

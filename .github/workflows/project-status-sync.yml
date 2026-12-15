@@ -1,7 +1,7 @@
 name: project-status-sync
 
 # Keeps the Status field of the TensorPlay Roadmap project board
-# (https://github.com/users/lexing-2026/projects/3) in sync with issue and
+# (https://github.com/users/bluemoon-o2/projects/3) in sync with issue and
 # pull request state, so the board never needs manual card moves:
 #
 #   - issue assigned                              -> In Progress

@@ -1,4 +1,5 @@
 #include "QuantTensorOperators.h"
+#include "DTypeNames.h"
 #include "Tensor.h"
 #include "QuantizedViews.h"
 #include "Complex.h"
@@ -341,7 +342,7 @@ Tensor arange_start_step_kernel(Scalar start, Scalar end, Scalar step, DType dty
     switch (dtype) {
         case DType::Bool:
             TP_THROW(NotImplementedError,
-                     "\"arange\" not implemented for '" + std::string(toString(dtype)) + "'");
+                     "\"arange\" not implemented for '" + std::string(scalarTypeName(dtype)) + "'");
 #define ARANGE_CASE(ctype, name) \
         case DType::name: { \
             arange_fill_stub(DeviceType::CPU, t.data_ptr<ctype>(), len, \
@@ -360,7 +361,7 @@ Tensor arange_start_step_kernel(Scalar start, Scalar end, Scalar step, DType dty
 #undef ARANGE_CASE
         default:
             TP_THROW(NotImplementedError,
-                     "\"arange\" not implemented for '" + std::string(toString(dtype)) + "'");
+                     "\"arange\" not implemented for '" + std::string(scalarTypeName(dtype)) + "'");
     }
     return t;
 }
@@ -567,7 +568,7 @@ Tensor linspace_kernel(Scalar start, Scalar end, int64_t steps, DType dtype, Dev
         default:
             TP_THROW(NotImplementedError,
                      "linspace does not support dtype '" +
-                     std::string(toString(dtype)) + "'");
+                     std::string(scalarTypeName(dtype)) + "'");
     }
 #undef TP_LINSPACE_CASE
     return t;
@@ -625,7 +626,7 @@ Tensor logspace_kernel(Scalar start, Scalar end, int64_t steps, double base, DTy
         default:
             TP_THROW(NotImplementedError,
                      "logspace does not support dtype '" +
-                     std::string(toString(dtype)) + "'");
+                     std::string(scalarTypeName(dtype)) + "'");
     }
 #undef TP_LOGSPACE_CASE
     return t;

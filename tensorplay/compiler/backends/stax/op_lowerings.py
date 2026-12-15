@@ -2514,27 +2514,6 @@ def _unflatten_index(flat, size):
     return out
 
 
-#: What a body may do besides reading and converting while still counting as
-#: a lone element-type conversion.
-_CAST_ONLY_OPS = frozenset({"load", "to_dtype", "constant"})
-
-
-def _is_lone_cast(node) -> bool:
-    """Whether a loop's body is its reads converted to another element type.
-
-    Laying such a body down would put a whole copy of the input in memory,
-    holding what every reader re-derives from the input itself: nothing a
-    conversion of the reads cannot give them.  Anything the body computes
-    beyond the conversion means real work whose result is worth keeping.
-    """
-
-    try:
-        opcount = node.inner_fn_opcount()
-    except Exception:
-        return False
-    return opcount.used_ops <= _CAST_ONLY_OPS
-
-
 def reshape(x: TensorBox, new_size) -> TensorBox:
     """This value under a different shape, without moving anything if it can be.
 
@@ -2555,19 +2534,24 @@ def reshape(x: TensorBox, new_size) -> TensorBox:
     viewed = _reinterpret_consecutive(node, new_size)
     if viewed is not None:
         return viewed
-    if isinstance(node, (Pointwise, Reduction)) and isinstance(x.data, StorageBox):
-        # A loop that has not been materialized has no storage to view, so it
-        # is realized first; the resulting buffer is contiguous and the new
-        # shape can be described as a plain reinterpret view of it.  A bare
-        # element-type conversion is excluded: writing it down would put a
-        # whole copy of the value in memory that every reader re-derives
-        # anyway, so it stays unwritten and each reader converts on load.
-        if not _is_lone_cast(node):
-            x.data.realize()
-            node = _underlying(x)
-            viewed = _reinterpret_consecutive(node, new_size)
-            if viewed is not None:
-                return viewed
+    if isinstance(node, Pointwise) and isinstance(x.data, StorageBox):
+        # A pointwise body has no storage yet, but its values are laid out in
+        # row-major index order, so a reshape is a reindex of the body rather
+        # than a reason to materialize it.  Each reader then folds the reindex
+        # into its loop and recomputes the element it needs, which lets a
+        # gather feeding a view fuse into the consumer instead of being written
+        # to a buffer of its own.  The scheduler still materializes the value
+        # when several readers or its cost call for it.
+        return TensorBox(View.create(_view_source(x), new_size))
+    if isinstance(node, Reduction) and isinstance(x.data, StorageBox):
+        # A reduction that has not been materialized has no storage to view,
+        # so it is realized first; the resulting buffer is contiguous and the
+        # new shape can be described as a plain reinterpret view of it.
+        x.data.realize()
+        node = _underlying(x)
+        viewed = _reinterpret_consecutive(node, new_size)
+        if viewed is not None:
+            return viewed
     return TensorBox(View.create(_view_source(x), new_size))
 
 
@@ -6185,6 +6169,27 @@ def index_put_(self: Any, indices: Any, values: Any, accumulate: bool = False):
     )
 
 
+@register_lowering(tp_ops._index_put_impl_, type_promotion_kind=None)
+def _index_put_impl_(
+    self: Any,
+    indices: Any,
+    values: Any,
+    accumulate: bool,
+    unsafe: bool,
+):
+    """The in-place advanced-index write the autograd engine emits.
+
+    ``IndexBackward`` allocates a zero tensor and calls this op to scatter the
+    incoming gradients back into it.  Lowering it here keeps the write in a
+    generated scatter instead of handing the whole op to the framework, where
+    a non-contiguous gradient view would take the sorting scatter path.
+    """
+
+    return index_put_impl_(
+        self, indices, values, accumulate, check=not unsafe, may_realize=True
+    )
+
+
 def _positions_along_one_axis(x: Any, index: Any, dim: int) -> list:
     """A single axis's index as a whole position list.
 
@@ -6559,6 +6564,69 @@ def lower_avg_pool2d_backward(grad, _input, kernel_size, stride=(), padding=0,
         dtype=_input.get_dtype(),
         inner_fn=fn,
         ranges=in_size,
+    )
+
+
+_fallback_adaptive_avg_pool2d_backward = fallback_handler(
+    tp_ops._adaptive_avg_pool2d_backward.default, add_to_fallback_set=False
+)
+_fallback_adaptive_avg_pool2d_backward_public = fallback_handler(
+    tp_ops.adaptive_avg_pool2d_backward.default, add_to_fallback_set=False
+)
+
+
+def _lower_adaptive_avg_pool2d_backward(grad, x, fallback, extra, kwargs):
+    """Gradient of an adaptive average pool over a single output window.
+
+    A single output window averages the whole spatial plane, so its gradient
+    spreads one value over every position of that plane, scaled by the plane's
+    area.  Written as a body over the input's positions, this reads the
+    gradient once per position and folds into whatever consumes it instead of
+    materialising a copy of the plane.  Other window layouts are left to the
+    library kernel.
+    """
+    size = _static_ints(x.get_size())
+    grad_size = _static_ints(grad.get_size())
+    if (
+        size is None
+        or grad_size is None
+        or len(size) not in (3, 4)
+        or len(grad_size) != len(size)
+        or any(s <= 0 for s in size)
+        or any(s <= 0 for s in grad_size)
+        or size[:-2] != grad_size[:-2]
+        or tuple(grad_size[-2:]) != (1, 1)
+    ):
+        return fallback(grad, x, *extra, **kwargs)
+    height, width = size[-2:]
+    dtype = grad.get_dtype()
+    acc = _accumulation_dtype(dtype)
+    area = float(height * width)
+    grad_l = grad.make_loader()
+
+    def inner(index):
+        prefix = index[:-2]
+        value = ops.to_dtype(grad_l([*prefix, 0, 0]), acc)
+        return ops.to_dtype(
+            ops.truediv(value, ops.constant(area, acc)), dtype
+        )
+
+    return Pointwise.create(
+        device=grad.get_device(), dtype=dtype, inner_fn=inner, ranges=size
+    )
+
+
+@register("_adaptive_avg_pool2d_backward.default")
+def lower_adaptive_avg_pool2d_backward_private(grad, x, *extra, **kwargs):
+    return _lower_adaptive_avg_pool2d_backward(
+        grad, x, _fallback_adaptive_avg_pool2d_backward, extra, kwargs
+    )
+
+
+@register("adaptive_avg_pool2d_backward.default")
+def lower_adaptive_avg_pool2d_backward_public(grad, x, *extra, **kwargs):
+    return _lower_adaptive_avg_pool2d_backward(
+        grad, x, _fallback_adaptive_avg_pool2d_backward_public, extra, kwargs
     )
 
 
@@ -9702,7 +9770,6 @@ def _functional_assert_async(t: Any, msg: Any, dep_token: Any = None) -> Any:
 #: result has to be dense say so, because a sparse result is a different shape
 #: of answer rather than a sparser one.
 for _name, _warn in (
-    ("_adaptive_avg_pool2d_backward", False),
     ("_adaptive_avg_pool3d_backward", False),
     ("adaptive_max_pool2d_backward", False),
     ("adaptive_max_pool3d_backward", False),
@@ -9718,7 +9785,6 @@ for _name, _warn in (
     ("max_pool2d_with_indices_backward", False),
     ("max_pool3d_with_indices_backward", False),
     ("avg_pool3d_backward", False),
-    ("adaptive_avg_pool2d_backward", False),
     ("adaptive_avg_pool3d_backward", False),
 ):
     _op = getattr(tp_ops, _name, None)

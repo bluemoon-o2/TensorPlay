@@ -426,6 +426,59 @@ def test_recording_call_runs_the_artifact(fake_cuda_probe):
     assert graph.captured
 
 
+def test_backward_aliases_fall_back_while_a_gradient_is_held(monkeypatch):
+    """A backward region returns its gradients without copying.
+
+    The aliases share the recording's output storage, so a replay is only
+    allowed once the gradients handed to the previous call have been
+    released; a caller still holding one gets a fresh artifact result.
+    """
+
+    import tensorplay._stax.cudagraphs as cg
+
+    monkeypatch.setattr(cg.CudaGraphManager, "_new_capture_stream", lambda self: None)
+    monkeypatch.setattr(cg, "_pin_launch_stream_to_capture", lambda: None)
+    graph = FakeGraph()
+    native = SimpleNamespace(CUDAGraph=lambda: graph)
+    calls = []
+
+    def artifact(x):
+        calls.append(x.tolist())
+        out = x * 2
+        if graph.in_capture:
+            graph.recompute = lambda: out.copy_(x * 2)
+        return out
+
+    wrapped = CudagraphCompiledCallable(
+        artifact, native=native, visible_outputs=(), trees=False
+    )
+    assert wrapped._alias_outputs
+    x = tp.tensor([1.0, 2.0])
+    first = wrapped(x)
+    assert first.tolist() == [2.0, 4.0]
+    assert graph.replays == 1
+
+    # The first gradient is still held, so the next call must not overwrite
+    # the recording's output buffer: it runs the artifact for fresh storage.
+    x.copy_(tp.tensor([3.0, 4.0]))
+    second = wrapped(x)
+    assert second.tolist() == [6.0, 8.0]
+    assert first.tolist() == [2.0, 4.0]
+    assert graph.replays == 1
+    assert len(calls) == 3
+
+    # Releasing the held gradient lets the next call replay the graph again.
+    del first
+    import gc
+
+    gc.collect()
+    third = wrapped(x)
+    assert third.tolist() == [6.0, 8.0]
+    assert second.tolist() == [6.0, 8.0]
+    assert graph.replays == 2
+    assert len(calls) == 3
+
+
 def test_only_visible_outputs_are_copied(fake_cuda_probe):
     graph = FakeGraph()
     native = SimpleNamespace(CUDAGraph=lambda: graph)
@@ -449,6 +502,66 @@ def test_only_visible_outputs_are_copied(fake_cuda_probe):
     # caller kept is unaffected
     wrapped(FakeTensor(tp.tensor([5.0])))
     assert first[1].tolist() == [3.0]
+
+
+def test_backward_output_aliases_fall_back_while_a_gradient_is_held(monkeypatch):
+    import gc
+
+    import tensorplay._stax.cudagraphs as cg
+
+    # A backward region has no caller-visible output of its own: its results
+    # are gradients handed to the autograd engine.  The wrapper returns fresh
+    # aliases over the recording's output storage, and must not replay over a
+    # gradient the caller still holds.
+    monkeypatch.setattr(
+        cg.CudaGraphManager, "_new_capture_stream", lambda self: None
+    )
+    monkeypatch.setattr(cg, "_pin_launch_stream_to_capture", lambda: None)
+
+    graph = FakeGraph()
+    native = SimpleNamespace(CUDAGraph=lambda: graph)
+    calls = []
+
+    def artifact(x):
+        calls.append(x.tolist())
+        out = x * 2
+        if graph.in_capture:
+            graph.recompute = lambda: out.copy_(x * 2)
+        return out
+
+    wrapped = CudagraphCompiledCallable(
+        artifact, native=native, visible_outputs=(), trees=False
+    )
+    assert wrapped._alias_outputs
+    x = tp.tensor([1.0, 2.0])
+    first = wrapped(x)
+    recorded = next(iter(wrapped._manager._entries.values())).static_outputs[0]
+    assert first.data_ptr() == recorded.data_ptr()
+    assert first.tolist() == [2.0, 4.0]
+    assert graph.replays == 1
+    assert len(calls) == 2  # warmup + recording
+
+    x.copy_(tp.tensor([3.0, 4.0]))
+    second = wrapped(x)
+    # The first gradient is still held, so the replay is skipped and the
+    # artifact produces an independent result instead of overwriting it.
+    assert graph.replays == 1
+    assert len(calls) == 3
+    assert first.tolist() == [2.0, 4.0]
+    assert second.tolist() == [6.0, 8.0]
+    assert second.data_ptr() != first.data_ptr()
+
+    del first
+    gc.collect()
+    third = wrapped(x)
+    assert graph.replays == 2
+    assert len(calls) == 3
+    assert third.data_ptr() == recorded.data_ptr()
+    assert third.tolist() == [6.0, 8.0]
+    # A borrowed backward output needs the liveness check on every call, so
+    # the native trampoline is not installed for this mode.
+    assert wrapped._fast_call is None
+    assert second.tolist() == [6.0, 8.0]
 
 
 def test_region_output_with_an_absent_part_is_replayed(fake_cuda_probe):

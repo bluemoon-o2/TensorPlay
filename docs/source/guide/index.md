@@ -52,7 +52,7 @@ the machinery works, not just to use it.
 
 ## Install and check it works
 
-You can install the latest release, or build from source. See the [README](https://github.com/lexing-2026/TensorPlay/blob/main/README.md)
+You can install the latest release, or build from source. See the [README](https://github.com/bluemoon-o2/TensorPlay/blob/main/README.md)
 for the full install options including GPU variants. Once installed, run this smoke test:
 
 ```python

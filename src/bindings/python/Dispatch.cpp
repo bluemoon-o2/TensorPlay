@@ -166,7 +166,8 @@ void init_dispatch(py::module_& m) {
             if (expected == nullptr) continue;
             for (auto key : dump_keys()) {
                 if (key == tensorplay::DispatchKey::Python) continue;
-                if (!dispatcher.has_kernel(op, key)) continue;
+                // Only typed slots are invoked with a function-pointer cast.
+                if (!dispatcher.direct_kernel(op, key)) continue;
                 const std::type_info* registered = dispatcher.signature(op, key);
                 if (registered != nullptr && *registered == *expected) continue;
                 out.append(py::make_tuple(op, tensorplay::toString(key),

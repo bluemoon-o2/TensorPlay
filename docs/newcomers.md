@@ -17,8 +17,8 @@ Two labels mark work that is ready for someone new:
 
 Browse them live:
 
-- [good first issues](https://github.com/lexing-2026/TensorPlay/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
-- [help wanted](https://github.com/lexing-2026/TensorPlay/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
+- [good first issues](https://github.com/bluemoon-o2/TensorPlay/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+- [help wanted](https://github.com/bluemoon-o2/TensorPlay/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
 
 Other labels you will see: `needs triage` (not checked by a maintainer yet),
 `performance` (reports must carry measured numbers), `platform: windows|linux|macos`,
@@ -40,7 +40,7 @@ are curated by hand, and a row leaves the table once its issue closes.
 
 | Issue | Area | Level | What you will learn |
 | --- | --- | --- | --- |
-| [#175](https://github.com/lexing-2026/TensorPlay/issues/175) | build, XPU backend | `help wanted` | how a backend is registered — device, allocator, base kernels, dispatch key — what a `USE_XPU` switch has to turn on, and why a silent host-memory fallback hides a missing device |
+| [#175](https://github.com/bluemoon-o2/TensorPlay/issues/175) | build, XPU backend | `help wanted` | how a backend is registered — device, allocator, base kernels, dispatch key — what a `USE_XPU` switch has to turn on, and why a silent host-memory fallback hides a missing device |
 
 ## What a good starter issue contains
 

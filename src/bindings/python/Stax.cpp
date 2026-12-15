@@ -42,10 +42,77 @@ using namespace tensorplay::stax;
 // ---------------------------------------------------------------------------
 
 #include "CPythonBridge.h"
+#include "tensorplay/ops/TPXOpsGenerated.h"
 
 using namespace tensorplay::python_c;
 
 namespace {
+
+// A static inference region with one library operation needs no generated
+// wrapper. Bind its scalar arguments once and call the typed operator, keeping
+// device selection, dispatch layers and the current stream live on every call.
+py::object bind_dispatch_call(const std::string& op, const py::tuple& constants,
+                              bool append_relu) {
+    namespace ops = tensorplay::tpx::ops;
+    using Tensor = tensorplay::Tensor;
+    using Inputs = const Tensor* const*;
+    using Ints = std::vector<int64_t>;
+    std::function<Tensor(Inputs)> run;
+    Py_ssize_t arity = 1;
+    if (op == "sum.dim_IntList") {
+        auto dims = constants[0].cast<Ints>();
+        bool keep = constants[1].cast<bool>();
+        run = [dims = std::move(dims), keep](Inputs a) {
+            return ops::sum(*a[0], dims, keep);
+        };
+    } else if (op == "softmax" || op == "log_softmax") {
+        auto dim = constants[0].cast<int64_t>();
+        run = [dim, log = op == "log_softmax"](Inputs a) {
+            return log ? ops::log_softmax(*a[0], dim, tensorplay::DType::Undefined)
+                       : ops::softmax(*a[0], dim, tensorplay::DType::Undefined);
+        };
+    } else if (op == "layer_norm") {
+        auto shape = constants[0].cast<Ints>();
+        auto eps = constants[1].cast<double>();
+        run = [shape = std::move(shape), eps](Inputs a) {
+            return ops::layer_norm(*a[0], shape, std::nullopt, std::nullopt, eps);
+        };
+    } else if (op == "matmul" || op == "mm") {
+        arity = 2;
+        run = [mm = op == "mm"](Inputs a) {
+            return mm ? ops::mm(*a[0], *a[1]) : ops::matmul(*a[0], *a[1]);
+        };
+    } else if (op == "addmm") {
+        arity = 3;
+        run = [](Inputs a) { return ops::addmm(*a[2], *a[0], *a[1]); };
+    } else if (op == "conv2d") {
+        arity = 2;
+        auto stride = constants[0].cast<Ints>();
+        auto padding = constants[1].cast<Ints>();
+        auto dilation = constants[2].cast<Ints>();
+        auto groups = constants[3].cast<int64_t>();
+        run = [stride = std::move(stride), padding = std::move(padding),
+               dilation = std::move(dilation), groups](Inputs a) {
+            return ops::conv2d(*a[0], *a[1], std::nullopt, stride, padding, dilation, groups);
+        };
+    } else {
+        throw std::invalid_argument("unsupported static dispatch operation");
+    }
+    return py::cpp_function([run = std::move(run), arity, append_relu](py::list inputs) {
+        if (PyList_GET_SIZE(inputs.ptr()) != arity) {
+            throw std::invalid_argument("unexpected input count for static dispatch");
+        }
+        const Tensor* args[3];
+        for (Py_ssize_t i = 0; i < arity; ++i) {
+            args[i] = &tpx_py_tensor_cref(PyList_GET_ITEM(inputs.ptr(), i));
+        }
+        auto result = run(args);
+        if (append_relu) result = ops::relu(result);
+        auto* output = tpx_py_wrap(result);
+        if (!output) throw py::error_already_set();
+        return py::reinterpret_steal<py::object>(output);
+    });
+}
 
 // Sentinel version slot for inference tensors: they carry no version counter
 // and are immutable, so the identity alone keys the entry.  The value is
@@ -1080,6 +1147,7 @@ PyTypeObject CallDispatcherType = []() {
 
 void init_stax(py::module_& m) {
     py::module_ stax_m = m.def_submodule("_stax", "Stax Static Graph Optimization");
+    stax_m.def("bind_dispatch_call", &bind_dispatch_call);
 
     if (PyType_Ready(&CallDispatcherType) < 0) {
         throw py::error_already_set();
