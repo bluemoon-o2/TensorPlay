@@ -3463,7 +3463,8 @@ bool fused_schedule_serves(const Tensor& q, const Tensor& k, const Tensor& v,
   if (dt != DType::Float16 && dt != DType::BFloat16) return false;
   if (k.dtype() != dt || v.dtype() != dt) return false;
   const int64_t head_dim = q.size(-1);
-  if (head_dim != 32 && head_dim != 64 && head_dim != 96 && head_dim != 128) {
+  if (head_dim != 32 && head_dim != 64 && head_dim != 96 && head_dim != 128 &&
+      head_dim != 192 && head_dim != 256) {
     return false;
   }
   if (k.size(-1) != head_dim || v.size(-1) != head_dim) return false;
@@ -3535,8 +3536,15 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_cuda(
   heads_second(query, !packed, &q);
   heads_second(key, !packed, &k);
   heads_second(value, !packed, &v);
+  // Head width 256 with dropout keeps the forward and backward RNG contract on
+  // the composed path: the fused backward tile needs an even dropout block
+  // count, which the 256-wide schedule's 32-column key tile does not offer,
+  // so the composed backward must see the mask drawn by the composed forward.
+  const bool dropout_on_composed_only =
+      dropout_p > 0.0 && query.size(-1) == 256;
   const bool servable =
-      !seqused_k.has_value() && !block_table.has_value() &&
+      !dropout_on_composed_only && !seqused_k.has_value() &&
+      !block_table.has_value() &&
       (cum_seq_q.has_value() == cum_seq_k.has_value()) &&
       fused_schedule_serves(q, k, v, packed, query.dim());
   if (!servable) {

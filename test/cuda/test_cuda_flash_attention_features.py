@@ -10,7 +10,19 @@ import tensorplay as tp
 pytestmark = pytest.mark.skipif(not tp.cuda.is_available(), reason="needs CUDA")
 
 
-def _reference(query, key, value, *, causal=False, slopes=None, keep=None, dropout_p=0.0, scale=None):
+def _reference(
+    query,
+    key,
+    value,
+    *,
+    causal=False,
+    slopes=None,
+    keep=None,
+    dropout_p=0.0,
+    scale=None,
+    window_left=None,
+    window_right=None,
+):
     q = query.transpose(1, 2).double()
     k = key.transpose(1, 2).double()
     v = value.transpose(1, 2).double()
@@ -25,6 +37,15 @@ def _reference(query, key, value, *, causal=False, slopes=None, keep=None, dropo
         slopes = slopes.double()
         shape = (1, query.size(2), 1, 1) if slopes.dim() == 1 else (*slopes.shape, 1, 1)
         scores = scores - slopes.view(shape) * distance
+    if window_left is not None or window_right is not None:
+        allowed = tp.ones(
+            (length_q, length_k), dtype=tp.bool, device=query.device,
+        )
+        if window_left is not None:
+            allowed = allowed & (cols >= rows + diagonal - window_left)
+        if window_right is not None:
+            allowed = allowed & (cols <= rows + diagonal + window_right)
+        scores = scores.masked_fill(~allowed, float("-inf"))
     if causal:
         scores = scores.masked_fill(cols > rows + diagonal, float("-inf"))
     probabilities = scores.softmax(-1)
@@ -171,3 +192,178 @@ def test_native_flash_dropout_replays_positions_and_backward():
     for name, actual, expected in zip("qkv", got, ref_grads):
         error = (actual.transpose(1, 2).double() - expected).abs().max().item()
         assert error < 0.035, (name, error)
+
+
+@pytest.mark.parametrize("width", [192, 256])
+@pytest.mark.parametrize("dtype", [tp.float16, tp.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+def test_native_flash_wide_heads_forward_with_alibi(dtype, causal, width):
+    tp.manual_seed(31)
+    batch, length_q, length_k, heads = 2, 17, 23, 2
+    q, k, v = (
+        (tp.randn(batch, length, heads, width, device="cuda") * 0.2).to(dtype)
+        for length in (length_q, length_k, length_k)
+    )
+    slopes = (tp.rand(heads, device="cuda") + 0.05) * 0.1
+    out, _, _, _, _ = _forward(
+        q, k, v, causal=causal, slopes=slopes, scale=0.11,
+    )
+    want = _reference(
+        q, k, v, causal=causal, slopes=slopes, scale=0.11,
+    ).transpose(1, 2)
+    error = (out.double() - want).abs().max().item()
+    assert error < 0.01, error
+
+
+@pytest.mark.parametrize("width", [192, 256])
+@pytest.mark.parametrize("dtype", [tp.float16, tp.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+def test_native_flash_wide_heads_backward(dtype, causal, width):
+    tp.manual_seed(37)
+    batch, length, heads = 2, 24, 2
+    q, k, v = (
+        (tp.randn(batch, length, heads, width, device="cuda") * 0.2)
+        .to(dtype)
+        .requires_grad_(True)
+        for _ in range(3)
+    )
+    out, _, _, _, _ = _forward(q, k, v, causal=causal)
+    grad = tp.randn_like(out).detach()
+    got = tp.autograd.grad(out, (q, k, v), grad)
+    qr = q.detach().transpose(1, 2).double().requires_grad_(True)
+    kr = k.detach().transpose(1, 2).double().requires_grad_(True)
+    vr = v.detach().transpose(1, 2).double().requires_grad_(True)
+    want = _reference(
+        qr.transpose(1, 2), kr.transpose(1, 2), vr.transpose(1, 2), causal=causal,
+    )
+    ref = tp.autograd.grad(want, (qr, kr, vr), grad.transpose(1, 2).double())
+    for name, actual, expected in zip("qkv", got, ref):
+        error = (actual.transpose(1, 2).double() - expected).abs().max().item()
+        assert error < 0.05, (name, error)
+
+
+@pytest.mark.parametrize("dtype", [tp.float16, tp.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+def test_native_flash_wide_192_dropout_forward_and_backward(dtype, causal):
+    tp.manual_seed(41)
+    batch, length, heads, width = 2, 24, 2, 192
+    dropout_p = 0.2
+    q, k, v = (
+        (tp.randn(batch, length, heads, width, device="cuda") * 0.2)
+        .to(dtype)
+        .requires_grad_(True)
+        for _ in range(3)
+    )
+    out, _, _, _, debug = _forward(
+        q, k, v, dropout_p=dropout_p, causal=causal, debug=True, scale=0.13,
+    )
+    keep = debug[:, :, :length, :length] >= 0
+    qr = q.detach().transpose(1, 2).double().requires_grad_(True)
+    kr = k.detach().transpose(1, 2).double().requires_grad_(True)
+    vr = v.detach().transpose(1, 2).double().requires_grad_(True)
+    want = _reference(
+        qr.transpose(1, 2), kr.transpose(1, 2), vr.transpose(1, 2),
+        causal=causal, keep=keep, dropout_p=dropout_p, scale=0.13,
+    )
+    error = (out.double() - want.transpose(1, 2)).abs().max().item()
+    assert error < (0.03 if dtype == tp.float16 else 0.06), error
+    grad = tp.randn_like(out).detach()
+    got = tp.autograd.grad(out, (q, k, v), grad)
+    ref = tp.autograd.grad(want, (qr, kr, vr), grad.transpose(1, 2).double())
+    backward_tol = 0.05 if dtype == tp.float16 else 0.12
+    for name, actual, expected in zip("qkv", got, ref):
+        error = (actual.transpose(1, 2).double() - expected).abs().max().item()
+        assert error < backward_tol, (name, error)
+
+
+@pytest.mark.parametrize("width", [192, 256])
+def test_native_flash_wide_heads_grouped_packed_and_window(width):
+    tp.manual_seed(47)
+    batch, length_q, length_k, heads_q, heads_k = 2, 17, 23, 4, 2
+    q = (tp.randn(batch, length_q, heads_q, width, device="cuda") * 0.2).half()
+    k = (tp.randn(batch, length_k, heads_k, width, device="cuda") * 0.2).half()
+    v = (tp.randn(batch, length_k, heads_k, width, device="cuda") * 0.2).half()
+    grouped = _forward(q, k, v, causal=True)[0]
+    expanded_k = tp.repeat_interleave(k, 2, dim=2)
+    expanded_v = tp.repeat_interleave(v, 2, dim=2)
+    want = _reference(q, expanded_k, expanded_v, causal=True).transpose(1, 2)
+    error = (grouped.double() - want).abs().max().item()
+    assert error < 0.01, error
+
+    windowed = tp.ops.tp._flash_attention_forward(
+        q, k, v, None, None, length_q, length_k, 0.0, False, False,
+        window_size_left=2, window_size_right=1,
+    )[0]
+    want = _reference(
+        q, expanded_k, expanded_v, window_left=2, window_right=1,
+    ).transpose(1, 2)
+    error = (windowed.double() - want).abs().max().item()
+    assert error < 0.01, error
+
+    lengths = [5, 9, 3]
+    total = sum(lengths)
+    heads = 2
+    q, k, v = (
+        (tp.randn(total, heads, width, device="cuda") * 0.2).half()
+        for _ in range(3)
+    )
+    bounds = tp.tensor([0, 5, 14, 17], dtype=tp.int32)
+    packed = tp.ops.tp._flash_attention_forward(
+        q, k, v, bounds, bounds, max(lengths), max(lengths), 0.0, True, False,
+    )[0]
+    pieces = []
+    start = 0
+    for length in lengths:
+        stop = start + length
+        pieces.append(
+            _reference(
+                q[start:stop].unsqueeze(0), k[start:stop].unsqueeze(0),
+                v[start:stop].unsqueeze(0), causal=True,
+            ).squeeze(0).transpose(0, 1)
+        )
+        start = stop
+    want = tp.cat(pieces, dim=0)
+    error = (packed.double() - want).abs().max().item()
+    assert error < 0.01, error
+
+
+@pytest.mark.parametrize("dtype", [tp.float16, tp.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+def test_native_flash_wide_256_dropout_keeps_composed_rng(dtype, causal):
+    tp.manual_seed(43)
+    batch, length_q, length_k, heads, width = 2, 19, 23, 2, 256
+    dropout_p = 0.2
+    q, k, v = (
+        (tp.randn(batch, length, heads, width, device="cuda") * 0.2)
+        .to(dtype)
+        .requires_grad_(True)
+        for length in (length_q, length_k, length_k)
+    )
+    out, _, rng_state, _, debug = _forward(
+        q, k, v, dropout_p=dropout_p, causal=causal, debug=True, scale=0.13,
+    )
+    assert debug.numel() == 0
+    seed, offset = rng_state.cpu().tolist()
+    assert seed != 0 and offset == 0
+    generator = tp.Generator()
+    generator.manual_seed(seed)
+    draws = tp.rand(
+        (batch, heads, length_q, length_k), generator=generator, device="cuda",
+    )
+    keep = draws >= dropout_p
+    qr = q.detach().transpose(1, 2).double().requires_grad_(True)
+    kr = k.detach().transpose(1, 2).double().requires_grad_(True)
+    vr = v.detach().transpose(1, 2).double().requires_grad_(True)
+    want = _reference(
+        qr.transpose(1, 2), kr.transpose(1, 2), vr.transpose(1, 2),
+        causal=causal, keep=keep, dropout_p=dropout_p, scale=0.13,
+    )
+    error = (out.double() - want.transpose(1, 2)).abs().max().item()
+    assert error < (0.03 if dtype == tp.float16 else 0.06), error
+    grad = tp.randn_like(out).detach()
+    got = tp.autograd.grad(out, (q, k, v), grad)
+    ref = tp.autograd.grad(want, (qr, kr, vr), grad.transpose(1, 2).double())
+    backward_tol = 0.05 if dtype == tp.float16 else 0.12
+    for name, actual, expected in zip("qkv", got, ref):
+        error = (actual.transpose(1, 2).double() - expected).abs().max().item()
+        assert error < backward_tol, (name, error)
