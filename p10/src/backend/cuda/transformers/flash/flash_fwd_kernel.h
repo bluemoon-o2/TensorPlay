@@ -68,13 +68,17 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
     constexpr int kHeadDim = Kernel_traits::kHeadDim;
     constexpr int kNWarps = Kernel_traits::kNWarps;
 
-    // Dropout is not built into this schedule: every launch here passes a keep
-    // probability of one, so there is no random state to read and the seed and
-    // offset the dropout object wants are fixed at zero.  Turning dropout on
-    // would mean giving the launch a place to put a real random state and
-    // reading it back here, which is a change to the parameters rather than to
-    // this line.
-    auto seed_offset = std::make_tuple(uint64_t(0), uint64_t(0));
+    // In value mode the first two words are the seed and offset.  In graph
+    // capture mode they are device pointers to those values, the third word is
+    // nonzero, and the fourth is this launch's counter within the graph.
+    const bool rng_captured = params.philox_args[2] != 0;
+    const uint64_t rng_seed = rng_captured
+        ? *reinterpret_cast<const uint64_t*>(params.philox_args[0])
+        : params.philox_args[0];
+    const uint64_t rng_offset = (rng_captured
+        ? *reinterpret_cast<const uint64_t*>(params.philox_args[1])
+        : params.philox_args[1]) + (rng_captured ? params.philox_args[3] : 0);
+    auto seed_offset = std::make_tuple(rng_seed, rng_offset);
     FLASH_NAMESPACE::Dropout dropout(std::get<0>(seed_offset), std::get<1>(seed_offset), params.p_dropout_in_uint8_t,
                            bidb, bidh, tidx, params.h);
 

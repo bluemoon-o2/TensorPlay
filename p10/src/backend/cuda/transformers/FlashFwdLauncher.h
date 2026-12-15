@@ -28,26 +28,14 @@
 #define FLASH_NAMESPACE tensorplay_native_flash
 #endif
 
-// The features this build does not have, named the way the reference names
-// them, so that its own conditionals remove the code for them rather than this
-// header having to know where it is.  Dropping, the bias slopes and the score
-// cap are all absent: every launch here passes the keep probability of one and
-// leaves the other two null, so the code for them would be instantiated and
-// never run.
-//
-// Local masking is deliberately not in that list.  The reference's launcher
-// chooses between causal and windowed masking at the launch site, and a build
-// that turns local masking off cannot express a window at all; that is the
-// switch the sliding-window path turns on.
-#define FLASHATTENTION_DISABLE_DROPOUT
-#define FLASHATTENTION_DISABLE_ALIBI
+// No built-in attention entry currently carries a score cap.  Keep that
+// template family out of the binary while dropout and ALiBi remain runtime
+// choices of the forward launcher.
 #define FLASHATTENTION_DISABLE_SOFTCAP
 
 #include "flash/flash_fwd_launch_template.h"
 
 #undef FLASHATTENTION_DISABLE_SOFTCAP
-#undef FLASHATTENTION_DISABLE_ALIBI
-#undef FLASHATTENTION_DISABLE_DROPOUT
 
 
 #undef FLASH_NAMESPACE
