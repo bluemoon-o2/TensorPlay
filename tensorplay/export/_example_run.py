@@ -119,6 +119,20 @@ class ExampleRun:
             value = self._placeholder(node, sample)
         elif sample is not None:
             value = self._wrap_fixed(sample, copy=False)
+        elif node.op == "get_attr":
+            try:
+                state = self._state(node)
+            except (AttributeError, KeyError):
+                raise _Unresolved(node.name) from None
+            if _is_tensor(state):
+                # Module state is read by the example pass exactly as the
+                # program reads it; a write is copied before it runs.
+                self._shared.add(id(state))
+                value = Shaped(
+                    tuple(int(size) for size in state.shape), state
+                )
+            else:
+                value = self._wrap_fixed(state, copy=False)
         else:
             raise _Unresolved(node.name)
         self._values[node.name] = value

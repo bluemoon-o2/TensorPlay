@@ -114,11 +114,15 @@ class SymbolicShapeTracer(Tracer):
         self._shapes = {}
         #: value name -> axis -> the size a capture pinned it to
         self._static_extents = {}
+        #: attribute target -> the value it held before the trace patched it
+        self._state_values = {}
 
     def trace(self, root, sample_inputs=None):
         from tensorplay.export._example_run import ExampleRun
 
-        self.example_run = ExampleRun(self.dims, self._node_samples, lambda node: self._graph_attrs[node.target])
+        self.example_run = ExampleRun(
+            self.dims, self._node_samples, self._example_state
+        )
         try:
             graph = super().trace(root, sample_inputs)
             graph.meta["symbolic_shapes"] = True
@@ -129,6 +133,20 @@ class SymbolicShapeTracer(Tracer):
         finally:
             self.example_run.release()
             self.example_run = None
+            self._state_values.clear()
+
+    def _example_state(self, node):
+        """The example value of one module attribute the graph reads."""
+
+        target = str(node.target)
+        if target in self._state_values:
+            return self._state_values[target]
+        if target in self._graph_attrs:
+            return self._graph_attrs[target]
+        value = self.root
+        for part in target.split("."):
+            value = getattr(value, part)
+        return value
 
     def symbolic_shape(self, proxy):
         from tensorplay.export._shape_rules import Shaped
@@ -259,6 +277,20 @@ class SymbolicShapeTracer(Tracer):
         return None
 
     def create_proxy(self, kind, target, args, kwargs):
+        if kind == "get_attr":
+            name = str(target)
+            if name not in self._state_values and name not in self._graph_attrs:
+                # The trace replaces a module attribute with the node that
+                # reads it, so its value has to be taken while the original
+                # is still on the module.
+                value = self.root
+                try:
+                    for part in name.split("."):
+                        value = getattr(value, part)
+                except AttributeError:
+                    pass
+                else:
+                    self._state_values[name] = value
         decomposition = self.decomposition_table.get(target) if kind == "call_function" else None
         if decomposition is not None:
             result = decomposition(*args, **kwargs)

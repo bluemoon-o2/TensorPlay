@@ -339,3 +339,30 @@ def test_a_symbolic_region_can_hold_a_product():
     for rows in (2, 3, 5):
         value = tp.randn(rows, 4)
         assert tp.allclose(compiled(value), tp.mm(value, weight).relu(), atol=1e-5)
+
+
+def test_dynamic_capture_reads_module_state_for_shape_rules():
+    class Block(tp.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = tp.nn.Parameter(tp.arange(16, dtype=tp.float32).reshape(4, 4) / 16)
+            self.register_buffer("offset", tp.arange(4, dtype=tp.float32))
+
+        def forward(self, x):
+            y = x @ self.weight + self.offset
+            if y.shape[0] > 2:
+                return y + 1
+            return y - 1
+
+    artifacts = []
+    model = Block()
+    compiled = tp.compile(
+        model,
+        backend=_counting_backend(artifacts),
+        dynamic=True,
+        strict_native=True,
+    )
+    for rows in (3, 5, 7):
+        value = tp.randn(rows, 4)
+        assert tp.allclose(compiled(value), model(value))
+    assert len(artifacts) == 1
