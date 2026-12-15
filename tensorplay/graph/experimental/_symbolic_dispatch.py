@@ -365,7 +365,12 @@ class SymbolicGraphInterpreter(Interpreter):
                     return getattr(tp.ops.tp, scalar_op).Scalar(right, left, **kwargs)
                 if target is operator.sub:
                     return tp.ops.tp.rsub.Scalar(right, left, **kwargs)
-        if target is tp.reshape:
+        reshape_target = (
+            target is tp.reshape
+            or target is _HOOK_ORIGINALS.get("tensorplay.reshape")
+            or target is _HOOK_ORIGINALS.get("functional.reshape")
+        )
+        if reshape_target:
             if not args:
                 kwargs = dict(kwargs)
                 args = (kwargs.pop("input"),)
