@@ -142,7 +142,9 @@ def build_capture_guard(module):
         checks.add(f"({printer.doprint(expression)})")
     for name, axis, size in module.meta.get("static_shape_dims", ()):
         checks.relation(readings.size_at(positions[name], axis), str(size))
-    return _guard_function(readings, assignments, checks)[0]
+    check, source = _guard_function(readings, assignments, checks)
+    check.source = source
+    return check
 
 
 def build_input_guard(graph):
@@ -214,4 +216,46 @@ def build_input_guard(graph):
             return False
 
     validate.source = source
+    validate.capture_source = getattr(capture_guard, "source", None)
+    return validate
+
+
+def guard_payload(guard):
+    """The source a stored artifact needs to rebuild its input guard."""
+
+    if guard is None:
+        return None
+    return {
+        "source": guard.source,
+        "capture_source": getattr(guard, "capture_source", None),
+    }
+
+
+def guard_from_payload(payload):
+    """Rebuild an input guard from the source stored with an artifact."""
+
+    if payload is None:
+        return None
+    namespace = {"math": math}
+    exec(compile(payload["source"], "<shape-guards>", "exec"), namespace)
+    check = namespace["check"]
+    capture_source = payload.get("capture_source")
+    capture_guard = None
+    if capture_source:
+        capture_namespace = {"math": math}
+        exec(
+            compile(capture_source, "<shape-guards>", "exec"),
+            capture_namespace,
+        )
+        capture_guard = capture_namespace["check"]
+
+    def validate(args):
+        try:
+            return bool(check(args)) and (
+                capture_guard is None or bool(capture_guard(args))
+            )
+        except (AttributeError, IndexError, TypeError, ValueError, ZeroDivisionError):
+            return False
+
+    validate.source = payload["source"]
     return validate

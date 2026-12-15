@@ -94,6 +94,38 @@ def test_a_finished_region_is_reused_without_lowering(lowering_calls):
     assert len(lowering_calls) == 1
 
 
+def test_a_symbolic_region_artifact_is_reused_without_lowering(lowering_calls):
+    """A dynamic-shape region reuses its stored artifact and its guard."""
+
+    def first(x):
+        return x * 2 + 1
+
+    def second(x):
+        return x * 2 + 1
+
+    sample = tp.ones((2, 3))
+    compiled = tp.compile(first, backend="stax", dynamic=True, strict_native=True)
+    assert compiled(sample).tolist() == [[3.0, 3.0, 3.0], [3.0, 3.0, 3.0]]
+    assert len(lowering_calls) == 1
+
+    loaded = tp.compile(second, backend="stax", dynamic=True, strict_native=True)
+    assert loaded(sample).tolist() == [[3.0, 3.0, 3.0], [3.0, 3.0, 3.0]]
+    assert len(lowering_calls) == 1
+    assert loaded(tp.ones((4, 5))).shape == tp.Size([4, 5])
+
+
+def test_dynamic_capture_has_its_own_artifact_key():
+    def fn(x):
+        return x * 2
+
+    x = tp.tensor([1.0, 2.0])
+    graph_module = _traced(fn, {"x": x})
+    static = _key(graph_module, [x])
+    dynamic = _key(graph_module, [x], dynamic=True)
+    assert static is not None and dynamic is not None
+    assert static != dynamic
+
+
 def test_a_stored_region_is_reused_in_a_new_process(isolated_artifacts):
     """The artifact survives the process that built it.
 

@@ -333,24 +333,24 @@ def _lower_stax_region(
     # A region compiled before is recognised before it is lowered: its key
     # covers the program, the values it reads from its module, the example
     # inputs, the settings in force and the toolchain, which is everything the
-    # artifact is decided by.  A symbolic region is not keyed this way, because
-    # its artifact carries a shape guard whose evidence is the lowering itself,
-    # so it is always lowered.
-    cache_key = None
-    artifact = None
-    if not dynamic_shapes:
-        from .graph_artifact_cache import lookup as _lookup_artifact
-        from .graph_artifact_cache import region_key as _artifact_region_key
+    # artifact is decided by.  A symbolic region also stores the input guard
+    # it was lowered under, so a loaded artifact enforces the same conditions
+    # without lowering anything again.
+    from .graph_artifact_cache import lookup as _lookup_artifact
+    from .graph_artifact_cache import region_key as _artifact_region_key
 
-        cache_key = _artifact_region_key(
-            graph_module,
-            example_inputs,
-            is_inference=not training,
-            is_backward=is_backward,
-            aot_mode=training,
-            use_cuda_codegen=use_cuda_codegen,
-        )
-        artifact = _lookup_artifact(cache_key)
+    cache_key = _artifact_region_key(
+        graph_module,
+        example_inputs,
+        is_inference=not training,
+        is_backward=is_backward,
+        aot_mode=training,
+        use_cuda_codegen=use_cuda_codegen,
+        dynamic=dynamic_shapes,
+    )
+    artifact = _lookup_artifact(cache_key)
+    if dynamic_shapes and artifact is not None and artifact.guard_sources is None:
+        artifact = None
 
     # Everything from here on is being done about this region, and anything
     # asked along the way -- what a kernel reads, how big an extent is, what a
@@ -409,6 +409,7 @@ def _lower_stax_region(
 
     # Layouts and timings asked of operators while planning are asked under
     # the conditions the written-out code runs them in.
+    input_guard = None
     if graph is not None:
         _enter_lowered_graph_scope()
     try:
@@ -430,6 +431,11 @@ def _lower_stax_region(
                 VirtualMachine.set_debug_handler(Debug()),
             ):
                 graph.run(*example_inputs)
+                if dynamic_shapes:
+                    from .shape_guards import build_input_guard, guard_payload
+
+                    input_guard = build_input_guard(graph)
+                    graph.artifact_guard_sources = guard_payload(input_guard)
                 compiled_module = graph.compile_to_module()
     except NotImplementedError as exc:
         # A region whose printed form this compiler does not cover has no built
@@ -487,11 +493,10 @@ def _lower_stax_region(
     # which one this one happens to use -- and a region that produced one result
     # produces that result, rather than a sequence holding it.
     module_call = compiled_module.call
-    input_guard = None
-    if dynamic_shapes:
-        from .shape_guards import build_input_guard
+    if dynamic_shapes and input_guard is None and artifact is not None:
+        from .shape_guards import guard_from_payload
 
-        input_guard = build_input_guard(graph)
+        input_guard = guard_from_payload(artifact.guard_sources)
     single_output = (
         bool(getattr(graph, "single_output", False))
         if graph is not None

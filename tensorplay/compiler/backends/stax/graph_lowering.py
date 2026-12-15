@@ -657,6 +657,9 @@ class GraphLowering(Interpreter):
         #: was lowered under one.  A region lowered as part of another region
         #: has none: what is stored belongs to a region a caller can reach.
         self.artifact_key: str | None = None
+        #: Source needed to rebuild the dynamic-shape input guard when the
+        #: stored artifact is loaded without lowering.
+        self.artifact_guard_sources: dict | None = None
         # The buffers in the order they were made, and the same ones by name.
         # Both are kept because one question asks which order things were made
         # in and the other asks what a name refers to, and either can be asked
@@ -2860,6 +2863,7 @@ class GraphLowering(Interpreter):
             self.opaque_value_type_classes,
             self.single_output,
             self.torchbind_constants,
+            guard_sources=self.artifact_guard_sources,
         )
         return module
 
