@@ -5,6 +5,7 @@ from typing import Any, Callable, Optional
 import tensorplay as tensorplay
 import tensorplay.nn.functional as F
 from tensorplay import nn, Tensor
+from tensorplay.graph import capturing as _capturing
 
 from ..ops.misc import MLP, Permute
 from ..ops.stochastic_depth import StochasticDepth
@@ -264,7 +265,7 @@ def shifted_window_attention(
             shift_size[1],
             str(x.device),
         )
-        attn_mask = _ATTENTION_MASK_CACHE.get(mask_key)
+        attn_mask = None if _capturing() else _ATTENTION_MASK_CACHE.get(mask_key)
         if attn_mask is None:
             # Tokens split a padded axis into three ranges: the unshifted head,
             # the wrap-around middle moved in by the shift, and the tail.
@@ -283,7 +284,8 @@ def shifted_window_attention(
             attn_mask = attn_mask.view(pad_H // window_size[0], window_size[0], pad_W // window_size[1], window_size[1])
             attn_mask = attn_mask.permute(0, 2, 1, 3).reshape(num_windows, window_size[0] * window_size[1])
             attn_mask = (attn_mask.unsqueeze(1) != attn_mask.unsqueeze(2)).to(tensorplay.float32) * float(-100.0)
-            _ATTENTION_MASK_CACHE[mask_key] = attn_mask
+            if not _capturing():
+                _ATTENTION_MASK_CACHE[mask_key] = attn_mask
         # The position bias is shared by every batch, so it is summed with the
         # window mask once up front.  The result is then a single broadcast add
         # against the scores instead of two full-size adds landing in sequence.
@@ -374,7 +376,7 @@ class ShiftedWindowAttention(nn.Module):
 
     def _position_bias(self, x: Tensor) -> Tensor:
         """The position bias for this block, gathered once while evaluating."""
-        if self.training:
+        if self.training or _capturing():
             return self.get_relative_position_bias()
         key = str(x.device)
         cached = self._eval_position_bias.get(key)

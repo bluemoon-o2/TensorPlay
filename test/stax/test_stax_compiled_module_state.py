@@ -47,3 +47,54 @@ def test_state_changed_after_compiling_is_read(device):
     assert net.body[2].weight.grad is not None
     expected = tp.autograd.grad(other(x).sum(), other.body[2].weight)[0]
     assert tp.allclose(net.body[2].weight.grad, expected, atol=1e-5)
+
+
+def test_vision_caches_stay_out_of_captured_state():
+    """Pure model caches must not capture graph stand-ins or force a recapture."""
+
+    import importlib
+
+    from tensorplay.vision.models.swin_transformer import SwinTransformer
+
+    swin = importlib.import_module("tensorplay.vision.models.swin_transformer")
+    swin._ATTENTION_MASK_CACHE.clear()
+    model = SwinTransformer(
+        patch_size=[2, 2],
+        embed_dim=8,
+        depths=[1, 1, 1, 1],
+        num_heads=[2, 4, 8, 16],
+        window_size=[2, 2],
+        num_classes=4,
+        stochastic_depth_prob=0.0,
+    )
+    x = tp.randn(1, 3, 8, 8)
+
+    def backend(gm, inputs, **kwargs):
+        return gm.forward
+
+    for mode in ("train", "eval"):
+        getattr(model, mode)()
+        reference = SwinTransformer(
+            patch_size=[2, 2],
+            embed_dim=8,
+            depths=[1, 1, 1, 1],
+            num_heads=[2, 4, 8, 16],
+            window_size=[2, 2],
+            num_classes=4,
+            stochastic_depth_prob=0.0,
+        )
+        getattr(reference, mode)()
+        reference.load_state_dict(model.state_dict())
+        expected = reference(x)
+        swin._ATTENTION_MASK_CACHE.clear()
+        compiled = tp.compile(
+            model, backend=backend, fullgraph=True, strict_native=True
+        )
+        assert tp.allclose(compiled(x), expected, atol=1e-5)
+        assert tp.allclose(compiled(x), expected, atol=1e-5)
+        assert len(compiled._tensorplay_cache) == 1
+        assert not swin._ATTENTION_MASK_CACHE
+        for module in model.modules():
+            cache = getattr(module, "_eval_position_bias", None)
+            if cache is not None:
+                assert not cache
