@@ -230,7 +230,7 @@ def test_replay_reads_the_caller_storage(fake_cuda_probe):
     native = SimpleNamespace(CUDAGraph=lambda: graph)
     artifact = _twice_artifact(graph)
     wrapped, reason = cudagraph_wrap(
-        artifact, gm, [FakeTensor(tp.tensor([1.0]))], native=native
+        artifact, gm, [FakeTensor(tp.tensor([1.0]))], native=native, trees=False
     )
     assert reason is None and isinstance(wrapped, CudagraphCompiledCallable)
     assert not wrapped._trees
@@ -434,7 +434,7 @@ def test_only_visible_outputs_are_copied(fake_cuda_probe):
         return (FakeTensor(x.data * 2), FakeTensor(x.data + 1))
 
     wrapped = CudagraphCompiledCallable(
-        artifact, native=native, visible_outputs=(1,)
+        artifact, native=native, visible_outputs=(1,), trees=False
     )
     first = wrapped(FakeTensor(tp.tensor([2.0])))
     recorded = next(iter(wrapped._manager._entries.values())).static_outputs
@@ -474,7 +474,8 @@ def test_region_output_with_an_absent_part_is_replayed(fake_cuda_probe):
         return (out, None)
 
     wrapped, _ = cudagraph_wrap(
-        artifact, _clean_gm(), [FakeTensor(tp.tensor([1.0]))], native=native
+        artifact, _clean_gm(), [FakeTensor(tp.tensor([1.0]))], native=native,
+        trees=False,
     )
     held = FakeTensor(tp.tensor([1.0]))
     first = wrapped(held)
@@ -527,7 +528,7 @@ def test_repeated_drift_switches_to_staged_replay(fake_cuda_probe):
         return out
 
     wrapped, _ = cudagraph_wrap(
-        artifact, gm, [FakeTensor(tp.tensor([1.0]))], native=native
+        artifact, gm, [FakeTensor(tp.tensor([1.0]))], native=native, trees=False
     )
     assert wrapped(FakeTensor(tp.tensor([1.0]))).tolist() == [2.0]
     assert not wrapped._trees
@@ -624,6 +625,12 @@ def test_kwargs_delegate_to_artifact(fake_cuda_probe):
     # capture warmup + capture-window run used the default scale; the
     # keyword call skipped replay and ran the artifact directly
     assert calls == [2.0, 2.0, 3.0]
+
+
+def test_cudagraph_trees_is_enabled_by_default():
+    from tensorplay.compiler.backends.stax import config as stax_config
+
+    assert stax_config.triton.cudagraph_trees is True
 
 
 def test_wrapper_follows_the_cudagraph_trees_setting(fake_cuda_probe, monkeypatch):
