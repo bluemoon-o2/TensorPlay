@@ -193,6 +193,62 @@ def test_moved_inputs_replay_without_seeing_the_callers_storage():
     assert graph.replays == 2
 
 
+def test_stable_inputs_are_bound_and_only_moving_ones_are_staged(monkeypatch):
+    import tensorplay.compiler.backends.cudagraph_trees as tree_module
+
+    class AddressedFakeTensor(FakeTensor):
+        def data_ptr(self):
+            return self.data.data_ptr()
+
+    monkeypatch.setattr(tree_module, "_STABLE_BIND_MIN_BYTES", 1)
+    native = FakeNative()
+    manager = CUDAGraphTreeManager(native=native, bind_stable=True)
+    weight = AddressedFakeTensor(tp.tensor([2.0, 3.0]))
+
+    def artifact(w, g):
+        out = AddressedFakeTensor(w.data * g.data)
+        for graph in native.graphs:
+            if graph.in_capture:
+
+                def recompute(source=w, other=g, result=out):
+                    result.data = source.data * other.data
+
+                graph.recompute = recompute
+                break
+        return out
+
+    first_grad = AddressedFakeTensor(tp.tensor([1.0, 1.0]))
+    manager.capture("k", artifact, weight, first_grad)
+    assert manager.replay("k", weight, first_grad)[0].data.tolist() == [2.0, 3.0]
+    # The first call after the recording only observes addresses.
+    assert len(native.graphs) == 1
+
+    second_grad = AddressedFakeTensor(tp.tensor([4.0, 5.0]))
+    assert manager.replay("k", weight, second_grad)[0].data.tolist() == [8.0, 15.0]
+    node = manager._nodes["k"]
+    assert node.bound_positions == frozenset({0})
+    assert node.static_inputs[0] is weight
+    assert len(native.graphs) == 2
+    assert native.graphs[0].resets == 1
+
+    # Later replays copy only the moving gradient.
+    third_grad = AddressedFakeTensor(tp.tensor([6.0, 7.0]))
+    assert manager.replay("k", weight, third_grad)[0].data.tolist() == [12.0, 21.0]
+    assert len(native.graphs) == 2
+    assert [
+        [item.data.tolist() for item in call]
+        for call in native.graphs[1].staged
+    ] == [[[4.0, 5.0]], [[6.0, 7.0]]]
+
+    # A bound input that moves is staged again by a new recording.
+    moved_weight = AddressedFakeTensor(tp.tensor([10.0, 20.0]))
+    fourth_grad = AddressedFakeTensor(tp.tensor([1.0, 2.0]))
+    assert manager.replay("k", moved_weight, fourth_grad)[0].data.tolist() == [10.0, 40.0]
+    assert manager._nodes["k"].bound_positions == frozenset()
+    assert len(native.graphs) == 3
+    assert native.graphs[1].resets == 1
+
+
 def test_returned_outputs_are_independent():
     native = FakeNative()
     manager = CUDAGraphTreeManager(native=native)

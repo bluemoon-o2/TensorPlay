@@ -1130,8 +1130,9 @@ def cudagraphs(
 # so a steady-state call needs no copy at all.  A caller whose inputs move
 # every call switches the wrapper to staged replay after repeated drift; with
 # ``triton.cudagraph_trees`` on, recordings live in a tree of input paths over
-# one memory pool from the first call, copying every call's tensors onto the
-# recording's own inputs.  Regions that
+# one memory pool from the first call.  A recording starts with private
+# buffers for its inputs and then binds the arguments whose addresses stay
+# put, so only moving tensors are copied on later replays.  Regions that
 # cannot be replayed safely are left unwrapped with a reason attached to the
 # graph module, mirroring the skip checks of the backend runner.
 
@@ -1229,14 +1230,15 @@ class CudagraphCompiledCallable:
     """Capture a compiled artifact once and replay it against its inputs.
 
     With trees (the default) every input layout is a node below the path that
-    produced it, all recordings share one allocator pool, and a call's tensors
-    are copied onto the recording's private inputs: a moved tensor replays
-    normally, and the results returned to a caller stay valid across later
-    calls.  With trees off the first call records against the caller's own
-    tensors, steady-state calls replay with no input staging at all, and calls
-    whose tensors drifted run the artifact directly for that round; outputs
-    alias the graph-private pool and each replay overwrites the tensors
-    returned by the previous one.
+    produced it, all recordings share one allocator pool, and a call's moving
+    tensors are copied onto the recording's private inputs while tensors that
+    stay at the same address are read live: a moved tensor replays normally,
+    and the results returned to a caller stay valid across later calls.  With
+    trees off the first call records against the caller's own tensors,
+    steady-state calls replay with no input staging at all, and calls whose
+    tensors drifted run the artifact directly for that round; outputs alias
+    the graph-private pool and each replay overwrites the tensors returned by
+    the previous one.
     """
 
     def __init__(
@@ -1292,7 +1294,7 @@ class CudagraphCompiledCallable:
             # The wrapper owns copying, so the manager hands every result back
             # as recorded and the wrapper copies just the read ones.
             self._manager: Any = CUDAGraphTreeManager(
-                native=native, copy_outputs=()
+                native=native, copy_outputs=(), bind_stable=True
             )
         else:
             self._manager = CudaGraphManager(native=native)

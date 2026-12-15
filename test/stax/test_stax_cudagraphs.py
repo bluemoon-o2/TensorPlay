@@ -649,6 +649,7 @@ def test_wrapper_follows_the_cudagraph_trees_setting(fake_cuda_probe, monkeypatc
         _twice_artifact(graph), gm, [FakeTensor(tp.tensor([1.0]))], native=native
     )
     assert wrapped._trees
+    assert wrapped._manager._bind_stable is True
 
 
 def test_reset_releases_wrapped_graphs(fake_cuda_probe):
