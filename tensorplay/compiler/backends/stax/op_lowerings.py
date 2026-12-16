@@ -9925,6 +9925,20 @@ for _name, _warn in (
     for _ov in _overloads:
         make_fallback(_ov, warn=_warn)
 
+
+@register_lowering(tp_ops.nonzero.default, type_promotion_kind=None)
+def _lower_nonzero(x: Any) -> Any:
+    """The positions that are not zero, counted by an unbacked symbol.
+
+    The call is still handed to the framework -- the count is the answer --
+    but its length is read back as ``u`` right after it runs, so everything
+    after it is generated against ``u`` rather than against the traced count.
+    """
+
+    from . import unbacked
+
+    return unbacked.nonzero(x, hint=unbacked._traced_hint(0))
+
 #: A gather that does not check its indices is a gather whose answer is only
 #: defined when every index is in range, and a scatter that accumulates into
 #: positions several indices name is one where the order of the additions is
@@ -10506,6 +10520,12 @@ def check_and_broadcast_indices(indices: Any, device: Any) -> Any:
     ):
         raise NotImplementedError("Fallback for bool indices")
 
+    # A view lowering hands back the view itself rather than a box around it;
+    # an index is read the same either way.
+    indices = [
+        TensorBox(i) if isinstance(i, IRNode) and not isinstance(i, TensorBox) else i
+        for i in indices
+    ]
     valid_idxs = [i for i, x in enumerate(indices) if isinstance(x, TensorBox)]
     if len(valid_idxs) <= 0:
         raise AssertionError("requires at least 1 non-None index")
@@ -10669,12 +10689,59 @@ def index_tensor(x: Any, indices: Any) -> Any:
     size the data decides; that call is handed to the framework whole.
     """
 
+    from . import unbacked
+
+    # A view lowering hands back the view itself rather than a box around
+    # it; an index is read the same either way.
+    indices = [
+        TensorBox(i) if isinstance(i, IRNode) and not isinstance(i, TensorBox) else i
+        for i in indices
+    ]
+    try:
+        # A mask selects the positions where it holds: those positions are a
+        # data-decided number of ordinary index columns, so the gather itself
+        # stays a generated kernel sized by an unbacked symbol.
+        expanded = unbacked.expand_mask_indices(x, indices)
+    except NotImplementedError:
+        expanded = None
+    if expanded is not None:
+        return index_impl(x, expanded, check=False)
     try:
         return index_impl(x, indices, check=True)
     except NotImplementedError:
         x.realize()
         return fallback_handler(tp_ops.index.Tensor, add_to_fallback_set=False)(
             x, indices
+        )
+
+
+def _lower_masked_select(x: Any, mask: Any) -> Any:
+    """The elements a mask holds, in order, as one data-decided run."""
+
+    x, mask = broadcast_tensors(x, mask)
+    return index_tensor(x, [mask])
+
+
+@register("index_select.default", "index_select")
+def _lower_index_select(x: Any, dim: Any, index: Any) -> Any:
+    """Whole slices along one axis, picked by position: a gather."""
+
+    if not isinstance(x, TensorBox):
+        x = TensorBox(x)
+    if isinstance(index, IRNode) and not isinstance(index, TensorBox):
+        index = TensorBox(index)
+    dim = normalize_dim(dim, max(len(x.get_size()), 1))
+    if len(index.get_size()) == 0:
+        index = view(index, [sympy.S.One])
+    return index_impl(x, [None] * dim + [index], check=True)
+
+
+for _masked_select in (
+    getattr(getattr(tp_ops, "masked_select", None), "default", None),
+):
+    if _masked_select is not None:
+        register_lowering(_masked_select, type_promotion_kind=None)(
+            _lower_masked_select
         )
 
 

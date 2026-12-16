@@ -171,6 +171,12 @@ def build_capture_guard(module):
     return check
 
 
+def _is_unbacked(symbol) -> bool:
+    """Whether a symbol is a length the data decided rather than an input extent."""
+
+    return str(symbol).startswith("u")
+
+
 def build_input_guard(graph):
     """Compile a check over input metadata, without retaining sample tensors."""
 
@@ -218,16 +224,27 @@ def build_input_guard(graph):
                 )
                 if not (isinstance(expr, sympy.Symbol) and bindings.get(expr) == left):
                     checks.relation(left, rendered(expr))
-                if kind == "size" and sympy.sympify(expr).free_symbols:
+                size_symbols = sympy.sympify(expr).free_symbols
+                if kind == "size" and size_symbols and not any(
+                    _is_unbacked(s) for s in size_symbols
+                ):
+                    # A length the data decided upstream may be zero or one;
+                    # only an extent the caller chose is assumed to be wide.
                     checks.add(f"{left} >= 2")
     for index, expression in scalars:
         checks.relation(f"args[{index}]", rendered(expression))
-        if expression.free_symbols:
+        if expression.free_symbols and not any(
+            _is_unbacked(s) for s in expression.free_symbols
+        ):
             checks.add(f"args[{index}] >= 2")
     for guard in graph.shape_env.guards:
         checks.add(f"({rendered(guard.expr)})")
     for assertions in graph.shape_env.deferred_runtime_asserts.values():
         for assertion in assertions:
+            if sympy.sympify(assertion.expr).free_symbols - bindings.keys():
+                # A fact about a length the region only learns while it runs
+                # is checked where that length is bound, not on the inputs.
+                continue
             checks.add(f"({rendered(assertion.expr)})")
     assignments = [f"    {symbol} = {source}" for symbol, source in bindings.items()]
     check, source = _guard_function(readings, assignments, checks)

@@ -1977,6 +1977,64 @@ class GraphLowering(Interpreter):
         is_tensor = [isinstance(a, IRNode) for a in flat]
         tensor_args = [a for a in flat if isinstance(a, IRNode)]
         other_args = [a for a in flat if not isinstance(a, IRNode)]
+        from . import unbacked as _unbacked
+
+        extra_bindings: dict = {}
+        if (
+            symbolic_layout is None
+            and call_method
+            and isinstance(node.target, str)
+            and node.target.endswith("_")
+            and isinstance(receiver, IRNode)
+            and _unbacked.operands_read_unbacked([receiver, *tensor_args])
+        ):
+            # An in-place method writes into its receiver and returns it: the
+            # result is laid out exactly as the receiver is, whatever the
+            # data decided about the other operands.
+            symbolic_layout = [
+                (tuple(receiver.get_size()), tuple(receiver.get_stride()))
+            ]
+        if symbolic_layout is None and _unbacked.operands_read_unbacked(tensor_args):
+            # The traced example's result was sized by the traced count; the
+            # result is measured symbolically instead.
+            probe_tensors = list(tensor_args)
+            if call_method and isinstance(receiver, IRNode):
+                probe_tensors = [receiver, *probe_tensors]
+
+            def _probe_unflatten(new_tensor_args, new_non_tensor_args):
+                rebuilt = []
+                new_tensor_args = list(new_tensor_args)
+                probe_receiver = receiver
+                if call_method and isinstance(receiver, IRNode):
+                    probe_receiver = new_tensor_args.pop(0)
+                from_tensors = iter(new_tensor_args)
+                from_others = iter(new_non_tensor_args)
+                for flag in is_tensor:
+                    rebuilt.append(next(from_tensors) if flag else next(from_others))
+                bound = pytree.tree_unflatten(rebuilt, spec)
+                if call_method:
+                    return [probe_receiver, *bound["args"]], bound["kwargs"]
+                return bound["args"], bound["kwargs"]
+
+            target = node.target
+            if call_method:
+                method_name = target
+
+                def target(receiver_value, *a, **k):
+                    return getattr(receiver_value, method_name)(*a, **k)
+
+            probed_layouts = _unbacked.probe_layouts(
+                target, probe_tensors, other_args, _probe_unflatten
+            )
+            if probed_layouts is None:
+                raise NotImplementedError(
+                    f"cannot size the result of {target_name(node.target)!r} from "
+                    "operands whose extent the data decides"
+                )
+            val_for_probe = node.meta.get("val")
+            symbolic_layout, extra_bindings = _unbacked.bind_unfitted(
+                probed_layouts, outputs_are_single=_is_tensor(val_for_probe)
+            )
         if symbolic_layout is None and self.shape_env is not None:
             # Output metadata for a call-out is obtained from its example.
             # Guard only the extents this call reads until symbolic inference
@@ -2046,6 +2104,11 @@ class GraphLowering(Interpreter):
         )
         kernel.origin_node = node
         kernel.probed_result = probed
+        if extra_bindings:
+            kernel.unbacked_bindings = {
+                **(kernel.unbacked_bindings or {}),
+                **extra_bindings,
+            }
         if symbolic_layout is not None and not _is_tensor(val):
             kernel.symbolic_output_layouts = tuple(symbolic_layout)
         # A method call that survives to the backend names its operation with
@@ -2478,6 +2541,10 @@ class GraphLowering(Interpreter):
         if not _is_tensor(example):
             if self.shape_env is not None and self.current_node.meta.get("symbolic_scalar"):
                 example = self.shape_env.create_symbol(int(example), name)
+            scalar_text = self.current_node.meta.get("data_extent_scalar")
+            if scalar_text is not None:
+                # A length the data decided upstream, handed in as a number.
+                example = self._data_extent_expr(scalar_text)
             # A value rather than a tensor: recorded so that a step which asks
             # what this input is learns that it is not a tensor, and returned
             # unchanged so that whatever asked for it can use it.
@@ -2493,6 +2560,9 @@ class GraphLowering(Interpreter):
             offset = sympy.Integer(example.storage_offset())
         else:
             sizes, strides, offset = self.symbolic_sizes_strides_storage_offset(example, name)
+        extents = getattr(self.current_node, "meta", {}).get("data_extents")
+        if extents:
+            sizes, strides = self._data_extent_layout(example, sizes, strides, extents)
         buffer = InputBuffer(
             name=name,
             layout=FixedLayout(_value_device(example), example.dtype, sizes, strides),
@@ -2514,6 +2584,84 @@ class GraphLowering(Interpreter):
             for dim, expr in enumerate(expressions):
                 _record_symbolic_input_source(tensor, dim, expr, kind)
         return tensor
+
+    def _data_extent_expr(self, text: str):
+        """A data-decided extent recorded on an input, in this region's symbols.
+
+        The traced region names each data-decided length once (``d0``,
+        ``d1`` ...).  Every input axis carrying the same length is given the
+        same unbacked symbol here, so the kernels reading them agree on it,
+        and the symbol is bound from the first input that has it as an axis.
+        """
+
+        from . import unbacked
+
+        table = getattr(self, "_data_extent_symbols", None)
+        if table is None:
+            table = self._data_extent_symbols = {}
+        hints = getattr(self.module, "meta", {}).get("data_extent_hints", {})
+        expr = sympy.sympify(text)
+        mapping = {}
+        for symbol in expr.free_symbols:
+            key = str(symbol)
+            if key not in table:
+                table[key] = unbacked.fresh_extent(hints.get(key))
+            mapping[symbol] = table[key]
+        return expr.xreplace(mapping)
+
+    def _data_extent_layout(self, example, sizes, strides, extents):
+        """An input's layout with its data-decided axes made symbolic.
+
+        The strides of a dense value follow from its sizes and the order of
+        its axes in memory; that order is read off the example, and the
+        resulting strides must reproduce the example's at the sample length.
+        """
+
+        sizes = list(sizes)
+        bound = getattr(self, "_data_extent_bound", None)
+        if bound is None:
+            bound = self._data_extent_bound = set()
+        for dim, text in enumerate(extents):
+            if not text or dim >= len(sizes):
+                continue
+            expr = self._data_extent_expr(text)
+            if not isinstance(expr, sympy.Symbol) and not (
+                expr.free_symbols <= bound
+            ):
+                raise NotImplementedError(
+                    f"input axis {dim} is {expr}, which no input binds on its own"
+                )
+            if isinstance(expr, sympy.Symbol):
+                if expr not in bound:
+                    # The example in hand is the best guide for choosing
+                    # between kernels; it is never used to decide correctness.
+                    self.sizevars.shape_env.var_to_hint_override[expr] = max(
+                        int(example.shape[dim]), 1
+                    )
+                bound.add(expr)
+            sizes[dim] = expr
+        example_strides = [int(s) for s in example.stride()]
+        order = sorted(range(len(sizes)), key=lambda d: (example_strides[d], -d))
+        new_strides = [sympy.S.Zero] * len(sizes)
+        running = sympy.S.One
+        for dim in order:
+            new_strides[dim] = running
+            running = running * sizes[dim]
+        hints = {
+            symbol: self.sizevars.optimization_hint(symbol, fallback=1)
+            for expr in sizes
+            for symbol in sympy.sympify(expr).free_symbols
+        }
+        at_hint = [int(sympy.sympify(s).xreplace(hints)) for s in new_strides]
+        dense = all(
+            at_hint[d] == example_strides[d] or int(example.shape[d]) <= 1
+            for d in range(len(sizes))
+        )
+        if not dense:
+            raise NotImplementedError(
+                "an input whose length the data decides is not laid out densely"
+            )
+        return sizes, new_strides
 
     def _materialize_embedded_tensor(self, value):
         """A constant tensor a graph holds is read as a buffer.
@@ -2601,7 +2749,10 @@ class GraphLowering(Interpreter):
         with self.set_current_node(node), set_current_node(node):
             if lowering is not None:
                 method_args = args[1:]
-                if name in {"view", "reshape", "permute"}:
+                if name in {
+                    "view", "reshape", "permute", "expand", "repeat",
+                    "new_zeros", "new_ones", "new_empty",
+                }:
                     if len(method_args) != 1 or not isinstance(
                         method_args[0], (list, tuple)
                     ):
@@ -2657,6 +2808,19 @@ class GraphLowering(Interpreter):
                 viewed = self._mark_reuse(node, viewed)
                 assign_origin_node(viewed, node)
                 return viewed
+            if isinstance(args[1], TensorBox) and args[1].get_dtype() in (
+                tp.bool,
+                tp.uint8,
+            ):
+                # ``value[mask]`` is the gather of the positions the mask
+                # holds; its length is a data-decided symbol.
+                from .op_lowerings import _as_box, index_tensor
+
+                with self.set_current_node(node), set_current_node(node):
+                    selected = index_tensor(_as_box(args[0]), [args[1]])
+                selected = self._mark_reuse(node, selected)
+                assign_origin_node(selected, node)
+                return selected
 
         lowering = (
             user_lowerings.get(node)

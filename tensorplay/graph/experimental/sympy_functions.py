@@ -2763,6 +2763,11 @@ def is_infinite(v: Any) -> bool:
     if isinstance(v, sympy.Basic):
         if v.is_infinite is True:
             return True
+        # The integer infinities are numbers to the symbolic library, which
+        # does not report them as infinite; a bound that reached one is
+        # still unbounded.
+        if isinstance(v, (IntegerInfinity, NegativeIntegerInfinity)):
+            return True
     return False
 
 

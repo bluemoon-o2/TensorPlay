@@ -77,8 +77,24 @@ class AotAutograd:
         options["inference_compiler"] = options.get("inference_compiler") or options["fw_compiler"]
 
         counters["aot_autograd"]["total"] += 1
+        from .data_extents import UnresolvedDataExtents
+
         try:
             compiled = aot_module_simplified(gm, example_inputs, **options)
+        except UnresolvedDataExtents as exc:
+            # The trace wrote in a length the data decided and it cannot be
+            # told apart from a fixed extent.  Replaying it would be wrong for
+            # any other data, so the region runs as captured -- eagerly, with
+            # every length following the call.
+            counters["aot_autograd"]["not_ok"] += 1
+            import warnings
+
+            warnings.warn(
+                "running the region eagerly: a data-decided length could not "
+                f"be recovered from its trace ({exc})",
+                stacklevel=2,
+            )
+            return gm
         except Exception:
             counters["aot_autograd"]["not_ok"] += 1
             raise

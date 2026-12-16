@@ -128,6 +128,29 @@ log = logging.getLogger(__name__)
 pexpr = PythonPrinter().doprint
 
 
+def _python_condition(expr) -> str:
+    """A relation between extents, written as a Python condition."""
+
+    relations = {
+        sympy.Eq: "==",
+        sympy.Ne: "!=",
+        sympy.Lt: "<",
+        sympy.Le: "<=",
+        sympy.Gt: ">",
+        sympy.Ge: ">=",
+    }
+    for kind, operator_text in relations.items():
+        if isinstance(expr, kind):
+            return f"({pexpr(expr.lhs)}) {operator_text} ({pexpr(expr.rhs)})"
+    if isinstance(expr, sympy.And):
+        return " and ".join(f"({_python_condition(a)})" for a in expr.args)
+    if isinstance(expr, sympy.Or):
+        return " or ".join(f"({_python_condition(a)})" for a in expr.args)
+    if isinstance(expr, sympy.Not):
+        return f"not ({_python_condition(expr.args[0])})"
+    return pexpr(expr)
+
+
 def _rewrite_symbol_solution_for_int_codegen(expr: sympy.Expr) -> sympy.Expr:
     expr = sympy.together(sympy.sympify(expr))
     numerator, denominator = sympy.fraction(expr)
@@ -4760,6 +4783,49 @@ class PythonWrapperCodegen(CodeGen):
             self.writeline(
                 f"{self.codegen_unbacked_symbol_decl(s)} = {go_outer()}{self.ending}"
             )
+
+        if not V.graph.cpp_wrapper:
+            self._codegen_unbacked_runtime_asserts(unbacked_bindings)
+
+    def _codegen_unbacked_runtime_asserts(self, unbacked_bindings) -> None:
+        """Check, as soon as a data-decided length is bound, what was assumed of it.
+
+        A relation between such a length and another one -- two selections
+        the lowering treated as equally long -- cannot be checked on the
+        inputs, so it is checked here, once every length it mentions has a
+        value.  A call whose data breaks it stops with a message rather than
+        reading the wrong number of elements.
+        """
+
+        shape_env = getattr(V.graph.sizevars, "shape_env", None)
+        if shape_env is None:
+            return
+        emitted = getattr(self, "_emitted_unbacked_asserts", None)
+        if emitted is None:
+            emitted = self._emitted_unbacked_asserts = set()
+        del unbacked_bindings  # every pending fact is re-checked at each binding
+        for assertions in list(shape_env.deferred_runtime_asserts.values()):
+            for assertion in assertions:
+                expr = assertion.expr
+                key = str(expr)
+                if key in emitted:
+                    continue
+                symbols = sympy.sympify(expr).free_symbols
+                if not any(str(s).startswith("u") for s in symbols):
+                    continue
+                unbound = [
+                    s
+                    for s in symbols
+                    if str(s).startswith("u") and str(s) not in self.unbacked_symbol_decls
+                ]
+                if unbound:
+                    continue
+                emitted.add(key)
+                message = str(getattr(assertion, "msg", "")) or key
+                self.writeline(
+                    f"if not ({_python_condition(expr)}): raise RuntimeError("
+                    f"{('data-decided extent check failed: ' + key + ' (' + message + ')')!r})"
+                )
 
     def codegen_subgraph_by_inlining(self, subgraph, outer_inputs, outer_outputs):
         # TODO (desertfire) - This function is the old way of supporting

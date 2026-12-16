@@ -515,7 +515,11 @@ class TpChoices:
             ReductionHint.INNER,
             ReductionHint.OUTER_TINY,
         ):
-            bounds = bound_sympy(features.reduction_numel)
+            # Bounded by what the region knows of each symbol, so a length
+            # the data decides is bounded by what its producer could return.
+            bounds = V.graph.sizevars.shape_env.bound_sympy(
+                features.reduction_numel
+            )
             lower = bounds.lower
             upper = bounds.upper
 

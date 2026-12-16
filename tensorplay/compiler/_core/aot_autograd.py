@@ -812,6 +812,11 @@ def aot_function(
             fw_module = _functionalize(fw_module, _trace_inputs(flat_primals))
             if not keep_inference_input_mutations:
                 fw_module, input_updates = _detach_input_updates(fw_module)
+            from .data_extents import recover_data_extents
+
+            # Lengths the data decides are recovered before the graph is
+            # compiled, so no literal of the sample's length is replayed.
+            recover_data_extents(fw_module, require=False)
         has_subclass = has_subclass_inputs or out_plan.has_wrapper
         # A caller that built this region from a module knows how many of the
         # leading arguments are the module's state rather than its inputs.
@@ -919,6 +924,25 @@ def aot_function(
         joint_out = list(joint_out[0])
     grad_reached = [arg is not None for arg in joint_out[num_fwd:]]
 
+    from .data_extents import recover_data_extents
+
+    # A length the data decides is a symbol from here on: literals of the
+    # sample's length are rewritten into reads of it, and every value's
+    # data-decided axes are recorded for the partitioned graphs.
+    joint_tangents = [p for p in joint.graph.placeholders if p.meta.get("is_backward")]
+    diff_forward_outputs = [
+        out for out, diff in zip(joint_out[:num_fwd], diff_out_mask) if diff
+    ]
+    recover_data_extents(
+        joint,
+        tangent_sources={
+            tangent: source
+            for tangent, source in zip(joint_tangents, diff_forward_outputs)
+            if hasattr(source, "op")
+        },
+        static_outputs=[out for out in joint_out[num_fwd:] if hasattr(out, "op")],
+    )
+
     fw_module, bw_module, input_kinds, input_keys, saved_names = partition_fn(
         joint, trace_primals + tangents, num_fwd_outputs=num_fwd
     )
@@ -942,6 +966,9 @@ def aot_function(
     _mark_user_outputs(fw_module, num_fwd)
     _mark_user_outputs(bw_module, 0)
     bw_module.meta["aot_backward"] = True
+    if joint.meta.get("data_extent_hints"):
+        fw_module.meta["data_extent_hints"] = dict(joint.meta["data_extent_hints"])
+        bw_module.meta["data_extent_hints"] = dict(joint.meta["data_extent_hints"])
     compiled_fw = fw_compiler(fw_module, fw_inputs)
     # The forward runs below the autograd function below, which attaches the
     # history a replay cannot write.  Saying so lets a replaying wrapper keep

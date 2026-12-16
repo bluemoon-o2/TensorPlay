@@ -6880,11 +6880,20 @@ class ExternKernel(InputsKernel):
         # it will run with.  A value that is a view of a constant cannot be
         # given to the call as a view, so the constant it views is used.
         example_args: list = []
+        from .unbacked import node_unbacked_symbols
+
         for x in tensor_args:
             if not isinstance(x, BaseView) and x.get_name() in V.graph.constants:
                 example_args.append(V.graph.constants[x.get_name()])
             else:
-                example_args.append(ir_node_to_tensor(x))
+                # An extent the data decides has no value yet; the example
+                # is measured at its hint, and the result layout is worked
+                # out symbolically by the caller rather than read off this.
+                example_args.append(
+                    ir_node_to_tensor(
+                        x, replace_symbols_with_hints=bool(node_unbacked_symbols(x))
+                    )
+                )
 
         new_args, new_kwargs = unflatten_args(example_args, real_non_tensor_args)
         # The result is worked out with the language's dispatch key held open,
@@ -10792,7 +10801,10 @@ class FallbackKernel(ExternKernelAlloc):
         kernel = self.op_overload
         if kernel is None:
             raise AssertionError("Expected kernel is not None")
-        return wrapper.generate_fallback_kernel(self)
+        wrapper.generate_fallback_kernel(self)
+        # A result whose length the data decided binds that length as soon
+        # as the call has run, so every later kernel can be handed it.
+        self.codegen_unbacked_symbol_defs(wrapper)
 
     @classmethod
     def create(cls, kernel, *args, **kwargs):
@@ -10824,6 +10836,26 @@ class FallbackKernel(ExternKernelAlloc):
             symbolic_layout = derive_layout(
                 current_node, tuple(call_args), call_kwargs
             )
+        from . import unbacked as _unbacked
+
+        if symbolic_layout is None and _unbacked.operands_read_unbacked(tensor_args):
+            # The call reads a value whose extent the data decides, and the
+            # example it was just run on was sized at a hint.  Its result
+            # extents are measured symbolically instead; an extent that no
+            # affine rule fits is bound from the result when it runs.
+            probed = _unbacked.probe_layouts(
+                kernel, tensor_args, non_tensor_args, unflatten_args
+            )
+            if probed is None:
+                raise NotImplementedError(
+                    f"cannot size the result of {getattr(kernel, '__name__', kernel)!r} "
+                    "from operands whose extent the data decides"
+                )
+            symbolic_layout, extra_bindings = _unbacked.bind_unfitted(
+                probed, outputs_are_single=isinstance(example_output, tp.Tensor)
+            )
+            if extra_bindings:
+                unbacked_bindings = {**(unbacked_bindings or {}), **extra_bindings}
 
         def output_layout(output, tensor_index):
             if symbolic_layout is not None and tensor_index < len(symbolic_layout):

@@ -328,9 +328,9 @@ def test_data_decided_length_specializes_through_guarded_branches(backend, dynam
 def test_data_decided_length_used_as_a_value_follows_each_call(backend):
     """A computed extent kept in the result is measured when the region runs.
 
-    The compiler cannot write a kernel sized by the traced example's selected
-    length; a Stax lowering refuses such a kernel and the region executes as
-    written, both across data values and across input shapes.
+    The selected length is an unbacked symbol read off the selection when the
+    region runs, so the natively lowered region (``strict_native``) follows
+    the data across values and input shapes instead of the traced sample.
     """
 
     import warnings
@@ -352,17 +352,18 @@ def test_data_decided_length_used_as_a_value_follows_each_call(backend):
             actual = compiled(x)
         assert actual.tolist() == fn(x).tolist()
 
-    with pytest.raises(RuntimeError, match="depends on the data"):
-        tp.compile(fn, backend="stax", strict_native=True)(
-            tp.tensor([1.0, -1.0, 2.0, -2.0])
-        )
+    strict = tp.compile(fn, backend="stax", strict_native=True)
+    for values in ([1.0, -1.0, 2.0, -2.0], [1.0, 1.0, 2.0, -2.0], [-1.0, -2.0]):
+        x = tp.tensor(values)
+        assert strict(x).tolist() == fn(x).tolist()
 
 
 def test_operations_sized_from_a_selected_length_do_not_trust_the_example():
     """A later kernel is not written against the length the example had.
 
-    The region is either refused (strict) or run as written (falling back),
-    and both answers follow the data rather than the traced sample.
+    The selection's length is an unbacked symbol: the region lowers natively
+    without falling back, and every later kernel is sized by the length each
+    call selects -- including a call that selects nothing.
     """
 
     def fn(x):
@@ -373,15 +374,14 @@ def test_operations_sized_from_a_selected_length_do_not_trust_the_example():
         [1.0, 1.0, 1.0, -1.0],
         [-1.0, -1.0, -1.0, -1.0],
     )
-    compiled = tp.compile(fn)
-    with pytest.warns(UserWarning, match="depends on the data"):
-        compiled(tp.tensor(data[0]))
-    for values in data:
-        x = tp.tensor(values)
-        assert compiled(x).tolist() == fn(x).tolist()
+    import warnings
 
-    with pytest.raises(RuntimeError, match="depends on the data"):
-        tp.compile(fn, strict_native=True)(tp.tensor(data[0]))
+    compiled = tp.compile(fn, strict_native=True)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*falling back.*")
+        for values in data:
+            x = tp.tensor(values)
+            assert compiled(x).tolist() == fn(x).tolist()
 
 
 def test_selected_values_returned_as_the_result_still_compile():

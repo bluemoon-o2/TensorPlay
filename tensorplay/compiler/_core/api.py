@@ -2217,6 +2217,25 @@ def _adapt_backend_to_region(
         # extent at trace time.  Hand the captured region to the backend as
         # written: a lowering that cannot size such a kernel refuses it and
         # the region runs its own operations, whose lengths follow each call.
+        if _region_is_training(example_inputs, example_kwargs, graph_module):
+            # The ahead-of-time trace would fold the length into a number,
+            # and a backend handed the captured graph directly records no
+            # autograd history.  The region's own operations do both right.
+            def run_captured(gm, inputs, **kwargs):
+                import warnings
+                if kwargs.get("strict_native"):
+                    raise RuntimeError(
+                        "strict_native: a training region that computes with a "
+                        "data-decided length as a number is run as captured"
+                    )
+                warnings.warn(
+                    "running the training region as captured: it computes with "
+                    "a data-decided length as a number",
+                    stacklevel=3,
+                )
+                return gm
+
+            return run_captured
         return compiler_fn
     symbolic_inference = (
         getattr(graph_module, "meta", {}).get("symbolic_shapes")

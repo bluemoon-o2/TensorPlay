@@ -1,0 +1,20 @@
+{
+  "config": {
+    "device": "cuda",
+    "tokens": 4096,
+    "dim": 512,
+    "hidden": 1024,
+    "experts": 8,
+    "iters": 50,
+    "json": "benchmark/results/unbacked-moe-rtx3090.json"
+  },
+  "inference_max_rel_err": 9.41352453764921e-08,
+  "inference_eager_ms": 1.3061180070508271,
+  "inference_compiled_ms": 1.339687529252842,
+  "training_grad_max_rel_err": 4.1175070464305463e-07,
+  "training_eager_ms": 4.951854993123561,
+  "training_compiled_ms": 3.2934554910752922,
+  "fallback_warnings": [],
+  "inference_speedup": 0.9749422746207566,
+  "training_speedup": 1.503543924167869
+}

@@ -2102,7 +2102,14 @@ def expr_fits_within_32bit(e: sympy.Expr) -> bool:
             # so this could potentially have int64 values
             return False
 
-    # Otherwise, the hint MUST exist and be in range
+    # Otherwise, the hint MUST exist and be in range.  A length the data
+    # decides has only an optimisation hint, which may not be guarded on: an
+    # extent that could not be bounded above is indexed in 64 bits.
+    if any(
+        V.graph.sizevars.shape_env.is_unbacked_symint(s)
+        for s in getattr(e, "free_symbols", ())
+    ):
+        return False
     return has_guarding_hint(e) and guarding_hint_or_throw(e) <= int_max
 
 
