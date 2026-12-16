@@ -943,11 +943,21 @@ def generate_tpx_ops_cpp(funcs: list[NativeFunction], *,
             lines.append('    }')
 
         # ---- forward-AD propagation -----------------------------------------
+        # A plain (non-view, non-in-place) result is given its tangent only
+        # after its backward history is attached: a formula that reads
+        # ``result`` (exp, tanh, sqrt, sigmoid ...) then builds its tangent
+        # from a result that is itself differentiable, so differentiating a
+        # tangent in reverse mode (grad of jvp, hessian-vector products
+        # forward-over-reverse) sees the dependence through the result too.
+        _fw_lines: list[str] = []
         _dv_fw = derivatives.get(f.func_name)
         if _dv_fw is not None and _dv_fw.fw_formulas:
-            _emit_fw_derivative_block(lines, f, _dv_fw, native_op_names)
-        _emit_fw_post_core(lines, f, *_fw)
-        _emit_fw_setters(lines, f, _fw[0])
+            _emit_fw_derivative_block(_fw_lines, f, _dv_fw, native_op_names)
+        _emit_fw_post_core(_fw_lines, f, *_fw)
+        _emit_fw_setters(_fw_lines, f, _fw[0])
+        _defer_fw = kind == 'value' and not _is_view and not _is_inplace
+        if not _defer_fw:
+            lines.extend(_fw_lines)
 
         # ---- backward node --------------------------------------------------
         dv_nd = derivatives.get(f.func_name)
@@ -1020,6 +1030,8 @@ def generate_tpx_ops_cpp(funcs: list[NativeFunction], *,
                 lines.append('    if (requires_grad && result.defined()) {')
                 lines.append('        tensorplay::tpx::impl::set_grad_fn(result, grad_fn);')
                 lines.append('    }')
+            if _defer_fw:
+                lines.extend(_fw_lines)
             lines.append('    return result;')
         elif kind == 'list':
             if _is_list_view:

@@ -21,6 +21,16 @@ in_dims_t = Union[int, tuple]
 out_dims_t = Union[int, tuple[int, ...], None]
 
 _vmap_depth = contextvars.ContextVar("tensorplay_vmap_depth", default=0)
+#: The vectorizing layers open on this thread, outermost first, as
+#: ``(level, batch_size)``.  A reverse-mode transform nested inside them reads
+#: it to give every input it differentiates against each layer's batch.
+_vmap_layers = contextvars.ContextVar("tensorplay_vmap_layers", default=())
+
+
+def active_vmap_layers() -> tuple:
+    """``(level, batch_size)`` of every open vectorizing layer, outermost first."""
+
+    return _vmap_layers.get()
 
 
 def doesnt_support_saved_tensors_hooks(func: Callable) -> Callable:
@@ -146,12 +156,14 @@ def vmap_increment_nesting(batch_size: int, randomness: str):
 
     level = tensorplay._C._transform_push_vmap(batch_size, randomness)
     token = _vmap_depth.set(_vmap_depth.get() + 1)
+    layers_token = _vmap_layers.set(_vmap_layers.get() + ((int(level), int(batch_size)),))
     try:
         yield level
     finally:
         try:
             tensorplay._C._transform_pop()
         finally:
+            _vmap_layers.reset(layers_token)
             _vmap_depth.reset(token)
 
 

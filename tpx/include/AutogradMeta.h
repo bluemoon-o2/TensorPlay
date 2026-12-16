@@ -123,6 +123,11 @@ public:
     void set_fw_grad(const tensorplay::Tensor& new_grad, const tensorplay::Tensor& self,
                      uint64_t level, bool is_inplace_op);
     const tensorplay::Tensor& fw_grad(uint64_t level, const tensorplay::Tensor& self) const;
+    // The shared tangent slot, created on first use.  A backward node's
+    // saved output holds the same slot, so a tangent attached after the node
+    // was built (the generated wrapper computes tangents last) is still seen
+    // when the backward unpacks its output.
+    std::shared_ptr<ForwardGrad> forward_grad_slot();
 
     // Accumulate a gradient into grad_, reusing storage when it is safe to do
     // so in-place (gradient tracking disabled and the buffer is uniquely held).

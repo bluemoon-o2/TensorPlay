@@ -60,11 +60,13 @@ public:
     // Frees the stored tensor (Node::release_variables path); a later
     // unpack() of something that was saved raises, since the graph was
     // already walked without retain_graph.
+    ~SavedVariable();
+
     void reset_data() {
         data_ = Tensor();
         packed_.reset();
         hooks_.reset();
-        fw_grad_.reset();
+        release_fw_grad();
         saved_version_ = 0;
     }
 
@@ -73,6 +75,7 @@ public:
 private:
     // `value` with the tangent a saved output had, when it had one.
     Tensor with_fw_grad(const Tensor& value) const;
+    void release_fw_grad();
 
     Tensor data_;
     // The tangent of a saved output, held where the level that owns it can

@@ -66,13 +66,23 @@ Tensor move_to_front(const Tensor& value, int64_t dim) {
     return value.movedim(dim, 0);
 }
 
+template <typename Return, typename... Args>
+Return call_next(const char* op, const Tensor& device_source, Args... args);
+
 Tensor expand_unbatched(const Tensor& value, int64_t batch_size,
                         const std::vector<int64_t>& target_shape) {
     std::vector<int64_t> shape;
     shape.reserve(target_shape.size() + 1);
     shape.push_back(batch_size);
     shape.insert(shape.end(), target_shape.begin(), target_shape.end());
-    return value.unsqueeze(0).expand(shape);
+    // Dispatch onward instead of calling the view operators directly: a batch
+    // rule runs above the transform layer, and going back through dispatch
+    // restores the autograd layer so a primal that requires gradients keeps
+    // its history.
+    Tensor expanded = call_next<Tensor, const Tensor&, int64_t>(
+        "unsqueeze", value, value, 0);
+    return call_next<Tensor, const Tensor&, const std::vector<int64_t>&, bool>(
+        "expand", expanded, expanded, shape, false);
 }
 
 std::vector<int64_t> logical_shape(const Operand& operand) {
@@ -529,7 +539,8 @@ Tensor view(const Tensor& input, const std::vector<int64_t>& shape) {
     physical_shape.reserve(shape.size() + 1);
     physical_shape.push_back(batch_size);
     physical_shape.insert(physical_shape.end(), shape.begin(), shape.end());
-    Tensor result = tpx::ops::view(value, physical_shape);
+    Tensor result = call_next<Tensor, const Tensor&, const std::vector<int64_t>&>(
+        "view", value, value, physical_shape);
     return make_batched(result, 0, operand.level);
 }
 
@@ -668,8 +679,11 @@ Tensor expand(const Tensor& input, const std::vector<int64_t>& shape,
         view_shape[static_cast<size_t>(dim + extra_dims)] =
             value.size(static_cast<size_t>(dim));
     }
-    value = tpx::ops::view(value, view_shape);
-    Tensor result = tpx::ops::expand(value, physical_shape, implicit);
+    value = call_next<Tensor, const Tensor&, const std::vector<int64_t>&>(
+        "view", value, value, view_shape);
+    Tensor result = call_next<Tensor, const Tensor&, const std::vector<int64_t>&,
+                                 bool>(
+        "expand", value, value, physical_shape, implicit);
     return make_batched(result, 0, operand.level);
 }
 
@@ -1389,6 +1403,67 @@ Tensor batch_transpose(const Tensor& input, int64_t dim0, int64_t dim1) {
 Tensor batch_movedim(const Tensor& input, const std::vector<int64_t>& source,
                      const std::vector<int64_t>& destination) {
     return movedim(input, source, destination);
+}
+Tensor batch_movedim_int(const Tensor& input, int64_t source, int64_t destination) {
+    return movedim(input, std::vector<int64_t>{source},
+                   std::vector<int64_t>{destination});
+}
+std::vector<Tensor> split_sizes(const Tensor& input,
+                                const std::vector<int64_t>& split_sizes,
+                                int64_t dim) {
+    Operand operand = unwrap_operand(input);
+    if (!operand.bdim.has_value()) {
+        TP_THROW(RuntimeError, "split batch rule received an unbatched operand");
+    }
+    const int64_t public_dim = normalize_dim(dim, input.dim());
+    const int64_t actual_dim =
+        public_dim < *operand.bdim ? public_dim : public_dim + 1;
+    std::vector<Tensor> results;
+    {
+        transform::DynamicLayerBackGuard below;
+        results = tpx::ops::split(operand.value, split_sizes, actual_dim);
+    }
+    for (Tensor& result : results) {
+        result = make_batched(result, *operand.bdim, operand.level);
+    }
+    return results;
+}
+std::vector<Tensor> batch_split_int(const Tensor& input, int64_t split_size,
+                                    int64_t dim) {
+    Operand operand = unwrap_operand(input);
+    if (!operand.bdim.has_value()) {
+        TP_THROW(RuntimeError, "split batch rule received an unbatched operand");
+    }
+    const int64_t public_dim = normalize_dim(dim, input.dim());
+    const int64_t actual_dim =
+        public_dim < *operand.bdim ? public_dim : public_dim + 1;
+    std::vector<Tensor> results;
+    {
+        transform::DynamicLayerBackGuard below;
+        results = tpx::ops::split(operand.value, split_size, actual_dim);
+    }
+    for (Tensor& result : results) {
+        result = make_batched(result, *operand.bdim, operand.level);
+    }
+    return results;
+}
+Tensor batch_unflatten_int(const Tensor& input, int64_t dim,
+                           const std::vector<int64_t>& sizes) {
+    Operand operand = unwrap_operand(input);
+    if (!operand.bdim.has_value()) {
+        TP_THROW(RuntimeError, "unflatten batch rule received an unbatched operand");
+    }
+    const int64_t public_dim = normalize_dim(dim, input.dim());
+    const int64_t actual_dim =
+        public_dim < *operand.bdim ? public_dim : public_dim + 1;
+    Tensor result = call_next<Tensor, const Tensor&, int64_t,
+                              const std::vector<int64_t>&>(
+        "unflatten.int", operand.value, operand.value, actual_dim, sizes);
+    const int64_t extra =
+        std::max<int64_t>(static_cast<int64_t>(sizes.size()) - 1, 0);
+    const int64_t result_bdim = actual_dim < *operand.bdim
+        ? *operand.bdim + extra : *operand.bdim;
+    return make_batched(result, result_bdim, operand.level);
 }
 Tensor batch_reshape(const Tensor& input, const std::vector<int64_t>& shape) {
     return reshape(input, shape);
@@ -2662,6 +2737,11 @@ void register_batch_rules(tensorplay::Library& library) {
     register_batch_rule<&batch_permute>(library, "permute");
     register_batch_rule<&batch_transpose>(library, "transpose");
     register_batch_rule<&batch_movedim>(library, "movedim");
+    register_batch_rule<&batch_movedim_int>(library, "movedim.int");
+    register_batch_rule<&batch_movedim>(library, "movedim.intlist");
+    register_batch_rule<&split_sizes>(library, "split.sizes");
+    register_batch_rule<&batch_split_int>(library, "split.Tensor");
+    register_batch_rule<&batch_unflatten_int>(library, "unflatten.int");
     register_batch_rule<&batch_reshape>(library, "reshape");
     register_batch_rule<&batch_expand>(library, "expand");
     register_batch_rule<&batch_squeeze>(library, "squeeze");

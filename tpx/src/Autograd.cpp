@@ -487,9 +487,19 @@ void AutogradMeta::accum_grad(const tensorplay::Tensor& grad) {
 }
 
 AutogradMeta::~AutogradMeta() {
-    if (fw_grad_) {
+    // A saved output may still hold the slot (and the tangent attached to
+    // it); clear only when this metadata is its last owner.
+    if (fw_grad_ && fw_grad_.use_count() == 1) {
         fw_grad_->clear();
     }
+}
+
+std::shared_ptr<ForwardGrad> AutogradMeta::forward_grad_slot() {
+    std::lock_guard<std::mutex> lock(fw_mutex_);
+    if (!fw_grad_) {
+        fw_grad_ = std::make_shared<ForwardGrad>();
+    }
+    return fw_grad_;
 }
 
 void AutogradMeta::set_fw_grad(

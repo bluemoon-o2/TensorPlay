@@ -533,6 +533,104 @@ class TestComposition:
 
         np.testing.assert_allclose(_numpy(composed), _numpy(direct))
 
+    def test_jvp_of_grad_is_the_hessian_vector_product(self):
+        x = tp.tensor(_array([1.0, 2.0]))
+        tangent = tp.tensor(_array([0.5, -1.5]))
+        f = lambda t: (t ** 3).sum()
+
+        _, directional = func.jvp(func.grad(f), (x,), (tangent,))
+
+        expected = 6.0 * _array([1.0, 2.0]) * _array([0.5, -1.5])
+        np.testing.assert_allclose(_numpy(directional), expected)
+
+    def test_grad_of_jvp_is_the_hessian_vector_product(self):
+        x = tp.tensor(_array([1.0, 2.0]))
+        tangent = tp.tensor(_array([0.5, -1.5]))
+        f = lambda t: (t ** 3).sum()
+
+        direction = func.grad(
+            lambda t: func.jvp(f, (t,), (tangent,))[1]
+        )(x)
+
+        expected = 6.0 * _array([1.0, 2.0]) * _array([0.5, -1.5])
+        np.testing.assert_allclose(_numpy(direction), expected)
+
+    def test_jvp_of_jvp_is_the_second_directional_derivative(self):
+        x = tp.tensor(_array([1.0, 2.0]))
+        tangent = tp.tensor(_array([0.5, -1.5]))
+        f = lambda t: (t ** 3).sum()
+
+        _, second = func.jvp(
+            lambda t: func.jvp(f, (t,), (tangent,))[1],
+            (x,),
+            (tangent,),
+        )
+
+        expected = 6.0 * np.sum(_array([1.0, 2.0]) * _array([0.5, -1.5]) ** 2)
+        np.testing.assert_allclose(float(second), expected)
+
+    def test_mixed_jacobian_compositions_give_the_hessian(self):
+        x = tp.tensor(_array([1.0, 2.0]))
+        f = lambda t: (t ** 3).sum()
+
+        expected = np.diag(6.0 * _array([1.0, 2.0]))
+        for composed in (
+            func.jacfwd(func.jacrev(f)),
+            func.jacrev(func.jacfwd(f)),
+            func.jacfwd(func.jacfwd(f)),
+            func.jacrev(func.jacrev(f)),
+        ):
+            np.testing.assert_allclose(_numpy(composed(x)), expected)
+
+    def test_higher_order_jacobians_give_the_third_derivative(self):
+        x = tp.tensor(_array([1.0, 2.0]))
+        f = lambda t: (t ** 3).sum()
+
+        expected = np.zeros((2, 2, 2))
+        expected[0, 0, 0] = 6.0
+        expected[1, 1, 1] = 6.0
+        forward = func.jacfwd(func.jacfwd(func.jacfwd(f)))(x)
+        reverse = func.jacrev(func.hessian(f))(x)
+        np.testing.assert_allclose(_numpy(forward), expected)
+        np.testing.assert_allclose(_numpy(reverse), expected)
+
+    def test_vmap_of_jacrev_and_jacfwd(self):
+        x = tp.tensor(_array([[1.0, 2.0], [3.0, 4.0]]))
+        g = lambda row: row ** 3
+        expected = np.stack(
+            [np.diag(3.0 * row ** 2) for row in _array([[1.0, 2.0], [3.0, 4.0]])]
+        )
+
+        np.testing.assert_allclose(_numpy(func.vmap(func.jacrev(g))(x)), expected)
+        np.testing.assert_allclose(_numpy(func.vmap(func.jacfwd(g))(x)), expected)
+
+    def test_vmap_of_hessian_and_mixed_hessians(self):
+        x = tp.tensor(_array([[1.0, 2.0], [3.0, 4.0]]))
+        f = lambda row: (row ** 3).sum()
+        expected = np.stack(
+            [np.diag(6.0 * row) for row in _array([[1.0, 2.0], [3.0, 4.0]])]
+        )
+
+        for transformed in (
+            func.hessian(f),
+            func.jacfwd(func.jacrev(f)),
+            func.jacrev(func.jacfwd(f)),
+        ):
+            np.testing.assert_allclose(
+                _numpy(func.vmap(transformed)(x)), expected
+            )
+
+    def test_vmap_of_jacrev_stays_differentiable(self):
+        x = tp.tensor(_array([[1.0, 2.0], [3.0, 4.0]]))
+        f = lambda row: (row ** 3).sum()
+
+        gradient = func.grad(
+            lambda value: func.vmap(func.jacrev(f))(value).sum()
+        )(x)
+
+        expected = 6.0 * _array([[1.0, 2.0], [3.0, 4.0]])
+        np.testing.assert_allclose(_numpy(gradient), expected)
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

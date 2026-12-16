@@ -76,14 +76,18 @@ void SavedVariable::save(const Tensor& tensor, bool is_output) {
     data_ = is_output ? tensor.detach() : tensor;
     saved_version_ = tensor.unsafeGetTensorImpl()->version();
     // The detached output loses its tangent; a forward-over-reverse pass
-    // reads it back, so it is kept as it is now.  An input is the tensor
-    // itself and carries its own.
+    // reads it back, so it is kept as it is now.  Hold the output's own
+    // tangent slot rather than a copy: the generated wrapper attaches the
+    // tangent only after building the backward node, and a shared slot
+    // reflects that later update.  An input is the tensor itself and carries
+    // its own.
     fw_grad_.reset();
     if (is_output && ForwardADLevel::has_any_level()) {
-        const Tensor tangent = impl::fw_grad(tensor, 0);
-        if (tangent.defined()) {
-            fw_grad_ = std::make_shared<ForwardGrad>();
-            fw_grad_->set_value(tangent, 0);
+        // The generated wrapper builds its backward node before marking the
+        // result as requiring gradients, so create (or find) its metadata now
+        // and share its tangent slot.
+        if (auto* meta = impl::get_or_create_autograd_meta(tensor)) {
+            fw_grad_ = meta->forward_grad_slot();
         }
     }
     if (hooks_) {
@@ -101,6 +105,18 @@ void SavedVariable::save(const Tensor& tensor, bool is_output) {
     } else {
         packed_.reset();
     }
+}
+
+SavedVariable::~SavedVariable() {
+    release_fw_grad();
+}
+
+void SavedVariable::release_fw_grad() {
+    if (!fw_grad_) return;
+    if (fw_grad_.use_count() == 1) {
+        fw_grad_->clear();
+    }
+    fw_grad_.reset();
 }
 
 Tensor SavedVariable::with_fw_grad(const Tensor& value) const {

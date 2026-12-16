@@ -202,27 +202,101 @@ def _as_tuple_for_replace(diff_args, argnums: argnums_t) -> tuple[Any, ...]:
 
 
 def _unwrap_transform_layers(value: Any) -> tuple[Any, list[tuple[int, int]]]:
-    """Return the physical value and the transform wrappers around it."""
+    """Return the physical value and its transform layers.
 
-    layers: list[tuple[int, int]] = []
+    Each entry is ``(physical_dim, level)``, with the dimension measured in
+    the fully unwrapped physical tensor and the layers ordered outermost
+    (highest level) first.  Physical mode works on that tensor directly, so
+    layer dimensions must refer to its layout rather than to the intermediate
+    public shapes of the nested wrappers.
+    """
+
+    stages: list[tuple[int, int]] = []
     while isinstance(value, tensorplay.Tensor) and tensorplay._C._transform_is_batched(value):
         level = tensorplay._C._transform_batch_level(value)
         unwrapped, batch_dim = tensorplay._C._transform_unwrap(value, level)
         if batch_dim is None:
             break
-        layers.append((int(batch_dim), int(level)))
+        stages.append((int(batch_dim), int(level)))
         value = unwrapped
+    if not stages:
+        return value, []
+    ndim = value.dim()
+    layers: list[tuple[int, int]] = [(0, 0)] * len(stages)
+    removed: list[int] = []
+    for index in range(len(stages) - 1, -1, -1):
+        dim, level = stages[index]
+        remaining = [d for d in range(ndim) if d not in removed]
+        if dim < -len(remaining) or dim >= len(remaining):
+            raise RuntimeError("transform layer dimension is out of range")
+        physical_dim = remaining[dim]
+        layers[index] = (physical_dim, level)
+        removed.append(physical_dim)
     return value, layers
 
 
 def _rewrap_transform_layers(
     value: tensorplay.Tensor, layers: list[tuple[int, int]]
 ) -> tensorplay.Tensor:
-    """Restore transform wrappers after a physical autograd operation."""
+    """Restore transform wrappers after a physical autograd operation.
 
-    for batch_dim, level in reversed(layers):
-        value = tensorplay._C._transform_make_batched(value, batch_dim, level)
+    ``layers`` holds ``(physical_dim, level)`` entries for ``value``'s
+    physical layout.  They are wrapped from the lowest level up, translating
+    each physical dimension into the public shape of the partially rewrapped
+    tensor.
+    """
+
+    if not layers:
+        return value
+    ordered = sorted(layers, key=lambda item: item[1], reverse=True)
+    ndim = value.dim()
+    # Process bottom-up (lowest level first) to find each wrapper's dimension
+    # in the public shape it is applied to.
+    stage_dims: list[int] = [0] * len(ordered)
+    removed: list[int] = []
+    for index in range(len(ordered) - 1, -1, -1):
+        physical_dim, _ = ordered[index]
+        if physical_dim < 0:
+            physical_dim += ndim
+        remaining = [d for d in range(ndim) if d not in removed]
+        if physical_dim not in remaining:
+            raise RuntimeError("transform layer dimension is out of range")
+        stage_dims[index] = remaining.index(physical_dim)
+        removed.append(physical_dim)
+    for stage_dim, (_, level) in zip(reversed(stage_dims), reversed(ordered)):
+        value = tensorplay._C._transform_make_batched(value, stage_dim, level)
     return value
+
+
+def _forward_tangent(value: tensorplay.Tensor):
+    """The value's tangent at the active forward-AD level, or ``None``."""
+
+    from tensorplay.autograd import forward_ad
+
+    if forward_ad.current_dual_level() < 0:
+        return None
+    try:
+        return forward_ad.unpack_dual(value).tangent
+    except RuntimeError:
+        return None
+
+
+def _seed_preserving_tangent(physical: tensorplay.Tensor) -> tensorplay.Tensor:
+    """A fresh reverse-mode leaf that keeps the value's forward tangent.
+
+    Detaching drops a dual's tangent along with its history, which would make
+    ``jvp(grad(f))`` differentiate a function of a constant.  The tangent is
+    re-attached to the fresh leaf at the same level instead, so forward mode
+    sees the leaf move exactly as the value did.
+    """
+
+    tangent = _forward_tangent(physical)
+    leaf = physical.detach().requires_grad_(True)
+    if tangent is None:
+        return leaf
+    from tensorplay.autograd import forward_ad
+
+    return forward_ad.make_dual(leaf, tangent)
 
 
 def _create_differentiable(inps, api: str = "transform"):
@@ -230,7 +304,9 @@ def _create_differentiable(inps, api: str = "transform"):
 
     A tensor that already requires grad is handed back untouched: it belongs to
     an enclosing graph, and detaching it would sever the composition that makes
-    nested transforms work.
+    nested transforms work.  A forward-mode tangent is carried over to the
+    fresh leaf, so a reverse transform nested inside ``jvp`` still moves with
+    the tangent.
     """
 
     def create_differentiable(x):
@@ -239,8 +315,8 @@ def _create_differentiable(inps, api: str = "transform"):
             if physical.requires_grad:
                 differentiable = physical
             else:
-                differentiable = physical.detach().requires_grad_(True)
-            return _rewrap_transform_layers(differentiable, layers)
+                differentiable = _seed_preserving_tangent(physical)
+            return _batch_over_open_layers(differentiable, layers)
         raise ValueError(
             f"{api}: Expected all inputs to be Tensors, got {type(x)} instead"
         )
@@ -248,11 +324,61 @@ def _create_differentiable(inps, api: str = "transform"):
     return tree_map(create_differentiable, inps)
 
 
+def _batch_over_open_layers(
+    physical: tensorplay.Tensor, layers: list[tuple[int, int]]
+) -> tensorplay.Tensor:
+    """Rewrap a differentiable input so it is batched at every open vmap layer.
+
+    Reverse mode runs on physical tensors.  An input that is not batched at a
+    layer its outputs are batched at would receive the *sum* of every
+    sample's gradient -- ``vmap(grad(loss), in_dims=(None, 0))`` would hand
+    back one summed gradient instead of one per sample.  Expanding the input
+    over the layer first (a view, no copy) gives each sample its own slot, so
+    the physical gradient is already per sample.
+    """
+
+    from .vmap import active_vmap_layers
+
+    open_layers = active_vmap_layers()
+    present = {level for _, level in layers}
+    if not open_layers or all(level in present for level, _ in open_layers):
+        return _rewrap_transform_layers(physical, layers)
+    value = physical
+    physical_layers = list(layers)
+    for level, batch_size in open_layers:
+        if level in present:
+            continue
+        # Insert the missing batch at the front of the physical tensor; every
+        # existing layer dimension moves with it.
+        value = value.unsqueeze(0).expand([batch_size] + list(value.shape))
+        physical_layers = [
+            (dim + 1, layer_level) for dim, layer_level in physical_layers
+        ]
+        physical_layers.append((0, level))
+    return _rewrap_transform_layers(value, physical_layers)
+
+
 def _any_requires_grad(inps) -> bool:
-    return any(
-        isinstance(leaf, tensorplay.Tensor) and leaf.requires_grad
-        for leaf in tree_leaves(inps)
-    )
+    for leaf in tree_leaves(inps):
+        if not isinstance(leaf, tensorplay.Tensor):
+            continue
+        physical, _ = _unwrap_transform_layers(leaf)
+        if physical.requires_grad:
+            return True
+    return False
+
+
+def _keeps_graph_for_transform(inps) -> bool:
+    """Whether results must stay attached to the caller's graph/tangents.
+
+    An enclosing reverse transform keeps its inputs differentiable; an
+    enclosing forward transform carries a tangent on them that a detached
+    result would lose.
+    """
+
+    from tensorplay.autograd import forward_ad
+
+    return _any_requires_grad(inps) or forward_ad.current_dual_level() >= 0
 
 
 def _undo_create_differentiable(inps, keep_graph: bool):
@@ -269,6 +395,26 @@ def _undo_create_differentiable(inps, keep_graph: bool):
     return tree_map(unwrap, inps)
 
 
+def _broadcast_cotangent(cotangent, output):
+    """The cotangent batched at every layer its output is batched at."""
+
+    if cotangent is None or not isinstance(output, tensorplay.Tensor):
+        return cotangent
+    output_levels = {level for _, level in _unwrap_transform_layers(output)[1]}
+    cotangent_levels = {level for _, level in _unwrap_transform_layers(cotangent)[1]}
+    if output_levels <= cotangent_levels:
+        return cotangent
+    with tensorplay.enable_grad():
+        return cotangent + tensorplay.zeros_like(_forward_free(output))
+
+
+def _forward_free(value: tensorplay.Tensor) -> tensorplay.Tensor:
+    """``value`` without history, keeping its transform layers."""
+
+    physical, layers = _unwrap_transform_layers(value)
+    return _rewrap_transform_layers(physical.detach(), layers)
+
+
 def _autograd_grad(
     outputs,
     inputs,
@@ -278,6 +424,14 @@ def _autograd_grad(
 ):
     """``autograd.grad`` with unused inputs and non-differentiable outputs
     reported as explicit zeros instead of ``None``."""
+    if grad_outputs is not None:
+        # A cotangent is the same for every sample of a layer its output is
+        # batched at and it is not; broadcasting it over the output (at the
+        # logical level, where layers combine) gives it that layer's batch.
+        grad_outputs = tuple(
+            _broadcast_cotangent(cotangent, output)
+            for cotangent, output in zip(grad_outputs, outputs)
+        )
     physical_outputs_and_layers = tuple(_unwrap_transform_layers(out) for out in outputs)
     physical_outputs = tuple(item[0] for item in physical_outputs_and_layers)
     physical_inputs_and_layers = tuple(_unwrap_transform_layers(inp) for inp in inputs)
@@ -421,21 +575,29 @@ def _autograd_grad(
         )
 
     grad_inputs = _batched_grad(physical_grad_outputs, cotangent_layers)
-    extra_layers = []
-    for output_level_set, cotangent_layer_set in zip(output_levels, cotangent_layers):
-        extra_layers = [
-            (0, level)
-            for _, level in cotangent_layer_set
-            if level not in output_level_set
-        ]
-        if extra_layers:
-            break
-    extra_layer_count = len(extra_layers)
+
+    # Each extra layer is sliced sample by sample and its per-sample results
+    # stacked at the front of the physical gradient; the input's own layers
+    # shift right accordingly.
+    extra_levels: list[int] = []
+    for output_level_set, cotangent_layer_set in zip(
+        output_levels, cotangent_layers
+    ):
+        for _, level in cotangent_layer_set:
+            if level not in output_level_set and level not in extra_levels:
+                extra_levels.append(level)
+    extra_layer_count = len(extra_levels)
+    extra_physical_layers = [
+        (index, level) for index, level in enumerate(extra_levels)
+    ]
     return tuple(
         _rewrap_transform_layers(
             tensorplay.zeros_like(inp) if grad_input is None else grad_input,
-            extra_layers
-            + [(dim + extra_layer_count, level) for dim, level in layers],
+            extra_physical_layers
+            + [
+                (dim + extra_layer_count, level)
+                for dim, level in layers
+            ],
         )
         for grad_input, (inp, layers) in zip(
             grad_inputs, physical_inputs_and_layers
@@ -552,11 +714,11 @@ def _vjp_with_argnums(
 ):
     aux: Any = None
     if argnums is None:
-        keep_graph = _any_requires_grad(primals) or _transform_depth.get() > 1
+        keep_graph = _keeps_graph_for_transform(primals) or _transform_depth.get() > 1
     else:
         argnums = _normalize_argnums(argnums, len(primals))
         keep_graph = (
-            _any_requires_grad(_slice_argnums(primals, argnums))
+            _keeps_graph_for_transform(_slice_argnums(primals, argnums))
             or _transform_depth.get() > 1
         )
 
@@ -745,7 +907,7 @@ def jacrev(
 
             primals = _slice_argnums(args, argnums)
             flat_primals, primals_spec = tree_flatten(primals)
-            keep_graph = _any_requires_grad(flat_primals) or _transform_depth.get() > 1
+            keep_graph = _keeps_graph_for_transform(flat_primals) or _transform_depth.get() > 1
 
             def cotangent_pass(basis_chunk):
                 basis = tree_unflatten(list(basis_chunk), output_spec)
@@ -929,6 +1091,17 @@ def _jvp_with_argnums(
                 f"dtype {primal.dtype}"
             )
 
+    from tensorplay.autograd import forward_ad as _forward_ad
+
+    if _forward_ad.current_dual_level() >= 0:
+        # A forward level is already open (``jvp(jvp(f))``, ``jacfwd(jacfwd)``):
+        # the inner product is taken in reverse mode, where it nests freely,
+        # and the enclosing forward level differentiates that computation.
+        return _jvp_by_double_vjp(
+            func, primals, flat_primals, primals_spec, flat_tangents,
+            argnums=argnums, strict=strict, has_aux=has_aux,
+        )
+
     with dual_level(), _set_fwd_grad_enabled(True):
         duals = tuple(
             make_dual(primal, tangent)
@@ -984,6 +1157,99 @@ def _jvp_with_argnums(
 
 
 # ------------------------------------------------------------------ jacfwd --
+
+
+def _physical_zeros_like(value: tensorplay.Tensor, *, requires_grad: bool) -> tensorplay.Tensor:
+    """Zeros laid out like ``value``, carrying the same transform layers."""
+
+    physical, layers = _unwrap_transform_layers(value)
+    zeros = tensorplay.zeros_like(_forward_primal(physical))
+    if requires_grad:
+        zeros.requires_grad_(True)
+    return _rewrap_transform_layers(zeros, layers)
+
+
+def _forward_primal(value: tensorplay.Tensor) -> tensorplay.Tensor:
+    from tensorplay.autograd import forward_ad
+
+    if forward_ad.current_dual_level() < 0:
+        return value.detach()
+    try:
+        return forward_ad.unpack_dual(value).primal.detach()
+    except RuntimeError:
+        return value.detach()
+
+
+def _jvp_by_double_vjp(
+    func: Callable,
+    primals: tuple,
+    flat_primals: list,
+    primals_spec: Any,
+    flat_tangents: list,
+    *,
+    argnums: Optional[argnums_t],
+    strict: bool,
+    has_aux: bool,
+):
+    """The Jacobian-vector product as the transpose of a vector-Jacobian product.
+
+    ``g(u) = J^T u`` is linear in ``u``, so its own vector-Jacobian product
+    against the tangent is ``(J^T)^T t = J t``.  Both products are reverse-mode
+    passes, which nest under any number of enclosing transforms -- an open
+    forward level included, since forward tangents flow through the backward
+    operations as through any other.  The primals are shifted by a zero that
+    requires grad rather than detached, so whatever tangent or history they
+    already carry for an enclosing transform stays attached.
+    """
+
+    aux: Any = None
+    with tensorplay.enable_grad():
+        seeds = [_physical_zeros_like(p, requires_grad=True) for p in flat_primals]
+        shifted = [p + s for p, s in zip(flat_primals, seeds)]
+        shifted_tree = tree_unflatten(shifted, primals_spec)
+        if argnums is None:
+            call_args = tuple(shifted_tree)
+        else:
+            call_args = _replace_args(
+                primals, _as_tuple_for_replace(
+                    shifted_tree if isinstance(argnums, tuple) else shifted_tree[0],
+                    argnums,
+                ), argnums,
+            )
+        results = func(*call_args)
+        if has_aux:
+            if not (isinstance(results, tuple) and len(results) == 2):
+                raise RuntimeError(
+                    "jvp(f, primals, tangents): output of function f should be a "
+                    "tuple: (output, aux) if has_aux is True"
+                )
+            results, aux = results
+        flat_results, results_spec = tree_flatten(results)
+        assert_non_empty_tensor_output(flat_results, "jvp(f, primals, tangents)")
+        dependent = [
+            _unwrap_transform_layers(out)[0].requires_grad for out in flat_results
+        ]
+        if strict and not all(dependent):
+            raise RuntimeError(
+                "jvp(f, primals, tangents, strict=True): The output of f is "
+                "independent of the inputs. This is not allowed with strict=True."
+            )
+        cotangents = [
+            _physical_zeros_like(out, requires_grad=True) for out in flat_results
+        ]
+        transposed = _autograd_grad(
+            tuple(flat_results), tuple(seeds), tuple(cotangents),
+            retain_graph=True, create_graph=True,
+        )
+        tangent_outs = _autograd_grad(
+            tuple(transposed), tuple(cotangents), tuple(flat_tangents),
+            retain_graph=True, create_graph=True,
+        )
+    primals_out = tree_unflatten(list(flat_results), results_spec)
+    jvp_out = tree_unflatten(list(tangent_outs), results_spec)
+    if has_aux:
+        return primals_out, jvp_out, aux
+    return primals_out, jvp_out
 
 
 @exposed_in("tensorplay.func")
@@ -1111,7 +1377,7 @@ def linearize(func: Callable, *primals) -> tuple[Any, Callable]:
     """
     flat_primals, primals_spec = tree_flatten(primals)
     assert_non_empty_list_of_tensors(flat_primals, "linearize(f, *primals)", "primals")
-    keep_graph = _any_requires_grad(flat_primals)
+    keep_graph = _keeps_graph_for_transform(flat_primals)
 
     with tensorplay.enable_grad():
         flat_diff_primals = list(
@@ -1229,7 +1495,7 @@ def grad_and_value_impl(func: Callable, argnums, has_aux, args, kwargs) -> Calla
     with tensorplay.enable_grad():
         argnums = _normalize_argnums(argnums, len(args))
         diff_args = _slice_argnums(args, argnums, as_tuple=False)
-        keep_graph = _any_requires_grad(diff_args)
+        keep_graph = _keeps_graph_for_transform(diff_args)
         diff_args = _create_differentiable(diff_args, "grad")
         args = _replace_args(args, _as_tuple_for_replace(diff_args, argnums), argnums)
 
