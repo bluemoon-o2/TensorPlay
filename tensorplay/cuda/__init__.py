@@ -1027,6 +1027,7 @@ def get_sync_debug_mode() -> int:
 
 
 from .memory import *  # noqa: F403
+from .vmm import VMMArena, VMMRegion, VMMRegionInfo  # noqa: F401
 from .random import *  # noqa: F403
 
 
@@ -1254,6 +1255,9 @@ __all__ = [
     "tunable",
     "utilization",
     "use_mem_pool",
+    "VMMArena",
+    "VMMRegion",
+    "VMMRegionInfo",
 ]
 
 # Submodules referenced by __all__

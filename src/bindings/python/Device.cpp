@@ -6,6 +6,7 @@
 #include "MemoryHistory.h"
 #include "MemorySnapshot.h"
 #include "PrivateUse1Hooks.h"
+#include "VMMArena.h"
 #include "cpu/vec/intrinsics.h"
 
 #include <cstdint>
@@ -790,6 +791,58 @@ void init_device(py::module_& m) {
         tensorplay::cuda::empty_cache();
 #endif
     });
+
+#ifdef USE_CUDA
+    py::class_<tensorplay::cuda::VMMRegionInfo>(cuda, "_VMMRegionInfo")
+        .def_readonly("name", &tensorplay::cuda::VMMRegionInfo::name)
+        .def_readonly("device", &tensorplay::cuda::VMMRegionInfo::device)
+        .def_readonly("base", &tensorplay::cuda::VMMRegionInfo::base)
+        .def_readonly("size", &tensorplay::cuda::VMMRegionInfo::size)
+        .def_readonly("chunk_size", &tensorplay::cuda::VMMRegionInfo::chunk_size)
+        .def_readonly("mapped_bytes", &tensorplay::cuda::VMMRegionInfo::mapped_bytes)
+        .def_readonly("total_chunks", &tensorplay::cuda::VMMRegionInfo::total_chunks)
+        .def_readonly("mapped_chunks", &tensorplay::cuda::VMMRegionInfo::mapped_chunks);
+
+    auto vmm_arena = py::class_<
+        tensorplay::cuda::VMMArena,
+        std::shared_ptr<tensorplay::cuda::VMMArena>>(cuda, "_VMMArena");
+    vmm_arena
+        .def(py::init<int, uint64_t>(), "device"_a, "reserve_bytes"_a = 0)
+        .def_property_readonly("device", &tensorplay::cuda::VMMArena::device)
+        .def_property_readonly("base", &tensorplay::cuda::VMMArena::base)
+        .def_property_readonly("reserved_bytes", &tensorplay::cuda::VMMArena::reserved_bytes)
+        .def_property_readonly("used_bytes", &tensorplay::cuda::VMMArena::used_bytes)
+        .def_property_readonly("chunk_size", &tensorplay::cuda::VMMArena::chunk_size)
+        .def("add_region", &tensorplay::cuda::VMMArena::add_region,
+             "name"_a, "bytes"_a, "alignment"_a = 0)
+        .def("region", &tensorplay::cuda::VMMArena::region, "name"_a)
+        .def("regions", &tensorplay::cuda::VMMArena::regions)
+        .def("map_region", &tensorplay::cuda::VMMArena::map_region,
+             "name"_a, "offset"_a = 0, "bytes"_a = 0,
+             py::call_guard<py::gil_scoped_release>())
+        .def("unmap_region", &tensorplay::cuda::VMMArena::unmap_region,
+             "name"_a, "offset"_a = 0, "bytes"_a = 0,
+             py::call_guard<py::gil_scoped_release>())
+        .def("is_mapped", &tensorplay::cuda::VMMArena::is_mapped,
+             "name"_a, "offset"_a = 0, "bytes"_a = 0)
+        .def("unmap_all", &tensorplay::cuda::VMMArena::unmap_all,
+             py::call_guard<py::gil_scoped_release>())
+        .def("storage", &tensorplay::cuda::VMMArena::storage,
+             "name"_a, "offset"_a, "nbytes"_a)
+        .def("copy_from_host", [](tensorplay::cuda::VMMArena& self,
+                                  const std::string& name, uint64_t offset,
+                                  const py::bytes& source) {
+            const std::string data = static_cast<std::string>(source);
+            self.copy_from_host(name, offset, data.data(), data.size());
+        }, "name"_a, "offset"_a, "source"_a)
+        .def("copy_to_host", [](const tensorplay::cuda::VMMArena& self,
+                                const std::string& name, uint64_t offset,
+                                uint64_t nbytes) {
+            std::string out(static_cast<size_t>(nbytes), '\0');
+            self.copy_to_host(name, offset, out.data(), nbytes);
+            return py::bytes(out);
+        }, "name"_a, "offset"_a, "nbytes"_a);
+#endif
 
     cuda.def("manual_seed", [](uint64_t seed) {
 #ifdef USE_CUDA
