@@ -25,7 +25,8 @@ void run_mha_fwd(Flash_fwd_params& params, cudaStream_t stream,
   if (params.is_fp32) {
     if (params.d == 128) {
       BOOL_SWITCH(params.is_causal, Is_causal, [&] {
-        if (params.num_splits <= 1 && !force_split_kernel) {
+        if (params.num_splits <= 1 && !force_split_kernel &&
+            params.block_table == nullptr) {
           run_mha_fwd_<float, 128, Is_causal>(params, stream);
         } else {
           run_mha_fwd_splitkv_dispatch<float, 128, Is_causal>(params, stream);
@@ -41,7 +42,10 @@ void run_mha_fwd(Flash_fwd_params& params, cudaStream_t stream,
   FP16_SWITCH(!params.is_bf16, [&] {
     HEADDIM_SWITCH(params.d, [&] {
       BOOL_SWITCH(params.is_causal, Is_causal, [&] {
-        if (params.num_splits <= 1 && !force_split_kernel) {
+        // Only the splitting schedule carries the page-table walk, so a paged
+        // call takes that leaf even when it asks for a single key partition.
+        if (params.num_splits <= 1 && !force_split_kernel &&
+            params.block_table == nullptr) {
           run_mha_fwd_<elem_type, kHeadDim, Is_causal>(params, stream);
         } else {
           run_mha_fwd_splitkv_dispatch<elem_type, kHeadDim, Is_causal>(params,

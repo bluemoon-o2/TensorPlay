@@ -1670,6 +1670,13 @@ struct SdpaFusedLaunch {
   Tensor* rng_state_out = nullptr;
   Tensor* debug_mask_out = nullptr;
   Tensor* lse_out = nullptr;
+  // A paged call names each chunk of a sequence through block_table and its
+  // live token count through seqused_k; the kernel walks those pages instead
+  // of reading one contiguous per-sequence run of keys.
+  const int32_t* seqused_k = nullptr;
+  const int32_t* block_table = nullptr;
+  int64_t block_table_batch_stride = 0;
+  int64_t page_block_size = 0;
 };
 
 // Fill the reference's forward parameters from this tree's tensors and launch.
@@ -1816,6 +1823,9 @@ std::tuple<Tensor, Tensor> sdpa_fused_forward_cuda(
     const SdpaFusedLaunch& launch, std::optional<double> scale, bool enable_gqa) {
   composite::check_softcap_dropout(launch.softcap, launch.dropout_p);
   const bool packed = launch.cu_seqlens_q != nullptr;
+  const bool paged = launch.block_table != nullptr;
+  TP_CHECK(!paged || packed,
+           "sdpa fused: a paged key/value pool needs a packed query");
   const int64_t rank = query.dim();
   TP_CHECK(packed ? rank == 3 : rank == 4, "sdpa fused: expected ",
            packed ? "a packed (total, heads, dim) query" : "a 4-axis query",
@@ -1830,17 +1840,21 @@ std::tuple<Tensor, Tensor> sdpa_fused_forward_cuda(
   const Tensor k = head_contiguous(key);
   const Tensor v = head_contiguous(value);
   // A packed tensor is (total, heads, dim) and only gains a leading axis to be
-  // read, so its heads sit one axis later than a batched tensor's.
+  // read, so its heads sit one axis later than a batched tensor's.  A paged
+  // key/value tensor is already four-dimensional but its axes are pages, page
+  // rows, heads and dim, so it keeps its own strides and head count instead
+  // of pretending to be a one-entry batch.
   const Tensor q4 = packed ? q.unsqueeze(0) : q;
-  const Tensor k4 = packed ? k.unsqueeze(0) : k;
-  const Tensor v4 = packed ? v.unsqueeze(0) : v;
+  const Tensor k4 = packed && !paged ? k.unsqueeze(0) : k;
+  const Tensor v4 = packed && !paged ? v.unsqueeze(0) : v;
   const int64_t B = packed ? 1 : q4.size(0);
   const int64_t head_axis = packed ? 2 : 1;
   const int64_t row_axis = packed ? 1 : 2;
   const int64_t Hq = q4.size(head_axis);
-  const int64_t Hkv = enable_gqa ? k4.size(head_axis) : Hq;
+  const int64_t Hkv = paged ? k.size(2)
+                            : (enable_gqa ? k4.size(head_axis) : Hq);
   const int64_t Tq = q4.size(row_axis);
-  const int64_t Tkv = k4.size(row_axis);
+  const int64_t Tkv = paged ? 0 : k4.size(row_axis);
   const int64_t D = q4.size(3);
 
   // A decode step is one query row against a long context, and a block per
@@ -1890,14 +1904,14 @@ std::tuple<Tensor, Tensor> sdpa_fused_forward_cuda(
   params.o_ptr = out.data_ptr();
   params.softmax_lse_ptr = lse.data_ptr<float>();
   params.q_batch_stride = q4.stride(0);
-  params.k_batch_stride = k4.stride(0);
-  params.v_batch_stride = v4.stride(0);
+  params.k_batch_stride = paged ? k.stride(0) : k4.stride(0);
+  params.v_batch_stride = paged ? v.stride(0) : v4.stride(0);
   params.q_row_stride = q4.stride(row_axis);
-  params.k_row_stride = k4.stride(row_axis);
-  params.v_row_stride = v4.stride(row_axis);
+  params.k_row_stride = paged ? k.stride(1) : k4.stride(row_axis);
+  params.v_row_stride = paged ? v.stride(1) : v4.stride(row_axis);
   params.q_head_stride = q4.stride(head_axis);
-  params.k_head_stride = k4.stride(head_axis);
-  params.v_head_stride = v4.stride(head_axis);
+  params.k_head_stride = paged ? k.stride(2) : k4.stride(head_axis);
+  params.v_head_stride = paged ? v.stride(2) : v4.stride(head_axis);
   params.o_batch_stride = out.stride(0);
   params.o_row_stride = out.stride(row_axis);
   params.o_head_stride = out.stride(head_axis);
@@ -1925,11 +1939,16 @@ std::tuple<Tensor, Tensor> sdpa_fused_forward_cuda(
   // the total is the product of the two.
   params.total_q = static_cast<int>(packed ? Tq : Tq * grid_b);
   params.cu_seqlens_q = const_cast<int32_t*>(launch.cu_seqlens_q);
+  // A paged key/value pool does not have a packed key run to fall back on: its
+  // live extent arrives through seqused_k, so an absent key table stays absent
+  // rather than borrowing the query table.
   params.cu_seqlens_k = const_cast<int32_t*>(
-      launch.cu_seqlens_k != nullptr ? launch.cu_seqlens_k : launch.cu_seqlens_q);
+      launch.cu_seqlens_k != nullptr
+          ? launch.cu_seqlens_k
+          : (paged ? nullptr : launch.cu_seqlens_q));
   // The tables hold running totals, so a block reads its own start and its own
   // extent by differencing two entries.
-  params.is_seqlens_k_cumulative = packed;
+  params.is_seqlens_k_cumulative = packed && params.cu_seqlens_k != nullptr;
   // Over a packed batch the constant has no batch axis to sit on: the heads and
   // the total token count are what index it, which is the layout the packed
   // callers declare.
@@ -2014,12 +2033,13 @@ std::tuple<Tensor, Tensor> sdpa_fused_forward_cuda(
     set_alibi_slopes(params, std::nullopt, q, grid_b, Hq);
   }
   params.leftpad_k = nullptr;
-  params.seqused_k = nullptr;
+  params.seqused_k = const_cast<int32_t*>(launch.seqused_k);
   params.knew_ptr = nullptr;
   params.vnew_ptr = nullptr;
   params.cache_batch_idx = nullptr;
-  params.block_table = nullptr;
-  params.page_block_size = 0;
+  params.block_table = const_cast<int32_t*>(launch.block_table);
+  params.block_table_batch_stride = launch.block_table_batch_stride;
+  params.page_block_size = static_cast<int>(launch.page_block_size);
    // The block count is what decides the cut, not the shape: a call that already
    // fills the device is cut once, however long its context is.  A packed batch
    // is left alone because its extents come from a table rather than a length.
@@ -2038,6 +2058,9 @@ std::tuple<Tensor, Tensor> sdpa_fused_forward_cuda(
     // Each key tile draws dropout positions when it is visited.  Evaluating a
     // second key partition would repeat those draws, so dropout uses one pass.
     if (launch.dropout_p > 0.0) params.num_splits = 1;
+    // The page-table walk lives in the splitting leaf, and asking it for one
+    // partition selects the aligned tile whose key width fits a page.
+    if (paged) params.num_splits = 1;
 
   ::tensorplay_native_flash::run_mha_fwd(
       params, getCurrentCUDAStream().stream(),
@@ -3620,6 +3643,36 @@ bool fused_schedule_serves(const Tensor& q, const Tensor& k, const Tensor& v,
   return true;
 }
 
+// Whether the fused schedule can answer a paged call: packed query
+// (total, heads, dim), a pool of key/value pages (pages, page_size, heads,
+// dim), and grouped heads a whole number of runs.  The page walk advances the
+// key/value tile a whole block at a time inside one page, so the page size has
+// to hold an integer number of the schedule's widest key tile (128 rows for
+// the half-precision schedules); anything else is gathered by the composite.
+bool paged_schedule_serves(const Tensor& q, const Tensor& k, const Tensor& v) {
+  if (q.dim() != 3 || k.dim() != 4 || v.dim() != 4) return false;
+  const DType dt = q.dtype();
+  if (dt != DType::Float16 && dt != DType::BFloat16) return false;
+  if (k.dtype() != dt || v.dtype() != dt) return false;
+  const int64_t head_dim = q.size(-1);
+  if (head_dim != 32 && head_dim != 64 && head_dim != 96 && head_dim != 128 &&
+      head_dim != 192 && head_dim != 256) {
+    return false;
+  }
+  if (k.size(3) != head_dim || v.size(3) != head_dim) return false;
+  if (k.size(0) != v.size(0) || k.size(1) != v.size(1) ||
+      k.size(2) != v.size(2)) {
+    return false;
+  }
+  if (q.size(0) <= 0 || q.size(1) <= 0 || k.size(0) <= 0 || k.size(1) <= 0 ||
+      k.size(2) <= 0) {
+    return false;
+  }
+  if (k.size(1) % 128 != 0) return false;
+  if (q.size(1) % k.size(2) != 0) return false;
+  return true;
+}
+
 // Whether the keys and values carry fewer heads than the query.  None of these
 // three contracts names grouped heads, but the head counts say so plainly, and
 // reading it here keeps the schedule from being handed a shape it cannot use.
@@ -3664,6 +3717,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_cuda(
     const std::optional<Tensor>& block_table, std::optional<int64_t> num_splits,
     std::optional<double> softcap) {
   const bool packed = cum_seq_q.has_value();
+  const bool paged = block_table.has_value() && block_table->defined();
   const int64_t left = window_size_left.value_or(-1);
   const int64_t right = is_causal ? 0 : window_size_right.value_or(-1);
   composite::attention::check_dropout(dropout_p, "flash attention");
@@ -3678,11 +3732,66 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_cuda(
   // so the composed backward must see the mask drawn by the composed forward.
   const bool dropout_on_composed_only =
       dropout_p > 0.0 && query.size(-1) == 256;
-  const bool servable =
-      !dropout_on_composed_only && !seqused_k.has_value() &&
-      !block_table.has_value() &&
-      (cum_seq_q.has_value() == cum_seq_k.has_value()) &&
-      fused_schedule_serves(q, k, v, packed, query.dim());
+  // The paged and prefix-table arguments are read into contiguous int32
+  // buffers here and must outlive the launch below, so they live beside it.
+  Tensor seqused_c;
+  Tensor block_table_c;
+  const int32_t* seqused_ptr = nullptr;
+  const int32_t* block_table_ptr = nullptr;
+  int64_t block_table_stride = 0;
+  int64_t page_size = 0;
+  int64_t paged_seqs = 0;
+  bool paged_ready = false;
+  if (paged) {
+    if (packed && query.dim() == 3 && key.dim() == 4 && value.dim() == 4 &&
+        cum_seq_q->defined() && cum_seq_q->dtype() == DType::Int32 &&
+        cum_seq_q->dim() == 1 && cum_seq_q->size(0) >= 2 &&
+        cum_seq_q->is_contiguous() &&
+        (!cum_seq_k.has_value() || !cum_seq_k->defined() ||
+         (cum_seq_k->dtype() == DType::Int32 && cum_seq_k->dim() == 1 &&
+          cum_seq_k->size(0) == cum_seq_q->size(0) &&
+          cum_seq_k->is_contiguous())) &&
+        block_table->dtype() == DType::Int32 && block_table->dim() == 2 &&
+        block_table->size(0) == cum_seq_q->size(0) - 1 &&
+        block_table->size(1) > 0 && block_table->device() == query.device() &&
+        seqused_k.has_value() && seqused_k->defined() &&
+        seqused_k->dtype() == DType::Int32 && seqused_k->dim() == 1 &&
+        seqused_k->size(0) == block_table->size(0) &&
+        seqused_k->device() == query.device() &&
+        key.device() == query.device() && value.device() == query.device() &&
+        max_q > 0 && max_k > 0 && paged_schedule_serves(q, k, v)) {
+      block_table_c = block_table->contiguous();
+      seqused_c = seqused_k->contiguous();
+      block_table_ptr = block_table_c.data_ptr<int32_t>();
+      seqused_ptr = seqused_c.data_ptr<int32_t>();
+      block_table_stride = block_table_c.stride(0);
+      page_size = key.size(1);
+      paged_seqs = block_table_c.size(0);
+      paged_ready = true;
+    }
+  } else if (seqused_k.has_value() && seqused_k->defined()) {
+    const int64_t batch_entries =
+        packed ? cum_seq_q->size(0) - 1 : query.size(0);
+    if (seqused_k->dtype() == DType::Int32 && seqused_k->dim() == 1 &&
+        seqused_k->size(0) == batch_entries &&
+        seqused_k->device() == query.device()) {
+      seqused_c = seqused_k->contiguous();
+      seqused_ptr = seqused_c.data_ptr<int32_t>();
+    }
+  }
+  bool servable = false;
+  if (!dropout_on_composed_only) {
+    if (paged) {
+      servable = paged_ready;
+    } else if (seqused_k.has_value()) {
+      servable = seqused_ptr != nullptr &&
+                 (cum_seq_q.has_value() == cum_seq_k.has_value()) &&
+                 fused_schedule_serves(q, k, v, packed, query.dim());
+    } else {
+      servable = (cum_seq_q.has_value() == cum_seq_k.has_value()) &&
+                 fused_schedule_serves(q, k, v, packed, query.dim());
+    }
+  }
   if (!servable) {
     return composite::attention::flash_forward(
         query, key, value, cum_seq_q, cum_seq_k, max_q, max_k, dropout_p,
@@ -3696,16 +3805,30 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_cuda(
   launch.softcap = softcap;
   launch.return_debug_mask = return_debug_mask;
   if (alibi_slopes.has_value()) launch.alibi_slopes = &*alibi_slopes;
-  if (packed) {
+  if (paged) {
+    launch.cu_seqlens_q = cum_seq_q->data_ptr<int32_t>();
+    launch.cu_seqlens_k = cum_seq_k.has_value() && cum_seq_k->defined()
+                              ? cum_seq_k->data_ptr<int32_t>()
+                              : nullptr;
+    launch.num_seqs = paged_seqs;
+    launch.max_seqlen_q = max_q;
+    launch.max_seqlen_k = max_k;
+    launch.seqused_k = seqused_ptr;
+    launch.block_table = block_table_ptr;
+    launch.block_table_batch_stride = block_table_stride;
+    launch.page_block_size = page_size;
+  } else if (packed) {
     launch.cu_seqlens_q = cum_seq_q->data_ptr<int32_t>();
     launch.cu_seqlens_k = cum_seq_k->data_ptr<int32_t>();
     launch.num_seqs = cum_seq_q->size(0) - 1;
     launch.max_seqlen_q = max_q;
     launch.max_seqlen_k = max_k;
+    launch.seqused_k = seqused_ptr;
   } else {
     // The flash contract aligns causal and window bounds, and the linear bias
     // distance, to the bottom-right diagonal.
     launch.causal_diagonal_offset = key.size(1) - query.size(1);
+    launch.seqused_k = seqused_ptr;
   }
   Tensor lse, rng_state, debug_mask;
   launch.lse_out = &lse;
@@ -3715,8 +3838,10 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_cuda(
   // block count.  A packed batch is answered without a cut, so the count is
   // only read on the batched path.
   launch.num_splits = static_cast<int>(num_splits.value_or(0));
+  const bool grouped = paged ? (query.size(1) != key.size(2))
+                             : heads_are_grouped(q, k, packed);
   Tensor out = std::get<0>(sdpa_fused_forward_cuda(
-      q, k, v, launch, scale, heads_are_grouped(q, k, packed)));
+      q, k, v, launch, scale, grouped));
   out = restore_output(out, packed, /*sequence_major=*/true, query.size(0),
                        query.size(1), value.size(-1));
   return {out, lse, rng_state, flash_empty_scalar(query), debug_mask};
@@ -3752,6 +3877,7 @@ cudnn_attention_forward_cuda(
               Tensor()};
     }
   }
+  const bool paged = block_table.has_value() && block_table->defined();
   // Over a packed batch each sequence aligns its own diagonal, and the two
   // corners agree for every sequence only when the query and key tables are
   // one table.
@@ -3766,11 +3892,61 @@ cudnn_attention_forward_cuda(
       causal_right = top_left_causal_right(query.size(2), key.size(2));
     }
   }
-  const bool servable =
-      dropout_p == 0.0 && !attn_bias.has_value() && !seqused_k.has_value() &&
-      !block_table.has_value() && cum_seq_k.has_value() == packed &&
-      (!is_causal || causal_right.has_value()) &&
-      fused_schedule_serves(query, key, value, packed, query.dim());
+  Tensor seqused_c;
+  Tensor block_table_c;
+  const int32_t* seqused_ptr = nullptr;
+  const int32_t* block_table_ptr = nullptr;
+  int64_t block_table_stride = 0;
+  int64_t page_size = 0;
+  int64_t paged_seqs = 0;
+  bool paged_ready = false;
+  if (paged) {
+    if (packed && !is_causal && dropout_p == 0.0 && !attn_bias.has_value() &&
+        cum_seq_q.has_value() && cum_seq_k.has_value() &&
+        query.dim() == 3 && key.dim() == 4 && value.dim() == 4 &&
+        cum_seq_q->dtype() == DType::Int32 && cum_seq_q->dim() == 1 &&
+        cum_seq_q->size(0) >= 2 && cum_seq_q->is_contiguous() &&
+        cum_seq_k->dtype() == DType::Int32 && cum_seq_k->dim() == 1 &&
+        cum_seq_k->size(0) == cum_seq_q->size(0) &&
+        cum_seq_k->is_contiguous() && block_table->dtype() == DType::Int32 &&
+        block_table->dim() == 2 &&
+        block_table->size(0) == cum_seq_q->size(0) - 1 &&
+        block_table->size(1) > 0 && block_table->device() == query.device() &&
+        seqused_k.has_value() && seqused_k->defined() &&
+        seqused_k->dtype() == DType::Int32 && seqused_k->dim() == 1 &&
+        seqused_k->size(0) == block_table->size(0) &&
+        seqused_k->device() == query.device() &&
+        key.device() == query.device() && value.device() == query.device() &&
+        max_q > 0 && max_k > 0 &&
+        paged_schedule_serves(query, key, value)) {
+      block_table_c = block_table->contiguous();
+      seqused_c = seqused_k->contiguous();
+      block_table_ptr = block_table_c.data_ptr<int32_t>();
+      seqused_ptr = seqused_c.data_ptr<int32_t>();
+      block_table_stride = block_table_c.stride(0);
+      page_size = key.size(1);
+      paged_seqs = block_table_c.size(0);
+      paged_ready = true;
+    }
+  } else if (seqused_k.has_value() && seqused_k->defined()) {
+    const int64_t batch_entries =
+        packed ? cum_seq_q->size(0) - 1 : query.size(0);
+    if (seqused_k->dtype() == DType::Int32 && seqused_k->dim() == 1 &&
+        seqused_k->size(0) == batch_entries &&
+        seqused_k->device() == query.device()) {
+      seqused_c = seqused_k->contiguous();
+      seqused_ptr = seqused_c.data_ptr<int32_t>();
+    }
+  }
+  bool servable = false;
+  if (paged) {
+    servable = paged_ready;
+  } else if (dropout_p == 0.0 && !attn_bias.has_value() &&
+             cum_seq_k.has_value() == packed &&
+             (!is_causal || causal_right.has_value()) &&
+             fused_schedule_serves(query, key, value, packed, query.dim())) {
+    servable = !seqused_k.has_value() || seqused_ptr != nullptr;
+  }
   if (!servable) {
     return composite::attention::cudnn_forward(
         query, key, value, attn_bias, cum_seq_q, cum_seq_k, max_q, max_k,
@@ -3780,18 +3956,32 @@ cudnn_attention_forward_cuda(
   SdpaFusedLaunch launch;
   launch.window_left = -1;
   launch.window_right = causal_right.value_or(-1);
-  if (packed) {
+  if (paged) {
+    launch.cu_seqlens_q = cum_seq_q->data_ptr<int32_t>();
+    launch.cu_seqlens_k = cum_seq_k->data_ptr<int32_t>();
+    launch.num_seqs = paged_seqs;
+    launch.max_seqlen_q = max_q;
+    launch.max_seqlen_k = max_k;
+    launch.seqused_k = seqused_ptr;
+    launch.block_table = block_table_ptr;
+    launch.block_table_batch_stride = block_table_stride;
+    launch.page_block_size = page_size;
+  } else if (packed) {
     launch.cu_seqlens_q = cum_seq_q->data_ptr<int32_t>();
     launch.cu_seqlens_k = cum_seq_k->data_ptr<int32_t>();
     launch.num_seqs = cum_seq_q->size(0) - 1;
     launch.max_seqlen_q = max_q;
     launch.max_seqlen_k = max_k;
+    launch.seqused_k = seqused_ptr;
+  } else {
+    launch.seqused_k = seqused_ptr;
   }
   Tensor lse;
   if (compute_logsumexp) launch.lse_out = &lse;
+  const bool grouped = paged ? (query.size(1) != key.size(2))
+                             : heads_are_grouped(query, key, packed);
   Tensor out = std::get<0>(sdpa_fused_forward_cuda(
-      query, key, value, launch, scale,
-      heads_are_grouped(query, key, packed)));
+      query, key, value, launch, scale, grouped));
   out = restore_output(out, packed, /*sequence_major=*/false, query.size(0),
                        query.size(1), value.size(-1));
   if (compute_logsumexp && !packed) lse = lse.unsqueeze(-1);

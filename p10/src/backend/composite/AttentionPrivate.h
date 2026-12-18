@@ -369,12 +369,16 @@ inline BlockGrads block_backward(const Tensor& grad_out, const Tensor& query,
 // each sequence is a block of its own.
 // ---------------------------------------------------------------------------
 
+inline std::vector<int64_t> read_int_vector(const Tensor& values) {
+  Tensor host = ops::to(values.contiguous().to(Device(DeviceType::CPU)), DType::Int64);
+  const int64_t* data = static_cast<const int64_t*>(host.data_ptr());
+  return std::vector<int64_t>(data, data + host.numel());
+}
+
 inline std::vector<int64_t> read_bounds(const Tensor& table) {
   TP_CHECK(table.dim() == 1, "a cumulative-length table must be 1-D, got ",
            shape_text(table));
-  Tensor host = ops::to(table.contiguous().to(Device(DeviceType::CPU)), DType::Int64);
-  const int64_t* data = static_cast<const int64_t*>(host.data_ptr());
-  return std::vector<int64_t>(data, data + host.numel());
+  return read_int_vector(table);
 }
 
 struct Bounds {
@@ -532,6 +536,132 @@ inline void add_rows(Tensor dst, int64_t dim, int64_t start, const Tensor& piece
   window.add_(piece);
 }
 
+// A paged key/value store: each logical chunk of a sequence names a page in
+// the pool through block_table, and seqused_k says how many of the logical
+// tokens are live.  A composite has no page-walking copy, so it reads the
+// table back and gathers the named pages into the packed contiguous layout the
+// block machinery already understands.  The fused schedules walk the table in
+// place when the page size matches their tile; every other page size lands
+// here and still answers the contract.
+struct PagedTables {
+  std::vector<int64_t> page;
+  int64_t max_pages = 0;
+  std::vector<int64_t> used;
+};
+
+inline PagedTables read_paged_tables(const Tensor& block_table,
+                                     const std::optional<Tensor>& seqused_k,
+                                     int64_t num_seqs, const char* contract) {
+  if (!seqused_k.has_value() || !seqused_k->defined()) {
+    TP_THROW(ValueError, contract, ": block_table requires seqused_k");
+  }
+  TP_CHECK(block_table.dim() == 2, contract,
+           ": block_table must be (sequences, pages), got ",
+           shape_text(block_table));
+  TP_CHECK(block_table.size(0) == num_seqs, contract,
+           ": block_table has ", block_table.size(0),
+           " rows but the packed batch has ", num_seqs, " sequences");
+  TP_CHECK(seqused_k->dim() == 1 && seqused_k->size(0) == num_seqs, contract,
+           ": seqused_k must be (sequences,), got ", shape_text(*seqused_k));
+  PagedTables tables;
+  tables.max_pages = block_table.size(1);
+  tables.page = read_int_vector(block_table);
+  tables.used = read_int_vector(*seqused_k);
+  return tables;
+}
+
+inline std::pair<Tensor, Tensor> gather_pages(
+    const Tensor& key, const Tensor& value, const PagedTables& tables,
+    int64_t page_size, const char* contract) {
+  const int64_t num_pages = key.size(0);
+  const int64_t heads = key.size(2);
+  const int64_t key_dim = key.size(3);
+  const int64_t value_dim = value.size(3);
+  const int64_t num_seqs = static_cast<int64_t>(tables.used.size());
+  int64_t total = 0;
+  for (int64_t seq = 0; seq < num_seqs; ++seq) {
+    const int64_t used = tables.used[seq];
+    if (used < 0) {
+      TP_THROW(ValueError, contract, ": seqused_k entries must be non-negative, got ",
+               used);
+    }
+    total += used;
+  }
+  Tensor gathered_k = Tensor::empty({total, heads, key_dim}, key.dtype(), key.device());
+  Tensor gathered_v = Tensor::empty({total, heads, value_dim}, value.dtype(), value.device());
+  int64_t row = 0;
+  for (int64_t seq = 0; seq < num_seqs; ++seq) {
+    const int64_t used = tables.used[seq];
+    if (used <= 0) continue;
+    const int64_t pages = (used + page_size - 1) / page_size;
+    if (pages > tables.max_pages) {
+      TP_THROW(ValueError, contract, ": sequence ", seq, " needs ", pages,
+               " pages but block_table has ", tables.max_pages);
+    }
+    Tensor ids_host = Tensor::empty({pages}, DType::Int64, Device(DeviceType::CPU));
+    int64_t* ids = static_cast<int64_t*>(ids_host.data_ptr());
+    for (int64_t page = 0; page < pages; ++page) {
+      const int64_t entry = tables.page[seq * tables.max_pages + page];
+      if (entry < 0 || entry >= num_pages) {
+        TP_THROW(IndexError, contract, ": block_table[", seq, ", ", page, "] = ",
+                 entry, " is outside the ", num_pages, "-page pool");
+      }
+      ids[page] = entry;
+    }
+    Tensor ids_dev = ids_host.to(key.device());
+    Tensor k_pages = ops::view(ops::index_select(key, 0, ids_dev),
+                               {pages * page_size, heads, key_dim});
+    Tensor v_pages = ops::view(ops::index_select(value, 0, ids_dev),
+                               {pages * page_size, heads, value_dim});
+    write_rows(gathered_k, 0, row,
+               ops::slice(k_pages, 0, 0, used, 1));
+    write_rows(gathered_v, 0, row,
+               ops::slice(v_pages, 0, 0, used, 1));
+    row += used;
+  }
+  return {gathered_k, gathered_v};
+}
+
+inline void check_paged_pool(const Tensor& query, const Tensor& key,
+                             const Tensor& value, const char* contract) {
+  if (query.dim() != 3) {
+    TP_THROW(ValueError, contract,
+             ": a paged call takes query as (total, heads, dim), got ",
+             query.dim(), " axes ", shape_text(query));
+  }
+  const std::pair<const char*, const Tensor*> named[] = {
+      {"key", &key}, {"value", &value}};
+  for (const auto& [name, tensor] : named) {
+    if (tensor->dim() != 4) {
+      TP_THROW(ValueError, contract, ": a paged call takes ", name,
+               " as (pages, page_size, heads, dim), got ", tensor->dim(),
+               " axes ", shape_text(*tensor));
+    }
+  }
+  TP_CHECK(key.size(0) == value.size(0) && key.size(1) == value.size(1) &&
+               key.size(2) == value.size(2),
+           contract, ": key and value pages must agree in page count, page size "
+           "and heads, got ", shape_text(key), " and ", shape_text(value));
+  TP_CHECK(key.size(1) > 0, contract, ": page size must be positive");
+  TP_CHECK(key.size(3) == query.size(-1), contract,
+           ": key head width ", key.size(3), " does not match query head width ",
+           query.size(-1));
+  check_heads(query.size(1), key.size(2));
+}
+
+inline Bounds paged_bounds(const Tensor& cum_seq_q,
+                           const std::optional<Tensor>& cum_seq_k,
+                           const PagedTables& tables) {
+  // The cumulative query table places the query rows; each sequence's keys are
+  // its own live pages starting at logical token zero, which seqused_k bounds.
+  Bounds bounds = read_tables(cum_seq_q, cum_seq_k);
+  bounds.k.assign(bounds.count() + 1, 0);
+  for (size_t seq = 0; seq < bounds.count(); ++seq) {
+    bounds.k[seq + 1] = bounds.k[seq] + tables.used[seq];
+  }
+  return bounds;
+}
+
 // A (tokens, heads, dim) packed layout, computed one sequence at a time.
 struct PackedResult {
   Tensor out;                 // (total_q, Hq, Dv)
@@ -651,17 +781,22 @@ inline FlashForward flash_forward(
   check_floating(query, "flash attention");
   check_dropout(dropout_p, "flash attention");
   check_softcap_dropout(softcap, dropout_p);
-  if (block_table.has_value()) {
-    TP_THROW(NotImplementedError,
-             "flash attention: block_table names a paged key/value store, "
-             "which only a kernel that walks the pages can read");
-  }
+  const bool paged = block_table.has_value() && block_table->defined();
   const bool packed = cum_seq_q.has_value();
-  if (packed != cum_seq_k.has_value()) {
+  if (!paged && packed != cum_seq_k.has_value()) {
     TP_THROW(ValueError,
              "cumulative query and key lengths must both be given or both be absent");
   }
-  check_layout(query, key, value, packed, /*heads_second=*/false);
+  if (paged) {
+    if (!packed) {
+      TP_THROW(NotImplementedError,
+               "flash attention: block_table requires packed inputs with "
+               "cumulative query lengths");
+    }
+    check_paged_pool(query, key, value, "flash attention");
+  } else {
+    check_layout(query, key, value, packed, /*heads_second=*/false);
+  }
   const double s = resolve_scale(scale, query.size(-1));
   BlockMaskRule rule;
   rule.window_left = window_size_left.value_or(-1);
@@ -695,9 +830,23 @@ inline FlashForward flash_forward(
     out = ops::transpose(r.out, 1, 2);
     lse = r.lse;
   } else {
-    const Bounds bounds = read_tables(*cum_seq_q, cum_seq_k);
+    Bounds bounds;
+    Tensor key_in = key;
+    Tensor value_in = value;
     std::optional<std::vector<int64_t>> used;
-    if (seqused_k.has_value()) used = host_lengths(*seqused_k);
+    if (paged) {
+      const int64_t num_seqs = cum_seq_q->size(0) - 1;
+      const PagedTables tables = read_paged_tables(
+          *block_table, seqused_k, num_seqs, "flash attention");
+      auto [gathered_k, gathered_v] = gather_pages(
+          key, value, tables, key.size(1), "flash attention");
+      key_in = std::move(gathered_k);
+      value_in = std::move(gathered_v);
+      bounds = paged_bounds(*cum_seq_q, cum_seq_k, tables);
+    } else {
+      bounds = read_tables(*cum_seq_q, cum_seq_k);
+      if (seqused_k.has_value()) used = host_lengths(*seqused_k);
+    }
     auto spec_for = [&](size_t seq, int64_t, int64_t) {
       BlockSpec spec;
       spec.rule = rule;
@@ -709,7 +858,7 @@ inline FlashForward flash_forward(
       }
       return spec;
     };
-    PackedResult r = packed_forward(query, key, value, bounds, spec_for, used, s,
+    PackedResult r = packed_forward(query, key_in, value_in, bounds, spec_for, used, s,
                                     dropout_p, generator);
     out = r.out;
     const int64_t heads = query.size(1);
@@ -1017,16 +1166,24 @@ inline CudnnForward cudnn_forward(
   NoGradScope no_grad;
   check_floating(query, "cuDNN attention");
   check_dropout(dropout_p, "cuDNN attention");
-  if (block_table.has_value()) {
-    TP_THROW(NotImplementedError,
-             "cuDNN attention: block_table names a paged key/value store, "
-             "which only a kernel that walks the pages can read");
-  }
+  const bool paged = block_table.has_value() && block_table->defined();
   const bool packed = cum_seq_q.has_value();
-  if (packed && !cum_seq_k.has_value()) {
-    TP_THROW(ValueError, "cuDNN varlen attention requires cum_seq_k");
+  if (paged) {
+    if (!packed) {
+      TP_THROW(NotImplementedError,
+               "cuDNN attention: block_table requires packed inputs with "
+               "cumulative query lengths");
+    }
+    if (!cum_seq_k.has_value()) {
+      TP_THROW(ValueError, "cuDNN varlen attention requires cum_seq_k");
+    }
+    check_paged_pool(query, key, value, "cuDNN attention");
+  } else {
+    if (packed && !cum_seq_k.has_value()) {
+      TP_THROW(ValueError, "cuDNN varlen attention requires cum_seq_k");
+    }
+    check_layout(query, key, value, packed, /*heads_second=*/true);
   }
-  check_layout(query, key, value, packed, /*heads_second=*/true);
   if (packed && attn_bias.has_value()) {
     TP_THROW(NotImplementedError,
              "cuDNN attention: a bias over packed sequences has no batch axis "
@@ -1053,15 +1210,29 @@ inline CudnnForward cudnn_forward(
     result_max_q = SymInt(query.size(2));
     result_max_k = SymInt(key.size(2));
   } else {
-    const Bounds bounds = read_tables(*cum_seq_q, cum_seq_k);
+    Bounds bounds;
+    Tensor key_in = key;
+    Tensor value_in = value;
     std::optional<std::vector<int64_t>> used;
-    if (seqused_k.has_value()) used = host_lengths(*seqused_k);
+    if (paged) {
+      const int64_t num_seqs = cum_seq_q->size(0) - 1;
+      const PagedTables tables = read_paged_tables(
+          *block_table, seqused_k, num_seqs, "cuDNN attention");
+      auto [gathered_k, gathered_v] = gather_pages(
+          key, value, tables, key.size(1), "cuDNN attention");
+      key_in = std::move(gathered_k);
+      value_in = std::move(gathered_v);
+      bounds = paged_bounds(*cum_seq_q, cum_seq_k, tables);
+    } else {
+      bounds = read_tables(*cum_seq_q, cum_seq_k);
+      if (seqused_k.has_value()) used = host_lengths(*seqused_k);
+    }
     auto spec_for = [&](size_t, int64_t, int64_t) {
       BlockSpec spec;
       spec.rule = rule;
       return spec;
     };
-    PackedResult r = packed_forward(query, key, value, bounds, spec_for, used, s,
+    PackedResult r = packed_forward(query, key_in, value_in, bounds, spec_for, used, s,
                                     dropout_p, generator);
     out = r.out;
     if (compute_log_sumexp) {
