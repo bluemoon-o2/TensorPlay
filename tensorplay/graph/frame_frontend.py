@@ -1005,6 +1005,8 @@ class _FrameRuntime:
         self.extra_nodes = [node_by_name[name] for name in ordered]
         self._finalized = True
         graph_module.meta["frontend"] = "frame"
+        if self.extra_count:
+            graph_module.meta["frame_extra_output_count"] = self.extra_count
         if self.actions:
             graph_module.meta["frame_action_count"] = len(self.actions)
         self.tracer = None

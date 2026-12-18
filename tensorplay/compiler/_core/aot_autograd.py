@@ -513,6 +513,7 @@ def _trace_joint(
     input_plan: Any = None,
     flat_primals: Sequence[Any] | None = None,
     static_prefix: int = 0,
+    extra_output_count: int = 0,
 ):
     """Trace forward + backward into one tagged joint graph.
 
@@ -572,7 +573,11 @@ def _trace_joint(
             # makes the backward's node the one that value stands for, and a
             # forward result read after that would name a backward node.
             fwd_values = [tracer.map_value(v) for v in flat_out]
-            diff_outputs = [o for o in flat_out if _is_tensor(o) and o.requires_grad]
+            user_count = len(flat_out) - max(0, int(extra_output_count))
+            diff_outputs = [
+                o for o in flat_out[:user_count]
+                if _is_tensor(o) and o.requires_grad
+            ]
             with _disable_current_modes():
                 tangents = [tensorplay.ones_like(o.detach()) for o in diff_outputs]
             anchor = next(
@@ -724,6 +729,33 @@ def _bind_backward_inputs(bw_module, input_kinds, input_keys, saved, grad_output
     return values
 
 
+def _frame_extra_output_count(module: Any) -> int:
+    """Trailing action outputs the frame frontend appended to a graph.
+
+    They carry values a captured Python side effect reads back, not results
+    of the program, so they must not receive autograd history or tangents.
+    """
+
+    meta = getattr(module, "meta", None) or {}
+    entries = int(meta.get("frame_extra_output_count", 0) or 0)
+    if entries <= 0:
+        return 0
+    graph = getattr(module, "graph", None)
+    output = getattr(graph, "output_node", None) if graph is not None else None
+    args = getattr(output, "args", None) if output is not None else None
+    if not args or len(args) != 1 or not isinstance(args[0], tuple):
+        return entries
+    values = args[0]
+    if len(values) <= entries:
+        return entries
+    flat: list[Any] = []
+    for value in values[-entries:]:
+        meta = getattr(value, "meta", None)
+        meta_value = meta.get("val") if isinstance(meta, dict) else None
+        flat.extend(flatten_output(meta_value if meta_value is not None else value)[0])
+    return len(flat)
+
+
 def aot_function(
     fn: Callable[..., Any],
     example_primals: Sequence[Any],
@@ -735,6 +767,7 @@ def aot_function(
     decompositions: Mapping[Any, Callable[..., Any]] | None = None,
     keep_inference_input_mutations: bool = False,
     dynamic_shapes: bool = False,
+    extra_output_count: int = 0,
 ) -> Callable[..., Any]:
     """Compile ``fn(*primals)`` (flat primals) with an AOT forward/backward."""
 
@@ -761,6 +794,7 @@ def aot_function(
             decompositions=decompositions,
             keep_inference_input_mutations=keep_inference_input_mutations,
             dynamic_shapes=dynamic_shapes,
+            extra_output_count=extra_output_count,
         )
 
         def run_flattened(*args: Any) -> Any:
@@ -908,6 +942,7 @@ def aot_function(
         input_plan=input_plan,
         flat_primals=flat_primals,
         static_prefix=flat_state_count,
+        extra_output_count=extra_output_count,
     )
     has_subclass = has_subclass_inputs or out_plan.has_wrapper
     static_autograd_metadata = joint.meta.get("static_autograd_metadata", False)
@@ -915,6 +950,9 @@ def aot_function(
         joint, _trace_inputs(trace_primals) + [t.clone() for t in tangents]
     )
     diff_out_mask = [_is_tensor(o) and o.requires_grad for o in flat_out]
+    if extra_output_count:
+        keep = max(0, len(diff_out_mask) - int(extra_output_count))
+        diff_out_mask[keep:] = [False] * (len(diff_out_mask) - keep)
     grad_mask = [_is_tensor(p) and p.requires_grad for p in trace_primals]
     # Which differentiable inputs the program reached.  One it never read has
     # no gradient, and the backward graph produces nothing for it: its results
@@ -1300,6 +1338,7 @@ def aot_module_simplified(
         decompositions=decompositions,
         keep_inference_input_mutations=keep_inference_input_mutations,
         dynamic_shapes=dynamic_shapes,
+        extra_output_count=_frame_extra_output_count(module),
     )
 
     class _AotForward:

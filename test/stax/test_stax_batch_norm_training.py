@@ -79,3 +79,37 @@ def test_training_batch_norm_counts_its_batches(device, momentum):
         for name in ("running_mean", "running_var"):
             err = (getattr(mine, name) - getattr(theirs, name)).abs().max().item()
             assert err <= 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_closure_outputs_survive_repeated_training_steps(device):
+    tp.manual_seed(0)
+    norm = nn.BatchNorm1d(4).to(device)
+    ref = copy.deepcopy(norm)
+
+    def fn(x):
+        y = norm(x)
+        return y, y * 2
+
+    def ref_fn(x):
+        y = ref(x)
+        return y, y * 2
+
+    compiled = tp.compile(fn, strict_native=True)
+    for _ in range(3):
+        x = tp.randn(8, 4, device=device, requires_grad=True)
+        x_ref = x.detach().clone().requires_grad_(True)
+        y, z = compiled(x)
+        y_ref, z_ref = ref_fn(x_ref)
+        assert tp.allclose(y, y_ref, atol=1e-5, rtol=1e-5)
+        assert tp.allclose(z, z_ref, atol=1e-5, rtol=1e-5)
+        (y.sum() + z.sum()).backward()
+        (y_ref.sum() + z_ref.sum()).backward()
+        assert tp.allclose(x.grad, x_ref.grad, atol=1e-4, rtol=1e-4)
+        # Parameters are also returned so runtime side effects can read them;
+        # they must stay leaves rather than gain this region's backward node.
+        assert norm.weight.grad_fn is None
+        assert norm.bias.grad_fn is None
+    assert norm.num_batches_tracked.item() == ref.num_batches_tracked.item() == 3
+    assert tp.allclose(norm.running_mean, ref.running_mean, atol=1e-5, rtol=1e-5)
+    assert tp.allclose(norm.running_var, ref.running_var, atol=1e-5, rtol=1e-5)
