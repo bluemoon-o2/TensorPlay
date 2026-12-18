@@ -68,6 +68,11 @@ def get_stream_name(stream_idx: int) -> str:
 
 @functools.lru_cache
 def _raw_stream_name_for_device(device_idx: int) -> str:
+    # An unindexed device arrives here as -1 (``tp.device("cuda")``).  The
+    # runtime reads the current device's stream for it, but "-1" cannot be
+    # part of a Python identifier, so it shares the plain current-device name.
+    if device_idx is None or device_idx < 0:
+        return "raw_stream"
     return f"raw_stream{device_idx}"
 
 

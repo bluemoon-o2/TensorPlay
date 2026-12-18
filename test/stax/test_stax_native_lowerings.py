@@ -328,6 +328,13 @@ def test_windows_named_by_indexing(device, call_outs):
     assert not [n for n in call_outs if "getitem" in n or "select" in n], dict(call_outs)
 
 
+def test_unindexed_device_stream_variable_is_a_valid_identifier():
+    from tensorplay.compiler.backends.stax.stream_utils import get_raw_stream_name
+
+    assert get_raw_stream_name(-1) == "raw_stream"
+    assert get_raw_stream_name(2) == "raw_stream2"
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_writes_by_a_position_list_reach_their_call(device):
     # A position list may name one place twice, so the write is run through
