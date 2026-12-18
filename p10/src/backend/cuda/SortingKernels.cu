@@ -1229,7 +1229,11 @@ Tensor sort_values_only_cuda(const Tensor& self, int64_t dim) {
 // msort is the ordered run along dim 0 without the permutation, so it takes
 // the values-only route: the radix passes then move half the bytes.  The
 // oversized path keeps the segmented sort that carries positions, which is
-// the only one able to address more than a 32-bit element count.
+// the only one able to address more than a 32-bit element count.  The
+// device-generic Composite msort kernel calls this entry: keeping msort out
+// of the backend dispatch table lets an operator trace differentiate it
+// through sort, and a tensor that needs no history still reaches the
+// values-only route.
 Tensor msort_cuda(const Tensor& self) {
     // A values-only radix pass has no permutation to hand to the sort
     // derivative, so a tensor that will be differentiated must take the
@@ -1653,7 +1657,6 @@ std::tuple<Tensor, Tensor, Tensor> unique_dim_consecutive_cuda(
 TENSORPLAY_LIBRARY_IMPL(CUDA, SortingKernels) {
     m.impl("sort", sort_cuda);
     m.impl("argsort", argsort_cuda);
-    m.impl("msort", msort_cuda);
     m.impl("unique", unique_cuda);
     m.impl("_unique", _unique_cuda);
     m.impl("_unique2", _unique2_cuda);

@@ -326,6 +326,24 @@ def test_quantile_differentiated_through_its_parts(device, op):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_msort_is_differentiated_through_sort(device):
+    # A values-only ordering has no derivative of its own: eager and compiled
+    # both route the gradient back through the sort permutation.
+    tp.manual_seed(0)
+    weight = tp.randn(4, 7, device=device)
+    fn = lambda a, w: (tp.msort(a) * w).sum()
+    compiled = tp.compile(fn, strict_native=True)
+    for _ in range(2):
+        x = tp.randn(4, 7, device=device).requires_grad_()
+        want = fn(x, weight)
+        (want_grad,) = tp.autograd.grad(want, [x])
+        got = compiled(x, weight)
+        _same(got, want, 1e-5)
+        (got_grad,) = tp.autograd.grad(got, [x])
+        _same(got_grad, want_grad, 1e-5)
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_detached_value_follows_its_input(device):
     # A value detached from one that requires grad is still computed from it:
     # a later call reads that call's input, not the trace's.
