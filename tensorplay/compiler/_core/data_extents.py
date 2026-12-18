@@ -106,8 +106,6 @@ _OTHER_DATA_DEPENDENT = frozenset(
         "unique_dim_consecutive",
         "bincount",
         "repeat_interleave",
-        "histc",
-        "nonzero_static",
     }
 )
 

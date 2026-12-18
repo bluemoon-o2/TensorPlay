@@ -468,6 +468,20 @@ def test_producer_lengths_are_rewritten_to_reads(fn, make):
         assert not isinstance(node.args[1][0], int) or node.args[1][0] == -1
 
 
+@pytest.mark.parametrize(
+    "fn,arg",
+    [
+        (lambda v: tp.nonzero_static(v > 0, size=4), tp.ones(6)),
+        (lambda v: tp.histc(v, bins=4), tp.randn(6)),
+    ],
+    ids=["nonzero_static", "histc"],
+)
+def test_static_extent_producers_are_not_data_decided(fn, arg):
+    gm = _traced(fn, arg)
+    assert recover_data_extents(gm) is False
+    assert "data_extents" not in gm.meta
+
+
 def test_ambiguous_literal_is_refused():
     # The selected count equals a fixed extent the program writes as a
     # literal; neither reading can be ruled out, so the pass refuses.
