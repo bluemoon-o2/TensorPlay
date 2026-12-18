@@ -94,9 +94,12 @@ std::tuple<Tensor, Tensor> sdpa_planes(const Tensor& query, Tensor key,
 }
 
 Tensor sdpa_kernel(const Tensor& query, const Tensor& key, const Tensor& value,
-                   const std::optional<Tensor>& attn_mask, double /*dropout_p*/,
+                   const std::optional<Tensor>& attn_mask, double dropout_p,
                    bool /*is_causal*/, std::optional<double> /*scale*/,
-                   bool enable_gqa) {
+                   bool enable_gqa, std::optional<double> softcap) {
+    if (softcap.has_value() && *softcap > 0.0 && dropout_p > 0.0) {
+        TP_THROW(RuntimeError, "Softcapping does not support dropout for now");
+    }
     const DType origin = query.dtype();
     if (origin != DType::Float32 && origin != DType::Float64 &&
         origin != DType::Float16 && origin != DType::BFloat16) {

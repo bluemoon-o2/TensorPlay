@@ -590,7 +590,16 @@ std::optional<Tensor> sdpa_prefill_shader(const Tensor& q_in,
 Tensor scaled_dot_product_attention_kernel(
     const Tensor& query, const Tensor& key, const Tensor& value,
     const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal,
-    std::optional<double> scale, bool enable_gqa) {
+    std::optional<double> scale, bool enable_gqa,
+    std::optional<double> softcap) {
+  if (softcap.has_value() && *softcap > 0.0) {
+    if (dropout_p > 0.0) {
+      TP_THROW(RuntimeError, "Softcapping does not support dropout for now");
+    }
+    TP_THROW(NotImplementedError,
+             "scaled_dot_product_attention: MPS backend does not support "
+             "softcap");
+  }
   if (!query.device().is_mps() || !key.device().is_mps() ||
       !value.device().is_mps()) {
     TP_THROW(RuntimeError,

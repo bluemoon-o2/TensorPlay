@@ -378,8 +378,10 @@ bool run_ixattn_backward(const Tensor& grad_out_in, const Tensor& query_in,
 Tensor sdpa_corex(const Tensor& query, const Tensor& key, const Tensor& value,
                   const std::optional<Tensor>& attn_mask, double dropout_p,
                   bool is_causal, std::optional<double> scale,
-                  bool enable_gqa) {
-  if (ixattn_sdpa_eligible(query, key, value, attn_mask, dropout_p, enable_gqa,
+                  bool enable_gqa, std::optional<double> softcap) {
+  composite::check_softcap_dropout(softcap, dropout_p);
+  if (!composite::softcap_active(softcap) &&
+      ixattn_sdpa_eligible(query, key, value, attn_mask, dropout_p, enable_gqa,
                            /*allow_dropout=*/true)) {
     Tensor out;
     if (run_ixattn_forward(query, key, value, /*bhsd=*/true, is_causal,
@@ -390,7 +392,7 @@ Tensor sdpa_corex(const Tensor& query, const Tensor& key, const Tensor& value,
   }
   return std::get<0>(composite::sdpa_math_composite(
       query, key, value, attn_mask, dropout_p, is_causal, std::nullopt, scale,
-      enable_gqa));
+      enable_gqa, softcap));
 }
 
 std::tuple<Tensor, Tensor> sdpa_corex_with_lse(
@@ -415,8 +417,10 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_corex_backward(
     const Tensor& grad_output, const Tensor& query, const Tensor& key,
     const Tensor& value, const std::optional<Tensor>& attn_mask,
     double dropout_p, bool is_causal, std::optional<double> scale,
-    bool enable_gqa) {
-  if (grad_output.defined() && grad_output.dtype() == query.dtype() &&
+    bool enable_gqa, std::optional<double> softcap) {
+  composite::check_softcap_dropout(softcap, dropout_p);
+  if (!composite::softcap_active(softcap) && grad_output.defined() &&
+      grad_output.dtype() == query.dtype() &&
       ixattn_sdpa_eligible(query, key, value, attn_mask, dropout_p, enable_gqa,
                            /*allow_dropout=*/false)) {
     Tensor out, lse, dq, dk, dv;
@@ -431,7 +435,7 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_corex_backward(
   }
   return composite::sdpa_math_backward_composite(
       grad_output, query, key, value, attn_mask, dropout_p, is_causal, scale,
-      enable_gqa);
+      enable_gqa, softcap);
 }
 
 std::tuple<Tensor, Tensor, Tensor> sdpa_corex_backward_with_lse(
@@ -465,14 +469,17 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_corex
     const std::optional<Tensor>& seqused_k,
     const std::optional<Tensor>& alibi_slopes,
     const std::optional<Tensor>& block_table,
-    std::optional<int64_t> num_splits) {
+    std::optional<int64_t> num_splits,
+    std::optional<double> softcap) {
+  composite::check_softcap_dropout(softcap, dropout_p);
   const bool packed = cum_seq_q.has_value();
   const int64_t left = window_size_left.value_or(-1);
   const int64_t right = is_causal ? 0 : window_size_right.value_or(-1);
   const bool plain_window = left < 0 && (right < 0 || right == 0);
   const bool causal = (right == 0);
 
-  if (!packed && !cum_seq_k.has_value() && !seqused_k.has_value() &&
+  if (!composite::softcap_active(softcap) &&
+      !packed && !cum_seq_k.has_value() && !seqused_k.has_value() &&
       !alibi_slopes.has_value() && !block_table.has_value() &&
       !return_debug_mask && plain_window && query.dim() == 4 &&
       key.dim() == 4 && value.dim() == 4 && dropout_p >= 0.0 &&
@@ -519,7 +526,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_corex
   return composite::attention::flash_forward(
       query, key, value, cum_seq_q, cum_seq_k, max_q, max_k, dropout_p,
       is_causal, return_debug_mask, scale, window_size_left, window_size_right,
-      seqused_k, alibi_slopes, block_table, num_splits);
+      seqused_k, alibi_slopes, block_table, num_splits, softcap);
 }
 
 std::tuple<Tensor, Tensor, Tensor> flash_attention_backward_corex(
@@ -530,13 +537,16 @@ std::tuple<Tensor, Tensor, Tensor> flash_attention_backward_corex(
     const Tensor& unused, std::optional<double> scale,
     std::optional<int64_t> window_size_left,
     std::optional<int64_t> window_size_right,
-    const std::optional<Tensor>& alibi_slopes) {
+    const std::optional<Tensor>& alibi_slopes,
+    std::optional<double> softcap) {
+  composite::check_softcap_dropout(softcap, dropout_p);
   const int64_t left = window_size_left.value_or(-1);
   const int64_t right = is_causal ? 0 : window_size_right.value_or(-1);
   const bool plain_window = left < 0 && (right < 0 || right == 0);
   const bool causal = (right == 0);
 
-  if (grad_out.defined() && !cum_seq_q.defined() && !cum_seq_k.defined() &&
+  if (!composite::softcap_active(softcap) && grad_out.defined() &&
+      !cum_seq_q.defined() && !cum_seq_k.defined() &&
       !alibi_slopes.has_value() && plain_window && query.dim() == 4 &&
       key.dim() == 4 && value.dim() == 4 && dropout_p >= 0.0 && dropout_p < 1.0) {
     const int64_t B = query.size(0);
@@ -582,7 +592,7 @@ std::tuple<Tensor, Tensor, Tensor> flash_attention_backward_corex(
   return composite::attention::flash_backward(
       grad_out, query, key, value, out, logsumexp, cum_seq_q, cum_seq_k, max_q,
       max_k, dropout_p, is_causal, rng_state, unused, scale, window_size_left,
-      window_size_right, alibi_slopes);
+      window_size_right, alibi_slopes, softcap);
 }
 
 }  // namespace

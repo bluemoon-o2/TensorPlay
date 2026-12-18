@@ -120,9 +120,11 @@ inline MathAdjoints sdpa_math_double_backward(
     const Tensor& grad_output, const Tensor& query, const Tensor& key,
     const Tensor& value, const std::optional<Tensor>& attn_mask, bool is_causal,
     std::optional<double> scale, bool enable_gqa, const Tensor& adj_query,
-    const Tensor& adj_key, const Tensor& adj_value) {
-    using ops::add, ops::matmul, ops::mul, ops::softmax, ops::sub,
-        ops::sum_to_size, ops::transpose, ops::where, ops::zeros_like;
+    const Tensor& adj_key, const Tensor& adj_value,
+    std::optional<double> softcap = std::nullopt) {
+    using ops::add, ops::matmul, ops::mul, ops::ones_like, ops::softmax,
+        ops::sub, ops::sum_to_size, ops::tanh, ops::transpose, ops::where,
+        ops::zeros_like;
     const DType origin = query.dtype();
     const bool half = origin == DType::Float16 || origin == DType::BFloat16;
     const DType compute = half ? DType::Float32 : origin;
@@ -151,6 +153,19 @@ inline MathAdjoints sdpa_math_double_backward(
                          ? *scale
                          : 1.0 / std::sqrt(static_cast<double>(query.size(-1)));
     Tensor scores = matmul(mul(q, Scalar(s)), transpose(k, -2, -1));
+    const bool has_softcap = softcap.has_value() && *softcap > 0.0;
+    Tensor cap_deriv;
+    Tensor cap_deriv_dz;
+    if (has_softcap) {
+        const double cap = *softcap;
+        Tensor t = tanh(mul(scores, Scalar(1.0 / cap)));
+        Tensor capped = mul(t, Scalar(cap));
+        cap_deriv = sub(ones_like(t), mul(t, t));
+        // d(1 - tanh^2(z/C))/dz = -2 * A * D / C^2 for A = C * tanh(z/C).
+        cap_deriv_dz = mul(mul(capped, cap_deriv),
+                           Scalar(-2.0 / (cap * cap)));
+        scores = capped;
+    }
     const bool masked = is_causal || (attn_mask.has_value() && attn_mask->defined());
     if (is_causal) {
         scores = add(scores, causal_additive_mask(scores.size(-2), scores.size(-1),
@@ -170,19 +185,31 @@ inline MathAdjoints sdpa_math_double_backward(
     Tensor score_adj = mul(add(matmul(ggq, transpose(k, -2, -1)),
                                matmul(q, transpose(ggk, -2, -1))),
                            Scalar(s));
-    Tensor share = sum(mul(score_adj, probs), {-1}, true);
-    Tensor d_probs_adj = mul(probs, sub(score_adj, share));
+    // b_adj is the score-space adjoint after the score cap's outer
+    // derivative; without a cap it is score_adj itself.
+    Tensor b_adj = has_softcap ? mul(score_adj, cap_deriv) : score_adj;
+    Tensor share = sum(mul(b_adj, probs), {-1}, true);
+    Tensor d_probs_adj = mul(probs, sub(b_adj, share));
     Tensor probs_adj = add(matmul(go, transpose(ggv, -2, -1)),
-                           sub(mul(score_adj, sub(d_probs, row_total)),
+                           sub(mul(b_adj, sub(d_probs, row_total)),
                                mul(share, d_probs)));
     Tensor scores_adj = softmax_backward_transposed(probs_adj, probs);
 
+    Tensor score_grad_z =
+        has_softcap ? mul(score_grad, cap_deriv) : score_grad;
+    Tensor z_adj = scores_adj;
+    if (has_softcap) {
+        // dL/dz = dL/dscores * dA/dz + <score_adj, dS * d(dA/dz)/dz>.
+        z_adj = add(mul(scores_adj, cap_deriv),
+                    mul(mul(score_adj, cap_deriv_dz), score_grad));
+    }
+
     MathAdjoints out;
     out.grad_output = add(matmul(probs, ggv), matmul(d_probs_adj, v));
-    out.grad_query = mul(add(matmul(score_grad, ggk), matmul(scores_adj, k)),
+    out.grad_query = mul(add(matmul(score_grad_z, ggk), matmul(z_adj, k)),
                          Scalar(s));
-    out.grad_key = mul(add(matmul(transpose(score_grad, -2, -1), ggq),
-                           matmul(transpose(scores_adj, -2, -1), q)),
+    out.grad_key = mul(add(matmul(transpose(score_grad_z, -2, -1), ggq),
+                           matmul(transpose(z_adj, -2, -1), q)),
                        Scalar(s));
     out.grad_value = matmul(transpose(d_probs_adj, -2, -1), go);
     if (g > 1) {
@@ -337,15 +364,18 @@ struct ScaledDotProductAttentionBackwardBackward : public Node {
     bool is_causal_;
     std::optional<double> scale_;
     bool enable_gqa_;
+    std::optional<double> softcap_;
 
     ScaledDotProductAttentionBackwardBackward(
         Tensor grad_output, Tensor query, Tensor key, Tensor value,
         std::optional<Tensor> attn_mask, double dropout_p, bool is_causal,
-        std::optional<double> scale, bool enable_gqa)
+        std::optional<double> scale, bool enable_gqa,
+        std::optional<double> softcap = std::nullopt)
         : grad_output_(std::move(grad_output)), query_(std::move(query)),
           key_(std::move(key)), value_(std::move(value)),
           attn_mask_(std::move(attn_mask)), dropout_p_(dropout_p),
-          is_causal_(is_causal), scale_(scale), enable_gqa_(enable_gqa) {}
+          is_causal_(is_causal), scale_(scale), enable_gqa_(enable_gqa),
+          softcap_(softcap) {}
 
     size_t num_inputs() const override { return 3; }
 
@@ -372,7 +402,7 @@ struct ScaledDotProductAttentionBackwardBackward : public Node {
         const sdpa_bwd_detail::MathAdjoints r =
             sdpa_bwd_detail::sdpa_math_double_backward(
                 go, q, k, v, attn_mask_, is_causal_, scale_, enable_gqa_,
-                adj_query, adj_key, adj_value);
+                adj_query, adj_key, adj_value, softcap_);
         if (should_compute_output(0)) grads[0] = r.grad_output;
         if (should_compute_output(1)) grads[1] = r.grad_query;
         if (should_compute_output(2)) grads[2] = r.grad_key;
@@ -406,13 +436,16 @@ struct ScaledDotProductFlashAttentionForCpuBackwardBackward : public Node {
     bool is_causal_;
     std::optional<Tensor> attn_mask_;
     std::optional<double> scale_;
+    std::optional<double> softcap_;
 
     ScaledDotProductFlashAttentionForCpuBackwardBackward(
         Tensor grad_out, Tensor query, Tensor key, Tensor value, double dropout_p,
-        bool is_causal, std::optional<Tensor> attn_mask, std::optional<double> scale)
+        bool is_causal, std::optional<Tensor> attn_mask, std::optional<double> scale,
+        std::optional<double> softcap = std::nullopt)
         : grad_out_(std::move(grad_out)), query_(std::move(query)),
           key_(std::move(key)), value_(std::move(value)), dropout_p_(dropout_p),
-          is_causal_(is_causal), attn_mask_(std::move(attn_mask)), scale_(scale) {}
+          is_causal_(is_causal), attn_mask_(std::move(attn_mask)), scale_(scale),
+          softcap_(softcap) {}
 
     size_t num_inputs() const override { return 3; }
 
@@ -439,7 +472,8 @@ struct ScaledDotProductFlashAttentionForCpuBackwardBackward : public Node {
         const sdpa_bwd_detail::MathAdjoints r =
             sdpa_bwd_detail::sdpa_math_double_backward(
                 go, q, k, v, attn_mask_, is_causal_, scale_,
-                /*enable_gqa=*/q.size(1) != k.size(1), adj_query, adj_key, adj_value);
+                /*enable_gqa=*/q.size(1) != k.size(1), adj_query, adj_key,
+                adj_value, softcap_);
         if (should_compute_output(0)) grads[0] = r.grad_output;
         if (should_compute_output(1)) grads[1] = r.grad_query;
         if (should_compute_output(2)) grads[2] = r.grad_key;

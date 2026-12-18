@@ -28,14 +28,7 @@
 #define FLASH_NAMESPACE tensorplay_native_flash
 #endif
 
-// No built-in attention entry currently carries a score cap.  Keep that
-// template family out of the binary while dropout and ALiBi remain runtime
-// choices of the forward launcher.
-#define FLASHATTENTION_DISABLE_SOFTCAP
-
 #include "flash/flash_fwd_launch_template.h"
-
-#undef FLASHATTENTION_DISABLE_SOFTCAP
 
 
 #undef FLASH_NAMESPACE

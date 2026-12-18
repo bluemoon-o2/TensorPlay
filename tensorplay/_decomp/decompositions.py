@@ -1990,7 +1990,7 @@ def _sdpa_gqa_key_value(query, key, value, enable_gqa):
 
 
 def _sdpa_math_attention(query, key, value, attn_mask, dropout_p, is_causal,
-                         scale, enable_gqa):
+                         scale, enable_gqa, softcap=None):
     """Attention written out of the operations it is made of.
 
     The scale folds into the query before the scores are taken rather than
@@ -1999,10 +1999,14 @@ def _sdpa_math_attention(query, key, value, attn_mask, dropout_p, is_causal,
     floating one offsets; and the causal mask is the upper triangle of the
     score matrix set to nothing.
     """
+    if softcap is not None and softcap > 0.0 and dropout_p:
+        raise RuntimeError("Softcapping does not support dropout for now")
     key, value = _sdpa_gqa_key_value(query, key, value, enable_gqa)
     if scale is None:
         scale = 1.0 / (query.shape[-1] ** 0.5)
     scores = tp.matmul(query * scale, key.transpose(-2, -1))
+    if softcap is not None and softcap > 0.0:
+        scores = softcap * tp.tanh(scores / softcap)
     if is_causal:
         t_q, t_k = scores.shape[-2], scores.shape[-1]
         keep = tp.ones([t_q, t_k], dtype=tp.bool, device=scores.device).tril(
@@ -2060,16 +2064,19 @@ def _can_use_cpu_flash(query, key, value, attn_mask, dropout_p, is_causal,
 
 @register_decomposition(ops.scaled_dot_product_attention.default)
 def scaled_dot_product_attention(query, key, value, attn_mask=None, dropout_p=0.0,
-                                 is_causal=False, *, scale=None, enable_gqa=False):
+                                 is_causal=False, *, scale=None, enable_gqa=False,
+                                 softcap=None):
+    if softcap is not None and softcap > 0.0 and dropout_p:
+        raise RuntimeError("Softcapping does not support dropout for now")
     if _can_use_cpu_flash(query, key, value, attn_mask, dropout_p, is_causal,
                           enable_gqa):
         output, _ = ops._scaled_dot_product_flash_attention_for_cpu.default(
             query, key, value, dropout_p, is_causal, attn_mask=attn_mask,
-            scale=scale,
+            scale=scale, softcap=softcap,
         )
         return output
     return _sdpa_math_attention(query, key, value, attn_mask, dropout_p,
-                                is_causal, scale, enable_gqa)
+                                is_causal, scale, enable_gqa, softcap)
 
 
 # ---------------------------------------------------------------------------
@@ -7135,7 +7142,9 @@ def grid_sampler_2d(a, grid, interpolation_mode, padding_mode, align_corners):
 @register_decomposition(ops._scaled_dot_product_flash_attention_for_cpu.default)
 def scaled_dot_product_flash_attention_for_cpu(query, key, value, dropout_p=0.0,
                                                is_causal=False, *, attn_mask=None,
-                                               scale=None):
+                                               scale=None, softcap=None):
+    if softcap is not None and softcap > 0.0 and dropout_p:
+        raise RuntimeError("Softcapping does not support dropout for now")
     if not query.is_floating_point():
         raise RuntimeError(
             f"query must be FP32, FP64, BF16, FP16 but got {query.dtype}"
@@ -7152,12 +7161,14 @@ def scaled_dot_product_flash_attention_for_cpu(query, key, value, dropout_p=0.0,
     output, _ = ops._scaled_dot_product_attention_math.default(
         query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
         is_causal=is_causal, dropout_mask=None, scale=scale,
-        enable_gqa=int(query.shape[1]) != int(key.shape[1]),
+        enable_gqa=int(query.shape[1]) != int(key.shape[1]), softcap=softcap,
     )
     # The eager kernel hands back the log-sum-exp over the keys; rebuild it
     # from the same masked scores the math walk attends with.
     scale_factor = scale if scale is not None else 1.0 / math.sqrt(int(query.shape[3]))
     scores = ops.matmul.default(query, ops.transpose.default(key, -1, -2)) * scale_factor
+    if softcap is not None and softcap > 0.0:
+        scores = softcap * tp.tanh(scores / softcap)
     if attn_mask is not None:
         if attn_mask.dtype == tp.bool:
             raise RuntimeError(

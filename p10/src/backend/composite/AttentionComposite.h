@@ -104,6 +104,32 @@ inline double math_scale_factor(const std::optional<double>& scale,
              : 1.0 / std::sqrt(static_cast<double>(head_dim));
 }
 
+// A positive score cap is enabled; absent, zero and negative values mean the
+// scores are used as they are, matching the reference flash API.
+inline bool softcap_active(const std::optional<double>& softcap) {
+  return softcap.has_value() && *softcap > 0.0;
+}
+
+inline void check_softcap_dropout(const std::optional<double>& softcap,
+                                  double dropout_p) {
+  if (softcap_active(softcap) && dropout_p > 0.0) {
+    TP_THROW(RuntimeError, "Softcapping does not support dropout for now");
+  }
+}
+
+// Apply the score cap to scaled pre-mask logits: C * tanh(scores / C).  The
+// second result is the derivative factor 1 - tanh^2, empty when no cap runs.
+inline std::pair<Tensor, Tensor> apply_softcap(
+    const Tensor& scores, const std::optional<double>& softcap) {
+  if (!softcap_active(softcap)) return {scores, Tensor()};
+  using ops::mul, ops::tanh;
+  const double cap = *softcap;
+  Tensor t = tanh(mul(scores, Scalar(1.0 / cap)));
+  Tensor capped = mul(t, Scalar(cap));
+  Tensor deriv = ops::sub(ops::ones_like(t), mul(t, t));
+  return {capped, deriv};
+}
+
 // Expand key/value head counts for group-query attention:
 // (..., Hkv, S, D) -> (..., Hq, S, D) with each kv head serving a contiguous
 // block of query heads.
@@ -157,9 +183,10 @@ inline std::tuple<Tensor, Tensor> sdpa_math_composite(
     const Tensor& query, const Tensor& key, const Tensor& value,
     const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal,
     const std::optional<Tensor>& dropout_mask, std::optional<double> scale,
-    bool enable_gqa) {
+    bool enable_gqa, std::optional<double> softcap = std::nullopt) {
   using ops::to, ops::matmul, ops::mul, ops::transpose, ops::add, ops::softmax,
       ops::where, ops::native_dropout;
+  check_softcap_dropout(softcap, dropout_p);
   const DType origin_dtype = query.dtype();
   if (origin_dtype != DType::Float32 && origin_dtype != DType::Float64 &&
       origin_dtype != DType::Float16 && origin_dtype != DType::BFloat16) {
@@ -196,6 +223,9 @@ inline std::tuple<Tensor, Tensor> sdpa_math_composite(
   const double sqrt_s = std::sqrt(std::abs(s));
   Tensor q_scaled = mul(q, Scalar(s < 0 ? -sqrt_s : sqrt_s));
   Tensor scores = matmul(q_scaled, mul(transpose(k, -2, -1), Scalar(sqrt_s)));
+  if (softcap_active(softcap)) {
+    scores = apply_softcap(scores, softcap).first;
+  }
 
   const bool masked = is_causal || attn_mask.has_value();
   if (is_causal) {
@@ -250,10 +280,11 @@ inline std::tuple<Tensor, Tensor> sdpa_math_composite_with_lse(
     const Tensor& query, const Tensor& key, const Tensor& value,
     const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal,
     const std::optional<Tensor>& dropout_mask, std::optional<double> scale,
-    bool enable_gqa) {
+    bool enable_gqa, std::optional<double> softcap = std::nullopt) {
   using ops::add, ops::amax, ops::div, ops::eq, ops::exp, ops::full, ops::log,
       ops::matmul, ops::mul, ops::ones_like, ops::sub, ops::sum, ops::to,
       ops::transpose, ops::where, ops::zeros_like;
+  check_softcap_dropout(softcap, dropout_p);
   const DType origin_dtype = query.dtype();
   if (origin_dtype != DType::Float32 && origin_dtype != DType::Float64 &&
       origin_dtype != DType::Float16 && origin_dtype != DType::BFloat16) {
@@ -271,6 +302,9 @@ inline std::tuple<Tensor, Tensor> sdpa_math_composite_with_lse(
   const double s = math_scale_factor(scale, head_dim);
   const double sqrt_s = std::sqrt(std::abs(s));
   Tensor scores = matmul(mul(q, Scalar(sqrt_s)), mul(transpose(k, -2, -1), Scalar(sqrt_s)));
+  if (softcap_active(softcap)) {
+    scores = apply_softcap(scores, softcap).first;
+  }
   if (is_causal) {
     scores = add(scores, causal_additive_mask(q.size(-2), k.size(-2), q.dtype(), q.device()));
   }
@@ -470,7 +504,9 @@ enum class FusedSdpaSchedule { kNone, kSquare, kTiled, kWideTiled, kCrossGemm };
 inline FusedSdpaSchedule fused_sdpa_schedule(
     const Tensor& query, const Tensor& key, const Tensor& value,
     const std::optional<Tensor>& attn_mask, double dropout_p,
-    std::optional<double> scale, bool enable_gqa, bool is_causal) {
+    std::optional<double> scale, bool enable_gqa, bool is_causal,
+    std::optional<double> softcap = std::nullopt) {
+  check_softcap_dropout(softcap, dropout_p);
   if (attn_mask.has_value() || dropout_p != 0.0) return FusedSdpaSchedule::kNone;
   // A causal call whose query and context differ in length is not declined.
   // The fused schedule states its diagonal as a field and this path sets it to
@@ -545,9 +581,10 @@ inline int64_t fused_sdp_choice_common(const Tensor& query, const Tensor& key,
                                        const std::optional<Tensor>& attn_mask,
                                        double dropout_p, bool is_causal,
                                        std::optional<double> scale,
-                                       bool enable_gqa) {
+                                       bool enable_gqa,
+                                       std::optional<double> softcap = std::nullopt) {
   if (fused_sdpa_schedule(query, key, value, attn_mask, dropout_p, scale,
-                          enable_gqa, is_causal) != FusedSdpaSchedule::kNone) {
+                          enable_gqa, is_causal, softcap) != FusedSdpaSchedule::kNone) {
     return 1;  // FLASH_ATTENTION
   }
   const DType dt = query.dtype();
@@ -615,9 +652,10 @@ inline std::tuple<Tensor, Tensor, Tensor> sdpa_math_backward_composite(
     const Tensor& grad_output, const Tensor& query, const Tensor& key,
     const Tensor& value, const std::optional<Tensor>& attn_mask,
     double dropout_p, bool is_causal, const std::optional<double>& scale,
-    bool enable_gqa) {
+    bool enable_gqa, std::optional<double> softcap = std::nullopt) {
   using ops::matmul, ops::mul, ops::transpose, ops::sum, ops::where, ops::to,
       ops::add, ops::reshape, ops::sub;
+  check_softcap_dropout(softcap, dropout_p);
 
   // The key and value are given as many heads as the query has, by the same
   // expansion the forward does, so that both directions agree on which head
@@ -635,6 +673,12 @@ inline std::tuple<Tensor, Tensor, Tensor> sdpa_math_backward_composite(
   Tensor go = grad_output.to(compute);
 
   Tensor scores = matmul(mul(q, Scalar(s)), transpose(kk, -2, -1));
+  Tensor softcap_deriv;
+  if (softcap_active(softcap)) {
+    auto capped = apply_softcap(scores, softcap);
+    scores = std::move(capped.first);
+    softcap_deriv = std::move(capped.second);
+  }
   if (is_causal) {
     // The same top-left alignment the forward masks with: query row t sees
     // keys <= t, whatever the two lengths are.  A gradient has to be
@@ -656,6 +700,7 @@ inline std::tuple<Tensor, Tensor, Tensor> sdpa_math_backward_composite(
   Tensor d_value = matmul(transpose(probs, -2, -1), go);
   Tensor d_scores = mul(probs, sub(d_probs,
                                    sum(mul(d_probs, probs), {-1}, /*keepdim=*/true)));
+  if (softcap_deriv.defined()) d_scores = mul(d_scores, softcap_deriv);
   Tensor d_query = mul(matmul(d_scores, kk), Scalar(s));
   Tensor d_key = matmul(transpose(d_scores, -2, -1), mul(q, Scalar(s)));
 

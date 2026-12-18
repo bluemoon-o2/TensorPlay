@@ -558,7 +558,7 @@ _EXTERN_KERNEL_ARITY_SHIMS: dict[
         3: (
             "tp_cpu_sdpa",
             "tensorplay::Tensor::scaled_dot_product_attention("
-            "t0, t1, t2, std::nullopt, {s1}, {s2}, {s3}, {s4})",
+            "t0, t1, t2, std::nullopt, {s1}, {s2}, {s3}, {s4}, {s5})",
             (
                 (None, "tensor"),
                 (None, "tensor"),
@@ -570,12 +570,13 @@ _EXTERN_KERNEL_ARITY_SHIMS: dict[
                 ("is_causal", "flag"),
                 ("scale", "optional_real"),
                 ("enable_gqa", "flag"),
+                ("softcap", "optional_real"),
             ),
         ),
         4: (
             "tp_cpu_sdpa_mask",
             "tensorplay::Tensor::scaled_dot_product_attention("
-            "t0, t1, t2, t3, {s0}, {s1}, {s2}, {s3})",
+            "t0, t1, t2, t3, {s0}, {s1}, {s2}, {s3}, {s4})",
             (
                 (None, "tensor"),
                 (None, "tensor"),
@@ -585,6 +586,7 @@ _EXTERN_KERNEL_ARITY_SHIMS: dict[
                 ("is_causal", "flag"),
                 ("scale", "optional_real"),
                 ("enable_gqa", "flag"),
+                ("softcap", "optional_real"),
             ),
         ),
     },

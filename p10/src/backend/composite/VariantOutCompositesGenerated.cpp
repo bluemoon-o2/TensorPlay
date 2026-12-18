@@ -2987,8 +2987,8 @@ std::tuple<Tensor, Tensor> out_wrap__native_multi_head_attention_out(const Tenso
     return {out0, out1};
 }
 
-Tensor& out_wrap_scaled_dot_product_attention_out(const Tensor& query, const Tensor& key, const Tensor& value, const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal, std::optional<double> scale, bool enable_gqa, Tensor& out) {
-    write_out(out, ops::scaled_dot_product_attention(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa));
+Tensor& out_wrap_scaled_dot_product_attention_out(const Tensor& query, const Tensor& key, const Tensor& value, const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal, std::optional<double> scale, bool enable_gqa, std::optional<double> softcap, Tensor& out) {
+    write_out(out, ops::scaled_dot_product_attention(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, softcap));
     return out;
 }
 

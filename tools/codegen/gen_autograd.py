@@ -725,11 +725,11 @@ MANUAL_DERIVATIVES: dict[str, dict] = {
     # primitives.
     "_scaled_dot_product_flash_attention_for_cpu_backward": {
         "saved": ["grad_out", "query", "key", "value", "dropout_p", "is_causal",
-                  "attn_mask", "scale"],
+                  "attn_mask", "scale", "softcap"],
         "node": "ScaledDotProductFlashAttentionForCpuBackwardBackward"},
     "scaled_dot_product_attention_backward": {
         "saved": ["grad_output", "query", "key", "value", "attn_mask",
-                  "dropout_p", "is_causal", "scale", "enable_gqa"],
+                  "dropout_p", "is_causal", "scale", "enable_gqa", "softcap"],
         "node": "ScaledDotProductAttentionBackwardBackward"},
     "_scaled_dot_product_attention_backward_with_lse": {
         "saved": ["grad_output", "query", "key", "value", "output", "logsumexp",

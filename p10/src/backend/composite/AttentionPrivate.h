@@ -270,7 +270,9 @@ struct BlockResult {
 inline BlockResult block_forward(const Tensor& query, const Tensor& key,
                                  const Tensor& value,
                                  const std::optional<Tensor>& mask, double scale,
-                                 const std::optional<Tensor>& dropped, double p) {
+                                 const std::optional<Tensor>& dropped, double p,
+                                 std::optional<double> softcap = std::nullopt) {
+  check_softcap_dropout(softcap, p);
   const DType origin = query.dtype();
   const DType working = working_dtype(origin);
   check_heads(query.size(1), key.size(1));
@@ -278,6 +280,7 @@ inline BlockResult block_forward(const Tensor& query, const Tensor& key,
   Tensor k = expand_heads(ops::to(key, working), q.size(1));
   Tensor v = expand_heads(ops::to(value, working), q.size(1));
   Tensor scores = ops::matmul(ops::mul(q, Scalar(scale)), ops::transpose(k, -2, -1));
+  if (softcap_active(softcap)) scores = apply_softcap(scores, softcap).first;
   if (mask.has_value()) scores = ops::add(scores, ops::to(*mask, working));
   // A row whose largest score is minus infinity has nothing to exponentiate
   // against; its reference point is zero and its entries still exponentiate
@@ -317,7 +320,9 @@ inline BlockGrads block_backward(const Tensor& grad_out, const Tensor& query,
                                  const Tensor& out, const Tensor& lse,
                                  const std::optional<Tensor>& mask, double scale,
                                  const std::optional<Tensor>& dropped, double p,
-                                 bool want_scores) {
+                                 bool want_scores,
+                                 std::optional<double> softcap = std::nullopt) {
+  check_softcap_dropout(softcap, p);
   const DType working = working_dtype(query.dtype());
   const int64_t heads_q = query.size(1);
   const int64_t heads_k = key.size(1);
@@ -328,6 +333,12 @@ inline BlockGrads block_backward(const Tensor& grad_out, const Tensor& query,
   Tensor go = ops::to(grad_out, working);
   Tensor o = ops::to(out, working);
   Tensor scores = ops::matmul(ops::mul(q, Scalar(scale)), ops::transpose(k, -2, -1));
+  Tensor softcap_deriv;
+  if (softcap_active(softcap)) {
+    auto capped = apply_softcap(scores, softcap);
+    scores = std::move(capped.first);
+    softcap_deriv = std::move(capped.second);
+  }
   if (mask.has_value()) scores = ops::add(scores, ops::to(*mask, working));
   Tensor probs = ops::exp(ops::sub(scores, ops::unsqueeze(ops::to(lse, working), -1)));
   const double keep_scale = p > 0.0 ? 1.0 / (1.0 - p) : 1.0;
@@ -340,15 +351,16 @@ inline BlockGrads block_backward(const Tensor& grad_out, const Tensor& query,
   Tensor grad_probs = drop(ops::matmul(go, ops::transpose(v, -2, -1)));
   // The row sums of probs * grad_probs are the row sums of grad_out * out.
   Tensor delta = ops::sum(ops::mul(go, o), {-1}, true);
+  BlockGrads grads;
   Tensor grad_scores = ops::mul(probs, ops::sub(grad_probs, delta));
+  if (want_scores) grads.scores = grad_scores;
+  if (softcap_deriv.defined()) grad_scores = ops::mul(grad_scores, softcap_deriv);
   Tensor grad_q = ops::mul(ops::matmul(grad_scores, k), Scalar(scale));
   Tensor grad_k = ops::mul(
       ops::matmul(ops::transpose(grad_scores, -2, -1), q), Scalar(scale));
-  BlockGrads grads;
   grads.query = ops::to(grad_q, query.dtype());
   grads.key = ops::to(fold_heads(grad_k, heads_k), key.dtype());
   grads.value = ops::to(fold_heads(grad_v, heads_k), value.dtype());
-  if (want_scores) grads.scores = grad_scores;
   return grads;
 }
 
@@ -432,6 +444,7 @@ struct BlockSpec {
   std::optional<Tensor> key_lengths;  // (B,) prefix of keys each entry reads
   std::optional<Tensor> bias;         // broadcasts against (B, Hq, Lq, Lk)
   std::optional<Tensor> alibi;        // (Hq,) or (B, Hq)
+  std::optional<double> softcap;      // positive score cap, absent otherwise
 };
 
 inline std::optional<Tensor> block_mask(const BlockSpec& spec, int64_t batch,
@@ -471,7 +484,7 @@ inline BlockResult run_block(const Tensor& q, const Tensor& k, const Tensor& v,
                                           working_dtype(q.dtype()), q.device());
   std::optional<Tensor> dropped;
   if (p > 0.0) dropped = dropped_positions(*generator, {batch, heads, lq, lk}, p, q.device());
-  return block_forward(q, k, v, mask, scale, dropped, p);
+  return block_forward(q, k, v, mask, scale, dropped, p, spec.softcap);
 }
 
 inline BlockGrads run_block_backward(const Tensor& go, const Tensor& q,
@@ -491,7 +504,8 @@ inline BlockGrads run_block_backward(const Tensor& go, const Tensor& q,
                                           working_dtype(q.dtype()), q.device());
   std::optional<Tensor> dropped;
   if (p > 0.0) dropped = dropped_positions(*generator, {batch, heads, lq, lk}, p, q.device());
-  return block_backward(go, q, k, v, out, lse, mask, scale, dropped, p, want_scores);
+  return block_backward(go, q, k, v, out, lse, mask, scale, dropped, p, want_scores,
+                        spec.softcap);
 }
 
 inline std::optional<Generator> generator_for(double p, uint64_t seed) {
@@ -630,11 +644,13 @@ inline FlashForward flash_forward(
     bool return_debug_mask, std::optional<double> scale,
     std::optional<int64_t> window_size_left, std::optional<int64_t> window_size_right,
     const std::optional<Tensor>& seqused_k, const std::optional<Tensor>& alibi_slopes,
-    const std::optional<Tensor>& block_table, std::optional<int64_t> num_splits) {
+    const std::optional<Tensor>& block_table, std::optional<int64_t> num_splits,
+    std::optional<double> softcap = std::nullopt) {
   (void)max_q, (void)max_k, (void)return_debug_mask, (void)num_splits;
   NoGradScope no_grad;
   check_floating(query, "flash attention");
   check_dropout(dropout_p, "flash attention");
+  check_softcap_dropout(softcap, dropout_p);
   if (block_table.has_value()) {
     TP_THROW(NotImplementedError,
              "flash attention: block_table names a paged key/value store, "
@@ -662,7 +678,7 @@ inline FlashForward flash_forward(
         ::tensorplay::detail::redispatch__scaled_dot_product_flash_attention_for_cpu_function(
             ops::transpose(query, 1, 2), ops::transpose(key, 1, 2),
             ops::transpose(value, 1, 2), 0.0, rule.window_right == 0,
-            std::nullopt, s);
+            std::nullopt, s, softcap);
     out = ops::transpose(heads_out, 1, 2);
     lse = heads_lse;
   } else if (!packed) {
@@ -670,6 +686,7 @@ inline FlashForward flash_forward(
     check_heads(heads, key.size(2));
     BlockSpec spec;
     spec.rule = rule;
+    spec.softcap = softcap;
     if (seqused_k.has_value()) spec.key_lengths = *seqused_k;
     if (alibi_slopes.has_value()) spec.alibi = *alibi_slopes;
     BlockResult r = run_block(ops::transpose(query, 1, 2), ops::transpose(key, 1, 2),
@@ -684,6 +701,7 @@ inline FlashForward flash_forward(
     auto spec_for = [&](size_t seq, int64_t, int64_t) {
       BlockSpec spec;
       spec.rule = rule;
+      spec.softcap = softcap;
       if (alibi_slopes.has_value()) {
         spec.alibi = alibi_slopes->dim() == 2
                          ? ops::select(*alibi_slopes, 0, static_cast<int64_t>(seq))
@@ -712,7 +730,8 @@ inline Tensor flash_forward_into(
     bool return_debug_mask, std::optional<double> scale,
     std::optional<int64_t> window_size_left, std::optional<int64_t> window_size_right,
     const std::optional<Tensor>& seqused_k, const std::optional<Tensor>& alibi_slopes,
-    const std::optional<Tensor>& block_table, std::optional<int64_t> num_splits) {
+    const std::optional<Tensor>& block_table, std::optional<int64_t> num_splits,
+    std::optional<double> softcap = std::nullopt) {
   if (dropout_p != 0.0) {
     TP_THROW(ValueError,
              "_flash_attention_forward_no_dropout_inplace: dropout_p must be 0, got ",
@@ -721,7 +740,7 @@ inline Tensor flash_forward_into(
   auto result = ::tensorplay::detail::redispatch__flash_attention_forward_function(
       query, key, value, cum_seq_q, cum_seq_k, max_q, max_k, 0.0, is_causal,
       return_debug_mask, scale, window_size_left, window_size_right, seqused_k,
-      alibi_slopes, block_table, num_splits);
+      alibi_slopes, block_table, num_splits, softcap);
   NoGradScope no_grad;
   out.copy_(std::get<0>(result));
   return std::get<1>(result);
@@ -734,17 +753,20 @@ inline std::tuple<Tensor, Tensor, Tensor> flash_backward(
     int64_t max_k, double dropout_p, bool is_causal, const Tensor& rng_state,
     const Tensor& unused, std::optional<double> scale,
     std::optional<int64_t> window_size_left, std::optional<int64_t> window_size_right,
-    const std::optional<Tensor>& alibi_slopes) {
+    const std::optional<Tensor>& alibi_slopes,
+    std::optional<double> softcap = std::nullopt) {
   (void)max_q, (void)max_k, (void)unused;
   if (!grad_out.defined()) return {Tensor(), Tensor(), Tensor()};
   NoGradScope no_grad;
   check_dropout(dropout_p, "flash attention backward");
+  check_softcap_dropout(softcap, dropout_p);
   const bool packed = cum_seq_q.defined();
   check_layout(query, key, value, packed, /*heads_second=*/false);
   const double s = resolve_scale(scale, query.size(-1));
   BlockSpec spec;
   spec.rule.window_left = window_size_left.value_or(-1);
   spec.rule.window_right = is_causal ? 0 : window_size_right.value_or(-1);
+  spec.softcap = softcap;
   if (alibi_slopes.has_value()) spec.alibi = *alibi_slopes;
   std::optional<Generator> generator =
       generator_for(dropout_p, dropout_p > 0.0 ? read_seed(rng_state) : 0);
@@ -757,7 +779,7 @@ inline std::tuple<Tensor, Tensor, Tensor> flash_backward(
             ops::transpose(grad_out, 1, 2), ops::transpose(query, 1, 2),
             ops::transpose(key, 1, 2), ops::transpose(value, 1, 2),
             ops::transpose(out, 1, 2), logsumexp, 0.0,
-            spec.rule.window_right == 0, std::nullopt, s);
+            spec.rule.window_right == 0, std::nullopt, s, softcap);
     return {ops::transpose(grad_q, 1, 2), ops::transpose(grad_k, 1, 2),
             ops::transpose(grad_v, 1, 2)};
   }
@@ -1106,7 +1128,8 @@ using SdpaFlash = std::tuple<Tensor, Tensor, Tensor, Tensor, SymInt, SymInt,
 
 inline SdpaFlash sdpa_flash(const Tensor& query, const Tensor& key,
                             const Tensor& value, double dropout_p, bool is_causal,
-                            bool return_debug_mask, std::optional<double> scale) {
+                            bool return_debug_mask, std::optional<double> scale,
+                            std::optional<double> softcap = std::nullopt) {
   NoGradScope no_grad;
   check_layout(query, key, value, false, /*heads_second=*/true);
   const int64_t max_q = query.size(2), max_k = key.size(2);
@@ -1117,7 +1140,8 @@ inline SdpaFlash sdpa_flash(const Tensor& query, const Tensor& key,
           ops::transpose(query, 1, 2), ops::transpose(key, 1, 2),
           ops::transpose(value, 1, 2), std::nullopt, std::nullopt, max_q, max_k,
           dropout_p, is_causal, return_debug_mask, scale, std::nullopt,
-          std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+          std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+          softcap);
   return {ops::transpose(out, 1, 2), lse, Tensor(), Tensor(), SymInt(max_q),
           SymInt(max_k), rng_state, unused, debug};
 }
@@ -1127,7 +1151,8 @@ inline std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward(
     const Tensor& value, const Tensor& out, const Tensor& logsumexp,
     const Tensor& cum_seq_q, const Tensor& cum_seq_k, int64_t max_q, int64_t max_k,
     double dropout_p, bool is_causal, const Tensor& philox_seed,
-    const Tensor& philox_offset, std::optional<double> scale) {
+    const Tensor& philox_offset, std::optional<double> scale,
+    std::optional<double> softcap = std::nullopt) {
   if (!grad_out.defined()) return {Tensor(), Tensor(), Tensor()};
   NoGradScope no_grad;
   auto [grad_q, grad_k, grad_v] =
@@ -1136,7 +1161,7 @@ inline std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward(
           ops::transpose(key, 1, 2), ops::transpose(value, 1, 2),
           ops::transpose(out, 1, 2), logsumexp, cum_seq_q, cum_seq_k, max_q,
           max_k, dropout_p, is_causal, philox_seed, philox_offset, scale,
-          std::nullopt, std::nullopt, std::nullopt);
+          std::nullopt, std::nullopt, std::nullopt, softcap);
   return {ops::transpose(grad_q, 1, 2), ops::transpose(grad_k, 1, 2),
           ops::transpose(grad_v, 1, 2)};
 }

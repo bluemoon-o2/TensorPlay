@@ -323,7 +323,10 @@ def _fa4_flash_attention_forward_impl(
     block_table: tensorplay.Tensor | None = None,
     compute_auxiliary: bool = True,
     num_splits: int | None = None,
+    softcap: float | None = None,
 ):
+    if softcap is not None and softcap > 0.0:
+        raise NotImplementedError("FA4 flash_attention forward does not support softcap")
     error = _fa4_forward_support_error(
         query,
         key,
@@ -386,7 +389,12 @@ def _fa4_flash_attention_forward_no_dropout_inplace_impl(
     alibi_slopes: tensorplay.Tensor | None = None,
     block_table: tensorplay.Tensor | None = None,
     num_splits: int | None = None,
+    softcap: float | None = None,
 ):
+    if softcap is not None and softcap > 0.0:
+        raise NotImplementedError(
+            "FA4 flash_attention forward does not support softcap"
+        )
     _, lse, _, _, _ = _fa4_flash_attention_forward_impl(
         query,
         key,
@@ -431,7 +439,10 @@ def _fa4_flash_attention_backward_impl(
     window_size_left: int | None = None,
     window_size_right: int | None = None,
     alibi_slopes: tensorplay.Tensor | None = None,
+    softcap: float | None = None,
 ):
+    if softcap is not None and softcap > 0.0:
+        raise NotImplementedError("FA4 flash_attention backward does not support softcap")
     error = _fa4_backward_support_error(
         grad_out,
         query,
@@ -473,7 +484,10 @@ def _fa4_scaled_dot_product_flash_attention_forward_impl(
     return_debug_mask: bool = False,
     *,
     scale: float | None = None,
+    softcap: float | None = None,
 ):
+    if softcap is not None and softcap > 0.0:
+        raise NotImplementedError("FA4 SDPA forward does not support softcap")
     error = _fa4_forward_support_error(
         query,
         key,
@@ -539,7 +553,10 @@ def _fa4_scaled_dot_product_flash_attention_backward_impl(
     philox_offset: tensorplay.Tensor,
     *,
     scale: float | None = None,
+    softcap: float | None = None,
 ):
+    if softcap is not None and softcap > 0.0:
+        raise NotImplementedError("FA4 SDPA backward does not support softcap")
     error = _fa4_backward_support_error(
         grad_out,
         query,

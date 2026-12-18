@@ -30,10 +30,10 @@ namespace {
 Tensor sdpa_composed(const Tensor& query, const Tensor& key, const Tensor& value,
                      const std::optional<Tensor>& attn_mask, double dropout_p,
                      bool is_causal, std::optional<double> scale,
-                     bool enable_gqa) {
+                     bool enable_gqa, std::optional<double> softcap) {
   return std::get<0>(composite::sdpa_math_composite(
       query, key, value, attn_mask, dropout_p, is_causal, std::nullopt, scale,
-      enable_gqa));
+      enable_gqa, softcap));
 }
 
 std::tuple<Tensor, Tensor> sdpa_composed_with_lse(
@@ -49,10 +49,10 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_composed_backward(
     const Tensor& grad_output, const Tensor& query, const Tensor& key,
     const Tensor& value, const std::optional<Tensor>& attn_mask,
     double dropout_p, bool is_causal, std::optional<double> scale,
-    bool enable_gqa) {
+    bool enable_gqa, std::optional<double> softcap) {
   return composite::sdpa_math_backward_composite(
       grad_output, query, key, value, attn_mask, dropout_p, is_causal, scale,
-      enable_gqa);
+      enable_gqa, softcap);
 }
 
 std::tuple<Tensor, Tensor, Tensor> sdpa_composed_backward_with_lse(

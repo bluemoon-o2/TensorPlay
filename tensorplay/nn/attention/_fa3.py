@@ -322,6 +322,7 @@ def _fa3_run_forward(
     v_descale: tensorplay.Tensor | None = None,
     block_table: tensorplay.Tensor | None = None,
     num_splits: int | None = None,
+    softcap: float | None = None,
 ) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
     """
     Run the FA3 forward pass by calling the kernel entry point directly.
@@ -373,7 +374,7 @@ def _fa3_run_forward(
         window_size_left if window_size_left is not None else -1,  # window_size_left
         window_size_right if window_size_right is not None else -1,  # window_size_right
         0,  # attention_chunk,
-        0.0,  # softcap,
+        float(softcap) if softcap is not None and softcap > 0.0 else 0.0,  # softcap,
         True,  # rotary_interleaved,
         None,  # scheduler_metadata,
         num_splits
@@ -400,6 +401,7 @@ def _fa3_run_backward(
     window_size_left: int,
     window_size_right: int,
     deterministic: bool = False,
+    softcap: float | None = None,
 ) -> tuple[tensorplay.Tensor, tensorplay.Tensor, tensorplay.Tensor]:
     if _FA3_CUDA_BWD is None:
         raise RuntimeError("FA3 not registered")
@@ -436,7 +438,7 @@ def _fa3_run_backward(
         is_causal,
         window_size_left,
         window_size_right,
-        0.0,
+        float(softcap) if softcap is not None and softcap > 0.0 else 0.0,
         deterministic,
         tensorplay._C._get_sm_carveout_experimental() or 0,
     )
@@ -467,6 +469,7 @@ def _fa3_flash_attention_forward_impl(
     block_table: tensorplay.Tensor | None = None,
     compute_auxiliary: bool = True,
     num_splits: int | None = None,
+    softcap: float | None = None,
 ):
     error = _fa3_forward_support_error(
         query,
@@ -502,6 +505,7 @@ def _fa3_flash_attention_forward_impl(
         v_descale,
         block_table,
         num_splits,
+        softcap,
     )
     if compute_auxiliary:
         rng_state = tensorplay.zeros((2,), dtype=tensorplay.uint64, device=query.device)
@@ -534,6 +538,7 @@ def _fa3_flash_attention_forward_no_dropout_inplace_impl(
     alibi_slopes: tensorplay.Tensor | None = None,
     block_table: tensorplay.Tensor | None = None,
     num_splits: int | None = None,
+    softcap: float | None = None,
 ):
     _, lse, _, _, _ = _fa3_flash_attention_forward_impl(
         query,
@@ -558,6 +563,7 @@ def _fa3_flash_attention_forward_no_dropout_inplace_impl(
         block_table=block_table,
         compute_auxiliary=False,
         num_splits=num_splits,
+        softcap=softcap,
     )
     return lse
 
@@ -582,6 +588,7 @@ def _fa3_flash_attention_forward_impl_default(
     block_table: tensorplay.Tensor | None = None,
     out: tensorplay.Tensor | None = None,
     num_splits: int | None = None,
+    softcap: float | None = None,
 ):
     return _fa3_flash_attention_forward_impl(
         query,
@@ -605,6 +612,7 @@ def _fa3_flash_attention_forward_impl_default(
         out=out,
         block_table=block_table,
         num_splits=num_splits,
+        softcap=softcap,
     )
 
 
@@ -628,6 +636,7 @@ def _fa3_flash_attention_backward_impl(
     window_size_left: int | None = None,
     window_size_right: int | None = None,
     alibi_slopes: tensorplay.Tensor | None = None,
+    softcap: float | None = None,
 ):
     """FA3 implementation of _flash_attention_backward."""
     error = _fa3_backward_support_error(
@@ -665,6 +674,7 @@ def _fa3_flash_attention_backward_impl(
         window_size_left if window_size_left is not None else -1,
         window_size_right if window_size_right is not None else -1,
         deterministic,
+        softcap,
     )
     return dq, dk, dv
 
@@ -681,6 +691,7 @@ def _fa3_scaled_dot_product_flash_attention_forward_impl(
     return_debug_mask: bool = False,
     *,
     scale: float | None = None,
+    softcap: float | None = None,
 ):
     error = _fa3_forward_support_error(
         query,
@@ -724,6 +735,7 @@ def _fa3_scaled_dot_product_flash_attention_forward_impl(
         q_descale=q_descale,
         k_descale=k_descale,
         v_descale=v_descale,
+        softcap=softcap,
     )
     max_q = query.size(2)
     max_k = key.size(2)
@@ -749,6 +761,7 @@ def _fa3_scaled_dot_product_flash_attention_forward_impl_default(
     return_debug_mask: bool = False,
     *,
     scale: float | None = None,
+    softcap: float | None = None,
 ):
     return _fa3_scaled_dot_product_flash_attention_forward_impl(
         query,
@@ -761,6 +774,7 @@ def _fa3_scaled_dot_product_flash_attention_forward_impl_default(
         is_causal,
         return_debug_mask,
         scale=scale,
+        softcap=softcap,
     )
 
 
@@ -781,6 +795,7 @@ def _fa3_scaled_dot_product_flash_attention_backward_impl(
     philox_offset: tensorplay.Tensor,
     *,
     scale: float | None = None,
+    softcap: float | None = None,
 ):
     """FA3 implementation of _scaled_dot_product_flash_attention_backward."""
     error = _fa3_backward_support_error(
@@ -811,6 +826,7 @@ def _fa3_scaled_dot_product_flash_attention_backward_impl(
         philox_seed,
         philox_offset,
         scale=scale,
+        softcap=softcap,
     )
 
     # Transpose gradients back to BHSD layout

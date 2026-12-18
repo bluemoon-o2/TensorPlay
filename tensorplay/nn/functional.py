@@ -3553,17 +3553,18 @@ def _grouped_heads_fusable(query, key, value) -> bool:
     )
 
 
-def _grouped_scaled_dot_product_attention(query, key, value, is_causal):
+def _grouped_scaled_dot_product_attention(query, key, value, is_causal, softcap=None):
     # Each key head serves a contiguous block of query heads.  The fused
     # entry indexes the key head from the query head, so the call reaches the
     # kernel without first repeating the key and value up to the query head
     # count -- that repetition is two full copies of the context between the
     # caller and the kernel, and the kernel does not need them.
     return _C.scaled_dot_product_attention(
-        query, key, value, None, 0.0, is_causal, scale=None, enable_gqa=True)
+        query, key, value, None, 0.0, is_causal, scale=None, enable_gqa=True,
+        softcap=softcap)
 
 
-def _plain_scaled_dot_product_attention(query, key, value, is_causal):
+def _plain_scaled_dot_product_attention(query, key, value, is_causal, softcap=None):
     # The fused entry point takes a self-attention call with the default
     # normaliser: one head count, one token count, and a head width inside the
     # tiled range.  It is also the entry the matching fused backward hangs off,
@@ -3572,6 +3573,7 @@ def _plain_scaled_dot_product_attention(query, key, value, is_causal):
     # explicit normaliser) goes to the public call.
     if (
         query.device.type == "cuda"
+        and (softcap is None or softcap <= 0.0)
         and query.dim() == 4
         and key.dim() == 4
         and value.dim() == 4
@@ -3632,12 +3634,13 @@ def _plain_scaled_dot_product_attention(query, key, value, is_causal):
         ):
             return tensorplay.scaled_dot_product_attention(
                 query.contiguous(), key.contiguous(), value.contiguous(),
-                is_causal=is_causal)
+                is_causal=is_causal, softcap=softcap)
         output, _ = _C._scaled_dot_product_flash_attention_for_cpu(
-            query, key, value, 0.0, is_causal, attn_mask=None, scale=None)
+            query, key, value, 0.0, is_causal, attn_mask=None, scale=None,
+            softcap=softcap)
         return output
     return tensorplay.scaled_dot_product_attention(
-        query, key, value, is_causal=is_causal)
+        query, key, value, is_causal=is_causal, softcap=softcap)
 
 
 def _cudnn_scaled_dot_product_attention(
@@ -3677,10 +3680,11 @@ def scaled_dot_product_attention(
     scale=None,
     enable_gqa: bool = False,
     backend: Optional[str] = None,
+    softcap: Optional[float] = None,
 ) -> Tensor:
     r"""scaled_dot_product_attention(query, key, value, attn_mask=None,
     dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False,
-    backend=None) -> Tensor
+    backend=None, softcap=None) -> Tensor
 
     Computes scaled dot product attention on query, key and value. Routes to
     reference:
@@ -3695,9 +3699,16 @@ def scaled_dot_product_attention(
             fused cuDNN SDPA backend, ``'math'`` forces the
             composed reference path. When ``None``, the routing candidate
             order is governed by :func:`tensorplay.nn.attention.sdpa_kernel`.
+        softcap (float, optional): Apply a logit softcap before the mask:
+            ``softcap * tanh(scores / softcap)``. Values that are not positive
+            disable the cap. Softcapping does not support dropout.
     """
     from tensorplay.nn import attention as _sdpa_attention
     from tensorplay.overrides import has_tensorplay_function
+
+    softcap_active = softcap is not None and softcap > 0.0
+    if softcap_active and dropout_p > 0.0:
+        raise RuntimeError("Softcapping does not support dropout for now")
 
     # Fast path for the default hot loop when flash attention is enabled and
     # remains highest priority (no sdpa_kernel override prioritizing another backend).
@@ -3716,27 +3727,32 @@ def scaled_dot_product_attention(
                     and _grouped_heads_fusable(query, key, value)
                 ):
                     return _grouped_scaled_dot_product_attention(
-                        query, key, value, is_causal)
+                        query, key, value, is_causal, softcap)
             else:
                 return _plain_scaled_dot_product_attention(
-                    query, key, value, is_causal)
+                    query, key, value, is_causal, softcap)
 
     # Attention-bias subclasses intercept the call through the Python
     # function-hook protocol before any backend routing happens.
     if has_tensorplay_function((query, key, value, attn_mask)):
         from tensorplay.overrides import handle_tensorplay_function
 
+        handler_kwargs = dict(
+            attn_mask=attn_mask,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            scale=scale,
+            enable_gqa=enable_gqa,
+        )
+        if softcap is not None:
+            handler_kwargs["softcap"] = softcap
         return handle_tensorplay_function(
             scaled_dot_product_attention,
             (query, key, value, attn_mask),
             query,
             key,
             value,
-            attn_mask=attn_mask,
-            dropout_p=dropout_p,
-            is_causal=is_causal,
-            scale=scale,
-            enable_gqa=enable_gqa,
+            **handler_kwargs,
         )
 
     if attn_mask is not None and is_causal:
@@ -3757,6 +3773,16 @@ def scaled_dot_product_attention(
         raise ValueError(
             f"scaled_dot_product_attention: unknown backend '{backend}'; "
             "expected 'flash', 'cudnn', 'mem_efficient', 'math' or None")
+    if softcap_active:
+        if backend == "mem_efficient":
+            raise NotImplementedError(
+                "scaled_dot_product_attention: the mem_efficient backend requires "
+                "native memory-efficient attention kernels, which are not yet "
+                "available in this build.")
+        return tensorplay.scaled_dot_product_attention(
+            query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
+            is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,
+            softcap=softcap)
 
     allowed = _sdpa_attention._cur_sdpa_kernel_backends(with_priority=True)
     params = _sdpa_attention.SDPAParams(
@@ -3777,7 +3803,7 @@ def scaled_dot_product_attention(
                 f"scaled_dot_product_attention: backend '{backend}' is "
                 f"disabled by the active sdpa_kernel context")
         if backend == "cudnn":
-            if _sdpa_attention.can_use_cudnn_attention(params):
+            if not softcap_active and _sdpa_attention.can_use_cudnn_attention(params):
                 return _cudnn_scaled_dot_product_attention(
                     query, key, value, attn_mask, dropout_p, is_causal, scale
                 )
@@ -3791,6 +3817,7 @@ def scaled_dot_product_attention(
                 and attn_mask is None
                 and dropout_p == 0.0
                 and not enable_gqa
+                and not softcap_active
             )
             if plain_case:
                 return _plain_scaled_dot_product_attention(
@@ -3811,6 +3838,7 @@ def scaled_dot_product_attention(
             and attn_mask is None
             and dropout_p == 0.0
             and not enable_gqa
+            and not softcap_active
         )
         for candidate in allowed:
             if candidate == _sdpa_attention.SDPBackend.FLASH_ATTENTION:
@@ -3819,7 +3847,7 @@ def scaled_dot_product_attention(
                         query, key, value, is_causal)
                 _sdpa_attention._raise_kernel_warnings(params)
             elif candidate == _sdpa_attention.SDPBackend.CUDNN_ATTENTION:
-                if _sdpa_attention.can_use_cudnn_attention(params):
+                if not softcap_active and _sdpa_attention.can_use_cudnn_attention(params):
                     return _cudnn_scaled_dot_product_attention(
                         query, key, value, attn_mask, dropout_p, is_causal, scale
                     )
@@ -3844,7 +3872,7 @@ def scaled_dot_product_attention(
     return tensorplay.scaled_dot_product_attention(
         query, key, value, attn_mask=attn_mask,
         dropout_p=dropout_p, is_causal=is_causal, scale=scale,
-        enable_gqa=enable_gqa)
+        enable_gqa=enable_gqa, softcap=softcap)
 
 
 def linear_cross_entropy(

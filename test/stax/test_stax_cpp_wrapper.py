@@ -806,6 +806,16 @@ def test_scaled_dot_product_attention_with_a_scale():
     )
 
 
+def test_scaled_dot_product_attention_with_a_softcap():
+    qkv = tp.randn(2, 4, 8)
+    _check(
+        lambda a: tp.nn.functional.scaled_dot_product_attention(
+            a, a, a, softcap=2.0
+        ),
+        [qkv],
+    )
+
+
 # --------------------------------------------------------------------------
 # a contraction whose operands are a list
 # --------------------------------------------------------------------------

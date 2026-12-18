@@ -764,10 +764,11 @@ std::tuple<Tensor, Tensor> sdpa_math_cuda(
     const Tensor& query, const Tensor& key, const Tensor& value,
     const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal,
     const std::optional<Tensor>& dropout_mask,
-    std::optional<double> scale, bool enable_gqa) {
+    std::optional<double> scale, bool enable_gqa,
+    std::optional<double> softcap) {
   return tensorplay::composite::sdpa_math_composite(
       query, key, value, attn_mask, dropout_p, is_causal, dropout_mask, scale,
-      enable_gqa);
+      enable_gqa, softcap);
 }
 
 std::tuple<Tensor, Tensor> native_multi_head_attention_cuda(
@@ -786,7 +787,8 @@ int64_t fused_sdp_choice_cuda(const Tensor& query, const Tensor& key,
                               const Tensor& value,
                               const std::optional<Tensor>& attn_mask,
                               double dropout_p, bool is_causal,
-                              std::optional<double> scale, bool enable_gqa) {
+                              std::optional<double> scale, bool enable_gqa,
+                              std::optional<double> softcap) {
   auto& ctx = globalContext();
   const auto order = ctx.sdpPriorityOrder();
   for (SDPBackend backend : order) {
@@ -795,12 +797,13 @@ int64_t fused_sdp_choice_cuda(const Tensor& query, const Tensor& key,
         if (ctx.userEnabledFlashSDP() &&
             tensorplay::composite::fused_sdpa_schedule(
                 query, key, value, attn_mask, dropout_p, scale, enable_gqa,
-                is_causal) != tensorplay::composite::FusedSdpaSchedule::kNone) {
+                is_causal, softcap) != tensorplay::composite::FusedSdpaSchedule::kNone) {
           return static_cast<int64_t>(SDPBackend::flash_attention);
         }
         break;
       case SDPBackend::cudnn_attention:
         if (ctx.userEnabledCuDNNSDP() &&
+            !tensorplay::composite::softcap_active(softcap) &&
             can_use_cudnn_sdpa(query, key, value, attn_mask, dropout_p,
                                is_causal, enable_gqa, /*debug=*/false)) {
           return static_cast<int64_t>(SDPBackend::cudnn_attention);

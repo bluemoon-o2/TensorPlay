@@ -1087,7 +1087,8 @@ std::vector<Tensor> Graph::execute(const std::vector<Tensor>& inputs) const {
                 0.0,
                 required_int_attr(node, "is_causal") != 0,
                 std::nullopt,
-                false);
+                false,
+                std::nullopt);
         } else if (node.op_type == "_scaled_dot_product_attention_with_lse") {
             // The fused forward also hands back the softmax normalizer, so a
             // gradient that needs it does not have to rebuild the score
@@ -1341,7 +1342,8 @@ std::vector<Tensor> Graph::execute(const std::vector<Tensor>& inputs) const {
                 0.0,
                 required_int_attr(node, "is_causal") != 0,
                 std::nullopt,
-                false);
+                false,
+                std::nullopt);
             env[node.outputs[0]->id] = std::get<0>(backward);
             env[node.outputs[1]->id] = std::get<1>(backward);
             env[node.outputs[2]->id] = std::get<2>(backward);

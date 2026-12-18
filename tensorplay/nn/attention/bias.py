@@ -188,6 +188,7 @@ class CausalBias(tensorplay.Tensor):
         is_causal: bool = False,
         scale: float | None = None,
         enable_gqa: bool = False,
+        softcap: float | None = None,
     ) -> tensorplay.Tensor:
         r"""
         Handles the logic for computing attention with the specified causal bias.
@@ -229,6 +230,7 @@ class CausalBias(tensorplay.Tensor):
                 is_causal=True,
                 scale=scale,
                 enable_gqa=enable_gqa,
+                softcap=softcap,
             )
         elif attn_mask.variant == CausalVariant.LOWER_RIGHT:
             _validate_sdpa_input(query, key, value, None, dropout_p, is_causal, scale)
@@ -253,9 +255,13 @@ class CausalBias(tensorplay.Tensor):
                     is_causal=True,  # TODO: Flash accepts causal = True and for this particular op it means lower right
                     return_debug_mask=False,
                     scale=og_scale,
+                    softcap=softcap,
                 )[0]
                 return _postprocess_flash_output(out, og_head_size)
-            if can_use_efficient_attention(sdpa_params):
+            if (
+                (softcap is None or softcap <= 0.0)
+                and can_use_efficient_attention(sdpa_params)
+            ):
                 compute_log_sumexp = False
                 if _input_requires_grad(query, key, value):
                     compute_log_sumexp = True
@@ -286,6 +292,7 @@ class CausalBias(tensorplay.Tensor):
                     is_causal=False,
                     scale=scale,
                     enable_gqa=enable_gqa,
+                    softcap=softcap,
                 )
         else:
             raise ValueError(

@@ -14,7 +14,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, SymInt, SymInt, Tensor, Tensor, Tenso
 sdpa_flash_quantized(const Tensor&, const Tensor&, const Tensor&,
                      const std::optional<Tensor>&, const std::optional<Tensor>&,
                      const std::optional<Tensor>&, double, bool, bool,
-                     std::optional<double>) {
+                     std::optional<double>, std::optional<double>) {
   // Scores formed from eight-bit inputs keep the rounding that precision
   // implies; widening the inputs first would land somewhere else, so there is
   // nothing to compose here.
@@ -27,7 +27,7 @@ sdpa_flash_quantized(const Tensor&, const Tensor&, const Tensor&,
 std::tuple<Tensor, Tensor, Tensor, Tensor, SymInt, SymInt, Tensor, Tensor, Tensor>
 sdpa_fused_overrideable(const Tensor&, const Tensor&, const Tensor&,
                         const std::optional<Tensor>&, double, bool, bool,
-                        std::optional<double>) {
+                        std::optional<double>, std::optional<double>) {
   TP_THROW(NotImplementedError,
            "_scaled_dot_product_fused_attention_overrideable has no "
            "implementation of its own: it is the entry point a backend "
@@ -38,7 +38,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> sdpa_fused_overrideable_backward(
     const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&,
     const std::vector<bool>&, const Tensor&, const Tensor&, const Tensor&,
     const Tensor&, int64_t, int64_t, double, bool, const Tensor&, const Tensor&,
-    std::optional<double>) {
+    std::optional<double>, std::optional<double>) {
   TP_THROW(NotImplementedError,
            "_scaled_dot_product_fused_attention_overrideable_backward has no "
            "implementation of its own: it is the entry point a backend "

@@ -2547,7 +2547,9 @@ Tensor scaled_dot_product_attention_kernel(
     double dropout_p,
     bool is_causal,
     std::optional<double> scale_opt,
-    bool enable_gqa) {
+    bool enable_gqa,
+    std::optional<double> softcap) {
+  composite::check_softcap_dropout(softcap, dropout_p);
   TP_CHECK(
       (query.dtype() == DType::Float32 || query.dtype() == DType::Float16) &&
           (key.dtype() == DType::Float32 || key.dtype() == DType::Float16) &&
@@ -2564,6 +2566,11 @@ Tensor scaled_dot_product_attention_kernel(
       "Vulkan sdpa: an empty key sequence leaves no row to reduce");
   TP_CHECK(
       dropout_p == 0.0, "Vulkan sdpa does not support dropout yet");
+  if (composite::softcap_active(softcap)) {
+    return std::get<0>(composite::sdpa_math_composite(
+        query, key, value, attn_mask_opt, dropout_p, is_causal, std::nullopt,
+        scale_opt, enable_gqa, softcap));
+  }
 
   const int64_t B = query.size(0);
   const int64_t Hq = query.size(1);
@@ -3014,7 +3021,9 @@ std::tuple<Tensor, Tensor, Tensor> scaled_dot_product_attention_backward_kernel(
     double dropout_p,
     bool is_causal,
     std::optional<double> scale_opt,
-    bool enable_gqa) {
+    bool enable_gqa,
+    std::optional<double> softcap) {
+  composite::check_softcap_dropout(softcap, dropout_p);
   TP_CHECK(
       (query.dtype() == DType::Float32 || query.dtype() == DType::Float16) &&
           (key.dtype() == DType::Float32 || key.dtype() == DType::Float16) &&
@@ -3077,7 +3086,8 @@ std::tuple<Tensor, Tensor, Tensor> scaled_dot_product_attention_backward_kernel(
         dropout_p,
         is_causal,
         scale_opt,
-        enable_gqa);
+        enable_gqa,
+        softcap);
   }
 
   // A grouped call is answered by the same composite with the block of heads
@@ -3099,7 +3109,8 @@ std::tuple<Tensor, Tensor, Tensor> scaled_dot_product_attention_backward_kernel(
       dropout_p,
       is_causal,
       scale_opt,
-      /*enable_gqa=*/false);
+      /*enable_gqa=*/false,
+      softcap);
   return {
       std::get<0>(gradients),
       tpx::ops::to(
