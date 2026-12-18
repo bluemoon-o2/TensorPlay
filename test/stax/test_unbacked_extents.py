@@ -62,6 +62,76 @@ def _moe(x, router, w):
     return out
 
 
+def _bincount_shift(x):
+    return tp.bincount(x) + 1
+
+
+def _bincount_weighted(x, weights):
+    return tp.bincount(x, weights) * 2
+
+
+def _unique_scaled(x):
+    return tp.unique(x) * 2
+
+
+def _unique_with_counts(x):
+    return tp.unique(x, return_inverse=True, return_counts=True)
+
+
+def _unique_consecutive_with_counts(x):
+    return tp.unique_consecutive(x, return_inverse=True, return_counts=True)
+
+
+def _unique_dim_counts(x):
+    return tp.unique_dim(x, 1, True, True, True)
+
+
+def _unique_consecutive_dim(x):
+    return tp.unique_consecutive(x, return_inverse=True, return_counts=True, dim=0)
+
+
+def _repeat_selected(x, repeats):
+    return tp.repeat_interleave(x, repeats, dim=0) * 2
+
+
+def _repeat_values(repeats):
+    return tp.repeat_interleave(repeats) * 2
+
+
+def _repeat_int(x):
+    return tp.repeat_interleave(x, 3, dim=0) * 2
+
+
+def _repeat_loss(x, repeats, w):
+    return (tp.repeat_interleave(x, repeats, dim=0) @ w).sum()
+
+
+def _unique_reshape(x):
+    return tp.unique(x).reshape(3, 1)
+
+
+def _bincount_reshape(x):
+    return tp.bincount(x).reshape(3, 1)
+
+
+def _repeat_reshape(x, repeats):
+    return tp.repeat_interleave(x, repeats, dim=0).reshape(6, 3)
+
+
+def _unique_dim_reshape(x):
+    return tp.unique_dim(x, 0, True, True, True)[0].reshape(3, 2)
+
+
+def _assert_equal_tensors(actual, expected):
+    if isinstance(expected, tuple):
+        assert isinstance(actual, tuple) and len(actual) == len(expected)
+        for got, want in zip(actual, expected):
+            _assert_equal_tensors(got, want)
+        return
+    assert tuple(actual.shape) == tuple(expected.shape)
+    assert actual.tolist() == expected.tolist()
+
+
 @pytest.fixture(autouse=True)
 def _fallbacks_are_failures():
     with warnings.catch_warnings():
@@ -138,6 +208,130 @@ def test_routed_experts_with_dynamic_shapes(device):
         x = tp.randn(tokens, 16, device=device)
         router = tp.randint(0, 4, (tokens,), device=device)
         _assert_close(compiled(x, router, w), _moe(x, router, w))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_bincount_follows_each_calls_maximum(device):
+    compiled = _compile(_bincount_shift)
+    for values in ([0, 1, 1, 2, 2, 2], [0], [], [0, 5], [3, 3, 3]):
+        x = tp.tensor(values, dtype=tp.int64, device=device)
+        _assert_equal_tensors(compiled(x), _bincount_shift(x))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_bincount_with_weights_stays_exact(device):
+    compiled = _compile(_bincount_weighted)
+    x = tp.tensor([0, 1, 1, 2, 2, 2], dtype=tp.int64, device=device)
+    weights = tp.tensor([1.0, 2.0, -1.0, 0.5, 0.25, 3.0], device=device)
+    _assert_close(compiled(x, weights), _bincount_weighted(x, weights))
+    x = tp.tensor([0, 5], dtype=tp.int64, device=device)
+    weights = tp.tensor([2.0, -3.0], device=device)
+    _assert_close(compiled(x, weights), _bincount_weighted(x, weights))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_bincount_with_dynamic_input_extents(device):
+    compiled = _compile(_bincount_shift, dynamic=True)
+    for values in ([0, 1, 1], [0], [], [0, 5]):
+        x = tp.tensor(values, dtype=tp.int64, device=device)
+        _assert_equal_tensors(compiled(x), _bincount_shift(x))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_unique_follows_each_calls_distinct_count(device):
+    compiled = _compile(_unique_scaled)
+    for values in ([3, 1, 2, 1, 3, 3], [7, 7, 7], [], [4, 4]):
+        x = tp.tensor(values, dtype=tp.int64, device=device)
+        _assert_equal_tensors(compiled(x), _unique_scaled(x))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_unique_family_returns_symbolic_auxiliary_outputs(device):
+    unique = _compile(_unique_with_counts)
+    consecutive = _compile(_unique_consecutive_with_counts)
+    for values in ([3, 1, 2, 1, 3, 3], [7, 7], []):
+        x = tp.tensor(values, dtype=tp.int64, device=device)
+        _assert_equal_tensors(
+            unique(x), _unique_with_counts(x)
+        )
+        _assert_equal_tensors(
+            consecutive(x), _unique_consecutive_with_counts(x)
+        )
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_unique_along_dimension_follows_each_calls_count(device):
+    unique_dim = _compile(_unique_dim_counts)
+    consecutive = _compile(_unique_consecutive_dim)
+    for rows in (
+        [[3, 1], [2, 1], [3, 3]],
+        [[1, 2], [1, 2], [1, 2]],
+        [[1, 2], [3, 4], [5, 6]],
+    ):
+        x = tp.tensor(rows, dtype=tp.int64, device=device)
+        _assert_equal_tensors(unique_dim(x), _unique_dim_counts(x))
+        _assert_equal_tensors(consecutive(x), _unique_consecutive_dim(x))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_repeat_interleave_follows_each_calls_repeats(device):
+    compiled = _compile(_repeat_selected)
+    x = tp.randn(4, 3, device=device)
+    for repeats in ([1, 2, 0, 3], [0, 0, 0, 0], [2, 2, 2, 2]):
+        rep = tp.tensor(repeats, dtype=tp.int64, device=device)
+        _assert_close(compiled(x, rep), _repeat_selected(x, rep))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_repeat_interleave_repeats_only_and_static_forms(device):
+    values = _compile(_repeat_values)
+    static = _compile(_repeat_int)
+    for repeats in ([1, 2, 0, 3], [], [2], [0, 0]):
+        rep = tp.tensor(repeats, dtype=tp.int64, device=device)
+        _assert_equal_tensors(values(rep), _repeat_values(rep))
+    x = tp.randn(2, 3, device=device)
+    _assert_close(static(x), _repeat_int(x))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_repeat_interleave_training_follows_each_calls_repeats(device):
+    compiled = _compile(_repeat_loss)
+    for repeats in ([1, 2, 0, 3], [2, 0, 1, 1], [0, 0, 0, 0], [2, 2, 2, 2]):
+        x = tp.randn(4, 3, device=device, requires_grad=True)
+        w = tp.randn(3, 2, device=device, requires_grad=True)
+        rep = tp.tensor(repeats, dtype=tp.int64, device=device)
+        ref_x = x.detach().clone().requires_grad_(True)
+        ref_w = w.detach().clone().requires_grad_(True)
+        actual = compiled(x, rep, w)
+        expected = _repeat_loss(ref_x, rep, ref_w)
+        _assert_close(actual, expected, tol=1e-3)
+        actual.sum().backward()
+        expected.sum().backward()
+        _assert_close(x.grad, ref_x.grad, tol=1e-3)
+        _assert_close(w.grad, ref_w.grad, tol=1e-3)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_literal_sizes_after_producers_follow_the_data(device):
+    unique = _compile(_unique_reshape)
+    for values, rows in (([3, 1, 2, 1], 3), ([7, 7, 7, 7], 1), ([5, 5, 4, 5], 2)):
+        x = tp.tensor(values, dtype=tp.int64, device=device)
+        _assert_equal_tensors(unique(x), tp.unique(x).reshape(rows, 1))
+    bincount = _compile(_bincount_reshape)
+    for values, rows in (([0, 1, 1, 2], 3), ([0, 0, 5, 0], 6)):
+        x = tp.tensor(values, dtype=tp.int64, device=device)
+        _assert_equal_tensors(
+            bincount(x), tp.bincount(x).reshape(tp.bincount(x).shape[0], 1)
+        )
+    repeat = _compile(_repeat_reshape)
+    x = tp.randn(4, 3, device=device)
+    for repeats in ([1, 2, 0, 3], [1, 0, 1, 0], [2, 2, 2, 2]):
+        rep = tp.tensor(repeats, dtype=tp.int64, device=device)
+        expected = tp.repeat_interleave(x, rep, dim=0)
+        _assert_close(
+            repeat(x, rep),
+            expected.reshape(expected.shape[0], 3),
+        )
 
 
 @pytest.mark.skipif(not tp.cuda.is_available(), reason="needs CUDA graphs")
@@ -241,6 +435,37 @@ def test_region_without_producers_is_left_alone():
     gm = _traced(lambda v: (v + 1).sum(0), x)
     assert recover_data_extents(gm) is False
     assert "data_extents" not in gm.meta
+
+
+@pytest.mark.parametrize(
+    "fn,make",
+    [
+        (_unique_reshape, lambda: (tp.tensor([3, 1, 2, 1], dtype=tp.int64),)),
+        (
+            _unique_dim_reshape,
+            lambda: (tp.tensor([[3, 1], [2, 1], [3, 3]], dtype=tp.int64),),
+        ),
+        (_bincount_reshape, lambda: (tp.tensor([0, 1, 1, 2], dtype=tp.int64),)),
+        (
+            _repeat_reshape,
+            lambda: (
+                tp.randn(4, 3),
+                tp.tensor([1, 2, 0, 3], dtype=tp.int64),
+            ),
+        ),
+    ],
+    ids=["unique", "unique_dim", "bincount", "repeat_interleave"],
+)
+def test_producer_lengths_are_rewritten_to_reads(fn, make):
+    gm = _traced(fn, *make())
+    assert recover_data_extents(gm)
+    reshapes = [
+        n for n in gm.graph.nodes
+        if "reshape" in str(n.target) or "view" in str(n.target)
+    ]
+    assert reshapes
+    for node in reshapes:
+        assert not isinstance(node.args[1][0], int) or node.args[1][0] == -1
 
 
 def test_ambiguous_literal_is_refused():

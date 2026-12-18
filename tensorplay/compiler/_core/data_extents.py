@@ -98,6 +98,8 @@ _SELF_SHAPED = frozenset(
 #: data decides is outside what it can describe.
 _OTHER_DATA_DEPENDENT = frozenset(
     {
+        "unique",
+        "unique2",
         "_unique2",
         "unique_dim",
         "unique_consecutive",
@@ -371,6 +373,17 @@ class _Analysis:
             symbol = self.mint(node, 0, int(val.shape[0]))
             self.shapes[node] = (symbol,)
             return True
+        if packet == "bincount":
+            if isinstance(val, (list, tuple)) or not _is_tensor(val):
+                raise _Failure("bincount without a traced tensor result")
+            symbol = self.mint(node, 0, int(val.shape[0]))
+            self.shapes[node] = (symbol,)
+            return True
+        if packet in ("unique", "unique2", "_unique2", "unique_dim",
+                      "unique_dim_consecutive", "unique_consecutive"):
+            return self._produce_unique(node, packet, val)
+        if packet == "repeat_interleave":
+            return self._produce_repeat_interleave(node, val)
         if packet in ("index", "_unsafe_index"):
             indices = node.args[1] if len(node.args) > 1 else []
             masks = [
@@ -394,6 +407,216 @@ class _Analysis:
             )
             return True
         raise _Failure(f"{packet} decides a length this pass does not describe")
+
+    @staticmethod
+    def _arg(node: Any, index: int, name: str, default: Any = None) -> Any:
+        if index < len(node.args):
+            return node.args[index]
+        return node.kwargs.get(name, default)
+
+    @staticmethod
+    def _defined(value: Any) -> bool:
+        if not _is_tensor(value):
+            return False
+        defined = getattr(value, "defined", None)
+        return not (callable(defined) and not defined())
+
+    @staticmethod
+    def _input_shape(shape: Any) -> tuple:
+        return tuple(sympy.sympify(extent) for extent in shape)
+
+    def _produce_unique(self, node: Any, packet: str, val: Any) -> bool:
+        source_shape = self.shape_of(node.args[0])
+        if source_shape is None:
+            raise _Failure(f"{packet} without a traced input shape")
+        input_shape = self._input_shape(source_shape)
+        target = node.target
+        wrapper = getattr(target, "_schema", None) is None
+        single = _is_tensor(val)
+        outputs = list(val) if isinstance(val, (list, tuple)) else [val]
+        if packet == "unique_dim":
+            dim = self._arg(node, 1, "dim")
+            return_inverse = bool(self._arg(node, 3, "return_inverse", False))
+            return_counts = bool(self._arg(node, 4, "return_counts", False))
+        elif packet == "unique_dim_consecutive":
+            dim = self._arg(node, 1, "dim")
+            return_inverse = bool(self._arg(node, 2, "return_inverse", False))
+            return_counts = bool(self._arg(node, 3, "return_counts", False))
+        elif packet == "unique_consecutive":
+            return_inverse = bool(self._arg(node, 1, "return_inverse", False))
+            return_counts = bool(self._arg(node, 2, "return_counts", False))
+            dim = self._arg(node, 3, "dim", None)
+        else:
+            return_inverse = bool(self._arg(node, 2, "return_inverse", False))
+            return_counts = bool(self._arg(node, 3, "return_counts", False))
+            dim = None
+
+        if packet == "unique_consecutive" and dim is None:
+            pass
+        elif dim is not None:
+            rank = len(input_shape)
+            axis = dim + rank if dim < 0 else dim
+            if axis < 0 or axis >= rank:
+                raise _Failure(f"{packet}: dim out of range")
+            hint_value = int(outputs[0].shape[axis]) if self._defined(outputs[0]) else 0
+            symbol = self.mint(node, axis, hint_value)
+            values = list(input_shape)
+            values[axis] = symbol
+            value_shape = tuple(values)
+            inverse_shape = (input_shape[axis],)
+            counts_shape = (symbol,)
+            if wrapper and packet == "unique_consecutive":
+                if single:
+                    self.shapes[node] = value_shape
+                    return True
+                result = [value_shape]
+                if return_inverse:
+                    result.append(inverse_shape)
+                if return_counts:
+                    result.append(counts_shape)
+                self.shapes[node] = result
+                return True
+            slots: list = [value_shape]
+            if len(outputs) > 1 and self._defined(outputs[1]):
+                slots.append(inverse_shape)
+            elif len(outputs) > 1:
+                slots.append(None)
+            if len(outputs) > 2:
+                if return_counts and self._defined(outputs[2]):
+                    slots.append(counts_shape)
+                elif self._defined(outputs[2]):
+                    slots.append(tuple(sympy.Integer(int(s)) for s in outputs[2].shape))
+                else:
+                    slots.append(None)
+            self.shapes[node] = slots[0] if single else slots
+            return True
+        else:
+            if packet not in ("unique", "unique2", "_unique2", "unique_consecutive"):
+                raise _Failure(f"{packet} decides a length this pass does not describe")
+            if self._defined(outputs[0]):
+                hint_value = int(outputs[0].shape[0])
+            else:
+                raise _Failure(f"{packet} without a traced values output")
+            symbol = self.mint(node, 0, hint_value)
+            value_shape = (symbol,)
+            inverse_shape = input_shape
+            counts_shape = (symbol,)
+            if single:
+                self.shapes[node] = value_shape
+                return True
+            if wrapper:
+                result = [value_shape]
+                if return_inverse:
+                    result.append(inverse_shape)
+                if return_counts:
+                    result.append(counts_shape)
+                self.shapes[node] = result
+                return True
+            slots: list = [value_shape]
+            if len(outputs) > 1:
+                if self._defined(outputs[1]):
+                    slots.append(inverse_shape if return_inverse else (sympy.Integer(0),))
+                else:
+                    slots.append(None)
+            if len(outputs) > 2:
+                if return_counts and self._defined(outputs[2]):
+                    slots.append(counts_shape)
+                elif self._defined(outputs[2]):
+                    slots.append(tuple(sympy.Integer(int(s)) for s in outputs[2].shape))
+                else:
+                    slots.append(None)
+            self.shapes[node] = slots
+            return True
+
+    def _produce_repeat_interleave(self, node: Any, val: Any) -> bool:
+        if not _is_tensor(val) or not self._defined(val):
+            raise _Failure("repeat_interleave without a traced tensor result")
+        target = node.target
+        wrapper = getattr(target, "_schema", None) is None
+        source_shape = self.shape_of(node.args[0])
+        if source_shape is None:
+            raise _Failure("repeat_interleave without a traced input shape")
+        input_shape = self._input_shape(source_shape)
+        if wrapper:
+            repeats = self._arg(node, 1, "repeats", None)
+            if repeats is None:
+                symbol = self.mint(node, 0, int(val.shape[0]))
+                self.shapes[node] = (symbol,)
+                return True
+            dim = self._arg(node, 2, "dim", None)
+            from_node = isinstance(repeats, type(node))
+            if not from_node:
+                self.shapes[node] = self._produce_repeat_static(
+                    input_shape, repeats, dim, val
+                )
+                return True
+            if dim is None:
+                symbol = self.mint(node, 0, int(val.shape[0]))
+                self.shapes[node] = (symbol,)
+                return True
+            rank = len(input_shape)
+            axis = dim + rank if dim < 0 else dim
+            if axis < 0 or axis >= rank:
+                raise _Failure("repeat_interleave: dim out of range")
+            symbol = self.mint(node, axis, int(val.shape[axis]))
+            sizes = list(input_shape)
+            sizes[axis] = symbol
+            self.shapes[node] = tuple(sizes)
+            return True
+
+        overload = str(getattr(target, "__name__", target)).split(".", 1)[-1]
+        if overload == "Tensor":
+            symbol = self.mint(node, 0, int(val.shape[0]))
+            self.shapes[node] = (symbol,)
+            return True
+        if overload == "self_int":
+            repeats = self._arg(node, 1, "repeats")
+            dim = self._arg(node, 2, "dim", None)
+            self.shapes[node] = self._produce_repeat_static(
+                input_shape, repeats, dim, val
+            )
+            return True
+        dim = self._arg(node, 2, "dim", None)
+        if dim is None:
+            symbol = self.mint(node, 0, int(val.shape[0]))
+            self.shapes[node] = (symbol,)
+            return True
+        rank = len(input_shape)
+        axis = dim + rank if dim < 0 else dim
+        if axis < 0 or axis >= rank:
+            raise _Failure("repeat_interleave: dim out of range")
+        symbol = self.mint(node, axis, int(val.shape[axis]))
+        sizes = list(input_shape)
+        sizes[axis] = symbol
+        self.shapes[node] = tuple(sizes)
+        return True
+
+    def _produce_repeat_static(self, input_shape, repeats, dim, val):
+        if isinstance(repeats, int) and not isinstance(repeats, bool):
+            factor = sympy.Integer(repeats)
+        else:
+            scalar = self.scalar_of(repeats) if hasattr(repeats, "op") else None
+            if scalar is None:
+                try:
+                    factor = sympy.sympify(repeats)
+                except Exception:  # noqa: BLE001
+                    factor = None
+            else:
+                factor = scalar
+        if factor is not None:
+            if dim is None:
+                total = sympy.S.One
+                for extent in input_shape:
+                    total = total * extent
+                return (total * factor,)
+            rank = len(input_shape)
+            axis = dim + rank if dim < 0 else dim
+            sizes = list(input_shape)
+            sizes[axis] = sizes[axis] * factor
+            return tuple(sizes)
+        # The repeats value is itself symbolic; its decision is carried by the
+        # output length rather than guessed from the traced sample.
+        return (tuple(sympy.Integer(int(s)) for s in val.shape),)
 
     def candidates(self, node: Any) -> list:
         size_args = _schema_size_args(node.target)

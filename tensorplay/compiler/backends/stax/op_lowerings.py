@@ -490,7 +490,11 @@ def fallback_handler(kernel, add_to_fallback_set: bool = True):
         def wrap_tensors(x):
             return x.wrap_for_lowering() if isinstance(x, IRNode) else x
 
-        refuse_sized_from_sample(getattr(V.graph, "current_node", None))
+        from . import unbacked
+
+        node = getattr(V.graph, "current_node", None)
+        if node is None or not unbacked.is_producer_target(node.target):
+            refuse_sized_from_sample(node)
         return tree_map(
             wrap_tensors, FallbackKernel.create(kernel, *args, **kwargs)
         )

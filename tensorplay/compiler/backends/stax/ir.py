@@ -10829,14 +10829,28 @@ class FallbackKernel(ExternKernelAlloc):
         symbolic_layout = None
         current_node = getattr(V.graph, "current_node", None)
         derive_layout = getattr(V.graph, "_fallback_symbolic_layout", None)
-        if current_node is not None and derive_layout is not None:
+        call_args = call_kwargs = None
+        if current_node is not None:
             call_args, call_kwargs = unflatten_args(
                 list(tensor_args), list(non_tensor_args)
             )
-            symbolic_layout = derive_layout(
-                current_node, tuple(call_args), call_kwargs
-            )
+            if derive_layout is not None:
+                symbolic_layout = derive_layout(
+                    current_node, tuple(call_args), call_kwargs or {}
+                )
         from . import unbacked as _unbacked
+
+        if symbolic_layout is None and current_node is not None:
+            produced = _unbacked.producer_layouts(
+                current_node, tuple(call_args), call_kwargs or {}
+            )
+            if produced is not None:
+                symbolic_layout, extra_bindings = produced
+                if extra_bindings:
+                    unbacked_bindings = {
+                        **(unbacked_bindings or {}),
+                        **extra_bindings,
+                    }
 
         if symbolic_layout is None and _unbacked.operands_read_unbacked(tensor_args):
             # The call reads a value whose extent the data decides, and the

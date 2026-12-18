@@ -211,6 +211,376 @@ def _nonzero_strides(device: Any, ndim: int, count: Any) -> tuple:
     )
 
 
+def _is_defined_tensor(value: Any) -> bool:
+    if not (
+        hasattr(value, "shape")
+        and hasattr(value, "dtype")
+        and hasattr(value, "stride")
+    ):
+        return False
+    defined = getattr(value, "defined", None)
+    return not (callable(defined) and not defined())
+
+
+def _sample_outputs(node: Any) -> list:
+    val = getattr(node, "meta", {}).get("val")
+    if isinstance(val, (list, tuple)):
+        return list(val)
+    return [val]
+
+
+def _sample_shapes(node: Any) -> list:
+    shapes: list = []
+    for value in _sample_outputs(node):
+        if _is_defined_tensor(value):
+            try:
+                shapes.append(tuple(int(s) for s in value.shape))
+            except (TypeError, ValueError):
+                shapes.append(None)
+        else:
+            shapes.append(None)
+    return shapes
+
+
+def _arg_value(
+    args: Sequence[Any], kwargs: dict, index: int, name: str, default: Any = None
+) -> Any:
+    if index < len(args):
+        return args[index]
+    return kwargs.get(name, default)
+
+
+def _normalize_axis(dim: Any, rank: int) -> int | None:
+    if isinstance(dim, bool) or not isinstance(dim, int):
+        return None
+    return dim + rank if dim < 0 else dim
+
+
+def _result_layout(sizes: Sequence[Any]) -> tuple[tuple, tuple]:
+    """Contiguous layout whose strides stay symbolic with the extents."""
+
+    sizes = tuple(sympy.sympify(extent) for extent in sizes)
+    strides: list = [sympy.S.One]
+    for extent in reversed(sizes[1:]):
+        strides.append(extent * strides[-1])
+    return sizes, tuple(reversed(strides))
+
+
+def _scalar_expr(value: Any) -> Any:
+    expr = getattr(value, "node", value)
+    expr = getattr(expr, "expr", expr)
+    return sympy.sympify(expr)
+
+
+_PRODUCER_BASES = frozenset(
+    {
+        "bincount",
+        "unique",
+        "_unique2",
+        "unique2",
+        "unique_dim",
+        "unique_dim_consecutive",
+        "unique_consecutive",
+        "repeat_interleave",
+    }
+)
+
+
+def is_producer_target(target: Any) -> bool:
+    """Whether this call's result length is decided by its data."""
+
+    name = str(getattr(target, "__name__", target))
+    return name.split(".", 1)[0] in _PRODUCER_BASES
+
+
+def is_producer_wrapper(target: Any) -> bool:
+    """A Python-level wrapper around a data-dependent producer op."""
+
+    module = getattr(target, "__module__", "") or ""
+    return (
+        module.startswith("tensorplay")
+        and getattr(target, "_schema", None) is None
+        and is_producer_target(target)
+    )
+
+
+def producer_layouts(
+    node: Any,
+    realized_args: Sequence[Any],
+    kwargs: dict,
+) -> tuple[list, dict] | None:
+    """Symbolic layouts and bindings for a data-dependent producer call.
+
+    ``bincount``, the ``unique`` family and tensor-driven
+    ``repeat_interleave`` return as many elements as their data decides.  The
+    call is still run by the framework, but each data-decided extent becomes a
+    fresh unbacked symbol bound from the result right after the call; every
+    later kernel is then written against that symbol.  Returns ``None`` when
+    the call is not one of these producers or its arguments are not in a shape
+    this rule can describe.
+    """
+
+    if not realized_args or not hasattr(realized_args[0], "get_size"):
+        return None
+    target = node.target
+    name = str(getattr(target, "__name__", target))
+    base = name.split(".", 1)[0]
+    overload = name.split(".", 1)[1] if "." in name else ""
+    wrapper = getattr(target, "_schema", None) is None
+    input_sizes = tuple(sympy.sympify(s) for s in realized_args[0].get_size())
+    outputs = _sample_outputs(node)
+    shapes = _sample_shapes(node)
+    single = len(outputs) == 1 and _is_defined_tensor(outputs[0])
+
+    def defined_slots() -> list[int]:
+        return [i for i, value in enumerate(outputs) if _is_defined_tensor(value)]
+
+    def sample_axis(slot: int, axis: int) -> int | None:
+        shape = shapes[slot] if slot < len(shapes) else None
+        if shape is None or axis < 0 or axis >= len(shape):
+            return None
+        return shape[axis]
+
+    def binding_path(slot: int, axis: int) -> tuple:
+        from tensorplay.graph.experimental.symbolic_shapes import CallMethodKey
+
+        if single:
+            return (
+                CallMethodKey("size"),
+                pytree.SequenceKey(axis),
+            )
+        return (
+            pytree.SequenceKey(slot),
+            CallMethodKey("size"),
+            pytree.SequenceKey(axis),
+        )
+
+    def finish(layouts: dict[int, tuple], bindings: dict) -> tuple[list, dict]:
+        return [layouts[i] for i in defined_slots()], bindings
+
+    if base in ("bincount",):
+        if not single:
+            return None
+        count = fresh_extent(sample_axis(0, 0))
+        layouts = {0: _result_layout((count,))}
+        return finish(layouts, {count: binding_path(0, 0)})
+
+    if base in ("unique", "_unique2", "unique2"):
+        return_inverse = bool(
+            _arg_value(realized_args, kwargs, 2, "return_inverse", False)
+        )
+        return_counts = bool(
+            _arg_value(realized_args, kwargs, 3, "return_counts", False)
+        )
+        count = fresh_extent(sample_axis(0, 0))
+        layouts: dict[int, tuple] = {0: _result_layout((count,))}
+        if single:
+            if wrapper:
+                return finish(layouts, {count: binding_path(0, 0)})
+            return None
+        if wrapper:
+            slot = 1
+            if return_inverse:
+                layouts[slot] = _result_layout(input_sizes)
+                slot += 1
+            if return_counts:
+                layouts[slot] = _result_layout((count,))
+            return finish(layouts, {count: binding_path(0, 0)})
+        if len(outputs) > 1 and _is_defined_tensor(outputs[1]):
+            if return_inverse:
+                inverse_sizes = input_sizes
+            else:
+                inverse_sizes = shapes[1] or (0,)
+            layouts[1] = _result_layout(inverse_sizes)
+        if len(outputs) > 2 and _is_defined_tensor(outputs[2]):
+            if return_counts:
+                counts_sizes = (count,)
+            else:
+                counts_sizes = shapes[2] or (0,)
+            layouts[2] = _result_layout(counts_sizes)
+        return finish(layouts, {count: binding_path(0, 0)})
+
+    if base in ("unique_dim", "unique_dim_consecutive", "unique_consecutive"):
+        if base == "unique_dim":
+            dim = _arg_value(realized_args, kwargs, 1, "dim")
+            return_inverse = bool(
+                _arg_value(realized_args, kwargs, 3, "return_inverse", False)
+            )
+            return_counts = bool(
+                _arg_value(realized_args, kwargs, 4, "return_counts", False)
+            )
+        elif base == "unique_dim_consecutive":
+            dim = _arg_value(realized_args, kwargs, 1, "dim")
+            return_inverse = bool(
+                _arg_value(realized_args, kwargs, 2, "return_inverse", False)
+            )
+            return_counts = bool(
+                _arg_value(realized_args, kwargs, 3, "return_counts", False)
+            )
+        else:
+            return_inverse = bool(
+                _arg_value(realized_args, kwargs, 1, "return_inverse", False)
+            )
+            return_counts = bool(
+                _arg_value(realized_args, kwargs, 2, "return_counts", False)
+            )
+            dim = _arg_value(realized_args, kwargs, 3, "dim", None)
+
+        if dim is None:
+            if base != "unique_consecutive":
+                return None
+            count = fresh_extent(sample_axis(0, 0))
+            layouts = {0: _result_layout((count,))}
+            if single:
+                if wrapper:
+                    return finish(layouts, {count: binding_path(0, 0)})
+                return None
+            if wrapper:
+                slot = 1
+                if return_inverse:
+                    layouts[slot] = _result_layout(input_sizes)
+                    slot += 1
+                if return_counts:
+                    layouts[slot] = _result_layout((count,))
+                return finish(layouts, {count: binding_path(0, 0)})
+            if len(outputs) > 1 and _is_defined_tensor(outputs[1]):
+                inverse_sizes = input_sizes if return_inverse else (
+                    shapes[1] or (0,)
+                )
+                layouts[1] = _result_layout(inverse_sizes)
+            if len(outputs) > 2 and _is_defined_tensor(outputs[2]):
+                counts_sizes = (
+                    (count,) if return_counts else (shapes[2] or (0,))
+                )
+                layouts[2] = _result_layout(counts_sizes)
+            return finish(layouts, {count: binding_path(0, 0)})
+
+        rank = len(input_sizes)
+        axis = _normalize_axis(dim, rank)
+        if axis is None or axis < 0 or axis >= rank:
+            return None
+        upper = None
+        try:
+            upper = int(input_sizes[axis])
+        except (TypeError, ValueError):
+            upper = None
+        count = fresh_extent(sample_axis(0, axis), upper)
+        values_sizes = list(input_sizes)
+        values_sizes[axis] = count
+        layouts = {0: _result_layout(tuple(values_sizes))}
+        if wrapper and base == "unique_consecutive":
+            if not single:
+                slot = 1
+                if return_inverse:
+                    layouts[slot] = _result_layout((input_sizes[axis],))
+                    slot += 1
+                if return_counts:
+                    layouts[slot] = _result_layout((count,))
+            return finish(layouts, {count: binding_path(0, axis)})
+        if len(outputs) > 1 and _is_defined_tensor(outputs[1]):
+            layouts[1] = _result_layout((input_sizes[axis],))
+        if len(outputs) > 2 and _is_defined_tensor(outputs[2]):
+            if return_counts:
+                layouts[2] = _result_layout((count,))
+            else:
+                layouts[2] = _result_layout(shapes[2] or (0,))
+        return finish(layouts, {count: binding_path(0, axis)})
+
+    if base == "repeat_interleave":
+        if wrapper:
+            if not single:
+                return None
+            repeats = _arg_value(realized_args, kwargs, 1, "repeats", None)
+            if repeats is None:
+                count = fresh_extent(sample_axis(0, 0))
+                return finish(
+                    {0: _result_layout((count,))},
+                    {count: binding_path(0, 0)},
+                )
+            dim = _arg_value(realized_args, kwargs, 2, "dim", None)
+            if not hasattr(repeats, "get_size"):
+                try:
+                    factor = _scalar_expr(repeats)
+                except (TypeError, ValueError, sympy.SympifyError):
+                    return None
+                if dim is None:
+                    total = _numel(input_sizes) * factor
+                    return finish({0: _result_layout((total,))}, {})
+                rank = len(input_sizes)
+                axis = _normalize_axis(dim, rank)
+                if axis is None or axis < 0 or axis >= rank:
+                    return None
+                sizes = list(input_sizes)
+                sizes[axis] = sizes[axis] * factor
+                return finish({0: _result_layout(tuple(sizes))}, {})
+            if dim is None:
+                count = fresh_extent(sample_axis(0, 0))
+                return finish(
+                    {0: _result_layout((count,))},
+                    {count: binding_path(0, 0)},
+                )
+            rank = len(input_sizes)
+            axis = _normalize_axis(dim, rank)
+            if axis is None or axis < 0 or axis >= rank:
+                return None
+            count = fresh_extent(sample_axis(0, axis))
+            sizes = list(input_sizes)
+            sizes[axis] = count
+            return finish(
+                {0: _result_layout(tuple(sizes))},
+                {count: binding_path(0, axis)},
+            )
+
+        is_self = overload in ("self_Tensor", "self_int")
+        if not is_self:
+            if overload not in ("Tensor", "") or not single:
+                return None
+            count = fresh_extent(sample_axis(0, 0))
+            return finish(
+                {0: _result_layout((count,))},
+                {count: binding_path(0, 0)},
+            )
+        dim = _arg_value(realized_args, kwargs, 2, "dim", None)
+        if overload == "self_int":
+            repeats = _arg_value(realized_args, kwargs, 1, "repeats")
+            try:
+                factor = _scalar_expr(repeats)
+            except (TypeError, ValueError, sympy.SympifyError):
+                return None
+            if dim is None:
+                total = _numel(input_sizes) * factor
+                return finish(
+                    {0: _result_layout((total,))},
+                    {},
+                )
+            rank = len(input_sizes)
+            axis = _normalize_axis(dim, rank)
+            if axis is None or axis < 0 or axis >= rank:
+                return None
+            sizes = list(input_sizes)
+            sizes[axis] = sizes[axis] * factor
+            return finish({0: _result_layout(tuple(sizes))}, {})
+        if dim is None:
+            count = fresh_extent(sample_axis(0, 0))
+            return finish(
+                {0: _result_layout((count,))},
+                {count: binding_path(0, 0)},
+            )
+        rank = len(input_sizes)
+        axis = _normalize_axis(dim, rank)
+        if axis is None or axis < 0 or axis >= rank:
+            return None
+        count = fresh_extent(sample_axis(0, axis))
+        sizes = list(input_sizes)
+        sizes[axis] = count
+        return finish(
+            {0: _result_layout(tuple(sizes))},
+            {count: binding_path(0, axis)},
+        )
+
+    return None
+
+
 def expand_mask_indices(x: Any, indices: Sequence[Any]) -> list | None:
     """Indices with every mask replaced by the positions it selects.
 
@@ -448,9 +818,12 @@ __all__ = [
     "expand_mask_indices",
     "fresh_extent",
     "is_unbacked",
+    "is_producer_target",
+    "is_producer_wrapper",
     "node_unbacked_symbols",
     "nonzero",
     "operands_read_unbacked",
     "probe_layouts",
+    "producer_layouts",
     "unbacked_symbols_of",
 ]

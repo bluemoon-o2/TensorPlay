@@ -1955,9 +1955,16 @@ class GraphLowering(Interpreter):
         symbolic_layout = self._fallback_symbolic_layout(
             node, realized_args, kwargs
         )
+        from . import unbacked as _unbacked
         from .op_lowerings import refuse_sized_from_sample
 
-        refuse_sized_from_sample(node)
+        extra_bindings: dict = {}
+        if symbolic_layout is None:
+            produced = _unbacked.producer_layouts(node, realized_args, kwargs)
+            if produced is not None:
+                symbolic_layout, extra_bindings = produced
+        if symbolic_layout is None:
+            refuse_sized_from_sample(node)
         args = list(realized_args)
         call_method = node.op == "call_method"
         if call_method:
@@ -1977,9 +1984,6 @@ class GraphLowering(Interpreter):
         is_tensor = [isinstance(a, IRNode) for a in flat]
         tensor_args = [a for a in flat if isinstance(a, IRNode)]
         other_args = [a for a in flat if not isinstance(a, IRNode)]
-        from . import unbacked as _unbacked
-
-        extra_bindings: dict = {}
         if (
             symbolic_layout is None
             and call_method
@@ -2828,6 +2832,11 @@ class GraphLowering(Interpreter):
             or (target if getattr(target, "_tp_lowering_function", False) else None)
             or find_lowering(name)
         )
+        if lowering is not None:
+            from . import unbacked as _unbacked
+
+            if _unbacked.is_producer_wrapper(target):
+                lowering = None
         if lowering is not None and fallback_node_due_to_unsupported_type(node):
             # A value no kernel here can hold is read or written by this call,
             # so the framework runs the call and the region keeps the rest.
