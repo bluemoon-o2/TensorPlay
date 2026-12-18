@@ -128,6 +128,13 @@ struct Flash_fwd_params : public Qkv_params {
     // the bottom-right one lets it see all of them.
     int causal_diagonal_offset;
 
+    // Some contracts measure causal and local bounds from the top-left corner
+    // even over packed sequences, where each sequence has its own pair of
+    // lengths.  This flag selects that zero diagonal; otherwise a packed call
+    // uses each sequence's key-minus-query difference (the bottom-right corner)
+    // and a batched call uses causal_diagonal_offset.
+    bool causal_diagonal_top_left;
+
     // Random state, stored as an opaque buffer the launch fills in place.
     // We intentionally use an opaque buffer to allow the disabled dropout binary to stay
 

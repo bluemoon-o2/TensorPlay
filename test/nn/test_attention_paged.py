@@ -337,13 +337,15 @@ def test_varlen_attn_paged_cache_and_out_variant(dtype, page_size, causal):
 @CUDA
 @pytest.mark.parametrize("dtype", [tp.float16, tp.bfloat16])
 @pytest.mark.parametrize("causal", [False, True])
-def test_paged_cudnn_forward_fused_and_composite(dtype, causal):
-    # Equal query/key lengths make the cuDNN contract's top-left causal mask
-    # and the flash schedule's bottom-right one agree; the non-causal call
-    # takes the fused paged schedule, while the causal call gathers through
-    # the composite because the cuDNN contract's diagonal is top-left.
+@pytest.mark.parametrize("page_size", [4, 128])
+def test_paged_cudnn_forward_fused_and_composite(dtype, causal, page_size):
+    # Unequal query/key lengths separate the cuDNN contract's top-left causal
+    # diagonal from the flash schedule's bottom-right one.  The 128-row page
+    # walks pages in the fused schedule, while the smaller page gathers
+    # through the composite; both must use the contract's top-left corner.
     case = _make_case(
-        33, [4, 6, 3], [4, 6, 3], heads_q=4, heads_k=2, dim=64, page_size=128,
+        33, [4, 6, 3], [7, 9, 5], heads_q=4, heads_k=2, dim=64,
+        page_size=page_size,
     )
     want = _reference(case, causal=causal, scale=0.2, top_left=True)
     q = _as_tensor(case["q"], "cuda", dtype)

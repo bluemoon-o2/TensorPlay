@@ -100,9 +100,16 @@ __device__ __forceinline__ void compute_dq_dk_dv_1colblock(const Params &params,
     const BlockInfo</*Varlen=*/!Is_even_MN> binfo(params, bidb);
     if (n_block * kBlockN >= binfo.actual_seqlen_k) return;
 
+    // Flash aligns causal and window bounds to the lower-right corner, while
+    // the memory-efficient and cuDNN contracts align them to the upper-left.
+    // Both reduce to a diagonal offset in key coordinates.
+    const int causal_diagonal = params.causal_diagonal_top_left
+        ? 0
+        : binfo.actual_seqlen_k - binfo.actual_seqlen_q;
+
     int m_block_max = cute::ceil_div(binfo.actual_seqlen_q, kBlockM);
     if (Is_local) {
-        m_block_max = std::min(m_block_max, cute::ceil_div((n_block + 1) * kBlockN + binfo.actual_seqlen_q - binfo.actual_seqlen_k + params.window_size_left, kBlockM));
+        m_block_max = std::min(m_block_max, cute::ceil_div((n_block + 1) * kBlockN + params.window_size_left - causal_diagonal, kBlockM));
     }
 
     const index_t row_offset_q = binfo.q_offset(params.q_batch_stride, params.q_row_stride, bidb)
@@ -317,20 +324,13 @@ __device__ __forceinline__ void compute_dq_dk_dv_1colblock(const Params &params,
     int m_block = m_block_max - 1;
     int m_block_min = (!Is_causal && !Is_local)
         ? 0
-        : std::max(0, (n_block * kBlockN + binfo.actual_seqlen_q - binfo.actual_seqlen_k - params.window_size_right) / kBlockM);
-    // If not local, we're guaranteed that m_block_min <= m_block:
-    // We checked earlier that n_block * kBlockN < actual_seqlen_k, so in the causal case,
-    // n_block * kBlockN + binfo.actual_seqlen_q - binfo.actual_seqlen_k < actual_seqlen_q.
-    // So m_block_min <= (actual_seqlen_q - 1) / kBlockM.
-    // Recall that m_block_max = cute::ceil_div(binfo.actual_seqlen_q, kBlockM) = (actual_seqlen_q + kBlockM - 1) / kBlockM.
-    // So m_block_m - 1 = (actual_seqlen_q - 1) / kBlockM.
-    // We conclude that m_block_min <= m_block, so we will always have at least 1 iteration of the for loop.
-    // However, if local, then this possible to have some blocks of K & V not attending to any query.
-    // We might need to exit early and write 0 to dK and dV for those blocks.
-    // Otherwise we get wrong result for the case where we don't enter the for loop.
-    // And we might read OOB elements from gQ and gdO.
-    // This also covers the case where actual_seqlen_q == 0
-    if ((Is_local || !Is_even_MN) && m_block < m_block_min) {
+        : std::max(0, (n_block * kBlockN - causal_diagonal - params.window_size_right) / kBlockM);
+    // A block of K and V can fail to attend to any query: with a local window,
+    // or with a top-left causal diagonal when the key run is longer than the
+    // query run.  Exit early and write zeros to dK and dV for those blocks; the
+    // cleared accumulators are only initialized after this branch, so entering
+    // the epilogue without any iteration would store garbage.
+    if (m_block < m_block_min) {
         const index_t row_offset_dk = binfo.k_offset(params.dk_batch_stride, params.dk_row_stride, bidb)
           + n_block * kBlockN * params.dk_row_stride + bidh * params.dk_head_stride;
         const index_t row_offset_dv = binfo.k_offset(params.dv_batch_stride, params.dv_row_stride, bidb)
@@ -511,24 +511,24 @@ __device__ __forceinline__ void compute_dq_dk_dv_1colblock(const Params &params,
             // TD [2023-08-16]: We need the 2nd condition because if seqlen_q is long and seqlen_k is short
             // (e.g., 256 and 2), the 2nd block of seqlen_q (from 128 to 255), we're not doing causal masking.
             // But we still want to mask out elements beyond actual_seqlen_k.
-            if (m_block * kBlockM < (n_block + 1) * kBlockN + binfo.actual_seqlen_q - binfo.actual_seqlen_k
+            if (m_block * kBlockM < (n_block + 1) * kBlockN - causal_diagonal
                 || (!Is_even_MN && (n_block + 1) * kBlockN >= binfo.actual_seqlen_k)) {
                 FLASH_NAMESPACE::apply_mask_causal(scores, n_block * kBlockN + (tidx / 32 / AtomLayoutMS) * MMA_N_SdP * 16,
                                          binfo.actual_seqlen_k, m_block * kBlockM + get<0>(taccScS_row(0)),
                                          binfo.actual_seqlen_q,
                                          // binfo.actual_seqlen_k, m_block * kBlockM + (tidx / 32) % AtomLayoutMS * 16 + (tidx % 32) / 4,
                                          AtomLayoutMS * 16,
-                                         binfo.actual_seqlen_k - binfo.actual_seqlen_q);
+                                         causal_diagonal);
             }
         } else if (Is_local) {
-            if (m_block * kBlockM < (n_block + 1) * kBlockN + binfo.actual_seqlen_q - binfo.actual_seqlen_k - params.window_size_right
-                || (m_block + 1) * kBlockM >= n_block * kBlockN + binfo.actual_seqlen_q - binfo.actual_seqlen_k + params.window_size_left
+            if (m_block * kBlockM < (n_block + 1) * kBlockN - causal_diagonal - params.window_size_right
+                || (m_block + 1) * kBlockM >= n_block * kBlockN - causal_diagonal + params.window_size_left
                 || (!Is_even_MN && (n_block + 1) * kBlockN >= binfo.actual_seqlen_k)) {
                 FLASH_NAMESPACE::apply_mask_local(scores, n_block * kBlockN + (tidx / 32 / AtomLayoutMS) * MMA_N_SdP * 16,
                                         binfo.actual_seqlen_k, m_block * kBlockM + get<0>(taccScS_row(0)),
                                         binfo.actual_seqlen_q, AtomLayoutMS * 16,
                                         params.window_size_left, params.window_size_right,
-                                        binfo.actual_seqlen_k - binfo.actual_seqlen_q);
+                                        causal_diagonal);
             }
 
         }

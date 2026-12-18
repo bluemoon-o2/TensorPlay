@@ -92,9 +92,11 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
     const BlockInfo</*Varlen=*/!Is_even_MN> binfo(params, bidb);
     if (m_block * kBlockM >= binfo.actual_seqlen_q) return;
 
-    const int causal_diagonal = params.cu_seqlens_q != nullptr
-        ? binfo.actual_seqlen_k - binfo.actual_seqlen_q
-        : params.causal_diagonal_offset;
+    const int causal_diagonal = params.causal_diagonal_top_left
+        ? 0
+        : (params.cu_seqlens_q != nullptr
+               ? binfo.actual_seqlen_k - binfo.actual_seqlen_q
+               : params.causal_diagonal_offset);
 
     const int n_block_min = !Is_local ? 0 : std::max(0, (m_block * kBlockM + causal_diagonal - params.window_size_left) / kBlockN);
     int n_block_max = cute::ceil_div(binfo.actual_seqlen_k, kBlockN);
@@ -541,9 +543,11 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
     // if (threadIdx.x == 0 && blockIdx.y == 1 && blockIdx.z == 0) { printf("params.knew_ptr = %p, seqlen_k_cache + seqlen_knew = %d\n", params.knew_ptr, binfo.seqlen_k_cache + (params.knew_ptr == nullptr ? 0 : params.seqlen_knew)); }
     if (m_block * kBlockM >= binfo.actual_seqlen_q) return;
 
-    const int causal_diagonal = params.cu_seqlens_q != nullptr
-        ? binfo.actual_seqlen_k - binfo.actual_seqlen_q
-        : params.causal_diagonal_offset;
+    const int causal_diagonal = params.causal_diagonal_top_left
+        ? 0
+        : (params.cu_seqlens_q != nullptr
+               ? binfo.actual_seqlen_k - binfo.actual_seqlen_q
+               : params.causal_diagonal_offset);
 
     const int n_blocks_per_split = ((params.seqlen_k + kBlockN - 1) / kBlockN + num_n_splits - 1) / num_n_splits;
     const int n_block_min = !Is_local
