@@ -473,6 +473,76 @@ def test_extents_sized_by_tensor_data_are_read_but_not_decided_on():
         tp_export.export(decides, tp.randn(4, 3))
 
 
+@pytest.mark.parametrize(
+    "fn,make,samples",
+    [
+        (
+            lambda x: (lambda y: y.reshape(y.shape[0], -1))(tp.bincount(x)) + 1,
+            lambda values: (tp.tensor(values, dtype=tp.int64),),
+            ([0, 1, 1, 2, 2, 2], [0, 0, 5, 0, 0, 0]),
+        ),
+        (
+            lambda x: (lambda y: y.reshape(y.shape[0], -1) * 2)(tp.unique(x)),
+            lambda values: (tp.tensor(values, dtype=tp.int64),),
+            ([3, 1, 2, 1, 3, 3], [7, 7, 7, 7, 7, 7]),
+        ),
+        (
+            lambda x: (
+                lambda y: y.reshape(y.shape[0], -1) * 2
+            )(tp.unique_dim(x, 0, True, True, True)[0]),
+            lambda rows: (tp.tensor(rows, dtype=tp.int64),),
+            (
+                [[3, 1], [2, 1], [3, 3]],
+                [[1, 1], [1, 1], [2, 2]],
+            ),
+        ),
+        (
+            lambda x: (
+                lambda y: y.reshape(y.shape[0], -1) * 2
+            )(tp.unique_dim_consecutive(x, 0, True, True)[0]),
+            lambda rows: (tp.tensor(rows, dtype=tp.int64),),
+            (
+                [[3, 1], [2, 1], [3, 3]],
+                [[1, 1], [1, 1], [2, 2]],
+            ),
+        ),
+        (
+            lambda x, r: (
+                lambda y: y.reshape(y.shape[0], -1) * 2
+            )(tp.repeat_interleave(x, r, dim=0)),
+            lambda repeats: (tp.ones(4, 3), tp.tensor(repeats, dtype=tp.int64)),
+            ([1, 2, 0, 3], [1, 0, 1, 0]),
+        ),
+    ],
+    ids=[
+        "bincount",
+        "unique",
+        "unique_dim",
+        "unique_dim_consecutive",
+        "repeat_interleave",
+    ],
+)
+def test_more_producers_size_outputs_from_data_in_export(fn, make, samples):
+    first, second = (make(values) for values in samples)
+    program = tp_export.export(fn, *first)
+    for args in (first, second):
+        expected = fn(*args)
+        actual = program(*args)
+        assert actual.shape == expected.shape
+        assert actual.tolist() == expected.tolist()
+
+
+def test_deciding_on_a_producer_extent_is_refused_in_export():
+    def decides(x):
+        values = tp.unique_dim(x, 0, True, True, True)[0]
+        return values * 2 if values.shape[0] > 1 else values
+
+    with pytest.raises(GraphCaptureError, match="values of a tensor"):
+        tp_export.export(
+            decides, tp.tensor([[3, 1], [2, 1], [3, 3]], dtype=tp.int64)
+        )
+
+
 def test_shape_rules_relate_the_dimensions_they_combine():
     class Add(tp.nn.Module):
         def forward(self, x, y):
