@@ -2461,7 +2461,7 @@ void launch_tp_flash_bwd_dq_dk_dv(
 template <typename ElementT, int D, bool IsDropout, bool IsCausal>
 void launch_tp_flash_bwd(
     ::tensorplay_native_flash::Flash_bwd_params& params,
-    int64_t B, int64_t H, int64_t lq, int64_t lk, bool has_alibi,
+    int64_t B, int64_t H, int64_t lq, int64_t lk, bool has_alibi, bool varlen,
     cudaStream_t stream) {
   using KernelTraits = typename BwdKernelTraitsFor<D, ElementT>::Traits;
   const int m_blocks = static_cast<int>(
@@ -2484,7 +2484,7 @@ void launch_tp_flash_bwd(
     if (has_alibi) {
       launch_tp_flash_bwd_dq_dk_dv<ElementT, D, IsDropout, IsCausal, false,
                                    true, IsSoftcap>(params, grid_n, stream);
-    } else if (lq % KernelTraits::kBlockM == 0 &&
+    } else if (!varlen && lq % KernelTraits::kBlockM == 0 &&
                lk % KernelTraits::kBlockN == 0) {
       launch_tp_flash_bwd_dq_dk_dv<ElementT, D, IsDropout, IsCausal, true,
                                    false, IsSoftcap>(params, grid_n, stream);
@@ -2510,37 +2510,67 @@ void launch_tp_flash_bwd(
   TP_CUDA_CHECK(cudaGetLastError());
 }
 
+// Packed calls read each sequence's extent from cumulative tables and lay the
+// dQ accumulator out with a 128-row gutter per sequence, so the host setup
+// needs the tables and the longest query/key lengths alongside the tensors.
+struct FlashBwdPackedLayout {
+  const int32_t* cu_seqlens_q;
+  const int32_t* cu_seqlens_k;
+  int64_t num_seqs;
+  int64_t max_q;
+  int64_t max_k;
+};
+
 template <typename ElementT, int D, bool IsDropout, bool IsCausal>
 std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute_impl(
     const Tensor& grad_output, const Tensor& query, const Tensor& key,
     const Tensor& value, const Tensor& output, const Tensor& logsumexp,
     double scale, double dropout_p, const Tensor& rng_state,
     const std::optional<Tensor>& alibi_slopes,
-    std::optional<double> softcap) {
-  const int64_t B = query.size(0);
+    std::optional<double> softcap,
+    const FlashBwdPackedLayout* packed_layout = nullptr) {
+  const bool packed = packed_layout != nullptr;
   const int64_t H = query.size(1);
-  const int64_t lq = query.size(2);
-  const int64_t lk = key.size(2);
+  const int64_t Hkv = key.size(1);
+  const int64_t group = H / Hkv;
+  const int64_t B = packed ? packed_layout->num_seqs : query.size(0);
+  const int64_t lq = packed ? packed_layout->max_q : query.size(2);
+  const int64_t lk = packed ? packed_layout->max_k : key.size(2);
+  const int64_t total_q = packed ? query.size(0) : B * lq;
+  const int64_t total_k = packed ? key.size(0) : B * lk;
   // The accumulators the kernels walk over a 128-row pitch, whatever row
   // block height the schedule for this head width runs.
   const int64_t lq_rounded = (lq + 127) / 128 * 128;
   const int64_t lk_rounded = (lk + 127) / 128 * 128;
-
+  auto row_stride = [packed](const Tensor& tensor) {
+    return packed ? tensor.stride(0) : tensor.stride(2);
+  };
   auto feature_contiguous = [](const Tensor& tensor) {
-    return tensor.stride(3) == 1 ? tensor : tensor.contiguous();
+    return tensor.stride(tensor.dim() - 1) == 1 ? tensor : tensor.contiguous();
   };
   Tensor q = feature_contiguous(query);
   Tensor k = feature_contiguous(key);
   Tensor v = feature_contiguous(value);
   Tensor go = feature_contiguous(grad_output);
   Tensor out = feature_contiguous(output);
-  Tensor d_q = Tensor::empty({B, H, lq, D}, query.dtype(), query.device());
-  Tensor d_k = Tensor::empty({B, H, lk, D}, query.dtype(), query.device());
-  Tensor d_v = Tensor::empty({B, H, lk, D}, query.dtype(), query.device());
-  Tensor dq_accum = Tensor::empty(
-      {B, lq_rounded, H, D}, DType::Float32, query.device());
-  Tensor dsoftmax_sum = Tensor::empty(
-      {B, H, lq_rounded}, DType::Float32, query.device());
+  Tensor d_q = packed
+      ? Tensor::empty({total_q, H, D}, query.dtype(), query.device())
+      : Tensor::empty({B, H, lq, D}, query.dtype(), query.device());
+  // Grouped query heads share a key/value head, so each query head writes its
+  // own gradient slot and the group is folded once the kernel has run.
+  Tensor d_k = packed
+      ? Tensor::empty({total_k, H, D}, query.dtype(), query.device())
+      : Tensor::empty({B, H, lk, D}, query.dtype(), query.device());
+  Tensor d_v = packed
+      ? Tensor::empty({total_k, H, D}, query.dtype(), query.device())
+      : Tensor::empty({B, H, lk, D}, query.dtype(), query.device());
+  Tensor dq_accum = packed
+      ? Tensor::empty({total_q + 128 * B, H, D}, DType::Float32,
+                      query.device())
+      : Tensor::empty({B, lq_rounded, H, D}, DType::Float32, query.device());
+  Tensor dsoftmax_sum = packed
+      ? Tensor::empty({H, total_q + 128 * B}, DType::Float32, query.device())
+      : Tensor::empty({B, H, lq_rounded}, DType::Float32, query.device());
 
   ::tensorplay_native_flash::Flash_bwd_params params{};
   params.q_ptr = q.data_ptr();
@@ -2551,24 +2581,24 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute_impl(
   params.q_batch_stride = q.stride(0);
   params.k_batch_stride = k.stride(0);
   params.v_batch_stride = v.stride(0);
-  params.q_row_stride = q.stride(2);
-  params.k_row_stride = k.stride(2);
-  params.v_row_stride = v.stride(2);
+  params.q_row_stride = row_stride(q);
+  params.k_row_stride = row_stride(k);
+  params.v_row_stride = row_stride(v);
   params.q_head_stride = q.stride(1);
   params.k_head_stride = k.stride(1);
   params.v_head_stride = v.stride(1);
   params.o_batch_stride = out.stride(0);
-  params.o_row_stride = out.stride(2);
+  params.o_row_stride = row_stride(out);
   params.o_head_stride = out.stride(1);
   params.h = static_cast<int>(H);
-  params.h_k = static_cast<int>(H);
-  params.h_h_k_ratio = 1;
+  params.h_k = static_cast<int>(Hkv);
+  params.h_h_k_ratio = static_cast<int>(group);
   params.b = static_cast<int>(B);
   params.seqlen_q = static_cast<int>(lq);
   params.seqlen_k = static_cast<int>(lk);
   params.seqlen_q_rounded = static_cast<int>(lq_rounded);
   params.seqlen_k_rounded = static_cast<int>(lk_rounded);
-  params.total_q = static_cast<int>(B * lq);
+  params.total_q = static_cast<int>(total_q);
   params.d = static_cast<int>(D);
   params.d_rounded = static_cast<int>(D);
   if (composite::softcap_active(softcap)) {
@@ -2602,24 +2632,30 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute_impl(
   params.window_size_right = IsCausal ? 0 : -1;
   params.is_bf16 = std::is_same<ElementT, cutlass::bfloat16_t>::value;
   params.is_causal = IsCausal;
-  params.is_seqlens_k_cumulative = false;
+  params.is_seqlens_k_cumulative = packed;
   params.is_rotary_interleaved = false;
   params.num_splits = 1;
-  params.unpadded_lse = false;
+  params.unpadded_lse = packed;
   params.seqlenq_ngroups_swapped = false;
+  params.cu_seqlens_q = packed
+      ? const_cast<int32_t*>(packed_layout->cu_seqlens_q)
+      : nullptr;
+  params.cu_seqlens_k = packed
+      ? const_cast<int32_t*>(packed_layout->cu_seqlens_k)
+      : nullptr;
   params.do_ptr = go.data_ptr();
   params.dq_ptr = d_q.data_ptr();
   params.dk_ptr = d_k.data_ptr();
   params.dv_ptr = d_v.data_ptr();
   params.do_batch_stride = go.stride(0);
-  params.do_row_stride = go.stride(2);
+  params.do_row_stride = row_stride(go);
   params.do_head_stride = go.stride(1);
   params.dq_batch_stride = d_q.stride(0);
   params.dk_batch_stride = d_k.stride(0);
   params.dv_batch_stride = d_v.stride(0);
-  params.dq_row_stride = d_q.stride(2);
-  params.dk_row_stride = d_k.stride(2);
-  params.dv_row_stride = d_v.stride(2);
+  params.dq_row_stride = row_stride(d_q);
+  params.dk_row_stride = row_stride(d_k);
+  params.dv_row_stride = row_stride(d_v);
   params.dq_head_stride = d_q.stride(1);
   params.dk_head_stride = d_k.stride(1);
   params.dv_head_stride = d_v.stride(1);
@@ -2633,8 +2669,21 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute_impl(
 
   const cudaStream_t stream = getCurrentCUDAStream().stream();
   launch_tp_flash_bwd<ElementT, D, IsDropout, IsCausal>(
-      params, B, H, lq, lk, alibi_slopes.has_value(), stream);
-  return {d_q, d_k, d_v};
+      params, B, H, lq, lk, alibi_slopes.has_value(), packed, stream);
+  Tensor d_k_out = d_k;
+  Tensor d_v_out = d_v;
+  if (group > 1) {
+    if (packed) {
+      d_k_out = tpx::ops::sum(
+          tpx::ops::view(d_k, {total_k, Hkv, group, D}), {2}, false);
+      d_v_out = tpx::ops::sum(
+          tpx::ops::view(d_v, {total_k, Hkv, group, D}), {2}, false);
+    } else {
+      d_k_out = composite::attention::fold_heads(d_k, Hkv);
+      d_v_out = composite::attention::fold_heads(d_v, Hkv);
+    }
+  }
+  return {d_q, d_k_out, d_v_out};
 }
 
 // The head width a call asks for picks the schedule its backward runs on.
@@ -2644,28 +2693,29 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute_dispatch(
     const Tensor& value, const Tensor& output, const Tensor& logsumexp,
     int64_t d, double scale, double dropout_p, const Tensor& rng_state,
     const std::optional<Tensor>& alibi_slopes,
-    std::optional<double> softcap = std::nullopt) {
+    std::optional<double> softcap = std::nullopt,
+    const FlashBwdPackedLayout* packed_layout = nullptr) {
   switch (d) {
     case 32:
       return sdpa_flash_backward_cute_impl<ElementT, 32, IsDropout, IsCausal>(
           grad_output, query, key, value, output, logsumexp, scale,
-          dropout_p, rng_state, alibi_slopes, softcap);
+          dropout_p, rng_state, alibi_slopes, softcap, packed_layout);
     case 64:
       return sdpa_flash_backward_cute_impl<ElementT, 64, IsDropout, IsCausal>(
           grad_output, query, key, value, output, logsumexp, scale,
-          dropout_p, rng_state, alibi_slopes, softcap);
+          dropout_p, rng_state, alibi_slopes, softcap, packed_layout);
     case 96:
       return sdpa_flash_backward_cute_impl<ElementT, 96, IsDropout, IsCausal>(
           grad_output, query, key, value, output, logsumexp, scale,
-          dropout_p, rng_state, alibi_slopes, softcap);
+          dropout_p, rng_state, alibi_slopes, softcap, packed_layout);
     case 128:
       return sdpa_flash_backward_cute_impl<ElementT, 128, IsDropout, IsCausal>(
           grad_output, query, key, value, output, logsumexp, scale,
-          dropout_p, rng_state, alibi_slopes, softcap);
+          dropout_p, rng_state, alibi_slopes, softcap, packed_layout);
     case 192:
       return sdpa_flash_backward_cute_impl<ElementT, 192, IsDropout, IsCausal>(
           grad_output, query, key, value, output, logsumexp, scale,
-          dropout_p, rng_state, alibi_slopes, softcap);
+          dropout_p, rng_state, alibi_slopes, softcap, packed_layout);
     case 256:
       // The widest head width's backward tile is one dropout block short of
       // the 16x32 tile the dropout replay walks, so dropout routes to the
@@ -2676,7 +2726,7 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute_dispatch(
       } else {
         return sdpa_flash_backward_cute_impl<ElementT, 256, IsDropout, IsCausal>(
             grad_output, query, key, value, output, logsumexp, scale,
-            dropout_p, rng_state, alibi_slopes, softcap);
+            dropout_p, rng_state, alibi_slopes, softcap, packed_layout);
       }
     default:
       TP_THROW(NotImplementedError,
@@ -3573,8 +3623,9 @@ bool fused_schedule_serves(const Tensor& q, const Tensor& k, const Tensor& v,
 // Whether the keys and values carry fewer heads than the query.  None of these
 // three contracts names grouped heads, but the head counts say so plainly, and
 // reading it here keeps the schedule from being handed a shape it cannot use.
-bool heads_are_grouped(const Tensor& q, const Tensor& k) {
-  return q.size(-3) != k.size(-3);
+bool heads_are_grouped(const Tensor& q, const Tensor& k, bool packed) {
+  const int64_t axis = packed ? 1 : -3;
+  return q.size(axis) != k.size(axis);
 }
 
 Tensor flash_empty_scalar(const Tensor& like) {
@@ -3664,8 +3715,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_cuda(
   // block count.  A packed batch is answered without a cut, so the count is
   // only read on the batched path.
   launch.num_splits = static_cast<int>(num_splits.value_or(0));
-  Tensor out = std::get<0>(
-      sdpa_fused_forward_cuda(q, k, v, launch, scale, heads_are_grouped(q, k)));
+  Tensor out = std::get<0>(sdpa_fused_forward_cuda(
+      q, k, v, launch, scale, heads_are_grouped(q, k, packed)));
   out = restore_output(out, packed, /*sequence_major=*/true, query.size(0),
                        query.size(1), value.size(-1));
   return {out, lse, rng_state, flash_empty_scalar(query), debug_mask};
@@ -3739,7 +3790,8 @@ cudnn_attention_forward_cuda(
   Tensor lse;
   if (compute_logsumexp) launch.lse_out = &lse;
   Tensor out = std::get<0>(sdpa_fused_forward_cuda(
-      query, key, value, launch, scale, heads_are_grouped(query, key)));
+      query, key, value, launch, scale,
+      heads_are_grouped(query, key, packed)));
   out = restore_output(out, packed, /*sequence_major=*/false, query.size(0),
                        query.size(1), value.size(-1));
   if (compute_logsumexp && !packed) lse = lse.unsqueeze(-1);
@@ -3812,8 +3864,8 @@ efficient_attention_forward_cuda(
   }
   Tensor lse;
   if (compute_log_sumexp) launch.lse_out = &lse;
-  Tensor out = std::get<0>(
-      sdpa_fused_forward_cuda(q, k, v, launch, scale, heads_are_grouped(q, k)));
+  Tensor out = std::get<0>(sdpa_fused_forward_cuda(
+      q, k, v, launch, scale, heads_are_grouped(q, k, packed)));
   out = restore_output(out, packed, /*sequence_major=*/true, query.size(0),
                        query.size(1), value.size(-1));
   const int64_t batch = packed ? cu_seqlens_q->size(0) - 1 : query.size(0);
@@ -3863,67 +3915,108 @@ std::tuple<Tensor, Tensor, Tensor> flash_attention_backward_cuda(
   const int64_t right = is_causal ? 0 : window_size_right.value_or(-1);
   const bool plain_window = left < 0 && (right < 0 || right == 0);
   const DType dt = query.dtype();
+  const bool cum_packed = cum_seq_q.defined() && cum_seq_k.defined();
+  const bool cum_partial = cum_seq_q.defined() != cum_seq_k.defined();
+  const bool batched_ok =
+      query.dim() == 4 && key.dim() == 4 && value.dim() == 4 &&
+      query.size(3) == key.size(3) && query.size(3) == value.size(3) &&
+      key.size(2) > 0 && query.size(2) % key.size(2) == 0 &&
+      key.shape() == value.shape() && query.shape() == out.shape() &&
+      query.shape() == grad_out.shape() && query.size(0) > 0 &&
+      query.size(1) > 0 && query.size(2) > 0 &&
+      logsumexp.dim() == 3 &&
+      logsumexp.numel() == query.size(0) * query.size(1) * query.size(2);
+  const bool packed_ok =
+      query.dim() == 3 && key.dim() == 3 && value.dim() == 3 &&
+      query.size(2) == key.size(2) && query.size(2) == value.size(2) &&
+      key.size(1) > 0 && query.size(1) % key.size(1) == 0 &&
+      key.shape() == value.shape() && query.shape() == out.shape() &&
+      query.shape() == grad_out.shape() && query.size(0) > 0 &&
+      query.size(1) > 0 && key.size(0) > 0 && max_q > 0 && max_k > 0 &&
+      cum_seq_q.dtype() == DType::Int32 && cum_seq_k.dtype() == DType::Int32 &&
+      cum_seq_q.dim() == 1 && cum_seq_k.dim() == 1 &&
+      cum_seq_q.size(0) >= 2 && cum_seq_q.is_contiguous() &&
+      cum_seq_k.is_contiguous() &&
+      cum_seq_k.size(0) == cum_seq_q.size(0) &&
+      logsumexp.dim() == 2 && logsumexp.size(0) == query.size(1) &&
+      logsumexp.size(1) == query.size(0);
   const bool fused =
-      grad_out.defined() && !cum_seq_q.defined() &&
-      plain_window && query.dim() == 4 && key.dim() == 4 && value.dim() == 4 &&
+      grad_out.defined() && !cum_partial && plain_window &&
       (dt == DType::Float16 || dt == DType::BFloat16) && key.dtype() == dt &&
       value.dtype() == dt && grad_out.dtype() == dt && out.dtype() == dt &&
-      query.size(3) == key.size(3) && query.size(3) == value.size(3) &&
-      query.size(2) == key.size(2) &&
-      key.shape() == value.shape() && query.shape() == out.shape() &&
-      query.shape() == grad_out.shape() && query.size(2) > 0 &&
-      query.size(1) > 0 && key.size(1) > 0 &&
       logsumexp.dtype() == DType::Float32 && logsumexp.is_contiguous() &&
-      logsumexp.numel() == query.size(0) * query.size(1) * query.size(2);
+      (cum_packed ? packed_ok : batched_ok);
   if (fused) {
+    const int64_t head_dim = cum_packed ? query.size(2) : query.size(3);
     int major = 0;
     TP_CUDA_CHECK(cudaDeviceGetAttribute(
         &major, cudaDevAttrComputeCapabilityMajor,
         getCurrentCUDAStream().device_index()));
-    if (major >= 8 && flash_bwd_schedule_serves(query.size(3)) &&
-        (!dropout_active || query.size(3) != 256)) {
+    if (major >= 8 && flash_bwd_schedule_serves(head_dim) &&
+        (!dropout_active || head_dim != 256)) {
       const bool causal = right == 0;
-      const double s = composite::attention::resolve_scale(scale, query.size(3));
-      Tensor go = grad_out.transpose(1, 2), q = query.transpose(1, 2);
-      Tensor k = key.transpose(1, 2), v = value.transpose(1, 2);
-      Tensor o = out.transpose(1, 2);
+      const double s = composite::attention::resolve_scale(scale, head_dim);
+      Tensor go, q, k, v, o;
+      FlashBwdPackedLayout layout{};
+      const FlashBwdPackedLayout* packed_layout = nullptr;
+      if (cum_packed) {
+        q = query;
+        k = key;
+        v = value;
+        o = out;
+        go = grad_out;
+        layout.cu_seqlens_q = cum_seq_q.data_ptr<int32_t>();
+        layout.cu_seqlens_k = cum_seq_k.data_ptr<int32_t>();
+        layout.num_seqs = cum_seq_q.size(0) - 1;
+        layout.max_q = max_q;
+        layout.max_k = max_k;
+        packed_layout = &layout;
+      } else {
+        go = grad_out.transpose(1, 2);
+        q = query.transpose(1, 2);
+        k = key.transpose(1, 2);
+        v = value.transpose(1, 2);
+        o = out.transpose(1, 2);
+      }
       std::tuple<Tensor, Tensor, Tensor> grads;
       if (dropout_active) {
         if (dt == DType::Float16) {
           grads = causal
               ? sdpa_flash_backward_cute_dispatch<cutlass::half_t, true, true>(
-                    go, q, k, v, o, logsumexp, query.size(3), s, dropout_p,
-                    rng_state, alibi_slopes, softcap)
+                    go, q, k, v, o, logsumexp, head_dim, s, dropout_p,
+                    rng_state, alibi_slopes, softcap, packed_layout)
               : sdpa_flash_backward_cute_dispatch<cutlass::half_t, true, false>(
-                    go, q, k, v, o, logsumexp, query.size(3), s, dropout_p,
-                    rng_state, alibi_slopes, softcap);
+                    go, q, k, v, o, logsumexp, head_dim, s, dropout_p,
+                    rng_state, alibi_slopes, softcap, packed_layout);
         } else {
           grads = causal
               ? sdpa_flash_backward_cute_dispatch<cutlass::bfloat16_t, true, true>(
-                    go, q, k, v, o, logsumexp, query.size(3), s, dropout_p,
-                    rng_state, alibi_slopes, softcap)
+                    go, q, k, v, o, logsumexp, head_dim, s, dropout_p,
+                    rng_state, alibi_slopes, softcap, packed_layout)
               : sdpa_flash_backward_cute_dispatch<cutlass::bfloat16_t, true, false>(
-                    go, q, k, v, o, logsumexp, query.size(3), s, dropout_p,
-                    rng_state, alibi_slopes, softcap);
+                    go, q, k, v, o, logsumexp, head_dim, s, dropout_p,
+                    rng_state, alibi_slopes, softcap, packed_layout);
         }
       } else if (dt == DType::Float16) {
         grads = causal
             ? sdpa_flash_backward_cute_dispatch<cutlass::half_t, false, true>(
-                  go, q, k, v, o, logsumexp, query.size(3), s, 0.0, rng_state,
-                  alibi_slopes, softcap)
+                  go, q, k, v, o, logsumexp, head_dim, s, 0.0, rng_state,
+                  alibi_slopes, softcap, packed_layout)
             : sdpa_flash_backward_cute_dispatch<cutlass::half_t, false, false>(
-                  go, q, k, v, o, logsumexp, query.size(3), s, 0.0, rng_state,
-                  alibi_slopes, softcap);
+                  go, q, k, v, o, logsumexp, head_dim, s, 0.0, rng_state,
+                  alibi_slopes, softcap, packed_layout);
       } else {
         grads = causal
             ? sdpa_flash_backward_cute_dispatch<cutlass::bfloat16_t, false, true>(
-                  go, q, k, v, o, logsumexp, query.size(3), s, 0.0, rng_state,
-                  alibi_slopes, softcap)
+                  go, q, k, v, o, logsumexp, head_dim, s, 0.0, rng_state,
+                  alibi_slopes, softcap, packed_layout)
             : sdpa_flash_backward_cute_dispatch<cutlass::bfloat16_t, false, false>(
-                  go, q, k, v, o, logsumexp, query.size(3), s, 0.0, rng_state,
-                  alibi_slopes, softcap);
+                  go, q, k, v, o, logsumexp, head_dim, s, 0.0, rng_state,
+                  alibi_slopes, softcap, packed_layout);
       }
-      return {std::get<0>(grads).transpose(1, 2), std::get<1>(grads).transpose(1, 2),
+      if (cum_packed) return grads;
+      return {std::get<0>(grads).transpose(1, 2),
+              std::get<1>(grads).transpose(1, 2),
               std::get<2>(grads).transpose(1, 2)};
     }
   }

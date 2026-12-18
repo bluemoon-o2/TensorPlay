@@ -207,7 +207,7 @@ def test_native_flash_wide_heads_alibi_backward(dtype, causal, width):
 
 
 @pytest.mark.parametrize("dtype", [tp.float16, tp.bfloat16])
-def test_native_flash_alibi_composite_grouped_and_packed_backward(dtype):
+def test_native_flash_alibi_grouped_and_packed_backward(dtype):
     tp.manual_seed(61)
     batch, length_q, length_k, heads_q, heads_k, width = 2, 17, 23, 4, 2, 64
     q, k, v = (
@@ -305,6 +305,67 @@ def test_native_flash_alibi_composite_grouped_and_packed_backward(dtype):
                 actual[start:stop].double() - expected.squeeze(0)
             ).abs().max().item()
             assert error < backward_tol, ("packed", index, name, error)
+        start = stop
+
+
+@pytest.mark.parametrize("dtype", [tp.float16, tp.bfloat16])
+def test_native_flash_alibi_packed_grouped_backward(dtype):
+    tp.manual_seed(63)
+    lengths = [5, 9, 4]
+    total = sum(lengths)
+    heads_q, heads_k, width = 4, 2, 64
+    group = heads_q // heads_k
+    q, k, v = (
+        (tp.randn(total, heads, width, device="cuda") * 0.2)
+        .to(dtype)
+        .requires_grad_(True)
+        for heads in (heads_q, heads_k, heads_k)
+    )
+    bounds = tp.tensor([0, 5, 14, 18], dtype=tp.int32)
+    slopes = (tp.rand(len(lengths), heads_q, device="cuda") + 0.05) * 0.1
+    out = tp.ops.tp._flash_attention_forward(
+        q, k, v, bounds, bounds, max(lengths), max(lengths), 0.0, True, False,
+        scale=0.13, alibi_slopes=slopes,
+    )[0]
+    grad = tp.randn_like(out).detach()
+    got = tp.autograd.grad(out, (q, k, v), grad)
+    forward_tol = 0.03 if dtype == tp.float16 else 0.06
+    backward_tol = 0.05 if dtype == tp.float16 else 0.12
+    start = 0
+    for index, length in enumerate(lengths):
+        stop = start + length
+        qr = q.detach()[start:stop].unsqueeze(0).double().requires_grad_(True)
+        k_exp = (
+            tp.repeat_interleave(k.detach()[start:stop].unsqueeze(0).double(), group, dim=2)
+            .detach()
+            .requires_grad_(True)
+        )
+        v_exp = (
+            tp.repeat_interleave(v.detach()[start:stop].unsqueeze(0).double(), group, dim=2)
+            .detach()
+            .requires_grad_(True)
+        )
+        want = _reference(
+            qr, k_exp, v_exp, causal=True, slopes=slopes[index], scale=0.13,
+        )
+        error = (
+            out[start:stop].double() - want.squeeze(0).transpose(0, 1)
+        ).abs().max().item()
+        assert error < forward_tol, ("packed grouped forward", index, error)
+        ref_q, ref_k, ref_v = tp.autograd.grad(
+            want, (qr, k_exp, v_exp),
+            grad[start:stop].unsqueeze(0).transpose(1, 2).double(),
+        )
+        fold = [1, length, heads_k, group, width]
+        ref_k = ref_k.reshape(fold).sum(3)
+        ref_v = ref_v.reshape(fold).sum(3)
+        for name, actual, expected in (
+            ("q", got[0][start:stop].double(), ref_q.squeeze(0)),
+            ("k", got[1][start:stop].double(), ref_k.squeeze(0)),
+            ("v", got[2][start:stop].double(), ref_v.squeeze(0)),
+        ):
+            error = (actual - expected).abs().max().item()
+            assert error < backward_tol, ("packed grouped", index, name, error)
         start = stop
 
 

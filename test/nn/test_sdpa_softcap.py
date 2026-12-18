@@ -284,3 +284,64 @@ def test_cuda_private_flash_attention_softcap_roundtrip(dialect):
         )
     ]
     _check(got, want, tol)
+
+
+@CUDA
+@pytest.mark.parametrize("dialect", ["half", "bfloat"])
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("causal", [False, True])
+def test_cuda_private_flash_softcap_grouped_backward(dialect, packed, causal):
+    dtype = tp.float16 if dialect == "half" else tp.bfloat16
+    _, q, k, v, g = _inputs(
+        92, batch=2, heads=4, kv_heads=2, tq=7, skv=7, dim=64)
+    want = _reference(q, k, v, g, causal, None, 0.3, 2.5)
+    tol = 3e-2 if dtype == tp.float16 else 8e-2
+
+    if not packed:
+        qf, kf, vf, gf = (x.transpose(0, 2, 1, 3) for x in (q, k, v, g))
+        tq = tp.tensor(qf).to("cuda").to(dtype).requires_grad_(True)
+        tk = tp.tensor(kf).to("cuda").to(dtype).requires_grad_(True)
+        tv = tp.tensor(vf).to("cuda").to(dtype).requires_grad_(True)
+        out = tp.ops.tp._flash_attention_forward(
+            tq, tk, tv, None, None, 7, 7, 0.0, causal, False,
+            scale=0.3, softcap=2.5)[0]
+        d_q, d_k, d_v = tp.autograd.grad(
+            out, (tq, tk, tv), tp.tensor(gf).to("cuda").to(dtype))
+        got = [
+            x.transpose(1, 2).detach().double().cpu().numpy()
+            for x in (out, d_q, d_k, d_v)
+        ]
+        _check(got, want, tol)
+        return
+
+    total = q.shape[0] * q.shape[2]
+    qp = q.transpose(0, 2, 1, 3).reshape(total, 4, 64)
+    kp = k.transpose(0, 2, 1, 3).reshape(total, 2, 64)
+    vp = v.transpose(0, 2, 1, 3).reshape(total, 2, 64)
+    gp = g.transpose(0, 2, 1, 3).reshape(total, 4, 64)
+    bounds = tp.tensor([0, 7, total], dtype=tp.int32, device="cuda")
+    tq = tp.tensor(qp).to("cuda").to(dtype).requires_grad_(True)
+    tk = tp.tensor(kp).to("cuda").to(dtype).requires_grad_(True)
+    tv = tp.tensor(vp).to("cuda").to(dtype).requires_grad_(True)
+    out = tp.ops.tp._flash_attention_forward(
+        tq, tk, tv, bounds, bounds, 7, 7, 0.0, causal, False,
+        scale=0.3, softcap=2.5)[0]
+    d_q, d_k, d_v = tp.autograd.grad(
+        out, (tq, tk, tv), tp.tensor(gp).to("cuda").to(dtype))
+    got = [x.detach().double().cpu().numpy() for x in (out, d_q, d_k, d_v)]
+    flat_want = [
+        want[0].transpose(0, 2, 1, 3).reshape(total, 4, 64),
+        want[1].transpose(0, 2, 1, 3).reshape(total, 4, 64),
+        want[2].transpose(0, 2, 1, 3).reshape(total, 2, 64),
+        want[3].transpose(0, 2, 1, 3).reshape(total, 2, 64),
+    ]
+    for i in range(2):
+        start, stop = i * 7, (i + 1) * 7
+        for name, actual, expected in zip(
+            ("out", "dq", "dk", "dv"), got, flat_want
+        ):
+            error = (
+                np.abs(actual[start:stop] - expected[start:stop]).max()
+                / max(1.0, np.abs(expected[start:stop]).max())
+            )
+            assert error < tol, (name, i, error)
