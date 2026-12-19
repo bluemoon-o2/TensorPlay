@@ -2344,6 +2344,13 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_from_lse(
   return {restored(d_q), restored(d_k), restored(d_v)};
 }
 
+#if defined(TP_HAS_NATIVE_CUTE_FLASH)
+std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_backward_cuda(
+    const Tensor& grad_output, const Tensor& query, const Tensor& key,
+    const Tensor& value, bool is_causal, std::optional<double> scale,
+    bool enable_gqa, std::optional<double> softcap);
+#endif
+
 std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cuda(
     const Tensor& grad_output, const Tensor& query, const Tensor& key,
     const Tensor& value, const std::optional<Tensor>& attn_mask, double dropout_p,
@@ -2353,6 +2360,19 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cuda(
     TP_THROW(RuntimeError, "sdpa backward: q/k/v/grad_output must be 4D");
   }
   composite::check_softcap_dropout(softcap, dropout_p);
+#if defined(TP_HAS_NATIVE_CUTE_FLASH)
+  // The public forward already hands fp16/bf16 calls with grouped heads, a
+  // rectangular context, an explicit scale or a softcap to the fused schedule.
+  // Its backward recomputes the saved output and row constant and runs the
+  // same shared kernel, so the score matrix is never materialized in either
+  // direction.  Masked and dropped calls keep the composed path because the
+  // public backward signature does not carry the forward's dropout mask.
+  if (!attn_mask.has_value() && dropout_p == 0.0) {
+    auto fused = try_sdpa_backward_cuda(
+        grad_output, query, key, value, is_causal, scale, enable_gqa, softcap);
+    if (fused.has_value()) return *fused;
+  }
+#endif
   if (attn_mask.has_value() || dropout_p != 0.0 || scale.has_value() ||
       enable_gqa || composite::softcap_active(softcap)) {
     return composite::sdpa_math_backward_composite(
@@ -4271,6 +4291,73 @@ try_flash_attention_backward_cuda(
   return std::make_tuple(std::get<0>(grads).transpose(1, 2),
                          std::get<1>(grads).transpose(1, 2),
                          std::get<2>(grads).transpose(1, 2));
+}
+
+// Shared fused backward for the public scaled-dot-product entry point.  The
+// forward route for fp16/bf16 calls without a mask or dropout is the same
+// fused schedule, so recomputing its output and log-sum-exp here is
+// deterministic and lets backward read the probabilities from that constant
+// without materializing the score matrix.  The public contract aligns causal
+// bounds to the upper-left corner, which is the diagonal passed through.
+std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_backward_cuda(
+    const Tensor& grad_output, const Tensor& query, const Tensor& key,
+    const Tensor& value, bool is_causal, std::optional<double> scale,
+    bool enable_gqa, std::optional<double> softcap) {
+  const DType dt = query.dtype();
+  if (dt != DType::Float16 && dt != DType::BFloat16) return std::nullopt;
+  if (key.dtype() != dt || value.dtype() != dt || grad_output.dtype() != dt) {
+    return std::nullopt;
+  }
+  if (query.dim() != 4 || key.dim() != 4 || value.dim() != 4 ||
+      grad_output.dim() != 4) {
+    return std::nullopt;
+  }
+  const int64_t B = query.size(0), Hq = query.size(1);
+  const int64_t Tq = query.size(2), D = query.size(3);
+  const int64_t Hkv = key.size(1), Tk = key.size(2);
+  if (B <= 0 || Hq <= 0 || Hkv <= 0 || Tq <= 0 || Tk <= 0 || D <= 0) {
+    return std::nullopt;
+  }
+  if (key.size(0) != B || value.size(0) != B || value.size(1) != Hkv ||
+      value.size(2) != Tk || key.size(3) != D || value.size(3) != D) {
+    return std::nullopt;
+  }
+  if (grad_output.size(0) != B || grad_output.size(1) != Hq ||
+      grad_output.size(2) != Tq || grad_output.size(3) != D) {
+    return std::nullopt;
+  }
+  if (enable_gqa ? (Hq % Hkv != 0) : (Hq != Hkv)) return std::nullopt;
+  if (key.device() != query.device() || value.device() != query.device() ||
+      grad_output.device() != query.device()) {
+    return std::nullopt;
+  }
+  if (!flash_bwd_schedule_serves(D)) return std::nullopt;
+  int major = 0;
+  TP_CUDA_CHECK(cudaDeviceGetAttribute(
+      &major, cudaDevAttrComputeCapabilityMajor,
+      getCurrentCUDAStream().device_index()));
+  if (major < 8) return std::nullopt;
+
+  SdpaFusedLaunch launch;
+  launch.window_right = is_causal ? 0 : -1;
+  launch.causal_diagonal_top_left = true;
+  launch.softcap = softcap;
+  Tensor lse;
+  launch.lse_out = &lse;
+  Tensor out = std::get<0>(
+      sdpa_fused_forward_cuda(query, key, value, launch, scale, enable_gqa));
+  // The shared backward takes the flash/sequence-major layout; the public
+  // entry point is head-major, so the operands and the returned gradients are
+  // transposed around the call.
+  auto fused = try_flash_attention_backward_cuda(
+      grad_output.transpose(1, 2), query.transpose(1, 2), key.transpose(1, 2),
+      value.transpose(1, 2), out.transpose(1, 2), lse, Tensor(), Tensor(),
+      Tq, Tk, 0.0, is_causal, Tensor(), scale, std::nullopt, std::nullopt,
+      std::nullopt, softcap, /*causal_diagonal_top_left=*/true);
+  if (!fused.has_value()) return std::nullopt;
+  return std::make_tuple(std::get<0>(*fused).transpose(1, 2),
+                         std::get<1>(*fused).transpose(1, 2),
+                         std::get<2>(*fused).transpose(1, 2));
 }
 
 // `_flash_attention_backward`: the fused backward serves the half-precision
