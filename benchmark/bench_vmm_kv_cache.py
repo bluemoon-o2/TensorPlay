@@ -53,6 +53,17 @@ SCENARIOS = [
         "block_size": 128,
     },
     {
+        "name": "shared_prefix_b8_p2048_verify2",
+        "batch_size": 8,
+        "prefix_len": 2048,
+        "suffix_len": 128,
+        "query_len": 2,
+        "kv_heads": 8,
+        "q_heads": 32,
+        "head_dim": 128,
+        "block_size": 128,
+    },
+    {
         "name": "shared_prefix_b8_p2048_verify4",
         "batch_size": 8,
         "prefix_len": 2048,
@@ -64,11 +75,44 @@ SCENARIOS = [
         "block_size": 128,
     },
     {
+        "name": "shared_prefix_b8_p2048_verify8",
+        "batch_size": 8,
+        "prefix_len": 2048,
+        "suffix_len": 128,
+        "query_len": 8,
+        "kv_heads": 8,
+        "q_heads": 32,
+        "head_dim": 128,
+        "block_size": 128,
+    },
+    {
+        "name": "shared_prefix_b16_p4096_verify2",
+        "batch_size": 16,
+        "prefix_len": 4096,
+        "suffix_len": 128,
+        "query_len": 2,
+        "kv_heads": 8,
+        "q_heads": 32,
+        "head_dim": 128,
+        "block_size": 128,
+    },
+    {
         "name": "shared_prefix_b16_p4096_verify4",
         "batch_size": 16,
         "prefix_len": 4096,
         "suffix_len": 128,
         "query_len": 4,
+        "kv_heads": 8,
+        "q_heads": 32,
+        "head_dim": 128,
+        "block_size": 128,
+    },
+    {
+        "name": "shared_prefix_b16_p4096_verify8",
+        "batch_size": 16,
+        "prefix_len": 4096,
+        "suffix_len": 128,
+        "query_len": 8,
         "kv_heads": 8,
         "q_heads": 32,
         "head_dim": 128,
@@ -398,11 +442,13 @@ def measure_decode_loop(
     steps: int,
     reps: int,
 ) -> dict[str, Any]:
-    """Time an incremental decode loop: each step writes one new token per
-    row, then runs a one-token attention step.  The VMM cache starts with the
-    shared prefix and initial suffix already populated; reference baselines use
-    a preallocated dense per-row KV cache and a shared-prefix cache that cats
-    prefix and suffix each step."""
+    """Time an incremental decode loop.  Each step appends ``Q`` new tokens
+    per row and runs one attention step over ``Q`` queries, where ``Q`` is the
+    scenario ``query_len`` (1 for plain decode, 4 for speculative
+    verification blocks).  The VMM cache starts with the shared prefix and
+    initial suffix populated; reference baselines use a preallocated dense
+    per-row KV cache and a shared-prefix cache that cats prefix and suffix
+    every step."""
     B = int(case["batch_size"])
     P = int(case["prefix_len"])
     S = int(case["suffix_len"])
@@ -411,27 +457,29 @@ def measure_decode_loop(
     D = int(case["head_dim"])
     T = P + S
     block = int(case["block_size"])
+    Q = int(case.get("query_len", 1))
+    stream = steps * Q
     scale = 1.0 / math.sqrt(D)
     device = inputs["device"]
     dtype = inputs["dtype"]
     enable_gqa = Hq != Hkv
     torch.manual_seed(17)
     k_steps = [
-        torch.randn(B, Hkv, 1, D, device=device, dtype=dtype) * 0.2
+        torch.randn(B, Hkv, Q, D, device=device, dtype=dtype) * 0.2
         for _ in range(steps)
     ]
     v_steps = [
-        torch.randn(B, Hkv, 1, D, device=device, dtype=dtype) * 0.2
+        torch.randn(B, Hkv, Q, D, device=device, dtype=dtype) * 0.2
         for _ in range(steps)
     ]
     q_steps = [
-        torch.randn(B, Hq, 1, D, device=device, dtype=dtype) * 0.3
+        torch.randn(B, Hq, Q, D, device=device, dtype=dtype) * 0.3
         for _ in range(steps)
     ]
     k_steps_tp = [to_tp(tensor) for tensor in k_steps]
     v_steps_tp = [to_tp(tensor) for tensor in v_steps]
     q_steps_tp = [to_tp(tensor) for tensor in q_steps]
-    extra_pages = (steps + block - 1) // block + 1
+    extra_pages = (stream + block - 1) // block + 1
 
     # Warm the kernels and VMM plans on a throwaway cache.
     warm_cache = make_vmm_cache(
@@ -441,7 +489,7 @@ def measure_decode_loop(
         warm_cache.append(k_steps_tp[i], v_steps_tp[i])
         warm_cache.attention(
             q_steps_tp[i], scale=scale, window_size=(-1, 0),
-            max_k=T + steps,
+            max_k=T + stream,
         )
     torch.cuda.synchronize()
     del warm_cache
@@ -462,7 +510,7 @@ def measure_decode_loop(
             cache.append(k_steps_tp[i], v_steps_tp[i])
             out = cache.attention(
                 q_steps_tp[i], scale=scale, window_size=(-1, 0),
-                max_k=T + steps,
+                max_k=T + stream,
             )
         end.record()
         torch.cuda.synchronize()
@@ -472,7 +520,7 @@ def measure_decode_loop(
         del cache
 
     # Preallocated dense per-row KV cache baseline.
-    max_t = T + steps
+    max_t = T + stream
     k_dense = torch.empty(B, Hkv, max_t, D, device=device, dtype=dtype)
     v_dense = torch.empty_like(k_dense)
     k_dense[:, :, :T].copy_(
@@ -488,9 +536,9 @@ def measure_decode_loop(
         )
     )
     for i in range(min(3, steps)):
-        F.scaled_dot_product_attention(
+        reference_sdpa(
             q_steps[i], k_dense[:, :, :T], v_dense[:, :, :T],
-            scale=scale, enable_gqa=enable_gqa,
+            query_len=Q, seq_len=T, scale=scale, enable_gqa=enable_gqa,
         )
     dense_samples: list[float] = []
     dense_last_out = None
@@ -501,12 +549,17 @@ def measure_decode_loop(
         start.record()
         out = None
         for i in range(steps):
-            pos = T + i
-            k_dense[:, :, pos : pos + 1].copy_(k_steps[i])
-            v_dense[:, :, pos : pos + 1].copy_(v_steps[i])
-            out = F.scaled_dot_product_attention(
-                q_steps[i], k_dense[:, :, : pos + 1], v_dense[:, :, : pos + 1],
-                scale=scale, enable_gqa=enable_gqa,
+            pos = T + i * Q
+            k_dense[:, :, pos : pos + Q].copy_(k_steps[i])
+            v_dense[:, :, pos : pos + Q].copy_(v_steps[i])
+            out = reference_sdpa(
+                q_steps[i],
+                k_dense[:, :, : pos + Q],
+                v_dense[:, :, : pos + Q],
+                query_len=Q,
+                seq_len=pos + Q,
+                scale=scale,
+                enable_gqa=enable_gqa,
             )
         end.record()
         torch.cuda.synchronize()
@@ -517,7 +570,7 @@ def measure_decode_loop(
     )
 
     # Shared-prefix baseline that cats prefix and suffix every step.
-    max_s = S + steps
+    max_s = S + stream
     k_suffix_buf = torch.empty(B, Hkv, max_s, D, device=device, dtype=dtype)
     v_suffix_buf = torch.empty_like(k_suffix_buf)
     k_suffix_buf[:, :, :S].copy_(inputs["k_suffix"])
@@ -525,10 +578,11 @@ def measure_decode_loop(
     k_pre = inputs["k_prefix"].expand(B, -1, -1, -1)
     v_pre = inputs["v_prefix"].expand(B, -1, -1, -1)
     for i in range(min(3, steps)):
-        k_cat = torch.cat([k_pre, k_suffix_buf[:, :, : S + i + 1]], dim=2)
-        v_cat = torch.cat([v_pre, v_suffix_buf[:, :, : S + i + 1]], dim=2)
-        F.scaled_dot_product_attention(
-            q_steps[i], k_cat, v_cat, scale=scale, enable_gqa=enable_gqa,
+        k_cat = torch.cat([k_pre, k_suffix_buf[:, :, :S]], dim=2)
+        v_cat = torch.cat([v_pre, v_suffix_buf[:, :, :S]], dim=2)
+        reference_sdpa(
+            q_steps[i], k_cat, v_cat,
+            query_len=Q, seq_len=T, scale=scale, enable_gqa=enable_gqa,
         )
     cat_samples: list[float] = []
     for _ in range(reps):
@@ -537,13 +591,15 @@ def measure_decode_loop(
         end = torch.cuda.Event(enable_timing=True)
         start.record()
         for i in range(steps):
-            pos = S + i
-            k_suffix_buf[:, :, pos : pos + 1].copy_(k_steps[i])
-            v_suffix_buf[:, :, pos : pos + 1].copy_(v_steps[i])
-            k_cat = torch.cat([k_pre, k_suffix_buf[:, :, : pos + 1]], dim=2)
-            v_cat = torch.cat([v_pre, v_suffix_buf[:, :, : pos + 1]], dim=2)
-            F.scaled_dot_product_attention(
-                q_steps[i], k_cat, v_cat, scale=scale, enable_gqa=enable_gqa,
+            pos = S + i * Q
+            k_suffix_buf[:, :, pos : pos + Q].copy_(k_steps[i])
+            v_suffix_buf[:, :, pos : pos + Q].copy_(v_steps[i])
+            k_cat = torch.cat([k_pre, k_suffix_buf[:, :, : pos + Q]], dim=2)
+            v_cat = torch.cat([v_pre, v_suffix_buf[:, :, : pos + Q]], dim=2)
+            reference_sdpa(
+                q_steps[i], k_cat, v_cat,
+                query_len=Q, seq_len=P + pos + Q, scale=scale,
+                enable_gqa=enable_gqa,
             )
         end.record()
         torch.cuda.synchronize()
@@ -557,6 +613,7 @@ def measure_decode_loop(
             "samples_ms": [float(value) for value in samples],
             "us_per_step": float(median_ms / steps * 1000.0),
             "steps_per_second": float(steps / (median_ms / 1000.0)),
+            "tokens_per_second": float(stream / (median_ms / 1000.0)),
         }
 
     vmm_loop = loop_stats(vmm_samples)
@@ -566,6 +623,8 @@ def measure_decode_loop(
         "steps": steps,
         "reps": reps,
         "batch_size": B,
+        "tokens_per_step": Q,
+        "total_tokens_per_row": stream,
         "vmm": {
             **vmm_loop,
             "mapped_bytes_after": vmm_last_mapped,
@@ -589,7 +648,6 @@ def measure_decode_loop(
         ),
         "output_error_vs_dense": error_metrics(vmm_last_out, dense_last_out),
     }
-
 
 def run_scenario(
     case: dict[str, Any],
@@ -844,7 +902,7 @@ def run_scenario(
             )
         }
 
-    if not skip_reference and Q == 1 and loop_steps > 0:
+    if not skip_reference and loop_steps > 0:
         torch.cuda.empty_cache()
         result["decode_loop"] = measure_decode_loop(
             case, inputs, steps=loop_steps, reps=loop_reps
@@ -949,7 +1007,8 @@ def main() -> None:
         if "decode_loop" in result:
             loop = result["decode_loop"]
             print(
-                f"  decode loop ({loop['steps']} steps): vmm="
+                f"  decode loop ({loop['steps']} steps x q="
+                f"{loop['tokens_per_step']}): vmm="
                 f"{loop['vmm']['us_per_step']:.1f} us/step "
                 f"dense={loop['reference_dense_static']['us_per_step']:.1f} "
                 f"shared-cat={loop['reference_shared_cat']['us_per_step']:.1f} "

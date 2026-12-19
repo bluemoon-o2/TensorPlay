@@ -631,13 +631,12 @@ class VMMPagedCache(Cache):
         flat_v = state.v_pool.view(
             self.num_pages * self.block_size, self.num_kv_heads, self.head_dim
         )
-        fast_single = (
-            seq == 1
-            and len(rows) == self.batch_size
-            and rows == list(range(self.batch_size))
-            and len(set(starts)) == 1
+        fast_contiguous = (
+            all_rows_append
+            and seq <= self.block_size
+            and starts[0] % self.block_size + seq <= self.block_size
         )
-        if fast_single:
+        if fast_contiguous:
             start = starts[0]
             logical_block = start // self.block_size
             offset = start % self.block_size
@@ -662,15 +661,30 @@ class VMMPagedCache(Cache):
                 state.slot_table = (meta, slot_table)
             else:
                 slot_table = cached[1]
-            slots = slot_table[offset]
-            flat_k.index_copy_(
-                0, slots, key.reshape(self.batch_size, self.num_kv_heads, self.head_dim)
-            )
-            flat_v.index_copy_(
-                0,
-                slots,
-                value.reshape(self.batch_size, self.num_kv_heads, self.head_dim),
-            )
+            if seq == 1:
+                slots = slot_table[offset]
+                source_k = key.reshape(
+                    self.batch_size, self.num_kv_heads, self.head_dim
+                )
+                source_v = value.reshape(
+                    self.batch_size, self.num_kv_heads, self.head_dim
+                )
+            else:
+                slots = (
+                    slot_table[offset : offset + seq]
+                    .permute(1, 0)
+                    .contiguous()
+                    .reshape(-1)
+                )
+                shape = (
+                    self.batch_size * seq,
+                    self.num_kv_heads,
+                    self.head_dim,
+                )
+                source_k = key.permute(0, 2, 1, 3).contiguous().reshape(shape)
+                source_v = value.permute(0, 2, 1, 3).contiguous().reshape(shape)
+            flat_k.index_copy_(0, slots, source_k)
+            flat_v.index_copy_(0, slots, source_v)
             state.seqused.fill_(state.seq_lens[0])
             return
 
@@ -977,9 +991,14 @@ class VMMPagedCache(Cache):
                 # the general causal path for that overlap.
                 return None
         trows = self.batch_size * seq_q * group
-        chunks = max(
+        base_chunks = max(
             1, (64 + self.num_kv_heads - 1) // self.num_kv_heads
         )
+        # Larger speculative query blocks already provide plenty of folded
+        # rows per launch, so fewer prefix chunks reduce the number of
+        # partial-result segments to combine without starving the grid.
+        row_cap = max(2, 512 // max(trows, 1))
+        chunks = min(base_chunks, row_cap)
         chunks = min(chunks, common_pages, 16)
         if chunks < 2:
             return None
