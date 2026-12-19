@@ -47,6 +47,29 @@ def _dense_reference(q, k, v, *, scale=None, causal=False, softcap=None):
     return out
 
 
+def _dense_decode_lse(q, k, *, scale=None, softcap=None):
+    """Float64 log-sum-exp for a one-token decode query."""
+    q = q.astype(np.float64)
+    k = k.astype(np.float64)
+    batch, heads_q, _, dim = q.shape
+    heads_k = k.shape[1]
+    group = heads_q // heads_k
+    factor = 1.0 / np.sqrt(dim) if scale is None else float(scale)
+    lse = np.zeros((batch, heads_q), dtype=np.float64)
+    for row in range(batch):
+        k_row = np.repeat(k[row], group, axis=0)
+        # q[row] is [heads_q, 1, dim] and k_row transposed is
+        # [heads_q, dim, seq_k].
+        scores = np.matmul(q[row], np.swapaxes(k_row, 1, 2)) * factor
+        if softcap is not None and softcap > 0.0:
+            scores = softcap * np.tanh(scores / softcap)
+        top = scores.max(axis=-1, keepdims=True)
+        lse[row] = top[:, 0, 0] + np.log(
+            np.exp(scores - top).sum(axis=-1)
+        )[:, 0]
+    return lse
+
+
 def _max_error(got, want):
     got = got.astype(np.float64)
     want = want.astype(np.float64)
@@ -454,6 +477,75 @@ def test_copy_on_write_for_multiple_shared_partial_branches():
     cache.drop_rows(0)
     assert cache.allocated_pages(0) == 0
     assert cache.mapped_chunks(0) == 0
+
+
+@CUDA
+@pytest.mark.parametrize("dtype", [tp.float16, tp.bfloat16])
+def test_shared_prefix_decode_splits_long_prefix_and_merges_suffix(dtype):
+    cache = _make_cache(
+        block_size=128, num_pages=48, batch_size=4, num_kv_heads=2, head_dim=64,
+        dtype=dtype,
+    )
+    tp.manual_seed(79)
+    prefix_len = 1024
+    prompt_k = tp.randn(1, 2, prefix_len, 64, dtype=dtype, device="cuda:0") * 0.2
+    prompt_v = tp.randn(1, 2, prefix_len, 64, dtype=dtype, device="cuda:0") * 0.2
+    cache.append_row(prompt_k[0], prompt_v[0], 0)
+    for row in range(1, 4):
+        cache.fork_row(target_row=row, source_row=0)
+    assert cache.allocated_pages(0) == 8
+    q = tp.randn(4, 4, 1, 64, dtype=dtype, device="cuda:0") * 0.3
+    scale = 0.125
+    tol = 4e-2 if dtype == tp.float16 else 9e-2
+    lse_tol = 2e-2 if dtype == tp.float16 else 4e-2
+
+    prefix_k = np.repeat(prompt_k.float().cpu().numpy(), 4, axis=0)
+    prefix_v = np.repeat(prompt_v.float().cpu().numpy(), 4, axis=0)
+    want = _dense_reference(
+        q.float().cpu().numpy(), prefix_k, prefix_v, scale=scale, causal=True,
+    )
+    out, lse = cache.attention(
+        q, scale=scale, window_size=(-1, 0), return_lse=True,
+    )
+    assert tuple(out.shape) == (4, 4, 1, 64)
+    assert tuple(lse.shape) == (4, 4)
+    assert _max_error(out.float().cpu().numpy(), want) < tol
+    want_lse = _dense_decode_lse(q.float().cpu().numpy(), prefix_k, scale=scale)
+    assert (
+        np.abs(lse.float().cpu().numpy().T - want_lse).max()
+        / max(1.0, np.abs(want_lse).max())
+        < lse_tol
+    )
+
+    # Appending private suffix tokens invalidates the split plan; the shared
+    # prefix stays split across chunks and the suffix is merged via LSE.
+    suffix_len = 130
+    suffix_k = tp.randn(4, 2, suffix_len, 64, dtype=dtype, device="cuda:0") * 0.2
+    suffix_v = tp.randn(4, 2, suffix_len, 64, dtype=dtype, device="cuda:0") * 0.2
+    cache.append(suffix_k, suffix_v)
+    assert cache.row_seq_lengths(0) == (1154, 1154, 1154, 1154)
+    assert cache.allocated_pages(0) == 16
+    full_k = np.concatenate(
+        [prefix_k, suffix_k.float().cpu().numpy()], axis=2
+    )
+    full_v = np.concatenate(
+        [prefix_v, suffix_v.float().cpu().numpy()], axis=2
+    )
+    want_full = _dense_reference(
+        q.float().cpu().numpy(), full_k, full_v, scale=scale, causal=True,
+    )
+    out_full, lse_full = cache.attention(
+        q, scale=scale, window_size=(-1, 0), return_lse=True,
+    )
+    assert _max_error(out_full.float().cpu().numpy(), want_full) < tol
+    want_lse_full = _dense_decode_lse(
+        q.float().cpu().numpy(), full_k, scale=scale,
+    )
+    assert (
+        np.abs(lse_full.float().cpu().numpy().T - want_lse_full).max()
+        / max(1.0, np.abs(want_lse_full).max())
+        < lse_tol
+    )
 
 
 @CUDA

@@ -49,6 +49,7 @@ class _LayerState:
         "page_refs",
         "allocated",
         "host_snapshot",
+        "prefix_plans",
     )
 
     def __init__(
@@ -73,6 +74,9 @@ class _LayerState:
         self.page_refs: dict[int, int] = {}
         self.allocated: set[int] = set()
         self.host_snapshot: tuple[list[int], Tensor, Tensor] | None = None
+        # Cached decode plans for rows sharing leading prefix pages; cleared
+        # whenever the page tables or row lengths change.
+        self.prefix_plans: dict[int, dict[str, Any] | None] = {}
 
 
 def _chunk_runs(chunks: Iterable[int]) -> list[tuple[int, int]]:
@@ -190,6 +194,9 @@ class VMMPagedCache(Cache):
         self._regions: dict[int, Any] = {}
         self._layers: dict[int, _LayerState] = {}
         self._suspended = False
+        # Grouped decode reuses a per-group cumulative query table so the
+        # decode step pays no table construction on its critical path.
+        self._grouped_cu: dict[int, Any] = {}
 
     # -- introspection -----------------------------------------------------
 
@@ -581,6 +588,7 @@ class VMMPagedCache(Cache):
             flat_k[slots] = row_k
             flat_v[slots] = row_v
 
+        state.prefix_plans.clear()
         self._update_seqused(state)
 
     def _share_prefix_layer(
@@ -605,6 +613,7 @@ class VMMPagedCache(Cache):
             )
             state.table[target_row, :pages_needed] = shared
             self._retain_pages(state, pages)
+        state.prefix_plans.clear()
         self._update_seqused(state)
 
     def share_prefix(
@@ -789,6 +798,253 @@ class VMMPagedCache(Cache):
         out_v.copy_(flat_v.index_select(0, slots).transpose(0, 1))
         return out_k, out_v
 
+    # -- shared-prefix decode attention ------------------------------------
+
+    def _grouped_query_table(self, group: int) -> Tensor:
+        table = self._grouped_cu.get(group)
+        if table is None:
+            table = (
+                tensorplay.arange(
+                    self.batch_size + 1,
+                    dtype=tensorplay.int32,
+                    device=self._device,
+                )
+                * group
+            )
+            self._grouped_cu[group] = table
+        return table
+
+    def _shared_prefix_plan(
+        self, state: _LayerState, group: int
+    ) -> dict[str, Any] | None:
+        """Build (or fetch) the split plan for a set of rows whose leading
+        pages are identical.  The shared prefix is partitioned into balanced
+        page chunks attended in one launch; each row's private suffix is
+        attended by a second launch and the two results are combined through
+        their log-sum-exp constants."""
+        if group in state.prefix_plans:
+            return state.prefix_plans[group]
+        state.prefix_plans[group] = None
+        if self.block_size % 128 != 0:
+            return None
+        if self.dtype not in (tensorplay.float16, tensorplay.bfloat16):
+            return None
+        if self.head_dim not in (32, 64, 96, 128, 192, 256):
+            return None
+        lengths = state.seq_lens
+        if not lengths:
+            return None
+        total_len = lengths[0]
+        if total_len <= 0 or any(length != total_len for length in lengths):
+            return None
+        rows_pages = state.pages_per_row
+        total_pages = len(rows_pages[0])
+        if total_pages <= 0 or any(
+            len(pages) != total_pages for pages in rows_pages
+        ):
+            return None
+        first_pages = rows_pages[0]
+        common_pages = 0
+        for page_idx in range(total_pages):
+            page = first_pages[page_idx]
+            if all(
+                rows_pages[row][page_idx] == page
+                for row in range(1, self.batch_size)
+            ):
+                common_pages += 1
+            else:
+                break
+        # Short shared prefixes are already served well by the grouped path;
+        # only split when there are enough pages to fill the device and repay
+        # the partial-result reduction.
+        if common_pages < 8:
+            return None
+        prefix_len = min(total_len, common_pages * self.block_size)
+        suffix_len = total_len - prefix_len
+        trows = self.batch_size * group
+        mblocks = (trows + 63) // 64
+        blocks_per_chunk = max(1, self.num_kv_heads * mblocks)
+        chunks = max(1, (64 + blocks_per_chunk - 1) // blocks_per_chunk)
+        chunks = min(chunks, common_pages, 16)
+        if chunks < 2:
+            return None
+
+        base, rem = divmod(common_pages, chunks)
+        chunk_rows: list[list[int]] = []
+        chunk_used: list[int] = []
+        start_page = 0
+        for chunk_idx in range(chunks):
+            size = base + (1 if chunk_idx < rem else 0)
+            pages = first_pages[start_page : start_page + size]
+            tokens = min(
+                len(pages) * self.block_size,
+                prefix_len - start_page * self.block_size,
+            )
+            if tokens <= 0:
+                return None
+            chunk_rows.append(pages)
+            chunk_used.append(tokens)
+            start_page += size
+        max_chunk_pages = max(len(pages) for pages in chunk_rows)
+        padded = [
+            pages + [pages[0]] * (max_chunk_pages - len(pages))
+            for pages in chunk_rows
+        ]
+        chunk_table = tensorplay.tensor(
+            padded, dtype=tensorplay.int32, device=self._device
+        )
+        chunk_seqused = tensorplay.tensor(
+            chunk_used, dtype=tensorplay.int32, device=self._device
+        )
+        chunk_cu = (
+            tensorplay.arange(
+                chunks + 1, dtype=tensorplay.int32, device=self._device
+            )
+            * trows
+        )
+        suffix_table = None
+        suffix_seqused = None
+        grouped_cu = None
+        if suffix_len > 0:
+            suffix_table = state.table[
+                :, common_pages:total_pages
+            ].contiguous()
+            suffix_seqused = tensorplay.tensor(
+                [suffix_len] * self.batch_size,
+                dtype=tensorplay.int32,
+                device=self._device,
+            )
+            grouped_cu = self._grouped_query_table(group)
+        plan = {
+            "chunks": chunks,
+            "trows": trows,
+            "prefix_len": prefix_len,
+            "suffix_len": suffix_len,
+            "chunk_table": chunk_table,
+            "chunk_seqused": chunk_seqused,
+            "chunk_cu": chunk_cu,
+            "max_chunk_tokens": max(chunk_used),
+            "suffix_table": suffix_table,
+            "suffix_seqused": suffix_seqused,
+            "grouped_cu": grouped_cu,
+        }
+        state.prefix_plans[group] = plan
+        return plan
+
+    def _paged_flash_call(
+        self,
+        query: Tensor,
+        state: _LayerState,
+        cu_q: Tensor,
+        max_q: int,
+        max_k: int,
+        seqused: Tensor,
+        block_table: Tensor,
+        *,
+        scale: float | None,
+        softcap: float | None,
+    ) -> tuple[Tensor, Tensor]:
+        out, lse, *_ = tensorplay.ops.tp._flash_attention_forward(
+            query,
+            state.k_pool,
+            state.v_pool,
+            cu_q,
+            None,
+            max_q,
+            max_k,
+            0.0,
+            False,
+            False,
+            scale=scale,
+            window_size_left=-1,
+            window_size_right=-1,
+            seqused_k=seqused,
+            block_table=block_table,
+            num_splits=None,
+            softcap=softcap,
+        )
+        return out, lse
+
+    def _shared_prefix_attention(
+        self,
+        state: _LayerState,
+        packed_q: Tensor,
+        *,
+        batch: int,
+        heads: int,
+        group: int,
+        scale: float | None,
+        softcap: float | None,
+        return_lse: bool,
+    ) -> Tensor | tuple[Tensor, Tensor] | None:
+        if tensorplay.cuda.is_current_stream_capturing():
+            return None
+        plan = self._shared_prefix_plan(state, group)
+        if plan is None:
+            return None
+        chunks = int(plan["chunks"])
+        trows = int(plan["trows"])
+        kv_heads = self.num_kv_heads
+        head_dim = self.head_dim
+        repeated_q = packed_q.repeat(chunks, 1, 1)
+        prefix_out, prefix_lse = self._paged_flash_call(
+            repeated_q,
+            state,
+            plan["chunk_cu"],
+            trows,
+            int(plan["max_chunk_tokens"]),
+            plan["chunk_seqused"],
+            plan["chunk_table"],
+            scale=scale,
+            softcap=softcap,
+        )
+        out_segments = prefix_out.reshape(chunks, trows, kv_heads, head_dim)
+        lse_segments = (
+            prefix_lse.reshape(kv_heads, chunks, trows)
+            .permute(1, 2, 0)
+            .contiguous()
+        )
+        suffix_len = int(plan["suffix_len"])
+        if suffix_len > 0:
+            suffix_out, suffix_lse = self._paged_flash_call(
+                packed_q,
+                state,
+                plan["grouped_cu"],
+                group,
+                suffix_len,
+                plan["suffix_seqused"],
+                plan["suffix_table"],
+                scale=scale,
+                softcap=softcap,
+            )
+            out_segments = tensorplay.cat(
+                [out_segments, suffix_out.unsqueeze(0)], dim=0
+            )
+            lse_segments = tensorplay.cat(
+                [
+                    lse_segments,
+                    suffix_lse.transpose(0, 1).unsqueeze(0).contiguous(),
+                ],
+                dim=0,
+            )
+        weights = tensorplay.softmax(lse_segments, dim=0)
+        combined = (out_segments * weights.unsqueeze(-1)).sum(dim=0)
+        out = (
+            combined.to(self.dtype)
+            .reshape(batch, group, kv_heads, head_dim)
+            .transpose(1, 2)
+            .reshape(batch, heads, 1, head_dim)
+        )
+        if not return_lse:
+            return out
+        lse = tensorplay.logsumexp(lse_segments, dim=0)
+        lse = (
+            lse.reshape(batch, group, kv_heads)
+            .permute(2, 1, 0)
+            .reshape(heads, batch)
+        )
+        return out, lse
+
     def attention(
         self,
         query: Tensor,
@@ -828,9 +1084,12 @@ class VMMPagedCache(Cache):
             raise ValueError(
                 f"window_size must have length 2, got {len(window_size)}"
             )
+        window_left, window_right = int(window_size[0]), int(window_size[1])
         live_max = max(state.seq_lens) if state.seq_lens else 0
         if live_max <= 0:
             raise RuntimeError("VMMPagedCache layer has no cached tokens")
+        grouped_decode = False
+        group = 1
         if query.dim() == 4:
             batch, heads, seq_q, dim = (int(query.shape[i]) for i in range(4))
             if batch != self.batch_size:
@@ -845,18 +1104,41 @@ class VMMPagedCache(Cache):
                 )
             if seq_q <= 0:
                 raise ValueError("query sequence length must be positive")
-            packed_q = (
-                query.transpose(1, 2)
-                .contiguous()
-                .reshape(batch * seq_q, heads, dim)
+            # A decode query has one row per sequence, so every cached key is
+            # visible under the bottom-right causal mask.  Fold a grouped-head
+            # block into the query-row axis: one block then serves every query
+            # head in a KV-head group and loads each key/value tile once
+            # instead of once per query head.
+            grouped_decode = (
+                seq_q == 1
+                and heads > self.num_kv_heads
+                and window_left < 0
+                and window_right in (-1, 0)
             )
-            cu_q = (
-                tensorplay.arange(
-                    batch + 1, dtype=tensorplay.int32, device=self._device
+            if grouped_decode:
+                group = heads // self.num_kv_heads
+                packed_q = (
+                    query.contiguous()
+                    .reshape(batch, self.num_kv_heads, group, dim)
+                    .transpose(1, 2)
+                    .contiguous()
+                    .reshape(batch * group, self.num_kv_heads, dim)
                 )
-                * seq_q
-            )
-            resolved_max_q = seq_q
+                cu_q = self._grouped_query_table(group)
+                resolved_max_q = group
+            else:
+                packed_q = (
+                    query.transpose(1, 2)
+                    .contiguous()
+                    .reshape(batch * seq_q, heads, dim)
+                )
+                cu_q = (
+                    tensorplay.arange(
+                        batch + 1, dtype=tensorplay.int32, device=self._device
+                    )
+                    * seq_q
+                )
+                resolved_max_q = seq_q
         elif query.dim() == 3:
             total_q, heads, dim = (int(query.shape[i]) for i in range(3))
             if dim != self.head_dim:
@@ -897,8 +1179,29 @@ class VMMPagedCache(Cache):
                 f"{self.num_kv_heads} KV heads"
             )
         resolved_max_k = live_max if max_k is None else max(int(max_k), live_max)
-        is_causal = tuple(window_size) == (-1, 0)
-        window_left, window_right = int(window_size[0]), int(window_size[1])
+        if grouped_decode:
+            shared = self._shared_prefix_attention(
+                state,
+                packed_q,
+                batch=batch,
+                heads=heads,
+                group=group,
+                scale=scale,
+                softcap=softcap,
+                return_lse=return_lse,
+            )
+            if shared is not None:
+                return shared
+        # The grouped decode query treats query heads as query rows, so its
+        # causal diagonal is no longer aligned with token positions: run it
+        # without a mask, which is identical to a one-token decode seeing the
+        # full cached length.
+        is_causal = tuple(window_size) == (-1, 0) and not grouped_decode
+        call_window_left = window_left
+        call_window_right = window_right
+        if grouped_decode:
+            call_window_left = -1
+            call_window_right = -1
         out, lse, *_ = tensorplay.ops.tp._flash_attention_forward(
             packed_q,
             state.k_pool,
@@ -911,13 +1214,26 @@ class VMMPagedCache(Cache):
             is_causal,
             False,
             scale=scale,
-            window_size_left=window_left,
-            window_size_right=window_right,
+            window_size_left=call_window_left,
+            window_size_right=call_window_right,
             seqused_k=state.seqused,
             block_table=state.table,
             num_splits=num_splits,
             softcap=softcap,
         )
+        if grouped_decode:
+            out = (
+                out.reshape(batch, group, self.num_kv_heads, dim)
+                .transpose(1, 2)
+                .reshape(batch, heads, 1, dim)
+            )
+            if return_lse:
+                lse = (
+                    lse.reshape(self.num_kv_heads, batch, group)
+                    .transpose(1, 2)
+                    .reshape(heads, batch)
+                )
+            return (out, lse) if return_lse else out
         if query.dim() == 4:
             out = out.reshape(batch, seq_q, heads, dim).transpose(1, 2)
         if return_lse:
@@ -958,6 +1274,7 @@ class VMMPagedCache(Cache):
                 state.seq_lens[row] = 0
             if released:
                 self._release_pages(state, released)
+            state.prefix_plans.clear()
             state.seqused.copy_(
                 tensorplay.tensor(
                     state.seq_lens, dtype=tensorplay.int32, device=self._device
