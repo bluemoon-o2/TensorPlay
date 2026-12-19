@@ -16,6 +16,10 @@ Available families:
 * :class:`PagedCache` — fixed-size blocks with a per-row block table, the
   layout paged-attention kernels consume; the Python path gathers a contiguous
   view on read.
+* :class:`VMMPagedCache` — a paged cache backed by CUDA virtual memory: the
+  pool has one fixed virtual address, physical chunks are mapped only for
+  allocated pages, and ``suspend()`` snapshots live pages to host memory and
+  releases the physical chunks until ``resume()``.
 * :class:`QuantizedCache` — wraps another cache and stores the key/value
   tensors as int8 with per-position scales, dequantizing on read.
 
@@ -32,12 +36,16 @@ from typing import NamedTuple
 import tensorplay
 from tensorplay import Tensor
 
+from ._cache_protocol import Cache
+from .vmm_cache import VMMPagedCache
+
 __all__ = [
     "Cache",
     "DynamicCache",
     "StaticCache",
     "SlidingWindowCache",
     "PagedCache",
+    "VMMPagedCache",
     "QuantizedCache",
     "LinearStateCache",
 ]
@@ -46,21 +54,6 @@ __all__ = [
 class _KVPair(NamedTuple):
     key: Tensor
     value: Tensor
-
-
-class Cache:
-    """Protocol surface shared by every key/value cache."""
-
-    def update(self, key: Tensor, value: Tensor, layer_idx: int = 0) -> tuple[Tensor, Tensor]:
-        """Store the step's key/value for ``layer_idx`` and return the state
-        the layer should attend over."""
-        raise NotImplementedError
-
-    def get_seq_length(self, layer_idx: int = 0) -> int:
-        raise NotImplementedError
-
-    def reset(self) -> None:
-        raise NotImplementedError
 
 
 def tensor_cat(a: Tensor, b: Tensor) -> Tensor:

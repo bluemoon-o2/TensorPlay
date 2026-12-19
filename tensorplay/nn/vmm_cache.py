@@ -1,0 +1,829 @@
+# mypy: allow-untyped-defs
+"""Virtual-memory-backed paged key/value cache.
+
+``VMMPagedCache`` combines three pieces that otherwise live apart:
+
+* a page table and pool layout consumed directly by the fused paged-attention
+  schedule (``block_size`` should be a multiple of 128 for the native CUDA
+  route; other sizes fall back to the composite page gather);
+* CUDA virtual-memory regions whose addresses stay fixed for the lifetime of
+  the cache while physical chunks are mapped only for pages that are allocated
+  and unmapped again when those pages are released;
+* suspend/resume, which snapshots live pages to host memory, releases every
+  physical chunk, and later restores the same virtual addresses so tensors and
+  captured CUDA graphs keep working without rebinding pointers.
+
+The cache is an inference paged KV store: its ``update`` method follows the
+common cache protocol by gathering a contiguous view, while ``append`` plus
+``attention``/``key_pool``/``value_pool``/``block_table``/``seqused_k`` feed
+the paged attention kernel without a gather.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Iterable
+
+import tensorplay
+from tensorplay import Tensor
+from tensorplay.cuda import _get_device_index
+
+from ._cache_protocol import Cache
+
+__all__ = ["VMMPagedCache"]
+
+
+class _LayerState:
+    __slots__ = (
+        "region",
+        "k_pool",
+        "v_pool",
+        "table",
+        "seqused",
+        "free_pages",
+        "pages_per_row",
+        "seq_lens",
+        "chunk_refs",
+        "allocated",
+        "host_snapshot",
+    )
+
+    def __init__(
+        self,
+        region: Any,
+        k_pool: Tensor,
+        v_pool: Tensor,
+        table: Tensor,
+        seqused: Tensor,
+        batch: int,
+        num_pages: int,
+    ) -> None:
+        self.region = region
+        self.k_pool = k_pool
+        self.v_pool = v_pool
+        self.table = table
+        self.seqused = seqused
+        self.free_pages = list(range(num_pages - 1, -1, -1))
+        self.pages_per_row: list[list[int]] = [[] for _ in range(batch)]
+        self.seq_lens = [0] * batch
+        self.chunk_refs: dict[int, int] = {}
+        self.allocated: set[int] = set()
+        self.host_snapshot: tuple[list[int], Tensor, Tensor] | None = None
+
+
+def _chunk_runs(chunks: Iterable[int]) -> list[tuple[int, int]]:
+    ordered = sorted(set(int(chunk) for chunk in chunks))
+    if not ordered:
+        return []
+    runs: list[tuple[int, int]] = []
+    start = previous = ordered[0]
+    for chunk in ordered[1:]:
+        if chunk == previous + 1:
+            previous = chunk
+            continue
+        runs.append((start, previous - start + 1))
+        start = previous = chunk
+    runs.append((start, previous - start + 1))
+    return runs
+
+
+class VMMPagedCache(Cache):
+    """CUDA virtual-memory paged cache with on-demand residency.
+
+    Args:
+        block_size: tokens per page.  Use a multiple of 128 for the native
+            fused paged-attention schedule; smaller or other sizes still work
+            through the composite page-gather path.
+        num_pages: total pages available per layer (shared by all rows).
+        batch_size: number of rows managed by the cache.
+        num_kv_heads: key/value head count (grouped-query heads share these).
+        head_dim: per-head feature width.
+        dtype: key/value dtype (float16 or bfloat16 for the fused kernel).
+        num_layers: maximum number of layers the cache may hold.
+        device: CUDA device index, device object or device string.
+        max_blocks_per_row: optional block-table width; defaults to
+            ``num_pages`` so one row may use the whole pool.
+        reserve_bytes: virtual bytes reserved by the backing arena; ``0``
+            reserves the aligned virtual range needed by all configured layers.
+    """
+
+    def __init__(
+        self,
+        block_size: int = 128,
+        num_pages: int = 128,
+        *,
+        batch_size: int,
+        num_kv_heads: int,
+        head_dim: int,
+        dtype: Any = tensorplay.float16,
+        num_layers: int = 1,
+        device: Any = None,
+        max_blocks_per_row: int | None = None,
+        reserve_bytes: int = 0,
+    ) -> None:
+        if not tensorplay.cuda.is_available():
+            raise RuntimeError("VMMPagedCache requires CUDA")
+        if block_size <= 0:
+            raise ValueError(f"block_size must be positive, got {block_size}")
+        if num_pages <= 0:
+            raise ValueError(f"num_pages must be positive, got {num_pages}")
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}")
+        if num_kv_heads <= 0:
+            raise ValueError(f"num_kv_heads must be positive, got {num_kv_heads}")
+        if head_dim <= 0:
+            raise ValueError(f"head_dim must be positive, got {head_dim}")
+        if num_layers <= 0:
+            raise ValueError(f"num_layers must be positive, got {num_layers}")
+        if not isinstance(dtype, tensorplay.dtype):
+            dtype = getattr(tensorplay, str(dtype))
+        if max_blocks_per_row is None:
+            max_blocks_per_row = num_pages
+        max_blocks_per_row = int(max_blocks_per_row)
+        if max_blocks_per_row <= 0:
+            raise ValueError(
+                f"max_blocks_per_row must be positive, got {max_blocks_per_row}"
+            )
+
+        self.block_size = int(block_size)
+        self.num_pages = int(num_pages)
+        self.batch_size = int(batch_size)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
+        self.dtype = dtype
+        self.num_layers = int(num_layers)
+        self.max_blocks_per_row = max_blocks_per_row
+        self.device_index = _get_device_index(device, optional=True)
+        self._device = f"cuda:{self.device_index}"
+        self._device_obj = tensorplay.device(self._device)
+
+        self._itemsize = int(tensorplay.empty((), dtype=dtype).element_size())
+        self._page_bytes = (
+            self.block_size * self.num_kv_heads * self.head_dim * self._itemsize
+        )
+        # Chunk granularity is device-defined and the pool layout depends on
+        # it, so probe it before reserving the arena.
+        probe = tensorplay.cuda.VMMArena(self.device_index, 4)
+        self._chunk = probe.chunk_size
+        del probe
+        # Keep K and V in separate, chunk-aligned halves of one named region so
+        # freeing all pages of one kind releases its chunks independently while
+        # both pool views stay in one fixed virtual-address range.
+        self._chunks_per_half = (
+            self._page_bytes * self.num_pages + self._chunk - 1
+        ) // self._chunk
+        self._v_offset = self._chunks_per_half * self._chunk
+        self._region_bytes = 2 * self._v_offset
+        required = self._region_bytes * self.num_layers
+        requested = required if int(reserve_bytes) == 0 else int(reserve_bytes)
+        if requested < required:
+            raise ValueError(
+                f"reserve_bytes {requested} is smaller than the {required} bytes "
+                "required by the configured layers"
+            )
+        reserve = ((requested + self._chunk - 1) // self._chunk) * self._chunk
+        self._arena = tensorplay.cuda.VMMArena(self.device_index, reserve)
+        self._regions: dict[int, Any] = {}
+        self._layers: dict[int, _LayerState] = {}
+        self._suspended = False
+
+    # -- introspection -----------------------------------------------------
+
+    @property
+    def page_bytes(self) -> int:
+        return self._page_bytes
+
+    @property
+    def chunk_size(self) -> int:
+        return self._chunk
+
+    @property
+    def is_suspended(self) -> bool:
+        return self._suspended
+
+    @property
+    def arena(self) -> Any:
+        return self._arena
+
+    @property
+    def mapped_bytes(self) -> int:
+        return sum(
+            region.info.mapped_bytes for region in self._regions.values()
+        )
+
+    @property
+    def virtual_bytes(self) -> int:
+        return self._region_bytes * max(1, len(self._regions))
+
+    def allocated_pages(self, layer_idx: int = 0) -> int:
+        state = self._layers.get(layer_idx)
+        return 0 if state is None else len(state.allocated)
+
+    def mapped_chunks(self, layer_idx: int = 0) -> int:
+        state = self._layers.get(layer_idx)
+        return 0 if state is None else state.region.info.mapped_chunks
+
+    def total_chunks(self, layer_idx: int = 0) -> int:
+        state = self._layers.get(layer_idx)
+        return 0 if state is None else state.region.info.total_chunks
+
+    def region_name(self, layer_idx: int = 0) -> str:
+        return f"vmm_kv_layer{layer_idx}"
+
+    # -- layer construction / chunk residency ------------------------------
+
+    def _check_layer_index(self, layer_idx: int) -> None:
+        if not isinstance(layer_idx, int) or layer_idx < 0:
+            raise ValueError(
+                f"layer_idx must be a non-negative integer, got {layer_idx!r}"
+            )
+        if layer_idx >= self.num_layers:
+            raise IndexError(
+                f"layer_idx {layer_idx} is outside the cache's {self.num_layers} layers"
+            )
+
+    def _ensure_layer(self, layer_idx: int) -> _LayerState:
+        self._check_layer_index(layer_idx)
+        state = self._layers.get(layer_idx)
+        if state is not None:
+            return state
+        region = self._regions.get(layer_idx)
+        if region is None:
+            region = self._arena.add_region(
+                self.region_name(layer_idx), self._region_bytes
+            )
+            self._regions[layer_idx] = region
+        shape = (
+            self.num_pages,
+            self.block_size,
+            self.num_kv_heads,
+            self.head_dim,
+        )
+        k_pool = region.tensor(
+            shape,
+            self.dtype,
+            offset=0,
+            require_mapped=False,
+        )
+        v_pool = region.tensor(
+            shape,
+            self.dtype,
+            offset=self._v_offset,
+            require_mapped=False,
+        )
+        table = tensorplay.full(
+            (self.batch_size, self.max_blocks_per_row),
+            -1,
+            dtype=tensorplay.int32,
+            device=self._device,
+        )
+        seqused = tensorplay.zeros(
+            self.batch_size, dtype=tensorplay.int32, device=self._device
+        )
+        state = _LayerState(
+            region,
+            k_pool,
+            v_pool,
+            table,
+            seqused,
+            self.batch_size,
+            self.num_pages,
+        )
+        self._layers[layer_idx] = state
+        return state
+
+    def _require_layer(self, layer_idx: int) -> _LayerState:
+        state = self._layers.get(layer_idx)
+        if state is None:
+            raise RuntimeError(f"layer {layer_idx} has not been populated")
+        return state
+
+    def _require_active(self, operation: str) -> None:
+        if self._suspended:
+            raise RuntimeError(
+                f"VMMPagedCache is suspended; call resume() before {operation}"
+            )
+
+    def _chunks_for_page(self, page: int) -> tuple[int, ...]:
+        start = page * self._page_bytes
+        end = start + self._page_bytes - 1
+        chunks: list[int] = []
+        for base in (0, self._v_offset):
+            first = (base + start) // self._chunk
+            last = (base + end) // self._chunk
+            chunks.extend(range(first, last + 1))
+        return tuple(chunks)
+
+    def _map_chunks(self, state: _LayerState, chunks: Iterable[int]) -> None:
+        for start, count in _chunk_runs(chunks):
+            state.region.map(start * self._chunk, count * self._chunk)
+
+    def _unmap_chunks(self, state: _LayerState, chunks: Iterable[int]) -> None:
+        for start, count in _chunk_runs(chunks):
+            state.region.unmap(start * self._chunk, count * self._chunk)
+
+    def _activate_pages(self, state: _LayerState, pages: Iterable[int]) -> None:
+        new_chunks: set[int] = set()
+        for page in pages:
+            state.allocated.add(page)
+            for chunk in self._chunks_for_page(page):
+                previous = state.chunk_refs.get(chunk, 0)
+                if previous == 0:
+                    new_chunks.add(chunk)
+                state.chunk_refs[chunk] = previous + 1
+        if not self._suspended and new_chunks:
+            self._map_chunks(state, new_chunks)
+
+    def _release_pages(self, state: _LayerState, pages: Iterable[int]) -> None:
+        emptied: set[int] = set()
+        for page in pages:
+            if page not in state.allocated:
+                continue
+            state.allocated.remove(page)
+            state.free_pages.append(page)
+            for chunk in self._chunks_for_page(page):
+                remaining = state.chunk_refs.get(chunk, 0) - 1
+                if remaining <= 0:
+                    state.chunk_refs.pop(chunk, None)
+                    emptied.add(chunk)
+                else:
+                    state.chunk_refs[chunk] = remaining
+        if not self._suspended and emptied:
+            self._unmap_chunks(state, emptied)
+
+    # -- public pool accessors ---------------------------------------------
+
+    def key_pool(self, layer_idx: int = 0) -> Tensor:
+        return self._ensure_layer(layer_idx).k_pool
+
+    def value_pool(self, layer_idx: int = 0) -> Tensor:
+        return self._ensure_layer(layer_idx).v_pool
+
+    def block_table(self, layer_idx: int = 0) -> Tensor:
+        return self._ensure_layer(layer_idx).table
+
+    def seqused_k(self, layer_idx: int = 0) -> Tensor:
+        return self._ensure_layer(layer_idx).seqused
+
+    def row_seq_lengths(self, layer_idx: int = 0) -> tuple[int, ...]:
+        state = self._layers.get(layer_idx)
+        return () if state is None else tuple(state.seq_lens)
+
+    # -- cache writes ------------------------------------------------------
+
+    def _check_kv(self, tensor: Tensor, name: str) -> None:
+        if not tensor.is_cuda:
+            raise ValueError(f"{name} must be a CUDA tensor")
+        if tensor.dtype != self.dtype:
+            raise TypeError(
+                f"{name} dtype {tensor.dtype} does not match cache dtype {self.dtype}"
+            )
+        if tensor.device != self._device_obj:
+            raise ValueError(
+                f"{name} is on {tensor.device}, expected {self._device}"
+            )
+        if tensor.dim() != 4:
+            raise ValueError(
+                f"{name} must have shape [batch, heads, seq, head_dim], "
+                f"got rank {tensor.dim()}"
+            )
+        batch, heads, _seq, dim = (int(tensor.shape[i]) for i in range(4))
+        if batch != self.batch_size:
+            raise ValueError(
+                f"{name} batch {batch} does not match cache batch_size {self.batch_size}"
+            )
+        if heads != self.num_kv_heads:
+            raise ValueError(
+                f"{name} has {heads} heads, cache holds {self.num_kv_heads} KV heads"
+            )
+        if dim != self.head_dim:
+            raise ValueError(
+                f"{name} head_dim {dim} does not match cache head_dim {self.head_dim}"
+            )
+        if int(tensor.shape[2]) <= 0:
+            raise ValueError(f"{name} sequence length must be positive")
+
+    def append(
+        self,
+        key: Tensor,
+        value: Tensor,
+        layer_idx: int = 0,
+    ) -> None:
+        """Store ``[batch, heads, seq, head_dim]`` key/value pages without
+        gathering the full sequence."""
+        self._require_active("append")
+        self._check_kv(key, "key")
+        self._check_kv(value, "value")
+        if int(key.shape[2]) != int(value.shape[2]):
+            raise ValueError("key and value sequence lengths must match")
+        state = self._ensure_layer(layer_idx)
+        seq = int(key.shape[2])
+        batch = self.batch_size
+        needed_per_row: list[int] = []
+        new_total = 0
+        for row in range(batch):
+            total = state.seq_lens[row] + seq
+            needed = (total + self.block_size - 1) // self.block_size
+            if needed > self.max_blocks_per_row:
+                raise RuntimeError(
+                    f"VMMPagedCache overflow: row {row} needs {needed} blocks, "
+                    f"block table holds {self.max_blocks_per_row}"
+                )
+            have = len(state.pages_per_row[row])
+            new_total += max(0, needed - have)
+            needed_per_row.append(needed)
+        if new_total > len(state.free_pages):
+            raise RuntimeError(
+                f"VMMPagedCache overflow: {new_total} pages needed, "
+                f"{len(state.free_pages)} free"
+            )
+
+        new_pages: list[int] = []
+        starts = list(state.seq_lens)
+        for row in range(batch):
+            have = len(state.pages_per_row[row])
+            needed = needed_per_row[row]
+            if needed > have:
+                allocated = [state.free_pages.pop() for _ in range(needed - have)]
+                state.pages_per_row[row].extend(allocated)
+                new_pages.extend(allocated)
+                table_chunk = tensorplay.tensor(
+                    allocated, dtype=tensorplay.int32, device=self._device
+                )
+                state.table[row, have:needed] = table_chunk
+            state.seq_lens[row] = starts[row] + seq
+
+        # Map only the physical chunks touched by the newly allocated pages
+        # before any kernel writes into them.
+        self._activate_pages(state, new_pages)
+
+        flat_k = state.k_pool.view(
+            self.num_pages * self.block_size, self.num_kv_heads, self.head_dim
+        )
+        flat_v = state.v_pool.view(
+            self.num_pages * self.block_size, self.num_kv_heads, self.head_dim
+        )
+        for row in range(batch):
+            start = starts[row]
+            token_index = tensorplay.arange(
+                start,
+                start + seq,
+                dtype=tensorplay.int64,
+                device=self._device,
+            )
+            logical = token_index // self.block_size
+            table_entries = state.table[row, logical].to(tensorplay.int64)
+            slots = (
+                table_entries * self.block_size + token_index % self.block_size
+            )
+            row_k = key[row].transpose(0, 1).contiguous()
+            row_v = value[row].transpose(0, 1).contiguous()
+            flat_k[slots] = row_k
+            flat_v[slots] = row_v
+
+        state.seqused.copy_(
+            tensorplay.tensor(
+                state.seq_lens, dtype=tensorplay.int32, device=self._device
+            )
+        )
+
+    def update(
+        self, key: Tensor, value: Tensor, layer_idx: int = 0
+    ) -> tuple[Tensor, Tensor]:
+        """Append the step and return the gathered contiguous state (cache
+        protocol compatibility; the paged route uses :meth:`append` directly)."""
+        self.append(key, value, layer_idx)
+        return self.gather(layer_idx)
+
+    # -- reads -------------------------------------------------------------
+
+    def gather(
+        self,
+        layer_idx: int = 0,
+        batch_indices: Iterable[int] | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Gather the live sequence for each row into contiguous layout
+        ``[rows, heads, max_len, head_dim]`` (rows with shorter sequences are
+        zero-padded past their ``seqused_k`` length)."""
+        self._require_active("gather")
+        state = self._require_layer(layer_idx)
+        if batch_indices is None:
+            rows = list(range(self.batch_size))
+        else:
+            rows = [int(index) for index in batch_indices]
+        if not rows:
+            empty = tensorplay.zeros(
+                (0, self.num_kv_heads, 0, self.head_dim),
+                dtype=self.dtype,
+                device=self._device,
+            )
+            return empty, empty.clone()
+        for row in rows:
+            if row < 0 or row >= self.batch_size:
+                raise IndexError(f"batch index {row} out of range")
+        lengths = [state.seq_lens[row] for row in rows]
+        max_len = max(lengths) if lengths else 0
+        out_k = tensorplay.zeros(
+            (len(rows), self.num_kv_heads, max_len, self.head_dim),
+            dtype=self.dtype,
+            device=self._device,
+        )
+        out_v = tensorplay.zeros_like(out_k)
+        if max_len == 0:
+            return out_k, out_v
+        flat_k = state.k_pool.view(
+            self.num_pages * self.block_size, self.num_kv_heads, self.head_dim
+        )
+        flat_v = state.v_pool.view(
+            self.num_pages * self.block_size, self.num_kv_heads, self.head_dim
+        )
+        for out_row, row in enumerate(rows):
+            length = state.seq_lens[row]
+            if length == 0:
+                continue
+            positions = tensorplay.arange(
+                length, dtype=tensorplay.int64, device=self._device
+            )
+            logical = positions // self.block_size
+            table_entries = state.table[row, logical].to(tensorplay.int64)
+            slots = table_entries * self.block_size + positions % self.block_size
+            gathered_k = flat_k.index_select(0, slots)
+            gathered_v = flat_v.index_select(0, slots)
+            out_k[out_row, :, :length, :].copy_(gathered_k.transpose(0, 1))
+            out_v[out_row, :, :length, :].copy_(gathered_v.transpose(0, 1))
+        return out_k, out_v
+
+    def gather_row(
+        self, row: int, layer_idx: int = 0
+    ) -> tuple[Tensor, Tensor]:
+        """Gather one row as ``[heads, length, head_dim]`` tensors."""
+        state = self._require_layer(layer_idx)
+        self._require_active("gather_row")
+        if row < 0 or row >= self.batch_size:
+            raise IndexError(f"batch index {row} out of range")
+        length = state.seq_lens[row]
+        out_k = tensorplay.empty(
+            (self.num_kv_heads, length, self.head_dim),
+            dtype=self.dtype,
+            device=self._device,
+        )
+        out_v = tensorplay.empty_like(out_k)
+        if length == 0:
+            return out_k, out_v
+        flat_k = state.k_pool.view(
+            self.num_pages * self.block_size, self.num_kv_heads, self.head_dim
+        )
+        flat_v = state.v_pool.view(
+            self.num_pages * self.block_size, self.num_kv_heads, self.head_dim
+        )
+        positions = tensorplay.arange(
+            length, dtype=tensorplay.int64, device=self._device
+        )
+        logical = positions // self.block_size
+        table_entries = state.table[row, logical].to(tensorplay.int64)
+        slots = table_entries * self.block_size + positions % self.block_size
+        out_k.copy_(flat_k.index_select(0, slots).transpose(0, 1))
+        out_v.copy_(flat_v.index_select(0, slots).transpose(0, 1))
+        return out_k, out_v
+
+    def attention(
+        self,
+        query: Tensor,
+        layer_idx: int = 0,
+        *,
+        scale: float | None = None,
+        window_size: tuple[int, int] = (-1, -1),
+        softcap: float | None = None,
+        num_splits: int | None = None,
+        return_lse: bool = False,
+        cu_seq_q: Tensor | None = None,
+        max_q: int | None = None,
+        max_k: int | None = None,
+    ) -> Tensor | tuple[Tensor, Tensor]:
+        """Run paged attention for ``query`` against this cache layer.
+
+        The query may be batched head-major ``[B, Hq, Tq, D]`` or packed
+        ``[total_q, Hq, D]`` with ``cu_seq_q``.  Causal and window bounds use
+        the flash/varlen bottom-right convention: causal ``(-1, 0)`` lets a
+        decode row see the whole cached prefix.  When capturing this call in
+        a CUDA Graph that will replay after the cache grows, pass a fixed
+        ``max_k`` covering the final sequence length.
+        """
+        self._require_active("attention")
+        state = self._require_layer(layer_idx)
+        if not query.is_cuda:
+            raise ValueError("query must be a CUDA tensor")
+        if query.dtype != self.dtype:
+            raise TypeError(
+                f"query dtype {query.dtype} does not match cache dtype {self.dtype}"
+            )
+        if query.device != self._device_obj:
+            raise ValueError(
+                f"query is on {query.device}, expected {self._device}"
+            )
+        if len(window_size) != 2:
+            raise ValueError(
+                f"window_size must have length 2, got {len(window_size)}"
+            )
+        live_max = max(state.seq_lens) if state.seq_lens else 0
+        if live_max <= 0:
+            raise RuntimeError("VMMPagedCache layer has no cached tokens")
+        if query.dim() == 4:
+            batch, heads, seq_q, dim = (int(query.shape[i]) for i in range(4))
+            if batch != self.batch_size:
+                raise ValueError(
+                    f"query batch {batch} does not match cache batch_size "
+                    f"{self.batch_size}"
+                )
+            if dim != self.head_dim:
+                raise ValueError(
+                    f"query head_dim {dim} does not match cache head_dim "
+                    f"{self.head_dim}"
+                )
+            if seq_q <= 0:
+                raise ValueError("query sequence length must be positive")
+            packed_q = (
+                query.transpose(1, 2)
+                .contiguous()
+                .reshape(batch * seq_q, heads, dim)
+            )
+            cu_q = (
+                tensorplay.arange(
+                    batch + 1, dtype=tensorplay.int32, device=self._device
+                )
+                * seq_q
+            )
+            resolved_max_q = seq_q
+        elif query.dim() == 3:
+            total_q, heads, dim = (int(query.shape[i]) for i in range(3))
+            if dim != self.head_dim:
+                raise ValueError(
+                    f"query head_dim {dim} does not match cache head_dim "
+                    f"{self.head_dim}"
+                )
+            if cu_seq_q is None:
+                raise ValueError("packed query requires cu_seq_q")
+            if (
+                not cu_seq_q.is_cuda
+                or cu_seq_q.dtype != tensorplay.int32
+                or cu_seq_q.dim() != 1
+                or int(cu_seq_q.shape[0]) != self.batch_size + 1
+            ):
+                raise ValueError(
+                    "cu_seq_q must be a CUDA int32 tensor of length batch_size + 1"
+                )
+            packed_q = query.contiguous()
+            cu_q = cu_seq_q
+            if max_q is None:
+                lengths = [
+                    int(cu_seq_q[i + 1]) - int(cu_seq_q[i])
+                    for i in range(self.batch_size)
+                ]
+                resolved_max_q = max(lengths) if lengths else 0
+            else:
+                resolved_max_q = int(max_q)
+            if resolved_max_q <= 0:
+                raise ValueError("query must contain at least one token")
+        else:
+            raise ValueError(
+                f"query must have rank 3 (packed) or 4 (batched), got {query.dim()}"
+            )
+        if heads <= 0 or heads % self.num_kv_heads != 0:
+            raise ValueError(
+                f"query heads {heads} must be a positive multiple of "
+                f"{self.num_kv_heads} KV heads"
+            )
+        resolved_max_k = live_max if max_k is None else max(int(max_k), live_max)
+        is_causal = tuple(window_size) == (-1, 0)
+        window_left, window_right = int(window_size[0]), int(window_size[1])
+        out, lse, *_ = tensorplay.ops.tp._flash_attention_forward(
+            packed_q,
+            state.k_pool,
+            state.v_pool,
+            cu_q,
+            None,
+            resolved_max_q,
+            resolved_max_k,
+            0.0,
+            is_causal,
+            False,
+            scale=scale,
+            window_size_left=window_left,
+            window_size_right=window_right,
+            seqused_k=state.seqused,
+            block_table=state.table,
+            num_splits=num_splits,
+            softcap=softcap,
+        )
+        if query.dim() == 4:
+            out = out.reshape(batch, seq_q, heads, dim).transpose(1, 2)
+        if return_lse:
+            return out, lse
+        return out
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        state = self._layers.get(layer_idx)
+        if state is None:
+            return 0
+        return max(state.seq_lens) if state.seq_lens else 0
+
+    def __len__(self) -> int:
+        return len(self._layers)
+
+    def drop_rows(self, batch_indices: int | Iterable[int]) -> None:
+        """Release all pages owned by the named batch rows."""
+        self._require_active("drop_rows")
+        if isinstance(batch_indices, int):
+            rows = [batch_indices]
+        else:
+            rows = [int(index) for index in batch_indices]
+        for row in rows:
+            if row < 0 or row >= self.batch_size:
+                raise IndexError(f"batch index {row} out of range")
+        if not rows:
+            return
+        for state in self._layers.values():
+            released: list[int] = []
+            for row in rows:
+                pages = state.pages_per_row[row]
+                if pages:
+                    released.extend(pages)
+                    state.pages_per_row[row] = []
+                    state.table[row].fill_(-1)
+                state.seq_lens[row] = 0
+            if released:
+                self._release_pages(state, released)
+            state.seqused.copy_(
+                tensorplay.tensor(
+                    state.seq_lens, dtype=tensorplay.int32, device=self._device
+                )
+            )
+
+    def suspend(self) -> None:
+        """Snapshot live pages to host memory and release every physical chunk.
+
+        Virtual addresses (and any captured CUDA graph that reads them) stay
+        unchanged; call :meth:`resume` before touching the cache again.
+        """
+        if self._suspended:
+            return
+        for state in self._layers.values():
+            ids = sorted(state.allocated)
+            if ids:
+                ids_dev = tensorplay.tensor(
+                    ids, dtype=tensorplay.int64, device=self._device
+                )
+                k_host = state.k_pool.index_select(0, ids_dev).cpu()
+                v_host = state.v_pool.index_select(0, ids_dev).cpu()
+                state.host_snapshot = (ids, k_host, v_host)
+            else:
+                state.host_snapshot = None
+            if state.region.info.mapped_chunks > 0:
+                state.region.unmap()
+        self._suspended = True
+
+    def resume(self) -> None:
+        """Re-map chunks for live pages and restore snapshots taken by
+        :meth:`suspend`."""
+        if not self._suspended:
+            return
+        for state in self._layers.values():
+            active_chunks = [
+                chunk
+                for chunk, refs in state.chunk_refs.items()
+                if refs > 0
+            ]
+            if active_chunks:
+                self._map_chunks(state, active_chunks)
+            snapshot = state.host_snapshot
+            if snapshot is not None:
+                ids, k_host, v_host = snapshot
+                ids_dev = tensorplay.tensor(
+                    ids, dtype=tensorplay.int64, device=self._device
+                )
+                state.k_pool.index_copy_(0, ids_dev, k_host.to(self._device))
+                state.v_pool.index_copy_(0, ids_dev, v_host.to(self._device))
+            state.host_snapshot = None
+        self._suspended = False
+
+    def reset(self) -> None:
+        """Release all pages and clear all layers' tables; the cache can be
+        reused from empty afterwards."""
+        for region in self._regions.values():
+            if region.info.mapped_chunks > 0:
+                region.unmap()
+        self._layers.clear()
+        self._suspended = False
+
+    def __del__(self) -> None:
+        # Regions are owned by the arena; the arena releases mapped chunks when
+        # it is collected.  Release them eagerly here so dropping the cache
+        # returns physical memory even while the arena wrapper is still alive.
+        if hasattr(self, "_regions"):
+            for region in self._regions.values():
+                try:
+                    if region.info.mapped_chunks > 0:
+                        region.unmap()
+                except Exception:
+                    pass

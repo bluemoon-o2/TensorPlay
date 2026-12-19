@@ -71,9 +71,11 @@ public:
                    uint64_t bytes = 0) const;
     void unmap_all();
 
-    // Build a non-owning tensor storage view over mapped bytes of ``name``.
+    // Build a non-owning tensor storage view over bytes of ``name``.
     // The returned storage keeps the arena alive; callers must not access it
-    // after the covering chunks have been unmapped.
+    // after the covering chunks have been unmapped.  The Python layer checks
+    // residency when a view requires mapped bytes and skips that check for
+    // paged pools whose block table addresses only resident pages.
     Storage storage(const std::string& name, uint64_t offset, uint64_t nbytes) const;
 
     // Byte copies intended for staging/offload tests and checkpointing.

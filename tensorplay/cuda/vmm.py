@@ -137,12 +137,27 @@ class VMMRegion:
         bytes_ = 0 if size is None else int(size)
         return bool(self._arena._native.is_mapped(self._name, int(offset), bytes_))
 
-    def storage(self, offset: int = 0, nbytes: int | None = None):
-        """Return an ``UntypedStorage`` view over mapped bytes of this region."""
+    def storage(
+        self,
+        offset: int = 0,
+        nbytes: int | None = None,
+        *,
+        require_mapped: bool = True,
+    ):
+        """Return an ``UntypedStorage`` view over bytes of this region.
 
-        if nbytes is None:
-            nbytes = self.size - int(offset)
-        return self._arena._native.storage(self._name, int(offset), int(nbytes))
+        By default every covering chunk must be mapped.  With
+        ``require_mapped=False`` the view spans the reserved virtual range, so
+        callers can map pages on demand and only touch resident addresses.
+        """
+
+        offset = int(offset)
+        nbytes = self.size - offset if nbytes is None else int(nbytes)
+        if require_mapped and nbytes > 0 and not self.is_mapped(offset, nbytes):
+            raise RuntimeError(
+                f"VMM storage view requires mapped chunks (region '{self._name}')"
+            )
+        return self._arena._native.storage(self._name, offset, nbytes)
 
     def tensor(
         self,
@@ -151,8 +166,14 @@ class VMMRegion:
         *,
         offset: int = 0,
         strides: Iterable[int] | None = None,
+        require_mapped: bool = True,
     ):
-        """Create a tensor view over mapped region bytes (zero copy)."""
+        """Create a tensor view over region bytes (zero copy).
+
+        The default requires the viewed range to be backed by physical
+        chunks.  ``require_mapped=False`` is for paged pools whose live pages
+        are mapped separately while the view keeps one stable address.
+        """
 
         shape = tuple(int(dim) for dim in shape)
         if not isinstance(dtype, tensorplay.dtype):
@@ -185,7 +206,9 @@ class VMMRegion:
         )
         if span == 0:
             raise ValueError("VMM region tensors must contain at least one element")
-        storage = self.storage(offset, span * itemsize)
+        storage = self.storage(
+            offset, span * itemsize, require_mapped=require_mapped
+        )
         base = tensorplay.empty(0, dtype=dtype, device=f"cuda:{self.device}")
         return base.set_(storage, 0, list(shape), list(strides))
 

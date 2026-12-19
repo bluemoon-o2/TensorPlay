@@ -188,10 +188,11 @@ struct VMMArena::Impl {
                       CU_MEM_ALLOC_GRANULARITY_MINIMUM),
                   "cuMemGetAllocationGranularity");
         chunk_size = std::max<uint64_t>(granularity, 4096);
-        const uint64_t max_bytes =
+        const uint64_t max_bytes = roundUp(
             request_bytes == 0
                 ? static_cast<uint64_t>(prop.totalGlobalMem) * 2
-                : roundUp(request_bytes, chunk_size);
+                : request_bytes,
+            chunk_size);
         if (max_bytes == 0) {
             TP_THROW(ValueError, "VMMArena reserve size must be positive");
         }
@@ -452,9 +453,22 @@ bool VMMArena::is_mapped(const std::string& name, uint64_t offset,
                          uint64_t bytes) const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     const Region& entry = impl_->findLocked(name);
-    auto [begin, end] = impl_->chunkRange(entry, offset, bytes);
-    for (size_t i = begin; i < end; ++i) {
-        if (!entry.chunks[i].handle.has_value()) return false;
+    const uint64_t region_size = entry.info.size;
+    if (offset > region_size) {
+        TP_THROW(ValueError, "VMM region offset exceeds region size");
+    }
+    if (bytes == 0) bytes = region_size - offset;
+    if (bytes == 0 || bytes > region_size - offset) {
+        TP_THROW(ValueError, "VMM region range is empty or exceeds region size");
+    }
+    // Check the chunks covering the arbitrary byte range; this accepts byte
+    // ranges that are not chunk-aligned, such as tensor views at typed offsets.
+    const uint64_t first = offset / impl_->chunk_size;
+    const uint64_t last = (offset + bytes - 1) / impl_->chunk_size;
+    for (uint64_t i = first; i <= last; ++i) {
+        if (i >= entry.chunks.size() || !entry.chunks[i].handle.has_value()) {
+            return false;
+        }
     }
     return true;
 }
@@ -498,16 +512,6 @@ Storage VMMArena::storage(const std::string& name, uint64_t offset,
     if (offset > entry.info.size || nbytes > entry.info.size - offset) {
         TP_THROW(ValueError, "VMM storage view exceeds region size");
     }
-    const uint64_t first = offset / impl_->chunk_size;
-    const uint64_t last =
-        (offset + nbytes - 1) / impl_->chunk_size;
-    for (uint64_t i = first; i <= last; ++i) {
-        if (i >= entry.chunks.size() || !entry.chunks[i].handle.has_value()) {
-            TP_THROW(RuntimeError,
-                     "VMM storage view requires mapped chunks (region '",
-                     name, "')");
-        }
-    }
     void* ptr = reinterpret_cast<void*>(entry.info.base + offset);
     auto* ctx = new std::shared_ptr<void>(impl_);
     DataPtr data(ptr, ctx, &storageRelease,
@@ -519,6 +523,11 @@ void VMMArena::copy_from_host(const std::string& name, uint64_t offset,
                               const void* source, uint64_t nbytes) {
     if (nbytes == 0) return;
     if (!source) TP_THROW(ValueError, "VMM copy source must not be null");
+    if (!is_mapped(name, offset, nbytes)) {
+        TP_THROW(RuntimeError,
+                 "VMM copy_from_host requires mapped chunks (region '",
+                 name, "')");
+    }
     Storage view = storage(name, offset, nbytes);
     CudaDeviceGuard guard(impl_->device, "copy_from_host");
     cudaError_t err = cudaMemcpy(view.data(), source,
@@ -534,6 +543,11 @@ void VMMArena::copy_to_host(const std::string& name, uint64_t offset,
                             void* destination, uint64_t nbytes) const {
     if (nbytes == 0) return;
     if (!destination) TP_THROW(ValueError, "VMM copy destination must not be null");
+    if (!is_mapped(name, offset, nbytes)) {
+        TP_THROW(RuntimeError,
+                 "VMM copy_to_host requires mapped chunks (region '",
+                 name, "')");
+    }
     Storage view = storage(name, offset, nbytes);
     CudaDeviceGuard guard(impl_->device, "copy_to_host");
     cudaError_t err = cudaMemcpy(destination, view.data(),

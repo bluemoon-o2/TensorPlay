@@ -14,6 +14,20 @@ def _arena(chunks: int = 8, device: int = 0) -> tp.cuda.VMMArena:
     return tp.cuda.VMMArena(device, chunks * chunk)
 
 
+def test_default_reservation_is_aligned_to_vmm_granularity():
+    probe = tp.cuda.VMMArena(0, 4)
+    chunk = probe.chunk_size
+    del probe
+    # The device's reported memory size need not be a multiple of the VMM
+    # allocation granularity; the default reservation still has to be.
+    arena = tp.cuda.VMMArena(0, 0)
+    try:
+        assert arena.reserved_bytes > 0
+        assert arena.reserved_bytes % chunk == 0
+    finally:
+        arena.unmap_all()
+
+
 def test_named_regions_have_fixed_non_overlapping_addresses():
     arena = _arena(8)
     assert arena.device == 0
@@ -113,6 +127,33 @@ def test_region_tensor_views_are_zero_copy_and_survive_remap():
     fresh = region.tensor((4, 4), tp.float32)
     fresh.copy_(source * 2)
     assert tp.equal(fresh.cpu(), source * 2)
+
+
+def test_virtual_tensor_view_spans_unmapped_chunks_for_paged_pools():
+    arena = _arena(4)
+    chunk = arena.chunk_size
+    region = arena.add_region("pages", 2 * chunk)
+    with pytest.raises(RuntimeError):
+        region.tensor((8,), tp.float32)
+
+    # A pool view can be created before any physical chunk is mapped; only the
+    # pages a caller actually touches need to be resident.
+    view = region.tensor((8,), tp.float32, require_mapped=False)
+    assert view.data_ptr() == region.base
+    assert region.mapped_bytes == 0
+    region.map(0, chunk)
+    source = tp.arange(8, dtype=tp.float32)
+    view.copy_(source)
+    assert tp.equal(view.cpu(), source)
+    region.unmap(0, chunk)
+    assert region.mapped_bytes == 0
+    # The view keeps the same virtual address across the remap.
+    assert view.data_ptr() == region.base
+    region.map(0, chunk)
+    fresh = region.tensor((8,), tp.float32)
+    fresh.copy_(source * 3)
+    assert tp.equal(view.cpu(), source * 3)
+    arena.unmap_all()
 
 
 def test_storage_view_requires_mapped_bytes_and_keeps_arena_alive():
