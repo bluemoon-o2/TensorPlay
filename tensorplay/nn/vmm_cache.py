@@ -50,6 +50,7 @@ class _LayerState:
         "allocated",
         "host_snapshot",
         "prefix_plans",
+        "slot_table",
     )
 
     def __init__(
@@ -79,6 +80,11 @@ class _LayerState:
         self.prefix_plans: dict[
             tuple[int, int, bool], dict[str, Any] | None
         ] = {}
+        # Cached per-block slot table for single-token append: shape
+        # [block_size, batch] int64 with the flat pool row for each offset.
+        self.slot_table: tuple[
+            tuple[int, tuple[int, ...]], Tensor
+        ] | None = None
 
 
 def _chunk_runs(chunks: Iterable[int]) -> list[tuple[int, int]]:
@@ -500,6 +506,11 @@ class VMMPagedCache(Cache):
         state = self._ensure_layer(layer_idx)
         seq = int(key.shape[2])
         starts = [state.seq_lens[row] for row in rows]
+        all_rows_append = (
+            len(rows) == self.batch_size
+            and rows == list(range(self.batch_size))
+            and len(set(starts)) == 1
+        )
         have_before = [len(state.pages_per_row[row]) for row in rows]
         needed_per_row: list[int] = []
         cow_plan: list[tuple[int, int, int]] = []
@@ -529,17 +540,40 @@ class VMMPagedCache(Cache):
             )
 
         new_pages: list[int] = []
-        for index, row in enumerate(rows):
-            have = have_before[index]
-            needed = needed_per_row[index]
-            if needed > have:
-                allocated = [state.free_pages.pop() for _ in range(needed - have)]
+        equal_growth = (
+            len(rows) == self.batch_size
+            and rows == list(range(self.batch_size))
+            and len(set(have_before)) == 1
+            and len(set(needed_per_row)) == 1
+            and needed_per_row[0] > have_before[0]
+        )
+        if equal_growth:
+            have = have_before[0]
+            needed = needed_per_row[0]
+            growth = needed - have
+            table_values: list[list[int]] = []
+            for row in rows:
+                allocated = [state.free_pages.pop() for _ in range(growth)]
                 state.pages_per_row[row].extend(allocated)
                 new_pages.extend(allocated)
-                table_chunk = tensorplay.tensor(
-                    allocated, dtype=tensorplay.int32, device=self._device
-                )
-                state.table[row, have:needed] = table_chunk
+                table_values.append(allocated)
+            state.table[:, have:needed] = tensorplay.tensor(
+                table_values, dtype=tensorplay.int32, device=self._device
+            )
+        else:
+            for index, row in enumerate(rows):
+                have = have_before[index]
+                needed = needed_per_row[index]
+                if needed > have:
+                    allocated = [
+                        state.free_pages.pop() for _ in range(needed - have)
+                    ]
+                    state.pages_per_row[row].extend(allocated)
+                    new_pages.extend(allocated)
+                    table_chunk = tensorplay.tensor(
+                        allocated, dtype=tensorplay.int32, device=self._device
+                    )
+                    state.table[row, have:needed] = table_chunk
 
         cow_alloc: list[tuple[int, int, int, int]] = []
         for index, page_slot, old_page in cow_plan:
@@ -566,12 +600,80 @@ class VMMPagedCache(Cache):
         for index, row in enumerate(rows):
             state.seq_lens[row] = starts[index] + seq
 
+        if cow_alloc or new_pages:
+            state.slot_table = None
+        pages_preserved = (
+            all_rows_append
+            and not cow_alloc
+            and not new_pages
+            and self.batch_size >= 2
+        )
+        if pages_preserved:
+            for plan_key in list(state.prefix_plans):
+                plan = state.prefix_plans[plan_key]
+                if plan is None:
+                    continue
+                if plan["suffix_table"] is None:
+                    del state.prefix_plans[plan_key]
+                    continue
+                plan["suffix_len"] += seq
+                used = plan["suffix_seqused"]
+                if used is not None:
+                    if plan["is_causal"] and plan["seq_q"] > 1:
+                        used.add_(seq)
+                    else:
+                        used.fill_(plan["suffix_len"])
+        else:
+            state.prefix_plans.clear()
         flat_k = state.k_pool.view(
             self.num_pages * self.block_size, self.num_kv_heads, self.head_dim
         )
         flat_v = state.v_pool.view(
             self.num_pages * self.block_size, self.num_kv_heads, self.head_dim
         )
+        fast_single = (
+            seq == 1
+            and len(rows) == self.batch_size
+            and rows == list(range(self.batch_size))
+            and len(set(starts)) == 1
+        )
+        if fast_single:
+            start = starts[0]
+            logical_block = start // self.block_size
+            offset = start % self.block_size
+            pages_col = tuple(
+                state.pages_per_row[row][logical_block]
+                for row in range(self.batch_size)
+            )
+            meta = (logical_block, pages_col)
+            cached = state.slot_table
+            if cached is None or cached[0] != meta:
+                block = self.block_size
+                slot_rows = [
+                    [
+                        pages_col[row] * block + pos
+                        for row in range(self.batch_size)
+                    ]
+                    for pos in range(block)
+                ]
+                slot_table = tensorplay.tensor(
+                    slot_rows, dtype=tensorplay.int64, device=self._device
+                )
+                state.slot_table = (meta, slot_table)
+            else:
+                slot_table = cached[1]
+            slots = slot_table[offset]
+            flat_k.index_copy_(
+                0, slots, key.reshape(self.batch_size, self.num_kv_heads, self.head_dim)
+            )
+            flat_v.index_copy_(
+                0,
+                slots,
+                value.reshape(self.batch_size, self.num_kv_heads, self.head_dim),
+            )
+            state.seqused.fill_(state.seq_lens[0])
+            return
+
         for index, row in enumerate(rows):
             start = starts[index]
             token_index = tensorplay.arange(
@@ -590,7 +692,6 @@ class VMMPagedCache(Cache):
             flat_k[slots] = row_k
             flat_v[slots] = row_v
 
-        state.prefix_plans.clear()
         self._update_seqused(state)
 
     def _share_prefix_layer(
@@ -616,6 +717,7 @@ class VMMPagedCache(Cache):
             state.table[target_row, :pages_needed] = shared
             self._retain_pages(state, pages)
         state.prefix_plans.clear()
+        state.slot_table = None
         self._update_seqused(state)
 
     def share_prefix(
@@ -956,6 +1058,8 @@ class VMMPagedCache(Cache):
             "suffix_table": suffix_table,
             "suffix_seqused": suffix_seqused,
             "suffix_cu": suffix_cu,
+            "seq_q": seq_q,
+            "is_causal": is_causal,
         }
         state.prefix_plans[key] = plan
         return plan
@@ -1039,10 +1143,8 @@ class VMMPagedCache(Cache):
             softcap=softcap,
         )
         out_segments = prefix_out.reshape(chunks, trows, kv_heads, head_dim)
-        lse_segments = (
-            prefix_lse.reshape(kv_heads, chunks, trows)
-            .permute(1, 2, 0)
-            .contiguous()
+        lse_segments = prefix_lse.reshape(kv_heads, chunks, trows).permute(
+            1, 2, 0
         )
         suffix_len = int(plan["suffix_len"])
         if suffix_len > 0:
@@ -1061,10 +1163,7 @@ class VMMPagedCache(Cache):
                 [out_segments, suffix_out.unsqueeze(0)], dim=0
             )
             lse_segments = tensorplay.cat(
-                [
-                    lse_segments,
-                    suffix_lse.transpose(0, 1).unsqueeze(0).contiguous(),
-                ],
+                [lse_segments, suffix_lse.transpose(0, 1).unsqueeze(0)],
                 dim=0,
             )
         weights = tensorplay.softmax(lse_segments, dim=0)
@@ -1324,6 +1423,7 @@ class VMMPagedCache(Cache):
             if released:
                 self._release_pages(state, released)
             state.prefix_plans.clear()
+            state.slot_table = None
             state.seqused.copy_(
                 tensorplay.tensor(
                     state.seq_lens, dtype=tensorplay.int32, device=self._device

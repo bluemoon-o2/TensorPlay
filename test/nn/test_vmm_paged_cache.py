@@ -636,6 +636,94 @@ def test_shared_prefix_speculative_query_folds_tokens_with_lse(dtype, causal):
 
 
 @CUDA
+def test_incremental_single_token_append_updates_shared_prefix_plan():
+    cache = _make_cache(
+        block_size=128, num_pages=48, batch_size=4, num_kv_heads=2, head_dim=64,
+        dtype=tp.float16,
+    )
+    tp.manual_seed(97)
+    prefix_len = 1024
+    prompt_k = tp.randn(1, 2, prefix_len, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    prompt_v = tp.randn(1, 2, prefix_len, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append_row(prompt_k[0], prompt_v[0], 0)
+    for row in range(1, 4):
+        cache.fork_row(target_row=row, source_row=0)
+    suffix_k = tp.randn(4, 2, 127, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    suffix_v = tp.randn(4, 2, 127, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append(suffix_k, suffix_v)
+    assert cache.row_seq_lengths(0) == (1151, 1151, 1151, 1151)
+    assert cache.allocated_pages(0) == 12
+    prefix_k = np.repeat(prompt_k.float().cpu().numpy(), 4, axis=0)
+    prefix_v = np.repeat(prompt_v.float().cpu().numpy(), 4, axis=0)
+    suffix_k_np = suffix_k.float().cpu().numpy()
+    suffix_v_np = suffix_v.float().cpu().numpy()
+    q = tp.randn(4, 4, 1, 64, dtype=tp.float16, device="cuda:0") * 0.3
+    scale = 0.125
+    for step in range(4):
+        next_k = tp.randn(4, 2, 1, 64, dtype=tp.float16, device="cuda:0") * 0.2
+        next_v = tp.randn(4, 2, 1, 64, dtype=tp.float16, device="cuda:0") * 0.2
+        cache.append(next_k, next_v)
+        suffix_k_np = np.concatenate(
+            [suffix_k_np, next_k.float().cpu().numpy()], axis=2
+        )
+        suffix_v_np = np.concatenate(
+            [suffix_v_np, next_v.float().cpu().numpy()], axis=2
+        )
+        if step == 1:
+            # The previous step filled the last slot of the private suffix
+            # page; this append allocates the next page for every row.
+            assert cache.allocated_pages(0) == 16
+        want = _dense_reference(
+            q.float().cpu().numpy(),
+            np.concatenate([prefix_k, suffix_k_np], axis=2),
+            np.concatenate([prefix_v, suffix_v_np], axis=2),
+            scale=scale,
+            causal=True,
+        )
+        out = cache.attention(q, scale=scale, window_size=(-1, 0))
+        assert _max_error(out.float().cpu().numpy(), want) < 4e-2
+
+
+@CUDA
+@pytest.mark.parametrize("causal", [True, False])
+def test_incremental_append_updates_speculative_shared_prefix_plan(causal):
+    cache = _make_cache(
+        block_size=128, num_pages=48, batch_size=4, num_kv_heads=2, head_dim=64,
+        dtype=tp.float16,
+    )
+    tp.manual_seed(101)
+    prefix_len = 1024
+    prompt_k = tp.randn(1, 2, prefix_len, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    prompt_v = tp.randn(1, 2, prefix_len, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append_row(prompt_k[0], prompt_v[0], 0)
+    for row in range(1, 4):
+        cache.fork_row(target_row=row, source_row=0)
+    suffix_k = tp.randn(4, 2, 128, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    suffix_v = tp.randn(4, 2, 128, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append(suffix_k, suffix_v)
+    prefix_k = np.repeat(prompt_k.float().cpu().numpy(), 4, axis=0)
+    prefix_v = np.repeat(prompt_v.float().cpu().numpy(), 4, axis=0)
+    all_k = np.concatenate([prefix_k, suffix_k.float().cpu().numpy()], axis=2)
+    all_v = np.concatenate([prefix_v, suffix_v.float().cpu().numpy()], axis=2)
+    seq_q = 3
+    q = tp.randn(4, 4, seq_q, 64, dtype=tp.float16, device="cuda:0") * 0.3
+    window = (-1, 0) if causal else (-1, -1)
+    scale = 0.125
+    for _ in range(3):
+        next_k = tp.randn(4, 2, 1, 64, dtype=tp.float16, device="cuda:0") * 0.2
+        next_v = tp.randn(4, 2, 1, 64, dtype=tp.float16, device="cuda:0") * 0.2
+        cache.append(next_k, next_v)
+        all_k = np.concatenate([all_k, next_k.float().cpu().numpy()], axis=2)
+        all_v = np.concatenate([all_v, next_v.float().cpu().numpy()], axis=2)
+        want = _dense_reference(
+            q.float().cpu().numpy(), all_k, all_v, scale=scale, causal=causal
+        )
+        out = cache.attention(q, scale=scale, window_size=window)
+        assert _max_error(out.float().cpu().numpy(), want) < 4e-2
+    assert cache.row_seq_lengths(0) == (1155, 1155, 1155, 1155)
+
+
+@CUDA
 def test_capacity_limits_and_explicit_reserve_validation():
     with pytest.raises(ValueError):
         VMMPagedCache(

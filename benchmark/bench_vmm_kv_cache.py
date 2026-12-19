@@ -185,7 +185,11 @@ def reference_sdpa(
 
 
 def make_vmm_cache(
-    case: dict[str, Any], inputs: dict[str, Any], *, include_suffix: bool
+    case: dict[str, Any],
+    inputs: dict[str, Any],
+    *,
+    include_suffix: bool,
+    extra_pages: int = 0,
 ) -> VMMPagedCache:
     B = int(case["batch_size"])
     P = int(case["prefix_len"])
@@ -195,7 +199,11 @@ def make_vmm_cache(
     block = int(case["block_size"])
     prefix_pages = (P + block - 1) // block
     suffix_pages = (S + block - 1) // block
-    num_pages = prefix_pages + (B * suffix_pages if include_suffix else 0)
+    num_pages = (
+        prefix_pages
+        + (B * suffix_pages if include_suffix else 0)
+        + B * int(extra_pages)
+    )
     cache = VMMPagedCache(
         block_size=block,
         num_pages=num_pages,
@@ -383,8 +391,214 @@ def run_vmm_suspend_resume(
     }
 
 
+def measure_decode_loop(
+    case: dict[str, Any],
+    inputs: dict[str, Any],
+    *,
+    steps: int,
+    reps: int,
+) -> dict[str, Any]:
+    """Time an incremental decode loop: each step writes one new token per
+    row, then runs a one-token attention step.  The VMM cache starts with the
+    shared prefix and initial suffix already populated; reference baselines use
+    a preallocated dense per-row KV cache and a shared-prefix cache that cats
+    prefix and suffix each step."""
+    B = int(case["batch_size"])
+    P = int(case["prefix_len"])
+    S = int(case["suffix_len"])
+    Hkv = int(case["kv_heads"])
+    Hq = int(case["q_heads"])
+    D = int(case["head_dim"])
+    T = P + S
+    block = int(case["block_size"])
+    scale = 1.0 / math.sqrt(D)
+    device = inputs["device"]
+    dtype = inputs["dtype"]
+    enable_gqa = Hq != Hkv
+    torch.manual_seed(17)
+    k_steps = [
+        torch.randn(B, Hkv, 1, D, device=device, dtype=dtype) * 0.2
+        for _ in range(steps)
+    ]
+    v_steps = [
+        torch.randn(B, Hkv, 1, D, device=device, dtype=dtype) * 0.2
+        for _ in range(steps)
+    ]
+    q_steps = [
+        torch.randn(B, Hq, 1, D, device=device, dtype=dtype) * 0.3
+        for _ in range(steps)
+    ]
+    k_steps_tp = [to_tp(tensor) for tensor in k_steps]
+    v_steps_tp = [to_tp(tensor) for tensor in v_steps]
+    q_steps_tp = [to_tp(tensor) for tensor in q_steps]
+    extra_pages = (steps + block - 1) // block + 1
+
+    # Warm the kernels and VMM plans on a throwaway cache.
+    warm_cache = make_vmm_cache(
+        case, inputs, include_suffix=True, extra_pages=extra_pages
+    )
+    for i in range(min(3, steps)):
+        warm_cache.append(k_steps_tp[i], v_steps_tp[i])
+        warm_cache.attention(
+            q_steps_tp[i], scale=scale, window_size=(-1, 0),
+            max_k=T + steps,
+        )
+    torch.cuda.synchronize()
+    del warm_cache
+
+    vmm_samples: list[float] = []
+    vmm_last_out = None
+    vmm_last_mapped = 0
+    for _ in range(reps):
+        cache = make_vmm_cache(
+            case, inputs, include_suffix=True, extra_pages=extra_pages
+        )
+        torch.cuda.synchronize()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        out = None
+        for i in range(steps):
+            cache.append(k_steps_tp[i], v_steps_tp[i])
+            out = cache.attention(
+                q_steps_tp[i], scale=scale, window_size=(-1, 0),
+                max_k=T + steps,
+            )
+        end.record()
+        torch.cuda.synchronize()
+        vmm_samples.append(float(start.elapsed_time(end)))
+        vmm_last_out = to_ref(out).clone()
+        vmm_last_mapped = int(cache.mapped_bytes)
+        del cache
+
+    # Preallocated dense per-row KV cache baseline.
+    max_t = T + steps
+    k_dense = torch.empty(B, Hkv, max_t, D, device=device, dtype=dtype)
+    v_dense = torch.empty_like(k_dense)
+    k_dense[:, :, :T].copy_(
+        torch.cat(
+            [inputs["k_prefix"].expand(B, -1, -1, -1), inputs["k_suffix"]],
+            dim=2,
+        )
+    )
+    v_dense[:, :, :T].copy_(
+        torch.cat(
+            [inputs["v_prefix"].expand(B, -1, -1, -1), inputs["v_suffix"]],
+            dim=2,
+        )
+    )
+    for i in range(min(3, steps)):
+        F.scaled_dot_product_attention(
+            q_steps[i], k_dense[:, :, :T], v_dense[:, :, :T],
+            scale=scale, enable_gqa=enable_gqa,
+        )
+    dense_samples: list[float] = []
+    dense_last_out = None
+    for _ in range(reps):
+        torch.cuda.synchronize()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        out = None
+        for i in range(steps):
+            pos = T + i
+            k_dense[:, :, pos : pos + 1].copy_(k_steps[i])
+            v_dense[:, :, pos : pos + 1].copy_(v_steps[i])
+            out = F.scaled_dot_product_attention(
+                q_steps[i], k_dense[:, :, : pos + 1], v_dense[:, :, : pos + 1],
+                scale=scale, enable_gqa=enable_gqa,
+            )
+        end.record()
+        torch.cuda.synchronize()
+        dense_samples.append(float(start.elapsed_time(end)))
+        dense_last_out = out.clone()
+    dense_static_bytes = int(
+        2 * B * Hkv * max_t * D * torch.empty((), dtype=dtype).element_size()
+    )
+
+    # Shared-prefix baseline that cats prefix and suffix every step.
+    max_s = S + steps
+    k_suffix_buf = torch.empty(B, Hkv, max_s, D, device=device, dtype=dtype)
+    v_suffix_buf = torch.empty_like(k_suffix_buf)
+    k_suffix_buf[:, :, :S].copy_(inputs["k_suffix"])
+    v_suffix_buf[:, :, :S].copy_(inputs["v_suffix"])
+    k_pre = inputs["k_prefix"].expand(B, -1, -1, -1)
+    v_pre = inputs["v_prefix"].expand(B, -1, -1, -1)
+    for i in range(min(3, steps)):
+        k_cat = torch.cat([k_pre, k_suffix_buf[:, :, : S + i + 1]], dim=2)
+        v_cat = torch.cat([v_pre, v_suffix_buf[:, :, : S + i + 1]], dim=2)
+        F.scaled_dot_product_attention(
+            q_steps[i], k_cat, v_cat, scale=scale, enable_gqa=enable_gqa,
+        )
+    cat_samples: list[float] = []
+    for _ in range(reps):
+        torch.cuda.synchronize()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        for i in range(steps):
+            pos = S + i
+            k_suffix_buf[:, :, pos : pos + 1].copy_(k_steps[i])
+            v_suffix_buf[:, :, pos : pos + 1].copy_(v_steps[i])
+            k_cat = torch.cat([k_pre, k_suffix_buf[:, :, : pos + 1]], dim=2)
+            v_cat = torch.cat([v_pre, v_suffix_buf[:, :, : pos + 1]], dim=2)
+            F.scaled_dot_product_attention(
+                q_steps[i], k_cat, v_cat, scale=scale, enable_gqa=enable_gqa,
+            )
+        end.record()
+        torch.cuda.synchronize()
+        cat_samples.append(float(start.elapsed_time(end)))
+
+    def loop_stats(samples: list[float]) -> dict[str, Any]:
+        median_ms = float(statistics.median(samples))
+        return {
+            "median_ms": median_ms,
+            "min_ms": float(min(samples)),
+            "samples_ms": [float(value) for value in samples],
+            "us_per_step": float(median_ms / steps * 1000.0),
+            "steps_per_second": float(steps / (median_ms / 1000.0)),
+        }
+
+    vmm_loop = loop_stats(vmm_samples)
+    dense_loop = loop_stats(dense_samples)
+    cat_loop = loop_stats(cat_samples)
+    return {
+        "steps": steps,
+        "reps": reps,
+        "batch_size": B,
+        "vmm": {
+            **vmm_loop,
+            "mapped_bytes_after": vmm_last_mapped,
+        },
+        "reference_dense_static": {
+            **dense_loop,
+            "kv_cache_bytes": dense_static_bytes,
+        },
+        "reference_shared_cat": cat_loop,
+        "vmm_over_dense_latency_ratio": float(
+            vmm_loop["median_ms"] / max(dense_loop["median_ms"], 1e-9)
+        ),
+        "vmm_over_shared_cat_latency_ratio": float(
+            vmm_loop["median_ms"] / max(cat_loop["median_ms"], 1e-9)
+        ),
+        "speedup_over_dense": float(
+            dense_loop["median_ms"] / max(vmm_loop["median_ms"], 1e-9)
+        ),
+        "speedup_over_shared_cat": float(
+            cat_loop["median_ms"] / max(vmm_loop["median_ms"], 1e-9)
+        ),
+        "output_error_vs_dense": error_metrics(vmm_last_out, dense_last_out),
+    }
+
+
 def run_scenario(
-    case: dict[str, Any], *, reps: int, warmup: int, skip_reference: bool
+    case: dict[str, Any],
+    *,
+    reps: int,
+    warmup: int,
+    skip_reference: bool,
+    loop_steps: int = 128,
+    loop_reps: int = 3,
 ) -> dict[str, Any]:
     inputs = make_inputs(case)
     B = int(case["batch_size"])
@@ -630,6 +844,12 @@ def run_scenario(
             )
         }
 
+    if not skip_reference and Q == 1 and loop_steps > 0:
+        torch.cuda.empty_cache()
+        result["decode_loop"] = measure_decode_loop(
+            case, inputs, steps=loop_steps, reps=loop_reps
+        )
+
     del cache, query_tp, vmm_out
     del inputs
     gc.collect()
@@ -643,6 +863,18 @@ def main() -> None:
     parser.add_argument("--reps", type=int, default=25)
     parser.add_argument("--warmup", type=int, default=8)
     parser.add_argument("--filter", default="")
+    parser.add_argument(
+        "--loop-steps",
+        type=int,
+        default=128,
+        help="incremental single-token decode steps per loop (0 disables)",
+    )
+    parser.add_argument(
+        "--loop-reps",
+        type=int,
+        default=5,
+        help="repetitions of the incremental decode loop",
+    )
     parser.add_argument(
         "--skip-reference",
         action="store_true",
@@ -675,6 +907,8 @@ def main() -> None:
             reps=args.reps,
             warmup=args.warmup,
             skip_reference=args.skip_reference,
+            loop_steps=args.loop_steps,
+            loop_reps=args.loop_reps,
         )
         report["scenarios"].append(result)
         mem = result["memory"]
@@ -710,6 +944,18 @@ def main() -> None:
                 f"{suspend['reference']['reference_offload_ms']:.3f} ms; "
                 "host bytes ratio="
                 f"{suspend['reference']['host_bytes_ratio']:.2f}x",
+                flush=True,
+            )
+        if "decode_loop" in result:
+            loop = result["decode_loop"]
+            print(
+                f"  decode loop ({loop['steps']} steps): vmm="
+                f"{loop['vmm']['us_per_step']:.1f} us/step "
+                f"dense={loop['reference_dense_static']['us_per_step']:.1f} "
+                f"shared-cat={loop['reference_shared_cat']['us_per_step']:.1f} "
+                f"speedup dense={loop['speedup_over_dense']:.2f}x "
+                f"shared-cat={loop['speedup_over_shared_cat']:.2f}x "
+                f"err={loop['output_error_vs_dense']['max_abs']:.2e}",
                 flush=True,
             )
     if args.json_out is not None:
