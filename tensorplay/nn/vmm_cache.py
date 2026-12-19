@@ -11,7 +11,10 @@
   and unmapped again when those pages are released;
 * suspend/resume, which snapshots live pages to host memory, releases every
   physical chunk, and later restores the same virtual addresses so tensors and
-  captured CUDA graphs keep working without rebinding pointers.
+  captured CUDA graphs keep working without rebinding pointers;
+* page-level sharing and copy-on-write: several rows can fork a shared prefix
+  without copying its pages, and a row that writes into a shared partial page
+  copies only that page before mutation.
 
 The cache is an inference paged KV store: its ``update`` method follows the
 common cache protocol by gathering a contiguous view, while ``append`` plus
@@ -43,6 +46,7 @@ class _LayerState:
         "pages_per_row",
         "seq_lens",
         "chunk_refs",
+        "page_refs",
         "allocated",
         "host_snapshot",
     )
@@ -66,6 +70,7 @@ class _LayerState:
         self.pages_per_row: list[list[int]] = [[] for _ in range(batch)]
         self.seq_lens = [0] * batch
         self.chunk_refs: dict[int, int] = {}
+        self.page_refs: dict[int, int] = {}
         self.allocated: set[int] = set()
         self.host_snapshot: tuple[list[int], Tensor, Tensor] | None = None
 
@@ -321,10 +326,13 @@ class VMMPagedCache(Cache):
         for start, count in _chunk_runs(chunks):
             state.region.unmap(start * self._chunk, count * self._chunk)
 
-    def _activate_pages(self, state: _LayerState, pages: Iterable[int]) -> None:
+    def _retain_pages(self, state: _LayerState, pages: Iterable[int]) -> None:
         new_chunks: set[int] = set()
         for page in pages:
-            state.allocated.add(page)
+            refs = state.page_refs.get(page, 0)
+            if refs == 0:
+                state.allocated.add(page)
+            state.page_refs[page] = refs + 1
             for chunk in self._chunks_for_page(page):
                 previous = state.chunk_refs.get(chunk, 0)
                 if previous == 0:
@@ -336,10 +344,16 @@ class VMMPagedCache(Cache):
     def _release_pages(self, state: _LayerState, pages: Iterable[int]) -> None:
         emptied: set[int] = set()
         for page in pages:
-            if page not in state.allocated:
+            refs = state.page_refs.get(page, 0)
+            if refs <= 0:
                 continue
-            state.allocated.remove(page)
-            state.free_pages.append(page)
+            refs -= 1
+            if refs == 0:
+                state.page_refs.pop(page, None)
+                state.allocated.discard(page)
+                state.free_pages.append(page)
+            else:
+                state.page_refs[page] = refs
             for chunk in self._chunks_for_page(page):
                 remaining = state.chunk_refs.get(chunk, 0) - 1
                 if remaining <= 0:
@@ -370,7 +384,12 @@ class VMMPagedCache(Cache):
 
     # -- cache writes ------------------------------------------------------
 
-    def _check_kv(self, tensor: Tensor, name: str) -> None:
+    def _check_kv(
+        self,
+        tensor: Tensor,
+        name: str,
+        expected_batch: int | None = None,
+    ) -> None:
         if not tensor.is_cuda:
             raise ValueError(f"{name} must be a CUDA tensor")
         if tensor.dtype != self.dtype:
@@ -387,9 +406,13 @@ class VMMPagedCache(Cache):
                 f"got rank {tensor.dim()}"
             )
         batch, heads, _seq, dim = (int(tensor.shape[i]) for i in range(4))
-        if batch != self.batch_size:
+        batch_target = self.batch_size if expected_batch is None else expected_batch
+        if batch != batch_target:
+            expected_label = (
+                "cache batch_size" if expected_batch is None else "expected batch"
+            )
             raise ValueError(
-                f"{name} batch {batch} does not match cache batch_size {self.batch_size}"
+                f"{name} batch {batch} does not match {expected_label} {batch_target}"
             )
         if heads != self.num_kv_heads:
             raise ValueError(
@@ -401,6 +424,13 @@ class VMMPagedCache(Cache):
             )
         if int(tensor.shape[2]) <= 0:
             raise ValueError(f"{name} sequence length must be positive")
+
+    def _update_seqused(self, state: _LayerState) -> None:
+        state.seqused.copy_(
+            tensorplay.tensor(
+                state.seq_lens, dtype=tensorplay.int32, device=self._device
+            )
+        )
 
     def append(
         self,
@@ -415,33 +445,84 @@ class VMMPagedCache(Cache):
         self._check_kv(value, "value")
         if int(key.shape[2]) != int(value.shape[2]):
             raise ValueError("key and value sequence lengths must match")
+        self._append_rows(key, value, list(range(self.batch_size)), layer_idx)
+
+    def append_row(
+        self,
+        key: Tensor,
+        value: Tensor,
+        row: int,
+        layer_idx: int = 0,
+    ) -> None:
+        """Append one row's keys/values, accepting ``[heads, seq, head_dim]``
+        or a single-row ``[1, heads, seq, head_dim]`` tensor."""
+        self._require_active("append_row")
+        if row < 0 or row >= self.batch_size:
+            raise IndexError(f"batch index {row} out of range")
+        if key.dim() == 3 and value.dim() == 3:
+            key4 = key.unsqueeze(0)
+            value4 = value.unsqueeze(0)
+        elif (
+            key.dim() == 4
+            and value.dim() == 4
+            and int(key.shape[0]) == 1
+            and int(value.shape[0]) == 1
+        ):
+            key4 = key
+            value4 = value
+        else:
+            raise ValueError(
+                "append_row expects [heads, seq, head_dim] or "
+                "[1, heads, seq, head_dim] key/value tensors"
+            )
+        self._check_kv(key4, "key", expected_batch=1)
+        self._check_kv(value4, "value", expected_batch=1)
+        if int(key4.shape[2]) != int(value4.shape[2]):
+            raise ValueError("key and value sequence lengths must match")
+        self._append_rows(key4, value4, [int(row)], layer_idx)
+
+    def _append_rows(
+        self,
+        key: Tensor,
+        value: Tensor,
+        rows: list[int],
+        layer_idx: int,
+    ) -> None:
         state = self._ensure_layer(layer_idx)
         seq = int(key.shape[2])
-        batch = self.batch_size
+        starts = [state.seq_lens[row] for row in rows]
+        have_before = [len(state.pages_per_row[row]) for row in rows]
         needed_per_row: list[int] = []
-        new_total = 0
-        for row in range(batch):
-            total = state.seq_lens[row] + seq
+        cow_plan: list[tuple[int, int, int]] = []
+        total_new = 0
+        for index, row in enumerate(rows):
+            start = starts[index]
+            have = have_before[index]
+            total = start + seq
             needed = (total + self.block_size - 1) // self.block_size
             if needed > self.max_blocks_per_row:
                 raise RuntimeError(
                     f"VMMPagedCache overflow: row {row} needs {needed} blocks, "
                     f"block table holds {self.max_blocks_per_row}"
                 )
-            have = len(state.pages_per_row[row])
-            new_total += max(0, needed - have)
             needed_per_row.append(needed)
-        if new_total > len(state.free_pages):
+            total_new += max(0, needed - have)
+            if start % self.block_size != 0 and have > 0:
+                page_slot = start // self.block_size
+                old_page = state.pages_per_row[row][page_slot]
+                if state.page_refs.get(old_page, 0) > 1:
+                    cow_plan.append((index, page_slot, old_page))
+                    total_new += 1
+        if total_new > len(state.free_pages):
             raise RuntimeError(
-                f"VMMPagedCache overflow: {new_total} pages needed, "
+                f"VMMPagedCache overflow: {total_new} pages needed, "
                 f"{len(state.free_pages)} free"
             )
 
         new_pages: list[int] = []
-        starts = list(state.seq_lens)
-        for row in range(batch):
-            have = len(state.pages_per_row[row])
-            needed = needed_per_row[row]
+        for index, row in enumerate(rows):
+            have = have_before[index]
+            needed = needed_per_row[index]
             if needed > have:
                 allocated = [state.free_pages.pop() for _ in range(needed - have)]
                 state.pages_per_row[row].extend(allocated)
@@ -450,11 +531,31 @@ class VMMPagedCache(Cache):
                     allocated, dtype=tensorplay.int32, device=self._device
                 )
                 state.table[row, have:needed] = table_chunk
-            state.seq_lens[row] = starts[row] + seq
 
-        # Map only the physical chunks touched by the newly allocated pages
-        # before any kernel writes into them.
-        self._activate_pages(state, new_pages)
+        cow_alloc: list[tuple[int, int, int, int]] = []
+        for index, page_slot, old_page in cow_plan:
+            new_page = state.free_pages.pop()
+            new_pages.append(new_page)
+            cow_alloc.append((index, page_slot, old_page, new_page))
+
+        # Map only the physical chunks touched by newly allocated pages before
+        # any kernel copies or writes into them.
+        self._retain_pages(state, new_pages)
+
+        # A partial tail page shared by several rows is copied once for each
+        # row that is about to write it, so other rows keep the old contents.
+        for index, page_slot, old_page, new_page in cow_alloc:
+            row = rows[index]
+            state.k_pool[new_page].copy_(state.k_pool[old_page])
+            state.v_pool[new_page].copy_(state.v_pool[old_page])
+            state.pages_per_row[row][page_slot] = new_page
+            state.table[row, page_slot : page_slot + 1] = tensorplay.tensor(
+                [new_page], dtype=tensorplay.int32, device=self._device
+            )
+            self._release_pages(state, [old_page])
+
+        for index, row in enumerate(rows):
+            state.seq_lens[row] = starts[index] + seq
 
         flat_k = state.k_pool.view(
             self.num_pages * self.block_size, self.num_kv_heads, self.head_dim
@@ -462,8 +563,8 @@ class VMMPagedCache(Cache):
         flat_v = state.v_pool.view(
             self.num_pages * self.block_size, self.num_kv_heads, self.head_dim
         )
-        for row in range(batch):
-            start = starts[row]
+        for index, row in enumerate(rows):
+            start = starts[index]
             token_index = tensorplay.arange(
                 start,
                 start + seq,
@@ -475,16 +576,119 @@ class VMMPagedCache(Cache):
             slots = (
                 table_entries * self.block_size + token_index % self.block_size
             )
-            row_k = key[row].transpose(0, 1).contiguous()
-            row_v = value[row].transpose(0, 1).contiguous()
+            row_k = key[index].transpose(0, 1).contiguous()
+            row_v = value[index].transpose(0, 1).contiguous()
             flat_k[slots] = row_k
             flat_v[slots] = row_v
 
-        state.seqused.copy_(
-            tensorplay.tensor(
-                state.seq_lens, dtype=tensorplay.int32, device=self._device
+        self._update_seqused(state)
+
+    def _share_prefix_layer(
+        self,
+        state: _LayerState,
+        target_row: int,
+        source_row: int,
+        length: int,
+    ) -> None:
+        pages_needed = (length + self.block_size - 1) // self.block_size
+        pages = list(state.pages_per_row[source_row][:pages_needed])
+        if len(pages) != pages_needed:
+            raise RuntimeError(
+                f"source row {source_row} does not have {pages_needed} pages"
             )
-        )
+        state.pages_per_row[target_row] = pages
+        state.seq_lens[target_row] = length
+        state.table[target_row].fill_(-1)
+        if pages:
+            shared = tensorplay.tensor(
+                pages, dtype=tensorplay.int32, device=self._device
+            )
+            state.table[target_row, :pages_needed] = shared
+            self._retain_pages(state, pages)
+        self._update_seqused(state)
+
+    def share_prefix(
+        self,
+        target_row: int,
+        source_row: int,
+        length: int | None = None,
+        layer_idx: int = 0,
+    ) -> None:
+        """Make an empty ``target_row`` share the first ``length`` tokens of
+        ``source_row`` in one layer without copying their pages."""
+        self._require_active("share_prefix")
+        if target_row < 0 or target_row >= self.batch_size:
+            raise IndexError(f"batch index {target_row} out of range")
+        if source_row < 0 or source_row >= self.batch_size:
+            raise IndexError(f"batch index {source_row} out of range")
+        if target_row == source_row:
+            raise ValueError("target_row and source_row must differ")
+        state = self._require_layer(layer_idx)
+        if state.seq_lens[target_row] != 0:
+            raise RuntimeError(
+                f"target row {target_row} must be empty before sharing a prefix"
+            )
+        source_len = state.seq_lens[source_row]
+        if source_len <= 0:
+            raise RuntimeError(f"source row {source_row} has no cached tokens")
+        prefix_len = source_len if length is None else int(length)
+        if prefix_len <= 0:
+            raise ValueError("prefix length must be positive")
+        if prefix_len > source_len:
+            raise ValueError(
+                f"prefix length {prefix_len} exceeds source row length {source_len}"
+            )
+        self._share_prefix_layer(state, target_row, source_row, prefix_len)
+
+    def fork_row(
+        self,
+        target_row: int,
+        source_row: int,
+        length: int | None = None,
+    ) -> None:
+        """Share a source row's cached prefix with an empty target row across
+        every populated layer.  The default length is the full source length."""
+        self._require_active("fork_row")
+        if target_row < 0 or target_row >= self.batch_size:
+            raise IndexError(f"batch index {target_row} out of range")
+        if source_row < 0 or source_row >= self.batch_size:
+            raise IndexError(f"batch index {source_row} out of range")
+        if target_row == source_row:
+            raise ValueError("target_row and source_row must differ")
+        if not self._layers:
+            raise RuntimeError("VMMPagedCache has no populated layers to fork")
+        for layer_idx, state in sorted(self._layers.items()):
+            if state.seq_lens[target_row] != 0:
+                raise RuntimeError(
+                    f"target row {target_row} must be empty before sharing a prefix"
+                )
+            if state.seq_lens[source_row] <= 0:
+                raise RuntimeError(
+                    f"source row {source_row} has no cached tokens in layer {layer_idx}"
+                )
+        if length is None:
+            lengths = {
+                state.seq_lens[source_row] for state in self._layers.values()
+            }
+            if len(lengths) != 1:
+                raise ValueError(
+                    "populated layers have different source lengths; "
+                    "pass an explicit prefix length"
+                )
+            prefix_len = lengths.pop()
+        else:
+            prefix_len = int(length)
+        if prefix_len <= 0:
+            raise ValueError("prefix length must be positive")
+        for layer_idx, state in sorted(self._layers.items()):
+            source_len = state.seq_lens[source_row]
+            if prefix_len > source_len:
+                raise ValueError(
+                    f"prefix length {prefix_len} exceeds layer {layer_idx} "
+                    f"source length {source_len}"
+                )
+        for _layer_idx, state in sorted(self._layers.items()):
+            self._share_prefix_layer(state, target_row, source_row, prefix_len)
 
     def update(
         self, key: Tensor, value: Tensor, layer_idx: int = 0

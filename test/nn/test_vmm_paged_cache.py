@@ -263,6 +263,200 @@ def test_ragged_rows_share_chunks_and_decode_with_seqused_lengths():
 
 
 @CUDA
+def test_fork_row_shares_aligned_prefix_across_layers_without_copy():
+    cache = _make_cache(
+        block_size=128, num_pages=16, batch_size=3, num_kv_heads=2, head_dim=64,
+        dtype=tp.float16, num_layers=2,
+    )
+    tp.manual_seed(23)
+    prompt_k = [
+        tp.randn(2, 256, 64, dtype=tp.float16, device="cuda:0") * 0.2
+        for _ in range(2)
+    ]
+    prompt_v = [
+        tp.randn(2, 256, 64, dtype=tp.float16, device="cuda:0") * 0.2
+        for _ in range(2)
+    ]
+    for layer in range(2):
+        cache.append_row(prompt_k[layer], prompt_v[layer], 0, layer_idx=layer)
+        assert cache.row_seq_lengths(layer) == (256, 0, 0)
+    assert cache.allocated_pages(0) == 2
+    assert cache.allocated_pages(1) == 2
+
+    cache.fork_row(target_row=1, source_row=0)
+    cache.fork_row(target_row=2, source_row=0)
+    for layer in range(2):
+        assert cache.row_seq_lengths(layer) == (256, 256, 256)
+        assert cache.allocated_pages(layer) == 2
+        for row in (1, 2):
+            got_k, got_v = cache.gather_row(row, layer_idx=layer)
+            assert tp.allclose(got_k, prompt_k[layer], atol=0, rtol=0)
+            assert tp.allclose(got_v, prompt_v[layer], atol=0, rtol=0)
+        table = cache.block_table(layer).cpu().tolist()
+        assert table[0][:2] == table[1][:2] == table[2][:2]
+
+    # A shared full prefix page is never copied: each decode row only maps its
+    # own suffix page.
+    words = [
+        tp.randn(3, 2, 1, 64, dtype=tp.float16, device="cuda:0") * 0.2
+        for _ in range(4)
+    ]
+    cache.append(words[0], words[1], layer_idx=0)
+    cache.append(words[2], words[3], layer_idx=1)
+    assert cache.row_seq_lengths(0) == (257, 257, 257)
+    assert cache.allocated_pages(0) == 5
+    table = cache.block_table(0).cpu().tolist()
+    assert table[0][:2] == table[1][:2] == table[2][:2]
+    assert len({table[0][2], table[1][2], table[2][2]}) == 3
+    for row in range(3):
+        got_k, got_v = cache.gather_row(row)
+        assert tp.allclose(
+            got_k[:, :256], prompt_k[0], atol=0, rtol=0,
+        )
+        assert tp.allclose(got_v[:, :256], prompt_v[0], atol=0, rtol=0)
+        assert tp.allclose(got_k[:, 256], words[0][row, :, 0], atol=0, rtol=0)
+        assert tp.allclose(got_v[:, 256], words[1][row, :, 0], atol=0, rtol=0)
+
+    q = tp.randn(3, 4, 1, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    out = cache.attention(q, scale=0.125, window_size=(-1, 0))
+    assert tuple(out.shape) == (3, 4, 1, 64)
+    for row in range(3):
+        row_k = tp.cat([prompt_k[0], words[0][row]], dim=1)
+        row_v = tp.cat([prompt_v[0], words[1][row]], dim=1)
+        want = _dense_reference(
+            q[row : row + 1].float().cpu().numpy(),
+            row_k.reshape(1, 2, 257, 64).float().cpu().numpy(),
+            row_v.reshape(1, 2, 257, 64).float().cpu().numpy(),
+            scale=0.125,
+            causal=True,
+        )
+        assert _max_error(out[row : row + 1].float().cpu().numpy(), want) < 4e-2
+
+    # Suspending snapshots each physical page once and restores shared page
+    # references intact.
+    mapped_before = cache.mapped_bytes
+    cache.suspend()
+    assert cache.mapped_bytes == 0
+    cache.resume()
+    assert cache.mapped_bytes == mapped_before
+    for row in range(3):
+        got_k, _ = cache.gather_row(row)
+        assert tp.allclose(got_k[:, :256], prompt_k[0], atol=0, rtol=0)
+
+    # Dropping one branch frees only its private suffix page; the shared
+    # prompt pages stay resident until the last referencing branch goes.
+    cache.drop_rows([0, 1])
+    assert cache.row_seq_lengths(0) == (0, 0, 257)
+    assert cache.allocated_pages(0) == 3
+    assert cache.mapped_chunks(0) == 2
+    cache.drop_rows(2)
+    assert cache.allocated_pages(0) == 0
+    assert cache.mapped_chunks(0) == 0
+
+
+@CUDA
+def test_share_prefix_copies_on_write_only_for_shared_partial_pages():
+    cache = _make_cache(
+        block_size=128, num_pages=8, batch_size=2, num_kv_heads=2, head_dim=32,
+        dtype=tp.float16,
+    )
+    tp.manual_seed(29)
+    prompt_k = tp.randn(2, 200, 32, dtype=tp.float16, device="cuda:0") * 0.2
+    prompt_v = tp.randn(2, 200, 32, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append_row(prompt_k, prompt_v, 0)
+    assert cache.row_seq_lengths(0) == (200, 0)
+    assert cache.allocated_pages(0) == 2
+
+    cache.share_prefix(target_row=1, source_row=0, length=200)
+    assert cache.row_seq_lengths(0) == (200, 200)
+    assert cache.allocated_pages(0) == 2
+    assert tp.allclose(cache.gather_row(1)[0], prompt_k, atol=0, rtol=0)
+
+    with pytest.raises(RuntimeError):
+        cache.share_prefix(target_row=1, source_row=0)
+    with pytest.raises(ValueError):
+        cache.share_prefix(target_row=0, source_row=0)
+    with pytest.raises(RuntimeError):
+        cache.fork_row(target_row=1, source_row=0)
+    cache.drop_rows(1)
+    with pytest.raises(ValueError):
+        cache.share_prefix(target_row=1, source_row=0, length=201)
+    with pytest.raises(ValueError):
+        cache.share_prefix(target_row=1, source_row=0, length=0)
+    cache.share_prefix(target_row=1, source_row=0, length=200)
+
+    next_k = tp.randn(1, 2, 1, 32, dtype=tp.float16, device="cuda:0") * 0.2
+    next_v = tp.randn(1, 2, 1, 32, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append_row(next_k, next_v, 1)
+    assert cache.row_seq_lengths(0) == (200, 201)
+    assert cache.allocated_pages(0) == 3
+    source_k, _ = cache.gather_row(0)
+    target_k, _ = cache.gather_row(1)
+    assert tp.allclose(source_k, prompt_k, atol=0, rtol=0)
+    assert tp.allclose(target_k[:, :200], prompt_k, atol=0, rtol=0)
+    assert tp.allclose(target_k[:, 200], next_k[0, :, 0], atol=0, rtol=0)
+
+    # The source row still owns the original partial page, so writing it next
+    # needs no copy, and the target's copied page is not disturbed.
+    src_next_k = tp.randn(2, 1, 32, dtype=tp.float16, device="cuda:0") * 0.2
+    src_next_v = tp.randn(2, 1, 32, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append_row(src_next_k, src_next_v, 0)
+    assert cache.allocated_pages(0) == 3
+    assert cache.row_seq_lengths(0) == (201, 201)
+    source_k, _ = cache.gather_row(0)
+    target_k, _ = cache.gather_row(1)
+    assert tp.allclose(source_k[:, :200], prompt_k, atol=0, rtol=0)
+    assert tp.allclose(source_k[:, 200], src_next_k[:, 0], atol=0, rtol=0)
+    assert tp.allclose(target_k[:, :200], prompt_k, atol=0, rtol=0)
+    assert tp.allclose(target_k[:, 200], next_k[0, :, 0], atol=0, rtol=0)
+
+    # A shorter partial prefix shares pages and still copies on write; the
+    # source row's token at the overwritten position stays intact.
+    cache.drop_rows(1)
+    cache.share_prefix(target_row=1, source_row=0, length=130)
+    assert cache.row_seq_lengths(0) == (201, 130)
+    last_k = tp.randn(2, 1, 32, dtype=tp.float16, device="cuda:0") * 0.2
+    last_v = tp.randn(2, 1, 32, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append_row(last_k, last_v, 1)
+    src_k, _ = cache.gather_row(0)
+    tgt_k, _ = cache.gather_row(1)
+    assert tp.allclose(tgt_k[:, :130], src_k[:, :130], atol=0, rtol=0)
+    assert tp.allclose(tgt_k[:, 130], last_k[:, 0], atol=0, rtol=0)
+    assert tp.allclose(src_k[:, 130], prompt_k[:, 130], atol=0, rtol=0)
+
+
+@CUDA
+def test_copy_on_write_for_multiple_shared_partial_branches():
+    cache = _make_cache(
+        block_size=128, num_pages=8, batch_size=2, num_kv_heads=2, head_dim=32,
+        dtype=tp.float16,
+    )
+    tp.manual_seed(31)
+    prompt_k = tp.randn(2, 130, 32, dtype=tp.float16, device="cuda:0") * 0.2
+    prompt_v = tp.randn(2, 130, 32, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append_row(prompt_k, prompt_v, 0)
+    cache.share_prefix(target_row=1, source_row=0)
+    assert cache.allocated_pages(0) == 2
+
+    next_k = tp.randn(2, 2, 1, 32, dtype=tp.float16, device="cuda:0") * 0.2
+    next_v = tp.randn(2, 2, 1, 32, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append(next_k, next_v)
+    assert cache.row_seq_lengths(0) == (131, 131)
+    # Both branches copy the shared partial page; the full shared prefix page
+    # remains shared, and the replaced page returns to the free list.
+    assert cache.allocated_pages(0) == 3
+    for row in range(2):
+        got_k, _ = cache.gather_row(row)
+        assert tp.allclose(got_k[:, :130], prompt_k, atol=0, rtol=0)
+        assert tp.allclose(got_k[:, 130], next_k[row, :, 0], atol=0, rtol=0)
+    cache.drop_rows(1)
+    assert cache.allocated_pages(0) == 2
+    cache.drop_rows(0)
+    assert cache.allocated_pages(0) == 0
+    assert cache.mapped_chunks(0) == 0
+
+
+@CUDA
 def test_capacity_limits_and_explicit_reserve_validation():
     with pytest.raises(ValueError):
         VMMPagedCache(

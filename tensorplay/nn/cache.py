@@ -19,7 +19,8 @@ Available families:
 * :class:`VMMPagedCache` — a paged cache backed by CUDA virtual memory: the
   pool has one fixed virtual address, physical chunks are mapped only for
   allocated pages, and ``suspend()`` snapshots live pages to host memory and
-  releases the physical chunks until ``resume()``.
+  releases the physical chunks until ``resume()``. ``fork_row``/``share_prefix``
+  share cached prefixes across rows, copying a shared partial page on write.
 * :class:`QuantizedCache` — wraps another cache and stores the key/value
   tensors as int8 with per-position scales, dequantizing on read.
 
