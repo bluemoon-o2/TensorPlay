@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 import tensorplay as tp
-from tensorplay.nn.cache import VMMPagedCache
+from tensorplay.nn.cache import VMMPagedCache, VMMPrefixCache
 
 
 CUDA = pytest.mark.skipif(not tp.cuda.is_available(), reason="VMMPagedCache requires CUDA")
@@ -1093,3 +1093,248 @@ def test_cuda_graph_replay_tracks_new_pages_and_suspend_resume():
     assert _max_error(
         graph_out.float().cpu().numpy(), want_long.float().cpu().numpy()
     ) < 2e-3
+
+
+@CUDA
+@pytest.mark.parametrize("seq_q", [1, 3])
+@pytest.mark.parametrize("causal", [True, False])
+def test_ragged_shared_prefix_fast_attention_matches_dense(seq_q, causal):
+    cache = _make_cache(
+        block_size=128, num_pages=96, batch_size=4, num_kv_heads=2, head_dim=64,
+        dtype=tp.float16,
+    )
+    tp.manual_seed(121)
+    prefix_len = 1024
+    prompt_k = tp.randn(1, 2, prefix_len, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    prompt_v = tp.randn(1, 2, prefix_len, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append_row(prompt_k[0], prompt_v[0], 0)
+    for row in range(1, 4):
+        cache.fork_row(target_row=row, source_row=0)
+    suffix_lens = [0, 5, 40, 131] if seq_q == 1 else [3, 5, 40, 131]
+    sk_list = []
+    sv_list = []
+    for row, suffix_len in enumerate(suffix_lens):
+        if suffix_len == 0:
+            sk_list.append(None)
+            sv_list.append(None)
+            continue
+        sk = tp.randn(2, suffix_len, 64, dtype=tp.float16, device="cuda:0") * 0.2
+        sv = tp.randn(2, suffix_len, 64, dtype=tp.float16, device="cuda:0") * 0.2
+        cache.append_row(sk, sv, row)
+        sk_list.append(sk)
+        sv_list.append(sv)
+    q = tp.randn(4, 4, seq_q, 64, dtype=tp.float16, device="cuda:0") * 0.3
+    scale = 0.125
+    window = (-1, 0) if causal else (-1, -1)
+    out = cache.attention(q, scale=scale, window_size=window)
+    assert tuple(out.shape) == (4, 4, seq_q, 64)
+    prefix_k_np = np.repeat(prompt_k.float().cpu().numpy(), 4, axis=0)
+    prefix_v_np = np.repeat(prompt_v.float().cpu().numpy(), 4, axis=0)
+    out_np = out.float().cpu().numpy()
+    q_np = q.float().cpu().numpy()
+    for row in range(4):
+        parts_k = [prefix_k_np[row]]
+        parts_v = [prefix_v_np[row]]
+        if sk_list[row] is not None:
+            parts_k.append(sk_list[row].float().cpu().numpy())
+            parts_v.append(sv_list[row].float().cpu().numpy())
+        full_k = np.concatenate(parts_k, axis=1)[None]
+        full_v = np.concatenate(parts_v, axis=1)[None]
+        want = _dense_reference(
+            q_np[row : row + 1], full_k, full_v, scale=scale, causal=causal
+        )
+        assert _max_error(out_np[row : row + 1], want) < 4e-2
+
+
+@CUDA
+def test_attention_row_matches_dense_prefix_prefill():
+    cache = _make_cache(
+        block_size=128, num_pages=64, batch_size=2, num_kv_heads=2, head_dim=64,
+        dtype=tp.float16,
+    )
+    tp.manual_seed(127)
+    k = tp.randn(2, 2, 1152, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    v = tp.randn(2, 2, 1152, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append(k, v)
+    q = tp.randn(4, 37, 64, dtype=tp.float16, device="cuda:0") * 0.3
+    out = cache.attention_row(1, q, scale=0.125, window_size=(-1, 0))
+    assert tuple(out.shape) == (4, 37, 64)
+    k_np = k.float().cpu().numpy()[1:2]
+    v_np = v.float().cpu().numpy()[1:2]
+    want = _dense_reference(
+        q.float().cpu().numpy()[None], k_np, v_np, scale=0.125, causal=True
+    )
+    assert _max_error(out.float().cpu().numpy()[None], want) < 3e-2
+
+
+@CUDA
+def test_prefix_cache_adopts_registered_blocks_and_reports_hits():
+    cache = _make_cache(
+        block_size=128, num_pages=64, batch_size=3, num_kv_heads=2, head_dim=64,
+        dtype=tp.float16,
+    )
+    manager = VMMPrefixCache(cache)
+    tp.manual_seed(131)
+    prefix_len = 1024
+    system_tokens = list(range(prefix_len))
+    k_prefix = tp.randn(1, 2, prefix_len, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    v_prefix = tp.randn(1, 2, prefix_len, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    k_user = tp.randn(1, 2, 32, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    v_user = tp.randn(1, 2, 32, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append_row(k_prefix[0], v_prefix[0], 0)
+    cache.append_row(k_user[0], v_user[0], 0)
+    full_tokens = system_tokens + list(range(10000, 10032))
+    assert manager.register_row_blocks(0, full_tokens) == 8
+    manager.release_row(0)
+    assert manager.cached_prefix_length(system_tokens) == prefix_len
+    assert cache.page_refcount(0) == 1
+
+    for row in (1, 2):
+        matched = manager.adopt_prefix(row, system_tokens + list(range(row * 100, row * 100 + 32)))
+        assert matched == prefix_len
+        cache.append_row(k_user[0], v_user[0], row)
+    assert cache.row_seq_lengths(0) == (0, prefix_len + 32, prefix_len + 32)
+    assert cache.allocated_pages(0) == prefix_len // 128 + 2
+    assert manager.stats()["prefix_hits"] == 2
+    assert manager.stats()["prefix_tokens_matched"] == 2 * prefix_len
+    # All rows sharing the prefix point at the same physical pages.
+    assert cache.row_pages(1)[0] == cache.row_pages(2)[0]
+    assert cache.page_refcount(0) == 3  # node + two active rows
+    q = tp.randn(3, 4, 1, 64, dtype=tp.float16, device="cuda:0") * 0.3
+    # Row 0 is empty; fill it by adopting the prefix and one private token so
+    # all rows are active for the ragged decode comparison.
+    matched0 = manager.adopt_prefix(0, system_tokens + list(range(200, 232)))
+    assert matched0 == prefix_len
+    k_row0 = tp.randn(1, 2, 32, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    v_row0 = tp.randn(1, 2, 32, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append_row(k_row0[0], v_row0[0], 0)
+    out = cache.attention(q, scale=0.125, window_size=(-1, 0)).float().cpu().numpy()
+    prefix_k_np = k_prefix.float().cpu().numpy()[0]
+    prefix_v_np = v_prefix.float().cpu().numpy()[0]
+    for row, (sk, sv) in enumerate(
+        [(k_row0, v_row0), (k_user, v_user), (k_user, v_user)]
+    ):
+        k_np = np.concatenate([prefix_k_np, sk.float().cpu().numpy()[0]], axis=1)[None]
+        v_np = np.concatenate([prefix_v_np, sv.float().cpu().numpy()[0]], axis=1)[None]
+        want = _dense_reference(
+            q.float().cpu().numpy()[row : row + 1], k_np, v_np, scale=0.125, causal=True
+        )
+        assert _max_error(out[row : row + 1], want) < 4e-2
+
+
+@CUDA
+def test_prefix_cache_evicts_unreferenced_lru_blocks_to_free_pages():
+    cache = _make_cache(
+        block_size=128, num_pages=10, batch_size=2, num_kv_heads=2, head_dim=64,
+        dtype=tp.float16,
+    )
+    manager = VMMPrefixCache(cache)
+    tp.manual_seed(137)
+    tokens_a = list(range(1024))
+    k_a = tp.randn(1, 2, 1024, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    v_a = tp.randn(1, 2, 1024, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append_row(k_a[0], v_a[0], 0)
+    manager.register_row_blocks(0, tokens_a)
+    manager.release_row(0)
+    assert manager.stats()["cached_blocks"] == 8
+    assert cache.allocated_pages(0) == 8
+
+    tokens_b = list(range(2000, 3024))
+    k_b = tp.randn(1, 2, 1024, 64, dtype=tp.float16, device="cuda:0") * 0.3
+    v_b = tp.randn(1, 2, 1024, 64, dtype=tp.float16, device="cuda:0") * 0.3
+    cache.append_row(k_b[0], v_b[0], 0)
+    assert manager.stats()["blocks_evicted"] == 6
+    assert manager.stats()["cached_blocks"] == 2
+    assert cache.allocated_pages(0) == 10
+    assert manager.cached_prefix_length(tokens_a) == 256
+    assert manager.cached_prefix_length(tokens_b) == 0
+    gathered_k, gathered_v = cache.gather_row(0)
+    assert _max_error(gathered_k.float().cpu().numpy(), k_b[0].float().cpu().numpy()) < 1e-3
+    assert _max_error(gathered_v.float().cpu().numpy(), v_b[0].float().cpu().numpy()) < 1e-3
+
+
+@CUDA
+def test_prefix_cache_suspend_resume_preserves_shared_blocks():
+    cache = _make_cache(
+        block_size=128, num_pages=48, batch_size=2, num_kv_heads=2, head_dim=64,
+        dtype=tp.float16,
+    )
+    manager = VMMPrefixCache(cache)
+    tp.manual_seed(139)
+    prefix_len = 1024
+    tokens = list(range(prefix_len))
+    k = tp.randn(1, 2, prefix_len, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    v = tp.randn(1, 2, prefix_len, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append_row(k[0], v[0], 0)
+    manager.register_row_blocks(0, tokens)
+    manager.release_row(0)
+    cache.suspend()
+    assert cache.mapped_bytes == 0
+    assert manager.cached_prefix_length(tokens) == prefix_len
+    cache.resume()
+    matched = manager.adopt_prefix(1, tokens + list(range(5000, 5016)))
+    assert matched == prefix_len
+    suffix_k = tp.randn(1, 2, 16, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    suffix_v = tp.randn(1, 2, 16, 64, dtype=tp.float16, device="cuda:0") * 0.2
+    cache.append_row(suffix_k[0], suffix_v[0], 1)
+    gathered_k, _ = cache.gather_row(1)
+    want_k = np.concatenate(
+        [k.float().cpu().numpy()[0], suffix_k.float().cpu().numpy()[0]], axis=1
+    )
+    assert _max_error(gathered_k.float().cpu().numpy(), want_k) < 2e-3
+
+@CUDA
+def test_prefix_cache_multilayer_sharing_and_lru_eviction():
+    cache = _make_cache(
+        block_size=128, num_pages=12, batch_size=2, num_kv_heads=2, head_dim=64,
+        dtype=tp.float16, num_layers=2,
+    )
+    manager = VMMPrefixCache(cache)
+    tp.manual_seed(141)
+    tokens_a = list(range(1024))
+    prefix_layers = []
+    for layer in range(2):
+        k = tp.randn(1, 2, 1024, 64, dtype=tp.float16, device="cuda:0") * 0.2
+        v = tp.randn(1, 2, 1024, 64, dtype=tp.float16, device="cuda:0") * 0.2
+        cache.append_row(k[0], v[0], 0, layer_idx=layer)
+        prefix_layers.append((k, v))
+    assert cache.populated_layers() == (0, 1)
+    assert manager.register_row_blocks(0, tokens_a) == 8
+    manager.release_row(0)
+    for layer in range(2):
+        assert manager.cached_prefix_length(tokens_a, layer_idx=layer) == 1024
+        assert cache.allocated_pages(layer) == 8
+
+    matched = manager.adopt_prefix(1, tokens_a + list(range(2000, 2016)))
+    assert matched == 1024
+    assert manager.stats()["requests"] == 1
+    assert manager.stats()["prefix_tokens_matched"] == 1024
+    for layer in range(2):
+        assert cache.row_seq_lengths(layer) == (0, 1024)
+        pages = cache.row_pages(1, layer)
+        assert len(pages) == 8
+        assert all(cache.page_refcount(page, layer) == 2 for page in pages)
+    manager.release_row(1)
+
+    tokens_b = list(range(5000, 6024))
+    layer_b = []
+    for layer in range(2):
+        k = tp.randn(1, 2, 1024, 64, dtype=tp.float16, device="cuda:0") * 0.3
+        v = tp.randn(1, 2, 1024, 64, dtype=tp.float16, device="cuda:0") * 0.3
+        cache.append_row(k[0], v[0], 1, layer_idx=layer)
+        layer_b.append((k, v))
+    assert manager.stats()["blocks_evicted"] == 4
+    assert manager.stats()["cached_blocks"] == 4
+    for layer in range(2):
+        assert manager.cached_prefix_length(tokens_a, layer_idx=layer) == 512
+        assert manager.cached_prefix_length(tokens_b, layer_idx=layer) == 0
+        assert cache.allocated_pages(layer) == 12
+        gathered_k, gathered_v = cache.gather_row(1, layer)
+        assert _max_error(
+            gathered_k.float().cpu().numpy(),
+            layer_b[layer][0].float().cpu().numpy()[0],
+        ) < 1e-3
+        assert _max_error(
+            gathered_v.float().cpu().numpy(),
+            layer_b[layer][1].float().cpu().numpy()[0],
+        ) < 1e-3

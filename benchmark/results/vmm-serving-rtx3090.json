@@ -1,0 +1,312 @@
+{
+  "reference_framework": "2.13.0+cu130",
+  "tensorplay_version": "1.4.0a0+git1e34ffd",
+  "device": "NVIDIA GeForce RTX 3090",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+  "python": "3.13.13",
+  "reps": 5,
+  "scenarios": [
+    {
+      "name": "shared_system_b16_p4096_single_wave",
+      "workload": {
+        "name": "shared_system_b16_p4096_single_wave",
+        "batch_size": 16,
+        "waves": 1,
+        "prefix_len": 4096,
+        "user_len": 96,
+        "gen_len": 32,
+        "capacity_pages": 68,
+        "total_requests": 16,
+        "total_prompt_tokens": 67072,
+        "computed_prefill_tokens_vmm": 5632,
+        "prefill_token_work_ratio": 11.909090909090908,
+        "generated_tokens": 528
+      },
+      "model": {
+        "vocab_size": 4096,
+        "hidden_size": 1024,
+        "intermediate_size": 2816,
+        "q_heads": 16,
+        "kv_heads": 4,
+        "head_dim": 64,
+        "layers": 4,
+        "max_seq_len": 8192,
+        "block_size": 128,
+        "dtype": "float16"
+      },
+      "correctness": {
+        "prefill_logits": {
+          "max_abs": 0.004150390625,
+          "relative_l2": 0.0014864211000036839
+        },
+        "forced_decode_logits": {
+          "max_abs": 0.005126953125,
+          "relative_l2": 0.0015769571682400381,
+          "tokens_compared": 2097152,
+          "decode_steps": 32
+        },
+        "first_token_exact": 16,
+        "first_token_total": 16,
+        "generated_token_agreement": 1.0,
+        "generated_token_matches": 528,
+        "generated_token_total": 528
+      },
+      "prefix_cache": {
+        "requests": 16,
+        "prefix_hits": 15,
+        "prefix_tokens_matched": 61440,
+        "blocks_registered": 48,
+        "blocks_evicted": 0,
+        "cached_blocks": 48
+      },
+      "memory": {
+        "vmm_mapped_bytes": 33554432,
+        "vmm_physical_kv_bytes": 25165824,
+        "vmm_virtual_bytes": 50331648,
+        "vmm_allocated_pages_per_layer": {
+          "0": 48,
+          "1": 48,
+          "2": 48,
+          "3": 48
+        },
+        "reference_dense_kv_bytes": 277086208,
+        "dense_over_vmm_mapped_ratio": 8.2578125,
+        "dense_over_vmm_physical_ratio": 11.010416666666666
+      },
+      "vmm": {
+        "prefill_ms": {
+          "median": 38.85710600297898,
+          "min": 38.687680003931746,
+          "max": 38.87875800137408,
+          "samples": [
+            38.687680003931746,
+            38.85710600297898,
+            38.87875800137408,
+            38.759809016482905,
+            38.872762001119554
+          ]
+        },
+        "decode_ms": {
+          "median": 32.905816013226286,
+          "min": 32.65061299316585,
+          "max": 34.31632599676959,
+          "samples": [
+            34.31632599676959,
+            32.879401987884194,
+            33.04798298631795,
+            32.65061299316585,
+            32.905816013226286
+          ]
+        },
+        "total_ms": {
+          "median": 71.77857801434584,
+          "min": 71.41042200964876,
+          "max": 73.00400600070134,
+          "samples": [
+            73.00400600070134,
+            71.73650799086317,
+            71.92674098769203,
+            71.41042200964876,
+            71.77857801434584
+          ]
+        },
+        "decode_tokens_per_second": 16045.795666874626
+      },
+      "dense_reference": {
+        "prefill_ms": {
+          "median": 151.40547300688922,
+          "min": 151.2320720066782,
+          "max": 151.65989301749505,
+          "samples": [
+            151.2320720066782,
+            151.3989070081152,
+            151.40547300688922,
+            151.65989301749505,
+            151.64332100539468
+          ]
+        },
+        "decode_ms": {
+          "median": 35.23946600034833,
+          "min": 35.1252319815103,
+          "max": 35.36619999795221,
+          "samples": [
+            35.36619999795221,
+            35.32521799206734,
+            35.17198201734573,
+            35.1252319815103,
+            35.23946600034833
+          ]
+        },
+        "total_ms": {
+          "median": 186.72412500018254,
+          "min": 186.57745502423495,
+          "max": 186.882787005743,
+          "samples": [
+            186.59827200463042,
+            186.72412500018254,
+            186.57745502423495,
+            186.78512499900535,
+            186.882787005743
+          ]
+        },
+        "decode_tokens_per_second": 14983.20093711922
+      },
+      "speedup": {
+        "prefill": 3.896468074469615,
+        "decode": 1.0709190735821306,
+        "total": 2.601390695743003
+      }
+    },
+    {
+      "name": "shared_system_b8_p4096_two_wave_lru",
+      "workload": {
+        "name": "shared_system_b8_p4096_two_wave_lru",
+        "batch_size": 8,
+        "waves": 2,
+        "prefix_len": 4096,
+        "user_len": 96,
+        "gen_len": 32,
+        "capacity_pages": 44,
+        "total_requests": 16,
+        "total_prompt_tokens": 67072,
+        "computed_prefill_tokens_vmm": 5632,
+        "prefill_token_work_ratio": 11.909090909090908,
+        "generated_tokens": 528
+      },
+      "model": {
+        "vocab_size": 4096,
+        "hidden_size": 1024,
+        "intermediate_size": 2816,
+        "q_heads": 16,
+        "kv_heads": 4,
+        "head_dim": 64,
+        "layers": 4,
+        "max_seq_len": 8192,
+        "block_size": 128,
+        "dtype": "float16"
+      },
+      "correctness": {
+        "prefill_logits": {
+          "max_abs": 0.00439453125,
+          "relative_l2": 0.0015610673749978192
+        },
+        "forced_decode_logits": {
+          "max_abs": 0.005859375,
+          "relative_l2": 0.001642878207430552,
+          "tokens_compared": 2097152,
+          "decode_steps": 32
+        },
+        "first_token_exact": 16,
+        "first_token_total": 16,
+        "generated_token_agreement": 0.8579545454545454,
+        "generated_token_matches": 453,
+        "generated_token_total": 528
+      },
+      "prefix_cache": {
+        "requests": 16,
+        "prefix_hits": 15,
+        "prefix_tokens_matched": 61440,
+        "blocks_registered": 48,
+        "blocks_evicted": 4,
+        "cached_blocks": 44
+      },
+      "memory": {
+        "vmm_mapped_bytes": 33554432,
+        "vmm_physical_kv_bytes": 23068672,
+        "vmm_virtual_bytes": 33554432,
+        "vmm_allocated_pages_per_layer": {
+          "0": 44,
+          "1": 44,
+          "2": 44,
+          "3": 44
+        },
+        "reference_dense_kv_bytes": 138543104,
+        "dense_over_vmm_mapped_ratio": 4.12890625,
+        "dense_over_vmm_physical_ratio": 6.005681818181818
+      },
+      "vmm": {
+        "prefill_ms": {
+          "median": 39.04610298923217,
+          "min": 38.91629897407256,
+          "max": 39.37966501689516,
+          "samples": [
+            39.37966501689516,
+            38.97172398865223,
+            38.91629897407256,
+            39.10064997035079,
+            39.04610298923217
+          ]
+        },
+        "decode_ms": {
+          "median": 61.45648504025303,
+          "min": 61.05940800625831,
+          "max": 62.35950498376042,
+          "samples": [
+            62.35950498376042,
+            61.05940800625831,
+            61.70869604102336,
+            61.31011599791236,
+            61.45648504025303
+          ]
+        },
+        "total_ms": {
+          "median": 100.5025880294852,
+          "min": 100.03113199491054,
+          "max": 101.73917000065558,
+          "samples": [
+            101.73917000065558,
+            100.03113199491054,
+            100.62499501509592,
+            100.41076596826315,
+            100.5025880294852
+          ]
+        },
+        "decode_tokens_per_second": 8591.444819113367
+      },
+      "dense_reference": {
+        "prefill_ms": {
+          "median": 151.77617699373513,
+          "min": 151.16706100525334,
+          "max": 152.23817800870165,
+          "samples": [
+            151.74597399891354,
+            152.23817800870165,
+            151.77617699373513,
+            151.16706100525334,
+            151.98480998515151
+          ]
+        },
+        "decode_ms": {
+          "median": 57.60127599933185,
+          "min": 57.53910102066584,
+          "max": 58.045103040058166,
+          "samples": [
+            57.60016699787229,
+            58.045103040058166,
+            58.02256098832004,
+            57.60127599933185,
+            57.53910102066584
+          ]
+        },
+        "total_ms": {
+          "median": 209.52391100581735,
+          "min": 208.7683370045852,
+          "max": 210.28328104875982,
+          "samples": [
+            209.34614099678583,
+            210.28328104875982,
+            209.79873798205517,
+            208.7683370045852,
+            209.52391100581735
+          ]
+        },
+        "decode_tokens_per_second": 9166.463604141765
+      },
+      "speedup": {
+        "prefill": 3.887101794399067,
+        "decode": 0.9372692883688991,
+        "total": 2.0847613490743915
+      }
+    }
+  ]
+}

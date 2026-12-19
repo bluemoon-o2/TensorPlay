@@ -205,6 +205,9 @@ class VMMPagedCache(Cache):
         # Grouped decode reuses a per-group cumulative query table so the
         # decode step pays no table construction on its critical path.
         self._grouped_cu: dict[int, Any] = {}
+        # Optional callback invoked when an append needs more free pages than
+        # the pool currently owns; upper layers can evict cached pages here.
+        self._page_evictor: Any = None
 
     # -- introspection -----------------------------------------------------
 
@@ -397,6 +400,90 @@ class VMMPagedCache(Cache):
         state = self._layers.get(layer_idx)
         return () if state is None else tuple(state.seq_lens)
 
+    def populated_layers(self) -> tuple[int, ...]:
+        return tuple(sorted(self._layers))
+
+    def set_page_evictor(self, evictor: Any) -> None:
+        """Install a callback receiving the number of extra pages needed.
+
+        The callback runs before an append fails for capacity and may release
+        unreferenced pages back into the per-layer free lists.
+        """
+        self._page_evictor = evictor
+
+    def row_pages(self, row: int, layer_idx: int = 0) -> tuple[int, ...]:
+        state = self._ensure_layer(layer_idx)
+        if row < 0 or row >= self.batch_size:
+            raise IndexError(f"batch index {row} out of range")
+        return tuple(state.pages_per_row[row])
+
+    def row_block_page(
+        self, row: int, block_idx: int, layer_idx: int = 0
+    ) -> int:
+        state = self._require_layer(layer_idx)
+        if row < 0 or row >= self.batch_size:
+            raise IndexError(f"batch index {row} out of range")
+        return int(state.pages_per_row[row][block_idx])
+
+    def page_refcount(self, page: int, layer_idx: int = 0) -> int:
+        state = self._require_layer(layer_idx)
+        return int(state.page_refs.get(int(page), 0))
+
+    def retain_page(self, page: int, layer_idx: int = 0) -> None:
+        self._require_active("retain_page")
+        state = self._ensure_layer(layer_idx)
+        self._retain_pages(state, [int(page)])
+
+    def release_page(self, page: int, layer_idx: int = 0) -> None:
+        state = self._ensure_layer(layer_idx)
+        self._release_pages(state, [int(page)])
+
+    def adopt_row_pages(
+        self,
+        row: int,
+        pages: Iterable[int],
+        seq_len: int,
+        layer_idx: int = 0,
+    ) -> None:
+        """Replace one row with shared pages and a logical sequence length.
+
+        The pages are retained by reference; existing row pages are released.
+        This is the low-level primitive used by prefix caches to attach a
+        previously materialized block chain without copying KV data.
+        """
+        self._require_active("adopt_row_pages")
+        if row < 0 or row >= self.batch_size:
+            raise IndexError(f"batch index {row} out of range")
+        state = self._ensure_layer(layer_idx)
+        page_list = [int(page) for page in pages]
+        seq_len = int(seq_len)
+        if seq_len < 0:
+            raise ValueError(f"seq_len must be non-negative, got {seq_len}")
+        needed = (seq_len + self.block_size - 1) // self.block_size
+        if len(page_list) != needed:
+            raise ValueError(
+                f"seq_len {seq_len} needs {needed} pages, got {len(page_list)}"
+            )
+        if needed > self.max_blocks_per_row:
+            raise ValueError(
+                f"row {row} needs {needed} blocks, "
+                f"block table holds {self.max_blocks_per_row}"
+            )
+        if state.pages_per_row[row]:
+            self._release_pages(state, state.pages_per_row[row])
+            state.pages_per_row[row] = []
+            state.table[row].fill_(-1)
+        if page_list:
+            self._retain_pages(state, page_list)
+            state.pages_per_row[row] = list(page_list)
+            state.table[row, :needed] = tensorplay.tensor(
+                page_list, dtype=tensorplay.int32, device=self._device
+            )
+        state.seq_lens[row] = seq_len
+        state.prefix_plans.clear()
+        state.slot_table = None
+        self._update_seqused(state)
+
     # -- cache writes ------------------------------------------------------
 
     def _check_kv(
@@ -509,8 +596,8 @@ class VMMPagedCache(Cache):
         all_rows_append = (
             len(rows) == self.batch_size
             and rows == list(range(self.batch_size))
-            and len(set(starts)) == 1
         )
+        same_starts = len(set(starts)) == 1
         have_before = [len(state.pages_per_row[row]) for row in rows]
         needed_per_row: list[int] = []
         cow_plan: list[tuple[int, int, int]] = []
@@ -533,6 +620,8 @@ class VMMPagedCache(Cache):
                 if state.page_refs.get(old_page, 0) > 1:
                     cow_plan.append((index, page_slot, old_page))
                     total_new += 1
+        if total_new > len(state.free_pages) and self._page_evictor is not None:
+            self._page_evictor(total_new - len(state.free_pages))
         if total_new > len(state.free_pages):
             raise RuntimeError(
                 f"VMMPagedCache overflow: {total_new} pages needed, "
@@ -619,10 +708,7 @@ class VMMPagedCache(Cache):
                 plan["suffix_len"] += seq
                 used = plan["suffix_seqused"]
                 if used is not None:
-                    if plan["is_causal"] and plan["seq_q"] > 1:
-                        used.add_(seq)
-                    else:
-                        used.fill_(plan["suffix_len"])
+                    used.add_(seq)
         else:
             state.prefix_plans.clear()
         flat_k = state.k_pool.view(
@@ -633,6 +719,7 @@ class VMMPagedCache(Cache):
         )
         fast_contiguous = (
             all_rows_append
+            and same_starts
             and seq <= self.block_size
             and starts[0] % self.block_size + seq <= self.block_size
         )
@@ -686,6 +773,38 @@ class VMMPagedCache(Cache):
             flat_k.index_copy_(0, slots, source_k)
             flat_v.index_copy_(0, slots, source_v)
             state.seqused.fill_(state.seq_lens[0])
+            return
+        if seq == 1:
+            # Ragged single-token append: rows sit at different positions and
+            # pages, so build one slot vector and write every row in a single
+            # index copy instead of launching per-row index construction.
+            block = self.block_size
+            slot_list = [
+                state.pages_per_row[row][starts[index] // block] * block
+                + starts[index] % block
+                for index, row in enumerate(rows)
+            ]
+            slots = tensorplay.tensor(
+                slot_list, dtype=tensorplay.int64, device=self._device
+            )
+            flat_k.index_copy_(
+                0, slots, key.reshape(len(rows), self.num_kv_heads, self.head_dim)
+            )
+            flat_v.index_copy_(
+                0,
+                slots,
+                value.reshape(len(rows), self.num_kv_heads, self.head_dim),
+            )
+            if len(rows) == self.batch_size and same_starts:
+                state.seqused.fill_(state.seq_lens[0])
+            else:
+                state.seqused.copy_(
+                    tensorplay.tensor(
+                        state.seq_lens,
+                        dtype=tensorplay.int32,
+                        device=self._device,
+                    )
+                )
             return
 
         for index, row in enumerate(rows):
@@ -939,34 +1058,32 @@ class VMMPagedCache(Cache):
         pages are identical.  The shared prefix is partitioned into balanced
         page chunks attended in one launch; each row's private suffix is
         attended by a second launch and the two results are combined through
-        their log-sum-exp constants.  ``seq_q`` query tokens per row are folded
-        into per-token sequences so each row's causal cutoff is expressed by
-        its own sequence length."""
+        their log-sum-exp constants.  Rows may have different suffix lengths
+        while sharing the same aligned prefix; ``seq_q`` query tokens per row
+        are folded into per-token sequences so each row's bottom-right causal
+        cutoff is encoded by its own sequence length."""
         key = (group, seq_q, is_causal)
         if key in state.prefix_plans:
             return state.prefix_plans[key]
         state.prefix_plans[key] = None
+        if self.batch_size < 2:
+            return None
         if self.block_size % 128 != 0:
             return None
         if self.dtype not in (tensorplay.float16, tensorplay.bfloat16):
             return None
         if self.head_dim not in (32, 64, 96, 128, 192, 256):
             return None
-        lengths = state.seq_lens
-        if not lengths:
+        lengths = state.seq_lens[: self.batch_size]
+        if not lengths or any(length <= 0 for length in lengths):
             return None
-        total_len = lengths[0]
-        if total_len <= 0 or any(length != total_len for length in lengths):
-            return None
-        rows_pages = state.pages_per_row
-        total_pages = len(rows_pages[0])
-        if total_pages <= 0 or any(
-            len(pages) != total_pages for pages in rows_pages
-        ):
+        rows_pages = state.pages_per_row[: self.batch_size]
+        min_pages = min(len(pages) for pages in rows_pages)
+        if min_pages <= 0:
             return None
         first_pages = rows_pages[0]
         common_pages = 0
-        for page_idx in range(total_pages):
+        for page_idx in range(min_pages):
             page = first_pages[page_idx]
             if all(
                 rows_pages[row][page_idx] == page
@@ -980,16 +1097,19 @@ class VMMPagedCache(Cache):
         # the partial-result reduction.
         if common_pages < 8:
             return None
-        prefix_len = min(total_len, common_pages * self.block_size)
-        suffix_len = total_len - prefix_len
+        prefix_len = common_pages * self.block_size
+        if any(length < prefix_len for length in lengths):
+            return None
+        row_suffix_lens = [length - prefix_len for length in lengths]
         if is_causal:
-            if suffix_len == 0:
-                if seq_q > 1:
+            for suffix in row_suffix_lens:
+                if suffix == 0:
+                    if seq_q > 1:
+                        return None
+                elif suffix < seq_q:
+                    # The earliest query row would not see the whole prefix;
+                    # keep the general causal path for that overlap.
                     return None
-            elif suffix_len < seq_q:
-                # The earliest query row would not see the whole prefix; keep
-                # the general causal path for that overlap.
-                return None
         trows = self.batch_size * seq_q * group
         base_chunks = max(
             1, (64 + self.num_kv_heads - 1) // self.num_kv_heads
@@ -1036,20 +1156,34 @@ class VMMPagedCache(Cache):
             )
             * trows
         )
+        max_suffix_len = max(row_suffix_lens)
+        max_suffix_pages = max(
+            len(pages) - common_pages for pages in rows_pages
+        )
         suffix_table = None
         suffix_seqused = None
         suffix_cu = None
-        if suffix_len > 0:
+        suffix_valid_out = None
+        suffix_valid_lse = None
+        if max_suffix_len > 0:
+            pad_page = first_pages[0]
             suffix_rows: list[list[int]] = []
             suffix_used: list[int] = []
             for row in range(self.batch_size):
-                page_row = rows_pages[row][common_pages:total_pages]
+                page_row = rows_pages[row][common_pages:]
+                if not page_row:
+                    page_row = [pad_page]
+                if len(page_row) < max_suffix_pages:
+                    page_row = page_row + [page_row[0]] * (
+                        max_suffix_pages - len(page_row)
+                    )
+                suffix_len_row = row_suffix_lens[row]
                 for token in range(seq_q):
                     suffix_rows.append(page_row)
                     suffix_used.append(
-                        suffix_len - seq_q + token + 1
+                        max(0, suffix_len_row - seq_q + token + 1)
                         if is_causal
-                        else suffix_len
+                        else suffix_len_row
                     )
             suffix_table = tensorplay.tensor(
                 suffix_rows, dtype=tensorplay.int32, device=self._device
@@ -1065,11 +1199,23 @@ class VMMPagedCache(Cache):
                 )
                 * group
             )
+            if any(suffix == 0 for suffix in row_suffix_lens):
+                valid_rows = [
+                    1 if row_suffix_lens[row] > 0 else 0
+                    for row in range(self.batch_size)
+                    for _token in range(seq_q)
+                    for _group in range(group)
+                ]
+                mask = tensorplay.tensor(
+                    valid_rows, dtype=tensorplay.bool, device=self._device
+                ).reshape(trows, 1)
+                suffix_valid_lse = mask
+                suffix_valid_out = mask.reshape(trows, 1, 1)
         plan = {
             "chunks": chunks,
             "trows": trows,
             "prefix_len": prefix_len,
-            "suffix_len": suffix_len,
+            "suffix_len": max_suffix_len,
             "chunk_table": chunk_table,
             "chunk_seqused": chunk_seqused,
             "chunk_cu": chunk_cu,
@@ -1077,6 +1223,8 @@ class VMMPagedCache(Cache):
             "suffix_table": suffix_table,
             "suffix_seqused": suffix_seqused,
             "suffix_cu": suffix_cu,
+            "suffix_valid_out": suffix_valid_out,
+            "suffix_valid_lse": suffix_valid_lse,
             "seq_q": seq_q,
             "is_causal": is_causal,
         }
@@ -1178,12 +1326,26 @@ class VMMPagedCache(Cache):
                 scale=scale,
                 softcap=softcap,
             )
+            suffix_lse = suffix_lse.transpose(0, 1)
+            if plan["suffix_valid_out"] is not None:
+                # Rows whose query sees only the shared prefix still occupy a
+                # suffix sequence slot; the kernel produces non-finite values
+                # for zero-length sequences, so mask them out before LSE merge.
+                suffix_out = tensorplay.where(
+                    plan["suffix_valid_out"],
+                    suffix_out,
+                    tensorplay.zeros_like(suffix_out),
+                )
+                suffix_lse = tensorplay.where(
+                    plan["suffix_valid_lse"],
+                    suffix_lse,
+                    tensorplay.full_like(suffix_lse, float("-inf")),
+                )
             out_segments = tensorplay.cat(
                 [out_segments, suffix_out.unsqueeze(0)], dim=0
             )
             lse_segments = tensorplay.cat(
-                [lse_segments, suffix_lse.transpose(0, 1).unsqueeze(0)],
-                dim=0,
+                [lse_segments, suffix_lse.unsqueeze(0)], dim=0
             )
         weights = tensorplay.softmax(lse_segments, dim=0)
         combined = (out_segments * weights.unsqueeze(-1)).sum(dim=0)
@@ -1403,6 +1565,98 @@ class VMMPagedCache(Cache):
             return (out, lse) if return_lse else out
         if query.dim() == 4:
             out = out.reshape(batch, seq_q, heads, dim).transpose(1, 2)
+        if return_lse:
+            return out, lse
+        return out
+
+    def attention_row(
+        self,
+        row: int,
+        query: Tensor,
+        layer_idx: int = 0,
+        *,
+        scale: float | None = None,
+        window_size: tuple[int, int] = (-1, 0),
+        softcap: float | None = None,
+        max_k: int | None = None,
+        return_lse: bool = False,
+    ) -> Tensor | tuple[Tensor, Tensor]:
+        """Run paged attention for one row independently of the cache batch.
+
+        ``query`` has shape ``[heads, seq_q, head_dim]`` and attends to the
+        row's cached pages with bottom-right alignment: causal
+        ``(-1, 0)`` lets each query token see every cached token up to its
+        own logical position, which is the prefill form after attaching a
+        shared prefix.
+        """
+        self._require_active("attention_row")
+        state = self._require_layer(layer_idx)
+        if row < 0 or row >= self.batch_size:
+            raise IndexError(f"batch index {row} out of range")
+        if not query.is_cuda:
+            raise ValueError("query must be a CUDA tensor")
+        if query.dtype != self.dtype:
+            raise TypeError(
+                f"query dtype {query.dtype} does not match cache dtype {self.dtype}"
+            )
+        if query.device != self._device_obj:
+            raise ValueError(
+                f"query is on {query.device}, expected {self._device}"
+            )
+        if query.dim() != 3:
+            raise ValueError(
+                f"query must have shape [heads, seq, head_dim], got rank {query.dim()}"
+            )
+        heads, seq_q, dim = (int(query.shape[i]) for i in range(3))
+        if heads <= 0 or heads % self.num_kv_heads != 0:
+            raise ValueError(
+                f"query heads {heads} must be a positive multiple of "
+                f"{self.num_kv_heads} KV heads"
+            )
+        if dim != self.head_dim:
+            raise ValueError(
+                f"query head_dim {dim} does not match cache head_dim {self.head_dim}"
+            )
+        if seq_q <= 0:
+            raise ValueError("query sequence length must be positive")
+        if len(window_size) != 2:
+            raise ValueError(
+                f"window_size must have length 2, got {window_size}"
+            )
+        length = state.seq_lens[row]
+        if length <= 0:
+            raise RuntimeError(f"row {row} has no cached tokens")
+        window_left, window_right = int(window_size[0]), int(window_size[1])
+        resolved_max_k = length if max_k is None else max(int(max_k), length)
+        packed_q = query.transpose(0, 1).contiguous()
+        cu_q = tensorplay.tensor(
+            [0, seq_q], dtype=tensorplay.int32, device=self._device
+        )
+        seqused = tensorplay.tensor(
+            [length], dtype=tensorplay.int32, device=self._device
+        )
+        table_rows = state.table[row : row + 1].contiguous()
+        is_causal = tuple(window_size) == (-1, 0)
+        out, lse, *_ = tensorplay.ops.tp._flash_attention_forward(
+            packed_q,
+            state.k_pool,
+            state.v_pool,
+            cu_q,
+            None,
+            seq_q,
+            resolved_max_k,
+            0.0,
+            is_causal,
+            False,
+            scale=scale,
+            window_size_left=window_left,
+            window_size_right=window_right,
+            seqused_k=seqused,
+            block_table=table_rows,
+            num_splits=None,
+            softcap=softcap,
+        )
+        out = out.transpose(0, 1)
         if return_lse:
             return out, lse
         return out
