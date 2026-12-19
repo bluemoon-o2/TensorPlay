@@ -70,6 +70,31 @@ def _dense_decode_lse(q, k, *, scale=None, softcap=None):
     return lse
 
 
+def _dense_query_lse(q, k, *, scale=None, softcap=None, causal=False):
+    """Float64 log-sum-exp for a batched query ``[B, Hq, Tq, D]``."""
+    q = q.astype(np.float64)
+    k = k.astype(np.float64)
+    batch, heads_q, seq_q, dim = q.shape
+    seq_k = k.shape[2]
+    group = heads_q // k.shape[1]
+    factor = 1.0 / np.sqrt(dim) if scale is None else float(scale)
+    lse = np.zeros((batch, heads_q, seq_q), dtype=np.float64)
+    for row in range(batch):
+        k_row = np.repeat(k[row], group, axis=0)
+        scores = np.matmul(q[row], np.swapaxes(k_row, 1, 2)) * factor
+        if softcap is not None and softcap > 0.0:
+            scores = softcap * np.tanh(scores / softcap)
+        if causal:
+            q_rows = np.arange(seq_q, dtype=np.float64)[:, None]
+            k_cols = np.arange(seq_k, dtype=np.float64)[None, :]
+            scores = np.where(
+                k_cols <= q_rows + float(seq_k - seq_q), scores, -np.inf
+            )
+        top = scores.max(axis=-1, keepdims=True)
+        lse[row] = top[..., 0] + np.log(np.exp(scores - top).sum(axis=-1))
+    return lse
+
+
 def _max_error(got, want):
     got = got.astype(np.float64)
     want = want.astype(np.float64)
@@ -544,6 +569,68 @@ def test_shared_prefix_decode_splits_long_prefix_and_merges_suffix(dtype):
     assert (
         np.abs(lse_full.float().cpu().numpy().T - want_lse_full).max()
         / max(1.0, np.abs(want_lse_full).max())
+        < lse_tol
+    )
+
+
+@CUDA
+@pytest.mark.parametrize("dtype", [tp.float16, tp.bfloat16])
+@pytest.mark.parametrize("causal", [True, False])
+def test_shared_prefix_speculative_query_folds_tokens_with_lse(dtype, causal):
+    cache = _make_cache(
+        block_size=128, num_pages=48, batch_size=4, num_kv_heads=2, head_dim=64,
+        dtype=dtype,
+    )
+    tp.manual_seed(83)
+    prefix_len = 1024
+    prompt_k = tp.randn(1, 2, prefix_len, 64, dtype=dtype, device="cuda:0") * 0.2
+    prompt_v = tp.randn(1, 2, prefix_len, 64, dtype=dtype, device="cuda:0") * 0.2
+    cache.append_row(prompt_k[0], prompt_v[0], 0)
+    for row in range(1, 4):
+        cache.fork_row(target_row=row, source_row=0)
+    suffix_k = tp.randn(4, 2, 130, 64, dtype=dtype, device="cuda:0") * 0.2
+    suffix_v = tp.randn(4, 2, 130, 64, dtype=dtype, device="cuda:0") * 0.2
+    cache.append(suffix_k, suffix_v)
+    seq_q = 3
+    q = tp.randn(4, 4, seq_q, 64, dtype=dtype, device="cuda:0") * 0.3
+    window = (-1, 0) if causal else (-1, -1)
+    scale = 0.125
+    tol = 4e-2 if dtype == tp.float16 else 9e-2
+    lse_tol = 2e-2 if dtype == tp.float16 else 4e-2
+
+    full_k = np.concatenate(
+        [
+            np.repeat(prompt_k.float().cpu().numpy(), 4, axis=0),
+            suffix_k.float().cpu().numpy(),
+        ],
+        axis=2,
+    )
+    full_v = np.concatenate(
+        [
+            np.repeat(prompt_v.float().cpu().numpy(), 4, axis=0),
+            suffix_v.float().cpu().numpy(),
+        ],
+        axis=2,
+    )
+    want = _dense_reference(
+        q.float().cpu().numpy(), full_k, full_v,
+        scale=scale, causal=causal,
+    )
+    out, lse = cache.attention(
+        q, scale=scale, window_size=window, return_lse=True,
+    )
+    assert tuple(out.shape) == (4, 4, seq_q, 64)
+    assert tuple(lse.shape) == (4, 4 * seq_q)
+    assert _max_error(out.float().cpu().numpy(), want) < tol
+    want_lse = _dense_query_lse(
+        q.float().cpu().numpy(), full_k, scale=scale, causal=causal,
+    )
+    got_lse = (
+        lse.float().cpu().numpy().reshape(4, 4, seq_q).transpose(1, 0, 2)
+    )
+    assert (
+        np.abs(got_lse - want_lse).max()
+        / max(1.0, np.abs(want_lse).max())
         < lse_tol
     )
 

@@ -76,7 +76,9 @@ class _LayerState:
         self.host_snapshot: tuple[list[int], Tensor, Tensor] | None = None
         # Cached decode plans for rows sharing leading prefix pages; cleared
         # whenever the page tables or row lengths change.
-        self.prefix_plans: dict[int, dict[str, Any] | None] = {}
+        self.prefix_plans: dict[
+            tuple[int, int, bool], dict[str, Any] | None
+        ] = {}
 
 
 def _chunk_runs(chunks: Iterable[int]) -> list[tuple[int, int]]:
@@ -815,16 +817,19 @@ class VMMPagedCache(Cache):
         return table
 
     def _shared_prefix_plan(
-        self, state: _LayerState, group: int
+        self, state: _LayerState, group: int, seq_q: int, is_causal: bool
     ) -> dict[str, Any] | None:
         """Build (or fetch) the split plan for a set of rows whose leading
         pages are identical.  The shared prefix is partitioned into balanced
         page chunks attended in one launch; each row's private suffix is
         attended by a second launch and the two results are combined through
-        their log-sum-exp constants."""
-        if group in state.prefix_plans:
-            return state.prefix_plans[group]
-        state.prefix_plans[group] = None
+        their log-sum-exp constants.  ``seq_q`` query tokens per row are folded
+        into per-token sequences so each row's causal cutoff is expressed by
+        its own sequence length."""
+        key = (group, seq_q, is_causal)
+        if key in state.prefix_plans:
+            return state.prefix_plans[key]
+        state.prefix_plans[key] = None
         if self.block_size % 128 != 0:
             return None
         if self.dtype not in (tensorplay.float16, tensorplay.bfloat16):
@@ -861,10 +866,18 @@ class VMMPagedCache(Cache):
             return None
         prefix_len = min(total_len, common_pages * self.block_size)
         suffix_len = total_len - prefix_len
-        trows = self.batch_size * group
-        mblocks = (trows + 63) // 64
-        blocks_per_chunk = max(1, self.num_kv_heads * mblocks)
-        chunks = max(1, (64 + blocks_per_chunk - 1) // blocks_per_chunk)
+        if is_causal:
+            if suffix_len == 0:
+                if seq_q > 1:
+                    return None
+            elif suffix_len < seq_q:
+                # The earliest query row would not see the whole prefix; keep
+                # the general causal path for that overlap.
+                return None
+        trows = self.batch_size * seq_q * group
+        chunks = max(
+            1, (64 + self.num_kv_heads - 1) // self.num_kv_heads
+        )
         chunks = min(chunks, common_pages, 16)
         if chunks < 2:
             return None
@@ -904,17 +917,33 @@ class VMMPagedCache(Cache):
         )
         suffix_table = None
         suffix_seqused = None
-        grouped_cu = None
+        suffix_cu = None
         if suffix_len > 0:
-            suffix_table = state.table[
-                :, common_pages:total_pages
-            ].contiguous()
-            suffix_seqused = tensorplay.tensor(
-                [suffix_len] * self.batch_size,
-                dtype=tensorplay.int32,
-                device=self._device,
+            suffix_rows: list[list[int]] = []
+            suffix_used: list[int] = []
+            for row in range(self.batch_size):
+                page_row = rows_pages[row][common_pages:total_pages]
+                for token in range(seq_q):
+                    suffix_rows.append(page_row)
+                    suffix_used.append(
+                        suffix_len - seq_q + token + 1
+                        if is_causal
+                        else suffix_len
+                    )
+            suffix_table = tensorplay.tensor(
+                suffix_rows, dtype=tensorplay.int32, device=self._device
             )
-            grouped_cu = self._grouped_query_table(group)
+            suffix_seqused = tensorplay.tensor(
+                suffix_used, dtype=tensorplay.int32, device=self._device
+            )
+            suffix_cu = (
+                tensorplay.arange(
+                    self.batch_size * seq_q + 1,
+                    dtype=tensorplay.int32,
+                    device=self._device,
+                )
+                * group
+            )
         plan = {
             "chunks": chunks,
             "trows": trows,
@@ -926,9 +955,9 @@ class VMMPagedCache(Cache):
             "max_chunk_tokens": max(chunk_used),
             "suffix_table": suffix_table,
             "suffix_seqused": suffix_seqused,
-            "grouped_cu": grouped_cu,
+            "suffix_cu": suffix_cu,
         }
-        state.prefix_plans[group] = plan
+        state.prefix_plans[key] = plan
         return plan
 
     def _paged_flash_call(
@@ -968,25 +997,36 @@ class VMMPagedCache(Cache):
     def _shared_prefix_attention(
         self,
         state: _LayerState,
-        packed_q: Tensor,
+        query: Tensor,
         *,
         batch: int,
         heads: int,
         group: int,
+        seq_q: int,
+        is_causal: bool,
         scale: float | None,
         softcap: float | None,
         return_lse: bool,
     ) -> Tensor | tuple[Tensor, Tensor] | None:
         if tensorplay.cuda.is_current_stream_capturing():
             return None
-        plan = self._shared_prefix_plan(state, group)
+        plan = self._shared_prefix_plan(state, group, seq_q, is_causal)
         if plan is None:
             return None
         chunks = int(plan["chunks"])
         trows = int(plan["trows"])
         kv_heads = self.num_kv_heads
         head_dim = self.head_dim
-        repeated_q = packed_q.repeat(chunks, 1, 1)
+        # Fold the grouped query heads into rows and the query tokens into
+        # separate packed rows; the flattened order is (batch, token, group).
+        q_flat = (
+            query.contiguous()
+            .reshape(batch, kv_heads, group, seq_q, head_dim)
+            .permute(0, 3, 2, 1, 4)
+            .contiguous()
+            .reshape(trows, kv_heads, head_dim)
+        )
+        repeated_q = q_flat.repeat(chunks, 1, 1)
         prefix_out, prefix_lse = self._paged_flash_call(
             repeated_q,
             state,
@@ -1007,9 +1047,9 @@ class VMMPagedCache(Cache):
         suffix_len = int(plan["suffix_len"])
         if suffix_len > 0:
             suffix_out, suffix_lse = self._paged_flash_call(
-                packed_q,
+                q_flat,
                 state,
-                plan["grouped_cu"],
+                plan["suffix_cu"],
                 group,
                 suffix_len,
                 plan["suffix_seqused"],
@@ -1031,17 +1071,17 @@ class VMMPagedCache(Cache):
         combined = (out_segments * weights.unsqueeze(-1)).sum(dim=0)
         out = (
             combined.to(self.dtype)
-            .reshape(batch, group, kv_heads, head_dim)
-            .transpose(1, 2)
-            .reshape(batch, heads, 1, head_dim)
+            .reshape(batch, seq_q, group, kv_heads, head_dim)
+            .permute(0, 3, 2, 1, 4)
+            .reshape(batch, heads, seq_q, head_dim)
         )
         if not return_lse:
             return out
         lse = tensorplay.logsumexp(lse_segments, dim=0)
         lse = (
-            lse.reshape(batch, group, kv_heads)
-            .permute(2, 1, 0)
-            .reshape(heads, batch)
+            lse.reshape(batch, seq_q, group, kv_heads)
+            .permute(3, 2, 0, 1)
+            .reshape(heads, batch * seq_q)
         )
         return out, lse
 
@@ -1089,7 +1129,11 @@ class VMMPagedCache(Cache):
         if live_max <= 0:
             raise RuntimeError("VMMPagedCache layer has no cached tokens")
         grouped_decode = False
+        folded_multi = False
         group = 1
+        packed_q = None
+        cu_q = None
+        resolved_max_q = 0
         if query.dim() == 4:
             batch, heads, seq_q, dim = (int(query.shape[i]) for i in range(4))
             if batch != self.batch_size:
@@ -1104,41 +1148,22 @@ class VMMPagedCache(Cache):
                 )
             if seq_q <= 0:
                 raise ValueError("query sequence length must be positive")
-            # A decode query has one row per sequence, so every cached key is
-            # visible under the bottom-right causal mask.  Fold a grouped-head
-            # block into the query-row axis: one block then serves every query
-            # head in a KV-head group and loads each key/value tile once
-            # instead of once per query head.
-            grouped_decode = (
-                seq_q == 1
-                and heads > self.num_kv_heads
+            # A grouped query folds the query heads of one KV-head group into
+            # the query-row axis so each key/value tile is loaded once for the
+            # whole group.  For a single decode token that is a row-only fold;
+            # for several speculative tokens the fast shared-prefix path below
+            # folds them into per-token sequences and preserves the bottom-right
+            # causal cutoff with each sequence's own length.
+            folded_window = (
+                heads > self.num_kv_heads
                 and window_left < 0
                 and window_right in (-1, 0)
             )
-            if grouped_decode:
+            grouped_decode = folded_window and seq_q == 1
+            folded_multi = folded_window and seq_q > 1
+            if folded_window:
                 group = heads // self.num_kv_heads
-                packed_q = (
-                    query.contiguous()
-                    .reshape(batch, self.num_kv_heads, group, dim)
-                    .transpose(1, 2)
-                    .contiguous()
-                    .reshape(batch * group, self.num_kv_heads, dim)
-                )
-                cu_q = self._grouped_query_table(group)
-                resolved_max_q = group
-            else:
-                packed_q = (
-                    query.transpose(1, 2)
-                    .contiguous()
-                    .reshape(batch * seq_q, heads, dim)
-                )
-                cu_q = (
-                    tensorplay.arange(
-                        batch + 1, dtype=tensorplay.int32, device=self._device
-                    )
-                    * seq_q
-                )
-                resolved_max_q = seq_q
+            resolved_max_q = group if grouped_decode else seq_q
         elif query.dim() == 3:
             total_q, heads, dim = (int(query.shape[i]) for i in range(3))
             if dim != self.head_dim:
@@ -1179,19 +1204,43 @@ class VMMPagedCache(Cache):
                 f"{self.num_kv_heads} KV heads"
             )
         resolved_max_k = live_max if max_k is None else max(int(max_k), live_max)
-        if grouped_decode:
+        if grouped_decode or folded_multi:
             shared = self._shared_prefix_attention(
                 state,
-                packed_q,
+                query,
                 batch=batch,
                 heads=heads,
                 group=group,
+                seq_q=seq_q,
+                is_causal=tuple(window_size) == (-1, 0),
                 scale=scale,
                 softcap=softcap,
                 return_lse=return_lse,
             )
             if shared is not None:
                 return shared
+        if query.dim() == 4:
+            if grouped_decode:
+                packed_q = (
+                    query.contiguous()
+                    .reshape(batch, self.num_kv_heads, group, dim)
+                    .transpose(1, 2)
+                    .contiguous()
+                    .reshape(batch * group, self.num_kv_heads, dim)
+                )
+                cu_q = self._grouped_query_table(group)
+            else:
+                packed_q = (
+                    query.transpose(1, 2)
+                    .contiguous()
+                    .reshape(batch * seq_q, heads, dim)
+                )
+                cu_q = (
+                    tensorplay.arange(
+                        batch + 1, dtype=tensorplay.int32, device=self._device
+                    )
+                    * seq_q
+                )
         # The grouped decode query treats query heads as query rows, so its
         # causal diagonal is no longer aligned with token positions: run it
         # without a mask, which is identical to a one-token decode seeing the

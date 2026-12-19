@@ -25,6 +25,7 @@ from typing import Any, Callable
 import numpy as np
 import torch
 import torch.nn.functional as F
+from torch.nn.attention.bias import causal_lower_right
 
 import tensorplay as tp
 from tensorplay.nn.cache import VMMPagedCache
@@ -46,6 +47,28 @@ SCENARIOS = [
         "batch_size": 16,
         "prefix_len": 4096,
         "suffix_len": 128,
+        "kv_heads": 8,
+        "q_heads": 32,
+        "head_dim": 128,
+        "block_size": 128,
+    },
+    {
+        "name": "shared_prefix_b8_p2048_verify4",
+        "batch_size": 8,
+        "prefix_len": 2048,
+        "suffix_len": 128,
+        "query_len": 4,
+        "kv_heads": 8,
+        "q_heads": 32,
+        "head_dim": 128,
+        "block_size": 128,
+    },
+    {
+        "name": "shared_prefix_b16_p4096_verify4",
+        "batch_size": 16,
+        "prefix_len": 4096,
+        "suffix_len": 128,
+        "query_len": 4,
         "kv_heads": 8,
         "q_heads": 32,
         "head_dim": 128,
@@ -116,6 +139,7 @@ def make_inputs(case: dict[str, Any]) -> dict[str, Any]:
     Hkv = int(case["kv_heads"])
     Hq = int(case["q_heads"])
     D = int(case["head_dim"])
+    Q = int(case.get("query_len", 1))
 
     def rand(*shape: int) -> torch.Tensor:
         return torch.randn(*shape, device=device, dtype=dtype) * 0.2
@@ -125,10 +149,39 @@ def make_inputs(case: dict[str, Any]) -> dict[str, Any]:
         "v_prefix": rand(1, Hkv, P, D),
         "k_suffix": rand(B, Hkv, S, D),
         "v_suffix": rand(B, Hkv, S, D),
-        "query": rand(B, Hq, 1, D),
+        "query": rand(B, Hq, Q, D),
         "device": device,
         "dtype": dtype,
     }
+
+
+def reference_sdpa(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    query_len: int,
+    seq_len: int,
+    scale: float,
+    enable_gqa: bool,
+) -> torch.Tensor:
+    if query_len == 1:
+        return F.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            is_causal=False,
+            scale=scale,
+            enable_gqa=enable_gqa,
+        )
+    return F.scaled_dot_product_attention(
+        query,
+        key,
+        value,
+        attn_mask=causal_lower_right(query_len, seq_len),
+        scale=scale,
+        enable_gqa=enable_gqa,
+    )
 
 
 def make_vmm_cache(
@@ -341,6 +394,7 @@ def run_scenario(
     Hq = int(case["q_heads"])
     D = int(case["head_dim"])
     T = P + S
+    Q = int(case.get("query_len", 1))
     scale = 1.0 / math.sqrt(D)
     itemsize = int(torch.empty((), dtype=inputs["dtype"]).element_size())
 
@@ -386,6 +440,7 @@ def run_scenario(
             "prefix_len": P,
             "suffix_len": S,
             "seq_len": T,
+            "query_len": Q,
             "kv_heads": Hkv,
             "q_heads": Hq,
             "head_dim": D,
@@ -426,11 +481,12 @@ def run_scenario(
     if not skip_reference:
         k_dense, v_dense, dense_measured = build_reference_dense(inputs)
         result["memory"]["reference_dense_bytes_measured"] = dense_measured
-        reference_out = F.scaled_dot_product_attention(
+        reference_out = reference_sdpa(
             inputs["query"],
             k_dense,
             v_dense,
-            is_causal=False,
+            query_len=Q,
+            seq_len=T,
             scale=scale,
             enable_gqa=(Hq != Hkv),
         )
@@ -439,11 +495,12 @@ def run_scenario(
         }
 
         dense_decode = time_cuda_callable(
-            lambda: F.scaled_dot_product_attention(
+            lambda: reference_sdpa(
                 inputs["query"],
                 k_dense,
                 v_dense,
-                is_causal=False,
+                query_len=Q,
+                seq_len=T,
                 scale=scale,
                 enable_gqa=(Hq != Hkv),
             ),
@@ -460,11 +517,12 @@ def run_scenario(
         def shared_cat_attention() -> torch.Tensor:
             k_cat = torch.cat([k_prefix_expanded, inputs["k_suffix"]], dim=2)
             v_cat = torch.cat([v_prefix_expanded, inputs["v_suffix"]], dim=2)
-            return F.scaled_dot_product_attention(
+            return reference_sdpa(
                 inputs["query"],
                 k_cat,
                 v_cat,
-                is_causal=False,
+                query_len=Q,
+                seq_len=T,
                 scale=scale,
                 enable_gqa=(Hq != Hkv),
             )
@@ -495,11 +553,12 @@ def run_scenario(
             }
         )
 
-        out_before_offload = F.scaled_dot_product_attention(
+        out_before_offload = reference_sdpa(
             inputs["query"],
             k_dense,
             v_dense,
-            is_causal=False,
+            query_len=Q,
+            seq_len=T,
             scale=scale,
             enable_gqa=(Hq != Hkv),
         ).clone()
@@ -525,11 +584,12 @@ def run_scenario(
         v_reloaded = v_host.to(inputs["device"])
         torch.cuda.synchronize()
         reload_ms = (time.perf_counter() - start) * 1000.0
-        out_after_offload = F.scaled_dot_product_attention(
+        out_after_offload = reference_sdpa(
             inputs["query"],
             k_reloaded,
             v_reloaded,
-            is_causal=False,
+            query_len=Q,
+            seq_len=T,
             scale=scale,
             enable_gqa=(Hq != Hkv),
         )
@@ -630,7 +690,8 @@ def main() -> None:
             flush=True,
         )
         print(
-            f"  decode: vmm={result['decode_attention']['vmm']['median_ms']:.3f} ms",
+            f"  attention(q={result['config']['query_len']}): vmm="
+            f"{result['decode_attention']['vmm']['median_ms']:.3f} ms",
             flush=True,
         )
         if "reference_dense_sdpa" in result["decode_attention"]:
