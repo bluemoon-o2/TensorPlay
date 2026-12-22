@@ -1522,7 +1522,8 @@ std::tuple<Tensor, Tensor> interop_nanmedian_dim_values_cuda(
 // Integer and boolean inputs answer in the default floating type.
 Tensor logsumexp_cuda2(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim) {
     const bool integral = isIntegralType(self.dtype(), true);
-    if (!isFloatingType(self.dtype()) && !integral)
+    const bool complex_input = isComplexType(self.dtype());
+    if (!isFloatingType(self.dtype()) && !integral && !complex_input)
         TP_THROW(RuntimeError, "logsumexp(): Expected floating point type, got ",
                  scalarTypeName(self.dtype()));
     const int64_t nd = self.dim();
@@ -1548,7 +1549,9 @@ Tensor logsumexp_cuda2(const Tensor& self, const std::vector<int64_t>& dim, bool
     if (sc.numel() == 0) {
         return sum_dim_kernel(sc.exp(), dims, keepdim, sc.dtype()).log();
     }
-    Tensor max_keep = amax_dim_kernel(sc, dims, true);
+    Tensor max_keep = complex_input
+        ? amax_dim_kernel(ops::real(sc), dims, true)
+        : amax_dim_kernel(sc, dims, true);
     const Scalar infinity(std::numeric_limits<double>::infinity());
     Tensor safe_max = max_keep.masked_fill(max_keep.abs().eq(infinity), Scalar(0));
     // The shifted buffer is a temporary the caller never sees, so the

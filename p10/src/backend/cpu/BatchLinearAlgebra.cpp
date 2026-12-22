@@ -570,6 +570,19 @@ Tensor cholesky_inverse_cpu(const Tensor& self, bool upper) {
 
 Tensor cholesky_solve_cpu(const Tensor& self, const Tensor& input2, bool upper) {
     // self = B (..., n, rhs); input2 = factor; solve (L L^T) X = B.
+    if (isComplexType(self.dtype()) || isComplexType(input2.dtype())) {
+        if (self.dtype() != input2.dtype()) {
+            TP_THROW(TypeError,
+                     "cholesky_solve: input and factor must have the same dtype");
+        }
+        const Tensor adjoint = ops::mH(input2);
+        if (!upper) {
+            Tensor y = ops::linalg_solve_triangular(input2, self, false, true, false);
+            return ops::linalg_solve_triangular(adjoint, y, true, true, false);
+        }
+        Tensor y = ops::linalg_solve_triangular(adjoint, self, false, true, false);
+        return ops::linalg_solve_triangular(input2, y, true, true, false);
+    }
     require_float(self, "cholesky_solve");
     require_float(input2, "cholesky_solve");
     const int64_t n = self.size(-2), rhs = self.size(-1);

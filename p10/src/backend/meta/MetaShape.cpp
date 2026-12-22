@@ -1050,7 +1050,7 @@ Tensor triangular_kernel(const Tensor& self, int64_t /*diagonal*/) {
         TP_THROW(RuntimeError,
                  "tril/triu requires tensor with at least 2 dimensions");
     }
-    if (!is_scalar_dtype(self.dtype())) {
+    if (!is_scalar_dtype(self.dtype()) && !isComplexType(self.dtype())) {
         TP_THROW(TypeError, "tril/triu: unsupported dtype");
     }
     return empty_meta(shape_of(self), self.dtype(), self.device());

@@ -698,11 +698,11 @@ Tensor pinv_tensor_kernel(const Tensor& self,
 Tensor cholesky_solve_kernel(const Tensor& self, const Tensor& input2,
                              bool /*upper*/) {
     check_all_meta(self, input2);
-    if (!isFloatingType(self.dtype())) {
-        TP_THROW(TypeError, "cholesky_solve: only floating-point tensors are supported");
+    if (!isFloatingType(self.dtype()) && !isComplexType(self.dtype())) {
+        TP_THROW(TypeError, "cholesky_solve: only floating-point or complex tensors are supported");
     }
-    if (!isFloatingType(input2.dtype())) {
-        TP_THROW(TypeError, "cholesky_solve: only floating-point tensors are supported");
+    if (!isFloatingType(input2.dtype()) && !isComplexType(input2.dtype())) {
+        TP_THROW(TypeError, "cholesky_solve: only floating-point or complex tensors are supported");
     }
     return empty_meta(shape_of(self), self.dtype(), self.device());
 }

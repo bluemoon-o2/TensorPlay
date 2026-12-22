@@ -41,6 +41,19 @@ namespace cpu {
 
 using namespace tensorplay::parallel;
 
+// Element cast for copies.  A complex value's truth is carried by either
+// component, so narrowing to bool must inspect both instead of only the real
+// part.  Every other pair keeps the shared numeric conversion rule.
+template <typename Target, typename Source>
+inline Target copy_cast(const Source& src) {
+    using source_plain = std::remove_cv_t<std::remove_reference_t<Source>>;
+    if constexpr (std::is_same_v<Target, bool> && is_complex_type_v<source_plain>) {
+        return static_cast<bool>(src.real()) || static_cast<bool>(src.imag());
+    } else {
+        return cast_value<Target>(src);
+    }
+}
+
 // TensorIterator-driven copy for permuted/expanded operands: dims are visited
 // in destination-stride order so the innermost loop writes consecutive
 // memory (a unit-stride source there degrades into memcpy), size-1 dims are
@@ -229,7 +242,7 @@ void parallel_strided_copy(self_t* dst, const std::vector<int64_t>& dst_strides_
     }
     const int m = static_cast<int>(o_sizes.size());
     if (m == 0) {
-        *dst = cast_value<self_t>(src[0]);
+        *dst = copy_cast<self_t>(src[0]);
         return;
     }
 
@@ -343,7 +356,7 @@ void parallel_strided_copy(self_t* dst, const std::vector<int64_t>& dst_strides_
             }
         } else {
             for (int64_t i = 0; i < len; ++i)
-                dst[dst_off + i * d_is] = cast_value<self_t>(src[src_off + i * s_is]);
+                dst[dst_off + i * d_is] = copy_cast<self_t>(src[src_off + i * s_is]);
         }
     };
 
@@ -454,7 +467,7 @@ static void f32_to_f16_simd(const float* src, uint16_t* dst, int64_t n) {
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), h);
     }
     for (; i < n; ++i)
-        dst[i] = cast_value<Half>(src[i]).x;
+        dst[i] = copy_cast<Half>(src[i]).x;
 }
 
 __attribute__((target("avx2,f16c")))
@@ -466,7 +479,7 @@ static void f16_to_f32_simd(const uint16_t* src, float* dst, int64_t n) {
         _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(h));
     }
     for (; i < n; ++i)
-        dst[i] = cast_value<float>(Half(src[i], Half::from_bits()));
+        dst[i] = copy_cast<float>(Half(src[i], Half::from_bits()));
 }
 
 __attribute__((target("avx512f,avx512bw")))
@@ -491,7 +504,7 @@ static void f32_to_bf16_avx512(const float* src, uint16_t* dst, int64_t n) {
                             _mm512_cvtepi32_epi16(high));
     }
     for (; i < n; ++i)
-        dst[i] = cast_value<BFloat16>(src[i]).x;
+        dst[i] = copy_cast<BFloat16>(src[i]).x;
 }
 
 __attribute__((target("avx2,ssse3")))
@@ -524,7 +537,7 @@ static void f32_to_bf16_avx2_rne(const float* src, uint16_t* dst, int64_t n) {
                          _mm_unpacklo_epi64(lo, hi));
     }
     for (; i < n; ++i)
-        dst[i] = cast_value<BFloat16>(src[i]).x;
+        dst[i] = copy_cast<BFloat16>(src[i]).x;
 }
 
 __attribute__((target("avx2")))
@@ -537,7 +550,7 @@ static void bf16_to_f32_simd(const uint16_t* src, float* dst, int64_t n) {
         _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(w));
     }
     for (; i < n; ++i)
-        dst[i] = cast_value<float>(BFloat16(src[i], BFloat16::from_bits()));
+        dst[i] = copy_cast<float>(BFloat16(src[i], BFloat16::from_bits()));
 }
 
 inline bool cpu_has_f16c() {
@@ -596,7 +609,7 @@ static void widen_int_simd(dst_t* dst, const src_t* src, int64_t n) {
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), lo);
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 4), hi);
     }
-    for (; i < n; ++i) dst[i] = cast_value<dst_t>(src[i]);
+    for (; i < n; ++i) dst[i] = copy_cast<dst_t>(src[i]);
 }
 #endif // __x86_64__
 
@@ -651,7 +664,7 @@ void cast_contiguous(dst_t* dst, const src_t* src, int64_t len) {
     }
 #endif
     for (int64_t i = 0; i < len; ++i)
-        dst[i] = cast_value<dst_t>(src[i]);
+        dst[i] = copy_cast<dst_t>(src[i]);
 }
 
 
@@ -787,7 +800,7 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
                     self_t* d = self.data_ptr<self_t>();
                     const src_t* s = src.data_ptr<src_t>();
                     for (int64_t i = 0; i < self.numel(); ++i) {
-                        d[i] = cast_value<self_t>(s[i]);
+                        d[i] = copy_cast<self_t>(s[i]);
                     }
                     return;
                 }
@@ -821,7 +834,7 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
             dispatch_dtype(src.dtype(), [&](auto src_tag) {
                 using src_t = typename decltype(src_tag)::type;
                 self.data_ptr<self_t>()[0] =
-                    cast_value<self_t>(src.data_ptr<src_t>()[0]);
+                    copy_cast<self_t>(src.data_ptr<src_t>()[0]);
             });
         });
         return self;

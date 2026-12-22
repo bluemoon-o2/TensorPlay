@@ -1148,10 +1148,10 @@ def test_all_any_and_logsumexp():
     assert tp.logsumexp(_meta(2, 3, dtype=tp.float64), 1).dtype == tp.float64
     assert tuple(tp.logsumexp(t, (0, 1)).shape) == ()
     assert tuple(tp.logsumexp(_meta(), (0,)).shape) == ()
+    assert tp.logsumexp(_meta(2, dtype=tp.complex64), 0).dtype == tp.complex64
+    assert tp.logsumexp(_meta(2, 3, dtype=tp.complex128), 1).dtype == tp.complex128
     with pytest.raises(Exception):
         tp.logsumexp(t, [0, 0])
-    with pytest.raises(Exception):
-        tp.logsumexp(_meta(2, dtype=tp.complex64), 0)
 
 
 def test_mode_and_kthvalue():
@@ -1265,8 +1265,14 @@ def test_predicate_family_shapes():
     assert tp.isreal(t).dtype == tp.bool
     assert tp.is_complex(t) is False
     assert tp.is_complex(_meta(2, dtype=tp.complex64)) is True
-    with pytest.raises(Exception):
-        tp.isnan(_meta(2, dtype=tp.complex64))
+    cz = _meta(2, dtype=tp.complex64)
+    for predicate in (tp.isnan, tp.isinf, tp.isfinite):
+        answer = predicate(cz)
+        assert tuple(answer.shape) == (2,)
+        assert answer.dtype == tp.bool
+    for predicate in (tp.isneginf, tp.isposinf, tp.signbit):
+        with pytest.raises(Exception):
+            predicate(cz)
 
 
 def test_positive_entr_logit_nan_to_num():
@@ -2911,9 +2917,10 @@ def test_softmax_and_complex_passthrough_contracts():
     for name in ("sigmoid", "tanh", "expm1", "log1p"):
         assert getattr(tp._C, name)(
             _meta(2, 3, dtype=tp.complex128)).dtype == tp.complex128
-    # the reduction refuses complex planes outright
-    with pytest.raises(RuntimeError):
-        tp._C.logsumexp(_meta(2, 3, dtype=tp.complex128), [1])
+    # the complex reduction answers in the operand's complex type
+    out = tp._C.logsumexp(_meta(2, 3, dtype=tp.complex128), [1])
+    assert tuple(out.shape) == (2,)
+    assert out.dtype == tp.complex128
 
 
 REAL_MATH_UNARY = (

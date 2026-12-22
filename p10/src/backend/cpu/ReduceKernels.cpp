@@ -251,7 +251,8 @@ std::tuple<Tensor, Tensor> aminmax_dim_cpu(const Tensor& self, int64_t dim,
 // all.  Integer and boolean inputs answer in the default floating type.
 Tensor logsumexp_cpu(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim) {
     const bool integral = isIntegralType(self.dtype(), true);
-    if (!isFloatingType(self.dtype()) && !integral)
+    const bool complex_input = isComplexType(self.dtype());
+    if (!isFloatingType(self.dtype()) && !integral && !complex_input)
         TP_THROW(RuntimeError, "logsumexp(): Expected floating point type, got ",
                  scalarTypeName(self.dtype()));
     const DType out_dtype = integral ? globalContext().defaultDType() : self.dtype();
@@ -285,7 +286,15 @@ Tensor logsumexp_cpu(const Tensor& self, const std::vector<int64_t>& dim, bool k
     } else if (integral) {
         x = x.to(out_dtype);
     }
-    Tensor maxes = amax_cpu(x, dims, /*keepdim=*/true);
+    if (x.numel() == 0) {
+        Tensor sums = sum_dim_stub(DeviceType::CPU, x.exp(), dims, keepdim, out_dtype);
+        return sums.log();
+    }
+    // A complex maximum is taken over the real parts so that the shift stays
+    // a real scalar and the exponential is evaluated around that axis.
+    Tensor maxes = complex_input
+        ? amax_cpu(ops::real(x), dims, /*keepdim=*/true)
+        : amax_cpu(x, dims, /*keepdim=*/true);
     // An infinite maximum would make every exponential overflow, so it is
     // set to zero; the sum then carries the infinity on its own.
     const double infinity = std::numeric_limits<double>::infinity();

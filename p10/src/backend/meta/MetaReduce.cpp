@@ -136,7 +136,8 @@ Tensor any_dim_kernel(const Tensor& self, int64_t dim, bool keepdim) {
 
 Tensor logsumexp_kernel(const Tensor& self, const std::vector<int64_t>& dim,
                         bool keepdim) {
-    if (!isFloatingType(self.dtype()) && !isIntegralType(self.dtype(), true)) {
+    if (!isFloatingType(self.dtype()) && !isIntegralType(self.dtype(), true) &&
+        !isComplexType(self.dtype())) {
         TP_THROW(RuntimeError, "logsumexp(): Expected floating point type, got ",
                  scalarTypeName(self.dtype()));
     }

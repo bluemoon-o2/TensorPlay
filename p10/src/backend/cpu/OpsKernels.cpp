@@ -172,6 +172,32 @@ Tensor bool_unary_kernel(const Tensor& self, Pred pred, const char* name,
     return out;
 }
 
+// Predicates on complex values inspect both components.  Each component is
+// checked by the scalar predicate the real-input path uses, and the two
+// answers are folded with the requested rule.
+template <typename Pred>
+Tensor complex_bool_unary_kernel(const Tensor& self, Pred pred, const char* name) {
+    Tensor out = Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),
+                               DType::Bool, self.device());
+    Tensor sc = self.contiguous();
+    const int64_t n = sc.numel();
+#define TP_COMPLEX_BU_CASE(ctype, name_) \
+    case DType::name_: { \
+        const ctype* sp = reinterpret_cast<const ctype*>(sc.data_ptr()); \
+        bool* dp = out.data_ptr<bool>(); \
+        parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) { \
+            for (int64_t i = begin; i < end; ++i) dp[i] = pred(sp[i]); \
+        }); \
+        break; \
+    }
+    switch (self.dtype()) {
+        TENSORPLAY_FORALL_COMPLEX_TYPES(TP_COMPLEX_BU_CASE)
+        default: TP_THROW(TypeError, name, ": unsupported dtype");
+    }
+#undef TP_COMPLEX_BU_CASE
+    return out;
+}
+
 template <typename T>
 inline bool logical_truth_cpu(const T& value) {
     return static_cast<bool>(value);
@@ -1104,6 +1130,13 @@ Tensor& logical_xor_out_cpu(const Tensor& a, const Tensor& b, Tensor& out) {
                                      LogicalXorPredicate{}, "logical_xor");
 }
 Tensor isfinite_cpu(const Tensor& self) {
+    if (isComplexType(self.dtype())) {
+        return complex_bool_unary_kernel(self, [](auto z) {
+            const double re = static_cast<double>(z.real());
+            const double im = static_cast<double>(z.imag());
+            return std::isfinite(re) && std::isfinite(im);
+        }, "isfinite");
+    }
     return bool_unary_kernel(self, [](auto x) {
         using T = decltype(x);
         if constexpr (is_float_lane_v<T>)
@@ -1112,6 +1145,13 @@ Tensor isfinite_cpu(const Tensor& self) {
     }, "isfinite");
 }
 Tensor isinf_cpu(const Tensor& self) {
+    if (isComplexType(self.dtype())) {
+        return complex_bool_unary_kernel(self, [](auto z) {
+            const double re = static_cast<double>(z.real());
+            const double im = static_cast<double>(z.imag());
+            return std::isinf(re) || std::isinf(im);
+        }, "isinf");
+    }
     // Integral tensors never take infinite values
     return bool_unary_kernel(self, [](auto x) {
         using T = decltype(x);
@@ -1121,6 +1161,13 @@ Tensor isinf_cpu(const Tensor& self) {
     }, "isinf");
 }
 Tensor isnan_cpu(const Tensor& self) {
+    if (isComplexType(self.dtype())) {
+        return complex_bool_unary_kernel(self, [](auto z) {
+            const double re = static_cast<double>(z.real());
+            const double im = static_cast<double>(z.imag());
+            return re != re || im != im;
+        }, "isnan");
+    }
     // A value is not equal to itself only when it is not a number
     return bool_unary_kernel(self, [](auto x) {
         return static_cast<double>(x) != static_cast<double>(x);

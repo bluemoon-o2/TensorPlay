@@ -1,0 +1,1824 @@
+{
+  "reference_version": "2.13.0+cu130",
+  "tensorplay_version": "1.4.0a0+git1e34ffd",
+  "numpy_version": "2.5.3",
+  "seed": 2026,
+  "device": "NVIDIA GeForce RTX 3090",
+  "capability": [
+    8,
+    6
+  ],
+  "metadata": {
+    "tp_dispatch_key_count": 43,
+    "ref_dispatch_key_count": 147,
+    "missing_dispatch_keys": [
+      "ADInplaceOrView",
+      "AutocastHPU",
+      "AutocastIPU",
+      "AutocastXPU",
+      "Autograd",
+      "AutogradFunctionality",
+      "AutogradHIP",
+      "AutogradHPU",
+      "AutogradIPU",
+      "AutogradLazy",
+      "AutogradMAIA",
+      "AutogradMTIA",
+      "AutogradNestedTensor",
+      "AutogradOther",
+      "AutogradPrivateUse2",
+      "AutogradPrivateUse3",
+      "AutogradVE",
+      "AutogradXLA",
+      "AutogradXPU",
+      "BackendSelect",
+      "CompositeExplicitAutograd",
+      "CompositeExplicitAutogradNonFunctional",
+      "CompositeImplicitAutograd",
+      "CompositeImplicitAutogradNestedTensor",
+      "Conjugate",
+      "Dense",
+      "EndOfAutogradFunctionalityBackends",
+      "EndOfDenseBackends",
+      "EndOfNestedTensorBackends",
+      "EndOfQuantizedBackends",
+      "EndOfSparseBackends",
+      "EndOfSparseCsrBackends",
+      "FuncTorchBatched",
+      "FuncTorchBatchedDecomposition",
+      "FuncTorchDynamicLayerBackMode",
+      "FuncTorchDynamicLayerFrontMode",
+      "FuncTorchGradWrapper",
+      "FuncTorchVmapMode",
+      "Functionalize",
+      "HIP",
+      "HPU",
+      "IPU",
+      "Lazy",
+      "MAIA",
+      "MTIA",
+      "Negative",
+      "NestedTensor",
+      "NestedTensorCPU",
+      "NestedTensorCUDA",
+      "NestedTensorHIP",
+      "NestedTensorHPU",
+      "NestedTensorIPU",
+      "NestedTensorLazy",
+      "NestedTensorMAIA",
+      "NestedTensorMPS",
+      "NestedTensorMTIA",
+      "NestedTensorMeta",
+      "NestedTensorPrivateUse1",
+      "NestedTensorPrivateUse2",
+      "NestedTensorPrivateUse3",
+      "NestedTensorVE",
+      "NestedTensorXLA",
+      "NestedTensorXPU",
+      "PreDispatch",
+      "PrivateUse2",
+      "PrivateUse3",
+      "PythonDispatcher",
+      "PythonTLSSnapshot",
+      "Quantized",
+      "QuantizedCPU",
+      "QuantizedCUDA",
+      "QuantizedHIP",
+      "QuantizedHPU",
+      "QuantizedIPU",
+      "QuantizedLazy",
+      "QuantizedMAIA",
+      "QuantizedMPS",
+      "QuantizedMTIA",
+      "QuantizedMeta",
+      "QuantizedPrivateUse1",
+      "QuantizedPrivateUse2",
+      "QuantizedPrivateUse3",
+      "QuantizedVE",
+      "QuantizedXLA",
+      "QuantizedXPU",
+      "SparseCsr",
+      "SparseCsrCPU",
+      "SparseCsrCUDA",
+      "SparseCsrHIP",
+      "SparseCsrHPU",
+      "SparseCsrIPU",
+      "SparseCsrLazy",
+      "SparseCsrMAIA",
+      "SparseCsrMPS",
+      "SparseCsrMTIA",
+      "SparseCsrMeta",
+      "SparseCsrPrivateUse1",
+      "SparseCsrPrivateUse2",
+      "SparseCsrPrivateUse3",
+      "SparseCsrVE",
+      "SparseCsrXLA",
+      "SparseCsrXPU",
+      "SparseHIP",
+      "SparseHPU",
+      "SparseIPU",
+      "SparseLazy",
+      "SparseMAIA",
+      "SparseMPS",
+      "SparseMTIA",
+      "SparseMeta",
+      "SparsePrivateUse1",
+      "SparsePrivateUse2",
+      "SparsePrivateUse3",
+      "SparseVE",
+      "SparseXLA",
+      "SparseXPU",
+      "StartOfAutogradFunctionalityBackends",
+      "StartOfDenseBackends",
+      "StartOfNestedTensorBackends",
+      "StartOfQuantizedBackends",
+      "StartOfSparseBackends",
+      "StartOfSparseCsrBackends",
+      "Undefined",
+      "VE",
+      "XLA",
+      "XPU",
+      "ZeroTensor"
+    ],
+    "tp_operator_count": 3551,
+    "ref_operator_count": 3601,
+    "tp_conj_view": {
+      "is_conj": false,
+      "shares_storage": false
+    },
+    "ref_conj_view": {
+      "is_conj": true,
+      "shares_storage": true
+    }
+  },
+  "coverage": {
+    "cpu:complex64": {
+      "summary": {
+        "value_match": 47
+      },
+      "ops": [
+        {
+          "op": "add",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "mul",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "div",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.3328003944934608e-07
+        },
+        {
+          "op": "pow",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "matmul",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.3328003944934608e-07
+        },
+        {
+          "op": "sum",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 4.76837158203125e-07
+        },
+        {
+          "op": "mean",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.4901161193847656e-08
+        },
+        {
+          "op": "prod",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.0412503081980162e-09
+        },
+        {
+          "op": "exp",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "log",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "sqrt",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "sin",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "cos",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "tanh",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "sigmoid",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "abs",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "angle",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 5.960464477539063e-08
+        },
+        {
+          "op": "real",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "imag",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "isfinite",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "isnan",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "isinf",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "to_bool",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "any",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "all",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "any_dim",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "all_dim",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "logsumexp",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "logsumexp_all",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "tril",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "triu",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "det",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "slogdet",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 6.006850128414953e-08
+        },
+        {
+          "op": "inv",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 3.332000986233652e-08
+        },
+        {
+          "op": "solve",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "cholesky",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "cholesky_solve",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 8.33000246558413e-09
+        },
+        {
+          "op": "eigh",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 4.76837158203125e-07
+        },
+        {
+          "op": "eigvalsh",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "qr",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 5.960464477539063e-08
+        },
+        {
+          "op": "lu",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "lu_factor",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "eig",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 3.3717478231665154e-07
+        },
+        {
+          "op": "eigvals",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 3.3717478231665154e-07
+        },
+        {
+          "op": "lstsq",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 6.227119797586056e-08
+        },
+        {
+          "op": "matrix_exp",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 2.384185791015625e-06
+        },
+        {
+          "op": "solve_triangular",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 3.332000986233652e-08
+        }
+      ]
+    },
+    "cpu:complex128": {
+      "summary": {
+        "value_match": 47
+      },
+      "ops": [
+        {
+          "op": "add",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "mul",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "div",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.1443916996305594e-16
+        },
+        {
+          "op": "pow",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "matmul",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 9.930136612989092e-16
+        },
+        {
+          "op": "sum",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.7763568394002505e-15
+        },
+        {
+          "op": "mean",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "prod",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.939479807224432e-18
+        },
+        {
+          "op": "exp",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "log",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "sqrt",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "sin",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "cos",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "tanh",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "sigmoid",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "abs",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "angle",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 6.938893903907228e-18
+        },
+        {
+          "op": "real",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "imag",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "isfinite",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "isnan",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "isinf",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "to_bool",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "any",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "all",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "any_dim",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "all_dim",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "logsumexp",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "logsumexp_all",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "tril",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "triu",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "det",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "slogdet",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 4.163336342344337e-17
+        },
+        {
+          "op": "inv",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 5.551115123125783e-17
+        },
+        {
+          "op": "solve",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 5.551115123125783e-17
+        },
+        {
+          "op": "cholesky",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "cholesky_solve",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 6.938893903907228e-18
+        },
+        {
+          "op": "eigh",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "eigvalsh",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "qr",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.2412670766236366e-16
+        },
+        {
+          "op": "lu",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "lu_factor",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "eig",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 6.280369834735101e-16
+        },
+        {
+          "op": "eigvals",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 6.280369834735101e-16
+        },
+        {
+          "op": "lstsq",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 2.220446049250313e-16
+        },
+        {
+          "op": "matrix_exp",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 5.687116766346677e-15
+        },
+        {
+          "op": "solve_triangular",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.1102230246251565e-16
+        }
+      ]
+    },
+    "cuda:complex64": {
+      "summary": {
+        "value_match": 47
+      },
+      "ops": [
+        {
+          "op": "add",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "mul",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "div",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "pow",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "matmul",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "sum",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 4.76837158203125e-07
+        },
+        {
+          "op": "mean",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.4901161193847656e-08
+        },
+        {
+          "op": "prod",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 2.8036524213348457e-09
+        },
+        {
+          "op": "exp",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "log",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.1920928955078125e-07
+        },
+        {
+          "op": "sqrt",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.2287812012345967e-07
+        },
+        {
+          "op": "sin",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "cos",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "tanh",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "sigmoid",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 6.006850128414953e-08
+        },
+        {
+          "op": "abs",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 2.9802322387695312e-08
+        },
+        {
+          "op": "angle",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "real",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "imag",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "isfinite",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "isnan",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "isinf",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "to_bool",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "any",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "all",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "any_dim",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "all_dim",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "logsumexp",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.1920928955078125e-07
+        },
+        {
+          "op": "logsumexp_all",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "tril",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "triu",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "det",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "slogdet",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 7.450580596923828e-09
+        },
+        {
+          "op": "inv",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 6.143906006172983e-08
+        },
+        {
+          "op": "solve",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.0128410110610275e-08
+        },
+        {
+          "op": "cholesky",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "cholesky_solve",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 2.9802322387695312e-08
+        },
+        {
+          "op": "eigh",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 4.76837158203125e-07
+        },
+        {
+          "op": "eigvalsh",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 4.76837158203125e-07
+        },
+        {
+          "op": "qr",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 8.429369557916289e-08
+        },
+        {
+          "op": "lu",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "lu_factor",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "eig",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 2.980232238769531e-07
+        },
+        {
+          "op": "eigvals",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 2.980232238769531e-07
+        },
+        {
+          "op": "lstsq",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 3.658796998706748e-08
+        },
+        {
+          "op": "matrix_exp",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 3.84438408218557e-06
+        },
+        {
+          "op": "solve_triangular",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 5.986600370988526e-08
+        }
+      ]
+    },
+    "cuda:complex128": {
+      "summary": {
+        "value_match": 47
+      },
+      "ops": [
+        {
+          "op": "add",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "mul",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "div",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "pow",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "matmul",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "sum",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.7763568394002505e-15
+        },
+        {
+          "op": "mean",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.1102230246251565e-16
+        },
+        {
+          "op": "prod",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 3.878959614448864e-18
+        },
+        {
+          "op": "exp",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "log",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 2.220446049250313e-16
+        },
+        {
+          "op": "sqrt",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 2.482534153247273e-16
+        },
+        {
+          "op": "sin",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "cos",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "tanh",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "sigmoid",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.1443916996305594e-16
+        },
+        {
+          "op": "abs",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.1102230246251565e-16
+        },
+        {
+          "op": "angle",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "real",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "imag",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "isfinite",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "isnan",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "isinf",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "to_bool",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "any",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "all",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "any_dim",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "all_dim",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match"
+        },
+        {
+          "op": "logsumexp",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "logsumexp_all",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 3.469446951953614e-18
+        },
+        {
+          "op": "tril",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "triu",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "det",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "slogdet",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.3877787807814457e-17
+        },
+        {
+          "op": "inv",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 6.206335383118183e-17
+        },
+        {
+          "op": "solve",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 3.6007233231086166e-17
+        },
+        {
+          "op": "cholesky",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 4.440892098500626e-16
+        },
+        {
+          "op": "cholesky_solve",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 9.813077866773595e-18
+        },
+        {
+          "op": "eigh",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 8.881784197001252e-16
+        },
+        {
+          "op": "eigvalsh",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 8.881784197001252e-16
+        },
+        {
+          "op": "qr",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.1102230246251565e-16
+        },
+        {
+          "op": "lu",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "lu_factor",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 0.0
+        },
+        {
+          "op": "eig",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 6.280369834735101e-16
+        },
+        {
+          "op": "eigvals",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 6.280369834735101e-16
+        },
+        {
+          "op": "lstsq",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 2.220446049250313e-16
+        },
+        {
+          "op": "matrix_exp",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 2.094764613337708e-15
+        },
+        {
+          "op": "solve_triangular",
+          "ref_status": "ok",
+          "tp_status": "ok",
+          "agreement": "value_match",
+          "max_abs_error": 1.1857187100668868e-16
+        }
+      ]
+    }
+  },
+  "timing": {
+    "cpu": [
+      {
+        "case": "dispatch_add_4",
+        "iters": 200,
+        "tp_ms": 0.001045294920913875,
+        "ref_ms": 0.00046928500523790717,
+        "ratio": 2.2274202440880373
+      },
+      {
+        "case": "dispatch_mul_4",
+        "iters": 200,
+        "tp_ms": 0.0010009048855863512,
+        "ref_ms": 0.0004961100057698786,
+        "ratio": 2.017505944136556
+      },
+      {
+        "case": "dispatch_sin_4",
+        "iters": 200,
+        "tp_ms": 0.0006546248914673924,
+        "ref_ms": 0.0006143649807199836,
+        "ratio": 1.065530933583206
+      },
+      {
+        "case": "dispatch_sum_4",
+        "iters": 200,
+        "tp_ms": 0.0005528549081645906,
+        "ref_ms": 0.0007570799789391458,
+        "ratio": 0.7302463723043839
+      },
+      {
+        "case": "isfinite_4k",
+        "iters": 50,
+        "tp_ms": 0.0021986401407048106,
+        "ref_ms": 0.015355060459114611,
+        "ratio": 0.14318668080526636
+      },
+      {
+        "case": "isnan_4k",
+        "iters": 50,
+        "tp_ms": 0.0010379799641668797,
+        "ref_ms": 0.003917239955626428,
+        "ratio": 0.26497737588834797
+      },
+      {
+        "case": "to_bool_4k",
+        "iters": 50,
+        "tp_ms": 0.0020698399748653173,
+        "ref_ms": 0.0012240197975188494,
+        "ratio": 1.6910183798178662
+      },
+      {
+        "case": "any_dim_64x256",
+        "iters": 50,
+        "tp_ms": 0.04206426034215838,
+        "ref_ms": 0.008449259912595153,
+        "ratio": 4.978455009941637
+      },
+      {
+        "case": "all_dim_64x256",
+        "iters": 50,
+        "tp_ms": 0.04784032003954053,
+        "ref_ms": 0.009451420046389103,
+        "ratio": 5.061707109062181
+      },
+      {
+        "case": "logsumexp_64x256",
+        "iters": 20,
+        "tp_ms": 0.2205115495598875,
+        "ref_ms": 0.10113519965671003,
+        "ratio": 2.180364010832871
+      },
+      {
+        "case": "tril_256x256",
+        "iters": 50,
+        "tp_ms": 0.007001460180617869,
+        "ref_ms": 0.003814800293184817,
+        "ratio": 1.8353412085885743
+      },
+      {
+        "case": "triu_256x256",
+        "iters": 50,
+        "tp_ms": 0.006505380151793361,
+        "ref_ms": 0.003704599803313613,
+        "ratio": 1.756027775516957
+      },
+      {
+        "case": "det_16x16",
+        "iters": 10,
+        "tp_ms": 0.0036890996852889657,
+        "ref_ms": 0.007281100261025131,
+        "ratio": 0.5066678871373713
+      },
+      {
+        "case": "slogdet_16x16",
+        "iters": 10,
+        "tp_ms": 0.004687500768341124,
+        "ref_ms": 0.009842799045145512,
+        "ratio": 0.47623656104743994
+      },
+      {
+        "case": "inv_16x16",
+        "iters": 10,
+        "tp_ms": 0.00883920001797378,
+        "ref_ms": 0.008539599366486073,
+        "ratio": 1.0350836893664475
+      },
+      {
+        "case": "solve_16x16",
+        "iters": 10,
+        "tp_ms": 0.00866479822434485,
+        "ref_ms": 0.007731601363047957,
+        "ratio": 1.1206990398854457
+      },
+      {
+        "case": "cholesky_16x16",
+        "iters": 10,
+        "tp_ms": 0.003814100637100637,
+        "ref_ms": 0.0051637995056807995,
+        "ratio": 0.7386229137875451
+      },
+      {
+        "case": "eigh_16x16",
+        "iters": 10,
+        "tp_ms": 0.019245798466727138,
+        "ref_ms": 0.012416299432516098,
+        "ratio": 1.5500430358763566
+      },
+      {
+        "case": "eigvalsh_16x16",
+        "iters": 10,
+        "tp_ms": 0.009347801096737385,
+        "ref_ms": 0.007447099778801203,
+        "ratio": 1.2552270513880703
+      },
+      {
+        "case": "qr_16x16",
+        "iters": 10,
+        "tp_ms": 0.009098497685045004,
+        "ref_ms": 0.008537500980310142,
+        "ratio": 1.0657097089685468
+      },
+      {
+        "case": "lu_16x16",
+        "iters": 10,
+        "tp_ms": 0.009328598389402032,
+        "ref_ms": 0.010023699724115431,
+        "ratio": 0.9306542141280334
+      },
+      {
+        "case": "eig_16x16",
+        "iters": 10,
+        "tp_ms": 0.04062810039613396,
+        "ref_ms": 0.05203970067668706,
+        "ratio": 0.7807135680612146
+      },
+      {
+        "case": "lstsq_16x16",
+        "iters": 10,
+        "tp_ms": 0.016059901099652052,
+        "ref_ms": 0.01503080129623413,
+        "ratio": 1.0684660639932586
+      },
+      {
+        "case": "matrix_exp_8x8",
+        "iters": 10,
+        "tp_ms": 0.04950989969074726,
+        "ref_ms": 0.05135799874551594,
+        "ratio": 0.9640153608023904
+      },
+      {
+        "case": "matmul_hot_4x4",
+        "iters": 200,
+        "tp_ms": 0.0017161799769382924,
+        "ref_ms": 0.0019306849571876228,
+        "ratio": 0.8888969536688192
+      }
+    ],
+    "cuda": [
+      {
+        "case": "dispatch_add_4",
+        "iters": 20,
+        "tp_ms": 0.0032316005672328174,
+        "ref_ms": 0.0032602489227429032,
+        "ratio": 0.9912128318453722
+      },
+      {
+        "case": "dispatch_mul_4",
+        "iters": 20,
+        "tp_ms": 0.0030929993954487145,
+        "ref_ms": 0.0034052995033562183,
+        "ratio": 0.908289973437078
+      },
+      {
+        "case": "dispatch_sin_4",
+        "iters": 20,
+        "tp_ms": 0.0035992503399029374,
+        "ref_ms": 0.0030200506444089115,
+        "ratio": 1.1917847624728783
+      },
+      {
+        "case": "dispatch_sum_4",
+        "iters": 20,
+        "tp_ms": 0.003692199243232608,
+        "ref_ms": 0.0037507503293454647,
+        "ratio": 0.9843895005074693
+      },
+      {
+        "case": "isfinite_4k",
+        "iters": 10,
+        "tp_ms": 0.003791600465774536,
+        "ref_ms": 0.028240200481377542,
+        "ratio": 0.13426251942775103
+      },
+      {
+        "case": "isnan_4k",
+        "iters": 10,
+        "tp_ms": 0.0038205995224416256,
+        "ref_ms": 0.0038380007026717067,
+        "ratio": 0.9954660820624739
+      },
+      {
+        "case": "to_bool_4k",
+        "iters": 10,
+        "tp_ms": 0.0039892998756840825,
+        "ref_ms": 0.004307500785216689,
+        "ratio": 0.9261286473528525
+      },
+      {
+        "case": "any_dim_64x256",
+        "iters": 10,
+        "tp_ms": 0.004234400694258511,
+        "ref_ms": 0.004585200804285705,
+        "ratio": 0.9234929668294336
+      },
+      {
+        "case": "all_dim_64x256",
+        "iters": 10,
+        "tp_ms": 0.004146198625676334,
+        "ref_ms": 0.004566001007333398,
+        "ratio": 0.9080590694170184
+      },
+      {
+        "case": "logsumexp_64x256",
+        "iters": 5,
+        "tp_ms": 0.04230639897286892,
+        "ref_ms": 0.03172919969074428,
+        "ratio": 1.3333585273255446
+      },
+      {
+        "case": "tril_256x256",
+        "iters": 10,
+        "tp_ms": 0.003744999412447214,
+        "ref_ms": 0.0037884979974478483,
+        "ratio": 0.9885182504966513
+      },
+      {
+        "case": "triu_256x256",
+        "iters": 10,
+        "tp_ms": 0.003710098098963499,
+        "ref_ms": 0.0037859019357711077,
+        "ratio": 0.979977337476342
+      },
+      {
+        "case": "det_16x16",
+        "iters": 3,
+        "tp_ms": 0.028222673184548814,
+        "ref_ms": 0.060311334285264216,
+        "ratio": 0.4679497397795827
+      },
+      {
+        "case": "slogdet_16x16",
+        "iters": 3,
+        "tp_ms": 0.03403399993355075,
+        "ref_ms": 0.07649867135720949,
+        "ratio": 0.4448966149311203
+      },
+      {
+        "case": "inv_16x16",
+        "iters": 3,
+        "tp_ms": 0.034100996951262154,
+        "ref_ms": 0.08372033092503746,
+        "ratio": 0.4073203793448443
+      },
+      {
+        "case": "solve_16x16",
+        "iters": 3,
+        "tp_ms": 0.04988132665554682,
+        "ref_ms": 0.08094599858547251,
+        "ratio": 0.6162296781461795
+      },
+      {
+        "case": "cholesky_16x16",
+        "iters": 3,
+        "tp_ms": 0.028573995223268867,
+        "ref_ms": 0.033891332956651844,
+        "ratio": 0.8431062673107597
+      },
+      {
+        "case": "eigh_16x16",
+        "iters": 3,
+        "tp_ms": 0.038852992778023086,
+        "ref_ms": 0.15325766677657762,
+        "ratio": 0.2535141868932654
+      },
+      {
+        "case": "eigvalsh_16x16",
+        "iters": 3,
+        "tp_ms": 0.029127006807054084,
+        "ref_ms": 0.1395793321232001,
+        "ratio": 0.20867707535199445
+      },
+      {
+        "case": "qr_16x16",
+        "iters": 3,
+        "tp_ms": 0.028712005587294698,
+        "ref_ms": 0.08621567394584417,
+        "ratio": 0.33302535691282725
+      },
+      {
+        "case": "lu_16x16",
+        "iters": 3,
+        "tp_ms": 0.0354376679752022,
+        "ref_ms": 0.05581366713158786,
+        "ratio": 0.6349281420920322
+      },
+      {
+        "case": "eig_16x16",
+        "iters": 3,
+        "tp_ms": 0.059855995156491794,
+        "ref_ms": 0.7611423303994039,
+        "ratio": 0.0786396876982033
+      },
+      {
+        "case": "lstsq_16x16",
+        "iters": 3,
+        "tp_ms": 0.043008330976590514,
+        "ref_ms": 0.09897967296031614,
+        "ratio": 0.4345168021906257
+      },
+      {
+        "case": "matrix_exp_8x8",
+        "iters": 3,
+        "tp_ms": 0.2493170031812042,
+        "ref_ms": 0.29206333177474636,
+        "ratio": 0.8536402076433538
+      },
+      {
+        "case": "matmul_hot_4x4",
+        "iters": 20,
+        "tp_ms": 0.00643204984953627,
+        "ref_ms": 0.006058700091671199,
+        "ratio": 1.0616220892627297
+      }
+    ]
+  }
+}

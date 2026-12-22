@@ -84,9 +84,12 @@ inline Tensor permutation_matrix(const Tensor& perm, const Tensor& LU,
     std::vector<int64_t> sizes = static_cast<std::vector<int64_t>>(LU.shape());
     sizes[sizes.size() - 2] = shape.m;
     sizes[sizes.size() - 1] = shape.m;
+    // The permutation is 0/1 in every dtype: build it as integers and cast,
+    // so the scatter path only needs an integer destination.
     const Tensor zero =
-        ops::zeros(sizes, LU.dtype(), LU.device(), false, false);
-    return ops::scatter(zero, -2, ops::unsqueeze(perm, -2), Scalar(1.0));
+        ops::zeros(sizes, DType::Int64, LU.device(), false, false);
+    return ops::to(ops::scatter(zero, -2, ops::unsqueeze(perm, -2), Scalar(1)),
+                   LU.dtype());
 }
 
 // Shape of the identity permutation the replay starts from.

@@ -167,6 +167,7 @@ Tensor triangular_mask_entry(const Tensor& self, int64_t diagonal) {
     }
     switch (self.dtype()) {
         TENSORPLAY_FORALL_SCALAR_TYPES(TP_TRI_CASE)
+        TENSORPLAY_FORALL_COMPLEX_TYPES(TP_TRI_CASE)
         default: TP_THROW(TypeError, "tril/triu: unsupported dtype");
     }
 #undef TP_TRI_CASE

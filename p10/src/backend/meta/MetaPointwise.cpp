@@ -558,25 +558,27 @@ META_REAL_MATH_INPLACE_KERNEL(rad2deg)
 // arithmetic: a complex operand answers at its real width and a whole-number
 // operand at the default real type.
 // ---------------------------------------------------------------------------
-Tensor bool_answer(const Tensor& self, const char* op) {
+Tensor bool_answer(const Tensor& self, const char* op, bool allow_complex = false) {
     const DType dtype = self.dtype();
     const bool has_real_lane = dtype == DType::Bool || isIntegralType(dtype) ||
                                (isFloatingType(dtype) && !isFloat8Type(dtype));
-    if (!has_real_lane) {
+    if (!has_real_lane && !(allow_complex && isComplexType(dtype))) {
         TP_THROW(TypeError, op, ": unsupported dtype");
     }
     return empty_meta(shape_of(self), DType::Bool, self.device());
 }
 
-#define META_BOOL_PREDICATE(NAME)                                             \
-    Tensor NAME##_kernel(const Tensor& self) { return bool_answer(self, #NAME); }
+#define META_BOOL_PREDICATE(NAME, ALLOW_COMPLEX)                             \
+    Tensor NAME##_kernel(const Tensor& self) {                                \
+        return bool_answer(self, #NAME, ALLOW_COMPLEX);                       \
+    }
 
-META_BOOL_PREDICATE(isnan)
-META_BOOL_PREDICATE(isinf)
-META_BOOL_PREDICATE(isfinite)
-META_BOOL_PREDICATE(isneginf)
-META_BOOL_PREDICATE(isposinf)
-META_BOOL_PREDICATE(signbit)
+META_BOOL_PREDICATE(isnan, true)
+META_BOOL_PREDICATE(isinf, true)
+META_BOOL_PREDICATE(isfinite, true)
+META_BOOL_PREDICATE(isneginf, false)
+META_BOOL_PREDICATE(isposinf, false)
+META_BOOL_PREDICATE(signbit, false)
 #undef META_BOOL_PREDICATE
 
 Tensor isreal_kernel(const Tensor& self) {

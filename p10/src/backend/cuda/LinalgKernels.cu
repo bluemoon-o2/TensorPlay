@@ -76,6 +76,23 @@ decltype(auto) run_real(DType dt, Kernel&& k) {
     }
 }
 
+// Complex matrices on CUDA travel through the host LAPACK path until a
+// device complex solver is wired in.  Staging both ways is explicit at every
+// entry point so callers still receive outputs on their original device.
+inline bool complex_linalg(DType dt) {
+    return isComplexType(dt);
+}
+
+Tensor stage_on_cpu(const Tensor& t) {
+    if (!t.defined() || t.device().is_cpu()) return t;
+    return t.to(Device(DeviceType::CPU));
+}
+
+Tensor back_to_device(const Tensor& t, Device dev) {
+    if (!t.defined() || t.device() == dev) return t;
+    return t.to(dev);
+}
+
 void write_linalg_output(const char* op, const Tensor& value, Tensor& out) {
     if (!out.defined()) {
         out = value;
@@ -505,6 +522,14 @@ std::tuple<Tensor, Tensor, Tensor> lu_factor_ex_cuda_impl(const Tensor& A,
 std::tuple<Tensor, Tensor, Tensor> linalg_lu_factor_ex_kernel_cuda(const Tensor& A,
                                                                    bool pivot,
                                                                    bool check_errors) {
+    if (complex_linalg(A.dtype())) {
+        const Device dev = A.device();
+        auto values = ops::linalg_lu_factor_ex(stage_on_cpu(A), pivot, check_errors);
+        return {back_to_device(std::get<0>(values), dev),
+                back_to_device(std::get<1>(values), dev),
+                back_to_device(std::get<2>(values), dev)};
+    }
+
     (void)pivot;
     return lu_factor_ex_cuda_impl(A, check_errors);
 }
@@ -584,6 +609,14 @@ void device_det_slogdet(const Tensor& LU, const Tensor& pivots, Tensor* det_out,
 
 std::tuple<Tensor, Tensor, Tensor> linalg_det_internal_kernel_cuda(
         const Tensor& A) {
+    if (complex_linalg(A.dtype())) {
+        const Device dev = A.device();
+        auto values = ops::_linalg_det(stage_on_cpu(A));
+        return {back_to_device(std::get<0>(values), dev),
+                back_to_device(std::get<1>(values), dev),
+                back_to_device(std::get<2>(values), dev)};
+    }
+
     square_check_inputs(A, "linalg.det");
     const Tensor src = A.is_contiguous() ? A.transpose(-2, -1) : A;
     auto [LU, pivots, info] = lu_factor_ex_cuda_impl(src, false);
@@ -607,6 +640,15 @@ std::tuple<Tensor, Tensor, Tensor> linalg_det_internal_out_kernel_cuda(
 
 std::tuple<Tensor, Tensor, Tensor, Tensor> linalg_slogdet_internal_kernel_cuda(
         const Tensor& A) {
+    if (complex_linalg(A.dtype())) {
+        const Device dev = A.device();
+        auto values = ops::_linalg_slogdet(stage_on_cpu(A));
+        return {back_to_device(std::get<0>(values), dev),
+                back_to_device(std::get<1>(values), dev),
+                back_to_device(std::get<2>(values), dev),
+                back_to_device(std::get<3>(values), dev)};
+    }
+
     square_check_inputs(A, "linalg.slogdet");
     const Tensor src = A.is_contiguous() ? A.transpose(-2, -1) : A;
     auto [LU, pivots, info] = lu_factor_ex_cuda_impl(src, false);
@@ -772,6 +814,16 @@ Tensor solve_from_factors(const Tensor& LU_cm, const Tensor& pivots,
 std::tuple<Tensor, Tensor, Tensor, Tensor>
 linalg_solve_ex_impl(const Tensor& A, const Tensor& B, bool left,
                      bool check_errors, bool keep_factors) {
+    if (complex_linalg(A.dtype())) {
+        const Device dev = A.device();
+        auto values = ops::_linalg_solve_ex(stage_on_cpu(A), stage_on_cpu(B),
+                                            left, check_errors);
+        return {back_to_device(std::get<0>(values), dev),
+                back_to_device(std::get<1>(values), dev),
+                back_to_device(std::get<2>(values), dev),
+                back_to_device(std::get<3>(values), dev)};
+    }
+
     const char* api = "linalg.solve_ex";
     check_is_matrix(A, api, "A");
     bool vector_case = B.dim() == 1;
@@ -882,6 +934,13 @@ __global__ void eye_batched_kernel(int64_t n, int64_t matrix_stride,
 
 std::tuple<Tensor, Tensor> linalg_inv_ex_kernel_cuda(const Tensor& A,
                                                      bool check_errors) {
+    if (complex_linalg(A.dtype())) {
+        const Device dev = A.device();
+        auto values = ops::linalg_inv_ex(stage_on_cpu(A), check_errors);
+        return {back_to_device(std::get<0>(values), dev),
+                back_to_device(std::get<1>(values), dev)};
+    }
+
     square_check_inputs(A, "linalg.inv_ex");
     const int64_t n = A.size(-1);
     const int64_t ms = n * n;
@@ -975,6 +1034,13 @@ void apply_potrf(const Tensor& L, const Tensor& info, char uplo) {
 
 std::tuple<Tensor, Tensor> linalg_cholesky_ex_kernel_cuda(const Tensor& A, bool upper,
                                                           bool check_errors) {
+    if (complex_linalg(A.dtype())) {
+        const Device dev = A.device();
+        auto values = ops::linalg_cholesky_ex(stage_on_cpu(A), upper, check_errors);
+        return {back_to_device(std::get<0>(values), dev),
+                back_to_device(std::get<1>(values), dev)};
+    }
+
     square_check_inputs(A, "linalg.cholesky_ex");
     Tensor L = clone_batched_column_major(A);
     const auto batch = batch_shape_of(A);
@@ -995,6 +1061,13 @@ std::tuple<Tensor, Tensor> linalg_cholesky_ex_kernel_cuda(const Tensor& A, bool 
 
 Tensor linalg_lu_solve_kernel_cuda(const Tensor& LU, const Tensor& pivots,
                                    const Tensor& B, bool left, bool adjoint) {
+    if (complex_linalg(LU.dtype())) {
+        const Device dev = LU.device();
+        Tensor result = ops::linalg_lu_solve(stage_on_cpu(LU), stage_on_cpu(pivots),
+                                             stage_on_cpu(B), left, adjoint);
+        return back_to_device(result, dev);
+    }
+
     const char* api = "linalg.lu_solve";
     square_check_inputs(LU, api, "LU");
     check_is_matrix(B, api, "B");
@@ -1203,6 +1276,13 @@ std::tuple<Tensor, Tensor> linalg_qr_kernel_cuda_impl(const Tensor& A,
 
 std::tuple<Tensor, Tensor> linalg_qr_kernel_cuda(const Tensor& A,
                                                  const std::string& mode) {
+    if (complex_linalg(A.dtype())) {
+        const Device dev = A.device();
+        auto values = ops::linalg_qr(stage_on_cpu(A), mode);
+        return {back_to_device(std::get<0>(values), dev),
+                back_to_device(std::get<1>(values), dev)};
+    }
+
     check_is_matrix(A, "linalg.qr");
     if (mode != "reduced" && mode != "complete" && mode != "r" && mode != "R") {
         TP_THROW(RuntimeError, "linalg.qr: mode '", mode, "' not recognized.");
@@ -1334,6 +1414,13 @@ Tensor ormqr_cuda(const Tensor& self, const Tensor& tau, const Tensor& other,
 }
 
 std::tuple<Tensor, Tensor> linalg_polar_kernel_cuda(const Tensor& A) {
+    if (complex_linalg(A.dtype())) {
+        const Device dev = A.device();
+        auto values = ops::linalg_polar(stage_on_cpu(A));
+        return {back_to_device(std::get<0>(values), dev),
+                back_to_device(std::get<1>(values), dev)};
+    }
+
     check_is_matrix(A, "linalg.polar");
     if (A.size(-2) < A.size(-1)) {
         TP_THROW(RuntimeError,
@@ -1358,6 +1445,13 @@ std::tuple<Tensor, Tensor> linalg_polar_out_kernel_cuda(const Tensor& A,
 }
 
 Tensor linalg_householder_product_kernel_cuda(const Tensor& input, const Tensor& tau) {
+    if (complex_linalg(input.dtype())) {
+        const Device dev = input.device();
+        Tensor result = ops::linalg_householder_product(stage_on_cpu(input),
+                                                        stage_on_cpu(tau));
+        return back_to_device(result, dev);
+    }
+
     const char* api = "linalg.householder_product";
     check_is_matrix(input, api);
     if (input.size(-2) < input.size(-1)) {
@@ -1501,6 +1595,13 @@ std::tuple<Tensor, Tensor> eigh_impl_cuda(const Tensor& A, bool upper,
 
 std::tuple<Tensor, Tensor> linalg_eigh_internal_kernel_cuda(
         const Tensor& A, const std::string& UPLO, bool compute_v) {
+    if (complex_linalg(A.dtype())) {
+        const Device dev = A.device();
+        auto values = ops::_linalg_eigh(stage_on_cpu(A), UPLO, compute_v);
+        return {back_to_device(std::get<0>(values), dev),
+                back_to_device(std::get<1>(values), dev)};
+    }
+
     if (UPLO != "U" && UPLO != "L") {
         TP_THROW(RuntimeError, "linalg.eigh: UPLO argument must be 'U' or 'L', got ", UPLO);
     }
@@ -1532,6 +1633,13 @@ Tensor& linalg_eigvalsh_out_kernel_cuda(const Tensor& A, const std::string& UPLO
 
 Tensor linalg_solve_triangular_kernel_cuda(const Tensor& A, const Tensor& B,
                                            bool upper, bool left, bool unitriangular) {
+    if (complex_linalg(A.dtype())) {
+        const Device dev = A.device();
+        Tensor result = ops::linalg_solve_triangular(stage_on_cpu(A), stage_on_cpu(B),
+                                                     upper, left, unitriangular);
+        return back_to_device(result, dev);
+    }
+
     const char* api = "linalg.solve_triangular";
     check_is_matrix(A, api, "A");
     check_is_matrix(B, api, "B");
@@ -1574,6 +1682,12 @@ Tensor linalg_solve_triangular_kernel_cuda(const Tensor& A, const Tensor& B,
 
 Tensor cholesky_solve_kernel_cuda(const Tensor& self, const Tensor& input2,
                                   bool upper) {
+    if (complex_linalg(self.dtype())) {
+        const Device dev = self.device();
+        Tensor result = ops::cholesky_solve(stage_on_cpu(self), stage_on_cpu(input2), upper);
+        return back_to_device(result, dev);
+    }
+
     const char* api = "cholesky_solve";
     check_is_matrix(self, api, "self");
     square_check_inputs(input2, api, "input2");
@@ -1643,6 +1757,15 @@ __global__ void lstsq_residual_kernel(const scalar_t* b_cm, scalar_t* res,
 std::tuple<Tensor, Tensor, Tensor, Tensor> linalg_lstsq_kernel_cuda(
         const Tensor& A, const Tensor& B, std::optional<double> rcond,
         const std::optional<std::string>& driver_opt) {
+    if (complex_linalg(A.dtype())) {
+        const Device dev = A.device();
+        auto values = ops::linalg_lstsq(stage_on_cpu(A), stage_on_cpu(B), rcond, driver_opt);
+        return {back_to_device(std::get<0>(values), dev),
+                back_to_device(std::get<1>(values), dev),
+                back_to_device(std::get<2>(values), dev),
+                back_to_device(std::get<3>(values), dev)};
+    }
+
     (void)rcond;  // the QR driver assumes full column rank, so no cutoff
     const char* api = "linalg.lstsq";
     const std::string driver = driver_opt.value_or("gels");
@@ -1804,6 +1927,14 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> linalg_lstsq_kernel_cuda(
 // A = P L U for any m x n matrix: the packed factorization unpacked on the
 // device into its permutation and its two triangles.
 std::tuple<Tensor, Tensor, Tensor> linalg_lu_kernel_cuda(const Tensor& A, bool pivot) {
+    if (complex_linalg(A.dtype())) {
+        const Device dev = A.device();
+        auto values = ops::linalg_lu(stage_on_cpu(A), pivot);
+        return {back_to_device(std::get<0>(values), dev),
+                back_to_device(std::get<1>(values), dev),
+                back_to_device(std::get<2>(values), dev)};
+    }
+
     (void)pivot;
     check_is_matrix(A, "linalg.lu");
     auto [LU, pivots, info] = lu_factor_ex_cuda_impl(A, false);
@@ -1822,11 +1953,23 @@ std::tuple<Tensor, Tensor, Tensor> linalg_lu_kernel_cuda(const Tensor& A, bool p
 }
 
 std::tuple<Tensor, Tensor> linalg_eig_kernel_cuda(const Tensor& A) {
+    if (complex_linalg(A.dtype())) {
+        const Device dev = A.device();
+        auto values = ops::linalg_eig(stage_on_cpu(A));
+        return {back_to_device(std::get<0>(values), dev),
+                back_to_device(std::get<1>(values), dev)};
+    }
+
     square_check_inputs(A, "linalg.eig");
     throw_no_magma("linalg.eig");
 }
 
 Tensor linalg_eigvals_kernel_cuda(const Tensor& A) {
+    if (complex_linalg(A.dtype())) {
+        const Device dev = A.device();
+        return back_to_device(ops::linalg_eigvals(stage_on_cpu(A)), dev);
+    }
+
     square_check_inputs(A, "linalg.eigvals");
     throw_no_magma("linalg.eigvals");
 }

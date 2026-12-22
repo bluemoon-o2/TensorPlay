@@ -256,7 +256,15 @@ Tensor triangular_mask_kernel(const Tensor& self, int64_t diagonal) {
                 const ctype* sp = s + bi * stride_rc + r * cols; \
                 ctype* dp = d + bi * stride_rc + r * cols; \
                 const int64_t cut = std::max<int64_t>(0, std::min<int64_t>(cols, Lower ? r + diagonal + 1 : r + diagonal)); \
-                if (Lower) { \
+                if constexpr (is_complex_type_v<ctype>) { \
+                    if (Lower) { \
+                        for (int64_t c = 0; c < cut; ++c) dp[c] = sp[c]; \
+                        for (int64_t c = cut; c < cols; ++c) dp[c] = ctype(0); \
+                    } else { \
+                        for (int64_t c = 0; c < cut; ++c) dp[c] = ctype(0); \
+                        for (int64_t c = cut; c < cols; ++c) dp[c] = sp[c]; \
+                    } \
+                } else if (Lower) { \
                     std::memcpy(dp, sp, cut * sizeof(ctype)); \
                     std::memset(dp + cut, 0, (cols - cut) * sizeof(ctype)); \
                 } else { \
@@ -269,6 +277,7 @@ Tensor triangular_mask_kernel(const Tensor& self, int64_t diagonal) {
     }
     switch (self.dtype()) {
         TENSORPLAY_FORALL_SCALAR_TYPES(TP_TRI_CASE)
+        TENSORPLAY_FORALL_COMPLEX_TYPES(TP_TRI_CASE)
         default: TP_THROW(TypeError, "tril/triu: unsupported dtype");
     }
 #undef TP_TRI_CASE

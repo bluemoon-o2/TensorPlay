@@ -190,11 +190,141 @@ Tensor prod_dim_kernel(const Tensor& self, const std::vector<int64_t>& dims, boo
     return prod_dim_stub(DeviceType::CPU, self, std::move(dims), keepdim, dtype);
 }
 
+namespace {
+
+template <typename T>
+bool complex_truth_cpu(const complex<T>& value) {
+    return static_cast<bool>(value.real()) || static_cast<bool>(value.imag());
+}
+
+Tensor complex_logic_reduce(const Tensor& self, const std::vector<int64_t>& dims_in,
+                            bool keepdim, bool want_all) {
+    const int64_t nd = self.dim();
+    Tensor out;
+    std::vector<int64_t> dims;
+    if (nd == 0) {
+        if (!dims_in.empty()) {
+            for (int64_t d : dims_in) {
+                if (d != 0 && d != -1) {
+                    TP_THROW(IndexError, "Dimension out of range (expected to be in range of [0, -1], but got ", d, ")");
+                }
+            }
+        }
+        const Tensor src = self.contiguous();
+        bool result = want_all;
+        switch (src.dtype()) {
+#define TP_CLR_SCALAR(ctype, name_) \
+            case DType::name_: { \
+                const ctype value = *reinterpret_cast<const ctype*>(src.data_ptr()); \
+                result = static_cast<bool>(value); \
+                break; \
+            }
+            TENSORPLAY_FORALL_SCALAR_TYPES(TP_CLR_SCALAR)
+#define TP_CLR_COMPLEX_SCALAR(ctype, name_) \
+            case DType::name_: { \
+                const ctype value = *reinterpret_cast<const ctype*>(src.data_ptr()); \
+                result = complex_truth_cpu(value); \
+                break; \
+            }
+            TENSORPLAY_FORALL_COMPLEX_TYPES(TP_CLR_COMPLEX_SCALAR)
+#undef TP_CLR_COMPLEX_SCALAR
+            default: break;
+        }
+        Tensor out_scalar = Tensor::zeros({}, DType::Bool, self.device());
+        out_scalar.fill_(Scalar(result));
+        return out_scalar;
+    }
+    std::vector<bool> mask(static_cast<size_t>(nd), false);
+    for (int64_t d : dims_in) {
+        int64_t norm = d < 0 ? d + nd : d;
+        if (norm < 0 || norm >= nd) {
+            TP_THROW(IndexError, "Dimension out of range (expected to be in range of [", -nd, ", ", nd - 1, "], but got ", d, ")");
+        }
+        if (!mask[static_cast<size_t>(norm)]) {
+            mask[static_cast<size_t>(norm)] = true;
+            dims.push_back(norm);
+        }
+    }
+    if (dims.empty()) {
+        for (int64_t i = 0; i < nd; ++i) mask[static_cast<size_t>(i)] = true;
+    }
+    const auto shape = static_cast<std::vector<int64_t>>(self.shape());
+    std::vector<int64_t> out_shape;
+    out_shape.reserve(static_cast<size_t>(nd));
+    for (int64_t i = 0; i < nd; ++i) {
+        if (mask[static_cast<size_t>(i)]) {
+            if (keepdim) out_shape.push_back(1);
+        } else {
+            out_shape.push_back(shape[static_cast<size_t>(i)]);
+        }
+    }
+    out = want_all ? Tensor::ones(out_shape, DType::Bool, self.device())
+                   : Tensor::zeros(out_shape, DType::Bool, self.device());
+    if (self.numel() == 0) return out;
+    Tensor src = self.contiguous();
+    std::vector<int64_t> out_strides(static_cast<size_t>(nd), 0);
+    {
+        int64_t stride = 1;
+        for (int64_t i = nd - 1; i >= 0; --i) {
+            if (!mask[static_cast<size_t>(i)]) {
+                out_strides[static_cast<size_t>(i)] = stride;
+                stride *= shape[static_cast<size_t>(i)];
+            }
+        }
+    }
+    bool* out_ptr = out.data_ptr<bool>();
+    std::vector<int64_t> coords(static_cast<size_t>(nd), 0);
+    auto run_for_type = [&](auto* data) {
+        using ctype = std::remove_pointer_t<decltype(data)>;
+        for (int64_t idx = 0; idx < src.numel(); ++idx) {
+            bool truth;
+            if constexpr (is_complex_type_v<ctype>) {
+                truth = complex_truth_cpu(data[idx]);
+            } else {
+                truth = static_cast<bool>(data[idx]);
+            }
+            if (want_all ? !truth : truth) {
+                int64_t off = 0;
+                for (int64_t i = 0; i < nd; ++i)
+                    off += coords[static_cast<size_t>(i)] * out_strides[static_cast<size_t>(i)];
+                out_ptr[off] = truth;
+                if (want_all) {
+                    // Count whether any output remains true is unnecessary for
+                    // correctness; the early exit only helps dense reductions.
+                }
+            }
+            for (int64_t i = nd - 1; i >= 0; --i) {
+                if (++coords[static_cast<size_t>(i)] < shape[static_cast<size_t>(i)]) break;
+                coords[static_cast<size_t>(i)] = 0;
+            }
+        }
+    };
+    switch (src.dtype()) {
+#define TP_CLR_CASE(ctype, name_) \
+        case DType::name_: { \
+            const ctype* data = reinterpret_cast<const ctype*>(src.data_ptr()); \
+            run_for_type(data); \
+            break; \
+        }
+        TENSORPLAY_FORALL_SCALAR_TYPES(TP_CLR_CASE)
+        TENSORPLAY_FORALL_COMPLEX_TYPES(TP_CLR_CASE)
+        default: TP_THROW(NotImplementedError, want_all ? "all not implemented for this dtype"
+                                                        : "any not implemented for this dtype");
+    }
+#undef TP_CLR_CASE
+#undef TP_CLR_SCALAR
+    return out;
+}
+
+}  // namespace
+
 Tensor all_kernel(const Tensor& self) {
+    if (isComplexType(self.dtype())) return complex_logic_reduce(self, {}, false, true);
     return all_stub(DeviceType::CPU, self);
 }
 
 Tensor all_dim_kernel(const Tensor& self, const std::vector<int64_t>& dims, bool keepdim) {
+    if (isComplexType(self.dtype())) return complex_logic_reduce(self, dims, keepdim, true);
     return all_dim_stub(DeviceType::CPU, self, std::move(dims), keepdim);
 }
 
@@ -203,10 +333,12 @@ Tensor all_dim_int_kernel(const Tensor& self, int64_t dim, bool keepdim) {
 }
 
 Tensor any_kernel(const Tensor& self) {
+    if (isComplexType(self.dtype())) return complex_logic_reduce(self, {}, false, false);
     return any_stub(DeviceType::CPU, self);
 }
 
 Tensor any_dim_kernel(const Tensor& self, const std::vector<int64_t>& dims, bool keepdim) {
+    if (isComplexType(self.dtype())) return complex_logic_reduce(self, dims, keepdim, false);
     return any_dim_stub(DeviceType::CPU, self, std::move(dims), keepdim);
 }
 
