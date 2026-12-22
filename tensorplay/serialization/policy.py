@@ -194,6 +194,7 @@ _DEFAULT_SAFE_GLOBAL_NAMES = {
     "numpy.dtype",
     "numpy.core.multiarray._reconstruct",
     "numpy._core.multiarray._reconstruct",
+    "tensorplay.ao.quantization.quantized_weight._rebuild_quantized_weight",
 }
 
 

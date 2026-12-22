@@ -268,10 +268,13 @@ class IntxWeightOnlyConfig:
     Attributes:
         bits: number of bits per weight element, in ``[1, 8]``.
         groupsize: number of input columns sharing one scale/zero.
+        tensor_subclass: keep ``nn.Linear`` in place and store the weight as a
+            composable :class:`IntxTensor` parameter.
     """
 
     bits: int = 2
     groupsize: int = 128
+    tensor_subclass: bool = False
 
     def __post_init__(self):
         if not (1 <= self.bits <= 8):
@@ -287,6 +290,13 @@ intx_weight_only = IntxWeightOnlyConfig
 @register_quantize_module_handler(IntxWeightOnlyConfig)
 def _intx_weight_only_transform(module, config):
     """Replace an ``nn.Linear`` module with a packed n-bit weight-only linear."""
+    if getattr(config, "tensor_subclass", False):
+        from tensorplay.ao.quantization.quantized_weight import IntxTensor
+
+        module.weight = IntxTensor.from_float(
+            module.weight.detach(), config.bits, config.groupsize
+        )
+        return module
     cache = getattr(module, "_intx_cache_unpacked", False)
     return WeightOnlyIntxLinear.from_float(
         module, config.bits, config.groupsize, cache_unpacked=cache

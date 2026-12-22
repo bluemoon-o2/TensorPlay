@@ -2939,8 +2939,35 @@ def ir_node_to_tensor(x, replace_symbols_with_hints: bool = False):
     device = x.get_device()
     size = convert_shape_to_symint(size)
     stride = convert_shape_to_symint(stride)
+    quantized_storage = {}
+    for quantized_name, storage_name in (
+        ("qint8", "int8"),
+        ("quint8", "uint8"),
+        ("qint32", "int32"),
+        ("quint4x2", "uint8"),
+        ("quint2x4", "uint8"),
+    ):
+        quantized_dtype = getattr(tp, quantized_name, None)
+        storage_dtype = getattr(tp, storage_name, None)
+        if quantized_dtype is not None and storage_dtype is not None:
+            quantized_storage[quantized_dtype] = storage_dtype
     with V.graph.sizevars.shape_env.suppress_guards():
-        result = tp.empty_strided(size=size, stride=stride, dtype=dtype, device=device).zero_()
+        if dtype in quantized_storage:
+            base = tp.empty_strided(
+                size=size,
+                stride=stride,
+                dtype=quantized_storage[dtype],
+                device=device,
+            ).zero_()
+            make_quantized = getattr(
+                getattr(tp, "_C", None), "_make_per_tensor_quantized_tensor", None
+            )
+            if callable(make_quantized):
+                result = make_quantized(base, 1.0, 0)
+            else:
+                result = base
+        else:
+            result = tp.empty_strided(size=size, stride=stride, dtype=dtype, device=device).zero_()
     # A node that carries oneDNN layout metadata describes a tensor the
     # engine manages; the measurement tensor has to be tagged the same way
     # so a kernel called on it sees the layout it will run with.  The metadata

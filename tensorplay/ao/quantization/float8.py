@@ -63,9 +63,12 @@ class Float8WeightOnlyInferenceConfig:
 
     Attributes:
         dtype: FP8 format used for the stored weight.
+        tensor_subclass: keep ``nn.Linear`` in place and store the weight as a
+            composable :class:`Float8Tensor` parameter.
     """
 
     dtype: str = "float8_e4m3fn"
+    tensor_subclass: bool = False
 
 
 @dataclass
@@ -89,9 +92,13 @@ class Float8DynamicActivationFloat8WeightInferenceConfig:
 
     Attributes:
         dtype: FP8 format used for both activations and the stored weight.
+        tensor_subclass: keep ``nn.Linear`` in place and store the weight as a
+            composable :class:`Float8Tensor` parameter with dynamic activation
+            quantization.
     """
 
     dtype: str = "float8_e4m3fn"
+    tensor_subclass: bool = False
 
 
 # Backwards-compatible aliases matching the workflow config names.
@@ -295,6 +302,13 @@ class Float8WeightOnlyInferenceLinear(nn.Module):
 @register_quantize_module_handler(Float8WeightOnlyInferenceConfig)
 def _float8_weight_only_inference_transform(module, config):
     """Replace matching ``nn.Linear`` modules with FP8 weight-only inference."""
+    if getattr(config, "tensor_subclass", False):
+        from tensorplay.ao.quantization.quantized_weight import Float8Tensor
+
+        module.weight = Float8Tensor.from_float(
+            module.weight.detach(), dtype=config.dtype, dynamic_activation=False
+        )
+        return module
     return Float8WeightOnlyInferenceLinear.from_float(module, config.dtype)
 
 
@@ -358,5 +372,12 @@ class Float8DynamicActivationInferenceLinear(nn.Module):
 @register_quantize_module_handler(Float8DynamicActivationFloat8WeightInferenceConfig)
 def _float8_dynamic_inference_transform(module, config):
     """Replace matching ``nn.Linear`` modules with FP8 dynamic inference."""
+    if getattr(config, "tensor_subclass", False):
+        from tensorplay.ao.quantization.quantized_weight import Float8Tensor
+
+        module.weight = Float8Tensor.from_float(
+            module.weight.detach(), dtype=config.dtype, dynamic_activation=True
+        )
+        return module
     return Float8DynamicActivationInferenceLinear.from_float(module, config.dtype)
 

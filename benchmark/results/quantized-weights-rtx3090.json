@@ -1,0 +1,568 @@
+{
+  "device": "NVIDIA GeForce RTX 3090",
+  "capability": [
+    8,
+    6
+  ],
+  "reference_version": "2.13.0+cu130",
+  "tensorplay_version": "1.4.0a0+git1e34ffd",
+  "quant_library_version": "0.18.0",
+  "seed": 2026,
+  "single_layer": {
+    "shape": [
+      4096,
+      4096
+    ],
+    "dtype": "bfloat16",
+    "group_size": 128,
+    "unsupported": {
+      "torchao_fp8_dynamic": "AssertionError: Float8 dynamic activation quantization is only supported on CUDA>=8.9 and MI300+",
+      "torchao_int4": "ImportError: Requires mslk >= 1.0.0"
+    },
+    "results": {
+      "m1": {
+        "tokens": 1,
+        "cases": {
+          "tp_dense": {
+            "family": "tensorplay",
+            "latency_ms": 0.05119999870657921,
+            "payload_bytes": 33554432,
+            "compression_ratio": 1.0,
+            "max_abs": 0.01533651351928711,
+            "mean_abs": 0.0014581125806216733,
+            "relative_l2": 0.0016806176691966238,
+            "finite": true
+          },
+          "torch_dense": {
+            "family": "reference",
+            "latency_ms": 0.04915200173854828,
+            "payload_bytes": 33554432,
+            "compression_ratio": 1.0,
+            "max_abs": 0.01533651351928711,
+            "mean_abs": 0.0014581086661564768,
+            "relative_l2": 0.0016806149024169478,
+            "finite": true
+          },
+          "tp_int4": {
+            "family": "tensorplay",
+            "latency_ms": 0.02768000029027462,
+            "payload_bytes": 8912896,
+            "compression_ratio": 3.764705882352941,
+            "max_abs": 0.5960309505462646,
+            "mean_abs": 0.10591146504793869,
+            "relative_l2": 0.1030558352492458,
+            "finite": true
+          },
+          "tp_int8": {
+            "family": "tensorplay",
+            "latency_ms": 0.046911999583244324,
+            "payload_bytes": 16785408,
+            "compression_ratio": 1.9990239141044412,
+            "max_abs": 0.04904794692993164,
+            "mean_abs": 0.009262065191251168,
+            "relative_l2": 0.009011748802346353,
+            "finite": true
+          },
+          "tp_int8_dynamic": {
+            "family": "tensorplay",
+            "latency_ms": 0.4761599898338318,
+            "payload_bytes": 16785408,
+            "compression_ratio": 1.9990239141044412,
+            "max_abs": 0.06251204013824463,
+            "mean_abs": 0.012840358424909937,
+            "relative_l2": 0.012491453742375013,
+            "finite": true
+          },
+          "tp_fp8": {
+            "family": "tensorplay",
+            "latency_ms": 0.3164159953594208,
+            "payload_bytes": 16785408,
+            "compression_ratio": 1.9990239141044412,
+            "max_abs": 0.11637324094772339,
+            "mean_abs": 0.027508184951329895,
+            "relative_l2": 0.02652447034393945,
+            "finite": true
+          },
+          "tp_fp8_dynamic": {
+            "family": "tensorplay",
+            "latency_ms": 2.137887954711914,
+            "payload_bytes": 16785408,
+            "compression_ratio": 1.9990239141044412,
+            "max_abs": 0.20224106311798096,
+            "mean_abs": 0.03863206097321381,
+            "relative_l2": 0.03717244759134645,
+            "finite": true
+          },
+          "torchao_int8": {
+            "family": "reference_quant_library",
+            "latency_ms": 0.15769599378108978,
+            "payload_bytes": 16797696,
+            "compression_ratio": 1.9975615703486955,
+            "max_abs": 0.047461748123168945,
+            "mean_abs": 0.009393170855219068,
+            "relative_l2": 0.009087320134463733,
+            "finite": true
+          },
+          "torchao_int8_dynamic": {
+            "family": "reference_quant_library",
+            "latency_ms": 0.7884799838066101,
+            "payload_bytes": 16797696,
+            "compression_ratio": 1.9975615703486955,
+            "max_abs": 0.05875980854034424,
+            "mean_abs": 0.012846481496126216,
+            "relative_l2": 0.0124150980277771,
+            "finite": true
+          },
+          "torchao_fp8": {
+            "family": "reference_quant_library",
+            "latency_ms": 0.4689919948577881,
+            "payload_bytes": 16793600,
+            "compression_ratio": 1.9980487804878049,
+            "max_abs": 0.11877822875976562,
+            "mean_abs": 0.027690217059898714,
+            "relative_l2": 0.02668236770328122,
+            "finite": true
+          }
+        }
+      },
+      "m8": {
+        "tokens": 8,
+        "cases": {
+          "tp_dense": {
+            "family": "tensorplay",
+            "latency_ms": 0.05119999870657921,
+            "payload_bytes": 33554432,
+            "compression_ratio": 1.0,
+            "max_abs": 0.01485443115234375,
+            "mean_abs": 0.0014319631115995435,
+            "relative_l2": 0.001661663038111263,
+            "finite": true
+          },
+          "torch_dense": {
+            "family": "reference",
+            "latency_ms": 0.05119999870657921,
+            "payload_bytes": 33554432,
+            "compression_ratio": 1.0,
+            "max_abs": 0.01485443115234375,
+            "mean_abs": 0.0014319631115995435,
+            "relative_l2": 0.001661663038111263,
+            "finite": true
+          },
+          "tp_int4": {
+            "family": "tensorplay",
+            "latency_ms": 0.03686400130391121,
+            "payload_bytes": 8912896,
+            "compression_ratio": 3.764705882352941,
+            "max_abs": 0.5543249845504761,
+            "mean_abs": 0.10774659876756232,
+            "relative_l2": 0.10546032385364318,
+            "finite": true
+          },
+          "tp_int8": {
+            "family": "tensorplay",
+            "latency_ms": 0.19763199985027313,
+            "payload_bytes": 16785408,
+            "compression_ratio": 1.9990239141044412,
+            "max_abs": 0.05855703353881836,
+            "mean_abs": 0.009186714964698695,
+            "relative_l2": 0.00906044160932548,
+            "finite": true
+          },
+          "tp_int8_dynamic": {
+            "family": "tensorplay",
+            "latency_ms": 0.4792320132255554,
+            "payload_bytes": 16785408,
+            "compression_ratio": 1.9990239141044412,
+            "max_abs": 0.07104015350341797,
+            "mean_abs": 0.012941955318865439,
+            "relative_l2": 0.012745367890188847,
+            "finite": true
+          },
+          "tp_fp8": {
+            "family": "tensorplay",
+            "latency_ms": 0.317440003156662,
+            "payload_bytes": 16785408,
+            "compression_ratio": 1.9990239141044412,
+            "max_abs": 0.15060192346572876,
+            "mean_abs": 0.02698236917808572,
+            "relative_l2": 0.026454870036005097,
+            "finite": true
+          },
+          "tp_fp8_dynamic": {
+            "family": "tensorplay",
+            "latency_ms": 2.1872639656066895,
+            "payload_bytes": 16785408,
+            "compression_ratio": 1.9990239141044412,
+            "max_abs": 0.18884265422821045,
+            "mean_abs": 0.038073624144317364,
+            "relative_l2": 0.03734935686978603,
+            "finite": true
+          },
+          "torchao_int8": {
+            "family": "reference_quant_library",
+            "latency_ms": 0.1534080058336258,
+            "payload_bytes": 16797696,
+            "compression_ratio": 1.9975615703486955,
+            "max_abs": 0.05609053373336792,
+            "mean_abs": 0.009208324499013543,
+            "relative_l2": 0.009084481624959602,
+            "finite": true
+          },
+          "torchao_int8_dynamic": {
+            "family": "reference_quant_library",
+            "latency_ms": 1.0813440084457397,
+            "payload_bytes": 16797696,
+            "compression_ratio": 1.9975615703486955,
+            "max_abs": 0.0693509578704834,
+            "mean_abs": 0.012764579708345991,
+            "relative_l2": 0.012586132668236424,
+            "finite": true
+          },
+          "torchao_fp8": {
+            "family": "reference_quant_library",
+            "latency_ms": 0.4647360146045685,
+            "payload_bytes": 16793600,
+            "compression_ratio": 1.9980487804878049,
+            "max_abs": 0.15060192346572876,
+            "mean_abs": 0.026876064702946678,
+            "relative_l2": 0.02635925562319943,
+            "finite": true
+          }
+        }
+      },
+      "m64": {
+        "tokens": 64,
+        "cases": {
+          "tp_dense": {
+            "family": "tensorplay",
+            "latency_ms": 0.0551999993622303,
+            "payload_bytes": 33554432,
+            "compression_ratio": 1.0,
+            "max_abs": 0.021912097930908203,
+            "mean_abs": 0.0018300612801951388,
+            "relative_l2": 0.002034702223598823,
+            "finite": true
+          },
+          "torch_dense": {
+            "family": "reference",
+            "latency_ms": 0.053247999399900436,
+            "payload_bytes": 33554432,
+            "compression_ratio": 1.0,
+            "max_abs": 0.015583992004394531,
+            "mean_abs": 0.0014323993303477778,
+            "relative_l2": 0.0016527621978067214,
+            "finite": true
+          },
+          "tp_int4": {
+            "family": "tensorplay",
+            "latency_ms": 0.131071999669075,
+            "payload_bytes": 8912896,
+            "compression_ratio": 3.764705882352941,
+            "max_abs": 0.6152882874011993,
+            "mean_abs": 0.10762869737909142,
+            "relative_l2": 0.10551898912010246,
+            "finite": true
+          },
+          "tp_int8": {
+            "family": "tensorplay",
+            "latency_ms": 0.17919999361038208,
+            "payload_bytes": 16785408,
+            "compression_ratio": 1.9990239141044412,
+            "max_abs": 0.057969093322753906,
+            "mean_abs": 0.009451956616551627,
+            "relative_l2": 0.009305148518605455,
+            "finite": true
+          },
+          "tp_int8_dynamic": {
+            "family": "tensorplay",
+            "latency_ms": 0.06451199948787689,
+            "payload_bytes": 16785408,
+            "compression_ratio": 1.9990239141044412,
+            "max_abs": 0.08046996593475342,
+            "mean_abs": 0.012748231200255589,
+            "relative_l2": 0.012506457897593502,
+            "finite": true
+          },
+          "tp_fp8": {
+            "family": "tensorplay",
+            "latency_ms": 0.31536000967025757,
+            "payload_bytes": 16785408,
+            "compression_ratio": 1.9990239141044412,
+            "max_abs": 0.15531492233276367,
+            "mean_abs": 0.02722972714563099,
+            "relative_l2": 0.026691278982205704,
+            "finite": true
+          },
+          "tp_fp8_dynamic": {
+            "family": "tensorplay",
+            "latency_ms": 2.164736032485962,
+            "payload_bytes": 16785408,
+            "compression_ratio": 1.9990239141044412,
+            "max_abs": 0.2132868766784668,
+            "mean_abs": 0.03818523159451814,
+            "relative_l2": 0.03740825098045051,
+            "finite": true
+          },
+          "torchao_int8": {
+            "family": "reference_quant_library",
+            "latency_ms": 0.15967999398708344,
+            "payload_bytes": 16797696,
+            "compression_ratio": 1.9975615703486955,
+            "max_abs": 0.06505346298217773,
+            "mean_abs": 0.009341765279593517,
+            "relative_l2": 0.009193961626383456,
+            "finite": true
+          },
+          "torchao_int8_dynamic": {
+            "family": "reference_quant_library",
+            "latency_ms": 0.9379839897155762,
+            "payload_bytes": 16797696,
+            "compression_ratio": 1.9975615703486955,
+            "max_abs": 0.07811951637268066,
+            "mean_abs": 0.012665452278618261,
+            "relative_l2": 0.012415559795541849,
+            "finite": true
+          },
+          "torchao_fp8": {
+            "family": "reference_quant_library",
+            "latency_ms": 0.4750399887561798,
+            "payload_bytes": 16793600,
+            "compression_ratio": 1.9980487804878049,
+            "max_abs": 0.15531492233276367,
+            "mean_abs": 0.027184084481952198,
+            "relative_l2": 0.02663456068837751,
+            "finite": true
+          }
+        }
+      },
+      "m512": {
+        "tokens": 512,
+        "cases": {
+          "tp_dense": {
+            "family": "tensorplay",
+            "latency_ms": 0.24985599517822266,
+            "payload_bytes": 33554432,
+            "compression_ratio": 1.0,
+            "max_abs": 0.06239891052246094,
+            "mean_abs": 0.003092221783668636,
+            "relative_l2": 0.0034325919309867517,
+            "finite": true
+          },
+          "torch_dense": {
+            "family": "reference",
+            "latency_ms": 0.28467199206352234,
+            "payload_bytes": 33554432,
+            "compression_ratio": 1.0,
+            "max_abs": 0.01563739776611328,
+            "mean_abs": 0.0014396432720806818,
+            "relative_l2": 0.001659579434788045,
+            "finite": true
+          },
+          "tp_int4": {
+            "family": "tensorplay",
+            "latency_ms": 0.4085119962692261,
+            "payload_bytes": 8912896,
+            "compression_ratio": 3.764705882352941,
+            "max_abs": 0.7092846632003784,
+            "mean_abs": 0.1076907241320797,
+            "relative_l2": 0.10556200438205607,
+            "finite": true
+          },
+          "tp_int8": {
+            "family": "tensorplay",
+            "latency_ms": 0.41068801283836365,
+            "payload_bytes": 16785408,
+            "compression_ratio": 1.9990239141044412,
+            "max_abs": 0.06498217582702637,
+            "mean_abs": 0.009393106435721998,
+            "relative_l2": 0.009243716613912998,
+            "finite": true
+          },
+          "tp_int8_dynamic": {
+            "family": "tensorplay",
+            "latency_ms": 0.17817600071430206,
+            "payload_bytes": 16785408,
+            "compression_ratio": 1.9990239141044412,
+            "max_abs": 0.08635330200195312,
+            "mean_abs": 0.01276687978607094,
+            "relative_l2": 0.012532637176504633,
+            "finite": true
+          },
+          "tp_fp8": {
+            "family": "tensorplay",
+            "latency_ms": 0.5539839863777161,
+            "payload_bytes": 16785408,
+            "compression_ratio": 1.9990239141044412,
+            "max_abs": 0.17044544219970703,
+            "mean_abs": 0.027228907695321825,
+            "relative_l2": 0.026683607627071105,
+            "finite": true
+          },
+          "tp_fp8_dynamic": {
+            "family": "tensorplay",
+            "latency_ms": 3.032991886138916,
+            "payload_bytes": 16785408,
+            "compression_ratio": 1.9990239141044412,
+            "max_abs": 0.23612701892852783,
+            "mean_abs": 0.03826036733985139,
+            "relative_l2": 0.03751004724626381,
+            "finite": true
+          },
+          "torchao_int8": {
+            "family": "reference_quant_library",
+            "latency_ms": 0.39926400780677795,
+            "payload_bytes": 16797696,
+            "compression_ratio": 1.9975615703486955,
+            "max_abs": 0.0644984245300293,
+            "mean_abs": 0.009273003171312633,
+            "relative_l2": 0.009128326478201061,
+            "finite": true
+          },
+          "torchao_int8_dynamic": {
+            "family": "reference_quant_library",
+            "latency_ms": 1.4796799421310425,
+            "payload_bytes": 16797696,
+            "compression_ratio": 1.9975615703486955,
+            "max_abs": 0.08693695068359375,
+            "mean_abs": 0.012676292993859528,
+            "relative_l2": 0.012442362834272558,
+            "finite": true
+          },
+          "torchao_fp8": {
+            "family": "reference_quant_library",
+            "latency_ms": 0.707584023475647,
+            "payload_bytes": 16793600,
+            "compression_ratio": 1.9980487804878049,
+            "max_abs": 0.17182880640029907,
+            "mean_abs": 0.02716736386131946,
+            "relative_l2": 0.026625229516464254,
+            "finite": true
+          }
+        }
+      }
+    }
+  },
+  "vision": {
+    "model": "vit_b_32",
+    "dtype": "float16",
+    "batch": 4,
+    "linear_count": 37,
+    "unsupported": {
+      "torchao_fp8_dynamic": "AssertionError: Float8 dynamic activation quantization is only supported on CUDA>=8.9 and MI300+",
+      "torchao_int4": "ImportError: Requires mslk >= 1.0.0"
+    },
+    "cases": {
+      "torch_dense": {
+        "family": "reference",
+        "latency_ms": 1.670143961906433,
+        "payload_bytes": 176448464,
+        "compression_ratio": 1.0,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "relative_l2": 0.0,
+        "top1_agreement": 1.0,
+        "finite": true
+      },
+      "tp_dense": {
+        "family": "tensorplay",
+        "latency_ms": 1.8659520149230957,
+        "payload_bytes": 176448464,
+        "compression_ratio": 1.0,
+        "max_abs": 0.00341796875,
+        "mean_abs": 0.0006782494932413101,
+        "relative_l2": 0.001571959277459336,
+        "top1_agreement": 1.0,
+        "finite": true
+      },
+      "tp_int4": {
+        "family": "tensorplay",
+        "latency_ms": 2.5876479148864746,
+        "payload_bytes": 81762896,
+        "compression_ratio": 2.158050566114977,
+        "max_abs": 0.5028076171875,
+        "mean_abs": 0.09647044743597508,
+        "relative_l2": 0.21978453496026004,
+        "top1_agreement": 0.75,
+        "finite": true
+      },
+      "tp_int8": {
+        "family": "tensorplay",
+        "latency_ms": 2.885632038116455,
+        "payload_bytes": 112092064,
+        "compression_ratio": 1.5741387722149536,
+        "max_abs": 0.03466796875,
+        "mean_abs": 0.007464313849806786,
+        "relative_l2": 0.016838276235851393,
+        "top1_agreement": 1.0,
+        "finite": true
+      },
+      "tp_int8_dynamic": {
+        "family": "tensorplay",
+        "latency_ms": 3.0606400966644287,
+        "payload_bytes": 112092064,
+        "compression_ratio": 1.5741387722149536,
+        "max_abs": 0.06591796875,
+        "mean_abs": 0.01509913693368435,
+        "relative_l2": 0.03439057832041803,
+        "top1_agreement": 1.0,
+        "finite": true
+      },
+      "tp_fp8": {
+        "family": "tensorplay",
+        "latency_ms": 3.088128089904785,
+        "payload_bytes": 112092064,
+        "compression_ratio": 1.5741387722149536,
+        "max_abs": 0.18729400634765625,
+        "mean_abs": 0.034839687213301655,
+        "relative_l2": 0.07896633727416483,
+        "top1_agreement": 0.75,
+        "finite": true
+      },
+      "tp_fp8_dynamic": {
+        "family": "tensorplay",
+        "latency_ms": 33.407039642333984,
+        "payload_bytes": 112092064,
+        "compression_ratio": 1.5741387722149536,
+        "max_abs": 0.236328125,
+        "mean_abs": 0.047479759231209756,
+        "relative_l2": 0.10821212164128019,
+        "top1_agreement": 1.0,
+        "finite": true
+      },
+      "torchao_int8": {
+        "family": "reference_quant_library",
+        "latency_ms": 2.986975908279419,
+        "payload_bytes": 119292760,
+        "compression_ratio": 1.479121314654804,
+        "max_abs": 0.029541015625,
+        "mean_abs": 0.005607812538743019,
+        "relative_l2": 0.012828278639563574,
+        "top1_agreement": 0.75,
+        "finite": true
+      },
+      "torchao_int8_dynamic": {
+        "family": "reference_quant_library",
+        "latency_ms": 22.819839477539062,
+        "payload_bytes": 119292760,
+        "compression_ratio": 1.479121314654804,
+        "max_abs": 0.0654296875,
+        "mean_abs": 0.013793188348412514,
+        "relative_l2": 0.031301763855612855,
+        "top1_agreement": 0.75,
+        "finite": true
+      },
+      "torchao_fp8": {
+        "family": "reference_quant_library",
+        "latency_ms": 3.6116480827331543,
+        "payload_bytes": 119245680,
+        "compression_ratio": 1.4797052941456663,
+        "max_abs": 0.1544952392578125,
+        "mean_abs": 0.03207628308236599,
+        "relative_l2": 0.07252030080881612,
+        "top1_agreement": 0.75,
+        "finite": true
+      }
+    }
+  },
+  "elapsed_seconds": 4.235280752182007
+}

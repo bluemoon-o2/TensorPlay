@@ -200,7 +200,13 @@ class BinaryWeightOnlyQuantizedTrainingLinear(nn.Linear):
 
 @dataclass
 class BinaryWeightOnlyConfig:
-    """Configuration for 1-bit weight-only quantization."""
+    """Configuration for 1-bit weight-only quantization.
+
+    Set ``tensor_subclass=True`` to keep ``nn.Linear`` in place and store the
+    weight as a composable :class:`BinaryTensor` parameter.
+    """
+
+    tensor_subclass: bool = False
 
 
 @dataclass
@@ -215,6 +221,11 @@ binary_weight_only = BinaryWeightOnlyConfig
 @register_quantize_module_handler(BinaryWeightOnlyConfig)
 def _binary_weight_only_transform(module, config):
     """Replace an ``nn.Linear`` module with a packed 1-bit weight-only linear."""
+    if getattr(config, "tensor_subclass", False):
+        from tensorplay.ao.quantization.quantized_weight import BinaryTensor
+
+        module.weight = BinaryTensor.from_float(module.weight.detach())
+        return module
     cache = getattr(module, "_binary_cache_unpacked", False)
     return WeightOnlyBinaryLinear.from_float(module, cache_unpacked=cache)
 

@@ -516,3 +516,30 @@ from .benchmark import (
     model_size_bytes as model_size_bytes,
     quantize_input_for_model as quantize_input_for_model,
 )
+
+from .quantized_weight import (
+    BinaryTensor as BinaryTensor,
+    Float8Tensor as Float8Tensor,
+    Int2Tensor as Int2Tensor,
+    Int4Tensor as Int4Tensor,
+    Int8DynamicActivationInt8WeightConfig as Int8DynamicActivationInt8WeightConfig,
+    Int8Tensor as Int8Tensor,
+    Int8WeightOnlyConfig as Int8WeightOnlyConfig,
+    IntxTensor as IntxTensor,
+    QuantizedWeightTensor as QuantizedWeightTensor,
+    int8_dynamic_activation_int8_weight as int8_dynamic_activation_int8_weight,
+    int8_weight_only as int8_weight_only,
+)
+__all__ += [
+    "QuantizedWeightTensor",
+    "Int4Tensor",
+    "Int8Tensor",
+    "Int2Tensor",
+    "BinaryTensor",
+    "IntxTensor",
+    "Float8Tensor",
+    "Int8WeightOnlyConfig",
+    "Int8DynamicActivationInt8WeightConfig",
+    "int8_weight_only",
+    "int8_dynamic_activation_int8_weight",
+]

@@ -9532,6 +9532,18 @@ def to_dtype_bitcast(x: Any, dtype: Any, *, copy: bool = False) -> Any:
             # A truth value is stored as the smallest whole number, so its
             # width is that one's rather than one bit.
             return 8
+        elif dt in (
+            getattr(tp, "qint8", None),
+            getattr(tp, "quint8", None),
+        ):
+            return 8
+        elif dt == getattr(tp, "qint32", None):
+            return 32
+        elif dt in (
+            getattr(tp, "quint4x2", None),
+            getattr(tp, "quint2x4", None),
+        ):
+            return 8
         else:
             return tp.iinfo(dt).bits
 

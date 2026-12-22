@@ -267,9 +267,12 @@ class Int2WeightOnlyConfig:
 
     Attributes:
         groupsize: number of input columns sharing one scale/zero.
+        tensor_subclass: keep ``nn.Linear`` in place and store the weight as a
+            composable :class:`Int2Tensor` parameter.
     """
 
     groupsize: int = 128
+    tensor_subclass: bool = False
 
 
 @dataclass
@@ -290,6 +293,13 @@ int2_weight_only = Int2WeightOnlyConfig
 @register_quantize_module_handler(Int2WeightOnlyConfig)
 def _int2_weight_only_transform(module, config):
     """Replace an ``nn.Linear`` module with a packed INT2 weight-only linear."""
+    if getattr(config, "tensor_subclass", False):
+        from tensorplay.ao.quantization.quantized_weight import Int2Tensor
+
+        module.weight = Int2Tensor.from_float(
+            module.weight.detach(), config.groupsize
+        )
+        return module
     cache = getattr(module, "_int2_cache_unpacked", False)
     return WeightOnlyInt2Linear.from_float(
         module, config.groupsize, cache_unpacked=cache

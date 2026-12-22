@@ -393,6 +393,9 @@ def _make_global_resolver():
         if module == 'tensorplay.serialization.quantized' and name == 'rebuild_quantized_tensor':
             from .quantized import rebuild_quantized_tensor
             return rebuild_quantized_tensor
+        if module == 'tensorplay.ao.quantization.quantized_weight' and name == '_rebuild_quantized_weight':
+            from tensorplay.ao.quantization.quantized_weight import _rebuild_quantized_weight
+            return _rebuild_quantized_weight
         if module == __name__ and name == "_StorageType":
             return _StorageType
         if module == "torch":
@@ -1519,6 +1522,8 @@ def _make_inspect_resolver(rebuild_stub):
     def resolve(module: str, name: str):
         if module == 'tensorplay.serialization.quantized' and name == 'rebuild_quantized_tensor':
             return lambda codes, params: {'quantized_codes': codes, 'grid': params}
+        if module == 'tensorplay.ao.quantization.quantized_weight' and name == '_rebuild_quantized_weight':
+            return lambda format_name, *args, **kwargs: {'quantized_weight_format': format_name}
         if module == 'torch' and name in ('per_tensor_affine', 'per_channel_affine', 'per_channel_affine_float_qparams'):
             return name
         if module == "torch" and name.endswith("Storage"):

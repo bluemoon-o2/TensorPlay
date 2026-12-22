@@ -309,20 +309,27 @@ class FSDPParamGroup:
             results: list[AllGatherResult] = []
             for param in self.params:
                 inputs = param.all_gather_inputs
-                if len(inputs) != 1:
-                    raise ValueError("one parameter needs one all-gather input")
-                value = inputs[0]
+                if not inputs:
+                    raise ValueError("one parameter needs at least one all-gather input")
                 param.init_all_gather_outputs(
-                    [int(value.numel())], [value.dtype], 1, self.device
+                    [int(value.numel()) for value in inputs],
+                    [value.dtype for value in inputs],
+                    1,
+                    self.device,
                 )
                 param.alloc_all_gather_outputs()
-                output = param.all_gather_outputs[0]
-                # The all-gather output tensor is recycled across unshard
-                # cycles while autograd may still hold the unsharded view that
-                # aliases it, so the re-population must not advance the
-                # version counter saved-tensor checks compare against.
-                with tp.autograd._unsafe_preserve_version_counter(output):
-                    output.copy_(value)
+                for output, value in zip(param.all_gather_outputs, inputs):
+                    # The all-gather output tensors are recycled across
+                    # unshard cycles while autograd may still hold unsharded
+                    # views that alias them, so re-population must not advance
+                    # the version counter saved-tensor checks compare against.
+                    with tp.autograd._unsafe_preserve_version_counter(output):
+                        output.copy_(value)
+                output = (
+                    param.all_gather_outputs[0]
+                    if param.all_gather_outputs
+                    else inputs[0]
+                )
                 results.append(
                     AllGatherResult(output, _record_event(_current_stream(self.device)))
                 )
@@ -754,10 +761,12 @@ class FSDPParamGroup:
             param.to_sharded_post_forward()
             from tensorplay.nn.parameter import Parameter
 
-            local = Parameter(
-                param._sharded_local_tensor(),
-                requires_grad=param.param.requires_grad,
-            )
+            local = param._sharded_local_tensor()
+            if not isinstance(local, Parameter):
+                local = Parameter(
+                    local,
+                    requires_grad=param.param.requires_grad,
+                )
             param.bind_local_param(local)
             param._setattr_on_modules(local)
         self._is_unsharded = False

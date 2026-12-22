@@ -39,9 +39,13 @@ class Int4WeightOnlyConfig:
 
     Attributes:
         groupsize: number of input columns sharing one scale/zero.
+        tensor_subclass: keep ``nn.Linear`` in place and store the weight as a
+            composable :class:`Int4Tensor` parameter instead of swapping the
+            module for a packed buffer holder.
     """
 
     groupsize: int = 128
+    tensor_subclass: bool = False
 
 
 @dataclass
@@ -198,6 +202,13 @@ class Int4WeightOnlyQuantizedTrainingLinear(nn.Linear):
 @register_quantize_module_handler(Int4WeightOnlyConfig)
 def _int4_weight_only_transform(module, config):
     """Replace an ``nn.Linear`` module with a packed INT4 weight-only linear."""
+    if getattr(config, "tensor_subclass", False):
+        from tensorplay.ao.quantization.quantized_weight import Int4Tensor
+
+        module.weight = Int4Tensor.from_float(
+            module.weight.detach(), config.groupsize
+        )
+        return module
     return WeightOnlyInt4Linear.from_float(module, config.groupsize)
 
 

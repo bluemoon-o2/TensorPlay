@@ -276,6 +276,36 @@ class FSDPParam:
     def _make_sharded_storage(self, param_data: Any, mesh_info: DataParallelMeshInfo) -> Any:
         shard_dim = int(self._placement.dim) if isinstance(self._placement, Shard) else 0
         world_size, rank = self._shard_count_and_rank(mesh_info)
+        fsdp_shard = getattr(param_data, "fsdp_shard_param", None)
+        if (
+            shard_dim == 0
+            and callable(fsdp_shard)
+            and callable(getattr(param_data, "fsdp_pre_all_gather", None))
+            and callable(getattr(param_data, "fsdp_post_all_gather", None))
+        ):
+            local = fsdp_shard(shard_dim, rank, world_size)
+            if self.offload_to_cpu and getattr(local, "device", None) != "cpu":
+                sharding = getattr(local, "_fsdp_sharding", None)
+                local = local.cpu()
+                if sharding is not None:
+                    local._fsdp_sharding = dict(sharding)
+            if self.pin_memory and not getattr(local, "is_pinned", lambda: False)():
+                sharding = getattr(local, "_fsdp_sharding", None)
+                local = local.pin_memory()
+                if sharding is not None:
+                    local._fsdp_sharding = dict(sharding)
+            self.sharded_size = tuple(int(value) for value in local.shape)
+            self.contiguous_sharded_stride = self._contiguous_strides(self.sharded_size)
+            self.padded_sharded_param_size = self.sharded_size
+            self._sharded_param_data = None
+            self._wrapper_sharded_param = True
+            self._sharded_tensor = self.to_sharded_dtensor(local)
+            self.sharded_param = local
+            self._sharded_post_forward_tensor = None
+            self._sharded_post_forward_param_data = None
+            self._sharded_post_forward_param = None
+            self._setattr_on_modules(self.sharded_param)
+            return local
         if isinstance(self._placement, Shard) and shard_dim > 0:
             if int(param_data.shape[shard_dim]) % world_size:
                 raise NotImplementedError(
@@ -876,7 +906,12 @@ class FSDPParam:
                 self._contiguous_orig_stride,
                 storage_offset=0,
             )
-        unsharded_param = Parameter(tensor, requires_grad=self.param_requires_grad)
+        if isinstance(tensor, Parameter):
+            unsharded_param = tensor
+            if self.param_requires_grad:
+                unsharded_param.requires_grad_(True)
+        else:
+            unsharded_param = Parameter(tensor, requires_grad=self.param_requires_grad)
         self._unsharded_param = unsharded_param
         self._full_tensor = unsharded_param
         self._setattr_on_modules(unsharded_param)
@@ -977,6 +1012,21 @@ class FSDPParam:
     def _copy_unsharded_into_sharded_storage(self, param_data: Any) -> None:
         shard_dim = int(self._placement.dim) if isinstance(self._placement, Shard) else 0
         world_size, rank = self._shard_count_and_rank(self.mesh_info)
+        if getattr(self, "_wrapper_sharded_param", False):
+            local = self._sharded_local_tensor()
+            fsdp_update = getattr(local, "fsdp_update_shard", None)
+            if not callable(fsdp_update):
+                raise RuntimeError(
+                    "quantized wrapper parameter is missing fsdp_update_shard"
+                )
+            sharding = getattr(local, "_fsdp_sharding", None)
+            with tp.autograd._unsafe_preserve_version_counter(local):
+                fsdp_update(param_data.detach(), shard_dim, rank, world_size)
+            if sharding is not None:
+                local._fsdp_sharding = dict(sharding)
+            self.sharded_size = tuple(int(value) for value in local.shape)
+            self._sharded_tensor = self.to_sharded_dtensor(local)
+            return
         if not hasattr(self, "_sharded_param_data") or self._sharded_param_data is None:
             self._make_sharded_storage(param_data, self.mesh_info)
             return
@@ -1499,6 +1549,23 @@ class FSDPParam:
             self._full_tensor = new_param
             self._unsharded_param = new_param
             self._state = ShardedState.UNSHARDED
+            return
+        if getattr(self, "_wrapper_sharded_param", False):
+            local = new_param.to_local() if isinstance(new_param, DTensor) else new_param
+            if hasattr(local, "fsdp_shard_param") and not hasattr(
+                local, "_fsdp_sharding"
+            ):
+                shard_dim = int(self._placement.dim) if isinstance(self._placement, Shard) else 0
+                world_size, rank = self._shard_count_and_rank(self.mesh_info)
+                rebuilt = local.fsdp_shard_param(shard_dim, rank, world_size)
+                self.sharded_param.copy_(rebuilt)
+                sharding = getattr(self.sharded_param, "_fsdp_sharding", None)
+                if sharding is not None:
+                    self.sharded_param._fsdp_sharding = dict(sharding)
+            self.sharded_param = local
+            self.sharded_size = tuple(int(value) for value in local.shape)
+            self._sharded_tensor = self.to_sharded_dtensor(local)
+            self._setattr_on_modules(self.sharded_param)
             return
         local = new_param.to_local() if isinstance(new_param, DTensor) else new_param
         if getattr(local, "is_meta", False):

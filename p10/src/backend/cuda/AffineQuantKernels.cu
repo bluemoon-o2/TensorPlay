@@ -820,19 +820,20 @@ __global__ void quantize_affine_group_kernel(
     const int64_t* sizes, const int64_t* blocks, const int64_t* block_stride,
     const int64_t* size_stride, const float* scales, const float* zeros,
     int64_t quant_min, int64_t quant_max) {
-    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= numel) return;
-    const int64_t b =
-        cuda_block_of(i, dim, sizes, blocks, block_stride, size_stride);
-    const float inv = scales[b] == 0.f ? 1.f : 1.f / scales[b];
-    const double position = HasZero
-        ? nearbyint(input[i] * inv) + zeros[b]
-        : nearbyint(input[i] * inv);
-    const int64_t wide = position >= -0x1p63 && position < 0x1p63
-        ? static_cast<int64_t>(position)
-        : INT64_MIN;
-    output[i] = static_cast<Storage>(
-        min(quant_max, max(quant_min, wide)));
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t b =
+            cuda_block_of(i, dim, sizes, blocks, block_stride, size_stride);
+        const float inv = scales[b] == 0.f ? 1.f : 1.f / scales[b];
+        const double position = HasZero
+            ? nearbyint(input[i] * inv) + zeros[b]
+            : nearbyint(input[i] * inv);
+        const int64_t wide = position >= -0x1p63 && position < 0x1p63
+            ? static_cast<int64_t>(position)
+            : INT64_MIN;
+        output[i] = static_cast<Storage>(
+            min(quant_max, max(quant_min, wide)));
+    }
 }
 
 template <typename Storage, bool HasZero>
@@ -840,12 +841,13 @@ __global__ void dequantize_affine_group_kernel(
     const Storage* input, float* output, int64_t numel, int64_t dim,
     const int64_t* sizes, const int64_t* blocks, const int64_t* block_stride,
     const int64_t* size_stride, const float* scales, const float* zeros) {
-    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= numel) return;
-    const int64_t b =
-        cuda_block_of(i, dim, sizes, blocks, block_stride, size_stride);
-    output[i] = (static_cast<float>(input[i]) -
-                 (HasZero ? zeros[b] : 0.f)) * scales[b];
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t b =
+            cuda_block_of(i, dim, sizes, blocks, block_stride, size_stride);
+        output[i] = (static_cast<float>(input[i]) -
+                     (HasZero ? zeros[b] : 0.f)) * scales[b];
+    }
 }
 
 template <int Bits, bool HasZero>
@@ -1413,14 +1415,14 @@ __global__ void quantize_affine_float8_group_kernel(
     const float* input, Float8T* output, int64_t numel, int64_t dim,
     const int64_t* sizes, const int64_t* blocks, const int64_t* block_stride,
     const int64_t* size_stride, const float* scales, float max_value) {
-    const int64_t i =
-        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= numel) return;
-    const int64_t b =
-        cuda_block_of(i, dim, sizes, blocks, block_stride, size_stride);
-    const float scaled = input[i] / scales[b];
-    const float clamped = fmaxf(-max_value, fminf(max_value, scaled));
-    output[i] = Float8T(clamped);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t b =
+            cuda_block_of(i, dim, sizes, blocks, block_stride, size_stride);
+        const float scaled = input[i] / scales[b];
+        const float clamped = fmaxf(-max_value, fminf(max_value, scaled));
+        output[i] = Float8T(clamped);
+    }
 }
 
 template <typename Float8T>
@@ -1428,12 +1430,12 @@ __global__ void dequantize_affine_float8_group_kernel(
     const Float8T* input, float* output, int64_t numel, int64_t dim,
     const int64_t* sizes, const int64_t* blocks, const int64_t* block_stride,
     const int64_t* size_stride, const float* scales) {
-    const int64_t i =
-        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= numel) return;
-    const int64_t b =
-        cuda_block_of(i, dim, sizes, blocks, block_stride, size_stride);
-    output[i] = static_cast<float>(input[i]) * scales[b];
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t b =
+            cuda_block_of(i, dim, sizes, blocks, block_stride, size_stride);
+        output[i] = static_cast<float>(input[i]) * scales[b];
+    }
 }
 
 __device__ __forceinline__ int64_t cuda_block_base(
@@ -1452,27 +1454,27 @@ __global__ void choose_scale_float8_kernel(
     const float* input, float* output, int64_t num_blocks, int64_t dim,
     const int64_t* sizes, const int64_t* blocks, const int64_t* block_stride,
     const int64_t* size_stride, float lb, float ub, float max_value) {
-    const int64_t b =
-        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (b >= num_blocks) return;
-    float max_abs = 0.f;
-    const int64_t base =
-        cuda_block_base(b, dim, sizes, blocks, block_stride, size_stride);
-    int64_t block_numel = 1;
-    for (int64_t d = 0; d < dim; ++d) block_numel *= blocks[d];
-    for (int64_t t = 0; t < block_numel; ++t) {
-        int64_t local = t;
-        int64_t idx = base;
-        for (int64_t d = dim - 1; d >= 0; --d) {
-            const int64_t td = local % blocks[d];
-            local /= blocks[d];
-            idx += td * size_stride[d];
+    for (int64_t b = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         b < num_blocks; b += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        float max_abs = 0.f;
+        const int64_t base =
+            cuda_block_base(b, dim, sizes, blocks, block_stride, size_stride);
+        int64_t block_numel = 1;
+        for (int64_t d = 0; d < dim; ++d) block_numel *= blocks[d];
+        for (int64_t t = 0; t < block_numel; ++t) {
+            int64_t local = t;
+            int64_t idx = base;
+            for (int64_t d = dim - 1; d >= 0; --d) {
+                const int64_t td = local % blocks[d];
+                local /= blocks[d];
+                idx += td * size_stride[d];
+            }
+            max_abs = fmaxf(max_abs, fabsf(input[idx]));
         }
-        max_abs = fmaxf(max_abs, fabsf(input[idx]));
+        max_abs = fmaxf(max_abs, lb);
+        max_abs = fminf(max_abs, ub);
+        output[b] = max_abs / max_value;
     }
-    max_abs = fmaxf(max_abs, lb);
-    max_abs = fminf(max_abs, ub);
-    output[b] = max_abs / max_value;
 }
 
 } // namespace
