@@ -1282,7 +1282,9 @@ def _resolve_load_device(device: int | None, device_type: str) -> int | None:
     from .benchmarking import get_interface_for_device
 
     return get_interface_for_device(
-        device_type.replace("hip", "cuda").replace("maca", "cuda")
+        device_type.replace("hip", "cuda")
+        .replace("maca", "cuda")
+        .replace("hpcc", "cuda")
     ).current_device()
 
 
@@ -2230,9 +2232,9 @@ class CachingAutotuner(KernelInterface):
         # program names, so the stack name is translated back to it.
         result = benchmarker.benchmark(
             fn=kernel_call,
-            device=self.device_props.type.replace("hip", "cuda").replace(
-                "maca", "cuda"
-            ),
+            device=self.device_props.type.replace("hip", "cuda")
+            .replace("maca", "cuda")
+            .replace("hpcc", "cuda"),
             **benchmark_kwargs,
         )
         # The timing reports an unreachable time in exactly one case: a
@@ -2726,7 +2728,9 @@ class CachingAutotuner(KernelInterface):
         from .benchmarking import get_interface_for_device
 
         return get_interface_for_device(
-            self.device_props.type.replace("hip", "cuda").replace("maca", "cuda")
+            self.device_props.type.replace("hip", "cuda")
+            .replace("maca", "cuda")
+            .replace("hpcc", "cuda")
         )
 
     def _interpret_args_grid(

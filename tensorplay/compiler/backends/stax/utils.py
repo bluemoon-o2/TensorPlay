@@ -1840,6 +1840,7 @@ GPU_KERNEL_BIN_EXTS = {
     "hip": ".hsaco",
     "xpu": f".{XPU_KERNEL_FORMAT}",
     "maca": ".mcfatbin",
+    "hpcc": ".hcfatbin",
 }
 
 GPU_ALIGN_BYTES = 16

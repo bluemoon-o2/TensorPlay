@@ -42,16 +42,27 @@ class TileHint(enum.Enum):
     DEFAULT = 1
 
 
-def _uses_maca(props) -> bool:
-    """Whether this device is driven by the MetaX stack.
-
-    The stack answers through the CUDA interface, so it is told apart by the
-    name its devices report; the environment its runtime requires is a second
-    signal, for a device that names itself differently.
-    """
+def _uses_hpcc(props) -> bool:
+    """Whether this device is driven by the MetaX HPCC stack (Mars / C550)."""
 
     name = (getattr(props, "name", "") or "").lower()
-    return "metax" in name or bool(os.environ.get("MACA_PATH"))
+    if "mars" in name:
+        return True
+    hpcc_env = os.environ.get("HPCC_PATH")
+    if hpcc_env and os.path.isdir(hpcc_env):
+        return True
+    maca_env = os.environ.get("MACA_PATH")
+    if (not maca_env or not os.path.isdir(maca_env)) and os.path.isdir("/opt/hpcc"):
+        return True
+    return False
+
+
+def _uses_maca(props) -> bool:
+    """Whether this device is driven by the MetaX MACA stack."""
+
+    name = (getattr(props, "name", "") or "").lower()
+    maca_env = os.environ.get("MACA_PATH")
+    return "metax" in name or bool(maca_env and os.path.isdir(maca_env))
 
 
 class DeviceProperties(typing.NamedTuple):
@@ -73,7 +84,7 @@ class DeviceProperties(typing.NamedTuple):
             return self.warp_size
         if self.type in ("cuda", "hip"):
             raise RuntimeError(f"{self.type} device properties must report warp_size")
-        return 64 if self.type == "maca" else 32
+        return 64 if self.type in ("maca", "hpcc") else 32
 
     @classmethod
     @functools.cache
@@ -94,8 +105,11 @@ class DeviceProperties(typing.NamedTuple):
         # kernel-writing runtime registers a device kind of its own, and a
         # launch has to be compiled for that kind rather than the interface the
         # stack happens to present.
-        if device_type == "cuda" and _uses_maca(props):
-            device_type = "maca"
+        if device_type == "cuda":
+            if _uses_hpcc(props):
+                device_type = "hpcc"
+            elif _uses_maca(props):
+                device_type = "maca"
 
         try:
             multi_processor_count = props.multi_processor_count
@@ -120,7 +134,7 @@ class DeviceProperties(typing.NamedTuple):
             warp_size=getattr(
                 props,
                 "warp_size",
-                (32 if device_type != "maca" else 64)
+                (32 if device_type not in ("maca", "hpcc") else 64)
                 if device_type != "cpu"
                 else None,
             ),
