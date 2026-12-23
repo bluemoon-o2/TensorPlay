@@ -1,13 +1,19 @@
-# The TensorPlay Ecosystem
+# The TensorPlay Mega Ecosystem
 
 <p>
   <a href="./ecosystem.md"><strong>EN</strong></a> ·
-  <a href="./ecosystem.zh.md"><strong>中文</strong></a>
+  <a href="./ecosystem.zh.md"><strong>中文</strong></a> ·
+  <a href="https://www.tensorplay.cn/">Website</a> ·
+  <a href="https://www.tensorplay.cn/docs/">Docs</a> ·
+  <a href="https://mega.tensorplay.cn/">MegaHub</a>
 </p>
+
+> **Travel light. Reach the frontier.**
+> An open full stack for the next era of AI. From core compute to training, RL, inference, and MegaHub — unified across 11 hardware families.
 
 TensorPlay is the core of an open-source ecosystem rather than a single library. Each project owns one layer of the stack, and every layer reuses the same tensor runtime, dispatcher and kernels instead of shipping its own engine.
 
-This page describes the layers of that stack and the open-source project that fills each one. Only self-hostable components are listed; hosted services such as the package index, the hub service and the website are out of scope.
+This page describes the self-hostable layers of that stack and the open-source project that fills each one. Hosted ecosystem services live at [tensorplay.cn](https://www.tensorplay.cn/), [MegaHub](https://mega.tensorplay.cn/), and [download.tensorplay.cn](https://download.tensorplay.cn/).
 
 ## Layers at a glance
 
@@ -24,7 +30,7 @@ This page describes the layers of that stack and the open-source project that fi
 | **Model & data API** | `tensorplay.nn`, `tensorplay.optim`, `tensorplay.utils.data` | modules, containers, losses, optimizers and schedulers, `Dataset` / `DataLoader`; LLM blocks, attention variants, KV caches, autoregressive generation |
 | **Domain stacks** | `tensorplay.audio`, `tensorplay.metrics`, `tensorplay.lumen`, `tensorplay.snn`, `tensorplay.quantum` | audio I/O and transforms, stateful and functional metrics, interpretability, spiking neural networks, quantum circuit simulation |
 | **Training core** | `megaTrain` | optimizers, FSDP / compile / AMP, gradient accumulation and clipping, token-budget packing, checkpoint and RNG restore, generic CE/KL objectives |
-| **Inference & serving** | `MegaLM` | continuous batching, paged and prefix KV cache, quantized KV, multi-LoRA, CUDA Graph, OpenAI/Anthropic-compatible APIs, multimodal input, structured output |
+| **Inference & serving** | `MegaInfer` | continuous batching, paged and prefix KV cache, quantized KV, multi-LoRA, CUDA Graph, OpenAI/Anthropic-compatible APIs, multimodal input, structured output |
 | **RL post-training** | `megaRL` | asynchronous control plane, token-level policy versioning, staleness budget, delta weight sync, GRPO / PPO / DAPO / DPO and distillation, agentic and diffusion-LM RL |
 | **Hub & serialization** | `megatensors`, `.mega` | hub repository client, streaming shard loading, signed artifacts, `.mega` checkpoints |
 | **Observability** | `tensorplay-observability`, `tensorplay.profiler` | Prometheus metrics, OTLP traces, JSON/human logs, training trackers; CPU/GPU traces, memory profiling, Chrome trace export |
@@ -38,7 +44,7 @@ The training, inference and post-training layers are separate projects, but not 
 flowchart TB
     hub["megatensors · .mega checkpoints"]
     mt["megaTrain — training core"]
-    ml["MegaLM — inference & serving"]
+    ml["MegaInfer — inference & serving"]
     mr["megaRL — RL post-training"]
     obs["tensorplay-observability"]
     core["TensorPlay — p10 · tpx · stax · nn"]
@@ -58,8 +64,8 @@ flowchart TB
 
 Three consequences shape the ecosystem:
 
-- **Shared semantics.** A model trained by megaTrain and served by MegaLM runs through the same kernels and the same tensor layout rules, so numeric differences come from the model or the recipe, not from a second engine.
-- **Composition instead of duplication.** megaRL declares MegaLM as its rollout backend and megaTrain as its update step; it adds scheduling, versioning and weight transport rather than a third training loop.
+- **Shared semantics.** A model trained by megaTrain and served by MegaInfer runs through the same kernels and the same tensor layout rules, so numeric differences come from the model or the recipe, not from a second engine.
+- **Composition instead of duplication.** megaRL declares MegaInfer as its rollout backend and megaTrain as its update step; it adds scheduling, versioning and weight transport rather than a third training loop.
 - **Hardware is a layer, not a fork.** All projects target the same eleven backend families through one dispatcher; accelerator plugins are installed as packages, not vendored forks.
 
 ## Find your entry point
@@ -80,7 +86,7 @@ Three consequences shape the ecosystem:
 | Process audio | `tensorplay.audio` |
 | Explain a model's prediction | `tensorplay.lumen` |
 | Run a training or fine-tuning loop | megaTrain |
-| Serve an LLM behind an API | MegaLM |
+| Serve an LLM behind an API | MegaInfer |
 | Run RL post-training | megaRL |
 | Add a new accelerator | a `PrivateUse1` device plugin |
 
@@ -95,9 +101,10 @@ This map describes responsibilities, not completeness. A few roles are still mis
 ## Repositories
 
 - **[TensorPlay](https://github.com/bluemoon-o2/TensorPlay)** — core runtime, autograd, compiler, `nn`, optimizers, data loading and domain stacks.
-- **[MegaLM](https://github.com/ohtensorplay/megalm)** — LLM inference and serving engine.
 - **[megaTrain](https://github.com/ohtensorplay/megatrain)** — general training core.
+- **[MegaInfer](https://github.com/ohtensorplay/megainfer)** — LLM inference and serving engine.
 - **[megaRL](https://github.com/ohtensorplay/megarl)** — RL post-training infrastructure.
+- **[MegaHub](https://mega.tensorplay.cn/)** — open model, dataset, and Space hub for the ecosystem.
 - **[megatensors](https://github.com/ohtensorplay/megatensors)** — hub SDK and `.mega` serialization.
 - **[tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)** — metrics, traces, logs and training trackers.
 - **[tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt)** — TensorRT compiler backend.

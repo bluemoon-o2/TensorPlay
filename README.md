@@ -8,15 +8,17 @@
 
 <div align="center">
 <h3>
-    <samp>Every layer. Every backend. One framework.</samp>
+    <samp>Travel light. Reach the frontier.</samp>
 </h3>
 <p>
-    <samp>Full-stack deep learning — tensors, kernels, autograd, compiler, LLM / SNN / quantum — on CPU, CUDA, ROCm, Vulkan, MPS, MUSA, CoreX, GCU and accelerators.</samp>
+    <samp>An open full stack for the next era of AI. From core compute to training, RL, inference, and MegaHub — unified across 11 hardware families.</samp>
 </p>
 
 <p>
-    <a href="https://www.tensorplay.cn/en/guide/tutorials"><strong>Tutorials</strong></a> •
-    <a href="https://www.tensorplay.cn/"><strong>Docs</strong></a> •
+    <a href="https://www.tensorplay.cn/"><strong>Website</strong></a> •
+    <a href="https://www.tensorplay.cn/docs/"><strong>Docs</strong></a> •
+    <a href="https://www.tensorplay.cn/guide/tutorials"><strong>Tutorials</strong></a> •
+    <a href="https://mega.tensorplay.cn/"><strong>MegaHub</strong></a> •
     <a href="#getting-started"><strong>Quick Start</strong></a> •
     <a href="#installation"><strong>Installation</strong></a>
 </p>
@@ -114,7 +116,7 @@
 
 --------------------------------------------------------------------------------
 
-TensorPlay is a full-stack deep learning framework. NumPy-style tensors with GPU acceleration, an explicit computation-graph autograd engine, a JIT compiler, and domain stacks for language models, spiking networks and quantum simulation live in one coherent codebase. The same dispatcher reaches eleven backend families, and every layer stays in the open — no opaque binary core between your model and the hardware.
+TensorPlay is a next-generation, full-stack deep learning framework. NumPy-style tensors with GPU acceleration, a lock-free 128-bit dispatcher with a C11 Stable ABI, a high-throughput explicit-DAG autograd engine (TPX), a production compiler (Stax) with Triton / CuTeDSL fusion, CUDA Graph Trees, dynamic/unbacked shapes and native CUDA C++ wrapper codegen, VMM paged/prefix KV serving, and domain stacks for language models, spiking networks and quantum simulation live in one coherent codebase. The same dispatcher reaches eleven backend families, and every layer stays in the open — no opaque binary core between your model and the hardware.
 
 <!-- toc -->
 
@@ -137,6 +139,7 @@ TensorPlay is a full-stack deep learning framework. NumPy-style tensors with GPU
     - [Adjusting Build Options (Optional)](#adjusting-build-options-optional)
 - [Getting Started](#getting-started)
   - [Automatic Differentiation](#automatic-differentiation)
+  - [Compiling with Stax (`tp.compile` & `tp.compiler.eval_frame`)](#compiling-with-stax-tpcompile--tpcompilereval_frame)
   - [Defining a Language Model](#defining-a-language-model)
   - [Training Loop](#training-loop)
   - [Parallel Training](#parallel-training)
@@ -162,10 +165,11 @@ At a granular level, TensorPlay consists of the following components:
 | Component | Description |
 | ---- | ---- |
 | **tensorplay** | The Python API: tensors, autograd, `nn`, `optim`, data loading, serialization — the public surface |
-| **p10** | C++ core engine: tensor storage and memory management, foundational CPU, CUDA, ROCm/HIP, MetaX (MACA), MPS and Vulkan kernels |
-| **tpx** | Autograd layer: explicit computation-graph construction and backward execution, fully decoupled from the core |
-| **stax** | JIT compiler playground: static graph capture and operator fusion experiments, including native lowering of custom ops |
-| **tensorplay.nn** | Neural network building blocks: `Module`, `Linear`, `Conv2d`, activations, losses, containers — plus the modern LLM stack: rotary embeddings, grouped-query / latent / compressed-sparse attention, delta-rule linear attention, KV caches, autoregressive generation |
+| **p10** | C++20 core engine: 128-bit orthogonal lock-free dispatcher & C11/C++17 Stable ABI v1.0, VMM arena allocator, zero-copy `cuBLASLt` autotuned GEMM, native CuTe FlashAttention (GQA, packed, paged, sliding window, ALiBi, softcap, zero-copy `dQKV`), cuSOLVER complex linalg, and CPU / CUDA / ROCm / MetaX / CoreX / MPS / Vulkan kernels |
+| **tpx** | Autograd layer: explicit DAG construction and lock-free single-producer / node-granular parallel backward execution with instant activation release, fully decoupled from the core |
+| **graph & compiler** | Native C++20 `GraphCore` IR (`tensorplay.graph`: $O(1)$ intrusive nodes/graph, C++ `run_graph` interpreter, C++ `SubgraphMatcher`), native PEP 523 frame evaluation (`tp.compiler.eval_frame`), `PyDict_Watch` 34 ns `GuardEvaluator` v2 & zero-Python-frame `CompiledFrameDispatcher`, sourceless `exec()` interception, and multi-subgraph `tp.compiler.graph_break()` with chronological side effects and cross-break Autograd |
+| **stax** | Next-generation compiler (`tp.compile`): AOTAutograd min-cut rematerialization, single-pass CuTeDSL kernels (Residual RMSNorm, buffer-donating CrossEntropy), `max-autotune` Triton GEMM + Epilogue fusion, CUDA Graph Trees, dynamic shapes & Unbacked SymInt (native MoE compilation), and native CUDA C++ wrapper (`stax.cuda_codegen=True`) |
+| **tensorplay.nn** | Neural network building blocks: `Module`, `Linear`, `Conv2d`, activations, losses, containers — plus the modern LLM stack: rotary embeddings, GQA / MLA / compressed-sparse / delta-rule attention, VMM paged & radix-prefix KV caches (`VMMPagedCache`, `VMMPrefixCache`), and autoregressive generation |
 | **tensorplay.snn** | Native spiking neural networks: fused CPU/CUDA LIF/IF neurons, 15 surrogate gradients, multi-step BPTT, spike encoders and deep-SNN layers |
 | **tensorplay.quantum** | Quantum simulation: statevectors and density matrices, gate-table circuits and variational ansätze, measurements and sampling, noise channels, Lindblad master equations and parameter-shift gradients |
 | **tensorplay.optim** | Optimizers (SGD, Adam, AdamW) with learning-rate scheduling and weight decay |
@@ -178,14 +182,16 @@ Every call is one short, visible path — no black box between your model and th
 
 ```mermaid
 flowchart TB
-    py["Python API — tensorplay / nn / optim / data"] --> ag["TPX autograd — explicit DAG"]
-    py --> disp["P10 dispatcher — 37 dispatch keys"]
+    py["Python API — tensorplay / nn / optim / data"] --> ag["TPX autograd — lock-free explicit DAG"]
+    py --> stax["GraphCore / PEP 523 FrameEval / Stax — Triton / CuTeDSL / CUDA C++ wrapper / Graph Trees"]
+    py --> disp["P10 dispatcher — 128-bit keyset & C11 Stable ABI"]
     ag --> disp
-    disp --> cpu["CPU kernels"]
-    disp --> cuda["CUDA kernels"]
+    stax --> disp
+    disp --> cpu["CPU kernels (SIMD / MKL / oneDNN)"]
+    disp --> cuda["CUDA kernels (cuBLASLt / CuTe FlashAttn / VMM)"]
     disp --> mps["MPS kernels"]
     disp --> vulkan["Vulkan kernels"]
-    disp --> stax["Stax — graph capture & fusion"]
+    disp --> plugins["Out-of-tree plugins (MLU / NPU / MUSA / GCU)"]
 ```
 
 ### Supported Backends and Devices
@@ -212,12 +218,12 @@ One GPU backend per build: `USE_CUDA`, `USE_ROCM`, `USE_METAX` and `USE_COREX` a
 
 TensorPlay is built to cover the whole workflow — from tensors and kernels to compilers and domain stacks — without locking you to one accelerator or hiding the parts you may want to change.
 
-- **One coherent stack.** Tensors, autograd, `nn`, optimizers, data loading, the compiler and the domain libraries share the same core instead of being stitched together after the fact.
-- **Eleven backends, one API.** CPU, CUDA, ROCm/HIP, MetaX, Vulkan, MPS, Iluvatar CoreX, Cambricon MLU, Ascend NPU, Moore Threads MUSA and Enflame GCU run the same programs; accelerators plug in without forking the framework.
-- **Explicit, decoupled autograd.** TPX builds computation graphs explicitly, so gradients are traceable and replaceable rather than implicit magic.
-- **Domain stacks built in.** Language models, spiking neural networks and quantum simulation sit alongside the tensor core — no separate libraries to install and wire up.
-- **Open at every layer.** Implementations stay readable and the public surface is pure Python, so internals are a place to work, not a black box.
-- **Instantly familiar API.** If you have worked with mainstream deep learning frameworks, the mental model carries over — spend your time on the work, not on syntax.
+- **One coherent stack.** Tensors, autograd, `nn`, optimizers, data loading, the Stax compiler, VMM KV serving and domain libraries share the same core instead of being stitched together after the fact.
+- **Next-generation `tensorplay.graph`, PEP 523 `FrameEval` & Stax compiler.** Built on a native C++20 `GraphCore` IR engine (`12/13` faster than `torch.fx`, up to `19.76×`), native CPython PEP 523 frame evaluation (`tp.compiler.eval_frame`), 34 ns `PyDict_Watch` guards, zero-Python-frame `CompiledFrameDispatcher`, and multi-subgraph `tp.compiler.graph_break()` (`11/11` faster than PyTorch 2.13 TorchDynamo, `1.25×–31.44×`) — paired with Stax single-pass CuTeDSL fusion, `max-autotune` Triton GEMM + Epilogue fusion, in-place CrossEntropy buffer donation, min-cut activation rematerialization, CUDA Graph Trees, Unbacked SymInt MoE compilation, and native CUDA C++ wrapper codegen.
+- **VMM paged & prefix KV serving built in.** `VMMPagedCache` and `VMMPrefixCache` manage GPU virtual memory directly with radix-tree prefix sharing, page-level copy-on-write, speculative verification decode fusion, and suspend/resume without invalidating CUDA Graphs — cutting KV VRAM by 5.7×–11× and speeding up serving by 2.6×.
+- **Eleven backends, one API & Stable C11 ABI.** CPU, CUDA, ROCm/HIP, MetaX, Vulkan, MPS, Iluvatar CoreX, Cambricon MLU, Ascend NPU, Moore Threads MUSA and Enflame GCU run the same programs; out-of-tree accelerators link against the versioned C11/C++17 Stable ABI without internal C++ symbol coupling.
+- **Explicit, lock-free autograd.** TPX builds computation graphs explicitly with a frozen dependency table and lock-free single-producer dispatch, outperforming PyTorch 2.13 by 1.68×–3.39× on CPU DAGs and 1.19×–2.11× on CUDA residual/diamond/chain graphs.
+- **Domain stacks built in.** Language models, spiking neural networks, quantum simulation, interpretability (`lumen`) and metrics sit alongside the tensor core — no separate libraries to install and wire up.
 
 #### A Familiar, Python-First Surface
 
@@ -447,7 +453,46 @@ loss.backward()
 print(x.grad)
 ```
 
-Under the hood, TPX records each operation into an explicit DAG and replays the chain rule node by node: $\dfrac{\partial \mathcal{L}}{\partial x} = \dfrac{\partial \mathcal{L}}{\partial z} \cdot \dfrac{\partial z}{\partial x}$ — every edge of that graph is code you can step through.
+Under the hood, TPX records each operation into an explicit DAG and replays the chain rule node by node with a lock-free single-producer fast path: $\dfrac{\partial \mathcal{L}}{\partial x} = \dfrac{\partial \mathcal{L}}{\partial z} \cdot \dfrac{\partial z}{\partial x}$ — every edge of that graph is code you can step through.
+
+### Compiling with Stax (`tp.compile` & `tp.compiler.eval_frame`)
+
+`tp.compile` and `tp.compiler.eval_frame` combine a native C++20 `GraphCore` IR engine, CPython PEP 523 frame evaluation, `PyDict_Watch` sub-microsecond guards, zero-Python-frame `CompiledFrameDispatcher`, multi-subgraph `tp.compiler.graph_break()` partitioning, and the **Stax** backend (AOTAutograd min-cut rematerialization, single-pass CuTeDSL kernels, Triton `max-autotune` GEMM + Epilogue fusion, CUDA Graph Trees, `Unbacked SymInt`, and native CUDA C++ wrapper generation):
+
+```python
+import tensorplay as tp
+import tensorplay.nn.functional as F
+
+# 1. Default / CUDA Graph Trees (`reduce-overhead`) for full LLM / Vision training
+compiled_train = tp.compile(model, mode="reduce-overhead")
+
+# 2. Native PEP 523 frame evaluation (returns the original unwrapped function, 0.71 us dispatch)
+@tp.compiler.eval_frame(backend="stax")
+def fast_block(x):
+    return (x * 2.0 + 1.0).relu()
+
+# 3. Multi-subgraph graph break with full Stax fusion & cross-break Autograd
+@tp.compile(backend="stax")
+def train_with_break(x, w1, w2):
+    h = (x @ w1).relu()
+    tp.compiler.graph_break("midpoint")
+    return (h @ w2).sin().sum()
+
+# 4. Max-autotune: fuses GEMM + bias + activation/residual into a single Triton kernel
+compiled_mlp = tp.compile(
+    lambda x, w, b: F.silu(tp.mm(x, w) + b),
+    mode="max-autotune",
+)
+
+# 5. Dynamic-shape native CUDA C++ wrapper (zero Python launch overhead across batch sizes)
+compiled_cpp = tp.compile(
+    model,
+    dynamic=True,
+    options={"stax.cuda_codegen": True},
+)
+```
+
+For a BF16 Llama Transformer block, Stax compresses each layer down to **1 Triton kernel in forward (`SwiGLU`) and 1 Triton kernel in backward (`SwiGLU bwd`)** alongside single-pass CuTeDSL Residual RMSNorm, zero-copy FlashAttention `dQKV`, and zero-copy `cuBLASLt` `addmm` epilogues — using **less peak VRAM** and running **faster** than PyTorch 2.13 Inductor.
 
 ### Defining a Language Model
 
@@ -596,11 +641,11 @@ out = generate(
 print(out[0].tolist())   # the prompt, continued
 ```
 
-Because `GroupedQueryAttention` shares two KV heads across eight query heads, the cache holds a quarter of the key/value pairs a full multi-head model would. The cache itself is swappable: `DynamicCache` grows token by token, while `StaticCache`, `SlidingWindowCache`, `PagedCache`, `QuantizedCache` and the linear-attention `LinearStateCache` cover static allocation, windowed context, paged serving, quantized storage and recurrent state. Pick one in `create_empty_cache()` or pass it to `generate` explicitly.
+Because `GroupedQueryAttention` shares two KV heads across eight query heads, the cache holds a quarter of the key/value pairs a full multi-head model would. The cache itself is swappable: `DynamicCache` grows token by token, while `StaticCache`, `SlidingWindowCache`, `PagedCache`, `QuantizedCache`, `LinearStateCache`, and the VMM-backed **`VMMPagedCache` / `VMMPrefixCache`** cover static allocation, windowed context, paged serving, quantized storage, recurrent state, and zero-copy radix-tree prefix sharing with page-level copy-on-write and host `suspend()` / `resume()` (preserving fixed virtual addresses for captured CUDA Graphs). Pick one in `create_empty_cache()` or pass it to `generate` explicitly.
 
 Beyond GQA, you can swap in `MultiheadLatentAttention` (low-rank latent KV compression), `GatedDeltaNet` / `KimiDeltaAttention` (delta-rule linear attention holding a fixed-size recurrent state per head) or `CompressedSparseAttention` (sliding window plus compressed KV entries selected by a lightning indexer); `CausalEncoderDecoder` stacks a decoder over an encoder for encoder–decoder models. For multi-process launching, `tprun` starts `--nproc-per-node` copies of your training script wired for distributed runs.
 
-Structured tutorials — linear regression from scratch, MNIST CNN classification, custom datasets, model saving/loading with `.mega` + `state_dict` — live at [tensorplay.cn](https://www.tensorplay.cn/en/guide/tutorials). Deep dives, one pillar per post — dispatch, autograd engine, tensor storage, compiler — live in the [blog series](docs/blogs/00-index.md).
+Structured tutorials — linear regression from scratch, MNIST CNN classification, custom datasets, model saving/loading with `.mega` + `state_dict` — live at [tensorplay.cn](https://www.tensorplay.cn/guide/tutorials). Deep dives, one pillar per post — dispatch, autograd engine, tensor storage, compiler — live in the [blog series](docs/blogs/00-index.md).
 
 ### Interpretability with lumen
 
@@ -643,11 +688,39 @@ A fused dual-input reduction (`sum_squared_error` / `sum_abs_error`) powers the 
   <img src="https://raw.githubusercontent.com/bluemoon-o2/TensorPlay/main/docs/blogs/assets/bench_readme.png" alt="TensorPlay benchmarks: per-op throughput spread, backend op coverage, dispatch overhead" width="820">
 </p>
 
-The [benchmark/](benchmark/) suite measures what a readable framework costs — and proves correctness at the same time. Every comparison runs both runtimes from identical initial weights, deterministic data order, and the same optimizer and batch settings; the gate is strict: logits must match within `allclose` tolerance and Top-1 predictions must be identical before any timing is reported.
+The [benchmark/](benchmark/) suite measures what a readable, next-generation framework delivers — and proves numerical correctness at the same time. Every comparison runs both runtimes from identical initial weights, deterministic data order, and the same optimizer and batch settings; the gate is strict: logits and gradients must match within `allclose` / BF16 ULP tolerance and Top-1 predictions must be identical before any timing is reported.
 
-- **End-to-end training**: ResNet-18 image classification on CPU and CUDA, eager and compiled (`stax`, native lowering), reporting train/eval/test accuracy and throughput
-- **Micro and subsystem**: GEMM, optimizer steps, dataloader, serialization, autograd Function overhead, custom-op call overhead, LLaMA end-to-end, MPS operator latencies
-- **Reports**: every script emits a JSON report (`--json-out`) — throughput, latency percentiles, compile cost — ready for plotting and for the [white paper](docs/whitepaper/main.pdf) evaluation
+#### Next-Generation Compiler & Runtime Benchmarks (RTX 3090, vs PyTorch 2.13.0+cu130)
+
+| Workload (RTX 3090, BF16 unless noted) | TensorPlay | PyTorch 2.13.0+cu130 | Result |
+|---|---:|---:|---|
+| **4L Llama + LMHead + CE — Peak VRAM (`B=4, S=512, V=32k`)** | **609.2 MiB** | 644.9 MiB | **35.7 MiB lower (-5.5%)** |
+| **4L Llama + LMHead + CE (`default` fwd+bwd)** | **18.52 ms** | 18.87 ms | **1.02× faster** |
+| **4L Llama + LMHead + CE (`reduce-overhead` fwd+bwd)** | **17.16 ms** | 18.31 ms | **1.07× faster** |
+| **4L Llama + LMHead + CE Cold Compile (first step)** | **5.46 s** | 6.06 s | **1.11× faster** |
+| **1L Llama Block `B=8` (`default` / `reduce-overhead`)** | **5.69 / 5.52 ms** | 5.85 / 5.92 ms | **1.03× / 1.07× faster** |
+| **LLM CrossEntropy `4096×32000` (`default` fwd+bwd)** | **1.31 ms** | 1.44 ms | **1.09× faster** |
+| **ViT/BERT Block `B=8` (`default` fwd+bwd)** | **1.84 ms** | 1.98 ms | **1.07× faster** |
+| **ResNet-50 Bottleneck `B=32` (`default` fwd+bwd)** | **0.88 ms** | 1.14 ms | **1.29× faster** |
+| **EfficientNet-B0 Training (`reduce-overhead`, FP32)** | **4.17 ms** | 15.26 ms | **3.66× faster** |
+| **2L Residual GELU MLP (`mode="max-autotune"`, 2 fused kernels)** | **2.27 ms** | 2.36 ms | **1.04× faster** |
+| **CUDA C++ Wrapper — 10L Chain (`stax.cuda_codegen=True`, FP32)** | **0.131 ms** | 0.146 ms | **1.12× faster** |
+| **CUDA C++ Wrapper — Dynamic 4L MLP (`dynamic=True`, `B=16/64/128`)** | **0.058 ms** | 0.061 ms | **1.05× faster** |
+| **VMM Prefix-Cached 4L Llama Serving (`B=16, P=4096`)** | **71.8 ms / 24 MiB** | 186.7 ms / 264 MiB | **2.60× faster, 11.0× less KV VRAM** |
+| **Unbacked SymInt MoE Training (`4096×512`, 8 experts)** | **3.29 ms** | 4.95 ms (eager) | **1.50× faster** |
+| **Autograd DAG Backward (CPU 200× chain / CUDA 30× diamond)** | **0.38 / 0.47 ms** | 1.28 / 0.81 ms | **3.39× / 1.73× faster** |
+| **GraphCore IR (`SubgraphMatcher` / `ShapeEnv` / `build+DCE+lint`)** | **0.078 / 0.145 / 3.72 ms** | 1.532 / 0.556 / 8.33 ms (`torch.fx`) | **19.76× / 3.85× / 2.24× faster** |
+| **Guard Evaluation (`GuardEvaluator` + `PyDict_Watch` vs Dynamo)** | **0.034 us** | 0.185 us (`RootGuardManager`) | **5.43× faster** |
+| **PEP 523 `eval_frame` / `CompiledFrameDispatcher` Dispatch** | **0.715 / 1.255 us** | 7.710 / 9.090 us (`TorchDynamo`) | **10.79× / 7.24× faster** |
+| **Cold Compile Latency (single graph / 2-subgraph Graph Break)** | **0.956 / 1.378 ms** | 19.698 / 43.311 ms (`TorchDynamo`) | **20.61× / 31.44× faster** |
+| **2-Subgraph Graph Break CUDA Inference / Train fwd+bwd** | **0.032 / 0.223 ms** | 0.040 / 0.517 ms (`Inductor`) | **1.25× / 2.31× faster** |
+
+> [!NOTE]
+> Full per-workload methodology, numerical tolerances, regression logs, and hardware scope (e.g., Hopper `sm90`/Blackwell `sm100` native FA3/FP8 and multi-GPU cluster runs require corresponding hardware) are tracked in [`devdoc/upgrade_to_v2/status.md`](devdoc/upgrade_to_v2/status.md).
+
+- **End-to-end training & serving**: Llama / ViT / ResNet-18 / EfficientNet / Swin-T / MoE / VMM prefix-cached LLM serving on CPU and CUDA, eager and compiled (`stax`, native lowering)
+- **Micro and subsystem**: GEMM (`cuBLASLt` & Triton), FlashAttention (`dQKV` / paged / sliding window / softcap), complex linalg (`cuSOLVER`), optimizer steps, dataloader, serialization, autograd DAG overhead, custom-op dispatch, MPS operator latencies
+- **Reports**: every script emits a JSON report (`--json-out`) — throughput, latency percentiles, peak VRAM, compile cost — ready for plotting and for the [white paper](docs/whitepaper/main.pdf) evaluation
 
 Metric kernels use fused reductions where possible. On CPU (AVX2, 8 threads), selected regression metrics beat the reference implementation by a wide margin:
 
@@ -675,8 +748,10 @@ CI builds the full wheel matrix (Python 3.11–3.13; CPU on Linux x86_64/aarch64
 
 ## Resources
 
-- **Documentation:** [tensorplay.cn](https://www.tensorplay.cn/)
-- **Tutorials:** [tensorplay.cn/en/guide/tutorials](https://www.tensorplay.cn/en/guide/tutorials)
+- **Website:** [tensorplay.cn](https://www.tensorplay.cn/)
+- **Documentation:** [tensorplay.cn/docs](https://www.tensorplay.cn/docs/)
+- **Tutorials:** [tensorplay.cn/guide/tutorials](https://www.tensorplay.cn/guide/tutorials)
+- **MegaHub:** [mega.tensorplay.cn](https://mega.tensorplay.cn/)
 - **White Paper:** [docs/whitepaper/main.pdf](docs/whitepaper/main.pdf) — the whole stack with `path:line` citations
 - **Blog:** [docs/blogs](docs/blogs/00-index.md) — one pillar per post
 - **Benchmarks:** [benchmark/](benchmark/)
@@ -728,18 +803,18 @@ TensorPlay is licensed under the [Apache 2.0 License](LICENSE).
     </tr>
 </table>
 
-### The Ecosystem
+### The TensorPlay Mega Ecosystem
 
-TensorPlay is the core of an open-source ecosystem. Each project owns one layer, and every layer reuses the same tensor runtime, dispatcher and kernels instead of shipping its own engine — so training, inference and post-training share one set of operator semantics.
+TensorPlay is the foundation of the **TensorPlay Mega** open full stack. Each project owns one layer, and every layer reuses the same tensor runtime, dispatcher and kernels instead of shipping its own engine — so training, RL, and inference share one set of operator semantics across 11 hardware families.
 
 | Layer | Project | Responsibility |
 | --- | --- | --- |
 | **Tensor & kernel core** | **TensorPlay** (this repo) | tensor runtime, dispatcher, kernels, autograd (TPX), compiler (Stax), eleven backends |
 | **Training core** | **[megaTrain](https://github.com/ohtensorplay/megatrain)** | optimizers, FSDP / compile / AMP, gradient accumulation and clipping, token packing, checkpoint and RNG restore, CE/KL objectives |
-| **Inference & serving** | **[MegaLM](https://github.com/ohtensorplay/megalm)** | continuous batching, paged and prefix KV cache, quantized KV, multi-LoRA, OpenAI/Anthropic-compatible serving |
+| **Inference & serving** | **[MegaInfer](https://github.com/ohtensorplay/megainfer)** | continuous batching, paged and prefix KV cache, quantized KV, multi-LoRA, OpenAI/Anthropic-compatible serving |
 | **RL post-training** | **[megaRL](https://github.com/ohtensorplay/megarl)** | asynchronous control plane, token-level policy versioning, delta weight sync, GRPO / PPO / DPO, agentic and diffusion-LM RL |
-| **Hub & serialization** | **[megatensors](https://github.com/ohtensorplay/megatensors)** | `.mega` checkpoints, `mega://` loading, streaming shards, signed artifacts |
-| **Observability** | **[tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)** | Prometheus metrics, OTLP traces, logs and training trackers shared by MegaLM and megaRL |
+| **Hub & serialization** | **[MegaHub](https://mega.tensorplay.cn/)** · **[megatensors](https://github.com/ohtensorplay/megatensors)** | open model & Space hub, `.mega` checkpoints, `mega://` loading, streaming shards, signed artifacts |
+| **Observability** | **[tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)** | Prometheus metrics, OTLP traces, logs, evidence locks and training trackers shared across MegaInfer, megaTrain and megaRL |
 | **Compiler backend** | **[tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt)** | TensorRT lowering through `tp.compile(backend="tensorrt")` |
 | **Device plugins** | **[tensorplay-mlu](https://github.com/ohtensorplay/tensorplay-mlu)** · **[tensorplay-npu](https://github.com/ohtensorplay/tensorplay-npu)** · **[tensorplay-musa](https://github.com/ohtensorplay/tensorplay-musa)** · **[tensorplay-gcu](https://github.com/ohtensorplay/tensorplay-gcu)** | out-of-tree accelerator backends over the `PrivateUse1` slot |
 | **Domain stacks** | `tensorplay.snn` · `tensorplay.quantum` · `tensorplay.audio` · `tensorplay.lumen` · `tensorplay.metrics` | spiking networks, quantum simulation, audio, interpretability, metrics |

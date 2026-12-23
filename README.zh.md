@@ -8,15 +8,17 @@
 
 <div align="center">
 <h3>
-    <samp>每一层、每个后端，一个框架。</samp>
+    <samp>轻装上阵，直抵前沿。</samp>
 </h3>
 <p>
-    <samp>全栈深度学习——张量、内核、自动微分、编译器到 LLM / SNN / 量子，覆盖 CPU、CUDA、ROCm、Vulkan、MPS、MUSA、CoreX、GCU 与各类加速器。</samp>
+    <samp>面向下一代 AI 的开放全栈。从底层引擎到训练、强化学习、推理与 MegaHub，一套架构贯通 11 类算力硬件。</samp>
 </p>
 
 <p>
-    <a href="https://www.tensorplay.cn/zh/guide/tutorials"><strong>教程</strong></a> •
-    <a href="https://www.tensorplay.cn/"><strong>文档</strong></a> •
+    <a href="https://www.tensorplay.cn/zh-CN/"><strong>官网</strong></a> •
+    <a href="https://www.tensorplay.cn/docs/"><strong>文档</strong></a> •
+    <a href="https://www.tensorplay.cn/zh-CN/guide/tutorials"><strong>教程</strong></a> •
+    <a href="https://mega.tensorplay.cn/"><strong>MegaHub</strong></a> •
     <a href="#快速上手"><strong>快速上手</strong></a> •
     <a href="#安装"><strong>安装指南</strong></a>
 </p>
@@ -113,7 +115,7 @@
     <p><sub><a href="https://www.bilibili.com/video/BV1JcaD64E8H">在 B 站观看完整影片</a></sub></p>
 </div>
 
-TensorPlay 是一个全栈深度学习框架：类 NumPy 的张量计算与 GPU 加速、显式计算图（DAG）自动微分引擎、JIT 编译器，以及面向语言模型、脉冲网络与量子模拟的领域栈，统一在一套代码库中。同一个 dispatcher 分派到十一大后端家族，每一层都保持可读可改——模型与硬件之间不存在不透明的二进制核心。
+TensorPlay 是一个新一代全栈深度学习框架：类 NumPy 的张量计算与 GPU 加速、带 C11 稳定 ABI 的无锁 128 位调度器、高吞吐显式计算图（DAG）自动微分引擎（TPX）、生产级编译器（Stax：Triton / CuTeDSL 单遍融合、CUDA Graph Trees、动态与数据决定形状、原生 CUDA C++ Wrapper）、VMM 分页与前缀共享 KV 推理服务，以及面向语言模型、脉冲网络与量子模拟的领域栈，统一在一套代码库中。同一个 dispatcher 分派到十一大后端家族，每一层都保持可读可改——模型与硬件之间不存在不透明的二进制核心。
 
 <!-- toc -->
 
@@ -136,6 +138,7 @@ TensorPlay 是一个全栈深度学习框架：类 NumPy 的张量计算与 GPU 
     - [调整构建选项（可选）](#调整构建选项可选)
 - [快速上手](#快速上手)
   - [自动微分](#自动微分)
+  - [使用 Stax 编译器（`tp.compile` 与 `tp.compiler.eval_frame`）](#使用-stax-编译器tpcompile-与-tpcompilereval_frame)
   - [定义一个语言模型](#定义一个语言模型)
   - [训练循环](#训练循环)
   - [并行训练](#并行训练)
@@ -161,10 +164,11 @@ TensorPlay 是一个全栈深度学习框架：类 NumPy 的张量计算与 GPU 
 | 组件 | 说明 |
 | ---- | ---- |
 | **tensorplay** | Python API：张量、自动微分、`nn`、`optim`、数据加载、序列化——对外公开层 |
-| **p10** | C++ 核心引擎：张量存储与内存管理、基础的 CPU、CUDA、ROCm/HIP、MetaX (MACA)、MPS 与 Vulkan 内核实现 |
-| **tpx** | 自动微分层：显式构建计算图并执行反向传播，与核心完全解耦 |
-| **stax** | JIT 编译器试验场：静态图捕获与算子融合实验，支持自定义算子的原生下沉 |
-| **tensorplay.nn** | 神经网络构件：`Module`、`Linear`、`Conv2d`、激活函数、损失函数与容器抽象——以及现代 LLM 全家桶：旋转位置编码、分组查询/潜在/压缩稀疏注意力、delta 规则线性注意力、KV 缓存、自回归生成 |
+| **p10** | C++20 核心引擎：128 位正交无锁 Dispatcher v2 与 C11/C++17 Stable ABI v1.0、VMM 虚拟内存池分配器、零拷贝 `cuBLASLt` 自调优 GEMM、原生 CuTe FlashAttention（GQA、packed、paged、滑动窗口、ALiBi、softcap、零拷贝 `dQKV`）、cuSOLVER 复数线性代数，以及 CPU / CUDA / ROCm / MetaX / CoreX / MPS / Vulkan 内核 |
+| **tpx** | 自动微分层：显式 DAG 构建、单生产者无锁与节点细粒度并发反向执行、激活即时释放，与核心完全解耦 |
+| **graph 与 compiler** | 原生 C++20 `GraphCore` 图 IR（`tensorplay.graph`：$O(1)$ 侵入式节点/图容器、C++ `run_graph` 执行器、C++ `SubgraphMatcher`）、原生 PEP 523 帧评估引擎（`tp.compiler.eval_frame`）、34 ns `PyDict_Watch` `GuardEvaluator` v2 与零 Python 帧 `CompiledFrameDispatcher`、无源码 `exec()` 拦截，以及多子图 `tp.compiler.graph_break()`（精确时序副作用与跨断点 Autograd） |
+| **stax** | 新一代编译器（`tp.compile`）：AOTAutograd Min-Cut 重算、单遍流式 CuTeDSL 内核（残差 RMSNorm、原地缓冲捐赠 CrossEntropy）、`max-autotune` Triton GEMM + Epilogue 融合、CUDA Graph Trees、动态形状与 Unbacked SymInt（原生编译 MoE），以及原生 CUDA C++ Wrapper（`stax.cuda_codegen=True`） |
+| **tensorplay.nn** | 神经网络构件：`Module`、`Linear`、`Conv2d`、激活函数、损失函数与容器抽象——以及现代 LLM 全家桶：旋转位置编码、GQA / MLA / 压缩稀疏 / delta 规则注意力、VMM 分页与前缀树 KV 缓存（`VMMPagedCache` / `VMMPrefixCache`）与自回归生成 |
 | **tensorplay.snn** | 原生脉冲神经网络：融合 CPU/CUDA 的 LIF/IF 神经元、15 种 surrogate 梯度、多步 BPTT、脉冲编码器与深度 SNN 层 |
 | **tensorplay.quantum** | 量子模拟：态矢量与密度矩阵、门表电路与变分拟设、测量与采样、噪声信道、Lindblad 主方程与 parameter-shift 梯度 |
 | **tensorplay.optim** | 优化器（SGD、Adam、AdamW），支持学习率调度与权重衰减 |
@@ -177,14 +181,16 @@ TensorPlay 是一个全栈深度学习框架：类 NumPy 的张量计算与 GPU 
 
 ```mermaid
 flowchart TB
-    py["Python API — tensorplay / nn / optim / data"] --> ag["TPX autograd — 显式 DAG"]
-    py --> disp["P10 dispatcher — 37 个 dispatch key"]
+    py["Python API — tensorplay / nn / optim / data"] --> ag["TPX autograd — 无锁显式 DAG"]
+    py --> stax["GraphCore / PEP 523 FrameEval / Stax — Triton / CuTeDSL / CUDA C++ Wrapper / Graph Trees"]
+    py --> disp["P10 dispatcher — 128 位键集 & C11 Stable ABI"]
     ag --> disp
-    disp --> cpu["CPU 内核"]
-    disp --> cuda["CUDA 内核"]
+    stax --> disp
+    disp --> cpu["CPU 内核 (SIMD / MKL / oneDNN)"]
+    disp --> cuda["CUDA 内核 (cuBLASLt / CuTe FlashAttn / VMM)"]
     disp --> mps["MPS 内核"]
     disp --> vulkan["Vulkan 内核"]
-    disp --> stax["Stax — 图捕获与融合"]
+    disp --> plugins["树外插件 (MLU / NPU / MUSA / GCU)"]
 ```
 
 ### 支持的后端与设备
@@ -211,12 +217,12 @@ TensorPlay 将请求分派到十一大后端家族——五个内置后端，各
 
 TensorPlay 的目标是覆盖从张量、内核到编译器与领域栈的完整链路，同时不把你锁死在单一加速器上，也不隐藏你可能想改动的部分。
 
-- **一套连贯的全栈。** 张量、自动微分、`nn`、优化器、数据加载、编译器与领域库共享同一个核心，而不是事后拼接起来的几套系统。
-- **十一后端，一套 API。** CPU、CUDA、ROCm/HIP、MetaX、Vulkan、MPS、天数智芯 CoreX、寒武纪 MLU、昇腾 NPU、摩尔线程 MUSA 与燧原 GCU 运行同一份程序；接入加速器无需 fork 整个框架。
-- **显式、解耦的自动微分。** TPX 显式构建计算图，梯度可追踪、可替换，而不是隐含的魔法。
-- **领域栈原生内建。** 语言模型、脉冲神经网络与量子模拟与张量核心并列存在——不需要另装库再接线。
-- **每一层都开放。** 实现保持可读，对外层是纯 Python，内部机制是你能动手的地方，而不是黑盒。
-- **熟悉的 API 风格。** 用过主流深度学习框架的话，心智模型可以直接迁移——把时间花在要解决的问题上，而不是语法上。
+- **一套连贯的全栈。** 张量、自动微分、`nn`、优化器、数据加载、Stax 编译器、VMM 推理服务与领域库共享同一个核心，而不是事后拼接起来的几套系统。
+- **新一代 `tensorplay.graph`、PEP 523 `FrameEval` 与 Stax 编译器。** 基于原生 C++20 `GraphCore` 图引擎（对标 `torch.fx` 12/13 胜出，最高 `19.76×`）、原生 CPython PEP 523 帧评估（`tp.compiler.eval_frame`）、34 ns `PyDict_Watch` 守卫、零 Python 帧 `CompiledFrameDispatcher` 与真多子图 `tp.compiler.graph_break()`（对标 PyTorch 2.13 TorchDynamo 11/11 全胜，`1.25×–31.44×`），结合 Stax 单遍流式 CuTeDSL 融合、`max-autotune` Triton GEMM + Epilogue 融合、原地缓冲捐赠 CrossEntropy、Min-Cut 激活重算、CUDA Graph Trees、Unbacked SymInt 原生 MoE 编译与原生 CUDA C++ Wrapper。
+- **原生 VMM 分页与前缀缓存推理。** `VMMPagedCache` 与 `VMMPrefixCache` 直接管理 GPU 虚拟内存，支持 radix-tree 前缀零拷贝共享、页级写时复制（COW）、投机验证 decode 折叠以及不破坏已捕获 CUDA Graph 的 `suspend()` / `resume()`——显存直降 5.7×–11×，端到端推理服务提速 2.6×。
+- **十一后端，一套 API 与 C11 稳定 ABI。** CPU、CUDA、ROCm/HIP、MetaX、Vulkan、MPS、天数智芯 CoreX、寒武纪 MLU、昇腾 NPU、摩尔线程 MUSA 与燧原 GCU 运行同一份程序；树外加速器基于版本化 C11/C++17 Stable ABI 零内部符号耦合接入。
+- **显式、无锁的自动微分引擎。** TPX 显式构建计算图并采用冻结依赖表与单生产者无锁快路径，CPU DAG 反向领先 PyTorch 2.13 达 1.68×–3.39×，CUDA 残差/菱形/长链反向领先 1.19×–2.11×。
+- **领域栈原生内建。** 语言模型、脉冲神经网络、量子模拟、可解释性（`lumen`）与指标库与张量核心并列存在——不需要另装库再接线。
 
 #### 熟悉且 Python 优先的对外层
 
@@ -446,7 +452,46 @@ loss.backward()
 print(x.grad)
 ```
 
-在底层，TPX 把每个操作记录进一张显式的 DAG，并逐节点重放链式法则：$\dfrac{\partial \mathcal{L}}{\partial x} = \dfrac{\partial \mathcal{L}}{\partial z} \cdot \dfrac{\partial z}{\partial x}$ —— 图的每一条边都是你可以单步调试的代码。
+在底层，TPX 把每个操作记录进一张显式的 DAG，并通过单生产者无锁快路径逐节点重放链式法则：$\dfrac{\partial \mathcal{L}}{\partial x} = \dfrac{\partial \mathcal{L}}{\partial z} \cdot \dfrac{\partial z}{\partial x}$ —— 图的每一条边都是你可以单步调试的代码。
+
+### 使用 Stax 编译器（`tp.compile` 与 `tp.compiler.eval_frame`）
+
+`tp.compile` 与 `tp.compiler.eval_frame` 将原生 C++20 `GraphCore` 图 IR 引擎、CPython PEP 523 帧评估、`PyDict_Watch` 亚微秒守卫、零 Python 帧 `CompiledFrameDispatcher`、多子图 `tp.compiler.graph_break()` 分区与 **Stax** 后端（AOTAutograd Min-Cut 重算、单遍流式 CuTeDSL 内核、Triton `max-autotune` GEMM + Epilogue 融合、CUDA Graph Trees、`Unbacked SymInt` 与原生 CUDA C++ Wrapper）融为一体：
+
+```python
+import tensorplay as tp
+import tensorplay.nn.functional as F
+
+# 1. 默认模式 / CUDA Graph Trees（reduce-overhead）用于 LLM / 视觉模型端到端训练
+compiled_train = tp.compile(model, mode="reduce-overhead")
+
+# 2. 原生 PEP 523 帧评估（返回原未包装函数，稳态分发仅 0.71 us）
+@tp.compiler.eval_frame(backend="stax")
+def fast_block(x):
+    return (x * 2.0 + 1.0).relu()
+
+# 3. 真多子图 Graph Break：各纯张量段独立 Stax 融合，反向梯度跨断点无缝贯通
+@tp.compile(backend="stax")
+def train_with_break(x, w1, w2):
+    h = (x @ w1).relu()
+    tp.compiler.graph_break("midpoint")
+    return (h @ w2).sin().sum()
+
+# 4. max-autotune：将 GEMM + bias + 激活/残差直接融合为单个 Triton 内核
+compiled_mlp = tp.compile(
+    lambda x, w, b: F.silu(tp.mm(x, w) + b),
+    mode="max-autotune",
+)
+
+# 5. 动态形状原生 CUDA C++ Wrapper（跨 batch 尺寸零重编译、零 Python 启动开销）
+compiled_cpp = tp.compile(
+    model,
+    dynamic=True,
+    options={"stax.cuda_codegen": True},
+)
+```
+
+对于 BF16 Llama Transformer 层，Stax 将整层压缩为**前向仅 1 个 Triton 核（SwiGLU）+ 反向仅 1 个 Triton 核（SwiGLU bwd）**，配合单遍 CuTeDSL 残差 RMSNorm、零拷贝 FlashAttention `dQKV` 与 `cuBLASLt` `addmm` Epilogue——在 RTX 3090 上同时实现比 PyTorch 2.13 Inductor **更低的峰值显存**与**更快的执行速度**。
 
 ### 定义一个语言模型
 
@@ -595,11 +640,11 @@ out = generate(
 print(out[0].tolist())   # 提示词及其续写
 ```
 
-`GroupedQueryAttention` 让八个 query 头共享两个 KV 头，缓存只需保存全多头模型四分之一的 key/value。缓存本身可替换：`DynamicCache` 逐 token 增长，`StaticCache`、`SlidingWindowCache`、`PagedCache`、`QuantizedCache` 与线性注意力的 `LinearStateCache` 分别覆盖静态分配、窗口上下文、分页服务、量化存储与循环状态。在 `create_empty_cache()` 里挑一个，或者直接传给 `generate`。
+`GroupedQueryAttention` 让八个 query 头共享两个 KV 头，缓存只需保存全多头模型四分之一的 key/value。缓存本身可替换：`DynamicCache` 逐 token 增长，`StaticCache`、`SlidingWindowCache`、`PagedCache`、`QuantizedCache`、`LinearStateCache` 以及基于 GPU 虚拟内存的 **`VMMPagedCache` / `VMMPrefixCache`** 分别覆盖静态分配、窗口上下文、分页服务、量化存储、循环状态，以及 radix-tree 前缀零拷贝共享、页级写时复制（COW）与保持 CUDA Graph 虚拟地址不变的 `suspend()` / `resume()`。在 `create_empty_cache()` 里挑一个，或者直接传给 `generate`。
 
 除 GQA 之外，还可以直接换用 `MultiheadLatentAttention`（低秩潜在 KV 压缩）、`GatedDeltaNet` / `KimiDeltaAttention`（delta 规则线性注意力，每头维护定长循环状态）与 `CompressedSparseAttention`（滑动窗口加压缩 KV 条目，由 lightning indexer 挑选）；`CausalEncoderDecoder` 把解码器摞在编码器之上，构成 encoder–decoder 模型。多进程启动用 `tprun`：以 `--nproc-per-node` 拉起训练脚本副本并接好分布式。
 
-体系化教程——从零开始的线性回归、MNIST CNN 图像分类、自定义数据集、`.mega` + `state_dict` 模型保存与加载——见 [tensorplay.cn](https://www.tensorplay.cn/zh/guide/tutorials)。深度长文，一篇一个支柱——dispatch、autograd 引擎、张量存储、编译器——见[博客系列](docs/blogs/00-index.md)。
+体系化教程——从零开始的线性回归、MNIST CNN 图像分类、自定义数据集、`.mega` + `state_dict` 模型保存与加载——见 [tensorplay.cn](https://www.tensorplay.cn/zh-CN/guide/tutorials)。深度长文，一篇一个支柱——dispatch、autograd 引擎、张量存储、编译器——见[博客系列](docs/blogs/00-index.md)。
 
 ### 可解释性：lumen
 
@@ -642,11 +687,39 @@ trace = ActivationPatching(model).causal_trace(clean_ids, corrupted_ids, target_
   <img src="https://raw.githubusercontent.com/bluemoon-o2/TensorPlay/main/docs/blogs/assets/bench_readme.png" alt="TensorPlay 基准测试：逐算子吞吐分布、后端算子覆盖率、调度开销" width="820">
 </p>
 
-[benchmark/](benchmark/) 套件度量的是一个「可读的框架」要付出什么代价——同时验证正确性。每项对比都在完全相同的初始权重、确定性数据顺序、相同的优化器与批次设置下运行两套运行时；门槛很严：任何计时开始之前，logits 必须在 `allclose` 容差内一致，Top-1 预测必须完全相同。
+[benchmark/](benchmark/) 套件度量的是一个「可读的新一代框架」的真实性能——同时严格验证数值正确性。每项对比都在完全相同的初始权重、确定性数据顺序、相同的优化器与批次设置下运行两套运行时；门槛很严：任何计时开始之前，logits 与梯度必须在 `allclose` / BF16 ULP 容差内一致，Top-1 预测必须完全相同。
 
-- **端到端训练**：ResNet-18 图像分类，覆盖 CPU 与 CUDA、eager 与编译模式（`stax`，原生下沉），报告 train/eval/test 精度与吞吐
-- **微观与子系统**：GEMM、优化器 step、dataloader、序列化、autograd Function 开销、自定义算子调用开销、LLaMA 端到端、MPS 算子延迟
-- **报告**：每个脚本输出 JSON 报告（`--json-out`）——吞吐、延迟分位数、编译开销——可直接绘图并用于[白皮书](docs/whitepaper/main.pdf)评估
+#### 新一代编译器与运行时实测对照（RTX 3090，对比 PyTorch 2.13.0+cu130）
+
+| 基准场景（RTX 3090，除注明外均为 BF16） | TensorPlay | PyTorch 2.13.0+cu130 | 实测结果 |
+|---|---:|---:|---|
+| **4L Llama + LMHead + CE 峰值显存（`B=4, S=512, V=32k`）** | **609.2 MiB** | 644.9 MiB | **省 35.7 MiB（-5.5%）** |
+| **4L Llama + LMHead + CE（`default` 前反向）** | **18.52 ms** | 18.87 ms | **快 1.02×** |
+| **4L Llama + LMHead + CE（`reduce-overhead` 前反向）** | **17.16 ms** | 18.31 ms | **快 1.07×** |
+| **4L Llama + LMHead + CE 冷启动编译（首步）** | **5.46 s** | 6.06 s | **快 1.11×** |
+| **1L Llama Block `B=8`（`default` / `reduce-overhead`）** | **5.69 / 5.52 ms** | 5.85 / 5.92 ms | **快 1.03× / 1.07×** |
+| **LLM CrossEntropy `4096×32000`（`default` 前反向）** | **1.31 ms** | 1.44 ms | **快 1.09×** |
+| **ViT/BERT Block `B=8`（`default` 前反向）** | **1.84 ms** | 1.98 ms | **快 1.07×** |
+| **ResNet-50 Bottleneck `B=32`（`default` 前反向）** | **0.88 ms** | 1.14 ms | **快 1.29×** |
+| **EfficientNet-B0 训练（`reduce-overhead`，FP32）** | **4.17 ms** | 15.26 ms | **快 3.66×** |
+| **2L 残差 GELU MLP（`mode="max-autotune"`，2 核全融合）** | **2.27 ms** | 2.36 ms | **快 1.04×** |
+| **CUDA C++ Wrapper — 10 层短链（`stax.cuda_codegen=True`，FP32）** | **0.131 ms** | 0.146 ms | **快 1.12×** |
+| **CUDA C++ Wrapper — 动态形状 4L MLP（`dynamic=True`，`B=16/64/128`）** | **0.058 ms** | 0.061 ms | **快 1.05×** |
+| **VMM 前缀缓存 4L Llama 推理服务（`B=16, P=4096`）** | **71.8 ms / 24 MiB** | 186.7 ms / 264 MiB | **快 2.60×，KV 显存省 11.0×** |
+| **Unbacked SymInt MoE 训练（`4096×512`，8 专家）** | **3.29 ms** | 4.95 ms（eager） | **快 1.50×** |
+| **Autograd DAG 反向（CPU 200 层链 / CUDA 30 层菱形）** | **0.38 / 0.47 ms** | 1.28 / 0.81 ms | **快 3.39× / 1.73×** |
+| **GraphCore 图引擎（`SubgraphMatcher` / `ShapeEnv` / 构建+DCE+lint）** | **0.078 / 0.145 / 3.72 ms** | 1.532 / 0.556 / 8.33 ms（`torch.fx`） | **快 19.76× / 3.85× / 2.24×** |
+| **守卫单次校验（`GuardEvaluator` + `PyDict_Watch` vs Dynamo）** | **0.034 us** | 0.185 us（`RootGuardManager`） | **快 5.43×** |
+| **PEP 523 `eval_frame` / `CompiledFrameDispatcher` 稳态分发** | **0.715 / 1.255 us** | 7.710 / 9.090 us（`TorchDynamo`） | **快 10.79× / 7.24×** |
+| **冷启动编译延迟（单图 / 2 子图 Graph Break）** | **0.956 / 1.378 ms** | 19.698 / 43.311 ms（`TorchDynamo`） | **快 20.61× / 31.44×** |
+| **2 子图 Graph Break CUDA 推理 / 训练前反向** | **0.032 / 0.223 ms** | 0.040 / 0.517 ms（`Inductor`） | **快 1.25× / 2.31×** |
+
+> [!NOTE]
+> 完整测试方法、数值精度容差、回归记录与硬件覆盖范围（Hopper `sm90`/Blackwell `sm100` 原生 FA3/FP8 及真实多卡集群实测需在对应硬件环境运行）详见 [`devdoc/upgrade_to_v2/status.md`](devdoc/upgrade_to_v2/status.md)。
+
+- **端到端训练与推理服务**：Llama / ViT / ResNet-18 / EfficientNet / Swin-T / MoE / VMM 前缀缓存 LLM 推理服务，覆盖 CPU 与 CUDA、eager 与编译模式（`stax`，原生下沉）
+- **微观与子系统**：GEMM（`cuBLASLt` 与 Triton）、FlashAttention（`dQKV` / 分页 / 滑动窗口 / softcap）、复数线性代数（`cuSOLVER`）、优化器 step、dataloader、序列化、autograd DAG 开销、自定义算子调度、MPS 算子延迟
+- **报告**：每个脚本输出 JSON 报告（`--json-out`）——吞吐、延迟分位数、峰值显存、编译开销——可直接绘图并用于[白皮书](docs/whitepaper/main.pdf)评估
 
 指标内核在可能处使用融合归约。在 CPU（AVX2，8 线程）上，部分回归指标以明显优势超过参考实现：
 
@@ -674,8 +747,10 @@ CI 会在每个 PR 和 main 推送上构建完整 wheel 矩阵（Python 3.11–3
 
 ## 资源
 
-- **文档：** [tensorplay.cn](https://www.tensorplay.cn/)
-- **教程：** [tensorplay.cn/zh/guide/tutorials](https://www.tensorplay.cn/zh/guide/tutorials)
+- **官网：** [tensorplay.cn](https://www.tensorplay.cn/zh-CN/)
+- **文档：** [tensorplay.cn/docs](https://www.tensorplay.cn/docs/)
+- **教程：** [tensorplay.cn/zh-CN/guide/tutorials](https://www.tensorplay.cn/zh-CN/guide/tutorials)
+- **MegaHub：** [mega.tensorplay.cn](https://mega.tensorplay.cn/)
 - **白皮书：** [docs/whitepaper/main.pdf](docs/whitepaper/main.pdf) —— 全栈剖析，附 `path:line` 引用
 - **博客：** [docs/blogs](docs/blogs/00-index.md) —— 一篇一个支柱
 - **基准测试：** [benchmark/](benchmark/)
@@ -726,18 +801,18 @@ TensorPlay 采用 [Apache 2.0 许可证](LICENSE)。
     </tr>
 </table>
 
-### 生态
+### TensorPlay Mega 生态
 
-TensorPlay 是一个开源生态的核心。每个项目负责一层，并且每一层都复用同一套张量运行时、dispatcher 和 kernel，而不是各自再实现一个引擎——因此训练、推理与后训练共享同一套算子语义。
+TensorPlay 是 **TensorPlay Mega** 开放全栈的底层核心。每个项目负责一层，并且每一层都复用同一套张量运行时、dispatcher 和 kernel，而不是各自再实现一个引擎——因此训练、强化学习与推理在 11 类算力硬件上共享同一套算子语义。
 
 | 层 | 项目 | 负责什么 |
 | --- | --- | --- |
 | **张量与内核核心** | **TensorPlay**（本仓库） | 张量运行时、dispatcher、kernel、autograd（TPX）、编译器（Stax）、十一家后端 |
 | **训练内核** | **[megaTrain](https://github.com/ohtensorplay/megatrain)** | 优化器、FSDP / compile / AMP、梯度累积与裁剪、token 打包、checkpoint 与 RNG 恢复、CE/KL 目标 |
-| **推理与服务** | **[MegaLM](https://github.com/ohtensorplay/megalm)** | 连续批处理、分页与前缀 KV cache、量化 KV、多 LoRA、OpenAI/Anthropic 兼容服务 |
+| **推理与服务** | **[MegaInfer](https://github.com/ohtensorplay/megainfer)** | 连续批处理、分页与前缀 KV cache、量化 KV、多 LoRA、OpenAI/Anthropic 兼容服务 |
 | **RL 后训练** | **[megaRL](https://github.com/ohtensorplay/megarl)** | 异步控制面、token 级策略版本、增量权重同步、GRPO / PPO / DPO、agentic 与扩散语言模型 RL |
-| **Hub 与序列化** | **[megatensors](https://github.com/ohtensorplay/megatensors)** | `.mega` checkpoint、`mega://` 加载、分片流式载入、签名产物 |
-| **可观测性** | **[tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)** | Prometheus 指标、OTLP 链路、日志与训练 tracker，MegaLM 与 megaRL 共享 |
+| **Hub 与序列化** | **[MegaHub](https://mega.tensorplay.cn/)** · **[megatensors](https://github.com/ohtensorplay/megatensors)** | 开放模型与体验社区、`.mega` checkpoint、`mega://` 加载、分片流式载入、签名产物 |
+| **可观测性** | **[tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)** | Prometheus 指标、OTLP 链路、日志、证据锁与训练 tracker，MegaInfer、megaTrain 与 megaRL 共享 |
 | **编译后端** | **[tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt)** | 通过 `tp.compile(backend="tensorrt")` 下沉到 TensorRT |
 | **设备插件** | **[tensorplay-mlu](https://github.com/ohtensorplay/tensorplay-mlu)** · **[tensorplay-npu](https://github.com/ohtensorplay/tensorplay-npu)** · **[tensorplay-musa](https://github.com/ohtensorplay/tensorplay-musa)** · **[tensorplay-gcu](https://github.com/ohtensorplay/tensorplay-gcu)** | 基于 `PrivateUse1` 槽位的树外加速后端 |
 | **领域栈** | `tensorplay.snn` · `tensorplay.quantum` · `tensorplay.audio` · `tensorplay.lumen` · `tensorplay.metrics` | 脉冲网络、量子模拟、音频、可解释性、指标 |
