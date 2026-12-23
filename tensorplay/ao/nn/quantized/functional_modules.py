@@ -12,7 +12,7 @@ from tensorplay import nn
 
 from . import functional as F
 
-__all__ = ["FloatFunctional", "QFunctional", "FXFloatFunctional"]
+__all__ = ["FloatFunctional", "QFunctional", "GraphFloatFunctional"]
 
 
 class FloatFunctional(nn.Module):
@@ -119,5 +119,5 @@ class QFunctional(nn.Module):
         return self.add(x, y)
 
 
-class FXFloatFunctional(FloatFunctional):
+class GraphFloatFunctional(FloatFunctional):
     """Floating operation wrappers for graph-captured workflows."""

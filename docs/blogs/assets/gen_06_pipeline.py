@@ -8,7 +8,7 @@ def main():
     fig, ax=plt.subplots(figsize=(12,4.5)); ax.set_xlim(0,12); ax.set_ylim(0,4.5); ax.axis("off")
     fig.patch.set_facecolor("#fbfbfd"); ax.set_facecolor("#fbfbfd")
     # Stage 1 Capture
-    box(ax,0.5,2.8,3.2,1.2,"Stage 1  Capture\nTracer + Proxy\nPython fn -> FX Graph", "#e3f2fd","#0d47a1",7)
+    box(ax,0.5,2.8,3.2,1.2,"Stage 1  Capture\nTracer + Proxy\nPython fn -> Graph IR", "#e3f2fd","#0d47a1",7)
     ax.text(2.1,2.55,"tensorplay/graph", ha="center", fontsize=5, color="#1565c0", family="monospace")
     # Stage 2 Host
     box(ax,4.3,2.8,3.4,1.2,"Stage 2  Host (_stax)\nPassManager (5 passes)\nGuardChain + scheduler", "#fff3e0","#e65100",7)

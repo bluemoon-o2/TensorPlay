@@ -53,13 +53,13 @@ _T = TypeVar("_T")
 _U = TypeVar("_U")
 
 
-remote_fx_cache_get_timed = functools.partial(
+remote_graph_cache_get_timed = functools.partial(
     timed_block,
-    "FbRemoteFxGraphCache.get",
+    "FbRemoteGraphCache.get",
 )
-remote_fx_cache_put_timed = functools.partial(
+remote_graph_cache_put_timed = functools.partial(
     timed_block,
-    "FbRemoteFxGraphCache.put",
+    "FbRemoteGraphCache.put",
 )
 
 
@@ -383,7 +383,7 @@ class RemoteBundledAutotuneCache(RedisRemoteCache):
     pass
 
 
-class RemoteFxGraphCache(RedisRemoteCache):
+class RemoteGraphCache(RedisRemoteCache):
     pass
 
 

@@ -77,7 +77,7 @@ def _shape_to_offset(shape, device: tp.device):
 
 
 def replace_random_passes(gm: GraphModule):
-    """Modify the given FX graph to use backend-native random ops"""
+    """Modify the given Graph IR to use backend-native random ops"""
     if config.fallback_random:
         return 0
 

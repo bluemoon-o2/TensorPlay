@@ -286,6 +286,7 @@ Tensor view_kernel_cuda(const Tensor& self, const std::vector<int64_t>& shape) {
                impl->storage_offset());
     out.unsafeGetTensorImpl()->share_version_counter(*impl);
     if (impl->has_quantizer()) out.impl()->set_quantizer(impl->quantizer());
+    if (impl->is_conj()) out.unsafeGetTensorImpl()->set_conj(true);
     return out;
 }
 

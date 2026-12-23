@@ -92,6 +92,158 @@ __global__ void int_mm_kernel(int64_t M, int64_t K, int64_t N,
 }
 
 // ---------------------------------------------------------------------------
+// Narrow-batch DP4A warp-per-row int8 x int8 GEMV (M <= 16).
+//
+// Consumes `a` [M, K] row-major and `b_t` [N, K] row-major (the underlying
+// storage of a live transposed [K, N] weight view), eliminating the 16 MB
+// transpose copy and replacing the naive 16x16 fallback for decode shapes.
+// Each warp owns kCols output rows and streams 16 int8 elements per lane per
+// iteration using four __dp4a instructions.
+// ---------------------------------------------------------------------------
+
+constexpr int kInt8GemvWarpsPerBlock = 8;
+constexpr int kInt8GemvColsPerWarp = 4;
+
+__device__ __forceinline__ int32_t dp4a_s8(int32_t a, int32_t b, int32_t c) {
+#if !defined(USE_ROCM) && (__CUDA_ARCH__ >= 610)
+    return __dp4a(a, b, c);
+#else
+    const int8_t a0 = static_cast<int8_t>(a & 0xff);
+    const int8_t a1 = static_cast<int8_t>((a >> 8) & 0xff);
+    const int8_t a2 = static_cast<int8_t>((a >> 16) & 0xff);
+    const int8_t a3 = static_cast<int8_t>((a >> 24) & 0xff);
+    const int8_t b0 = static_cast<int8_t>(b & 0xff);
+    const int8_t b1 = static_cast<int8_t>((b >> 8) & 0xff);
+    const int8_t b2 = static_cast<int8_t>((b >> 16) & 0xff);
+    const int8_t b3 = static_cast<int8_t>((b >> 24) & 0xff);
+    return c + static_cast<int32_t>(a0) * b0 + static_cast<int32_t>(a1) * b1 +
+           static_cast<int32_t>(a2) * b2 + static_cast<int32_t>(a3) * b3;
+#endif
+}
+
+template <int kRows, int kCols>
+__global__ void int8_dp4a_gemv_kernel(int64_t K, int64_t N,
+                                      const int8_t* __restrict__ a,
+                                      const int8_t* __restrict__ b_rowmajor,
+                                      int32_t* __restrict__ c) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int64_t col_base =
+        (static_cast<int64_t>(blockIdx.x) * kInt8GemvWarpsPerBlock + warp) *
+        kCols;
+    if (col_base >= N) return;
+
+    const int64_t npackets = K >> 4;  // 16 int8 elements per uint4 packet
+    const uint4* __restrict__ b_rows[kCols];
+#pragma unroll
+    for (int col = 0; col < kCols; ++col) {
+        const int64_t owner = (col_base + col < N) ? (col_base + col) : col_base;
+        b_rows[col] = reinterpret_cast<const uint4*>(b_rowmajor + owner * K);
+    }
+
+    int32_t acc[kCols][kRows];
+#pragma unroll
+    for (int col = 0; col < kCols; ++col) {
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            acc[col][r] = 0;
+        }
+    }
+
+    for (int64_t p = lane; p < npackets; p += 32) {
+        uint4 bv[kCols];
+#pragma unroll
+        for (int col = 0; col < kCols; ++col) {
+            bv[col] = b_rows[col][p];
+        }
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            const uint4 av = reinterpret_cast<const uint4*>(a + r * K)[p];
+#pragma unroll
+            for (int col = 0; col < kCols; ++col) {
+                int32_t s = acc[col][r];
+                s = dp4a_s8(static_cast<int32_t>(av.x),
+                            static_cast<int32_t>(bv[col].x), s);
+                s = dp4a_s8(static_cast<int32_t>(av.y),
+                            static_cast<int32_t>(bv[col].y), s);
+                s = dp4a_s8(static_cast<int32_t>(av.z),
+                            static_cast<int32_t>(bv[col].z), s);
+                s = dp4a_s8(static_cast<int32_t>(av.w),
+                            static_cast<int32_t>(bv[col].w), s);
+                acc[col][r] = s;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int col = 0; col < kCols; ++col) {
+        const int64_t owner = col_base + col;
+        if (owner >= N) continue;
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            int32_t total = acc[col][r];
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                total += __shfl_down_sync(0xffffffffu, total, offset);
+            }
+            if (lane == 0) {
+                c[static_cast<int64_t>(r) * N + owner] = total;
+            }
+        }
+    }
+}
+
+template <int kRows>
+void launch_int8_dp4a_rows(int64_t K, int64_t N, const int8_t* a,
+                           const int8_t* b_rowmajor, int32_t* c,
+                           cudaStream_t stream) {
+    constexpr int kCols = kInt8GemvColsPerWarp;
+    constexpr int kColsPerBlock = kInt8GemvWarpsPerBlock * kCols;
+    const dim3 block(kInt8GemvWarpsPerBlock * 32);
+    const dim3 grid(static_cast<unsigned>((N + kColsPerBlock - 1) / kColsPerBlock));
+    int8_dp4a_gemv_kernel<kRows, kCols><<<grid, block, 0, stream>>>(
+        K, N, a, b_rowmajor, c);
+}
+
+bool try_int8_dp4a_gemv(const Tensor& lhs, const Tensor& mat2, Tensor& out) {
+    const int64_t M = lhs.size(0);
+    const int64_t K = lhs.size(1);
+    const int64_t N = mat2.size(1);
+    if (M < 1 || M > 16 || (K % 16) != 0 || K == 0 || N == 0) return false;
+    const void* a_ptr = lhs.data_ptr();
+    const void* b_ptr = mat2.data_ptr();
+    if (((reinterpret_cast<uintptr_t>(a_ptr) |
+          reinterpret_cast<uintptr_t>(b_ptr)) &
+         15u) != 0) {
+        return false;
+    }
+    const auto* a = static_cast<const int8_t*>(a_ptr);
+    const auto* b = static_cast<const int8_t*>(b_ptr);
+    auto* c = out.data_ptr<int32_t>();
+    cudaStream_t stream = getCurrentCUDAStream().stream();
+    switch (M) {
+        case 1: launch_int8_dp4a_rows<1>(K, N, a, b, c, stream); break;
+        case 2: launch_int8_dp4a_rows<2>(K, N, a, b, c, stream); break;
+        case 3: launch_int8_dp4a_rows<3>(K, N, a, b, c, stream); break;
+        case 4: launch_int8_dp4a_rows<4>(K, N, a, b, c, stream); break;
+        case 5: launch_int8_dp4a_rows<5>(K, N, a, b, c, stream); break;
+        case 6: launch_int8_dp4a_rows<6>(K, N, a, b, c, stream); break;
+        case 7: launch_int8_dp4a_rows<7>(K, N, a, b, c, stream); break;
+        case 8: launch_int8_dp4a_rows<8>(K, N, a, b, c, stream); break;
+        case 9: launch_int8_dp4a_rows<9>(K, N, a, b, c, stream); break;
+        case 10: launch_int8_dp4a_rows<10>(K, N, a, b, c, stream); break;
+        case 11: launch_int8_dp4a_rows<11>(K, N, a, b, c, stream); break;
+        case 12: launch_int8_dp4a_rows<12>(K, N, a, b, c, stream); break;
+        case 13: launch_int8_dp4a_rows<13>(K, N, a, b, c, stream); break;
+        case 14: launch_int8_dp4a_rows<14>(K, N, a, b, c, stream); break;
+        case 15: launch_int8_dp4a_rows<15>(K, N, a, b, c, stream); break;
+        default: launch_int8_dp4a_rows<16>(K, N, a, b, c, stream); break;
+    }
+    TP_INT_MM_CHECK(cudaGetLastError());
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // cuBLASLt int8 tensor-core path.
 //
 // The row-major product C_r(M,N) = A_r(M,K) * B_r(K,N) is expressed in
@@ -398,6 +550,10 @@ void int_mm_impl(const Tensor& self, const Tensor& mat2, Tensor& out) {
     const bool mat2_is_transposed_view =
         !mat2.is_contiguous() && mat2.dim() == 2 &&
         mat2.stride(0) == 1 && mat2.stride(1) == K;
+    if (self.dtype() == DType::Int8 && mat2_is_transposed_view &&
+        M <= 16 && try_int8_dp4a_gemv(lhs, mat2, out)) {
+        return;
+    }
     if (self.dtype() == DType::Int8 && mat2_is_transposed_view &&
         use_int8_tensor_cores(M, K, N) &&
         int8_gemm_transposed_ex(lhs, mat2, out)) {

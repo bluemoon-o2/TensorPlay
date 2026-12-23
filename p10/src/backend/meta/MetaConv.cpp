@@ -57,6 +57,10 @@ Tensor conv2d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bi
         convolution::conv_output_spatial_sizes(input, weight, stride, padding, dilation);
     std::vector<int64_t> out{input.size(0), weight.size(0)};
     out.insert(out.end(), spatial.begin(), spatial.end());
+    if (input.is_contiguous(MemoryFormat::ChannelsLast) ||
+        weight.is_contiguous(MemoryFormat::ChannelsLast)) {
+        return empty_meta_channels_last(out, input.dtype(), input.device());
+    }
     return empty_meta(out, input.dtype(), input.device());
 }
 
@@ -89,6 +93,10 @@ Tensor conv3d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bi
         convolution::conv_output_spatial_sizes(input, weight, stride, padding, dilation);
     std::vector<int64_t> out{input.size(0), weight.size(0)};
     out.insert(out.end(), spatial.begin(), spatial.end());
+    if (input.is_contiguous(MemoryFormat::ChannelsLast3d) ||
+        weight.is_contiguous(MemoryFormat::ChannelsLast3d)) {
+        return empty_meta_channels_last(out, input.dtype(), input.device());
+    }
     return empty_meta(out, input.dtype(), input.device());
 }
 
@@ -140,8 +148,12 @@ Tensor conv_transpose2d_kernel(const Tensor& input, const Tensor& weight,
         TP_THROW(RuntimeError,
                  "conv_transpose2d: Calculated output size is too small");
     }
-    return empty_meta({input.size(0), out_channels, h_out, w_out},
-                      input.dtype(), input.device());
+    const std::vector<int64_t> out_shape{input.size(0), out_channels, h_out, w_out};
+    if (input.is_contiguous(MemoryFormat::ChannelsLast) ||
+        weight.is_contiguous(MemoryFormat::ChannelsLast)) {
+        return empty_meta_channels_last(out_shape, input.dtype(), input.device());
+    }
+    return empty_meta(out_shape, input.dtype(), input.device());
 }
 
 // The one-dimensional transposed convolution runs on the two-dimensional one
@@ -216,8 +228,12 @@ Tensor conv_transpose3d_kernel(const Tensor& input, const Tensor& weight,
         TP_THROW(RuntimeError,
                  "conv_transpose3d: Calculated output size is too small");
     }
-    return empty_meta({input.size(0), out_channels, d_out, h_out, w_out},
-                      input.dtype(), input.device());
+    const std::vector<int64_t> out_shape{input.size(0), out_channels, d_out, h_out, w_out};
+    if (input.is_contiguous(MemoryFormat::ChannelsLast3d) ||
+        weight.is_contiguous(MemoryFormat::ChannelsLast3d)) {
+        return empty_meta_channels_last(out_shape, input.dtype(), input.device());
+    }
+    return empty_meta(out_shape, input.dtype(), input.device());
 }
 
 // ---------------------------------------------------------------------------
@@ -284,18 +300,84 @@ std::tuple<Tensor, Tensor, Tensor> convolution_backward_overrideable_meta(
     Tensor grad_weight;
     Tensor grad_bias;
     if (want.input) {
-        grad_input = empty_meta(shape_of(input), grad_output.dtype(),
-                                grad_output.device());
+        grad_input = empty_meta_like_layout(input, grad_output.dtype());
     }
     if (want.weight) {
-        grad_weight = empty_meta(shape_of(weight), grad_output.dtype(),
-                                 grad_output.device());
+        grad_weight = empty_meta_like_layout(weight, grad_output.dtype());
     }
     if (want.bias) {
         grad_bias = empty_meta({grad_output.size(1)}, grad_output.dtype(),
                                grad_output.device());
     }
     return {grad_input, grad_weight, grad_bias};
+}
+
+std::tuple<Tensor, Tensor, Tensor> convolution_backward_meta(
+    const Tensor& grad_output, const Tensor& input, const Tensor& weight,
+    const std::optional<std::vector<int64_t>>& /*bias_sizes*/,
+    const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation, bool transposed,
+    const std::vector<int64_t>& output_padding, int64_t groups,
+    const std::vector<bool>& output_mask) {
+    return convolution_backward_overrideable_meta(
+        grad_output, input, weight, stride, padding, dilation, transposed,
+        output_padding, groups, output_mask);
+}
+
+Tensor conv_grad_input_meta(const Tensor& grad_output, const Tensor& input,
+                            const Tensor& /*weight*/,
+                            const std::vector<int64_t>& /*stride*/,
+                            const std::vector<int64_t>& /*padding*/,
+                            const std::vector<int64_t>& /*dilation*/,
+                            int64_t /*groups*/) {
+    return empty_meta_like_layout(input, grad_output.dtype());
+}
+
+Tensor conv_grad_weight_meta(const Tensor& grad_output, const Tensor& /*input*/,
+                             const Tensor& weight,
+                             const std::vector<int64_t>& /*stride*/,
+                             const std::vector<int64_t>& /*padding*/,
+                             const std::vector<int64_t>& /*dilation*/,
+                             int64_t /*groups*/) {
+    return empty_meta_like_layout(weight, grad_output.dtype());
+}
+
+Tensor conv_grad_bias_meta(const Tensor& grad_output, const Tensor& /*input*/,
+                           const Tensor& /*weight*/,
+                           const std::vector<int64_t>& /*stride*/,
+                           const std::vector<int64_t>& /*padding*/,
+                           const std::vector<int64_t>& /*dilation*/,
+                           int64_t /*groups*/) {
+    return empty_meta({grad_output.size(1)}, grad_output.dtype(),
+                      grad_output.device());
+}
+
+Tensor conv_transpose_grad_input_meta(
+    const Tensor& grad_output, const Tensor& input, const Tensor& /*weight*/,
+    const std::vector<int64_t>& /*stride*/,
+    const std::vector<int64_t>& /*padding*/,
+    const std::vector<int64_t>& /*output_padding*/, int64_t /*groups*/,
+    const std::vector<int64_t>& /*dilation*/) {
+    return empty_meta_like_layout(input, grad_output.dtype());
+}
+
+Tensor conv_transpose_grad_weight_meta(
+    const Tensor& grad_output, const Tensor& /*input*/, const Tensor& weight,
+    const std::vector<int64_t>& /*stride*/,
+    const std::vector<int64_t>& /*padding*/,
+    const std::vector<int64_t>& /*output_padding*/, int64_t /*groups*/,
+    const std::vector<int64_t>& /*dilation*/) {
+    return empty_meta_like_layout(weight, grad_output.dtype());
+}
+
+Tensor conv_transpose_grad_bias_meta(
+    const Tensor& grad_output, const Tensor& /*input*/,
+    const Tensor& /*weight*/, const std::vector<int64_t>& /*stride*/,
+    const std::vector<int64_t>& /*padding*/,
+    const std::vector<int64_t>& /*output_padding*/, int64_t /*groups*/,
+    const std::vector<int64_t>& /*dilation*/) {
+    return empty_meta({grad_output.size(1)}, grad_output.dtype(),
+                      grad_output.device());
 }
 } // anonymous namespace
 TENSORPLAY_LIBRARY_IMPL(Meta, MetaConv) {
@@ -305,8 +387,27 @@ TENSORPLAY_LIBRARY_IMPL(Meta, MetaConv) {
     m.impl("conv_transpose1d", conv_transpose1d_kernel);
     m.impl("conv_transpose2d", conv_transpose2d_kernel);
     m.impl("conv_transpose3d", conv_transpose3d_kernel);
+    m.impl("conv1d_grad_input", conv_grad_input_meta);
+    m.impl("conv1d_grad_weight", conv_grad_weight_meta);
+    m.impl("conv1d_grad_bias", conv_grad_bias_meta);
+    m.impl("conv2d_grad_input", conv_grad_input_meta);
+    m.impl("conv2d_grad_weight", conv_grad_weight_meta);
+    m.impl("conv2d_grad_bias", conv_grad_bias_meta);
+    m.impl("conv3d_grad_input", conv_grad_input_meta);
+    m.impl("conv3d_grad_weight", conv_grad_weight_meta);
+    m.impl("conv3d_grad_bias", conv_grad_bias_meta);
+    m.impl("conv_transpose1d_grad_input", conv_transpose_grad_input_meta);
+    m.impl("conv_transpose1d_grad_weight", conv_transpose_grad_weight_meta);
+    m.impl("conv_transpose1d_grad_bias", conv_transpose_grad_bias_meta);
+    m.impl("conv_transpose2d_grad_input", conv_transpose_grad_input_meta);
+    m.impl("conv_transpose2d_grad_weight", conv_transpose_grad_weight_meta);
+    m.impl("conv_transpose2d_grad_bias", conv_transpose_grad_bias_meta);
+    m.impl("conv_transpose3d_grad_input", conv_transpose_grad_input_meta);
+    m.impl("conv_transpose3d_grad_weight", conv_transpose_grad_weight_meta);
+    m.impl("conv_transpose3d_grad_bias", conv_transpose_grad_bias_meta);
     m.impl("convolution", convolution_meta);
     m.impl("convolution_overrideable", convolution_meta);
+    m.impl("convolution_backward", convolution_backward_meta);
     m.impl("convolution_backward_overrideable",
            convolution_backward_overrideable_meta);
 }

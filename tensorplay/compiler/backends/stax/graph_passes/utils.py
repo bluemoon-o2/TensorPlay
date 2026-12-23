@@ -57,8 +57,8 @@ class BitsetAncestors:
         bits & -bits = 0b0100  -> idx 2 -> yield c, clear: 0b0000
 
     Args:
-        nodes: topologically sorted list of FX nodes.
-        extra_inputs: optional additional edges beyond the FX graph
+        nodes: topologically sorted list of graph nodes.
+        extra_inputs: optional additional edges beyond the Graph IR
             (e.g. hiding-interval deps in the overlap bucketer).
     """
 
@@ -210,7 +210,7 @@ def _stable_topological_sort_impl(
                 raise AssertionError("output nodes should have no users")
             continue
 
-        # node._input_nodes is maintained by FX and already contains the
+        # node._input_nodes is maintained by Graph and already contains the
         # unique set of input nodes — avoid rebuilding it via map_arg.
         if has_additional_deps:
             deps = _get_flat_args_unique(node, node_to_additional_deps)

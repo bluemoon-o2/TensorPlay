@@ -340,68 +340,291 @@ bool gemv_k_aligned16(const void* a, const void* b) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// Wide-batch weight-only path.
+// Narrow-batch BF16/FP16-native int8 weight-only GEMV (B <= 16).
 //
-// Below a few rows one block per output column is the right shape: the weight
-// streams once and every column is independent.  A wide batch breaks that
-// shape -- each column would walk the whole activation matrix, the tensor
-// cores would stay idle, and the product would run at a few percent of the
-// machine.  Above the row threshold the weight goes out as a bf16 tile (the
-// dequantized value the narrow path forms in registers anyway) and the product
-// is handed to the BLAS library, which saturates the cores.
+// Reads activations directly in BF16/FP16 without FP32 staging and streams
+// 16 int8 weights per lane per warp step across 4 output columns, accumulating
+// in FP32 and writing BF16/FP16 directly.
 // ---------------------------------------------------------------------------
-constexpr int64_t kWideInt8MinRows = 32;
-constexpr int64_t kWideInt8ChunkN = 2048;
+constexpr int kInt8HalfWarpsPerBlock = 8;
+constexpr int kInt8HalfColsPerWarp = 4;
 
+template <bool kBFloat16>
+__device__ __forceinline__ float halfLo(uint32_t word) {
+    if constexpr (kBFloat16) {
+        return __uint_as_float((word & 0xffffu) << 16);
+    } else {
+        return __half2float(
+            __ushort_as_half(static_cast<unsigned short>(word & 0xffffu)));
+    }
+}
+
+template <bool kBFloat16>
+__device__ __forceinline__ float halfHi(uint32_t word) {
+    if constexpr (kBFloat16) {
+        return __uint_as_float(word & 0xffff0000u);
+    } else {
+        return __half2float(
+            __ushort_as_half(static_cast<unsigned short>(word >> 16)));
+    }
+}
+
+template <bool kBFloat16>
+__device__ __forceinline__ uint16_t packHalfOut(float value) {
+    if constexpr (kBFloat16) {
+        uint32_t bits = __float_as_uint(value);
+        bits += 0x7fffu + ((bits >> 16) & 1u);
+        return static_cast<uint16_t>(bits >> 16);
+    } else {
+        return __half_as_ushort(__float2half(value));
+    }
+}
+
+template <bool kBFloat16, int kRows, int kCols>
+__global__ void int8pack_half_gemv_kernel(uint16_t* __restrict__ out,
+                                          const int8_t* __restrict__ w,
+                                          const uint16_t* __restrict__ x,
+                                          const float* __restrict__ scales,
+                                          int64_t K, int64_t N) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int64_t col_base =
+        (static_cast<int64_t>(blockIdx.x) * kInt8HalfWarpsPerBlock + warp) *
+        kCols;
+    if (col_base >= N) return;
+
+    const int64_t npackets = K >> 4;
+    const uint4* __restrict__ w_rows[kCols];
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+        const int64_t owner = (col_base + c < N) ? (col_base + c) : col_base;
+        w_rows[c] = reinterpret_cast<const uint4*>(w + owner * K);
+    }
+
+    float acc[kCols][kRows];
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) acc[c][r] = 0.0f;
+    }
+
+    for (int64_t p = lane; p < npackets; p += 32) {
+        uint32_t wwords[kCols][4];
+#pragma unroll
+        for (int c = 0; c < kCols; ++c) {
+            const uint4 raw = w_rows[c][p];
+            wwords[c][0] = raw.x;
+            wwords[c][1] = raw.y;
+            wwords[c][2] = raw.z;
+            wwords[c][3] = raw.w;
+        }
+        const int64_t k_off = p << 4;
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            const uint4 x0 = *reinterpret_cast<const uint4*>(
+                x + static_cast<int64_t>(r) * K + k_off);
+            const uint4 x1 = *reinterpret_cast<const uint4*>(
+                x + static_cast<int64_t>(r) * K + k_off + 8);
+            float xv[16];
+            xv[0] = halfLo<kBFloat16>(x0.x);
+            xv[1] = halfHi<kBFloat16>(x0.x);
+            xv[2] = halfLo<kBFloat16>(x0.y);
+            xv[3] = halfHi<kBFloat16>(x0.y);
+            xv[4] = halfLo<kBFloat16>(x0.z);
+            xv[5] = halfHi<kBFloat16>(x0.z);
+            xv[6] = halfLo<kBFloat16>(x0.w);
+            xv[7] = halfHi<kBFloat16>(x0.w);
+            xv[8] = halfLo<kBFloat16>(x1.x);
+            xv[9] = halfHi<kBFloat16>(x1.x);
+            xv[10] = halfLo<kBFloat16>(x1.y);
+            xv[11] = halfHi<kBFloat16>(x1.y);
+            xv[12] = halfLo<kBFloat16>(x1.z);
+            xv[13] = halfHi<kBFloat16>(x1.z);
+            xv[14] = halfLo<kBFloat16>(x1.w);
+            xv[15] = halfHi<kBFloat16>(x1.w);
+
+#pragma unroll
+            for (int c = 0; c < kCols; ++c) {
+                float s = acc[c][r];
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint32_t q = wwords[c][g];
+                    s = fmaf(static_cast<float>(static_cast<int8_t>(q & 0xffu)),
+                             xv[g * 4 + 0], s);
+                    s = fmaf(static_cast<float>(
+                                 static_cast<int8_t>((q >> 8) & 0xffu)),
+                             xv[g * 4 + 1], s);
+                    s = fmaf(static_cast<float>(
+                                 static_cast<int8_t>((q >> 16) & 0xffu)),
+                             xv[g * 4 + 2], s);
+                    s = fmaf(static_cast<float>(
+                                 static_cast<int8_t>((q >> 24) & 0xffu)),
+                             xv[g * 4 + 3], s);
+                }
+                acc[c][r] = s;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+        const int64_t owner = col_base + c;
+        if (owner >= N) continue;
+        const float sc = __ldg(scales + owner);
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            float total = acc[c][r];
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                total += __shfl_down_sync(0xffffffffu, total, offset);
+            }
+            if (lane == 0) {
+                out[static_cast<int64_t>(r) * N + owner] =
+                    packHalfOut<kBFloat16>(total * sc);
+            }
+        }
+    }
+}
+
+template <bool kBFloat16, int kRows>
+void launch_int8pack_half_rows(uint16_t* out, const int8_t* w,
+                               const uint16_t* x, const float* scales,
+                               int64_t K, int64_t N, cudaStream_t stream) {
+    constexpr int kCols = kInt8HalfColsPerWarp;
+    constexpr int kColsPerBlock = kInt8HalfWarpsPerBlock * kCols;
+    const dim3 block(kInt8HalfWarpsPerBlock * 32);
+    const dim3 grid(static_cast<unsigned>((N + kColsPerBlock - 1) / kColsPerBlock));
+    int8pack_half_gemv_kernel<kBFloat16, kRows, kCols>
+        <<<grid, block, 0, stream>>>(out, w, x, scales, K, N);
+}
+
+template <bool kBFloat16>
+void launch_int8pack_half_gemv(uint16_t* out, const int8_t* w,
+                               const uint16_t* x, const float* scales,
+                               int64_t B, int64_t K, int64_t N,
+                               cudaStream_t stream) {
+    int64_t r0 = 0;
+    while (r0 < B) {
+        const int64_t rem = B - r0;
+        const int64_t step = (rem >= 8) ? 8 : (rem >= 4) ? 4 : (rem >= 2) ? 2 : 1;
+        uint16_t* o_sub = out + r0 * N;
+        const uint16_t* x_sub = x + r0 * K;
+        if (step == 8) launch_int8pack_half_rows<kBFloat16, 8>(o_sub, w, x_sub, scales, K, N, stream);
+        else if (step == 4) launch_int8pack_half_rows<kBFloat16, 4>(o_sub, w, x_sub, scales, K, N, stream);
+        else if (step == 2) launch_int8pack_half_rows<kBFloat16, 2>(o_sub, w, x_sub, scales, K, N, stream);
+        else launch_int8pack_half_rows<kBFloat16, 1>(o_sub, w, x_sub, scales, K, N, stream);
+        r0 += step;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wide-batch weight-only path.
+// ---------------------------------------------------------------------------
+constexpr int64_t kWideInt8MinRows = 17;
+constexpr int64_t kWideInt8ChunkN = 4096;
+
+template <typename HalfT>
+__device__ __forceinline__ HalfT floatToHalfT(float v);
+
+template <>
+__device__ __forceinline__ __nv_bfloat16 floatToHalfT<__nv_bfloat16>(float v) {
+    return __float2bfloat16(v);
+}
+
+template <>
+__device__ __forceinline__ __half floatToHalfT<__half>(float v) {
+    return __float2half(v);
+}
+
+template <typename HalfT>
+__global__ void int8_dequant_rows_vec16_kernel(
+    const int8_t* __restrict__ w, const float* __restrict__ scales,
+    int64_t n0, int64_t rows, int64_t K, HalfT* __restrict__ dst) {
+    const int64_t k_packs = K >> 4;
+    const int64_t total_packs = rows * k_packs;
+    const uint4* w_vec = reinterpret_cast<const uint4*>(w + n0 * K);
+    uint4* dst_vec = reinterpret_cast<uint4*>(dst);
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total_packs;
+         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t r = idx / k_packs;
+        const float sc = __ldg(scales + n0 + r);
+        const uint4 raw = w_vec[idx];
+        const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+        HalfT out16[16];
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t q = words[g];
+            out16[g * 4 + 0] = floatToHalfT<HalfT>(
+                static_cast<float>(static_cast<int8_t>(q & 0xffu)) * sc);
+            out16[g * 4 + 1] = floatToHalfT<HalfT>(
+                static_cast<float>(static_cast<int8_t>((q >> 8) & 0xffu)) * sc);
+            out16[g * 4 + 2] = floatToHalfT<HalfT>(
+                static_cast<float>(static_cast<int8_t>((q >> 16) & 0xffu)) * sc);
+            out16[g * 4 + 3] = floatToHalfT<HalfT>(
+                static_cast<float>(static_cast<int8_t>((q >> 24) & 0xffu)) * sc);
+        }
+        const uint4* out_u4 = reinterpret_cast<const uint4*>(out16);
+        dst_vec[idx * 2 + 0] = out_u4[0];
+        dst_vec[idx * 2 + 1] = out_u4[1];
+    }
+}
+
+template <typename HalfT>
 __global__ void int8_dequant_rows_kernel(const int8_t* __restrict__ w,
                                          const float* __restrict__ scales,
                                          int64_t n0, int64_t rows, int64_t K,
-                                         __nv_bfloat16* __restrict__ dst) {
+                                         HalfT* __restrict__ dst) {
     const int64_t total = rows * K;
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < total; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         const int64_t r = i / K;
-        dst[i] = __float2bfloat16(
+        dst[i] = floatToHalfT<HalfT>(
             static_cast<float>(w[(n0 + r) * K + (i - r * K)]) * scales[n0 + r]);
     }
 }
 
-// One output-column chunk at a time, so the bf16 copy of the weight never
-// exceeds a tile instead of the whole matrix.
-bool int8pack_wide_product(__nv_bfloat16* out, const int8_t* w,
-                           const float* scales, const Tensor& xbf, int64_t B,
-                           int64_t K, int64_t N, cudaStream_t stream) {
+template <typename HalfT>
+bool int8pack_wide_product_typed(HalfT* out, const int8_t* w,
+                                 const float* scales, const Tensor& x_half,
+                                 int64_t B, int64_t K, int64_t N,
+                                 DType half_dtype, cudaDataType_t cuda_type,
+                                 cudaStream_t stream) {
     const auto handle = CUDAContext::getCublasHandle();
     if (cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS) return false;
     cublasSetPointerMode(handle, CUBLAS_POINTER_MODE_HOST);
-    // A tile the machine can hold outright goes out in one piece; a longer
-    // weight walks in fixed column chunks, which keeps the bf16 copy and the
-    // chunk's product resident together.
     const int64_t chunk = N <= 2 * kWideInt8ChunkN ? N : kWideInt8ChunkN;
     const int64_t tile_rows = chunk < N ? chunk : N;
-    Tensor tile = Tensor::empty({tile_rows, K}, DType::BFloat16, xbf.device());
-    auto* tile_ptr = reinterpret_cast<__nv_bfloat16*>(tile.data_ptr());
-    const auto* x_ptr = reinterpret_cast<const __nv_bfloat16*>(xbf.data_ptr());
+    Tensor tile = Tensor::empty({tile_rows, K}, half_dtype, x_half.device());
+    auto* tile_ptr = reinterpret_cast<HalfT*>(tile.data_ptr());
+    const auto* x_ptr = reinterpret_cast<const HalfT*>(x_half.data_ptr());
     const float alpha = 1.f;
     const float beta = 0.f;
+    const bool vec16 = (K % 16 == 0) &&
+                       ((reinterpret_cast<uintptr_t>(w) & 15u) == 0) &&
+                       ((reinterpret_cast<uintptr_t>(tile_ptr) & 15u) == 0);
     for (int64_t n0 = 0; n0 < N; n0 += chunk) {
         const int64_t rows = (N - n0) < chunk ? (N - n0) : chunk;
-        const int64_t total = rows * K;
-        const int64_t blocks = (total + 255) / 256;
-        int8_dequant_rows_kernel<<<static_cast<unsigned>(blocks > 65535 ? 65535 : blocks),
-                                   256, 0, stream>>>(w, scales, n0, rows, K,
-                                                     tile_ptr);
-        // The product is formed transposed: the row-major weight chunk
-        // [rows, K] and the row-major activations [B, K] are both read as
-        // column-major [K, rows] and [K, B], so the result is the column-major
-        // [rows, B] view of the row-major [B, N] output, offset to this
-        // chunk's column block and strided by the full row.
+        if (vec16) {
+            const int64_t total_packs = rows * (K >> 4);
+            const int64_t blocks = (total_packs + 255) / 256;
+            int8_dequant_rows_vec16_kernel<HalfT>
+                <<<static_cast<unsigned>(blocks > 65535 ? 65535 : blocks), 256,
+                   0, stream>>>(w, scales, n0, rows, K, tile_ptr);
+        } else {
+            const int64_t total = rows * K;
+            const int64_t blocks = (total + 255) / 256;
+            int8_dequant_rows_kernel<HalfT>
+                <<<static_cast<unsigned>(blocks > 65535 ? 65535 : blocks), 256,
+                   0, stream>>>(w, scales, n0, rows, K, tile_ptr);
+        }
         const auto status = cublasGemmEx(
             handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(rows),
             static_cast<int>(B), static_cast<int>(K), &alpha, tile_ptr,
-            CUDA_R_16BF, static_cast<int>(K), x_ptr, CUDA_R_16BF,
-            static_cast<int>(K), &beta, out + n0, CUDA_R_16BF,
-            static_cast<int>(N), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            cuda_type, static_cast<int>(K), x_ptr, cuda_type,
+            static_cast<int>(K), &beta, out + n0, cuda_type,
+            static_cast<int>(N), CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
         if (status != CUBLAS_STATUS_SUCCESS) return false;
     }
     return true;
@@ -442,29 +665,66 @@ Tensor _weight_int8pack_mm_cuda(const Tensor& self, const Tensor& mat2,
     }
 
     Tensor w = mat2.contiguous();
-    Tensor sc = scales.to(DType::Float32).contiguous();
-    Tensor out = Tensor::empty({B, N}, DType::Float32, self.device());
+    Tensor sc = scales.dtype() == DType::Float32
+                    ? scales.contiguous()
+                    : scales.to(DType::Float32).contiguous();
     auto stream = getCurrentCUDAStream().stream();
 
     const int8_t* w_ptr = static_cast<const int8_t*>(w.data_ptr());
     const float* s_ptr = static_cast<const float*>(sc.data_ptr());
-    float* o_ptr = static_cast<float*>(out.data_ptr());
+
+    // Fast narrow-batch BF16/FP16-native warp GEMV (B <= 16, zero FP32 staging).
+    if (B <= 16 &&
+        (self.dtype() == DType::BFloat16 || self.dtype() == DType::Float16) &&
+        (K % 16 == 0)) {
+        Tensor x_half = self.contiguous();
+        if (gemv_k_aligned16(w_ptr, x_half.data_ptr())) {
+            Tensor out_half = Tensor::empty({B, N}, self.dtype(), self.device());
+            if (self.dtype() == DType::BFloat16) {
+                launch_int8pack_half_gemv<true>(
+                    reinterpret_cast<uint16_t*>(out_half.data_ptr()), w_ptr,
+                    reinterpret_cast<const uint16_t*>(x_half.data_ptr()), s_ptr,
+                    B, K, N, stream);
+            } else {
+                launch_int8pack_half_gemv<false>(
+                    reinterpret_cast<uint16_t*>(out_half.data_ptr()), w_ptr,
+                    reinterpret_cast<const uint16_t*>(x_half.data_ptr()), s_ptr,
+                    B, K, N, stream);
+            }
+            checkCuda(cudaGetLastError(), "int8pack half gemv kernel");
+            return out_half;
+        }
+    }
 
     if (B >= kWideInt8MinRows && B <= INT32_MAX && K <= INT32_MAX &&
         N <= INT32_MAX) {
-        const Tensor xbf = self.dtype() == DType::BFloat16
-                               ? self.contiguous()
-                               : self.to(DType::BFloat16).contiguous();
-        // The product lands in bf16 -- the precision the weight tile already
-        // carries -- so no float32 staging matrix is ever written.
-        Tensor mid = Tensor::empty({B, N}, DType::BFloat16, self.device());
-        if (int8pack_wide_product(
-                reinterpret_cast<__nv_bfloat16*>(mid.data_ptr()), w_ptr, s_ptr,
-                xbf, B, K, N, stream)) {
-            checkCuda(cudaGetLastError(), "int8pack wide product");
-            return mid.to(self.dtype());
+        if (self.dtype() == DType::Float16) {
+            const Tensor xfp = self.contiguous();
+            Tensor mid = Tensor::empty({B, N}, DType::Float16, self.device());
+            if (int8pack_wide_product_typed<__half>(
+                    reinterpret_cast<__half*>(mid.data_ptr()), w_ptr, s_ptr,
+                    xfp, B, K, N, DType::Float16, CUDA_R_16F, stream)) {
+                checkCuda(cudaGetLastError(), "int8pack wide product fp16");
+                return mid;
+            }
+        } else {
+            const Tensor xbf = self.dtype() == DType::BFloat16
+                                   ? self.contiguous()
+                                   : self.to(DType::BFloat16).contiguous();
+            Tensor mid = Tensor::empty({B, N}, DType::BFloat16, self.device());
+            if (int8pack_wide_product_typed<__nv_bfloat16>(
+                    reinterpret_cast<__nv_bfloat16*>(mid.data_ptr()), w_ptr,
+                    s_ptr, xbf, B, K, N, DType::BFloat16, CUDA_R_16BF,
+                    stream)) {
+                checkCuda(cudaGetLastError(), "int8pack wide product bf16");
+                return self.dtype() == DType::BFloat16 ? mid
+                                                       : mid.to(self.dtype());
+            }
         }
     }
+
+    Tensor out = Tensor::empty({B, N}, DType::Float32, self.device());
+    float* o_ptr = static_cast<float*>(out.data_ptr());
 
     Tensor xf = self.to(DType::Float32).contiguous();
     const float* x_ptr = static_cast<const float*>(xf.data_ptr());
@@ -1397,6 +1657,32 @@ __global__ void int4_tc_dequantize_kernel(const int32_t* __restrict__ B,
   int kk[8] = {kBase + 1, kBase, kBase + 9, kBase + 8,
                kBase + 17, kBase + 16, kBase + 25, kBase + 24};
   T* row = W + (int64_t)n * K;
+  if constexpr (std::is_same_v<T, tensorplay::BFloat16> ||
+                std::is_same_v<T, tensorplay::Half>) {
+    if (kBase + 25 < K) {
+      const float fs = static_cast<float>(scale);
+      const float fz = static_cast<float>(zero);
+      auto pack2 = [&](float a, float b) -> uint32_t {
+        if constexpr (std::is_same_v<T, tensorplay::BFloat16>) {
+          __nv_bfloat162 p = __float22bfloat162_rn(float2{a, b});
+          return *reinterpret_cast<uint32_t*>(&p);
+        } else {
+          __half2 p = __float22half2_rn(float2{a, b});
+          return *reinterpret_cast<uint32_t*>(&p);
+        }
+      };
+      // Pair adjacent (even, odd) K positions for 32-bit aligned stores.
+      *reinterpret_cast<uint32_t*>(row + kBase) =
+          pack2((v[1] - 8) * fs + fz, (v[0] - 8) * fs + fz);
+      *reinterpret_cast<uint32_t*>(row + kBase + 8) =
+          pack2((v[3] - 8) * fs + fz, (v[2] - 8) * fs + fz);
+      *reinterpret_cast<uint32_t*>(row + kBase + 16) =
+          pack2((v[5] - 8) * fs + fz, (v[4] - 8) * fs + fz);
+      *reinterpret_cast<uint32_t*>(row + kBase + 24) =
+          pack2((v[7] - 8) * fs + fz, (v[6] - 8) * fs + fz);
+      return;
+    }
+  }
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const int kc = kk[i];
@@ -1484,7 +1770,7 @@ Tensor _weight_int4pack_mm_cuda(const Tensor& self, const Tensor& mat2,
     // For compute-bound large-M prefill, dequantize into fp16/bf16 and run
     // cuBLASLt, which reaches higher arithmetic utilization.
 #if !defined(USE_ROCM)
-    constexpr int64_t kTinyGemmMaxM = 64;
+    constexpr int64_t kTinyGemmMaxM = 32;
     const bool tinygemm_ok =
         m <= kTinyGemmMaxM &&
         (self.dtype() == DType::BFloat16 || self.dtype() == DType::Float16) &&
@@ -1873,6 +2159,105 @@ Tensor _int8_mm_rescale_cuda(const Tensor& out, const Tensor& row_scale,
     return result;
 }
 
+template <typename OutT, typename BiasT>
+__global__ void int8_mm_rescale_epilogue_kernel(
+    const int32_t* __restrict__ out, const float* __restrict__ row_scale,
+    const float* __restrict__ col_scale, const BiasT* __restrict__ bias,
+    OutT* __restrict__ result, int64_t M, int64_t N) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    const int64_t col =
+        static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+    if (col < N) {
+        const int64_t idx = row * N + col;
+        float val = static_cast<float>(out[idx]) * __ldg(row_scale + row) *
+                    __ldg(col_scale + col);
+        if (bias != nullptr) {
+            val += static_cast<float>(bias[col]);
+        }
+        result[idx] = static_cast<OutT>(val);
+    }
+}
+
+template <typename OutT>
+void launch_int8_rescale_epilogue_typed(const int32_t* out,
+                                        const float* rs, const float* cs,
+                                        const std::optional<Tensor>& bias,
+                                        OutT* dst, int64_t M, int64_t N,
+                                        cudaStream_t stream) {
+    constexpr int kThreads = 256;
+    const dim3 grid(static_cast<unsigned>(M),
+                    static_cast<unsigned>((N + kThreads - 1) / kThreads));
+    if (!bias.has_value()) {
+        int8_mm_rescale_epilogue_kernel<OutT, float>
+            <<<grid, kThreads, 0, stream>>>(out, rs, cs, nullptr, dst, M, N);
+        return;
+    }
+    const Tensor b = bias->contiguous();
+    if (b.dtype() == DType::BFloat16) {
+        int8_mm_rescale_epilogue_kernel<OutT, tensorplay::BFloat16>
+            <<<grid, kThreads, 0, stream>>>(
+                out, rs, cs,
+                static_cast<const tensorplay::BFloat16*>(b.data_ptr()), dst, M,
+                N);
+    } else if (b.dtype() == DType::Float16) {
+        int8_mm_rescale_epilogue_kernel<OutT, tensorplay::Half>
+            <<<grid, kThreads, 0, stream>>>(
+                out, rs, cs, static_cast<const tensorplay::Half*>(b.data_ptr()),
+                dst, M, N);
+    } else {
+        Tensor bf = b.dtype() == DType::Float32 ? b : b.to(DType::Float32);
+        int8_mm_rescale_epilogue_kernel<OutT, float>
+            <<<grid, kThreads, 0, stream>>>(
+                out, rs, cs, static_cast<const float*>(bf.data_ptr()), dst, M,
+                N);
+    }
+}
+
+Tensor _int8_mm_rescale_epilogue_cuda(const Tensor& out,
+                                      const Tensor& row_scale,
+                                      const Tensor& col_scale,
+                                      const std::optional<Tensor>& bias,
+                                      int64_t out_dtype_code) {
+    if (out.dim() != 2 || out.dtype() != DType::Int32) {
+        TP_THROW(ValueError,
+                 "_int8_mm_rescale_epilogue(): expected a 2-D int32 output");
+    }
+    DType out_dtype = DType::Float32;
+    if (out_dtype_code == 1) out_dtype = DType::Float16;
+    else if (out_dtype_code == 2) out_dtype = DType::BFloat16;
+
+    const int64_t M = out.size(0);
+    const int64_t N = out.size(1);
+    Tensor result = Tensor::empty({M, N}, out_dtype, out.device());
+    if (M == 0 || N == 0) return result;
+    const Tensor rs = row_scale.dtype() == DType::Float32
+                          ? row_scale.contiguous()
+                          : row_scale.to(DType::Float32).contiguous();
+    const Tensor cs = col_scale.dtype() == DType::Float32
+                          ? col_scale.contiguous()
+                          : col_scale.to(DType::Float32).contiguous();
+    auto stream = getCurrentCUDAStream().stream();
+    const auto* out_ptr = static_cast<const int32_t*>(out.data_ptr());
+    const auto* rs_ptr = static_cast<const float*>(rs.data_ptr());
+    const auto* cs_ptr = static_cast<const float*>(cs.data_ptr());
+    if (out_dtype == DType::BFloat16) {
+        launch_int8_rescale_epilogue_typed<tensorplay::BFloat16>(
+            out_ptr, rs_ptr, cs_ptr, bias,
+            static_cast<tensorplay::BFloat16*>(result.data_ptr()), M, N,
+            stream);
+    } else if (out_dtype == DType::Float16) {
+        launch_int8_rescale_epilogue_typed<tensorplay::Half>(
+            out_ptr, rs_ptr, cs_ptr, bias,
+            static_cast<tensorplay::Half*>(result.data_ptr()), M, N, stream);
+    } else {
+        launch_int8_rescale_epilogue_typed<float>(
+            out_ptr, rs_ptr, cs_ptr, bias,
+            static_cast<float*>(result.data_ptr()), M, N, stream);
+    }
+    checkCuda(cudaGetLastError(), "int8 mm rescale epilogue kernel");
+    return result;
+}
+
 TENSORPLAY_LIBRARY_IMPL(CUDA, QuantGemmKernels) {
     m.impl("_weight_int8pack_mm", _weight_int8pack_mm_cuda);
     m.impl("_weight_int4pack_mm", _weight_int4pack_mm_cuda);
@@ -1880,6 +2265,7 @@ TENSORPLAY_LIBRARY_IMPL(CUDA, QuantGemmKernels) {
     m.impl("_quantize_int8_rowwise", _quantize_int8_rowwise_cuda);
     m.impl("_quantize_int4_rowwise", _quantize_int4_rowwise_cuda);
     m.impl("_int8_mm_rescale", _int8_mm_rescale_cuda);
+    m.impl("_int8_mm_rescale_epilogue", _int8_mm_rescale_epilogue_cuda);
 }
 
 }  // namespace cuda

@@ -128,3 +128,76 @@ TEST(DispatchTest, ConcurrentGrowthPreservesHandlesAndLateRegistrations) {
         ASSERT_TRUE(*d.signature(name, DispatchKey::CPU) == typeid(int (*)(int)));
     }
 }
+
+TEST(DispatchTest, OrthogonalKeyAlgebraAnd128BitKeySet) {
+    // Orthogonal decomposition & composition round-trips.
+    EXPECT_EQ(toBackendComponent(DispatchKey::AutogradCUDA), BackendComponent::CUDA);
+    EXPECT_EQ(toFunctionality(DispatchKey::AutogradCUDA), Functionality::Autograd);
+    EXPECT_EQ(composeDispatchKey(Functionality::Autograd, BackendComponent::CUDA),
+              DispatchKey::AutogradCUDA);
+    EXPECT_EQ(composeDispatchKey(Functionality::SparseCsr, BackendComponent::CUDA),
+              DispatchKey::SparseCsrCUDA);
+    EXPECT_EQ(composeDispatchKey(Functionality::Functionalize),
+              DispatchKey::Functionalize);
+
+    // 128-bit DispatchKeySet spans both low (<64) and high (>=64) keys cleanly.
+    DispatchKeySet ks;
+    ks.add(DispatchKey::CUDA);
+    ks.add(DispatchKey::Conjugate);
+    ks.add(DispatchKey::AutogradCUDA);
+    ks.add(DispatchKey::Functionalize);
+    EXPECT_TRUE(ks.has(DispatchKey::CUDA));
+    EXPECT_TRUE(ks.has(DispatchKey::Conjugate));
+    EXPECT_TRUE(ks.has(DispatchKey::Functionalize));
+    EXPECT_EQ(ks.highest_priority_key(), DispatchKey::Functionalize);
+
+    // Removing AutogradCUDA never strips CUDA (zero aliasing footgun).
+    auto stripped = ks - DispatchKeySet::autograd_keys();
+    EXPECT_FALSE(stripped.has(DispatchKey::AutogradCUDA));
+    EXPECT_TRUE(stripped.has(DispatchKey::CUDA));
+    EXPECT_TRUE(stripped.has(DispatchKey::Conjugate));
+    EXPECT_EQ(stripped.highest_priority_key(), DispatchKey::Functionalize);
+
+    stripped.remove(DispatchKey::Functionalize);
+    EXPECT_EQ(stripped.highest_priority_key(), DispatchKey::Conjugate);
+    EXPECT_EQ((stripped - DispatchKeySet::view_keys()).highest_priority_key(),
+              DispatchKey::CUDA);
+}
+
+TEST(DispatchTest, CompositeExplicitVsImplicitAutogradHierarchy) {
+    auto& d = Dispatcher::singleton();
+    const std::string op_explicit = "test::composite_explicit_only";
+    const std::string op_implicit = "test::composite_implicit_only";
+    auto fn_exp = +[](int x) { return x + 10; };
+    auto fn_imp = +[](int x) { return x + 20; };
+
+    d.registerKernel(op_explicit, DispatchKey::CompositeExplicitAutograd, fn_exp);
+    d.registerKernel(op_implicit, DispatchKey::CompositeImplicitAutograd, fn_imp);
+
+    auto h_exp = d.findHandle(op_explicit);
+    auto h_imp = d.findHandle(op_implicit);
+
+    // Explicit serves backends, NOT Autograd*.
+    EXPECT_EQ(h_exp.getKernel(DispatchKey::CPU), reinterpret_cast<KernelFunction>(fn_exp));
+    EXPECT_EQ(h_exp.getKernel(DispatchKey::AutogradCPU), nullptr);
+
+    // Implicit serves BOTH backends and Autograd*.
+    EXPECT_EQ(h_imp.getKernel(DispatchKey::CPU), reinterpret_cast<KernelFunction>(fn_imp));
+    EXPECT_EQ(h_imp.getKernel(DispatchKey::AutogradCPU), reinterpret_cast<KernelFunction>(fn_imp));
+    EXPECT_EQ((DispatchStub<int, int>::call(h_imp, DispatchKey::AutogradCPU, 5)), 25);
+}
+
+TEST(DispatchTest, OperatorSchemaMetadataPopulated) {
+    auto& d = Dispatcher::singleton();
+    EXPECT_GT(d.schema_count(), 2000u);
+    const OperatorSchema* add_schema = d.schema("add.Tensor");
+    ASSERT_NE(add_schema, nullptr);
+    EXPECT_EQ(add_schema->base_name, "add");
+    EXPECT_EQ(add_schema->overload_name, "Tensor");
+    EXPECT_FALSE(add_schema->is_inplace);
+
+    const OperatorSchema* add_inplace = d.schema("add_.Tensor");
+    ASSERT_NE(add_inplace, nullptr);
+    EXPECT_TRUE(add_inplace->is_inplace);
+    EXPECT_TRUE(add_inplace->has_aliasing);
+}

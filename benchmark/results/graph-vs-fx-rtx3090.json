@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "benchmark": "graph-vs-fx",
+  "hardware": {
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+    "cuda_device": "NVIDIA GeForce RTX 3090"
+  },
+  "software": {
+    "python": "3.13.13",
+    "torch": "2.13.0+cu130",
+    "tensorplay": "1.4.0a0+git1e34ffd"
+  },
+  "cases": [
+    {
+      "name": "build_dce_lint (N=1000)",
+      "unit": "ms",
+      "tensorplay": 3.7156,
+      "pytorch": 8.3305,
+      "speedup": 2.24,
+      "verified": true
+    },
+    {
+      "name": "build_dce_lint (N=3000)",
+      "unit": "ms",
+      "tensorplay": 12.1834,
+      "pytorch": 25.4698,
+      "speedup": 2.09,
+      "verified": true
+    },
+    {
+      "name": "mid_graph_insert_erase (N=1000)",
+      "unit": "ms",
+      "tensorplay": 1.9579,
+      "pytorch": 4.8164,
+      "speedup": 2.46,
+      "verified": true
+    },
+    {
+      "name": "symbolic_trace (32L ResMLP)",
+      "unit": "ms",
+      "tensorplay": 1.728,
+      "pytorch": 2.8258,
+      "speedup": 1.64,
+      "verified": true
+    },
+    {
+      "name": "GraphModule.recompile (98 nodes)",
+      "unit": "ms",
+      "tensorplay": 0.4314,
+      "pytorch": 0.7118,
+      "speedup": 1.65,
+      "verified": true
+    },
+    {
+      "name": "GraphModule.forward (32L ResMLP)",
+      "unit": "ms",
+      "tensorplay": 0.2059,
+      "pytorch": 0.2047,
+      "speedup": 0.99,
+      "verified": true
+    },
+    {
+      "name": "Interpreter.run (32L ResMLP)",
+      "unit": "ms",
+      "tensorplay": 0.2215,
+      "pytorch": 0.4432,
+      "speedup": 2.0,
+      "verified": true
+    },
+    {
+      "name": "SubgraphMatcher.match (100 matches)",
+      "unit": "ms",
+      "tensorplay": 0.0775,
+      "pytorch": 1.5318,
+      "speedup": 19.76,
+      "verified": true
+    },
+    {
+      "name": "trace + replace_pattern (32L ResMLP)",
+      "unit": "ms",
+      "tensorplay": 3.3898,
+      "pytorch": 5.7409,
+      "speedup": 1.69,
+      "verified": true
+    },
+    {
+      "name": "CSEPass (98 -> 66 nodes)",
+      "unit": "ms",
+      "tensorplay": 1.4091,
+      "pytorch": 2.3793,
+      "speedup": 1.69,
+      "verified": true
+    },
+    {
+      "name": "ShapeEnv SymInt + produce_guards",
+      "unit": "ms",
+      "tensorplay": 0.1446,
+      "pytorch": 0.556,
+      "speedup": 3.85,
+      "verified": true
+    },
+    {
+      "name": "C++ GuardEvaluator vs PT GuardManager",
+      "unit": "us",
+      "tensorplay": 0.0474,
+      "pytorch": 0.1957,
+      "speedup": 4.13,
+      "verified": true
+    },
+    {
+      "name": "GuardChain.evaluate vs PT GuardManager",
+      "unit": "us",
+      "tensorplay": 0.0908,
+      "pytorch": 0.1957,
+      "speedup": 2.15,
+      "verified": true
+    }
+  ],
+  "all_faster": false,
+  "wins": 12,
+  "total": 13
+}

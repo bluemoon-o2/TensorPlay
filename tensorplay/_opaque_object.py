@@ -112,7 +112,7 @@ def get_opaque_obj_repr(obj: Any) -> tuple[str, dict[str, type]]:
         cls = type(obj)
         return f"{cls.__name__}.{obj.name}", {cls.__name__: cls}
 
-    writer = getattr(obj, "__fx_repr__", None)
+    writer = getattr(obj, "__graph_repr__", None)
     if writer is None:
         raise TypeError(
             f"a value of type {type(obj).__name__} is expected to write itself "

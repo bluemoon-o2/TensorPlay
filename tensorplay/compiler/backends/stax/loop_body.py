@@ -25,9 +25,9 @@ from typing import Any, NamedTuple, TypeVar
 import sympy
 
 import tensorplay as tp
-from tensorplay.graph import Graph as FxGraph
+from tensorplay.graph import Graph
 from tensorplay.graph import GraphModule
-from tensorplay.graph import Interpreter as FxInterpreter
+from tensorplay.graph import Interpreter
 from tensorplay.graph import Proxy
 from tensorplay.graph.proxy import Scope, TracerBase
 
@@ -60,7 +60,7 @@ def identity(x):
     return x
 
 
-class InterpreterShim(FxInterpreter):
+class InterpreterShim(Interpreter):
     """Runs a captured graph, standing in for the handler doing the work.
 
     The graph is run against whatever handler is current, so that the body can
@@ -104,7 +104,7 @@ class LightTracer(TracerBase):
 
     def __init__(self):
         super().__init__()
-        self.graph = FxGraph(tracer_cls=self.__class__)
+        self.graph = Graph(tracer_cls=self.__class__)
         self.scope = Scope("", None)
         self.module_stack = {}
         self.node_name_to_scope = {}

@@ -16,7 +16,10 @@ Tensor cached_cast(DType to_type, const Tensor& arg, DeviceType device_type) {
             arg.stride(0) == 1 && arg.stride(1) == arg.size(0)) {
             // Stable-key cache: the view's data_ptr aliases the parent
             // parameter's storage and views share its version counter.
+            // Gate on requires_grad() so transient activations produced under
+            // no_grad() are never pinned in the thread-local cache.
             bool can_cache_view = is_autocast_cache_enabled() &&
+                arg.requires_grad() &&
                 to_type == get_lower_precision_fp_from_device_type(device_type);
             if (can_cache_view) {
                 Tensor hit = cache_lookup_ptr(arg.data_ptr(), arg);
@@ -36,19 +39,17 @@ Tensor cached_cast(DType to_type, const Tensor& arg, DeviceType device_type) {
                 return casted.t();
             }
         }
+        // Only cache fp32 leaf tensors that require grad (matching PyTorch
+        // autocast semantics). Under no_grad(), model nn.Parameters still have
+        // requires_grad()==true && is_leaf()==true so weights stay cached across
+        // rollout steps, while transient fp32 activations (e.g. GroupNorm/SiLU)
+        // have requires_grad()==false and are never retained in VRAM until exit.
         bool can_try_cache =
             (to_type == get_lower_precision_fp_from_device_type(device_type) &&
-             arg.dtype() == DType::Float32 && is_autocast_cache_enabled());
-
-        if (can_try_cache) {
-            // Cache eligible fp32 leaves that require grad. Non-grad tensors
-            // are safe to cache too: the source version counter invalidates a
-            // stale copy after an in-place mutation, avoiding repeated
-            // conversion of every weight during a no-grad forward.
-            if (arg.requires_grad() && !tpx::impl::is_leaf(arg)) {
-                can_try_cache = false;
-            }
-        }
+             arg.dtype() == DType::Float32 &&
+             arg.requires_grad() &&
+             tpx::impl::is_leaf(arg) &&
+             is_autocast_cache_enabled());
 
         if (can_try_cache) {
             Tensor hit = cache_lookup(arg.unsafeGetTensorImpl().get());

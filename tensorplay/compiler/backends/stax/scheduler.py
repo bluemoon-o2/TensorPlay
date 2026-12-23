@@ -66,7 +66,7 @@ from .comm_analysis import (
 )
 from .dependencies import Dep, MemoryDep, StarDep, WeakDep
 from .exc import GPUTooOldForTriton, TritonMissing
-from .fx_utils import count_flops_fx
+from .graph_utils import count_flops_graph
 from .ir import (
     assign_origin_node,
     get_device_type,
@@ -2270,11 +2270,11 @@ class BaseSchedulerNode:
     def estimate_flops(self) -> int | None:
         if self.node is None:
             return None
-        fx_node = self.node.get_origin_node()
-        if fx_node is None:
+        graph_node = self.node.get_origin_node()
+        if graph_node is None:
             return None
 
-        flops = count_flops_fx(fx_node)
+        flops = count_flops_graph(graph_node)
         if flops is None:
             return None
 
@@ -4909,7 +4909,7 @@ class Scheduler:
         # used during codegen:
         self.buffer_names_to_free: OrderedSet[str] = OrderedSet()
 
-        # fx graph node to the position it appears in the graph
+        # graph graph node to the position it appears in the graph
         # for debug attribution
         self.origin_to_index: dict[Node, int] = {}
 
@@ -4944,7 +4944,7 @@ class Scheduler:
 
         Reads the stream_idx field set on IR nodes during lowering to determine
         which stream each scheduler node should run on. This field is propagated
-        from 'custom.stream' FX node metadata via IRNode.current_stream_idx().
+        from 'custom.stream' graph node metadata via IRNode.current_stream_idx().
         """
         from .stream_constants import DEFAULT_STREAM_IDX
 
@@ -10536,19 +10536,19 @@ class Scheduler:
             return
 
         node_name = node.get_name()
-        fx_node = node.node.get_origin_node() if node.node is not None else None
+        graph_node = node.node.get_origin_node() if node.node is not None else None
         parts = [f"reason={reason}"]
         ir_type = type(node.node).__name__
         parts.append(f"ir={ir_type}")
-        if fx_node is not None:
-            fx_str = f"{fx_node.target}({', '.join(str(a) for a in fx_node.args)})"
-            parts.append(f"fx={fx_str}")
+        if graph_node is not None:
+            graph_str = f"{graph_node.target}({', '.join(str(a) for a in graph_node.args)})"
+            parts.append(f"graph={graph_str}")
 
         cudagraphs_log.debug("    %s: %s", node_name, ", ".join(parts))
 
         # Log full stack trace if available
-        if fx_node is not None:
-            stack_trace = fx_node.meta.get("stack_trace", None)
+        if graph_node is not None:
+            stack_trace = graph_node.meta.get("stack_trace", None)
             if stack_trace:
                 for line in stack_trace.strip().split("\n"):
                     cudagraphs_log.debug("         %s", line)

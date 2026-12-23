@@ -9,6 +9,9 @@ with its saved variables, and attaches history to the outputs.
 from __future__ import annotations
 
 import dataclasses
+import zlib
+
+TPX_OPS_SHARD_COUNT = 16
 
 from .api_types import (
     call_arg_expr,
@@ -742,12 +745,16 @@ def _emit_fw_setters(lines, f, plan):
                      f'::tensorplay::tpx::ops::{f.cpp_name}({rest});')
 
 
-def generate_tpx_ops_cpp(funcs: list[NativeFunction], *,
-                         autocast_ops: set[str],
-                         derivatives: dict[str, OpDerivatives],
-                         native_op_names: set[str] = frozenset()) -> str:
-    lines = [_CPP_INCLUDES.rstrip('\n'), '',
-             'namespace tensorplay {', 'namespace tpx {', 'namespace ops {', '']
+def generate_tpx_ops_cpp_shards(funcs: list[NativeFunction], *,
+                                autocast_ops: set[str],
+                                derivatives: dict[str, OpDerivatives],
+                                native_op_names: set[str] = frozenset(),
+                                num_shards: int = TPX_OPS_SHARD_COUNT) -> list[str]:
+    buckets: list[list[str]] = [
+        [_CPP_INCLUDES.rstrip('\n'), '',
+         'namespace tensorplay {', 'namespace tpx {', 'namespace ops {', '']
+        for _ in range(num_shards)
+    ]
 
     funcs_by_base: dict[str, list[NativeFunction]] = {}
     for g in funcs:
@@ -763,6 +770,8 @@ def generate_tpx_ops_cpp(funcs: list[NativeFunction], *,
         if _inline_forward_lines(f, autocast_ops, derivatives) is not None:
             # Defined inline in TPXOpsGenerated.h; no out-of-line body.
             continue
+
+        lines = buckets[zlib.crc32(f.cpp_name.encode('utf-8')) % num_shards]
 
         arg_types = [cpp_arg_type(a.type) for a in f.args]
         ret = cpp_return_type(f)
@@ -1086,8 +1095,18 @@ def generate_tpx_ops_cpp(funcs: list[NativeFunction], *,
         lines.append('}')
         lines.append('')
 
-    lines += ['} // namespace ops', '} // namespace tpx', '} // namespace tensorplay']
-    return '\n'.join(lines)
+    for b in buckets:
+        b += ['} // namespace ops', '} // namespace tpx', '} // namespace tensorplay']
+    return ['\n'.join(b) for b in buckets]
+
+
+def generate_tpx_ops_cpp(funcs: list[NativeFunction], *,
+                         autocast_ops: set[str],
+                         derivatives: dict[str, OpDerivatives],
+                         native_op_names: set[str] = frozenset()) -> str:
+    return generate_tpx_ops_cpp_shards(
+        funcs, autocast_ops=autocast_ops, derivatives=derivatives,
+        native_op_names=native_op_names, num_shards=1)[0]
 
 
 def get_tpx_ops_signature(f: NativeFunction) -> str:

@@ -67,7 +67,7 @@ from ..utils import (
     triton_type_to_torch,
     unique,
 )
-from ..fx_utils import count_flops_fx
+from ..graph_utils import count_flops_graph
 from ..ops_handler import StoreMode
 from ..heuristics.template.base import SymbolicGridFn
 from ..runtime.triton_heuristics import FixedGrid
@@ -1580,8 +1580,8 @@ class TritonTemplateKernel(TritonKernel):
         """How much arithmetic this kernel does, for weighing it against others."""
 
         for node in self.input_nodes:
-            for fx_node in node._current_origins:
-                f = count_flops_fx(fx_node)
+            for graph_node in node._current_origins:
+                f = count_flops_graph(graph_node)
                 if f is not None:
                     if isinstance(f, tp.SymInt):
                         f = f.node.expr
@@ -1721,7 +1721,7 @@ class TritonTemplateKernel(TritonKernel):
     def gen_defines(self):
         return self.defines
 
-    def def_kernel(self, *argnames):
+    def def_kernel(self, *argnames, outputs=()):
         """The entry point: its parameters, and the names the body calls them by.
 
         The body names its operands, and those names are what it says.  Each
@@ -1736,6 +1736,9 @@ class TritonTemplateKernel(TritonKernel):
 
         if not all(isinstance(x, str) for x in argnames):
             raise AssertionError("all argnames must be str")
+        if not all(isinstance(x, str) for x in outputs):
+            raise AssertionError("all output names must be str")
+        self.named_output_names = set(outputs)
         renames = IndentedBuffer(initial_indent=1)
 
         named_args = self.input_nodes[
@@ -1818,7 +1821,7 @@ class TritonTemplateKernel(TritonKernel):
 
         if not isinstance(index, int):
             raise AssertionError(f"expected index to be int, got {type(index)}")
-        if name is None:
+        if name is None or name in getattr(self, "named_output_names", ()):
             val = self.output_node.get_size()[index]
         else:
             if not isinstance(name, str):
@@ -1838,7 +1841,7 @@ class TritonTemplateKernel(TritonKernel):
         own arithmetic over a tensor it did not load elementwise.
         """
 
-        if name is None:
+        if name is None or name in getattr(self, "named_output_names", ()):
             val = self.output_node.get_stride()
         else:
             if not isinstance(name, str):
@@ -4815,19 +4818,60 @@ class AlgorithmSelectorCache(PersistentCache):
     ):
         """The node the fastest candidate produced, or the operation's own.
 
-        The floor is the operation's own kernel among the measured ones: a
-        template that cannot be shown to be faster than the thing it replaces is
-        not worth compiling, and the number it was measured at is what "faster"
-        is compared against rather than a constant.
+        When epilogue fusion is enabled and the current graph node feeds a
+        fusible pointwise consumer (e.g. bias add / activation / residual),
+        a non-fusible extern call must materialize the GEMM output to HBM
+        and launch a separate pointwise kernel to read it back.  Accounting
+        for that extra HBM round-trip lets fused Triton templates win when
+        the combined fused execution is faster than extern + separate epilogue.
         """
 
-        best = min(
-            benchmark_results,
-            key=lambda choice: (
-                benchmark_results[choice],
-                not self._is_extern(choice),
-            ),
-        )
+        epilogue_penalty_ms = 0.0
+        if config.epilogue_fusion:
+            cur_graph = getattr(V.graph, "current_node", None)
+            if cur_graph is not None and getattr(cur_graph, "users", None):
+                _FUSIBLE_EPILOGUE_NAMES = {
+                    "add", "sub", "mul", "div", "relu", "gelu", "silu",
+                    "sigmoid", "tanh", "clamp", "hardtanh", "leaky_relu",
+                    "elu", "rsqrt", "sqrt", "exp", "neg", "abs", "to",
+                }
+                has_fusible_user = False
+                for u in cur_graph.users:
+                    if getattr(u, "op", None) != "call_function":
+                        continue
+                    t = u.target
+                    tname = getattr(t, "_opname", None) or getattr(t, "__name__", "")
+                    if isinstance(tname, str) and (
+                        tname in _FUSIBLE_EPILOGUE_NAMES
+                        or "pointwise" in (getattr(t, "tags", None) or ())
+                    ):
+                        has_fusible_user = True
+                        break
+                if has_fusible_user:
+                    try:
+                        numel = int(
+                            functools.reduce(
+                                operator.mul,
+                                [int(s) for s in layout.size],
+                                1,
+                            )
+                        )
+                        dtype_bytes = get_dtype_size(layout.dtype)
+                        out_bytes = numel * dtype_bytes
+                        # Separate epilogue pays at least 1 write + 1 read of the
+                        # GEMM output (~2x out_bytes at ~600 GB/s effective BW)
+                        # plus kernel launch overhead (~0.010 ms).
+                        epilogue_penalty_ms = (out_bytes * 2.0) / 600e6 + 0.010
+                    except Exception:
+                        epilogue_penalty_ms = 0.0
+
+        def _effective_time(choice):
+            t = benchmark_results[choice]
+            if epilogue_penalty_ms > 0.0 and self._is_extern(choice):
+                return (t + epilogue_penalty_ms, False)
+            return (t, not self._is_extern(choice))
+
+        best = min(benchmark_results, key=_effective_time)
         return best.output_node()
 
     def benchmark(

@@ -1,4 +1,4 @@
-"""Tests for the beyond-upstream benchmark and FX stub workflow utilities."""
+"""Tests for the beyond-upstream benchmark and graph stub workflow utilities."""
 
 import pytest
 
@@ -79,7 +79,7 @@ def test_quantize_input_for_model():
 
 
 # ---------------------------------------------------------------------------
-# FX stub workflow + public exports
+# graph stub workflow + public exports
 # ---------------------------------------------------------------------------
 
 
@@ -95,20 +95,20 @@ class _StubModel(nn.Module):
         return self.dequant(self.relu(self.linear(self.quant(x))))
 
 
-def test_prepare_fx_public_export():
-    assert q.prepare_fx is not None
-    assert q.convert_fx is not None
-    assert q.fuse_fx is not None
-    assert all(name in q.__all__ for name in ("prepare_fx", "convert_fx", "fuse_fx"))
+def test_prepare_graph_public_export():
+    assert q.prepare_graph is not None
+    assert q.convert_graph is not None
+    assert q.fuse_graph is not None
+    assert all(name in q.__all__ for name in ("prepare_graph", "convert_graph", "fuse_graph"))
 
 
-def test_fx_stub_workflow():
+def test_graph_stub_workflow():
     model = _StubModel().eval()
     qconfig = q.QConfig(q.MinMaxObserver.with_args(dtype=tp.qint8), q.default_per_channel_weight_observer)
     mapping = q.QConfigMapping().set_global(qconfig).set_object_type(nn.Linear, qconfig)
-    gm = q.prepare_fx(model, mapping, (tp.rand(2, 4),))
+    gm = q.prepare_graph(model, mapping, (tp.rand(2, 4),))
     gm(tp.rand(2, 4))
-    cgm = q.convert_fx(gm)
+    cgm = q.convert_graph(gm)
     module_types = {type(m).__name__ for m in cgm.modules()}
     assert "Quantize" in module_types
     assert "DeQuantize" in module_types
@@ -117,7 +117,7 @@ def test_fx_stub_workflow():
     assert out.dtype == tp.float32  # dequantized output
 
 
-def test_fx_stub_workflow_quantized_output():
+def test_graph_stub_workflow_quantized_output():
     class M(nn.Module):
         def __init__(self):
             super().__init__()
@@ -130,8 +130,8 @@ def test_fx_stub_workflow_quantized_output():
     model = M().eval()
     qconfig = q.QConfig(q.MinMaxObserver.with_args(dtype=tp.qint8), q.default_per_channel_weight_observer)
     mapping = q.QConfigMapping().set_global(qconfig)
-    gm = q.prepare_fx(model, mapping, (tp.rand(2, 4),))
+    gm = q.prepare_graph(model, mapping, (tp.rand(2, 4),))
     gm(tp.rand(2, 4))
-    cgm = q.convert_fx(gm)
+    cgm = q.convert_graph(gm)
     out = cgm(tp.rand(2, 4))  # float input, Quantize stub quantizes internally
     assert out.dtype == tp.qint8

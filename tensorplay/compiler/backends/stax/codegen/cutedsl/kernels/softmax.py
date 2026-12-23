@@ -420,34 +420,44 @@ class SoftmaxBwdUniform:
 _fwd_cache: dict = {}
 _bwd_cache: dict = {}
 _bwd_uniform_cache: dict = {}
+_fwd_fast: dict = {}
+_bwd_fast: dict = {}
+_bwd_uniform_fast: dict = {}
 
 
 def softmax_fwd(x: tp.Tensor, threads: int | None = None):
     """Normalised exponentials of ``x`` along its last axis."""
 
     m, n = x.shape
-    cutlass_dtype = DTYPE_MAP[x.dtype]
-    vec = vector_length(n, cutlass_dtype.width)
+    dtype = x.dtype
+    out = tp.empty_like(x)
     if threads is None:
-        # Rows of a few thousand elements are fastest on a quarter-thousand
-        # block, which keeps a second block resident beside it so one row's
-        # reduction overlaps the other's memory traffic; longer rows take the
-        # width that keeps about 32 elements per thread.
-        threads, rmem_budget = row_block(n, cutlass_dtype.width, floor=256)
+        entry = _fwd_fast.get((n, dtype))
+        if entry is not None and entry[0] in _fwd_cache:
+            entry[1](x, out)
+            return out
+    cutlass_dtype = DTYPE_MAP[dtype]
+    vec = vector_length(n, cutlass_dtype.width)
+    eff_threads = threads
+    if eff_threads is None:
+        eff_threads, rmem_budget = row_block(n, cutlass_dtype.width, floor=256)
     else:
         rmem_budget = RMEM_BUDGET
-    out = tp.empty_like(x)
 
     def build():
         return cute.compile(
-            SoftmaxFwd(cutlass_dtype, n, threads, vec, rmem_budget),
+            SoftmaxFwd(cutlass_dtype, n, eff_threads, vec, rmem_budget),
             fake_tensor(cutlass_dtype, (cute.sym_int(), n), vec),
             fake_tensor(cutlass_dtype, (cute.sym_int(), n), vec),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi",
         )
 
-    compile_cached(_fwd_cache, (n, x.dtype, threads, vec, rmem_budget), build)(x, out)
+    cache_key = (n, dtype, eff_threads, vec, rmem_budget)
+    fn = compile_cached(_fwd_cache, cache_key, build)
+    if threads is None:
+        _fwd_fast[(n, dtype)] = (cache_key, fn)
+    fn(x, out)
     return out
 
 
@@ -455,16 +465,23 @@ def softmax_bwd(y: tp.Tensor, dout: tp.Tensor, threads: int | None = None):
     """Gradient of :func:`softmax_fwd` given the forward output ``y``."""
 
     n = y.shape[1]
-    cutlass_dtype = DTYPE_MAP[y.dtype]
-    vec = vector_length(n, cutlass_dtype.width)
+    dtype = y.dtype
+    dx = tp.empty_like(y)
     if threads is None:
-        threads, rmem_budget = row_block(
+        entry = _bwd_fast.get((n, dtype))
+        if entry is not None and entry[0] in _bwd_cache:
+            entry[1](y, dout, dx)
+            return dx
+    cutlass_dtype = DTYPE_MAP[dtype]
+    vec = vector_length(n, cutlass_dtype.width)
+    eff_threads = threads
+    if eff_threads is None:
+        eff_threads, rmem_budget = row_block(
             n, cutlass_dtype.width, floor=64, exact_budget=RMEM_BUDGET
         )
     else:
         rmem_budget = RMEM_BUDGET
-    dx = tp.empty_like(y)
-    plan = SoftmaxBwd(cutlass_dtype, n, threads, vec, rmem_budget)
+    plan = SoftmaxBwd(cutlass_dtype, n, eff_threads, vec, rmem_budget)
 
     def build():
         return cute.compile(
@@ -476,13 +493,11 @@ def softmax_bwd(y: tp.Tensor, dout: tp.Tensor, threads: int | None = None):
             options="--enable-tvm-ffi",
         )
 
-    # How much of the row the block stages, and whether it can keep the
-    # gradient row at all, depends on the shared memory and the register file the
-    # device in play offers, so a device that would plan a different pass needs
-    # its own object file rather than one asking for more than it has.
-    compile_cached(
-        _bwd_cache, (n, y.dtype, threads, vec, rmem_budget, plan.stage, plan.hold), build
-    )(y, dout, dx)
+    cache_key = (n, dtype, eff_threads, vec, rmem_budget, plan.stage, plan.hold)
+    fn = compile_cached(_bwd_cache, cache_key, build)
+    if threads is None:
+        _bwd_fast[(n, dtype)] = (cache_key, fn)
+    fn(y, dout, dx)
     return dx
 
 
@@ -493,17 +508,24 @@ def softmax_bwd_uniform(y: tp.Tensor, g: tp.Tensor, threads: int | None = None):
     """
 
     n = y.shape[1]
-    cutlass_dtype = DTYPE_MAP[y.dtype]
-    vec = vector_length(n, cutlass_dtype.width)
+    dtype = y.dtype
+    dx = tp.empty_like(y)
     if threads is None:
-        threads, rmem_budget = row_block(n, cutlass_dtype.width, floor=64)
+        entry = _bwd_uniform_fast.get((n, dtype))
+        if entry is not None and entry[0] in _bwd_uniform_cache:
+            entry[1](y, g, dx)
+            return dx
+    cutlass_dtype = DTYPE_MAP[dtype]
+    vec = vector_length(n, cutlass_dtype.width)
+    eff_threads = threads
+    if eff_threads is None:
+        eff_threads, rmem_budget = row_block(n, cutlass_dtype.width, floor=64)
     else:
         rmem_budget = RMEM_BUDGET
-    dx = tp.empty_like(y)
 
     def build():
         return cute.compile(
-            SoftmaxBwdUniform(cutlass_dtype, n, threads, vec, rmem_budget),
+            SoftmaxBwdUniform(cutlass_dtype, n, eff_threads, vec, rmem_budget),
             fake_tensor(cutlass_dtype, (cute.sym_int(), n), vec),
             fake_tensor(cutlass_dtype, (1,), 1),
             fake_tensor(cutlass_dtype, (cute.sym_int(), n), vec),
@@ -511,5 +533,9 @@ def softmax_bwd_uniform(y: tp.Tensor, g: tp.Tensor, threads: int | None = None):
             options="--enable-tvm-ffi",
         )
 
-    compile_cached(_bwd_uniform_cache, (n, y.dtype, threads, vec, rmem_budget), build)(y, g, dx)
+    cache_key = (n, dtype, eff_threads, vec, rmem_budget)
+    fn = compile_cached(_bwd_uniform_cache, cache_key, build)
+    if threads is None:
+        _bwd_uniform_fast[(n, dtype)] = (cache_key, fn)
+    fn(y, g, dx)
     return dx

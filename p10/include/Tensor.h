@@ -256,6 +256,7 @@ public:
     }
     
     void* data_ptr() const;
+    void* raw_data_ptr() const { return impl_ ? impl_->raw_data_ptr() : nullptr; }
     const void* const_data_ptr() const { return data_ptr(); }
     template<typename T>
     const T* const_data_ptr() const { return data_ptr<T>(); }
@@ -390,7 +391,8 @@ P10_API inline Tensor operator*(Scalar s, const Tensor& t) { return t * s; }
 P10_API std::ostream& operator<<(std::ostream& os, const Tensor& t);
 
 inline DispatchKey dispatchKeyForTensor(const Tensor& tensor) {
-    const DispatchKey key = tensor.key_set().highest_priority_key();
+    const DispatchKey key =
+        (tensor.key_set() - DispatchKeySet::view_keys()).highest_priority_key();
     return key == DispatchKey::EndOfKeys ? computeDispatchKey(tensor.device()) : key;
 }
 

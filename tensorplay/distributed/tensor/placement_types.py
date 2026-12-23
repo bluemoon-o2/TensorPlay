@@ -107,9 +107,9 @@ class Placement:
             "base placement hashing must be implemented by a concrete placement"
         )
 
-    def __fx_repr__(self) -> tuple[str, dict[str, Any]]:
+    def __graph_repr__(self) -> tuple[str, dict[str, Any]]:
         raise RuntimeError(
-            "placement FX representation must be implemented by a concrete placement"
+            "placement Graph representation must be implemented by a concrete placement"
         )
 
 
@@ -608,7 +608,7 @@ class Shard(Placement):
     def __repr__(self) -> str:
         return f"Shard(dim={self.dim})"
 
-    def __fx_repr__(self) -> tuple[str, dict[str, Any]]:
+    def __graph_repr__(self) -> tuple[str, dict[str, Any]]:
         return (
             f"tensorplay.distributed.tensor.placement_types.Shard(dim={self.dim})",
             {},
@@ -1058,7 +1058,7 @@ class _StridedShard(Shard):
     def _select_shard(shards: list[Any], shard_index: int) -> Any:
         return shards[int(shard_index)].clone()
 
-    def __fx_repr__(self) -> tuple[str, dict[str, Any]]:
+    def __graph_repr__(self) -> tuple[str, dict[str, Any]]:
         return (
             "tensorplay.distributed.tensor.placement_types."
             f"_StridedShard(dim={self.dim}, sf={self._split_factor_int()})",
@@ -1078,7 +1078,7 @@ class Replicate(Placement):
     def __repr__(self) -> str:
         return "Replicate()"
 
-    def __fx_repr__(self) -> tuple[str, dict[str, Any]]:
+    def __graph_repr__(self) -> tuple[str, dict[str, Any]]:
         return (
             "tensorplay.distributed.tensor.placement_types.Replicate()",
             {},
@@ -1144,7 +1144,7 @@ class Partial(Placement):
     def __repr__(self) -> str:
         return f"Partial({self.reduce_op!r})"
 
-    def __fx_repr__(self) -> tuple[str, dict[str, Any]]:
+    def __graph_repr__(self) -> tuple[str, dict[str, Any]]:
         return (
             "tensorplay.distributed.tensor.placement_types."
             f"Partial({self.reduce_op!r})",
@@ -1298,7 +1298,7 @@ class _MaskPartial(Partial):
     def __str__(self) -> str:
         return f"MaskP({self.reduce_op}, {self.offset_shape}, {self.offset_dim})"
 
-    def __fx_repr__(self) -> tuple[str, dict[str, Any]]:
+    def __graph_repr__(self) -> tuple[str, dict[str, Any]]:
         return (
             "tensorplay.distributed.tensor.placement_types."
             f"_MaskPartial(reduce_op={self.reduce_op!r}, "

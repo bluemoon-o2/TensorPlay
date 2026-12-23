@@ -413,7 +413,7 @@ def _create_fallback_choice(op_overload: Any) -> ExternKernelChoice:
         return existing
     return ExternKernelChoice(kernel=op_overload, name=fallback_name, has_out_variant=False, op_overload=op_overload, use_fallback_kernel=True)
 
-def autotune_custom_op(name: str, decompositions: list[Callable[..., Any]], inputs: list[tp.fx.Node], non_tensor_args: list[dict[str, Any]], op_overload: Any, user_input_gen_fns: dict[str, Callable[[Any], Any]] | None=None, config_patches_list: list[dict[str, Any]] | None=None, min_speedup_threshold: float=1.0, benchmark_with_cudagraphs: bool=False) -> tuple[TensorBox, _AutotuneChoice]:
+def autotune_custom_op(name: str, decompositions: list[Callable[..., Any]], inputs: list[tp.graph.Node], non_tensor_args: list[dict[str, Any]], op_overload: Any, user_input_gen_fns: dict[str, Callable[[Any], Any]] | None=None, config_patches_list: list[dict[str, Any]] | None=None, min_speedup_threshold: float=1.0, benchmark_with_cudagraphs: bool=False) -> tuple[TensorBox, _AutotuneChoice]:
     """Autotune custom operations by comparing multiple decomposition implementations.
 
     Currently supports SINGLE OUTPUT custom ops only.
@@ -560,7 +560,7 @@ def _lower_single_impl(impl: Callable[..., Any], impl_kwargs: dict[str, Any], ru
     Returns None if the impl adds guards, signaling caller to skip this choice.
     """
     from ..codegen.subgraph import inline_subgraph_to_ir_nodes
-    from tensorplay.graph.experimental.proxy_tensor import make_graph as make_fx
+    from tensorplay.graph.experimental.proxy_tensor import make_graph
     from tensorplay.graph.experimental.symbolic_shapes import ShapeEnvGuardError as _ShapeEnvGuardError
     from ..op_lowerings import select_decomp_table
     merged_kwargs = _merge_config_and_runtime_kwargs(impl_kwargs, runtime_kwargs)
@@ -574,7 +574,7 @@ def _lower_single_impl(impl: Callable[..., Any], impl_kwargs: dict[str, Any], ru
         context = shape_env.error_on_new_guards if shape_env is not None else contextlib.nullcontext
         try:
             with context():
-                impl_gm = make_fx(impl_wrapper, decomposition_table=decomposition_table, tracing_mode='symbolic')(*fake_inputs)
+                impl_gm = make_graph(impl_wrapper, decomposition_table=decomposition_table, tracing_mode='symbolic')(*fake_inputs)
         except (_ShapeEnvGuardError, AssertionError) as e:
             is_guard_error = isinstance(e, _ShapeEnvGuardError) or (isinstance(e, AssertionError) and 'Guard attempted while ShapeEnv guards are frozen' in str(e))
             if not is_guard_error:
@@ -593,7 +593,7 @@ def _lower_single_impl(impl: Callable[..., Any], impl_kwargs: dict[str, Any], ru
 def _range_based_lowering_fn(processed_configs: list[CustomOpConfig], default_impl: Callable[..., Any], name: str, op_overload: Any, input_gen_fns: dict[str, Callable[[Any], Any]] | None, tensor_name: str, dim_index: int, ranges: list[tuple[int, int | float]], tensor_inputs: list[Any], runtime_kwargs: dict[str, Any], range_upper_bound: int, config_generator: Callable[[dict[str, Any]], list[CustomOpConfig]] | None=None, min_speedup_threshold: float=1.0, benchmark_with_cudagraphs: bool=False) -> Any:
     """Range-based autotuning lowering function."""
     from ..codegen.subgraph import inline_subgraph_to_ir_nodes
-    from tensorplay.graph.experimental.proxy_tensor import make_graph as make_fx
+    from tensorplay.graph.experimental.proxy_tensor import make_graph
     from ..op_lowerings import select_decomp_table
     log.info('=== Range-based Autotuning for %s ===', name)
     log.info('Dispatch on: %s[%d], Ranges: %s', tensor_name, dim_index, ranges)
@@ -676,7 +676,7 @@ def _range_based_lowering_fn(processed_configs: list[CustomOpConfig], default_im
         try:
             context = shape_env.error_on_new_guards if shape_env is not None else contextlib.nullcontext
             with context():
-                dispatch_gm = make_fx(dispatch_fn, decomposition_table=decomposition_table, tracing_mode='symbolic')(*fake_inputs)
+                dispatch_gm = make_graph(dispatch_fn, decomposition_table=decomposition_table, tracing_mode='symbolic')(*fake_inputs)
             log.info('Successfully traced conditional dispatch')
             log.info('Traced graph:\n%s', dispatch_gm.graph)
         except (_ShapeEnvGuardError, AssertionError) as e:
@@ -687,7 +687,7 @@ def _range_based_lowering_fn(processed_configs: list[CustomOpConfig], default_im
             counters['tp']['custom_op_decomp_guard_skips'] += 1
             return None
         except Exception:
-            log.exception('make_fx tracing FAILED')
+            log.exception('make_graph tracing FAILED')
             raise
     ops_before = len(V.graph.operations)
     result = inline_subgraph_to_ir_nodes(dispatch_gm, tensor_inputs, f'{name}_dispatch')

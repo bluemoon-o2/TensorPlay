@@ -515,7 +515,7 @@ class SubgraphTemplate(KernelTemplate):
                 decomp_kwargs: dict[str, Any] = decomp_kwargs,
             ) -> Any:
                 from ..op_lowerings import select_decomp_table
-                from .....graph.experimental.proxy_tensor import make_graph as make_fx
+                from .....graph.experimental.proxy_tensor import make_graph
 
                 decomposition_table = select_decomp_table()
                 shape_env = V.fake_mode.shape_env
@@ -529,7 +529,7 @@ class SubgraphTemplate(KernelTemplate):
                     else contextlib.nullcontext()
                 )
                 with guard_ctx:
-                    return make_fx(
+                    return make_graph(
                         functools.partial(decomp, **decomp_kwargs),
                         decomposition_table=decomposition_table,
                         tracing_mode="real",

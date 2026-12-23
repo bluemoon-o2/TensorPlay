@@ -260,7 +260,7 @@ def test_backend_config():
 
 
 # ---------------------------------------------------------------------------
-# graph-mode quantization (fx)
+# graph-mode quantization (graph)
 # ---------------------------------------------------------------------------
 
 
@@ -275,16 +275,16 @@ class _TwoLayer(nn.Module):
 
 
 def test_graph_mode_quantization():
-    from tensorplay.ao.quantization.quantize_fx import convert_fx, prepare_fx
+    from tensorplay.ao.quantization.quantize_graph import convert_graph, prepare_graph
 
     model = _TwoLayer().eval()
     act_obs = q.MinMaxObserver.with_args(dtype=tp.qint8, quant_min=-128, quant_max=127)
     qconfig = q.QConfig(act_obs, q.default_per_channel_weight_observer)
     qconfig_mapping = q.QConfigMapping().set_object_type(nn.Linear, qconfig)
-    gm = prepare_fx(model, qconfig_mapping, (tp.rand(2, 4),))
+    gm = prepare_graph(model, qconfig_mapping, (tp.rand(2, 4),))
     assert hasattr(gm.linear, "activation_post_process")
     gm(tp.rand(2, 4))
-    cgm = convert_fx(gm)
+    cgm = convert_graph(gm)
     assert isinstance(cgm.linear, nnq.QuantizedLinear)
     xq = tp.quantize_per_tensor(tp.rand(2, 4), 0.01, 0, tp.qint8)
     out = cgm(xq)
@@ -292,7 +292,7 @@ def test_graph_mode_quantization():
 
 
 def test_graph_mode_fusion():
-    from tensorplay.ao.quantization.quantize_fx import fuse_fx
+    from tensorplay.ao.quantization.quantize_graph import fuse_graph
 
     class _ConvBnRelu(nn.Module):
         def __init__(self):
@@ -308,7 +308,7 @@ def test_graph_mode_fusion():
     x = tp.rand(1, 2, 5, 5)
     with tp.no_grad():
         ref = model(x)
-        gm = fuse_fx(model)
+        gm = fuse_graph(model)
         got = gm(x)
     assert tp.allclose(got, ref, atol=1e-4)
 
@@ -363,12 +363,12 @@ def test_experimental_apot():
 
 
 # ---------------------------------------------------------------------------
-# ns fx
+# ns graph
 # ---------------------------------------------------------------------------
 
 
-def test_numeric_suite_fx():
-    from tensorplay.ao.ns._numeric_suite_fx import extract_weights
+def test_numeric_suite_graph():
+    from tensorplay.ao.ns._numeric_suite_graph import extract_weights
 
     model = _TwoLayer().eval()
     results = extract_weights("a", model, "b", model)

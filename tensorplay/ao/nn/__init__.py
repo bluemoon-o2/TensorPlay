@@ -25,16 +25,24 @@ if _TYPE_CHECKING:
 
 __all__ = [
     "intrinsic",
+    "kv_cache",
     "qat",
     "quantizable",
     "quantized",
     "sparse",
+    "QuantizedKVCache",
 ]
 
 
-def __getattr__(name: str) -> "ModuleType":
-    if name in __all__:
-        import importlib
+def __getattr__(name: str):
+    import importlib
 
+    if name == "QuantizedKVCache":
+        return importlib.import_module(".kv_cache", __name__).QuantizedKVCache
+    if name in __all__:
         return importlib.import_module("." + name, __name__)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

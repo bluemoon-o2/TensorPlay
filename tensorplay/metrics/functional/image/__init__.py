@@ -1,3 +1,8 @@
+from tensorplay.metrics.functional.image.aupro import (
+    area_under_per_region_overlap,
+    connected_component_labels,
+    pro_curve,
+)
 from tensorplay.metrics.functional.image.d_lambda import spectral_distortion_index
 from tensorplay.metrics.functional.image.d_s import spatial_distortion_index
 from tensorplay.metrics.functional.image.ergas import error_relative_global_dimensionless_synthesis
@@ -14,10 +19,13 @@ from tensorplay.metrics.functional.image.tv import total_variation
 from tensorplay.metrics.functional.image.uqi import universal_image_quality_index
 
 __all__ = [
+    "area_under_per_region_overlap",
+    "connected_component_labels",
     "error_relative_global_dimensionless_synthesis",
     "learned_perceptual_image_patch_similarity",
     "multiscale_structural_similarity_index_measure",
     "peak_signal_noise_ratio",
+    "pro_curve",
     "relative_average_spectral_error",
     "root_mean_squared_error_using_sliding_window",
     "spatial_distortion_index",

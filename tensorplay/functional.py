@@ -4335,12 +4335,12 @@ def unfold_backward(grad_output, input_sizes, dim, size, step, *, out=None):
 def threshold(input, threshold, value, *, out=None):
     if out is not None:
         if _graph_state._TRACE_DEPTH:
-            _captured = _capture_call(threshold, (input, threshold, value), {'out': out})
+            _captured = _capture_call(globals()['threshold'], (input, threshold, value), {'out': out})
             if _captured is not None:
                 return _captured
         return _C.threshold(self=input, threshold=threshold, value=value, out=out)
     if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(threshold, (input, threshold, value), {})
+        _captured = _capture_call(globals()['threshold'], (input, threshold, value), {})
         if _captured is not None:
             return _captured
     return _C.threshold(self=input, threshold=threshold, value=value)
@@ -15432,7 +15432,7 @@ def _pad_enum(input, pad, mode, value=None):
 
 def pad(input, pad, mode='constant', value=None):
     if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(pad, (input, pad, mode, value), {})
+        _captured = _capture_call(globals()['pad'], (input, pad, mode, value), {})
         if _captured is not None:
             return _captured
     if isinstance(pad, int) and not isinstance(pad, bool):

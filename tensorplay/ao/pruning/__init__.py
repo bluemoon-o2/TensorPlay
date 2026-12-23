@@ -80,3 +80,21 @@ __all__ += [
     "get_dynamic_sparse_quantized_mapping",
     "get_static_sparse_quantized_mapping",
 ]
+
+from .semi_structured import (
+    SemiStructured24Tensor as SemiStructured24Tensor,
+    Sparse24Config as Sparse24Config,
+    WandaObservedLinear as WandaObservedLinear,
+    WandaObserver as WandaObserver,
+    sparse_24 as sparse_24,
+    sparsify_ as sparsify_,
+)
+
+__all__ += [
+    "SemiStructured24Tensor",
+    "Sparse24Config",
+    "sparse_24",
+    "WandaObserver",
+    "WandaObservedLinear",
+    "sparsify_",
+]

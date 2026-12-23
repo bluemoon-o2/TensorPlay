@@ -218,7 +218,7 @@ class CustomRuntimeEstimator(CustomPassBase):
     EXAMPLE:
 
     class MyCustomRuntimeEstimator(CustomRuntimeEstimator):
-        def __call__(self, node: fx.Node) -> float:
+        def __call__(self, node: graph.Node) -> float:
             # my custom runtime estimation logic
             return estimated_runtime
 
@@ -232,7 +232,7 @@ class CustomRuntimeEstimator(CustomPassBase):
         Implementation of the custom runtime estimator.
 
         Args:
-            node: An fx.Node object whose runtime is to be estimated.
+            node: An graph.Node object whose runtime is to be estimated.
 
         Returns:
             float: The estimated runtime for the node.
@@ -253,10 +253,10 @@ class CustomKnapsackSolver(CustomPassBase):
         def __call__(
             self,
             memory: list[float],
-            joint_graph: fx.Graph,
+            joint_graph: graph.Graph,
             max_memory: float,
             node_info: NodeInfo,
-            all_recomputable_banned_nodes: list[fx.Node],
+            all_recomputable_banned_nodes: list[graph.Node],
         ) -> tuple[list[int], list[int]]:
             # my custom knapsack solver logic
             return saved_node_idx, recomp_node_idx

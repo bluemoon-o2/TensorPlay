@@ -206,12 +206,15 @@ Tensor conj_physical_native(const Tensor& self) {
     // Real dtypes are self-conjugate: conj already answers a view over the
     // operand's geometry, so no clone round trip is needed.
     if (!isComplexType(self.dtype())) return ops::conj(self);
-    // A complex operand conjugates in one pass: the copy-after-conjugate
-    // detour allocates a temporary and walks the data twice for what a
-    // sign flip of the imaginary lanes answers.
+    if (self.is_conj()) {
+        auto raw_impl = make_intrusive<TensorImpl>(*self.unsafeGetTensorImpl());
+        raw_impl->set_conj(false);
+        return ops::clone(Tensor(std::move(raw_impl)), kContiguous);
+    }
 #if defined(__x86_64__)
-    if (self.is_contiguous() && (self.dtype() == DType::ComplexFloat ||
-                                 self.dtype() == DType::ComplexDouble)) {
+    if (self.device().is_cpu() && self.is_contiguous() &&
+        (self.dtype() == DType::ComplexFloat ||
+         self.dtype() == DType::ComplexDouble)) {
         Tensor out = Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),
                                    self.dtype(), self.device());
         conj_copy_simd(static_cast<const char*>(self.data_ptr()),
@@ -220,14 +223,18 @@ Tensor conj_physical_native(const Tensor& self) {
         return out;
     }
 #endif
-    return ops::clone(ops::conj(self), kContiguous);
+    return ops::complex(ops::real(self), ops::neg(ops::imag(self)));
 }
 
 Tensor& conj_physical__native(Tensor& self) {
     // A real operand is its own conjugate, so the in-place form has nothing
     // to write back.
     if (!isComplexType(self.dtype())) return self;
-    ops::copy_(self, ops::conj(self));
+    if (self.is_conj()) {
+        self.unsafeGetTensorImpl()->set_conj(false);
+        return self;
+    }
+    ops::copy_(self, ops::conj_physical(self));
     return self;
 }
 

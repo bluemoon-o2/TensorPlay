@@ -876,6 +876,266 @@ class RealTritonJITFunctionTest(unittest.TestCase):
         compute_nodes = [n for n in gm.graph.nodes if n.op == "call_function"]
         self.assertEqual(len(compute_nodes), 1)
 
+    @unittest.skipUnless(tp.cuda.is_available(), "CUDA required")
+    def test_triton_op_compile_and_opcheck_without_register_fake(self):
+        import warnings
+
+        @triton.jit
+        def add1_kernel(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
+            pid = tl.program_id(0)
+            offs = pid * BLOCK + tl.arange(0, BLOCK)
+            m = offs < n
+            tl.store(y_ptr + offs, tl.load(x_ptr + offs, mask=m) + 1.0, mask=m)
+
+        @library.triton_op("tritns::auto_fake_add1", mutates_args=())
+        def auto_fake_add1(x: tp.Tensor) -> tp.Tensor:
+            y = tp.empty_like(x)
+            n = x.numel()
+            library.wrap_triton(add1_kernel)[((n + 255) // 256,)](
+                x, y, n, BLOCK=256
+            )
+            return y
+
+        x = tp.randn(2048, device="cuda")
+        # Direct meta dispatch must skip the Triton launch without crashing.
+        meta_out = auto_fake_add1(tp.empty((2048,), dtype=x.dtype, device="meta"))
+        self.assertEqual(meta_out.device.type, "meta")
+        self.assertEqual(tuple(meta_out.shape), (2048,))
+
+        # Full tp.compile with downstream epilogue fusion, no register_fake!
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            compiled = tp.compile(lambda a: auto_fake_add1(a) * 2.0 + 3.0)
+            out = compiled(x)
+            tp.cuda.synchronize()
+            self.assertTrue(tp.allclose(out, (x + 1.0) * 2.0 + 3.0))
+            fallback_warns = [
+                str(w.message)
+                for w in caught
+                if "falling back" in str(w.message).lower()
+            ]
+            self.assertEqual(fallback_warns, [])
+
+        # opcheck test_faketensor succeeds via triton_op auto-fake.
+        library.opcheck(
+            auto_fake_add1,
+            (x,),
+            test_utils=("test_schema", "test_faketensor", "test_aot_dispatch_dynamic"),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+
+class NextGenLibraryFeaturesTest(unittest.TestCase):
+    """Tests for get_ctx, EffectType, OpOverload, Library.fallback,
+    register_torch_dispatch, and Stax compiler integration."""
+
+    def test_tile_lang_op_skips_launch_on_meta(self):
+        launched = []
+
+        class FakeTLKernel:
+            _tilelang_kernel = True
+
+            def __call__(self, x, y):
+                launched.append(True)
+                y.copy_(x + 1.0)
+
+        wrapped = library.wrap_tilelang(FakeTLKernel())
+
+        @library.tile_lang_op("tlmeta::add1", mutates_args=())
+        def tl_add1(x):
+            y = tp.empty_like(x)
+            wrapped(x, y)
+            return y
+
+        meta_out = tl_add1(tp.empty((8,), device="meta"))
+        self.assertEqual(meta_out.device.type, "meta")
+        self.assertEqual(tuple(meta_out.shape), (8,))
+        self.assertEqual(launched, [])
+
+        real_out = tl_add1(tp.tensor([1.0, 2.0]))
+        self.assertEqual(launched, [True])
+        self.assertTrue(tp.allclose(real_out, tp.tensor([2.0, 3.0])))
+
+    def test_op_overload_and_default_view(self):
+        @library.custom_op("ovlns::scale", mutates_args=())
+        def scale(x: tp.Tensor, factor: float = 2.0) -> tp.Tensor:
+            return x * factor
+
+        @scale.overload("out", mutates_args=("out",))
+        def scale_out(x: tp.Tensor, factor: float, out: tp.Tensor) -> tp.Tensor:
+            out.copy_(x * factor)
+            return out
+
+        self.assertEqual(scale.default.name(), "ovlns::scale.default")
+        self.assertEqual(scale.out.name(), "ovlns::scale.out")
+        self.assertIs(library.get_op("ovlns::scale.out"), scale.out.op_def)
+
+        x = tp.tensor([1.0, 2.0, 3.0])
+        self.assertTrue(tp.allclose(scale.default(x, 3.0), x * 3.0))
+        dst = tp.empty_like(x)
+        res = scale.out(x, 4.0, dst)
+        self.assertEqual(res.data_ptr(), dst.data_ptr())
+        self.assertTrue(tp.allclose(dst, x * 4.0))
+
+    def test_library_fallback_and_fallthrough_kernel(self):
+        lib_def = library.Library("fbtest", "DEF")
+        lib_def.define("fbtest::missing(Tensor x) -> Tensor")
+        seen = []
+
+        def my_fb(op, *args, **kwargs):
+            seen.append(op.name)
+            return args[0] + 10.0
+
+        lib_def.fallback(my_fb, "CPU")
+        op_missing = library.get_op("fbtest::missing")
+        out = op_missing(tp.tensor([1.0, 2.0]))
+        self.assertEqual(seen, ["fbtest::missing"])
+        self.assertTrue(tp.allclose(out, tp.tensor([11.0, 12.0])))
+
+        # fallthrough_kernel passes through to the composite kernel.
+        lib_def.define("fbtest::has_comp(Tensor x) -> Tensor")
+        lib_def.impl(
+            "has_comp",
+            lambda x: x * 5.0,
+            device_type="CompositeExplicitAutograd",
+        )
+        lib_def.fallback(library.fallthrough_kernel, "CPU")
+        op_comp = library.get_op("fbtest::has_comp")
+        self.assertTrue(tp.allclose(op_comp(tp.tensor([3.0])), tp.tensor([15.0])))
+
+    def test_register_torch_dispatch_override(self):
+        @library.custom_op("tdns::inc", mutates_args=())
+        def inc(x: tp.Tensor) -> tp.Tensor:
+            return x + 1.0
+
+        class TaggedTensor(tp.Tensor):
+            pass
+
+        hits = []
+
+        @library.register_torch_dispatch(inc, TaggedTensor)
+        def _(cls, args, kwargs):
+            hits.append(cls)
+            return "overridden"
+
+        t = tp.tensor([1.0]).as_subclass(TaggedTensor)
+        self.assertEqual(inc(t), "overridden")
+        self.assertEqual(hits, [TaggedTensor])
+        # Normal tensors still hit the fast path unaffected.
+        self.assertTrue(tp.allclose(inc(tp.tensor([1.0])), tp.tensor([2.0])))
+
+    def test_sentinels_and_get_ctx_error_outside_fake(self):
+        self.assertEqual(library.NAMELESS_SCHEMA, "NAMELESS_SCHEMA")
+        self.assertEqual(library.deprecated, "deprecated")
+        with self.assertRaises(RuntimeError):
+            library.get_ctx()
+
+    def test_stax_compile_mutating_none_returning_custom_ops(self):
+        import warnings
+
+        @library.custom_op("staxmut::add_one_", mutates_args=("x",))
+        def add_one_(x: tp.Tensor, v: float = 1.0) -> None:
+            x.add_(v)
+
+        @library.custom_op("staxmut::add_two_", mutates_args=("a", "b"))
+        def add_two_(a: tp.Tensor, b: tp.Tensor) -> None:
+            a.add_(10.0)
+            b.add_(20.0)
+
+        def fn(x, y):
+            u = x * 2.0
+            v = y * 3.0
+            add_one_(u, 5.0)
+            add_two_(u, v)
+            return u + v
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            compiled = tp.compile(fn)
+            x = tp.tensor([1.0, 2.0])
+            y = tp.tensor([3.0, 4.0])
+            got = compiled(x, y)
+            want = (x * 2.0 + 15.0) + (y * 3.0 + 20.0)
+            self.assertTrue(tp.allclose(got, want))
+            fallback_warns = [
+                str(w.message)
+                for w in caught
+                if "falling back" in str(w.message).lower()
+            ]
+            self.assertEqual(fallback_warns, [])
+
+    def test_stax_compile_ordered_effects_preserved_in_order(self):
+        import warnings
+
+        events = []
+
+        @library.custom_op(
+            "staxeff::log_tag",
+            mutates_args=(),
+            effect_type=library.EffectType.ORDERED,
+        )
+        def log_tag(x: tp.Tensor, tag: int) -> None:
+            events.append((tag, float(x.sum().item())))
+
+        def fn(x, y):
+            log_tag(x, 1)
+            log_tag(y, 2)
+            log_tag(x + y, 3)
+            return x * 2.0
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            compiled = tp.compile(fn)
+            a = tp.tensor([1.0, 2.0])
+            b = tp.tensor([10.0, 20.0])
+            _ = compiled(a, b)  # warmup / compile
+            events.clear()
+            out = compiled(a, b)
+            self.assertTrue(tp.allclose(out, a * 2.0))
+            self.assertEqual(events, [(1, 3.0), (2, 30.0), (3, 33.0)])
+            fallback_warns = [
+                str(w.message)
+                for w in caught
+                if "falling back" in str(w.message).lower()
+            ]
+            self.assertEqual(fallback_warns, [])
+
+    @unittest.skipUnless(tp.cuda.is_available(), "CUDA required")
+    def test_stax_compile_dynamic_new_dynamic_size(self):
+        import warnings
+
+        @library.custom_op("staxdyn::filter_pos", mutates_args=())
+        def filter_pos(x: tp.Tensor) -> tp.Tensor:
+            return x[x > 0]
+
+        @filter_pos.register_fake
+        def _(x):
+            u0 = library.get_ctx().new_dynamic_size(min=0, max=x.numel())
+            return tp.empty((u0,), dtype=x.dtype, device=x.device)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            compiled = tp.compile(lambda x: filter_pos(x) * 2.0 + 1.0)
+            for vals in (
+                [-1.0, 2.0, -3.0, 4.0, 5.0],
+                [10.0, -1.0, -2.0, -3.0, -4.0],
+                [-1.0, -2.0, -3.0, -4.0, -5.0],
+                [1.0, 2.0, 3.0, 4.0, 5.0],
+            ):
+                t_in = tp.tensor(vals, device="cuda")
+                got = compiled(t_in)
+                want = t_in[t_in > 0] * 2.0 + 1.0
+                self.assertEqual(got.shape, want.shape)
+                if want.numel() > 0:
+                    self.assertTrue(tp.allclose(got, want))
+            fallback_warns = [
+                str(w.message)
+                for w in caught
+                if "falling back" in str(w.message).lower()
+            ]
+            self.assertEqual(fallback_warns, [])
+
 
 if __name__ == "__main__":
     unittest.main()

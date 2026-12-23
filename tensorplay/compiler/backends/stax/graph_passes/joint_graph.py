@@ -490,7 +490,7 @@ class UniformValueConstantFolder(ConstantFolder):
             or node.target.overloadpacket in self.indexing_op_packets
         ):
             if not isinstance(node.args[0], Node):
-                raise AssertionError(f"expected fx.Node, got {type(node.args[0])}")
+                raise AssertionError(f"expected graph.Node, got {type(node.args[0])}")
             return self.env[node.args[0]]
 
         # we don't want to return unknown value for symints so that we can
@@ -687,7 +687,7 @@ def canonicalize_quant_mapping(gm: GraphModule):
         if quant_options_node is not None:
             if not isinstance(quant_options_node, Node):
                 raise AssertionError(
-                    f"expected fx.Node, got {type(quant_options_node)}"
+                    f"expected graph.Node, got {type(quant_options_node)}"
                 )
             quant_options = tp._higher_order_ops.InvokeQuant(
                 *invoke_quant.kwargs["quant_options"].args,
@@ -867,12 +867,380 @@ def canonicalize_tp_ir_passes(gm: GraphModule):
     canonicalize_quant_mapping(gm)
 
 
+def _make_tensor_meta(like: Any, shape: tuple[int, ...], dtype: Any = None) -> Any:
+    """Create metadata matching ``like`` with updated static ``shape`` and optional ``dtype``."""
+
+    if dtype is None:
+        dtype = like.dtype
+    strides = [1] * len(shape)
+    acc = 1
+    for i in range(len(shape) - 1, -1, -1):
+        strides[i] = acc
+        acc *= shape[i]
+    stride = tuple(strides)
+    if type(like).__name__ == "_RecordedTensorMetadata":
+        out = type(like).__new__(type(like))
+        out.shape = tuple(shape)
+        out.dtype = dtype
+        out.device = like.device
+        out.requires_grad = False
+        out._stride = stride
+        out._defined = True
+        out._storage_id = None
+        out._storage_offset = 0
+        return out
+    return like.new_empty_strided(shape, stride, dtype=dtype)
+
+
+def fuse_cross_entropy_joint(
+    graph: tp.graph.Graph,
+    input_device: tp.device | None = None,
+) -> int:
+    """Fuse ``log_softmax + nll_loss`` (fwd + bwd) into single-pass streaming CuTeDSL.
+
+    Runs on the joint graph BEFORE min-cut partitioning so the huge ``[N, V]``
+    ``log_softmax`` activation is never materialized or saved for backward —
+    only the 1D ``[N]`` float32 log-sum-exp vector crosses the fwd/bwd cut.
+    """
+
+    dev_type = str(getattr(input_device, "type", input_device or ""))
+    if dev_type != "cuda":
+        return 0
+    from ..op_lowerings import _row_kernels_loadable
+    if not _row_kernels_loadable():
+        return 0
+    from ..codegen.cutedsl.kernels import _extern
+
+    supported_dtypes = {tp.float16, tp.bfloat16, tp.float32}
+    supported_index_dtypes = {tp.int32, tp.int64}
+    count = 0
+
+    for ls_node in list(graph.nodes):
+        if ls_node.op != "call_function" or ls_node.target not in (
+            tp_ops.log_softmax.default,
+            tp_ops._log_softmax.default,
+        ):
+            continue
+        if len(ls_node.args) < 2:
+            continue
+        logits = ls_node.args[0]
+        dim = ls_node.args[1]
+        if not isinstance(logits, Node) or not isinstance(dim, int):
+            continue
+        if dim not in (1, -1):
+            continue
+        logits_val = logits.meta.get("val")
+        if logits_val is None or not hasattr(logits_val, "shape"):
+            continue
+        try:
+            shape = tuple(int(s) for s in logits_val.shape)
+        except Exception:
+            continue
+        if len(shape) != 2 or shape[0] <= 0 or shape[1] <= 0:
+            continue
+        if logits_val.dtype not in supported_dtypes:
+            continue
+        if ls_node.target is tp_ops.log_softmax.default and len(ls_node.args) >= 3:
+            dt = ls_node.args[2]
+            if dt is not None and dt != tp.undefined and dt != logits_val.dtype:
+                continue
+        if ls_node.target is tp_ops._log_softmax.default and len(ls_node.args) >= 3:
+            if bool(ls_node.args[2]):
+                continue
+
+        # Classify every user of log_softmax. All users must belong to this
+        # cross-entropy forward/backward pair so log_softmax can be eliminated.
+        gather_node = None
+        detach_node = None
+        nll_fwd_node = None
+        nll_bwd_node = None
+        ls_bwd_node = None
+        unrecognized = False
+        for u in ls_node.users:
+            if u.op != "call_function":
+                unrecognized = True
+                break
+            if u.target is tp_ops.gather.default and gather_node is None:
+                gather_node = u
+            elif u.target is tp_ops.detach.default and detach_node is None:
+                detach_node = u
+            elif u.target is tp_ops.nll_loss_forward.default and nll_fwd_node is None:
+                nll_fwd_node = u
+            elif u.target is tp_ops.nll_loss_backward.default and nll_bwd_node is None:
+                nll_bwd_node = u
+            elif u.target is tp_ops._log_softmax_backward_data.default and ls_bwd_node is None:
+                ls_bwd_node = u
+            else:
+                unrecognized = True
+                break
+        if unrecognized or gather_node is None:
+            continue
+
+        # Validate forward gather -> squeeze -> neg -> where_0 chain from decomposed nll_loss.
+        if len(gather_node.args) < 3 or gather_node.args[1] != 1 or len(gather_node.users) != 1:
+            continue
+        unsq_node = gather_node.args[2]
+        if (
+            not isinstance(unsq_node, Node)
+            or unsq_node.op != "call_function"
+            or unsq_node.target is not tp_ops.unsqueeze.default
+            or len(unsq_node.args) < 2
+            or unsq_node.args[1] != 1
+        ):
+            continue
+        idx_where = unsq_node.args[0]
+        if (
+            not isinstance(idx_where, Node)
+            or idx_where.op != "call_function"
+            or idx_where.target is not tp_ops.where.self
+            or len(idx_where.args) < 3
+        ):
+            continue
+        ne_node, target_node = idx_where.args[0], idx_where.args[1]
+        if (
+            not isinstance(ne_node, Node)
+            or ne_node.op != "call_function"
+            or ne_node.target is not tp_ops.ne.Scalar
+            or len(ne_node.args) < 2
+            or ne_node.args[0] is not target_node
+            or not isinstance(ne_node.args[1], int)
+        ):
+            continue
+        ignore_index = int(ne_node.args[1])
+        target_val = target_node.meta.get("val") if isinstance(target_node, Node) else None
+        if target_val is None or target_val.dtype not in supported_index_dtypes:
+            continue
+        try:
+            t_shape = tuple(int(s) for s in target_val.shape)
+        except Exception:
+            continue
+        if t_shape != (shape[0],):
+            continue
+
+        squeeze_node = next(iter(gather_node.users))
+        if (
+            squeeze_node.op != "call_function"
+            or squeeze_node.target is not tp_ops.squeeze.dim
+            or len(squeeze_node.args) < 2
+            or squeeze_node.args[1] != 1
+        ):
+            continue
+        neg_node = None
+        for su in squeeze_node.users:
+            if su.op == "call_function" and su.target is tp_ops.neg.default:
+                neg_node = su
+            elif su.op == "call_function" and su.target is tp_ops.zeros_like.default:
+                continue
+            else:
+                neg_node = None
+                break
+        if neg_node is None:
+            continue
+        # neg_node is used by where_0 (and possibly zeros_like_0).
+        where_0 = None
+        for nu in neg_node.users:
+            if nu.op == "call_function" and nu.target is tp_ops.where.self:
+                where_0 = nu
+                break
+        if (
+            where_0 is None
+            or len(where_0.args) < 3
+            or where_0.args[0] is not ne_node
+            or where_0.args[1] is not neg_node
+        ):
+            continue
+
+        # Validate backward chain if present.
+        if detach_node is not None:
+            if len(detach_node.users) != 1:
+                continue
+            cand_bwd = next(iter(detach_node.users))
+            if cand_bwd.op != "call_function" or cand_bwd.target is not tp_ops._log_softmax_backward_data.default:
+                continue
+            ls_bwd_node = cand_bwd
+
+        has_bwd = ls_bwd_node is not None or nll_bwd_node is not None or nll_fwd_node is not None
+        red = None
+        grad_out = None
+        if has_bwd:
+            if ls_bwd_node is None or nll_bwd_node is None:
+                continue
+            if len(nll_bwd_node.args) < 7 or len(nll_bwd_node.users) != 1:
+                continue
+            if next(iter(nll_bwd_node.users)) is not ls_bwd_node:
+                continue
+            if ls_bwd_node.args[0] is not nll_bwd_node or ls_bwd_node.args[2] not in (1, -1):
+                continue
+            grad_out = nll_bwd_node.args[0]
+            if (
+                nll_bwd_node.args[1] is not ls_node
+                or nll_bwd_node.args[2] is not target_node
+                or nll_bwd_node.args[3] is not None
+                or not isinstance(nll_bwd_node.args[4], int)
+                or nll_bwd_node.args[4] not in (0, 1, 2)
+                or nll_bwd_node.args[5] != ignore_index
+            ):
+                continue
+            red = int(nll_bwd_node.args[4])
+            if nll_fwd_node is not None:
+                if (
+                    len(nll_fwd_node.args) < 5
+                    or nll_fwd_node.args[1] is not target_node
+                    or nll_fwd_node.args[2] is not None
+                    or nll_fwd_node.args[3] != red
+                    or nll_fwd_node.args[4] != ignore_index
+                ):
+                    continue
+                # Ensure nll_fwd_node is only consumed by getitem(1) -> nll_bwd_node.
+                ok_fwd = True
+                for fu in nll_fwd_node.users:
+                    if (
+                        fu.op != "call_function"
+                        or fu.target is not operator.getitem
+                        or len(fu.args) < 2
+                        or fu.args[1] != 1
+                        or any(gu is not nll_bwd_node for gu in fu.users)
+                    ):
+                        ok_fwd = False
+                        break
+                if not ok_fwd:
+                    continue
+
+        # Rewrite forward: emit single-pass streaming cross_entropy_forward!
+        n_rows = shape[0]
+        f32_row_meta = _make_tensor_meta(logits_val, (n_rows,), tp.float32)
+        with graph.inserting_before(ls_node):
+            ce_out = graph.call_function(
+                _extern.cross_entropy_forward, (logits, target_node, ignore_index)
+            )
+            ce_out.meta["val"] = (f32_row_meta, f32_row_meta)
+            row_loss = graph.call_function(operator.getitem, (ce_out, 0))
+            row_loss.meta["val"] = f32_row_meta
+            lse = graph.call_function(operator.getitem, (ce_out, 1))
+            lse.meta["val"] = f32_row_meta
+            if logits_val.dtype != tp.float32:
+                row_loss_out = graph.call_function(
+                    tp_ops.to.dtype, (row_loss, logits_val.dtype, False, False, None)
+                )
+                row_loss_out.meta["val"] = _make_tensor_meta(
+                    logits_val, (n_rows,), logits_val.dtype
+                )
+            else:
+                row_loss_out = row_loss
+
+        where_0.replace_all_uses_with(row_loss_out)
+
+        # Rewrite backward: emit single-pass streaming cross_entropy_backward!
+        if has_bwd:
+            f32_scalar_meta = _make_tensor_meta(logits_val, (), tp.float32)
+            with graph.inserting_before(ls_bwd_node):
+                if red == 1:
+                    valid_sum = None
+                    for u in ne_node.users:
+                        if u.op == "call_function" and u.target is tp_ops.sum.default:
+                            valid_sum = u
+                            break
+                    if valid_sum is None:
+                        valid_sum = graph.call_function(tp_ops.sum.default, (ne_node,))
+                        valid_sum.meta["val"] = _make_tensor_meta(logits_val, (), tp.int64)
+                        valid_sum.meta["is_backward"] = True
+                    denom_f32 = graph.call_function(
+                        tp_ops.to.dtype, (valid_sum, tp.float32, False, False, None)
+                    )
+                    denom_f32.meta["val"] = f32_scalar_meta
+                    denom_f32.meta["is_backward"] = True
+                    g_f32 = graph.call_function(
+                        tp_ops.to.dtype, (grad_out, tp.float32, False, False, None)
+                    )
+                    g_f32.meta["val"] = f32_scalar_meta
+                    g_f32.meta["is_backward"] = True
+                    dloss = graph.call_function(tp_ops.div.Tensor, (g_f32, denom_f32))
+                    dloss.meta["val"] = f32_scalar_meta
+                    dloss.meta["is_backward"] = True
+                elif red == 2:
+                    dloss = graph.call_function(
+                        tp_ops.to.dtype, (grad_out, tp.float32, False, False, None)
+                    )
+                    dloss.meta["val"] = f32_scalar_meta
+                    dloss.meta["is_backward"] = True
+                else:
+                    dloss = graph.call_function(
+                        tp_ops.to.dtype, (grad_out, tp.float32, False, False, None)
+                    )
+                    dloss.meta["val"] = f32_row_meta
+                    dloss.meta["is_backward"] = True
+                # Donate logits buffer in-place when logits is a dead internal
+                # forward activation consumed solely by this cross-entropy pair
+                # (never a graph input/parameter or returned user output).
+                _VIEW_OPS = {
+                    tp_ops.view.default,
+                    tp_ops.reshape.default,
+                    tp_ops.alias.default,
+                    tp_ops.squeeze.default,
+                    tp_ops.squeeze.dim,
+                    tp_ops.unsqueeze.default,
+                    tp_ops.detach.default,
+                }
+                root = logits
+                while (
+                    root.op == "call_function"
+                    and root.target in _VIEW_OPS
+                    and root.args
+                    and isinstance(root.args[0], Node)
+                ):
+                    root = root.args[0]
+                donate_x = False
+                if (
+                    root.op == "call_function"
+                    and not root.meta.get("is_backward")
+                ):
+                    # Collect all alias views rooted at `root` and ensure no
+                    # node outside this CE forward/backward pair reads them.
+                    allowed_users = {ls_node, ce_out}
+                    alias_set = {root}
+                    work = [root]
+                    safe = True
+                    while work and safe:
+                        cur = work.pop()
+                        for u in cur.users:
+                            if u in allowed_users:
+                                continue
+                            if u.op == "output":
+                                safe = False
+                                break
+                            if u.op == "call_function" and u.target in _VIEW_OPS:
+                                if u not in alias_set:
+                                    alias_set.add(u)
+                                    work.append(u)
+                            else:
+                                safe = False
+                                break
+                    donate_x = safe
+                ce_bwd_args = (
+                    (logits, target_node, lse, dloss, ignore_index, True)
+                    if donate_x
+                    else (logits, target_node, lse, dloss, ignore_index)
+                )
+                dx = graph.call_function(
+                    _extern.cross_entropy_backward,
+                    ce_bwd_args,
+                )
+                dx.meta.update(ls_bwd_node.meta)
+                dx.meta["is_backward"] = True
+            ls_bwd_node.replace_all_uses_with(dx)
+
+        graph.eliminate_dead_code()
+        count += 1
+
+    return count
+
+
 def joint_graph_passes(
     graph: GraphModule,
     input_device: tp.device | None = None,
 ):
     """
-    Run FX transformations on the joint forwards+backwards graph.
+    Run Graph transformations on the joint forwards+backwards graph.
     """
     # The class arrives under another name because this very statement rebinds
     # the plain one: a partial over a name the function also assigns to would
@@ -903,6 +1271,11 @@ def joint_graph_passes(
     count += GraphTransformObserver(
         graph, "split_linear_bias"
     ).apply_graph_pass(split_linear_bias)
+    count += GraphTransformObserver(
+        graph, "fuse_cross_entropy_joint"
+    ).apply_graph_pass(
+        functools.partial(fuse_cross_entropy_joint, input_device=input_device)
+    )
 
     if config.joint_graph_constant_folding:
         GraphTransformObserver(graph, "constant_fold_uniform_value").apply_gm_pass(
@@ -1052,7 +1425,7 @@ def definitely_equal(
     view op. old_sizes is supposed to be the tensor shape and should not
     contain -1.
 
-    new_sizes can contains fx.Node when dynamic shape is enabled. In that
+    new_sizes can contains graph.Node when dynamic shape is enabled. In that
     case new_sizes[i].meta['val'] contains the real tp.SymInt.
     """
 

@@ -715,11 +715,11 @@ enforcing orthogonality of the learned parameters can improve convergence for RN
 applying [parametrizations](https://www.tensorplay.cn/guide/tutorials) such as this, and
 further allows for custom constraints to be defined.
 
-### Transforming Modules with FX
+### Transforming Modules with Graph
 
-The [FX](https://www.tensorplay.cn/docs/) component of TensorPlay provides a flexible way to transform
+The [Graph](https://www.tensorplay.cn/docs/) component of TensorPlay provides a flexible way to transform
 modules by operating directly on module computation graphs. This can be used to programmatically generate or
-manipulate modules for a broad array of use cases. To explore FX, check out these examples of using FX for
+manipulate modules for a broad array of use cases. To explore `tensorplay.graph`, check out these examples of using `tensorplay.graph` for
 [convolution + batch norm fusion](https://www.tensorplay.cn/guide/tutorials) and
 [CPU performance analysis](https://www.tensorplay.cn/guide/tutorials).
 

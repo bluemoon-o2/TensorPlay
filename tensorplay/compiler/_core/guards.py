@@ -23,6 +23,15 @@ import inspect
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Sequence, Tuple
 
+try:
+    from tensorplay._C._graph import (
+        CompiledFrameDispatcher as _CFrameDispatcher,
+        GuardEvaluator as _CGuardEvaluator,
+    )
+except Exception:
+    _CFrameDispatcher = None
+    _CGuardEvaluator = None
+
 
 @dataclass(frozen=True)
 class Guard:
@@ -136,7 +145,48 @@ class GuardChain:
             else ()
         )
         self._evaluate: Callable[..., bool] | None = None
+        self._c_guard: Any = None
         self.hits = 0
+
+    def _attach_fast_guard(self, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> None:
+        """Compile a C++ GuardEvaluator when all inputs are plain positional tensors."""
+
+        if (
+            _CGuardEvaluator is None
+            or kwargs
+            or self._guard_component
+            or self._data_component
+            or self._module_component
+        ):
+            return
+        grad_mode = -1
+        if self._state_component:
+            if (
+                isinstance(self._state_component, tuple)
+                and len(self._state_component) == 1
+                and isinstance(self._state_component[0], bool)
+            ):
+                grad_mode = 1 if self._state_component[0] else 0
+            elif (
+                isinstance(self._state_component, tuple)
+                and len(self._state_component) >= 2
+                and isinstance(self._state_component[0], bool)
+                and self._state_component[1] is False
+            ):
+                grad_mode = 1 if self._state_component[0] else 0
+            else:
+                return
+        ev = _CGuardEvaluator(len(args), grad_mode)
+        for idx, val in enumerate(args):
+            if not ev.add_tensor_guard(
+                idx,
+                val,
+                dynamic=self.dynamic,
+                check_strides=not self.dynamic,
+                check_requires_grad=True,
+            ):
+                return
+        self._c_guard = ev
 
     # -- introspection -------------------------------------------------------
 
@@ -230,6 +280,12 @@ class GuardChain:
         return self.module_evaluator()
 
     def evaluate(self, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> bool:
+        c_guard = self._c_guard
+        if c_guard is not None and not kwargs:
+            if c_guard.check_tuple(args):
+                self.hits += 1
+                return True
+            return False
         if self._evaluate is None:
             # Compile once: bind this chain into a closure so the hot path is
             # a single structured-signature comparison.
@@ -341,7 +397,7 @@ def build_guard_chain(
             and isinstance(component[1], tuple)
         ):
             param_names = tuple(f"arg{index}" for index in range(len(component[1])))
-    return GuardChain(
+    chain = GuardChain(
         key,
         param_names=param_names,
         dynamic=dynamic,
@@ -349,6 +405,122 @@ def build_guard_chain(
         gate_evaluator=gate_evaluator,
         module_evaluator=module_evaluator,
     )
+    chain._attach_fast_guard(args, kwargs)
+    return chain
+
+
+def has_active_backend_guard(artifact: Any) -> bool:
+    """Return True if ``artifact`` carries an active custom Python guard."""
+
+    guard = getattr(artifact, "_tensorplay_guard", None)
+    if guard is None:
+        return False
+    if hasattr(artifact, "_guard_fn") and artifact._guard_fn is None:
+        return False
+    return True
+
+
+def build_fast_frame_guard(
+    model: Any,
+    args: Tuple[Any, ...],
+    *,
+    dynamic: bool,
+    grad_mode: int,
+    state_roots_fn: Callable[[Any], Tuple[List[Any], List[Any]]] | None = None,
+) -> Any:
+    """Build a C++ GuardEvaluator covering tensors, scalars, globals, closures, and modules.
+
+    Returns ``None`` when any argument or captured state cannot be certified
+    entirely in C++ (e.g. arbitrary container inputs or custom Python objects).
+    """
+
+    if _CGuardEvaluator is None:
+        return None
+    import types
+    import tensorplay
+    from .api import _loaded_global_names_of_code
+
+    ev = _CGuardEvaluator(len(args), grad_mode)
+    for idx, val in enumerate(args):
+        if isinstance(val, tensorplay.Tensor):
+            if not ev.add_tensor_guard(
+                idx,
+                val,
+                dynamic=dynamic,
+                check_strides=not dynamic,
+                check_requires_grad=True,
+            ):
+                return None
+        elif val is None or isinstance(val, (bool, int, float, str)):
+            if not ev.add_scalar_guard(idx, val):
+                return None
+        else:
+            return None
+
+    # Watch every reachable global dict (only if the function actually loads
+    # globals), closure cell, and nn.Module state dict via CPython PyDict_Watch
+    # (1-ns atomic uint64_t version compare).
+    modules: List[Any] = []
+    functions: List[Any] = []
+    if state_roots_fn is not None:
+        try:
+            modules, functions = state_roots_fn(model)
+        except Exception:
+            return None
+    elif isinstance(model, types.FunctionType):
+        functions = [model]
+    elif isinstance(model, types.MethodType):
+        if isinstance(model.__self__, tensorplay.nn.Module):
+            modules = [model.__self__]
+        if isinstance(model.__func__, types.FunctionType):
+            functions = [model.__func__]
+    elif isinstance(model, tensorplay.nn.Module):
+        modules = list(model.modules())
+
+    watched_dicts: set[int] = set()
+
+    def _watch_dict(d: Any) -> bool:
+        if not isinstance(d, dict):
+            return True
+        did = id(d)
+        if did in watched_dicts:
+            return True
+        watched_dicts.add(did)
+        return bool(ev.add_dict_version_guard(d))
+
+    for fn in functions:
+        if not isinstance(fn, types.FunctionType):
+            continue
+        if _loaded_global_names_of_code(fn.__code__):
+            if not _watch_dict(fn.__globals__):
+                return None
+        for cell in fn.__closure__ or ():
+            try:
+                val = cell.cell_contents
+            except ValueError:
+                return None
+            # Mutable side-effect sinks (lists/dicts/sets/objects) are guarded
+            # by object identity; scalars/immutables by exact value equality.
+            identity_only = not (
+                val is None or isinstance(val, (bool, int, float, str))
+            )
+            if not ev.add_cell_guard(cell, identity_only=identity_only):
+                return None
+
+    for mod in modules:
+        if not _watch_dict(getattr(mod, "__dict__", None)):
+            return None
+        if not _watch_dict(getattr(mod, "_modules", None)):
+            return None
+        if not _watch_dict(getattr(mod, "_parameters", None)):
+            return None
+        if not _watch_dict(getattr(mod, "_buffers", None)):
+            return None
+        if hasattr(mod, "training"):
+            if not ev.add_attr_guard(mod, "training", identity_only=True):
+                return None
+
+    return ev
 
 
 def format_recompile_reasons(reasons: Sequence[Guard], limit: int = 4) -> str:

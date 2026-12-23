@@ -50,7 +50,7 @@ from .gemm_epilogue import (
     GemmReductionGeometry,
     GemmReductionPlan,
     NormalizedNode,
-    normalize_gemm_epilogue_fx_node,
+    normalize_gemm_epilogue_graph_node,
 )
 
 __all__ = [

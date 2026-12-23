@@ -372,7 +372,7 @@ def _record_memory_history(
     )
 
 
-def _snapshot(device: Any = None, augment_with_fx_traces=False):
+def _snapshot(device: Any = None, augment_with_graph_traces=False):
     r"""Return the allocator state, recorded history, and configuration.
 
     The dictionary contains ``segments`` (segment/block layout with optional
@@ -381,16 +381,16 @@ def _snapshot(device: Any = None, augment_with_fx_traces=False):
     ``host_traces``.
     """
     snapshot = _lcuda.memory_snapshot_dict()
-    if augment_with_fx_traces:
-        # FX stack augmentation needs a graph trace table, which this build
+    if augment_with_graph_traces:
+        # Graph stack augmentation needs a graph trace table, which this build
         # does not produce; the raw frames are still returned.
         pass
     return snapshot
 
 
-def _dump_snapshot(filename="dump_snapshot.pickle", augment_with_fx_traces=False):
+def _dump_snapshot(filename="dump_snapshot.pickle", augment_with_graph_traces=False):
     r"""Pickle :func:`_snapshot` to ``filename`` for offline analysis."""
-    snapshot = _snapshot(augment_with_fx_traces=augment_with_fx_traces)
+    snapshot = _snapshot(augment_with_graph_traces=augment_with_graph_traces)
     with open(filename, "wb") as handle:
         pickle.dump(snapshot, handle)
 

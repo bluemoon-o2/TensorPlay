@@ -2831,7 +2831,7 @@ class SIMDScheduling(BaseScheduling):
         if for_benchmark:
             # only do this if we are doing benchmarking.
             # When we are generating final code, the kernel name
-            # should be decided differently with node type, fx node name
+            # should be decided differently with node type, graph node name
             # etc.
             src_code = src_code.replace(str(Placeholder.KERNEL_NAME), "triton_")
         return kernel, ws_name, src_code

@@ -51,6 +51,24 @@ private:
     // can reject views created by shallow_copy_and_detach.
     bool is_view_ = false;
 
+    // Lazy O(1) conjugate view bit (DispatchKey::Conjugate): when set on a
+    // complex tensor, the logical values are the complex conjugate of the
+    // underlying storage without copying or launching a kernel.
+    mutable bool conjugated_ = false;
+
+    // Borrowed CPython wrapper pointer (TensorBase instance) for O(1) Python
+    // wrap identity without hash maps, PyCapsules, or instance __dict__s.
+    // Cleared by TensorBase's tp_dealloc; never copied or moved across impls.
+    struct PyObjSlot {
+        mutable void* ptr = nullptr;
+        PyObjSlot() noexcept = default;
+        PyObjSlot(const PyObjSlot&) noexcept : ptr(nullptr) {}
+        PyObjSlot(PyObjSlot&&) noexcept : ptr(nullptr) {}
+        PyObjSlot& operator=(const PyObjSlot&) noexcept { return *this; }
+        PyObjSlot& operator=(PyObjSlot&&) noexcept { return *this; }
+    };
+    PyObjSlot pyobj_slot_;
+
     // True when the tensor was auto-wrapped from a C++/Python number
     // ('t + 2' wraps 2).  Wrapped numbers participate in the result type
     // computation only when no plain tensor operand is present, so integer
@@ -196,6 +214,8 @@ public:
             : computeDispatchKey(device_);
         DispatchKeySet ks;
         ks.add(backend);
+        if (conjugated_) ks.add(DispatchKey::Conjugate);
+        if (storage_.is_negated()) ks.add(DispatchKey::Negative);
         if (is_batched()) {
             ks.add(toVmapKey(backend));
         } else if (!inference_tensor_) {
@@ -204,6 +224,20 @@ public:
         key_set_cache_ = ks;
         key_set_cache_valid_ = true;
         return key_set_cache_;
+    }
+
+    bool is_conj() const noexcept { return conjugated_; }
+    void set_conj(bool value) noexcept {
+        if (conjugated_ != value) {
+            conjugated_ = value;
+            invalidate_key_set();
+        }
+    }
+
+    void* pyobj_slot() const noexcept { return pyobj_slot_.ptr; }
+    void set_pyobj_slot(void* obj) const noexcept { pyobj_slot_.ptr = obj; }
+    void clear_pyobj_slot_if(void* obj) const noexcept {
+        if (pyobj_slot_.ptr == obj) pyobj_slot_.ptr = nullptr;
     }
 
     bool is_inference() const { return inference_tensor_; }
@@ -491,6 +525,15 @@ public:
         return static_cast<char*>(base_ptr) + storage_offset_ * elem_size;
     }
 
+    // Raw underlying buffer pointer without materializing deferred conjugate
+    // views (matches PyTorch Tensor::data_ptr() storage-sharing semantics).
+    void* raw_data_ptr() const {
+        if (!has_storage()) return nullptr;
+        void* base_ptr = storage_.data();
+        if (!base_ptr) return nullptr;
+        return static_cast<char*>(base_ptr) + storage_offset_ * elementSize(dtype_);
+    }
+
 private:
     // Tell the allocator that the bytes are about to be used by the stream
     // work is currently submitted to, so it can defer reuse of a freed block
@@ -512,7 +555,7 @@ public:
     // bytes.  Handing out the bytes therefore costs no kernel; a tensor that is
     // never reached never pays.
     void cow_materialize_if_needed() const {
-        if (storage_.defined() && (storage_.is_shared() || storage_.is_negated())) {
+        if (storage_.defined() && (storage_.is_shared() || storage_.is_negated() || conjugated_)) {
             cow_materialize();
         }
     }

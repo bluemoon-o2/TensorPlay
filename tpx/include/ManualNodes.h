@@ -631,6 +631,7 @@ struct MatmulBackward : public Node {
         // Broadcast-accumulate `g` down to `target` (using the kernels'
         // sum_to_shape_cpu, expressed with a recordable batched keepdim sum).
         auto reduce_to = [](const Tensor& g, const Tensor& target) {
+            if (g.sizes() == target.sizes()) return g;
             const auto src = static_cast<std::vector<int64_t>>(g.shape());
             const auto dst = static_cast<std::vector<int64_t>>(target.shape());
             std::vector<int64_t> dims;
@@ -647,6 +648,38 @@ struct MatmulBackward : public Node {
                 out = ops::reshape(out, dst);
             return out;
         };
+
+        // Fast path for batched-input x 2D-weight projections (..., M, K) @ (K, N):
+        // flatten leading dims into a single 2D GEMM instead of a 3D BMM
+        // followed by a dim-0 sum reduction over a (B, K, N) temporary.
+        if (!self_vector && !other_vector && self_m.dim() >= 3 && other_m.dim() == 2) {
+            const int64_t K = other_m.size(0);
+            const int64_t N = other_m.size(1);
+            const int64_t rows = (K > 0) ? (self_m.numel() / K) : 0;
+            if (rows > 0 && K > 0 && N > 0 && grad_m.numel() == rows * N) {
+                Tensor grad_2d = ops::reshape(grad_m, {rows, N});
+                Tensor grad_self;
+                if (want_self) {
+                    Tensor g = grad_2d;
+                    if (g.dtype() != other_m.dtype()) g = g.to(other_m.dtype());
+                    grad_self = ops::reshape(
+                        ops::matmul(g, ops::t(other_m)),
+                        static_cast<std::vector<int64_t>>(self_m.shape()));
+                    if (grad_self.dtype() != self.dtype())
+                        grad_self = grad_self.to(self.dtype());
+                }
+                Tensor grad_other;
+                if (want_other) {
+                    Tensor g = grad_2d;
+                    if (g.dtype() != self_m.dtype()) g = g.to(self_m.dtype());
+                    Tensor self_2d = ops::reshape(self_m, {rows, K});
+                    grad_other = ops::matmul(ops::t(self_2d), g);
+                    if (grad_other.dtype() != other.dtype())
+                        grad_other = grad_other.to(other.dtype());
+                }
+                return {grad_self, grad_other};
+            }
+        }
 
         Tensor grad_self;
         if (want_self) {

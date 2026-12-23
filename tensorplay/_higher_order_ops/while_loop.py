@@ -27,7 +27,7 @@ from tensorplay._higher_order_ops.utils import (
     filter_with_masks,
     fill_none_with_masks,
     autograd_not_implemented,
-    _maybe_reenter_make_fx,
+    _maybe_reenter_make_graph,
     split_into_chunks,
     unique_graph_id,
     validate_subgraph_args_types,
@@ -457,8 +457,8 @@ def trace_while_loop(
             real_carried if all(c is not None for c in real_carried)
             else tuple(carried_inputs)
         )
-        cond_graph = _maybe_reenter_make_fx(cond_fn)(*trace_carried, *additional_inputs)
-        body_graph = _maybe_reenter_make_fx(body_fn)(*trace_carried, *additional_inputs)
+        cond_graph = _maybe_reenter_make_graph(cond_fn)(*trace_carried, *additional_inputs)
+        body_graph = _maybe_reenter_make_graph(body_fn)(*trace_carried, *additional_inputs)
 
     i, cond_name = unique_graph_id(proxy_mode, prefix="while_loop_cond_graph")
     body_name = f"while_loop_body_graph_{i}"

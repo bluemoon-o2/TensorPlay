@@ -154,6 +154,12 @@ Tensor div_scalar_kernel(const Tensor& self, const Scalar& other) {
         default:
             TP_THROW(NotImplementedError, "CUDA div_scalar: unsupported dtype");
     }
+    if (isFloatingType(result_dtype) &&
+        try_binary_value(result.numel(), a, result, Scalar(1), other,
+                         BinaryDivVecOp{})) {
+        CUDA_CHECK(cudaGetLastError());
+        return result;
+    }
     TensorIterator iter = make_scalar_iter(result, a, other);
     run_binary_iter<IterDivFunctor>(iter, Scalar(1));
     CUDA_CHECK(cudaGetLastError());
@@ -193,6 +199,12 @@ Tensor& div_scalar_inplace_kernel(Tensor& self, const Scalar& other) {
             break;
         default:
             TP_THROW(NotImplementedError, "CUDA div_scalar_: unsupported dtype");
+    }
+    if (isFloatingType(self.dtype()) &&
+        try_binary_value(self.numel(), self, self, Scalar(1), other,
+                         BinaryDivVecOp{})) {
+        CUDA_CHECK(cudaGetLastError());
+        return self;
     }
     TensorIterator iter = make_scalar_iter(self, self, other);
     run_binary_iter<IterDivFunctor>(iter, Scalar(1));

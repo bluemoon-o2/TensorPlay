@@ -1,6 +1,6 @@
 #include "python_bindings.h"
 #include "tensorplay/ops/TensorBindingsGenerated.h"
-#include "tensorplay/ops/TensorCPythonGenerated.h"
+#include "CPythonBridge.h"
 #include "Dispatcher.h"
 #include "Graph.h"
 #include "Context.h"
@@ -634,6 +634,57 @@ void init_ops(py::module_& m) {
     }, "op_name"_a, "device_type"_a = py::none());
 
     m.def("_first_device_key", &first_device_key);
+
+    // Direct CUDA quantized fast-path ops (dispatched via p10::Dispatcher so
+    // non-CUDA builds link cleanly without CUDA symbols).
+    m.def("_weight_fp8_mm", [](const Tensor& self, const Tensor& weight_fp8,
+                               const Tensor& scale,
+                               std::optional<Tensor> bias) {
+        auto key = tensorplay::computeDispatchKey(self.device());
+        return tensorplay::DispatchStub<
+            Tensor, const Tensor&, const Tensor&, const Tensor&,
+            const std::optional<Tensor>&>::call(
+            "_weight_fp8_mm", key, self, weight_fp8, scale, bias);
+    }, "self"_a, "weight_fp8"_a, "scale"_a, "bias"_a = py::none());
+
+    m.def("_quantize_fp8_rowwise", [](const Tensor& self, int64_t fp8_code,
+                                      double eps) {
+        auto key = tensorplay::computeDispatchKey(self.device());
+        return tensorplay::DispatchStub<
+            std::tuple<Tensor, Tensor>, const Tensor&, int64_t, double>::call(
+            "_quantize_fp8_rowwise", key, self, fp8_code, eps);
+    }, "self"_a, "fp8_code"_a = 0, "eps"_a = 1e-12);
+
+    m.def("_int8_mm_rescale_epilogue",
+          [](const Tensor& out, const Tensor& row_scale,
+             const Tensor& col_scale, std::optional<Tensor> bias,
+             int64_t out_dtype_code) {
+              auto key = tensorplay::computeDispatchKey(out.device());
+              return tensorplay::DispatchStub<
+                  Tensor, const Tensor&, const Tensor&, const Tensor&,
+                  const std::optional<Tensor>&, int64_t>::call(
+                  "_int8_mm_rescale_epilogue", key, out, row_scale, col_scale,
+                  bias, out_dtype_code);
+          },
+          "out"_a, "row_scale"_a, "col_scale"_a, "bias"_a = py::none(),
+          "out_dtype_code"_a = 0);
+
+    m.def("_nvfp4_pack", [](const Tensor& weight) {
+        auto key = tensorplay::computeDispatchKey(weight.device());
+        return tensorplay::DispatchStub<
+            std::tuple<Tensor, Tensor, Tensor>, const Tensor&>::call(
+            "_nvfp4_pack", key, weight);
+    }, "weight"_a);
+
+    m.def("_nvfp4_dequant", [](const Tensor& packed, const Tensor& block_scales,
+                               const Tensor& global_scale,
+                               int64_t out_dtype_code) {
+        auto key = tensorplay::computeDispatchKey(packed.device());
+        return tensorplay::DispatchStub<
+            Tensor, const Tensor&, const Tensor&, const Tensor&, int64_t>::call(
+            "_nvfp4_dequant", key, packed, block_scales, global_scale,
+            out_dtype_code);
+    }, "packed"_a, "block_scales"_a, "global_scale"_a, "out_dtype_code"_a = 0);
 
     // Bind generated functions (includes *_like, transpose, permute, etc.)
     // onto the dedicated op-functions submodule; every bound name is then

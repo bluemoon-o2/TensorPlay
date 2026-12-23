@@ -124,6 +124,14 @@ def _quantize_fp8_rowwise(
     flat = tensor.reshape(-1, tensor.shape[-1]) if tensor.dim() > 2 else tensor
     if flat.dim() != 2:
         raise ValueError("_quantize_fp8_rowwise expects a 2-D tensor")
+    if (
+        flat.device.type == "cuda"
+        and fp8_dtype in (tp.float8_e4m3fn, tp.float8_e5m2)
+        and hasattr(tp._C, "_quantize_fp8_rowwise")
+    ):
+        fp8_code = 1 if fp8_dtype == tp.float8_e5m2 else 0
+        codes, scale = tp._C._quantize_fp8_rowwise(flat, fp8_code, float(eps))
+        return codes.reshape(tensor.shape), scale.reshape(list(tensor.shape[:-1]) + [1])
     K = flat.shape[1]
     scale = tp._C.choose_scale_float8(flat, [1, K], fp8_dtype)
     scale = scale.clamp(min=eps)

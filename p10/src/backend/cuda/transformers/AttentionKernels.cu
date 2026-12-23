@@ -39,15 +39,11 @@
 // same namespace, and the two would agree only for as long as someone kept
 // them edited together.
 #if !defined(USE_ROCM) && \
-    __has_include("flash/flash_fwd_kernel.h") && \
+    __has_include("flash/flash.h") && \
     __has_include("../../../../third_party/cutlass/include/cute/tensor.hpp")
 #define TP_HAS_NATIVE_CUTE_FLASH 1
-#define FLASHATTENTION_DISABLE_DROPOUT
-#define FLASHATTENTION_DISABLE_ALIBI
-#define FLASHATTENTION_DISABLE_LOCAL
-#define FLASH_NAMESPACE tensorplay_native_flash
-#include "flash/flash.h"
-#include "flash/flash_fwd_kernel.h"
+#include "FlashFwdParams.h"
+#include "FlashBwdParams.h"
 // The forward launcher picks the kernel by element type, head width and causal
 // choice and is defined in a translation unit of its own, one leaf per file, so
 // that no file holds every instantiation at once.  It is declared here, inside
@@ -56,12 +52,6 @@ namespace tensorplay_native_flash {
 void run_mha_fwd(Flash_fwd_params& params, cudaStream_t stream,
                  bool force_split_kernel = false);
 }  // namespace tensorplay_native_flash
-#include "flash/flash_bwd_preprocess_kernel.h"
-#include "flash/flash_bwd_kernel.h"
-#undef FLASH_NAMESPACE
-#undef FLASHATTENTION_DISABLE_LOCAL
-#undef FLASHATTENTION_DISABLE_ALIBI
-#undef FLASHATTENTION_DISABLE_DROPOUT
 #endif
 
 #define CUDA_CHECK(condition) \
@@ -1894,9 +1884,16 @@ std::tuple<Tensor, Tensor> sdpa_fused_forward_cuda(
   // put the heads second for it.  Writing either result in the batched order
   // would leave the kernel reading a row at one stride and writing it at
   // another, which fills the buffer with plausible numbers in the wrong slots.
-  Tensor out = Tensor::empty(
-      {packed ? 1 : B, packed ? Tq : Hq, packed ? Hq : Tq, D}, q.dtype(),
-      q.device());
+  // Preserve sequence-major layout (B, Tq, Hq, D).transpose(1, 2) when query
+  // arrived in that layout (standard Transformer QKV projection), so the
+  // downstream attn.transpose(1, 2).contiguous().view(B, S, D) is zero-copy.
+  const bool seq_major_out =
+      !packed && Tq > 1 && q4.stride(1) == D && q4.stride(2) >= Hq * D;
+  Tensor out = seq_major_out
+      ? Tensor::empty({B, Tq, Hq, D}, q.dtype(), q.device()).transpose(1, 2)
+      : Tensor::empty(
+            {packed ? 1 : B, packed ? Tq : Hq, packed ? Hq : Tq, D}, q.dtype(),
+            q.device());
   Tensor lse = packed ? Tensor::empty({Hq, Tq}, DType::Float32, q.device())
                       : Tensor::empty({B, Hq, Tq}, DType::Float32, q.device());
 
@@ -2417,166 +2414,16 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cuda(
 }
 
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
-template <typename KernelTraits>
-__global__ void tp_flash_bwd_dot_do_o_kernel(
-    const ::tensorplay_native_flash::Flash_bwd_params params) {
-  ::tensorplay_native_flash::compute_dot_do_o<true, KernelTraits>(params);
-}
-
-template <typename KernelTraits, bool IsDropout, bool IsCausal, bool IsLocal,
-          bool IsEvenMN, bool HasAlibi, bool IsSoftcap>
-__global__ void tp_flash_bwd_dq_dk_dv_kernel(
-    const ::tensorplay_native_flash::Flash_bwd_params params) {
-  static_assert(!(IsCausal && IsLocal),
-                "a causal call is not a local-window call");
-  ::tensorplay_native_flash::compute_dq_dk_dv_seqk_parallel<
-      KernelTraits, IsDropout, IsCausal, IsLocal, HasAlibi, IsEvenMN,
-      !HasAlibi, IsSoftcap>(params);
-}
-
-template <typename KernelTraits>
-__global__ void tp_flash_bwd_convert_dq_kernel(
-    const ::tensorplay_native_flash::Flash_bwd_params params, int nsplits) {
-  ::tensorplay_native_flash::convert_dQ<KernelTraits>(params, nsplits);
-}
-
-// The schedule each head width runs on: the block sizes and atom layouts the
-// launch template picks when the shared-memory budget is tight, which keeps
-// every entry launchable on the smallest sm80-and-newer part.  The widest
-// heads give up the Q double buffer to fit.
-template <int D, typename ElementT> struct BwdKernelTraitsFor;
-template <typename T> struct BwdKernelTraitsFor<32, T> {
-  using Traits = Flash_bwd_kernel_traits<32, 128, 128, 8, 4, 4, 4, true, false, T>;
-};
-template <typename T> struct BwdKernelTraitsFor<64, T> {
-  using Traits = Flash_bwd_kernel_traits<64, 64, 128, 8, 2, 4, 4, true, false, T>;
-};
-template <typename T> struct BwdKernelTraitsFor<96, T> {
-  using Traits = Flash_bwd_kernel_traits<96, 64, 128, 8, 2, 4, 4, true, false, T>;
-};
-template <typename T> struct BwdKernelTraitsFor<128, T> {
-  using Traits = Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, T>;
-};
-template <typename T> struct BwdKernelTraitsFor<192, T> {
-  using Traits = Flash_bwd_kernel_traits<192, 64, 64, 8, 4, 2, 2, true, true, T>;
-};
-template <typename T> struct BwdKernelTraitsFor<256, T> {
-  using Traits = Flash_bwd_kernel_traits<256, 64, 32, 8, 4, 1, 2, true, true, T>;
-};
-
-// The shared memory one launch of the schedule for ``D`` asks for.  The sizes
-// scale with the element width, and the two half-precision element types are
-// the same width, so one of them stands for both.
-template <int D>
-constexpr int bwd_launch_smem() {
-  using Traits = typename BwdKernelTraitsFor<D, cutlass::half_t>::Traits;
-  return std::max(Traits::kSmemSize1colblock, Traits::kSmemdQSize);
-}
-
 // The head widths a fused backward schedule exists for, and whether the
 // device offers the shared memory that schedule's launch asks for.
 bool flash_bwd_schedule_serves(int64_t d) {
-  int wanted = 0;
-  switch (d) {
-    case 32: wanted = bwd_launch_smem<32>(); break;
-    case 64: wanted = bwd_launch_smem<64>(); break;
-    case 96: wanted = bwd_launch_smem<96>(); break;
-    case 128: wanted = bwd_launch_smem<128>(); break;
-    case 192: wanted = bwd_launch_smem<192>(); break;
-    case 256: wanted = bwd_launch_smem<256>(); break;
-    default: return false;
-  }
+  const int wanted = ::tensorplay_native_flash::tp_flash_bwd_smem_bytes(d);
+  if (wanted < 0) return false;
   int max_smem = 0;
   TP_CUDA_CHECK(cudaDeviceGetAttribute(
       &max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin,
       getCurrentCUDAStream().device_index()));
   return wanted <= max_smem;
-}
-
-template <typename ElementT, int D, bool IsDropout, bool IsCausal, bool IsLocal,
-          bool IsEvenMN, bool HasAlibi, bool IsSoftcap>
-void launch_tp_flash_bwd_dq_dk_dv(
-    const ::tensorplay_native_flash::Flash_bwd_params& params,
-    dim3 grid, cudaStream_t stream) {
-  using KernelTraits = typename BwdKernelTraitsFor<D, ElementT>::Traits;
-  constexpr int smem_size = KernelTraits::kSmemSize1colblock;
-  auto kernel = &tp_flash_bwd_dq_dk_dv_kernel<KernelTraits, IsDropout, IsCausal,
-                                              IsLocal, IsEvenMN, HasAlibi,
-                                              IsSoftcap>;
-  if (smem_size >= 48 * 1024) {
-    TP_CUDA_CHECK(cudaFuncSetAttribute(
-        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-  }
-  kernel<<<grid, KernelTraits::kNThreads, smem_size, stream>>>(params);
-  TP_CUDA_CHECK(cudaGetLastError());
-}
-
-template <typename ElementT, int D, bool IsDropout, bool IsCausal>
-void launch_tp_flash_bwd(
-    ::tensorplay_native_flash::Flash_bwd_params& params,
-    int64_t B, int64_t H, int64_t lq, int64_t lk, bool has_alibi, bool varlen,
-    cudaStream_t stream) {
-  using KernelTraits = typename BwdKernelTraitsFor<D, ElementT>::Traits;
-  const int m_blocks = static_cast<int>(
-      (lq + KernelTraits::kBlockM - 1) / KernelTraits::kBlockM);
-  const int n_blocks = static_cast<int>(
-      (lk + KernelTraits::kBlockN - 1) / KernelTraits::kBlockN);
-  const dim3 grid_m(m_blocks, static_cast<unsigned>(B), static_cast<unsigned>(H));
-  const dim3 grid_n(n_blocks, static_cast<unsigned>(B), static_cast<unsigned>(H));
-
-  tp_flash_bwd_dot_do_o_kernel<KernelTraits><<<
-      grid_m, KernelTraits::kNThreads, 0, stream>>>(params);
-  TP_CUDA_CHECK(cudaGetLastError());
-
-  // A row block runs past the end of its tensor unless the length divides
-  // the block height, and the query and key lengths each divide their own.
-  // A linear bias also forces the general boundary predication used by its
-  // kernel variant, so the aligned shortcut is only taken without slopes.
-  auto launch_core = [&](auto softcap_tag) {
-    constexpr bool IsSoftcap = decltype(softcap_tag)::value;
-    auto launch_variant = [&](auto local_tag) {
-      constexpr bool IsLocal = decltype(local_tag)::value;
-      if (has_alibi) {
-        launch_tp_flash_bwd_dq_dk_dv<ElementT, D, IsDropout, IsCausal,
-                                     IsLocal, false, true, IsSoftcap>(
-            params, grid_n, stream);
-      } else if (!varlen && !IsLocal &&
-                 lq % KernelTraits::kBlockM == 0 &&
-                 lk % KernelTraits::kBlockN == 0) {
-        launch_tp_flash_bwd_dq_dk_dv<ElementT, D, IsDropout, IsCausal,
-                                     IsLocal, true, false, IsSoftcap>(
-            params, grid_n, stream);
-      } else {
-        // Local windows always need the boundary mask, even on aligned tiles,
-        // so they cannot take the even-length shortcut above.
-        launch_tp_flash_bwd_dq_dk_dv<ElementT, D, IsDropout, IsCausal,
-                                     IsLocal, false, false, IsSoftcap>(
-            params, grid_n, stream);
-      }
-    };
-    if constexpr (!IsCausal) {
-      if (params.window_size_left >= 0 || params.window_size_right >= 0) {
-        launch_variant(std::true_type{});
-        return;
-      }
-    }
-    launch_variant(std::false_type{});
-  };
-  if (params.softcap > 0.0f) {
-    launch_core(std::true_type{});
-  } else {
-    launch_core(std::false_type{});
-  }
-
-  auto convert_kernel = &tp_flash_bwd_convert_dq_kernel<KernelTraits>;
-  if (KernelTraits::kSmemdQSize >= 48 * 1024) {
-    TP_CUDA_CHECK(cudaFuncSetAttribute(
-        convert_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-        KernelTraits::kSmemdQSize));
-  }
-  convert_kernel<<<grid_m, KernelTraits::kNThreads,
-                   KernelTraits::kSmemdQSize, stream>>>(params, 1);
-  TP_CUDA_CHECK(cudaGetLastError());
 }
 
 // Packed calls read each sequence's extent from cumulative tables and lay the
@@ -2590,16 +2437,24 @@ struct FlashBwdPackedLayout {
   int64_t max_k;
 };
 
-template <typename ElementT, int D, bool IsDropout, bool IsCausal>
-std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute_impl(
+std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute(
     const Tensor& grad_output, const Tensor& query, const Tensor& key,
     const Tensor& value, const Tensor& output, const Tensor& logsumexp,
-    double scale, double dropout_p, const Tensor& rng_state,
+    int64_t d, double scale, bool is_dropout, bool is_causal,
+    double dropout_p, const Tensor& rng_state,
     const std::optional<Tensor>& alibi_slopes,
-    std::optional<double> softcap,
+    std::optional<double> softcap = std::nullopt,
     const FlashBwdPackedLayout* packed_layout = nullptr,
     bool causal_diagonal_top_left = false,
     int64_t window_left = -1, int64_t window_right = -1) {
+  if (d == 256 && is_dropout) {
+    TP_THROW(NotImplementedError,
+             "no fused attention backward with dropout for head width 256");
+  }
+  if (::tensorplay_native_flash::tp_flash_bwd_smem_bytes(d) < 0) {
+    TP_THROW(NotImplementedError,
+             "no fused attention backward for head width ", d);
+  }
   const bool packed = packed_layout != nullptr;
   const int64_t H = query.size(1);
   const int64_t Hkv = key.size(1);
@@ -2624,21 +2479,57 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute_impl(
   Tensor v = feature_contiguous(value);
   Tensor go = feature_contiguous(grad_output);
   Tensor out = feature_contiguous(output);
-  Tensor d_q = packed
-      ? Tensor::empty({total_q, H, D}, query.dtype(), query.device())
-      : Tensor::empty({B, H, lq, D}, query.dtype(), query.device());
-  // Grouped query heads share a key/value head, so each query head writes its
-  // own gradient slot and the group is folded once the kernel has run.
-  Tensor d_k = packed
-      ? Tensor::empty({total_k, H, D}, query.dtype(), query.device())
-      : Tensor::empty({B, H, lk, D}, query.dtype(), query.device());
-  Tensor d_v = packed
-      ? Tensor::empty({total_k, H, D}, query.dtype(), query.device())
-      : Tensor::empty({B, H, lk, D}, query.dtype(), query.device());
+  // When Q, K, V are slices of a fused [B, S, 3*H*D] QKV projection, allocate
+  // a single contiguous [B, S, 3, H, D] gradient buffer and write dQ/dK/dV
+  // directly into its 3 slices so downstream cat([dQ, dK, dV], -1) is a
+  // zero-copy O(1) view (eliminating 96 MB/layer of copy traffic + 1 kernel).
+  const int64_t qkv_row_stride = 3 * H * d;
+  const int64_t qkv_batch_stride = lq * qkv_row_stride;
+  const bool fused_qkv_layout =
+      !packed && group == 1 && lq == lk && lq > 1 &&
+      q.stride(1) == d && k.stride(1) == d && v.stride(1) == d &&
+      q.stride(2) == qkv_row_stride && k.stride(2) == qkv_row_stride &&
+      v.stride(2) == qkv_row_stride &&
+      (B == 1 || (q.stride(0) == qkv_batch_stride &&
+                  k.stride(0) == qkv_batch_stride &&
+                  v.stride(0) == qkv_batch_stride));
+  // Otherwise match sequence-major strides (B, S, H, D).transpose(1, 2) when
+  // inputs came from a projection so TransposeBackward + ViewBackward are zero-copy.
+  const bool q_seq_major =
+      !packed && lq > 1 && q.stride(1) == d && q.stride(2) >= H * d;
+  const bool k_seq_major =
+      !packed && group == 1 && lk > 1 && k.stride(1) == d && k.stride(2) >= H * d;
+  const bool v_seq_major =
+      !packed && group == 1 && lk > 1 && v.stride(1) == d && v.stride(2) >= H * d;
+  Tensor d_q, d_k, d_v;
+  if (fused_qkv_layout) {
+    Tensor d_qkv = Tensor::empty({B, lq, 3, H, d}, query.dtype(), query.device());
+    d_q = d_qkv.select(2, 0).transpose(1, 2);
+    d_k = d_qkv.select(2, 1).transpose(1, 2);
+    d_v = d_qkv.select(2, 2).transpose(1, 2);
+  } else {
+    d_q = packed
+        ? Tensor::empty({total_q, H, d}, query.dtype(), query.device())
+        : (q_seq_major
+               ? Tensor::empty({B, lq, H, d}, query.dtype(), query.device()).transpose(1, 2)
+               : Tensor::empty({B, H, lq, d}, query.dtype(), query.device()));
+    // Grouped query heads share a key/value head, so each query head writes its
+    // own gradient slot and the group is folded once the kernel has run.
+    d_k = packed
+        ? Tensor::empty({total_k, H, d}, query.dtype(), query.device())
+        : (k_seq_major
+               ? Tensor::empty({B, lk, H, d}, query.dtype(), query.device()).transpose(1, 2)
+               : Tensor::empty({B, H, lk, d}, query.dtype(), query.device()));
+    d_v = packed
+        ? Tensor::empty({total_k, H, d}, query.dtype(), query.device())
+        : (v_seq_major
+               ? Tensor::empty({B, lk, H, d}, query.dtype(), query.device()).transpose(1, 2)
+               : Tensor::empty({B, H, lk, d}, query.dtype(), query.device()));
+  }
   Tensor dq_accum = packed
-      ? Tensor::empty({total_q + 128 * B, H, D}, DType::Float32,
+      ? Tensor::empty({total_q + 128 * B, H, d}, DType::Float32,
                       query.device())
-      : Tensor::empty({B, lq_rounded, H, D}, DType::Float32, query.device());
+      : Tensor::empty({B, lq_rounded, H, d}, DType::Float32, query.device());
   Tensor dsoftmax_sum = packed
       ? Tensor::empty({H, total_q + 128 * B}, DType::Float32, query.device())
       : Tensor::empty({B, H, lq_rounded}, DType::Float32, query.device());
@@ -2670,8 +2561,8 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute_impl(
   params.seqlen_q_rounded = static_cast<int>(lq_rounded);
   params.seqlen_k_rounded = static_cast<int>(lk_rounded);
   params.total_q = static_cast<int>(total_q);
-  params.d = static_cast<int>(D);
-  params.d_rounded = static_cast<int>(D);
+  params.d = static_cast<int>(d);
+  params.d_rounded = static_cast<int>(d);
   if (composite::softcap_active(softcap)) {
     composite::check_softcap_dropout(softcap, dropout_p);
     params.softcap = static_cast<float>(scale / *softcap);
@@ -2682,7 +2573,7 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute_impl(
     params.scale_softmax = static_cast<float>(scale);
     params.scale_softmax_log2 = params.scale_softmax * 1.4426950408889634f;
   }
-  if constexpr (IsDropout) {
+  if (is_dropout) {
     const float keep_probability = static_cast<float>(1.0 - dropout_p);
     params.p_dropout = keep_probability;
     params.p_dropout_in_uint8_t =
@@ -2706,7 +2597,7 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute_impl(
   const int64_t window_sentinel = lq + lk + 1;
   int64_t resolved_window_left = window_left;
   int64_t resolved_window_right = window_right;
-  if constexpr (IsCausal) {
+  if (is_causal) {
     if (resolved_window_right < 0) resolved_window_right = 0;
   }
   if (resolved_window_left < 0 && resolved_window_right >= 0) {
@@ -2717,8 +2608,8 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute_impl(
   }
   params.window_size_left = static_cast<int>(resolved_window_left);
   params.window_size_right = static_cast<int>(resolved_window_right);
-  params.is_bf16 = std::is_same<ElementT, cutlass::bfloat16_t>::value;
-  params.is_causal = IsCausal;
+  params.is_bf16 = (query.dtype() == DType::BFloat16);
+  params.is_causal = is_causal;
   params.causal_diagonal_top_left = causal_diagonal_top_left;
   params.is_seqlens_k_cumulative = packed;
   params.is_rotary_interleaved = false;
@@ -2756,78 +2647,23 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute_impl(
   set_alibi_slopes(params, alibi_slopes, q, B, H);
 
   const cudaStream_t stream = getCurrentCUDAStream().stream();
-  launch_tp_flash_bwd<ElementT, D, IsDropout, IsCausal>(
-      params, B, H, lq, lk, alibi_slopes.has_value(), packed, stream);
+  ::tensorplay_native_flash::run_tp_flash_bwd(
+      params, B, H, lq, lk, alibi_slopes.has_value(), packed, is_dropout,
+      stream);
   Tensor d_k_out = d_k;
   Tensor d_v_out = d_v;
   if (group > 1) {
     if (packed) {
       d_k_out = tpx::ops::sum(
-          tpx::ops::view(d_k, {total_k, Hkv, group, D}), {2}, false);
+          tpx::ops::view(d_k, {total_k, Hkv, group, d}), {2}, false);
       d_v_out = tpx::ops::sum(
-          tpx::ops::view(d_v, {total_k, Hkv, group, D}), {2}, false);
+          tpx::ops::view(d_v, {total_k, Hkv, group, d}), {2}, false);
     } else {
       d_k_out = composite::attention::fold_heads(d_k, Hkv);
       d_v_out = composite::attention::fold_heads(d_v, Hkv);
     }
   }
   return {d_q, d_k_out, d_v_out};
-}
-
-// The head width a call asks for picks the schedule its backward runs on.
-template <typename ElementT, bool IsDropout, bool IsCausal>
-std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute_dispatch(
-    const Tensor& grad_output, const Tensor& query, const Tensor& key,
-    const Tensor& value, const Tensor& output, const Tensor& logsumexp,
-    int64_t d, double scale, double dropout_p, const Tensor& rng_state,
-    const std::optional<Tensor>& alibi_slopes,
-    std::optional<double> softcap = std::nullopt,
-    const FlashBwdPackedLayout* packed_layout = nullptr,
-    bool causal_diagonal_top_left = false,
-    int64_t window_left = -1, int64_t window_right = -1) {
-  switch (d) {
-    case 32:
-      return sdpa_flash_backward_cute_impl<ElementT, 32, IsDropout, IsCausal>(
-          grad_output, query, key, value, output, logsumexp, scale,
-          dropout_p, rng_state, alibi_slopes, softcap, packed_layout,
-          causal_diagonal_top_left, window_left, window_right);
-    case 64:
-      return sdpa_flash_backward_cute_impl<ElementT, 64, IsDropout, IsCausal>(
-          grad_output, query, key, value, output, logsumexp, scale,
-          dropout_p, rng_state, alibi_slopes, softcap, packed_layout,
-          causal_diagonal_top_left, window_left, window_right);
-    case 96:
-      return sdpa_flash_backward_cute_impl<ElementT, 96, IsDropout, IsCausal>(
-          grad_output, query, key, value, output, logsumexp, scale,
-          dropout_p, rng_state, alibi_slopes, softcap, packed_layout,
-          causal_diagonal_top_left, window_left, window_right);
-    case 128:
-      return sdpa_flash_backward_cute_impl<ElementT, 128, IsDropout, IsCausal>(
-          grad_output, query, key, value, output, logsumexp, scale,
-          dropout_p, rng_state, alibi_slopes, softcap, packed_layout,
-          causal_diagonal_top_left, window_left, window_right);
-    case 192:
-      return sdpa_flash_backward_cute_impl<ElementT, 192, IsDropout, IsCausal>(
-          grad_output, query, key, value, output, logsumexp, scale,
-          dropout_p, rng_state, alibi_slopes, softcap, packed_layout,
-          causal_diagonal_top_left, window_left, window_right);
-    case 256:
-      // The widest head width's backward tile is one dropout block short of
-      // the 16x32 tile the dropout replay walks, so dropout routes to the
-      // composed path instead.
-      if constexpr (IsDropout) {
-        TP_THROW(NotImplementedError,
-                 "no fused attention backward with dropout for head width 256");
-      } else {
-        return sdpa_flash_backward_cute_impl<ElementT, 256, IsDropout, IsCausal>(
-            grad_output, query, key, value, output, logsumexp, scale,
-            dropout_p, rng_state, alibi_slopes, softcap, packed_layout,
-            causal_diagonal_top_left, window_left, window_right);
-      }
-    default:
-      TP_THROW(NotImplementedError,
-               "no fused attention backward for head width ", d);
-  }
 }
 #endif
 
@@ -2877,25 +2713,10 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cuda_with_lse(
           query_c.shape() == grad_output_c.shape()) {
         const double s = composite::attention::resolve_scale(
             std::nullopt, query_c.size(3));
-        if (is_causal) {
-          if (query_c.dtype() == DType::Float16) {
-            return sdpa_flash_backward_cute_dispatch<cutlass::half_t, false, true>(
-                grad_output_c, query_c, key_c, value_c, output_c, logsumexp,
-                query_c.size(3), s, 0.0, Tensor(), std::nullopt,
-                std::nullopt);
-          }
-          return sdpa_flash_backward_cute_dispatch<cutlass::bfloat16_t, false, true>(
-              grad_output_c, query_c, key_c, value_c, output_c, logsumexp,
-              query_c.size(3), s, 0.0, Tensor(), std::nullopt);
-        }
-        if (query_c.dtype() == DType::Float16) {
-          return sdpa_flash_backward_cute_dispatch<cutlass::half_t, false, false>(
-              grad_output_c, query_c, key_c, value_c, output_c, logsumexp,
-              query_c.size(3), s, 0.0, Tensor(), std::nullopt);
-        }
-        return sdpa_flash_backward_cute_dispatch<cutlass::bfloat16_t, false, false>(
+        return sdpa_flash_backward_cute(
             grad_output_c, query_c, key_c, value_c, output_c, logsumexp,
-            query_c.size(3), s, 0.0, Tensor(), std::nullopt);
+            query_c.size(3), s, /*is_dropout=*/false, is_causal, 0.0, Tensor(),
+            std::nullopt, std::nullopt);
       }
     }
 #endif
@@ -4243,50 +4064,10 @@ try_flash_attention_backward_cuda(
     v = value.transpose(1, 2);
     o = out.transpose(1, 2);
   }
-  std::tuple<Tensor, Tensor, Tensor> grads;
-  if (dropout_active) {
-    if (dt == DType::Float16) {
-      grads = causal
-          ? sdpa_flash_backward_cute_dispatch<cutlass::half_t, true, true>(
-                go, q, k, v, o, logsumexp, head_dim, s, dropout_p,
-                rng_state, alibi_slopes, softcap, packed_layout,
-                causal_diagonal_top_left, left, right)
-          : sdpa_flash_backward_cute_dispatch<cutlass::half_t, true, false>(
-                go, q, k, v, o, logsumexp, head_dim, s, dropout_p,
-                rng_state, alibi_slopes, softcap, packed_layout,
-                causal_diagonal_top_left, left, right);
-    } else {
-      grads = causal
-          ? sdpa_flash_backward_cute_dispatch<cutlass::bfloat16_t, true, true>(
-                go, q, k, v, o, logsumexp, head_dim, s, dropout_p,
-                rng_state, alibi_slopes, softcap, packed_layout,
-                causal_diagonal_top_left, left, right)
-          : sdpa_flash_backward_cute_dispatch<cutlass::bfloat16_t, true, false>(
-                go, q, k, v, o, logsumexp, head_dim, s, dropout_p,
-                rng_state, alibi_slopes, softcap, packed_layout,
-                causal_diagonal_top_left, left, right);
-    }
-  } else if (dt == DType::Float16) {
-    grads = causal
-        ? sdpa_flash_backward_cute_dispatch<cutlass::half_t, false, true>(
-              go, q, k, v, o, logsumexp, head_dim, s, 0.0, rng_state,
-              alibi_slopes, softcap, packed_layout,
-              causal_diagonal_top_left, left, right)
-        : sdpa_flash_backward_cute_dispatch<cutlass::half_t, false, false>(
-              go, q, k, v, o, logsumexp, head_dim, s, 0.0, rng_state,
-              alibi_slopes, softcap, packed_layout,
-              causal_diagonal_top_left, left, right);
-  } else {
-    grads = causal
-        ? sdpa_flash_backward_cute_dispatch<cutlass::bfloat16_t, false, true>(
-              go, q, k, v, o, logsumexp, head_dim, s, 0.0, rng_state,
-              alibi_slopes, softcap, packed_layout,
-              causal_diagonal_top_left, left, right)
-        : sdpa_flash_backward_cute_dispatch<cutlass::bfloat16_t, false, false>(
-              go, q, k, v, o, logsumexp, head_dim, s, 0.0, rng_state,
-              alibi_slopes, softcap, packed_layout,
-              causal_diagonal_top_left, left, right);
-  }
+  std::tuple<Tensor, Tensor, Tensor> grads = sdpa_flash_backward_cute(
+      go, q, k, v, o, logsumexp, head_dim, s, dropout_active, causal,
+      dropout_active ? dropout_p : 0.0, rng_state, alibi_slopes, softcap,
+      packed_layout, causal_diagonal_top_left, left, right);
   if (cum_packed) return grads;
   return std::make_tuple(std::get<0>(grads).transpose(1, 2),
                          std::get<1>(grads).transpose(1, 2),

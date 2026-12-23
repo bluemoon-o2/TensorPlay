@@ -330,7 +330,7 @@ The complete measurements are in `benchmark/quantized_packing_results.json`.
     tensorplay.ao.nn.quantized.DeQuantize
     tensorplay.ao.nn.quantized.FloatFunctional
     tensorplay.ao.nn.quantized.QFunctional
-    tensorplay.ao.nn.quantized.FXFloatFunctional
+    tensorplay.ao.nn.quantized.GraphFloatFunctional
     tensorplay.ao.nn.quantized.dynamic.Linear
 ```
 
@@ -340,7 +340,7 @@ activation functions, and `MaxPool`. `Quantize`/`DeQuantize` are the module
 forms of the eager ops at the boundary stubs. `FloatFunctional` /
 `QFunctional` wrap arithmetic (add, cat, mul, ...) so the same model code
 runs its ops through quantized or float kernels;
-`FXFloatFunctional` is the graph-capture-friendly variant.
+`GraphFloatFunctional` is the graph-capture-friendly variant.
 
 `LayerNorm`, `GroupNorm`, and `InstanceNorm1d`/`InstanceNorm2d`/`InstanceNorm3d`
 use native CPU and CUDA kernels. They accumulate statistics from integer codes

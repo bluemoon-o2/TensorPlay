@@ -180,7 +180,7 @@ def _sanitize_for_repr(obj: Any) -> Any:
 ReuseKey = tuple[tp.device, tp.dtype, str, bool, int, tuple[int, int] | None]
 CommBufferReuseKey = tuple[tp.device, tp.dtype, str, "ir.CommBufferType", str]
 BufferLike = ir.Buffer | WorkspaceArg
-FxConversionFunc = Callable[["WrapperLine"], None]
+GraphConversionFunc = Callable[["WrapperLine"], None]
 
 
 @dataclasses.dataclass
@@ -302,7 +302,7 @@ def user_defined_kernel_grid_fn_code(
     configs: list[triton.Config],  # type: ignore[name-defined]
     grids: list[TritonGrid],
     wrapper: PythonWrapperCodegen | None = None,
-    original_fxnode_name: str | None = None,
+    original_graph_node_name: str | None = None,
 ) -> tuple[str, str]:
     output = IndentedBuffer()
 
@@ -359,11 +359,11 @@ def user_defined_kernel_grid_fn_code(
     with output.indent(), kernel_autotune_calls_indent:
         if (
             config.triton.autotune_at_compile_time
-            and original_fxnode_name
+            and original_graph_node_name
             and V.graph.autotuning_grids
-            and original_fxnode_name in V.graph.autotuning_grids
+            and original_graph_node_name in V.graph.autotuning_grids
         ):
-            example_grids = V.graph.autotuning_grids[original_fxnode_name]
+            example_grids = V.graph.autotuning_grids[original_graph_node_name]
         else:
             example_grids = [None] * len(grids)
         if len(grids) == 1:
@@ -603,8 +603,8 @@ class WrapperLine:
     def codegen(self, code: Any) -> None:
         raise NotImplementedError(f"Codegen not yet supported for type {type(self)}")
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
-        raise NotImplementedError(f"FX codegen not yet supported for type {type(self)}")
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
+        raise NotImplementedError(f"Graph codegen not yet supported for type {type(self)}")
 
 
 @dataclasses.dataclass
@@ -619,7 +619,7 @@ class EnterSubgraphLine(WrapperLine):
         self.wrapper.push_codegened_graph(self.graph)
         code.do_indent()
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_enter_subgraph
 
 
@@ -629,10 +629,10 @@ class SwitchLine(WrapperLine):
     node: ir.Switch
 
     def codegen(self, code: IndentedBuffer) -> None:
-        raise NotImplementedError("Only supports FX codegen")
+        raise NotImplementedError("Only supports Graph codegen")
 
     @staticmethod
-    def codegen_fx(converter: Any) -> FxConversionFunc:
+    def codegen_graph(converter: Any) -> GraphConversionFunc:
         return converter._generate_switch
 
 
@@ -644,7 +644,7 @@ class CommentLine(WrapperLine):
         code.writeline(self.line)
 
     @staticmethod
-    def codegen_fx(converter: Any) -> FxConversionFunc:
+    def codegen_graph(converter: Any) -> GraphConversionFunc:
         return converter._generate_comment
 
 
@@ -657,7 +657,7 @@ class DynamicScalarLine(WrapperLine):
         self.wrapper._codegen_dynamic_scalar(self.node)
 
     @staticmethod
-    def codegen_fx(converter: Any) -> FxConversionFunc:
+    def codegen_graph(converter: Any) -> GraphConversionFunc:
         return converter._generate_dynamic_scalar
 
 
@@ -672,7 +672,7 @@ class ExitSubgraphLine(WrapperLine):
         self.wrapper.pop_codegened_graph()
         code.do_unindent()
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_exit_subgraph
 
 
@@ -686,7 +686,7 @@ def _coor_device_idx_ref(device_idx: int) -> int | str:
     runtime current-device variable (so the wrapper is byte-identical across ranks);
     otherwise the literal compile-time index.
 
-    Safe to ignore ``device_idx`` under CooR: make_fx rejects any operand that is not the
+    Safe to ignore ``device_idx`` under CooR: make_graph rejects any operand that is not the
     current accelerator (_coor_check_current_accelerator), so every ``device_idx`` reaching
     codegen is already the current device's index; redirecting it to the runtime variable
     just follows each rank's own device.
@@ -740,7 +740,7 @@ class EnterDeviceContextManagerLine(WrapperLine):
             if not V.graph.device_ops.device_guard_sets_device():
                 code.writeline(V.graph.device_ops.set_device(idx))
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_enter_device_context_manager
 
 
@@ -749,7 +749,7 @@ class ExitDeviceContextManagerLine(WrapperLine):
         if not V.graph.cpp_wrapper:
             code.do_unindent()
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_exit_device_context_manager
 
 
@@ -763,7 +763,7 @@ class ExternKernelAllocLine(WrapperLine):
         args = [*node.codegen_args(), *node.codegen_kwargs()]
         self.wrapper._generate_extern_kernel_alloc_helper(self.node, args)
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_extern_kernel_alloc
 
 
@@ -795,7 +795,7 @@ class ExternKernelOutLine(WrapperLine):
             self.node.get_stack_traces(),
         )
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_extern_kernel_out
 
 
@@ -835,7 +835,7 @@ class FreeLine(WrapperLine):
             )
         code.writeline(self.wrapper.make_buffer_free(self.node))
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_free
 
 
@@ -852,7 +852,7 @@ class KernelCallLine(WrapperLine):
     tp_meta: dict[str, Any] | None
     device: tp.device
     graph_name: str
-    original_fxnode_name: str
+    original_graph_node_name: str
     current_stream_idx: int | None = None
 
     def codegen(self, code: IndentedBuffer) -> None:
@@ -867,11 +867,11 @@ class KernelCallLine(WrapperLine):
             tp_meta=self.tp_meta,
             device=self.device,
             graph_name=self.graph_name,
-            original_fxnode_name=self.original_fxnode_name,
+            original_graph_node_name=self.original_graph_node_name,
             current_stream_idx=self.current_stream_idx,
         )
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_kernel_call
 
 
@@ -893,7 +893,7 @@ class KernelDefinitionLine(WrapperLine):
             cpp_definition=self.cpp_definition,
         )
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_kernel_definition
 
 
@@ -1190,7 +1190,7 @@ class AllocateLine(MemoryPlanningLine):
             )
         code.writeline(line)
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         if self.comm_buffer:
             return converter._generate_comm_buffer_allocate
         return converter._generate_allocate
@@ -1245,7 +1245,7 @@ class FreeIfNotReusedLine(MemoryPlanningLine):
             else:
                 code.writeline(line)
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         if self.comm_buffer:
             return converter._generate_comm_buffer_free
         return converter._generate_free_if_not_reused
@@ -1271,7 +1271,7 @@ class ReinterpretLine(MemoryPlanningLine):
             self.reused_as.get_name(), self.layout.view
         )
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_reinterpret
 
 
@@ -1308,12 +1308,12 @@ class ReuseLine(MemoryPlanningLine):
             self.wrapper.make_buffer_reuse(self.node, self.reused_as, self.delete_old)
         )
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_reuse
 
 
 class NullLine(MemoryPlanningLine):
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_null
 
 
@@ -1352,7 +1352,7 @@ class MultiOutputLine(WrapperLine):
             f"{self.wrapper.declare}{self.result_name} = {value}{self.wrapper.ending}"
         )
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_multi_output
 
 
@@ -1380,7 +1380,7 @@ class IndexPutFallbackLine(WrapperLine):
             *(self.wrapper.val_to_arg_str(a) for a in node.constant_args),
         )
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_index_put_fallback
 
 
@@ -1410,7 +1410,7 @@ class ScatterFallbackLine(WrapperLine):
             device,
         )
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_scatter_fallback
 
 
@@ -1423,7 +1423,7 @@ class SymbolicCallArgLine(WrapperLine):
     def codegen(self, code: IndentedBuffer) -> None:
         self.wrapper._generate_symbolic_call_arg_helper(self.arg, self.graph)
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_symbolic_call_arg
 
 
@@ -1439,7 +1439,7 @@ class UnbackedSymbolDefsLine(WrapperLine):
             self.output_name, self.outputs, self.unbacked_bindings
         )
 
-    def codegen_fx(self, converter: Any) -> FxConversionFunc:
+    def codegen_graph(self, converter: Any) -> GraphConversionFunc:
         return converter._generate_unbacked_symbol_defs
 
 
@@ -1458,7 +1458,7 @@ class AssertSizeStrideLine(WrapperLine):
         )
 
     @staticmethod
-    def codegen_fx(converter: Any) -> FxConversionFunc:
+    def codegen_graph(converter: Any) -> GraphConversionFunc:
         return converter._generate_assert_size_stride
 
 
@@ -1474,7 +1474,7 @@ class GroupedAssertSizeStrideLine(WrapperLine):
         )
 
     @staticmethod
-    def codegen_fx(converter: Any) -> FxConversionFunc:
+    def codegen_graph(converter: Any) -> GraphConversionFunc:
         return converter._generate_assert_size_stride
 
 
@@ -4128,7 +4128,7 @@ class PythonWrapperCodegen(CodeGen):
         raw_args=None,
         triton_meta: TritonMeta | None = None,
         tp_meta=None,
-        original_fxnode_name=None,
+        original_graph_node_name=None,
     ):
         """
         Generates kernel call code.
@@ -4167,7 +4167,7 @@ class PythonWrapperCodegen(CodeGen):
                 device=device,
                 graph_name=V.graph.name,
                 # pyrefly: ignore [bad-argument-type]
-                original_fxnode_name=original_fxnode_name,
+                original_graph_node_name=original_graph_node_name,
                 current_stream_idx=current_stream_idx,
             )
         )
@@ -4185,7 +4185,7 @@ class PythonWrapperCodegen(CodeGen):
         triton_meta: TritonMeta | None = None,
         tp_meta=None,
         graph_name="",
-        original_fxnode_name=None,
+        original_graph_node_name=None,
         current_stream_idx=None,
     ):
         device = device or V.graph.get_current_device_or_throw()
@@ -4232,9 +4232,9 @@ class PythonWrapperCodegen(CodeGen):
                 raise AssertionError("call_args and arg_types do not match")
 
             autotune_args = None
-            if original_fxnode_name and V.graph.autotuning_mapping:
+            if original_graph_node_name and V.graph.autotuning_mapping:
                 autotune_args = V.graph.autotuning_mapping.get(
-                    original_fxnode_name, None
+                    original_graph_node_name, None
                 )
 
             _per_kernel = config.tp_export.autotune_per_kernel_alloc
@@ -4971,7 +4971,7 @@ class PythonWrapperCodegen(CodeGen):
 
         parent_graph = V.graph
         subgraph.graph.cpp_wrapper = parent_graph.cpp_wrapper
-        subgraph.graph.fx_wrapper = parent_graph.fx_wrapper
+        subgraph.graph.graph_wrapper = parent_graph.graph_wrapper
 
         if subgraph.graph.name not in self.already_codegened_subgraphs:
             # If it is already codegened, the parent wrapper already has

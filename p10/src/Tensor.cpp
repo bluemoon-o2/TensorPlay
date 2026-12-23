@@ -1129,6 +1129,9 @@ Tensor Tensor::as_strided(const std::vector<int64_t>& size,
     if (impl_->has_quantizer()) {
         out.unsafeGetTensorImpl()->set_quantizer(impl_->quantizer());
     }
+    if (impl_->is_conj()) {
+        out.unsafeGetTensorImpl()->set_conj(true);
+    }
     return out;
 }
 

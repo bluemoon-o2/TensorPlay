@@ -213,7 +213,15 @@ def compiler_context(*, require_native: bool = False) -> Any:
         _compiling.reset(token)
 
 
+try:
+    from tensorplay._C import _graph as _cgraph
+except Exception:
+    _cgraph = None
+
+
 def _map_arg(value: Any, fn: Callable[[Any], Any]) -> Any:
+    if _cgraph is not None:
+        return _cgraph.map_arg(value, fn)
     from .node import Node
     from .proxy import Proxy
 
@@ -351,7 +359,7 @@ def capture_call(
     return tracer.create_proxy("call_function", target, args, kwargs)
 
 
-def _iter_nodes(value: Any) -> Iterable["Node"]:
+def _py_iter_nodes(value: Any) -> Iterable["Node"]:
     from .node import Node
 
     if isinstance(value, Node):
@@ -359,16 +367,23 @@ def _iter_nodes(value: Any) -> Iterable["Node"]:
         return
     if isinstance(value, (tuple, list)):
         for item in value:
-            yield from _iter_nodes(item)
+            yield from _py_iter_nodes(item)
         return
     if isinstance(value, dict):
         for item in value.values():
-            yield from _iter_nodes(item)
+            yield from _py_iter_nodes(item)
         return
     if isinstance(value, slice):
-        yield from _iter_nodes(value.start)
-        yield from _iter_nodes(value.stop)
-        yield from _iter_nodes(value.step)
+        yield from _py_iter_nodes(value.start)
+        yield from _py_iter_nodes(value.stop)
+        yield from _py_iter_nodes(value.step)
+
+
+if _cgraph is not None:
+    def _iter_nodes(value: Any) -> Iterable["Node"]:
+        return iter(_cgraph.iter_nodes(value))
+else:
+    _iter_nodes = _py_iter_nodes
 
 
 def _snake_case(name: str) -> str:

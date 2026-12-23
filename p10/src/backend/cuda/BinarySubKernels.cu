@@ -165,6 +165,11 @@ Tensor sub_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& 
         default:
             TP_THROW(NotImplementedError, "CUDA sub_scalar: unsupported dtype");
     }
+    if (try_binary_value(result.numel(), a, result, alpha, other,
+                         BinarySubVecOp{})) {
+        CUDA_CHECK(cudaGetLastError());
+        return result;
+    }
     TensorIterator iter = make_scalar_iter(result, a, other);
     run_binary_iter<IterSubFunctor>(iter, alpha);
     CUDA_CHECK(cudaGetLastError());

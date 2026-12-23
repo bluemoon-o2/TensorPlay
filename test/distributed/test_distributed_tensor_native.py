@@ -694,15 +694,15 @@ class TestDistributedTensorNative(unittest.TestCase):
             self.assertEqual(len(chunks), count)
             self.assertEqual(sum(int(chunk.shape[0]) for chunk in chunks), 10)
         self.assertEqual(
-            Shard(0).__fx_repr__()[0],
+            Shard(0).__graph_repr__()[0],
             "tensorplay.distributed.tensor.placement_types.Shard(dim=0)",
         )
         self.assertEqual(
-            Replicate().__fx_repr__()[0],
+            Replicate().__graph_repr__()[0],
             "tensorplay.distributed.tensor.placement_types.Replicate()",
         )
         self.assertEqual(
-            Partial("sum").__fx_repr__()[0],
+            Partial("sum").__graph_repr__()[0],
             "tensorplay.distributed.tensor.placement_types.Partial('sum')",
         )
         self.assertEqual(str(_StridedShard(0, split_factor=2)), "_S(0, 2)")
@@ -723,7 +723,7 @@ class TestDistributedTensorNative(unittest.TestCase):
             )
         symbolic_factor = tp.SymInt.symbolic("placement_factor", hint=2)
         self.assertEqual(_StridedShard(0, sf=symbolic_factor)._split_factor_int(), 2)
-        self.assertTrue(_MaskPartial().__fx_repr__()[0].endswith("offset_dim=0)"))
+        self.assertTrue(_MaskPartial().__graph_repr__()[0].endswith("offset_dim=0)"))
 
     def test_redistribute_autograd_protocol(self):
         import tensorplay as tp

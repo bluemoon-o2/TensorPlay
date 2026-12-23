@@ -62,8 +62,8 @@ INDEX_DTYPE = {{ index_dtype }}
         off_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M
         off_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)) % N
         off_k = tl.arange(0, BLOCK_K)
-        a_ptrs = A_ptr + off_m[:, None] * stride_am + off_k[None, :] * stride_ak
-        b_ptrs = B_ptr + off_k[:, None] * stride_bk + off_n[None, :] * stride_bn
+        a_ptrs = A + off_m[:, None] * stride_am + off_k[None, :] * stride_ak
+        b_ptrs = B + off_k[:, None] * stride_bk + off_n[None, :] * stride_bn
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         for k in range(0, tl.cdiv(K, BLOCK_K)):
             k_tail = K - k * BLOCK_K
@@ -73,11 +73,11 @@ INDEX_DTYPE = {{ index_dtype }}
             else:
                 a = tl.load(
                     a_ptrs, mask=off_k[None, :] < k_tail,
-                    other=tl.zeros((), dtype=A_ptr.dtype.element_ty),
+                    other=tl.zeros((), dtype=A.dtype.element_ty),
                 )
                 b = tl.load(
                     b_ptrs, mask=off_k[:, None] < k_tail,
-                    other=tl.zeros((), dtype=B_ptr.dtype.element_ty),
+                    other=tl.zeros((), dtype=B.dtype.element_ty),
                 )
 {%- if USE_FAST_ACCUM %}
             acc = tl.dot(a, b, acc, allow_tf32=ALLOW_TF32, out_dtype=ACC_TYPE)
@@ -90,10 +90,17 @@ INDEX_DTYPE = {{ index_dtype }}
         # The origins are recomputed rather than carried: they are two vectors
         # that would otherwise occupy registers across the whole contraction,
         # and the tile is finished with them the moment the accumulator is.
-        rcm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        rcn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        rcm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(INDEX_DTYPE)
+        rcn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(INDEX_DTYPE)
+        idx_m = rcm[:, None]
+        idx_n = rcn[None, :]
+        mask = (idx_m < M) & (idx_n < N)
+        {% if store_output is defined %}
+        {{ store_output(("idx_m", "idx_n"), "acc", "mask", indent_width=8, val_shape=("BLOCK_M", "BLOCK_N")) }}
+        {% else %}
         tl.store(
-            C_ptr + rcm[:, None] * stride_cm + rcn[None, :] * stride_cn,
+            C_ptr + idx_m * stride_cm + idx_n * stride_cn,
             acc,
-            mask=(rcm[:, None] < M) & (rcn[None, :] < N),
+            mask=mask,
         )
+        {% endif %}

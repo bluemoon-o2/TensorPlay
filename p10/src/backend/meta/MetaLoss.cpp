@@ -586,13 +586,107 @@ Tensor multilabel_soft_margin_loss_target_backward_kernel(
                       float_loss_dtype(target.dtype()), target.device());
 }
 
+Tensor nll_loss_backward_kernel(const Tensor& /*grad_output*/,
+                                const Tensor& input, const Tensor& /*target*/,
+                                const std::optional<Tensor>& /*weight*/,
+                                int64_t reduction, int64_t /*ignore_index*/,
+                                const Tensor& /*total_weight*/) {
+    check_reduction_mode(reduction, "nll_loss_backward");
+    return empty_meta_like_layout(input, input.dtype());
+}
+
+std::tuple<Tensor, Tensor> nll_loss2d_forward_kernel(
+    const Tensor& input, const Tensor& target,
+    const std::optional<Tensor>& /*weight*/, int64_t reduction,
+    int64_t /*ignore_index*/) {
+    check_reduction_mode(reduction, "nll_loss2d_forward");
+    if (input.dim() != 4) {
+        TP_THROW(RuntimeError, "nll_loss2d_forward: expected 4D input");
+    }
+    const std::vector<int64_t> out_shape =
+        reduction == 0 ? shape_of(target) : std::vector<int64_t>{};
+    return {empty_meta(out_shape, input.dtype(), input.device()),
+            empty_meta({}, input.dtype(), input.device())};
+}
+
+Tensor nll_loss2d_backward_kernel(const Tensor& /*grad_output*/,
+                                  const Tensor& input, const Tensor& /*target*/,
+                                  const std::optional<Tensor>& /*weight*/,
+                                  int64_t reduction, int64_t /*ignore_index*/,
+                                  const Tensor& /*total_weight*/) {
+    check_reduction_mode(reduction, "nll_loss2d_backward");
+    return empty_meta_like_layout(input, input.dtype());
+}
+
+Tensor mse_loss_backward_kernel(const Tensor& grad_output, const Tensor& input,
+                                const Tensor& target, int64_t reduction) {
+    check_reduction_mode(reduction, "mse_loss_backward");
+    return empty_meta(loss_grad_shape(grad_output, input, target),
+                      loss_grad_dtype(input, target, grad_output, reduction == 1),
+                      input.device());
+}
+
+Tensor l1_loss_backward_kernel(const Tensor& grad_output, const Tensor& input,
+                               const Tensor& target, int64_t reduction) {
+    check_reduction_mode(reduction, "l1_loss_backward");
+    return empty_meta(loss_grad_shape(grad_output, input, target),
+                      loss_grad_dtype(input, target, grad_output, reduction == 1),
+                      input.device());
+}
+
+Tensor kl_div_backward_kernel(const Tensor& grad_output, const Tensor& input,
+                              const Tensor& target, int64_t reduction,
+                              bool /*log_target*/) {
+    check_reduction_mode(reduction, "kl_div_backward");
+    return empty_meta(loss_grad_shape(grad_output, input, target),
+                      float_loss_dtype(input.dtype()), input.device());
+}
+
+Tensor binary_cross_entropy_backward_kernel(
+    const Tensor& grad_output, const Tensor& input, const Tensor& target,
+    const std::optional<Tensor>& weight, int64_t reduction) {
+    check_reduction_mode(reduction, "binary_cross_entropy_backward");
+    std::vector<int64_t> out = loss_grad_shape(grad_output, input, target);
+    if (weight.has_value() && weight->defined()) {
+        out = broadcast_shapes(out, shape_of(*weight));
+    }
+    return empty_meta(out, float_loss_dtype(input.dtype()), input.device());
+}
+
+std::tuple<Tensor, Tensor> ctc_loss_kernel(
+    const Tensor& log_probs, const Tensor& /*targets*/,
+    const Tensor& /*input_lengths*/, const Tensor& /*target_lengths*/,
+    int64_t /*blank*/, bool /*zero_infinity*/) {
+    const bool batched = log_probs.dim() == 3;
+    const int64_t T = log_probs.size(0);
+    const int64_t N = batched ? log_probs.size(1) : 1;
+    std::vector<int64_t> nll_shape = batched ? std::vector<int64_t>{N} : std::vector<int64_t>{};
+    return {empty_meta(nll_shape, log_probs.dtype(), log_probs.device()),
+            empty_meta({N, T, 1}, log_probs.dtype(), log_probs.device())};
+}
+
+Tensor ctc_loss_backward_kernel(
+    const Tensor& /*grad*/, const Tensor& log_probs, const Tensor& /*targets*/,
+    const Tensor& /*input_lengths*/, const Tensor& /*target_lengths*/,
+    const Tensor& /*neg_log_likelihood*/, const Tensor& /*log_alpha*/,
+    int64_t /*blank*/, bool /*zero_infinity*/) {
+    return empty_meta(shape_of(log_probs), log_probs.dtype(), log_probs.device());
+}
+
 } // anonymous namespace
 
 TENSORPLAY_LIBRARY_IMPL(Meta, MetaLoss) {
     m.impl("mse_loss", mse_loss_kernel);
+    m.impl("mse_loss_backward", mse_loss_backward_kernel);
     m.impl("binary_cross_entropy", binary_cross_entropy_kernel);
+    m.impl("binary_cross_entropy_backward", binary_cross_entropy_backward_kernel);
     m.impl("smooth_l1_loss", smooth_l1_loss_kernel);
     m.impl("nll_loss_forward", nll_loss_kernel);
+    m.impl("nll_loss_backward", nll_loss_backward_kernel);
+    m.impl("nll_loss2d_forward", nll_loss2d_forward_kernel);
+    m.impl("nll_loss2d_backward", nll_loss2d_backward_kernel);
+    m.impl("_ctc_loss", ctc_loss_kernel);
+    m.impl("_ctc_loss_backward", ctc_loss_backward_kernel);
     m.impl("huber_loss", huber_loss_kernel);
     m.impl("huber_loss_backward", huber_loss_backward_kernel);
     m.impl("smooth_l1_loss_backward", smooth_l1_loss_backward_kernel);
@@ -613,7 +707,9 @@ TENSORPLAY_LIBRARY_IMPL(Meta, MetaLoss) {
            multilabel_soft_margin_loss_target_backward_kernel);
     m.impl("triplet_margin_loss", triplet_margin_loss_kernel);
     m.impl("l1_loss", l1_loss_kernel);
+    m.impl("l1_loss_backward", l1_loss_backward_kernel);
     m.impl("kl_div", kl_div_kernel);
+    m.impl("kl_div_backward", kl_div_backward_kernel);
     m.impl("margin_ranking_loss", margin_ranking_loss_kernel);
     m.impl("hinge_embedding_loss", hinge_embedding_loss_kernel);
     m.impl("soft_margin_loss", soft_margin_loss_kernel);

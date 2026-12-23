@@ -3950,3 +3950,135 @@ def test_foreach_copy_and_mm_on_meta():
     assert [tuple(o.shape) for o in outs] == [(2, 4), (4, 6)]
     with pytest.raises(Exception):
         C._foreach_mm([meta(2, 3)], [meta(4, 5)])
+
+
+# ---------------------------------------------------------------------------
+# Next-Gen Meta: stride/memory-format preservation, view-aliasing reshape,
+# full autograd backward dry-runs (Transformer/ResNet/CrossEntropy/SDPA),
+# FFT & Vision ops.
+# ---------------------------------------------------------------------------
+
+
+def test_meta_stride_and_channels_last_preservation():
+    x = tp.empty((2, 4, 8, 8), device="meta").to(memory_format=tp.channels_last)
+    y = tp.empty((2, 4, 8, 8), device="meta").to(memory_format=tp.channels_last)
+    nhwc = (256, 1, 32, 4)
+    assert tuple(x.stride()) == nhwc
+    assert tuple((x + y).stride()) == nhwc
+    assert tuple(tp.nn.functional.relu(x).stride()) == nhwc
+    assert tuple(tp.nn.functional.silu(x).stride()) == nhwc
+    assert tuple(tp.empty_like(x).stride()) == nhwc
+    assert tuple(x.clone().stride()) == nhwc
+    assert tuple(x.clone(memory_format=tp.contiguous_format).stride()) == (256, 64, 8, 1)
+
+    w = tp.empty((8, 4, 3, 3), device="meta").to(memory_format=tp.channels_last)
+    conv_out = tp.nn.functional.conv2d(x, w, padding=1)
+    assert tuple(conv_out.stride()) == (512, 1, 64, 8)
+
+    bn_out = tp.nn.functional.batch_norm(
+        x,
+        tp.empty((4,), device="meta"),
+        tp.empty((4,), device="meta"),
+        tp.empty((4,), device="meta"),
+        tp.empty((4,), device="meta"),
+        training=True,
+    )
+    assert tuple(bn_out.stride()) == nhwc
+
+    mp_out = tp.nn.functional.max_pool2d(x, 2)
+    assert tuple(mp_out.stride()) == (64, 1, 16, 4)
+
+    # Transposed dense stride ordering (matching TensorIterator).
+    a = tp.empty((8, 16), device="meta").t()
+    b = tp.empty((8, 16), device="meta").t()
+    assert tuple((a + b).stride()) == (1, 16)
+    assert tuple(tp.nn.functional.silu(a).stride()) == (1, 16)
+
+
+def test_meta_reshape_aliases_storage_when_viewable():
+    x = tp.empty((4, 8), device="meta")
+    r = x.reshape((2, 16))
+    assert r.untyped_storage()._cdata == x.untyped_storage()._cdata
+    assert tuple(r.shape) == (2, 16)
+    # Non-viewable transposed reshape still succeeds with fresh contiguous meta storage.
+    xt = x.t()
+    r2 = xt.reshape((2, 16))
+    assert tuple(r2.shape) == (2, 16)
+    assert r2.is_contiguous()
+
+
+def test_meta_autograd_full_training_dry_runs():
+    import tensorplay.nn as nn
+    import tensorplay.nn.functional as F
+
+    # 1. Transformer / MLP + LayerNorm + RMSNorm + SDPA + CrossEntropy fwd+bwd
+    with tp.device("meta"):
+        lin1 = nn.Linear(64, 128)
+        lin2 = nn.Linear(128, 32)
+        ln = nn.LayerNorm(128)
+        head = nn.Linear(32, 50)
+    inp = tp.empty((2, 16, 64), device="meta", requires_grad=True)
+    h = lin2(F.silu(ln(lin1(inp))))
+    logits = head(h).reshape((-1, 50))
+    targets = tp.empty((32,), dtype=tp.int64, device="meta")
+    loss = F.cross_entropy(logits, targets)
+    loss.backward()
+    assert tuple(inp.grad.shape) == (2, 16, 64)
+    assert inp.grad.device.type == "meta"
+    assert tuple(lin1.weight.grad.shape) == (128, 64)
+
+    # 2. SDPA fwd+bwd (with GQA)
+    q = tp.empty((2, 8, 16, 32), device="meta", requires_grad=True)
+    k = tp.empty((2, 2, 16, 32), device="meta", requires_grad=True)
+    v = tp.empty((2, 2, 16, 32), device="meta", requires_grad=True)
+    out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+    out.sum().backward()
+    assert tuple(q.grad.shape) == (2, 8, 16, 32)
+    assert tuple(k.grad.shape) == (2, 2, 16, 32)
+    assert tuple(v.grad.shape) == (2, 2, 16, 32)
+
+    # 3. ConvNet (Conv2d + BatchNorm2d + ReLU + MaxPool2d + AdaptiveAvgPool2d) fwd+bwd
+    with tp.device("meta"):
+        conv = nn.Conv2d(3, 8, kernel_size=3, padding=1)
+        bn = nn.BatchNorm2d(8)
+    img = tp.empty((2, 3, 16, 16), device="meta", requires_grad=True)
+    y = F.adaptive_avg_pool2d(F.max_pool2d(F.relu(bn(conv(img))), 2), (1, 1))
+    y.sum().backward()
+    assert tuple(img.grad.shape) == (2, 3, 16, 16)
+    assert tuple(conv.weight.grad.shape) == (8, 3, 3, 3)
+
+    # 4. MSE / L1 / BCE / KL losses fwd+bwd
+    pred = tp.empty((4, 8), device="meta", requires_grad=True)
+    tgt = tp.empty((4, 8), device="meta")
+    for loss_fn in (F.mse_loss, F.l1_loss, F.binary_cross_entropy, F.kl_div):
+        pred.grad = None
+        loss_fn(pred, tgt).backward()
+        assert tuple(pred.grad.shape) == (4, 8)
+
+
+def test_meta_fft_and_vision_ops():
+    import tensorplay.nn.functional as F
+
+    # FFT 1D & 2D
+    x = tp.empty((4, 16), device="meta")
+    assert tuple(tp.fft.fft(x).shape) == (4, 16)
+    assert tp.fft.fft(x).dtype == tp.complex64
+    assert tuple(tp.fft.rfft(x).shape) == (4, 9)
+    assert tuple(tp.fft.irfft(tp.fft.rfft(x)).shape) == (4, 16)
+    x2 = tp.empty((2, 8, 16), device="meta")
+    assert tuple(tp.fft.fft2(x2).shape) == (2, 8, 16)
+    assert tuple(tp.fft.rfft2(x2).shape) == (2, 8, 9)
+
+    # Vision: grid_sample, unfold, fold
+    img = tp.empty((2, 3, 8, 8), device="meta", requires_grad=True)
+    grid = tp.empty((2, 4, 4, 2), device="meta", requires_grad=True)
+    gs = F.grid_sample(img, grid)
+    assert tuple(gs.shape) == (2, 3, 4, 4)
+    gs.sum().backward()
+    assert tuple(img.grad.shape) == (2, 3, 8, 8)
+    assert tuple(grid.grad.shape) == (2, 4, 4, 2)
+
+    cols = F.unfold(tp.empty((2, 3, 8, 8), device="meta"), 3)
+    assert tuple(cols.shape) == (2, 27, 36)
+    folded = F.fold(cols, (8, 8), 3)
+    assert tuple(folded.shape) == (2, 3, 8, 8)

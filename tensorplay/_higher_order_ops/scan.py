@@ -31,7 +31,7 @@ from tensorplay._higher_order_ops.utils import (
     get_tensor_mask,
     lift_closed_over_tensors,
     mask_list,
-    _maybe_reenter_make_fx,
+    _maybe_reenter_make_graph,
     split_into_chunks,
     unique_graph_id,
     validate_subgraph_args_types,
@@ -355,7 +355,7 @@ def trace_scan(
         sample_xs = [
             first_slice_copy(x) if isinstance(x, Tensor) else x for x in trace_xs
         ]
-        combine_graph = _maybe_reenter_make_fx(combine_fn)(
+        combine_graph = _maybe_reenter_make_graph(combine_fn)(
             *sample_init, *sample_xs, *real_additional
         )
 

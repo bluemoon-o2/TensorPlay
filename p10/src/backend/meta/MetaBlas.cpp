@@ -166,6 +166,18 @@ Tensor reshape_kernel(const Tensor& self, const std::vector<int64_t>& shape) {
         TP_THROW(RuntimeError, "shape '", total,
                  "' is invalid for input of size ", self.numel());
     }
+    // Preserve true view-aliasing semantics whenever the input's strides are
+    // view-compatible with `out` (matching CPU/CUDA and PyTorch Meta).
+    intrusive_ptr<TensorImpl> impl = self.unsafeGetTensorImpl();
+    auto view_strides = SizesAndStrides::compute_view_strides(
+        impl->sizes().vec(), impl->strides().vec(), out);
+    if (view_strides.has_value()) {
+        Tensor view_out(impl->storage(), out, *view_strides, impl->dtype(),
+                        impl->storage_offset());
+        view_out.unsafeGetTensorImpl()->set_is_view(true);
+        view_out.unsafeGetTensorImpl()->share_version_counter(*impl);
+        return view_out;
+    }
     return empty_meta(out, self.dtype(), self.device());
 }
 
@@ -581,10 +593,23 @@ Tensor& addcdiv_inplace_kernel(Tensor& self, const Tensor& tensor1,
     }
     return self;
 }
+Tensor matmul_backward_self_meta(const Tensor& grad_output, const Tensor& self,
+                                 const Tensor& /*other*/) {
+    check_all_meta(grad_output, self);
+    return empty_meta(shape_of(self), grad_output.dtype(), self.device());
+}
+
+Tensor matmul_backward_other_meta(const Tensor& grad_output,
+                                  const Tensor& /*self*/, const Tensor& other) {
+    check_all_meta(grad_output, other);
+    return empty_meta(shape_of(other), grad_output.dtype(), other.device());
+}
 } // anonymous namespace
 TENSORPLAY_LIBRARY_IMPL(Meta, MetaBlas) {
     m.impl("mm", mm_kernel);
     m.impl("matmul", matmul_kernel);
+    m.impl("matmul_backward_self", matmul_backward_self_meta);
+    m.impl("matmul_backward_other", matmul_backward_other_meta);
     m.impl("reshape", reshape_kernel);
     m.impl("bmm", bmm_kernel);
     m.impl("addmm", addmm_kernel);

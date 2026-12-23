@@ -2,7 +2,7 @@
 """
 Effect ordering pass for the compiler.
 
-This pass adds ordering dependencies to FX graphs using the control_deps HOP
+This pass adds ordering dependencies to Graph IRs using the control_deps HOP
 for precise control over scheduling constraints. When you need exact ordering between
 operations (e.g., collective_start -> mm -> wait), this pass wraps operations
 with control_deps to make dependencies explicit.
@@ -144,7 +144,7 @@ def preserve_node_ordering(
     3. Preserves the original node names
 
     Args:
-        graph: The FX graph to modify
+        graph: The Graph IR to modify
         additional_deps_map: Mapping from dependent nodes to their dependencies
         verbose: If True, print debug information
     """

@@ -13,6 +13,11 @@ from .graph_module import GraphModule
 from .node import Node
 from .symbolic_trace import symbolic_trace
 
+try:
+    from tensorplay._C import _graph as _cgraph
+except Exception:
+    _cgraph = None
+
 __all__ = [
     "Match",
     "ReplacedPatterns",
@@ -225,6 +230,16 @@ def _is_contained(mapping: dict[Node, Node], returning: set[Node]) -> bool:
     return True
 
 
+def _candidates_for_anchor(graph: Graph, anchor: Node) -> list[Node]:
+    if anchor.op == "placeholder":
+        return [n for n in graph.nodes if n.op not in {"placeholder", "output"}]
+    if anchor.op == "call_function":
+        return graph.find_nodes(op="call_function", target=anchor.target, sort=True)
+    if anchor.op == "get_attr":
+        return graph.find_nodes(op="get_attr", sort=True)
+    return graph.find_nodes(op=anchor.op, target=anchor.target, sort=True)
+
+
 def _find_matches(
     graph: Graph,
     pattern: Graph,
@@ -234,10 +249,42 @@ def _find_matches(
 ) -> list[Match]:
     output = pattern.output_node.args[0]
     returning_nodes = list(_iter_nodes(output))
+    if not returning_nodes:
+        return []
     returning = set(returning_nodes)
+    if _cgraph is not None and isinstance(graph._nodes, _cgraph._CNodeList):
+        cands_per_anchor = [_candidates_for_anchor(graph, anchor) for anchor in returning_nodes]
+        if any(not c for c in cands_per_anchor):
+            return []
+        pattern_phs = pattern.placeholders
+        raw_maps = _cgraph.match_subgraph(
+            returning_nodes,
+            returning_nodes,
+            pattern_phs,
+            cands_per_anchor,
+            False,
+            ignore_literals,
+            node_name_match,
+            _attributes_match,
+        )
+        matches: list[Match] = []
+        occupied: set[Node] = set()
+        first_ret = returning_nodes[0]
+        for mapping in raw_maps:
+            matched_nodes = {
+                value
+                for key, value in mapping.items()
+                if key.op != "placeholder" and isinstance(value, Node)
+            }
+            if matched_nodes & occupied:
+                continue
+            occupied.update(matched_nodes)
+            matches.append(Match(mapping[first_ret], mapping))
+        return matches
+
     candidates = [node for node in graph.nodes if node.op not in {"placeholder", "output"}]
-    matches: list[Match] = []
-    occupied: set[Node] = set()
+    matches = []
+    occupied = set()
     for candidate in candidates:
         mapping: dict[Node, Any] = {}
         reverse: dict[Node, Node] = {}
@@ -250,9 +297,6 @@ def _find_matches(
             node_name_match=node_name_match,
         ):
             continue
-        # A pattern with several results is anchored once per result: the
-        # remaining results must agree with the nodes already pinned down,
-        # which is what ties the results into one match.
         matched_all = True
         for extra in returning_nodes[1:]:
             base_mapping, base_reverse = dict(mapping), dict(reverse)
@@ -338,12 +382,14 @@ def _apply_replacement(
     replacement: Graph | GraphModule,
     match: Match,
     changed: dict[Node, Node] | None = None,
+    *,
+    run_dce: bool = True,
 ) -> ReplacedPatterns:
     changed = {} if changed is None else changed
     if not isinstance(replacement, Graph):
         replacement = _as_graph(replacement)
-    pattern_placeholders = [node for node in pattern.nodes if node.op == "placeholder"]
-    replacement_placeholders = [node for node in replacement.nodes if node.op == "placeholder"]
+    pattern_placeholders = pattern.placeholders
+    replacement_placeholders = replacement.placeholders
     if len(pattern_placeholders) != len(replacement_placeholders):
         raise AssertionError(
             f"placeholder count mismatch: {len(pattern_placeholders)} vs "
@@ -357,22 +403,35 @@ def _apply_replacement(
             replacement_placeholders, pattern_placeholders
         )
     }
-    original_nodes = set(gm.graph.nodes)
     returning_nodes = [
         match.nodes_map.get(node, node)
         for node in _iter_nodes(pattern.output_node.args[0])
     ]
-    # Insert ahead of the first thing that reads any result, so the copied
-    # operations are defined before every use of them.
-    position = {node: index for index, node in enumerate(gm.graph.nodes)}
     readers = [user for node in returning_nodes for user in node.users]
-    insert_point = (
-        min(readers, key=lambda node: position.get(node, len(position)))
-        if readers
-        else match.anchor
-    )
+    if readers:
+        if _cgraph is not None and isinstance(gm.graph._nodes, _cgraph._CNodeList):
+            node_ord = gm.graph._nodes.node_ord
+            insert_point = min(readers, key=lambda n: node_ord(n) if node_ord(n) is not None else 1 << 60)
+        else:
+            position = {node: index for index, node in enumerate(gm.graph.nodes)}
+            insert_point = min(readers, key=lambda node: position.get(node, len(position)))
+    else:
+        insert_point = match.anchor
+
+    created_nodes: list[Node] = []
     with gm.graph.inserting_before(insert_point):
-        result_value = gm.graph.graph_copy(replacement, value_map)
+        for rnode in replacement.nodes:
+            if rnode in value_map:
+                continue
+            if rnode.op == "output":
+                result_value = _map_arg(rnode.args[0], lambda v: value_map[v])
+                break
+            copied = gm.graph.node_copy(rnode, lambda v: value_map[v])
+            value_map[rnode] = copied
+            created_nodes.append(copied)
+        else:
+            result_value = None
+
     if isinstance(result_value, Node):
         result_value = (result_value,)
     if len(returning_nodes) == 1:
@@ -395,9 +454,9 @@ def _apply_replacement(
                 continue
             old.replace_all_uses_with(new)
             changed[old] = new
-    removed = dead_code_elimination(gm.graph)
-    del removed
-    replacements = [node for node in gm.graph.nodes if node not in original_nodes]
+    if run_dce:
+        dead_code_elimination(gm.graph)
+    replacements = [n for n in created_nodes if not n._erased and n.graph is gm.graph]
     return ReplacedPatterns(match.anchor, match.nodes_map, replacements)
 
 
@@ -416,10 +475,11 @@ def replace_pattern(
     changed: dict[Node, Node] = {}
     for match in matches:
         result = _apply_replacement(
-            gm, pattern_graph, replacement_graph, match, changed
+            gm, pattern_graph, replacement_graph, match, changed, run_dce=False
         )
         replaced.append(Match(result.anchor, result.nodes_map))
     if matches:
+        dead_code_elimination(gm.graph)
         _replace_attributes(gm, replacement)
         gm.recompile()
     return replaced
@@ -462,10 +522,13 @@ def replace_pattern_with_filters(
             raise AssertionError("a replacement or replacement callback is required")
         results.append(
             _apply_replacement(
-                gm, pattern_graph, replacement_graph, match, changed
+                gm, pattern_graph, replacement_graph, match, changed, run_dce=False
             )
         )
     if results:
+        dead_code_elimination(gm.graph)
+        for item in results:
+            item.replacements = [n for n in item.replacements if not n._erased and n.graph is gm.graph]
         _replace_attributes(gm, replacement)
         gm.recompile()
     return results

@@ -22,7 +22,7 @@ There are a few distinct usage patterns for virtualized global variables:
    the current node as an argument through all call stacks.
 
 2. Per-compilation global state.  Examples: ``V.fake_mode``, ``V.graph``.  For a
-   given ``compile_fx`` invocation, these typically don't change, but they are
+   given ``compile_graph`` invocation, these typically don't change, but they are
    associated with some internal state so they cannot just be global functions.
    We install these objects at the beginning of compilation and then you can
    conveniently access them without having to pass them around.
@@ -34,7 +34,7 @@ There are a few distinct usage patterns for virtualized global variables:
    ``V.ops``.  To perform semantic analysis, print or code generate these
    operations, we dynamically patch ``V.ops`` with an alternate handler with
    the intended semantics and then run the callable function.  For example, to
-   extract out a traditional (FX) graph representation of the define-by-run
+   extract out a traditional (Graph) graph representation of the define-by-run
    IR, simply install a handler that records each ``ops`` call to a graph.
 
    TODO: Define a parent class / protocol that defines all of the operations
@@ -434,7 +434,7 @@ class _V:
         _real_inputs._set_handler
     )
     get_real_inputs: Callable[[], Sequence[InputType]] = _real_inputs._get_handler
-    # Broad param: fake_mode may be installed as None (see compile_fx); the
+    # Broad param: fake_mode may be installed as None (see compile_graph); the
     # getter still narrows to FakeTensorMode for the common set-then-read path.
     set_fake_mode: Callable[[Any], AbstractContextManager[None]] = (
         _fake_mode._set_handler

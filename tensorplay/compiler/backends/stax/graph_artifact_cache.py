@@ -24,7 +24,7 @@ import os
 import pickle
 from typing import Any
 
-from .cache_key import FX_GRAPH_CACHE_KEY_STRATEGY
+from .cache_key import GRAPH_CACHE_KEY_STRATEGY
 from .codegen.cpp_wrapper import CppWrapperCode
 from .runtime.cache_dir_utils import cache_dir
 from .utils import ValueWithLineMap
@@ -33,7 +33,7 @@ from .utils import ValueWithLineMap
 #: the key below cannot see.  A key that misses such a change would hand back
 #: an artifact built by the old rules, so the version is the escape hatch:
 #: raise it, and every stored entry becomes unreadable at once.
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "8"
 
 #: How deep a nested argument is rendered before the walk stops.  Captured
 #: arguments are shallow: nodes, scalars, and short sequences of both.
@@ -288,7 +288,7 @@ def region_key(
         "package": package_key().hex(),
         "system": CacheBase.get_system()["hash"],
     }
-    return FX_GRAPH_CACHE_KEY_STRATEGY.key_from_json(components)
+    return GRAPH_CACHE_KEY_STRATEGY.key_from_json(components)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -326,10 +326,14 @@ def _wrapper_payload(wrapper_code: object) -> dict:
         "buffer_meta": wrapper_code.buffer_meta,
         "output_names": wrapper_code.output_names,
         "tensor_index": wrapper_code.tensor_index,
+        "sizevar_index": getattr(wrapper_code, "sizevar_index", None) or {},
         "num_tensors": wrapper_code.num_tensors,
         "num_sizevars": wrapper_code.num_sizevars,
         "graph_input_names": wrapper_code.graph_input_names,
         "view_meta": getattr(wrapper_code, "view_meta", None) or {},
+        "triton_kernels": getattr(wrapper_code, "triton_kernels", None) or {},
+        "triton_launches": getattr(wrapper_code, "triton_launches", None) or [],
+        "uses_cuda": bool(getattr(wrapper_code, "uses_cuda", False)),
     }
 
 
@@ -342,11 +346,14 @@ def _wrapper_from_payload(payload: dict) -> CppWrapperCode | ValueWithLineMap:
         buffer_meta=payload["buffer_meta"],
         output_names=payload["output_names"],
         tensor_index=payload["tensor_index"],
-        sizevar_index={},
+        sizevar_index=payload.get("sizevar_index") or {},
         num_tensors=payload["num_tensors"],
         num_sizevars=payload["num_sizevars"],
         graph_input_names=payload["graph_input_names"],
         view_meta=payload.get("view_meta") or {},
+        triton_kernels=payload.get("triton_kernels") or {},
+        triton_launches=payload.get("triton_launches") or [],
+        uses_cuda=bool(payload.get("uses_cuda", False)),
     )
 
 

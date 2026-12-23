@@ -153,6 +153,23 @@ def _parse_to_args(args, kwargs):
     return device, dtype
 
 
+def _is_tracing_tensor(tensor) -> bool:
+    if tensor is None:
+        return False
+    if getattr(tensor, "is_meta", False):
+        return True
+    tname = type(tensor).__name__
+    return tname in ("FakeTensor", "Proxy", "_ProxyTensor", "FunctionalTensor")
+
+
+def _out_dtype_code(dtype) -> int:
+    if dtype == tp.float16:
+        return 1
+    if dtype == tp.bfloat16:
+        return 2
+    return 0
+
+
 class QuantizedWeightTensor(nn.Parameter):
     """Base class for inference weights stored in a compressed format.
 
@@ -186,11 +203,14 @@ class QuantizedWeightTensor(nn.Parameter):
     ):
         obj = cls.__new__(cls)
         obj._initializing = True
-        for name in ("_qdata", "_scale", "_zero"):
+        for name in ("_qdata", "_scale", "_zero", "_act_pre_scale"):
             if name in payload and payload[name] is not None:
                 setattr(obj, name, payload[name])
             else:
                 setattr(obj, name, None)
+        for name in cls._payload_attrs:
+            if name not in ("_qdata", "_scale", "_zero", "_act_pre_scale"):
+                setattr(obj, name, payload.get(name, None))
         obj._base_shape = _normalize_shape(base_shape)
         obj._shape = (
             _normalize_shape(shape) if shape is not None else obj._base_shape
@@ -198,16 +218,21 @@ class QuantizedWeightTensor(nn.Parameter):
         obj._logical_dtype = dtype if dtype is not None else tp.float32
         obj._config = dict(config or {})
         obj._transposed = bool(transposed)
+        obj._fast_cache = {}
         nn.Parameter.__init__(obj, payload["_qdata"], requires_grad=False)
         obj._initializing = False
         return obj
 
     def _payload_dict(self) -> dict:
-        return {
+        d = {
             name: getattr(self, name, None)
             for name in self._payload_attrs
             if getattr(self, name, None) is not None
         }
+        pre = getattr(self, "_act_pre_scale", None)
+        if pre is not None and "_act_pre_scale" not in d:
+            d["_act_pre_scale"] = pre
+        return d
 
     def _derive(self, payload: Optional[dict] = None, **meta):
         merged = self._payload_dict()
@@ -469,14 +494,14 @@ class QuantizedWeightTensor(nn.Parameter):
     def __reduce_ex__(self, proto):
         del proto
         payloads = []
-        for name in self._payload_attrs:
+        fp8_dtypes = {}
+        attr_names = list(self._payload_attrs)
+        if getattr(self, "_act_pre_scale", None) is not None and "_act_pre_scale" not in attr_names:
+            attr_names.append("_act_pre_scale")
+        for idx, name in enumerate(attr_names):
             value = getattr(self, name, None)
-            if (
-                value is not None
-                and isinstance(self, Float8Tensor)
-                and name == "_qdata"
-                and value.dtype != tp.uint8
-            ):
+            if value is not None and value.dtype in (tp.float8_e4m3fn, tp.float8_e5m2):
+                fp8_dtypes[name] = _dtype_name(value.dtype)
                 value = value.view(tp.uint8)
             payloads.append(value)
         payloads = tuple(payloads)
@@ -484,6 +509,10 @@ class QuantizedWeightTensor(nn.Parameter):
             key: (_dtype_name(value) if isinstance(value, tp.dtype) else value)
             for key, value in self._config.items()
         }
+        if fp8_dtypes:
+            config["_fp8_payload_dtypes"] = fp8_dtypes
+        if "_act_pre_scale" in attr_names and "_act_pre_scale" not in self._payload_attrs:
+            config["_has_act_pre_scale"] = True
         return (
             _rebuild_quantized_weight,
             (
@@ -517,6 +546,9 @@ class QuantizedWeightTensor(nn.Parameter):
         return self._dequantize_canonical(out_dtype)
 
     def _linear(self, input: Tensor, bias: Optional[Tensor] = None) -> Tensor:
+        pre = getattr(self, "_act_pre_scale", None)
+        if pre is not None:
+            input = input * pre.to(device=input.device, dtype=input.dtype)
         if self._transposed or tuple(self._shape) != tuple(self._base_shape):
             dense = self.dequantize(input.dtype)
             out = input @ dense.t().contiguous()
@@ -524,6 +556,14 @@ class QuantizedWeightTensor(nn.Parameter):
                 out = out + bias
             return out
         return self._canonical_linear(input, bias)
+
+    @property
+    def act_pre_scale(self) -> Optional[Tensor]:
+        return getattr(self, "_act_pre_scale", None)
+
+    @act_pre_scale.setter
+    def act_pre_scale(self, value: Optional[Tensor]) -> None:
+        self._act_pre_scale = value
 
     def _canonical_linear(
         self, input: Tensor, bias: Optional[Tensor] = None
@@ -556,6 +596,8 @@ class QuantizedWeightTensor(nn.Parameter):
                 dtype is not None
                 and name != "_qdata"
                 and moved.is_floating_point()
+                and moved.dtype not in (tp.float8_e4m3fn, tp.float8_e5m2)
+                and not (getattr(self, "format", "") == "nvfp4" and name == "_zero")
                 and moved.dtype != dtype
             ):
                 moved = moved.to(dtype=dtype)
@@ -1015,6 +1057,18 @@ class QuantizedWeightTensor(nn.Parameter):
             elif isinstance(self, Float8Tensor) and name == "_qdata":
                 value = tensor.view(tp.uint8).contiguous()
                 tag = "fp8_codes"
+            elif tensor.dtype == tp.float8_e4m3fn:
+                value = tensor.view(tp.uint8).contiguous()
+                tag = "fp8_e4m3"
+            elif tensor.dtype == tp.float8_e5m2:
+                value = tensor.view(tp.uint8).contiguous()
+                tag = "fp8_e5m2"
+            elif name == "_zero" and tensor.dim() == 1 and int(tensor.shape[0]) == 1:
+                value = tensor.contiguous()
+                tag = "global_scalar"
+            elif name == "_act_pre_scale":
+                value = tensor.contiguous()
+                tag = "act_pre_scale"
             else:
                 value = tensor.contiguous()
                 tag = "plain"
@@ -1132,11 +1186,26 @@ class QuantizedWeightTensor(nn.Parameter):
                     if int(converted.shape[0]) > rows:
                         converted = converted.narrow(0, 0, rows)
                     payload[name] = converted
+                elif tag == "fp8_e4m3":
+                    converted = value.view(tp.float8_e4m3fn)
+                    if int(converted.shape[0]) > rows:
+                        converted = converted.narrow(0, 0, rows)
+                    payload[name] = converted
+                elif tag == "fp8_e5m2":
+                    converted = value.view(tp.float8_e5m2)
+                    if int(converted.shape[0]) > rows:
+                        converted = converted.narrow(0, 0, rows)
+                    payload[name] = converted
+                elif tag == "global_scalar":
+                    payload[name] = value.narrow(0, 0, 1).contiguous()
+                elif tag == "act_pre_scale":
+                    K_cols = int(base_shape[1])
+                    payload[name] = value.narrow(0, 0, K_cols).contiguous()
                 else:
                     if int(value.shape[0]) > rows:
                         value = value.narrow(0, 0, rows)
                     payload[name] = value
-        for name in ("_qdata", "_scale", "_zero"):
+        for name in ("_qdata", "_scale", "_zero", "_act_pre_scale"):
             payload.setdefault(name, None)
         if out is not None:
             if not isinstance(out, QuantizedWeightTensor):
@@ -1185,6 +1254,7 @@ class QuantizedWeightTensor(nn.Parameter):
         self._logical_dtype = dtype
         self._config = dict(metadata.get("config", {}))
         self._transposed = bool(metadata.get("transposed", False))
+        self._fast_cache = {}
         Tensor.data.__set__(self, self._qdata)
 
     # -- dispatch -----------------------------------------------------------
@@ -1788,24 +1858,64 @@ class Int8Tensor(QuantizedWeightTensor):
         batch = tuple(input.shape[:-1])
         K = self._base_shape[1]
         x = input.reshape(-1, K)
+        tracing = _is_tracing_tensor(input) or _is_tracing_tensor(self._qdata)
         if input.dtype in _KERNEL_DTYPES and input.device == self.device:
-            scale = self._scale.to(tp.float32)
-            if self.dynamic_activation:
-                from tensorplay.ao.quantization.bitnet import quantize_int8_rowwise
+            if not tracing:
+                cache = self._fast_cache
+                scale = cache.get("scale_f32")
+                if scale is None or scale.device != self._scale.device:
+                    scale = self._scale.to(tp.float32).reshape(-1).contiguous()
+                    cache["scale_f32"] = scale
+                if self.dynamic_activation:
+                    from tensorplay.ao.quantization.bitnet import quantize_int8_rowwise
 
-                x_i8, row_scale = quantize_int8_rowwise(x)
-                codes = self._qdata.view(tp.int8).contiguous()
-                integer_out = tp.ops.tp._int_mm(x_i8, codes.t())
-                out = tp._C._int8_mm_rescale(
-                    integer_out, row_scale, scale.unsqueeze(-1)
-                )
-                out = out.to(input.dtype)
+                    x_i8, row_scale = quantize_int8_rowwise(x)
+                    codes_t = cache.get("codes_t")
+                    if codes_t is None or codes_t.device != self._qdata.device:
+                        codes_t = self._qdata.view(tp.int8).contiguous().t()
+                        cache["codes_t"] = codes_t
+                    integer_out = tp.ops.tp._int_mm(x_i8, codes_t)
+                    if (
+                        input.device.type == "cuda"
+                        and hasattr(tp._C, "_int8_mm_rescale_epilogue")
+                    ):
+                        out = tp._C._int8_mm_rescale_epilogue(
+                            integer_out,
+                            row_scale.reshape(-1),
+                            scale,
+                            bias,
+                            _out_dtype_code(input.dtype),
+                        )
+                        return out.reshape(*batch, self._base_shape[0])
+                    out = tp._C._int8_mm_rescale(
+                        integer_out,
+                        row_scale.to(tp.float32) if row_scale.dtype != tp.float32 else row_scale,
+                        scale.unsqueeze(-1),
+                    ).to(input.dtype)
+                else:
+                    qdata_c = cache.get("qdata_c")
+                    if qdata_c is None or qdata_c.device != self._qdata.device:
+                        qdata_c = self._qdata.contiguous()
+                        cache["qdata_c"] = qdata_c
+                    out = tp._C._weight_int8pack_mm(x.contiguous(), qdata_c, scale)
             else:
-                out = tp._C._weight_int8pack_mm(
-                    x.contiguous(),
-                    self._qdata.contiguous(),
-                    scale.reshape(-1),
-                )
+                scale = self._scale.to(tp.float32)
+                if self.dynamic_activation:
+                    from tensorplay.ao.quantization.bitnet import quantize_int8_rowwise
+
+                    x_i8, row_scale = quantize_int8_rowwise(x)
+                    codes = self._qdata.view(tp.int8).contiguous()
+                    integer_out = tp.ops.tp._int_mm(x_i8, codes.t())
+                    out = tp._C._int8_mm_rescale(
+                        integer_out, row_scale, scale.unsqueeze(-1)
+                    )
+                    out = out.to(input.dtype)
+                else:
+                    out = tp._C._weight_int8pack_mm(
+                        x.contiguous(),
+                        self._qdata.contiguous(),
+                        scale.reshape(-1),
+                    )
         else:
             dense = self.dequantize(input.dtype)
             out = x @ dense.t().contiguous()
@@ -2149,13 +2259,28 @@ class Float8Tensor(QuantizedWeightTensor):
         batch = tuple(input.shape[:-1])
         K = self._base_shape[1]
         N = self._base_shape[0]
+        tracing = _is_tracing_tensor(input) or _is_tracing_tensor(self._qdata)
         if self.dynamic_activation:
             from tensorplay.ao.quantization.float8 import _quantize_fp8_rowwise
 
             x = input.reshape(-1, K)
             qa, sa = _quantize_fp8_rowwise(x, self.fp8_dtype)
-            w_t = self._qdata.t().contiguous()
             out_dtype = input.dtype if input.dtype in _KERNEL_DTYPES else tp.float32
+            if not tracing and input.device.type == "cuda":
+                cache = self._fast_cache
+                w_t = cache.get("w_t")
+                if w_t is None or w_t.device != self._qdata.device:
+                    w_t = self._qdata.contiguous().t()
+                    cache["w_t"] = w_t
+                sb = cache.get("scale_row_f32")
+                if sb is None or sb.device != self._scale.device:
+                    sb = self._scale.reshape(1, N).to(tp.float32).contiguous()
+                    cache["scale_row_f32"] = sb
+                out = tp._C._scaled_mm(
+                    qa, w_t, sa.reshape(-1, 1), sb, bias, None, out_dtype, False
+                )
+                return out.reshape(*batch, N)
+            w_t = self._qdata.t().contiguous()
             out = tp.nn.functional.scaled_mm(
                 qa,
                 w_t,
@@ -2169,6 +2294,26 @@ class Float8Tensor(QuantizedWeightTensor):
             if out.dim() == 2:
                 out = out.reshape(*batch, out.shape[-1])
             return out
+        if (
+            not tracing
+            and input.device.type == "cuda"
+            and self._qdata.device.type == "cuda"
+            and input.dtype in (tp.bfloat16, tp.float16)
+            and self.fp8_dtype in (tp.float8_e4m3fn, tp.float8_e5m2)
+            and hasattr(tp._C, "_weight_fp8_mm")
+        ):
+            cache = self._fast_cache
+            scale_1d = cache.get("scale_1d_f32")
+            if scale_1d is None or scale_1d.device != self._scale.device:
+                scale_1d = self._scale.reshape(-1).to(tp.float32).contiguous()
+                cache["scale_1d_f32"] = scale_1d
+            qdata_c = cache.get("qdata_c")
+            if qdata_c is None or qdata_c.device != self._qdata.device:
+                qdata_c = self._qdata.contiguous()
+                cache["qdata_c"] = qdata_c
+            x = input.reshape(-1, K)
+            out = tp._C._weight_fp8_mm(x, qdata_c, scale_1d, bias)
+            return out.reshape(*batch, N)
         dense = self._canonical_dense(input.dtype)
         out = input @ dense.t().contiguous()
         if bias is not None:
@@ -2229,15 +2374,38 @@ def _rebuild_quantized_weight(
 ):
     cls = _FORMAT_CLASSES.get(format_name)
     if cls is None:
+        # Lazily import nextgen formats & semi-structured sparsity formats
+        # in case a checkpoint is loaded before those submodules were imported.
+        try:
+            import tensorplay.ao.quantization.nextgen_formats  # noqa: F401
+        except Exception:
+            pass
+        try:
+            import tensorplay.ao.pruning.semi_structured  # noqa: F401
+        except Exception:
+            pass
+        cls = _FORMAT_CLASSES.get(format_name)
+    if cls is None:
         raise ValueError(f"unknown quantized weight format {format_name!r}")
+    config = dict(config or {})
+    fp8_payload_dtypes = config.pop("_fp8_payload_dtypes", None) or {}
+    has_act_pre_scale = bool(config.pop("_has_act_pre_scale", False))
+    attr_names = list(cls._payload_attrs)
+    if has_act_pre_scale and "_act_pre_scale" not in attr_names:
+        attr_names.append("_act_pre_scale")
     payload = {
-        name: payload
-        for name, payload in zip(cls._payload_attrs, payloads)
+        name: value
+        for name, value in zip(attr_names, payloads)
     }
-    for name in ("_qdata", "_scale", "_zero"):
+    for name in ("_qdata", "_scale", "_zero", "_act_pre_scale"):
         payload.setdefault(name, None)
+    for name, fp8_name in fp8_payload_dtypes.items():
+        tensor = payload.get(name)
+        if tensor is not None:
+            target_dt = _dtype_by_name(fp8_name)
+            if tensor.dtype != target_dt:
+                payload[name] = tensor.view(target_dt)
     if cls is Float8Tensor:
-        config = dict(config or {})
         fp8_dtype = _dtype_by_name(config.get("dtype", "float8_e4m3fn"))
         qdata = payload.get("_qdata")
         if qdata is not None and qdata.dtype != fp8_dtype:
@@ -2247,7 +2415,7 @@ def _rebuild_quantized_weight(
         tuple(base_shape),
         tuple(shape),
         _dtype_by_name(dtype_name),
-        dict(config or {}),
+        config,
         bool(transposed),
     )
 

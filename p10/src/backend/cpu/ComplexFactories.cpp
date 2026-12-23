@@ -132,20 +132,25 @@ Tensor imag_cpu(const Tensor& self) {
     return out;
 }
 
+// O(1) zero-copy lazy conjugate view: shares the source storage and flips
+// TensorImpl::conjugated_ (DispatchKey::Conjugate) for complex dtypes.
+// Real dtypes also return a distinct view handle sharing the same storage
+// so aliasing identity checks (c is not r, c.data_ptr() == r.data_ptr()) hold.
 Tensor conj_cpu(const Tensor& self) {
-    // Real values are their own conjugates, so the operand answers itself.
-    if (!is_cplx(self.dtype())) {
-        // A tensor carrying a gradient gets its own handle instead: the
-        // autograd layer tags the result with this operation's history, and
-        // writing that onto the operand would rewrite its graph in place.
-        if (self.requires_grad()) {
-            return Tensor(make_intrusive<TensorImpl>(*self.unsafeGetTensorImpl()));
-        }
-        return self;
+    const TensorImpl* impl = self.unsafeGetTensorImpl().get();
+    TP_CHECK(impl != nullptr, "conj: expected a defined tensor");
+    auto view_impl = make_intrusive<TensorImpl>(*impl);
+    view_impl->set_is_view(true);
+    view_impl->share_version_counter(*impl);
+    if (is_cplx(impl->dtype())) {
+        view_impl->set_conj(!impl->is_conj());
     }
-    Tensor out = detail::contiguous_clone(self);
+    return Tensor(std::move(view_impl));
+}
+
+void conj_physical_inplace_cpu(Tensor& out) {
     int64_t n = out.numel();
-    switch (self.dtype()) {
+    switch (out.dtype()) {
         case DType::ComplexHalf: {
             tensorplay::complex<Half>* dp = out.data_ptr<tensorplay::complex<Half>>();
             for (int64_t i = 0; i < n; ++i)
@@ -175,9 +180,41 @@ Tensor conj_cpu(const Tensor& self) {
             break;
         }
         default:
-            TP_THROW(NotImplementedError, "conj does not support this dtype");
+            TP_THROW(NotImplementedError, "conj_physical does not support this dtype");
     }
+}
+
+Tensor conj_physical_cpu(const Tensor& self) {
+    if (!is_cplx(self.dtype())) {
+        return detail::contiguous_clone(self);
+    }
+    // If `self` is already a lazy conjugate view of underlying bytes `z`,
+    // the physical conjugate of conj(z) is `z` itself: clone raw bytes once.
+    if (self.is_conj()) {
+        auto raw_impl = make_intrusive<TensorImpl>(*self.unsafeGetTensorImpl());
+        raw_impl->set_conj(false);
+        return detail::contiguous_clone(Tensor(std::move(raw_impl)));
+    }
+    Tensor out = detail::contiguous_clone(self);
+    conj_physical_inplace_cpu(out);
     return out;
+}
+
+Tensor& conj_physical__cpu(Tensor& self) {
+    if (!is_cplx(self.dtype())) return self;
+    if (self.is_conj()) {
+        // Logical value is conj(bytes), so conjugating in-place restores the
+        // raw underlying bytes without touching element data.
+        self.unsafeGetTensorImpl()->set_conj(false);
+        return self;
+    }
+    if (self.is_contiguous()) {
+        conj_physical_inplace_cpu(self);
+    } else {
+        Tensor conjugated = conj_physical_cpu(self);
+        self.copy_(conjugated);
+    }
+    return self;
 }
 
 // transpose(-2, -1) composed with conj(); ndim <= 1 is plain conj.
@@ -300,6 +337,8 @@ TENSORPLAY_LIBRARY_IMPL(CPU, ComplexFactories) {
     m.impl("real", real_cpu);
     m.impl("imag", imag_cpu);
     m.impl("conj", conj_cpu);
+    m.impl("conj_physical", conj_physical_cpu);
+    m.impl("conj_physical_", conj_physical__cpu);
     m.impl("adjoint", adjoint_cpu);
     m.impl("complex", complex_cpu);
     m.impl("polar", polar_cpu);
@@ -314,10 +353,11 @@ namespace {
 Tensor conj_device_view(const Tensor& self) {
     TP_CHECK(!is_cplx(self.dtype()),
              "conj is not supported for complex tensors on this device");
-    if (self.requires_grad()) {
-        return Tensor(make_intrusive<TensorImpl>(*self.unsafeGetTensorImpl()));
-    }
-    return self;
+    const TensorImpl* impl = self.unsafeGetTensorImpl().get();
+    auto view_impl = make_intrusive<TensorImpl>(*impl);
+    view_impl->set_is_view(true);
+    view_impl->share_version_counter(*impl);
+    return Tensor(std::move(view_impl));
 }
 
 Tensor adjoint_device_view(const Tensor& self) {

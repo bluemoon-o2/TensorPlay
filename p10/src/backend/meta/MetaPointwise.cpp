@@ -42,14 +42,13 @@ namespace {
 // ---------------------------------------------------------------------------
 Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) {
     check_all_meta(self, other);
-    return empty_meta(broadcast2(self, other),
-                      add_like_dtype(self.dtype(), other.dtype(), alpha),
-                      self.device());
+    return empty_meta_broadcast_layout(
+        self, other, add_like_dtype(self.dtype(), other.dtype(), alpha));
 }
 
 Tensor add_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& alpha) {
-    return empty_meta(shape_of(self), add_like_scalar_dtype(self.dtype(), other, alpha),
-                      self.device());
+    return empty_meta_like_layout(
+        self, add_like_scalar_dtype(self.dtype(), other, alpha));
 }
 
 Tensor& add_out_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha,
@@ -77,14 +76,13 @@ Tensor& add_scalar_inplace_kernel(Tensor& self, const Scalar& other, const Scala
 
 Tensor sub_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) {
     check_all_meta(self, other);
-    return empty_meta(broadcast2(self, other),
-                      add_like_dtype(self.dtype(), other.dtype(), alpha),
-                      self.device());
+    return empty_meta_broadcast_layout(
+        self, other, add_like_dtype(self.dtype(), other.dtype(), alpha));
 }
 
 Tensor sub_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& alpha) {
-    return empty_meta(shape_of(self), add_like_scalar_dtype(self.dtype(), other, alpha),
-                      self.device());
+    return empty_meta_like_layout(
+        self, add_like_scalar_dtype(self.dtype(), other, alpha));
 }
 
 Tensor& sub_inplace_kernel(Tensor& self, const Tensor& other, const Scalar& alpha) {
@@ -110,8 +108,8 @@ DType weak_scalar_promote(DType dtype, const Scalar& scalar) {
 Tensor rsub_tensor_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) {
     check_all_meta(self, other);
     (void)alpha;
-    return empty_meta(broadcast2(self, other),
-                      promoteTypes(self.dtype(), other.dtype()), self.device());
+    return empty_meta_broadcast_layout(
+        self, other, promoteTypes(self.dtype(), other.dtype()));
 }
 
 Tensor rsub_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& alpha) {
@@ -123,18 +121,17 @@ Tensor rsub_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar&
     if (isComplexType(dtype)) {
         TP_THROW(TypeError, "rsub: unsupported dtype");
     }
-    return empty_meta(shape_of(self), dtype, self.device());
+    return empty_meta_like_layout(self, dtype);
 }
 
 Tensor mul_kernel(const Tensor& self, const Tensor& other) {
     check_all_meta(self, other);
-    return empty_meta(broadcast2(self, other),
-                      promoteTypes(self.dtype(), other.dtype()), self.device());
+    return empty_meta_broadcast_layout(
+        self, other, promoteTypes(self.dtype(), other.dtype()));
 }
 
 Tensor mul_scalar_kernel(const Tensor& self, const Scalar& other) {
-    return empty_meta(shape_of(self), result_type(other, self.dtype()),
-                      self.device());
+    return empty_meta_like_layout(self, result_type(other, self.dtype()));
 }
 
 Tensor& mul_inplace_kernel(Tensor& self, const Tensor& other) {
@@ -149,13 +146,12 @@ Tensor& mul_scalar_inplace_kernel(Tensor& self, const Scalar& other) {
 
 Tensor div_kernel(const Tensor& self, const Tensor& other) {
     check_all_meta(self, other);
-    return empty_meta(broadcast2(self, other),
-                      div_like_dtype(self.dtype(), other.dtype()), self.device());
+    return empty_meta_broadcast_layout(
+        self, other, div_like_dtype(self.dtype(), other.dtype()));
 }
 
 Tensor div_scalar_kernel(const Tensor& self, const Scalar& other) {
-    return empty_meta(shape_of(self), div_like_scalar_dtype(self.dtype(), other),
-                      self.device());
+    return empty_meta_like_layout(self, div_like_scalar_dtype(self.dtype(), other));
 }
 
 Tensor& div_inplace_kernel(Tensor& self, const Tensor& other) {
@@ -181,22 +177,19 @@ DType float_pair_dtype(DType a, DType b) {
 
 Tensor float_pair_kernel(const Tensor& self, const Tensor& other) {
     check_all_meta(self, other);
-    return empty_meta(broadcast2(self, other),
-                      float_pair_dtype(self.dtype(), other.dtype()),
-                      self.device());
+    return empty_meta_broadcast_layout(
+        self, other, float_pair_dtype(self.dtype(), other.dtype()));
 }
 
 Tensor float_pair_scalar_kernel(const Tensor& self, const Scalar& other) {
-    return empty_meta(shape_of(self),
-                      float_pair_dtype(self.dtype(),
-                                       result_type(other, self.dtype())),
-                      self.device());
+    return empty_meta_like_layout(
+        self, float_pair_dtype(self.dtype(), result_type(other, self.dtype())));
 }
 
 Tensor same_pair_kernel(const Tensor& self, const Tensor& other) {
     check_all_meta(self, other);
-    return empty_meta(broadcast2(self, other),
-                      promoteTypes(self.dtype(), other.dtype()), self.device());
+    return empty_meta_broadcast_layout(
+        self, other, promoteTypes(self.dtype(), other.dtype()));
 }
 
 // A complex scalar carries no lane in the whole-number maps, so it answers
@@ -206,7 +199,7 @@ Tensor same_pair_scalar_kernel(const Tensor& self, const Scalar& other) {
                           ? self.dtype()
                           : promoteTypes(self.dtype(),
                                          result_type(other, self.dtype()));
-    return empty_meta(shape_of(self), out, self.device());
+    return empty_meta_like_layout(self, out);
 }
 
 void reject_complex_pair(const Tensor& a, const Tensor& b, const char* op) {
@@ -314,11 +307,11 @@ Tensor& pair_scalar_inplace_kernel(Tensor& self, const Scalar& other) {
 Tensor abs_kernel(const Tensor& self) {
     DType out = isComplexType(self.dtype()) ? toRealValueType(self.dtype())
                                             : self.dtype();
-    return empty_meta(shape_of(self), out, self.device());
+    return empty_meta_like_layout(self, out);
 }
 
 Tensor neg_kernel(const Tensor& self) {
-    return empty_meta(shape_of(self), self.dtype(), self.device());
+    return empty_meta_like_layout(self, self.dtype());
 }
 
 Tensor& neg_inplace_kernel(Tensor& self) {
@@ -326,18 +319,15 @@ Tensor& neg_inplace_kernel(Tensor& self) {
 }
 
 Tensor exp_kernel(const Tensor& self) {
-    return empty_meta(shape_of(self), real_math_dtype(self.dtype()),
-                      self.device());
+    return empty_meta_like_layout(self, real_math_dtype(self.dtype()));
 }
 
 Tensor log_kernel(const Tensor& self) {
-    return empty_meta(shape_of(self), real_math_dtype(self.dtype()),
-                      self.device());
+    return empty_meta_like_layout(self, real_math_dtype(self.dtype()));
 }
 
 Tensor sqrt_kernel(const Tensor& self) {
-    return empty_meta(shape_of(self), real_math_dtype(self.dtype()),
-                      self.device());
+    return empty_meta_like_layout(self, real_math_dtype(self.dtype()));
 }
 
 Tensor clamp_kernel(const Tensor& self, const std::optional<Scalar>& /*min*/,
@@ -347,7 +337,7 @@ Tensor clamp_kernel(const Tensor& self, const std::optional<Scalar>& /*min*/,
     if (isComplexType(self.dtype()) || isFloat8Type(self.dtype())) {
         TP_THROW(TypeError, "Unsupported dtype");
     }
-    return empty_meta(shape_of(self), self.dtype(), self.device());
+    return empty_meta_like_layout(self, self.dtype());
 }
 
 Tensor threshold_kernel(const Tensor& self, const Scalar& /*threshold*/,
@@ -357,7 +347,7 @@ Tensor threshold_kernel(const Tensor& self, const Scalar& /*threshold*/,
     if (isComplexType(self.dtype())) {
         TP_THROW(TypeError, "threshold: unsupported dtype");
     }
-    return empty_meta(shape_of(self), self.dtype(), self.device());
+    return empty_meta_like_layout(self, self.dtype());
 }
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
@@ -367,15 +357,14 @@ Tensor threshold_kernel(const Tensor& self, const Scalar& /*threshold*/,
 // ---------------------------------------------------------------------------
 #define META_UNARY_KERNEL(NAME)                                               \
     Tensor NAME##_kernel(const Tensor& self) {                                \
-        return empty_meta(shape_of(self), self.dtype(), self.device());       \
+        return empty_meta_like_layout(self, self.dtype());                    \
     }
 
 // A float-only unary op answers an integral operand in single precision; see
 // ``unary_float_dtype``.
 #define META_UNARY_FLOAT_KERNEL(NAME)                                         \
     Tensor NAME##_kernel(const Tensor& self) {                                \
-        return empty_meta(shape_of(self), unary_float_dtype(self.dtype()),     \
-                          self.device());                                     \
+        return empty_meta_like_layout(self, unary_float_dtype(self.dtype())); \
     }
 
 // A float-math sweep accepts operands of any width: the computation runs in
@@ -384,8 +373,7 @@ Tensor threshold_kernel(const Tensor& self, const Scalar& /*threshold*/,
 // precision; see ``float_math_dtype``.
 #define META_UNARY_FLOAT_MATH_KERNEL(NAME)                                    \
     Tensor NAME##_kernel(const Tensor& self) {                                \
-        return empty_meta(shape_of(self), float_math_dtype(self.dtype()),     \
-                          self.device());                                     \
+        return empty_meta_like_layout(self, float_math_dtype(self.dtype()));  \
     }
 
 // A real-number sweep keeps a complex lane of its own: a whole-number
@@ -394,8 +382,7 @@ Tensor threshold_kernel(const Tensor& self, const Scalar& /*threshold*/,
 // ``real_math_dtype``.
 #define META_REAL_MATH_KERNEL(NAME)                                           \
     Tensor NAME##_kernel(const Tensor& self) {                                \
-        return empty_meta(shape_of(self), real_math_dtype(self.dtype()),      \
-                          self.device());                                     \
+        return empty_meta_like_layout(self, real_math_dtype(self.dtype()));   \
     }
 
 // The real-only sweeps have no complex lane: integers and booleans answer in
@@ -406,8 +393,7 @@ Tensor threshold_kernel(const Tensor& self, const Scalar& /*threshold*/,
         if (isComplexType(dt) || isFloat8Type(dt)) {                          \
             TP_THROW(TypeError, "Unsupported dtype (expected float)");        \
         }                                                                     \
-        return empty_meta(shape_of(self), float_math_dtype(dt),               \
-                          self.device());                                     \
+        return empty_meta_like_layout(self, float_math_dtype(dt));            \
     }
 
 META_REAL_ONLY_FLOAT_KERNEL(erf)
@@ -421,7 +407,7 @@ Tensor silu_kernel(const Tensor& self) {
     if (dt == DType::Bool || isComplexType(dt) || isFloat8Type(dt)) {
         TP_THROW(NotImplementedError, "silu: unsupported dtype (expected float)");
     }
-    return empty_meta(shape_of(self), float_math_dtype(dt), self.device());
+    return empty_meta_like_layout(self, float_math_dtype(dt));
 }
 META_REAL_MATH_KERNEL(rsqrt)
 META_REAL_MATH_KERNEL(cos)

@@ -40,7 +40,7 @@ from ..pattern_matcher import (
 from ..runtime.benchmarking import benchmarker
 from ..runtime.caching import encoders, memoizers
 from tensorplay.utils._dispatch import _disable_current_modes
-from ..fx_utils import get_fake_args_kwargs, get_node_storage
+from ..graph_utils import get_fake_args_kwargs, get_node_storage
 from ..utils import counters
 from ..graph_passes.decompose_mem_bound_mm import check_device
 from ....._higher_order_ops._hop_base import is_fake_tensor

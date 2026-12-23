@@ -111,11 +111,11 @@ def autograd_not_implemented(op: Callable[..., Any], deferred_error: bool) -> Ca
 
 def _maybe_run_with_interpreter(fn):
     maybe_interpreted_fn = fn
-    from tensorplay.graph import traceback as fx_traceback
+    from tensorplay.graph import traceback as graph_traceback
     from tensorplay.graph.graph_module import GraphModule as _GraphModule
 
     if isinstance(fn, _GraphModule) and (
-        fx_traceback.should_preserve_node_meta
+        graph_traceback.should_preserve_node_meta
     ):
         # Running graph with interpreter is needed for propagating the stack_trace
         def graph_with_interpreter(*args):
@@ -133,17 +133,17 @@ def _maybe_run_with_interpreter(fn):
 
 @contextlib.contextmanager
 def set_traceback_preserve_node_meta(preserve_node_meta: bool = True):
-    from tensorplay.graph import traceback as fx_traceback
+    from tensorplay.graph import traceback as graph_traceback
 
-    prev = fx_traceback.should_preserve_node_meta
-    fx_traceback.should_preserve_node_meta = preserve_node_meta
+    prev = graph_traceback.should_preserve_node_meta
+    graph_traceback.should_preserve_node_meta = preserve_node_meta
     try:
         yield
     finally:
-        fx_traceback.should_preserve_node_meta = prev
+        graph_traceback.should_preserve_node_meta = prev
 
 
-def reenter_make_fx(fn, subgraph_decomp_table=None):
+def reenter_make_graph(fn, subgraph_decomp_table=None):
     """Callee of a HOP that re-enters the active graph capture to trace ``fn``
     into its own subgraph."""
     from tensorplay.graph.experimental import proxy_tensor
@@ -153,7 +153,7 @@ def reenter_make_fx(fn, subgraph_decomp_table=None):
         current_tracer = proxy_tensor._CURRENT_MAKE_GRAPH_TRACER.get()
         if current_tracer is None:
             raise AssertionError(
-                "Cannot reenter make_fx when we're not under a make_fx tracing session"
+                "Cannot reenter make_graph when we're not under a make_graph tracing session"
             )
         if subgraph_decomp_table is None:
             gm = current_tracer.trace_subgraph(_maybe_run_with_interpreter(fn), *args)
@@ -166,26 +166,26 @@ def reenter_make_fx(fn, subgraph_decomp_table=None):
     return wrapped
 
 
-def _maybe_reenter_make_fx(fn, subgraph_decomp_table=None):
-    """Like :func:`reenter_make_fx`, but outside an active capture it traces a
+def _maybe_reenter_make_graph(fn, subgraph_decomp_table=None):
+    """Like :func:`reenter_make_graph`, but outside an active capture it traces a
     standalone subgraph instead of erroring."""
     from tensorplay.graph._utils import reading_enclosing_values
     from tensorplay.graph.experimental import proxy_tensor
 
     if proxy_tensor._CURRENT_MAKE_GRAPH_TRACER.get() is not None:
-        return reenter_make_fx(fn, subgraph_decomp_table=subgraph_decomp_table)
+        return reenter_make_graph(fn, subgraph_decomp_table=subgraph_decomp_table)
 
     # The piece may close over values of the trace it sits in; they are read
     # as their tensors here, and the caller lifts them back out as inputs.
     @functools.wraps(fn)
     def wrapped(*args):
         with reading_enclosing_values():
-            return make_fx(fn, subgraph_decomp_table)(*args)
+            return make_graph(fn, subgraph_decomp_table)(*args)
 
     return wrapped
 
 
-def make_fx(
+def make_graph(
     f,
     decomposition_table=None,
     tracing_mode="real",
@@ -278,7 +278,7 @@ def _as_graph_module(gm: Any, inputs: Sequence[Any], pre_dispatch: bool = False)
 
     if isinstance(gm, _GM):
         return gm
-    return make_fx(gm)(*inputs)
+    return make_graph(gm)(*inputs)
 
 
 def potential_input_alias_or_mutation(gm: Any, inputs: Sequence[Any], pre_dispatch: bool = False):
@@ -888,8 +888,8 @@ def materialize_as_graph(
             stand_ins = [_from_fun(arg) for arg in args]
             if force_enable_grad:
                 with tensorplay.enable_grad():
-                    return _maybe_reenter_make_fx(fn)(*stand_ins)
-            return _maybe_reenter_make_fx(fn)(*stand_ins)
+                    return _maybe_reenter_make_graph(fn)(*stand_ins)
+            return _maybe_reenter_make_graph(fn)(*stand_ins)
 
 
 def create_bw_fn(

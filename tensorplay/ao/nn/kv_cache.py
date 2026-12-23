@@ -1,0 +1,243 @@
+"""Quantized KV Cache (FP8 / INT8 / INT4) with native CUDA FP8 decode attention.
+
+Supports:
+* ``quant_dtype="fp8"``: stores K and V in ``float8_e4m3fn`` with per-head
+  FP32 scales (2x memory compression vs BF16/FP16) and dispatches decode
+  attention directly to the native CUDA ``_fp8_kv_attention`` kernel.
+* ``quant_dtype="int8"``: stores K and V in symmetric ``int8`` with per-token
+  scales (2x memory compression).
+* ``quant_dtype="int4"``: packs 2 signed 4-bit codes per ``uint8`` byte along
+  head_dim with per-token scales (~3.8x-4.0x memory compression).
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Dict, Optional, Tuple
+
+import tensorplay as tp
+from tensorplay import Tensor, nn
+from tensorplay.nn import functional as F
+
+__all__ = ["QuantizedKVCache"]
+
+
+class QuantizedKVCache(nn.Module):
+    """Multi-layer quantized KV cache for LLM inference serving."""
+
+    def __init__(
+        self,
+        quant_dtype: str = "fp8",
+        *,
+        max_seq_len: Optional[int] = None,
+    ):
+        super().__init__()
+        if quant_dtype not in ("fp8", "int8", "int4"):
+            raise ValueError(
+                f"QuantizedKVCache quant_dtype must be 'fp8', 'int8', or 'int4', got {quant_dtype!r}"
+            )
+        self.quant_dtype = quant_dtype
+        self.max_seq_len = max_seq_len
+        self._layers: Dict[int, dict] = {}
+
+    def reset(self) -> None:
+        self._layers.clear()
+
+    def seq_len(self, layer_idx: int = 0) -> int:
+        entry = self._layers.get(layer_idx)
+        return 0 if entry is None else int(entry["seq_len"])
+
+    @staticmethod
+    def _quant_fp8(t: Tensor) -> Tuple[Tensor, Tensor]:
+        # t: [B, H, S, D] -> per-(B, H) scale [B, H] matching _fp8_kv_attention.
+        tf = t.to(tp.float32)
+        peak = tf.abs().amax(dim=(-2, -1)).clamp(min=1e-12)
+        scale = peak / 448.0
+        q = (tf / scale.unsqueeze(-1).unsqueeze(-1)).clamp(-448.0, 448.0).to(
+            tp.float8_e4m3fn
+        ).contiguous()
+        return q, scale.to(tp.float32).contiguous()
+
+    @staticmethod
+    def _quant_int8(t: Tensor) -> Tuple[Tensor, Tensor]:
+        tf = t.to(tp.float32)
+        scale = (tf.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-8)
+        q = tp.round(tf / scale).clamp(-127.0, 127.0).to(tp.int8).contiguous()
+        return q, scale.to(t.dtype).contiguous()
+
+    @staticmethod
+    def _quant_int4(t: Tensor) -> Tuple[Tensor, Tensor]:
+        B, H, S, D = t.shape
+        if D % 2 != 0:
+            raise ValueError(f"int4 KV cache requires even head_dim, got {D}")
+        tf = t.to(tp.float32)
+        scale = (tf.abs().amax(dim=-1, keepdim=True) / 7.0).clamp(min=1e-8)
+        codes = (tp.round(tf / scale).clamp(-8.0, 7.0) + 8.0).to(tp.uint8)
+        pairs = codes.reshape(B, H, S, D // 2, 2)
+        packed = ((pairs[..., 0] & 0x0F) | ((pairs[..., 1] & 0x0F) << 4)).contiguous()
+        return packed, scale.to(t.dtype).contiguous()
+
+    @staticmethod
+    def _dequant_int4(packed: Tensor, scale: Tensor, out_dtype) -> Tensor:
+        B, H, S, half_d = packed.shape
+        low = (packed & 0x0F).to(tp.float32) - 8.0
+        high = ((packed >> 4) & 0x0F).to(tp.float32) - 8.0
+        vals = tp.stack([low, high], dim=-1).reshape(B, H, S, half_d * 2)
+        return (vals * scale.to(tp.float32)).to(out_dtype)
+
+    @tp.no_grad()
+    def update(self, layer_idx: int, key: Tensor, value: Tensor) -> int:
+        """Append ``key`` and ``value`` of shape ``[B, H_kv, S_new, D]`` to ``layer_idx``."""
+        if key.dim() != 4 or value.dim() != 4:
+            raise ValueError("QuantizedKVCache.update expects 4-D [B, H, S, D] tensors")
+        B, H, S_new, D = [int(v) for v in key.shape]
+        entry = self._layers.get(layer_idx)
+
+        if self.quant_dtype == "fp8":
+            if entry is None:
+                kq, ks = self._quant_fp8(key)
+                vq, vs = self._quant_fp8(value)
+                self._layers[layer_idx] = {
+                    "k": kq, "v": vq, "ks": ks, "vs": vs,
+                    "seq_len": S_new, "head_dim": D, "logical_dtype": key.dtype,
+                }
+            else:
+                # Re-scale only if the new chunk exceeds current head peak;
+                # otherwise quantize into the existing per-head scale in O(S_new).
+                old_ks, old_vs = entry["ks"], entry["vs"]
+                k_new_peak = key.to(tp.float32).abs().amax(dim=(-2, -1))
+                v_new_peak = value.to(tp.float32).abs().amax(dim=(-2, -1))
+                need_rescale_k = bool((k_new_peak > old_ks * 448.0).any().item())
+                need_rescale_v = bool((v_new_peak > old_vs * 448.0).any().item())
+                if need_rescale_k:
+                    k_full = tp.cat([
+                        entry["k"].to(tp.float32) * old_ks.unsqueeze(-1).unsqueeze(-1),
+                        key.to(tp.float32),
+                    ], dim=2)
+                    kq, ks = self._quant_fp8(k_full)
+                else:
+                    ks = old_ks
+                    kq_new = (key.to(tp.float32) / ks.unsqueeze(-1).unsqueeze(-1)).clamp(-448.0, 448.0).to(tp.float8_e4m3fn)
+                    kq = tp.cat([entry["k"], kq_new], dim=2).contiguous()
+                if need_rescale_v:
+                    v_full = tp.cat([
+                        entry["v"].to(tp.float32) * old_vs.unsqueeze(-1).unsqueeze(-1),
+                        value.to(tp.float32),
+                    ], dim=2)
+                    vq, vs = self._quant_fp8(v_full)
+                else:
+                    vs = old_vs
+                    vq_new = (value.to(tp.float32) / vs.unsqueeze(-1).unsqueeze(-1)).clamp(-448.0, 448.0).to(tp.float8_e4m3fn)
+                    vq = tp.cat([entry["v"], vq_new], dim=2).contiguous()
+                entry["k"], entry["ks"] = kq, ks
+                entry["v"], entry["vs"] = vq, vs
+                entry["seq_len"] = int(kq.shape[2])
+        elif self.quant_dtype == "int8":
+            kq, ks = self._quant_int8(key)
+            vq, vs = self._quant_int8(value)
+            if entry is None:
+                self._layers[layer_idx] = {
+                    "k": kq, "v": vq, "ks": ks, "vs": vs,
+                    "seq_len": S_new, "head_dim": D, "logical_dtype": key.dtype,
+                }
+            else:
+                entry["k"] = tp.cat([entry["k"], kq], dim=2).contiguous()
+                entry["v"] = tp.cat([entry["v"], vq], dim=2).contiguous()
+                entry["ks"] = tp.cat([entry["ks"], ks], dim=2).contiguous()
+                entry["vs"] = tp.cat([entry["vs"], vs], dim=2).contiguous()
+                entry["seq_len"] = int(entry["k"].shape[2])
+        else:  # int4
+            kq, ks = self._quant_int4(key)
+            vq, vs = self._quant_int4(value)
+            if entry is None:
+                self._layers[layer_idx] = {
+                    "k": kq, "v": vq, "ks": ks, "vs": vs,
+                    "seq_len": S_new, "head_dim": D, "logical_dtype": key.dtype,
+                }
+            else:
+                entry["k"] = tp.cat([entry["k"], kq], dim=2).contiguous()
+                entry["v"] = tp.cat([entry["v"], vq], dim=2).contiguous()
+                entry["ks"] = tp.cat([entry["ks"], ks], dim=2).contiguous()
+                entry["vs"] = tp.cat([entry["vs"], vs], dim=2).contiguous()
+                entry["seq_len"] = int(entry["k"].shape[2])
+        return self._layers[layer_idx]["seq_len"]
+
+    def get_dequantized(self, layer_idx: int, dtype=None) -> Tuple[Tensor, Tensor]:
+        entry = self._layers[layer_idx]
+        dt = dtype if dtype is not None else entry["logical_dtype"]
+        if self.quant_dtype == "fp8":
+            k = (entry["k"].to(tp.float32) * entry["ks"].unsqueeze(-1).unsqueeze(-1)).to(dt)
+            v = (entry["v"].to(tp.float32) * entry["vs"].unsqueeze(-1).unsqueeze(-1)).to(dt)
+            return k, v
+        if self.quant_dtype == "int8":
+            k = (entry["k"].to(tp.float32) * entry["ks"].to(tp.float32)).to(dt)
+            v = (entry["v"].to(tp.float32) * entry["vs"].to(tp.float32)).to(dt)
+            return k, v
+        return (
+            self._dequant_int4(entry["k"], entry["ks"], dt),
+            self._dequant_int4(entry["v"], entry["vs"], dt),
+        )
+
+    def attention(
+        self,
+        layer_idx: int,
+        query: Tensor,
+        *,
+        scale: Optional[float] = None,
+        is_causal: bool = False,
+    ) -> Tensor:
+        """Compute attention of ``query`` ``[B, H_q, S_q, D]`` over cached KV.
+
+        When ``quant_dtype="fp8"`` on CUDA with decode query ``S_q == 1`` and
+        supported BF16/FP16 head dimensions, dispatches directly to the native
+        CUDA ``_fp8_kv_attention`` kernel without dequantizing K/V to HBM.
+        """
+        entry = self._layers[layer_idx]
+        D = int(query.shape[-1])
+        sm_scale = float(scale) if scale is not None else (1.0 / math.sqrt(float(D)))
+        if (
+            self.quant_dtype == "fp8"
+            and not is_causal
+            and query.device.type == "cuda"
+            and query.dtype in (tp.bfloat16, tp.float16)
+            and int(query.shape[2]) == 1
+            and D == 128
+            and hasattr(tp._C, "_fp8_kv_attention")
+        ):
+            out = tp._C._fp8_kv_attention(
+                query.contiguous(),
+                entry["k"],
+                entry["v"],
+                entry["ks"],
+                entry["vs"],
+                sm_scale,
+            )
+            return out[0] if isinstance(out, (tuple, list)) else out
+        k, v = self.get_dequantized(layer_idx, dtype=query.dtype)
+        enable_gqa = int(query.shape[1]) != int(k.shape[1])
+        return F.scaled_dot_product_attention(
+            query, k, v, is_causal=is_causal, scale=sm_scale, enable_gqa=enable_gqa
+        )
+
+    def memory_bytes(self) -> int:
+        total = 0
+        for entry in self._layers.values():
+            for key in ("k", "v", "ks", "vs"):
+                t = entry[key]
+                total += int(t.numel() * t.element_size())
+        return total
+
+    def dense_equivalent_bytes(self, elem_size: int = 2) -> int:
+        total = 0
+        for entry in self._layers.values():
+            k = entry["k"]
+            B, H, S = int(k.shape[0]), int(k.shape[1]), int(entry["seq_len"])
+            D = int(entry["head_dim"])
+            total += 2 * B * H * S * D * elem_size
+        return total
+
+    def compression_ratio(self, elem_size: int = 2) -> float:
+        used = self.memory_bytes()
+        if used == 0:
+            return 1.0
+        return float(self.dense_equivalent_bytes(elem_size)) / float(used)

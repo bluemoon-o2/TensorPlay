@@ -169,8 +169,8 @@ TEST(BoxedDispatchTest, RejectsInvalidCallsBeforeCasting) {
     auto fn = +[](int n) { return n; };
     BoxedStack stack;
     EXPECT_THROW(d.callBoxedForDispatchKey(h, key, stack), NotImplementedError);
-    EXPECT_THROW(d.setBoxedFallback(DispatchKey::Composite, redispatch_cpu), std::invalid_argument);
-    EXPECT_THROW(d.registerBoxedKernel(name, DispatchKey::Python, redispatch_cpu), std::invalid_argument);
+    EXPECT_THROW(d.setBoxedFallback(DispatchKey::EndOfKeys, redispatch_cpu), std::invalid_argument);
+    EXPECT_THROW(d.registerBoxedKernel(name, DispatchKey::EndOfKeys, redispatch_cpu), std::invalid_argument);
     d.registerKernel(name, key, fn);
     EXPECT_THROW(d.callBoxedForDispatchKey(h, key, stack), std::invalid_argument);
     stack.emplace_back(3.0);
@@ -188,6 +188,61 @@ TEST(BoxedDispatchTest, RejectsInvalidCallsBeforeCasting) {
     using Inplace = DispatchStub<int&, int&>;
     int value = 0;
     EXPECT_THROW(Inplace::call(h, key, value), std::invalid_argument);
+}
+
+TEST(BoxedDispatchTest, FullLayerFunctionalizeFallbackAndRedispatch) {
+    auto& d = Dispatcher::singleton();
+    const std::string name = "test::boxed_functionalize";
+    auto h = d.findHandle(name);
+    d.registerKernel(name, DispatchKey::CPU, +[](int x) { return x * 2; });
+
+    auto intercept = [](const OperatorHandle& op, DispatchKey key, BoxedStack& stack) {
+        EXPECT_EQ(key, DispatchKey::Functionalize);
+        int arg = boxed::read<int>(stack.at(0));
+        stack.at(0) = arg + 1;
+        Dispatcher::singleton().callBoxedForDispatchKey(op, DispatchKey::CPU, stack);
+    };
+    RestoreFallback restore{
+        DispatchKey::Functionalize,
+        d.setBoxedFallback(DispatchKey::Functionalize, intercept)};
+
+    // Without Functionalize included, normal CPU dispatch runs directly.
+    EXPECT_EQ((DispatchStub<int, int>::call(h, DispatchKey::CPU, 5)), 10);
+
+    // With Functionalize included via TLS, the full-layer boxed fallback intercepts.
+    {
+        impl::IncludeDispatchKeyGuard guard(DispatchKey::Functionalize);
+        EXPECT_EQ((DispatchStub<int, int>::call(h, DispatchKey::CPU, 5)), 12);
+        BoxedStack s{5};
+        d.callBoxed(h, DispatchKey::CPU, s);
+        EXPECT_EQ(boxed::read<int>(s.front()), 12);
+    }
+}
+
+TEST(BoxedDispatchTest, WaitFreeMultiThreadedBoxedDispatch) {
+    auto& d = Dispatcher::singleton();
+    const std::string name = "test::boxed_mt_waitfree";
+    auto h = d.findHandle(name);
+    d.registerKernel(name, DispatchKey::CPU, +[](int x) { return x + 7; });
+
+    constexpr int kThreads = 8;
+    constexpr int kIters = 2000;
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            for (int i = 0; i < kIters; ++i) {
+                BoxedStack s{t * 1000 + i};
+                d.callBoxedForDispatchKey(h, DispatchKey::CPU, s);
+                if (boxed::read<int>(s.front()) != t * 1000 + i + 7) {
+                    failed.store(true, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    EXPECT_FALSE(failed.load());
 }
 
 } // namespace

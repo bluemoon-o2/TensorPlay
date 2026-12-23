@@ -595,15 +595,15 @@ void stable_boxed_fallback_trampoline(const OperatorHandle& handle, DispatchKey 
  * ------------------------------------------------------------------------- */
 
 template <typename T>
-const T* try_read(const std::any& slot) noexcept {
-    if (auto* v = std::any_cast<T>(&slot)) return v;
-    if (auto* r = std::any_cast<std::reference_wrapper<const T>>(&slot)) return &r->get();
-    if (auto* r = std::any_cast<std::reference_wrapper<T>>(&slot)) return &r->get();
+const T* try_read(const BoxedValue& slot) noexcept {
+    if (auto* v = slot.get_if<T>()) return v;
+    if (auto* r = slot.get_if<std::reference_wrapper<const T>>()) return &r->get();
+    if (auto* r = slot.get_if<std::reference_wrapper<T>>()) return &r->get();
     return nullptr;
 }
 
 template <typename T>
-const std::optional<T>* try_read_opt(const std::any& slot) noexcept {
+const std::optional<T>* try_read_opt(const BoxedValue& slot) noexcept {
     return try_read<std::optional<T>>(slot);
 }
 
@@ -614,7 +614,7 @@ BoxedStack& require_stack(TP_BoxedStack handle) {
     return *handle->stack;
 }
 
-const std::any& require_slot(TP_BoxedStack handle, size_t index) {
+const BoxedValue& require_slot(TP_BoxedStack handle, size_t index) {
     auto& stack = require_stack(handle);
     if (index >= stack.size()) {
         TP_THROW(IndexError, "boxed stack index ", index, " out of range (size ", stack.size(), ")");
@@ -644,9 +644,9 @@ TP_Status copy_string_out(const std::string& s, char* out_buf, size_t buf_size, 
     return TP_OK;
 }
 
-TP_ValueKind classify_slot(const std::any& slot) noexcept {
+TP_ValueKind classify_slot(const BoxedValue& slot) noexcept {
     if (!slot.has_value()) return TP_VAL_NONE;
-    if (std::any_cast<std::reference_wrapper<Tensor>>(&slot)) return TP_VAL_TENSOR_MUT;
+    if (slot.get_if<std::reference_wrapper<Tensor>>()) return TP_VAL_TENSOR_MUT;
     if (try_read<Tensor>(slot)) return TP_VAL_TENSOR;
     if (auto* opt = try_read_opt<Tensor>(slot)) return opt->has_value() ? TP_VAL_TENSOR : TP_VAL_NONE;
     if (try_read<int64_t>(slot) || try_read<int>(slot)) return TP_VAL_INT64;
@@ -1130,7 +1130,7 @@ TP_Status tp_stable_stack_return_input(TP_BoxedStack stack, size_t input_index) 
         if (input_index >= s.size()) {
             TP_THROW(IndexError, "input_index ", input_index, " out of range (size ", s.size(), ")");
         }
-        std::any kept = std::move(s[input_index]);
+        BoxedValue kept = std::move(s[input_index]);
         s.clear();
         s.push_back(std::move(kept));
         return TP_OK;

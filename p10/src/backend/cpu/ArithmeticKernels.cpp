@@ -1595,8 +1595,16 @@ Tensor binary_op_kernel_impl(const Tensor& self, const Tensor& other, Op op, Mkl
         self.is_contiguous() && other.is_contiguous() && result.is_contiguous() &&
         self.shape() == other.shape()) {
         
+        #if defined(__x86_64__)
+        if (vec_code >= 0 && (cpu_has_avx512() || cpu_has_avx2f())) {
+            binary_f32_contiguous(vec_code, self.data_ptr<float>(),
+                                  other.data_ptr<float>(),
+                                  result.data_ptr<float>(), self.numel(), 1.0f);
+            optimized = true;
+        }
+        #endif
         #ifdef USE_MKL
-        if (use_mkl_op) {
+        if (!optimized && use_mkl_op && self.numel() >= GRAIN_SIZE) {
             int64_t n = self.numel();
             mkl_op((int)n, self.data_ptr<float>(), other.data_ptr<float>(), result.data_ptr<float>());
             optimized = true;
@@ -2301,17 +2309,17 @@ Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
     // normalizes to row-major.
     const bool flat_cl = binary_keep_channels_last(self, other) &&
                          result.is_contiguous(MemoryFormat::ChannelsLast);
-    // A strided pair that is unit-stride along its last dimension is left to
-    // the vector branch of the iterator path: each contiguous run gets the
-    // same wide loop, while normalizing both operands here would pay two extra
-    // full sweeps over the data before the arithmetic pass.  Runs shorter than
-    // one vector are not worth a call each, so those keep the copy.
-    const bool unit_last_dim =
+    // A strided pair that is unit-stride or zero-stride (expanded/broadcast)
+    // along its last dimension is left to the vector branch of the iterator
+    // path: each run gets the wide vector or broadcast-scalar loop without
+    // allocating contiguous copies (e.g. expanded scalar grads from SumBackward).
+    const bool fast_iter_last_dim =
         self.dim() > 0 && other.dim() > 0 &&
         self.size(self.dim() - 1) >= 8 &&
-        self.stride(self.dim() - 1) == 1 && other.stride(other.dim() - 1) == 1;
+        (self.stride(self.dim() - 1) == 1 || self.stride(self.dim() - 1) == 0) &&
+        (other.stride(other.dim() - 1) == 1 || other.stride(other.dim() - 1) == 0);
     const bool defer_strided_pair =
-        unit_last_dim && !flat_cl && !(self.is_contiguous() && other.is_contiguous());
+        fast_iter_last_dim && !flat_cl && !(self.is_contiguous() && other.is_contiguous());
     // Optimization for same-shape tensors already laid out in one physical order
     if (result_dtype == DType::Float32 &&
         self.dtype() == DType::Float32 &&
@@ -2333,7 +2341,8 @@ Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
         const float* o_ptr = other_contig.data_ptr<float>();
 
 #if defined(__x86_64__)
-        // AVX-512 runtime dispatch: full-width add for any alpha.
+        // AVX-512 / AVX2 runtime dispatch: full-width add for any alpha.
+        // Avoids MKL VML's internal OpenMP team spawn overhead on small tensors.
         if (cpu_has_avx512()) {
             if (alpha_val == 1.0f) {
                 parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
@@ -2347,23 +2356,28 @@ Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
                 });
             }
             optimized = true;
+        } else if (cpu_has_avx2f()) {
+            binary_f32_contiguous(BIN_ADD, s_ptr, o_ptr, r_ptr, n, alpha_val);
+            optimized = true;
         }
 #endif
         #ifdef USE_MKL
-        if (std::abs(alpha_val - 1.0f) < 1e-6) {
-            parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
-                if (begin < end) {
-                    vsAdd(end - begin, s_ptr + begin, o_ptr + begin, r_ptr + begin);
-                }
-            });
-            optimized = true;
-        } else if (std::abs(alpha_val + 1.0f) < 1e-6) {
-            parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
-                if (begin < end) {
-                    vsSub(end - begin, s_ptr + begin, o_ptr + begin, r_ptr + begin);
-                }
-            });
-            optimized = true;
+        if (!optimized && n >= GRAIN_SIZE) {
+            if (std::abs(alpha_val - 1.0f) < 1e-6) {
+                parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+                    if (begin < end) {
+                        vsAdd(end - begin, s_ptr + begin, o_ptr + begin, r_ptr + begin);
+                    }
+                });
+                optimized = true;
+            } else if (std::abs(alpha_val + 1.0f) < 1e-6) {
+                parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+                    if (begin < end) {
+                        vsSub(end - begin, s_ptr + begin, o_ptr + begin, r_ptr + begin);
+                    }
+                });
+                optimized = true;
+            }
         }
         #endif
         
@@ -2596,6 +2610,10 @@ Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
                                                reinterpret_cast<const float*>(data[2]),
                                                reinterpret_cast<float*>(data[0]),
                                                n, alpha_val);
+                } else if (strides[0] == 4 && strides[1] == 0 && strides[2] == 0) {
+                    const float val = *reinterpret_cast<const float*>(data[1]) +
+                                      alpha_val * (*reinterpret_cast<const float*>(data[2]));
+                    std::fill_n(reinterpret_cast<float*>(data[0]), n, val);
                 } else {
                     for (int64_t i = 0; i < n; ++i)
                         *reinterpret_cast<float*>(data[0] + i * strides[0]) =
@@ -3956,10 +3974,20 @@ Tensor& div_inplace_kernel(Tensor& self, const Tensor& other) {
     bool optimized = false;
     if (self.dtype() == DType::Float32 && other.dtype() == DType::Float32 &&
         self.is_contiguous() && other.is_contiguous() && self.shape() == other.shape()) {
+        #if defined(__x86_64__)
+        if (cpu_has_avx512() || cpu_has_avx2f()) {
+            binary_f32_contiguous(BIN_DIV, self.data_ptr<float>(),
+                                  other.data_ptr<float>(),
+                                  self.data_ptr<float>(), self.numel(), 1.0f);
+            optimized = true;
+        }
+        #endif
         #ifdef USE_MKL
-        int64_t n = self.numel();
-        vsDiv((int)n, self.data_ptr<float>(), other.data_ptr<float>(), self.data_ptr<float>());
-        optimized = true;
+        if (!optimized && self.numel() >= GRAIN_SIZE) {
+            int64_t n = self.numel();
+            vsDiv((int)n, self.data_ptr<float>(), other.data_ptr<float>(), self.data_ptr<float>());
+            optimized = true;
+        }
         #endif
     }
 

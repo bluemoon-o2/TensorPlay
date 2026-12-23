@@ -95,6 +95,10 @@ std::tuple<Tensor, Tensor> max_pool2d_with_indices_meta(
                  "max_pool2d_with_indices: Calculated output size is too small");
     }
     const std::vector<int64_t> out_shape{N, C, H_out, W_out};
+    if (input.is_contiguous(MemoryFormat::ChannelsLast)) {
+        return {empty_meta_channels_last(out_shape, input.dtype(), input.device()),
+                empty_meta_channels_last(out_shape, DType::Int64, input.device())};
+    }
     return {empty_meta(out_shape, input.dtype(), input.device()),
             empty_meta(out_shape, DType::Int64, input.device())};
 }
@@ -155,7 +159,11 @@ Tensor avg_pool2d_meta(const Tensor& input,
     if (H_out <= 0 || W_out <= 0) {
         TP_THROW(RuntimeError, "avg_pool2d: Calculated output size is too small");
     }
-    return empty_meta({N, C, H_out, W_out}, input.dtype(), input.device());
+    const std::vector<int64_t> out_shape{N, C, H_out, W_out};
+    if (input.is_contiguous(MemoryFormat::ChannelsLast)) {
+        return empty_meta_channels_last(out_shape, input.dtype(), input.device());
+    }
+    return empty_meta(out_shape, input.dtype(), input.device());
 }
 
 // ---------------------------------------------------------------------------
@@ -646,7 +654,50 @@ Tensor max_pool3d_with_indices_backward_meta(
         TP_THROW(RuntimeError,
                  "max_pool3d_with_indices_backward: Expected 5D input and grad_output");
     }
-    return empty_meta(shape_of(input), input.dtype(), input.device());
+    return empty_meta_like_layout(input, input.dtype());
+}
+
+Tensor adaptive_avg_pool2d_backward_meta(const Tensor& grad_output,
+                                         const Tensor& input) {
+    check_all_meta(grad_output, input);
+    return empty_meta_like_layout(input, grad_output.dtype());
+}
+
+Tensor avg_pool2d_backward_meta(
+    const Tensor& grad_output, const Tensor& input,
+    const std::vector<int64_t>& /*kernel_size*/,
+    const std::vector<int64_t>& /*stride*/,
+    const std::vector<int64_t>& /*padding*/, bool /*ceil_mode*/,
+    bool /*count_include_pad*/, std::optional<int64_t> /*divisor_override*/) {
+    check_all_meta(grad_output, input);
+    return empty_meta_like_layout(input, grad_output.dtype());
+}
+
+Tensor max_pool2d_backward_meta(
+    const Tensor& grad_output, const Tensor& input,
+    const std::vector<int64_t>& /*kernel_size*/,
+    const std::vector<int64_t>& /*stride*/,
+    const std::vector<int64_t>& /*padding*/,
+    const std::vector<int64_t>& /*dilation*/, bool /*ceil_mode*/) {
+    check_all_meta(grad_output, input);
+    return empty_meta_like_layout(input, grad_output.dtype());
+}
+
+Tensor max_pool3d_backward_meta(
+    const Tensor& grad_output, const Tensor& input,
+    const std::vector<int64_t>& /*kernel_size*/,
+    const std::vector<int64_t>& /*stride*/,
+    const std::vector<int64_t>& /*padding*/,
+    const std::vector<int64_t>& /*dilation*/, bool /*ceil_mode*/) {
+    check_all_meta(grad_output, input);
+    return empty_meta_like_layout(input, grad_output.dtype());
+}
+
+Tensor adaptive_max_pool2d_with_indices_backward_meta(
+    const Tensor& grad_output, const Tensor& input,
+    const std::vector<int64_t>& /*output_size*/, const Tensor& /*indices*/) {
+    check_all_meta(grad_output, input);
+    return empty_meta_like_layout(input, grad_output.dtype());
 }
 
 } // anonymous namespace
@@ -656,6 +707,7 @@ TENSORPLAY_LIBRARY_IMPL(Meta, MetaPooling) {
     m.impl("max_pool2d", max_pool2d_meta);
     m.impl("avg_pool2d", avg_pool2d_meta);
     m.impl("adaptive_avg_pool2d", adaptive_avg_pool2d_meta);
+    m.impl("_adaptive_avg_pool2d", adaptive_avg_pool2d_meta);
     m.impl("adaptive_max_pool2d_with_indices",
            adaptive_max_pool2d_with_indices_meta);
     m.impl("adaptive_max_pool2d", adaptive_max_pool2d_meta);
@@ -669,10 +721,18 @@ TENSORPLAY_LIBRARY_IMPL(Meta, MetaPooling) {
     m.impl("avg_pool3d", avg_pool3d_meta);
     m.impl("adaptive_avg_pool3d", adaptive_avg_pool3d_meta);
     m.impl("adaptive_max_pool3d", adaptive_max_pool3d_meta);
+    m.impl("avg_pool2d_backward", avg_pool2d_backward_meta);
     m.impl("avg_pool3d_backward", avg_pool3d_backward_meta);
+    m.impl("adaptive_avg_pool2d_backward", adaptive_avg_pool2d_backward_meta);
+    m.impl("_adaptive_avg_pool2d_backward", adaptive_avg_pool2d_backward_meta);
+    m.impl("adaptive_avg_pool3d_backward", adaptive_avg_pool3d_backward_meta);
     m.impl("_adaptive_avg_pool3d_backward", adaptive_avg_pool3d_backward_meta);
     m.impl("adaptive_max_pool2d_backward", adaptive_max_pool2d_backward_meta);
+    m.impl("adaptive_max_pool2d_with_indices_backward",
+           adaptive_max_pool2d_with_indices_backward_meta);
     m.impl("adaptive_max_pool3d_backward", adaptive_max_pool3d_backward_meta);
+    m.impl("max_pool2d_backward", max_pool2d_backward_meta);
+    m.impl("max_pool3d_backward", max_pool3d_backward_meta);
     m.impl("max_pool2d_with_indices_backward",
            max_pool2d_with_indices_backward_meta);
     m.impl("max_pool3d_with_indices_backward",

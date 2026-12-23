@@ -16,7 +16,7 @@ from tensorplay.ao.nn.quantized import (  # noqa: F401
     Dropout,
     ELU,
     FloatFunctional,
-    FXFloatFunctional,
+    GraphFloatFunctional,
     GroupNorm,
     Hardswish,
     Hardsigmoid,

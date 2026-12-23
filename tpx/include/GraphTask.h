@@ -54,10 +54,16 @@ struct GraphTask {
     uint64_t trace_id_ = 0;
 
     // Per-node execution state.  Dependencies and the partial input buffer
-    // live in one entry so a single hash lookup covers both.  `buffer` is
-    // only populated once the node receives its first gradient.
+    // live in one entry so a single hash lookup covers both.  The map itself
+    // is frozen after compute_dependencies() before any worker starts, so
+    // lookups require no global lock; multi-producer nodes synchronize via
+    // their own per-node mutex and atomic remaining_deps counter, while
+    // single-producer nodes (total_deps == 1) need no lock at all.
     struct NodeState {
-        int remaining_deps = 0;
+        std::atomic<int> remaining_deps{0};
+        int total_deps = 0;
+        bool skip = false;
+        std::mutex node_mutex;
         InputBuffer buffer;
     };
 
@@ -96,6 +102,7 @@ struct GraphTask {
     // this twice per node.
     std::atomic<uint64_t> outstanding_tasks_{0};
     std::atomic<bool> completed_{false};
+    std::atomic<bool> has_cuda_work_{false};
     // First error raised by any node; rethrown by the initiating thread.
     // Guarded by mutex_ (only written/read on error paths).
     std::exception_ptr exception_;
@@ -108,6 +115,10 @@ struct GraphTask {
     std::vector<std::shared_ptr<Node>> deferred_releases_;
 
 #ifdef USE_CUDA
+    // Primary ambient stream captured on the caller's thread before any worker
+    // starts; checked lock-free on the hot path of note_cuda_stream().
+    std::optional<cuda::CUDAStream> caller_stream_0_;
+
     // Ambient stream per device, captured on the caller's thread before the
     // graph runs. Worker threads evaluate nodes on that same stream in the
     // common case, so their work is already ordered with whatever the caller
@@ -203,12 +214,20 @@ struct GraphTask {
     // initiating thread before any node runs.
     void set_caller_stream(const cuda::CUDAStream& stream) {
         if (stream.device_index() < 0) return;
+        has_cuda_work_.store(true, std::memory_order_relaxed);
+        if (!caller_stream_0_.has_value()) {
+            caller_stream_0_ = stream;
+        }
         std::lock_guard<std::mutex> lock(mutex_);
         caller_streams_.insert_or_assign(stream.device_index(), stream);
     }
 
     void note_cuda_stream(const cuda::CUDAStream& stream) {
         if (stream.device_index() < 0) return;
+        if (caller_stream_0_.has_value() && *caller_stream_0_ == stream) {
+            return;
+        }
+        has_cuda_work_.store(true, std::memory_order_release);
         std::lock_guard<std::mutex> lock(mutex_);
         // Work on the caller's own ambient stream is already ordered with
         // everything the caller enqueues afterwards; only genuinely foreign

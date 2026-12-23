@@ -28,12 +28,12 @@ __all__ = [
 
 
 frontend: str = "auto"
-"""Capture frontend choice: ``"auto"``, ``"fx"`` or ``"frame"``.
+"""Capture frontend choice: ``"auto"``, ``"graph"`` or ``"frame"``.
 
 ``"auto"`` uses the frame frontend for programs whose Python source is
 available, keeping Python side effects and opaque calls as part of the
 capture, and falls back to the proxy tracer when the frame frontend cannot
-describe the program.  ``"fx"`` selects only the proxy tracer and
+describe the program.  ``"graph"`` selects only the proxy tracer and
 ``"frame"`` forces the frame frontend whenever the callable's source is
 available.
 """

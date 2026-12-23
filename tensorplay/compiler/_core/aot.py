@@ -890,6 +890,71 @@ def _choose_saved_values(
                     pending.append(user)
         return False
 
+    def _ancestors_already_saved_for_backward(node: Node) -> bool:
+        """True when ``node`` is a large cheap pointwise value whose non-recomputable
+        forward ancestors are already directly consumed by backward ops (e.g.
+        SwiGLU ``silu(gate) * up`` or GELU ``gelu(fc1)``).
+
+        In that case, saving ``node`` duplicates memory that can be recomputed
+        inside the backward kernel that already reads those ancestors (zero
+        extra HBM reads for the ancestors, and massive VRAM savings across
+        stacked Transformer layers).
+        """
+        if _nbytes(node.meta.get("val")) < (1 << 20):
+            return False
+        # Walk backwards through a short chain of recomputable/view ops to find
+        # the non-recomputable boundary tensors.
+        boundary: set[Node] = set()
+        chain_ops = 0
+        stack_up = [a for a in node.all_input_nodes if not is_bw(a) and not is_leaf(a)]
+        visited_up: set[Node] = {node}
+        while stack_up:
+            cur = stack_up.pop()
+            if cur in visited_up:
+                continue
+            visited_up.add(cur)
+            if cur.op == "placeholder" or (
+                not _is_recomputable(cur) and not _is_view(cur)
+            ):
+                boundary.add(cur)
+                continue
+            if _is_recomputable(cur) and not _is_view(cur):
+                chain_ops += 1
+                if chain_ops > 4:
+                    return False
+                in_bytes = sum(
+                    _nbytes(a.meta.get("val"))
+                    for a in cur.args
+                    if isinstance(a, Node)
+                )
+                if _nbytes(cur.meta.get("val")) * 4 < in_bytes:
+                    return False
+            for inp in cur.all_input_nodes:
+                if not is_bw(inp) and not is_leaf(inp):
+                    stack_up.append(inp)
+        if not boundary:
+            return False
+        # Every boundary tensor must already have a backward fusible reader
+        # outside `visited_up` (so the backward pass already saves and loads it).
+        for b in boundary:
+            seen_b = {b}
+            q_b = [b]
+            has_bw_fusible = False
+            while q_b and not has_bw_fusible:
+                c = q_b.pop()
+                for u in c.users:
+                    if u in visited_up or u.op == "output":
+                        continue
+                    if is_bw(u) and _is_fusible_op(u):
+                        has_bw_fusible = True
+                        break
+                    if _is_view(u) and u not in seen_b:
+                        seen_b.add(u)
+                        q_b.append(u)
+            if not has_bw_fusible:
+                return False
+        return True
+
     def ban_reason(node: Node) -> Optional[str]:
         if node.op not in ("call_function", "call_method"):
             return None
@@ -897,7 +962,7 @@ def _choose_saved_values(
             return None
         if not _is_recomputable(node):
             return "not a cheap operation"
-        if materialized_in_backward(node):
+        if materialized_in_backward(node) and not _ancestors_already_saved_for_backward(node):
             return "in memory in the backward anyway"
         inputs = sum(_nbytes(a.meta.get("val")) for a in node.args if isinstance(a, Node))
         if _nbytes(node.meta.get("val")) * 4 < inputs:

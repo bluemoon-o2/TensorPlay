@@ -1118,8 +1118,10 @@ def _get_sfdp_patterns(input_device: tp.device | None = None):
     sd = {"inv_scale": 0.66666, "dropout_p": 0.113377}
 
     # we could also generate all these patterns in 3d.. TODO
+    # Keep tiny sample dimensions matching the 4D patterns above; oversized
+    # shapes here permanently pin hundreds of MiB of GPU VRAM in pattern caches.
     g_3d_inp = functools.partial(
-        tp.empty, (1024, 128, 128), device=device, requires_grad=True
+        tp.empty, (2, 8, 16), device=device, requires_grad=True
     )
 
     # reshape in matmul decomposition generates a clone when batch_size>1 due to the memory layout change.

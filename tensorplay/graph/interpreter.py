@@ -17,9 +17,27 @@ from .node import Node, map_aggregate
 from .proxy import Proxy
 from .tracer import Tracer
 
+try:
+    from tensorplay._C import _graph as _cgraph
+except Exception:
+    _cgraph = None
+
 log = logging.getLogger(__name__)
 
 __all__ = ["Interpreter", "Transformer"]
+
+_INTERPRETER_HOOK_NAMES = (
+    "run_node",
+    "placeholder",
+    "get_attr",
+    "call_function",
+    "call_method",
+    "call_module",
+    "output",
+    "fetch_attr",
+    "fetch_args_kwargs_from_env",
+    "map_nodes_to_values",
+)
 
 
 def _format_node(node: Node) -> str:
@@ -68,14 +86,30 @@ class Interpreter:
         self._keyword_args: dict[str, Any] = {}
         self._placeholder_defaults: dict[str, Any] = {}
         self.last_node: Node | None = None
+        cls = type(self)
+        self._fast_run_eligible = (
+            _cgraph is not None
+            and handler is None
+            and garbage_collect_values
+            and (
+                cls is Interpreter
+                or all(
+                    getattr(cls, name, None) is getattr(Interpreter, name)
+                    for name in _INTERPRETER_HOOK_NAMES
+                )
+            )
+        )
         self.user_to_last_uses: dict[Node, list[Node]] = {}
-        if garbage_collect_values:
-            last_use: dict[Node, Node] = {}
-            for current in reversed(self.graph.nodes):
-                for value in (*_iter_nodes(current.args), *_iter_nodes(current.kwargs)):
-                    if value not in last_use:
-                        last_use[value] = current
-                        self.user_to_last_uses.setdefault(current, []).append(value)
+        if garbage_collect_values and not self._fast_run_eligible:
+            if _cgraph is not None and isinstance(self.graph._nodes, _cgraph._CNodeList):
+                self.user_to_last_uses = _cgraph.compute_last_uses(self.graph._nodes)
+            else:
+                last_use: dict[Node, Node] = {}
+                for current in reversed(self.graph.nodes):
+                    for value in (*_iter_nodes(current.args), *_iter_nodes(current.kwargs)):
+                        if value not in last_use:
+                            last_use[value] = current
+                            self.user_to_last_uses.setdefault(current, []).append(value)
 
     @compatibility(is_backward_compatible=True)
     def run(
@@ -86,6 +120,38 @@ class Interpreter:
         **kwargs: Any,
     ) -> Any:
         """Execute the graph and return the value of its output node."""
+
+        if (
+            self._fast_run_eligible
+            and initial_env is None
+            and _cgraph is not None
+            and isinstance(self.graph._nodes, _cgraph._CNodeList)
+            and not graph_traceback.should_preserve_node_meta
+            and not graph_traceback._should_preserve_node_meta
+        ):
+            processed = self.graph.process_inputs(*args) if enable_io_processing else args
+            result = _cgraph.run_graph(
+                self.graph._nodes,
+                self.module,
+                self.submodules,
+                processed,
+                kwargs,
+                self.garbage_collect_values,
+                self.extra_traceback,
+            )
+            self.env = {self.graph.output_node: result}
+            return self.graph.process_outputs(result) if enable_io_processing else result
+
+        if self.garbage_collect_values and not self.user_to_last_uses:
+            if _cgraph is not None and isinstance(self.graph._nodes, _cgraph._CNodeList):
+                self.user_to_last_uses = _cgraph.compute_last_uses(self.graph._nodes)
+            else:
+                last_use: dict[Node, Node] = {}
+                for current in reversed(self.graph.nodes):
+                    for value in (*_iter_nodes(current.args), *_iter_nodes(current.kwargs)):
+                        if value not in last_use:
+                            last_use[value] = current
+                            self.user_to_last_uses.setdefault(current, []).append(value)
 
         self.env = initial_env if initial_env is not None else {}
         if enable_io_processing:
@@ -154,31 +220,24 @@ class Interpreter:
     def run_node(self, node: Node) -> Any:
         """Dispatch one node to its operation-specific hook."""
 
-        log.debug("run_node %s", _format_node(node))
-        with self._set_current_node(node):
-            args, kwargs = self.fetch_args_kwargs_from_env(node)
-            if not isinstance(args, tuple):
-                raise AssertionError(f"Expected args to be tuple, got {type(args)}")
-            if not isinstance(kwargs, dict):
-                raise AssertionError(f"Expected kwargs to be dict, got {type(kwargs)}")
-            # A handler that answers for this kind of node answers it; one that
-            # has nothing to say about it leaves the question to the graph.  The
-            # question is asked of the handler first because a handler exists to
-            # take over the calls it was given, and a call it declines is one
-            # this graph is expected to be able to run itself.
-            #
-            # The handler is asked only about the kind it was given the chance
-            # to say something about.  A driver that lowers also has the other
-            # kinds -- a graph that supplies its own inputs is such a driver --
-            # and asking it about those would take away the work it delegates
-            # upwards: a driver that is asked for an input it was given would
-            # answer from its own inputs and the values the graph was given
-            # would never be reached.
-            if self._handler is not None and node.op in self._handler_ops:
-                answer = getattr(self._handler, node.op, None)
-                if answer is not None:
-                    return answer(node.target, args, kwargs)
-            return getattr(self, node.op)(node.target, args, kwargs)
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug("run_node %s", _format_node(node))
+        if graph_traceback.should_preserve_node_meta or graph_traceback._should_preserve_node_meta:
+            with self._set_current_node(node):
+                return self._dispatch_node(node)
+        return self._dispatch_node(node)
+
+    def _dispatch_node(self, node: Node) -> Any:
+        args, kwargs = self.fetch_args_kwargs_from_env(node)
+        if not isinstance(args, tuple):
+            raise AssertionError(f"Expected args to be tuple, got {type(args)}")
+        if not isinstance(kwargs, dict):
+            raise AssertionError(f"Expected kwargs to be dict, got {type(kwargs)}")
+        if self._handler is not None and node.op in self._handler_ops:
+            answer = getattr(self._handler, node.op, None)
+            if answer is not None:
+                return answer(node.target, args, kwargs)
+        return getattr(self, node.op)(node.target, args, kwargs)
 
     @compatibility(is_backward_compatible=True)
     def placeholder(self, target: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
@@ -267,6 +326,9 @@ class Interpreter:
     @compatibility(is_backward_compatible=True)
     def map_nodes_to_values(self, values: Any, node: Node) -> Any:
         """Recursively replace node references with values from ``env``."""
+
+        if _cgraph is not None:
+            return _cgraph.map_nodes_from_env(values, self.env, node)
 
         def load(value: Any) -> Any:
             if value not in self.env:

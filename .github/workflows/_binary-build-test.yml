@@ -529,7 +529,7 @@ jobs:
           TP_ROCM_ARCH: ${{ inputs.rocm_arch }}
           MAX_JOBS: ${{ inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && '3' || ((inputs.cuda != 'cpu' || inputs.rocm != '') && (contains(runner.name, 'tensorplay-runner') && '4' || '2') || '')) }}
           CCACHE_MAXSIZE: 2G
-          SCCACHE_CACHE_SIZE: 5G
+          SCCACHE_CACHE_SIZE: 20G
         run: |
           # Leave the driving shell and I/O a core of headroom; fat device
           # compiles push memory hard at full parallelism. macOS has no

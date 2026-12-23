@@ -106,14 +106,14 @@ def make_eager_backend_with_function_modes(modes: Any) -> Callable[..., Any]:
 # --------------------------------------------------------------------------
 
 
-def boxed_nop(fx_g: GraphModule, example_inputs: list[Any]) -> Callable[..., Any]:
+def boxed_nop(graph_g: GraphModule, example_inputs: list[Any]) -> Callable[..., Any]:
     """Run a traced graph as is, taking its inputs as one list it may clear."""
 
     from ...graph.graph import _BoxedCodeGen
 
-    fx_g.graph.set_codegen(_BoxedCodeGen())
-    fx_g.recompile()
-    forward_fn = fx_g.forward
+    graph_g.graph.set_codegen(_BoxedCodeGen())
+    graph_g.recompile()
+    forward_fn = graph_g.forward
 
     def run(args: Any) -> Any:
         return forward_fn(args)
@@ -122,8 +122,8 @@ def boxed_nop(fx_g: GraphModule, example_inputs: list[Any]) -> Callable[..., Any
     return run
 
 
-def boxed_nop_with_mode(fx_g: GraphModule, example_inputs: list[Any], *, mode: Any) -> Callable[..., Any]:
-    run_graph = boxed_nop(fx_g, example_inputs)
+def boxed_nop_with_mode(graph_g: GraphModule, example_inputs: list[Any], *, mode: Any) -> Callable[..., Any]:
+    run_graph = boxed_nop(graph_g, example_inputs)
 
     def run(args: Any) -> Any:
         with mode:

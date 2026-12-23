@@ -194,6 +194,8 @@ from tensorplay.metrics.audio import (
     SourceAggregatedSignalDistortionRatio,
 )
 from tensorplay.metrics.image import (
+    AUPRO,
+    AreaUnderPerRegionOverlap,
     ErrorRelativeGlobalDimensionlessSynthesis,
     FrechetInceptionDistance,
     InceptionScore,
@@ -567,6 +569,8 @@ __all__ = [
     "WordErrorRate",
     "WordInfoLost",
     "WordInfoPreserved",
+    "AUPRO",
+    "AreaUnderPerRegionOverlap",
     "ErrorRelativeGlobalDimensionlessSynthesis",
     "RelativeAverageSpectralError",
     "RootMeanSquaredErrorUsingSlidingWindow",

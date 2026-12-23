@@ -1,0 +1,107 @@
+{
+  "env": {
+    "python": "3.13.13",
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+    "pytorch": "2.13.0+cu130",
+    "tensorplay": "1.4.0a0+git1e34ffd",
+    "gpu": "NVIDIA GeForce RTX 3090",
+    "frame_eval_supported": true
+  },
+  "summary": {
+    "total": 11,
+    "faster": 11,
+    "tied": 0,
+    "slower": 0,
+    "all_verified": true
+  },
+  "cases": [
+    {
+      "name": "guard_check (tensor + global dict version)",
+      "unit": "us",
+      "tensorplay": 0.0341,
+      "pytorch": 0.1852,
+      "speedup": 5.43,
+      "verified": true
+    },
+    {
+      "name": "steady_dispatch PEP523 eval_frame vs Dynamo",
+      "unit": "us",
+      "tensorplay": 0.7148,
+      "pytorch": 7.7097,
+      "speedup": 10.79,
+      "verified": true
+    },
+    {
+      "name": "steady_dispatch CompiledFrameDispatcher vs Dynamo",
+      "unit": "us",
+      "tensorplay": 1.2551,
+      "pytorch": 9.0905,
+      "speedup": 7.24,
+      "verified": true
+    },
+    {
+      "name": "steady_dispatch (tensor + scalar + global guard)",
+      "unit": "us",
+      "tensorplay": 1.2803,
+      "pytorch": 9.0687,
+      "speedup": 7.08,
+      "verified": true
+    },
+    {
+      "name": "dynamic_shapes dispatch (4 batch sizes, eager)",
+      "unit": "us",
+      "tensorplay": 6.5358,
+      "pytorch": 49.0762,
+      "speedup": 7.51,
+      "verified": true
+    },
+    {
+      "name": "sourceless exec() PEP523 dispatch vs Dynamo",
+      "unit": "us",
+      "tensorplay": 1.2974,
+      "pytorch": 10.707,
+      "speedup": 8.25,
+      "verified": true
+    },
+    {
+      "name": "graph_break 2-subgraph dispatch (CPU, eager)",
+      "unit": "us",
+      "tensorplay": 4.6933,
+      "pytorch": 18.8492,
+      "speedup": 4.02,
+      "verified": true
+    },
+    {
+      "name": "cold_compile_latency (single graph, eager)",
+      "unit": "ms",
+      "tensorplay": 0.9558,
+      "pytorch": 19.6983,
+      "speedup": 20.61,
+      "verified": true
+    },
+    {
+      "name": "cold_compile_latency (2-subgraph break, eager)",
+      "unit": "ms",
+      "tensorplay": 1.3776,
+      "pytorch": 43.3111,
+      "speedup": 31.44,
+      "verified": true
+    },
+    {
+      "name": "graph_break 2-subgraph CUDA inference (Stax vs Ind)",
+      "unit": "ms",
+      "tensorplay": 0.0319,
+      "pytorch": 0.0401,
+      "speedup": 1.25,
+      "verified": true
+    },
+    {
+      "name": "graph_break 2-subgraph CUDA train fwd+bwd (Stax/Ind)",
+      "unit": "ms",
+      "tensorplay": 0.2234,
+      "pytorch": 0.5165,
+      "speedup": 2.31,
+      "verified": true
+    }
+  ]
+}

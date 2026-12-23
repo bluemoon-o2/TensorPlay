@@ -239,6 +239,6 @@ def test_mask_partial_text_formats():
         "_MaskPartial(reduce_op='sum', offset_shape=(10, 4), offset_dim=0)"
     )
     assert str(placement) == "MaskP(sum, (10, 4), 0)"
-    text, options = placement.__fx_repr__()
+    text, options = placement.__graph_repr__()
     assert text.endswith("_MaskPartial(reduce_op='sum', offset_shape=(10, 4), offset_dim=0)")
     assert options == {}

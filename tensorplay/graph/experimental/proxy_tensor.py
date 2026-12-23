@@ -635,10 +635,10 @@ def make_graph(
 
 
 class MakeGraphTracer:
-    """Session object behind a ``make_fx`` capture.
+    """Session object behind a ``make_graph`` capture.
 
     Nested captures re-enter the active session through
-    :func:`reenter_make_fx`, which routes here to materialize a callable into
+    :func:`reenter_make_graph`, which routes here to materialize a callable into
     its own standalone subgraph while the outer capture is running.
     """
 

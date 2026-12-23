@@ -14,7 +14,7 @@ from tensorplay.primitives.common import (
 )
 
 from .. import config
-from ..fx_utils import get_fake_args_kwargs, get_node_storage
+from ..graph_utils import get_fake_args_kwargs, get_node_storage
 from ..utils import is_gpu, is_view
 from ..pattern_matcher import (
     Arg,
@@ -115,7 +115,7 @@ def _needs_spmd_graph_preservation() -> bool:
 @register_noop_decomp(tp_ops.slice)
 def slice_noop(self, dim=0, start=None, end=None, step=1):
     if _needs_spmd_graph_preservation():
-        # Keep no-op slices so all ranks produce identical FX graphs (SPMD)
+        # Keep no-op slices so all ranks produce identical Graph IRs (SPMD)
         # with matching op counts and runtime estimations.
         return False
     if start is None or end is None:
@@ -162,7 +162,7 @@ def repeat_noop(self, repeats):
 @register_noop_decomp(tp_ops.constant_pad_nd)
 def constant_pad_nd(x, padding, fill_value=0):
     if _needs_spmd_graph_preservation():
-        # Keep no-op pads so all ranks produce identical FX graphs (SPMD)
+        # Keep no-op pads so all ranks produce identical Graph IRs (SPMD)
         # with matching op counts and runtime estimations.
         return False
     return all(p == 0 for p in padding)
@@ -251,7 +251,7 @@ def remove_noop_ops(graph: Graph):
                     continue
 
             # Don't introduce new aliasing between inputs and outputs.
-            # See fx_passes/README.md for a discussion of why this is
+            # See graph_passes/README.md for a discussion of why this is
             # necessary.
             node_storage = get_node_storage(node)
             src_storage = get_node_storage(src)
@@ -1095,6 +1095,672 @@ def decompose_auto_functionalized(graph: Graph) -> bool:
     return changed
 
 
+def _contiguous_strides_tuple(shape: tuple[int, ...]) -> tuple[int, ...]:
+    strides = [1] * len(shape)
+    acc = 1
+    for i in range(len(shape) - 1, -1, -1):
+        strides[i] = acc
+        acc *= shape[i]
+    return tuple(strides)
+
+
+def _meta_with_shape(val: Any, shape: tuple[int, ...], stride: tuple[int, ...] | None = None) -> Any:
+    """Create tensor metadata like ``val`` with updated static ``shape``/``stride``."""
+
+    if stride is None:
+        stride = _contiguous_strides_tuple(shape)
+    if type(val).__name__ == "_RecordedTensorMetadata":
+        out = type(val).__new__(type(val))
+        out.shape = tuple(shape)
+        out.dtype = val.dtype
+        out.device = val.device
+        out.requires_grad = val.requires_grad
+        out._stride = tuple(stride)
+        out._defined = True
+        out._storage_id = None
+        out._storage_offset = 0
+        return out
+    return val.new_empty_strided(shape, stride)
+
+
+def _static_positive_shape(val: Any) -> tuple[int, ...] | None:
+    if val is None or not hasattr(val, "shape"):
+        return None
+    try:
+        shape = tuple(int(s) for s in val.shape)
+    except Exception:
+        return None
+    if not shape or any(s <= 0 for s in shape):
+        return None
+    return shape
+
+
+def _is_contiguous_val(val: Any, shape: tuple[int, ...]) -> bool:
+    try:
+        stride = tuple(int(s) for s in val.stride())
+    except Exception:
+        return False
+    expected = _contiguous_strides_tuple(shape)
+    return all(s == e or dim == 1 for s, e, dim in zip(stride, expected, shape))
+
+
+def canonicalize_matmul_to_mm(graph: Graph) -> bool:
+    """Lower static 2D×2D and contiguous N-D×2D ``matmul`` into ``mm``.
+
+    Exposes ``extern_kernels.mm`` (avoiding Python fallback dispatch) and
+    unlocks ``addmm`` epilogue fusion for residual projections and backward
+    gradient accumulations.
+    """
+
+    supported_dtypes = {tp.float16, tp.bfloat16, tp.float32, tp.float64}
+    changed = False
+    for node in list(graph.nodes):
+        if (
+            node.op != "call_function"
+            or node.target is not tp_ops.matmul.default
+            or len(node.args) != 2
+            or node.kwargs
+        ):
+            continue
+        lhs, rhs = node.args
+        if not isinstance(lhs, Node) or not isinstance(rhs, Node):
+            continue
+        lhs_val = lhs.meta.get("val")
+        rhs_val = rhs.meta.get("val")
+        out_val = node.meta.get("val")
+        lhs_shape = _static_positive_shape(lhs_val)
+        rhs_shape = _static_positive_shape(rhs_val)
+        out_shape = _static_positive_shape(out_val)
+        if lhs_shape is None or rhs_shape is None or out_shape is None:
+            continue
+        if (
+            lhs_val.dtype not in supported_dtypes
+            or rhs_val.dtype != lhs_val.dtype
+            or out_val.dtype != lhs_val.dtype
+        ):
+            continue
+        if len(rhs_shape) != 2:
+            continue
+        if len(lhs_shape) == 2:
+            with graph.inserting_before(node):
+                mm_node = graph.call_function(tp_ops.mm.default, (lhs, rhs))
+                mm_node.meta.update(node.meta)
+            node.replace_all_uses_with(mm_node)
+            graph.erase_node(node)
+            changed = True
+            continue
+        if len(lhs_shape) >= 3 and _is_contiguous_val(lhs_val, lhs_shape):
+            rows = 1
+            for d in lhs_shape[:-1]:
+                rows *= d
+            k = lhs_shape[-1]
+            n = rhs_shape[1]
+            with graph.inserting_before(node):
+                lhs_2d = graph.call_function(
+                    tp_ops.reshape.default, (lhs, [rows, k])
+                )
+                lhs_2d.meta["val"] = _meta_with_shape(lhs_val, (rows, k))
+                mm_node = graph.call_function(tp_ops.mm.default, (lhs_2d, rhs))
+                mm_node.meta["val"] = _meta_with_shape(out_val, (rows, n))
+                out_nd = graph.call_function(
+                    tp_ops.reshape.default, (mm_node, list(out_shape))
+                )
+                out_nd.meta.update(node.meta)
+            node.replace_all_uses_with(out_nd)
+            graph.erase_node(node)
+            changed = True
+    return changed
+
+
+def fuse_nd_addmm(graph: Graph) -> bool:
+    """Fuse ``add(inp, reshape(mm(a, b), shape))`` into ``reshape(addmm(inp_2d, a, b), shape)``.
+
+    Runs after ``fuse_residual_rms_norm`` so residual+RMSNorm still claims its
+    single-pass kernel, while remaining residual projections (e.g. FFN down
+    projection ``x + ff @ w_d``) and SwiGLU backward accumulations
+    (``d_up @ w_u.T + d_gate @ w_g.T``) fold the addition into cuBLAS's GEMM
+    epilogue with zero extra HBM pass.
+    """
+
+    if _region_input_device != "cuda":
+        return False
+    supported_dtypes = {tp.float16, tp.bfloat16, tp.float32, tp.float64}
+    changed = False
+
+    def _unwrap_single_mm_reshape(cand: Node) -> tuple[Node, Node] | None:
+        if (
+            cand.op == "call_function"
+            and cand.target in (tp_ops.reshape.default, tp_ops.view.default)
+            and len(cand.args) >= 2
+            and len(cand.users) == 1
+            and isinstance(cand.args[0], Node)
+        ):
+            inner = cand.args[0]
+            if (
+                inner.op == "call_function"
+                and inner.target is tp_ops.mm.default
+                and len(inner.args) == 2
+                and len(inner.users) == 1
+            ):
+                return cand, inner
+        return None
+
+    for add_node in list(graph.nodes):
+        if (
+            add_node.op != "call_function"
+            or add_node.target is not tp_ops.add.Tensor
+            or len(add_node.args) < 2
+        ):
+            continue
+        if add_node.kwargs.get("alpha", 1) != 1:
+            continue
+        lhs, rhs = add_node.args[0], add_node.args[1]
+        if not isinstance(lhs, Node) or not isinstance(rhs, Node):
+            continue
+        out_val = add_node.meta.get("val")
+        out_shape = _static_positive_shape(out_val)
+        if out_shape is None or len(out_shape) < 3:
+            continue
+        if out_val.dtype not in supported_dtypes:
+            continue
+
+        # Prefer fusing the later-produced mm into addmm so both operands
+        # already dominate add_node without any reordering.
+        pair = _unwrap_single_mm_reshape(rhs)
+        other = lhs
+        if pair is None:
+            pair = _unwrap_single_mm_reshape(lhs)
+            other = rhs
+        if pair is None:
+            continue
+        reshape_node, mm_node = pair
+        if get_mutation_region_id(graph, mm_node) != get_mutation_region_id(
+            graph, add_node
+        ):
+            continue
+        other_val = other.meta.get("val")
+        other_shape = _static_positive_shape(other_val)
+        if (
+            other_shape != out_shape
+            or other_val.dtype != out_val.dtype
+            or not _is_contiguous_val(other_val, other_shape)
+        ):
+            continue
+        mat1, mat2 = mm_node.args
+        mm_val = mm_node.meta.get("val")
+        mm_shape = _static_positive_shape(mm_val)
+        if mm_shape is None or len(mm_shape) != 2 or mm_val.dtype != out_val.dtype:
+            continue
+        rows, cols = mm_shape
+        prod_other = 1
+        for d in out_shape[:-1]:
+            prod_other *= d
+        if prod_other != rows or out_shape[-1] != cols:
+            continue
+
+        # Reuse an existing 2D source if ``other`` is itself a reshape from [rows, cols].
+        reuse_2d = None
+        if (
+            other.op == "call_function"
+            and other.target in (tp_ops.reshape.default, tp_ops.view.default)
+            and len(other.args) >= 2
+            and isinstance(other.args[0], Node)
+        ):
+            src_val = other.args[0].meta.get("val")
+            if (
+                _static_positive_shape(src_val) == (rows, cols)
+                and src_val.dtype == out_val.dtype
+                and _is_contiguous_val(src_val, (rows, cols))
+            ):
+                reuse_2d = other.args[0]
+
+        with graph.inserting_before(add_node):
+            if reuse_2d is not None:
+                inp_2d = reuse_2d
+            else:
+                inp_2d = graph.call_function(
+                    tp_ops.reshape.default, (other, [rows, cols])
+                )
+                inp_2d.meta["val"] = _meta_with_shape(other_val, (rows, cols))
+            addmm_node = graph.call_function(
+                tp_ops.addmm.default, (inp_2d, mat1, mat2)
+            )
+            addmm_node.meta["val"] = _meta_with_shape(out_val, (rows, cols))
+            out_nd = graph.call_function(
+                tp_ops.reshape.default, (addmm_node, list(out_shape))
+            )
+            out_nd.meta.update(add_node.meta)
+
+        add_node.replace_all_uses_with(out_nd)
+        graph.erase_node(add_node)
+        graph.erase_node(reshape_node)
+        graph.erase_node(mm_node)
+        if reuse_2d is not None and not other.users:
+            graph.erase_node(other)
+        changed = True
+    return changed
+
+
+def fuse_add_rms_norm_backward(graph: Graph) -> bool:
+    """Fuse ``dx_total = d_res + rms_norm_backward(dout, x, ...)[0]`` into one CuTeDSL pass."""
+
+    if _region_input_device != "cuda":
+        return False
+    from ..op_lowerings import _row_kernels_loadable
+    if not _row_kernels_loadable():
+        return False
+    from ..codegen.cutedsl.kernels import _extern
+
+    supported_dtypes = {tp.float16, tp.bfloat16, tp.float32}
+    changed = False
+    for add_node in list(graph.nodes):
+        if (
+            add_node.op != "call_function"
+            or add_node.target is not tp_ops.add.Tensor
+            or len(add_node.args) < 2
+            or add_node.kwargs.get("alpha", 1) != 1
+        ):
+            continue
+        lhs, rhs = add_node.args[0], add_node.args[1]
+        if not isinstance(lhs, Node) or not isinstance(rhs, Node):
+            continue
+
+        # Identify which operand is getitem(_fused_rms_norm_backward, 0).
+        dx_get = None
+        d_res = None
+        for cand, other in ((lhs, rhs), (rhs, lhs)):
+            if (
+                cand.op == "call_function"
+                and cand.target is operator.getitem
+                and len(cand.args) >= 2
+                and cand.args[1] == 0
+                and len(cand.users) == 1
+                and isinstance(cand.args[0], Node)
+                and cand.args[0].op == "call_function"
+                and cand.args[0].target is tp_ops._fused_rms_norm_backward.default
+            ):
+                dx_get = cand
+                d_res = other
+                break
+        if dx_get is None or d_res is None:
+            continue
+        bwd_node = dx_get.args[0]
+        if len(bwd_node.args) < 6:
+            continue
+        grad_out, x_node, normalized_shape, rstd_node, weight_node, output_mask = bwd_node.args[:6]
+        if (
+            not isinstance(grad_out, Node)
+            or not isinstance(x_node, Node)
+            or not isinstance(rstd_node, Node)
+            or not isinstance(weight_node, Node)
+            or not isinstance(output_mask, (list, tuple))
+            or len(output_mask) != 2
+            or not (bool(output_mask[0]) and bool(output_mask[1]))
+        ):
+            continue
+        if get_mutation_region_id(graph, bwd_node) != get_mutation_region_id(
+            graph, add_node
+        ):
+            continue
+        x_val = x_node.meta.get("val")
+        w_val = weight_node.meta.get("val")
+        g_val = grad_out.meta.get("val")
+        r_val = rstd_node.meta.get("val")
+        res_val = d_res.meta.get("val")
+        bwd_val = bwd_node.meta.get("val")
+        if (
+            x_val is None
+            or w_val is None
+            or g_val is None
+            or r_val is None
+            or res_val is None
+            or not isinstance(bwd_val, (tuple, list))
+            or len(bwd_val) != 2
+        ):
+            continue
+        if (
+            x_val.dtype not in supported_dtypes
+            or w_val.dtype != x_val.dtype
+            or g_val.dtype != x_val.dtype
+            or res_val.dtype != x_val.dtype
+            or r_val.dtype != tp.float32
+        ):
+            continue
+        x_shape = _static_positive_shape(x_val)
+        res_shape = _static_positive_shape(res_val)
+        w_shape = _static_positive_shape(w_val)
+        try:
+            norm_shape = tuple(int(s) for s in normalized_shape)
+        except Exception:
+            continue
+        if (
+            x_shape is None
+            or res_shape != x_shape
+            or w_shape != norm_shape
+            or len(norm_shape) != 1
+            or x_shape[-1] != norm_shape[0]
+            or not _is_contiguous_val(x_val, x_shape)
+            or not _is_contiguous_val(res_val, res_shape)
+        ):
+            continue
+        # Ensure all other users of bwd_node (dw = getitem(bwd_node, 1)) are
+        # valid and safe to schedule at add_node.
+        bwd_users = list(bwd_node.users)
+        if any(
+            u.op != "call_function"
+            or u.target is not operator.getitem
+            or len(u.args) < 2
+            or u.args[1] not in (0, 1)
+            for u in bwd_users
+        ):
+            continue
+        # Check that no user of dw appears before add_node.
+        dw_users = [u for u in bwd_users if u.args[1] == 1]
+        dw_consumers: set[Node] = set()
+        for du in dw_users:
+            dw_consumers.update(du.users)
+        add_seen = False
+        dw_used_before_add = False
+        for n in graph.nodes:
+            if n is add_node:
+                add_seen = True
+                continue
+            if not add_seen and n in dw_consumers:
+                dw_used_before_add = True
+                break
+        if dw_used_before_add:
+            continue
+
+        with graph.inserting_before(add_node):
+            fused = graph.call_function(
+                _extern.add_rms_norm_backward,
+                (grad_out, d_res, x_node, weight_node, rstd_node),
+            )
+            fused.meta["val"] = (add_node.meta.get("val"), bwd_val[1])
+            dx_total_get = graph.call_function(operator.getitem, (fused, 0))
+            dx_total_get.meta.update(add_node.meta)
+            dw_get = graph.call_function(operator.getitem, (fused, 1))
+            dw_get.meta["val"] = bwd_val[1]
+
+        add_node.replace_all_uses_with(dx_total_get)
+        graph.erase_node(add_node)
+        graph.erase_node(dx_get)
+        for du in dw_users:
+            du.replace_all_uses_with(dw_get)
+            graph.erase_node(du)
+        graph.erase_node(bwd_node)
+        changed = True
+    return changed
+
+
+def fuse_sdpa_backward_qkv_cat(graph: Graph) -> bool:
+    """Collapse ``sdpa_backward -> 3×(transpose+reshape) -> cat(-1)`` into zero-copy ``sdpa_backward_qkv``.
+
+    When Q, K, V came from a fused ``[B, S, 3*D]`` projection, FlashAttention
+    backward writes ``dQ/dK/dV`` directly into one contiguous ``[B, S, 3, H, D]``
+    allocation, so ``cat([dQ, dK, dV], -1)`` becomes a 0-cost ``as_strided`` view
+    instead of a 96 MB/layer Triton copy kernel.
+    """
+
+    if _region_input_device != "cuda":
+        return False
+    from ..op_lowerings import _row_kernels_loadable
+    if not _row_kernels_loadable():
+        return False
+    from ..codegen.cutedsl.kernels import _extern
+
+    changed = False
+    for cat_node in list(graph.nodes):
+        if (
+            cat_node.op != "call_function"
+            or cat_node.target is not tp_ops.cat.default
+            or len(cat_node.args) < 2
+        ):
+            continue
+        tensors = cat_node.args[0]
+        dim = cat_node.args[1]
+        if (
+            not isinstance(tensors, (list, tuple))
+            or len(tensors) != 3
+            or dim not in (-1, 2)
+        ):
+            continue
+        cat_val = cat_node.meta.get("val")
+        cat_shape = _static_positive_shape(cat_val)
+        if cat_shape is None or len(cat_shape) != 3:
+            continue
+
+        # Each branch must be reshape/view(transpose(getitem(sdpa_bwd, idx), 1, 2), [B, S, HD]).
+        sdpa_bwd = None
+        branches = []
+        valid = True
+        for expected_idx, item in enumerate(tensors):
+            if (
+                not isinstance(item, Node)
+                or item.op != "call_function"
+                or item.target not in (tp_ops.reshape.default, tp_ops.view.default)
+                or len(item.users) != 1
+                or not item.args
+                or not isinstance(item.args[0], Node)
+            ):
+                valid = False
+                break
+            tr = item.args[0]
+            if (
+                tr.op != "call_function"
+                or tr.target is not tp_ops.transpose.default
+                or len(tr.args) < 3
+                or {tr.args[1], tr.args[2]} != {1, 2}
+                or len(tr.users) != 1
+                or not isinstance(tr.args[0], Node)
+            ):
+                valid = False
+                break
+            gi = tr.args[0]
+            if (
+                gi.op != "call_function"
+                or gi.target is not operator.getitem
+                or len(gi.args) < 2
+                or gi.args[1] != expected_idx
+                or len(gi.users) != 1
+                or not isinstance(gi.args[0], Node)
+            ):
+                valid = False
+                break
+            src = gi.args[0]
+            if (
+                src.op != "call_function"
+                or src.target is not tp_ops._scaled_dot_product_attention_backward_with_lse.default
+                or len(src.args) < 8
+            ):
+                valid = False
+                break
+            if sdpa_bwd is None:
+                sdpa_bwd = src
+            elif sdpa_bwd is not src:
+                valid = False
+                break
+            branches.append((item, tr, gi))
+        if not valid or sdpa_bwd is None:
+            continue
+        if len(sdpa_bwd.users) != 3:
+            continue
+        if get_mutation_region_id(graph, sdpa_bwd) != get_mutation_region_id(
+            graph, cat_node
+        ):
+            continue
+        grad_out, q, k, v, out, lse, is_causal, impl = sdpa_bwd.args[:8]
+        q_val = q.meta.get("val") if isinstance(q, Node) else None
+        k_val = k.meta.get("val") if isinstance(k, Node) else None
+        v_val = v.meta.get("val") if isinstance(v, Node) else None
+        q_shape = _static_positive_shape(q_val)
+        k_shape = _static_positive_shape(k_val)
+        v_shape = _static_positive_shape(v_val)
+        if (
+            q_shape is None
+            or len(q_shape) != 4
+            or k_shape != q_shape
+            or v_shape != q_shape
+            or q_shape[2] <= 1
+        ):
+            continue
+        b, h, s, d = q_shape
+        hd = h * d
+        if cat_shape != (b, s, 3 * hd):
+            continue
+        # Only fuse when Q/K/V have the fused-QKV row stride (3*H*D) so
+        # FlashAttention backward triggers its single-buffer dQKV allocation.
+        try:
+            q_st = tuple(int(x) for x in q_val.stride())
+            k_st = tuple(int(x) for x in k_val.stride())
+            v_st = tuple(int(x) for x in v_val.stride())
+        except Exception:
+            continue
+        if not (
+            q_st[1] == d and k_st[1] == d and v_st[1] == d
+            and q_st[2] == 3 * hd and k_st[2] == 3 * hd and v_st[2] == 3 * hd
+        ):
+            continue
+
+        with graph.inserting_before(cat_node):
+            fused = graph.call_function(
+                _extern.sdpa_backward_qkv,
+                (grad_out, q, k, v, out, lse, is_causal, impl),
+            )
+            fused.meta.update(cat_node.meta)
+        cat_node.replace_all_uses_with(fused)
+        graph.erase_node(cat_node)
+        for item, tr, gi in branches:
+            graph.erase_node(item)
+            graph.erase_node(tr)
+            graph.erase_node(gi)
+        graph.erase_node(sdpa_bwd)
+        changed = True
+    return changed
+
+
+def fuse_residual_rms_norm(graph: Graph) -> bool:
+    """Fuse ``res = a + b; out, rstd = _fused_rms_norm(res, [D], w, eps)``.
+
+    Replaces the two launches with a single CuTeDSL ``add_rms_norm`` call that
+    writes ``res``, ``out`` and ``rstd`` from one register-resident pass over
+    ``a`` and ``b``.  Remaining users of ``res`` (skip connections, backward
+    saved tensors) read slot 0 of the fused tuple.
+    """
+
+    if _region_input_device != "cuda":
+        return False
+    from ..op_lowerings import _row_kernels_loadable
+    if not _row_kernels_loadable():
+        return False
+    from ..codegen.cutedsl.kernels import _extern
+
+    supported_dtypes = {tp.float16, tp.bfloat16, tp.float32}
+    changed = False
+    for rms_node in list(graph.nodes):
+        if (
+            rms_node.op != "call_function"
+            or rms_node.target is not tp_ops._fused_rms_norm.default
+            or len(rms_node.args) < 4
+        ):
+            continue
+        add_node, normalized_shape, weight_node, eps = rms_node.args[:4]
+        if (
+            not isinstance(add_node, Node)
+            or add_node.op != "call_function"
+            or add_node.target is not tp_ops.add.Tensor
+            or len(add_node.args) < 2
+            or weight_node is None
+            or not isinstance(eps, (int, float))
+        ):
+            continue
+        alpha = add_node.kwargs.get("alpha", 1)
+        if alpha != 1:
+            continue
+        a_node, b_node = add_node.args[0], add_node.args[1]
+        if not isinstance(a_node, Node) or not isinstance(b_node, Node):
+            continue
+        if get_mutation_region_id(graph, add_node) != get_mutation_region_id(
+            graph, rms_node
+        ):
+            continue
+        a_val = a_node.meta.get("val")
+        b_val = b_node.meta.get("val")
+        w_val = weight_node.meta.get("val") if isinstance(weight_node, Node) else None
+        rms_val = rms_node.meta.get("val")
+        if (
+            a_val is None
+            or b_val is None
+            or w_val is None
+            or not isinstance(rms_val, (tuple, list))
+            or len(rms_val) != 2
+        ):
+            continue
+        if (
+            a_val.dtype not in supported_dtypes
+            or b_val.dtype != a_val.dtype
+            or w_val.dtype != a_val.dtype
+        ):
+            continue
+        try:
+            a_shape = tuple(int(s) for s in a_val.shape)
+            b_shape = tuple(int(s) for s in b_val.shape)
+            norm_shape = tuple(int(s) for s in normalized_shape)
+            w_shape = tuple(int(s) for s in w_val.shape)
+        except Exception:
+            continue
+        if not a_shape or a_shape != b_shape or len(norm_shape) != 1:
+            continue
+        if a_shape[-1] != norm_shape[0] or a_shape[-1] <= 0 or w_shape != norm_shape:
+            continue
+        # Ensure every user of rms_node is a plain getitem(0/1) so rewriting
+        # its outputs preserves all downstream consumers cleanly.
+        rms_users = list(rms_node.users)
+        if any(
+            u.op != "call_function"
+            or u.target is not operator.getitem
+            or len(u.args) < 2
+            or u.args[1] not in (0, 1)
+            for u in rms_users
+        ):
+            continue
+        # Place the fused call at rms_node only if all other users of add_node
+        # appear after rms_node in topological order.
+        rms_seen = False
+        add_used_before_rms = False
+        for n in graph.nodes:
+            if n is rms_node:
+                rms_seen = True
+                continue
+            if not rms_seen and n in add_node.users:
+                add_used_before_rms = True
+                break
+        if add_used_before_rms:
+            continue
+
+        add_val = add_node.meta.get("val")
+        with graph.inserting_before(rms_node):
+            fused = graph.call_function(
+                _extern.add_rms_norm, (a_node, b_node, weight_node, float(eps))
+            )
+            fused.meta["val"] = (add_val, rms_val[0], rms_val[1])
+            res_get = graph.call_function(operator.getitem, (fused, 0))
+            res_get.meta["val"] = add_val
+            out_get = graph.call_function(operator.getitem, (fused, 1))
+            out_get.meta["val"] = rms_val[0]
+            rstd_get = graph.call_function(operator.getitem, (fused, 2))
+            rstd_get.meta["val"] = rms_val[1]
+
+        for u in rms_users:
+            u.replace_all_uses_with(out_get if u.args[1] == 0 else rstd_get)
+            graph.erase_node(u)
+        graph.erase_node(rms_node)
+        add_node.replace_all_uses_with(res_get)
+        graph.erase_node(add_node)
+        changed = True
+    return changed
+
+
 def post_grad_passes(gm, is_inference: bool, input_device=None) -> None:
     """Rewrite a graph whose operations are settled and functional.
 
@@ -1151,9 +1817,22 @@ def post_grad_passes(gm, is_inference: bool, input_device=None) -> None:
         # must not stand between a producer and the rewrites that want to
         # move it.
         remove_assert_ops(graph)
+        # Canonicalize 2D and contiguous N-D×2D matmuls to mm so downstream
+        # addmm epilogue fusions and direct extern_kernels.mm lowerings fire.
+        canonicalize_matmul_to_mm(graph)
         # The product's add is pointwise; the fusion wants to see it as one.
         for patterns in pass_patterns:
             patterns.apply(graph)
+        # Collapse residual add + RMSNorm (fwd) and RMSNorm bwd + residual grad
+        # add into single-pass CuTeDSL kernels on CUDA.
+        fuse_residual_rms_norm(graph)
+        fuse_add_rms_norm_backward(graph)
+        fuse_sdpa_backward_qkv_cat(graph)
+        if is_inference:
+            from .joint_graph import fuse_cross_entropy_joint
+            fuse_cross_entropy_joint(graph, _region_input_device)
+        # Fold remaining 3D+ residual/gradient adds into cuBLAS addmm epilogue.
+        fuse_nd_addmm(graph)
         # One name for one shape change: readers behind the fusions and the
         # serialized form both want reshape, not view.
         view_to_reshape(graph)

@@ -205,7 +205,7 @@ class DebugMode(TensorPlayDispatchMode):
         self.ignored_record_functions = 0
         self.current_call_function_stack: list[str] = []
         self.current_nn_module_stack: list[str] = []
-        self.fx_stack_trace = None
+        self.graph_stack_trace = None
 
     def _track_op_output(self, op_index: int, result: Any) -> None:
         """Give the outputs of one call ids, and remember which ids they got.
@@ -230,8 +230,8 @@ class DebugMode(TensorPlayDispatchMode):
                 self.record_tensor_attributes,
                 self._tensor_memo if self.record_ids else None,
             )
-        if self.fx_stack_trace:
-            call.stack_trace = call.fwd_stack_trace = self.fx_stack_trace
+        if self.graph_stack_trace:
+            call.stack_trace = call.fwd_stack_trace = self.graph_stack_trace
         self.operators.append(call)
 
     def _record_call_output(self, call, output: Any) -> None:
@@ -257,7 +257,7 @@ class DebugMode(TensorPlayDispatchMode):
             for prefix in [
                 "CachingAutotuner.",
                 "Benchmarker.",
-                "compile_fx.<locals>.",
+                "compile_graph.<locals>.",
             ]
         ):
             self.ignored_record_functions += 1
@@ -395,12 +395,12 @@ class DebugMode(TensorPlayDispatchMode):
             self.anomaly_for_traces.__exit__(*args)
 
     @contextlib.contextmanager
-    def set_fx_stack_trace(self, stack_trace):
-        self.fx_stack_trace = stack_trace
+    def set_graph_stack_trace(self, stack_trace):
+        self.graph_stack_trace = stack_trace
         try:
             yield
         finally:
-            self.fx_stack_trace = None
+            self.graph_stack_trace = None
 
     def _enter_nn_module_call(self, fqn, header) -> None:
         call = _AnnotateCall(
@@ -430,7 +430,7 @@ class DebugMode(TensorPlayDispatchMode):
 
         self.module_tracker.register_user_hooks(pre_fw_hook, post_fw_hook)
 
-    def _handle_fx_nn_module_stack(
+    def _handle_graph_nn_module_stack(
         self,
         base_stack: list[str],
         nn_module_stack: dict[str, tuple[str, Any]] | None,

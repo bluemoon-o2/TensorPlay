@@ -949,6 +949,17 @@ class GraphModule:
         self.graph = graph
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        d = self.__dict__
+        compiled = d.get("_compiled_forward")
+        if (
+            compiled is not None
+            and d.get("_fast_direct_call", False)
+            and not self._forward_pre_hooks
+            and not self._forward_hooks
+        ):
+            gt = _module_hook_tables()
+            if not gt[0] and not gt[1]:
+                return compiled(*args, **kwargs)
         return self._call_with_hooks(*args, **kwargs)
 
     @property
@@ -1499,31 +1510,67 @@ class GraphModule:
         bound_implementation = types.MethodType(implementation, self)
 
         if self.signature is not None and not self._boxed_call:
-            @functools.wraps(implementation)
-            def checked_forward(*args: Any, **kwargs: Any) -> Any:
-                # Bound the same way the interpreted path binds, so that a
-                # region behaves the same whether or not it has been compiled.
-                # The compiled forward is written in the graph's placeholder
-                # order, so that is the order the values are passed on in.
-                bound_arguments = self._bind_call(args, kwargs)
-                return bound_implementation(
-                    *[
-                        bound_arguments[
-                            node.target if isinstance(node.target, str) else node.name
-                        ]
-                        for node in self.graph.placeholders
-                    ]
+            # Fast path: when signature parameters match graph placeholders 1-to-1
+            # in name, kind (positional-or-keyword), and default presence, the
+            # compiled Python function binds arguments natively in C without
+            # inspect.Signature.bind() overhead on every forward call.
+            placeholders = self.graph.placeholders
+            sig_params = list(self.signature.parameters.values())
+            direct_match = (
+                len(sig_params) == len(placeholders)
+                and all(
+                    p.kind in (
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.POSITIONAL_ONLY,
+                    )
+                    and p.name == (n.target if isinstance(n.target, str) else n.name)
+                    and (
+                        (p.default is inspect.Parameter.empty and not n.args)
+                        or (p.default is not inspect.Parameter.empty and bool(n.args) and p.default == n.args[0])
+                    )
+                    for p, n in zip(sig_params, placeholders)
+                )
+            )
+            if direct_match:
+                @functools.wraps(implementation)
+                def direct_forward(*args: Any, **kwargs: Any) -> Any:
+                    return bound_implementation(*args, **kwargs)
+
+                direct_forward.__signature__ = self.signature  # type: ignore[attr-defined]
+                forward = direct_forward
+                fast_compiled_forward = bound_implementation
+            else:
+                ph_names = tuple(
+                    node.target if isinstance(node.target, str) else node.name
+                    for node in placeholders
                 )
 
-            checked_forward.__signature__ = self.signature  # type: ignore[attr-defined]
-            forward = checked_forward
+                @functools.wraps(implementation)
+                def checked_forward(*args: Any, **kwargs: Any) -> Any:
+                    bound_arguments = self._bind_call(args, kwargs)
+                    return bound_implementation(
+                        *[bound_arguments[name] for name in ph_names]
+                    )
+
+                checked_forward.__signature__ = self.signature  # type: ignore[attr-defined]
+                forward = checked_forward
+                fast_compiled_forward = checked_forward
         else:
             forward = bound_implementation
+            fast_compiled_forward = bound_implementation
 
+        from .graph import CodeGen
+
+        fast_direct = (
+            type(self.graph._codegen) is CodeGen
+            and not self._boxed_call
+            and type(self).forward is GraphModule.forward
+        )
         object.__setattr__(self, "_code", source)
         object.__setattr__(self, "_python_code", python_code)
         object.__setattr__(self, "_compiled_impl", bound_implementation)
-        object.__setattr__(self, "_compiled_forward", forward)
+        object.__setattr__(self, "_compiled_forward", fast_compiled_forward)
+        object.__setattr__(self, "_fast_direct_call", fast_direct)
         object.__setattr__(self, "forward", forward)
         object.__setattr__(self, "_lineno_map", python_code._lineno_map)
         object.__setattr__(self, "_prologue_start", python_code._prologue_start)

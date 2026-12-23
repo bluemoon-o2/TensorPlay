@@ -8,6 +8,10 @@ namespace tensorplay::impl {
 struct LocalDispatchKeySet {
     DispatchKeySet included;
     DispatchKeySet excluded;
+
+    constexpr bool is_empty() const noexcept {
+        return included.empty() && excluded.empty();
+    }
 };
 
 P10_API LocalDispatchKeySet tls_local_dispatch_key_set();

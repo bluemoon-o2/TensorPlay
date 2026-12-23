@@ -68,6 +68,18 @@ py::object converted_or_self(const py::object& self_obj, Tensor result) {
         tensorplay::python_c::tpx_py_wrap(result));
 }
 
+extern "C" void tensor_pyobj_dealloc(PyObject* self) {
+    auto* inst = reinterpret_cast<py::detail::instance*>(self);
+    if (inst->simple_layout && inst->simple_holder_constructed &&
+        inst->simple_value_holder[0] != nullptr) {
+        const auto* held = static_cast<const Tensor*>(inst->simple_value_holder[0]);
+        if (held->defined()) {
+            held->unsafeGetTensorImpl()->clear_pyobj_slot_if(self);
+        }
+    }
+    py::detail::pybind11_object_dealloc(self);
+}
+
 int tensor_autograd_traverse(PyObject* self, visitproc visit, void* arg) {
     if (int result = py::detail::pybind11_traverse(self, visit, arg)) return result;
     auto* instance = reinterpret_cast<py::detail::instance*>(self);
@@ -2375,7 +2387,10 @@ void init_tensor(py::module_& m) {
         m, "TensorBase", py::dynamic_attr(),
         py::custom_type_setup([](PyHeapTypeObject* heap) {
             heap->ht_type.tp_traverse = tensor_autograd_traverse;
+            heap->ht_type.tp_dealloc = tensor_pyobj_dealloc;
         }));
+    tensorplay::python_c::tpx_py_set_tensor_type(
+        reinterpret_cast<PyTypeObject*>(tensor.ptr()));
     tensor.attr("__module__") = "tensorplay._C";
     // The Python layer exports this class under the ``Tensor`` spelling;
     // keep an extension attribute in step so type-name rendering uses the
@@ -3075,7 +3090,7 @@ void init_tensor(py::module_& m) {
         })
         
         .def("data_ptr", [](const Tensor& self) {
-            return reinterpret_cast<uintptr_t>(self.data_ptr());
+            return reinterpret_cast<uintptr_t>(self.raw_data_ptr());
         })
                 
         // Indexing

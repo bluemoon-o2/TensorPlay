@@ -8,7 +8,17 @@ from typing import Any
 
 from ...graph import Graph
 from ...node import Node
-from ...subgraph_rewriter import _is_contained, _match_value
+from ...subgraph_rewriter import (
+    _attributes_match,
+    _candidates_for_anchor,
+    _is_contained,
+    _match_value,
+)
+
+try:
+    from tensorplay._C import _graph as _cgraph
+except Exception:
+    _cgraph = None
 
 __all__ = ["InternalMatch", "SubgraphMatcher"]
 
@@ -132,6 +142,30 @@ class SubgraphMatcher:
         )
 
     def match(self, graph: Graph, node_name_match: str = "") -> list[InternalMatch]:
+        if _cgraph is not None and isinstance(graph._nodes, _cgraph._CNodeList):
+            if self.match_output:
+                cands_per_anchor = [[graph.output_node]]
+                anchors = [self.pattern.output_node]
+            else:
+                anchors = self.pattern_anchors
+                cands_per_anchor = [
+                    _candidates_for_anchor(graph, anchor) for anchor in anchors
+                ]
+            if any(not c for c in cands_per_anchor):
+                return []
+            raw_maps = _cgraph.match_subgraph(
+                anchors,
+                self.pattern_returning_nodes,
+                self.pattern_placeholder_nodes,
+                cands_per_anchor,
+                self.match_placeholder,
+                self.ignore_literals,
+                node_name_match,
+                _attributes_match,
+            )
+            matches = [self._make_match(m) for m in raw_maps]
+            return self._overlaps(matches) if self.remove_overlapping_matches else matches
+
         if self.match_output:
             candidates = [(self.pattern.output_node, [graph.output_node])]
         else:

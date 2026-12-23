@@ -675,13 +675,20 @@ class CudaConfigHeuristic(_TileConfigHeuristic):
         GemmConfig(64, 256, 16, 2, 4),
         GemmConfig(256, 64, 16, 2, 4),
         GemmConfig(1024, 16, 16, 1, 8),
-        # Contraction 32.
+        # Contraction 32 (including Ampere/Ada high-occupancy 4-warp/8-warp sweet spots).
+        GemmConfig(128, 64, 32, 3, 4),
+        GemmConfig(64, 128, 32, 3, 4),
+        GemmConfig(128, 64, 32, 4, 8),
+        GemmConfig(64, 128, 32, 4, 8),
+        GemmConfig(128, 128, 32, 3, 4),
         GemmConfig(128, 128, 32, 2, 8),
         GemmConfig(64, 64, 32, 2, 4),
         GemmConfig(64, 256, 32, 2, 8),
         GemmConfig(256, 64, 32, 2, 8),
         # Contraction 64.
         GemmConfig(128, 128, 64, 3, 8),
+        GemmConfig(64, 128, 64, 3, 4),
+        GemmConfig(128, 64, 64, 3, 4),
         GemmConfig(64, 128, 64, 4, 4),
         GemmConfig(128, 64, 64, 4, 4),
         GemmConfig(256, 128, 64, 2, 8),

@@ -5,7 +5,7 @@
 TensorPlay documentation
 ===================================
 
-TensorPlay is a tensor library for deep learning using GPUs and CPUs.
+TensorPlay is a next-generation, full-stack deep learning framework for CPUs, GPUs, and accelerators — combining a lock-free 128-bit dispatcher and C11 Stable ABI (`p10`), an explicit lock-free DAG autograd engine (`tpx`), a native C++20 `GraphCore` IR & PEP 523 frame evaluation frontend (`tensorplay.graph`, `tp.compiler.eval_frame`, `PyDict_Watch` 34 ns guards, and multi-subgraph `tp.compiler.graph_break()`), the **Stax** compiler (`tp.compile` with Triton / CuTeDSL fusion, `max-autotune`, CUDA Graph Trees, dynamic & unbacked shapes, and native CUDA C++ wrapper codegen), VMM paged & prefix KV serving (`VMMPagedCache` / `VMMPrefixCache`), and native LLM, SNN, quantum, and interpretability (`lumen`) stacks.
 
 Features described in this documentation are classified by release status:
 
@@ -82,6 +82,7 @@ serialization
 onnx
 package
 export
+graph
 compiler
 quantization
 pruning

@@ -34,6 +34,7 @@ one instead of raising (hot swaps for interactive sessions).
 from __future__ import annotations
 
 import contextlib
+import enum
 import inspect
 import threading
 import typing
@@ -52,16 +53,26 @@ from .graph import (
 __all__ = [
     "Library",
     "CustomOpDef",
+    "OpOverload",
+    "EffectType",
+    "CustomOpContext",
+    "NAMELESS_SCHEMA",
+    "deprecated",
+    "fallthrough_kernel",
     "custom_op",
     "triton_op",
     "tile_lang_op",
     "wrap_triton",
     "wrap_tilelang",
+    "overload",
+    "get_ctx",
     "register_kernel",
     "register_fake",
     "register_autograd",
     "register_vmap",
     "register_autocast",
+    "register_effect",
+    "register_torch_dispatch",
     "define",
     "impl",
     "impl_abstract",
@@ -73,10 +84,195 @@ __all__ = [
 ]
 
 
+class EffectType(enum.Enum):
+    """Side-effect classification for custom operators.
+
+    - ``ORDERED``: observable side effect whose relative execution order with
+      respect to other ``ORDERED`` ops must be preserved (e.g. logging, I/O,
+      collectives, external state mutation).
+    - ``UNORDERED``: side effect that must not be dead-code eliminated, but
+      may be reordered relative to other unrelated ops.
+    """
+
+    ORDERED = "ordered"
+    UNORDERED = "unordered"
+
+
+#: Sentinel markers matching ``torch.library`` for schema-less & deprecated APIs.
+NAMELESS_SCHEMA = "NAMELESS_SCHEMA"
+deprecated = "deprecated"
+
+
+def fallthrough_kernel(*args: Any, **kwargs: Any) -> Any:
+    """Sentinel kernel marking a dispatch key as pass-through."""
+
+    raise RuntimeError(
+        "fallthrough_kernel is a sentinel and must not be called directly"
+    )
+
+
+class CustomOpContext:
+    """Active context inside ``register_fake`` / fake-tensor evaluation.
+
+    Exposes :meth:`new_dynamic_size` for operators whose output shape depends
+    on runtime tensor data (creating an unbacked ``SymInt`` in the active
+    ``ShapeEnv`` so Stax compiles downstream kernels symbolically).
+    """
+
+    def __init__(
+        self, op_def: "CustomOpDef", *, probe_dynamic: bool = False
+    ) -> None:
+        self._op_def = op_def
+        self._probe_dynamic = bool(probe_dynamic)
+        self._fallback_shape_env: Any = None
+        self._dynamic_sizes: list[tuple[Any, int, int | None, int]] = []
+
+    @property
+    def op(self) -> "CustomOpDef":
+        return self._op_def
+
+    def _active_shape_env(self) -> Any:
+        try:
+            from .compiler.backends.stax.virtualized import V
+
+            graph = getattr(V, "graph", None)
+            if graph is not None:
+                sizevars = getattr(graph, "sizevars", None)
+                senv = getattr(sizevars, "shape_env", None)
+                if senv is not None:
+                    return senv
+        except Exception:  # noqa: BLE001
+            pass
+        if self._fallback_shape_env is None:
+            from .graph.experimental.symbolic_shapes import ShapeEnv
+
+            self._fallback_shape_env = ShapeEnv()
+        return self._fallback_shape_env
+
+    def new_dynamic_size(
+        self,
+        *,
+        min: int | None = None,
+        max: int | None = None,
+        min_size: int | None = None,
+        max_size: int | None = None,
+    ) -> Any:
+        """Allocate a fresh unbacked ``SymInt`` representing a data-dependent extent.
+
+        Accepts both PyTorch's ``min``/``max`` and ``min_size``/``max_size`` keywords.
+        """
+
+        eff_min = min if min is not None else (min_size if min_size is not None else 0)
+        eff_max = max if max is not None else max_size
+        if not isinstance(eff_min, int) or eff_min < 0:
+            raise ValueError(f"min must be a non-negative int, got {eff_min!r}")
+        if eff_max is not None and (not isinstance(eff_max, int) or eff_max < eff_min):
+            raise ValueError(
+                f"max must be None or an int >= min ({eff_min}), got {eff_max!r}"
+            )
+        senv = self._active_shape_env()
+        sym = senv.create_unbacked_symint()
+        # Attach optional bounds into ShapeEnv's value-range table when available.
+        expr = getattr(sym, "expr", None)
+        if expr is None and hasattr(sym, "node"):
+            expr = getattr(sym.node, "expr", None)
+        try:
+            import sympy
+
+            if isinstance(expr, sympy.Symbol) and hasattr(senv, "var_to_range"):
+                from .graph.experimental.symbolic_shapes import ValueRanges
+
+                upper = sympy.oo if eff_max is None else eff_max
+                senv.var_to_range[expr] = ValueRanges(eff_min, upper)
+        except Exception:  # noqa: BLE001
+            pass
+        idx = len(self._dynamic_sizes)
+        if self._probe_dynamic:
+            # Distinct large sentinel per allocation so Stax unbacked.py can
+            # pinpoint every output axis driven by new_dynamic_size().
+            hint = 1000003 + idx * 97
+        else:
+            hint = (
+                eff_min if (eff_max is not None and eff_max < 2)
+                else (eff_min if eff_min >= 2 else 2)
+            )
+        self._dynamic_sizes.append((expr, eff_min, eff_max, hint))
+        # Wrap in a SymInt subclass whose __index__ supplies the meta-allocation
+        # size hint so ``tp.empty((u0,), device="meta")`` and ``x.new_empty((u0,))``
+        # work seamlessly while preserving full SymInt identity and guard semantics.
+        from .graph.experimental.sym_node import SymInt as _SymInt
+
+        class _DynamicSizeSymInt(_SymInt):
+            def __init__(self, inner: Any, meta_hint: int) -> None:
+                super().__init__(inner.expr, inner.shape_env, int, None)
+                self._meta_hint = meta_hint
+
+            def __index__(self) -> int:
+                return self._meta_hint
+
+        if isinstance(sym, _SymInt):
+            return _DynamicSizeSymInt(sym, hint)
+        return sym
+
+
+_CTX_LOCAL = threading.local()
+
+
+def get_ctx() -> CustomOpContext:
+    """Return the active :class:`CustomOpContext` inside a ``register_fake`` kernel."""
+
+    stack = getattr(_CTX_LOCAL, "stack", None)
+    if not stack:
+        raise RuntimeError(
+            "tensorplay.library.get_ctx() may only be called inside a "
+            "register_fake implementation"
+        )
+    return stack[-1]
+
+
+@contextlib.contextmanager
+def _enter_custom_op_ctx(op_def: "CustomOpDef", *, probe_dynamic: bool = False):
+    stack = getattr(_CTX_LOCAL, "stack", None)
+    if stack is None:
+        stack = []
+        _CTX_LOCAL.stack = stack
+    ctx = CustomOpContext(op_def, probe_dynamic=probe_dynamic)
+    stack.append(ctx)
+    try:
+        yield ctx
+    finally:
+        stack.pop()
+
+
+def _has_meta_tensor(args: tuple[Any, ...], kwargs: dict[str, Any] | None = None) -> bool:
+    """Fast check whether any argument is a meta / FakeTensor stand-in."""
+
+    for v in args:
+        if isinstance(v, tensorplay.Tensor):
+            if v.device.type == "meta":
+                return True
+        elif isinstance(v, (list, tuple)):
+            for item in v:
+                if isinstance(item, tensorplay.Tensor) and item.device.type == "meta":
+                    return True
+    if kwargs:
+        for v in kwargs.values():
+            if isinstance(v, tensorplay.Tensor):
+                if v.device.type == "meta":
+                    return True
+            elif isinstance(v, (list, tuple)):
+                for item in v:
+                    if isinstance(item, tensorplay.Tensor) and item.device.type == "meta":
+                        return True
+    return False
+
+
 _LOCK = threading.RLock()
 # "ns::op" -> CustomOpDef; namespaces that already own a DEF Library.
 _OP_REGISTRY: dict[str, "CustomOpDef"] = {}
 _DEFINED_LIBRARY_NAMESPACES: set[str] = set()
+# (namespace_or_"_", dispatch_key_or_None) -> fallback_fn | fallthrough_kernel
+_NAMESPACE_FALLBACKS: dict[tuple[str, str | None], Callable[..., Any]] = {}
 
 import tensorplay._C._autograd as _autograd_c
 
@@ -308,6 +504,7 @@ class CustomOpDef:
         schema: str | None = None,
         is_triton_op: bool = False,
         is_tile_lang_op: bool = False,
+        effect_type: EffectType | None = None,
     ) -> None:
         self._namespace, self._opname = _validate_name(name)
         self._name = f"{self._namespace}::{self._opname}"
@@ -316,6 +513,11 @@ class CustomOpDef:
         self._schema = _validate_schema(schema)
         self._is_triton_op = bool(is_triton_op)
         self._is_tile_lang_op = bool(is_tile_lang_op)
+        if effect_type is not None and not isinstance(effect_type, EffectType):
+            raise TypeError(
+                f"effect_type must be an EffectType or None, got {effect_type!r}"
+            )
+        self._effect_type: EffectType | None = effect_type
         # ``None`` key holds the device-agnostic kernel (device_types=None).
         self._kernels: dict[str | None, Callable[..., Any]] = {}
         self._disabled_kernels: set[str] = set()
@@ -329,6 +531,9 @@ class CustomOpDef:
         self._setup_context: Callable[..., Any] | None = None
         self._vmap_fn: Callable[..., Any] | None = None
         self._autocast_rules: dict[str, Any] = {}
+        self._dispatch_overrides: dict[type, Callable[..., Any]] = {}
+        self._overloads: dict[str, "OpOverload"] = {}
+        self._default_overload: "OpOverload | None" = None
         self._autograd_cls: type | None = None
         self._autograd_apply: Callable[..., Any] | None = None
 
@@ -377,6 +582,97 @@ class CustomOpDef:
     @property
     def schema(self) -> str | None:
         return self._schema
+
+    @property
+    def effect_type(self) -> EffectType | None:
+        return self._effect_type
+
+    @property
+    def _tensorplay_effectful(self) -> bool:
+        return bool(self._mutates_args or self._effect_type is not None)
+
+    @property
+    def default(self) -> "OpOverload":
+        """Default overload view (``op.default``), matching ``torch.ops``."""
+
+        if self._default_overload is None:
+            self._default_overload = OpOverload(self, "default")
+        return self._default_overload
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        ov = self._overloads.get(name)
+        if ov is not None:
+            return ov
+        raise AttributeError(f"{self._name!r} has no overload or attribute {name!r}")
+
+    def overload(
+        self,
+        overload_name: str,
+        fn: Callable[..., Any] | None = None,
+        /,
+        *,
+        mutates_args: Sequence[str] = (),
+        device_types: Any = None,
+        schema: str | None = None,
+        effect_type: EffectType | None = None,
+    ) -> Callable[[Callable[..., Any]], "OpOverload"] | "OpOverload":
+        """Register a named overload (e.g. ``op.overload("out")`` -> ``op.out``)."""
+
+        if not isinstance(overload_name, str) or not overload_name.isidentifier():
+            raise ValueError(
+                f"overload_name must be a valid identifier, got {overload_name!r}"
+            )
+
+        def decorator(f: Callable[..., Any]) -> "OpOverload":
+            ov_op = CustomOpDef(
+                f"{self._namespace}::{self._opname}",
+                mutates_args=mutates_args,
+                device_types=device_types,
+                schema=schema,
+                is_triton_op=self._is_triton_op,
+                is_tile_lang_op=self._is_tile_lang_op,
+                effect_type=effect_type if effect_type is not None else self._effect_type,
+            )
+            ov_op._name = f"{self._name}.{overload_name}"
+            ov_op._install_default_kernel(f)
+            ov = OpOverload(ov_op, overload_name)
+            with _LOCK:
+                self._overloads[overload_name] = ov
+                _OP_REGISTRY[ov_op._name] = ov_op
+            return ov
+
+        return decorator(fn) if fn is not None else decorator
+
+    def register_effect(self, effect_type: EffectType | None) -> None:
+        """Declare a side-effect type (``EffectType.ORDERED`` / ``UNORDERED``)."""
+
+        if effect_type is not None and not isinstance(effect_type, EffectType):
+            raise TypeError(
+                f"effect_type must be EffectType or None, got {effect_type!r}"
+            )
+        self._effect_type = effect_type
+
+    def register_torch_dispatch(
+        self,
+        torch_dispatch_class: type,
+        fn: Callable[..., Any] | None = None,
+    ) -> Callable[..., Any]:
+        """Register a Tensor-subclass or dispatch-mode override for this op."""
+
+        if not isinstance(torch_dispatch_class, type):
+            raise TypeError(
+                f"torch_dispatch_class must be a type, got {type(torch_dispatch_class)!r}"
+            )
+
+        def decorator(f: Callable[..., Any]) -> Callable[..., Any]:
+            if not callable(f):
+                raise TypeError(f"dispatch handler must be callable, got {type(f)!r}")
+            self._dispatch_overrides[torch_dispatch_class] = f
+            return f
+
+        return decorator(fn) if fn is not None else decorator
 
     # Readable node names once this object becomes a graph target
     # (the graph target formatter resolves ``target.__name__`` first).
@@ -463,6 +759,7 @@ class CustomOpDef:
         if not callable(fn):
             raise TypeError(f"fake kernel must be callable, got {type(fn)!r}")
         self._fake_fn = fn
+        self._kernel_cache.pop("meta", None)
         return fn
 
     def register_autograd(
@@ -640,6 +937,30 @@ class CustomOpDef:
         if fn is not None:
             return fn
         kernels = self._kernels
+        if key == "meta":
+            # FakeTensor / meta-device metadata propagation:
+            # 1) Explicit register_fake runs inside CustomOpContext (enabling
+            #    get_ctx().new_dynamic_size()).
+            # 2) triton_op / tile_lang_op run their Python wrapper body while
+            #    wrap_triton / wrap_tilelang skip GPU kernel launches on meta
+            #    tensors — matching torch.library.triton_op zero-boilerplate fake!
+            # 3) Explicit "meta" kernel or device-agnostic composite body.
+            target_fn = self._fake_fn
+            if target_fn is None:
+                target_fn = kernels.get("meta")
+            if target_fn is None and (self._is_triton_op or self._is_tile_lang_op):
+                target_fn = kernels.get(None) or next(iter(kernels.values()), None)
+            if target_fn is None:
+                target_fn = kernels.get(None)
+            if target_fn is not None:
+                op_self = self
+
+                def _meta_runner(*m_args: Any, **m_kwargs: Any) -> Any:
+                    with _enter_custom_op_ctx(op_self):
+                        return target_fn(*m_args, **m_kwargs)
+
+                cache["meta"] = _meta_runner
+                return _meta_runner
         if key is not None:
             fn = kernels.get(key)
             if fn is None:
@@ -655,6 +976,17 @@ class CustomOpDef:
             if key is not None and key not in self._disabled_kernels:
                 cache[key] = fn
             return fn
+        # Namespace or wildcard fallback registered via Library.fallback(...)
+        for ns_key in (self._namespace, "_"):
+            for dk in (key, None):
+                fb = _NAMESPACE_FALLBACKS.get((ns_key, dk))
+                if fb is not None and fb is not fallthrough_kernel:
+                    op_self = self
+
+                    def _fb_runner(*f_args: Any, _fb=fb, **f_kwargs: Any) -> Any:
+                        return _fb(op_self, *f_args, **f_kwargs)
+
+                    return _fb_runner
         with _LOCK:  # cold error path only
             registered = sorted(str(item) for item in kernels)
         where = f" for device {key!r}" if key is not None else ""
@@ -711,6 +1043,22 @@ class CustomOpDef:
         autocast rule table stays empty for the common un-registered case,
         so its branch is fully skipped there.
         """
+
+        if self._dispatch_overrides:
+            # Per-op Tensor subclass / dispatch-mode override (skipped on the
+            # common path when no override is registered).
+            overrides = self._dispatch_overrides
+            for v in args:
+                for cls, handler in overrides.items():
+                    if isinstance(v, cls):
+                        return handler(cls, args, kwargs)
+            if _len_dispatch_modes is None or _len_dispatch_modes() > 0:
+                from .utils._dispatch import _get_current_dispatch_mode_stack
+
+                for m in reversed(_get_current_dispatch_mode_stack()):
+                    for cls, handler in overrides.items():
+                        if isinstance(m, cls):
+                            return handler(m, args, kwargs)
 
         if self._autograd_cls is not None:
             # The autocast cast preserves requires_grad, so it can run on
@@ -891,6 +1239,117 @@ def _cast_if_floating(value: Any, dtype: Any) -> Any:
     return value
 
 
+class OpOverload:
+    """Named overload view over a :class:`CustomOpDef` (e.g. ``op.default``, ``op.out``)."""
+
+    __slots__ = ("_op_def", "_overload_name")
+
+    def __init__(self, op_def: CustomOpDef, overload_name: str = "default") -> None:
+        self._op_def = op_def
+        self._overload_name = overload_name
+
+    @property
+    def op_def(self) -> CustomOpDef:
+        return self._op_def
+
+    @property
+    def overload_name(self) -> str:
+        return self._overload_name
+
+    @property
+    def mutates_args(self) -> frozenset[str]:
+        return self._op_def.mutates_args
+
+    @property
+    def effect_type(self) -> EffectType | None:
+        return self._op_def.effect_type
+
+    @property
+    def _tensorplay_effectful(self) -> bool:
+        return self._op_def._tensorplay_effectful
+
+    @property
+    def schema(self) -> str | None:
+        return self._op_def.schema
+
+    @property
+    def __name__(self) -> str:
+        return self.name()
+
+    def name(self) -> str:
+        base = self._op_def._name
+        if "." in base:
+            return base
+        return f"{base}.{self._overload_name}"
+
+    def register_kernel(self, device_types: Any = None, fn: Callable[..., Any] | None = None, /):
+        return self._op_def.register_kernel(device_types, fn)
+
+    def register_fake(self, fn: Callable[..., Any]):
+        return self._op_def.register_fake(fn)
+
+    def register_autograd(self, backward: Callable[..., Any], /, *, setup_context: Callable[..., Any] | None = None):
+        return self._op_def.register_autograd(backward, setup_context=setup_context)
+
+    def register_effect(self, effect_type: EffectType | None) -> None:
+        return self._op_def.register_effect(effect_type)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._op_def(*args, **kwargs)
+
+    def __repr__(self) -> str:
+        return f"<OpOverload {self.name()}>"
+
+
+def overload(
+    op: str | CustomOpDef,
+    overload_name: str,
+    fn: Callable[..., Any] | None = None,
+    /,
+    *,
+    mutates_args: Sequence[str] = (),
+    device_types: Any = None,
+    schema: str | None = None,
+    effect_type: EffectType | None = None,
+) -> Callable[[Callable[..., Any]], OpOverload] | OpOverload:
+    """Register a named overload on an existing custom operator."""
+
+    op_def = _resolve_op(op)
+    return op_def.overload(
+        overload_name,
+        fn,
+        mutates_args=mutates_args,
+        device_types=device_types,
+        schema=schema,
+        effect_type=effect_type,
+    )
+
+
+def register_effect(
+    op: str | CustomOpDef | OpOverload,
+    effect_type: EffectType | None,
+) -> None:
+    """Register an :class:`EffectType` for a custom operator."""
+
+    op_def = op.op_def if isinstance(op, OpOverload) else _resolve_op(op)
+    op_def.register_effect(effect_type)
+
+
+def register_torch_dispatch(
+    op: str | CustomOpDef | OpOverload,
+    torch_dispatch_class: type,
+    func: Callable[..., Any] | None = None,
+    /,
+    *,
+    lib: Any = None,
+) -> Callable[..., Any]:
+    """Register a per-op dispatch override for a Tensor subclass or dispatch mode."""
+
+    del lib
+    op_def = op.op_def if isinstance(op, OpOverload) else _resolve_op(op)
+    return op_def.register_torch_dispatch(torch_dispatch_class, func)
+
+
 def get_op(op_name: str) -> CustomOpDef:
     """Return the previously defined operator named ``"ns::op"``."""
 
@@ -908,13 +1367,15 @@ def has_op(op_name: str) -> bool:
         return op_name in _OP_REGISTRY
 
 
-def _resolve_op(op: str | CustomOpDef) -> CustomOpDef:
+def _resolve_op(op: str | CustomOpDef | OpOverload) -> CustomOpDef:
     if isinstance(op, CustomOpDef):
         return op
+    if isinstance(op, OpOverload):
+        return op.op_def
     if isinstance(op, str):
         return get_op(op)
     raise TypeError(
-        f"expected an operator name or CustomOpDef, got {type(op)!r}"
+        f"expected an operator name, CustomOpDef, or OpOverload, got {type(op)!r}"
     )
 
 
@@ -953,6 +1414,7 @@ def custom_op(
     mutates_args: Sequence[str] = (),
     device_types: Any = None,
     schema: str | None = None,
+    effect_type: EffectType | None = None,
 ) -> Callable[[Callable[..., Any]], CustomOpDef]:
     """
 
@@ -998,6 +1460,7 @@ def custom_op(
             mutates_args=mutates_args,
             device_types=device_types,
             schema=schema,
+            effect_type=effect_type,
         )
         _register_op_def(op_def)
         op_def._install_default_kernel(f)
@@ -1014,6 +1477,7 @@ def triton_op(
     mutates_args: Sequence[str] = (),
     device_types: Any = None,
     schema: str | None = None,
+    effect_type: EffectType | None = None,
 ) -> Callable[[Callable[..., Any]], CustomOpDef]:
     """
 
@@ -1036,6 +1500,7 @@ def triton_op(
             device_types=device_types,
             schema=schema,
             is_triton_op=True,
+            effect_type=effect_type,
         )
         _register_op_def(op_def)
         op_def._install_default_kernel(f)
@@ -1052,6 +1517,7 @@ def tile_lang_op(
     mutates_args: Sequence[str] = (),
     device_types: Any = None,
     schema: str | None = None,
+    effect_type: EffectType | None = None,
 ) -> Callable[[Callable[..., Any]], CustomOpDef]:
     """Define a TileLang-backed operator (Triton contract, tile-lang kernels).
 
@@ -1079,6 +1545,7 @@ def tile_lang_op(
             device_types=device_types,
             schema=schema,
             is_tile_lang_op=True,
+            effect_type=effect_type,
         )
         _register_op_def(op_def)
         op_def._install_default_kernel(f)
@@ -1116,18 +1583,36 @@ class TritonKernelWrapper:
 
     def __getitem__(self, grid: Any) -> Callable[..., Any]:
         kernel = self.kernel
+        if _capturing() and _contains_proxy(grid):
+            raise GraphCaptureError(
+                "a raw Triton launch cannot be captured inside "
+                "tensorplay.compile; define the launch inside "
+                "tensorplay.library.triton_op and call that operator "
+                "instead"
+            )
+        bound = kernel[grid]
 
         def launcher(*args: Any, **kwargs: Any) -> Any:
-            if _contains_proxy(grid, args, kwargs):
+            if _capturing() and _contains_proxy(args, kwargs):
                 raise GraphCaptureError(
                     "a raw Triton launch cannot be captured inside "
                     "tensorplay.compile; define the launch inside "
                     "tensorplay.library.triton_op and call that operator "
                     "instead"
                 )
-            return kernel[grid](*args, **kwargs)
+            if _fast_device_key is not None:
+                if _fast_device_key(*args) == "meta" or (
+                    kwargs and _has_meta_tensor((), kwargs)
+                ):
+                    return None
+            elif _has_meta_tensor(args, kwargs):
+                # Inside FakeTensorMode / meta metadata propagation, skip the
+                # real GPU launch so the enclosing triton_op body's tensor
+                # allocations (e.g. tp.empty_like) automatically infer output
+                # shapes/dtypes without requiring a separate register_fake.
+                return None
+            return bound(*args, **kwargs)
 
-        launcher.__name__ = getattr(kernel, "__name__", "triton_kernel")
         return launcher
 
 
@@ -1140,14 +1625,7 @@ def wrap_triton(kernel: Any) -> TritonKernelWrapper:
 
     if isinstance(kernel, TritonKernelWrapper):
         return kernel
-    is_jit_function = False
-    try:
-        from triton.runtime.jit import JITFunction
-
-        is_jit_function = isinstance(kernel, JITFunction)
-    except ImportError:
-        is_jit_function = False
-    if not is_jit_function and not hasattr(kernel, "__getitem__"):
+    if not hasattr(kernel, "__getitem__"):
         raise TypeError(
             "wrap_triton expects a @triton.jit kernel (JITFunction) or a "
             f"grid-indexable launcher, got {type(kernel)!r}"
@@ -1180,13 +1658,21 @@ class TileLangKernelWrapper:
         return TileLangKernelWrapper(bound)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        if _contains_proxy(args, kwargs):
+        if _capturing() and _contains_proxy(args, kwargs):
             raise GraphCaptureError(
                 "a raw TileLang launch cannot be captured inside "
                 "tensorplay.compile; define the launch inside "
                 "tensorplay.library.tile_lang_op and call that operator "
                 "instead"
             )
+        if _fast_device_key is not None:
+            if _fast_device_key(*args) == "meta" or (
+                kwargs and _has_meta_tensor((), kwargs)
+            ):
+                return None
+        elif _has_meta_tensor(args, kwargs):
+            # Skip GPU kernel launch under FakeTensorMode / meta evaluation.
+            return None
         return self.kernel(*args, **kwargs)
 
 
@@ -1594,19 +2080,43 @@ def _opcheck_test_schema(
             )
 
 
+def _to_meta_value(value: Any) -> Any:
+    if isinstance(value, tensorplay.Tensor):
+        if value.device.type == "meta":
+            return value
+        out = tensorplay.empty(list(value.shape), dtype=value.dtype, device="meta")
+        if tuple(out.stride()) != tuple(value.stride()) or value.storage_offset() != 0:
+            out = out.as_strided(
+                list(value.shape), list(value.stride()), int(value.storage_offset())
+            )
+        return out
+    if isinstance(value, (list, tuple)):
+        return type(value)(_to_meta_value(v) for v in value)
+    if isinstance(value, dict):
+        return {k: _to_meta_value(v) for k, v in value.items()}
+    return value
+
+
 def _opcheck_test_faketensor(
     op_def: CustomOpDef,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> None:
     fake_fn = op_def._fake_fn
-    if fake_fn is None:
+    if fake_fn is None and not (op_def._is_triton_op or op_def._is_tile_lang_op):
         raise AssertionError(
             f"{op_def.name}: no fake kernel registered; register one with "
             "register_fake so compilers can propagate metadata"
         )
     real_out = _flatten_tensors(op_def(*args, **kwargs))
-    fake_out = _flatten_tensors(fake_fn(*args, **kwargs))
+    meta_args = tuple(_to_meta_value(a) for a in args)
+    meta_kwargs = {k: _to_meta_value(v) for k, v in kwargs.items()}
+    if fake_fn is not None:
+        with _enter_custom_op_ctx(op_def):
+            fake_out = _flatten_tensors(fake_fn(*meta_args, **meta_kwargs))
+    else:
+        # Auto-fake path for triton_op / tile_lang_op on meta tensors!
+        fake_out = _flatten_tensors(op_def._eager_call(meta_args, meta_kwargs))
     if len(real_out) != len(fake_out):
         raise AssertionError(
             f"{op_def.name}: fake kernel returned {len(fake_out)} tensor(s) "
@@ -1623,7 +2133,9 @@ def _opcheck_test_faketensor(
                 f"{op_def.name}: output {i} dtype mismatch "
                 f"(real {real.dtype} vs fake {fake.dtype})"
             )
-        if str(real.device) != str(fake.device):
+        # Fake tensors created on meta inherit meta device unless fake_fn
+        # explicitly preserved real device; accept either meta or exact match.
+        if fake.device.type != "meta" and str(real.device) != str(fake.device):
             raise AssertionError(
                 f"{op_def.name}: output {i} device mismatch "
                 f"(real {real.device} vs fake {fake.device})"
@@ -1723,6 +2235,9 @@ def _opcheck_test_aot_dispatch_dynamic(
     op_def: CustomOpDef,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
+    *,
+    atol: float | None = None,
+    rtol: float | None = None,
 ) -> None:
     from tensorplay.graph import Tracer
 
@@ -1745,8 +2260,13 @@ def _opcheck_test_aot_dispatch_dynamic(
             f"{op_def.name}: captured graph returned {len(compiled_out)} "
             f"tensor(s), eager returned {len(eager_out)}"
         )
+    allclose_kw: dict[str, float] = {}
+    if rtol is not None:
+        allclose_kw["rtol"] = float(rtol)
+    if atol is not None:
+        allclose_kw["atol"] = float(atol)
     for i, (want, got) in enumerate(zip(eager_out, compiled_out)):
-        if not bool(tensorplay.allclose(want, got)):
+        if not bool(tensorplay.allclose(want, got, **allclose_kw)):
             raise AssertionError(
                 f"{op_def.name}: compiled output {i} diverges from eager"
             )
@@ -1789,7 +2309,6 @@ def opcheck(
     Returns the failure mapping; empty means all checks passed.
     """
 
-    del atol, rtol  # accepted for signature compatibility; comparisons are exact
     op_def = _resolve_op(op)
     kwargs = dict(kwargs or {})
     if isinstance(test_utils, str):
@@ -1808,7 +2327,10 @@ def opcheck(
     for name in selected:
         checker = _OPCHECK_TESTS[name]
         try:
-            checker(op_def, args, kwargs)
+            if name == "test_aot_dispatch_dynamic":
+                checker(op_def, args, kwargs, atol=atol, rtol=rtol)
+            else:
+                checker(op_def, args, kwargs)
         except Exception as exc:  # noqa: BLE001 - reported, not raised
             failures[name] = f"{type(exc).__name__}: {exc}"
     if failures and raise_exception:
@@ -1923,18 +2445,38 @@ class Library:
 
         return wrapper(fn) if fn is not None else wrapper
 
-    def fallback(self, kind: str) -> None:
+    def fallback(
+        self,
+        fn: Callable[..., Any],
+        dispatch_key: str = "",
+        *,
+        with_keyset: bool = False,
+    ) -> None:
+        """Register a fallback handler (or ``fallthrough_kernel``) for this library.
+
+        When an operator in ``self.ns`` (or any namespace when ``self.ns == "_"``)
+        has no concrete or composite kernel for ``dispatch_key``, ``fn`` is
+        invoked as ``fn(op_def, *args, **kwargs)``.  Passing
+        :func:`fallthrough_kernel` marks the dispatch key as pass-through.
         """
 
-        TensorPlay's dispatcher has no per-key fallthrough table, so this
-        of silently mis-dispatching.
-        """
-
-        raise NotImplementedError(
-            "Library.fallback is not supported: TensorPlay's dispatcher has "
-            "no per-dispatch-key fallthrough table (kind="
-            f"{kind!r})"
+        del with_keyset
+        if not callable(fn):
+            raise TypeError(f"fallback handler must be callable, got {type(fn)!r}")
+        if not isinstance(dispatch_key, str):
+            raise TypeError(
+                f"dispatch_key must be a str, got {type(dispatch_key)!r}"
+            )
+        key: str | None = (
+            None
+            if not dispatch_key or dispatch_key in _COMPOSITE_KEYS
+            else _device_key(dispatch_key)
         )
+        with _LOCK:
+            _NAMESPACE_FALLBACKS[(self.ns, key)] = fn
+            for op_def in _OP_REGISTRY.values():
+                if self.ns == "_" or op_def._namespace == self.ns:
+                    op_def._kernel_cache.clear()
 
     def __repr__(self) -> str:
         return f"<Library ns={self.ns!r} kind={self.kind}>"

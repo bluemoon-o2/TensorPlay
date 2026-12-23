@@ -256,20 +256,34 @@ def mm_args(
     transposed copy -- so the flag is here rather than at each call site.
     """
 
+    from ..ir import ExternKernel
+
+    if hasattr(mat1, "realize") and not isinstance(mat1, (int, float)):
+        mat1 = ExternKernel.realize_input(mat1)
+    if hasattr(mat2, "realize") and not isinstance(mat2, (int, float)):
+        mat2 = ExternKernel.realize_input(mat2)
+
     m = k1 = k2 = n = 0
     left = list(mat1.get_size()) if hasattr(mat1, "get_size") else []
     right = list(mat2.get_size()) if hasattr(mat2, "get_size") else []
     if len(left) >= 2:
-        m, k1 = _extent_of(left[-2]), _extent_of(left[-1])
+        m, k1 = left[-2], left[-1]
     if mat2_transposed:
         if len(right) >= 2:
-            n, k2 = _extent_of(right[-2]), _extent_of(right[-1])
+            n, k2 = right[-2], right[-1]
     else:
         if len(right) >= 2:
-            k2, n = _extent_of(right[-2]), _extent_of(right[-1])
+            k2, n = right[-2], right[-1]
     if use_4x2_dim:
         k2 = k2 * 2
-    k = k1 if k1 == k2 else min(k1, k2)
+    if k1 == k2:
+        k = k1
+    elif isinstance(k1, (int, sympy.Integer)) and not isinstance(k2, (int, sympy.Integer)):
+        k = k1
+    elif isinstance(k2, (int, sympy.Integer)) and not isinstance(k1, (int, sympy.Integer)):
+        k = k2
+    else:
+        k = k1
     if layout is None:
         from ..ir import FixedLayout
         from ..loops import V
@@ -283,8 +297,9 @@ def mm_args(
         # is settled here, and settled in the order the elements lie in, which
         # is the order the kernel writes them in.
         layout = FixedLayout(device, dtype, (m, n))
-        if V.graph is not None:
-            V.graph.sizevars.check_equals_and_simplify(k1, k2)
+        if V.graph is not None and not V.graph.sizevars.statically_known_equals(k1, k2):
+            if not V.graph.sizevars.evaluate_expr(sympy.Eq(k1, k2)):
+                raise AssertionError(f"mm inner dims do not match: {k1} != {k2}")
     elif out_dtype is not None:
         raise AssertionError("out_dtype is ignored if layout is specified.")
     if others:
@@ -723,12 +738,18 @@ def use_triton_tma_template(
     addressed by one however large it is.
     """
 
+    major, _ = device_capability()
+    if major < 9:
+        return False
     if not all((len(m.get_size()) == 2 for m in matrices)):
         return False
     if not all((descriptor_extents_fit(m.get_size()) for m in matrices)):
         return False
     sizes = [m.get_size() for m in matrices]
-    strides = [m.get_stride() for m in matrices]
+    try:
+        strides = [m.get_stride() for m in matrices]
+    except NotImplementedError:
+        return False
     return descriptor_form(sizes, strides) is not None
 
 

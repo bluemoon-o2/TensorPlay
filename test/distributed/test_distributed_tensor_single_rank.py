@@ -74,7 +74,7 @@ def test_placement_base_requires_a_concrete_kind():
     with pytest.raises(RuntimeError, match="concrete placement"):
         hash(placement)
     with pytest.raises(RuntimeError, match="concrete placement"):
-        placement.__fx_repr__()
+        placement.__graph_repr__()
 
 
 def test_replicate_has_no_extra_state():

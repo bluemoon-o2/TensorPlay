@@ -88,8 +88,10 @@ __all__ = [
     "disallow_in_graph",
     "disable",
     "disable_capture",
+    "eval_frame",
     "export",
     "get_default_backend",
+    "graph_break",
     "InvalidBackend",
     "is_compiling",
     "is_exporting",
@@ -1444,6 +1446,171 @@ def get_backend_capabilities(backend: str | Callable[..., Any]) -> Any:
     from tensorplay.compiler._core.registry import get_backend_capabilities as _get
 
     return _get(backend)
+
+
+def graph_break(reason: str | None = None) -> None:
+    """Explicitly split the captured graph at this point.
+
+    Outside compilation this is a no-op.  Under ``fullgraph=False`` the region
+    splitter compiles the pure tensor computations before and after this point
+    as independent subgraphs.  Under ``fullgraph=True`` it raises
+    :class:`GraphCaptureError`.
+    """
+
+    from tensorplay.graph.frame_frontend import graph_break as _graph_break
+
+    _graph_break(reason=reason)
+
+
+class _EvalFrameContext:
+    """PEP 523 CPython native frame evaluation context manager and decorator."""
+
+    def __init__(
+        self,
+        *,
+        backend: str | Callable[..., Any] | None = None,
+        dynamic: bool | None = None,
+        fullgraph: bool = False,
+        mode: str | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> None:
+        self._backend = backend
+        self._dynamic = dynamic
+        self._fullgraph = fullgraph
+        self._mode = mode
+        self._options = dict(options) if options is not None else None
+        self._compiled_map: dict[int, Any] = {}
+        self._prev_cb: Any = None
+        self._lock = threading.RLock()
+
+    def _compile_and_register(self, fn: types.FunctionType, args: tuple[Any, ...]) -> Any:
+        import tensorplay
+        from tensorplay._C import _frame_eval as _fe
+        from tensorplay.compiler._core.api import _grad_state_component, _state_roots
+        from tensorplay.compiler._core.guards import (
+            build_fast_frame_guard,
+            has_active_backend_guard,
+        )
+
+        # In whole-program mode, leave pure non-tensor Python helpers untouched.
+        has_tensor = any(isinstance(a, tensorplay.Tensor) for a in args)
+        if not has_tensor:
+            return fn(*args)
+
+        code_key = id(fn.__code__)
+        with self._lock:
+            wrapper = self._compiled_map.get(code_key)
+            if wrapper is None:
+                wrapper = compile(
+                    fn,
+                    backend=self._backend,
+                    dynamic=self._dynamic,
+                    fullgraph=self._fullgraph,
+                    mode=self._mode,
+                    options=self._options,
+                )
+                self._compiled_map[code_key] = wrapper
+
+        result = wrapper(*args)
+
+        # Register the compiled artifact directly in fn.__code__'s co_extra so
+        # steady-state calls dispatch in C++ with zero Python wrapper frames!
+        inner = getattr(wrapper, "_tensorplay_dispatcher", wrapper)
+        cache = getattr(inner, "_tensorplay_cache", None)
+        if cache:
+            artifact = next(reversed(cache.values()))
+            if not has_active_backend_guard(artifact):
+                grad_state = _grad_state_component()
+                if len(grad_state) < 2 or grad_state[1] is False:
+                    dyn = bool(getattr(inner, "_tensorplay_dynamic", False))
+                    guard = build_fast_frame_guard(
+                        fn,
+                        args,
+                        dynamic=dyn,
+                        grad_mode=1 if grad_state[0] else 0,
+                        state_roots_fn=_state_roots,
+                    )
+                    if guard is not None:
+                        _fe.register_code_entry(fn, guard, artifact)
+        return result
+
+    def __call__(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        from tensorplay._C import _frame_eval as _fe
+
+        if not _fe.is_supported():
+            return compile(
+                fn,
+                backend=self._backend,
+                dynamic=self._dynamic,
+                fullgraph=self._fullgraph,
+                mode=self._mode,
+                options=self._options,
+            )
+        target = fn.forward if hasattr(fn, "forward") and callable(fn.forward) else fn
+        if isinstance(target, types.MethodType):
+            target = target.__func__
+        if not isinstance(target, types.FunctionType):
+            return compile(
+                fn,
+                backend=self._backend,
+                dynamic=self._dynamic,
+                fullgraph=self._fullgraph,
+                mode=self._mode,
+                options=self._options,
+            )
+        _fe.set_code_miss_callback(target, self._compile_and_register)
+        return fn
+
+    def __enter__(self) -> "_EvalFrameContext":
+        from tensorplay._C import _frame_eval as _fe
+
+        if _fe.is_supported():
+            self._prev_cb = _fe.enter_eval_context(self._compile_and_register)
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        from tensorplay._C import _frame_eval as _fe
+
+        if _fe.is_supported():
+            _fe.exit_eval_context(self._prev_cb)
+            self._prev_cb = None
+
+
+def eval_frame(
+    fn: Callable[..., Any] | None = None,
+    *,
+    backend: str | Callable[..., Any] | None = None,
+    dynamic: bool | None = None,
+    fullgraph: bool = False,
+    mode: str | None = None,
+    options: dict[str, Any] | None = None,
+) -> Any:
+    """Enable native C++ PEP 523 frame evaluation for a function or block.
+
+    Can be used either as a decorator::
+
+        @tp.compiler.eval_frame(backend="stax")
+        def fn(x):
+            return x * 2 + 1
+
+    (returning the original unwrapped function with zero Python wrapper
+    overhead), or as a context manager intercepting user tensor functions
+    called inside the block::
+
+        with tp.compiler.eval_frame(backend="stax"):
+            y = helper_a(x) + helper_b(x)
+    """
+
+    ctx = _EvalFrameContext(
+        backend=backend,
+        dynamic=dynamic,
+        fullgraph=fullgraph,
+        mode=mode,
+        options=options,
+    )
+    if fn is not None:
+        return ctx(fn)
+    return ctx
 
 
 def list_mode_options(mode: str | None = None) -> dict[str, Any]:

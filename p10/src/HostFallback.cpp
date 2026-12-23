@@ -26,7 +26,7 @@ std::unordered_map<std::string, int64_t>& counts() {
 }
 
 template <typename T>
-void stage_slot(std::any& slot, Home& home) {
+void stage_slot(BoxedValue& slot, Home& home) {
     slot = Staged<T>::stage(boxed::read<T>(slot), home);
 }
 
@@ -89,15 +89,15 @@ void host_fallback(const OperatorHandle& handle, DispatchKey, BoxedStack& stack)
         written.write_back();
     }
     for (auto& slot : staged) {
-        if (auto* ref = std::any_cast<std::reference_wrapper<Tensor>>(&slot)) {
+        if (auto* ref = boxed::any_cast<std::reference_wrapper<Tensor>>(&slot)) {
             auto it = std::find_if(borrows.begin(), borrows.end(), [&](const auto& pair) {
                 return &pair.second == &ref->get();
             });
             TP_CHECK(it != borrows.end(), "unexpected host fallback alias for ", handle.name());
             slot = std::ref(*it->first);
-        } else if (auto* tensor = std::any_cast<Tensor>(&slot)) {
+        } else if (auto* tensor = boxed::any_cast<Tensor>(&slot)) {
             *tensor = tensor_to_home(*tensor, home, written);
-        } else if (auto* list = std::any_cast<std::vector<Tensor>>(&slot)) {
+        } else if (auto* list = boxed::any_cast<std::vector<Tensor>>(&slot)) {
             *list = result_to_home(std::move(*list), home, written);
         }
     }
@@ -148,6 +148,85 @@ int register_host_fallbacks(DispatchKey key) {
     }
     return count;
 }
+
+namespace {
+// Populate first-class OperatorSchema metadata on the Dispatcher at load time
+// from the generated HostFallbackSchemas table so schema introspection, alias
+// and mutability queries work out of the box across thousands of operators.
+struct RegisterGeneratedSchemas {
+    RegisterGeneratedSchemas() {
+        auto& dispatcher = Dispatcher::singleton();
+        for (const auto& entry : detail::host_schemas) {
+            OperatorSchema schema;
+            schema.name = entry.name;
+            const auto dot = schema.name.find('.');
+            if (dot == std::string::npos) {
+                schema.base_name = schema.name;
+            } else {
+                schema.base_name = schema.name.substr(0, dot);
+                schema.overload_name = schema.name.substr(dot + 1);
+            }
+            schema.is_inplace = !schema.base_name.empty() && schema.base_name.back() == '_';
+            schema.is_out = (schema.overload_name == "out" ||
+                             (schema.overload_name.size() >= 4 &&
+                              schema.overload_name.compare(schema.overload_name.size() - 4, 4, "_out") == 0));
+            schema.args.reserve(entry.args.size());
+            size_t arg_idx = 0;
+            for (detail::HostArg kind : entry.args) {
+                SchemaArg arg;
+                arg.name = "arg" + std::to_string(arg_idx++);
+                switch (kind) {
+                    case detail::HostArg::Plain:
+                        arg.type_name = "ScalarOrPlain";
+                        break;
+                    case detail::HostArg::Tensor:
+                        arg.type_name = "Tensor";
+                        arg.is_tensor = true;
+                        break;
+                    case detail::HostArg::WriteTensor:
+                        arg.type_name = "Tensor(a!)";
+                        arg.is_tensor = true;
+                        arg.is_mutable = true;
+                        schema.has_aliasing = true;
+                        break;
+                    case detail::HostArg::OptionalTensor:
+                        arg.type_name = "Tensor?";
+                        arg.is_tensor = true;
+                        arg.is_optional = true;
+                        break;
+                    case detail::HostArg::List:
+                        arg.type_name = "Tensor[]";
+                        arg.is_tensor = true;
+                        arg.is_list = true;
+                        break;
+                    case detail::HostArg::WriteList:
+                        arg.type_name = "Tensor(a!)[]";
+                        arg.is_tensor = true;
+                        arg.is_mutable = true;
+                        arg.is_list = true;
+                        schema.has_aliasing = true;
+                        break;
+                    case detail::HostArg::OptionalList:
+                        arg.type_name = "Tensor?[]";
+                        arg.is_tensor = true;
+                        arg.is_optional = true;
+                        arg.is_list = true;
+                        break;
+                    case detail::HostArg::Device:
+                        arg.type_name = "Device";
+                        break;
+                    case detail::HostArg::OptionalDevice:
+                        arg.type_name = "Device?";
+                        arg.is_optional = true;
+                        break;
+                }
+                schema.args.push_back(std::move(arg));
+            }
+            dispatcher.registerSchema(std::move(schema));
+        }
+    }
+} register_generated_schemas;
+} // namespace
 
 } // namespace cpu_fallback
 } // namespace tensorplay

@@ -347,14 +347,16 @@ void Engine::compute_dependencies(Node* root, GraphTask& task, uint64_t min_topo
         }
         for (const auto& edge : fn->next_edges()) {
             if (auto next_ptr = edge.function.get()) {
-                states[next_ptr].remaining_deps += 1;
+                auto& st = states[next_ptr];
+                st.total_deps += 1;
+                st.remaining_deps.store(st.total_deps, std::memory_order_relaxed);
                 if (EngineTrace::level() >= 2) {
                     char from[128], to[128];
                     EngineTrace::node_label(from, sizeof(from), fn);
                     EngineTrace::node_label(to, sizeof(to), next_ptr);
                     EngineTrace::emit(
                         task.trace_id_, "dep  %s -> %s (count=%d)",
-                        from, to, states[next_ptr].remaining_deps);
+                        from, to, st.total_deps);
                 }
                 const bool was_inserted = nodes_in_graph.insert(next_ptr).second;
                 if (was_inserted) {
@@ -490,11 +492,12 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs)
             ? inputs.opt_overridden_consumer_stream
             : func->stream();
 #ifdef USE_CUDA
+    const int node_device = inputs.device_index();
     cuda::OptionalStreamGuard parent_stream_guard(opt_parent_stream);
     // The node runs on the stream just switched to, which need not be the one
     // this thread was on.  It is noted here for the same reason as the other:
     // while the graph is certain to still be there.
-    if (const int node_device = inputs.device_index(); node_device >= 0) {
+    if (node_device >= 0) {
         task.note_cuda_stream(cuda::getCurrentCUDAStream(node_device));
     }
     for (size_t pos = 0; pos < inputs.ready_events.size(); ++pos) {
@@ -699,47 +702,65 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs)
 
         if (!next.is_valid()) continue;
 
-        // Check if the next function is ready to be computed. The dependency
-        // counters and not_ready buffers are shared across workers, so all
-        // bookkeeping happens under the task mutex.
-        bool is_ready = false;
+        // task.not_ready_ is frozen after compute_dependencies(), so lookup
+        // requires no global lock.  Single-producer nodes bypass locking
+        // completely; multi-producer nodes synchronize only on their own
+        // per-node mutex so concurrent workers never block each other.
+        auto it = task.not_ready_.find(next.function.get());
+        if (it == task.not_ready_.end()) {
+            TP_THROW(RuntimeError, "dependency not found for node ", func->sequence_nr());
+        }
+        auto& state = it->second;
         std::optional<ReadyQueue::NodeTask> pending;
-        {
-            std::lock_guard<std::mutex> lock(task.mutex_);
-            auto it = task.not_ready_.find(next.function.get());
-            if (it == task.not_ready_.end()) {
-                TP_THROW(RuntimeError, "dependency not found for node ", func->sequence_nr());
+        if (state.total_deps == 1) {
+            bool should_run = true;
+            if (!exec_info_.empty()) {
+                auto it2 = exec_info_.find(next.function.get());
+                if (it2 == exec_info_.end() || !it2->second.should_execute()) {
+                    should_run = false;
+                }
             }
-            auto& state = it->second;
-            if (--state.remaining_deps == 0) {
-                is_ready = true;
+            if (should_run) {
+                InputBuffer buf(next.function->num_inputs());
+                buf.add(
+                    next.input_nr,
+                    std::move(output),
+                    opt_parent_stream,
+                    next.function->stream(),
+                    next.function.get(),
+                    task.grad_mode_);
+                pending.emplace(next.function, std::move(buf), &task);
             }
-
-            // Skip functions that aren't supposed to be executed.  The
-            // check runs on the first delivery only: a skipped node never
-            // receives a buffer, so later deliveries mirror this decision.
-            if (state.buffer.buffer.empty()) {
-                if (!exec_info_.empty()) {
-                    auto it2 = exec_info_.find(next.function.get());
-                    if (it2 == exec_info_.end() || !it2->second.should_execute()) {
-                        continue;
+        } else {
+            std::lock_guard<std::mutex> lock(state.node_mutex);
+            if (!state.skip) {
+                if (state.buffer.buffer.empty()) {
+                    if (!exec_info_.empty()) {
+                        auto it2 = exec_info_.find(next.function.get());
+                        if (it2 == exec_info_.end() || !it2->second.should_execute()) {
+                            state.skip = true;
+                        }
+                    }
+                    if (!state.skip) {
+                        state.buffer = InputBuffer(next.function->num_inputs());
                     }
                 }
-                // First gradient for this function: size the buffer to the
-                // node's input arity so apply() always sees exactly that many
-                // slots even when some arrivals are undefined.
-                state.buffer = InputBuffer(next.function->num_inputs());
-            }
-            state.buffer.add(
-                next.input_nr,
-                std::move(output),
-                opt_parent_stream,
-                next.function->stream(),
-                next.function.get(),
-                task.grad_mode_);
-            if (is_ready) {
-                pending.emplace(next.function, std::move(state.buffer), &task);
-                task.not_ready_.erase(it);
+                if (!state.skip) {
+                    state.buffer.add(
+                        next.input_nr,
+                        std::move(output),
+                        opt_parent_stream,
+                        next.function->stream(),
+                        next.function.get(),
+                        task.grad_mode_);
+                    if (state.remaining_deps.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        pending.emplace(next.function, std::move(state.buffer), &task);
+                    }
+                } else {
+                    state.remaining_deps.fetch_sub(1, std::memory_order_relaxed);
+                }
+            } else {
+                state.remaining_deps.fetch_sub(1, std::memory_order_relaxed);
             }
         }
         if (pending.has_value()) {
@@ -764,7 +785,16 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs)
     }
 
     if (!task.keep_graph_) {
-        task.defer_release(func);
+#ifdef USE_CUDA
+        if (node_device < 0 && !opt_parent_stream.has_value() &&
+            !task.has_cuda_work_.load(std::memory_order_acquire)) {
+            func->release_variables();
+        } else {
+            task.defer_release(func);
+        }
+#else
+        func->release_variables();
+#endif
     }
 
     if (task.task_completed()) {

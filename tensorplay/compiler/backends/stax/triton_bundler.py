@@ -138,7 +138,7 @@ class TritonBundler:
             return False
         from . import config
 
-        if (b := config.bundle_triton_into_fx_graph_cache) is not None:
+        if (b := config.bundle_triton_into_graph_cache) is not None:
             return b
         return False
 

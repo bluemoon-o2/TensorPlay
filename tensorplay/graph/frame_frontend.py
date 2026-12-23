@@ -31,6 +31,7 @@ import ast
 import builtins
 import collections
 import contextlib
+import contextvars
 import inspect
 import io
 import operator
@@ -136,6 +137,82 @@ _PURE_BUILTINS = frozenset(
         builtins.zip,
     }
 )
+
+
+_fullgraph_mode: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_tp_fullgraph_mode", default=False
+)
+_active_graph_tracer: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "_tp_active_graph_tracer", default=None
+)
+
+
+class _GraphBreakMarker:
+    """Graph IR marker emitted by :func:`tensorplay.compiler.graph_break`."""
+
+    __slots__ = ("reason", "__name__")
+
+    def __init__(self, reason: str | None = None) -> None:
+        self.reason = reason
+        self.__name__ = "graph_break"
+
+    def __call__(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def __repr__(self) -> str:
+        if self.reason:
+            return f"GraphBreak({self.reason!r})"
+        return "GraphBreak()"
+
+
+class _EffectMarker:
+    """Chronological side-effect marker kept inside break-partitioned graphs."""
+
+    __slots__ = ("action_index", "action", "__name__")
+
+    def __init__(self, action_index: int, action: Any) -> None:
+        self.action_index = action_index
+        self.action = action
+        self.__name__ = f"effect_{action_index}"
+
+    def __call__(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def __repr__(self) -> str:
+        return f"EffectMarker({self.action_index})"
+
+
+def graph_break(reason: str | None = None) -> None:
+    """Explicitly partition the compiled graph at this point.
+
+    Outside compilation this is a zero-cost no-op.  Inside ``tp.compile(...,
+    fullgraph=False)`` it forces the region splitter to compile the pure tensor
+    computations before and after this point as independent subgraphs.  Inside
+    ``fullgraph=True`` it raises :class:`GraphCaptureError`.
+    """
+
+    tracer = _active_graph_tracer.get()
+    if tracer is None or _capture_disabled.get():
+        return None
+    if _fullgraph_mode.get():
+        detail = f" ({reason})" if reason else ""
+        raise GraphCaptureError(
+            f"graph break requested via tensorplay.compiler.graph_break(){detail} "
+            "under fullgraph=True"
+        )
+    marker = _GraphBreakMarker(reason=reason)
+    node = tracer.graph.create_node(
+        "call_function",
+        marker,
+        (),
+        {},
+        name="graph_break",
+    )
+    _apply_preserved_node_meta(node)
+    node.meta["side_effect"] = True
+    node.meta["is_impure"] = True
+    node.meta["tp_sample_is_tensor"] = True
+    return None
 
 
 class _OpaqueCall:
@@ -620,6 +697,7 @@ class _FrameRuntime:
         self._transformed: dict[int, Any] = {}
         self._originals: dict[int, Any] = {}
         self._state_containers: set[int] = set()
+        self._opaque_samples: dict[str, Any] = {}
         self._used_opaque = False
         self._lock = threading.RLock()
         self._finalized = False
@@ -802,8 +880,31 @@ class _FrameRuntime:
             raise RuntimeError(
                 "side-effecting call needs concrete examples for every argument"
             )
+        action_index = len(self.actions)
         action = _Action(target, spec_args, spec_kwargs, executed=True)
         self.actions.append(action)
+        if self.tracer is not None and not _capture_disabled.get():
+            refs: list[_NodeRef] = []
+            _collect_node_refs(spec_args, refs)
+            _collect_node_refs(spec_kwargs, refs)
+            seen_nodes: list[Node] = []
+            seen_ids: set[int] = set()
+            for ref in refs:
+                if id(ref.node) not in seen_ids:
+                    seen_ids.add(id(ref.node))
+                    seen_nodes.append(ref.node)
+            marker = _EffectMarker(action_index, action)
+            eff_node = self.tracer.graph.create_node(
+                "call_function",
+                marker,
+                tuple(seen_nodes),
+                {},
+                name=f"effect_{action_index}",
+            )
+            _apply_preserved_node_meta(eff_node)
+            eff_node.meta["side_effect"] = True
+            eff_node.meta["is_impure"] = True
+            eff_node.meta["tp_sample_is_tensor"] = True
 
         if feedback:
             # Mutations feed later reads in the frame, so they act on the
@@ -871,6 +972,10 @@ class _FrameRuntime:
         tracer = self.tracer
         if _capture_disabled.get():
             raise RuntimeError("cannot record a fallback call while capture is off")
+        if _fullgraph_mode.get():
+            raise GraphCaptureError(
+                f"graph break on opaque callable {target!r} under fullgraph=True"
+            )
         self._used_opaque = True
         graph_target = _OpaqueCall(target, convert_tensor=convert_tensor)
         graph_args = tracer.create_arg(args)
@@ -883,8 +988,12 @@ class _FrameRuntime:
             name=getattr(target, "__name__", None) or type(target).__name__,
         )
         _apply_preserved_node_meta(node)
+        node.meta["side_effect"] = True
+        node.meta["is_impure"] = True
+        node.meta["tp_sample_is_tensor"] = isinstance(sample_output, tensorplay.Tensor)
         proxy = Proxy(node, tracer)
         tracer._node_samples[node.name] = sample_output
+        self._opaque_samples[node.name] = sample_output
         node.meta["val"] = sample_output
         return proxy
 
@@ -973,6 +1082,48 @@ class _FrameRuntime:
             return
         self._materialize_side_effects()
         graph = graph_module.graph
+
+        # Stamp sample tensor-ness before tracer._node_samples is cleared so
+        # region_splitter knows exact Tensor vs non-Tensor break boundaries.
+        node_samples = getattr(self.tracer, "_node_samples", None)
+        if node_samples:
+            for node in graph.nodes:
+                if "tp_sample_is_tensor" not in node.meta and node.name in node_samples:
+                    sample_val = node_samples[node.name]
+                    node.meta["tp_sample_is_tensor"] = isinstance(
+                        sample_val,
+                        (tensorplay.Tensor, int, float, bool, type(None)),
+                    )
+
+        from .region_splitter import has_graph_breaks
+
+        if has_graph_breaks(graph_module):
+            # Keep _EffectMarker nodes in their exact chronological positions
+            # so region_splitter interleaves them faithfully between subgraphs
+            # and breaks.  Save captured node samples so opaque calls are not
+            # re-executed during compilation or on the first runtime call.
+            self.extra_count = 0
+            self.extra_nodes = []
+            self._finalized = True
+            graph_module.meta["frontend"] = "frame"
+            graph_module.meta["has_graph_breaks"] = True
+            graph_module.meta["frame_actions"] = list(self.actions)
+            if node_samples or self._opaque_samples:
+                merged_samples = dict(node_samples or {})
+                merged_samples.update(self._opaque_samples)
+                graph_module.meta["_capture_node_samples"] = merged_samples
+                self._opaque_samples.clear()
+            if self.actions:
+                graph_module.meta["frame_action_count"] = len(self.actions)
+            self.tracer = None
+            return
+
+        # Pure single-graph path: strip chronological _EffectMarker nodes and
+        # use the trailing-action fast path so the backend fuses the full graph.
+        for node in list(graph.nodes):
+            if node.op == "call_function" and isinstance(node.target, _EffectMarker):
+                graph.erase_node(node)
+
         node_by_name = {node.name: node for node in graph.nodes}
         ordered: dict[str, _NodeRef] = {}
         for action in self.actions:
@@ -1012,6 +1163,8 @@ class _FrameRuntime:
         self.tracer = None
 
     def wrap_compiled(self, compiled: Callable[..., Any]) -> Callable[..., Any]:
+        if getattr(compiled, "_tensorplay_segmented", False):
+            return compiled
         if not self.actions and self.extra_count == 0:
             return compiled
         return _FrameCompiled(compiled, list(self.actions), self.extra_count)

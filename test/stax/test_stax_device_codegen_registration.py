@@ -38,11 +38,11 @@ def test_an_out_of_tree_device_publishes_what_its_work_is_written_through(
     scheduling = object()
     wrapper_codegen = object()
     cpp_wrapper_codegen = object()
-    fx_wrapper_codegen = object()
+    graph_wrapper_codegen = object()
     out_of_tree_device.Scheduling = scheduling
     out_of_tree_device.PythonWrapperCodegen = wrapper_codegen
     out_of_tree_device.CppWrapperCodegen = cpp_wrapper_codegen
-    out_of_tree_device.WrapperFxCodegen = fx_wrapper_codegen
+    out_of_tree_device.WrapperGraphCodegen = graph_wrapper_codegen
 
     codegen.init_backend_registration()
 
@@ -50,7 +50,7 @@ def test_an_out_of_tree_device_publishes_what_its_work_is_written_through(
     assert entry.scheduling is scheduling
     assert entry.wrapper_codegen is wrapper_codegen
     assert entry.cpp_wrapper_codegen is cpp_wrapper_codegen
-    assert entry.fx_wrapper_codegen is fx_wrapper_codegen
+    assert entry.graph_wrapper_codegen is graph_wrapper_codegen
 
 
 def test_an_out_of_tree_device_without_hooks_stays_unregistered(out_of_tree_device):

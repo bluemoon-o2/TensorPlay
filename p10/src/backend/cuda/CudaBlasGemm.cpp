@@ -70,6 +70,7 @@ struct GemmKey {
     int device;
     bool has_bias;
     bool other_transposed;
+    bool self_transposed;
     // the plan bakes the compute type into its descriptor; a precision
     // switch must not reuse a plan built under the other mode
     bool tf32;
@@ -78,7 +79,8 @@ struct GemmKey {
     bool operator==(const GemmKey& o) const {
         return dtype == o.dtype && m == o.m && n == o.n && k == o.k &&
                device == o.device && has_bias == o.has_bias &&
-               other_transposed == o.other_transposed && tf32 == o.tf32 &&
+               other_transposed == o.other_transposed &&
+               self_transposed == o.self_transposed && tf32 == o.tf32 &&
                fp16acc == o.fp16acc;
     }
 };
@@ -92,6 +94,7 @@ struct GemmKeyHash {
         h ^= std::hash<int>()(k.device) + 0x9e3779b9 + (h << 6) + (h >> 2);
         h ^= std::hash<bool>()(k.has_bias) + 0x9e3779b9 + (h << 6) + (h >> 2);
         h ^= std::hash<bool>()(k.other_transposed) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<bool>()(k.self_transposed) + 0x9e3779b9 + (h << 6) + (h >> 2);
         h ^= std::hash<bool>()(k.tf32) + 0x9e3779b9 + (h << 6) + (h >> 2);
         h ^= std::hash<bool>()(k.fp16acc) + 0x9e3779b9 + (h << 6) + (h >> 2);
         return h;
@@ -108,8 +111,11 @@ struct GemmPlan {
     cublasLtMatmulPreference_t pref = nullptr;
     // Candidate algorithms from the heuristic query.  The first call runs a
     // one-time micro-autotune over these and reorders them so index 0 is the
-    // measured winner; later calls reuse it.
+    // measured winner; later calls reuse it.  `capture_best` records the
+    // fastest zero-workspace candidate (no split-K semaphore in workspace),
+    // which is always safe to capture and replay inside CUDA graphs.
     std::vector<cublasLtMatmulHeuristicResult_t> candidates;
+    int capture_best = -1;
     bool autotuned = false;
     // The one-time comparison also times the classic API on the same
     // operands.  Both libraries pick from the same kernel family but rank it
@@ -136,14 +142,18 @@ struct GemmPlan {
     }
 };
 
-// One shared scratch buffer per (device, stream).  cublasLt treats the
-// workspace as scratch for a single enqueued matmul, and operations on one
-// stream serialize, so every plan on a stream can share that stream's
-// buffer.  Handing each plan its own buffer pinned one 32MB allocation per
-// distinct GEMM shape: decode grows the sequence one token at a time, every
-// new length minted fresh plans, and the never-erased registry held them
-// for the process lifetime -- gigabytes over a long generation.
+// One persistent 32 MiB scratch buffer per (device, stream) allocated outside
+// CUDA graph-private pools.  Always reserving the full 32 MiB limit avoids
+// reallocating (and invalidating pointers captured by earlier CUDA graphs) when
+// a later shape requests a larger workspace.  During CUDA graph capture we
+// reuse the device's default-stream workspace because the captured graph
+// replays on the caller's stream rather than concurrently with capture_stream,
+// preventing graph-pool teardown (e.g. on input-drift re-capture) from leaving
+// cublasLt split-K semaphores pointing at freed memory.
+constexpr size_t kSharedWorkspaceBytes = 32 * 1024 * 1024;
+
 void* shared_workspace(int device, size_t bytes) {
+    if (bytes == 0) return nullptr;
     struct Entry {
         Tensor buf;
         void* ptr = nullptr;
@@ -151,14 +161,33 @@ void* shared_workspace(int device, size_t bytes) {
     };
     static std::mutex ws_mutex;
     static auto* table = new std::map<std::pair<int, void*>, Entry>();
-    void* stream = getCurrentCUDAStream().stream();
+    const bool capturing = tensorplay::cuda::isCapturing();
+    void* key_stream = capturing ? nullptr : getCurrentCUDAStream().stream();
     std::lock_guard<std::mutex> lock(ws_mutex);
-    auto& entry = (*table)[{device, stream}];
+    auto& entry = (*table)[{device, key_stream}];
     if (entry.size < bytes) {
-        entry.buf = Tensor({static_cast<int64_t>(bytes)}, DType::UInt8,
+        if (capturing) {
+            // Never allocate a persistent workspace inside a graph-private pool;
+            // reuse any already-allocated non-capturing stream workspace on this
+            // device if available.
+            for (const auto& kv : *table) {
+                if (kv.first.first == device && kv.second.size >= bytes &&
+                    kv.second.ptr != nullptr) {
+                    return kv.second.ptr;
+                }
+            }
+            return nullptr;
+        }
+        const size_t alloc_bytes = std::max(bytes, kSharedWorkspaceBytes);
+        entry.buf = Tensor({static_cast<int64_t>(alloc_bytes)}, DType::UInt8,
                            Device(DeviceType::CUDA, device));
         entry.ptr = entry.buf.data_ptr();
-        entry.size = bytes;
+        entry.size = alloc_bytes;
+        // cuBLASLt split-K kernels use atomic barrier/semaphore counters inside
+        // the workspace and assume the buffer starts zeroed (fresh cudaMalloc
+        // pages happen to be zero, but recycled caching-allocator blocks carry
+        // non-zero activation bytes and deadlock split-K barriers!).
+        cudaMemsetAsync(entry.ptr, 0, alloc_bytes, getCurrentCUDAStream().stream());
     }
     return entry.ptr;
 }
@@ -270,13 +299,34 @@ void* to_scalar_ptr(double v, DType t, int slot) {
     }
 }
 
+bool is_capture_safe_lt_algo(const cublasLtMatmulAlgo_t& algo, size_t ws_bytes) {
+    if (ws_bytes != 0) return false;
+#if !defined(USE_ROCM)
+    int32_t splitk = 1;
+    uint32_t reduction = 0;
+    size_t written = 0;
+    if (cublasLtMatmulAlgoConfigGetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &written) == CUBLAS_STATUS_SUCCESS &&
+        splitk > 1) {
+        return false;
+    }
+    if (cublasLtMatmulAlgoConfigGetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &reduction, sizeof(reduction), &written) == CUBLAS_STATUS_SUCCESS &&
+        reduction != CUBLASLT_REDUCTION_SCHEME_NONE) {
+        return false;
+    }
+#endif
+    return true;
+}
+
 std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64_t K,
                                         bool has_bias, bool other_transposed,
+                                        bool self_transposed = false,
                                         const void* bias_ptr = nullptr) {
     const int device = currentDevice();
     const bool tf32 = dtype == DType::Float32 && globalContext().allowTF32CuBLAS();
     const bool fp16acc = dtype == DType::Float16 && fp16_accumulation_enabled();
-    GemmKey key{dtype, M, N, K, device, has_bias, other_transposed, tf32, fp16acc};
+    GemmKey key{dtype, M, N, K, device, has_bias, other_transposed, self_transposed, tf32, fp16acc};
     std::lock_guard<std::mutex> lock(plan_mutex());
     auto& cache = plan_cache();
     auto it = cache.find(key);
@@ -289,7 +339,6 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
     cudaDataType_t scale_type = to_scale_type(dtype);
 
     CUBLASLT_CHECK(create_blas_matmul_desc(&plan->matmul_desc, compute_type, scale_type));
-    cublasOperation_t op_n = CUBLAS_OP_N;
     cublasLtEpilogue_t epilogue = has_bias ? CUBLASLT_EPILOGUE_BIAS : CUBLASLT_EPILOGUE_DEFAULT;
 
     // Row-major GEMM expressed in cuBLAS's native column-major space.
@@ -298,12 +347,15 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
     //   B'  = B_r read as col-major (N,K), ld=N, op=N
     //   A'' = A_r read as col-major (K,M), ld=K, op=N
     //
-    // Transposed-weights path (the x @ W.t() linear-layer pattern), where
-    // `other` is a contiguous [N,K] row-major weight viewed as its transpose:
+    // Transposed-weights path (x @ W.t()):
     //   W stored row-major (N,K) == col-major (K,N), ld=K, op=T -> (N,K)
+    //
+    // Transposed-activations path (H.t() @ dY):
+    //   H stored row-major (K,M) == col-major (M,K), ld=M, op=T -> (K,M)
     cublasOperation_t trans_a = other_transposed ? CUBLAS_OP_T : CUBLAS_OP_N;
+    cublasOperation_t trans_b = self_transposed ? CUBLAS_OP_T : CUBLAS_OP_N;
     CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(plan->matmul_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)));
-    CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(plan->matmul_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)));
+    CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(plan->matmul_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)));
     CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(plan->matmul_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
     if (has_bias) {
         // Set bias data type and a valid bias pointer before querying the
@@ -324,7 +376,11 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
     } else {
         CUBLASLT_CHECK(cublasLtMatrixLayoutCreate(&plan->a_desc, cuda_type, N, K, N));
     }
-    CUBLASLT_CHECK(cublasLtMatrixLayoutCreate(&plan->b_desc, cuda_type, K, M, K));
+    if (self_transposed) {
+        CUBLASLT_CHECK(cublasLtMatrixLayoutCreate(&plan->b_desc, cuda_type, M, K, M));
+    } else {
+        CUBLASLT_CHECK(cublasLtMatrixLayoutCreate(&plan->b_desc, cuda_type, K, M, K));
+    }
     CUBLASLT_CHECK(cublasLtMatrixLayoutCreate(&plan->c_desc, cuda_type, N, M, N));
 
     CUBLASLT_CHECK(cublasLtMatmulPreferenceCreate(&plan->pref));
@@ -350,8 +406,17 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
         return plan;
     }
     plan->candidates.resize(returned);
-    for (const auto& candidate : plan->candidates) {
+    for (size_t i = 0; i < plan->candidates.size(); ++i) {
+        const auto& candidate = plan->candidates[i];
         plan->workspace_size = std::max(plan->workspace_size, candidate.workspaceSize);
+        if (plan->capture_best < 0 &&
+            is_capture_safe_lt_algo(candidate.algo, candidate.workspaceSize)) {
+            plan->capture_best = static_cast<int>(i);
+        }
+    }
+    if (plan->capture_best > 0) {
+        std::swap(plan->candidates[0], plan->candidates[static_cast<size_t>(plan->capture_best)]);
+        plan->capture_best = 0;
     }
 
     cache.emplace(key, plan);
@@ -748,8 +813,7 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
     const bool self_kept_transposed =
         !self.is_contiguous() && self.dim() == 2 &&
         self_strides[0] == 1 && self_strides[1] == self.shape()[0] &&
-        (isComplexType(self.dtype()) ||
-         (!has_bias && pinned_blas != BlasBackend::Cublaslt));
+        (isComplexType(self.dtype()) || !has_bias);
     Tensor self_contig = (self.is_contiguous() || self_kept_transposed)
         ? self
         : self.contiguous();
@@ -876,12 +940,18 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
             return;
         }
     }
-    // A half-precision product with a short activation batch is memory bound:
-    // the blocked tiles leave most of the device idle on that shape, and the
-    // classic entry point has no vector-shaped kernel to fall back on.  The Lt
-    // heuristic does, so these products are routed there.
-    if (!has_bias && pinned_blas != BlasBackend::Cublaslt && !half_short_batch &&
-        (half_dtype || prefer_classic_precision || self_kept_transposed)) {
+    // Keep tiny half/bf16 shapes (below 64^3 MACs) and explicit "cublas" pins
+    // on classic cublasGemmEx to avoid per-shape autotune overhead on unit-test
+    // sizes; real model BF16/FP16 GEMMs route through the cuBLASLt empirical
+    // micro-autotuner (which also benchmarks classic cublasGemmEx and keeps
+    // whichever is faster, plus supports zero-copy accum C_ptr on addmm).
+    const bool tiny_half_gemm =
+        half_dtype && !half_short_batch &&
+        (static_cast<int64_t>(M) * N <= 4096 ||
+         static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K) < 262144.0);
+    if (!has_bias &&
+        (pinned_blas == BlasBackend::Cublas || prefer_classic_precision ||
+         (pinned_blas != BlasBackend::Cublaslt && tiny_half_gemm))) {
         // Same reason: the classic API accumulates into what it writes.
         if (accum != nullptr) {
             result.copy_(*accum);
@@ -892,12 +962,6 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
         void* alpha_ptr = to_scalar_ptr(alpha, dtype, 0);
         void* beta_ptr = to_scalar_ptr(beta, dtype, 1);
         cublasHandle_t handle = CUDAContext::getCublasHandle();
-        // In the transposed-weights case `a_ptr` points at the underlying
-        // contiguous [N,K] row-major storage while the logical operand is
-        // its [K,N] transpose.  The row-major transpose trick therefore
-        // needs OP_T and the underlying column-major leading dimension K.
-        // OP_N/lda=N happens to work for some square/aligned shapes but
-        // silently reads the wrong reduction order for Muon's live .T view.
         const cublasOperation_t trans_a =
             other_transposed ? CUBLAS_OP_T : CUBLAS_OP_N;
         const cublasOperation_t trans_b =
@@ -914,14 +978,13 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
             beta_ptr,
             result.data_ptr(), cuda_type, static_cast<int>(N),
             compute_type,
-            (dtype == DType::Float16 || dtype == DType::BFloat16)
-                ? CUBLAS_GEMM_DEFAULT_TENSOR_OP
-                : CUBLAS_GEMM_DEFAULT);
+            half_dtype ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT);
         CUBLAS_CHECK(status);
         return;
     }
 
     auto plan = get_gemm_plan(dtype, M, N, K, has_bias, other_transposed,
+                              self_kept_transposed,
                               has_bias ? bias->data_ptr() : nullptr);
     std::lock_guard<std::mutex> execution_lock(plan->execution_mutex);
 
@@ -970,7 +1033,7 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
     // null means the plan's top heuristic candidate runs.
     const cublasLtMatmulAlgo_t* chosen_algo = nullptr;
 
-    if (tunable_on) {
+    if (tunable_on && !self_kept_transposed) {
         // tunable_select runs its own measurement pass and preserves the
         // caller's accumulation around it.
         chosen_algo = tunable_select(*plan, dtype, M, N, K, has_bias,
@@ -1017,9 +1080,13 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
             };
             cudaStream_t stream = getCurrentCUDAStream().stream();
             constexpr int kTrials = 3;
-            int best = 0;
+            int best = -1;
             double best_ms = std::numeric_limits<double>::infinity();
             for (size_t c = 0; c < plan->candidates.size(); ++c) {
+                if (!is_capture_safe_lt_algo(plan->candidates[c].algo,
+                                             plan->candidates[c].workspaceSize)) {
+                    continue;
+                }
                 const double avg = timeLtCandidate(exec_with_algo,
                                                    plan->candidates[c].algo,
                                                    kTrials, stream);
@@ -1028,27 +1095,36 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
                     best = static_cast<int>(c);
                 }
             }
-            if (best != 0) {
-                std::swap(plan->candidates[0], plan->candidates[static_cast<size_t>(best)]);
+            if (best >= 0) {
+                if (best != 0) {
+                    std::swap(plan->candidates[0], plan->candidates[static_cast<size_t>(best)]);
+                }
+                plan->capture_best = 0;
+            } else {
+                plan->capture_best = -1;
             }
             // The classic API ranks the same kernel family differently.  When
-            // it is measurably faster on these exact operands, the plan keeps
-            // that answer instead of the Lt winner.  A bias epilogue, complex
-            // dtypes and a live tuning context stay on their own paths.
-            if (!has_bias && (dtype == DType::Float32 || dtype == DType::Float64)) {
+            // it is measurably faster on these exact operands (and no separate
+            // accum buffer would force an extra copy), the plan keeps classic
+            // instead of the Lt winner.
+            if (!has_bias && pinned_blas != BlasBackend::Cublaslt &&
+                (dtype == DType::Float32 || dtype == DType::Float64 || half_dtype)) {
                 auto exec_classic = [&](const cublasLtMatmulAlgo_t&) {
                     return cublasGemmEx(
                         CUDAContext::getCublasHandle(),
-                        other_transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N,
+                        other_transposed ? CUBLAS_OP_T : CUBLAS_OP_N,
+                        self_kept_transposed ? CUBLAS_OP_T : CUBLAS_OP_N,
                         static_cast<int>(N), static_cast<int>(M),
                         static_cast<int>(K), alpha_ptr,
                         a_ptr, to_cublas_type(dtype),
                         static_cast<int>(other_transposed ? K : N),
-                        b_ptr, to_cublas_type(dtype), static_cast<int>(K),
+                        b_ptr, to_cublas_type(dtype),
+                        static_cast<int>(self_kept_transposed ? M : K),
                         beta_ptr,
                         result.data_ptr(), to_cublas_type(dtype),
                         static_cast<int>(N),
-                        to_compute_type(dtype), CUBLAS_GEMM_DEFAULT);
+                        to_compute_type(dtype),
+                        half_dtype ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT);
                 };
                 const double classic_ms = timeLtCandidate(
                     exec_classic, plan->candidates[0].algo, kTrials, stream);
@@ -1068,31 +1144,68 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
     // Restore the caller's beta for the real execution.
     beta_ptr = to_scalar_ptr(beta, dtype, 1);
 
-    // The measured classic winner owns the product from here on.  The classic
-    // API accumulates into the destination it writes, so a seed kept in
-    // another buffer lands there first.
-    if (plan->use_classic) {
+    // The measured classic winner owns the product from here on.  When a
+    // separate accum buffer is provided (addmm with beta != 0), keep Lt if
+    // candidates exist so C_ptr feeds directly without an extra buffer copy.
+    if (plan->use_classic && (accum == nullptr || plan->candidates.empty())) {
         if (accum != nullptr) {
             result.copy_(*accum);
         }
         CUBLAS_CHECK(cublasGemmEx(
             CUDAContext::getCublasHandle(),
-            other_transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N,
+            other_transposed ? CUBLAS_OP_T : CUBLAS_OP_N,
+            self_kept_transposed ? CUBLAS_OP_T : CUBLAS_OP_N,
             static_cast<int>(N), static_cast<int>(M), static_cast<int>(K),
             alpha_ptr,
             a_ptr, to_cublas_type(dtype),
             static_cast<int>(other_transposed ? K : N),
-            b_ptr, to_cublas_type(dtype), static_cast<int>(K),
+            b_ptr, to_cublas_type(dtype),
+            static_cast<int>(self_kept_transposed ? M : K),
             beta_ptr,
             result.data_ptr(), to_cublas_type(dtype), static_cast<int>(N),
-            to_compute_type(dtype), CUBLAS_GEMM_DEFAULT));
+            to_compute_type(dtype),
+            half_dtype ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT));
         return;
     }
 
-    // The accumulation term may arrive as its own matrix: the descriptor is
-    // shared by C and D, so a dense seed of the destination's shape feeds the
-    // product directly instead of being copied into the destination first.
+    // Keep eager and CUDA-graph-captured executions on the exact same
+    // split-K-free zero-workspace algorithm when one exists (or classic).
     const void* c_ptr = accum != nullptr ? accum->data_ptr() : result.data_ptr();
+    const cublasLtMatmulAlgo_t* run_algo = chosen_algo;
+    void* ws_ptr = nullptr;
+    size_t ws_bytes = 0;
+    if (run_algo == nullptr) {
+        if (plan->capture_best >= 0 &&
+            static_cast<size_t>(plan->capture_best) < plan->candidates.size()) {
+            run_algo = &plan->candidates[static_cast<size_t>(plan->capture_best)].algo;
+        } else if (!has_bias) {
+            if (accum != nullptr) {
+                result.copy_(*accum);
+            }
+            CUBLAS_CHECK(cublasGemmEx(
+                CUDAContext::getCublasHandle(),
+                other_transposed ? CUBLAS_OP_T : CUBLAS_OP_N,
+                self_kept_transposed ? CUBLAS_OP_T : CUBLAS_OP_N,
+                static_cast<int>(N), static_cast<int>(M), static_cast<int>(K),
+                alpha_ptr,
+                a_ptr, to_cublas_type(dtype),
+                static_cast<int>(other_transposed ? K : N),
+                b_ptr, to_cublas_type(dtype),
+                static_cast<int>(self_kept_transposed ? M : K),
+                beta_ptr,
+                result.data_ptr(), to_cublas_type(dtype), static_cast<int>(N),
+                to_compute_type(dtype),
+                half_dtype ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT));
+            return;
+        } else {
+            run_algo = &plan->candidates[0].algo;
+            ws_ptr = shared_workspace(plan->device, plan->workspace_size);
+            ws_bytes = ws_ptr != nullptr ? plan->workspace_size : 0;
+        }
+    } else {
+        ws_ptr = shared_workspace(plan->device, plan->workspace_size);
+        ws_bytes = ws_ptr != nullptr ? plan->workspace_size : 0;
+    }
 
     CUBLASLT_CHECK(cublasLtMatmul(
         CUDAContext::getCublasLtHandle(), plan->matmul_desc, alpha_ptr,
@@ -1101,8 +1214,8 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
         beta_ptr,
         c_ptr, plan->c_desc,
         result.data_ptr(), plan->c_desc,
-        chosen_algo ? chosen_algo : &plan->candidates[0].algo,
-        shared_workspace(plan->device, plan->workspace_size), plan->workspace_size,
+        run_algo,
+        ws_ptr, ws_bytes,
         getCurrentCUDAStream().stream()));
 }
 

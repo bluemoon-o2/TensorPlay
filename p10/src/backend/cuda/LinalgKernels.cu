@@ -10,6 +10,7 @@
 #include "tensorplay/ops/TPXOpsGenerated.h"
 
 #include <cublas_v2.h>
+#include <cuComplex.h>
 #include <cusolverDn.h>
 #include <cuda_runtime.h>
 
@@ -62,6 +63,17 @@ constexpr cublasFillMode_t fill_mode(char uplo) {
 
 // ------------------------------------------------------------- helpers -----
 
+inline DType real_dtype_of(DType dt) {
+    if (dt == DType::ComplexFloat) return DType::Float32;
+    if (dt == DType::ComplexDouble) return DType::Float64;
+    return dt;
+}
+
+template <typename T>
+inline T* ptr_as(const Tensor& t) {
+    return reinterpret_cast<T*>(t.data_ptr());
+}
+
 template <class Kernel>
 decltype(auto) run_real(DType dt, Kernel&& k) {
     switch (dt) {
@@ -76,9 +88,104 @@ decltype(auto) run_real(DType dt, Kernel&& k) {
     }
 }
 
-// Complex matrices on CUDA travel through the host LAPACK path until a
-// device complex solver is wired in.  Staging both ways is explicit at every
-// entry point so callers still receive outputs on their original device.
+template <class Kernel>
+decltype(auto) run_real_or_complex(DType dt, Kernel&& k) {
+    switch (dt) {
+        case DType::Float32:
+            return k(static_cast<float*>(nullptr));
+        case DType::Float64:
+            return k(static_cast<double*>(nullptr));
+        case DType::ComplexFloat:
+            return k(static_cast<cuComplex*>(nullptr));
+        case DType::ComplexDouble:
+            return k(static_cast<cuDoubleComplex*>(nullptr));
+        default:
+            TP_THROW(NotImplementedError,
+                     "linalg: unsupported dtype ", scalarTypeName(dt),
+                     " on CUDA");
+    }
+}
+
+template <typename T>
+struct LinalgMath;
+
+template <>
+struct LinalgMath<float> {
+    using real_t = float;
+    static constexpr bool is_complex = false;
+    __host__ __device__ static inline float zero() { return 0.0f; }
+    __host__ __device__ static inline float one() { return 1.0f; }
+    __host__ __device__ static inline float mul(float a, float b) { return a * b; }
+    __host__ __device__ static inline float neg(float a) { return -a; }
+    __device__ static inline float abs_val(float a) { return fabsf(a); }
+    __device__ static inline float abs2(float a) { return a * a; }
+    __device__ static inline float log_val(float a) { return logf(a); }
+    __device__ static inline float shfl_down(unsigned long long mask, float v, int offset) {
+        return __shfl_down_sync(mask, v, offset, TP_WARP_SIZE);
+    }
+};
+
+template <>
+struct LinalgMath<double> {
+    using real_t = double;
+    static constexpr bool is_complex = false;
+    __host__ __device__ static inline double zero() { return 0.0; }
+    __host__ __device__ static inline double one() { return 1.0; }
+    __host__ __device__ static inline double mul(double a, double b) { return a * b; }
+    __host__ __device__ static inline double neg(double a) { return -a; }
+    __device__ static inline double abs_val(double a) { return ::fabs(a); }
+    __device__ static inline double abs2(double a) { return a * a; }
+    __device__ static inline double log_val(double a) { return ::log(a); }
+    __device__ static inline double shfl_down(unsigned long long mask, double v, int offset) {
+        return __shfl_down_sync(mask, v, offset, TP_WARP_SIZE);
+    }
+};
+
+template <>
+struct LinalgMath<cuComplex> {
+    using real_t = float;
+    static constexpr bool is_complex = true;
+    __host__ __device__ static inline cuComplex zero() { return make_cuFloatComplex(0.0f, 0.0f); }
+    __host__ __device__ static inline cuComplex one() { return make_cuFloatComplex(1.0f, 0.0f); }
+    __host__ __device__ static inline cuComplex mul(cuComplex a, cuComplex b) { return cuCmulf(a, b); }
+    __host__ __device__ static inline cuComplex neg(cuComplex a) { return make_cuFloatComplex(-a.x, -a.y); }
+    __device__ static inline float abs_val(cuComplex a) { return hypotf(a.x, a.y); }
+    __device__ static inline float abs2(cuComplex a) { return a.x * a.x + a.y * a.y; }
+    __device__ static inline float log_val(float a) { return logf(a); }
+    __device__ static inline cuComplex unit(cuComplex a, float mag) {
+        return make_cuFloatComplex(a.x / mag, a.y / mag);
+    }
+    __device__ static inline cuComplex shfl_down(unsigned long long mask, cuComplex v, int offset) {
+        return make_cuFloatComplex(
+            __shfl_down_sync(mask, v.x, offset, TP_WARP_SIZE),
+            __shfl_down_sync(mask, v.y, offset, TP_WARP_SIZE));
+    }
+};
+
+template <>
+struct LinalgMath<cuDoubleComplex> {
+    using real_t = double;
+    static constexpr bool is_complex = true;
+    __host__ __device__ static inline cuDoubleComplex zero() { return make_cuDoubleComplex(0.0, 0.0); }
+    __host__ __device__ static inline cuDoubleComplex one() { return make_cuDoubleComplex(1.0, 0.0); }
+    __host__ __device__ static inline cuDoubleComplex mul(cuDoubleComplex a, cuDoubleComplex b) { return cuCmul(a, b); }
+    __host__ __device__ static inline cuDoubleComplex neg(cuDoubleComplex a) { return make_cuDoubleComplex(-a.x, -a.y); }
+    __device__ static inline double abs_val(cuDoubleComplex a) { return ::hypot(a.x, a.y); }
+    __device__ static inline double abs2(cuDoubleComplex a) { return a.x * a.x + a.y * a.y; }
+    __device__ static inline double log_val(double a) { return ::log(a); }
+    __device__ static inline cuDoubleComplex unit(cuDoubleComplex a, double mag) {
+        return make_cuDoubleComplex(a.x / mag, a.y / mag);
+    }
+    __device__ static inline cuDoubleComplex shfl_down(unsigned long long mask, cuDoubleComplex v, int offset) {
+        return make_cuDoubleComplex(
+            __shfl_down_sync(mask, v.x, offset, TP_WARP_SIZE),
+            __shfl_down_sync(mask, v.y, offset, TP_WARP_SIZE));
+    }
+};
+
+// Non-Hermitian eig/eigvals have no cuSOLVER driver and stage through CPU
+// LAPACK for complex tensors; every other linear algebra op runs natively on
+// device cuSOLVER/cuBLAS for both real and complex dtypes.
 inline bool complex_linalg(DType dt) {
     return isComplexType(dt);
 }
@@ -239,7 +346,27 @@ struct CusolverTraits;
 template <>
 struct CusolverTraits<float> {
     static constexpr bool is_float = true;
+    static constexpr bool is_complex = false;
     using T = float;
+    using real_t = float;
+    static cublasStatus_t getrf_batched(cublasHandle_t h, int n, float* const* a,
+                                        int lda, int* ipiv, int* info, int batch) {
+        return cublasSgetrfBatched(h, n, a, lda, ipiv, info, batch);
+    }
+    static cublasStatus_t trsm(cublasHandle_t h, cublasSideMode_t side,
+                               cublasFillMode_t uplo, cublasOperation_t trans,
+                               cublasDiagType_t diag, int m, int n,
+                               const float* alpha, const float* a, int lda,
+                               float* b, int ldb) {
+        return cublasStrsm(h, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb);
+    }
+    static cublasStatus_t trsm_batched(cublasHandle_t h, cublasSideMode_t side,
+                                       cublasFillMode_t uplo, cublasOperation_t trans,
+                                       cublasDiagType_t diag, int m, int n,
+                                       const float* alpha, const float* const* a, int lda,
+                                       float* const* b, int ldb, int batch) {
+        return cublasStrsmBatched(h, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb, batch);
+    }
     static cusolverStatus_t potrf_bufferSize(cusolverDnHandle_t h, char uplo, int n,
                                              float* a, int lda, int* lw) {
         return cusolverDnSpotrf_bufferSize(h, fill_mode(uplo), n, a, lda, lw);
@@ -343,7 +470,27 @@ struct CusolverTraits<float> {
 template <>
 struct CusolverTraits<double> {
     static constexpr bool is_float = false;
+    static constexpr bool is_complex = false;
     using T = double;
+    using real_t = double;
+    static cublasStatus_t getrf_batched(cublasHandle_t h, int n, double* const* a,
+                                        int lda, int* ipiv, int* info, int batch) {
+        return cublasDgetrfBatched(h, n, a, lda, ipiv, info, batch);
+    }
+    static cublasStatus_t trsm(cublasHandle_t h, cublasSideMode_t side,
+                               cublasFillMode_t uplo, cublasOperation_t trans,
+                               cublasDiagType_t diag, int m, int n,
+                               const double* alpha, const double* a, int lda,
+                               double* b, int ldb) {
+        return cublasDtrsm(h, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb);
+    }
+    static cublasStatus_t trsm_batched(cublasHandle_t h, cublasSideMode_t side,
+                                       cublasFillMode_t uplo, cublasOperation_t trans,
+                                       cublasDiagType_t diag, int m, int n,
+                                       const double* alpha, const double* const* a, int lda,
+                                       double* const* b, int ldb, int batch) {
+        return cublasDtrsmBatched(h, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb, batch);
+    }
     static cusolverStatus_t potrf_bufferSize(cusolverDnHandle_t h, char uplo, int n,
                                              double* a, int lda, int* lw) {
         return cusolverDnDpotrf_bufferSize(h, fill_mode(uplo), n, a, lda, lw);
@@ -445,12 +592,264 @@ struct CusolverTraits<double> {
     }
 };
 
+template <>
+struct CusolverTraits<cuComplex> {
+    static constexpr bool is_float = true;
+    static constexpr bool is_complex = true;
+    using T = cuComplex;
+    using real_t = float;
+    static cublasStatus_t getrf_batched(cublasHandle_t h, int n, cuComplex* const* a,
+                                        int lda, int* ipiv, int* info, int batch) {
+        return cublasCgetrfBatched(h, n, a, lda, ipiv, info, batch);
+    }
+    static cublasStatus_t trsm(cublasHandle_t h, cublasSideMode_t side,
+                               cublasFillMode_t uplo, cublasOperation_t trans,
+                               cublasDiagType_t diag, int m, int n,
+                               const cuComplex* alpha, const cuComplex* a, int lda,
+                               cuComplex* b, int ldb) {
+        return cublasCtrsm(h, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb);
+    }
+    static cublasStatus_t trsm_batched(cublasHandle_t h, cublasSideMode_t side,
+                                       cublasFillMode_t uplo, cublasOperation_t trans,
+                                       cublasDiagType_t diag, int m, int n,
+                                       const cuComplex* alpha, const cuComplex* const* a, int lda,
+                                       cuComplex* const* b, int ldb, int batch) {
+        return cublasCtrsmBatched(h, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb, batch);
+    }
+    static cusolverStatus_t potrf_bufferSize(cusolverDnHandle_t h, char uplo, int n,
+                                             cuComplex* a, int lda, int* lw) {
+        return cusolverDnCpotrf_bufferSize(h, fill_mode(uplo), n, a, lda, lw);
+    }
+    static cusolverStatus_t potrf(cusolverDnHandle_t h, char uplo, int n, cuComplex* a,
+                                  int lda, cuComplex* work, int lwork, int* info) {
+        return cusolverDnCpotrf(h, fill_mode(uplo), n, a, lda, work, lwork, info);
+    }
+    static cusolverStatus_t potrf_batched(cusolverDnHandle_t h, char uplo, int n,
+                                          cuComplex** a, int lda, int* info,
+                                          int batch) {
+        return cusolverDnCpotrfBatched(h, fill_mode(uplo), n, a, lda, info, batch);
+    }
+    static cusolverStatus_t potrs(cusolverDnHandle_t h, cublasFillMode_t uplo,
+                                  int n, int nrhs, const cuComplex* a, int lda,
+                                  cuComplex* b, int ldb, int* info) {
+        return cusolverDnCpotrs(h, uplo, n, nrhs, a, lda, b, ldb, info);
+    }
+    static cusolverStatus_t getrf_bufferSize(cusolverDnHandle_t h, int m, int n,
+                                             cuComplex* a, int lda, int* lw) {
+        return cusolverDnCgetrf_bufferSize(h, m, n, a, lda, lw);
+    }
+    static cusolverStatus_t getrf(cusolverDnHandle_t h, int m, int n, cuComplex* a,
+                                  int lda, int* ipiv, cuComplex* work, int lwork,
+                                  int* info) {
+        (void)lwork;
+        return cusolverDnCgetrf(h, m, n, a, lda, work, ipiv, info);
+    }
+    static cusolverStatus_t geqrf_bufferSize(cusolverDnHandle_t h, int m, int n,
+                                             cuComplex* a, int lda, int* lw) {
+        return cusolverDnCgeqrf_bufferSize(h, m, n, a, lda, lw);
+    }
+    static cusolverStatus_t geqrf(cusolverDnHandle_t h, int m, int n, cuComplex* a,
+                                  int lda, cuComplex* tau, cuComplex* work, int lwork,
+                                  int* info) {
+        return cusolverDnCgeqrf(h, m, n, a, lda, tau, work, lwork, info);
+    }
+    static cusolverStatus_t orgqr_bufferSize(cusolverDnHandle_t h, int m, int n,
+                                             int k, const cuComplex* a, int lda,
+                                             const cuComplex* tau, int* lw) {
+        return cusolverDnCungqr_bufferSize(h, m, n, k, a, lda, tau, lw);
+    }
+    static cusolverStatus_t orgqr(cusolverDnHandle_t h, int m, int n, int k,
+                                  cuComplex* a, int lda, const cuComplex* tau,
+                                  cuComplex* work, int lwork, int* info) {
+        return cusolverDnCungqr(h, m, n, k, a, lda, tau, work, lwork, info);
+    }
+    static cusolverStatus_t ormqr_bufferSize(cusolverDnHandle_t h,
+                                             cublasSideMode_t side,
+                                             cublasOperation_t trans, int m,
+                                             int n, int k, const cuComplex* a,
+                                             int lda, const cuComplex* tau,
+                                             const cuComplex* c, int ldc, int* lw) {
+        return cusolverDnCunmqr_bufferSize(h, side, trans, m, n, k, a, lda, tau,
+                                           c, ldc, lw);
+    }
+    static cusolverStatus_t ormqr(cusolverDnHandle_t h, cublasSideMode_t side,
+                                  cublasOperation_t trans, int m, int n, int k,
+                                  const cuComplex* a, int lda, const cuComplex* tau,
+                                  cuComplex* c, int ldc, cuComplex* work, int lwork,
+                                  int* info) {
+        return cusolverDnCunmqr(h, side, trans, m, n, k, a, lda, tau, c, ldc,
+                                work, lwork, info);
+    }
+    static cusolverStatus_t syevd_bufferSize(cusolverDnHandle_t h,
+                                             cusolverEigMode_t jobz, char uplo,
+                                             int n, const cuComplex* a, int lda,
+                                             const float* w, int* lw) {
+        return cusolverDnCheevd_bufferSize(h, jobz, fill_mode(uplo), n, a, lda, w, lw);
+    }
+    static cusolverStatus_t syevd(cusolverDnHandle_t h, cusolverEigMode_t jobz,
+                                  char uplo, int n, cuComplex* a, int lda, float* w,
+                                  cuComplex* work, int lwork, int* info) {
+        return cusolverDnCheevd(h, jobz, fill_mode(uplo), n, a, lda, w, work,
+                                lwork, info);
+    }
+    static cusolverStatus_t syevj_bufferSize(
+            cusolverDnHandle_t h, cusolverEigMode_t jobz,
+            cublasFillMode_t uplo, int n, const cuComplex* a, int lda,
+            const float* w, int* lwork, syevjInfo_t params, int batch) {
+        return cusolverDnCheevjBatched_bufferSize(
+                h, jobz, uplo, n, a, lda, w, lwork, params, batch);
+    }
+    static cusolverStatus_t syevj(
+            cusolverDnHandle_t h, cusolverEigMode_t jobz,
+            cublasFillMode_t uplo, int n, cuComplex* a, int lda, float* w,
+            cuComplex* work, int lwork, int* info, syevjInfo_t params,
+            int batch) {
+        return cusolverDnCheevjBatched(
+                h, jobz, uplo, n, a, lda, w, work, lwork, info, params, batch);
+    }
+};
+
+template <>
+struct CusolverTraits<cuDoubleComplex> {
+    static constexpr bool is_float = false;
+    static constexpr bool is_complex = true;
+    using T = cuDoubleComplex;
+    using real_t = double;
+    static cublasStatus_t getrf_batched(cublasHandle_t h, int n, cuDoubleComplex* const* a,
+                                        int lda, int* ipiv, int* info, int batch) {
+        return cublasZgetrfBatched(h, n, a, lda, ipiv, info, batch);
+    }
+    static cublasStatus_t trsm(cublasHandle_t h, cublasSideMode_t side,
+                               cublasFillMode_t uplo, cublasOperation_t trans,
+                               cublasDiagType_t diag, int m, int n,
+                               const cuDoubleComplex* alpha, const cuDoubleComplex* a, int lda,
+                               cuDoubleComplex* b, int ldb) {
+        return cublasZtrsm(h, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb);
+    }
+    static cublasStatus_t trsm_batched(cublasHandle_t h, cublasSideMode_t side,
+                                       cublasFillMode_t uplo, cublasOperation_t trans,
+                                       cublasDiagType_t diag, int m, int n,
+                                       const cuDoubleComplex* alpha, const cuDoubleComplex* const* a, int lda,
+                                       cuDoubleComplex* const* b, int ldb, int batch) {
+        return cublasZtrsmBatched(h, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb, batch);
+    }
+    static cusolverStatus_t potrf_bufferSize(cusolverDnHandle_t h, char uplo, int n,
+                                             cuDoubleComplex* a, int lda, int* lw) {
+        return cusolverDnZpotrf_bufferSize(h, fill_mode(uplo), n, a, lda, lw);
+    }
+    static cusolverStatus_t potrf(cusolverDnHandle_t h, char uplo, int n, cuDoubleComplex* a,
+                                  int lda, cuDoubleComplex* work, int lwork, int* info) {
+        return cusolverDnZpotrf(h, fill_mode(uplo), n, a, lda, work, lwork, info);
+    }
+    static cusolverStatus_t potrf_batched(cusolverDnHandle_t h, char uplo, int n,
+                                          cuDoubleComplex** a, int lda, int* info,
+                                          int batch) {
+        return cusolverDnZpotrfBatched(h, fill_mode(uplo), n, a, lda, info, batch);
+    }
+    static cusolverStatus_t potrs(cusolverDnHandle_t h, cublasFillMode_t uplo,
+                                  int n, int nrhs, const cuDoubleComplex* a, int lda,
+                                  cuDoubleComplex* b, int ldb, int* info) {
+        return cusolverDnZpotrs(h, uplo, n, nrhs, a, lda, b, ldb, info);
+    }
+    static cusolverStatus_t getrf_bufferSize(cusolverDnHandle_t h, int m, int n,
+                                             cuDoubleComplex* a, int lda, int* lw) {
+        return cusolverDnZgetrf_bufferSize(h, m, n, a, lda, lw);
+    }
+    static cusolverStatus_t getrf(cusolverDnHandle_t h, int m, int n, cuDoubleComplex* a,
+                                  int lda, int* ipiv, cuDoubleComplex* work, int lwork,
+                                  int* info) {
+        (void)lwork;
+        return cusolverDnZgetrf(h, m, n, a, lda, work, ipiv, info);
+    }
+    static cusolverStatus_t geqrf_bufferSize(cusolverDnHandle_t h, int m, int n,
+                                             cuDoubleComplex* a, int lda, int* lw) {
+        return cusolverDnZgeqrf_bufferSize(h, m, n, a, lda, lw);
+    }
+    static cusolverStatus_t geqrf(cusolverDnHandle_t h, int m, int n, cuDoubleComplex* a,
+                                  int lda, cuDoubleComplex* tau, cuDoubleComplex* work, int lwork,
+                                  int* info) {
+        return cusolverDnZgeqrf(h, m, n, a, lda, tau, work, lwork, info);
+    }
+    static cusolverStatus_t orgqr_bufferSize(cusolverDnHandle_t h, int m, int n,
+                                             int k, const cuDoubleComplex* a, int lda,
+                                             const cuDoubleComplex* tau, int* lw) {
+        return cusolverDnZungqr_bufferSize(h, m, n, k, a, lda, tau, lw);
+    }
+    static cusolverStatus_t orgqr(cusolverDnHandle_t h, int m, int n, int k,
+                                  cuDoubleComplex* a, int lda, const cuDoubleComplex* tau,
+                                  cuDoubleComplex* work, int lwork, int* info) {
+        return cusolverDnZungqr(h, m, n, k, a, lda, tau, work, lwork, info);
+    }
+    static cusolverStatus_t ormqr_bufferSize(cusolverDnHandle_t h,
+                                             cublasSideMode_t side,
+                                             cublasOperation_t trans, int m,
+                                             int n, int k, const cuDoubleComplex* a,
+                                             int lda, const cuDoubleComplex* tau,
+                                             const cuDoubleComplex* c, int ldc, int* lw) {
+        return cusolverDnZunmqr_bufferSize(h, side, trans, m, n, k, a, lda, tau,
+                                           c, ldc, lw);
+    }
+    static cusolverStatus_t ormqr(cusolverDnHandle_t h, cublasSideMode_t side,
+                                  cublasOperation_t trans, int m, int n, int k,
+                                  const cuDoubleComplex* a, int lda, const cuDoubleComplex* tau,
+                                  cuDoubleComplex* c, int ldc, cuDoubleComplex* work, int lwork,
+                                  int* info) {
+        return cusolverDnZunmqr(h, side, trans, m, n, k, a, lda, tau, c, ldc,
+                                work, lwork, info);
+    }
+    static cusolverStatus_t syevd_bufferSize(cusolverDnHandle_t h,
+                                             cusolverEigMode_t jobz, char uplo,
+                                             int n, const cuDoubleComplex* a, int lda,
+                                             const double* w, int* lw) {
+        return cusolverDnZheevd_bufferSize(h, jobz, fill_mode(uplo), n, a, lda, w, lw);
+    }
+    static cusolverStatus_t syevd(cusolverDnHandle_t h, cusolverEigMode_t jobz,
+                                  char uplo, int n, cuDoubleComplex* a, int lda, double* w,
+                                  cuDoubleComplex* work, int lwork, int* info) {
+        return cusolverDnZheevd(h, jobz, fill_mode(uplo), n, a, lda, w, work,
+                                lwork, info);
+    }
+    static cusolverStatus_t syevj_bufferSize(
+            cusolverDnHandle_t h, cusolverEigMode_t jobz,
+            cublasFillMode_t uplo, int n, const cuDoubleComplex* a, int lda,
+            const double* w, int* lwork, syevjInfo_t params, int batch) {
+        return cusolverDnZheevjBatched_bufferSize(
+                h, jobz, uplo, n, a, lda, w, lwork, params, batch);
+    }
+    static cusolverStatus_t syevj(
+            cusolverDnHandle_t h, cusolverEigMode_t jobz,
+            cublasFillMode_t uplo, int n, cuDoubleComplex* a, int lda, double* w,
+            cuDoubleComplex* work, int lwork, int* info, syevjInfo_t params,
+            int batch) {
+        return cusolverDnZheevjBatched(
+                h, jobz, uplo, n, a, lda, w, work, lwork, info, params, batch);
+    }
+};
+
 // ------------------------------------------------------------- getrf -------
+
+template <typename scalar_t>
+__global__ void fill_strided_ptrs_kernel(scalar_t** dst, scalar_t* base,
+                                         int64_t stride, int64_t batch) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < batch) dst[i] = base + i * stride;
+}
+
+template <typename scalar_t>
+__global__ void fill_strided_ptrs_pair_kernel(
+    const scalar_t** a_ptrs, const scalar_t* a_base, int64_t a_stride,
+    scalar_t** b_ptrs, scalar_t* b_base, int64_t b_stride, int64_t batch) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < batch) {
+        a_ptrs[i] = a_base + i * a_stride;
+        b_ptrs[i] = b_base + i * b_stride;
+    }
+}
 
 template <typename scalar_t>
 void apply_getrf(const Tensor& input, const Tensor& pivots, const Tensor& info) {
     using Tr = CusolverTraits<scalar_t>;
-    auto* a = input.data_ptr<scalar_t>();
+    auto* a = ptr_as<scalar_t>(input);
     auto* ipiv = pivots.data_ptr<int32_t>();
     auto* info_data = info.data_ptr<int32_t>();
     const int64_t ms = matrix_stride_of(input);
@@ -461,28 +860,18 @@ void apply_getrf(const Tensor& input, const Tensor& pivots, const Tensor& info) 
     const int lda = std::max(1, m);
     const auto handle = CUDAContext::getCusolverDnHandle();
 
-    // Batched fast path: one cuBLAS call factors the whole batch; the
-    // pointer table is a tiny device-resident array of matrix addresses.
-    // A single matrix stays on the serial driver, whose per-call setup is
-    // cheaper than the pointer-table roundtrip.
+    // Batched fast path: fill the pointer table on device and invoke cuBLAS
+    // getrfBatched once across the entire batch with zero host round-trip.
     if (m == n && batch > 1) {
-        std::vector<const scalar_t*> host_ptrs(batch);
-        for (int64_t i = 0; i < batch; ++i) host_ptrs[i] = &a[i * ms];
         Tensor dev_ptrs = Tensor::empty({batch}, DType::Int64, input.device());
-        cudaMemcpyAsync(dev_ptrs.data_ptr(), host_ptrs.data(),
-                        sizeof(const scalar_t*) * batch, cudaMemcpyHostToDevice,
-                        getCurrentCUDAStream().stream());
-        if constexpr (std::is_same_v<scalar_t, float>) {
-            CUBLAS_CHECK(cublasSgetrfBatched(
-                CUDAContext::getCublasHandle(), n,
-                reinterpret_cast<float* const*>(dev_ptrs.data_ptr()), lda,
-                ipiv, info_data, static_cast<int>(batch)));
-        } else {
-            CUBLAS_CHECK(cublasDgetrfBatched(
-                CUDAContext::getCublasHandle(), n,
-                reinterpret_cast<double* const*>(dev_ptrs.data_ptr()), lda,
-                ipiv, info_data, static_cast<int>(batch)));
-        }
+        fill_strided_ptrs_kernel<scalar_t>
+            <<<static_cast<unsigned>((batch + 255) / 256), 256, 0,
+               getCurrentCUDAStream().stream()>>>(
+                reinterpret_cast<scalar_t**>(dev_ptrs.data_ptr()), a, ms, batch);
+        CUBLAS_CHECK(Tr::getrf_batched(
+            CUDAContext::getCublasHandle(), n,
+            reinterpret_cast<scalar_t* const*>(dev_ptrs.data_ptr()), lda,
+            ipiv, info_data, static_cast<int>(batch)));
         return;
     }
 
@@ -490,9 +879,7 @@ void apply_getrf(const Tensor& input, const Tensor& pivots, const Tensor& info) 
     CUSOLVER_CHECK(Tr::getrf_bufferSize(handle, m, n, a, lda, &lwork));
     Tensor work = Tensor::empty({std::max(lwork, 1)}, input.dtype(),
                                 input.device());
-    scalar_t* work_ptr =
-        Tr::is_float ? reinterpret_cast<scalar_t*>(static_cast<void*>(work.data_ptr<float>()))
-                     : reinterpret_cast<scalar_t*>(static_cast<void*>(work.data_ptr<double>()));
+    scalar_t* work_ptr = ptr_as<scalar_t>(work);
     for (int64_t i = 0; i < batch; ++i) {
         CUSOLVER_CHECK(Tr::getrf(handle, m, n, &a[i * ms], lda, &ipiv[i * piv_stride],
                                  work_ptr, lwork, &info_data[i]));
@@ -511,7 +898,7 @@ std::tuple<Tensor, Tensor, Tensor> lu_factor_ex_cuda_impl(const Tensor& A,
         info.zero_();
         return {LU, pivots, info};
     }
-    run_real(A.dtype(), [&](auto tag) {
+    run_real_or_complex(A.dtype(), [&](auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         apply_getrf<T>(LU, pivots, info);
     });
@@ -522,107 +909,123 @@ std::tuple<Tensor, Tensor, Tensor> lu_factor_ex_cuda_impl(const Tensor& A,
 std::tuple<Tensor, Tensor, Tensor> linalg_lu_factor_ex_kernel_cuda(const Tensor& A,
                                                                    bool pivot,
                                                                    bool check_errors) {
-    if (complex_linalg(A.dtype())) {
-        const Device dev = A.device();
-        auto values = ops::linalg_lu_factor_ex(stage_on_cpu(A), pivot, check_errors);
-        return {back_to_device(std::get<0>(values), dev),
-                back_to_device(std::get<1>(values), dev),
-                back_to_device(std::get<2>(values), dev)};
-    }
-
     (void)pivot;
     return lu_factor_ex_cuda_impl(A, check_errors);
 }
 
 // det and slogdet both read one diagonal and the sign of the permutation.
-// pass answers them per matrix: a warp walks the diagonal in strides and folds
-// its counts together, so nothing of the matrix travels through the host.  An
-// entry without a sign -- a zero or a missing value -- makes the sign zero,
-// while the logarithm follows the magnitudes and goes to -inf or undefined.
+// One warp per matrix walks the diagonal and folds both magnitude and
+// sign/phase so nothing travels through the host.  For complex matrices the
+// phase is normalized per element so slogdet never overflows even when |det|
+// exceeds floating-point range.
 template <typename T>
 __global__ void det_slogdet_kernel(int64_t n, const T* lu,
                                    const int32_t* pivots, T* det_out,
-                                   T* sign_out, T* logabsdet_out) {
-    // The block is one row of TP_WARP_SIZE lanes, which is the whole active
-    // set of the wave; the mask carries that value in a 64-bit integer and
-    // the shuffles keep the reduction inside the row.
+                                   T* sign_out,
+                                   typename LinalgMath<T>::real_t* logabsdet_out) {
+    using M = LinalgMath<T>;
+    using real_t = typename M::real_t;
     constexpr unsigned long long kFullWarp = TP_WARP_MASK;
     const int64_t b = blockIdx.x;
     const T* diag = lu + b * n * n;
     const int32_t* piv = pivots + b * n;
-    T product = T(1);
-    T log_sum = T(0);
-    int negative = 0;
-    int zero = 0;
+    T product = M::one();
+    real_t log_sum = real_t(0);
     unsigned long long sign_changes = 0;
-    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
-        const T v = diag[i * n + i];
-        product *= v;
-        if constexpr (std::is_same_v<T, float>) {
-            log_sum += logf(fabsf(v));
-        } else {
-            log_sum += ::log(::fabs(v));
+
+    if constexpr (!M::is_complex) {
+        int negative = 0;
+        int zero = 0;
+        for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+            const T v = diag[i * n + i];
+            product = M::mul(product, v);
+            log_sum += M::log_val(M::abs_val(v));
+            negative ^= (v < T(0)) ? 1 : 0;
+            zero |= (v > T(0) || v < T(0)) ? 0 : 1;
+            sign_changes += (piv[i] - 1 != static_cast<int32_t>(i)) ? 1ULL : 0ULL;
         }
-        negative ^= (v < T(0)) ? 1 : 0;
-        // A value that is neither above nor below zero carries no sign: a zero
-        // diagonal makes the whole sign zero, and a missing entry does too.
-        zero |= (v > T(0) || v < T(0)) ? 0 : 1;
-        sign_changes += (piv[i] - 1 != static_cast<int32_t>(i)) ? 1ULL : 0ULL;
-    }
-    for (int offset = TP_WARP_SIZE / 2; offset > 0; offset >>= 1) {
-        product *= __shfl_down_sync(kFullWarp, product, offset, TP_WARP_SIZE);
-        log_sum += __shfl_down_sync(kFullWarp, log_sum, offset, TP_WARP_SIZE);
-        negative ^= __shfl_down_sync(kFullWarp, negative, offset, TP_WARP_SIZE);
-        zero |= __shfl_down_sync(kFullWarp, zero, offset, TP_WARP_SIZE);
-        sign_changes += __shfl_down_sync(kFullWarp, sign_changes, offset, TP_WARP_SIZE);
-    }
-    if (threadIdx.x != 0) return;
-    const T permutation = (sign_changes % 2 == 0) ? T(1) : T(-1);
-    if (det_out != nullptr) {
-        det_out[b] = permutation * product;
-    }
-    if (sign_out != nullptr) {
-        sign_out[b] = zero ? T(0)
-                           : permutation * (negative ? T(-1) : T(1));
-        logabsdet_out[b] = log_sum;
+        for (int offset = TP_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+            product = M::mul(product, M::shfl_down(kFullWarp, product, offset));
+            log_sum += LinalgMath<real_t>::shfl_down(kFullWarp, log_sum, offset);
+            negative ^= __shfl_down_sync(kFullWarp, negative, offset, TP_WARP_SIZE);
+            zero |= __shfl_down_sync(kFullWarp, zero, offset, TP_WARP_SIZE);
+            sign_changes += __shfl_down_sync(kFullWarp, sign_changes, offset, TP_WARP_SIZE);
+        }
+        if (threadIdx.x != 0) return;
+        const bool flip = (sign_changes % 2) != 0;
+        if (det_out != nullptr) {
+            det_out[b] = flip ? M::neg(product) : product;
+        }
+        if (sign_out != nullptr) {
+            T s = negative ? M::neg(M::one()) : M::one();
+            sign_out[b] = zero ? M::zero() : (flip ? M::neg(s) : s);
+            logabsdet_out[b] = log_sum;
+        }
+    } else {
+        T phase = M::one();
+        int zero = 0;
+        for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+            const T v = diag[i * n + i];
+            product = M::mul(product, v);
+            const real_t mag = M::abs_val(v);
+            log_sum += M::log_val(mag);
+            if (mag > real_t(0)) {
+                phase = M::mul(phase, M::unit(v, mag));
+            } else {
+                zero = 1;
+            }
+            sign_changes += (piv[i] - 1 != static_cast<int32_t>(i)) ? 1ULL : 0ULL;
+        }
+        for (int offset = TP_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+            product = M::mul(product, M::shfl_down(kFullWarp, product, offset));
+            phase = M::mul(phase, M::shfl_down(kFullWarp, phase, offset));
+            log_sum += LinalgMath<real_t>::shfl_down(kFullWarp, log_sum, offset);
+            zero |= __shfl_down_sync(kFullWarp, zero, offset, TP_WARP_SIZE);
+            sign_changes += __shfl_down_sync(kFullWarp, sign_changes, offset, TP_WARP_SIZE);
+        }
+        if (threadIdx.x != 0) return;
+        const bool flip = (sign_changes % 2) != 0;
+        if (det_out != nullptr) {
+            det_out[b] = flip ? M::neg(product) : product;
+        }
+        if (sign_out != nullptr) {
+            if (zero) {
+                sign_out[b] = M::zero();
+            } else {
+                const real_t pmag = M::abs_val(phase);
+                T s = pmag > real_t(0) ? M::unit(phase, pmag) : M::zero();
+                sign_out[b] = flip ? M::neg(s) : s;
+            }
+            logabsdet_out[b] = log_sum;
+        }
     }
 }
 
 template <typename T>
 void device_det_slogdet(const Tensor& LU, const Tensor& pivots, Tensor* det_out,
                         Tensor* sign_out, Tensor* logabsdet_out) {
-    // The matrix count is the product of the leading extents; an empty matrix
-    // still counts as one, whose answer is the empty product the kernel's
-    // untouched accumulators carry.
+    using real_t = typename LinalgMath<T>::real_t;
     int64_t bs = 1;
     for (int64_t dim = 0; dim + 2 < LU.dim(); ++dim) bs *= LU.size(dim);
     if (bs == 0) return;
     const int64_t n = LU.size(-1);
     det_slogdet_kernel<T><<<static_cast<unsigned>(bs), TP_WARP_SIZE, 0,
                             getCurrentCUDAStream().stream()>>>(
-        n, LU.data_ptr<T>(), pivots.data_ptr<int32_t>(),
-        det_out == nullptr ? nullptr : det_out->data_ptr<T>(),
-        sign_out == nullptr ? nullptr : sign_out->data_ptr<T>(),
-        logabsdet_out == nullptr ? nullptr : logabsdet_out->data_ptr<T>());
+        n, ptr_as<T>(LU), pivots.data_ptr<int32_t>(),
+        det_out == nullptr ? nullptr : ptr_as<T>(*det_out),
+        sign_out == nullptr ? nullptr : ptr_as<T>(*sign_out),
+        logabsdet_out == nullptr ? nullptr : logabsdet_out->data_ptr<real_t>());
     CUDA_CHECK(cudaGetLastError());
 }
 
 std::tuple<Tensor, Tensor, Tensor> linalg_det_internal_kernel_cuda(
         const Tensor& A) {
-    if (complex_linalg(A.dtype())) {
-        const Device dev = A.device();
-        auto values = ops::_linalg_det(stage_on_cpu(A));
-        return {back_to_device(std::get<0>(values), dev),
-                back_to_device(std::get<1>(values), dev),
-                back_to_device(std::get<2>(values), dev)};
-    }
-
     square_check_inputs(A, "linalg.det");
     const Tensor src = A.is_contiguous() ? A.transpose(-2, -1) : A;
     auto [LU, pivots, info] = lu_factor_ex_cuda_impl(src, false);
     (void)info;
     Tensor out = Tensor::empty(batch_shape_of(A), A.dtype(), A.device());
-    run_real(A.dtype(), [&](auto tag) {
+    run_real_or_complex(A.dtype(), [&](auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         device_det_slogdet<T>(LU, pivots, &out, nullptr, nullptr);
     });
@@ -640,22 +1043,14 @@ std::tuple<Tensor, Tensor, Tensor> linalg_det_internal_out_kernel_cuda(
 
 std::tuple<Tensor, Tensor, Tensor, Tensor> linalg_slogdet_internal_kernel_cuda(
         const Tensor& A) {
-    if (complex_linalg(A.dtype())) {
-        const Device dev = A.device();
-        auto values = ops::_linalg_slogdet(stage_on_cpu(A));
-        return {back_to_device(std::get<0>(values), dev),
-                back_to_device(std::get<1>(values), dev),
-                back_to_device(std::get<2>(values), dev),
-                back_to_device(std::get<3>(values), dev)};
-    }
-
     square_check_inputs(A, "linalg.slogdet");
     const Tensor src = A.is_contiguous() ? A.transpose(-2, -1) : A;
     auto [LU, pivots, info] = lu_factor_ex_cuda_impl(src, false);
     (void)info;
     auto sign = Tensor::empty(batch_shape_of(A), A.dtype(), A.device());
-    auto logabsdet = Tensor::empty(batch_shape_of(A), A.dtype(), A.device());
-    run_real(A.dtype(), [&](auto tag) {
+    auto logabsdet = Tensor::empty(batch_shape_of(A), real_dtype_of(A.dtype()),
+                                   A.device());
+    run_real_or_complex(A.dtype(), [&](auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         device_det_slogdet<T>(LU, pivots, nullptr, &sign, &logabsdet);
     });
@@ -717,30 +1112,60 @@ void apply_one_trsm(cublasHandle_t handle, const scalar_t* a, int64_t lda,
                     scalar_t* b, int64_t ldb, int64_t n, int64_t nrhs,
                     cublasFillMode_t uplo, cublasOperation_t trans,
                     cublasDiagType_t diag) {
-    const scalar_t alpha = scalar_t(1);
-    if constexpr (std::is_same_v<scalar_t, float>) {
-        CUBLAS_CHECK(cublasStrsm(handle, CUBLAS_SIDE_LEFT, uplo, trans, diag,
-                                 static_cast<int>(n), static_cast<int>(nrhs),
-                                 &alpha, a, static_cast<int>(lda), b,
-                                 static_cast<int>(ldb)));
-    } else {
-        CUBLAS_CHECK(cublasDtrsm(handle, CUBLAS_SIDE_LEFT, uplo, trans, diag,
-                                 static_cast<int>(n), static_cast<int>(nrhs),
-                                 &alpha, a, static_cast<int>(lda), b,
-                                 static_cast<int>(ldb)));
+    using Tr = CusolverTraits<scalar_t>;
+    const scalar_t alpha = LinalgMath<scalar_t>::one();
+    CUBLAS_CHECK(Tr::trsm(handle, CUBLAS_SIDE_LEFT, uplo, trans, diag,
+                          static_cast<int>(n), static_cast<int>(nrhs),
+                          &alpha, a, static_cast<int>(lda), b,
+                          static_cast<int>(ldb)));
+}
+
+__global__ void batched_row_permutation_kernel(
+    int64_t batch, int64_t n, const int32_t* pivots,
+    int32_t* routes, bool build_inverse) {
+    const int64_t b = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (b >= batch) return;
+    const int32_t* piv = pivots + b * n;
+    int32_t* rows = routes + b * 2 * n;
+    for (int64_t i = 0; i < n; ++i) rows[i] = static_cast<int32_t>(i);
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t j = static_cast<int64_t>(piv[i]) - 1;
+        const int32_t held = rows[i];
+        rows[i] = rows[j];
+        rows[j] = held;
+    }
+    if (!build_inverse) return;
+    int32_t* inverse = rows + n;
+    for (int64_t i = 0; i < n; ++i) {
+        inverse[rows[i]] = static_cast<int32_t>(i);
     }
 }
 
+template <typename scalar_t>
+__global__ void batched_gather_rows_kernel(
+    const scalar_t* src, scalar_t* out, const int32_t* routes,
+    int64_t b_ms, int64_t route_stride, int64_t route_offset,
+    int64_t ldb, int64_t n, int64_t nrhs, int64_t c0) {
+    const int64_t row =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t col = static_cast<int64_t>(blockIdx.y);
+    const int64_t b = static_cast<int64_t>(blockIdx.z);
+    if (row >= n || col >= nrhs) return;
+    const int32_t* rows = routes + b * route_stride + route_offset;
+    const int64_t col_off = (c0 + col) * ldb;
+    out[b * b_ms + col_off + row] = src[b * b_ms + col_off + rows[row]];
+}
+
 // Solves op(A) X = B from the factorisation, both sides column-major, and
-// answers in a column-major buffer of its own.  The permutation travels
-// through one gathered copy and the two factors go through the tuned
-// triangular solve, which answers this shape in a third of the time the
-// general solver takes for it.
+// answers in a column-major buffer of its own.  `op` may be N, T, or C
+// (conjugate transpose for complex matrices).
 template <typename scalar_t>
 Tensor solve_from_factors(const Tensor& LU_cm, const Tensor& pivots,
-                   const Tensor& B_cm, bool transpose) {
+                          const Tensor& B_cm, cublasOperation_t op) {
+    using Tr = CusolverTraits<scalar_t>;
     constexpr int64_t kColumnChunk = 65535;
     constexpr int64_t kRowsPerBlock = 256;
+    const bool transpose_like = (op != CUBLAS_OP_N);
     const int64_t n = LU_cm.size(-2);
     const int64_t nrhs = B_cm.size(-1);
     const int64_t bs = linear_batch_size(batch_shape_of(B_cm));
@@ -749,30 +1174,86 @@ Tensor solve_from_factors(const Tensor& LU_cm, const Tensor& pivots,
     const int64_t b_ms = matrix_stride_of(B_cm);
     const int64_t ldb = B_cm.size(-2);
     auto stream = getCurrentCUDAStream().stream();
-    // Per-matrix route tables: a shared buffer would be overwritten by every
-    // permutation kernel in the batch, leaving all solves with the last
-    // matrix's row permutation.
     Tensor routes = Tensor::empty({bs * 2 * n}, DType::Int32, B_cm.device());
     auto* route_data = routes.data_ptr<int32_t>();
     const auto* piv = pivots.data_ptr<int32_t>();
-    for (int64_t i = 0; i < bs; ++i) {
-        row_permutation_kernel<<<1, 1, 0, stream>>>(
-            n, &piv[i * n], route_data + i * 2 * n,
-            transpose ? route_data + i * 2 * n + n : nullptr);
-    }
     Tensor solved = empty_column_major(
         static_cast<std::vector<int64_t>>(B_cm.shape()), B_cm.dtype(),
         B_cm.device());
-    auto* lu = LU_cm.data_ptr<scalar_t>();
-    auto* src = B_cm.data_ptr<scalar_t>();
-    auto* dst = solved.data_ptr<scalar_t>();
+    auto* lu = ptr_as<scalar_t>(LU_cm);
+    auto* src = ptr_as<scalar_t>(B_cm);
+    auto* dst = ptr_as<scalar_t>(solved);
     const auto handle = CUDAContext::getCublasHandle();
     const unsigned row_blocks =
         static_cast<unsigned>((n + kRowsPerBlock - 1) / kRowsPerBlock);
+
+    if (bs > 1 && bs <= 65535) {
+        batched_row_permutation_kernel
+            <<<static_cast<unsigned>((bs + 255) / 256), 256, 0, stream>>>(
+                bs, n, piv, route_data, transpose_like);
+        Tensor ptrs = Tensor::empty({2 * bs}, DType::Int64, B_cm.device());
+        auto** a_ptrs = reinterpret_cast<const scalar_t**>(ptrs.data_ptr());
+        auto** b_ptrs = reinterpret_cast<scalar_t**>(ptrs.data_ptr()) + bs;
+        const scalar_t alpha = LinalgMath<scalar_t>::one();
+        if (!transpose_like) {
+            for (int64_t c0 = 0; c0 < nrhs; c0 += kColumnChunk) {
+                const int64_t cols = std::min<int64_t>(kColumnChunk, nrhs - c0);
+                batched_gather_rows_kernel<scalar_t><<<
+                    dim3(row_blocks, static_cast<unsigned>(cols), static_cast<unsigned>(bs)),
+                    kRowsPerBlock, 0, stream>>>(
+                    src, dst, route_data, b_ms, 2 * n, 0, ldb, n, cols, c0);
+            }
+            fill_strided_ptrs_pair_kernel<scalar_t>
+                <<<static_cast<unsigned>((bs + 255) / 256), 256, 0, stream>>>(
+                    a_ptrs, lu, lu_ms, b_ptrs, dst, b_ms, bs);
+            CUBLAS_CHECK(Tr::trsm_batched(
+                handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER,
+                CUBLAS_OP_N, CUBLAS_DIAG_UNIT,
+                static_cast<int>(n), static_cast<int>(nrhs),
+                &alpha, a_ptrs, static_cast<int>(n),
+                b_ptrs, static_cast<int>(ldb), static_cast<int>(bs)));
+            CUBLAS_CHECK(Tr::trsm_batched(
+                handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER,
+                CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
+                static_cast<int>(n), static_cast<int>(nrhs),
+                &alpha, a_ptrs, static_cast<int>(n),
+                b_ptrs, static_cast<int>(ldb), static_cast<int>(bs)));
+        } else {
+            fill_strided_ptrs_pair_kernel<scalar_t>
+                <<<static_cast<unsigned>((bs + 255) / 256), 256, 0, stream>>>(
+                    a_ptrs, lu, lu_ms, b_ptrs, src, b_ms, bs);
+            CUBLAS_CHECK(Tr::trsm_batched(
+                handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER,
+                op, CUBLAS_DIAG_NON_UNIT,
+                static_cast<int>(n), static_cast<int>(nrhs),
+                &alpha, a_ptrs, static_cast<int>(n),
+                b_ptrs, static_cast<int>(ldb), static_cast<int>(bs)));
+            CUBLAS_CHECK(Tr::trsm_batched(
+                handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER,
+                op, CUBLAS_DIAG_UNIT,
+                static_cast<int>(n), static_cast<int>(nrhs),
+                &alpha, a_ptrs, static_cast<int>(n),
+                b_ptrs, static_cast<int>(ldb), static_cast<int>(bs)));
+            for (int64_t c0 = 0; c0 < nrhs; c0 += kColumnChunk) {
+                const int64_t cols = std::min<int64_t>(kColumnChunk, nrhs - c0);
+                batched_gather_rows_kernel<scalar_t><<<
+                    dim3(row_blocks, static_cast<unsigned>(cols), static_cast<unsigned>(bs)),
+                    kRowsPerBlock, 0, stream>>>(
+                    src, dst, route_data, b_ms, 2 * n, n, ldb, n, cols, c0);
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return solved;
+    }
+
+    for (int64_t i = 0; i < bs; ++i) {
+        row_permutation_kernel<<<1, 1, 0, stream>>>(
+            n, &piv[i * n], route_data + i * 2 * n,
+            transpose_like ? route_data + i * 2 * n + n : nullptr);
+    }
     for (int64_t i = 0; i < bs; ++i) {
         scalar_t* moved = dst + i * b_ms;
-        if (!transpose) {
-            // op(A) = A: place the rows first, then solve the two factors.
+        if (!transpose_like) {
             for (int64_t c0 = 0; c0 < nrhs; c0 += kColumnChunk) {
                 const int64_t cols = std::min<int64_t>(kColumnChunk, nrhs - c0);
                 gather_rows_kernel<scalar_t><<<
@@ -788,15 +1269,13 @@ Tensor solve_from_factors(const Tensor& LU_cm, const Tensor& pivots,
                                      nrhs, CUBLAS_FILL_MODE_UPPER,
                                      CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT);
         } else {
-            // op(A) = A^T: the transposed factors are solved straight onto the
-            // right-hand side, and the permutation lands on the answer.
             scalar_t* work = src + i * b_ms;
             apply_one_trsm<scalar_t>(handle, lu + i * lu_ms, n, work, ldb, n,
                                      nrhs, CUBLAS_FILL_MODE_UPPER,
-                                     CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT);
+                                     op, CUBLAS_DIAG_NON_UNIT);
             apply_one_trsm<scalar_t>(handle, lu + i * lu_ms, n, work, ldb, n,
                                      nrhs, CUBLAS_FILL_MODE_LOWER,
-                                     CUBLAS_OP_T, CUBLAS_DIAG_UNIT);
+                                     op, CUBLAS_DIAG_UNIT);
             for (int64_t c0 = 0; c0 < nrhs; c0 += kColumnChunk) {
                 const int64_t cols = std::min<int64_t>(kColumnChunk, nrhs - c0);
                 gather_rows_kernel<scalar_t><<<
@@ -814,16 +1293,6 @@ Tensor solve_from_factors(const Tensor& LU_cm, const Tensor& pivots,
 std::tuple<Tensor, Tensor, Tensor, Tensor>
 linalg_solve_ex_impl(const Tensor& A, const Tensor& B, bool left,
                      bool check_errors, bool keep_factors) {
-    if (complex_linalg(A.dtype())) {
-        const Device dev = A.device();
-        auto values = ops::_linalg_solve_ex(stage_on_cpu(A), stage_on_cpu(B),
-                                            left, check_errors);
-        return {back_to_device(std::get<0>(values), dev),
-                back_to_device(std::get<1>(values), dev),
-                back_to_device(std::get<2>(values), dev),
-                back_to_device(std::get<3>(values), dev)};
-    }
-
     const char* api = "linalg.solve_ex";
     check_is_matrix(A, api, "A");
     bool vector_case = B.dim() == 1;
@@ -854,27 +1323,26 @@ linalg_solve_ex_impl(const Tensor& A, const Tensor& B, bool left,
     Tensor pivots = Tensor::zeros(cat_batch(batch_shape_of(LU_work), {n}),
                                   DType::Int32, A.device());
     Tensor info = Tensor::zeros(batch_shape_of(LU_work), DType::Int32, A.device());
-    run_real(A.dtype(), [&](auto tag) {
+    run_real_or_complex(A.dtype(), [&](auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         apply_getrf<T>(LU_work, pivots, info);
     });
 
     Tensor result;
     if (left) {
-        // op(A) = A or conj-transposed A; real dtypes: adjoint handled via 'T'.
         Tensor B_cm = clone_batched_column_major(expand_to_batch(B_2d, batch));
-        run_real(A.dtype(), [&](auto tag) {
+        run_real_or_complex(A.dtype(), [&](auto tag) {
             using T = std::remove_pointer_t<decltype(tag)>;
-            B_cm = solve_from_factors<T>(LU_work, pivots, B_cm, false);
+            B_cm = solve_from_factors<T>(LU_work, pivots, B_cm, CUBLAS_OP_N);
         });
         result = B_cm.contiguous();
     } else {
-        // X A = B <=> A^T X^T = B^T: solve against the transposed RHS.
+        // X A = B <=> A^T X^T = B^T (non-conjugate transpose for both real and complex).
         Tensor BT_cm =
             clone_batched_column_major(expand_to_batch(B_2d, batch).transpose(-2, -1));
-        run_real(A.dtype(), [&](auto tag) {
+        run_real_or_complex(A.dtype(), [&](auto tag) {
             using T = std::remove_pointer_t<decltype(tag)>;
-            BT_cm = solve_from_factors<T>(LU_work, pivots, BT_cm, true);
+            BT_cm = solve_from_factors<T>(LU_work, pivots, BT_cm, CUBLAS_OP_T);
         });
         result = BT_cm.contiguous().transpose(-2, -1).contiguous();
     }
@@ -928,35 +1396,28 @@ __global__ void eye_batched_kernel(int64_t n, int64_t matrix_stride,
     const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
     for (; index < total; index += step) {
         const int64_t i = index % matrix_stride;
-        out[index] = (i / n == i % n) ? T(1) : T(0);
+        out[index] = (i / n == i % n) ? LinalgMath<T>::one() : LinalgMath<T>::zero();
     }
 }
 
 std::tuple<Tensor, Tensor> linalg_inv_ex_kernel_cuda(const Tensor& A,
                                                      bool check_errors) {
-    if (complex_linalg(A.dtype())) {
-        const Device dev = A.device();
-        auto values = ops::linalg_inv_ex(stage_on_cpu(A), check_errors);
-        return {back_to_device(std::get<0>(values), dev),
-                back_to_device(std::get<1>(values), dev)};
-    }
-
     square_check_inputs(A, "linalg.inv_ex");
     const int64_t n = A.size(-1);
     const int64_t ms = n * n;
     const int64_t bs = linear_batch_size(batch_shape_of(A));
     if (n == 0) {
-        run_real(A.dtype(), [](auto) {});
+        run_real_or_complex(A.dtype(), [](auto) {});
         return {Tensor::empty(A.shape(), A.dtype(), A.device()),
                 Tensor::zeros(batch_shape_of(A), DType::Int32, A.device())};
     }
     Tensor identity = Tensor::empty(A.shape(), A.dtype(), A.device());
     const auto stream = getCurrentCUDAStream().stream();
     if (bs * ms > 0) {
-        run_real(A.dtype(), [&](auto tag) {
+        run_real_or_complex(A.dtype(), [&](auto tag) {
             using T = std::remove_pointer_t<decltype(tag)>;
             const auto blocks = static_cast<unsigned>(std::min<int64_t>((bs * ms + 255) / 256, 65535));
-            eye_batched_kernel<<<blocks, 256, 0, stream>>>(n, ms, bs, identity.data_ptr<T>());
+            eye_batched_kernel<T><<<blocks, 256, 0, stream>>>(n, ms, bs, ptr_as<T>(identity));
         });
         checkCuda(cudaGetLastError(), "linalg.inv identity");
     }
@@ -977,7 +1438,7 @@ __global__ void zero_potrf_opposite_triangle_kernel(
     const int64_t row = local % n;
     const int64_t col = local / n;
     if ((uplo == 'U' && row > col) || (uplo == 'L' && row < col)) {
-        data[index] = scalar_t(0);
+        data[index] = LinalgMath<scalar_t>::zero();
     }
 }
 
@@ -993,7 +1454,7 @@ __global__ void potrf_pointer_array_kernel(scalar_t** dst, scalar_t* base,
 template <typename scalar_t>
 void apply_potrf(const Tensor& L, const Tensor& info, char uplo) {
     using Tr = CusolverTraits<scalar_t>;
-    auto* a = L.data_ptr<scalar_t>();
+    auto* a = ptr_as<scalar_t>(L);
     auto* info_data = info.data_ptr<int32_t>();
     const int64_t ms = matrix_stride_of(L);
     const int64_t batch = batch_count_of(L);
@@ -1015,9 +1476,7 @@ void apply_potrf(const Tensor& L, const Tensor& info, char uplo) {
         int lwork = 0;
         CUSOLVER_CHECK(Tr::potrf_bufferSize(handle, uplo, n, a, lda, &lwork));
         Tensor work = Tensor::empty({std::max(lwork, 1)}, L.dtype(), L.device());
-        scalar_t* work_ptr =
-            Tr::is_float ? reinterpret_cast<scalar_t*>(static_cast<void*>(work.data_ptr<float>()))
-                         : reinterpret_cast<scalar_t*>(static_cast<void*>(work.data_ptr<double>()));
+        scalar_t* work_ptr = ptr_as<scalar_t>(work);
         for (int64_t i = 0; i < batch; ++i) {
             CUSOLVER_CHECK(Tr::potrf(handle, uplo, n, &a[i * ms], lda, work_ptr,
                                      lwork, &info_data[i]));
@@ -1034,13 +1493,6 @@ void apply_potrf(const Tensor& L, const Tensor& info, char uplo) {
 
 std::tuple<Tensor, Tensor> linalg_cholesky_ex_kernel_cuda(const Tensor& A, bool upper,
                                                           bool check_errors) {
-    if (complex_linalg(A.dtype())) {
-        const Device dev = A.device();
-        auto values = ops::linalg_cholesky_ex(stage_on_cpu(A), upper, check_errors);
-        return {back_to_device(std::get<0>(values), dev),
-                back_to_device(std::get<1>(values), dev)};
-    }
-
     square_check_inputs(A, "linalg.cholesky_ex");
     Tensor L = clone_batched_column_major(A);
     const auto batch = batch_shape_of(A);
@@ -1049,7 +1501,7 @@ std::tuple<Tensor, Tensor> linalg_cholesky_ex_kernel_cuda(const Tensor& A, bool 
         info.zero_();
         return {L, info};
     }
-    run_real(A.dtype(), [&](auto tag) {
+    run_real_or_complex(A.dtype(), [&](auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         apply_potrf<T>(L, info, upper ? 'U' : 'L');
     });
@@ -1061,13 +1513,6 @@ std::tuple<Tensor, Tensor> linalg_cholesky_ex_kernel_cuda(const Tensor& A, bool 
 
 Tensor linalg_lu_solve_kernel_cuda(const Tensor& LU, const Tensor& pivots,
                                    const Tensor& B, bool left, bool adjoint) {
-    if (complex_linalg(LU.dtype())) {
-        const Device dev = LU.device();
-        Tensor result = ops::linalg_lu_solve(stage_on_cpu(LU), stage_on_cpu(pivots),
-                                             stage_on_cpu(B), left, adjoint);
-        return back_to_device(result, dev);
-    }
-
     const char* api = "linalg.lu_solve";
     square_check_inputs(LU, api, "LU");
     check_is_matrix(B, api, "B");
@@ -1083,17 +1528,31 @@ Tensor linalg_lu_solve_kernel_cuda(const Tensor& LU, const Tensor& pivots,
     Tensor piv_exp = pivots.expand(piv_shape).contiguous();
     if (left) {
         Tensor B_cm = clone_batched_column_major(expand_to_batch(B, batch));
-        run_real(LU.dtype(), [&](auto tag) {
+        run_real_or_complex(LU.dtype(), [&](auto tag) {
             using T = std::remove_pointer_t<decltype(tag)>;
-            B_cm = solve_from_factors<T>(LU_work, piv_exp, B_cm, adjoint);
+            const cublasOperation_t op = !adjoint
+                ? CUBLAS_OP_N
+                : (LinalgMath<T>::is_complex ? CUBLAS_OP_C : CUBLAS_OP_T);
+            B_cm = solve_from_factors<T>(LU_work, piv_exp, B_cm, op);
         });
         return B_cm.contiguous();
     }
+    if (adjoint) {
+        // X A^H = B <=> A X^H = B^H
+        Tensor BH_cm =
+            clone_batched_column_major(expand_to_batch(B, batch).mH());
+        run_real_or_complex(LU.dtype(), [&](auto tag) {
+            using T = std::remove_pointer_t<decltype(tag)>;
+            BH_cm = solve_from_factors<T>(LU_work, piv_exp, BH_cm, CUBLAS_OP_N);
+        });
+        return BH_cm.contiguous().mH().contiguous();
+    }
+    // X A = B <=> A^T X^T = B^T
     Tensor BT_cm =
         clone_batched_column_major(expand_to_batch(B, batch).transpose(-2, -1));
-    run_real(LU.dtype(), [&](auto tag) {
+    run_real_or_complex(LU.dtype(), [&](auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
-        BT_cm = solve_from_factors<T>(LU_work, piv_exp, BT_cm, !adjoint);
+        BT_cm = solve_from_factors<T>(LU_work, piv_exp, BT_cm, CUBLAS_OP_T);
     });
     return BT_cm.contiguous().transpose(-2, -1).contiguous();
 }
@@ -1103,8 +1562,8 @@ Tensor linalg_lu_solve_kernel_cuda(const Tensor& LU, const Tensor& pivots,
 template <typename scalar_t>
 void apply_geqrf(const Tensor& QR_cm, const Tensor& tau) {
     using Tr = CusolverTraits<scalar_t>;
-    auto* a = QR_cm.data_ptr<scalar_t>();
-    auto* tau_ptr = tau.data_ptr<scalar_t>();
+    auto* a = ptr_as<scalar_t>(QR_cm);
+    auto* tau_ptr = ptr_as<scalar_t>(tau);
     const int64_t ms = matrix_stride_of(QR_cm);
     const int64_t tau_stride = tau.dim() > 1 ? tau.size(-1) : tau.numel();
     const int64_t batch = batch_count_of(QR_cm);
@@ -1116,9 +1575,7 @@ void apply_geqrf(const Tensor& QR_cm, const Tensor& tau) {
     CUSOLVER_CHECK(Tr::geqrf_bufferSize(handle, m, n, a, lda, &lwork));
     Tensor work = Tensor::empty({std::max(lwork, 1)}, QR_cm.dtype(),
                                 QR_cm.device());
-    scalar_t* work_ptr =
-        Tr::is_float ? reinterpret_cast<scalar_t*>(static_cast<void*>(work.data_ptr<float>()))
-                     : reinterpret_cast<scalar_t*>(static_cast<void*>(work.data_ptr<double>()));
+    scalar_t* work_ptr = ptr_as<scalar_t>(work);
     Tensor dev_info = Tensor::zeros({batch}, DType::Int32, QR_cm.device());
     auto* info_data = dev_info.data_ptr<int32_t>();
     for (int64_t i = 0; i < batch; ++i) {
@@ -1132,8 +1589,8 @@ template <typename scalar_t>
 void apply_orgqr(Tensor& Q_cm, const Tensor& tau) {
     using Tr = CusolverTraits<scalar_t>;
     if (Q_cm.numel() == 0) return;
-    auto* a = Q_cm.data_ptr<scalar_t>();
-    const auto* tau_ptr = tau.data_ptr<scalar_t>();
+    auto* a = ptr_as<scalar_t>(Q_cm);
+    const auto* tau_ptr = ptr_as<scalar_t>(tau);
     const int64_t ms = matrix_stride_of(Q_cm);
     const int64_t tau_stride = tau.dim() > 1 ? tau.size(-1) : tau.numel();
     const int64_t batch = batch_count_of(Q_cm);
@@ -1146,9 +1603,7 @@ void apply_orgqr(Tensor& Q_cm, const Tensor& tau) {
     CUSOLVER_CHECK(Tr::orgqr_bufferSize(handle, m, n, k, a, lda, tau_ptr, &lwork));
     Tensor work = Tensor::empty({std::max(lwork, 1)}, Q_cm.dtype(),
                                 Q_cm.device());
-    scalar_t* work_ptr =
-        Tr::is_float ? reinterpret_cast<scalar_t*>(static_cast<void*>(work.data_ptr<float>()))
-                     : reinterpret_cast<scalar_t*>(static_cast<void*>(work.data_ptr<double>()));
+    scalar_t* work_ptr = ptr_as<scalar_t>(work);
     Tensor dev_info = Tensor::zeros({batch}, DType::Int32, Q_cm.device());
     auto* info_data = dev_info.data_ptr<int32_t>();
     for (int64_t i = 0; i < batch; ++i) {
@@ -1166,9 +1621,9 @@ void apply_ormqr(const Tensor& QR_cm, const Tensor& tau, Tensor& C_cm,
                  bool transpose,
                  cublasSideMode_t side = CUBLAS_SIDE_LEFT) {
     using Tr = CusolverTraits<scalar_t>;
-    auto* a = QR_cm.data_ptr<scalar_t>();
-    auto* tau_ptr = tau.data_ptr<scalar_t>();
-    auto* c = C_cm.data_ptr<scalar_t>();
+    auto* a = ptr_as<scalar_t>(QR_cm);
+    auto* tau_ptr = ptr_as<scalar_t>(tau);
+    auto* c = ptr_as<scalar_t>(C_cm);
     const int64_t a_ms = matrix_stride_of(QR_cm);
     const int64_t tau_stride = tau.dim() > 1 ? tau.size(-1) : tau.numel();
     const int64_t c_ms = matrix_stride_of(C_cm);
@@ -1179,15 +1634,15 @@ void apply_ormqr(const Tensor& QR_cm, const Tensor& tau, Tensor& C_cm,
     const int lda = std::max(1, static_cast<int>(QR_cm.size(-2)));
     const int ldc = std::max(1, m);
     const auto handle = CUDAContext::getCusolverDnHandle();
-    const cublasOperation_t trans = transpose ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const cublasOperation_t trans = !transpose
+        ? CUBLAS_OP_N
+        : (LinalgMath<scalar_t>::is_complex ? CUBLAS_OP_C : CUBLAS_OP_T);
     int lwork = 0;
     CUSOLVER_CHECK(Tr::ormqr_bufferSize(handle, side, trans, m, n, k, a, lda,
                                         tau_ptr, c, ldc, &lwork));
     Tensor work = Tensor::empty({std::max(lwork, 1)}, C_cm.dtype(),
                                 C_cm.device());
-    scalar_t* work_ptr =
-        Tr::is_float ? reinterpret_cast<scalar_t*>(static_cast<void*>(work.data_ptr<float>()))
-                     : reinterpret_cast<scalar_t*>(static_cast<void*>(work.data_ptr<double>()));
+    scalar_t* work_ptr = ptr_as<scalar_t>(work);
     // The solver only flags an invalid argument in info, and every argument
     // was validated before dispatch, so the flag is never read back; a single
     // device slot receives each call's (ignored) status.
@@ -1213,7 +1668,7 @@ __global__ void triu_extract_kernel(const scalar_t* src, scalar_t* dst,
     const int64_t row = local % rows;
     const int64_t col = local / rows;
     dst[idx] = col >= row ? src[b * ld_src * cols + col * ld_src + row]
-                          : scalar_t(0);
+                          : LinalgMath<scalar_t>::zero();
 }
 
 template <typename scalar_t>
@@ -1225,69 +1680,63 @@ std::tuple<Tensor, Tensor> linalg_qr_kernel_cuda_impl(const Tensor& A,
     const int64_t k = std::min(m, n);
     const auto batch = batch_shape_of(A);
     const bool reduced = mode != "complete";
+    const bool compute_q = mode != "r" && mode != "R";
     Tensor tau = Tensor::zeros(cat_batch(batch, {k}), A.dtype(), A.device());
-    run_real(A.dtype(), [&](auto tag) {
-        using T = std::remove_pointer_t<decltype(tag)>;
-        apply_geqrf<T>(QR, tau);
-    });
+    if (k > 0 && A.numel() > 0) {
+        apply_geqrf<scalar_t>(QR, tau);
+    }
 
     const int64_t qcols = reduced ? k : m;
     const int64_t rrows = reduced ? k : m;
     const int64_t bs = linear_batch_size(batch);
 
-    // Pack the first qcols reflector columns of each matrix into orgqr's
-    // input.  Both buffers are column-major with leading dimension m, so a
-    // column is one contiguous run of m elements and the packed region of a
-    // matrix is one contiguous run of m*qcols elements; the loop walks the
-    // batch because the packed regions of consecutive matrices do not
-    // concatenate when qcols < n.
-    Tensor Q_in = empty_column_major(cat_batch(batch, {m, qcols}),
-                                     A.dtype(), A.device());
-    run_real(A.dtype(), [&](auto tag) {
-        using T = std::remove_pointer_t<decltype(tag)>;
+    Tensor Q_out;
+    if (!compute_q) {
+        Q_out = Tensor::empty({0}, A.dtype(), A.device());
+    } else {
+        Tensor Q_in = empty_column_major(cat_batch(batch, {m, qcols}),
+                                         A.dtype(), A.device());
         if (m > 0 && qcols > 0) {
             const int64_t qr_ms = matrix_stride_of(QR);
+            const int64_t copy_cols = std::min(qcols, n);
+            if (qcols > n) {
+                Q_in.zero_();
+            }
             for (int64_t b = 0; b < bs; ++b) {
                 CUDA_CHECK(cudaMemcpyAsync(
-                    Q_in.data_ptr<T>() + b * m * qcols,
-                    QR.data_ptr<T>() + b * qr_ms, sizeof(T) * m * qcols,
+                    ptr_as<scalar_t>(Q_in) + b * m * qcols,
+                    ptr_as<scalar_t>(QR) + b * qr_ms,
+                    sizeof(scalar_t) * m * copy_cols,
                     cudaMemcpyDeviceToDevice,
                     getCurrentCUDAStream().stream()));
             }
+            if (k > 0) {
+                apply_orgqr<scalar_t>(Q_in, tau);
+            }
         }
-        apply_orgqr<T>(Q_in, tau);
-    });
+        Q_out = Q_in.contiguous();
+    }
 
     // R: upper triangle of the geqrf buffer.
     Tensor R = empty_column_major(cat_batch(batch, {rrows, n}), A.dtype(),
                                   A.device());
-    run_real(A.dtype(), [&](auto tag) {
-        using T = std::remove_pointer_t<decltype(tag)>;
-        const int64_t total = bs * rrows * n;
-        if (total > 0) {
-            triu_extract_kernel<T><<<static_cast<unsigned>((total + 255) / 256),
-                                     256, 0,
-                                     getCurrentCUDAStream().stream()>>>(
-                QR.data_ptr<T>(), R.data_ptr<T>(), m, rrows, n, total);
-        }
-    });
-    return {Q_in.contiguous(), R.contiguous()};
+    const int64_t total = bs * rrows * n;
+    if (total > 0) {
+        triu_extract_kernel<scalar_t><<<static_cast<unsigned>((total + 255) / 256),
+                                        256, 0,
+                                        getCurrentCUDAStream().stream()>>>(
+            ptr_as<scalar_t>(QR), ptr_as<scalar_t>(R), m, rrows, n, total);
+    }
+    return {Q_out, R.contiguous()};
 }
 
 std::tuple<Tensor, Tensor> linalg_qr_kernel_cuda(const Tensor& A,
                                                  const std::string& mode) {
-    if (complex_linalg(A.dtype())) {
-        const Device dev = A.device();
-        auto values = ops::linalg_qr(stage_on_cpu(A), mode);
-        return {back_to_device(std::get<0>(values), dev),
-                back_to_device(std::get<1>(values), dev)};
-    }
-
     check_is_matrix(A, "linalg.qr");
     if (mode != "reduced" && mode != "complete" && mode != "r" && mode != "R") {
         TP_THROW(RuntimeError, "linalg.qr: mode '", mode, "' not recognized.");
     }
-    return run_real(A.dtype(), [&](auto tag) -> std::tuple<Tensor, Tensor> {
+    return run_real_or_complex(A.dtype(), [&](auto tag) -> std::tuple<Tensor, Tensor> {
         using T = std::remove_pointer_t<decltype(tag)>;
         return linalg_qr_kernel_cuda_impl<T>(A, mode);
     });
@@ -1313,9 +1762,10 @@ std::tuple<Tensor, Tensor> geqrf_cuda(const Tensor& self) {
     if (self.dim() < 2) {
         TP_THROW(RuntimeError, "geqrf(): input must have at least 2 dimensions");
     }
-    if (self.dtype() != DType::Float32 && self.dtype() != DType::Float64) {
+    if (self.dtype() != DType::Float32 && self.dtype() != DType::Float64 &&
+        self.dtype() != DType::ComplexFloat && self.dtype() != DType::ComplexDouble) {
         TP_THROW(RuntimeError,
-                 "geqrf(): only float32 and float64 matrices are supported on "
+                 "geqrf(): only float32/float64/complex64/complex128 matrices are supported on "
                  "the CUDA backend");
     }
     const int64_t m = self.size(-2);
@@ -1325,7 +1775,7 @@ std::tuple<Tensor, Tensor> geqrf_cuda(const Tensor& self) {
                                self.dtype(), self.device());
     Tensor QR = clone_batched_column_major(self);
     if (k == 0) return {QR.contiguous(), tau};
-    run_real(self.dtype(), [&](auto tag) {
+    run_real_or_complex(self.dtype(), [&](auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         apply_geqrf<T>(QR, tau);
     });
@@ -1341,9 +1791,10 @@ Tensor ormqr_cuda(const Tensor& self, const Tensor& tau, const Tensor& other,
         TP_THROW(RuntimeError,
                  "ormqr(): self, tau and other must share the same dtype");
     }
-    if (self.dtype() != DType::Float32 && self.dtype() != DType::Float64) {
+    if (self.dtype() != DType::Float32 && self.dtype() != DType::Float64 &&
+        self.dtype() != DType::ComplexFloat && self.dtype() != DType::ComplexDouble) {
         TP_THROW(RuntimeError,
-                 "ormqr(): only float32 and float64 reflectors are supported "
+                 "ormqr(): only float32/float64/complex64/complex128 reflectors are supported "
                  "on the CUDA backend");
     }
     const int64_t m = self.size(-2);
@@ -1396,7 +1847,7 @@ Tensor ormqr_cuda(const Tensor& self, const Tensor& tau, const Tensor& other,
     // conversion pass is needed on the way out.
     if (left) {
         Tensor C = clone_batched_column_major(other);
-        run_real(self.dtype(), [&](auto tag) {
+        run_real_or_complex(self.dtype(), [&](auto tag) {
             using T = std::remove_pointer_t<decltype(tag)>;
             apply_ormqr<T>(QR, tau_c, C, transpose);
         });
@@ -1406,7 +1857,7 @@ Tensor ormqr_cuda(const Tensor& self, const Tensor& tau, const Tensor& other,
     // exactly the side the solver applies them to when told so; no transposed
     // staging copy is needed.
     Tensor C = clone_batched_column_major(other);
-    run_real(self.dtype(), [&](auto tag) {
+    run_real_or_complex(self.dtype(), [&](auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         apply_ormqr<T>(QR, tau_c, C, transpose, CUBLAS_SIDE_RIGHT);
     });
@@ -1414,13 +1865,6 @@ Tensor ormqr_cuda(const Tensor& self, const Tensor& tau, const Tensor& other,
 }
 
 std::tuple<Tensor, Tensor> linalg_polar_kernel_cuda(const Tensor& A) {
-    if (complex_linalg(A.dtype())) {
-        const Device dev = A.device();
-        auto values = ops::linalg_polar(stage_on_cpu(A));
-        return {back_to_device(std::get<0>(values), dev),
-                back_to_device(std::get<1>(values), dev)};
-    }
-
     check_is_matrix(A, "linalg.polar");
     if (A.size(-2) < A.size(-1)) {
         TP_THROW(RuntimeError,
@@ -1445,13 +1889,6 @@ std::tuple<Tensor, Tensor> linalg_polar_out_kernel_cuda(const Tensor& A,
 }
 
 Tensor linalg_householder_product_kernel_cuda(const Tensor& input, const Tensor& tau) {
-    if (complex_linalg(input.dtype())) {
-        const Device dev = input.device();
-        Tensor result = ops::linalg_householder_product(stage_on_cpu(input),
-                                                        stage_on_cpu(tau));
-        return back_to_device(result, dev);
-    }
-
     const char* api = "linalg.householder_product";
     check_is_matrix(input, api);
     if (input.size(-2) < input.size(-1)) {
@@ -1468,7 +1905,7 @@ Tensor linalg_householder_product_kernel_cuda(const Tensor& input, const Tensor&
         TP_THROW(RuntimeError, api, ": input and tau must have the same dtype");
     }
     Tensor result = clone_batched_column_major(input);
-    run_real(input.dtype(), [&](auto tag) {
+    run_real_or_complex(input.dtype(), [&](auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         apply_orgqr<T>(result, tau);
     });
@@ -1486,15 +1923,47 @@ Tensor& linalg_householder_product_out_kernel_cuda(const Tensor& input,
 // --------------------------------------------------------------- syevj ----
 
 template <typename scalar_t>
+void apply_syevd(const Tensor& values, const Tensor& vectors,
+                 const Tensor& infos, bool upper,
+                 bool compute_eigenvectors) {
+    using Tr = CusolverTraits<scalar_t>;
+    using real_t = typename Tr::real_t;
+    const int n = static_cast<int>(vectors.size(-1));
+    const int lda = std::max(1, n);
+    const int64_t batch = batch_count_of(vectors);
+    const int64_t ms = matrix_stride_of(vectors);
+    auto* vectors_data = ptr_as<scalar_t>(vectors);
+    auto* values_data = values.data_ptr<real_t>();
+    auto* infos_data = infos.data_ptr<int32_t>();
+    const auto handle = CUDAContext::getCusolverDnHandle();
+    const char uplo = upper ? 'U' : 'L';
+    const cusolverEigMode_t jobz =
+            compute_eigenvectors ? CUSOLVER_EIG_MODE_VECTOR
+                                  : CUSOLVER_EIG_MODE_NOVECTOR;
+    int lwork = 0;
+    CUSOLVER_CHECK(Tr::syevd_bufferSize(
+            handle, jobz, uplo, n, vectors_data, lda, values_data, &lwork));
+    Tensor work = Tensor::empty({std::max(lwork, 1)}, vectors.dtype(),
+                                 vectors.device());
+    auto* work_data = ptr_as<scalar_t>(work);
+    for (int64_t i = 0; i < batch; ++i) {
+        CUSOLVER_CHECK(Tr::syevd(
+                handle, jobz, uplo, n, vectors_data + i * ms, lda,
+                values_data + i * n, work_data, lwork, infos_data + i));
+    }
+}
+
+template <typename scalar_t>
 void apply_syevj_batched(const Tensor& values, const Tensor& vectors,
                          const Tensor& infos, bool upper,
                          bool compute_eigenvectors) {
     using Tr = CusolverTraits<scalar_t>;
+    using real_t = typename Tr::real_t;
     const int n = static_cast<int>(vectors.size(-1));
     const int lda = std::max(1, n);
     const int batch = static_cast<int>(batch_count_of(vectors));
-    auto* vectors_data = vectors.data_ptr<scalar_t>();
-    auto* values_data = values.data_ptr<scalar_t>();
+    auto* vectors_data = ptr_as<scalar_t>(vectors);
+    auto* values_data = values.data_ptr<real_t>();
     auto* infos_data = infos.data_ptr<int32_t>();
     const auto handle = CUDAContext::getCusolverDnHandle();
     const cublasFillMode_t uplo = upper ? CUBLAS_FILL_MODE_UPPER
@@ -1513,7 +1982,7 @@ void apply_syevj_batched(const Tensor& values, const Tensor& vectors,
             params, batch));
     Tensor work = Tensor::empty({std::max(lwork, 1)}, vectors.dtype(),
                                  vectors.device());
-    auto* work_data = work.data_ptr<scalar_t>();
+    auto* work_data = ptr_as<scalar_t>(work);
     CUSOLVER_CHECK(Tr::syevj(
             handle, jobz, uplo, n, vectors_data, lda, values_data, work_data,
             lwork, infos_data, params, batch));
@@ -1568,8 +2037,9 @@ std::tuple<Tensor, Tensor> eigh_impl_cuda(const Tensor& A, bool upper,
     square_check_inputs(A, "linalg.eigh");
     const auto batch = batch_shape_of(A);
     const int64_t n = A.size(-1);
+    const DType val_dtype = real_dtype_of(A.dtype());
     if (A.numel() == 0) {
-        Tensor values = Tensor::empty(cat_batch(batch, {n}), A.dtype(),
+        Tensor values = Tensor::empty(cat_batch(batch, {n}), val_dtype,
                                       A.device());
         Tensor vectors = compute_eigenvectors
                 ? Tensor::empty(cat_batch(batch, {n, n}), A.dtype(), A.device())
@@ -1577,31 +2047,37 @@ std::tuple<Tensor, Tensor> eigh_impl_cuda(const Tensor& A, bool upper,
         return {values, vectors};
     }
     Tensor vectors = clone_batched_column_major(A);
-    Tensor values = Tensor::empty(cat_batch(batch, {n}), A.dtype(), A.device());
+    Tensor values = Tensor::empty(cat_batch(batch, {n}), val_dtype, A.device());
     Tensor info = Tensor::zeros(batch, DType::Int32, A.device());
-    run_real(A.dtype(), [&](auto tag) {
+    const int64_t bs = batch_count_of(vectors);
+    run_real_or_complex(A.dtype(), [&](auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
+        if constexpr (LinalgMath<T>::is_complex) {
+            if (bs > 1 && n <= 32) {
+                apply_syevj_batched<T>(values, vectors, info, upper,
+                                       compute_eigenvectors);
+            } else {
+                apply_syevd<T>(values, vectors, info, upper,
+                               compute_eigenvectors);
+            }
+        } else {
 #ifndef TP_HAS_XSYEV_BATCHED
-        apply_syevj_batched<T>(values, vectors, info, upper,
-                               compute_eigenvectors);
+            apply_syevj_batched<T>(values, vectors, info, upper,
+                                   compute_eigenvectors);
 #else
-        apply_xsyev_batched<T>(values, vectors, info, upper,
-                               compute_eigenvectors);
+            apply_xsyev_batched<T>(values, vectors, info, upper,
+                                   compute_eigenvectors);
 #endif
+        }
     });
     check_infos(info, "linalg.eigh", A.dim() == 2);
-    return {values.contiguous(), vectors.contiguous()};
+    return {values.contiguous(),
+            compute_eigenvectors ? vectors.contiguous()
+                                 : Tensor::empty({0}, A.dtype(), A.device())};
 }
 
 std::tuple<Tensor, Tensor> linalg_eigh_internal_kernel_cuda(
         const Tensor& A, const std::string& UPLO, bool compute_v) {
-    if (complex_linalg(A.dtype())) {
-        const Device dev = A.device();
-        auto values = ops::_linalg_eigh(stage_on_cpu(A), UPLO, compute_v);
-        return {back_to_device(std::get<0>(values), dev),
-                back_to_device(std::get<1>(values), dev)};
-    }
-
     if (UPLO != "U" && UPLO != "L") {
         TP_THROW(RuntimeError, "linalg.eigh: UPLO argument must be 'U' or 'L', got ", UPLO);
     }
@@ -1633,13 +2109,6 @@ Tensor& linalg_eigvalsh_out_kernel_cuda(const Tensor& A, const std::string& UPLO
 
 Tensor linalg_solve_triangular_kernel_cuda(const Tensor& A, const Tensor& B,
                                            bool upper, bool left, bool unitriangular) {
-    if (complex_linalg(A.dtype())) {
-        const Device dev = A.device();
-        Tensor result = ops::linalg_solve_triangular(stage_on_cpu(A), stage_on_cpu(B),
-                                                     upper, left, unitriangular);
-        return back_to_device(result, dev);
-    }
-
     const char* api = "linalg.solve_triangular";
     check_is_matrix(A, api, "A");
     check_is_matrix(B, api, "B");
@@ -1647,10 +2116,11 @@ Tensor linalg_solve_triangular_kernel_cuda(const Tensor& A, const Tensor& B,
     Tensor B_cm = clone_batched_column_major(expand_to_batch(B, batch));
     Tensor A_cm = clone_batched_column_major(expand_to_batch(A, batch));
     const int64_t bs = linear_batch_size(batch);
-    run_real(A.dtype(), [&](auto tag) {
+    run_real_or_complex(A.dtype(), [&](auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
-        auto* a = A_cm.data_ptr<T>();
-        auto* b = B_cm.data_ptr<T>();
+        using Tr = CusolverTraits<T>;
+        auto* a = ptr_as<T>(A_cm);
+        auto* b = ptr_as<T>(B_cm);
         const cublasSideMode_t side = left ? CUBLAS_SIDE_LEFT : CUBLAS_SIDE_RIGHT;
         const cublasFillMode_t uplo = upper ? CUBLAS_FILL_MODE_UPPER : CUBLAS_FILL_MODE_LOWER;
         const cublasDiagType_t diag =
@@ -1659,19 +2129,26 @@ Tensor linalg_solve_triangular_kernel_cuda(const Tensor& A, const Tensor& B,
         const int n = static_cast<int>(B.size(-1));
         const int lda = std::max<int>(1, static_cast<int>(A.size(-2)));
         const int ldb = std::max(1, m);
-        const T alpha = T(1);
+        const T alpha = LinalgMath<T>::one();
         const int64_t a_ms = matrix_stride_of(A_cm);
         const int64_t b_ms = matrix_stride_of(B_cm);
         const auto handle = CUDAContext::getCublasHandle();
-        for (int64_t i = 0; i < bs; ++i) {
-            if constexpr (std::is_same_v<T, float>) {
-                CUBLAS_CHECK(cublasStrsm(handle, side, uplo, CUBLAS_OP_N, diag,
-                                         m, n, &alpha, &a[i * a_ms], lda,
-                                         &b[i * b_ms], ldb));
-            } else {
-                CUBLAS_CHECK(cublasDtrsm(handle, side, uplo, CUBLAS_OP_N, diag,
-                                         m, n, &alpha, &a[i * a_ms], lda,
-                                         &b[i * b_ms], ldb));
+        if (bs > 1 && bs <= INT_MAX) {
+            Tensor ptrs = Tensor::empty({2 * bs}, DType::Int64, A.device());
+            auto** a_ptrs = reinterpret_cast<const T**>(ptrs.data_ptr());
+            auto** b_ptrs = reinterpret_cast<T**>(ptrs.data_ptr()) + bs;
+            fill_strided_ptrs_pair_kernel<T>
+                <<<static_cast<unsigned>((bs + 255) / 256), 256, 0,
+                   getCurrentCUDAStream().stream()>>>(
+                    a_ptrs, a, a_ms, b_ptrs, b, b_ms, bs);
+            CUBLAS_CHECK(Tr::trsm_batched(handle, side, uplo, CUBLAS_OP_N, diag,
+                                          m, n, &alpha, a_ptrs, lda, b_ptrs, ldb,
+                                          static_cast<int>(bs)));
+        } else {
+            for (int64_t i = 0; i < bs; ++i) {
+                CUBLAS_CHECK(Tr::trsm(handle, side, uplo, CUBLAS_OP_N, diag,
+                                      m, n, &alpha, &a[i * a_ms], lda,
+                                      &b[i * b_ms], ldb));
             }
         }
     });
@@ -1682,12 +2159,6 @@ Tensor linalg_solve_triangular_kernel_cuda(const Tensor& A, const Tensor& B,
 
 Tensor cholesky_solve_kernel_cuda(const Tensor& self, const Tensor& input2,
                                   bool upper) {
-    if (complex_linalg(self.dtype())) {
-        const Device dev = self.device();
-        Tensor result = ops::cholesky_solve(stage_on_cpu(self), stage_on_cpu(input2), upper);
-        return back_to_device(result, dev);
-    }
-
     const char* api = "cholesky_solve";
     check_is_matrix(self, api, "self");
     square_check_inputs(input2, api, "input2");
@@ -1713,11 +2184,11 @@ Tensor cholesky_solve_kernel_cuda(const Tensor& self, const Tensor& input2,
     const int ldb = std::max(1, static_cast<int>(self.size(-2)));
     const cublasFillMode_t uplo =
         upper ? CUBLAS_FILL_MODE_UPPER : CUBLAS_FILL_MODE_LOWER;
-    run_real(self.dtype(), [&](auto tag) {
+    run_real_or_complex(self.dtype(), [&](auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         using Tr = CusolverTraits<T>;
-        auto* a = A_cm.data_ptr<T>();
-        auto* b = B_cm.data_ptr<T>();
+        auto* a = ptr_as<T>(A_cm);
+        auto* b = ptr_as<T>(B_cm);
         const int64_t a_ms = matrix_stride_of(A_cm);
         const int64_t b_ms = matrix_stride_of(B_cm);
         const auto handle = CUDAContext::getCusolverDnHandle();
@@ -1736,36 +2207,29 @@ Tensor cholesky_solve_kernel_cuda(const Tensor& self, const Tensor& input2,
 // ------------------------------------------------------------------ lstsq --
 
 // Squares and sums the trailing rows of the column-major working RHS. After
-// the QR solve those rows hold Q^T B below the solution block, i.e. the
+// the QR solve those rows hold Q^H B below the solution block, i.e. the
 // residual vector of every right-hand side.
 template <typename scalar_t>
-__global__ void lstsq_residual_kernel(const scalar_t* b_cm, scalar_t* res,
-                                      int64_t ldb, int64_t nrhs,
-                                      int64_t row_begin, int64_t row_end,
-                                      int64_t count) {
+__global__ void lstsq_residual_kernel(
+    const scalar_t* b_cm, typename LinalgMath<scalar_t>::real_t* res,
+    int64_t ldb, int64_t nrhs, int64_t row_begin, int64_t row_end,
+    int64_t count) {
+    using M = LinalgMath<scalar_t>;
+    using real_t = typename M::real_t;
     const int64_t idx =
         static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= count) return;
     const int64_t i = idx / nrhs;
     const int64_t col = idx % nrhs;
     const scalar_t* column = b_cm + i * ldb * nrhs + col * ldb;
-    scalar_t acc = scalar_t(0);
-    for (int64_t r = row_begin; r < row_end; ++r) acc += column[r] * column[r];
+    real_t acc = real_t(0);
+    for (int64_t r = row_begin; r < row_end; ++r) acc += M::abs2(column[r]);
     res[idx] = acc;
 }
 
 std::tuple<Tensor, Tensor, Tensor, Tensor> linalg_lstsq_kernel_cuda(
         const Tensor& A, const Tensor& B, std::optional<double> rcond,
         const std::optional<std::string>& driver_opt) {
-    if (complex_linalg(A.dtype())) {
-        const Device dev = A.device();
-        auto values = ops::linalg_lstsq(stage_on_cpu(A), stage_on_cpu(B), rcond, driver_opt);
-        return {back_to_device(std::get<0>(values), dev),
-                back_to_device(std::get<1>(values), dev),
-                back_to_device(std::get<2>(values), dev),
-                back_to_device(std::get<3>(values), dev)};
-    }
-
     (void)rcond;  // the QR driver assumes full column rank, so no cutoff
     const char* api = "linalg.lstsq";
     const std::string driver = driver_opt.value_or("gels");
@@ -1821,9 +2285,10 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> linalg_lstsq_kernel_cuda(
     B_cm.slice(-2, 0, m).copy_(expand_to_batch(B_2d, batch));
 
     if (m > 0 && n > 0 && nrhs > 0) {
-        run_real(B.dtype(), [&](auto tag) {
+        run_real_or_complex(B.dtype(), [&](auto tag) {
             using T = std::remove_pointer_t<decltype(tag)>;
-            const T alpha = T(1);
+            using Tr = CusolverTraits<T>;
+            const T alpha = LinalgMath<T>::one();
             const auto handle = CUDAContext::getCublasHandle();
             if (m >= n) {
                 Tensor A_cm =
@@ -1831,29 +2296,18 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> linalg_lstsq_kernel_cuda(
                 Tensor tau = Tensor::zeros(cat_batch(batch, {n}), A.dtype(),
                                            A.device());
                 apply_geqrf<T>(A_cm, tau);
-                // B <- Q^T B over all m rows, then R X = Y on the leading n
+                // B <- Q^H B over all m rows, then R X = Y on the leading n
                 // rows leaves the residual vectors in rows n..m-1.
                 apply_ormqr<T>(A_cm, tau, B_cm, true);
                 for (int64_t i = 0; i < bs; ++i) {
-                    if constexpr (std::is_same_v<T, float>) {
-                        CUBLAS_CHECK(cublasStrsm(
-                            handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER,
-                            CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
-                            static_cast<int>(n), static_cast<int>(nrhs), &alpha,
-                            A_cm.data_ptr<float>() + i * matrix_stride_of(A_cm),
-                            static_cast<int>(m),
-                            B_cm.data_ptr<float>() + i * ldb * nrhs,
-                            static_cast<int>(ldb)));
-                    } else {
-                        CUBLAS_CHECK(cublasDtrsm(
-                            handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER,
-                            CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
-                            static_cast<int>(n), static_cast<int>(nrhs), &alpha,
-                            A_cm.data_ptr<double>() + i * matrix_stride_of(A_cm),
-                            static_cast<int>(m),
-                            B_cm.data_ptr<double>() + i * ldb * nrhs,
-                            static_cast<int>(ldb)));
-                    }
+                    CUBLAS_CHECK(Tr::trsm(
+                        handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER,
+                        CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
+                        static_cast<int>(n), static_cast<int>(nrhs), &alpha,
+                        ptr_as<T>(A_cm) + i * matrix_stride_of(A_cm),
+                        static_cast<int>(m),
+                        ptr_as<T>(B_cm) + i * ldb * nrhs,
+                        static_cast<int>(ldb)));
                 }
             } else {
                 // Wide system: factor A^H = Q R, solve R^H Z = B into the
@@ -1863,26 +2317,17 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> linalg_lstsq_kernel_cuda(
                 Tensor tau = Tensor::zeros(cat_batch(batch, {m}), A.dtype(),
                                            A.device());
                 apply_geqrf<T>(Ah_cm, tau);
+                const cublasOperation_t rh_op =
+                    LinalgMath<T>::is_complex ? CUBLAS_OP_C : CUBLAS_OP_T;
                 for (int64_t i = 0; i < bs; ++i) {
-                    if constexpr (std::is_same_v<T, float>) {
-                        CUBLAS_CHECK(cublasStrsm(
-                            handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER,
-                            CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
-                            static_cast<int>(m), static_cast<int>(nrhs), &alpha,
-                            Ah_cm.data_ptr<float>() + i * matrix_stride_of(Ah_cm),
-                            static_cast<int>(n),
-                            B_cm.data_ptr<float>() + i * ldb * nrhs,
-                            static_cast<int>(ldb)));
-                    } else {
-                        CUBLAS_CHECK(cublasDtrsm(
-                            handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER,
-                            CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
-                            static_cast<int>(m), static_cast<int>(nrhs), &alpha,
-                            Ah_cm.data_ptr<double>() + i * matrix_stride_of(Ah_cm),
-                            static_cast<int>(n),
-                            B_cm.data_ptr<double>() + i * ldb * nrhs,
-                            static_cast<int>(ldb)));
-                    }
+                    CUBLAS_CHECK(Tr::trsm(
+                        handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER,
+                        rh_op, CUBLAS_DIAG_NON_UNIT,
+                        static_cast<int>(m), static_cast<int>(nrhs), &alpha,
+                        ptr_as<T>(Ah_cm) + i * matrix_stride_of(Ah_cm),
+                        static_cast<int>(n),
+                        ptr_as<T>(B_cm) + i * ldb * nrhs,
+                        static_cast<int>(ldb)));
                 }
                 // The untouched tail rows hold the free components of Z;
                 // zero them so Q multiplies onto the exact minimizer.
@@ -1895,30 +2340,32 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> linalg_lstsq_kernel_cuda(
     Tensor solution = B_cm.contiguous().slice(-2, 0, n).contiguous();
     if (vector_case) solution = solution.squeeze(-1);
 
+    const DType res_dtype = real_dtype_of(B.dtype());
     Tensor residuals;
     if (m > n) {
-        residuals = Tensor::empty(cat_batch(batch, {nrhs}), B.dtype(), B.device());
+        residuals = Tensor::empty(cat_batch(batch, {nrhs}), res_dtype, B.device());
         const int64_t count = bs * nrhs;
         if (count > 0) {
-            run_real(B.dtype(), [&](auto tag) {
+            run_real_or_complex(B.dtype(), [&](auto tag) {
                 using T = std::remove_pointer_t<decltype(tag)>;
+                using real_t = typename LinalgMath<T>::real_t;
                 const int block = 256;
                 const int grid =
                     static_cast<int>((count + block - 1) / block);
                 lstsq_residual_kernel<T><<<grid, block, 0,
                                            getCurrentCUDAStream().stream()>>>(
-                    B_cm.data_ptr<T>(), residuals.data_ptr<T>(), ldb, nrhs, n,
+                    ptr_as<T>(B_cm), residuals.data_ptr<real_t>(), ldb, nrhs, n,
                     m, count);
             });
         }
     } else {
-        residuals = Tensor::empty({0}, B.dtype(), B.device());
+        residuals = Tensor::empty({0}, res_dtype, B.device());
     }
     // The QR driver assumes full rank: no per-batch rank and no singular
     // values are reported.
     Tensor rank = Tensor::empty({0}, DType::Int64, B.device());
     Tensor singular_values =
-        Tensor::empty({0}, B.dtype(), B.device());
+        Tensor::empty({0}, res_dtype, B.device());
     return {solution, residuals, rank, singular_values};
 }
 
@@ -1927,14 +2374,6 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> linalg_lstsq_kernel_cuda(
 // A = P L U for any m x n matrix: the packed factorization unpacked on the
 // device into its permutation and its two triangles.
 std::tuple<Tensor, Tensor, Tensor> linalg_lu_kernel_cuda(const Tensor& A, bool pivot) {
-    if (complex_linalg(A.dtype())) {
-        const Device dev = A.device();
-        auto values = ops::linalg_lu(stage_on_cpu(A), pivot);
-        return {back_to_device(std::get<0>(values), dev),
-                back_to_device(std::get<1>(values), dev),
-                back_to_device(std::get<2>(values), dev)};
-    }
-
     (void)pivot;
     check_is_matrix(A, "linalg.lu");
     auto [LU, pivots, info] = lu_factor_ex_cuda_impl(A, false);

@@ -100,7 +100,7 @@ def try_to_reduce_precision(
 
 def indexing_dtype_strength_reduction(loop_body: LoopBody) -> None:
     """
-    Performs Value Range Analysis on LoopBody's fx graph to reduce precision of
+    Performs Value Range Analysis on LoopBody's graph graph to reduce precision of
     intermediaries from int64 to int32
     """
     bv = loop_body.bounds()
@@ -133,7 +133,7 @@ def indexing_dtype_strength_reduction(loop_body: LoopBody) -> None:
 
 @dataclass(frozen=True)
 class _ValueUseRule:
-    # These fields are op arguments, so Any covers FX nodes, SymPy exprs,
+    # These fields are op arguments, so Any covers graph nodes, SymPy exprs,
     # scalars, and nested tuples/lists. value_sinks seed the backward walk
     # unconditionally. value_inputs propagate value demand only when the op's
     # result is already value-reachable. indexing_inputs block propagation
@@ -144,7 +144,7 @@ class _ValueUseRule:
     indexing_inputs: tuple[Any, ...] = ()
 
 
-def _collect_fx_nodes(arg: Any) -> OrderedSet[Any]:
+def _collect_graph_nodes(arg: Any) -> OrderedSet[Any]:
     nodes: OrderedSet[Any] = OrderedSet()
 
     def add_node(node: Any) -> Any:
@@ -379,13 +379,13 @@ class _ValueUseAnalysis:
         rule = self.rule_for_node(node)
         if rule is None:
             return _collect_input_nodes(node)
-        return _collect_fx_nodes(rule.value_inputs) | _collect_fx_nodes(
+        return _collect_graph_nodes(rule.value_inputs) | _collect_graph_nodes(
             rule.value_sinks
         )
 
     def value_sink_nodes(self, node: Any) -> OrderedSet[Any]:
         rule = self.rule_for_node(node)
-        return _collect_fx_nodes(rule.value_sinks) if rule else OrderedSet()
+        return _collect_graph_nodes(rule.value_sinks) if rule else OrderedSet()
 
     def _enqueue_graph_output(self, graph: Any) -> None:
         output_nodes = graph.find_nodes(op="output", sort=False)

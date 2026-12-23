@@ -274,7 +274,12 @@ def _capture_line(lines, fn_name, params, kwparams=()):
     if len(params) == 1:
         tup += ','
     kw = '{' + ', '.join(f"'{k}': {k}" for k in kwparams) + '}'
-    lines.append(f'        _captured = _capture_call({fn_name}, ({tup}), {kw})')
+    target_expr = (
+        f"globals()[{fn_name!r}]"
+        if fn_name in params or fn_name in kwparams
+        else fn_name
+    )
+    lines.append(f'        _captured = _capture_call({target_expr}, ({tup}), {kw})')
     lines.append('        if _captured is not None:')
     lines.append('            return _captured')
 
@@ -289,9 +294,14 @@ def _out_capture_lines(fn_name, params, kwparams=(), indent='    '):
     if len(params) == 1:
         tup += ','
     kw = '{' + ', '.join([f"'{k}': {k}" for k in kwparams] + ["'out': out"]) + '}'
+    target_expr = (
+        f"globals()[{fn_name!r}]"
+        if fn_name in params or fn_name in kwparams or fn_name == 'out'
+        else fn_name
+    )
     return [
         f'{indent}if _graph_state._TRACE_DEPTH:',
-        f'{indent}    _captured = _capture_call({fn_name}, ({tup}), {kw})',
+        f'{indent}    _captured = _capture_call({target_expr}, ({tup}), {kw})',
         f'{indent}    if _captured is not None:',
         f'{indent}        return _captured',
     ]

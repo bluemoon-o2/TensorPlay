@@ -30,7 +30,7 @@ from typing import Any
 import tensorplay as tp
 import sympy
 
-from tensorplay.graph import Node as FxNode
+from tensorplay.graph import Node
 from tensorplay.graph.experimental.sympy_functions import (
     FloorDiv,
     Max,
@@ -261,7 +261,7 @@ class AuxIndexedTensor:
     indices: Any
 
 
-def make_fx_index_symbols(
+def make_graph_index_symbols(
     q_idx_node: Any,
     kv_idx_node: Any,
     non_lane_index_nodes: Any = (),
@@ -355,7 +355,7 @@ def select_score_mod_vec_size(
     )
 
 
-def fx_aux_index_to_sympy(
+def graph_aux_index_to_sympy(
     index: Any, index_symbols: Any, node_to_sympy: Any = None
 ) -> Any:
     """An index expression written in a body, as something positions can be asked of.
@@ -369,7 +369,7 @@ def fx_aux_index_to_sympy(
 
     if isinstance(index, (int, sympy.Integer)) and not isinstance(index, bool):
         return sympy.Integer(index)
-    if not isinstance(index, FxNode):
+    if not isinstance(index, Node):
         return None
     if index in index_symbols:
         return index_symbols[index]
@@ -383,20 +383,20 @@ def fx_aux_index_to_sympy(
     args = index.args
     target = index.target
     if target is tp.ops.tp.abs.default:
-        operand = fx_aux_index_to_sympy(args[0], index_symbols, node_to_sympy)
+        operand = graph_aux_index_to_sympy(args[0], index_symbols, node_to_sympy)
         return None if operand is None else sympy.Abs(operand)
     if target is tp.ops.tp.neg.default:
-        operand = fx_aux_index_to_sympy(args[0], index_symbols, node_to_sympy)
+        operand = graph_aux_index_to_sympy(args[0], index_symbols, node_to_sympy)
         return None if operand is None else -operand
     if target is tp.ops.tp.clamp.default:
-        operand = fx_aux_index_to_sympy(args[0], index_symbols, node_to_sympy)
+        operand = graph_aux_index_to_sympy(args[0], index_symbols, node_to_sympy)
         if operand is None:
             return None
         lo = args[1] if len(args) > 1 else index.kwargs.get("min")
         hi = args[2] if len(args) > 2 else index.kwargs.get("max")
         for bound, combine in ((lo, Max), (hi, Min)):
             if bound is not None:
-                bound_expr = fx_aux_index_to_sympy(
+                bound_expr = graph_aux_index_to_sympy(
                     bound, index_symbols, node_to_sympy
                 )
                 if bound_expr is None:
@@ -406,8 +406,8 @@ def fx_aux_index_to_sympy(
 
     if len(args) < 2:
         return None
-    lhs = fx_aux_index_to_sympy(args[0], index_symbols, node_to_sympy)
-    rhs = fx_aux_index_to_sympy(args[1], index_symbols, node_to_sympy)
+    lhs = graph_aux_index_to_sympy(args[0], index_symbols, node_to_sympy)
+    rhs = graph_aux_index_to_sympy(args[1], index_symbols, node_to_sympy)
     if lhs is None or rhs is None:
         return None
     if target in (tp.ops.tp.add.Tensor, tp.ops.tp.add.Scalar):
@@ -442,11 +442,11 @@ def is_safe_partial_aux_index(
     so it is settled once.
     """
 
-    _, kv_idx, index_symbols = make_fx_index_symbols(
+    _, kv_idx, index_symbols = make_graph_index_symbols(
         q_idx_node, kv_idx_node, non_lane_index_nodes
     )
     for index in indices:
-        expr = fx_aux_index_to_sympy(index, index_symbols)
+        expr = graph_aux_index_to_sympy(index, index_symbols)
         if expr is None or kv_idx in expr.free_symbols:
             return False
     return True
@@ -481,10 +481,10 @@ def direct_aux_load_vec_size_and_kind(
             f"max_vec_size must be a power of two >= 2, got {max_vec_size}"
         )
 
-    _, kv_idx, index_symbols = make_fx_index_symbols(
+    _, kv_idx, index_symbols = make_graph_index_symbols(
         q_idx_node, kv_idx_node, non_lane_index_nodes
     )
-    index_exprs = [fx_aux_index_to_sympy(index, index_symbols) for index in indices]
+    index_exprs = [graph_aux_index_to_sympy(index, index_symbols) for index in indices]
     if any(expr is None for expr in index_exprs):
         return AuxLoadVecInfo.gather()
     if all(kv_idx not in expr.free_symbols for expr in index_exprs):

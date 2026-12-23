@@ -1,3 +1,4 @@
+from tensorplay.metrics.image.aupro import AUPRO, AreaUnderPerRegionOverlap
 from tensorplay.metrics.image.d_lambda import SpectralDistortionIndex
 from tensorplay.metrics.image.d_s import SpatialDistortionIndex
 from tensorplay.metrics.image.ergas import ErrorRelativeGlobalDimensionlessSynthesis
@@ -17,6 +18,8 @@ from tensorplay.metrics.image.tv import TotalVariation
 from tensorplay.metrics.image.uqi import UniversalImageQualityIndex
 
 __all__ = [
+    "AUPRO",
+    "AreaUnderPerRegionOverlap",
     "ErrorRelativeGlobalDimensionlessSynthesis",
     "FrechetInceptionDistance",
     "InceptionScore",

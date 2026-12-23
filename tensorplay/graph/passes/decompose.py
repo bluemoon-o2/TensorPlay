@@ -702,9 +702,12 @@ def _group_norm(graph: Graph, node: Node) -> Node:
             "call_method", "reshape", (bias_node, (1, channels, 1))
         )
         out = _binop(graph, operator.add, out, wide)
-    out = graph.create_node(
-        "call_method", "unflatten", (out, 2, shape[2:])
-    )
+    if shape[2:]:
+        out = graph.create_node(
+            "call_method", "unflatten", (out, 2, tuple(shape[2:]))
+        )
+    else:
+        out = graph.create_node("call_method", "squeeze", (out, 2))
     return out
 
 

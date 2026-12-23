@@ -358,6 +358,77 @@ def producer_layouts(
     def finish(layouts: dict[int, tuple], bindings: dict) -> tuple[list, dict]:
         return [layouts[i] for i in defined_slots()], bindings
 
+    # CustomOpDef / OpOverload whose register_fake calls get_ctx().new_dynamic_size():
+    # probe the fake kernel on meta stand-ins with unique sentinel hints so every
+    # data-dependent output dimension is promoted to a fresh unbacked SymInt bound
+    # dynamically from the returned tensor's size at runtime.
+    from tensorplay.library import (
+        CustomOpDef as _CustomOpDef,
+        OpOverload as _LibOpOverload,
+        _enter_custom_op_ctx,
+    )
+
+    _lib_op = (
+        target.op_def
+        if isinstance(target, _LibOpOverload)
+        else target
+        if isinstance(target, _CustomOpDef)
+        else None
+    )
+    if _lib_op is not None and _lib_op._fake_fn is not None and defined_slots():
+        try:
+            def _to_meta_probe(val: Any) -> Any:
+                if hasattr(val, "get_size") and hasattr(val, "get_dtype"):
+                    sz = [
+                        int(V.graph.sizevars.optimization_hint(s, fallback=4))
+                        for s in val.get_size()
+                    ]
+                    return tp.empty(sz, dtype=val.get_dtype(), device="meta")
+                if isinstance(val, (list, tuple)):
+                    return type(val)(_to_meta_probe(v) for v in val)
+                if isinstance(val, dict):
+                    return {k: _to_meta_probe(v) for k, v in val.items()}
+                return val
+
+            probe_args = tuple(_to_meta_probe(a) for a in realized_args)
+            probe_kwargs = {k: _to_meta_probe(v) for k, v in (kwargs or {}).items()}
+            with _enter_custom_op_ctx(_lib_op, probe_dynamic=True) as ctx:
+                probe_res = _lib_op._fake_fn(*probe_args, **probe_kwargs)
+            if ctx._dynamic_sizes:
+                hint_to_spec = {
+                    hint: (min_sz, max_sz)
+                    for (_expr, min_sz, max_sz, hint) in ctx._dynamic_sizes
+                }
+                probe_outs = (
+                    probe_res if isinstance(probe_res, (list, tuple)) else (probe_res,)
+                )
+                hint_to_extent: dict[int, sympy.Symbol] = {}
+                custom_layouts: dict[int, tuple] = {}
+                custom_bindings: dict = {}
+                for slot in defined_slots():
+                    p_out = probe_outs[slot] if slot < len(probe_outs) else None
+                    if not isinstance(p_out, tp.Tensor):
+                        return None
+                    sym_dims = []
+                    for axis, dim_val in enumerate(p_out.shape):
+                        d_int = int(dim_val)
+                        if d_int in hint_to_spec:
+                            if d_int not in hint_to_extent:
+                                _min_sz, _max_sz = hint_to_spec[d_int]
+                                ext = fresh_extent(
+                                    sample_axis(slot, axis), upper=_max_sz
+                                )
+                                hint_to_extent[d_int] = ext
+                                custom_bindings[ext] = binding_path(slot, axis)
+                            sym_dims.append(hint_to_extent[d_int])
+                        else:
+                            sym_dims.append(sympy.Integer(d_int))
+                    custom_layouts[slot] = _result_layout(tuple(sym_dims))
+                if custom_bindings:
+                    return finish(custom_layouts, custom_bindings)
+        except Exception:  # noqa: BLE001 - fall back to static/probed layout
+            pass
+
     if base in ("bincount",):
         if not single:
             return None

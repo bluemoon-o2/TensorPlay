@@ -1228,8 +1228,8 @@ class Layout(OutputSpec):
         ):
             return in_strides
 
-        current_fx_node = get_current_node()
-        if hasattr(current_fx_node, "meta") and current_fx_node.meta.get(
+        current_graph_node = get_current_node()
+        if hasattr(current_graph_node, "meta") and current_graph_node.meta.get(
             "dislike_padding", False
         ):
             return in_strides
@@ -2832,7 +2832,7 @@ def _identity(x):
     return x
 
 
-def _is_fx_node(value) -> bool:
+def _is_graph_node(value) -> bool:
     """Whether a value is a graph node rather than what a node stands for."""
 
     return hasattr(value, "op") and hasattr(value, "users")
@@ -2858,12 +2858,12 @@ def record_original_output_strides(gm) -> None:
     # holds it in a one-element sequence, and a graph yielding several holds them
     # bare.
     outputs = output_node.args[0]
-    if not _is_fx_node(outputs):
+    if not _is_graph_node(outputs):
         outputs = (outputs,)
 
     strides = []
     for output in outputs:
-        val = output.meta.get("val") if _is_fx_node(output) else None
+        val = output.meta.get("val") if _is_graph_node(output) else None
         strides.append(
             tuple(int(x) for x in val.stride())
             if val is not None and isinstance(val, tp.Tensor)
@@ -6489,7 +6489,7 @@ class ExternKernel(InputsKernel):
         self.collect_arg_kwarg_properties()
         self.unbacked_bindings = {}
         self.mutation_outputs = []
-        self.fx_node = V.graph.current_node
+        self.graph_node = V.graph.current_node
         self.annotations: dict = {}
 
     def get_outputs(self) -> list:
@@ -7103,21 +7103,21 @@ class ExternKernel(InputsKernel):
         buf = V.graph.get_buffer(x_unwrap_view.get_name())
         if buf is None:
             raise AssertionError("Expected buf is not None")
-        x_unwrap_view_fx_node = buf.get_origin_node()
+        x_unwrap_view_graph_node = buf.get_origin_node()
         # The layout the value was given in the user's own code is preferred
         # over one worked out here, since that is the one they wrote against.
         if (
-            x_unwrap_view_fx_node is not None
-            and "val" in x_unwrap_view_fx_node.meta
+            x_unwrap_view_graph_node is not None
+            and "val" in x_unwrap_view_graph_node.meta
             and isinstance(x_unwrap_view, (ReinterpretView, Buffer, MutableBox))
             and isinstance(x_unwrap_view.layout, FlexibleLayout)
             and (
                 is_contiguous_for_memory_format_or_false(
-                    x_unwrap_view_fx_node.meta["val"],
+                    x_unwrap_view_graph_node.meta["val"],
                     memory_format=tp.channels_last,
                 )
                 or is_contiguous_for_memory_format_or_false(
-                    x_unwrap_view_fx_node.meta["val"],
+                    x_unwrap_view_graph_node.meta["val"],
                     memory_format=tp.channels_last_3d,
                 )
             )
@@ -8943,7 +8943,7 @@ class AssertScalar(ExternKernel):
         # holds because it was assumed to -- which is the claim being checked,
         # not a reason to believe it.
         symbol = next(iter(self.get_free_symbol_uses(unbacked_only=False)))
-        if V.graph.fx_wrapper:
+        if V.graph.graph_wrapper:
             pass
         elif V.graph.cpp_wrapper:
             symbol_str = f"std::to_string({symbol})"
@@ -10761,6 +10761,8 @@ class FallbackKernel(ExternKernelAlloc):
         the operation would be called with.
         """
 
+        if getattr(self, "has_side_effect", False) or self.mutation_outputs:
+            return True
         schema = _parsed_schema(self.op_overload)
         if schema is None:
             return bool(self.alias_names or self.mutation_names)
@@ -11429,7 +11431,7 @@ class UserDefinedTritonKernel(ExternKernel):
             tp_meta=tp_meta,
             triton=True,
             device=self.get_device(),
-            original_fxnode_name=getattr(self.fx_node, "name", None),
+            original_graph_node_name=getattr(self.graph_node, "name", None),
         )
 
     @cache_on_self_and_args("UserDefinedTritonKernel")
@@ -11453,7 +11455,7 @@ class UserDefinedTritonKernel(ExternKernel):
         launch_kwargs,
         arg_accesses=None,
         kernel_stores=None,
-        fx_node=None,
+        graph_node=None,
     ) -> None:
         inputs: list = []
         kwargs: dict = {}
@@ -11487,7 +11489,7 @@ class UserDefinedTritonKernel(ExternKernel):
         self.grid = grid
         self.launch_kwargs = launch_kwargs
         self.kernel_args = kernel_args
-        self.fx_node = fx_node
+        self.graph_node = graph_node
         self.arg_accesses = arg_accesses
         self.kernel_stores = kernel_stores
 

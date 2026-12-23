@@ -480,9 +480,9 @@ __all__ += [
     "auto_prepare",
     "auto_convert",
     "auto_quantize",
-    "prepare_fx",
-    "convert_fx",
-    "fuse_fx",
+    "prepare_graph",
+    "convert_graph",
+    "fuse_graph",
     "model_size_bytes",
     "benchmark_latency",
     "benchmark_quantized",
@@ -503,10 +503,10 @@ from .auto import (
     auto_prepare as auto_prepare,
     auto_quantize as auto_quantize,
 )
-from .quantize_fx import (
-    convert_fx as convert_fx,
-    fuse_fx as fuse_fx,
-    prepare_fx as prepare_fx,
+from .quantize_graph import (
+    convert_graph as convert_graph,
+    fuse_graph as fuse_graph,
+    prepare_graph as prepare_graph,
 )
 from . import benchmark as benchmark
 from .benchmark import (
@@ -542,4 +542,83 @@ __all__ += [
     "Int8DynamicActivationInt8WeightConfig",
     "int8_weight_only",
     "int8_dynamic_activation_int8_weight",
+]
+
+# ---- Next-generation microscaling, calibration, QAT & KV cache ----
+from .nextgen_formats import (
+    MXFP4Tensor as MXFP4Tensor,
+    MXFP4WeightOnlyConfig as MXFP4WeightOnlyConfig,
+    MXFP8Tensor as MXFP8Tensor,
+    MXFP8WeightOnlyConfig as MXFP8WeightOnlyConfig,
+    NF4Tensor as NF4Tensor,
+    NF4WeightOnlyConfig as NF4WeightOnlyConfig,
+    NVFP4Tensor as NVFP4Tensor,
+    NVFP4WeightOnlyConfig as NVFP4WeightOnlyConfig,
+    mxfp4_weight_only as mxfp4_weight_only,
+    mxfp8_weight_only as mxfp8_weight_only,
+    nf4_weight_only as nf4_weight_only,
+    nvfp4_weight_only as nvfp4_weight_only,
+)
+from .fqn_config import (
+    FqnToConfig as FqnToConfig,
+    auto_quantize_mixed_precision as auto_quantize_mixed_precision,
+)
+from .gptq import (
+    GPTQConfig as GPTQConfig,
+    GPTQObservedLinear as GPTQObservedLinear,
+    GPTQObserver as GPTQObserver,
+    gptq as gptq,
+    gptq_quantize_weight as gptq_quantize_weight,
+)
+from .smoothquant import (
+    SmoothQuantConfig as SmoothQuantConfig,
+    SmoothQuantObservedLinear as SmoothQuantObservedLinear,
+    SmoothQuantObserver as SmoothQuantObserver,
+    smoothquant as smoothquant,
+)
+from .hadamard import (
+    HadamardLinear as HadamardLinear,
+    HadamardQuantConfig as HadamardQuantConfig,
+    fwht as fwht,
+    hadamard_quantize as hadamard_quantize,
+)
+from .qat_api import (
+    FakeQuantizedLinear as FakeQuantizedLinear,
+    QATConfig as QATConfig,
+    qat as qat,
+)
+from tensorplay.ao.nn.kv_cache import QuantizedKVCache as QuantizedKVCache
+
+__all__ += [
+    "NVFP4Tensor",
+    "NVFP4WeightOnlyConfig",
+    "nvfp4_weight_only",
+    "MXFP4Tensor",
+    "MXFP4WeightOnlyConfig",
+    "mxfp4_weight_only",
+    "MXFP8Tensor",
+    "MXFP8WeightOnlyConfig",
+    "mxfp8_weight_only",
+    "NF4Tensor",
+    "NF4WeightOnlyConfig",
+    "nf4_weight_only",
+    "FqnToConfig",
+    "auto_quantize_mixed_precision",
+    "GPTQConfig",
+    "GPTQObserver",
+    "GPTQObservedLinear",
+    "gptq",
+    "gptq_quantize_weight",
+    "SmoothQuantConfig",
+    "SmoothQuantObserver",
+    "SmoothQuantObservedLinear",
+    "smoothquant",
+    "fwht",
+    "HadamardLinear",
+    "HadamardQuantConfig",
+    "hadamard_quantize",
+    "QATConfig",
+    "FakeQuantizedLinear",
+    "qat",
+    "QuantizedKVCache",
 ]

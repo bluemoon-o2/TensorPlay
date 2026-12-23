@@ -151,10 +151,62 @@ std::tuple<Tensor, Tensor> sdpa_with_lse_kernel(const Tensor& query,
     std::tie(out, lse) = sdpa_planes(query, key, value, std::nullopt, origin);
     return {empty_meta(shape_of(out), query.dtype(), query.device()), lse};
 }
+
+std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel(
+    const Tensor& /*grad_output*/, const Tensor& query, const Tensor& key,
+    const Tensor& value, const std::optional<Tensor>& /*attn_mask*/,
+    double /*dropout_p*/, bool /*is_causal*/, std::optional<double> /*scale*/,
+    bool enable_gqa, std::optional<double> /*softcap*/) {
+    std::vector<int64_t> key_shape;
+    std::vector<int64_t> value_shape;
+    check_attention_shapes(query, key, value, enable_gqa, key_shape, value_shape);
+    return {empty_meta(shape_of(query), query.dtype(), query.device()),
+            empty_meta(shape_of(key), key.dtype(), key.device()),
+            empty_meta(shape_of(value), value.dtype(), value.device())};
+}
+
+std::tuple<Tensor, Tensor, Tensor> sdpa_backward_with_lse_kernel(
+    const Tensor& /*grad_output*/, const Tensor& query, const Tensor& key,
+    const Tensor& value, const Tensor& /*output*/, const Tensor& /*logsumexp*/,
+    bool /*is_causal*/, int64_t /*impl*/) {
+    return {empty_meta(shape_of(query), query.dtype(), query.device()),
+            empty_meta(shape_of(key), key.dtype(), key.device()),
+            empty_meta(shape_of(value), value.dtype(), value.device())};
+}
+
+std::tuple<Tensor, Tensor> sdpa_math_kernel(
+    const Tensor& query, const Tensor& key, const Tensor& value,
+    const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal,
+    const std::optional<Tensor>& /*dropout_mask*/, std::optional<double> scale,
+    bool enable_gqa, std::optional<double> softcap) {
+    Tensor out = sdpa_kernel(query, key, value, attn_mask, dropout_p, is_causal,
+                             scale, enable_gqa, softcap);
+    std::vector<int64_t> attn_shape = shape_of(query);
+    attn_shape.back() = key.size(-2);
+    return {out, empty_meta(attn_shape, query.dtype(), query.device())};
+}
+
+Tensor rotary_embedding_meta(const Tensor& input, const Tensor& /*cos*/,
+                             const Tensor& /*sin*/, int64_t /*position_offset*/) {
+    return empty_meta_like_layout(input, input.dtype());
+}
+
+Tensor rotary_embedding_backward_meta(const Tensor& grad_out,
+                                      const Tensor& /*cos*/,
+                                      const Tensor& /*sin*/,
+                                      int64_t /*position_offset*/) {
+    return empty_meta_like_layout(grad_out, grad_out.dtype());
+}
 } // anonymous namespace
 TENSORPLAY_LIBRARY_IMPL(Meta, MetaAttention) {
     m.impl("scaled_dot_product_attention", sdpa_kernel);
     m.impl("_scaled_dot_product_attention_with_lse", sdpa_with_lse_kernel);
+    m.impl("scaled_dot_product_attention_backward", sdpa_backward_kernel);
+    m.impl("_scaled_dot_product_attention_backward_with_lse",
+           sdpa_backward_with_lse_kernel);
+    m.impl("_scaled_dot_product_attention_math", sdpa_math_kernel);
+    m.impl("rotary_embedding", rotary_embedding_meta);
+    m.impl("rotary_embedding_backward", rotary_embedding_backward_meta);
 }
 
 } // namespace meta

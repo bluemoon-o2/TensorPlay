@@ -118,5 +118,9 @@ INDEX_DTYPE = {{ index_dtype }}
     idx_n = rn[None, :]
     mask = (idx_m < M) & (idx_n < N)
 
+    {% if store_output is defined %}
+    {{ store_output(("idx_m", "idx_n"), "acc", "mask", val_shape=("BLOCK_M", "BLOCK_N")) }}
+    {% else %}
     c_ptrs = C + idx_m * stride_cm + idx_n * stride_cn
     tl.store(c_ptrs, acc, mask=mask)
+    {% endif %}

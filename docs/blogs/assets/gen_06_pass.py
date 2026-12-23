@@ -5,7 +5,7 @@ def main():
     fig, ax=plt.subplots(figsize=(11,3.8)); ax.set_xlim(0,11); ax.set_ylim(0,3.5); ax.axis("off")
     fig.patch.set_facecolor("#fbfbfd"); ax.set_facecolor("#fbfbfd")
     # Before
-    ax.text(2.0,3.0, "Before (dirty FX Graph)", ha="center", fontsize=7, weight="bold", color="#37474f")
+    ax.text(2.0,3.0, "Before (dirty Graph IR)", ha="center", fontsize=7, weight="bold", color="#37474f")
     ax.add_patch(patches.FancyBboxPatch((0.5,1.0),3.0,1.6, boxstyle="round,pad=0.06", facecolor="#fff3e0", edgecolor="#ef6c00", lw=1))
     ax.text(2.0,2.2, "x  -> mul(2) -> add(1)\n     -> mul(2) dup\n2+3 const\n  dead node", ha="center", fontsize=6, color="#4e342e", linespacing=1.25)
     ax.text(2.0,1.3, "nodes: 6, edges messy", ha="center", fontsize=5, color="#8d6e63", style="italic")

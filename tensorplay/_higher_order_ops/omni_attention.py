@@ -30,7 +30,7 @@ from tensorplay._higher_order_ops._hop_base import (
 from tensorplay._higher_order_ops.utils import (
     UnsupportedAliasMutationException,
     _has_potential_branch_input_mutation,
-    _maybe_reenter_make_fx,
+    _maybe_reenter_make_graph,
     autograd_not_implemented,
     has_user_subclass,
     redirect_to_mode,
@@ -651,7 +651,7 @@ def trace_omni_attention(
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Traces the omni_attention operator with the given score_mod function and other_buffers.
 
-    Trace SDPA will call make_fx with "fake" example vals and then trace the score_mod function
+    Trace SDPA will call make_graph with "fake" example vals and then trace the score_mod function
     This will produce a GraphModule that will be stored on the root tracer as "sdpa_score". We
     access this graph module in the compiler to inline the score_mod function to the template.
     """
@@ -780,10 +780,10 @@ def trace_omni_attention(
         mask_example_vals = _index_probes()
     mask_mod = block_mask[-1]
     with TransformGetItemToIndex():
-        score_graph = _maybe_reenter_make_fx(score_mod)(
+        score_graph = _maybe_reenter_make_graph(score_mod)(
             *example_vals, *score_mod_other_buffers
         )
-        mask_graph = _maybe_reenter_make_fx(mask_mod)(
+        mask_graph = _maybe_reenter_make_graph(mask_mod)(
             *mask_example_vals, *mask_mod_other_buffers
         )
     block_mask = block_mask[:-1] + (mask_graph,)
@@ -1311,7 +1311,7 @@ def _captured_grad_buffer_mask(
 
     if not isinstance(joint_graph, GraphModule):
         # The @register_fake path for direct omni_attention_backward HOP calls
-        # can see callable subgraphs before make_fx materializes them. In that
+        # can see callable subgraphs before make_graph materializes them. In that
         # metadata-only phase, no capture is provably dead.
         return (True,) * num_captures
 
@@ -1607,14 +1607,14 @@ def trace_omni_attention_backward(
     mask_graph = block_mask[-1]
     with disable_proxy_modes_tracing():
         with TransformGetItemToIndex():
-            # There's no active make_fx during the compiled autograd graph's initial capture
-            fw_graph = _maybe_reenter_make_fx(fw_graph)(
+            # There's no active make_graph during the compiled autograd graph's initial capture
+            fw_graph = _maybe_reenter_make_graph(fw_graph)(
                 *fw_example_vals, *score_mod_other_buffers
             )
-            joint_graph = _maybe_reenter_make_fx(joint_graph)(
+            joint_graph = _maybe_reenter_make_graph(joint_graph)(
                 *bw_example_vals, *score_mod_other_buffers
             )
-            mask_graph = _maybe_reenter_make_fx(mask_graph)(
+            mask_graph = _maybe_reenter_make_graph(mask_graph)(
                 *mask_example_vals, *mask_mod_other_buffers
             )
     block_mask = block_mask[:-1] + (mask_graph,)

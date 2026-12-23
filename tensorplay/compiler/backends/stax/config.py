@@ -1430,7 +1430,7 @@ emulate_precision_casts: bool = (
 #: default: it makes an entry carry every kernel it needs, which is what a
 #: cache read on another machine requires and what a cache only ever read
 #: where it was written does not.  ``None`` means "decided by the bundler".
-bundle_triton_into_fx_graph_cache: bool | None = None
+bundle_triton_into_graph_cache: bool | None = None
 
 #: Whether a compiled kernel can be launched from a binary already on disk,
 #: without going through the runtime's own compile step.
@@ -1916,8 +1916,14 @@ debug_fusion: bool = os.environ.get("TP_DEBUG_FUSION") == "1"
 
 #: Whether work is started as soon as it is chosen, and whether starting it
 #: is ordered so the longest is first.
-reorder_for_compute_comm_overlap = False
-reorder_for_compute_comm_overlap_passes: list = []
+reorder_for_compute_comm_overlap = (
+    os.environ.get("TP_REORDER_FOR_COMPUTE_COMM_OVERLAP", "0") == "1"
+)
+reorder_for_compute_comm_overlap_passes: list = [
+    "reorder_compute_for_overlap",
+    "sink_waits",
+    "raise_comms",
+]
 
 #: How much of a device a graph must keep busy before overlapping its
 #: communication with its computation is worth the ordering it costs.
@@ -1995,9 +2001,9 @@ cudagraph_unsafe_unbacked_ops: list[str] = []
 #: Whether the region is drawn as it was written, annotated with what each of
 #: its nodes became, which is what shows where a value stopped being what the
 #: program said it was.
-draw_orig_fx_graph = (
-    os.environ.get("TP_ORIG_FX_SVG", "0") == "1"
-    or os.environ.get("TP_ORIG_FX_GRAPH", "0") == "1"
+draw_orig_graph = (
+    os.environ.get("TP_ORIG_GRAPH_SVG", "0") == "1"
+    or os.environ.get("TP_ORIG_GRAPH", "0") == "1"
 )
 
 #: Whether the choice of a candidate is timed, which is what tells a slow

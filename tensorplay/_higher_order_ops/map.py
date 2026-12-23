@@ -29,7 +29,7 @@ from tensorplay._higher_order_ops.utils import (
     fill_none_with_masks,
     first_slice_copy,
     lift_closed_over_tensors,
-    _maybe_reenter_make_fx,
+    _maybe_reenter_make_graph,
     save_values_for_backward,
     saved_values,
     split_into_chunks,
@@ -257,7 +257,7 @@ def trace_map(
         example_input = [
             first_slice_copy(x) if isinstance(x, Tensor) else x for x in trace_xs
         ]
-        body_graph = _maybe_reenter_make_fx(f)(*example_input, *trace_pos)
+        body_graph = _maybe_reenter_make_graph(f)(*example_input, *trace_pos)
 
     _, graph_name = unique_graph_id(proxy_mode, prefix="map_body_graph")
     body_graph.meta["hop_graph_name"] = graph_name

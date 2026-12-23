@@ -23,8 +23,20 @@ from ._utils import (
     _sanitize_name,
 )
 from .immutable_collections import immutable_dict, immutable_list
-from .node import Node, map_arg
+from .node import (
+    Node,
+    _UserSet,
+    _random_functions,
+    _side_effectful_functions,
+    _side_effectful_targets,
+    map_arg,
+)
 from .proxy import Proxy
+
+try:
+    from tensorplay._C import _graph as _cgraph
+except Exception:
+    _cgraph = None
 
 __all__ = [
     "PythonCode",
@@ -182,23 +194,47 @@ def _graph_sym_float(value: Any) -> Any:
     return float(value)
 
 
+_SNAKE_CASE_CACHE: dict[str, str] = {}
+_TARGET_TO_STR_CACHE: dict[Any, str] = {}
+
+
 def _snake_case(value: str) -> str:
-    value = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", value)
-    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", value).lower()
+    cached = _SNAKE_CASE_CACHE.get(value)
+    if cached is not None:
+        return cached
+    res = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", value)
+    res = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", res).lower()
+    if len(_SNAKE_CASE_CACHE) < 16384:
+        _SNAKE_CASE_CACHE[value] = res
+    return res
+
+
+_QUALIFIED_NAME_CACHE: dict[Any, str] = {}
 
 
 def _qualified_name(value: Any) -> str:
+    try:
+        cached = _QUALIFIED_NAME_CACHE.get(value)
+        if cached is not None:
+            return cached
+    except TypeError:
+        cached = None
     name = getattr(value, "__qualname__", None) or getattr(value, "__name__", None)
     if name is None:
         name = type(value).__qualname__
     module = getattr(value, "__module__", None)
     if module == "builtins":
-        return str(name)
-    # Present the private accelerator module under its public facade so
-    # code generation imports and references a single spelling.
-    if module == "_operator":
-        module = "operator"
-    return f"{module}.{name}" if module else str(name)
+        res = str(name)
+    else:
+        if module == "_operator":
+            module = "operator"
+        res = f"{module}.{name}" if module else str(name)
+    if len(_QUALIFIED_NAME_CACHE) < 16384:
+        try:
+            _QUALIFIED_NAME_CACHE[value] = res
+        except TypeError:
+            pass
+    return res
 
 
 def _type_repr(value: Any) -> str:
@@ -246,6 +282,8 @@ _custom_builtins: dict[str, _CustomBuiltin] = {}
 def _register_custom_builtin(name: str, import_str: str, obj: object) -> None:
     _custom_builtins[name] = _CustomBuiltin(import_str, obj)
     _illegal_names[name] = obj
+    if _cgraph is not None:
+        _cgraph.add_illegal_name(name)
 
 
 _register_custom_builtin("inf", "from math import inf", math.inf)
@@ -345,13 +383,22 @@ class PythonCode:
         return self.src
 
 
+_FORMAT_TARGET_PATH_CACHE: dict[tuple[str, str], str] = {}
+
+
 def _format_target_path(root: str, target: str) -> str:
+    key = (root, target)
+    cached = _FORMAT_TARGET_PATH_CACHE.get(key)
+    if cached is not None:
+        return cached
     result = root
     for part in target.split("."):
         if part.isidentifier() and not keyword.iskeyword(part):
             result = f"{result}.{part}"
         else:
             result = f"getattr({result}, {part!r})"
+    if len(_FORMAT_TARGET_PATH_CACHE) < 16384:
+        _FORMAT_TARGET_PATH_CACHE[key] = result
     return result
 
 
@@ -798,19 +845,18 @@ class CodeGen:
         additional_meta: list[str] | None = None,
     ) -> PythonCode:
         del include_stride, include_device, colored, record_func
-        ordered_nodes = list(nodes)
-        # Which node reads a value for the last time: a value is released right
-        # after its final reader, so a program does not have to hold every
-        # result it has produced until it returns.  Without this a region whose
-        # eager form keeps a couple of activations alive at a time keeps the
-        # whole set alive while its compiled form is being traced.
-        last_reader: dict[Node, Node] = {}
-        readers_last_use: dict[Node, list[Node]] = {}
-        for node in reversed(ordered_nodes):
-            for input_node in node._input_nodes:
-                if input_node not in last_reader:
-                    last_reader[input_node] = node
-                    readers_last_use.setdefault(node, []).append(input_node)
+        if _cgraph is not None and isinstance(nodes, _cgraph._CNodeList):
+            readers_last_use = _cgraph.compute_last_uses(nodes)
+            ordered_nodes = list(nodes)
+        else:
+            ordered_nodes = list(nodes)
+            last_reader: dict[Node, Node] = {}
+            readers_last_use = {}
+            for node in reversed(ordered_nodes):
+                for input_node in node._input_nodes:
+                    if input_node not in last_reader:
+                        last_reader[input_node] = node
+                        readers_last_use.setdefault(node, []).append(input_node)
         root = root_module if root_module is not None else "self"
         use_root = root_module is not None or any(
             node.op in {"get_attr", "call_module"} for node in ordered_nodes
@@ -822,14 +868,25 @@ class CodeGen:
         node_names: dict[Node, str] = {}
         free_vars: list[str] = []
         body: list[str] = []
-        counter_lines: list[tuple[int, int]] = []
+        has_body_transformer = self._body_transformer is not None
+        body_node_indices: list[int | None] = []
+        _Node = Node
+        _enum_Enum = enum.Enum
+        _imm_list = immutable_list
+        _imm_dict = immutable_dict
+        _ns_create = namespace.create_name
+        _ns_lookup = namespace._lookup
+        _magic = magic_methods
+        _inplace = _inplace_methods
+        _kw_iskeyword = keyword.iskeyword
 
         def add_global(name_hint: str, value: Any) -> str:
-            existing = namespace._lookup(value)
+            existing = _ns_lookup(value)
             if existing is not None:
-                globals_.setdefault(existing, value)
+                if existing not in globals_:
+                    globals_[existing] = value
                 return existing
-            name = namespace.create_name(_snake_case(name_hint), value)
+            name = _ns_create(_snake_case(name_hint), value)
             globals_[name] = value
             return name
 
@@ -842,16 +899,40 @@ class CodeGen:
         def node_ref(node: Node) -> str:
             existing = node_names.get(node)
             if existing is None:
-                existing = namespace.create_name(node.name, node)
+                existing = _ns_create(node.name, node)
                 node_names[node] = existing
             return existing
 
         def render(value: Any) -> str:
-            if isinstance(value, Node):
-                return node_ref(value)
+            t = type(value)
+            if t is _Node or isinstance(value, _Node):
+                existing = node_names.get(value)
+                if existing is None:
+                    existing = _ns_create(value.name, value)
+                    node_names[value] = existing
+                return existing
             if value is None or value is True or value is False or value is Ellipsis:
                 return repr(value)
-            if isinstance(value, enum.Enum):
+            if t is int or t is float or t is str or t is bytes:
+                return repr(value)
+            if t is tuple:
+                n = len(value)
+                if n == 0:
+                    return "()"
+                if n == 1:
+                    return f"({render(value[0])},)"
+                return "(" + ", ".join(render(item) for item in value) + ")"
+            if t is list:
+                if not value:
+                    return "[]"
+                return "[" + ", ".join(render(item) for item in value) + "]"
+            if t is dict:
+                if not value:
+                    return "{}"
+                return "{" + ", ".join(
+                    f"{render(key)}: {render(item)}" for key, item in value.items()
+                ) + "}"
+            if isinstance(value, _enum_Enum):
                 cls = add_global(value.__class__.__name__, value.__class__)
                 return f"{cls}.{value.name}"
             if isinstance(value, (str, bytes, int, float, complex)):
@@ -861,47 +942,54 @@ class CodeGen:
                     return f"complex({value.real!r}, {value.imag!r})"
                 return repr(value)
             if isinstance(value, tuple) and hasattr(value, "_fields"):
-                cls = add_global(_qualified_name(type(value)), type(value))
+                cls = add_global(_qualified_name(t), t)
                 return f"{cls}({', '.join(render(item) for item in value)})"
             if isinstance(value, tuple):
                 items = ", ".join(render(item) for item in value)
                 return f"({items}{',' if len(value) == 1 else ''})"
-            if isinstance(value, immutable_list):
-                ctor = add_global("immutable_list", immutable_list)
+            if isinstance(value, _imm_list):
+                ctor = add_global("immutable_list", _imm_list)
                 return f"{ctor}([{', '.join(render(item) for item in value)}])"
             if isinstance(value, list):
                 return "[" + ", ".join(render(item) for item in value) + "]"
-            if isinstance(value, immutable_dict):
+            if isinstance(value, _imm_dict):
                 items = ", ".join(
                     f"{render(key)}: {render(item)}" for key, item in value.items()
                 )
-                ctor = add_global("immutable_dict", immutable_dict)
+                ctor = add_global("immutable_dict", _imm_dict)
                 return f"{ctor}({{{items}}})"
             if isinstance(value, dict):
                 return "{" + ", ".join(
                     f"{render(key)}: {render(item)}" for key, item in value.items()
                 ) + "}"
-            if isinstance(value, slice):
+            if t is slice:
                 return f"slice({render(value.start)}, {render(value.stop)}, {render(value.step)})"
-            if isinstance(value, range):
+            if t is range:
                 return f"range({render(value.start)}, {render(value.stop)}, {render(value.step)})"
-            if isinstance(value, set):
+            if t is set:
                 return "{" + ", ".join(render(item) for item in value) + "}"
-            if isinstance(value, frozenset):
+            if t is frozenset:
                 return "frozenset({" + ", ".join(render(item) for item in value) + "})"
-            if isinstance(value, type):
+            if isinstance(value, type) or callable(value):
                 return add_global(_qualified_name(value), value)
-            if callable(value):
-                return add_global(_qualified_name(value), value)
-            return add_global(type(value).__name__, value)
+            return add_global(t.__name__, value)
 
         def argument_list(args: Sequence[Any], kwargs: Mapping[str, Any]) -> str:
+            if not kwargs:
+                na = len(args)
+                if na == 0:
+                    return ""
+                if na == 1:
+                    return render(args[0])
+                if na == 2:
+                    return f"{render(args[0])}, {render(args[1])}"
+                return ", ".join(render(item) for item in args)
             rendered = [render(item) for item in args]
             simple_kwargs: list[str] = []
             mapping_kwargs: list[str] = []
             for key, value in kwargs.items():
                 value_text = render(value)
-                if isinstance(key, str) and key.isidentifier() and not keyword.iskeyword(key):
+                if isinstance(key, str) and key.isidentifier() and not _kw_iskeyword(key):
                     simple_kwargs.append(f"{key}={value_text}")
                 else:
                     mapping_kwargs.append(f"{render(key)}: {value_text}")
@@ -910,90 +998,150 @@ class CodeGen:
                 rendered.append("**{" + ", ".join(mapping_kwargs) + "}")
             return ", ".join(rendered)
 
-        def emit(node: Node, node_index: int) -> list[str]:
-            result = [f"# COUNTER: {node_index}"]
-            counter_lines.append((node_index, len(body) + len(result)))
-            if node.op == "placeholder":
-                if not isinstance(node.target, str):
+        for name, value in self.additional_globals():
+            add_global(name, value)
+
+        _body_append = body.append
+        _idx_append = body_node_indices.append
+        _readers_get = readers_last_use.get
+        _gen_output = self.generate_output
+
+        for index, node in enumerate(ordered_nodes):
+            if has_body_transformer:
+                _body_append(f"# COUNTER: {index}")
+            op = node.op
+            if op == "placeholder":
+                target = node.target
+                if not isinstance(target, str):
                     raise GraphCaptureError("placeholder target must be a string")
-                default = f"={render(node.args[0])}" if node.args else ""
-                free_vars.append(f"{node.target}{default}")
-                if node.target.lstrip("*") != node_ref(node):
-                    result.append(f"{node_ref(node)} = {node.target.lstrip('*')}")
-                return result
-            if node.op == "output":
-                result.append(self.generate_output(node.args[0], repr_fn=render))
-                return result
+                nargs = node._args
+                default = f"={render(nargs[0])}" if nargs else ""
+                free_vars.append(f"{target}{default}")
+                ref = node_ref(node)
+                if target.lstrip("*") != ref:
+                    _body_append(f"{ref} = {target.lstrip('*')}")
+                    if not has_body_transformer:
+                        _idx_append(index)
+                continue
+            if op == "output":
+                _body_append(_gen_output(node._args[0], repr_fn=render))
+                if not has_body_transformer:
+                    _idx_append(index)
+                continue
+
             lhs = node_ref(node)
-            if node.op == "call_method":
-                if not node.args:
-                    raise GraphCaptureError("call_method node has no receiver")
-                rhs = f"{_format_target_path(render(node.args[0]), str(node.target))}({argument_list(node.args[1:], node.kwargs)})"
-            elif node.op == "call_module":
-                if root is None:
-                    raise GraphCaptureError("call_module requires a root module")
-                rhs = f"{_format_target_path(root, str(node.target))}({argument_list(node.args, node.kwargs)})"
-            elif node.op == "get_attr":
-                if root is None:
-                    raise GraphCaptureError("get_attr requires a root module")
-                rhs = _format_target_path(root, str(node.target))
-            elif node.op == "call_function":
+            nargs = node._args
+            nkwargs = node._kwargs
+            if op == "call_function":
                 target = node.target
                 target_name = getattr(target, "__name__", "")
                 target_module = getattr(target, "__module__", "")
-                if target_module in {"_operator", "operator"} and target_name in magic_methods and not node.kwargs:
-                    rhs = magic_methods[target_name].format(*(render(item) for item in node.args))
-                elif target_module in {"_operator", "operator"} and target_name in _inplace_methods and not node.kwargs:
-                    rhs = _inplace_methods[target_name].format(*(render(item) for item in node.args))
+                if not nkwargs and target_module in ("_operator", "operator"):
+                    if target_name in _magic:
+                        rhs = _magic[target_name].format(*(render(item) for item in nargs))
+                        statement = f"{lhs} = {rhs}"
+                        if additional_meta:
+                            selected = self._meta_comment(node, additional_meta)
+                            if selected:
+                                statement = f"{statement}  # {selected}"
+                        _body_append(statement)
+                        if not has_body_transformer:
+                            _idx_append(index)
+                    elif target_name in _inplace:
+                        rhs = _inplace[target_name].format(*(render(item) for item in nargs))
+                        _body_append(rhs)
+                        _body_append(f"{lhs} = {render(nargs[0])}")
+                        if not has_body_transformer:
+                            _idx_append(index)
+                            _idx_append(index)
+                    else:
+                        rhs = f"{render(target)}({argument_list(nargs, nkwargs)})"
+                        statement = f"{lhs} = {rhs}"
+                        if additional_meta:
+                            selected = self._meta_comment(node, additional_meta)
+                            if selected:
+                                statement = f"{statement}  # {selected}"
+                        _body_append(statement)
+                        if not has_body_transformer:
+                            _idx_append(index)
                 else:
-                    rhs = f"{render(target)}({argument_list(node.args, node.kwargs)})"
+                    rhs = f"{render(target)}({argument_list(nargs, nkwargs)})"
+                    statement = f"{lhs} = {rhs}"
+                    if additional_meta:
+                        selected = self._meta_comment(node, additional_meta)
+                        if selected:
+                            statement = f"{statement}  # {selected}"
+                    _body_append(statement)
+                    if not has_body_transformer:
+                        _idx_append(index)
+            elif op == "call_module":
+                if root is None:
+                    raise GraphCaptureError("call_module requires a root module")
+                rhs = f"{_format_target_path(root, str(node.target))}({argument_list(nargs, nkwargs)})"
+                statement = f"{lhs} = {rhs}"
+                if additional_meta:
+                    selected = self._meta_comment(node, additional_meta)
+                    if selected:
+                        statement = f"{statement}  # {selected}"
+                _body_append(statement)
+                if not has_body_transformer:
+                    _idx_append(index)
+            elif op == "call_method":
+                if not nargs:
+                    raise GraphCaptureError("call_method node has no receiver")
+                rhs = f"{_format_target_path(render(nargs[0]), str(node.target))}({argument_list(nargs[1:], nkwargs)})"
+                statement = f"{lhs} = {rhs}"
+                if additional_meta:
+                    selected = self._meta_comment(node, additional_meta)
+                    if selected:
+                        statement = f"{statement}  # {selected}"
+                _body_append(statement)
+                if not has_body_transformer:
+                    _idx_append(index)
+            elif op == "get_attr":
+                if root is None:
+                    raise GraphCaptureError("get_attr requires a root module")
+                rhs = _format_target_path(root, str(node.target))
+                statement = f"{lhs} = {rhs}"
+                if additional_meta:
+                    selected = self._meta_comment(node, additional_meta)
+                    if selected:
+                        statement = f"{statement}  # {selected}"
+                _body_append(statement)
+                if not has_body_transformer:
+                    _idx_append(index)
             else:
-                raise GraphCaptureError(f"unsupported graph node kind: {node.op}")
-            if node.op == "call_function" and target_module in {"_operator", "operator"} and target_name in _inplace_methods and not node.kwargs:
-                return [*result, rhs, f"{lhs} = {render(node.args[0])}"]
-            statement = f"{lhs} = {rhs}"
-            selected = self._meta_comment(node, additional_meta)
-            if selected:
-                statement = f"{statement}  # {selected}"
-            return [*result, statement]
+                raise GraphCaptureError(f"unsupported graph node kind: {op}")
 
-        def release_last_uses(user: Node) -> str | None:
-            """One statement that drops the values ``user`` read for the last time.
+            rel = _readers_get(node)
+            no_users = not node.users
+            if rel is not None:
+                if no_users:
+                    names_rel = [node_ref(item) for item in rel]
+                    names_rel.append(lhs)
+                    _body_append(" = ".join(names_rel) + " = None")
+                elif len(rel) == 1:
+                    _body_append(f"{node_ref(rel[0])} = None")
+                else:
+                    _body_append(" = ".join(node_ref(item) for item in rel) + " = None")
+                if not has_body_transformer:
+                    _idx_append(index)
+            elif no_users:
+                _body_append(f"{lhs} = None")
+                if not has_body_transformer:
+                    _idx_append(index)
 
-            A node no later node reads is released here too: it is kept in the
-            graph (an operator with an effect cannot be dropped) but nothing
-            needs its result once it has run, so holding it would only extend
-            its lifetime to the end of the function.
-            """
-
-            if user.op in {"placeholder", "output"}:
-                return None
-            released = list(readers_last_use.get(user, ()))
-            if not len(user.users):
-                released.append(user)
-            if not released:
-                return None
-            return " = ".join(node_ref(item) for item in released) + " = None"
-
-        for name, value in self.additional_globals():
-            add_global(name, value)
-        for index, node in enumerate(ordered_nodes):
-            body.extend(emit(node, index))
-            released = release_last_uses(node)
-            if released is not None:
-                body.append(released)
         if not body:
             body = ["pass"]
-        if self._body_transformer is not None:
+            if not has_body_transformer:
+                body_node_indices = [None]
+        if has_body_transformer:
             body = list(self._body_transformer(body))
         output_nodes = [node for node in ordered_nodes if node.op == "output"]
         if not output_nodes:
             raise GraphCaptureError("graph has no output node")
         output_type = output_nodes[-1].type
         return_annotation = "" if output_type is None else f" -> {_type_repr(output_type)}"
-        # A qualified-name annotation (`tensorplay._C.TensorBase`) only
-        # resolves when the referenced module is in the exec globals; the
-        # namespace sweep below only covers values rendered from the graph.
         if return_annotation:
             annotation_module = (
                 return_annotation.split(" -> ", 1)[1].lstrip().split(".", 1)[0]
@@ -1017,12 +1165,17 @@ class CodeGen:
             expanded_def=expanded_def,
             root_module=root,
         )
-        # The node counter is only a way to relate a source line back to the
-        # node that produced it, so it is read off here instead of being left
-        # in the text a caller may print.
-        prologue_lines = prologue.count("\n") + 1
+        prologue_nl = prologue.count("\n")
+        prologue_lines = prologue_nl + 1
+        if not has_body_transformer:
+            source = prologue + "\n    " + "\n    ".join(body) + "\n"
+            line_map = {
+                prologue_lines + i: idx for i, idx in enumerate(body_node_indices)
+            }
+            return PythonCode(source, globals_, line_map, prologue_nl + 1)
+
         source_lines = [prologue]
-        line_map: dict[int, int | None] = {}
+        line_map = {}
         current_node: int | None = None
         for line in body:
             if line.lstrip().startswith("# COUNTER:"):
@@ -1034,7 +1187,7 @@ class CodeGen:
             line_map[len(source_lines) + prologue_lines - 1] = current_node
             source_lines.append(f"    {line}")
         source = "\n".join(source_lines) + "\n"
-        return PythonCode(source, globals_, line_map, prologue.count("\n") + 1)
+        return PythonCode(source, globals_, line_map, prologue_nl + 1)
 
 
 @compatibility(is_backward_compatible=False)
@@ -1119,19 +1272,35 @@ class Graph:
         tracer_cls: type[Any] | None = None,
         tracer_extras: dict[str, Any] | None = None,
     ) -> None:
-        self._nodes = _NodeList(self)
-        self._index: dict[Node, int] = {}
+        if _cgraph is not None:
+            self._nodes: Any = _cgraph._CNodeList(self)
+            self._graph_namespace: Any = _cgraph.Namespace()
+            self._find_nodes_lookup_table: Any = _cgraph._CFindNodesLookupTable()
+        else:
+            self._nodes = _NodeList(self)
+            self._graph_namespace = _Namespace()
+            self._find_nodes_lookup_table = _FindNodesLookupTable()
+            self._py_index: dict[Node, int] = {}
         self._live_names: set[str] = set()
         self._next_sort_key = 0
         self._insert: Callable[[Node], None] = self._append_node
         self._owning_module = owning_module
         self._tracer_cls = tracer_cls
         self._tracer_extras = tracer_extras
-        self._graph_namespace = _Namespace()
-        self._find_nodes_lookup_table = _FindNodesLookupTable()
         self._codegen: CodeGen = CodeGen()
         self._codegen_hooks: list[Callable[[list[str]], list[str]]] = []
         self._co_fields: dict[str, Any] = {}
+
+    @property
+    def _index(self) -> dict[Node, int]:
+        if _cgraph is None:
+            return self._py_index
+        return {node: idx for idx, node in enumerate(self._nodes)}
+
+    @_index.setter
+    def _index(self, value: dict[Node, int]) -> None:
+        if _cgraph is None:
+            self._py_index = value
 
     def __getstate__(self) -> dict[str, Any]:
         # The owning module is a runtime back-reference.  Keeping it in a
@@ -1147,34 +1316,50 @@ class Graph:
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        self._nodes = _NodeList(self)
-        self._index = {}
+        if _cgraph is not None:
+            self._nodes = _cgraph._CNodeList(self)
+            self._graph_namespace = _cgraph.Namespace()
+            self._find_nodes_lookup_table = _cgraph._CFindNodesLookupTable()
+        else:
+            self._nodes = _NodeList(self)
+            self._py_index = {}
+            self._graph_namespace = _Namespace()
+            self._find_nodes_lookup_table = _FindNodesLookupTable()
         self._live_names = set()
         self._next_sort_key = 0
         self._insert = self._append_node
         self._owning_module = None
         self._tracer_cls = state.get("tracer_cls")
         self._tracer_extras = state.get("tracer_extras")
-        self._graph_namespace = _Namespace()
-        self._find_nodes_lookup_table = _FindNodesLookupTable()
         self._codegen = state.get("codegen", CodeGen())
         self._codegen_hooks = list(state.get("codegen_hooks", ()))
         self._co_fields = dict(state.get("co_fields", {}))
         nodes = tuple(state.get("nodes", ()))
-        list.extend(self._nodes, nodes)
-        self._sync_nodes(self._nodes)
+        if _cgraph is not None:
+            self._nodes.extend(nodes)
+            self._next_sort_key = len(self._nodes)
+        else:
+            list.extend(self._nodes, nodes)
+            self._sync_nodes(self._nodes)
 
     @property
-    def nodes(self) -> _NodeList:
+    def nodes(self) -> Any:
         return self._nodes
 
     @nodes.setter
     def nodes(self, value: Iterable[Node]) -> None:
+        if _cgraph is not None:
+            self._nodes[:] = value
+            return
         old = tuple(getattr(self, "_nodes", ()))
         self._nodes = _NodeList(self, value)
         self._sync_nodes(self._nodes, old)
 
     def _sync_nodes(self, values: Iterable[Node], old: Iterable[Node] = ()) -> None:
+        if _cgraph is not None:
+            self._live_names = {node.name for node in self._nodes}
+            self._find_nodes_lookup_table.rebuild(self._nodes)
+            return
         current = list(values)
         current_set = set(current)
         for node in old:
@@ -1194,7 +1379,7 @@ class Graph:
             self._find_nodes_lookup_table.rebuild(current)
 
     def _append_node(self, node: Node) -> None:
-        self.nodes.append(node)
+        self._nodes.append(node)
 
     def _remove_node(self, node: Node) -> None:
         if node.graph is not self:
@@ -1203,11 +1388,14 @@ class Graph:
             raise GraphCaptureError(
                 f"cannot erase {node.name} because it still has {len(node.users)} user(s)"
             )
-        for input_node in node.all_input_nodes:
+        for input_node in node._input_nodes:
             input_node.users.discard(node)
-        old = tuple(self.nodes)
-        list.remove(self.nodes, node)
-        self._sync_nodes(self.nodes, old)
+        if _cgraph is not None:
+            self._nodes.unlink_node(node)
+        else:
+            old = tuple(self.nodes)
+            list.remove(self.nodes, node)
+            self._sync_nodes(self.nodes, old)
         # Free the name so a replacement node (an output re-registration,
         # a rewrite inserting over an erased site) can reclaim it.
         self._graph_namespace.release_name(node.name)
@@ -1243,10 +1431,20 @@ class Graph:
 
     @property
     def placeholders(self) -> list[Node]:
+        if _cgraph is not None:
+            res = self._find_nodes_lookup_table.find_nodes("placeholder")
+            if len(res) > 1:
+                res.sort(key=self._nodes.node_ord)
+            return res
         return [node for node in self.nodes if node.op == "placeholder"]
 
     @property
     def outputs(self) -> list[Node]:
+        if _cgraph is not None:
+            res = self._find_nodes_lookup_table.find_nodes("output")
+            if len(res) > 1:
+                res.sort(key=self._nodes.node_ord)
+            return res
         return [node for node in self.nodes if node.op == "output"]
 
     @property
@@ -1257,6 +1455,12 @@ class Graph:
         return outputs[-1]
 
     def _target_to_str(self, target: Any) -> str:
+        try:
+            cached = _TARGET_TO_STR_CACHE.get(target)
+            if cached is not None:
+                return cached
+        except TypeError:
+            cached = None
         value = target if isinstance(target, str) else _callable_name(target)
         if value.startswith("__") and value.endswith("__"):
             value = value[2:-2]
@@ -1264,7 +1468,13 @@ class Graph:
         # not its qualified path: "backbone.conv1" derives "conv1" and
         # "backbone.conv1.weight" derives "weight".
         value = value.rsplit(".", 1)[-1]
-        return _snake_case(value)
+        res = _snake_case(value)
+        if len(_TARGET_TO_STR_CACHE) < 16384:
+            try:
+                _TARGET_TO_STR_CACHE[target] = res
+            except TypeError:
+                pass
+        return res
 
     def _create_unique_name(self, candidate: str) -> str:
         return self._graph_namespace.create_name(candidate, None)
@@ -1284,35 +1494,47 @@ class Graph:
             raise GraphCaptureError(f"unsupported graph operation kind: {op!r}")
         if args is None:
             args = ()
-        if not isinstance(args, tuple):
+        elif not isinstance(args, tuple):
             raise AssertionError(f"args must be a tuple, got {type(args)}")
         if kwargs is None:
             kwargs = immutable_dict()
-        if not isinstance(kwargs, dict):
+        elif not isinstance(kwargs, dict):
             raise AssertionError(f"kwargs must be a dict, got {type(kwargs)}")
 
-        def normalize(value: Any) -> Any:
-            return value.node if isinstance(value, Proxy) else value
-
-        args = map_arg(args, normalize)
-        kwargs = map_arg(kwargs, normalize)
-        if not isinstance(args, tuple) or not isinstance(kwargs, dict):
-            raise AssertionError("node arguments lost their container types")
         candidate = name if name is not None else self._target_to_str(target)
         node_name = self._graph_namespace.create_name(candidate, None)
-        node = Node(
-            self,
-            node_name,
-            op,
-            target,
-            args,
-            kwargs,
-            return_type if return_type is not None else type_expr,
-        )
+        if _cgraph is not None:
+            node = Node(
+                self,
+                node_name,
+                op,
+                target,
+                args,
+                kwargs,
+                return_type if return_type is not None else type_expr,
+                _normalize_proxies=True,
+            )
+        else:
+            def normalize(value: Any) -> Any:
+                return value.node if isinstance(value, Proxy) else value
+
+            args = map_arg(args, normalize)
+            kwargs = map_arg(kwargs, normalize)
+            if not isinstance(args, tuple) or not isinstance(kwargs, dict):
+                raise AssertionError("node arguments lost their container types")
+            node = Node(
+                self,
+                node_name,
+                op,
+                target,
+                args,
+                kwargs,
+                return_type if return_type is not None else type_expr,
+            )
         node._sort_key = self._next_sort_key
         self._next_sort_key += 1
-        if self.owning_module is not None:
-            for hook in getattr(self.owning_module, "_create_node_hooks", ()):
+        if self._owning_module is not None:
+            for hook in getattr(self._owning_module, "_create_node_hooks", ()):
                 hook(node)
         self._insert(node)
         self._graph_namespace.associate_name_with_obj(node.name, node)
@@ -1392,7 +1614,10 @@ class Graph:
         else:
             result = self._find_nodes_lookup_table.find_nodes(op, target)
         if sort:
-            result.sort(key=lambda node: self._index.get(node, -1))
+            if _cgraph is not None and isinstance(self._nodes, _cgraph._CNodeList):
+                result.sort(key=self._nodes.node_ord)
+            else:
+                result.sort(key=lambda node: self._index.get(node, -1))
         return result
 
     def graph_copy(
@@ -1463,9 +1688,13 @@ class Graph:
 
     def inserting_before(self, node: Node | None = None) -> _InsertPoint:
         if node is None:
+            if _cgraph is not None:
+                return _InsertPoint(self, lambda value: self._nodes.insert_before_node(None, value))
             return _InsertPoint(self, lambda value: self.nodes.insert(0, value))
         if node.graph is not self:
             raise GraphCaptureError(f"{node.name} is not part of this graph")
+        if _cgraph is not None:
+            return _InsertPoint(self, lambda value: self._nodes.insert_before_node(node, value))
         cursor = [self._index[node]]
 
         def insert(value: Node) -> None:
@@ -1485,6 +1714,8 @@ class Graph:
             return _InsertPoint(self, self._append_node)
         if node.graph is not self:
             raise GraphCaptureError(f"{node.name} is not part of this graph")
+        if _cgraph is not None:
+            return _InsertPoint(self, lambda value: self._nodes.insert_after_node(node, value))
         cursor = [self._index[node] + 1]
 
         def insert(value: Node) -> None:
@@ -1907,7 +2138,8 @@ class Graph:
         return [lines[0], *[(f"    {line}" if line else "") for line in body]]
 
     def _python_code(self, root_module: str | None = "self", **kwargs: Any) -> PythonCode:
-        return self._codegen._gen_python_code(self.nodes, root_module, _Namespace(), **kwargs)
+        ns = _cgraph.Namespace() if _cgraph is not None else _Namespace()
+        return self._codegen._gen_python_code(self.nodes, root_module, ns, **kwargs)
 
     def python_code(self, root_module: str | None = None, **kwargs: Any) -> PythonCode | str:
         code = self._python_code("self" if root_module is None else root_module, **kwargs)
@@ -1927,6 +2159,9 @@ class Graph:
         return dead_code_elimination(self, is_impure_node)
 
     def lint(self) -> None:
+        if _cgraph is not None and isinstance(self._nodes, _cgraph._CNodeList):
+            _cgraph.lint(self._nodes, self)
+            return
         positions = self._index
         for node in self.nodes:
             if node.graph is not self:
@@ -1944,6 +2179,9 @@ class Graph:
             raise GraphCaptureError("graph contains more than one output node")
 
     def _clear_nodes(self) -> None:
+        if _cgraph is not None:
+            self._nodes.clear()
+            return
         old = tuple(self.nodes)
         list.clear(self.nodes)
         self._sync_nodes(self.nodes, old)
@@ -2062,6 +2300,17 @@ class Graph:
 def dead_code_elimination(
     graph: Graph, is_impure_node: Callable[[Node], bool] | None = None
 ) -> int:
+    if _cgraph is not None and isinstance(graph._nodes, _cgraph._CNodeList):
+        removed = _cgraph.dce(
+            graph._nodes,
+            is_impure_node,
+            _side_effectful_targets,
+            _side_effectful_functions,
+            _random_functions(),
+        )
+        if removed:
+            graph._notify_owner_mutated()
+        return removed
     live: set[Node] = set()
     worklist = list(graph.outputs)
     worklist.extend(node for node in graph.nodes if node.is_impure())
@@ -2076,7 +2325,8 @@ def dead_code_elimination(
         worklist.extend(_iter_nodes(node.kwargs))
     old_nodes = list(graph.nodes)
     kept = [node for node in old_nodes if node in live or node.op == "placeholder"]
-    removed = [node for node in old_nodes if node not in kept]
+    kept_set = set(kept)
+    removed = [node for node in old_nodes if node not in kept_set]
     if not removed:
         return 0
     list.__setitem__(graph.nodes, slice(None), kept)
@@ -2094,3 +2344,16 @@ def dead_code_elimination(
         for input_node in node.all_input_nodes:
             input_node.users.add(node)
     return len(removed)
+
+
+if _cgraph is not None:
+    _cgraph.register_types(
+        Node,
+        Proxy,
+        _UserSet,
+        immutable_list,
+        immutable_dict,
+        GraphCaptureError,
+        _forget_recorded_value,
+        _illegal_names,
+    )

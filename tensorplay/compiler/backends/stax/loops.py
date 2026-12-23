@@ -196,7 +196,7 @@ class Debug:
             buf.write("\n\n\n")
         _write_debug_file(target, buf.getvalue())
 
-    def draw_orig_fx_graph(self, gm, nodes) -> None:
+    def draw_orig_graph(self, gm, nodes) -> None:
         """Draw the region as it was written, annotated with what it became.
 
         The picture is only the region's own nodes and the schedule node each
@@ -205,7 +205,7 @@ class Debug:
         what was written and what it turned into is what such a picture is for.
         """
 
-        target = self._target("orig_fx_graph.txt")
+        target = self._target("orig_graph.txt")
         if target is None:
             return
         lines = [str(node) for node in gm.graph.nodes]

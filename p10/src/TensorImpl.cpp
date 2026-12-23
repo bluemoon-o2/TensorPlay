@@ -17,17 +17,48 @@ namespace tensorplay {
 void TensorImpl::cow_materialize() const {
     if (!storage_.defined()) return;
     StorageImpl* impl = storage_.unsafeGetStorageImpl().get();
-    if (impl == nullptr) return;
-    impl->detach_bytes();
-    if (!impl->take_negation()) return;
-    // The bytes now hold the values as stored, and this tensor's logical values
-    // are their negation; fold the sign into the bytes so that every later
-    // reader (kernels, exports, views) sees the final values directly.  The
-    // negation runs on a metadata copy that shares this tensor's storage, and
-    // through the out entry point so that no mutation is reported to the
-    // version counter: the caller never asked for an in-place update.
-    Tensor mirror(make_intrusive<TensorImpl>(*const_cast<TensorImpl*>(this)));
-    detail::redispatch_neg_out_function(mirror, mirror);
+    if (impl != nullptr) {
+        impl->detach_bytes();
+        if (impl->take_negation()) {
+            // The bytes now hold the values as stored, and this tensor's logical values
+            // are their negation; fold the sign into the bytes so that every later
+            // reader (kernels, exports, views) sees the final values directly.
+            const bool saved_conj = conjugated_;
+            conjugated_ = false;
+            Tensor mirror(make_intrusive<TensorImpl>(*const_cast<TensorImpl*>(this)));
+            conjugated_ = saved_conj;
+            detail::redispatch_neg_out_function(mirror, mirror);
+        }
+    }
+    if (conjugated_) {
+        conjugated_ = false;
+        invalidate_key_set();
+        if (!isComplexType(dtype_) || device_.is_meta()) return;
+        const size_t nbytes = storage_.nbytes();
+        const void* src_data = storage_.data();
+        if (nbytes == 0 || src_data == nullptr) return;
+        const size_t elem_size = elementSize(dtype_);
+        const int64_t count = static_cast<int64_t>(nbytes / elem_size);
+        if (count == 0) return;
+
+        // Materialize into a private storage so the original source tensor
+        // keeps its unconjugated bytes intact, preserving arbitrary strides
+        // and storage_offset on this view.
+        Allocator* alloc = storage_.allocator();
+        if (alloc == nullptr) alloc = getAllocator(device_.type());
+        Storage priv(nbytes, alloc, device_);
+        copyAllocationBytes(priv.data(), priv.device(), src_data, device_, nbytes);
+        storage_ = std::move(priv);
+
+        // Conjugate every complex element in the private buffer in place.
+        Tensor flat(make_intrusive<TensorImpl>(
+            storage_, std::vector<int64_t>{count}, dtype_, 0));
+        impl::ExcludeDispatchKeyGuard below(
+            DispatchKeySet::autograd_keys() |
+            DispatchKeySet::autocast_keys() |
+            DispatchKeySet::vmap_keys());
+        detail::redispatch_conj_physical__method(flat);
+    }
 }
 
 const char* toString(MemoryFormat format) {
@@ -127,6 +158,7 @@ TensorImpl::TensorImpl(const TensorImpl& other)
       inference_tensor_(other.inference_tensor_),
       is_contiguous_(other.is_contiguous_),
       memory_format_(other.memory_format_),
+      conjugated_(other.conjugated_),
       storage_(other.storage_),
       shared_state_(other.shared_state_),
       sparse_state_(other.sparse_state_),
@@ -146,6 +178,7 @@ TensorImpl::TensorImpl(TensorImpl&& other) noexcept
       memory_format_(other.memory_format_),
       autograd_meta_(std::move(other.autograd_meta_)),
       is_view_(other.is_view_),
+      conjugated_(other.conjugated_),
       is_wrapped_number_(other.is_wrapped_number_),
       storage_(std::move(other.storage_)),
       shared_state_(std::move(other.shared_state_)),
@@ -183,6 +216,7 @@ void TensorImpl::copy_metadata_from(const TensorImpl& other) {
     device_ = other.device_;
     is_contiguous_ = other.is_contiguous_;
     memory_format_ = other.memory_format_;
+    conjugated_ = other.conjugated_;
     sparse_state_ = other.sparse_state_;
     nested_state_ = other.nested_state_;
     transform_value_ = other.transform_value_;

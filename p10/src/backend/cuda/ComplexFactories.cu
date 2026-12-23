@@ -175,35 +175,62 @@ Tensor imag_cuda(const Tensor& self) {
     return out;
 }
 
+// O(1) zero-copy lazy conjugate view on CUDA: shares the source storage
+// without launching any GPU kernel or allocating device memory.
 Tensor conj_cuda(const Tensor& self) {
-    // Real dtypes are self-conjugate, so the operand answers itself with no
-    // data movement and no new geometry.
-    if (!is_cplx(self.dtype())) {
-        // A tensor carrying a gradient gets its own handle instead: the
-        // autograd layer tags the result with this operation's history, and
-        // writing that onto the operand would rewrite its graph in place.
-        if (!self.requires_grad()) return self;
-        return self.as_strided(static_cast<std::vector<int64_t>>(self.shape()),
-                               static_cast<std::vector<int64_t>>(self.strides()));
+    const TensorImpl* impl = self.unsafeGetTensorImpl().get();
+    TP_CHECK(impl != nullptr, "conj: expected a defined tensor");
+    auto view_impl = make_intrusive<TensorImpl>(*impl);
+    view_impl->set_is_view(true);
+    view_impl->share_version_counter(*impl);
+    if (is_cplx(impl->dtype())) {
+        view_impl->set_conj(!impl->is_conj());
     }
-    Tensor out = Tensor::empty(shape_of(self), self.dtype(), self.device());
-    switch (self.dtype()) {
+    return Tensor(std::move(view_impl));
+}
+
+void conj_physical_dispatch_cuda(const Tensor& src, const Tensor& dst) {
+    if (dst.numel() == 0) return;
+    switch (src.dtype()) {
         case DType::ComplexHalf:
-            conj_loop<tensorplay::complex<Half>>(self, out);
+            conj_loop<tensorplay::complex<Half>>(src, dst);
             break;
         case DType::ComplexFloat:
-            conj_loop<tensorplay::complex<float>>(self, out);
+            conj_loop<tensorplay::complex<float>>(src, dst);
             break;
         case DType::ComplexDouble:
-            conj_loop<tensorplay::complex<double>>(self, out);
+            conj_loop<tensorplay::complex<double>>(src, dst);
             break;
         case DType::BComplex32:
-            conj_loop<tensorplay::complex<BFloat16>>(self, out);
+            conj_loop<tensorplay::complex<BFloat16>>(src, dst);
             break;
         default:
-            TP_THROW(NotImplementedError, "conj does not support this dtype");
+            TP_THROW(NotImplementedError, "conj_physical does not support this dtype");
     }
+}
+
+Tensor conj_physical_cuda(const Tensor& self) {
+    if (!is_cplx(self.dtype())) {
+        return ::tensorplay::detail::contiguous_clone(self);
+    }
+    if (self.is_conj()) {
+        auto raw_impl = make_intrusive<TensorImpl>(*self.unsafeGetTensorImpl());
+        raw_impl->set_conj(false);
+        return ::tensorplay::detail::contiguous_clone(Tensor(std::move(raw_impl)));
+    }
+    Tensor out = Tensor::empty(shape_of(self), self.dtype(), self.device());
+    conj_physical_dispatch_cuda(self, out);
     return out;
+}
+
+Tensor& conj_physical__cuda(Tensor& self) {
+    if (!is_cplx(self.dtype())) return self;
+    if (self.is_conj()) {
+        self.unsafeGetTensorImpl()->set_conj(false);
+        return self;
+    }
+    conj_physical_dispatch_cuda(self, self);
+    return self;
 }
 
 Tensor complex_cuda(const Tensor& re, const Tensor& im) {
@@ -280,6 +307,8 @@ TENSORPLAY_LIBRARY_IMPL(CUDA, ComplexFactories) {
     m.impl("real", real_cuda);
     m.impl("imag", imag_cuda);
     m.impl("conj", conj_cuda);
+    m.impl("conj_physical", conj_physical_cuda);
+    m.impl("conj_physical_", conj_physical__cuda);
     m.impl("adjoint", adjoint_cuda);
     m.impl("complex", complex_cuda);
     m.impl("polar", polar_cuda);

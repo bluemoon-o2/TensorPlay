@@ -635,7 +635,7 @@ class RecordOptimizationContext:
     def get_opt_ctx(self):
         return self.opt_ctx
 
-    def get_fx_node(self):
+    def get_graph_node(self):
         if not self.current_node:
             raise AssertionError("expected self.current_node")
         return self.current_node
@@ -4414,11 +4414,11 @@ class CppKernelProxy(CppKernel):
                 raise AssertionError("expected isinstance(_node, SchedulerNode)")
             DataTypePropagation.propagate_scheduler_node(_node)
 
-    # Check if all the nodes of a given fx graph can support BF16/FP16
+    # Check if all the nodes of a given graph graph can support BF16/FP16
     def is_lowp_fp_scheduler(self, scheduler_node: SchedulerNode):
         if not isinstance(scheduler_node._body, LoopBody):
             return True
-        # Propagate the dtype to check if all the fx node is bf16/fp16
+        # Propagate the dtype to check if all the graph node is bf16/fp16
         DataTypePropagation.propagate_scheduler_node(scheduler_node)
         return (
             get_loop_body_lowp_fp(scheduler_node._body)[0] is not None
@@ -4676,15 +4676,15 @@ class CppKernelProxy(CppKernel):
                     _node._body.subblocks.values()
                 )
                 for sub_block in sub_blocks:
-                    for fx_node in sub_block.graph.nodes:
-                        if fx_node.target in ["load", "store"]:
-                            if not fx_node.meta:
-                                raise AssertionError("expected fx_node.meta")
-                            if OptimizationContext.key not in fx_node.meta:
+                    for graph_node in sub_block.graph.nodes:
+                        if graph_node.target in ["load", "store"]:
+                            if not graph_node.meta:
+                                raise AssertionError("expected graph_node.meta")
+                            if OptimizationContext.key not in graph_node.meta:
                                 raise AssertionError(
-                                    "expected OptimizationContext.key in fx_node.meta"
+                                    "expected OptimizationContext.key in graph_node.meta"
                                 )
-                            opt_ctx: OptimizationContext = fx_node.meta[
+                            opt_ctx: OptimizationContext = graph_node.meta[
                                 OptimizationContext.key
                             ]
                             if opt_ctx.dtype not in DTYPE_LOWP_FP:

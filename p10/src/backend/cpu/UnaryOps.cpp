@@ -30,7 +30,14 @@ Tensor& arctan__native_cpu(Tensor& self) { return ops::atan_(self); }
 Tensor arctanh_native_cpu(const Tensor& self) { return ops::atanh(self); }
 Tensor& arctanh__native_cpu(Tensor& self) { return ops::atanh_(self); }
 
-Tensor resolve_conj_native_cpu(const Tensor& self) { return self; }
+Tensor resolve_conj_native_cpu(const Tensor& self) {
+    const TensorImpl* impl = self.unsafeGetTensorImpl().get();
+    if (impl == nullptr || !impl->is_conj()) return self;
+    auto raw_impl = make_intrusive<TensorImpl>(*impl);
+    raw_impl->set_conj(false);
+    Tensor raw(std::move(raw_impl));
+    return ops::conj_physical(raw);
+}
 
 // Clearing the deferred sign means making the bytes hold the values they
 // already stand for: the tensor then carries no sign and no longer needs its

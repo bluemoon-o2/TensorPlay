@@ -23,7 +23,7 @@ from .activation import (
 from .batchnorm import BatchNorm2d, BatchNorm3d
 from .conv import Conv1d, Conv2d, Conv3d
 from .dropout import Dropout
-from .functional_modules import FXFloatFunctional, FloatFunctional, QFunctional
+from .functional_modules import GraphFloatFunctional, FloatFunctional, QFunctional
 from .linear import QuantizedLinear as Linear
 from .linear import QuantizedLinear as QuantizedLinear
 from .normalization import GroupNorm, InstanceNorm1d, InstanceNorm2d, InstanceNorm3d, LayerNorm
@@ -62,7 +62,7 @@ __all__ = [
     "DeQuantize",
     "FloatFunctional",
     "QFunctional",
-    "FXFloatFunctional",
+    "GraphFloatFunctional",
     "LSTM",
     "GRU",
     "RNN",

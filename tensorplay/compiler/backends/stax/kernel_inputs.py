@@ -350,7 +350,16 @@ class MMKernelInputs(KernelInputs):
         m, k = first[-2], first[-1]
         k2, n = second[-2], second[-1]
         if k != k2:
-            raise NotImplementedError(f"operands contracting {k} and {k2}")
+            import sympy
+            from .virtualized import V
+
+            if not (
+                V.graph is not None
+                and V.graph.sizevars.evaluate_expr(sympy.Eq(k, k2))
+            ):
+                raise NotImplementedError(f"operands contracting {k} and {k2}")
+            if isinstance(k2, (int, sympy.Integer)):
+                k = k2
         return m, n, k
 
     def mnk_hinted(self) -> tuple:

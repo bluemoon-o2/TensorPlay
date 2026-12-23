@@ -64,7 +64,7 @@ std::tuple<Tensor, Tensor, Tensor> native_layer_norm_kernel(
     auto stats_shape = shape_of(input);
     std::fill(stats_shape.begin() + outer_dims, stats_shape.end(), 1);
     const DType stats_dtype = norm_stat_dtype(input.dtype());
-    return {empty_meta(shape_of(input), input.dtype(), input.device()),
+    return {empty_meta_like_layout(input, input.dtype()),
             empty_meta(stats_shape, stats_dtype, input.device()),
             empty_meta(stats_shape, stats_dtype, input.device())};
 }
@@ -129,7 +129,7 @@ std::tuple<Tensor, Tensor, Tensor> native_batch_norm_kernel(
     const DType stats_dtype = norm_stat_dtype(input.dtype());
     const std::vector<int64_t> stats_shape =
         training ? std::vector<int64_t>{channels} : std::vector<int64_t>{0};
-    return {empty_meta(shape_of(input), input.dtype(), input.device()),
+    return {empty_meta_like_layout(input, input.dtype()),
             empty_meta(stats_shape, stats_dtype, input.device()),
             empty_meta(stats_shape, stats_dtype, input.device())};
 }
@@ -169,7 +169,7 @@ Tensor rms_norm_kernel(const Tensor& input,
         TP_THROW(NotImplementedError, "rms_norm: unsupported dtype");
     }
     (void)weight;
-    return empty_meta(shape_of(input), input.dtype(), input.device());
+    return empty_meta_like_layout(input, input.dtype());
 }
 
 // ---------------------------------------------------------------------------
@@ -200,7 +200,7 @@ Tensor group_norm_kernel(const Tensor& input, int64_t num_groups,
     }
     (void)weight;
     (void)bias;
-    return empty_meta(shape_of(input), input.dtype(), input.device());
+    return empty_meta_like_layout(input, input.dtype());
 }
 
 std::tuple<Tensor, Tensor, Tensor> native_group_norm_kernel(
@@ -232,7 +232,7 @@ std::tuple<Tensor, Tensor, Tensor> native_group_norm_kernel(
     check_parameter(weight, "weight");
     check_parameter(bias, "bias");
     const DType stat = group_norm_stat_dtype(input);
-    return {empty_meta(shape_of(input), input.dtype(), input.device()),
+    return {empty_meta_like_layout(input, input.dtype()),
             empty_meta({N, group}, stat, input.device()),
             empty_meta({N, group}, stat, input.device())};
 }
@@ -262,19 +262,176 @@ Tensor instance_norm_kernel(const Tensor& input,
         TP_THROW(RuntimeError, "instance_norm: running_mean and running_var "
                                "must be defined when use_input_stats is false");
     }
-    return empty_meta(shape_of(input), input.dtype(), input.device());
+    return empty_meta_like_layout(input, input.dtype());
+}
+
+// ---------------------------------------------------------------------------
+// Normalization backward & fused RMSNorm kernels.
+// ---------------------------------------------------------------------------
+
+std::tuple<Tensor, Tensor, Tensor> native_layer_norm_backward_kernel(
+    const Tensor& grad_output, const Tensor& input,
+    const std::vector<int64_t>& normalized_shape, const Tensor& /*mean*/,
+    const Tensor& /*rstd*/, const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias, const std::vector<bool>& output_mask) {
+    const bool want_x = output_mask.size() > 0 && output_mask[0];
+    const bool want_w = output_mask.size() > 1 && output_mask[1] &&
+                        weight.has_value() && weight->defined();
+    const bool want_b = output_mask.size() > 2 && output_mask[2] &&
+                        bias.has_value() && bias->defined();
+    Tensor gx = want_x ? empty_meta_like_layout(input, grad_output.dtype()) : Tensor();
+    Tensor gw = want_w ? empty_meta(normalized_shape, weight->dtype(), input.device()) : Tensor();
+    Tensor gb = want_b ? empty_meta(normalized_shape, bias->dtype(), input.device()) : Tensor();
+    return {gx, gw, gb};
+}
+
+std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_kernel(
+    const Tensor& grad_output, const Tensor& input,
+    const std::vector<int64_t>& normalized_shape,
+    const std::optional<Tensor>& weight, const std::optional<Tensor>& bias,
+    double /*eps*/) {
+    Tensor gx = empty_meta_like_layout(input, grad_output.dtype());
+    Tensor gw = (weight.has_value() && weight->defined())
+                    ? empty_meta(normalized_shape, weight->dtype(), input.device())
+                    : Tensor();
+    Tensor gb = (bias.has_value() && bias->defined())
+                    ? empty_meta(normalized_shape, bias->dtype(), input.device())
+                    : Tensor();
+    return {gx, gw, gb};
+}
+
+std::tuple<Tensor, Tensor, Tensor> native_batch_norm_backward_kernel(
+    const Tensor& grad_out, const Tensor& input,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& /*running_mean*/,
+    const std::optional<Tensor>& /*running_var*/,
+    const std::optional<Tensor>& /*save_mean*/,
+    const std::optional<Tensor>& /*save_invstd*/, bool /*train*/,
+    double /*eps*/, const std::vector<bool>& output_mask) {
+    const int64_t C = input.size(1);
+    const bool want_x = output_mask.size() > 0 && output_mask[0];
+    const bool want_w = output_mask.size() > 1 && output_mask[1] &&
+                        weight.has_value() && weight->defined();
+    const bool want_b = output_mask.size() > 2 && output_mask[2];
+    const DType param_dt = (weight.has_value() && weight->defined())
+                               ? weight->dtype()
+                               : norm_stat_dtype(input.dtype());
+    Tensor gx = want_x ? empty_meta_like_layout(input, grad_out.dtype()) : Tensor();
+    Tensor gw = want_w ? empty_meta({C}, param_dt, input.device()) : Tensor();
+    Tensor gb = want_b ? empty_meta({C}, param_dt, input.device()) : Tensor();
+    return {gx, gw, gb};
+}
+
+std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_kernel(
+    const Tensor& grad_output, const Tensor& input,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& /*running_mean*/,
+    const std::optional<Tensor>& /*running_var*/, bool /*training*/,
+    double /*eps*/) {
+    const int64_t C = input.size(1);
+    const DType param_dt = (weight.has_value() && weight->defined())
+                               ? weight->dtype()
+                               : norm_stat_dtype(input.dtype());
+    Tensor gx = empty_meta_like_layout(input, grad_output.dtype());
+    Tensor gw = (weight.has_value() && weight->defined())
+                    ? empty_meta({C}, param_dt, input.device())
+                    : Tensor();
+    Tensor gb = empty_meta({C}, param_dt, input.device());
+    return {gx, gw, gb};
+}
+
+std::tuple<Tensor, Tensor, Tensor> native_group_norm_backward_kernel(
+    const Tensor& grad_out, const Tensor& input, const Tensor& /*mean*/,
+    const Tensor& /*rstd*/, const std::optional<Tensor>& weight, int64_t /*N*/,
+    int64_t C, int64_t /*HxW*/, int64_t /*group*/,
+    const std::vector<bool>& output_mask) {
+    const bool want_x = output_mask.size() > 0 && output_mask[0];
+    const bool want_w = output_mask.size() > 1 && output_mask[1];
+    const bool want_b = output_mask.size() > 2 && output_mask[2];
+    const DType param_dt = (weight.has_value() && weight->defined())
+                               ? weight->dtype()
+                               : input.dtype();
+    Tensor gx = want_x ? empty_meta_like_layout(input, grad_out.dtype()) : Tensor();
+    Tensor gw = want_w ? empty_meta({C}, param_dt, input.device()) : Tensor();
+    Tensor gb = want_b ? empty_meta({C}, param_dt, input.device()) : Tensor();
+    return {gx, gw, gb};
+}
+
+std::tuple<Tensor, Tensor, Tensor> group_norm_backward_kernel(
+    const Tensor& grad_output, const Tensor& input, int64_t /*num_groups*/,
+    const std::optional<Tensor>& weight, const std::optional<Tensor>& bias,
+    double /*eps*/) {
+    const int64_t C = input.size(1);
+    Tensor gx = empty_meta_like_layout(input, grad_output.dtype());
+    Tensor gw = (weight.has_value() && weight->defined())
+                    ? empty_meta({C}, weight->dtype(), input.device())
+                    : Tensor();
+    Tensor gb = (bias.has_value() && bias->defined())
+                    ? empty_meta({C}, bias->dtype(), input.device())
+                    : Tensor();
+    return {gx, gw, gb};
+}
+
+std::tuple<Tensor, Tensor, Tensor> instance_norm_backward_kernel(
+    const Tensor& grad_output, const Tensor& input,
+    const std::optional<Tensor>& weight, const std::optional<Tensor>& bias,
+    const std::optional<Tensor>& /*running_mean*/,
+    const std::optional<Tensor>& /*running_var*/, bool /*use_input_stats*/,
+    double /*eps*/) {
+    const int64_t C = input.size(1);
+    Tensor gx = empty_meta_like_layout(input, grad_output.dtype());
+    Tensor gw = (weight.has_value() && weight->defined())
+                    ? empty_meta({C}, weight->dtype(), input.device())
+                    : Tensor();
+    Tensor gb = (bias.has_value() && bias->defined())
+                    ? empty_meta({C}, bias->dtype(), input.device())
+                    : Tensor();
+    return {gx, gw, gb};
+}
+
+std::tuple<Tensor, Tensor> fused_rms_norm_kernel(
+    const Tensor& input, const std::vector<int64_t>& normalized_shape,
+    const std::optional<Tensor>& weight, std::optional<double> eps) {
+    Tensor out = rms_norm_kernel(input, normalized_shape, weight, eps);
+    const int64_t outer_dims =
+        input.dim() - static_cast<int64_t>(normalized_shape.size());
+    std::vector<int64_t> rstd_shape = shape_of(input);
+    std::fill(rstd_shape.begin() + outer_dims, rstd_shape.end(), 1);
+    return {out, empty_meta(rstd_shape, norm_stat_dtype(input.dtype()),
+                            input.device())};
+}
+
+std::tuple<Tensor, Tensor> fused_rms_norm_backward_kernel(
+    const Tensor& grad_output, const Tensor& input,
+    const std::vector<int64_t>& normalized_shape, const Tensor& /*rstd*/,
+    const std::optional<Tensor>& weight, const std::vector<bool>& output_mask) {
+    const bool want_x = output_mask.size() > 0 && output_mask[0];
+    const bool want_w = output_mask.size() > 1 && output_mask[1] &&
+                        weight.has_value() && weight->defined();
+    Tensor gx = want_x ? empty_meta_like_layout(input, grad_output.dtype()) : Tensor();
+    Tensor gw = want_w ? empty_meta(normalized_shape, weight->dtype(), input.device()) : Tensor();
+    return {gx, gw};
 }
 } // anonymous namespace
 
 TENSORPLAY_LIBRARY_IMPL(Meta, MetaNormalization) {
     m.impl("native_layer_norm", native_layer_norm_kernel);
     m.impl("layer_norm", layer_norm_kernel);
+    m.impl("native_layer_norm_backward", native_layer_norm_backward_kernel);
+    m.impl("layer_norm_backward", layer_norm_backward_kernel);
     m.impl("native_batch_norm", native_batch_norm_kernel);
     m.impl("batch_norm", batch_norm_kernel);
+    m.impl("native_batch_norm_backward", native_batch_norm_backward_kernel);
+    m.impl("batch_norm_backward", batch_norm_backward_kernel);
     m.impl("rms_norm", rms_norm_kernel);
+    m.impl("_fused_rms_norm", fused_rms_norm_kernel);
+    m.impl("_fused_rms_norm_backward", fused_rms_norm_backward_kernel);
     m.impl("group_norm", group_norm_kernel);
     m.impl("native_group_norm", native_group_norm_kernel);
+    m.impl("native_group_norm_backward", native_group_norm_backward_kernel);
+    m.impl("group_norm_backward", group_norm_backward_kernel);
     m.impl("instance_norm", instance_norm_kernel);
+    m.impl("instance_norm_backward", instance_norm_backward_kernel);
 }
 
 } // namespace meta

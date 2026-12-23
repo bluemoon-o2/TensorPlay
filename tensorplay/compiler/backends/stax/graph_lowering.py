@@ -27,7 +27,7 @@ from ....graph.experimental.sympy_functions import FloorDiv, OrderedSet
 from tensorplay.utils import _pytree as pytree
 
 from . import config, ir
-from .fx_utils import count_flops_fx
+from .graph_utils import count_flops_graph
 from .graph_artifact_cache import publish as _publish_graph_artifact
 from .loops import compute_required_storage_length, contiguous_strides
 from .utils import (
@@ -521,7 +521,36 @@ def _build_cpp_wrapper(wrapper_code: CppWrapperCode):
     call_fn = lib.call
     call_fn.restype = None
     call_fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
-    return CppWrapperModule(call_fn, wrapper_code, so_path=output_path)
+    call_stream_fn = None
+    set_triton_kernel_fn = None
+    if wrapper_code.uses_cuda:
+        call_stream_fn = lib.call_stream
+        call_stream_fn.restype = None
+        call_stream_fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_long),
+            ctypes.c_void_p,
+        ]
+        set_triton_kernel_fn = lib.tp_set_triton_kernel
+        set_triton_kernel_fn.restype = None
+        set_triton_kernel_fn.argtypes = [
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_uint,
+            ctypes.c_uint64,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+    return CppWrapperModule(
+        call_fn,
+        wrapper_code,
+        so_path=output_path,
+        call_stream_fn=call_stream_fn,
+        set_triton_kernel_fn=set_triton_kernel_fn,
+    )
 
 
 def realize_region(
@@ -690,6 +719,7 @@ class GraphLowering(Interpreter):
         # The same buffers by name, which is how anything that was handed a
         # name finds what the name refers to.
         self.name_to_buffer: dict[str, Any] = {}
+        self.buffer_layout_constraints: dict[str, Any] = {}
         # What each dependency moves, kept because the same ones are asked
         # about over and over while deciding what to materialize.
         self.dep_size_hint_cache: dict = {}
@@ -783,7 +813,7 @@ class GraphLowering(Interpreter):
         # code that is run directly is handed values, and code that is
         # compiled is handed the C++ that stands for them.
         self.cpp_wrapper = cpp_wrapper
-        self.fx_wrapper = False
+        self.graph_wrapper = False
         # The scheduler, once the region has one.  A name that was written in
         # place stands for the buffer that was really written, and the mapping
         # is the scheduler's to answer.
@@ -1054,7 +1084,7 @@ class GraphLowering(Interpreter):
         if is_inference:
             flop_counts: dict[str, float] = defaultdict(float)
             for node in conv_nodes:
-                counted_flops = count_flops_fx(node)
+                counted_flops = count_flops_graph(node)
                 if counted_flops is None:
                     continue
 
@@ -1317,11 +1347,51 @@ class GraphLowering(Interpreter):
             return cached
         from tensorplay.graph import Node
 
-        from .fx_utils import get_node_storage
+        from .graph_utils import get_node_storage
+
+        from tensorplay.library import CustomOpDef as _CustomOpDef, OpOverload as _OpOverload
 
         written: set = set()
         for node in self.module.graph.nodes:
             if node.op != "call_function":
+                continue
+            _lib_op = (
+                node.target.op_def
+                if isinstance(node.target, _OpOverload)
+                else node.target
+                if isinstance(node.target, _CustomOpDef)
+                else None
+            )
+            if _lib_op is not None and _lib_op.mutates_args:
+                import inspect as _inspect
+
+                _k_fn = next(iter(_lib_op._kernels.values()), None)
+                _bound_nodes: dict[str, Any] = {}
+                if _k_fn is not None:
+                    try:
+                        _bound_nodes = dict(
+                            _inspect.signature(_k_fn)
+                            .bind_partial(*node.args, **node.kwargs)
+                            .arguments
+                        )
+                    except TypeError:
+                        pass
+                _matched = False
+                for _mname in _lib_op.mutates_args:
+                    _val = _bound_nodes.get(_mname)
+                    for item in _val if isinstance(_val, (list, tuple)) else (_val,):
+                        if isinstance(item, Node):
+                            storage = get_node_storage(item)
+                            if storage is not None:
+                                written.add(storage)
+                                _matched = True
+                if not _matched:
+                    for item in node.args:
+                        if isinstance(item, Node):
+                            storage = get_node_storage(item)
+                            if storage is not None:
+                                written.add(storage)
+                                break
                 continue
             schema = getattr(node.target, "_schema", None)
             arguments = getattr(schema, "arguments", None)
@@ -2065,7 +2135,26 @@ class GraphLowering(Interpreter):
         val = node.meta.get("val")
         outputs = val if isinstance(val, (list, tuple)) else (val,)
         tensor_outputs = [v for v in outputs if _is_tensor(v)]
-        if not tensor_outputs:
+
+        # Support mutating or side-effectful CustomOpDef / OpOverload calls
+        # that return None (e.g. `@custom_op(..., mutates_args=("x",)) -> None`
+        # or `EffectType.ORDERED` / `UNORDERED` ops).
+        from tensorplay.library import CustomOpDef as _CustomOpDef, OpOverload as _OpOverload
+
+        _lib_op = (
+            node.target.op_def
+            if isinstance(node.target, _OpOverload)
+            else node.target
+            if isinstance(node.target, _CustomOpDef)
+            else None
+        )
+        is_none_custom_effect = (
+            not tensor_outputs
+            and val is None
+            and _lib_op is not None
+            and (bool(_lib_op.mutates_args) or _lib_op.effect_type is not None)
+        )
+        if not tensor_outputs and not is_none_custom_effect:
             # A call whose result is not known cannot be described: there is
             # nothing to say where the result would sit, and a kernel declared
             # without a layout would be declared without a size.  Which call it
@@ -2076,27 +2165,36 @@ class GraphLowering(Interpreter):
                 f"cannot run {getattr(node.target, '__name__', node.target)!r}: "
                 f"the call's result is not known, so there is nowhere to put it"
             )
-        probed = self._probe_fallback_result(node, tensor_args, other_args, unflatten)
-        if not _is_tensor(val):
-            # A structured result has no tensor storage of its own, even
-            # when only one slot holds a tensor. Each tensor is extracted
-            # from the structure before it can be used as a buffer.
-            layout = MultiOutputLayout(
-                device=_value_device(tensor_outputs[0]),
+        if is_none_custom_effect:
+            probed = None
+            eff_dev = (
+                tensor_args[0].get_device()
+                if tensor_args
+                else tp.device("cpu")
             )
-        elif symbolic_layout is not None:
-            sizes, strides = symbolic_layout[0]
-            layout = FixedLayout(
-                _value_device(tensor_outputs[0]),
-                tensor_outputs[0].dtype,
-                tuple(sizes),
-                tuple(strides),
-                0,
-            )
+            layout = ir.NoneLayout(device=eff_dev)
         else:
-            layout = self._layout_of(
-                tensor_outputs[0], self._probed_strides(val, probed, tensor_outputs[0])
-            )
+            probed = self._probe_fallback_result(node, tensor_args, other_args, unflatten)
+            if not _is_tensor(val):
+                # A structured result has no tensor storage of its own, even
+                # when only one slot holds a tensor. Each tensor is extracted
+                # from the structure before it can be used as a buffer.
+                layout = MultiOutputLayout(
+                    device=_value_device(tensor_outputs[0]),
+                )
+            elif symbolic_layout is not None:
+                sizes, strides = symbolic_layout[0]
+                layout = FixedLayout(
+                    _value_device(tensor_outputs[0]),
+                    tensor_outputs[0].dtype,
+                    tuple(sizes),
+                    tuple(strides),
+                    0,
+                )
+            else:
+                layout = self._layout_of(
+                    tensor_outputs[0], self._probed_strides(val, probed, tensor_outputs[0])
+                )
 
         kernel = IrFallbackKernel(
             layout=layout,
@@ -2123,6 +2221,55 @@ class GraphLowering(Interpreter):
         if call_method and isinstance(node.target, str) and node.target.endswith("_"):
             kernel.mutation_names.append(receiver.get_name())
             kernel.alias_names.append(receiver.get_name())
+        # Record mutated argument buffers and side-effect flags for CustomOpDef
+        # so memory planning keeps mutated inputs alive and DCE/scheduler never
+        # drops or reorders mutating/effectful custom ops.
+        if _lib_op is not None:
+            if _lib_op.mutates_args:
+                import inspect as _inspect
+
+                _k_fn = next(iter(_lib_op._kernels.values()), None)
+                _bound_names: dict[str, Any] = {}
+                if _k_fn is not None:
+                    try:
+                        _sig = _inspect.signature(_k_fn)
+                        _bound = _sig.bind_partial(*args, **realized_kwargs)
+                        _bound_names = dict(_bound.arguments)
+                    except TypeError:
+                        pass
+                _mutated_bufs: list[IRNode] = []
+                for _mname in _lib_op.mutates_args:
+                    _marg = _bound_names.get(_mname)
+                    for _item in (
+                        _marg if isinstance(_marg, (list, tuple)) else (_marg,)
+                    ):
+                        if isinstance(_item, (TensorBox, IRNode)):
+                            _mutated_bufs.append(_item)
+                if not _mutated_bufs and tensor_args:
+                    _mutated_bufs.append(tensor_args[0])
+                for _mbuf in _mutated_bufs:
+                    _bname = _mbuf.get_name()
+                    if _bname not in kernel.alias_names:
+                        kernel.alias_names.append(_bname)
+                    kernel.mutation_outputs.append(
+                        ir.MutationOutput(
+                            ir.NoneLayout(device=_mbuf.get_device()),
+                            _mbuf,
+                            kernel,
+                        )
+                    )
+            if _lib_op.effect_type is not None:
+                from tensorplay.library import EffectType as _EffectType
+
+                kernel.has_side_effect = True
+                kernel.effect_type = _lib_op.effect_type
+                if _lib_op.effect_type is _EffectType.ORDERED:
+                    prev_ordered = self.effectful_ops.get(_EffectType.ORDERED)
+                    if prev_ordered is not None:
+                        self.additional_buffer_deps[
+                            kernel.get_operation_name()
+                        ].append(prev_ordered)
+                    self.effectful_ops[_EffectType.ORDERED] = kernel.get_name()
         return kernel
 
     def _wrap_fallback(self, node, kernel):
@@ -2904,16 +3051,61 @@ class GraphLowering(Interpreter):
         """Which memory the traced program's value for a node lived in."""
 
         val = node.meta.get("val") if hasattr(node, "meta") else None
-        if not _is_tensor(val) or not val.defined():
+        if _is_tensor(val) and val.defined():
+            try:
+                # The storage is the memory, so its identity is asked for rather
+                # than the address of an element of it: two values over one
+                # storage are that memory however they are offset into it, and a
+                # value that describes one instead of holding it still names it.
+                return val.untyped_storage()._cdata
+            except (RuntimeError, AttributeError):
+                pass
+        # Recorded tensor metadata carries shapes/strides without a live
+        # Storage object.  Walk back through pure view operations in the Graph
+        # graph so outputs that already aliased in the traced program (such as
+        # q/k/v slices from chunk(qkv) or reshaped views of a saved activation)
+        # are recognised as intentionally shared rather than redundantly copied.
+        # Copying ops (clone, contiguous, copy, arithmetic) stop the walk so
+        # outputs that had distinct storages in the traced program remain
+        # separated.
+        if not hasattr(node, "op"):
             return None
-        try:
-            # The storage is the memory, so its identity is asked for rather
-            # than the address of an element of it: two values over one
-            # storage are that memory however they are offset into it, and a
-            # value that describes one instead of holding it still names it.
-            return val.untyped_storage()._cdata
-        except (RuntimeError, AttributeError):
-            return None
+        cur = node
+        seen: set[int] = set()
+        _VIEW_OPS = frozenset({
+            "view", "reshape", "_unsafe_view", "transpose", "permute",
+            "slice", "select", "squeeze", "unsqueeze", "expand",
+            "detach", "alias", "t", "narrow", "as_strided",
+            "diagonal", "movedim", "moveaxis", "swapaxes", "swapdims",
+            "unflatten", "flatten", "view_as_real", "view_as_complex",
+        })
+        _MULTI_VIEW_OPS = frozenset({
+            "chunk", "split", "split_with_sizes", "tensor_split", "unbind",
+        })
+        while hasattr(cur, "op") and id(cur) not in seen:
+            seen.add(id(cur))
+            if cur.op == "placeholder":
+                return ("graph_root", id(cur))
+            if cur.op != "call_function" or not cur.args:
+                return ("graph_root", id(cur))
+            tgt = cur.target
+            if tgt is operator.getitem:
+                src = cur.args[0]
+                if (
+                    hasattr(src, "op")
+                    and src.op == "call_function"
+                    and src.args
+                    and target_name(src.target).split(".", 1)[0] in _MULTI_VIEW_OPS
+                ):
+                    cur = src.args[0]
+                    continue
+                return ("graph_root", id(cur))
+            base_name = target_name(tgt).split(".", 1)[0]
+            if base_name in _VIEW_OPS:
+                cur = cur.args[0]
+                continue
+            return ("graph_root", id(cur))
+        return ("graph_root", id(cur))
 
     def _separate_aliased_outputs(self) -> None:
         """Give an output memory of its own where the program gave it some.
@@ -2927,21 +3119,21 @@ class GraphLowering(Interpreter):
         returned that memory, in which case sharing it is what was asked for.
         """
 
-        fx_outputs = self.current_node.args[0] if self.current_node is not None else ()
-        if not isinstance(fx_outputs, (tuple, list)):
-            fx_outputs = (fx_outputs,)
-        if len(fx_outputs) != len(self.graph_outputs):
+        graph_outputs = self.current_node.args[0] if self.current_node is not None else ()
+        if not isinstance(graph_outputs, (tuple, list)):
+            graph_outputs = (graph_outputs,)
+        if len(graph_outputs) != len(self.graph_outputs):
             return
         placeholder_storage = {}
         for node in self.module.graph.nodes:
             if node.op == "placeholder":
                 placeholder_storage[self.qualify_name(node.target)] = self._traced_storage(node)
         claimed: dict = {}
-        for position, (out, fx_node) in enumerate(zip(self.graph_outputs, fx_outputs)):
+        for position, (out, graph_node) in enumerate(zip(self.graph_outputs, graph_outputs)):
             if not isinstance(out, (Buffer, ReinterpretView)):
                 continue
             storage = out.data.get_name() if isinstance(out, ReinterpretView) else out.get_name()
-            traced = self._traced_storage(fx_node)
+            traced = self._traced_storage(graph_node)
             if storage in placeholder_storage:
                 shared = traced is not None and traced == placeholder_storage[storage]
             elif storage in claimed:
@@ -3022,7 +3214,7 @@ class GraphLowering(Interpreter):
         self.device_ops = get_device_op_overrides(self.device_type)
 
         wrapper_code_gen_cls = get_wrapper_codegen_for_device(
-            self.device_type, self.cpp_wrapper, self.fx_wrapper
+            self.device_type, self.cpp_wrapper, self.graph_wrapper
         )
         if wrapper_code_gen_cls is None:
             raise AssertionError(f"Device {self.device_type} not supported")
@@ -3039,8 +3231,8 @@ class GraphLowering(Interpreter):
         self.init_wrapper_code()
 
         self._update_scheduler()
-        if config.draw_orig_fx_graph:
-            V.debug.draw_orig_fx_graph(self.orig_gm, self.scheduler.nodes)
+        if config.draw_orig_graph:
+            V.debug.draw_orig_graph(self.orig_gm, self.scheduler.nodes)
 
         self.wrapper_code.push_codegened_graph(self)
         self.scheduler.codegen()

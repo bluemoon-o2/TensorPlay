@@ -18,21 +18,51 @@ if _TYPE_CHECKING:
     from tensorplay.ao import (
         nn as nn,
         ns as ns,
+        optim as optim,
         pruning as pruning,
         quantization as quantization,
     )
+    from tensorplay.ao.pruning import sparsify_ as sparsify_
+    from tensorplay.ao.quantization import (
+        FqnToConfig as FqnToConfig,
+        auto_quantize_mixed_precision as auto_quantize_mixed_precision,
+        quantize_ as quantize_,
+    )
+
+_SUBMODULES = ("nn", "ns", "optim", "pruning", "quantization")
+_TOP_LEVEL_FUNCS = {
+    "quantize_": ("tensorplay.ao.quantization", "quantize_"),
+    "sparsify_": ("tensorplay.ao.pruning", "sparsify_"),
+    "FqnToConfig": ("tensorplay.ao.quantization", "FqnToConfig"),
+    "auto_quantize_mixed_precision": (
+        "tensorplay.ao.quantization",
+        "auto_quantize_mixed_precision",
+    ),
+}
 
 __all__ = [
     "nn",
     "ns",
+    "optim",
     "pruning",
     "quantization",
+    "quantize_",
+    "sparsify_",
+    "FqnToConfig",
+    "auto_quantize_mixed_precision",
 ]
 
 
-def __getattr__(name: str) -> "ModuleType":
-    if name in __all__:
-        import importlib
+def __getattr__(name: str):
+    import importlib
 
+    if name in _SUBMODULES:
         return importlib.import_module("." + name, __name__)
+    if name in _TOP_LEVEL_FUNCS:
+        mod_name, attr = _TOP_LEVEL_FUNCS[name]
+        return getattr(importlib.import_module(mod_name), attr)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

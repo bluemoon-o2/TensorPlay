@@ -45,6 +45,8 @@ cudaError_t cudaProfilerStop(void);
 void init_scalar(py::module_& m);
 void init_monitor(py::module_& m);
 void init_filecheck(py::module_& m);
+void init_graph_core(py::module_& m);
+void init_frame_eval(py::module_& m);
 
 namespace tensorplay {
 namespace python {
@@ -814,9 +816,13 @@ PYBIND11_MODULE(_C, m) {
     m.def("_call_overload", [](const std::string& name, py::tuple args, py::dict kwargs) -> py::object {
         static const auto table = [] {
             std::unordered_map<std::string, const tensorplay::python_c::GeneratedOverloadCall*> map;
-            for (const auto* row = tensorplay::python_c::generated_overload_calls;
-                 row->name != nullptr; ++row) {
-                map.emplace(row->name, row);
+            size_t shard_count = 0;
+            const auto* shards =
+                tensorplay::python_c::generated_overload_call_shards(&shard_count);
+            for (size_t s = 0; s < shard_count; ++s) {
+                for (const auto* row = shards[s]; row->name != nullptr; ++row) {
+                    map.emplace(row->name, row);
+                }
             }
             return map;
         }();
@@ -860,6 +866,8 @@ PYBIND11_MODULE(_C, m) {
         return py::reinterpret_steal<py::object>(result);
     });
     init_stax(m);
+    init_graph_core(m);
+    init_frame_eval(m);
     init_stax_static_launcher(m);
     init_parallel(m);
     init_env_allocator(m);

@@ -160,11 +160,60 @@ Tensor embedding_bag_per_sample_weights_backward_kernel(
     return empty_meta({indices.numel()}, grad.dtype(), grad.device());
 }
 
+Tensor embedding_backward_kernel(const Tensor& grad_output,
+                                 const Tensor& indices, int64_t num_weights,
+                                 int64_t padding_idx, bool scale_grad_by_freq,
+                                 bool /*sparse*/) {
+    return embedding_dense_backward_kernel(grad_output, indices, num_weights,
+                                           padding_idx, scale_grad_by_freq);
+}
+
+std::tuple<Tensor, Tensor, Tensor, Tensor> embedding_bag_meta_kernel(
+    const Tensor& weight, const Tensor& indices, const Tensor& offsets,
+    bool /*scale_grad_by_freq*/, int64_t mode, bool /*sparse*/,
+    const std::optional<Tensor>& /*per_sample_weights*/,
+    bool include_last_offset, int64_t /*padding_idx*/) {
+    bag_check_index_dtype(indices, "indices");
+    const int64_t embedding_dim = weight.dim() >= 2 ? weight.size(1) : 1;
+    int64_t num_bags = 0;
+    if (indices.dim() == 2) {
+        num_bags = indices.size(0);
+    } else {
+        num_bags = include_last_offset && offsets.numel() > 0
+                       ? offsets.numel() - 1
+                       : offsets.numel();
+    }
+    Tensor out = empty_meta({num_bags, embedding_dim}, weight.dtype(),
+                            weight.device());
+    Tensor offset2bag =
+        empty_meta({indices.numel()}, DType::Int64, weight.device());
+    Tensor bag_size = empty_meta({num_bags}, DType::Int64, weight.device());
+    Tensor max_indices =
+        (mode == cpu::kBagMax)
+            ? empty_meta({num_bags, embedding_dim}, DType::Int64, weight.device())
+            : empty_meta({0}, DType::Int64, weight.device());
+    return {out, offset2bag, bag_size, max_indices};
+}
+
+Tensor embedding_bag_backward_meta_kernel(
+    const Tensor& grad, const Tensor& indices, const Tensor& /*offsets*/,
+    const Tensor& offset2bag, const Tensor& bag_size,
+    const Tensor& maximum_indices, int64_t num_weights, bool scale_grad_by_freq,
+    int64_t mode, bool /*sparse*/,
+    const std::optional<Tensor>& per_sample_weights, int64_t padding_idx) {
+    return embedding_bag_dense_backward_kernel(
+        grad, indices, offset2bag, bag_size, maximum_indices, num_weights,
+        scale_grad_by_freq, mode, per_sample_weights, padding_idx);
+}
+
 } // anonymous namespace
 
 TENSORPLAY_LIBRARY_IMPL(Meta, MetaEmbedding) {
     m.impl("embedding", embedding_kernel);
+    m.impl("embedding_backward", embedding_backward_kernel);
     m.impl("embedding_dense_backward", embedding_dense_backward_kernel);
+    m.impl("_embedding_bag", embedding_bag_meta_kernel);
+    m.impl("_embedding_bag_backward", embedding_bag_backward_meta_kernel);
     m.impl("_embedding_bag_dense_backward", embedding_bag_dense_backward_kernel);
     m.impl("_embedding_bag_per_sample_weights_backward",
            embedding_bag_per_sample_weights_backward_kernel);

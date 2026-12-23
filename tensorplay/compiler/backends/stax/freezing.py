@@ -244,7 +244,7 @@ def _hash_key(value: Any, env: dict[Node, Node]) -> Any:
     return (type(value).__name__, value)
 
 
-def fx_graph_cse(graph: Graph) -> Graph:
+def graph_cse(graph: Graph) -> Graph:
     """Copy ``graph`` with repeated pure expressions reduced to one node.
 
     Two identical calls are the same value unless an operation between them
@@ -324,7 +324,7 @@ def _freeze(gm: Any, example_inputs: list[Any], count: int) -> Any:
     if not frozen:
         return gm
 
-    gm.graph = fx_graph_cse(gm.graph)
+    gm.graph = graph_cse(gm.graph)
     gm.recompile()
 
     freezing_passes(gm, example_inputs)

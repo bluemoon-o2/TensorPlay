@@ -2285,7 +2285,7 @@ def _copy_meets_a_write() -> bool:
     written = V.graph.written_storages()
     if not written:
         return False
-    from .fx_utils import get_node_storage
+    from .graph_utils import get_node_storage
 
     node = V.graph.current_node
     if node is None:
@@ -6145,7 +6145,7 @@ def _index_is_a_permutation_slice(indice: Any) -> bool:
         indice = indice.data.unwrap_view()
         if not (isinstance(indice, ir.StorageBox) and isinstance(indice.data, ir.ExternKernel)):
             return False
-        node = getattr(indice.data, "fx_node", None)
+        node = getattr(indice.data, "graph_node", None)
         if node is None:
             return False
         return node.target is tp_ops.randperm.default
@@ -9907,6 +9907,68 @@ def _rms_norm_lowering(op):
 LOWERINGS["_fused_rms_norm.default"] = _rms_norm_lowering(
     tp_ops._fused_rms_norm.default
 )
+
+
+def _rms_norm_backward_lowering(op):
+    """Route fused RMSNorm backward to the single-pass CuTeDSL row kernel."""
+
+    fallback = fallback_handler(op, add_to_fallback_set=False)
+
+    def lower(grad_out, x, normalized_shape, rstd, weight, output_mask):
+        if (
+            weight is not None
+            and isinstance(output_mask, (list, tuple))
+            and len(output_mask) == 2
+            and bool(output_mask[0])
+            and bool(output_mask[1])
+            and grad_out.get_dtype() == x.get_dtype()
+            and rstd.get_dtype() == tp.float32
+            and _rms_norm_row(x, normalized_shape, weight, 0.0) is not None
+        ):
+            return _row_kernel("rms_norm_backward", grad_out, x, weight, rstd)
+        return fallback(grad_out, x, normalized_shape, rstd, weight, output_mask)
+
+    return lower
+
+
+LOWERINGS["_fused_rms_norm_backward.default"] = _rms_norm_backward_lowering(
+    tp_ops._fused_rms_norm_backward.default
+)
+
+
+def _add_rms_norm_lowering(a, b, weight, eps):
+    return _row_kernel("add_rms_norm", a, b, weight, eps)
+
+
+LOWERINGS["add_rms_norm"] = _add_rms_norm_lowering
+
+
+def _add_rms_norm_backward_lowering(grad_out, d_res, x, weight, rstd):
+    return _row_kernel("add_rms_norm_backward", grad_out, d_res, x, weight, rstd)
+
+
+LOWERINGS["add_rms_norm_backward"] = _add_rms_norm_backward_lowering
+
+
+def _cross_entropy_forward_lowering(x, target, ignore_index=-100):
+    return _row_kernel("cross_entropy_forward", x, target, ignore_index)
+
+
+def _cross_entropy_backward_lowering(x, target, lse, dloss, ignore_index=-100, donate_x=False):
+    if donate_x:
+        return _row_kernel("cross_entropy_backward", x, target, lse, dloss, ignore_index, True)
+    return _row_kernel("cross_entropy_backward", x, target, lse, dloss, ignore_index)
+
+
+LOWERINGS["cross_entropy_forward"] = _cross_entropy_forward_lowering
+LOWERINGS["cross_entropy_backward"] = _cross_entropy_backward_lowering
+
+
+def _sdpa_backward_qkv_lowering(grad_out, q, k, v, out, lse, is_causal, impl):
+    return _row_kernel("sdpa_backward_qkv", grad_out, q, k, v, out, lse, is_causal, impl)
+
+
+LOWERINGS["sdpa_backward_qkv"] = _sdpa_backward_qkv_lowering
 
 #: A histogram whose edges are given rather than counted is a different
 #: operation from one that counts them: where the edges are is a fact about the

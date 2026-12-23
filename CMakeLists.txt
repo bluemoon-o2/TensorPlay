@@ -576,6 +576,72 @@ if(USE_SCCACHE)
     endif()
 endif()
 
+# Fast linker auto-detection on Linux (mold -> ld.lld -> ld.gold --threads).
+# MACA and CoreX supply custom fatbin linker scripts written for GNU ld, so
+# they stay off this path.
+if(LINUX AND NOT USE_METAX AND NOT USE_COREX)
+    set(_tp_fast_linker_default ON)
+else()
+    set(_tp_fast_linker_default OFF)
+endif()
+option(TP_USE_FAST_LINKER "Use a fast linker (mold/lld/gold) when available" ${_tp_fast_linker_default})
+if(TP_USE_FAST_LINKER AND NOT WIN32 AND NOT APPLE AND NOT USE_METAX AND NOT USE_COREX)
+    include(CheckLinkerFlag)
+    find_program(TP_MOLD_EXECUTABLE mold)
+    find_program(TP_LLD_EXECUTABLE ld.lld)
+    find_program(TP_GOLD_EXECUTABLE ld.gold)
+    set(_tp_selected_linker "")
+    if(TP_MOLD_EXECUTABLE)
+        check_linker_flag(CXX "-fuse-ld=mold" TP_HAVE_MOLD_FLAG)
+        if(TP_HAVE_MOLD_FLAG)
+            add_link_options($<$<LINK_LANGUAGE:CXX>:-fuse-ld=mold>)
+            set(_tp_selected_linker "mold (${TP_MOLD_EXECUTABLE})")
+        endif()
+    endif()
+    if(NOT _tp_selected_linker AND TP_LLD_EXECUTABLE)
+        check_linker_flag(CXX "-fuse-ld=lld" TP_HAVE_LLD_FLAG)
+        if(TP_HAVE_LLD_FLAG)
+            add_link_options($<$<LINK_LANGUAGE:CXX>:-fuse-ld=lld>)
+            set(_tp_selected_linker "lld (${TP_LLD_EXECUTABLE})")
+        endif()
+    endif()
+    if(NOT _tp_selected_linker AND TP_GOLD_EXECUTABLE)
+        check_linker_flag(CXX "-fuse-ld=gold;-Wl,--threads" TP_HAVE_GOLD_FLAG)
+        if(TP_HAVE_GOLD_FLAG)
+            add_link_options(
+                $<$<LINK_LANGUAGE:CXX>:-fuse-ld=gold>
+                $<$<LINK_LANGUAGE:CXX>:-Wl,--threads>)
+            set(_tp_selected_linker "gold (${TP_GOLD_EXECUTABLE}, --threads)")
+        endif()
+    endif()
+    if(_tp_selected_linker)
+        message(STATUS "Fast linker enabled: ${_tp_selected_linker}")
+    else()
+        message(STATUS "Fast linker not available; using default system linker")
+    endif()
+endif()
+
+# Ninja job pools: serialize heavy links (link=1) and bound concurrent CUDA
+# compiles based on physical RAM so 30 GiB hosts never thrash swap.
+if(CMAKE_GENERATOR MATCHES "Ninja")
+    if(NOT DEFINED TP_CUDA_COMPILE_JOBS)
+        cmake_host_system_information(RESULT _tp_mem_mib QUERY TOTAL_PHYSICAL_MEMORY)
+        math(EXPR _tp_cuda_jobs "${_tp_mem_mib} / 7168")
+        if(_tp_cuda_jobs LESS 1)
+            set(_tp_cuda_jobs 1)
+        endif()
+        if(_tp_cuda_jobs GREATER 8)
+            set(_tp_cuda_jobs 8)
+        endif()
+        set(TP_CUDA_COMPILE_JOBS "${_tp_cuda_jobs}" CACHE STRING
+            "Max concurrent CUDA compile jobs in Ninja cuda_compile pool")
+    endif()
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS
+        "link=1"
+        "cuda_compile=${TP_CUDA_COMPILE_JOBS}")
+    message(STATUS "Ninja job pools configured: link=1, cuda_compile=${TP_CUDA_COMPILE_JOBS}")
+endif()
+
 include_directories(include)
 
 # Nanobind requires "Python" package to be found first
@@ -597,17 +663,30 @@ if(NOT DEFINED GEN_BASE_DIR)
 endif()
 set(GEN_INCLUDE_DIR "${GEN_BASE_DIR}/tensorplay/ops")
 set(GEN_HEADER "${GEN_INCLUDE_DIR}/TensorGenerated.h")
-set(GEN_CPP "${GEN_INCLUDE_DIR}/TensorGenerated.cpp")
+set(GEN_CPP "")
+foreach(_tp_shard RANGE 0 15)
+    list(APPEND GEN_CPP "${GEN_INCLUDE_DIR}/TensorGenerated_${_tp_shard}.cpp")
+endforeach()
 set(GEN_BINDINGS_HEADER "${GEN_INCLUDE_DIR}/TensorBindingsGenerated.h")
 set(GEN_CPYTHON_HEADER "${GEN_INCLUDE_DIR}/TensorCPythonGenerated.h")
+set(GEN_CPYTHON_CPPS "")
+foreach(_tp_shard RANGE 0 15)
+    list(APPEND GEN_CPYTHON_CPPS "${GEN_INCLUDE_DIR}/TensorCPythonGenerated_${_tp_shard}.cpp")
+endforeach()
 set(GEN_AUTOGRAD_NODES_H "${GEN_INCLUDE_DIR}/AutogradNodesGenerated.h")
 set(GEN_TPX_OPS_H "${GEN_INCLUDE_DIR}/TPXOpsGenerated.h")
-set(GEN_TPX_OPS_CPP "${GEN_INCLUDE_DIR}/TPXOpsGenerated.cpp")
+set(GEN_TPX_OPS_CPP "")
+foreach(_tp_shard RANGE 0 15)
+    list(APPEND GEN_TPX_OPS_CPP "${GEN_INCLUDE_DIR}/TPXOpsGenerated_${_tp_shard}.cpp")
+endforeach()
 set(GEN_TPX_AUTOGRAD_REG_CPP "${GEN_INCLUDE_DIR}/TPXAutogradRegistration.cpp")
 set(GEN_AUTOCAST_CPP "${GEN_INCLUDE_DIR}/AutocastGenerated.cpp")
 set(GEN_TPX_REDISPATCH_H "${GEN_INCLUDE_DIR}/TensorRedispatchGenerated.h")
 set(GEN_STRUCTURED_H "${GEN_INCLUDE_DIR}/StructuredGenerated.h")
-set(GEN_PYTHON_DISPATCH_CPP "${GEN_INCLUDE_DIR}/PythonDispatchGenerated.cpp")
+set(GEN_PYTHON_DISPATCH_CPP "")
+foreach(_tp_shard RANGE 0 7)
+    list(APPEND GEN_PYTHON_DISPATCH_CPP "${GEN_INCLUDE_DIR}/PythonDispatchGenerated_${_tp_shard}.cpp")
+endforeach()
 set(GEN_KERNEL_SIGNATURES_H "${GEN_INCLUDE_DIR}/KernelSignatures.h")
 set(GEN_HOST_FALLBACK_H "${GEN_INCLUDE_DIR}/HostFallbackSchemas.h")
 
@@ -642,7 +721,7 @@ add_custom_target(
 )
 
 # Add a custom target to ensure code generation runs before library building
-add_custom_target(generate_code DEPENDS ${GEN_HEADER} ${GEN_CPP} ${GEN_KERNEL_SIGNATURES_H} ${GEN_HOST_FALLBACK_H} ${GEN_TPX_OPS_CPP} ${GEN_TPX_AUTOGRAD_REG_CPP} ${GEN_AUTOCAST_CPP} ${GEN_TPX_REDISPATCH_H} ${GEN_STRUCTURED_H} ${GEN_PYTHON_DISPATCH_CPP})
+add_custom_target(generate_code DEPENDS ${GEN_HEADER} ${GEN_CPP} ${GEN_CPYTHON_HEADER} ${GEN_CPYTHON_CPPS} ${GEN_KERNEL_SIGNATURES_H} ${GEN_HOST_FALLBACK_H} ${GEN_TPX_OPS_CPP} ${GEN_TPX_AUTOGRAD_REG_CPP} ${GEN_AUTOCAST_CPP} ${GEN_TPX_REDISPATCH_H} ${GEN_STRUCTURED_H} ${GEN_PYTHON_DISPATCH_CPP})
 add_dependencies(generate_code gen_tensorplay_version)
 
 include_directories(${GEN_BASE_DIR})
@@ -1299,7 +1378,7 @@ file(GLOB_RECURSE tp_codegen_reference CONFIGURE_DEPENDS
 set(TP_CODEGEN_TAGS "${CMAKE_CURRENT_SOURCE_DIR}/config/tags.yaml")
 add_custom_command(
             OUTPUT ${GEN_HEADER} ${GEN_CPP} ${GEN_BINDINGS_HEADER}
-                   ${GEN_CPYTHON_HEADER}
+                   ${GEN_CPYTHON_HEADER} ${GEN_CPYTHON_CPPS}
                    ${GEN_AUTOGRAD_NODES_H} ${GEN_TPX_OPS_H} ${GEN_TPX_OPS_CPP}
                    ${GEN_TPX_AUTOGRAD_REG_CPP} ${GEN_AUTOCAST_CPP} ${GEN_TPX_REDISPATCH_H}
                    ${GEN_STRUCTURED_H} ${GEN_PYTHON_DISPATCH_CPP}
@@ -1335,11 +1414,16 @@ add_custom_command(
 
 set_source_files_properties(
     ${GEN_HEADER} ${GEN_CPP} ${GEN_BINDINGS_HEADER}
+    ${GEN_CPYTHON_HEADER} ${GEN_CPYTHON_CPPS}
     ${GEN_AUTOGRAD_NODES_H} ${GEN_TPX_OPS_H} ${GEN_TPX_OPS_CPP}
     ${GEN_TPX_AUTOGRAD_REG_CPP} ${GEN_AUTOCAST_CPP} ${GEN_TPX_REDISPATCH_H}
     ${GEN_STRUCTURED_H} ${GEN_PYTHON_DISPATCH_CPP}
     ${GEN_KERNEL_SIGNATURES_H} ${GEN_HOST_FALLBACK_H}
     PROPERTIES GENERATED TRUE
+)
+set_source_files_properties(
+    ${GEN_CPYTHON_CPPS} ${GEN_PYTHON_DISPATCH_CPP}
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
 
 option(BUILD_SHARED_LIBS "Build shared libraries" ON)
@@ -1564,10 +1648,13 @@ set(TP_C_SOURCES
     src/bindings/python/Dispatch.cpp
     src/bindings/python/PythonDispatch.cpp
     ${GEN_PYTHON_DISPATCH_CPP}
+    ${GEN_CPYTHON_CPPS}
     src/bindings/python/Tensor.cpp
     src/bindings/python/io.cpp
     src/bindings/python/EnvAllocator.cpp
     src/bindings/python/Stax.cpp
+    src/bindings/python/GraphCore.cpp
+    src/bindings/python/FrameEval.cpp
     src/bindings/python/Parallel.cpp
     src/bindings/python/Monitor.cpp
     src/bindings/python/Futures.cpp
@@ -1577,6 +1664,10 @@ set(TP_C_SOURCES
      src/bindings/python/FileCheck.cpp
      src/Version.cpp
     src/bindings/python/StaxStaticLauncher.cpp
+)
+set_source_files_properties(
+    src/bindings/python/FrameEval.cpp
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
 if(WIN32)
     list(APPEND TP_C_SOURCES src/bindings/python/CPythonBridge.cpp)
@@ -1638,8 +1729,19 @@ if(USE_ROCM)
     # (raw CUDA runtime calls in the bindings need the HIP translation too).
     tp_map_sources(TP_C_SOURCES ${TP_C_SOURCES})
 endif()
-pybind11_add_module(_C ${TP_C_SOURCES})
+option(TP_ENABLE_LTO "Enable LTO for the _C Python extension" OFF)
+if(TP_ENABLE_LTO)
+    pybind11_add_module(_C ${TP_C_SOURCES})
+else()
+    pybind11_add_module(_C NO_EXTRAS ${TP_C_SOURCES})
+    if(NOT MSVC)
+        target_compile_options(_C PRIVATE -fvisibility=hidden)
+    endif()
+endif()
 set_target_properties(_C PROPERTIES UNITY_BUILD ON)
+if(CMAKE_GENERATOR MATCHES "Ninja")
+    set_property(TARGET _C PROPERTY JOB_POOL_LINK link)
+endif()
 if(USE_TP_DISTRIBUTED)
     target_compile_definitions(_C PRIVATE TP_USE_DISTRIBUTED)
 endif()

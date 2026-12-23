@@ -10,6 +10,11 @@ from typing import Any, Dict, Optional, Tuple, TYPE_CHECKING
 
 from ._utils import GraphCaptureError, _iter_nodes
 
+try:
+    from tensorplay._C import _graph as _cgraph
+except Exception:
+    _cgraph = None
+
 if TYPE_CHECKING:
     from .graph import Graph
 
@@ -127,6 +132,8 @@ def _iter_aggregate(value: Any) -> Iterable[Any]:
 def map_arg(value: Any, fn: Callable[[Node], Any]) -> Any:
     """Apply ``fn`` to every graph node in an argument structure."""
 
+    if _cgraph is not None:
+        return _cgraph.map_arg(value, fn)
     if not callable(fn):
         raise AssertionError("map_arg requires a callable")
     if isinstance(value, Node):
@@ -176,6 +183,8 @@ def map_arg(value: Any, fn: Callable[[Node], Any]) -> Any:
 def map_aggregate(value: Any, fn: Callable[[Any], Any]) -> Any:
     """Apply ``fn`` to every leaf while preserving the argument structure."""
 
+    if _cgraph is not None:
+        return _cgraph.map_aggregate(value, fn)
     if isinstance(value, Node):
         return fn(value)
     if isinstance(value, tuple):
@@ -410,10 +419,13 @@ class _UserSet:
         return bool(self._items)
 
 
-class Node:
+_NodeBase = _cgraph._CNodeBase if _cgraph is not None else object
+
+
+class Node(_NodeBase):
     """A value definition in a mutable, topologically ordered graph."""
 
-    __slots__ = (
+    __slots__ = () if _cgraph is not None else (
         "graph",
         "name",
         "op",
@@ -449,6 +461,8 @@ class Node:
         args: Tuple[Any, ...] = (),
         kwargs: Optional[Dict[str, Any]] = None,
         return_type: Any | None = None,
+        *,
+        _normalize_proxies: bool = False,
     ) -> None:
         if op not in self._LEGAL_OPS:
             raise GraphCaptureError(f"unsupported graph operation kind: {op!r}")
@@ -456,9 +470,15 @@ class Node:
             raise TypeError("call_function targets must be callable")
         if op != "call_function" and not isinstance(target, str):
             raise TypeError(f"{op} targets must be strings")
-        # Install the structural fields before any graph bookkeeping can
-        # observe this object.  Attribute hooks are for mutations of a live
-        # node, not for construction.
+        if _cgraph is not None:
+            self._init_fields(graph, name, op, target, _UserSet(), return_type)
+            _cgraph.update_args_kwargs(
+                self,
+                args if isinstance(args, tuple) else tuple(args),
+                kwargs if isinstance(kwargs, dict) else ({} if kwargs is None else dict(kwargs)),
+                _normalize_proxies,
+            )
+            return
         object.__setattr__(self, "graph", graph)
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "op", op)
@@ -498,6 +518,22 @@ class Node:
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
+        if _cgraph is not None:
+            for name, value in state.items():
+                if name == "users" and isinstance(value, dict):
+                    value = _UserSet(value)
+                if name == "name":
+                    self._set_raw_name(value)
+                else:
+                    object.__setattr__(self, name, value)
+            if not hasattr(self, "tag"):
+                self.tag = None
+            if not hasattr(self, "size_bytes"):
+                self.size_bytes = None
+            if not hasattr(self, "_erased"):
+                self._erased = False
+            self._mark_initialized()
+            return
         for name, value in state.items():
             if name == "users" and isinstance(value, dict):
                 value = _UserSet(value)
@@ -515,7 +551,10 @@ class Node:
 
     @args.setter
     def args(self, value: tuple[Any, ...]) -> None:
-        self._update_args_kwargs(tuple(value), self._kwargs)
+        self._update_args_kwargs(
+            value if isinstance(value, tuple) else tuple(value),
+            self._kwargs,
+        )
 
     @property
     def kwargs(self) -> dict[str, Any]:
@@ -523,11 +562,17 @@ class Node:
 
     @kwargs.setter
     def kwargs(self, value: dict[str, Any]) -> None:
-        self._update_args_kwargs(self._args, dict(value))
+        self._update_args_kwargs(
+            self._args,
+            value if isinstance(value, dict) else dict(value),
+        )
 
     def _update_args_kwargs(
         self, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> None:
+        if _cgraph is not None:
+            _cgraph.update_args_kwargs(self, args, kwargs, False)
+            return
         if not isinstance(args, tuple):
             raise AssertionError(f"args must be a tuple, got {type(args)}")
         if not isinstance(kwargs, dict):
@@ -551,36 +596,40 @@ class Node:
     def _input_nodes_list(self) -> list[Node]:
         return self.all_input_nodes
 
-    @property
-    def next(self) -> Node | None:
-        if self.graph is None:
-            return None
-        index = getattr(self.graph, "_index", {}).get(self)
-        if index is not None:
-            nodes = self.graph.nodes
-            return nodes[index + 1] if index + 1 < len(nodes) else None
-        try:
-            return self.graph.nodes[self.graph.nodes.index(self) + 1]
-        except (ValueError, IndexError):
-            return None
+    if _cgraph is None:
+        @property
+        def next(self) -> Node | None:
+            if self.graph is None:
+                return None
+            index = getattr(self.graph, "_index", {}).get(self)
+            if index is not None:
+                nodes = self.graph.nodes
+                return nodes[index + 1] if index + 1 < len(nodes) else None
+            try:
+                return self.graph.nodes[self.graph.nodes.index(self) + 1]
+            except (ValueError, IndexError):
+                return None
 
-    @property
-    def prev(self) -> Node | None:
-        if self.graph is None:
-            return None
-        index = getattr(self.graph, "_index", {}).get(self)
-        if index is not None:
+        @property
+        def prev(self) -> Node | None:
+            if self.graph is None:
+                return None
+            index = getattr(self.graph, "_index", {}).get(self)
+            if index is not None:
+                return self.graph.nodes[index - 1] if index else None
+            try:
+                index = self.graph.nodes.index(self)
+            except ValueError:
+                return None
             return self.graph.nodes[index - 1] if index else None
-        try:
-            index = self.graph.nodes.index(self)
-        except ValueError:
-            return None
-        return self.graph.nodes[index - 1] if index else None
 
     def prepend(self, node: Node) -> None:
         if self.graph is None or node.graph is not self.graph:
             raise GraphCaptureError("nodes must belong to the same graph")
         if node is self:
+            return
+        if _cgraph is not None:
+            self.graph.nodes.move_before_node(self, node)
             return
         graph = self.graph
         old = tuple(graph.nodes)
@@ -592,6 +641,9 @@ class Node:
         if self.graph is None or node.graph is not self.graph:
             raise GraphCaptureError("nodes must belong to the same graph")
         if node is self:
+            return
+        if _cgraph is not None:
+            self.graph.nodes.move_after_node(self, node)
             return
         graph = self.graph
         old = tuple(graph.nodes)
@@ -638,6 +690,9 @@ class Node:
         self._replace_input_with(old, new)
 
     def _replace_input_with(self, old: Node, new: Node) -> None:
+        if _cgraph is not None:
+            _cgraph.replace_input_with(self, old, new)
+            return
         self._update_args_kwargs(
             map_arg(self.args, lambda value: new if value is old else value),
             map_arg(self.kwargs, lambda value: new if value is old else value),
@@ -658,19 +713,27 @@ class Node:
             if replace_with.meta:
                 raise AssertionError("replacement target must not already contain metadata")
             replace_with.meta.update(self.meta)
-        positions = getattr(self.graph, "_index", {})
-        replacement_position = positions.get(replace_with)
+        nodes_obj = self.graph.nodes
+        if _cgraph is not None and isinstance(nodes_obj, _cgraph._CNodeList):
+            replacement_position = nodes_obj.node_ord(replace_with)
+            get_pos = nodes_obj.node_ord
+        else:
+            positions = getattr(self.graph, "_index", {})
+            replacement_position = positions.get(replace_with)
+            get_pos = positions.get
+        owner = self.graph.owning_module
+        hooks = getattr(owner, "_replace_hooks", ()) if owner is not None else ()
         result = _ReplacementResult()
         for user in list(self.users):
             if delete_user_cb is not None and not delete_user_cb(user):
                 continue
-            if replacement_position is not None and positions.get(user, -1) <= replacement_position:
+            user_pos = get_pos(user)
+            if replacement_position is not None and (user_pos is None or user_pos <= replacement_position):
                 raise GraphCaptureError(
                     f"cannot use {replace_with.name} to replace {self.name} "
                     f"in {user.name}: it appears later in the graph"
                 )
-            owner = self.graph.owning_module
-            for hook in getattr(owner, "_replace_hooks", ()):
+            for hook in hooks:
                 hook(old=self, new=replace_with.name, user=user)
             result.append(user)
             user._replace_input_with(self, replace_with)
@@ -797,7 +860,10 @@ class Node:
             return
         self.graph._live_names.discard(self.name)
         candidate = self.graph._create_unique_name(new_name)
-        object.__setattr__(self, "name", candidate)
+        if _cgraph is not None:
+            self._set_raw_name(candidate)
+        else:
+            object.__setattr__(self, "name", candidate)
         self.graph._live_names.add(candidate)
         self.graph._graph_namespace._rename_object(self, candidate)
 
@@ -806,38 +872,46 @@ class Node:
             raise GraphCaptureError(f"{self.name} has already been erased")
         self.graph.erase_node(self)
 
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name == "name" and hasattr(self, "name"):
-            self._rename(str(value))
-            return
-        graph = getattr(self, "graph", None)
-        has_structural_fields = hasattr(self, "op") and hasattr(self, "target")
-        graph_index = getattr(graph, "_index", None)
-        mounted = False
-        if graph is not None and has_structural_fields and not getattr(self, "_erased", False):
-            if isinstance(graph_index, dict):
-                mounted = self in graph_index
-            else:
-                try:
-                    mounted = self in graph.nodes
-                except (AttributeError, TypeError):
-                    mounted = False
-        tracked = (
-            name in {"op", "target"}
-            and graph is not None
-            and hasattr(graph, "_find_nodes_lookup_table")
-            and has_structural_fields
-            and mounted
-        )
-        if tracked:
-            graph._find_nodes_lookup_table.remove(self)
-        object.__setattr__(self, name, value)
-        if tracked:
-            graph._find_nodes_lookup_table.insert(self)
+    if _cgraph is None:
+        def __setattr__(self, name: str, value: Any) -> None:
+            if name == "name" and hasattr(self, "name"):
+                self._rename(str(value))
+                return
+            graph = getattr(self, "graph", None)
+            has_structural_fields = hasattr(self, "op") and hasattr(self, "target")
+            graph_index = getattr(graph, "_index", None)
+            mounted = False
+            if graph is not None and has_structural_fields and not getattr(self, "_erased", False):
+                if isinstance(graph_index, dict):
+                    mounted = self in graph_index
+                else:
+                    try:
+                        mounted = self in graph.nodes
+                    except (AttributeError, TypeError):
+                        mounted = False
+            tracked = (
+                name in {"op", "target"}
+                and graph is not None
+                and hasattr(graph, "_find_nodes_lookup_table")
+                and has_structural_fields
+                and mounted
+            )
+            if tracked:
+                graph._find_nodes_lookup_table.remove(self)
+            object.__setattr__(self, name, value)
+            if tracked:
+                graph._find_nodes_lookup_table.insert(self)
 
     def __lt__(self, other: object) -> bool:
         if not isinstance(other, Node):
             return NotImplemented
+        if _cgraph is not None and self.graph is not None and self.graph is other.graph:
+            nodes_obj = self.graph.nodes
+            if isinstance(nodes_obj, _cgraph._CNodeList):
+                lo = nodes_obj.node_ord(self)
+                ro = nodes_obj.node_ord(other)
+                if lo is not None and ro is not None:
+                    return lo < ro
         return (self._sort_key if self._sort_key is not None else id(self)) < (
             other._sort_key if other._sort_key is not None else id(other)
         )

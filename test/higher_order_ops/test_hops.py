@@ -14,7 +14,7 @@ import pytest
 
 import tensorplay as tp
 from tensorplay._higher_order_ops import map, scan
-from tensorplay._higher_order_ops.utils import make_fx
+from tensorplay._higher_order_ops.utils import make_graph
 
 
 def test_fake_tensor_tracking_does_not_own_storage():
@@ -91,7 +91,7 @@ def test_cond_trace_records_single_node():
     def f(t):
         return tp.cond(t.sum() > 0, lambda a: a.cos(), lambda a: a.sin(), (t,))
 
-    gm = make_fx(f)(x)
+    gm = make_graph(f)(x)
     targets = [n.target.__name__ if hasattr(n.target, "__name__") else str(n.target)
                for n in gm.graph.nodes if n.op == "call_function"]
     assert any("cond" in name for name in targets), targets
@@ -163,7 +163,7 @@ def test_while_loop_trace_records_single_node():
             (0, x),
         )[1]
 
-    gm = make_fx(f)(tp.randn(2))
+    gm = make_graph(f)(tp.randn(2))
     targets = [n.target.__name__ if hasattr(n.target, "__name__") else str(n.target)
                for n in gm.graph.nodes if n.op == "call_function"]
     assert any("while_loop" in name for name in targets), targets
@@ -280,7 +280,7 @@ def test_scan_trace_records_single_node():
     def f(xs):
         return scan(lambda c, x: (c + x, (c + x).clone()), tp.zeros(1), xs)[1]
 
-    gm = make_fx(f)(tp.arange(4.0))
+    gm = make_graph(f)(tp.arange(4.0))
     targets = [n.target.__name__ if hasattr(n.target, "__name__") else str(n.target)
                for n in gm.graph.nodes if n.op == "call_function"]
     assert any("scan" in name for name in targets), targets
@@ -295,7 +295,7 @@ def test_scan_trace_follows_every_input():
     def f(xs, init):
         return scan(lambda c, x: (c + x, (c + x).clone()), init, xs)[1]
 
-    gm = make_fx(f)(tp.arange(4.0), tp.zeros(1))
+    gm = make_graph(f)(tp.arange(4.0), tp.zeros(1))
     out = gm(tp.tensor([1.0, 2.0, 3.0, 4.0]), tp.tensor([10.0]))
     assert out.tolist() == [[11.0], [13.0], [16.0], [20.0]]
 

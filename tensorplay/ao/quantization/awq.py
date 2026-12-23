@@ -31,7 +31,11 @@ from tensorplay.ao.quantization.int4_weight_only import (
     _pack_int4_weight,
     _quantize_int4_groupwise,
 )
-from tensorplay.ao.quantization.quantize_api import register_quantize_module_handler
+from tensorplay.ao.quantization.quantize_api import (
+    _QUANTIZE_MODULE_HANDLERS,
+    register_quantize_module_handler,
+)
+from tensorplay.ao.quantization.quantized_weight import QuantizedWeightTensor
 
 __all__ = [
     "AWQConfig",
@@ -196,8 +200,38 @@ def _awq_transform(module, config):
     if step == "convert":
         if not isinstance(module, AWQObservedLinear):
             return module
-        groupsize = getattr(config.base_config, "groupsize", 128)
+        groupsize = getattr(
+            config.base_config,
+            "groupsize",
+            getattr(config.base_config, "block_size", 128),
+        )
         eq_scale = module.act_obs.calculate_qparams()
+        use_subclass = bool(getattr(config.base_config, "tensor_subclass", False))
+        if use_subclass:
+            linear = nn.Linear(
+                module.in_features,
+                module.out_features,
+                bias=module.bias is not None,
+                device=module.weight.device,
+                dtype=module.weight.dtype,
+            )
+            linear.weight = nn.Parameter(
+                (module.weight.detach() * eq_scale).to(module.weight.dtype),
+                requires_grad=False,
+            )
+            if module.bias is not None:
+                linear.bias = module.bias
+            handler = _QUANTIZE_MODULE_HANDLERS.get(type(config.base_config))
+            if handler is None:
+                raise TypeError(
+                    f"awq: no registered handler for {type(config.base_config).__name__}"
+                )
+            converted = handler(linear, config.base_config)
+            if isinstance(getattr(converted, "weight", None), QuantizedWeightTensor):
+                converted.weight.act_pre_scale = (1.0 / eq_scale).to(module.weight.dtype)
+            else:
+                converted.act_pre_scale = (1.0 / eq_scale).to(module.weight.dtype)
+            return converted
         packed, scale_zero = pack_fn(module.weight * eq_scale, groupsize)
         linear = module_class(
             module.in_features,

@@ -194,7 +194,7 @@ def get_ir_node_size_numel(size: tp.Size, fallback: int = 4096 * 4096) -> int:
     return V.graph.sizevars.optimization_hint(numel, fallback=fallback)
 
 
-def get_fx_node_size_numel(size: tp.Size, fallback: int = 4096 * 4096) -> int:
+def get_graph_node_size_numel(size: tp.Size, fallback: int = 4096 * 4096) -> int:
     numel = functools.reduce(operator.mul, size, 1)
     result = optimization_hint(numel, fallback=fallback)
     return result
@@ -747,18 +747,18 @@ def estimate_nccl_collective_runtime(node: ir.IRNode) -> float:
     )
 
 
-def estimate_fx_collective_size(fx_node: Node) -> int:
+def estimate_graph_collective_size(graph_node: Node) -> int:
     """Estimate the size of a collective operation in bytes, including inputs and outputs."""
     input_bytes = None
 
-    args, kwargs = fx_node.args, fx_node.kwargs
+    args, kwargs = graph_node.args, graph_node.kwargs
     kwargs = dict(kwargs)
 
     # don't double count pre-allocated buffer passed in
     kwargs.pop("out", None)
 
     def tensor_bytes(t: tp.Tensor) -> int:
-        return get_fx_node_size_numel(t.size()) * get_dtype_size(t.dtype)
+        return get_graph_node_size_numel(t.size()) * get_dtype_size(t.dtype)
 
     def add_inp_bytes(inp: Node):
         inp_val = inp.meta.get("val", None)
@@ -776,7 +776,7 @@ def estimate_fx_collective_size(fx_node: Node) -> int:
         (args, kwargs),
     )
 
-    output_val = fx_node.meta.get("val", None)
+    output_val = graph_node.meta.get("val", None)
 
     if input_bytes is None or output_val is None:
         return 0
@@ -794,7 +794,7 @@ def estimate_fx_collective_size(fx_node: Node) -> int:
     return input_bytes + output_bytes
 
 
-def estimate_fx_collective_memory_footprint(fx_node: Node) -> int:
+def estimate_graph_collective_memory_footprint(graph_node: Node) -> int:
     """Estimate the memory footprint of a collective operation in bytes.
 
     This returns the total bytes that need to be live concurrently in memory.
@@ -804,12 +804,12 @@ def estimate_fx_collective_memory_footprint(fx_node: Node) -> int:
         is_all_reduce_tensor as is_all_reduce,
     )
 
-    size = estimate_fx_collective_size(fx_node)
-    return size if not is_all_reduce(fx_node) else size // 2
+    size = estimate_graph_collective_size(graph_node)
+    return size if not is_all_reduce(graph_node) else size // 2
 
 
-def estimate_nccl_collective_runtime_from_fx_node(
-    fx_node: Node,
+def estimate_nccl_collective_runtime_from_graph_node(
+    graph_node: Node,
     override_size: int | None = None,
     use_nccl_estimator: bool = True,
 ) -> float:
@@ -820,22 +820,22 @@ def estimate_nccl_collective_runtime_from_fx_node(
     """
     from tensorplay.distributed.distributed_core import get_world_size as _get_group_size_by_name
 
-    if fx_node.target is tp.ops.tp.all_to_all_single.default:
+    if graph_node.target is tp.ops.tp.all_to_all_single.default:
         # TODO(ivankobzarev): Temporarily disabled - NCCL estimator returns internal error.
         # for all_to_all during tp compilation. Falls back to heuristic estimation.
         use_nccl_estimator = False
 
     if override_size is None:
-        tensor_storage_size_bytes = estimate_fx_collective_size(fx_node)
+        tensor_storage_size_bytes = estimate_graph_collective_size(graph_node)
     else:
         tensor_storage_size_bytes = override_size
 
-    if isinstance(fx_node.target, str):
-        raise AssertionError(f"fx_node.target must not be a str, got {fx_node.target}")
+    if isinstance(graph_node.target, str):
+        raise AssertionError(f"graph_node.target must not be a str, got {graph_node.target}")
     opt_args_kwargs = normalize_function(
-        fx_node.target,
-        args=fx_node.args,
-        kwargs=fx_node.kwargs,
+        graph_node.target,
+        args=graph_node.args,
+        kwargs=graph_node.kwargs,
         normalize_to_only_use_kwargs=True,
     )
     if opt_args_kwargs is None:
@@ -846,11 +846,11 @@ def estimate_nccl_collective_runtime_from_fx_node(
 
     group_name = _resolve_group_name(kwargs["group_name"])
     group_size = _get_group_size_by_name(group_name)
-    if not isinstance(fx_node.target, tp._ops.OpOverload):
+    if not isinstance(graph_node.target, tp._ops.OpOverload):
         raise AssertionError(
-            f"expected fx_node.target to be an OpOverload, got {type(fx_node.target)}"
+            f"expected graph_node.target to be an OpOverload, got {type(graph_node.target)}"
         )
-    coll = get_collective_type_from_kernel_name(fx_node.target.name())
+    coll = get_collective_type_from_kernel_name(graph_node.target.name())
 
     def _nccl_estimate() -> float | None:
         # TODO: Refactor with estimate_nccl_collective_runtime_nccl_estimator
@@ -883,16 +883,16 @@ def estimate_nccl_collective_runtime_from_fx_node(
             if isinstance(e, Node):
                 return to_real_tensor(e.meta["val"])
             if isinstance(e, tp.Tensor):
-                return _tensor([get_fx_node_size_numel(e.size())], e.dtype, e.device)
+                return _tensor([get_graph_node_size_numel(e.size())], e.dtype, e.device)
             return e
 
         flat_args = [to_real_tensor(a) for a in flat_args]
         real_args, real_kwargs = pytree.tree_unflatten(flat_args, flat_args_pytree_spec)
 
-        fn = fx_node.target
+        fn = graph_node.target
         if not isinstance(fn, tp._ops.OpOverload):
             raise AssertionError(
-                f"expected fx_node.target to be an OpOverload, got {type(fn)}"
+                f"expected graph_node.target to be an OpOverload, got {type(fn)}"
             )
         with tp.distributed._time_estimator(
             group=pg, device=device

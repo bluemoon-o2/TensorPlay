@@ -57,8 +57,8 @@ __all__ = [
     "NormalizedToBlocked",
     "NormalizedUnsupportedReduction",
     "NormalizedView",
-    "iter_fx_node_inputs",
-    "normalize_gemm_epilogue_fx_node",
+    "iter_graph_node_inputs",
+    "normalize_gemm_epilogue_graph_node",
 ]
 
 #: The walks this names.  A walk whose name is not here is reported as one
@@ -192,7 +192,7 @@ NormalizedNode = Union[
 ]
 
 
-def iter_fx_node_inputs(value: Any) -> Iterator:
+def iter_graph_node_inputs(value: Any) -> Iterator:
     """The values a node was made from, in the order it was given them.
 
     A node's operands are its *inputs*, not its arguments: an argument that was a
@@ -212,7 +212,7 @@ def iter_fx_node_inputs(value: Any) -> Iterator:
     return iter(args)
 
 
-def normalize_gemm_epilogue_fx_node(node: Any) -> Optional[NormalizedNode]:
+def normalize_gemm_epilogue_graph_node(node: Any) -> Optional[NormalizedNode]:
     """What one traced operation is, in terms that do not depend on how it was written.
 
     A node this does not recognise is returned as itself rather than dropped: a
@@ -280,13 +280,13 @@ class GemmEpilogueGraph:
         graph = cls()
         by_node = {}
         for node in nodes:
-            normalized = normalize_gemm_epilogue_fx_node(node)
+            normalized = normalize_gemm_epilogue_graph_node(node)
             if normalized is not None:
                 graph.normalized_nodes[id(node)] = normalized
             by_node[id(node)] = node
         for node in nodes:
             inputs = []
-            for value in iter_fx_node_inputs(node):
+            for value in iter_graph_node_inputs(node):
                 key = id(value)
                 if key in by_node:
                     inputs.append(by_node[key])

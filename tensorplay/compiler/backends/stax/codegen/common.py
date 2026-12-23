@@ -183,6 +183,12 @@ class CudaDeviceOpOverrides(DeviceOpOverrides):
     def current_stream(self) -> str:
         return "tp.cuda.current_stream()"
 
+    def cpp_stream_guard(self) -> str:
+        return "TpCudaStreamGuard"
+
+    def cpp_device_guard(self) -> str:
+        return "TpCudaDeviceGuard"
+
     def kernel_header(self) -> str:
         return "import triton"
 
@@ -692,7 +698,7 @@ class DeviceCodegen:
     scheduling: Any
     wrapper_codegen: Any
     cpp_wrapper_codegen: Any = None
-    fx_wrapper_codegen: Any = None
+    graph_wrapper_codegen: Any = None
 
 
 #: What each device is written through, filled in by the registration below.
@@ -711,7 +717,7 @@ def register_backend_for_device(
     device_scheduling: Any,
     device_wrapper_codegen: Any,
     device_cpp_wrapper_codegen: Any = None,
-    device_fx_wrapper_codegen: Any = None,
+    device_graph_wrapper_codegen: Any = None,
     device_custom_pass: Any = None,
     device_custom_config: Any = None,
 ) -> None:
@@ -727,7 +733,7 @@ def register_backend_for_device(
         device_scheduling,
         device_wrapper_codegen,
         device_cpp_wrapper_codegen,
-        device_fx_wrapper_codegen,
+        device_graph_wrapper_codegen,
     )
     custom_backend_passes[device] = device_custom_pass
     if device_custom_config:
@@ -822,14 +828,14 @@ def init_backend_registration() -> None:
             device_scheduling = _get_custom_mod_func("Scheduling")
             wrapper_codegen = _get_custom_mod_func("PythonWrapperCodegen")
             cpp_wrapper_codegen = _get_custom_mod_func("CppWrapperCodegen")
-            fx_wrapper_codegen = _get_custom_mod_func("WrapperFxCodegen")
+            graph_wrapper_codegen = _get_custom_mod_func("WrapperGraphCodegen")
             if device_scheduling and wrapper_codegen and cpp_wrapper_codegen:
                 register_backend_for_device(
                     out_of_tree,
                     device_scheduling,
                     wrapper_codegen,
                     cpp_wrapper_codegen,
-                    fx_wrapper_codegen,
+                    graph_wrapper_codegen,
                 )
         except RuntimeError:
             # The device publishes no code generator; it is not this compiler's
@@ -845,7 +851,7 @@ def get_scheduling_for_device(device: str) -> Any:
 
 
 def get_wrapper_codegen_for_device(
-    device: str, cpp_wrapper: bool = False, fx_wrapper: bool = False
+    device: str, cpp_wrapper: bool = False, graph_wrapper: bool = False
 ) -> Any:
     """What a device's results are handed back through.
 
@@ -856,8 +862,8 @@ def get_wrapper_codegen_for_device(
 
     if device in device_codegens:
         entry = device_codegens[device]
-        if fx_wrapper:
-            return entry.fx_wrapper_codegen
+        if graph_wrapper:
+            return entry.graph_wrapper_codegen
         if cpp_wrapper:
             return entry.cpp_wrapper_codegen
         return entry.wrapper_codegen
@@ -2324,17 +2330,17 @@ class CSEProxy(DefaultHandler):
         if V.interpreter is None or getattr(V.interpreter, "current_node", None) is None:
             return ValueRanges.unknown()
 
-        fx_node = V.interpreter.current_node
-        if fx_node.target == name and self.kernel.node_to_bounds is not None:
+        graph_node = V.interpreter.current_node
+        if graph_node.target == name and self.kernel.node_to_bounds is not None:
             if not isinstance(self.kernel.node_to_bounds, dict):
                 raise AssertionError(type(self.kernel.node_to_bounds))
-            return self.kernel.node_to_bounds.get(fx_node, ValueRanges.unknown())
+            return self.kernel.node_to_bounds.get(graph_node, ValueRanges.unknown())
         elif config.compute_all_bounds and self.vr_analysis is not None and hasattr(
             self.vr_analysis, name
         ):
             # These produce a great many intermediate strings, and a bound for
             # them is of little use, so they are left unbounded.
-            if any(s in fx_node.target for s in ("set_indirect", "reduction", "scan")):
+            if any(s in graph_node.target for s in ("set_indirect", "reduction", "scan")):
                 return ValueRanges.unknown()
 
             if kwargs:

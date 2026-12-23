@@ -1764,8 +1764,8 @@ def get_bounds_index_expr(index):
 
     if (
         config.compute_all_bounds
-        and (fx_node := getattr(V.interpreter, "current_node", None))
-        and fx_node.target != "index_expr"
+        and (graph_node := getattr(V.interpreter, "current_node", None))
+        and graph_node.target != "index_expr"
     ):
         return bound_sympy(index)
     else:
@@ -3214,17 +3214,17 @@ def is_cudagraph_unsafe_op(node: Any) -> bool:
     if not isinstance(node, (ir.FallbackKernel, ir.ExternKernel)):
         return False
 
-    fx_node = getattr(node, "fx_node", None)
-    if fx_node is None:
+    graph_node = getattr(node, "graph_node", None)
+    if graph_node is None:
         return False
 
-    if _data_dependent_node(fx_node):
+    if _data_dependent_node(graph_node):
         return True
 
-    if _target_name(fx_node).rsplit(".", 1)[-1] in _UNSAFE_OPS:
+    if _target_name(graph_node).rsplit(".", 1)[-1] in _UNSAFE_OPS:
         return True
 
-    val = fx_node.meta.get("val")
+    val = graph_node.meta.get("val")
     if val is not None:
         vals = [val] if not isinstance(val, (list, tuple)) else val
         for v in vals:

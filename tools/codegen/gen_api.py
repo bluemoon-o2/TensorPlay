@@ -10,6 +10,8 @@ funneling into redispatch.
 
 from __future__ import annotations
 
+import zlib
+
 from .api_types import (
     autograd_node_name,
     binding_default,
@@ -618,10 +620,17 @@ def _emit_device_checks(lines, f, variant, target_dev):
         lines.append("    }")
 
 
-def generate_cpp(funcs: list[NativeFunction], *,
-                 autocast_ops: set[str], autograd_ops: dict[str, str]) -> str:
-    """autograd_ops maps dispatcher op name -> backward node name."""
-    lines = [_CPP_INCLUDES.rstrip("\n"), "", "namespace tensorplay {", ""]
+TENSOR_GENERATED_SHARD_COUNT = 16
+
+
+def generate_cpp_shards(funcs: list[NativeFunction], *,
+                        autocast_ops: set[str], autograd_ops: dict[str, str],
+                        num_shards: int = TENSOR_GENERATED_SHARD_COUNT) -> list[str]:
+    """Emit ``num_shards`` hash-bucketed translation units for Tensor methods."""
+    buckets: list[list[str]] = [
+        [_CPP_INCLUDES.rstrip("\n"), "", "namespace tensorplay {", ""]
+        for _ in range(num_shards)
+    ]
 
     # Backend redispatch helpers are emitted inline in
     # TensorRedispatchGenerated.h so call sites collapse the TPX ->
@@ -636,6 +645,7 @@ def generate_cpp(funcs: list[NativeFunction], *,
     member_plan = plan_members(funcs)
     seen_def = set()
     for f in funcs:
+        lines = buckets[zlib.crc32(f.cpp_name.encode("utf-8")) % num_shards]
         for variant in _variant_instances(f):
             def_key = _overload_key(f, variant)
             if def_key in seen_def:
@@ -800,8 +810,17 @@ def generate_cpp(funcs: list[NativeFunction], *,
                     lines.append("}")
                     lines.append("")
 
-    lines.append("} // namespace tensorplay")
-    return "\n".join(lines)
+    for b in buckets:
+        b.append("} // namespace tensorplay")
+    return ["\n".join(b) for b in buckets]
+
+
+def generate_cpp(funcs: list[NativeFunction], *,
+                 autocast_ops: set[str], autograd_ops: dict[str, str]) -> str:
+    """autograd_ops maps dispatcher op name -> backward node name."""
+    return generate_cpp_shards(
+        funcs, autocast_ops=autocast_ops, autograd_ops=autograd_ops,
+        num_shards=1)[0]
 
 
 # ---------------------------------------------------------------------------

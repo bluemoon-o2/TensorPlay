@@ -1,5 +1,78 @@
 # tensorplay.compiler
 
+`tensorplay.compiler` is TensorPlay's next-generation compilation frontend,
+combining a native C++20 PEP 523 frame evaluation engine
+(`tensorplay._C._frame_eval`), `PyDict_Watch` sub-microsecond guards
+(`GuardEvaluator` v2), zero-Python-frame `tp_vectorcall` dispatch
+(`CompiledFrameDispatcher`), and multi-subgraph `Graph Break` partitioning
+(`tensorplay.graph.region_splitter`) on top of the **Stax** compiler.
+
+## Native PEP 523 Frame Evaluation (`eval_frame`)
+
+`tensorplay.compiler.eval_frame` installs a CPython PEP 523 native C++ frame
+evaluation hook (`_PyInterpreterState_SetEvalFrameFunc`) with per-code-object
+`co_extra` O(1) caching:
+
+* **Decorator mode** returns the **original unwrapped Python function object**
+  — steady-state calls check `GuardEvaluator` directly against
+  `frame->localsplus`, cleanly pop the CPython frame in C++, and jump straight
+  to the compiled artifact via `PyObject_Vectorcall` (**68.8 ns** pure dispatch,
+  zero Python wrapper frames, zero reference leaks):
+
+  ```python
+  import tensorplay as tp
+
+  @tp.compiler.eval_frame(backend="stax")
+  def fused_step(x):
+      return (x * 2.0 + 1.0).relu()
+  ```
+
+* **Context-manager mode** automatically intercepts nested user tensor
+  functions called inside the block while skipping pure non-tensor Python
+  helpers:
+
+  ```python
+  with tp.compiler.eval_frame(backend="stax"):
+      out = helper_b(helper_a(x))
+  ```
+
+* **Sourceless `exec()` support & `PyDict_Watch` guards**: Dynamically
+  generated functions (`exec(...)`) are intercepted and compiled without source
+  files.  Global dictionaries, `nn.Module` state dictionaries (`__dict__`,
+  `_modules`, `_parameters`, `_buffers`), closure cells, `module.training`, and
+  scalar arguments are guarded in C++ via CPython 3.12+ `PyDict_Watch` (1-ns
+  atomic version checks) so mutations trigger automatic invalidation and
+  recompilation.
+* `tensorplay.compiler.reset()` clears both wrapper caches and all PEP 523 code
+  entries in $O(1)$ via an atomic reset epoch.
+
+## Multi-Subgraph Graph Breaks (`graph_break`)
+
+When `fullgraph=False` (the default), TensorPlay partitions graphs across
+explicit `tensorplay.compiler.graph_break()` calls, opaque Python/NumPy calls,
+and domain-leaving tensor methods (`.numpy()`, `.tolist()`) into independent
+pure tensor subgraphs (`tensorplay.graph.region_splitter`):
+
+```python
+import tensorplay as tp
+
+@tp.compile(backend="stax")
+def train_with_break(x, w1, w2):
+    h = (x @ w1).relu()
+    tp.compiler.graph_break("midpoint")
+    return (h @ w2).sin().sum()
+```
+
+* Every pure segment before and after a break is lowered independently by the
+  selected backend (full Stax Triton / CuTeDSL fusion, CUDA Graphs, and
+  AOTAutograd forward + backward — gradients propagate seamlessly across
+  breaks on both CPU and CUDA).
+* Python side effects (`list.append`, attribute/item mutations, `print`) are
+  replayed at their **exact original chronological position** relative to
+  breaks and subgraphs.
+* Setting `fullgraph=True` strictly rejects any `graph_break()`, opaque call,
+  or domain-leaving break with `GraphCaptureError`.
+
 ## Shape policy
 
 A compile call chooses how tensor extents are treated:
@@ -36,11 +109,11 @@ that extent answer with the example size and keeps a condition on it, so a
 changed size recompiles rather than reusing a region that assumed the old one.
 
 `tensorplay.compiler.disallow_in_graph(fn)` declares that a callable must not
-be absorbed into a captured region.  A capture that reaches it raises
-`GraphCaptureError` instead of recording the call: the region is one graph, so
-there is no partial capture to resume after the call, and recording a call
-whose effect the graph cannot carry would repeat that effect once per compiled
-call.
+be absorbed into a captured region.  Unlike `tensorplay.compiler.graph_break()`
+(which splits a region into independently compiled subgraphs under
+`fullgraph=False`), reaching a disallowed callable always raises
+`GraphCaptureError` so forbidden effects cannot silently enter a compiled
+region.
 
 ## Autograd limitations
 
@@ -80,9 +153,11 @@ regions.
     tensorplay.compiler.disallow_in_graph
     tensorplay.compiler.disable
     tensorplay.compiler.disable_capture
+    tensorplay.compiler.eval_frame
     tensorplay.compiler.export
     tensorplay.compiler.get_backend_capabilities
     tensorplay.compiler.get_default_backend
+    tensorplay.compiler.graph_break
     tensorplay.compiler.is_compiling
     tensorplay.compiler.is_exporting
     tensorplay.compiler.list_backends

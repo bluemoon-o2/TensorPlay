@@ -782,6 +782,17 @@ void run_emulated_cuda_scaled_mm(
     const std::optional<Tensor>& bias,
     const std::optional<Tensor>& scale_result,
     Tensor& out) {
+    if ((mode_a == ScalingMode::TensorWise || mode_a == ScalingMode::RowWise) &&
+        (mode_b == ScalingMode::TensorWise || mode_b == ScalingMode::RowWise) &&
+        (out.dtype() == DType::BFloat16 || out.dtype() == DType::Float16)) {
+        if (try_fp8_emulated_half_mm(
+                mat1, mat2, scale_a, scale_b,
+                mode_a == ScalingMode::RowWise,
+                mode_b == ScalingMode::RowWise,
+                bias, scale_result, out)) {
+            return;
+        }
+    }
     Tensor fp32_a = apply_scale_emulated(
         mat1.contiguous().to(DType::Float32), scale_a, mode_a, /*is_lhs=*/true);
     Tensor fp32_b = apply_scale_emulated(

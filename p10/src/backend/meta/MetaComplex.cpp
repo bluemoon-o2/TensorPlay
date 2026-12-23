@@ -68,15 +68,15 @@ Tensor imag_kernel(const Tensor& self) {
 }
 
 Tensor conj_kernel(const Tensor& self) {
-    if (!isComplexType(self.dtype())) {
-        // Real values are their own conjugates: answer a fresh view with the
-        // input's layout (never the input impl itself, which would re-tag the
-        // source's grad node).
-        return self.as_strided(shape_of(self),
-                               static_cast<std::vector<int64_t>>(self.strides()),
-                               static_cast<int64_t>(self.storage_offset()));
+    const TensorImpl* impl = self.unsafeGetTensorImpl().get();
+    TP_CHECK(impl != nullptr, "conj: expected a defined tensor");
+    auto view_impl = make_intrusive<TensorImpl>(*impl);
+    view_impl->set_is_view(true);
+    view_impl->share_version_counter(*impl);
+    if (isComplexType(impl->dtype())) {
+        view_impl->set_conj(!impl->is_conj());
     }
-    return empty_meta(shape_of(self), self.dtype(), self.device());
+    return Tensor(std::move(view_impl));
 }
 
 // transpose(-2, -1) composed with conj(): ndim <= 1 is plain conj, a real

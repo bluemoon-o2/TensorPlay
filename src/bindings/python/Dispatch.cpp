@@ -79,8 +79,10 @@ void init_dispatch(py::module_& m) {
                 any = true;
                 dump[py::str(tensorplay::toString(key))] = py::str("registered");
             } else if (tensorplay::is_backend_key(key) &&
-                       dispatcher.has_kernel(op_name,
-                                             tensorplay::DispatchKey::Composite)) {
+                       (dispatcher.has_kernel(op_name, tensorplay::DispatchKey::CompositeExplicitAutograd) ||
+                        dispatcher.has_kernel(op_name, tensorplay::DispatchKey::CompositeExplicitAutogradNonFunctional) ||
+                        dispatcher.has_kernel(op_name, tensorplay::DispatchKey::Composite) ||
+                        dispatcher.has_kernel(op_name, tensorplay::DispatchKey::CompositeImplicitAutograd))) {
                 dump[py::str(tensorplay::toString(key))] =
                     py::str("composite fallback");
             }
@@ -198,7 +200,7 @@ void init_dispatch(py::module_& m) {
         std::vector<std::string> names;
         if (!t.defined()) return names;
         for (auto key : dump_keys()) {
-            if (key == tensorplay::DispatchKey::Composite) continue;
+            if (tensorplay::is_composite_key(key)) continue;
             if (t.key_set().has(key)) {
                 names.push_back(tensorplay::toString(key));
             }
@@ -221,4 +223,46 @@ void init_dispatch(py::module_& m) {
     },
         "_dispatch_get_backend_keyset_from_composite() -> list[str]\n\n"
         "Backend key names a Composite registration serves.");
+
+    // Orthogonal decomposition of a DispatchKey into (Functionality, BackendComponent).
+    m.def("_dispatch_key_components", [](tensorplay::DispatchKey key) {
+        return py::make_tuple(
+            tensorplay::toString(tensorplay::toFunctionality(key)),
+            tensorplay::toString(tensorplay::toBackendComponent(key)));
+    }, py::arg("key"),
+        "_dispatch_key_components(key) -> tuple[str, str]\n\n"
+        "Decompose a DispatchKey into its orthogonal (Functionality, BackendComponent) pair.");
+
+    // First-class OperatorSchema introspection.
+    m.def("_dispatch_schema", [](const std::string& op_name) -> py::object {
+        const auto* schema = tensorplay::Dispatcher::singleton().schema(op_name);
+        if (!schema) return py::none();
+        py::dict out;
+        out["name"] = schema->name;
+        out["base_name"] = schema->base_name;
+        out["overload_name"] = schema->overload_name;
+        out["is_inplace"] = schema->is_inplace;
+        out["is_out"] = schema->is_out;
+        out["is_view"] = schema->is_view;
+        out["has_aliasing"] = schema->has_aliasing;
+        py::list args;
+        for (const auto& a : schema->args) {
+            py::dict ad;
+            ad["name"] = a.name;
+            ad["type"] = a.type_name;
+            ad["is_tensor"] = a.is_tensor;
+            ad["is_mutable"] = a.is_mutable;
+            ad["is_optional"] = a.is_optional;
+            ad["is_list"] = a.is_list;
+            args.append(std::move(ad));
+        }
+        out["args"] = std::move(args);
+        return std::move(out);
+    }, py::arg("op_name"),
+        "_dispatch_schema(op_name) -> dict | None\n\n"
+        "Return structured OperatorSchema metadata for a registered operator.");
+
+    m.def("_dispatch_schema_count", []() {
+        return tensorplay::Dispatcher::singleton().schema_count();
+    }, "_dispatch_schema_count() -> int\n\nNumber of operators with registered OperatorSchema.");
 }

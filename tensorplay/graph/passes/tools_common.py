@@ -272,4 +272,4 @@ class GraphFromNodes(Graph):
 
     def __init__(self, nodes: NodeList) -> None:
         super().__init__()
-        self.nodes = list(nodes)
+        self._nodes = list(nodes)

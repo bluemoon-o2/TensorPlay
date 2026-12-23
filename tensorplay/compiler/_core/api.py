@@ -25,7 +25,19 @@ from tensorplay.graph import (
     compiler_context,
 )
 from tensorplay.graph._utils import _capture_disabled
-from .guards import GuardChain, build_guard_chain, format_recompile_reasons
+from .guards import (
+    GuardChain,
+    _CFrameDispatcher,
+    build_fast_frame_guard,
+    build_guard_chain,
+    format_recompile_reasons,
+    has_active_backend_guard,
+)
+from tensorplay.graph.region_splitter import (
+    compile_segmented_graph,
+    graph_break_reasons,
+    has_graph_breaks,
+)
 from tensorplay.graph.passes import (
     ConstFold,
     DeadCodeElimination,
@@ -891,6 +903,10 @@ def compile(
                             cache.clear()
                             guard_chains.clear()
                             backend_variants.clear()
+                            if frame_dispatcher is not None:
+                                frame_dispatcher.clear()
+                            if dispatcher is not None:
+                                dispatcher.tpx_set_fast(None, 0)
                         last_compiled_fn = None
                         last_call_fp = None
                         last_quick_parts = None
@@ -924,6 +940,7 @@ def compile(
                         kwargs,
                         backend_kwargs=backend_kwargs,
                         shape_spec=shape_spec,
+                        fullgraph=fullgraph,
                         region_key=make_region_key(
                             target_cache,
                             model if _is_module_like(model) else None,
@@ -945,6 +962,10 @@ def compile(
                         if cache_enabled:
                             cache.clear()
                             guard_chains.clear()
+                            if frame_dispatcher is not None:
+                                frame_dispatcher.clear()
+                            if dispatcher is not None:
+                                dispatcher.tpx_set_fast(None, 0)
                         last_compiled_fn = None
                         last_call_fp = None
                         last_quick_parts = None
@@ -998,15 +1019,41 @@ def compile(
                 if dispatcher is not None:
                     _bind_dispatcher_fast(fast, len(args), module_state)
                 return compiled_fn(*args)
+            if (
+                frame_dispatcher is not None
+                and dispatcher is not None
+                and cache_enabled
+                and gate_evaluator is None
+                and not guard_param_names
+                and not has_active_backend_guard(compiled_fn)
+                and (len(grad_state) < 2 or grad_state[1] is False)
+            ):
+                result = compiled_fn(*args)
+                c_guard = build_fast_frame_guard(
+                    model,
+                    args,
+                    dynamic=specialization_dynamic,
+                    grad_mode=1 if grad_state[0] else 0,
+                    state_roots_fn=_state_roots,
+                )
+                if c_guard is not None:
+                    frame_dispatcher.add_entry(c_guard, compiled_fn)
+                    dispatcher.tpx_set_fast(frame_dispatcher, len(args))
+                return result
         return compiled_fn(*args, **kwargs)
 
     from tensorplay._C import _stax as _stax_native
 
+    frame_dispatcher: Any = (
+        _CFrameDispatcher(optimized) if _CFrameDispatcher is not None else None
+    )
     dispatcher: Any = _stax_native.make_call_dispatcher(optimized)
 
     optimized._tensorplay_backend = backend_spec  # type: ignore[attr-defined]
     optimized._tensorplay_cache = cache  # type: ignore[attr-defined]
     optimized._tensorplay_guard_chains = guard_chains  # type: ignore[attr-defined]
+    optimized._tensorplay_frame_dispatcher = frame_dispatcher  # type: ignore[attr-defined]
+    optimized._tensorplay_outer_dispatcher = dispatcher  # type: ignore[attr-defined]
     optimized._tensorplay_last_recompile_reasons = ()  # type: ignore[attr-defined]
     optimized._tensorplay_original = model  # type: ignore[attr-defined]
     optimized._tensorplay_dynamic = (  # type: ignore[attr-defined]
@@ -2506,19 +2553,25 @@ def _trace_region(
 ) -> GraphModule:
     """Run one capture pass with the selected frontend."""
 
-    if frame_runtime is None:
+    from tensorplay.graph.frame_frontend import _active_graph_tracer
+
+    tracer_token = _active_graph_tracer.set(tracer)
+    try:
+        if frame_runtime is None:
+            with tracer.proxy_mode:
+                return tracer.trace(model, sample_inputs=samples)
         with tracer.proxy_mode:
-            return tracer.trace(model, sample_inputs=samples)
-    with tracer.proxy_mode:
-        with frame_runtime.active(model) as target:
-            graph_module = tracer.trace(target, sample_inputs=samples)
-    frame_runtime.finalize_graph(graph_module)
-    # The transformed callable is a freshly built function object.  The graph
-    # module's root stays the caller's model so attributes and serialization
-    # refer to the object the caller holds.
-    if graph_module.root is not model:
-        graph_module.root = model
-    return graph_module
+            with frame_runtime.active(model) as target:
+                graph_module = tracer.trace(target, sample_inputs=samples)
+        frame_runtime.finalize_graph(graph_module)
+        # The transformed callable is a freshly built function object.  The graph
+        # module's root stays the caller's model so attributes and serialization
+        # refer to the object the caller holds.
+        if graph_module.root is not model:
+            graph_module.root = model
+        return graph_module
+    finally:
+        _active_graph_tracer.reset(tracer_token)
 
 
 def _compile_region(
@@ -2530,18 +2583,19 @@ def _compile_region(
     backend_kwargs: dict[str, Any],
     shape_spec: dict[str, Any] | None = None,
     region_key: str | None = None,
+    fullgraph: bool = False,
 ) -> tuple[Callable[..., Any], GraphModule]:
     devices = _generator_devices(example_inputs, example_kwargs)
     from tensorplay.compiler import config as compiler_config
 
     frontend = getattr(compiler_config, "frontend", "auto")
-    if frontend not in ("auto", "fx", "frame"):
-        raise ValueError("compiler config frontend must be 'auto', 'fx', or 'frame'")
+    if frontend not in ("auto", "graph", "frame"):
+        raise ValueError("compiler config frontend must be 'auto', 'graph', or 'frame'")
     from tensorplay.graph import frame_frontend
 
     force_frame = frontend == "frame"
     can_frame = frame_frontend.can_use_frame_frontend(model)
-    prefer_frame = frontend != "fx" and can_frame
+    prefer_frame = frontend != "graph" and can_frame
     skip_region_cache = force_frame
     stored = None if skip_region_cache else load_region(region_key, model)
     frame_runtime = None
@@ -2600,12 +2654,15 @@ def _compile_region(
                     # follow rewrite the graph that came out, and one of them
                     # evaluates values, which must not be recorded as part of the
                     # region.
+                    fg_token = frame_frontend._fullgraph_mode.set(bool(fullgraph))
                     try:
                         graph_module = _trace_region(
                             model, samples, tracer, frame_runtime
                         )
+                    except GraphCaptureError:
+                        raise
                     except Exception as first_error:
-                        if symbolic or frontend == "fx" or not can_frame:
+                        if symbolic or frontend == "graph" or not can_frame:
                             raise
                         if frame_runtime is not None:
                             if frontend != "auto":
@@ -2638,6 +2695,8 @@ def _compile_region(
                                 raise first_error
                             tracer = retry_tracer
                             frame_runtime = retry_runtime
+                    finally:
+                        frame_frontend._fullgraph_mode.reset(fg_token)
                     # Default capture pipeline: canonicalize operators, then constant
                     # folding, then decomposition, common-subexpression elimination
                     # and dead code elimination; fusion hints are stamped last so
@@ -2647,12 +2706,19 @@ def _compile_region(
                     # a folded, linted, hint-annotated graph; ShapeProp below
                     # additionally annotates tensor shapes.
                     graph_module = _run_capture_passes(graph_module)
+                    if has_graph_breaks(graph_module):
+                        if fullgraph:
+                            reasons = "; ".join(graph_break_reasons(graph_module))
+                            raise GraphCaptureError(
+                                f"graph break encountered under fullgraph=True: {reasons}"
+                            )
+                        graph_module.meta["has_graph_breaks"] = True
             except GraphCaptureError as exc:
                 raise GraphCaptureError(
                     "TensorPlay could not capture the requested compiler region: "
                     f"{exc}"
                 ) from exc
-            if frame_runtime is None or frame_runtime.can_cache_graph():
+            if (frame_runtime is None or frame_runtime.can_cache_graph()) and not graph_module.meta.get("has_graph_breaks"):
                 store_region(region_key, graph_module)
             if frame_runtime is not None:
                 graph_module.meta["frontend"] = "frame"
@@ -2695,49 +2761,54 @@ def _compile_region(
 
             _reject_overlapping_written_inputs(graph_module, backend_inputs)
 
-            # Advisory shape/value metadata for backends and visualization; never a
-            # reason to reject an otherwise compilable region.
-            # Propagation executes the graph: it must not count as a call either.
-            # It is also the second time the region runs before the backend has
-            # looked at it, and the whole of that run is what it records, so it
-            # is run against stand-ins that carry the geometry and hold nothing.
-            # A region whose stand-ins cannot carry it is answered by running it
-            # as written rather than being handed over undecided.
-            advisory_device = next(
-                (value.device for value in backend_inputs
-                 if isinstance(value, tensorplay.Tensor)),
-                None,
-            )
-            from tensorplay._subclasses import FakeTensorMode
-
-            try:
-                with _preserve_module_state(model), tensorplay.no_grad():
-                    ShapeProp(backend_inputs, FakeTensorMode(advisory_device))(
-                        graph_module
+            if graph_module.meta.get("has_graph_breaks") or has_graph_breaks(graph_module):
+                with _compiler_context():
+                    compiled = compile_segmented_graph(
+                        graph_module,
+                        backend_inputs,
+                        compiler_fn=compiler_fn,
+                        backend_kwargs=backend_kwargs,
+                        adapt_backend_fn=_adapt_backend_to_region,
+                        model=model,
                     )
-            except Exception:  # noqa: BLE001 - the run below is the fallback
+            else:
+                # Advisory shape/value metadata for backends and visualization; never a
+                # reason to reject an otherwise compilable region.
+                advisory_device = next(
+                    (value.device for value in backend_inputs
+                     if isinstance(value, tensorplay.Tensor)),
+                    None,
+                )
+                from tensorplay._subclasses import FakeTensorMode
+
                 try:
                     with _preserve_module_state(model), tensorplay.no_grad():
-                        ShapeProp(backend_inputs)(graph_module)
-                except (GraphCaptureError, RuntimeError):
-                    pass
+                        ShapeProp(backend_inputs, FakeTensorMode(advisory_device))(
+                            graph_module
+                        )
+                except Exception:  # noqa: BLE001 - the run below is the fallback
+                    try:
+                        with _preserve_module_state(model), tensorplay.no_grad():
+                            ShapeProp(backend_inputs)(graph_module)
+                    except (GraphCaptureError, RuntimeError):
+                        pass
 
-            compiler_fn = _adapt_backend_to_region(
-                compiler_fn,
-                example_inputs,
-                example_kwargs,
-                graph_module,
-                backend_kwargs,
-            )
+                compiler_fn = _adapt_backend_to_region(
+                    compiler_fn,
+                    example_inputs,
+                    example_kwargs,
+                    graph_module,
+                    backend_kwargs,
+                )
 
-            regional_compile_invoke_subgraph(
-                graph_module,
-                compiler=compiler_fn,
-                compiler_kwargs=backend_kwargs,
-            )
+                regional_compile_invoke_subgraph(
+                    graph_module,
+                    compiler=compiler_fn,
+                    compiler_kwargs=backend_kwargs,
+                )
 
-            with _compiler_context():
-                compiled = compiler_fn(graph_module, backend_inputs, **backend_kwargs)
+                with _compiler_context():
+                    compiled = compiler_fn(graph_module, backend_inputs, **backend_kwargs)
 
     if not callable(compiled):
         raise TypeError(
@@ -3050,6 +3121,12 @@ def reset() -> None:
     from .registry import reset_backends
 
     reset_backends()
+    try:
+        from tensorplay._C import _frame_eval as _fe
+
+        _fe.reset_all()
+    except Exception:
+        pass
     for wrapper in list(_compiled_wrappers):
         cache = getattr(wrapper, "_tensorplay_cache", None)
         if cache is not None:
@@ -3057,6 +3134,18 @@ def reset() -> None:
         chains = getattr(wrapper, "_tensorplay_guard_chains", None)
         if chains is not None:
             chains.clear()
+        fdisp = getattr(wrapper, "_tensorplay_frame_dispatcher", None)
+        if fdisp is not None:
+            try:
+                fdisp.clear()
+            except Exception:
+                pass
+        odisp = getattr(wrapper, "_tensorplay_outer_dispatcher", None)
+        if odisp is not None:
+            try:
+                odisp.tpx_set_fast(None, 0)
+            except Exception:
+                pass
         try:
             wrapper._tensorplay_last_recompile_reasons = ()
         except Exception:

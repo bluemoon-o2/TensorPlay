@@ -322,7 +322,7 @@ class CuteDSLOpOverrides(OpOverrides):
 
     @staticmethod
     def _expected_tensor_val() -> Any | None:
-        """Return the fake-tensor value from the current FX node's metadata, if any."""
+        """Return the fake-tensor value from the current graph node's metadata, if any."""
         node = V.current_node
         if not isinstance(node, Node):
             return None

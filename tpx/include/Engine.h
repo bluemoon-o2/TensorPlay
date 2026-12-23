@@ -49,19 +49,27 @@ public:
     void reserve(size_t n) { heap_.reserve(n); }
 
     void push(NodeTask task) {
+        bool notify = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             heap_.push_back(std::move(task));
             sift_up(heap_.size() - 1);
+            notify = waiters_ > 0;
         }
-        cv_.notify_one();
+        if (notify) {
+            cv_.notify_one();
+        }
     }
 
     // Blocks until a task is available.  Completion wakes the owner by
     // pushing a marker task, so no timer polling is needed.
     NodeTask pop() {
         std::unique_lock<std::mutex> lock(mutex_);
-        cv_.wait(lock, [this] { return !heap_.empty(); });
+        if (heap_.empty()) {
+            ++waiters_;
+            cv_.wait(lock, [this] { return !heap_.empty(); });
+            --waiters_;
+        }
         // Take the last element; when it is the root (size == 1) no
         // reheapify is needed. Swapping rather than assigning keeps
         // self-move out of the picture (front == back at size 1).
@@ -103,6 +111,7 @@ private:
 
     std::mutex mutex_;
     std::condition_variable cv_;
+    size_t waiters_ = 0;
     std::vector<NodeTask> heap_;
 };
 

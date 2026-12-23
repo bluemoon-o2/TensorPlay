@@ -61,6 +61,10 @@ def quantize_(
             matching ``nn.Linear`` modules.
         device: optional device to move the model to before conversion.
     """
+    from .fqn_config import FqnToConfig, _apply_fqn_to_config
+
+    if isinstance(config, FqnToConfig):
+        return _apply_fqn_to_config(model, config, filter_fn=filter_fn, device=device)
     handler = _QUANTIZE_MODULE_HANDLERS.get(type(config))
     if handler is None:
         raise TypeError(

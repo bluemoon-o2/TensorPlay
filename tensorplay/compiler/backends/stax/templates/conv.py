@@ -1305,7 +1305,7 @@ def _convolution(
     )
 
 
-def constrain_conv_to_fx_strides(fx_node, *args, **kwargs):
+def constrain_conv_to_graph_strides(graph_node, *args, **kwargs):
     """A call's own strides, unless the layouts were inferred and may be chosen.
 
     When the layouts were inferred the strides are this compiler's to pick, and
@@ -1313,21 +1313,21 @@ def constrain_conv_to_fx_strides(fx_node, *args, **kwargs):
     inference was made to leave open.
     """
 
-    if fx_node.target is not framework.convolution.default:
+    if graph_node.target is not framework.convolution.default:
         raise AssertionError(
-            f"Expected a convolution call, got {fx_node.target}"
+            f"Expected a convolution call, got {graph_node.target}"
         )
     if V.graph.layout_opt:
         return (args, kwargs)
     return args, kwargs
 
 
-def constrain_conv_bwd_to_fx_strides(fx_node, *args, **kwargs):
+def constrain_conv_bwd_to_graph_strides(graph_node, *args, **kwargs):
     """The same, for a call whose gradients are being asked for."""
 
-    if fx_node.target is not framework.convolution_backward.default:
+    if graph_node.target is not framework.convolution_backward.default:
         raise AssertionError(
-            f"Expected a convolution-backward call, got {fx_node.target}"
+            f"Expected a convolution-backward call, got {graph_node.target}"
         )
     if V.graph.layout_opt:
         return (args, kwargs)

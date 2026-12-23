@@ -105,12 +105,19 @@ def _write_if_changed(path: str, content: str) -> None:
 
 @register_generator("TensorMethods")
 def _gen_tensor_methods(ctx: CodegenContext) -> None:
-    from .gen_api import generate_cpp, generate_header
+    from .gen_api import (
+        TENSOR_GENERATED_SHARD_COUNT,
+        generate_cpp_shards,
+        generate_header,
+    )
     ctx.write("TensorGenerated.h",
               generate_header(ctx.funcs))
-    ctx.write("TensorGenerated.cpp",
-              generate_cpp(ctx.funcs, autocast_ops=ctx.autocast_ops,
-                           autograd_ops=ctx.autograd_ops))
+    shards = generate_cpp_shards(
+        ctx.funcs, autocast_ops=ctx.autocast_ops,
+        autograd_ops=ctx.autograd_ops,
+        num_shards=TENSOR_GENERATED_SHARD_COUNT)
+    for idx, content in enumerate(shards):
+        ctx.write(f"TensorGenerated_{idx}.cpp", content)
 
 
 @register_generator("Redispatch")
@@ -131,14 +138,21 @@ def _gen_autograd_nodes(ctx: CodegenContext) -> None:
 
 @register_generator("TPXOps")
 def _gen_tpx_ops(ctx: CodegenContext) -> None:
-    from .gen_tpx import generate_tpx_ops_cpp, generate_tpx_ops_h
+    from .gen_tpx import (
+        TPX_OPS_SHARD_COUNT,
+        generate_tpx_ops_cpp_shards,
+        generate_tpx_ops_h,
+    )
     ctx.write("TPXOpsGenerated.h",
               generate_tpx_ops_h(ctx.funcs, autocast_ops=ctx.autocast_ops,
                                  derivatives=ctx.derivatives))
-    ctx.write("TPXOpsGenerated.cpp",
-              generate_tpx_ops_cpp(ctx.funcs, autocast_ops=ctx.autocast_ops,
-                                   derivatives=ctx.derivatives,
-                                   native_op_names={f.cpp_name for f in ctx.funcs}))
+    shards = generate_tpx_ops_cpp_shards(
+        ctx.funcs, autocast_ops=ctx.autocast_ops,
+        derivatives=ctx.derivatives,
+        native_op_names={f.cpp_name for f in ctx.funcs},
+        num_shards=TPX_OPS_SHARD_COUNT)
+    for idx, content in enumerate(shards):
+        ctx.write(f"TPXOpsGenerated_{idx}.cpp", content)
 
 
 @register_generator("AutogradRegistration")
@@ -170,13 +184,18 @@ def _gen_python_capi(ctx: CodegenContext) -> None:
 
 @register_generator("PythonDispatch")
 def _gen_python_dispatch(ctx: CodegenContext) -> None:
-    from .gen_python_dispatch import generate_python_dispatch_cpp
-    source, skipped = generate_python_dispatch_cpp(ctx.funcs, ctx.derivatives)
+    from .gen_python_dispatch import (
+        PYTHON_DISPATCH_SHARD_COUNT,
+        generate_python_dispatch_shards,
+    )
+    shards, skipped = generate_python_dispatch_shards(
+        ctx.funcs, ctx.derivatives, num_shards=PYTHON_DISPATCH_SHARD_COUNT)
     if skipped:
         raise SystemExit(
             "Python dispatch kernels cannot be generated for:\n  "
             + "\n  ".join(skipped))
-    ctx.write("PythonDispatchGenerated.cpp", source)
+    for idx, content in enumerate(shards):
+        ctx.write(f"PythonDispatchGenerated_{idx}.cpp", content)
 
 
 @register_generator("KernelSignatures")

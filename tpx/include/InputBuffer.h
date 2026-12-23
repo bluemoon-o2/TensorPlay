@@ -44,6 +44,10 @@ inline void accumulate(std::vector<Tensor>& buffer, size_t pos, Tensor&& var, bo
         buffer[pos] = tensorplay::tpx::ops::add(old_var, var);
     } else if (can_accumulate_inplace(old_var)) {
         buffer[pos] = old_var.add_(var);
+    } else if (old_var.dtype() == var.dtype() &&
+               old_var.sizes() == var.sizes() &&
+               can_accumulate_inplace(var)) {
+        buffer[pos] = var.add_(old_var);
     } else {
         buffer[pos] = old_var + var;
     }
@@ -79,12 +83,7 @@ void record_stream_any_impl(Tensor& var, const Stream& stream) {
 struct InputBuffer {
     InputBuffer() = default;
     explicit InputBuffer(size_t size)
-        : buffer(size),
-          opt_accum_streams(size),
-          ready_streams(size)
-#ifdef USE_CUDA
-          , ready_events(size)
-#endif
+        : buffer(size)
     {}
     InputBuffer(variable_list&& inputs) : buffer(std::move(inputs)) {}
     InputBuffer(InputBuffer&&) = default;
@@ -126,6 +125,11 @@ struct InputBuffer {
         }
 
 #ifdef USE_CUDA
+        if (opt_accum_streams.empty()) {
+            opt_accum_streams.resize(buffer.size());
+            ready_streams.resize(buffer.size());
+            ready_events.resize(buffer.size());
+        }
         const auto device = var.device();
         const auto device_type = device.type();
         const std::optional<Stream> opt_producer =

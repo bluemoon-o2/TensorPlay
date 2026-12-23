@@ -51,12 +51,19 @@ from .subgraph_rewriter import (
     replace_pattern_with_filters,
 )
 from .tensor_type import Dyn, TensorType, is_consistent, is_more_precise
+
+try:
+    from tensorplay._C._graph import GuardEvaluator
+except Exception:
+    GuardEvaluator = None  # type: ignore[assignment]
+
 __all__ = [
     "Dyn",
     "CodeGen",
     "Graph",
     "GraphCaptureError",
     "GraphModule",
+    "GuardEvaluator",
     "Interpreter",
     "Match",
     "Node",
@@ -162,11 +169,17 @@ def _resolve_return_nodes(
 ) -> List[Node]:
     nodes_by_name: Dict[str, Node] = {}
     nodes_by_qualname: Dict[str, Node] = {}
+    last_node_by_prefix: Dict[str, Node] = {}
     for node in graph_module.graph.nodes:
         nodes_by_name[node.name] = node
         qualname = tracer.node_to_qualname.get(node)
         if qualname is not None:
             nodes_by_qualname.setdefault(qualname, node)
+            # Track the final node emitted by each enclosing submodule prefix
+            # (e.g. "layer2" -> "layer2.3.relu_1") to match torchvision parity.
+            parts = qualname.split(".")
+            for i in range(1, len(parts)):
+                last_node_by_prefix[".".join(parts[:i])] = node
 
     resolved: List[Node] = []
     seen_outputs: Dict[str, str] = {}
@@ -180,6 +193,8 @@ def _resolve_return_nodes(
         node = nodes_by_name.get(original_name)
         if node is None:
             node = nodes_by_qualname.get(original_name)
+        if node is None:
+            node = last_node_by_prefix.get(original_name)
         if node is None:
             available = "\n".join(
                 sorted(set(nodes_by_name) | set(nodes_by_qualname))

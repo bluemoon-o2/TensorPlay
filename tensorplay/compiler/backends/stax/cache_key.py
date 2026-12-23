@@ -86,8 +86,8 @@ CODE_CACHE_KEY_STRATEGY = CacheKeyStrategy(
     separator=b"||",
 )
 
-FX_GRAPH_CACHE_KEY_STRATEGY = CacheKeyStrategy(
-    name="fx_graph",
+GRAPH_CACHE_KEY_STRATEGY = CacheKeyStrategy(
+    name="graph_ir",
     digest_format="base32",
     prefix="f",
 )

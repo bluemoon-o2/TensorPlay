@@ -674,8 +674,7 @@ template <typename Op>
 inline bool try_binary_vectorized(
     int64_t n, const Tensor& a, const Tensor& b, Tensor& y,
     const Scalar& alpha, Op op) {
-    constexpr int64_t kMinElems = 4096;
-    if (n < kMinElems || n % 4 != 0) return false;
+    if (n <= 0) return false;
     if (!a.is_contiguous() || !b.is_contiguous() || !y.is_contiguous()) return false;
     if (a.numel() != n || b.numel() != n) return false;
 
@@ -766,8 +765,7 @@ inline bool launch_binary_value(
 template <typename Op>
 inline bool try_binary_value(int64_t n, const Tensor& a, Tensor& y,
                              const Scalar& alpha, const Scalar& value, Op op) {
-    constexpr int64_t kMinElems = 4096;
-    if (n < kMinElems) return false;
+    if (n <= 0) return false;
     const auto stream = getCurrentCUDAStream().stream();
     switch (y.dtype()) {
         case DType::Float32:

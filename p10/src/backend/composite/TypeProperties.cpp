@@ -64,7 +64,10 @@ DType result_type_scalar_scalar_native(const Scalar& scalar1,
     return result_type_state(nullptr, nullptr, &scalar1, &scalar2);
 }
 
-bool is_conj_native(const Tensor& /*self*/) { return false; }
+bool is_conj_native(const Tensor& self) {
+    const TensorImpl* impl = self.unsafeGetTensorImpl().get();
+    return impl != nullptr && impl->is_conj();
+}
 
 bool is_neg_native(const Tensor& self) {
     const TensorImpl* impl = self.unsafeGetTensorImpl().get();

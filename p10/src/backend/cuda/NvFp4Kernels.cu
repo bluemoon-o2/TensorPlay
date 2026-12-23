@@ -385,10 +385,233 @@ Tensor nvfp4Gemv(const Tensor& self, const Tensor& packed,
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// Fast GPU NVFP4 pack & dequant kernels.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ uint8_t encodeE2M1Scalar(float value) {
+    const uint8_t sign = (value < 0.0f) ? 8u : 0u;
+    const float mag = fabsf(value);
+    // Midpoints between [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+    uint8_t code;
+    if (mag <= 0.25f) code = 0u;
+    else if (mag <= 0.75f) code = 1u;
+    else if (mag <= 1.25f) code = 2u;
+    else if (mag <= 1.75f) code = 3u;
+    else if (mag <= 2.5f) code = 4u;
+    else if (mag <= 3.5f) code = 5u;
+    else if (mag <= 5.0f) code = 6u;
+    else code = 7u;
+    return static_cast<uint8_t>(code | sign);
+}
+
+template <typename SrcT>
+__global__ void nvfp4BlockScalePass1Kernel(const SrcT* __restrict__ w,
+                                           float* __restrict__ block_max_out,
+                                           uint32_t* __restrict__ global_max_bits,
+                                           int64_t num_blocks) {
+    const int64_t b = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    float local_scale = 0.0f;
+    if (b < num_blocks) {
+        const SrcT* base = w + b * kNvFp4BlockElems;
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kNvFp4BlockElems; ++i) {
+            amax = fmaxf(amax, fabsf(static_cast<float>(base[i])));
+        }
+        local_scale = fmaxf(amax / 6.0f, 1.17549435e-38f);
+        block_max_out[b] = local_scale;
+    }
+    // Warp-reduce before a single atomicMax per warp.
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_scale = fmaxf(local_scale,
+                            __shfl_down_sync(0xffffffffu, local_scale, offset));
+    }
+    if ((threadIdx.x & 31) == 0 && local_scale > 0.0f) {
+        atomicMax(global_max_bits, __float_as_uint(local_scale));
+    }
+}
+
+template <typename SrcT>
+__global__ void nvfp4PackPass2Kernel(const SrcT* __restrict__ w,
+                                     const float* __restrict__ raw_scales,
+                                     const float* __restrict__ global_scale,
+                                     uint8_t* __restrict__ packed,
+                                     uint8_t* __restrict__ e4m3_scales,
+                                     int64_t num_blocks) {
+    const int64_t b = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (b >= num_blocks) return;
+    const float gscale = fmaxf(__ldg(global_scale), 1.17549435e-38f);
+    const float norm_scale = raw_scales[b] / gscale;
+    const __nv_fp8_storage_t s_bits =
+        __nv_cvt_float_to_fp8(norm_scale, __NV_SATFINITE, __NV_E4M3);
+    e4m3_scales[b] = static_cast<uint8_t>(s_bits);
+    const float eff = fmaxf(nvFp4BlockScale(static_cast<uint8_t>(s_bits)) * gscale,
+                            1.17549435e-38f);
+    const float inv_eff = 1.0f / eff;
+
+    const SrcT* src = w + b * kNvFp4BlockElems;
+    uint8_t* dst = packed + b * (kNvFp4BlockElems / 2);
+#pragma unroll
+    for (int i = 0; i < kNvFp4BlockElems; i += 2) {
+        const uint8_t lo = encodeE2M1Scalar(static_cast<float>(src[i]) * inv_eff);
+        const uint8_t hi = encodeE2M1Scalar(static_cast<float>(src[i + 1]) * inv_eff);
+        dst[i >> 1] = static_cast<uint8_t>((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
+    }
+}
+
+std::tuple<Tensor, Tensor, Tensor> nvfp4PackCuda(const Tensor& weight) {
+    TP_CHECK(weight.dim() == 2 && weight.device().is_cuda(),
+             "_nvfp4_pack: expected 2-D CUDA weight");
+    const int64_t N = weight.size(0);
+    const int64_t K = weight.size(1);
+    TP_CHECK(K % (2 * kNvFp4BlockElems) == 0,
+             "_nvfp4_pack: K must be a multiple of 32");
+    const Tensor w = weight.contiguous();
+    const int64_t num_blocks = N * (K / kNvFp4BlockElems);
+    Tensor packed = Tensor::empty({N, K / 2}, DType::UInt8, w.device());
+    Tensor e4m3_scales =
+        Tensor::empty({N, K / kNvFp4BlockElems}, DType::Float8_e4m3fn, w.device());
+    Tensor global_scale = Tensor::zeros({1}, DType::Float32, w.device());
+    if (num_blocks == 0) {
+        return {packed, e4m3_scales, global_scale};
+    }
+    Tensor raw_scales = Tensor::empty({num_blocks}, DType::Float32, w.device());
+    constexpr int kThreads = 256;
+    const unsigned grid = static_cast<unsigned>((num_blocks + kThreads - 1) / kThreads);
+    cudaStream_t stream = getCurrentCUDAStream().stream();
+
+    auto launch = [&](auto tag) {
+        using SrcT = decltype(tag);
+        const auto* w_ptr = static_cast<const SrcT*>(w.data_ptr());
+        nvfp4BlockScalePass1Kernel<SrcT><<<grid, kThreads, 0, stream>>>(
+            w_ptr, raw_scales.data_ptr<float>(),
+            reinterpret_cast<uint32_t*>(global_scale.data_ptr()), num_blocks);
+        nvfp4PackPass2Kernel<SrcT><<<grid, kThreads, 0, stream>>>(
+            w_ptr, raw_scales.data_ptr<float>(), global_scale.data_ptr<float>(),
+            static_cast<uint8_t*>(packed.data_ptr()),
+            static_cast<uint8_t*>(e4m3_scales.data_ptr()), num_blocks);
+    };
+    if (w.dtype() == DType::BFloat16) launch(tensorplay::BFloat16{});
+    else if (w.dtype() == DType::Float16) launch(tensorplay::Half{});
+    else {
+        Tensor wf = w.dtype() == DType::Float32 ? w : w.to(DType::Float32).contiguous();
+        const auto* w_ptr = static_cast<const float*>(wf.data_ptr());
+        nvfp4BlockScalePass1Kernel<float><<<grid, kThreads, 0, stream>>>(
+            w_ptr, raw_scales.data_ptr<float>(),
+            reinterpret_cast<uint32_t*>(global_scale.data_ptr()), num_blocks);
+        nvfp4PackPass2Kernel<float><<<grid, kThreads, 0, stream>>>(
+            w_ptr, raw_scales.data_ptr<float>(), global_scale.data_ptr<float>(),
+            static_cast<uint8_t*>(packed.data_ptr()),
+            static_cast<uint8_t*>(e4m3_scales.data_ptr()), num_blocks);
+    }
+    const cudaError_t status = cudaGetLastError();
+    if (status != cudaSuccess) {
+        TP_THROW(RuntimeError, cudaGetErrorString(status));
+    }
+    return {packed, e4m3_scales, global_scale};
+}
+
+template <typename OutT>
+__global__ void nvfp4DequantKernel(const uint8_t* __restrict__ packed,
+                                   const uint8_t* __restrict__ e4m3_scales,
+                                   const float* __restrict__ global_scale,
+                                   OutT* __restrict__ out,
+                                   int64_t num_blocks) {
+    __shared__ float lut[16];
+    if (threadIdx.x < 16) {
+        const int code = threadIdx.x;
+        const float mag = nvFp4Magnitude(code & 7);
+        lut[code] = (code & 8) ? -mag : mag;
+    }
+    __syncthreads();
+
+    const int64_t b = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (b >= num_blocks) return;
+    const float eff = nvFp4BlockScale(e4m3_scales[b]) * __ldg(global_scale);
+    const uint2 raw = reinterpret_cast<const uint2*>(packed)[b];
+    const uint32_t words[2] = {raw.x, raw.y};
+    if constexpr (sizeof(OutT) == 2) {
+        OutT vals[16];
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const uint32_t word = words[w];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint8_t byte = static_cast<uint8_t>((word >> (8 * i)) & 0xffu);
+                vals[w * 8 + i * 2 + 0] = static_cast<OutT>(lut[byte & 0x0Fu] * eff);
+                vals[w * 8 + i * 2 + 1] = static_cast<OutT>(lut[byte >> 4] * eff);
+            }
+        }
+        const uint4* src_u4 = reinterpret_cast<const uint4*>(vals);
+        uint4* dst_u4 = reinterpret_cast<uint4*>(out) + b * 2;
+        dst_u4[0] = src_u4[0];
+        dst_u4[1] = src_u4[1];
+    } else {
+        OutT* dst = out + b * kNvFp4BlockElems;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const uint32_t word = words[w];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint8_t byte = static_cast<uint8_t>((word >> (8 * i)) & 0xffu);
+                dst[w * 8 + i * 2 + 0] = static_cast<OutT>(lut[byte & 0x0Fu] * eff);
+                dst[w * 8 + i * 2 + 1] = static_cast<OutT>(lut[byte >> 4] * eff);
+            }
+        }
+    }
+}
+
+Tensor nvfp4DequantCuda(const Tensor& packed, const Tensor& block_scales,
+                        const Tensor& global_scale, int64_t out_dtype_code) {
+    TP_CHECK(packed.dim() == 2 && block_scales.dim() == 2 && packed.device().is_cuda(),
+             "_nvfp4_dequant: expected 2-D CUDA tensors");
+    const int64_t N = packed.size(0);
+    const int64_t K = packed.size(1) * 2;
+    DType out_dtype = DType::Float32;
+    if (out_dtype_code == 1) out_dtype = DType::Float16;
+    else if (out_dtype_code == 2) out_dtype = DType::BFloat16;
+    Tensor out = Tensor::empty({N, K}, out_dtype, packed.device());
+    const int64_t num_blocks = N * (K / kNvFp4BlockElems);
+    if (num_blocks == 0) return out;
+    const Tensor p_c = packed.contiguous();
+    const Tensor s_c = block_scales.contiguous();
+    const Tensor g_c = global_scale.contiguous();
+    constexpr int kThreads = 256;
+    const unsigned grid = static_cast<unsigned>((num_blocks + kThreads - 1) / kThreads);
+    cudaStream_t stream = getCurrentCUDAStream().stream();
+    if (out_dtype == DType::BFloat16) {
+        nvfp4DequantKernel<tensorplay::BFloat16><<<grid, kThreads, 0, stream>>>(
+            static_cast<const uint8_t*>(p_c.data_ptr()),
+            static_cast<const uint8_t*>(s_c.data_ptr()),
+            g_c.data_ptr<float>(),
+            static_cast<tensorplay::BFloat16*>(out.data_ptr()), num_blocks);
+    } else if (out_dtype == DType::Float16) {
+        nvfp4DequantKernel<tensorplay::Half><<<grid, kThreads, 0, stream>>>(
+            static_cast<const uint8_t*>(p_c.data_ptr()),
+            static_cast<const uint8_t*>(s_c.data_ptr()),
+            g_c.data_ptr<float>(),
+            static_cast<tensorplay::Half*>(out.data_ptr()), num_blocks);
+    } else {
+        nvfp4DequantKernel<float><<<grid, kThreads, 0, stream>>>(
+            static_cast<const uint8_t*>(p_c.data_ptr()),
+            static_cast<const uint8_t*>(s_c.data_ptr()),
+            g_c.data_ptr<float>(),
+            out.data_ptr<float>(), num_blocks);
+    }
+    const cudaError_t status = cudaGetLastError();
+    if (status != cudaSuccess) {
+        TP_THROW(RuntimeError, cudaGetErrorString(status));
+    }
+    return out;
+}
+
 }  // namespace
 
 TENSORPLAY_LIBRARY_IMPL(CUDA, NvFp4Kernels) {
     m.impl("_nvfp4_gemv", nvfp4Gemv);
+    m.impl("_nvfp4_pack", nvfp4PackCuda);
+    m.impl("_nvfp4_dequant", nvfp4DequantCuda);
 }
 
 }  // namespace cuda

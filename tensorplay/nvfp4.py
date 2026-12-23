@@ -46,6 +46,14 @@ def pack_weight(weight):
     ``[out_features, reduction / 16]`` E4M3 and ``global_scale`` is a single
     float32 tensor on the same device.
     """
+    if (
+        isinstance(weight, tp.Tensor)
+        and weight.device.type == "cuda"
+        and weight.dim() == 2
+        and weight.shape[1] % (2 * BLOCK) == 0
+        and hasattr(tp._C, "_nvfp4_pack")
+    ):
+        return tp._C._nvfp4_pack(weight.detach().contiguous())
     if hasattr(weight, "detach"):
         device = weight.device
         source = weight.detach().float().cpu().numpy()

@@ -22,7 +22,7 @@ from ..comm_analysis import (
 from .utils import BitsetAncestors, _stable_topological_sort_region
 from ..compile_log import timed_block
 from ..compile_log import trace_structured
-from ....._higher_order_ops.utils import make_fx
+from ....._higher_order_ops.utils import make_graph
 from .....graph import Graph, GraphModule, Node
 from .....graph.traceback import NodeSource, NodeSourceAction
 from .....graph.experimental.sympy_functions import OrderedSet
@@ -42,7 +42,7 @@ def _resolve_group_name(group_name: Any) -> "GroupName":
     """Resolve group_name to a GroupName string.
 
     In compile-on-one-rank graphs, collective ops receive their
-    group_name argument as an FX Node reference (pointing to a
+    group_name argument as an Graph Node reference (pointing to a
     mesh_get_process_group call) rather than a string literal. For
     bucketing key purposes we resolve via the ProcessGroup stored in
     node.meta["val"].
@@ -1147,7 +1147,7 @@ def all_gather_merge_fn_to_trace_functional(
 
 
 def _trace(fn, inps) -> GraphModule:  # type: ignore[no-untyped-def]
-    with timed_block("fx.bucketing._trace"):
+    with timed_block("graph.bucketing._trace"):
         fake_mode = detect_fake_mode(inps)
         if fake_mode is None:
             raise AssertionError("expected a fake mode to be detected, got None")
@@ -1161,7 +1161,7 @@ def _trace(fn, inps) -> GraphModule:  # type: ignore[no-untyped-def]
             shape_env.ignorable_fresh_unbacked_symbols.clear()
         try:
             with fake_mode, disable_proxy_modes_tracing():
-                out = make_fx(fn)(*inps)
+                out = make_graph(fn)(*inps)
         finally:
             if shape_env is not None:
                 if pending_unbacked is None:
@@ -1197,7 +1197,7 @@ def _insert_fn_trace_before_node(  # type: ignore[no-untyped-def]
         (replacements, new_nodes): Dictionary mapping old to new nodes, and list of all newly inserted nodes
     """
     with timed_block(
-        "fx.bucketing._insert_fn_trace_before_node"):
+        "graph.bucketing._insert_fn_trace_before_node"):
         fn_gm = _trace(
             fn_to_trace,
             inps,
@@ -1326,7 +1326,7 @@ def process_collective_bucket(
         wait_insertion_point: If provided, move all nodes from wait() onwards to before this node
         extra_graph_inps: Additional non-tensor graph nodes to wire as traced
             inputs (appended after tensor inputs). Used for compile-on-one-rank
-            graphs where group_name is a Node reference that make_fx proxies
+            graphs where group_name is a Node reference that make_graph proxies
             as an opaque input.
 
     Returns:
@@ -1601,11 +1601,11 @@ def merge_reduce_scatter(
     Merges specified buckets of reduce_scatter to joint reduce_scatter.
     """
     mode = mode or _default_bucket_mode()
-    with timed_block("fx.bucketing.merge_reduce_scatter"):
+    with timed_block("graph.bucketing.merge_reduce_scatter"):
         trace_structured(
             "artifact",
             metadata_fn=lambda: {
-                "name": "fx_bucketing_passes_reduce_scatter_buckets",
+                "name": "graph_bucketing_passes_reduce_scatter_buckets",
                 "encoding": "string",
             },
             payload_fn=lambda: str(rs_buckets),
@@ -1626,11 +1626,11 @@ def merge_all_gather(
     Merges specified buckets of all_gather to joint all_gather.
     """
     mode = mode or _default_bucket_mode()
-    with timed_block("fx.bucketing.merge_all_gather"):
+    with timed_block("graph.bucketing.merge_all_gather"):
         trace_structured(
             "artifact",
             metadata_fn=lambda: {
-                "name": "fx_bucketing_passes_all_gather_buckets",
+                "name": "graph_bucketing_passes_all_gather_buckets",
                 "encoding": "string",
             },
             payload_fn=lambda: str(ag_buckets),

@@ -1,7 +1,7 @@
 """
 # Pattern Matcher
 
-The pattern matcher enables search/replace within an FX graph.
+The pattern matcher enables search/replace within an Graph IR.
 
 The main entrypoint to the pattern matcher is register_replacement(). Given a
 search function and a replacement function this will register a replacement with
@@ -70,7 +70,7 @@ from tensorplay._higher_order_ops._hop_base import (
     is_fake_tensor,
     maybe_get_fake_constant,
 )
-from tensorplay._higher_order_ops.utils import make_fx
+from tensorplay._higher_order_ops.utils import make_graph
 from tensorplay.graph.experimental.symbolic_shapes import guard_or_false
 from .sizevars import statically_known_true
 from tensorplay.graph.graph import _Namespace
@@ -1174,7 +1174,7 @@ class _TargetArgsExpr(_TargetExpr):
 
 class CallFunction(_TargetArgsExpr):
     """
-    Matches a call_function node in the FX graphs: `fns[i](*args, **kwargs)`
+    Matches a call_function node in the Graph IRs: `fns[i](*args, **kwargs)`
     """
 
     op = "call_function"
@@ -1182,7 +1182,7 @@ class CallFunction(_TargetArgsExpr):
 
 class CallMethod(_TargetArgsExpr):
     """
-    Matches a call_method node in the FX graphs: `fns[i].method(*args, **kwargs)`
+    Matches a call_method node in the Graph IRs: `fns[i].method(*args, **kwargs)`
     """
 
     op = "call_method"
@@ -1190,7 +1190,7 @@ class CallMethod(_TargetArgsExpr):
 
 class CallModule(_TargetArgsExpr):
     """
-    Matches a call_module node in the FX graphs: `module(*args, **kwargs)`
+    Matches a call_module node in the Graph IRs: `module(*args, **kwargs)`
     """
 
     op = "call_module"
@@ -1508,7 +1508,7 @@ class LoweringPatternEntry(PatternEntry):
 @dataclasses.dataclass
 class GraphPatternEntry(PatternEntry):
     """
-    A pattern that runs a function on the FX graph
+    A pattern that runs a function on the Graph IR
     """
 
     handler: Callable[..., Any]
@@ -2058,7 +2058,7 @@ def register_replacement(
 
             if not specific_pattern:
                 if sym_args:
-                    # AOT Autograd and make fx will dedupe symbolic shape size
+                    # AOT Autograd and make graph will dedupe symbolic shape size
                     # accesses of sym ints that appear as inputs
                     # We don't want the sym_size uses to interfere with pattern matching
                     # so we provide them as inputs.
@@ -2108,7 +2108,7 @@ def register_replacement(
                         log_trace_failure(search_fn, e)
                         return False
 
-                specific_pattern = fx_to_pattern(
+                specific_pattern = graph_to_pattern(
                     specific_graph,
                     argnames=specific_argnames,
                     exclusive_arg_names=exclusive_arg_names,
@@ -2386,7 +2386,7 @@ def gen_pattern_and_search_gm(
 
     search_gm = trace_fn(search_fn, flat_inputs, get_decomp_fn=get_decomp_fn)
     return (
-        fx_to_pattern(
+        graph_to_pattern(
             search_gm,
             ignore_types=(int, float, list, tp.device, tp.dtype),
             argnames=arg_info.flat_argnames,
@@ -2452,7 +2452,7 @@ def register_graph_pattern(
     prepend: bool = False,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """
-    Register a pattern that runs a function on the FX graph, allowing
+    Register a pattern that runs a function on the Graph IR, allowing
     custom transformation code.
     """
 
@@ -2467,7 +2467,7 @@ def register_graph_pattern(
     return decorator
 
 
-def is_start_of_fx_graph(graph: Any, node: Any) -> bool:
+def is_start_of_graph(graph: Any, node: Any) -> bool:
     # first node in the graph
     return node is next(iter(graph.nodes))
 
@@ -2508,7 +2508,7 @@ def same_mutation_regions(a: Any, b: Any) -> bool:
 
 def get_mutation_region_id(graph: Any, node: Any) -> int:
     n = node
-    while "mutation_region_id" not in n.meta and not is_start_of_fx_graph(graph, n):
+    while "mutation_region_id" not in n.meta and not is_start_of_graph(graph, n):
         n = n.prev
     mutation_region_id = n.meta.get("mutation_region_id", 0)
     while n is not node:
@@ -2672,7 +2672,7 @@ def _refresh_mutation_region_ids(
 
 def _wrap_bound_method(fn: Any, argnames: list[str]) -> Any:
     """
-    Wrap a bound method to remove 'self' from its signature for FX tracing.
+    Wrap a bound method to remove 'self' from its signature for Graph tracing.
     """
 
     def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -2688,7 +2688,7 @@ def _wrap_bound_method(fn: Any, argnames: list[str]) -> Any:
 
 class PatternMatcherPass:
     """
-    Registry of patterns to match and replace in FX graphs.
+    Registry of patterns to match and replace in Graph IRs.
     """
 
     def __init__(
@@ -2844,7 +2844,7 @@ def _not_implemented(*args: Any, **kwargs: Any) -> NoReturn:
     raise NotImplementedError
 
 
-def fx_to_pattern(
+def graph_to_pattern(
     gm: Any | Any,
     ignore_types: Sequence[type[Any]] = (),
     argnames: Sequence[str] = (),
@@ -2852,7 +2852,7 @@ def fx_to_pattern(
     exclusive_arg_names: Sequence[str] = (),
 ) -> PatternExpr:
     """
-    Convert an FX graph into a PatternExpr.  This is useful for simple
+    Convert an Graph IR into a PatternExpr.  This is useful for simple
     patterns that can only match single functions and fixed-length lists.
     """
     # scalar_workaround is a hack to capture dropout_p
@@ -2977,7 +2977,7 @@ def fwd_only(
     run_functional_passes: bool = True,
     get_decomp_fn: Callable[..., Any] = select_decomp_table,
 ) -> Any:
-    """Build a normalized inference graph, for use with fx_to_pattern"""
+    """Build a normalized inference graph, for use with graph_to_pattern"""
     from . import config as compiler_config
 
     # Patterns are device-agnostic templates traced with fixed example tensors, so the
@@ -2988,7 +2988,7 @@ def fwd_only(
         disable_proxy_modes_tracing(),
         preserve_node_meta(),
     ):
-        gm = make_fx(fn, get_decomp_fn(), tracing_mode="real")(*args)
+        gm = make_graph(fn, get_decomp_fn(), tracing_mode="real")(*args)
 
     from .graph_passes.post_grad import remove_noop_ops
 
@@ -2998,7 +2998,7 @@ def fwd_only(
         # NOTE: applying early_patterns to user patterns cause
         # duplicate patterns being found in vllm. Check
         # for more details.
-        # from .fx_passes.joint_graph import early_patterns
+        # from .graph_passes.joint_graph import early_patterns
         # early_patterns.apply(gm.graph)
 
         gm.graph.eliminate_dead_code()
@@ -3014,7 +3014,7 @@ def joint_fwd_bwd(
     *,
     get_decomp_fn: Callable[..., Any] = select_decomp_table,
 ) -> Any:
-    """Build a normalized training graph, for use with fx_to_pattern"""
+    """Build a normalized training graph, for use with graph_to_pattern"""
     gm: Any | None = None
 
     def record_joint_graph(
@@ -3100,7 +3100,7 @@ def stable_topological_sort(graph: Any) -> None:
 
 
 def init_once_fakemode(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """Wrapper around lazy init functions in fx_passes/"""
+    """Wrapper around lazy init functions in graph_passes/"""
 
     _fn_params = inspect.signature(fn).parameters
 

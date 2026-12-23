@@ -75,7 +75,9 @@ void transpose_copy_tiled(T* dst, const T* src, int64_t rows, int64_t cols) {
     constexpr int64_t block = 60;
     const int64_t tile_rows = (rows + block - 1) / block;
     const int64_t tile_cols = (cols + block - 1) / block;
-    parallel::parallel_for(0, tile_rows * tile_cols, 1,
+    const int64_t tile_grain =
+        std::max<int64_t>(1, parallel::GRAIN_SIZE / (block * block));
+    parallel::parallel_for(0, tile_rows * tile_cols, tile_grain,
         [=](int64_t begin, int64_t end) {
             alignas(64) T tile[block * block];
             for (int64_t tile_id = begin; tile_id < end; ++tile_id) {
@@ -198,7 +200,9 @@ void transpose_blocked_lda(T* dst, const T* src, int64_t rows, int64_t cols,
 #endif
     const int64_t tile_rows = (rows + block - 1) / block;
     const int64_t tile_cols = (cols + block - 1) / block;
-    parallel::parallel_for(0, tile_rows * tile_cols, 1,
+    const int64_t tile_grain =
+        std::max<int64_t>(1, parallel::GRAIN_SIZE / (block * block));
+    parallel::parallel_for(0, tile_rows * tile_cols, tile_grain,
         [=](int64_t begin, int64_t end) {
             alignas(64) T tile[block * block];
             for (int64_t tile_id = begin; tile_id < end; ++tile_id) {

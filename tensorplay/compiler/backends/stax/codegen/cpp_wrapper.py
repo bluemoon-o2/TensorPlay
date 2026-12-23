@@ -60,6 +60,13 @@ class CppWrapperCode:
     view_meta: dict[str, tuple[str, tuple[Any, ...], tuple[Any, ...], Any, Any]] = (
         field(default_factory=dict)
     )
+    #: Triton kernel definitions (name -> ``async_compile.triton(...)`` source)
+    #: compiled once when the wrapper module loads on CUDA.
+    triton_kernels: dict[str, str] = field(default_factory=dict)
+    #: Ordered list of Triton launch records referenced by index in C++.
+    triton_launches: list[dict[str, Any]] = field(default_factory=list)
+    #: True when the generated wrapper launches CUDA kernels or uses CUDA tensors.
+    uses_cuda: bool = False
 
 
 class _TpTensorBuffer(ctypes.Structure):
@@ -99,9 +106,16 @@ class CppWrapperModule:
     """
 
     def __init__(
-        self, call_fn: Any, wrapper_code: CppWrapperCode, so_path: str | None = None
+        self,
+        call_fn: Any,
+        wrapper_code: CppWrapperCode,
+        so_path: str | None = None,
+        call_stream_fn: Any = None,
+        set_triton_kernel_fn: Any = None,
     ) -> None:
         self._call_fn = call_fn
+        self._call_stream_fn = call_stream_fn
+        self._set_triton_kernel_fn = set_triton_kernel_fn
         #: The printed program this module was built from.  A deployment
         #: package is written from it, so it stays with the module rather
         #: than only in the code cache entry it was written to.
@@ -114,25 +128,69 @@ class CppWrapperModule:
         self._output_names = wrapper_code.output_names
         self._buffer_meta = wrapper_code.buffer_meta
         self._graph_input_names = wrapper_code.graph_input_names
-        #: Views the program reads or returns: the name they are called by,
-        #: the buffer they sit on, their shape, stride, offset and type.
         self._view_meta = wrapper_code.view_meta
-        #: The entry point's own table, built once and refilled per call.
+        self._uses_cuda = wrapper_code.uses_cuda
+        self._triton_kernels = wrapper_code.triton_kernels
+        self._triton_launches = wrapper_code.triton_launches
+        self._triton_ready = False
+        self._pinned_triton_kernels: list[Any] = []
         self._tensor_data: Any = None
-        #: The array the entry point reads symbolic sizes through.
         self._sizevars: Any = None
-        #: The descriptor arrays for each shape and stride seen so far.  A
-        #: region is handed the same shapes again and again, and building the
-        #: arrays costs more than the call itself on a small region, so each
-        #: distinct layout is built once and kept.
         self._layout_cache: dict[
             tuple[tuple[int, ...], tuple[int, ...]], tuple[Any, Any]
         ] = {}
-        #: What each buffer the module allocates looks like, settled once:
-        #: the shape and stride it is described by, and the type it holds.
-        #: The same buffers come back every call, so this is worked out here
-        #: rather than on every call.
+
+        # Map each symbolic sizevar symbol -> (input_idx, dim_idx) so dynamic
+        # shapes extract runtime dimensions in O(1) per call.
+        self._sizevar_index = wrapper_code.sizevar_index
+        self._sym_sources: list[tuple[int, int, int]] = []
+        self._sym_order: list[sympy.Symbol] = []
+        if self._sizevar_index:
+            sym_to_src: dict[sympy.Symbol, tuple[int, int]] = {}
+            for in_pos, in_name in enumerate(self._graph_input_names):
+                meta = self._buffer_meta.get(in_name)
+                if meta is None or meta[0] is None:
+                    continue
+                for dim_pos, dim_expr in enumerate(meta[0]):
+                    s_expr = sympy.sympify(dim_expr)
+                    if isinstance(s_expr, sympy.Symbol) and s_expr not in sym_to_src:
+                        sym_to_src[s_expr] = (in_pos, dim_pos)
+            all_syms: list[sympy.Symbol] = []
+            seen_syms: set[sympy.Symbol] = set()
+            for sym_key in self._sizevar_index:
+                for fs in sympy.sympify(sym_key).free_symbols:
+                    if fs not in seen_syms:
+                        seen_syms.add(fs)
+                        all_syms.append(fs)
+            for name, meta in self._buffer_meta.items():
+                if meta[0] is None:
+                    continue
+                for expr in (*meta[0], *meta[1]):
+                    for fs in sympy.sympify(expr).free_symbols:
+                        if fs not in seen_syms:
+                            seen_syms.add(fs)
+                            all_syms.append(fs)
+            self._sym_order = all_syms
+            for sv_pos, sym in enumerate(self._sym_order):
+                if sym in sym_to_src:
+                    in_pos, dim_pos = sym_to_src[sym]
+                    self._sym_sources.append((sv_pos, in_pos, dim_pos))
+            self._sizevar_evals: list[tuple[int, Any]] = []
+            for expr_key, sv_idx in self._sizevar_index.items():
+                s_expr = sympy.sympify(expr_key)
+                if isinstance(s_expr, sympy.Symbol) and s_expr in sym_to_src:
+                    in_pos, dim_pos = sym_to_src[s_expr]
+                    self._sizevar_evals.append(
+                        (sv_idx, ("dim", in_pos, dim_pos))
+                    )
+                else:
+                    fn = self._compile_sym_expr(s_expr)
+                    self._sizevar_evals.append((sv_idx, ("fn", fn)))
+        else:
+            self._sizevar_evals = []
+
         self._alloc_plan: dict[str, tuple[Any, ...]] = {}
+        self._dynamic_alloc_plan: dict[str, tuple[Any, ...]] = {}
         for name, meta in self._buffer_meta.items():
             if name in self._graph_input_names:
                 continue
@@ -142,12 +200,152 @@ class CppWrapperModule:
             try:
                 shape_i = tuple(int(s) for s in shape)
                 stride_i = tuple(int(s) for s in stride)
+                self._alloc_plan[name] = (shape_i, stride_i, dtype, device)
             except (TypeError, ValueError):
-                raise RuntimeError(
-                    "C++ wrapper does not support dynamic shapes for "
-                    f"buffer {name!r}"
-                ) from None
-            self._alloc_plan[name] = (shape_i, stride_i, dtype, device)
+                shape_fns = tuple(self._compile_sym_expr(sympy.sympify(s)) for s in shape)
+                stride_fns = tuple(self._compile_sym_expr(sympy.sympify(s)) for s in stride)
+                self._dynamic_alloc_plan[name] = (shape_fns, stride_fns, dtype, device)
+
+        self._has_dynamic = bool(self._dynamic_alloc_plan or self._sizevar_evals)
+        # Identify buffers that back any returned output (directly or through a view)
+        # so outputs always get fresh storage while pure internal scratch buffers can
+        # be reused on the same stream with zero per-call Python allocation overhead.
+        output_backed: set[str] = set(self._output_names)
+        changed = True
+        while changed:
+            changed = False
+            for vname, view in self._view_meta.items():
+                if vname in output_backed and view[0] not in output_backed:
+                    output_backed.add(view[0])
+                    changed = True
+        self._static_scratch_slots: list[tuple[str, int, tuple[int, ...], tuple[int, ...], Any, Any]] = []
+        self._static_output_slots: list[tuple[str, int, tuple[int, ...], tuple[int, ...], Any, Any]] = []
+        for name, (shape_i, stride_i, dtype, device) in self._alloc_plan.items():
+            idx = self._tensor_index.get(name)
+            if idx is None:
+                continue
+            entry = (name, idx, shape_i, stride_i, dtype, device)
+            if name in output_backed:
+                self._static_output_slots.append(entry)
+            else:
+                self._static_scratch_slots.append(entry)
+        self._scratch_tensors: dict[str, Any] = {}
+        self._dyn_scratch_cache: dict[tuple[str, tuple[int, ...]], Any] = {}
+        self._dyn_fast_cache: dict[tuple[int, ...], Any] = {}
+        self._last_input_meta: dict[int, tuple[int, tuple[int, ...], tuple[int, ...]]] = {}
+        self._dyn_output_backed = output_backed
+        self._dyn_alloc_entries: list[tuple[str, int, tuple[Any, ...], tuple[Any, ...], Any, Any, bool]] = [
+            (name, self._tensor_index[name], shape_fns, stride_fns, dtype, device, name in output_backed)
+            for name, (shape_fns, stride_fns, dtype, device) in self._dynamic_alloc_plan.items()
+            if name in self._tensor_index
+        ]
+        self._static_slots_initialized = False
+        self._input_slots: list[tuple[int, str, int | None]] = [
+            (i, name, self._tensor_index.get(name))
+            for i, name in enumerate(self._graph_input_names)
+        ]
+
+    def _compile_sym_expr(self, expr: sympy.Expr):
+        if expr.is_number:
+            val = int(expr)
+            return lambda _env, _v=val: _v
+        if isinstance(expr, sympy.Symbol):
+            idx = self._sym_order.index(expr) if expr in self._sym_order else -1
+            if idx >= 0:
+                return lambda env, _i=idx: env[_i]
+        syms = self._sym_order
+        if not syms:
+            val = int(expr)
+            return lambda _env, _v=val: _v
+        # Direct indexed expression (no inner lambda allocation per call!)
+        code = str(expr)
+        for i, s in sorted(enumerate(syms), key=lambda kv: -len(str(kv[1]))):
+            code = re.sub(rf"\b{re.escape(str(s))}\b", f"_e[{i}]", code)
+        env_ns = {"Max": max, "Min": min, "Mod": lambda a, b: a % b, "FloorDiv": lambda a, b: a // b}
+        return eval(f"lambda _e: int({code})", env_ns)
+
+    def _prepare_triton_kernels(self, tensors: dict[str, Any], sym_env: list[int]) -> None:
+        if self._triton_ready:
+            return
+        if not self._triton_launches:
+            self._triton_ready = True
+            return
+        from ..async_compile import AsyncCompile
+
+        ac = AsyncCompile()
+        ns: dict[str, Any] = {"async_compile": ac}
+        compiled_map: dict[str, Any] = {}
+        for kname, kbody in self._triton_kernels.items():
+            compiled_map[kname] = eval(kbody, ns)
+        ac.wait(compiled_map)
+
+        for launch in self._triton_launches:
+            k_idx = launch["idx"]
+            kname = launch["kernel_name"]
+            kobj = compiled_map[kname]
+            # Compile/autotune once on the first call using real tensor shapes
+            if not getattr(kobj, "compile_results", None):
+                kobj.precompile()
+            if len(kobj.launchers) > 1:
+                # Run autotuning once with real buffers to pick the fastest config
+                sample_args = []
+                for spec in launch["args"]:
+                    if spec["kind"] == "ptr":
+                        sample_args.append(tensors[spec["name"]])
+                    else:
+                        sample_args.append(int(self._eval_launch_arg(spec, sym_env)))
+                dev = next(
+                    (t.device for t in sample_args if isinstance(t, tp.Tensor)),
+                    tp.device("cuda", 0),
+                )
+                raw_stream = tp._C._cuda_getCurrentRawStream(dev.index or 0)
+                kobj.run(*sample_args, stream=raw_stream)
+            cr = kobj.compile_results[0]
+            kernel = cr.kernel
+            kernel._init_handles()
+            meta = kernel.metadata
+            num_warps = int(meta.num_warps)
+            block_x = num_warps * 32
+            shared = int(getattr(kernel, "shared", getattr(meta, "shared", 0)))
+            g_scratch = getattr(meta, "global_scratch_size", None)
+            p_scratch = getattr(meta, "profile_scratch_size", None)
+            extra_null = (1 if g_scratch is not None else 0) + (
+                1 if p_scratch is not None else 0
+            )
+            # Determine which user arguments are live in the compiled CUBIN
+            sig = kernel.src.signature
+            sig_values = list(sig.values())
+            live_mask = 0
+            for pos in range(len(launch["args"])):
+                if pos < len(sig_values) and sig_values[pos] != "constexpr":
+                    live_mask |= 1 << pos
+            cfg_kwargs = getattr(cr.config, "kwargs", {}) or {}
+            xblock = int(cfg_kwargs.get("XBLOCK", cfg_kwargs.get("BLOCK_M", 1)))
+            yblock = int(cfg_kwargs.get("YBLOCK", cfg_kwargs.get("BLOCK_N", 1)))
+            zblock = int(cfg_kwargs.get("ZBLOCK", 1))
+            self._set_triton_kernel_fn(
+                int(k_idx),
+                ctypes.c_void_p(int(kernel.function)),
+                ctypes.c_uint(block_x),
+                ctypes.c_uint(shared),
+                ctypes.c_uint64(live_mask),
+                ctypes.c_int(extra_null),
+                ctypes.c_int(xblock),
+                ctypes.c_int(yblock),
+                ctypes.c_int(zblock),
+            )
+            # Keep the CompiledKernel & CachingAutotuner alive so CUmodule stays loaded
+            self._pinned_triton_kernels.append((kobj, kernel))
+        self._triton_ready = True
+
+    def _eval_launch_arg(self, spec: dict[str, Any], sym_env: list[int]) -> int:
+        if "const" in spec:
+            return int(spec["const"])
+        fn = spec.get("_fn")
+        if fn is None:
+            fn = self._compile_sym_expr(sympy.sympify(spec["expr"]))
+            spec["_fn"] = fn
+        return int(fn(sym_env))
 
     # -- what the module was built from --------------------------------------
     #
@@ -191,22 +389,17 @@ class CppWrapperModule:
         return list(self._view_meta)
 
     def _layout_arrays(self, sizes, strides) -> tuple[Any, Any]:
-        """The descriptor arrays for one shape and stride, built once.
-
-        The entry point reads each buffer's shape and stride through arrays,
-        and a region is called with the same shapes again and again.  Building
-        them per call costs more than a small region takes to run, so each
-        distinct pair is built on first use and kept for the rest of the
-        module's life.
-        """
-
         key = (tuple(sizes), tuple(strides))
         found = self._layout_cache.get(key)
         if found is None:
             dim = len(key[0])
+            s_arr = (ctypes.c_int64 * max(dim, 1))(*key[0])
+            st_arr = (ctypes.c_int64 * max(dim, 1))(*key[1])
             found = (
-                (ctypes.c_int64 * max(dim, 1))(*key[0]),
-                (ctypes.c_int64 * max(dim, 1))(*key[1]),
+                s_arr,
+                st_arr,
+                ctypes.cast(s_arr, ctypes.POINTER(ctypes.c_int64)),
+                ctypes.cast(st_arr, ctypes.POINTER(ctypes.c_int64)),
             )
             self._layout_cache[key] = found
         return found
@@ -220,14 +413,12 @@ class CppWrapperModule:
         dtype: Any,
         device_type: str,
     ) -> None:
-        size_arr, stride_arr = self._layout_arrays(sizes, strides)
+        _, _, size_ptr, stride_ptr = self._layout_arrays(sizes, strides)
         buf.data = ctypes.c_void_p(data_ptr)
-        buf.sizes = ctypes.cast(size_arr, ctypes.POINTER(ctypes.c_int64))
-        buf.strides = ctypes.cast(stride_arr, ctypes.POINTER(ctypes.c_int64))
+        buf.sizes = size_ptr
+        buf.strides = stride_ptr
         buf.dim = len(sizes)
         buf.dtype = int(dtype)
-        # A device arrives either as itself or as the name of its kind; what
-        # the entry point reads is the kind.
         buf.device_type = _DEVICE_TYPE_TO_INT.get(
             getattr(device_type, "type", device_type), 10
         )
@@ -241,91 +432,245 @@ class CppWrapperModule:
         # The table itself and the size array are the same size on every call,
         # so they are built once and refilled rather than rebuilt.
         if self._tensor_data is None:
-            self._tensor_data = (_TpTensorBuffer * self._num_tensors)()
+            self._tensor_data = (_TpTensorBuffer * max(self._num_tensors, 1))()
         tensor_data = self._tensor_data
         if self._sizevars is None:
-            self._sizevars = (ctypes.c_long * self._num_sizevars)()
-        # Every slot that holds storage, by name: what the caller supplied,
-        # what was allocated here, and the views that share one of those.
-        tensors: dict[str, Any] = {}
-        for name, tensor in zip(self._graph_input_names, args):
-            tensors[name] = tensor
-            idx = self._tensor_index.get(name)
-            if idx is None:
-                continue
-            buf = _TpTensorBuffer()
-            self._fill_buffer(
-                buf,
-                tensor.data_ptr(),
-                tuple(int(s) for s in tensor.shape),
-                tuple(int(s) for s in tensor.stride()),
-                tensor.dtype,
-                tensor.device.type,
-            )
-            tensor_data[idx] = buf
+            self._sizevars = (ctypes.c_long * max(self._num_sizevars, 1))()
 
-        allocated: dict[str, Any] = {}
-        for name, (shape_i, stride_i, dtype, device) in self._alloc_plan.items():
-            idx = self._tensor_index.get(name)
+        sym_env: list[int] = [0] * len(self._sym_order)
+        if self._sym_sources:
+            for sv_pos, in_pos, dim_pos in self._sym_sources:
+                sym_env[sv_pos] = int(args[in_pos].shape[dim_pos])
+
+        # Fast path for repeated dynamic shape signatures (e.g. varying batch
+        # sizes without recompiling): reuses pre-filled descriptor tables,
+        # pre-allocated internal scratch buffers, and pre-computed sizevars.
+        if self._has_dynamic and not self._view_meta and self._triton_ready:
+            sym_key = tuple(sym_env)
+            cached_plan = self._dyn_fast_cache.get(sym_key)
+            if cached_plan is not None:
+                c_td, c_sv, c_out_specs, c_cuda_dev = cached_plan
+                for in_pos, _, idx in self._input_slots:
+                    if idx is not None:
+                        c_td[idx].data = args[in_pos].data_ptr()
+                out_map: dict[str, Any] = {}
+                for name, idx, shape_i, stride_i, dtype, device in c_out_specs:
+                    t_out = tp.empty_strided(shape_i, stride_i, dtype=dtype, device=device)
+                    out_map[name] = t_out
+                    c_td[idx].data = t_out.data_ptr()
+                if self._uses_cuda and self._call_stream_fn is not None:
+                    raw_stream = tp._C._cuda_getCurrentRawStream(c_cuda_dev)
+                    self._call_stream_fn(c_td, c_sv, ctypes.c_void_p(raw_stream))
+                else:
+                    self._call_fn(c_td, c_sv)
+                return tuple(
+                    out_map[name] if name in out_map else args[self._graph_input_names.index(name)]
+                    for name in self._output_names
+                )
+
+        if self._sizevar_evals:
+            sizevars = self._sizevars
+            for sv_idx, kind_spec in self._sizevar_evals:
+                if kind_spec[0] == "dim":
+                    sizevars[sv_idx] = int(args[kind_spec[1]].shape[kind_spec[2]])
+                else:
+                    sizevars[sv_idx] = int(kind_spec[1](sym_env))
+
+        tensors: dict[str, Any] = {}
+        cuda_dev_idx = 0
+        if not self._has_dynamic and not self._view_meta and self._static_slots_initialized:
+            # Ultra-fast static path: descriptor layouts and internal scratch
+            # buffers are already populated; only update input/output pointers.
+            for in_pos, name, idx in self._input_slots:
+                tensor = args[in_pos]
+                tensors[name] = tensor
+                if idx is not None:
+                    tensor_data[idx].data = tensor.data_ptr()
+            for name, idx, shape_i, stride_i, dtype, device in self._static_output_slots:
+                t_alloc = tp.empty_strided(shape_i, stride_i, dtype=dtype, device=device)
+                tensors[name] = t_alloc
+                tensor_data[idx].data = t_alloc.data_ptr()
+            if self._uses_cuda:
+                for in_pos, _, _ in self._input_slots:
+                    dev = args[in_pos].device
+                    if dev.type == "cuda":
+                        cuda_dev_idx = dev.index or 0
+                        break
+                raw_stream = tp._C._cuda_getCurrentRawStream(cuda_dev_idx)
+                self._call_stream_fn(
+                    tensor_data, self._sizevars, ctypes.c_void_p(raw_stream)
+                )
+            else:
+                self._call_fn(tensor_data, self._sizevars)
+            return tuple(tensors[name] for name in self._output_names)
+
+        for in_pos, name, idx in self._input_slots:
+            tensor = args[in_pos]
+            tensors[name] = tensor
+            if self._uses_cuda and tensor.device.type == "cuda":
+                cuda_dev_idx = tensor.device.index or 0
             if idx is None:
                 continue
-            if name not in allocated:
-                # A buffer the module hands back is a fresh allocation every
-                # time: two calls that overlap would otherwise share one
-                # answer between them.
-                allocated[name] = tp.empty_strided(
-                    shape_i, stride_i, dtype=dtype, device=device
+            dptr = tensor.data_ptr()
+            shp = tuple(tensor.shape)
+            strd = tuple(tensor.stride())
+            prev = self._last_input_meta.get(idx)
+            if prev is not None and prev[1] == shp and prev[2] == strd:
+                if prev[0] != dptr:
+                    tensor_data[idx].data = dptr
+                    self._last_input_meta[idx] = (dptr, shp, strd)
+            else:
+                self._fill_buffer(
+                    tensor_data[idx],
+                    dptr,
+                    shp,
+                    strd,
+                    tensor.dtype,
+                    tensor.device.type,
                 )
-            tensors[name] = allocated[name]
-            buf = _TpTensorBuffer()
+                self._last_input_meta[idx] = (dptr, shp, strd)
+
+        for name, idx, shape_i, stride_i, dtype, device in self._static_scratch_slots:
+            t_alloc = self._scratch_tensors.get(name)
+            if t_alloc is None:
+                t_alloc = tp.empty_strided(shape_i, stride_i, dtype=dtype, device=device)
+                self._scratch_tensors[name] = t_alloc
+                self._fill_buffer(
+                    tensor_data[idx],
+                    t_alloc.data_ptr(),
+                    shape_i,
+                    stride_i,
+                    dtype,
+                    device,
+                )
+            tensors[name] = t_alloc
+
+        for name, idx, shape_i, stride_i, dtype, device in self._static_output_slots:
+            t_alloc = tp.empty_strided(shape_i, stride_i, dtype=dtype, device=device)
+            tensors[name] = t_alloc
             self._fill_buffer(
-                buf,
-                allocated[name].data_ptr(),
+                tensor_data[idx],
+                t_alloc.data_ptr(),
                 shape_i,
                 stride_i,
                 dtype,
                 device,
             )
-            tensor_data[idx] = buf
 
-        # A view owns no storage: it is the same bytes read as another shape.
-        # The kernel was written against the view's own layout, so what it
-        # needs is the address the view's first element sits at, and the layout
-        # it was given.  A view may itself sit on a view, so these are settled
-        # in passes until every one has found storage to sit on.
-        pending = dict(self._view_meta)
-        while pending:
-            settled = False
-            for name, view in list(pending.items()):
-                base, size, stride, offset, dtype = view
-                base_tensor = tensors.get(base)
-                if base_tensor is None:
-                    continue
-                idx = self._tensor_index.get(name)
-                if idx is not None:
-                    buf = _TpTensorBuffer()
-                    self._fill_buffer(
-                        buf,
-                        base_tensor.data_ptr()
-                        + int(offset) * int(dtype.itemsize),
-                        size,
-                        stride,
-                        dtype,
-                        base_tensor.device.type,
-                    )
-                    tensor_data[idx] = buf
-                seen = tp.as_strided(base_tensor, size, stride, int(offset))
-                if base_tensor.dtype != dtype:
-                    seen = seen.view(dtype)
-                tensors[name] = seen
-                del pending[name]
-                settled = True
-            if not settled:
-                raise RuntimeError(
-                    f"view {min(pending)!r} sits on storage nothing provides"
+        if self._dyn_alloc_entries:
+            for name, idx, shape_fns, stride_fns, dtype, device, is_out in self._dyn_alloc_entries:
+                shape_i = tuple(fn(sym_env) for fn in shape_fns)
+                stride_i = tuple(fn(sym_env) for fn in stride_fns)
+                if not is_out:
+                    ckey = (name, shape_i)
+                    t_alloc = self._dyn_scratch_cache.get(ckey)
+                    if t_alloc is None:
+                        t_alloc = tp.empty_strided(shape_i, stride_i, dtype=dtype, device=device)
+                        if len(self._dyn_scratch_cache) < 64:
+                            self._dyn_scratch_cache[ckey] = t_alloc
+                else:
+                    t_alloc = tp.empty_strided(shape_i, stride_i, dtype=dtype, device=device)
+                tensors[name] = t_alloc
+                self._fill_buffer(
+                    tensor_data[idx],
+                    t_alloc.data_ptr(),
+                    shape_i,
+                    stride_i,
+                    dtype,
+                    device,
                 )
 
-        self._call_fn(tensor_data, self._sizevars)
+        if self._view_meta:
+            pending = dict(self._view_meta)
+            while pending:
+                settled = False
+                for name, view in list(pending.items()):
+                    base, size, stride, offset, dtype = view
+                    base_tensor = tensors.get(base)
+                    if base_tensor is None:
+                        continue
+                    size_i = tuple(
+                        int(s) if isinstance(s, int) or getattr(s, "is_number", False)
+                        else int(self._compile_sym_expr(sympy.sympify(s))(sym_env))
+                        for s in size
+                    )
+                    stride_i = tuple(
+                        int(s) if isinstance(s, int) or getattr(s, "is_number", False)
+                        else int(self._compile_sym_expr(sympy.sympify(s))(sym_env))
+                        for s in stride
+                    )
+                    off_i = (
+                        int(offset)
+                        if isinstance(offset, int) or getattr(offset, "is_number", False)
+                        else int(self._compile_sym_expr(sympy.sympify(offset))(sym_env))
+                    )
+                    idx = self._tensor_index.get(name)
+                    if idx is not None:
+                        self._fill_buffer(
+                            tensor_data[idx],
+                            base_tensor.data_ptr() + off_i * int(dtype.itemsize),
+                            size_i,
+                            stride_i,
+                            dtype,
+                            base_tensor.device.type,
+                        )
+                    seen = tp.as_strided(base_tensor, size_i, stride_i, off_i)
+                    if base_tensor.dtype != dtype:
+                        seen = seen.view(dtype)
+                    tensors[name] = seen
+                    del pending[name]
+                    settled = True
+                if not settled:
+                    raise RuntimeError(
+                        f"view {min(pending)!r} sits on storage nothing provides"
+                    )
+
+        if self._uses_cuda and not self._triton_ready:
+            self._prepare_triton_kernels(tensors, sym_env)
+
+        if not self._has_dynamic and not self._view_meta:
+            self._static_slots_initialized = True
+        elif (
+            self._has_dynamic
+            and not self._view_meta
+            and self._triton_ready
+            and len(self._dyn_fast_cache) < 64
+        ):
+            sym_key = tuple(sym_env)
+            if sym_key not in self._dyn_fast_cache:
+                c_td = (_TpTensorBuffer * max(self._num_tensors, 1))()
+                ctypes.memmove(c_td, tensor_data, ctypes.sizeof(c_td))
+                c_sv = (ctypes.c_long * max(self._num_sizevars, 1))()
+                ctypes.memmove(c_sv, self._sizevars, ctypes.sizeof(c_sv))
+                c_out_specs = []
+                for name, idx, shape_i, stride_i, dtype, device in self._static_output_slots:
+                    c_out_specs.append((name, idx, shape_i, stride_i, dtype, device))
+                for name, idx, shape_fns, stride_fns, dtype, device, is_out in self._dyn_alloc_entries:
+                    if is_out:
+                        c_out_specs.append(
+                            (
+                                name,
+                                idx,
+                                tuple(fn(sym_env) for fn in shape_fns),
+                                tuple(fn(sym_env) for fn in stride_fns),
+                                dtype,
+                                device,
+                            )
+                        )
+                self._dyn_fast_cache[sym_key] = (
+                    c_td,
+                    c_sv,
+                    c_out_specs,
+                    cuda_dev_idx,
+                )
+
+        if self._uses_cuda and self._call_stream_fn is not None:
+            raw_stream = tp._C._cuda_getCurrentRawStream(cuda_dev_idx)
+            self._call_stream_fn(
+                tensor_data, self._sizevars, ctypes.c_void_p(raw_stream)
+            )
+        else:
+            self._call_fn(tensor_data, self._sizevars)
 
         outputs = []
         for name in self._output_names:
@@ -341,30 +686,33 @@ class CppWrapperModule:
 _DISPATCH_BINARY_TEMPLATE = (
     "tensorplay::DispatchStub<tensorplay::Tensor, "
     "const tensorplay::Tensor&, const tensorplay::Tensor&>::call("
-    'tensorplay::Dispatcher::singleton().findHandle("{op}"), '
-    "tensorplay::DispatchKey::CPU, {0}, {1})"
+    'TP_CACHED_HANDLE("{op}"), '
+    "tp_dispatch_key({0}), {0}, {1})"
+)
+
+_DISPATCH_BINARY_OUT_TEMPLATE = (
+    "OUT::tensorplay::DispatchStub<tensorplay::Tensor&, "
+    "const tensorplay::Tensor&, const tensorplay::Tensor&, tensorplay::Tensor&>::call("
+    'TP_CACHED_HANDLE("{op}.out"), '
+    "tp_dispatch_key({0}), {0}, {1}, {out0})"
 )
 
 _DISPATCH_UNARY_TEMPLATE = (
     "tensorplay::DispatchStub<tensorplay::Tensor, "
     "const tensorplay::Tensor&>::call("
-    'tensorplay::Dispatcher::singleton().findHandle("{op}"), '
-    "tensorplay::DispatchKey::CPU, {0})"
+    'TP_CACHED_HANDLE("{op}"), '
+    "tp_dispatch_key({0}), {0})"
 )
 
 _DISPATCH_LINEAR_TEMPLATE = (
-    "tensorplay::DispatchStub<tensorplay::Tensor, "
-    "const tensorplay::Tensor&, const tensorplay::Tensor&, "
-    "const std::optional<tensorplay::Tensor>&>::call("
-    'tensorplay::Dispatcher::singleton().findHandle("linear"), '
-    "tensorplay::DispatchKey::CPU, {0}, {1}, {2})"
+    "OUT::tp_fast_linear_out({0}, {1}, {2}, {out0})"
 )
 
 #: The same call without the optional argument: what goes in its place is
 #: written as one of the literals, so the form is the same shape of call with a
 #: different argument where the absent one would be.
-_DISPATCH_LINEAR_NO_BIAS_TEMPLATE = _DISPATCH_LINEAR_TEMPLATE.replace(
-    "{2})", "{s0})"
+_DISPATCH_LINEAR_NO_BIAS_TEMPLATE = (
+    "OUT::tp_fast_linear_out({0}, {1}, {s0}, {out0})"
 )
 
 _CONVOLUTION_DISPATCH = (
@@ -375,7 +723,7 @@ _CONVOLUTION_DISPATCH = (
     "const std::vector<int64_t>&, bool, const std::vector<int64_t>&, "
     "int64_t>::call("
     'tensorplay::Dispatcher::singleton().findHandle("convolution"), '
-    "tensorplay::DispatchKey::CPU, "
+    "tp_dispatch_key({0}), "
 )
 
 #: A convolution, and the same call with the bias written where it stands
@@ -393,8 +741,8 @@ _EXTERN_KERNEL_SHIMS: dict[str, tuple[str, str]] = {
         "tp_cpu_matmul",
         _DISPATCH_BINARY_TEMPLATE.replace("{op}", "matmul"),
     ),
-    "mm": ("tp_cpu_mm", _DISPATCH_BINARY_TEMPLATE.replace("{op}", "mm")),
-    "bmm": ("tp_cpu_bmm", _DISPATCH_BINARY_TEMPLATE.replace("{op}", "bmm")),
+    "mm": ("tp_cpu_mm", _DISPATCH_BINARY_OUT_TEMPLATE.replace("{op}", "mm")),
+    "bmm": ("tp_cpu_bmm", _DISPATCH_BINARY_OUT_TEMPLATE.replace("{op}", "bmm")),
     "mul": ("tp_cpu_mul", "({0} * {1})"),
     "add": ("tp_cpu_add", "({0} + {1})"),
     "sub": ("tp_cpu_sub", "({0} - {1})"),
@@ -616,12 +964,12 @@ _EXTERN_KERNEL_LITERAL_SHIMS: dict[
 ] = {
     "addmm": (
         "tp_cpu_addmm",
-        "tensorplay::DispatchStub<tensorplay::Tensor, const tensorplay::Tensor&, "
+        "OUT::tensorplay::DispatchStub<tensorplay::Tensor&, const tensorplay::Tensor&, "
         "const tensorplay::Tensor&, const tensorplay::Tensor&, "
-        "const tensorplay::Scalar&, const tensorplay::Scalar&>::call("
-        'tensorplay::Dispatcher::singleton().findHandle("addmm"), '
-        "tensorplay::DispatchKey::CPU, {0}, {1}, {2}, "
-        "tensorplay::Scalar({s0}), tensorplay::Scalar({s1}))",
+        "const tensorplay::Scalar&, const tensorplay::Scalar&, tensorplay::Tensor&>::call("
+        'tensorplay::Dispatcher::singleton().findHandle("addmm.out"), '
+        "tp_dispatch_key({0}), {0}, {1}, {2}, "
+        "tensorplay::Scalar({s0}), tensorplay::Scalar({s1}), {out0})",
         (("beta", "real"), ("alpha", "real")),
     ),
     # A batch of products, all added onto one value: the two numbers that
@@ -1251,21 +1599,20 @@ def _build_extern_shim_impl(
         + ", ".join(f"t{i}" for i in range(n_tensors))
         + "}"
     )
+    is_out_direct = template.startswith("OUT::")
+    if is_out_direct:
+        template = template[5:]
+        lines.append("tensorplay::Tensor out_t0 = tp_buffer_to_tensor(*out0);")
+        substitutions["out0"] = "out_t0"
     expr = template.format(
         *[f"t{i}" for i in range(n_tensors)], **substitutions
     )
-    if n_outputs == 1:
+    if is_out_direct:
+        lines.append(f"{expr};")
+    elif n_outputs == 1:
         lines.append(f"tensorplay::Tensor result = {expr};")
-        # The call's result is written into the buffer it belongs in.  The
-        # copy is by value rather than by bytes because neither side is
-        # necessarily laid out the obvious way: a contraction answers in the
-        # order that suits it, and the buffer it belongs in is described by
-        # its own shape and stride.
         lines.append("tp_buffer_to_tensor(*out0).copy_(result);")
     else:
-        # An operation that answers with several results answers with them
-        # together, so what is copied is each part of what came back, in the
-        # order the operation answers.
         lines.append(f"auto result = {expr};")
         for i in range(n_outputs):
             lines.append(
@@ -1337,6 +1684,9 @@ class CppWrapperCodegen(PythonWrapperCodegen):
 
         #: Names of the graph outputs, in return order.
         self.output_names: list[str] = []
+        self._triton_kernels: dict[str, str] = {}
+        self._triton_launches: list[dict[str, Any]] = []
+        self._uses_cuda: bool = False
 
     # -- argument/state plumbing ----------------------------------------
 
@@ -1462,7 +1812,9 @@ class CppWrapperCodegen(PythonWrapperCodegen):
         self.header.splice('#include "Tensor.h"')
         self.header.splice("#include <cstring>")
         self.header.splice("#include <cstdio>")
+        self.header.splice("#include <cstdint>")
         self.header.splice("#include <vector>")
+        self.header.splice("#include <dlfcn.h>")
         self.header.writeline("")
         self.header.splice(
             """
@@ -1475,12 +1827,58 @@ class CppWrapperCodegen(PythonWrapperCodegen):
                 int32_t device_type;
             };
 
+            struct TpCudaDeviceGuard {
+                explicit TpCudaDeviceGuard(int) {}
+            };
+
+            struct TpCudaStreamGuard {
+                explicit TpCudaStreamGuard(void*) {}
+            };
+
+            static inline tensorplay::DispatchKey tp_dispatch_key(const tensorplay::Tensor& t) {
+                return t.device().type() == tensorplay::DeviceType::CUDA
+                    ? tensorplay::DispatchKey::CUDA
+                    : tensorplay::DispatchKey::CPU;
+            }
+
+            #define TP_CACHED_HANDLE(op) ([]() -> const tensorplay::OperatorHandle& { \
+                static const auto _h = tensorplay::Dispatcher::singleton().findHandle(op); \
+                return _h; \
+            }())
+
+            static inline void tp_fast_linear_out(
+                const tensorplay::Tensor& x,
+                const tensorplay::Tensor& w,
+                const std::optional<tensorplay::Tensor>& bias,
+                tensorplay::Tensor& out) {
+                if (x.dim() == 2 && w.dim() == 2) {
+                    auto wt = w.t();
+                    if (!bias.has_value()) {
+                        static const auto h_mm = tensorplay::Dispatcher::singleton().findHandle("mm.out");
+                        tensorplay::DispatchStub<tensorplay::Tensor&, const tensorplay::Tensor&, const tensorplay::Tensor&, tensorplay::Tensor&>::call(
+                            h_mm, tp_dispatch_key(x), x, wt, out);
+                        return;
+                    }
+                    static const auto h_addmm = tensorplay::Dispatcher::singleton().findHandle("addmm.out");
+                    tensorplay::DispatchStub<tensorplay::Tensor&, const tensorplay::Tensor&, const tensorplay::Tensor&, const tensorplay::Tensor&, const tensorplay::Scalar&, const tensorplay::Scalar&, tensorplay::Tensor&>::call(
+                        h_addmm, tp_dispatch_key(x), *bias, x, wt, tensorplay::Scalar(1), tensorplay::Scalar(1), out);
+                    return;
+                }
+                static const auto h_lin = tensorplay::Dispatcher::singleton().findHandle("linear");
+                auto res = tensorplay::DispatchStub<tensorplay::Tensor, const tensorplay::Tensor&, const tensorplay::Tensor&, const std::optional<tensorplay::Tensor>&>::call(
+                    h_lin, tp_dispatch_key(x), x, w, bias);
+                out.copy_(res);
+            }
+
             static tensorplay::Tensor tp_buffer_to_tensor(const TpTensorBuffer& buf) {
                 std::vector<int64_t> sizes(buf.sizes, buf.sizes + buf.dim);
                 std::vector<int64_t> strides(buf.strides, buf.strides + buf.dim);
                 int64_t numel = 1;
                 for (int64_t s : sizes) numel *= s;
-                tensorplay::Device dev(static_cast<tensorplay::DeviceType>(buf.device_type));
+                auto dev_type = static_cast<tensorplay::DeviceType>(buf.device_type);
+                tensorplay::Device dev(
+                    dev_type,
+                    dev_type == tensorplay::DeviceType::CUDA ? 0 : -1);
                 tensorplay::Storage storage(
                     tensorplay::DataPtr(buf.data, tensorplay::deleteNothing, dev),
                     numel * tensorplay::elementSize(static_cast<tensorplay::ScalarType>(buf.dtype)),
@@ -1488,6 +1886,75 @@ class CppWrapperCodegen(PythonWrapperCodegen):
                 return tensorplay::Tensor(
                     storage, sizes, strides,
                     static_cast<tensorplay::ScalarType>(buf.dtype), 0);
+            }
+
+            struct TpTritonKernel {
+                void* func;
+                unsigned block_x;
+                unsigned shared_mem;
+                uint64_t live_mask;
+                int extra_null_args;
+                int xblock;
+                int yblock;
+                int zblock;
+            };
+
+            static constexpr int kMaxTritonKernels = 256;
+            static TpTritonKernel g_triton_kernels[kMaxTritonKernels];
+
+            extern "C" void tp_set_triton_kernel(
+                int idx, void* func, unsigned block_x, unsigned shared_mem,
+                uint64_t live_mask, int extra_null_args,
+                int xblock, int yblock, int zblock) {
+                if (idx >= 0 && idx < kMaxTritonKernels) {
+                    g_triton_kernels[idx] = {
+                        func, block_x, shared_mem, live_mask,
+                        extra_null_args, xblock, yblock, zblock
+                    };
+                }
+            }
+
+            using TpCuLaunchKernelFn = int (*)(
+                void*, unsigned, unsigned, unsigned,
+                unsigned, unsigned, unsigned,
+                unsigned, void*, void**, void**);
+
+            static inline TpCuLaunchKernelFn tp_resolve_cu_launch() {
+                static TpCuLaunchKernelFn fn = []() -> TpCuLaunchKernelFn {
+                    void* sym = dlsym(RTLD_DEFAULT, "cuLaunchKernel");
+                    if (!sym) {
+                        void* h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+                        if (h) sym = dlsym(h, "cuLaunchKernel");
+                    }
+                    return reinterpret_cast<TpCuLaunchKernelFn>(sym);
+                }();
+                return fn;
+            }
+
+            static inline void tp_launch_triton(
+                const TpTritonKernel& tk,
+                int64_t gx, int64_t gy, int64_t gz,
+                void* stream, void** user_args, int n_user) {
+                if (gx <= 0 || gy <= 0 || gz <= 0) return;
+                void* packed[64];
+                static void* k_null_ptr = nullptr;
+                int n = 0;
+                for (int i = 0; i < n_user; ++i) {
+                    if ((tk.live_mask >> i) & 1ULL) {
+                        packed[n++] = user_args[i];
+                    }
+                }
+                for (int i = 0; i < tk.extra_null_args; ++i) {
+                    packed[n++] = &k_null_ptr;
+                }
+                auto launch_fn = tp_resolve_cu_launch();
+                TP_CHECK(launch_fn != nullptr, "failed to resolve cuLaunchKernel");
+                int rc = launch_fn(
+                    tk.func,
+                    static_cast<unsigned>(gx), static_cast<unsigned>(gy), static_cast<unsigned>(gz),
+                    tk.block_x, 1u, 1u,
+                    tk.shared_mem, stream, packed, nullptr);
+                TP_CHECK(rc == 0, "cuLaunchKernel failed");
             }
             """
         )
@@ -1508,11 +1975,46 @@ class CppWrapperCodegen(PythonWrapperCodegen):
         cpp_definition: str | None = None,
     ) -> None:
         if cpp_definition is None:
+            if gpu:
+                self._triton_kernels[kernel_name] = kernel_body
+                self._uses_cuda = True
+                return
             raise NotImplementedError(
                 "C++ wrapper requires cpp_definition for kernel declarations"
             )
         self._kernel_decls.append(cpp_definition)
         self._kernel_sources.append(kernel_body)
+
+    def _cpp_expr(self, expr: Any) -> str:
+        """Render an integer or SymPy expression as a C++ int64_t expression."""
+        if hasattr(expr, "inner_expr"):
+            expr = expr.inner_expr
+        e = sympy.sympify(expr)
+        if e.is_number:
+            return f"{int(e)}LL"
+        if isinstance(e, sympy.Symbol):
+            return self._sizevar_ref(e)
+        if isinstance(e, sympy.Add):
+            return "(" + " + ".join(self._cpp_expr(a) for a in e.args) + ")"
+        if isinstance(e, sympy.Mul):
+            return "(" + " * ".join(self._cpp_expr(a) for a in e.args) + ")"
+        if e.func.__name__ == "FloorDiv":
+            return f"(({self._cpp_expr(e.args[0])}) / ({self._cpp_expr(e.args[1])}))"
+        if isinstance(e, sympy.Mod):
+            return f"(({self._cpp_expr(e.args[0])}) % ({self._cpp_expr(e.args[1])}))"
+        if isinstance(e, sympy.Max):
+            res = self._cpp_expr(e.args[0])
+            for a in e.args[1:]:
+                rhs = self._cpp_expr(a)
+                res = f"(({res}) > ({rhs}) ? ({res}) : ({rhs}))"
+            return res
+        if isinstance(e, sympy.Min):
+            res = self._cpp_expr(e.args[0])
+            for a in e.args[1:]:
+                rhs = self._cpp_expr(a)
+                res = f"(({res}) < ({rhs}) ? ({res}) : ({rhs}))"
+            return res
+        return self._sizevar_ref(e)
 
     def codegen_sizevar(self, x: sympy.Expr) -> str:
         x = sympy.sympify(x)
@@ -2065,16 +2567,126 @@ class CppWrapperCodegen(PythonWrapperCodegen):
         triton_meta=None,
         tp_meta=None,
         graph_name="",
-        original_fxnode_name=None,
+        original_graph_node_name=None,
         current_stream_idx=None,
     ) -> None:
         if triton:
-            raise NotImplementedError(
-                "C++ wrapper does not support triton kernels yet"
+            if device is None or device.type != "cuda":
+                raise NotImplementedError(
+                    "C++ wrapper Triton launches currently support CUDA only"
+                )
+            self._uses_cuda = True
+            sig = (triton_meta or {}).get("signature") or {}
+            non_ce_items = [
+                (pname, pty)
+                for pname, pty in sig.items()
+                if pty != "constexpr"
+            ]
+            if len(call_args) < len(non_ce_items):
+                raise NotImplementedError(
+                    f"C++ wrapper Triton call arg mismatch for {kernel_name}: "
+                    f"{len(call_args)} vs {len(non_ce_items)}"
+                )
+            k_idx = len(self._triton_launches)
+            arg_specs: list[dict[str, Any]] = []
+            scalar_decls: list[str] = []
+            karg_ptrs: list[str] = []
+            numel_cpp: dict[str, str] = {}
+            _SCALAR_CTYPE = {
+                "i1": "int8_t",
+                "i8": "int8_t",
+                "i16": "int16_t",
+                "i32": "int32_t",
+                "i64": "int64_t",
+                "u1": "uint8_t",
+                "u8": "uint8_t",
+                "u16": "uint16_t",
+                "u32": "uint32_t",
+                "u64": "uint64_t",
+                "fp16": "float",
+                "bf16": "float",
+                "fp32": "float",
+                "f32": "float",
+                "fp64": "double",
+                "f64": "double",
+            }
+            for i, ((pname, pty), arg) in enumerate(zip(non_ce_items, call_args)):
+                if isinstance(pty, str) and pty.startswith("*"):
+                    if not isinstance(arg, str):
+                        raise NotImplementedError(
+                            f"C++ wrapper expected buffer name for Triton ptr arg {pname}, got {arg!r}"
+                        )
+                    slot = self._register_tensor(arg)
+                    self._record_buffer_meta(arg)
+                    karg_ptrs.append(f"&{self._tensor_data_name}[{slot}].data")
+                    arg_specs.append({"kind": "ptr", "name": arg, "slot": slot})
+                else:
+                    ctype = _SCALAR_CTYPE.get(pty, "int64_t")
+                    if ctype in ("float", "double"):
+                        val_expr = repr(float(arg))
+                        arg_specs.append({"kind": "scalar", "const": float(arg)})
+                    else:
+                        if hasattr(arg, "inner_expr"):
+                            arg = arg.inner_expr
+                        s_expr = sympy.sympify(arg)
+                        val_expr = self._cpp_expr(s_expr)
+                        numel_cpp[pname] = val_expr
+                        if s_expr.is_number:
+                            arg_specs.append({"kind": "scalar", "const": int(s_expr)})
+                        else:
+                            arg_specs.append({"kind": "scalar", "expr": str(s_expr)})
+                    var = f"_s{i}"
+                    scalar_decls.append(f"{ctype} {var} = static_cast<{ctype}>({val_expr});")
+                    karg_ptrs.append(f"&{var}")
+
+            grid_type = (tp_meta or {}).get("grid_type", "Grid1D")
+            extra_grid = list(call_args[len(non_ce_items):])
+            no_x_dim = bool((tp_meta or {}).get("no_x_dim", False))
+            if grid_type == "FixedGrid" and len(extra_grid) >= 3:
+                gx = self._cpp_expr(extra_grid[0])
+                gy = self._cpp_expr(extra_grid[1])
+                gz = self._cpp_expr(extra_grid[2])
+            elif grid_type == "SingleGrid" or no_x_dim:
+                gx, gy, gz = "1LL", "1LL", "1LL"
+            elif grid_type == "Grid3D":
+                xn = numel_cpp.get("xnumel", "1LL")
+                yn = numel_cpp.get("ynumel", "1LL")
+                zn = numel_cpp.get("znumel", "1LL")
+                gx = f"(({xn}) + tk.xblock - 1) / tk.xblock"
+                gy = f"(({yn}) + tk.yblock - 1) / tk.yblock"
+                gz = f"(({zn}) + tk.zblock - 1) / tk.zblock"
+            elif grid_type == "Grid2D":
+                xn = numel_cpp.get("xnumel", "1LL")
+                yn = numel_cpp.get("ynumel", "1LL")
+                gx = f"(({xn}) + tk.xblock - 1) / tk.xblock"
+                gy = f"(({yn}) + tk.yblock - 1) / tk.yblock"
+                gz = "1LL"
+            else:
+                xn = numel_cpp.get("xnumel", "1LL")
+                gx = f"(({xn}) + tk.xblock - 1) / tk.xblock"
+                gy, gz = "1LL", "1LL"
+
+            self._triton_launches.append(
+                {
+                    "idx": k_idx,
+                    "kernel_name": kernel_name,
+                    "args": arg_specs,
+                    "grid_type": grid_type,
+                }
             )
+            self.writeline("{")
+            self.writeline(f"    const TpTritonKernel& tk = g_triton_kernels[{k_idx}];")
+            for sd in scalar_decls:
+                self.writeline(f"    {sd}")
+            self.writeline(f"    void* _kargs[] = {{{', '.join(karg_ptrs)}}};")
+            self.writeline(
+                f"    tp_launch_triton(tk, {gx}, {gy}, {gz}, _tp_stream, _kargs, {len(karg_ptrs)});"
+            )
+            self.writeline("}")
+            return
         if device is not None and device.type != "cpu":
             raise NotImplementedError(
-                "C++ wrapper currently supports CPU kernels only"
+                "C++ wrapper currently supports CPU and CUDA Triton kernels"
             )
         cpp_args = []
         for arg, arg_type in zip(call_args, arg_types):
@@ -2096,14 +2708,24 @@ class CppWrapperCodegen(PythonWrapperCodegen):
     def generate_before_suffix(self, result) -> None:
         result.writeline("")
         result.writeline(
-            f'extern "C" void call(TpTensorBuffer* {self._tensor_data_name}, '
-            f"long* {self._sizevar_name}) {{"
+            f'extern "C" void call_stream(TpTensorBuffer* {self._tensor_data_name}, '
+            f"long* {self._sizevar_name}, void* _tp_stream) {{"
         )
+        result.writeline("    (void)_tp_stream;")
 
     def generate_after_suffix(self, result) -> None:
         pass
 
     def generate_end(self, result) -> None:
+        result.writeline("}")
+        result.writeline("")
+        result.writeline(
+            f'extern "C" void call(TpTensorBuffer* {self._tensor_data_name}, '
+            f"long* {self._sizevar_name}) {{"
+        )
+        result.writeline(
+            f"    call_stream({self._tensor_data_name}, {self._sizevar_name}, nullptr);"
+        )
         result.writeline("}")
 
     def add_benchmark_harness(self, output) -> None:
@@ -2133,11 +2755,34 @@ class CppWrapperCodegen(PythonWrapperCodegen):
                     if isinstance(line, WrapperLine):
                         line.codegen(self.wrapper_call)
                     else:
+                        stripped = str(line).strip()
+                        if (
+                            stripped
+                            and not stripped.endswith(";")
+                            and not stripped.endswith("{")
+                            and not stripped.endswith("}")
+                            and " = " in stripped
+                            and "numel" in stripped.split(" = ", 1)[0]
+                        ):
+                            continue
                         self.wrapper_call.writeline(line)
 
             output_refs = self.get_output_refs()
             self._register_outputs(output_refs)
             self.generate_return(output_refs)
+
+        # Drop Python-only `triton_*_xnumel = ...` temporary assignments that
+        # TritonKernel emits for the Python wrapper; C++ computes numels inline.
+        self.wrapper_call._lines = [
+            ln
+            for ln in self.wrapper_call._lines
+            if not (
+                isinstance(ln, str)
+                and not ln.rstrip().endswith((";", "{", "}"))
+                and " = " in ln
+                and "numel" in ln.split(" = ", 1)[0]
+            )
+        ]
 
         result = IndentedBuffer()
         result.splice(self.imports)
@@ -2182,6 +2827,10 @@ class CppWrapperCodegen(PythonWrapperCodegen):
         # check that against the value it was built for.
         for name in tensor_input_names:
             self._record_buffer_meta(name)
+        uses_cuda = self._uses_cuda or any(
+            getattr(meta[3], "type", meta[3]) == "cuda"
+            for meta in self.buffer_meta.values()
+        )
         code = CppWrapperCode(
             value=value,
             line_map=full_source.line_map,
@@ -2193,6 +2842,9 @@ class CppWrapperCodegen(PythonWrapperCodegen):
             num_sizevars=self._num_sizevars,
             graph_input_names=tensor_input_names,
             view_meta=self.view_meta,
+            triton_kernels=self._triton_kernels,
+            triton_launches=self._triton_launches,
+            uses_cuda=uses_cuda,
         )
         return (
             code,

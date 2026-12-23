@@ -171,8 +171,15 @@ Tensor randperm_stub(int64_t n, DType dtype, std::optional<Device> device) {
 }
 
 Tensor empty_like_kernel(const Tensor& self, DType dtype, std::optional<Device> device) {
-    return empty_meta(shape_of(self), resolve_like_dtype(dtype, self),
-                      resolve_like_device(device, self));
+    const DType dt = resolve_like_dtype(dtype, self);
+    const Device dev = resolve_like_device(device, self);
+    if (self.dim() == 4 && self.is_contiguous(MemoryFormat::ChannelsLast)) {
+        return empty_meta_channels_last(shape_of(self), dt, dev);
+    }
+    if (self.dim() == 5 && self.is_contiguous(MemoryFormat::ChannelsLast3d)) {
+        return empty_meta_channels_last(shape_of(self), dt, dev);
+    }
+    return empty_meta(shape_of(self), dt, dev);
 }
 
 Tensor zeros_like_kernel(const Tensor& self, DType dtype, std::optional<Device> device) {
@@ -202,23 +209,42 @@ Tensor randint_like_kernel(const Tensor& self, int64_t /*low*/, int64_t /*high*/
 }
 
 // A copy is a value of its own: the same geometry and element type, and none
-// of the source's memory.  When no arrangement is asked for, the source's is
-// kept, which is what a copy that shares nothing still preserves.
-Tensor clone_kernel(const Tensor& self, std::optional<int64_t> /*memory_format*/) {
-    Tensor result = empty_meta(shape_of(self), self.dtype(), self.device());
-    const std::vector<int64_t> strides = self.strides();
-    if (strides != result.strides()) {
-        result = result.as_strided(shape_of(self), strides, 0);
+// of the source's memory.  Honors explicit memory_format requests (Contiguous,
+// ChannelsLast, ChannelsLast3d, Preserve); when omitted, keeps the source's
+// layout/strides (matching PyTorch Preserve semantics).
+Tensor clone_kernel(const Tensor& self, std::optional<int64_t> memory_format) {
+    const auto shape = shape_of(self);
+    if (memory_format.has_value()) {
+        const auto fmt = static_cast<MemoryFormat>(*memory_format);
+        if (fmt == MemoryFormat::Contiguous) {
+            return empty_meta(shape, self.dtype(), self.device());
+        }
+        if (fmt == MemoryFormat::ChannelsLast && shape.size() == 4) {
+            return empty_meta_channels_last(shape, self.dtype(), self.device());
+        }
+        if (fmt == MemoryFormat::ChannelsLast3d && shape.size() == 5) {
+            return empty_meta_channels_last(shape, self.dtype(), self.device());
+        }
     }
-    return result;
+    if (shape.size() == 4 && self.is_contiguous(MemoryFormat::ChannelsLast)) {
+        return empty_meta_channels_last(shape, self.dtype(), self.device());
+    }
+    if (shape.size() == 5 && self.is_contiguous(MemoryFormat::ChannelsLast3d)) {
+        return empty_meta_channels_last(shape, self.dtype(), self.device());
+    }
+    if (is_row_major_contiguous(self)) {
+        return empty_meta(shape, self.dtype(), self.device());
+    }
+    return empty_meta_strided(shape, dense_strides_like(shape, self),
+                              self.dtype(), self.device());
 }
 
 // A copy between devices reads the elements it moves, and a tensor on the
 // meta device has none: it models shape and dtype only.  So a copy that would
 // move one is refused where it is asked for, rather than being left to a
 // kernel that would read a null pointer.  A copy that stays where the value
-// is changes only its element type, and that is described like any other
-// result.
+// is changes only its element type / memory_format, and that is described like
+// any other result.
 [[noreturn]] void refuse_meta_move(const Device& device) {
     TP_THROW(RuntimeError,
              "cannot copy a tensor on the meta device to ", device.toString(),
@@ -227,34 +253,36 @@ Tensor clone_kernel(const Tensor& self, std::optional<int64_t> /*memory_format*/
 }
 
 Tensor describe_copy(const Tensor& self, std::optional<DType> dtype,
-                     std::optional<Device> device) {
+                     std::optional<Device> device,
+                     std::optional<int64_t> memory_format = std::nullopt) {
     const Device target = device.value_or(self.device());
     if (target != self.device()) {
         refuse_meta_move(target);
     }
-    return empty_meta(
-        shape_of(self),
-        resolve_like_dtype(dtype.value_or(DType::Undefined), self), self.device());
+    const DType out_dt =
+        resolve_like_dtype(dtype.value_or(DType::Undefined), self);
+    return empty_meta_with_format(shape_of(self), out_dt, self.device(),
+                                  memory_format, &self);
 }
 
 Tensor to_device_kernel(const Tensor& self, Device device, DType dtype,
                         bool /*non_blocking*/, bool /*copy*/,
-                        std::optional<int64_t> /*memory_format*/) {
-    return describe_copy(self, dtype, device);
+                        std::optional<int64_t> memory_format) {
+    return describe_copy(self, dtype, device, memory_format);
 }
 
 Tensor to_other_kernel(const Tensor& self, const Tensor& other,
                        bool /*non_blocking*/, bool /*copy*/,
-                       std::optional<int64_t> /*memory_format*/) {
-    return describe_copy(self, other.dtype(), other.device());
+                       std::optional<int64_t> memory_format) {
+    return describe_copy(self, other.dtype(), other.device(), memory_format);
 }
 
 Tensor to_copy_kernel(const Tensor& self, std::optional<DType> dtype,
                       std::optional<int64_t> /*layout*/,
                       std::optional<Device> device,
                       std::optional<bool> /*pin_memory*/, bool /*non_blocking*/,
-                      std::optional<int64_t> /*memory_format*/) {
-    return describe_copy(self, dtype, device);
+                      std::optional<int64_t> memory_format) {
+    return describe_copy(self, dtype, device, memory_format);
 }
 
 Tensor to_dtype_layout_kernel(const Tensor& self, std::optional<DType> dtype,
@@ -262,8 +290,8 @@ Tensor to_dtype_layout_kernel(const Tensor& self, std::optional<DType> dtype,
                               std::optional<Device> device,
                               std::optional<bool> /*pin_memory*/,
                               bool /*non_blocking*/, bool /*copy*/,
-                              std::optional<int64_t> /*memory_format*/) {
-    return describe_copy(self, dtype, device);
+                              std::optional<int64_t> memory_format) {
+    return describe_copy(self, dtype, device, memory_format);
 }
 
 // In-place writes change element data only; the metadata is already final.

@@ -24,17 +24,16 @@ namespace meta {
 
 namespace {
 
-// A unary elementwise op keeps the input's shape and dtype.
+// A unary elementwise op keeps the input's shape, layout, and dtype.
 Tensor unary_meta(const Tensor& self) {
-    return empty_meta(shape_of(self), self.dtype(), self.device());
+    return empty_meta_like_layout(self, self.dtype());
 }
 
 // A real-number sweep keeps a complex lane of its own: a whole-number or
 // boolean operand answers in single precision, an 8-bit float operand has no
 // form to run in, and a floating or complex operand keeps its width.
 Tensor real_math_meta(const Tensor& self) {
-    return empty_meta(shape_of(self), real_math_dtype(self.dtype()),
-                      self.device());
+    return empty_meta_like_layout(self, real_math_dtype(self.dtype()));
 }
 
 // A real-only activation has neither a complex lane nor a boolean one:
@@ -44,9 +43,8 @@ Tensor real_only_meta(const Tensor& self) {
     if (dtype == DType::Bool || isComplexType(dtype) || isFloat8Type(dtype)) {
         TP_THROW(TypeError, "Unsupported dtype (expected float)");
     }
-    return empty_meta(shape_of(self),
-                      isIntegralType(dtype) ? DType::Float32 : dtype,
-                      self.device());
+    return empty_meta_like_layout(
+        self, isIntegralType(dtype) ? DType::Float32 : dtype);
 }
 
 // The in-place spelling of a real-number sweep lands the floating answer in
@@ -765,6 +763,31 @@ Tensor outer_kernel(const Tensor& self, const Tensor& vec2) {
                       self.device());
 }
 
+Tensor clamp_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                             const std::optional<Scalar>& /*min*/,
+                             const std::optional<Scalar>& /*max*/) {
+    check_all_meta(grad_output, self);
+    return empty_meta_like_layout(self, grad_output.dtype());
+}
+
+Tensor cumsum_backward_kernel(const Tensor& grad, int64_t dim) {
+    wrap_dim(dim, grad.dim());
+    return empty_meta_like_layout(grad, grad.dtype());
+}
+
+std::tuple<Tensor, Tensor> fused_swiglu_backward_kernel(const Tensor& grad,
+                                                        const Tensor& gate,
+                                                        const Tensor& up) {
+    check_all_meta(gate, up);
+    return {empty_meta_like_layout(gate, grad.dtype()),
+            empty_meta_like_layout(up, grad.dtype())};
+}
+
+Tensor silu_and_mul_backward_kernel(const Tensor& grad, const Tensor& input) {
+    check_all_meta(grad, input);
+    return empty_meta_like_layout(input, grad.dtype());
+}
+
 } // anonymous namespace
 
 TENSORPLAY_LIBRARY_IMPL(Meta, MetaActivations) {
@@ -864,6 +887,11 @@ TENSORPLAY_LIBRARY_IMPL(Meta, MetaActivations) {
     m.impl("prelu", prelu_kernel);
 
     // Scans and the outer product.
+    m.impl("clamp_backward", clamp_backward_kernel);
+    m.impl("cumsum_backward", cumsum_backward_kernel);
+    m.impl("fused_swiglu_backward", fused_swiglu_backward_kernel);
+    m.impl("silu_mul_backward", fused_swiglu_backward_kernel);
+    m.impl("silu_and_mul_backward", silu_and_mul_backward_kernel);
     m.impl("cumsum", cumsum_kernel);
     m.impl("cumsum_", cumsum_inplace_kernel);
     m.impl("cumprod", cumprod_kernel);
