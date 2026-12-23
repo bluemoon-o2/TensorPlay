@@ -193,12 +193,12 @@ cannot run:
 | Elementwise, activations, reductions | CUDA kernels compiled by `mxcc` |
 | BLAS (`mm`, `addmm`, `bmm`, ...) | CUDA kernels calling `mcblas` through the cuBLAS compatibility headers |
 | Convolution | the shared, v7 and v8 kernel files build against `mcdnn`; the v8 graph-plan frontend compiles out, so `conv2d` runs the legacy path and the gradient kernels use the descriptor API |
-| Quantized GEMM | excluded — inline PTX (`mma.sync`, `lop3`, `cp.async`); operators fall back to the generic paths |
-| Grouped GEMM | excluded — the grouped tensor-core schedule is not shipped; a fallback entry point reports every configuration as outside its envelope, so callers keep the per-group math-library path |
-| Transformers attention | the flash and wide-tiled schedules are excluded; `scaled_dot_product_attention`, its backward and the log-sum-exp variants register the composed schedule instead, so attention, its backward and `TransformerEncoderLayer` run |
+| Quantized GEMM | `QuantGemmKernels.cu` builds with 64-wide wave reductions (int8/int4 weight-only & W8A8 rescale); only the NVIDIA-specific inline PTX tinygemm kernels (`mma.sync`, `lop3`, `cp.async`) are guarded out |
+| Grouped GEMM | backed by `libhctlassEx.so` (`GroupedGemmMetax.cpp` / `hctlassExGroupGemmBasic`) when shipped by the HPCC/MACA SDK, with zero-copy row/transposed expert stacks; falls back to `GroupedGemmFallback.cpp` on older SDKs without `tlassEx` |
+| Transformers attention | backed by native FlashAttention v2 (`libhcFlashAttn.so` / `SdpaMetax.cpp`) for FP16/BF16 forward & backward (BHSD/BSHD zero-copy, GQA/MQA, causal, softcap, sliding window, ALiBi, packed varlen, paged `block_table`); falls back to `SdpaComposed.cpp` for FP32 or SDKs without `FlashAttn` |
 | Sparse linear algebra | the solver library builds, but the sparse-solver handle cannot be created on this device, so the sparse solve entry point raises when reached |
 | CUDA Graph capture and replay | capture, instantiate and replay run against the compatibility runtime's graph entry points; conditional nodes (CUDA >= 12.4) are excluded by the version gate and refused at the API |
-| Profiling | per-operation device time, kernel-level records through `libmcpti` |
+| Profiling | per-operation device time, kernel-level records through `libhcpti.so` (HPCC) or `libmcpti.so` (MACA) |
 
 ## Graph compilation
 
