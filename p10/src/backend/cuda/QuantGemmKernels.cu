@@ -834,7 +834,7 @@ constexpr __host__ __device__ bool isPowerOf2(T v) {
 // written in CUDA-specific matrix and copy instructions (mma.sync, cp.async,
 // lop3), which the ROCm toolchain does not have, so ROCm builds compile them
 // out and use the dequantize + BLAS path.
-#if !defined(USE_ROCM)
+#if !defined(USE_ROCM) && !defined(USE_METAX)
 
 // Converts eight int4 nibbles held in one uint32 into four bf16x2 values
 // representing the signed int4 range [-8, 7], then applies the per-group
@@ -1368,7 +1368,7 @@ __global__ void matrix_to_m16n8k16_Bint4_layout(
   }
 }
 
-#if !defined(USE_ROCM)
+#if !defined(USE_ROCM) && !defined(USE_METAX)
 // ---------------------------------------------------------------------------
 // Large-tile direct int4 tensor-core GEMM.
 //
@@ -1690,7 +1690,7 @@ __global__ void int4_tc_dequantize_kernel(const int32_t* __restrict__ B,
   }
 }
 
-#if !defined(USE_ROCM)
+#if !defined(USE_ROCM) && !defined(USE_METAX)
 bool device_supports_ampere_tc(int device) {
   static std::mutex cc_mutex;
   static std::map<int, int> major_cache;
@@ -1769,7 +1769,7 @@ Tensor _weight_int4pack_mm_cuda(const Tensor& self, const Tensor& mat2,
     // dense [N, K] weight matrix is never materialized in device memory.
     // For compute-bound large-M prefill, dequantize into fp16/bf16 and run
     // cuBLASLt, which reaches higher arithmetic utilization.
-#if !defined(USE_ROCM)
+#if !defined(USE_ROCM) && !defined(USE_METAX)
     constexpr int64_t kTinyGemmMaxM = 32;
     const bool tinygemm_ok =
         m <= kTinyGemmMaxM &&

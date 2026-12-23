@@ -34,7 +34,8 @@
 // through them (the register-resident softmax rows), so under mxcc both sides
 // take the integer path below, which is a shift one way and a rounding add
 // the other.
-#if (defined(__CUDA_ARCH__) || defined(__CUDACC__)) && !defined(__MXCC__)
+#if (defined(__CUDA_ARCH__) || defined(__CUDACC__)) && !defined(__MXCC__) && \
+    !defined(__HTCC__) && !defined(USE_METAX)
 #define TP_BF16_INTRINSIC_CONVERT 1
 #else
 #define TP_BF16_INTRINSIC_CONVERT 0

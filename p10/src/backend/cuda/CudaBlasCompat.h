@@ -1,5 +1,6 @@
 #pragma once
 
+#include <library_types.h>
 #include <cublas_v2.h>
 #include <cublasLt.h>
 

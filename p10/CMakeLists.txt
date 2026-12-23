@@ -671,16 +671,12 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
     elseif(USE_METAX)
         list(APPEND TP_CUDA_BACKEND_SOURCES src/backend/cuda/NCCLContext.cpp)
         # Sources written against NVIDIA-specific instructions have no
-        # counterpart on this architecture: the quantized GEMM kernels use
-        # inline PTX (mma.sync, lop3, cp.async), and the wide-tiled
-        # attention schedule draws on the same tensor-core surface.  Their
-        # operators fall back to the generic paths.
-        #
-        # The cuDNN file stays in the build: its graph-plan frontend is
-        # guarded by a macro this lane does not set, so the file compiles to
-        # the legacy descriptor path its operators register.
+        # counterpart on this architecture: the CUDA CUTLASS grouped-GEMM
+        # kernels and the CuTe/wide-tiled attention schedules draw on
+        # NVIDIA-only PTX and 32-thread warp assumptions.  QuantGemmKernels.cu
+        # stays in the build (its NVIDIA PTX tinygemm sections are guarded with
+        # !defined(USE_METAX), preserving the 64-wave GEMV and quantize paths).
         list(REMOVE_ITEM TP_CUDA_BACKEND_SOURCES
-            src/backend/cuda/QuantGemmKernels.cu
             src/backend/cuda/GroupedGemmKernels.cu
             src/backend/cuda/transformers/AttentionKernels.cu
             src/backend/cuda/transformers/AttentionGemmKernels.cu
@@ -733,15 +729,20 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
             endif()
         endforeach()
         list(APPEND P10_SOURCES ${TP_METAX_CU_OBJECTS})
-        # The grouped GEMM above is excluded but one of its entry points stays
-        # referenced by the attention reduction; the fallback reports every
-        # configuration as outside its envelope, so that caller keeps the
-        # per-group math-library path.
-        list(APPEND P10_SOURCES src/backend/cuda/GroupedGemmFallback.cpp)
-        # The attention kernels above are excluded, which leaves the
-        # scaled-dot-product slots without a CUDA entry; the composed schedule
-        # fills them so attention and its backward stay reachable.
-        list(APPEND P10_SOURCES src/backend/cuda/transformers/SdpaComposed.cpp)
+        # Native grouped GEMM via hctlassEx/mctlassEx when shipped by the SDK;
+        # otherwise fall back to the per-group BLAS stub.
+        if(TP_MACA_HAS_TLASS_EX)
+            list(APPEND P10_SOURCES src/backend/cuda/GroupedGemmMetax.cpp)
+        else()
+            list(APPEND P10_SOURCES src/backend/cuda/GroupedGemmFallback.cpp)
+        endif()
+        # Native FlashAttention v2 via libhcFlashAttn/libmcFlashAttn when
+        # shipped by the SDK; otherwise fall back to the composed math path.
+        if(TP_MACA_HAS_FLASH_ATTN)
+            list(APPEND P10_SOURCES src/backend/cuda/transformers/SdpaMetax.cpp)
+        else()
+            list(APPEND P10_SOURCES src/backend/cuda/transformers/SdpaComposed.cpp)
+        endif()
     elseif(USE_COREX)
         list(APPEND TP_CUDA_BACKEND_SOURCES src/backend/cuda/NCCLContext.cpp)
         # NVIDIA-only instructions have no counterpart on the ivcore ISA:
@@ -1409,6 +1410,15 @@ if(USE_METAX)
     # compatibility headers; the graph-plan frontend has no counterpart, so
     # TP_HAS_CUDNN_FRONTEND stays off and the legacy convolution path runs.
     target_compile_definitions(p10 PRIVATE USE_CUDA USE_CUDNN USE_METAX)
+    if(TP_MACA_IS_HPCC)
+        target_compile_definitions(p10 PRIVATE TP_METAX_IS_HPCC)
+    endif()
+    if(TP_MACA_HAS_FLASH_ATTN)
+        target_compile_definitions(p10 PRIVATE TP_METAX_HAS_FLASH_ATTN)
+    endif()
+    if(TP_MACA_HAS_TLASS_EX)
+        target_compile_definitions(p10 PRIVATE TP_METAX_HAS_TLASS_EX)
+    endif()
     # The collected device image (.mc_fatbin) is large enough that the
     # default read-only segment would push .got/.tbss out of reach of the
     # host code's 32-bit relocations.  Relocate the image to the end of

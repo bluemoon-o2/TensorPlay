@@ -154,9 +154,14 @@ bool collect_dll_candidates(std::vector<DllCandidate>& out) {
 // that ship libcupti without a linker-managed version suffix.
 bool collect_dll_candidates(std::vector<DllCandidate>& out) {
 #if defined(USE_METAX)
-    // The MACA tracing library keeps the CUPTI entry-point names (it also
-    // exports the mcpti spellings) under its own file name, so the symbol
-    // table below resolves unchanged once this library is the one loaded.
+    // The MACA / HPCC tracing library keeps the CUPTI entry-point names
+    // under its own file name, so the symbol table below resolves unchanged.
+    const char* hpcc_root = std::getenv("HPCC_PATH");
+    if (hpcc_root && *hpcc_root) {
+        out.push_back({std::string(hpcc_root) + "/lib/libhcpti.so", "libhcpti.so"});
+    }
+    out.push_back({"libhcpti.so", "libhcpti.so"});
+    out.push_back({"/opt/hpcc/lib/libhcpti.so", "libhcpti.so"});
     out.push_back({"libmcpti.so", "libmcpti.so"});
     out.push_back({"/opt/maca/lib64/libmcpti.so", "libmcpti.so"});
 #endif

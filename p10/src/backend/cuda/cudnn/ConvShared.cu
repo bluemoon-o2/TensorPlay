@@ -269,6 +269,7 @@ bool conv_channel_last_eligible(const Tensor& input, const Tensor& weight,
     // The backend name reaches the host translation units as a define; the
     // device ones see only the compatibility headers, which mark themselves.
 #if !defined(USE_METAX) && !defined(ENABLE_CUDA_TO_MACA_ADAPTOR) && \
+    !defined(ENABLE_CUDA_TO_HPCC_ADAPTOR) && \
     !defined(USE_COREX) && !defined(__ILUVATAR__)
     (void)input; (void)weight; (void)groups;
     return false;

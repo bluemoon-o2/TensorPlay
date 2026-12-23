@@ -105,7 +105,8 @@ constexpr int kInt8GemvWarpsPerBlock = 8;
 constexpr int kInt8GemvColsPerWarp = 4;
 
 __device__ __forceinline__ int32_t dp4a_s8(int32_t a, int32_t b, int32_t c) {
-#if !defined(USE_ROCM) && (__CUDA_ARCH__ >= 610)
+#if !defined(USE_ROCM) && !defined(USE_METAX) && !defined(__MXCC__) && \
+    !defined(__HTCC__) && (__CUDA_ARCH__ >= 610)
     return __dp4a(a, b, c);
 #else
     const int8_t a0 = static_cast<int8_t>(a & 0xff);

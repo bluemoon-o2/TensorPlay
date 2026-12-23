@@ -92,6 +92,12 @@ static void code_extra_free(void* ptr) {
     delete static_cast<CodeFrameCache*>(ptr);
 }
 
+#if PY_VERSION_HEX < 0x030C0000
+#define PyUnstable_Eval_RequestCodeExtraIndex _PyEval_RequestCodeExtraIndex
+#define PyUnstable_Code_GetExtra _PyCode_GetExtra
+#define PyUnstable_Code_SetExtra _PyCode_SetExtra
+#endif
+
 static inline void ensure_code_extra_index() {
     if (g_code_extra_idx < 0) {
         g_code_extra_idx = PyUnstable_Eval_RequestCodeExtraIndex(code_extra_free);
