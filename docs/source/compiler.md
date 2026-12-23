@@ -115,18 +115,13 @@ be absorbed into a captured region.  Unlike `tensorplay.compiler.graph_break()`
 `GraphCaptureError` so forbidden effects cannot silently enter a compiled
 region.
 
-## Autograd limitations
+## Autograd support
 
-In v1.1.0, regions compiled with STAX or an AOT autograd backend support
-first-order reverse-mode gradients. They do not support second-order gradients
-(double backward). A first gradient computed with `create_graph=True` has the
-correct value, but differentiating it again raises `RuntimeError` with an
-explicit message about this limitation.
-
-Run the original function without compilation when computing Hessians,
-Hessian-vector products, or other higher-order derivatives. Operator support
-for higher-order gradients in eager execution does not extend to compiled
-regions.
+Regions compiled with STAX or an AOT autograd backend support reverse-mode
+first-order gradients and compiled second-order gradients (`create_graph=True`
+/ double backward) across supported operators.  For higher-order derivatives
+beyond second order or operators without double-backward lowering, run the
+function eagerly without compilation.
 
 ## Classes
 
