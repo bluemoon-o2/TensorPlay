@@ -15,7 +15,12 @@
 # Usage:
 #   GITHUB_TOKEN=... tools/ops/runner-kit/setup-pod-runner.sh \
 #       [--name tensorplay-runner-48c-1] [--labels tensorplay-runner-48c] \
-#       [--ephemeral] [--dir "$HOME/actions-runner"] [--version 2.337.0]
+#       [--ephemeral] [--dir "$HOME/actions-runner"] [--version 2.337.0] \
+#       [--tarball /path/to/actions-runner-linux-x64-2.337.0.tar.gz]
+#
+# --tarball (or RUNNER_TARBALL) stages a pre-downloaded runner archive, which
+# avoids a slow GitHub release download on networks where release-assets are
+# throttled.  An existing "$RUNNER_DIR/runner.tar.gz" is reused automatically.
 #
 # --ephemeral configures a one-job runner (recommended for rented pods:
 # the runner exits and deregisters after a single job).  Omit it for a
@@ -47,6 +52,7 @@ while [ "$#" -gt 0 ]; do
         --url) RUNNER_URL="$2"; shift 2 ;;
         --token) RUNNER_TOKEN="$2"; shift 2 ;;
         --sha256) RUNNER_SHA256="$2"; shift 2 ;;
+        --tarball) RUNNER_TARBALL="$2"; shift 2 ;;
         --ephemeral) EPHEMERAL=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -83,8 +89,18 @@ fi
 mkdir -p "$RUNNER_DIR"
 if [ ! -f "$RUNNER_DIR/config.sh" ]; then
     tarball="$RUNNER_DIR/runner.tar.gz"
-    echo "[setup] downloading actions-runner ${RUNNER_VERSION}"
-    curl -fsSL --retry 3 --retry-delay 2 "$RUNNER_URL" -o "$tarball"
+    stage_tarball="$tarball"
+    cleanup_tarball=1
+    if [ -n "$RUNNER_TARBALL" ]; then
+        echo "[setup] using pre-downloaded actions-runner archive ${RUNNER_TARBALL}"
+        tarball="$RUNNER_TARBALL"
+        cleanup_tarball=0
+    elif [ -f "$tarball" ]; then
+        echo "[setup] reusing existing actions-runner archive ${tarball}"
+    else
+        echo "[setup] downloading actions-runner ${RUNNER_VERSION}"
+        curl -fsSL --retry 3 --retry-delay 2 "$RUNNER_URL" -o "$tarball"
+    fi
     if [ -n "$RUNNER_SHA256" ]; then
         actual="$(sha256sum "$tarball" | awk '{print $1}')"
         if [ "$actual" != "$RUNNER_SHA256" ]; then
@@ -93,7 +109,9 @@ if [ ! -f "$RUNNER_DIR/config.sh" ]; then
         fi
     fi
     tar -C "$RUNNER_DIR" -xzf "$tarball"
-    rm -f "$tarball"
+    if [ "$cleanup_tarball" = "1" ]; then
+        rm -f "$stage_tarball"
+    fi
 fi
 
 # The GitHub runner refuses to run as root unless this is set.
