@@ -280,6 +280,19 @@ jobs:
           m="$HOME/actions-runner/mirrors/TensorPlay.git"
           ref="${{ inputs.checkout_ref != '' && inputs.checkout_ref || github.ref }}"
           branch="${ref#refs/heads/}"
+          fetch_retry() {
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              if "$@"; then
+                return 0
+              fi
+              if (( attempt < 5 )); then
+                echo "git fetch failed (attempt ${attempt}/5); retrying..." >&2
+                sleep "$((attempt * 5))"
+              fi
+            done
+            return 1
+          }
           if [[ -d "$m" ]]; then
             # Bypass the checkout insteadOf rewrite so the mirror fetches
             # from GitHub instead of looping back to itself.
@@ -288,14 +301,14 @@ jobs:
               # Branch names keep resolving to an old local tip, so refresh
               # just that branch: `remote update` fetches every tag/ref and
               # is far too slow on the pod's direct GitHub link.
-              "${gitc[@]}" fetch origin "refs/heads/${branch}:refs/heads/${branch}"
+              fetch_retry "${gitc[@]}" fetch origin "refs/heads/${branch}:refs/heads/${branch}"
             elif ! "${gitc[@]}" rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
               # Tags and SHAs skip the network once resolvable (repair loops
               # re-request the same tag).  Fetch only the missing ref.
               if [[ "$ref" == refs/tags/* ]]; then
-                "${gitc[@]}" fetch origin "${ref}:${ref}"
+                fetch_retry "${gitc[@]}" fetch origin "${ref}:${ref}"
               else
-                "${gitc[@]}" fetch origin "$ref"
+                fetch_retry "${gitc[@]}" fetch origin "$ref"
               fi
             fi
           fi
