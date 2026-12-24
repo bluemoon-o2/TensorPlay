@@ -210,6 +210,24 @@ on:
           Extra arguments appended to the pytest invocation in the CPU/MPS
           regression step (e.g. "-k 'quantize or sparse' --tb=long"). Empty
           keeps the default full-suite run.
+      prewarm_only:
+        required: false
+        type: boolean
+        default: false
+        description: >-
+          Compile one shard of the wheel objects into the shared sccache and stop
+          without linking, packaging, or testing. Used by the publish
+          and nightly pipelines to fan a full-architecture Windows CUDA build
+          across several hosted runners so no single runner has to compile
+          every translation unit inside the six-hour job limit.
+      compile_shard:
+        required: false
+        type: string
+        default: ""
+        description: >-
+          Shard selector "<index>/<count>" used with prewarm_only. The compile
+          object targets are distributed round-robin across the count shards;
+          the normal build job later reuses every object from sccache.
       build_version:
         required: false
         type: string
@@ -587,7 +605,13 @@ jobs:
           case "$RUNNER_OS" in
             Linux)  bash .github/ci/linux/build.sh ;;
             macOS)  bash .github/ci/macos/build.sh ;;
-            Windows) bash .github/ci/windows/build.sh dist ;;
+            Windows)
+              if [[ "${{ inputs.prewarm_only }}" == "true" ]]; then
+                bash .github/ci/windows/build.sh shard "${{ inputs.compile_shard }}"
+              else
+                bash .github/ci/windows/build.sh dist
+              fi
+              ;;
             *) echo "Unsupported runner OS: $RUNNER_OS" >&2; exit 1 ;;
           esac
 
@@ -596,7 +620,7 @@ jobs:
       # (Note [Linking ISA-tier kernel copies] in p10/CMakeLists.txt).
       - name: Check the wheel for leaked ISA-tier code
         id: wheel-layout
-        if: ${{ runner.os == 'Linux' && runner.arch == 'X64' }}
+        if: ${{ !inputs.prewarm_only && runner.os == 'Linux' && runner.arch == 'X64' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -607,7 +631,7 @@ jobs:
           echo "lib=$unpacked/tensorplay/lib" >> "$GITHUB_OUTPUT"
 
       - name: Exercise the packaged C++ runtime
-        if: ${{ runner.os == 'Linux' && runner.arch == 'X64' && inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.python_version == '3.12' }}
+        if: ${{ !inputs.prewarm_only && runner.os == 'Linux' && runner.arch == 'X64' && inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.python_version == '3.12' }}
         shell: bash
         env:
           TP_LIBRARY_DIR: ${{ steps.wheel-layout.outputs.lib }}
@@ -630,7 +654,7 @@ jobs:
       # wheel builds fine here, where the toolkit is installed, and fails
       # every import elsewhere with an error that names no DLL.
       - name: Check the wheel for DLLs it does not ship
-        if: ${{ runner.os == 'Windows' }}
+        if: ${{ !inputs.prewarm_only && runner.os == 'Windows' }}
         shell: bash
         run: python tools/check_wheel_dlls.py dist/*.whl
 
@@ -654,6 +678,7 @@ jobs:
           key: buildcache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.python_version }}-${{ inputs.cuda }}-${{ github.sha }}
 
       - name: Upload built wheel
+        if: ${{ !inputs.prewarm_only }}
         uses: actions/upload-artifact@v7
         with:
           name: tensorplay-wheel-${{ inputs.build_environment }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -664,6 +689,7 @@ jobs:
   test:
     name: ${{ inputs.build_name }}-test-${{ matrix.name }}
     needs: build
+    if: ${{ !inputs.prewarm_only }}
     runs-on: ${{ inputs.runs_on }}
     # ROCm wheels need the container's HIP runtime to import; CPU/CUDA
     # lanes run directly on the runner host.
@@ -1115,7 +1141,7 @@ jobs:
   release:
     name: ${{ inputs.build_name }}-release
     needs: test
-    if: ${{ inputs.upload_release && (startsWith(github.ref, 'refs/tags/v') || inputs.build_version != '' || inputs.release_tag_name != '') }}
+    if: ${{ !inputs.prewarm_only && inputs.upload_release && (startsWith(github.ref, 'refs/tags/v') || inputs.build_version != '' || inputs.release_tag_name != '') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

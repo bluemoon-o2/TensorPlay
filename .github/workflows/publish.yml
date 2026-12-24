@@ -281,6 +281,45 @@ jobs:
               "${notes_args[@]}"
           fi
 
+  # A full-architecture Windows CUDA build compiles every CUDA translation
+  # unit (including the fused-attention leaves) for six architectures.  That
+  # does not fit a single six-hour GitHub-hosted Windows job, so fan the
+  # compile out over parallel shards that populate the shared sccache; the
+  # real Windows CUDA wheel lanes wait for this prewarm and reuse every
+  # cached object.
+  windows-cuda-prewarm:
+    name: windows-cuda-prewarm-${{ matrix.shard }}
+    if: >-
+      inputs.pypi_only != 'true' && !cancelled()
+      && contains(needs.define-wheel-matrix.outputs.cuda, 'windows-x86_64-cu130')
+    needs:
+      - define-wheel-matrix
+      - create-release
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/_binary-build-test.yml
+    with:
+      build_name: tensorplay-windows-x86_64-cu130-prewarm-${{ matrix.shard }}
+      build_environment: release-windows-x86_64-py3.12-cu130-prewarm-${{ matrix.shard }}
+      runs_on: ${{ inputs.windows_cuda_runner != '' && inputs.windows_cuda_runner || 'windows-2022' }}
+      python_version: "3.12"
+      cuda: cu130
+      cuda_toolkit: "13.0.2"
+      upload_release: false
+      save_cache: false
+      checkout_ref: ${{ inputs.build_ref != '' && inputs.build_ref || inputs.tag }}
+      release_tag_name: ${{ inputs.tag }}
+      max_jobs: ${{ inputs.max_jobs }}
+      s3_cache: ${{ inputs.s3_cache }}
+      prewarm_only: true
+      compile_shard: "${{ matrix.shard }}/6"
+    secrets: inherit
+
   cpu-build:
     name: ${{ matrix.build_name }}-build-test
     # A dispatch from a branch skips the release job, and a plain needs
@@ -326,11 +365,17 @@ jobs:
     name: ${{ matrix.build_name }}-build-test
     # A dispatch from a branch skips the release job, and a plain needs
     # gate would skip every lane with it; !cancelled() keeps the lanes
-    # running there while a cancelled run still stops everything.
-    if: inputs.pypi_only != 'true' && !cancelled()
+    # running there while a cancelled run still stops everything.  The
+    # Windows CUDA prewarm is skipped when no Windows CUDA lane is selected,
+    # so both success and skipped outcomes let the CUDA matrix run.
+    if: >-
+      inputs.pypi_only != 'true' && !cancelled()
+      && (needs.windows-cuda-prewarm.result == 'success'
+          || needs.windows-cuda-prewarm.result == 'skipped')
     needs:
       - define-wheel-matrix
       - create-release
+      - windows-cuda-prewarm
     strategy:
       fail-fast: false
       max-parallel: ${{ inputs.max_parallel == '' && 20 || fromJSON(inputs.max_parallel) }}

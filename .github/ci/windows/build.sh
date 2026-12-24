@@ -16,7 +16,9 @@
 # The interpreter itself comes from the caller (actions/setup-python).
 #
 # The output directory defaults to dist/ in the repo root and can be
-# overridden with the first argument.
+# overridden with the first argument.  A first argument of "shard" takes a
+# second "<index>/<count>" argument and compiles only that slice of the project
+# object files into sccache for a parallel prewarm job.
 
 set -eux -o pipefail
 
@@ -43,4 +45,8 @@ source "$ENV_FILE"
 bash "$CI_DIR/../../scripts/warm_sccache.sh"
 
 cd "$REPO_ROOT"
-python "$CI_DIR/build_wheel.py" "${1:-dist}"
+if [[ "${1:-dist}" == "shard" ]]; then
+  python "$CI_DIR/build_shard.py" "${2:-}"
+else
+  python "$CI_DIR/build_wheel.py" "${1:-dist}"
+fi

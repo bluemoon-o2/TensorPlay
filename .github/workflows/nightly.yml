@@ -383,18 +383,53 @@ jobs:
       upload_release: true
     secrets: inherit
 
+  windows-cuda-prewarm:
+    name: windows-cuda-prewarm-${{ matrix.shard }}
+    needs:
+      - define-wheel-matrix
+      - prepare
+    if: >-
+      needs.prepare.outputs.version != ''
+      && contains(needs.define-wheel-matrix.outputs.cuda, 'windows-x86_64-cu130')
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/_binary-build-test.yml
+    with:
+      build_name: tensorplay-windows-x86_64-cu130-prewarm-${{ matrix.shard }}-nightly
+      build_environment: nightly-windows-x86_64-py3.12-cu130-prewarm-${{ matrix.shard }}
+      runs_on: windows-2022
+      python_version: "3.12"
+      cuda: cu130
+      cuda_toolkit: "13.0.2"
+      build_version: ${{ needs.prepare.outputs.version }}
+      build_number: ${{ needs.prepare.outputs.build_number }}
+      upload_release: false
+      save_cache: false
+      prewarm_only: true
+      compile_shard: "${{ matrix.shard }}/6"
+    secrets: inherit
+
   cuda-build:
     name: ${{ matrix.build_name }}-build-test
     needs:
       - define-wheel-matrix
       - prepare
       - create-nightly-release
+      - windows-cuda-prewarm
     # An unchanged head (schedule guard) yields an empty version; a retry
     # whose CUDA wheels are all on the release yields an empty matrix, which
-    # GitHub rejects as a run failure; skip the job instead.
+    # GitHub rejects as a run failure; skip the job instead.  The Windows
+    # prewarm is skipped when no Windows CUDA lane is in the matrix.
     if: >-
       needs.prepare.outputs.version != ''
       && needs.define-wheel-matrix.outputs.cuda != '[]'
+      && (needs.windows-cuda-prewarm.result == 'success'
+          || needs.windows-cuda-prewarm.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:
