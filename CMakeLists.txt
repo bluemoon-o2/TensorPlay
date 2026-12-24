@@ -668,6 +668,10 @@ endif()
 # compiles based on physical RAM and CPU cores so smaller hosts never thrash
 # swap while high-core/high-RAM hosts saturate compilation.
 if(CMAKE_GENERATOR MATCHES "Ninja")
+    if(NOT DEFINED TP_CUDA_COMPILE_JOBS AND DEFINED ENV{TP_CUDA_COMPILE_JOBS})
+        set(TP_CUDA_COMPILE_JOBS "$ENV{TP_CUDA_COMPILE_JOBS}" CACHE STRING
+            "Max concurrent CUDA compile jobs in Ninja cuda_compile pool")
+    endif()
     if(NOT DEFINED TP_CUDA_COMPILE_JOBS)
         cmake_host_system_information(RESULT _tp_mem_mib QUERY TOTAL_PHYSICAL_MEMORY)
         cmake_host_system_information(RESULT _tp_nproc QUERY NUMBER_OF_LOGICAL_CORES)
@@ -683,6 +687,10 @@ if(CMAKE_GENERATOR MATCHES "Ninja")
         endif()
         set(TP_CUDA_COMPILE_JOBS "${_tp_cuda_jobs}" CACHE STRING
             "Max concurrent CUDA compile jobs in Ninja cuda_compile pool")
+    endif()
+    if(NOT TP_CUDA_COMPILE_JOBS MATCHES "^[0-9]+$" OR TP_CUDA_COMPILE_JOBS LESS 1)
+        message(FATAL_ERROR
+            "TP_CUDA_COMPILE_JOBS must be a positive integer, got '${TP_CUDA_COMPILE_JOBS}'")
     endif()
     # The fused attention leaves are the largest CUDA translation units
     # (several GB of peak compiler memory each).  Give them their own pool,

@@ -542,8 +542,9 @@ jobs:
             ${{ inputs.rocm != '' && 'USE_CUDA=OFF;USE_ROCM=ON' || (inputs.cuda != 'cpu' && 'USE_CUDA=ON' || 'USE_CUDA=OFF') }};USE_MPI=OFF${{ inputs.run_test_suite && inputs.cuda != 'cpu' && ';TP_CUDA_ARCH_LIST=Auto' || '' }}
           TP_CUDA_ARCH_LIST: ${{ inputs.cuda_arch_list }}
           TP_ROCM_ARCH: ${{ inputs.rocm_arch }}
-          MAX_JOBS: ${{ inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && (inputs.cuda != 'cpu' && '2' || '3') || ((inputs.cuda != 'cpu' || inputs.rocm != '') && (contains(runner.name, 'tensorplay-runner') && '4' || '2') || '')) }}
-          FLASH_ATTENTION_MAX_JOBS: ${{ inputs.cuda != 'cpu' && (contains(runner.name, 'tensorplay-runner') && '3' || '2') || '' }}
+          MAX_JOBS: ${{ inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && (inputs.cuda != 'cpu' && '2' || '3') || ((inputs.cuda != 'cpu' || inputs.rocm != '') && (contains(runner.name, 'tensorplay-runner-48c') && '21' || contains(runner.name, 'tensorplay-runner') && '4' || '2') || '')) }}
+          FLASH_ATTENTION_MAX_JOBS: ${{ inputs.cuda != 'cpu' && (contains(runner.name, 'tensorplay-runner-48c') && '15' || contains(runner.name, 'tensorplay-runner') && '3' || '2') || '' }}
+          TP_CUDA_COMPILE_JOBS: ${{ inputs.cuda != 'cpu' && contains(runner.name, 'tensorplay-runner-48c') && '6' || '' }}
           CCACHE_MAXSIZE: 2G
           SCCACHE_CACHE_SIZE: 20G
         run: |
@@ -555,9 +556,11 @@ jobs:
           # matching PyTorch's `--threads 2`), and the per-dtype reduction
           # split keeps each ptxas small. Windows CPU
           # keeps three jobs because MSVC host compiles are lighter memory-
-          # wise than fat CUDA compiles. The self-hosted pool
-          # (tensorplay-runner-*) carries 20 cores and 30 GB, so four fit
-          # comfortably and cut the cold-build wall time roughly in half.
+          # wise than fat CUDA compiles. The 20-core/30 GB self-hosted pool
+          # (tensorplay-runner-*) uses four jobs with three FlashAttention
+          # jobs; the 48-core/90 GB pod profile (tensorplay-runner-48c)
+          # uses 21 jobs with 15 FlashAttention leaves and 6 generic CUDA
+          # jobs, about 80 GB peak.
           # The auto default below only fills in when the env left MAX_JOBS
           # empty (CPU lanes, which compile far lighter objects).
           if [[ "$RUNNER_OS" != "Windows" && -z "${MAX_JOBS:-}" ]]; then
