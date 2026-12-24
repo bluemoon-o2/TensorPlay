@@ -1795,11 +1795,16 @@ set_target_properties(p10 PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY_DEBUG "${TP_LIB_DIR}"
     ARCHIVE_OUTPUT_DIRECTORY_DEBUG "${TP_LIB_DIR}"
 )
-install(TARGETS p10
-    RUNTIME DESTINATION tensorplay/lib
-    LIBRARY DESTINATION tensorplay/lib
-    ARCHIVE DESTINATION tensorplay/lib
-)
+if(NOT MSVC)
+    # On MSVC p10 is a build-time static archive (split into slices); the
+    # wheel ships only _C.pyd and never exports the .lib, so skip installing
+    # multi-gigabyte archives and their staging copies.
+    install(TARGETS p10
+        RUNTIME DESTINATION tensorplay/lib
+        LIBRARY DESTINATION tensorplay/lib
+        ARCHIVE DESTINATION tensorplay/lib
+    )
+endif()
 
 # The FFT translation units embed pocketfft, whose vector lanes are chosen
 # at compile time from the architecture macros: with AVX2 each lane holds
@@ -1876,6 +1881,7 @@ if(MSVC)
         get_target_property(_tp_split_includes p10 INCLUDE_DIRECTORIES)
         get_target_property(_tp_split_defs p10 COMPILE_DEFINITIONS)
         get_target_property(_tp_split_opts p10 COMPILE_OPTIONS)
+        get_target_property(_tp_split_link_libs p10 LINK_LIBRARIES)
         foreach(_tp_archive IN LISTS _tp_split_archives)
             if(_tp_split_includes)
                 target_include_directories(${_tp_archive} PRIVATE
@@ -1888,6 +1894,13 @@ if(MSVC)
             if(_tp_split_opts)
                 target_compile_options(${_tp_archive} PRIVATE
                     ${_tp_split_opts})
+            endif()
+            if(_tp_split_link_libs)
+                # Imported dependencies such as MKL::MKL carry include
+                # directories as usage requirements; mirror the link list so
+                # the slices compile with the same headers as p10.
+                target_link_libraries(${_tp_archive} PRIVATE
+                    ${_tp_split_link_libs})
             endif()
             set_target_properties(${_tp_archive} PROPERTIES
                 UNITY_BUILD OFF

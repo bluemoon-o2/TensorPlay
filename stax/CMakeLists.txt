@@ -38,8 +38,12 @@ set_target_properties(stax PROPERTIES
     ARCHIVE_OUTPUT_DIRECTORY_DEBUG "${TP_LIB_DIR}"
 )
 
-install(TARGETS stax
-    RUNTIME DESTINATION tensorplay/lib
-    LIBRARY DESTINATION tensorplay/lib
-    ARCHIVE DESTINATION tensorplay/lib
-)
+if(NOT MSVC)
+    # The MSVC build statically links stax into _C.pyd; the wheel does not
+    # ship the build-time archive.
+    install(TARGETS stax
+        RUNTIME DESTINATION tensorplay/lib
+        LIBRARY DESTINATION tensorplay/lib
+        ARCHIVE DESTINATION tensorplay/lib
+    )
+endif()

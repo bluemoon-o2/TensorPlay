@@ -2061,10 +2061,12 @@ set(TP_INSTALL_TARGETS p10 stax)
 if(TARGET tp_python)
     list(APPEND TP_INSTALL_TARGETS tp_python)
 endif()
-install(TARGETS ${TP_INSTALL_TARGETS}
-    LIBRARY DESTINATION tensorplay/lib
-    RUNTIME DESTINATION tensorplay/lib
-)
+if(NOT MSVC)
+    install(TARGETS ${TP_INSTALL_TARGETS}
+        LIBRARY DESTINATION tensorplay/lib
+        RUNTIME DESTINATION tensorplay/lib
+    )
+endif()
 
 install(TARGETS _C
     LIBRARY DESTINATION tensorplay/_C
