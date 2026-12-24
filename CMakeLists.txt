@@ -622,16 +622,21 @@ if(TP_USE_FAST_LINKER AND NOT WIN32 AND NOT APPLE AND NOT USE_METAX AND NOT USE_
 endif()
 
 # Ninja job pools: serialize heavy links (link=1) and bound concurrent CUDA
-# compiles based on physical RAM so 30 GiB hosts never thrash swap.
+# compiles based on physical RAM and CPU cores so smaller hosts never thrash
+# swap while high-core/high-RAM hosts saturate compilation.
 if(CMAKE_GENERATOR MATCHES "Ninja")
     if(NOT DEFINED TP_CUDA_COMPILE_JOBS)
         cmake_host_system_information(RESULT _tp_mem_mib QUERY TOTAL_PHYSICAL_MEMORY)
-        math(EXPR _tp_cuda_jobs "${_tp_mem_mib} / 7168")
+        cmake_host_system_information(RESULT _tp_nproc QUERY NUMBER_OF_LOGICAL_CORES)
+        math(EXPR _tp_cuda_jobs "${_tp_mem_mib} / 3584")
         if(_tp_cuda_jobs LESS 1)
             set(_tp_cuda_jobs 1)
         endif()
-        if(_tp_cuda_jobs GREATER 8)
-            set(_tp_cuda_jobs 8)
+        if(_tp_nproc GREATER 0 AND _tp_cuda_jobs GREATER _tp_nproc)
+            set(_tp_cuda_jobs "${_tp_nproc}")
+        endif()
+        if(_tp_cuda_jobs GREATER 16)
+            set(_tp_cuda_jobs 16)
         endif()
         set(TP_CUDA_COMPILE_JOBS "${_tp_cuda_jobs}" CACHE STRING
             "Max concurrent CUDA compile jobs in Ninja cuda_compile pool")
