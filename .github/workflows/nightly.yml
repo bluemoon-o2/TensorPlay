@@ -396,8 +396,10 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3, 4, 5]
     permissions:
-      contents: read
+      contents: write
       actions: read
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/_binary-build-test.yml
     with:
       build_name: tensorplay-windows-x86_64-cu130-prewarm-${{ matrix.shard }}-nightly
