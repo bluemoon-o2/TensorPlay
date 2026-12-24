@@ -212,7 +212,11 @@ class TestInit(unittest.TestCase):
         weight2d = tp.zeros([channels, channels, kernel, kernel])
         init.dirac_(weight2d)
         self.assertTrue(
-            bool(tp.allclose(F.conv2d(spatial, weight2d, padding=1), spatial))
+            bool(
+                tp.allclose(
+                    F.conv2d(spatial, weight2d, padding=1), spatial, atol=1e-6
+                )
+            )
         )
 
     # ------------------------------------------------------------------

@@ -1859,6 +1859,13 @@ if(MSVC)
     target_link_options(_C PRIVATE
         "/WHOLEARCHIVE:$<TARGET_FILE:p10>"
         "/WHOLEARCHIVE:$<TARGET_FILE:stax>")
+    get_property(_tp_default_kernel_targets GLOBAL PROPERTY TP_P10_DEFAULT_KERNEL_TARGETS)
+    if(_tp_default_kernel_targets)
+        # Default-tier CPU kernel objects stay outside p10.lib so the
+        # static archive remains under lib.exe's 4 GiB COFF ceiling.
+        # Link them before p10_cpu_isa so baseline inline definitions win.
+        target_link_libraries(_C PRIVATE ${_tp_default_kernel_targets})
+    endif()
     if(TARGET p10_cuda)
         # The backend objects carry the registrations the module needs, and
         # linking an object library contributes its objects directly, so no

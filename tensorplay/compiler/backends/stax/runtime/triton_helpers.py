@@ -42,6 +42,10 @@ def _triton_jit(fn):
     return fn if triton is None else triton.jit(fn)
 
 
+def _tl_constexpr(value):
+    return value if tl is None else tl.constexpr(value)
+
+
 def set_driver_to_cpu():
     """Make the host backend the one launches are made through.
 
@@ -440,7 +444,7 @@ def online_softmax_combine_with_sum(
     return out_max, out_sum
 
 
-@triton.jit
+@_triton_jit
 def welford_reduce(value, mean, m2, weight, first_iteration):
     if first_iteration:
         new_weight = tl.full(weight.shape, 1, weight.dtype)
@@ -454,7 +458,7 @@ def welford_reduce(value, mean, m2, weight, first_iteration):
     return new_mean, new_m2, new_weight
 
 
-@triton.jit
+@_triton_jit
 def welford_combine(mean_1, m2_1, weight_1, mean_2, m2_2, weight_2):
     delta = tl.where(mean_1 == mean_2, 0.0, mean_2 - mean_1)
     new_weight = weight_1 + weight_2
@@ -466,18 +470,18 @@ def welford_combine(mean_1, m2_1, weight_1, mean_2, m2_2, weight_2):
     )
 
 
-@triton.jit
+@_triton_jit
 def welford(mean, m2, weight, dim):
     return tl.reduce((mean, m2, weight), dim, welford_combine)
 
 
-@triton.jit
+@_triton_jit
 def device_assert_then(cond, msg, r):
     tl.device_assert(cond, msg)
     return r
 
 
-@triton.jit
+@_triton_jit
 def _random_4x_to_block(r0, r1, r2, r3):
     # Lanes are laid out by logical offset, so the stream drawn does not depend
     # on the block size.
@@ -485,7 +489,7 @@ def _random_4x_to_block(r0, r1, r2, r3):
     return tl.reshape(tl.join(tl.join(r0, r2), tl.join(r1, r3)), [size * 4])
 
 
-@triton.jit
+@_triton_jit
 def rand4x(seed, offsets, BLOCK: tl.constexpr):
     offsets = offsets.to(tl.uint32)
     seed = tl.min(seed + offsets * 0, axis=0)
@@ -497,7 +501,7 @@ def rand4x(seed, offsets, BLOCK: tl.constexpr):
     return tl.rand(seed, offsets)
 
 
-@triton.jit
+@_triton_jit
 def randn4x(seed, offsets, BLOCK: tl.constexpr):
     offsets = offsets.to(tl.uint32)
     seed = tl.min(seed + offsets * 0, axis=0)
@@ -509,7 +513,7 @@ def randn4x(seed, offsets, BLOCK: tl.constexpr):
     return tl.randn(seed, offsets)
 
 
-@triton.jit
+@_triton_jit
 def randint64(seed, offset, low, high):
     r0, r1, _r2, _r3 = tl.randint4x(seed, offset)
     r0 = r0.to(tl.uint64)
@@ -521,17 +525,17 @@ def randint64(seed, offset, low, high):
     return result
 
 
-@triton.jit
+@_triton_jit
 def _any_combine(a, b):
     return a | b
 
 
-@triton.jit
+@_triton_jit
 def any(a, dim):
     return tl.reduce(a, dim, _any_combine)
 
 
-@triton.jit
+@_triton_jit
 def bucketize_binary_search(
     values: tl.tensor,
     boundaries_ptr: tl.tensor,
@@ -594,7 +598,7 @@ def bucketize_binary_search(
     return low
 
 
-@triton.jit
+@_triton_jit
 def pack_value_flag(
     value,
     flag,
@@ -608,7 +612,7 @@ def pack_value_flag(
     return flag.to(DTYPE_PACK) | (uv << bitwidth)
 
 
-@triton.jit
+@_triton_jit
 def unpack_value(
     pack,
     DTYPE_VALUE,
@@ -621,12 +625,12 @@ def unpack_value(
     return value_uint.to(DTYPE_VALUE, bitcast=True)
 
 
-@triton.jit
+@_triton_jit
 def unpack_flag(pack, DTYPE_FLAG):
     return pack.to(DTYPE_FLAG)
 
 
-@triton.jit
+@_triton_jit
 def exclusive_scan_decoupled_lookback(
     scratch_base,
     block_value,
@@ -741,7 +745,7 @@ def exclusive_scan_decoupled_lookback(
     return exclusive_prefix
 
 
-@triton.jit
+@_triton_jit
 def exclusive_scan_decoupled_lookback_64(scratch_base, block_value, index, combine_fn):
     """The decoupled look-back for 64-bit values, which cannot be packed with
     their flag: each block keeps a 32-bit flag in the low word of slot 0 and
@@ -791,7 +795,7 @@ def exclusive_scan_decoupled_lookback_64(scratch_base, block_value, index, combi
     return exclusive_prefix
 
 
-@triton.jit
+@_triton_jit
 def frexp(x):
     zero = x == 0
     not_finite = libdevice.isinf(x).to(tl.int1) | libdevice.isnan(x).to(tl.int1)
@@ -803,7 +807,7 @@ def frexp(x):
     return mantissa, exponent
 
 
-@triton.jit
+@_triton_jit
 def _compare_and_swap_with_index(
     x,
     idxs,
@@ -888,7 +892,7 @@ def _compare_and_swap_with_index(
     return ret.to(x.dtype, bitcast=True), new_idxs
 
 
-@triton.jit
+@_triton_jit
 def _bitonic_merge_with_index(
     x,
     idxs,
@@ -917,14 +921,14 @@ def _bitonic_merge_with_index(
     return x, idxs
 
 
-@triton.jit
+@_triton_jit
 def sort_with_index(
     x,
     idxs,
     rnumel,
     dim: tl.constexpr = None,
-    stable: tl.constexpr = tl.constexpr(False),
-    descending: tl.constexpr = tl.constexpr(False),
+    stable: tl.constexpr = _tl_constexpr(False),
+    descending: tl.constexpr = _tl_constexpr(False),
 ):
     """``x`` sorted along its last axis by bitonic merges, with ``idxs``
     carried along; positions at or past ``rnumel`` sort last."""
@@ -950,7 +954,7 @@ def sort_with_index(
     return x, idxs
 
 
-@triton.jit
+@_triton_jit
 def select_one(x, mask, dim, keep_dims=False):
     idtype = tl.core.get_int_dtype(x.dtype.primitive_bitwidth, signed=False)
     ix = x.to(idtype, bitcast=True)
@@ -958,7 +962,7 @@ def select_one(x, mask, dim, keep_dims=False):
     return iy.to(idtype).to(x.dtype, bitcast=True)
 
 
-@triton.jit
+@_triton_jit
 def x_grid_barrier(sem):
     """Waits until every block of the grid that shares this block's y and z
     program ids has arrived.
@@ -1023,7 +1027,7 @@ def if_mask(mask, val, *, _builder: object = None) -> tl.constexpr:
     return val
 
 
-@triton.jit
+@_triton_jit
 def inline_asm_pack(x, pack: tl.constexpr):
     """``x`` flattened and padded with zeros to a multiple of ``pack``."""
 
@@ -1036,7 +1040,7 @@ def inline_asm_pack(x, pack: tl.constexpr):
     return result
 
 
-@triton.jit
+@_triton_jit
 def inline_asm_unpack(x, orig, pack: tl.constexpr):
     """The padding of ``inline_asm_pack`` removed, in ``orig``'s shape."""
 
