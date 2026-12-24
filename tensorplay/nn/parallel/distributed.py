@@ -312,10 +312,17 @@ class DistributedDataParallel(Module, Joinable):
         their readiness approximates gradient production order. Per-param
         ``bucket_views_in``) so the backward hot path never recreates them.
         """
+        # Reverse parameters first and use a 1 MB first-bucket cap (matching
+        # PyTorch DDP) so the first bucket launches NCCL immediately when the
+        # earliest backward gradient lands, while shrinking the non-overlapped
+        # tail bucket at the end of backward.
+        rev_params = list(reversed(parameters))
+        rev_sparse = list(reversed(expect_sparse_gradient))
+        first_bucket_cap = min(1024 * 1024, self.bucket_bytes_cap)
         bucket_indices, _ = dist._compute_bucket_assignment_by_size(
-            parameters,
-            [self.bucket_bytes_cap],
-            expect_sparse_gradient=expect_sparse_gradient,
+            rev_params,
+            [first_bucket_cap, self.bucket_bytes_cap],
+            expect_sparse_gradient=rev_sparse,
         )
 
         self._buckets = []
@@ -329,8 +336,8 @@ class DistributedDataParallel(Module, Joinable):
         # outstanding; guards against unused params without find_unused.
         self._require_finalize = False
 
-        for bucket_index, indices in enumerate(reversed(bucket_indices)):
-            params = [parameters[i] for i in indices]
+        for bucket_index, indices in enumerate(bucket_indices):
+            params = [rev_params[i] for i in indices]
             offsets, lengths, shapes = [], [], []
             acc = 0
             for p in params:
@@ -383,15 +390,17 @@ class DistributedDataParallel(Module, Joinable):
         # path (_match_all_reduce_for_bwd_pass), which shares the same
         # buffers.
         self._c_reducer = None
+        _dist_mod = getattr(_C, "_distributed", None)
+        _c_reducer_cls = getattr(_dist_mod, "DDPReducer", None) if _dist_mod is not None else getattr(_C, "DDPReducer", None)
         if (
             self.device_type == "cuda"
             and self._comm_handle is not None
-            and hasattr(_C, "DDPReducer")
+            and _c_reducer_cls is not None
             and not self.find_unused_parameters
             and not self._comm_hooks
             and not self._sparse_grad_keys
         ):
-            self._c_reducer = _C.DDPReducer(
+            self._c_reducer = _c_reducer_cls(
                 [b["params"] for b in self._buckets],
                 [b["buffer"] for b in self._buckets],
                 self._comm_handle,
@@ -727,26 +736,21 @@ class DistributedDataParallel(Module, Joinable):
             dist.all_reduce(buffer, op=op, group=self.process_group)
             self._copy_bucket_back(bstate, buffer)
             return
-        # fp32: let NCCL average natively (ncclAvg) — no separate div_ pass
-        # avoid accumulating large unscaled values at reduced precision.
-        if buffer.dtype == tp.float32:
-            op = dist.ReduceOp.AVG
-        else:
-            buffer.div_(world_size)
-            op = dist.ReduceOp.SUM
-        # NCCL on a dedicated stream). The copy-in above ran on the current
-        # stream; hand the bucket to the comm stream, all-reduce and copy the
-        # reduced grads back there, and only join the current stream once the
-        # final bucket has been reduced. This lets earlier buckets'
-        # all-reduces run while the autograd engine is still computing later
-        # gradients. Stream ordering (the optimizer step runs on the current
-        # stream after the join) guarantees the grads are reduced before they
-        # are consumed.
+        # fp32/fp64/bf16: let NCCL average natively (ncclAvg) — BF16 shares
+        # FP32's exponent range, avoiding a full-memory div_ pass on the compute
+        # stream. For fp16, pre-divide on the comm stream to avoid overflow.
+        use_native_avg = buffer.dtype in (tp.float32, tp.float64, tp.bfloat16)
+        op = dist.ReduceOp.AVG if use_native_avg else dist.ReduceOp.SUM
+        # Hand the bucket to the comm stream, all-reduce and copy the reduced
+        # grads back there, and only join the current stream once the final
+        # bucket has been reduced.
         if self._comm_stream is None:
             self._comm_stream = tp.cuda.Stream(device=buffer.device)
         cur = tp.cuda.current_stream(buffer.device)
         self._comm_stream.wait_stream(cur)
         with tp.cuda.stream(self._comm_stream):
+            if not use_native_avg:
+                buffer.div_(world_size)
             self._comm_handle.all_reduce(buffer, int(op), False)
             if not self.gradient_as_bucket_view:
                 self._copy_bucket_back(bstate, buffer)

@@ -1006,21 +1006,23 @@ def _apply_nccl_autotune() -> None:
     """Apply topology-aware NCCL defaults before the first communicator init.
 
     NCCL's auto-tuned channel grid under-utilizes intra-node GPUs that lack
-    direct P2P (traffic is staged through host SHM); a wider channel grid
-    raises large-message bandwidth by ~20% on such hosts. Only values the user
-    has not explicitly set are filled in, so manual ``NCCL_*`` tuning always
-    wins.
+    direct P2P (traffic is staged through host SHM); widening the minimum
+    channel count raises large-message bandwidth on such hosts. When direct
+    P2P is available (PCIe P2P / NVLink), leave NCCL's native autotuner
+    unclamped so modern GPUs (e.g. Blackwell) reach full bus bandwidth and
+    pick optimal CTA counts during compute/comm overlap. Manual ``NCCL_*``
+    overrides always win.
     """
     global _NCCL_AUTOTUNED
     if _NCCL_AUTOTUNED:
         return
     _NCCL_AUTOTUNED = True
-    defaults = {
-        "NCCL_MIN_NCHANNELS": "16",
-        "NCCL_MAX_NCHANNELS": "16",
-    }
-    for key, value in defaults.items():
-        os.environ.setdefault(key, value)
+    try:
+        if tp.cuda.device_count() > 1 and tp.cuda.can_device_access_peer(0, 1):
+            return
+    except Exception:
+        pass
+    os.environ.setdefault("NCCL_MIN_NCHANNELS", "16")
 
 
 def _select_nccl_device(pg) -> None:
@@ -1423,7 +1425,7 @@ def _contiguous_view(t: tp.Tensor):
     """
     if t.is_contiguous():
         return t, None
-    buf = tp.zeros(t.shape, dtype=t.dtype, device=t.device)
+    buf = tp.empty(t.shape, dtype=t.dtype, device=t.device)
     buf.copy_(t)
     return buf, (lambda: t.copy_(buf))
 
@@ -1520,6 +1522,15 @@ def broadcast(
 ):
     pg = _resolve_group(group)
     _, group_src = _canonicalize_group_rank(pg, src, group_src)
+    comm = pg.comm
+    if (
+        comm is not None
+        and not async_op
+        and not tensor.is_complex()
+        and tensor.is_contiguous()
+    ):
+        comm.broadcast(tensor, group_src, False)
+        return None
     tensor_base = _collective_view(tensor)
     if pg.backend != Backend.NCCL:
         buf, restore = _contiguous_view(tensor_base)
@@ -1537,6 +1548,16 @@ def broadcast(
 def all_reduce(tensor: tp.Tensor, op: int = ReduceOp.SUM, group=None,
                async_op: bool = False):
     pg = _resolve_group(group)
+    comm = pg.comm
+    if (
+        comm is not None
+        and not async_op
+        and not tensor.is_complex()
+        and not tensor.is_sparse
+        and tensor.is_contiguous()
+    ):
+        comm.all_reduce(tensor, int(op), False)
+        return None
     if tensor.is_complex() and not supports_complex(op):
         raise RuntimeError("reduction operation does not support complex tensors")
     if tensor.is_sparse and pg.backend != Backend.NCCL:
@@ -1615,7 +1636,7 @@ def all_gather(tensor_list: List[tp.Tensor], tensor: tp.Tensor, group=None,
     input_base = _collective_view(tensor)
     output_bases = [_collective_view(output) for output in tensor_list]
     n = input_base.numel()
-    out = tp.zeros(pg.size() * n, dtype=input_base.dtype,
+    out = tp.empty(pg.size() * n, dtype=input_base.dtype,
                    device=tensor.device)
     send_t, restore = _contiguous_view(input_base)
     copies = [(output_base, out[i * n:(i + 1) * n].view(output_base.shape))
@@ -1672,7 +1693,7 @@ def gather(
         if len(gather_list) != pg.size():
             raise ValueError("gather_list must have one tensor per process-group rank")
         n = input_base.numel()
-        recv_obj = tp.zeros(pg.size() * n, dtype=input_base.dtype, device=tensor.device)
+        recv_obj = tp.empty(pg.size() * n, dtype=input_base.dtype, device=tensor.device)
         for i, t in enumerate(gather_list):
             output_base = _collective_view(t)
             copies.append(

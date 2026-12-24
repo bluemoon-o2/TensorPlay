@@ -14,6 +14,7 @@
 #include <deque>
 #include <future>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <unordered_map>
 
@@ -204,8 +205,7 @@ struct CollectiveState {
     const char* name = nullptr;
     Clock::time_point start = Clock::now();
     int64_t timeout_ms = 0;
-    cuda::CUDAEvent ready;
-    cuda::CUDAEvent end;
+    std::optional<cuda::CUDAEvent> end;
     bool barrier = false;
     bool captured = false;
     bool completed = false;
@@ -227,6 +227,11 @@ struct GroupState {
     // Serializes submissions so sequence numbers match launch order across
     // ranks; held outside `mutex` so the watchdog can abort a stuck launch.
     std::mutex launch_mutex;
+    // Reused under `launch_mutex` to order `stream` after `caller` without
+    // per-collective cudaEventCreate/cudaEventDestroy overhead.
+    cuda::CUDAEvent ready_event;
+    // Pool of non-timing CUDAEvents recycled once collectives complete.
+    std::vector<cuda::CUDAEvent> event_pool;
     std::condition_variable changed;
     std::deque<std::shared_ptr<CollectiveState>> pending;
     int64_t timeout_ms;
@@ -251,9 +256,27 @@ struct GroupState {
 
     GroupState(std::string name, int device, int rank, int size, int64_t timeout)
         : name(std::move(name)), device(device), rank(rank), size(size),
-          stream(cuda::getStreamFromPool(0, device)), timeout_ms(timeout) {
+          stream(cuda::getStreamFromPool(-1, device)), timeout_ms(timeout) {
         TP_CHECK(size > 0 && rank >= 0 && rank < size, "Invalid process group rank or size");
         TP_CHECK(timeout >= 0, "Process group timeout must be non-negative");
+        event_pool.reserve(32);
+    }
+
+    cuda::CUDAEvent acquireEndEventLocked() {
+        if (!event_pool.empty()) {
+            cuda::CUDAEvent ev = std::move(event_pool.back());
+            event_pool.pop_back();
+            return ev;
+        }
+        return cuda::CUDAEvent(false, false, false);
+    }
+
+    void releaseEndEventLocked(std::optional<cuda::CUDAEvent>& ev) {
+        if (!ev.has_value()) return;
+        if (event_pool.size() < 128) {
+            event_pool.push_back(std::move(*ev));
+        }
+        ev.reset();
     }
 
     ~GroupState() {
@@ -347,9 +370,10 @@ struct GroupState {
             // launch has not settled have no end event yet; their deadline is
             // still enforced below, and the abort unblocks the submitter.
             while (!pending.empty() && pending.front()->launched &&
-                   pending.front()->end.query()) {
+                   (!pending.front()->end || pending.front()->end->query())) {
                 const auto& work = pending.front();
                 work->completed = true;
+                releaseEndEventLocked(work->end);
                 recordCollectiveEnd(work->trace);
                 pending.pop_front();
                 changed.notify_all();
@@ -385,17 +409,19 @@ WorkNCCL::WorkNCCL(std::shared_ptr<GroupState> group, std::shared_ptr<Collective
 
 bool WorkNCCL::isCompleted() const {
     std::lock_guard<std::mutex> lock(group_->mutex);
-    if (work_->captured) return !cuda::isCapturing() && work_->end.query();
-    if (!work_->completed) group_->poll();
+    if (work_->completed) return true;
+    if (work_->captured) {
+        return !cuda::isCapturing() && (!work_->end || work_->end->query());
+    }
+    group_->poll();
     return work_->completed || !group_->error.empty();
 }
 
 void WorkNCCL::blockCurrentStream() const {
-    {
-        std::lock_guard<std::mutex> lock(group_->mutex);
-        if (!work_->completed && !group_->error.empty()) TP_THROW(RuntimeError, group_->error);
-    }
-    work_->end.block(cuda::getCurrentCUDAStream(group_->device));
+    std::lock_guard<std::mutex> lock(group_->mutex);
+    if (!work_->completed && !group_->error.empty()) TP_THROW(RuntimeError, group_->error);
+    if (work_->completed || !work_->end) return;
+    work_->end->block(cuda::getCurrentCUDAStream(group_->device));
 }
 
 bool WorkNCCL::wait(int64_t timeout_ms) const {
@@ -428,9 +454,10 @@ bool WorkNCCL::wait(int64_t timeout_ms) const {
         }
     }
     blockCurrentStream();
-    {
-        // Drain finished work so the trace records completion promptly even
-        // when the caller never queries the handle again.
+    if (host_wait || isFlightRecorderEnabled()) {
+        // Drain finished work promptly when host-waiting or tracing. On the
+        // async stream-wait hot path, the background watchdog polls and
+        // recycles events without adding driver queries to the submit thread.
         std::lock_guard<std::mutex> lock(group_->mutex);
         group_->poll();
     }
@@ -522,6 +549,7 @@ WorkNCCL ProcessGroupNCCL::run(std::vector<Collective> ops, bool async_op,
         group.checkOpen();
         work->sequence = ++group.sequence;
         work->timeout_ms = group.timeout_ms;
+        work->end.emplace(group.acquireEndEventLocked());
         work->trace = recordCollectiveStart(
             group.name, work->name, group.comm, group.device, numel,
             static_cast<int>(primary(first).dtype()));
@@ -535,8 +563,8 @@ WorkNCCL ProcessGroupNCCL::run(std::vector<Collective> ops, bool async_op,
     }
     try {
         if (stream.stream() != caller.stream()) {
-            work->ready.record(caller);
-            work->ready.block(stream);
+            group.ready_event.record(caller);
+            group.ready_event.block(stream);
         }
         cuda::CUDAStreamGuard stream_guard(stream);
         // Accessing storage under the stream guard registers every input
@@ -547,13 +575,11 @@ WorkNCCL ProcessGroupNCCL::run(std::vector<Collective> ops, bool async_op,
         // to launch order, which the peer ranks match against.
         launchBatch(ops, group.comm, reinterpret_cast<void*>(stream.stream()), group.size);
         for (auto& copy : copies) copy.first.copy_(copy.second);
-        work->end.record(stream);
+        work->end->record(stream);
         std::lock_guard<std::mutex> lock(group.mutex);
         work->launched = true;
         if (work->captured) {
             recordCollectiveEnd(work->trace, "captured");
-        } else {
-            group.changed.notify_all();
         }
     } catch (const std::exception& e) {
         std::lock_guard<std::mutex> lock(group.mutex);
@@ -765,6 +791,7 @@ bool ProcessGroupNCCL::supportsTensorAlloc() const {
 int ProcessGroupNCCL::device() const { return state_->device; }
 int ProcessGroupNCCL::rank() const { return state_->rank; }
 int ProcessGroupNCCL::size() const { return state_->size; }
+const cuda::CUDAStream& ProcessGroupNCCL::stream() const { return state_->stream; }
 
 uint64_t ProcessGroupNCCL::splitCount() const {
     std::lock_guard<std::mutex> lock(state_->mutex);

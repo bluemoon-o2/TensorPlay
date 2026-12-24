@@ -2,6 +2,7 @@
 
 #ifdef USE_CUDA
 
+#include "CUDARuntime.h"
 #include "NCCLContext.h"
 #include "Tensor.h"
 
@@ -92,6 +93,7 @@ public:
     int device() const;
     int rank() const;
     int size() const;
+    const cuda::CUDAStream& stream() const;
     uint64_t splitCount() const;
     uint64_t sequenceNumber() const;
     std::string error() const;

@@ -200,7 +200,12 @@ public:
         }
         device_index_ = bucket_buffers.empty()
             ? 0 : bucket_buffers[0].device().index();
-        comm_stream_ = tensorplay::cuda::getStreamFromPool(0, device_index_);
+        // Run bucket reductions and copy-back directly on ProcessGroupNCCL's
+        // high-priority comm stream so there is no extra stream hop, no
+        // per-bucket ready-event sync, and NCCL CTAs can preempt backward
+        // GEMMs for full compute/comm overlap.
+        comm_stream_ = comm_ ? comm_->stream()
+                             : tensorplay::cuda::getStreamFromPool(-1, device_index_);
         buckets_.reserve(bucket_params.size());
         for (size_t bi = 0; bi < bucket_params.size(); ++bi) {
             Bucket b;
@@ -252,6 +257,12 @@ public:
     // ensure_prior_reduction_finished).
     void prepare_for_iteration() {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (comm_) {
+            const std::string err = comm_->error();
+            if (!err.empty()) {
+                TP_THROW(RuntimeError, err);
+            }
+        }
         if (require_finalize_) {
             TP_THROW(RuntimeError,
                      "Expected to have finished reduction in the prior "
@@ -325,22 +336,33 @@ private:
     void reduce_bucket_locked(Bucket& b) {
         if (world_size_ <= 1) return;
         namespace nccl = tensorplay::nccl;
-        nccl::ReduceOp op = nccl::ReduceOp::Avg;
-        if (b.buffer.dtype() != tensorplay::DType::Float32) {
-            // accumulating unscaled values at reduced precision.
-            b.buffer.div_(tensorplay::Scalar(static_cast<int64_t>(world_size_)));
-            op = nccl::ReduceOp::Sum;
-        }
-        // Hand the bucket to the comm stream (copy-in ran on the current
-        // compute stream), all-reduce and copy the reduced grads back there,
-        // then join the compute stream once the final bucket is reduced.
+        // FP32, FP64, and BF16 share sufficient dynamic range for native
+        // ncclAvg inside NCCL without a separate full-memory div_ pass.
+        // For FP16, pre-divide on the comm stream so we avoid overflow without
+        // stalling the compute stream.
+        const auto dtype = b.buffer.dtype();
+        const bool use_native_avg =
+            dtype == tensorplay::DType::Float32 ||
+            dtype == tensorplay::DType::Float64 ||
+            dtype == tensorplay::DType::BFloat16;
+        const nccl::ReduceOp op =
+            use_native_avg ? nccl::ReduceOp::Avg : nccl::ReduceOp::Sum;
+        // Hand the bucket from the current compute stream to the high-priority
+        // NCCL comm stream, run async all-reduce + copy-back directly on that
+        // stream, and join the compute stream once the final bucket finishes.
         tensorplay::cuda::CUDAStream cur =
             tensorplay::cuda::getCurrentCUDAStream(device_index_);
         order_ev_.record(cur);
         order_ev_.block(comm_stream_);
         {
             tensorplay::cuda::CUDAStreamGuard guard(comm_stream_);
-            comm_->allReduce(b.buffer, op, false);
+            if (!use_native_avg) {
+                b.buffer.div_(tensorplay::Scalar(static_cast<int64_t>(world_size_)));
+            }
+            // Launch asynchronously on comm_stream_ (== comm_->stream()):
+            // ProcessGroupNCCL skips ready_event and WorkNCCL::wait() overhead,
+            // while the background watchdog still tracks completion & errors.
+            comm_->allReduce(b.buffer, op, /*async_op=*/true);
             if (!gabv_) {
                 std::vector<Tensor> dsts;
                 std::vector<Tensor> srcs;
@@ -355,7 +377,9 @@ private:
                         srcs.push_back(b.views[i]);
                     }
                 }
-                if (!dsts.empty()) {
+                if (dsts.size() == 1) {
+                    dsts[0].copy_(srcs[0]);
+                } else if (!dsts.empty()) {
                     tensorplay::tpx::ops::_foreach_copy_(dsts, srcs, false);
                 }
             }
