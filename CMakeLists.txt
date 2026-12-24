@@ -668,7 +668,8 @@ endif()
 # compiles based on physical RAM and CPU cores so smaller hosts never thrash
 # swap while high-core/high-RAM hosts saturate compilation.
 if(CMAKE_GENERATOR MATCHES "Ninja")
-    if(NOT DEFINED TP_CUDA_COMPILE_JOBS AND DEFINED ENV{TP_CUDA_COMPILE_JOBS})
+    if(NOT DEFINED TP_CUDA_COMPILE_JOBS AND DEFINED ENV{TP_CUDA_COMPILE_JOBS}
+       AND NOT "$ENV{TP_CUDA_COMPILE_JOBS}" STREQUAL "")
         set(TP_CUDA_COMPILE_JOBS "$ENV{TP_CUDA_COMPILE_JOBS}" CACHE STRING
             "Max concurrent CUDA compile jobs in Ninja cuda_compile pool")
     endif()
@@ -697,7 +698,8 @@ if(CMAKE_GENERATOR MATCHES "Ninja")
     # matching PyTorch's FLASH_ATTENTION_MAX_JOBS, so the rest of the build
     # is not throttled to two jobs while the heavy leaves cannot run
     # unboundedly on a 16 GB hosted runner.
-    if(NOT DEFINED TP_FLASH_ATTENTION_COMPILE_JOBS AND DEFINED ENV{FLASH_ATTENTION_MAX_JOBS})
+    if(NOT DEFINED TP_FLASH_ATTENTION_COMPILE_JOBS AND DEFINED ENV{FLASH_ATTENTION_MAX_JOBS}
+       AND NOT "$ENV{FLASH_ATTENTION_MAX_JOBS}" STREQUAL "")
         set(TP_FLASH_ATTENTION_COMPILE_JOBS "$ENV{FLASH_ATTENTION_MAX_JOBS}")
     endif()
     if(NOT DEFINED TP_FLASH_ATTENTION_COMPILE_JOBS)
