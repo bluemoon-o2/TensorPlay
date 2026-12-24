@@ -30,8 +30,13 @@ through three channels.
 
 ## Nightly (preview channel)
 
-The nightly runs on a daily schedule (02:30 UTC); `workflow_dispatch` stays
-available for off-schedule builds and for retrying a specific commit:
+Nightly publication is its own pipeline, separate from the `trunk` smoke gate
+and the release publisher. It runs on a daily schedule (02:30 UTC), on pushes
+to the `nightly` branch, on `ciflow/nightly/*` tags, and on `workflow_dispatch`
+for off-schedule builds and retries of a specific commit. `trunk` builds
+smoke-test wheels (with the lighter `8.6;12.0` CUDA catalog) but never uploads
+them; the complete `7.5;8.0;8.6;9.0;10.0;12.0` catalog (plus `12.0+PTX` on
+nightly builds) belongs to the nightly and publish pipelines.
 
 - A scheduled run is skipped when `main` is at the commit the previous nightly
   already attempted. The comparison is against the last run *whatever its

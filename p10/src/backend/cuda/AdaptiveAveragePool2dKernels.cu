@@ -149,7 +149,7 @@ __global__ void adaptive_avg_pool2d_slice_kernel(const T* __restrict__ input,
     __shared__ M warp_sums[32];
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        sum += __shfl_down_sync(0xffffffffu, sum, offset);
+        sum += __shfl_down_sync(0xffffffffffffffffull, sum, offset);
     }
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -160,7 +160,7 @@ __global__ void adaptive_avg_pool2d_slice_kernel(const T* __restrict__ input,
         M total = (lane < warps) ? warp_sums[lane] : M(0);
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
-            total += __shfl_down_sync(0xffffffffu, total, offset);
+            total += __shfl_down_sync(0xffffffffffffffffull, total, offset);
         }
         if (lane == 0) {
             if (partials != nullptr) {
@@ -187,7 +187,7 @@ __global__ void adaptive_avg_pool2d_fold_kernel(const M* __restrict__ partials,
     __shared__ M warp_sums[32];
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        sum += __shfl_down_sync(0xffffffffu, sum, offset);
+        sum += __shfl_down_sync(0xffffffffffffffffull, sum, offset);
     }
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -198,7 +198,7 @@ __global__ void adaptive_avg_pool2d_fold_kernel(const M* __restrict__ partials,
         M total = (lane < warps) ? warp_sums[lane] : M(0);
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
-            total += __shfl_down_sync(0xffffffffu, total, offset);
+            total += __shfl_down_sync(0xffffffffffffffffull, total, offset);
         }
         if (lane == 0) {
             output[blockIdx.x] = static_cast<T>(total / static_cast<M>(count));

@@ -185,7 +185,7 @@ __global__ void int8_dp4a_gemv_kernel(int64_t K, int64_t N,
             int32_t total = acc[col][r];
 #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1) {
-                total += __shfl_down_sync(0xffffffffu, total, offset);
+                total += __shfl_down_sync(0xffffffffffffffffull, total, offset);
             }
             if (lane == 0) {
                 c[static_cast<int64_t>(r) * N + owner] = total;

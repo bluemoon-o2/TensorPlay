@@ -231,7 +231,7 @@ __global__ void nvFp4GemvKernel(const uint16_t* __restrict__ x,
             float total = accumulator[c][row];
             #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1) {
-                total += __shfl_down_sync(0xffffffffu, total, offset);
+                total += __shfl_down_sync(0xffffffffffffffffull, total, offset);
             }
             if (lane == 0) {
                 out[static_cast<int64_t>(row) * out_features + owner] =
@@ -425,7 +425,7 @@ __global__ void nvfp4BlockScalePass1Kernel(const SrcT* __restrict__ w,
     // Warp-reduce before a single atomicMax per warp.
     for (int offset = 16; offset > 0; offset >>= 1) {
         local_scale = fmaxf(local_scale,
-                            __shfl_down_sync(0xffffffffu, local_scale, offset));
+                            __shfl_down_sync(0xffffffffffffffffull, local_scale, offset));
     }
     if ((threadIdx.x & 31) == 0 && local_scale > 0.0f) {
         atomicMax(global_max_bits, __float_as_uint(local_scale));

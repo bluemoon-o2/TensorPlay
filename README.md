@@ -313,7 +313,7 @@ pip install tensorplay \
 
 ### Nightly (preview) builds
 
-Try tomorrow's features today: every change that passes our build-and-smoke pipeline lands on the rolling `nightly` channel automatically, following the nightly version format (`X.Y.0.dev<date>+cuXXX` / `+cpu`). Only the latest build per variant is kept.
+Try tomorrow's features today: nightly wheels are built by their own pipeline, separate from the `trunk` smoke gate and release publisher. It runs on a daily schedule (02:30 UTC), on pushes to the `nightly` branch, on `ciflow/nightly/*` tags, or via manual `workflow_dispatch`, following the nightly version format (`X.Y.0.dev<date>+cuXXX` / `+cpu`). Only the latest build per variant is kept.
 
 ```bash
 # CUDA nightly — the nightly channel currently builds the cu130 variant

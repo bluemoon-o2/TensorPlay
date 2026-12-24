@@ -942,7 +942,7 @@ __global__ void scan_register_block_kernel(int64_t n_rows, int64_t d_size,
     } else {
         static_assert(kBlockThreads % 32 == 0, "a block is whole warps");
         constexpr int kWarps = kBlockThreads / 32;
-        constexpr unsigned int kFullMask = 0xffffffffu;
+        constexpr unsigned long long kFullMask = 0xffffffffffffffffull;
         __shared__ AccT warp_totals[kWarps];
         const int tid = threadIdx.x;
         const int lane = tid & 31;
@@ -1087,7 +1087,7 @@ struct ScanPacketTile {
         const int tid = static_cast<int>(threadIdx.x);
         const int lane = tid & 31;
         const int warp = tid >> 5;
-        constexpr unsigned int kFullMask = 0xffffffffu;
+        constexpr unsigned long long kFullMask = 0xffffffffffffffffull;
         __shared__ AccT warp_totals[kWarps];
         const AccT identity = static_cast<AccT>(init_val);
         // A thread owns kPackets consecutive packets of the pass, so a pass

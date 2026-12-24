@@ -476,7 +476,7 @@ __global__ void int8pack_half_gemv_kernel(uint16_t* __restrict__ out,
             float total = acc[c][r];
 #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1) {
-                total += __shfl_down_sync(0xffffffffu, total, offset);
+                total += __shfl_down_sync(0xffffffffffffffffull, total, offset);
             }
             if (lane == 0) {
                 out[static_cast<int64_t>(r) * N + owner] =
@@ -841,8 +841,9 @@ constexpr __host__ __device__ bool isPowerOf2(T v) {
 // (scale, zero):  reconstructed = bf16(int4) * scale + zero.
 __device__ inline bf16x2x4 convert_i4x8_to_bf16x2x4(uint32_t source) {
   bf16x2x4 result;
-  constexpr int kElements = 8;
   uint32_t* h = reinterpret_cast<uint32_t*>(&result);
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+  constexpr int kElements = 8;
   uint32_t const source_i4s = source;
   static constexpr uint32_t immLut = (0xf0 & 0xcc) | 0xaa;
   static constexpr uint32_t MASK = 0x000f000f;
@@ -868,6 +869,11 @@ __device__ inline bf16x2x4 convert_i4x8_to_bf16x2x4(uint32_t source) {
         : "=r"(h[ii])
         : "r"(h[ii]), "r"(BF16_ONE), "r"(BF16_BIAS));
   }
+#else
+  (void)source;
+#pragma unroll
+  for (int ii = 0; ii < 4; ++ii) h[ii] = 0u;
+#endif
   return result;
 }
 
@@ -1393,6 +1399,7 @@ template <>
 struct Int4Convert<tensorplay::BFloat16> {
   static __device__ void convert(uint32_t word, tensorplay::BFloat16 scale,
                                  tensorplay::BFloat16 zero, uint32_t out[4]) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
     bf16x2x4 v = convert_i4x8_to_bf16x2x4(word);
     __nv_bfloat162 s =
         __bfloat162bfloat162(*reinterpret_cast<__nv_bfloat16*>(&scale));
@@ -1403,6 +1410,13 @@ struct Int4Convert<tensorplay::BFloat16> {
       v.vals[i] = __hfma2(v.vals[i], s, z);
       out[i] = *reinterpret_cast<uint32_t*>(&v.vals[i]);
     }
+#else
+    (void)word;
+    (void)scale;
+    (void)zero;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) out[i] = 0u;
+#endif
   }
 };
 
@@ -1432,11 +1446,17 @@ __device__ __forceinline__ void mma16n8k16(float acc[4], const uint32_t a[4],
   // The A fragment is supplied already in mma order (a0: row g, col 2t;
   // a1: row g+8, col 2t; a2: row g, col 2t+8; a3: row g+8, col 2t+8).
   if constexpr (std::is_same_v<T, tensorplay::BFloat16>) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void)a;
+    (void)b0;
+    (void)b1;
+#endif
   } else {
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -1453,13 +1473,19 @@ __device__ __forceinline__ void mma16n8k16(float acc[4], const uint32_t a[4],
 // m16n8k16 register layout (padded stride -> conflict-free reads), and B
 // stays packed as int32 words, dequantized in registers before each MMA.
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
   const uint32_t s = __cvta_generic_to_shared(smem);
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
+#else
+  *reinterpret_cast<uint4*>(smem) = *reinterpret_cast<const uint4*>(gmem);
+#endif
 }
 
 template <int N>
 __device__ __forceinline__ void cp_async_wait_group() {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
   asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
 }
 
 template <typename T>
@@ -1467,6 +1493,7 @@ __global__ __launch_bounds__(256) void int4pack_tc_mm_kernel(
     const T* __restrict__ A, const int32_t* __restrict__ B,
     const T* __restrict__ QSZ, T* __restrict__ C, int M, int N, int K,
     int group_size) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
   constexpr int BM = 64;
   constexpr int BN = 128;
   constexpr int BK = 32;
@@ -1617,6 +1644,7 @@ __global__ __launch_bounds__(256) void int4pack_tc_mm_kernel(
       }
     }
   }
+#endif
 }
 
 #endif // !defined(USE_ROCM)

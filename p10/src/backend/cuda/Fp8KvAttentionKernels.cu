@@ -91,14 +91,14 @@ __device__ __forceinline__ void decodeFour(uint32_t raw, float* wide) {
 
 __device__ __forceinline__ float warpMax(float value) {
     for (int offset = 16; offset > 0; offset >>= 1) {
-        value = fmaxf(value, __shfl_xor_sync(0xFFFFFFFFu, value, offset));
+        value = fmaxf(value, __shfl_xor_sync(0xffffffffffffffffull, value, offset));
     }
     return value;
 }
 
 __device__ __forceinline__ float warpSum(float value) {
     for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_xor_sync(0xFFFFFFFFu, value, offset);
+        value += __shfl_xor_sync(0xffffffffffffffffull, value, offset);
     }
     return value;
 }

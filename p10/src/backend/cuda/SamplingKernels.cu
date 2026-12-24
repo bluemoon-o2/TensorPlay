@@ -107,7 +107,7 @@ __device__ __forceinline__ void block_inclusive_scan(
   float x = v[kItems - 1];
 #pragma unroll
   for (int off = 1; off < 32; off <<= 1) {
-    float y = __shfl_up_sync(0xffffffffu, x, off);
+    float y = __shfl_up_sync(0xffffffffffffffffull, x, off);
     if (lane >= off) x += y;
   }
   if (lane == 31) warp_sums[warp] = x;
@@ -118,7 +118,7 @@ __device__ __forceinline__ void block_inclusive_scan(
     float w = (lane < nwarps) ? warp_sums[lane] : 0.f;
 #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
-      float y = __shfl_up_sync(0xffffffffu, w, off);
+      float y = __shfl_up_sync(0xffffffffffffffffull, w, off);
       if (lane >= off) w += y;
     }
     if (lane < nwarps) warp_sums[lane] = w;

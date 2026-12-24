@@ -127,7 +127,7 @@ __device__ __forceinline__ double dev_sqrt<double>(double v) {
 template <typename AccT>
 __device__ __forceinline__ AccT warp_reduce_sum(AccT v) {
   for (int offset = warpSize / 2; offset > 0; offset >>= 1) {
-    v += __shfl_xor_sync(0xffffffffu, v, offset);
+    v += __shfl_xor_sync(0xffffffffffffffffull, v, offset);
   }
   return v;
 }
@@ -135,7 +135,7 @@ __device__ __forceinline__ AccT warp_reduce_sum(AccT v) {
 template <typename AccT>
 __device__ __forceinline__ AccT warp_reduce_max(AccT v) {
   for (int offset = warpSize / 2; offset > 0; offset >>= 1) {
-    AccT other = __shfl_xor_sync(0xffffffffu, v, offset);
+    AccT other = __shfl_xor_sync(0xffffffffffffffffull, v, offset);
     v = other > v ? other : v;
   }
   return v;
@@ -538,7 +538,7 @@ __global__ void physics_slice_fwd_generic_kernel(
         w = dev_exp(v - peak) * inv_sum;
         atomicAdd(den_out + out_d_base + m, w);
       }
-      w = __shfl_sync(0xffffffffu, w, 0);
+      w = __shfl_sync(0xffffffffffffffffull, w, 0);
       for (int64_t d = lane; d < D; d += warpSize) {
         const AccT fv = to_acc<AccT>(feat[f_base + d]);
         atomicAdd(num_out + out_n_base + m * D + d, w * fv);
@@ -630,7 +630,7 @@ __global__ void physics_slice_bwd_generic_kernel(
       g_logits_out[l_base + m] = from_acc<LogitT, AccT>(g_pm);
     }
   }
-  dot_gp = __shfl_sync(0xffffffffu, dot_gp, 0);
+  dot_gp = __shfl_sync(0xffffffffffffffffull, dot_gp, 0);
 
   for (int64_t m = lane; m < M; m += warpSize) {
     const AccT v = to_acc<AccT>(logits[l_base + m]) * inv_temp;

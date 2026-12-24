@@ -207,7 +207,7 @@ __global__ void loss_sq_diff_native_partial_kernel(int64_t n, const T* x,
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        acc += __shfl_down_sync(0xffffffffull, acc, offset);
+        acc += __shfl_down_sync(0xffffffffffffffffull, acc, offset);
     }
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -217,7 +217,7 @@ __global__ void loss_sq_diff_native_partial_kernel(int64_t n, const T* x,
         A total = (lane < kLossReduceBlock / 32) ? warp_partials[lane] : A(0);
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
-            total += __shfl_down_sync(0xffffffffull, total, offset);
+            total += __shfl_down_sync(0xffffffffffffffffull, total, offset);
         }
         if (lane == 0) partials[blockIdx.x] = total;
     }
