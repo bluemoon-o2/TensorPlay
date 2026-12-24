@@ -83,7 +83,12 @@ __device__ __forceinline__ float biasAt(const void* bias, int kind, int64_t col)
         return __half2float(__ldg(static_cast<const __half*>(bias) + col));
     }
     if (kind == kFp8BiasBFloat16) {
+#if defined(USE_ROCM)
+        // ROCm's __ldg overload set does not include __hip_bfloat16.
+        return __bfloat162float(static_cast<const __nv_bfloat16*>(bias)[col]);
+#else
         return __bfloat162float(__ldg(static_cast<const __nv_bfloat16*>(bias) + col));
+#endif
     }
     return 0.0f;
 }
