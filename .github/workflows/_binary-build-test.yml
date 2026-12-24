@@ -545,10 +545,10 @@ jobs:
           # Leave the driving shell and I/O a core of headroom; fat device
           # compiles push memory hard at full parallelism. macOS has no
           # nproc, so probe getconf first with nproc as the Linux fallback.
-          # CUDA lanes on the hosted 4-core/16 GB pool run two parallel
-          # fat device compiles; nvcc itself stays single-threaded across
-          # architectures there (CMake picks that from host memory) and the
-          # per-dtype reduction split keeps each ptxas small. Windows CPU
+          # CUDA lanes on the hosted 4-core/16 GB pool run two Ninja jobs
+          # with two nvcc architecture threads each (four device compiles,
+          # matching PyTorch's `--threads 2`), and the per-dtype reduction
+          # split keeps each ptxas small. Windows CPU
           # keeps three jobs because MSVC host compiles are lighter memory-
           # wise than fat CUDA compiles. The self-hosted pool
           # (tensorplay-runner-*) carries 20 cores and 30 GB, so four fit

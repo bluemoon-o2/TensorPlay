@@ -197,24 +197,17 @@ if(USE_CUDA)
         if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
             string(APPEND CMAKE_CUDA_FLAGS " -compress-mode=size")
         endif()
-        # Compile gencode targets in parallel only when the host can afford
-        # the extra ptxas processes.  Hosted CI runners carry ~16 GB of RAM:
-        # there the per-target peak memory is the scarce resource, so keep
-        # one device-compile thread and let the Ninja job pool schedule
-        # whole translation units instead.  Larger self-hosted hosts (and
-        # local workstations) get two threads per translation unit.
+        # Compile gencode targets in parallel (matching PyTorch's nvcc
+        # `--threads 2`).  Two architecture compiles per translation unit
+        # keep all four cores of the hosted 4-core/16 GB runners busy while
+        # four concurrent frontend/ptxas processes stay well inside 16 GB;
+        # the Ninja job pool caps how many translation units run at once.
         if(NOT DEFINED TP_CUDA_NVCC_THREADS AND DEFINED ENV{TP_CUDA_NVCC_THREADS})
             set(TP_CUDA_NVCC_THREADS "$ENV{TP_CUDA_NVCC_THREADS}")
         endif()
         if(NOT DEFINED TP_CUDA_NVCC_THREADS)
             if(_tp_cuda_arch_count GREATER 1)
-                cmake_host_system_information(RESULT _tp_cuda_mem_mib
-                    QUERY TOTAL_PHYSICAL_MEMORY)
-                if(_tp_cuda_mem_mib GREATER_EQUAL 24000)
-                    set(_tp_cuda_nvcc_threads_default 2)
-                else()
-                    set(_tp_cuda_nvcc_threads_default 1)
-                endif()
+                set(_tp_cuda_nvcc_threads_default 2)
             else()
                 set(_tp_cuda_nvcc_threads_default 1)
             endif()
