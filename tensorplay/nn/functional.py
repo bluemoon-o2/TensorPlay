@@ -5112,3 +5112,12 @@ class SwizzleType(enum.Enum):
     NO_SWIZZLE = "no_swizzle"
     #: Blocks of 32 by 4 by 4, interleaved the way a tensor-core loader wants.
     SWIZZLE_32_4_4 = "swizzle_32_4_4"
+
+
+from tensorplay.nn._physics_ops import (  # noqa: E402
+    knn_search,
+    physics_attention,
+    physics_deslice,
+    physics_slice_aggregate,
+    radius_search,
+)

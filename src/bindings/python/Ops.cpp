@@ -686,6 +686,70 @@ void init_ops(py::module_& m) {
             out_dtype_code);
     }, "packed"_a, "block_scales"_a, "global_scale"_a, "out_dtype_code"_a = 0);
 
+    // Native physics-attention, geometric kNN, and fused cross-entropy kernels
+    // routed through the p10 Dispatcher (CPU / CUDA / PrivateUse1 plugins).
+    m.def("_physics_slice_aggregate",
+          [](const Tensor& features, const Tensor& slice_logits,
+             std::optional<Tensor> point_mask, double inv_temp) {
+              auto key = tensorplay::computeDispatchKey(features.device());
+              return tensorplay::DispatchStub<
+                  std::tuple<Tensor, Tensor>, const Tensor&, const Tensor&,
+                  const std::optional<Tensor>&, double>::call(
+                  "_physics_slice_aggregate", key, features, slice_logits,
+                  point_mask, inv_temp);
+          },
+          "features"_a, "slice_logits"_a, "point_mask"_a = py::none(),
+          "inv_temp"_a = 1.0);
+
+    m.def("_physics_slice_aggregate_backward",
+          [](const Tensor& grad_num, const Tensor& grad_den,
+             const Tensor& features, const Tensor& slice_logits,
+             std::optional<Tensor> point_mask, double inv_temp) {
+              auto key = tensorplay::computeDispatchKey(features.device());
+              return tensorplay::DispatchStub<
+                  std::tuple<Tensor, Tensor>, const Tensor&, const Tensor&,
+                  const Tensor&, const Tensor&, const std::optional<Tensor>&,
+                  double>::call(
+                  "_physics_slice_aggregate_backward", key, grad_num, grad_den,
+                  features, slice_logits, point_mask, inv_temp);
+          },
+          "grad_num"_a, "grad_den"_a, "features"_a, "slice_logits"_a,
+          "point_mask"_a = py::none(), "inv_temp"_a = 1.0);
+
+    m.def("_knn_search",
+          [](const Tensor& query, const Tensor& support, int64_t k,
+             bool return_squared) {
+              auto key = tensorplay::computeDispatchKey(query.device());
+              return tensorplay::DispatchStub<
+                  std::tuple<Tensor, Tensor>, const Tensor&, const Tensor&,
+                  int64_t, bool>::call(
+                  "_knn_search", key, query, support, k, return_squared);
+          },
+          "query"_a, "support"_a, "k"_a, "return_squared"_a = false);
+
+    m.def("_fused_ce_fwd",
+          [](const Tensor& logits, const Tensor& target, int64_t ignore_index) {
+              auto key = tensorplay::computeDispatchKey(logits.device());
+              return tensorplay::DispatchStub<
+                  std::tuple<Tensor, Tensor, Tensor>, const Tensor&,
+                  const Tensor&, int64_t>::call(
+                  "_fused_ce_fwd", key, logits, target, ignore_index);
+          },
+          "logits"_a, "target"_a, "ignore_index"_a = -100);
+
+    m.def("_fused_ce_bwd_inplace",
+          [](const Tensor& logits, const Tensor& target, const Tensor& maxes,
+             const Tensor& sums, const Tensor& grad_out, int64_t ignore_index) {
+              auto key = tensorplay::computeDispatchKey(logits.device());
+              return tensorplay::DispatchStub<
+                  Tensor, const Tensor&, const Tensor&, const Tensor&,
+                  const Tensor&, const Tensor&, int64_t>::call(
+                  "_fused_ce_bwd_inplace", key, logits, target, maxes, sums,
+                  grad_out, ignore_index);
+          },
+          "logits"_a, "target"_a, "maxes"_a, "sums"_a, "grad_out"_a,
+          "ignore_index"_a = -100);
+
     // Bind generated functions (includes *_like, transpose, permute, etc.)
     // onto the dedicated op-functions submodule; every bound name is then
     // aliased onto the root module so `from ._C import <op>` keeps resolving

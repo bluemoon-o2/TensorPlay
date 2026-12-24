@@ -104,6 +104,7 @@ set(P10_SOURCES
     src/backend/cpu/SamplingKernels.cpp
     src/backend/cpu/TopKKernels.cpp
     src/backend/cpu/TransformersKernels.cpp
+    src/backend/cpu/PhysicsKernels.cpp
     src/backend/cpu/IndexingKernels.cpp
     src/backend/cpu/ReduceKernels.cpp
     src/backend/cpu/ShapeOpsKernels.cpp
@@ -399,6 +400,7 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/ReductionKernels.cu
         src/backend/cuda/MedianKernels.cu
         src/backend/cuda/DistanceKernels.cu
+        src/backend/cuda/PhysicsKernels.cu
         src/backend/cuda/ViewKernels.cu
         src/backend/cuda/ShapeAlignKernels.cu
         src/backend/cuda/ForeachFallbackKernels.cu

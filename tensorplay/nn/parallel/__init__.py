@@ -20,6 +20,13 @@ from tensorplay.nn.parallel.context_parallel import (
     context_parallel_attention,
     local_sequence_bounds,
 )
+from tensorplay.nn.parallel.domain_parallel import (
+    domain_parallel_reduce_slices,
+    gather_domain,
+    halo_exchange,
+    local_domain_bounds,
+    shard_domain,
+)
 from tensorplay.nn.parallel.tensor_parallel import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -42,8 +49,13 @@ __all__ = [
     "VocabParallelHead",
     "apply_tensor_parallel",
     "context_parallel_attention",
+    "domain_parallel_reduce_slices",
+    "gather_domain",
     "gather_sequence",
+    "halo_exchange",
+    "local_domain_bounds",
     "local_sequence_bounds",
+    "shard_domain",
     "tp_sharded_parameter_names",
     "vocab_parallel_cross_entropy",
 ]
