@@ -66,9 +66,12 @@ pip install --pre tensorplay --index-url https://download.tensorplay.cn/whl/nigh
 1. Make sure `docs/release-notes/vX.Y.0.md` is drafted (see below) — RCs can
    ship without it (GitHub auto-notes are used), but the stable must not.
 2. Tag and push: `git tag vX.Y.0-rc1 && git push origin vX.Y.0-rc1`.
-3. `publish.yml` builds the full wheel matrix, creates a **prerelease**
-   GitHub Release and uploads every wheel. PyPI and the stable indexes are
-   untouched.
+3. `publish-tag.yml` hands the tag to the runner orchestration workflow,
+   which provisions the temporary Linux CUDA runner and dispatches
+   `publish.yml` with `linux_cuda_runner=tensorplay-runner-48c-eph`. The
+   release run builds the full wheel matrix, creates a **prerelease**
+   GitHub Release and uploads every wheel; the pod is released afterwards.
+   PyPI and the stable indexes are untouched.
 4. Iterate (`-rc2`, ...) until the release is clean.
 
 ## Stable release process
@@ -82,10 +85,14 @@ pip install --pre tensorplay --index-url https://download.tensorplay.cn/whl/nigh
    result as `docs/release-notes/vX.Y.0.md`.
 2. **Set the version**: `version.txt` -> `X.Y.0` (no suffix).
 3. **Tag and push**: `git tag vX.Y.0 && git push origin vX.Y.0`.
-4. `publish.yml` builds the matrix, creates the release with
+4. `publish-tag.yml` hands the tag to the runner orchestration workflow,
+   which provisions the temporary Linux CUDA runner and dispatches
+   `publish.yml` with `linux_cuda_runner=tensorplay-runner-48c-eph`. The
+   release run builds the matrix, creates the release with
    `--notes-file docs/release-notes/vX.Y.0.md` (falls back to auto-notes),
    publishes CPU wheels to PyPI (trusted publishing, `pypi` environment) and
-   republishes the CUDA indexes on `pypi-pages`.
+   republishes the CUDA indexes on `pypi-pages`; the pod is released
+   afterwards.
 5. **Verify**: `pip install tensorplay==X.Y.0` from PyPI and each
    `whl/cuXXX/` index; check https://tensorplay.cn.
 6. **Open the next cycle**: bump `version.txt` to the next `X.(Y+1).0a0`,
@@ -164,5 +171,10 @@ the UI:
 
 - **Private vulnerability reporting**: Security tab → Settings → enable
   "Private vulnerability reporting" (SECURITY.md points reporters there).
+- **Runner dispatch token**: add `RUNNER_DISPATCH_TOKEN` as a repository
+  secret. It is a fine-grained PAT scoped only to the runner orchestrator
+  repository with Actions read/write permission; `publish-tag.yml` uses it to
+  dispatch the ephemeral-runner release workflow. Do not reuse a broad
+  personal token.
 - **Branch protection**: see checklist above.
 - **Projects board**: see setup above.

@@ -1,20 +1,18 @@
 name: publish
 
-# Release orchestrator: on a v*.*.0 tag, build and validate the cu130 wheel
-# matrix and the CPU wheel matrix, publish CPU wheels to PyPI via trusted
-# publishing, publish the tested CUDA wheels through GitHub Releases, and let
-# the wheel-index workflow trigger the download-site rebuild.
+# Release orchestrator: build and validate the cu130 wheel matrix and the CPU
+# wheel matrix, publish CPU wheels to PyPI via trusted publishing, publish the
+# tested CUDA wheels through GitHub Releases, and let the wheel-index workflow
+# trigger the download-site rebuild.
 #
-# Release candidates (v*.*.0-rc*) run the same matrix and create a GitHub
-# *prerelease*, but never touch PyPI or the stable wheel indexes (see
+# Release tags enter through publish-tag.yml, which provisions the temporary
+# Linux CUDA runner and dispatches this workflow with its tag and runner
+# override. Manual dispatches and repair runs can invoke this workflow
+# directly. Release candidates (v*.*.0-rc*) run the same matrix and create a
+# GitHub *prerelease*, but never touch PyPI or the stable wheel indexes (see
 # RELEASE.md for the full process).
 
 on:
-  push:
-    # Publish only major/minor releases and their release candidates:
-    # v1.0.0, v1.2.0, v2.0.0, v1.0.0-rc1, ...
-    # Patch tags such as v1.2.1 do not start this workflow.
-    tags: ['v*.*.0', 'v*.*.0-rc*']
   workflow_dispatch:
     inputs:
       tag:
