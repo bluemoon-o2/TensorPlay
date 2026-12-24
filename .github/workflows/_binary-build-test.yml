@@ -717,6 +717,10 @@ jobs:
         if: ${{ inputs.cuda == 'cpu' && inputs.rocm == '' && runner.os == 'Linux' }}
         shell: bash
         run: |
+          # Runner images ship a Microsoft apt list whose jammy/prod release
+          # can disappear; drop it before refreshing Ubuntu packages.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+            /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends libopenblas0
 
@@ -731,6 +735,8 @@ jobs:
           set -euo pipefail
           SUDO=""
           if [ "$(id -u)" != "0" ]; then SUDO=sudo; fi
+          $SUDO rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+            /etc/apt/sources.list.d/microsoft-prod.sources
           $SUDO apt-get update -qq
           $SUDO apt-get install -y -qq --no-install-recommends \
             libopenblas0 libgomp1 1>/dev/null
