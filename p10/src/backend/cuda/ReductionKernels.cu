@@ -1,4 +1,4 @@
-#include "ReduceEngine.cuh"
+#include "ReduceAminMaxDecl.cuh"
 
 #include <iostream>
 #include "Tensor.h"
@@ -120,42 +120,27 @@ Tensor cudnn_reduce_wrapper(const Tensor& self, const std::vector<int64_t>& dims
 
 #endif
 
-namespace {
-
-using namespace reduce_family;
-
-// aminmax: both extreme values out of one pass.  A MinMaxPair accumulator
-// carries both ends through the same single read.
-template <typename T>
-std::tuple<Tensor, Tensor> aminmax_same_dtype(
-        const Tensor& input, const ReductionSpec& spec, bool keepdim) {
-    using ValueT = same_dtype_acc_t<T>;
-    Tensor min_values = Tensor::empty(
-        reduction_output_shape(input, spec, keepdim), input.dtype(),
-        input.device());
-    // An extreme never overflows, so a run is bounded at the width of the
-    // values it holds: widening a pair doubles the state every lane folds,
-    // shuffles and stages through shared memory, and buys a range no element
-    // of the run can ever need.  Bool is the exception -- a two-bit pair
-    // aligns worse than it saves, so it keeps the wider accumulator.
-    using AccScalarT = std::conditional_t<std::is_same_v<T, bool>, ValueT, T>;
-    using StateT = reduction::MinMaxPair<AccScalarT>;
-    using Ops = reduction::MinMaxPairOps<T, AccScalarT, T>;
-    Tensor max_values = run_reduction_typed<T, StateT, T>(
-        input, spec, keepdim, input.dtype(), Ops{},
-        StateT{reduction::reduction_upper_bound<AccScalarT>(),
-               reduction::reduction_lower_bound<AccScalarT>()},
-        &min_values);
-    return {min_values, max_values};
-}
-
-} // namespace
-
 std::tuple<Tensor, Tensor> aminmax_dim_kernel(const Tensor& self,
                                               const std::vector<int64_t>& dim,
                                               bool keepdim) {
-    const ReductionSpec spec = make_reduction_spec(self, dim);
-    TP_DISPATCH_REDUCTION(aminmax_same_dtype, self.dtype(), self, spec, keepdim);
+    // Each dtype is compiled in its own translation unit under
+    // reduce_aminmax/; see ReduceAminMax.cuh for why the dispatch is split.
+    switch (self.dtype()) {
+        case DType::UInt8: return aminmax_dim_kernel_uint8(self, dim, keepdim);
+        case DType::Int8: return aminmax_dim_kernel_int8(self, dim, keepdim);
+        case DType::Int16: return aminmax_dim_kernel_int16(self, dim, keepdim);
+        case DType::Int32: return aminmax_dim_kernel_int32(self, dim, keepdim);
+        case DType::Int64: return aminmax_dim_kernel_int64(self, dim, keepdim);
+        case DType::UInt16: return aminmax_dim_kernel_uint16(self, dim, keepdim);
+        case DType::UInt32: return aminmax_dim_kernel_uint32(self, dim, keepdim);
+        case DType::UInt64: return aminmax_dim_kernel_uint64(self, dim, keepdim);
+        case DType::Float32: return aminmax_dim_kernel_float32(self, dim, keepdim);
+        case DType::Float64: return aminmax_dim_kernel_float64(self, dim, keepdim);
+        case DType::Float16: return aminmax_dim_kernel_float16(self, dim, keepdim);
+        case DType::BFloat16: return aminmax_dim_kernel_bfloat16(self, dim, keepdim);
+        case DType::Bool: return aminmax_dim_kernel_bool(self, dim, keepdim);
+        default: TP_THROW(NotImplementedError, "CUDA reduction: unsupported dtype");
+    }
 }
 
 Tensor mean_dim_backward_kernel_cuda(const Tensor& grad_output, const Tensor& self,

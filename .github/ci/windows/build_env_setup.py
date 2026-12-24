@@ -56,9 +56,39 @@ def prepend_path(*entries: Path | str) -> str:
 TP_CUDA_ARCH_LIST_TABLE: dict[str, str] = {
     "12.4": "5.0;6.0;7.0;7.5;8.0;8.6;9.0",
     "12.6": "5.0;6.0;7.0;7.5;8.0;8.6;9.0",
-    # Build the third-generation consumer target in the cu130 wheel.
-    "13.0": "8.6",
+    # Same two-architecture cu130 catalog as the Linux wheel: Ampere/Ada
+    # 8.6 plus Blackwell 12.0.  See the Linux build_env_setup.py for the
+    # size/OOM rationale; the CMake compression flags and per-dtype
+    # reduction split are shared by both lanes.
+    "13.0": "8.6;12.0",
 }
+
+NIGHTLY_PTX_ARCH = "12.0"
+
+
+def resolve_cuda_arch_list(toolkit: str, build_version: str | None = None) -> str | None:
+    """Return the CUDA architecture list for *toolkit*.
+
+    TP_CUDA_ARCH_LIST in the environment overrides the table so a
+    self-hosted build can request the full catalog without editing CI.
+    """
+    override = os.environ.get("TP_CUDA_ARCH_LIST", "").strip()
+    if override:
+        return override.replace(" ", "")
+    arch_list = TP_CUDA_ARCH_LIST_TABLE.get(toolkit)
+    if arch_list is None:
+        return None
+    version = (
+        build_version
+        if build_version is not None
+        else os.environ.get("TENSORPLAY_BUILD_VERSION", "")
+    )
+    if "dev" in version:
+        entries = arch_list.split(";")
+        if entries and NIGHTLY_PTX_ARCH in entries and "+PTX" not in arch_list:
+            entries[entries.index(NIGHTLY_PTX_ARCH)] = NIGHTLY_PTX_ARCH + "+PTX"
+            arch_list = ";".join(entries)
+    return arch_list
 
 
 def toolkit_line(cuda_path: str) -> str:
@@ -84,7 +114,7 @@ def setup_cuda() -> dict[str, str]:
             f"CUDA toolkit not found under CUDA_PATH={cuda_path!r}; "
             "install the toolkit before the build phase"
         )
-    arch_list = TP_CUDA_ARCH_LIST_TABLE.get(toolkit_line(cuda_path))
+    arch_list = resolve_cuda_arch_list(toolkit_line(cuda_path))
     if arch_list is None:
         sys.exit(
             f"no TP_CUDA_ARCH_LIST entry for toolkit root {cuda_path!r}"

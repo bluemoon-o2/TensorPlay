@@ -499,11 +499,12 @@ jobs:
             echo "$runtime_root/bin" >> "$GITHUB_PATH"
           fi
 
-      # The hosted Linux runners carry 16 GB of RAM and a 3 GB swap file. The
-      # ptxas of ReductionKernels.cu alone climbs past 14 GB, so beside the
-      # second compile job it starves the runner until GitHub drops it ("lost
-      # communication with the server", around step 998 of the cu130 build).
-      # The temporary disk has room to spare: back the build with real swap.
+      # The hosted Linux runners carry 16 GB of RAM and a 3 GB swap file.
+      # Multi-architecture compiles and the remaining reduction TUs still
+      # push ptxas hard; the per-dtype aminmax split in p10 lowers the peak,
+      # and this swap keeps a second compile job from starving the runner
+      # until GitHub drops it ("lost communication with the server").  The
+      # temporary disk has room to spare: back the build with real swap.
       - name: Add swap for the CUDA build
         if: ${{ runner.os == 'Linux' && inputs.cuda != 'cpu' && runner.environment == 'github-hosted' }}
         shell: bash
@@ -527,7 +528,7 @@ jobs:
           SKBUILD_CMAKE_DEFINE: >-
             ${{ inputs.rocm != '' && 'USE_CUDA=OFF;USE_ROCM=ON' || (inputs.cuda != 'cpu' && 'USE_CUDA=ON' || 'USE_CUDA=OFF') }};USE_MPI=OFF${{ inputs.run_test_suite && inputs.cuda != 'cpu' && ';TP_CUDA_ARCH_LIST=Auto' || '' }}
           TP_ROCM_ARCH: ${{ inputs.rocm_arch }}
-          MAX_JOBS: ${{ inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && '3' || ((inputs.cuda != 'cpu' || inputs.rocm != '') && (contains(runner.name, 'tensorplay-runner') && '4' || '2') || '')) }}
+          MAX_JOBS: ${{ inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && (inputs.cuda != 'cpu' && '2' || '3') || ((inputs.cuda != 'cpu' || inputs.rocm != '') && (contains(runner.name, 'tensorplay-runner') && '4' || '2') || '')) }}
           CCACHE_MAXSIZE: 2G
           SCCACHE_CACHE_SIZE: 20G
         run: |
@@ -535,11 +536,15 @@ jobs:
           # compiles push memory hard at full parallelism. macOS has no
           # nproc, so probe getconf first with nproc as the Linux fallback.
           # CUDA lanes on the hosted 4-core/16 GB pool run two parallel
-          # fat device compiles; the self-hosted pool (tensorplay-runner-*)
-          # carries 20 cores and 30 GB, so four fit comfortably and cut
-          # the cold-build wall time roughly in half. The auto default
-          # below only fills in when the env left MAX_JOBS empty (CPU
-          # lanes, which compile far lighter objects).
+          # fat device compiles; nvcc itself stays single-threaded across
+          # architectures there (CMake picks that from host memory) and the
+          # per-dtype reduction split keeps each ptxas small. Windows CPU
+          # keeps three jobs because MSVC host compiles are lighter memory-
+          # wise than fat CUDA compiles. The self-hosted pool
+          # (tensorplay-runner-*) carries 20 cores and 30 GB, so four fit
+          # comfortably and cut the cold-build wall time roughly in half.
+          # The auto default below only fills in when the env left MAX_JOBS
+          # empty (CPU lanes, which compile far lighter objects).
           if [[ "$RUNNER_OS" != "Windows" && -z "${MAX_JOBS:-}" ]]; then
             ncpu="$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 4)"
             export MAX_JOBS=$(( ncpu > 1 ? ncpu - 1 : 1 ))

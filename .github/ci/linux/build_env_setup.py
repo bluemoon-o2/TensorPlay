@@ -56,9 +56,44 @@ CPU_BUILD_ENV: dict[str, str] = {
 TP_CUDA_ARCH_LIST_TABLE: dict[str, str] = {
     "12.4": "5.0;6.0;7.0;7.5;8.0;8.6;9.0",
     "12.6": "5.0;6.0;7.0;7.5;8.0;8.6;9.0",
-    # Build the third-generation consumer target in the cu130 wheel.
-    "13.0": "8.6",
+    # CUDA 13.0 wheels cover the Ampere/Ada production target (RTX 3090
+    # and the other 8.6 cards) and Blackwell's 12.0 SASS target (RTX 50xx
+    # / DGX Spark).  Fatbin compression plus the per-dtype reduction split
+    # keep this two-architecture wheel compact while staying within a
+    # 16 GB hosted runner; wide self-hosted builds can override the list.
+    "13.0": "8.6;12.0",
 }
+
+# Nightly builds carry PTX for the newest target so newer compute
+# capabilities (e.g. 12.1) can JIT from a wheel that already ships 12.0
+# SASS.  Release/RC wheels keep SASS only, matching PyTorch's policy.
+NIGHTLY_PTX_ARCH = "12.0"
+
+
+def resolve_cuda_arch_list(toolkit: str, build_version: str | None = None) -> str | None:
+    """Return the CUDA architecture list for *toolkit*.
+
+    TP_CUDA_ARCH_LIST in the environment overrides the table so a
+    self-hosted build can request the full desktop/workstation catalog
+    (for example ``7.5;8.0;8.6;9.0;10.0;12.0``) without editing CI code.
+    """
+    override = os.environ.get("TP_CUDA_ARCH_LIST", "").strip()
+    if override:
+        return override.replace(" ", "")
+    arch_list = TP_CUDA_ARCH_LIST_TABLE.get(toolkit)
+    if arch_list is None:
+        return None
+    version = (
+        build_version
+        if build_version is not None
+        else os.environ.get("TENSORPLAY_BUILD_VERSION", "")
+    )
+    if "dev" in version:
+        entries = arch_list.split(";")
+        if entries and NIGHTLY_PTX_ARCH in entries and "+PTX" not in arch_list:
+            entries[entries.index(NIGHTLY_PTX_ARCH)] = NIGHTLY_PTX_ARCH + "+PTX"
+            arch_list = ";".join(entries)
+    return arch_list
 
 
 def toolkit_line(cuda_path: str) -> str:
@@ -80,7 +115,7 @@ def setup_cuda() -> dict[str, str]:
             f"CUDA toolkit not found under CUDA_PATH={cuda_path!r}; "
             "install the toolkit before the build phase"
         )
-    arch_list = TP_CUDA_ARCH_LIST_TABLE.get(toolkit_line(cuda_path))
+    arch_list = resolve_cuda_arch_list(toolkit_line(cuda_path))
     if arch_list is None:
         sys.exit(f"no TP_CUDA_ARCH_LIST entry for toolkit root {cuda_path!r}")
     site_packages = Path(sysconfig.get_path("purelib"))

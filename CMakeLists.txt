@@ -185,9 +185,54 @@ if(USE_CUDA)
         include(select_compute_arch)
         cuda_select_nvcc_arch_flags(NVCC_ARCH_FLAGS_EXTRA ${TP_CUDA_ARCH_INPUT})
         string(REPLACE ";" " " NVCC_ARCH_FLAGS_EXTRA "${NVCC_ARCH_FLAGS_EXTRA}")
+        string(REGEX MATCHALL "-gencode" _tp_cuda_gencode_list
+               "${NVCC_ARCH_FLAGS_EXTRA}")
+        list(LENGTH _tp_cuda_gencode_list _tp_cuda_arch_count)
+        # Compress the embedded device images.  This is the same policy the
+        # PyTorch binary wheels use: compress every fatbin image, and on
+        # CUDA 13+ ask for the size-oriented codec.  It shrinks both the
+        # installed library and the wheel, which matters much more once a
+        # wheel carries more than one GPU architecture.
+        string(APPEND CMAKE_CUDA_FLAGS " -Xfatbin -compress-all")
+        if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+            string(APPEND CMAKE_CUDA_FLAGS " -compress-mode=size")
+        endif()
+        # Compile gencode targets in parallel only when the host can afford
+        # the extra ptxas processes.  Hosted CI runners carry ~16 GB of RAM:
+        # there the per-target peak memory is the scarce resource, so keep
+        # one device-compile thread and let the Ninja job pool schedule
+        # whole translation units instead.  Larger self-hosted hosts (and
+        # local workstations) get two threads per translation unit.
+        if(NOT DEFINED TP_CUDA_NVCC_THREADS AND DEFINED ENV{TP_CUDA_NVCC_THREADS})
+            set(TP_CUDA_NVCC_THREADS "$ENV{TP_CUDA_NVCC_THREADS}")
+        endif()
+        if(NOT DEFINED TP_CUDA_NVCC_THREADS)
+            if(_tp_cuda_arch_count GREATER 1)
+                cmake_host_system_information(RESULT _tp_cuda_mem_mib
+                    QUERY TOTAL_PHYSICAL_MEMORY)
+                if(_tp_cuda_mem_mib GREATER_EQUAL 24000)
+                    set(_tp_cuda_nvcc_threads_default 2)
+                else()
+                    set(_tp_cuda_nvcc_threads_default 1)
+                endif()
+            else()
+                set(_tp_cuda_nvcc_threads_default 1)
+            endif()
+            set(TP_CUDA_NVCC_THREADS "${_tp_cuda_nvcc_threads_default}" CACHE STRING
+                "Max concurrent architecture compilations per nvcc invocation")
+        endif()
+        if(NOT TP_CUDA_NVCC_THREADS MATCHES "^[0-9]+$")
+            message(FATAL_ERROR
+                "TP_CUDA_NVCC_THREADS must be a positive integer, got '${TP_CUDA_NVCC_THREADS}'")
+        elseif(TP_CUDA_NVCC_THREADS LESS 1)
+            message(FATAL_ERROR
+                "TP_CUDA_NVCC_THREADS must be at least 1, got '${TP_CUDA_NVCC_THREADS}'")
+        endif()
+        string(APPEND CMAKE_CUDA_FLAGS " --threads ${TP_CUDA_NVCC_THREADS}")
         set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} ${NVCC_ARCH_FLAGS_EXTRA}")
         set(CMAKE_CUDA_ARCHITECTURES OFF)
         message(STATUS "Added CUDA NVCC flags for: ${NVCC_ARCH_FLAGS_EXTRA}")
+        message(STATUS "CUDA fatbin compression: all; nvcc architecture threads: ${TP_CUDA_NVCC_THREADS}")
         if(MSVC AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
             foreach(_cuda_rule IN ITEMS
                     CMAKE_CUDA_COMPILE_OBJECT

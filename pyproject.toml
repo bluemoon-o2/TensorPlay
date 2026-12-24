@@ -167,6 +167,7 @@ exclude = [
     "tensorplay/share",
     "tensorplay/lib/cmake",
     "tensorplay/lib/*.lib",
+    "**/*.pdb",
     "/include",
     "/share",
     "lib/cmake",

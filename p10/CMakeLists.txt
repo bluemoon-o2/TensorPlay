@@ -398,6 +398,22 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/RandomSpecialKernels.cu
         src/backend/cuda/PhiloxStatelessKernels.cu
         src/backend/cuda/ReductionKernels.cu
+        # aminmax is instantiated one dtype per translation unit so ptxas
+        # never compiles the full 13-dtype tree at once (see
+        # ReduceAminMax.cuh); the job pool spreads these across jobs.
+        src/backend/cuda/reduce_aminmax/UInt8.cu
+        src/backend/cuda/reduce_aminmax/Int8.cu
+        src/backend/cuda/reduce_aminmax/Int16.cu
+        src/backend/cuda/reduce_aminmax/Int32.cu
+        src/backend/cuda/reduce_aminmax/Int64.cu
+        src/backend/cuda/reduce_aminmax/UInt16.cu
+        src/backend/cuda/reduce_aminmax/UInt32.cu
+        src/backend/cuda/reduce_aminmax/UInt64.cu
+        src/backend/cuda/reduce_aminmax/Float32.cu
+        src/backend/cuda/reduce_aminmax/Float64.cu
+        src/backend/cuda/reduce_aminmax/Float16.cu
+        src/backend/cuda/reduce_aminmax/BFloat16.cu
+        src/backend/cuda/reduce_aminmax/Bool.cu
         src/backend/cuda/MedianKernels.cu
         src/backend/cuda/DistanceKernels.cu
         src/backend/cuda/PhysicsKernels.cu
