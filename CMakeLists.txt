@@ -183,8 +183,8 @@ if(USE_CUDA)
             set(TP_CUDA_ARCH_INPUT "Auto")
         endif()
         include(select_compute_arch)
-        cuda_select_nvcc_arch_flags(NVCC_ARCH_FLAGS_EXTRA ${TP_CUDA_ARCH_INPUT})
-        string(REPLACE ";" " " NVCC_ARCH_FLAGS_EXTRA "${NVCC_ARCH_FLAGS_EXTRA}")
+        cuda_select_nvcc_arch_flags(TP_CUDA_ARCH_FLAGS ${TP_CUDA_ARCH_INPUT})
+        string(REPLACE ";" " " NVCC_ARCH_FLAGS_EXTRA "${TP_CUDA_ARCH_FLAGS}")
         string(REGEX MATCHALL "-gencode" _tp_cuda_gencode_list
                "${NVCC_ARCH_FLAGS_EXTRA}")
         list(LENGTH _tp_cuda_gencode_list _tp_cuda_arch_count)
@@ -222,7 +222,9 @@ if(USE_CUDA)
                 "TP_CUDA_NVCC_THREADS must be at least 1, got '${TP_CUDA_NVCC_THREADS}'")
         endif()
         string(APPEND CMAKE_CUDA_FLAGS " --threads ${TP_CUDA_NVCC_THREADS}")
-        set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} ${NVCC_ARCH_FLAGS_EXTRA}")
+        # Do not append NVCC_ARCH_FLAGS_EXTRA to CMAKE_CUDA_FLAGS: the arch
+        # catalog is applied per target/source below so arch-specific leaves
+        # do not inherit all six targets.
         set(CMAKE_CUDA_ARCHITECTURES OFF)
         message(STATUS "Added CUDA NVCC flags for: ${NVCC_ARCH_FLAGS_EXTRA}")
         message(STATUS "CUDA fatbin compression: all; nvcc architecture threads: ${TP_CUDA_NVCC_THREADS}")
@@ -1367,7 +1369,7 @@ list(APPEND TP_BUILD_SETTINGS_LIST "COMMIT_SHA=${TP_COMMIT_SHA}")
 
 # CUDA compile flags are recorded even for CPU-only builds; when CUDA is
 # disabled this carries the baseline flags a CUDA build would use.
-set(TP_CUDA_FLAGS "${CMAKE_CUDA_FLAGS}")
+set(TP_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} ${NVCC_ARCH_FLAGS_EXTRA}")
 if(NOT TP_CUDA_FLAGS)
     set(TP_CUDA_FLAGS "-Xcompiler -fPIC")
 endif()

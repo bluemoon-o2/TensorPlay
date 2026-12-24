@@ -27,7 +27,8 @@ if(TP_USE_CUDA)
     target_compile_definitions(test_cuda_reduction_dimensions PRIVATE
         CCCL_DISABLE_CTK_COMPATIBILITY_CHECK)
     target_compile_options(test_cuda_reduction_dimensions PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+        $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+        $<$<COMPILE_LANGUAGE:CUDA>:${TP_CUDA_ARCH_FLAGS}>)
     add_test(NAME test_cuda_reduction_dimensions COMMAND test_cuda_reduction_dimensions)
     set_tests_properties(test_cuda_reduction_dimensions PROPERTIES SKIP_RETURN_CODE 77)
 endif()

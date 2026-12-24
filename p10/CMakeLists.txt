@@ -832,6 +832,27 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         endif()
     else()
         list(APPEND TP_CUDA_BACKEND_SOURCES src/backend/cuda/NCCLContext.cpp)
+        # The NCCL context has no CUDA source in the way; every device TU in
+        # the NVIDIA backend gets the wheel's full architecture catalog,
+        # except the fused attention leaves.  Those are written against the
+        # sm80 tensor-core schedule and are constrained to sm80-and-newer by
+        # their own launch template, so building them for all six catalog
+        # targets multiplies compile time and device-image size by five for
+        # no native code: on sm86 the sm80 SASS is binary-compatible within
+        # the 8.x family, and sm90/sm100/sm120 JIT the embedded compute_80
+        # PTX.  Pinning them also removes the largest compiler-memory spike
+        # from multi-architecture cold builds.
+        foreach(_tp_src IN LISTS TP_CUDA_BACKEND_SOURCES)
+            if(_tp_src MATCHES "\\.cu$")
+                if(_tp_src MATCHES "^src/backend/cuda/transformers/flash_")
+                    set_source_files_properties("${_tp_src}" PROPERTIES COMPILE_OPTIONS
+                        "-gencode;arch=compute_80,code=sm_80;-gencode;arch=compute_80,code=compute_80")
+                else()
+                    set_source_files_properties("${_tp_src}" PROPERTIES COMPILE_OPTIONS
+                        "${TP_CUDA_ARCH_FLAGS}")
+                endif()
+            endif()
+        endforeach()
         if(NOT MSVC)
             list(APPEND P10_SOURCES ${TP_CUDA_BACKEND_SOURCES})
         endif()
