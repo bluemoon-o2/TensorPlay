@@ -1866,6 +1866,10 @@ if(MSVC)
         # Link them before p10_cpu_isa so baseline inline definitions win.
         target_link_libraries(_C PRIVATE ${_tp_default_kernel_targets})
     endif()
+    get_property(_tp_extra_object_targets GLOBAL PROPERTY TP_P10_EXTRA_OBJECT_TARGETS)
+    if(_tp_extra_object_targets)
+        target_link_libraries(_C PRIVATE ${_tp_extra_object_targets})
+    endif()
     if(TARGET p10_cuda)
         # The backend objects carry the registrations the module needs, and
         # linking an object library contributes its objects directly, so no

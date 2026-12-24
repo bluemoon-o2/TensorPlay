@@ -23,11 +23,35 @@ set(TPX_SOURCES
 # linkers with strict shared-library symbol resolution (macOS two-level
 # namespace) reject.  A single core library also binds these symbols without
 # cross-image indirection and ships one fewer dylib per wheel.
-# The GENERATED marker for the generated list lives in p10's scope, next to
-# the p10 target; a directory-local property here would not cover the
-# existence check CMake runs for target_sources at the owning scope.
-target_sources(p10 PRIVATE ${TPX_SOURCES})
-add_dependencies(p10 generate_code)
+if(MSVC)
+    # Generated operator shards are large enough to push p10.lib over
+    # lib.exe's 4 GiB COFF ceiling.  Compile them as an object library and
+    # link the objects straight into _C instead of archiving them in p10.
+    set(TPX_GENERATED_SOURCES
+        ${GEN_TPX_OPS_CPP}
+        ${GEN_TPX_AUTOGRAD_REG_CPP}
+        ${GEN_AUTOCAST_CPP}
+    )
+    list(REMOVE_ITEM TPX_SOURCES ${TPX_GENERATED_SOURCES})
+    target_sources(p10 PRIVATE ${TPX_SOURCES})
+    add_dependencies(p10 generate_code)
+
+    add_library(p10_tpx_generated OBJECT ${TPX_GENERATED_SOURCES})
+    add_dependencies(p10_tpx_generated generate_code)
+    target_include_directories(p10_tpx_generated PRIVATE
+        "$<TARGET_PROPERTY:p10,INCLUDE_DIRECTORIES>")
+    target_compile_definitions(p10_tpx_generated PRIVATE
+        "$<TARGET_PROPERTY:p10,COMPILE_DEFINITIONS>")
+    target_compile_options(p10_tpx_generated PRIVATE
+        "$<TARGET_PROPERTY:p10,COMPILE_OPTIONS>")
+    set_property(GLOBAL APPEND PROPERTY TP_P10_EXTRA_OBJECT_TARGETS p10_tpx_generated)
+else()
+    # The GENERATED marker for the generated list lives in p10's scope, next to
+    # the p10 target; a directory-local property here would not cover the
+    # existence check CMake runs for target_sources at the owning scope.
+    target_sources(p10 PRIVATE ${TPX_SOURCES})
+    add_dependencies(p10 generate_code)
+endif()
 
 # Engine.cpp instantiates cpu::veccomplex AVX2 inline helpers (VecComplex.h);
 # compile this TU with matching ISA flags so always_inline succeeds.  The

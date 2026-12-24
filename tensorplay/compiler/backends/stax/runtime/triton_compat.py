@@ -158,7 +158,10 @@ else:  # pragma: no cover - the kernel-writing runtime is absent
     PTXASError = None
     ASTSource = None
     JITFunction = None
-    KernelInterface = None
+
+    class KernelInterface:
+        """Placeholder base for classes defined even without Triton."""
+
     knobs = None
     HAS_WARP_SPEC = False
 
