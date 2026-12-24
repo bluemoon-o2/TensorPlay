@@ -184,6 +184,8 @@ if(USE_CUDA)
         endif()
         include(select_compute_arch)
         cuda_select_nvcc_arch_flags(TP_CUDA_ARCH_FLAGS ${TP_CUDA_ARCH_INPUT})
+        # Keep the catalog as a list for per-source COMPILE_OPTIONS; the
+        # space-joined copy is only for diagnostics and the build summary.
         string(REPLACE ";" " " NVCC_ARCH_FLAGS_EXTRA "${TP_CUDA_ARCH_FLAGS}")
         string(REGEX MATCHALL "-gencode" _tp_cuda_gencode_list
                "${NVCC_ARCH_FLAGS_EXTRA}")
@@ -223,8 +225,9 @@ if(USE_CUDA)
         endif()
         string(APPEND CMAKE_CUDA_FLAGS " --threads ${TP_CUDA_NVCC_THREADS}")
         # Do not append NVCC_ARCH_FLAGS_EXTRA to CMAKE_CUDA_FLAGS: the arch
-        # catalog is applied per target/source below so arch-specific leaves
-        # do not inherit all six targets.
+        # catalog is applied per CUDA source below with the list form in
+        # TP_CUDA_ARCH_FLAGS, which also keeps repeated -gencode pairs
+        # unambiguous.
         set(CMAKE_CUDA_ARCHITECTURES OFF)
         message(STATUS "Added CUDA NVCC flags for: ${NVCC_ARCH_FLAGS_EXTRA}")
         message(STATUS "CUDA fatbin compression: all; nvcc architecture threads: ${TP_CUDA_NVCC_THREADS}")
@@ -681,10 +684,28 @@ if(CMAKE_GENERATOR MATCHES "Ninja")
         set(TP_CUDA_COMPILE_JOBS "${_tp_cuda_jobs}" CACHE STRING
             "Max concurrent CUDA compile jobs in Ninja cuda_compile pool")
     endif()
+    # The fused attention leaves are the largest CUDA translation units
+    # (several GB of peak compiler memory each).  Give them their own pool,
+    # matching PyTorch's FLASH_ATTENTION_MAX_JOBS, so the rest of the build
+    # is not throttled to two jobs while the heavy leaves cannot run
+    # unboundedly on a 16 GB hosted runner.
+    if(NOT DEFINED TP_FLASH_ATTENTION_COMPILE_JOBS AND DEFINED ENV{FLASH_ATTENTION_MAX_JOBS})
+        set(TP_FLASH_ATTENTION_COMPILE_JOBS "$ENV{FLASH_ATTENTION_MAX_JOBS}")
+    endif()
+    if(NOT DEFINED TP_FLASH_ATTENTION_COMPILE_JOBS)
+        set(TP_FLASH_ATTENTION_COMPILE_JOBS 2)
+    endif()
+    if(NOT TP_FLASH_ATTENTION_COMPILE_JOBS MATCHES "^[0-9]+$" OR TP_FLASH_ATTENTION_COMPILE_JOBS LESS 1)
+        message(FATAL_ERROR
+            "FLASH_ATTENTION_MAX_JOBS/TP_FLASH_ATTENTION_COMPILE_JOBS must be a positive integer, got '${TP_FLASH_ATTENTION_COMPILE_JOBS}'")
+    endif()
+    set(TP_FLASH_ATTENTION_COMPILE_JOBS "${TP_FLASH_ATTENTION_COMPILE_JOBS}" CACHE STRING
+        "Max concurrent fused-attention CUDA compilations in Ninja flash_attention_compile pool")
     set_property(GLOBAL APPEND PROPERTY JOB_POOLS
         "link=1"
-        "cuda_compile=${TP_CUDA_COMPILE_JOBS}")
-    message(STATUS "Ninja job pools configured: link=1, cuda_compile=${TP_CUDA_COMPILE_JOBS}")
+        "cuda_compile=${TP_CUDA_COMPILE_JOBS}"
+        "flash_attention_compile=${TP_FLASH_ATTENTION_COMPILE_JOBS}")
+    message(STATUS "Ninja job pools configured: link=1, cuda_compile=${TP_CUDA_COMPILE_JOBS}, flash_attention_compile=${TP_FLASH_ATTENTION_COMPILE_JOBS}")
 endif()
 
 include_directories(include)
@@ -1915,6 +1936,9 @@ if(MSVC)
         # linking an object library contributes its objects directly, so no
         # archive is formed for them.
         target_link_libraries(_C PRIVATE p10_cuda)
+    endif()
+    if(TARGET p10_cuda_flash)
+        target_link_libraries(_C PRIVATE p10_cuda_flash)
     endif()
     if(TARGET p10_cpu_isa)
         # AVX2 tier copies live in their own object library so p10's archive

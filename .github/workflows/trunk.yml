@@ -228,7 +228,7 @@ jobs:
       # branch, ciflow/nightly tag, or manual dispatch), so a main push
       # smoke-tests wheels without writing the rolling nightly release.
       build_version: ${{ needs.define-wheel-matrix.outputs.nightly_version }}
-      max_jobs: "2"
+      max_jobs: "4"
       upload_release: false
     secrets: inherit
 

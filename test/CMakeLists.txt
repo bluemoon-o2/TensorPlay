@@ -24,6 +24,9 @@ if(TP_USE_CUDA)
         # from the object library as well.
         target_link_libraries(test_cuda_reduction_dimensions PRIVATE p10_cuda)
     endif()
+    if(TARGET p10_cuda_flash)
+        target_link_libraries(test_cuda_reduction_dimensions PRIVATE p10_cuda_flash)
+    endif()
     target_compile_definitions(test_cuda_reduction_dimensions PRIVATE
         CCCL_DISABLE_CTK_COMPATIBILITY_CHECK)
     target_compile_options(test_cuda_reduction_dimensions PRIVATE

@@ -82,11 +82,12 @@ on:
       max_jobs:
         description: >
           Pin for the per-machine compile parallelism (MAX_JOBS) inside
-          every lane. The default is 2 because the CUDA build is stable at
-          that level on both hosted operating systems.
+          every lane. Empty uses the per-runner auto value (4 on hosted
+          CUDA runners, 8 on self-hosted); FlashAttention leaves are
+          bounded separately by their own job pool.
         required: false
         type: string
-        default: "2"
+        default: ""
       s3_cache:
         description: >
           Set to "0" to keep the compiler cache on each runner's local

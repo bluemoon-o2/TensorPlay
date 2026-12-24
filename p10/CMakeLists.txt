@@ -832,25 +832,28 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         endif()
     else()
         list(APPEND TP_CUDA_BACKEND_SOURCES src/backend/cuda/NCCLContext.cpp)
-        # The NCCL context has no CUDA source in the way; every device TU in
-        # the NVIDIA backend gets the wheel's full architecture catalog,
-        # except the fused attention leaves.  Those are written against the
-        # sm80 tensor-core schedule and are constrained to sm80-and-newer by
-        # their own launch template, so building them for all six catalog
-        # targets multiplies compile time and device-image size by five for
-        # no native code: on sm86 the sm80 SASS is binary-compatible within
-        # the 8.x family, and sm90/sm100/sm120 JIT the embedded compute_80
-        # PTX.  Pinning them also removes the largest compiler-memory spike
-        # from multi-architecture cold builds.
+        # Keep the one-file-per-leaf fused attention schedule in its own
+        # object target, the same split PyTorch uses for flash_attention.
+        # The leaves are the heaviest compiler-memory consumers (a single
+        # sm80-schedule TU peaks around 4 GiB), so the target gets a
+        # dedicated Ninja job pool while every other TU can still use the
+        # host's full parallelism.  All leaves receive the complete wheel
+        # architecture catalog (7.5;8.0;8.6;9.0;10.0;12.0), matching
+        # PyTorch instead of relying on sm80 SASS binary compatibility or
+        # PTX JIT on newer parts.
+        set(TP_CUDA_FLASH_SOURCES "")
         foreach(_tp_src IN LISTS TP_CUDA_BACKEND_SOURCES)
+            if(_tp_src MATCHES "^src/backend/cuda/transformers/flash_.*\\.cu$")
+                list(APPEND TP_CUDA_FLASH_SOURCES "${_tp_src}")
+            endif()
+        endforeach()
+        if(TP_CUDA_FLASH_SOURCES)
+            list(REMOVE_ITEM TP_CUDA_BACKEND_SOURCES ${TP_CUDA_FLASH_SOURCES})
+        endif()
+        foreach(_tp_src IN LISTS TP_CUDA_BACKEND_SOURCES TP_CUDA_FLASH_SOURCES)
             if(_tp_src MATCHES "\\.cu$")
-                if(_tp_src MATCHES "^src/backend/cuda/transformers/flash_")
-                    set_source_files_properties("${_tp_src}" PROPERTIES COMPILE_OPTIONS
-                        "-gencode;arch=compute_80,code=sm_80;-gencode;arch=compute_80,code=compute_80")
-                else()
-                    set_source_files_properties("${_tp_src}" PROPERTIES COMPILE_OPTIONS
-                        "${TP_CUDA_ARCH_FLAGS}")
-                endif()
+                set_source_files_properties("${_tp_src}" PROPERTIES
+                    COMPILE_OPTIONS "${TP_CUDA_ARCH_FLAGS}")
             endif()
         endforeach()
         if(NOT MSVC)
@@ -1778,3 +1781,37 @@ set_source_files_properties(
     src/backend/cpu/SpecialKernels.cpp
     PROPERTIES COMPILE_OPTIONS "-fno-math-errno;-fno-trapping-math"
 )
+
+# The fused-attention leaves are split into their own object target so Ninja
+# can bound their peak compiler-memory usage with a dedicated job pool while
+# the remaining CUDA and C++ translation units keep full parallelism.  This
+# mirrors PyTorch's flash_attention object library and FLASH_ATTENTION_MAX_JOBS
+# pool, but keeps the complete CUDA architecture catalog for every leaf.
+if(USE_CUDA AND NOT USE_ROCM AND NOT USE_METAX AND NOT USE_COREX AND TP_CUDA_FLASH_SOURCES)
+    add_library(p10_cuda_flash OBJECT ${TP_CUDA_FLASH_SOURCES})
+    add_dependencies(p10_cuda_flash generate_code)
+    # Copy p10's fully-populated compile interface rather than referring
+    # back with $<TARGET_PROPERTY:p10,...>: p10 consumes these objects, and
+    # an eager copy at this point avoids a target-property dependency cycle
+    # while preserving every include path, definition and CUDA option.
+    get_target_property(_tp_p10_includes p10 INCLUDE_DIRECTORIES)
+    get_target_property(_tp_p10_defs p10 COMPILE_DEFINITIONS)
+    get_target_property(_tp_p10_opts p10 COMPILE_OPTIONS)
+    if(_tp_p10_includes)
+        target_include_directories(p10_cuda_flash PRIVATE ${_tp_p10_includes})
+    endif()
+    if(_tp_p10_defs)
+        target_compile_definitions(p10_cuda_flash PRIVATE ${_tp_p10_defs})
+    endif()
+    if(_tp_p10_opts)
+        target_compile_options(p10_cuda_flash PRIVATE ${_tp_p10_opts})
+    endif()
+    set_target_properties(p10_cuda_flash PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+        set_property(TARGET p10_cuda_flash PROPERTY JOB_POOL_COMPILE
+            flash_attention_compile)
+    endif()
+    if(NOT MSVC)
+        target_sources(p10 PRIVATE $<TARGET_OBJECTS:p10_cuda_flash>)
+    endif()
+endif()

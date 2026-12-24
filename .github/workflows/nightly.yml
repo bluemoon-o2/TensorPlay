@@ -379,7 +379,7 @@ jobs:
         {"name":"mps","test_files":"test/mps/test_mps.py"}]
       build_version: ${{ needs.prepare.outputs.version }}
       build_number: ${{ needs.prepare.outputs.build_number }}
-      max_jobs: "2"
+      max_jobs: "4"
       upload_release: true
     secrets: inherit
 
