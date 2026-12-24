@@ -61,6 +61,7 @@ class FSDPCommContext:
         self.reduce_scatter_states: list[ReduceScatterState] = []
         self._last_post_reduce_events: dict[Any, Any] = {}
         self.post_forward_order: list[Any] = []
+        self.last_forward_order: list[Any] = []
         self.reduce_scatter_max_input_buffers = 1
 
     def lazy_init(self, device: Any) -> None:
@@ -413,16 +414,23 @@ class FSDPParamGroup:
             self.wait_for_unshard()
         if not self._is_unsharded:
             return
+        free_ag = self._all_gather_world_size() > 1 and str(self.device).startswith("cuda")
         for param in self.params:
             old_local = param._gradient_hook_param
             old_grad = getattr(old_local, "grad", None)
-            param.to_sharded()
+            param.to_sharded(writeback=False)
+            if free_ag:
+                param.free_all_gather_outputs()
             # Reuse the persistent sharded parameter instance instead of
             # wrapping a fresh one: holders (optimizers, hooks) captured it
             # once and must keep seeing gradients and steps.
             local = param.sharded_param
-            if old_grad is not None and tuple(old_grad.shape) == tuple(local.shape):
-                local.grad = old_grad.detach().clone()
+            if (
+                old_grad is not None
+                and old_local is not local
+                and tuple(old_grad.shape) == tuple(local.shape)
+            ):
+                local.grad = old_grad.detach()
             param.bind_local_param(local)
             param._setattr_on_modules(local)
         self._is_unsharded = False
@@ -465,6 +473,7 @@ class FSDPParamGroup:
         self._post_reduce_event = None
         self._all_reduce_state = None
         for param in self.params:
+            param._clear_full_gradient_hook()
             event = getattr(param, "grad_offload_event", None)
             if event is not None:
                 synchronize = getattr(event, "synchronize", None)
@@ -483,13 +492,25 @@ class FSDPParamGroup:
         self._post_backward_done = False
         entering_forward_pass = self._training_state != TrainingState.FORWARD
         self._training_state = TrainingState.FORWARD
-        current_stream = _current_stream(self.device)
-        if entering_forward_pass:
+        if entering_forward_pass and self._all_gather_result is None:
+            current_stream = _current_stream(self.device)
             _wait_stream(self.comm_ctx.all_gather_copy_in_stream, current_stream)
             _wait_stream(self.comm_ctx.all_gather_stream, current_stream)
         self.unshard(self.unshard_async_op)
         self.wait_for_unshard()
+        # Implicit forward prefetch: once iteration 0 has recorded module
+        # forward order, overlap the next group's all-gather with this
+        # group's forward compute when no explicit prefetch list is set.
+        if entering_forward_pass:
+            owner_state = getattr(self, "_fsdp_state", None)
+            if (
+                owner_state is not None
+                and not getattr(owner_state, "_states_to_forward_prefetch", None)
+                and self.comm_ctx.last_forward_order
+            ):
+                self._forward_prefetch()
         for param in self.params:
+            param._sharded_grad = None
             param._restore_spmd_types(param.unsharded_param())
         policy = self.mp_policy
         if getattr(policy, "cast_forward_inputs", False):
@@ -520,11 +541,25 @@ class FSDPParamGroup:
         return result
 
     def finalize_forward(self) -> None:
+        if self.comm_ctx.post_forward_order:
+            self.comm_ctx.last_forward_order = list(self.comm_ctx.post_forward_order)
         state = self.comm_ctx.all_gather_state
         if state is None:
             return
         self._wait_all_gather_streams_on_event(state.event)
         self.comm_ctx.all_gather_state = None
+
+    def _forward_prefetch(self) -> None:
+        order = self.comm_ctx.last_forward_order
+        try:
+            pos = order.index(self)
+        except ValueError:
+            return
+        nxt = pos + 1
+        if nxt < len(order):
+            target = order[nxt]
+            if not target.is_unsharded() and target._all_gather_result is None:
+                self._prefetch_unshard(target, "forward")
 
     def _record_post_forward(self) -> None:
         post_forward_index = len(self.comm_ctx.post_forward_order)
@@ -680,6 +715,7 @@ class FSDPParamGroup:
         _wait_event(getattr(self._all_reduce_state, "event", None), current_stream)
         self._all_reduce_state = None
         for param in self.params:
+            param._clear_full_gradient_hook()
             event = getattr(param, "grad_offload_event", None)
             if event is not None:
                 synchronize = getattr(event, "synchronize", None)

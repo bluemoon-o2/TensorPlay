@@ -321,15 +321,19 @@ def _get_param_all_gather_inputs(fsdp_params: Sequence[Any]) -> list[Any]:
 
     if foreach_copy_inputs:
         first = fsdp_params[foreach_copy_indices[0]]
-        flat = tp.empty(
-            (sum(foreach_copy_input_numels),),
-            device=first.device,
-            dtype=first.param_dtype,
-        )
-        splits = flat.split(tuple(foreach_copy_input_numels))
-        tp._foreach_copy_(splits, foreach_copy_inputs)
-        for index, split in zip(foreach_copy_indices, splits):
-            param_all_gather_inputs[index] = [split]
+        if all(value.dtype == first.param_dtype for value in foreach_copy_inputs):
+            for index, value in zip(foreach_copy_indices, foreach_copy_inputs):
+                param_all_gather_inputs[index] = [value]
+        else:
+            flat = tp.empty(
+                (sum(foreach_copy_input_numels),),
+                device=first.device,
+                dtype=first.param_dtype,
+            )
+            splits = flat.split(tuple(foreach_copy_input_numels))
+            tp._foreach_copy_(splits, foreach_copy_inputs)
+            for index, split in zip(foreach_copy_indices, splits):
+                param_all_gather_inputs[index] = [split]
 
     return param_all_gather_inputs
 
@@ -703,15 +707,22 @@ def foreach_reduce_scatter_copy_in(unsharded_grads: Sequence[Any], reduce_scatte
             rows[rank].append(chunk.reshape(-1))
     if rows and any(not row for row in rows):
         raise ValueError("reduce-scatter input cannot be empty")
-    packed = [tp.cat(tuple(row), dim=0) if row else reduce_scatter_input.new_empty(0) for row in rows]
-    expected = int(reduce_scatter_input.numel())
-    if sum(int(value.numel()) for value in packed) != expected:
+    total_numel = sum(int(chunk.numel()) for row in rows for chunk in row)
+    if total_numel != int(reduce_scatter_input.numel()):
         raise ValueError("reduce-scatter input size does not match the gradients")
+    dsts = []
+    srcs = []
     offset = 0
-    for value in packed:
-        end = offset + int(value.numel())
-        reduce_scatter_input[offset:end].copy_(value)
-        offset = end
+    for row in rows:
+        for chunk in row:
+            n = int(chunk.numel())
+            dsts.append(reduce_scatter_input.narrow(0, offset, n))
+            srcs.append(chunk)
+            offset += n
+    if len(dsts) == 1:
+        dsts[0].copy_(srcs[0])
+    elif dsts:
+        tp._foreach_copy_(dsts, srcs)
     return reduce_scatter_input
 
 

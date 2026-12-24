@@ -4,6 +4,7 @@ import importlib.util
 import inspect
 import itertools
 import math
+import weakref
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import lru_cache
@@ -937,19 +938,10 @@ class FSDPParam:
         if int(local.numel()) > width:
             raise RuntimeError("local shard is larger than the all-gather slot")
         if shard_dim == 0:
-            local = local.reshape(-1)
-            if int(local.numel()) < width:
-                local = tp.cat((local, local.new_zeros(width - int(local.numel()))), dim=0)
-            pieces = [
-                gathered.narrow(0, index * width, width).detach()
-                for index in range(count)
-            ]
-            rank = int(mesh_info.mesh.get_local_rank(mesh_dim))
-            # Detached so no backward edge leads from the unsharded parameter
-            # back into the local shard; gradients are captured and reduced
-            # centrally instead of deposited raw by the graph.
-            pieces[rank] = local.detach()
-            return tp.cat(tuple(pieces), dim=0)
+            # all_gather already placed this rank's shard in slot `rank`, so
+            # when dtypes match there is no need to allocate and cat a fresh
+            # copy of the entire unsharded parameter on every unshard.
+            return gathered.detach()
         local_shape = tuple(int(value) for value in local.shape)
         if local_shape != padded_size:
             if any(
@@ -975,7 +967,30 @@ class FSDPParam:
         pieces[rank] = local.detach()
         return tp.cat(tuple(pieces), dim=shard_dim)
 
-    def to_sharded(self) -> None:
+    def _clear_full_gradient_hook(self) -> None:
+        handles = getattr(self, "_full_gradient_hook_handles", None)
+        if handles:
+            for handle in handles:
+                remove = getattr(handle, "remove", None)
+                if callable(remove):
+                    remove()
+            handles.clear()
+        handle = getattr(self, "_full_gradient_hook_handle", None)
+        if handle is not None:
+            remove = getattr(handle, "remove", None)
+            if callable(remove):
+                remove()
+        self._full_gradient_hook_handle = None
+        self._full_gradient_hook_node = None
+        self._full_gradient_hook_source = None
+
+    def to_sharded(self, *, writeback: bool = True) -> None:
+        # Do NOT remove active gradient hooks here: forward reshard drops the
+        # unsharded param reference while autograd still holds the saved weight
+        # tensor and needs its hook to fire during backward. Hooks hold only
+        # weakrefs and are explicitly cleared in finalize_backward().
+        self._full_gradient_hook_source = None
+        self._full_gradient_hook_node = None
         if self._state == ShardedState.SHARDED:
             self._setattr_on_modules(self.sharded_param)
             return
@@ -993,14 +1008,13 @@ class FSDPParam:
         )
         if full_tensor is None:
             raise RuntimeError("unsharded parameter storage is unavailable")
-        if isinstance(full_tensor, DTensor):
-            full_tensor = full_tensor.to_local()
-        # Copy this rank's slice of the unsharded values back into the
-        # persistent sharded storage.  The sharded parameter object itself
-        # must stay the same instance every cycle: optimizers and other
-        # holders capture it once, so re-creating it would leave them
-        # stepping orphaned tensors with no gradients.
-        self._copy_unsharded_into_sharded_storage(full_tensor.detach())
+        if writeback:
+            if isinstance(full_tensor, DTensor):
+                full_tensor = full_tensor.to_local()
+            # Copy this rank's slice of the unsharded values back into the
+            # persistent sharded storage (needed after summon_full_params or
+            # in-place weight mutations; skipped on read-only fwd/bwd reshards).
+            self._copy_unsharded_into_sharded_storage(full_tensor.detach())
         self._unsharded_param = None
         self._full_tensor = None
         self._sharded_post_forward_tensor = None
@@ -1142,10 +1156,25 @@ class FSDPParam:
             if getattr(tensor, "is_leaf", False)
             else getattr(tensor, "grad_fn", None)
         )
-        def capture(gradient: Any, source: Any = tensor) -> Any:
-            return self._capture_full_gradient(gradient, source)
+        # Hold weak references in the C++ autograd hook closure so the tensor's
+        # C++ AutogradMeta -> closure -> tensor cycle never pins unsharded
+        # parameters across iterations.
+        param_ref = weakref.ref(self)
+        tensor_ref = weakref.ref(tensor)
 
-        self._full_gradient_hook_handle = register_hook(capture)
+        def capture(gradient: Any) -> Any:
+            owner = param_ref()
+            if owner is None:
+                return gradient
+            return owner._capture_full_gradient(gradient, tensor_ref())
+
+        handle = register_hook(capture)
+        handles = getattr(self, "_full_gradient_hook_handles", None)
+        if handles is None:
+            handles = []
+            self._full_gradient_hook_handles = handles
+        handles.append(handle)
+        self._full_gradient_hook_handle = handle
         self._full_gradient_hook_node = node
         self._full_gradient_hook_source = tensor
 
@@ -1374,6 +1403,7 @@ class FSDPParam:
         self._all_gather_outputs_ready = False
 
     def free_unsharded_param(self) -> None:
+        self._clear_full_gradient_hook()
         self.free_all_gather_outputs()
         for tensor in self._unsharded_inner_tensors:
             free_storage(tensor)

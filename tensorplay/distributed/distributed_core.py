@@ -2102,6 +2102,19 @@ def all_gather_single(output_tensor: tp.Tensor, input_tensor: tp.Tensor,
                       group=None, async_op: bool = False):
     """Gather one tensor from every rank into one output tensor."""
     pg = _resolve_group(group)
+    comm = pg.comm
+    if (
+        comm is not None
+        and not async_op
+        and not input_tensor.is_complex()
+        and not output_tensor.is_complex()
+        and input_tensor.dtype == output_tensor.dtype
+        and output_tensor.numel() == pg.size() * input_tensor.numel()
+        and output_tensor.is_contiguous()
+        and input_tensor.is_contiguous()
+    ):
+        comm.all_gather(output_tensor, input_tensor, False)
+        return None
     expected = pg.size() * input_tensor.numel()
     if output_tensor.numel() != expected:
         raise RuntimeError(
@@ -2311,6 +2324,19 @@ def reduce_scatter_single(output: tp.Tensor, input: tp.Tensor,
                           async_op: bool = False):
     """Reduce one tensor and scatter one result to every rank."""
     pg = _resolve_group(group)
+    comm = pg.comm
+    if (
+        comm is not None
+        and not async_op
+        and not output.is_complex()
+        and not input.is_complex()
+        and output.dtype == input.dtype
+        and input.numel() == pg.size() * output.numel()
+        and output.is_contiguous()
+        and input.is_contiguous()
+    ):
+        comm.reduce_scatter(output, input, int(op), False)
+        return None
     expected = pg.size() * output.numel()
     if input.numel() != expected:
         raise RuntimeError(

@@ -2063,9 +2063,12 @@ private:
         for (auto it = pool.lower_bound(rounded); it != pool.end(); ++it) {
             const size_t candidate_size = it->first;
             auto& bucket = it->second;
-            for (auto bucket_it = bucket.begin(); bucket_it != bucket.end(); ++bucket_it) {
+            // Search from the back (LIFO / MRU) so recently freed blocks stay
+            // hot in GPU L2 cache and common-case removal is O(1) pop_back.
+            for (size_t idx = bucket.size(); idx-- > 0;) {
+                const auto& cand = bucket[idx];
                 const bool is_exp =
-                    (*bucket_it)->segment && (*bucket_it)->segment->expandable != nullptr;
+                    cand->segment && cand->segment->expandable != nullptr;
                 // Respect max_split_size for fixed (non-expandable) large blocks.
                 if (!small_pool && !is_exp &&
                     max_split_size != std::numeric_limits<size_t>::max()) {
@@ -2077,9 +2080,13 @@ private:
                         continue;
                     }
                 }
-                if ((*bucket_it)->allocation_stream != allocation_stream) continue;
-                auto block = *bucket_it;
-                bucket.erase(bucket_it);
+                if (cand->allocation_stream != allocation_stream) continue;
+                auto block = cand;
+                if (idx + 1 == bucket.size()) {
+                    bucket.pop_back();
+                } else {
+                    bucket.erase(bucket.begin() + static_cast<ptrdiff_t>(idx));
+                }
                 if (bucket.empty()) pool.erase(it);
                 dev.free_by_addr.erase(reinterpret_cast<uintptr_t>(block->ptr));
                 if (shouldSplitBlock(block->size, rounded, small_pool, is_exp, max_split_size)) {
@@ -2109,10 +2116,14 @@ private:
         auto& pmap = isSmall(rounded) ? pool.small : pool.large;
         for (auto it = pmap.lower_bound(rounded); it != pmap.end(); ++it) {
             auto& bucket = it->second;
-            for (auto bucket_it = bucket.begin(); bucket_it != bucket.end(); ++bucket_it) {
-                if ((*bucket_it)->allocation_stream != allocation_stream) continue;
-                auto block = *bucket_it;
-                bucket.erase(bucket_it);
+            for (size_t idx = bucket.size(); idx-- > 0;) {
+                if (bucket[idx]->allocation_stream != allocation_stream) continue;
+                auto block = bucket[idx];
+                if (idx + 1 == bucket.size()) {
+                    bucket.pop_back();
+                } else {
+                    bucket.erase(bucket.begin() + static_cast<ptrdiff_t>(idx));
+                }
                 if (bucket.empty()) pmap.erase(it);
                 pool.free_by_addr.erase(reinterpret_cast<uintptr_t>(block->ptr));
                 if (!pool.no_split && block->size > rounded) {
