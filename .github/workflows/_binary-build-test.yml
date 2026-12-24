@@ -101,10 +101,10 @@ on:
         default: ""
         description: >
           Pin for the MAX_JOBS parallelism of the compile step. Empty keeps
-          the per-OS auto value (Windows CUDA 4, hosted Linux CUDA 4,
-          self-hosted CUDA 8, CPU lanes nproc-1). Heavy FlashAttention
+          the per-OS auto value (Windows CUDA 2, hosted Linux CUDA 2,
+          self-hosted CUDA 4, CPU lanes nproc-1). Heavy FlashAttention
           leaves have their own FLASH_ATTENTION_MAX_JOBS pool (2 hosted,
-          4 self-hosted), matching PyTorch's build split.
+          3 self-hosted), matching PyTorch's build split.
       s3_cache:
         required: false
         type: string
@@ -238,10 +238,11 @@ jobs:
       contents: read
       actions: read
     # A cold CUDA build compiles the full architecture catalog for every
-    # translation unit.  MAX_JOBS uses all runner cores while the dedicated
-    # flash_attention pool bounds the heaviest leaves to two at a time, the
-    # same split PyTorch uses; keep a full hour of margin before the runner
-    # reaps the job.
+    # translation unit.  MAX_JOBS stays bounded by the runner's memory
+    # tier; the dedicated flash_attention pool separately bounds the
+    # heaviest leaves to two at a time on hosted runners, the same split
+    # PyTorch uses.  Keep a full hour of margin before the runner reaps
+    # the job.
     timeout-minutes: 360
     env:
       BUILD_ENVIRONMENT: ${{ inputs.build_environment }}
@@ -541,8 +542,8 @@ jobs:
             ${{ inputs.rocm != '' && 'USE_CUDA=OFF;USE_ROCM=ON' || (inputs.cuda != 'cpu' && 'USE_CUDA=ON' || 'USE_CUDA=OFF') }};USE_MPI=OFF${{ inputs.run_test_suite && inputs.cuda != 'cpu' && ';TP_CUDA_ARCH_LIST=Auto' || '' }}
           TP_CUDA_ARCH_LIST: ${{ inputs.cuda_arch_list }}
           TP_ROCM_ARCH: ${{ inputs.rocm_arch }}
-          MAX_JOBS: ${{ inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && (inputs.cuda != 'cpu' && '4' || '3') || ((inputs.cuda != 'cpu' || inputs.rocm != '') && (contains(runner.name, 'tensorplay-runner') && '8' || '4') || '')) }}
-          FLASH_ATTENTION_MAX_JOBS: ${{ inputs.cuda != 'cpu' && '2' || '' }}
+          MAX_JOBS: ${{ inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && (inputs.cuda != 'cpu' && '2' || '3') || ((inputs.cuda != 'cpu' || inputs.rocm != '') && (contains(runner.name, 'tensorplay-runner') && '4' || '2') || '')) }}
+          FLASH_ATTENTION_MAX_JOBS: ${{ inputs.cuda != 'cpu' && (contains(runner.name, 'tensorplay-runner') && '3' || '2') || '' }}
           CCACHE_MAXSIZE: 2G
           SCCACHE_CACHE_SIZE: 20G
         run: |
