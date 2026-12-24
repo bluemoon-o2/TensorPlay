@@ -309,7 +309,7 @@ pip install tensorplay \
 > **Backends by channel.** The macOS CPU wheels carry the **MPS** (Metal Performance Shaders) backend enabled by default — no separate wheel is needed. **ROCm** wheels (AMD/HIP) are built as a default release lane and published on their own ROCm pip index ([`.github/rocm-variants.json`](.github/rocm-variants.json)).
 
 > [!TIP]
-> The CUDA 13.0 wheels carry native SASS for compute capabilities 8.6 (Ampere/Ada) and 12.0 (Blackwell), with fatbin compression enabled; nightly wheels also embed `12.0` PTX so newer capabilities such as 12.1 can JIT. If your GPU has a different compute capability (or the wheel fails to run on your device), [build from source](#from-source) instead and set `TP_CUDA_ARCH_LIST` (or `CMAKE_CUDA_ARCHITECTURES`) to your targets — the default auto-detects the local GPU. Self-hosted build environments can pass the wider PyTorch-style list (`7.5;8.0;8.6;9.0;10.0;12.0`) through `TP_CUDA_ARCH_LIST`.
+> The CUDA 13.0 wheels carry native SASS for compute capabilities `7.5`, `8.0`, `8.6`, `9.0`, `10.0` and `12.0`, with fatbin compression enabled; nightly wheels also embed `12.0` PTX so newer capabilities such as 12.1 can JIT. If your GPU has a different compute capability (or the wheel fails to run on your device), [build from source](#from-source) instead and set `TP_CUDA_ARCH_LIST` (or `CMAKE_CUDA_ARCHITECTURES`) to your targets — the default auto-detects the local GPU.
 
 ### Nightly (preview) builds
 
