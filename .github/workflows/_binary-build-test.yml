@@ -279,24 +279,24 @@ jobs:
         run: |
           m="$HOME/actions-runner/mirrors/TensorPlay.git"
           ref="${{ inputs.checkout_ref != '' && inputs.checkout_ref || github.ref }}"
+          branch="${ref#refs/heads/}"
           if [[ -d "$m" ]]; then
-            need_fetch=0
-            if ! GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory='*' -C "$m" \
-                rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
-              need_fetch=1
-            fi
-            # Branch names keep resolving to an old local tip, so always
-            # refresh them.  Tags and SHAs skip the network once resolvable
-            # (repair loops re-request the same tag).
-            if GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory='*' -C "$m" \
-                show-ref --verify --quiet "refs/heads/${ref#refs/heads/}"; then
-              need_fetch=1
-            fi
-            if [[ "$need_fetch" = 1 ]]; then
-              # Bypass the checkout insteadOf rewrite so the mirror fetches
-              # from GitHub instead of looping back to itself.
-              GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory='*' -C "$m" \
-                remote update --prune
+            # Bypass the checkout insteadOf rewrite so the mirror fetches
+            # from GitHub instead of looping back to itself.
+            gitc=(env GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory='*' -C "$m")
+            if "${gitc[@]}" show-ref --verify --quiet "refs/heads/${branch}"; then
+              # Branch names keep resolving to an old local tip, so refresh
+              # just that branch: `remote update` fetches every tag/ref and
+              # is far too slow on the pod's direct GitHub link.
+              "${gitc[@]}" fetch origin "refs/heads/${branch}:refs/heads/${branch}"
+            elif ! "${gitc[@]}" rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
+              # Tags and SHAs skip the network once resolvable (repair loops
+              # re-request the same tag).  Fetch only the missing ref.
+              if [[ "$ref" == refs/tags/* ]]; then
+                "${gitc[@]}" fetch origin "${ref}:${ref}"
+              else
+                "${gitc[@]}" fetch origin "$ref"
+              fi
             fi
           fi
 
