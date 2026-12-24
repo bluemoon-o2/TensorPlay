@@ -40,6 +40,14 @@ concurrency:
 jobs:
   rebuild:
     name: prune-nightly-and-dispatch-site
+    # Skipped/cancelled upstream runs uploaded nothing new (cancellation is
+    # only triggered by a newer run of the same workflow, which will notify
+    # us itself).  The hourly schedule still reconciles the rare manual
+    # cancel that has no successor.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion != 'skipped' &&
+       github.event.workflow_run.conclusion != 'cancelled')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
