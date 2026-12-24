@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Restore the ephemeral parts of a rented Linux runner pod from persistent /data.
 #
-# funhpc-style pods keep /data on a PVC but recreate the container rootfs on
-# restart.  That wipes /etc/pip.conf, /root/.gitconfig, /opt/hostedtoolcache and
-# /usr/local/bin/sccache while the runner registration, tool cache, mirrors,
-# CUDA toolkit and build tree stay under /data.  Run this script after a fresh
-# pod start or a container restart; it is idempotent, and every piece it
-# restores is derived from the committed repository configuration or from files
-# already staged under the state directory.
+# Rented runner pods keep /data on a persistent volume but recreate the container
+# rootfs on restart.  That wipes /etc/pip.conf, /root/.gitconfig,
+# /opt/hostedtoolcache and /usr/local/bin/sccache while the runner registration,
+# tool cache, mirrors, CUDA toolkit and build tree stay under /data.  Run this
+# script after a fresh pod start or a container restart; it is idempotent, and
+# every piece it restores is derived from the committed repository configuration
+# or from files already staged under the state directory.
 #
 # Usage:
 #   tools/ops/runner-kit/setup-pod-env.sh [--state-dir /data] \
