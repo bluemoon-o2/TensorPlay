@@ -26,17 +26,29 @@ namespace cuda {
 // row, which is the granularity the swizzle permutes at, so the key's
 // permutation can be applied by choosing the destination segment.
 __device__ __forceinline__ void tp_wide_cp_async16(
-    unsigned smem_dst, const void* gmem_src) {
+    void* smem_dst, const void* gmem_src) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+  const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
   asm volatile(
-      "cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_dst),
+      "cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s),
       "l"(gmem_src));
+#else
+  // cp.async requires Ampere or newer; on older targets the copy is
+  // synchronous, which preserves the same staged-tile semantics.
+  *reinterpret_cast<float4*>(smem_dst) =
+      *reinterpret_cast<const float4*>(gmem_src);
+#endif
 }
 __device__ __forceinline__ void tp_wide_cp_async_commit() {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
   asm volatile("cp.async.commit_group;\n");
+#endif
 }
 template <int kWait>
 __device__ __forceinline__ void tp_wide_cp_async_wait() {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
   asm volatile("cp.async.wait_group %0;\n" ::"n"(kWait));
+#endif
 }
 
 // The wide precision has no tiles of its own in the schedule that covers the
@@ -212,8 +224,7 @@ __global__ void sdpa_wide_flash_kernel(
     const int64_t kg = kr;
     if (kg < Tkv) {
       tp_wide_cp_async16(
-          static_cast<unsigned>(__cvta_generic_to_shared(
-              &smem.kbuf[0][kr][wide_kv_col(d0, kr)])),
+          &smem.kbuf[0][kr][wide_kv_col(d0, kr)],
           &k[kv_base + kg * D + d0]);
     }
   }
@@ -223,8 +234,7 @@ __global__ void sdpa_wide_flash_kernel(
     const int64_t kg = kr;
     if (kg < Tkv) {
       tp_wide_cp_async16(
-          static_cast<unsigned>(__cvta_generic_to_shared(
-              &smem.vbuf[0][kr][d0])),
+          &smem.vbuf[0][kr][d0],
           &v[kv_base + kg * D + d0]);
     }
   }
@@ -243,8 +253,7 @@ __global__ void sdpa_wide_flash_kernel(
         const int64_t kg = k1 + kr;
         if (kg < Tkv) {
           tp_wide_cp_async16(
-              static_cast<unsigned>(__cvta_generic_to_shared(
-                  &smem.kbuf[next_stage][kr][wide_kv_col(d0, kr)])),
+              &smem.kbuf[next_stage][kr][wide_kv_col(d0, kr)],
               &k[kv_base + kg * D + d0]);
         }
       }
@@ -254,8 +263,7 @@ __global__ void sdpa_wide_flash_kernel(
         const int64_t kg = k1 + kr;
         if (kg < Tkv) {
           tp_wide_cp_async16(
-              static_cast<unsigned>(__cvta_generic_to_shared(
-                  &smem.vbuf[next_stage][kr][d0])),
+              &smem.vbuf[next_stage][kr][d0],
               &v[kv_base + kg * D + d0]);
         }
       }
