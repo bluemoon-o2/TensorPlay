@@ -36,6 +36,7 @@ if(MSVC)
     target_sources(p10 PRIVATE ${TPX_SOURCES})
     add_dependencies(p10 generate_code)
 
+    set_source_files_properties(${TPX_GENERATED_SOURCES} PROPERTIES GENERATED TRUE)
     add_library(p10_tpx_generated OBJECT ${TPX_GENERATED_SOURCES})
     add_dependencies(p10_tpx_generated generate_code)
     target_include_directories(p10_tpx_generated PRIVATE
