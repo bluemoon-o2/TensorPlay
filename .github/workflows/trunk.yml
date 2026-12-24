@@ -112,12 +112,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Branch pushes publish the wheels they just built to the rolling
-          # nightly channel, so the smoke-tested artifacts are the nightly
-          # release instead of being discarded. The version rule matches the
-          # dedicated nightly workflow (X.Y.0.dev<UTC date>); same-day pushes
-          # overwrite the same-versioned assets, keeping the channel on the
-          # newest verified main.
+          # Trunk never publishes wheels; it only labels the smoke-built
+          # wheels with a deterministic dev version. The independent nightly
+          # workflow owns the rolling nightly release.
           python3 -m pip install --disable-pip-version-check --quiet packaging
           version="$(python3 -c 'from tools.generate_tensorplay_version import compute_nightly_version; print(compute_nightly_version())')"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
@@ -226,11 +223,13 @@ jobs:
         {"name":"package","test_files":"test/package/test_package_internals.py"},
         {"name":"nn-api","test_files":"test/nn/test_init.py test/nn/test_linear_init.py test/nn/test_new_layers.py test/nn/test_nn_repr.py test/nn/test_parameter.py"},
         {"name":"mps","test_files":"test/mps/test_mps.py test/mps/test_mps_llm.py"}]
-      # Main-branch pushes publish their smoke-tested wheels to the rolling
-      # nightly release; tags and release branches publish to their own.
+      # Trunk is the main/release-branch CI gate.  Nightly wheel publication
+      # belongs to the independent nightly workflow (schedule, nightly
+      # branch, ciflow/nightly tag, or manual dispatch), so a main push
+      # smoke-tests wheels without writing the rolling nightly release.
       build_version: ${{ needs.define-wheel-matrix.outputs.nightly_version }}
       max_jobs: "2"
-      upload_release: ${{ github.ref_type == 'branch' && github.ref_name == 'main' }}
+      upload_release: false
     secrets: inherit
 
   cuda-build:
@@ -261,5 +260,9 @@ jobs:
       cuda: ${{ matrix.variant }}
       cuda_toolkit: ${{ matrix.toolkit }}
       build_version: ${{ needs.define-wheel-matrix.outputs.nightly_version }}
-      upload_release: ${{ github.ref_type == 'branch' && github.ref_name == 'main' }}
+      # Keep trunk CUDA smoke builds cheap; the full PyTorch-aligned
+      # 7.5;8.0;8.6;9.0;10.0;12.0 catalog and nightly 12.0+PTX are built by
+      # the nightly and publish pipelines only.
+      cuda_arch_list: "8.6;12.0"
+      upload_release: false
     secrets: inherit

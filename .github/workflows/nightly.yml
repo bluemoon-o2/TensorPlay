@@ -1,15 +1,17 @@
 name: nightly
 
-# Nightly preview wheels are built on a daily schedule from the default
-# branch head, following the X.Y.0.dev<UTC date>[+cuXXX|+cpu] version rule
-# computed by tools/generate_tensorplay_version.py. Between releases
-# version.txt carries the next release as an a0 pre-release (e.g.
-# "1.1.0a0"), so the computed nightly base sorts above every published
-# stable and pip resolves the nightly from the nightly index even when
-# PyPI is configured as an extra index. Wheels land on the rolling
-# "nightly" GitHub Release, and the wheel-index workflow triggers the
-# download-site rebuild from release events. Only the newest calendar day
-# of wheels is retained.
+# Nightly preview wheels are built by their own pipeline, separate from the
+# trunk CI gate and the release publisher.  Like PyTorch, it is triggered by
+# a dedicated nightly branch, ciflow/nightly tags, or workflow_dispatch, with
+# a daily schedule filling gaps.  The version follows the
+# X.Y.0.dev<UTC date>[+cuXXX|+cpu] rule computed by
+# tools/generate_tensorplay_version.py. Between releases version.txt carries
+# the next release as an a0 pre-release (e.g. "1.1.0a0"), so the computed
+# nightly base sorts above every published stable and pip resolves the
+# nightly from the nightly index even when PyPI is configured as an extra
+# index. Wheels land on the rolling "nightly" GitHub Release, and the
+# wheel-index workflow triggers the download-site rebuild from release
+# events. Only the newest calendar day of wheels is retained.
 #
 # workflow_dispatch stays available for manual retries of a failed matrix
 # leg or off-schedule builds; the version/build_number/filters inputs
@@ -19,6 +21,11 @@ name: nightly
 # published wheel on purpose).
 
 on:
+  push:
+    branches:
+      - nightly
+    tags:
+      - 'ciflow/nightly/*'
   schedule:
     # 02:30 UTC daily, ahead of the index rescan window and off the
     # quarter-hour runner rush.
@@ -229,13 +236,15 @@ jobs:
           CURRENT_RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
-          # The trunk runs already publish each smoke-tested main push to the
-          # nightly channel, so the scheduled run only fills gaps. A commit is
-          # attempted once: the comparison is against the last nightly run
-          # whatever its conclusion, not the last green one. Keying on green
-          # meant a red matrix was rebuilt in full every night while main
-          # stayed put, since no run ever turned the old commit green again;
-          # retry a specific commit with workflow_dispatch instead.
+          # Normally nightly runs once a day, but a nightly-branch or
+          # ciflow/nightly push may already have built the current head; a
+          # scheduled run skips when the last nightly attempt was for the same
+          # commit. A commit is attempted once: the comparison is against the
+          # last nightly run whatever its conclusion, not the last green one.
+          # Keying on green meant a red matrix was rebuilt in full every
+          # night while main stayed put, since no run ever turned the old
+          # commit green again; retry a specific commit with
+          # workflow_dispatch instead.
           last="$(gh run list \
             --repo "$GITHUB_REPOSITORY" \
             --workflow nightly \
@@ -333,8 +342,7 @@ jobs:
       - define-wheel-matrix
       - prepare
       - create-nightly-release
-    # An unchanged main (schedule guard) yields an empty version: every
-    # wheel for today was already published by the trunk runs. A retry
+    # An unchanged head (schedule guard) yields an empty version; a retry
     # whose CPU wheels are all on the release yields an empty matrix, which
     # GitHub rejects as a run failure; skip the job instead.
     if: >-
@@ -381,8 +389,7 @@ jobs:
       - define-wheel-matrix
       - prepare
       - create-nightly-release
-    # An unchanged main (schedule guard) yields an empty version: every
-    # wheel for today was already published by the trunk runs. A retry
+    # An unchanged head (schedule guard) yields an empty version; a retry
     # whose CUDA wheels are all on the release yields an empty matrix, which
     # GitHub rejects as a run failure; skip the job instead.
     if: >-
@@ -416,8 +423,7 @@ jobs:
       - define-wheel-matrix
       - prepare
       - create-nightly-release
-    # An unchanged main (schedule guard) yields an empty version: every
-    # wheel for today was already published by the trunk runs. A retry
+    # An unchanged head (schedule guard) yields an empty version; a retry
     # whose ROCm wheels are all on the release yields an empty matrix, which
     # GitHub rejects as a run failure; skip the job instead.
     if: >-

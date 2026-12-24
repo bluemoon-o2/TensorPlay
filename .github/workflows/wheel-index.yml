@@ -21,7 +21,6 @@ name: wheel-index
 on:
   workflow_run:
     workflows:
-      - trunk
       - nightly
       - publish
     types: [completed]

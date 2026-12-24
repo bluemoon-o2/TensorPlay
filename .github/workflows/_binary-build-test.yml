@@ -33,6 +33,15 @@ on:
         type: string
         default: "12.4.1"
         description: CUDA Toolkit version
+      cuda_arch_list:
+        required: false
+        type: string
+        default: ""
+        description: >-
+          Optional TP_CUDA_ARCH_LIST override for this lane, e.g.
+          "8.6;12.0" for a lightweight trunk smoke build. Empty uses the
+          toolkit catalog from build_env_setup.py (full release catalog,
+          with the newest PTX target on nightly/dev versions).
       rocm:
         required: false
         type: string
@@ -527,6 +536,7 @@ jobs:
           GPU_ARCH_TYPE: ${{ inputs.rocm != '' && 'rocm' || (inputs.cuda != 'cpu' && 'cuda' || 'cpu') }}
           SKBUILD_CMAKE_DEFINE: >-
             ${{ inputs.rocm != '' && 'USE_CUDA=OFF;USE_ROCM=ON' || (inputs.cuda != 'cpu' && 'USE_CUDA=ON' || 'USE_CUDA=OFF') }};USE_MPI=OFF${{ inputs.run_test_suite && inputs.cuda != 'cpu' && ';TP_CUDA_ARCH_LIST=Auto' || '' }}
+          TP_CUDA_ARCH_LIST: ${{ inputs.cuda_arch_list }}
           TP_ROCM_ARCH: ${{ inputs.rocm_arch }}
           MAX_JOBS: ${{ inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && (inputs.cuda != 'cpu' && '2' || '3') || ((inputs.cuda != 'cpu' || inputs.rocm != '') && (contains(runner.name, 'tensorplay-runner') && '4' || '2') || '')) }}
           CCACHE_MAXSIZE: 2G
