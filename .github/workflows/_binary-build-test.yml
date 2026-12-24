@@ -542,7 +542,7 @@ jobs:
             ${{ inputs.rocm != '' && 'USE_CUDA=OFF;USE_ROCM=ON' || (inputs.cuda != 'cpu' && 'USE_CUDA=ON' || 'USE_CUDA=OFF') }};USE_MPI=OFF${{ inputs.run_test_suite && inputs.cuda != 'cpu' && ';TP_CUDA_ARCH_LIST=Auto' || '' }}
           TP_CUDA_ARCH_LIST: ${{ inputs.cuda_arch_list }}
           TP_ROCM_ARCH: ${{ inputs.rocm_arch }}
-          MAX_JOBS: ${{ inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && (inputs.cuda != 'cpu' && '2' || '3') || ((inputs.cuda != 'cpu' || inputs.rocm != '') && (contains(runner.name, 'tensorplay-runner-48c') && '21' || contains(runner.name, 'tensorplay-runner') && '4' || '2') || '')) }}
+          MAX_JOBS: ${{ contains(runner.name, 'tensorplay-runner-48c') && (inputs.max_jobs == '' || inputs.max_jobs == '2') && '21' || (inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && (inputs.cuda != 'cpu' && '2' || '3') || ((inputs.cuda != 'cpu' || inputs.rocm != '') && (contains(runner.name, 'tensorplay-runner') && '4' || '2') || ''))) }}
           FLASH_ATTENTION_MAX_JOBS: ${{ inputs.cuda != 'cpu' && (contains(runner.name, 'tensorplay-runner-48c') && '15' || contains(runner.name, 'tensorplay-runner') && '3' || '2') || '' }}
           TP_CUDA_COMPILE_JOBS: ${{ inputs.cuda != 'cpu' && contains(runner.name, 'tensorplay-runner-48c') && '6' || '' }}
           CCACHE_MAXSIZE: 2G
