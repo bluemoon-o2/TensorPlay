@@ -40,6 +40,19 @@ inline const char* cudnnGetErrorString(miopenStatus_t status) {
     return miopenGetErrorString(status);
 }
 
+// cuDNN encodes its version as major * 10000 + minor * 100 + patch, the same
+// format the Python runtime helper expects.  MIOpen exposes the components
+// separately and reports failures through its status return.
+inline size_t cudnnGetVersion() {
+    size_t major = 0;
+    size_t minor = 0;
+    size_t patch = 0;
+    if (miopenGetVersion(&major, &minor, &patch) != miopenStatusSuccess) {
+        return 0;
+    }
+    return major * 10000 + minor * 100 + patch;
+}
+
 #define cudnnCreate miopenCreate
 #define cudnnDestroy miopenDestroy
 #define cudnnSetStream miopenSetStream
