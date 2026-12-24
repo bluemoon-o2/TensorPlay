@@ -9,12 +9,17 @@ shared workflow works on hosted runners and larger self-hosted pods:
 
 | Runner name contains | Hardware | `MAX_JOBS` | `FLASH_ATTENTION_MAX_JOBS` | `TP_CUDA_COMPILE_JOBS` |
 |---|---|---:|---:|---:|
-| `tensorplay-runner-48c` | 48 cores / 90 GB pod | 21 | 15 | 6 |
+| `tensorplay-runner-48c` | 48 cores / 96 GB pod (oom.group=1) | 8 | 8 | 6 |
 | `tensorplay-runner` | 20 cores / 30 GB pool | 4 | 3 | auto (bounded by `MAX_JOBS`) |
 | default / hosted | 4 cores / 16 GB | 2 (CUDA) | 2 | auto (bounded by `MAX_JOBS`) |
 
-The 48c/90GB profile stays around 80 GB peak: 15 FlashAttention leaves at
-~4.1 GB each + 6 generic CUDA jobs at ~2 GB each + OS/cache headroom.
+Each nvcc invocation compiles two architectures in parallel (`--threads 2`),
+and one fat-architecture `cicc` process peaks around 3.5 GiB.  The earlier
+21-job/15-FlashAttention profile reached 24 concurrent `cicc` processes,
+86 GB anon / 92 GB cgroup current, and because the pod cgroup has
+`memory.oom.group=1` the kernel killed the whole container at the 96 GiB
+limit (restart wiped the ephemeral rootfs).  The 8-job profile caps this at
+16 `cicc` processes (~60 GB peak) and keeps the container alive.
 
 ## Setting up a 48c/90GB pod
 

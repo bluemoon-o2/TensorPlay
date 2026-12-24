@@ -574,8 +574,8 @@ jobs:
             ${{ inputs.rocm != '' && 'USE_CUDA=OFF;USE_ROCM=ON' || (inputs.cuda != 'cpu' && 'USE_CUDA=ON' || 'USE_CUDA=OFF') }};USE_MPI=OFF${{ inputs.run_test_suite && inputs.cuda != 'cpu' && ';TP_CUDA_ARCH_LIST=Auto' || '' }}
           TP_CUDA_ARCH_LIST: ${{ inputs.cuda_arch_list }}
           TP_ROCM_ARCH: ${{ inputs.rocm_arch }}
-          MAX_JOBS: ${{ contains(runner.name, 'tensorplay-runner-48c') && (inputs.max_jobs == '' || inputs.max_jobs == '2') && '21' || (inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && (inputs.cuda != 'cpu' && '2' || '3') || ((inputs.cuda != 'cpu' || inputs.rocm != '') && (contains(runner.name, 'tensorplay-runner') && '4' || '2') || ''))) }}
-          FLASH_ATTENTION_MAX_JOBS: ${{ inputs.cuda != 'cpu' && (contains(runner.name, 'tensorplay-runner-48c') && '15' || contains(runner.name, 'tensorplay-runner') && '3' || '2') || '' }}
+          MAX_JOBS: ${{ contains(runner.name, 'tensorplay-runner-48c') && (inputs.max_jobs == '' || inputs.max_jobs == '2') && '8' || (inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && (inputs.cuda != 'cpu' && '2' || '3') || ((inputs.cuda != 'cpu' || inputs.rocm != '') && (contains(runner.name, 'tensorplay-runner') && '4' || '2') || ''))) }}
+          FLASH_ATTENTION_MAX_JOBS: ${{ inputs.cuda != 'cpu' && (contains(runner.name, 'tensorplay-runner-48c') && '8' || contains(runner.name, 'tensorplay-runner') && '3' || '2') || '' }}
           TP_CUDA_COMPILE_JOBS: ${{ inputs.cuda != 'cpu' && contains(runner.name, 'tensorplay-runner-48c') && '6' || '' }}
           CCACHE_MAXSIZE: 2G
           SCCACHE_CACHE_SIZE: 20G
@@ -591,8 +591,12 @@ jobs:
           # wise than fat CUDA compiles. The 20-core/30 GB self-hosted pool
           # (tensorplay-runner-*) uses four jobs with three FlashAttention
           # jobs; the 48-core/90 GB pod profile (tensorplay-runner-48c)
-          # uses 21 jobs with 15 FlashAttention leaves and 6 generic CUDA
-          # jobs, about 80 GB peak.
+          # uses 8 jobs with 8 FlashAttention leaves and 6 generic CUDA
+          # jobs, about 60 GB peak.  Each nvcc invocation compiles two
+          # architectures in parallel, so 8 jobs means at most 16 cicc
+          # processes (~3.5 GB each); the pod's 96 GiB cgroup has
+          # memory.oom.group=1, and 21 jobs pushed 24 cicc past 86 GB anon /
+          # 92 GB current, killing the whole container at the limit.
           # The auto default below only fills in when the env left MAX_JOBS
           # empty (CPU lanes, which compile far lighter objects).
           if [[ "$RUNNER_OS" != "Windows" && -z "${MAX_JOBS:-}" ]]; then
