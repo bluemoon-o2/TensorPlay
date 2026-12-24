@@ -1930,6 +1930,11 @@ if(MSVC)
     target_link_options(_C PRIVATE
         "/WHOLEARCHIVE:$<TARGET_FILE:p10>"
         "/WHOLEARCHIVE:$<TARGET_FILE:stax>")
+    get_property(_tp_split_archives GLOBAL PROPERTY TP_P10_SPLIT_ARCHIVE_TARGETS)
+    foreach(_tp_archive IN LISTS _tp_split_archives)
+        target_link_options(_C PRIVATE
+            "/WHOLEARCHIVE:$<TARGET_FILE:${_tp_archive}>")
+    endforeach()
     get_property(_tp_default_kernel_targets GLOBAL PROPERTY TP_P10_DEFAULT_KERNEL_TARGETS)
     if(_tp_default_kernel_targets)
         # Default-tier CPU kernel objects stay outside p10.lib so the

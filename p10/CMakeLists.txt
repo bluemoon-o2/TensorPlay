@@ -1399,7 +1399,46 @@ else()
         endif()
     endforeach()
 endif()
-add_library(p10 ${P10_SOURCES})
+if(MSVC)
+    # lib.exe /LTCG writes one combined LTCG image and rejects anything past
+    # the 4 GiB COFF ceiling with LNK1248.  Even with the CUDA backend,
+    # generated tpx shards, default CPU kernels and AVX2 tier already moved to
+    # object libraries, the remaining C++ translation units cross that
+    # ceiling.  Split them into a few static archives; _C links every slice
+    # with /WHOLEARCHIVE, preserving the registrations just like one archive.
+    set(_tp_p10_archive_slices 4)
+    list(LENGTH P10_SOURCES _tp_p10_source_count)
+    math(EXPR _tp_p10_slice_size
+        "(${_tp_p10_source_count} + ${_tp_p10_archive_slices} - 1) / ${_tp_p10_archive_slices}")
+    set(_tp_p10_main_sources)
+    math(EXPR _tp_p10_slice_last "${_tp_p10_archive_slices} - 1")
+    foreach(_tp_p10_slice_index RANGE 0 ${_tp_p10_slice_last})
+        math(EXPR _tp_p10_start "${_tp_p10_slice_index} * ${_tp_p10_slice_size}")
+        if(_tp_p10_start GREATER_EQUAL _tp_p10_source_count)
+            continue()
+        endif()
+        math(EXPR _tp_p10_remaining "${_tp_p10_source_count} - ${_tp_p10_start}")
+        if(_tp_p10_remaining LESS _tp_p10_slice_size)
+            set(_tp_p10_len ${_tp_p10_remaining})
+        else()
+            set(_tp_p10_len ${_tp_p10_slice_size})
+        endif()
+        list(SUBLIST P10_SOURCES ${_tp_p10_start} ${_tp_p10_len}
+            _tp_p10_slice_sources)
+        if(_tp_p10_slice_index EQUAL 0)
+            set(_tp_p10_main_sources ${_tp_p10_slice_sources})
+        else()
+            add_library(p10_part${_tp_p10_slice_index} STATIC
+                ${_tp_p10_slice_sources})
+            add_dependencies(p10_part${_tp_p10_slice_index} generate_code)
+            set_property(GLOBAL APPEND PROPERTY TP_P10_SPLIT_ARCHIVE_TARGETS
+                p10_part${_tp_p10_slice_index})
+        endif()
+    endforeach()
+    add_library(p10 ${_tp_p10_main_sources})
+else()
+    add_library(p10 ${P10_SOURCES})
+endif()
 
 if(MSVC)
     # The AVX2 tier copies are compiled as a separate object library: p10's
@@ -1442,6 +1481,12 @@ if(MSVC)
     check_ipo_supported(RESULT TP_MSVC_IPO_SUPPORTED LANGUAGES CXX)
     if(TP_MSVC_IPO_SUPPORTED)
         set_property(TARGET p10 PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)
+        get_property(_tp_split_archives GLOBAL
+            PROPERTY TP_P10_SPLIT_ARCHIVE_TARGETS)
+        foreach(_tp_archive IN LISTS _tp_split_archives)
+            set_property(TARGET ${_tp_archive}
+                PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)
+        endforeach()
         if(TARGET p10_cuda)
             set_property(TARGET p10_cuda PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)
         endif()
@@ -1816,5 +1861,48 @@ if(USE_CUDA AND NOT USE_ROCM AND NOT USE_METAX AND NOT USE_COREX AND TP_CUDA_FLA
     endif()
     if(NOT MSVC)
         target_sources(p10 PRIVATE $<TARGET_OBJECTS:p10_cuda_flash>)
+    endif()
+endif()
+
+# The static archive slices were created before p10's compile interface and
+# output layout were fully configured, so mirror the completed target
+# properties onto them here.  All sources of a slice are compiled exactly like
+# p10's own sources; tpx appends its sources to p10 after this directory, so
+# that slice is complete before tpx runs.
+if(MSVC)
+    get_property(_tp_split_archives GLOBAL
+        PROPERTY TP_P10_SPLIT_ARCHIVE_TARGETS)
+    if(_tp_split_archives)
+        get_target_property(_tp_split_includes p10 INCLUDE_DIRECTORIES)
+        get_target_property(_tp_split_defs p10 COMPILE_DEFINITIONS)
+        get_target_property(_tp_split_opts p10 COMPILE_OPTIONS)
+        foreach(_tp_archive IN LISTS _tp_split_archives)
+            if(_tp_split_includes)
+                target_include_directories(${_tp_archive} PRIVATE
+                    ${_tp_split_includes})
+            endif()
+            if(_tp_split_defs)
+                target_compile_definitions(${_tp_archive} PRIVATE
+                    ${_tp_split_defs})
+            endif()
+            if(_tp_split_opts)
+                target_compile_options(${_tp_archive} PRIVATE
+                    ${_tp_split_opts})
+            endif()
+            set_target_properties(${_tp_archive} PROPERTIES
+                UNITY_BUILD OFF
+                POSITION_INDEPENDENT_CODE ON
+                ARCHIVE_OUTPUT_DIRECTORY "${TP_LIB_DIR}"
+                ARCHIVE_OUTPUT_DIRECTORY_RELEASE "${TP_LIB_DIR}"
+                ARCHIVE_OUTPUT_DIRECTORY_DEBUG "${TP_LIB_DIR}")
+            if(CMAKE_GENERATOR MATCHES "Ninja")
+                set_property(TARGET ${_tp_archive} PROPERTY JOB_POOL_LINK link)
+                if(USE_CUDA)
+                    set_property(TARGET ${_tp_archive}
+                        PROPERTY JOB_POOL_COMPILE cuda_compile)
+                endif()
+            endif()
+        endforeach()
+        target_link_libraries(p10 PUBLIC ${_tp_split_archives})
     endif()
 endif()
