@@ -1431,14 +1431,17 @@ if(MSVC AND USE_CUDA)
     target_compile_definitions(p10_cuda PRIVATE "$<TARGET_PROPERTY:p10,COMPILE_DEFINITIONS>")
     target_compile_options(p10_cuda PRIVATE "$<TARGET_PROPERTY:p10,COMPILE_OPTIONS>")
 endif()
-# Whole-program optimization (/GL + lib.exe /LTCG) keeps the combined p10
-# archive above lib.exe's 4 GiB COFF image ceiling on MSVC, so p10 itself is
-# built without IPO.  The object libraries are not archived; keep IPO on them
-# so they stay small and reuse the existing compiler cache.
+# Whole-program optimization (/GL + lib.exe /LTCG) is what keeps the combined
+# p10 archive under lib.exe's 4 GiB COFF image ceiling on MSVC: /GL emits
+# compact intermediate objects instead of fully expanded code, and lib.exe
+# /LTCG folds them while archiving.  Without it the expanded p10 objects exceed
+# the COFF limit.  The object libraries are not archived, but keep IPO on them
+# too so their objects stay small and reuse the compiler cache.
 if(MSVC)
     include(CheckIPOSupported)
     check_ipo_supported(RESULT TP_MSVC_IPO_SUPPORTED LANGUAGES CXX)
     if(TP_MSVC_IPO_SUPPORTED)
+        set_property(TARGET p10 PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)
         if(TARGET p10_cuda)
             set_property(TARGET p10_cuda PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)
         endif()
