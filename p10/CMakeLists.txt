@@ -1391,28 +1391,9 @@ if(MSVC AND USE_CUDA)
     target_compile_definitions(p10_cuda PRIVATE "$<TARGET_PROPERTY:p10,COMPILE_DEFINITIONS>")
     target_compile_options(p10_cuda PRIVATE "$<TARGET_PROPERTY:p10,COMPILE_OPTIONS>")
 endif()
-if(MSVC)
-    # Keep object sizes down with whole-program optimization. CMake maps
-    # this to /GL on compilation and /LTCG on archive and final link.
-    include(CheckIPOSupported)
-    check_ipo_supported(RESULT TP_MSVC_IPO_SUPPORTED LANGUAGES CXX)
-    if(TP_MSVC_IPO_SUPPORTED)
-        set_property(TARGET p10 PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)
-        if(TARGET p10_cuda)
-            set_property(TARGET p10_cuda PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)
-        endif()
-        if(TARGET p10_cpu_isa)
-            set_property(TARGET p10_cpu_isa PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)
-        endif()
-        foreach(KERNEL_SRC ${TP_CPU_KERNEL_SRCS})
-            get_filename_component(KERNEL_NAME ${KERNEL_SRC} NAME_WE)
-            if(TARGET p10_kernel_default_${KERNEL_NAME})
-                set_property(TARGET p10_kernel_default_${KERNEL_NAME}
-                    PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)
-            endif()
-        endforeach()
-    endif()
-endif()
+# Whole-program optimization (/GL + lib.exe /LTCG) keeps the combined p10
+# archive above lib.exe's 4 GiB COFF image ceiling on MSVC, so the MSVC build
+# compiles these targets without IPO.
 if(USE_METAX)
     # Host translation units of the device backend include the same
     # CUDA-spelling headers as the device ones, so the library include set
