@@ -279,11 +279,25 @@ jobs:
         run: |
           m="$HOME/actions-runner/mirrors/TensorPlay.git"
           ref="${{ inputs.checkout_ref != '' && inputs.checkout_ref || github.ref }}"
-          if [[ -d "$m" ]] &&
-             ! git -C "$m" rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
-            # Repair loops re-request the same tag; only pay for a network
-            # fetch when the mirror cannot resolve the requested ref yet.
-            git -C "$m" remote update --prune
+          if [[ -d "$m" ]]; then
+            need_fetch=0
+            if ! GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory='*' -C "$m" \
+                rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
+              need_fetch=1
+            fi
+            # Branch names keep resolving to an old local tip, so always
+            # refresh them.  Tags and SHAs skip the network once resolvable
+            # (repair loops re-request the same tag).
+            if GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory='*' -C "$m" \
+                show-ref --verify --quiet "refs/heads/${ref#refs/heads/}"; then
+              need_fetch=1
+            fi
+            if [[ "$need_fetch" = 1 ]]; then
+              # Bypass the checkout insteadOf rewrite so the mirror fetches
+              # from GitHub instead of looping back to itself.
+              GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory='*' -C "$m" \
+                remote update --prune
+            fi
           fi
 
       - uses: actions/checkout@v7

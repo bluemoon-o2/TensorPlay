@@ -63,6 +63,33 @@ more important than pod count.
 - Stop the pod when no job is queued; a 48c/90GB pod at 0.96 CNY/h costs about
   1 CNY per full build, while keeping it online 24x7 costs about 690 CNY/month.
 
+### Restoring a restarted container
+
+Rented pods keep `/data` on a persistent volume but recreate the container
+rootfs on restart.  That drops `/etc/pip.conf`, `/root/.gitconfig`,
+`/opt/hostedtoolcache` and `/usr/local/bin/sccache`.  Run the env bootstrap
+first on every fresh container start (and after the runner has been configured
+once):
+
+```bash
+bash tools/ops/runner-kit/setup-pod-env.sh \
+  --state-dir /data --runner-dir /data/runner --mirror-dir /data/mirrors \
+  --start-runner
+```
+
+It restores the persistent pieces from `/data`:
+
+- the PyPI mirror in `/etc/pip.conf` (needed for the exact NVIDIA cu13 pins);
+- `safe.directory=*` and the `insteadOf` rules for the local git mirrors;
+- `/opt/hostedtoolcache` and the pip-cache symlinks into the runner tool cache;
+- the static `sccache` binary staged at `/data/bin/sccache`;
+- the stable `runner/start-runner.sh` entrypoint with the pod environment.
+
+The script is idempotent and safe to run while the runner is idle.  The mirror
+refresh in the build workflow bypasses the global `insteadOf` rewrite, so new
+commits pushed to `main` are fetched from GitHub instead of looping back to the
+local mirror.
+
 `install.sh` remains the site-specific bootstrap for the 20c/30GB runner host
 (proxy/mirror/S3 cache kit). The pod script above is the portable path for
 rented Linux VMs/containers.
