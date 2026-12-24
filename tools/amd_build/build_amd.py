@@ -28,6 +28,7 @@ STAGE_GLOBS = ["*.h", "*.hpp", "*.cuh", "*.cpp", "*.cc", "*.cu", "*.in"]
 INCLUDE_FIXES = {
     "#include <cudnn.h>": '#include "tp_amd_compat/cudnn_stub.h"',
     "#include <cudnn_frontend.h>": '#include "tp_amd_compat/cudnn_frontend_disabled.h"',
+    "#include <cuda_fp8.h>": '#include "tp_amd_compat/cuda_fp8_stub.h"',
     "#include <cusolverDn.h>": "#include <hipsolver/hipsolver.h>",
     # The sparse solver API ships in the same compatibility package and is
     # declared by the same umbrella header.
@@ -105,6 +106,8 @@ def write_compat_shim(staging: Path) -> None:
     shim_dir.mkdir(parents=True, exist_ok=True)
     compat = (Path(__file__).resolve().parent / "cudnn_compat.h").read_text()
     (shim_dir / "cudnn_stub.h").write_text(compat)
+    fp8_compat = (Path(__file__).resolve().parent / "cuda_fp8_compat.h").read_text()
+    (shim_dir / "cuda_fp8_stub.h").write_text(fp8_compat)
     (shim_dir / "cudnn_frontend_disabled.h").write_text(
         "// Marker header staged in place of the C++ DNN frontend builder\n"
         "// layer; its presence tells the guarded code to stay on the\n"
