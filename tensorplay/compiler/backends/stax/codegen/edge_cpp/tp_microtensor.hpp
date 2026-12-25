@@ -42,11 +42,31 @@ inline float dot_f32(const float* __restrict__ a, const float* __restrict__ b, i
   _mm256_store_ps(tmp, vsum0);
   acc = ((tmp[0] + tmp[1]) + (tmp[2] + tmp[3])) + ((tmp[4] + tmp[5]) + (tmp[6] + tmp[7]));
 #elif defined(__ARM_NEON)
-  float32x4_t vsum = vdupq_n_f32(0.0f);
-  for (; i + 4 <= n; i += 4) {
-    vsum = vfmaq_f32(vsum, vld1q_f32(a + i), vld1q_f32(b + i));
+  float32x4_t vsum0 = vdupq_n_f32(0.0f);
+  float32x4_t vsum1 = vdupq_n_f32(0.0f);
+  for (; i + 8 <= n; i += 8) {
+    vsum0 = vfmaq_f32(vsum0, vld1q_f32(a + i), vld1q_f32(b + i));
+    vsum1 = vfmaq_f32(vsum1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
   }
-  acc = vaddvq_f32(vsum);
+  vsum0 = vaddq_f32(vsum0, vsum1);
+  for (; i + 4 <= n; i += 4) {
+    vsum0 = vfmaq_f32(vsum0, vld1q_f32(a + i), vld1q_f32(b + i));
+  }
+  acc = vaddvq_f32(vsum0);
+#elif defined(__riscv_vector)
+  size_t vlmax = __riscv_vsetvlmax_e32m4();
+  vfloat32m4_t vsum = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
+  for (int rem = n; rem > 0;) {
+    size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>(rem));
+    vfloat32m4_t va = __riscv_vle32_v_f32m4(a + i, vl);
+    vfloat32m4_t vb = __riscv_vle32_v_f32m4(b + i, vl);
+    vsum = __riscv_vfmacc_vv_f32m4_tu(vsum, va, vb, vl);
+    i += static_cast<int>(vl);
+    rem -= static_cast<int>(vl);
+  }
+  vfloat32m1_t vzero = __riscv_vfmv_s_f_f32m1(0.0f, 1);
+  vfloat32m1_t vred = __riscv_vfredusum_vs_f32m4_f32m1(vsum, vzero, vlmax);
+  acc = __riscv_vfmv_f_s_f32m1_f32(vred);
 #endif
   for (; i < n; ++i) {
     acc += a[i] * b[i];
@@ -134,6 +154,49 @@ inline float dot_q4_0_f32(
     alignas(32) float tmp[8];
     _mm256_store_ps(tmp, vsum);
     block_acc = ((tmp[0] + tmp[1]) + (tmp[2] + tmp[3])) + ((tmp[4] + tmp[5]) + (tmp[6] + tmp[7]));
+#elif defined(__ARM_NEON)
+    const uint8x16_t bytes = vld1q_u8(qb);
+    const uint8x16_t mask = vdupq_n_u8(0x0F);
+    const uint8x16_t lo_u8 = vandq_u8(bytes, mask);
+    const uint8x16_t hi_u8 = vshrq_n_u8(bytes, 4);
+    const int16x8_t eight16 = vdupq_n_s16(8);
+
+    const int16x8_t lo_l16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(lo_u8))), eight16);
+    const int16x8_t lo_h16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(lo_u8))), eight16);
+    const int16x8_t hi_l16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(hi_u8))), eight16);
+    const int16x8_t hi_h16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(hi_u8))), eight16);
+
+    float32x4_t vsum0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_l16))), vld1q_f32(xb));
+    float32x4_t vsum1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_l16))), vld1q_f32(xb + 4));
+    vsum0 = vfmaq_f32(vsum0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_h16))), vld1q_f32(xb + 8));
+    vsum1 = vfmaq_f32(vsum1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_h16))), vld1q_f32(xb + 12));
+    vsum0 = vfmaq_f32(vsum0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_l16))), vld1q_f32(xb + 16));
+    vsum1 = vfmaq_f32(vsum1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_l16))), vld1q_f32(xb + 20));
+    vsum0 = vfmaq_f32(vsum0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_h16))), vld1q_f32(xb + 24));
+    vsum1 = vfmaq_f32(vsum1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_h16))), vld1q_f32(xb + 28));
+    block_acc = vaddvq_f32(vaddq_f32(vsum0, vsum1));
+#elif defined(__riscv_vector)
+    size_t vlmax = __riscv_vsetvlmax_e32m4();
+    vfloat32m4_t vsum = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
+    int j = 0;
+    for (int rem = 16; rem > 0;) {
+      size_t vl = __riscv_vsetvl_e8m1(static_cast<size_t>(rem));
+      vuint8m1_t vb = __riscv_vle8_v_u8m1(qb + j, vl);
+      vuint8m1_t vlo = __riscv_vand_vx_u8m1(vb, 0x0F, vl);
+      vuint8m1_t vhi = __riscv_vsrl_vx_u8m1(vb, 4, vl);
+      vint32m4_t ilo = __riscv_vsub_vx_i32m4(
+          __riscv_vreinterpret_v_u32m4_i32m4(__riscv_vzext_vf4_u32m4(vlo, vl)), 8, vl);
+      vint32m4_t ihi = __riscv_vsub_vx_i32m4(
+          __riscv_vreinterpret_v_u32m4_i32m4(__riscv_vzext_vf4_u32m4(vhi, vl)), 8, vl);
+      vfloat32m4_t flo = __riscv_vfcvt_f_x_v_f32m4(ilo, vl);
+      vfloat32m4_t fhi = __riscv_vfcvt_f_x_v_f32m4(ihi, vl);
+      vsum = __riscv_vfmacc_vv_f32m4_tu(vsum, flo, __riscv_vle32_v_f32m4(xb + j, vl), vl);
+      vsum = __riscv_vfmacc_vv_f32m4_tu(vsum, fhi, __riscv_vle32_v_f32m4(xb + 16 + j, vl), vl);
+      j += static_cast<int>(vl);
+      rem -= static_cast<int>(vl);
+    }
+    vfloat32m1_t vzero = __riscv_vfmv_s_f_f32m1(0.0f, 1);
+    block_acc = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(vsum, vzero, vlmax));
 #else
     for (int j = 0; j < 16; ++j) {
       uint8_t packed = qb[j];

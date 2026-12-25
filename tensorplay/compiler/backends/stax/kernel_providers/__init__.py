@@ -12,6 +12,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from .base import KernelProvider, ProviderSelection
+from .dsl_kernels import (
+    HAS_CUTEDSL,
+    HAS_TILELANG,
+    cutedsl_silu_and_mul,
+    emit_cutedsl_sm90_wgmma_template,
+    tilelang_bf16_gemm,
+    tilelang_swiglu_gemm,
+)
 from .providers import (
     CuTeDSLKernelProvider,
     EdgeCppKernelProvider,
@@ -20,6 +28,9 @@ from .providers import (
 )
 from .tle_provider import (
     TleKernelProvider,
+    emit_tle_moe_align_source,
+    emit_tle_pipelined_attention_source,
+    emit_tle_remote_allreduce_source,
     get_native_raw_stream,
     has_tle_primitives,
     probe_tle_capabilities,
@@ -125,11 +136,18 @@ def summarize_providers(target: TargetSpec | None = None) -> dict[str, Any]:
 __all__ = [
     "CuTeDSLKernelProvider",
     "EdgeCppKernelProvider",
+    "HAS_CUTEDSL",
+    "HAS_TILELANG",
     "KernelProvider",
     "ProviderSelection",
     "TileLangKernelProvider",
     "TleKernelProvider",
     "TritonKernelProvider",
+    "cutedsl_silu_and_mul",
+    "emit_cutedsl_sm90_wgmma_template",
+    "emit_tle_moe_align_source",
+    "emit_tle_pipelined_attention_source",
+    "emit_tle_remote_allreduce_source",
     "get_native_raw_stream",
     "has_tle_primitives",
     "list_kernel_providers",
@@ -137,4 +155,6 @@ __all__ = [
     "probe_tle_capabilities",
     "register_kernel_provider",
     "summarize_providers",
+    "tilelang_bf16_gemm",
+    "tilelang_swiglu_gemm",
 ]

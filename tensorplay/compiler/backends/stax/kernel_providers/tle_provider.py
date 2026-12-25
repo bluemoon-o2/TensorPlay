@@ -173,8 +173,106 @@ class TleKernelProvider(KernelProvider):
         return target.capabilities.intersect(info["capabilities"])
 
 
+def emit_tle_moe_align_source(num_experts: int, block_size: int = 128) -> str:
+    """Emit a zero-fork TLE ``local_ptr`` MoE token-alignment kernel source."""
+    return f'''# Auto-generated TensorPlay Stax TLE kernel (local_ptr shared-memory histogram)
+import triton
+import triton.language as tl
+import triton.experimental.tle.language as tle
+
+@triton.jit
+def stax_tle_moe_align_kernel(
+    topk_ids_ptr,
+    expert_counts_ptr,
+    expert_offsets_ptr,
+    num_tokens,
+    NUM_EXPERTS: tl.constexpr = {int(num_experts)},
+    BLOCK_SIZE: tl.constexpr = {int(block_size)},
+):
+    smem_hist = tle.gpu.alloc((NUM_EXPERTS,), dtype=tl.int32, scope="cta")
+    hist_ptr = tle.gpu.local_ptr(smem_hist)
+    e_offs = tl.arange(0, NUM_EXPERTS)
+    tl.store(hist_ptr + e_offs, 0)
+    tl.debug_barrier()
+
+    pid = tl.program_id(0)
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs < num_tokens
+    eid = tl.load(topk_ids_ptr + offs, mask=mask, other=0)
+    tl.atomic_add(hist_ptr + eid, 1, mask=mask)
+    tl.debug_barrier()
+
+    cnt = tl.load(hist_ptr + e_offs)
+    tl.atomic_add(expert_counts_ptr + e_offs, cnt)
+'''
+
+
+def emit_tle_pipelined_attention_source(head_dim: int = 128, stages: int = 3) -> str:
+    """Emit a zero-fork TLE ``pipe`` + ``warp_specialize`` + ``wgmma`` FlashAttention template."""
+    return f'''# Auto-generated TensorPlay Stax TLE kernel (pipelined warp-specialized attention)
+import triton
+import triton.language as tl
+import triton.experimental.tle.language as tle
+
+@triton.jit
+def stax_tle_pipelined_attn_kernel(
+    q_ptr, k_ptr, v_ptr, out_ptr,
+    seq_len, sm_scale,
+    HEAD_DIM: tl.constexpr = {int(head_dim)},
+    NUM_STAGES: tl.constexpr = {int(stages)},
+    BLOCK_M: tl.constexpr = 64,
+    BLOCK_N: tl.constexpr = 64,
+):
+    k_pipe = tle.pipe.create(shape=(BLOCK_N, HEAD_DIM), dtype=tl.bfloat16, stages=NUM_STAGES)
+    v_pipe = tle.pipe.create(shape=(BLOCK_N, HEAD_DIM), dtype=tl.bfloat16, stages=NUM_STAGES)
+    with tle.gpu.warp_specialize(num_producer_warps=4, num_consumer_warps=4) as role:
+        if role == 0:
+            for t0 in range(0, seq_len, BLOCK_N):
+                tle.gpu.copy(k_ptr, k_pipe.produce())
+                tle.gpu.copy(v_ptr, v_pipe.produce())
+        else:
+            acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+            for t0 in range(0, seq_len, BLOCK_N):
+                k_buf = k_pipe.consume()
+                v_buf = v_pipe.consume()
+                scores = tle.gpu.wgmma(q_ptr, k_buf) * sm_scale
+                acc = tle.gpu.wgmma(scores.to(tl.bfloat16), v_buf, acc)
+            tl.store(out_ptr, acc.to(tl.bfloat16))
+'''
+
+
+def emit_tle_remote_allreduce_source(num_ranks: int = 4, block_n: int = 256) -> str:
+    """Emit a zero-fork TLE ``remote`` + ``signal`` fused comm-compute all-reduce template."""
+    return f'''# Auto-generated TensorPlay Stax TLE kernel (device-initiated remote all-reduce)
+import triton
+import triton.language as tl
+import triton.experimental.tle.language as tle
+
+@triton.jit
+def stax_tle_remote_allreduce_kernel(
+    local_ptr, peer_ptrs, signal_ptrs, out_ptr, n_elems, rank,
+    NUM_RANKS: tl.constexpr = {int(num_ranks)},
+    BLOCK_N: tl.constexpr = {int(block_n)},
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = offs < n_elems
+    acc = tl.load(local_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    tle.signal(signal_ptrs, rank, pid)
+    tle.signal_wait(signal_ptrs, NUM_RANKS, pid)
+    for r in range(NUM_RANKS):
+        if r != rank:
+            peer_val = tle.remote.load(peer_ptrs, r, offs, mask=mask).to(tl.float32)
+            acc += peer_val
+    tl.store(out_ptr + offs, acc.to(tl.bfloat16), mask=mask)
+'''
+
+
 __all__ = [
     "TleKernelProvider",
+    "emit_tle_moe_align_source",
+    "emit_tle_pipelined_attention_source",
+    "emit_tle_remote_allreduce_source",
     "get_native_raw_stream",
     "has_tle_primitives",
     "probe_tle_capabilities",
