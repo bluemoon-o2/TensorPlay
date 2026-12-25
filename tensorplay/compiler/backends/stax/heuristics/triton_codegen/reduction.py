@@ -266,12 +266,17 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                     warp_size=warp_size,
                 )
 
+        is_metax_build = bool(
+            getattr(tp.version, "metax", None)
+            or getattr(tp.version, "metax_arch", None)
+            or getattr(tp.version, "metax_stack", None)
+        )
         contiguous_config = make_config(
             # Default XBLOCK=2 launches too few programs to fill
             # the device. Prefer XBLOCK=1 so the autotuner has a candidate
             # that can saturate all CUs.
             1
-            if (tp.version.hip and size_hints.get("x", 0) <= 64)
+            if ((tp.version.hip or is_metax_build) and size_hints.get("x", 0) <= 64)
             else (2 if rnumel <= 2048 else 1),
             min(rnumel, MAX_R0_BLOCK),
             register_intensive=register_intensive,

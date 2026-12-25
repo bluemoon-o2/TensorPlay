@@ -1174,9 +1174,9 @@ def _could_dynamic_scale_rblock(
         and not tp_meta.get("persistent_reduction")
         and heuristic_type == HeuristicType.REDUCTION
         and (size_hints is not None or _combo_has_reduction_subkernel(tp_meta))
-        and device_prop.type in ["cuda", "hip"]
+        and device_prop.type in ["cuda", "hip", "hpcc", "maca"]
         and bool(device_prop.major)
-        and (device_prop.major >= 8 or tp.version.hip)
+        and (device_prop.major >= 8 or tp.version.hip or _is_metax_build())
         and device_prop.regs_per_multiprocessor is not None
         and device_prop.warp_size is not None
     )
@@ -2164,7 +2164,10 @@ class CachingAutotuner(KernelInterface):
             not self.custom_kernel
             and launcher.n_spills is not None
             and launcher.n_spills
-            > self.tp_meta.get("spill_threshold", 32 if tp.version.hip else 16)
+            > self.tp_meta.get(
+                "spill_threshold",
+                32 if (tp.version.hip or _is_metax_build()) else 16,
+            )
         ):
             log.debug(
                 "Skip config %s because of register spilling: %d",
@@ -3880,9 +3883,20 @@ def check_max_block(cfg: dict[str, int]):
                 )
 
 
+def _is_metax_build() -> bool:
+    return bool(
+        getattr(tp.version, "metax", None)
+        or getattr(tp.version, "metax_arch", None)
+        or getattr(tp.version, "metax_stack", None)
+    )
+
+
 def _default_warp_size() -> int:
-    if tp.version.hip or getattr(tp.version, "corex", None) or getattr(
-        tp.version, "corex_arch", None
+    if (
+        tp.version.hip
+        or getattr(tp.version, "corex", None)
+        or getattr(tp.version, "corex_arch", None)
+        or _is_metax_build()
     ):
         return 64
     return 32
@@ -3916,7 +3930,7 @@ def _check_max_grid_x(size_hints, x, num_warps, *, warp_size: int | None = None)
     is_corex_build = bool(
         getattr(tp.version, "corex", None) or getattr(tp.version, "corex_arch", None)
     )
-    if tp.version.hip or is_corex_build:
+    if tp.version.hip or is_corex_build or _is_metax_build():
         while (
             num_blocks * num_warps * warp_size > max_grid_x
             and x < size_hints["x"]
@@ -3983,7 +3997,10 @@ def triton_config(
             warp_size=warp_size,
         )
     if conditional_product(x, y, z) >= 128 and tp.version.hip is None:
-        num_warps = max(num_warps, 4)
+        # On 64-lane MetaX hardware, 2 warps already span 128 lanes, so avoid
+        # over-allocating 4 warps (256 lanes) for 128-element tiles.
+        min_floor = 2 if (warp_size == 64 and _is_metax_build()) else 4
+        num_warps = max(num_warps, min_floor)
 
     block_size = max(
         conditional_product(x, y, z), min_elem_per_thread * warp_size * num_warps

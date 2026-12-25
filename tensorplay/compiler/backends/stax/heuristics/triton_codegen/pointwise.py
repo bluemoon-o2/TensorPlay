@@ -80,6 +80,22 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
                 triton_config_fn(size_hints, x1, num_elements_per_warp=128),
                 *hinted_configs,
             ]
+        if (
+            getattr(tp.version, "metax", None)
+            or getattr(tp.version, "metax_arch", None)
+            or getattr(tp.version, "metax_stack", None)
+        ):
+            # MetaX uses 64-lane waves with 4-SIMD CUs and 128-bit vector loads.
+            # Include 4-wave (256-thread) wide-tile candidates alongside the
+            # default block size so autotuning can saturate HBM bandwidth.
+            x_wide = min(max(2048, bs), size_hints["x"])
+            configs = [
+                triton_config_fn(size_hints, bs, num_elements_per_warp=256),
+                triton_config_fn(size_hints, bs // 2, num_elements_per_warp=128),
+                triton_config_fn(size_hints, x_wide, num_warps=4),
+                *hinted_configs,
+            ]
+            return configs
         return [
             triton_config_fn(size_hints, bs, num_elements_per_warp=256),
             triton_config_fn(size_hints, bs // 2, num_elements_per_warp=64),

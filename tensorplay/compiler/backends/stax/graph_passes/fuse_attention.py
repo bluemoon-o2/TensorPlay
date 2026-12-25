@@ -966,10 +966,15 @@ def _warn_tf32_disabled() -> None:
     is_corex = bool(
         getattr(tp.version, "corex", None) or getattr(tp.version, "corex_arch", None)
     )
+    is_metax = bool(
+        getattr(tp.version, "metax", None)
+        or getattr(tp.version, "metax_arch", None)
+        or getattr(tp.version, "metax_stack", None)
+    )
     if (
         tp.cuda.is_available()
         and not tp.backends.cuda.matmul.allow_tf32
-        and (tp.cuda.get_device_capability() >= (8, 0) or is_corex)
+        and (tp.cuda.get_device_capability() >= (8, 0) or is_corex or is_metax)
     ):
         perf_hint_log.info(
             "TensorFloat32 tensor cores for float32 matrix multiplication available but not enabled. "

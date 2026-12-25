@@ -85,6 +85,15 @@ def _set_triton_libdevice_path_impl() -> None:
     is_corex = bool(
         getattr(tp.version, "corex", None) or getattr(tp.version, "corex_arch", None)
     )
+    is_metax = bool(
+        getattr(tp.version, "metax", None)
+        or getattr(tp.version, "metax_arch", None)
+        or getattr(tp.version, "metax_stack", None)
+    )
+    if is_metax:
+        # HPCC/MACA Triton resolves its device bitcode directly from
+        # HPCC_PATH/MACA_PATH and does not use knobs.nvidia.
+        return
 
     env_path = os.environ.get("TP_TRITON_LIBDEVICE_PATH")
     if is_corex:

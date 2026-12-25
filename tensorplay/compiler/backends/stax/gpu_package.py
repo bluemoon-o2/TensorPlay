@@ -84,8 +84,27 @@ def _is_corex_build() -> bool:
     )
 
 
+def _is_metax_build() -> bool:
+    return bool(
+        getattr(tp.version, "metax", None)
+        or getattr(tp.version, "metax_arch", None)
+        or getattr(tp.version, "metax_stack", None)
+    )
+
+
+def _metax_home() -> str | None:
+    for env in ("HPCC_PATH", "MACA_PATH"):
+        val = os.environ.get(env)
+        if val and os.path.isdir(val):
+            return val
+    for candidate in ("/opt/hpcc", "/opt/maca"):
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+
+
 def _gpu_warp_size() -> int:
-    if _is_corex_build():
+    if _is_corex_build() or _is_metax_build():
         return 64
     try:
         if tp.cuda.is_available():
@@ -102,6 +121,12 @@ def _gpu_cuda_include() -> str:
         home = _corex_home()
         if home:
             return os.path.join(home, "include")
+    if _is_metax_build():
+        home = _metax_home()
+        if home:
+            cu_bridge = os.path.join(home, "tools", "cu-bridge", "include")
+            if os.path.isdir(cu_bridge):
+                return cu_bridge
     return _CUDA_INCLUDE
 
 

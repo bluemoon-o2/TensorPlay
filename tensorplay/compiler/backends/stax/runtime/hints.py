@@ -106,11 +106,12 @@ class DeviceProperties(typing.NamedTuple):
         # launch has to be compiled for that kind rather than the interface the
         # stack happens to present.
         if device_type == "cuda":
-            if _uses_hpcc(props):
+            metax_stack = getattr(tensorplay.version, "metax_stack", None)
+            if metax_stack == "hpcc" or _uses_hpcc(props):
                 device_type = "hpcc"
                 if not os.environ.get("HPCC_PATH") and os.path.isdir("/opt/hpcc"):
                     os.environ["HPCC_PATH"] = "/opt/hpcc"
-            elif _uses_maca(props):
+            elif metax_stack == "maca" or _uses_maca(props):
                 device_type = "maca"
 
         try:
@@ -185,6 +186,14 @@ def _is_corex() -> bool:
     return bool(
         getattr(tensorplay.version, "corex", None)
         or getattr(tensorplay.version, "corex_arch", None)
+    )
+
+
+def _is_metax() -> bool:
+    return bool(
+        getattr(tensorplay.version, "metax", None)
+        or getattr(tensorplay.version, "metax_arch", None)
+        or getattr(tensorplay.version, "metax_stack", None)
     )
 
 
