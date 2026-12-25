@@ -835,8 +835,8 @@ PYBIND11_MODULE(_C, m) {
         const Py_ssize_t nkw = static_cast<Py_ssize_t>(kwargs.size());
         const bool output_value_handle =
             (name == "mean.out" || name == "std.correction_out" || name == "hardtanh.out" ||
-             name == "adaptive_avg_pool3d.out") && nargs > 0 && py::isinstance<Tensor>(args[0]) &&
-            tensorplay::isQuantizedType(args[0].cast<const Tensor&>().dtype());
+             name == "adaptive_avg_pool3d.out") && nargs > 0 && tensorplay::python_c::tpx_py_is_tensor(args[0].ptr()) &&
+            tensorplay::isQuantizedType(tensorplay::python_c::tpx_py_tensor_cref(args[0].ptr()).dtype());
         py::object output_handle;
         std::vector<PyObject*> stack;
         stack.reserve(static_cast<size_t>(nargs + nkw));

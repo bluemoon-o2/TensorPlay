@@ -1,4 +1,7 @@
 #include "python_bindings.h"
+#include "CPythonBridge.h"
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -151,45 +154,58 @@ void init_dtype(py::module_& m) {
     dtype.attr("__str__") = py::cpp_function(
         [](DType d) { return dtype_repr(d); }, py::is_method(dtype));
 
-    m.attr("uint8") = DType::UInt8;
-    m.attr("int8") = DType::Int8;
-    m.attr("int16") = DType::Int16;
-    m.attr("int32") = DType::Int32;
-    m.attr("int64") = DType::Int64;
-    m.attr("uint16") = DType::UInt16;
-    m.attr("uint32") = DType::UInt32;
-    m.attr("uint64") = DType::UInt64;
-    m.attr("float16") = DType::Float16;
-    m.attr("bfloat16") = DType::BFloat16;
-    m.attr("float32") = DType::Float32;
-    m.attr("float64") = DType::Float64;
-    m.attr("complex32") = DType::ComplexHalf;
-    m.attr("complex64") = DType::ComplexFloat;
-    m.attr("complex128") = DType::ComplexDouble;
-    m.attr("bcomplex32") = DType::BComplex32;
-    m.attr("float8_e4m3fn") = DType::Float8_e4m3fn;
-    m.attr("float8_e4m3fnuz") = DType::Float8_e4m3fnuz;
-    m.attr("float8_e5m2") = DType::Float8_e5m2;
-    m.attr("float8_e5m2fnuz") = DType::Float8_e5m2fnuz;
-    m.attr("float8_e8m0fnu") = DType::Float8_e8m0fnu;
-    m.attr("qint8") = DType::QInt8;
-    m.attr("quint8") = DType::QUInt8;
-    m.attr("qint32") = DType::QInt32;
-    m.attr("quint2x4") = DType::QUInt2x4;
-    m.attr("quint4x2") = DType::QUInt4x2;
-    m.attr("quint1x8") = DType::QUInt1x8;
-    m.attr("bool") = DType::Bool;
-    m.attr("undefined") = DType::Undefined;
+    // Cache the enum's own singleton PyObjects so Tensor.dtype and every C++
+    // -> Python DType wrap returns the exact module singleton in O(1).
+    static const std::pair<const char*, DType> kDTypeBindings[] = {
+        {"uint8", DType::UInt8},
+        {"int8", DType::Int8},
+        {"int16", DType::Int16},
+        {"int32", DType::Int32},
+        {"int64", DType::Int64},
+        {"uint16", DType::UInt16},
+        {"uint32", DType::UInt32},
+        {"uint64", DType::UInt64},
+        {"float16", DType::Float16},
+        {"bfloat16", DType::BFloat16},
+        {"float32", DType::Float32},
+        {"float64", DType::Float64},
+        {"complex32", DType::ComplexHalf},
+        {"complex64", DType::ComplexFloat},
+        {"complex128", DType::ComplexDouble},
+        {"bcomplex32", DType::BComplex32},
+        {"float8_e4m3fn", DType::Float8_e4m3fn},
+        {"float8_e4m3fnuz", DType::Float8_e4m3fnuz},
+        {"float8_e5m2", DType::Float8_e5m2},
+        {"float8_e5m2fnuz", DType::Float8_e5m2fnuz},
+        {"float8_e8m0fnu", DType::Float8_e8m0fnu},
+        {"qint8", DType::QInt8},
+        {"quint8", DType::QUInt8},
+        {"qint32", DType::QInt32},
+        {"quint2x4", DType::QUInt2x4},
+        {"quint4x2", DType::QUInt4x2},
+        {"quint1x8", DType::QUInt1x8},
+        {"bool", DType::Bool},
+        {"undefined", DType::Undefined},
+    };
+    std::vector<std::pair<DType, PyObject*>> singletons;
+    singletons.reserve(sizeof(kDTypeBindings) / sizeof(kDTypeBindings[0]));
+    for (const auto& entry : kDTypeBindings) {
+        py::object obj = dtype.attr(entry.first);
+        m.attr(entry.first) = obj;
+        singletons.emplace_back(entry.second, obj.ptr());
+    }
+    tensorplay::python_c::tpx_py_register_dtype_singletons(
+        dtype.ptr(), singletons.data(), singletons.size());
 
-    m.attr("half") = DType::Float16;
-    m.attr("float") = DType::Float32;
-    m.attr("double") = DType::Float64;
-    m.attr("short") = DType::Int16;
-    m.attr("int") = DType::Int32;
-    m.attr("long") = DType::Int64;
-    m.attr("cfloat") = DType::ComplexFloat;
-    m.attr("cdouble") = DType::ComplexDouble;
-    m.attr("chalf") = DType::ComplexHalf;
+    m.attr("half") = m.attr("float16");
+    m.attr("float") = m.attr("float32");
+    m.attr("double") = m.attr("float64");
+    m.attr("short") = m.attr("int16");
+    m.attr("int") = m.attr("int32");
+    m.attr("long") = m.attr("int64");
+    m.attr("cfloat") = m.attr("complex64");
+    m.attr("cdouble") = m.attr("complex128");
+    m.attr("chalf") = m.attr("complex32");
 
     // Every dtype there is, so that a caller can walk the whole space rather
     // than the subset it happens to know about -- a table of what was
@@ -209,7 +225,8 @@ void init_dtype(py::module_& m) {
         };
         py::list out;
         for (DType d : kAll) {
-            out.append(py::cast(d));
+            out.append(py::reinterpret_steal<py::object>(
+                tensorplay::python_c::tpx_py_wrap_dtype(d)));
         }
         return out;
     });

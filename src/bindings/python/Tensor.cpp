@@ -74,18 +74,14 @@ extern "C" void tensor_pyobj_dealloc(PyObject* self) {
 }
 
 int tensor_autograd_traverse(PyObject* self, visitproc visit, void* arg) {
-    if (int result = py::detail::pybind11_traverse(self, visit, arg)) return result;
-    auto* instance = reinterpret_cast<py::detail::instance*>(self);
-    Tensor* tensor = nullptr;
-    if (instance->simple_layout) {
-        tensor = static_cast<Tensor*>(instance->simple_value_holder[0]);
-    } else {
-        tensor = instance->get_value_and_holder().value_ptr<Tensor>();
-    }
-    if (!tensor || !tensor->defined() || !tensor->unsafeGetTensorImpl().unique()) {
+    Py_VISIT(Py_TYPE(self));
+    auto* var = reinterpret_cast<tensorplay::python_c::TPVariable*>(self);
+    Py_VISIT(var->dict);
+    const Tensor& tensor = var->cdata;
+    if (!tensor.defined() || !tensor.unsafeGetTensorImpl().unique()) {
         return 0;
     }
-    const auto* meta = tensorplay::tpx::impl::get_autograd_meta(*tensor);
+    const auto* meta = tensorplay::tpx::impl::get_autograd_meta(tensor);
     if (!meta) return 0;
 
     // Read the stored edge without refreshing views during collection. The
@@ -108,15 +104,20 @@ int tensor_autograd_traverse(PyObject* self, visitproc visit, void* arg) {
 }
 
 int tensor_autograd_clear(PyObject* self) {
-    auto* instance = reinterpret_cast<py::detail::instance*>(self);
-    auto* tensor = instance->get_value_and_holder().value_ptr<Tensor>();
-    if (tensor && tensor->defined() && tensor->unsafeGetTensorImpl().unique()) {
-        auto* meta = tensorplay::tpx::impl::get_autograd_meta(*tensor);
-        if (meta) {
-            meta->set_grad(Tensor());
+    auto* var = reinterpret_cast<tensorplay::python_c::TPVariable*>(self);
+    if (var->cdata.defined()) {
+        if (var->cdata.unsafeGetTensorImpl().unique()) {
+            auto* meta = tensorplay::tpx::impl::get_autograd_meta(var->cdata);
+            if (meta) {
+                meta->set_grad(Tensor());
+            }
         }
+        var->cdata.unsafeGetTensorImpl()->clear_pyobj_slot_if(self);
+        Tensor dead = std::move(var->cdata);
+        dead = Tensor();
     }
-    return py::detail::pybind11_clear(self);
+    Py_CLEAR(var->dict);
+    return 0;
 }
 
 std::string tensor_repr(const Tensor& self) {
@@ -671,8 +672,8 @@ static bool is_python_bool_vector(py::handle object) {
 
 
 static Tensor prepare_setitem_value(const Tensor& self, py::object value) {
-    if (py::isinstance<Tensor>(value)) {
-        Tensor result = py::cast<Tensor>(value);
+    if (tensorplay::python_c::tpx_py_is_tensor(value.ptr())) {
+        Tensor result = tensorplay::python_c::tpx_py_tensor_cref(value.ptr());
         if (result.dtype() != self.dtype() || result.device() != self.device()) {
             result = result.to(self.device(), self.dtype());
         }
@@ -752,8 +753,8 @@ static int64_t consumed_index_dims(py::handle index) {
         py::isinstance<py::list>(index)) {
         return 1;
     }
-    if (py::isinstance<Tensor>(index)) {
-        Tensor tensor_index = py::cast<Tensor>(index);
+    if (tensorplay::python_c::tpx_py_is_tensor(index.ptr())) {
+        Tensor tensor_index = tensorplay::python_c::tpx_py_tensor_cref(index.ptr());
         if (is_boolean_mask_dtype(tensor_index.dtype())) {
             // A scalar bool is a separate, zero-width newaxis; non-scalar
             // masks consume one input dimension per mask dimension.
@@ -866,8 +867,8 @@ static AdvancedTupleIndex make_advanced_tuple_index(
                 ? result.indices.back()->dim() : 1;
             continue;
         }
-        if (py::isinstance<Tensor>(index)) {
-            Tensor tensor_index = py::cast<Tensor>(index);
+        if (tensorplay::python_c::tpx_py_is_tensor(index.ptr())) {
+            Tensor tensor_index = tensorplay::python_c::tpx_py_tensor_cref(index.ptr());
             if (!is_boolean_mask_dtype(tensor_index.dtype()) &&
                 !isIntegralType(tensor_index.dtype(), /*includeBool=*/false)) {
                 TP_THROW(
@@ -974,7 +975,7 @@ static PyObject* tpx_tensor_getitem(PyObject* self_obj, PyObject* index) {
         // Tensor and sequence indices are advanced indices: basic parts
         // (ints, slices, None, bools) apply as views first, then the
         // remaining tensors go through the index operator.
-        if (py::isinstance<Tensor>(index) || PyList_Check(index)) {
+        if (tensorplay::python_c::tpx_py_is_tensor(index) || PyList_Check(index)) {
             return wrap_fresh(finish_advanced_getitem(
                 self,
                 make_advanced_tuple_index(
@@ -1116,7 +1117,13 @@ inline int install_indexing_methods(PyObject* type_obj) {
         Py_DECREF(descr);
         if (rc != 0) return -1;
     }
-    type->tp_as_mapping = &mapping;
+    if (type->tp_as_mapping != nullptr) {
+        type->tp_as_mapping->mp_length = tpx_tensor_length;
+        type->tp_as_mapping->mp_subscript = tpx_tensor_getitem;
+        type->tp_as_mapping->mp_ass_subscript = tpx_tensor_ass_subscript;
+    } else {
+        type->tp_as_mapping = &mapping;
+    }
     PyType_Modified(type);
     return 0;
 }
@@ -1184,9 +1191,294 @@ static PyObject* tpx_conjugate_transpose_get(PyObject* self_obj, void*) {
 
 static PyObject* tpx_strides_get(PyObject* self_obj, void*) {
     try {
-        return py::tuple(py::cast(tpx_py_tensor_cref(self_obj).strides()))
-            .release()
-            .ptr();
+        const auto strides = tpx_py_tensor_cref(self_obj).strides();
+        PyObject* out = PyTuple_New(static_cast<Py_ssize_t>(strides.size()));
+        if (out == nullptr) return nullptr;
+        for (size_t i = 0; i < strides.size(); ++i) {
+            PyObject* item = PyLong_FromLongLong(strides[i]);
+            if (item == nullptr) {
+                Py_DECREF(out);
+                return nullptr;
+            }
+            PyTuple_SET_ITEM(out, static_cast<Py_ssize_t>(i), item);
+        }
+        return out;
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_is_cuda_get(PyObject* self_obj, void*) {
+    try {
+        if (tpx_py_tensor_cref(self_obj).device().type() == DeviceType::CUDA) {
+            Py_RETURN_TRUE;
+        }
+        Py_RETURN_FALSE;
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_is_meta_get(PyObject* self_obj, void*) {
+    try {
+        if (tpx_py_tensor_cref(self_obj).device().type() == DeviceType::Meta) {
+            Py_RETURN_TRUE;
+        }
+        Py_RETURN_FALSE;
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_is_leaf_get(PyObject* self_obj, void*) {
+    try {
+        if (tensorplay::tpx::impl::is_leaf(tpx_py_tensor_cref(self_obj))) {
+            Py_RETURN_TRUE;
+        }
+        Py_RETURN_FALSE;
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_retains_grad_get(PyObject* self_obj, void*) {
+    try {
+        if (tpx_py_tensor_cref(self_obj).retains_grad()) {
+            Py_RETURN_TRUE;
+        }
+        Py_RETURN_FALSE;
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_is_sparse_get(PyObject* self_obj, void*) {
+    try {
+        if (tpx_py_tensor_cref(self_obj).is_sparse()) {
+            Py_RETURN_TRUE;
+        }
+        Py_RETURN_FALSE;
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_nbytes_get(PyObject* self_obj, void*) {
+    try {
+        const Tensor& self = tpx_py_tensor_cref(self_obj);
+        return PyLong_FromLongLong(static_cast<int64_t>(self.numel() * self.itemsize()));
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_version_get(PyObject* self_obj, void*) {
+    try {
+        return PyLong_FromUnsignedLong(
+            tpx_py_tensor_cref(self_obj).unsafeGetTensorImpl()->version());
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_impl_id_get(PyObject* self_obj, void*) {
+    try {
+        return PyLong_FromUnsignedLongLong(reinterpret_cast<uintptr_t>(
+            tpx_py_tensor_cref(self_obj).unsafeGetTensorImpl().get()));
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_output_nr_get(PyObject* self_obj, void*) {
+    try {
+        return PyLong_FromLong(
+            tensorplay::tpx::impl::output_nr(tpx_py_tensor_cref(self_obj)));
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_grad_fn_get(PyObject* self_obj, void*) {
+    try {
+        return node_wrapper_cached(
+            tensorplay::tpx::impl::grad_fn(tpx_py_tensor_cref(self_obj)));
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_layout_get(PyObject* self_obj, void*) {
+    try {
+        const Tensor& t = tpx_py_tensor_cref(self_obj);
+        const auto& impl = t.unsafeGetTensorImpl();
+        if (impl->is_nested()) return PyLong_FromLongLong(impl->nested_layout());
+        if (!t.is_sparse()) return PyLong_FromLongLong(5);
+        return PyLong_FromLongLong(impl->sparse_layout());
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_has_sym_sizes_get(PyObject* self_obj, void*) {
+    try {
+        if (tpx_py_tensor_cref(self_obj).has_symbolic_sizes_strides()) {
+            Py_RETURN_TRUE;
+        }
+        Py_RETURN_FALSE;
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_name_get(PyObject*, void*) {
+    Py_RETURN_NONE;
+}
+
+static PyObject* tpx_data_ptr_call(PyObject* self_obj, PyObject*) {
+    try {
+        return PyLong_FromUnsignedLongLong(
+            reinterpret_cast<uintptr_t>(tpx_py_tensor_cref(self_obj).data_ptr()));
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_defined_call(PyObject* self_obj, PyObject*) {
+    if (tpx_py_tensor_cref(self_obj).defined()) {
+        Py_RETURN_TRUE;
+    }
+    Py_RETURN_FALSE;
+}
+
+static PyObject* tpx_itemsize_call(PyObject* self_obj, PyObject*) {
+    try {
+        return PyLong_FromSize_t(tpx_py_tensor_cref(self_obj).itemsize());
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_is_floating_point_call(PyObject* self_obj, PyObject*) {
+    try {
+        if (tensorplay::isFloatingType(tpx_py_tensor_cref(self_obj).dtype())) {
+            Py_RETURN_TRUE;
+        }
+        Py_RETURN_FALSE;
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_is_complex_call(PyObject* self_obj, PyObject*) {
+    try {
+        if (tensorplay::isComplexType(tpx_py_tensor_cref(self_obj).dtype())) {
+            Py_RETURN_TRUE;
+        }
+        Py_RETURN_FALSE;
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_is_contiguous_call(PyObject* self_obj,
+                                        PyObject* const* args,
+                                        Py_ssize_t nargs,
+                                        PyObject* kwnames) {
+    try {
+        const Tensor& self = tpx_py_tensor_cref(self_obj);
+        const Py_ssize_t nkw =
+            kwnames == nullptr ? 0 : PyTuple_GET_SIZE(kwnames);
+        if (nargs == 0 && nkw == 0) {
+            if (self.is_contiguous()) Py_RETURN_TRUE;
+            Py_RETURN_FALSE;
+        }
+        PyObject* fmt_obj = nullptr;
+        if (nargs == 1 && nkw == 0) {
+            fmt_obj = args[0];
+        } else if (nargs == 0 && nkw == 1) {
+            PyObject* kw = PyTuple_GET_ITEM(kwnames, 0);
+            if (PyUnicode_CompareWithASCIIString(kw, "memory_format") != 0) {
+                PyErr_Format(PyExc_TypeError,
+                             "is_contiguous(): unexpected keyword argument '%U'",
+                             kw);
+                return nullptr;
+            }
+            fmt_obj = args[0];
+        } else {
+            PyErr_SetString(PyExc_TypeError,
+                            "is_contiguous() takes at most 1 argument");
+            return nullptr;
+        }
+        if (PyIndex_Check(fmt_obj) == 0) {
+            PyErr_SetString(PyExc_TypeError,
+                            "is_contiguous(): memory_format must be an integer");
+            return nullptr;
+        }
+        const int64_t fmt = PyLong_AsLongLong(fmt_obj);
+        if (fmt == -1 && PyErr_Occurred() != nullptr) return nullptr;
+        if (self.is_contiguous(static_cast<tensorplay::MemoryFormat>(fmt))) {
+            Py_RETURN_TRUE;
+        }
+        Py_RETURN_FALSE;
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_untyped_storage_call(PyObject* self_obj, PyObject*) {
+    try {
+        const Tensor& self = tpx_py_tensor_cref(self_obj);
+        TP_CHECK(self.defined(), "untyped_storage() of an undefined tensor");
+        return tpx_py_wrap_storage(self.unsafeGetTensorImpl()->storage());
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_is_channels_last_call(PyObject* self_obj, PyObject*) {
+    try {
+        if (tpx_py_tensor_cref(self_obj).is_channels_last()) Py_RETURN_TRUE;
+        Py_RETURN_FALSE;
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_is_channels_last_2d_call(PyObject* self_obj, PyObject*) {
+    try {
+        if (tpx_py_tensor_cref(self_obj).is_channels_last_2d()) Py_RETURN_TRUE;
+        Py_RETURN_FALSE;
+    } catch (const std::exception& e) {
+        tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+static PyObject* tpx_is_channels_last_3d_call(PyObject* self_obj, PyObject*) {
+    try {
+        if (tpx_py_tensor_cref(self_obj).is_channels_last_3d()) Py_RETURN_TRUE;
+        Py_RETURN_FALSE;
     } catch (const std::exception& e) {
         tpx_py_set_error(e);
         return nullptr;
@@ -1213,7 +1505,7 @@ static int tpx_requires_grad_set(PyObject* self_obj, PyObject* value, void*) {
         }
         const int flag = PyObject_IsTrue(value);
         if (flag < 0) return -1;
-        Tensor& self = py::cast<Tensor&>(py::handle(self_obj));
+        Tensor& self = tpx_py_tensor_mref(self_obj);
         tensorplay::tpx::impl::set_requires_grad(self, flag != 0);
         return 0;
     } catch (const std::exception& e) {
@@ -1241,12 +1533,12 @@ static int tpx_grad_set(PyObject* self_obj, PyObject* value, void*) {
             PyErr_SetString(PyExc_AttributeError, "can't delete attribute");
             return -1;
         }
-        Tensor& self = py::cast<Tensor&>(py::handle(self_obj));
+        Tensor& self = tpx_py_tensor_mref(self_obj);
         if (value == Py_None) {
             tensorplay::tpx::impl::set_grad(self, Tensor());
             return 0;
         }
-        if (!py::isinstance<Tensor>(value)) {
+        if (!tpx_py_is_tensor(value)) {
             PyErr_Format(PyExc_TypeError,
                          "assigned grad expected to be a Tensor or None, but "
                          "got %.200s",
@@ -1284,12 +1576,12 @@ static int tpx_data_set(PyObject* self_obj, PyObject* value, void*) {
             PyErr_SetString(PyExc_AttributeError, "can't delete attribute");
             return -1;
         }
-        if (!py::isinstance<Tensor>(value)) {
+        if (!tpx_py_is_tensor(value)) {
             PyErr_Format(PyExc_TypeError, "data must be assigned a Tensor, not %.200s",
                          Py_TYPE(value)->tp_name);
             return -1;
         }
-        Tensor& self = py::cast<Tensor&>(py::handle(self_obj));
+        Tensor& self = tpx_py_tensor_mref(self_obj);
         const Tensor& other = tpx_py_tensor_cref(value);
         if (!self.defined() || !other.defined()) {
             if (self.defined() && !other.defined()) {
@@ -1455,13 +1747,49 @@ inline int install_property_methods(PyObject* type_obj) {
          nullptr, nullptr},
         {"grad", tpx_grad_get, tpx_grad_set, nullptr, nullptr},
         {"data", tpx_data_get, tpx_data_set, nullptr, nullptr},
+        {"is_cuda", tpx_is_cuda_get, nullptr, nullptr, nullptr},
+        {"is_meta", tpx_is_meta_get, nullptr, nullptr, nullptr},
+        {"is_leaf", tpx_is_leaf_get, nullptr, nullptr, nullptr},
+        {"retains_grad", tpx_retains_grad_get, nullptr, nullptr, nullptr},
+        {"is_sparse", tpx_is_sparse_get, nullptr, nullptr, nullptr},
+        {"nbytes", tpx_nbytes_get, nullptr, nullptr, nullptr},
+        {"_version", tpx_version_get, nullptr, nullptr, nullptr},
+        {"_impl_id", tpx_impl_id_get, nullptr, nullptr, nullptr},
+        {"_output_nr", tpx_output_nr_get, nullptr, nullptr, nullptr},
+        {"grad_fn", tpx_grad_fn_get, nullptr, nullptr, nullptr},
+        {"layout", tpx_layout_get, nullptr, nullptr, nullptr},
+        {"_has_symbolic_sizes_strides", tpx_has_sym_sizes_get, nullptr, nullptr, nullptr},
+        {"name", tpx_name_get, nullptr, nullptr, nullptr},
         {nullptr, nullptr, nullptr, nullptr, nullptr},
+    };
+    static PyMethodDef hot_methods[] = {
+        {"data_ptr", tpx_data_ptr_call, METH_NOARGS, "data_ptr() -> int"},
+        {"defined", tpx_defined_call, METH_NOARGS, "defined() -> bool"},
+        {"itemsize", tpx_itemsize_call, METH_NOARGS, "itemsize() -> int"},
+        {"element_size", tpx_itemsize_call, METH_NOARGS, "element_size() -> int"},
+        {"is_floating_point", tpx_is_floating_point_call, METH_NOARGS, "is_floating_point() -> bool"},
+        {"is_complex", tpx_is_complex_call, METH_NOARGS, "is_complex() -> bool"},
+        {"is_contiguous",
+         reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(tpx_is_contiguous_call)),
+         METH_FASTCALL | METH_KEYWORDS, "is_contiguous(memory_format=...) -> bool"},
+        {"untyped_storage", tpx_untyped_storage_call, METH_NOARGS, "untyped_storage() -> UntypedStorage"},
+        {"is_channels_last", tpx_is_channels_last_call, METH_NOARGS, "is_channels_last() -> bool"},
+        {"is_channels_last_2d", tpx_is_channels_last_2d_call, METH_NOARGS, "is_channels_last_2d() -> bool"},
+        {"is_channels_last_3d", tpx_is_channels_last_3d_call, METH_NOARGS, "is_channels_last_3d() -> bool"},
+        {nullptr, nullptr, 0, nullptr},
     };
     auto* type = reinterpret_cast<PyTypeObject*>(type_obj);
     for (PyGetSetDef* def = table; def->name != nullptr; ++def) {
         PyObject* descr = PyDescr_NewGetSet(type, def);
         if (descr == nullptr) return -1;
         int rc = PyObject_SetAttrString(type_obj, def->name, descr);
+        Py_DECREF(descr);
+        if (rc != 0) return -1;
+    }
+    for (PyMethodDef* def = hot_methods; def->ml_name != nullptr; ++def) {
+        PyObject* descr = PyDescr_NewMethod(type, def);
+        if (descr == nullptr) return -1;
+        int rc = PyObject_SetAttrString(type_obj, def->ml_name, descr);
         Py_DECREF(descr);
         if (rc != 0) return -1;
     }
@@ -1855,7 +2183,8 @@ void check_apply_same_type(const Tensor& self, const Tensor& other,
 }
 
 void check_tensor_subclass_type(py::object cls, const char* fn) {
-    const int res = PyObject_IsSubclass(cls.ptr(), py::type::of<Tensor>().ptr());
+    PyTypeObject* base = tensorplay::python_c::tpx_py_tensor_type();
+    const int res = PyObject_IsSubclass(cls.ptr(), reinterpret_cast<PyObject*>(base));
     if (res < 0) throw py::error_already_set();
     if (!res) {
         TP_THROW(TypeError, fn,
@@ -1977,8 +2306,8 @@ Tensor tensor_from_buffer(py::object buffer, DType dtype, int64_t count,
 } // namespace
 
 py::object as_tensor(py::object data, std::optional<DType> dtype, std::optional<Device> device) {
-    if (py::isinstance<Tensor>(data)) {
-        Tensor t = py::cast<Tensor>(data);
+    if (tensorplay::python_c::tpx_py_is_tensor(data.ptr())) {
+        Tensor t = tensorplay::python_c::tpx_py_tensor_cref(data.ptr());
         
         DType target_dtype = dtype.has_value() ? *dtype : t.dtype();
         Device target_device = device.has_value() ? *device : t.device();
@@ -2130,6 +2459,81 @@ py::object place_on(const py::object& self_obj, const Device& target,
     return converted_or_self(self_obj, std::move(result));
 }
 
+// Minimal binder attaching cold pybind11 methods/properties directly onto
+// TPVariable's pure CPython tp_dict without pybind11_object inheritance.
+struct PureTensorTypeBinder {
+    py::object type_obj;
+
+    PyObject* ptr() const { return type_obj.ptr(); }
+
+    py::detail::str_attr_accessor attr(const char* name) {
+        return type_obj.attr(name);
+    }
+
+    py::object existing_callable(const char* name) const {
+        PyObject* cur = PyDict_GetItemString(
+            reinterpret_cast<PyTypeObject*>(type_obj.ptr())->tp_dict, name);
+        if (cur != nullptr &&
+            (PyInstanceMethod_Check(cur) || PyCFunction_Check(cur))) {
+            return py::reinterpret_borrow<py::object>(cur);
+        }
+        return py::none();
+    }
+
+    template <typename Func, typename... Extra>
+    PureTensorTypeBinder& def(const char* name, Func&& f, const Extra&... extra) {
+        py::cpp_function cf(
+            py::method_adaptor<Tensor>(std::forward<Func>(f)),
+            py::name(name),
+            py::is_method(type_obj),
+            py::sibling(existing_callable(name)),
+            extra...);
+        type_obj.attr(cf.name()) = cf;
+        return *this;
+    }
+
+    template <typename Func, typename... Extra>
+    PureTensorTypeBinder& def_static(const char* name, Func&& f, const Extra&... extra) {
+        py::cpp_function cf(
+            std::forward<Func>(f),
+            py::name(name),
+            py::scope(type_obj),
+            py::sibling(existing_callable(name)),
+            extra...);
+        type_obj.attr(cf.name()) = py::staticmethod(std::move(cf));
+        return *this;
+    }
+
+    template <typename Getter, typename... Extra>
+    PureTensorTypeBinder& def_property_readonly(const char* name, Getter&& fget, const Extra&... extra) {
+        py::cpp_function get_fn(
+            py::method_adaptor<Tensor>(std::forward<Getter>(fget)),
+            py::is_method(type_obj),
+            extra...);
+        py::object prop = py::handle(reinterpret_cast<PyObject*>(&PyProperty_Type))(
+            get_fn, py::none(), py::none(), py::none());
+        type_obj.attr(name) = prop;
+        return *this;
+    }
+
+    template <typename Getter, typename Setter, typename... Extra>
+    PureTensorTypeBinder& def_property(const char* name, Getter&& fget, Setter&& fset, const Extra&... extra) {
+        py::cpp_function get_fn(
+            py::method_adaptor<Tensor>(std::forward<Getter>(fget)),
+            py::is_method(type_obj),
+            extra...);
+        py::cpp_function set_fn(
+            py::method_adaptor<Tensor>(std::forward<Setter>(fset)),
+            py::is_method(type_obj),
+            py::is_setter(),
+            extra...);
+        py::object prop = py::handle(reinterpret_cast<PyObject*>(&PyProperty_Type))(
+            get_fn, set_fn, py::none(), py::none());
+        type_obj.attr(name) = prop;
+        return *this;
+    }
+};
+
 }  // namespace
 
 void init_tensor(py::module_& m) {
@@ -2239,8 +2643,8 @@ void init_tensor(py::module_& m) {
              std::optional<Device> device, std::optional<bool> copy,
              std::optional<bool> requires_grad) -> Tensor {
               Tensor tensor;
-              if (py::isinstance<Tensor>(obj)) {
-                  tensor = py::cast<Tensor>(obj);
+              if (tensorplay::python_c::tpx_py_is_tensor(obj.ptr())) {
+                  tensor = tensorplay::python_c::tpx_py_tensor_cref(obj.ptr());
               } else {
                   if (!requires_grad.has_value() && !py::isinstance<py::none>(obj)) {
                       // Source objects that can alias (NumPy arrays) may carry
@@ -2447,29 +2851,82 @@ void init_tensor(py::module_& m) {
     // the io submodule together with the native WAV codec that supersedes it.
     iom.def("audio_to_tensor", &audio_to_tensor, "audio"_a, "Optimized conversion for audio: (Time, Channels) -> (Channels, Time) with normalization");
 
-    py::class_<Tensor> tensor(
-        m, "TensorBase", py::dynamic_attr(),
-        py::custom_type_setup([](PyHeapTypeObject* heap) {
-            heap->ht_type.tp_traverse = tensor_autograd_traverse;
-            heap->ht_type.tp_clear = tensor_autograd_clear;
-            heap->ht_type.tp_dealloc = tensor_pyobj_dealloc;
-        }));
-    tensorplay::python_c::tpx_py_set_tensor_type(
-        reinterpret_cast<PyTypeObject*>(tensor.ptr()));
-    tensor.attr("__module__") = "tensorplay._C";
+    auto tensor_py_new = [](PyTypeObject* type, PyObject*, PyObject*) -> PyObject* {
+        PyObject* obj = type->tp_alloc(type, 0);
+        if (obj == nullptr) return nullptr;
+        auto* var = reinterpret_cast<tensorplay::python_c::TPVariable*>(obj);
+        ::new (&var->cdata) Tensor();
+        return obj;
+    };
+
+    auto tensor_py_init = [](PyObject* self, PyObject* args, PyObject* kwargs) -> int {
+        auto* var = reinterpret_cast<tensorplay::python_c::TPVariable*>(self);
+        const Py_ssize_t nargs = PyTuple_GET_SIZE(args);
+        const Py_ssize_t nkw = (kwargs != nullptr) ? PyDict_GET_SIZE(kwargs) : 0;
+        if (nargs == 0 && nkw == 0) {
+            if (var->cdata.defined()) {
+                var->cdata.unsafeGetTensorImpl()->clear_pyobj_slot_if(self);
+                var->cdata = Tensor();
+            }
+            return 0;
+        }
+        static char* kwlist[] = {
+            const_cast<char*>("data"),
+            const_cast<char*>("dtype"),
+            const_cast<char*>("device"),
+            const_cast<char*>("requires_grad"),
+            nullptr,
+        };
+        PyObject* data_obj = nullptr;
+        PyObject* dtype_obj = Py_None;
+        PyObject* device_obj = Py_None;
+        int requires_grad_flag = 0;
+        if (!PyArg_ParseTupleAndKeywords(
+                args, kwargs, "O|OOp:TensorBase", kwlist,
+                &data_obj, &dtype_obj, &device_obj, &requires_grad_flag)) {
+            return -1;
+        }
+        try {
+            std::optional<DType> dtype_opt =
+                tensorplay::python_c::tpx_py_opt_dtype(dtype_obj);
+            std::optional<Device> device_opt =
+                tensorplay::python_c::tpx_py_opt_device(device_obj);
+            Tensor t = create_tensor(
+                py::reinterpret_borrow<py::object>(data_obj),
+                dtype_opt, device_opt);
+            tensorplay::tpx::impl::set_requires_grad(t, requires_grad_flag != 0);
+            if (var->cdata.defined()) {
+                var->cdata.unsafeGetTensorImpl()->clear_pyobj_slot_if(self);
+            }
+            var->cdata = std::move(t);
+            tensorplay::python_c::tpx_py_attach_preserved(self, var->cdata);
+            return 0;
+        } catch (py::error_already_set& e) {
+            e.restore();
+            return -1;
+        } catch (const std::exception& e) {
+            tensorplay::python_c::tpx_py_set_error(e);
+            return -1;
+        }
+    };
+
+    PyObject* raw_tensor_type = tensorplay::python_c::tpx_py_create_tensor_type(
+        m.ptr(),
+        +tensor_py_new,
+        +tensor_py_init,
+        tensor_autograd_traverse,
+        tensor_autograd_clear,
+        tensor_pyobj_dealloc);
+    if (raw_tensor_type == nullptr) {
+        throw py::error_already_set();
+    }
+    PureTensorTypeBinder tensor{py::reinterpret_steal<py::object>(raw_tensor_type)};
     // The Python layer exports this class under the ``Tensor`` spelling;
     // keep an extension attribute in step so type-name rendering uses the
     // public name instead of the registered implementation name.
-    m.attr("Tensor") = tensor;
+    m.attr("Tensor") = tensor.type_obj;
 
     tensor
-        .def(py::init<>())
-        .def(py::init([](py::object data, std::optional<DType> dtype, std::optional<Device> device, bool requires_grad) {
-            Tensor t = create_tensor(data, dtype, device);
-            tensorplay::tpx::impl::set_requires_grad(t, requires_grad);
-            return t;
-        }), "data"_a, "dtype"_a = py::none(), "device"_a = py::none(), "requires_grad"_a = false)
-        
         // Properties
         .def_property_readonly("_impl_id", [](const Tensor& self) {
              return (uintptr_t)self.unsafeGetTensorImpl().get();
@@ -2702,8 +3159,8 @@ void init_tensor(py::module_& m) {
              // `inputs` is one tensor or a sequence of them.
              std::vector<Tensor> only;
              if (!inputs.is_none()) {
-                 if (py::isinstance<Tensor>(inputs)) {
-                     only.push_back(py::cast<Tensor>(inputs));
+                 if (tensorplay::python_c::tpx_py_is_tensor(inputs.ptr())) {
+                     only.push_back(tensorplay::python_c::tpx_py_tensor_cref(inputs.ptr()));
                  } else {
                      only = py::cast<std::vector<Tensor>>(inputs);
                  }
@@ -2959,7 +3416,7 @@ void init_tensor(py::module_& m) {
             std::optional<Device> device;
             std::optional<Tensor> other;
             if (!device_or_dtype.is_none()) {
-                if (py::isinstance<Tensor>(device_or_dtype)) {
+                if (tensorplay::python_c::tpx_py_is_tensor(device_or_dtype.ptr())) {
                     if (dtype || layout || pin_memory) {
                         throw py::type_error(
                             "to() tensor target cannot be combined with metadata");
@@ -3417,7 +3874,7 @@ void init_tensor(py::module_& m) {
         .def("__matmul__", [](const Tensor& self, const Tensor& other) { return self.matmul(other); }, "other"_a, py::call_guard<py::gil_scoped_release>())
 
         // Comparison operators
-        .def("__hash__", [](const Tensor& self) { return (intptr_t)&self; })
+        // Hash is provided directly by TPVariable's CPython tp_hash slot.
         .def("__eq__", [](const Tensor& self, const Tensor& other) { return self.eq(other); })
         .def("__eq__", [](const Tensor& self, bool other) { return self.eq(Scalar(other)); })
         .def("__eq__", [](const Tensor& self, int64_t other) { return self.eq(Scalar(other)); })
@@ -3520,10 +3977,9 @@ void init_tensor(py::module_& m) {
         })
 
         // Pickling support
-        .def(py::pickle(
-            [](py::object self_obj) -> py::tuple {
+        .def("__getstate__", [](py::object self_obj) -> py::tuple {
 
-            Tensor& self = py::cast<Tensor&>(self_obj);
+            Tensor& self = tensorplay::python_c::tpx_py_tensor_mref(self_obj.ptr());
             if (self.device().type() != DeviceType::CPU) {
                  TP_THROW(RuntimeError, "Pickling of non-CPU tensors is not yet supported");
             }
@@ -3562,12 +4018,7 @@ void init_tensor(py::module_& m) {
                 contig->device().index(),
                 self.requires_grad()
             ));
-        
-            },
-            [](py::tuple state) -> std::pair<Tensor, py::dict> {
-                return setstate_helper(std::move(state));
-            }
-        ))
+        })
 
         // pybind11 auto-registers a __reduce__ that bypasses the getstate/setstate
         // above (it reconstructs via the default constructor, losing the data).
@@ -3733,7 +4184,7 @@ void init_tensor(py::module_& m) {
                                   std::vector<int64_t>{numel},
                                   self.dtype());
                 }
-                if (py::isinstance<Tensor>(arg)) {
+                if (tensorplay::python_c::tpx_py_is_tensor(arg.ptr())) {
                     // Same data, same dtype/device contract as the size and
                     // data forms: shares the source tensor's payload.
                     return py::cast<Tensor>(arg);
@@ -3872,9 +4323,49 @@ void init_tensor(py::module_& m) {
           },
           "self"_a, "data"_a);
 
-    // Attach preserved PyObject slots right after __init__ and __setstate__.
-    if (tensorplay::python_c::tpx_py_install_tensor_init_hooks(tensor.ptr()) != 0) {
-        throw py::error_already_set();
+    // Install __setstate__ as a native CPython METH_O descriptor (pybind11
+    // treats any cpp_function named "__setstate__" as a pybind11 constructor).
+    {
+        auto setstate_fn = [](PyObject* self_obj, PyObject* state_obj) -> PyObject* {
+            if (!PyTuple_Check(state_obj)) {
+                PyErr_Format(PyExc_TypeError,
+                             "__setstate__ expected a tuple, got %.200s",
+                             Py_TYPE(state_obj)->tp_name);
+                return nullptr;
+            }
+            try {
+                auto [t, extra] = setstate_helper(
+                    py::reinterpret_borrow<py::tuple>(state_obj));
+                Tensor& self = tensorplay::python_c::tpx_py_tensor_mref(self_obj);
+                if (self.defined()) {
+                    self.unsafeGetTensorImpl()->clear_pyobj_slot_if(self_obj);
+                }
+                self = std::move(t);
+                tensorplay::python_c::tpx_py_attach_preserved(self_obj, self);
+                if (!extra.empty()) {
+                    py::object dict = py::reinterpret_borrow<py::object>(self_obj).attr("__dict__");
+                    for (auto item : extra) {
+                        dict[item.first] = item.second;
+                    }
+                }
+                Py_RETURN_NONE;
+            } catch (py::error_already_set& e) {
+                e.restore();
+                return nullptr;
+            } catch (const std::exception& e) {
+                tensorplay::python_c::tpx_py_set_error(e);
+                return nullptr;
+            }
+        };
+        static PyMethodDef setstate_def = {
+            "__setstate__", +setstate_fn, METH_O, nullptr
+        };
+        PyObject* descr = PyDescr_NewMethod(
+            reinterpret_cast<PyTypeObject*>(tensor.ptr()), &setstate_def);
+        if (descr == nullptr) throw py::error_already_set();
+        int rc = PyObject_SetAttrString(tensor.ptr(), "__setstate__", descr);
+        Py_DECREF(descr);
+        if (rc != 0) throw py::error_already_set();
     }
 
     // FASTCALL method layer goes in LAST: it fills names nothing above

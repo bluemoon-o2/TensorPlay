@@ -53,7 +53,8 @@ def generate_bindings(funcs: list[NativeFunction]) -> str:
     from .gen_python_c import capi_claims
     claimed = capi_claims(funcs)
     lines = _HEADER.splitlines()
-    lines.append('inline void bind_generated_tensor_methods(py::class_<Tensor>& m) {')
+    lines.append('template <typename TensorClass>')
+    lines.append('inline void bind_generated_tensor_methods(TensorClass& m) {')
     seen: set[str] = set()
     for f in funcs:
         for variant in f.variants:

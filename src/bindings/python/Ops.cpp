@@ -83,8 +83,8 @@ std::vector<Tensor> tensor_results_from_python(py::object result) {
         throw py::error_already_set();
     }
     // Single-output kernels may return a bare Tensor.
-    if (py::isinstance<Tensor>(result)) {
-        return {result.cast<Tensor>()};
+    if (tensorplay::python_c::tpx_py_is_tensor(result.ptr())) {
+        return {tensorplay::python_c::tpx_py_tensor_cref(result.ptr())};
     }
     return py::cast<std::vector<Tensor>>(result);
 }
@@ -214,11 +214,11 @@ py::object first_device_key(py::args args) {
     constexpr int kDeviceTypeSlots = 16;
     static PyObject* interned[kDeviceTypeSlots] = {};
     for (py::handle item : args) {
-        if (!py::isinstance<Tensor>(item)) {
+        if (!tensorplay::python_c::tpx_py_is_tensor(item.ptr())) {
             continue;
         }
         const auto type = static_cast<int>(
-            item.cast<const Tensor&>().device().type());
+            tensorplay::python_c::tpx_py_tensor_cref(item.ptr()).device().type());
         if (type < 0 || type >= kDeviceTypeSlots) {
             break;
         }
@@ -473,10 +473,10 @@ void init_ops(py::module_& m) {
                   }
                   for (size_t index = 0; index < count; ++index) {
                       const py::handle item = list[index];
-                      if (item.is_none() || !py::isinstance<Tensor>(item)) {
+                      if (item.is_none() || !tensorplay::python_c::tpx_py_is_tensor(item.ptr())) {
                           return false;
                       }
-                      const Tensor& tensor = py::cast<const Tensor&>(item);
+                      const Tensor& tensor = tensorplay::python_c::tpx_py_tensor_cref(item.ptr());
                       if (tensor.is_sparse() || tensor.device() != device ||
                           tensor.dtype() != dtype || !tensor.is_contiguous()) {
                           return false;
@@ -497,10 +497,10 @@ void init_ops(py::module_& m) {
               }
               for (size_t index = 0; index < step_count; ++index) {
                   const py::handle item = steps[index];
-                  if (item.is_none() || !py::isinstance<Tensor>(item)) {
+                  if (item.is_none() || !tensorplay::python_c::tpx_py_is_tensor(item.ptr())) {
                       return false;
                   }
-                  const Tensor& step = py::cast<const Tensor&>(item);
+                  const Tensor& step = tensorplay::python_c::tpx_py_tensor_cref(item.ptr());
                   const bool placed = host_steps ? step.device().is_cpu()
                                                  : step.device() == device;
                   if (!placed || step.numel() != 1 || !step.is_contiguous()) {

@@ -6,6 +6,7 @@
 #include <pybind11/pybind11.h>
 // List/optional packers below cast standard containers.
 #include <pybind11/stl.h>
+#include <structmember.h>
 
 #include "CPythonBridge.h"
 #include "TensorTypeCaster.h"
@@ -1263,11 +1264,11 @@ ParsedArgs tpx_py_parse(PyObject* const* args, Py_ssize_t nargs,
 namespace {
 
 Tensor as_tensor(PyObject* obj, const char* op, int idx) {
-    try {
-        return py::reinterpret_borrow<py::object>(obj).cast<Tensor>();
-    } catch (const py::cast_error&) {
-        cast_error(obj, "a Tensor");
+    if (obj != nullptr && g_tensor_type != nullptr &&
+        PyObject_TypeCheck(obj, g_tensor_type)) {
+        return reinterpret_cast<const TPVariable*>(obj)->cdata;
     }
+    cast_error(obj, "a Tensor");
 }
 
 // Numpy scalar support for Number-typed slots.  NumPy scalars (np.float32,
@@ -1356,8 +1357,7 @@ Scalar as_scalar(PyObject* obj, const char* op, int idx) {
     // A zero-dimensional tensor is a scalar value in disguise; a tensor with
     // payload is not, and is refused the same way as any other non-number.
     if (is_tensor_object(obj)) {
-        const Tensor& value =
-            py::cast<const Tensor&>(py::reinterpret_borrow<py::object>(obj));
+        const Tensor& value = reinterpret_cast<const TPVariable*>(obj)->cdata;
         if (value.dim() != 0) cast_error(obj, "a Scalar");
         return value.item();
     }
@@ -1395,6 +1395,14 @@ Scalar as_scalar(PyObject* obj, const char* op, int idx) {
     }
 }
 
+PyTypeObject* g_dtype_type = nullptr;
+constexpr size_t kNumDTypeSingletons = static_cast<size_t>(DType::NumOptions);
+std::array<PyObject*, kNumDTypeSingletons> g_dtype_singletons{};
+
+constexpr int64_t kMaxCachedDeviceIndex = 16;
+constexpr size_t kCachedDeviceIndexSlots = static_cast<size_t>(kMaxCachedDeviceIndex) + 2;  // -1 plus 0..16
+std::array<std::array<PyObject*, kCachedDeviceIndexSlots>, kDeviceTypeCount> g_device_cache{};
+
 DType as_dtype(PyObject* obj, const char* op, int idx) {
     // A missing argument reaches the unpackers as a null slot; the type
     // probes below would dereference it.
@@ -1407,7 +1415,11 @@ DType as_dtype(PyObject* obj, const char* op, int idx) {
     // generic caster's registry lookup.  Anything else (ints, subclasses,
     // foreign objects) still takes the caster, so the accepted argument
     // surface is unchanged.
-    static PyTypeObject* dtype_tp = Py_TYPE(py::cast(DType::Float32).ptr());
+    PyTypeObject* dtype_tp = g_dtype_type;
+    if (dtype_tp == nullptr) {
+        dtype_tp = Py_TYPE(py::cast(DType::Float32).ptr());
+        g_dtype_type = dtype_tp;
+    }
     if (Py_TYPE(obj) == dtype_tp) {
         auto* inst = reinterpret_cast<py::detail::instance*>(obj);
         if (inst->simple_layout && inst->simple_value_holder[0] != nullptr) {
@@ -1467,16 +1479,20 @@ double as_double(PyObject* obj, const char* op, int idx) {
 
 namespace {
 
-// PyTypeObject of the registered Tensor wrapper, populated directly at
-// init_tensor time (and lazily on first cast as fallback).  With it, both
-// unwraps and wraps skip pybind11's type-info & registered_instances tables.
+// Pure CPython PyTypeObject of tensorplay._C.TensorBase, populated directly
+// when tpx_py_create_tensor_type runs.  Every Tensor instance is a TPVariable
+// with Tensor embedded inline right after PyObject_HEAD.
 PyTypeObject* g_tensor_type = nullptr;
-bool g_tensor_fast_inline = false;
 
-static_assert(sizeof(Tensor) <= sizeof(void*),
-              "Tensor must fit inside a single pointer slot for inline wrapping");
-static_assert(alignof(Tensor) <= alignof(void*),
-              "Tensor alignment must fit inside pybind11 simple_value_holder");
+static_assert(sizeof(Tensor) == sizeof(void*),
+              "Tensor must be a single intrusive_ptr handle");
+static_assert(sizeof(TPVariable) == sizeof(PyObject) + 3 * sizeof(void*),
+              "TPVariable layout must stay compact");
+
+extern "C" Py_hash_t tp_variable_hash(PyObject* self) noexcept {
+    Py_hash_t h = reinterpret_cast<Py_hash_t>(self);
+    return h == -1 ? -2 : h;
+}
 
 inline void enable_try_incref(PyObject* obj) noexcept {
 #if PY_VERSION_HEX >= 0x030E00A5
@@ -1562,44 +1578,94 @@ size_t pyobj_hook_refcnt(void* raw) noexcept {
 
 }  // namespace
 
-void tpx_py_set_tensor_type(PyTypeObject* type) {
-    g_tensor_type = type;
-    if (type != nullptr) {
-        const auto* tinfo = py::detail::get_type_info(type);
-        g_tensor_fast_inline = (tinfo != nullptr && tinfo->simple_type);
-        PyObjectHooks hooks{};
-        hooks.incref = &pyobj_hook_incref;
-        hooks.decref = &pyobj_hook_decref;
-        hooks.try_incref = &pyobj_hook_try_incref;
-        hooks.refcnt = &pyobj_hook_refcnt;
-        register_pyobject_hooks(hooks);
-    } else {
-        g_tensor_fast_inline = false;
+PyObject* tpx_py_create_tensor_type(
+    PyObject* module,
+    newfunc tp_new,
+    initproc tp_init,
+    traverseproc tp_traverse,
+    inquiry tp_clear,
+    destructor tp_dealloc) {
+    static PyMemberDef members[] = {
+        {const_cast<char*>("__weaklistoffset__"), T_PYSSIZET,
+         static_cast<Py_ssize_t>(offsetof(TPVariable, weakreflist)), READONLY,
+         nullptr},
+        {const_cast<char*>("__dictoffset__"), T_PYSSIZET,
+         static_cast<Py_ssize_t>(offsetof(TPVariable, dict)), READONLY,
+         nullptr},
+        {nullptr, 0, 0, 0, nullptr},
+    };
+    static PyGetSetDef getset[] = {
+        {const_cast<char*>("__dict__"), PyObject_GenericGetDict,
+         PyObject_GenericSetDict, nullptr, nullptr},
+        {nullptr, nullptr, nullptr, nullptr, nullptr},
+    };
+    PyType_Slot slots[] = {
+        {Py_tp_new, reinterpret_cast<void*>(tp_new)},
+        {Py_tp_init, reinterpret_cast<void*>(tp_init)},
+        {Py_tp_traverse, reinterpret_cast<void*>(tp_traverse)},
+        {Py_tp_clear, reinterpret_cast<void*>(tp_clear)},
+        {Py_tp_dealloc, reinterpret_cast<void*>(tp_dealloc)},
+        {Py_tp_hash, reinterpret_cast<void*>(tp_variable_hash)},
+        {Py_tp_members, members},
+        {Py_tp_getset, getset},
+        {0, nullptr},
+    };
+    PyType_Spec spec{};
+    spec.name = "tensorplay._C.TensorBase";
+    spec.basicsize = static_cast<int>(sizeof(TPVariable));
+    spec.itemsize = 0;
+    spec.flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC;
+    spec.slots = slots;
+
+    PyObject* type_obj = PyType_FromSpec(&spec);
+    if (type_obj == nullptr) return nullptr;
+
+    g_tensor_type = reinterpret_cast<PyTypeObject*>(type_obj);
+    PyObjectHooks hooks{};
+    hooks.incref = &pyobj_hook_incref;
+    hooks.decref = &pyobj_hook_decref;
+    hooks.try_incref = &pyobj_hook_try_incref;
+    hooks.refcnt = &pyobj_hook_refcnt;
+    register_pyobject_hooks(hooks);
+
+    if (module != nullptr) {
+        PyObject* mod_name = PyUnicode_FromString("tensorplay._C");
+        if (mod_name == nullptr) {
+            Py_DECREF(type_obj);
+            return nullptr;
+        }
+        int set_rc = PyObject_SetAttrString(type_obj, "__module__", mod_name);
+        Py_DECREF(mod_name);
+        if (set_rc != 0) {
+            Py_DECREF(type_obj);
+            return nullptr;
+        }
+        Py_INCREF(type_obj);
+        if (PyModule_AddObject(module, "TensorBase", type_obj) != 0) {
+            Py_DECREF(type_obj);
+            Py_DECREF(type_obj);
+            return nullptr;
+        }
     }
+    return type_obj;
 }
 
-namespace {
-
-const Tensor& tensor_cref_slow(PyObject* obj) {
-    try {
-        const Tensor& t =
-            py::cast<const Tensor&>(py::reinterpret_borrow<py::object>(obj));
-        return t;
-    } catch (const py::cast_error&) {
-        cast_error(obj, "a Tensor");
-    }
+PyTypeObject* tpx_py_tensor_type() noexcept {
+    return g_tensor_type;
 }
 
-Tensor& tensor_mref_slow(PyObject* obj) {
-    try {
-        Tensor& t = py::cast<Tensor&>(py::reinterpret_borrow<py::object>(obj));
-        return t;
-    } catch (const py::cast_error&) {
-        cast_error(obj, "a Tensor");
-    }
+bool tpx_py_is_tensor(PyObject* obj) noexcept {
+    return obj != nullptr && g_tensor_type != nullptr &&
+           PyObject_TypeCheck(obj, g_tensor_type) != 0;
 }
 
-}  // namespace
+Tensor* tpx_py_tensor_ptr(PyObject* obj) noexcept {
+    if (obj != nullptr && g_tensor_type != nullptr &&
+        PyObject_TypeCheck(obj, g_tensor_type) != 0) {
+        return &reinterpret_cast<TPVariable*>(obj)->cdata;
+    }
+    return nullptr;
+}
 
 Tensor tpx_py_tensor(PyObject* obj) { return as_tensor(obj, "op", 0); }
 
@@ -1612,14 +1678,9 @@ const Tensor& tpx_py_tensor_cref(PyObject* obj) {
         throw std::invalid_argument("missing required tensor argument");
     }
     if (g_tensor_type != nullptr && PyObject_TypeCheck(obj, g_tensor_type)) {
-        // Registered wrappers use a simple value-holder layout, so direct
-        // access avoids a registry lookup for the common case.
-        auto* inst = reinterpret_cast<py::detail::instance*>(obj);
-        if (inst->simple_layout && inst->simple_value_holder[0] != nullptr) {
-            return *static_cast<const Tensor*>(inst->simple_value_holder[0]);
-        }
+        return reinterpret_cast<const TPVariable*>(obj)->cdata;
     }
-    return tensor_cref_slow(obj);
+    cast_error(obj, "a Tensor");
 }
 
 Tensor& tpx_py_tensor_mref(PyObject* obj) {
@@ -1627,12 +1688,9 @@ Tensor& tpx_py_tensor_mref(PyObject* obj) {
         throw std::invalid_argument("missing required tensor argument");
     }
     if (g_tensor_type != nullptr && PyObject_TypeCheck(obj, g_tensor_type)) {
-        auto* inst = reinterpret_cast<py::detail::instance*>(obj);
-        if (inst->simple_layout && inst->simple_value_holder[0] != nullptr) {
-            return *static_cast<Tensor*>(inst->simple_value_holder[0]);
-        }
+        return reinterpret_cast<TPVariable*>(obj)->cdata;
     }
-    return tensor_mref_slow(obj);
+    cast_error(obj, "a Tensor");
 }
 
 Scalar tpx_py_scalar(PyObject* obj) { return as_scalar(obj, "op", 0); }
@@ -2072,44 +2130,19 @@ std::optional<DType> tpx_py_opt_dtype(PyObject* obj) {
 
 namespace {
 
-// Fast TensorBase (or subclass) wrapper construction: allocates the Python
-// instance and placement-constructs the Tensor directly inside
-// simple_value_holder[1] with zero extra heap allocation, skipping pybind11's
-// global type_info lookup, registered_instances map, and __dict__ allocation.
+// Direct TPVariable allocation: tp_alloc zeroes dict/weakreflist and tracks
+// the object with CPython GC, then Tensor is placement-constructed inline.
 PyObject* fast_new_tensor_wrapper(Tensor t, PyTypeObject* type) {
     PyTypeObject* target_type = type != nullptr ? type : g_tensor_type;
-    if (g_tensor_fast_inline && target_type != nullptr) {
-        PyObject* obj = py::detail::make_new_instance(target_type);
-        if (obj == nullptr) return nullptr;
-        auto* inst = reinterpret_cast<py::detail::instance*>(obj);
-        if (inst->simple_layout) {
-            void* slot = static_cast<void*>(&inst->simple_value_holder[1]);
-            ::new (slot) Tensor(std::move(t));
-            inst->simple_value_holder[0] = slot;
-            inst->owned = false;
-            inst->simple_holder_constructed = true;
-            inst->simple_instance_registered = false;
-            return obj;
-        }
-        // Multiple-inheritance non-simple layout: fall back to standard
-        // construction on the requested subclass type.
-        Py_DECREF(obj);
-        if (target_type != g_tensor_type) {
-            PyObject* created = PyObject_CallNoArgs(
-                reinterpret_cast<PyObject*>(target_type));
-            if (created == nullptr) return nullptr;
-            try {
-                tpx_py_tensor_mref(created) = std::move(t);
-            } catch (const std::exception& e) {
-                Py_DECREF(created);
-                tpx_py_set_error(e);
-                return nullptr;
-            }
-            return created;
-        }
+    if (target_type == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "TensorBase type is not initialized");
+        return nullptr;
     }
-    return py::detail::type_caster_base<Tensor>::cast(
-        std::move(t), py::return_value_policy::move, py::handle()).ptr();
+    PyObject* obj = target_type->tp_alloc(target_type, 0);
+    if (obj == nullptr) return nullptr;
+    auto* var = reinterpret_cast<TPVariable*>(obj);
+    ::new (&var->cdata) Tensor(std::move(t));
+    return obj;
 }
 
 void attach_wrapper_to_impl(PyObject* obj, const TensorImpl* impl) noexcept {
@@ -2205,85 +2238,6 @@ PyObject* wrap_tensor_impl(TensorRef&& t, PyTypeObject* desired_type) {
     return obj;
 }
 
-PyObject* g_orig_tensor_init = nullptr;
-PyObject* g_orig_tensor_setstate = nullptr;
-
-PyObject* call_unbound_with_self(PyObject* orig_callable,
-                                 PyObject* self,
-                                 PyObject* const* args,
-                                 Py_ssize_t nargs,
-                                 PyObject* kwnames) {
-    const Py_ssize_t nkw =
-        (kwnames != nullptr && PyTuple_Check(kwnames)) ? PyTuple_GET_SIZE(kwnames) : 0;
-    const Py_ssize_t total = 1 + nargs + nkw;
-    std::array<PyObject*, 16> stack_buf;
-    std::vector<PyObject*> heap_buf;
-    PyObject** vargs = stack_buf.data();
-    if (total > static_cast<Py_ssize_t>(stack_buf.size())) {
-        heap_buf.resize(static_cast<size_t>(total));
-        vargs = heap_buf.data();
-    }
-    vargs[0] = self;
-    for (Py_ssize_t i = 0; i < nargs + nkw; ++i) {
-        vargs[1 + i] = args[i];
-    }
-    PyObject* func = PyInstanceMethod_Check(orig_callable)
-        ? PyInstanceMethod_GET_FUNCTION(orig_callable)
-        : orig_callable;
-    return PyObject_Vectorcall(func, vargs, static_cast<size_t>(nargs + 1), kwnames);
-}
-
-void release_inline_tensor_if_present(PyObject* self) noexcept {
-    auto* inst = reinterpret_cast<py::detail::instance*>(self);
-    if (!inst->simple_layout || !inst->simple_holder_constructed) return;
-    void* inline_slot = static_cast<void*>(&inst->simple_value_holder[1]);
-    if (inst->simple_value_holder[0] != inline_slot) return;
-    Tensor* held = static_cast<Tensor*>(inline_slot);
-    if (held->defined()) {
-        held->unsafeGetTensorImpl()->clear_pyobj_slot_if(self);
-    }
-    Tensor dead = std::move(*held);
-    held->~Tensor();
-    inst->simple_value_holder[0] = nullptr;
-    inst->simple_holder_constructed = false;
-    inst->owned = false;
-    dead = Tensor();
-}
-
-extern "C" PyObject* tpx_tensor_init_trampoline(PyObject* self,
-                                                PyObject* const* args,
-                                                Py_ssize_t nargs,
-                                                PyObject* kwnames) {
-    release_inline_tensor_if_present(self);
-    PyObject* res = call_unbound_with_self(
-        g_orig_tensor_init, self, args, nargs, kwnames);
-    if (res == nullptr) return nullptr;
-    try {
-        const Tensor& t = tpx_py_tensor_cref(self);
-        tpx_py_attach_preserved(self, t);
-    } catch (...) {
-        PyErr_Clear();
-    }
-    return res;
-}
-
-extern "C" PyObject* tpx_tensor_setstate_trampoline(PyObject* self,
-                                                    PyObject* const* args,
-                                                    Py_ssize_t nargs,
-                                                    PyObject* kwnames) {
-    release_inline_tensor_if_present(self);
-    PyObject* res = call_unbound_with_self(
-        g_orig_tensor_setstate, self, args, nargs, kwnames);
-    if (res == nullptr) return nullptr;
-    try {
-        const Tensor& t = tpx_py_tensor_cref(self);
-        tpx_py_attach_preserved(self, t);
-    } catch (...) {
-        PyErr_Clear();
-    }
-    return res;
-}
-
 }  // namespace
 
 PyObject* tpx_py_wrap(const Tensor& t) {
@@ -2304,39 +2258,25 @@ void tpx_py_attach_preserved(PyObject* self_obj, const Tensor& t) {
 }
 
 void tpx_py_dealloc_tensor(PyObject* self) {
-    auto* inst = reinterpret_cast<py::detail::instance*>(self);
-    if (inst->simple_layout && inst->simple_holder_constructed &&
-        inst->simple_value_holder[0] != nullptr) {
-        void* inline_slot = static_cast<void*>(&inst->simple_value_holder[1]);
-        if (inst->simple_value_holder[0] == inline_slot) {
-            // Inline Tensor stored directly inside simple_value_holder[1].
-            Tensor* held = static_cast<Tensor*>(inline_slot);
-            if (held->defined()) {
-                held->unsafeGetTensorImpl()->clear_pyobj_slot_if(self);
-            }
-            Tensor dead = std::move(*held);
-            held->~Tensor();
-            inst->simple_value_holder[0] = nullptr;
-            inst->simple_holder_constructed = false;
-            inst->owned = false;
-            dead = Tensor();
-            py::detail::pybind11_object_dealloc(self);
-            return;
-        }
-        const auto* held = static_cast<const Tensor*>(inst->simple_value_holder[0]);
-        if (held->defined()) {
-            held->unsafeGetTensorImpl()->clear_pyobj_slot_if(self);
-        }
-    } else if (!inst->simple_layout) {
-        auto v_h = inst->get_value_and_holder();
-        if (v_h && v_h.value_ptr<Tensor>() != nullptr) {
-            const auto* held = v_h.value_ptr<Tensor>();
-            if (held->defined()) {
-                held->unsafeGetTensorImpl()->clear_pyobj_slot_if(self);
-            }
-        }
+    PyTypeObject* tp = Py_TYPE(self);
+    if (PyType_HasFeature(tp, Py_TPFLAGS_HAVE_GC) != 0) {
+        PyObject_GC_UnTrack(self);
     }
-    py::detail::pybind11_object_dealloc(self);
+    auto* var = reinterpret_cast<TPVariable*>(self);
+    if (var->weakreflist != nullptr) {
+        PyObject_ClearWeakRefs(self);
+    }
+    if (var->cdata.defined()) {
+        var->cdata.unsafeGetTensorImpl()->clear_pyobj_slot_if(self);
+    }
+    {
+        Tensor dead = std::move(var->cdata);
+        var->cdata.~Tensor();
+        dead = Tensor();
+    }
+    Py_CLEAR(var->dict);
+    tp->tp_free(self);
+    Py_DECREF(tp);
 }
 
 void tpx_py_swap_tensor_impl(PyObject* first_obj, PyObject* second_obj) {
@@ -2382,49 +2322,6 @@ void tpx_py_swap_tensor_impl(PyObject* first_obj, PyObject* second_obj) {
     if (second.unsafeGetTensorImpl()->pyobj_slot() == first_obj) {
         second.unsafeGetTensorImpl()->set_pyobj_slot(second_obj);
     }
-}
-
-int tpx_py_install_tensor_init_hooks(PyObject* type_obj) {
-    auto* type = reinterpret_cast<PyTypeObject*>(type_obj);
-    auto wrap_slot = [&](const char* name, PyObject*& saved, PyCFunction fn) -> int {
-        PyObject* orig = PyDict_GetItemString(type->tp_dict, name);
-        if (orig == nullptr) return 0;
-        Py_INCREF(orig);
-        Py_XDECREF(saved);
-        saved = orig;
-
-        static PyMethodDef init_def{
-            "__init__",
-            reinterpret_cast<PyCFunction>(tpx_tensor_init_trampoline),
-            METH_FASTCALL | METH_KEYWORDS,
-            nullptr,
-        };
-        static PyMethodDef setstate_def{
-            "__setstate__",
-            reinterpret_cast<PyCFunction>(tpx_tensor_setstate_trampoline),
-            METH_FASTCALL | METH_KEYWORDS,
-            nullptr,
-        };
-        PyMethodDef* def = (fn == reinterpret_cast<PyCFunction>(tpx_tensor_init_trampoline))
-            ? &init_def
-            : &setstate_def;
-        PyObject* descr = PyDescr_NewMethod(type, def);
-        if (descr == nullptr) return -1;
-        int rc = PyObject_SetAttrString(type_obj, name, descr);
-        Py_DECREF(descr);
-        return rc;
-    };
-
-    if (wrap_slot("__init__", g_orig_tensor_init,
-                  reinterpret_cast<PyCFunction>(tpx_tensor_init_trampoline)) != 0) {
-        return -1;
-    }
-    if (wrap_slot("__setstate__", g_orig_tensor_setstate,
-                  reinterpret_cast<PyCFunction>(tpx_tensor_setstate_trampoline)) != 0) {
-        return -1;
-    }
-    PyType_Modified(type);
-    return 0;
 }
 
 namespace {
@@ -2587,17 +2484,63 @@ PyObject* tpx_py_wrap_optional_string(const std::optional<std::string>& v) {
     }
     return PyUnicode_FromString(v->c_str());
 }
+void tpx_py_register_dtype_singletons(
+    PyObject* dtype_type,
+    const std::pair<DType, PyObject*>* entries,
+    size_t count) {
+    if (dtype_type != nullptr && PyType_Check(dtype_type)) {
+        g_dtype_type = reinterpret_cast<PyTypeObject*>(dtype_type);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const size_t idx = static_cast<size_t>(entries[i].first);
+        PyObject* obj = entries[i].second;
+        if (idx < kNumDTypeSingletons && obj != nullptr) {
+            Py_INCREF(obj);
+            Py_XDECREF(g_dtype_singletons[idx]);
+            g_dtype_singletons[idx] = obj;
+        }
+    }
+}
+
 PyObject* tpx_py_wrap_dtype(const DType& dt) {
+    const size_t idx = static_cast<size_t>(dt);
+    if (idx < kNumDTypeSingletons) {
+        PyObject* obj = g_dtype_singletons[idx];
+        if (obj != nullptr) {
+            Py_INCREF(obj);
+            return obj;
+        }
+    }
     return py::cast(dt).release().ptr();
 }
+
 PyObject* tpx_py_wrap_device(const Device& d) {
+    const size_t t_idx = static_cast<size_t>(d.type());
+    const int64_t dev_idx = d.index();
+    if (t_idx < kDeviceTypeCount && dev_idx >= -1 && dev_idx <= kMaxCachedDeviceIndex) {
+        PyObject*& slot = g_device_cache[t_idx][static_cast<size_t>(dev_idx + 1)];
+        if (slot == nullptr) {
+            slot = py::cast(d).release().ptr();
+            if (slot == nullptr) return nullptr;
+        }
+        Py_INCREF(slot);
+        return slot;
+    }
     return py::cast(d).release().ptr();
 }
+
 PyObject* tpx_py_wrap_optional_dtype(const std::optional<DType>& dt) {
-    return py::cast(dt).release().ptr();
+    if (!dt.has_value()) {
+        Py_RETURN_NONE;
+    }
+    return tpx_py_wrap_dtype(*dt);
 }
+
 PyObject* tpx_py_wrap_optional_device(const std::optional<Device>& d) {
-    return py::cast(d).release().ptr();
+    if (!d.has_value()) {
+        Py_RETURN_NONE;
+    }
+    return tpx_py_wrap_device(*d);
 }
 PyObject* tpx_py_wrap_tuple(const std::tuple<Tensor, Tensor>& t) {
     PyObject* a = wrap_unregistered(std::get<0>(t));

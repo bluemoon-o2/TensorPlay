@@ -261,15 +261,33 @@ struct tpx_py_GilRelease {
     tpx_py_GilRelease& operator=(const tpx_py_GilRelease&) = delete;
 };
 
+// Pure CPython Tensor object layout.  Embedding Tensor directly in the
+// Python instance eliminates pybind11 instance/holder indirection and keeps
+// every Tensor wrapper compact (PyObject_HEAD + 8B Tensor + dict + weakrefs).
+struct TPVariable {
+    PyObject_HEAD
+    Tensor cdata;
+    PyObject* dict;
+    PyObject* weakreflist;
+};
+
 // ---- packing ---------------------------------------------------------------
-void tpx_py_set_tensor_type(PyTypeObject* type);
+PyObject* tpx_py_create_tensor_type(
+    PyObject* module,
+    newfunc tp_new,
+    initproc tp_init,
+    traverseproc tp_traverse,
+    inquiry tp_clear,
+    destructor tp_dealloc);
+PyTypeObject* tpx_py_tensor_type() noexcept;
+bool tpx_py_is_tensor(PyObject* obj) noexcept;
+Tensor* tpx_py_tensor_ptr(PyObject* obj) noexcept;
 PyObject* tpx_py_wrap(const Tensor& t);
 PyObject* tpx_py_wrap(Tensor&& t);
 PyObject* tpx_py_wrap_with_type(Tensor t, PyTypeObject* desired_type);
 void tpx_py_attach_preserved(PyObject* self_obj, const Tensor& t);
 void tpx_py_dealloc_tensor(PyObject* self);
 void tpx_py_swap_tensor_impl(PyObject* first_obj, PyObject* second_obj);
-int tpx_py_install_tensor_init_hooks(PyObject* type_obj);
 PyObject* tpx_py_wrap_optional_tensor(const std::optional<Tensor>& t);
 PyObject* tpx_py_wrap_scalar(const Scalar& s);
 PyObject* tpx_py_wrap_optional_scalar(const std::optional<Scalar>& s);
@@ -290,6 +308,10 @@ PyObject* tpx_py_wrap_optional_symfloatlist(
     const std::optional<std::vector<SymFloat>>& values);
 PyObject* tpx_py_wrap_generator(const Generator& g);
 PyObject* tpx_py_wrap_storage(const Storage& storage);
+void tpx_py_register_dtype_singletons(
+    PyObject* dtype_type,
+    const std::pair<DType, PyObject*>* entries,
+    size_t count);
 PyObject* tpx_py_wrap_dtype(const DType& dt);
 PyObject* tpx_py_wrap_device(const Device& d);
 PyObject* tpx_py_wrap_optional_generator(const std::optional<Generator>& g);

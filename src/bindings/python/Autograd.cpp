@@ -30,13 +30,8 @@
 namespace {
 // Cached tensor PyTypeObject for ns-scale type checks on the custom-function
 // hot path (using a cached CPython tensor type).
-PyTypeObject* g_fast_tensor_type = nullptr;
 inline bool fast_is_tensor(PyObject* obj) {
-    // Cache the registered base class, never the type of the first object
-    // seen: a subclass cached here would reject every plain tensor.
-    if (!g_fast_tensor_type)
-        g_fast_tensor_type = reinterpret_cast<PyTypeObject*>(py::type::of<Tensor>().ptr());
-    return PyObject_TypeCheck(obj, g_fast_tensor_type) != 0;
+    return tensorplay::python_c::tpx_py_is_tensor(obj);
 }
 
 // Requires-grad scan over one Python argument.  A direct tensor is
@@ -1970,8 +1965,8 @@ void init_autograd(py::module_& m) {
                 int idx = 0;
                 auto record_slot = [&](py::handle item) {
                     tensorplay::tpx::OutputSlotMeta m;
-                    if (py::isinstance<Tensor>(item)) {
-                        const Tensor& t = py::cast<const Tensor&>(item);
+                    if (tensorplay::python_c::tpx_py_is_tensor(item.ptr())) {
+                        const Tensor& t = tensorplay::python_c::tpx_py_tensor_cref(item.ptr());
                         m.shape = static_cast<std::vector<int64_t>>(t.shape());
                         m.dtype = t.dtype();
                         m.device_type = t.device().type();
@@ -2000,9 +1995,9 @@ void init_autograd(py::module_& m) {
                     Py_DECREF(non_diff);
                     return found;
                 };
-                if (py::isinstance<Tensor>(outputs)) {
+                if (tensorplay::python_c::tpx_py_is_tensor(outputs.ptr())) {
                     record_slot(outputs);
-                    Tensor& t = py::cast<Tensor&>(outputs);
+                    Tensor& t = tensorplay::python_c::tpx_py_tensor_mref(outputs.ptr());
                     if (isFloatingOrComplexType(t.dtype()) &&
                         !is_marked_non_diff(self.context_ptr(), outputs.ptr())) {
                         tensorplay::tpx::impl::set_requires_grad(t, true);
@@ -2012,8 +2007,8 @@ void init_autograd(py::module_& m) {
                 }
                 for (auto item : outputs.cast<py::sequence>()) {
                     record_slot(item);
-                    if (py::isinstance<Tensor>(item)) {
-                        Tensor& t = py::cast<Tensor&>(item);
+                    if (tensorplay::python_c::tpx_py_is_tensor(item.ptr())) {
+                        Tensor& t = tensorplay::python_c::tpx_py_tensor_mref(item.ptr());
                         if (isFloatingOrComplexType(t.dtype()) &&
                             !is_marked_non_diff(self.context_ptr(), item.ptr())) {
                             tensorplay::tpx::impl::set_requires_grad(t, true);
@@ -2208,8 +2203,8 @@ void init_autograd(py::module_& m) {
             edges.reserve((size_t)n);
             for (Py_ssize_t i = 0; i < n; ++i) {
                 PyObject* item = PyTuple_GET_ITEM(args.ptr(), i);
-                if (py::isinstance<Tensor>(item)) {
-                    const Tensor& t = py::cast<const Tensor&>(item);
+                if (tensorplay::python_c::tpx_py_is_tensor(item)) {
+                    const Tensor& t = tensorplay::python_c::tpx_py_tensor_cref(item);
                     bool rg = t.requires_grad();
                     any_rg |= rg;
                     needs[i] = py::bool_(rg);
@@ -2298,8 +2293,8 @@ void init_autograd(py::module_& m) {
                     // let the Python fallback re-wire if needed.
                     bool nested_rg = false;
                     for (auto inner : py::reinterpret_borrow<py::sequence>(item)) {
-                        if (py::isinstance<Tensor>(inner)
-                            && py::cast<const Tensor&>(inner).requires_grad()) {
+                        if (tensorplay::python_c::tpx_py_is_tensor(inner.ptr())
+                            && tensorplay::python_c::tpx_py_tensor_cref(inner.ptr()).requires_grad()) {
                             nested_rg = true;
                             break;
                         }
@@ -2396,7 +2391,7 @@ void init_autograd(py::module_& m) {
                     metas.push_back(std::move(m));
                     ++idx;
                 };
-                if (py::isinstance<Tensor>(output)) {
+                if (tensorplay::python_c::tpx_py_is_tensor(output.ptr())) {
                     mark(output);
                 } else if (py::isinstance<py::sequence>(output)) {
                     for (auto item : output.cast<py::sequence>()) mark(item);
@@ -2463,8 +2458,8 @@ void init_autograd(py::module_& m) {
                     // Nested containers are rare; mark conservatively.
                     bool nested_rg = false;
                     for (auto inner : py::reinterpret_borrow<py::sequence>(item)) {
-                        if (py::isinstance<Tensor>(inner)
-                            && py::cast<const Tensor&>(inner).requires_grad()) {
+                        if (tensorplay::python_c::tpx_py_is_tensor(inner.ptr())
+                            && tensorplay::python_c::tpx_py_tensor_cref(inner.ptr()).requires_grad()) {
                             nested_rg = true;
                             break;
                         }
@@ -2580,7 +2575,7 @@ void init_autograd(py::module_& m) {
                 metas.push_back(std::move(m));
                 ++idx;
             };
-            if (py::isinstance<Tensor>(output)) {
+            if (tensorplay::python_c::tpx_py_is_tensor(output.ptr())) {
                 mark(output);
             } else if (py::isinstance<py::sequence>(output)) {
                 for (auto item : output.cast<py::sequence>()) mark(item);

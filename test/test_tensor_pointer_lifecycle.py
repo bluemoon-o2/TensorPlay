@@ -209,3 +209,31 @@ def test_pickle_and_setstate_on_inline_tensor_and_parameter():
     assert type(roundtrip) is tp.nn.Parameter
     assert roundtrip.tolist() == [1.5, -2.5, 3.0]
     assert roundtrip.requires_grad is True
+
+
+def test_pure_cpython_tpvariable_layout_and_cached_metadata():
+    t = tp.empty((2, 3), dtype=tp.float32)
+    # Pure CPython heap type directly inheriting from object (no pybind11 base).
+    assert type(t).__mro__ == (tp.Tensor, object)
+    assert sys.getsizeof(t) <= 64
+    assert hash(t) == id(t)
+
+    # Singleton DType and cached immutable Device identity.
+    assert t.dtype is tp.float32
+    assert tp.empty(1, dtype=tp.int64).dtype is tp.int64
+    assert t.device is tp.empty(1).device
+
+    # Custom subclass supports __dict__, weakrefs, and GC cycle collection.
+    class CustomTensor(tp.Tensor):
+        pass
+
+    sub = CustomTensor([1.0, 2.0])
+    assert type(sub) is CustomTensor
+    assert sub.tolist() == [1.0, 2.0]
+    sub.tag = "ok"
+    sub.self_ref = sub
+    w = weakref.ref(sub)
+    assert w() is sub
+    del sub
+    gc.collect()
+    assert w() is None
