@@ -766,11 +766,47 @@ jobs:
           cache: ${{ inputs.rocm == '' && 'pip' || '' }}
           cache-dependency-path: requirements-build.txt
 
+      - name: Create per-job test venv
+        if: ${{ runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/test-venv"
+          echo "$RUNNER_TEMP/test-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Detect preinstalled CUDA toolkit
+        id: cuda-detect
+        if: ${{ inputs.cuda != 'cpu' && runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          want="${{ inputs.cuda_toolkit }}"
+          major_minor="${want%.*}"
+          want_rel="release ${major_minor/./\\.}"
+          search=("/usr/local/cuda-${major_minor}" "/usr/local/cuda")
+          if [[ -n "${TP_TOOLKIT_ROOT:-}" ]]; then
+            search=("${TP_TOOLKIT_ROOT}/cuda-${major_minor}" "${search[@]}")
+          fi
+          for d in "${search[@]}"; do
+            if [[ -x "$d/bin/nvcc" ]] &&
+               "$d/bin/nvcc" --version | grep -q "$want_rel"; then
+              found="$d"
+              break
+            fi
+          done
+          if [[ -n "${found:-}" ]]; then
+            echo "preinstalled=$found" >> "$GITHUB_OUTPUT"
+            echo "CUDA_PATH=$found" >> "$GITHUB_ENV"
+            echo "CUDA_PATH_V${major_minor/./_}=$found" >> "$GITHUB_ENV"
+            echo "$found/bin" >> "$GITHUB_PATH"
+            if [[ -d "$found/lib64" ]]; then
+              echo "LD_LIBRARY_PATH=$found/lib64:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+            fi
+          fi
+
       # Windows CUDA wheels resolve their runtime DLLs (cudart, cublas, ...)
       # from the toolkit's bin directory on PATH; without it the _C extension
       # fails to import on the test runners.
       - uses: jimver/cuda-toolkit@v0.2.36
-        if: ${{ inputs.cuda != 'cpu' }}
+        if: ${{ inputs.cuda != 'cpu' && steps.cuda-detect.outputs.preinstalled == '' }}
         with:
           cuda: ${{ inputs.cuda_toolkit }}
           use-github-cache: 'true'

@@ -451,6 +451,7 @@ jobs:
       python_version: ${{ matrix.python }}
       cuda: ${{ matrix.variant }}
       cuda_toolkit: ${{ matrix.toolkit }}
+      test_matrix: '[{"name":"cuda","test_files":""}]'
       upload_release: ${{ needs.define-wheel-matrix.outputs.release_tag == 'true' }}
       save_cache: false
       checkout_ref: ${{ inputs.build_ref != '' && inputs.build_ref || inputs.tag }}
