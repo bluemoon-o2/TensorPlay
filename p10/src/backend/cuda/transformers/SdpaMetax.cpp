@@ -29,7 +29,32 @@ namespace cuda {
 
 namespace {
 
-// RAII wrappers for libhcFlashAttn C descriptors.
+// Bridge HPCC (hc*) and MACA (mc*) FlashAttention C API spellings.
+#if defined(TP_METAX_IS_HPCC)
+using FaExtendParam_t = hcflashattnExtendParameter_t;
+using FaDataType_t = hcflashattnDataType_t;
+using FaStatus_t = hcflashattnStatus_t;
+using FaStream_t = hcStream_t;
+constexpr FaDataType_t kFaDTypeFp16 = HCFLASHATTN_DATATYPE_FP16;
+constexpr FaDataType_t kFaDTypeBf16 = HCFLASHATTN_DATATYPE_BF16;
+constexpr FaDataType_t kFaDTypeFp32 = HCFLASHATTN_DATATYPE_FP32;
+constexpr FaDataType_t kFaDTypeInt32 = HCFLASHATTN_DATATYPE_INT32;
+constexpr FaDataType_t kFaDTypeInt64 = HCFLASHATTN_DATATYPE_INT64;
+constexpr FaStatus_t kFaStatusSuccess = HCFLASHATTN_STATUS_SUCCESS;
+#else
+using FaExtendParam_t = mcflashattnExtendParameter_t;
+using FaDataType_t = mcflashattnDataType_t;
+using FaStatus_t = mcflashattnStatus_t;
+using FaStream_t = mcStream_t;
+constexpr FaDataType_t kFaDTypeFp16 = MCFLASHATTN_DATATYPE_FP16;
+constexpr FaDataType_t kFaDTypeBf16 = MCFLASHATTN_DATATYPE_BF16;
+constexpr FaDataType_t kFaDTypeFp32 = MCFLASHATTN_DATATYPE_FP32;
+constexpr FaDataType_t kFaDTypeInt32 = MCFLASHATTN_DATATYPE_INT32;
+constexpr FaDataType_t kFaDTypeInt64 = MCFLASHATTN_DATATYPE_INT64;
+constexpr FaStatus_t kFaStatusSuccess = MCFLASHATTN_STATUS_SUCCESS;
+#endif
+
+// RAII wrappers for FlashAttention C descriptors.
 struct FaTensorGuard {
   ::Tensor_t ptr = nullptr;
   explicit FaTensorGuard(::Tensor_t p = nullptr) : ptr(p) {}
@@ -51,8 +76,8 @@ struct FaTensorGuard {
 };
 
 struct FaExtendGuard {
-  hcflashattnExtendParameter_t ptr = nullptr;
-  explicit FaExtendGuard(hcflashattnExtendParameter_t p = nullptr) : ptr(p) {}
+  FaExtendParam_t ptr = nullptr;
+  explicit FaExtendGuard(FaExtendParam_t p = nullptr) : ptr(p) {}
   ~FaExtendGuard() {
     if (ptr != nullptr) release_extend_param(ptr);
   }
@@ -67,16 +92,16 @@ struct FaExtendGuard {
     }
     return *this;
   }
-  hcflashattnExtendParameter_t get() const { return ptr; }
+  FaExtendParam_t get() const { return ptr; }
 };
 
-inline bool to_fa_dtype(DType dt, hcflashattnDataType_t* out) {
+inline bool to_fa_dtype(DType dt, FaDataType_t* out) {
   switch (dt) {
     case DType::Float16:
-      *out = HCFLASHATTN_DATATYPE_FP16;
+      *out = kFaDTypeFp16;
       return true;
     case DType::BFloat16:
-      *out = HCFLASHATTN_DATATYPE_BF16;
+      *out = kFaDTypeBf16;
       return true;
     default:
       return false;
@@ -92,7 +117,7 @@ inline Tensor ensure_last_dim_contiguous(const Tensor& t) {
 // When bhsd=true, input has shape [B, H, S, D] and H/S axes are mapped via
 // strides with zero copy.
 inline FaTensorGuard wrap_4d(const Tensor& t, bool bhsd,
-                             hcflashattnDataType_t dt) {
+                             FaDataType_t dt) {
   if (bhsd) {
     return FaTensorGuard(make_tensor4d(
         const_cast<void*>(t.data_ptr()), dt,
@@ -109,7 +134,7 @@ inline FaTensorGuard wrap_4d(const Tensor& t, bool bhsd,
       static_cast<int>(t.stride(2)), static_cast<int>(t.stride(3))));
 }
 
-inline FaTensorGuard wrap_3d(const Tensor& t, hcflashattnDataType_t dt) {
+inline FaTensorGuard wrap_3d(const Tensor& t, FaDataType_t dt) {
   return FaTensorGuard(make_tensor3d(
       const_cast<void*>(t.data_ptr()), dt,
       static_cast<int>(t.size(0)), static_cast<int>(t.size(1)),
@@ -127,11 +152,11 @@ inline FaTensorGuard wrap_alibi(const std::optional<Tensor>& alibi_opt,
   *storage_keep = a;
   if (a.dim() == 1) {
     return FaTensorGuard(make_contiguous_tensor1d(
-        a.data_ptr(), HCFLASHATTN_DATATYPE_FP32, static_cast<int>(a.size(0))));
+        a.data_ptr(), kFaDTypeFp32, static_cast<int>(a.size(0))));
   }
   if (a.dim() == 2) {
     return FaTensorGuard(make_contiguous_tensor2d(
-        a.data_ptr(), HCFLASHATTN_DATATYPE_FP32, static_cast<int>(a.size(0)),
+        a.data_ptr(), kFaDTypeFp32, static_cast<int>(a.size(0)),
         static_cast<int>(a.size(1))));
   }
   return FaTensorGuard();
@@ -155,7 +180,7 @@ bool fa_sdpa_eligible(const Tensor& query, const Tensor& key,
   if (dropout_p < 0.0 || dropout_p >= 1.0) return false;
   if (query.dim() != 4 || key.dim() != 4 || value.dim() != 4) return false;
 
-  hcflashattnDataType_t dt;
+  FaDataType_t dt;
   if (!to_fa_dtype(query.dtype(), &dt)) return false;
   if (key.dtype() != query.dtype() || value.dtype() != query.dtype()) {
     return false;
@@ -187,7 +212,7 @@ bool run_fa_forward_4d(const Tensor& query_in, const Tensor& key_in,
                        std::optional<double> softcap, bool need_lse,
                        Tensor* out_tensor, Tensor* lse_tensor,
                        Tensor* rng_state_out = nullptr) {
-  hcflashattnDataType_t dt;
+  FaDataType_t dt;
   if (!to_fa_dtype(query_in.dtype(), &dt)) return false;
 
   Tensor q = ensure_last_dim_contiguous(query_in);
@@ -213,10 +238,10 @@ bool run_fa_forward_4d(const Tensor& query_in, const Tensor& key_in,
   FaTensorGuard v_g = wrap_4d(v, bhsd, dt);
   FaTensorGuard o_g = wrap_4d(out, bhsd, dt);
   FaTensorGuard lse_g(make_contiguous_tensor3d(
-      lse.data_ptr(), HCFLASHATTN_DATATYPE_FP32,
+      lse.data_ptr(), kFaDTypeFp32,
       static_cast<int>(B), static_cast<int>(Hq), static_cast<int>(Sq)));
   FaTensorGuard rng_g(make_contiguous_tensor1d(
-      rng.data_ptr(), HCFLASHATTN_DATATYPE_INT64, 2));
+      rng.data_ptr(), kFaDTypeInt64, 2));
 
   Tensor alibi_keep;
   FaTensorGuard alibi_g = wrap_alibi(alibi_slopes, &alibi_keep);
@@ -230,17 +255,17 @@ bool run_fa_forward_4d(const Tensor& query_in, const Tensor& key_in,
   const float sm_scale = static_cast<float>(
       scale.has_value() ? *scale : (1.0 / std::sqrt(static_cast<double>(D))));
   const int w_right = is_causal ? 0 : window_right;
-  hcStream_t stream =
-      reinterpret_cast<hcStream_t>(getCurrentCUDAStream().stream());
+  FaStream_t stream =
+      reinterpret_cast<FaStream_t>(getCurrentCUDAStream().stream());
 
-  const hcflashattnStatus_t st = mha_fwd(
+  const FaStatus_t st = mha_fwd(
       B, Sq, Hq, Sk, Hkv, D,
       q_g.get(), k_g.get(), v_g.get(), o_g.get(),
       alibi_g.get(), /*attn_mask=*/nullptr, lse_g.get(),
       /*p=*/nullptr, rng_g.get(),
       static_cast<float>(dropout_p), sm_scale, is_causal,
       window_left, w_right, stream, ext_g.get());
-  if (st != HCFLASHATTN_STATUS_SUCCESS) {
+  if (st != kFaStatusSuccess) {
     return false;
   }
 
@@ -264,7 +289,7 @@ bool run_fa_backward_4d(const Tensor& grad_out_in, const Tensor& query_in,
                         std::optional<double> softcap,
                         const Tensor* rng_state_in,
                         Tensor* dq_out, Tensor* dk_out, Tensor* dv_out) {
-  hcflashattnDataType_t dt;
+  FaDataType_t dt;
   if (!to_fa_dtype(query_in.dtype(), &dt)) return false;
 
   Tensor go = ensure_last_dim_contiguous(grad_out_in);
@@ -327,17 +352,17 @@ bool run_fa_backward_4d(const Tensor& grad_out_in, const Tensor& query_in,
   FaTensorGuard dk_g = wrap_4d(dk_exp, bhsd, dt);
   FaTensorGuard dv_g = wrap_4d(dv_exp, bhsd, dt);
   FaTensorGuard sd_g(make_contiguous_tensor3d(
-      softmax_d.data_ptr(), HCFLASHATTN_DATATYPE_FP32,
+      softmax_d.data_ptr(), kFaDTypeFp32,
       static_cast<int>(B), static_cast<int>(Hq), static_cast<int>(sq_rounded)));
   FaTensorGuard lse_g(make_contiguous_tensor3d(
-      lse.data_ptr(), HCFLASHATTN_DATATYPE_FP32,
+      lse.data_ptr(), kFaDTypeFp32,
       static_cast<int>(B), static_cast<int>(Hq), static_cast<int>(Sq)));
   FaTensorGuard dq_acc_g(make_contiguous_tensor4d(
-      dq_accum.data_ptr(), HCFLASHATTN_DATATYPE_FP32,
+      dq_accum.data_ptr(), kFaDTypeFp32,
       static_cast<int>(B), static_cast<int>(sq_rounded),
       static_cast<int>(Hq), static_cast<int>(d_rounded)));
   FaTensorGuard rng_g(make_contiguous_tensor1d(
-      rng.data_ptr(), HCFLASHATTN_DATATYPE_INT64, 2));
+      rng.data_ptr(), kFaDTypeInt64, 2));
 
   Tensor alibi_keep;
   FaTensorGuard alibi_g = wrap_alibi(alibi_slopes, &alibi_keep);
@@ -351,10 +376,10 @@ bool run_fa_backward_4d(const Tensor& grad_out_in, const Tensor& query_in,
   const float sm_scale = static_cast<float>(
       scale.has_value() ? *scale : (1.0 / std::sqrt(static_cast<double>(D))));
   const int w_right = is_causal ? 0 : window_right;
-  hcStream_t stream =
-      reinterpret_cast<hcStream_t>(getCurrentCUDAStream().stream());
+  FaStream_t stream =
+      reinterpret_cast<FaStream_t>(getCurrentCUDAStream().stream());
 
-  const hcflashattnStatus_t st = mha_bwd(
+  const FaStatus_t st = mha_bwd(
       B, Sq, Hq, Sk, Hkv, D,
       go_g.get(), q_g.get(), k_g.get(), v_g.get(), o_g.get(),
       sd_g.get(), lse_g.get(),
@@ -362,7 +387,7 @@ bool run_fa_backward_4d(const Tensor& grad_out_in, const Tensor& query_in,
       alibi_g.get(), /*attn_mask=*/nullptr, rng_g.get(),
       static_cast<float>(dropout_p), sm_scale, is_causal,
       window_left, w_right, /*deterministic=*/false, stream, ext_g.get());
-  if (st != HCFLASHATTN_STATUS_SUCCESS) {
+  if (st != kFaStatusSuccess) {
     return false;
   }
 
@@ -483,7 +508,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_metax
   const int w_right = is_causal ? 0 : static_cast<int>(window_size_right.value_or(-1));
   const bool packed = cum_seq_q.has_value() && cum_seq_k.has_value();
 
-  hcflashattnDataType_t dt;
+  FaDataType_t dt;
   if (!return_debug_mask && to_fa_dtype(query.dtype(), &dt) &&
       key.dtype() == query.dtype() && value.dtype() == query.dtype() &&
       dropout_p >= 0.0 && dropout_p < 1.0) {
@@ -541,10 +566,10 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_metax
                                                     : wrap_3d(v, dt);
         FaTensorGuard o_g = wrap_3d(out, dt);
         FaTensorGuard cu_q_g(make_contiguous_tensor1d(
-            cu_q.data_ptr(), HCFLASHATTN_DATATYPE_INT32,
+            cu_q.data_ptr(), kFaDTypeInt32,
             static_cast<int>(cu_q.size(0))));
         FaTensorGuard cu_k_g(make_contiguous_tensor1d(
-            cu_k.data_ptr(), HCFLASHATTN_DATATYPE_INT32,
+            cu_k.data_ptr(), kFaDTypeInt32,
             static_cast<int>(cu_k.size(0))));
 
         Tensor seqk_keep;
@@ -552,18 +577,18 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_metax
         if (seqused_k.has_value() && seqused_k->defined()) {
           seqk_keep = seqused_k->to(DType::Int32).contiguous();
           seqk_g = FaTensorGuard(make_contiguous_tensor1d(
-              seqk_keep.data_ptr(), HCFLASHATTN_DATATYPE_INT32,
+              seqk_keep.data_ptr(), kFaDTypeInt32,
               static_cast<int>(seqk_keep.size(0))));
         }
 
         Tensor alibi_keep;
         FaTensorGuard alibi_g = wrap_alibi(alibi_slopes, &alibi_keep);
         FaTensorGuard lse_g(make_contiguous_tensor3d(
-            lse.data_ptr(), HCFLASHATTN_DATATYPE_FP32,
+            lse.data_ptr(), kFaDTypeFp32,
             static_cast<int>(B), static_cast<int>(Hq),
             static_cast<int>(max_q)));
         FaTensorGuard rng_g(make_contiguous_tensor1d(
-            rng.data_ptr(), HCFLASHATTN_DATATYPE_INT64, 2));
+            rng.data_ptr(), kFaDTypeInt64, 2));
 
         Tensor bt_keep;
         FaExtendGuard ext_g;
@@ -585,10 +610,10 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_metax
         const float sm_scale = static_cast<float>(
             scale.has_value() ? *scale
                               : (1.0 / std::sqrt(static_cast<double>(D))));
-        hcStream_t stream =
-            reinterpret_cast<hcStream_t>(getCurrentCUDAStream().stream());
+        FaStream_t stream =
+            reinterpret_cast<FaStream_t>(getCurrentCUDAStream().stream());
 
-        const hcflashattnStatus_t st = mha_varlen_fwd(
+        const FaStatus_t st = mha_varlen_fwd(
             B, total_q, Hq, total_k, Hkv, D,
             q_g.get(), k_g.get(), v_g.get(), o_g.get(),
             cu_q_g.get(), cu_k_g.get(), seqk_g.get(), alibi_g.get(),
@@ -596,7 +621,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_metax
             static_cast<int>(max_q), static_cast<int>(max_k),
             static_cast<float>(dropout_p), sm_scale, is_causal,
             w_left, w_right, stream, ext_g.get());
-        if (st == HCFLASHATTN_STATUS_SUCCESS) {
+        if (st == kFaStatusSuccess) {
           Tensor unused = Tensor::empty({0}, DType::Float32, query.device());
           Tensor dbg = Tensor::empty({0}, query.dtype(), query.device());
           return {std::move(out), std::move(lse), std::move(rng),
@@ -628,7 +653,7 @@ std::tuple<Tensor, Tensor, Tensor> flash_attention_backward_metax(
   const bool packed = cum_seq_q.defined() && cum_seq_k.defined() &&
                       cum_seq_q.numel() > 0 && cum_seq_k.numel() > 0;
 
-  hcflashattnDataType_t dt;
+  FaDataType_t dt;
   if (grad_out.defined() && to_fa_dtype(query.dtype(), &dt) &&
       key.dtype() == query.dtype() && value.dtype() == query.dtype() &&
       grad_out.dtype() == query.dtype() && out.dtype() == query.dtype() &&
@@ -700,27 +725,27 @@ std::tuple<Tensor, Tensor, Tensor> flash_attention_backward_metax(
         FaTensorGuard dk_g = wrap_3d(dk_exp, dt);
         FaTensorGuard dv_g = wrap_3d(dv_exp, dt);
         FaTensorGuard sd_g(make_contiguous_tensor3d(
-            softmax_d.data_ptr(), HCFLASHATTN_DATATYPE_FP32,
+            softmax_d.data_ptr(), kFaDTypeFp32,
             static_cast<int>(B), static_cast<int>(Hq),
             static_cast<int>(mq_rounded)));
         FaTensorGuard lse_g(make_contiguous_tensor3d(
-            lse.data_ptr(), HCFLASHATTN_DATATYPE_FP32,
+            lse.data_ptr(), kFaDTypeFp32,
             static_cast<int>(B), static_cast<int>(Hq),
             static_cast<int>(max_q)));
         FaTensorGuard dq_acc_g(make_contiguous_tensor3d(
-            dq_accum.data_ptr(), HCFLASHATTN_DATATYPE_FP32,
+            dq_accum.data_ptr(), kFaDTypeFp32,
             static_cast<int>(total_q + 128 * B), static_cast<int>(Hq),
             static_cast<int>(d_rounded)));
         FaTensorGuard cu_q_g(make_contiguous_tensor1d(
-            cu_q.data_ptr(), HCFLASHATTN_DATATYPE_INT32,
+            cu_q.data_ptr(), kFaDTypeInt32,
             static_cast<int>(cu_q.size(0))));
         FaTensorGuard cu_k_g(make_contiguous_tensor1d(
-            cu_k.data_ptr(), HCFLASHATTN_DATATYPE_INT32,
+            cu_k.data_ptr(), kFaDTypeInt32,
             static_cast<int>(cu_k.size(0))));
         Tensor alibi_keep;
         FaTensorGuard alibi_g = wrap_alibi(alibi_slopes, &alibi_keep);
         FaTensorGuard rng_g(make_contiguous_tensor1d(
-            rng.data_ptr(), HCFLASHATTN_DATATYPE_INT64, 2));
+            rng.data_ptr(), kFaDTypeInt64, 2));
 
         FaExtendGuard ext_g;
         if (composite::softcap_active(softcap)) {
@@ -732,10 +757,10 @@ std::tuple<Tensor, Tensor, Tensor> flash_attention_backward_metax(
         const float sm_scale = static_cast<float>(
             scale.has_value() ? *scale
                               : (1.0 / std::sqrt(static_cast<double>(D))));
-        hcStream_t stream =
-            reinterpret_cast<hcStream_t>(getCurrentCUDAStream().stream());
+        FaStream_t stream =
+            reinterpret_cast<FaStream_t>(getCurrentCUDAStream().stream());
 
-        const hcflashattnStatus_t st = mha_varlen_bwd(
+        const FaStatus_t st = mha_varlen_bwd(
             B, total_q, Hq, total_k, Hkv, D,
             go_g.get(), q_g.get(), k_g.get(), v_g.get(), o_g.get(),
             sd_g.get(), lse_g.get(),
@@ -744,7 +769,7 @@ std::tuple<Tensor, Tensor, Tensor> flash_attention_backward_metax(
             static_cast<int>(max_q), static_cast<int>(max_k),
             static_cast<float>(dropout_p), sm_scale, is_causal,
             w_left, w_right, /*deterministic=*/false, stream, ext_g.get());
-        if (st == HCFLASHATTN_STATUS_SUCCESS) {
+        if (st == kFaStatusSuccess) {
           if (is_gqa) {
             const int64_t group = Hq / Hkv;
             Tensor dk = dk_exp.view({total_k, Hkv, group, D})

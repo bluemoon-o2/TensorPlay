@@ -1,4 +1,4 @@
-// Ragged grouped GEMM backed by MetaX / HPCC hctlassExGroupGemmBasic.
+// Ragged grouped GEMM backed by MetaX / HPCC tlassEx GroupGemmBasic.
 //
 // Replaces the per-group BLAS fallback with a single persistent grouped GEMM
 // launch covering all expert groups on Mars / MetaX tensor cores.  Supports
@@ -12,7 +12,11 @@
 #include "Tensor.h"
 
 #include <cuda_runtime.h>
+#if defined(TP_METAX_IS_HPCC)
 #include <hctlassEx.h>
+#else
+#include <mctlassEx.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -25,30 +29,72 @@ namespace cuda {
 
 namespace {
 
-inline bool to_tlassex_dtype(DType dt, hctlassExDataType* out) {
+#if defined(TP_METAX_IS_HPCC)
+using TlassExHandle_t = hctlassExHandle_t;
+using TlassExDataType = hctlassExDataType;
+using TlassExDesc_t = hctlassExDesc_t;
+using TlassExGroupMatrixLayout_t = hctlassExGroupMatrixLayout_t;
+using TlassExGroupGemmDesc_t = hctlassExGroupGemmDesc_t;
+using TlassExOrder_t = hctlassExOrder_t;
+using TlassExGroupGemmAlgo_t = hctlassExGroupGemmAlgo_t;
+using TlassExStatus = hctlassExStatus;
+using TlassExStream_t = hcStream_t;
+constexpr TlassExDataType kTlassExFp16 = HCTLASS_EX_DATATYPE_FP16;
+constexpr TlassExDataType kTlassExBf16 = HCTLASS_EX_DATATYPE_BF16;
+constexpr TlassExDataType kTlassExFp32 = HCTLASS_EX_DATATYPE_FP32;
+constexpr TlassExStatus kTlassExSuccess = HCTLASS_EX_STATUS_SUCCESS;
+constexpr TlassExOrder_t kTlassExRowMajor = HCTLASS_EX_ORDER_ROW_MAJOR;
+constexpr TlassExOrder_t kTlassExColMajor = HCTLASS_EX_ORDER_COLUMN_MAJOR;
+constexpr auto kTlassExLayoutOrder = HCTLASS_EX_MATRIX_LAYOUT_ORDER;
+constexpr TlassExGroupGemmAlgo_t kTlassExAlgoDefault =
+    HCTLASS_EX_GROUP_GEMM_ALGO_DEFAULT;
+#define TP_TLASSEX_CALL(fn) hctlassEx##fn
+#else
+using TlassExHandle_t = mctlassExHandle_t;
+using TlassExDataType = mctlassExDataType;
+using TlassExDesc_t = mctlassExDesc_t;
+using TlassExGroupMatrixLayout_t = mctlassExGroupMatrixLayout_t;
+using TlassExGroupGemmDesc_t = mctlassExGroupGemmDesc_t;
+using TlassExOrder_t = mctlassExOrder_t;
+using TlassExGroupGemmAlgo_t = mctlassExGroupGemmAlgo_t;
+using TlassExStatus = mctlassExStatus;
+using TlassExStream_t = mcStream_t;
+constexpr TlassExDataType kTlassExFp16 = MCTLASS_EX_DATATYPE_FP16;
+constexpr TlassExDataType kTlassExBf16 = MCTLASS_EX_DATATYPE_BF16;
+constexpr TlassExDataType kTlassExFp32 = MCTLASS_EX_DATATYPE_FP32;
+constexpr TlassExStatus kTlassExSuccess = MCTLASS_EX_STATUS_SUCCESS;
+constexpr TlassExOrder_t kTlassExRowMajor = MCTLASS_EX_ORDER_ROW_MAJOR;
+constexpr TlassExOrder_t kTlassExColMajor = MCTLASS_EX_ORDER_COLUMN_MAJOR;
+constexpr auto kTlassExLayoutOrder = MCTLASS_EX_MATRIX_LAYOUT_ORDER;
+constexpr TlassExGroupGemmAlgo_t kTlassExAlgoDefault =
+    MCTLASS_EX_GROUP_GEMM_ALGO_DEFAULT;
+#define TP_TLASSEX_CALL(fn) mctlassEx##fn
+#endif
+
+inline bool to_tlassex_dtype(DType dt, TlassExDataType* out) {
   switch (dt) {
     case DType::Float16:
-      *out = HCTLASS_EX_DATATYPE_FP16;
+      *out = kTlassExFp16;
       return true;
     case DType::BFloat16:
-      *out = HCTLASS_EX_DATATYPE_BF16;
+      *out = kTlassExBf16;
       return true;
     case DType::Float32:
-      *out = HCTLASS_EX_DATATYPE_FP32;
+      *out = kTlassExFp32;
       return true;
     default:
       return false;
   }
 }
 
-hctlassExHandle_t get_tlassex_handle(int device_idx) {
+TlassExHandle_t get_tlassex_handle(int device_idx) {
   static std::mutex mu;
-  static std::unordered_map<int, hctlassExHandle_t> handles;
+  static std::unordered_map<int, TlassExHandle_t> handles;
   std::lock_guard<std::mutex> lock(mu);
   auto it = handles.find(device_idx);
   if (it != handles.end()) return it->second;
-  hctlassExHandle_t h = nullptr;
-  if (hctlassExHandleCreate(&h) != HCTLASS_EX_STATUS_SUCCESS || h == nullptr) {
+  TlassExHandle_t h = nullptr;
+  if (TP_TLASSEX_CALL(HandleCreate)(&h) != kTlassExSuccess || h == nullptr) {
     return nullptr;
   }
   handles.emplace(device_idx, h);
@@ -65,7 +111,7 @@ bool try_grouped_gemm_tensor_op(const Tensor& self, const Tensor& mat2,
   if (!self.defined() || !mat2.defined() || !out.defined()) return false;
   if (self.dim() != 2 || mat2.dim() != 3 || out.dim() != 2) return false;
 
-  hctlassExDataType dt;
+  TlassExDataType dt;
   if (!to_tlassex_dtype(self.dtype(), &dt)) return false;
   if (mat2.dtype() != self.dtype() || out.dtype() != self.dtype()) return false;
 
@@ -78,7 +124,7 @@ bool try_grouped_gemm_tensor_op(const Tensor& self, const Tensor& mat2,
     return false;
   }
 
-  // Obtain host group end offsets (required by hctlassExGroupGemmCreateDesc).
+  // Obtain host group end offsets (required by GroupGemmCreateDesc).
   std::vector<int64_t> host_ends;
   const int64_t* ends = ends_host;
   if (ends == nullptr) {
@@ -111,7 +157,7 @@ bool try_grouped_gemm_tensor_op(const Tensor& self, const Tensor& mat2,
   if (!out.is_contiguous()) return false;
 
   const int dev_idx = a_buf.device().index();
-  hctlassExHandle_t handle = get_tlassex_handle(dev_idx);
+  TlassExHandle_t handle = get_tlassex_handle(dev_idx);
   if (handle == nullptr) return false;
 
   const size_t elem_bytes = a_buf.itemsize();
@@ -160,7 +206,7 @@ bool try_grouped_gemm_tensor_op(const Tensor& self, const Tensor& mat2,
   }
 
   cudaStream_t cu_stream = getCurrentCUDAStream().stream();
-  hcStream_t stream = reinterpret_cast<hcStream_t>(cu_stream);
+  TlassExStream_t stream = reinterpret_cast<TlassExStream_t>(cu_stream);
 
   // Zero trailing rows past the last offset if any.
   const int64_t covered = std::clamp<int64_t>(prev_end, 0, m_total);
@@ -179,7 +225,7 @@ bool try_grouped_gemm_tensor_op(const Tensor& self, const Tensor& mat2,
   const size_t ptr_bytes = static_cast<size_t>(active_groups) * sizeof(void*);
   const size_t prob_bytes =
       static_cast<size_t>(active_groups * 3) * sizeof(int);
-  const int64_t ws_bytes = hctlassExGetGroupGemmWorkspace(active_groups);
+  const int64_t ws_bytes = TP_TLASSEX_CALL(GetGroupGemmWorkspace)(active_groups);
   const size_t aligned_ptr_bytes = (ptr_bytes + 63) & ~size_t(63);
   const size_t aligned_prob_bytes = (prob_bytes + 63) & ~size_t(63);
   const size_t total_scratch =
@@ -208,59 +254,60 @@ bool try_grouped_gemm_tensor_op(const Tensor& self, const Tensor& mat2,
     return false;
   }
 
-  hctlassExDesc_t desc = nullptr;
-  hctlassExGroupMatrixLayout_t lay_a = nullptr, lay_b = nullptr, lay_c = nullptr;
-  hctlassExGroupGemmDesc_t grp_desc = nullptr;
+  TlassExDesc_t desc = nullptr;
+  TlassExGroupMatrixLayout_t lay_a = nullptr, lay_b = nullptr, lay_c = nullptr;
+  TlassExGroupGemmDesc_t grp_desc = nullptr;
 
   auto cleanup = [&]() {
-    if (grp_desc) hctlassExGroupGemmDestroyDesc(grp_desc);
-    if (lay_c) hctlassExGroupMatrixLayoutDestroy(lay_c);
-    if (lay_b) hctlassExGroupMatrixLayoutDestroy(lay_b);
-    if (lay_a) hctlassExGroupMatrixLayoutDestroy(lay_a);
-    if (desc) hctlassExDestroyDesc(desc);
+    if (grp_desc) TP_TLASSEX_CALL(GroupGemmDestroyDesc)(grp_desc);
+    if (lay_c) TP_TLASSEX_CALL(GroupMatrixLayoutDestroy)(lay_c);
+    if (lay_b) TP_TLASSEX_CALL(GroupMatrixLayoutDestroy)(lay_b);
+    if (lay_a) TP_TLASSEX_CALL(GroupMatrixLayoutDestroy)(lay_a);
+    if (desc) TP_TLASSEX_CALL(DestroyDesc)(desc);
   };
 
   const int g_int = static_cast<int>(active_groups);
-  if (hctlassExCreateDesc(&desc) != HCTLASS_EX_STATUS_SUCCESS ||
-      hctlassExGroupMatrixLayoutCreate(&lay_a, dt, row_a.data(), col_a.data(),
-                                       ld_a.data(), g_int) !=
-          HCTLASS_EX_STATUS_SUCCESS ||
-      hctlassExGroupMatrixLayoutCreate(&lay_b, dt, row_b.data(), col_b.data(),
-                                       ld_b.data(), g_int) !=
-          HCTLASS_EX_STATUS_SUCCESS ||
-      hctlassExGroupMatrixLayoutCreate(&lay_c, dt, row_c.data(), col_c.data(),
-                                       ld_c.data(), g_int) !=
-          HCTLASS_EX_STATUS_SUCCESS) {
+  if (TP_TLASSEX_CALL(CreateDesc)(&desc) != kTlassExSuccess ||
+      TP_TLASSEX_CALL(GroupMatrixLayoutCreate)(&lay_a, dt, row_a.data(), col_a.data(),
+                                               ld_a.data(), g_int) !=
+          kTlassExSuccess ||
+      TP_TLASSEX_CALL(GroupMatrixLayoutCreate)(&lay_b, dt, row_b.data(), col_b.data(),
+                                               ld_b.data(), g_int) !=
+          kTlassExSuccess ||
+      TP_TLASSEX_CALL(GroupMatrixLayoutCreate)(&lay_c, dt, row_c.data(), col_c.data(),
+                                               ld_c.data(), g_int) !=
+          kTlassExSuccess) {
     cleanup();
     return false;
   }
 
-  const hctlassExOrder_t row_major = HCTLASS_EX_ORDER_ROW_MAJOR;
-  const hctlassExOrder_t b_order =
-      b_col ? HCTLASS_EX_ORDER_COLUMN_MAJOR : HCTLASS_EX_ORDER_ROW_MAJOR;
-  hctlassExGroupMatrixLayoutSetAttribute(
-      lay_a, HCTLASS_EX_MATRIX_LAYOUT_ORDER, &row_major, sizeof(row_major));
-  hctlassExGroupMatrixLayoutSetAttribute(
-      lay_b, HCTLASS_EX_MATRIX_LAYOUT_ORDER, &b_order, sizeof(b_order));
-  hctlassExGroupMatrixLayoutSetAttribute(
-      lay_c, HCTLASS_EX_MATRIX_LAYOUT_ORDER, &row_major, sizeof(row_major));
+  const TlassExOrder_t row_major = kTlassExRowMajor;
+  const TlassExOrder_t b_order = b_col ? kTlassExColMajor : kTlassExRowMajor;
+  TP_TLASSEX_CALL(GroupMatrixLayoutSetAttribute)(
+      lay_a, kTlassExLayoutOrder, &row_major, sizeof(row_major));
+  TP_TLASSEX_CALL(GroupMatrixLayoutSetAttribute)(
+      lay_b, kTlassExLayoutOrder, &b_order, sizeof(b_order));
+  TP_TLASSEX_CALL(GroupMatrixLayoutSetAttribute)(
+      lay_c, kTlassExLayoutOrder, &row_major, sizeof(row_major));
 
   const bool use_tf32 =
       (self.dtype() == DType::Float32) && globalContext().allowTF32CuBLAS();
-  if (hctlassExGroupGemmCreateDesc(&grp_desc, problem_sizes.data(), dev_probs,
-                                   use_tf32) != HCTLASS_EX_STATUS_SUCCESS) {
+  if (TP_TLASSEX_CALL(GroupGemmCreateDesc)(&grp_desc, problem_sizes.data(), dev_probs,
+                                           use_tf32) != kTlassExSuccess) {
     cleanup();
     return false;
   }
 
-  const hctlassExGroupGemmAlgo_t algo = HCTLASS_EX_GROUP_GEMM_ALGO_DEFAULT;
-  const hctlassExStatus st = hctlassExGroupGemmBasic(
+  const TlassExGroupGemmAlgo_t algo = kTlassExAlgoDefault;
+  const TlassExStatus st = TP_TLASSEX_CALL(GroupGemmBasic)(
       handle, desc, dev_ptrs_a, lay_a, dev_ptrs_b, lay_b, dev_ptrs_c, lay_c,
       grp_desc, &algo, ws_ptr,
       static_cast<size_t>(ws_bytes > 0 ? ws_bytes : 0), stream);
   cleanup();
-  return st == HCTLASS_EX_STATUS_SUCCESS;
+  return st == kTlassExSuccess;
 }
+
+#undef TP_TLASSEX_CALL
 
 }  // namespace cuda
 }  // namespace tensorplay

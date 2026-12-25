@@ -159,6 +159,12 @@ Tensor rrelu_with_noise_backward_kernel_cuda(const Tensor& grad_output, const Te
 // destinations needing a resize or a cast, go back through the allocating
 // form.
 
+Tensor& relu_out_cuda(const Tensor& self, Tensor& out) {
+    if (isQuantizedType(self.dtype()) || isComplexType(self.dtype()))
+        return write_out(out, relu_kernel_cuda(self));
+    return unary_float_op_kernel_out(self, out, ReluFunctor());
+}
+
 Tensor& relu6_out_cuda(const Tensor& self, Tensor& out) {
     if (isQuantizedType(self.dtype()) || isComplexType(self.dtype()))
         return write_out(out, relu6_kernel_cuda(self));
@@ -212,6 +218,7 @@ TENSORPLAY_LIBRARY_IMPL(CUDA, PointwiseKernels) {
     m.impl("rrelu_with_noise_", rrelu_with_noise__cuda);
     m.impl("rrelu_with_noise_backward", rrelu_with_noise_backward_kernel_cuda);
     m.impl("glu_backward.grad_input", glu_backward_grad_input_cuda);
+    m.impl("relu.out", relu_out_cuda);
     m.impl("relu6.out", relu6_out_cuda);
     m.impl("hardswish.out", hardswish_out_cuda);
     m.impl("hardsigmoid.out", hardsigmoid_out_cuda);
