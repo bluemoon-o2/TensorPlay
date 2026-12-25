@@ -697,7 +697,17 @@ Tensor grouped_mm_cuda(const Tensor& self, const Tensor& mat2,
   const bool needs_grad =
       GradMode::is_enabled() && (self.requires_grad() || mat2.requires_grad());
   if (needs_grad) {
-    // Differentiable composite: dispatcher primitives record inner nodes.
+    // Route through the dedicated CUDA autograd wrapper registered by tpx so
+    // forward AND backward run via persistent device-scheduled grouped GEMM
+    // with zero D2H synchronization (and remain CUDA-graph capturable).
+    static const OperatorHandle ag_handle =
+        Dispatcher::singleton().findHandle("_grouped_mm_autograd_cuda");
+    if (ag_handle && ag_handle.getKernel(DispatchKey::CUDA)) {
+      return DispatchStub<Tensor, const Tensor&, const Tensor&,
+                          const Tensor&>::call(ag_handle, DispatchKey::CUDA,
+                                               self, mat2, offs_c);
+    }
+    // Fallback if tpx autograd registration is unavailable.
     if (!host_validated) validate_host();
     std::vector<Tensor> parts;
     parts.reserve(G + 1);
@@ -758,6 +768,121 @@ Tensor grouped_mm_cuda(const Tensor& self, const Tensor& mat2,
     }
   }
   return out;
+}
+
+// Forward-only CUDA grouped GEMM (ignores GradMode so GroupedMmBackward's
+// forward wrapper can invoke the fast device-scheduled kernel directly).
+Tensor grouped_mm_forward_cuda(const Tensor& self, const Tensor& mat2,
+                               const Tensor& offs) {
+  const bool prev_grad = GradMode::is_enabled();
+  GradMode::set_enabled(false);
+  try {
+    Tensor out = grouped_mm_cuda(self, mat2, offs);
+    GradMode::set_enabled(prev_grad);
+    return out;
+  } catch (...) {
+    GradMode::set_enabled(prev_grad);
+    throw;
+  }
+}
+
+// Zero-D2H-sync CUDA grouped GEMM backward:
+//   dSelf[start:end] = grad_out[start:end] @ mat2[g]^T   (RowMajor @ ColMajor)
+//   dMat2[g]         = self[start:end]^T @ grad_out[start:end] (ColMajor @ RowMajor)
+std::tuple<Tensor, Tensor> grouped_mm_backward_cuda(
+    const Tensor& grad_out, const Tensor& self, const Tensor& mat2,
+    const Tensor& offs, bool need_self, bool need_mat2) {
+  if (!need_self && !need_mat2) {
+    return std::make_tuple(Tensor(), Tensor());
+  }
+  const int64_t M = grad_out.size(0);
+  const int64_t N = grad_out.size(1);
+  const int64_t G = offs.size(0);
+  const int64_t K = need_mat2 ? self.size(1) : mat2.size(1);
+  Tensor offs_c = offs.is_contiguous() ? offs : offs.contiguous();
+  Tensor grad_out_c = grad_out.is_contiguous() ? grad_out : grad_out.contiguous();
+  Tensor self_c = (need_mat2 && self.defined())
+                      ? (self.is_contiguous() ? self : self.contiguous())
+                      : Tensor();
+
+  std::vector<unsigned char> hoff;
+  std::vector<int64_t> ends(static_cast<size_t>(G));
+  bool host_loaded = false;
+  auto ensure_host_offs = [&]() {
+    if (host_loaded) return;
+    const int64_t nbytes = G * (offs_c.dtype() == DType::Int32 ? 4 : 8);
+    hoff.resize(static_cast<size_t>(nbytes));
+    if (offs_c.device().type() != DeviceType::CUDA) {
+      std::memcpy(hoff.data(), offs_c.data_ptr(), static_cast<size_t>(nbytes));
+    } else {
+      cudaStream_t cur = getCurrentCUDAStream().stream();
+      TP_CUDA_CHECK(cudaMemcpyAsync(hoff.data(), offs_c.data_ptr(), nbytes,
+                                    cudaMemcpyDeviceToHost, cur));
+      TP_CUDA_CHECK(cudaStreamSynchronize(cur));
+    }
+    for (int64_t g = 0; g < G; ++g) {
+      int64_t e = offs_c.dtype() == DType::Int32
+                      ? static_cast<int64_t>(
+                            reinterpret_cast<const int32_t*>(hoff.data())[g])
+                      : reinterpret_cast<const int64_t*>(hoff.data())[g];
+      ends[static_cast<size_t>(g)] = std::max<int64_t>(0, std::min<int64_t>(e, M));
+    }
+    host_loaded = true;
+  };
+
+  Tensor grad_self;
+  if (need_self) {
+    grad_self = Tensor::empty({M, K}, grad_out.dtype(), grad_out.device());
+    if (M == 0 || K == 0 || G == 0) {
+      if (M > 0 && K > 0) zero_matmul_output_cuda(grad_self);
+    } else {
+      // mat2.transpose(1, 2) is [G, N, K] backed by [G, K, N]: zero-copy
+      // ColumnMajor B in try_grouped_gemm_tensor_op!
+      Tensor mat2_t = mat2.transpose(1, 2);
+      const int64_t row_est = G > 0 ? (M + G - 1) / G : M;
+      if (!try_grouped_gemm_tensor_op(grad_out_c, mat2_t, offs_c, grad_self,
+                                      nullptr, row_est)) {
+        ensure_host_offs();
+        zero_matmul_output_cuda(grad_self);
+        int64_t start = 0;
+        for (int64_t g = 0; g < G; ++g) {
+          const int64_t end = ends[static_cast<size_t>(g)];
+          if (end > start) {
+            Tensor go_s = grad_out_c.slice(0, start, end);
+            Tensor w_t = mat2_t.select(0, g);
+            Tensor gs_s = grad_self.slice(0, start, end);
+            gemm_impl(go_s, w_t, gs_s, 1.0, 0.0, nullptr);
+          }
+          start = end;
+        }
+      }
+    }
+  }
+
+  Tensor grad_mat2;
+  if (need_mat2) {
+    grad_mat2 = Tensor::empty({G, K, N}, grad_out.dtype(), grad_out.device());
+    if (G == 0 || K == 0 || N == 0 || M == 0) {
+      if (G > 0 && K > 0 && N > 0) zero_matmul_output_cuda(grad_mat2);
+    } else if (!try_grouped_gemm_dw_tensor_op(self_c, grad_out_c, offs_c,
+                                              grad_mat2, nullptr)) {
+      ensure_host_offs();
+      zero_matmul_output_cuda(grad_mat2);
+      int64_t start = 0;
+      for (int64_t g = 0; g < G; ++g) {
+        const int64_t end = ends[static_cast<size_t>(g)];
+        if (end > start) {
+          Tensor s_t = self_c.slice(0, start, end).transpose(0, 1);
+          Tensor go_s = grad_out_c.slice(0, start, end);
+          Tensor gw_g = grad_mat2.select(0, g);
+          gemm_impl(s_t, go_s, gw_g, 1.0, 0.0, nullptr);
+        }
+        start = end;
+      }
+    }
+  }
+
+  return std::make_tuple(std::move(grad_self), std::move(grad_mat2));
 }
 
 std::tuple<Tensor, Tensor> sdpa_math_cuda(
@@ -938,6 +1063,8 @@ TENSORPLAY_LIBRARY_IMPL(CUDA, AttentionRopeKernels) {
   m.impl("_native_multi_head_attention", native_multi_head_attention_cuda);
   m.impl("_fused_sdp_choice", fused_sdp_choice_cuda);
   m.impl("grouped_mm", grouped_mm_cuda);
+  m.impl("_grouped_mm_forward_cuda", grouped_mm_forward_cuda);
+  m.impl("_grouped_mm_backward_cuda", grouped_mm_backward_cuda);
   m.impl("rotary_embedding", rotary_embedding_cuda);
   m.impl("rotary_embedding_backward", rotary_embedding_backward_cuda);
   m.impl("fused_rope", fused_rope_cuda);

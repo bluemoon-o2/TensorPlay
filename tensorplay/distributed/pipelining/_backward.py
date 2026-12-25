@@ -7,6 +7,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from typing import Any, Callable
 
 import tensorplay as tp
+from tensorplay.autograd.graph import GradientEdge
 from ..tensor import DTensor
 
 from ._debug import map_debug_info
@@ -194,7 +195,13 @@ def _register_prehook(node: Any, hook: Callable[[Any], Any]) -> _HookHandle:
                 return grad_inputs
             return hook(grad_inputs)
 
-        register(callback)
+        native_handle = register(callback)
+        if native_handle is not None and hasattr(native_handle, "remove"):
+            def remove_native() -> None:
+                remove()
+                native_handle.remove()
+
+            return _HookHandle(remove_native)
         return _HookHandle(remove)
 
     register = getattr(node, "add_pre_hook", None)
@@ -292,21 +299,12 @@ def stage_backward_input(
 
     reverse_edges_dict = construct_reverse_graph(output_nodes)
     param_groups = get_param_groups(input_nodes, weight_nodes, reverse_edges_dict)
-    deferred_weights: set[int] = set()
     handles: list[_HookHandle] = []
     try:
         for param_group in param_groups:
             intermediates = list(param_group["intermediates"])
             param_group["intermediates"] = intermediates
-            group_weights = tuple(
-                weight_node_by_id[id(node)]
-                for node in param_group["params"]
-                if id(node) in weight_node_by_id
-            )
-            param_group["_deferred_outputs"] = tuple(valid_outputs)
-            param_group["_deferred_output_grads"] = tuple(valid_output_grads)
-            param_group["_deferred_weights"] = group_weights
-            deferred_weights.update(id(weight) for weight in group_weights)
+            param_group["grads"] = None
             for index, intermediate in enumerate(intermediates):
                 handles.append(
                     _register_prehook(
@@ -328,12 +326,16 @@ def stage_backward_input(
         for value, gradient in zip(input_values, dinputs, strict=True):
             _accumulate_grad(value, gradient)
 
-        if not deferred_weights:
-            for value in stage_outputs:
-                if isinstance(value, DTensor):
-                    value = value.to_local()
-                if isinstance(value, tp.Tensor):
+        # Release output-side graph state immediately; weight gradients will
+        # resume directly from the recorded intermediate GradientEdges.
+        for value in stage_outputs:
+            if isinstance(value, DTensor):
+                value = value.to_local()
+            if isinstance(value, tp.Tensor):
+                try:
                     value.detach_()
+                except RuntimeError:
+                    pass
         return dinputs, param_groups
     except Exception as exc:
         raise RuntimeError(
@@ -353,26 +355,73 @@ def stage_backward_weight(
     retain_graph: bool = False,
 ) -> tuple[Any, ...]:
     weight_values = tuple(weights)
-    weight_grads = tuple(getattr(weight, "grad", None) for weight in weight_values)
+    grad_acc_to_weight: dict[Any, tuple[Any, int]] = {}
+    weight_grads: list[Any] = []
+    for index, weight in enumerate(weight_values):
+        grad_acc = _get_grad_fn_or_grad_acc(weight)
+        if grad_acc is not None:
+            grad_acc_to_weight[grad_acc] = (weight, index)
+        weight_grads.append(getattr(weight, "grad", None))
+
     groups = list(param_groups)
     for group_index, param_group in enumerate(groups):
-        outputs = tuple(param_group.pop("_deferred_outputs", ()))
-        output_grads = tuple(param_group.pop("_deferred_output_grads", ()))
-        group_weights = tuple(param_group.pop("_deferred_weights", ()))
-        if outputs and group_weights:
-            keep_graph = retain_graph or group_index + 1 < len(groups)
-            dweights = _autograd_grad_for_inputs(
-                outputs,
-                group_weights,
-                output_grads,
-                retain_graph=keep_graph,
-                allow_unused=True,
-            )
-            for weight, gradient in zip(group_weights, dweights, strict=True):
-                _accumulate_grad(weight, gradient)
-        param_group.pop("grads", None)
-        param_group.pop("intermediates", None)
-    return weight_grads
+        intermediates = param_group.get("intermediates") or ()
+        recorded_grads = param_group.get("grads") or ()
+        valid_edges: list[GradientEdge] = []
+        valid_grad_outputs: list[Any] = []
+
+        for grads_tuple, intermediate in zip(recorded_grads, intermediates):
+            if grads_tuple is None:
+                continue
+            for slot_idx, grad in enumerate(grads_tuple):
+                if grad is not None:
+                    valid_edges.append(GradientEdge(intermediate, slot_idx))
+                    valid_grad_outputs.append(grad)
+
+        # Clamp saved grads on multi-intermediate groups so ancestor nodes do
+        # not double-count gradients arriving via descendant intermediates.
+        handles: list[_HookHandle] = []
+        try:
+            if len(intermediates) > 1:
+                for grads_tuple, intermediate in zip(
+                    recorded_grads, intermediates, strict=True
+                ):
+                    if grads_tuple is not None:
+                        handles.append(
+                            _register_prehook(
+                                intermediate,
+                                lambda _grad_outputs, sg=grads_tuple: sg,
+                            )
+                        )
+
+            param_group.pop("intermediates", None)
+
+            if valid_edges:
+                group_params = list(param_group["params"])
+                weights_edges = tuple(GradientEdge(w, 0) for w in group_params)
+                keep_graph = retain_graph or group_index + 1 < len(groups)
+                dweights = tp.autograd.grad(
+                    valid_edges,
+                    weights_edges,
+                    grad_outputs=valid_grad_outputs,
+                    retain_graph=keep_graph,
+                    allow_unused=True,
+                )
+                param_group.pop("grads", None)
+
+                for grad_acc, dw in zip(group_params, dweights, strict=True):
+                    entry = grad_acc_to_weight.get(grad_acc)
+                    if entry is None:
+                        continue
+                    weight, idx = entry
+                    _accumulate_grad(weight, dw)
+                    weight_grads[idx] = getattr(weight, "grad", None)
+            else:
+                param_group.pop("grads", None)
+        finally:
+            for handle in handles:
+                handle.remove()
+    return tuple(weight_grads)
 
 
 def stage_backward(

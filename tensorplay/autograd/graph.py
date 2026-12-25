@@ -13,14 +13,16 @@ import functools
 import threading
 from collections import defaultdict
 from contextlib import contextmanager
-from typing import Callable, Literal, Optional, Sequence
+from typing import Any, Callable, Literal, NamedTuple, Optional, Sequence
 
 import tensorplay
 import tensorplay._C._autograd as _native_autograd
 
 __all__ = [
+    "GradientEdge",
     "Node",
     "disable_saved_tensors_hooks",
+    "get_gradient_edge",
     "increment_version",
     "register_multi_grad_hook",
     "saved_tensors_hooks",
@@ -30,6 +32,27 @@ __all__ = [
 # Every backward node the Python graph can observe.  The C++ nodes are the
 # same objects the engine walks; ``Node`` is the type for isinstance checks.
 Node = tensorplay._C.Node
+
+
+class GradientEdge(NamedTuple):
+    """Represents a specific input slot on a backward :class:`Node`."""
+
+    node: Any
+    output_nr: int
+
+
+def get_gradient_edge(tensor) -> GradientEdge:
+    """Return the :class:`GradientEdge` identifying ``tensor`` in the autograd graph."""
+    if not tensor.requires_grad:
+        raise RuntimeError(
+            "It is not possible to get the gradient edge for a Tensor that does not require grad."
+        )
+    if tensor.grad_fn is not None:
+        return GradientEdge(tensor.grad_fn, int(getattr(tensor, "_output_nr", 0)))
+    edges = _native_autograd.collect_next_edges(tensor)
+    if not edges or edges[0][0] is None:
+        raise RuntimeError("Could not determine gradient edge for tensor")
+    return GradientEdge(edges[0][0], int(edges[0][1]))
 
 # Active (pack_fn, unpack_fn) pairs, innermost last.  The pair captured at
 # save time travels with the node's context so unpack works post-exit.

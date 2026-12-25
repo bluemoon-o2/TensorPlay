@@ -85,6 +85,15 @@ bool try_grouped_gemm_tensor_op(const Tensor& self, const Tensor& mat2,
                                 const int64_t* ends_host,
                                 int64_t max_group_rows);
 
+// Ragged grouped GEMM weight-gradient fast path: computes
+// grad_mat2[g] = self[start_g:end_g]^T @ grad_out[start_g:end_g] for all G
+// groups in one persistent tensor-op / SIMT grouped GEMM without host reads
+// of `offs`.  `grad_mat2` is zero-initialized asynchronously so empty groups
+// receive exact zeros.  Returns false if outside the kernel envelope.
+bool try_grouped_gemm_dw_tensor_op(const Tensor& self, const Tensor& grad_out,
+                                   const Tensor& offs, Tensor& grad_mat2,
+                                   const int64_t* ends_host);
+
 // Zero-fill used for empty-K GEMM outputs.
 Tensor& zero_matmul_output_cuda(Tensor& output);
 

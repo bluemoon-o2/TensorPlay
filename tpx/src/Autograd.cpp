@@ -1,5 +1,7 @@
 #include "Autograd.h"
+#include "Dispatcher.h"
 #include "ForwardFallback.h"
+#include "SavedVariable.h"
 #include "TensorImpl.h"
 #include "AccumulateGrad.h"
 #include "Engine.h"
@@ -1166,5 +1168,130 @@ Tensor to(const Tensor& self, Device device, DType dtype, bool non_blocking, boo
     return record_conversion(self, std::move(result));
 }
 
+#ifdef USE_CUDA
+namespace {
+
+struct GroupedMmBackward : public Node {
+    SavedVariable self_saved_;
+    SavedVariable mat2_saved_;
+    SavedVariable offs_saved_;
+    bool self_needed_;
+    bool mat2_needed_;
+
+    GroupedMmBackward(const Tensor& self, const Tensor& mat2, const Tensor& offs,
+                      bool self_needed, bool mat2_needed)
+        : self_saved_(mat2_needed ? self : Tensor()),
+          mat2_saved_(self_needed ? mat2 : Tensor()),
+          offs_saved_(offs),
+          self_needed_(self_needed),
+          mat2_needed_(mat2_needed) {}
+
+    std::string name() const override { return "GroupedMmBackward"; }
+
+    size_t num_inputs() const override { return 1; }
+
+    void release_variables() override {
+        self_saved_.reset_data();
+        mat2_saved_.reset_data();
+        offs_saved_.reset_data();
+    }
+
+    variable_list apply(variable_list&& inputs) override {
+        if (inputs.empty() || !inputs[0].defined()) {
+            return {Tensor(), Tensor()};
+        }
+        const Tensor& grad_out = inputs[0];
+        const bool need_self = self_needed_ && should_compute_output(0);
+        const bool need_mat2 = mat2_needed_ && should_compute_output(1);
+        if (!need_self && !need_mat2) {
+            return {Tensor(), Tensor()};
+        }
+        Tensor self_val = need_mat2 ? self_saved_.unpack() : Tensor();
+        Tensor mat2_val = need_self ? mat2_saved_.unpack() : Tensor();
+        Tensor offs_val = offs_saved_.unpack();
+
+        // Preserve double-backward differentiability when create_graph=True.
+        if (GradMode::is_enabled() &&
+            (grad_out.requires_grad() ||
+             (need_self && mat2_val.defined() && mat2_val.requires_grad()) ||
+             (need_mat2 && self_val.defined() && self_val.requires_grad()))) {
+            Tensor grad_self;
+            if (need_self) {
+                grad_self = ops::grouped_mm(grad_out, ops::transpose(mat2_val, 1, 2), offs_val);
+            }
+            Tensor grad_mat2;
+            if (need_mat2) {
+                // Compute dW via differentiable per-group mm only when higher-order grad is requested.
+                const int64_t G = mat2_val.defined() ? mat2_val.size(0) : offs_val.size(0);
+                const int64_t K = self_val.size(1);
+                const int64_t N = grad_out.size(1);
+                const int64_t M = self_val.size(0);
+                Tensor offs_cpu = offs_val.to(Device(DeviceType::CPU), DType::Int64).contiguous();
+                const int64_t* op = static_cast<const int64_t*>(offs_cpu.data_ptr());
+                std::vector<Tensor> gw_parts;
+                gw_parts.reserve(static_cast<size_t>(G));
+                int64_t start = 0;
+                for (int64_t g = 0; g < G; ++g) {
+                    const int64_t end = std::max<int64_t>(start, std::min<int64_t>(op[g], M));
+                    if (end > start) {
+                        Tensor s_g = ops::narrow(self_val, 0, start, end - start);
+                        Tensor go_g = ops::narrow(grad_out, 0, start, end - start);
+                        gw_parts.push_back(ops::mm(ops::transpose(s_g, 0, 1), go_g));
+                    } else {
+                        gw_parts.push_back(ops::zeros({K, N}, self_val.dtype(),
+                                                      self_val.device(), false, false));
+                    }
+                    start = end;
+                }
+                grad_mat2 = ops::stack(gw_parts, 0);
+            }
+            return {std::move(grad_self), std::move(grad_mat2)};
+        }
+
+        // Fast zero-D2H-sync CUDA grouped GEMM backward for both dSelf and dMat2.
+        static const OperatorHandle bwd_handle =
+            Dispatcher::singleton().findHandle("_grouped_mm_backward_cuda");
+        auto [grad_self, grad_mat2] = DispatchStub<
+            std::tuple<Tensor, Tensor>,
+            const Tensor&, const Tensor&, const Tensor&, const Tensor&,
+            bool, bool>::call(bwd_handle, DispatchKey::CUDA,
+                              grad_out, self_val, mat2_val, offs_val,
+                              need_self, need_mat2);
+        return {std::move(grad_self), std::move(grad_mat2)};
+    }
+};
+
+Tensor grouped_mm_autograd_cuda(const Tensor& self, const Tensor& mat2,
+                                const Tensor& offs) {
+    static const OperatorHandle fwd_handle =
+        Dispatcher::singleton().findHandle("_grouped_mm_forward_cuda");
+    Tensor out = DispatchStub<Tensor, const Tensor&, const Tensor&,
+                              const Tensor&>::call(
+        fwd_handle, DispatchKey::CUDA, self, mat2, offs);
+    const bool req_self = self.requires_grad();
+    const bool req_mat2 = mat2.requires_grad();
+    const bool requires_grad =
+        GradMode::is_enabled() && !InferenceMode::is_enabled() &&
+        (req_self || req_mat2) && !autograd_dispatch_excluded();
+    if (requires_grad) {
+        auto grad_fn = std::make_shared<GroupedMmBackward>(
+            self, mat2, offs, req_self, req_mat2);
+        grad_fn->add_next_edge_list(collect_next_edges(self, mat2));
+        impl::set_requires_grad(out, true);
+        impl::set_grad_fn(out, std::move(grad_fn));
+    }
+    return out;
+}
+
+} // namespace
+#endif // USE_CUDA
+
 } // namespace tpx
+
+#ifdef USE_CUDA
+TENSORPLAY_LIBRARY_IMPL(CUDA, GroupedMmAutogradCUDA) {
+    m.impl("_grouped_mm_autograd_cuda", &tpx::grouped_mm_autograd_cuda);
+}
+#endif
+
 } // namespace tensorplay

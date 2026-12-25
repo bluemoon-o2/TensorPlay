@@ -433,6 +433,131 @@ bool run_simt_grouped_gemm(const Tensor& offs_dev, const void* a_ptr,
         n_dim, sm_count, stream);
 }
 
+// Weight-gradient grouped GEMM descriptors: group g computes
+// grad_mat2[g] (K x N) = self[start:end]^T (K x rows) @ grad_out[start:end] (rows x N).
+// self is row-major [M, K], so self[start:end]^T is ColumnMajor [K, rows] with lda=K.
+// grad_out is RowMajor [rows, N] with ldb=N; grad_mat2[g] is RowMajor [K, N] with ldd=N.
+// Empty groups (rows == 0) emit GemmCoord(0, 0, 0) so the persistent scheduler
+// skips them cleanly and relies on the async zero-fill of grad_mat2.
+template <typename ElementT, typename OffsetT>
+__global__ void build_grouped_dw_meta_kernel(
+    char* meta, MetaLayout layout, const OffsetT* offs, int64_t groups,
+    int64_t m_total, const ElementT* self_base, const ElementT* grad_out_base,
+    ElementT* d_base, int64_t k_dim, int64_t n_dim) {
+    const int64_t g = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (g >= groups) return;
+    int64_t start = g ? int64_t(offs[g - 1]) : 0;
+    int64_t end = int64_t(offs[g]);
+    start = start < 0 ? 0 : (start > m_total ? m_total : start);
+    end = end < 0 ? 0 : (end > m_total ? m_total : end);
+    const int64_t rows = end > start ? end - start : 0;
+    reinterpret_cast<GemmCoord*>(meta + layout.problem_sizes)[g] =
+        rows > 0 ? GemmCoord(int(k_dim), int(n_dim), int(rows))
+                 : GemmCoord(0, 0, 0);
+    reinterpret_cast<const ElementT**>(meta + layout.ptr_a)[g] =
+        self_base + start * k_dim;
+    reinterpret_cast<const ElementT**>(meta + layout.ptr_b)[g] =
+        grad_out_base + start * n_dim;
+    reinterpret_cast<ElementT**>(meta + layout.ptr_c)[g] =
+        d_base + g * k_dim * n_dim;
+    reinterpret_cast<ElementT**>(meta + layout.ptr_d)[g] =
+        d_base + g * k_dim * n_dim;
+    reinterpret_cast<int64_t*>(meta + layout.lda)[g] = k_dim;
+    reinterpret_cast<int64_t*>(meta + layout.ldb)[g] = n_dim;
+    reinterpret_cast<int64_t*>(meta + layout.ldc)[g] = n_dim;
+    reinterpret_cast<int64_t*>(meta + layout.ldd)[g] = n_dim;
+}
+
+template <typename ElementT, int TbM, int TbN, int TbK,
+          int WarpM, int WarpN, int WarpK>
+struct HalfGroupedGemmDw {
+    using Kernel = typename cutlass::gemm::kernel::DefaultGemmGrouped<
+        ElementT, cutlass::layout::ColumnMajor, cutlass::ComplexTransform::kNone,
+        8, ElementT, cutlass::layout::RowMajor,
+        cutlass::ComplexTransform::kNone, 8, ElementT,
+        cutlass::layout::RowMajor, float, cutlass::arch::OpClassTensorOp,
+        cutlass::arch::Sm80, cutlass::gemm::GemmShape<TbM, TbN, TbK>,
+        cutlass::gemm::GemmShape<WarpM, WarpN, WarpK>,
+        cutlass::gemm::GemmShape<16, 8, 16>,
+        cutlass::epilogue::thread::LinearCombination<ElementT, 8, float, float>,
+        cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,
+        3>::GemmKernel;
+    using Gemm = cutlass::gemm::device::GemmGrouped<Kernel>;
+};
+
+struct TF32GroupedGemmDw {
+    using Kernel = typename cutlass::gemm::kernel::DefaultGemmGrouped<
+        float, cutlass::layout::ColumnMajor, cutlass::ComplexTransform::kNone, 4,
+        float, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 4,
+        float, cutlass::layout::RowMajor, float, cutlass::arch::OpClassTensorOp,
+        cutlass::arch::Sm80, cutlass::gemm::GemmShape<128, 64, 16>,
+        cutlass::gemm::GemmShape<64, 32, 16>, cutlass::gemm::GemmShape<16, 8, 8>,
+        cutlass::epilogue::thread::LinearCombination<float, 4, float, float>,
+        cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 3,
+        cutlass::gemm::kernel::GroupScheduleMode::kDeviceOnly,
+        cutlass::arch::OpMultiplyAddFastF32>::GemmKernel;
+    using Gemm = cutlass::gemm::device::GemmGrouped<Kernel>;
+};
+
+template <int TbM, int TbN, int TbK, int WarpM, int WarpN, int WarpK>
+struct SimtGroupedGemmDw {
+    using Kernel = typename cutlass::gemm::kernel::DefaultGemmGrouped<
+        float, cutlass::layout::ColumnMajor, cutlass::ComplexTransform::kNone, 1,
+        float, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 1,
+        float, cutlass::layout::RowMajor, float, cutlass::arch::OpClassSimt,
+        cutlass::arch::Sm80, cutlass::gemm::GemmShape<TbM, TbN, TbK>,
+        cutlass::gemm::GemmShape<WarpM, WarpN, WarpK>,
+        cutlass::gemm::GemmShape<1, 1, 1>,
+        cutlass::epilogue::thread::LinearCombination<float, 1, float, float>,
+        cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 3,
+        cutlass::gemm::kernel::GroupScheduleMode::kDeviceOnly>::GemmKernel;
+    using Gemm = cutlass::gemm::device::GemmGrouped<Kernel>;
+};
+
+template <typename Gemm, typename ElementT>
+bool run_grouped_dw_config(const Tensor& offs_dev, const void* self_ptr,
+                           const void* grad_out_ptr, void* d_ptr,
+                           const int64_t* ends_host, int64_t groups,
+                           int64_t m_total, int64_t k_dim, int64_t n_dim,
+                           int tb_m, int tb_n, int sm_count,
+                           cudaStream_t stream) {
+    int64_t active_groups = groups;
+    if (ends_host) {
+        active_groups = 0;
+        int64_t start = 0;
+        for (int64_t g = 0; g < groups; ++g) {
+            if (ends_host[g] > start) ++active_groups;
+            start = ends_host[g];
+        }
+    }
+    const int64_t tiles =
+        active_groups * ((k_dim + tb_m - 1) / tb_m) * ((n_dim + tb_n - 1) / tb_n);
+    if (tiles == 0) return true;
+    MetaLayout layout = meta_layout(groups);
+    Tensor meta =
+        Tensor::empty({layout.total}, DType::UInt8, Device(DeviceType::CUDA));
+    char* meta_base = static_cast<char*>(meta.data_ptr());
+    const int blocks = static_cast<int>((groups + 255) / 256);
+    if (offs_dev.dtype() == DType::Int32) {
+        build_grouped_dw_meta_kernel<ElementT, int32_t><<<blocks, 256, 0, stream>>>(
+            meta_base, layout, static_cast<const int32_t*>(offs_dev.data_ptr()),
+            groups, m_total, static_cast<const ElementT*>(self_ptr),
+            static_cast<const ElementT*>(grad_out_ptr),
+            static_cast<ElementT*>(d_ptr), k_dim, n_dim);
+    } else {
+        build_grouped_dw_meta_kernel<ElementT, int64_t><<<blocks, 256, 0, stream>>>(
+            meta_base, layout, static_cast<const int64_t*>(offs_dev.data_ptr()),
+            groups, m_total, static_cast<const ElementT*>(self_ptr),
+            static_cast<const ElementT*>(grad_out_ptr),
+            static_cast<ElementT*>(d_ptr), k_dim, n_dim);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    const int threadblock_count = static_cast<int>(std::min(
+        tiles, int64_t(sm_count) * grouped_gemm_max_active<Gemm>()));
+    return launch_grouped_gemm<Gemm, ElementT>(meta, layout, groups,
+                                               threadblock_count, stream);
+}
+
 #endif  // !USE_ROCM
 
 }  // namespace
@@ -552,6 +677,104 @@ bool try_grouped_gemm_tensor_op(const Tensor& self, const Tensor& mat2,
                               float>(
         offs_dev, a_ptr, b_ptr, d_ptr, ends_host, groups, m_total, k_dim,
         n_dim, /*b_col=*/false, 128, 64, sm_count, stream);
+#endif  // !USE_ROCM
+}
+
+bool try_grouped_gemm_dw_tensor_op(const Tensor& self, const Tensor& grad_out,
+                                   const Tensor& offs, Tensor& grad_mat2,
+                                   const int64_t* ends_host) {
+#if defined(USE_ROCM)
+    (void)self;
+    (void)grad_out;
+    (void)offs;
+    (void)grad_mat2;
+    (void)ends_host;
+    return false;
+#else
+    const int64_t groups = grad_mat2.size(0);
+    const int64_t m_total = self.size(0);
+    const int64_t k_dim = self.size(1);
+    const int64_t n_dim = grad_out.size(1);
+    if (groups == 0 || k_dim == 0 || n_dim == 0) return true;
+
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    int cc_major = 0, sm_count = 0, smem_optin = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(
+        &cc_major, cudaDevAttrComputeCapabilityMajor, dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(
+        &sm_count, cudaDevAttrMultiProcessorCount, dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(
+        &smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+    if (cc_major < 8) return false;
+
+    const DType dt = self.dtype();
+    const bool is_f32 = dt == DType::Float32;
+    const bool f32_tensor_op =
+        is_f32 && tensorplay::globalContext().allowTF32CuBLAS();
+    if (dt != DType::Float16 && dt != DType::BFloat16 && !is_f32)
+        return false;
+    const int64_t align = f32_tensor_op ? 4 : (is_f32 ? 1 : 8);
+    if ((k_dim % align) != 0 || (n_dim % align) != 0) return false;
+    if (m_total > INT32_MAX || k_dim > INT32_MAX || n_dim > INT32_MAX)
+        return false;
+
+    Tensor a = self.is_contiguous() ? self : self.contiguous();
+    Tensor b = grad_out.is_contiguous() ? grad_out : grad_out.contiguous();
+    if (!offs.is_contiguous() || !grad_mat2.is_contiguous()) return false;
+    const Device out_dev = a.device();
+    Tensor offs_dev;
+    if (offs.device().type() == DeviceType::CUDA) {
+        if (offs.device().index() != out_dev.index()) return false;
+        offs_dev = offs;
+    } else {
+        offs_dev = offs.to(out_dev);
+    }
+
+    cudaStream_t stream = getCurrentCUDAStream().stream();
+    // Pre-zero output asynchronously so empty groups (GemmCoord(0,0,0)) keep
+    // exact zeros with no host synchronization.
+    zero_matmul_output_cuda(grad_mat2);
+
+    const void* self_ptr = a.data_ptr();
+    const void* grad_out_ptr = b.data_ptr();
+    void* d_ptr = grad_mat2.data_ptr();
+
+    if (dt == DType::Float16 || dt == DType::BFloat16) {
+        auto launch_half = [&](auto tag) -> bool {
+            using ElT = decltype(tag);
+            using Big = HalfGroupedGemmDw<ElT, 128, 128, 32, 64, 64, 32>;
+            using Small = HalfGroupedGemmDw<ElT, 64, 64, 32, 32, 32, 32>;
+            if (k_dim >= 64 && n_dim >= 64 &&
+                int(sizeof(typename Big::Kernel::SharedStorage)) <= smem_optin) {
+                return run_grouped_dw_config<typename Big::Gemm, ElT>(
+                    offs_dev, self_ptr, grad_out_ptr, d_ptr, ends_host,
+                    groups, m_total, k_dim, n_dim, 128, 128, sm_count, stream);
+            }
+            if (int(sizeof(typename Small::Kernel::SharedStorage)) > smem_optin)
+                return false;
+            return run_grouped_dw_config<typename Small::Gemm, ElT>(
+                offs_dev, self_ptr, grad_out_ptr, d_ptr, ends_host,
+                groups, m_total, k_dim, n_dim, 64, 64, sm_count, stream);
+        };
+        if (dt == DType::Float16) return launch_half(cutlass::half_t{});
+        return launch_half(cutlass::bfloat16_t{});
+    }
+    if (is_f32 && !f32_tensor_op) {
+        using Big = SimtGroupedGemmDw<128, 128, 8, 64, 64, 8>;
+        using Small = SimtGroupedGemmDw<64, 128, 8, 32, 32, 8>;
+        if (k_dim >= 64 && n_dim >= 64) {
+            return run_grouped_dw_config<typename Big::Gemm, float>(
+                offs_dev, self_ptr, grad_out_ptr, d_ptr, ends_host,
+                groups, m_total, k_dim, n_dim, 128, 128, sm_count, stream);
+        }
+        return run_grouped_dw_config<typename Small::Gemm, float>(
+            offs_dev, self_ptr, grad_out_ptr, d_ptr, ends_host,
+            groups, m_total, k_dim, n_dim, 64, 128, sm_count, stream);
+    }
+    return run_grouped_dw_config<TF32GroupedGemmDw::Gemm, float>(
+        offs_dev, self_ptr, grad_out_ptr, d_ptr, ends_host,
+        groups, m_total, k_dim, n_dim, 128, 64, sm_count, stream);
 #endif  // !USE_ROCM
 }
 

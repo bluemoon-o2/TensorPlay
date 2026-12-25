@@ -23,11 +23,18 @@ from .grad_mode import (
 
 from .function import Function, NestedIOFunction
 from .variable import Variable
-from .graph import save_on_cpu, saved_tensor_hooks as saved_tensors_hooks
+from .graph import (
+    GradientEdge,
+    get_gradient_edge,
+    save_on_cpu,
+    saved_tensor_hooks as saved_tensors_hooks,
+)
 from . import forward_ad
 from .._C._autograd import (
     backward as _backward,
     grad as _grad,
+    _backward_edges,
+    _grad_edges,
     is_anomaly_enabled,
     is_anomaly_check_nan_enabled,
     is_inference_mode_enabled,
@@ -71,7 +78,7 @@ _ShapeorNestedShape = Union[_size, Sequence[_size], tensorplay.Tensor]
 def _as_tuple(value, length=None):
     if value is None:
         return (None,) * length if length is not None else None
-    if isinstance(value, tensorplay.Tensor):
+    if isinstance(value, (tensorplay.Tensor, GradientEdge)):
         return (value,)
     return tuple(value)
 
@@ -83,8 +90,20 @@ def _make_grads(outputs, grads, is_grads_batched=False):
         )
     result = []
     for index, (output, grad_output) in enumerate(zip(outputs, grads)):
+        if isinstance(output, GradientEdge):
+            if grad_output is None:
+                raise RuntimeError(
+                    "grad_outputs must be explicitly specified when differentiating GradientEdge outputs"
+                )
+            if not isinstance(grad_output, tensorplay.Tensor):
+                raise TypeError(
+                    "gradients can be either Tensors or None, but got "
+                    + type(grad_output).__name__
+                )
+            result.append(grad_output)
+            continue
         if not isinstance(output, tensorplay.Tensor):
-            raise TypeError("outputs must contain tensorplay.Tensor values")
+            raise TypeError("outputs must contain tensorplay.Tensor or GradientEdge values")
         if grad_output is None:
             if output.requires_grad:
                 if output.numel() != 1:
@@ -132,8 +151,8 @@ def _make_grads(outputs, grads, is_grads_batched=False):
 
 
 def _inputs_tuple(inputs, caller):
-    """The tensors named by ``inputs``: one tensor, a sequence, or a dict's values."""
-    if isinstance(inputs, tensorplay.Tensor):
+    """The tensors or gradient edges named by ``inputs``."""
+    if isinstance(inputs, (tensorplay.Tensor, GradientEdge)):
         return (inputs,)
     if type(inputs) is dict:
         return tuple(inputs.values())
@@ -143,6 +162,18 @@ def _inputs_tuple(inputs, caller):
             f"{type(inputs).__name__}. Other Mapping types are not supported."
         )
     return tuple(inputs)
+
+
+def _to_gradient_edge(item, *, retain_nonleaf: bool = False) -> GradientEdge:
+    if isinstance(item, GradientEdge):
+        return item
+    if isinstance(item, tensorplay.Tensor):
+        if retain_nonleaf and item.grad_fn is not None:
+            item.retain_grad()
+        return get_gradient_edge(item)
+    raise TypeError(
+        f"Expected Tensor or GradientEdge, got {type(item).__name__}"
+    )
 
 
 def backward(
@@ -185,6 +216,27 @@ def backward(
     grad_tuple = _make_grads(outputs, grad_tuple)
     if retain_graph is None:
         retain_graph = create_graph
+    has_edges = any(isinstance(o, GradientEdge) for o in outputs) or (
+        inputs_tuple is not None
+        and any(isinstance(i, GradientEdge) for i in inputs_tuple)
+    )
+    if has_edges:
+        out_edges = [_to_gradient_edge(o) for o in outputs]
+        in_edges = (
+            [_to_gradient_edge(i, retain_nonleaf=True) for i in inputs_tuple]
+            if inputs_tuple is not None
+            else []
+        )
+        _backward_edges(
+            [e.node for e in out_edges],
+            [int(e.output_nr) for e in out_edges],
+            list(grad_tuple),
+            retain_graph,
+            create_graph,
+            [e.node for e in in_edges],
+            [int(e.output_nr) for e in in_edges],
+        )
+        return
     _backward(outputs, grad_tuple, retain_graph, create_graph, inputs_tuple)
 
 
@@ -259,7 +311,47 @@ def grad(
     grad_outputs = _make_grads(
         outputs, _as_tuple(grad_outputs, len(outputs)), is_grads_batched
     )
-    if is_grads_batched:
+    has_edges = any(isinstance(o, GradientEdge) for o in outputs) or any(
+        isinstance(i, GradientEdge) for i in inputs_tuple
+    )
+    if has_edges:
+        out_edges = [_to_gradient_edge(o) for o in outputs]
+        in_edges = [_to_gradient_edge(i) for i in inputs_tuple]
+        root_nodes = [e.node for e in out_edges]
+        root_nrs = [int(e.output_nr) for e in out_edges]
+        target_nodes = [e.node for e in in_edges]
+        target_nrs = [int(e.output_nr) for e in in_edges]
+        if is_grads_batched:
+            unused: set[int] = set()
+
+            def vjp_edges(*batch):
+                got = _grad_edges(
+                    root_nodes, root_nrs, list(batch),
+                    target_nodes, target_nrs,
+                    retain_graph, create_graph, allow_unused,
+                )
+                filled = []
+                for index, (g, inp) in enumerate(zip(got, inputs_tuple)):
+                    if g is None:
+                        unused.add(index)
+                        if isinstance(inp, tensorplay.Tensor):
+                            g = tensorplay.zeros_like(inp)
+                        else:
+                            raise RuntimeError(
+                                "Cannot use is_grads_batched=True with an unused GradientEdge input"
+                            )
+                    filled.append(g)
+                return tuple(filled)
+
+            result = tensorplay.vmap(vjp_edges)(*grad_outputs)
+            result = tuple(None if i in unused else r for i, r in enumerate(result))
+        else:
+            result = _grad_edges(
+                root_nodes, root_nrs, list(grad_outputs),
+                target_nodes, target_nrs,
+                retain_graph, create_graph, allow_unused,
+            )
+    elif is_grads_batched:
         # One vector-Jacobian product per entry of the batch dimension.  An
         # unused input has no gradient in any of them; vmap cannot return
         # None, so its slot is filled while batching and emptied after.
