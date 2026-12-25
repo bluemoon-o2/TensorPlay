@@ -156,20 +156,25 @@ def _parse_to_args(args, kwargs):
 def _is_tracing_tensor(tensor) -> bool:
     if tensor is None:
         return False
-    if getattr(tensor, "is_meta", False):
-        return True
     tname = type(tensor).__name__
     if tname in ("FakeTensor", "Proxy", "_ProxyTensor", "FunctionalTensor"):
         return True
+    compiler_mod = getattr(tp, "compiler", None)
+    is_compiling = getattr(compiler_mod, "is_compiling", None) if compiler_mod is not None else None
+    if callable(is_compiling) and is_compiling():
+        return True
+    try:
+        from tensorplay.graph import _utils as _graph_state
+
+        if getattr(_graph_state, "_TRACE_DEPTH", 0) > 0:
+            return True
+    except Exception:
+        pass
     graph_mod = getattr(tp, "graph", None)
     graph_utils = getattr(graph_mod, "_utils", None) if graph_mod is not None else None
     if graph_utils is not None and getattr(graph_utils, "_TRACE_DEPTH", 0) > 0:
         return True
-    compiler_mod = getattr(tp, "compiler", None)
-    is_compiling = getattr(compiler_mod, "is_compiling", None) if compiler_mod is not None else None
-    if is_compiling is not None and is_compiling():
-        return True
-    return False
+    return bool(getattr(tensor, "is_meta", False))
 
 
 def _out_dtype_code(dtype) -> int:
@@ -1635,9 +1640,9 @@ class Int4Tensor(QuantizedWeightTensor):
     def _unpack_cpu_from(qdata: Tensor, N: int, K: int) -> Tensor:
         columns = _cpu_int4_columns()
         flat = qdata.reshape(-1)
-        result = tp.empty((N, K), dtype=tp.int32, device=qdata.device)
         blocks = (N + columns - 1) // columns
         aligned_capability = columns in (32, 64)
+        chunks = []
         for block in range(blocks):
             first = block * columns
             width = min(columns, N - first)
@@ -1652,8 +1657,10 @@ class Int4Tensor(QuantizedWeightTensor):
                 block_codes = tp.cat([low, high], dim=0)
             else:
                 block_codes = tp.stack([low, high], dim=1).reshape(width, K)
-            result.narrow(0, first, width).copy_(block_codes)
-        return result
+            chunks.append(block_codes)
+        if not chunks:
+            return tp.empty((0, K), dtype=tp.int32, device=qdata.device)
+        return tp.cat(chunks, dim=0)
 
     def _unpack_codes(self) -> Tensor:
         N, K = self._base_shape
@@ -1716,7 +1723,8 @@ class Int4Tensor(QuantizedWeightTensor):
         batch = tuple(input.shape[:-1])
         K = self._base_shape[1]
         x = input.reshape(-1, K)
-        if input.dtype in _KERNEL_DTYPES and input.device == self.device:
+        tracing = _is_tracing_tensor(input) or _is_tracing_tensor(self._qdata)
+        if not tracing and input.dtype in _KERNEL_DTYPES and input.device == self.device:
             sz = self._scale
             if sz.dtype != input.dtype:
                 sz = sz.to(input.dtype)
@@ -2271,12 +2279,25 @@ class Float8Tensor(QuantizedWeightTensor):
         N = self._base_shape[0]
         tracing = _is_tracing_tensor(input) or _is_tracing_tensor(self._qdata)
         if self.dynamic_activation:
+            x = input.reshape(-1, K)
+            out_dtype = input.dtype if input.dtype in _KERNEL_DTYPES else tp.float32
+            if tracing:
+                fp8_max = float(tp.finfo(self.fp8_dtype).max)
+                x_f = x.to(tp.float32)
+                sa = (x_f.abs().amax(dim=-1, keepdim=True) / fp8_max).clamp(min=1e-12)
+                qa = (x_f / sa).clamp(-fp8_max, fp8_max).to(self.fp8_dtype)
+                qa_deq = qa.to(tp.float32) * sa
+                w_deq = self._qdata.to(tp.float32) * self._scale.reshape(N, 1).to(
+                    tp.float32
+                )
+                out = (qa_deq @ w_deq.t()).to(out_dtype)
+                if bias is not None:
+                    out = out + bias.to(out_dtype)
+                return out.reshape(*batch, N)
             from tensorplay.ao.quantization.float8 import _quantize_fp8_rowwise
 
-            x = input.reshape(-1, K)
             qa, sa = _quantize_fp8_rowwise(x, self.fp8_dtype)
-            out_dtype = input.dtype if input.dtype in _KERNEL_DTYPES else tp.float32
-            if not tracing and input.device.type == "cuda":
+            if input.device.type == "cuda":
                 cache = self._fast_cache
                 w_t = cache.get("w_t")
                 if w_t is None or w_t.device != self._qdata.device:
@@ -2290,13 +2311,13 @@ class Float8Tensor(QuantizedWeightTensor):
                     qa, w_t, sa.reshape(-1, 1), sb, bias, None, out_dtype, False
                 )
                 return out.reshape(*batch, N)
-            w_t = self._qdata.t().contiguous()
+            w_t = self._qdata.contiguous().t()
             out = tp.nn.functional.scaled_mm(
                 qa,
                 w_t,
                 sa.reshape(-1, 1),
                 "rowwise",
-                self._scale.reshape(N, 1).to(tp.float32),
+                self._scale.reshape(1, N).to(tp.float32),
                 "rowwise",
                 bias=bias,
                 output_dtype=out_dtype,
