@@ -17,18 +17,27 @@ from .mesh_sbp import (
     SBPPolicy,
     SBPSplit,
     estimate_reshard_cycles,
+    sbp_from_dtensor_placements,
+    sbp_to_dtensor_placements,
     select_optimal_matmul_sharding,
 )
 from .pattern_elevation import (
+    MatchedMoEBlock,
     MatchedSwiGLUBlock,
+    MatchedTransformerLayer,
+    match_moe_graph_module,
     match_swiglu_graph_module,
+    match_transformer_layer_graph_module,
     try_elevate_megakernel,
 )
 from .program_dag import (
+    ConcurrentProgramExecutor,
+    PDLLaunchSpec,
     ProgramNode,
     assign_critical_path_streams,
     compute_program_ancestors,
     maximum_antichain_weight,
+    plan_pdl_launch_schedule,
     verify_joint_resources,
 )
 from .program_graph import ExecutionTier, ProgramPlan, plan_execution_program
@@ -56,13 +65,17 @@ from .transformer_paged_w4a16 import (
 )
 
 __all__ = [
+    "ConcurrentProgramExecutor",
     "DistributedTensorLayout",
     "ExecutionTier",
     "HierarchyLevel",
+    "MatchedMoEBlock",
     "MatchedSwiGLUBlock",
+    "MatchedTransformerLayer",
     "MegakernelLaunchInfo",
     "MeshPlacement",
     "MoELayerConfig",
+    "PDLLaunchSpec",
     "PersistentBatchedDecodeMLP",
     "PersistentDecodeMLP",
     "PersistentDecodeMLP_FP8",
@@ -87,12 +100,17 @@ __all__ = [
     "dequantize_w4a16",
     "estimate_reshard_cycles",
     "fused_swiglu_gemm",
+    "match_moe_graph_module",
     "match_swiglu_graph_module",
+    "match_transformer_layer_graph_module",
     "maximum_antichain_weight",
     "plan_execution_program",
+    "plan_pdl_launch_schedule",
     "quantize_fp8_rowwise",
     "quantize_pack_w4a16",
     "quantize_pack_w4a16_3d",
+    "sbp_from_dtensor_placements",
+    "sbp_to_dtensor_placements",
     "select_optimal_matmul_sharding",
     "try_elevate_megakernel",
     "verify_joint_resources",

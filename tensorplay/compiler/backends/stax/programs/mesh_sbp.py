@@ -93,6 +93,38 @@ class MeshPlacement:
             levels=(HierarchyLevel.BLOCK, HierarchyLevel.BLOCK),
         )
 
+    @classmethod
+    def from_device_mesh(
+        cls,
+        device_mesh: Any,
+        *,
+        topology: DeviceTopology | None = None,
+    ) -> MeshPlacement:
+        """Lift a TensorPlay distributed ``DeviceMesh`` into a unified ``Chip x CTA`` mesh."""
+        from ..target_registry import detect_active_target
+
+        topo = topology or detect_active_target().topology
+        mesh_shape = tuple(int(d) for d in getattr(device_mesh, "shape", ()))
+        if not mesh_shape:
+            mesh_shape = (1,)
+        raw_names = getattr(device_mesh, "mesh_dim_names", None)
+        if raw_names and len(raw_names) == len(mesh_shape):
+            chip_names = tuple(str(n)[0] if str(n) else f"c{i}" for i, n in enumerate(raw_names))
+        elif len(mesh_shape) == 1:
+            chip_names = ("c",)
+        else:
+            chip_names = tuple("n" if i == 0 else "c" for i in range(len(mesh_shape)))
+        chip_levels = tuple(
+            HierarchyLevel.NODE if (len(mesh_shape) > 1 and i == 0) else HierarchyLevel.CHIP
+            for i in range(len(mesh_shape))
+        )
+        by, bx = topo.default_cooperative_grid()
+        return cls(
+            shape=(*mesh_shape, by, bx),
+            axis_names=(*chip_names, "y", "x"),
+            levels=(*chip_levels, HierarchyLevel.BLOCK, HierarchyLevel.BLOCK),
+        )
+
 
 @dataclass(frozen=True)
 class SBPBroadcast:
@@ -127,6 +159,44 @@ class SBPExclusive:
 
 
 SBPPolicy = SBPBroadcast | SBPSplit | SBPPartial | SBPExclusive
+
+
+def sbp_from_dtensor_placements(placements: Sequence[Any]) -> tuple[SBPPolicy, ...]:
+    """Convert TensorPlay ``DTensor`` placements (``Shard``/``Replicate``/``Partial``) to SBP."""
+    from tensorplay.distributed.tensor.placement_types import Partial, Replicate, Shard
+
+    out: list[SBPPolicy] = []
+    for p in placements:
+        if isinstance(p, Replicate):
+            out.append(SBPBroadcast())
+        elif isinstance(p, Shard):
+            out.append(SBPSplit(dim=int(p.dim)))
+        elif isinstance(p, Partial):
+            op_str = str(getattr(p, "reduce_op", "sum")).lower()
+            kind = ReduceKind(op_str) if op_str in ("sum", "max", "min", "prod") else ReduceKind.SUM
+            out.append(SBPPartial(reduce_op=kind))
+        else:
+            raise TypeError(f"unsupported DTensor placement: {p!r}")
+    return tuple(out)
+
+
+def sbp_to_dtensor_placements(policies: Sequence[SBPPolicy]) -> tuple[Any, ...]:
+    """Convert Stax SBP policies back into TensorPlay ``DTensor`` placement objects."""
+    from tensorplay.distributed.tensor.placement_types import Partial, Replicate, Shard
+
+    out: list[Any] = []
+    for p in policies:
+        if isinstance(p, SBPBroadcast):
+            out.append(Replicate())
+        elif isinstance(p, SBPSplit):
+            out.append(Shard(p.dim))
+        elif isinstance(p, SBPPartial):
+            out.append(Partial(p.reduce_op.value))
+        elif isinstance(p, SBPExclusive):
+            out.append(Replicate())
+        else:
+            raise TypeError(f"unsupported SBP policy: {p!r}")
+    return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -262,5 +332,7 @@ __all__ = [
     "SBPPolicy",
     "SBPSplit",
     "estimate_reshard_cycles",
+    "sbp_from_dtensor_placements",
+    "sbp_to_dtensor_placements",
     "select_optimal_matmul_sharding",
 ]

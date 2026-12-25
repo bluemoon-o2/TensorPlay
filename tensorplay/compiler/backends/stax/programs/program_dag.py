@@ -311,10 +311,138 @@ def verify_joint_resources(
     }
 
 
+@dataclass(frozen=True)
+class PDLLaunchSpec:
+    """Symmetric SM90+ Programmatic Dependent Launch plan for one DAG node."""
+
+    symbol: str
+    stream_id: int
+    pdl_wait: bool
+    pdl_launch_dependents: bool
+
+
+def plan_pdl_launch_schedule(
+    programs: Sequence[ProgramNode],
+    *,
+    pdl_supported: bool,
+    stream_assignment: Mapping[str, int] | None = None,
+) -> list[PDLLaunchSpec]:
+    """Emit symmetric PDL wait/launch pairs for same-stream sequential chains.
+
+    Guarantees balanced ``pdl_launch_dependents`` <-> ``pdl_wait`` handoffs
+    along each stream lane when the target supports SM90+ PDL, and disables
+    PDL cleanly on pre-SM90 hardware.
+    """
+    streams = (
+        dict(stream_assignment)
+        if stream_assignment is not None
+        else assign_critical_path_streams(programs)
+    )
+    if not pdl_supported:
+        return [
+            PDLLaunchSpec(p.symbol, streams[p.symbol], False, False) for p in programs
+        ]
+
+    # Group nodes by stream in topological order and pair direct same-stream deps.
+    by_stream: dict[int, list[ProgramNode]] = {}
+    for p in programs:
+        by_stream.setdefault(streams[p.symbol], []).append(p)
+
+    wait_set: set[str] = set()
+    signal_set: set[str] = set()
+    for lane_nodes in by_stream.values():
+        for prev, nxt in zip(lane_nodes, lane_nodes[1:]):
+            if prev.symbol in nxt.depends_on:
+                signal_set.add(prev.symbol)
+                wait_set.add(nxt.symbol)
+
+    return [
+        PDLLaunchSpec(
+            symbol=p.symbol,
+            stream_id=streams[p.symbol],
+            pdl_wait=p.symbol in wait_set,
+            pdl_launch_dependents=p.symbol in signal_set,
+        )
+        for p in programs
+    ]
+
+
+class ConcurrentProgramExecutor:
+    """Tier-2 multi-stream CUDA DAG executor backed by ``ProgramDAG`` admission."""
+
+    def __init__(
+        self,
+        programs: Sequence[ProgramNode],
+        *,
+        topology: DeviceTopology,
+        pdl_supported: bool = False,
+    ) -> None:
+        self.programs = tuple(programs)
+        self.topology = topology
+        self.streams = assign_critical_path_streams(self.programs)
+        self.admission = verify_joint_resources(
+            self.programs, topology, stream_assignment=self.streams
+        )
+        if not self.admission["admitted"]:
+            raise RuntimeError(
+                f"ProgramDAG rejected by joint SM resource gate: {self.admission['violations']}"
+            )
+        self.pdl_plan = plan_pdl_launch_schedule(
+            self.programs, pdl_supported=pdl_supported, stream_assignment=self.streams
+        )
+        self._stream_ids = sorted(set(self.streams.values()))
+
+    def execute(
+        self,
+        callables: Mapping[str, Any],
+        *,
+        use_cuda_streams: bool = True,
+    ) -> dict[str, Any]:
+        """Run DAG nodes concurrently across assigned CUDA streams with event sync."""
+        import tensorplay as tp
+
+        results: dict[str, Any] = {}
+        cuda_ok = use_cuda_streams and tp.cuda.is_available() and len(self._stream_ids) > 1
+        if not cuda_ok:
+            for node in self.programs:
+                results[node.symbol] = callables[node.symbol](results)
+            return results
+
+        caller_stream = tp.cuda.current_stream()
+        start_ev = tp.cuda.Event()
+        start_ev.record(caller_stream)
+
+        lane_streams = {sid: tp.cuda.Stream() for sid in self._stream_ids}
+        for s in lane_streams.values():
+            s.wait_event(start_ev)
+
+        node_events: dict[str, Any] = {}
+        for node in self.programs:
+            sid = self.streams[node.symbol]
+            stream = lane_streams[sid]
+            for dep in node.depends_on:
+                if self.streams[dep] != sid:
+                    stream.wait_event(node_events[dep])
+            with tp.cuda.stream(stream):
+                results[node.symbol] = callables[node.symbol](results)
+                ev = tp.cuda.Event()
+                ev.record(stream)
+                node_events[node.symbol] = ev
+
+        for s in lane_streams.values():
+            ev_done = tp.cuda.Event()
+            ev_done.record(s)
+            caller_stream.wait_event(ev_done)
+        return results
+
+
 __all__ = [
+    "ConcurrentProgramExecutor",
+    "PDLLaunchSpec",
     "ProgramNode",
     "assign_critical_path_streams",
     "compute_program_ancestors",
     "maximum_antichain_weight",
+    "plan_pdl_launch_schedule",
     "verify_joint_resources",
 ]
