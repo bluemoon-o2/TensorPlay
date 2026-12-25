@@ -559,6 +559,7 @@ private:
         int64_t device_index = -1;
         uint32_t version = 0;
         Tensor forward_value;
+        std::shared_ptr<void> outer_packed;
         Tensor value;
         bool recomputed = false;
     };
@@ -582,7 +583,8 @@ public:
         py::object replay_context,
         std::string determinism_check,
         bool debug,
-        bool early_stop)
+        bool early_stop,
+        std::shared_ptr<tensorplay::tpx::SavedVariableHooks> outer_hooks = nullptr)
         : function_(retain_pyobject(function)),
           args_(retain_pyobject(args)),
           kwargs_(retain_pyobject(kwargs)),
@@ -594,7 +596,8 @@ public:
           determinism_check_(std::move(determinism_check)),
           debug_(debug),
           early_stop_(early_stop),
-          preserve_rng_state_(preserve_rng_state) {
+          preserve_rng_state_(preserve_rng_state),
+          outer_hooks_(std::move(outer_hooks)) {
         saved_input_versions_.reserve(saved_inputs_.size());
         for (const auto& t : saved_inputs_) {
             if (t.defined() && !t.unsafeGetTensorImpl()->is_inference()) {
@@ -710,24 +713,60 @@ public:
     }
 
     void finish_forward() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (phase_ != Phase::Forward) {
-            throw std::runtime_error("checkpoint forward phase is not active");
+        std::vector<std::pair<size_t, Tensor>> to_outer_pack;
+        std::shared_ptr<tensorplay::tpx::SavedVariableHooks> outer_hooks;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (phase_ != Phase::Forward) {
+                throw std::runtime_error("checkpoint forward phase is not active");
+            }
+            if (!forward_operation_stack_.empty()) {
+                throw std::runtime_error(
+                    "checkpoint operation scope was not closed before forward completion");
+            }
+            outer_hooks = outer_hooks_;
+            for (const auto& operation : operations_) {
+                if (!operation.cache_forward_values) {
+                    for (size_t i = operation.slot_start;
+                         i < operation.slot_end && i < slots_.size(); ++i) {
+                        slots_[i].forward_value = Tensor();
+                    }
+                } else if (outer_hooks) {
+                    for (size_t i = operation.slot_start;
+                         i < operation.slot_end && i < slots_.size(); ++i) {
+                        if (slots_[i].forward_value.defined()) {
+                            to_outer_pack.emplace_back(
+                                i, slots_[i].forward_value.detach());
+                            slots_[i].forward_value = Tensor();
+                        }
+                    }
+                }
+            }
+            forward_slot_count_ = slots_.size();
+            phase_ = Phase::Idle;
         }
-        if (!forward_operation_stack_.empty()) {
-            throw std::runtime_error(
-                "checkpoint operation scope was not closed before forward completion");
-        }
-        for (const auto& operation : operations_) {
-            if (!operation.cache_forward_values) {
-                for (size_t i = operation.slot_start;
-                     i < operation.slot_end && i < slots_.size(); ++i) {
-                    slots_[i].forward_value = Tensor();
+        if (outer_hooks && !to_outer_pack.empty()) {
+            const bool prev_grad = tensorplay::tpx::GradMode::is_enabled();
+            if (prev_grad) tensorplay::tpx::GradMode::set_enabled(false);
+            std::vector<std::pair<size_t, std::shared_ptr<void>>> packed_items;
+            packed_items.reserve(to_outer_pack.size());
+            try {
+                for (auto& item : to_outer_pack) {
+                    packed_items.emplace_back(
+                        item.first, outer_hooks->pack(item.second));
+                }
+            } catch (...) {
+                if (prev_grad) tensorplay::tpx::GradMode::set_enabled(true);
+                throw;
+            }
+            if (prev_grad) tensorplay::tpx::GradMode::set_enabled(true);
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto& item : packed_items) {
+                if (item.first < slots_.size()) {
+                    slots_[item.first].outer_packed = std::move(item.second);
                 }
             }
         }
-        forward_slot_count_ = slots_.size();
-        phase_ = Phase::Idle;
     }
 
     int64_t begin_operation() {
@@ -780,19 +819,63 @@ public:
 
     void reuse_operation(int64_t operation_index) {
         if (operation_index < 0) return;
+        std::vector<std::pair<size_t, std::shared_ptr<void>>> to_outer_unpack;
+        std::shared_ptr<tensorplay::tpx::SavedVariableHooks> outer_hooks;
+        size_t slot_start = 0;
+        size_t slot_end = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const size_t index = static_cast<size_t>(operation_index);
+            if (phase_ != Phase::Replay || index >= operations_.size()) {
+                throw std::runtime_error(
+                    "checkpoint replay operation index is invalid");
+            }
+            const auto& operation = operations_[index];
+            if (!operation.cache_forward_values) {
+                throw std::runtime_error(
+                    "checkpoint replay requested an uncached operation");
+            }
+            slot_start = operation.slot_start;
+            slot_end = operation.slot_end;
+            outer_hooks = outer_hooks_;
+            for (size_t i = slot_start; i < slot_end; ++i) {
+                if (i >= slots_.size()) {
+                    throw std::runtime_error(
+                        "checkpoint cached operation has no saved value");
+                }
+                if (slots_[i].outer_packed && outer_hooks) {
+                    to_outer_unpack.emplace_back(i, slots_[i].outer_packed);
+                }
+            }
+        }
+        std::vector<std::pair<size_t, Tensor>> unpacked_items;
+        if (outer_hooks && !to_outer_unpack.empty()) {
+            const bool prev_grad = tensorplay::tpx::GradMode::is_enabled();
+            if (prev_grad) tensorplay::tpx::GradMode::set_enabled(false);
+            unpacked_items.reserve(to_outer_unpack.size());
+            try {
+                for (auto& item : to_outer_unpack) {
+                    unpacked_items.emplace_back(
+                        item.first, outer_hooks->unpack(item.second));
+                }
+            } catch (...) {
+                if (prev_grad) tensorplay::tpx::GradMode::set_enabled(true);
+                throw;
+            }
+            if (prev_grad) tensorplay::tpx::GradMode::set_enabled(true);
+        }
         std::lock_guard<std::mutex> lock(mutex_);
-        const size_t index = static_cast<size_t>(operation_index);
-        if (phase_ != Phase::Replay || index >= operations_.size()) {
-            throw std::runtime_error(
-                "checkpoint replay operation index is invalid");
-        }
-        const auto& operation = operations_[index];
-        if (!operation.cache_forward_values) {
-            throw std::runtime_error(
-                "checkpoint replay requested an uncached operation");
-        }
-        for (size_t i = operation.slot_start; i < operation.slot_end; ++i) {
-            if (i >= slots_.size() || !slots_[i].forward_value.defined()) {
+        size_t unpack_pos = 0;
+        for (size_t i = slot_start; i < slot_end; ++i) {
+            if (unpack_pos < unpacked_items.size() &&
+                unpacked_items[unpack_pos].first == i) {
+                slots_[i].value = std::move(unpacked_items[unpack_pos].second);
+                ++unpack_pos;
+                slots_[i].recomputed = true;
+                ++replay_count_;
+                continue;
+            }
+            if (!slots_[i].forward_value.defined()) {
                 throw std::runtime_error(
                     "checkpoint cached operation has no saved value");
             }
@@ -969,6 +1052,7 @@ private:
     bool debug_ = false;
     bool early_stop_ = true;
     bool preserve_rng_state_ = true;
+    std::shared_ptr<tensorplay::tpx::SavedVariableHooks> outer_hooks_;
     std::vector<uint32_t> saved_input_versions_;
 
     mutable std::mutex mutex_;
@@ -2055,7 +2139,8 @@ void init_autograd(py::module_& m) {
            py::object context_fn,
            std::string determinism_check,
            bool debug,
-           bool early_stop) -> py::object {
+           bool early_stop,
+           bool respect_saved_tensors_hooks) -> py::object {
             if (!PyCallable_Check(function.ptr())) {
                 throw py::type_error("checkpoint function must be callable");
             }
@@ -2117,21 +2202,25 @@ void init_autograd(py::module_& m) {
                 saved_inputs, grad_parameters, preserve_rng_state);
 
             if (!use_reentrant) {
+                auto outer_hooks = respect_saved_tensors_hooks
+                    ? tensorplay::tpx::current_saved_variable_hooks()
+                    : nullptr;
                 auto frame = std::make_shared<NativeCheckpointFrame>(
                     function, args, kwargs, std::move(saved_inputs),
                     std::move(original_inputs), std::move(cpu_rng_state),
                     std::move(cuda_rng_states), preserve_rng_state,
                     std::move(contexts.second),
-                    std::move(determinism_check), debug, early_stop);
+                    std::move(determinism_check), debug, early_stop,
+                    std::move(outer_hooks));
                 py::object output;
                 tensorplay::tpx::GradMode::set_enabled(true);
                 try {
                     PyContextScope context_scope(std::move(contexts.first));
                     SavedVariableHooksScope hooks_scope(frame);
                     output = frame->forward_call();
-                    frame->finish_forward();
                     hooks_scope.close();
                     context_scope.close();
+                    frame->finish_forward();
                 } catch (...) {
                     tensorplay::tpx::GradMode::set_enabled(previous_grad);
                     throw;
@@ -2182,7 +2271,8 @@ void init_autograd(py::module_& m) {
         "context_fn"_a,
         "determinism_check"_a,
         "debug"_a,
-        "early_stop"_a);
+        "early_stop"_a,
+        "respect_saved_tensors_hooks"_a = true);
     
     autograd.def("collect_next_edges", [](const Tensor& t) {
         auto edges = tensorplay::tpx::collect_next_edges(t);

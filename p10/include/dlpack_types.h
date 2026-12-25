@@ -33,6 +33,12 @@ typedef struct {
   int device_id;
 } DLDevice;
 
+#define DLPACK_MAJOR_VERSION 1
+#define DLPACK_MINOR_VERSION 0
+
+#define DLPACK_FLAG_BITMASK_READ_ONLY (1ULL << 0ULL)
+#define DLPACK_FLAG_BITMASK_IS_COPIED (1ULL << 1ULL)
+
 typedef enum {
   kDLInt = 0U,
   kDLUInt = 1U,
@@ -41,6 +47,14 @@ typedef enum {
   kDLBfloat = 4U,
   kDLComplex = 5U,
   kDLBool = 6U,
+  kDLFloat8_e3m4 = 7U,
+  kDLFloat8_e4m3 = 8U,
+  kDLFloat8_e4m3b11fnuz = 9U,
+  kDLFloat8_e4m3fn = 10U,
+  kDLFloat8_e4m3fnuz = 11U,
+  kDLFloat8_e5m2 = 12U,
+  kDLFloat8_e5m2fnuz = 13U,
+  kDLFloat8_e8m0fnu = 14U,
 } DLDataTypeCode;
 
 typedef struct {

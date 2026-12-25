@@ -340,6 +340,7 @@ def checkpoint(
     native_entry = getattr(_native_autograd, "_activation_checkpoint", None)
     if native_entry is None:
         raise RuntimeError("native activation checkpoint entry is unavailable")
+    respect_hooks = True if respect_saved_tensors_hooks is None else bool(respect_saved_tensors_hooks)
     return native_entry(
         wrapped_fn,
         tuple(args),
@@ -350,6 +351,7 @@ def checkpoint(
         determinism_check,
         bool(debug),
         bool(early_stop),
+        respect_hooks,
     )
 
 

@@ -60,6 +60,12 @@ void SavedVariable::save(const Tensor& tensor, bool is_output) {
         data_ = Tensor();
         packed_.reset();
         hooks_.reset();
+        grad_fn_.reset();
+        grad_accumulator_.reset();
+        output_nr_ = 0;
+        requires_grad_ = false;
+        is_leaf_ = false;
+        is_output_ = false;
         version_counter_ = VariableVersion(false);
         saved_version_ = 0;
         return;
@@ -73,6 +79,12 @@ void SavedVariable::save(const Tensor& tensor, bool is_output) {
             "use it in autograd, or use `no_grad()` instead of `inference_mode()`.");
     }
     was_default_constructed_ = false;
+    is_output_ = is_output;
+    requires_grad_ = impl::requires_grad(tensor);
+    is_leaf_ = impl::is_leaf(tensor);
+    grad_fn_.reset();
+    grad_accumulator_.reset();
+    output_nr_ = 0;
     hooks_ = current_saved_variable_hooks();
     data_ = is_output ? tensor.detach() : tensor;
     version_counter_ = tensor.unsafeGetTensorImpl()->version_counter();
@@ -93,6 +105,21 @@ void SavedVariable::save(const Tensor& tensor, bool is_output) {
         }
     }
     if (hooks_) {
+        if (!is_output) {
+            grad_fn_ = impl::grad_fn(tensor);
+            if (grad_fn_) {
+                output_nr_ = impl::output_nr(tensor);
+            } else if (requires_grad_ && is_leaf_) {
+                auto acc = impl::grad_accumulator(tensor);
+                if (!acc) {
+                    auto edges = collect_next_edges(tensor);
+                    if (!edges.empty()) {
+                        acc = std::move(edges[0].function);
+                    }
+                }
+                grad_accumulator_ = std::move(acc);
+            }
+        }
         ScopedNoGrad no_grad;
         const uint32_t version_before_pack = data_.unsafeGetTensorImpl()->version();
         packed_ = hooks_->pack(is_output ? data_ : data_.detach());
@@ -174,7 +201,23 @@ Tensor SavedVariable::unpack() const {
                              "; current version: " + std::to_string(current) + "]");
             }
         }
-        return with_fw_grad(hooks_->unpack(packed_));
+        Tensor unpacked = hooks_->unpack(packed_);
+        if (unpacked.defined() && !is_output_ && GradMode::is_enabled() &&
+            !impl::requires_grad(unpacked) && (grad_fn_ || requires_grad_) &&
+            isFloatingOrComplexType(unpacked.dtype())) {
+            Tensor var = unpacked.detach();
+            if (grad_fn_) {
+                impl::set_requires_grad(var, true);
+                impl::set_grad_fn(var, grad_fn_, output_nr_);
+            } else if (requires_grad_) {
+                impl::set_requires_grad(var, true);
+                if (grad_accumulator_) {
+                    impl::set_grad_accumulator(var, grad_accumulator_);
+                }
+            }
+            return with_fw_grad(var);
+        }
+        return with_fw_grad(unpacked);
     }
     if (!data_.defined()) {
         if (!was_default_constructed_) {

@@ -66,6 +66,12 @@ public:
         data_ = Tensor();
         packed_.reset();
         hooks_.reset();
+        grad_fn_.reset();
+        grad_accumulator_.reset();
+        output_nr_ = 0;
+        requires_grad_ = false;
+        is_leaf_ = false;
+        is_output_ = false;
         release_fw_grad();
         version_counter_ = VariableVersion(false);
         saved_version_ = 0;
@@ -84,8 +90,17 @@ private:
     std::shared_ptr<ForwardGrad> fw_grad_;
     std::shared_ptr<void> packed_;
     std::shared_ptr<SavedVariableHooks> hooks_;
+    // Autograd metadata preserved when tensor storage is offloaded via hooks_
+    // so higher-order backward (create_graph=True) reconnects unpacked values
+    // to the original graph edge or leaf accumulator.
+    std::shared_ptr<Node> grad_fn_;
+    std::shared_ptr<Node> grad_accumulator_;
+    uint32_t output_nr_ = 0;
     VariableVersion version_counter_{false};
     uint32_t saved_version_ = 0;
+    bool requires_grad_ = false;
+    bool is_leaf_ = false;
+    bool is_output_ = false;
     // True until a defined tensor is saved; only then does an empty slot
     // mean "freed" rather than "nothing was saved".
     bool was_default_constructed_ = true;

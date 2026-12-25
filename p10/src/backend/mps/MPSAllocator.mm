@@ -1,4 +1,5 @@
 #include "backend/mps/MPSAllocator.h"
+#include "backend/mps/MPSStream.h"
 
 #include "Exception.h"
 
@@ -28,6 +29,7 @@ struct BufferBlock {
   // Requested size (pre-alignment).
   size_t requested_size = 0;
   bool in_use = false;
+  bool pending_free = false;
   uint64_t buf_id = 0;
 
   static uint64_t buffer_counter;
@@ -98,7 +100,7 @@ class MPSAllocatorImpl final : public IMPSAllocator {
   // bytes and returns its BufferBlock. The block stays owned by the pool
   // until freeBuffer() is called.
   BufferBlock* malloc(size_t size) {
-    std::lock_guard<std::mutex> lock(m_mutex);
+    std::unique_lock<std::mutex> lock(m_mutex);
     const size_t aligned = alignUp(size);
     BufferBlock* block = findReusableBlock(aligned);
     if (!block && m_total_allocated_memory + aligned > m_max_total_allowed_size) {
@@ -106,6 +108,20 @@ class MPSAllocatorImpl final : public IMPSAllocator {
       // the request may well fit in memory that is already reserved.
       emptyCacheLocked();
       block = findReusableBlock(aligned);
+    }
+    if (!block && m_total_allocated_memory + aligned > m_max_total_allowed_size &&
+        !m_pending_buffers.empty()) {
+      // Wait for in-flight GPU work to finish so pending buffers become reusable.
+      lock.unlock();
+      if (MPSStream* stream = getCurrentMPSStream()) {
+        stream->synchronize(SyncType::COMMIT_AND_WAIT);
+      }
+      lock.lock();
+      block = findReusableBlock(aligned);
+      if (!block && m_total_allocated_memory + aligned > m_max_total_allowed_size) {
+        emptyCacheLocked();
+        block = findReusableBlock(aligned);
+      }
     }
     if (!block) {
       if (m_total_allocated_memory + aligned > m_max_total_allowed_size) {
@@ -127,36 +143,77 @@ class MPSAllocatorImpl final : public IMPSAllocator {
     return block;
   }
 
-  // Returns a previously allocated block to the pool. The Metal buffer is
-  // kept alive for reuse by a later allocation.
+  // Returns a previously allocated block to the pool. If the active Metal
+  // command stream still has in-flight GPU work that may reference this
+  // MTLBuffer, defer recycling until that command buffer completes via an
+  // async completion handler rather than handing the buffer back immediately.
   void freeBuffer(void* ptr) override {
     if (!ptr) {
       return;
     }
-    std::lock_guard<std::mutex> lock(m_mutex);
-    auto it = m_ptr_to_block.find(ptr);
-    if (it == m_ptr_to_block.end()) {
-      // Foreign pointer (e.g. a host pointer passed into the MPS device by
-      // external code); nothing to recycle.
-      return;
+    BufferBlock* block = nullptr;
+    MPSStream* active_stream = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      auto it = m_ptr_to_block.find(ptr);
+      if (it == m_ptr_to_block.end()) {
+        return;
+      }
+      block = it->second;
+      if (!block->in_use) {
+        return;
+      }
+      block->in_use = false;
+      m_current_allocated_memory -= block->size;
+      active_stream = getCurrentMPSStream();
+      if (active_stream && active_stream->hasPendingWork()) {
+        block->pending_free = true;
+        m_pending_buffers.insert(block);
+      } else {
+        m_available_buffers.insert(block);
+        return;
+      }
     }
-    BufferBlock* block = it->second;
-    if (!block->in_use) {
-      return;
-    }
-    block->in_use = false;
-    m_current_allocated_memory -= block->size;
-    m_available_buffers.insert(block);
+    // Schedule completion handler outside m_mutex to avoid lock-order inversion
+    // with the stream's serial dispatch queue.
+    active_stream->addCompletedHandler(^(id<MTLCommandBuffer>) {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      auto it = m_pending_buffers.find(block);
+      if (it == m_pending_buffers.end()) {
+        return;
+      }
+      m_pending_buffers.erase(it);
+      block->pending_free = false;
+      m_available_buffers.insert(block);
+    });
   }
 
   void emptyCache() override {
+    if (MPSStream* stream = getCurrentMPSStream()) {
+      bool has_pending = false;
+      {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        has_pending = !m_pending_buffers.empty();
+      }
+      if (has_pending) {
+        stream->synchronize(SyncType::COMMIT_AND_WAIT);
+      }
+    }
     std::lock_guard<std::mutex> lock(m_mutex);
     emptyCacheLocked();
   }
 
   void freeInactiveBuffers() const override {
-    // With the free-list design every freed block is already inactive; there
-    // is nothing pending on in-flight command buffers to sweep.
+    bool has_pending = false;
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      has_pending = !m_pending_buffers.empty();
+    }
+    if (has_pending) {
+      if (MPSStream* stream = getCurrentMPSStream()) {
+        stream->synchronize(SyncType::COMMIT_AND_WAIT);
+      }
+    }
   }
 
   ssize_t getUnalignedBufferSize(const void* ptr) const override {
@@ -344,6 +401,8 @@ class MPSAllocatorImpl final : public IMPSAllocator {
   size_t m_max_total_allowed_size = std::numeric_limits<size_t>::max();
   mutable std::mutex m_mutex;
   std::set<BufferBlock*, decltype(&BufferBlock::Comparator)> m_available_buffers{
+      &BufferBlock::Comparator};
+  std::set<BufferBlock*, decltype(&BufferBlock::Comparator)> m_pending_buffers{
       &BufferBlock::Comparator};
   std::unordered_map<const void*, BufferBlock*> m_ptr_to_block;
   size_t m_total_allocated_memory = 0;

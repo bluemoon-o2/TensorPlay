@@ -170,6 +170,11 @@ DLDataType to_dlpack_dtype(DType dtype) {
         case DType::UInt32:  dt.code = kDLUInt;  dt.bits = 32; break;
         case DType::UInt64:  dt.code = kDLUInt;  dt.bits = 64; break;
         case DType::Bool:    dt.code = kDLBool;  dt.bits = 8;  break;
+        case DType::Float8_e4m3fn:   dt.code = kDLFloat8_e4m3fn;   dt.bits = 8; break;
+        case DType::Float8_e4m3fnuz: dt.code = kDLFloat8_e4m3fnuz; dt.bits = 8; break;
+        case DType::Float8_e5m2:     dt.code = kDLFloat8_e5m2;     dt.bits = 8; break;
+        case DType::Float8_e5m2fnuz: dt.code = kDLFloat8_e5m2fnuz; dt.bits = 8; break;
+        case DType::Float8_e8m0fnu:  dt.code = kDLFloat8_e8m0fnu;  dt.bits = 8; break;
         default: TP_THROW(RuntimeError, "Unsupported DType for DLPack");
     }
     return dt;
@@ -199,6 +204,16 @@ DType from_dlpack_dtype(DLDataType dt) {
         if (dt.bits == 64) return DType::UInt64;
     } else if (dt.code == kDLBool) {
         if (dt.bits == 8) return DType::Bool;
+    } else if (dt.code == kDLFloat8_e4m3fn) {
+        if (dt.bits == 8) return DType::Float8_e4m3fn;
+    } else if (dt.code == kDLFloat8_e4m3fnuz) {
+        if (dt.bits == 8) return DType::Float8_e4m3fnuz;
+    } else if (dt.code == kDLFloat8_e5m2) {
+        if (dt.bits == 8) return DType::Float8_e5m2;
+    } else if (dt.code == kDLFloat8_e5m2fnuz) {
+        if (dt.bits == 8) return DType::Float8_e5m2fnuz;
+    } else if (dt.code == kDLFloat8_e8m0fnu) {
+        if (dt.bits == 8) return DType::Float8_e8m0fnu;
     }
     TP_THROW(RuntimeError, "Unsupported DLPack dtype");
 }
@@ -212,6 +227,9 @@ DLDevice to_dlpack_device(Device device) {
     switch (device.type()) {
         case DeviceType::CPU: d.device_type = kDLCPU; break;
         case DeviceType::CUDA: d.device_type = kDLCUDA; break;
+        case DeviceType::HIP: d.device_type = kDLROCM; break;
+        case DeviceType::MPS: d.device_type = kDLMetal; break;
+        case DeviceType::Vulkan: d.device_type = kDLVulkan; break;
         // A slot filled by an out-of-tree backend has no DLPack code of its
         // own, so it is exported through the code DLPack reserves for exactly
         // that.  A peer library filling the same slot reads it back into its
@@ -228,6 +246,10 @@ Device from_dlpack_device(DLDevice d) {
         case kDLCPU: type = DeviceType::CPU; break;
         case kDLCUDA: type = DeviceType::CUDA; break;
         case kDLCUDAHost: type = DeviceType::CPU; break; // Treat CUDA Host as CPU
+        case kDLROCM: type = DeviceType::HIP; break;
+        case kDLROCMHost: type = DeviceType::CPU; break;
+        case kDLMetal: type = DeviceType::MPS; break;
+        case kDLVulkan: type = DeviceType::Vulkan; break;
         // The reserved out-of-tree code, read back into this library's slot.
         case kDLExtDev: type = DeviceType::PrivateUse1; break;
         default: TP_THROW(RuntimeError, "Unsupported DLPack device type");
@@ -283,47 +305,185 @@ static void dlpack_pyobject_deleter(DLManagedTensor* managed) {
     global_dlpack_pool.deallocate(managed);
 }
 
-// Capsule Destructor
+// Versioned DLPack deleter for PyObject-managed tensors
+static void dlpack_versioned_pyobject_deleter(DLManagedTensorVersioned* managed) {
+    if (managed->manager_ctx && tensorplay::python_c::interpreter_active()) {
+        py::gil_scoped_acquire gil;
+        Py_DECREF(static_cast<PyObject*>(managed->manager_ctx));
+    }
+    managed->manager_ctx = nullptr;
+    delete managed;
+}
+
+// Capsule Destructor (legacy "dltensor")
 static void dlpack_capsule_destructor(PyObject* cap) {
     // If the capsule is still named "dltensor", it means it wasn't consumed.
     // We must clean up the DLManagedTensor.
     const char* name = PyCapsule_GetName(cap);
     if (name && strcmp(name, "dltensor") == 0) {
         DLManagedTensor* managed = (DLManagedTensor*)PyCapsule_GetPointer(cap, "dltensor");
-        if (managed) {
+        if (managed && managed->deleter) {
             managed->deleter(managed);
         }
     }
 }
 
-static py::capsule to_dlpack(py::object self_obj, std::optional<int64_t> stream = std::nullopt) {
-    const Tensor& self = py::cast<const Tensor&>(self_obj);
-    // Use pool
+// Capsule Destructor (versioned "dltensor_versioned")
+static void dlpack_versioned_capsule_destructor(PyObject* cap) {
+    const char* name = PyCapsule_GetName(cap);
+    if (name && strcmp(name, "dltensor_versioned") == 0) {
+        auto* managed = static_cast<DLManagedTensorVersioned*>(
+            PyCapsule_GetPointer(cap, "dltensor_versioned"));
+        if (managed && managed->deleter) {
+            managed->deleter(managed);
+        }
+    }
+}
+
+static void dlpack_sync_cuda_stream(const Tensor& tensor, std::optional<int64_t> stream_opt) {
+#ifdef USE_CUDA
+    if (!tensor.device().is_cuda() || !stream_opt.has_value()) {
+        return;
+    }
+    const int64_t req = *stream_opt;
+    // DLPack sentinel -1 explicitly disables synchronization.
+    if (req == -1) {
+        return;
+    }
+    int dev_idx = static_cast<int>(tensor.device().index());
+    if (dev_idx < 0) dev_idx = 0;
+    cudaStream_t producer =
+        tensorplay::cuda::getCurrentCUDAStream(dev_idx).stream();
+    cudaStream_t consumer = nullptr;
+    if (req == 1) {
+        consumer = cudaStreamLegacy;
+    } else if (req == 2) {
+        consumer = cudaStreamPerThread;
+    } else if (req > 0) {
+        consumer = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(req));
+    } else {
+        // Legacy default stream (0)
+        consumer = nullptr;
+    }
+    if (consumer == producer) {
+        return;
+    }
+    int prev_dev = -1;
+    cudaGetDevice(&prev_dev);
+    if (prev_dev != dev_idx) {
+        cudaSetDevice(dev_idx);
+    }
+    cudaEvent_t event = nullptr;
+    cudaError_t err = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
+    if (err == cudaSuccess) {
+        err = cudaEventRecord(event, producer);
+        if (err == cudaSuccess) {
+            err = cudaStreamWaitEvent(consumer, event, 0);
+        }
+        cudaEventDestroy(event);
+    }
+    if (prev_dev >= 0 && prev_dev != dev_idx) {
+        cudaSetDevice(prev_dev);
+    }
+    if (err != cudaSuccess) {
+        TP_THROW(RuntimeError, "DLPack CUDA stream synchronization failed: ",
+                 cudaGetErrorString(err));
+    }
+#else
+    (void)tensor;
+    (void)stream_opt;
+#endif
+}
+
+static py::capsule to_dlpack(
+    py::object self_obj,
+    std::optional<int64_t> stream = std::nullopt,
+    py::object max_version = py::none(),
+    py::object dl_device = py::none(),
+    std::optional<bool> copy = std::nullopt) {
+    py::object target_obj = self_obj;
+    bool is_copied = false;
+
+    if (!dl_device.is_none()) {
+        py::tuple dev_tuple = dl_device.cast<py::tuple>();
+        if (dev_tuple.size() != 2) {
+            TP_THROW(ValueError, "dl_device must be a 2-tuple (device_type, device_id)");
+        }
+        DLDevice req_dl_dev{dev_tuple[0].cast<int>(), dev_tuple[1].cast<int>()};
+        Device target_dev = from_dlpack_device(req_dl_dev);
+        const Tensor& orig = py::cast<const Tensor&>(self_obj);
+        if (orig.device() != target_dev) {
+            if (copy.has_value() && !*copy) {
+                PyErr_SetString(
+                    PyExc_BufferError,
+                    "DLPack cannot export to a different device with copy=False");
+                throw py::error_already_set();
+            }
+            target_obj = self_obj.attr("to")(target_dev);
+            is_copied = true;
+        }
+    }
+    if (copy.has_value() && *copy && !is_copied) {
+        target_obj = target_obj.attr("clone")();
+        is_copied = true;
+    }
+
+    const Tensor& self = py::cast<const Tensor&>(target_obj);
+    dlpack_sync_cuda_stream(self, stream);
+
+    bool use_versioned = false;
+    if (!max_version.is_none()) {
+        py::tuple ver = max_version.cast<py::tuple>();
+        if (ver.size() != 2) {
+            TP_THROW(ValueError, "max_version must be a 2-tuple (major, minor)");
+        }
+        uint32_t major = ver[0].cast<uint32_t>();
+        if (major >= DLPACK_MAJOR_VERSION) {
+            use_versioned = true;
+        }
+    }
+
+    const auto& impl = self.unsafeGetTensorImpl();
+    if (use_versioned) {
+        auto* managed = new DLManagedTensorVersioned();
+        managed->version.major = DLPACK_MAJOR_VERSION;
+        managed->version.minor = DLPACK_MINOR_VERSION;
+        managed->flags = is_copied ? DLPACK_FLAG_BITMASK_IS_COPIED : 0ULL;
+        PyObject* ptr = target_obj.ptr();
+        Py_INCREF(ptr);
+        managed->manager_ctx = ptr;
+        managed->deleter = dlpack_versioned_pyobject_deleter;
+
+        DLTensor& dl = managed->dl_tensor;
+        dl.data = self.data_ptr();
+        dl.byte_offset = 0;
+        dl.ndim = static_cast<int>(self.dim());
+        dl.shape = const_cast<int64_t*>(impl->sizes().data());
+        dl.strides = const_cast<int64_t*>(impl->strides().data());
+        dl.dtype = to_dlpack_dtype(self.dtype());
+        dl.device = to_dlpack_device(self.device());
+
+        PyObject* cap = PyCapsule_New(
+            managed, "dltensor_versioned", dlpack_versioned_capsule_destructor);
+        return py::reinterpret_steal<py::capsule>(cap);
+    }
+
+    // Legacy unversioned "dltensor" capsule
     DLManagedTensor* managed = global_dlpack_pool.allocate();
-    
-    // Optimization: Keep the Python object alive instead of copying the C++ Tensor.
-    // This avoids one heap allocation (new Tensor) and one copy constructor.
-    PyObject* ptr = self_obj.ptr();
+    PyObject* ptr = target_obj.ptr();
     Py_INCREF(ptr);
     managed->manager_ctx = ptr;
     managed->deleter = dlpack_pyobject_deleter;
-    
+
     DLTensor& dl = managed->dl_tensor;
     dl.data = self.data_ptr();
     dl.byte_offset = 0;
     dl.ndim = static_cast<int>(self.dim());
-    
-    // We need persistent pointers for shape and strides.
-    // The Python object owns the C++ Tensor, which owns the TensorImpl, which owns the vectors.
-    // So as long as self_obj is alive, these pointers are valid.
-    const auto& impl = self.unsafeGetTensorImpl();
-    
     dl.shape = const_cast<int64_t*>(impl->sizes().data());
     dl.strides = const_cast<int64_t*>(impl->strides().data());
-    
     dl.dtype = to_dlpack_dtype(self.dtype());
     dl.device = to_dlpack_device(self.device());
-    
+
     PyObject* cap = PyCapsule_New(managed, "dltensor", dlpack_capsule_destructor);
     return py::reinterpret_steal<py::capsule>(cap);
 }
@@ -337,8 +497,7 @@ static void pyobject_deleter(void* ctx) {
     Py_DECREF(static_cast<PyObject*>(ctx));
 }
 
-// Capture-less deleter for DLPack tensors: forwards to the tensor's own
-// deleter, which releases the manager context (often an owned PyObject).
+// Capture-less deleter for legacy DLPack tensors.
 static void dlpack_managed_deleter(void* ctx) {
     auto* managed = static_cast<DLManagedTensor*>(ctx);
     if (managed && managed->deleter) {
@@ -346,57 +505,24 @@ static void dlpack_managed_deleter(void* ctx) {
     }
 }
 
-static Tensor from_dlpack(py::object o) {
-    PyObject* cap_ptr = o.ptr();
-    py::object cap_holder; // Holds a reference to a capsule we produced
-
-    if (!PyCapsule_CheckExact(cap_ptr)) {
-        // Optimization: Use C-API to call __dlpack__ directly.
-        // faster than py::hasattr + o.attr()()
-        static PyObject* dlpack_str = PyUnicode_InternFromString("__dlpack__");
-        PyObject* res = PyObject_CallMethodObjArgs(o.ptr(), dlpack_str, nullptr);
-        if (!res) {
-             PyErr_Clear(); // Clear AttributeError
-             TP_THROW(TypeError, "Object is not a DLPack capsule and does not have __dlpack__ method");
-        }
-        // The reference is taken before validating: a permissive __getattr__
-        // makes any object look like it implements the protocol, so whatever
-        // came back must be owned (and released) even when it is not a capsule.
-        cap_holder = py::reinterpret_steal<py::object>(res);
-        cap_ptr = res;
+// Capture-less deleter for versioned DLPack tensors.
+static void dlpack_versioned_managed_deleter(void* ctx) {
+    auto* managed = static_cast<DLManagedTensorVersioned*>(ctx);
+    if (managed && managed->deleter) {
+        managed->deleter(managed);
     }
+}
 
-    // Validate before dereferencing: PyCapsule_GetName on a non-capsule
-    // returns NULL with an exception set, and reading through that pointer
-    // is a hard crash rather than a Python-level error.
-    if (!PyCapsule_IsValid(cap_ptr, "dltensor")) {
-        if (PyCapsule_IsValid(cap_ptr, "used_dltensor")) {
-            TP_THROW(ValueError,
-                     "DLPack capsule has already been consumed; a DLTensor can "
-                     "only be turned into a tensor once");
-        }
-        TP_THROW(TypeError,
-                 "expected a DLPack capsule named \"dltensor\", got ",
-                 Py_TYPE(cap_ptr)->tp_name);
-    }
-
-    DLManagedTensor* managed = (DLManagedTensor*)PyCapsule_GetPointer(cap_ptr, "dltensor");
-    if (!managed) TP_THROW(ValueError, "Invalid DLPack capsule pointer");
-    
-    // Rename to mark as consumed
-    PyCapsule_SetName(cap_ptr, "used_dltensor");
-    
-    // Extract metadata
-    DLTensor& dl = managed->dl_tensor;
+static Tensor tensor_from_dltensor(
+    const DLTensor& dl, void* managed_ctx, void (*deleter_fn)(void*)) {
     DType dtype = from_dlpack_dtype(dl.dtype);
     Device device = from_dlpack_device(dl.device);
-    
+
     std::vector<int64_t> shape(dl.shape, dl.shape + dl.ndim);
     std::vector<int64_t> strides;
     if (dl.strides) {
         strides.assign(dl.strides, dl.strides + dl.ndim);
     } else {
-        // Assume contiguous
         strides.resize(dl.ndim);
         int64_t stride = 1;
         for (int i = dl.ndim - 1; i >= 0; --i) {
@@ -404,25 +530,87 @@ static Tensor from_dlpack(py::object o) {
             stride *= shape[i];
         }
     }
-    
-    // Create DataPtr with custom deleter: state (the DLManagedTensor*)
-    // travels through the DataPtr context so the deleter itself is a
-    // capture-less function pointer.
 
-    // Calculate total bytes roughly for storage info (optional but good for tracking)
-    size_t nbytes = 1;
-    for(auto s : shape) nbytes *= s;
-    nbytes *= (dl.dtype.bits / 8);
-    
-    // Data pointer
+    // Compute exact addressable storage span for strided / non-contiguous views.
+    bool empty = false;
+    int64_t max_elem_offset = 0;
+    for (int i = 0; i < dl.ndim; ++i) {
+        if (shape[i] == 0) {
+            empty = true;
+            break;
+        }
+        if (shape[i] > 1 && strides[i] > 0) {
+            max_elem_offset += (shape[i] - 1) * strides[i];
+        }
+    }
+    const size_t elem_size = std::max<size_t>(1, (static_cast<size_t>(dl.dtype.bits) + 7) / 8);
+    const size_t nbytes = empty ? 0 : static_cast<size_t>(max_elem_offset + 1) * elem_size;
+
     void* data_ptr_raw = static_cast<char*>(dl.data) + dl.byte_offset;
-    
-    tensorplay::DataPtr ptr(data_ptr_raw, managed, &dlpack_managed_deleter, device);
-    tensorplay::Storage storage(std::move(ptr), nbytes); // Using wrapper constructor
-    
-    // Create Tensor directly with strides (Optimization: Avoid as_strided overhead)
+    tensorplay::DataPtr ptr(data_ptr_raw, managed_ctx, deleter_fn, device);
+    tensorplay::Storage storage(std::move(ptr), nbytes);
+
     auto impl = make_intrusive<tensorplay::TensorImpl>(storage, shape, strides, dtype);
     return Tensor(impl);
+}
+
+static Tensor from_dlpack(py::object o) {
+    PyObject* cap_ptr = o.ptr();
+    py::object cap_holder; // Holds a reference to a capsule we produced
+
+    if (!PyCapsule_CheckExact(cap_ptr)) {
+        if (!py::hasattr(o, "__dlpack__")) {
+            TP_THROW(TypeError, "Object is not a DLPack capsule and does not have __dlpack__ method");
+        }
+        py::object dlpack_fn = o.attr("__dlpack__");
+        py::object res;
+        try {
+            res = dlpack_fn(
+                py::arg("max_version") = py::make_tuple(DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION));
+        } catch (py::error_already_set& err) {
+            if (!err.matches(PyExc_TypeError)) {
+                throw;
+            }
+            res = dlpack_fn();
+        }
+        cap_holder = std::move(res);
+        cap_ptr = cap_holder.ptr();
+    }
+
+    if (PyCapsule_IsValid(cap_ptr, "dltensor_versioned")) {
+        auto* managed = static_cast<DLManagedTensorVersioned*>(
+            PyCapsule_GetPointer(cap_ptr, "dltensor_versioned"));
+        if (!managed) TP_THROW(ValueError, "Invalid versioned DLPack capsule pointer");
+        if (managed->version.major != DLPACK_MAJOR_VERSION) {
+            uint32_t got_major = managed->version.major;
+            if (managed->deleter) {
+                managed->deleter(managed);
+            }
+            PyCapsule_SetName(cap_ptr, "used_dltensor_versioned");
+            TP_THROW(ValueError, "Unsupported DLPack major version: ", got_major);
+        }
+        PyCapsule_SetName(cap_ptr, "used_dltensor_versioned");
+        return tensor_from_dltensor(
+            managed->dl_tensor, managed, &dlpack_versioned_managed_deleter);
+    }
+
+    if (PyCapsule_IsValid(cap_ptr, "used_dltensor_versioned") ||
+        PyCapsule_IsValid(cap_ptr, "used_dltensor")) {
+        TP_THROW(ValueError,
+                 "DLPack capsule has already been consumed; a DLTensor can "
+                 "only be turned into a tensor once");
+    }
+
+    if (!PyCapsule_IsValid(cap_ptr, "dltensor")) {
+        TP_THROW(TypeError,
+                 "expected a DLPack capsule named \"dltensor\" or \"dltensor_versioned\", got ",
+                 Py_TYPE(cap_ptr)->tp_name);
+    }
+
+    auto* managed = static_cast<DLManagedTensor*>(PyCapsule_GetPointer(cap_ptr, "dltensor"));
+    if (!managed) TP_THROW(ValueError, "Invalid DLPack capsule pointer");
+    PyCapsule_SetName(cap_ptr, "used_dltensor");
+    return tensor_from_dltensor(managed->dl_tensor, managed, &dlpack_managed_deleter);
 }
 
 // Helper function implementation
@@ -3940,10 +4128,15 @@ void init_tensor(py::module_& m) {
         })
         .def("__pow__", [](const Tensor&, py::object) { return not_implemented(); })
         .def("__rpow__", [](const Tensor&, py::object) { return not_implemented(); })
-        // DLPack
-        .def("__dlpack__", [](py::object self_obj, std::optional<int64_t> stream) {
-            return to_dlpack(self_obj, stream);
-        }, "stream"_a = py::none())
+        // DLPack (v0.x & v1.0 protocol)
+        .def("__dlpack__", [](py::object self_obj,
+                              std::optional<int64_t> stream,
+                              py::object max_version,
+                              py::object dl_device,
+                              std::optional<bool> copy) {
+            return to_dlpack(self_obj, stream, max_version, dl_device, copy);
+        }, "stream"_a = py::none(), "max_version"_a = py::none(),
+           "dl_device"_a = py::none(), "copy"_a = py::none())
         .def("__dlpack_device__", [](const Tensor& self) {
             DLDevice d = to_dlpack_device(self.device());
             return py::make_tuple(d.device_type, d.device_id);
