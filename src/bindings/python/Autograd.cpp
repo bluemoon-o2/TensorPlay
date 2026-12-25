@@ -34,13 +34,34 @@ inline bool fast_is_tensor(PyObject* obj) {
     return tensorplay::python_c::tpx_py_is_tensor(obj);
 }
 
+// Extract a Python sequence of Tensor-or-None elements directly via
+// CPythonBridge (zero-overhead type check, handles Tensor subclasses and None).
+inline tensorplay::tpx::variable_list extract_optional_tensor_sequence(
+    py::handle obj, const char* context_msg) {
+    py::object sequence = py::reinterpret_steal<py::object>(
+        PySequence_Fast(obj.ptr(), context_msg));
+    if (!sequence) throw py::error_already_set();
+    const Py_ssize_t size = PySequence_Fast_GET_SIZE(sequence.ptr());
+    tensorplay::tpx::variable_list out;
+    out.reserve(static_cast<size_t>(size));
+    for (Py_ssize_t i = 0; i < size; ++i) {
+        PyObject* item = PySequence_Fast_GET_ITEM(sequence.ptr(), i);
+        if (item == Py_None) {
+            out.emplace_back();
+        } else {
+            out.push_back(tensorplay::python_c::tpx_py_tensor(item));
+        }
+    }
+    return out;
+}
+
 // Requires-grad scan over one Python argument.  A direct tensor is
 // inspected; a list is descended only when every element is a tensor; any
 // other object (tuple, dict, mixed list) contributes nothing.  Stops at the
 // first tensor whose requires_grad bit is set.
 bool visit_requires_grad(PyObject* object) {
     if (fast_is_tensor(object)) {
-        return py::cast<const Tensor&>(py::handle(object)).requires_grad();
+        return tensorplay::python_c::tpx_py_tensor_cref(object).requires_grad();
     }
     if (PyList_Check(object)) {
         const Py_ssize_t size = PyList_GET_SIZE(object);
@@ -94,7 +115,7 @@ void collect_checkpoint_inputs(
     std::vector<tensorplay::tpx::Edge>& edges,
     bool& any_requires_grad) {
     if (fast_is_tensor(object.ptr())) {
-        const Tensor& input = py::cast<const Tensor&>(object);
+        const Tensor& input = tensorplay::python_c::tpx_py_tensor_cref(object.ptr());
         Tensor detached = input.detach();
         if (input.requires_grad()) {
             any_requires_grad = true;
@@ -194,7 +215,7 @@ void collect_checkpoint_outputs(
     std::vector<Tensor>& outputs,
     bool include_non_differentiable) {
     if (fast_is_tensor(object.ptr())) {
-        const Tensor& output = py::cast<const Tensor&>(object);
+        const Tensor& output = tensorplay::python_c::tpx_py_tensor_cref(object.ptr());
         if (checkpoint_differentiable(output) &&
             (include_non_differentiable || output.requires_grad())) {
             outputs.push_back(output);
@@ -240,7 +261,7 @@ py::object attach_checkpoint_outputs(
     size_t& output_index,
     bool force_requires_grad) {
     if (fast_is_tensor(object.ptr())) {
-        const Tensor& output = py::cast<const Tensor&>(object);
+        const Tensor& output = tensorplay::python_c::tpx_py_tensor_cref(object.ptr());
         if (!checkpoint_differentiable(output) ||
             (!force_requires_grad && !output.requires_grad())) {
             return py::reinterpret_borrow<py::object>(object);
@@ -307,8 +328,9 @@ void collect_grad_parameters(
     for (py::handle item :
          py::reinterpret_borrow<py::iterable>(parameter_iterable)) {
         if (fast_is_tensor(item.ptr()) &&
-            py::cast<const Tensor&>(item).requires_grad()) {
-            grad_parameters.push_back(py::cast<const Tensor&>(item));
+            tensorplay::python_c::tpx_py_tensor_cref(item.ptr()).requires_grad()) {
+            grad_parameters.push_back(
+                tensorplay::python_c::tpx_py_tensor_cref(item.ptr()));
         }
     }
 }
@@ -538,7 +560,7 @@ public:
         if (!fast_is_tensor(result.ptr())) {
             throw py::type_error("saved tensor unpack hook must return a Tensor");
         }
-        return py::cast<Tensor>(result);
+        return tensorplay::python_c::tpx_py_tensor(result.ptr());
     }
 
 private:
@@ -1477,7 +1499,7 @@ public:
         for (py::handle item : tensors) {
             auto& slot = saved.slots.emplace_back();
             if (item.is_none()) continue;
-            const auto& tensor = py::cast<const Tensor&>(item);
+            const auto& tensor = tensorplay::python_c::tpx_py_tensor_cref(item.ptr());
             if (!tensor.defined()) continue;
             auto fn = tensorplay::tpx::impl::grad_fn(tensor);
             const bool is_output = fn.get() == this;
@@ -1541,24 +1563,14 @@ public:
         tensorplay::tpx::variable_list results;
         if (result_obj.is_none()) return results;
         if (fast_is_tensor(result_obj.ptr())) {
-            results.push_back(py::cast<Tensor>(result_obj));
+            results.push_back(tensorplay::python_c::tpx_py_tensor(result_obj.ptr()));
             return results;
         }
         if (!PySequence_Check(result_obj.ptr())) {
             throw std::runtime_error(
                 "backward must return a Tensor, a sequence of Tensors, or None");
         }
-        py::object sequence = py::reinterpret_steal<py::object>(
-            PySequence_Fast(result_obj.ptr(), "invalid backward result"));
-        if (!sequence) throw py::error_already_set();
-        Py_ssize_t size = PySequence_Fast_GET_SIZE(sequence.ptr());
-        results.reserve(size);
-        for (Py_ssize_t i = 0; i < size; ++i) {
-            py::handle item(PySequence_Fast_GET_ITEM(sequence.ptr(), i));
-            results.push_back(item.is_none() ? Tensor() : py::cast<Tensor>(item));
-        }
-
-        return results;
+        return extract_optional_tensor_sequence(result_obj, "invalid backward result");
     }
 
     // A custom function's node is named after the function class
@@ -1837,8 +1849,9 @@ void init_autograd(py::module_& m) {
                     return std::move(grads);
                 }
                 py::gil_scoped_acquire gil;
-                return py::cast<std::vector<tensorplay::tpx::Tensor>>(
-                    keep->borrowed()(std::move(grads)));
+                py::object res = keep->borrowed()(std::move(grads));
+                return extract_optional_tensor_sequence(
+                    res, "pre-hook must return a sequence of Tensors");
             });
             return std::make_shared<NodeHookHandle>(
                 std::static_pointer_cast<tensorplay::tpx::Node>(self.shared_from_this()),
@@ -1874,8 +1887,9 @@ void init_autograd(py::module_& m) {
                     return std::vector<tensorplay::tpx::Tensor>(inputs);
                 }
                 py::gil_scoped_acquire gil;
-                return py::cast<std::vector<tensorplay::tpx::Tensor>>(
-                    keep->borrowed()(inputs, std::move(outputs)));
+                py::object res = keep->borrowed()(inputs, std::move(outputs));
+                return extract_optional_tensor_sequence(
+                    res, "post-hook must return a sequence of Tensors");
             });
             return std::make_shared<NodeHookHandle>(
                 std::static_pointer_cast<tensorplay::tpx::Node>(self.shared_from_this()),
@@ -1899,7 +1913,8 @@ void init_autograd(py::module_& m) {
                 if (replaced.is_none()) {
                     return std::vector<tensorplay::tpx::Tensor>(inputs);
                 }
-                return py::cast<std::vector<tensorplay::tpx::Tensor>>(replaced);
+                return extract_optional_tensor_sequence(
+                    replaced, "node hook must return a sequence of Tensors or None");
             });
             return std::make_shared<NodeHookHandle>(
                 std::static_pointer_cast<tensorplay::tpx::Node>(self.shared_from_this()),
@@ -1920,7 +1935,8 @@ void init_autograd(py::module_& m) {
                 py::tuple py_grads(grads.size());
                 for (size_t i = 0; i < grads.size(); ++i) {
                     if (grads[i].defined()) {
-                        py_grads[i] = py::cast(grads[i]);
+                        py_grads[i] = py::reinterpret_steal<py::object>(
+                            tensorplay::python_c::tpx_py_wrap(grads[i]));
                     } else {
                         py_grads[i] = py::none();
                     }
@@ -1929,17 +1945,8 @@ void init_autograd(py::module_& m) {
                 if (replaced.is_none()) {
                     return std::move(grads);
                 }
-                py::sequence seq = replaced.cast<py::sequence>();
-                std::vector<tensorplay::tpx::Tensor> out;
-                out.reserve(seq.size());
-                for (py::handle item : seq) {
-                    if (item.is_none()) {
-                        out.emplace_back();
-                    } else {
-                        out.push_back(py::cast<tensorplay::tpx::Tensor>(item));
-                    }
-                }
-                return out;
+                return extract_optional_tensor_sequence(
+                    replaced, "node pre-hook must return a sequence of Tensors or None");
             });
             return std::make_shared<NodeHookHandle>(
                 std::static_pointer_cast<tensorplay::tpx::Node>(self.shared_from_this()),
@@ -2435,7 +2442,7 @@ void init_autograd(py::module_& m) {
             for (Py_ssize_t i = 0; i < n_args; ++i) {
                 PyObject* item = PyTuple_GET_ITEM(args.ptr(), i);
                 if (fast_is_tensor(item)) {
-                    bool rg = py::cast<const Tensor&>(item).requires_grad();
+                    bool rg = tensorplay::python_c::tpx_py_tensor_cref(item).requires_grad();
                     any_rg |= rg;
                     PyObject* bit = rg ? Py_True : Py_False;
                     Py_INCREF(bit);
@@ -2472,9 +2479,9 @@ void init_autograd(py::module_& m) {
                 for (Py_ssize_t i = 0; i < n_args; ++i) {
                     PyObject* item = PyTuple_GET_ITEM(args.ptr(), i);
                     if (fast_is_tensor(item)
-                        && py::cast<const Tensor&>(item).requires_grad()) {
+                        && tensorplay::python_c::tpx_py_tensor_cref(item).requires_grad()) {
                         for (auto& e : tensorplay::tpx::collect_next_edges(
-                                 py::cast<const Tensor&>(item))) {
+                                 tensorplay::python_c::tpx_py_tensor_cref(item))) {
                             edges.push_back(std::move(e));
                         }
                     } else {
@@ -2528,7 +2535,7 @@ void init_autograd(py::module_& m) {
                 auto mark = [&](py::handle item) {
                     tensorplay::tpx::OutputSlotMeta m;
                     if (fast_is_tensor(item.ptr())) {
-                        Tensor& t = py::cast<Tensor&>(item);
+                        Tensor& t = tensorplay::python_c::tpx_py_tensor_mref(item.ptr());
                         if (isFloatingOrComplexType(t.dtype()) && !is_non_diff(item.ptr())) {
                             tensorplay::tpx::impl::set_requires_grad(t, true);
                             tensorplay::tpx::impl::set_grad_fn(t, shared, idx);
@@ -2601,7 +2608,7 @@ void init_autograd(py::module_& m) {
             for (Py_ssize_t i = 0; i < n_args; ++i) {
                 PyObject* item = PyTuple_GET_ITEM(args.ptr(), i);
                 if (fast_is_tensor(item)) {
-                    bool rg = py::cast<const Tensor&>(item).requires_grad();
+                    bool rg = tensorplay::python_c::tpx_py_tensor_cref(item).requires_grad();
                     any_rg |= rg;
                     PyObject* bit = rg ? Py_True : Py_False;
                     Py_INCREF(bit);
@@ -2650,9 +2657,9 @@ void init_autograd(py::module_& m) {
                 for (Py_ssize_t i = 0; i < n_args; ++i) {
                     PyObject* item = PyTuple_GET_ITEM(args.ptr(), i);
                     if (fast_is_tensor(item)
-                        && py::cast<const Tensor&>(item).requires_grad()) {
+                        && tensorplay::python_c::tpx_py_tensor_cref(item).requires_grad()) {
                         for (auto& e : tensorplay::tpx::collect_next_edges(
-                                 py::cast<const Tensor&>(item))) {
+                                 tensorplay::python_c::tpx_py_tensor_cref(item))) {
                             edges.push_back(std::move(e));
                         }
                     } else {
@@ -2713,7 +2720,7 @@ void init_autograd(py::module_& m) {
             auto mark = [&](py::handle item) {
                 tensorplay::tpx::OutputSlotMeta m;
                 if (fast_is_tensor(item.ptr())) {
-                    Tensor& t = py::cast<Tensor&>(item);
+                    Tensor& t = tensorplay::python_c::tpx_py_tensor_mref(item.ptr());
                     if (isFloatingOrComplexType(t.dtype()) && !is_non_diff(item.ptr())) {
                         tensorplay::tpx::impl::set_requires_grad(t, true);
                         tensorplay::tpx::impl::set_grad_fn(t, shared, idx);
@@ -2954,7 +2961,9 @@ void init_autograd(py::module_& m) {
                     py::list py_inputs(inputs.size());
                     for (size_t i = 0; i < inputs.size(); ++i) {
                         py_inputs[i] = inputs[i].defined()
-                            ? py::cast(inputs[i]) : py::none();
+                            ? py::reinterpret_steal<py::object>(
+                                  tensorplay::python_c::tpx_py_wrap(inputs[i]))
+                            : py::none();
                     }
                     py::list out_nodes(outputs.size());
                     py::list out_nrs(outputs.size());
@@ -2967,16 +2976,11 @@ void init_autograd(py::module_& m) {
                         root_nodes, root_nrs, py_inputs,
                         keep_graph, create_graph, accumulate_grad,
                         out_nodes, out_nrs);
-                    tensorplay::tpx::variable_list captured;
-                    if (!res.is_none()) {
-                        py::sequence seq = res.cast<py::sequence>();
-                        captured.reserve(seq.size());
-                        for (py::handle item : seq) {
-                            captured.push_back(
-                                item.is_none() ? Tensor() : py::cast<Tensor>(item));
-                        }
+                    if (res.is_none()) {
+                        return {};
                     }
-                    return captured;
+                    return extract_optional_tensor_sequence(
+                        res, "compiled autograd hook must return a sequence of Tensors or None");
                 });
         },
         "hook"_a.none());

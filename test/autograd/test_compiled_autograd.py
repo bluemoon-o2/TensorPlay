@@ -574,3 +574,43 @@ def test_dynamic_shapes_reuse_across_batch_sizes(device):
     stats = compiled_autograd.get_stats()
     assert stats["compilations"] == 1, f"Expected dynamic reuse across batch sizes, got {stats}"
     assert stats["cache_hits"] == 2, f"Expected 2 dynamic cache hits, got {stats}"
+
+
+def test_node_register_prehook_and_register_hook_tensor_cast():
+    # Direct regression for Node.register_prehook / Node.register_hook returning
+    # Tensor / None tuples (in eager mode and under compiled_autograd fallback).
+    x = tp.randn(2, 8, requires_grad=True)
+    y = (x * 2.0).sum()
+    seen_pre = []
+    h1 = y.grad_fn.register_prehook(lambda g: (seen_pre.append(len(g)), g)[1])
+    try:
+        (gx,) = tp.autograd.grad(y, x)
+    finally:
+        h1.remove()
+    assert seen_pre == [1]
+    _assert_close(gx, tp.full_like(x, 2.0))
+
+    # Prehook scaling incoming gradient
+    y2 = (x * 2.0).sum()
+    y2.grad_fn.register_prehook(lambda g: (g[0] * 3.0,))
+    (gx2,) = tp.autograd.grad(y2, x)
+    _assert_close(gx2, tp.full_like(x, 6.0))
+
+    # Posthook returning modified gradient list and handling None slot
+    a = tp.randn(2, 4, requires_grad=True)
+    b = tp.randn(2, 4, requires_grad=False)
+    z = (a + b).sum()
+    add_node = z.grad_fn.next_functions[0][0]
+    add_node.register_hook(lambda gi, go: (gi[0] * 4.0, None))
+    (ga,) = tp.autograd.grad(z, a)
+    _assert_close(ga, tp.full_like(a, 4.0))
+
+    if _HAS_NATIVE_HOOK:
+        compiled_autograd.reset()
+        with compiled_autograd.enable(backend="eager"):
+            y3 = (x * 2.0).sum()
+            y3.grad_fn.register_prehook(lambda g: (g[0] * 5.0,))
+            (gx3,) = tp.autograd.grad(y3, x)
+        _assert_close(gx3, tp.full_like(x, 10.0))
+        assert compiled_autograd.get_stats()["eager_fallbacks"] >= 1
+
