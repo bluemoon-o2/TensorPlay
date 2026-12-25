@@ -680,6 +680,17 @@ __device__ __forceinline__ SoftmaxMS<compute_t> softmax_block_reduce_ms(
   return scratch[0];
 }
 
+// Fast hardware single-precision exponential for float accumulators; double
+// keeps standard precision.
+template <typename T>
+__device__ __forceinline__ T softmax_fast_exp(T x) {
+  if constexpr (std::is_same_v<T, float>) {
+    return __expf(x);
+  } else {
+    return std::exp(x);
+  }
+}
+
 template <typename scalar_t, typename compute_t, int PACKS, bool LOG_MODE,
           typename out_t>
 __global__ void softmax_reg_packed_kernel(out_t* __restrict__ out,
@@ -729,19 +740,28 @@ __global__ void softmax_reg_packed_kernel(out_t* __restrict__ out,
 
   // Keep the exponential from the sum pass so the store pass scales instead
   // of recomputing it.  When the accumulator is the stored type the value
-  // overwrites its input word; a 16-bit row cannot hold it without rounding,
-  // so those rows recompute the exponential on the way out.  Padding slots
+  // overwrites its input word; for 16-bit inputs with small register slices
+  // (PACKS <= 4, covering up to 8192-element rows), a local float buffer
+  // avoids evaluating exp a second time on the store pass.  Padding slots
   // carry -inf, whose exponential is a zero that adds nothing; an all--inf row
   // keeps the NaN output a softmax of no finite element has.
-  constexpr bool kReuse = std::is_same_v<compute_t, scalar_t> && !LOG_MODE;
+  constexpr bool kReuseInPlace =
+      std::is_same_v<compute_t, scalar_t> && !LOG_MODE;
+  constexpr bool kCacheExp =
+      !kReuseInPlace && !LOG_MODE && (PACKS <= 4);
+  compute_t exp_cache[kCacheExp ? PACKS : 1][kCacheExp ? kPack : 1];
   compute_t thread_sum = compute_t(0);
 #pragma unroll
   for (int i = 0; i < PACKS; ++i) {
 #pragma unroll
     for (int k = 0; k < kPack; ++k) {
       const compute_t e =
-          std::exp(static_cast<compute_t>(v[i].v[k]) - row_max);
-      if constexpr (kReuse) v[i].v[k] = static_cast<scalar_t>(e);
+          softmax_fast_exp(static_cast<compute_t>(v[i].v[k]) - row_max);
+      if constexpr (kReuseInPlace) {
+        v[i].v[k] = static_cast<scalar_t>(e);
+      } else if constexpr (kCacheExp) {
+        exp_cache[i][k] = e;
+      }
       thread_sum += e;
     }
   }
@@ -759,12 +779,14 @@ __global__ void softmax_reg_packed_kernel(out_t* __restrict__ out,
         SoftmaxPack<scalar_t, kPack> r;
 #pragma unroll
         for (int k = 0; k < kPack; ++k) {
-          if constexpr (kReuse) {
+          if constexpr (kReuseInPlace) {
             r.v[k] = static_cast<scalar_t>(v[i].v[k] * norm);
+          } else if constexpr (kCacheExp) {
+            r.v[k] = static_cast<scalar_t>(exp_cache[i][k] * norm);
           } else {
             const compute_t x = static_cast<compute_t>(v[i].v[k]) - row_max;
-            r.v[k] =
-                static_cast<scalar_t>(LOG_MODE ? x - norm : std::exp(x) * norm);
+            r.v[k] = static_cast<scalar_t>(
+                LOG_MODE ? x - norm : softmax_fast_exp(x) * norm);
           }
         }
         softmax_store_stream(dst + slot, r);
@@ -779,12 +801,15 @@ __global__ void softmax_reg_packed_kernel(out_t* __restrict__ out,
       if (slot < packets) {
 #pragma unroll
         for (int k = 0; k < kPack; ++k) {
-          if constexpr (kReuse) {
+          if constexpr (kReuseInPlace) {
             row_out[slot * kPack + k] = static_cast<out_t>(v[i].v[k] * norm);
+          } else if constexpr (kCacheExp) {
+            row_out[slot * kPack + k] =
+                static_cast<out_t>(exp_cache[i][k] * norm);
           } else {
             const compute_t x = static_cast<compute_t>(v[i].v[k]) - row_max;
-            row_out[slot * kPack + k] =
-                static_cast<out_t>(LOG_MODE ? x - norm : std::exp(x) * norm);
+            row_out[slot * kPack + k] = static_cast<out_t>(
+                LOG_MODE ? x - norm : softmax_fast_exp(x) * norm);
           }
         }
       }
@@ -830,7 +855,8 @@ __global__ void softmax_reg_scalar_kernel(out_t* __restrict__ out,
   compute_t thread_sum = compute_t(0);
 #pragma unroll
   for (int i = 0; i < REG; ++i) {
-    const compute_t e = std::exp(static_cast<compute_t>(v[i]) - thread_max);
+    const compute_t e =
+        softmax_fast_exp(static_cast<compute_t>(v[i]) - thread_max);
     if constexpr (kReuse) v[i] = static_cast<scalar_t>(e);
     thread_sum += e;
   }
@@ -846,8 +872,8 @@ __global__ void softmax_reg_scalar_kernel(out_t* __restrict__ out,
         row_out[slot] = static_cast<out_t>(v[i] * norm);
       } else {
         const compute_t x = static_cast<compute_t>(v[i]) - thread_max;
-        row_out[slot] =
-            static_cast<out_t>(LOG_MODE ? x - norm : std::exp(x) * norm);
+        row_out[slot] = static_cast<out_t>(
+            LOG_MODE ? x - norm : softmax_fast_exp(x) * norm);
       }
     }
   }

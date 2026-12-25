@@ -23,7 +23,9 @@ namespace fe = cudnn_frontend;
 #include <cstdlib>
 #include <mutex>
 #include <memory>
+#include <atomic>
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <algorithm>
 
@@ -233,6 +235,43 @@ static bool conv_large_enough_to_tune(int64_t N, int64_t K, int64_t C, int64_t R
                          static_cast<double>(R) * static_cast<double>(S);
     return flops >= 5e7;
 }
+
+#if defined(TP_HAS_CUDNN_FRONTEND)
+#if defined(USE_METAX)
+// Tracks whether the cuDNN-compatible v8 heuristic query failed on this
+// runtime so forward, backward, and transposed paths all skip repeated probes
+// and fall back straight to the tuned legacy descriptor path.
+static std::atomic<bool> g_metax_v8_conv_unavailable{false};
+#endif
+
+// Query heuristic engine configs safely across cuDNN 8.x/9.x and compatible
+// runtimes. If the backend returns BAD_PARAM on a count query, return empty
+// rather than passing a guessed count into getEngineConfig() (where an
+// unwritten output count would trigger std::length_error on vector::resize).
+static fe::EngineConfigList query_engine_configs(
+    fe::EngineHeuristics& heuristics) {
+    try {
+        const int64_t count = heuristics.getEngineConfigCount();
+        if (count <= 0) return {};
+        return heuristics.getEngineConfig(count);
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+static fe::EngineConfigList query_heuristics_configs(
+    fe::OperationGraph& op_graph, cudnnBackendHeurMode_t mode) {
+    try {
+        auto heuristics = fe::EngineHeuristicsBuilder()
+                              .setOperationGraph(op_graph)
+                              .setHeurMode(mode)
+                              .build();
+        return query_engine_configs(heuristics);
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+#endif
 
 static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const Tensor& bias, const std::vector<int64_t>& stride_arg, const std::vector<int64_t>& padding_arg, const std::vector<int64_t>& dilation_arg, int64_t groups, bool fused_relu, Tensor out_provided = {}) {
     convolution::check_conv_shapes(input, weight, bias, groups, false);
@@ -455,13 +494,7 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
     // The heuristic's fallback list: engines ranked without the instant
     // model, including the plain ones it leaves out.
     auto fallback_engine_configs = [](fe::OperationGraph& op_graph) {
-        auto heuristics = fe::EngineHeuristicsBuilder()
-                              .setOperationGraph(op_graph)
-                              .setHeurMode(CUDNN_HEUR_MODE_FALLBACK)
-                              .build();
-        fe::EngineConfigList configs =
-            heuristics.getEngineConfig(heuristics.getEngineConfigCount());
-        return configs;
+        return query_heuristics_configs(op_graph, CUDNN_HEUR_MODE_FALLBACK);
     };
 
     // Numerical-note based engine filter: an engine is unusable when it is
@@ -505,30 +538,22 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
                          size_t candidate_limit) -> std::shared_ptr<fe::ExecutionPlan> {
         const bool deterministic = tensorplay::globalContext().deterministicAlgorithms();
         const bool allow_tf32 = tensorplay::globalContext().allowTF32CuDNN();
-        auto heuristics = fe::EngineHeuristicsBuilder()
-                              .setOperationGraph(op_graph)
-                              .setHeurMode(CUDNN_HEUR_MODE_INSTANT)
-                              .build();
-        // Benchmarking times the candidates of the same heuristic list the
-        // plain path ranks; switching to the fallback list instead loses the
-        // leading engines and ends up measurably slower than just taking the
-        // first entry.  The plain path walks the whole ranked list too: the
-        // first entry alone would leave the scratch bound nothing to choose
-        // among on shapes where the leading engine asks for a workspace many
-        // times the output itself.
-        auto& engine_configs = heuristics.getEngineConfig(heuristics.getEngineConfigCount());
+        auto engine_configs =
+            query_heuristics_configs(op_graph, CUDNN_HEUR_MODE_INSTANT);
+#if defined(CUDNN_HEUR_MODE_A)
+        if (engine_configs.empty()) {
+            engine_configs =
+                query_heuristics_configs(op_graph, CUDNN_HEUR_MODE_A);
+        }
+#endif
+        if (engine_configs.empty()) {
+            engine_configs = fallback_engine_configs(op_graph);
+        }
         if (engine_configs.empty()) {
             TP_THROW(RuntimeError, "cuDNN: no engine configs for conv2d");
         }
         auto filtered = usable_engine_configs(engine_configs, deterministic,
                                               allow_tf32, dtype);
-        if (filtered.empty()) {
-            // The top configs are all unusable; fall back to the full
-            // heuristic list before giving up on filtering.
-            engine_configs = heuristics.getEngineConfig(heuristics.getEngineConfigCount());
-            filtered = usable_engine_configs(engine_configs, deterministic,
-                                             allow_tf32, dtype);
-        }
         if (filtered.empty()) {
             // The instant list can hold tensor-core engines only; the fallback
             // list carries the plain ones a float32 call without TF32 needs.
@@ -688,6 +713,14 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
         benchmark_plan || conv_large_enough_to_tune(N, K, C, R, S, OH, OW, groups);
     const size_t candidate_limit = benchmark_plan ? kConvBenchmarkPlanLimit
                                                   : kConvFirstUseCandidateLimit;
+#if defined(USE_METAX)
+    if (g_metax_v8_conv_unavailable.load(std::memory_order_relaxed)) {
+        return conv2d_cudnn_legacy(
+            input, weight, bias, stride_arg, padding_arg, dilation_arg, groups,
+            fused_relu);
+    }
+    try {
+#endif
     {
         std::lock_guard<std::mutex> lock(g_conv_cache_mutex);
         auto it = g_conv_plan_cache.find(key);
@@ -863,6 +896,14 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
     auto workspace = getAllocator(DeviceType::CUDA)->allocate(workspace_size ? workspace_size : 1);
 
     run_plan(*plan, workspace.get(), workspace_size);
+#if defined(USE_METAX)
+    } catch (const std::exception&) {
+        g_metax_v8_conv_unavailable.store(true, std::memory_order_relaxed);
+        return conv2d_cudnn_legacy(
+            input, weight, bias, stride_arg, padding_arg, dilation_arg, groups,
+            fused_relu);
+    }
+#endif
 
     if (post_bias_add) {
         Tensor bias_c = bias.is_contiguous() ? bias : bias.contiguous();
@@ -923,6 +964,11 @@ Tensor conv_transpose2d_cudnn_v8(const Tensor& input, const Tensor& weight,
                                  int64_t groups,
                                  const std::vector<int64_t>& dilation) {
 #if defined(TP_HAS_CUDNN_FRONTEND)
+#if defined(USE_METAX)
+    if (g_metax_v8_conv_unavailable.load(std::memory_order_relaxed)) {
+        return Tensor();
+    }
+#endif
     if (input.dim() != 4 || weight.dim() != 4) return Tensor();
     if (input.dtype() != DType::Float32 && input.dtype() != DType::Float16 &&
         input.dtype() != DType::BFloat16) {
@@ -1081,7 +1127,7 @@ Tensor conv_transpose2d_cudnn_v8(const Tensor& input, const Tensor& weight,
                                   .setOperationGraph(op_graph)
                                   .setHeurMode(CUDNN_HEUR_MODE_INSTANT)
                                   .build();
-            auto engine_configs = heuristics.getEngineConfig(heuristics.getEngineConfigCount());
+            auto engine_configs = query_engine_configs(heuristics);
             auto drop = [=](cudnnBackendDescriptor_t c) {
                 if (deterministic &&
                     fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC>(c)) {
@@ -1106,8 +1152,7 @@ Tensor conv_transpose2d_cudnn_v8(const Tensor& input, const Tensor& weight,
                                             .setOperationGraph(op_graph)
                                             .setHeurMode(CUDNN_HEUR_MODE_FALLBACK)
                                             .build();
-                fe::EngineConfigList plain = plain_heuristics.getEngineConfig(
-                    plain_heuristics.getEngineConfigCount());
+                fe::EngineConfigList plain = query_engine_configs(plain_heuristics);
                 fe::filter(plain, kept, drop);
             }
             if (kept.empty()) kept = engine_configs;
@@ -1171,6 +1216,11 @@ Tensor conv2d_grad_input_cudnn_v8(const Tensor& grad_output, const Tensor& input
                                   int64_t groups,
                                   const std::vector<int64_t>& dilation) {
 #if defined(TP_HAS_CUDNN_FRONTEND)
+#if defined(USE_METAX)
+    if (g_metax_v8_conv_unavailable.load(std::memory_order_relaxed)) {
+        return Tensor();
+    }
+#endif
     if (input.dim() != 4 || weight.dim() != 4 || grad_output.dim() != 4) {
         return Tensor();
     }
@@ -1335,7 +1385,7 @@ Tensor conv2d_grad_input_cudnn_v8(const Tensor& grad_output, const Tensor& input
                                   .setOperationGraph(op_graph)
                                   .setHeurMode(CUDNN_HEUR_MODE_INSTANT)
                                   .build();
-            auto engine_configs = heuristics.getEngineConfig(heuristics.getEngineConfigCount());
+            auto engine_configs = query_engine_configs(heuristics);
             auto drop = [=](cudnnBackendDescriptor_t c) {
                 if (deterministic &&
                     fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC>(c)) {
@@ -1360,8 +1410,7 @@ Tensor conv2d_grad_input_cudnn_v8(const Tensor& grad_output, const Tensor& input
                                             .setOperationGraph(op_graph)
                                             .setHeurMode(CUDNN_HEUR_MODE_FALLBACK)
                                             .build();
-                fe::EngineConfigList plain = plain_heuristics.getEngineConfig(
-                    plain_heuristics.getEngineConfigCount());
+                fe::EngineConfigList plain = query_engine_configs(plain_heuristics);
                 fe::filter(plain, kept, drop);
             }
             if (kept.empty()) kept = engine_configs;
@@ -1410,6 +1459,11 @@ Tensor conv2d_grad_weight_cudnn_v8(const Tensor& grad_output, const Tensor& inpu
                                    int64_t groups,
                                    const std::vector<int64_t>& dilation) {
 #if defined(TP_HAS_CUDNN_FRONTEND)
+#if defined(USE_METAX)
+    if (g_metax_v8_conv_unavailable.load(std::memory_order_relaxed)) {
+        return Tensor();
+    }
+#endif
     if (input.dim() != 4 || weight.dim() != 4 || grad_output.dim() != 4) {
         return Tensor();
     }
@@ -1576,7 +1630,7 @@ Tensor conv2d_grad_weight_cudnn_v8(const Tensor& grad_output, const Tensor& inpu
                                   .setOperationGraph(op_graph)
                                   .setHeurMode(CUDNN_HEUR_MODE_INSTANT)
                                   .build();
-            auto engine_configs = heuristics.getEngineConfig(heuristics.getEngineConfigCount());
+            auto engine_configs = query_engine_configs(heuristics);
             auto drop = [=](cudnnBackendDescriptor_t c) {
                 if (deterministic &&
                     fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC>(c)) {
@@ -1601,8 +1655,7 @@ Tensor conv2d_grad_weight_cudnn_v8(const Tensor& grad_output, const Tensor& inpu
                                             .setOperationGraph(op_graph)
                                             .setHeurMode(CUDNN_HEUR_MODE_FALLBACK)
                                             .build();
-                fe::EngineConfigList plain = plain_heuristics.getEngineConfig(
-                    plain_heuristics.getEngineConfigCount());
+                fe::EngineConfigList plain = query_engine_configs(plain_heuristics);
                 fe::filter(plain, kept, drop);
             }
             if (kept.empty()) kept = engine_configs;

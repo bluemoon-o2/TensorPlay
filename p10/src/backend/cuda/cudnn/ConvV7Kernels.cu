@@ -318,6 +318,7 @@ Tensor conv2d_cudnn_legacy(
     std::string cache_key = make_conv_fwd_cache_key(
         input_c, weight_c, stride, padding, dilation, groups, false);
     if (deterministic) cache_key += ":det";
+    cache_key += tensorplay::globalContext().allowTF32CuDNN() ? ":tf32=1" : ":tf32=0";
 
     cudnnConvolutionFwdAlgo_t algorithm = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM;
     size_t workspace_size = 0;

@@ -5,15 +5,15 @@
 // to inline asm whose address constraint its assembler rejects for the vector
 // words these kernels move, so that path takes a plain access instead: every
 // value is kept and only the cache hint is dropped.  The AMD toolchain has no
-// overload of the intrinsics for these vector words and likewise takes the
-// plain access.
+// overload of the intrinsics for these vector words, and on MetaX GPUs plain
+// vector accesses saturate HBM bandwidth better than evict-first hints.
 
 namespace tensorplay {
 namespace cuda {
 
 template <typename T>
 __device__ __forceinline__ T tp_ldcs(const T* p) {
-#if defined(USE_ROCM) || defined(USE_COREX)
+#if defined(USE_ROCM) || defined(USE_COREX) || defined(USE_METAX)
     return *p;
 #else
     return __ldcs(p);
@@ -25,7 +25,7 @@ __device__ __forceinline__ T tp_ldcs(const T* p) {
 // streaming hint above.
 template <typename T>
 __device__ __forceinline__ T tp_ldcg(const T* p) {
-#if defined(USE_ROCM) || defined(USE_COREX)
+#if defined(USE_ROCM) || defined(USE_COREX) || defined(USE_METAX)
     return *p;
 #else
     return __ldcg(p);
@@ -34,7 +34,7 @@ __device__ __forceinline__ T tp_ldcg(const T* p) {
 
 template <typename T, typename V>
 __device__ __forceinline__ void tp_stcs(T* p, const V& value) {
-#if defined(USE_ROCM) || defined(USE_COREX)
+#if defined(USE_ROCM) || defined(USE_COREX) || defined(USE_METAX)
     *p = value;
 #else
     __stcs(p, value);
