@@ -13,7 +13,7 @@
 #include <cudnn.h>
 #endif
 #ifdef TP_HAS_CUDNN_FRONTEND
-#include <cudnn_frontend.h>
+#include "cudnn/CudnnFrontendCompat.h"
 namespace fe = cudnn_frontend;
 #endif
 

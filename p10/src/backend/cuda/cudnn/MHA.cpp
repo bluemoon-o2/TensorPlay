@@ -8,7 +8,8 @@
 #include "Exception.h"
 #include "Tensor.h"
 
-#if defined(TP_HAS_CUDNN_FRONTEND) && defined(USE_CUDNN) && !defined(USE_ROCM)
+#if defined(TP_HAS_CUDNN_FRONTEND) && defined(USE_CUDNN) && !defined(USE_ROCM) && \
+    !defined(USE_METAX)
 #include <cudnn.h>
 #include <cudnn_frontend.h>
 #include <cudnn_frontend_version.h>
@@ -30,7 +31,7 @@ namespace tensorplay {
 namespace cuda {
 
 #if !defined(TP_HAS_CUDNN_FRONTEND) || !defined(USE_CUDNN) || defined(USE_ROCM) || \
-    !defined(CUDNN_VERSION) || (CUDNN_VERSION < 8900) || \
+    defined(USE_METAX) || !defined(CUDNN_VERSION) || (CUDNN_VERSION < 8900) || \
     !defined(CUDNN_FRONTEND_VERSION) || (CUDNN_FRONTEND_VERSION < 10100)
 
 bool is_cudnn_sdpa_available() { return false; }

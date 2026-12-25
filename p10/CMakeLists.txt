@@ -1514,10 +1514,13 @@ if(USE_METAX)
     target_compile_options(p10 PRIVATE -include climits)
     target_link_directories(p10 PRIVATE ${TP_MACA_LIBRARY_DIR})
     target_link_libraries(p10 PRIVATE ${TP_METAX_CU_OBJECTS} ${TP_MACA_LIBRARIES})
-    # The mcdnn library serves the descriptor-style cuDNN API through the
-    # compatibility headers; the graph-plan frontend has no counterpart, so
-    # TP_HAS_CUDNN_FRONTEND stays off and the legacy convolution path runs.
+    # Enable the cuDNN v8 backend graph-plan frontend on HPCC when cudnn_backend.h
+    # and the header-only frontend descriptors are present; older MACA SDKs without
+    # cudnn_backend.h keep the descriptor-style v7 convolution path.
     target_compile_definitions(p10 PRIVATE USE_CUDA USE_CUDNN USE_METAX TP_WARP_SIZE=64)
+    if(TP_MACA_HAS_CUDNN_BACKEND)
+        target_compile_definitions(p10 PRIVATE TP_HAS_CUDNN_FRONTEND)
+    endif()
     if(USE_NCCL AND TP_MACA_HAS_CCL)
         target_compile_definitions(p10 PRIVATE USE_NCCL)
     endif()

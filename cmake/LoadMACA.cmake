@@ -23,12 +23,14 @@
 #   TP_MACA_HAS_FLASH_ATTN  TRUE when native libhcFlashAttn/libmcFlashAttn is present
 #   TP_MACA_HAS_TLASS_EX    TRUE when native libhctlassEx/libmctlassEx is present
 #   TP_MACA_HAS_CCL         TRUE when libhccl/libmccl and nccl.h are present
+#   TP_MACA_HAS_CUDNN_BACKEND TRUE when cuDNN v8 backend API + frontend headers exist
 
 set(TP_MACA_FOUND FALSE)
 set(TP_MACA_IS_HPCC FALSE)
 set(TP_MACA_HAS_FLASH_ATTN FALSE)
 set(TP_MACA_HAS_TLASS_EX FALSE)
 set(TP_MACA_HAS_CCL FALSE)
+set(TP_MACA_HAS_CUDNN_BACKEND FALSE)
 
 # Resolve SDK root: prefer explicit existing env vars, then /opt/maca, then /opt/hpcc.
 set(_tp_maca_candidates "")
@@ -272,6 +274,15 @@ endif()
 if(TP_MACA_HAS_TLASS_EX)
   list(APPEND TP_MACA_EXTRA_DEFINES -DTP_METAX_HAS_TLASS_EX)
 endif()
+set(_tp_cudnn_fe_dir "${CMAKE_SOURCE_DIR}/third_party/cudnn_frontend/include")
+if(TP_MACA_IS_HPCC AND
+   EXISTS "${TP_MACA_CU_BRIDGE}/include/cudnn_backend.h" AND
+   EXISTS "${_tp_cudnn_fe_dir}/cudnn_frontend_ConvDesc.h")
+  set(TP_MACA_HAS_CUDNN_BACKEND TRUE)
+  list(APPEND TP_MACA_INCLUDE_DIRS "${_tp_cudnn_fe_dir}")
+  list(APPEND TP_MACA_HOST_INCLUDE_DIRS "${_tp_cudnn_fe_dir}")
+  list(APPEND TP_MACA_EXTRA_DEFINES -DTP_HAS_CUDNN_FRONTEND)
+endif()
 
 # Probe whether mxcc/htcc supports compressing the bundled device fatbin
 # (--offload-compress); this shrinks .hc_fatbin/.mc_fatbin by ~3-4x with no
@@ -331,7 +342,7 @@ set(TP_MACA_HOST_COMPILE_FLAGS
 )
 
 set(TP_MACA_FOUND TRUE)
-message(STATUS "MetaX SDK: ${TP_MACA_PATH} (stack=${TP_MACA_STACK}, version=${TP_MACA_VERSION}, cuda_compat=${TP_MACA_CUDA_VERSION}, driver=${TP_MACA_MXCC}, arch=${TP_MACA_DEVICE_ARCH}, ccl=${TP_MACA_HAS_CCL}, flash_attn=${TP_MACA_HAS_FLASH_ATTN}, tlassEx=${TP_MACA_HAS_TLASS_EX}, compress=${TP_MACA_HAS_OFFLOAD_COMPRESS})")
+message(STATUS "MetaX SDK: ${TP_MACA_PATH} (stack=${TP_MACA_STACK}, version=${TP_MACA_VERSION}, cuda_compat=${TP_MACA_CUDA_VERSION}, driver=${TP_MACA_MXCC}, arch=${TP_MACA_DEVICE_ARCH}, ccl=${TP_MACA_HAS_CCL}, flash_attn=${TP_MACA_HAS_FLASH_ATTN}, tlassEx=${TP_MACA_HAS_TLASS_EX}, cudnn_v8=${TP_MACA_HAS_CUDNN_BACKEND}, compress=${TP_MACA_HAS_OFFLOAD_COMPRESS})")
 
 if(NOT TP_MACA_MB_PER_JOB)
   set(TP_MACA_MB_PER_JOB 3072)

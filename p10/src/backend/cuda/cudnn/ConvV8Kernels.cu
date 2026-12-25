@@ -1,8 +1,7 @@
 // TP_HAS_CUDNN_FRONTEND comes from the build, which also puts the headers on
 // the include path: a CUDA target that cannot see them fails to configure.
 #if defined(TP_HAS_CUDNN_FRONTEND)
-#include <cudnn_frontend.h>
-#include <cudnn_frontend_find_plan.h>
+#include "cudnn/CudnnFrontendCompat.h"
 namespace fe = cudnn_frontend;
 #endif
 #include "cudnn/ConvShared.h"
