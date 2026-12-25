@@ -201,9 +201,9 @@ cannot run:
 
 | Area | State in a MACA build |
 | --- | --- |
-| Elementwise, activations, reductions | CUDA kernels compiled by `mxcc` |
-| BLAS (`mm`, `addmm`, `bmm`, ...) | CUDA kernels calling `mcblas` through the cuBLAS compatibility headers |
-| Convolution | the shared, v7 and v8 kernel files build against `mcdnn`; the v8 graph-plan frontend compiles out, so `conv2d` runs the legacy path and the gradient kernels use the descriptor API |
+| Elementwise, activations, reductions | CUDA kernels compiled by `mxcc`/`htcc` with `TP_WARP_SIZE=64`, plain full-bandwidth vector loads/stores (`StreamingAccess.cuh`), `__expf` + 16-bit `exp_cache` softmax, and native `relu.out` |
+| BLAS (`mm`, `addmm`, `bmm`, `_scaled_mm`) | CUDA kernels calling `mcblas`/`hcblas` & `hcblasLt` through cuBLAS compatibility headers (including TF32, FP16/BF16, and FP8 `_scaled_mm` with HPCC scaling modes + clean fallback) |
+| Convolution | shared, v7, and v8 kernel files build against `mcdnn`/`hcdnn`; HPCC includes `CudnnFrontendCompat.h` (`TP_HAS_CUDNN_FRONTEND`) with cached automatic fallback to the TF32-aware, autotuned legacy descriptor path when a runtime's v8 heuristic query is unavailable |
 | Quantized GEMM | `QuantGemmKernels.cu` builds with 64-wide wave reductions (int8/int4 weight-only & W8A8 rescale); only the NVIDIA-specific inline PTX tinygemm kernels (`mma.sync`, `lop3`, `cp.async`) are guarded out |
 | Grouped GEMM | backed by `libhctlassEx.so` (`GroupedGemmMetax.cpp` / `hctlassExGroupGemmBasic`) when shipped by the HPCC/MACA SDK, with zero-copy row/transposed expert stacks; falls back to `GroupedGemmFallback.cpp` on older SDKs without `tlassEx` |
 | Transformers attention | backed by native FlashAttention v2 (`libhcFlashAttn.so` / `SdpaMetax.cpp`) for FP16/BF16 forward & backward (BHSD/BSHD zero-copy, GQA/MQA, causal, softcap, sliding window, ALiBi, packed varlen, paged `block_table`); falls back to `SdpaComposed.cpp` for FP32 or SDKs without `FlashAttn` |
@@ -236,11 +236,15 @@ with this one); it is a wheel, so no compiler toolchain is needed to install it,
 and it is not needed for anything else.
 
 A device driven by this stack is named for the stack inside the kernel-writing
-runtime (`maca`, 64-wide warps) and is compiled with the warp width and the
-options that stack's backend defines.  The framework still presents the same
-device as an accelerator, so the launch path translates the name where it looks
-a device up, and a precompiled kernel is read from the stack's own image name
-(`.mcfatbin`).
+runtime (`maca` or `hpcc`, 64-wide warps) and is compiled with 64-lane
+wavefront heuristics (`stax/runtime/triton_heuristics.py`,
+`stax/heuristics/triton_codegen/pointwise.py`, `reduction.py`) and the options
+that stack's backend defines. On HPCC hosts where `/opt/hpcc` is present but
+`HPCC_PATH` was not exported in the shell environment, `stax/runtime/hints.py`
+populates `HPCC_PATH=/opt/hpcc` automatically before invoking the Triton
+driver. The framework still presents the same device as an accelerator, so the
+launch path translates the name where it looks a device up, and a precompiled
+kernel is read from the stack's own image name (`.mcfatbin` / `.hcfatbin`).
 
 Measured on the C500 above, warm, against eager and against the reference
 framework's own graph compiler running the same function:
@@ -414,6 +418,29 @@ cascade, so its failure count does not measure backend coverage.  The earlier
 than of the scatter it appeared in: `sort` along a dimension other than the
 last returned zeroed and shuffled rows, and the out-of-range permutation it
 produced then drove the backward scatter past the end of its output buffer.
+
+## C550 / HPCC 3.8.2 benchmarks
+
+Measured on a single MetaX C550 (`Mars X203`, 64 GB, `aarch64`, HPCC 3.8.2.5,
+`HPCC_PATH=/opt/hpcc`, `allow_tf32=True`), one library per process, against the
+vendor's reference build (`2.10.0+mars3.8.2.2`) on the same card:
+
+| Workload | TensorPlay | reference | comparison |
+| --- | ---: | ---: | --- |
+| `relu / exp / sigmoid / gelu f32 (16M)` | **0.093–0.095 ms (1414–1436 GB/s)** | 0.094–0.096 ms (1399–1429 GB/s) | **faster (1.01x)** |
+| `softmax f32 (4096x4096)` | **0.101 ms (1331 GB/s)** | 0.101 ms (1329 GB/s) | **1.00x tie** |
+| `mm f32 (TF32) / f16 (4096)` | **1.289 ms (106.7 TF/s) / 0.508 ms (270.8 TF/s)** | 1.288 ms / 0.507 ms | **1.00x tie** |
+| `conv2d f32 / f16 (8x64x56x56 k3)` | **0.127 / 0.133 ms (14.56 / 13.93 TF/s)** | 0.139 / 0.148 ms (13.29 / 12.53 TF/s) | **1.09x / 1.11x faster** |
+| `sdpa f16 / bf16 (2x8x1024x64)` | **0.087 / 0.087 ms (49.64 / 49.58 TF/s)** | 0.195 / 0.197 ms (22.03 / 21.80 TF/s) | **2.24x / 2.26x faster** |
+| `stax` compiled `(a+b).relu()*2` (16M) | **0.138 ms (2.42x)** | 0.141 ms (2.30x) | **faster** |
+| `stax` compiled `RMSNorm` (4096x4096 bf16) | **0.093–0.119 ms (4.9x–6.3x)** | 0.137 ms (3.95x) | **1.15x–1.47x faster** |
+| `stax` compiled BF16 LLM Decoder Layer (8192 tok, GQA 32/8) | **12.936 ms (633k tok/s, 0 graph breaks)** | 12.988 ms (631k tok/s, flash_attn graph break) | **faster, no graph breaks** |
+| `_scaled_mm` FP8 E4M3→BF16 (4096) | **3.647 ms (37.7 TF/s)** | fails (`CUBLAS_STATUS_INVALID_VALUE`) | **functional advantage** |
+
+`benchmark/validate_metax_backend.py --device cuda` passes **24/24** cases on
+C550, and dual-GPU MarsLink C550 passes all HCCL collectives, native
+`hcclCommSplit`, 2-GPU `DistributedDataParallel`, and dual-GPU `VMMArena`
+(43.91 GB/s 64 MB `all_reduce` bus bandwidth).
 
 ## Compatibility
 
