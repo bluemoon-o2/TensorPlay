@@ -1,4 +1,5 @@
 #include "backend/cpu/PointwiseKernelsCommon.h"
+#include "cpu/VecUnaryPrimitives.h"
 
 namespace tensorplay {
 namespace cpu {
@@ -602,13 +603,273 @@ Tensor& gelu_out_cpu(const Tensor& self, const std::string& approximate,
     return write_out(out, allocating(self));
 }
 
-Tensor gelu_backward_impl(const Tensor& grad_output, const Tensor& self, const std::string& approximate) {
-    if (approximate == "none") {
-        return activation_backward_kernel(grad_output, self, GeluBackwardNone{});
-    } else if (approximate == "tanh") {
-        return activation_backward_kernel(grad_output, self, GeluBackwardTanh{});
+#if defined(__x86_64__) && defined(TP_VECUNARY_SLEEF)
+namespace {
+
+// Exact GELU derivative on 8 float lanes, reusing a single exp(-0.5*x^2)
+// for both erf(x / sqrt(2)) and pdf = kBeta * exp(-0.5*x^2).
+__attribute__((target("avx2,fma"), always_inline))
+inline __m256 gelu_bwd_none_vec_f32(__m256 dy, __m256 x) {
+    const __m256 signbit = _mm256_set1_ps(-0.0f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 half = _mm256_set1_ps(0.5f);
+    const __m256 kAlpha = _mm256_set1_ps(0.70710678118654752440f);
+    const __m256 kBeta = _mm256_set1_ps(0.39894228040143267794f);
+    const __m256 kP = _mm256_set1_ps(0.3275911f);
+    const __m256 kExpFloor = _mm256_set1_ps(-87.33654475055310f);
+
+    const __m256 z = _mm256_mul_ps(x, kAlpha);
+    const __m256 abs_z = _mm256_andnot_ps(signbit, z);
+    const __m256 t = _mm256_div_ps(one, _mm256_fmadd_ps(kP, abs_z, one));
+    __m256 p = _mm256_set1_ps(1.061405429f);
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(-1.453152027f));
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(1.421413741f));
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(-0.284496736f));
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(0.254829592f));
+    p = _mm256_mul_ps(p, t);
+
+    const __m256 arg = _mm256_mul_ps(_mm256_mul_ps(x, x), _mm256_set1_ps(-0.5f));
+    const __m256 raw_decay =
+        vecunary::v_exp_f32_fast(_mm256_max_ps(kExpFloor, arg));
+    // Zero lanes strictly below the underflow floor while preserving NaN.
+    const __m256 decay =
+        _mm256_and_ps(raw_decay, _mm256_cmp_ps(arg, kExpFloor, _CMP_NLE_UQ));
+    const __m256 erf_abs = _mm256_fnmadd_ps(p, decay, one);
+    const __m256 erf_z = _mm256_or_ps(_mm256_and_ps(signbit, z), erf_abs);
+    const __m256 cdf = _mm256_mul_ps(half, _mm256_add_ps(one, erf_z));
+    const __m256 pdf = _mm256_mul_ps(kBeta, decay);
+    return _mm256_mul_ps(dy, _mm256_fmadd_ps(x, pdf, cdf));
+}
+
+// Tanh-approximated GELU derivative on 8 float lanes using inline v_tanh_f32.
+__attribute__((target("avx2,fma"), always_inline))
+inline __m256 gelu_bwd_tanh_vec_f32(__m256 dy, __m256 x) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 half = _mm256_set1_ps(0.5f);
+    const __m256 kBeta = _mm256_set1_ps(0.79788456080286535588f);
+    const __m256 kKappa = _mm256_set1_ps(0.044715f);
+    const __m256 kThreeKappa = _mm256_set1_ps(3.0f * 0.044715f);
+
+    const __m256 x_sq = _mm256_mul_ps(x, x);
+    const __m256 inner =
+        _mm256_mul_ps(_mm256_mul_ps(kBeta, x), _mm256_fmadd_ps(kKappa, x_sq, one));
+    const __m256 tanh_inner = vecunary::v_tanh_f32(inner);
+    const __m256 left_deriv = _mm256_mul_ps(half, _mm256_add_ps(one, tanh_inner));
+    const __m256 tanh_deriv = _mm256_fnmadd_ps(tanh_inner, tanh_inner, one);
+    const __m256 inner_deriv =
+        _mm256_mul_ps(kBeta, _mm256_fmadd_ps(kThreeKappa, x_sq, one));
+    const __m256 right_deriv =
+        _mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(half, x), tanh_deriv), inner_deriv);
+    return _mm256_mul_ps(dy, _mm256_add_ps(left_deriv, right_deriv));
+}
+
+template <bool TanhMode, bool GradScalar>
+__attribute__((target("avx2,fma"), noinline))
+void gelu_bwd_f32_avx2(const float* dy, const float* x, float* dst, int64_t n) {
+    const __m256 g0 = GradScalar ? _mm256_set1_ps(dy[0]) : _mm256_setzero_ps();
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256 dy0 = GradScalar ? g0 : _mm256_loadu_ps(dy + i);
+        const __m256 dy1 = GradScalar ? g0 : _mm256_loadu_ps(dy + i + 8);
+        const __m256 x0 = _mm256_loadu_ps(x + i);
+        const __m256 x1 = _mm256_loadu_ps(x + i + 8);
+        if constexpr (TanhMode) {
+            _mm256_storeu_ps(dst + i,     gelu_bwd_tanh_vec_f32(dy0, x0));
+            _mm256_storeu_ps(dst + i + 8, gelu_bwd_tanh_vec_f32(dy1, x1));
+        } else {
+            _mm256_storeu_ps(dst + i,     gelu_bwd_none_vec_f32(dy0, x0));
+            _mm256_storeu_ps(dst + i + 8, gelu_bwd_none_vec_f32(dy1, x1));
+        }
     }
-    TP_THROW(ValueError, "approximate argument must be either none or tanh, but got " + approximate);
+    for (; i + 8 <= n; i += 8) {
+        const __m256 dy0 = GradScalar ? g0 : _mm256_loadu_ps(dy + i);
+        const __m256 x0 = _mm256_loadu_ps(x + i);
+        if constexpr (TanhMode) {
+            _mm256_storeu_ps(dst + i, gelu_bwd_tanh_vec_f32(dy0, x0));
+        } else {
+            _mm256_storeu_ps(dst + i, gelu_bwd_none_vec_f32(dy0, x0));
+        }
+    }
+    const float gs = GradScalar ? dy[0] : 0.0f;
+    for (; i < n; ++i) {
+        const float g = GradScalar ? gs : dy[i];
+        dst[i] = TanhMode ? gelu_backward_tanh_scalar(g, x[i])
+                          : gelu_backward_none_scalar(g, x[i]);
+    }
+}
+
+template <bool TanhMode, bool GradScalar>
+__attribute__((target("avx2,fma"), noinline))
+void gelu_bwd_f64_avx2(const double* dy, const double* x, double* dst, int64_t n) {
+    const __m256d one = _mm256_set1_pd(1.0);
+    const __m256d half = _mm256_set1_pd(0.5);
+    const __m256d g0 = GradScalar ? _mm256_set1_pd(dy[0]) : _mm256_setzero_pd();
+    int64_t i = 0;
+    if constexpr (!TanhMode) {
+        const __m256d kAlpha = _mm256_set1_pd(0.70710678118654752440);
+        const __m256d kBeta = _mm256_set1_pd(0.39894228040143267794);
+        const __m256d neg_half = _mm256_set1_pd(-0.5);
+        for (; i + 4 <= n; i += 4) {
+            const __m256d dy0 = GradScalar ? g0 : _mm256_loadu_pd(dy + i);
+            const __m256d x0 = _mm256_loadu_pd(x + i);
+            const __m256d cdf =
+                _mm256_mul_pd(half, _mm256_add_pd(one, tpsleef::erf(_mm256_mul_pd(x0, kAlpha))));
+            const __m256d pdf =
+                _mm256_mul_pd(kBeta, vecunary::v_exp_f64(_mm256_mul_pd(_mm256_mul_pd(x0, x0), neg_half)));
+            _mm256_storeu_pd(dst + i, _mm256_mul_pd(dy0, _mm256_fmadd_pd(x0, pdf, cdf)));
+        }
+    } else {
+        const __m256d kBeta = _mm256_set1_pd(0.79788456080286535588);
+        const __m256d kKappa = _mm256_set1_pd(0.044715);
+        const __m256d kThreeKappa = _mm256_set1_pd(3.0 * 0.044715);
+        for (; i + 4 <= n; i += 4) {
+            const __m256d dy0 = GradScalar ? g0 : _mm256_loadu_pd(dy + i);
+            const __m256d x0 = _mm256_loadu_pd(x + i);
+            const __m256d x_sq = _mm256_mul_pd(x0, x0);
+            const __m256d inner =
+                _mm256_mul_pd(_mm256_mul_pd(kBeta, x0), _mm256_fmadd_pd(kKappa, x_sq, one));
+            const __m256d th = vecunary::v_tanh_f64(inner);
+            const __m256d left_d = _mm256_mul_pd(half, _mm256_add_pd(one, th));
+            const __m256d th_d = _mm256_fnmadd_pd(th, th, one);
+            const __m256d in_d = _mm256_mul_pd(kBeta, _mm256_fmadd_pd(kThreeKappa, x_sq, one));
+            const __m256d right_d = _mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(half, x0), th_d), in_d);
+            _mm256_storeu_pd(dst + i, _mm256_mul_pd(dy0, _mm256_add_pd(left_d, right_d)));
+        }
+    }
+    const double gs = GradScalar ? dy[0] : 0.0;
+    for (; i < n; ++i) {
+        const double g = GradScalar ? gs : dy[i];
+        dst[i] = TanhMode ? gelu_backward_tanh_scalar(g, x[i])
+                          : gelu_backward_none_scalar(g, x[i]);
+    }
+}
+
+template <bool TanhMode, bool GradScalar>
+__attribute__((target("avx2,fma"), noinline))
+void gelu_bwd_bf16_avx2(const uint16_t* dy, const uint16_t* x, uint16_t* dst, int64_t n) {
+    const float gs = GradScalar ? vecreduced::widen_bf16_one(dy[0]) : 0.0f;
+    const __m256 g0 = _mm256_set1_ps(gs);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 dy0 = GradScalar ? g0 : vecreduced::widen_bf16_8(dy + i);
+        const __m256 x0 = vecreduced::widen_bf16_8(x + i);
+        const __m256 r = TanhMode ? gelu_bwd_tanh_vec_f32(dy0, x0)
+                                  : gelu_bwd_none_vec_f32(dy0, x0);
+        vecreduced::store_bf16_8(dst + i, r);
+    }
+    for (; i < n; ++i) {
+        const float g = GradScalar ? gs : vecreduced::widen_bf16_one(dy[i]);
+        const float xv = vecreduced::widen_bf16_one(x[i]);
+        dst[i] = vecreduced::narrow_bf16_one(
+            TanhMode ? gelu_backward_tanh_scalar(g, xv)
+                     : gelu_backward_none_scalar(g, xv));
+    }
+}
+
+template <bool TanhMode, bool GradScalar>
+__attribute__((target("avx2,fma,f16c"), noinline))
+void gelu_bwd_f16_avx2(const uint16_t* dy, const uint16_t* x, uint16_t* dst, int64_t n) {
+    const float gs = GradScalar ? vecreduced::widen_one(dy[0]) : 0.0f;
+    const __m256 g0 = _mm256_set1_ps(gs);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 dy0 = GradScalar ? g0 : vecreduced::widen8(dy + i);
+        const __m256 x0 = vecreduced::widen8(x + i);
+        const __m256 r = TanhMode ? gelu_bwd_tanh_vec_f32(dy0, x0)
+                                  : gelu_bwd_none_vec_f32(dy0, x0);
+        vecreduced::lay_f16_8<false>(dst + i, r);
+    }
+    for (; i < n; ++i) {
+        const float g = GradScalar ? gs : vecreduced::widen_one(dy[i]);
+        const float xv = vecreduced::widen_one(x[i]);
+        dst[i] = vecreduced::narrow_one(
+            TanhMode ? gelu_backward_tanh_scalar(g, xv)
+                     : gelu_backward_none_scalar(g, xv));
+    }
+}
+
+template <bool TanhMode>
+Tensor gelu_bwd_vec_dispatch(const Tensor& grad_output, const Tensor& self) {
+    const DType dt = grad_output.dtype();
+    const int64_t n = grad_output.numel();
+    Tensor result = Tensor::empty(
+        static_cast<std::vector<int64_t>>(grad_output.shape()), dt, grad_output.device());
+    if (n == 0) return result;
+    const bool grad_scalar = is_zero_stride_scalar(grad_output);
+    Tensor g_c = grad_scalar ? grad_output : grad_output.contiguous();
+    Tensor x_c = self.contiguous();
+    if (dt == DType::Float32) {
+        const float* gp = g_c.data_ptr<float>();
+        const float* xp = x_c.data_ptr<float>();
+        float* dp = result.data_ptr<float>();
+        parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+            if (grad_scalar) {
+                gelu_bwd_f32_avx2<TanhMode, true>(gp, xp + begin, dp + begin, end - begin);
+            } else {
+                gelu_bwd_f32_avx2<TanhMode, false>(gp + begin, xp + begin, dp + begin, end - begin);
+            }
+        });
+    } else if (dt == DType::Float64) {
+        const double* gp = g_c.data_ptr<double>();
+        const double* xp = x_c.data_ptr<double>();
+        double* dp = result.data_ptr<double>();
+        parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+            if (grad_scalar) {
+                gelu_bwd_f64_avx2<TanhMode, true>(gp, xp + begin, dp + begin, end - begin);
+            } else {
+                gelu_bwd_f64_avx2<TanhMode, false>(gp + begin, xp + begin, dp + begin, end - begin);
+            }
+        });
+    } else if (dt == DType::BFloat16) {
+        const uint16_t* gp = reinterpret_cast<const uint16_t*>(g_c.data_ptr<BFloat16>());
+        const uint16_t* xp = reinterpret_cast<const uint16_t*>(x_c.data_ptr<BFloat16>());
+        uint16_t* dp = reinterpret_cast<uint16_t*>(result.data_ptr<BFloat16>());
+        parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+            if (grad_scalar) {
+                gelu_bwd_bf16_avx2<TanhMode, true>(gp, xp + begin, dp + begin, end - begin);
+            } else {
+                gelu_bwd_bf16_avx2<TanhMode, false>(gp + begin, xp + begin, dp + begin, end - begin);
+            }
+        });
+    } else {
+        const uint16_t* gp = reinterpret_cast<const uint16_t*>(g_c.data_ptr<Half>());
+        const uint16_t* xp = reinterpret_cast<const uint16_t*>(x_c.data_ptr<Half>());
+        uint16_t* dp = reinterpret_cast<uint16_t*>(result.data_ptr<Half>());
+        parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+            if (grad_scalar) {
+                gelu_bwd_f16_avx2<TanhMode, true>(gp, xp + begin, dp + begin, end - begin);
+            } else {
+                gelu_bwd_f16_avx2<TanhMode, false>(gp + begin, xp + begin, dp + begin, end - begin);
+            }
+        });
+    }
+    return result;
+}
+
+} // namespace
+#endif
+
+Tensor gelu_backward_impl(const Tensor& grad_output, const Tensor& self, const std::string& approximate) {
+    const bool is_none = (approximate == "none");
+    const bool is_tanh = (approximate == "tanh");
+    if (!is_none && !is_tanh) {
+        TP_THROW(ValueError, "approximate argument must be either none or tanh, but got " + approximate);
+    }
+#if defined(__x86_64__) && defined(TP_VECUNARY_SLEEF)
+    const DType dt = grad_output.dtype();
+    const bool vec_dt =
+        (dt == DType::Float32 || dt == DType::Float64 || dt == DType::BFloat16 ||
+         (dt == DType::Float16 && vecreduced::f16c_available()));
+    if (vec_dt && self.dtype() == dt && grad_output.numel() == self.numel() &&
+        vecunary::avx2_available()) {
+        return is_none ? gelu_bwd_vec_dispatch<false>(grad_output, self)
+                       : gelu_bwd_vec_dispatch<true>(grad_output, self);
+    }
+#endif
+    if (is_none) {
+        return activation_backward_kernel(grad_output, self, GeluBackwardNone{});
+    }
+    return activation_backward_kernel(grad_output, self, GeluBackwardTanh{});
 }
 
 // The destination-writing pair of gelu_backward: the approximation chooses the
@@ -699,9 +960,72 @@ struct HardtanhBackwardAt {
     }
 };
 
+#if defined(__x86_64__)
+namespace {
+template <bool GradScalar>
+__attribute__((target("avx2"), noinline))
+void hardtanh_bwd_f32_avx2(const float* dy, const float* x, float* dst, int64_t n,
+                           float lo, float hi) {
+    const __m256 vlo = _mm256_set1_ps(lo);
+    const __m256 vhi = _mm256_set1_ps(hi);
+    const __m256 g0 = GradScalar ? _mm256_set1_ps(dy[0]) : _mm256_setzero_ps();
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m256 x0 = _mm256_loadu_ps(x + i);
+        const __m256 x1 = _mm256_loadu_ps(x + i + 8);
+        const __m256 x2 = _mm256_loadu_ps(x + i + 16);
+        const __m256 x3 = _mm256_loadu_ps(x + i + 24);
+        const __m256 m0 = _mm256_or_ps(_mm256_cmp_ps(x0, vlo, _CMP_LE_OQ), _mm256_cmp_ps(x0, vhi, _CMP_GE_OQ));
+        const __m256 m1 = _mm256_or_ps(_mm256_cmp_ps(x1, vlo, _CMP_LE_OQ), _mm256_cmp_ps(x1, vhi, _CMP_GE_OQ));
+        const __m256 m2 = _mm256_or_ps(_mm256_cmp_ps(x2, vlo, _CMP_LE_OQ), _mm256_cmp_ps(x2, vhi, _CMP_GE_OQ));
+        const __m256 m3 = _mm256_or_ps(_mm256_cmp_ps(x3, vlo, _CMP_LE_OQ), _mm256_cmp_ps(x3, vhi, _CMP_GE_OQ));
+        _mm256_storeu_ps(dst + i,      _mm256_andnot_ps(m0, GradScalar ? g0 : _mm256_loadu_ps(dy + i)));
+        _mm256_storeu_ps(dst + i + 8,  _mm256_andnot_ps(m1, GradScalar ? g0 : _mm256_loadu_ps(dy + i + 8)));
+        _mm256_storeu_ps(dst + i + 16, _mm256_andnot_ps(m2, GradScalar ? g0 : _mm256_loadu_ps(dy + i + 16)));
+        _mm256_storeu_ps(dst + i + 24, _mm256_andnot_ps(m3, GradScalar ? g0 : _mm256_loadu_ps(dy + i + 24)));
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 x0 = _mm256_loadu_ps(x + i);
+        const __m256 m0 = _mm256_or_ps(_mm256_cmp_ps(x0, vlo, _CMP_LE_OQ), _mm256_cmp_ps(x0, vhi, _CMP_GE_OQ));
+        _mm256_storeu_ps(dst + i, _mm256_andnot_ps(m0, GradScalar ? g0 : _mm256_loadu_ps(dy + i)));
+    }
+    const float gs = GradScalar ? dy[0] : 0.0f;
+    for (; i < n; ++i) {
+        dst[i] = (x[i] <= lo || x[i] >= hi) ? 0.0f : (GradScalar ? gs : dy[i]);
+    }
+}
+} // namespace
+#endif
+
 Tensor hardtanh_backward_kernel_impl(const Tensor& grad_output, const Tensor& self, const Scalar& min_val, const Scalar& max_val) {
     double lo = min_val.toDouble();
     double hi = max_val.toDouble();
+#if defined(__x86_64__)
+    if (grad_output.dtype() == DType::Float32 && self.dtype() == DType::Float32 &&
+        grad_output.numel() == self.numel() && vecunary::avx2_available()) {
+        const int64_t n = grad_output.numel();
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(grad_output.shape()),
+            DType::Float32, grad_output.device());
+        if (n == 0) return result;
+        const bool grad_scalar = is_zero_stride_scalar(grad_output);
+        Tensor g_c = grad_scalar ? grad_output : grad_output.contiguous();
+        Tensor x_c = self.contiguous();
+        const float* gp = g_c.data_ptr<float>();
+        const float* xp = x_c.data_ptr<float>();
+        float* dp = result.data_ptr<float>();
+        const float lof = static_cast<float>(lo);
+        const float hif = static_cast<float>(hi);
+        parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+            if (grad_scalar) {
+                hardtanh_bwd_f32_avx2<true>(gp, xp + begin, dp + begin, end - begin, lof, hif);
+            } else {
+                hardtanh_bwd_f32_avx2<false>(gp + begin, xp + begin, dp + begin, end - begin, lof, hif);
+            }
+        });
+        return result;
+    }
+#endif
     return activation_backward_kernel(grad_output, self, HardtanhBackwardAt{lo, hi});
 }
 

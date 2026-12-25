@@ -1,4 +1,5 @@
 #include "backend/cpu/PointwiseKernelsCommon.h"
+#include "cpu/VecUnaryPrimitives.h"
 
 namespace tensorplay {
 namespace cpu {
@@ -18,7 +19,7 @@ namespace softmax_row {
 // buffer and walking them one at a time pays a store-to-load forward and a
 // serial chain of adds per row -- which is what a narrow normalization unit
 // spends most of its time on.
-__attribute__((target("avx512f")))
+__attribute__((target("avx2,fma")))
 inline float hsum_f32_256(__m256 v) {
     __m128 s = _mm_add_ps(_mm256_castps256_ps128(v),
                           _mm256_extractf128_ps(v, 1));
@@ -27,7 +28,7 @@ inline float hsum_f32_256(__m256 v) {
     return _mm_cvtss_f32(s);
 }
 
-__attribute__((target("avx512f")))
+__attribute__((target("avx2,fma")))
 inline float hmax_f32_256(__m256 v) {
     __m128 s = _mm_max_ps(_mm256_castps256_ps128(v),
                           _mm256_extractf128_ps(v, 1));
@@ -36,21 +37,21 @@ inline float hmax_f32_256(__m256 v) {
     return _mm_cvtss_f32(s);
 }
 
-__attribute__((target("avx512f")))
+__attribute__((target("avx512f,avx2,fma")))
 inline float hsum_f32_512(__m512 v) {
     return hsum_f32_256(_mm256_add_ps(
         _mm512_castps512_ps256(v),
         _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v), 1))));
 }
 
-__attribute__((target("avx512f")))
+__attribute__((target("avx512f,avx2,fma")))
 inline float hmax_f32_512(__m512 v) {
     return hmax_f32_256(_mm256_max_ps(
         _mm512_castps512_ps256(v),
         _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v), 1))));
 }
 
-__attribute__((target("avx512f")))
+__attribute__((target("avx2,fma")))
 inline double hsum_f64_256(__m256d v) {
     __m128d s = _mm_add_pd(_mm256_castpd256_pd128(v),
                            _mm256_extractf128_pd(v, 1));
@@ -58,7 +59,7 @@ inline double hsum_f64_256(__m256d v) {
     return _mm_cvtsd_f64(s);
 }
 
-__attribute__((target("avx512f")))
+__attribute__((target("avx2,fma")))
 inline double hmax_f64_256(__m256d v) {
     __m128d s = _mm_max_pd(_mm256_castpd256_pd128(v),
                            _mm256_extractf128_pd(v, 1));
@@ -66,13 +67,13 @@ inline double hmax_f64_256(__m256d v) {
     return _mm_cvtsd_f64(s);
 }
 
-__attribute__((target("avx512f")))
+__attribute__((target("avx512f,avx2,fma")))
 inline double hsum_f64_512(__m512d v) {
     return hsum_f64_256(_mm256_add_pd(
         _mm512_castpd512_pd256(v), _mm512_extractf64x4_pd(v, 1)));
 }
 
-__attribute__((target("avx512f")))
+__attribute__((target("avx512f,avx2,fma")))
 inline double hmax_f64_512(__m512d v) {
     return hmax_f64_256(_mm256_max_pd(
         _mm512_castpd512_pd256(v), _mm512_extractf64x4_pd(v, 1)));
@@ -86,26 +87,26 @@ inline double hmax_f64_512(__m512d v) {
 // each.  The lanes the mask drops are the ones the previous block already
 // accounted for, so the block's own exponentials can be stored as they are:
 // they are the same values that block wrote.
-__attribute__((target("avx512f")))
+__attribute__((target("avx512f,avx2,fma")))
 inline __m512 band_f32_512(__m512 a, __m512 b) {
     return _mm512_castsi512_ps(_mm512_and_si512(
         _mm512_castps_si512(a), _mm512_castps_si512(b)));
 }
 
-__attribute__((target("avx512f")))
+__attribute__((target("avx512f,avx2,fma")))
 inline __m512d band_f64_512(__m512d a, __m512d b) {
     return _mm512_castsi512_pd(_mm512_and_si512(
         _mm512_castpd_si512(a), _mm512_castpd_si512(b)));
 }
 
-__attribute__((target("avx512f")))
+__attribute__((target("avx2,fma")))
 inline __m256 tail_mask_f32_256(int64_t overlap) {
     const __m256i lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     return _mm256_castsi256_ps(_mm256_cmpgt_epi32(
         lanes, _mm256_set1_epi32(static_cast<int>(overlap) - 1)));
 }
 
-__attribute__((target("avx512f")))
+__attribute__((target("avx512f,avx2,fma")))
 inline __m512 tail_mask_f32_512(int64_t overlap) {
     const __m512i lanes =
         _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
@@ -115,14 +116,14 @@ inline __m512 tail_mask_f32_512(int64_t overlap) {
         _mm512_maskz_mov_epi32(keep, _mm512_set1_epi32(-1)));
 }
 
-__attribute__((target("avx512f")))
+__attribute__((target("avx2,fma")))
 inline __m256d tail_mask_f64_256(int64_t overlap) {
     const __m256i lanes = _mm256_setr_epi64x(0, 1, 2, 3);
     return _mm256_castsi256_pd(_mm256_cmpgt_epi64(
         lanes, _mm256_set1_epi64x(overlap - 1)));
 }
 
-__attribute__((target("avx512f")))
+__attribute__((target("avx512f,avx2,fma")))
 inline __m512d tail_mask_f64_512(int64_t overlap) {
     const __m512i lanes = _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 6, 7);
     const __mmask8 keep = _mm512_cmpgt_epi64_mask(
@@ -131,8 +132,16 @@ inline __m512d tail_mask_f64_512(int64_t overlap) {
         _mm512_maskz_mov_epi64(keep, _mm512_set1_epi64(-1)));
 }
 
-#define TP_SOFTMAX_ROW_F32(fn_suffix, vec_t, width, exp_fn, nn_log, mm_add, mm_sub, mm_mul, mm_max, mm_and, mm_load, mm_store, mm_set1, mm_zero) \
-__attribute__((target("avx512f")))                                       \
+#ifdef TP_VECUNARY_SLEEF
+#define TP_SOFTMAX_EXP_F32_256 tensorplay::cpu::vecunary::v_exp_f32
+#define TP_SOFTMAX_EXP_F64_256 tensorplay::cpu::vecunary::v_exp_f64
+#else
+#define TP_SOFTMAX_EXP_F32_256 tensorplay::tpsleef::exp
+#define TP_SOFTMAX_EXP_F64_256 tensorplay::tpsleef::exp
+#endif
+
+#define TP_SOFTMAX_ROW_F32(fn_suffix, tgt, vec_t, width, exp_fn, nn_log, mm_add, mm_sub, mm_mul, mm_max, mm_and, mm_load, mm_store, mm_set1, mm_zero) \
+__attribute__((target(tgt)))                                             \
 inline float row_max_##fn_suffix(const float* x, int64_t n) {            \
     vec_t m = mm_set1(x[0]);                                             \
     int64_t i = 1;                                                       \
@@ -143,7 +152,7 @@ inline float row_max_##fn_suffix(const float* x, int64_t n) {            \
     return best;                                                         \
 }                                                                        \
 template <bool Store>                                                    \
-__attribute__((target("avx512f")))                                       \
+__attribute__((target(tgt)))                                             \
 inline float row_expsum_##fn_suffix(const float* x, float m, float* out, int64_t n) { \
     vec_t vm = mm_set1(m);                                               \
     vec_t a0 = mm_zero(), a1 = mm_zero(), a2 = mm_zero(), a3 = mm_zero();\
@@ -186,7 +195,7 @@ inline float row_expsum_##fn_suffix(const float* x, float m, float* out, int64_t
     }                                                                    \
     return s;                                                            \
 }                                                                        \
-__attribute__((target("avx512f")))                                       \
+__attribute__((target(tgt)))                                             \
 inline void row_scale_##fn_suffix(float* out, float inv, int64_t n) {    \
     vec_t vi = mm_set1(inv);                                             \
     int64_t i = 0;                                                       \
@@ -194,7 +203,7 @@ inline void row_scale_##fn_suffix(float* out, float inv, int64_t n) {    \
         mm_store(out + i, mm_mul(mm_load(out + i), vi));                 \
     for (; i < n; ++i) out[i] *= inv;                                    \
 }                                                                        \
-__attribute__((target("avx512f")))                                       \
+__attribute__((target(tgt)))                                             \
 inline void row_logmode_##fn_suffix(const float* x, float* out, float m, float lse, int64_t n) { \
     vec_t vm = mm_set1(m), vl = mm_set1(lse);                            \
     int64_t i = 0;                                                       \
@@ -202,7 +211,7 @@ inline void row_logmode_##fn_suffix(const float* x, float* out, float m, float l
         mm_store(out + i, mm_sub(mm_sub(mm_load(x + i), vm), vl));       \
     for (; i < n; ++i) out[i] = (x[i] - m) - lse;                        \
 }                                                                        \
-__attribute__((target("avx512f")))                                       \
+__attribute__((target(tgt)))                                             \
 inline void row_log_##fn_suffix(float* x, int64_t n) {                   \
     int64_t i = 0;                                                       \
     for (; i + width <= n; i += width)                                   \
@@ -210,16 +219,16 @@ inline void row_log_##fn_suffix(float* x, int64_t n) {                   \
     for (; i < n; ++i) x[i] = std::log(x[i]);                            \
 }
 
-TP_SOFTMAX_ROW_F32(f32_512, __m512, 16, tensorplay::tpsleef::exp,
+TP_SOFTMAX_ROW_F32(f32_512, "avx512f,avx2,fma", __m512, 16, tensorplay::tpsleef::exp,
                    tensorplay::tpsleef::log, _mm512_add_ps, _mm512_sub_ps, _mm512_mul_ps, _mm512_max_ps,
                    band_f32_512, _mm512_loadu_ps, _mm512_storeu_ps, _mm512_set1_ps, _mm512_setzero_ps)
-TP_SOFTMAX_ROW_F32(f32_256, __m256, 8, tensorplay::tpsleef::exp,
+TP_SOFTMAX_ROW_F32(f32_256, "avx2,fma", __m256, 8, TP_SOFTMAX_EXP_F32_256,
                    tensorplay::tpsleef::log, _mm256_add_ps, _mm256_sub_ps, _mm256_mul_ps, _mm256_max_ps,
                    _mm256_and_ps, _mm256_loadu_ps, _mm256_storeu_ps, _mm256_set1_ps, _mm256_setzero_ps)
 #undef TP_SOFTMAX_ROW_F32
 
-#define TP_SOFTMAX_ROW_F64(fn_suffix, vec_t, width, exp_fn, nn_log, mm_add, mm_sub, mm_mul, mm_max, mm_and, mm_load, mm_store, mm_set1, mm_zero) \
-__attribute__((target("avx512f")))                                       \
+#define TP_SOFTMAX_ROW_F64(fn_suffix, tgt, vec_t, width, exp_fn, nn_log, mm_add, mm_sub, mm_mul, mm_max, mm_and, mm_load, mm_store, mm_set1, mm_zero) \
+__attribute__((target(tgt)))                                             \
 inline double row_max_##fn_suffix(const double* x, int64_t n) {          \
     vec_t m = mm_set1(x[0]);                                             \
     int64_t i = 1;                                                       \
@@ -230,7 +239,7 @@ inline double row_max_##fn_suffix(const double* x, int64_t n) {          \
     return best;                                                         \
 }                                                                        \
 template <bool Store>                                                    \
-__attribute__((target("avx512f")))                                       \
+__attribute__((target(tgt)))                                             \
 inline double row_expsum_##fn_suffix(const double* x, double m, double* out, int64_t n) { \
     vec_t vm = mm_set1(m);                                               \
     vec_t a0 = mm_zero(), a1 = mm_zero(), a2 = mm_zero(), a3 = mm_zero();\
@@ -273,7 +282,7 @@ inline double row_expsum_##fn_suffix(const double* x, double m, double* out, int
     }                                                                    \
     return s;                                                            \
 }                                                                        \
-__attribute__((target("avx512f")))                                       \
+__attribute__((target(tgt)))                                             \
 inline void row_scale_##fn_suffix(double* out, double inv, int64_t n) {  \
     vec_t vi = mm_set1(inv);                                             \
     int64_t i = 0;                                                       \
@@ -281,7 +290,7 @@ inline void row_scale_##fn_suffix(double* out, double inv, int64_t n) {  \
         mm_store(out + i, mm_mul(mm_load(out + i), vi));                 \
     for (; i < n; ++i) out[i] *= inv;                                    \
 }                                                                        \
-__attribute__((target("avx512f")))                                       \
+__attribute__((target(tgt)))                                             \
 inline void row_logmode_##fn_suffix(const double* x, double* out, double m, double lse, int64_t n) { \
     vec_t vm = mm_set1(m), vl = mm_set1(lse);                            \
     int64_t i = 0;                                                       \
@@ -289,7 +298,7 @@ inline void row_logmode_##fn_suffix(const double* x, double* out, double m, doub
         mm_store(out + i, mm_sub(mm_sub(mm_load(x + i), vm), vl));       \
     for (; i < n; ++i) out[i] = (x[i] - m) - lse;                        \
 }                                                                        \
-__attribute__((target("avx512f")))                                       \
+__attribute__((target(tgt)))                                             \
 inline void row_log_##fn_suffix(double* x, int64_t n) {                  \
     int64_t i = 0;                                                       \
     for (; i + width <= n; i += width)                                   \
@@ -297,13 +306,15 @@ inline void row_log_##fn_suffix(double* x, int64_t n) {                  \
     for (; i < n; ++i) x[i] = std::log(x[i]);                            \
 }
 
-TP_SOFTMAX_ROW_F64(f64_512, __m512d, 8, tensorplay::tpsleef::exp,
+TP_SOFTMAX_ROW_F64(f64_512, "avx512f,avx2,fma", __m512d, 8, tensorplay::tpsleef::exp,
                    tensorplay::tpsleef::log, _mm512_add_pd, _mm512_sub_pd, _mm512_mul_pd, _mm512_max_pd,
                    band_f64_512, _mm512_loadu_pd, _mm512_storeu_pd, _mm512_set1_pd, _mm512_setzero_pd)
-TP_SOFTMAX_ROW_F64(f64_256, __m256d, 4, tensorplay::tpsleef::exp,
+TP_SOFTMAX_ROW_F64(f64_256, "avx2,fma", __m256d, 4, TP_SOFTMAX_EXP_F64_256,
                    tensorplay::tpsleef::log, _mm256_add_pd, _mm256_sub_pd, _mm256_mul_pd, _mm256_max_pd,
                    _mm256_and_pd, _mm256_loadu_pd, _mm256_storeu_pd, _mm256_set1_pd, _mm256_setzero_pd)
 #undef TP_SOFTMAX_ROW_F64
+#undef TP_SOFTMAX_EXP_F32_256
+#undef TP_SOFTMAX_EXP_F64_256
 
 // The logarithmic row of a reduced width: the row is widened a step at a
 // time, so the max and the sum of the exponentials are read straight from
@@ -634,81 +645,37 @@ static Tensor softmax_fused_kernel_impl(const Tensor& self, int64_t dim, DType o
                 softmax_row::row_scale_##suffix(orow_, ctype(1) / sum, size); \
             } \
         }
-    // The logarithmic row reads its input twice and writes once, and the only
-    // thing between the two reads is one logarithm per row.  Rows are taken a
-    // block at a time so that the logarithms of the block are one vector pass
-    // over the block's sums instead of one scalar call per row.
-    #define SOFTMAX_LOG_ROWS(ns, suffix, ctype) \
-        { \
-            constexpr int64_t kBlock = 64; \
-            ctype maxes[kBlock]; \
-            ctype lses[kBlock]; \
-            parallel_for(0, rows, kBlock, [&](int64_t r_begin, int64_t r_end) { \
-                for (int64_t r0 = r_begin; r0 < r_end; r0 += kBlock) { \
-                    const int64_t len = std::min<int64_t>(kBlock, r_end - r0); \
-                    for (int64_t j = 0; j < len; ++j) { \
-                        maxes[j] = ns::row_max_##suffix(in + (r0 + j) * size, size); \
-                    } \
-                    for (int64_t j = 0; j < len; ++j) { \
-                        lses[j] = ns::row_expsum_##suffix<false>( \
-                            in + (r0 + j) * size, maxes[j], nullptr, size); \
-                    } \
-                    ns::row_log_##suffix(lses, len); \
-                    for (int64_t j = 0; j < len; ++j) { \
-                        ns::row_logmode_##suffix(in + (r0 + j) * size, \
-                                                 out + (r0 + j) * size, \
-                                                 maxes[j], lses[j], size); \
-                    } \
-                } \
-            }); \
-        }
 #else
     // No AVX vector rows on this architecture: the CASE macro's use512 /
     // use256 probes return false, so only the scalar row body is ever taken.
     // Bare block, not do/while: the call sites carry no trailing semicolon.
     #define SOFTMAX_ROW_VEC(ns, suffix, ctype, row_, orow_) \
         { (void)row_; (void)orow_; }
-    #define SOFTMAX_LOG_ROWS(ns, suffix, ctype) \
-        { }
 #endif
 
-    // One row at a time: the scalar body, and the vector row below the width
-    // that would fill one vector.  The two width thresholds and the two
-    // probes are handed in by the caller's case block.
-    #define SOFTMAX_ROWS_SCALAR(ctype, s512, s256, t512, t256) \
-        { \
-            parallel_for(0, rows, 1, [&](int64_t begin, int64_t end) { \
-                for (int64_t r = begin; r < end; ++r) { \
-                    const ctype* row = in + r * size; \
-                    ctype* orow = out + r * size; \
-                    if (use512 && size >= t512) { \
-                        SOFTMAX_ROW_VEC(softmax_row, s512, ctype, row, orow) \
-                    } else if (use256 && size >= t256) { \
-                        SOFTMAX_ROW_VEC(softmax_row, s256, ctype, row, orow) \
-                    } else { \
-                        SOFTMAX_SCALAR_ROW(ctype) \
-                    } \
-                } \
-            }); \
-        }
-
+    // Process one row at a time so each row stays L1-resident across the
+    // max, exp-sum, and final normalization/log-shift passes, and all
+    // intra-op workers share the rows with no shared scratch buffers.
     #define SOFTMAX_CASE(ctype, name, s512, s256, t512, t256) \
     case DType::name: { \
         const ctype* in = input.data_ptr<ctype>(); \
         ctype* out = result.data_ptr<ctype>(); \
         const bool use512 = vecunary::avx512_available(); \
         const bool use256 = vecunary::avx2_available(); \
-        if constexpr (LogMode) { \
-            if (use512 && size >= t512) { \
-                SOFTMAX_LOG_ROWS(softmax_row, s512, ctype) \
-            } else if (use256 && size >= t256) { \
-                SOFTMAX_LOG_ROWS(softmax_row, s256, ctype) \
-            } else { \
-                SOFTMAX_ROWS_SCALAR(ctype, s512, s256, t512, t256) \
+        const int64_t row_grain = std::max<int64_t>(1, 1024 / std::max<int64_t>(size, 1)); \
+        parallel_for(0, rows, row_grain, [&](int64_t begin, int64_t end) { \
+            for (int64_t r = begin; r < end; ++r) { \
+                const ctype* row = in + r * size; \
+                ctype* orow = out + r * size; \
+                if (use512 && size >= t512) { \
+                    SOFTMAX_ROW_VEC(softmax_row, s512, ctype, row, orow) \
+                } else if (use256 && size >= t256) { \
+                    SOFTMAX_ROW_VEC(softmax_row, s256, ctype, row, orow) \
+                } else { \
+                    SOFTMAX_SCALAR_ROW(ctype) \
+                } \
             } \
-        } else { \
-            SOFTMAX_ROWS_SCALAR(ctype, s512, s256, t512, t256) \
-        } \
+        }); \
         break; \
     }
     switch (out_dtype) {
@@ -739,8 +706,6 @@ static Tensor softmax_fused_kernel_impl(const Tensor& self, int64_t dim, DType o
         default: TP_THROW(TypeError, "softmax: unsupported dtype");
     }
     #undef SOFTMAX_CASE
-    #undef SOFTMAX_ROWS_SCALAR
-    #undef SOFTMAX_LOG_ROWS
     #undef SOFTMAX_ROW_VEC
     #undef SOFTMAX_SCALAR_ROW
     return result;

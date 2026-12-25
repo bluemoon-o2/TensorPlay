@@ -797,6 +797,19 @@ inline Tensor cplx_unary_vec(const Tensor& self, veccomplex::Op op, F fb) {
     return complex_unary_op_kernel(self, fb);
 }
 
+// True when every logical element of `t` reads the same storage element
+// (e.g. a 0-dim scalar or a scalar expanded to an arbitrary shape with
+// 0-strides along all non-singleton dimensions). Lets backward kernels avoid
+// materializing a contiguous copy of broadcast gradients from sum()/mean().
+inline bool is_zero_stride_scalar(const Tensor& t) {
+    if (t.numel() == 0) return false;
+    const int64_t nd = t.dim();
+    for (int64_t d = 0; d < nd; ++d) {
+        if (t.size(d) > 1 && t.stride(d) != 0) return false;
+    }
+    return true;
+}
+
 // The type an activation computes in: double for double, float for the rest
 // (reduced-precision inputs widen to float, as their vector paths do).
 template <typename T>
@@ -809,7 +822,8 @@ Tensor activation_backward_kernel(const Tensor& grad_output, const Tensor& self,
     int64_t n = grad_output.numel();
     if (n == 0) return result;
 
-    Tensor grad_contig = grad_output.contiguous();
+    const bool grad_scalar = is_zero_stride_scalar(grad_output);
+    Tensor grad_contig = grad_scalar ? grad_output : grad_output.contiguous();
     Tensor self_contig = self.contiguous();
 
     #define BACKWARD_CASE(ctype, name) \
@@ -817,12 +831,22 @@ Tensor activation_backward_kernel(const Tensor& grad_output, const Tensor& self,
         const ctype* dy = grad_contig.data_ptr<ctype>(); \
         const ctype* x = self_contig.data_ptr<ctype>(); \
         ctype* dst = result.data_ptr<ctype>(); \
-        parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) { \
-            for (int64_t i = begin; i < end; ++i) { \
-                using M = activation_math_t<ctype>; \
-                dst[i] = static_cast<ctype>(func(static_cast<M>(dy[i]), static_cast<M>(x[i]))); \
-            } \
-        }); \
+        if (grad_scalar) { \
+            const auto g0 = static_cast<activation_math_t<ctype>>(dy[0]); \
+            parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) { \
+                for (int64_t i = begin; i < end; ++i) { \
+                    using M = activation_math_t<ctype>; \
+                    dst[i] = static_cast<ctype>(func(g0, static_cast<M>(x[i]))); \
+                } \
+            }); \
+        } else { \
+            parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) { \
+                for (int64_t i = begin; i < end; ++i) { \
+                    using M = activation_math_t<ctype>; \
+                    dst[i] = static_cast<ctype>(func(static_cast<M>(dy[i]), static_cast<M>(x[i]))); \
+                } \
+            }); \
+        } \
         break; \
     }
     switch (out_dtype) {

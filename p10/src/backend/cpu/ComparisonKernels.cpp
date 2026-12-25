@@ -309,32 +309,80 @@ inline bool op_pred(T x, T y) {
     }
 }
 
-// One sweep of the f32/f64 comparison against a broadcast scalar: the same
-// lane compare as the pair form, with the scalar held in a broadcast
-// register.  The predicate instantiates per comparison kind.
+// Pack 4 AVX2 float comparison masks (32 lanes total) into 32 bool bytes.
+__attribute__((target("avx2"), always_inline))
+static inline void store_cmp32_bool(__m256 c0, __m256 c1, __m256 c2, __m256 c3,
+                                    __m256i ones, bool* dst) {
+    const __m256i p01 = _mm256_permute4x64_epi64(
+        _mm256_packs_epi32(_mm256_castps_si256(c0), _mm256_castps_si256(c1)), 0xD8);
+    const __m256i p23 = _mm256_permute4x64_epi64(
+        _mm256_packs_epi32(_mm256_castps_si256(c2), _mm256_castps_si256(c3)), 0xD8);
+    const __m256i b = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), _mm256_and_si256(b, ones));
+}
+
+// Pack 1 AVX2 float comparison mask (8 lanes) into 8 bool bytes.
+__attribute__((target("avx2"), always_inline))
+static inline void store_cmp8_bool(__m256 c0, __m128i ones128, bool* dst) {
+    const __m256i m = _mm256_castps_si256(c0);
+    const __m128i p16 = _mm_packs_epi32(_mm256_castsi256_si128(m),
+                                        _mm256_extracti128_si256(m, 1));
+    const __m128i b = _mm_and_si128(_mm_packs_epi16(p16, p16), ones128);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(dst), b);
+}
+
+// Pack 4 AVX2 double comparison masks (16 lanes total) into 16 bool bytes.
+__attribute__((target("avx2"), always_inline))
+static inline void store_cmp16_pd_bool(__m256d c0, __m256d c1, __m256d c2, __m256d c3,
+                                       __m128i ones128, bool* dst) {
+    const __m256i m01 = _mm256_permute4x64_epi64(
+        _mm256_castps_si256(_mm256_shuffle_ps(
+            _mm256_castpd_ps(c0), _mm256_castpd_ps(c1), 0x88)),
+        0xD8);
+    const __m256i m23 = _mm256_permute4x64_epi64(
+        _mm256_castps_si256(_mm256_shuffle_ps(
+            _mm256_castpd_ps(c2), _mm256_castpd_ps(c3), 0x88)),
+        0xD8);
+    const __m256i p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(m01, m23), 0xD8);
+    const __m128i b = _mm_packs_epi16(_mm256_castsi256_si128(p16),
+                                      _mm256_extracti128_si256(p16, 1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm_and_si128(b, ones128));
+}
+
+// One sweep of the f32/f64 comparison against a broadcast scalar: 32-wide (f32)
+// or 16-wide (f64) packed byte stores with no scalar bit-unpack loop.
 template <int PRED, typename T>
 __attribute__((target("avx2,fma"), noinline))
 static void compare_scalar_sweep(const T* xp, T val, bool* rp, int64_t n) {
     if constexpr (std::is_same_v<T, float>) {
         const __m256 v = _mm256_set1_ps(val);
+        const __m256i ones = _mm256_set1_epi8(1);
+        const __m128i ones128 = _mm_set1_epi8(1);
         int64_t i = 0;
+        for (; i + 32 <= n; i += 32) {
+            store_cmp32_bool(
+                _mm256_cmp_ps(_mm256_loadu_ps(xp + i),      v, PRED),
+                _mm256_cmp_ps(_mm256_loadu_ps(xp + i + 8),  v, PRED),
+                _mm256_cmp_ps(_mm256_loadu_ps(xp + i + 16), v, PRED),
+                _mm256_cmp_ps(_mm256_loadu_ps(xp + i + 24), v, PRED),
+                ones, rp + i);
+        }
         for (; i + 8 <= n; i += 8) {
-            const __m256 x = _mm256_loadu_ps(xp + i);
-            const int mask = _mm256_movemask_ps(_mm256_cmp_ps(x, v, PRED));
-            alignas(8) unsigned char tmp[8];
-            for (int k = 0; k < 8; ++k) tmp[k] = (unsigned char)((mask >> k) & 1);
-            std::memcpy(rp + i, tmp, 8);
+            store_cmp8_bool(_mm256_cmp_ps(_mm256_loadu_ps(xp + i), v, PRED),
+                            ones128, rp + i);
         }
         for (; i < n; ++i) rp[i] = op_pred<T, PRED>(xp[i], val);
     } else {
         const __m256d v = _mm256_set1_pd(val);
+        const __m128i ones128 = _mm_set1_epi8(1);
         int64_t i = 0;
-        for (; i + 4 <= n; i += 4) {
-            const __m256d x = _mm256_loadu_pd(xp + i);
-            const int mask = _mm256_movemask_pd(_mm256_cmp_pd(x, v, PRED));
-            alignas(8) unsigned char tmp[4];
-            for (int k = 0; k < 4; ++k) tmp[k] = (unsigned char)((mask >> k) & 1);
-            std::memcpy(rp + i, tmp, 4);
+        for (; i + 16 <= n; i += 16) {
+            store_cmp16_pd_bool(
+                _mm256_cmp_pd(_mm256_loadu_pd(xp + i),      v, PRED),
+                _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 4),  v, PRED),
+                _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 8),  v, PRED),
+                _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 12), v, PRED),
+                ones128, rp + i);
         }
         for (; i < n; ++i) rp[i] = op_pred<T, PRED>(xp[i], val);
     }
@@ -343,14 +391,21 @@ static void compare_scalar_sweep(const T* xp, T val, bool* rp, int64_t n) {
 template <int PRED, typename T>
 __attribute__((target("avx2,fma"), noinline))
 static void compare_sweep(const T* xp, const T* yp, bool* rp, int64_t n) {
+    const __m256i ones = _mm256_set1_epi8(1);
+    const __m128i ones128 = _mm_set1_epi8(1);
     int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        store_cmp32_bool(
+            _mm256_cmp_ps(_mm256_loadu_ps(xp + i),      _mm256_loadu_ps(yp + i),      PRED),
+            _mm256_cmp_ps(_mm256_loadu_ps(xp + i + 8),  _mm256_loadu_ps(yp + i + 8),  PRED),
+            _mm256_cmp_ps(_mm256_loadu_ps(xp + i + 16), _mm256_loadu_ps(yp + i + 16), PRED),
+            _mm256_cmp_ps(_mm256_loadu_ps(xp + i + 24), _mm256_loadu_ps(yp + i + 24), PRED),
+            ones, rp + i);
+    }
     for (; i + 8 <= n; i += 8) {
-        const __m256 x = _mm256_loadu_ps(xp + i);
-        const __m256 y = _mm256_loadu_ps(yp + i);
-        const int mask = _mm256_movemask_ps(_mm256_cmp_ps(x, y, PRED));
-        alignas(8) unsigned char tmp[8];
-        for (int k = 0; k < 8; ++k) tmp[k] = (unsigned char)((mask >> k) & 1);
-        std::memcpy(rp + i, tmp, 8);
+        store_cmp8_bool(
+            _mm256_cmp_ps(_mm256_loadu_ps(xp + i), _mm256_loadu_ps(yp + i), PRED),
+            ones128, rp + i);
     }
     for (; i < n; ++i) rp[i] = op_pred<T, PRED>(xp[i], yp[i]);
 }
@@ -358,16 +413,44 @@ static void compare_sweep(const T* xp, const T* yp, bool* rp, int64_t n) {
 template <int PRED, typename T>
 __attribute__((target("avx2,fma"), noinline))
 static void compare_sweep_pd(const T* xp, const T* yp, bool* rp, int64_t n) {
+    const __m128i ones128 = _mm_set1_epi8(1);
     int64_t i = 0;
-    for (; i + 4 <= n; i += 4) {
-        const __m256d x = _mm256_loadu_pd(xp + i);
-        const __m256d y = _mm256_loadu_pd(yp + i);
-        const int mask = _mm256_movemask_pd(_mm256_cmp_pd(x, y, PRED));
-        alignas(8) unsigned char tmp[4];
-        for (int k = 0; k < 4; ++k) tmp[k] = (unsigned char)((mask >> k) & 1);
-        std::memcpy(rp + i, tmp, 4);
+    for (; i + 16 <= n; i += 16) {
+        store_cmp16_pd_bool(
+            _mm256_cmp_pd(_mm256_loadu_pd(xp + i),      _mm256_loadu_pd(yp + i),      PRED),
+            _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 4),  _mm256_loadu_pd(yp + i + 4),  PRED),
+            _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 8),  _mm256_loadu_pd(yp + i + 8),  PRED),
+            _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 12), _mm256_loadu_pd(yp + i + 12), PRED),
+            ones128, rp + i);
     }
     for (; i < n; ++i) rp[i] = op_pred<T, PRED>(xp[i], yp[i]);
+}
+
+template <int PRED, typename T>
+static void compare_scalar_parallel(const T* xp, T val, bool* rp, int64_t n) {
+    if (n <= 0) return;
+    constexpr int64_t kCmpGrain = 8192;
+    tensorplay::parallel::parallel_for(0, n, kCmpGrain, [&](int64_t begin, int64_t end) {
+        compare_scalar_sweep<PRED>(xp + begin, val, rp + begin, end - begin);
+    });
+}
+
+template <int PRED>
+static void compare_pair_f32_parallel(const float* xp, const float* yp, bool* rp, int64_t n) {
+    if (n <= 0) return;
+    constexpr int64_t kCmpGrain = 8192;
+    tensorplay::parallel::parallel_for(0, n, kCmpGrain, [&](int64_t begin, int64_t end) {
+        compare_sweep<PRED>(xp + begin, yp + begin, rp + begin, end - begin);
+    });
+}
+
+template <int PRED>
+static void compare_pair_f64_parallel(const double* xp, const double* yp, bool* rp, int64_t n) {
+    if (n <= 0) return;
+    constexpr int64_t kCmpGrain = 8192;
+    tensorplay::parallel::parallel_for(0, n, kCmpGrain, [&](int64_t begin, int64_t end) {
+        compare_sweep_pd<PRED>(xp + begin, yp + begin, rp + begin, end - begin);
+    });
 }
 #endif  // x86
 
@@ -377,58 +460,61 @@ void comparison_pass(Tensor& result, const Tensor& self, const Tensor& other,
     Tensor self_casted = (self.dtype() == common_dtype) ? self : self.to(common_dtype);
     Tensor other_casted = (other.dtype() == common_dtype) ? other : other.to(common_dtype);
     // A scalar other broadcasts over the base: the lane compare runs with
-    // the scalar in a broadcast register.  The predicate instantiates per
-    // comparison kind.
+    // the scalar in a broadcast register across intra-op workers.
 #if defined(__x86_64__) || defined(__i386__)
-    if ((common_dtype == DType::Float32 || common_dtype == DType::Float64) &&
-        self_casted.is_contiguous() && other_casted.dim() == 0 &&
-        self_casted.numel() == result.numel()) {
+    if (vecunary::avx2_available() &&
+        (common_dtype == DType::Float32 || common_dtype == DType::Float64) &&
+        self_casted.is_contiguous() && result.is_contiguous() &&
+        other_casted.numel() == 1 &&
+        self_casted.sizes() == result.sizes()) {
         const int64_t n = self_casted.numel();
         if (common_dtype == DType::Float32) {
             const float val = other_casted.data_ptr<float>()[0];
             switch (C) {
-                case NarrowCmp::Eq: compare_scalar_sweep<_CMP_EQ_OQ>(self_casted.data_ptr<float>(), val, result.data_ptr<bool>(), n); return;
-                case NarrowCmp::Ne: compare_scalar_sweep<_CMP_NEQ_UQ>(self_casted.data_ptr<float>(), val, result.data_ptr<bool>(), n); return;
-                case NarrowCmp::Lt: compare_scalar_sweep<_CMP_LT_OQ>(self_casted.data_ptr<float>(), val, result.data_ptr<bool>(), n); return;
-                case NarrowCmp::Le: compare_scalar_sweep<_CMP_LE_OQ>(self_casted.data_ptr<float>(), val, result.data_ptr<bool>(), n); return;
-                case NarrowCmp::Gt: compare_scalar_sweep<_CMP_GT_OQ>(self_casted.data_ptr<float>(), val, result.data_ptr<bool>(), n); return;
-                case NarrowCmp::Ge: compare_scalar_sweep<_CMP_GE_OQ>(self_casted.data_ptr<float>(), val, result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Eq: compare_scalar_parallel<_CMP_EQ_OQ>(self_casted.data_ptr<float>(), val, result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Ne: compare_scalar_parallel<_CMP_NEQ_UQ>(self_casted.data_ptr<float>(), val, result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Lt: compare_scalar_parallel<_CMP_LT_OQ>(self_casted.data_ptr<float>(), val, result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Le: compare_scalar_parallel<_CMP_LE_OQ>(self_casted.data_ptr<float>(), val, result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Gt: compare_scalar_parallel<_CMP_GT_OQ>(self_casted.data_ptr<float>(), val, result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Ge: compare_scalar_parallel<_CMP_GE_OQ>(self_casted.data_ptr<float>(), val, result.data_ptr<bool>(), n); return;
             }
         } else {
             const double val = other_casted.data_ptr<double>()[0];
             switch (C) {
-                case NarrowCmp::Eq: compare_scalar_sweep<_CMP_EQ_OQ>(self_casted.data_ptr<double>(), val, result.data_ptr<bool>(), n); return;
-                case NarrowCmp::Ne: compare_scalar_sweep<_CMP_NEQ_UQ>(self_casted.data_ptr<double>(), val, result.data_ptr<bool>(), n); return;
-                case NarrowCmp::Lt: compare_scalar_sweep<_CMP_LT_OQ>(self_casted.data_ptr<double>(), val, result.data_ptr<bool>(), n); return;
-                case NarrowCmp::Le: compare_scalar_sweep<_CMP_LE_OQ>(self_casted.data_ptr<double>(), val, result.data_ptr<bool>(), n); return;
-                case NarrowCmp::Gt: compare_scalar_sweep<_CMP_GT_OQ>(self_casted.data_ptr<double>(), val, result.data_ptr<bool>(), n); return;
-                case NarrowCmp::Ge: compare_scalar_sweep<_CMP_GE_OQ>(self_casted.data_ptr<double>(), val, result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Eq: compare_scalar_parallel<_CMP_EQ_OQ>(self_casted.data_ptr<double>(), val, result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Ne: compare_scalar_parallel<_CMP_NEQ_UQ>(self_casted.data_ptr<double>(), val, result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Lt: compare_scalar_parallel<_CMP_LT_OQ>(self_casted.data_ptr<double>(), val, result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Le: compare_scalar_parallel<_CMP_LE_OQ>(self_casted.data_ptr<double>(), val, result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Gt: compare_scalar_parallel<_CMP_GT_OQ>(self_casted.data_ptr<double>(), val, result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Ge: compare_scalar_parallel<_CMP_GE_OQ>(self_casted.data_ptr<double>(), val, result.data_ptr<bool>(), n); return;
             }
         }
     }
-    // Contiguous same-shape float pairs compare in one lane sweep; the
-    // predicate instantiates per comparison kind.
-    if ((common_dtype == DType::Float32 || common_dtype == DType::Float64) &&
+    // Contiguous same-shape float pairs compare in a parallel SIMD sweep.
+    if (vecunary::avx2_available() &&
+        (common_dtype == DType::Float32 || common_dtype == DType::Float64) &&
         self_casted.is_contiguous() && other_casted.is_contiguous() &&
-        self_casted.numel() == other_casted.numel() &&
-        self_casted.numel() == result.numel()) {
+        result.is_contiguous() &&
+        self_casted.sizes() == other_casted.sizes() &&
+        self_casted.sizes() == result.sizes()) {
+        const int64_t n = self_casted.numel();
         if (common_dtype == DType::Float32) {
             switch (C) {
-                case NarrowCmp::Eq: compare_sweep<_CMP_EQ_OQ>(self_casted.data_ptr<float>(), other_casted.data_ptr<float>(), result.data_ptr<bool>(), self_casted.numel()); return;
-                case NarrowCmp::Ne: compare_sweep<_CMP_NEQ_UQ>(self_casted.data_ptr<float>(), other_casted.data_ptr<float>(), result.data_ptr<bool>(), self_casted.numel()); return;
-                case NarrowCmp::Lt: compare_sweep<_CMP_LT_OQ>(self_casted.data_ptr<float>(), other_casted.data_ptr<float>(), result.data_ptr<bool>(), self_casted.numel()); return;
-                case NarrowCmp::Le: compare_sweep<_CMP_LE_OQ>(self_casted.data_ptr<float>(), other_casted.data_ptr<float>(), result.data_ptr<bool>(), self_casted.numel()); return;
-                case NarrowCmp::Gt: compare_sweep<_CMP_GT_OQ>(self_casted.data_ptr<float>(), other_casted.data_ptr<float>(), result.data_ptr<bool>(), self_casted.numel()); return;
-                case NarrowCmp::Ge: compare_sweep<_CMP_GE_OQ>(self_casted.data_ptr<float>(), other_casted.data_ptr<float>(), result.data_ptr<bool>(), self_casted.numel()); return;
+                case NarrowCmp::Eq: compare_pair_f32_parallel<_CMP_EQ_OQ>(self_casted.data_ptr<float>(), other_casted.data_ptr<float>(), result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Ne: compare_pair_f32_parallel<_CMP_NEQ_UQ>(self_casted.data_ptr<float>(), other_casted.data_ptr<float>(), result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Lt: compare_pair_f32_parallel<_CMP_LT_OQ>(self_casted.data_ptr<float>(), other_casted.data_ptr<float>(), result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Le: compare_pair_f32_parallel<_CMP_LE_OQ>(self_casted.data_ptr<float>(), other_casted.data_ptr<float>(), result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Gt: compare_pair_f32_parallel<_CMP_GT_OQ>(self_casted.data_ptr<float>(), other_casted.data_ptr<float>(), result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Ge: compare_pair_f32_parallel<_CMP_GE_OQ>(self_casted.data_ptr<float>(), other_casted.data_ptr<float>(), result.data_ptr<bool>(), n); return;
             }
         } else {
             switch (C) {
-                case NarrowCmp::Eq: compare_sweep_pd<_CMP_EQ_OQ>(self_casted.data_ptr<double>(), other_casted.data_ptr<double>(), result.data_ptr<bool>(), self_casted.numel()); return;
-                case NarrowCmp::Ne: compare_sweep_pd<_CMP_NEQ_UQ>(self_casted.data_ptr<double>(), other_casted.data_ptr<double>(), result.data_ptr<bool>(), self_casted.numel()); return;
-                case NarrowCmp::Lt: compare_sweep_pd<_CMP_LT_OQ>(self_casted.data_ptr<double>(), other_casted.data_ptr<double>(), result.data_ptr<bool>(), self_casted.numel()); return;
-                case NarrowCmp::Le: compare_sweep_pd<_CMP_LE_OQ>(self_casted.data_ptr<double>(), other_casted.data_ptr<double>(), result.data_ptr<bool>(), self_casted.numel()); return;
-                case NarrowCmp::Gt: compare_sweep_pd<_CMP_GT_OQ>(self_casted.data_ptr<double>(), other_casted.data_ptr<double>(), result.data_ptr<bool>(), self_casted.numel()); return;
-                case NarrowCmp::Ge: compare_sweep_pd<_CMP_GE_OQ>(self_casted.data_ptr<double>(), other_casted.data_ptr<double>(), result.data_ptr<bool>(), self_casted.numel()); return;
+                case NarrowCmp::Eq: compare_pair_f64_parallel<_CMP_EQ_OQ>(self_casted.data_ptr<double>(), other_casted.data_ptr<double>(), result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Ne: compare_pair_f64_parallel<_CMP_NEQ_UQ>(self_casted.data_ptr<double>(), other_casted.data_ptr<double>(), result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Lt: compare_pair_f64_parallel<_CMP_LT_OQ>(self_casted.data_ptr<double>(), other_casted.data_ptr<double>(), result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Le: compare_pair_f64_parallel<_CMP_LE_OQ>(self_casted.data_ptr<double>(), other_casted.data_ptr<double>(), result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Gt: compare_pair_f64_parallel<_CMP_GT_OQ>(self_casted.data_ptr<double>(), other_casted.data_ptr<double>(), result.data_ptr<bool>(), n); return;
+                case NarrowCmp::Ge: compare_pair_f64_parallel<_CMP_GE_OQ>(self_casted.data_ptr<double>(), other_casted.data_ptr<double>(), result.data_ptr<bool>(), n); return;
             }
         }
     }

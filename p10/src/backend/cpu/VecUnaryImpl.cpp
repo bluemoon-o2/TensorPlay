@@ -193,90 +193,8 @@ inline void log_range_loop(const float* s, float* d, int64_t n, int64_t& i) {
     }
 }
 
-// Reciprocal via rcp + Newton-Raphson refinements: _mm256_rcp_ps seeds at
-// ~1.5*2^-12 rel err, two NR steps land well under float ulp -- a drop-in
-// for divps when the numerator is a vector (silu) or the inf/NaN corners
-// are repaired explicitly (sigmoid).
-__attribute__((target("avx2,fma"), always_inline))
-inline __m256 v_rcp_nr_ps(__m256 d) {
-    __m256 r = _mm256_rcp_ps(d);
-    r = _mm256_mul_ps(r, _mm256_fnmadd_ps(d, r, _mm256_set1_ps(2.0f)));
-    return _mm256_mul_ps(r, _mm256_fnmadd_ps(d, r, _mm256_set1_ps(2.0f)));
-}
-
-// Fast float exp: x = k*ln2 + r with |r| <= ln2/2, exp(r) from a
-// fifth-order polynomial and 2^k from the exponent field.
-//
-// The polynomial is the only serial part of the chain.  A fifth-order
-// fit holds the worst-case relative error to 4.1e-7 over the reduced
-// interval, about 3.4 ulp, which is the trade this path makes for the
-// shorter chain; the composites that call it (sigmoid, softplus, the
-// erf tail) carry a wider error budget than the bare unary entry point.
-//
-// The scale is split across two exponent fields so results below the
-// smallest normal stay representable as denormals.
-
-// Range-restricted exp for callers that have already proved every lane lies
-// in [-87, 88].  The result is then always a normal float, so the exponent
-// field alone carries the scale: no input floor, no exponent clamp, no
-// second scale multiply.  One FMA against the float-rounded ln2 leaves the
-// reduced argument within 2.4e-7 of the exact one across that whole range,
-// which the polynomial's own 4.1e-7 budget absorbs.
-__attribute__((target("avx2,fma"), always_inline))
-inline __m256 v_exp_f32_fast(__m256 x) {
-    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
-    const __m256 ln2 = _mm256_set1_ps(0.693147182464599609375f);
-    __m256i ki = _mm256_cvtps_epi32(_mm256_mul_ps(x, log2e));
-    __m256 k = _mm256_cvtepi32_ps(ki);
-    __m256 r = _mm256_fnmadd_ps(k, ln2, x);
-    __m256 p = _mm256_set1_ps(8.3572001485e-3f);
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1833804078e-2f));
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666630825e-1f));
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.9999748990e-1f));
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
-    const __m256 s = _mm256_castsi256_ps(
-        _mm256_slli_epi32(_mm256_add_epi32(ki, _mm256_set1_epi32(127)), 23));
-    return _mm256_mul_ps(p, s);
-}
-
-// erf on float lanes.  Coefficients live in cpu/vec/ErfPoly.h so the vector
-// class and this kernel evaluate the same function.
-// The decay term is exp(-x*x), which is already far below the rounding of one
-// by the time |x| passes 9.3.  Capping its argument at the floor of the short
-// chain therefore changes no result the polynomial could produce, and lets
-// that chain serve the whole range: the cap keeps the exponent field in range
-// where an unclamped argument would wrap it.
-__attribute__((target("avx2,fma"), always_inline))
-inline __m256 v_erf_f32_impl(__m256 x) {
-    const __m256 sign_bit = _mm256_set1_ps(-0.0f);
-    const __m256 one = _mm256_set1_ps(1.0f);
-    const __m256 abs_x = _mm256_andnot_ps(sign_bit, x);
-    // A single five-term form covers the whole range, so there is no series
-    // branch for small inputs and no blend afterwards.  The reciprocal
-    // argument maps [0, inf) onto (0, 1], which lets one polynomial in t carry
-    // both the linear region and the tail.
-    const __m256 t = _mm256_div_ps(
-        one, _mm256_fmadd_ps(_mm256_set1_ps(0.3275911f), abs_x, one));
-    __m256 p = _mm256_set1_ps(1.061405429f);
-    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(-1.453152027f));
-    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(1.421413741f));
-    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(-0.284496736f));
-    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(0.254829592f));
-    p = _mm256_mul_ps(p, t);
-    // exp(-x*x) decays to zero, so the tail saturates at one; the sign is
-    // restored at the end.
-    const __m256 arg = _mm256_xor_ps(sign_bit, _mm256_mul_ps(x, x));
-    const __m256 decay = v_exp_f32_fast(
-        _mm256_max_ps(_mm256_set1_ps(-87.33654475055310f), arg));
-    const __m256 r = _mm256_sub_ps(one, _mm256_mul_ps(p, decay));
-    return _mm256_or_ps(_mm256_and_ps(sign_bit, x), r);
-}
-
-__attribute__((target("avx2,fma"), always_inline))
-inline __m256 v_erf_f32(__m256 x) {
-    return v_erf_f32_impl(x);
-}
+// v_rcp_nr_ps, v_exp_f32_fast, v_exp_f32, v_erf_f32, and v_tanh_f32 live in
+// cpu/VecUnaryPrimitives.h so unary and activation backward sweeps share them.
 
 // erfc on float lanes.  The tail form erfc(x) = Q(t) * t * exp(-x*x) with
 // t = 1/(1 + p|x|) is evaluated directly, so the answer never comes out of
@@ -565,7 +483,7 @@ inline __m256 v_gelu_none_f32(__m256 x, __m256 one) {
         const __m256 cdf = _mm256_add_ps(one, _mm256_mul_ps(z, p));
         return _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x), cdf);
     }
-    const __m256 cdf = _mm256_add_ps(one, v_erf_f32_impl(z));
+    const __m256 cdf = _mm256_add_ps(one, v_erf_f32(z));
     return _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x), cdf);
 }
 
@@ -575,7 +493,7 @@ inline __m256 v_gelu_tanh_f32(__m256 x, __m256 one) {
     const __m256 kKappa = _mm256_set1_ps(0.044715f);
     __m256 x_cube = _mm256_mul_ps(_mm256_mul_ps(x, x), x);
     __m256 inner = _mm256_mul_ps(kBeta, _mm256_add_ps(x, _mm256_mul_ps(kKappa, x_cube)));
-    __m256 cdf = _mm256_add_ps(one, tensorplay::tpsleef::tanh(inner));
+    __m256 cdf = _mm256_add_ps(one, v_tanh_f32(inner));
     return _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x), cdf);
 }
 
@@ -656,7 +574,7 @@ inline __m256 apply_f32(VOp op, VParams prm, __m256 x) {
         case VOp::Atan: return v_atan_f32(x);
         case VOp::Sinh: return tensorplay::tpsleef::sinh(x);
         case VOp::Cosh: return tensorplay::tpsleef::cosh(x);
-        case VOp::Tanh: return tensorplay::tpsleef::tanh(x);
+        case VOp::Tanh: return v_tanh_f32(x);
         case VOp::Asinh: return tensorplay::tpsleef::asinh(x);
         case VOp::Acosh: return v_acosh_f32x8(x);
         case VOp::Atanh: return tensorplay::tpsleef::atanh(x);
@@ -679,7 +597,7 @@ inline __m256 apply_f32(VOp op, VParams prm, __m256 x) {
             // Uses the scalar expression: log((1 + exp(x))) * tanh(...) — plain
             // log, not log1p, and overflow-to-inf semantics are preserved.
             __m256 sp = v_log_f32(_mm256_add_ps(one, v_exp_f32(x)));
-            return _mm256_mul_ps(x, tensorplay::tpsleef::tanh(sp));
+            return _mm256_mul_ps(x, v_tanh_f32(sp));
         }
         case VOp::Selu: {
             const __m256 lambda = _mm256_set1_ps(static_cast<float>(1.0507009873554804934193349852946));
@@ -930,7 +848,15 @@ static void f32_chunk_avx2(VOp op, VParams prm, const float* src, float* dst, in
             TP_F32_SIMPLE_LOOP_8(tensorplay::tpsleef::log1p(x));
             break;
         case VOp::Tanh:
-            TP_F32_SIMPLE_LOOP_8(tensorplay::tpsleef::tanh(x));
+            for (; i + 32 <= n; i += 32) {
+                _mm256_storeu_ps(d + i,      v_tanh_f32(_mm256_loadu_ps(s + i)));
+                _mm256_storeu_ps(d + i + 8,  v_tanh_f32(_mm256_loadu_ps(s + i + 8)));
+                _mm256_storeu_ps(d + i + 16, v_tanh_f32(_mm256_loadu_ps(s + i + 16)));
+                _mm256_storeu_ps(d + i + 24, v_tanh_f32(_mm256_loadu_ps(s + i + 24)));
+            }
+            for (; i + 8 <= n; i += 8) {
+                _mm256_storeu_ps(d + i, v_tanh_f32(_mm256_loadu_ps(s + i)));
+            }
             break;
         case VOp::Sigmoid: {
             // Blocks inside [-87, 87] cannot make the denominator overflow or
@@ -1103,10 +1029,43 @@ static void f32_chunk_avx2(VOp op, VParams prm, const float* src, float* dst, in
             }
             break;
         }
-        case VOp::Silu:
-            TP_F32_SIMPLE_LOOP_8(_mm256_div_ps(
-                x, _mm256_add_ps(one, v_exp_f32(_mm256_xor_ps(x, signbit)))));
+        case VOp::Silu: {
+            const __m256 silu_lo = _mm256_set1_ps(-87.0f);
+            const __m256 silu_hi = _mm256_set1_ps(87.0f);
+            for (; i + 32 <= n; i += 32) {
+                __m256 x0 = _mm256_loadu_ps(s + i);
+                __m256 x1 = _mm256_loadu_ps(s + i + 8);
+                __m256 x2 = _mm256_loadu_ps(s + i + 16);
+                __m256 x3 = _mm256_loadu_ps(s + i + 24);
+                __m256 bad = _mm256_or_ps(
+                    _mm256_or_ps(_mm256_cmp_ps(x0, silu_lo, _CMP_NGE_UQ),
+                                 _mm256_cmp_ps(x0, silu_hi, _CMP_NLE_UQ)),
+                    _mm256_or_ps(_mm256_cmp_ps(x1, silu_lo, _CMP_NGE_UQ),
+                                 _mm256_cmp_ps(x1, silu_hi, _CMP_NLE_UQ)));
+                bad = _mm256_or_ps(bad, _mm256_or_ps(
+                    _mm256_or_ps(_mm256_cmp_ps(x2, silu_lo, _CMP_NGE_UQ),
+                                 _mm256_cmp_ps(x2, silu_hi, _CMP_NLE_UQ)),
+                    _mm256_or_ps(_mm256_cmp_ps(x3, silu_lo, _CMP_NGE_UQ),
+                                 _mm256_cmp_ps(x3, silu_hi, _CMP_NLE_UQ))));
+                if (_mm256_movemask_ps(bad) == 0) {
+                    _mm256_storeu_ps(d + i,      _mm256_mul_ps(x0, v_sigmoid_f32_fast(x0, one, signbit)));
+                    _mm256_storeu_ps(d + i + 8,  _mm256_mul_ps(x1, v_sigmoid_f32_fast(x1, one, signbit)));
+                    _mm256_storeu_ps(d + i + 16, _mm256_mul_ps(x2, v_sigmoid_f32_fast(x2, one, signbit)));
+                    _mm256_storeu_ps(d + i + 24, _mm256_mul_ps(x3, v_sigmoid_f32_fast(x3, one, signbit)));
+                } else {
+                    _mm256_storeu_ps(d + i,      _mm256_div_ps(x0, _mm256_add_ps(one, v_exp_f32(_mm256_xor_ps(x0, signbit)))));
+                    _mm256_storeu_ps(d + i + 8,  _mm256_div_ps(x1, _mm256_add_ps(one, v_exp_f32(_mm256_xor_ps(x1, signbit)))));
+                    _mm256_storeu_ps(d + i + 16, _mm256_div_ps(x2, _mm256_add_ps(one, v_exp_f32(_mm256_xor_ps(x2, signbit)))));
+                    _mm256_storeu_ps(d + i + 24, _mm256_div_ps(x3, _mm256_add_ps(one, v_exp_f32(_mm256_xor_ps(x3, signbit)))));
+                }
+            }
+            for (; i + 8 <= n; i += 8) {
+                __m256 x = _mm256_loadu_ps(s + i);
+                _mm256_storeu_ps(d + i, _mm256_div_ps(
+                    x, _mm256_add_ps(one, v_exp_f32(_mm256_xor_ps(x, signbit)))));
+            }
             break;
+        }
         case VOp::Selu: {
             const __m256 lambda = _mm256_set1_ps(static_cast<float>(1.0507009873554804934193349852946));
             const __m256 alphalambda = _mm256_set1_ps(static_cast<float>(1.6732632423543772848170429916717 * 1.0507009873554804934193349852946));
@@ -1115,11 +1074,43 @@ static void f32_chunk_avx2(VOp op, VParams prm, const float* src, float* dst, in
                 _mm256_mul_ps(x, lambda), _mm256_cmp_ps(x, zero, _CMP_GT_OQ)));
             break;
         }
-        case VOp::Mish:
-            TP_F32_SIMPLE_LOOP_8(_mm256_mul_ps(
-                x, tensorplay::tpsleef::tanh(v_log_f32(
-                       _mm256_add_ps(one, v_exp_f32(x))))));
+        case VOp::Mish: {
+            const __m256 mish_lo = _mm256_set1_ps(-87.0f);
+            const __m256 mish_hi = _mm256_set1_ps(87.0f);
+            for (; i + 32 <= n; i += 32) {
+                __m256 x0 = _mm256_loadu_ps(s + i);
+                __m256 x1 = _mm256_loadu_ps(s + i + 8);
+                __m256 x2 = _mm256_loadu_ps(s + i + 16);
+                __m256 x3 = _mm256_loadu_ps(s + i + 24);
+                __m256 bad = _mm256_or_ps(
+                    _mm256_or_ps(_mm256_cmp_ps(x0, mish_lo, _CMP_NGE_UQ),
+                                 _mm256_cmp_ps(x0, mish_hi, _CMP_NLE_UQ)),
+                    _mm256_or_ps(_mm256_cmp_ps(x1, mish_lo, _CMP_NGE_UQ),
+                                 _mm256_cmp_ps(x1, mish_hi, _CMP_NLE_UQ)));
+                bad = _mm256_or_ps(bad, _mm256_or_ps(
+                    _mm256_or_ps(_mm256_cmp_ps(x2, mish_lo, _CMP_NGE_UQ),
+                                 _mm256_cmp_ps(x2, mish_hi, _CMP_NLE_UQ)),
+                    _mm256_or_ps(_mm256_cmp_ps(x3, mish_lo, _CMP_NGE_UQ),
+                                 _mm256_cmp_ps(x3, mish_hi, _CMP_NLE_UQ))));
+                if (_mm256_movemask_ps(bad) == 0) {
+                    _mm256_storeu_ps(d + i,      _mm256_mul_ps(x0, v_tanh_f32(v_log_f32_fast(_mm256_add_ps(one, v_exp_f32_fast(x0))))));
+                    _mm256_storeu_ps(d + i + 8,  _mm256_mul_ps(x1, v_tanh_f32(v_log_f32_fast(_mm256_add_ps(one, v_exp_f32_fast(x1))))));
+                    _mm256_storeu_ps(d + i + 16, _mm256_mul_ps(x2, v_tanh_f32(v_log_f32_fast(_mm256_add_ps(one, v_exp_f32_fast(x2))))));
+                    _mm256_storeu_ps(d + i + 24, _mm256_mul_ps(x3, v_tanh_f32(v_log_f32_fast(_mm256_add_ps(one, v_exp_f32_fast(x3))))));
+                } else {
+                    _mm256_storeu_ps(d + i,      _mm256_mul_ps(x0, v_tanh_f32(v_log_f32(_mm256_add_ps(one, v_exp_f32(x0))))));
+                    _mm256_storeu_ps(d + i + 8,  _mm256_mul_ps(x1, v_tanh_f32(v_log_f32(_mm256_add_ps(one, v_exp_f32(x1))))));
+                    _mm256_storeu_ps(d + i + 16, _mm256_mul_ps(x2, v_tanh_f32(v_log_f32(_mm256_add_ps(one, v_exp_f32(x2))))));
+                    _mm256_storeu_ps(d + i + 24, _mm256_mul_ps(x3, v_tanh_f32(v_log_f32(_mm256_add_ps(one, v_exp_f32(x3))))));
+                }
+            }
+            for (; i + 8 <= n; i += 8) {
+                __m256 x = _mm256_loadu_ps(s + i);
+                _mm256_storeu_ps(d + i, _mm256_mul_ps(
+                    x, v_tanh_f32(v_log_f32(_mm256_add_ps(one, v_exp_f32(x))))));
+            }
             break;
+        }
         default:
             for (; i + 8 <= n; i += 8) {
                 __m256 x = _mm256_loadu_ps(s + i);

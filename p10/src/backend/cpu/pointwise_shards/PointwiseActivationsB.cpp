@@ -27,17 +27,18 @@ Tensor& hardswish_out_cpu(const Tensor& self, Tensor& out) {
 // attribute is what keeps the lane loop; the translation unit compiles
 // without the ISA.
 #if defined(__x86_64__) || defined(__i386__)
+template <bool GradScalar>
 __attribute__((target("avx2,fma"), noinline))
 static void hardswish_backward_f32_sweep(const float* gp, const float* xp,
                                          float* dp, int64_t n) {
     const __m256 neg3 = _mm256_set1_ps(-3.0f);
     const __m256 pos3 = _mm256_set1_ps(3.0f);
-    const __m256 third = _mm256_set1_ps(1.0f / 3.0f);
     const __m256 half = _mm256_set1_ps(0.5f);
+    const __m256 g0 = GradScalar ? _mm256_set1_ps(gp[0]) : _mm256_setzero_ps();
     int64_t i = 0;
     for (; i + 8 <= n; i += 8) {
         const __m256 x = _mm256_loadu_ps(xp + i);
-        const __m256 g = _mm256_loadu_ps(gp + i);
+        const __m256 g = GradScalar ? g0 : _mm256_loadu_ps(gp + i);
         // dy * (x/3 + 0.5) on the open band, dy above 3, zero below -3.
         // The divide-then-add order matches the scalar form bit for bit; a
         // fused multiply-add keeps an extra bit and drifts a last ulp.
@@ -47,23 +48,38 @@ static void hardswish_backward_f32_sweep(const float* gp, const float* xp,
         r = _mm256_blendv_ps(r, _mm256_setzero_ps(), _mm256_cmp_ps(x, neg3, _CMP_LE_OQ));
         _mm256_storeu_ps(dp + i, r);
     }
+    const float gs = GradScalar ? gp[0] : 0.0f;
     for (; i < n; ++i) {
         const float x = xp[i];
-        dp[i] = x <= -3.0f ? 0.0f : (x < 3.0f ? gp[i] * (x / 3.0f + 0.5f) : gp[i]);
+        const float g = GradScalar ? gs : gp[i];
+        dp[i] = x <= -3.0f ? 0.0f : (x < 3.0f ? g * (x / 3.0f + 0.5f) : g);
     }
 }
 #endif  // __x86_64__ || __i386__
 
 Tensor hardswish_backward_kernel_impl(const Tensor& grad_output, const Tensor& self) {
-    // Contiguous float32 pairs answer in one lane sweep.
+    // Contiguous float32 pairs (and 0-stride scalar grad_output) answer in
+    // parallel AVX2 sweeps.
 #if defined(__x86_64__) || defined(__i386__)
-    if (grad_output.dtype() == DType::Float32 &&
-        grad_output.is_contiguous() && self.is_contiguous() &&
-        grad_output.numel() == self.numel()) {
+    if (grad_output.dtype() == DType::Float32 && self.dtype() == DType::Float32 &&
+        grad_output.numel() == self.numel() && vecunary::avx2_available()) {
+        const int64_t n = grad_output.numel();
         Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(grad_output.shape()),
                                       grad_output.dtype(), grad_output.device());
-        hardswish_backward_f32_sweep(grad_output.data_ptr<float>(), self.data_ptr<float>(),
-                                     result.data_ptr<float>(), grad_output.numel());
+        if (n == 0) return result;
+        const bool grad_scalar = is_zero_stride_scalar(grad_output);
+        Tensor g_c = grad_scalar ? grad_output : grad_output.contiguous();
+        Tensor x_c = self.contiguous();
+        const float* gp = g_c.data_ptr<float>();
+        const float* xp = x_c.data_ptr<float>();
+        float* dp = result.data_ptr<float>();
+        parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+            if (grad_scalar) {
+                hardswish_backward_f32_sweep<true>(gp, xp + begin, dp + begin, end - begin);
+            } else {
+                hardswish_backward_f32_sweep<false>(gp + begin, xp + begin, dp + begin, end - begin);
+            }
+        });
         return result;
     }
 #endif  // __x86_64__ || __i386__
@@ -91,7 +107,196 @@ struct SiluBackward {
     }
 };
 
+#if defined(__x86_64__) && defined(TP_VECUNARY_SLEEF)
+namespace {
+
+__attribute__((target("avx2,fma"), always_inline))
+inline __m256 silu_bwd_vec_f32_fast(__m256 dy, __m256 x, __m256 one, __m256 signbit) {
+    const __m256 den = _mm256_add_ps(one, vecunary::v_exp_f32_fast(_mm256_xor_ps(x, signbit)));
+    const __m256 s = vecunary::v_rcp_nr_ps(den);
+    // s * (1 + x * (1 - s))
+    const __m256 deriv = _mm256_mul_ps(s, _mm256_fmadd_ps(x, _mm256_sub_ps(one, s), one));
+    return _mm256_mul_ps(dy, deriv);
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+inline __m256 silu_bwd_vec_f32_safe(__m256 dy, __m256 x, __m256 one, __m256 signbit) {
+    const __m256 den = _mm256_add_ps(one, vecunary::v_exp_f32(_mm256_xor_ps(x, signbit)));
+    const __m256 s = _mm256_div_ps(one, den);
+    const __m256 deriv = _mm256_mul_ps(s, _mm256_fmadd_ps(x, _mm256_sub_ps(one, s), one));
+    return _mm256_mul_ps(dy, deriv);
+}
+
+template <bool GradScalar>
+__attribute__((target("avx2,fma"), noinline))
+void silu_bwd_f32_avx2(const float* dy, const float* x, float* dst, int64_t n) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 signbit = _mm256_set1_ps(-0.0f);
+    const __m256 lo = _mm256_set1_ps(-87.0f);
+    const __m256 hi = _mm256_set1_ps(87.0f);
+    const __m256 g0 = GradScalar ? _mm256_set1_ps(dy[0]) : _mm256_setzero_ps();
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m256 x0 = _mm256_loadu_ps(x + i);
+        const __m256 x1 = _mm256_loadu_ps(x + i + 8);
+        const __m256 x2 = _mm256_loadu_ps(x + i + 16);
+        const __m256 x3 = _mm256_loadu_ps(x + i + 24);
+        const __m256 dy0 = GradScalar ? g0 : _mm256_loadu_ps(dy + i);
+        const __m256 dy1 = GradScalar ? g0 : _mm256_loadu_ps(dy + i + 8);
+        const __m256 dy2 = GradScalar ? g0 : _mm256_loadu_ps(dy + i + 16);
+        const __m256 dy3 = GradScalar ? g0 : _mm256_loadu_ps(dy + i + 24);
+        __m256 bad = _mm256_or_ps(
+            _mm256_or_ps(_mm256_cmp_ps(x0, lo, _CMP_NGE_UQ), _mm256_cmp_ps(x0, hi, _CMP_NLE_UQ)),
+            _mm256_or_ps(_mm256_cmp_ps(x1, lo, _CMP_NGE_UQ), _mm256_cmp_ps(x1, hi, _CMP_NLE_UQ)));
+        bad = _mm256_or_ps(bad, _mm256_or_ps(
+            _mm256_or_ps(_mm256_cmp_ps(x2, lo, _CMP_NGE_UQ), _mm256_cmp_ps(x2, hi, _CMP_NLE_UQ)),
+            _mm256_or_ps(_mm256_cmp_ps(x3, lo, _CMP_NGE_UQ), _mm256_cmp_ps(x3, hi, _CMP_NLE_UQ))));
+        if (_mm256_movemask_ps(bad) == 0) {
+            _mm256_storeu_ps(dst + i,      silu_bwd_vec_f32_fast(dy0, x0, one, signbit));
+            _mm256_storeu_ps(dst + i + 8,  silu_bwd_vec_f32_fast(dy1, x1, one, signbit));
+            _mm256_storeu_ps(dst + i + 16, silu_bwd_vec_f32_fast(dy2, x2, one, signbit));
+            _mm256_storeu_ps(dst + i + 24, silu_bwd_vec_f32_fast(dy3, x3, one, signbit));
+        } else {
+            _mm256_storeu_ps(dst + i,      silu_bwd_vec_f32_safe(dy0, x0, one, signbit));
+            _mm256_storeu_ps(dst + i + 8,  silu_bwd_vec_f32_safe(dy1, x1, one, signbit));
+            _mm256_storeu_ps(dst + i + 16, silu_bwd_vec_f32_safe(dy2, x2, one, signbit));
+            _mm256_storeu_ps(dst + i + 24, silu_bwd_vec_f32_safe(dy3, x3, one, signbit));
+        }
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 x0 = _mm256_loadu_ps(x + i);
+        const __m256 dy0 = GradScalar ? g0 : _mm256_loadu_ps(dy + i);
+        _mm256_storeu_ps(dst + i, silu_bwd_vec_f32_safe(dy0, x0, one, signbit));
+    }
+    const float gs = GradScalar ? dy[0] : 0.0f;
+    for (; i < n; ++i) {
+        const float g = GradScalar ? gs : dy[i];
+        const float xv = x[i];
+        const float s = 1.0f / (1.0f + std::exp(-xv));
+        dst[i] = g * s * (1.0f + xv * (1.0f - s));
+    }
+}
+
+template <bool GradScalar>
+__attribute__((target("avx2,fma"), noinline))
+void silu_bwd_f64_avx2(const double* dy, const double* x, double* dst, int64_t n) {
+    const __m256d one = _mm256_set1_pd(1.0);
+    const __m256d signbit = _mm256_set1_pd(-0.0);
+    const __m256d g0 = GradScalar ? _mm256_set1_pd(dy[0]) : _mm256_setzero_pd();
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const __m256d x0 = _mm256_loadu_pd(x + i);
+        const __m256d dy0 = GradScalar ? g0 : _mm256_loadu_pd(dy + i);
+        const __m256d den = _mm256_add_pd(one, vecunary::v_exp_f64(_mm256_xor_pd(x0, signbit)));
+        const __m256d s = _mm256_div_pd(one, den);
+        const __m256d deriv = _mm256_mul_pd(s, _mm256_fmadd_pd(x0, _mm256_sub_pd(one, s), one));
+        _mm256_storeu_pd(dst + i, _mm256_mul_pd(dy0, deriv));
+    }
+    const double gs = GradScalar ? dy[0] : 0.0;
+    for (; i < n; ++i) {
+        const double g = GradScalar ? gs : dy[i];
+        const double xv = x[i];
+        const double s = 1.0 / (1.0 + std::exp(-xv));
+        dst[i] = g * s * (1.0 + xv * (1.0 - s));
+    }
+}
+
+template <bool GradScalar>
+__attribute__((target("avx2,fma"), noinline))
+void silu_bwd_bf16_avx2(const uint16_t* dy, const uint16_t* x, uint16_t* dst, int64_t n) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 signbit = _mm256_set1_ps(-0.0f);
+    const float gs = GradScalar ? vecreduced::widen_bf16_one(dy[0]) : 0.0f;
+    const __m256 g0 = _mm256_set1_ps(gs);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 dy0 = GradScalar ? g0 : vecreduced::widen_bf16_8(dy + i);
+        const __m256 x0 = vecreduced::widen_bf16_8(x + i);
+        vecreduced::store_bf16_8(dst + i, silu_bwd_vec_f32_safe(dy0, x0, one, signbit));
+    }
+    for (; i < n; ++i) {
+        const float g = GradScalar ? gs : vecreduced::widen_bf16_one(dy[i]);
+        const float xv = vecreduced::widen_bf16_one(x[i]);
+        const float s = 1.0f / (1.0f + std::exp(-xv));
+        dst[i] = vecreduced::narrow_bf16_one(g * s * (1.0f + xv * (1.0f - s)));
+    }
+}
+
+template <bool GradScalar>
+__attribute__((target("avx2,fma,f16c"), noinline))
+void silu_bwd_f16_avx2(const uint16_t* dy, const uint16_t* x, uint16_t* dst, int64_t n) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 signbit = _mm256_set1_ps(-0.0f);
+    const float gs = GradScalar ? vecreduced::widen_one(dy[0]) : 0.0f;
+    const __m256 g0 = _mm256_set1_ps(gs);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 dy0 = GradScalar ? g0 : vecreduced::widen8(dy + i);
+        const __m256 x0 = vecreduced::widen8(x + i);
+        vecreduced::lay_f16_8<false>(dst + i, silu_bwd_vec_f32_safe(dy0, x0, one, signbit));
+    }
+    for (; i < n; ++i) {
+        const float g = GradScalar ? gs : vecreduced::widen_one(dy[i]);
+        const float xv = vecreduced::widen_one(x[i]);
+        const float s = 1.0f / (1.0f + std::exp(-xv));
+        dst[i] = vecreduced::narrow_one(g * s * (1.0f + xv * (1.0f - s)));
+    }
+}
+
+} // namespace
+#endif
+
 Tensor silu_backward_kernel_impl(const Tensor& grad_output, const Tensor& self) {
+#if defined(__x86_64__) && defined(TP_VECUNARY_SLEEF)
+    const DType dt = grad_output.dtype();
+    const bool vec_dt =
+        (dt == DType::Float32 || dt == DType::Float64 || dt == DType::BFloat16 ||
+         (dt == DType::Float16 && vecreduced::f16c_available()));
+    if (vec_dt && self.dtype() == dt && grad_output.numel() == self.numel() &&
+        vecunary::avx2_available()) {
+        const int64_t n = grad_output.numel();
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(grad_output.shape()), dt, grad_output.device());
+        if (n == 0) return result;
+        const bool grad_scalar = is_zero_stride_scalar(grad_output);
+        Tensor g_c = grad_scalar ? grad_output : grad_output.contiguous();
+        Tensor x_c = self.contiguous();
+        if (dt == DType::Float32) {
+            const float* gp = g_c.data_ptr<float>();
+            const float* xp = x_c.data_ptr<float>();
+            float* dp = result.data_ptr<float>();
+            parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                if (grad_scalar) silu_bwd_f32_avx2<true>(gp, xp + begin, dp + begin, end - begin);
+                else silu_bwd_f32_avx2<false>(gp + begin, xp + begin, dp + begin, end - begin);
+            });
+        } else if (dt == DType::Float64) {
+            const double* gp = g_c.data_ptr<double>();
+            const double* xp = x_c.data_ptr<double>();
+            double* dp = result.data_ptr<double>();
+            parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                if (grad_scalar) silu_bwd_f64_avx2<true>(gp, xp + begin, dp + begin, end - begin);
+                else silu_bwd_f64_avx2<false>(gp + begin, xp + begin, dp + begin, end - begin);
+            });
+        } else if (dt == DType::BFloat16) {
+            const uint16_t* gp = reinterpret_cast<const uint16_t*>(g_c.data_ptr<BFloat16>());
+            const uint16_t* xp = reinterpret_cast<const uint16_t*>(x_c.data_ptr<BFloat16>());
+            uint16_t* dp = reinterpret_cast<uint16_t*>(result.data_ptr<BFloat16>());
+            parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                if (grad_scalar) silu_bwd_bf16_avx2<true>(gp, xp + begin, dp + begin, end - begin);
+                else silu_bwd_bf16_avx2<false>(gp + begin, xp + begin, dp + begin, end - begin);
+            });
+        } else {
+            const uint16_t* gp = reinterpret_cast<const uint16_t*>(g_c.data_ptr<Half>());
+            const uint16_t* xp = reinterpret_cast<const uint16_t*>(x_c.data_ptr<Half>());
+            uint16_t* dp = reinterpret_cast<uint16_t*>(result.data_ptr<Half>());
+            parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                if (grad_scalar) silu_bwd_f16_avx2<true>(gp, xp + begin, dp + begin, end - begin);
+                else silu_bwd_f16_avx2<false>(gp + begin, xp + begin, dp + begin, end - begin);
+            });
+        }
+        return result;
+    }
+#endif
     return activation_backward_kernel(grad_output, self, SiluBackward{});
 }
 
@@ -144,39 +349,55 @@ struct HardsigmoidBackward {
 // The target attribute is what keeps the lane loop; the translation unit
 // compiles without the ISA.
 #if defined(__x86_64__) || defined(__i386__)
+template <bool GradScalar>
 __attribute__((target("avx2,fma"), noinline))
 static void hardsigmoid_backward_f32_sweep(const float* gp, const float* xp,
                                            float* dp, int64_t n) {
     const __m256 neg3 = _mm256_set1_ps(-3.0f);
     const __m256 pos3 = _mm256_set1_ps(3.0f);
     const __m256 sixth = _mm256_set1_ps(1.0f / 6.0f);
+    const __m256 g0 = GradScalar ? _mm256_set1_ps(gp[0]) : _mm256_setzero_ps();
     int64_t i = 0;
     for (; i + 8 <= n; i += 8) {
         const __m256 x = _mm256_loadu_ps(xp + i);
-        const __m256 g = _mm256_loadu_ps(gp + i);
+        const __m256 g = GradScalar ? g0 : _mm256_loadu_ps(gp + i);
         const __m256 inside = _mm256_and_ps(
             _mm256_cmp_ps(x, neg3, _CMP_GT_OQ),
             _mm256_cmp_ps(x, pos3, _CMP_LT_OQ));
         _mm256_storeu_ps(dp + i, _mm256_mul_ps(g, _mm256_and_ps(inside, sixth)));
     }
+    const float gs = GradScalar ? gp[0] : 0.0f;
     for (; i < n; ++i) {
         const float x = xp[i];
-        dp[i] = (x <= -3.0f || x >= 3.0f) ? 0.0f : gp[i] / 6.0f;
+        const float g = GradScalar ? gs : gp[i];
+        dp[i] = (x <= -3.0f || x >= 3.0f) ? 0.0f : g / 6.0f;
     }
 }
 #endif  // __x86_64__ || __i386__
 
 Tensor hardsigmoid_backward_kernel_impl(const Tensor& grad_output, const Tensor& self) {
-    // Contiguous float32 pairs answer in one lane sweep; the open band
-    // scales the gradient by 1/6 and the bounds steer to zero.
+    // Contiguous float32 pairs (and 0-stride scalar grad_output) answer in
+    // parallel AVX2 sweeps; the open band scales the gradient by 1/6.
 #if defined(__x86_64__) || defined(__i386__)
-    if (grad_output.dtype() == DType::Float32 &&
-        grad_output.is_contiguous() && self.is_contiguous() &&
-        grad_output.numel() == self.numel()) {
+    if (grad_output.dtype() == DType::Float32 && self.dtype() == DType::Float32 &&
+        grad_output.numel() == self.numel() && vecunary::avx2_available()) {
+        const int64_t n = grad_output.numel();
         Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(grad_output.shape()),
                                       grad_output.dtype(), grad_output.device());
-        hardsigmoid_backward_f32_sweep(grad_output.data_ptr<float>(), self.data_ptr<float>(),
-                                       result.data_ptr<float>(), grad_output.numel());
+        if (n == 0) return result;
+        const bool grad_scalar = is_zero_stride_scalar(grad_output);
+        Tensor g_c = grad_scalar ? grad_output : grad_output.contiguous();
+        Tensor x_c = self.contiguous();
+        const float* gp = g_c.data_ptr<float>();
+        const float* xp = x_c.data_ptr<float>();
+        float* dp = result.data_ptr<float>();
+        parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+            if (grad_scalar) {
+                hardsigmoid_backward_f32_sweep<true>(gp, xp + begin, dp + begin, end - begin);
+            } else {
+                hardsigmoid_backward_f32_sweep<false>(gp + begin, xp + begin, dp + begin, end - begin);
+            }
+        });
         return result;
     }
 #endif  // __x86_64__ || __i386__

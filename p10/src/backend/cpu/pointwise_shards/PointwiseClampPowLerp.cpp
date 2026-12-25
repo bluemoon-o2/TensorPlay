@@ -487,14 +487,196 @@ Tensor& clamp_max__kernel(Tensor& self, const Scalar& max) {
     return self;
 }
 
+#if defined(__x86_64__)
+namespace {
+
+template <bool GradScalar>
+__attribute__((target("avx2"), noinline))
+void threshold_bwd_f32_avx2(const float* grad, const float* src, float* dst,
+                            int64_t n, float thresh) {
+    const __m256 vthr = _mm256_set1_ps(thresh);
+    const __m256 g0 = GradScalar ? _mm256_set1_ps(grad[0]) : _mm256_setzero_ps();
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m256 m0 = _mm256_cmp_ps(_mm256_loadu_ps(src + i),      vthr, _CMP_LE_OQ);
+        const __m256 m1 = _mm256_cmp_ps(_mm256_loadu_ps(src + i + 8),  vthr, _CMP_LE_OQ);
+        const __m256 m2 = _mm256_cmp_ps(_mm256_loadu_ps(src + i + 16), vthr, _CMP_LE_OQ);
+        const __m256 m3 = _mm256_cmp_ps(_mm256_loadu_ps(src + i + 24), vthr, _CMP_LE_OQ);
+        _mm256_storeu_ps(dst + i,      _mm256_andnot_ps(m0, GradScalar ? g0 : _mm256_loadu_ps(grad + i)));
+        _mm256_storeu_ps(dst + i + 8,  _mm256_andnot_ps(m1, GradScalar ? g0 : _mm256_loadu_ps(grad + i + 8)));
+        _mm256_storeu_ps(dst + i + 16, _mm256_andnot_ps(m2, GradScalar ? g0 : _mm256_loadu_ps(grad + i + 16)));
+        _mm256_storeu_ps(dst + i + 24, _mm256_andnot_ps(m3, GradScalar ? g0 : _mm256_loadu_ps(grad + i + 24)));
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 m0 = _mm256_cmp_ps(_mm256_loadu_ps(src + i), vthr, _CMP_LE_OQ);
+        _mm256_storeu_ps(dst + i, _mm256_andnot_ps(m0, GradScalar ? g0 : _mm256_loadu_ps(grad + i)));
+    }
+    const float gs = GradScalar ? grad[0] : 0.0f;
+    for (; i < n; ++i) {
+        dst[i] = (src[i] <= thresh) ? 0.0f : (GradScalar ? gs : grad[i]);
+    }
+}
+
+template <bool GradScalar>
+__attribute__((target("avx2"), noinline))
+void threshold_bwd_f64_avx2(const double* grad, const double* src, double* dst,
+                            int64_t n, double thresh) {
+    const __m256d vthr = _mm256_set1_pd(thresh);
+    const __m256d g0 = GradScalar ? _mm256_set1_pd(grad[0]) : _mm256_setzero_pd();
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256d m0 = _mm256_cmp_pd(_mm256_loadu_pd(src + i),      vthr, _CMP_LE_OQ);
+        const __m256d m1 = _mm256_cmp_pd(_mm256_loadu_pd(src + i + 4),  vthr, _CMP_LE_OQ);
+        const __m256d m2 = _mm256_cmp_pd(_mm256_loadu_pd(src + i + 8),  vthr, _CMP_LE_OQ);
+        const __m256d m3 = _mm256_cmp_pd(_mm256_loadu_pd(src + i + 12), vthr, _CMP_LE_OQ);
+        _mm256_storeu_pd(dst + i,      _mm256_andnot_pd(m0, GradScalar ? g0 : _mm256_loadu_pd(grad + i)));
+        _mm256_storeu_pd(dst + i + 4,  _mm256_andnot_pd(m1, GradScalar ? g0 : _mm256_loadu_pd(grad + i + 4)));
+        _mm256_storeu_pd(dst + i + 8,  _mm256_andnot_pd(m2, GradScalar ? g0 : _mm256_loadu_pd(grad + i + 8)));
+        _mm256_storeu_pd(dst + i + 12, _mm256_andnot_pd(m3, GradScalar ? g0 : _mm256_loadu_pd(grad + i + 12)));
+    }
+    for (; i + 4 <= n; i += 4) {
+        const __m256d m0 = _mm256_cmp_pd(_mm256_loadu_pd(src + i), vthr, _CMP_LE_OQ);
+        _mm256_storeu_pd(dst + i, _mm256_andnot_pd(m0, GradScalar ? g0 : _mm256_loadu_pd(grad + i)));
+    }
+    const double gs = GradScalar ? grad[0] : 0.0;
+    for (; i < n; ++i) {
+        dst[i] = (src[i] <= thresh) ? 0.0 : (GradScalar ? gs : grad[i]);
+    }
+}
+
+template <bool GradScalar>
+__attribute__((target("avx2"), noinline))
+void threshold_bwd_bf16_avx2(const uint16_t* grad, const uint16_t* src, uint16_t* dst,
+                             int64_t n, float thresh) {
+    const __m256 vthr = _mm256_set1_ps(thresh);
+    const float gs = GradScalar ? vecreduced::widen_bf16_one(grad[0]) : 0.0f;
+    const __m256 g0 = _mm256_set1_ps(gs);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 m = _mm256_cmp_ps(vecreduced::widen_bf16_8(src + i), vthr, _CMP_LE_OQ);
+        const __m256 g = GradScalar ? g0 : vecreduced::widen_bf16_8(grad + i);
+        vecreduced::store_bf16_8(dst + i, _mm256_andnot_ps(m, g));
+    }
+    for (; i < n; ++i) {
+        dst[i] = (vecreduced::widen_bf16_one(src[i]) <= thresh)
+                     ? static_cast<uint16_t>(0)
+                     : (GradScalar ? grad[0] : grad[i]);
+    }
+}
+
+template <bool GradScalar>
+__attribute__((target("avx2,f16c"), noinline))
+void threshold_bwd_f16_avx2(const uint16_t* grad, const uint16_t* src, uint16_t* dst,
+                            int64_t n, float thresh) {
+    const __m256 vthr = _mm256_set1_ps(thresh);
+    const float gs = GradScalar ? vecreduced::widen_one(grad[0]) : 0.0f;
+    const __m256 g0 = _mm256_set1_ps(gs);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 m = _mm256_cmp_ps(vecreduced::widen8(src + i), vthr, _CMP_LE_OQ);
+        const __m256 g = GradScalar ? g0 : vecreduced::widen8(grad + i);
+        vecreduced::lay_f16_8<false>(dst + i, _mm256_andnot_ps(m, g));
+    }
+    for (; i < n; ++i) {
+        dst[i] = (vecreduced::widen_one(src[i]) <= thresh)
+                     ? static_cast<uint16_t>(0)
+                     : (GradScalar ? grad[0] : grad[i]);
+    }
+}
+
+template <bool GradScalar>
+__attribute__((target("avx2"), noinline))
+void clamp_bwd_f32_avx2(const float* grad, const float* src, float* dst, int64_t n,
+                        bool has_min, float lo, bool has_max, float hi) {
+    const __m256 vlo = _mm256_set1_ps(lo);
+    const __m256 vhi = _mm256_set1_ps(hi);
+    const __m256 g0 = GradScalar ? _mm256_set1_ps(grad[0]) : _mm256_setzero_ps();
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(src + i);
+        __m256 oob = _mm256_setzero_ps();
+        if (has_min) oob = _mm256_cmp_ps(v, vlo, _CMP_LT_OQ);
+        if (has_max) {
+            const __m256 hi_m = _mm256_cmp_ps(v, vhi, _CMP_GT_OQ);
+            oob = has_min ? _mm256_or_ps(oob, hi_m) : hi_m;
+        }
+        _mm256_storeu_ps(dst + i, _mm256_andnot_ps(oob, GradScalar ? g0 : _mm256_loadu_ps(grad + i)));
+    }
+    const float gs = GradScalar ? grad[0] : 0.0f;
+    for (; i < n; ++i) {
+        const float v = src[i];
+        dst[i] = ((has_min && v < lo) || (has_max && v > hi)) ? 0.0f : (GradScalar ? gs : grad[i]);
+    }
+}
+
+template <bool GradScalar>
+__attribute__((target("avx2"), noinline))
+void clamp_bwd_f64_avx2(const double* grad, const double* src, double* dst, int64_t n,
+                        bool has_min, double lo, bool has_max, double hi) {
+    const __m256d vlo = _mm256_set1_pd(lo);
+    const __m256d vhi = _mm256_set1_pd(hi);
+    const __m256d g0 = GradScalar ? _mm256_set1_pd(grad[0]) : _mm256_setzero_pd();
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const __m256d v = _mm256_loadu_pd(src + i);
+        __m256d oob = _mm256_setzero_pd();
+        if (has_min) oob = _mm256_cmp_pd(v, vlo, _CMP_LT_OQ);
+        if (has_max) {
+            const __m256d hi_m = _mm256_cmp_pd(v, vhi, _CMP_GT_OQ);
+            oob = has_min ? _mm256_or_pd(oob, hi_m) : hi_m;
+        }
+        _mm256_storeu_pd(dst + i, _mm256_andnot_pd(oob, GradScalar ? g0 : _mm256_loadu_pd(grad + i)));
+    }
+    const double gs = GradScalar ? grad[0] : 0.0;
+    for (; i < n; ++i) {
+        const double v = src[i];
+        dst[i] = ((has_min && v < lo) || (has_max && v > hi)) ? 0.0 : (GradScalar ? gs : grad[i]);
+    }
+}
+
+} // namespace
+#endif
+
 // Helper for clamp backward
 Tensor clamp_backward_kernel(const Tensor& grad_output, const Tensor& self, const std::optional<Scalar>& min, const std::optional<Scalar>& max) {
     Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(grad_output.shape()), grad_output.dtype(), grad_output.device());
     int64_t n = grad_output.numel();
-    
+    if (n == 0) return result;
+
+    const bool grad_scalar = is_zero_stride_scalar(grad_output);
     Tensor self_contig = self.contiguous();
-    Tensor grad_contig = grad_output.contiguous();
-    
+    Tensor grad_contig = grad_scalar ? grad_output : grad_output.contiguous();
+
+#if defined(__x86_64__)
+    if (vecunary::avx2_available() && self.dtype() == grad_output.dtype() &&
+        (self.dtype() == DType::Float32 || self.dtype() == DType::Float64)) {
+        const bool has_min = min.has_value();
+        const bool has_max = max.has_value();
+        if (self.dtype() == DType::Float32) {
+            const float* src = self_contig.data_ptr<float>();
+            const float* grad = grad_contig.data_ptr<float>();
+            float* dst = result.data_ptr<float>();
+            const float lo = has_min ? min->to<float>() : 0.0f;
+            const float hi = has_max ? max->to<float>() : 0.0f;
+            parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                if (grad_scalar) clamp_bwd_f32_avx2<true>(grad, src + begin, dst + begin, end - begin, has_min, lo, has_max, hi);
+                else clamp_bwd_f32_avx2<false>(grad + begin, src + begin, dst + begin, end - begin, has_min, lo, has_max, hi);
+            });
+        } else {
+            const double* src = self_contig.data_ptr<double>();
+            const double* grad = grad_contig.data_ptr<double>();
+            double* dst = result.data_ptr<double>();
+            const double lo = has_min ? min->to<double>() : 0.0;
+            const double hi = has_max ? max->to<double>() : 0.0;
+            parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                if (grad_scalar) clamp_bwd_f64_avx2<true>(grad, src + begin, dst + begin, end - begin, has_min, lo, has_max, hi);
+                else clamp_bwd_f64_avx2<false>(grad + begin, src + begin, dst + begin, end - begin, has_min, lo, has_max, hi);
+            });
+        }
+        return result;
+    }
+#endif
+
     #define OP_CASE(ctype, name) \
     case DType::name: { \
         const ctype* src = self_contig.data_ptr<ctype>(); \
@@ -502,13 +684,14 @@ Tensor clamp_backward_kernel(const Tensor& grad_output, const Tensor& self, cons
         ctype* dst = result.data_ptr<ctype>(); \
         ctype min_val = min.has_value() ? min->to<ctype>() : std::numeric_limits<ctype>::lowest(); \
         ctype max_val = max.has_value() ? max->to<ctype>() : std::numeric_limits<ctype>::max(); \
-        parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) { \
+        const ctype gs = grad_scalar ? grad[0] : ctype(0); \
+        parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) { \
         for(int64_t i = begin; i < end; ++i) { \
             ctype val = src[i]; \
             if ((min.has_value() && val < min_val) || (max.has_value() && val > max_val)) { \
                 dst[i] = 0; \
             } else { \
-                dst[i] = grad[i]; \
+                dst[i] = grad_scalar ? gs : grad[i]; \
             } \
         } \
         }); \
@@ -527,22 +710,75 @@ Tensor clamp_backward_kernel(const Tensor& grad_output, const Tensor& self, cons
 Tensor threshold_backward_kernel(const Tensor& grad_output, const Tensor& output, const Scalar& threshold) {
     Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(grad_output.shape()), grad_output.dtype(), grad_output.device());
     int64_t n = grad_output.numel();
-    
+    if (n == 0) return result;
+
+    const bool grad_scalar = is_zero_stride_scalar(grad_output);
     Tensor output_contig = output.contiguous();
-    Tensor grad_contig = grad_output.contiguous();
-    
+    Tensor grad_contig = grad_scalar ? grad_output : grad_output.contiguous();
+
+#if defined(__x86_64__)
+    if (vecunary::avx2_available() && output.dtype() == grad_output.dtype()) {
+        const DType dt = output.dtype();
+        if (dt == DType::Float32) {
+            const float* src = output_contig.data_ptr<float>();
+            const float* grad = grad_contig.data_ptr<float>();
+            float* dst = result.data_ptr<float>();
+            const float thresh = threshold.to<float>();
+            parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                if (grad_scalar) threshold_bwd_f32_avx2<true>(grad, src + begin, dst + begin, end - begin, thresh);
+                else threshold_bwd_f32_avx2<false>(grad + begin, src + begin, dst + begin, end - begin, thresh);
+            });
+            return result;
+        }
+        if (dt == DType::Float64) {
+            const double* src = output_contig.data_ptr<double>();
+            const double* grad = grad_contig.data_ptr<double>();
+            double* dst = result.data_ptr<double>();
+            const double thresh = threshold.to<double>();
+            parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                if (grad_scalar) threshold_bwd_f64_avx2<true>(grad, src + begin, dst + begin, end - begin, thresh);
+                else threshold_bwd_f64_avx2<false>(grad + begin, src + begin, dst + begin, end - begin, thresh);
+            });
+            return result;
+        }
+        if (dt == DType::BFloat16) {
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(output_contig.data_ptr<BFloat16>());
+            const uint16_t* grad = reinterpret_cast<const uint16_t*>(grad_contig.data_ptr<BFloat16>());
+            uint16_t* dst = reinterpret_cast<uint16_t*>(result.data_ptr<BFloat16>());
+            const float thresh = static_cast<float>(threshold.to<BFloat16>());
+            parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                if (grad_scalar) threshold_bwd_bf16_avx2<true>(grad, src + begin, dst + begin, end - begin, thresh);
+                else threshold_bwd_bf16_avx2<false>(grad + begin, src + begin, dst + begin, end - begin, thresh);
+            });
+            return result;
+        }
+        if (dt == DType::Float16 && vecreduced::f16c_available()) {
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(output_contig.data_ptr<Half>());
+            const uint16_t* grad = reinterpret_cast<const uint16_t*>(grad_contig.data_ptr<Half>());
+            uint16_t* dst = reinterpret_cast<uint16_t*>(result.data_ptr<Half>());
+            const float thresh = static_cast<float>(threshold.to<Half>());
+            parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                if (grad_scalar) threshold_bwd_f16_avx2<true>(grad, src + begin, dst + begin, end - begin, thresh);
+                else threshold_bwd_f16_avx2<false>(grad + begin, src + begin, dst + begin, end - begin, thresh);
+            });
+            return result;
+        }
+    }
+#endif
+
     #define OP_CASE(ctype, name) \
     case DType::name: { \
         const ctype* src = output_contig.data_ptr<ctype>(); \
         const ctype* grad = grad_contig.data_ptr<ctype>(); \
         ctype* dst = result.data_ptr<ctype>(); \
         ctype thresh = threshold.to<ctype>(); \
-        parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) { \
+        const ctype gs = grad_scalar ? grad[0] : ctype(0); \
+        parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) { \
         for(int64_t i = begin; i < end; ++i) { \
             if (src[i] <= thresh) { \
                 dst[i] = 0; \
             } else { \
-                dst[i] = grad[i]; \
+                dst[i] = grad_scalar ? gs : grad[i]; \
             } \
         } \
         }); \

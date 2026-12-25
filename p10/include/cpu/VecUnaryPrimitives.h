@@ -12,6 +12,35 @@ namespace vecunary {
 
 #ifdef TP_VECUNARY_SLEEF
 
+// Reciprocal via rcp + two Newton-Raphson steps (~0.5 ulp on positive normal
+// denominators). Callers ensure denominators are finite, nonzero, and normal.
+__attribute__((target("avx2,fma"), always_inline))
+inline __m256 v_rcp_nr_ps(__m256 d) {
+    __m256 r = _mm256_rcp_ps(d);
+    r = _mm256_mul_ps(r, _mm256_fnmadd_ps(d, r, _mm256_set1_ps(2.0f)));
+    return _mm256_mul_ps(r, _mm256_fnmadd_ps(d, r, _mm256_set1_ps(2.0f)));
+}
+
+// Range-restricted exp for inputs already proved to lie in [-87, 88].
+// The output is always a normal float, so a single exponent shift suffices.
+__attribute__((target("avx2,fma"), always_inline))
+inline __m256 v_exp_f32_fast(__m256 x) {
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2 = _mm256_set1_ps(0.693147182464599609375f);
+    __m256i ki = _mm256_cvtps_epi32(_mm256_mul_ps(x, log2e));
+    __m256 k = _mm256_cvtepi32_ps(ki);
+    __m256 r = _mm256_fnmadd_ps(k, ln2, x);
+    __m256 p = _mm256_set1_ps(8.3572001485e-3f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1833804078e-2f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666630825e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.9999748990e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    const __m256 s = _mm256_castsi256_ps(
+        _mm256_slli_epi32(_mm256_add_epi32(ki, _mm256_set1_epi32(127)), 23));
+    return _mm256_mul_ps(p, s);
+}
+
 __attribute__((target("avx2,fma"), always_inline))
 inline __m256 v_exp_f32(__m256 x) {
     // Inputs past the underflow bound have no representable result, and
@@ -53,6 +82,73 @@ inline __m256 v_exp_f32(__m256 x) {
     // times the first half and then the second stays finite for inputs
     // whose result is still representable.
     return _mm256_mul_ps(_mm256_mul_ps(p, s1), s2);
+}
+
+// erf on float lanes. The decay term exp(-x*x) is capped at the short exp
+// floor; past |x| > 9.3 it is below float rounding of 1.0.
+__attribute__((target("avx2,fma"), always_inline))
+inline __m256 v_erf_f32(__m256 x) {
+    const __m256 sign_bit = _mm256_set1_ps(-0.0f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 abs_x = _mm256_andnot_ps(sign_bit, x);
+    const __m256 t = _mm256_div_ps(
+        one, _mm256_fmadd_ps(_mm256_set1_ps(0.3275911f), abs_x, one));
+    __m256 p = _mm256_set1_ps(1.061405429f);
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(-1.453152027f));
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(1.421413741f));
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(-0.284496736f));
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(0.254829592f));
+    p = _mm256_mul_ps(p, t);
+    const __m256 arg = _mm256_xor_ps(sign_bit, _mm256_mul_ps(x, x));
+    const __m256 decay = v_exp_f32_fast(
+        _mm256_max_ps(_mm256_set1_ps(-87.33654475055310f), arg));
+    const __m256 r = _mm256_sub_ps(one, _mm256_mul_ps(p, decay));
+    return _mm256_or_ps(_mm256_and_ps(sign_bit, x), r);
+}
+
+// Fast inline tanh on float lanes:
+// - |x| < 0.5: degree-4 minimax odd polynomial x * (1 + x^2 * Q(x^2)), <= 1 ulp,
+//   preserves +-0.0 and subnormals exactly.
+// - |x| >= 0.5: 1 - 2 / (exp(2 * min(|x|, 9.1)) + 1) using a degree-6 exp
+//   polynomial and two-step Newton reciprocal, <= 4 ulp (max abs err 1.19e-7),
+//   saturating cleanly to +-1.0 for |x| >= 9.1 and +-inf while keeping NaN.
+__attribute__((target("avx2,fma"), always_inline))
+inline __m256 v_tanh_f32(__m256 x) {
+    const __m256 signbit = _mm256_set1_ps(-0.0f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 ax = _mm256_andnot_ps(signbit, x);
+    // Small branch: x * (1 + y * Q(y)) with y = x^2.
+    const __m256 y = _mm256_mul_ps(x, x);
+    __m256 q = _mm256_set1_ps(-6.947868038e-03f);
+    q = _mm256_fmadd_ps(q, y, _mm256_set1_ps(2.147315815e-02f));
+    q = _mm256_fmadd_ps(q, y, _mm256_set1_ps(-5.393385887e-02f));
+    q = _mm256_fmadd_ps(q, y, _mm256_set1_ps(1.333322823e-01f));
+    q = _mm256_fmadd_ps(q, y, _mm256_set1_ps(-3.333333135e-01f));
+    const __m256 small = _mm256_mul_ps(x, _mm256_fmadd_ps(y, q, one));
+
+    // Wide branch: exp(2 * min(9.1, |x|)) stays in [1, 8.02e7].
+    // Putting ax second in min_ps ensures NaN propagates unchanged.
+    const __m256 ax_clamped = _mm256_min_ps(_mm256_set1_ps(9.1f), ax);
+    const __m256 z = _mm256_add_ps(ax_clamped, ax_clamped);
+    const __m256i ki = _mm256_cvtps_epi32(
+        _mm256_mul_ps(z, _mm256_set1_ps(1.44269504088896341f)));
+    const __m256 k = _mm256_cvtepi32_ps(ki);
+    __m256 r = _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693145751953125f), z);
+    r = _mm256_fnmadd_ps(k, _mm256_set1_ps(1.428606765330187e-6f), r);
+    __m256 pe = _mm256_set1_ps(1.3888889e-3f);
+    pe = _mm256_fmadd_ps(pe, r, _mm256_set1_ps(8.3333338e-3f));
+    pe = _mm256_fmadd_ps(pe, r, _mm256_set1_ps(4.1666668e-2f));
+    pe = _mm256_fmadd_ps(pe, r, _mm256_set1_ps(1.6666667e-1f));
+    pe = _mm256_fmadd_ps(pe, r, _mm256_set1_ps(0.5f));
+    pe = _mm256_fmadd_ps(pe, r, one);
+    pe = _mm256_fmadd_ps(pe, r, one);
+    const __m256 s = _mm256_castsi256_ps(
+        _mm256_slli_epi32(_mm256_add_epi32(ki, _mm256_set1_epi32(127)), 23));
+    const __m256 den = _mm256_fmadd_ps(pe, s, one);
+    __m256 wide = _mm256_fnmadd_ps(_mm256_set1_ps(2.0f), v_rcp_nr_ps(den), one);
+    wide = _mm256_or_ps(wide, _mm256_and_ps(x, signbit));
+    return _mm256_blendv_ps(wide, small,
+                            _mm256_cmp_ps(ax, _mm256_set1_ps(0.5f), _CMP_LT_OQ));
 }
 
 __attribute__((target("avx2,fma"), always_inline))
