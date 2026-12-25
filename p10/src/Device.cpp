@@ -1,4 +1,5 @@
 #include "Device.h"
+#include "DeviceGuard.h"
 #include "Exception.h"
 #include <algorithm>
 #include <atomic>
@@ -168,5 +169,10 @@ Device::Device(const std::string& device_str) : type_(DeviceType::CPU), index_(-
 Device::Device(const std::string& type_str, int64_t index) : index_(index) {
     type_ = parse_device_type(type_str);
 }
+
+#ifndef USE_CUDA
+void OptionalDeviceGuard::enterCuda(int) {}
+void OptionalDeviceGuard::leaveCuda() noexcept {}
+#endif
 
 } // namespace tensorplay

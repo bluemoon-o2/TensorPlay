@@ -1,4 +1,5 @@
 #include "CUDARuntime.h"
+#include "DeviceGuard.h"
 
 #ifdef USE_CUDA
 
@@ -275,6 +276,24 @@ OptionalCUDAGuard::OptionalCUDAGuard(const Device& device) {
 }
 
 OptionalCUDAGuard::~OptionalCUDAGuard() = default;
+
+} // namespace cuda
+
+void OptionalDeviceGuard::enterCuda(int device_index) {
+    original_device_ = cuda::currentDevice();
+    device_index = cuda::normalizeDevice(device_index);
+    if (device_index != original_device_) {
+        cuda::setDeviceCached(device_index);
+        changed_ = true;
+    }
+}
+
+void OptionalDeviceGuard::leaveCuda() noexcept {
+    (void)cudaSetDevice(original_device_);
+    cuda::t_cached_device = original_device_;
+}
+
+namespace cuda {
 
 struct CUDAEvent::State {
     explicit State(bool timing, bool blocking, bool ipc)
