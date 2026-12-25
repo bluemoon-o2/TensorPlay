@@ -43,13 +43,20 @@ def _fake_quant_weight(weight: Tensor, base_config) -> Tensor:
             blocks = wf.reshape(N, K // bs, bs)
             scale = (blocks.abs().amax(dim=-1, keepdim=True) / 6.0).clamp(min=1e-8)
             norm = (blocks / scale).clamp(-6.0, 6.0)
-            # Differentiable STE onto the 16-level E2M1 grid (approximated via
-            # exact nearest E2M1 in forward, identity gradient in backward).
-            from .nextgen_formats import _E2M1_LEVELS, _encode_e2m1_tensor
+            # Differentiable STE onto the 16-level E2M1 grid (exact nearest
+            # E2M1 in forward, identity gradient in backward).
+            from .nextgen_formats import (
+                _E2M1_LEVELS,
+                _cached_table_tensor,
+                _encode_e2m1_tensor,
+                _is_tracing_value,
+            )
 
             with tp.no_grad():
                 codes = _encode_e2m1_tensor(norm).to(tp.int64)
-                lut = tp.tensor(list(_E2M1_LEVELS), dtype=tp.float32, device=wf.device)
+                lut = _cached_table_tensor(
+                    _E2M1_LEVELS, wf.device, tracing=_is_tracing_value(wf)
+                )
                 q_norm = tp.index_select(lut, 0, codes.reshape(-1)).reshape(norm.shape)
             q = (norm + (q_norm - norm).detach()) * scale
             return q.reshape(N, K).to(weight.dtype)
@@ -57,16 +64,21 @@ def _fake_quant_weight(weight: Tensor, base_config) -> Tensor:
     if "nf4" in cls_name:
         bs = int(getattr(base_config, "block_size", 64))
         if K % bs == 0:
-            from .nextgen_formats import _NF4_LEVELS, _NF4_MIDPOINTS
+            from .nextgen_formats import (
+                _NF4_LEVELS,
+                _cached_table_tensor,
+                _encode_nf4_tensor,
+                _is_tracing_value,
+            )
 
             blocks = wf.reshape(N, K // bs, bs)
             scale = blocks.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
             norm = (blocks / scale).clamp(-1.0, 1.0)
             with tp.no_grad():
-                code = tp.zeros(norm.shape, dtype=tp.int64, device=wf.device)
-                for mp in _NF4_MIDPOINTS:
-                    code = code + (norm > mp).to(tp.int64)
-                lut = tp.tensor(list(_NF4_LEVELS), dtype=tp.float32, device=wf.device)
+                code = _encode_nf4_tensor(norm, dtype=tp.int64)
+                lut = _cached_table_tensor(
+                    _NF4_LEVELS, wf.device, tracing=_is_tracing_value(wf)
+                )
                 q_norm = tp.index_select(lut, 0, code.reshape(-1)).reshape(norm.shape)
             q = (norm + (q_norm - norm).detach()) * scale
             return q.reshape(N, K).to(weight.dtype)

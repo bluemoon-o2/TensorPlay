@@ -84,8 +84,54 @@ _NF4_MIDPOINTS = tuple(
 )
 
 
+_TABLE_CACHE: dict[tuple[Tuple[float, ...], str, object], Tensor] = {}
+
+
 def _table_tensor(values: Tuple[float, ...], device, dtype=tp.float32) -> Tensor:
     return tp.tensor(list(values), dtype=dtype, device=device)
+
+
+def _is_tracing_value(tensor) -> bool:
+    """Proxy-safe check for symbolic tracing, compilation, or meta tensors."""
+    if type(tensor).__name__ in (
+        "FakeTensor",
+        "Proxy",
+        "_ProxyTensor",
+        "FunctionalTensor",
+    ):
+        return True
+    compiler = getattr(tp, "compiler", None)
+    is_compiling = getattr(compiler, "is_compiling", None)
+    if callable(is_compiling) and is_compiling():
+        return True
+    try:
+        from tensorplay import _graph_state
+
+        if getattr(_graph_state, "_TRACE_DEPTH", 0) > 0:
+            return True
+    except Exception:
+        pass
+    return bool(getattr(tensor, "is_meta", False))
+
+
+def _cached_table_tensor(
+    values: Tuple[float, ...],
+    device,
+    dtype=tp.float32,
+    *,
+    tracing: bool = False,
+) -> Tensor:
+    if tracing:
+        return _table_tensor(values, device, dtype=dtype)
+    dev_str = str(device)
+    if dev_str.startswith("meta"):
+        return _table_tensor(values, device, dtype=dtype)
+    key = (values, dev_str, dtype)
+    cached = _TABLE_CACHE.get(key)
+    if cached is None:
+        cached = _table_tensor(values, device, dtype=dtype)
+        _TABLE_CACHE[key] = cached
+    return cached
 
 
 def _encode_e2m1_tensor(x: Tensor) -> Tensor:
@@ -93,10 +139,23 @@ def _encode_e2m1_tensor(x: Tensor) -> Tensor:
     xf = x.to(tp.float32)
     sign = (xf < 0).to(tp.uint8) << 3
     mag = xf.abs()
-    code = tp.zeros(mag.shape, dtype=tp.uint8, device=xf.device)
-    for mp in _E2M1_MIDPOINTS:
-        code = code + (mag > mp).to(tp.uint8)
+    boundaries = _cached_table_tensor(
+        _E2M1_MIDPOINTS, xf.device, tracing=_is_tracing_value(xf)
+    )
+    code = tp.bucketize(mag, boundaries, out_int32=True, right=False)
+    code = tp.where(tp.isnan(mag), 0, code).to(tp.uint8)
     return code | sign
+
+
+def _encode_nf4_tensor(norm: Tensor, *, dtype=tp.uint8) -> Tensor:
+    """Vectorized pure-tensor nearest-NF4 encoder returning codes 0..15."""
+    nf = norm.to(tp.float32)
+    boundaries = _cached_table_tensor(
+        _NF4_MIDPOINTS, nf.device, tracing=_is_tracing_value(nf)
+    )
+    code = tp.bucketize(nf, boundaries, out_int32=(dtype != tp.int64), right=False)
+    code = tp.where(tp.isnan(nf), 0, code)
+    return code if code.dtype == dtype else code.to(dtype)
 
 
 def _decode_e2m1_packed(packed: Tensor, out_dtype=tp.float32) -> Tensor:
@@ -262,28 +321,55 @@ class NVFP4Tensor(QuantizedWeightTensor):
             return None
         if any(tuple(t._base_shape[1:]) != tuple(tensors[0]._base_shape[1:]) for t in tensors):
             return None
-        # If global scales match, concatenate payloads directly; otherwise re-pack.
-        g0 = tensors[0]._zero
-        same_global = all(
-            float(t._zero.item()) == float(g0.item()) for t in tensors[1:]
+        qdata = tp.cat([t._qdata for t in tensors], dim=0)
+        base_shape = (
+            sum(t._base_shape[0] for t in tensors),
+            tensors[0]._base_shape[1],
         )
-        if same_global:
-            qdata = tp.cat([t._qdata for t in tensors], dim=0)
+        g0 = tensors[0]._zero
+        tracing = any(_is_tracing_value(t._zero) for t in tensors)
+        same_storage = all(
+            t._zero is g0
+            or (
+                not tracing
+                and t._zero.device == g0.device
+                and t._zero.device.type != "meta"
+                and t._zero.data_ptr() == g0.data_ptr()
+                and t._zero.storage_offset() == g0.storage_offset()
+            )
+            for t in tensors[1:]
+        )
+        if same_storage:
             scale = tp.cat([t._scale for t in tensors], dim=0)
-            base_shape = (
-                sum(t._base_shape[0] for t in tensors),
-                tensors[0]._base_shape[1],
+            global_scale = g0.clone()
+        else:
+            # Combine per-tensor global scales on-device and rescale E4M3 block
+            # scales against the joint maximum, avoiding any host synchronization.
+            global_scale = (
+                tp.cat(
+                    [t._zero.to(tp.float32).reshape(1) for t in tensors], dim=0
+                )
+                .amax()
+                .reshape(1)
+                .clamp(min=1.17549435e-38)
+                .contiguous()
             )
-            return cls._from_payload(
-                {"_qdata": qdata, "_scale": scale, "_zero": g0.clone()},
-                base_shape,
-                None,
-                tensors[0]._logical_dtype,
-                tensors[0]._config,
-                False,
-            )
-        dense = tp.cat([t.dequantize() for t in tensors], dim=0)
-        return cls.from_float(dense, dtype=tensors[0]._logical_dtype)
+            rescaled = [
+                (
+                    t._scale.to(tp.float32)
+                    * (t._zero.to(tp.float32) / global_scale)
+                ).to(tp.float8_e4m3fn)
+                for t in tensors
+            ]
+            scale = tp.cat(rescaled, dim=0).contiguous()
+        return cls._from_payload(
+            {"_qdata": qdata, "_scale": scale, "_zero": global_scale},
+            base_shape,
+            None,
+            tensors[0]._logical_dtype,
+            tensors[0]._config,
+            False,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -591,10 +677,8 @@ class NF4Tensor(QuantizedWeightTensor):
             blocks = w.to(tp.float32).reshape(N, num_blocks_row, bs)
             absmax = blocks.abs().amax(dim=-1).clamp(min=1e-12)
             norm = (blocks / absmax.unsqueeze(-1)).clamp(-1.0, 1.0)
-            # Quantize to 16-level NF4 codebook via midpoint comparisons.
-            code = tp.zeros(norm.shape, dtype=tp.uint8, device=w.device)
-            for mp in _NF4_MIDPOINTS:
-                code = code + (norm > mp).to(tp.uint8)
+            # Quantize to 16-level NF4 codebook via vectorized bucketize.
+            code = _encode_nf4_tensor(norm, dtype=tp.uint8)
             packed = _pack_nibbles(code.reshape(N, K))
             if double_quant:
                 # Quantize per-row block scales [N, num_blocks_row] to uint8 with

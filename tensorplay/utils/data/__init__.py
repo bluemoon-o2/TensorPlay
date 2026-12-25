@@ -1866,20 +1866,21 @@ def _worker_loop(
             except queue.Empty:
                 continue
             if isinstance(r, _ResumeIteration):
-                # Acknowledge the main process
-                data_queue.put((r, None))
                 iteration_end = False
                 if r.seed is not None:
-                    new_seed = r.seed + worker_id
+                    new_seed = (r.seed + worker_id) & ((1 << 63) - 1)
                     random.seed(new_seed)
                     tp.manual_seed(new_seed)
                     np.random.seed(_generate_state(r.seed, worker_id))
                     if _worker_info is not None:
                         _worker_info.seed = new_seed
-                # Recreate the fetcher for the worker-reuse policy
+                # Recreate the fetcher for the worker-reuse policy before
+                # acknowledging so epoch re-seeding completes before new fetches.
                 fetcher = _DatasetKind.create_fetcher(
                     dataset_kind, dataset, auto_collation, collate_fn, drop_last
                 )
+                # Acknowledge the main process
+                data_queue.put((r, None))
                 continue
             elif r is None:
                 # Received the final signal
@@ -2152,6 +2153,11 @@ class _SingleProcessDataLoaderIter(_BaseDataLoaderIter):
         return self.loader._finalize_batch(data)
 
 
+_persistent_workers_atexit: weakref.WeakSet = weakref.WeakSet()
+_persistent_workers_atexit_lock = threading.Lock()
+_persistent_workers_atexit_registered = False
+
+
 class _MultiProcessDataLoaderIter(_BaseDataLoaderIter):
     r"""Iterates once over the DataLoader's dataset, as specified by the sampler.
 
@@ -2269,11 +2275,15 @@ class _MultiProcessDataLoaderIter(_BaseDataLoaderIter):
         else:
             self._data_queue = self._worker_result_queue
 
+        if self._persistent_workers:
+            self._register_persistent_workers_atexit()
+
         self._reset(loader, first_iter=True)
 
     def _reset(self, loader: "DataLoader", first_iter: bool = False) -> None:
         self._index_sampler = loader._index_sampler
         self._sampler_iter = iter(self._index_sampler)
+        self._num_yielded = 0
         self._IterableDataset_len_called = loader._IterableDataset_len_called
         self._send_idx = 0  # idx of the next task to be sent to workers
         self._rcvd_idx = 0  # idx of the next task to be returned in __next__
@@ -2292,11 +2302,16 @@ class _MultiProcessDataLoaderIter(_BaseDataLoaderIter):
         self._worker_queue_idx_cycle = itertools.cycle(range(self._num_workers))
         # We resume the prefetching in case it was enabled (persistent workers).
         if not first_iter:
-            next_seed = self._base_seed
             try:
-                next_seed = int(tp.empty((), dtype=tp.int64).random_().item())
+                next_seed = _new_base_seed(loader.generator)
             except Exception:
-                next_seed = self._base_seed + 1
+                next_seed = (
+                    self._base_seed + max(self._num_workers, 1)
+                ) & ((1 << 63) - 1)
+            if next_seed == self._base_seed:
+                next_seed = (
+                    self._base_seed + max(self._num_workers, 1)
+                ) & ((1 << 63) - 1)
             self._base_seed = next_seed
             for idx in range(self._num_workers):
                 self._index_queues[idx].put(_ResumeIteration(seed=next_seed))
@@ -2468,10 +2483,33 @@ class _MultiProcessDataLoaderIter(_BaseDataLoaderIter):
         q.put(None)
         self._workers_status[worker_id] = False
 
+    @staticmethod
+    def _clean_up_persistent_workers_atexit() -> None:
+        with _persistent_workers_atexit_lock:
+            iterators = tuple(_persistent_workers_atexit)
+        for iterator in iterators:
+            try:
+                iterator._shutdown_workers()
+            except Exception:
+                pass
+
+    def _register_persistent_workers_atexit(self) -> None:
+        import atexit
+
+        global _persistent_workers_atexit_registered
+        with _persistent_workers_atexit_lock:
+            _persistent_workers_atexit.add(self)
+            if _persistent_workers_atexit_registered:
+                return
+            atexit.register(
+                _MultiProcessDataLoaderIter._clean_up_persistent_workers_atexit
+            )
+            _persistent_workers_atexit_registered = True
+
     def _shutdown_workers(self) -> None:
         # Exit the pin memory thread first because exiting workers may leave
         # corrupted data in `worker_result_queue` which it reads from; then
-        # signal and join the workers.
+        # signal and join the workers before closing IPC queues.
         if self._shutdown:
             return
         self._shutdown = True
@@ -2482,20 +2520,27 @@ class _MultiProcessDataLoaderIter(_BaseDataLoaderIter):
                 self._worker_result_queue.put((None, None))
                 self._pin_memory_thread.join()
 
-            if hasattr(self, "_worker_result_queue"):
-                self._worker_result_queue.cancel_join_thread()
-                self._worker_result_queue.close()
-
             self._workers_done_event.set()
             for worker_id in range(len(self._workers)):
                 if self._persistent_workers or self._workers_status[worker_id]:
                     self._mark_worker_as_unavailable(worker_id, shutdown=True)
             for w in self._workers:
                 w.join(timeout=_MP_STATUS_CHECK_INTERVAL)
-            for q in self._index_queues:
-                q.cancel_join_thread()
-                q.close()
         finally:
+            # Always close worker IPC queues (including _worker_result_queue
+            # when pin_memory=False) so pipe descriptors do not leak on exit.
+            if hasattr(self, "_worker_result_queue"):
+                try:
+                    self._worker_result_queue.cancel_join_thread()
+                    self._worker_result_queue.close()
+                except Exception:
+                    pass
+            for q in getattr(self, "_index_queues", ()):
+                try:
+                    q.cancel_join_thread()
+                    q.close()
+                except Exception:
+                    pass
             # Drop the token before closing the queues: a release that fires
             # while the process winds down must not try to use a closed queue.
             token = getattr(self, "_shared_batch_token", None)
@@ -2510,7 +2555,7 @@ class _MultiProcessDataLoaderIter(_BaseDataLoaderIter):
                 except Exception:
                     pass
             self._shared_batch_ack_queues = None
-            for w in self._workers:
+            for w in getattr(self, "_workers", ()):
                 if w.is_alive():
                     # Existing mechanisms try to make the workers exit
                     # peacefully, but in case we unfortunately reach here, we
