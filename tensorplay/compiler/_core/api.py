@@ -61,7 +61,41 @@ from .shape_policy import shape_policy_signature
 
 
 _compiled_wrappers: WeakSet[Any] = WeakSet()
+_marked_dynamic_tensors: WeakSet[Any] = WeakSet()
+_non_weakref_marked_dynamic: bool = False
 _DEFAULT_RECOMPILE_LIMIT = 8
+
+
+def _register_marked_dynamic_tensor(tensor: Any) -> None:
+    """Track a tensor carrying ``mark_dynamic`` metadata and disarm C fast paths.
+
+    Native fast dispatchers check only tensor metadata/identity and do not
+    inspect per-tensor dynamic marks, so active fast paths are cleared while
+    any dynamically marked tensor is live.
+    """
+
+    global _non_weakref_marked_dynamic
+    try:
+        _marked_dynamic_tensors.add(tensor)
+    except TypeError:
+        _non_weakref_marked_dynamic = True
+    for wrapper in list(_compiled_wrappers):
+        fdisp = getattr(wrapper, "_tensorplay_frame_dispatcher", None)
+        if fdisp is not None:
+            try:
+                fdisp.clear()
+            except Exception:
+                pass
+        odisp = getattr(wrapper, "_tensorplay_outer_dispatcher", None)
+        if odisp is not None:
+            try:
+                odisp.tpx_set_fast(None, 0)
+            except Exception:
+                pass
+
+
+def _has_live_marked_dynamic_tensors() -> bool:
+    return _non_weakref_marked_dynamic or bool(_marked_dynamic_tensors)
 
 
 def _compiler_context() -> Any:
@@ -614,6 +648,7 @@ def compile(
     compile_attempts = 0
     cache: dict[Any, Callable[..., Any]] = {}
     backend_variants: dict[Any, list[Callable[..., Any]]] = {}
+    compiled_spec_sigs: dict[int, Any] = {}
     guard_chains: dict[Any, GuardChain] = {}
     lock = threading.RLock()
     last_quick_key: Any = object()
@@ -748,6 +783,31 @@ def compile(
         nonlocal compile_attempts, specialization_dynamic, dynamic_generalized
         if _capture_disabled.get():
             return model(*args, **kwargs)
+        has_marked_dynamic = _has_marked_dynamic_dims(args, kwargs)
+        marked_shape_spec: dict[str, Any] | None = shape_spec
+        marked_spec_sig: Any = None
+        if has_marked_dynamic:
+            if dynamic is False:
+                raise RuntimeError(
+                    "mark_dynamic cannot be used when "
+                    "compile(..., dynamic=False)"
+                )
+            if not getattr(compiler_fn, "supports_symbolic_shapes", False):
+                raise RuntimeError(
+                    f"backend {backend_spec!r} cannot capture "
+                    "symbolic shapes; mark_dynamic needs a backend "
+                    "that declares supports_symbolic_shapes"
+                )
+            marked_shape_spec = _merge_marked_dynamic_spec(
+                model,
+                args,
+                kwargs,
+                shape_spec,
+                dynamic_policy=dynamic,
+            )
+            marked_spec_sig = _effective_shape_policy_signature(
+                marked_shape_spec
+            )
         # The module write epoch says whether anything structural on the
         # module can have moved, but globals and closure cells can be rebound
         # without a module write, so the component is read every call: its own
@@ -829,6 +889,14 @@ def compile(
             and last_compiled_fn is not None
             and grad_state == last_grad_state
             and (matched or getattr(last_compiled_fn, "_tensorplay_guard", None) is None)
+            and (
+                not has_marked_dynamic
+                or (
+                    specialization_dynamic
+                    and compiled_spec_sigs.get(id(last_compiled_fn))
+                    == marked_spec_sig
+                )
+            )
         )
         last_grad_state = grad_state
         if fast_reuse:
@@ -838,7 +906,11 @@ def compile(
                 input_signature, shape_component, data_component, grad_state, module_state
             )
             with lock:
-                if cache_enabled and cache and last_compiled_fn is not None and quick_key == last_quick_key:
+                if has_marked_dynamic and not specialization_dynamic:
+                    # A warm static cache entry does not treat the newly marked
+                    # dimensions as symbolic; bypass it to compile dynamically.
+                    compiled_fn = None
+                elif cache_enabled and cache and last_compiled_fn is not None and quick_key == last_quick_key:
                     compiled_fn = last_compiled_fn
                 else:
                     key = (
@@ -851,25 +923,51 @@ def compile(
                     compiled_fn = cache.get(key) if cache_enabled else None
                 if compiled_fn is not None:
                     check = getattr(compiled_fn, "_tensorplay_guard", None)
+                    spec_mismatch = (
+                        has_marked_dynamic
+                        and compiled_spec_sigs.get(id(compiled_fn))
+                        != marked_spec_sig
+                    )
                     # The caller's arguments are the same objects the last call
                     # used (fingerprint match) and the module state has not
                     # moved, so the guard's shape check would pass.  Skip it
                     # rather than walking the arguments again.
-                    if check is not None and not (matched and not state_changed):
-                        if not check(*args, **kwargs):
-                            key = (
-                                _input_signature(args, kwargs, dynamic=specialization_dynamic),
-                                _guard_component(args, kwargs, _value_signature),
-                                data_component,
-                                grad_state,
-                                module_state,
-                            )
-                            compiled_fn = next((
-                                variant for variant in backend_variants.get(key, ())
-                                if variant is not compiled_fn and getattr(variant, "_tensorplay_guard")(*args, **kwargs)
-                            ), None)
+                    guard_failed = (
+                        check is not None
+                        and not (matched and not state_changed)
+                        and not check(*args, **kwargs)
+                    )
+                    if spec_mismatch or guard_failed:
+                        key = (
+                            _input_signature(args, kwargs, dynamic=specialization_dynamic),
+                            _guard_component(args, kwargs, _value_signature),
+                            data_component,
+                            grad_state,
+                            module_state,
+                        )
+                        compiled_fn = next(
+                            (
+                                variant
+                                for variant in backend_variants.get(key, ())
+                                if variant is not compiled_fn
+                                and (
+                                    not has_marked_dynamic
+                                    or compiled_spec_sigs.get(id(variant))
+                                    == marked_spec_sig
+                                )
+                                and (
+                                    getattr(variant, "_tensorplay_guard", None)
+                                    is None
+                                    or getattr(variant, "_tensorplay_guard")(
+                                        *args, **kwargs
+                                    )
+                                )
+                            ),
+                            None,
+                        )
                 if not cache:
                     backend_variants.clear()
+                    compiled_spec_sigs.clear()
                 store_compiled = cache_enabled
                 if compiled_fn is None:
                     variant_count = len(cache) + sum(
@@ -898,7 +996,46 @@ def compile(
                                 + format_recompile_reasons(reasons),
                                 stacklevel=2,
                             )
-                    if (
+                    effective_shape_spec = (
+                        marked_shape_spec if has_marked_dynamic else shape_spec
+                    )
+                    if has_marked_dynamic:
+                        if not specialization_dynamic:
+                            specialization_dynamic = True
+                            backend_kwargs["dynamic"] = True
+                            optimized._tensorplay_dynamic = True  # type: ignore[attr-defined]
+                            if cache_enabled:
+                                cache.clear()
+                                guard_chains.clear()
+                                backend_variants.clear()
+                                compiled_spec_sigs.clear()
+                                if frame_dispatcher is not None:
+                                    frame_dispatcher.clear()
+                                if dispatcher is not None:
+                                    dispatcher.tpx_set_fast(None, 0)
+                            last_compiled_fn = None
+                            last_call_fp = None
+                            last_quick_parts = None
+                            input_signature = _quick_input_signature(
+                                args, kwargs, dynamic=specialization_dynamic
+                            )
+                            quick_key = (
+                                input_signature,
+                                shape_component,
+                                data_component,
+                                grad_state,
+                                module_state,
+                            )
+                            key = (
+                                _input_signature(
+                                    args, kwargs, dynamic=specialization_dynamic
+                                ),
+                                _guard_component(args, kwargs, _value_signature),
+                                data_component,
+                                grad_state,
+                                module_state,
+                            )
+                    elif (
                         automatic_dynamic
                         and not dynamic_generalized
                         and any(
@@ -919,6 +1056,7 @@ def compile(
                             cache.clear()
                             guard_chains.clear()
                             backend_variants.clear()
+                            compiled_spec_sigs.clear()
                             if frame_dispatcher is not None:
                                 frame_dispatcher.clear()
                             if dispatcher is not None:
@@ -949,18 +1087,23 @@ def compile(
                             f"{_region_label(model, name)}"
                         )
                     compile_attempts += 1
+                    effective_spec_sig = _effective_shape_policy_signature(
+                        effective_shape_spec
+                    )
                     compiled_fn, captured_gm = _compile_region(
                         model,
                         compiler_fn,
                         args,
                         kwargs,
                         backend_kwargs=backend_kwargs,
-                        shape_spec=shape_spec,
+                        shape_spec=effective_shape_spec,
                         fullgraph=fullgraph,
                         region_key=make_region_key(
                             target_cache,
                             model if _is_module_like(model) else None,
-                            key if shape_spec is None else (key, shape_policy_signature(shape_spec)),
+                            key
+                            if effective_shape_spec is None
+                            else (key, effective_spec_sig),
                         ),
                     )
                     # Keys gain a guard component once capture reveals metadata
@@ -983,6 +1126,8 @@ def compile(
                         if cache_enabled:
                             cache.clear()
                             guard_chains.clear()
+                            backend_variants.clear()
+                            compiled_spec_sigs.clear()
                             if frame_dispatcher is not None:
                                 frame_dispatcher.clear()
                             if dispatcher is not None:
@@ -1001,6 +1146,7 @@ def compile(
                     )
                     if store_compiled:
                         cache[key] = compiled_fn
+                        compiled_spec_sigs[id(compiled_fn)] = effective_spec_sig
                         if getattr(compiled_fn, "_tensorplay_guard", None) is not None:
                             backend_variants.setdefault(key, []).append(compiled_fn)
                         guard_chains[key] = build_guard_chain(
@@ -1014,7 +1160,7 @@ def compile(
                         )
                 last_quick_key = quick_key
                 last_compiled_fn = compiled_fn
-        if not kwargs:
+        if not kwargs and not _has_live_marked_dynamic_tensors():
             make_entry = (
                 None
                 if getattr(optimized, "_tensorplay_has_input_mutation", False)
@@ -2819,32 +2965,211 @@ def _preserve_input_values(*values: Any) -> Any:
                     tensor.copy_(value)
 
 
+def _has_marked_dynamic_dims(
+    args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> bool:
+    """Whether any tensor argument carries ``mark_dynamic`` metadata."""
+
+    stack: list[Any] = [*args, *kwargs.values()]
+    while stack:
+        value = stack.pop()
+        if getattr(value, "_tensorplay_dynamic_dims", None):
+            return True
+        if isinstance(value, (tuple, list)):
+            stack.extend(value)
+        elif isinstance(value, dict):
+            stack.extend(value.values())
+    return False
+
+
+def _spec_entry_signature(entry: Any) -> Any:
+    """Hashable structural signature for one shape-spec tree node."""
+
+    if entry is None:
+        return None
+    if isinstance(entry, dict):
+        if all(type(k) is int for k in entry):
+            return tuple(
+                sorted((int(axis), repr(dim)) for axis, dim in entry.items())
+            )
+        return tuple(
+            sorted(
+                (repr(k), _spec_entry_signature(v)) for k, v in entry.items()
+            )
+        )
+    if isinstance(entry, (list, tuple)):
+        return tuple(_spec_entry_signature(item) for item in entry)
+    return repr(entry)
+
+
+def _effective_shape_policy_signature(spec: dict[str, Any] | None) -> Any:
+    """Hashable signature supporting both flat and nested dynamic_shapes specs."""
+
+    if spec is None:
+        return None
+    return tuple(
+        (name, _spec_entry_signature(spec[name])) for name in sorted(spec)
+    )
+
+
+def _merge_marked_value(
+    value: Any,
+    base_entry: Any,
+    *,
+    dynamic_policy: bool | None,
+    dim_cls: Any,
+) -> tuple[Any, bool]:
+    """Recursively merge tensor ``mark_dynamic`` marks matching ``dynamic_shapes``."""
+
+    if isinstance(value, dict):
+        base_dict = base_entry if isinstance(base_entry, dict) else None
+        out_dict: dict[Any, Any] = {}
+        any_spec = False
+        for key, item in value.items():
+            sub_base = None if base_dict is None else base_dict.get(key)
+            sub_entry, sub_has = _merge_marked_value(
+                item, sub_base, dynamic_policy=dynamic_policy, dim_cls=dim_cls
+            )
+            out_dict[key] = sub_entry
+            any_spec = any_spec or sub_has
+        if any_spec:
+            return out_dict, True
+        return None, False
+
+    if isinstance(value, (list, tuple)):
+        base_seq = (
+            base_entry
+            if isinstance(base_entry, (list, tuple))
+            and len(base_entry) == len(value)
+            else None
+        )
+        out_items: list[Any] = []
+        any_spec = False
+        for idx, item in enumerate(value):
+            sub_base = None if base_seq is None else base_seq[idx]
+            sub_entry, sub_has = _merge_marked_value(
+                item, sub_base, dynamic_policy=dynamic_policy, dim_cls=dim_cls
+            )
+            out_items.append(sub_entry)
+            any_spec = any_spec or sub_has
+        if any_spec:
+            return (
+                tuple(out_items) if isinstance(value, tuple) else out_items
+            ), True
+        return None, False
+
+    dyn_marks = getattr(value, "_tensorplay_dynamic_dims", None)
+    if not dyn_marks:
+        if base_entry is not None:
+            return base_entry, True
+        if dynamic_policy is True and hasattr(value, "shape"):
+            static_axes = set(getattr(value, "_tensorplay_static_dims", ()))
+            return (
+                {
+                    ax: dim_cls.AUTO
+                    for ax, sz in enumerate(value.shape)
+                    if ax not in static_axes and sz not in (0, 1)
+                },
+                True,
+            )
+        return None, False
+
+    if isinstance(base_entry, dict):
+        axis_map: dict[int, Any] = dict(base_entry)
+    elif isinstance(base_entry, (list, tuple)):
+        axis_map = {
+            ax: dim for ax, dim in enumerate(base_entry) if dim is not None
+        }
+    elif dynamic_policy is True and hasattr(value, "shape"):
+        static_axes = set(getattr(value, "_tensorplay_static_dims", ()))
+        axis_map = {
+            ax: dim_cls.AUTO
+            for ax, sz in enumerate(value.shape)
+            if ax not in static_axes and sz not in (0, 1)
+        }
+    else:
+        axis_map = {}
+    for axis, (lo, hi) in dyn_marks.items():
+        axis_map[axis] = (
+            dim_cls.DYNAMIC(min=lo, max=hi)
+            if (lo is not None or hi is not None)
+            else dim_cls.DYNAMIC
+        )
+    return axis_map, True
+
+
+def _merge_marked_dynamic_spec(
+    model: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    base_spec: dict[str, Any] | None,
+    *,
+    dynamic_policy: bool | None,
+) -> dict[str, Any] | None:
+    """Build a per-parameter symbolic shape spec from tensor dynamic marks."""
+
+    samples = _bind_sample_arguments(model, args, kwargs)
+    if samples is None:
+        return base_spec
+    from tensorplay.export.dynamic_shapes import Dim
+
+    merged: dict[str, Any] = {}
+    for param_name, value in samples.items():
+        base_entry = None if base_spec is None else base_spec.get(param_name)
+        entry, has_spec = _merge_marked_value(
+            value, base_entry, dynamic_policy=dynamic_policy, dim_cls=Dim
+        )
+        if has_spec:
+            merged[param_name] = entry
+    return merged
+
+
+def _filter_static_marks_in_entry(value: Any, entry: Any) -> Any:
+    if entry is None:
+        return None
+    if isinstance(value, dict) and isinstance(entry, dict):
+        return {
+            key: _filter_static_marks_in_entry(value[key], item)
+            if key in value
+            else item
+            for key, item in entry.items()
+        }
+    if (
+        isinstance(value, (list, tuple))
+        and isinstance(entry, (list, tuple))
+        and len(value) == len(entry)
+    ):
+        items = [
+            _filter_static_marks_in_entry(val, item)
+            for val, item in zip(value, entry)
+        ]
+        return tuple(items) if isinstance(entry, tuple) else items
+    marked = set(getattr(value, "_tensorplay_static_dims", ())) - set(
+        getattr(value, "_tensorplay_dynamic_dims", ())
+    )
+    if not marked:
+        return entry
+    if isinstance(entry, dict):
+        return {axis: dim for axis, dim in entry.items() if axis not in marked}
+    return tuple(
+        None if axis in marked else dim for axis, dim in enumerate(entry)
+    )
+
+
 def _shape_spec_for_examples(
     spec: dict[str, Any], samples: dict[str, Any]
 ) -> dict[str, Any]:
     """Drop the axes a caller marked static before the capture started.
 
     A mark overrides the declared policy for its axis, so an entry naming
-    that axis is not a constraint the examples have to satisfy.
+    that axis is not a constraint the examples have to satisfy.  Dynamic
+    marks take precedence over static marks on the same axis.
     """
 
-    filtered: dict[str, Any] = {}
-    for name, entry in spec.items():
-        value = samples.get(name)
-        marked = set(getattr(value, "_tensorplay_static_dims", ()))
-        if not marked or entry is None:
-            filtered[name] = entry
-            continue
-        if isinstance(entry, dict):
-            filtered[name] = {
-                axis: dim for axis, dim in entry.items() if axis not in marked
-            }
-        else:
-            filtered[name] = tuple(
-                None if axis in marked else dim
-                for axis, dim in enumerate(entry)
-            )
-    return filtered
+    return {
+        name: _filter_static_marks_in_entry(samples.get(name), entry)
+        for name, entry in spec.items()
+    }
 
 
 def _overlapping_input_groups(

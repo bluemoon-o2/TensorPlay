@@ -1,4 +1,5 @@
 import functools
+from typing import Any, NamedTuple
 import warnings
 import weakref
 
@@ -15,6 +16,622 @@ _PyNode = _autograd.PyNode
 _setup_graph = getattr(_autograd, "setup_custom_function_graph", None)
 _APPLY_ALL = getattr(_autograd, "custom_function_apply", None)
 _RUN_FWD = getattr(_autograd, "run_custom_function_forward", None)
+
+# Native transform probes cached at module load so non-vmap apply pays one
+# C call and zero attribute lookups.
+_TRANSFORM_CURRENT = getattr(tensorplay._C, "_transform_current", None)
+_TRANSFORM_IS_BATCHED = getattr(tensorplay._C, "_transform_is_batched", None)
+_TRANSFORM_BATCH_LEVEL = getattr(tensorplay._C, "_transform_batch_level", None)
+_TRANSFORM_MAKE_BATCHED = getattr(tensorplay._C, "_transform_make_batched", None)
+_VMAP_RANDOMNESS_NAMES = {0: "error", 1: "same", 2: "different"}
+
+
+class VmapInfo(NamedTuple):
+    """Metadata passed to :meth:`Function.vmap`."""
+
+    batch_size: int
+    randomness: str
+
+
+def _max_batch_level(data: Any) -> int | None:
+    """Highest active batch level found across tensor leaves in ``data``."""
+
+    if _TRANSFORM_IS_BATCHED is None:
+        return None
+    best: int | None = None
+    stack = [data]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, tensorplay.Tensor):
+            if _TRANSFORM_IS_BATCHED(item):
+                lvl = int(_TRANSFORM_BATCH_LEVEL(item))
+                if best is None or lvl > best:
+                    best = lvl
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+    return best
+
+
+def _layer_metadata(level: int, current: tuple) -> tuple[int, str]:
+    """Return ``(batch_size, randomness)`` for an active vmap ``level``."""
+
+    randomness = _VMAP_RANDOMNESS_NAMES.get(int(current[3]), "error")
+    if int(current[1]) == level:
+        return int(current[2]), randomness
+
+    # For outer enclosing vmap layers, resolve both batch_size and randomness
+    # from the active vmap execution frame owning ``level``.
+    import sys
+
+    frame = sys._getframe(1)
+    while frame is not None:
+        if frame.f_globals.get("__name__") == "tensorplay._transforms.vmap":
+            loc = frame.f_locals
+            if (
+                "level" in loc
+                and "randomness" in loc
+                and "batch_size" in loc
+                and isinstance(loc["level"], int)
+                and int(loc["level"]) == level
+            ):
+                return int(loc["batch_size"]), str(loc["randomness"])
+        frame = frame.f_back
+
+    from tensorplay._transforms.vmap import active_vmap_layers
+
+    for layer_info in reversed(active_vmap_layers()):
+        if int(layer_info[0]) == level:
+            layer_rand = (
+                str(layer_info[2]) if len(layer_info) >= 3 else randomness
+            )
+            return int(layer_info[1]), layer_rand
+    return int(current[2]), randomness
+
+
+def _validate_vmap_returns(result: Any) -> None:
+    base_msg = (
+        "Expected the vmap staticmethod to have two returns, an output "
+        "and out_dims with pytree structure compatible with the output. "
+    )
+    if not isinstance(result, tuple):
+        raise RuntimeError(base_msg + f"Got a {type(result)} instead")
+    if len(result) != 2:
+        raise RuntimeError(base_msg + f"Got {len(result)} returns instead")
+
+
+def _wrap_outputs_maintaining_identity(
+    outputs: Any,
+    unwrapped_inputs: Any,
+    orig_inputs: Any,
+    level: int,
+    out_dims: Any,
+) -> Any:
+    """Rewrap vmap outputs at ``level``, preserving returned-input identity."""
+
+    from tensorplay.utils._pytree import (
+        _broadcast_to_and_flatten,
+        arg_tree_leaves,
+        tree_flatten,
+        tree_unflatten,
+    )
+
+    flat_unwrapped = arg_tree_leaves(*unwrapped_inputs)
+    flat_orig = arg_tree_leaves(*orig_inputs)
+    unwrapped_to_orig = {
+        id(unwrapped): orig
+        for unwrapped, orig in zip(flat_unwrapped, flat_orig)
+    }
+
+    flat_outputs, spec = tree_flatten(outputs)
+    flat_out_dims = _broadcast_to_and_flatten(out_dims, spec)
+    if flat_out_dims is None:
+        raise RuntimeError(
+            "The autograd.Function's vmap staticmethod returned an "
+            f"incompatible (output, out_dims) tuple. Expected out_dims={out_dims} "
+            f"to be compatible with the structure of output ({spec})."
+        )
+
+    wrapped = []
+    for output, out_dim in zip(flat_outputs, flat_out_dims):
+        if not isinstance(output, tensorplay.Tensor):
+            wrapped.append(output)
+            continue
+        if id(output) in unwrapped_to_orig:
+            wrapped.append(unwrapped_to_orig[id(output)])
+            continue
+        if out_dim is None:
+            wrapped.append(output)
+            continue
+        dim = int(out_dim)
+        if dim < 0:
+            dim += output.dim()
+        if dim < 0 or dim >= output.dim():
+            raise ValueError(
+                f"out_dim={out_dim} is out of range for output with "
+                f"{output.dim()} dimensions"
+            )
+        wrapped.append(_TRANSFORM_MAKE_BATCHED(output, dim, level))
+    return tree_unflatten(wrapped, spec)
+
+
+class _WrappedCtx:
+    """Proxy context forwarding user attributes while isolating internal keys."""
+
+    _tp_reserved_attrs: tuple[str, ...] = ("_tp_reserved_attrs", "_tp_inner_ctx")
+
+    def __init__(self, ctx: Any) -> None:
+        self._tp_inner_ctx = ctx
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._tp_inner_ctx, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in type(self)._tp_reserved_attrs:
+            self.__dict__[name] = value
+            return
+        setattr(self._tp_inner_ctx, name, value)
+
+
+class _CtxWithSavedTensors(_WrappedCtx):
+    """Context wrapper supplying vmapped views of saved tensors."""
+
+    _tp_reserved_attrs = (
+        "_tp_new_saved_tensors",
+        "_tp_new_saved_for_forward",
+        *_WrappedCtx._tp_reserved_attrs,
+    )
+
+    def __init__(
+        self,
+        ctx: Any,
+        new_saved_tensors: Any,
+        new_saved_for_forward: Any = None,
+    ) -> None:
+        super().__init__(ctx)
+        self._tp_new_saved_tensors = new_saved_tensors
+        self._tp_new_saved_for_forward = new_saved_for_forward
+
+    @property
+    def saved_tensors(self):
+        return self._tp_new_saved_tensors
+
+    @property
+    def saved_for_forward(self):
+        if self._tp_new_saved_for_forward is not None:
+            return tuple(self._tp_new_saved_for_forward)
+        return self._tp_inner_ctx.saved_for_forward
+
+
+class _CtxCustomSave(_WrappedCtx):
+    """Context wrapper that unwraps batched tensors when saving or marking."""
+
+    _tp_reserved_attrs = (
+        "_tp_saved_tensors_bdims",
+        "_tp_saved_for_forward_bdims",
+        "_tp_current_level",
+        "_tp_non_diff_ids",
+        "_tp_dirty_ids",
+        *_WrappedCtx._tp_reserved_attrs,
+    )
+
+    def __init__(self, ctx: Any, current_level: int) -> None:
+        super().__init__(ctx)
+        self._tp_saved_tensors_bdims: tuple[Any, ...] = ()
+        self._tp_saved_for_forward_bdims: tuple[Any, ...] = ()
+        self._tp_current_level = current_level
+        self._tp_non_diff_ids: set[int] = set()
+        self._tp_dirty_ids: set[int] = set()
+
+    def save_for_backward(self, *tensors) -> None:
+        from tensorplay._transforms.vmap import unwrap_batched
+
+        unwrapped, bdims = unwrap_batched(tensors, self._tp_current_level)
+        self._tp_inner_ctx.save_for_backward(*unwrapped)
+        self._tp_saved_tensors_bdims = bdims
+
+    def save_for_forward(self, *tensors) -> None:
+        from tensorplay._transforms.vmap import unwrap_batched
+
+        unwrapped, bdims = unwrap_batched(tensors, self._tp_current_level)
+        self._tp_inner_ctx.save_for_forward(*unwrapped)
+        self._tp_saved_for_forward_bdims = bdims
+
+    def mark_non_differentiable(self, *args) -> None:
+        for arg in args:
+            if not isinstance(arg, tensorplay.Tensor):
+                raise RuntimeError("mark_non_differentiable only accepts Tensors")
+        from tensorplay._transforms.vmap import unwrap_batched
+
+        unwrapped, _ = unwrap_batched(args, self._tp_current_level)
+        self._tp_non_diff_ids.update(id(arg) for arg in args)
+        self._tp_inner_ctx.mark_non_differentiable(*unwrapped)
+
+    def mark_dirty(self, *args) -> None:
+        for arg in args:
+            if not isinstance(arg, tensorplay.Tensor):
+                raise RuntimeError("mark_dirty only accepts Tensor arguments")
+        from tensorplay._transforms.vmap import unwrap_batched
+
+        unwrapped, _ = unwrap_batched(args, self._tp_current_level)
+        self._tp_dirty_ids.update(id(arg) for arg in args)
+        self._tp_inner_ctx.mark_dirty(*unwrapped)
+
+
+def _record_dirty_output(ctx: Any, tensor: Any) -> None:
+    """Record a post-unwrap output tensor in ``dirty_tensors`` without re-bumping."""
+
+    if isinstance(ctx, _CtxCustomSave):
+        from tensorplay._transforms.vmap import unwrap_batched
+
+        ctx._tp_dirty_ids.add(id(tensor))
+        unwrapped, _ = unwrap_batched((tensor,), ctx._tp_current_level)
+        _record_dirty_output(ctx._tp_inner_ctx, unwrapped[0])
+    else:
+        ctx.dirty_tensors.add(id(tensor))
+
+
+def _reductify_leaf(
+    grad_input: Any,
+    grad_input_bdim: int | None,
+    input_bdim: int | None,
+    batch_size: int,
+    target_shape: Any = None,
+) -> Any:
+    if grad_input is None:
+        return None
+    if grad_input_bdim is None and input_bdim is None:
+        return grad_input
+    if grad_input_bdim is not None and input_bdim is None:
+        return grad_input.sum(grad_input_bdim)
+    if grad_input_bdim is None:
+        grad_input = grad_input.unsqueeze(input_bdim)
+        new_shape = list(grad_input.shape)
+        new_shape[input_bdim] = batch_size
+        grad_input = grad_input.expand(new_shape)
+        grad_input_bdim = input_bdim
+    if target_shape is not None:
+        unbatched_shape = tuple(
+            grad_input.shape[i]
+            for i in range(grad_input.dim())
+            if i != grad_input_bdim
+        )
+        if unbatched_shape != tuple(target_shape):
+            from tensorplay._transforms.apis import vmap
+
+            return vmap(
+                lambda t: t.sum_to_size(target_shape),
+                in_dims=grad_input_bdim,
+                out_dims=input_bdim,
+            )(grad_input)
+    if input_bdim != grad_input_bdim:
+        grad_input = grad_input.movedim(grad_input_bdim, input_bdim)
+    return grad_input
+
+
+def _reductify(
+    grad_input: Any,
+    grad_input_bdim: Any,
+    input_bdim: Any,
+    batch_size: int,
+    target_shapes: Any = None,
+) -> tuple[Any, ...]:
+    if not isinstance(grad_input, tuple):
+        grad_input = (grad_input,)
+    if not isinstance(grad_input_bdim, tuple):
+        grad_input_bdim = (grad_input_bdim,)
+    if not isinstance(input_bdim, tuple):
+        input_bdim = (input_bdim,)
+    if target_shapes is None:
+        target_shapes = (None,) * len(grad_input)
+    return tuple(
+        _reductify_leaf(gi, gi_bdim, i_bdim, batch_size, maybe_shape)
+        for gi, gi_bdim, i_bdim, maybe_shape in zip(
+            grad_input, grad_input_bdim, input_bdim, target_shapes
+        )
+    )
+
+
+def _unpack_vmap_outputs(outputs: tuple[Any, ...]) -> tuple[Any, Any]:
+    out_dims = outputs[-1]
+    if isinstance(out_dims, tuple):
+        return outputs[:-1], out_dims
+    return outputs[0], out_dims
+
+
+def _all_dims_none(dims: Any) -> bool:
+    from tensorplay.utils._pytree import tree_leaves
+
+    return all(d is None for d in tree_leaves(dims))
+
+
+def _get_tangents_in_dims(input_dims: Any, tangents: tuple[Any, ...]) -> Any:
+    from tensorplay.utils._pytree import (
+        arg_tree_leaves,
+        tree_flatten,
+        tree_unflatten,
+    )
+
+    flat_in_dims, spec = tree_flatten(input_dims)
+    flat_tangents = arg_tree_leaves(*tangents)
+    result = [
+        None if tangent is None else in_dim
+        for in_dim, tangent in zip(flat_in_dims, flat_tangents)
+    ]
+    return tree_unflatten(result, spec)
+
+
+def _vmapify_autograd_function(
+    autograd_function: type,
+    in_dims: Any,
+    batch_size: int,
+    randomness: str,
+) -> type:
+    """Build a vectorized Function subclass for ``generate_vmap_rule=True``."""
+
+    from tensorplay._transforms.vmap import restore_vmap
+    from tensorplay.utils._pytree import tree_map
+
+    uses_setup_context = autograd_function.setup_context is not _BASE_SETUP_CONTEXT
+    has_jvp = autograd_function.jvp is not _BASE_JVP
+
+    def _current_level() -> int:
+        cur = _TRANSFORM_CURRENT()
+        if cur is None:
+            raise RuntimeError("expected an active vmap layer")
+        return int(cur[1])
+
+    def _pack_outputs(outputs: Any, out_dims: Any) -> tuple[Any, ...]:
+        if isinstance(outputs, tuple):
+            return (*outputs, out_dims)
+        return (outputs, out_dims)
+
+    def _backward_body(ctx: Any, key: int, grad_outputs: tuple[Any, ...]) -> tuple[Any, ...]:
+        grad_outputs_ = grad_outputs[:-1]
+        grad_outputs_in_dims = ctx._tp_out_dims[key]
+        if not isinstance(grad_outputs_in_dims, tuple):
+            grad_outputs_in_dims = (grad_outputs_in_dims,)
+        grad_outputs_in_dims = tuple(
+            in_dim if grad_output is not None else None
+            for grad_output, in_dim in zip(grad_outputs_, grad_outputs_in_dims)
+        )
+        saved = ctx.saved_tensors
+        saved_bdims = ctx._tp_saved_tensors_bdims_stack[key]
+
+        def backward_no_context(inputs: Any) -> Any:
+            saved_tensors, grad_outs = inputs
+            wrapped_ctx = _CtxWithSavedTensors(ctx, saved_tensors)
+            return autograd_function.backward(wrapped_ctx, *grad_outs)
+
+        if _all_dims_none((saved_bdims, grad_outputs_in_dims)):
+            grad_ins = backward_no_context((saved, grad_outputs_))
+            grad_ins_dims = tree_map(lambda _: None, grad_ins)
+        else:
+            grad_ins, grad_ins_dims = restore_vmap(
+                backward_no_context,
+                ((saved_bdims, grad_outputs_in_dims),),
+                batch_size,
+                randomness,
+            )((saved, grad_outputs_))
+        return _reductify(
+            grad_ins, grad_ins_dims, in_dims, batch_size, ctx._tp_input_shapes[key]
+        )
+
+    def _jvp_body(ctx: Any, key: int, tangents: tuple[Any, ...]) -> tuple[Any, ...]:
+        saved_bwd = ctx.saved_tensors
+        saved_bwd_bdims = ctx._tp_saved_tensors_bdims_stack[key]
+        saved_fwd = ctx.saved_for_forward
+        saved_fwd_bdims = ctx._tp_saved_for_forward_bdims_stack[key]
+        tangent_in_dims = _get_tangents_in_dims(in_dims, tangents)
+
+        def jvp_no_context(s_bwd: Any, s_fwd: Any, tgs: Any) -> Any:
+            wrapped_ctx = _CtxWithSavedTensors(ctx, s_bwd, s_fwd)
+            return autograd_function.jvp(wrapped_ctx, *tgs)
+
+        if _all_dims_none((saved_bwd_bdims, saved_fwd_bdims, tangent_in_dims)):
+            out_tangents = jvp_no_context(saved_bwd, saved_fwd, tangents)
+            out_tangents_dims = tree_map(lambda _: None, out_tangents)
+        else:
+            out_tangents, out_tangents_dims = restore_vmap(
+                jvp_no_context,
+                (saved_bwd_bdims, saved_fwd_bdims, tangent_in_dims),
+                batch_size,
+                randomness,
+            )(saved_bwd, saved_fwd, tangents)
+
+        out_dims_val = ctx._tp_out_dims[key]
+        reduced = _reductify(out_tangents, out_tangents_dims, out_dims_val, batch_size)
+        if not isinstance(out_dims_val, tuple):
+            return (reduced[0], None)
+        return (*reduced, None)
+
+    attrs: dict[str, Any] = {
+        "generate_vmap_rule": True,
+        "_tensorplay_python_apply": True,
+    }
+
+    if uses_setup_context:
+
+        def forward(*operands: Any, **fwd_kwargs: Any) -> Any:
+            outputs, out_dims = restore_vmap(
+                autograd_function.forward, in_dims, batch_size, randomness
+            )(*operands, **fwd_kwargs)
+            return _pack_outputs(outputs, out_dims)
+
+        def setup_context(ctx: Any, inputs: Any, outputs: Any) -> None:
+            outputs, out_dims = _unpack_vmap_outputs(outputs)
+            key = id(Generated)
+
+            def inner(inps: Any, outs: Any) -> None:
+                wrapped_ctx = _CtxCustomSave(ctx, _current_level())
+                autograd_function.setup_context(wrapped_ctx, inps, outs)
+                input_shapes = tuple(
+                    inp.shape if isinstance(inp, tensorplay.Tensor) else None
+                    for inp in inps
+                )
+                if not hasattr(ctx, "_tp_input_shapes"):
+                    ctx._tp_input_shapes = {}
+                ctx._tp_input_shapes[key] = input_shapes
+                if not hasattr(ctx, "_tp_saved_tensors_bdims_stack"):
+                    ctx._tp_saved_tensors_bdims_stack = {}
+                ctx._tp_saved_tensors_bdims_stack[key] = (
+                    wrapped_ctx._tp_saved_tensors_bdims
+                )
+                if not hasattr(ctx, "_tp_saved_for_forward_bdims_stack"):
+                    ctx._tp_saved_for_forward_bdims_stack = {}
+                ctx._tp_saved_for_forward_bdims_stack[key] = (
+                    wrapped_ctx._tp_saved_for_forward_bdims
+                )
+
+            restore_vmap(inner, (in_dims, out_dims), batch_size, randomness)(
+                inputs, outputs
+            )
+            if not hasattr(ctx, "_tp_out_dims"):
+                ctx._tp_out_dims = {}
+            ctx._tp_out_dims[key] = out_dims
+
+        attrs["forward"] = staticmethod(forward)
+        attrs["setup_context"] = staticmethod(setup_context)
+    else:
+
+        def forward(ctx: Any, *operands: Any, **fwd_kwargs: Any) -> Any:
+            from tensorplay.utils._pytree import tree_flatten
+
+            key = id(Generated)
+            non_diff_indices: list[int] = []
+            dirty_indices: list[int] = []
+
+            def inner(*inps: Any, **inner_kwargs: Any) -> Any:
+                wrapped_ctx = _CtxCustomSave(ctx, _current_level())
+                result = autograd_function.forward(
+                    wrapped_ctx, *inps, **inner_kwargs
+                )
+                input_shapes = tuple(
+                    inp.shape if isinstance(inp, tensorplay.Tensor) else None
+                    for inp in inps
+                )
+                if not hasattr(ctx, "_tp_input_shapes"):
+                    ctx._tp_input_shapes = {}
+                ctx._tp_input_shapes[key] = input_shapes
+                if not hasattr(ctx, "_tp_saved_tensors_bdims_stack"):
+                    ctx._tp_saved_tensors_bdims_stack = {}
+                ctx._tp_saved_tensors_bdims_stack[key] = (
+                    wrapped_ctx._tp_saved_tensors_bdims
+                )
+                if not hasattr(ctx, "_tp_saved_for_forward_bdims_stack"):
+                    ctx._tp_saved_for_forward_bdims_stack = {}
+                ctx._tp_saved_for_forward_bdims_stack[key] = (
+                    wrapped_ctx._tp_saved_for_forward_bdims
+                )
+                if wrapped_ctx._tp_non_diff_ids or wrapped_ctx._tp_dirty_ids:
+                    flat_res, _ = tree_flatten(result)
+                    for idx, leaf in enumerate(flat_res):
+                        if not isinstance(leaf, tensorplay.Tensor):
+                            continue
+                        if id(leaf) in wrapped_ctx._tp_non_diff_ids:
+                            non_diff_indices.append(idx)
+                        if id(leaf) in wrapped_ctx._tp_dirty_ids:
+                            dirty_indices.append(idx)
+                return result
+
+            outputs, out_dims = restore_vmap(
+                inner, in_dims, batch_size, randomness
+            )(*operands, **fwd_kwargs)
+            if non_diff_indices or dirty_indices:
+                flat_outs, _ = tree_flatten(outputs)
+                if non_diff_indices:
+                    ctx.mark_non_differentiable(
+                        *(
+                            flat_outs[idx]
+                            for idx in non_diff_indices
+                            if isinstance(flat_outs[idx], tensorplay.Tensor)
+                        )
+                    )
+                if dirty_indices:
+                    for idx in dirty_indices:
+                        out_leaf = flat_outs[idx]
+                        if isinstance(out_leaf, tensorplay.Tensor):
+                            _record_dirty_output(ctx, out_leaf)
+            if not hasattr(ctx, "_tp_out_dims"):
+                ctx._tp_out_dims = {}
+            ctx._tp_out_dims[key] = out_dims
+            return _pack_outputs(outputs, out_dims)
+
+        attrs["forward"] = staticmethod(forward)
+
+    def backward(ctx: Any, *grad_outputs: Any) -> Any:
+        return _backward_body(ctx, id(Generated), grad_outputs)
+
+    attrs["backward"] = staticmethod(backward)
+
+    if has_jvp:
+
+        def jvp(ctx: Any, *tangents: Any) -> Any:
+            return _jvp_body(ctx, id(Generated), tangents)
+
+        attrs["jvp"] = staticmethod(jvp)
+
+    name = f"Vmapped{autograd_function.__name__}"
+    Generated = type(name, (Function,), attrs)
+    return Generated
+
+
+def _apply_under_vmap(
+    cls: type,
+    current: tuple,
+    max_level: int,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """Dispatch ``cls.apply`` across an active vmap layer at ``max_level``."""
+
+    from tensorplay._transforms.vmap import unwrap_batched, wrap_batched
+
+    if kwargs and _contains_tensor(kwargs):
+        raise NotImplementedError(
+            "vmap on autograd.Function with kwarg-only Tensor args is not "
+            f"supported. Got kwargs: {kwargs}"
+        )
+
+    has_custom_vmap = cls.vmap is not _BASE_VMAP
+    if cls.generate_vmap_rule:
+        if has_custom_vmap:
+            raise RuntimeError(
+                f"You tried to vmap over {cls.__name__}, but it has both "
+                "generate_vmap_rule=True and an overridden vmap staticmethod. "
+                "Please set generate_vmap_rule=False or delete the overridden "
+                "vmap staticmethod to avoid ambiguity."
+            )
+        batch_size, randomness = _layer_metadata(max_level, current)
+        unwrapped_operands, in_dims = unwrap_batched(args, max_level)
+        vmapped_cls = _vmapify_autograd_function(
+            cls, in_dims, batch_size, randomness
+        )
+        outputs = vmapped_cls.apply(*unwrapped_operands, **kwargs)
+        if not isinstance(outputs, tuple):
+            raise AssertionError(
+                f"expected vmapped outputs to be a tuple, got {type(outputs)}"
+            )
+        unwrapped_out, out_dims = _unpack_vmap_outputs(outputs)
+        return wrap_batched(unwrapped_out, out_dims, max_level)
+
+    if not has_custom_vmap:
+        raise RuntimeError(
+            f"You tried to vmap over {cls.__name__}, but it does not have "
+            "vmap support. Please override and implement the vmap "
+            "staticmethod or set generate_vmap_rule=True."
+        )
+
+    batch_size, randomness = _layer_metadata(max_level, current)
+    unwrapped_operands, in_dims = unwrap_batched(args, max_level)
+    info = VmapInfo(batch_size=batch_size, randomness=randomness)
+    result = cls.vmap(info, in_dims, *unwrapped_operands, **kwargs)
+    _validate_vmap_returns(result)
+    unwrapped_output, out_dims = result
+    return _wrap_outputs_maintaining_identity(
+        unwrapped_output, unwrapped_operands, args, max_level, out_dims
+    )
 
 
 def _fast_capable():
@@ -436,9 +1053,13 @@ class Function(metaclass=FunctionMeta):
 
     @staticmethod
     def vmap(info, in_dims, *args):
-        r"""Defines a formula for vectorizing the operation.
+        r"""Defines a formula for vectorizing the operation under ``vmap``.
 
-        Not yet supported by this engine; provided for API compatibility.
+        Subclasses may either override this staticmethod or set
+        ``generate_vmap_rule = True`` (not both).  When overridden, it receives
+        a :class:`VmapInfo` ``info`` (``batch_size``, ``randomness``), an
+        ``in_dims`` tuple matching ``args``, and the unwrapped ``*args``, and
+        must return ``(output, out_dims)``.
         """
         raise RuntimeError(
             "You tried to vmap over a custom Function that does not have "
@@ -456,6 +1077,18 @@ class Function(metaclass=FunctionMeta):
         path makes a single pybind crossing that also wires the backward
         entry; otherwise a generic Python fallback runs.
         """
+        if _TRANSFORM_CURRENT is not None:
+            current = _TRANSFORM_CURRENT()
+            if current is not None and int(current[0]) == 0:
+                max_level = _max_batch_level(args)
+                if max_level is not None:
+                    return _apply_under_vmap(cls, current, max_level, args, kwargs)
+                if kwargs and _max_batch_level(kwargs) is not None:
+                    raise NotImplementedError(
+                        "vmap on autograd.Function with kwarg-only Tensor "
+                        f"args is not supported. Got kwargs: {kwargs}"
+                    )
+
         uses_setup_context = cls.setup_context is not _BASE_SETUP_CONTEXT
         has_jvp = cls.jvp is not _BASE_JVP
         grad_enabled = _autograd.is_grad_enabled()
@@ -620,7 +1253,9 @@ class Function(metaclass=FunctionMeta):
             def attach_all(obj):
                 nonlocal idx
                 if isinstance(obj, tensorplay.Tensor):
-                    if id(obj) not in ctx._non_differentiable:
+                    if id(obj) not in ctx._non_differentiable and (
+                        obj.is_floating_point() or obj.is_complex()
+                    ):
                         obj.requires_grad = True
                         obj._set_grad_fn(fn, idx)
                     idx += 1
@@ -643,6 +1278,7 @@ class Function(metaclass=FunctionMeta):
 # base class each time.
 _BASE_SETUP_CONTEXT = Function.setup_context
 _BASE_JVP = Function.jvp
+_BASE_VMAP = Function.vmap
 
 
 class InplaceFunction(Function):

@@ -24,6 +24,8 @@ reclaimed when a node is evicted.
 
 from __future__ import annotations
 
+import threading
+import weakref
 from typing import Any, Optional, Sequence
 
 from .cudagraphs import (
@@ -40,6 +42,64 @@ from .cudagraphs import (
 #: Stable input bytes below which binding them instead of copying is not
 #: worth the one extra recording it takes to learn they stay in place.
 _STABLE_BIND_MIN_BYTES = 64 * 1024
+
+
+class MarkStepBox:
+    """Process-wide counter advanced by :func:`mark_step_begin`."""
+
+    mark_step_counter: int = 0
+
+
+_step_lock = threading.Lock()
+_tree_managers: "weakref.WeakSet[CUDAGraphTreeManager]" = weakref.WeakSet()
+
+
+def current_step_epoch() -> int:
+    """Return the current CUDA graph step generation."""
+
+    return MarkStepBox.mark_step_counter
+
+
+def mark_step_begin() -> None:
+    """Mark the beginning of a new training or inference iteration.
+
+    Resets every active tree manager's execution cursor back to the root so
+    the next recorded or replayed path does not chain onto a previous step's
+    leaf node, and notifies compiled CUDA-graph callables to drop stale
+    per-step output-liveness state.
+    """
+
+    with _step_lock:
+        MarkStepBox.mark_step_counter += 1
+        epoch = MarkStepBox.mark_step_counter
+        managers = list(_tree_managers)
+    for manager in managers:
+        manager._on_step_begin(epoch)
+    from .cudagraphs import CudagraphsBackend
+
+    CudagraphsBackend.mark_step_begin(epoch)
+
+
+def reset_step_counter() -> None:
+    """Reset the step generation counter and synchronize live instances."""
+
+    with _step_lock:
+        MarkStepBox.mark_step_counter = 0
+        managers = list(_tree_managers)
+    for manager in managers:
+        manager._step_epoch = 0
+        manager._last = None
+    from .cudagraphs import CudagraphsBackend
+
+    for callable_ in list(CudagraphsBackend._callables):
+        callable_._step_epoch = 0
+        callable_._last_output_refs = ()
+        callable_._drifts = 0
+    for manager in list(CudagraphsBackend._managers):
+        if hasattr(manager, "_step_epoch"):
+            manager._step_epoch = 0
+        if hasattr(manager, "_last"):
+            manager._last = None
 
 
 def _input_nbytes(value: Any) -> int:
@@ -194,7 +254,32 @@ class CUDAGraphTreeManager:
         self._last: Optional[GraphNode] = None
         self._pool_handle: Optional[int] = None
         self._tick = 0
+        self._step_epoch = current_step_epoch()
+        self._step_count = 0
         self.capturing: Optional[str] = None
+        with _step_lock:
+            _tree_managers.add(self)
+
+    def _on_step_begin(self, epoch: int) -> None:
+        """Reset per-step path state for step generation ``epoch``."""
+
+        if self._step_epoch == epoch:
+            return
+        self._step_epoch = epoch
+        self._step_count += 1
+        # A new iteration begins at the tree root rather than chaining beneath
+        # the previous step's leaf recording.
+        self._last = None
+
+    def mark_step_begin(self) -> None:
+        """Advance this manager to the current step boundary."""
+
+        self._on_step_begin(current_step_epoch())
+
+    def _sync_step_epoch(self) -> None:
+        epoch = current_step_epoch()
+        if self._step_epoch != epoch:
+            self._on_step_begin(epoch)
 
     # -- native plumbing ------------------------------------------------------
 
@@ -255,6 +340,7 @@ class CUDAGraphTreeManager:
             raise CudaGraphError(
                 f"nested capture attempted ({self.capturing!r} already active)"
             )
+        self._sync_step_epoch()
         signature = _shape_signature(sample_args)
         existing = self._nodes.get(key)
         if existing is not None:
@@ -477,6 +563,7 @@ class CUDAGraphTreeManager:
     def replay(
         self, key: str, *args: Any, verify: bool = True, layout_checked: bool = False
     ) -> list[Any]:
+        self._sync_step_epoch()
         node = self._nodes.get(key)
         if node is None:
             raise CudaGraphError(f"no recorded graph under key {key!r}")

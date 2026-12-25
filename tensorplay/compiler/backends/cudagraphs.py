@@ -1105,11 +1105,35 @@ class CudagraphsBackend:
     # Both managers (direct-binding and trees) record graphs that ``reset``
     # must tear down, each through its own ``clear``.
     _managers: "weakref.WeakSet[Any]" = weakref.WeakSet()
+    _callables: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+    @staticmethod
+    def mark_step_begin(epoch: Optional[int] = None) -> None:
+        """Inform all live CUDA graph wrappers and tree managers of a new step."""
+
+        if epoch is None:
+            from .cudagraph_trees import current_step_epoch
+
+            epoch = current_step_epoch()
+        for callable_ in list(CudagraphsBackend._callables):
+            callable_.mark_step_begin(epoch)
+        for manager in list(CudagraphsBackend._managers):
+            hook = getattr(manager, "_on_step_begin", None)
+            if hook is not None:
+                hook(epoch)
 
     @staticmethod
     def reset() -> None:
         for manager in list(CudagraphsBackend._managers):
             manager.clear()
+        for callable_ in list(CudagraphsBackend._callables):
+            callable_._last_output_refs = ()
+            callable_._drifts = 0
+        from .cudagraph_trees import mark_step_begin
+
+        # Advance monotonically rather than rewinding the global step counter
+        # so live tree managers and callables can never collide on a reused epoch.
+        mark_step_begin()
 
     @staticmethod
     def __call__(gm: Any, example_inputs: Sequence[Any], **kwargs: Any) -> Any:
@@ -1386,6 +1410,11 @@ class CudagraphCompiledCallable:
         else:
             self._manager = CudaGraphManager(native=native)
         CudagraphsBackend._managers.add(self._manager)
+        CudagraphsBackend._callables.add(self)
+        from .cudagraph_trees import current_step_epoch
+
+        self._step_epoch: int = current_step_epoch()
+        self._step_count: int = 0
         self._key = f"artifact-{id(self):x}"
         self._state = "cold"
         self._lock = threading.Lock()
@@ -1708,6 +1737,25 @@ class CudagraphCompiledCallable:
         self._last_output_refs = tuple(refs)
         return aliases
 
+    def mark_step_begin(self, epoch: Optional[int] = None) -> None:
+        """Advance step tracking and clear stale per-step output retention."""
+
+        if epoch is None:
+            from .cudagraph_trees import current_step_epoch
+
+            epoch = current_step_epoch()
+        if self._step_epoch == epoch:
+            return
+        self._step_epoch = epoch
+        self._step_count += 1
+        # A new step boundary releases stale output-liveness hazards from the
+        # previous iteration and resets transient drift counters.
+        self._last_output_refs = ()
+        self._drifts = 0
+        hook = getattr(self._manager, "_on_step_begin", None)
+        if hook is not None:
+            hook(epoch)
+
     def _output_aliases_live(self) -> bool:
         """Whether a gradient returned by the last replay is still held."""
 
@@ -1719,6 +1767,11 @@ class CudagraphCompiledCallable:
     def _replay(
         self, args: Tuple[Any, ...], *, key: Optional[str] = None, retry: bool = True
     ) -> Any:
+        from .cudagraph_trees import current_step_epoch
+
+        epoch = current_step_epoch()
+        if self._step_epoch != epoch:
+            self.mark_step_begin(epoch)
         if self._alias_outputs and self._output_aliases_live():
             # A gradient the caller still holds shares the recording's output
             # storage; replaying would overwrite it, so run the artifact to get

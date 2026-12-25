@@ -18,7 +18,7 @@ from typing import Any, Callable, Sequence
 import numpy as np
 from onnx import helper, numpy_helper
 
-from ._type_mapping import _dtype_to_onnx, _np_dtype_to_onnx, _to_numpy
+from ._type_mapping import _dtype_to_numpy, _dtype_to_onnx, _np_dtype_to_onnx, _to_numpy
 
 __all__ = [
     "GraphBuilder",
@@ -84,6 +84,7 @@ class GraphBuilder:
         self._used_names: set[str] = set()
         self._counters: dict[str, int] = {}
         self._constant_cache: dict[tuple, str] = {}
+        self._qparams: dict[str, tuple[str, str, int | None]] = {}
         #: Per-axis extents of a value that the exported graph fixes, ``None``
         #: on the axes that vary at runtime.  Unset, every sampled extent is
         #: taken as fixed.
@@ -1187,10 +1188,135 @@ def _handle_logsumexp(ctx: OpContext) -> str:
     )
 
 
+_CUMSUM_SUPPORTED_DTYPES = frozenset(
+    {
+        np.dtype(np.float16),
+        np.dtype(np.float32),
+        np.dtype(np.float64),
+        np.dtype(np.int32),
+        np.dtype(np.int64),
+        np.dtype(np.uint32),
+        np.dtype(np.uint64),
+    }
+)
+
+
 @register("cumsum", "input dim dtype")
 def _handle_cumsum(ctx: OpContext) -> str:
+    data: Any = ctx.x
+    dtype = ctx.get("dtype")
+    if dtype is not None and not str(dtype).endswith("undefined"):
+        target_dtype = _dtype_to_numpy(dtype)
+    else:
+        target_dtype = ctx.out_dtype or ctx.dtype(ctx.x) or np.dtype(np.float32)
+
+    if ctx.dtype(ctx.x) != target_dtype:
+        data = _cast(ctx, data, target_dtype)
+
+    rank = ctx.rank(ctx.x)
+    if rank == 0:
+        return ctx.op("Identity", [data])
+
+    need_narrow_cast = target_dtype not in _CUMSUM_SUPPORTED_DTYPES and str(
+        target_dtype
+    ) != "bfloat16"
+    work_data = _cast(ctx, data, np.dtype(np.int64)) if need_narrow_cast else data
     axis = _scalar(ctx, int(ctx.get("dim", 0)), np.int64, "axis")
-    return ctx.op("CumSum", [ctx.x, axis])
+    result = ctx.op("CumSum", [work_data, axis])
+    if need_narrow_cast:
+        return _cast(ctx, result, target_dtype)
+    return result
+
+
+@register("cumprod", "input dim dtype")
+def _handle_cumprod(ctx: OpContext) -> str:
+    data: Any = ctx.x
+    dtype = ctx.get("dtype")
+    if dtype is not None and not str(dtype).endswith("undefined"):
+        target_dtype = _dtype_to_numpy(dtype)
+    else:
+        target_dtype = ctx.out_dtype or ctx.dtype(ctx.x) or np.dtype(np.float32)
+
+    if ctx.dtype(ctx.x) != target_dtype:
+        data = _cast(ctx, data, target_dtype)
+
+    rank = ctx.rank(ctx.x)
+    if rank == 0:
+        return ctx.op("Identity", [data])
+
+    axis = _normalize_axis(ctx.get("dim", 0), rank)
+    fixed_axis = _fixed_dims(ctx, ctx.x)[axis]
+    if fixed_axis == 0:
+        return ctx.op("Identity", [data])
+
+    cast_back_bool = target_dtype == np.dtype(np.bool_)
+    elem_dtype = np.dtype(np.int64) if cast_back_bool else target_dtype
+    if cast_back_bool:
+        data = _cast(ctx, data, elem_dtype)
+    onnx_elem_type = int(_np_dtype_to_onnx(elem_dtype))
+
+    if axis != 0:
+        perm = [axis] + [i for i in range(rank) if i != axis]
+        inv_perm = [0] * rank
+        for idx, p in enumerate(perm):
+            inv_perm[p] = idx
+        transposed: Any = ctx.op("Transpose", [data], perm=perm)
+    else:
+        perm = None
+        inv_perm = None
+        transposed = data
+
+    slice_shape = [None] * (rank - 1)
+    s_in_name = ctx.b.unique(f"{ctx.node_name}_state_in")
+    e_in_name = ctx.b.unique(f"{ctx.node_name}_elem_in")
+    s_out_name = ctx.b.unique(f"{ctx.node_name}_state_out")
+    y_out_name = ctx.b.unique(f"{ctx.node_name}_scan_out")
+    body = helper.make_graph(
+        [
+            helper.make_node("Mul", [s_in_name, e_in_name], [s_out_name]),
+            helper.make_node("Identity", [s_out_name], [y_out_name]),
+        ],
+        ctx.b.unique(f"{ctx.node_name}_body"),
+        [
+            helper.make_tensor_value_info(s_in_name, onnx_elem_type, slice_shape),
+            helper.make_tensor_value_info(e_in_name, onnx_elem_type, slice_shape),
+        ],
+        [
+            helper.make_tensor_value_info(s_out_name, onnx_elem_type, slice_shape),
+            helper.make_tensor_value_info(y_out_name, onnx_elem_type, slice_shape),
+        ],
+    )
+
+    if rank == 1:
+        init = _scalar(ctx, 1, elem_dtype, "cumprod_init")
+    else:
+        x_shape = ctx.op("Shape", [transposed])
+        rest_shape = _slice(ctx, x_shape, [1], [_INT64_MAX], [0])
+        one_tensor = numpy_helper.from_array(np.asarray([1], dtype=elem_dtype))
+        init = ctx.op("ConstantOfShape", [rest_shape], value=one_tensor)
+
+    if fixed_axis is None:
+        # Guard dynamic scan axes against runtime length 0 by appending one
+        # identity slice before Scan and trimming it back off afterward.
+        dummy_slice = _unsqueeze(ctx, init, [0])
+        scan_input: Any = ctx.op("Concat", [transposed, dummy_slice], axis=0)
+    else:
+        scan_input = transposed
+
+    _, scanned = ctx.op(
+        "Scan",
+        [init, scan_input],
+        num_outputs=2,
+        body=body,
+        num_scan_inputs=1,
+    )
+    if fixed_axis is None:
+        scanned = _slice(ctx, scanned, [0], [-1], [0])
+    if inv_perm is not None:
+        scanned = ctx.op("Transpose", [scanned], perm=inv_perm)
+    if cast_back_bool:
+        return _cast(ctx, scanned, np.dtype(np.bool_))
+    return scanned
 
 
 def _reduced_count(ctx: OpContext, dims: Any) -> int:
@@ -1310,6 +1436,24 @@ def _handle_sort(ctx: OpContext) -> list[str]:
         largest=1 if ctx.get("descending", False) else 0,
         sorted=1,
     )
+
+
+@register("argsort", "input dim descending stable")
+def _handle_argsort(ctx: OpContext) -> str:
+    rank = ctx.rank(ctx.x)
+    raw_dim = ctx.get("dim", -1)
+    axis = _normalize_axis(-1 if raw_dim is None else raw_dim, rank)
+    axis_dim = _dims(ctx, ctx.x, [axis])[0]
+    k = _shape_tensor(ctx, [axis_dim], "k")
+    _, indices = ctx.op(
+        "TopK",
+        [ctx.x, k],
+        num_outputs=2,
+        axis=axis,
+        largest=1 if ctx.get("descending", False) else 0,
+        sorted=1,
+    )
+    return indices
 
 
 # ---------------------------------------------------------------------------
@@ -1552,6 +1696,94 @@ def _handle_gather(ctx: OpContext) -> str:
     return ctx.op("GatherElements", [ctx.x, index], axis=int(ctx.get("dim")))
 
 
+def _prepare_scatter_updates(ctx: OpContext, index: Any, src: Any) -> str:
+    """Align ``src`` shape and dtype with ``index`` for ONNX ScatterElements."""
+
+    target_dtype = ctx.dtype(ctx.x)
+    idx_rank = ctx.rank(index, "index")
+    src_shape = ctx.shape(src)
+    if not isinstance(src, Value) or (src_shape == () and idx_rank > 0):
+        scalar_src = (
+            _coerce(ctx, src, target_dtype)
+            if target_dtype is not None
+            else ctx.name(src)
+        )
+        return ctx.op("Expand", [scalar_src, ctx.op("Shape", [index])])
+
+    updates = (
+        _coerce(ctx, src, target_dtype)
+        if target_dtype is not None
+        else ctx.name(src)
+    )
+    idx_shape = ctx.shape(index)
+    if src_shape is not None and idx_shape is not None and src_shape != idx_shape:
+        starts = ctx.b.int64_1d([0] * idx_rank, f"{ctx.node_name}_starts")
+        ends = ctx.op("Shape", [index])
+        axes = ctx.b.int64_1d(list(range(idx_rank)), f"{ctx.node_name}_axes")
+        updates = ctx.op("Slice", [updates, starts, ends, axes])
+    return updates
+
+
+@register("scatter", "input dim index src reduce")
+def _handle_scatter(ctx: OpContext) -> str:
+    dim = int(ctx.get("dim", 0))
+    raw_index = ctx.get("index")
+    index = _cast(ctx, raw_index, np.int64)
+    updates = _prepare_scatter_updates(ctx, raw_index, ctx.get("src"))
+    reduce = ctx.get("reduce")
+    if reduce is None:
+        return ctx.op("ScatterElements", [ctx.x, index, updates], axis=dim)
+    reduce_map = {"add": "add", "multiply": "mul"}
+    onnx_red = reduce_map.get(str(reduce))
+    if onnx_red is None:
+        raise UnsupportedOperatorError(
+            f"scatter(reduce={reduce!r}) has no ONNX ScatterElements reduction"
+        )
+    ctx.b.require_opset(16, f"scatter(reduce={reduce!r})")
+    return ctx.op(
+        "ScatterElements", [ctx.x, index, updates], axis=dim, reduction=onnx_red
+    )
+
+
+@register("scatter_add", "input dim index src")
+def _handle_scatter_add(ctx: OpContext) -> str:
+    ctx.b.require_opset(16, "scatter_add")
+    dim = int(ctx.get("dim", 0))
+    raw_index = ctx.get("index")
+    index = _cast(ctx, raw_index, np.int64)
+    updates = _prepare_scatter_updates(ctx, raw_index, ctx.get("src"))
+    return ctx.op(
+        "ScatterElements", [ctx.x, index, updates], axis=dim, reduction="add"
+    )
+
+
+@register("scatter_reduce", "input dim index src reduce include_self")
+def _handle_scatter_reduce(ctx: OpContext) -> str:
+    reduce = str(ctx.get("reduce"))
+    include_self = bool(ctx.get("include_self", True))
+    if not include_self:
+        raise UnsupportedOperatorError(
+            "scatter_reduce(include_self=False) is not supported by ONNX "
+            "ScatterElements"
+        )
+    reduce_map = {"sum": "add", "prod": "mul", "amax": "max", "amin": "min"}
+    onnx_red = reduce_map.get(reduce)
+    if onnx_red is None:
+        raise UnsupportedOperatorError(
+            f"scatter_reduce(reduce={reduce!r}) is not supported by ONNX "
+            "ScatterElements"
+        )
+    min_opset = 18 if onnx_red in ("max", "min") else 16
+    ctx.b.require_opset(min_opset, f"scatter_reduce(reduce={reduce!r})")
+    dim = int(ctx.get("dim", 0))
+    raw_index = ctx.get("index")
+    index = _cast(ctx, raw_index, np.int64)
+    updates = _prepare_scatter_updates(ctx, raw_index, ctx.get("src"))
+    return ctx.op(
+        "ScatterElements", [ctx.x, index, updates], axis=dim, reduction=onnx_red
+    )
+
+
 @register("index_select", "input dim index")
 def _handle_index_select(ctx: OpContext) -> str:
     index = _cast(ctx, ctx.get("index"), np.int64)
@@ -1707,6 +1939,28 @@ def _handle_baddbmm(ctx: OpContext) -> str:
     if beta != 1.0:
         base = ctx.op("Mul", [ctx.x, _scalar(ctx, beta, dtype, "beta")])
     return ctx.op("Add", [base, product])
+
+
+@register("einsum", "equation operands", methods=False)
+def _handle_einsum(ctx: OpContext) -> str:
+    equation = str(ctx.get("equation"))
+    if len(ctx.args) == 2 and isinstance(ctx.args[1], (list, tuple)):
+        raw_operands = list(ctx.args[1])
+    elif len(ctx.args) >= 2:
+        raw_operands = list(ctx.args[1:])
+    else:
+        operands_arg = ctx.get("operands")
+        raw_operands = (
+            list(operands_arg)
+            if isinstance(operands_arg, (list, tuple))
+            else [operands_arg]
+        )
+    dtype = _common_dtype(ctx, raw_operands)
+    if dtype is not None:
+        operands = [_coerce(ctx, op, dtype) for op in raw_operands]
+    else:
+        operands = [ctx.name(op) for op in raw_operands]
+    return ctx.op("Einsum", operands, equation=equation)
 
 
 # ---------------------------------------------------------------------------
@@ -1931,6 +2185,159 @@ def _handle_layer_norm(ctx: OpContext) -> str:
     if bias is not None:
         result = ctx.op("Add", [result, bias])
     return result
+
+
+@register("rms_norm", "input normalized_shape weight eps")
+def _handle_rms_norm(ctx: OpContext) -> str:
+    normalized_shape = _as_int_list(ctx.get("normalized_shape"))
+    if not normalized_shape:
+        raise UnsupportedOperatorError("rms_norm requires a non-empty normalized_shape")
+    axes = list(range(-len(normalized_shape), 0))
+    dtype = _float_dtype(ctx, ctx.x)
+    eps = ctx.get("eps")
+    eps_val = float(np.finfo(dtype).eps) if eps is None else float(eps)
+    sq = ctx.op("Mul", [ctx.x, ctx.x])
+    mean_sq = _reduce(ctx, "ReduceMean", sq, axes, True, axes_input_since=18)
+    rms = ctx.op(
+        "Sqrt", [ctx.op("Add", [mean_sq, _scalar(ctx, eps_val, dtype, "eps")])]
+    )
+    result: Any = ctx.op("Div", [ctx.x, rms])
+    weight = ctx.get("weight")
+    if weight is not None:
+        result = ctx.op("Mul", [result, _coerce(ctx, weight, dtype)])
+    return result
+
+
+def _repeat_kv_heads(
+    ctx: OpContext, tensor: Any, q_heads: int, kv_heads: int
+) -> str:
+    """Repeat key/value heads for grouped-query attention along axis -3."""
+
+    if q_heads % kv_heads != 0:
+        raise UnsupportedOperatorError(
+            f"scaled_dot_product_attention(enable_gqa=True) requires query "
+            f"heads ({q_heads}) to be divisible by key/value heads ({kv_heads})"
+        )
+    repeats = q_heads // kv_heads
+    rank = ctx.rank(tensor)
+    expanded = _unsqueeze(ctx, tensor, [rank - 2])
+    tile_counts = [1] * (rank - 2) + [repeats, 1, 1]
+    tiled = ctx.op(
+        "Tile",
+        [expanded, ctx.b.int64_1d(tile_counts, f"{ctx.node_name}_gqa_tile")],
+    )
+    t_dims = _dims(ctx, tensor)
+    target_shape = _shape_tensor(
+        ctx, t_dims[:-3] + [q_heads] + t_dims[-2:], "gqa_shape"
+    )
+    return ctx.op("Reshape", [tiled, target_shape])
+
+
+@register(
+    "scaled_dot_product_attention",
+    "query key value attn_mask dropout_p is_causal scale enable_gqa backend softcap",
+    methods=False,
+)
+def _handle_scaled_dot_product_attention(ctx: OpContext) -> str:
+    query = ctx.get("query")
+    key = ctx.get("key")
+    value = ctx.get("value")
+    attn_mask = ctx.get("attn_mask")
+    dropout_p = float(ctx.get("dropout_p", 0.0) or 0.0)
+    is_causal = bool(ctx.get("is_causal", False))
+    scale = ctx.get("scale")
+    enable_gqa = bool(ctx.get("enable_gqa", False))
+    softcap = ctx.get("softcap")
+
+    if is_causal and attn_mask is not None:
+        raise UnsupportedOperatorError(
+            "scaled_dot_product_attention cannot set both is_causal=True and "
+            "attn_mask"
+        )
+
+    dtype = _float_dtype(ctx, query)
+    q_rank = ctx.rank(query, "query")
+    k_rank = ctx.rank(key, "key")
+
+    key_name: Any = key
+    val_name: Any = value
+    if enable_gqa and q_rank >= 3 and k_rank >= 3:
+        q_heads = ctx.dim_size(query, -3, "query")
+        kv_heads = ctx.dim_size(key, -3, "key")
+        if q_heads != kv_heads:
+            key_name = _repeat_kv_heads(ctx, key, q_heads, kv_heads)
+            val_name = _repeat_kv_heads(ctx, value, q_heads, kv_heads)
+
+    # Scale query before MatMul for numerical stability and dynamic-head support.
+    if scale is None:
+        head_dim = _fixed_dims(ctx, query)[-1]
+        if head_dim is not None:
+            scale_node = _scalar(
+                ctx, 1.0 / math.sqrt(float(head_dim)), dtype, "scale"
+            )
+        else:
+            e_dim = _dims(ctx, query, [-1])[0]
+            e_float = _cast(ctx, e_dim, dtype)
+            scale_node = ctx.op("Reciprocal", [ctx.op("Sqrt", [e_float])])
+    else:
+        scale_node = _coerce(ctx, scale, dtype)
+
+    query_scaled = ctx.op("Mul", [query, scale_node])
+
+    perm = list(range(k_rank))
+    perm[-2], perm[-1] = perm[-1], perm[-2]
+    key_t = ctx.op("Transpose", [key_name], perm=perm)
+    scores = ctx.op("MatMul", [query_scaled, key_t])
+
+    if softcap is not None and float(softcap) > 0.0:
+        cap = _scalar(ctx, float(softcap), dtype, "softcap")
+        scores = ctx.op("Mul", [cap, ctx.op("Tanh", [ctx.op("Div", [scores, cap])])])
+
+    zero = _scalar(ctx, 0.0, dtype, "zero")
+    neg_inf = _scalar(ctx, float("-inf"), dtype, "neg_inf")
+
+    if is_causal:
+        ctx.b.require_opset(14, "scaled_dot_product_attention(is_causal=True)")
+        tgt_len = _dims(ctx, query, [-2])[0]
+        src_len = _dims(ctx, key, [-2])[0]
+        mask_shape = _shape_tensor(ctx, [tgt_len, src_len], "causal_shape")
+        ones = ctx.op("Expand", [_scalar(ctx, 1.0, dtype, "one"), mask_shape])
+        lower = ctx.op(
+            "Trilu", [ones, _scalar(ctx, 0, np.int64, "tril_k")], upper=0
+        )
+        causal_bias = ctx.op(
+            "Where", [ctx.op("Equal", [lower, zero]), neg_inf, zero]
+        )
+        scores = ctx.op("Add", [scores, causal_bias])
+        attn_weights = ctx.op("Softmax", [scores], axis=-1)
+    elif attn_mask is not None:
+        mask_dtype = ctx.dtype(attn_mask)
+        if mask_dtype == np.dtype(np.bool_):
+            mask_bias = ctx.op("Where", [attn_mask, zero, neg_inf])
+            scores = ctx.op("Add", [scores, mask_bias])
+            attn_weights = ctx.op("Softmax", [scores], axis=-1)
+            # Replace NaN from fully masked rows with zero.
+            attn_weights = ctx.op(
+                "Where", [ctx.op("IsNaN", [attn_weights]), zero, attn_weights]
+            )
+        else:
+            scores = ctx.op("Add", [scores, _coerce(ctx, attn_mask, dtype)])
+            attn_weights = ctx.op("Softmax", [scores], axis=-1)
+            # Replace NaN from all--inf additive masked rows with zero.
+            attn_weights = ctx.op(
+                "Where", [ctx.op("IsNaN", [attn_weights]), zero, attn_weights]
+            )
+    else:
+        attn_weights = ctx.op("Softmax", [scores], axis=-1)
+
+    if dropout_p > 0.0:
+        ratio = _scalar(ctx, dropout_p, np.float32, "dropout_p")
+        training = _scalar(ctx, True, np.bool_, "training")
+        attn_weights = ctx.op(
+            "Dropout", [attn_weights, ratio, training], num_outputs=2
+        )[0]
+
+    return ctx.op("MatMul", [attn_weights, val_name])
 
 
 @register("group_norm", "input num_groups weight bias eps")
@@ -2256,6 +2663,123 @@ def _handle_randn_like(ctx: OpContext) -> str:
 @register("rand_like", "input dtype device requires_grad", methods=False)
 def _handle_rand_like(ctx: OpContext) -> str:
     return _drawn_like(ctx, "RandomUniformLike", low=0.0, high=1.0)
+
+
+# ---------------------------------------------------------------------------
+# Dynamic range factory
+# ---------------------------------------------------------------------------
+
+
+def _scalar_0d(ctx: OpContext, value: Any, dtype: np.dtype, hint: str) -> str:
+    """Materialize or cast ``value`` as a 0-D scalar tensor of ``dtype``."""
+
+    if isinstance(value, Value):
+        out = value.name if value.dtype == dtype else _cast(ctx, value, dtype)
+        if value.shape:
+            out = _squeeze(ctx, out, list(range(len(value.shape))))
+        return out
+    return _scalar(ctx, value, dtype, hint)
+
+
+@register("arange", "start end step dtype device requires_grad", methods=False)
+def _handle_arange(ctx: OpContext) -> str:
+    pos = ctx.args
+    if len(pos) == 1:
+        start: Any = ctx.kwargs.get("start", 0)
+        end: Any = ctx.kwargs.get("end", pos[0])
+        step: Any = ctx.kwargs.get("step", 1)
+    elif len(pos) == 2:
+        start = pos[0]
+        end = pos[1]
+        step = ctx.kwargs.get("step", 1)
+    elif len(pos) >= 3:
+        start = pos[0]
+        end = pos[1]
+        step = pos[2]
+    else:
+        start = ctx.kwargs.get("start", 0)
+        end = ctx.kwargs.get("end")
+        step = ctx.kwargs.get("step", 1)
+
+    if end is None:
+        raise UnsupportedOperatorError("arange requires an end bound")
+
+    dtype_arg = ctx.kwargs.get("dtype")
+    if ctx.out_dtype is not None:
+        out_dtype = ctx.out_dtype
+    elif dtype_arg is not None and not str(dtype_arg).endswith("undefined"):
+        out_dtype = _dtype_to_numpy(dtype_arg)
+    elif any(
+        isinstance(v, float) or (isinstance(v, Value) and v.dtype is not None and v.dtype.kind == "f")
+        for v in (start, end, step)
+    ):
+        out_dtype = np.dtype(np.float32)
+    else:
+        out_dtype = np.dtype(np.int64)
+
+    start_s = _scalar_0d(ctx, start, out_dtype, "start")
+    end_s = _scalar_0d(ctx, end, out_dtype, "limit")
+    step_s = _scalar_0d(ctx, step, out_dtype, "delta")
+    return ctx.op("Range", [start_s, end_s, step_s])
+
+
+# ---------------------------------------------------------------------------
+# Quantization / Dequantization
+# ---------------------------------------------------------------------------
+
+
+_QUANTIZED_DTYPE_TO_NUMPY: dict[str, np.dtype] = {
+    "qint8": np.dtype(np.int8),
+    "quint8": np.dtype(np.uint8),
+    "int8": np.dtype(np.int8),
+    "uint8": np.dtype(np.uint8),
+}
+
+
+def _resolve_quantized_np_dtype(dtype: Any) -> np.dtype:
+    name = str(dtype).rsplit(".", 1)[-1]
+    np_dtype = _QUANTIZED_DTYPE_TO_NUMPY.get(name)
+    if np_dtype is None:
+        raise UnsupportedOperatorError(
+            f"unsupported quantized dtype for ONNX export: {dtype!r}"
+        )
+    return np_dtype
+
+
+@register("quantize_per_tensor", "input scale zero_point dtype")
+def _handle_quantize_per_tensor(ctx: OpContext) -> Value:
+    x_dtype = _float_dtype(ctx, ctx.x)
+    q_np_dtype = _resolve_quantized_np_dtype(ctx.get("dtype"))
+    scale = _scalar_0d(ctx, ctx.get("scale"), x_dtype, "scale")
+    zp = _scalar_0d(ctx, ctx.get("zero_point"), q_np_dtype, "zero_point")
+    out = ctx.op("QuantizeLinear", [ctx.x, scale, zp])
+    ctx.b._qparams[out] = (scale, zp, None)
+    return Value(out, ctx.out_shape, q_np_dtype)
+
+
+@register("quantize_per_channel", "input scales zero_points axis dtype")
+def _handle_quantize_per_channel(ctx: OpContext) -> Value:
+    ctx.b.require_opset(13, "quantize_per_channel")
+    x_dtype = _float_dtype(ctx, ctx.x)
+    q_np_dtype = _resolve_quantized_np_dtype(ctx.get("dtype"))
+    axis = int(ctx.get("axis"))
+    scales = _coerce(ctx, ctx.get("scales"), x_dtype)
+    zps = _coerce(ctx, ctx.get("zero_points"), q_np_dtype)
+    out = ctx.op("QuantizeLinear", [ctx.x, scales, zps], axis=axis)
+    ctx.b._qparams[out] = (scales, zps, axis)
+    return Value(out, ctx.out_shape, q_np_dtype)
+
+
+@register("dequantize", "input")
+def _handle_dequantize(ctx: OpContext) -> str:
+    qparams = ctx.b._qparams.get(ctx.name(ctx.x))
+    if qparams is None:
+        raise UnsupportedOperatorError(
+            "dequantize requires an input produced by quantize_per_tensor or "
+            "quantize_per_channel in the exported graph"
+        )
+    scale, zp, axis = qparams
+    return ctx.op("DequantizeLinear", [ctx.x, scale, zp], axis=axis)
 
 
 # ---------------------------------------------------------------------------

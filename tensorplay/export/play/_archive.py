@@ -75,6 +75,244 @@ def _sha256_file(path: str | os.PathLike[str]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _is_quantized_tensor(tensor: Any) -> bool:
+    probe = getattr(tensor, "is_quantized", None)
+    if probe is None:
+        return False
+    return bool(probe() if callable(probe) else probe)
+
+
+def _quantized_dtype_name(dtype: Any) -> str:
+    for name in ("qint8", "quint8", "qint32", "quint2x4", "quint4x2", "quint1x8"):
+        if getattr(tp, name, None) == dtype:
+            return name
+    raise PlayFormatError(
+        f"unsupported quantized dtype in .play archive: {dtype!r}"
+    )
+
+
+def _quantized_scheme_name(scheme: Any) -> str:
+    if scheme == tp.per_tensor_affine:
+        return "per_tensor_affine"
+    if scheme == getattr(tp, "per_tensor_symmetric", None):
+        return "per_tensor_symmetric"
+    if scheme == tp.per_channel_affine:
+        return "per_channel_affine"
+    if scheme == getattr(tp, "per_channel_affine_float_qparams", None):
+        return "per_channel_affine_float_qparams"
+    if scheme == getattr(tp, "per_channel_symmetric", None):
+        return "per_channel_symmetric"
+    raise PlayFormatError(
+        f"unsupported quantization scheme in .play archive: {scheme!r}"
+    )
+
+
+def _encode_quantized_tensor_record(
+    writer: PlayWriter,
+    tensor: tp.Tensor,
+    *,
+    role: str = "tensor",
+    media_type: str = "tensor/raw",
+) -> dict[str, Any]:
+    from ...serialization.archive import (
+        _contiguous_stride,
+        _device_string_of,
+        _dtype_name_of,
+        _tensor_bytes,
+    )
+
+    payload = tensor.detach()
+    qdtype_name = _quantized_dtype_name(payload.dtype)
+    scheme_name = _quantized_scheme_name(payload.qscheme())
+    shape = [int(d) for d in tuple(payload.shape)]
+    packed = qdtype_name in ("quint2x4", "quint4x2", "quint1x8")
+
+    if packed:
+        codes = tp.empty((0,), dtype=tp.uint8, device=payload.device)
+        codes.set_(
+            payload.untyped_storage(),
+            0,
+            (payload.untyped_storage().nbytes(),),
+            (1,),
+        )
+        codes_cpu = codes.detach().cpu().contiguous()
+        raw = _tensor_bytes(codes_cpu)
+        int_dtype_name = "uint8"
+        stride = [int(s) for s in tuple(payload.stride())]
+        storage_offset = int(payload.storage_offset())
+    else:
+        int_t = payload.int_repr().detach().cpu().contiguous()
+        raw = _tensor_bytes(int_t)
+        int_dtype_name = _dtype_name_of(int_t)
+        stride = _contiguous_stride(shape)
+        storage_offset = 0
+
+    digest = writer.add_blob(
+        raw, media_type=media_type, alignment=DEFAULT_PAGE_ALIGNMENT
+    )
+    record: dict[str, Any] = {
+        "kind": "tensor",
+        "blob": digest,
+        "byte_offset": 0,
+        "nbytes": len(raw),
+        "dtype": qdtype_name,
+        "int_dtype": int_dtype_name,
+        "shape": shape,
+        "stride": stride,
+        "role": role,
+        "device_hint": _device_string_of(payload),
+        "requires_grad": bool(getattr(tensor, "requires_grad", False)),
+        "is_quantized": True,
+        "qscheme": scheme_name,
+    }
+    if packed:
+        record["packed_affine"] = True
+        record["storage_offset"] = storage_offset
+
+    if scheme_name in ("per_tensor_affine", "per_tensor_symmetric"):
+        record["q_scale"] = float(payload.q_scale())
+        record["q_zero_point"] = int(payload.q_zero_point())
+    else:
+        scales_t = payload.q_per_channel_scales().detach().cpu().contiguous()
+        zps_t = payload.q_per_channel_zero_points().detach().cpu().contiguous()
+        record["q_per_channel_scales"] = _encode_tensor_record(
+            writer, scales_t, role="qparams", media_type="tensor/qparams"
+        )
+        record["q_per_channel_zero_points"] = _encode_tensor_record(
+            writer, zps_t, role="qparams", media_type="tensor/qparams"
+        )
+        record["q_per_channel_axis"] = int(payload.q_per_channel_axis())
+    return record
+
+
+def _decode_quantized_tensor_record(
+    reader: PlayReader,
+    record: Mapping[str, Any],
+    *,
+    target_device: tp.Device | None = None,
+    verify: bool = False,
+) -> tp.Tensor:
+    from ...serialization.archive import _tp_dtype
+
+    qdtype_name = str(record["dtype"])
+    int_dtype_name = str(record["int_dtype"])
+    shape = tuple(int(d) for d in record["shape"])
+    stride = tuple(int(s) for s in record["stride"])
+    nbytes = int(record["nbytes"])
+    qscheme = str(record["qscheme"])
+
+    if record.get("packed_affine"):
+        codes = tp.empty((nbytes,), dtype=tp.uint8, device="cpu")
+        if nbytes > 0:
+            view = reader.blob_view(str(record["blob"]), verify=verify)
+            byte_offset = int(record.get("byte_offset", 0))
+            slice_bytes = bytes(view[byte_offset : byte_offset + nbytes])
+            ctypes.memmove(codes.data_ptr(), slice_bytes, nbytes)
+        qdtype = getattr(tp, qdtype_name, None)
+        if qdtype is None:
+            raise PlayFormatError(
+                f"unsupported packed quantized dtype in .play archive: {qdtype_name!r}"
+            )
+        if qscheme in ("per_tensor_affine", "per_tensor_symmetric"):
+            cpu_t = tp._C._empty_affine_quantized(
+                list(shape),
+                dtype=qdtype,
+                device="cpu",
+                scale=float(record["q_scale"]),
+                zero_point=int(record["q_zero_point"]),
+            )
+        elif qscheme in (
+            "per_channel_affine",
+            "per_channel_affine_float_qparams",
+            "per_channel_symmetric",
+        ):
+            scales = _decode_tensor_record(
+                reader,
+                record["q_per_channel_scales"],
+                target_device=tp.device("cpu"),
+                verify=verify,
+            )
+            zps = _decode_tensor_record(
+                reader,
+                record["q_per_channel_zero_points"],
+                target_device=tp.device("cpu"),
+                verify=verify,
+            )
+            if qscheme == "per_channel_affine_float_qparams":
+                scales = scales.to(tp.float32)
+                zps = zps.to(tp.float32)
+            else:
+                scales = scales.to(tp.float64)
+                zps = zps.to(tp.int64)
+            axis = int(record["q_per_channel_axis"])
+            cpu_t = tp._C._empty_per_channel_affine_quantized(
+                list(shape),
+                scales=scales,
+                zero_points=zps,
+                axis=axis,
+                dtype=qdtype,
+                device="cpu",
+            )
+        else:
+            raise PlayFormatError(
+                f"unsupported packed quantization scheme in .play archive: {qscheme!r}"
+            )
+        storage_offset = int(record.get("storage_offset", 0))
+        cpu_t.set_(codes.untyped_storage(), storage_offset, shape, stride)
+    else:
+        int_dtype = _tp_dtype(int_dtype_name)
+        codes = tp.empty_strided(shape, stride, dtype=int_dtype, device="cpu")
+        if nbytes > 0:
+            view = reader.blob_view(str(record["blob"]), verify=verify)
+            byte_offset = int(record.get("byte_offset", 0))
+            slice_bytes = bytes(view[byte_offset : byte_offset + nbytes])
+            ctypes.memmove(codes.data_ptr(), slice_bytes, nbytes)
+        if qscheme in ("per_tensor_affine", "per_tensor_symmetric"):
+            cpu_t = tp._C._make_per_tensor_quantized_tensor(
+                codes, float(record["q_scale"]), int(record["q_zero_point"])
+            )
+        elif qscheme in (
+            "per_channel_affine",
+            "per_channel_affine_float_qparams",
+            "per_channel_symmetric",
+        ):
+            scales = _decode_tensor_record(
+                reader,
+                record["q_per_channel_scales"],
+                target_device=tp.device("cpu"),
+                verify=verify,
+            )
+            zps = _decode_tensor_record(
+                reader,
+                record["q_per_channel_zero_points"],
+                target_device=tp.device("cpu"),
+                verify=verify,
+            )
+            axis = int(record["q_per_channel_axis"])
+            floating = (
+                qscheme == "per_channel_affine_float_qparams"
+                or zps.is_floating_point()
+            )
+            scales = scales.to(tp.float32 if floating else tp.float64)
+            zps = zps.to(tp.float32 if floating else tp.int64)
+            cpu_t = tp._C._make_per_channel_quantized_tensor(
+                codes, scales, zps, axis
+            )
+        else:
+            raise PlayFormatError(
+                f"unsupported quantization scheme in .play archive: {qscheme!r}"
+            )
+
+    tensor = cpu_t
+    if target_device is not None and target_device.type != "cpu":
+        tensor = cpu_t.to(target_device)
+    elif target_device is None:
+        hint = str(record.get("device_hint", "cpu"))
+        if hint.startswith("cuda") and tp.cuda.is_available():
+            tensor = cpu_t.to(tp.device(hint))
+    return tensor
+
+
 def _encode_tensor_record(
     writer: PlayWriter,
     tensor: tp.Tensor,
@@ -82,6 +320,10 @@ def _encode_tensor_record(
     role: str = "tensor",
     media_type: str = "tensor/raw",
 ) -> dict[str, Any]:
+    if _is_quantized_tensor(tensor):
+        return _encode_quantized_tensor_record(
+            writer, tensor, role=role, media_type=media_type
+        )
     from ...serialization.archive import (
         _contiguous_stride,
         _device_string_of,
@@ -117,6 +359,10 @@ def _decode_tensor_record(
     target_device: tp.Device | None = None,
     verify: bool = False,
 ) -> tp.Tensor:
+    if record.get("is_quantized"):
+        return _decode_quantized_tensor_record(
+            reader, record, target_device=target_device, verify=verify
+        )
     from ...serialization.archive import _ITEMSIZE, _tp_dtype
 
     dtype_name = str(record["dtype"])

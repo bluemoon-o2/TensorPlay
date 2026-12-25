@@ -706,6 +706,7 @@ def vjp(func: Callable, *primals, has_aux: bool = False):
         return _vjp_with_argnums(func, *primals, has_aux=has_aux)
 
 
+@doesnt_support_saved_tensors_hooks
 def _vjp_with_argnums(
     func: Callable,
     *primals,
@@ -847,7 +848,7 @@ def _regroup_jacobians(flat_jac, flat_primals, flat_output, flat_output_numels):
         pieces = jac.split(list(flat_output_numels), dim=0)
         per_input.append(
             [
-                piece.reshape(list(out.shape) + list(primal.shape))
+                safe_unflatten(piece, 0, out.shape)
                 for out, piece in zip(flat_output, pieces)
             ]
         )
@@ -1337,10 +1338,9 @@ def jacfwd(
 def hessian(func: Callable, argnums: argnums_t = 0):
     """Returns a function computing the Hessian of ``func``.
 
-    Built as the reverse-mode jacobian of the reverse-mode gradient.  The
-    forward-over-reverse ordering would need tangents to flow through the
-    backward pass itself, which this engine's reverse mode does not carry;
-    reverse-over-reverse composes two plain jacobians instead.
+    Uses forward-over-reverse differentiation (``jacfwd(jacrev(func))``) by
+    default and falls back to reverse-over-reverse (``jacrev(jacrev(func))``)
+    when forward-mode AD raises :exc:`NotImplementedError`.
 
     Example:
 
@@ -1350,7 +1350,23 @@ def hessian(func: Callable, argnums: argnums_t = 0):
         >>> hess.shape
         tensorplay.Size(5, 5)
     """
-    return jacrev(jacrev(func, argnums), argnums)
+    fwd_over_rev = jacfwd(jacrev(func, argnums), argnums)
+    rev_over_rev = jacrev(jacrev(func, argnums), argnums)
+
+    @_wraps_without_transform_attrs(func)
+    def wrapper_fn(*args):
+        from tensorplay.autograd import forward_ad as _forward_ad
+
+        if _forward_ad.current_dual_level() >= 0 or _any_requires_grad(
+            _slice_argnums(args, argnums)
+        ):
+            return rev_over_rev(*args)
+        try:
+            return fwd_over_rev(*args)
+        except NotImplementedError:
+            return rev_over_rev(*args)
+
+    return wrapper_fn
 
 
 # --------------------------------------------------------------- linearize --
@@ -1491,6 +1507,7 @@ def debug_unwrap(tensor: Any, *, recurse: bool = True) -> Any:
 # ------------------------------------------------------------------- grad --
 
 
+@doesnt_support_saved_tensors_hooks
 def grad_and_value_impl(func: Callable, argnums, has_aux, args, kwargs) -> Callable:
     with tensorplay.enable_grad():
         argnums = _normalize_argnums(argnums, len(args))

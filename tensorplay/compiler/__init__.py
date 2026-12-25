@@ -88,6 +88,7 @@ __all__ = [
     "load_play",
     "compile",
     "config",
+    "cudagraph_mark_step_begin",
     "disallow_in_graph",
     "disable",
     "disable_capture",
@@ -103,6 +104,7 @@ __all__ = [
     "list_mode_options",
     "load_aot_package",
     "lookup_backend",
+    "mark_dynamic",
     "mark_static",
     "NestedCompileRegionOptions",
     "nested_compile_region",
@@ -792,6 +794,97 @@ def mark_static(tensor: Any, dim: int | None = None) -> Any:
         marked.add(index)
     tensor._tensorplay_static_dims = tuple(sorted(marked))
     return tensor
+
+
+def mark_dynamic(
+    t: Any,
+    index: int | list[int] | tuple[int, ...],
+    *,
+    min: int | None = None,
+    max: int | None = None,
+) -> Any:
+    """Mark one or more dimensions of ``t`` as symbolic for compilation.
+
+    Called before invoking a compiled region, the mark tells the compiler
+    frontend to capture the specified dimension(s) symbolically without
+    requiring ``dynamic=True``.  Optional ``min`` and ``max`` bounds constrain
+    the valid extent range for the marked dimension(s).  Dynamic marks take
+    precedence over :func:`mark_static`.
+    """
+
+    from tensorplay.graph.proxy import Proxy
+
+    if isinstance(t, Proxy) or is_compiling():
+        raise GraphCaptureError(
+            "mark_dynamic cannot be called during capture; mark tensors "
+            "before calling the compiled function"
+        )
+
+    shape = getattr(t, "shape", None)
+    if shape is None:
+        raise TypeError(f"mark_dynamic expects a tensor, got {type(t)!r}")
+
+    if min is not None and (type(min) is not int or min < 0):
+        raise ValueError(f"min must be a non-negative integer, got {min!r}")
+    if max is not None and (type(max) is not int or max < 0):
+        raise ValueError(f"max must be a non-negative integer, got {max!r}")
+    if min is not None and max is not None and min > max:
+        raise ValueError(
+            f"min must be no greater than max, got min={min} and max={max}"
+        )
+
+    if type(index) is int:
+        raw_axes: tuple[Any, ...] = (index,)
+    elif builtins.isinstance(index, (list, tuple)):
+        raw_axes = tuple(index)
+    else:
+        raise TypeError(
+            f"mark_dynamic expects index to be int, list, or tuple, got {type(index)!r}"
+        )
+
+    rank = len(shape)
+    marked: dict[int, tuple[int | None, int | None]] = dict(
+        getattr(t, "_tensorplay_dynamic_dims", {})
+    )
+    for raw_axis in raw_axes:
+        if type(raw_axis) is not int:
+            raise TypeError(
+                f"mark_dynamic expects int dimension indices, got {type(raw_axis)!r}"
+            )
+        axis = raw_axis + rank if raw_axis < 0 else raw_axis
+        if axis < 0 or axis >= rank:
+            raise IndexError(
+                f"dimension {raw_axis} is out of range for a "
+                f"{rank}-dimensional tensor"
+            )
+        marked[axis] = (min, max)
+
+    t._tensorplay_dynamic_dims = marked
+    # Dynamic marks take precedence over prior static marks on the same axes.
+    existing_static = getattr(t, "_tensorplay_static_dims", None)
+    if existing_static:
+        remaining_static = tuple(
+            axis for axis in existing_static if axis not in marked
+        )
+        t._tensorplay_static_dims = remaining_static
+
+    from ._core.api import _register_marked_dynamic_tensor
+
+    _register_marked_dynamic_tensor(t)
+    return t
+
+
+def cudagraph_mark_step_begin() -> None:
+    """Signal that a new iteration of inference or training is beginning.
+
+    Advances the CUDA graph step boundary so active CUDA graph tree managers
+    start the next recording or replay from the tree root and compiled CUDA
+    graph wrappers release stale per-step output-liveness hazards.
+    """
+
+    from .backends import cudagraph_trees
+
+    cudagraph_trees.mark_step_begin()
 
 
 def nonstrict_trace(traceable_fn: Callable[_P, _R]) -> Callable[_P, _R]:
