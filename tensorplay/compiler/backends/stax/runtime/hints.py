@@ -108,6 +108,8 @@ class DeviceProperties(typing.NamedTuple):
         if device_type == "cuda":
             if _uses_hpcc(props):
                 device_type = "hpcc"
+                if not os.environ.get("HPCC_PATH") and os.path.isdir("/opt/hpcc"):
+                    os.environ["HPCC_PATH"] = "/opt/hpcc"
             elif _uses_maca(props):
                 device_type = "maca"
 
