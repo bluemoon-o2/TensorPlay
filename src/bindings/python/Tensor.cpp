@@ -3172,9 +3172,6 @@ void init_tensor(py::module_& m) {
             return impl->sparse_layout();
         })
         .def("coalesce", &Tensor::coalesce)
-        .def("sparse_mask",
-             static_cast<Tensor (Tensor::*)(const Tensor&) const>(&Tensor::sparse_mask),
-             "mask"_a)
         .def("stride", [](const Tensor& self) {
             return py::tuple(py::cast(self.strides()));
         })

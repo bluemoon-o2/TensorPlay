@@ -44,6 +44,7 @@
 
 - name: view_as_complex(Tensor self) -> Tensor
   self: tensorplay::tpx::ops::view_as_real(grad)
+  result: view_as_complex(self_t)
 
 # The part extractors place the cotangent in the extracted slot; the
 # complementary slot contributes nothing.
@@ -68,6 +69,7 @@
 # answered.
 - name: native_dropout_backward(Tensor grad_output, Tensor mask, float scale) -> Tensor
   grad_output: native_dropout_backward(grad, mask, scale)
+  result: auto_linear
 
 # Alpha dropout keeps the kept-elements slope at `a`; the affine offset b
 # contributes no gradient. a = 1/sqrt((alpha^2 p + 1)(1 - p)) is recomputed
@@ -82,9 +84,11 @@
 # their own derivative applies the same scaling.
 - name: _alpha_dropout_backward(Tensor grad_output, Tensor mask, float p) -> Tensor
   grad_output: _alpha_dropout_backward(grad, mask, p)
+  result: auto_linear
 
 - name: _feature_dropout_backward(Tensor grad_output, Tensor mask, float p) -> Tensor
   grad_output: _feature_dropout_backward(grad, mask, p)
+  result: auto_linear
 
 - name: add.Tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor
   self: grad
@@ -107,15 +111,18 @@
 - name: add_relu(Tensor self, Tensor other) -> Tensor
   self: threshold_backward(grad, result, 0)
   other: threshold_backward(grad, result, 0)
+  result: threshold_backward(self_t + other_t, result, 0)
 
 # Cross products use conjugated operands in their vector-Jacobian products.
 - name: cross(Tensor self, Tensor other, int? dim=None) -> Tensor
   self: tensorplay::tpx::ops::cross(tensorplay::tpx::ops::conj(other), grad, dim)
   other: tensorplay::tpx::ops::cross(grad, tensorplay::tpx::ops::conj(self), dim)
+  result: cross(self_t, other_p, dim) + cross(self_p, other_t, dim)
 
 - name: linalg_cross(Tensor self, Tensor other, int dim=-1) -> Tensor
   self: tensorplay::tpx::ops::linalg_cross(tensorplay::tpx::ops::conj(other), grad, dim)
   other: tensorplay::tpx::ops::linalg_cross(grad, tensorplay::tpx::ops::conj(self), dim)
+  result: linalg_cross(self_t, other_p, dim) + linalg_cross(self_p, other_t, dim)
 
 - name: sub.Tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor
   self: grad
@@ -149,6 +156,7 @@
   self: grad
   tensor1: grad * tensor2 * value
   tensor2: grad * tensor1 * value
+  result: self_t + maybe_multiply(tensor1_t * tensor2_p, value) + maybe_multiply(tensor2_t * tensor1_p, value)
 
 - name: addcmul_(Tensor(a!) self, Tensor tensor1, Tensor tensor2, *, Scalar value=1) -> Tensor(a!)
   self: grad
@@ -159,6 +167,7 @@
   self: grad
   tensor1: grad / tensor2 * value
   tensor2: -grad * tensor1 / (tensor2 * tensor2) * value
+  result: self_t + maybe_multiply(tensor1_t / tensor2_p, value) - maybe_multiply(tensor2_t * (tensor1_p / tensor2_p) / tensor2_p, value)
 
 - name: addcdiv_(Tensor(a!) self, Tensor tensor1, Tensor tensor2, *, Scalar value=1) -> Tensor(a!)
   self: grad
@@ -168,38 +177,47 @@
 - name: where.self(Tensor condition, Tensor self, Tensor other) -> Tensor
   self: where(condition, grad, zeros_like(self))
   other: where(condition, zeros_like(other), grad)
+  result: where(condition, self_t, other_t)
 
 - name: where.ScalarSelf(Tensor condition, Scalar self, Tensor other) -> Tensor
   other: where(condition, zeros_like(other), grad)
+  result: where(condition, zeros_like(other_t), other_t)
 
 - name: where.ScalarOther(Tensor condition, Tensor self, Scalar other) -> Tensor
   self: where(condition, grad, zeros_like(self))
+  result: where(condition, self_t, zeros_like(self_t))
 
 - name: maximum(Tensor self, Tensor other) -> Tensor
   self: where(eq(self, other), grad / 2, where(gt(self, other), grad, zeros_like(self)))
   other: where(eq(self, other), grad / 2, where(lt(self, other), grad, zeros_like(other)))
+  result: where(eq(self_p, other_p), (self_t + other_t) / 2, where(gt(self_p, other_p), self_t, other_t))
 
 - name: minimum(Tensor self, Tensor other) -> Tensor
   self: where(eq(self, other), grad / 2, where(lt(self, other), grad, zeros_like(self)))
   other: where(eq(self, other), grad / 2, where(gt(self, other), grad, zeros_like(other)))
+  result: where(eq(self_p, other_p), (self_t + other_t) / 2, where(lt(self_p, other_p), self_t, other_t))
 
 # The operand fmax/fmin returns takes the gradient -- a NaN loses to a number
 # -- and a tie splits it.
 - name: fmax(Tensor self, Tensor other) -> Tensor
   self: where(logical_or(ge(self, other), isnan(other)), where(eq(self, other), grad / 2, grad), zeros_like(grad))
   other: where(logical_or(gt(self, other), isnan(other)), zeros_like(grad), where(eq(self, other), grad / 2, grad))
+  result: where(eq(self_p, other_p), (self_t + other_t) / 2, where(logical_or(gt(self_p, other_p), isnan(other_p)), self_t, other_t))
 
 - name: fmin(Tensor self, Tensor other) -> Tensor
   self: where(logical_or(le(self, other), isnan(other)), where(eq(self, other), grad / 2, grad), zeros_like(grad))
   other: where(logical_or(lt(self, other), isnan(other)), zeros_like(grad), where(eq(self, other), grad / 2, grad))
+  result: where(eq(self_p, other_p), (self_t + other_t) / 2, where(logical_or(lt(self_p, other_p), isnan(other_p)), self_t, other_t))
 
 - name: fused_mul_add(Tensor self, Tensor other, Tensor addend) -> Tensor
   self: grad * other
   other: grad * self
   addend: grad
+  result: self_t * other_p + self_p * other_t + addend_t
 
 - name: fused_mul_add.Scalar(Tensor self, Scalar other, Scalar addend) -> Tensor
   self: grad * other
+  result: self_t * other
 
 - name: neg(Tensor self) -> Tensor
   self: grad.neg()
@@ -211,6 +229,7 @@
 
 - name: clamp(Tensor self, Scalar? min=None, Scalar? max=None) -> Tensor
   self: clamp_backward(grad, self, min, max)
+  result: auto_element_wise
 
 - name: clamp_backward(Tensor grad_output, Tensor self, Scalar? min=None, Scalar? max=None) -> Tensor
   grad_output: clamp_backward(grad, self, min, max)
@@ -219,9 +238,11 @@
 # Explicit derivative formulas for generated autograd nodes.
 - name: clamp_min(Tensor self, Scalar min) -> Tensor
   self: where(self > min, grad, zeros_like(self))
+  result: auto_element_wise
 
 - name: clamp_max(Tensor self, Scalar max) -> Tensor
   self: where(self < max, grad, zeros_like(self))
+  result: auto_element_wise
 
 - name: clamp_min_(Tensor(a!) self, Scalar min) -> Tensor(a!)
   self: where(self > min, grad, zeros_like(self))
@@ -243,9 +264,11 @@
 
 - name: embedding(Tensor weight, Tensor indices, int padding_idx=-1, bool scale_grad_by_freq=false, bool sparse=false) -> Tensor
   weight: 'sparse ? tensorplay::tpx::ops::embedding_sparse_backward(grad, indices, weight.size(0), padding_idx, scale_grad_by_freq) : tensorplay::tpx::ops::embedding_dense_backward(grad, indices, weight.size(0), padding_idx, scale_grad_by_freq)'
+  result: auto_linear
 
 - name: embedding_dense_backward(Tensor grad_output, Tensor indices, SymInt num_weights, SymInt padding_idx, bool scale_grad_by_freq) -> Tensor
   grad_output: embedding_dense_double_backward(grad, indices, num_weights, padding_idx, scale_grad_by_freq)
+  result: auto_linear
 
 # Reshape falls back to a copy when the
 # incoming grad is not viewable, so non-contiguous grads never error here.
@@ -273,9 +296,11 @@
 # would come back as zeros rather than as an error.
 - name: select_backward(Tensor grad_output, Tensor self, int dim, int index) -> Tensor
   grad_output: tensorplay::tpx::ops::select(grad, dim, index)
+  result: auto_linear
 
 - name: slice_backward(Tensor grad_output, Tensor self, int dim=0, SymInt? start=None, SymInt? end=None, SymInt step=1) -> Tensor
   grad_output: tensorplay::tpx::ops::slice(grad, dim, start, end, step)
+  result: auto_linear
 
 # Narrow is a slice(dim, start, start+length);
 # our kernel materializes the slice view, backward reuses the slice formula.
@@ -285,6 +310,7 @@
 # windows scattered back onto `dim`, accumulating where step < size overlaps.
 - name: unfold(Tensor self, int dimension, int size, int step) -> Tensor
   self: unfold_backward(grad, self.shape(), dimension, size, step)
+  result: auto_linear
 
 # Unflatten is a view; backward is the
 # inverse reshape, recorded through reshape's own derivative.
@@ -318,6 +344,7 @@
   self: maybe_multiply(grad, beta)
   mat1: maybe_multiply(grad.mm(adjoint(mat2)), alpha)
   mat2: maybe_multiply(adjoint(mat1).mm(grad), alpha)
+  result: maybe_multiply(self_t, beta) + maybe_multiply(mm(mat1_t, mat2_p), alpha) + maybe_multiply(mm(mat1_p, mat2_t), alpha)
 
 - name: _to_sparse_semi_structured(Tensor dense) -> (Tensor packed, Tensor meta)
   dense: _sparse_semi_structured_to_dense(grad, meta)
@@ -356,6 +383,7 @@
   self: maybe_multiply(grad, beta)
   batch1: maybe_multiply(grad.matmul(adjoint(batch2)), alpha)
   batch2: maybe_multiply(adjoint(batch1).matmul(grad), alpha)
+  result: maybe_multiply(self_t, beta) + maybe_multiply(bmm(batch1_t, batch2_p), alpha) + maybe_multiply(bmm(batch1_p, batch2_t), alpha)
 
 - name: mv(Tensor self, Tensor vec) -> Tensor
   self: grad.outer(vec)
@@ -369,10 +397,12 @@
 - name: dot(Tensor self, Tensor tensor) -> Tensor
   self: grad * adjoint(tensor)
   tensor: grad * adjoint(self)
+  result: dot(self_t, tensor_p) + dot(self_p, tensor_t)
 
 - name: outer(Tensor self, Tensor vec2) -> Tensor
   self: grad.mv(vec2)
   vec2: grad.t().mv(self)
+  result: outer(self_t, vec2_p) + outer(self_p, vec2_t)
 
 - name: inner(Tensor self, Tensor other) -> Tensor
   self: inner_backward_self(grad, self, other)
@@ -392,17 +422,21 @@
 
 - name: movedim(Tensor self, int[] source, int[] destination) -> Tensor
   self: movedim(grad, destination, source)
+  result: auto_linear
 
 - name: diagonal(Tensor self, int offset=0, int dim1=0, int dim2=1) -> Tensor
   self: diagonal_backward_symint(grad, self.sym_sizes(), offset, dim1, dim2)
+  result: auto_linear
 
 # Reshaping kernels: each is linear in grad_output, and its adjoint is the
 # forward view applied to the incoming gradient.
 - name: unfold_backward(Tensor grad_output, SymInt[] input_sizes, int dim, int size, int step) -> Tensor
   grad_output: unfold(grad, dim, size, step)
+  result: auto_linear
 
 - name: diagonal_backward(Tensor grad_output, SymInt[] input_sizes, int offset, int dim1, int dim2) -> Tensor
   grad_output: diagonal(grad, offset, dim1, dim2)
+  result: auto_linear
 
 - name: permute_backward(Tensor grad_output, Tensor self, int[] dims) -> Tensor
   grad_output: permute(grad, dims)
@@ -433,15 +467,19 @@
 # defined grad instead of silently detaching.
 - name: floor(Tensor self) -> Tensor
   self: zeros_like(grad)
+  result: auto_element_wise
 
 - name: ceil(Tensor self) -> Tensor
   self: zeros_like(grad)
+  result: auto_element_wise
 
 - name: round(Tensor self) -> Tensor
   self: zeros_like(grad)
+  result: auto_element_wise
 
 - name: trunc(Tensor self) -> Tensor
   self: zeros_like(grad)
+  result: auto_element_wise
 
 
 - name: pow.Tensor_Scalar(Tensor self, Scalar exponent) -> Tensor
@@ -458,6 +496,7 @@
 
 - name: square(Tensor self) -> Tensor
   self: grad * 2 * self.conj()
+  result: auto_element_wise
 
 - name: sqrt(Tensor self) -> Tensor
   self: grad / (2 * result.conj())
@@ -465,6 +504,7 @@
 
 - name: rsqrt(Tensor self) -> Tensor
   self: -0.5 * grad * result.pow(3).conj()
+  result: auto_element_wise
 
 - name: sum(Tensor self, *, ScalarType dtype=Undefined) -> Tensor
   self: expand_symint(grad, self.sym_sizes())
@@ -474,6 +514,7 @@
   # grad.expand(...) / N is equivalent; scalar div keeps broadcasting and
   # avoids the ambiguous expand overloads in the generated autograd header.
   self: grad / self.numel()
+  result: auto_linear
 
 - name: mean.dim(Tensor self, int[] dim, bool keepdim=false, *, ScalarType dtype=Undefined) -> Tensor
   # Recordable composition (unsqueeze reduced dims back in + scale by the
@@ -481,6 +522,7 @@
   # double-backward the same way matmul's did.  Only the input's shape is
   # read, so the input itself is not kept for the backward pass.
   self: mean_backward_symint(grad, self.sym_sizes(), dim, keepdim)
+  result: auto_linear
 
 # native that composes dispatched ops).  Same structure here: a recordable
 # tpx-level helper so create_graph sees through max/min(dim).
@@ -501,9 +543,19 @@
 
 - name: log_softmax(Tensor self, int dim, ScalarType dtype=Undefined) -> Tensor
   self: _log_softmax_backward_data(grad, result, dim, self.dtype())
+  result: "self_p.dim() == 0 ? zeros_like(result) : self_t.to(result.dtype()) - sum(exp(result) * self_t.to(result.dtype()), {dim}, true)"
+
+- name: _log_softmax(Tensor self, int dim, bool half_to_float) -> Tensor
+  self: _log_softmax_backward_data(grad, result, dim, self.dtype())
+  result: "self_p.dim() == 0 ? zeros_like(result) : self_t.to(result.dtype()) - sum(exp(result) * self_t.to(result.dtype()), {dim}, true)"
 
 - name: softmax(Tensor self, int dim, ScalarType dtype=Undefined) -> Tensor
   self: _softmax_backward_data(grad, result, dim, self.dtype())
+  result: "self_p.dim() == 0 ? zeros_like(result) : result * (self_t.to(result.dtype()) - sum(result * self_t.to(result.dtype()), {dim}, true))"
+
+- name: _softmax(Tensor self, int dim, bool half_to_float) -> Tensor
+  self: _softmax_backward_data(grad, result, dim, self.dtype())
+  result: "self_p.dim() == 0 ? zeros_like(result) : result * (self_t.to(result.dtype()) - sum(result * self_t.to(result.dtype()), {dim}, true))"
 
 # The softmax that first brings its input to the type the accumulation is done
 # in, so that a half-precision input does not lose the range the sum needs.
@@ -512,6 +564,7 @@
 # is handed.
 - name: _safe_softmax(Tensor self, int dim, ScalarType? dtype=None) -> Tensor
   self: _softmax_backward_data(grad, result, dim, self.dtype())
+  result: "self_p.dim() == 0 ? zeros_like(result) : result * (self_t.to(result.dtype()) - sum(result * self_t.to(result.dtype()), {dim}, true))"
 
 - name: nll_loss(Tensor self, Tensor target, Tensor? weight=None, int reduction=1, int ignore_index=-100) -> Tensor
   self: nll_loss_backward(grad, self, target, weight, reduction, ignore_index, std::get<1>(nll_loss_forward(self, target, weight, reduction, ignore_index)))
@@ -579,15 +632,19 @@
 
 - name: avg_pool2d(Tensor input, int[] kernel_size, int[] stride=[], int[] padding=[], bool ceil_mode=false, bool count_include_pad=true, int? divisor_override=None) -> Tensor
   input: avg_pool2d_backward(grad, input, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override)
+  result: auto_linear
 
 - name: avg_pool3d(Tensor input, int[] kernel_size, int[] stride=[], int[] padding=[], bool ceil_mode=false, bool count_include_pad=true, int? divisor_override=None) -> Tensor
   input: avg_pool3d_backward(grad, input, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override)
+  result: auto_linear
 
 - name: adaptive_avg_pool3d(Tensor input, int[] output_size) -> Tensor
   input: adaptive_avg_pool3d_backward(grad, input)
+  result: auto_linear
 
 - name: adaptive_avg_pool2d(Tensor input, int[] output_size) -> Tensor
   input: adaptive_avg_pool2d_backward_any(grad, input)
+  result: auto_linear
 
 # backward scatters onto the saved indices instead of recomputing the argmax.
 - name: adaptive_max_pool2d_with_indices(Tensor input, int[] output_size) -> (Tensor output, Tensor indices)
@@ -609,9 +666,11 @@
 # therefore not differentiable.
 - name: max_unpool2d(Tensor self, Tensor indices, int[] output_size) -> Tensor
   self: max_unpool2d_backward(grad, indices, output_size)
+  result: auto_linear
 
 - name: max_unpool3d(Tensor self, Tensor indices, int[] output_size, int[] stride, int[] padding) -> Tensor
   self: max_unpool3d_backward(grad, indices, output_size)
+  result: auto_linear
 
 # The backward kernels of the pooling family are linear in grad_output and read
 # the forward input only for its shape or through the argmax indices, so their
@@ -634,10 +693,12 @@
 - name: avg_pool2d_backward(Tensor grad_output, Tensor input, int[] kernel_size, int[] stride=[], int[] padding=[], bool ceil_mode=false, bool count_include_pad=true, int? divisor_override=None) -> Tensor
   grad_output: avg_pool2d(grad, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override)
   input: zeros_like(input)
+  result: avg_pool2d_backward(grad_output_t, input_p, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override)
 
 - name: avg_pool3d_backward(Tensor grad_output, Tensor input, int[] kernel_size, int[] stride=[], int[] padding=[], bool ceil_mode=false, bool count_include_pad=true, int? divisor_override=None) -> Tensor
   grad_output: avg_pool3d(grad, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override)
   input: zeros_like(input)
+  result: avg_pool3d_backward(grad_output_t, input_p, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override)
 
 - name: adaptive_avg_pool2d_backward(Tensor grad_output, Tensor input) -> Tensor
   grad_output: adaptive_avg_pool2d(grad, trailing_extents(grad_output.shape(), 2))
@@ -671,9 +732,11 @@
 
 - name: max_unpool2d_backward(Tensor grad_output, Tensor indices, int[] output_size) -> Tensor
   grad_output: max_pool_scatter(grad, indices, output_size, 2)
+  result: auto_linear
 
 - name: max_unpool3d_backward(Tensor grad_output, Tensor indices, int[] output_size) -> Tensor
   grad_output: max_pool_scatter(grad, indices, output_size, 3)
+  result: auto_linear
 
 # corresponding *_backward with an output_mask selecting the needed result.
 # The masked-out slot is returned as zeros and never consumed.
@@ -749,6 +812,7 @@
 
 - name: constant_pad_nd(Tensor self, int[] pad, Scalar value=0) -> Tensor
   self: constant_pad_nd_backward(grad, pad)
+  result: constant_pad_nd(self_t, pad, Scalar(0))
 
 # Rank-generic convolution: one backward call per requested slot, with the
 # output mask narrowing the work to exactly that slot.
@@ -906,38 +970,47 @@
 # is the col2im kernel plus input-shape bookkeeping; same for col2im_backward.
 - name: im2col(Tensor self, int[] kernel_size, int[] dilation, int[] padding, int[] stride) -> Tensor
   self: im2col_backward(grad, self.shape(), kernel_size, dilation, padding, stride)
+  result: auto_linear
 
 - name: col2im(Tensor self, int[] output_size, int[] kernel_size, int[] dilation, int[] padding, int[] stride) -> Tensor
   self: col2im_backward(grad, self.shape(), output_size, kernel_size, dilation, padding, stride)
+  result: auto_linear
 
 - name: im2col_backward(Tensor grad_output, int[] input_size, int[] kernel_size, int[] dilation, int[] padding, int[] stride) -> Tensor
   grad_output: im2col(grad, kernel_size, dilation, padding, stride)
+  result: auto_linear
 
 - name: col2im_backward(Tensor grad_output, int[] input_size, int[] output_size, int[] kernel_size, int[] dilation, int[] padding, int[] stride) -> Tensor
   grad_output: col2im(grad, output_size, kernel_size, dilation, padding, stride)
+  result: auto_linear
 
 # Vision ROI / deformable operators. nms and box_iou are intentionally
 # non-differentiable and therefore have no entries here.
 - name: roi_align(Tensor input, Tensor rois, float spatial_scale, int pooled_height, int pooled_width, int sampling_ratio, bool aligned) -> Tensor
   input: roi_align_backward(grad, rois, spatial_scale, pooled_height, pooled_width, sampling_ratio, aligned, input.shape())
+  result: auto_linear
 
 - name: roi_pool(Tensor input, Tensor rois, float spatial_scale, int pooled_height, int pooled_width) -> Tensor
   input: roi_pool_backward(grad, input, rois, spatial_scale, pooled_height, pooled_width)
 
 - name: ps_roi_align(Tensor input, Tensor rois, float spatial_scale, int pooled_height, int pooled_width, int sampling_ratio) -> Tensor
   input: ps_roi_align_backward(grad, rois, spatial_scale, pooled_height, pooled_width, sampling_ratio, input.shape())
+  result: auto_linear
 
 - name: ps_roi_pool(Tensor input, Tensor rois, float spatial_scale, int pooled_height, int pooled_width) -> Tensor
   input: ps_roi_pool_backward(grad, rois, spatial_scale, pooled_height, pooled_width, input.shape())
+  result: auto_linear
 
 # roi_align and ps_roi_align are linear in the input, and their backward
 # kernels scatter with exactly the bilinear weights the forward gathers with,
 # so the backward differentiates in grad_output to the forward itself.
 - name: roi_align_backward(Tensor grad_output, Tensor rois, float spatial_scale, int pooled_height, int pooled_width, int sampling_ratio, bool aligned, int[] input_size) -> Tensor
   grad_output: roi_align(grad, rois, spatial_scale, pooled_height, pooled_width, sampling_ratio, aligned)
+  result: auto_linear
 
 - name: ps_roi_align_backward(Tensor grad_output, Tensor rois, float spatial_scale, int pooled_height, int pooled_width, int sampling_ratio, int[] input_size) -> Tensor
   grad_output: ps_roi_align(grad, rois, spatial_scale, pooled_height, pooled_width, sampling_ratio)
+  result: auto_linear
 
 # roi_pool's backward scatters each output gradient onto the bin's argmax
 # pixel, so it is linear in grad_output and constant in the input.  Its own
@@ -953,6 +1026,7 @@
 # which is the transpose of that averaging.
 - name: ps_roi_pool_backward(Tensor grad_output, Tensor rois, float spatial_scale, int pooled_height, int pooled_width, int[] input_size) -> Tensor
   grad_output: ps_roi_pool(grad, rois, spatial_scale, pooled_height, pooled_width)
+  result: auto_linear
 
 - name: deform_conv2d(Tensor input, Tensor weight, Tensor offset, Tensor mask, Tensor? bias, int[2] stride, int[2] padding, int[2] dilation, int groups, int offset_groups, bool use_mask) -> Tensor
   input: std::get<0>(deform_conv2d_backward(grad, input, weight, offset, mask, bias, stride, padding, dilation, groups, offset_groups, use_mask, {true, false, false, false, false}))
@@ -963,71 +1037,90 @@
 
 - name: reflection_pad_nd(Tensor self, int[] pad) -> Tensor
   self: reflection_pad_nd_backward(grad, self, pad)
+  result: auto_linear
 
 - name: replication_pad_nd(Tensor self, int[] pad) -> Tensor
   self: replication_pad_nd_backward(grad, self, pad)
+  result: auto_linear
 
 - name: reflection_pad1d(Tensor self, SymInt[2] padding) -> Tensor
   self: reflection_pad1d_backward(grad, self, padding)
+  result: auto_linear
 
 - name: reflection_pad2d(Tensor self, SymInt[4] padding) -> Tensor
   self: reflection_pad2d_backward(grad, self, padding)
+  result: auto_linear
 
 - name: reflection_pad3d(Tensor self, SymInt[6] padding) -> Tensor
   self: reflection_pad3d_backward(grad, self, padding)
+  result: auto_linear
 
 - name: replication_pad1d(Tensor self, SymInt[2] padding) -> Tensor
   self: replication_pad1d_backward(grad, self, padding)
+  result: auto_linear
 
 - name: replication_pad2d(Tensor self, SymInt[4] padding) -> Tensor
   self: replication_pad2d_backward(grad, self, padding)
+  result: auto_linear
 
 - name: replication_pad3d(Tensor self, SymInt[6] padding) -> Tensor
   self: replication_pad3d_backward(grad, self, padding)
+  result: auto_linear
 
 - name: circular_pad_nd(Tensor self, int[] pad) -> Tensor
   self: circular_pad_nd_backward(grad, self, pad)
+  result: auto_linear
 
 # Padding backward kernels are linear in grad_output and use self only for its
 # shape: the adjoint of cropping the padded gradient back is padding again.
 - name: reflection_pad_nd_backward(Tensor grad_output, Tensor self, int[] pad) -> Tensor
   grad_output: reflection_pad_nd(grad, pad)
   self: zeros_like(self)
+  result: reflection_pad_nd_backward(grad_output_t, self_p, pad)
 
 - name: replication_pad_nd_backward(Tensor grad_output, Tensor self, int[] pad) -> Tensor
   grad_output: replication_pad_nd(grad, pad)
   self: zeros_like(self)
+  result: replication_pad_nd_backward(grad_output_t, self_p, pad)
 
 - name: circular_pad_nd_backward(Tensor grad_output, Tensor self, int[] pad) -> Tensor
   grad_output: circular_pad_nd(grad, pad)
   self: zeros_like(self)
+  result: circular_pad_nd_backward(grad_output_t, self_p, pad)
 
 - name: constant_pad_nd_backward(Tensor grad_output, int[] pad) -> Tensor
   grad_output: constant_pad_nd(grad, pad, Scalar(0))
+  result: auto_linear
 
 - name: reflection_pad1d_backward(Tensor grad_output, Tensor self, SymInt[2] padding) -> Tensor
   grad_output: reflection_pad1d(grad, padding)
   self: zeros_like(self)
+  result: reflection_pad1d_backward(grad_output_t, self_p, padding)
 
 - name: replication_pad1d_backward(Tensor grad_output, Tensor self, SymInt[2] padding) -> Tensor
   grad_output: replication_pad1d(grad, padding)
   self: zeros_like(self)
+  result: replication_pad1d_backward(grad_output_t, self_p, padding)
 
 - name: reflection_pad2d_backward(Tensor grad_output, Tensor self, SymInt[4] padding) -> Tensor
   grad_output: reflection_pad2d(grad, padding)
   self: zeros_like(self)
+  result: reflection_pad2d_backward(grad_output_t, self_p, padding)
 
 - name: replication_pad2d_backward(Tensor grad_output, Tensor self, SymInt[4] padding) -> Tensor
   grad_output: replication_pad2d(grad, padding)
   self: zeros_like(self)
+  result: replication_pad2d_backward(grad_output_t, self_p, padding)
 
 - name: reflection_pad3d_backward(Tensor grad_output, Tensor self, SymInt[6] padding) -> Tensor
   grad_output: reflection_pad3d(grad, padding)
   self: zeros_like(self)
+  result: reflection_pad3d_backward(grad_output_t, self_p, padding)
 
 - name: replication_pad3d_backward(Tensor grad_output, Tensor self, SymInt[6] padding) -> Tensor
   grad_output: replication_pad3d(grad, padding)
   self: zeros_like(self)
+  result: replication_pad3d_backward(grad_output_t, self_p, padding)
 
 - name: sigmoid(Tensor self) -> Tensor
   self: sigmoid_backward(grad, result)
@@ -1035,6 +1128,7 @@
 
 - name: silu(Tensor self) -> Tensor
   self: silu_backward_recordable(grad, self)
+  result: auto_element_wise
 
 - name: tanh(Tensor self) -> Tensor
   self: tanh_backward(grad, result)
@@ -1043,15 +1137,18 @@
 - name: atan2(Tensor self, Tensor other) -> Tensor
   self: grad * other / (self * self + other * other)
   other: grad * -self / (self * self + other * other)
+  result: (-self_p * other_t + other_p * self_t) / (self_p.pow(2) + other_p.pow(2))
 
 - name: lerp(Tensor self, Tensor end, Scalar weight) -> Tensor
   self: grad * (Scalar(1) - weight)
   end: grad * weight
+  result: lerp(self_t, end_t, weight)
 
 - name: lerp.Tensor(Tensor self, Tensor end, Tensor weight) -> Tensor
   self: grad * (1 - weight)
   end: grad * weight
   weight: grad * (end - self)
+  result: lerp(self_t, end_t, weight_p) + weight_t * (end_p - self_p)
 
 - name: var(Tensor self, int correction=1) -> Tensor
   self: var_backward(grad, self, {}, correction, false)
@@ -1133,15 +1230,19 @@
 
 - name: gelu(Tensor self, str approximate="none") -> Tensor
   self: tensorplay::tpx::ops::gelu_backward(grad, self, approximate)
+  result: auto_element_wise
 
 - name: hardtanh(Tensor self, Scalar min_val=-1, Scalar max_val=1) -> Tensor
   self: hardtanh_backward(grad, self, min_val, max_val)
+  result: auto_element_wise
 
 - name: relu6(Tensor self) -> Tensor
   self: hardtanh_backward(grad, self, 0, 6)
+  result: auto_element_wise
 
 - name: hardswish(Tensor self) -> Tensor
   self: hardswish_backward(grad, self)
+  result: auto_element_wise
 
 - name: sec(Tensor self) -> Tensor
   self: grad * self.sec().conj() * self.tan().conj()
@@ -1162,12 +1263,15 @@
 - name: squared_difference(Tensor self, Tensor other) -> Tensor
   self: grad * 2 * (self - other).conj()
   other: grad * -2 * (self - other).conj()
+  result: 2 * (self_p - other_p) * (self_t - other_t)
 
 - name: swish(Tensor self) -> Tensor
   self: silu_backward_recordable(grad, self)
+  result: auto_element_wise
 
 - name: hardsigmoid(Tensor self) -> Tensor
   self: hardsigmoid_backward(grad, self)
+  result: auto_element_wise
 
 - name: matrix_exp(Tensor self) -> Tensor
   self: matrix_exp_backward(self, grad)
@@ -1225,6 +1329,7 @@
 
 - name: leaky_relu(Tensor self, Scalar negative_slope=0.01) -> Tensor
   self: leaky_relu_backward(grad, self, negative_slope, false)
+  result: auto_element_wise
 
 # Scalar upper=0.3333333333333333, bool training=False, bool inplace=False)
 - name: rrelu_with_noise(Tensor self, Tensor(b!) noise, Scalar lower=0.125, Scalar upper=0.3333333333333333, bool training=False, Generator? generator=None) -> Tensor
@@ -1245,23 +1350,29 @@
 # the numerically stable branch split (no exp overflow for large |self|).
 - name: log_sigmoid(Tensor self) -> Tensor
   self: log_sigmoid_backward(grad, self)
+  result: auto_element_wise
 
 - name: elu(Tensor self, Scalar alpha=1, Scalar scale=1, Scalar input_scale=1) -> Tensor
   self: elu_backward(grad, alpha, scale, input_scale, false, self)
+  result: auto_element_wise
 
 - name: celu(Tensor self, Scalar alpha=1.0) -> Tensor
   self: elu_backward(grad, alpha, 1, 1.0 / alpha.toDouble(), false, self)
+  result: auto_element_wise
 
 # generated node; TensorPlay always uses the finite kernel).
 - name: mish(Tensor self) -> Tensor
   self: mish_backward_recordable(grad, self)
+  result: auto_element_wise
 
 # through elu_backward(scale=lambda, alpha=lambda*alpha_, input_scale=1).
 - name: selu(Tensor self) -> Tensor
   self: elu_backward(grad, 1.6732632423543772848170429916717, 1.0507009873554804934193349852946, 1, false, self)
+  result: auto_element_wise
 
 - name: softplus(Tensor self, Scalar beta=1, Scalar threshold=20) -> Tensor
   self: softplus_backward(grad, self, beta, threshold)
+  result: auto_element_wise
 
 - name: glu(Tensor self, int dim=-1) -> Tensor
   self: glu_backward(grad, self, dim)
@@ -1335,81 +1446,106 @@
 
 - name: upsample_nearest1d(Tensor self, int[] output_size, float? scales=None) -> Tensor
   self: upsample_nearest1d_backward(grad, output_size, self.shape(), scales)
+  result: auto_linear
 
 - name: upsample_nearest2d(Tensor self, int[] output_size, float? scales_h=None, float? scales_w=None) -> Tensor
   self: upsample_nearest2d_backward(grad, output_size, self.shape(), scales_h, scales_w)
+  result: auto_linear
 
 - name: upsample_nearest3d(Tensor self, int[] output_size, float? scales_d=None, float? scales_h=None, float? scales_w=None) -> Tensor
   self: upsample_nearest3d_backward(grad, output_size, self.shape(), scales_d, scales_h, scales_w)
+  result: auto_linear
 
 - name: upsample_linear1d(Tensor self, int[] output_size, bool align_corners, float? scales=None) -> Tensor
   self: upsample_linear1d_backward(grad, output_size, self.shape(), align_corners, scales)
+  result: auto_linear
 
 - name: upsample_bilinear2d(Tensor self, int[] output_size, bool align_corners, float? scales_h=None, float? scales_w=None) -> Tensor
   self: upsample_bilinear2d_backward(grad, output_size, self.shape(), align_corners, scales_h, scales_w)
+  result: auto_linear
 
 - name: _upsample_bilinear2d_aa(Tensor self, SymInt[2] output_size, bool align_corners, float? scales_h=None, float? scales_w=None) -> Tensor
   self: _upsample_bilinear2d_aa_backward(grad, output_size, self.shape(), align_corners, scales_h, scales_w)
+  result: auto_linear
 
 - name: _upsample_bicubic2d_aa(Tensor self, SymInt[2] output_size, bool align_corners, float? scales_h=None, float? scales_w=None) -> Tensor
   self: _upsample_bicubic2d_aa_backward(grad, output_size, self.shape(), align_corners, scales_h, scales_w)
+  result: auto_linear
 
 - name: _upsample_nearest_exact1d(Tensor self, SymInt[1] output_size, float? scales=None) -> Tensor
   self: _upsample_nearest_exact1d_backward(grad, output_size, self.shape(), scales)
+  result: auto_linear
 
 - name: _upsample_nearest_exact2d(Tensor self, SymInt[2] output_size, float? scales_h=None, float? scales_w=None) -> Tensor
   self: _upsample_nearest_exact2d_backward(grad, output_size, self.shape(), scales_h, scales_w)
+  result: auto_linear
 
 - name: _upsample_nearest_exact3d(Tensor self, SymInt[3] output_size, float? scales_d=None, float? scales_h=None, float? scales_w=None) -> Tensor
   self: _upsample_nearest_exact3d_backward(grad, output_size, self.shape(), scales_d, scales_h, scales_w)
+  result: auto_linear
 
 - name: upsample_bicubic2d(Tensor self, int[] output_size, bool align_corners, float? scales_h=None, float? scales_w=None) -> Tensor
   self: upsample_bicubic2d_backward(grad, output_size, self.shape(), align_corners, scales_h, scales_w)
+  result: auto_linear
 
 - name: upsample_trilinear3d(Tensor self, int[] output_size, bool align_corners, float? scales_d=None, float? scales_h=None, float? scales_w=None) -> Tensor
   self: upsample_trilinear3d_backward(grad, output_size, self.shape(), align_corners, scales_d, scales_h, scales_w)
+  result: auto_linear
 
 # Upsampling backward kernels are linear in grad_output: the adjoint of the
 # backward (a sum over the output cells each input cell fed) is the forward
 # interpolation of the incoming gradient.
 - name: upsample_nearest1d_backward(Tensor grad_output, SymInt[1] output_size, SymInt[3] input_size, float? scales=None) -> Tensor
   grad_output: upsample_nearest1d(grad, output_size, scales)
+  result: auto_linear
 
 - name: upsample_nearest2d_backward(Tensor grad_output, SymInt[2] output_size, SymInt[4] input_size, float? scales_h=None, float? scales_w=None) -> Tensor
   grad_output: upsample_nearest2d(grad, output_size, scales_h, scales_w)
+  result: auto_linear
 
 - name: upsample_nearest3d_backward(Tensor grad_output, SymInt[3] output_size, SymInt[5] input_size, float? scales_d=None, float? scales_h=None, float? scales_w=None) -> Tensor
   grad_output: upsample_nearest3d(grad, output_size, scales_d, scales_h, scales_w)
+  result: auto_linear
 
 - name: _upsample_nearest_exact1d_backward(Tensor grad_output, SymInt[1] output_size, SymInt[3] input_size, float? scales=None) -> Tensor
   grad_output: _upsample_nearest_exact1d(grad, output_size, scales)
+  result: auto_linear
 
 - name: _upsample_nearest_exact2d_backward(Tensor grad_output, SymInt[2] output_size, SymInt[4] input_size, float? scales_h=None, float? scales_w=None) -> Tensor
   grad_output: _upsample_nearest_exact2d(grad, output_size, scales_h, scales_w)
+  result: auto_linear
 
 - name: _upsample_nearest_exact3d_backward(Tensor grad_output, SymInt[3] output_size, SymInt[5] input_size, float? scales_d=None, float? scales_h=None, float? scales_w=None) -> Tensor
   grad_output: _upsample_nearest_exact3d(grad, output_size, scales_d, scales_h, scales_w)
+  result: auto_linear
 
 - name: upsample_linear1d_backward(Tensor grad_output, SymInt[1] output_size, SymInt[3] input_size, bool align_corners, float? scales=None) -> Tensor
   grad_output: upsample_linear1d(grad, output_size, align_corners, scales)
+  result: auto_linear
 
 - name: upsample_bilinear2d_backward(Tensor grad_output, SymInt[2] output_size, SymInt[4] input_size, bool align_corners, float? scales_h=None, float? scales_w=None) -> Tensor
   grad_output: upsample_bilinear2d(grad, output_size, align_corners, scales_h, scales_w)
+  result: auto_linear
 
 - name: _upsample_bilinear2d_aa_backward(Tensor grad_output, SymInt[2] output_size, SymInt[4] input_size, bool align_corners, float? scales_h=None, float? scales_w=None) -> Tensor
   grad_output: _upsample_bilinear2d_aa(grad, output_size, align_corners, scales_h, scales_w)
+  result: auto_linear
 
 - name: upsample_bicubic2d_backward(Tensor grad_output, SymInt[2] output_size, SymInt[4] input_size, bool align_corners, float? scales_h=None, float? scales_w=None) -> Tensor
   grad_output: upsample_bicubic2d(grad, output_size, align_corners, scales_h, scales_w)
+  result: auto_linear
 
 - name: _upsample_bicubic2d_aa_backward(Tensor grad_output, SymInt[2] output_size, SymInt[4] input_size, bool align_corners, float? scales_h=None, float? scales_w=None) -> Tensor
   grad_output: _upsample_bicubic2d_aa(grad, output_size, align_corners, scales_h, scales_w)
+  result: auto_linear
 
 - name: upsample_trilinear3d_backward(Tensor grad_output, SymInt[3] output_size, SymInt[5] input_size, bool align_corners, float? scales_d=None, float? scales_h=None, float? scales_w=None) -> Tensor
   grad_output: upsample_trilinear3d(grad, output_size, align_corners, scales_d, scales_h, scales_w)
+  result: auto_linear
 
 - name: masked_fill(Tensor self, Tensor mask, Scalar value) -> Tensor
   self: masked_fill(grad, mask, 0)
+  result: masked_fill(self_t, mask, 0)
 
 # ===========================================================================
 # Tier-1 indexing/masking/scan autograd rules. Formulas follow
@@ -1420,34 +1556,42 @@
 - name: masked_fill.Tensor(Tensor self, Tensor mask, Tensor value) -> Tensor
   self: grad.masked_fill(mask, 0)
   value: sum(where(mask, grad, Scalar(0)))
+  result: masked_fill(self_t, mask, value_t)
 
 - name: tril(Tensor self, int diagonal=0) -> Tensor
   self: grad.tril(diagonal)
+  result: auto_linear
 
 - name: triu(Tensor self, int diagonal=0) -> Tensor
   self: grad.triu(diagonal)
+  result: auto_linear
 
 # cumsum_backward = grad.flip(dim).cumsum(dim).flip(dim)
 - name: cumsum(Tensor self, int dim, ScalarType? dtype=None) -> Tensor
   self: tensorplay::tpx::ops::flip(tensorplay::tpx::ops::cumsum(tensorplay::tpx::ops::flip(grad, {dim}), dim), {dim})
+  result: auto_linear
 
 # The gather gradient scatters into a zero-initialized input shape:
 # new_zeros(self.sizes()).scatter_add_(dim, index, grad)
 - name: gather(Tensor self, int dim, Tensor index) -> Tensor
   self: zeros_like(self).scatter_add(dim, index, grad)
+  result: auto_linear
 
 - name: scatter_add(Tensor self, int dim, Tensor index, Tensor src) -> Tensor
   self: grad
   src: grad.gather(dim, index)
+  result: scatter_add(self_t, dim, index, src_t)
 
 # index_select_backward composite: zeros(input_sizes).index_add(dim, index, grad)
 - name: index_select(Tensor self, int dim, Tensor index) -> Tensor
   self: zeros_like(self).index_add(dim, index, grad)
+  result: auto_linear
 
 # The source gradient gathers along the indexed dimension.
 - name: index_add(Tensor self, int dim, Tensor index, Tensor source) -> Tensor
   self: grad
   source: tensorplay::tpx::ops::index_select(grad, dim, index)
+  result: index_add(self_t, dim, index, source_t)
 
 # ===========================================================================
 # Tier 2-4 autograd rules. Formulas follow
@@ -1458,24 +1602,30 @@
 - name: rsub.Tensor(Tensor self, Tensor other, Scalar alpha=1) -> Tensor
   self: neg(grad) * alpha
   other: grad
+  result: other_t - maybe_multiply(self_t, alpha)
 
 - name: rsub.Scalar(Tensor self, Scalar other, Scalar alpha=1) -> Tensor
   self: neg(grad) * alpha
+  result: auto_element_wise
 
 # True division shares div's rules.
 - name: true_divide.Tensor(Tensor self, Tensor other) -> Tensor
   self: grad / other
   other: -(grad * result) / other
+  result: (self_t - other_t * result) / other_p
 
 - name: divide.Tensor(Tensor self, Tensor other) -> Tensor
   self: div_tensor_self_backward(grad, other, self.dtype())
   other: div_tensor_other_backward(grad, self, other)
+  result: (self_t - other_t * result) / other_p
 
 - name: divide.Scalar(Tensor self, Scalar other) -> Tensor
   self: grad / scalar_conj_if_complex(other)
+  result: self_t / other
 
 - name: true_divide.Scalar(Tensor self, Scalar other) -> Tensor
   self: grad / scalar_conj_if_complex(other)
+  result: self_t / other
 
 # A rounded quotient is locally constant, so the mode-taking overloads only
 # carry a gradient when no mode was given.
@@ -1496,18 +1646,22 @@
 - name: subtract.Tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor
   self: grad
   other: maybe_multiply(grad.neg(), alpha)
+  result: self_t - maybe_multiply(other_t, alpha)
 
 - name: subtract.Scalar(Tensor self, Scalar other, Scalar alpha=1) -> Tensor
   self: grad
+  result: auto_element_wise
 
 # The divisor moves the result by one whole multiple per unit step, and the
 # multiple is the floored (remainder) or truncated (fmod) quotient.
 - name: remainder.Tensor(Tensor self, Tensor other) -> Tensor
   self: grad
   other: -(grad * floor(self / other))
+  result: self_t - other_t * floor(self_p / other_p)
 
 - name: remainder.Scalar(Tensor self, Scalar other) -> Tensor
   self: grad
+  result: auto_element_wise
 
 # The floored quotient is a step function of both operands: locally constant
 # everywhere it is defined, so both gradients are zero (same convention as
@@ -1518,43 +1672,54 @@
 
 - name: floor_divide.Scalar(Tensor self, Scalar other) -> Tensor
   self: zeros_like(grad)
+  result: auto_element_wise
 
 - name: fmod.Scalar(Tensor self, Scalar other) -> Tensor
   self: grad
+  result: auto_element_wise
 
 # copysign transplants a sign and nothing else, so the gradient comes back
 # with whichever sign the result took.
 - name: copysign.Tensor(Tensor self, Tensor other) -> Tensor
   self: copysign_tensor_self_backward(grad, self, result)
   other: zeros_like(other)
+  result: copysign_tensor_self_backward(self_t, self_p, result)
 
 - name: copysign.Scalar(Tensor self, Scalar other) -> Tensor
   self: copysign_tensor_self_backward(grad, self, result)
+  result: auto_element_wise
 
 - name: multiply.Tensor(Tensor self, Tensor other) -> Tensor
   self: mul_tensor_backward(grad, other, self.dtype())
   other: mul_tensor_backward(grad, self, other.dtype())
+  result: other_t * self_p + self_t * other_p
 
 - name: multiply.Scalar(Tensor self, Scalar other) -> Tensor
   self: grad * scalar_conj_if_complex(other)
+  result: self_t * other
 
 - name: negative(Tensor self) -> Tensor
   self: -grad
+  result: auto_element_wise
 
 - name: positive(Tensor self) -> Tensor
   self: grad
+  result: auto_element_wise
 
 # fmod: d/dother = -grad * trunc(self/other)
 - name: fmod.Tensor(Tensor self, Tensor other) -> Tensor
   self: grad
   other: -(trunc(self / other) * grad)
+  result: self_t - other_t * trunc(self_p / other_p)
 
 # Reciprocal: -grad / self^2
 - name: reciprocal(Tensor self) -> Tensor
   self: -grad * (result * result).conj()
+  result: auto_element_wise
 
 - name: exp2(Tensor self) -> Tensor
   self: grad * (result.conj() * 0.6931471805599453)
+  result: auto_element_wise
 
 - name: xlogy(Tensor self, Tensor other) -> Tensor
   self: where(logical_and(eq(self, 0), le(other, 0)), zeros_like(grad), xlogy(grad, other))
@@ -1568,28 +1733,35 @@
 - name: logaddexp(Tensor self, Tensor other) -> Tensor
   self: grad * sigmoid(self - other)
   other: grad * sigmoid(other - self)
+  result: self_t * sigmoid(self_p - other_p) + other_t * sigmoid(other_p - self_p)
 
 - name: hypot(Tensor self, Tensor other) -> Tensor
   self: grad * self / result
   other: grad * other / result
+  result: self_t * self_p / result + other_t * other_p / result
 
 - name: deg2rad(Tensor self) -> Tensor
   self: grad * 0.01745329251994329577
+  result: auto_element_wise
 
 - name: rad2deg(Tensor self) -> Tensor
   self: grad * 57.29577951308232087680
+  result: auto_element_wise
 
 # shrink_backward_kernel ((self >= -lambd && self <= lambd) ? 0 : grad),
 # exposed here as the native hardshrink_backward / softshrink_backward ops.
 - name: hardshrink(Tensor self, Scalar lambd=0.5) -> Tensor
   self: hardshrink_backward(grad, self, lambd)
+  result: auto_element_wise
 
 - name: softshrink(Tensor self, Scalar lambd=0.5) -> Tensor
   self: softshrink_backward(grad, self, lambd)
+  result: auto_element_wise
 
 # threshold_backward(grad, self, threshold) uses the same threshold rule.
 - name: threshold(Tensor self, Scalar threshold, Scalar value) -> Tensor
   self: threshold_backward(grad, self, threshold)
+  result: auto_element_wise
 
 - name: clamp_min.Scalar(Tensor self, Scalar min) -> Tensor
   self: grad * (self >= min)
@@ -1602,22 +1774,27 @@
 - name: clamp_min.Tensor(Tensor self, Tensor min) -> Tensor
   self: where(self < min, zeros_like(grad), where(eq(self, min), grad / 2, grad))
   min: where(self > min, zeros_like(grad), where(eq(self, min), grad / 2, grad))
+  result: where(eq(self_p, min_p), (self_t + min_t) / 2, where(gt(self_p, min_p), self_t, min_t))
 
 - name: clamp_max.Tensor(Tensor self, Tensor max) -> Tensor
   self: where(self > max, zeros_like(grad), where(eq(self, max), grad / 2, grad))
   max: where(self < max, zeros_like(grad), where(eq(self, max), grad / 2, grad))
+  result: where(eq(self_p, max_p), (self_t + max_t) / 2, where(lt(self_p, max_p), self_t, max_t))
 
 # Flip is an involution.
 # Pixel shuffle and unshuffle are inverses of each other.
 - name: pixel_shuffle(Tensor self, int upscale_factor) -> Tensor
   self: tensorplay::tpx::ops::pixel_unshuffle(grad, upscale_factor)
+  result: auto_linear
 
 - name: pixel_unshuffle(Tensor self, int downscale_factor) -> Tensor
   self: tensorplay::tpx::ops::pixel_shuffle(grad, downscale_factor)
+  result: auto_linear
 
 # Log-sum-exp uses normalized exponential weights.
 - name: logsumexp(Tensor self, int[1] dim, bool keepdim=false) -> Tensor
   self: logsumexp_backward(grad, self, result, dim, keepdim)
+  result: "self_p.dim() == 0 ? self_t : sum(logsumexp_backward(ones_like(result), self_p, result, dim, keepdim) * self_t, dim, keepdim)"
 
 # ===========================================================================
 # Tier 5 autograd rules (only formulas expressible with native ops; linalg
@@ -1627,10 +1804,12 @@
 # ComplexHelper: conj is its own inverse on the gradient.
 - name: conj(Tensor self) -> Tensor
   self: grad.conj()
+  result: auto_linear
 
 # adjoint is transpose(-2,-1) composed with conj; both are self-inverse on
 - name: adjoint(Tensor self) -> Tensor
   self: grad.adjoint()
+  result: auto_linear
 
 # polar(r, theta) = r * exp(i*theta).  For real perturbations d(r, theta) the
 # differential is dr*(cos(theta) + i*sin(theta)) + dtheta*r*(-sin(theta) + i*cos(theta)).
@@ -1738,27 +1917,35 @@
 # ===========================================================================
 - name: fft_fft2(Tensor self, int[]? s=None, int[] dim=[-2,-1], str norm="backward") -> Tensor
   self: tensorplay::tpx::ops::fft_fft2_backward(grad, self, s, dim, norm)
+  result: auto_linear
 
 - name: fft_ifft2(Tensor self, int[]? s=None, int[] dim=[-2,-1], str norm="backward") -> Tensor
   self: tensorplay::tpx::ops::fft_ifft2_backward(grad, self, s, dim, norm)
+  result: auto_linear
 
 - name: fft_rfft2(Tensor self, int[]? s=None, int[] dim=[-2,-1], str norm="backward") -> Tensor
   self: tensorplay::tpx::ops::fft_rfft2_backward(grad, self, s, dim, norm)
+  result: auto_linear
 
 - name: fft_irfft2(Tensor self, int[]? s=None, int[] dim=[-2,-1], str norm="backward") -> Tensor
   self: tensorplay::tpx::ops::fft_irfft2_backward(grad, self, s, dim, norm)
+  result: auto_linear
 
 - name: fft_fft(Tensor self, SymInt n=-1, int dim=-1, str norm="backward") -> Tensor
   self: tensorplay::tpx::ops::fft_fft_backward(grad, self, dim, norm)
+  result: auto_linear
 
 - name: fft_ifft(Tensor self, SymInt n=-1, int dim=-1, str norm="backward") -> Tensor
   self: tensorplay::tpx::ops::fft_ifft_backward(grad, self, dim, norm)
+  result: auto_linear
 
 - name: fft_rfft(Tensor self, SymInt n=-1, int dim=-1, str norm="backward") -> Tensor
   self: tensorplay::tpx::ops::fft_rfft_backward(grad, self, dim, norm, n)
+  result: auto_linear
 
 - name: fft_irfft(Tensor self, SymInt n=-1, int dim=-1, str norm="backward") -> Tensor
   self: tensorplay::tpx::ops::fft_irfft_backward(grad, self, dim, norm)
+  result: auto_linear
 
 # Each spectral backward kernel applies the adjoint of its transform and is
 # linear in the incoming gradient, so differentiating it applies the
@@ -1825,20 +2012,25 @@
 
 - name: flip(Tensor self, int[] dims=[]) -> Tensor
   self: tensorplay::tpx::ops::flip(grad, dims)
+  result: auto_linear
 
 # Quarter rotations reverse by rotating in the opposite direction:
 # differentiates as grad.rot90(-k, dims).
 - name: rot90(Tensor self, int k=1, int[] dims=[0,1]) -> Tensor
   self: tensorplay::tpx::ops::rot90(grad, -k, dims)
+  result: auto_linear
 
 - name: log10(Tensor self) -> Tensor
   self: grad / self * 0.43429448190325176
+  result: auto_element_wise
 
 - name: log1p(Tensor self) -> Tensor
   self: log1p_backward(grad, self)
+  result: auto_element_wise
 
 - name: frac(Tensor self) -> Tensor
   self: grad
+  result: auto_element_wise
 
 - name: diff(Tensor self, int n=1, int dim=-1, Tensor? prepend=None, Tensor? append=None) -> Tensor
   self: tensorplay::tpx::ops::neg(grad)
@@ -1851,44 +2043,57 @@
 
 - name: sinh(Tensor self) -> Tensor
   self: grad * self.cosh().conj()
+  result: auto_element_wise
 
 # (去 .conj() 复数分支;M_2_SQRTPI/M_LN2 常量内联为数值)。
 
 - name: acos(Tensor self) -> Tensor
   self: grad * -((-self * self + 1).rsqrt()).conj()
+  result: auto_element_wise
 
 - name: asin(Tensor self) -> Tensor
   self: grad * (-self * self + 1).rsqrt().conj()
+  result: auto_element_wise
 
 - name: atan(Tensor self) -> Tensor
   self: grad / (self * self + 1).conj()
+  result: auto_element_wise
 
 - name: tan(Tensor self) -> Tensor
   self: grad * (1 + result.pow(2)).conj()
+  result: auto_element_wise
 
 - name: erf(Tensor self) -> Tensor
   self: 1.1283791670205586 * exp(-(self.pow(2))) * grad
+  result: auto_element_wise
 
 - name: erfc(Tensor self) -> Tensor
   self: -1.1283791670205586 * exp(-(self.pow(2))) * grad
+  result: auto_element_wise
 
 - name: lgamma(Tensor self) -> Tensor
   self: grad * digamma(self)
+  result: auto_element_wise
 
 - name: log2(Tensor self) -> Tensor
   self: grad / (self.conj() * 0.6931471805599453)
+  result: auto_element_wise
 
 - name: cosh(Tensor self) -> Tensor
   self: grad * self.sinh().conj()
+  result: auto_element_wise
 
 - name: asinh(Tensor self) -> Tensor
   self: grad * (self.pow(2) + 1).rsqrt().conj()
+  result: auto_element_wise
 
 - name: acosh(Tensor self) -> Tensor
   self: acosh_backward(grad, self)
+  result: auto_element_wise
 
 - name: atanh(Tensor self) -> Tensor
   self: grad * 1 / (1 - self.pow(2)).conj()
+  result: auto_element_wise
 
 # In-place arc variants reuse the out-of-place formula.  The saved `self` is
 # captured before the mutation (gen_tpx hoists a clone,
@@ -1914,9 +2119,11 @@
 
 - name: logit(Tensor self, Scalar? eps=None) -> Tensor
   self: logit_backward_recordable(grad, self, eps)
+  result: auto_element_wise
 
 - name: expm1(Tensor self) -> Tensor
   self: grad * (result.conj() + 1)
+  result: auto_element_wise
 
 - name: angle(Tensor self) -> Tensor
   self: angle_backward(grad, self)
@@ -1925,11 +2132,13 @@
 - name: complex(Tensor real, Tensor imag) -> Tensor
   real: grad.real()
   imag: grad.imag()
+  result: complex(real_t, imag_t)
 
 # conjugated Jacobians.
 - name: pow.Tensor_Tensor(Tensor self, Tensor exponent) -> Tensor
   self: pow_backward_self(grad, self, exponent)
   exponent: pow_backward_exponent(grad, self, exponent, result)
+  result: (pow_backward_self(self_t.conj(), self_p, exponent_p) + pow_backward_exponent(exponent_t.conj(), self_p, exponent_p, result)).conj()
 
 # float_power shares pow's derivatives: the widening detour computes the
 # value in double and narrows the gradients back to the operand's width.
@@ -1950,12 +2159,14 @@
 # A number raised to a tensor: only the exponent carries a gradient.
 - name: pow.Scalar(Scalar self, Tensor exponent) -> Tensor
   exponent: pow_backward_exponent(grad, self, exponent, result)
+  result: auto_element_wise
 
 # self * 2^other: the value is scaled by the same power of two, and the
 # exponent moves the result by the result itself times ln 2.
 - name: ldexp(Tensor self, Tensor other) -> Tensor
   self: ldexp(grad, other)
   other: grad * result * 0.6931471805599453
+  result: ldexp(self_t, other_p) + other_t * result * 0.6931471805599453
 
 # The lower incomplete gamma function and its complement are differentiated
 # in their second argument only.
@@ -1990,13 +2201,16 @@
 
 - name: repeat(Tensor self, int[] repeats) -> Tensor
   self: repeat_backward_symint(grad, repeats, self.sym_sizes())
+  result: auto_linear
 
 - name: fill.Scalar(Tensor self, Scalar value) -> Tensor
   self: tensorplay::tpx::ops::zeros_like(grad)
+  result: zeros_like(self_t)
 
 - name: fill.Tensor(Tensor self, Tensor value) -> Tensor
   self: tensorplay::tpx::ops::zeros_like(grad)
   value: grad.sum()
+  result: fill(self_t, value_t)
 
 # Trapezoid family: weights w_j = dx * [0.5, 1, ..., 1, 0.5] for the sum
 # form (x form uses coordinate differences); the cumulative form backprops a
@@ -2053,16 +2267,20 @@
 - name: scatter.src(Tensor self, int dim, Tensor index, Tensor src) -> Tensor
   self: scatter(grad, dim, index, Scalar(0))
   src: gather(grad, dim, index)
+  result: scatter(self_t, dim, index, src_t)
 
 - name: scatter.value(Tensor self, int dim, Tensor index, Scalar value) -> Tensor
   self: scatter(grad, dim, index, Scalar(0))
+  result: scatter(self_t, dim, index, Scalar(0))
 
 - name: index_copy(Tensor self, int dim, Tensor index, Tensor source) -> Tensor
   self: index_fill(grad, dim, index, Scalar(0))
   source: index_select(grad, dim, index)
+  result: index_copy(self_t, dim, index, source_t)
 
 - name: index_fill.Scalar(Tensor self, int dim, Tensor index, Scalar value) -> Tensor
   self: index_fill(grad, dim, index, Scalar(0))
+  result: index_fill(self_t, dim, index, Scalar(0))
 
 - name: index_fill.Tensor(Tensor self, int dim, Tensor index, Tensor value) -> Tensor
   self: index_fill(grad, dim, index, Scalar(0))
@@ -2070,13 +2288,16 @@
 
 - name: take(Tensor self, Tensor index) -> Tensor
   self: take_backward(grad, self, index)
+  result: auto_linear
 
 - name: masked_select(Tensor self, Tensor mask) -> Tensor
   self: masked_select_backward(grad, self, mask)
+  result: auto_linear
 
 - name: masked_scatter(Tensor self, Tensor mask, Tensor source) -> Tensor
   self: masked_fill(grad, mask, Scalar(0))
   source: masked_scatter_backward(grad, mask, source.shape())
+  result: masked_scatter(self_t, mask, source_t)
 
 - name: masked_scatter_backward(Tensor grad_output, Tensor mask, SymInt[] sizes) -> Tensor
   grad_output: zeros_like(grad_output).masked_scatter(mask, grad)
@@ -2086,21 +2307,26 @@
 
 - name: diag_embed(Tensor self, int offset=0, int dim1=0, int dim2=1) -> Tensor
   self: diagonal(grad, offset, dim1, dim2)
+  result: auto_linear
 
 - name: channel_shuffle(Tensor self, int groups) -> Tensor
   self: channel_shuffle(grad, grad.size(1) / groups)
+  result: auto_linear
 
 - name: select_scatter(Tensor self, Tensor src, int dim, int index) -> Tensor
   self: select_scatter(grad, zeros_like(src), dim, index)
   src: select(grad, dim, index)
+  result: auto_linear
 
 - name: slice_scatter(Tensor self, Tensor src, int dim=0, int? start=None, int? end=None, int step=1) -> Tensor
   self: slice_scatter(grad, zeros_like(src), dim, start, end, step)
   src: slice(grad, dim, start, end, step)
+  result: auto_linear
 
 - name: diagonal_scatter(Tensor self, Tensor src, int offset=0, int dim1=0, int dim2=1) -> Tensor
   self: diagonal_scatter(grad, zeros_like(src), offset, dim1, dim2)
   src: diagonal(grad, offset, dim1, dim2)
+  result: auto_linear
 
 # --- blas-family: beta/alpha elide via
 # maybe_multiply. ------------------------------------------------------------
@@ -2109,79 +2335,100 @@
   self: maybe_multiply(grad, beta)
   batch1: maybe_multiply(bmm(expand(unsqueeze(grad, 0), {batch1.size(0), batch1.size(1), batch2.size(2)}), transpose(batch2, 1, 2)), alpha)
   batch2: maybe_multiply(bmm(transpose(batch1, 1, 2), expand(unsqueeze(grad, 0), {batch1.size(0), batch1.size(1), batch2.size(2)})), alpha)
+  result: maybe_multiply(self_t, beta) + maybe_multiply(sum(bmm(batch1_t, batch2_p), {0}), alpha) + maybe_multiply(sum(bmm(batch1_p, batch2_t), {0}), alpha)
 
 - name: addmv(Tensor self, Tensor mat, Tensor vec, *, Scalar beta=1, Scalar alpha=1) -> Tensor
   self: maybe_multiply(grad, beta)
   mat: maybe_multiply(outer(grad, vec), alpha)
   vec: maybe_multiply(mv(t(mat), grad), alpha)
+  result: maybe_multiply(self_t, beta) + maybe_multiply(mv(mat_t, vec_p), alpha) + maybe_multiply(mv(mat_p, vec_t), alpha)
 
 - name: addr(Tensor self, Tensor vec1, Tensor vec2, *, Scalar beta=1, Scalar alpha=1) -> Tensor
   self: maybe_multiply(grad, beta)
   vec1: maybe_multiply(mv(grad, vec2), alpha)
   vec2: maybe_multiply(mv(t(grad), vec1), alpha)
+  result: maybe_multiply(self_t, beta) + maybe_multiply(outer(vec1_t, vec2_p), alpha) + maybe_multiply(outer(vec1_p, vec2_t), alpha)
 
 # --- pointwise / special ----------------------------------------------------
 
 - name: logaddexp2(Tensor self, Tensor other) -> Tensor
   self: grad * sigmoid((self - other) * 0.6931471805599453)
   other: grad * sigmoid((other - self) * 0.6931471805599453)
+  result: self_t * sigmoid((self_p - other_p) * 0.6931471805599453) + other_t * sigmoid((other_p - self_p) * 0.6931471805599453)
 
 - name: nan_to_num(Tensor self, Scalar nan=0.0, Scalar? posinf=None, Scalar? neginf=None) -> Tensor
   self: grad * isfinite(self).to(grad.dtype())
+  result: auto_element_wise
 
 - name: sinc(Tensor self) -> Tensor
   self: sinc_backward(grad, self)
+  result: auto_element_wise
 
 - name: erfinv(Tensor self) -> Tensor
   self: 0.886226925452758 * exp(erfinv(self).pow(2)) * grad
+  result: auto_element_wise
 
 - name: digamma(Tensor self) -> Tensor
   self: grad * polygamma(1, self)
+  result: auto_element_wise
 
 - name: polygamma(int n, Tensor self) -> Tensor
   self: grad * polygamma(n + 1, self)
+  result: auto_element_wise
 
 - name: i0(Tensor self) -> Tensor
   self: grad * i1(self)
+  result: auto_element_wise
 
 - name: modified_bessel_i0(Tensor self) -> Tensor
   self: grad * modified_bessel_i1(self)
+  result: auto_element_wise
 
 # The exponentially scaled e^-|x| I0(x) differentiates to e^-|x| I1(x) minus
 # sgn(x) times itself.  The first-order functions divide by x, whose 0/0 at the
 # origin the helpers replace by the finite limit.
 - name: i0e(Tensor self) -> Tensor
   self: grad * (i1e(self) - sgn(self) * result)
+  result: auto_element_wise
 
 - name: i1(Tensor self) -> Tensor
   self: i1_backward(grad, self, result)
+  result: auto_element_wise
 
 - name: i1e(Tensor self) -> Tensor
   self: i1e_backward(grad, self, result)
+  result: auto_element_wise
 
 - name: modified_bessel_i1(Tensor self) -> Tensor
   self: i1_backward(grad, self, result)
+  result: auto_element_wise
 
 # K0' = -K1 and K1' = -(K0 + K1 / x).
 - name: modified_bessel_k0(Tensor self) -> Tensor
   self: grad * -modified_bessel_k1(self)
+  result: auto_element_wise
 
 - name: modified_bessel_k1(Tensor self) -> Tensor
   self: grad * -(modified_bessel_k0(self) + result * reciprocal(self))
+  result: auto_element_wise
 
 # J0' = -J1 and Y0' = -Y1; the first-order functions follow J1' = J0 - J1 / x
 # and Y1' = Y0 - Y1 / x.
 - name: bessel_j0(Tensor self) -> Tensor
   self: grad * -bessel_j1(self)
+  result: auto_element_wise
 
 - name: bessel_j1(Tensor self) -> Tensor
   self: bessel_j1_backward(grad, self, result)
+  result: auto_element_wise
 
 - name: bessel_y0(Tensor self) -> Tensor
   self: grad * -bessel_y1(self)
+  result: auto_element_wise
 
 - name: bessel_y1(Tensor self) -> Tensor
   self: bessel_y1_backward(grad, self, result)
+  result: auto_element_wise
 
 # d/dq zeta(s, q) = -s zeta(s + 1, q); the order s has no closed-form
 # derivative.
@@ -2202,22 +2449,27 @@
 # d/dx exp(x^2)erfc(x) = 2x*erfcx(x) - 2/sqrt(pi)
 - name: erfcx(Tensor self) -> Tensor
   self: (2.0 * self * result - 1.1283791670955126) * grad
+  result: auto_element_wise
 
 # The normal density 1/sqrt(2*pi) * exp(-x^2/2) is the derivative of ndtr;
 # log_ndtr differentiates to that density divided by ndtr, and `result` is
 # already its logarithm.
 - name: ndtr(Tensor self) -> Tensor
   self: grad * 0.3989422804014327 * exp(-0.5 * self * self)
+  result: auto_element_wise
 
 - name: log_ndtr(Tensor self) -> Tensor
   self: grad * 0.3989422804014327 * exp(-0.5 * self * self - result)
+  result: auto_element_wise
 
 # Inverse-function rule: 1 / phi(ndtri(y)) = sqrt(2*pi) * exp(ndtri(y)^2/2).
 - name: ndtri(Tensor self) -> Tensor
   self: grad * 2.5066282746310002 * exp(0.5 * result * result)
+  result: auto_element_wise
 
 - name: entr(Tensor self) -> Tensor
   self: grad * (-(1 + log(self)))
+  result: auto_element_wise
 
 - name: sgn(Tensor self) -> Tensor
   self: where(eq(self.abs(), 0), zeros_like(grad), (grad - (result * result) * grad.conj()) / (2 * self.abs()))
@@ -2225,6 +2477,7 @@
 - name: nextafter(Tensor self, Tensor other) -> Tensor
   self: where(ne(self, other), grad, zeros_like(grad))
   other: zeros_like(other)
+  result: where(ne(self_p, other_p), self_t, zeros_like(self_t))
 
 # --- reductions ------------------------------------------------------------
 
@@ -2308,10 +2561,12 @@
 
 - name: trace(Tensor self) -> Tensor
   self: trace_backward(grad, self.shape())
+  result: auto_linear
 
 - name: vdot(Tensor self, Tensor other) -> Tensor
   self: grad * other
   other: grad * self
+  result: vdot(self_t, other_p) + vdot(self_p, other_t)
 
 - name: dist(Tensor self, Tensor other, Scalar p=2) -> Tensor
   self: norm_backward(grad, self - other, p, result)
@@ -2498,6 +2753,7 @@
   i1: std::get<0>(_trilinear_backward(grad, i1, i2, i3, expand1, expand2, expand3, sumdim, {true, false, false}))
   i2: std::get<1>(_trilinear_backward(grad, i1, i2, i3, expand1, expand2, expand3, sumdim, {false, true, false}))
   i3: std::get<2>(_trilinear_backward(grad, i1, i2, i3, expand1, expand2, expand3, sumdim, {false, false, true}))
+  result: _trilinear(i1_t, i2_p, i3_p, expand1, expand2, expand3, sumdim, unroll_dim) + _trilinear(i1_p, i2_t, i3_p, expand1, expand2, expand3, sumdim, unroll_dim) + _trilinear(i1_p, i2_p, i3_t, expand1, expand2, expand3, sumdim, unroll_dim)
 
 # ---------------------------------------------------------------------------
 # Sparse ops
@@ -2548,24 +2804,75 @@
   mat2: 'maybe_multiply(std::get<1>(_sparse_mm_reduce_impl_backward(mat1.is_sparse_csr() ? mat1 : mat1.to_sparse_csr(), grad, mat2, "sum", Tensor(), grad_input_mask)), alpha)'
 
 # sampled_addmm evaluates the dense product only on the stored coordinates;
-# the dense mat2 gradient therefore uses the densified output gradient and the
-# sparse pattern only shapes the seed (``self``) and mat1 row masks.
+# mat1 and mat2 gradients project the incoming gradient onto self's sparsity
+# pattern and evaluate sparse-dense SpMM without materializing a dense M x N
+# matrix.
 - name: sparse_sampled_addmm(Tensor self, Tensor mat1, Tensor mat2, *, Scalar beta, Scalar alpha) -> Tensor
-  self: maybe_multiply(grad, beta)
-  mat1: maybe_multiply(grad.to_dense().mm(mat2.t()), alpha)
-  mat2: maybe_multiply(mat1.t().mm(grad.to_dense()), alpha)
+  self: maybe_multiply(grad, scalar_conj_if_complex(beta))
+  mat1: sparse_sampled_addmm_backward_mat1(grad, self, mat2, alpha)
+  mat2: sparse_sampled_addmm_backward_mat2(grad, self, mat1, alpha)
 
-# Layout conversions are linear: a dense source receives the densified
-# gradient, a CSR source's gradient is converted back to CSR and a COO
-# source's gradient already has the target layout.
+# Layout conversions are linear: convert the incoming gradient back to the
+# source tensor's layout (strided, COO, CSR, CSC, BSR, or BSC).
 - name: to_sparse_csr(Tensor self) -> Tensor
-  self: 'self.is_sparse() ? grad.to_sparse() : grad.to_dense()'
+  self: to_sparse_backward(grad, self)
+
+- name: _to_sparse_csr(Tensor self, int? dense_dim=None) -> Tensor
+  self: to_sparse_backward(grad, self)
 
 - name: to_sparse(Tensor self) -> Tensor
-  self: 'self.is_sparse() ? (self.is_sparse_csr() ? grad.to_sparse_csr() : grad) : grad.to_dense()'
+  self: to_sparse_backward(grad, self)
 
 - name: to_sparse.sparse_dim(Tensor self, int sparse_dim) -> Tensor
-  self: 'self.is_sparse() ? (self.is_sparse_csr() ? grad.to_sparse_csr() : grad) : grad.to_dense()'
+  self: to_sparse_backward(grad, self)
+
+- name: _to_sparse.sparse_dim(Tensor self, int sparse_dim) -> Tensor
+  self: to_sparse_backward(grad, self)
+
+- name: _to_sparse(Tensor self, *, Layout? layout=None, int[2]? blocksize=None, int? dense_dim=None) -> Tensor
+  self: to_sparse_backward(grad, self)
+
+- name: to_sparse_csc(Tensor self, int? dense_dim=None) -> Tensor
+  self: to_sparse_backward(grad, self)
+
+- name: _to_sparse_csc(Tensor self, int? dense_dim=None) -> Tensor
+  self: to_sparse_backward(grad, self)
+
+- name: to_sparse_bsr(Tensor self, int[2] blocksize, int? dense_dim=None) -> Tensor
+  self: to_sparse_backward(grad, self)
+
+- name: _to_sparse_bsr(Tensor self, int[2] blocksize, int? dense_dim=None) -> Tensor
+  self: to_sparse_backward(grad, self)
+
+- name: to_sparse_bsc(Tensor self, int[2] blocksize, int? dense_dim=None) -> Tensor
+  self: to_sparse_backward(grad, self)
+
+- name: _to_sparse_bsc(Tensor self, int[2] blocksize, int? dense_dim=None) -> Tensor
+  self: to_sparse_backward(grad, self)
+
+- name: sparse_mask(Tensor self, Tensor mask) -> Tensor
+  self: sparse_mask_backward(grad, self, mask)
+  mask: non_differentiable
+
+- name: _sparse_sparse_matmul(Tensor self, Tensor other) -> Tensor
+  self: sparse_sparse_matmul_backward(grad, self, other, 0)
+  other: sparse_sparse_matmul_backward(grad, self, other, 1)
+
+- name: _sparse_coo_tensor_with_dims_and_tensors(int sparse_dim, int dense_dim, SymInt[] size, Tensor indices, Tensor values, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=False, bool? is_coalesced=None) -> Tensor
+  indices: non_differentiable
+  values: sparse_coo_values_backward(grad, result)
+
+# ---------------------------------------------------------------------------
+# Jagged / padded dense conversions are mutual adjoints.
+- name: _jagged_to_padded_dense_forward(Tensor values, Tensor[] offsets, SymInt[] max_lengths, float padding_value=0.0) -> Tensor
+  values: _padded_dense_to_jagged_forward(grad, offsets, values.size(0))
+  offsets: non_differentiable
+  result: _jagged_to_padded_dense_forward(values_t, offsets, max_lengths, 0.0)
+
+- name: _padded_dense_to_jagged_forward(Tensor dense, Tensor[] offsets, SymInt? total_L=None) -> Tensor
+  dense: _jagged_to_padded_dense_forward(grad, offsets, {dense.size(1)}, 0.0)
+  offsets: non_differentiable
+  result: auto_linear
 
 - name: _spdiags(Tensor diagonals, Tensor offsets, int[] shape, int? layout=None) -> Tensor
   output_differentiability: [False]
