@@ -4,6 +4,7 @@ from ._attention import (
     _CausalBehavior,
     _context_parallel_shard,
     _ContextParallel,
+    _ContextParallelMethod,
     _cp_options,
     _disable_context_parallel_dispatcher,
     _enable_context_parallel_dispatcher,
@@ -12,7 +13,9 @@ from ._attention import (
     _templated_ring_attention,
     context_parallel,
     context_parallel_unshard,
+    set_cp_method,
     set_rotate_method,
+    ulysses_attention,
 )
 from ._cp_custom_ops import omni_cp_allgather, omni_cp_allgather_backward
 from ._load_balancer import (
@@ -26,6 +29,7 @@ __all__ = [
     "_CausalBehavior",
     "_context_parallel_shard",
     "_ContextParallel",
+    "_ContextParallelMethod",
     "_cp_options",
     "_disable_context_parallel_dispatcher",
     "_enable_context_parallel_dispatcher",
@@ -34,7 +38,9 @@ __all__ = [
     "_templated_ring_attention",
     "context_parallel",
     "context_parallel_unshard",
+    "set_cp_method",
     "set_rotate_method",
+    "ulysses_attention",
     "omni_cp_allgather",
     "omni_cp_allgather_backward",
     "_HeadTailLoadBalancer",

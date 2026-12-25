@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import logging
+import math
 import types
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Mapping, Sequence
@@ -35,6 +36,7 @@ __all__ = [
     "_CausalBehavior",
     "_context_parallel_shard",
     "_ContextParallel",
+    "_ContextParallelMethod",
     "_cp_options",
     "_disable_context_parallel_dispatcher",
     "_enable_context_parallel_dispatcher",
@@ -42,8 +44,13 @@ __all__ = [
     "_RotateMethod",
     "context_parallel",
     "context_parallel_unshard",
+    "set_cp_method",
     "set_rotate_method",
+    "ulysses_attention",
 ]
+
+
+_ORIG_SDPA = nnF.scaled_dot_product_attention
 
 
 class _CausalBehavior(Enum):
@@ -55,6 +62,11 @@ class _CausalBehavior(Enum):
 class _RotateMethod(Enum):
     ALL_TO_ALL = auto()
     ALL_GATHER = auto()
+
+
+class _ContextParallelMethod(Enum):
+    RING = auto()
+    ULYSSES = auto()
 
 
 class _DispatchMode(Enum):
@@ -71,6 +83,7 @@ class _ContextParallelOptions:
     convert_to_f32: bool = True
     enable_load_balance: bool = True
     rotate_method: _RotateMethod = _RotateMethod.ALL_GATHER
+    cp_method: _ContextParallelMethod = _ContextParallelMethod.RING
 
 
 _cp_options = _ContextParallelOptions()
@@ -254,8 +267,6 @@ def _templated_ring_attention(
         raise NotImplementedError(
             "is_causal requires the same query and context sequence lengths"
         )
-    if not is_causal and _cp_options.enable_load_balance:
-        raise RuntimeError("Load balancing requires is_causal=True.")
     if not isinstance(group, dist.ProcessGroup):
         raise AssertionError("process group must be single dimension")
     rank = dist.get_rank(group)
@@ -311,8 +322,6 @@ def _templated_ring_attention_backward(
     is_causal: bool,
     **kwargs: Any,
 ) -> tuple[tp.Tensor, ...]:
-    if not is_causal and _cp_options.enable_load_balance:
-        raise RuntimeError("Load balancing requires is_causal=True.")
     rank = dist.get_rank(group)
     size = dist.get_world_size(group)
     grad_query_: tp.Tensor | None = None
@@ -388,14 +397,14 @@ def _templated_ring_attention_backward(
             grad_key = next_grad_kv[pointer : pointer + grad_key.numel()].reshape(grad_key.shape)
             pointer += grad_key.numel()
             grad_value = next_grad_kv[pointer : pointer + grad_value.numel()].reshape(grad_value.shape)
-            if i <= rank and _cp_options.enable_load_balance:
+            if i <= rank and _cp_options.enable_load_balance and is_causal:
                 grad_key = _partial_update(grad_key, grad_key_, seq_dim, 2, 0, True)
                 grad_value = _partial_update(grad_value, grad_value_, seq_dim, 2, 0, True)
             else:
                 grad_key += grad_key_
                 grad_value += grad_value_
         dkv_rotater.exchange_buffers(tp.cat([grad_key.flatten(), grad_value.flatten()]))
-        if i <= rank or not _cp_options.enable_load_balance:
+        if i <= rank or not _cp_options.enable_load_balance or not is_causal:
             grad_query += grad_query_
         else:
             grad_query = _partial_update(grad_query, grad_query_, seq_dim, 2, 1, True)
@@ -556,6 +565,363 @@ def _scaled_dot_product_ring_cudnn_attention_backward(
     )
 
 
+def _can_use_cuda_lse_kernel(
+    query: tp.Tensor,
+    key: tp.Tensor,
+    value: tp.Tensor,
+    scale: float | None,
+    enable_gqa: bool,
+    softcap: float | None,
+) -> bool:
+    if query.device.type != "cuda":
+        return False
+    if query.dtype not in (tp.float16, tp.bfloat16):
+        return False
+    if scale is not None or softcap is not None:
+        return False
+    if enable_gqa and int(key.shape[1]) != int(query.shape[1]):
+        return False
+    return int(query.shape[-1]) == int(key.shape[-1]) == int(value.shape[-1])
+
+
+def _local_sdpa_with_lse(
+    query: tp.Tensor,
+    key: tp.Tensor,
+    value: tp.Tensor,
+    *,
+    is_causal: bool = False,
+    scale: float | None = None,
+    enable_gqa: bool = False,
+    softcap: float | None = None,
+) -> tuple[tp.Tensor, tp.Tensor]:
+    if _can_use_cuda_lse_kernel(query, key, value, scale, enable_gqa, softcap):
+        out, lse = tpF._scaled_dot_product_attention_with_lse(
+            query.contiguous(), key.contiguous(), value.contiguous(), bool(is_causal), 0
+        )
+        return out, lse
+
+    head_dim = int(query.shape[-1])
+    scale_val = (1.0 / math.sqrt(head_dim)) if scale is None else float(scale)
+    q_f32 = query.to(tp.float32)
+    k_f32 = key.to(tp.float32)
+    v_f32 = value.to(tp.float32)
+    if enable_gqa and int(k_f32.shape[1]) != int(q_f32.shape[1]):
+        repeat = int(q_f32.shape[1]) // int(k_f32.shape[1])
+        k_f32 = k_f32.repeat_interleave(repeat, dim=1)
+        v_f32 = v_f32.repeat_interleave(repeat, dim=1)
+    scores = tp.matmul(q_f32, k_f32.transpose(-2, -1)) * scale_val
+    if softcap is not None and softcap > 0.0:
+        scores = float(softcap) * tp.tanh(scores / float(softcap))
+    if is_causal:
+        q_len, k_len = int(query.shape[-2]), int(key.shape[-2])
+        causal_mask = tp.triu(
+            tp.ones((q_len, k_len), dtype=tp.bool, device=query.device), diagonal=1
+        )
+        scores = scores.masked_fill(causal_mask, float("-inf"))
+    lse = tp.logsumexp(scores, dim=-1)
+    probs = tp.exp(scores - lse.unsqueeze(-1))
+    out = tp.matmul(probs, v_f32).to(query.dtype)
+    return out, lse
+
+
+def _local_sdpa_backward_with_lse(
+    *,
+    query: tp.Tensor,
+    key: tp.Tensor,
+    value: tp.Tensor,
+    out: tp.Tensor,
+    logsumexp: tp.Tensor,
+    grad_out: tp.Tensor,
+    is_causal: bool = False,
+    scale: float | None = None,
+    enable_gqa: bool = False,
+    softcap: float | None = None,
+) -> tuple[tp.Tensor, tp.Tensor, tp.Tensor]:
+    if _can_use_cuda_lse_kernel(query, key, value, scale, enable_gqa, softcap):
+        dq, dk, dv = tpF._scaled_dot_product_attention_backward_with_lse(
+            grad_out.contiguous(),
+            query.contiguous(),
+            key.contiguous(),
+            value.contiguous(),
+            out.contiguous(),
+            logsumexp.contiguous(),
+            bool(is_causal),
+            0,
+        )
+        return dq, dk, dv
+
+    head_dim = int(query.shape[-1])
+    scale_val = (1.0 / math.sqrt(head_dim)) if scale is None else float(scale)
+    q_f32 = query.to(tp.float32)
+    k_orig = key.to(tp.float32)
+    v_orig = value.to(tp.float32)
+    out_f32 = out.to(tp.float32)
+    dout_f32 = grad_out.to(tp.float32)
+    lse_f32 = logsumexp.to(tp.float32)
+
+    gqa_repeat = 1
+    if enable_gqa and int(k_orig.shape[1]) != int(q_f32.shape[1]):
+        gqa_repeat = int(q_f32.shape[1]) // int(k_orig.shape[1])
+        k_f32 = k_orig.repeat_interleave(gqa_repeat, dim=1)
+        v_f32 = v_orig.repeat_interleave(gqa_repeat, dim=1)
+    else:
+        k_f32 = k_orig
+        v_f32 = v_orig
+
+    raw_scores = tp.matmul(q_f32, k_f32.transpose(-2, -1)) * scale_val
+    if softcap is not None and softcap > 0.0:
+        tanh_s = tp.tanh(raw_scores / float(softcap))
+        scores = float(softcap) * tanh_s
+    else:
+        tanh_s = None
+        scores = raw_scores
+    if is_causal:
+        q_len, k_len = int(query.shape[-2]), int(key.shape[-2])
+        causal_mask = tp.triu(
+            tp.ones((q_len, k_len), dtype=tp.bool, device=query.device), diagonal=1
+        )
+        scores = scores.masked_fill(causal_mask, float("-inf"))
+
+    probs = tp.exp(scores - lse_f32.unsqueeze(-1))
+    dv_f32 = tp.matmul(probs.transpose(-2, -1), dout_f32)
+    dp_f32 = tp.matmul(dout_f32, v_f32.transpose(-2, -1))
+    delta = (dout_f32 * out_f32).sum(dim=-1, keepdim=True)
+    ds_f32 = probs * (dp_f32 - delta)
+    if tanh_s is not None:
+        ds_f32 = ds_f32 * (1.0 - tanh_s * tanh_s)
+    ds_scaled = ds_f32 * scale_val
+    dq_f32 = tp.matmul(ds_scaled, k_f32)
+    dk_f32 = tp.matmul(ds_scaled.transpose(-2, -1), q_f32)
+
+    if gqa_repeat > 1:
+        b, h_kv, s_len, d_k = k_orig.shape
+        d_v = int(v_orig.shape[-1])
+        dk_f32 = dk_f32.reshape(b, h_kv, gqa_repeat, s_len, d_k).sum(dim=2)
+        dv_f32 = dv_f32.reshape(b, h_kv, gqa_repeat, s_len, d_v).sum(dim=2)
+
+    return dq_f32.to(query.dtype), dk_f32.to(key.dtype), dv_f32.to(value.dtype)
+
+
+class _RingAttentionFunction(tp.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        query: tp.Tensor,
+        key: tp.Tensor,
+        value: tp.Tensor,
+        group: dist.ProcessGroup,
+        seq_dim: int,
+        is_causal: bool,
+        scale: float | None,
+        enable_gqa: bool,
+        softcap: float | None,
+    ) -> tp.Tensor:
+        out, lse = _templated_ring_attention(
+            group,
+            seq_dim,
+            _local_sdpa_with_lse,
+            query,
+            key,
+            value,
+            is_causal=is_causal,
+            scale=scale,
+            enable_gqa=enable_gqa,
+            softcap=softcap,
+        )
+        ctx.save_for_backward(query, key, value, out, lse)
+        ctx.group = group
+        ctx.seq_dim = seq_dim
+        ctx.is_causal = is_causal
+        ctx.scale = scale
+        ctx.enable_gqa = enable_gqa
+        ctx.softcap = softcap
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: tp.Tensor):
+        query, key, value, out, lse = ctx.saved_tensors
+        dq, dk, dv = _templated_ring_attention_backward(
+            ctx.group,
+            ctx.seq_dim,
+            _local_sdpa_backward_with_lse,
+            grad_output,
+            "grad_out",
+            query,
+            key,
+            value,
+            out,
+            lse,
+            ctx.is_causal,
+            scale=ctx.scale,
+            enable_gqa=ctx.enable_gqa,
+            softcap=ctx.softcap,
+        )
+        return dq, dk, dv, None, None, None, None, None, None
+
+
+def _all_to_all_seq_to_head(
+    tensor: tp.Tensor,
+    group: dist.ProcessGroup,
+    seq_dim: int,
+    head_dim: int,
+) -> tp.Tensor:
+    """Redistribute [B, H, S/P, D] -> [B, H/P, S, D] via differentiable All-to-All."""
+    world_size = dist.get_world_size(group)
+    if world_size == 1:
+        return tensor
+    b, h, s_local, d = tensor.shape
+    if h % world_size != 0:
+        raise ValueError(
+            f"Ulysses context parallel requires num_heads ({h}) to be divisible "
+            f"by CP world size ({world_size})"
+        )
+    h_local = h // world_size
+    # [B, P, H/P, S/P, D] -> [P, B, H/P, S/P, D]
+    send_buf = (
+        tensor.reshape(b, world_size, h_local, s_local, d)
+        .permute(1, 0, 2, 3, 4)
+        .contiguous()
+    )
+    recv_buf = _maybe_wait(ft_c.all_to_all_single(send_buf, group=group))
+    # [P, B, H/P, S/P, D] -> [B, H/P, P, S/P, D] -> [B, H/P, S, D]
+    return (
+        recv_buf.permute(1, 2, 0, 3, 4)
+        .contiguous()
+        .reshape(b, h_local, world_size * s_local, d)
+    )
+
+
+def _all_to_all_head_to_seq(
+    tensor: tp.Tensor,
+    group: dist.ProcessGroup,
+    seq_dim: int,
+    head_dim: int,
+) -> tp.Tensor:
+    """Redistribute [B, H/P, S, D] -> [B, H, S/P, D] via differentiable All-to-All."""
+    world_size = dist.get_world_size(group)
+    if world_size == 1:
+        return tensor
+    b, h_local, s_global, d = tensor.shape
+    if s_global % world_size != 0:
+        raise ValueError(
+            f"Ulysses context parallel requires sequence length ({s_global}) to be "
+            f"divisible by CP world size ({world_size})"
+        )
+    s_local = s_global // world_size
+    # [B, H/P, P, S/P, D] -> [P, B, H/P, S/P, D]
+    send_buf = (
+        tensor.reshape(b, h_local, world_size, s_local, d)
+        .permute(2, 0, 1, 3, 4)
+        .contiguous()
+    )
+    recv_buf = _maybe_wait(ft_c.all_to_all_single(send_buf, group=group))
+    # [P, B, H/P, S/P, D] -> [B, P, H/P, S/P, D] -> [B, H, S/P, D]
+    return (
+        recv_buf.permute(1, 0, 2, 3, 4)
+        .contiguous()
+        .reshape(b, world_size * h_local, s_local, d)
+    )
+
+
+def ulysses_attention(
+    query: tp.Tensor,
+    key: tp.Tensor,
+    value: tp.Tensor,
+    mesh: DeviceMesh,
+    *,
+    attn_mask: tp.Tensor | None = None,
+    dropout_p: float = 0.0,
+    is_causal: bool = False,
+    scale: float | None = None,
+    enable_gqa: bool = False,
+    softcap: float | None = None,
+    seq_dim: int = 2,
+    head_dim: int = 1,
+) -> tp.Tensor:
+    """Differentiable Ulysses sequence-parallel scaled dot-product attention.
+
+    Exchanges sequence-sharded ``[B, H, S/P, D]`` tensors into head-sharded
+    ``[B, H/P, S, D]`` tensors using All-to-All, computes standard full-sequence
+    attention locally, and exchanges the result back to ``[B, H, S/P, D]``.
+    """
+    group = mesh.get_group()
+    world_size = dist.get_world_size(group)
+    q_in = query
+    k_in = key
+    v_in = value
+    if enable_gqa and int(k_in.shape[head_dim]) < world_size:
+        repeat = world_size // int(k_in.shape[head_dim])
+        if world_size % int(k_in.shape[head_dim]) != 0:
+            raise ValueError(
+                f"Ulysses GQA requires CP world size ({world_size}) divisible by "
+                f"num_kv_heads ({k_in.shape[head_dim]}) when num_kv_heads < world_size"
+            )
+        k_in = k_in.repeat_interleave(repeat, dim=head_dim)
+        v_in = v_in.repeat_interleave(repeat, dim=head_dim)
+
+    q_head = _all_to_all_seq_to_head(q_in, group, seq_dim, head_dim)
+    k_head = _all_to_all_seq_to_head(k_in, group, seq_dim, head_dim)
+    v_head = _all_to_all_seq_to_head(v_in, group, seq_dim, head_dim)
+
+    sdpa_kwargs: dict[str, Any] = {
+        "attn_mask": attn_mask,
+        "dropout_p": dropout_p,
+        "is_causal": is_causal,
+        "scale": scale,
+        "enable_gqa": enable_gqa and int(k_head.shape[head_dim]) != int(q_head.shape[head_dim]),
+    }
+    if softcap is not None:
+        sdpa_kwargs["softcap"] = softcap
+    out_head = _ORIG_SDPA(q_head, k_head, v_head, **sdpa_kwargs)
+    return _all_to_all_head_to_seq(out_head, group, seq_dim, head_dim)
+
+
+def _scaled_dot_product_ring_sdpa(
+    mesh: DeviceMesh,
+    query: tp.Tensor,
+    key: tp.Tensor,
+    value: tp.Tensor,
+    attn_mask: tp.Tensor | None = None,
+    dropout_p: float = 0.0,
+    is_causal: bool = False,
+    scale: float | None = None,
+    enable_gqa: bool = False,
+    backend: str | None = None,
+    softcap: float | None = None,
+) -> tp.Tensor:
+    del backend
+    if _cp_options.cp_method == _ContextParallelMethod.ULYSSES:
+        return ulysses_attention(
+            query,
+            key,
+            value,
+            mesh,
+            attn_mask=attn_mask,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            scale=scale,
+            enable_gqa=enable_gqa,
+            softcap=softcap,
+        )
+    if attn_mask is not None:
+        raise NotImplementedError(
+            "Ring attention does not support an explicit attn_mask; use Ulysses CP or causal mode"
+        )
+    if dropout_p != 0.0:
+        raise NotImplementedError("Ring attention does not support non-zero dropout_p yet")
+    return _RingAttentionFunction.apply(
+        query,
+        key,
+        value,
+        mesh.get_group(),
+        2,
+        bool(is_causal),
+        scale,
+        bool(enable_gqa),
+        softcap,
+    )
+
+
 def _attention_output_wrap(
     operation: Any,
     results: Any,
@@ -579,6 +945,8 @@ def _attention_output_wrap(
             _attention_output_wrap_item(name, index, value, template, values, args, kwargs)
             for index, value in enumerate(results)
         ]
+    if isinstance(results, tp.Tensor) and name == "scaled_dot_product_attention":
+        return _attention_output_wrap_item(name, 0, results, template, values, args, kwargs)
     return results
 
 
@@ -633,6 +1001,8 @@ def _sdpa_handler(operation: Any, args: tuple[Any, ...], kwargs: dict[str, Any])
     except (AssertionError, RuntimeError, TypeError, ValueError):
         logger.debug("attention sharding metadata is unavailable for %s", operation)
     call_maps: dict[Any, Callable[..., Any]] = {
+        _ORIG_SDPA: _scaled_dot_product_ring_sdpa,
+        "scaled_dot_product_attention": _scaled_dot_product_ring_sdpa,
         tpF._scaled_dot_product_flash_attention: _scaled_dot_product_ring_flash_attention,
         tpF._scaled_dot_product_efficient_attention: _scaled_dot_product_ring_efficient_attention,
         tpF._scaled_dot_product_cudnn_attention: _scaled_dot_product_ring_cudnn_attention,
@@ -641,6 +1011,9 @@ def _sdpa_handler(operation: Any, args: tuple[Any, ...], kwargs: dict[str, Any])
         tpF._scaled_dot_product_cudnn_attention_backward: _scaled_dot_product_ring_cudnn_attention_backward,
     }
     handler = call_maps.get(operation)
+    if handler is None:
+        op_name = getattr(operation, "__name__", str(operation))
+        handler = call_maps.get(op_name)
     if handler is None:
         raise NotImplementedError("context parallel supports the registered attention operations only")
     local_results = handler(
@@ -652,6 +1025,8 @@ def _sdpa_handler(operation: Any, args: tuple[Any, ...], kwargs: dict[str, Any])
 
 
 custom_ops = {
+    _ORIG_SDPA: _sdpa_handler,
+    "scaled_dot_product_attention": _sdpa_handler,
     tpF._scaled_dot_product_flash_attention: _sdpa_handler,
     tpF._scaled_dot_product_flash_attention_backward: _sdpa_handler,
     tpF._scaled_dot_product_efficient_attention: _sdpa_handler,
@@ -683,6 +1058,8 @@ def _distribute_function(
             outputs = target_fn(*args, **kwargs)
             return output_callback(None, (args, kwargs), outputs, device_mesh)
 
+        inner_fn.__name__ = getattr(target_fn, "__name__", "inner_fn")
+        inner_fn.__qualname__ = getattr(target_fn, "__qualname__", inner_fn.__name__)
         return inner_fn
 
     if fn in _replaced_functions:
@@ -923,15 +1300,25 @@ class _ContextParallel(ParallelStyle):
     ) -> tuple[tuple[Any, ...], dict[str, Any]]:
         del module
         placement = [Shard(self.seq_dim)]
-        all_args = []
-        for arg in itertools.chain(args, kwargs.values()):
-            if isinstance(arg, DTensor):
-                if list(arg.placements) != placement:
-                    raise AssertionError
-            elif isinstance(arg, tp.Tensor):
-                arg = DTensor.from_local(arg, mesh, placement, run_check=False)
-            all_args.append(arg)
-        return tuple(all_args[: len(args)]), dict(zip(kwargs.keys(), all_args[len(args) :]))
+        new_args = []
+        for idx, arg in enumerate(args):
+            if idx < 3:
+                if isinstance(arg, DTensor):
+                    if list(arg.placements) != placement:
+                        raise AssertionError
+                elif isinstance(arg, tp.Tensor):
+                    arg = DTensor.from_local(arg, mesh, placement, run_check=False)
+            new_args.append(arg)
+        new_kwargs = {}
+        for key, arg in kwargs.items():
+            if key in ("query", "key", "value"):
+                if isinstance(arg, DTensor):
+                    if list(arg.placements) != placement:
+                        raise AssertionError
+                elif isinstance(arg, tp.Tensor):
+                    arg = DTensor.from_local(arg, mesh, placement, run_check=False)
+            new_kwargs[key] = arg
+        return tuple(new_args), new_kwargs
 
     def sdpa_output_fn(
         self, module: Any, inputs: Any, outputs: Any, mesh: DeviceMesh
@@ -1000,6 +1387,7 @@ def context_parallel(
     buffers: list[tp.Tensor] | None = None,
     buffer_seq_dims: list[int] | None = None,
     no_restore_buffers: set[tp.Tensor] | None = None,
+    method: str | None = None,
 ) -> Generator[None, None, None]:
     global _dispatch_mode
     _dispatch_mode = _DispatchMode.MONKEY_PATCH
@@ -1021,7 +1409,13 @@ def context_parallel(
     seq_length = buffers[0].shape[buffer_seq_dims[0]]
     cp_world_size = mesh.size()
     old_enable_load_balance = _cp_options.enable_load_balance
-    load_balancer = _create_default_load_balancer(seq_length, cp_world_size, device)
+    old_cp_method = _cp_options.cp_method
+    if method is not None:
+        set_cp_method(method)
+    if _cp_options.cp_method == _ContextParallelMethod.ULYSSES:
+        load_balancer = None
+    else:
+        load_balancer = _create_default_load_balancer(seq_length, cp_world_size, device)
     _cp_options.enable_load_balance = load_balancer is not None
     shards = _context_parallel_buffers(mesh, buffers, buffer_seq_dims, load_balancer)
     for buffer, shard in zip(buffers, shards):
@@ -1036,6 +1430,7 @@ def context_parallel(
     finally:
         _disable_context_parallel_dispatcher_impl()
         _cp_options.enable_load_balance = old_enable_load_balance
+        _cp_options.cp_method = old_cp_method
         for buffer, original_buffer in zip(buffers, original_buffers, strict=True):
             if original_buffer is not None:
                 buffer.resize_(original_buffer.shape)
@@ -1081,6 +1476,19 @@ def context_parallel_unshard(
                 unsharded[index] = tp.index_select(unsharded[index], dim - 1, restore_index)
         unsharded_buffers.append(unsharded)
     return unsharded_buffers
+
+
+def set_cp_method(method: str) -> None:
+    normalized = str(method).strip().lower()
+    if normalized == "ring":
+        _cp_options.cp_method = _ContextParallelMethod.RING
+    elif normalized == "ulysses":
+        _cp_options.cp_method = _ContextParallelMethod.ULYSSES
+    else:
+        raise NotImplementedError(
+            f"Context Parallel does not support attention method {method!r}; "
+            "expected 'ring' or 'ulysses'"
+        )
 
 
 def set_rotate_method(rotate_method: str) -> None:

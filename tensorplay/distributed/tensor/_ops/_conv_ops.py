@@ -299,3 +299,35 @@ def convolution_backward_single_dim_strategy(
         )
 
     return strategies
+
+
+@register_single_dim_strategy(
+    ("conv1d", "conv2d", "conv3d"),
+    schema_info=RuntimeSchemaInfo(2),
+)
+def conv_nd_single_dim_strategy(
+    _op: Any,
+    args_schema: tuple[Any, ...],
+    _kwargs_schema: dict[str, Any],
+) -> list[list[Placement | _ShardingPlaceholder | None]]:
+    input_meta = args_schema[0]
+    weight_meta = args_schema[1]
+    if not isinstance(input_meta, TensorMeta) or not isinstance(weight_meta, TensorMeta):
+        raise AssertionError("conv strategy requires input and weight TensorMeta")
+    has_bias = len(args_schema) > 2 and args_schema[2] is not None
+    strategies: list[list[Placement | _ShardingPlaceholder | None]] = [
+        [Replicate(), Replicate(), Replicate(), *([Replicate()] if has_bias else [])],
+        [
+            _ShardingPlaceholder(0),
+            _ShardingPlaceholder(0),
+            Replicate(),
+            *([Replicate()] if has_bias else []),
+        ],
+        [
+            _ShardingPlaceholder(1),
+            Replicate(),
+            _ShardingPlaceholder(0),
+            *([_ShardingPlaceholder(0)] if has_bias else []),
+        ],
+    ]
+    return strategies

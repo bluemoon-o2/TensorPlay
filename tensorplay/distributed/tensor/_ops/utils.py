@@ -192,6 +192,7 @@ def _install_builtin_rules() -> None:
     from ._conv_ops import convolution_backward_rules, convolution_rules
     from ._embedding_ops import embedding_dense_backward_strategy, embedding_strategy
     from ._experimental_ops import slice_backward_rules
+    from . import _matrix_ops  # noqa: F401
     from ._math_ops import register_math_ops
     from ._random_ops import register_random_ops
     from ._tensor_ops import register_tensor_ops

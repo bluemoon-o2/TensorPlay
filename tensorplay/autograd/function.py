@@ -64,15 +64,25 @@ def _make_direct_backward(ctx, cls):
     return backward
 
 
+def _contains_tensor(data) -> bool:
+    if isinstance(data, tensorplay.Tensor):
+        return True
+    if isinstance(data, dict):
+        return any(_contains_tensor(v) for v in data.values())
+    if isinstance(data, (list, tuple)):
+        return any(_contains_tensor(item) for item in data)
+    return False
+
+
 def _collect_needs(data, out: list) -> None:
-    """Append ``requires_grad`` per input position, recursing into
-    nested structures (single-pass variant of the old flat walk)."""
+    """Append ``requires_grad`` per input position, recursing only into
+    containers that actually hold Tensors."""
     if isinstance(data, tensorplay.Tensor):
         out.append(bool(data.requires_grad))
-    elif isinstance(data, dict):
+    elif isinstance(data, dict) and _contains_tensor(data):
         for value in data.values():
             _collect_needs(value, out)
-    elif isinstance(data, (list, tuple)):
+    elif isinstance(data, (list, tuple)) and _contains_tensor(data):
         for item in data:
             _collect_needs(item, out)
     else:
@@ -450,11 +460,11 @@ class Function(metaclass=FunctionMeta):
         has_jvp = cls.jvp is not _BASE_JVP
         grad_enabled = _autograd.is_grad_enabled()
 
-        # Containers need the flattening fallback below; the fused helper
-        # records one needs-bit per top-level slot only.
+        # Containers holding Tensors need the flattening fallback below; pure
+        # non-tensor containers (e.g. shape/split tuples) occupy one slot each.
         flat = True
         for a in args:
-            if isinstance(a, (list, tuple, dict)):
+            if isinstance(a, (list, tuple, dict)) and _contains_tensor(a):
                 flat = False
                 break
 
@@ -505,7 +515,8 @@ class Function(metaclass=FunctionMeta):
             needs = tuple(needs)
         else:
             needs_l: list[bool] = []
-            _collect_needs(args, needs_l)
+            for a in args:
+                _collect_needs(a, needs_l)
             needs = tuple(needs_l)
             any_rg = any(needs)
             fn = _PyNode(ctx) if any_rg else None
@@ -590,10 +601,10 @@ class Function(metaclass=FunctionMeta):
                     else:
                         fn.add_next_edge(None)
                         next_fns.append(None)
-                elif isinstance(arg, dict):
+                elif isinstance(arg, dict) and _contains_tensor(arg):
                     for v in arg.values():
                         connect(v)
-                elif isinstance(arg, (list, tuple)):
+                elif isinstance(arg, (list, tuple)) and _contains_tensor(arg):
                     for item in arg:
                         connect(item)
                 else:

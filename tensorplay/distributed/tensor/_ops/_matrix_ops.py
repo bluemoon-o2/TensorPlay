@@ -446,6 +446,9 @@ def baddbmm_single_dim_strategy(*args: Any, **kwargs: Any) -> Any:
     )
 
 
+@register_single_dim_strategy(
+    ("_scaled_mm", "scaled_mm"), allow_unbacked_sharding=True
+)
 def scaled_mm_single_dim_strategy(
     operation: Any, args_schema: Sequence[Any], kwargs_schema: dict[str, Any]
 ) -> list[list[Placement | _ShardingPlaceholder]]:
@@ -1178,6 +1181,9 @@ def _valid_grouped_mm_strides(
     return True
 
 
+@register_single_dim_strategy(
+    ("_grouped_mm", "grouped_mm"), allow_unbacked_sharding=True
+)
 def grouped_mm_single_dim_strategy(
     operation: Any, args_schema: Sequence[Any], kwargs_schema: dict[str, Any]
 ) -> list[list[Any]]:

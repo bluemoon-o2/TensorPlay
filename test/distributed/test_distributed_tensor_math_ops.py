@@ -1635,7 +1635,7 @@ def test_register_math_ops_installs_every_rule(monkeypatch):
     try:
         register_math_ops()
 
-        assert len(calls) == 12
+        assert len(calls) == 13
         by_name = {entry[0][0]: entry for entry in calls}
         assert by_name["cumsum"][1].static_argnum == 1
         assert by_name["cumsum"][3] is True
@@ -1643,6 +1643,7 @@ def test_register_math_ops_installs_every_rule(monkeypatch):
         assert by_name["nll_loss_backward"][1].static_argnum == 4
         assert by_name["native_layer_norm"][3] is True
         assert by_name["fused_rms_norm"][0] == ("fused_rms_norm", "_fused_rms_norm")
+        assert by_name["rms_norm"][0] == ("rms_norm",)
         assert by_name["native_group_norm"][3] is False
         assert adjusters["native_group_norm"] is _adjust_group_norm_scalars
     finally:

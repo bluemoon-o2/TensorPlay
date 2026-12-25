@@ -1169,6 +1169,27 @@ def rms_norm_single_dim_strategy(
     return strategies
 
 
+def rms_norm_single_output_single_dim_strategy(
+    op: Any, args_schema: Sequence[Any], kwargs_schema: dict[str, Any]
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    del op, kwargs_schema
+    input_meta = _first_meta(args_schema)
+    axis = len(input_meta.shape) - len(normalize_to_torch_size(args_schema[1]))
+    has_weight = len(args_schema) > 2 and args_schema[2] is not None
+    strategies: list[list[Placement | _ShardingPlaceholder]] = [
+        [Replicate(), Replicate(), *([Replicate()] if has_weight else [])]
+    ]
+    for dim in range(axis):
+        row: list[Placement | _ShardingPlaceholder] = [
+            _ShardingPlaceholder(dim),
+            _ShardingPlaceholder(dim),
+        ]
+        if has_weight:
+            row.append(Replicate())
+        strategies.append(row)
+    return strategies
+
+
 def layer_norm_bwd_single_dim_strategy(
     op: Any, args_schema: Sequence[Any], kwargs_schema: dict[str, Any]
 ) -> list[list[Placement | _ShardingPlaceholder | None]]:
@@ -1290,6 +1311,7 @@ def register_math_ops() -> None:
     add(("nll_loss_backward", "nll_loss2d_backward"), nll_loss_backward_single_dim_strategy, RuntimeSchemaInfo(4))
     add(("native_layer_norm",), layer_norm_single_dim_strategy, RuntimeSchemaInfo(1), allow_uneven_sharding=True)
     add(("fused_rms_norm", "_fused_rms_norm"), rms_norm_single_dim_strategy, RuntimeSchemaInfo(1), allow_uneven_sharding=True)
+    add(("rms_norm",), rms_norm_single_output_single_dim_strategy, RuntimeSchemaInfo(1), allow_uneven_sharding=True)
     add(("native_layer_norm_backward",), layer_norm_bwd_single_dim_strategy, RuntimeSchemaInfo(2))
     add(("fused_rms_norm_backward", "_fused_rms_norm_backward"), rms_norm_bwd_single_dim_strategy, RuntimeSchemaInfo(2))
     add(("native_batch_norm", "_batch_norm_with_update"), batch_norm_strategy, RuntimeSchemaInfo(1))

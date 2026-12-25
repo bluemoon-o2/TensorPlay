@@ -143,40 +143,140 @@ def _distributed_tensor_types() -> tuple[type, type] | None:
     return _distributed_types
 
 
-def _distributed_linear(input: Any, weight: Any, bias: Any, dtensor_type: type) -> Any:
-    from tensorplay.distributed.tensor import DTensor, Partial, Shard
+class _ScaleForPartialBias(tensorplay.autograd.Function):
+    @staticmethod
+    def forward(ctx, bias: Tensor, scale: float) -> Tensor:
+        return bias / scale
 
-    input_dtensor = input if isinstance(input, dtensor_type) else None
-    weight_dtensor = weight if isinstance(weight, dtensor_type) else None
-    bias_value = bias.to_local() if isinstance(bias, dtensor_type) else bias
-    input_value = input.to_local() if input_dtensor is not None else input
-    weight_value = weight.to_local() if weight_dtensor is not None else weight
-    result = tensorplay.linear(input_value, weight_value, bias_value)
+    @staticmethod
+    def backward(ctx, grad_output: Tensor):
+        return grad_output, None
 
-    template = input_dtensor or weight_dtensor
-    if template is None:
-        return result
-    placements = list(template.placements)
-    if weight_dtensor is not None:
-        for index, placement in enumerate(weight_dtensor.placements):
-            if isinstance(placement, Shard) and placement.dim == 0:
-                placements[index] = Shard(-1)
-            elif isinstance(placement, Shard) and placement.dim == 1:
-                placements[index] = Partial("sum")
-    elif input_dtensor is not None:
-        for index, placement in enumerate(input_dtensor.placements):
-            if isinstance(placement, Shard) and placement.dim == input_dtensor.ndim - 1:
-                placements[index] = Partial("sum")
-    shape = tuple(input_value.shape[:-1]) + (int(weight.shape[0]),)
+
+def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
+    if not shape:
+        return ()
     stride = [1] * len(shape)
     for index in range(len(shape) - 2, -1, -1):
         stride[index] = stride[index + 1] * int(shape[index + 1])
+    return tuple(stride)
+
+
+def _distributed_linear(input: Any, weight: Any, bias: Any, dtensor_type: type) -> Any:
+    from tensorplay.distributed.tensor import DTensor, Partial, Replicate, Shard
+
+    input_dtensor = input if isinstance(input, dtensor_type) else None
+    weight_dtensor = weight if isinstance(weight, dtensor_type) else None
+    bias_dtensor = bias if isinstance(bias, dtensor_type) else None
+
+    template = input_dtensor or weight_dtensor or bias_dtensor
+    if template is None:
+        return tensorplay.linear(input, weight, bias)
+
+    mesh = template.device_mesh
+    mesh_ndim = int(mesh.ndim() if callable(mesh.ndim) else mesh.ndim)
+    replicated = tuple(Replicate() for _ in range(mesh_ndim))
+
+    in_placements = list(input_dtensor.placements) if input_dtensor is not None else list(replicated)
+    w_placements = list(weight_dtensor.placements) if weight_dtensor is not None else list(replicated)
+    b_placements = (
+        list(bias_dtensor.placements)
+        if bias_dtensor is not None
+        else (list(replicated) if bias is not None else None)
+    )
+
+    in_ndim = int(input.ndim)
+    out_ndim = in_ndim
+    last_in_dim = in_ndim - 1
+
+    target_in = list(in_placements)
+    target_w = list(w_placements)
+    out_placements: list[Any] = [Replicate()] * mesh_ndim
+
+    for dim_idx in range(mesh_ndim):
+        ip = in_placements[dim_idx]
+        wp = w_placements[dim_idx]
+        if isinstance(ip, Replicate) and isinstance(wp, Replicate):
+            out_placements[dim_idx] = Replicate()
+        elif isinstance(ip, Replicate) and isinstance(wp, Shard) and wp.dim == 0:
+            out_placements[dim_idx] = Shard(out_ndim - 1)
+        elif isinstance(ip, Shard) and ip.dim < last_in_dim and isinstance(wp, Replicate):
+            out_placements[dim_idx] = Shard(ip.dim)
+        elif isinstance(ip, Shard) and ip.dim == last_in_dim and isinstance(wp, Shard) and wp.dim == 1:
+            out_placements[dim_idx] = Partial("sum")
+        elif isinstance(ip, Partial) and ip.reduce_op == "sum" and isinstance(wp, Replicate):
+            out_placements[dim_idx] = Partial("sum")
+        elif isinstance(ip, Replicate) and isinstance(wp, Partial) and wp.reduce_op == "sum":
+            out_placements[dim_idx] = Partial("sum")
+        elif isinstance(wp, Shard) and wp.dim == 1:
+            if int(input.shape[last_in_dim]) % int(mesh.size(dim_idx)) == 0:
+                target_in[dim_idx] = Shard(last_in_dim)
+                out_placements[dim_idx] = Partial("sum")
+            else:
+                target_w[dim_idx] = Replicate()
+                if isinstance(ip, Shard) and ip.dim < last_in_dim:
+                    out_placements[dim_idx] = Shard(ip.dim)
+                else:
+                    target_in[dim_idx] = Replicate()
+                    out_placements[dim_idx] = Replicate()
+        elif isinstance(wp, Shard) and wp.dim == 0:
+            target_in[dim_idx] = Replicate()
+            out_placements[dim_idx] = Shard(out_ndim - 1)
+        else:
+            target_in[dim_idx] = Replicate()
+            target_w[dim_idx] = Replicate()
+            out_placements[dim_idx] = Replicate()
+
+    if input_dtensor is not None and tuple(target_in) != tuple(input_dtensor.placements):
+        input_dtensor = input_dtensor.redistribute(placements=tuple(target_in))
+    elif input_dtensor is None and any(not isinstance(p, Replicate) for p in target_in):
+        from tensorplay.distributed.tensor import distribute_tensor
+
+        input_dtensor = distribute_tensor(input, mesh, tuple(target_in))
+    if weight_dtensor is not None and tuple(target_w) != tuple(weight_dtensor.placements):
+        weight_dtensor = weight_dtensor.redistribute(placements=tuple(target_w))
+
+    partial_bias_scale = 1
+    if bias is not None:
+        target_b = list(b_placements or replicated)
+        for dim_idx, op in enumerate(out_placements):
+            bp = target_b[dim_idx]
+            if isinstance(op, Shard) and op.dim == out_ndim - 1:
+                target_b[dim_idx] = Shard(0)
+            elif isinstance(op, Partial) and op.reduce_op == "sum":
+                if isinstance(bp, Partial) and bp.reduce_op == "sum":
+                    target_b[dim_idx] = bp
+                else:
+                    target_b[dim_idx] = Replicate()
+                    partial_bias_scale *= int(mesh.size(dim_idx))
+            else:
+                target_b[dim_idx] = Replicate()
+        if bias_dtensor is not None and tuple(target_b) != tuple(bias_dtensor.placements):
+            bias_dtensor = bias_dtensor.redistribute(placements=tuple(target_b))
+        elif bias_dtensor is None and any(not isinstance(p, Replicate) for p in target_b):
+            from tensorplay.distributed.tensor import distribute_tensor
+
+            bias_dtensor = distribute_tensor(bias, mesh, tuple(target_b))
+
+    input_value = input_dtensor.to_local() if input_dtensor is not None else input
+    weight_value = weight_dtensor.to_local() if weight_dtensor is not None else weight
+    bias_value = bias_dtensor.to_local() if bias_dtensor is not None else bias
+
+    if bias_value is not None and partial_bias_scale > 1:
+        result = tensorplay.linear(input_value, weight_value, None)
+        result = result + _ScaleForPartialBias.apply(bias_value, float(partial_bias_scale))
+    else:
+        result = tensorplay.linear(input_value, weight_value, bias_value)
+
+    global_in = input_dtensor if input_dtensor is not None else input
+    global_w = weight_dtensor if weight_dtensor is not None else weight
+    shape = tuple(int(s) for s in global_in.shape[:-1]) + (int(global_w.shape[0]),)
     return DTensor.from_local(
         result,
-        template.device_mesh,
-        placements,
+        mesh,
+        tuple(out_placements),
         shape=shape,
-        stride=tuple(stride),
+        stride=_contiguous_strides(shape),
         run_check=False,
     )
 
@@ -271,6 +371,132 @@ def prelu(input, weight):
 def flatten(input, start_dim=0, end_dim=-1):
     return input.flatten(start_dim, end_dim)
 
+def _distributed_embedding(
+    input: Any,
+    weight: Any,
+    padding_idx: Any,
+    max_norm: Any,
+    norm_type: float,
+    scale_grad_by_freq: bool,
+    sparse: bool,
+    dtensor_type: type,
+) -> Any:
+    from tensorplay.distributed.tensor import DTensor, Partial, Replicate, Shard
+
+    if max_norm is not None:
+        raise NotImplementedError("embedding: max_norm is not supported for DTensor")
+
+    input_dtensor = input if isinstance(input, dtensor_type) else None
+    weight_dtensor = weight if isinstance(weight, dtensor_type) else None
+    template = weight_dtensor or input_dtensor
+    assert template is not None
+    mesh = template.device_mesh
+    mesh_ndim = int(mesh.ndim() if callable(mesh.ndim) else mesh.ndim)
+    replicated = tuple(Replicate() for _ in range(mesh_ndim))
+
+    in_placements = list(input_dtensor.placements) if input_dtensor is not None else list(replicated)
+    w_placements = list(weight_dtensor.placements) if weight_dtensor is not None else list(replicated)
+
+    num_embeddings = int(weight.shape[0])
+    embed_dim = int(weight.shape[1])
+    idx_ndim = int(input.ndim)
+
+    if padding_idx is None:
+        normalized_padding_idx = -1
+    else:
+        if padding_idx < -num_embeddings or padding_idx >= num_embeddings:
+            raise AssertionError("Padding_idx must be within num_embeddings")
+        normalized_padding_idx = padding_idx + num_embeddings if padding_idx < 0 else int(padding_idx)
+
+    target_in = list(in_placements)
+    target_w = list(w_placements)
+    out_placements: list[Any] = [Replicate()] * mesh_ndim
+    vocab_shard_mesh_dim: int | None = None
+
+    for dim_idx in range(mesh_ndim):
+        ip = in_placements[dim_idx]
+        wp = w_placements[dim_idx]
+        if isinstance(wp, Shard) and wp.dim == 0:
+            if vocab_shard_mesh_dim is not None:
+                target_w[dim_idx] = Replicate()
+                out_placements[dim_idx] = ip
+            else:
+                vocab_shard_mesh_dim = dim_idx
+                if not isinstance(ip, Replicate):
+                    target_in[dim_idx] = Replicate()
+                out_placements[dim_idx] = Partial("sum")
+        elif isinstance(wp, Shard) and wp.dim == 1:
+            if not isinstance(ip, Replicate):
+                target_in[dim_idx] = Replicate()
+            out_placements[dim_idx] = Shard(idx_ndim)
+        elif isinstance(wp, Replicate):
+            out_placements[dim_idx] = ip
+        elif isinstance(wp, Partial) and wp.reduce_op == "sum":
+            if not isinstance(ip, Replicate):
+                target_in[dim_idx] = Replicate()
+            out_placements[dim_idx] = Partial("sum")
+        else:
+            target_w[dim_idx] = Replicate()
+            out_placements[dim_idx] = ip
+
+    if input_dtensor is not None and tuple(target_in) != tuple(input_dtensor.placements):
+        input_dtensor = input_dtensor.redistribute(placements=tuple(target_in))
+    if weight_dtensor is not None and tuple(target_w) != tuple(weight_dtensor.placements):
+        weight_dtensor = weight_dtensor.redistribute(placements=tuple(target_w))
+
+    input_value = input_dtensor.to_local() if input_dtensor is not None else input
+    weight_value = weight_dtensor.to_local() if weight_dtensor is not None else weight
+
+    if vocab_shard_mesh_dim is not None:
+        local_shard_size, local_offset = Shard.local_shard_size_and_offset(
+            num_embeddings,
+            int(mesh.size(vocab_shard_mesh_dim)),
+            int(mesh.get_local_rank(vocab_shard_mesh_dim)),
+        )
+        oob_mask = (input_value < local_offset) | (
+            input_value >= local_offset + local_shard_size
+        )
+        local_indices = (input_value - local_offset).masked_fill(oob_mask, 0)
+        if (
+            normalized_padding_idx >= 0
+            and local_offset <= normalized_padding_idx < local_offset + local_shard_size
+        ):
+            local_padding_idx = normalized_padding_idx - local_offset
+        else:
+            local_padding_idx = -1
+        raw_out = _C.embedding(
+            weight_value,
+            local_indices,
+            local_padding_idx,
+            scale_grad_by_freq,
+            sparse,
+        )
+        result = tensorplay.where(
+            oob_mask.unsqueeze(-1),
+            tensorplay.zeros_like(raw_out),
+            raw_out,
+        )
+    else:
+        result = _C.embedding(
+            weight_value,
+            input_value,
+            normalized_padding_idx,
+            scale_grad_by_freq,
+            sparse,
+        )
+
+    global_in = input_dtensor if input_dtensor is not None else input
+    shape = tuple(int(s) for s in global_in.shape) + (embed_dim,)
+    return DTensor.from_local(
+        result,
+        mesh,
+        tuple(out_placements),
+        shape=shape,
+        stride=_contiguous_strides(shape),
+        run_check=False,
+    )
+
+
 def embedding(input, weight, padding_idx=None, max_norm=None, norm_type=2.0, scale_grad_by_freq=False, sparse=False):
     if _capturing():
         captured = _capture_call(embedding, (input, weight, padding_idx, max_norm, norm_type, scale_grad_by_freq, sparse), {})
@@ -279,40 +505,15 @@ def embedding(input, weight, padding_idx=None, max_norm=None, norm_type=2.0, sca
     distributed = _distributed_tensor_types()
     DTensor = distributed[0] if distributed is not None else ()
     if DTensor and (isinstance(input, DTensor) or isinstance(weight, DTensor)):
-        input_dtensor = input if isinstance(input, DTensor) else None
-        weight_dtensor = weight if isinstance(weight, DTensor) else None
-        input_value = input.to_local() if input_dtensor is not None else input
-        weight_value = weight.to_local() if weight_dtensor is not None else weight
-        if max_norm is not None:
-            raise NotImplementedError("embedding: max_norm is not supported")
-        if padding_idx is None:
-            normalized_padding_idx = -1
-        else:
-            if padding_idx < -weight.size(0) or padding_idx >= weight.size(0):
-                raise AssertionError("Padding_idx must be within num_embeddings")
-            normalized_padding_idx = padding_idx + weight.size(0) if padding_idx < 0 else padding_idx
-        result = _C.embedding(
-            weight_value,
-            input_value,
-            normalized_padding_idx,
+        return _distributed_embedding(
+            input,
+            weight,
+            padding_idx,
+            max_norm,
+            norm_type,
             scale_grad_by_freq,
             sparse,
-        )
-        template = weight_dtensor or input_dtensor
-        placements = list(template.placements)
-        if input_dtensor is not None and weight_dtensor is None:
-            placements = list(input_dtensor.placements)
-        shape = tuple(input.shape) + (int(weight.shape[1]),)
-        stride = [1] * len(shape)
-        for index in range(len(shape) - 2, -1, -1):
-            stride[index] = stride[index + 1] * int(shape[index + 1])
-        return DTensor.from_local(
-            result,
-            template.device_mesh,
-            placements,
-            shape=shape,
-            stride=tuple(stride),
-            run_check=False,
+            DTensor,
         )
     if max_norm is not None:
         _no_grad_embedding_renorm_(weight, input, max_norm, norm_type)
@@ -500,6 +701,96 @@ def _conv_padding_mode(input, padding, stride, dilation, weight, ndim):
         input = pad(input, excess)
     return input, [lead for lead, _ in pairs]
 
+def _distributed_conv(
+    conv_op: Any,
+    spatial_ndim: int,
+    input: Any,
+    weight: Any,
+    bias: Any,
+    stride: tuple[int, ...],
+    padding: tuple[int, ...],
+    dilation: tuple[int, ...],
+    groups: int,
+    dtensor_type: type,
+) -> Any:
+    from tensorplay.distributed.tensor import DTensor, Replicate, Shard
+
+    input_dt = input if isinstance(input, dtensor_type) else None
+    weight_dt = weight if isinstance(weight, dtensor_type) else None
+    bias_dt = bias if isinstance(bias, dtensor_type) else None
+    template = input_dt or weight_dt or bias_dt
+    assert template is not None
+    mesh = template.device_mesh
+    mesh_ndim = int(mesh.ndim() if callable(mesh.ndim) else mesh.ndim)
+    replicated = tuple(Replicate() for _ in range(mesh_ndim))
+
+    in_p = list(input_dt.placements) if input_dt is not None else list(replicated)
+    w_p = list(weight_dt.placements) if weight_dt is not None else list(replicated)
+    b_p = list(bias_dt.placements) if bias_dt is not None else (list(replicated) if bias is not None else None)
+
+    target_in = list(in_p)
+    target_w = list(w_p)
+    target_b = list(b_p) if b_p is not None else None
+    out_p: list[Any] = [Replicate()] * mesh_ndim
+
+    for dim_idx in range(mesh_ndim):
+        ip, wp = in_p[dim_idx], w_p[dim_idx]
+        if isinstance(ip, Replicate) and isinstance(wp, Replicate):
+            out_p[dim_idx] = Replicate()
+            if target_b is not None:
+                target_b[dim_idx] = Replicate()
+        elif isinstance(ip, Shard) and ip.dim == 0 and isinstance(wp, Replicate):
+            out_p[dim_idx] = Shard(0)
+            if target_b is not None:
+                target_b[dim_idx] = Replicate()
+        elif isinstance(ip, Replicate) and isinstance(wp, Shard) and wp.dim == 0 and groups == 1:
+            out_p[dim_idx] = Shard(1)
+            if target_b is not None:
+                target_b[dim_idx] = Shard(0)
+        else:
+            target_in[dim_idx] = Replicate()
+            target_w[dim_idx] = Replicate()
+            out_p[dim_idx] = Replicate()
+            if target_b is not None:
+                target_b[dim_idx] = Replicate()
+
+    if input_dt is not None and tuple(target_in) != tuple(input_dt.placements):
+        input_dt = input_dt.redistribute(placements=tuple(target_in))
+    if weight_dt is not None and tuple(target_w) != tuple(weight_dt.placements):
+        weight_dt = weight_dt.redistribute(placements=tuple(target_w))
+    if bias_dt is not None and target_b is not None and tuple(target_b) != tuple(bias_dt.placements):
+        bias_dt = bias_dt.redistribute(placements=tuple(target_b))
+    elif bias is not None and bias_dt is None and target_b is not None and any(
+        not isinstance(p, Replicate) for p in target_b
+    ):
+        from tensorplay.distributed.tensor import distribute_tensor
+
+        bias_dt = distribute_tensor(bias, mesh, tuple(target_b))
+
+    in_local = input_dt.to_local() if input_dt is not None else input
+    w_local = weight_dt.to_local() if weight_dt is not None else weight
+    b_local = bias_dt.to_local() if bias_dt is not None else (bias if bias is not None else Tensor())
+    result = conv_op(in_local, w_local, b_local, stride, padding, dilation, groups)
+
+    global_in = input_dt if input_dt is not None else input
+    global_w = weight_dt if weight_dt is not None else weight
+    out_spatial = tuple(
+        (int(global_in.shape[2 + i]) + 2 * int(padding[i]) - int(dilation[i]) * (int(global_w.shape[2 + i]) - 1) - 1)
+        // int(stride[i])
+        + 1
+        for i in range(spatial_ndim)
+    )
+    global_shape = (int(global_in.shape[0]), int(global_w.shape[0])) + out_spatial
+    return DTensor.from_local(
+        result,
+        mesh,
+        tuple(out_p),
+        shape=global_shape,
+        stride=_contiguous_strides(global_shape),
+        run_check=False,
+    )
+
+
 def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     r"""Applies a 1D convolution over an input signal composed of several input planes.
 
@@ -534,6 +825,13 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     stride = _single(stride)
     padding = _single(padding)
     dilation = _single(dilation)
+    distributed = _distributed_tensor_types()
+    if distributed is not None and any(
+        isinstance(v, distributed[0]) for v in (input, weight, bias)
+    ):
+        return _distributed_conv(
+            _C.conv1d, 1, input, weight, bias, stride, padding, dilation, groups, distributed[0]
+        )
     if bias is None:
         bias = Tensor()
     return _C.conv1d(input, weight, bias, stride, padding, dilation, groups)
@@ -576,6 +874,13 @@ def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         )
         if captured is not None:
             return captured
+    distributed = _distributed_tensor_types()
+    if distributed is not None and any(
+        isinstance(v, distributed[0]) for v in (input, weight, bias)
+    ):
+        return _distributed_conv(
+            _C.conv2d, 2, input, weight, bias, stride, padding, dilation, groups, distributed[0]
+        )
     if bias is None:
         bias = Tensor()
     return _C.conv2d(input, weight, bias, stride, padding, dilation, groups)
@@ -615,6 +920,13 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     stride = _triple(stride)
     padding = _triple(padding)
     dilation = _triple(dilation)
+    distributed = _distributed_tensor_types()
+    if distributed is not None and any(
+        isinstance(v, distributed[0]) for v in (input, weight, bias)
+    ):
+        return _distributed_conv(
+            _C.conv3d, 3, input, weight, bias, stride, padding, dilation, groups, distributed[0]
+        )
     if bias is None:
         bias = Tensor()
     return _C.conv3d(input, weight, bias, stride, padding, dilation, groups)
@@ -2312,6 +2624,64 @@ def tanh(input):
     return tensorplay.tanh(input)
 
 
+def _distributed_rms_norm(
+    input: Any,
+    normalized_shape: Any,
+    weight: Any,
+    eps: Optional[float],
+    dtensor_type: type,
+) -> Any:
+    from tensorplay.distributed.tensor import DTensor, Replicate, Shard
+
+    norm_shape = (
+        list(normalized_shape)
+        if isinstance(normalized_shape, (list, tuple))
+        else [int(normalized_shape)]
+    )
+    input_dt = input if isinstance(input, dtensor_type) else None
+    weight_dt = weight if isinstance(weight, dtensor_type) else None
+    template = input_dt or weight_dt
+    assert template is not None
+    mesh = template.device_mesh
+    mesh_ndim = int(mesh.ndim() if callable(mesh.ndim) else mesh.ndim)
+    replicated = tuple(Replicate() for _ in range(mesh_ndim))
+
+    norm_start = int(input.ndim) - len(norm_shape)
+    if input_dt is not None:
+        target_in = tuple(
+            Replicate()
+            if (isinstance(p, Shard) and p.dim >= norm_start) or not isinstance(p, (Shard, Replicate))
+            else p
+            for p in input_dt.placements
+        )
+        if target_in != tuple(input_dt.placements):
+            input_dt = input_dt.redistribute(placements=target_in)
+        out_placements = input_dt.placements
+        input_local = input_dt.to_local()
+        global_shape = tuple(int(s) for s in input_dt.shape)
+    else:
+        out_placements = replicated
+        input_local = input
+        global_shape = tuple(int(s) for s in input.shape)
+
+    if weight_dt is not None:
+        if tuple(weight_dt.placements) != replicated:
+            weight_dt = weight_dt.redistribute(placements=replicated)
+        weight_local = weight_dt.to_local()
+    else:
+        weight_local = weight
+
+    out_local = _rms_norm_impl(input_local, norm_shape, weight_local, eps)
+    return DTensor.from_local(
+        out_local,
+        mesh,
+        out_placements,
+        shape=global_shape,
+        stride=_contiguous_strides(global_shape),
+        run_check=False,
+    )
+
+
 def rms_norm(
     input: Tensor,
     normalized_shape,
@@ -2323,6 +2693,11 @@ def rms_norm(
     Dispatches to the native fused kernel (single dispatch, CPU vectorized
     rows / CUDA block-per-row); falls back to the composite below under
     CompositeImplicitAutograd rms_norm."""
+    distributed = _distributed_tensor_types()
+    if distributed is not None and any(
+        isinstance(v, distributed[0]) for v in (input, weight)
+    ):
+        return _distributed_rms_norm(input, normalized_shape, weight, eps, distributed[0])
     return _rms_norm_impl(input, normalized_shape, weight, eps)
 
 
@@ -3970,7 +4345,94 @@ def linear_cross_entropy(
                          reduction=reduction, label_smoothing=label_smoothing)
 
 
+def _distributed_grouped_mm(input: Any, mat2: Any, offs: Any, dtensor_type: type) -> Any:
+    from tensorplay.distributed.tensor import DTensor, Partial, Replicate, Shard
+
+    in_dt = input if isinstance(input, dtensor_type) else None
+    m2_dt = mat2 if isinstance(mat2, dtensor_type) else None
+    offs_dt = offs if isinstance(offs, dtensor_type) else None
+    template = in_dt or m2_dt or offs_dt
+    assert template is not None
+    mesh = template.device_mesh
+    mesh_ndim = int(mesh.ndim() if callable(mesh.ndim) else mesh.ndim)
+    replicated = tuple(Replicate() for _ in range(mesh_ndim))
+
+    in_p = list(in_dt.placements) if in_dt is not None else list(replicated)
+    m2_p = list(m2_dt.placements) if m2_dt is not None else list(replicated)
+    n1, n2 = int(input.ndim), int(mat2.ndim)
+
+    target_in = list(in_p)
+    target_m2 = list(m2_p)
+    out_p: list[Any] = [Replicate()] * mesh_ndim
+
+    for dim_idx in range(mesh_ndim):
+        ip, mp = in_p[dim_idx], m2_p[dim_idx]
+        if isinstance(ip, Replicate) and isinstance(mp, Replicate):
+            out_p[dim_idx] = Replicate()
+        elif n1 == 2 and n2 == 3 and isinstance(ip, Replicate) and isinstance(mp, Shard) and mp.dim == 2:
+            out_p[dim_idx] = Shard(1)
+        elif n1 == 2 and n2 == 3 and isinstance(ip, Shard) and ip.dim == 1 and isinstance(mp, Shard) and mp.dim == 1:
+            out_p[dim_idx] = Partial("sum")
+        elif n1 == 3 and n2 == 2 and isinstance(ip, Shard) and ip.dim == 2 and isinstance(mp, Shard) and mp.dim == 0:
+            out_p[dim_idx] = Partial("sum")
+        elif n1 == 3 and n2 == 2 and isinstance(ip, Shard) and ip.dim == 1 and isinstance(mp, Replicate):
+            out_p[dim_idx] = Shard(0)
+        elif n1 == 3 and n2 == 3 and isinstance(ip, Shard) and ip.dim == 0 and isinstance(mp, Shard) and mp.dim == 0:
+            out_p[dim_idx] = Shard(0)
+        elif n1 == 3 and n2 == 3 and isinstance(ip, Replicate) and isinstance(mp, Shard) and mp.dim == 2:
+            out_p[dim_idx] = Shard(2)
+        elif n1 == 3 and n2 == 3 and isinstance(ip, Shard) and ip.dim == 1 and isinstance(mp, Replicate):
+            out_p[dim_idx] = Shard(1)
+        elif n1 == 3 and n2 == 3 and isinstance(ip, Shard) and ip.dim == 2 and isinstance(mp, Shard) and mp.dim == 1:
+            out_p[dim_idx] = Partial("sum")
+        elif isinstance(ip, Partial) and ip.reduce_op == "sum" and isinstance(mp, Replicate):
+            out_p[dim_idx] = Partial("sum")
+        elif isinstance(ip, Replicate) and isinstance(mp, Partial) and mp.reduce_op == "sum":
+            out_p[dim_idx] = Partial("sum")
+        else:
+            target_in[dim_idx] = Replicate()
+            target_m2[dim_idx] = Replicate()
+            out_p[dim_idx] = Replicate()
+
+    if in_dt is not None and tuple(target_in) != tuple(in_dt.placements):
+        in_dt = in_dt.redistribute(placements=tuple(target_in))
+    if m2_dt is not None and tuple(target_m2) != tuple(m2_dt.placements):
+        m2_dt = m2_dt.redistribute(placements=tuple(target_m2))
+    if offs_dt is not None and tuple(offs_dt.placements) != replicated:
+        offs_dt = offs_dt.redistribute(placements=replicated)
+
+    in_local = in_dt.to_local() if in_dt is not None else input
+    m2_local = m2_dt.to_local() if m2_dt is not None else mat2
+    offs_local = offs_dt.to_local() if offs_dt is not None else offs
+    result = _C.grouped_mm(in_local, m2_local, offs_local)
+
+    g_in = in_dt if in_dt is not None else input
+    g_m2 = m2_dt if m2_dt is not None else mat2
+    if n1 == 2 and n2 == 3:
+        out_shape = (int(g_in.shape[0]), int(g_m2.shape[2]))
+    elif n1 == 3 and n2 == 2:
+        out_shape = (int(g_in.shape[0]), int(g_in.shape[1]), int(g_m2.shape[1]))
+    elif n1 == 3 and n2 == 3:
+        out_shape = (int(g_in.shape[0]), int(g_in.shape[1]), int(g_m2.shape[2]))
+    else:
+        num_groups = int(offs_local.shape[0]) if offs_local is not None else int(result.shape[0])
+        out_shape = (num_groups, int(g_in.shape[0]), int(g_m2.shape[1]))
+    return DTensor.from_local(
+        result,
+        mesh,
+        tuple(out_p),
+        shape=out_shape,
+        stride=_contiguous_strides(out_shape),
+        run_check=False,
+    )
+
+
 def grouped_mm(input, mat2, offs):
+    distributed = _distributed_tensor_types()
+    if distributed is not None and any(
+        isinstance(v, distributed[0]) for v in (input, mat2, offs)
+    ):
+        return _distributed_grouped_mm(input, mat2, offs, distributed[0])
     return _C.grouped_mm(input, mat2, offs)
 
 
@@ -4118,6 +4580,127 @@ def _scaled_mm_result(out, bias, output_dtype):
     return out.to(output_dtype)
 
 
+def _distributed_scaled_mm(
+    mat_a,
+    mat_b,
+    scale_a,
+    scale_recipe_a,
+    scale_b,
+    scale_recipe_b,
+    swizzle_a,
+    swizzle_b,
+    bias,
+    output_dtype,
+    contraction_dim,
+    use_fast_accum,
+    dtensor_type,
+):
+    from tensorplay.distributed.tensor import DTensor, Partial, Replicate, Shard
+
+    a_dt = mat_a if isinstance(mat_a, dtensor_type) else None
+    b_dt = mat_b if isinstance(mat_b, dtensor_type) else None
+    bias_dt = bias if isinstance(bias, dtensor_type) else None
+    template = a_dt or b_dt or bias_dt
+    if template is None:
+        for item in (*_scaling_levels(scale_a), *_scaling_levels(scale_b)):
+            if isinstance(item, dtensor_type):
+                template = item
+                break
+    assert template is not None
+    mesh = template.device_mesh
+    mesh_ndim = int(mesh.ndim() if callable(mesh.ndim) else mesh.ndim)
+    replicated = tuple(Replicate() for _ in range(mesh_ndim))
+
+    a_p = list(a_dt.placements) if a_dt is not None else list(replicated)
+    b_p = list(b_dt.placements) if b_dt is not None else list(replicated)
+    target_a = list(a_p)
+    target_b = list(b_p)
+    out_p: list[Any] = [Replicate()] * mesh_ndim
+
+    for dim_idx in range(mesh_ndim):
+        ap, bp = a_p[dim_idx], b_p[dim_idx]
+        if isinstance(ap, Replicate) and isinstance(bp, Replicate):
+            out_p[dim_idx] = Replicate()
+        elif isinstance(ap, Replicate) and isinstance(bp, Shard) and bp.dim == 1:
+            out_p[dim_idx] = Shard(1)
+        elif isinstance(ap, Shard) and ap.dim == 0 and isinstance(bp, Replicate):
+            out_p[dim_idx] = Shard(0)
+        elif isinstance(ap, Shard) and ap.dim == 1 and isinstance(bp, Shard) and bp.dim == 0:
+            out_p[dim_idx] = Partial("sum")
+        else:
+            target_a[dim_idx] = Replicate()
+            target_b[dim_idx] = Replicate()
+            out_p[dim_idx] = Replicate()
+
+    if a_dt is not None and tuple(target_a) != tuple(a_dt.placements):
+        a_dt = a_dt.redistribute(placements=tuple(target_a))
+    if b_dt is not None and tuple(target_b) != tuple(b_dt.placements):
+        b_dt = b_dt.redistribute(placements=tuple(target_b))
+
+    def _unwrap_scale(value, target_mat_placements, is_a):
+        if isinstance(value, (list, tuple)):
+            return type(value)(_unwrap_scale(v, target_mat_placements, is_a) for v in value)
+        if isinstance(value, dtensor_type):
+            return value.to_local()
+        return value
+
+    local_sa = _unwrap_scale(scale_a, target_a, True)
+    local_sb = _unwrap_scale(scale_b, target_b, False)
+
+    partial_bias_scale = 1
+    if bias is not None:
+        b_p_cur = list(bias_dt.placements) if bias_dt is not None else list(replicated)
+        target_bias = list(b_p_cur)
+        for dim_idx, op in enumerate(out_p):
+            if isinstance(op, Shard) and op.dim == 1:
+                target_bias[dim_idx] = Shard(0)
+            elif isinstance(op, Partial) and op.reduce_op == "sum":
+                if isinstance(b_p_cur[dim_idx], Partial) and b_p_cur[dim_idx].reduce_op == "sum":
+                    target_bias[dim_idx] = b_p_cur[dim_idx]
+                else:
+                    target_bias[dim_idx] = Replicate()
+                    partial_bias_scale *= int(mesh.size(dim_idx))
+            else:
+                target_bias[dim_idx] = Replicate()
+        if bias_dt is not None and tuple(target_bias) != tuple(bias_dt.placements):
+            bias_dt = bias_dt.redistribute(placements=tuple(target_bias))
+        bias_local = bias_dt.to_local() if bias_dt is not None else bias
+    else:
+        bias_local = None
+
+    local_a = a_dt.to_local() if a_dt is not None else mat_a
+    local_b = b_dt.to_local() if b_dt is not None else mat_b
+
+    if bias_local is not None and partial_bias_scale > 1:
+        local_out = scaled_mm(
+            local_a, local_b, local_sa, scale_recipe_a, local_sb, scale_recipe_b,
+            swizzle_a=swizzle_a, swizzle_b=swizzle_b, bias=None,
+            output_dtype=output_dtype, contraction_dim=contraction_dim,
+            use_fast_accum=use_fast_accum,
+        )
+        scaled_bias = _ScaleForPartialBias.apply(bias_local, float(partial_bias_scale))
+        local_out = (local_out.to(DType.float32) + scaled_bias.to(DType.float32)).to(local_out.dtype)
+    else:
+        local_out = scaled_mm(
+            local_a, local_b, local_sa, scale_recipe_a, local_sb, scale_recipe_b,
+            swizzle_a=swizzle_a, swizzle_b=swizzle_b, bias=bias_local,
+            output_dtype=output_dtype, contraction_dim=contraction_dim,
+            use_fast_accum=use_fast_accum,
+        )
+
+    g_a = a_dt if a_dt is not None else mat_a
+    g_b = b_dt if b_dt is not None else mat_b
+    out_shape = (int(g_a.shape[0]), int(g_b.shape[1]))
+    return DTensor.from_local(
+        local_out,
+        mesh,
+        tuple(out_p),
+        shape=out_shape,
+        stride=_contiguous_strides(out_shape),
+        run_check=False,
+    )
+
+
 def scaled_mm(mat_a, mat_b, scale_a, scale_recipe_a, scale_b, scale_recipe_b,
               swizzle_a=None, swizzle_b=None, bias=None,
               output_dtype=DType.bfloat16, contraction_dim=(), use_fast_accum=False):
@@ -4132,6 +4715,16 @@ def scaled_mm(mat_a, mat_b, scale_a, scale_recipe_a, scale_b, scale_recipe_b,
     tensor-core kernel reads its operands; this path multiplies in float32, so
     it accepts the default axes and no fast accumulation.
     """
+    distributed = _distributed_tensor_types()
+    if distributed is not None and any(
+        isinstance(v, distributed[0])
+        for v in (mat_a, mat_b, bias, *_scaling_levels(scale_a), *_scaling_levels(scale_b))
+    ):
+        return _distributed_scaled_mm(
+            mat_a, mat_b, scale_a, scale_recipe_a, scale_b, scale_recipe_b,
+            swizzle_a, swizzle_b, bias, output_dtype, contraction_dim, use_fast_accum,
+            distributed[0],
+        )
 
     _check_operand(mat_a, "mat_a")
     _check_operand(mat_b, "mat_b")

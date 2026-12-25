@@ -568,6 +568,8 @@ class OpDispatcher:
     _PLAIN_AUXILIARY_OPS = frozenset(
         {
             "gather",
+            "grouped_mm",
+            "_grouped_mm",
             "index",
             "index_add",
             "index_copy",
@@ -575,6 +577,8 @@ class OpDispatcher:
             "index_put",
             "index_reduce",
             "index_select",
+            "scaled_mm",
+            "_scaled_mm",
             "scatter",
             "scatter_add",
             "take",

@@ -74,6 +74,90 @@ def _fused_rope_neox_applies(tensor: Tensor, cos: Tensor, sin: Tensor) -> bool:
     return True
 
 
+def _distributed_apply_rotary_emb(
+    q: Tensor,
+    k: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    interleaved: bool,
+    dtensor_type: type,
+) -> tuple[Tensor, Tensor]:
+    from tensorplay.distributed.tensor import DTensor, Replicate, Shard
+
+    q_dt = q if isinstance(q, dtensor_type) else None
+    k_dt = k if isinstance(k, dtensor_type) else None
+    template = q_dt or k_dt
+    assert template is not None
+    mesh = template.device_mesh
+
+    def _ensure_unsharded_head(t_dt):
+        if t_dt is None:
+            return None
+        last_dim = int(t_dt.ndim) - 1
+        target = tuple(
+            Replicate() if isinstance(p, Shard) and p.dim == last_dim else p
+            for p in t_dt.placements
+        )
+        if target != tuple(t_dt.placements):
+            return t_dt.redistribute(placements=target)
+        return t_dt
+
+    q_dt = _ensure_unsharded_head(q_dt)
+    k_dt = _ensure_unsharded_head(k_dt)
+
+    q_local = q_dt.to_local() if q_dt is not None else q
+    k_local = k_dt.to_local() if k_dt is not None else k
+
+    def _slice_table(table, ref_dt):
+        if isinstance(table, dtensor_type):
+            return table.to_local()
+        if ref_dt is None:
+            return table
+        out = table
+        seq_axis_ref = int(ref_dt.ndim) - 2
+        for mesh_dim, placement in enumerate(ref_dt.placements):
+            if not isinstance(placement, Shard):
+                continue
+            if placement.dim == 0 and out.ndim >= 3 and int(out.shape[0]) == int(ref_dt.shape[0]):
+                size, offset = Shard.local_shard_size_and_offset(
+                    int(out.shape[0]),
+                    int(mesh.size(mesh_dim)),
+                    int(mesh.get_local_rank(mesh_dim)),
+                )
+                out = out.narrow(0, offset, size)
+            elif placement.dim == seq_axis_ref and out.ndim >= 2:
+                table_seq_dim = out.ndim - 2
+                if int(out.shape[table_seq_dim]) == int(ref_dt.shape[seq_axis_ref]):
+                    size, offset = Shard.local_shard_size_and_offset(
+                        int(out.shape[table_seq_dim]),
+                        int(mesh.size(mesh_dim)),
+                        int(mesh.get_local_rank(mesh_dim)),
+                    )
+                    out = out.narrow(table_seq_dim, offset, size)
+        return out
+
+    ref_dt = q_dt or k_dt
+    cos_local = _slice_table(cos, ref_dt)
+    sin_local = _slice_table(sin, ref_dt)
+    q_out_local, k_out_local = apply_rotary_emb(
+        q_local, k_local, cos_local, sin_local, interleaved=interleaved
+    )
+
+    def _rewrap(local_t, orig_dt):
+        if orig_dt is None:
+            return local_t
+        return DTensor.from_local(
+            local_t,
+            orig_dt.device_mesh,
+            orig_dt.placements,
+            shape=orig_dt.shape,
+            stride=orig_dt.stride(),
+            run_check=False,
+        )
+
+    return _rewrap(q_out_local, q_dt), _rewrap(k_out_local, k_dt)
+
+
 def apply_rotary_emb(
     q: Tensor,
     k: Tensor,
@@ -93,6 +177,13 @@ def apply_rotary_emb(
     Returns:
         Rotated ``(q, k)`` with the original dtypes preserved.
     """
+    from tensorplay.nn.functional import _distributed_tensor_types
+
+    distributed = _distributed_tensor_types()
+    if distributed is not None and any(
+        isinstance(v, distributed[0]) for v in (q, k, cos, sin)
+    ):
+        return _distributed_apply_rotary_emb(q, k, cos, sin, interleaved, distributed[0])
     # The half-split layout over a gathered table has a kernel of its own:
     # it rotates both operands in one launch each, where the composed form
     # needs a handful of operations per operand.

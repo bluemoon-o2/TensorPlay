@@ -998,10 +998,7 @@ class AllToAllSingleWithAutograd(_CollectiveFunctionBase):
             list(ctx.output_split_sizes),
             _resolve_group(ctx.group_name),
         )
-        non_tensor_inputs = (
-            1 + len(ctx.output_split_sizes) + len(ctx.input_split_sizes)
-        )
-        return (None,) * non_tensor_inputs + (wait_tensor(result),)
+        return (None, None, None, wait_tensor(result))
 
 
 def all_to_all_single(tensor_input, output_split_sizes=None,
