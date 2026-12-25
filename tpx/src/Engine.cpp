@@ -137,6 +137,9 @@ struct EngineTrace {
                  elementTypeName(t.dtype()), shape.c_str(),
                  t.requires_grad() ? 1 : 0);
         if (level() < 3) { snprintf(buf, n, "%s", base); return; }
+        // item() throws on vmap-batched tensors; tracing must not fail the
+        // backward it describes.
+        if (t.is_batched()) { snprintf(buf, n, "%s<batched>", base); return; }
         std::string vals = "{";
         Tensor flat = t.reshape({-1});
         const int64_t total = flat.numel();
