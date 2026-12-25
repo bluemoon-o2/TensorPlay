@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <optional>
@@ -341,6 +342,26 @@ struct GroupState {
             recordCollectiveEnd(work->trace, work.get() == culprit ? state : "aborted");
         }
         pending.clear();
+        // Dump flight recorder diagnostics before aborting if an output file
+        // prefix is configured via environment variable.
+        if (isFlightRecorderEnabled()) {
+            const char* dump_prefix = std::getenv("TP_NCCL_DEBUG_INFO_TEMP_FILE");
+            if (!dump_prefix || !dump_prefix[0]) {
+                dump_prefix = std::getenv("TP_FLIGHT_RECORDER_DUMP_PATH");
+            }
+            if (dump_prefix && dump_prefix[0]) {
+                try {
+                    const std::string path =
+                        std::string(dump_prefix) + std::to_string(rank);
+                    std::ofstream out(path, std::ios::out | std::ios::trunc);
+                    if (out) {
+                        out << dumpFlightRecorderJson(/*only_active=*/false);
+                    }
+                } catch (...) {
+                    // Best-effort diagnostics only; always proceed to abort.
+                }
+            }
+        }
         // The abort below invalidates every registration handle.
         mem_regs.clear();
         mem_reg_by_ptr.clear();
@@ -611,7 +632,9 @@ std::shared_ptr<ProcessGroupNCCL> ProcessGroupNCCL::split(
     parent.checkOpen();
     Comm child = nullptr;
     try {
-        child = commSplit(parent.comm, color, key, false, 0, timeout_ms);
+        // Keep the split child communicator blocking so group-end completion
+        // event ordering matches communicators created by the constructor.
+        child = commSplit(parent.comm, color, key, true, 0, timeout_ms);
         ++parent.splits;
     } catch (const std::exception& e) {
         parent.fail("NCCL group " + parent.name + " split failed: " + e.what());

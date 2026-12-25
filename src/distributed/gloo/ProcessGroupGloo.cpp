@@ -7,6 +7,7 @@
 #include <gloo/alltoallv.h>
 #include <gloo/barrier.h>
 #include <gloo/broadcast.h>
+#include <gloo/common/error.h>
 #include <gloo/gather.h>
 #include <gloo/math.h>
 #include <gloo/reduce.h>
@@ -117,13 +118,18 @@ class GlooStoreAdapter : public ::gloo::rendezvous::Store {
   }
 
   void wait(const std::vector<std::string>& keys) override {
-    store_->wait(keys);
+    if (!store_->wait(keys)) {
+      GLOO_THROW_IO_EXCEPTION("Timed out waiting for store keys");
+    }
   }
 
   void wait(
       const std::vector<std::string>& keys,
       const std::chrono::milliseconds& timeout) override {
-    store_->wait(keys, timeout);
+    if (!store_->wait(keys, timeout)) {
+      GLOO_THROW_IO_EXCEPTION(
+          "Timed out after ", timeout.count(), " ms waiting for store keys");
+    }
   }
 
   int64_t add(const std::string& key, int64_t value) override {

@@ -8,6 +8,7 @@ preserve the seconds-based timeout convention and translate expiries into
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Optional
 
 from tensorplay._C import _distributed as _C
@@ -58,8 +59,13 @@ class Store:
         raise NotImplementedError
 
 
-def _timeout_ms(timeout: Optional[float]) -> int:
-    seconds = _DEFAULT_TIMEOUT_SECONDS if timeout is None else float(timeout)
+def _timeout_ms(timeout: Optional["float | timedelta"]) -> int:
+    if timeout is None:
+        seconds = _DEFAULT_TIMEOUT_SECONDS
+    elif isinstance(timeout, timedelta):
+        seconds = timeout.total_seconds()
+    else:
+        seconds = float(timeout)
     return int(seconds * 1000)
 
 

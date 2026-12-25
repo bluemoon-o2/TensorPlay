@@ -21,12 +21,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -157,7 +161,15 @@ bool sendAll(int fd, const void* buf, size_t len) {
   size_t sent = 0;
   while (sent < len) {
     Ssize n = socket_send(fd, bytes + sent, len - sent, kMsgNoSignal);
-    if (n <= 0) {
+    if (n < 0) {
+#if !defined(_WIN32)
+      if (errno == EINTR) {
+        continue;
+      }
+#endif
+      return false;
+    }
+    if (n == 0) {
       return false;
     }
     sent += static_cast<size_t>(n);
@@ -178,12 +190,62 @@ bool recvAll(int fd, void* buf, size_t len) {
   size_t got = 0;
   while (got < len) {
     Ssize n = socket_recv(fd, bytes + got, len - got, 0);
-    if (n <= 0) {
+    if (n < 0) {
+#if !defined(_WIN32)
+      if (errno == EINTR) {
+        continue;
+      }
+#endif
+      return false;
+    }
+    if (n == 0) {
       return false;
     }
     got += static_cast<size_t>(n);
   }
   return true;
+}
+
+struct AddrInfoDeleter {
+  void operator()(struct addrinfo* ptr) const noexcept {
+    if (ptr != nullptr) {
+      ::freeaddrinfo(ptr);
+    }
+  }
+};
+
+using AddrInfoPtr = std::unique_ptr<struct addrinfo, AddrInfoDeleter>;
+
+AddrInfoPtr resolveAddress(const std::string& host, uint16_t port) {
+  struct addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_NUMERICSERV;
+  const std::string node = host.empty() ? "127.0.0.1" : host;
+  const std::string service = std::to_string(port);
+  struct addrinfo* raw = nullptr;
+  if (::getaddrinfo(node.c_str(), service.c_str(), &hints, &raw) != 0 ||
+      raw == nullptr) {
+    return nullptr;
+  }
+  return AddrInfoPtr(raw);
+}
+
+uint16_t boundSocketPort(int fd) {
+  struct sockaddr_storage bound{};
+  socklen_t boundLen = sizeof(bound);
+  TP_CHECK(
+      ::getsockname(fd, reinterpret_cast<struct sockaddr*>(&bound),
+                    &boundLen) == 0,
+      "TCPStore server: getsockname failed");
+  if (bound.ss_family == AF_INET) {
+    return ntohs(reinterpret_cast<const struct sockaddr_in*>(&bound)->sin_port);
+  }
+  if (bound.ss_family == AF_INET6) {
+    return ntohs(
+        reinterpret_cast<const struct sockaddr_in6*>(&bound)->sin6_port);
+  }
+  TP_THROW(RuntimeError, "TCPStore server: unsupported address family");
 }
 
 bool recvFrame(int fd, std::vector<uint8_t>* out) {
@@ -311,12 +373,10 @@ class TCPStore::Server {
     if (acceptThread_.joinable()) {
       acceptThread_.join();
     }
-    for (auto& thread : connectionThreads_) {
-      if (thread.joinable()) {
-        thread.join();
-      }
-    }
-    connectionThreads_.clear();
+    // Wait until every detached connection handler has exited so no thread
+    // still references Server after destruction.
+    std::unique_lock<std::mutex> lock(mutex_);
+    handlersCv_.wait(lock, [this] { return activeHandlers_ == 0; });
   }
 
  private:
@@ -334,8 +394,9 @@ class TCPStore::Server {
 
   std::map<std::string, std::vector<uint8_t>> data_;
   std::mutex mutex_;
+  std::condition_variable handlersCv_;
   std::set<int> conns_;
-  std::vector<std::thread> connectionThreads_;
+  size_t activeHandlers_{0};
   int listenFd_{-1};
   uint16_t port_{0};
   std::thread acceptThread_;
@@ -344,36 +405,31 @@ class TCPStore::Server {
 
 TCPStore::Server::Server(std::string host, uint16_t requestedPort) {
   winsock_init();
-  listenFd_ = static_cast<int>(::socket(AF_INET, SOCK_STREAM, 0));
-  TP_CHECK(listenFd_ >= 0, "TCPStore server: socket() failed");
-  int reuse = 1;
-  socket_setsockopt(
-      listenFd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+  AddrInfoPtr addrs = resolveAddress(host, requestedPort);
+  TP_CHECK(addrs != nullptr, "TCPStore server: cannot resolve host");
 
-  struct sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(requestedPort);
-  if (host.empty() || host == "localhost") {
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  } else if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
-    struct hostent* entry = ::gethostbyname(host.c_str());
-    TP_CHECK(entry != nullptr, "TCPStore server: cannot resolve host");
-    std::memcpy(&addr.sin_addr, entry->h_addr_list[0], sizeof(addr.sin_addr));
+  int boundFd = -1;
+  for (struct addrinfo* rp = addrs.get(); rp != nullptr; rp = rp->ai_next) {
+    if (rp->ai_family != AF_INET && rp->ai_family != AF_INET6) {
+      continue;
+    }
+    int fd = static_cast<int>(
+        ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol));
+    if (fd < 0) {
+      continue;
+    }
+    int reuse = 1;
+    socket_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    if (::bind(fd, rp->ai_addr, static_cast<socklen_t>(rp->ai_addrlen)) == 0 &&
+        ::listen(fd, SOMAXCONN) == 0) {
+      boundFd = fd;
+      break;
+    }
+    close_socket(fd);
   }
-  TP_CHECK(
-      ::bind(listenFd_, reinterpret_cast<struct sockaddr*>(&addr),
-             sizeof(addr)) == 0,
-      "TCPStore server: bind failed");
-  TP_CHECK(
-      ::listen(listenFd_, 64) == 0, "TCPStore server: listen failed");
-
-  struct sockaddr_in bound{};
-  socklen_t boundLen = sizeof(bound);
-  TP_CHECK(
-      ::getsockname(listenFd_, reinterpret_cast<struct sockaddr*>(&bound),
-                    &boundLen) == 0,
-      "TCPStore server: getsockname failed");
-  port_ = ntohs(bound.sin_port);
+  TP_CHECK(boundFd >= 0, "TCPStore server: bind/listen failed");
+  listenFd_ = boundFd;
+  port_ = boundSocketPort(listenFd_);
 
   acceptThread_ = std::thread(&Server::acceptLoop, this);
 }
@@ -556,18 +612,43 @@ void TCPStore::Server::acceptLoop() {
       }
     }
     if (fd < 0) {
+#if !defined(_WIN32)
+      if (errno == EINTR) {
+        continue;
+      }
+#endif
       return;
     }
-    // One thread per connection keeps the server logic sequential per
-    // client, matching the rendezvous-scale request rate. Keeping the
-    // handles lets shutdown wait until no handler still references Server.
+    // Detached per-connection threads are reaped by the OS immediately on
+    // completion while `activeHandlers_` lets stop() wait until every live
+    // handler has exited before Server is destroyed.
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (stop_) {
         close_socket(fd);
         continue;
       }
-      connectionThreads_.emplace_back(&Server::handleConnection, this, fd);
+      ++activeHandlers_;
+    }
+    try {
+      std::thread([this, fd]() {
+        struct HandlerGuard {
+          Server* srv;
+          ~HandlerGuard() {
+            std::lock_guard<std::mutex> lock(srv->mutex_);
+            if (--srv->activeHandlers_ == 0) {
+              srv->handlersCv_.notify_all();
+            }
+          }
+        } guard{this};
+        handleConnection(fd);
+      }).detach();
+    } catch (...) {
+      close_socket(fd);
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (--activeHandlers_ == 0) {
+        handlersCv_.notify_all();
+      }
     }
   }
 }
@@ -641,29 +722,28 @@ class TCPStoreClientHelper {
 
   static int attemptConnect(const std::string& host, uint16_t port) {
     winsock_init();
-    int fd = static_cast<int>(::socket(AF_INET, SOCK_STREAM, 0));
-    if (fd < 0) {
+    AddrInfoPtr addrs = resolveAddress(host, port);
+    if (!addrs) {
       return -1;
     }
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    if (host.empty() || host == "localhost") {
-      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    } else if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
-      struct hostent* entry = ::gethostbyname(host.c_str());
-      if (entry == nullptr) {
-        close_socket(fd);
-        return -1;
+    for (struct addrinfo* rp = addrs.get(); rp != nullptr; rp = rp->ai_next) {
+      if (rp->ai_family != AF_INET && rp->ai_family != AF_INET6) {
+        continue;
       }
-      std::memcpy(&addr.sin_addr, entry->h_addr_list[0], sizeof(addr.sin_addr));
-    }
-    if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) !=
-        0) {
+      int fd = static_cast<int>(
+          ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol));
+      if (fd < 0) {
+        continue;
+      }
+      if (::connect(
+              fd, rp->ai_addr, static_cast<socklen_t>(rp->ai_addrlen)) == 0) {
+        int one = 1;
+        socket_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        return fd;
+      }
       close_socket(fd);
-      return -1;
     }
-    return fd;
+    return -1;
   }
 };
 

@@ -39,6 +39,40 @@ struct LeafState final {
     tensorplay::Tensor before;
 };
 
+// Restores each leaf's local `.grad` back to its pre-backward snapshot on
+// scope exit so distributed autograd never pollutes local parameter gradients,
+// including when execution throws partway through.
+class LeafGradRestoreGuard final {
+public:
+    explicit LeafGradRestoreGuard(const std::vector<LeafState>& leaves)
+        : leaves_(leaves) {}
+
+    ~LeafGradRestoreGuard() {
+        restore();
+    }
+
+    void restore() noexcept {
+        if (restored_) {
+            return;
+        }
+        restored_ = true;
+        for (const auto& leaf : leaves_) {
+            try {
+                auto var = leaf.variable;
+                var.set_grad(leaf.before);
+            } catch (...) {
+            }
+        }
+    }
+
+    LeafGradRestoreGuard(const LeafGradRestoreGuard&) = delete;
+    LeafGradRestoreGuard& operator=(const LeafGradRestoreGuard&) = delete;
+
+private:
+    const std::vector<LeafState>& leaves_;
+    bool restored_{false};
+};
+
 tensorplay::Tensor copy_gradient(const tensorplay::Tensor& gradient) {
     if (!gradient.defined()) {
         return {};
@@ -172,6 +206,7 @@ void DistEngine::execute(
     }
 
     const auto leaves = snapshot_leaves(graph_roots);
+    LeafGradRestoreGuard grad_restore(leaves);
     context->set_retain_graph(retain_graph);
     begin(context_id);
     BackwardPassCleanupGuard cleanup(context_id);
@@ -185,6 +220,7 @@ void DistEngine::execute(
         true,
         {});
     accumulate_deltas(context, leaves);
+    grad_restore.restore();
     context->wait_outstanding_rpcs();
     context->clear_outstanding_rpcs();
 }
@@ -210,6 +246,7 @@ void DistEngine::execute_send_function(
     }
 
     const auto leaves = snapshot_leaves({function});
+    LeafGradRestoreGuard grad_restore(leaves);
     context->set_retain_graph(retain_graph);
     begin(context->context_id());
     BackwardPassCleanupGuard cleanup(context->context_id());
@@ -226,6 +263,7 @@ void DistEngine::execute_send_function(
         true,
         {});
     accumulate_deltas(context, leaves);
+    grad_restore.restore();
     context->wait_outstanding_rpcs();
     context->clear_outstanding_rpcs();
 }

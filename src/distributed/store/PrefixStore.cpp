@@ -7,7 +7,12 @@ PrefixStore::PrefixStore(
     std::string prefix,
     std::shared_ptr<Store> store,
     std::chrono::milliseconds timeout)
-    : Store(timeout), prefix_(std::move(prefix)), store_(std::move(store)) {}
+    : Store(
+          (timeout == Store::kDefaultTimeout && store)
+              ? store->getTimeout()
+              : timeout),
+      prefix_(std::move(prefix)),
+      store_(std::move(store)) {}
 
 namespace {
 

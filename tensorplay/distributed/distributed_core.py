@@ -756,6 +756,7 @@ def _ensure_gloo_comm(pg: ProcessGroup) -> object:
         opts = _C.GlooOptions()
         opts.threads = 2
         opts.group_name = pg.group_name
+        opts.timeout_ms = max(1, int(pg._timeout_s * 1000))
         opts.add_device(_default_gloo_device())
         # Prefixing keeps independent groups from reading each other's
         # rendezvous entries in a shared store.
