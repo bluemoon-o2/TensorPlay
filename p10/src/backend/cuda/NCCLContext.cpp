@@ -393,7 +393,7 @@ ncclRedOp_t toNcclRedOp(ReduceOp op) {
 
 inline bool shouldSendRecv(size_t count) { return count != 0; }
 
-size_t ncclElemSize(ncclDataType_t type) {
+[[maybe_unused]] size_t ncclElemSize(ncclDataType_t type) {
     switch (type) {
         case ncclInt8:
         case ncclUint8: return 1;
@@ -410,7 +410,7 @@ size_t ncclElemSize(ncclDataType_t type) {
     }
 }
 
-void copyDeviceAsync(void* dst, const void* src, size_t bytes,
+[[maybe_unused]] void copyDeviceAsync(void* dst, const void* src, size_t bytes,
                      CommStream stream) {
 #ifdef USE_ROCM
     hipError_t error = hipMemcpyAsync(dst, src, bytes,
@@ -474,12 +474,12 @@ Comm commInitRankConfig(int rank, int world_size, const uint8_t* uid128,
     for (int i = 0; i < kUniqueIdBytes; ++i) uid.internal[i] = uid128[i];
     ncclConfig_t config = NCCL_CONFIG_INITIALIZER;
     config.blocking = blocking ? 1 : 0;
-#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 18, 0)
+#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 18, 0) || defined(TP_METAX_IS_HPCC)
     config.splitShare = split_share;
 #else
     (void)split_share;
 #endif
-#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 17, 0)
+#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 17, 0) || defined(TP_METAX_IS_HPCC)
     if (min_ctas > 0) config.minCTAs = min_ctas;
     if (max_ctas > 0) config.maxCTAs = max_ctas;
 #else
@@ -509,7 +509,9 @@ Comm commInitRankConfig(int rank, int world_size, const uint8_t* uid128,
 }
 
 bool supportsCommSplit() {
-#if defined(NCCL_VERSION_CODE) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 18, 0) && !defined(USE_RCCL)
+#if defined(TP_METAX_IS_HPCC)
+    return true;
+#elif defined(NCCL_VERSION_CODE) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 18, 0) && !defined(USE_RCCL)
     int version = 0;
     return ncclGetVersion(&version) == ncclSuccess && version >= NCCL_VERSION(2, 18, 0);
 #else
@@ -520,22 +522,31 @@ bool supportsCommSplit() {
 Comm commSplit(Comm parent, int color, int key, bool blocking,
                int split_share, int64_t timeout_ms) {
     TP_CHECK(parent != nullptr, "commSplit: parent communicator is null");
-#if defined(NCCL_VERSION_CODE) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 18, 0) && \
-    !defined(USE_RCCL)
+#if (defined(NCCL_VERSION_CODE) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 18, 0) && \
+     !defined(USE_RCCL)) || defined(TP_METAX_IS_HPCC)
     ncclConfig_t config = NCCL_CONFIG_INITIALIZER;
     config.blocking = blocking ? 1 : 0;
     config.splitShare = split_share;
+#if defined(TP_METAX_IS_HPCC)
+    int nccl_color = color < 0 ? HCCL_SPLIT_NOCOLOR : color;
+    ncclComm_t child = nullptr;
+    ncclResult_t res = hcclCommSplit(static_cast<ncclComm_t>(parent),
+                                     nccl_color, key, &child, &config);
+    const bool has_color = (nccl_color != HCCL_SPLIT_NOCOLOR);
+#else
     int nccl_color = color < 0 ? NCCL_SPLIT_NOCOLOR : color;
     ncclComm_t child = nullptr;
     ncclResult_t res = ncclCommSplit(static_cast<ncclComm_t>(parent),
                                      nccl_color, key, &child, &config);
+    const bool has_color = (nccl_color != NCCL_SPLIT_NOCOLOR);
+#endif
     checkNccl(res, "ncclCommSplit");
     // The parent publishes the child's handle asynchronously. Ranks with
     // no color participate in this step as well.
     if (!blocking) {
         waitNonBlockingReady(static_cast<ncclComm_t>(parent), "ncclCommSplit", timeout_ms);
     }
-    if (nccl_color != NCCL_SPLIT_NOCOLOR) {
+    if (has_color) {
         TP_CHECK(child, "ncclCommSplit returned a null communicator");
         try {
             if (!blocking) waitNonBlockingReady(child, "ncclCommSplit", timeout_ms);
@@ -730,7 +741,14 @@ void commDeregister(Comm comm, void* reg_handle) {
 void* memAlloc(size_t size) {
     if (size == 0) return nullptr;
     void* ptr = nullptr;
-#if defined(NCCL_VERSION_CODE) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 19, 0) && \
+#if defined(TP_METAX_IS_HPCC)
+    ncclResult_t res = hcclMemAlloc(&ptr, size);
+    if (res == ncclSuccess && ptr != nullptr) {
+        return ptr;
+    }
+    checkNccl(res, "hcclMemAlloc");
+    return ptr;
+#elif defined(NCCL_VERSION_CODE) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 19, 0) && \
     !defined(USE_RCCL)
     ncclResult_t res = ncclMemAlloc(&ptr, size);
     if (res == ncclSuccess && ptr != nullptr) {
@@ -746,7 +764,9 @@ void* memAlloc(size_t size) {
 
 void memFree(void* ptr) {
     if (!ptr) return;
-#if defined(NCCL_VERSION_CODE) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 19, 0) && \
+#if defined(TP_METAX_IS_HPCC)
+    checkNccl(hcclMemFree(ptr), "hcclMemFree");
+#elif defined(NCCL_VERSION_CODE) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 19, 0) && \
     !defined(USE_RCCL)
     checkNccl(ncclMemFree(ptr), "ncclMemFree");
 #else
@@ -810,7 +830,7 @@ void reduceScatter(void* sendbuff, void* recvbuff, size_t count, DType dtype,
 
 void gather(const void* sendbuff, void* recvbuff, size_t count, DType dtype,
             int root, Comm comm, void* stream) {
-#ifdef USE_RCCL
+#if defined(USE_RCCL) || defined(TP_METAX_IS_HPCC)
     checkNccl(ncclGather(sendbuff, recvbuff, count, toNcclDType(dtype), root,
                          static_cast<ncclComm_t>(comm),
                          reinterpret_cast<CommStream>(stream)),
@@ -849,7 +869,7 @@ void gather(const void* sendbuff, void* recvbuff, size_t count, DType dtype,
 
 void scatter(const void* sendbuff, void* recvbuff, size_t count, DType dtype,
              int root, Comm comm, void* stream) {
-#ifdef USE_RCCL
+#if defined(USE_RCCL) || defined(TP_METAX_IS_HPCC)
     checkNccl(ncclScatter(sendbuff, recvbuff, count, toNcclDType(dtype), root,
                           static_cast<ncclComm_t>(comm),
                           reinterpret_cast<CommStream>(stream)),
@@ -927,7 +947,7 @@ void allToAllSingleEqualSplit(const void* sendbuff, void* recvbuff,
                  "evenly divisible by world size");
     }
     const size_t count = count_total / static_cast<size_t>(num_ranks);
-#ifdef USE_RCCL
+#if defined(USE_RCCL) || defined(TP_METAX_IS_HPCC)
     checkNccl(ncclAllToAll(sendbuff, recvbuff, count, toNcclDType(dtype),
                            static_cast<ncclComm_t>(comm),
                            reinterpret_cast<CommStream>(stream)),
@@ -965,7 +985,7 @@ void allToAllSingleUnequalSplit(
     const void* sendbuff, const size_t* sendcounts, const size_t* senddispls,
     void* recvbuff, const size_t* recvcounts, const size_t* recvdispls,
     size_t element_size, DType dtype, Comm comm, void* stream) {
-#ifdef USE_RCCL
+#if defined(USE_RCCL) || defined(TP_METAX_IS_HPCC)
     (void)element_size;
     checkNccl(ncclAllToAllv(
                   sendbuff, sendcounts, senddispls, recvbuff, recvcounts,

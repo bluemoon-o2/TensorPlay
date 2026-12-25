@@ -7,7 +7,7 @@
 #include <vector>
 
 #if defined(USE_CUDA) && defined(__linux__) && !defined(USE_ROCM) && \
-    !defined(USE_METAX) && !defined(USE_COREX)
+    !defined(USE_COREX)
 #define TP_HAS_CUDA_IPC 1
 
 namespace tensorplay::cuda {

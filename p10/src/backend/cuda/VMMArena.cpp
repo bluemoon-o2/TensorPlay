@@ -16,10 +16,8 @@
 #include "backend/cuda/DriverApi.h"
 
 #ifndef USE_ROCM
-#ifndef USE_METAX
 #ifndef USE_COREX
 #define TP_VMM_ARENA_DRIVER 1
-#endif
 #endif
 #endif
 
@@ -39,7 +37,7 @@ uint64_t roundUp(uint64_t value, uint64_t alignment) {
 }
 
 struct VmmDriver {
-#if !defined(USE_ROCM) && !defined(USE_METAX) && !defined(USE_COREX)
+#if !defined(USE_ROCM) && !defined(USE_COREX)
     using MemAddressReserveFn = CUresult (*)(CUdeviceptr*, size_t, size_t,
                                              CUdeviceptr, unsigned long long);
     using MemAddressFreeFn = CUresult (*)(CUdeviceptr, size_t);

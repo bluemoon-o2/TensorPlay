@@ -174,7 +174,7 @@ private:
 
 // Lazy CUDA Driver VMM entry-point table for expandable segments.
 struct VmmDriverApi {
-#if !defined(USE_ROCM) && !defined(USE_METAX) && !defined(USE_COREX)
+#if !defined(USE_ROCM) && !defined(USE_COREX)
     using MemAddressReserveFn = CUresult (*)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long);
     using MemAddressFreeFn = CUresult (*)(CUdeviceptr, size_t);
     using MemCreateFn = CUresult (*)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long);
@@ -258,7 +258,7 @@ public:
         size_t size = 0;
     };
 
-#if !defined(USE_ROCM) && !defined(USE_METAX) && !defined(USE_COREX)
+#if !defined(USE_ROCM) && !defined(USE_COREX)
     ExpandableSegment(int device, cudaStream_t stream, size_t target_chunk_size)
         : device_(device), stream_(stream) {
         const auto& api = VmmDriverApi::get();

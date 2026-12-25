@@ -390,7 +390,7 @@ float CUDAEvent::elapsed_time(const CUDAEvent& end_event) const {
 }
 
 std::string CUDAEvent::ipc_handle() {
-#if defined(__linux__) && !defined(USE_ROCM) && !defined(USE_METAX) && !defined(USE_COREX)
+#if defined(__linux__) && !defined(USE_ROCM) && !defined(USE_COREX)
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (!state_->interprocess) {
         TP_THROW(RuntimeError, "CUDA event export requires interprocess=True");
@@ -406,7 +406,7 @@ std::string CUDAEvent::ipc_handle() {
 }
 
 CUDAEvent CUDAEvent::from_ipc_handle(int device, const std::string& bytes) {
-#if defined(__linux__) && !defined(USE_ROCM) && !defined(USE_METAX) && !defined(USE_COREX)
+#if defined(__linux__) && !defined(USE_ROCM) && !defined(USE_COREX)
     cudaIpcEventHandle_t handle{};
     TP_CHECK(bytes.size() == sizeof(handle), "Invalid CUDA IPC event handle size: expected ",
              sizeof(handle), " bytes, got ", bytes.size());
