@@ -61,6 +61,7 @@ class MultiheadLatentAttention(Module):
         rope_base: float = 10000.0,
         rope_interleaved: bool = False,
         layer_idx: int = 0,
+        absorb_weights: Optional[bool] = None,
         device=None,
         dtype=None,
     ) -> None:
@@ -86,6 +87,7 @@ class MultiheadLatentAttention(Module):
         self.q_lora_rank = q_lora_rank
         self.dropout = dropout
         self.layer_idx = layer_idx
+        self.absorb_weights = absorb_weights
         self.scaling = self.qk_head_dim**-0.5
 
         if q_lora_rank is None:
@@ -147,10 +149,51 @@ class MultiheadLatentAttention(Module):
         scores = tensorplay.where(
             allowed,
             scores,
-            tensorplay.full((), float("-inf"), dtype=scores.dtype),
+            tensorplay.full((), float("-inf"), dtype=scores.dtype, device=q.device),
         )
         attn = tensorplay.nn.functional.softmax(scores, dim=-1)
+        if self.dropout > 0.0 and self.training:
+            attn = tensorplay.nn.functional.dropout(attn, p=self.dropout, training=True)
         return tensorplay.matmul(attn, v)
+
+    def _attend_absorbed(
+        self,
+        q_pass: Tensor,
+        q_rot: Tensor,
+        kv_latent: Tensor,
+        k_rot: Tensor,
+    ) -> Tensor:
+        """Compute attention directly in compressed latent space by absorbing
+        ``kv_b_proj`` weights into the query and value output projections."""
+        q_len, kv_len = q_pass.shape[2], kv_latent.shape[2]
+        w_kv = self.kv_b_proj.weight.view(
+            self.num_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank
+        )
+        w_uk, w_uv = tensorplay.split(
+            w_kv, [self.qk_nope_head_dim, self.v_head_dim], dim=1
+        )
+        # q_pass: [B, H, Q, D_nope], w_uk: [H, D_nope, R] -> [B, H, Q, R]
+        q_absorbed = tensorplay.matmul(q_pass, w_uk)
+        # kv_latent: [B, 1, KV, R], k_rot: [B, 1, KV, D_rope]
+        scores = (
+            tensorplay.matmul(q_absorbed, kv_latent.transpose(-1, -2))
+            + tensorplay.matmul(q_rot, k_rot.transpose(-1, -2))
+        ) * self.scaling
+        query_pos = tensorplay.arange(kv_len - q_len, kv_len, device=q_pass.device)
+        key_pos = tensorplay.arange(kv_len, device=q_pass.device)
+        allowed = (key_pos.unsqueeze(0) <= query_pos.unsqueeze(1)).unsqueeze(0).unsqueeze(0)
+        scores = tensorplay.where(
+            allowed,
+            scores,
+            tensorplay.full((), float("-inf"), dtype=scores.dtype, device=q_pass.device),
+        )
+        attn = tensorplay.nn.functional.softmax(scores, dim=-1)
+        if self.dropout > 0.0 and self.training:
+            attn = tensorplay.nn.functional.dropout(attn, p=self.dropout, training=True)
+        # attn: [B, H, Q, KV], kv_latent: [B, 1, KV, R] -> [B, H, Q, R]
+        attn_latent = tensorplay.matmul(attn, kv_latent)
+        # Project latent back to value space: [B, H, Q, R] @ [H, R, D_v] -> [B, H, Q, D_v]
+        return tensorplay.matmul(attn_latent, w_uv.transpose(-1, -2))
 
     def forward(
         self,
@@ -206,10 +249,20 @@ class MultiheadLatentAttention(Module):
         if past_key_values is not None:
             kv_latent, k_rot = past_key_values.update(kv_latent, k_rot, self.layer_idx)
 
-        q = tensorplay.cat([q_pass, q_rot], dim=-1)
-        k, v = self._expand_latents(kv_latent, k_rot)
-
-        attn = self._attend(q, k, v)
+        use_absorbed = (
+            self.absorb_weights is True
+            or (
+                self.absorb_weights is None
+                and past_key_values is not None
+                and not self.training
+            )
+        )
+        if use_absorbed:
+            attn = self._attend_absorbed(q_pass, q_rot, kv_latent, k_rot)
+        else:
+            q = tensorplay.cat([q_pass, q_rot], dim=-1)
+            k, v = self._expand_latents(kv_latent, k_rot)
+            attn = self._attend(q, k, v)
         attn = attn.transpose(1, 2).reshape(bsz, seq_len, self.num_heads * self.v_head_dim)
         return self.o_proj(attn)
 

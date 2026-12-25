@@ -560,6 +560,7 @@ def test_play_cuda_stream_weight_swap_and_triton_cubin(tmp_path):
     # Non-default CUDA stream execution
     stream = tp.cuda.Stream()
     x2 = tp.randn(8, 64, device="cuda")
+    stream.wait_stream(tp.cuda.current_stream())
     with tp.cuda.stream(stream), tp.no_grad():
         got_s = runner(x2)
         ref_s = model(x2)

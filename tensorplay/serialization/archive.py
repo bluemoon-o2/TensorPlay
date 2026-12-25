@@ -1614,9 +1614,9 @@ def _summarize(obj, depth: int = 0):
 # ---------------------------------------------------------------------------
 
 _SAFETENSORS_DTYPES = {
-    "BOOL": "bool", "U8": "uint8", "I8": "int8", "I16": "int16", "I32": "int32",
-    "I64": "int64", "U32": "uint32", "U64": "uint64", "F16": "float16",
-    "BF16": "bfloat16", "F32": "float32", "F64": "float64",
+    "BOOL": "bool", "U8": "uint8", "I8": "int8", "I16": "int16", "U16": "uint16",
+    "I32": "int32", "I64": "int64", "U32": "uint32", "U64": "uint64",
+    "F16": "float16", "BF16": "bfloat16", "F32": "float32", "F64": "float64",
     "F8_E4M3": "float8_e4m3fn", "F8_E4M3FNUZ": "float8_e4m3fnuz",
     "F8_E5M2": "float8_e5m2", "F8_E5M2FNUZ": "float8_e5m2fnuz",
     "F8_E8M0": "float8_e8m0fnu",
@@ -1692,7 +1692,6 @@ def read_safetensors_file(fileobj: BinaryIO, *, map_location=None, mmap: bool = 
     import numpy as np
 
     result: "OrderedDict[str, Any]" = OrderedDict()
-    cursor = 0
     try:
         file_size = os.fstat(fileobj.fileno()).st_size
     except (AttributeError, OSError, io.UnsupportedOperation):
@@ -1700,6 +1699,8 @@ def read_safetensors_file(fileobj: BinaryIO, *, map_location=None, mmap: bool = 
         fileobj.seek(0, os.SEEK_END)
         file_size = fileobj.tell()
         fileobj.seek(position)
+    data_len = file_size - data_start
+    parsed_entries: list[tuple[str, int, int, str, list[int], int]] = []
     for name, info in header.items():
         if name == "__metadata__":
             continue
@@ -1714,12 +1715,12 @@ def read_safetensors_file(fileobj: BinaryIO, *, map_location=None, mmap: bool = 
         ):
             raise ValueError(f"invalid data_offsets for tensor {name!r}")
         start, end = offsets
-        if not (cursor <= start <= end):
+        if start < 0 or end < start:
             raise ValueError(
-                f"safetensors tensor {name!r} has non-monotonic data_offsets "
-                f"[{start}, {end})"
+                f"safetensors tensor {name!r} has invalid data_offsets [{start}, {end})"
             )
-        cursor = end
+        if end > data_len:
+            raise ValueError(f"safetensors tensor {name!r} payload is outside the file")
         dtype_name = _SAFETENSORS_DTYPES.get(info["dtype"])
         if dtype_name is None:
             raise NotImplementedError(
@@ -1737,10 +1738,23 @@ def read_safetensors_file(fileobj: BinaryIO, *, map_location=None, mmap: bool = 
                 f"safetensors tensor {name!r} has {end - start} payload bytes, "
                 f"expected {expected_nbytes}"
             )
-        if start < 0 or end > file_size - data_start:
-            raise ValueError(f"safetensors tensor {name!r} payload is outside the file")
+        parsed_entries.append((name, start, end, dtype_name, shape, numel))
 
-        skip = _skip_payload_data()
+    # Safetensors headers may list keys in arbitrary (e.g. alphabetical or hash)
+    # order; validate that payload spans do not overlap after sorting by start.
+    prev_end = 0
+    prev_name = ""
+    for name, start, end, _, _, _ in sorted(parsed_entries, key=lambda item: (item[1], item[2])):
+        if start < prev_end:
+            raise ValueError(
+                f"safetensors tensor {name!r} [{start}, {end}) overlaps previous "
+                f"tensor {prev_name!r} ending at {prev_end}"
+            )
+        prev_end = end
+        prev_name = name
+
+    skip = _skip_payload_data()
+    for name, start, end, dtype_name, shape, numel in parsed_entries:
         tensor = None
         if mapping is not None and numel > 0 and not skip:
             tensor = _safetensors_mmap_tensor(mapping, data_start + start, end - start,
