@@ -104,7 +104,7 @@ jobs:
       test_matrix: >-
         [{"name":"device","test_files":"test/cuda/test_cuda_pointwise.py test/cuda/test_cuda_reductions.py test/cuda/test_cuda_backward.py test/cuda/test_cuda_ops.py test/cuda/test_cuda_batch_norm.py
         test/stax/test_stax_cudagraphs.py test/stax/test_stax_dispatch_call.py test/stax/test_stax_native_lowerings.py test/stax/test_stax_batch_norm_training.py test/stax/test_stax_training_grads_reach.py test/stax/test_runtime_assert_native.py
-        test/test_scalar_type_diagnostics.py test/cuda/test_cuda_allocator_hardening.py test/cuda/test_cuda_memory_history_gpu.py test/cuda/test_cuda_mempool_pluggable_gpu.py test/cuda/test_cuda_ipc.py
+        test/test_scalar_type_diagnostics.py test/cuda/test_cuda_allocator_hardening.py test/cuda/test_cuda_memory_history_gpu.py test/cuda/test_cuda_mempool_pluggable_gpu.py test/cuda/test_cuda_ipc.py test/autograd/test_forward_ad.py test/test_nextgen_hardening.py
         test/distributed/_cuda_workers.py test/distributed/test_cuda_symmetric_memory.py test/distributed/test_nccl_process_group.py test/distributed/test_distributed.py"}]
       pytest_extra_args: ${{ format('--rootdir . {0}', inputs.pytest_extra_args) }}
       upload_release: false

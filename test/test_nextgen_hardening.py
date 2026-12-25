@@ -412,3 +412,87 @@ def test_dist_engine_isolates_local_param_grads():
 
     assert w1.grad is None
     assert tp.equal(w2.grad, orig_w2_grad)
+
+
+# ---------------------------------------------------------------------------
+# 6. Foundation Upgrades (cudaMallocAsync, Multi-level Forward AD, SymInt)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_cuda_malloc_async_backend_subprocess():
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "import tensorplay as tp; "
+        "assert tp.cuda.get_allocator_backend() == 'cudaMallocAsync'; "
+        "a = tp.randn(512, 512, device='cuda'); "
+        "b = tp.randn(512, 512, device='cuda'); "
+        "c = a @ b; "
+        "tp.cuda.synchronize(); "
+        "assert tp.cuda.memory_allocated() > 0; "
+        "del a, b, c; "
+        "tp.cuda.empty_cache(); "
+        "s = tp.cuda.memory_stats(); "
+        "assert 'allocated_bytes.all.current' in s; "
+        "print('OK')"
+    )
+    env = os.environ.copy()
+    env["TP_CUDA_ALLOC_CONF"] = "backend:cudaMallocAsync"
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "OK" in res.stdout
+
+
+def test_multilevel_and_thread_safe_forward_ad():
+    import concurrent.futures
+    import threading
+    from tensorplay.autograd import forward_ad as fw
+
+    x = tp.tensor([2.0, -1.5], dtype=tp.float64)
+    v0 = tp.tensor([1.0, 2.0], dtype=tp.float64)
+    v1 = tp.tensor([0.5, -1.0], dtype=tp.float64)
+    with fw.dual_level() as l0:
+        x0 = fw.make_dual(x, v0, level=l0)
+        with fw.dual_level() as l1:
+            x01 = fw.make_dual(x0, v1, level=l1)
+            y = (x01 * x01 * x01).sin()
+            _, dy_l1 = fw.unpack_dual(y, level=l1)
+        _, d2y = fw.unpack_dual(dy_l1, level=l0)
+    x3 = x ** 3
+    want = (6.0 * x * x3.cos() - 9.0 * (x ** 4) * x3.sin()) * v0 * v1
+    assert tp.allclose(d2y, want, atol=1e-5, rtol=1e-5)
+
+    barrier = threading.Barrier(4)
+
+    def _worker(i: int):
+        barrier.wait()
+        t = tp.tensor([float(i + 1)], dtype=tp.float64)
+        v = tp.tensor([2.0], dtype=tp.float64)
+        with fw.dual_level() as lvl:
+            d = fw.make_dual(t, v, level=lvl)
+            _, g = fw.unpack_dual((d * d).exp(), level=lvl)
+        return g, 2.0 * t * (t * t).exp() * v
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        for got, exp in pool.map(_worker, range(4)):
+            assert tp.allclose(got, exp, atol=1e-5, rtol=1e-5)
+
+
+def test_native_tensorimpl_symbolic_shapes():
+    b = tp.SymInt.symbolic("b", 3)
+    s = tp.SymInt.symbolic("s", 5)
+    t = tp._C._empty_symint([b, s, 4], tp.float32, tp.device("meta"))
+    assert t._has_symbolic_sizes_strides is True
+    assert tp.sym_size(t, 0).guard_int("hardening", 1) == 3
+    assert tp.sym_stride(t, 0).guard_int("hardening", 2) == 20
+    assert tp.sym_numel(t).guard_int("hardening", 3) == 60
+    assert bool(tp.sym_is_contiguous(t)) is True
