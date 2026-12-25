@@ -744,7 +744,7 @@ def test_cuda_full_transformer_decoder_layer_megakernel():
             g = Hq // Hkv
             k_seq = kc_ref[:seq].permute(1, 0, 2).repeat_interleave(g, dim=0).float()
             v_seq = vc_ref[:seq].permute(1, 0, 2).repeat_interleave(g, dim=0).float()
-            probs = F.softmax(tp.bmm(q_rot.float().unsqueeze(1), k_seq.transpose(1, 2)) / math.sqrt(D), dim=-1)
+            probs = F.softmax(tp.bmm(q_rot.float().unsqueeze(1), k_seq.transpose(1, 2)) / (D ** 0.5), dim=-1)
             attn = tp.bmm(probs, v_seq).squeeze(1).reshape(1, Hq * D).to(tp.bfloat16)
             x_mid = x + F.linear(attn, w_o)
             xmf = x_mid.float()
@@ -1016,7 +1016,7 @@ def test_cuda_paged_kv_w4a16_transformer_megakernel():
         g = Hq // Hkv
         k_seq = k_flat[: pos + 1].permute(1, 0, 2).repeat_interleave(g, dim=0).float()
         v_seq = v_flat[: pos + 1].permute(1, 0, 2).repeat_interleave(g, dim=0).float()
-        probs = F.softmax(tp.bmm(q_rot.float().unsqueeze(1), k_seq.transpose(1, 2)) / math.sqrt(D), dim=-1)
+        probs = F.softmax(tp.bmm(q_rot.float().unsqueeze(1), k_seq.transpose(1, 2)) / (D ** 0.5), dim=-1)
         attn = tp.bmm(probs, v_seq).squeeze(1).reshape(1, Hq * D).to(tp.bfloat16)
         x_mid = x + F.linear(attn, wo_dq)
         xmf = x_mid.float()
@@ -1198,5 +1198,388 @@ def test_cuda_autotuned_swiglu_and_none_bias_elevation():
         out = compiled(x, w_gu, None, w_dn, None)
         tp.cuda.synchronize()
     assert (out.float() - ref.float()).abs().max().item() / max(ref.float().abs().max().item(), 1.0) < 2e-2
+
+
+# ---------------------------------------------------------------------------
+# 11. Wave-4 tests: SharedScratchPool, Checkpoint Resume, Auto MoE/TF, Multi-DSL,
+#     Multi-Stream/PDL DAG, DTensor Mesh SBP, tp-opt Lease/Worktree, Zero-Python C11 .play
+# ---------------------------------------------------------------------------
+
+def test_shared_workspace_allocator_and_dtensor_mesh_sbp():
+    from tensorplay.compiler.backends.stax.programs import (
+        MeshPlacement,
+        SBPBroadcast,
+        SBPPartial,
+        SBPSplit,
+        sbp_from_dtensor_placements,
+        sbp_to_dtensor_placements,
+    )
+    from tensorplay.compiler.backends.stax.runtime.pooled_allocator import (
+        alloc_shared_workspace,
+        shared_workspace_pool_stats,
+    )
+    from tensorplay.distributed.tensor.placement_types import Partial, Replicate, Shard
+
+    dev = "cuda" if tp.cuda.is_available() else "cpu"
+    v_small = alloc_shared_workspace(0, (32, 64), (64, 1), tp.float32, dev, pool_key="ut_wave4_pool")
+    v_large = alloc_shared_workspace(0, (64, 128), (128, 1), tp.float32, dev, pool_key="ut_wave4_pool")
+    v_small_again = alloc_shared_workspace(0, (32, 64), (64, 1), tp.float32, dev, pool_key="ut_wave4_pool")
+    assert v_large.data_ptr() == v_small_again.data_ptr()
+    stats = shared_workspace_pool_stats()
+    assert any(k.endswith(":ut_wave4_pool") and cap >= 64 * 128 * 4 for k, cap in stats.items())
+
+    # DTensor placement <-> SBP roundtrip & DeviceMesh lift
+    places = (Replicate(), Shard(1), Partial("sum"))
+    sbps = sbp_from_dtensor_placements(places)
+    assert isinstance(sbps[0], SBPBroadcast)
+    assert isinstance(sbps[1], SBPSplit) and sbps[1].dim == 1
+    assert isinstance(sbps[2], SBPPartial)
+    assert sbp_to_dtensor_placements(sbps) == places
+
+    class _FakeMesh:
+        shape = (2, 4)
+        mesh_dim_names = ("dp", "tp")
+
+    mp = MeshPlacement.from_device_mesh(_FakeMesh(), topology=get_target_spec("nvidia-sm90").topology)
+    assert mp.format_spec() == "dtyx=2x4x8x16/ncbb"
+    assert mp.chip_count() == 8
+
+
+def test_tp_opt_gpu_lease_worktree_and_zero_python_c11_play(tmp_path: Path):
+    import json
+    import shutil
+    import subprocess
+    from tensorplay.compiler.backends.stax.codegen.edge_cpp import (
+        EdgeCppQ4Runner,
+        compile_edge_cpp_swiglu_q4_0,
+        quantize_pack_q4_0_numpy,
+    )
+    from tools.tp_opt import FileGpuLease, GitWorktreeSandbox
+
+    # Verify FileGpuLease acquire/release cleanly.
+    with FileGpuLease(0, lease_dir=tmp_path / "leases", owner="pytest") as lease:
+        assert lease.lease_path.is_file()
+        assert lease.metadata["owner"] == "pytest"
+
+    # Verify GitWorktreeSandbox creates & removes an isolated detached worktree.
+    repo_root = Path(__file__).resolve().parents[2]
+    wt_dir = tmp_path / "wt_sandbox"
+    with GitWorktreeSandbox(repo_root, wt_dir) as wt:
+        assert (wt / "CMakeLists.txt").is_file()
+    assert not wt_dir.exists()
+
+    # Verify CLI `python3 -m tensorplay.export.play verify` AND pure zero-Python C11 execution via libp10.so!
+    H, I = 128, 256
+    art = compile_edge_cpp_swiglu_q4_0(H, I, output_dir=tmp_path / "edge", openmp=True)
+    runner_py = EdgeCppQ4Runner(art)
+    rng = np.random.default_rng(77)
+    x = rng.standard_normal((H,), dtype=np.float32)
+    rw = rng.standard_normal((H,), dtype=np.float32) * 0.1 + 1.0
+    w_gu = rng.standard_normal((2 * I, H), dtype=np.float32) * 0.05
+    w_dn = rng.standard_normal((H, I), dtype=np.float32) * 0.05
+    gu_q, gu_s = quantize_pack_q4_0_numpy(w_gu)
+    dn_q, dn_s = quantize_pack_q4_0_numpy(w_dn)
+    y_py = runner_py(x, rw, gu_q, gu_s, dn_q, dn_s)
+
+    play_path = tmp_path / "edge_q4_v2.play"
+    save_multi_bucket_play(
+        play_path,
+        model_name="edge_q4_test",
+        weights={
+            "rms_w": rw.tobytes(),
+            "w_gu_q": gu_q.tobytes(),
+            "w_gu_s": gu_s.tobytes(),
+            "w_dn_q": dn_q.tobytes(),
+            "w_dn_s": dn_s.tobytes(),
+        },
+        buckets={"decode_1": {"tokens": 1, "quantization": "q4_0"}},
+        shared_pool_bytes=art.scratch_bytes,
+        target_artifacts={
+            f"cpu:{art.isa_tag}:q4_0": {
+                "symbol": art.symbol,
+                "binary_bytes": art.library_path.read_bytes(),
+                "quantization": "q4_0",
+            },
+        },
+        native_constant_order=("rms_w", "w_gu_q", "w_gu_s", "w_dn_q", "w_dn_s"),
+        native_input_shapes=((H,),),
+        native_output_shapes=((H,),),
+    )
+
+    cli_proc = subprocess.run(
+        ["python3", "-m", "tensorplay.export.play", "verify", str(play_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    cli_json = json.loads(cli_proc.stdout)
+    assert cli_json["ok"] is True
+    assert cli_json["result"]["abi_contract_verified"] is True
+
+    libp10 = repo_root / "tensorplay" / "lib" / "libp10.so"
+    if shutil.which("gcc") and libp10.is_file():
+        x_bin = tmp_path / "x.bin"
+        y_bin = tmp_path / "y.bin"
+        x_bin.write_bytes(x.tobytes())
+        c_src = tmp_path / "play_c11_runner.c"
+        c_src.write_text(
+            r'''
+#include "tensorplay/play/c_api.h"
+#include <stdio.h>
+#include <stdlib.h>
+int main(int argc, char** argv) {
+    TP_PlayOpenOptions opts = {0};
+    opts.struct_size = sizeof(TP_PlayOpenOptions);
+    opts.device_preference = TP_PLAY_DEVICE_CPU;
+    opts.verify_crc32 = 1;
+    TP_PlayHandle h = NULL;
+    if (tp_play_open(argv[1], &opts, &h) != TP_PLAY_OK) return 2;
+    TP_PlayInfo info = {0};
+    tp_play_get_info(h, &info);
+    if (!info.zero_copy_mmap || info.num_constants != 5) return 3;
+    int H = atoi(argv[4]);
+    float* x = (float*)malloc((size_t)H * sizeof(float));
+    float* y = (float*)calloc((size_t)H, sizeof(float));
+    FILE* fx = fopen(argv[2], "rb");
+    if (fread(x, sizeof(float), (size_t)H, fx) != (size_t)H) return 4;
+    fclose(fx);
+    const void* ins[1] = { x };
+    void* outs[1] = { y };
+    if (tp_play_run(h, ins, outs, NULL, NULL) != TP_PLAY_OK) return 5;
+    FILE* fy = fopen(argv[3], "wb");
+    fwrite(y, sizeof(float), (size_t)H, fy);
+    fclose(fy);
+    free(x); free(y);
+    tp_play_close(h);
+    return 0;
+}
+''',
+            encoding="utf-8",
+        )
+        exe = tmp_path / "play_c11_runner"
+        subprocess.run(
+            [
+                "gcc",
+                "-std=c11",
+                "-O2",
+                f"-I{repo_root / 'p10' / 'include'}",
+                str(c_src),
+                f"-L{libp10.parent}",
+                f"-Wl,-rpath,{libp10.parent}",
+                "-lp10",
+                "-o",
+                str(exe),
+            ],
+            check=True,
+        )
+        subprocess.run([str(exe), str(play_path), str(x_bin), str(y_bin), str(H)], check=True)
+        y_c11 = np.frombuffer(y_bin.read_bytes(), dtype=np.float32)
+        np.testing.assert_array_equal(y_c11, y_py)
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_cuda_checkpoint_resume_auto_moe_transformer_and_concurrent_dag(tmp_path: Path):
+    import math
+    from tensorplay.compiler.backends.stax.programs import (
+        ConcurrentProgramExecutor,
+        PersistentDecodeMLP,
+        ProgramNode,
+    )
+    from tools.tp_opt import CandidateVariant, run_autonomous_opt_loop
+
+    # 1. Checkpoint stop_after -> with_override -> resume
+    H, I = 1024, 3072
+    x = tp.randn(1, H, device="cuda", dtype=tp.bfloat16)
+    w_gu = tp.nn.Parameter(tp.randn(2 * I, H, device="cuda", dtype=tp.bfloat16) * 0.02, requires_grad=True)
+    w_dn = tp.nn.Parameter(tp.randn(H, I, device="cuda", dtype=tp.bfloat16) * 0.02, requires_grad=True)
+
+    def mlp_fn(inp, gu, dn):
+        h = F.linear(inp, gu)
+        return F.linear(F.silu(h[:, :I]) * h[:, I:], dn)
+
+    stopped = None
+    try:
+        with CheckpointSession(region_name="w4_resume", stop_after="captured"):
+            c1 = tp.compile(mlp_fn, backend="stax", strict_native=True, options={"stax.megakernel": True})
+            with tp.inference_mode():
+                c1(x, w_gu, w_dn)
+    except CheckpointStopRequested as exc:
+        stopped = exc.checkpoint
+    assert stopped is not None
+    edited = stopped.with_override(selection_overrides={"megakernel_elevation": "standard"})
+    with CheckpointSession.resume(edited) as sess_r:
+        c2 = tp.compile(mlp_fn, backend="stax", strict_native=True, options={"stax.megakernel": True})
+        with tp.inference_mode():
+            y_r = c2(x, w_gu, w_dn)
+            tp.cuda.synchronize()
+    assert tuple(y_r.shape) == (1, H)
+    assert sess_r.checkpoints["scheduled"].selections[0].chosen == "standard"
+    assert sess_r.checkpoints["scheduled"].selections[0].overridden is True
+
+    # 2. Automatic Sparse MoE elevation via tp.compile
+    Im, E, K = 512, 16, 4
+    rw = tp.nn.Parameter(tp.ones(H, device="cuda", dtype=tp.bfloat16), requires_grad=True)
+    wr = tp.nn.Parameter(tp.randn(E, H, device="cuda", dtype=tp.bfloat16) * 0.1, requires_grad=True)
+    wgu_e = tp.nn.Parameter(tp.randn(E, 2 * Im, H, device="cuda", dtype=tp.bfloat16) * 0.02, requires_grad=True)
+    wdn_e = tp.nn.Parameter(tp.randn(E, H, Im, device="cuda", dtype=tp.bfloat16) * 0.02, requires_grad=True)
+
+    def moe_fn(inp, r_w, r_proj, gu_e, dn_e):
+        xf = inp.float()
+        xn = (xf * tp.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + 1e-6)).to(tp.bfloat16) * r_w
+        probs = F.softmax(F.linear(xn, r_proj).float().view(-1), dim=-1)
+        top_w, top_i = tp.topk(probs, K, dim=-1)
+        top_w = top_w / top_w.sum()
+        h_gu = tp.einsum("bh,kih->ki", xn.float(), gu_e[top_i].float())
+        h = F.silu(h_gu[:, :Im]) * h_gu[:, Im:]
+        outs = tp.einsum("ki,khi->kh", h, dn_e[top_i].float())
+        return ((outs * top_w.unsqueeze(-1)).sum(dim=0, keepdim=True) + inp.float()).to(tp.bfloat16)
+
+    with CheckpointSession(region_name="w4_auto_moe") as sess_m:
+        c_moe = tp.compile(moe_fn, backend="stax", strict_native=True, options={"stax.megakernel": True})
+        with tp.inference_mode():
+            y_m_ref = moe_fn(x, rw, wr, wgu_e, wdn_e)
+            y_m = c_moe(x, rw, wr, wgu_e, wdn_e)
+            tp.cuda.synchronize()
+    assert sess_m.checkpoints["scheduled"].selections[0].chosen == "persistent_sparse_moe"
+    assert (y_m.float() - y_m_ref.float()).abs().max().item() / max(y_m_ref.float().abs().max().item(), 1.0) < 2e-2
+
+    # 3. Automatic 14-op GQA Transformer Layer elevation via tp.compile
+    Hq, Hkv, D = 16, 8, 64
+    n1 = tp.nn.Parameter(tp.ones(H, device="cuda", dtype=tp.bfloat16), requires_grad=True)
+    n2 = tp.nn.Parameter(tp.ones(H, device="cuda", dtype=tp.bfloat16), requires_grad=True)
+    wqkv = tp.nn.Parameter(tp.randn((Hq + 2 * Hkv) * D, H, device="cuda", dtype=tp.bfloat16) * 0.02, requires_grad=True)
+    wo = tp.nn.Parameter(tp.randn(H, Hq * D, device="cuda", dtype=tp.bfloat16) * 0.02, requires_grad=True)
+    cos = tp.cos(tp.arange(D // 2, device="cuda", dtype=tp.float32) * 0.1).to(tp.bfloat16)
+    sin = tp.sin(tp.arange(D // 2, device="cuda", dtype=tp.float32) * 0.1).to(tp.bfloat16)
+    kc0 = tp.randn(128, Hkv, D, device="cuda", dtype=tp.bfloat16) * 0.1
+    vc0 = tp.randn(128, Hkv, D, device="cuda", dtype=tp.bfloat16) * 0.1
+
+    def tf_fn(inp, n1_w, w_qkv, cv, sv, kc, vc, w_o, n2_w, gu, dn, pos):
+        xf = inp.float()
+        x1 = (xf * tp.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + 1e-6)).to(tp.bfloat16) * n1_w
+        qkv = F.linear(x1, w_qkv).view(-1)
+        q = qkv[: Hq * D].view(Hq, D).float()
+        k = qkv[Hq * D : (Hq + Hkv) * D].view(Hkv, D).float()
+        v = qkv[(Hq + Hkv) * D :].view(Hkv, D)
+        half = D // 2
+        cf, sf = cv.float(), sv.float()
+        q_rot = tp.cat([q[:, :half] * cf - q[:, half:] * sf, q[:, half:] * cf + q[:, :half] * sf], dim=-1).to(tp.bfloat16)
+        k_rot = tp.cat([k[:, :half] * cf - k[:, half:] * sf, k[:, half:] * cf + k[:, :half] * sf], dim=-1).to(tp.bfloat16)
+        kc[pos] = k_rot
+        vc[pos] = v
+        k_seq = kc[: pos + 1].permute(1, 0, 2).repeat_interleave(Hq // Hkv, dim=0).float()
+        v_seq = vc[: pos + 1].permute(1, 0, 2).repeat_interleave(Hq // Hkv, dim=0).float()
+        probs = F.softmax(tp.bmm(q_rot.float().unsqueeze(1), k_seq.transpose(1, 2)) / (D ** 0.5), dim=-1)
+        attn = tp.bmm(probs, v_seq).squeeze(1).reshape(1, Hq * D).to(tp.bfloat16)
+        xm = inp + F.linear(attn, w_o)
+        xmf = xm.float()
+        x2 = (xmf * tp.rsqrt((xmf * xmf).mean(dim=-1, keepdim=True) + 1e-6)).to(tp.bfloat16) * n2_w
+        h = F.linear(x2, gu)
+        return xm + F.linear(F.silu(h[:, :I]) * h[:, I:], dn)
+
+    kc_a, vc_a = kc0.clone(), vc0.clone()
+    kc_b, vc_b = kc0.clone(), vc0.clone()
+    with CheckpointSession(region_name="w4_auto_tf") as sess_t:
+        c_tf = tp.compile(tf_fn, backend="stax", strict_native=True, options={"stax.megakernel": True})
+        with tp.inference_mode():
+            y_t_ref = tf_fn(x, n1, wqkv, cos, sin, kc_a, vc_a, wo, n2, w_gu, w_dn, 31)
+            y_t = c_tf(x, n1, wqkv, cos, sin, kc_b, vc_b, wo, n2, w_gu, w_dn, 31)
+            tp.cuda.synchronize()
+    assert sess_t.checkpoints["scheduled"].selections[0].chosen == "persistent_transformer_14op"
+    assert (y_t.float() - y_t_ref.float()).abs().max().item() / max(y_t_ref.float().abs().max().item(), 1.0) < 2e-2
+
+    # 4. Concurrent multi-stream CUDA DAG + symmetric SM90 PDL
+    dag = ConcurrentProgramExecutor(
+        [
+            ProgramNode("n0", (), grid=(16, 1, 1), num_warps=4, registers_per_thread=48),
+            ProgramNode("l", ("n0",), grid=(16, 1, 1), num_warps=4, registers_per_thread=48),
+            ProgramNode("r", ("n0",), grid=(16, 1, 1), num_warps=4, registers_per_thread=48),
+            ProgramNode("j", ("l", "r"), grid=(16, 1, 1), num_warps=4, registers_per_thread=48),
+        ],
+        topology=get_target_spec("nvidia-sm90").topology,
+        pdl_supported=True,
+    )
+    xg = tp.randn(64, 64, device="cuda", dtype=tp.float32)
+    out_dag = dag.execute(
+        {
+            "n0": lambda d: xg * 2.0,
+            "l": lambda d: d["n0"] + 1.0,
+            "r": lambda d: d["n0"] - 3.0,
+            "j": lambda d: d["l"] + d["r"],
+        }
+    )
+    tp.cuda.synchronize()
+    assert tp.allclose(out_dag["j"], (xg * 2.0 + 1.0) + (xg * 2.0 - 3.0), atol=1e-5)
+    assert sum(p.pdl_wait for p in dag.pdl_plan) == sum(p.pdl_launch_dependents for p in dag.pdl_plan) > 0
+
+    # 5. Live autonomous tp-opt closed loop with FileGpuLease & CUBIN SASS audit
+    runner_m = PersistentDecodeMLP(H, I, has_rmsnorm=False, has_residual=False, waves_per_sm=4)
+    opt_rep = run_autonomous_opt_loop(
+        workdir=tmp_path / "tp_opt_ut",
+        workload_name="ut_swiglu_b1",
+        baseline_fn=lambda: mlp_fn(x, w_gu, w_dn),
+        candidates=[
+            CandidateVariant(
+                "mega_b1",
+                "single-launch cooperative decode MLP",
+                lambda: runner_m(x, w_gu, w_dn),
+                lambda: runner_m.last_compiled_kernel,
+            )
+        ],
+        warmup=5,
+        iters_per_run=10,
+        num_runs=3,
+    )
+    assert opt_rep["generalization_gate_passed"] is True
+    assert opt_rep["trials"][0]["numerics_ok"] is True
+    assert opt_rep["trials"][0]["sass"]["stack_frame_bytes"] == 0
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_cuda_multi_dsl_tilelang_cutedsl_and_tle_templates():
+    import ast
+    from tensorplay.compiler.backends.stax.kernel_providers import (
+        HAS_CUTEDSL,
+        HAS_TILELANG,
+        cutedsl_silu_and_mul,
+        emit_cutedsl_sm90_wgmma_template,
+        emit_tle_moe_align_source,
+        emit_tle_pipelined_attention_source,
+        emit_tle_remote_allreduce_source,
+        tilelang_bf16_gemm,
+        tilelang_swiglu_gemm,
+    )
+
+    for src in (
+        emit_tle_moe_align_source(64),
+        emit_tle_pipelined_attention_source(128),
+        emit_tle_remote_allreduce_source(4),
+        emit_cutedsl_sm90_wgmma_template(),
+    ):
+        ast.parse(src)
+
+    if HAS_TILELANG:
+        a = tp.randn(128, 256, device="cuda", dtype=tp.bfloat16) * 0.5
+        b = tp.randn(256, 256, device="cuda", dtype=tp.bfloat16) * 0.5
+        c_tl = tilelang_bf16_gemm(a, b)
+        tp.cuda.synchronize()
+        c_ref = F.linear(a, b)
+        assert (c_tl.float() - c_ref.float()).abs().max().item() / max(c_ref.float().abs().max().item(), 1.0) < 2e-2
+
+        w_gu = tp.randn(512, 256, device="cuda", dtype=tp.bfloat16) * 0.2
+        s_tl = tilelang_swiglu_gemm(a, w_gu)
+        tp.cuda.synchronize()
+        gu_ref = F.linear(a, w_gu)
+        s_ref = F.silu(gu_ref[:, :256]) * gu_ref[:, 256:]
+        assert (s_tl.float() - s_ref.float()).abs().max().item() / max(s_ref.float().abs().max().item(), 1.0) < 2e-2
+
+    if HAS_CUTEDSL:
+        g = tp.randn(64, 256, device="cuda", dtype=tp.bfloat16)
+        u = tp.randn(64, 256, device="cuda", dtype=tp.bfloat16)
+        y_c = cutedsl_silu_and_mul(g, u)
+        tp.cuda.synchronize()
+        y_ref = F.silu(g) * u
+        assert (y_c.float() - y_ref.float()).abs().max().item() / max(y_ref.float().abs().max().item(), 1.0) < 2e-2
+
 
 
