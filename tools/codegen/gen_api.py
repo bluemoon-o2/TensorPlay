@@ -714,7 +714,8 @@ def generate_cpp_shards(funcs: list[NativeFunction], *,
                     '            static const OperatorHandle __tp_handle = '
                     f'Dispatcher::singleton().findHandle("{f.func_name}");')
                 lines.append(
-                    "            if (!__tp_handle || !__tp_handle.getKernel(__tp_key)) {")
+                    "            if (!__tp_handle || (!__tp_handle.getKernel(__tp_key) && "
+                    "!Dispatcher::singleton().boxedKernel(__tp_handle, __tp_key))) {")
                 lines.append(
                     f'                TP_THROW(NotImplementedError, "No native batch rule registered for {f.func_name}");')
                 lines.append("            }")

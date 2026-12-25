@@ -293,9 +293,11 @@ def test_kwargs_are_passed():
     np.testing.assert_allclose(_numpy(out), np.full(3, 2.0))
 
 
-def test_in_place_kernels_are_not_available():
-    with pytest.raises(NotImplementedError, match="add_"):
-        func.vmap(lambda row: row.add_(1))(tp.ones(3, 2))
+def test_in_place_kernels_use_boxed_fallback_and_reject_unbatched_mutation():
+    out = func.vmap(lambda row: row.add_(1))(tp.ones(3, 2))
+    np.testing.assert_allclose(_numpy(out), np.full((3, 2), 2.0))
+    with pytest.raises(RuntimeError, match="unbatched"):
+        func.vmap(lambda u, b: u.add_(b), in_dims=(None, 0))(tp.ones(2), tp.ones(3, 2))
 
 
 def test_mismatched_batch_sizes_are_rejected():
