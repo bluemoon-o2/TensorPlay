@@ -26,13 +26,13 @@ using StrideVector = TensorIteratorBase::StrideVector;
 
 namespace {
 
-inline void get_base_ptrs_impl(char** ptrs, const std::vector<OperandInfo>& operands) {
+inline void get_base_ptrs_impl(char** ptrs, const TensorIteratorBase::OperandVector& operands) {
   std::transform(operands.begin(), operands.end(), ptrs, [](const OperandInfo& op) {
     return static_cast<char*>(op.data);
   });
 }
 
-inline void get_strides_impl(int64_t* strides, const std::vector<OperandInfo>& operands, int64_t ndim) {
+inline void get_strides_impl(int64_t* strides, const TensorIteratorBase::OperandVector& operands, int64_t ndim) {
   for (const auto dim : irange(ndim)) {
     for (const auto arg : irange(operands.size())) {
       *strides++ = operands[arg].stride_bytes[dim];
@@ -821,8 +821,8 @@ void TensorIteratorBase::cast_outputs() {
   for (auto& op : operands_) {
     if (op.is_output && op.original_tensor().defined() &&
         op.original_tensor().dtype() != op.current_dtype) {
-      auto& original_tensor = op.original_tensor();
-      auto& tensor = op.tensor();
+      Tensor original_tensor = op.original_tensor();
+      const auto& tensor = op.tensor();
       if (!same_sizes(original_tensor, tensor)) {
         auto resized = Tensor::empty(
             static_cast<std::vector<int64_t>>(tensor.shape()),
@@ -874,9 +874,9 @@ void TensorIteratorBase::select_all_keeping_dim(int start_dim, const DimVector& 
 
 TensorIterator TensorIterator::binary_op(Tensor& out, const Tensor& a, const Tensor& b) {
   return TensorIteratorConfig()
-    .add_owned_output(out)
-    .add_owned_const_input(a)
-    .add_owned_const_input(b)
+    .add_borrowed_output(out)
+    .add_borrowed_const_input(a)
+    .add_borrowed_const_input(b)
     .promote_inputs_to_common_dtype(true)
     .check_all_same_dtype(false)
     .build();
@@ -886,8 +886,8 @@ TensorIterator TensorIterator::reduce_op(Tensor& out, const Tensor& a) {
   TP_CHECK(out.defined(), "output must be defined");
   return TensorIteratorConfig()
     .set_check_mem_overlap(false)
-    .add_owned_output(out)
-    .add_owned_const_input(a)
+    .add_borrowed_output(out)
+    .add_borrowed_const_input(a)
     .resize_outputs(false)
     .is_reduction(true)
     .promote_inputs_to_common_dtype(true)
@@ -903,9 +903,9 @@ TensorIterator TensorIterator::reduce_op2(Tensor& out, const Tensor& a, const Te
   TP_CHECK(same_sizes(a, b), "reduce_op2(): expected both inputs to have same sizes");
   return TensorIteratorConfig()
     .set_check_mem_overlap(false)
-    .add_owned_output(out)
-    .add_owned_const_input(a)
-    .add_owned_const_input(b)
+    .add_borrowed_output(out)
+    .add_borrowed_const_input(a)
+    .add_borrowed_const_input(b)
     .resize_outputs(false)
     .is_reduction(true)
     .promote_inputs_to_common_dtype(true)
@@ -927,9 +927,9 @@ TensorIterator TensorIterator::reduce_op(Tensor& out1, Tensor& out2, const Tenso
       "reduce_op(): expected both outputs to have same strides");
   return TensorIteratorConfig()
     .set_check_mem_overlap(false)
-    .add_owned_output(out1)
-    .add_owned_output(out2)
-    .add_owned_const_input(a)
+    .add_borrowed_output(out1)
+    .add_borrowed_output(out2)
+    .add_borrowed_const_input(a)
     .resize_outputs(false)
     .is_reduction(true)
     .check_all_same_dtype(false)
@@ -938,8 +938,7 @@ TensorIterator TensorIterator::reduce_op(Tensor& out1, Tensor& out2, const Tenso
 
 void TensorIteratorBase::populate_operands(TensorIteratorConfig& config) {
   for (const auto idx : irange(config.tensors_.size())) {
-    auto& tensor = config.tensors_[idx];
-    operands_.emplace_back(tensor);
+    operands_.emplace_back(std::move(config.tensors_[idx]));
     operands_[idx].is_const = config.is_tensor_const(idx);
   }
   num_outputs_ = config.num_outputs_;

@@ -227,7 +227,8 @@ void binary_kernel_reduce_vec(TensorIteratorBase& iter, func_t op, vec_func_t vo
     std::is_same_v<typename traits::result_type, typename traits::arg2_t>,
     "all types must match");
 
-  iter.output_base().fill_(ident);
+  Tensor out = iter.output_base();
+  out.fill_(ident);
   iter.parallel_reduce([&](char** data, const int64_t* strides, int64_t size0, int64_t size1) {
     int64_t outer_strides[] = { strides[2], strides[3] };
     if (is_contiguous_reduction<traits>(strides)) {
@@ -362,7 +363,8 @@ void binary_kernel_reduce2_vec(
     func_t op, vec_func_t vop, combine_t cop, vec_combine_t vcop,
     double ident = 0) {
   using scalar_t = typename function_traits<func_t>::result_type;
-  iter.output_base().fill_(ident);
+  Tensor out = iter.output_base();
+  out.fill_(ident);
   iter.for_each([&](char** data, const int64_t* strides, int64_t size0, int64_t size1) {
     const int64_t out_red = strides[0];
     const int64_t a_red = strides[1];

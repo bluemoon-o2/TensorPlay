@@ -538,7 +538,7 @@ inline TensorIterator make_scalar_iter(const Tensor& out, const Tensor& input,
         .check_all_same_dtype(false)
         .add_output(out)
         .add_input(input)
-        .add_input(scalar_tensor)
+        .add_owned_input(scalar_tensor)
         .build();
 }
 
@@ -1804,8 +1804,8 @@ inline void get_grid_block(int64_t n, dim3& grid, dim3& block) {
 }
 
 inline bool has_output_alias(const Tensor& out, const Tensor& input) {
-    auto out_impl = out.unsafeGetTensorImpl();
-    auto input_impl = input.unsafeGetTensorImpl();
+    const auto& out_impl = out.unsafeGetTensorImpl();
+    const auto& input_impl = input.unsafeGetTensorImpl();
     return out_impl != nullptr && input_impl != nullptr &&
            out_impl->storage().defined() && input_impl->storage().defined() &&
            out_impl->storage().is_same(input_impl->storage());

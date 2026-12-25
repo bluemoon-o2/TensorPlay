@@ -544,8 +544,8 @@ Tensor glu_backward_cuda(const Tensor& grad_output, const Tensor& self, int64_t 
 }
 
 bool is_set_to_cuda(const Tensor& self, const Tensor& other) {
-    const auto self_impl = self.unsafeGetTensorImpl();
-    const auto other_impl = other.unsafeGetTensorImpl();
+    const auto& self_impl = self.unsafeGetTensorImpl();
+    const auto& other_impl = other.unsafeGetTensorImpl();
     if (!self_impl || !other_impl || !self_impl->has_storage() ||
         !other_impl->has_storage()) {
         return false;

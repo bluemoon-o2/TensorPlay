@@ -451,7 +451,8 @@ inline void unary_outer_loop(
 
 template <typename Acc, typename Scalar = Acc>
 void cascade_sum(TensorIteratorBase& iter) {
-  iter.output_base().zero_();
+  Tensor out = iter.output_base();
+  out.zero_();
   iter.parallel_reduce(
       [&](char** data, const int64_t* strides, int64_t size0, int64_t size1) {
         int64_t in_strides[] = {strides[1], strides[3]};

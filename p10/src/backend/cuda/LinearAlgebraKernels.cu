@@ -101,8 +101,8 @@ Tensor expand_gemm_input_cuda(const Tensor& input, const std::vector<int64_t>& t
 // finished reading it, even where element i is read before element i is
 // stored.
 bool shares_storage(const Tensor& first, const Tensor& second) {
-    const auto first_impl = first.unsafeGetTensorImpl();
-    const auto second_impl = second.unsafeGetTensorImpl();
+    const auto& first_impl = first.unsafeGetTensorImpl();
+    const auto& second_impl = second.unsafeGetTensorImpl();
     if (!first_impl || !second_impl) {
         return false;
     }

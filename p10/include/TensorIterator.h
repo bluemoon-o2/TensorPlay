@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Tensor.h"
+#include "MaybeOwned.h"
+#include "SmallVector.h"
 #include "DType.h"
 #include "Device.h"
 #include "DynamicCast.h"
@@ -32,14 +34,16 @@ class TensorIteratorConfig;
 
 struct OperandInfo {
   OperandInfo() = default;
-  explicit OperandInfo(Tensor t) : tensor_(std::move(t)) {
-    if (tensor_.defined()) {
-      device = tensor_.device();
-      target_dtype = tensor_.dtype();
+  explicit OperandInfo(MaybeOwned<Tensor>&& t) : tensor_(std::move(t)) {
+    if (tensor_->defined()) {
+      device = tensor_->device();
+      target_dtype = tensor_->dtype();
       current_dtype = target_dtype;
     }
     validate();
   }
+  explicit OperandInfo(Tensor t)
+      : OperandInfo(MaybeOwned<Tensor>::owned(std::move(t))) {}
   OperandInfo(const OperandInfo&) = default;
   OperandInfo& operator=(const OperandInfo&) = default;
   OperandInfo(OperandInfo&&) noexcept = default;
@@ -82,33 +86,36 @@ struct OperandInfo {
 
   void validate() {}
 
-  const Tensor& tensor() const { return tensor_; }
-  Tensor& tensor() { return tensor_; }
-  const Tensor& original_tensor() const { return original_tensor_; }
-  Tensor& original_tensor() { return original_tensor_; }
+  const Tensor& tensor() const { return *tensor_; }
+  const Tensor& original_tensor() const { return *original_tensor_; }
 
   // Set tensor to a new value, and store the old tensor value in
   // original_tensor. Should only ever be called once for the lifetime of an
   // operand.
+  void exchange_tensor(MaybeOwned<Tensor>&& new_tensor) {
+    original_tensor_ = std::exchange(tensor_, std::move(new_tensor));
+  }
   void exchange_tensor(Tensor new_tensor) {
-    original_tensor_ = tensor_;
-    tensor_ = std::move(new_tensor);
+    exchange_tensor(MaybeOwned<Tensor>::owned(std::move(new_tensor)));
   }
 
   // Move original_tensor back into tensor; exchange_tensor must have been
   // called before.
   void restore_original_tensor() {
     tensor_ = std::move(original_tensor_);
-    original_tensor_ = Tensor();
+    original_tensor_ = MaybeOwned<Tensor>::owned(std::in_place);
   }
 
-  void set_tensor(Tensor new_tensor) {
+  void set_tensor(MaybeOwned<Tensor>&& new_tensor) {
     tensor_ = std::move(new_tensor);
+  }
+  void set_tensor(Tensor new_tensor) {
+    set_tensor(MaybeOwned<Tensor>::owned(std::move(new_tensor)));
   }
 
  private:
-  Tensor tensor_;
-  Tensor original_tensor_;
+  MaybeOwned<Tensor> tensor_ = MaybeOwned<Tensor>::owned(std::in_place);
+  MaybeOwned<Tensor> original_tensor_ = MaybeOwned<Tensor>::owned(std::in_place);
 };
 
 enum class FastSetupType : uint8_t {
@@ -118,15 +125,11 @@ enum class FastSetupType : uint8_t {
 
 struct TensorIterator;
 
-//   - tensorplay:: namespace, Tensor held by value (shared_ptr semantics)
-//   - IntArrayRef -> std::vector<int64_t>, SmallVector -> std::vector
-//   - function_ref -> std::function
-//   - no meta tensors, no MemoryFormat (fast setup only allocates
-//     contiguous), no TensorOptions (DType+Device passed directly)
 struct TensorIteratorBase {
   using DimMask = std::bitset<64>;
-  using PtrVector = std::vector<char*>;
+  using PtrVector = SmallVector<char*, 4>;
   using StrideVector = std::vector<int64_t>;
+  using OperandVector = SmallVector<OperandInfo, 4>;
 
   // The inner-loop function operates on the fastest moving dimension. It
   // implements element-wise operations in terms of 1-d strided tensors.
@@ -229,7 +232,6 @@ struct TensorIteratorBase {
   }
 
   const Tensor& tensor(int64_t arg) const { return operands_[arg].tensor(); }
-  Tensor& tensor(int64_t arg) { return operands_[arg].tensor(); }
   // One tensor type serves both roles here, so the _base spellings are thin
   // aliases kept so call sites can name either.
   const Tensor& tensor_base(int64_t arg) const { return tensor(arg); }
@@ -237,12 +239,7 @@ struct TensorIteratorBase {
     TP_CHECK(arg < num_outputs_, "output index out of bounds");
     return tensor(arg);
   }
-  Tensor& output(int64_t arg = 0) {
-    TP_CHECK(arg < num_outputs_, "output index out of bounds");
-    return tensor(arg);
-  }
   const Tensor& output_base(int64_t arg = 0) const { return output(arg); }
-  Tensor& output_base(int64_t arg = 0) { return output(arg); }
   const Tensor& input(int64_t arg = 0) const {
     TP_CHECK(
         arg >= 0 && arg < ntensors() - num_outputs_,
@@ -418,7 +415,7 @@ struct TensorIteratorBase {
   /// will ultimately be responsible for allocating the output; in those
   /// cases, tensor is simply undefined (and will be populated later
   /// during build()).
-  std::vector<OperandInfo> operands_;
+  OperandVector operands_;
 
   /// Number of outputs in operands_ (the length of the outputs prefix
   /// in operands_).
@@ -478,45 +475,60 @@ class TensorIteratorConfig final {
   TensorIteratorConfig& operator=(TensorIteratorConfig&&) = default;
   ~TensorIteratorConfig() = default;
 
-  /// Construction. Tensor is a shared_ptr value type, so "borrowed" and
-  /// "owned" storage are identical here.
-  /// Important: the outputs have to be added before the inputs.
+  /// Construction. Stores input/output Tensors without incrementing reference
+  /// counts; callers must keep borrowed arguments alive for the iterator's
+  /// lifetime. Important: all outputs must be added before inputs.
   TensorIteratorConfig& add_output(const Tensor& output) {
-    return add_owned_output(output);
+    return add_borrowed_output(output);
   }
   TensorIteratorConfig& add_input(const Tensor& input) {
-    return add_owned_input(input);
+    return add_borrowed_input(input);
   }
   TensorIteratorConfig& add_const_input(const Tensor& input) {
-    return add_owned_const_input(input);
+    return add_borrowed_const_input(input);
   }
 
+  TensorIteratorConfig& add_output(Tensor&&) = delete;
+  TensorIteratorConfig& add_input(Tensor&&) = delete;
+  TensorIteratorConfig& add_const_input(Tensor&&) = delete;
+
   TensorIteratorConfig& add_owned_output(const Tensor& output) {
-    tensors_.push_back(output);
+    tensors_.push_back(MaybeOwned<Tensor>::owned(std::in_place, output));
     ++num_outputs_;
     return *this;
   }
   TensorIteratorConfig& add_owned_input(const Tensor& input) {
-    tensors_.push_back(input);
+    tensors_.push_back(MaybeOwned<Tensor>::owned(std::in_place, input));
     ++num_inputs_;
     return *this;
   }
   TensorIteratorConfig& add_owned_const_input(const Tensor& input) {
-    tensors_.push_back(input);
-    const_tensor_indices_.push_back(tensors_.size() - 1);
+    const_tensor_indices_.push_back(tensors_.size());
+    tensors_.push_back(MaybeOwned<Tensor>::owned(std::in_place, input));
     ++num_inputs_;
     return *this;
   }
 
   TensorIteratorConfig& add_borrowed_output(const Tensor& output) {
-    return add_owned_output(output);
+    tensors_.push_back(MaybeOwned<Tensor>::borrowed(output));
+    ++num_outputs_;
+    return *this;
   }
   TensorIteratorConfig& add_borrowed_input(const Tensor& input) {
-    return add_owned_input(input);
+    tensors_.push_back(MaybeOwned<Tensor>::borrowed(input));
+    ++num_inputs_;
+    return *this;
   }
   TensorIteratorConfig& add_borrowed_const_input(const Tensor& input) {
-    return add_owned_const_input(input);
+    const_tensor_indices_.push_back(tensors_.size());
+    tensors_.push_back(MaybeOwned<Tensor>::borrowed(input));
+    ++num_inputs_;
+    return *this;
   }
+
+  TensorIteratorConfig& add_borrowed_output(Tensor&&) = delete;
+  TensorIteratorConfig& add_borrowed_input(Tensor&&) = delete;
+  TensorIteratorConfig& add_borrowed_const_input(Tensor&&) = delete;
 
   // Sets the check_mem_overlap_ flag, which is true by default.
   // If true, inputs are checked for partial overlap with the outputs and
@@ -656,11 +668,11 @@ class TensorIteratorConfig final {
         != const_tensor_indices_.end();
   }
 
-  std::vector<Tensor> tensors_;
+  SmallVector<MaybeOwned<Tensor>, 4> tensors_;
   int num_outputs_ = 0;
   int num_inputs_ = 0;
 
-  std::vector<size_t> const_tensor_indices_;
+  SmallVector<size_t, 4> const_tensor_indices_;
 
   std::optional<DimVector> static_shape_ = std::nullopt;
   std::optional<ScalarType> static_dtype_ = std::nullopt;

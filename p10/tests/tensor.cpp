@@ -4,6 +4,8 @@
 
 #include "Tensor.h"
 #include "MaybeOwned.h"
+#include "SmallVector.h"
+#include "TensorIterator.h"
 #include "Node.h"
 #include "tensorplay/ops/TPXOpsGenerated.h"
 
@@ -385,4 +387,91 @@ TEST(TensorTest, NodeCompactLayoutAndPyObjSlot) {
     node->set_forward_op_name("test_op");
     EXPECT_TRUE(node->has_extra_state());
     EXPECT_EQ(node->forward_op_name(), "test_op");
+}
+
+TEST(TensorTest, SmallVectorInlineAndSpillSemantics) {
+    SmallVector<int, 4> sv;
+    EXPECT_TRUE(sv.is_inline());
+    for (int i = 0; i < 4; ++i) sv.push_back(i * 10);
+    EXPECT_TRUE(sv.is_inline());
+    EXPECT_EQ(sv.size(), 4u);
+
+    // Growing past inline capacity spills cleanly to heap.
+    sv.push_back(40);
+    EXPECT_FALSE(sv.is_inline());
+    EXPECT_EQ(sv.size(), 5u);
+    EXPECT_EQ(sv[0], 0);
+    EXPECT_EQ(sv[4], 40);
+
+    sv.erase(sv.begin() + 2);
+    EXPECT_EQ(sv.size(), 4u);
+    EXPECT_EQ(sv[2], 30);
+
+    SmallVector<int, 4> copied(sv);
+    EXPECT_EQ(copied, sv);
+    EXPECT_TRUE(copied.is_inline());  // 4 elements fit inline again
+
+    SmallVector<int, 4> moved(std::move(sv));
+    EXPECT_EQ(moved, copied);
+    EXPECT_FALSE(moved.is_inline());
+    EXPECT_TRUE(sv.empty());
+}
+
+TEST(TensorTest, TensorIteratorBorrowsWithoutPyObjectHookTraffic) {
+    struct HookCounts {
+        int increfs = 0;
+        int decrefs = 0;
+        void* objs[3]{nullptr, nullptr, nullptr};
+    };
+    static HookCounts counts;
+    counts = HookCounts{};
+    int s0 = 0, s1 = 0, s2 = 0;
+    counts.objs[0] = &s0;
+    counts.objs[1] = &s1;
+    counts.objs[2] = &s2;
+
+    const PyObjectHooks prev = get_pyobject_hooks();
+    PyObjectHooks mock{};
+    mock.incref = [](void* p) noexcept {
+        for (void* q : counts.objs) {
+            if (p == q) ++counts.increfs;
+        }
+    };
+    mock.decref = [](void* p) noexcept {
+        for (void* q : counts.objs) {
+            if (p == q) ++counts.decrefs;
+        }
+    };
+    register_pyobject_hooks(mock);
+
+    {
+        Tensor out({4, 4}, DType::Float32);
+        Tensor a({4, 4}, DType::Float32);
+        Tensor b({4, 4}, DType::Float32);
+        ASSERT_TRUE(out.unsafeGetTensorImpl()->try_mark_pyobject_sole_owner());
+        ASSERT_TRUE(a.unsafeGetTensorImpl()->try_mark_pyobject_sole_owner());
+        ASSERT_TRUE(b.unsafeGetTensorImpl()->try_mark_pyobject_sole_owner());
+        out.unsafeGetTensorImpl()->set_pyobj_slot_relaxed(&s0);
+        a.unsafeGetTensorImpl()->set_pyobj_slot_relaxed(&s1);
+        b.unsafeGetTensorImpl()->set_pyobj_slot_relaxed(&s2);
+
+        {
+            TensorIterator iter = TensorIterator::binary_op(out, a, b);
+            EXPECT_EQ(iter.numel(), 16);
+            EXPECT_EQ(out.unsafeGetTensorImpl().use_count(), 1u);
+            EXPECT_EQ(a.unsafeGetTensorImpl().use_count(), 1u);
+            EXPECT_EQ(b.unsafeGetTensorImpl().use_count(), 1u);
+            EXPECT_EQ(counts.increfs, 0);
+            EXPECT_EQ(counts.decrefs, 0);
+        }
+
+        EXPECT_EQ(counts.increfs, 0);
+        EXPECT_EQ(counts.decrefs, 0);
+
+        out.unsafeGetTensorImpl()->clear_pyobj_slot_if(&s0);
+        a.unsafeGetTensorImpl()->clear_pyobj_slot_if(&s1);
+        b.unsafeGetTensorImpl()->clear_pyobj_slot_if(&s2);
+    }
+
+    register_pyobject_hooks(prev);
 }
