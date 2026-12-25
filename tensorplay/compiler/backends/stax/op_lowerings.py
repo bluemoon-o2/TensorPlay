@@ -2258,7 +2258,7 @@ def lower_clamp(x, min=None, max=None):
 
 
 @register("silu.default", "silu", "swish.default", "swish")
-def lower_silu(x):
+def lower_silu(x, inplace=False):
     # silu(x) = x * sigmoid(x)
     return pointwise(lambda v: ops.mul(v, ops.sigmoid(v)), x)
 
@@ -2934,12 +2934,33 @@ def copy(dst: Any, src: Any, non_blocking: bool = False) -> TensorBox:
 def lower_chunk(x, chunks, dim=0):
     size = list(x.get_size())
     dim = normalize_dim(dim, len(size))
-    piece = (size[dim] + chunks - 1) // chunks
+    n_chunks = int(chunks)
+    if n_chunks <= 0:
+        raise ValueError(f"chunk expects `chunks` to be greater than 0, got {n_chunks}")
+    dim_size = size[dim]
+    if isinstance(dim_size, (int, sympy.Integer)):
+        dim_int = int(dim_size)
+        if dim_int == 0:
+            return tuple(_slice(x, dim, 0, 0, 1) for _ in range(n_chunks))
+        piece = (dim_int + n_chunks - 1) // n_chunks
+        out = []
+        start = 0
+        while start < dim_int:
+            out.append(_slice(x, dim, start, min(start + piece, dim_int), 1))
+            start += piece
+        return tuple(out)
+    # Symbolic dimension: preserve symbolic extent using FloorDiv and evaluate_min.
+    piece = FloorDiv(dim_size + n_chunks - 1, n_chunks)
+    hint = int(V.graph.sizevars.guarding_hints_or_throw([dim_size])[0])
+    if hint < n_chunks:
+        V.graph.sizevars.check_equals(dim_size, hint)
+        return tuple(_slice(x, dim, i, i + 1, 1) for i in range(hint))
+    V.graph.sizevars.check_leq(n_chunks, dim_size)
     out = []
-    start = 0
-    while start < size[dim]:
-        out.append(_slice(x, dim, start, min(start + piece, size[dim]), 1))
-        start += piece
+    for i in range(n_chunks):
+        start = i * piece
+        end = V.graph.sizevars.evaluate_min((i + 1) * piece, dim_size)
+        out.append(_slice(x, dim, start, end, 1))
     return tuple(out)
 
 
@@ -2947,11 +2968,28 @@ def lower_chunk(x, chunks, dim=0):
 def lower_split(x, split_size, dim=0):
     size = list(x.get_size())
     dim = normalize_dim(dim, len(size))
+    step = int(split_size)
+    if step <= 0:
+        raise ValueError(f"split expects `split_size` > 0, got {step}")
+    dim_size = size[dim]
+    if isinstance(dim_size, (int, sympy.Integer)):
+        dim_int = int(dim_size)
+        out = []
+        start = 0
+        while start < dim_int:
+            out.append(_slice(x, dim, start, min(start + step, dim_int), 1))
+            start += step
+        return tuple(out)
+    # Tuple arity must be fixed at trace time; guard the split count while
+    # keeping the final slice bound symbolic via evaluate_min.
+    n_splits_expr = FloorDiv(dim_size + step - 1, step)
+    n_splits = int(V.graph.sizevars.guarding_hints_or_throw([n_splits_expr])[0])
+    V.graph.sizevars.check_equals(n_splits_expr, n_splits)
     out = []
-    start = 0
-    while start < size[dim]:
-        out.append(_slice(x, dim, start, min(start + int(split_size), size[dim]), 1))
-        start += int(split_size)
+    for i in range(n_splits):
+        start = i * step
+        end = V.graph.sizevars.evaluate_min((i + 1) * step, dim_size)
+        out.append(_slice(x, dim, start, end, 1))
     return tuple(out)
 
 

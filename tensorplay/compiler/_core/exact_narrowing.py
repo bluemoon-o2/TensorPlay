@@ -67,6 +67,17 @@ def _is_tensor(value: Any) -> bool:
     return isinstance(value, tp.Tensor)
 
 
+def _tensor_version(tensor: Any) -> int | None:
+    """Return a tensor's version counter, or ``None`` for inference tensors."""
+    is_inf = getattr(tensor, "is_inference", None)
+    if callable(is_inf) and is_inf():
+        return None
+    try:
+        return int(tensor._version)
+    except RuntimeError:
+        return None
+
+
 def _widened_from(value: Any):
     """``(narrow tensor, its node)`` this value is an exact widening of.
 
@@ -88,7 +99,8 @@ def _widened_from(value: Any):
         source = getattr(source_node, "meta", {}).get("val")
     if not _is_tensor(source) or tracer.producer(source) is not source_node:
         return None
-    if source._version != node.meta[_SOURCE_VERSION]:
+    cur_version = _tensor_version(source)
+    if cur_version is None or cur_version != node.meta[_SOURCE_VERSION]:
         return None
     return source, source_node
 
@@ -144,7 +156,9 @@ def _cast_rule(func: Any, has_device: bool) -> Callable[..., Any]:
         tracer = _tracer()
         if tracer is None:
             return NotImplemented
-        version = x._version
+        version = _tensor_version(x)
+        if version is None:
+            return NotImplemented
         token = _AS_WRITTEN.set(True)
         try:
             out = func(x, *args, **kwargs)
