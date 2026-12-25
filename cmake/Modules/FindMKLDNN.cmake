@@ -140,7 +140,10 @@ else()
     endif()
 endif()
 
-tp_add_third_party("${MKLDNN_ROOT}" "${CMAKE_BINARY_DIR}/third_party/oneDNN")
+# EXCLUDE_FROM_ALL prevents oneDNN's own install() rules from packaging the
+# 176 MB static libdnnl.a archive into shipped wheels; targets linked by p10
+# are still built as normal dependencies.
+tp_add_third_party("${MKLDNN_ROOT}" "${CMAKE_BINARY_DIR}/third_party/oneDNN" EXCLUDE_FROM_ALL)
 
 if(NOT TARGET dnnl)
     message(STATUS "oneDNN source build did not produce the dnnl target")

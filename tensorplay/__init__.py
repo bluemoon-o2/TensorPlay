@@ -215,18 +215,22 @@ elif sys.platform.startswith('linux'):
 
     def _preload_cuda_deps(err=None, required=False):
         cuda_libs = (
-            # The Lt library goes first: loading the main BLAS library before
-            # it can pick up a mismatched copy through a transitive search path.
+            # Load leaf runtime/JIT libraries first so dependent libraries
+            # (cublas -> nvrtc; cufft/cusparse/cusolver -> nvjitlink;
+            # cudnn -> cublas) resolve from already-loaded SONAMEs on bare
+            # Linux hosts without LD_LIBRARY_PATH.
+            ('cuda_runtime', 'libcudart.so.*[0-9]'),
+            ('nvjitlink', 'libnvJitLink.so.*[0-9]'),
+            ('cuda_nvrtc', 'libnvrtc-builtins.so.*[0-9]'),
+            ('cuda_nvrtc', 'libnvrtc.so.*[0-9]'),
+            # The Lt library goes before libcublas: loading the main BLAS
+            # library first can pick up a mismatched copy via transitive paths.
             ('cublas', 'libcublasLt.so.*[0-9]'),
             ('cublas', 'libcublas.so.*[0-9]'),
             ('cudnn', 'libcudnn.so.*[0-9]'),
-            ('cuda_nvrtc', 'libnvrtc.so.*[0-9]'),
-            ('cuda_nvrtc', 'libnvrtc-builtins.so.*[0-9]'),
-            ('cuda_runtime', 'libcudart.so.*[0-9]'),
             ('cuda_cupti', 'libcupti.so.*[0-9]'),
             ('cufft', 'libcufft.so.*[0-9]'),
             ('curand', 'libcurand.so.*[0-9]'),
-            ('nvjitlink', 'libnvJitLink.so.*[0-9]'),
             ('cusparse', 'libcusparse.so.*[0-9]'),
             ('cusparselt', 'libcusparseLt.so.*[0-9]'),
             ('cusolver', 'libcusolver.so.*[0-9]'),

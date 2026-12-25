@@ -13,7 +13,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "tensorplay"
-dynamic = ["version"]
+dynamic = ["version", "dependencies"]
 description = "A simple deep learning framework designed for educational purposes and small-scale experiments."
 readme = "README.md"
 authors = [{ name = "zlx", email = "feedback@tensorplay.org" }]
@@ -21,15 +21,6 @@ maintainers = [{ name = "bluemoon-o2", email = "feedback@tensorplay.org" }]
 license = { text = "Apache License 2.0" }
 keywords = ["deep learning", "neural network", "tensor", "framework", "education", "CUDA", "CPU"]
 requires-python = ">=3.11,<3.16"
-dependencies = [
-    "filelock",
-    "jinja2>=3.1.0",
-    "numpy>=2.0.0",
-    "sympy>=1.13.3",
-    "typing-extensions>=4.16.0",
-    "triton; platform_system == 'Linux' and platform_machine == 'x86_64'",
-    "PyYAML"
-]
 
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -89,6 +80,20 @@ tprun = "tensorplay.distributed.run:main"
 # TENSORPLAY_BUILD_VERSION / TENSORPLAY_BUILD_NUMBER (release), PKG-INFO
 # tools/metadata provider chain.
 provider = { path = "tools/metadata", module = "version" }
+
+[[tool.dynamic-metadata]]
+# Emits the base dependencies everywhere and appends minimal Linux CUDA
+# nvidia-* runtime wheels only for Linux CUDA binary wheel builds.
+provider = { path = "tools/metadata", module = "dependencies" }
+base = [
+    "filelock",
+    "jinja2>=3.1.0",
+    "numpy>=2.0.0",
+    "sympy>=1.13.3",
+    "typing-extensions>=4.16.0",
+    "triton; platform_system == 'Linux' and platform_machine == 'x86_64'",
+    "PyYAML",
+]
 
 [tool.scikit-build]
 # Track the build-system.requires floor (scikit-build-core>=1.0) so the schema
