@@ -7,8 +7,17 @@
 `tensorplay.nn.attention` collects the pieces around
 {func}`tensorplay.nn.functional.scaled_dot_product_attention`: the backend-selection
 context, the flash-attention implementation registry, helpers for the causal and
-variable-length variants, and `omni_attention` — the programmable form of attention
+variable-length variants, {mod}`tensorplay.nn.attention.flex_attention`
+(`flex_attention` with `BlockMask`, `score_mod`, `AuxOutput`/`AuxRequest`, and
+`FlexKernelOptions`), and `omni_attention` — the programmable form of attention
 that takes user-written score-modification and block-mask functions.
+
+On CUDA (`sm80+`), native CuTe FlashAttention forward and backward kernels
+cover fp16/bf16 head dimensions `D=32..256`, GQA, packed variable-length
+`cu_seqlens`, paged KV caches with arbitrary `page_size` and `seqused_k`,
+sliding-window attention, ALiBi slopes, logit softcapping (`softcap`),
+dropout, top-left/bottom-right causal diagonals, and zero-copy fused `dQKV`
+backward output.
 
 `scaled_dot_product_attention` routes each call to one of a small set of kernels — the
 math fallback, flash attention, or memory-efficient attention. Which one is eligible
@@ -112,6 +121,7 @@ print(mask.shape, mask.dtype)   # (1, 1, 6, 6) bool
 .. autosummary::
     :nosignatures:
 
+    flex_attention
     omni_attention
     bias
     varlen

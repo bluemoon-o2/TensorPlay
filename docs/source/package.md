@@ -349,7 +349,7 @@ inside a package; in general the same source should work in both contexts.
 - **Only plain Python source is packaged.** C extension modules, shared objects
   and other compiled artifacts cannot be interned. Mark them `extern` and make
   sure the host environment provides them.
-- **No TorchScript packaging.** This module handles eager Python modules and
+- **No scripted-IR packaging.** This module handles eager Python modules and
   arbitrary picklable objects. Scripted modules are not serialized through the
   archive format.
 - **The archive format is specific to this project.** Archives are not

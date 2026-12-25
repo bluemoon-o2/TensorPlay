@@ -125,6 +125,19 @@ between placements, possibly asynchronously. Its metadata follows a plain
 tensor: `shape`, `size`, `stride`, `ndim`, `numel`, `dtype`, `device`, plus
 the `device_mesh` and `placements` that describe its layout.
 
+## Context Parallelism & Compiler Integration
+
+- **Context Parallelism** (`tensorplay.distributed.tensor.experimental._context_parallel`):
+  supports both **RingAttention** (`_templated_ring_attention`, configurable
+  via `set_rotate_method` for all-gather or all-to-all rotation) and
+  **Ulysses Attention** (`ulysses_attention`, head-dimension all-to-all
+  sharding with full autograd support), controlled via `context_parallel(...)`
+  and `set_cp_method`.
+- **Compiler & N-D Parallelism**: `DTensor` operations (including LLM
+  attention, RoPE, linear, and convolution ops) integrate with `tp.compile`
+  (Stax) and compose on multi-dimensional `DeviceMesh` topologies such as
+  2D `FSDP2 + TP`.
+
 ## Where to go next
 
 - [device mesh](distributed.device_mesh.md) — the mesh abstraction that

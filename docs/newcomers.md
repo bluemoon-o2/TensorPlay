@@ -46,7 +46,7 @@ are curated by hand, and a row leaves the table once its issue closes.
 
 - **Where** — the files or modules to touch (`p10/CMakeLists.txt`, `docs/...`).
 - **How to see it** — a command that shows the problem, e.g.
-  `python benchmark/bench_hotops_vs_torch.py --threads 8 --reps 7`.
+  `python benchmark/bench_cpu_operator.py`.
 - **Done when** — an observable check: a capability string, a timing number,
   or a passing test.
 

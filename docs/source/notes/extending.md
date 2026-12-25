@@ -206,6 +206,34 @@ cannot call back into the dispatcher or register operators themselves.
 The same division applies — iteration and kernel shipping through
 `cpp_jit`, deep framework integration through the compile-time path.
 
+## Native C++ and GPU Extensions (`cpp_extension`)
+
+When an extension links directly against TensorPlay's C++ runtime (`libp10` /
+`p10.lib`) or compiles custom device kernels alongside C++ host code, use
+{mod}`tensorplay.utils.cpp_extension` (`load`, `load_inline`, `include_paths`,
+`library_paths`):
+
+```python
+from tensorplay.utils import cpp_extension
+
+ext = cpp_extension.load_inline(
+    name="my_native_ext",
+    cpp_sources='extern "C" int answer() { return 42; }',
+    extra_cflags=["-O2"],
+)
+```
+
+- **Cross-platform toolchains**: Linux (`g++`/`clang++` -> `.so` linked against
+  `libp10.so`), macOS (`-dynamiclib` -> `.dylib` linked against `libp10.dylib`
+  with `-Wl,-rpath`), and Windows (MSVC `cl.exe` `/LD` -> `.pyd` linked
+  against `p10.lib`).
+- **GPU device compilers**: compiles `.cu` / `.hip` device sources via NVIDIA
+  `nvcc` (auto-detecting local compute capability or `TP_CUDA_ARCH_LIST`), AMD
+  ROCm `hipcc` (`ROCM_HOME` / `tp.version.hip`, `--offload-arch`), or CoreX.
+  Host flags (`extra_cflags`) stay isolated to C++ host sources while device
+  flags travel via `extra_cuda_cflags`, and artifact cache keys include
+  `with_cuda`, toolkit paths, and target architecture flags.
+
 ## Extending autograd
 
 ```{currentmodule} tensorplay.autograd
@@ -310,10 +338,15 @@ assert gradcheck(Mul.apply, (a, b))
 ```
 
 :::{note}
-Forward-mode AD ({func}`tensorplay.autograd.jvp`) works for built-in
-operations, but a custom `Function` cannot define a `jvp` yet — the
-method exists for API compatibility and raises when the engine reaches
-it. Custom functions are backward-mode only for now.
+Custom `Function` subclasses also support:
+
+- **Forward-mode AD**: override `@staticmethod def jvp(ctx, *grad_inputs)` to
+  propagate tangents under {func}`tensorplay.autograd.jvp` and nested
+  `forward_ad.enter_dual_level()` contexts.
+- **Vectorization under `vmap`**: either set `generate_vmap_rule = True` on
+  the subclass (automatic lifting through TensorPlay operations) or override
+  `@staticmethod def vmap(info, in_dims, *args)` returning `(output, out_dims)`
+  with `info` as a {class}`~tensorplay.autograd.function.VmapInfo` instance.
 :::
 
 ### Function or custom_op?

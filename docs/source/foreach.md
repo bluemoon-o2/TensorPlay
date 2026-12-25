@@ -54,9 +54,11 @@ tp._foreach_add(xs, [1.0, 2.0, 3.0])   # TensorList / list of Scalars
 ```
 
 Tensor lists must be non-empty, and corresponding tensor/scalar lists must match in
-length. On CUDA the fused multi-tensor path additionally requires tensors on the same
-device with compatible dtypes and layouts; where a list does not qualify, results stay
-correct — only the single-kernel speedup is lost.
+length. On CUDA, fused Multi-Tensor Apply (MTA) kernels cover both in-place
+and out-of-place unary/binary/ternary/norm foreach operations in single kernel
+launches when tensors reside on the same device with compatible dtypes and
+layouts; where a list does not qualify, results stay correct — only the
+single-kernel speedup is lost.
 
 ## When to reach for them
 

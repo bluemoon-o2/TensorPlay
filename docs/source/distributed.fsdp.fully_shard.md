@@ -149,8 +149,17 @@ Apply `fully_shard` bottom-up — each transformer layer before the root —
 and the root call groups only what is left (embeddings, the output
 projection). More, smaller groups overlap communication with compute the
 way smaller DDP buckets do; fewer, larger groups amortize the collectives.
-The boundaries are entirely your choice of modules; there is no automatic
-bucketing.
+In eager mode, group boundaries follow your `fully_shard` calls; when compiled
+with `tp.compile(model, backend="stax")`, Stax's collective bucketing pass
+(`stax/graph_passes/bucketing.py`) automatically buckets and reorders FSDP2
+all-gather and reduce-scatter collectives to overlap communication with
+compute.
+
+`fully_shard` also supports sharding along non-zero dimensions (`Shard(dim != 0)`)
+in both eager and compiled modes, composes with 2D Tensor Parallelism
+(`FSDP2 + TP`), synchronizes with pipeline parallelism (`PP + FSDP2`), and
+integrates with distributed checkpointing (`FSDP2 + DCP` via
+`get_model_state_dict` / `set_model_state_dict`).
 
 The knobs on {class}`FSDPModule` that tune the schedule include:
 

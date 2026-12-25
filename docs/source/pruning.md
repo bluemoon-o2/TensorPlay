@@ -127,6 +127,13 @@ several methods on one parameter — each pruning call on an
 already-pruned parameter unions its mask into the container, so iterative
 pruning schedules accumulate.
 
+## Semi-Structured 2:4 Pruning (`tensorplay.ao.pruning.semi_structured`)
+
+For hardware-friendly 2:4 fine-grained sparsity, `tensorplay.ao` provides
+composable `SemiStructured24Tensor` weights, `Sparse24Config` (Magnitude and
+Wanda importance scoring, plus combined 2:4 + INT8 compression), and the
+top-level `tensorplay.ao.sparsify_(model, config)` entry point.
+
 ## Where to go next
 
 - [quantization](quantization.md) — the other model-optimization axis:

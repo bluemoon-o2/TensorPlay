@@ -75,41 +75,43 @@ each tensor input. The mental model is a for-loop: for pure functions,
 
 ### Operator coverage
 
-{func}`vmap` executes `func` once over batched inputs, so every operator
-`func` calls needs a batching rule. An operator without one raises
-`NotImplementedError` naming the operator, for example:
+{func}`vmap` executes `func` over batched inputs using dedicated C++ batching
+rules (**322** rules across unary/binary math, reductions, normalizations,
+convolutions, pooling, indexing, linear algebra, sorting/topk, `einsum`,
+`dropout`, `masked_fill`, batched in-place updates, attention, and random
+factories) backed by a **generic boxed loop fallback** registered on all six
+`Vmap` dispatch keys (`VmapCPU`, `VmapCUDA`, `VmapPrivateUse1`, `VmapMeta`,
+`VmapMPS`, `VmapVulkan`).
 
-```python
-vmap(lambda a, b: a.dot(b))(tp.randn(3, 4), tp.randn(3, 4))
-# NotImplementedError: Kernel not found for op: dot on backend: VmapCPU
-```
+- **Dedicated vectorized rules** cover arithmetic (`+`, `-`, `*`, `/`, `**`,
+  unary `-`), elementwise math (`abs`, `exp`, `log`, `sqrt`, `sin`, `cos`,
+  `tanh`, `sigmoid`, `relu`, ...), matrix ops (`matmul`, `mm`, `bmm`,
+  `addmm`, `baddbmm`), reductions (`sum`, `mean`, `max`, `argmax`, `cumsum`,
+  `logsumexp`), softmax (`softmax`, `log_softmax`), normalization layers
+  (`layer_norm`, `batch_norm`, `group_norm`), shape/view/indexing ops
+  (`reshape`, `view`, `transpose`, `permute`, `movedim`, `squeeze`,
+  `unsqueeze`, `expand`, `contiguous`, `stack`, `cat`, `index_select`,
+  `narrow`, `select`, `tril`, `triu`, `diagonal`, `where`, `masked_fill`,
+  `topk`, `sort`, `einsum`, `dropout`), factories (`zeros`, `ones`, `randn`,
+  `randn_like`, `new_*`), and batched in-place updates (`add_`, `mul_`, `fill_`,
+  `zero_`).
+- **Generic boxed fallback**: operators without a dedicated batching rule
+  automatically fall back to per-slice boxed execution across the batch
+  dimension when their inputs/outputs have uniform shapes across slices.
+- **Custom `autograd.Function`**: subclasses opt in by setting
+  `generate_vmap_rule = True` or implementing `@staticmethod def vmap(info, in_dims, *args)`.
 
-Verified to work under `vmap`: the arithmetic operators (`+`, `-`, `*`, `/`,
-`**`, unary `-`), the elementwise math functions (`abs`, `exp`, `log`,
-`sqrt`, `sin`, `cos`, `tanh`, `sigmoid`, `relu`), `matmul`, `mm`, `bmm`,
-`sum`, `cumsum`, `clamp`, `where`, `stack`, `cat`, `index_select`,
-`narrow`, `select`, `tril`, `maximum`, `minimum`, `logsumexp`, the shape
-operations (`reshape`, `view`, `transpose`, `permute`, `movedim`,
-`squeeze`, `unsqueeze`, `expand`, `contiguous`), basic and advanced
-indexing, the `new_*` factories plus `tp.zeros`/`tp.ones`, and `randn`.
-
-Not yet covered — they raise the `NotImplementedError` above: `dot`,
-`mean`, `max`, `min`, `argmax`, `softmax`, `log_softmax`, `norm`,
-`masked_fill`, `clone`, `sort`, `argsort`, `topk`, `einsum`, `dropout`,
-`randn_like`, the norm layers (`batch_norm`, `group_norm`, `layer_norm`),
-`nonzero`, and `item`.
+Operators whose output shapes vary per sample (such as `nonzero`) or that
+collapse a batched tensor into a single Python scalar (`.item()`) still raise
+cleanly because no uniform stacked batch tensor exists.
 
 ### In-place operations
 
-In-place arithmetic has no batching rule and raises cleanly:
-
-```python
-vmap(lambda x, y: x.add_(y), in_dims=(0, 0))(tp.randn(3, 1), tp.randn(3, 1))
-# NotImplementedError: Kernel not found for op: add_.Tensor on backend: VmapCPU
-```
-
-This holds whether the mutated tensor is batched or not — prefer the
-out-of-place form under `vmap`, or `x + y` directly.
+Prefer out-of-place operations under `vmap` whenever possible. Dedicated
+batching rules support common in-place operations (`add_`, `mul_`, `fill_`,
+`zero_`, `copy_`) when the mutated tensor is itself batched; in-place
+mutations on an unbatched tensor with batched operands still raise cleanly
+rather than silently corrupting batch slices.
 
 ### Data-dependent operations
 
@@ -171,9 +173,8 @@ assert (r != r[0]).any()          # fresh value per sample
 ```
 
 An invalid value raises before the call: only `"error"`, `"different"`,
-and `"same"` are accepted. The flag governs the tensor factories such as
-`tp.randn`; `dropout` and `randn_like` do not have batching rules yet and
-raise regardless of the flag.
+and `"same"` are accepted. The flag governs random tensor factories such as
+`tp.randn`, `tp.randn_like`, `tp.rand`, and in-place random distributions.
 
 ## Composability
 
@@ -182,18 +183,13 @@ Verified compositions of the transforms with each other:
 | Composition | Status |
 | --- | --- |
 | `vmap(grad(f))`, differentiable argument shared via `in_dims=None` | works — per-sample gradients |
-| `vmap(grad(f))`, mapping over the *differentiated* argument | raises `IndexError` |
 | `vmap(vmap(f))` | works — two independent batch dimensions |
 | `grad(vmap(f))` | works |
-| `vmap(jacrev(f))` | raises — the internal cotangent pass loses the batch shape |
-| `vmap(jacfwd(f))` | raises — the forward-mode rule for `zeros_like` is missing |
+| `hessian(f)` (forward-over-reverse on multi-argument functions) | works on CPU and CUDA |
 
 ## Norm layers
 
-`batch_norm`, `group_norm`, and `layer_norm` all lack batching rules, so
-{func}`vmap` over any of them raises. The reverse-mode transforms
-({func}`grad` and {func}`jacrev`) do work through `batch_norm` — the
-running-stat update is in-place, so it bypasses the transform machinery,
-but the values themselves are correct. See
-[patching batch norm](func.batch_norm.md) before transforming a model that
-contains normalization.
+Dedicated `vmap` batching rules cover `layer_norm`, `batch_norm`, and
+`group_norm` on CPU and CUDA. For `BatchNorm` modules that update running
+statistics in place during training, see [patching batch norm](func.batch_norm.md)
+before transforming stateful modules with functional transforms.

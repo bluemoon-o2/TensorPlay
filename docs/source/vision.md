@@ -22,5 +22,7 @@ page intentionally does not use autodoc.
 - {mod}`tensorplay.vision.models` — reference model architectures
   (`AlexNet`, `VGG`, `ResNet` variants, ...)
 - {mod}`tensorplay.vision.io` — image reading/writing backends
-- {mod}`tensorplay.vision.ops` — vision-specific operators
+- {mod}`tensorplay.vision.ops` — vision-specific operators (`deform_conv2d`,
+  `roi_align`, `roi_pool`, `ps_roi_align`, `ps_roi_pool`, `nms`, `box_iou`),
+  with native CUDA `float32`, `float16`, and `bfloat16` kernel support
 - {mod}`tensorplay.vision.utils` — helpers shared across the package

@@ -19,6 +19,11 @@
 
 ## Forward-mode Automatic Differentiation
 
+TensorPlay supports nested multi-level forward-mode AD (LIFO dual levels)
+across **302** forward-derivative operator rules (`config/derivatives.yaml`)
+and custom {class}`~tensorplay.autograd.function.Function` subclasses
+overriding `jvp(ctx, *grad_inputs)`.
+
 ```{eval-rst}
 .. autosummary::
     :toctree: generated
@@ -67,6 +72,11 @@
 ```
 
 ## Custom Function utilities
+
+Custom {class}`~tensorplay.autograd.function.Function` subclasses support
+reverse-mode `backward`, forward-mode `jvp`, and vectorization under `vmap`
+via either a custom `vmap(info, in_dims, *args)` staticmethod or
+`generate_vmap_rule = True`.
 
 ```{eval-rst}
 .. autosummary::
@@ -123,7 +133,23 @@
     tensorplay.autograd.anomaly_mode.set_detect_anomaly
 ```
 
+## Compiled Autograd (`tensorplay.autograd.compiled_autograd`)
+
+`tensorplay.autograd.compiled_autograd.enable(compiler_fn=None, *, backend="stax", dynamic=False)`
+intercepts the backward pass at the C++ TPX `Engine` entry point, traces the
+backward DAG with placeholder lifting for saved activations, gradient inputs,
+and leaf parameters (preventing stale step-1 constants), caches compiled
+backward graphs by structural DAG topology and saved-attribute hashes, and
+falls back cleanly to eager execution for unsupported nodes or hooks.
+
+Control helpers: `enable()`, `disable()`, `is_enabled()`, `reset()`, and
+`get_stats()`.
+
 ## Autograd graph
+
+`saved_tensors_hooks` and `save_on_cpu` enforce version-counter validation
+after pack/unpack hooks and preserve hook semantics across double backward
+(`create_graph=True`).
 
 ```{eval-rst}
 .. autosummary::

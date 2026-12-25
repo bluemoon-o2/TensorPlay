@@ -150,7 +150,9 @@ Below is a table showing the available and default implementations of each algor
     :class:`Adamax`;foreach;yes;no
     :class:`ASGD`;foreach;yes;no
     :class:`LBFGS`;for-loop;no;no
+    :class:`Lion`;for-loop;no;no
     :class:`Muon`;for-loop;no;no
+    :class:`AdamWScheduleFree`;for-loop;no;no
     :class:`NAdam`;foreach;yes;no
     :class:`RAdam`;foreach;yes;no
     :class:`RMSprop`;foreach;yes;no
@@ -173,7 +175,9 @@ Below table is showing the stability status for fused implementations:
     :class:`Adamax`;unsupported;unsupported;unsupported
     :class:`ASGD`;unsupported;unsupported;unsupported
     :class:`LBFGS`;unsupported;unsupported;unsupported
+    :class:`Lion`;unsupported;unsupported;unsupported
     :class:`Muon`;unsupported;unsupported;unsupported
+    :class:`AdamWScheduleFree`;unsupported;unsupported;unsupported
     :class:`NAdam`;unsupported;unsupported;unsupported
     :class:`RAdam`;unsupported;unsupported;unsupported
     :class:`RMSprop`;unsupported;unsupported;unsupported
@@ -241,8 +245,12 @@ if you are calling `scheduler.step()` at the wrong time.
 
 ## How to utilize named parameters to load optimizer state dict
 
-The function {func}`~Optimizer.load_state_dict` stores the optional `param_names` content from the
-loaded state dict if present. However, the process of loading the optimizer state is not affected,
+The function {func}`~Optimizer.load_state_dict` clones tensor state entries
+when restoring into an optimizer (preventing accidental live-buffer aliasing
+between in-process optimizer instances) and stores the optional `param_names`
+content from the loaded state dict if present. Low-bit memory-efficient
+optimizers (`AdamW8bit`, `AdamW4bit` with fused CUDA kernels) live in
+`tensorplay.ao.optim`. However, the process of loading the optimizer state is not affected,
 as the order of the parameters matters to maintain compatibility (in case of different ordering).
 To utilize the loaded parameters names from the loaded state dict, a custom `register_load_state_dict_pre_hook`
 needs to be implemented according to the desired behavior.

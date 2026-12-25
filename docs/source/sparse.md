@@ -230,13 +230,23 @@ Afterwards, we can call `to_sparse_semi_structured` function to compress it for 
 
 ### Sparse Semi-Structured Tensor Operations
 
-Currently, the following operations are supported for semi-structured sparse tensors:
+Currently, the following operations are supported for semi-structured sparse tensors
+(accelerated on NVIDIA SM80/SM86+ GPUs with native CUTLASS 2:4 `mma.sp`
+tensor-core kernels via `SparseSemiStructuredTensorCUTLASS` and native CPU
+kernels):
 - tensorplay.addmm(bias, dense, sparse.t())
 - tensorplay.mm(dense, sparse)
 - tensorplay.mm(sparse, dense)
 - tensorplay.nn.functional.linear(dense, sparse, bias)
 - tensorplay.t(sparse)
 - tensorplay.t(sparse).detach()
+
+BSR sparse tensors additionally support native and `@triton.jit`-accelerated
+block-sparse kernels (`tensorplay.sparse._triton_ops`), and all five sparse
+layouts (`COO`, `CSR`, `CSC`, `BSR`, `BSC`) support autograd-preserving layout
+conversions, differentiable reductions, non-OOM `sparse_sampled_addmm`
+backward, `sparse_mask` autograd, and `SparseSoftmaxBackward` across CPU and
+CUDA.
 To use these ops, simply pass the output of `to_sparse_semi_structured(tensor)`  instead of using `tensor` once your tensor has 0s in a semi-structured sparse format, like this:
     >>> a = tensorplay.Tensor([0, 0, 1, 1]).tile((64, 16)).half().cuda()
     >>> b = tensorplay.rand(64, 64).half().cuda()
@@ -688,9 +698,10 @@ tensor will be interpreted as missing values in the sparse tensor:
 
 #### CSR Tensor Operations
 
-The sparse matrix-vector multiplication can be performed with the
-{meth}`tensorplay.Tensor.matmul` method. This is currently the only math operation
-supported on CSR tensors.
+Sparse matrix-vector (`SpMV`), sparse-dense matrix multiplication (`SpMM`),
+sampled dense-dense matrix multiplication (`SDDMM`), and sparse-sparse matrix
+multiplication (`SpGEMM`) are accelerated with native **cuSPARSE** kernels on
+CUDA and native CPU routines:
     >>> vec = tensorplay.randn(4, 1, dtype=tensorplay.float64)
     >>> sp.matmul(vec)
     tensor([[0.9078],

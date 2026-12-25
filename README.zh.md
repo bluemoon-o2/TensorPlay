@@ -85,7 +85,7 @@
     </a>
     <!-- tp-stats:tests-badge:begin -->
     <a href="https://github.com/bluemoon-o2/TensorPlay/actions/workflows/trunk.yml">
-        <img src="https://img.shields.io/badge/tests-3660%20defined-23347A?style=flat-square&labelColor=11B5D1&logo=pytest&logoColor=white" alt="Tests">
+        <img src="https://img.shields.io/badge/tests-18712%20defined-23347A?style=flat-square&labelColor=11B5D1&logo=pytest&logoColor=white" alt="Tests">
     </a>
     <!-- tp-stats:tests-badge:end -->
 </p>
@@ -165,16 +165,17 @@ TensorPlay 是一个新一代全栈深度学习框架：类 NumPy 的张量计�
 | 组件 | 说明 |
 | ---- | ---- |
 | **tensorplay** | Python API：张量、自动微分、`nn`、`optim`、数据加载、序列化——对外公开层 |
-| **p10** | C++20 核心引擎：128 位正交无锁 Dispatcher v2 与 C11/C++17 Stable ABI v1.0、VMM 虚拟内存池分配器、零拷贝 `cuBLASLt` 自调优 GEMM、原生 CuTe FlashAttention（GQA、packed、paged、滑动窗口、ALiBi、softcap、零拷贝 `dQKV`）、cuSOLVER 复数线性代数，以及 CPU / CUDA / ROCm / MetaX / CoreX / MPS / Vulkan 内核 |
-| **tpx** | 自动微分层：显式 DAG 构建、单生产者无锁与节点细粒度并发反向执行、激活即时释放，与核心完全解耦 |
+| **p10** | C++20 核心引擎：128 位正交无锁 Dispatcher v2 与 C11/C++17 Stable ABI v1.0、VMM 虚拟内存池分配器、零拷贝 `cuBLASLt` 自调优 GEMM、原生 `_grouped_mm` 与 `_scaled_grouped_mm`、CUTLASS SM86 2:4 `mma.sp` 稀疏 GEMM、融合 Foreach MTA、Vision BF16、322 条 `vmap` 批处理规则与通用 Boxed 回退、原生 CuTe FlashAttention（GQA、packed、Varlen FA2 NJT、任意 `page_size` 分页、滑动窗口、ALiBi、softcap、零拷贝 `dQKV`）、cuSOLVER 复数线性代数、NCCL FP8/复数，以及 CPU / CUDA / ROCm / MetaX / CoreX / MPS / Vulkan 内核 |
+| **tpx** | 自动微分层：显式 DAG 构建、单生产者无锁与节点细粒度并发反向执行、激活即时释放、**Compiled Autograd**（`tp.autograd.compiled_autograd`）、**302 算子嵌套 Forward AD**、线程安全稀疏累加，以及 `Function.jvp` / `Function.vmap` |
 | **graph 与 compiler** | 原生 C++20 `GraphCore` 图 IR（`tensorplay.graph`：$O(1)$ 侵入式节点/图容器、C++ `run_graph` 执行器、C++ `SubgraphMatcher`）、原生 PEP 523 帧评估引擎（`tp.compiler.eval_frame`）、34 ns `PyDict_Watch` `GuardEvaluator` v2 与零 Python 帧 `CompiledFrameDispatcher`、无源码 `exec()` 拦截，以及多子图 `tp.compiler.graph_break()`（精确时序副作用与跨断点 Autograd） |
 | **stax（Gen-3）** | 第三代整图编译器（`tp.compile`）：32 目标硬件拓扑注册表与免分叉多 DSL 能力协商（Triton / TileLang / CuTeDSL / TLE / Edge C++20）、自动单发射持久化协作 Megakernel 抬升（Dense SwiGLU、14-op GQA Transformer、Paged-KV W4A16、跨层链、BF16/W4A16 稀疏 MoE）与编译后实测 `n_regs` 防死锁准入及 64-lane 128-bit 满宽向量化、白盒 `StageCheckpoint`（暂停/比对/覆写/恢复）、三层静态分析器（Schedule / TTGIR / SASS & HPCC LLIR）、跨桶 `SharedScratchArena`、多流 PDL `ProgramDAG` 与 DTensor SBP 桥接、端侧 `edge_cpp`（AVX2/NEON/RVV Q4_0）+ 零 Python C11 `.play v2`、CUDA Graph Trees、Unbacked SymInt 与 `tp-opt` 闭环优化器 |
-| **tensorplay.nn** | 神经网络构件：`Module`、`Linear`、`Conv2d`、激活函数、损失函数与容器抽象——以及现代 LLM 全家桶：旋转位置编码、GQA / MLA / 压缩稀疏 / delta 规则注意力、VMM 分页与前缀树 KV 缓存（`VMMPagedCache` / `VMMPrefixCache`）与自回归生成 |
+| **tensorplay.nn** | 神经网络构件：`Module`、`Linear`、`Conv2d`、激活函数、损失函数与容器抽象——以及现代 LLM 全家桶：多策略长度外推旋转位置编码（`linear`/`ntk`/`yarn`/`llama3`）、稀疏 MoE（`MoELayer` / `TopKRouter`）、`flex_attention`、GQA / MLA / 压缩稀疏 / delta 规则注意力、VMM 分页与前缀树 KV 缓存（`VMMPagedCache` / `VMMPrefixCache`）与自回归生成 |
+| **tensorplay.ao** | 可组合低比特量化与稀疏体系：`Int4`/`Int8`/`Float8`/`NVFP4`/`MXFP4`/`MXFP8`/`NF4` 权重子类、`Float8Linear` 延迟缩放、`FqnToConfig`、GPTQ / SmoothQuant / AWQ / QAT、2:4 半结构化剪枝、`QuantizedKVCache` 与融合 CUDA `AdamW8bit` / `AdamW4bit` |
 | **tensorplay.snn** | 原生脉冲神经网络：融合 CPU/CUDA 的 LIF/IF 神经元、15 种 surrogate 梯度、多步 BPTT、脉冲编码器与深度 SNN 层 |
 | **tensorplay.quantum** | 量子模拟：态矢量与密度矩阵、门表电路与变分拟设、测量与采样、噪声信道、Lindblad 主方程与 parameter-shift 梯度 |
-| **tensorplay.optim** | 优化器（SGD、Adam、AdamW），支持学习率调度与权重衰减 |
+| **tensorplay.optim** | 优化器（`SGD`、`Adam`、`AdamW`、`Lion`、`AdamWScheduleFree`、`Muon`、`Adafactor`、`LBFGS` 等），支持学习率调度、SWA/EMA 与权重衰减 |
 | **tensorplay.utils.data** | `Dataset` / `DataLoader`：多 worker 批处理、预取 (prefetch) 与自动打乱 |
-| **tensorplay.library** | 一等公民的自定义算子：注册算子、挂接 fake/meta 与自动微分公式、接入自有 Triton kernel |
+| **tensorplay.library** | 一等公民的自定义算子：注册算子、挂接 fake/meta 与自动微分公式、接入自有 Triton/TileLang 内核，以及跨平台 `cpp_extension`（`nvcc`/`hipcc`/MSVC/macOS）与 `FlopCounterMode` |
 
 四大支柱——**P10**、**TPX**、**Stax** 与 **NN**——是刻意解耦的核心库，既可协同工作，也可独立使用。`linalg`、`fft`、`sparse`、`special`、`amp`、`distributed`、`serialization` 等领域子包补全了完整的 API 面。
 
@@ -222,7 +223,7 @@ TensorPlay 的目标是覆盖从张量、内核到编译器与领域栈的完整
 - **Stax Gen-3 第三代整图编译器——从云端 GPU 直达零 Python 端侧。** 一套架构贯通 32 类硬件目标（NVIDIA SM80–SM120、AMD CDNA3/RDNA3、沐曦 C550/C500、昇腾/寒武纪/摩尔线程/燧原/天数智芯、ARM64 NEON、x86_64 AVX2、RISC-V RVV、Hexagon DSP），提供免分叉多 DSL 能力协商（Triton、CUDA/HPCC 双端 TileLang、零拷贝 DLPack CuTeDSL、结构化 TLE 生成器、Edge C++20）、自动单发射持久化 Megakernel 抬升（Dense / 14-op GQA Transformer / Paged-KV W4A16 / 160 专家稀疏 MoE）与编译后实测 VGPR/SMEM 防死锁准入、白盒 `StageCheckpoint` 断点调试、SASS/HPCC LLIR 三层静态分析、跨桶 `SharedScratchArena` 零碎片内存池、零 Python C11 `.play v2` 端侧部署与 `tp-opt` 门禁闭环优化。
 - **原生 VMM 分页与前缀缓存推理。** `VMMPagedCache` 与 `VMMPrefixCache` 直接管理 GPU 虚拟内存，支持 radix-tree 前缀零拷贝共享、页级写时复制（COW）、投机验证 decode 折叠以及不破坏已捕获 CUDA Graph 的 `suspend()` / `resume()`——显存直降 5.7×–11×，端到端推理服务提速 2.6×。
 - **十一后端，一套 API 与 C11 稳定 ABI。** CPU、CUDA、ROCm/HIP、MetaX、Vulkan、MPS、天数智芯 CoreX、寒武纪 MLU、昇腾 NPU、摩尔线程 MUSA 与燧原 GCU 运行同一份程序；树外加速器基于版本化 C11/C++17 Stable ABI 零内部符号耦合接入。
-- **显式、无锁的自动微分引擎。** TPX 显式构建计算图并采用冻结依赖表与单生产者无锁快路径，CPU DAG 反向领先 PyTorch 2.13 达 1.68×–3.39×，CUDA 残差/菱形/长链反向领先 1.19×–2.11×。
+- **显式、无锁的自动微分引擎。** TPX 显式构建计算图并采用冻结依赖表与单生产者无锁快路径，CPU DAG 反向领先 2.13 参考运行时达 1.68×–3.39×，CUDA 残差/菱形/长链反向领先 1.19×–2.11×，并支持 **Compiled Autograd**、302 算子嵌套 Forward AD、`Function.jvp` 与 `Function.vmap`。
 - **领域栈原生内建。** 语言模型、脉冲神经网络、量子模拟、可解释性（`lumen`）与指标库与张量核心并列存在——不需要另装库再接线。
 
 #### 熟悉且 Python 优先的对外层
@@ -617,13 +618,13 @@ for step in range(200):
 | 层 | 切分对象 |
 | --- | --- |
 | `DistributedDataParallel` | 副本。侧流上的分桶梯度 all-reduce、embedding 的行稀疏归约，以及 Rank 本地分片的忽略表。 |
-| `fully_shard` | 参数、梯度与优化器状态。一维 mesh 是 FSDP；二维 `(replicate, shard)` mesh 是 HSDP。 |
+| `fully_shard` | 参数、梯度与优化器状态（支持 `Shard(dim != 0)`）。一维 mesh 是 FSDP；二维 `(replicate, shard)` mesh 是 HSDP；支持 2D `FSDP2 + TP`、`PP + FSDP2`、`DCP` 状态字典与 Stax 编译态集合通信自动分桶。 |
 | `ColumnParallelLinear` / `RowParallelLinear` / `QKVParallelLinear` | 张量并行。Column 切输出特征、反向归约输入梯度；Row 切输入特征、前向归约部分和；QKV 保证每个 Rank 的分片按整头对齐。 |
 | 序列并行投影 | `sequence_parallel=True` 时残差流同时按序列轴切分：Column 层计算前 all-gather 序列，Row 层把部分和合并与 reduce-scatter 合成一步，token embedding 只保留本 Rank 的位置；LayerNorm 与残差因此在分片上运行。`gather_sequence` 在输出头或 loss 之前恢复完整序列。 |
-| `context_parallel_attention` | 上下文并行。每个 Rank 持有一段连续序列；注意力 all-gather 组内 K/V 块，施加带块偏移的因果掩码，反向把每块的 K/V 梯度 reduce-scatter 回各自的 Rank。残差流与 MLP 始终在较短的块上运行。 |
+| `context_parallel_attention` / `RingAttention` / `Ulysses CP` | 上下文并行：支持按序列切块的 Ring/All-Gather 注意力与按头维 all-to-all 切分的 Ulysses 注意力（全自动微分），残差流与 MLP 保持在本地块上运行。 |
 | `VocabParallelEmbedding` / `VocabParallelHead` | 词表行。查表时 all-reduce 其他 Rank 持有的行；输出头交换 hidden 状态，而不是 `vocab × hidden` 权重。 |
 | `ZeroRedundancyOptimizer` | 在数据并行组上切分优化器状态，随后 all-gather 更新后的参数。 |
-| `pipeline()` + `Schedule1F1B` | 层阶段。激活发送到下一阶段、梯度从前一阶段接收，与本地 micro-batch 重叠。 |
+| `pipeline()` + `Schedule1F1B` / `ZeroBubble` / `ScheduleDualPipeV` | 层阶段调度，覆盖 1F1B、基于 `GradientEdge` B/W 拆分的 ZeroBubble 与双向重叠的 DualPipeV。 |
 
 张量并行模型通过名称计划原地转换：
 
@@ -733,9 +734,9 @@ trace = ActivationPatching(model).causal_trace(clean_ids, corrupted_ids, target_
 
 [benchmark/](benchmark/) 套件度量的是一个「可读的新一代框架」的真实性能——同时严格验证数值正确性。每项对比都在完全相同的初始权重、确定性数据顺序、相同的优化器与批次设置下运行两套运行时；门槛很严：任何计时开始之前，logits 与梯度必须在 `allclose` / BF16 ULP 容差内一致，Top-1 预测必须完全相同。
 
-#### 新一代编译器与运行时实测对照（RTX 3090，对比 PyTorch 2.13.0+cu130）
+#### 新一代编译器与运行时实测对照（RTX 3090，对比参考框架 2.13.0+cu130）
 
-| 基准场景（RTX 3090，除注明外均为 BF16） | TensorPlay | PyTorch 2.13.0+cu130 | 实测结果 |
+| 基准场景（RTX 3090，除注明外均为 BF16） | TensorPlay | 参考框架 2.13.0+cu130 | 实测结果 |
 |---|---:|---:|---|
 | **4L Llama + LMHead + CE 峰值显存（`B=4, S=512, V=32k`）** | **609.2 MiB** | 644.9 MiB | **省 35.7 MiB（-5.5%）** |
 | **4L Llama + LMHead + CE（`default` 前反向）** | **18.52 ms** | 18.87 ms | **快 1.02×** |
@@ -752,11 +753,11 @@ trace = ActivationPatching(model).causal_trace(clean_ids, corrupted_ids, target_
 | **VMM 前缀缓存 4L Llama 推理服务（`B=16, P=4096`）** | **71.8 ms / 24 MiB** | 186.7 ms / 264 MiB | **快 2.60×，KV 显存省 11.0×** |
 | **Unbacked SymInt MoE 训练（`4096×512`，8 专家）** | **3.29 ms** | 4.95 ms（eager） | **快 1.50×** |
 | **Autograd DAG 反向（CPU 200 层链 / CUDA 30 层菱形）** | **0.38 / 0.47 ms** | 1.28 / 0.81 ms | **快 3.39× / 1.73×** |
-| **GraphCore 图引擎（`SubgraphMatcher` / `ShapeEnv` / 构建+DCE+lint）** | **0.078 / 0.145 / 3.72 ms** | 1.532 / 0.556 / 8.33 ms（`torch.fx`） | **快 19.76× / 3.85× / 2.24×** |
-| **守卫单次校验（`GuardEvaluator` + `PyDict_Watch` vs Dynamo）** | **0.034 us** | 0.185 us（`RootGuardManager`） | **快 5.43×** |
-| **PEP 523 `eval_frame` / `CompiledFrameDispatcher` 稳态分发** | **0.715 / 1.255 us** | 7.710 / 9.090 us（`TorchDynamo`） | **快 10.79× / 7.24×** |
-| **冷启动编译延迟（单图 / 2 子图 Graph Break）** | **0.956 / 1.378 ms** | 19.698 / 43.311 ms（`TorchDynamo`） | **快 20.61× / 31.44×** |
-| **2 子图 Graph Break CUDA 推理 / 训练前反向** | **0.032 / 0.223 ms** | 0.040 / 0.517 ms（`Inductor`） | **快 1.25× / 2.31×** |
+| **GraphCore 图引擎（`SubgraphMatcher` / `ShapeEnv` / 构建+DCE+lint）** | **0.078 / 0.145 / 3.72 ms** | 1.532 / 0.556 / 8.33 ms（参考图 IR） | **快 19.76× / 3.85× / 2.24×** |
+| **守卫单次校验（`GuardEvaluator` + `PyDict_Watch`）** | **0.034 us** | 0.185 us（`RootGuardManager`） | **快 5.43×** |
+| **PEP 523 `eval_frame` / `CompiledFrameDispatcher` 稳态分发** | **0.715 / 1.255 us** | 7.710 / 9.090 us（参考帧前端） | **快 10.79× / 7.24×** |
+| **冷启动编译延迟（单图 / 2 子图 Graph Break）** | **0.956 / 1.378 ms** | 19.698 / 43.311 ms（参考前端） | **快 20.61× / 31.44×** |
+| **2 子图 Graph Break CUDA 推理 / 训练前反向** | **0.032 / 0.223 ms** | 0.040 / 0.517 ms（参考编译器） | **快 1.25× / 2.31×** |
 
 > [!NOTE]
 > 完整测试方法、数值精度容差、回归记录与硬件覆盖范围（Hopper `sm90`/Blackwell `sm100` 原生 FA3/FP8 及真实多卡集群实测需在对应硬件环境运行）详见 [`devdoc/upgrade_to_v2/status.md`](devdoc/upgrade_to_v2/status.md)。
@@ -817,7 +818,7 @@ trace = ActivationPatching(model).causal_trace(clean_ids, corrupted_ids, target_
 | MAE（10k×64） | 0.01 ms | 0.04 ms | 2.8× |
 | Kendall tau-b（n=200） | 4.8 ms | 124 ms | 26× |
 
-实测亮点（见[白皮书](docs/whitepaper/main.pdf) §9，对应当前 `main` 的快照）：dispatcher 在 CPU、CUDA 与 Vulkan 路径上都只增加不到 1% 的开销；CUDA 后端覆盖 1,262 个独立算子（CPU 面 1,233 个的 97%）；Vulkan 后端交付 224 个算子，背后是 102 个文件、6.8k 行 GLSL shader。**MPS** 后端在 macOS 上提供 Metal 加速内核——张量算子、卷积、注意力/LLM 内核（RMSNorm、SDPA、top-k 采样、融合 AdamW）——并配有独立算子基准与 CI 性能底线（[`bench_mps_operator.py`](benchmark/bench_mps_operator.py)、[`mps_benchmark.yml`](.github/workflows/mps_benchmark.yml)）。**ROCm** 渠道在每次发布与 nightly 运行中于 ROCm 容器内构建并冒烟测试 AMD/HIP wheel。pytest 套件共定义 <!-- tp-stats:tests-collected:begin -->3,660<!-- tp-stats:tests-collected:end --> 个测试函数。
+实测亮点（见[白皮书](docs/whitepaper/main.pdf) §9，对应当前 `main` 的快照）：dispatcher 在 CPU、CUDA 与 Vulkan 路径上都只增加不到 1% 的开销；CUDA 后端覆盖 1,262 个独立算子（CPU 面 1,233 个的 97%）；Vulkan 后端交付 224 个算子，背后是 102 个文件、6.8k 行 GLSL shader。**MPS** 后端在 macOS 上提供 Metal 加速内核——张量算子、卷积、注意力/LLM 内核（RMSNorm、SDPA、top-k 采样、融合 AdamW）——并配有独立算子基准与 CI 性能底线（[`bench_mps_operator.py`](benchmark/bench_mps_operator.py)、[`mps_benchmark.yml`](.github/workflows/mps_benchmark.yml)）。**ROCm** 渠道在每次发布与 nightly 运行中于 ROCm 容器内构建并冒烟测试 AMD/HIP wheel。pytest 套件共定义 <!-- tp-stats:tests-collected:begin -->18,712<!-- tp-stats:tests-collected:end --> 个测试函数。
 
 脚本与方法论：[benchmark/README.md](benchmark/README.md)。
 

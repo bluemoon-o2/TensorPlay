@@ -422,6 +422,38 @@ for x, _ in train_loader:             # ordinary training loop; the forward
 q_linear = convert(qat_linear)        # QuantizedLinear with the trained grid
 ```
 
+## Composable Weight Subclasses & Float8 Training (`tensorplay.ao`)
+
+Beyond module-swap quantization above, `tensorplay.ao` provides a composable
+tensor-subclass architecture that preserves `nn.Linear` modules and composes
+with `tp.compile` (Stax), FSDP2 sharding, DTensor, and `weights_only=True`
+serialization:
+
+- **Unified entry point**: `tensorplay.ao.quantize_(model, config)` with
+  `FqnToConfig` (per-FQN / regex heterogeneous quantization) and
+  `auto_quantize_mixed_precision` (sensitivity-guided bit-budget allocation).
+- **Composable weight subclasses** (`tensorplay.ao.quantization.quantized_weight`
+  & `nextgen_formats`): all 12 weight variants across `Int4Tensor`,
+  `Int8Tensor` (weight-only / dynamic-act), `Int2Tensor`, `BinaryTensor`,
+  `IntxTensor`, `Float8Tensor` (weight-only / dynamic-act), `NVFP4Tensor`
+  (E2M1 + E4M3 block-16, vectorized `tp.bucketize` encoding and zero-sync
+  concatenation), `MXFP4Tensor` / `MXFP8Tensor` (OCP MX block-32), and
+  `NF4Tensor` (QLoRA NormalFloat4 with optional double quantization) trace and
+  compile cleanly under `tp.compile` on CPU and CUDA, backed by native CUDA
+  kernels (`_int_mm`, `_weight_int4pack_mm`, `_weight_fp8_mm`, `_scaled_mm`,
+  `_grouped_mm`, `_scaled_grouped_mm`, `_nvfp4_pack`/`_nvfp4_gemv`, fused
+  MXFP4/MXFP8/NF4 kernels).
+- **Float8 training with delayed scaling** (`tensorplay.ao.quantization.float8`):
+  `Float8Linear`, `Float8LinearConfig` (`ScalingType.DYNAMIC` / `DELAYED`,
+  `ScalingGranularity.TENSORWISE` / `ROWWISE`, presets `"tensorwise"`,
+  `"rowwise"`, `"delayed"`, `"rowwise_with_gw_hp"`),
+  `convert_to_float8_training`, and `sync_float8_amax_and_scale_history`.
+- **Calibration, QAT & runtime companions**: `GPTQConfig` (second-order
+  Hessian calibration), `SmoothQuantConfig`, `AWQConfig`, `HadamardQuantConfig`
+  (`fwht`), composable two-step `QATConfig`, `QuantizedKVCache`
+  (`tensorplay.ao.nn.kv_cache` supporting `fp8`/`int8`/`int4`), and fused
+  low-bit optimizers `AdamW8bit` / `AdamW4bit` (`tensorplay.ao.optim`).
+
 ## Numeric comparison utilities
 
 The `tensorplay.ao.ns` subpackage holds the helpers for measuring what

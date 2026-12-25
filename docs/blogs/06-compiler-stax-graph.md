@@ -25,7 +25,7 @@ TensorPlay 选择用 **C++20 原生内核 + 极简透明的分层架构** 彻底
 * **C++ 编译期图执行器 `run_graph`**：`Interpreter` 按图版本编译扁平整数槽位计划，以 `PyObject_Vectorcall` / `PyObject_VectorcallMethod` 零字典寻址执行，并按最后一次使用计数即时释放中间张量。
 * **C++ 轨迹回溯 `SubgraphMatcher` 与批量 `replace_pattern`**：利用 `(op, target)` 索引表剪枝候选锚点，以零拷贝 trail-undo 回溯匹配子图，单次批量 DCE 取代每匹配一次全图重建。
 
-在 RTX 3090 上对标 PyTorch 2.13 `torch.fx`（`benchmark/bench_graph_vs_fx.py`），`tensorplay.graph` 实现 **12/13 胜出 + 1 持平**，其中 `SubgraphMatcher` 提速 **19.76×**、`ShapeEnv` 提速 **3.85×**、图中 `insert+erase` 提速 **2.46×**（较纯 Python 版本提速 **399×**）、图构建+DCE+lint 提速 **2.24×**。
+在 RTX 3090 上对照参考图前端（`benchmark/bench_graph_vs_fx.py`），`tensorplay.graph` 实现 **12/13 胜出 + 1 持平**，其中 `SubgraphMatcher` 提速 **19.76×**、`ShapeEnv` 提速 **3.85×**、图中 `insert+erase` 提速 **2.46×**（较纯 Python 版本提速 **399×**）、图构建+DCE+lint 提速 **2.24×**。
 
 > 🎨 **图 1 · 捕获、分区与编译流水线**
 > Python：`python docs/blogs/assets/gen_06_pipeline.py --out docs/blogs/assets/06_pipeline.png`
@@ -66,20 +66,20 @@ TensorPlay 选择用 **C++20 原生内核 + 极简透明的分层架构** 彻底
 * **动态与数据决定形状（`Unbacked SymInt`）**：原生编译 MoE 路由等数据决定长度的动态图；
 * **零 Python 启动开销**：支持 **CUDA Graph Trees**（`mode="reduce-overhead"`）与原生 **CUDA C++ Wrapper**（`options={"stax.cuda_codegen": True}`）及分层内容哈希磁盘缓存。
 
-## 6 实测对照（RTX 3090，vs PyTorch 2.13.0+cu130）
+## 6 实测对照（RTX 3090，vs 参考框架 2.13.0+cu130）
 
-在 RTX 3090 上对标 PyTorch 2.13.0+cu130 TorchDynamo + TorchInductor（`benchmark/bench_vs_dynamo.py` → `benchmark/results/vs-dynamo-rtx3090.json`），全部 **11/11 项胜出（1.25×–31.44×）** 且数值与反向梯度严格一致：
+在 RTX 3090 上对照参考框架 2.13.0+cu130 编译前端与后端（`benchmark/bench_vs_dynamo.py` → `benchmark/results/vs-dynamo-rtx3090.json`），全部 **11/11 项胜出（1.25×–31.44×）** 且数值与反向梯度严格一致：
 
-| 对比维度 | TensorPlay | PyTorch 2.13 Dynamo/Inductor | 加速比 |
+| 对比维度 | TensorPlay | 参考框架 2.13 编译器 | 加速比 |
 |---|---:|---:|---:|
 | **冷启动编译（2 子图 Graph Break，eager）** | **1.378 ms** | 43.311 ms | **31.44×** |
 | **冷启动编译（单图，eager）** | **0.956 ms** | 19.698 ms | **20.61×** |
-| **稳态分发（PEP 523 `eval_frame` vs Dynamo）** | **0.715 us** | 7.710 us | **10.79×** |
+| **稳态分发（PEP 523 `eval_frame`）** | **0.715 us** | 7.710 us | **10.79×** |
 | **无源码 `exec()` PEP 523 稳态分发** | **1.297 us** | 10.707 us | **8.25×** |
 | **动态形状稳态分发（4 batch sizes，`dynamic=True`）** | **6.536 us** | 49.076 us | **7.51×** |
 | **守卫单次校验（张量 + `PyDict_Watch` 全局字典版本）** | **0.034 us** | 0.185 us | **5.43×** |
-| **2 子图 Graph Break CUDA 训练前反向（Stax vs Inductor）** | **0.223 ms** | 0.517 ms | **2.31×** |
-| **2 子图 Graph Break CUDA 推理（Stax vs Inductor）** | **0.032 ms** | 0.040 ms | **1.25×** |
+| **2 子图 Graph Break CUDA 训练前反向（Stax）** | **0.223 ms** | 0.517 ms | **2.31×** |
+| **2 子图 Graph Break CUDA 推理（Stax）** | **0.032 ms** | 0.040 ms | **1.25×** |
 
 ## 7 结语
 

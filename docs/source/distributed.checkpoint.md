@@ -58,7 +58,9 @@ load({"model": model2.state_dict()}, checkpoint_id="file:///checkpoints/run-1")
   storage URI such as `file:///path`) or an explicit `storage_writer`.
 - {func}`~tensorplay.distributed.checkpoint.async_save` returns control to the
   caller immediately: the input is staged (copied to pin/shared memory where
-  configured) and the write runs on a background thread or process, chosen by
+  configured, with `DefaultStager` synchronizing its staging stream against the
+  calling CUDA stream before launching device-to-host transfers) and the write
+  runs on a background thread or process, chosen by
   {class}`~tensorplay.distributed.checkpoint.AsyncCheckpointerType`. It returns
   a future (or an {class}`~tensorplay.distributed.checkpoint.AsyncSaveResponse`
   when a stager is used) that you can wait on at a safe point, typically after
@@ -133,8 +135,9 @@ FSDP can be resumed by a job with a different world size.
 The storage layer decides where the bytes land. {class}`~tensorplay.distributed.checkpoint.FileSystemWriter`
 writes one file per rank into the checkpoint directory by default, optionally
 with metadata after every rank finishes; {class}`~tensorplay.distributed.checkpoint.FileSystemReader`
-reads such a directory back. {class}`~tensorplay.distributed.checkpoint.SerializationFormat`
-chooses the on-disk tensor encoding (`torch_save`, the default, or
+reads such a directory back with multi-threaded parallel shard loading.
+{class}`~tensorplay.distributed.checkpoint.SerializationFormat`
+chooses the on-disk tensor encoding (native archive format by default, or
 `safetensors`). The HuggingFace storages write checkpoints in the layout used
 by Hugging Face model repositories (config + sharded weight files), letting
 you save a model that can be loaded by the Hugging Face ecosystem directly.

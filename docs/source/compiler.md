@@ -108,6 +108,24 @@ from the shape policy; called inside the captured function, it makes reads of
 that extent answer with the example size and keeps a condition on it, so a
 changed size recompiles rather than reusing a region that assumed the old one.
 
+`tensorplay.compiler.mark_dynamic(tensor, index, *, min=None, max=None)`
+marks one or more dimensions of `tensor` as explicitly symbolic ahead of
+capture, with optional lower/upper range bounds (`min`/`max`).  Nested tensor
+containers (lists, tuples, dicts) preserve per-tensor dynamic annotations when
+passed into `compile`.
+
+`tensorplay.compiler.cudagraph_mark_step_begin()` marks the start of a new
+training or inference step when using CUDA Graph Trees (`mode="reduce-overhead"`),
+allowing the tree manager to reclaim output buffers from the previous step
+safely before the next replay.
+
+## AOT `.play` packaging
+
+`tensorplay.compiler.compile_play`, `load_play`, and `inspect_play` (together
+with `build_aot_package` and `load_aot_package`) compile a model ahead of time
+into TensorPlay's zero-pickle, page-aligned `.play` v2 executable archive for
+standalone Python or zero-Python C11 execution (see {doc}`export`).
+
 `tensorplay.compiler.disallow_in_graph(fn)` declares that a callable must not
 be absorbed into a captured region.  Unlike `tensorplay.compiler.graph_break()`
 (which splits a region into independently compiled subgraphs under
@@ -144,7 +162,10 @@ function eagerly without compilation.
 
     tensorplay.compiler.allow_in_graph
     tensorplay.compiler.assume_constant_result
+    tensorplay.compiler.build_aot_package
     tensorplay.compiler.compile
+    tensorplay.compiler.compile_play
+    tensorplay.compiler.cudagraph_mark_step_begin
     tensorplay.compiler.disallow_in_graph
     tensorplay.compiler.disable
     tensorplay.compiler.disable_capture
@@ -153,11 +174,15 @@ function eagerly without compilation.
     tensorplay.compiler.get_backend_capabilities
     tensorplay.compiler.get_default_backend
     tensorplay.compiler.graph_break
+    tensorplay.compiler.inspect_play
     tensorplay.compiler.is_compiling
     tensorplay.compiler.is_exporting
     tensorplay.compiler.list_backends
     tensorplay.compiler.list_mode_options
+    tensorplay.compiler.load_aot_package
+    tensorplay.compiler.load_play
     tensorplay.compiler.lookup_backend
+    tensorplay.compiler.mark_dynamic
     tensorplay.compiler.mark_static
     tensorplay.compiler.nested_compile_region
     tensorplay.compiler.nonstrict_trace

@@ -71,6 +71,23 @@ Utility functions in other modules
     tensorplay.nn.modules.flatten.Unflatten
 ```
 
+## Modern LLM & Sequence Building Blocks
+
+In addition to classic layers, `tensorplay.nn` provides composable blocks for
+modern decoder-only and mixture-of-experts architectures:
+
+- **Mixture of Experts (`tensorplay.nn.modules.moe`)**: `MoELayer`,
+  `TopKRouter`, `NoisyTopKRouter`, `RouterOutput`, `permute_tokens`, and
+  `unpermute_tokens`.
+- **Rotary Position Embeddings (`tensorplay.nn.modules.rotary`)**:
+  `RotaryEmbedding` and `apply_rotary_emb` with built-in context-length
+  scaling policies (`"default"`, `"linear"`, `"ntk"`, `"dynamic"`, `"yarn"`,
+  and `"llama3"`).
+- **Attention Mixers & KV Caches**: `GroupedQueryAttention`,
+  `MultiheadLatentAttention`, `TransformerBlock`, `DynamicCache`,
+  `StaticCache`, `SlidingWindowCache`, `PagedCache`, `QuantizedCache`,
+  `VMMPagedCache`, and `VMMPrefixCache` (see `tensorplay.nn.cache`).
+
 ## Quantized Functions
 
 Quantization refers to techniques for performing computations and storing tensors at lower bitwidths than

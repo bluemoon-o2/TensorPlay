@@ -164,11 +164,14 @@ ordered:
   alternates between its chunks of the model.
 - {class}`~tensorplay.distributed.pipelining.ScheduleLoopedBFS` and the
   ZeroBubble family ({class}`~tensorplay.distributed.pipelining.ScheduleInterleavedZeroBubble`,
-  {class}`~tensorplay.distributed.pipelining.ScheduleZBVZeroBubble`) apply
-  increasingly aggressive recomputation and bubble-elimination schemes to
-  approach the theoretical pipeline throughput.
+  {class}`~tensorplay.distributed.pipelining.ScheduleZBVZeroBubble`) leverage
+  TPX's `GradientEdge` input-gradient (`B`) / weight-gradient (`W`) split to
+  schedule weight-gradient computation into pipeline bubbles and approach
+  theoretical pipeline throughput.
 - {class}`~tensorplay.distributed.pipelining.ScheduleDualPipeV` runs the
-  bidirectional local-stage schedule for the DualPipe V variant.
+  bidirectional V-shaped DualPipe schedule overlapping forward, backward, and
+  weight-gradient phases across dual local stages, and composes cleanly with
+  FSDP2 gradient synchronization (`PP + FSDP2`).
 
 All schedules take `n_microbatches` (how finely the batch is chunked), an
 optional `loss_fn` applied to the stage's output, and chunk specs describing

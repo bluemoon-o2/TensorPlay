@@ -85,7 +85,7 @@
     </a>
     <!-- tp-stats:tests-badge:begin -->
     <a href="https://github.com/bluemoon-o2/TensorPlay/actions/workflows/trunk.yml">
-        <img src="https://img.shields.io/badge/tests-3660%20defined-23347A?style=flat-square&labelColor=11B5D1&logo=pytest&logoColor=white" alt="Tests">
+        <img src="https://img.shields.io/badge/tests-18712%20defined-23347A?style=flat-square&labelColor=11B5D1&logo=pytest&logoColor=white" alt="Tests">
     </a>
     <!-- tp-stats:tests-badge:end -->
 </p>
@@ -166,16 +166,17 @@ At a granular level, TensorPlay consists of the following components:
 | Component | Description |
 | ---- | ---- |
 | **tensorplay** | The Python API: tensors, autograd, `nn`, `optim`, data loading, serialization — the public surface |
-| **p10** | C++20 core engine: 128-bit orthogonal lock-free dispatcher & C11/C++17 Stable ABI v1.0, VMM arena allocator, zero-copy `cuBLASLt` autotuned GEMM, native CuTe FlashAttention (GQA, packed, paged, sliding window, ALiBi, softcap, zero-copy `dQKV`), cuSOLVER complex linalg, and CPU / CUDA / ROCm / MetaX / CoreX / MPS / Vulkan kernels |
-| **tpx** | Autograd layer: explicit DAG construction and lock-free single-producer / node-granular parallel backward execution with instant activation release, fully decoupled from the core |
+| **p10** | C++20 core engine: 128-bit orthogonal lock-free dispatcher & C11/C++17 Stable ABI v1.0, VMM arena allocator, zero-copy `cuBLASLt` autotuned GEMM, native `_grouped_mm` & `_scaled_grouped_mm`, CUTLASS SM86 2:4 `mma.sp` sparse GEMM, fused Foreach MTA, Vision BF16, 322 `vmap` batching rules + generic boxed fallback, native CuTe FlashAttention (GQA, packed, Varlen FA2 NJT, arbitrary `page_size` paged, sliding window, ALiBi, softcap, zero-copy `dQKV`), cuSOLVER complex linalg, NCCL FP8/Complex, and CPU / CUDA / ROCm / MetaX / CoreX / MPS / Vulkan kernels |
+| **tpx** | Autograd layer: explicit DAG construction, lock-free single-producer / node-granular parallel backward execution with instant activation release, **Compiled Autograd** (`tp.autograd.compiled_autograd`), **302-op nested Forward AD**, thread-safe sparse accumulation, and `Function.jvp` / `Function.vmap` |
 | **graph & compiler** | Native C++20 `GraphCore` IR (`tensorplay.graph`: $O(1)$ intrusive nodes/graph, C++ `run_graph` interpreter, C++ `SubgraphMatcher`), native PEP 523 frame evaluation (`tp.compiler.eval_frame`), `PyDict_Watch` 34 ns `GuardEvaluator` v2 & zero-Python-frame `CompiledFrameDispatcher`, sourceless `exec()` interception, and multi-subgraph `tp.compiler.graph_break()` with chronological side effects and cross-break Autograd |
 | **stax (Gen-3)** | Whole-program compiler (`tp.compile`): 32-target hardware registry & fork-free multi-DSL provider negotiation (Triton / TileLang / CuTeDSL / TLE / Edge C++20), automatic single-launch persistent cooperative megakernel elevation (Dense SwiGLU, 14-op GQA Transformer, Paged-KV W4A16, Multi-Layer chains, BF16/W4A16 Sparse MoE) with post-compile `n_regs` deadlock-free admission & 64-lane 128-bit vectorization, white-box `StageCheckpoint` (stop/diff/override/resume), 3-tier static analyzer (Schedule / TTGIR / SASS & HPCC LLIR), cross-bucket `SharedScratchArena`, multi-stream PDL `ProgramDAG` & DTensor SBP bridge, `edge_cpp` (AVX2/NEON/RVV Q4_0) + zero-Python C11 `.play v2`, CUDA Graph Trees, Unbacked SymInt, and `tp-opt` closed-loop optimization |
-| **tensorplay.nn** | Neural network building blocks: `Module`, `Linear`, `Conv2d`, activations, losses, containers — plus the modern LLM stack: rotary embeddings, GQA / MLA / compressed-sparse / delta-rule attention, VMM paged & radix-prefix KV caches (`VMMPagedCache`, `VMMPrefixCache`), and autoregressive generation |
+| **tensorplay.nn** | Neural network building blocks: `Module`, `Linear`, `Conv2d`, activations, losses, containers — plus the modern LLM stack: scaled rotary embeddings (`linear`/`ntk`/`yarn`/`llama3`), MoE (`MoELayer`, `TopKRouter`), `flex_attention`, GQA / MLA / compressed-sparse / delta-rule attention, VMM paged & radix-prefix KV caches (`VMMPagedCache`, `VMMPrefixCache`), and autoregressive generation |
+| **tensorplay.ao** | Composable low-bit quantization & sparsity: `Int4`/`Int8`/`Float8`/`NVFP4`/`MXFP4`/`MXFP8`/`NF4` weight subclasses, `Float8Linear` delayed scaling, `FqnToConfig`, GPTQ / SmoothQuant / AWQ / QAT, 2:4 semi-structured pruning, `QuantizedKVCache`, and fused CUDA `AdamW8bit` / `AdamW4bit` |
 | **tensorplay.snn** | Native spiking neural networks: fused CPU/CUDA LIF/IF neurons, 15 surrogate gradients, multi-step BPTT, spike encoders and deep-SNN layers |
 | **tensorplay.quantum** | Quantum simulation: statevectors and density matrices, gate-table circuits and variational ansätze, measurements and sampling, noise channels, Lindblad master equations and parameter-shift gradients |
-| **tensorplay.optim** | Optimizers (SGD, Adam, AdamW) with learning-rate scheduling and weight decay |
+| **tensorplay.optim** | Optimizers (`SGD`, `Adam`, `AdamW`, `Lion`, `AdamWScheduleFree`, `Muon`, `Adafactor`, `LBFGS`, ...) with learning-rate scheduling, SWA/EMA, and weight decay |
 | **tensorplay.utils.data** | `Dataset` / `DataLoader` with multi-worker batching, prefetching and shuffling |
-| **tensorplay.library** | First-class custom operators: register ops, attach fake/meta and autograd formulas, bring your own Triton kernels |
+| **tensorplay.library** | First-class custom operators: register ops, attach fake/meta and autograd formulas, bring your own Triton/TileLang kernels, plus cross-platform `cpp_extension` (`nvcc`/`hipcc`/MSVC/macOS) and `FlopCounterMode` |
 
 The four pillars — **P10**, **TPX**, **Stax** and **NN** — are deliberately decoupled libraries that can work together or independently. Domain subpackages such as `linalg`, `fft`, `sparse`, `special`, `amp`, `distributed` and `serialization` round out the API surface.
 
@@ -223,7 +224,7 @@ TensorPlay is built to cover the whole workflow — from tensors and kernels to 
 - **Stax Gen-3 whole-program compiler — cloud GPUs to zero-Python edge.** Unifies a 32-target hardware registry (NVIDIA SM80–SM120, AMD CDNA3/RDNA3, MetaX C550/C500, Ascend/MLU/MUSA/GCU/CoreX, ARM64 NEON, x86_64 AVX2, RISC-V RVV, Hexagon DSP) with fork-free multi-DSL negotiation (Triton, TileLang on CUDA & MetaX HPCC, CuTeDSL via zero-copy DLPack, structured TLE emitters, Edge C++20), automatic single-launch persistent megakernel elevation (Dense, 14-op GQA Transformer, Paged-KV W4A16, 160-expert Sparse MoE) backed by post-compile VGPR/SMEM residency admission, white-box `StageCheckpoint` debugging, 3-tier SASS/HPCC LLIR static analysis, cross-bucket `SharedScratchArena` memory planning, zero-Python C11 `.play v2` deployment, and `tp-opt` gated autonomous optimization.
 - **VMM paged & prefix KV serving built in.** `VMMPagedCache` and `VMMPrefixCache` manage GPU virtual memory directly with radix-tree prefix sharing, page-level copy-on-write, speculative verification decode fusion, and suspend/resume without invalidating CUDA Graphs — cutting KV VRAM by 5.7×–11× and speeding up serving by 2.6×.
 - **Eleven backends, one API & Stable C11 ABI.** CPU, CUDA, ROCm/HIP, MetaX, Vulkan, MPS, Iluvatar CoreX, Cambricon MLU, Ascend NPU, Moore Threads MUSA and Enflame GCU run the same programs; out-of-tree accelerators link against the versioned C11/C++17 Stable ABI without internal C++ symbol coupling.
-- **Explicit, lock-free autograd.** TPX builds computation graphs explicitly with a frozen dependency table and lock-free single-producer dispatch, outperforming PyTorch 2.13 by 1.68×–3.39× on CPU DAGs and 1.19×–2.11× on CUDA residual/diamond/chain graphs.
+- **Explicit, lock-free autograd.** TPX builds computation graphs explicitly with a frozen dependency table and lock-free single-producer dispatch, outperforming the 2.13 reference runtime by 1.68×–3.39× on CPU DAGs and 1.19×–2.11× on CUDA residual/diamond/chain graphs, with **Compiled Autograd**, 302-op nested Forward AD, `Function.jvp`, and `Function.vmap`.
 - **Domain stacks built in.** Language models, spiking neural networks, quantum simulation, interpretability (`lumen`) and metrics sit alongside the tensor core — no separate libraries to install and wire up.
 
 #### A Familiar, Python-First Surface
@@ -618,13 +619,13 @@ for step in range(200):
 | Layer | What it splits |
 | --- | --- |
 | `DistributedDataParallel` | Replicas. Bucketed gradient all-reduce on a side stream, sparse row-wise reduction for embedding tables, and an ignore list for rank-local shards. |
-| `fully_shard` | Parameters, gradients and optimizer state. A 1-D mesh is FSDP; a 2-D `(replicate, shard)` mesh is HSDP. |
+| `fully_shard` | Parameters, gradients and optimizer state (including `Shard(dim != 0)`). A 1-D mesh is FSDP; a 2-D `(replicate, shard)` mesh is HSDP; composes with 2D `FSDP2 + TP`, `PP + FSDP2`, `DCP` state dicts, and Stax compiled collective bucketing. |
 | `ColumnParallelLinear` / `RowParallelLinear` / `QKVParallelLinear` | Tensor parallelism. Column shards the output features and reduces the input gradient; row shards the input features and reduces the partial outputs; QKV keeps each rank's shard aligned to whole attention heads. |
 | Sequence-parallel projections | With `sequence_parallel=True`, the residual stream is also sharded along the sequence axis: column layers all-gather the sequence before computing, row layers sum and reduce-scatter their partial outputs in one pass, and the token embedding keeps only this rank's positions. Norms and residuals then run on the shard. `gather_sequence` restores the full sequence before a head or loss. |
-| `context_parallel_attention` | Context parallelism. Each rank owns one contiguous sequence block; attention all-gathers the group's key/value blocks, applies a causal mask shifted by the block offset, and the gather backward reduce-scatters each block's key/value gradient home. The residual stream and MLP stay on the shorter block. |
+| `context_parallel_attention` / `RingAttention` / `Ulysses CP` | Context parallelism across sequence chunks (all-gather / ring rotation) or head-sharded all-to-all Ulysses attention with full autograd support; residual stream and MLP stay on the local block. |
 | `VocabParallelEmbedding` / `VocabParallelHead` | Vocabulary rows. A token lookup all-reduces the rows owned by other ranks; the head exchanges hidden states instead of the `vocab × hidden` weight. |
 | `ZeroRedundancyOptimizer` | Optimizer state across the data-parallel group, then all-gathers the updated parameters. |
-| `pipeline()` + `Schedule1F1B` | Layer stages. Activations are sent to the next stage and gradients received from it while local micro-batches overlap. |
+| `pipeline()` + `Schedule1F1B` / `ZeroBubble` / `ScheduleDualPipeV` | Layer stages with 1F1B, ZeroBubble `GradientEdge` B/W splitting, and bidirectional DualPipeV overlap across micro-batches. |
 
 A tensor-parallel model is converted in place from a name plan:
 
@@ -722,7 +723,7 @@ A step-by-step guide reproducing methods from the interpretability literature (c
 - **Remote sensing**: ERGAS, RASE, SAM, UIQI, sliding-window RMSE, spectral distortion indices
 - **Wrappers**: `MetricCollection`, `MetricTracker`, running metrics, classwise/multioutput/min-max wrappers, bootstrapping and multitask wrappers
 
-Metrics mirror the reference API, so existing workflows port with minimal changes: instantiate a metric, call `update(preds, target)` repeatedly, then `compute()`, or use the functional form directly. Metrics that need optional third-party packages (transformers, pesq, pystoi, onnxruntime, ...) are importable out of the box and raise a clear `ModuleNotFoundError` until the dependency is installed.
+Metrics follow a clean, consistent stateful/functional interface: instantiate a metric, call `update(preds, target)` repeatedly, then `compute()`, or use the functional form directly. Metrics that need optional third-party packages (transformers, pesq, pystoi, onnxruntime, ...) are importable out of the box and raise a clear `ModuleNotFoundError` until the dependency is installed.
 
 A fused dual-input reduction (`sum_squared_error` / `sum_abs_error`) powers the regression metrics: one vectorized pass computes `sum((a-b)^2)` / `sum(|a-b|)` without materialising intermediate tensors, making MSE and MAE several times faster than the reference implementation on CPU (see [Benchmarks](#benchmarks)).
 
@@ -734,9 +735,9 @@ A fused dual-input reduction (`sum_squared_error` / `sum_abs_error`) powers the 
 
 The [benchmark/](benchmark/) suite measures what a readable, next-generation framework delivers — and proves numerical correctness at the same time. Every comparison runs both runtimes from identical initial weights, deterministic data order, and the same optimizer and batch settings; the gate is strict: logits and gradients must match within `allclose` / BF16 ULP tolerance and Top-1 predictions must be identical before any timing is reported.
 
-#### Next-Generation Compiler & Runtime Benchmarks (RTX 3090, vs PyTorch 2.13.0+cu130)
+#### Next-Generation Compiler & Runtime Benchmarks (RTX 3090, vs Reference Runtime 2.13.0+cu130)
 
-| Workload (RTX 3090, BF16 unless noted) | TensorPlay | PyTorch 2.13.0+cu130 | Result |
+| Workload (RTX 3090, BF16 unless noted) | TensorPlay | Reference 2.13.0+cu130 | Result |
 |---|---:|---:|---|
 | **4L Llama + LMHead + CE — Peak VRAM (`B=4, S=512, V=32k`)** | **609.2 MiB** | 644.9 MiB | **35.7 MiB lower (-5.5%)** |
 | **4L Llama + LMHead + CE (`default` fwd+bwd)** | **18.52 ms** | 18.87 ms | **1.02× faster** |
@@ -753,11 +754,11 @@ The [benchmark/](benchmark/) suite measures what a readable, next-generation fra
 | **VMM Prefix-Cached 4L Llama Serving (`B=16, P=4096`)** | **71.8 ms / 24 MiB** | 186.7 ms / 264 MiB | **2.60× faster, 11.0× less KV VRAM** |
 | **Unbacked SymInt MoE Training (`4096×512`, 8 experts)** | **3.29 ms** | 4.95 ms (eager) | **1.50× faster** |
 | **Autograd DAG Backward (CPU 200× chain / CUDA 30× diamond)** | **0.38 / 0.47 ms** | 1.28 / 0.81 ms | **3.39× / 1.73× faster** |
-| **GraphCore IR (`SubgraphMatcher` / `ShapeEnv` / `build+DCE+lint`)** | **0.078 / 0.145 / 3.72 ms** | 1.532 / 0.556 / 8.33 ms (`torch.fx`) | **19.76× / 3.85× / 2.24× faster** |
-| **Guard Evaluation (`GuardEvaluator` + `PyDict_Watch` vs Dynamo)** | **0.034 us** | 0.185 us (`RootGuardManager`) | **5.43× faster** |
-| **PEP 523 `eval_frame` / `CompiledFrameDispatcher` Dispatch** | **0.715 / 1.255 us** | 7.710 / 9.090 us (`TorchDynamo`) | **10.79× / 7.24× faster** |
-| **Cold Compile Latency (single graph / 2-subgraph Graph Break)** | **0.956 / 1.378 ms** | 19.698 / 43.311 ms (`TorchDynamo`) | **20.61× / 31.44× faster** |
-| **2-Subgraph Graph Break CUDA Inference / Train fwd+bwd** | **0.032 / 0.223 ms** | 0.040 / 0.517 ms (`Inductor`) | **1.25× / 2.31× faster** |
+| **GraphCore IR (`SubgraphMatcher` / `ShapeEnv` / `build+DCE+lint`)** | **0.078 / 0.145 / 3.72 ms** | 1.532 / 0.556 / 8.33 ms (ref graph IR) | **19.76× / 3.85× / 2.24× faster** |
+| **Guard Evaluation (`GuardEvaluator` + `PyDict_Watch`)** | **0.034 us** | 0.185 us (`RootGuardManager`) | **5.43× faster** |
+| **PEP 523 `eval_frame` / `CompiledFrameDispatcher` Dispatch** | **0.715 / 1.255 us** | 7.710 / 9.090 us (ref frame frontend) | **10.79× / 7.24× faster** |
+| **Cold Compile Latency (single graph / 2-subgraph Graph Break)** | **0.956 / 1.378 ms** | 19.698 / 43.311 ms (ref frontend) | **20.61× / 31.44× faster** |
+| **2-Subgraph Graph Break CUDA Inference / Train fwd+bwd** | **0.032 / 0.223 ms** | 0.040 / 0.517 ms (ref compiler) | **1.25× / 2.31× faster** |
 
 > [!NOTE]
 > Full per-workload methodology, numerical tolerances, regression logs, and hardware scope (e.g., Hopper `sm90`/Blackwell `sm100` native FA3/FP8 and multi-GPU cluster runs require corresponding hardware) are tracked in [`devdoc/upgrade_to_v2/status.md`](devdoc/upgrade_to_v2/status.md).
@@ -818,7 +819,7 @@ Metric kernels use fused reductions where possible. On CPU (AVX2, 8 threads), se
 | MAE (10k×64) | 0.01 ms | 0.04 ms | 2.8× |
 | Kendall tau-b (n=200) | 4.8 ms | 124 ms | 26× |
 
-Measured highlights from the [white paper](docs/whitepaper/main.pdf), §9 — a snapshot of current `main`: the dispatcher adds the same sub-1% sliver on CPU, CUDA and Vulkan paths; the CUDA backend covers 1,262 unique ops (97% of the CPU surface, 1,233 ops); the Vulkan backend ships 224 ops backed by 6.8k lines of GLSL shaders across 102 files. The **MPS** backend adds Metal-accelerated kernels on macOS — tensor ops, convolutions, attention/LLM kernels (RMSNorm, SDPA, top-k sampling, fused AdamW) — with its own operator benchmark and a CI performance floor ([`bench_mps_operator.py`](benchmark/bench_mps_operator.py), [`mps_benchmark.yml`](.github/workflows/mps_benchmark.yml)). The **ROCm** lane builds and smoke-tests AMD/HIP wheels in the ROCm container on every release and nightly run. The pytest suite defines <!-- tp-stats:tests-collected:begin -->3,660<!-- tp-stats:tests-collected:end --> test functions.
+Measured highlights from the [white paper](docs/whitepaper/main.pdf), §9 — a snapshot of current `main`: the dispatcher adds the same sub-1% sliver on CPU, CUDA and Vulkan paths; the CUDA backend covers 1,262 unique ops (97% of the CPU surface, 1,233 ops); the Vulkan backend ships 224 ops backed by 6.8k lines of GLSL shaders across 102 files. The **MPS** backend adds Metal-accelerated kernels on macOS — tensor ops, convolutions, attention/LLM kernels (RMSNorm, SDPA, top-k sampling, fused AdamW) — with its own operator benchmark and a CI performance floor ([`bench_mps_operator.py`](benchmark/bench_mps_operator.py), [`mps_benchmark.yml`](.github/workflows/mps_benchmark.yml)). The **ROCm** lane builds and smoke-tests AMD/HIP wheels in the ROCm container on every release and nightly run. The pytest suite defines <!-- tp-stats:tests-collected:begin -->18,712<!-- tp-stats:tests-collected:end --> test functions.
 
 Scripts and methodology: [benchmark/README.md](benchmark/README.md).
 
