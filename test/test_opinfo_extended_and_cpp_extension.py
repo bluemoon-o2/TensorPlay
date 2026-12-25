@@ -619,7 +619,7 @@ def test_cpp_extension_linux_e2e_compile_and_load(tmp_path):
     """
     build_dir = tmp_path / "e2e_build"
     lib = cpp_extension.load_inline(
-        "rsi_smoke_ext",
+        "cpp_ext_smoke",
         source,
         build_directory=str(build_dir),
     )
@@ -630,7 +630,7 @@ def test_cpp_extension_linux_e2e_compile_and_load(tmp_path):
 
     # Second load with identical source hits cache and returns same CDLL.
     lib2 = cpp_extension.load_inline(
-        "rsi_smoke_ext",
+        "cpp_ext_smoke",
         source,
         build_directory=str(build_dir),
     )
@@ -746,7 +746,7 @@ def test_cpp_extension_linux_e2e_nvcc_mixed_compile_and_load(tmp_path):
     # Passing host-only -Wall in extra_cflags with extra_cuda_cflags unset must
     # NOT fail nvcc compilation.
     lib = cpp_extension.load_inline(
-        "rsi_nvcc_smoke_ext",
+        "nvcc_ext_smoke",
         cpp_sources=cpp_source,
         cuda_sources=cuda_source,
         extra_cflags=["-Wall"],
@@ -768,7 +768,14 @@ def test_cpp_extension_linux_e2e_nvcc_mixed_compile_and_load(tmp_path):
 
 
 def test_pyproject_metadata_description():
-    pyproject_path = REPO_ROOT / "pyproject.toml"
+    candidates = [
+        REPO_ROOT / "pyproject.toml",
+        Path.cwd() / "pyproject.toml",
+        Path(tp.__file__).resolve().parent.parent / "pyproject.toml",
+    ]
+    pyproject_path = next((p for p in candidates if p.is_file()), None)
+    if pyproject_path is None:
+        pytest.skip("pyproject.toml not present in wheel-only install")
     with pyproject_path.open("rb") as fh:
         data = tomllib.load(fh)
     project = data["project"]

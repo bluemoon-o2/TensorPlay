@@ -1,4 +1,4 @@
-"""RSI Cycle 2 Track 2A tests: core runtime, autograd thread safety / sparse grad
+"""Core runtime tests: autograd thread safety / sparse grad
 accumulation, saved-tensor leaf preservation, NCCL FP8/complex collectives,
 exact C++ profiler FLOPs, and .play C11 runtime hardening & dynamic shapes.
 """

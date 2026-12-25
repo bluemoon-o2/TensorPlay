@@ -1,4 +1,4 @@
-"""Regression tests for RSI Cycle 3 P0/P1 kernel fixes.
+"""Regression tests for Conv, Trilinear3D, Bool ArgMax/ArgMin, and CUDA Graph kernels.
 
 Covers:
 1. CPU float64 & float32 Conv2d/Conv3d/ConvTranspose2d/ConvTranspose3d with

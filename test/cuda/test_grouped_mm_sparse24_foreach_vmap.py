@@ -932,9 +932,9 @@ class TestVmapRandomnessAndBatchRules:
         # sort and sort.stable
         sv, si = tp.vmap(lambda t: tp.sort(t, dim=0, descending=True))(x)
         rsv = tp.stack([tp.sort(x[i], dim=0, descending=True)[0] for i in range(B)])
-        rsi = tp.stack([tp.sort(x[i], dim=0, descending=True)[1] for i in range(B)])
+        ref_sort_idx = tp.stack([tp.sort(x[i], dim=0, descending=True)[1] for i in range(B)])
         _assert_close(sv, rsv, rtol=0.0, atol=0.0)
-        _assert_close(si, rsi, rtol=0.0, atol=0.0)
+        _assert_close(si, ref_sort_idx, rtol=0.0, atol=0.0)
 
         ties = tp.tensor(
             [[[1.0, 2.0, 1.0, 2.0]], [[3.0, 1.0, 3.0, 1.0]], [[0.0, 0.0, 0.0, 0.0]]],

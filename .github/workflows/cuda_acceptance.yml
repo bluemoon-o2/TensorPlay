@@ -107,6 +107,9 @@ jobs:
         test/test_scalar_type_diagnostics.py test/cuda/test_cuda_allocator_hardening.py test/cuda/test_cuda_memory_history_gpu.py test/cuda/test_cuda_mempool_pluggable_gpu.py test/cuda/test_cuda_ipc.py test/cuda/test_cusparse_native.py test/nn/test_attention_paged.py test/export/test_play_format.py test/autograd/test_forward_ad.py test/test_nextgen_hardening.py
         test/ao/test_lowbit_cuda_kernels.py test/ao/test_ao_nextgen.py test/distributed/test_compile_fsdp2_dtensor_optim.py test/distributed/test_zerobubble_and_grouped_mm.py test/transforms/test_vmap_core_rules_and_fallback.py
         test/distributed/test_batch1_fsdp2_tp_dcp_pp.py test/distributed/test_batch1_dtensor_and_cp.py test/stax/test_batch1_stax_omni_while_fixes.py test/test_batch1_play_safetensors_mla.py test/test_batch1_runtime_savedvar_dlpack.py
+        test/distributed/test_compiled_fsdp2_dcp_pp_symm.py test/ao/test_float8_training_and_quant_ops.py test/nn/test_moe_rope_optim_data_flops.py test/stax/test_mark_dynamic_transforms_onnx_play.py
+        test/test_fsdp2_shard_staging_optim_stax.py test/test_opinfo_extended_and_cpp_extension.py test/test_autograd_nccl_profiler_play_v11.py test/test_nested_jagged_varlen_fa2.py test/cuda/test_grouped_mm_sparse24_foreach_vmap.py test/test_forward_ad_sparse_bsr_triton.py test/autograd/test_compiled_autograd.py
+        test/test_quant_vectorized_mp_dataloader.py test/test_conv_trilinear_argmax_graph_kernels.py test/test_quant_compile_play_sparse_autograd.py
         test/distributed/_cuda_workers.py test/distributed/test_cuda_symmetric_memory.py test/distributed/test_nccl_process_group.py test/distributed/test_distributed.py"}]
       pytest_extra_args: ${{ format('--rootdir . {0}', inputs.pytest_extra_args) }}
       upload_release: false

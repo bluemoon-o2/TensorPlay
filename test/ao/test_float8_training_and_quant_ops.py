@@ -1,4 +1,4 @@
-"""Comprehensive CPU + CUDA tests for RSI Cycle 1 FP8 training and AO fixes.
+"""Comprehensive CPU + CUDA tests for FP8 training and AO quantization operators.
 
 Covers:
 1. Production Float8 training API (``Float8LinearConfig``, ``Float8Linear``,
