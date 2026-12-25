@@ -255,7 +255,7 @@ class MNASNet0_75_Weights(WeightsEnum):
             "_file_size": 12.303,
             "_docs": """
                 These weights were trained from scratch by using TensorPlay Vision's `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -300,7 +300,7 @@ class MNASNet1_3_Weights(WeightsEnum):
             "_file_size": 24.246,
             "_docs": """
                 These weights were trained from scratch by using TensorPlay Vision's `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )

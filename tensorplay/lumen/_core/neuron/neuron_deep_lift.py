@@ -35,12 +35,10 @@ class NeuronDeepLift(NeuronAttribution, GradientAttribution):
     Currently we only support a limited number of non-linear activations
     but the plan is to expand the list in the future.
 
-    Note: As we know, currently we cannot access the building blocks,
+    Note: Currently we cannot access the internal building blocks
     of built-in LSTM, RNN and GRU modules such as Tanh and Sigmoid.
-    Nonetheless, it is possible to build custom LSTMs, RNNS and GRUs
-    with performance similar to built-in ones using TorchScript.
-    More details on how to build custom RNNs can be found here:
-    https://pytensorplay.org/blog/optimizing-cuda-rnn-with-torchscript/
+    Custom recurrent modules composed from standard ``nn.Module`` primitives
+    can be compiled with ``tensorplay.compile`` (see https://www.tensorplay.cn/docs/).
     """
 
     def __init__(

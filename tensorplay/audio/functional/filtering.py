@@ -1543,9 +1543,7 @@ def vad(
         warnings.warn(
             "Expected input tensor dimension of 1 for single channel"
             f" or 2 for multi-channel. Got {waveform.ndim} instead. "
-            "Batch semantics is not supported. "
-            "Please refer to https://github.com/tensorplay/audio/issues/1348"
-            " and https://github.com/tensorplay/audio/issues/1468."
+            "Batch semantics is not supported."
         )
 
     measure_duration: float = 2.0 / measure_freq if measure_duration is None else measure_duration

@@ -32,7 +32,7 @@ TP 301 不训练 API 熟练度；它要求学生把 Tensor 存储、VJP、拓扑
 | 阶段 | 入口 | 产出 |
 |---|---|---|
 | 学 | TP 301 | 一个能训练 CNN 的框架，以及设计说明与测试 |
-| 用 | [教程](https://www.tensorplay.cn/zh/guide/tutorials)、[文档](https://www.tensorplay.cn/) | 能读懂 `tensorplay/`、`p10/`、`tpx/` 的对应实现 |
+| 用 | [教程](https://www.tensorplay.cn/zh-CN/guide/tutorials)、[文档](https://www.tensorplay.cn/) | 能读懂 `tensorplay/`、`p10/`、`tpx/` 的对应实现 |
 | 贡献 | 算子、后端插件、文档、测试 | 第一个可合并的 PR |
 | 构建 | MegaLM、megaTrain、megaRL、megatensors | 训练、推理、后训练与序列化系统 |
 

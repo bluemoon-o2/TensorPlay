@@ -915,7 +915,7 @@ class Module:
         """
         raise RuntimeError(
             "Reached a code path in Module.get_extra_state() that should never be called. "
-            "Please file an issue at https://github.com/pytensorplay/pytensorplay/issues/new?template=bug-report.yml "
+            "Please file an issue at https://github.com/bluemoon-o2/TensorPlay/issues/new?template=bug-report.yml "
             "to report this bug."
         )
 
@@ -932,7 +932,7 @@ class Module:
         """
         raise RuntimeError(
             "Reached a code path in Module.set_extra_state() that should never be called. "
-            "Please file an issue at https://github.com/pytensorplay/pytensorplay/issues/new?template=bug-report.yml "
+            "Please file an issue at https://github.com/bluemoon-o2/TensorPlay/issues/new?template=bug-report.yml "
             "to report this bug."
         )
 
@@ -1234,7 +1234,7 @@ class Module:
                 warnings.warn(
                     "Complex modules are a new feature under active development whose design may change, "
                     "and some modules might not work as expected when using complex tensors as parameters or buffers. "
-                    "Please file an issue at https://github.com/pytensorplay/pytensorplay/issues/new?template=bug-report.yml "
+                    "Please file an issue at https://github.com/bluemoon-o2/TensorPlay/issues/new?template=bug-report.yml "
                     "if a complex module does not work as expected."
                 )
 
@@ -1699,8 +1699,7 @@ class Module:
             self._backward_pre_hooks = OrderedDict()
 
     # It is crucial that the return type is not annotated as `Any`, otherwise type checking
-    # on `tensorplay.nn.Module` and all its subclasses is largely disabled as a result. See:
-    # https://github.com/pytensorplay/pytensorplay/pull/115074
+    # on `tensorplay.nn.Module` and all its subclasses is largely disabled as a result.
     def __getattr__(self, name: str) -> Union[Tensor, "Module"]:
         if "_parameters" in self.__dict__:
             _parameters = self.__dict__["_parameters"]
@@ -1864,11 +1863,9 @@ class Module:
 
         The registered hooks can modify the ``state_dict`` inplace.
         """
-        # In _register_state_dict_hook there was a bug described in
-        # https://github.com/pytensorplay/pytensorplay/issues/117437 where the return value
-        # was only respected for the root module but not child submodules.
-        # We fix this in this public version by only allowing inplace modifications on
-        # the state_dict by the hook. However, since hooks registered via both these
+        # In _register_state_dict_hook, the return value was only respected for the
+        # root module and not child submodules. We avoid this in the public version
+        # by only allowing inplace modifications on the state_dict by the hook. However, since hooks registered via both these
         # APIs will be added to `_state_dict_hooks` and the type of `_state_dict_hooks`
         # cannot be changed due to many dependencies on it, we mark a hook
         # as being registered via the public API by setting `_from_public_api` on it.

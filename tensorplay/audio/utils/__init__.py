@@ -1,4 +1,4 @@
-from .download import _download_asset
+from .download import _download_asset, download_asset
 
 
-__all__ = ["_download_asset"]
+__all__ = ["_download_asset", "download_asset"]

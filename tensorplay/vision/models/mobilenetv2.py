@@ -213,7 +213,7 @@ class MobileNet_V2_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )

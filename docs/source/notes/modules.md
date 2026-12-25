@@ -571,7 +571,7 @@ in these areas for your custom module by conforming to the convention demonstrat
   the module.
 - Only use initialization functions (i.e. functions from {mod}`tensorplay.nn.init`) on parameters and buffers within the
   module's constructor. Note that this is only required to use {func}`~tensorplay.nn.utils.skip_init`; see
-  [this page](https://www.tensorplay.cn/docs/docs/stable/generated/tensorplay.nn.utils.skip_init.html) for an explanation.
+  [this page](https://www.tensorplay.cn/docs/generated/tensorplay.nn.utils.skip_init.html) for an explanation.
 
 ## Module Hooks
 

@@ -497,7 +497,7 @@ class EfficientNet_B1_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -665,7 +665,7 @@ class EfficientNet_V2_S_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -695,7 +695,7 @@ class EfficientNet_V2_M_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )

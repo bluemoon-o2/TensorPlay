@@ -31,7 +31,7 @@ class Concept:
             dataset. Only the input batches are provided by `data_iter`.
             Concept ids can be used as labels if necessary.
             For more information, please check:
-            https://pytensorplay.org/docs/stable/data.html
+            https://www.tensorplay.cn/docs/data.html
 
     Example::
 

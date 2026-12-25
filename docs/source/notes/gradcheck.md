@@ -95,7 +95,7 @@ This allows us to compute the {math}`CW` matrix and then multiply it by {math}`2
 Note that the code, as of time of writing, computes this value in a slightly convoluted way:
 
 ```python
-# Code from https://github.com/tensorplay/tensorplay/blob/58eb23378f2a376565a66ac32c93a316c45b6131/tensorplay/autograd/gradcheck.py#L99-L105
+# Code from https://github.com/bluemoon-o2/TensorPlay/blob/main/tensorplay/autograd/gradcheck.py
 # Notation changes in this code block:
 # s here is y above
 # x, y here are a, b above

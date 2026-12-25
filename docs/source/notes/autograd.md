@@ -325,10 +325,7 @@ mode. If you cannot avoid such use in your case, you can always switch back
 to no-grad mode.
 
 For details on inference mode please see
-[Inference Mode](https://www.tensorplay.cn/docs/docs/2.9/notes/autograd.html#inference-mode).
-
-For implementation details of inference mode see
-[RFC-0011-InferenceMode](https://github.com/tensorplay/rfcs/pull/17).
+[Inference Mode](https://www.tensorplay.cn/docs/notes/autograd.html#inference-mode).
 
 ### Evaluation Mode (``nn.Module.eval()``)
 

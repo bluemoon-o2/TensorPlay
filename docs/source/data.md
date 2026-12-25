@@ -247,10 +247,7 @@ data (e.g., you are loading a very large list of filenames at Dataset
 construction time) and/or you are using a lot of workers (overall
 memory usage is `number of workers * size of parent process`). The
 simplest workaround is to replace Python objects with non-refcounted
-representations such as Pandas, Numpy or PyArrow objects. Check out
-[issue #13246](https://github.com/tensorplay/tensorplay/issues/13246#issuecomment-905703662)
-for more details on why this occurs and example code for how to
-workaround these problems.
+representations such as Pandas, Numpy or PyArrow objects.
 :::
 In this mode, each time an iterator of a {class}`~tensorplay.utils.data.DataLoader`
 is created (e.g., when you call `enumerate(dataloader)`), {attr}`num_workers`

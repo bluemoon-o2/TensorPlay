@@ -16,8 +16,7 @@ e.g., when tracking statistics. Instead, you should detach the variable
 or access its underlying data.
 
 Sometimes, it can be non-obvious when differentiable variables can
-occur.  Consider the following training loop (abridged from
-[source](https://discuss.tensorplay.cn/t/high-memory-usage-while-training/162)):
+occur.  Consider the following training loop:
 
 ```python
 total_loss = 0
@@ -33,9 +32,6 @@ for i in range(10000):
 Here, `total_loss` is accumulating history across your training loop, since
 `loss` is a differentiable variable with autograd history. You can fix this by
 writing `total_loss += float(loss)` instead.
-
-Other instances of this problem:
-[1](https://discuss.tensorplay.cn/t/resolved-gpu-out-of-memory-error-with-batch-size-1/3719).
 
 **Don't hold onto tensors and variables you don't need.**
 If you assign a Tensor or Variable to a local, Python will not
@@ -66,16 +62,15 @@ linearly with the length of the RNN input; thus, you will run out of memory
 if you try to feed an RNN a sequence that is too long.
 
 The technical term for this phenomenon is [backpropagation through time](https://en.wikipedia.org/wiki/Backpropagation_through_time),
-and there are plenty of references for how to implement truncated
-BPTT; truncation is handled by the
-`repackage` function as described in
-[this forum post](https://discuss.tensorplay.cn/t/help-clarifying-repackage-hidden-in-word-language-model/226).
+and truncated BPTT is commonly implemented by detaching hidden states between
+chunks (e.g., via a `repackage` helper that calls `.detach()` on each hidden
+tensor).
 
 **Don't use linear layers that are too large.**
 A linear layer `nn.Linear(m, n)` uses {math}`O(nm)` memory: that is to say,
 the memory requirements of the weights
 scales quadratically with the number of features.  It is very easy
-to [blow through your memory](https://github.com/tensorplay/tensorplay/issues/958)
+to blow through your memory
 this way (and remember that you will need at least twice the size of the
 weights, since you also need to store the gradients.)
 

@@ -468,7 +468,7 @@ class ViT_L_16_Weights(WeightsEnum):
             "_docs": """
                 These weights were trained from scratch by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )

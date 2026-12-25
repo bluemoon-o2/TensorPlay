@@ -62,12 +62,10 @@ class DeepLift(GradientAttribution):
     Currently we only support a limited number of non-linear activations
     but the plan is to expand the list in the future.
 
-    Note: As we know, currently we cannot access the building blocks,
+    Note: Currently we cannot access the internal building blocks
     of built-in LSTM, RNN and GRU modules such as Tanh and Sigmoid.
-    Nonetheless, it is possible to build custom LSTMs, RNNS and GRUs
-    with performance similar to built-in ones using TorchScript.
-    More details on how to build custom RNNs can be found here:
-    https://pytensorplay.org/blog/optimizing-cuda-rnn-with-torchscript/
+    Custom recurrent modules composed from standard ``nn.Module`` primitives
+    can be compiled with ``tensorplay.compile`` (see https://www.tensorplay.cn/docs/).
     """
 
     def __init__(
@@ -1042,7 +1040,7 @@ def maxpool(
             "The gradients with respect to inputs include only a "
             "subset of inputs. More details about this issue can "
             "be found here: "
-            "https://pytensorplay.org/docs/stable/"
+            "https://www.tensorplay.cn/docs/"
             "nn.html#tensorplay.nn.Module.register_backward_hook "
             "This can happen for example if you attribute to the outputs of a "
             "MaxPool. As a workaround, please, attribute to the inputs of "

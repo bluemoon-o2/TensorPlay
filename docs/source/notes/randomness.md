@@ -102,7 +102,7 @@ Please check the documentation for {meth}`tensorplay.use_deterministic_algorithm
 for a full list of affected operations. If an operation does not act correctly
 according to the documentation, or if you need a deterministic implementation
 of an operation that does not have one, please submit an issue:
-<https://github.com/tensorplay/tensorplay/issues?q=label:%22module:%20determinism%22>
+<https://github.com/bluemoon-o2/TensorPlay/issues>
 
 For example, running the nondeterministic CUDA implementation of {meth}`tensorplay.Tensor.index_add_`
 will throw an error:

@@ -9,7 +9,7 @@ import tensorplay as tensorplay
 from tensorplay.hub import download_url_to_file
 
 _LG = logging.getLogger(__name__)
-_DEFAULT_ASSET_BASE_URL = "https://assets.tensorplay.dev/audio"
+_DEFAULT_ASSET_BASE_URL = "https://download.pytorch.org/torchaudio"
 
 
 def _get_local_path(key):
@@ -88,3 +88,6 @@ def _download_asset(
         _LG.info("Hash validated.")
 
     return str(path)
+
+
+download_asset = _download_asset

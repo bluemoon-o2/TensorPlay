@@ -263,7 +263,7 @@ class BackwardHook:
                     if self.user_hooks:
                         warnings.warn("Full backward hook is firing when gradients are computed "
                                       "with respect to module outputs since no inputs require gradients. See "
-                                      "https://docs.pytensorplay.org/docs/main/generated/tensorplay.nn.Module.html#tensorplay.nn.Module.register_full_backward_hook "
+                                      "https://www.tensorplay.cn/docs/generated/tensorplay.nn.Module.html#tensorplay.nn.Module.register_full_backward_hook "
                                       "for more details.",
                                       stacklevel=5)
                         grad_inputs = self._pack_with_none([], [], self.n_inputs)

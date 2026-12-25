@@ -205,7 +205,7 @@ class WaveRNN(nn.Module):
     The product of `upsample_scales` must equal `hop_length`.
 
     See Also:
-        * `Training example <https://github.com/tensorplay/audio/tree/release/0.12/examples/pipeline_wavernn>`__
+        * `TensorPlay documentation <https://www.tensorplay.cn/docs/>`__
         * :class:`tensorplay.audio.pipelines.Tacotron2TTSBundle`: TTS pipeline with pretrained model.
 
     Args:

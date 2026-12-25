@@ -10,7 +10,7 @@ class Wav2Letter(nn.Module):
     Recognition System* :cite:`collobert2016wav2letter`.
 
     See Also:
-        * `Training example <https://github.com/tensorplay/audio/tree/release/0.12/examples/pipeline_wav2letter>`__
+        * `TensorPlay documentation <https://www.tensorplay.cn/docs/>`__
 
     Args:
         num_classes (int, optional): Number of classes to be classified. (Default: ``40``)

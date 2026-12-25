@@ -482,8 +482,8 @@ function in {func}`tensorplay.multiprocessing.spawn`. This helper function
 can be used to spawn multiple processes. It works by passing in the
 function that you want to run and spawns N processes to run it. This
 can be used for multiprocess distributed training as well.
-For references on how to use it, please refer to [TensorPlay example - ImageNet
-implementation](https://github.com/tensorplay/examples/tree/master/imagenet)
+For references on how to use it, please refer to the
+[TensorPlay tutorials](https://www.tensorplay.cn/guide/tutorials).
 Note that this function requires Python 3.4 or higher.
 
 ## Debugging `tensorplay.distributed` applications
@@ -856,7 +856,7 @@ class DebugHandler(ABC):
 - ``templates()`` — optional Jinja2 templates for HTML rendering.
 - ``dump()`` / ``dump_filename()`` — optional support for periodic dumping.
 For a complete example, see
-`StacksHandler <https://github.com/tensorplay/tensorplay/blob/main/tensorplay/distributed/debug/_debug_handlers.py>`_
+`StacksHandler <https://github.com/bluemoon-o2/TensorPlay/blob/main/tensorplay/distributed/debug/_debug_handlers.py>`_
 in ``tensorplay/distributed/debug/_debug_handlers.py``.
 Pass custom handlers to ``start_debug_server``:
 ```python

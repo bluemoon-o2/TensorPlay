@@ -888,7 +888,6 @@ def _unfold(a: tensorplay.Tensor, kernel_size: int, stride: int) -> tensorplay.T
     """Given input of size [*OT, T], output Tensor of size [*OT, F, K]
     with K the kernel size, by extracting frames with the given stride.
     This will pad the input so that `F = ceil(T / K)`.
-    see https://github.com/tensorplay/tensorplay/issues/60466
     """
     shape = list(a.shape[:-1])
     length = int(a.shape[-1])

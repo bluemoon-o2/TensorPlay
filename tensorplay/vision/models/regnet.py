@@ -449,7 +449,7 @@ class RegNet_Y_400MF_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -491,7 +491,7 @@ class RegNet_Y_800MF_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -533,7 +533,7 @@ class RegNet_Y_1_6GF_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -575,7 +575,7 @@ class RegNet_Y_3_2GF_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -617,7 +617,7 @@ class RegNet_Y_8GF_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -659,7 +659,7 @@ class RegNet_Y_16GF_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -745,7 +745,7 @@ class RegNet_Y_32GF_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -879,7 +879,7 @@ class RegNet_X_400MF_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -921,7 +921,7 @@ class RegNet_X_800MF_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -963,7 +963,7 @@ class RegNet_X_1_6GF_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -1005,7 +1005,7 @@ class RegNet_X_3_2GF_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -1047,7 +1047,7 @@ class RegNet_X_8GF_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -1089,7 +1089,7 @@ class RegNet_X_16GF_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -1131,7 +1131,7 @@ class RegNet_X_32GF_Weights(WeightsEnum):
             "_docs": """
                 These weights improve upon the results of the original paper by using a modified version of TensorPlay Vision's
                 `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )

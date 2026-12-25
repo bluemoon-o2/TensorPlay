@@ -5215,7 +5215,6 @@ Example::
 
 """.format(**common_args),
 )
-# TODO: Fix via https://github.com/pytensorplay/pytensorplay/issues/75798
 tensorplay.histogramdd.__module__ = "tensorplay"
 
 add_docstr(
@@ -5602,7 +5601,7 @@ allocated during inference mode. A view tensor is an inference
 tensor if and only if the tensor it is a view of is an inference tensor.
 
 For details on inference mode please see
-`Inference Mode <https://pytensorplay.org/cppdocs/notes/inference_mode.html>`_.
+`Inference Mode <https://www.tensorplay.cn/docs/notes/autograd.html#inference-mode>`_.
 
 Args:
     {input}
@@ -10509,7 +10508,7 @@ Example::
            values=tensor([], size=(0, 2)),
            size=(1, 2), nnz=0, layout=tensorplay.sparse_coo)
 
-.. _tensorplay.sparse: https://pytensorplay.org/docs/stable/sparse.html
+.. _tensorplay.sparse: https://www.tensorplay.cn/docs/sparse.html
 """.format(**factory_common_args),
 )
 

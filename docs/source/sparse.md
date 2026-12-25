@@ -480,8 +480,6 @@ For acquiring the COO format data of an uncoalesced tensor, use
     >>> s._indices()
     tensor([[0, 1, 1],
             [2, 0, 2]])
-
-% See https://github.com/tensorplay/tensorplay/pull/45695 for a new API.
 ```
 ```{warning}
 Calling {meth}`tensorplay.Tensor._values()` will return a *detached* tensor.

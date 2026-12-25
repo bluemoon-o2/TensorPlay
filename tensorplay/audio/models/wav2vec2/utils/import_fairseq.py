@@ -126,7 +126,7 @@ def _convert_state_dict(state_dict):
 
 def import_fairseq_model(original: Module) -> Wav2Vec2Model:
     """Builds :class:`Wav2Vec2Model` from the corresponding model object of
-    `fairseq <https://github.com/tensorplay/fairseq>`_.
+    `fairseq <https://github.com/facebookresearch/fairseq>`_.
 
     Args:
         original (tensorplay.nn.Module):

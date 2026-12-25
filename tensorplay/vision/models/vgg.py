@@ -222,7 +222,7 @@ class VGG16_Weights(WeightsEnum):
             **_COMMON_META,
             "num_params": 138357544,
             "categories": None,
-            "recipe": "https://github.com/amdegroot/ssd.tensorplay#training-ssd",
+            "recipe": "https://www.tensorplay.cn/docs/",
             "_metrics": {
                 "ImageNet-1K": {
                     "acc@1": float("nan"),

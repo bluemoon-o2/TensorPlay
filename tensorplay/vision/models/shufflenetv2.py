@@ -247,7 +247,7 @@ class ShuffleNet_V2_X1_5_Weights(WeightsEnum):
             "_file_size": 13.557,
             "_docs": """
                 These weights were trained from scratch by using TensorPlay Vision's `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -271,7 +271,7 @@ class ShuffleNet_V2_X2_0_Weights(WeightsEnum):
             "_file_size": 28.433,
             "_docs": """
                 These weights were trained from scratch by using TensorPlay Vision's `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )

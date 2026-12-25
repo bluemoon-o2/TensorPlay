@@ -382,7 +382,7 @@ class ResNet50_Weights(WeightsEnum):
             "_file_size": 97.79,
             "_docs": """
                 These weights improve upon the results of the original paper by using TensorPlay Vision's `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -423,7 +423,7 @@ class ResNet101_Weights(WeightsEnum):
             "_file_size": 170.53,
             "_docs": """
                 These weights improve upon the results of the original paper by using TensorPlay Vision's `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -464,7 +464,7 @@ class ResNet152_Weights(WeightsEnum):
             "_file_size": 230.474,
             "_docs": """
                 These weights improve upon the results of the original paper by using TensorPlay Vision's `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -505,7 +505,7 @@ class ResNeXt50_32X4D_Weights(WeightsEnum):
             "_file_size": 95.833,
             "_docs": """
                 These weights improve upon the results of the original paper by using TensorPlay Vision's `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -546,7 +546,7 @@ class ResNeXt101_32X8D_Weights(WeightsEnum):
             "_file_size": 339.673,
             "_docs": """
                 These weights improve upon the results of the original paper by using TensorPlay Vision's `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -570,7 +570,7 @@ class ResNeXt101_64X4D_Weights(WeightsEnum):
             "_file_size": 319.318,
             "_docs": """
                 These weights were trained from scratch by using TensorPlay Vision's `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -611,7 +611,7 @@ class Wide_ResNet50_2_Weights(WeightsEnum):
             "_file_size": 263.124,
             "_docs": """
                 These weights improve upon the results of the original paper by using TensorPlay Vision's `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -652,7 +652,7 @@ class Wide_ResNet101_2_Weights(WeightsEnum):
             "_file_size": 484.747,
             "_docs": """
                 These weights improve upon the results of the original paper by using TensorPlay Vision's `new training recipe
-                <https://tensorplay.org/blog/how-to-train-state-of-the-art-models-using-tensorplay.vision-latest-primitives/>`_.
+                <https://www.tensorplay.cn/docs/>`_.
             """,
         },
     )
@@ -714,8 +714,7 @@ def resnet50(*, weights: Optional[ResNet50_Weights] = None, progress: bool = Tru
     .. note::
        The bottleneck of TensorPlay Vision places the stride for downsampling to the second 3x3
        convolution while the original paper places it to the first 1x1 convolution.
-       This variant improves the accuracy and is known as `ResNet V1.5
-       <https://ngc.nvidia.com/catalog/model-scripts/nvidia:resnet_50_v1_5_for_tensorplay>`_.
+       This variant improves the accuracy and is known as ResNet V1.5.
 
     Args:
         weights (:class:`~tensorplay.vision.models.ResNet50_Weights`, optional): The
@@ -744,8 +743,7 @@ def resnet101(*, weights: Optional[ResNet101_Weights] = None, progress: bool = T
     .. note::
        The bottleneck of TensorPlay Vision places the stride for downsampling to the second 3x3
        convolution while the original paper places it to the first 1x1 convolution.
-       This variant improves the accuracy and is known as `ResNet V1.5
-       <https://ngc.nvidia.com/catalog/model-scripts/nvidia:resnet_50_v1_5_for_tensorplay>`_.
+       This variant improves the accuracy and is known as ResNet V1.5.
 
     Args:
         weights (:class:`~tensorplay.vision.models.ResNet101_Weights`, optional): The
@@ -774,8 +772,7 @@ def resnet152(*, weights: Optional[ResNet152_Weights] = None, progress: bool = T
     .. note::
        The bottleneck of TensorPlay Vision places the stride for downsampling to the second 3x3
        convolution while the original paper places it to the first 1x1 convolution.
-       This variant improves the accuracy and is known as `ResNet V1.5
-       <https://ngc.nvidia.com/catalog/model-scripts/nvidia:resnet_50_v1_5_for_tensorplay>`_.
+       This variant improves the accuracy and is known as ResNet V1.5.
 
     Args:
         weights (:class:`~tensorplay.vision.models.ResNet152_Weights`, optional): The

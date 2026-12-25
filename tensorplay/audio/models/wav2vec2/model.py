@@ -129,8 +129,7 @@ class HuBERTPretrainModel(Module):
         To build the model, please use one of the factory functions.
 
     See Also:
-        `HuBERT Pre-training and Fine-tuning Recipes
-        <https://github.com/tensorplay/audio/tree/main/examples/hubert>`__
+        `TensorPlay documentation <https://www.tensorplay.cn/docs/>`__
 
     Args:
         wav2vec2 (Wav2Vec2Model):
@@ -245,12 +244,12 @@ def wav2vec2_model(
 
     Note:
         The "feature extractor" below corresponds to
-        `ConvFeatureExtractionModel <https://github.com/tensorplay/fairseq/blob/dd3bd3c0497ae9a7ae7364404a6b0a4c501780b3/fairseq/models/wav2vec/wav2vec2.py#L736>`__
+        `ConvFeatureExtractionModel <https://github.com/facebookresearch/fairseq/blob/dd3bd3c0497ae9a7ae7364404a6b0a4c501780b3/fairseq/models/wav2vec/wav2vec2.py#L736>`__
         in the original ``fairseq`` implementation.
         This is referred as "(convolutional) feature encoder" in the *wav2vec 2.0*
         :cite:`baevski2020wav2vec` paper.
 
-        The "encoder" below corresponds to `TransformerEncoder <https://github.com/tensorplay/fairseq/blob/dd3bd3c0497ae9a7ae7364404a6b0a4c501780b3/fairseq/models/wav2vec/wav2vec2.py#L817>`__,
+        The "encoder" below corresponds to `TransformerEncoder <https://github.com/facebookresearch/fairseq/blob/dd3bd3c0497ae9a7ae7364404a6b0a4c501780b3/fairseq/models/wav2vec/wav2vec2.py#L817>`__,
         and this is referred as "Transformer" in the paper.
 
     Args:
@@ -736,12 +735,12 @@ def hubert_pretrain_model(
 
     Note:
         The "feature extractor" below corresponds to
-        `ConvFeatureExtractionModel <https://github.com/tensorplay/fairseq/blob/dd3bd3c0497ae9a7ae7364404a6b0a4c501780b3/fairseq/models/wav2vec/wav2vec2.py#L736>`__
+        `ConvFeatureExtractionModel <https://github.com/facebookresearch/fairseq/blob/dd3bd3c0497ae9a7ae7364404a6b0a4c501780b3/fairseq/models/wav2vec/wav2vec2.py#L736>`__
         in the original ``fairseq`` implementation.
         This is referred as "(convolutional) feature encoder" in the *wav2vec 2.0*
         :cite:`baevski2020wav2vec` paper.
 
-        The "encoder" below corresponds to `TransformerEncoder <https://github.com/tensorplay/fairseq/blob/dd3bd3c0497ae9a7ae7364404a6b0a4c501780b3/fairseq/models/wav2vec/wav2vec2.py#L817>`__,
+        The "encoder" below corresponds to `TransformerEncoder <https://github.com/facebookresearch/fairseq/blob/dd3bd3c0497ae9a7ae7364404a6b0a4c501780b3/fairseq/models/wav2vec/wav2vec2.py#L817>`__,
         and this is referred as "Transformer" in the paper.
 
     Args:
