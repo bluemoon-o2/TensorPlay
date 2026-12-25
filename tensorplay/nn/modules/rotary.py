@@ -18,12 +18,109 @@ each decode step sits at an arbitrary offset.
 
 from __future__ import annotations
 
+import math
+from typing import Any
+
 import tensorplay
 from tensorplay import Tensor
 
 from .module import Module
 
 __all__ = ["RotaryEmbedding", "apply_rotary_emb"]
+
+_SUPPORTED_ROPE_SCALING_TYPES = frozenset(
+    ("default", "linear", "ntk", "dynamic", "yarn", "llama3")
+)
+
+
+def _yarn_find_correction_dim(
+    num_rotations: float,
+    dim: int,
+    base: float,
+    max_position_embeddings: int,
+) -> float:
+    """Inverse wavelength formula mapping a rotation count to a rotary pair index."""
+    return (
+        dim * math.log(max_position_embeddings / (num_rotations * 2.0 * math.pi))
+    ) / (2.0 * math.log(base))
+
+
+def _yarn_mscale(scale: float, mscale: float = 1.0) -> float:
+    if scale <= 1.0:
+        return 1.0
+    return 0.1 * mscale * math.log(scale) + 1.0
+
+
+def _normalize_rope_scaling(
+    rope_scaling: str | dict[str, Any] | None,
+    max_position_embeddings: int,
+) -> tuple[str, dict[str, Any]]:
+    if rope_scaling is None:
+        return "default", {}
+
+    if isinstance(rope_scaling, str):
+        rope_scaling = {"type": rope_scaling}
+
+    if not isinstance(rope_scaling, dict):
+        raise TypeError(
+            "rope_scaling must be None, a scaling mode string, or a config dict, "
+            f"got {type(rope_scaling).__name__}"
+        )
+
+    cfg = dict(rope_scaling)
+    raw_type = cfg.get("rope_type", cfg.get("type"))
+    if not isinstance(raw_type, str):
+        raise ValueError("rope_scaling dict must include a string 'type' or 'rope_type' key")
+    rope_type = raw_type.lower()
+    if rope_type not in _SUPPORTED_ROPE_SCALING_TYPES:
+        raise ValueError(
+            f"Unknown rope_scaling type {raw_type!r}; expected one of "
+            f"{sorted(_SUPPORTED_ROPE_SCALING_TYPES)}"
+        )
+    if rope_type == "default":
+        return "default", {}
+
+    if rope_type == "dynamic":
+        rope_type = "ntk"
+        cfg.setdefault("dynamic", True)
+
+    default_factor = 8.0 if rope_type == "llama3" else 2.0
+    factor = float(cfg.get("factor", default_factor))
+    if factor < 1.0:
+        raise ValueError(f"rope_scaling 'factor' must be >= 1.0, got {factor}")
+    cfg["factor"] = factor
+
+    orig_max = int(
+        cfg.get("original_max_position_embeddings", max_position_embeddings)
+    )
+    if orig_max <= 0:
+        raise ValueError(
+            f"original_max_position_embeddings must be > 0, got {orig_max}"
+        )
+    cfg["original_max_position_embeddings"] = orig_max
+
+    if rope_type == "yarn":
+        beta_fast = float(cfg.get("beta_fast", 32.0))
+        beta_slow = float(cfg.get("beta_slow", 1.0))
+        if beta_slow <= 0.0 or beta_fast <= beta_slow:
+            raise ValueError(
+                f"yarn requires beta_fast > beta_slow > 0, got beta_fast={beta_fast}, beta_slow={beta_slow}"
+            )
+        cfg["beta_fast"] = beta_fast
+        cfg["beta_slow"] = beta_slow
+    elif rope_type == "llama3":
+        low_freq_factor = float(cfg.get("low_freq_factor", 1.0))
+        high_freq_factor = float(cfg.get("high_freq_factor", 4.0))
+        if low_freq_factor <= 0.0 or high_freq_factor <= low_freq_factor:
+            raise ValueError(
+                "llama3 rope_scaling requires high_freq_factor > low_freq_factor > 0, "
+                f"got low_freq_factor={low_freq_factor}, high_freq_factor={high_freq_factor}"
+            )
+        cfg["low_freq_factor"] = low_freq_factor
+        cfg["high_freq_factor"] = high_freq_factor
+
+    cfg["type"] = rope_type
+    return rope_type, cfg
 
 
 def _rotate_half(x: Tensor) -> Tensor:
@@ -220,41 +317,211 @@ def apply_rotary_emb(
 class RotaryEmbedding(Module):
     """Builds cos/sin tables for rotary position embeddings.
 
+    Supports context-extension frequency scaling via ``rope_scaling``:
+    ``"default"``, ``"linear"`` (position interpolation), ``"ntk"`` (static or
+    dynamic NTK-aware base rescaling), ``"yarn"`` (ramp-blended frequencies
+    with attention temperature scaling), and ``"llama3"`` (smooth wavelength
+    interpolation).
+
     Args:
-        dim: rotation span in dimensions; must be even and is usually
+        dim: rotation span in dimensions; must be even and positive, usually
             ``head_dim`` (or the rope slice of it).
         base: geometric progression base of the inverse frequencies.
         interleaved: pair layout for :func:`apply_rotary_emb`.
+        device: optional target device for the ``inv_freq`` buffer.
+        max_position_embeddings: nominal training context length used by
+            context-extension scaling modes.
+        rope_scaling: ``None``, a mode name string (``"default"``, ``"linear"``,
+            ``"ntk"``, ``"dynamic"``, ``"yarn"``, ``"llama3"``), or a config
+            dictionary containing ``"type"`` / ``"rope_type"`` and mode-specific
+            parameters such as ``"factor"``.
     """
 
-    def __init__(self, dim: int, base: float = 10000.0, interleaved: bool = False, device=None) -> None:
+    def __init__(
+        self,
+        dim: int,
+        base: float = 10000.0,
+        interleaved: bool = False,
+        device=None,
+        max_position_embeddings: int = 2048,
+        rope_scaling: str | dict[str, Any] | None = None,
+    ) -> None:
         super().__init__()
-        if dim % 2:
-            raise ValueError(f"rotary dim must be even, got {dim}")
+        if dim <= 0 or dim % 2:
+            raise ValueError(f"rotary dim must be positive and even, got {dim}")
+        if base <= 0.0:
+            raise ValueError(f"rotary base must be positive, got {base}")
+        if max_position_embeddings <= 0:
+            raise ValueError(
+                f"max_position_embeddings must be positive, got {max_position_embeddings}"
+            )
         self.dim = dim
         self.base = float(base)
         self.interleaved = interleaved
-        inv_freq = 1.0 / (
-            self.base ** (tensorplay.arange(0, dim, 2, device=device, dtype=tensorplay.float32) / dim)
+        self.max_position_embeddings = int(max_position_embeddings)
+        self.rope_type, self._rope_scaling_cfg = _normalize_rope_scaling(
+            rope_scaling, self.max_position_embeddings
         )
+        self.rope_scaling: dict[str, Any] | None = (
+            dict(self._rope_scaling_cfg) if self._rope_scaling_cfg else None
+        )
+        self._dynamic_ntk = bool(
+            self.rope_type == "ntk" and self._rope_scaling_cfg.get("dynamic", False)
+        )
+        self._orig_max_pos = int(
+            self._rope_scaling_cfg.get(
+                "original_max_position_embeddings", self.max_position_embeddings
+            )
+        )
+        inv_freq, attention_scaling = self._compute_inv_freq(device=device)
+        self.attention_scaling: float = attention_scaling
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self._seq_len_cached = 0
         self._cos_cached: Tensor | None = None
         self._sin_cached: Tensor | None = None
+        self._cached_dynamic_seq_len: int | None = None
+
+    def _base_inv_freq(self, base: float, device) -> Tensor:
+        exponents = (
+            tensorplay.arange(0, self.dim, 2, device=device, dtype=tensorplay.float32)
+            / self.dim
+        )
+        return 1.0 / (base ** exponents)
+
+    def _compute_inv_freq(
+        self,
+        device=None,
+        seq_len: int | None = None,
+    ) -> tuple[Tensor, float]:
+        rope_type = self.rope_type
+        cfg = self._rope_scaling_cfg
+
+        if rope_type == "default":
+            return self._base_inv_freq(self.base, device), 1.0
+
+        factor = float(cfg["factor"])
+
+        if rope_type == "linear":
+            return self._base_inv_freq(self.base, device) / factor, 1.0
+
+        if rope_type == "ntk":
+            if self._dynamic_ntk:
+                orig_max = self._orig_max_pos
+                if seq_len is None or seq_len <= orig_max:
+                    return self._base_inv_freq(self.base, device), 1.0
+                eff_factor = (factor * seq_len / orig_max) - (factor - 1.0)
+            else:
+                eff_factor = factor
+            if self.dim > 2:
+                scaled_base = self.base * (eff_factor ** (self.dim / (self.dim - 2)))
+            else:
+                scaled_base = self.base * eff_factor
+            return self._base_inv_freq(scaled_base, device), 1.0
+
+        if rope_type == "yarn":
+            if self.base <= 1.0:
+                raise ValueError(
+                    f"yarn rope_scaling requires base > 1.0, got {self.base}"
+                )
+            orig_max = int(cfg["original_max_position_embeddings"])
+            beta_fast = float(cfg["beta_fast"])
+            beta_slow = float(cfg["beta_slow"])
+            mscale = cfg.get("mscale")
+            mscale_all_dim = cfg.get("mscale_all_dim")
+            if mscale is not None and mscale_all_dim is not None:
+                attn_scale = _yarn_mscale(factor, float(mscale)) / _yarn_mscale(
+                    factor, float(mscale_all_dim)
+                )
+            else:
+                attn_scale = _yarn_mscale(
+                    factor, 1.0 if mscale is None else float(mscale)
+                )
+
+            inv_freq_extrap = self._base_inv_freq(self.base, device)
+            inv_freq_interp = inv_freq_extrap / factor
+
+            half_dim = self.dim // 2
+            # Keep correction bounds unclamped before forming the ramp so
+            # out-of-range wavelengths never invert (low > high).
+            low_raw = math.floor(
+                _yarn_find_correction_dim(beta_fast, self.dim, self.base, orig_max)
+            )
+            high_raw = math.ceil(
+                _yarn_find_correction_dim(beta_slow, self.dim, self.base, orig_max)
+            )
+            span = max(float(high_raw - low_raw), 0.001)
+            idx = tensorplay.arange(half_dim, device=device, dtype=tensorplay.float32)
+            ramp = ((idx - float(low_raw)) / span).clamp(0.0, 1.0)
+            extrap_factor = 1.0 - ramp
+            inv_freq = (
+                inv_freq_interp * (1.0 - extrap_factor)
+                + inv_freq_extrap * extrap_factor
+            )
+            return inv_freq, attn_scale
+
+        if rope_type == "llama3":
+            orig_max = int(cfg["original_max_position_embeddings"])
+            low_freq_factor = float(cfg["low_freq_factor"])
+            high_freq_factor = float(cfg["high_freq_factor"])
+
+            base_inv_freq = self._base_inv_freq(self.base, device)
+            wavelen = (2.0 * math.pi) / base_inv_freq
+            low_freq_wavelen = orig_max / low_freq_factor
+            high_freq_wavelen = orig_max / high_freq_factor
+
+            scaled_inv_freq = base_inv_freq / factor
+            smooth = (orig_max / wavelen - low_freq_factor) / (
+                high_freq_factor - low_freq_factor
+            )
+            smooth_inv_freq = (1.0 - smooth) * scaled_inv_freq + smooth * base_inv_freq
+
+            inv_freq = tensorplay.where(
+                wavelen > low_freq_wavelen,
+                scaled_inv_freq,
+                tensorplay.where(
+                    wavelen < high_freq_wavelen,
+                    base_inv_freq,
+                    smooth_inv_freq,
+                ),
+            )
+            return inv_freq, 1.0
+
+        raise ValueError(f"Unsupported rope_scaling type {rope_type!r}")
 
     def _update_cache(self, max_position: int, device, dtype) -> None:
+        dynamic_key = (
+            max_position
+            if (self._dynamic_ntk and max_position > self._orig_max_pos)
+            else None
+        )
         if (
             max_position <= self._seq_len_cached
             and self._cos_cached is not None
             and self._cos_cached.device == device
             and self._cos_cached.dtype == tensorplay.float32
+            and self._cached_dynamic_seq_len == dynamic_key
         ):
             return
+        if dynamic_key is not None:
+            inv_freq, attn_scale = self._compute_inv_freq(
+                device=device, seq_len=max_position
+            )
+        else:
+            inv_freq = self.inv_freq
+            if inv_freq.device != device:
+                inv_freq = inv_freq.to(device)
+            attn_scale = self.attention_scaling
         positions = tensorplay.arange(max_position, device=device, dtype=tensorplay.float32)
-        freqs = tensorplay.outer(positions, self.inv_freq.to(device))
-        self._cos_cached = tensorplay.cos(freqs)
-        self._sin_cached = tensorplay.sin(freqs)
+        freqs = tensorplay.outer(positions, inv_freq)
+        cos = tensorplay.cos(freqs)
+        sin = tensorplay.sin(freqs)
+        if attn_scale != 1.0:
+            cos = cos * attn_scale
+            sin = sin * attn_scale
+        self._cos_cached = cos
+        self._sin_cached = sin
         self._seq_len_cached = max_position
+        self._cached_dynamic_seq_len = dynamic_key
 
     def forward(
         self,
@@ -262,29 +529,58 @@ class RotaryEmbedding(Module):
         position_ids: Tensor,
         max_position: int | None = None,
     ) -> tuple[Tensor, Tensor]:
-        """Tables for the given positions.
+        """Compute cos/sin tables for the given positions.
 
         Args:
             x: any tensor on the target device; only its dtype and device are
                 consulted.
-            position_ids: ``[batch, seq]`` integer positions.
-            max_position: how many positions the tables must cover, when the
-                caller knows it.  Without it the largest position is read
-                back from the device, which waits for the queued work to
-                finish before the caller may go on.
+            position_ids: ``[batch, seq]`` (or arbitrary leading dims) integer
+                positions.
+            max_position: optional upper bound on position indices. When
+                provided, tables are cached up to ``max_position`` and indexed;
+                when omitted, angles are computed directly on-device from
+                ``position_ids`` and ``inv_freq`` without any device-to-host
+                synchronization.
 
         Returns:
-            ``(cos, sin)`` of shape ``[batch, seq, dim / 2]`` cast to ``x``'s
-            dtype.
+            ``(cos, sin)`` of shape ``[*position_ids.shape, dim / 2]`` cast to
+            ``x``'s dtype.
         """
-        if max_position is None:
-            max_position = int(position_ids.max().item()) + 1
+        if max_position is not None:
+            self._update_cache(int(max_position), x.device, x.dtype)
+            cos = self._cos_cached[position_ids]
+            sin = self._sin_cached[position_ids]
+            return cos.to(x.dtype), sin.to(x.dtype)
+
+        # Compute frequencies directly on-device from position_ids without any
+        # host synchronization (.item()).
+        if (
+            self._dynamic_ntk
+            and position_ids.ndim >= 1
+            and position_ids.shape[-1] > self._orig_max_pos
+        ):
+            inv_freq, attn_scale = self._compute_inv_freq(
+                device=x.device, seq_len=int(position_ids.shape[-1])
+            )
         else:
-            max_position = int(max_position)
-        self._update_cache(max_position, x.device, x.dtype)
-        cos = self._cos_cached[position_ids]
-        sin = self._sin_cached[position_ids]
+            inv_freq = self.inv_freq
+            if inv_freq.device != x.device:
+                inv_freq = inv_freq.to(x.device)
+            attn_scale = self.attention_scaling
+
+        freqs = (
+            position_ids.to(device=x.device, dtype=tensorplay.float32).unsqueeze(-1)
+            * inv_freq
+        )
+        cos = tensorplay.cos(freqs)
+        sin = tensorplay.sin(freqs)
+        if attn_scale != 1.0:
+            cos = cos * attn_scale
+            sin = sin * attn_scale
         return cos.to(x.dtype), sin.to(x.dtype)
 
     def extra_repr(self) -> str:
-        return f"dim={self.dim}, base={self.base}, interleaved={self.interleaved}"
+        base = f"dim={self.dim}, base={self.base}, interleaved={self.interleaved}"
+        if self.rope_type != "default":
+            base += f", rope_scaling={self.rope_scaling}"
+        return base

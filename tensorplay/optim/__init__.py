@@ -10,9 +10,11 @@ from .asgd import ASGD
 from ._adafactor import Adafactor
 from .lbfgs import LBFGS
 from ._muon import Muon
+from .lion import Lion, lion
 from .nadam import NAdam
 from .radam import RAdam
 from .rprop import Rprop
+from .schedule_free import AdamWScheduleFree
 from .sparse_adam import SparseAdam
 from . import lr_scheduler
 from . import swa_utils
@@ -27,6 +29,7 @@ __all__ = [
     'SGD',
     'Adam',
     'AdamW',
+    'AdamWScheduleFree',
     'RMSprop',
     'Adagrad',
     'Adadelta',
@@ -34,6 +37,8 @@ __all__ = [
     'ASGD',
     'Adafactor',
     'LBFGS',
+    'Lion',
+    'lion',
     'Muon',
     'NAdam',
     'RAdam',

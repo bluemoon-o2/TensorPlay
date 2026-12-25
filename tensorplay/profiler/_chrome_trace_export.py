@@ -60,13 +60,16 @@ def _build_document(event_list, trace_events, torch_compat, path):
     if not torch_compat:
         return document
 
+    has_flops = bool(getattr(event_list, "with_flops", False)) or any(
+        len(event) > 12 and event[12] for event in event_list
+    )
     document.update(
         {
             "schemaVersion": 1,
             "deviceProperties": _device_properties(),
             "displayTimeUnit": "ms",
             "baseTimeNanoseconds": event_list.base_ns,
-            "with_flops": False,
+            "with_flops": has_flops,
             "record_shapes": any(len(event) > 5 and event[5] is not None for event in event_list),
             "with_stack": any(len(event) > 10 and event[10] for event in event_list),
             "traceName": os.fspath(path),
@@ -145,6 +148,7 @@ def export_chrome_trace(
     trace_events = []
     op_slots = {}
     rank, _world = rank_world()
+    include_flops = bool(getattr(event_list, "with_flops", False))
 
     def relative_time(timestamp_ns):
         return (timestamp_ns - event_list.base_ns) / 1e3
@@ -159,6 +163,7 @@ def export_chrome_trace(
         gpu_ms = event[8] if len(event) > 8 else None
         out_bytes = event[9] if len(event) > 9 else None
         kernel_count = event[11] if len(event) > 11 else 0
+        flops = event[12] if len(event) > 12 else 0
         thread_lane = lane(thread_id)
         args = {}
         if shapes is not None:
@@ -173,6 +178,8 @@ def export_chrome_trace(
                 args["Kernels"] = kernel_count
         if out_bytes is not None and out_bytes > 0:
             args["Output alloc (bytes)"] = out_bytes
+        if include_flops and flops and flops > 0:
+            args["flops"] = int(flops)
         if rank is not None:
             args["rank"] = rank
 

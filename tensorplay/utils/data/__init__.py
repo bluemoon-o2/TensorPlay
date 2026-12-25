@@ -992,20 +992,32 @@ class RandomSampler(Sampler[int]):
         else:
             generator = self.generator
 
-        # Materialize before yielding so the global-generator swap never
-        # remains active while a caller pauses a partially consumed sampler.
-        with _use_generator(generator):
-            if self.replacement:
-                indices = []
-                for _ in range(self.num_samples // 32):
-                    indices.extend(tp.randint(0, n, (32,)).tolist())
-                indices.extend(tp.randint(0, n, (self.num_samples % 32,)).tolist())
-            else:
-                indices = []
-                for _ in range(self.num_samples // n):
-                    indices.extend(tp.randperm(n).tolist())
-                indices.extend(tp.randperm(n).tolist()[: self.num_samples % n])
-        yield from indices
+        # Acquire _use_generator only around each tensor draw so the global RNG
+        # lock is never held across a yield, while streaming indices in bounded
+        # chunks instead of materializing an entire epoch list up front.
+        chunk_size = 1024
+        if self.replacement:
+            for _ in range(self.num_samples // 32):
+                with _use_generator(generator):
+                    batch = tp.randint(0, n, (32,)).tolist()
+                yield from batch
+            rem = self.num_samples % 32
+            if rem:
+                with _use_generator(generator):
+                    batch = tp.randint(0, n, (rem,)).tolist()
+                yield from batch
+        else:
+            for _ in range(self.num_samples // n):
+                with _use_generator(generator):
+                    perm = tp.randperm(n)
+                for start in range(0, n, chunk_size):
+                    yield from perm[start : start + chunk_size].tolist()
+            rem = self.num_samples % n
+            if rem:
+                with _use_generator(generator):
+                    perm = tp.randperm(n)
+                for start in range(0, rem, chunk_size):
+                    yield from perm[start : min(start + chunk_size, rem)].tolist()
 
     def __len__(self) -> int:
         return self.num_samples
@@ -2871,13 +2883,24 @@ class DataLoader(Generic[_T_co]):
 
     def _move_to_device(self, data: Any) -> Any:
         if isinstance(data, Tensor):
-            if self.device == "cpu":
-                return data.cpu()
-            return data.cuda(self.device, non_blocking=self.pin_memory)
+            target = tp.device(self.device)
+            if target.type == "cpu":
+                return data.to(target)
+            return data.to(target, non_blocking=self.pin_memory)
         if isinstance(data, tuple):
+            if hasattr(data, "_fields"):
+                return type(data)(*(self._move_to_device(item) for item in data))
             return tuple(self._move_to_device(item) for item in data)
         if isinstance(data, list):
             return [self._move_to_device(item) for item in data]
         if isinstance(data, dict):
             return {key: self._move_to_device(value) for key, value in data.items()}
         return data
+
+
+from . import (  # noqa: E402, F401
+    dataloader as dataloader,
+    dataset as dataset,
+    distributed as distributed,
+    sampler as sampler,
+)

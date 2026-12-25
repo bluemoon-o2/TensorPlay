@@ -176,6 +176,14 @@ from .kimi_delta import (
 from .compressed_attention import CompressedSparseAttention
 from .causal_encoder_decoder import CrossAttention, CausalEncoderDecoder
 from .modern_block import SwiGLUMLP, TransformerBlock
+from .moe import (
+    MoELayer,
+    NoisyTopKRouter,
+    RouterOutput,
+    TopKRouter,
+    permute_tokens,
+    unpermute_tokens,
+)
 from .rnn import (
     GRU,
     GRUCell,
@@ -304,6 +312,7 @@ __all__ = [
     "MaxUnpool2d",
     "MaxUnpool3d",
     "Mish",
+    "MoELayer",
     "Module",
     "ModuleDict",
     "ModuleList",
@@ -313,6 +322,7 @@ __all__ = [
     "MultiheadAttention",
     "MultiheadLatentAttention",
     "NLLLoss",
+    "NoisyTopKRouter",
     "NonDynamicallyQuantizableLinear",
     "PReLU",
     "PairwiseDistance",
@@ -336,6 +346,7 @@ __all__ = [
     "ReplicationPad2d",
     "ReplicationPad3d",
     "RotaryEmbedding",
+    "RouterOutput",
     "SELU",
     "Sequential",
     "SiLU",
@@ -353,6 +364,7 @@ __all__ = [
     "Tanh",
     "Tanhshrink",
     "Threshold",
+    "TopKRouter",
     "Transformer",
     "TransformerBlock",
     "TransformerDecoder",
@@ -370,8 +382,10 @@ __all__ = [
     "apply_rotary_emb",
     "chunk_gated_delta_rule",
     "chunk_kimi_delta_rule",
+    "permute_tokens",
     "recurrent_gated_delta_rule",
     "recurrent_kimi_delta_rule",
+    "unpermute_tokens",
 ]
 
 # Please keep this list sorted

@@ -207,6 +207,7 @@ def _get_flash_version() -> str:
     return "2.5.7"
 
 
+from . import flex_attention as flex_attention
 from .omni_attention import (
     AuxOutput,
     AuxRequest,
@@ -227,6 +228,7 @@ __all__ += [
     "and_masks",
     "create_block_mask",
     "create_mask",
+    "flex_attention",
     "omni_attention",
     "noop_mask",
     "or_masks",
