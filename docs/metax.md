@@ -6,10 +6,11 @@
   </picture>
 </p>
 
-<h1 align="center">MetaX (MACA) backend</h1>
+<h1 align="center">MetaX (MACA / HPCC) backend</h1>
 
 **MetaX (曦云) GPU backend for [TensorPlay]** — the CUDA device backend
-compiled for MetaX C500 cards through the MACA SDK (cu-bridge + mxcc).
+compiled for MetaX C500 (MACA SDK, `mxcc`) and C550 / Mars X203 (HPCC SDK,
+`htcc`) cards through `tools/cu-bridge`.
 
 ```python
 import tensorplay as tp
@@ -57,13 +58,15 @@ CUDA sources.
 
 ## Requirements
 
-- a MetaX C500 card with the driver loaded (`mx-smi` works)
-- MACA SDK (tested with 3.3.0), with `tools/cu-bridge` extracted
-- CMake >= 3.18 and a C++20 host compiler
+- a MetaX C500 (`mx-smi`, MACA SDK) or C550 / Mars X203 (`ht-smi`, HPCC SDK) card with the driver loaded
+- MACA SDK (tested with 3.3.0 at `/opt/maca`) or HPCC SDK (tested with 3.8.2.5 at `/opt/hpcc`), with `tools/cu-bridge` extracted
+- CMake >= 3.18 and a C++20 host compiler (optional `ccache` 4.x for fast incremental rebuilds)
 
 ```bash
-export MACA_PATH=/opt/maca              # SDK root (default; overrides if relocated)
-# export TP_MACA_DEVICE_ARCH=xcore1000  # device arch (default)
+# Either stack is auto-detected by cmake/LoadMACA.cmake:
+export HPCC_PATH=/opt/hpcc               # C550 / Mars X203 (default arch: htcore1002)
+# export MACA_PATH=/opt/maca             # C500 (default arch: xcore1000)
+# export TP_MACA_DEVICE_ARCH=htcore1002  # override target offload architecture
 ```
 
 ## Building
@@ -90,34 +93,42 @@ architecture and the device-language macro — so the compatibility headers
 keep the host definitions of the standard library — and takes a narrower
 include set that leaves out the template-library directories.
 
-Keep the job count low: device translation units hold several GB while
-`mxcc` optimizes them (the elementwise files, with their full dtype fan-out,
-peak past 10 GB), and the SDK does not cap its own parallelism.  The device
-compiles therefore share one Ninja pool sized from physical memory
-(`TP_MACA_MB_PER_JOB`, default 6000); override the pool directly with
-`TP_MACA_JOBS=<n>`.
+Device translation units share a Ninja job pool (`tp_maca_device`) sized from
+physical memory (`TP_MACA_MB_PER_JOB`, default 3072 MB/job) and Linux cgroup
+CPU quota (capped at 32; override with `TP_MACA_JOBS=<n>`). Host `.cpp` files
+build in parallel with `.cu` objects rather than blocking behind them. When
+`ccache` is installed, `TP_MACA_USE_CCACHE=ON` (default) wraps device compiles
+with `CCACHE_COMPILERCHECK=content` (preserving `-MD -MF` depfiles across
+container restarts), and `TP_MACA_OFFLOAD_COMPRESS=ON` (default) probes and
+enables `--offload-compress` when supported by the driver (shrinking
+`libp10.so` on HPCC 3.8.2 from ~2.24 GB to ~224 MB).
 
 ## Publishing a wheel
 
-There is no CI lane: the MACA SDK is not publicly downloadable and the
+There is no CI lane: the MACA/HPCC SDK is not publicly downloadable and the
 acceptance run needs a real card, so a MetaX wheel is built by hand on a
-C500 and attached to the GitHub release.  Reuse the build tree from the
+C500/C550 and attached to the GitHub release. Reuse the build tree from the
 sections above so the wheel does not recompile the device image:
 
 ```bash
-export MACA_PATH=/opt/maca PATH=/opt/maca/mxgpu_llvm/bin:$PATH
-export TENSORPLAY_BUILD_VERSION=1.3.0+maca330
+# C550 / HPCC 3.8.2 (aarch64)
+export HPCC_PATH=/opt/hpcc PATH=/opt/hpcc/htgpu_llvm/bin:$PATH
+export TENSORPLAY_BUILD_VERSION=1.4.0+hpcc382
+export TENSORPLAY_BUILD_NUMBER=1
 export SKBUILD_BUILD_DIR=build-metax
 export SKBUILD_CMAKE_DEFINE="USE_CUDA=OFF;USE_METAX=ON;USE_MPI=OFF"
 python -m build --wheel --no-isolation --outdir dist
+
+# C500 / MACA 3.3.0 (x86_64): use MACA_PATH=/opt/maca and +maca330
 ```
 
-The `+maca330` local label keeps the wheel off the `cuXXX` and `rocmXXX`
-indexes; `tools/generate_tensorplay_version.py` only knows the CUDA, ROCm
-and CPU variants, so the label is passed in whole.  Upload with
-`gh release upload <tag> dist/*.whl`; the release notes must state the
-MACA SDK version and that the SDK is a runtime requirement, not a bundled
-one.
+`tensorplay/version.py` records `tp.version.metax`, `tp.version.metax_arch`,
+`tp.version.metax_stack` (`"hpcc"` or `"maca"`), and the cu-bridge CUDA
+compatibility version in `tp.version.cuda`. `tools/build_simple_index.py`
+accepts `+maca*`, `+hpcc*`, and `+mars*` local labels alongside `+cu*`,
+`+rocm*`, and `+corex*`. Upload with `gh release upload <tag> dist/*.whl`; the
+release notes must state the SDK version, CPU architecture (`x86_64` vs
+`aarch64`), and that the SDK is a runtime requirement, not a bundled one.
 
 Verify the artifact before uploading: install it into a throwaway target
 directory and run `benchmark/validate_metax_backend.py --device cuda`,
@@ -198,6 +209,8 @@ cannot run:
 | Transformers attention | backed by native FlashAttention v2 (`libhcFlashAttn.so` / `SdpaMetax.cpp`) for FP16/BF16 forward & backward (BHSD/BSHD zero-copy, GQA/MQA, causal, softcap, sliding window, ALiBi, packed varlen, paged `block_table`); falls back to `SdpaComposed.cpp` for FP32 or SDKs without `FlashAttn` |
 | Sparse linear algebra | the solver library builds, but the sparse-solver handle cannot be created on this device, so the sparse solve entry point raises when reached |
 | CUDA Graph capture and replay | capture, instantiate and replay run against the compatibility runtime's graph entry points; conditional nodes (CUDA >= 12.4) are excluded by the version gate and refused at the API |
+| Multi-GPU collectives | `ProcessGroupNCCL` builds against `libhccl.so` (HPCC 2.16.5) or `libmccl.so` (MACA) when `USE_NCCL=ON`, including native `hcclCommSplit`, `hcclMemAlloc`/`hcclMemFree`, `AllToAll`/`AllToAllv`, `Gather`/`Scatter`, P2P `send`/`recv`, and `DistributedDataParallel` |
+| Virtual memory & IPC | CUDA VMM (`TP_CUDA_ALLOC_CONF=expandable_segments:True` and `tp.cuda.VMMArena` via 2 MiB driver granularity) and Linux cross-process CUDA tensor & event IPC (`CUDAIPC.cpp`, `CUDAIPCSignals.cu`) are enabled and runtime-probed |
 | Profiling | per-operation device time, kernel-level records through `libhcpti.so` (HPCC) or `libmcpti.so` (MACA) |
 
 ## Graph compilation
@@ -404,12 +417,15 @@ produced then drove the backward scatter past the end of its output buffer.
 
 ## Compatibility
 
-| Component | Version |
-| --- | --- |
-| TensorPlay | in-tree backend; moves with the framework (`main`) |
-| MACA SDK | 3.3.0 (`/opt/maca`) |
-| Device | MetaX C500 (`xcore1000`) |
-| `mxcc` | cu-bridge, LLVM/clang 19 based |
+| Component | C500 (MACA) | C550 / Mars X203 (HPCC) |
+| --- | --- | --- |
+| TensorPlay | in-tree backend (`main`) | in-tree backend (`main`) |
+| SDK | MACA 3.3.0 (`/opt/maca`) | HPCC 3.8.2.5 (`/opt/hpcc`) |
+| Offload arch | `xcore1000` | `htcore1002` |
+| Compiler driver | `mxcc` (LLVM/clang 19) | `htcc` (LLVM/clang 19, `--offload-compress`) |
+| Collectives / Attn / GEMM | `libmccl`, `libmcblas`, `libmcdnn` | `libhccl` 2.16.5, `libhcFlashAttn`, `libhctlassEx`, `libhcblas`, `libhcdnn` |
+| Verified `libp10.so` size | ~2.24 GB (pre-compression) | **223.5 MB** (`--offload-compress` + compact `CUDALoops`) |
+| Verified multi-GPU | — | 2× Mars X203 (MarsLink `HT`, 43.91 GB/s `all_reduce` busbw, `hcclCommSplit`, DDP, dual-GPU VMM) |
 
 ## License
 
