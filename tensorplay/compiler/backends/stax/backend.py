@@ -436,7 +436,20 @@ def _lower_stax_region(
         # mode sits on the dispatch stack, and a stack with no mode makes the
         # generated Python-dispatch kernel pop nothing on entry.
         fake_mode = FakeTensorMode(allow_non_fake_inputs=True)
+        from .checkpoint import (
+            CheckpointSession,
+            CheckpointStopRequested,
+            snapshot_graph_module_nodes,
+        )
+
+        ckpt_session = CheckpointSession.current()
         if graph is not None:
+            if ckpt_session is not None:
+                ckpt_session.record(
+                    "captured",
+                    nodes=snapshot_graph_module_nodes(graph_module),
+                    metadata={"dynamic": bool(dynamic_shapes), "training": bool(training)},
+                )
             with (
                 set_fake_mode(fake_mode),
                 VirtualMachine.set_fake_mode(fake_mode),
@@ -445,12 +458,41 @@ def _lower_stax_region(
                 VirtualMachine.set_debug_handler(Debug()),
             ):
                 graph.run(*example_inputs)
+                if ckpt_session is not None:
+                    buf_nodes = [
+                        {
+                            "name": str(getattr(b, "get_name", lambda: f"buf_{i}")()),
+                            "op": type(getattr(b, "data", b)).__name__,
+                        }
+                        for i, b in enumerate(getattr(graph, "buffers", ()))
+                    ]
+                    ckpt_session.record(
+                        "scheduled",
+                        nodes=buf_nodes,
+                        metadata={"buffer_count": len(buf_nodes)},
+                    )
                 if dynamic_shapes:
                     from .shape_guards import build_input_guard, guard_payload
 
                     input_guard = build_input_guard(graph)
                     graph.artifact_guard_sources = guard_payload(input_guard)
                 compiled_module = graph.compile_to_module()
+                if ckpt_session is not None:
+                    src_text = None
+                    mod_file = getattr(compiled_module, "__file__", None)
+                    if mod_file and os.path.isfile(mod_file):
+                        try:
+                            with open(mod_file, "r", encoding="utf-8") as _fp:
+                                src_text = _fp.read()
+                        except OSError:
+                            src_text = None
+                    ckpt_session.record(
+                        "codegen",
+                        nodes=[{"name": str(getattr(compiled_module, "__name__", "wrapper")), "op": "module"}],
+                        generated_source=src_text,
+                    )
+    except CheckpointStopRequested:
+        raise
     except NotImplementedError as exc:
         if use_cuda_codegen:
             warnings.warn(
