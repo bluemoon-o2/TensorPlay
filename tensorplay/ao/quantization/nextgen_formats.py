@@ -314,13 +314,17 @@ class MXFP4Tensor(QuantizedWeightTensor):
             raise ValueError(f"MXFP4Tensor requires K % block_size == 0, got K={K}, block_size={bs}")
         w = weight.detach().contiguous()
         logical_dtype = _logical_dtype_for(w, dtype)
-        blocks = w.to(tp.float32).reshape(N, K // bs, bs)
-        amax = blocks.abs().amax(dim=-1)
-        e8m0, scale = _e8m0_from_amax(amax, max_normal=6.0)
-        codes = _encode_e2m1_tensor(blocks / scale.unsqueeze(-1)).reshape(N, K)
-        packed = _pack_nibbles(codes)
+        if w.device.type == "cuda" and hasattr(tp._C, "_mxfp4_pack"):
+            packed, e8m0 = tp._C._mxfp4_pack(w, bs)
+        else:
+            blocks = w.to(tp.float32).reshape(N, K // bs, bs)
+            amax = blocks.abs().amax(dim=-1)
+            e8m0, scale = _e8m0_from_amax(amax, max_normal=6.0)
+            codes = _encode_e2m1_tensor(blocks / scale.unsqueeze(-1)).reshape(N, K)
+            packed = _pack_nibbles(codes)
+            e8m0 = e8m0.contiguous()
         return cls._from_payload(
-            {"_qdata": packed, "_scale": e8m0.contiguous()},
+            {"_qdata": packed, "_scale": e8m0},
             (N, K),
             None,
             logical_dtype,
@@ -341,8 +345,18 @@ class MXFP4Tensor(QuantizedWeightTensor):
         return self._scale
 
     def _dequantize_canonical(self, out_dtype) -> Tensor:
-        N, K = self._base_shape
+        tracing = _is_tracing_tensor(self._qdata)
         bs = self.block_size
+        if (
+            not tracing
+            and self._qdata.device.type == "cuda"
+            and out_dtype in (tp.float32, tp.float16, tp.bfloat16)
+            and hasattr(tp._C, "_mxfp4_dequant")
+        ):
+            return tp._C._mxfp4_dequant(
+                self._qdata, self._scale, bs, _out_dtype_code(out_dtype)
+            )
+        N, K = self._base_shape
         vals = _decode_e2m1_packed(self._qdata, tp.float32).reshape(N, K // bs, bs)
         scale = _scale_from_e8m0(self._scale, tp.float32)
         return (vals * scale.unsqueeze(-1)).reshape(N, K).to(out_dtype)
@@ -361,6 +375,25 @@ class MXFP4Tensor(QuantizedWeightTensor):
         batch = tuple(input.shape[:-1])
         N, K = self._base_shape
         x = input.reshape(-1, K)
+        M = int(x.shape[0])
+        bs = self.block_size
+        tracing = _is_tracing_tensor(input) or _is_tracing_tensor(self._qdata)
+        if (
+            not tracing
+            and input.device.type == "cuda"
+            and self._qdata.device.type == "cuda"
+            and input.dtype in (tp.bfloat16, tp.float16)
+            and 1 <= M <= 16
+            and K % 64 == 0
+            and bs >= 16
+            and bs % 16 == 0
+            and hasattr(tp._C, "_mxfp4_gemv")
+        ):
+            out = tp._C._mxfp4_gemv(x.contiguous(), self._qdata, self._scale, bs)
+            out = out.reshape(*batch, N)
+            if bias is not None:
+                out = out + bias
+            return out
         dense = self._dequantize_canonical(input.dtype)
         out = F.linear(x, dense, bias)
         return out.reshape(*batch, N)
@@ -411,14 +444,18 @@ class MXFP8Tensor(QuantizedWeightTensor):
             raise ValueError(f"MXFP8Tensor requires K % block_size == 0, got K={K}, block_size={bs}")
         w = weight.detach().contiguous()
         logical_dtype = _logical_dtype_for(w, dtype)
-        blocks = w.to(tp.float32).reshape(N, K // bs, bs)
-        amax = blocks.abs().amax(dim=-1)
-        e8m0, scale = _e8m0_from_amax(amax, max_normal=448.0)
-        qdata = (blocks / scale.unsqueeze(-1)).clamp(-448.0, 448.0).to(
-            tp.float8_e4m3fn
-        ).reshape(N, K).contiguous()
+        if w.device.type == "cuda" and hasattr(tp._C, "_mxfp8_pack"):
+            qdata, e8m0 = tp._C._mxfp8_pack(w, bs)
+        else:
+            blocks = w.to(tp.float32).reshape(N, K // bs, bs)
+            amax = blocks.abs().amax(dim=-1)
+            e8m0, scale = _e8m0_from_amax(amax, max_normal=448.0)
+            qdata = (blocks / scale.unsqueeze(-1)).clamp(-448.0, 448.0).to(
+                tp.float8_e4m3fn
+            ).reshape(N, K).contiguous()
+            e8m0 = e8m0.contiguous()
         return cls._from_payload(
-            {"_qdata": qdata, "_scale": e8m0.contiguous()},
+            {"_qdata": qdata, "_scale": e8m0},
             (N, K),
             None,
             logical_dtype,
@@ -439,8 +476,18 @@ class MXFP8Tensor(QuantizedWeightTensor):
         return self._scale
 
     def _dequantize_canonical(self, out_dtype) -> Tensor:
-        N, K = self._base_shape
+        tracing = _is_tracing_tensor(self._qdata)
         bs = self.block_size
+        if (
+            not tracing
+            and self._qdata.device.type == "cuda"
+            and out_dtype in (tp.float32, tp.float16, tp.bfloat16)
+            and hasattr(tp._C, "_mxfp8_dequant")
+        ):
+            return tp._C._mxfp8_dequant(
+                self._qdata, self._scale, bs, _out_dtype_code(out_dtype)
+            )
+        N, K = self._base_shape
         vals = self._qdata.to(tp.float32).reshape(N, K // bs, bs)
         scale = _scale_from_e8m0(self._scale, tp.float32)
         return (vals * scale.unsqueeze(-1)).reshape(N, K).to(out_dtype)
@@ -459,6 +506,25 @@ class MXFP8Tensor(QuantizedWeightTensor):
         batch = tuple(input.shape[:-1])
         N, K = self._base_shape
         x = input.reshape(-1, K)
+        M = int(x.shape[0])
+        bs = self.block_size
+        tracing = _is_tracing_tensor(input) or _is_tracing_tensor(self._qdata)
+        if (
+            not tracing
+            and input.device.type == "cuda"
+            and self._qdata.device.type == "cuda"
+            and input.dtype in (tp.bfloat16, tp.float16)
+            and 1 <= M <= 16
+            and K % 32 == 0
+            and bs >= 16
+            and bs % 16 == 0
+            and hasattr(tp._C, "_mxfp8_gemv")
+        ):
+            out = tp._C._mxfp8_gemv(x.contiguous(), self._qdata, self._scale, bs)
+            out = out.reshape(*batch, N)
+            if bias is not None:
+                out = out + bias
+            return out
         dense = self._dequantize_canonical(input.dtype)
         out = F.linear(x, dense, bias)
         return out.reshape(*batch, N)
@@ -510,23 +576,34 @@ class NF4Tensor(QuantizedWeightTensor):
             raise ValueError(f"NF4Tensor requires K % block_size == 0, got K={K}, block_size={bs}")
         w = weight.detach().contiguous()
         logical_dtype = _logical_dtype_for(w, dtype)
-        num_blocks_row = K // bs
-        blocks = w.to(tp.float32).reshape(N, num_blocks_row, bs)
-        absmax = blocks.abs().amax(dim=-1).clamp(min=1e-12)
-        norm = (blocks / absmax.unsqueeze(-1)).clamp(-1.0, 1.0)
-        # Quantize to 16-level NF4 codebook via midpoint comparisons.
-        code = tp.zeros(norm.shape, dtype=tp.uint8, device=w.device)
-        for mp in _NF4_MIDPOINTS:
-            code = code + (norm > mp).to(tp.uint8)
-        packed = _pack_nibbles(code.reshape(N, K))
-        if double_quant:
-            # Quantize per-row block scales [N, num_blocks_row] to uint8 with
-            # a per-row FP32 second-level scale [N, 1].
-            s2 = (absmax.amax(dim=-1, keepdim=True) / 255.0).clamp(min=1e-12)
-            s1_u8 = tp.round(absmax / s2).clamp(1.0, 255.0).to(tp.uint8)
-            payload = {"_qdata": packed, "_scale": s1_u8.contiguous(), "_zero": s2.to(tp.float32).contiguous()}
+        if w.device.type == "cuda" and hasattr(tp._C, "_nf4_pack"):
+            packed, scale_out, zero_out = tp._C._nf4_pack(w, bs, bool(double_quant))
+            if double_quant:
+                payload = {"_qdata": packed, "_scale": scale_out, "_zero": zero_out}
+            else:
+                payload = {
+                    "_qdata": packed,
+                    "_scale": scale_out.to(logical_dtype).contiguous(),
+                    "_zero": None,
+                }
         else:
-            payload = {"_qdata": packed, "_scale": absmax.to(logical_dtype).contiguous(), "_zero": None}
+            num_blocks_row = K // bs
+            blocks = w.to(tp.float32).reshape(N, num_blocks_row, bs)
+            absmax = blocks.abs().amax(dim=-1).clamp(min=1e-12)
+            norm = (blocks / absmax.unsqueeze(-1)).clamp(-1.0, 1.0)
+            # Quantize to 16-level NF4 codebook via midpoint comparisons.
+            code = tp.zeros(norm.shape, dtype=tp.uint8, device=w.device)
+            for mp in _NF4_MIDPOINTS:
+                code = code + (norm > mp).to(tp.uint8)
+            packed = _pack_nibbles(code.reshape(N, K))
+            if double_quant:
+                # Quantize per-row block scales [N, num_blocks_row] to uint8 with
+                # a per-row FP32 second-level scale [N, 1].
+                s2 = (absmax.amax(dim=-1, keepdim=True) / 255.0).clamp(min=1e-12)
+                s1_u8 = tp.round(absmax / s2).clamp(1.0, 255.0).to(tp.uint8)
+                payload = {"_qdata": packed, "_scale": s1_u8.contiguous(), "_zero": s2.to(tp.float32).contiguous()}
+            else:
+                payload = {"_qdata": packed, "_scale": absmax.to(logical_dtype).contiguous(), "_zero": None}
         return cls._from_payload(
             payload,
             (N, K),
@@ -550,8 +627,19 @@ class NF4Tensor(QuantizedWeightTensor):
         return self._scale.to(tp.float32)
 
     def _dequantize_canonical(self, out_dtype) -> Tensor:
-        N, K = self._base_shape
+        tracing = _is_tracing_tensor(self._qdata)
         bs = self.block_size
+        if (
+            not tracing
+            and self._qdata.device.type == "cuda"
+            and out_dtype in (tp.float32, tp.float16, tp.bfloat16)
+            and hasattr(tp._C, "_nf4_dequant")
+        ):
+            zero_arg = self._zero if self.double_quant else None
+            return tp._C._nf4_dequant(
+                self._qdata, self._scale, zero_arg, bs, _out_dtype_code(out_dtype)
+            )
+        N, K = self._base_shape
         low = (self._qdata & 0x0F).to(tp.int32)
         high = ((self._qdata >> 4) & 0x0F).to(tp.int32)
         codes = tp.stack([low, high], dim=-1).reshape(N, K)
@@ -595,6 +683,28 @@ class NF4Tensor(QuantizedWeightTensor):
         batch = tuple(input.shape[:-1])
         N, K = self._base_shape
         x = input.reshape(-1, K)
+        M = int(x.shape[0])
+        bs = self.block_size
+        tracing = _is_tracing_tensor(input) or _is_tracing_tensor(self._qdata)
+        if (
+            not tracing
+            and input.device.type == "cuda"
+            and self._qdata.device.type == "cuda"
+            and input.dtype in (tp.bfloat16, tp.float16)
+            and 1 <= M <= 16
+            and K % 64 == 0
+            and bs >= 16
+            and bs % 16 == 0
+            and hasattr(tp._C, "_nf4_gemv")
+        ):
+            zero_arg = self._zero if self.double_quant else None
+            out = tp._C._nf4_gemv(
+                x.contiguous(), self._qdata, self._scale, zero_arg, bs
+            )
+            out = out.reshape(*batch, N)
+            if bias is not None:
+                out = out + bias
+            return out
         dense = self._dequantize_canonical(input.dtype)
         out = F.linear(x, dense, bias)
         return out.reshape(*batch, N)

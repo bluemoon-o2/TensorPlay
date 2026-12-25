@@ -686,6 +686,121 @@ void init_ops(py::module_& m) {
             out_dtype_code);
     }, "packed"_a, "block_scales"_a, "global_scale"_a, "out_dtype_code"_a = 0);
 
+    m.def("_mxfp4_pack", [](const Tensor& weight, int64_t block_size) {
+        auto key = tensorplay::computeDispatchKey(weight.device());
+        return tensorplay::DispatchStub<
+            std::tuple<Tensor, Tensor>, const Tensor&, int64_t>::call(
+            "_mxfp4_pack", key, weight, block_size);
+    }, "weight"_a, "block_size"_a = 32);
+
+    m.def("_mxfp4_dequant", [](const Tensor& packed, const Tensor& e8m0,
+                               int64_t block_size, int64_t out_dtype_code) {
+        auto key = tensorplay::computeDispatchKey(packed.device());
+        return tensorplay::DispatchStub<
+            Tensor, const Tensor&, const Tensor&, int64_t, int64_t>::call(
+            "_mxfp4_dequant", key, packed, e8m0, block_size, out_dtype_code);
+    }, "packed"_a, "e8m0"_a, "block_size"_a = 32, "out_dtype_code"_a = 0);
+
+    m.def("_mxfp4_gemv", [](const Tensor& x, const Tensor& packed,
+                            const Tensor& e8m0, int64_t block_size) {
+        auto key = tensorplay::computeDispatchKey(x.device());
+        return tensorplay::DispatchStub<
+            Tensor, const Tensor&, const Tensor&, const Tensor&, int64_t>::call(
+            "_mxfp4_gemv", key, x, packed, e8m0, block_size);
+    }, "x"_a, "packed"_a, "e8m0"_a, "block_size"_a = 32);
+
+    m.def("_mxfp8_pack", [](const Tensor& weight, int64_t block_size) {
+        auto key = tensorplay::computeDispatchKey(weight.device());
+        return tensorplay::DispatchStub<
+            std::tuple<Tensor, Tensor>, const Tensor&, int64_t>::call(
+            "_mxfp8_pack", key, weight, block_size);
+    }, "weight"_a, "block_size"_a = 32);
+
+    m.def("_mxfp8_dequant", [](const Tensor& qdata, const Tensor& e8m0,
+                               int64_t block_size, int64_t out_dtype_code) {
+        auto key = tensorplay::computeDispatchKey(qdata.device());
+        return tensorplay::DispatchStub<
+            Tensor, const Tensor&, const Tensor&, int64_t, int64_t>::call(
+            "_mxfp8_dequant", key, qdata, e8m0, block_size, out_dtype_code);
+    }, "qdata"_a, "e8m0"_a, "block_size"_a = 32, "out_dtype_code"_a = 0);
+
+    m.def("_mxfp8_gemv", [](const Tensor& x, const Tensor& qdata,
+                            const Tensor& e8m0, int64_t block_size) {
+        auto key = tensorplay::computeDispatchKey(x.device());
+        return tensorplay::DispatchStub<
+            Tensor, const Tensor&, const Tensor&, const Tensor&, int64_t>::call(
+            "_mxfp8_gemv", key, x, qdata, e8m0, block_size);
+    }, "x"_a, "qdata"_a, "e8m0"_a, "block_size"_a = 32);
+
+    m.def("_nf4_pack", [](const Tensor& weight, int64_t block_size,
+                          bool double_quant) {
+        auto key = tensorplay::computeDispatchKey(weight.device());
+        return tensorplay::DispatchStub<
+            std::tuple<Tensor, Tensor, Tensor>, const Tensor&, int64_t,
+            bool>::call("_nf4_pack", key, weight, block_size, double_quant);
+    }, "weight"_a, "block_size"_a = 64, "double_quant"_a = true);
+
+    m.def("_nf4_dequant", [](const Tensor& packed, const Tensor& scale,
+                             std::optional<Tensor> zero, int64_t block_size,
+                             int64_t out_dtype_code) {
+        auto key = tensorplay::computeDispatchKey(packed.device());
+        return tensorplay::DispatchStub<
+            Tensor, const Tensor&, const Tensor&, const std::optional<Tensor>&,
+            int64_t, int64_t>::call(
+            "_nf4_dequant", key, packed, scale, zero, block_size,
+            out_dtype_code);
+    }, "packed"_a, "scale"_a, "zero"_a = py::none(), "block_size"_a = 64,
+       "out_dtype_code"_a = 0);
+
+    m.def("_nf4_gemv", [](const Tensor& x, const Tensor& packed,
+                          const Tensor& scale, std::optional<Tensor> zero,
+                          int64_t block_size) {
+        auto key = tensorplay::computeDispatchKey(x.device());
+        return tensorplay::DispatchStub<
+            Tensor, const Tensor&, const Tensor&, const Tensor&,
+            const std::optional<Tensor>&, int64_t>::call(
+            "_nf4_gemv", key, x, packed, scale, zero, block_size);
+    }, "x"_a, "packed"_a, "scale"_a, "zero"_a = py::none(),
+       "block_size"_a = 64);
+
+    m.def("_lowbit_adamw_8bit_step",
+          [](const Tensor& param, const Tensor& grad, const Tensor& exp_avg_q,
+             const Tensor& exp_avg_s, const Tensor& exp_avg_sq_q,
+             const Tensor& exp_avg_sq_s, double lr, double beta1, double beta2,
+             double eps, double weight_decay, int64_t step,
+             int64_t block_size) {
+              auto key = tensorplay::computeDispatchKey(param.device());
+              return tensorplay::DispatchStub<
+                  Tensor, const Tensor&, const Tensor&, const Tensor&,
+                  const Tensor&, const Tensor&, const Tensor&, double, double,
+                  double, double, double, int64_t, int64_t>::call(
+                  "_lowbit_adamw_8bit_step", key, param, grad, exp_avg_q,
+                  exp_avg_s, exp_avg_sq_q, exp_avg_sq_s, lr, beta1, beta2, eps,
+                  weight_decay, step, block_size);
+          },
+          "param"_a, "grad"_a, "exp_avg_q"_a, "exp_avg_s"_a, "exp_avg_sq_q"_a,
+          "exp_avg_sq_s"_a, "lr"_a, "beta1"_a, "beta2"_a, "eps"_a,
+          "weight_decay"_a, "step"_a, "block_size"_a = 256);
+
+    m.def("_lowbit_adamw_4bit_step",
+          [](const Tensor& param, const Tensor& grad, const Tensor& exp_avg_q,
+             const Tensor& exp_avg_s, const Tensor& exp_avg_sq_q,
+             const Tensor& exp_avg_sq_s, double lr, double beta1, double beta2,
+             double eps, double weight_decay, int64_t step,
+             int64_t block_size) {
+              auto key = tensorplay::computeDispatchKey(param.device());
+              return tensorplay::DispatchStub<
+                  Tensor, const Tensor&, const Tensor&, const Tensor&,
+                  const Tensor&, const Tensor&, const Tensor&, double, double,
+                  double, double, double, int64_t, int64_t>::call(
+                  "_lowbit_adamw_4bit_step", key, param, grad, exp_avg_q,
+                  exp_avg_s, exp_avg_sq_q, exp_avg_sq_s, lr, beta1, beta2, eps,
+                  weight_decay, step, block_size);
+          },
+          "param"_a, "grad"_a, "exp_avg_q"_a, "exp_avg_s"_a, "exp_avg_sq_q"_a,
+          "exp_avg_sq_s"_a, "lr"_a, "beta1"_a, "beta2"_a, "eps"_a,
+          "weight_decay"_a, "step"_a, "block_size"_a = 128);
+
     // Native physics-attention, geometric kNN, and fused cross-entropy kernels
     // routed through the p10 Dispatcher (CPU / CUDA / PrivateUse1 plugins).
     m.def("_physics_slice_aggregate",

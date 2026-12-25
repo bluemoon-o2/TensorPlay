@@ -135,33 +135,105 @@ class _LowBitAdamWBase(Optimizer):
                     if p.grad is None:
                         continue
                     grad = p.grad.detach()
-                    if grad.dtype != tp.float32:
-                        grad = grad.to(tp.float32)
                     state = self.state[p]
-                    quantize_state = int(p.numel()) >= min_n
+                    n = int(p.numel())
+                    quantize_state = n >= min_n
+
+                    use_cuda_fused = (
+                        quantize_state
+                        and p.device.type == "cuda"
+                        and grad.device.type == "cuda"
+                        and p.is_contiguous()
+                        and p.dtype in (tp.float32, tp.bfloat16, tp.float16)
+                        and bs <= 4096
+                        and hasattr(
+                            tp._C,
+                            "_lowbit_adamw_8bit_step"
+                            if self._bits == 8
+                            else "_lowbit_adamw_4bit_step",
+                        )
+                    )
 
                     if len(state) == 0:
                         state["step"] = 0
                         state["quantized"] = quantize_state
                         if quantize_state:
-                            z = tp.zeros_like(grad)
-                            if self._bits == 8:
-                                q1, s1, n1 = _quantize_blockwise_8bit(z, bs, signed=True)
-                                q2, s2, _ = _quantize_blockwise_8bit(z, bs, signed=False)
+                            num_blocks = (n + bs - 1) // bs
+                            if use_cuda_fused:
+                                if self._bits == 8:
+                                    q1 = tp.zeros((n,), dtype=tp.int8, device=p.device)
+                                    q2 = tp.zeros((n,), dtype=tp.uint8, device=p.device)
+                                else:
+                                    # Signed 4-bit zero code is 8 in both low and high nibbles (0x88).
+                                    q1 = tp.full(
+                                        (num_blocks * (bs // 2),),
+                                        0x88,
+                                        dtype=tp.uint8,
+                                        device=p.device,
+                                    )
+                                    q2 = tp.zeros(
+                                        (num_blocks * (bs // 2),),
+                                        dtype=tp.uint8,
+                                        device=p.device,
+                                    )
+                                s1 = tp.full(
+                                    (num_blocks,), 1e-12, dtype=tp.float32, device=p.device
+                                )
+                                s2 = tp.full(
+                                    (num_blocks,), 1e-12, dtype=tp.float32, device=p.device
+                                )
+                                n1 = n
                             else:
-                                q1, s1, n1 = _quantize_blockwise_4bit(z, bs, signed=True)
-                                q2, s2, _ = _quantize_blockwise_4bit(z, bs, signed=False)
+                                z = tp.zeros_like(
+                                    grad if grad.dtype == tp.float32 else grad.to(tp.float32)
+                                )
+                                if self._bits == 8:
+                                    q1, s1, n1 = _quantize_blockwise_8bit(z, bs, signed=True)
+                                    q2, s2, _ = _quantize_blockwise_8bit(z, bs, signed=False)
+                                else:
+                                    q1, s1, n1 = _quantize_blockwise_4bit(z, bs, signed=True)
+                                    q2, s2, _ = _quantize_blockwise_4bit(z, bs, signed=False)
                             state["exp_avg_q"] = q1
                             state["exp_avg_s"] = s1
                             state["exp_avg_sq_q"] = q2
                             state["exp_avg_sq_s"] = s2
                             state["numel"] = n1
                         else:
-                            state["exp_avg"] = tp.zeros_like(grad)
-                            state["exp_avg_sq"] = tp.zeros_like(grad)
+                            state["exp_avg"] = tp.zeros(
+                                list(p.shape), dtype=tp.float32, device=p.device
+                            )
+                            state["exp_avg_sq"] = tp.zeros(
+                                list(p.shape), dtype=tp.float32, device=p.device
+                            )
 
                     state["step"] += 1
                     step_t = state["step"]
+
+                    if use_cuda_fused and state["quantized"]:
+                        kernel = (
+                            tp._C._lowbit_adamw_8bit_step
+                            if self._bits == 8
+                            else tp._C._lowbit_adamw_4bit_step
+                        )
+                        kernel(
+                            p.data,
+                            grad.contiguous(),
+                            state["exp_avg_q"],
+                            state["exp_avg_s"],
+                            state["exp_avg_sq_q"],
+                            state["exp_avg_sq_s"],
+                            float(lr),
+                            float(beta1),
+                            float(beta2),
+                            float(eps),
+                            float(wd),
+                            int(step_t),
+                            bs,
+                        )
+                        continue
+
+                    if grad.dtype != tp.float32:
+                        grad = grad.to(tp.float32)
                     if state["quantized"]:
                         if self._bits == 8:
                             m = _dequantize_blockwise_8bit(

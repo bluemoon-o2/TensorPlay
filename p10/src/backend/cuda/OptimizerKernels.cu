@@ -1129,6 +1129,403 @@ std::vector<Tensor> foreach_adam_cuda(const std::vector<Tensor>& params,
 
 
 
+// ---------------------------------------------------------------------------
+// Single-pass fused blockwise 8-bit and 4-bit quantized AdamW CUDA kernels
+// ---------------------------------------------------------------------------
+
+namespace {
+
+__device__ __forceinline__ float lowbitBlockMaxReduce(float val, float* warp_buf) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int num_warps = (blockDim.x + 31) >> 5;
+#if defined(__MACA__) || defined(__HIP_PLATFORM_AMD__)
+    const unsigned long long mask = ~0ull;
+#else
+    const unsigned int mask = 0xffffffffu;
+#endif
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val = fmaxf(val, __shfl_down_sync(mask, val, offset));
+    }
+    if (lane == 0) {
+        warp_buf[warp] = val;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float wval = (lane < num_warps) ? warp_buf[lane] : 0.0f;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            wval = fmaxf(wval, __shfl_down_sync(mask, wval, offset));
+        }
+        if (lane == 0) {
+            warp_buf[0] = wval;
+        }
+    }
+    __syncthreads();
+    return warp_buf[0];
+}
+
+template <typename ParamT, typename GradT>
+__global__ void adamw8bitStepKernel(ParamT* __restrict__ param,
+                                    const GradT* __restrict__ grad,
+                                    int8_t* __restrict__ exp_avg_q,
+                                    float* __restrict__ exp_avg_s,
+                                    uint8_t* __restrict__ exp_avg_sq_q,
+                                    float* __restrict__ exp_avg_sq_s,
+                                    int64_t n,
+                                    int block_size,
+                                    float beta1,
+                                    float beta2,
+                                    float eps,
+                                    float wd_factor,
+                                    bool has_wd,
+                                    float step_size,
+                                    float inv_sqrt_bc2) {
+    extern __shared__ float smem[];
+    float* smem_m = smem;
+    float* smem_r = smem + block_size;
+    float* warp_m = smem_r + block_size;
+    float* warp_r = warp_m + 32;
+
+    const int64_t b = static_cast<int64_t>(blockIdx.x);
+    const int64_t base = b * static_cast<int64_t>(block_size);
+    if (base >= n) return;
+    const int blk_len = static_cast<int>(
+        (n - base) < static_cast<int64_t>(block_size) ? (n - base) : static_cast<int64_t>(block_size));
+
+    const float old_sm = exp_avg_s[b];
+    const float old_sv = exp_avg_sq_s[b];
+    const float one_minus_b1 = 1.0f - beta1;
+    const float one_minus_b2 = 1.0f - beta2;
+
+    float local_max_m = 0.0f;
+    float local_max_r = 0.0f;
+    for (int i = threadIdx.x; i < blk_len; i += blockDim.x) {
+        const int64_t idx = base + i;
+        const float g = static_cast<float>(grad[idx]);
+        float m = static_cast<float>(exp_avg_q[idx]) * old_sm;
+        const float rv = static_cast<float>(exp_avg_sq_q[idx]) * old_sv;
+        float v = rv * rv;
+
+        m = fmaf(beta1, m, one_minus_b1 * g);
+        v = fmaf(beta2, v, one_minus_b2 * g * g);
+
+        const float r_new = sqrtf(fmaxf(v, 0.0f));
+        const float denom = fmaf(r_new, inv_sqrt_bc2, eps);
+        float p_val = static_cast<float>(param[idx]);
+        if (has_wd) {
+            p_val *= wd_factor;
+        }
+        p_val -= step_size * (m / denom);
+        param[idx] = static_cast<ParamT>(p_val);
+
+        smem_m[i] = m;
+        smem_r[i] = r_new;
+        local_max_m = fmaxf(local_max_m, fabsf(m));
+        local_max_r = fmaxf(local_max_r, r_new);
+    }
+
+    const float max_m = lowbitBlockMaxReduce(local_max_m, warp_m);
+    const float max_r = lowbitBlockMaxReduce(local_max_r, warp_r);
+    const float new_sm = fmaxf(max_m / 127.0f, 1e-12f);
+    const float new_sv = fmaxf(max_r / 255.0f, 1e-12f);
+    if (threadIdx.x == 0) {
+        exp_avg_s[b] = new_sm;
+        exp_avg_sq_s[b] = new_sv;
+    }
+    const float inv_sm = 1.0f / new_sm;
+    const float inv_sv = 1.0f / new_sv;
+
+    for (int i = threadIdx.x; i < blk_len; i += blockDim.x) {
+        const int64_t idx = base + i;
+        const float qm = rintf(fminf(fmaxf(smem_m[i] * inv_sm, -127.0f), 127.0f));
+        const float qv = rintf(fminf(fmaxf(smem_r[i] * inv_sv, 0.0f), 255.0f));
+        exp_avg_q[idx] = static_cast<int8_t>(static_cast<int>(qm));
+        exp_avg_sq_q[idx] = static_cast<uint8_t>(static_cast<int>(qv));
+    }
+}
+
+template <typename ParamT, typename GradT>
+__global__ void adamw4bitStepKernel(ParamT* __restrict__ param,
+                                    const GradT* __restrict__ grad,
+                                    uint8_t* __restrict__ exp_avg_q,
+                                    float* __restrict__ exp_avg_s,
+                                    uint8_t* __restrict__ exp_avg_sq_q,
+                                    float* __restrict__ exp_avg_sq_s,
+                                    int64_t n,
+                                    int block_size,
+                                    float beta1,
+                                    float beta2,
+                                    float eps,
+                                    float wd_factor,
+                                    bool has_wd,
+                                    float step_size,
+                                    float inv_sqrt_bc2) {
+    extern __shared__ float smem[];
+    float* smem_m = smem;
+    float* smem_r = smem + block_size;
+    float* warp_m = smem_r + block_size;
+    float* warp_r = warp_m + 32;
+
+    const int64_t b = static_cast<int64_t>(blockIdx.x);
+    const int64_t base = b * static_cast<int64_t>(block_size);
+    if (base >= n) return;
+    const int blk_len = static_cast<int>(
+        (n - base) < static_cast<int64_t>(block_size) ? (n - base) : static_cast<int64_t>(block_size));
+    const int half_bs = block_size >> 1;
+    const int64_t byte_base = b * static_cast<int64_t>(half_bs);
+
+    const float old_sm = exp_avg_s[b];
+    const float old_sv = exp_avg_sq_s[b];
+    const float one_minus_b1 = 1.0f - beta1;
+    const float one_minus_b2 = 1.0f - beta2;
+
+    float local_max_m = 0.0f;
+    float local_max_r = 0.0f;
+    for (int i = threadIdx.x; i < blk_len; i += blockDim.x) {
+        const int64_t idx = base + i;
+        const int64_t bidx = byte_base + (i >> 1);
+        const uint8_t pm = exp_avg_q[bidx];
+        const uint8_t pv = exp_avg_sq_q[bidx];
+        const int cm = (i & 1) ? ((pm >> 4) & 0x0F) : (pm & 0x0F);
+        const int cv = (i & 1) ? ((pv >> 4) & 0x0F) : (pv & 0x0F);
+
+        const float g = static_cast<float>(grad[idx]);
+        float m = static_cast<float>(cm - 8) * old_sm;
+        const float rv = static_cast<float>(cv) * old_sv;
+        float v = rv * rv;
+
+        m = fmaf(beta1, m, one_minus_b1 * g);
+        v = fmaf(beta2, v, one_minus_b2 * g * g);
+
+        const float r_new = sqrtf(fmaxf(v, 0.0f));
+        const float denom = fmaf(r_new, inv_sqrt_bc2, eps);
+        float p_val = static_cast<float>(param[idx]);
+        if (has_wd) {
+            p_val *= wd_factor;
+        }
+        p_val -= step_size * (m / denom);
+        param[idx] = static_cast<ParamT>(p_val);
+
+        smem_m[i] = m;
+        smem_r[i] = r_new;
+        local_max_m = fmaxf(local_max_m, fabsf(m));
+        local_max_r = fmaxf(local_max_r, r_new);
+    }
+
+    const float max_m = lowbitBlockMaxReduce(local_max_m, warp_m);
+    const float max_r = lowbitBlockMaxReduce(local_max_r, warp_r);
+    const float new_sm = fmaxf(max_m / 7.0f, 1e-12f);
+    const float new_sv = fmaxf(max_r / 15.0f, 1e-12f);
+    if (threadIdx.x == 0) {
+        exp_avg_s[b] = new_sm;
+        exp_avg_sq_s[b] = new_sv;
+    }
+    const float inv_sm = 1.0f / new_sm;
+    const float inv_sv = 1.0f / new_sv;
+
+    for (int pair = threadIdx.x; pair < half_bs; pair += blockDim.x) {
+        const int i0 = pair << 1;
+        const int i1 = i0 + 1;
+        int q0_m = 8, q1_m = 8;
+        int q0_v = 0, q1_v = 0;
+        if (i0 < blk_len) {
+            q0_m = static_cast<int>(rintf(fminf(fmaxf(smem_m[i0] * inv_sm, -7.0f), 7.0f))) + 8;
+            q0_v = static_cast<int>(rintf(fminf(fmaxf(smem_r[i0] * inv_sv, 0.0f), 15.0f)));
+        }
+        if (i1 < blk_len) {
+            q1_m = static_cast<int>(rintf(fminf(fmaxf(smem_m[i1] * inv_sm, -7.0f), 7.0f))) + 8;
+            q1_v = static_cast<int>(rintf(fminf(fmaxf(smem_r[i1] * inv_sv, 0.0f), 15.0f)));
+        }
+        exp_avg_q[byte_base + pair] =
+            static_cast<uint8_t>((q0_m & 0x0F) | ((q1_m & 0x0F) << 4));
+        exp_avg_sq_q[byte_base + pair] =
+            static_cast<uint8_t>((q0_v & 0x0F) | ((q1_v & 0x0F) << 4));
+    }
+}
+
+template <bool kFourBit>
+Tensor launch_lowbit_adamw_step_cuda(const Tensor& param,
+                                     const Tensor& grad,
+                                     const Tensor& exp_avg_q,
+                                     const Tensor& exp_avg_s,
+                                     const Tensor& exp_avg_sq_q,
+                                     const Tensor& exp_avg_sq_s,
+                                     double lr,
+                                     double beta1,
+                                     double beta2,
+                                     double eps,
+                                     double weight_decay,
+                                     int64_t step,
+                                     int64_t block_size) {
+    TP_CHECK(param.device().is_cuda() && grad.device().is_cuda() &&
+                 exp_avg_q.device().is_cuda() && exp_avg_s.device().is_cuda() &&
+                 exp_avg_sq_q.device().is_cuda() && exp_avg_sq_s.device().is_cuda(),
+             "lowbit_adamw_step: all tensors must reside on CUDA");
+    TP_CHECK(param.is_contiguous() && exp_avg_q.is_contiguous() &&
+                 exp_avg_s.is_contiguous() && exp_avg_sq_q.is_contiguous() &&
+                 exp_avg_sq_s.is_contiguous(),
+             "lowbit_adamw_step: parameter and state tensors must be contiguous");
+    TP_CHECK(block_size > 0 && (block_size % 2) == 0 && block_size <= 4096,
+             "lowbit_adamw_step: block_size must be an even integer in [2, 4096]");
+    const int64_t n = param.numel();
+    TP_CHECK(grad.numel() == n, "lowbit_adamw_step: grad numel mismatch");
+    if (n == 0) return param;
+
+    const Tensor grad_c = grad.contiguous();
+    const int64_t num_blocks = (n + block_size - 1) / block_size;
+    TP_CHECK(exp_avg_s.numel() == num_blocks && exp_avg_sq_s.numel() == num_blocks,
+             "lowbit_adamw_step: scale tensor size mismatch");
+    if constexpr (kFourBit) {
+        const int64_t expected_bytes = num_blocks * (block_size / 2);
+        TP_CHECK(exp_avg_q.dtype() == DType::UInt8 && exp_avg_sq_q.dtype() == DType::UInt8,
+                 "lowbit_adamw_4bit_step: quantized states must be uint8");
+        TP_CHECK(exp_avg_q.numel() == expected_bytes && exp_avg_sq_q.numel() == expected_bytes,
+                 "lowbit_adamw_4bit_step: packed state size mismatch");
+    } else {
+        TP_CHECK(exp_avg_q.dtype() == DType::Int8 && exp_avg_sq_q.dtype() == DType::UInt8,
+                 "lowbit_adamw_8bit_step: exp_avg_q must be int8 and exp_avg_sq_q must be uint8");
+        TP_CHECK(exp_avg_q.numel() == n && exp_avg_sq_q.numel() == n,
+                 "lowbit_adamw_8bit_step: quantized state size mismatch");
+    }
+
+    const double bc1 = 1.0 - std::pow(beta1, static_cast<double>(step));
+    const double bc2 = 1.0 - std::pow(beta2, static_cast<double>(step));
+    const float step_size = static_cast<float>(lr / bc1);
+    const float inv_sqrt_bc2 = static_cast<float>(1.0 / std::sqrt(bc2));
+    const float wd_factor = static_cast<float>(1.0 - lr * weight_decay);
+    const bool has_wd = (weight_decay != 0.0);
+
+    const int threads = (block_size <= 256)
+        ? (block_size <= 64 ? 64 : (block_size <= 128 ? 128 : 256))
+        : 256;
+    const size_t smem_bytes =
+        static_cast<size_t>(2 * block_size + 64) * sizeof(float);
+    cudaStream_t stream = getCurrentCUDAStream().stream();
+
+    auto dispatch_grad = [&](auto p_tag) {
+        using ParamT = decltype(p_tag);
+        auto launch_with = [&](auto g_tag) {
+            using GradT = decltype(g_tag);
+            if constexpr (kFourBit) {
+                adamw4bitStepKernel<ParamT, GradT>
+                    <<<static_cast<unsigned>(num_blocks), threads, smem_bytes, stream>>>(
+                        static_cast<ParamT*>(param.data_ptr()),
+                        static_cast<const GradT*>(grad_c.data_ptr()),
+                        static_cast<uint8_t*>(exp_avg_q.data_ptr()),
+                        exp_avg_s.data_ptr<float>(),
+                        static_cast<uint8_t*>(exp_avg_sq_q.data_ptr()),
+                        exp_avg_sq_s.data_ptr<float>(),
+                        n, static_cast<int>(block_size),
+                        static_cast<float>(beta1), static_cast<float>(beta2),
+                        static_cast<float>(eps), wd_factor, has_wd,
+                        step_size, inv_sqrt_bc2);
+            } else {
+                adamw8bitStepKernel<ParamT, GradT>
+                    <<<static_cast<unsigned>(num_blocks), threads, smem_bytes, stream>>>(
+                        static_cast<ParamT*>(param.data_ptr()),
+                        static_cast<const GradT*>(grad_c.data_ptr()),
+                        static_cast<int8_t*>(exp_avg_q.data_ptr()),
+                        exp_avg_s.data_ptr<float>(),
+                        static_cast<uint8_t*>(exp_avg_sq_q.data_ptr()),
+                        exp_avg_sq_s.data_ptr<float>(),
+                        n, static_cast<int>(block_size),
+                        static_cast<float>(beta1), static_cast<float>(beta2),
+                        static_cast<float>(eps), wd_factor, has_wd,
+                        step_size, inv_sqrt_bc2);
+            }
+        };
+        if (grad_c.dtype() == DType::Float32) launch_with(float{});
+        else if (grad_c.dtype() == DType::BFloat16) launch_with(tensorplay::BFloat16{});
+        else if (grad_c.dtype() == DType::Float16) launch_with(tensorplay::Half{});
+        else {
+            Tensor gf = grad_c.to(DType::Float32).contiguous();
+            if constexpr (kFourBit) {
+                adamw4bitStepKernel<ParamT, float>
+                    <<<static_cast<unsigned>(num_blocks), threads, smem_bytes, stream>>>(
+                        static_cast<ParamT*>(param.data_ptr()),
+                        gf.data_ptr<float>(),
+                        static_cast<uint8_t*>(exp_avg_q.data_ptr()),
+                        exp_avg_s.data_ptr<float>(),
+                        static_cast<uint8_t*>(exp_avg_sq_q.data_ptr()),
+                        exp_avg_sq_s.data_ptr<float>(),
+                        n, static_cast<int>(block_size),
+                        static_cast<float>(beta1), static_cast<float>(beta2),
+                        static_cast<float>(eps), wd_factor, has_wd,
+                        step_size, inv_sqrt_bc2);
+            } else {
+                adamw8bitStepKernel<ParamT, float>
+                    <<<static_cast<unsigned>(num_blocks), threads, smem_bytes, stream>>>(
+                        static_cast<ParamT*>(param.data_ptr()),
+                        gf.data_ptr<float>(),
+                        static_cast<int8_t*>(exp_avg_q.data_ptr()),
+                        exp_avg_s.data_ptr<float>(),
+                        static_cast<uint8_t*>(exp_avg_sq_q.data_ptr()),
+                        exp_avg_sq_s.data_ptr<float>(),
+                        n, static_cast<int>(block_size),
+                        static_cast<float>(beta1), static_cast<float>(beta2),
+                        static_cast<float>(eps), wd_factor, has_wd,
+                        step_size, inv_sqrt_bc2);
+            }
+        }
+    };
+
+    if (param.dtype() == DType::Float32) dispatch_grad(float{});
+    else if (param.dtype() == DType::BFloat16) dispatch_grad(tensorplay::BFloat16{});
+    else if (param.dtype() == DType::Float16) dispatch_grad(tensorplay::Half{});
+    else TP_THROW(NotImplementedError, "lowbit_adamw_step supports float32, bfloat16, and float16 parameters");
+
+    const cudaError_t status = cudaGetLastError();
+    if (status != cudaSuccess) {
+        TP_THROW(RuntimeError, cudaGetErrorString(status));
+    }
+    param.unsafeGetTensorImpl()->bump_version();
+    exp_avg_q.unsafeGetTensorImpl()->bump_version();
+    exp_avg_s.unsafeGetTensorImpl()->bump_version();
+    exp_avg_sq_q.unsafeGetTensorImpl()->bump_version();
+    exp_avg_sq_s.unsafeGetTensorImpl()->bump_version();
+    return param;
+}
+
+Tensor lowbit_adamw_8bit_step_cuda(const Tensor& param,
+                                   const Tensor& grad,
+                                   const Tensor& exp_avg_q,
+                                   const Tensor& exp_avg_s,
+                                   const Tensor& exp_avg_sq_q,
+                                   const Tensor& exp_avg_sq_s,
+                                   double lr,
+                                   double beta1,
+                                   double beta2,
+                                   double eps,
+                                   double weight_decay,
+                                   int64_t step,
+                                   int64_t block_size) {
+    return launch_lowbit_adamw_step_cuda<false>(
+        param, grad, exp_avg_q, exp_avg_s, exp_avg_sq_q, exp_avg_sq_s,
+        lr, beta1, beta2, eps, weight_decay, step, block_size);
+}
+
+Tensor lowbit_adamw_4bit_step_cuda(const Tensor& param,
+                                   const Tensor& grad,
+                                   const Tensor& exp_avg_q,
+                                   const Tensor& exp_avg_s,
+                                   const Tensor& exp_avg_sq_q,
+                                   const Tensor& exp_avg_sq_s,
+                                   double lr,
+                                   double beta1,
+                                   double beta2,
+                                   double eps,
+                                   double weight_decay,
+                                   int64_t step,
+                                   int64_t block_size) {
+    return launch_lowbit_adamw_step_cuda<true>(
+        param, grad, exp_avg_q, exp_avg_s, exp_avg_sq_q, exp_avg_sq_s,
+        lr, beta1, beta2, eps, weight_decay, step, block_size);
+}
+
+} // namespace
+
 TENSORPLAY_LIBRARY_IMPL(CUDA, OptimizerKernels) {
     m.impl("_foreach_sgd", foreach_sgd_cuda);
     m.impl("_foreach_adam", foreach_adam_cuda);
@@ -1407,6 +1804,8 @@ TENSORPLAY_LIBRARY_IMPL(CUDA, OptimizerKernels) {
     m.impl("_foreach_minimum_.ScalarList", foreach_minimum_scalar_list_mta_inplace_cuda);
     m.impl("_foreach_copy_", foreach_copy_inplace_cuda);
     m.impl("_foreach_zero_", foreach_zero_mta_inplace_cuda);
+    m.impl("_lowbit_adamw_8bit_step", lowbit_adamw_8bit_step_cuda);
+    m.impl("_lowbit_adamw_4bit_step", lowbit_adamw_4bit_step_cuda);
 }
 
 } // namespace cuda

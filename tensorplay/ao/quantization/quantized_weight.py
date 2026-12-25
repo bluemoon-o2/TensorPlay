@@ -159,7 +159,17 @@ def _is_tracing_tensor(tensor) -> bool:
     if getattr(tensor, "is_meta", False):
         return True
     tname = type(tensor).__name__
-    return tname in ("FakeTensor", "Proxy", "_ProxyTensor", "FunctionalTensor")
+    if tname in ("FakeTensor", "Proxy", "_ProxyTensor", "FunctionalTensor"):
+        return True
+    graph_mod = getattr(tp, "graph", None)
+    graph_utils = getattr(graph_mod, "_utils", None) if graph_mod is not None else None
+    if graph_utils is not None and getattr(graph_utils, "_TRACE_DEPTH", 0) > 0:
+        return True
+    compiler_mod = getattr(tp, "compiler", None)
+    is_compiling = getattr(compiler_mod, "is_compiling", None) if compiler_mod is not None else None
+    if is_compiling is not None and is_compiling():
+        return True
+    return False
 
 
 def _out_dtype_code(dtype) -> int:
