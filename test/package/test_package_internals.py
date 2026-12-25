@@ -409,17 +409,17 @@ def test_mangler_parents_are_unique():
 
 def test_sys_importer_finds_a_function_by_name():
     module_name, name = sys_importer.get_name(os.path.join)
-    assert (module_name, name) == ("posixpath", "join")
+    assert (module_name, name) == (os.path.__name__, "join")
 
 
 def test_sys_importer_accepts_an_explicit_name():
-    assert sys_importer.get_name(os.path.join, "join") == ("posixpath", "join")
+    assert sys_importer.get_name(os.path.join, "join") == (os.path.__name__, "join")
 
 
 def test_ordered_importer_delegates_to_the_first_match():
     combined = OrderedImporter(sys_importer)
     assert combined.import_module("os").__name__ == "os"
-    assert combined.get_name(os.path.join) == ("posixpath", "join")
+    assert combined.get_name(os.path.join) == (os.path.__name__, "join")
 
 
 def test_ordered_importer_rejects_non_importers():
@@ -455,7 +455,7 @@ def test_directory_reader_requires_a_path(tmp_path):
 
 def test_directory_reader_reads_and_lists_records(tmp_path):
     (tmp_path / "pkg").mkdir()
-    (tmp_path / "pkg" / "mod.py").write_text("value = 1\n")
+    (tmp_path / "pkg" / "mod.py").write_text("value = 1\n", newline="\n")
     reader = DirectoryReader(tmp_path)
     assert reader.has_record("pkg/mod.py")
     assert reader.get_record("pkg/mod.py") == b"value = 1\n"
