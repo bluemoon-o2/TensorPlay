@@ -1,42 +1,10 @@
-#include "ReduceArgSmall.cuh"
+#include "ReduceKernels.cuh"
+#include "ReduceArgDecl.cuh"
 
 #include <optional>
 
 namespace tensorplay {
 namespace cuda {
-
-using namespace reduce_family;
-
-namespace {
-
-template <typename T>
-Tensor argmax_same_dtype(
-        const Tensor& input, const ReductionSpec& spec, bool keepdim) {
-    // here kills the whole ArgPair<int> instantiation tree.
-    static_assert(!std::is_same_v<T, bool>, "argmax is not implemented for bool");
-    // Zero-element inputs with a non-empty reduction dim produce empty
-    using ValueT = same_dtype_acc_t<T>;
-    // Warp-shuffle fast path: float-family reductions whose logical index
-    // fits int32 run the packed-u64 max form (identical winners — value
-    // desc / first occurrence); everything else keeps the ArgPair tree.
-    if constexpr (std::is_same_v<ValueT, float>) {
-        if (use_small_arg_reduce(input, spec)) {
-            return small_arg_reduce<T, reduction::PackedArgMaxOps>(input, spec, keepdim, 0ull);
-        }
-        if (spec.reduced_numel <= ((int64_t{1} << 31) - 1)) {
-            return run_reduction_typed<T, unsigned long long, int64_t>(
-                input, spec, keepdim, DType::Int64,
-                reduction::PackedArgMaxOps{}, 0ull);
-        }
-    }
-    using StateT = ArgPair<ValueT>;
-    using Ops = ArgOps<ValueT, true>;
-    return run_reduction_typed<T, StateT, int64_t>(
-        input, spec, keepdim, DType::Int64, Ops{},
-        StateT{reduction::reduction_lower_bound<ValueT>(), 0});
-}
-
-} // namespace
 
 Tensor argmax_kernel(const Tensor& self, std::optional<int64_t> dim, bool keepdim) {
     if (!dim.has_value()) {
@@ -49,9 +17,29 @@ Tensor argmax_kernel(const Tensor& self, std::optional<int64_t> dim, bool keepdi
     }
     Tensor input = self;
     if (!dim.has_value() && !input.is_contiguous()) input = input.contiguous();
-    const ReductionSpec spec = make_reduction_spec(
-        input, dim.has_value() ? std::vector<int64_t>{*dim} : std::vector<int64_t>{});
-    TP_DISPATCH_REDUCTION_NO_BOOL(argmax_same_dtype, input.dtype(), input, spec, keepdim);
+    const std::vector<int64_t> dims =
+        dim.has_value() ? std::vector<int64_t>{*dim} : std::vector<int64_t>{};
+    switch (input.dtype()) {
+        case DType::Float32:
+        case DType::Float64:
+        case DType::Float16:
+        case DType::BFloat16:
+            return argmax_kernel_float_half(input, dims, keepdim);
+        case DType::Int8:
+        case DType::Int16:
+        case DType::Int32:
+        case DType::Int64:
+            return argmax_kernel_signed_int(input, dims, keepdim);
+        case DType::UInt8:
+        case DType::UInt16:
+        case DType::UInt32:
+        case DType::UInt64:
+            return argmax_kernel_unsigned_int(input, dims, keepdim);
+        case DType::Bool:
+            TP_THROW(NotImplementedError, "argmax/argmin not implemented for Bool");
+        default:
+            TP_THROW(NotImplementedError, "CUDA reduction: unsupported dtype");
+    }
 }
 
 TENSORPLAY_LIBRARY_IMPL(CUDA, ReduceArgMaxKernels) {

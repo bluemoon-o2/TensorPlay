@@ -1,315 +1,41 @@
-#include "ReduceEngine.cuh"
+#include "ReduceKernels.cuh"
+#include "ReduceNormDecl.cuh"
 #include "OutWrite.h"
-
-#include <algorithm>
 
 namespace tensorplay {
 namespace cuda {
 
-using namespace reduce_family;
-
 namespace {
 
-template <typename T>
-Tensor norm_same_dtype(
-        const Tensor& input, const ReductionSpec& spec, bool keepdim, double p) {
-    using AccT = same_dtype_acc_t<T>;
-    if (input.numel() == 0) {
-        if (spec.reduced_numel == 0 &&
-            (p < 0.0 || p == std::numeric_limits<double>::infinity())) {
-            TP_THROW(RuntimeError,
-                     "norm cannot reduce an empty dimension for this order");
-        }
-        return Tensor::zeros(
-            reduction_output_shape(input, spec, keepdim), input.dtype(), input.device());
+Tensor dispatch_norm_float(const Tensor& self, const std::vector<int64_t>& dim,
+                           double p, bool keepdim, bool try_fast_global) {
+    switch (self.dtype()) {
+        case DType::Float32:
+            return norm_kernel_float32(self, dim, p, keepdim, try_fast_global);
+        case DType::Float64:
+            return norm_kernel_float64(self, dim, p, keepdim, try_fast_global);
+        case DType::Float16:
+            return norm_kernel_float16(self, dim, p, keepdim, try_fast_global);
+        case DType::BFloat16:
+            return norm_kernel_bfloat16(self, dim, p, keepdim, try_fast_global);
+        default:
+            TP_THROW(NotImplementedError, "CUDA reduction: floating dtype required");
     }
-    if (p == 0.0) {
-        return run_reduction_typed<T, AccT, T>(
-            input, spec, keepdim, input.dtype(), NormZeroOps<T, AccT, T>{}, AccT(0));
-    }
-    if (p == 1.0) {
-        return run_reduction_typed<T, AccT, T>(
-            input, spec, keepdim, input.dtype(), NormOneOps<T, AccT, T>{}, AccT(0));
-    }
-    if (p == 2.0) {
-        return run_reduction_typed<T, AccT, T>(
-            input, spec, keepdim, input.dtype(), NormTwoOps<AccT, T>{}, AccT(0));
-    }
-    if (p == std::numeric_limits<double>::infinity()) {
-        return run_reduction_typed<T, AccT, T>(
-            input, spec, keepdim, input.dtype(), AbsMaxOps<T, AccT, T>{}, AccT(0));
-    }
-    if (p == -std::numeric_limits<double>::infinity()) {
-        return run_reduction_typed<T, AccT, T>(
-            input, spec, keepdim, input.dtype(), AbsMinOps<T, AccT, T>{},
-            std::numeric_limits<AccT>::infinity());
-    }
-    return run_reduction_typed<T, AccT, T>(
-        input, spec, keepdim, input.dtype(), NormOps<T, AccT, T>{static_cast<AccT>(p)},
-        AccT(0));
 }
 
 } // namespace
-
-// Norm (L2)
-//
-// The generic reduction engine is deliberately flexible, but its global
-// reduction configuration can split a single scalar across many CTAs and
-// then allocate/finalize a partial buffer.  That overhead is visible in the
-// hot Muon path, which normalizes one matrix per optimizer step.  Keep a
-// native norm kernel: one coalesced grid pass and one small final reduction.
-
-// Sums the squares of the spans this thread owns.  A thread walks the array in
-// sixteen-byte spans when the base is aligned, so one read feeds eight
-// bfloat16 values instead of one; a length the spans cannot divide is folded by
-// the first thread, and an unaligned base keeps the element-at-a-time walk.
-template <typename InputT, typename AccT>
-__device__ __forceinline__ AccT norm2_thread_sum(
-        int64_t n, const InputT* input, int64_t first, int64_t stride) {
-    constexpr int kSpan = 16 / static_cast<int>(sizeof(InputT));
-    union Span {
-        uint4 raw;
-        InputT elems[kSpan];
-    };
-    AccT value = AccT(0);
-    if ((reinterpret_cast<uintptr_t>(input) & 15u) == 0) {
-        const int64_t spans = n / kSpan;
-        for (int64_t span = first; span < spans; span += stride) {
-            Span loaded;
-            loaded.raw = *reinterpret_cast<const uint4*>(input + span * kSpan);
-#pragma unroll
-            for (int j = 0; j < kSpan; ++j) {
-                const AccT v = static_cast<AccT>(loaded.elems[j]);
-                value += v * v;
-            }
-        }
-        if (first == 0) {
-            for (int64_t i = spans * kSpan; i < n; ++i) {
-                const AccT v = static_cast<AccT>(input[i]);
-                value += v * v;
-            }
-        }
-        return value;
-    }
-    for (int64_t i = first; i < n; i += stride) {
-        const AccT v = static_cast<AccT>(input[i]);
-        value += v * v;
-    }
-    return value;
-}
-
-template <typename InputT, typename AccT>
-__global__ void norm2_partial_kernel(
-        int64_t n, const InputT* input, AccT* partials) {
-    const int64_t first = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
-    AccT value = norm2_thread_sum<InputT, AccT>(n, input, first, stride);
-
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
-    }
-    __shared__ AccT warp_values[32];
-    if (lane == 0) warp_values[warp] = value;
-    __syncthreads();
-
-    if (warp == 0) {
-        const int warp_count = (blockDim.x + 31) / 32;
-        value = lane < warp_count ? warp_values[lane] : AccT(0);
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
-        }
-        if (lane == 0) partials[blockIdx.x] = value;
-    }
-}
-
-template <typename AccT, typename OutputT>
-__global__ void norm2_finalize_kernel(
-        int64_t count, const AccT* partials, OutputT* output) {
-    AccT value = AccT(0);
-    for (int64_t i = threadIdx.x; i < count; i += blockDim.x) {
-        value += partials[i];
-    }
-    __shared__ AccT warp_values[32];
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
-    }
-    if (lane == 0) warp_values[warp] = value;
-    __syncthreads();
-    if (warp == 0) {
-        const int warp_count = (blockDim.x + 31) / 32;
-        value = lane < warp_count ? warp_values[lane] : AccT(0);
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
-        }
-        if (lane == 0) {
-            if constexpr (std::is_same_v<AccT, float>) {
-                output[0] = static_cast<OutputT>(sqrtf(value));
-            } else {
-                output[0] = static_cast<OutputT>(::sqrt(value));
-            }
-        }
-    }
-}
-
-template <typename InputT, typename AccT, typename OutputT>
-__global__ void norm2_single_block_kernel(
-        int64_t n, const InputT* input, OutputT* output) {
-    AccT value = norm2_thread_sum<InputT, AccT>(
-        n, input, threadIdx.x, blockDim.x);
-
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
-    }
-    __shared__ AccT warp_values[32];
-    if (lane == 0) warp_values[warp] = value;
-    __syncthreads();
-
-    if (warp == 0) {
-        const int warp_count = (blockDim.x + 31) / 32;
-        value = lane < warp_count ? warp_values[lane] : AccT(0);
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
-        }
-        if (lane == 0) {
-            if constexpr (std::is_same_v<AccT, float>) {
-                output[0] = static_cast<OutputT>(sqrtf(value));
-            } else {
-                output[0] = static_cast<OutputT>(::sqrt(value));
-            }
-        }
-    }
-}
-
-template <typename InputT, typename AccT>
-__global__ void norm2_atomic_kernel(
-        int64_t n, const InputT* input, AccT* accumulator) {
-    const int64_t first =
-        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
-    AccT value = norm2_thread_sum<InputT, AccT>(n, input, first, stride);
-
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
-    }
-    __shared__ AccT warp_values[32];
-    if (lane == 0) warp_values[warp] = value;
-    __syncthreads();
-
-    if (warp == 0) {
-        const int warp_count = (blockDim.x + 31) / 32;
-        value = lane < warp_count ? warp_values[lane] : AccT(0);
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
-        }
-        if (lane == 0) atomicAdd(accumulator, value);
-    }
-}
-
-template <typename AccT, typename OutputT>
-__global__ void norm2_finalize_scalar_kernel(
-        const AccT* accumulator, OutputT* output) {
-    if (threadIdx.x == 0) {
-        const AccT value = *accumulator;
-        if constexpr (std::is_same_v<AccT, float>) {
-            output[0] = static_cast<OutputT>(sqrtf(value));
-        } else {
-            output[0] = static_cast<OutputT>(::sqrt(value));
-        }
-    }
-}
-
-template <typename InputT, typename AccT>
-Tensor norm2_global_fast_typed(const Tensor& self) {
-    Tensor result = Tensor::empty({}, self.dtype(), self.device());
-    const int64_t n = self.numel();
-    if (n == 0) {
-        result.zero_();
-        return result;
-    }
-
-    constexpr int block_size = 256;
-    const auto stream = getCurrentCUDAStream().stream();
-
-    // Muon commonly normalizes matrices up to a few million elements.  A
-    // single coalesced block avoids both the temporary partial allocation and
-    // the second launch while retaining a grid-stride loop over the complete
-    // tensor.  Use the two-stage path for very large reductions so bandwidth
-    // remains the priority there.
-    constexpr int64_t single_block_limit = 64 * 1024;
-    if (n <= single_block_limit) {
-        const int single_block_threads = n > 64 * 1024 ? 512 : block_size;
-        norm2_single_block_kernel<InputT, AccT, InputT><<<1, single_block_threads, 0, stream>>>(
-            n, static_cast<const InputT*>(self.data_ptr()),
-            static_cast<InputT*>(result.data_ptr()));
-        CUDA_CHECK(cudaGetLastError());
-        return result;
-    }
-
-    constexpr int elements_per_thread = 8;
-    const int64_t needed =
-        (n + static_cast<int64_t>(block_size * elements_per_thread) - 1) /
-        static_cast<int64_t>(block_size * elements_per_thread);
-    // Keep the launch geometry out of the hot host path.  Querying
-    // cudaGetDeviceProperties for every Muon step costs roughly 0.9 ms on
-    // the target GPU, dwarfing the reduction itself.  A bound that fills every
-    // multiprocessor of the supported devices is enough: the grid-stride loop
-    // handles smaller tensors naturally, and a resident tensor is read from
-    // cache, where the concurrency of a full grid is what the pass needs.
-    constexpr int64_t target = 1024;
-    const int blocks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(needed, target)));
-
-    const DType accumulator_dtype =
-        std::is_same_v<AccT, float> ? DType::Float32 : DType::Float64;
-    Tensor accumulator = Tensor::empty({}, accumulator_dtype, self.device());
-    CUDA_CHECK(cudaMemsetAsync(accumulator.data_ptr(), 0, sizeof(AccT), stream));
-    norm2_atomic_kernel<InputT, AccT><<<blocks, block_size, 0, stream>>>(
-        n, static_cast<const InputT*>(self.data_ptr()),
-        static_cast<AccT*>(accumulator.data_ptr()));
-    CUDA_CHECK(cudaGetLastError());
-    norm2_finalize_scalar_kernel<AccT, InputT><<<1, 32, 0, stream>>>(
-        static_cast<const AccT*>(accumulator.data_ptr()),
-        static_cast<InputT*>(result.data_ptr()));
-    CUDA_CHECK(cudaGetLastError());
-    return result;
-}
 
 Tensor norm_global_kernel(const Tensor& self, double p) {
     if (isComplexType(self.dtype())) {
         Tensor areal = self.abs();
         return norm_global_kernel(areal, p);
     }
-    // A transpose of a contiguous 2-D tensor is logically non-contiguous but
-    // still occupies one dense storage span.  Since a global norm is
-    // independent of element order, scan that span directly instead of
-    // falling through to the generic strided reduction (or making a copy).
     const bool dense_storage =
         self.is_contiguous() ||
         (self.dim() == 2 && self.stride(0) == 1 &&
          self.stride(1) == self.size(0));
-    if (p == 2.0 && dense_storage) {
-        switch (self.dtype()) {
-            case DType::Float32:
-                return norm2_global_fast_typed<float, float>(self);
-            case DType::Float64:
-                return norm2_global_fast_typed<double, double>(self);
-            case DType::Float16:
-                return norm2_global_fast_typed<Half, float>(self);
-            case DType::BFloat16:
-                return norm2_global_fast_typed<BFloat16, float>(self);
-            default:
-                break;
-        }
-    }
-    const ReductionSpec spec = make_reduction_spec(self, {});
-    TP_DISPATCH_FLOAT_REDUCTION(norm_same_dtype, self.dtype(), self, spec, false, p);
+    const bool try_fast_global = (p == 2.0 && dense_storage);
+    return dispatch_norm_float(self, {}, p, false, try_fast_global);
 }
 
 Tensor norm_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, double p, bool keepdim) {
@@ -317,12 +43,9 @@ Tensor norm_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, doub
         Tensor areal = self.abs();
         return norm_dim_kernel(areal, dim, p, keepdim);
     }
-    const ReductionSpec spec = make_reduction_spec(self, dim);
-    TP_DISPATCH_FLOAT_REDUCTION(norm_same_dtype, self.dtype(), self, spec, keepdim, p);
+    return dispatch_norm_float(self, dim, p, keepdim, false);
 }
 
-// The Frobenius spelling reduces the same p=2 vector norm over at most two
-// dimensions.
 Tensor frobenius_norm_dim_kernel(const Tensor& self,
                                  const std::vector<int64_t>& dim,
                                  bool keepdim) {

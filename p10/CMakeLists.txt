@@ -74,7 +74,13 @@ set(P10_SOURCES
     src/backend/cpu/IntMM.cpp
     src/backend/cpu/ScaledBlasKernels.cpp
     src/backend/cpu/Lapack.cpp
+    src/backend/cpu/VecUnaryImpl.cpp
     src/backend/cpu/PointwiseKernels.cpp
+    src/backend/cpu/pointwise_shards/PointwiseUnaryExpLog.cpp
+    src/backend/cpu/pointwise_shards/PointwiseActivationsA.cpp
+    src/backend/cpu/pointwise_shards/PointwiseActivationsB.cpp
+    src/backend/cpu/pointwise_shards/PointwiseSoftmax.cpp
+    src/backend/cpu/pointwise_shards/PointwiseClampPowLerp.cpp
     src/backend/cpu/PoolingKernels.cpp
     src/backend/cpu/GridSamplerKernels.cpp
     src/backend/cpu/FractionalMaxPoolKernels.cpp
@@ -623,6 +629,15 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/ReduceSumKernels.cu
         src/backend/cuda/ReduceNanSumKernels.cu
         src/backend/cuda/ReduceProdKernels.cu
+        src/backend/cuda/reduce_sumprod/SumFloatHalf.cu
+        src/backend/cuda/reduce_sumprod/SumSignedIntComplex.cu
+        src/backend/cuda/reduce_sumprod/SumUnsignedIntBool.cu
+        src/backend/cuda/reduce_sumprod/NanSumFloatHalf.cu
+        src/backend/cuda/reduce_sumprod/NanSumSignedIntComplex.cu
+        src/backend/cuda/reduce_sumprod/NanSumUnsignedIntBool.cu
+        src/backend/cuda/reduce_sumprod/ProdFloatHalf.cu
+        src/backend/cuda/reduce_sumprod/ProdSignedIntComplex.cu
+        src/backend/cuda/reduce_sumprod/ProdUnsignedIntBool.cu
         src/backend/cuda/ReduceMaxValuesKernels.cu
         src/backend/cuda/ReduceMinValuesKernels.cu
         src/backend/cuda/reduce_extrema/MaxFloat.cu
@@ -635,11 +650,32 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/reduce_extrema/MinUnsignedIntBool.cu
         src/backend/cuda/ReduceAMinMaxKernels.cu
         src/backend/cuda/ReduceMomentKernels.cu
+        src/backend/cuda/reduce_moment/MeanKernels.cu
+        src/backend/cuda/reduce_moment/WelfordFloat32.cu
+        src/backend/cuda/reduce_moment/WelfordFloat64.cu
+        src/backend/cuda/reduce_moment/WelfordFloat16.cu
+        src/backend/cuda/reduce_moment/WelfordBFloat16.cu
         src/backend/cuda/ReduceNormKernels.cu
+        src/backend/cuda/reduce_norm/NormFloat32.cu
+        src/backend/cuda/reduce_norm/NormFloat64.cu
+        src/backend/cuda/reduce_norm/NormFloat16.cu
+        src/backend/cuda/reduce_norm/NormBFloat16.cu
         src/backend/cuda/ReduceAllKernels.cu
         src/backend/cuda/ReduceAnyKernels.cu
+        src/backend/cuda/reduce_logic/AllFloatComplex.cu
+        src/backend/cuda/reduce_logic/AllSignedInt.cu
+        src/backend/cuda/reduce_logic/AllUnsignedIntBool.cu
+        src/backend/cuda/reduce_logic/AnyFloatComplex.cu
+        src/backend/cuda/reduce_logic/AnySignedInt.cu
+        src/backend/cuda/reduce_logic/AnyUnsignedIntBool.cu
         src/backend/cuda/ReduceArgMaxKernels.cu
         src/backend/cuda/ReduceArgMinKernels.cu
+        src/backend/cuda/reduce_arg/ArgMaxFloatHalf.cu
+        src/backend/cuda/reduce_arg/ArgMaxSignedInt.cu
+        src/backend/cuda/reduce_arg/ArgMaxUnsignedInt.cu
+        src/backend/cuda/reduce_arg/ArgMinFloatHalf.cu
+        src/backend/cuda/reduce_arg/ArgMinSignedInt.cu
+        src/backend/cuda/reduce_arg/ArgMinUnsignedInt.cu
         src/backend/cuda/CumminmaxKernels.cu
         src/backend/cuda/SummaryOpsKernels.cu
         src/backend/cuda/RenormKernels.cu

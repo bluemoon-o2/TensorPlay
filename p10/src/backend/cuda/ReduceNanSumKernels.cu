@@ -1,28 +1,11 @@
 // Reduction CUDA kernels: the NaN-skipping sum.
-#include "ReduceEngine.cuh"
+#include "ReduceKernels.cuh"
+#include "ReduceSumProdDecl.cuh"
 
-#include "Complex.h"
-#include <type_traits>
 #include <vector>
 
 namespace tensorplay {
 namespace cuda {
-
-using namespace reduce_family;
-
-namespace {
-
-template <typename T, typename OutT = T>
-Tensor nansum_same_dtype(
-        const Tensor& input, const ReductionSpec& spec, bool keepdim, DType dtype) {
-    using AccT = same_dtype_acc_t<T>;
-    if (input.numel() == 0) {
-        return Tensor::zeros(reduction_output_shape(input, spec, keepdim), dtype, input.device());
-    }
-    return run_reduction_typed<T, AccT, OutT>(
-        input, spec, keepdim, dtype, NanSumOps<T, AccT, OutT>{}, AccT(0));
-}
-} // namespace
 
 Tensor nansum_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim,
                          bool keepdim, DType dtype) {
@@ -30,32 +13,36 @@ Tensor nansum_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim,
     if (out_dtype == DType::Undefined) {
         out_dtype = isFloatingOrComplexType(self.dtype()) ? self.dtype() : DType::Int64;
     }
-    const ReductionSpec spec = make_reduction_spec(self, dim);
-    if (self.dtype() == DType::Float16 && out_dtype == DType::Float32) {
-        return nansum_same_dtype<Half, float>(self, spec, keepdim, out_dtype);
-    }
-    if (self.dtype() == DType::BFloat16 && out_dtype == DType::Float32) {
-        return nansum_same_dtype<BFloat16, float>(self, spec, keepdim, out_dtype);
+    if ((self.dtype() == DType::Float16 || self.dtype() == DType::BFloat16) &&
+        out_dtype == DType::Float32) {
+        return nansum_kernel_float_half(self, dim, keepdim, out_dtype);
     }
     if (self.dtype() == DType::ComplexHalf || self.dtype() == DType::BComplex32) {
-        if (out_dtype == DType::ComplexFloat) {
-            return nansum_same_dtype<tensorplay::complex<Half>, tensorplay::complex<float>>(
-                self, spec, keepdim, out_dtype);
-        }
-        return nansum_same_dtype<tensorplay::complex<Half>, tensorplay::complex<Half>>(
-            self, spec, keepdim, out_dtype);
+        return nansum_kernel_signed_int_complex(self, dim, keepdim, out_dtype);
     }
     Tensor input = self.dtype() == out_dtype ? self : self.to(out_dtype);
-    const ReductionSpec input_spec = make_reduction_spec(input, dim);
-    if (input.dtype() == DType::ComplexFloat) {
-        return nansum_same_dtype<tensorplay::complex<float>>(
-            input, input_spec, keepdim, out_dtype);
+    switch (input.dtype()) {
+        case DType::Float32:
+        case DType::Float64:
+        case DType::Float16:
+        case DType::BFloat16:
+            return nansum_kernel_float_half(input, dim, keepdim, out_dtype);
+        case DType::Int8:
+        case DType::Int16:
+        case DType::Int32:
+        case DType::Int64:
+        case DType::ComplexFloat:
+        case DType::ComplexDouble:
+            return nansum_kernel_signed_int_complex(input, dim, keepdim, out_dtype);
+        case DType::UInt8:
+        case DType::UInt16:
+        case DType::UInt32:
+        case DType::UInt64:
+        case DType::Bool:
+            return nansum_kernel_unsigned_int_bool(input, dim, keepdim, out_dtype);
+        default:
+            TP_THROW(NotImplementedError, "CUDA reduction: unsupported dtype");
     }
-    if (input.dtype() == DType::ComplexDouble) {
-        return nansum_same_dtype<tensorplay::complex<double>>(
-            input, input_spec, keepdim, out_dtype);
-    }
-    TP_DISPATCH_REDUCTION(nansum_same_dtype, input.dtype(), input, input_spec, keepdim, out_dtype);
 }
 
 Tensor nansum_cuda2(const Tensor& self, const std::vector<int64_t>& dim_in, bool keepdim) {

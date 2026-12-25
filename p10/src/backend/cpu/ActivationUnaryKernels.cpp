@@ -1,5 +1,4 @@
 #include "cpu/ActivationUnaryKernels.h"
-#include "cpu/VecUnary.h"
 #include "cpu/vec/vec.h"
 #include "Parallel.h"
 
