@@ -22,6 +22,8 @@
 #include "VariableVersion.h"
 #include "Storage.h"
 #include "SizesAndStrides.h"
+#include "SymIntArrayRef.h"
+#include "SymbolicShapeMeta.h"
 #include "AutogradMetaBase.h"
 
 namespace tensorplay {
@@ -168,6 +170,7 @@ private:
     // literals combine with floating tensors instead of demoting them.
     bool is_wrapped_number_ : 1;
     mutable bool key_set_cache_valid_ : 1;
+    bool has_symbolic_sizes_strides_ : 1;
 
     void invalidate_key_set() const noexcept { key_set_cache_valid_ = false; }
 
@@ -181,10 +184,7 @@ private:
 protected:
     // Frees the byte buffer and cold metadata when only weak references
     // remain, so device memory is not pinned by an observer.
-    void release_resources() override {
-        clear_storage();
-        extra_meta_.reset();
-    }
+    void release_resources() override;
 
     void incref_pyobject() const noexcept override {
         std::atomic_thread_fence(std::memory_order_acquire);
@@ -235,7 +235,7 @@ public:
     TensorImpl& operator=(const TensorImpl& other);
     TensorImpl& operator=(TensorImpl&& other) noexcept;
     
-    ~TensorImpl() = default;
+    ~TensorImpl();
 
     // Storage
     const Storage& storage() const { return storage_; }
@@ -255,6 +255,23 @@ public:
     int64_t numel() const { return sizes_and_strides_.numel(); }
     DType dtype() const { return dtype_; }
     Device device() const { return device_; }
+
+    // Native symbolic shape metadata.  Concrete dense tensors keep the single
+    // bit false and return zero-copy SymIntArrayRef views over sizes_and_strides_.
+    bool has_symbolic_sizes_strides() const noexcept { return has_symbolic_sizes_strides_; }
+    SymIntArrayRef sym_sizes() const;
+    SymIntArrayRef sym_strides() const;
+    SymInt sym_size(int64_t dim) const;
+    SymInt sym_stride(int64_t dim) const;
+    SymInt sym_numel() const;
+    SymInt sym_storage_offset() const;
+    SymBool sym_is_contiguous(MemoryFormat format = MemoryFormat::Contiguous) const;
+    void set_sym_sizes_contiguous(SymIntArrayRef new_sizes);
+    void set_sym_sizes_and_strides(SymIntArrayRef new_sizes,
+                                   SymIntArrayRef new_strides,
+                                   SymInt storage_offset = SymInt(0));
+    void set_sym_storage_offset(SymInt offset);
+    void clear_symbolic_sizes_strides();
 
     // The dispatch key set describing this tensor and its backend. Sparse
     // layouts route to the Sparse backend key regardless of the device's
@@ -714,6 +731,9 @@ public:
     // Storage growth is the caller's job (kernels grow it first so the old
     // contents stay readable in place).
     void set_sizes_contiguous(const std::vector<int64_t>& new_sizes) {
+        if (TP_UNLIKELY(has_symbolic_sizes_strides_)) {
+            clear_symbolic_sizes_strides();
+        }
         sizes_and_strides_.resize(new_sizes);
         is_contiguous_ = true;
         memory_format_ = MemoryFormat::Contiguous;
@@ -723,6 +743,9 @@ public:
     // other layout-materializing paths); layout flags are recomputed.
     void set_sizes_and_strides(const std::vector<int64_t>& new_sizes,
                                const std::vector<int64_t>& new_strides) {
+        if (TP_UNLIKELY(has_symbolic_sizes_strides_)) {
+            clear_symbolic_sizes_strides();
+        }
         sizes_and_strides_.set_sizes_and_strides(new_sizes, new_strides);
         // Whether the elements sit consecutively is decided by walking the
         // strides in from the last dimension: a dimension of one element

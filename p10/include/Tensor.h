@@ -197,6 +197,21 @@ public:
     // dimension yet asks.
     IntArrayRef size() const { return sizes(); }
     IntArrayRef stride() const;
+
+    // Native symbolic shape accessors & mutators backed by TensorImpl.
+    bool has_symbolic_sizes_strides() const noexcept {
+        return impl_ && impl_->has_symbolic_sizes_strides();
+    }
+    SymIntArrayRef sym_sizes() const;
+    SymIntArrayRef sym_strides() const;
+    void set_sym_sizes_contiguous(SymIntArrayRef new_sizes);
+    void set_sym_sizes_and_strides(SymIntArrayRef new_sizes,
+                                   SymIntArrayRef new_strides,
+                                   SymInt storage_offset = SymInt(0));
+    void set_sym_storage_offset(SymInt offset);
+    static Tensor empty_symint(SymIntArrayRef sizes,
+                               DType dtype,
+                               const Device& device = Device(DeviceType::Meta));
     
     DType dtype() const;
     Device device() const;

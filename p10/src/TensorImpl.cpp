@@ -110,7 +110,8 @@ TensorImpl::TensorImpl()
       is_view_(false),
       conjugated_(false),
       is_wrapped_number_(false),
-      key_set_cache_valid_(false) {
+      key_set_cache_valid_(false),
+      has_symbolic_sizes_strides_(false) {
 }
 
 TensorImpl::TensorImpl(const std::vector<int64_t>& sizes, DType dtype, const Device& device)
@@ -128,7 +129,8 @@ TensorImpl::TensorImpl(const std::vector<int64_t>& sizes, DType dtype,
       is_view_(false),
       conjugated_(false),
       is_wrapped_number_(false),
-      key_set_cache_valid_(false) {
+      key_set_cache_valid_(false),
+      has_symbolic_sizes_strides_(false) {
     // Every dense allocation derives its byte count from these values, so a
     // negative entry would wrap the size_t product into a bogus (huge)
     // allocation or an out-of-range memset rather than failing loudly.
@@ -160,7 +162,8 @@ TensorImpl::TensorImpl(const std::vector<int64_t>& sizes, const std::vector<int6
       is_view_(false),
       conjugated_(false),
       is_wrapped_number_(false),
-      key_set_cache_valid_(false) {
+      key_set_cache_valid_(false),
+      has_symbolic_sizes_strides_(false) {
     is_contiguous_ = sizes_and_strides_.is_contiguous();
 
     for (const int64_t s : sizes) {
@@ -190,7 +193,8 @@ TensorImpl::TensorImpl(Storage storage, const std::vector<int64_t>& sizes, DType
       is_view_(false),
       conjugated_(false),
       is_wrapped_number_(false),
-      key_set_cache_valid_(false) {
+      key_set_cache_valid_(false),
+      has_symbolic_sizes_strides_(false) {
     is_contiguous_ = sizes_and_strides_.is_contiguous();
 }
 
@@ -206,7 +210,8 @@ TensorImpl::TensorImpl(Storage storage, const std::vector<int64_t>& sizes, const
       is_view_(false),
       conjugated_(false),
       is_wrapped_number_(false),
-      key_set_cache_valid_(false) {
+      key_set_cache_valid_(false),
+      has_symbolic_sizes_strides_(false) {
     is_contiguous_ = sizes_and_strides_.is_contiguous();
 }
 
@@ -223,7 +228,8 @@ TensorImpl::TensorImpl(intrusive_ptr<TensorImpl> transform_value,
       is_view_(false),
       conjugated_(false),
       is_wrapped_number_(false),
-      key_set_cache_valid_(false) {
+      key_set_cache_valid_(false),
+      has_symbolic_sizes_strides_(false) {
     auto& extra = ensure_extra_meta();
     extra.transform_value = std::move(transform_value);
     extra.shared_state = std::make_shared<SharedState>();
@@ -244,7 +250,16 @@ TensorImpl::TensorImpl(const TensorImpl& other)
       is_view_(false),
       conjugated_(other.conjugated_),
       is_wrapped_number_(false),
-      key_set_cache_valid_(false) {}
+      key_set_cache_valid_(false),
+      has_symbolic_sizes_strides_(false) {
+    if (TP_UNLIKELY(other.has_symbolic_sizes_strides_)) {
+        if (auto meta = detail::get_symbolic_shape_meta(&other)) {
+            detail::set_symbolic_shape_meta(
+                this, std::make_shared<SymbolicShapeMeta>(*meta));
+            has_symbolic_sizes_strides_ = true;
+        }
+    }
+}
 
 TensorImpl::TensorImpl(TensorImpl&& other) noexcept
     : storage_(std::move(other.storage_)),
@@ -262,10 +277,21 @@ TensorImpl::TensorImpl(TensorImpl&& other) noexcept
       is_view_(other.is_view_),
       conjugated_(other.conjugated_),
       is_wrapped_number_(other.is_wrapped_number_),
-      key_set_cache_valid_(other.key_set_cache_valid_) {}
+      key_set_cache_valid_(other.key_set_cache_valid_),
+      has_symbolic_sizes_strides_(false) {
+    if (TP_UNLIKELY(other.has_symbolic_sizes_strides_)) {
+        if (auto meta = detail::get_symbolic_shape_meta(&other)) {
+            detail::set_symbolic_shape_meta(this, std::move(meta));
+            detail::erase_symbolic_shape_meta(&other);
+            other.has_symbolic_sizes_strides_ = false;
+            has_symbolic_sizes_strides_ = true;
+        }
+    }
+}
 
 TensorImpl& TensorImpl::operator=(const TensorImpl& other) {
     if (this == &other) return *this;
+    clear_symbolic_sizes_strides();
     storage_offset_ = other.storage_offset_;
     sizes_and_strides_ = other.sizes_and_strides_;
     dtype_ = other.dtype_;
@@ -284,10 +310,283 @@ TensorImpl& TensorImpl::operator=(const TensorImpl& other) {
     extra_meta_ = other.extra_meta_
         ? std::make_unique<ExtraMeta>(*other.extra_meta_)
         : nullptr;
+    if (TP_UNLIKELY(other.has_symbolic_sizes_strides_)) {
+        if (auto meta = detail::get_symbolic_shape_meta(&other)) {
+            detail::set_symbolic_shape_meta(
+                this, std::make_shared<SymbolicShapeMeta>(*meta));
+            has_symbolic_sizes_strides_ = true;
+        }
+    }
     invalidate_key_set();
     return *this;
 }
-TensorImpl& TensorImpl::operator=(TensorImpl&& other) noexcept = default;
+
+TensorImpl& TensorImpl::operator=(TensorImpl&& other) noexcept {
+    if (this == &other) return *this;
+    clear_symbolic_sizes_strides();
+    storage_ = std::move(other.storage_);
+    autograd_meta_ = std::move(other.autograd_meta_);
+    extra_meta_ = std::move(other.extra_meta_);
+    version_counter_ = std::move(other.version_counter_);
+    sizes_and_strides_ = std::move(other.sizes_and_strides_);
+    storage_offset_ = other.storage_offset_;
+    device_ = std::move(other.device_);
+    key_set_cache_ = other.key_set_cache_;
+    dtype_ = other.dtype_;
+    memory_format_ = other.memory_format_;
+    inference_tensor_ = other.inference_tensor_;
+    is_contiguous_ = other.is_contiguous_;
+    is_view_ = other.is_view_;
+    conjugated_ = other.conjugated_;
+    is_wrapped_number_ = other.is_wrapped_number_;
+    key_set_cache_valid_ = other.key_set_cache_valid_;
+    if (TP_UNLIKELY(other.has_symbolic_sizes_strides_)) {
+        if (auto meta = detail::get_symbolic_shape_meta(&other)) {
+            detail::set_symbolic_shape_meta(this, std::move(meta));
+            detail::erase_symbolic_shape_meta(&other);
+            other.has_symbolic_sizes_strides_ = false;
+            has_symbolic_sizes_strides_ = true;
+        }
+    }
+    return *this;
+}
+
+void TensorImpl::release_resources() {
+    clear_storage();
+    extra_meta_.reset();
+    if (TP_UNLIKELY(has_symbolic_sizes_strides_)) {
+        detail::erase_symbolic_shape_meta(this);
+        has_symbolic_sizes_strides_ = false;
+    }
+}
+
+TensorImpl::~TensorImpl() {
+    if (TP_UNLIKELY(has_symbolic_sizes_strides_)) {
+        detail::erase_symbolic_shape_meta(this);
+        has_symbolic_sizes_strides_ = false;
+    }
+}
+
+void TensorImpl::clear_symbolic_sizes_strides() {
+    if (TP_UNLIKELY(has_symbolic_sizes_strides_)) {
+        detail::erase_symbolic_shape_meta(this);
+        has_symbolic_sizes_strides_ = false;
+    }
+}
+
+SymIntArrayRef TensorImpl::sym_sizes() const {
+    if (TP_UNLIKELY(has_symbolic_sizes_strides_)) {
+        if (auto meta = detail::get_symbolic_shape_meta(this)) {
+            return SymIntArrayRef(meta->sizes_);
+        }
+    }
+    return fromIntArrayRefKnownNonNegative(sizes_and_strides_.sizes());
+}
+
+SymIntArrayRef TensorImpl::sym_strides() const {
+    if (TP_UNLIKELY(has_symbolic_sizes_strides_)) {
+        if (auto meta = detail::get_symbolic_shape_meta(this)) {
+            return SymIntArrayRef(meta->strides_);
+        }
+    }
+    return fromIntArrayRefKnownNonNegative(sizes_and_strides_.strides());
+}
+
+SymInt TensorImpl::sym_size(int64_t dim) const {
+    const SymIntArrayRef sz = sym_sizes();
+    const int64_t ndim = static_cast<int64_t>(sz.size());
+    if (dim < 0) dim += ndim;
+    TP_CHECK(dim >= 0 && dim < ndim,
+             "Dimension out of range (expected to be in range of [",
+             -ndim, ", ", ndim - 1, "], but got ", dim, ")");
+    return sz[static_cast<size_t>(dim)];
+}
+
+SymInt TensorImpl::sym_stride(int64_t dim) const {
+    const SymIntArrayRef st = sym_strides();
+    const int64_t ndim = static_cast<int64_t>(st.size());
+    if (dim < 0) dim += ndim;
+    TP_CHECK(dim >= 0 && dim < ndim,
+             "Dimension out of range (expected to be in range of [",
+             -ndim, ", ", ndim - 1, "], but got ", dim, ")");
+    return st[static_cast<size_t>(dim)];
+}
+
+SymInt TensorImpl::sym_numel() const {
+    if (TP_UNLIKELY(has_symbolic_sizes_strides_)) {
+        if (auto meta = detail::get_symbolic_shape_meta(this)) {
+            return meta->numel();
+        }
+    }
+    return SymInt(SymInt::UNCHECKED, sizes_and_strides_.numel());
+}
+
+SymInt TensorImpl::sym_storage_offset() const {
+    if (TP_UNLIKELY(has_symbolic_sizes_strides_)) {
+        if (auto meta = detail::get_symbolic_shape_meta(this)) {
+            return meta->storage_offset_;
+        }
+    }
+    return SymInt(SymInt::UNCHECKED, static_cast<int64_t>(storage_offset_));
+}
+
+SymBool TensorImpl::sym_is_contiguous(MemoryFormat format) const {
+    if (TP_UNLIKELY(has_symbolic_sizes_strides_)) {
+        if (auto meta = detail::get_symbolic_shape_meta(this)) {
+            return meta->is_contiguous(format);
+        }
+    }
+    if (format == MemoryFormat::Preserve) {
+        return SymBool(true);
+    }
+    if (format == MemoryFormat::ChannelsLast) {
+        return SymBool(dim() == 4 && is_contiguous_in(format));
+    }
+    if (format == MemoryFormat::ChannelsLast3d) {
+        return SymBool(dim() == 5 && is_contiguous_in(format));
+    }
+    return SymBool(is_contiguous_);
+}
+
+namespace {
+int64_t fallback_concrete_extent(const SymInt& value) {
+    if (auto concrete = value.maybe_as_int()) {
+        return *concrete >= 0 ? *concrete : 0;
+    }
+    if (value.has_hint()) {
+        const int64_t hint = value.guard_int(__FILE__, __LINE__);
+        return hint >= 0 ? hint : 0;
+    }
+    return 0;
+}
+} // namespace
+
+void TensorImpl::set_sym_sizes_contiguous(SymIntArrayRef new_sizes) {
+    bool any_symbolic = false;
+    for (const SymInt& s : new_sizes) {
+        if (s.is_symbolic()) {
+            any_symbolic = true;
+            break;
+        }
+    }
+    if (!any_symbolic) {
+        std::vector<int64_t> concrete;
+        concrete.reserve(new_sizes.size());
+        for (const SymInt& s : new_sizes) {
+            const int64_t v = s.expect_int();
+            TP_CHECK(v >= 0, "Trying to create tensor with negative dimension ", v);
+            concrete.push_back(v);
+        }
+        set_sizes_contiguous(concrete);
+        return;
+    }
+
+    auto meta = std::make_shared<SymbolicShapeMeta>();
+    meta->sizes_ = new_sizes.vec();
+    meta->strides_ = compute_sym_contiguous_strides(SymIntArrayRef(meta->sizes_));
+    meta->storage_offset_ = SymInt(static_cast<int64_t>(storage_offset_));
+    meta->assume_contiguous(SymBool(true));
+
+    std::vector<int64_t> shadow_sizes;
+    shadow_sizes.reserve(new_sizes.size());
+    for (const SymInt& s : new_sizes) {
+        shadow_sizes.push_back(fallback_concrete_extent(s));
+    }
+    sizes_and_strides_.resize(shadow_sizes);
+    is_contiguous_ = true;
+    memory_format_ = MemoryFormat::Contiguous;
+    detail::set_symbolic_shape_meta(this, std::move(meta));
+    has_symbolic_sizes_strides_ = true;
+}
+
+void TensorImpl::set_sym_sizes_and_strides(SymIntArrayRef new_sizes,
+                                           SymIntArrayRef new_strides,
+                                           SymInt storage_offset) {
+    TP_CHECK(new_sizes.size() == new_strides.size(),
+             "set_sym_sizes_and_strides: sizes rank (", new_sizes.size(),
+             ") must match strides rank (", new_strides.size(), ")");
+    bool any_symbolic = storage_offset.is_symbolic();
+    if (!any_symbolic) {
+        for (const SymInt& s : new_sizes) {
+            if (s.is_symbolic()) {
+                any_symbolic = true;
+                break;
+            }
+        }
+    }
+    if (!any_symbolic) {
+        for (const SymInt& s : new_strides) {
+            if (s.is_symbolic()) {
+                any_symbolic = true;
+                break;
+            }
+        }
+    }
+    if (!any_symbolic) {
+        std::vector<int64_t> concrete_sizes;
+        std::vector<int64_t> concrete_strides;
+        concrete_sizes.reserve(new_sizes.size());
+        concrete_strides.reserve(new_strides.size());
+        for (const SymInt& s : new_sizes) {
+            const int64_t v = s.expect_int();
+            TP_CHECK(v >= 0, "Trying to create tensor with negative dimension ", v);
+            concrete_sizes.push_back(v);
+        }
+        for (const SymInt& s : new_strides) {
+            concrete_strides.push_back(s.expect_int());
+        }
+        const int64_t concrete_off = storage_offset.expect_int();
+        TP_CHECK(concrete_off >= 0, "storage_offset must be non-negative");
+        storage_offset_ = static_cast<size_t>(concrete_off);
+        set_sizes_and_strides(concrete_sizes, concrete_strides);
+        return;
+    }
+
+    auto meta = std::make_shared<SymbolicShapeMeta>();
+    meta->sizes_ = new_sizes.vec();
+    meta->strides_ = new_strides.vec();
+    meta->storage_offset_ = std::move(storage_offset);
+
+    std::vector<int64_t> shadow_sizes;
+    std::vector<int64_t> shadow_strides;
+    shadow_sizes.reserve(new_sizes.size());
+    shadow_strides.reserve(new_strides.size());
+    for (const SymInt& s : new_sizes) {
+        shadow_sizes.push_back(fallback_concrete_extent(s));
+    }
+    for (const SymInt& s : new_strides) {
+        shadow_strides.push_back(fallback_concrete_extent(s));
+    }
+    storage_offset_ = static_cast<size_t>(fallback_concrete_extent(meta->storage_offset_));
+    sizes_and_strides_.set_sizes_and_strides(shadow_sizes, shadow_strides);
+    is_contiguous_ = sizes_and_strides_.is_contiguous();
+    detail::set_symbolic_shape_meta(this, std::move(meta));
+    has_symbolic_sizes_strides_ = true;
+}
+
+void TensorImpl::set_sym_storage_offset(SymInt offset) {
+    if (!offset.is_symbolic() && !has_symbolic_sizes_strides_) {
+        const int64_t concrete_off = offset.expect_int();
+        TP_CHECK(concrete_off >= 0, "storage_offset must be non-negative");
+        storage_offset_ = static_cast<size_t>(concrete_off);
+        return;
+    }
+    std::shared_ptr<SymbolicShapeMeta> meta;
+    if (has_symbolic_sizes_strides_) {
+        if (auto existing = detail::get_symbolic_shape_meta(this)) {
+            meta = std::make_shared<SymbolicShapeMeta>(*existing);
+        }
+    }
+    if (!meta) {
+        meta = std::make_shared<SymbolicShapeMeta>();
+        meta->sizes_ = fromIntArrayRefKnownNonNegative(sizes_and_strides_.sizes()).vec();
+        meta->strides_ = fromIntArrayRefKnownNonNegative(sizes_and_strides_.strides()).vec();
+    }
+    meta->storage_offset_ = std::move(offset);
+    storage_offset_ = static_cast<size_t>(fallback_concrete_extent(meta->storage_offset_));
+    detail::set_symbolic_shape_meta(this, std::move(meta));
+    has_symbolic_sizes_strides_ = true;
+}
 
 void TensorImpl::set_requires_grad(bool requires_grad) {
     if (requires_grad && !isFloatingOrComplexType(dtype_)) {
@@ -304,6 +603,7 @@ void TensorImpl::set_requires_grad(bool requires_grad) {
 }
 
 void TensorImpl::copy_metadata_from(const TensorImpl& other) {
+    clear_symbolic_sizes_strides();
     storage_ = other.storage_;
     extra_meta_ = other.extra_meta_
         ? std::make_unique<ExtraMeta>(*other.extra_meta_)
@@ -315,6 +615,13 @@ void TensorImpl::copy_metadata_from(const TensorImpl& other) {
     is_contiguous_ = other.is_contiguous_;
     memory_format_ = other.memory_format_;
     conjugated_ = other.conjugated_;
+    if (TP_UNLIKELY(other.has_symbolic_sizes_strides_)) {
+        if (auto meta = detail::get_symbolic_shape_meta(&other)) {
+            detail::set_symbolic_shape_meta(
+                this, std::make_shared<SymbolicShapeMeta>(*meta));
+            has_symbolic_sizes_strides_ = true;
+        }
+    }
     invalidate_key_set();
 }
 

@@ -2474,6 +2474,7 @@ void init_tensor(py::module_& m) {
         .def_property_readonly("_impl_id", [](const Tensor& self) {
              return (uintptr_t)self.unsafeGetTensorImpl().get();
         })
+        .def_property_readonly("_has_symbolic_sizes_strides", &Tensor::has_symbolic_sizes_strides)
         .def("dim", static_cast<int64_t (Tensor::*)() const>(&Tensor::dim))
         // Ops that return an optional gradient slot (convolution_backward and
         // friends) hand back an undefined tensor for the slots the caller did

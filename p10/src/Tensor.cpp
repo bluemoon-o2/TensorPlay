@@ -1721,4 +1721,54 @@ bool Tensor::is_channels_last() const { return dim() == 4 && impl_ && impl_->is_
 bool Tensor::is_channels_last_2d() const { return is_channels_last(); }
 bool Tensor::is_channels_last_3d() const { return dim() == 5 && impl_ && impl_->is_channels_last_3d(); }
 
+SymIntArrayRef Tensor::sym_sizes() const {
+    return impl_ ? impl_->sym_sizes() : SymIntArrayRef();
+}
+
+SymIntArrayRef Tensor::sym_strides() const {
+    return impl_ ? impl_->sym_strides() : SymIntArrayRef();
+}
+
+void Tensor::set_sym_sizes_contiguous(SymIntArrayRef new_sizes) {
+    TP_CHECK(impl_ != nullptr, "set_sym_sizes_contiguous called on an undefined tensor");
+    impl_->set_sym_sizes_contiguous(new_sizes);
+}
+
+void Tensor::set_sym_sizes_and_strides(SymIntArrayRef new_sizes,
+                                       SymIntArrayRef new_strides,
+                                       SymInt storage_offset) {
+    TP_CHECK(impl_ != nullptr, "set_sym_sizes_and_strides called on an undefined tensor");
+    impl_->set_sym_sizes_and_strides(new_sizes, new_strides, std::move(storage_offset));
+}
+
+void Tensor::set_sym_storage_offset(SymInt offset) {
+    TP_CHECK(impl_ != nullptr, "set_sym_storage_offset called on an undefined tensor");
+    impl_->set_sym_storage_offset(std::move(offset));
+}
+
+Tensor Tensor::empty_symint(SymIntArrayRef sizes, DType dtype, const Device& device) {
+    bool any_symbolic = false;
+    std::vector<int64_t> concrete;
+    concrete.reserve(sizes.size());
+    for (const SymInt& s : sizes) {
+        if (s.is_symbolic()) {
+            any_symbolic = true;
+            concrete.push_back(s.has_hint() ? std::max<int64_t>(0, s.guard_int(__FILE__, __LINE__)) : 0);
+        } else {
+            const int64_t v = s.expect_int();
+            TP_CHECK(v >= 0, "Trying to create tensor with negative dimension ", v);
+            concrete.push_back(v);
+        }
+    }
+    if (!any_symbolic) {
+        return Tensor(make_intrusive<TensorImpl>(concrete, dtype, device));
+    }
+    // Symbolic tensors carry logical dimensions without materializing a dense
+    // allocation on non-meta devices unless concrete storage is requested.
+    const bool allocate_storage = !device.is_meta();
+    auto impl = make_intrusive<TensorImpl>(concrete, dtype, device, allocate_storage);
+    impl->set_sym_sizes_contiguous(sizes);
+    return Tensor(std::move(impl));
+}
+
 } // namespace tensorplay

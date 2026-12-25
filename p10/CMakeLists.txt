@@ -22,6 +22,7 @@ set(P10_SOURCES
     src/SymInt.cpp
     src/SymBool.cpp
     src/SymFloat.cpp
+    src/SymbolicShapeMeta.cpp
     src/SizesAndStrides.cpp
     src/Stacktrace.cpp
     src/CrashHandler.cpp

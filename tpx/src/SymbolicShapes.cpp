@@ -27,6 +27,9 @@ Tensor dispatch_shape(const char* name, const Tensor& value,
 } // namespace
 
 std::vector<SymInt> symbolic_sizes(const Tensor& value) {
+    if (value.has_symbolic_sizes_strides()) {
+        return value.sym_sizes().vec();
+    }
     std::vector<SymInt> result;
     result.reserve(value.dim());
     const auto keys = tensorplay::impl::tls_local_dispatch_key_set();

@@ -1215,6 +1215,54 @@ void init_symint(py::module_& m) {
             value, "log2");
     });
 
+    auto parse_symint_seq = [](py::sequence seq) -> std::vector<SymInt> {
+        std::vector<SymInt> out;
+        out.reserve(py::len(seq));
+        for (py::handle item : seq) {
+            out.push_back(as_symint(item));
+        }
+        return out;
+    };
+
+    m.def("_set_sym_sizes_contiguous",
+          [parse_symint_seq](Tensor& self, py::sequence sizes) {
+              auto vec = parse_symint_seq(sizes);
+              self.set_sym_sizes_contiguous(tensorplay::SymIntArrayRef(vec));
+          },
+          "self"_a, "sizes"_a);
+
+    m.def("_set_sym_sizes_and_strides",
+          [parse_symint_seq](Tensor& self, py::sequence sizes,
+                             py::sequence strides,
+                             py::object storage_offset) {
+              auto sz = parse_symint_seq(sizes);
+              auto st = parse_symint_seq(strides);
+              SymInt off = storage_offset.is_none()
+                  ? SymInt(0)
+                  : as_symint(storage_offset);
+              self.set_sym_sizes_and_strides(
+                  tensorplay::SymIntArrayRef(sz),
+                  tensorplay::SymIntArrayRef(st),
+                  std::move(off));
+          },
+          "self"_a, "sizes"_a, "strides"_a, "storage_offset"_a = py::none());
+
+    m.def("_set_sym_storage_offset",
+          [](Tensor& self, py::object storage_offset) {
+              self.set_sym_storage_offset(as_symint(storage_offset));
+          },
+          "self"_a, "storage_offset"_a);
+
+    m.def("_empty_symint",
+          [parse_symint_seq](py::sequence sizes, DType dtype,
+                             const Device& device) -> Tensor {
+              auto sz = parse_symint_seq(sizes);
+              return Tensor::empty_symint(
+                  tensorplay::SymIntArrayRef(sz), dtype, device);
+          },
+          "sizes"_a, "dtype"_a = DType::Float32,
+          "device"_a = Device(DeviceType::Meta));
+
     py::implicitly_convertible<int64_t, SymInt>();
     py::implicitly_convertible<bool, SymBool>();
     py::implicitly_convertible<double, SymFloat>();
