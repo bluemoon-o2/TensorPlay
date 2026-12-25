@@ -16,6 +16,7 @@
 #include "Atomic.cuh"
 #include "OutWrite.h"
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace tensorplay {
@@ -42,19 +43,19 @@ __device__ __forceinline__ void store_splat(T* dst, T value) {
     constexpr int kBytes = Count * static_cast<int>(sizeof(T));
     if constexpr (kBytes == 2) {
         unsigned short bits;
-        __builtin_memcpy(&bits, run, sizeof(bits));
+        memcpy(&bits, run, sizeof(bits));
         *reinterpret_cast<unsigned short*>(dst) = bits;
     } else if constexpr (kBytes == 4) {
         unsigned int bits;
-        __builtin_memcpy(&bits, run, sizeof(bits));
+        memcpy(&bits, run, sizeof(bits));
         *reinterpret_cast<unsigned int*>(dst) = bits;
     } else if constexpr (kBytes == 8) {
         unsigned long long bits;
-        __builtin_memcpy(&bits, run, sizeof(bits));
+        memcpy(&bits, run, sizeof(bits));
         *reinterpret_cast<unsigned long long*>(dst) = bits;
     } else if constexpr (kBytes == 16) {
         uint4 bits;
-        __builtin_memcpy(&bits, run, sizeof(bits));
+        memcpy(&bits, run, sizeof(bits));
         *reinterpret_cast<uint4*>(dst) = bits;
     } else {
 #pragma unroll
@@ -113,12 +114,12 @@ __global__ void upsample_nearest2d_integer_scale_vec_kernel(
         scalar_t values[kInputs];
         if constexpr (kLoadBytes == 4) {
             unsigned raw;
-            __builtin_memcpy(&raw, src, sizeof(raw));
-            __builtin_memcpy(values, &raw, sizeof(raw));
+            memcpy(&raw, src, sizeof(raw));
+            memcpy(values, &raw, sizeof(raw));
         } else if constexpr (kLoadBytes == 8) {
             unsigned long long raw;
-            __builtin_memcpy(&raw, src, sizeof(raw));
-            __builtin_memcpy(values, &raw, sizeof(raw));
+            memcpy(&raw, src, sizeof(raw));
+            memcpy(values, &raw, sizeof(raw));
         } else {
 #pragma unroll
             for (int i = 0; i < kInputs; ++i) values[i] = src[i];
@@ -136,7 +137,7 @@ __global__ void upsample_nearest2d_integer_scale_vec_kernel(
 #pragma unroll
         for (int r = 0; r < ScaleH; ++r) {
             uint4 chunk;
-            __builtin_memcpy(&chunk, run, 16);
+            memcpy(&chunk, run, 16);
             *reinterpret_cast<uint4*>(dst +
                 static_cast<int64_t>(r) * width2) = chunk;
         }
@@ -287,15 +288,15 @@ __global__ void upsample_nearest2d_rational_pack_kernel(
             constexpr int kBytes = kPack * static_cast<int>(sizeof(scalar_t));
             if constexpr (kBytes == 4) {
                 unsigned int bits;
-                __builtin_memcpy(&bits, vals, sizeof(bits));
+                memcpy(&bits, vals, sizeof(bits));
                 *reinterpret_cast<unsigned int*>(dst) = bits;
             } else if constexpr (kBytes == 8) {
                 unsigned long long bits;
-                __builtin_memcpy(&bits, vals, sizeof(bits));
+                memcpy(&bits, vals, sizeof(bits));
                 *reinterpret_cast<unsigned long long*>(dst) = bits;
             } else if constexpr (kBytes == 16) {
                 uint4 bits;
-                __builtin_memcpy(&bits, vals, sizeof(bits));
+                memcpy(&bits, vals, sizeof(bits));
                 *reinterpret_cast<uint4*>(dst) = bits;
             } else {
 #pragma unroll
