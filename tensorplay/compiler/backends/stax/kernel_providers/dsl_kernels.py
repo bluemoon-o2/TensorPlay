@@ -5,14 +5,13 @@ directly on TensorPlay CUDA tensors using native ``data_ptr()`` + raw stream
 handles or zero-copy DLPack, with zero external ML framework imports.
 """
 
-from __future__ import annotations
-
 import ctypes
 import functools
-from typing import Any
+from typing import Any, Optional
 
 import tensorplay as tp
 
+from ..target_registry import detect_active_target
 from .tle_provider import get_native_raw_stream
 
 try:
@@ -44,7 +43,7 @@ except Exception:
 
 if HAS_TILELANG:
 
-    @tilelang.jit(target="cuda", execution_backend="tvm_ffi")
+    @tilelang.jit(target="auto", execution_backend="tvm_ffi")
     def _tl_bf16_gemm_factory(
         M: int,
         N: int,
@@ -52,7 +51,7 @@ if HAS_TILELANG:
         block_M: int = 64,
         block_N: int = 64,
         block_K: int = 32,
-        num_stages: int = 3,
+        num_stages: int = 2,
     ):
         @T.prim_func
         def main(
@@ -73,7 +72,7 @@ if HAS_TILELANG:
 
         return main
 
-    @tilelang.jit(target="cuda", execution_backend="tvm_ffi")
+    @tilelang.jit(target="auto", execution_backend="tvm_ffi")
     def _tl_swiglu_gemm_factory(
         M: int,
         I: int,
@@ -81,7 +80,7 @@ if HAS_TILELANG:
         block_M: int = 64,
         block_N: int = 64,
         block_K: int = 32,
-        num_stages: int = 3,
+        num_stages: int = 2,
     ):
         @T.prim_func
         def main(
@@ -131,7 +130,7 @@ def tilelang_bf16_gemm(
     a: tp.Tensor,
     b: tp.Tensor,
     *,
-    out: tp.Tensor | None = None,
+    out: Optional[tp.Tensor] = None,
 ) -> tp.Tensor:
     """Execute TileLang BF16 ``a @ b.T`` directly on TensorPlay CUDA tensors."""
     if not HAS_TILELANG:
@@ -152,7 +151,7 @@ def tilelang_swiglu_gemm(
     x: tp.Tensor,
     w_gu: tp.Tensor,
     *,
-    out: tp.Tensor | None = None,
+    out: Optional[tp.Tensor] = None,
 ) -> tp.Tensor:
     """Execute TileLang register-fused ``SiLU(x @ W_gate^T) * (x @ W_up^T)``."""
     if not HAS_TILELANG:
@@ -214,7 +213,7 @@ def cutedsl_silu_and_mul(
     gate: tp.Tensor,
     up: tp.Tensor,
     *,
-    out: tp.Tensor | None = None,
+    out: Optional[tp.Tensor] = None,
 ) -> tp.Tensor:
     """Execute live CuTeDSL (``cutlass.cute``) ``SiLU(gate) * up`` via zero-copy DLPack."""
     if not HAS_CUTEDSL:

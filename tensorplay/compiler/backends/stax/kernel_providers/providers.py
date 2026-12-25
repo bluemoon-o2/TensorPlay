@@ -45,7 +45,7 @@ class TileLangKernelProvider(KernelProvider):
     priority = 70
 
     def is_available(self, target: TargetSpec) -> bool:
-        if target.topology.backend_kind not in ("cuda", "hip", "npu"):
+        if target.topology.backend_kind not in ("cuda", "hip", "maca", "npu"):
             return False
         try:
             import tilelang  # type: ignore[import-not-found]  # noqa: F401

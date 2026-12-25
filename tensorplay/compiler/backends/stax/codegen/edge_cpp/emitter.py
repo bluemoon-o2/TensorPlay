@@ -242,7 +242,7 @@ def compile_edge_cpp_swiglu(
     extra_flags: tuple[str, ...] = ("-O3", "-march=native", "-ffp-contract=off"),
 ) -> EdgeCppArtifact:
     """Compile a static FP32 C++20 SwiGLU MLP kernel into a zero-Python C11 `.so`."""
-    flags = (*extra_flags, "-fopenmp") if openmp else extra_flags
+    flags = (*extra_flags, "-fopenmp", "-Wl,-z,nodelete") if openmp else extra_flags
     src = emit_edge_cpp_swiglu_source(
         hidden_size, intermediate_size, eps=eps, has_residual=has_residual
     )
@@ -270,7 +270,7 @@ def compile_edge_cpp_swiglu_q4_0(
     """Compile a static Q4_0 C++20 SwiGLU MLP kernel into a zero-Python C11 `.so`."""
     if hidden_size % 32 != 0 or intermediate_size % 32 != 0:
         raise ValueError("Q4_0 requires hidden_size and intermediate_size divisible by 32")
-    flags = (*extra_flags, "-fopenmp") if openmp else extra_flags
+    flags = (*extra_flags, "-fopenmp", "-Wl,-z,nodelete") if openmp else extra_flags
     src = emit_edge_cpp_swiglu_q4_0_source(
         hidden_size, intermediate_size, eps=eps, has_residual=has_residual
     )

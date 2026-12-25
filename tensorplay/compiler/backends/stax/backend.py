@@ -402,6 +402,10 @@ def _lower_stax_region(
     artifact = _lookup_artifact(cache_key)
     if dynamic_shapes and artifact is not None and artifact.guard_sources is None:
         artifact = None
+    from .checkpoint import CheckpointSession as _CkptSess
+
+    if _CkptSess.current() is not None:
+        artifact = None
 
     # Everything from here on is being done about this region, and anything
     # asked along the way -- what a kernel reads, how big an extent is, what a

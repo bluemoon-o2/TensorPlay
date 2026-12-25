@@ -36,8 +36,10 @@
 #include "Exception.h"
 #include "Macros.h"
 #include "Profiler.h"
+#include "SpecialMath.h"
 #include "cpu/vec/functional.h"
 #include "cpu/vec/vec.h"
+#include "cpu/vec/vec_mask.h"
 
 namespace tensorplay {
 
