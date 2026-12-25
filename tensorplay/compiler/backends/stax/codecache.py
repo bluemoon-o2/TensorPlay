@@ -302,8 +302,11 @@ class SystemDeviceInfo(TypedDict):
 
 class SystemVersionInfo(TypedDict, total=False):
     triton: str | None
-    cuda: str
+    cuda: str | None
     hip: str | None
+    corex: str | None
+    metax: str | None
+    metax_stack: str | None
 
 
 class SystemInfo(TypedDict):
@@ -358,6 +361,15 @@ class CacheBase:
                     version_info["corex"] = corex_ver
                 if corex_arch is not None:
                     device_info["arch"] = corex_arch
+                metax_ver = getattr(tp.version, "metax", None)
+                metax_arch = getattr(tp.version, "metax_arch", None)
+                metax_stack = getattr(tp.version, "metax_stack", None)
+                if metax_ver is not None:
+                    version_info["metax"] = metax_ver
+                if metax_stack is not None:
+                    version_info["metax_stack"] = metax_stack
+                if metax_arch is not None:
+                    device_info["arch"] = metax_arch
             hash_input: dict[str, Any] = {
                 "device": device_info,
                 "version": version_info,

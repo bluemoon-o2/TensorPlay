@@ -259,7 +259,14 @@ def main() -> None:
     args = parser.parse_args()
 
     variants = args.variants or ["cu124"]
-    invalid = [variant for variant in variants if not re.fullmatch(r"(?:cu|rocm)[0-9]+|cpu", variant)]
+    invalid = [
+        variant
+        for variant in variants
+        if not re.fullmatch(
+            r"(?:cu|rocm|maca|hpcc|mars|corex)[0-9]+(?:\.[a-z0-9]+)*|cpu",
+            variant,
+        )
+    ]
     if invalid:
         raise SystemExit(f"Invalid variant(s): {invalid!r}")
     if not args.nightly and "cpu" in variants:

@@ -56,7 +56,12 @@ _LINUX_CU12_DEPS: tuple[str, ...] = (
 def _detect_linux_cuda_major(project: Mapping[str, Any]) -> str | None:
     if not sys.platform.startswith("linux"):
         return None
-    if os.environ.get("USE_ROCM") == "1" or os.environ.get("GPU_ARCH_TYPE") == "rocm":
+    if (
+        os.environ.get("USE_ROCM") == "1"
+        or os.environ.get("USE_METAX") == "1"
+        or os.environ.get("USE_COREX") == "1"
+        or os.environ.get("GPU_ARCH_TYPE") in ("rocm", "metax", "corex")
+    ):
         return None
 
     version = str(

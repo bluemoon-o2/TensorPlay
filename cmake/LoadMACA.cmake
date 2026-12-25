@@ -10,13 +10,16 @@
 # Sets:
 #   TP_MACA_FOUND           TRUE when the SDK and cu-bridge are usable
 #   TP_MACA_IS_HPCC         TRUE when using the HPCC SDK (/opt/hpcc, htcc/hc*)
+#   TP_MACA_STACK           "hpcc" or "maca"
+#   TP_MACA_VERSION         SDK version string parsed from Version.txt (e.g. "3.8.2.5")
+#   TP_MACA_CUDA_VERSION    cu-bridge compat CUDA version string (e.g. "11.6")
 #   TP_MACA_PATH            SDK root ($MACA_PATH, $HPCC_PATH, /opt/maca, /opt/hpcc)
 #   TP_MACA_MXCC            compiler driver (mxcc or htcc)
 #   TP_MACA_INCLUDE_DIRS    include search path for device TUs
 #   TP_MACA_HOST_INCLUDE_DIRS include search path for host TUs
 #   TP_MACA_LIBRARY_DIR     library directory (lib64 or lib)
 #   TP_MACA_LIBRARIES       libraries a device build links
-#   TP_MACA_DEVICE_ARCH     offload architecture (xcore1000 on MACA, native on HPCC)
+#   TP_MACA_DEVICE_ARCH     offload architecture (xcore1000 on MACA, htcore1002 on HPCC)
 #   TP_MACA_HAS_FLASH_ATTN  TRUE when native libhcFlashAttn/libmcFlashAttn is present
 #   TP_MACA_HAS_TLASS_EX    TRUE when native libhctlassEx/libmctlassEx is present
 #   TP_MACA_HAS_CCL         TRUE when libhccl/libmccl and nccl.h are present
@@ -67,16 +70,58 @@ if(NOT EXISTS "${TP_MACA_CU_BRIDGE}/include/cuda_runtime.h")
 endif()
 
 if(TP_MACA_IS_HPCC)
+  set(TP_MACA_STACK "hpcc")
   set(TP_MACA_MXCC "${TP_MACA_PATH}/htgpu_llvm/bin/htcc" CACHE FILEPATH
       "HPCC compiler driver" FORCE)
   set(_tp_tlass_name "hctlass")
   set(_tp_lib_prefix "hc")
 else()
+  set(TP_MACA_STACK "maca")
   set(TP_MACA_MXCC "${TP_MACA_PATH}/mxgpu_llvm/bin/mxcc" CACHE FILEPATH
       "MACA compiler driver" FORCE)
   set(_tp_tlass_name "mctlass")
   set(_tp_lib_prefix "mc")
 endif()
+
+# Parse SDK version from Version.txt (e.g. "Version:3.8.2.5" -> "3.8.2.5") or
+# fall back to any version segment in the resolved SDK directory name.
+set(TP_MACA_VERSION "")
+foreach(_ver_file IN ITEMS "${TP_MACA_PATH}/Version.txt" "${TP_MACA_PATH}/version.txt")
+  if(EXISTS "${_ver_file}")
+    file(READ "${_ver_file}" _tp_ver_text)
+    if(_tp_ver_text MATCHES "([0-9]+\\.[0-9]+(\\.[0-9]+)*)")
+      set(TP_MACA_VERSION "${CMAKE_MATCH_1}")
+      break()
+    endif()
+  endif()
+endforeach()
+if(NOT TP_MACA_VERSION)
+  get_filename_component(_tp_maca_realpath "${TP_MACA_PATH}" REALPATH)
+  if(_tp_maca_realpath MATCHES "(?:maca|hpcc|mars)[-_]?([0-9]+\\.[0-9]+(\\.[0-9]+)*)")
+    set(TP_MACA_VERSION "${CMAKE_MATCH_1}")
+  endif()
+endif()
+
+# Parse the CUDA compatibility version declared by cu-bridge.
+set(TP_MACA_CUDA_VERSION "11.6")
+foreach(_cuda_hdr IN ITEMS
+    "${TP_MACA_CU_BRIDGE}/include/bridge/runtime/cuda_benchmark_targets.h"
+    "${TP_MACA_CU_BRIDGE}/include/cuda.h")
+  if(EXISTS "${_cuda_hdr}")
+    file(STRINGS "${_cuda_hdr}" _tp_maca_cuda_lines
+         REGEX "^[ \t]*#[ \t]*define[ \t]+(W?CUDA_VERSION)[ \t]+[0-9]+")
+    if(_tp_maca_cuda_lines)
+      list(GET _tp_maca_cuda_lines 0 _tp_maca_cuda_line)
+      if(_tp_maca_cuda_line MATCHES "W?CUDA_VERSION[ \t]+([0-9]+)")
+        set(_tp_maca_cuda_num "${CMAKE_MATCH_1}")
+        math(EXPR _tp_maca_cuda_maj "${_tp_maca_cuda_num} / 1000")
+        math(EXPR _tp_maca_cuda_min "(${_tp_maca_cuda_num} % 1000) / 10")
+        set(TP_MACA_CUDA_VERSION "${_tp_maca_cuda_maj}.${_tp_maca_cuda_min}")
+        break()
+      endif()
+    endif()
+  endif()
+endforeach()
 
 if(NOT EXISTS "${TP_MACA_MXCC}")
   message(STATUS "compiler driver not found at ${TP_MACA_MXCC}; the metax backend is unavailable.")
@@ -85,8 +130,11 @@ endif()
 
 if(NOT TP_MACA_DEVICE_ARCH)
   if(TP_MACA_IS_HPCC)
-    set(TP_MACA_DEVICE_ARCH "native" CACHE STRING
-        "HPCC offload architecture (native auto-detects Mars X203 / C550)")
+    # Use explicit htcore1002 (Mars X203 / C550) rather than "native" so
+    # GPU-less CPU build containers and cross-builds produce reproducible C550
+    # binaries instead of silently falling back to htcore1000.
+    set(TP_MACA_DEVICE_ARCH "htcore1002" CACHE STRING
+        "HPCC offload architecture (htcore1002 covers Mars X203 / C550)")
   else()
     set(TP_MACA_DEVICE_ARCH "xcore1000" CACHE STRING
         "MACA offload architecture (xcore1000 covers the C series)")
@@ -281,7 +329,7 @@ set(TP_MACA_HOST_COMPILE_FLAGS
 )
 
 set(TP_MACA_FOUND TRUE)
-message(STATUS "MetaX SDK: ${TP_MACA_PATH} (hpcc=${TP_MACA_IS_HPCC}, driver=${TP_MACA_MXCC}, arch=${TP_MACA_DEVICE_ARCH}, ccl=${TP_MACA_HAS_CCL}, flash_attn=${TP_MACA_HAS_FLASH_ATTN}, tlassEx=${TP_MACA_HAS_TLASS_EX}, compress=${TP_MACA_HAS_OFFLOAD_COMPRESS})")
+message(STATUS "MetaX SDK: ${TP_MACA_PATH} (stack=${TP_MACA_STACK}, version=${TP_MACA_VERSION}, cuda_compat=${TP_MACA_CUDA_VERSION}, driver=${TP_MACA_MXCC}, arch=${TP_MACA_DEVICE_ARCH}, ccl=${TP_MACA_HAS_CCL}, flash_attn=${TP_MACA_HAS_FLASH_ATTN}, tlassEx=${TP_MACA_HAS_TLASS_EX}, compress=${TP_MACA_HAS_OFFLOAD_COMPRESS})")
 
 if(NOT TP_MACA_MB_PER_JOB)
   set(TP_MACA_MB_PER_JOB 3072)
@@ -372,7 +420,12 @@ function(tp_maca_compile_object out_obj src mode)
   if(DEFINED GEN_HEADER)
     list(APPEND _deps "${GEN_HEADER}")
   endif()
-  set(_cmd ${TP_MACA_COMPILER_LAUNCHER} "${TP_MACA_MXCC}")
+  if(TP_MACA_COMPILER_LAUNCHER)
+    set(_cmd ${CMAKE_COMMAND} -E env CCACHE_COMPILERCHECK=content
+             "${TP_MACA_COMPILER_LAUNCHER}" "${TP_MACA_MXCC}")
+  else()
+    set(_cmd "${TP_MACA_MXCC}")
+  endif()
   add_custom_command(
     OUTPUT "${_obj}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_obj_dir}"

@@ -186,8 +186,14 @@ class _CompileContext(_Context):
         """Determine the runtime type based on available backends.
 
         Returns:
-            "CUDA" if CUDA is available, "HIP" if HIP is available, None otherwise.
+            "HPCC" / "MACA" for MetaX, "COREX" for CoreX, "HIP" for ROCm,
+            "CUDA" for NVIDIA CUDA, or None otherwise.
         """
+        metax_stack = getattr(tp.version, "metax_stack", None)
+        if metax_stack or getattr(tp.version, "metax", None):
+            return str(metax_stack or "metax").upper()
+        if getattr(tp.version, "corex", None) or getattr(tp.version, "corex_arch", None):
+            return "COREX"
         return "CUDA" if tp.version.cuda else "HIP" if tp.version.hip else None
 
     @cache
@@ -196,10 +202,14 @@ class _CompileContext(_Context):
         """Get the version string for the detected runtime.
 
         Returns:
-            Version string for the current runtime (CUDA or HIP), or None if
-            no supported runtime is detected.
+            Version string for the current runtime, or None if no supported
+            runtime is detected.
         """
         return {
+            "HPCC": getattr(tp.version, "metax", None) or tp.version.cuda,
+            "MACA": getattr(tp.version, "metax", None) or tp.version.cuda,
+            "METAX": getattr(tp.version, "metax", None) or tp.version.cuda,
+            "COREX": getattr(tp.version, "corex", None) or tp.version.cuda,
             "CUDA": tp.version.cuda,
             "HIP": tp.version.hip,
             "None": None,

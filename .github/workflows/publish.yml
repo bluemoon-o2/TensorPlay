@@ -475,7 +475,7 @@ jobs:
           shopt -s nullglob
           for wheel in release-assets/*.whl; do
             case "$wheel" in
-              *+cu*.whl|*+rocm*.whl) ;;
+              *+cu*.whl|*+rocm*.whl|*+maca*.whl|*+hpcc*.whl|*+mars*.whl|*+corex*.whl) ;;
               *) cp "$wheel" dist/ ;;
             esac
           done

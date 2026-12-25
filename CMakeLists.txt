@@ -781,6 +781,8 @@ set(TP_VERSION_PY "${TP_PACKAGE_DIR}/version.py")
 set(TP_EFFECTIVE_CUDA_VERSION "${CUDAToolkit_VERSION}")
 if(USE_COREX AND TP_COREX_CUDA_VERSION)
     set(TP_EFFECTIVE_CUDA_VERSION "${TP_COREX_CUDA_VERSION}")
+elseif(USE_METAX AND TP_MACA_CUDA_VERSION)
+    set(TP_EFFECTIVE_CUDA_VERSION "${TP_MACA_CUDA_VERSION}")
 endif()
 add_custom_target(
     gen_tensorplay_version ALL
@@ -792,6 +794,9 @@ add_custom_target(
             --rocm-version $<IF:$<BOOL:${TP_ROCM_VERSION}>,${TP_ROCM_VERSION},>
             --corex-version $<IF:$<BOOL:${TP_COREX_VERSION}>,${TP_COREX_VERSION},>
             --corex-arch $<IF:$<BOOL:${USE_COREX}>,${TP_COREX_DEVICE_ARCH},>
+            --metax-version $<IF:$<BOOL:${TP_MACA_VERSION}>,${TP_MACA_VERSION},>
+            --metax-arch $<IF:$<BOOL:${USE_METAX}>,${TP_MACA_DEVICE_ARCH},>
+            --metax-stack $<IF:$<BOOL:${USE_METAX}>,${TP_MACA_STACK},>
     BYPRODUCTS ${TP_VERSION_PY}
     COMMENT "Regenerating tensorplay/version.py"
 )
