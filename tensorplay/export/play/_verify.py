@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Mapping
+import platform
+from typing import Any, Mapping, Sequence
 
 from ._container import PlayFormatError, PlayReader, PlayWriter
 from .constants import (
@@ -25,6 +26,13 @@ def _canonical_sha256(obj: Any) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _host_play_abi_arch() -> tuple[str, str]:
+    mach = platform.machine().lower()
+    if mach in ("aarch64", "arm64"):
+        return "linux-aarch64", "aarch64"
+    return "linux-x86_64", "x86_64"
+
+
 def save_multi_bucket_play(
     path: str | Path,
     *,
@@ -34,13 +42,19 @@ def save_multi_bucket_play(
     shared_pool_bytes: int = 0,
     numerical_contract: Mapping[str, Any] | None = None,
     target_artifacts: Mapping[str, Mapping[str, Any]] | None = None,
+    native_constant_order: Sequence[str] | None = None,
+    native_input_shapes: Sequence[Sequence[int]] | None = None,
+    native_output_shapes: Sequence[Sequence[int]] | None = None,
     page_alignment: int = DEFAULT_PAGE_ALIGNMENT,
 ) -> dict[str, Any]:
     """Write a self-verifying multi-bucket ``.play`` container sharing one weight arena.
 
     Every weight blob is stored once in the page-aligned content-addressed arena
-    and referenced across all shape buckets.  An independent ``abi_contract_sha256``
-    seals weight digests, bucket shapes, pool size, and numerical contract.
+    and referenced across all shape buckets.  When a native ``edge_cpp`` binary
+    plus ``native_constant_order`` is provided, also emits standard C11
+    ``PlayRuntime`` (``models[model_name].targets``) descriptors with a single
+    4KB-aligned ``weights_blob`` for zero-Python ``mmap`` execution via
+    ``tp_play_open`` / ``tp_play_run``.
     """
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -54,22 +68,123 @@ def save_multi_bucket_play(
             )
             weight_index[wname] = {"sha256": digest, "nbytes": len(wbytes)}
 
+        # Optional consolidated 4KB-aligned weights_blob for C11 PlayRuntime zero-copy mmap.
+        weights_blob_digest: str | None = None
+        constant_slots: list[dict[str, Any]] = []
+        if native_constant_order:
+            packed = bytearray()
+            for cname in native_constant_order:
+                raw = bytes(weights[cname])
+                pad = (-len(packed)) % 64
+                if pad:
+                    packed.extend(b"\x00" * pad)
+                off = len(packed)
+                packed.extend(raw)
+                constant_slots.append(
+                    {
+                        "name": cname,
+                        "role": "constant",
+                        "dtype_code": 0,
+                        "device": "cpu",
+                        "itemsize": 1,
+                        "shape": [len(raw)],
+                        "stride": [1],
+                        "offset": off,
+                        "nbytes": len(raw),
+                    }
+                )
+            weights_blob_digest = writer.add_blob(
+                bytes(packed),
+                media_type="application/x-tensorplay-weights-arena",
+                alignment=page_alignment,
+            )
+
         targets_manifest: dict[str, dict[str, Any]] = {}
+        play_runtime_targets: list[dict[str, Any]] = []
+        host_abi, host_arch = _host_play_abi_arch()
+
         flags = FLAG_SHA256_INDEXED | FLAG_ZERO_PICKLE
         if target_artifacts:
             if len(target_artifacts) > 1:
                 flags |= FLAG_FAT_BINARY
             for tname, tinfo in sorted(target_artifacts.items()):
                 entry = dict(tinfo)
+                bin_digest: str | None = None
                 if "binary_bytes" in entry:
                     bdata = entry.pop("binary_bytes")
-                    entry["binary_sha256"] = writer.add_blob(
+                    bin_digest = writer.add_blob(
                         bdata,
                         media_type="application/x-tensorplay-native-bin",
                         alignment=page_alignment,
                     )
+                    entry["binary_sha256"] = bin_digest
                     entry["binary_nbytes"] = len(bdata)
                 targets_manifest[tname] = entry
+
+                if bin_digest is not None and native_constant_order is not None:
+                    slots: list[dict[str, Any]] = []
+                    for idx, sh in enumerate(native_input_shapes or ()):
+                        sh_l = [int(d) for d in sh]
+                        st_l = [1] * len(sh_l)
+                        for k in range(len(sh_l) - 2, -1, -1):
+                            st_l[k] = st_l[k + 1] * max(1, sh_l[k + 1])
+                        nbytes = 4
+                        for d in sh_l:
+                            nbytes *= d
+                        slots.append(
+                            {
+                                "name": f"input_{idx}",
+                                "role": "input",
+                                "dtype_code": 6,
+                                "device": "cpu",
+                                "itemsize": 4,
+                                "shape": sh_l,
+                                "stride": st_l,
+                                "nbytes": nbytes,
+                            }
+                        )
+                    for idx, sh in enumerate(native_output_shapes or ()):
+                        sh_l = [int(d) for d in sh]
+                        st_l = [1] * len(sh_l)
+                        for k in range(len(sh_l) - 2, -1, -1):
+                            st_l[k] = st_l[k + 1] * max(1, sh_l[k + 1])
+                        nbytes = 4
+                        for d in sh_l:
+                            nbytes *= d
+                        slots.append(
+                            {
+                                "name": f"output_{idx}",
+                                "role": "output",
+                                "dtype_code": 6,
+                                "device": "cpu",
+                                "itemsize": 4,
+                                "shape": sh_l,
+                                "stride": st_l,
+                                "nbytes": nbytes,
+                            }
+                        )
+                    slots.extend(constant_slots)
+                    meta_bytes = json.dumps(
+                        {"slots": slots}, sort_keys=True, separators=(",", ":")
+                    ).encode("utf-8")
+                    meta_digest = writer.add_blob(
+                        meta_bytes,
+                        media_type="application/json",
+                        alignment=64,
+                    )
+                    play_runtime_targets.append(
+                        {
+                            "id": tname,
+                            "abi": entry.get("abi", host_abi),
+                            "device_type": entry.get("device_type", "cpu"),
+                            "arch": entry.get("arch", host_arch),
+                            "priority": int(entry.get("priority", 80)),
+                            "entry_so": bin_digest,
+                            "metadata_blob": meta_digest,
+                            "weights_blob": weights_blob_digest or "",
+                            "external_weights": False,
+                        }
+                    )
 
         bucket_index = {str(k): dict(v) for k, v in sorted(buckets.items())}
         abi_contract_payload = {
@@ -83,7 +198,7 @@ def save_multi_bucket_play(
         }
         abi_contract_sha256 = _canonical_sha256(abi_contract_payload)
 
-        manifest = {
+        manifest: dict[str, Any] = {
             "model_name": model_name,
             "multi_bucket": {
                 **abi_contract_payload,
@@ -91,6 +206,12 @@ def save_multi_bucket_play(
             },
             "targets": targets_manifest,
         }
+        if play_runtime_targets:
+            manifest["models"] = {
+                model_name: {
+                    "targets": play_runtime_targets,
+                }
+            }
         writer.finalize(manifest, flags=flags)
         dedup_saved = writer.dedup_saved_bytes
 

@@ -63,14 +63,38 @@ def emit_edge_cpp_swiglu_source(
 ) -> str:
     """Generate a self-contained FP32 C++20 source file targeting ``tp_microtensor.hpp``."""
     res_lit = "true" if has_residual else "false"
-    return f'''// Auto-generated TensorPlay Stax edge_cpp static kernel (FP32, C11 ABI)
+    return f'''// Auto-generated TensorPlay Stax edge_cpp static kernel (FP32, C11 ABI + PlayRuntime)
 #include "tp_microtensor.hpp"
+
+namespace {{
+const float* g_rms_w = nullptr;
+const float* g_w_gu = nullptr;
+const float* g_w_down = nullptr;
+alignas(64) thread_local float g_scratch[{hidden_size} + {intermediate_size}];
+}}  // namespace
 
 extern "C" {{
 
 int tp_edge_abi_version() {{ return 1; }}
 const char* tp_edge_isa() {{ return TP_EDGE_ISA; }}
 int tp_edge_scratch_bytes() {{ return ({hidden_size} + {intermediate_size}) * static_cast<int>(sizeof(float)); }}
+
+int aoti_set_constants(const void* const* constants) {{
+  if (!constants) return -1;
+  g_rms_w = static_cast<const float*>(constants[0]);
+  g_w_gu = static_cast<const float*>(constants[1]);
+  g_w_down = static_cast<const float*>(constants[2]);
+  return 0;
+}}
+
+int aoti_entry(const void* const* inputs, void* const* outputs, const long* /*sizevars*/) {{
+  if (!inputs || !outputs || !g_rms_w || !g_w_gu || !g_w_down) return -1;
+  const float* x = static_cast<const float*>(inputs[0]);
+  float* out = static_cast<float*>(outputs[0]);
+  tensorplay::edge::swiglu_mlp_f32<{hidden_size}, {intermediate_size}>(
+      x, g_rms_w, g_w_gu, g_w_down, g_scratch, g_scratch + {hidden_size}, out, {eps!r}f, {res_lit});
+  return 0;
+}}
 
 int tp_edge_launch(void** args) {{
   if (!args) return -1;
@@ -98,14 +122,42 @@ def emit_edge_cpp_swiglu_q4_0_source(
 ) -> str:
     """Generate a self-contained Q4_0 C++20 source file targeting ``tp_microtensor.hpp``."""
     res_lit = "true" if has_residual else "false"
-    return f'''// Auto-generated TensorPlay Stax edge_cpp static kernel (Q4_0, C11 ABI)
+    return f'''// Auto-generated TensorPlay Stax edge_cpp static kernel (Q4_0, C11 ABI + PlayRuntime)
 #include "tp_microtensor.hpp"
+
+namespace {{
+const float* g_rms_w = nullptr;
+const uint8_t* g_w_gu_q = nullptr;
+const float* g_w_gu_s = nullptr;
+const uint8_t* g_w_dn_q = nullptr;
+const float* g_w_dn_s = nullptr;
+alignas(64) thread_local float g_scratch[{hidden_size} + {intermediate_size}];
+}}  // namespace
 
 extern "C" {{
 
 int tp_edge_abi_version() {{ return 1; }}
 const char* tp_edge_isa() {{ return TP_EDGE_ISA; }}
 int tp_edge_scratch_bytes() {{ return ({hidden_size} + {intermediate_size}) * static_cast<int>(sizeof(float)); }}
+
+int aoti_set_constants(const void* const* constants) {{
+  if (!constants) return -1;
+  g_rms_w = static_cast<const float*>(constants[0]);
+  g_w_gu_q = static_cast<const uint8_t*>(constants[1]);
+  g_w_gu_s = static_cast<const float*>(constants[2]);
+  g_w_dn_q = static_cast<const uint8_t*>(constants[3]);
+  g_w_dn_s = static_cast<const float*>(constants[4]);
+  return 0;
+}}
+
+int aoti_entry(const void* const* inputs, void* const* outputs, const long* /*sizevars*/) {{
+  if (!inputs || !outputs || !g_rms_w || !g_w_gu_q || !g_w_gu_s || !g_w_dn_q || !g_w_dn_s) return -1;
+  const float* x = static_cast<const float*>(inputs[0]);
+  float* out = static_cast<float*>(outputs[0]);
+  tensorplay::edge::swiglu_mlp_q4_0_f32<{hidden_size}, {intermediate_size}>(
+      x, g_rms_w, g_w_gu_q, g_w_gu_s, g_w_dn_q, g_w_dn_s, g_scratch, g_scratch + {hidden_size}, out, {eps!r}f, {res_lit});
+  return 0;
+}}
 
 // args: [0]=x, [1]=rms_w, [2]=w_gu_q, [3]=w_gu_s, [4]=w_dn_q, [5]=w_dn_s, [6]=scratch, [7]=out
 int tp_edge_launch(void** args) {{
