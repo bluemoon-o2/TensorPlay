@@ -27,6 +27,7 @@ from tensorplay.ao.quantization.quantize_api import (
 )
 from tensorplay.ao.quantization.quantized_weight import (
     QuantizedWeightTensor,
+    _is_tracing_tensor,
     _logical_dtype_for,
     _register_format,
 )
@@ -76,6 +77,30 @@ def _unpack_24_metadata(meta: Tensor, num_groups: int) -> Tensor:
     idx0 = (nibbles & 3).to(tp.int64)
     idx1 = ((nibbles >> 2) & 3).to(tp.int64)
     return tp.stack([idx0, idx1], dim=-1)
+
+
+def _build_native_24_meta(scale_u8: Tensor, rows: int, cols: int) -> Tensor:
+    """Convert ``[N, K//8]`` uint8 2:4 metadata to native ``[N, K//16]`` int16 layout."""
+    meta_cols = cols // 16
+    meta_linear = scale_u8.contiguous().view(tp.int16).reshape(rows, meta_cols)
+    use_interleaved = (
+        rows >= 32 and rows % 32 == 0 and meta_cols >= 2 and meta_cols % 2 == 0
+    )
+    if not use_interleaved:
+        return meta_linear.contiguous()
+    dev = scale_u8.device
+    row_idx = tp.arange(rows, dtype=tp.int64, device=dev).unsqueeze(1).expand(rows, meta_cols)
+    col_idx = tp.arange(meta_cols, dtype=tp.int64, device=dev).unsqueeze(0).expand(rows, meta_cols)
+    dst_row = (row_idx // 32) * 32 + (row_idx % 8) * 4 + (row_idx % 32) // 8
+    dst_col = col_idx
+    swap_a = (dst_row % 2 == 0) & (dst_col % 2 == 1)
+    swap_b = (dst_row % 2 == 1) & (dst_col % 2 == 0)
+    final_row = tp.where(swap_a, dst_row + 1, tp.where(swap_b, dst_row - 1, dst_row))
+    final_col = tp.where(swap_a, dst_col - 1, tp.where(swap_b, dst_col + 1, dst_col))
+    dst_flat = ((final_col // 2) * rows * 2 + final_row * 2 + (final_col % 2)).reshape(-1)
+    out_flat = tp.empty(rows * meta_cols, dtype=tp.int16, device=dev)
+    out_flat.scatter_(0, dst_flat, meta_linear.reshape(-1))
+    return out_flat.reshape(rows, meta_cols).contiguous()
 
 
 class SemiStructured24Tensor(QuantizedWeightTensor):
@@ -173,10 +198,62 @@ class SemiStructured24Tensor(QuantizedWeightTensor):
             shape=(length, self._base_shape[1]),
         )
 
+    def _get_native_meta(self) -> Tensor:
+        N, K = self._base_shape
+        key = (int(self._scale.data_ptr()), str(self._scale.device), N, K)
+        cache = self._fast_cache
+        if cache.get("native_meta_key") != key:
+            cache["native_meta"] = _build_native_24_meta(self._scale, N, K)
+            cache["native_meta_key"] = key
+        return cache["native_meta"]
+
     def _canonical_linear(self, input: Tensor, bias=None) -> Tensor:
         batch = tuple(input.shape[:-1])
         N, K = self._base_shape
         x = input.reshape(-1, K)
+        tracing = _is_tracing_tensor(input) or _is_tracing_tensor(self._qdata)
+        if (
+            not tracing
+            and input.device.type == "cuda"
+            and self._qdata.device.type == "cuda"
+            and input.dtype in (tp.float16, tp.bfloat16)
+            and K >= 16
+            and K % 16 == 0
+            and hasattr(tp._C, "_sparse_semi_structured_mm")
+        ):
+            if self.quantize_values == "int8" and self._zero is not None:
+                packed = (
+                    self._qdata.to(tp.float32) * self._zero.to(tp.float32)
+                ).to(input.dtype).contiguous()
+            else:
+                packed = (
+                    self._qdata
+                    if (
+                        self._qdata.dtype == input.dtype
+                        and self._qdata.is_contiguous()
+                    )
+                    else self._qdata.to(input.dtype).contiguous()
+                )
+            native_meta = self._get_native_meta()
+            xt = x.t().contiguous()
+            if (
+                bias is not None
+                and bias.device == input.device
+                and bias.dtype == input.dtype
+                and bias.dim() == 1
+                and int(bias.numel()) == N
+                and hasattr(tp._C, "_sparse_semi_structured_addmm")
+            ):
+                out_t = tp._C._sparse_semi_structured_addmm(
+                    bias.contiguous(), packed, native_meta, xt
+                )
+                out = out_t.t().contiguous()
+            else:
+                out_t = tp._C._sparse_semi_structured_mm(packed, native_meta, xt)
+                out = out_t.t().contiguous()
+                if bias is not None:
+                    out = out + bias.to(out.dtype)
+            return out.reshape(*batch, N)
         dense = self._dequantize_canonical(input.dtype)
         out = F.linear(x, dense, bias)
         return out.reshape(*batch, N)

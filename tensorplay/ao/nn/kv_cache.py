@@ -30,14 +30,20 @@ class QuantizedKVCache(nn.Module):
         quant_dtype: str = "fp8",
         *,
         max_seq_len: Optional[int] = None,
+        fp8_scale_headroom: float = 2.0,
     ):
         super().__init__()
         if quant_dtype not in ("fp8", "int8", "int4"):
             raise ValueError(
                 f"QuantizedKVCache quant_dtype must be 'fp8', 'int8', or 'int4', got {quant_dtype!r}"
             )
+        if float(fp8_scale_headroom) < 1.0:
+            raise ValueError(
+                f"fp8_scale_headroom must be >= 1.0, got {fp8_scale_headroom}"
+            )
         self.quant_dtype = quant_dtype
         self.max_seq_len = max_seq_len
+        self.fp8_scale_headroom = float(fp8_scale_headroom)
         self._layers: Dict[int, dict] = {}
 
     def reset(self) -> None:
@@ -48,11 +54,11 @@ class QuantizedKVCache(nn.Module):
         return 0 if entry is None else int(entry["seq_len"])
 
     @staticmethod
-    def _quant_fp8(t: Tensor) -> Tuple[Tensor, Tensor]:
+    def _quant_fp8(t: Tensor, headroom: float = 2.0) -> Tuple[Tensor, Tensor]:
         # t: [B, H, S, D] -> per-(B, H) scale [B, H] matching _fp8_kv_attention.
         tf = t.to(tp.float32)
         peak = tf.abs().amax(dim=(-2, -1)).clamp(min=1e-12)
-        scale = peak / 448.0
+        scale = (peak * float(headroom)) / 448.0
         q = (tf / scale.unsqueeze(-1).unsqueeze(-1)).clamp(-448.0, 448.0).to(
             tp.float8_e4m3fn
         ).contiguous()
@@ -95,8 +101,8 @@ class QuantizedKVCache(nn.Module):
 
         if self.quant_dtype == "fp8":
             if entry is None:
-                kq, ks = self._quant_fp8(key)
-                vq, vs = self._quant_fp8(value)
+                kq, ks = self._quant_fp8(key, self.fp8_scale_headroom)
+                vq, vs = self._quant_fp8(value, self.fp8_scale_headroom)
                 if self.max_seq_len is not None and S_new <= self.max_seq_len:
                     k_buf = tp.empty((B, H, self.max_seq_len, D), dtype=tp.float8_e4m3fn, device=key.device)
                     v_buf = tp.empty((B, H, self.max_seq_len, D), dtype=tp.float8_e4m3fn, device=value.device)
@@ -109,52 +115,44 @@ class QuantizedKVCache(nn.Module):
                     "preallocated": self.max_seq_len is not None and S_new <= self.max_seq_len,
                 }
             else:
-                # Re-scale only if the new chunk exceeds current head peak;
-                # otherwise quantize into the existing per-head scale in O(S_new).
+                # Fully on-device scale update with zero host synchronization.
+                # Heads whose new chunk stays within the existing scale headroom
+                # have ratio == 1.0 (lossless E4M3 round-trip); only overflowing
+                # heads grow their scale and rescale cached entries in place.
                 old_ks, old_vs = entry["ks"], entry["vs"]
                 cur_len = int(entry["seq_len"])
                 new_len = cur_len + S_new
                 prealloc = bool(entry.get("preallocated", False)) and new_len <= int(entry["k"].shape[2])
                 k_active = entry["k"][:, :, :cur_len, :] if entry.get("preallocated", False) else entry["k"]
                 v_active = entry["v"][:, :, :cur_len, :] if entry.get("preallocated", False) else entry["v"]
-                k_new_peak = key.to(tp.float32).abs().amax(dim=(-2, -1))
-                v_new_peak = value.to(tp.float32).abs().amax(dim=(-2, -1))
-                need_rescale_k = bool((k_new_peak > old_ks * 448.0).any().item())
-                need_rescale_v = bool((v_new_peak > old_vs * 448.0).any().item())
-                if need_rescale_k:
-                    k_full = tp.cat([
-                        k_active.to(tp.float32) * old_ks.unsqueeze(-1).unsqueeze(-1),
-                        key.to(tp.float32),
-                    ], dim=2)
-                    kq, ks = self._quant_fp8(k_full)
-                    if prealloc:
-                        entry["k"][:, :, :new_len, :].copy_(kq)
-                        kq = entry["k"]
+
+                kf = key.to(tp.float32)
+                vf = value.to(tp.float32)
+                k_new_peak = kf.abs().amax(dim=(-2, -1))
+                v_new_peak = vf.abs().amax(dim=(-2, -1))
+
+                headroom = self.fp8_scale_headroom
+                ks_grown = (k_new_peak * headroom / 448.0).clamp(min=1e-12)
+                vs_grown = (v_new_peak * headroom / 448.0).clamp(min=1e-12)
+                ks = tp.where(k_new_peak > (old_ks * 448.0), ks_grown, old_ks).contiguous()
+                vs = tp.where(v_new_peak > (old_vs * 448.0), vs_grown, old_vs).contiguous()
+
+                k_ratio = (old_ks / ks).unsqueeze(-1).unsqueeze(-1)
+                v_ratio = (old_vs / vs).unsqueeze(-1).unsqueeze(-1)
+                k_prev_scaled = (k_active.to(tp.float32) * k_ratio).clamp(-448.0, 448.0).to(tp.float8_e4m3fn)
+                v_prev_scaled = (v_active.to(tp.float32) * v_ratio).clamp(-448.0, 448.0).to(tp.float8_e4m3fn)
+                kq_new = (kf / ks.unsqueeze(-1).unsqueeze(-1)).clamp(-448.0, 448.0).to(tp.float8_e4m3fn)
+                vq_new = (vf / vs.unsqueeze(-1).unsqueeze(-1)).clamp(-448.0, 448.0).to(tp.float8_e4m3fn)
+
+                if prealloc:
+                    entry["k"][:, :, :cur_len, :].copy_(k_prev_scaled)
+                    entry["k"][:, :, cur_len:new_len, :].copy_(kq_new)
+                    entry["v"][:, :, :cur_len, :].copy_(v_prev_scaled)
+                    entry["v"][:, :, cur_len:new_len, :].copy_(vq_new)
+                    kq, vq = entry["k"], entry["v"]
                 else:
-                    ks = old_ks
-                    kq_new = (key.to(tp.float32) / ks.unsqueeze(-1).unsqueeze(-1)).clamp(-448.0, 448.0).to(tp.float8_e4m3fn)
-                    if prealloc:
-                        entry["k"][:, :, cur_len:new_len, :].copy_(kq_new)
-                        kq = entry["k"]
-                    else:
-                        kq = tp.cat([k_active, kq_new], dim=2).contiguous()
-                if need_rescale_v:
-                    v_full = tp.cat([
-                        v_active.to(tp.float32) * old_vs.unsqueeze(-1).unsqueeze(-1),
-                        value.to(tp.float32),
-                    ], dim=2)
-                    vq, vs = self._quant_fp8(v_full)
-                    if prealloc:
-                        entry["v"][:, :, :new_len, :].copy_(vq)
-                        vq = entry["v"]
-                else:
-                    vs = old_vs
-                    vq_new = (value.to(tp.float32) / vs.unsqueeze(-1).unsqueeze(-1)).clamp(-448.0, 448.0).to(tp.float8_e4m3fn)
-                    if prealloc:
-                        entry["v"][:, :, cur_len:new_len, :].copy_(vq_new)
-                        vq = entry["v"]
-                    else:
-                        vq = tp.cat([v_active, vq_new], dim=2).contiguous()
+                    kq = tp.cat([k_prev_scaled, kq_new], dim=2).contiguous()
+                    vq = tp.cat([v_prev_scaled, vq_new], dim=2).contiguous()
                 entry["k"], entry["ks"] = kq, ks
                 entry["v"], entry["vs"] = vq, vs
                 entry["seq_len"] = new_len
@@ -282,18 +280,48 @@ class QuantizedKVCache(nn.Module):
         directly to the native CUDA ``_fp8_kv_attention`` kernel without
         dequantizing K/V to HBM.
         """
+        if query.dim() != 4:
+            raise ValueError(
+                f"QuantizedKVCache.attention expects a 4-D [B, H_q, S_q, D] query, got {query.dim()}-D"
+            )
         entry = self._layers[layer_idx]
-        D = int(query.shape[-1])
-        sm_scale = float(scale) if scale is not None else (1.0 / math.sqrt(float(D)))
+        seq_len = int(entry["seq_len"])
+        if seq_len <= 0:
+            raise ValueError(f"QuantizedKVCache layer {layer_idx} is empty")
+        B_q = int(query.shape[0])
         h_q = int(query.shape[1])
+        s_q = int(query.shape[2])
+        D = int(query.shape[-1])
+        B_kv = int(entry["k"].shape[0])
         h_kv = int(entry["k"].shape[1])
+        d_kv = int(entry["head_dim"])
+        if B_q != B_kv:
+            raise ValueError(
+                f"QuantizedKVCache batch mismatch: query B={B_q} vs cache B={B_kv}"
+            )
+        if D != d_kv:
+            raise ValueError(
+                f"QuantizedKVCache head_dim mismatch: query D={D} vs cache D={d_kv}"
+            )
+        if h_q < h_kv or h_q % h_kv != 0:
+            raise ValueError(
+                f"QuantizedKVCache requires H_q ({h_q}) to be a positive multiple of H_kv ({h_kv})"
+            )
+        sm_scale = float(scale) if scale is not None else (1.0 / math.sqrt(float(D)))
         if (
             self.quant_dtype == "fp8"
+            and not is_causal
             and query.device.type == "cuda"
+            and entry["k"].device == query.device
+            and entry["ks"].device == query.device
             and query.dtype in (tp.bfloat16, tp.float16)
-            and int(query.shape[2]) == 1
+            and entry["k"].dtype == tp.float8_e4m3fn
+            and entry["v"].dtype == tp.float8_e4m3fn
+            and s_q == 1
             and D == 128
             and h_q == h_kv * 4
+            and int(entry["ks"].numel()) == B_kv * h_kv
+            and int(entry["vs"].numel()) == B_kv * h_kv
             and hasattr(tp._C, "_fp8_kv_attention")
         ):
             k_raw, v_raw = self._active_kv(layer_idx)
@@ -301,13 +329,13 @@ class QuantizedKVCache(nn.Module):
                 query.contiguous(),
                 k_raw.contiguous(),
                 v_raw.contiguous(),
-                entry["ks"],
-                entry["vs"],
+                entry["ks"].contiguous(),
+                entry["vs"].contiguous(),
                 sm_scale,
             )
             return out[0] if isinstance(out, (tuple, list)) else out
         k, v = self.get_dequantized(layer_idx, dtype=query.dtype)
-        enable_gqa = h_q != int(k.shape[1])
+        enable_gqa = h_q != h_kv
         return F.scaled_dot_product_attention(
             query, k, v, is_causal=is_causal, scale=sm_scale, enable_gqa=enable_gqa
         )

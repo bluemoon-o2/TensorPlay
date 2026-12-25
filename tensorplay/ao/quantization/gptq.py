@@ -181,6 +181,7 @@ def gptq_quantize_weight(
         Q1 = tp.zeros_like(W1)
         Err1 = tp.zeros_like(W1)
         Hinv1 = Hinv[i1:i2, i1:i2]
+        d_inv = Hinv1.diagonal().detach().to("cpu").tolist()
 
         for j in range(count):
             col_idx = i1 + j
@@ -196,7 +197,7 @@ def gptq_quantize_weight(
                     g_scale, g_zero = _group_qparams(W1[:, (g_start - i1):min(g_end - i1, count)]
                                                      if g_end <= i2 else W[:, g_start:g_end])
             w_col = W1[:, j]
-            d = float(Hinv1[j, j].item())
+            d = float(d_inv[j])
             if abs(d) < 1e-12:
                 d = 1e-12
             q_col = _quantize_col_uniform(w_col, g_scale, g_zero, qmin, qmax)

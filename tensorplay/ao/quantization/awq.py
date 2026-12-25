@@ -80,25 +80,26 @@ class AWQObserver(nn.Module):
     def calculate_qparams(self):
         acc = tp.cat(self.inputs, dim=-2).to(self.weight.device)
         x_max = _get_act_scale(acc)
+        if self.scale_options <= 0:
+            return tp.ones_like(x_max, dtype=self.weight.dtype).detach()
 
-        best_loss = float("inf")
-        best_scales = None
+        orig_out = F.linear(acc, self.weight, self.bias)
+        candidates = []
+        losses = []
         for i in range(self.scale_options):
             ratio = i * 1.0 / self.scale_options
             scales = x_max.pow(ratio).to(self.weight.dtype).clamp(min=1e-4)
-            if best_scales is None:
-                best_scales = tp.ones_like(scales)
             scales = scales / (scales.max() * scales.min()).sqrt()
 
             # Quantized weight for this candidate scale.
             wq = self.quantize_fn(self.weight * scales, self.groupsize)
-            orig_out = F.linear(acc, self.weight, self.bias)
             q_out = F.linear(acc / scales, wq, self.bias)
-            loss = ((orig_out - q_out) ** 2).mean().item()
-            if loss < best_loss:
-                best_scales = scales
-                best_loss = loss
-        return best_scales.detach()
+            loss = ((orig_out - q_out) ** 2).mean().to(tp.float32)
+            loss = tp.where(tp.isnan(loss), tp.full_like(loss, float("inf")), loss)
+            candidates.append(scales)
+            losses.append(loss)
+        best_idx = int(tp.argmin(tp.stack(losses)).item())
+        return candidates[best_idx].detach()
 
 
 class AWQObservedLinear(nn.Linear):

@@ -154,11 +154,17 @@ from .int8_weight_only import (
 )
 from .float8 import (
     Float8DynamicActivationFloat8WeightConfig as Float8DynamicActivationFloat8WeightConfig,
+    Float8Linear as Float8Linear,
+    Float8LinearConfig as Float8LinearConfig,
     Float8MixedPrecisionTrainingLinear as Float8MixedPrecisionTrainingLinear,
     Float8WeightOnlyConfig as Float8WeightOnlyConfig,
     Float8WeightOnlyQuantizedTrainingLinear as Float8WeightOnlyQuantizedTrainingLinear,
+    ScalingGranularity as ScalingGranularity,
+    ScalingType as ScalingType,
+    convert_to_float8_training as convert_to_float8_training,
     float8_dynamic_activation_float8_weight as float8_dynamic_activation_float8_weight,
     float8_weight_only as float8_weight_only,
+    sync_float8_amax_and_scale_history as sync_float8_amax_and_scale_history,
 )
 from .int4_weight_only import (
     Int4WeightOnlyConfig as Int4WeightOnlyConfig,
@@ -250,6 +256,12 @@ __all__ += [
     "Int8QuantizedTrainingLinearWeight",
     "Int8WeightOnlyQuantizedTrainingConfig",
     "int8_weight_only_quantized_training",
+    "ScalingType",
+    "ScalingGranularity",
+    "Float8LinearConfig",
+    "Float8Linear",
+    "convert_to_float8_training",
+    "sync_float8_amax_and_scale_history",
     "Float8WeightOnlyConfig",
     "Float8WeightOnlyInferenceConfig",
     "Float8DynamicActivationFloat8WeightConfig",
