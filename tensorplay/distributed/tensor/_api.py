@@ -542,26 +542,34 @@ class DTensor:
         )
 
     def __add__(self, other: Any) -> "DTensor":
-        return self._binary(other, lambda left, right: left + right, "add")
+        return self._op_dispatcher.dispatch(tensorplay.add, (self, other), {})
 
-    __radd__ = __add__
+    def __radd__(self, other: Any) -> "DTensor":
+        return self._op_dispatcher.dispatch(tensorplay.add, (other, self), {})
 
     def __sub__(self, other: Any) -> "DTensor":
-        return self._binary(other, lambda left, right: left - right, "sub")
+        return self._op_dispatcher.dispatch(tensorplay.sub, (self, other), {})
 
     def __rsub__(self, other: Any) -> "DTensor":
-        return self._binary(other, lambda left, right: right - left, "sub")
+        return self._op_dispatcher.dispatch(tensorplay.sub, (other, self), {})
 
     def __mul__(self, other: Any) -> "DTensor":
-        return self._binary(other, lambda left, right: left * right, "mul")
+        return self._op_dispatcher.dispatch(tensorplay.mul, (self, other), {})
 
-    __rmul__ = __mul__
+    def __rmul__(self, other: Any) -> "DTensor":
+        return self._op_dispatcher.dispatch(tensorplay.mul, (other, self), {})
 
     def __truediv__(self, other: Any) -> "DTensor":
-        return self._binary(other, lambda left, right: left / right, "div")
+        return self._op_dispatcher.dispatch(tensorplay.div, (self, other), {})
+
+    def __rtruediv__(self, other: Any) -> "DTensor":
+        return self._op_dispatcher.dispatch(tensorplay.div, (other, self), {})
 
     def __matmul__(self, other: Any) -> "DTensor":
-        return self._binary(other, lambda left, right: left @ right, "matmul")
+        return self._op_dispatcher.dispatch(tensorplay.matmul, (self, other), {})
+
+    def __rmatmul__(self, other: Any) -> "DTensor":
+        return self._op_dispatcher.dispatch(tensorplay.matmul, (other, self), {})
 
 
     def __tensorplay_function__(
@@ -604,9 +612,8 @@ def distribute_tensor(
     if hasattr(tensor, "is_leaf") and not tensor.is_leaf:
         raise RuntimeError("distribute_tensor should be used with leaf tensors")
     tensor = _move_to_mesh_device(tensor, mesh)
+    req_grad = bool(getattr(tensor, "requires_grad", False))
     value = tensor.detach() if hasattr(tensor, "detach") else tensor
-    if hasattr(value, "requires_grad_"):
-        value.requires_grad_(bool(getattr(tensor, "requires_grad", False)))
     if not _participates(mesh):
         value = _new_empty_nonparticipant(value)
     else:
@@ -622,6 +629,10 @@ def distribute_tensor(
                 value = placement._partition_value(value, mesh, mesh_dim)
             else:
                 raise RuntimeError(f"unsupported placement {placement!r}")
+    if hasattr(value, "detach"):
+        value = value.detach()
+    if req_grad and hasattr(value, "requires_grad_"):
+        value.requires_grad_(True)
     return DTensor(
         value,
         mesh,

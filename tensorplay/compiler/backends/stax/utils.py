@@ -2983,6 +2983,9 @@ COLLECTIVE_OPS = OrderedSet(
         "tp.isend.default",
         "tp.irecv.default",
         "tp.batch_p2p_ops.default",
+        "tp_collectives.all_reduce.default",
+        "tp_collectives.all_gather.default",
+        "tp_collectives.reduce_scatter.default",
     ]
 )
 

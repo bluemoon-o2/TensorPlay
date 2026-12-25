@@ -432,38 +432,50 @@ def bucket_reduce_scatter(
     merge_reduce_scatter(gm, rs_buckets, mode)
 
 
+def _is_custom_collective(target: Any, expected_name: str) -> bool:
+    name = getattr(target, "_name", None) or getattr(target, "__name__", None)
+    return name == expected_name
+
+
+def _matches_tp_op(target: Any, op_name: str) -> bool:
+    try:
+        ns = getattr(tp.ops, "tp", None)
+        packet = getattr(ns, op_name, None) if ns is not None else None
+        default = getattr(packet, "default", None) if packet is not None else None
+        return default is not None and target == default
+    except AttributeError:
+        return False
+
+
 def is_all_gather_into_tensor(node: Node) -> bool:  # type: ignore[arg-type]
     return node.op == "call_function" and (
-        node.target == tp.ops.tp.all_gather_into_tensor.default
-        or node.target == tp.ops.tp.all_gather_into_tensor_out.default
+        _is_custom_collective(node.target, "tp_collectives::all_gather")
+        or _matches_tp_op(node.target, "all_gather_into_tensor")
+        or _matches_tp_op(node.target, "all_gather_into_tensor_out")
     )
 
 
 def is_reduce_scatter_tensor(node: Node) -> bool:
-    return (
-        node.op == "call_function"
-        and node.target is tp.ops.tp.reduce_scatter_tensor.default
+    return node.op == "call_function" and (
+        _is_custom_collective(node.target, "tp_collectives::reduce_scatter")
+        or _matches_tp_op(node.target, "reduce_scatter_tensor")
     )
 
 
 def is_wait_tensor(node: Node) -> bool:
-    return (
-        node.op == "call_function"
-        and node.target is tp.ops.tp.wait_tensor.default
-    )
+    return node.op == "call_function" and _matches_tp_op(node.target, "wait_tensor")
 
 
 def is_all_reduce_tensor(node: Node) -> bool:
-    return (
-        node.op == "call_function"
-        and node.target is tp.ops.tp.all_reduce.default
+    return node.op == "call_function" and (
+        _is_custom_collective(node.target, "tp_collectives::all_reduce")
+        or _matches_tp_op(node.target, "all_reduce")
     )
 
 
 def is_all_to_all_tensor(node: Node) -> bool:
-    return (
-        node.op == "call_function"
-        and node.target is tp.ops.tp.all_to_all_single.default
+    return node.op == "call_function" and _matches_tp_op(
+        node.target, "all_to_all_single"
     )
 
 

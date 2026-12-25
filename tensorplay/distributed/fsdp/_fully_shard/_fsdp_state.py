@@ -26,6 +26,16 @@ __all__ = [
 ]
 
 
+def _unwrap_local_tensor(value: Any) -> Any:
+    """Return local shard for DTensor parameters or the tensor itself otherwise."""
+    from tensorplay.graph import Proxy, capture_call
+
+    if isinstance(value, Proxy):
+        return capture_call(_unwrap_local_tensor, (value,), {})
+    to_local = getattr(value, "to_local", None)
+    return to_local() if callable(to_local) else value
+
+
 class FSDPStateContext:
     def __init__(self) -> None:
         self.states: list[FSDPState] = []
@@ -363,8 +373,99 @@ class FSDPState:
             for param in group.params
         ]
 
-    @_disable_capture
+    def _traceable_pre_forward(
+        self, module: Any, args: Any, kwargs: Any
+    ) -> tuple[Any, Any]:
+        """Functional traceable unshard path used when tracing under ``tp.compile``.
+
+        Emits functional ``tp_collectives::all_gather`` nodes (whose autograd
+        backward emits ``tp_collectives::reduce_scatter``) directly into the
+        captured graph with zero graph breaks, letting Stax ``comms.py`` and
+        ``bucketing.py`` overlap communication with compute.
+        """
+        import math
+        from tensorplay.graph._utils import suspend_capture
+        from ..._functional_collectives import all_gather_sync
+
+        with suspend_capture():
+            self._lazy_init()
+
+        saved_params: list[tuple[Any, str, Any]] = []
+        for group in self._all_param_groups():
+            mesh_info = group.mesh_info
+            shard_size = int(getattr(mesh_info, "shard_mesh_size", 1) or 1)
+            shard_pg = getattr(mesh_info, "shard_process_group", None)
+            div_factor = getattr(group, "gradient_divide_factor", None)
+            if div_factor is None:
+                div_factor = float(shard_size) if group.reduce_grads else 1.0
+            for fsdp_param in group.params:
+                owner = fsdp_param.module_info.module
+                pname = fsdp_param.module_info.param_name
+                if pname not in owner.__dict__:
+                    continue
+                traced_param = owner.__dict__[pname]
+                saved_params.append((owner, pname, traced_param))
+                local_shard = _unwrap_local_tensor(traced_param)
+                orig_size = tuple(int(d) for d in fsdp_param._orig_size)
+                orig_numel = math.prod(orig_size) if orig_size else 1
+                if shard_size > 1 and shard_pg is not None:
+                    flat_shard = local_shard.reshape(-1)
+                    dim0 = orig_size[0] if orig_size else 1
+                    row_elems = orig_numel // dim0 if dim0 > 0 else 1
+                    max_dim0 = (dim0 + shard_size - 1) // shard_size
+                    padded_shard_numel = max_dim0 * row_elems
+                    cur_numel = (
+                        math.prod(int(d) for d in fsdp_param.sharded_size)
+                        if fsdp_param.sharded_size
+                        else 0
+                    )
+                    if cur_numel < padded_shard_numel:
+                        pad = tp.zeros(
+                            (padded_shard_numel - cur_numel,),
+                            dtype=fsdp_param.orig_dtype,
+                            device=group.device,
+                        )
+                        flat_shard = tp.cat([flat_shard, pad], dim=0)
+                    gathered = all_gather_sync(
+                        flat_shard,
+                        group=shard_pg,
+                        divide_factor=float(div_factor),
+                    )
+                    if padded_shard_numel * shard_size != orig_numel:
+                        gathered = gathered.narrow(0, 0, orig_numel)
+                    unsharded = gathered.reshape(orig_size)
+                else:
+                    unsharded = local_shard.reshape(orig_size)
+                if (
+                    fsdp_param.param_dtype is not None
+                    and fsdp_param.param_dtype != fsdp_param.orig_dtype
+                ):
+                    unsharded = unsharded.to(fsdp_param.param_dtype)
+                owner.__dict__[pname] = unsharded
+        stack = getattr(self, "_traced_param_stack", None)
+        if stack is None:
+            stack = []
+            self._traced_param_stack = stack
+        stack.append(saved_params)
+        return self._cast_forward_inputs(args, kwargs)
+
+    def _traceable_post_forward(self, module: Any, input: Any, output: Any) -> Any:
+        del module, input
+        stack = getattr(self, "_traced_param_stack", None)
+        if stack:
+            for owner, pname, saved_param in reversed(stack.pop()):
+                owner.__dict__[pname] = saved_param
+        return self._cast_output_dtype(output)
+
     def _pre_forward(self, module: Any, args: Any, kwargs: Any) -> tuple[Any, Any]:
+        from tensorplay.graph import capturing
+
+        if capturing():
+            return self._traceable_pre_forward(module, args, kwargs)
+        return self._eager_pre_forward(module, args, kwargs)
+
+    @_disable_capture
+    def _eager_pre_forward(self, module: Any, args: Any, kwargs: Any) -> tuple[Any, Any]:
         if self._training_state == TrainingState.PRE_BACKWARD:
             for group in self._all_param_groups():
                 if not group.is_unsharded():
@@ -384,8 +485,15 @@ class FSDPState:
                     group._prefetch_unshard(group, "forward")
         return args, kwargs
 
-    @_disable_capture
     def _post_forward(self, module: Any, input: Any, output: Any) -> Any:
+        from tensorplay.graph import capturing
+
+        if capturing():
+            return self._traceable_post_forward(module, input, output)
+        return self._eager_post_forward(module, input, output)
+
+    @_disable_capture
+    def _eager_post_forward(self, module: Any, input: Any, output: Any) -> Any:
         if self._training_state == TrainingState.PRE_BACKWARD:
             return self._cast_output_dtype(output)
         result = output

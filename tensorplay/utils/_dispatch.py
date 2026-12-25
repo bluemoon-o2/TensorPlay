@@ -229,9 +229,18 @@ def is_traceable_wrapper_subclass(t: object) -> TypeIs[TensorWithFlatten]:
                 that require the stride info to be constructed. In most cases, this arg can be
                 safely ignored.
     """
+    if isinstance(t, type):
+        return False
     is_subclass = isinstance(t, tensorplay.Tensor) and type(t) is not tensorplay.Tensor
+    is_duck_wrapper = (
+        not is_subclass
+        and (
+            hasattr(t, "__tensorplay_function__")
+            or hasattr(t, "__tensorplay_dispatch__")
+        )
+    )
     return (
-        is_subclass
+        (is_subclass or is_duck_wrapper)
         and hasattr(t, "__tensor_flatten__")
         and hasattr(t, "__tensor_unflatten__")
     )
@@ -239,9 +248,18 @@ def is_traceable_wrapper_subclass(t: object) -> TypeIs[TensorWithFlatten]:
 
 def is_traceable_wrapper_subclass_type(t: type) -> TypeIs[type[TensorWithFlatten]]:
     """Same as above, but takes a type argument instead of an instance."""
+    if not isinstance(t, type):
+        return False
+    is_subclass = issubclass(t, tensorplay.Tensor) and t is not tensorplay.Tensor
+    is_duck_wrapper = (
+        not is_subclass
+        and (
+            hasattr(t, "__tensorplay_function__")
+            or hasattr(t, "__tensorplay_dispatch__")
+        )
+    )
     return (
-        issubclass(t, tensorplay.Tensor)
-        and t is not tensorplay.Tensor
+        (is_subclass or is_duck_wrapper)
         and hasattr(t, "__tensor_flatten__")
         and hasattr(t, "__tensor_unflatten__")
     )

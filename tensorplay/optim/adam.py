@@ -108,22 +108,25 @@ class Adam(Optimizer):
 
             state = self.state[p]
             if len(state) == 0:
-                state["step"] = tp.tensor(
-                    0.0,
-                    dtype=tp.float32,
-                    # non-fused optimizer keeps the scalar step on CPU even
-                    # when the parameter lives on CUDA.  This avoids a host
-                    # synchronization for every ordinary foreach step and is
-                    # also part of the native optimizer state contract.
-                    device=p.device
-                    if (group["capturable"] or group["fused"])
-                    else tp.device("cpu"),
-                )
-                state["exp_avg"] = _new_moments(p, _moments_dtype(p, group))
-                state["exp_avg_sq"] = _new_moments(p, state["exp_avg"].dtype)
-                if group["amsgrad"]:
-                    state["max_exp_avg_sq"] = _new_moments(
-                        p, state["exp_avg"].dtype)
+                from tensorplay.graph._utils import suspend_capture
+
+                with suspend_capture():
+                    state["step"] = tp.tensor(
+                        0.0,
+                        dtype=tp.float32,
+                        # non-fused optimizer keeps the scalar step on CPU even
+                        # when the parameter lives on CUDA.  This avoids a host
+                        # synchronization for every ordinary foreach step and is
+                        # also part of the native optimizer state contract.
+                        device=p.device
+                        if (group["capturable"] or group["fused"])
+                        else tp.device("cpu"),
+                    )
+                    state["exp_avg"] = _new_moments(p, _moments_dtype(p, group))
+                    state["exp_avg_sq"] = _new_moments(p, state["exp_avg"].dtype)
+                    if group["amsgrad"]:
+                        state["max_exp_avg_sq"] = _new_moments(
+                            p, state["exp_avg"].dtype)
 
             exp_avgs.append(state["exp_avg"])
             exp_avg_sqs.append(state["exp_avg_sq"])
@@ -211,6 +214,8 @@ def _adam_fused_layout_ready(
     device) are checked in a single native pass.
     """
     if not params or len(params) != len(grads):
+        return False
+    if tp.compiler.is_compiling():
         return False
     first_device = params[0].device
     first_dtype = params[0].dtype
@@ -393,13 +398,20 @@ def _single_tensor_adam(
             exp_avg_sq.mul_(beta2_param).add_(
                 moment_grad * moment_grad * (1 - beta2_param))
 
+        from tensorplay.graph import Proxy
+
         tensor_math = (
-            isinstance(lr_param, tp.Tensor)
-            or isinstance(beta1_param, tp.Tensor)
-            or isinstance(beta2_param, tp.Tensor)
+            isinstance(lr_param, (tp.Tensor, Proxy))
+            or isinstance(beta1_param, (tp.Tensor, Proxy))
+            or isinstance(beta2_param, (tp.Tensor, Proxy))
         )
-        if capturable or differentiable or tensor_math:
-            step = step_t if (capturable or differentiable) else _get_value(step_t)
+        compiling = tp.compiler.is_compiling()
+        if capturable or differentiable or tensor_math or compiling:
+            step = (
+                step_t
+                if (capturable or differentiable or compiling)
+                else _get_value(step_t)
+            )
             bias_correction1 = 1 - beta1_param ** step
             bias_correction2 = 1 - beta2_param ** step
             step_size = lr_param / bias_correction1
@@ -412,7 +424,7 @@ def _single_tensor_adam(
                 numerator = exp_avg_sq.sqrt()
             bias_correction2_sqrt = (
                 bias_correction2.sqrt()
-                if isinstance(bias_correction2, tp.Tensor)
+                if isinstance(bias_correction2, (tp.Tensor, Proxy))
                 else bias_correction2 ** 0.5
             )
             denom = numerator / (bias_correction2_sqrt * step_size_neg)
@@ -706,8 +718,14 @@ def _fused_adam(
             lr_dict[device] = lr.to(device=device, non_blocking=True)
             lr = lr_dict[device]
 
+        eff_device = (
+            device
+            if device is not None
+            else (device_params[0].device if device_params else None)
+        )
         host_cuda_steps = (
-            device.type == "cuda"
+            eff_device is not None
+            and eff_device.type == "cuda"
             and device_state_steps
             and device_state_steps[0].device.type == "cpu"
         )

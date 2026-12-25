@@ -268,7 +268,18 @@ def _to_dtype_if_needed(tensor: Any, dtype: Any) -> Any:
 
 
 def _cast_fp_tensor(dtype: Any, value: Any) -> Any:
-    if dtype is None or not getattr(value, "is_floating_point", lambda: False)():
+    if dtype is None:
+        return value
+    from tensorplay.graph import Proxy
+
+    if isinstance(value, Proxy):
+        val_dtype = getattr(value, "dtype", None)
+        if val_dtype is not None and not getattr(val_dtype, "is_floating_point", True):
+            return value
+        if val_dtype == dtype:
+            return value
+        return value.to(dtype=dtype)
+    if not getattr(value, "is_floating_point", lambda: False)():
         return value
     return value.to(dtype=dtype)
 

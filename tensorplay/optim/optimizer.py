@@ -113,7 +113,9 @@ required = _RequiredParameter()
 
 def _get_value(value):
     # item is significantly faster than a CPU tensor in eager mode.
-    if isinstance(value, tp.Tensor) and tp.compiler.is_compiling():
+    from tensorplay.graph import Proxy
+
+    if isinstance(value, (tp.Tensor, Proxy)) and tp.compiler.is_compiling():
         return value
     return value.item() if isinstance(value, tp.Tensor) else value
 
@@ -285,11 +287,7 @@ def _use_grad_for_differentiable(func):
                         return closure()
             else:
                 grad_closure = None
-            # The ahead-of-time backward pass does not functionalize the
-            # in-place optimizer-state mutation into the model graph, so the
-            # step runs outside the capture boundary.
-            with tp.compiler.disable_capture():
-                return func(self, grad_closure)
+            return func(self, grad_closure)
 
     return _use_grad
 

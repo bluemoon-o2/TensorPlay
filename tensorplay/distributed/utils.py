@@ -163,9 +163,10 @@ def _apply_to_tensors(fn, container):
     """Recursively apply to all tensor in different kinds of container types."""
 
     def apply(x):
+        from tensorplay.graph import Proxy
         from tensorplay.nn.parallel.scatter_gather import _is_namedtuple
 
-        if isinstance(x, tp.Tensor):
+        if isinstance(x, (tp.Tensor, Proxy)):
             return fn(x)
         elif hasattr(x, "__dataclass_fields__"):
             dc = dataclasses.replace(x)

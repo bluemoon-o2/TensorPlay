@@ -1205,16 +1205,18 @@ def batch_p2p_ops_inplace(op_list, peer_list, tag_list, tensors, group_name):
 # ---------------------------------------------------------------------------
 
 
-def all_gather_sync(tensor_input, group=None):
+def all_gather_sync(tensor_input, group=None, *, divide_factor: float = 1.0):
     """Synchronous leading-axis all-gather with the collective's tangent rule.
 
     The concatenated rank shards come back in rank order along axis 0.  This
     is the form a captured graph records: replay materializes the
     communication once per call on every rank, and the tangent rule runs the
-    sum reduce-scatter on the gradient.
+    sum (or divided) reduce-scatter on the gradient.
     """
 
-    return _all_gather_op(tensor_input, _resolve_group(group).group_name)
+    return _all_gather_op(
+        tensor_input, _resolve_group(group).group_name, float(divide_factor)
+    )
 
 
 def _all_gather_shape(input_shape, size):
@@ -1320,24 +1322,32 @@ _all_reduce_op.register_autograd(_all_reduce_backward, setup_context=_all_reduce
 
 
 @library.custom_op("tp_collectives::all_gather", mutates_args=())
-def _all_gather_op(tensor_input: tp.Tensor, group: str) -> tp.Tensor:
+def _all_gather_op(
+    tensor_input: tp.Tensor, group: str, divide_factor: float = 1.0
+) -> tp.Tensor:
+    del divide_factor
     return _all_gather_sync_impl(tensor_input, _resolve_group(group))
 
 
 @_all_gather_op.register_fake
-def _(tensor_input, group):
+def _(tensor_input, group, divide_factor=1.0):
+    del divide_factor
     shape = _all_gather_shape(tensor_input.shape, _resolve_group(group).size())
     return tp.empty(shape, dtype=tensor_input.dtype, device=tensor_input.device)
 
 
 def _group_setup(ctx, inputs, output):
     ctx.group = inputs[1]
+    ctx.divide_factor = float(inputs[2]) if len(inputs) > 2 else 1.0
 
 
 def _all_gather_backward(ctx, grad):
     # This rank's shard went to every rank; its gradient is the sum, over
     # ranks, of the slice of each gradient that shard became.
-    return _reduce_scatter_op(grad.contiguous(), ctx.group), None
+    scattered = _reduce_scatter_op(grad.contiguous(), ctx.group)
+    if ctx.divide_factor != 1.0:
+        scattered = scattered / ctx.divide_factor
+    return scattered, None, None
 
 
 _all_gather_op.register_autograd(_all_gather_backward, setup_context=_group_setup)

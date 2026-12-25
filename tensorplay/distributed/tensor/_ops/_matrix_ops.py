@@ -32,6 +32,7 @@ __all__ = [
     "bmm_single_dim_strategy",
     "baddbmm_single_dim_strategy",
     "scaled_mm_single_dim_strategy",
+    "scaled_dot_product_attention_single_dim_strategy",
     "_scaled_dot_product_flash_attention_base_strategies",
     "scaled_dot_product_flash_attention_single_dim_strategy",
     "_scaled_dot_product_flash_attention_backward_base_strategies",
@@ -518,6 +519,78 @@ def _scaled_dot_product_flash_attention_base_strategies(
             Shard(0),
         ],
     ]
+
+
+@register_single_dim_strategy(
+    "scaled_dot_product_attention", schema_info=RuntimeSchemaInfo(3)
+)
+def scaled_dot_product_attention_single_dim_strategy(
+    _op: Any,
+    args_schema: Sequence[Any],
+    kwargs_schema: dict[str, Any],
+) -> list[list[Placement | _ShardingPlaceholder | None]]:
+    """Single-dim sharding strategy for ``F.scaled_dot_product_attention``.
+
+    Supports replicated attention, batch-sharded (``Shard(0)``) data-parallel
+    attention, and head-sharded (``Shard(1)``) tensor-parallel attention,
+    including optional 2D/3D/4D ``attn_mask`` broadcasting.
+    """
+    q_meta = _meta(args_schema[0]) if args_schema else None
+    if q_meta is None:
+        raise AssertionError("scaled_dot_product_attention requires query metadata")
+    has_mask = (
+        len(args_schema) >= 4 and args_schema[3] is not None
+    ) or (kwargs_schema.get("attn_mask") is not None)
+    mask_meta = None
+    if len(args_schema) >= 4 and args_schema[3] is not None:
+        mask_meta = _meta(args_schema[3])
+    elif kwargs_schema.get("attn_mask") is not None:
+        mask_meta = _meta(kwargs_schema["attn_mask"])
+
+    def _mask_placement(dim: int) -> Placement | _ShardingPlaceholder:
+        if mask_meta is None:
+            return Replicate()
+        rank = len(mask_meta.shape)
+        offset = len(q_meta.shape) - rank
+        mask_dim = dim - offset
+        if 0 <= mask_dim < rank and mask_meta.shape[mask_dim] == q_meta.shape[dim]:
+            return _ShardingPlaceholder(mask_dim)
+        return Replicate()
+
+    strategies: list[list[Placement | _ShardingPlaceholder | None]] = []
+    if has_mask:
+        strategies.append([Replicate(), Replicate(), Replicate(), Replicate(), Replicate()])
+        if len(q_meta.shape) >= 4:
+            strategies.append([
+                _ShardingPlaceholder(1),
+                _ShardingPlaceholder(1),
+                _ShardingPlaceholder(1),
+                _ShardingPlaceholder(1),
+                _mask_placement(1),
+            ])
+            strategies.append([
+                _ShardingPlaceholder(0),
+                _ShardingPlaceholder(0),
+                _ShardingPlaceholder(0),
+                _ShardingPlaceholder(0),
+                _mask_placement(0),
+            ])
+    else:
+        strategies.append([Replicate(), Replicate(), Replicate(), Replicate()])
+        if len(q_meta.shape) >= 4:
+            strategies.append([
+                _ShardingPlaceholder(1),
+                _ShardingPlaceholder(1),
+                _ShardingPlaceholder(1),
+                _ShardingPlaceholder(1),
+            ])
+            strategies.append([
+                _ShardingPlaceholder(0),
+                _ShardingPlaceholder(0),
+                _ShardingPlaceholder(0),
+                _ShardingPlaceholder(0),
+            ])
+    return strategies
 
 
 @register_single_dim_strategy(

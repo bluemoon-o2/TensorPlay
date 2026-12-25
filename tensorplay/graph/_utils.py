@@ -131,6 +131,19 @@ def get_active_tracer() -> Any:
     return _active_tracer.get()
 
 
+@contextmanager
+def suspend_capture() -> Any:
+    """Temporarily run eager setup without recording ops into an active trace."""
+
+    t_tracer = _active_tracer.set(None)
+    t_sample = _executing_sample.set(True)
+    try:
+        yield
+    finally:
+        _executing_sample.reset(t_sample)
+        _active_tracer.reset(t_tracer)
+
+
 #: Callables a captured region must not absorb.  The map holds the callable
 #: itself alongside its id so an id freed by a collected object cannot be
 #: mistaken for a registered one.  A region that reaches one of these raises

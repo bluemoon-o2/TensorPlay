@@ -540,6 +540,21 @@ def compile(
         normalized_dynamic_shapes = shape_spec
         dynamic = True
 
+    opt_wrapped = _maybe_compile_optimizer_step(
+        model,
+        fullgraph=fullgraph,
+        backend=backend,
+        dynamic=None if shape_spec is not None else dynamic,
+        mode=mode,
+        options=options,
+        name=name,
+        recompile_limit=recompile_limit,
+        strict_native=strict_native,
+        dynamic_shapes=shape_spec,
+    )
+    if opt_wrapped is not None:
+        return opt_wrapped
+
     lifted = _lift_free_tensors(model)
     if lifted is not None:
         program, read_free = lifted
@@ -2112,6 +2127,313 @@ def _module_state_slots(modules: list[Any]) -> list[tuple[Any, str, str, str]]:
                     label = ".".join(p for p in (str(index), qualname, name) if p)
                     slots.append((module, table, name, label))
     return slots
+
+
+def _make_fixed_arity_wrapper(num_args: int, body: Callable[[tuple[Any, ...]], Any]) -> Callable[..., Any]:
+    arg_names = ", ".join(f"a{i}" for i in range(num_args))
+    ns: dict[str, Any] = {"_body": body}
+    exec(f"def _opt_kernel({arg_names}):\n    return _body(({arg_names}{',' if num_args == 1 else ''}))\n", ns)
+    return ns["_opt_kernel"]
+
+
+class _CompiledOptimizerStep:
+    """Compile an ``Optimizer.step`` bound method by lifting live params/grads/states."""
+
+    def __init__(
+        self,
+        opt: Any,
+        original: Callable[..., Any],
+        compile_kwargs: dict[str, Any],
+    ) -> None:
+        self._opt = opt
+        self._original = original
+        self._compile_kwargs = dict(compile_kwargs)
+        self._cache: dict[Any, Callable[..., Any]] = {}
+        self.__name__ = getattr(original, "__name__", "step")
+        self.__qualname__ = getattr(original, "__qualname__", "Optimizer.step")
+        self.__doc__ = getattr(original, "__doc__", None)
+        self._tensorplay_compiled = True
+
+    def _run_adam_family(self, opt: Any) -> None:
+        import tensorplay as tp
+        from tensorplay.optim.adam import adam as _adam_fn
+
+        differentiable = bool(opt.defaults.get("differentiable", False))
+        for gidx, group in enumerate(opt.param_groups):
+            params: list[Any] = []
+            grads: list[Any] = []
+            exp_avgs: list[Any] = []
+            exp_avg_sqs: list[Any] = []
+            max_exp_avg_sqs: list[Any] = []
+            state_steps: list[Any] = []
+            has_complex = opt._init_group(
+                group,
+                params,
+                grads,
+                exp_avgs,
+                exp_avg_sqs,
+                max_exp_avg_sqs,
+                state_steps,
+            )
+            if not params:
+                continue
+            amsgrad = bool(group["amsgrad"])
+            beta1, beta2 = group["betas"]
+            lr = group["lr"]
+            lr_is_tensor = isinstance(lr, tp.Tensor)
+            # Build a cache key over non-tensor hyperparams and counts; tensor
+            # shapes/dtypes/devices are guarded by the inner compiled callable.
+            n = len(params)
+            key = (
+                "adam",
+                gidx,
+                n,
+                amsgrad,
+                has_complex,
+                float(beta1) if not isinstance(beta1, tp.Tensor) else "tensor",
+                float(beta2) if not isinstance(beta2, tp.Tensor) else "tensor",
+                "tensor" if lr_is_tensor else float(lr),
+                float(group["weight_decay"]),
+                float(group["eps"]),
+                bool(group["maximize"]),
+                group["foreach"],
+                bool(group["capturable"]),
+                differentiable,
+                group["fused"],
+                bool(group.get("decoupled_weight_decay", False)),
+            )
+            compiled_kernel = self._cache.get(key)
+            if compiled_kernel is None:
+                _amsgrad = amsgrad
+                _has_complex = has_complex
+                _beta1 = beta1
+                _beta2 = beta2
+                _lr_const = None if lr_is_tensor else lr
+                _wd = group["weight_decay"]
+                _eps = group["eps"]
+                _maximize = bool(group["maximize"])
+                _foreach = group["foreach"]
+                _capturable = bool(group["capturable"])
+                _fused = group["fused"]
+                _decoupled = bool(group.get("decoupled_weight_decay", False))
+                _n = n
+
+                def _body(flat: tuple[Any, ...]) -> Any:
+                    idx = 0
+                    p_l = list(flat[idx : idx + _n]); idx += _n
+                    g_l = list(flat[idx : idx + _n]); idx += _n
+                    ea_l = list(flat[idx : idx + _n]); idx += _n
+                    eas_l = list(flat[idx : idx + _n]); idx += _n
+                    if _amsgrad:
+                        meas_l = list(flat[idx : idx + _n]); idx += _n
+                    else:
+                        meas_l = []
+                    st_l = list(flat[idx : idx + _n]); idx += _n
+                    cur_lr = flat[idx] if _lr_const is None else _lr_const
+                    with tp.set_grad_enabled(differentiable):
+                        _adam_fn(
+                            p_l,
+                            g_l,
+                            ea_l,
+                            eas_l,
+                            meas_l,
+                            st_l,
+                            amsgrad=_amsgrad,
+                            has_complex=_has_complex,
+                            beta1=_beta1,
+                            beta2=_beta2,
+                            lr=cur_lr,
+                            weight_decay=_wd,
+                            eps=_eps,
+                            maximize=_maximize,
+                            foreach=_foreach,
+                            capturable=_capturable,
+                            differentiable=differentiable,
+                            fused=_fused,
+                            grad_scale=getattr(opt, "grad_scale", None),
+                            found_inf=getattr(opt, "found_inf", None),
+                            decoupled_weight_decay=_decoupled,
+                        )
+                    return p_l[0]
+
+                total_args = _n * (6 if _amsgrad else 5) + (1 if lr_is_tensor else 0)
+                compiled_kernel = compile(
+                    _make_fixed_arity_wrapper(total_args, _body),
+                    **self._compile_kwargs,
+                )
+                self._cache[key] = compiled_kernel
+
+            flat_args: list[Any] = [
+                *params,
+                *grads,
+                *exp_avgs,
+                *exp_avg_sqs,
+                *(max_exp_avg_sqs if amsgrad else []),
+                *state_steps,
+                *([lr] if lr_is_tensor else []),
+            ]
+            with tp.set_grad_enabled(differentiable):
+                compiled_kernel(*flat_args)
+
+    def _run_sgd(self, opt: Any) -> bool:
+        import tensorplay as tp
+        from tensorplay.optim.sgd import sgd as _sgd_fn
+
+        # On step 0 with momentum != 0, SGD initializes momentum_buffer from
+        # grad; run that first step eagerly so every compiled call sees a
+        # stable, already-allocated momentum_buffer list.
+        for group in opt.param_groups:
+            if group["momentum"] != 0:
+                for p in group["params"]:
+                    if p.grad is not None and opt.state[p].get("momentum_buffer") is None:
+                        return False
+
+        differentiable = bool(opt.defaults.get("differentiable", False))
+        for gidx, group in enumerate(opt.param_groups):
+            params: list[Any] = []
+            grads: list[Any] = []
+            moms: list[Any] = []
+            has_sparse = opt._init_group(group, params, grads, moms)
+            if not params:
+                continue
+            if has_sparse:
+                return False
+            has_mom = group["momentum"] != 0
+            lr = group["lr"]
+            lr_is_tensor = isinstance(lr, tp.Tensor)
+            n = len(params)
+            key = (
+                "sgd",
+                gidx,
+                n,
+                has_mom,
+                "tensor" if lr_is_tensor else float(lr),
+                float(group["weight_decay"]),
+                float(group["momentum"]),
+                float(group["dampening"]),
+                bool(group["nesterov"]),
+                bool(group["maximize"]),
+                group["foreach"],
+                differentiable,
+                bool(group.get("fused", False)),
+            )
+            compiled_kernel = self._cache.get(key)
+            if compiled_kernel is None:
+                _has_mom = has_mom
+                _lr_const = None if lr_is_tensor else lr
+                _wd = group["weight_decay"]
+                _mom = group["momentum"]
+                _damp = group["dampening"]
+                _nest = bool(group["nesterov"])
+                _max = bool(group["maximize"])
+                _foreach = group["foreach"]
+                _fused = bool(group.get("fused", False))
+                _n = n
+
+                def _body(flat: tuple[Any, ...]) -> Any:
+                    idx = 0
+                    p_l = list(flat[idx : idx + _n]); idx += _n
+                    g_l = list(flat[idx : idx + _n]); idx += _n
+                    m_l = list(flat[idx : idx + _n]) if _has_mom else [None] * _n
+                    if _has_mom:
+                        idx += _n
+                    cur_lr = flat[idx] if _lr_const is None else _lr_const
+                    with tp.set_grad_enabled(differentiable):
+                        _sgd_fn(
+                            p_l,
+                            g_l,
+                            m_l,
+                            weight_decay=_wd,
+                            momentum=_mom,
+                            lr=cur_lr,
+                            dampening=_damp,
+                            nesterov=_nest,
+                            maximize=_max,
+                            has_sparse_grad=False,
+                            foreach=_foreach,
+                            differentiable=differentiable,
+                            fused=_fused,
+                            grad_scale=getattr(opt, "grad_scale", None),
+                            found_inf=getattr(opt, "found_inf", None),
+                        )
+                    return p_l[0]
+
+                total_args = _n * (3 if _has_mom else 2) + (1 if lr_is_tensor else 0)
+                compiled_kernel = compile(
+                    _make_fixed_arity_wrapper(total_args, _body),
+                    **self._compile_kwargs,
+                )
+                self._cache[key] = compiled_kernel
+
+            flat_args: list[Any] = [
+                *params,
+                *grads,
+                *(moms if has_mom else []),
+                *([lr] if lr_is_tensor else []),
+            ]
+            with tp.set_grad_enabled(differentiable):
+                compiled_kernel(*flat_args)
+        return True
+
+    def __call__(self, closure: Any = None) -> Any:
+        import tensorplay as tp
+        from tensorplay.optim.adam import Adam
+        from tensorplay.optim.sgd import SGD
+        from tensorplay.optim.optimizer import (
+            _global_optimizer_post_hooks,
+            _global_optimizer_pre_hooks,
+        )
+
+        opt = self._opt
+        loss = None
+        if closure is not None:
+            with tp.enable_grad():
+                loss = closure()
+
+        args: tuple[Any, ...] = ()
+        kwargs: dict[str, Any] = {}
+        for pre_hook in (
+            *_global_optimizer_pre_hooks.values(),
+            *opt._optimizer_step_pre_hooks.values(),
+        ):
+            res = pre_hook(opt, args, kwargs)
+            if res is not None:
+                args, kwargs = res
+
+        if isinstance(opt, Adam):
+            self._run_adam_family(opt)
+        elif isinstance(opt, SGD):
+            if not self._run_sgd(opt):
+                return self._original(None)
+        else:
+            return self._original(None)
+
+        for post_hook in (
+            *opt._optimizer_step_post_hooks.values(),
+            *_global_optimizer_post_hooks.values(),
+        ):
+            post_hook(opt, args, kwargs)
+        return loss
+
+
+def _maybe_compile_optimizer_step(
+    model: Callable[..., Any],
+    **compile_kwargs: Any,
+) -> Callable[..., Any] | None:
+    if not inspect.ismethod(model):
+        return None
+    if getattr(model, "__name__", None) != "step":
+        return None
+    owner = getattr(model, "__self__", None)
+    if owner is None:
+        return None
+    try:
+        from tensorplay.optim.optimizer import Optimizer
+    except Exception:
+        return None
+    if not isinstance(owner, Optimizer):
+        return None
+    return _CompiledOptimizerStep(owner, model, compile_kwargs)
 
 
 def _lift_free_tensors(

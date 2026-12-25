@@ -686,6 +686,10 @@ class Proxy:
         if not index:
             # Asked with no argument the answer is every extent, as the value
             # itself answers it: a traced program compares and unpacks it.
+            # Storage objects expose ``size()`` without a ``shape`` attribute.
+            sample = self._sample()
+            if sample is not None and not hasattr(sample, "shape") and callable(getattr(sample, "size", None)):
+                return sample.size()
             return self._property("shape")
         if len(index) > 1:
             raise TypeError(f"size() takes at most 1 argument, got {len(index)}")

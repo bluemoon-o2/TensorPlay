@@ -445,6 +445,8 @@ def _adagrad_fused_layout_ready(params, grads, state_sums, state_steps):
         return False
     if first_dtype not in (tp.float16, tp.bfloat16, tp.float32, tp.float64):
         return False
+    if tp.compiler.is_compiling():
+        return False
     return tp._C._foreach_fast_path_ready([params, grads, state_sums], [], False)
 
 
