@@ -11,6 +11,7 @@
 #include <cstdint>
 #include "Tensor.h"
 #include "Edge.h"
+#include "ForwardGrad.h"
 #include "Node.h"
 #include "InputBuffer.h"
 #include "PythonDispatchModeTLS.h"
@@ -48,6 +49,8 @@ struct GraphTask {
         ::tensorplay::impl::DispatchModeTLS::get_state();
     ::tensorplay::transform::TransformState transform_state_ =
         ::tensorplay::transform::get_transform_state();
+    ForwardADLevel::ThreadState forward_ad_state_ =
+        ForwardADLevel::get_thread_state();
 
     // Monotonic id for TP_ENGINE_TRACE correlation across concurrent or
     // nested graphs. Zero cost when tracing is off.

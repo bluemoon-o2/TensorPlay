@@ -485,9 +485,11 @@ def _emit_fw_derivative_block(lines, f, dv, native_op_names):
     tensor_syms.add('result')
     rendered = render_formula(dv.fw_formulas['result'], tensor_syms, set(),
                               frozenset(), native_op_names)
-    # With the tangents read, the formula's own ops carry none: a tangent of
-    # a tangent at one level is not supported, and a bare input is a dual.
-    lines.append('        tensorplay::tpx::impl::FwGradSuspend __tp_fw_formula;')
+    # With the tangents read, hide the current top level while evaluating the
+    # formula: at single nesting depth this turns off tangent reads so a
+    # tangent never carries a tangent at the same level; under nested levels
+    # outer tangents remain active and propagate into the inner tangent.
+    lines.append('        tensorplay::tpx::impl::ScopedHideTopForwardLevel __tp_fw_formula;')
     lines.append(f'        result_new_fw_grad_opt = {rendered};')
     lines.append('    }')
 
@@ -583,18 +585,221 @@ def _fw_plan(f: NativeFunction, dv: OpDerivatives | None,
     return 'refuse', diff, None
 
 
-def _fw_tangent_condition(args) -> str:
+def _fw_level_checks(args, level_expr: str) -> str:
     checks = []
     for a in args:
         if a.type.is_list and a.type.is_opt:
             checks.append(f'({a.name}.has_value() && '
-                          f'tensorplay::tpx::impl::any_fw_grad_defined(*{a.name}, /* level */ 0))')
+                          f'tensorplay::tpx::impl::any_fw_grad_defined(*{a.name}, {level_expr}))')
         elif a.type.is_list:
-            checks.append(f'tensorplay::tpx::impl::any_fw_grad_defined({a.name}, /* level */ 0)')
+            checks.append(f'tensorplay::tpx::impl::any_fw_grad_defined({a.name}, {level_expr})')
         else:
-            checks.append(f'tensorplay::tpx::impl::is_fw_grad_defined({a.name}, /* level */ 0)')
-    return ('tensorplay::tpx::ForwardADLevel::has_any_level() && ('
-            + ' || '.join(checks) + ')')
+            checks.append(f'tensorplay::tpx::impl::is_fw_grad_defined({a.name}, {level_expr})')
+    return ' || '.join(checks)
+
+
+def _fw_any_active_checks(args) -> str:
+    checks = []
+    for a in args:
+        if a.type.is_list and a.type.is_opt:
+            checks.append(f'({a.name}.has_value() && '
+                          f'tensorplay::tpx::impl::any_active_fw_grad_defined(*{a.name}))')
+        elif a.type.is_list:
+            checks.append(f'tensorplay::tpx::impl::any_active_fw_grad_defined({a.name})')
+        else:
+            checks.append(f'tensorplay::tpx::impl::is_any_active_fw_grad_defined({a.name})')
+    return ' || '.join(checks)
+
+
+def _fw_tangent_condition(args, plan: str | None = None) -> str:
+    if plan in ('inplace', 'inplace_view'):
+        return ('tensorplay::tpx::ForwardADLevel::has_any_level() && ('
+                + _fw_any_active_checks(args) + ')')
+    return ('__tp_fw_level_i64 >= 0 && ('
+            + _fw_level_checks(args, '__tp_fw_level') + ')')
+
+
+def _emit_fw_multilevel_peel(lines, f, dv, plan, args, native_op_names):
+    """Under nested forward AD (visible_level_count() > 1), peel the
+    innermost visible level by delegating primal evaluation to a recursive
+    call with that level hidden, then computing and attaching the innermost
+    level's tangent under the same hidden scope so outer-level tangents
+    propagate into higher-order forward derivatives."""
+    if plan is None or plan in ('inplace', 'inplace_view'):
+        return
+    if f.mutable_args:
+        return
+    ret_void = cpp_return_type(f) == 'void'
+    raw_args = ', '.join(a.name for a in f.args)
+    lines.append('    if (tensorplay::tpx::ForwardADLevel::visible_level_count() > 1) {')
+    lines.append('        const uint64_t __tp_top_lvl = static_cast<uint64_t>('
+                 'tensorplay::tpx::ForwardADLevel::current_level());')
+    lines.append(f'        const bool __tp_top_active = ({_fw_level_checks(args, "__tp_top_lvl")});')
+    if plan in _FW_REFUSALS:
+        lines.append('        if (__tp_top_active) {')
+        lines.append(f'            tensorplay::tpx::impl::refuse_forward_ad("{f.func_name}", '
+                     f'{"true" if plan == "refuse_out" else "false"});')
+        lines.append('        }')
+        lines.append('        tensorplay::tpx::impl::ScopedHideTopForwardLevel __tp_peel;')
+        if ret_void:
+            lines.append(f'        ::tensorplay::tpx::ops::{f.cpp_name}({raw_args});')
+            lines.append('        return;')
+        else:
+            lines.append(f'        return ::tensorplay::tpx::ops::{f.cpp_name}({raw_args});')
+        lines.append('    }')
+        return
+    lines.append('        if (!__tp_top_active) {')
+    lines.append('            tensorplay::tpx::impl::ScopedHideTopForwardLevel __tp_peel;')
+    if ret_void:
+        lines.append(f'            ::tensorplay::tpx::ops::{f.cpp_name}({raw_args});')
+        lines.append('            return;')
+    else:
+        lines.append(f'            return ::tensorplay::tpx::ops::{f.cpp_name}({raw_args});')
+    lines.append('        }')
+    if plan == 'formula':
+        for n in dv.fw_required_tangent:
+            lines.append(
+                f'        auto {n}_t_raw = '
+                f'tensorplay::tpx::impl::to_non_opt_fw_grad({n});')
+            lines.append(
+                f'        auto {n}_t = ({n}_t_raw.defined() || !{n}.defined()) '
+                f'? {n}_t_raw : tensorplay::tpx::ops::zeros_like({n});')
+        for n in dv.fw_required_primal:
+            lines.append(
+                f'        auto {n}_p = '
+                f'tensorplay::tpx::impl::to_non_opt_primal({n});')
+        primal_call_args = []
+        for a in f.args:
+            if a.name in dv.fw_required_primal:
+                primal_call_args.append(f'{a.name}_p')
+            elif a.type.is_tensor_like:
+                lines.append(
+                    f'        auto __tp_p_{a.name} = '
+                    f'tensorplay::tpx::impl::strip_top_fw_level({a.name});')
+                primal_call_args.append(f'__tp_p_{a.name}')
+            else:
+                primal_call_args.append(a.name)
+        tensor_syms = {a.name for a in f.args if a.type.is_tensor_like}
+        tensor_syms |= {f'{n}_t' for n in dv.fw_required_tangent}
+        tensor_syms |= {f'{n}_p' for n in dv.fw_required_primal}
+        tensor_syms.add('result')
+        rendered = render_formula(dv.fw_formulas['result'], tensor_syms, set(),
+                                  frozenset(), native_op_names)
+        lines.append('        Tensor result;')
+        lines.append('        Tensor __tp_top_t;')
+        lines.append('        {')
+        lines.append('            tensorplay::tpx::impl::ScopedHideTopForwardLevel __tp_peel;')
+        lines.append(f'            result = ::tensorplay::tpx::ops::{f.cpp_name}({", ".join(primal_call_args)});')
+        lines.append(f'            __tp_top_t = {rendered};')
+        lines.append('        }')
+        lines.append('        if (__tp_top_t.defined() && result.defined()) {')
+        lines.append('            tensorplay::tpx::impl::set_fw_grad(result, __tp_top_t, __tp_top_lvl, /* is_inplace_op */ false);')
+        lines.append('        }')
+        lines.append('        return result;')
+    elif plan == 'view':
+        base = f.args[0].name
+        lines.append(f'        const Tensor __tp_base_t = tensorplay::tpx::impl::fw_grad({base}, __tp_top_lvl);')
+        primal_call_args = []
+        tangent_call_args = []
+        for a in f.args:
+            if a.name == base:
+                lines.append(f'        auto __tp_p_{a.name} = tensorplay::tpx::impl::strip_top_fw_level({a.name});')
+                primal_call_args.append(f'__tp_p_{a.name}')
+                tangent_call_args.append('__tp_base_t')
+            elif a.type.is_tensor_like:
+                lines.append(f'        auto __tp_p_{a.name} = tensorplay::tpx::impl::strip_top_fw_level({a.name});')
+                primal_call_args.append(f'__tp_p_{a.name}')
+                tangent_call_args.append(f'__tp_p_{a.name}')
+            else:
+                primal_call_args.append(a.name)
+                tangent_call_args.append(a.name)
+        kind = f.cpp_return_kind
+        lines.append(f'        {cpp_return_type(f)} __tp_res;')
+        lines.append(f'        {cpp_return_type(f)} __tp_res_t;')
+        lines.append('        {')
+        lines.append('            tensorplay::tpx::impl::ScopedHideTopForwardLevel __tp_peel;')
+        lines.append(f'            __tp_res = ::tensorplay::tpx::ops::{f.cpp_name}({", ".join(primal_call_args)});')
+        lines.append(f'            __tp_res_t = ::tensorplay::tpx::ops::{f.cpp_name}({", ".join(tangent_call_args)});')
+        lines.append('        }')
+        if kind == 'list':
+            lines.append('        for (size_t __tp_i = 0; __tp_i < __tp_res_t.size() && __tp_i < __tp_res.size(); ++__tp_i) {')
+            lines.append('            tensorplay::tpx::impl::set_output_fw_grad(__tp_res[__tp_i], __tp_res_t[__tp_i], __tp_top_lvl);')
+            lines.append('        }')
+        else:
+            lines.append('        tensorplay::tpx::impl::set_output_fw_grad(__tp_res, __tp_res_t, __tp_top_lvl);')
+        lines.append('        return __tp_res;')
+    elif plan == 'rerun':
+        kind = f.cpp_return_kind
+        random = _fw_draws_random(f)
+        if random:
+            gen = next((a.name for a in f.args if a.type.kind == 'Generator'), None)
+            lines.append('        std::vector<Tensor> __tp_fw_devices;')
+            for a in f.args:
+                if a.type.is_tensor_like and not (a.type.is_list and a.type.is_opt):
+                    lines.append('        ' + _fw_pack('__tp_fw_devices', a))
+            lines.append(f'        tensorplay::tpx::impl::RandomReplay __tp_fw_rng(__tp_fw_devices, {gen or "std::nullopt"});')
+        primal_call_args = []
+        for a in f.args:
+            if a.type.is_tensor_like:
+                lines.append(f'        auto __tp_p_{a.name} = tensorplay::tpx::impl::strip_top_fw_level({a.name});')
+                primal_call_args.append(f'__tp_p_{a.name}')
+            else:
+                primal_call_args.append(a.name)
+        lines.append(f'        {cpp_return_type(f)} __tp_res;')
+        lines.append('        {')
+        lines.append('            tensorplay::tpx::impl::ScopedHideTopForwardLevel __tp_peel;')
+        lines.append(f'            __tp_res = ::tensorplay::tpx::ops::{f.cpp_name}({", ".join(primal_call_args)});')
+        lines.append('        }')
+        names = {a.name for a in args}
+        lines.append('        std::vector<Tensor> __tp_fw_in;')
+        call_args = []
+        for a in f.args:
+            if a.name not in names:
+                call_args.append(a.name)
+                continue
+            lines.append(f'        const size_t __tp_at_{a.name} = __tp_fw_in.size();')
+            lines.append('        ' + _fw_pack('__tp_fw_in', a))
+            if a.type.is_list and a.type.list_elem_opt:
+                call_args.append(f'tensorplay::tpx::impl::optional_tensors_from('
+                                 f'__tp_p, __tp_at_{a.name}, {a.name}.size())')
+            elif a.type.is_list:
+                call_args.append(f'tensorplay::tpx::impl::tensors_from('
+                                 f'__tp_p, __tp_at_{a.name}, {a.name}.size())')
+            elif a.type.is_opt:
+                call_args.append(f'tensorplay::tpx::impl::optional_from(__tp_p[__tp_at_{a.name}])')
+            else:
+                call_args.append(f'__tp_p[__tp_at_{a.name}]')
+        call = f'::tensorplay::tpx::ops::{f.cpp_name}({", ".join(call_args)})'
+        if kind == 'value':
+            body = f'return {{{call}}};'
+        elif kind == 'list':
+            body = f'return {call};'
+        else:
+            elems = [f'std::get<{i}>(__tp_r)' if t == 'Tensor' else 'Tensor()'
+                     for i, t in enumerate(tuple_element_cpp_types(f))]
+            body = f'auto __tp_r = {call}; return {{{", ".join(elems)}}};'
+        if random:
+            body = f'return __tp_fw_rng.run([&]() -> std::vector<Tensor> {{ {body} }});'
+        lines.append('        std::vector<Tensor> __tp_fw_tangents = tensorplay::tpx::impl::fw_grads_from_backward(')
+        lines.append(f'            "{f.func_name}", __tp_fw_in,')
+        lines.append('            [&](const std::vector<Tensor>& __tp_p) -> std::vector<Tensor> {')
+        lines.append(f'                {body}')
+        lines.append('            });')
+        if kind == 'value':
+            lines.append('        if (!__tp_fw_tangents.empty()) '
+                         'tensorplay::tpx::impl::set_output_fw_grad(__tp_res, __tp_fw_tangents[0], __tp_top_lvl);')
+        elif kind == 'list':
+            lines.append('        for (size_t __tp_i = 0; __tp_i < __tp_fw_tangents.size() && __tp_i < __tp_res.size(); ++__tp_i) {')
+            lines.append('            tensorplay::tpx::impl::set_output_fw_grad(__tp_res[__tp_i], __tp_fw_tangents[__tp_i], __tp_top_lvl);')
+            lines.append('        }')
+        else:
+            for i, tt in enumerate(tuple_element_cpp_types(f)):
+                if tt == 'Tensor':
+                    lines.append(
+                        f'        if (__tp_fw_tangents.size() > {i}) '
+                        f'tensorplay::tpx::impl::set_output_fw_grad(std::get<{i}>(__tp_res), __tp_fw_tangents[{i}], __tp_top_lvl);')
+        lines.append('        return __tp_res;')
+    lines.append('    }')
 
 
 def _fw_pack(vec: str, a) -> str:
@@ -611,7 +816,10 @@ def _emit_fw_pre_core(lines, f, plan, args, twin):
     tangent reads go off while the kernel runs."""
     if plan is None:
         return
-    lines.append(f'    const bool __tp_fw_active = {_fw_tangent_condition(args)};')
+    if plan not in ('inplace', 'inplace_view'):
+        lines.append('    const int64_t __tp_fw_level_i64 = tensorplay::tpx::ForwardADLevel::current_level();')
+        lines.append('    const uint64_t __tp_fw_level = __tp_fw_level_i64 >= 0 ? static_cast<uint64_t>(__tp_fw_level_i64) : 0;')
+    lines.append(f'    const bool __tp_fw_active = {_fw_tangent_condition(args, plan)};')
     if plan in _FW_REFUSALS:
         lines.append('    if (__tp_fw_active) {')
         lines.append(f'        tensorplay::tpx::impl::refuse_forward_ad("{f.func_name}", '
@@ -635,18 +843,27 @@ def _emit_fw_pre_core(lines, f, plan, args, twin):
         if random:
             call = (f'__tp_fw_rng->run([&]() -> std::vector<Tensor> {{ '
                     f'return {{{call}}}; }})[0]')
-        lines.append('    Tensor __tp_fw_inplace;')
+        lines.append('    std::vector<std::pair<uint64_t, Tensor>> __tp_fw_inplace;')
         lines.append('    if (__tp_fw_active) {')
-        lines.append(f'        __tp_fw_inplace = tensorplay::tpx::impl::fw_grad({call}, 0);')
+        lines.append(f'        Tensor __tp_fw_twin_res = {call};')
+        lines.append('        for (uint64_t __tp_lvl : tensorplay::tpx::ForwardADLevel::active_levels()) {')
+        lines.append('            Tensor __tp_t = tensorplay::tpx::impl::fw_grad(__tp_fw_twin_res, __tp_lvl);')
         # A twin whose output takes no tangent (a comparison) leaves the
-        # updated values independent of every tangent.
-        lines.append('        if (!__tp_fw_inplace.defined()) '
-                     f'__tp_fw_inplace = tensorplay::tpx::ops::zeros_like({f.args[0].name});')
+        # updated values independent of every tangent at that level.
+        lines.append('            if (!__tp_t.defined() && '
+                     f'tensorplay::tpx::impl::is_fw_grad_defined({f.args[0].name}, __tp_lvl)) '
+                     f'__tp_t = tensorplay::tpx::ops::zeros_like({f.args[0].name});')
+        lines.append('            if (__tp_t.defined()) __tp_fw_inplace.emplace_back(__tp_lvl, std::move(__tp_t));')
+        lines.append('        }')
         lines.append('    }')
     elif plan == 'inplace_view':
-        lines.append('    Tensor __tp_fw_self_t;')
-        lines.append(f'    if (__tp_fw_active) __tp_fw_self_t = '
-                     f'tensorplay::tpx::impl::fw_grad({f.args[0].name}, 0);')
+        lines.append('    std::vector<std::pair<uint64_t, Tensor>> __tp_fw_self_ts;')
+        lines.append('    if (__tp_fw_active) {')
+        lines.append('        for (uint64_t __tp_lvl : tensorplay::tpx::ForwardADLevel::active_levels()) {')
+        lines.append(f'            Tensor __tp_t = tensorplay::tpx::impl::fw_grad({f.args[0].name}, __tp_lvl);')
+        lines.append('            if (__tp_t.defined()) __tp_fw_self_ts.emplace_back(__tp_lvl, std::move(__tp_t));')
+        lines.append('        }')
+        lines.append('    }')
     lines.append('    std::optional<tensorplay::tpx::impl::FwGradSuspend> __tp_fw_off;')
     lines.append('    if (__tp_fw_active) __tp_fw_off.emplace();')
 
@@ -666,7 +883,7 @@ def _emit_fw_post_core(lines, f, plan, args, twin):
                 + ', '.join('__tp_fw_base_t' if a.name == base else a.name for a in f.args)
                 + ')')
         lines.append(f'        const Tensor __tp_fw_base_t = '
-                     f'tensorplay::tpx::impl::fw_grad({base}, 0);')
+                     f'tensorplay::tpx::impl::fw_grad({base}, __tp_fw_level);')
         lines.append(f'        __tp_fw_tangents = {call};' if kind == 'list'
                      else f'        __tp_fw_tangents = {{{call}}};')
         lines.append('    }')
@@ -716,18 +933,17 @@ def _emit_fw_setters(lines, f, plan):
     kind = f.cpp_return_kind
     if plan == 'formula':
         lines.append('    if (result_new_fw_grad_opt.has_value() && result_new_fw_grad_opt.value().defined() && result.defined()) {')
-        lines.append('        // The hardcoded 0 here tracks the single supported forward level.')
-        lines.append('        tensorplay::tpx::impl::set_fw_grad(result, result_new_fw_grad_opt.value(), /* level */ 0, /* is_inplace_op */ false);')
+        lines.append('        tensorplay::tpx::impl::set_fw_grad(result, result_new_fw_grad_opt.value(), __tp_fw_level, /* is_inplace_op */ false);')
         lines.append('    }')
     elif plan in ('view', 'rerun'):
         if kind == 'value':
             lines.append('    if (!__tp_fw_tangents.empty()) '
-                         'tensorplay::tpx::impl::set_output_fw_grad(result, __tp_fw_tangents[0]);')
+                         'tensorplay::tpx::impl::set_output_fw_grad(result, __tp_fw_tangents[0], __tp_fw_level);')
         elif kind == 'list':
             lines.append('    for (size_t __tp_i = 0; __tp_i < __tp_fw_tangents.size() '
                          '&& __tp_i < core_result.size(); ++__tp_i) {')
             lines.append('        tensorplay::tpx::impl::set_output_fw_grad('
-                         'core_result[__tp_i], __tp_fw_tangents[__tp_i]);')
+                         'core_result[__tp_i], __tp_fw_tangents[__tp_i], __tp_fw_level);')
             lines.append('    }')
         else:
             for i, tt in enumerate(tuple_element_cpp_types(f)):
@@ -735,14 +951,17 @@ def _emit_fw_setters(lines, f, plan):
                     lines.append(
                         f'    if (__tp_fw_tangents.size() > {i}) '
                         'tensorplay::tpx::impl::set_output_fw_grad('
-                        f'std::get<{i}>(core_result), __tp_fw_tangents[{i}]);')
+                        f'std::get<{i}>(core_result), __tp_fw_tangents[{i}], __tp_fw_level);')
     elif plan == 'inplace':
-        lines.append(f'    tensorplay::tpx::impl::set_inplace_fw_grad({f.args[0].name}, __tp_fw_inplace);')
+        lines.append('    for (const auto& [__tp_lvl, __tp_t] : __tp_fw_inplace) {')
+        lines.append(f'        tensorplay::tpx::impl::set_inplace_fw_grad({f.args[0].name}, __tp_t, __tp_lvl);')
+        lines.append('    }')
     elif plan == 'inplace_view':
-        # The tangent takes the same new geometry.
-        rest = ', '.join(['__tp_fw_self_t'] + [a.name for a in f.args[1:]])
-        lines.append('    if (__tp_fw_self_t.defined()) '
-                     f'::tensorplay::tpx::ops::{f.cpp_name}({rest});')
+        # Each tangent takes the same new geometry.
+        rest = ', '.join(['__tp_t'] + [a.name for a in f.args[1:]])
+        lines.append('    for (auto& [__tp_lvl, __tp_t] : __tp_fw_self_ts) {')
+        lines.append(f'        ::tensorplay::tpx::ops::{f.cpp_name}({rest});')
+        lines.append('    }')
 
 
 def generate_tpx_ops_cpp_shards(funcs: list[NativeFunction], *,
@@ -839,6 +1058,10 @@ def generate_tpx_ops_cpp_shards(funcs: list[NativeFunction], *,
                          '!tensorplay::tpx::ForwardADLevel::has_any_level()) {')
             lines.append(f'        return {fast_call};')
             lines.append('    }')
+
+        # ---- nested forward AD peel ---------------------------------------
+        _emit_fw_multilevel_peel(lines, f, derivatives.get(f.func_name),
+                                 _fw[0], _fw[1], native_op_names)
 
         # ---- gradient bookkeeping -----------------------------------------
         if has_ag or _is_list_view:

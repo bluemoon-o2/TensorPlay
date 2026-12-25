@@ -274,52 +274,72 @@ class FunctionMeta(type):
 def _maybe_process_forward_ad(cls, ctx, args, output):
     """Forward-mode AD for custom Functions.
 
-    When any input carries a tangent at the active forward level, the user's
-    ``jvp`` computes the output tangents, which are attached to the outputs
-    one-for-one.  Tangent reads stay disabled while ``jvp`` runs so the
-    tangent arithmetic itself never re-enters forward propagation.
+    Processes every active forward level on the current thread (outermost to
+    innermost): when any input carries a tangent at a level, ``cls.jvp``
+    computes the output tangents while that level is hidden so outer-level
+    tangents propagate into higher-order derivatives without re-entering the
+    same level.
     """
-    grad_inputs = []
-    any_fw = False
-
-    def collect(a):
-        nonlocal any_fw
-        if isinstance(a, tensorplay.Tensor):
-            g = tensorplay._C._fw_grad(a, 0)
-            if g.defined():
-                any_fw = True
-                grad_inputs.append(g)
-            else:
-                grad_inputs.append(None)
-        elif isinstance(a, (list, tuple)):
-            for item in a:
-                collect(item)
-        elif isinstance(a, dict):
-            for v in a.values():
-                collect(v)
-        else:
-            grad_inputs.append(None)
-
-    for a in args:
-        collect(a)
-    if not any_fw:
+    levels = tensorplay._C._active_dual_levels()
+    if not levels:
         return output
 
-    from .forward_ad import _set_fwd_grad_enabled
+    from .forward_ad import _hide_top_dual_level, _set_fwd_grad_enabled
 
     outs = output if isinstance(output, (tuple, list)) else (output,)
-    with _set_fwd_grad_enabled(False):
-        tangent_outs = cls.jvp(ctx, *grad_inputs)
-    if not isinstance(tangent_outs, (tuple, list)):
-        tangent_outs = (tangent_outs,)
-    if len(tangent_outs) != len(outs):
-        raise RuntimeError(
-            f"jvp for {cls.__name__} returned {len(tangent_outs)} tangents "
-            f"but the forward returned {len(outs)} outputs")
-    for out, t in zip(outs, tangent_outs):
-        if (isinstance(out, tensorplay.Tensor) and t is not None
-                and out.defined() and t.defined()):
-            tensorplay._C._set_fw_grad(out, t, 0, False)
+
+    def _run_level(idx: int) -> None:
+        lvl = levels[idx]
+        grad_inputs = []
+        any_fw = False
+
+        def collect(a):
+            nonlocal any_fw
+            if isinstance(a, tensorplay.Tensor):
+                g = tensorplay._C._fw_grad(a, lvl)
+                if g.defined():
+                    any_fw = True
+                    grad_inputs.append(g)
+                else:
+                    grad_inputs.append(None)
+            elif isinstance(a, (list, tuple)):
+                for item in a:
+                    collect(item)
+            elif isinstance(a, dict):
+                for v in a.values():
+                    collect(v)
+            else:
+                grad_inputs.append(None)
+
+        for a in args:
+            collect(a)
+
+        # Hide `lvl` while recursing into outer levels and while evaluating
+        # cls.jvp for `lvl` so outer tangents flow cleanly into inner tangents.
+        with _hide_top_dual_level():
+            if idx > 0:
+                _run_level(idx - 1)
+            if not any_fw:
+                return
+            if idx == 0:
+                with _set_fwd_grad_enabled(False):
+                    tangent_outs = cls.jvp(ctx, *grad_inputs)
+            else:
+                tangent_outs = cls.jvp(ctx, *grad_inputs)
+
+        if not isinstance(tangent_outs, (tuple, list)):
+            tangent_outs = (tangent_outs,)
+        if len(tangent_outs) != len(outs):
+            raise RuntimeError(
+                f"jvp for {cls.__name__} returned {len(tangent_outs)} tangents "
+                f"but the forward returned {len(outs)} outputs")
+        for out, t in zip(outs, tangent_outs):
+            if (isinstance(out, tensorplay.Tensor) and t is not None
+                    and out.defined() and t.defined()
+                    and not tensorplay._C._fw_grad(out, lvl).defined()):
+                tensorplay._C._set_fw_grad(out, t, lvl, False)
+
+    _run_level(len(levels) - 1)
     return output
 
 

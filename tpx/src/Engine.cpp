@@ -257,6 +257,11 @@ void Engine::execute_task(ReadyQueue::NodeTask&& task) {
             graph.transform_state_.disabled_depth != 0) {
             transforms_guard.emplace(graph.transform_state_);
         }
+        std::optional<ForwardADLevel::ThreadStateGuard> forward_ad_guard;
+        if (!graph.forward_ad_state_.stack.empty() ||
+            !graph.forward_ad_state_.fw_grad_enabled) {
+            forward_ad_guard.emplace(graph.forward_ad_state_);
+        }
         // The dispatch-mode snapshot is empty in the common case (no Python
         // dispatch modes active); skip installing a guard so the per-node
         // execution avoids copying an (empty) vector.

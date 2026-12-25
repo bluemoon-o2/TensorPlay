@@ -6,63 +6,183 @@
 namespace tensorplay {
 namespace tpx {
 
-// See the discussion in ForwardGrad.h for why these live at process scope
-// rather than in thread-local storage: level handles are plain integers and
-// must stay valid across threads.
+// Level objects live in a process-wide table keyed by unique integer handles
+// so tangents remain addressable across threads, while each thread maintains
+// its own LIFO stack of entered levels for concurrent and nested forward AD.
 namespace {
 std::mutex all_forward_levels_mutex_;
-std::vector<std::shared_ptr<ForwardADLevel>> all_forward_levels_;
-// Fast path for checking whether any forward AD level exists without
-// grabbing all_forward_levels_mutex_.
+std::unordered_map<uint64_t, std::shared_ptr<ForwardADLevel>> all_forward_levels_;
+uint64_t next_forward_level_id_{0};
+// Fast path for checking whether any forward AD level exists across the
+// process without touching mutexes or thread-local state.
 std::atomic<uint64_t> active_forward_levels_{0};
+
+struct ThreadForwardLevelState {
+  std::vector<uint64_t> stack;
+  size_t hidden_top = 0;
+};
+
+ThreadForwardLevelState& tls_forward_levels() {
+  static thread_local ThreadForwardLevelState state;
+  return state;
+}
 
 const static Tensor singleton_undefined_tensor;
 } // namespace
 
 uint64_t ForwardADLevel::get_next_idx() {
-  std::lock_guard<std::mutex> lock(all_forward_levels_mutex_);
-  const uint64_t next_idx = all_forward_levels_.size();
-  TP_CHECK(next_idx == 0,
-           "Nested forward mode AD is not supported at the moment");
-  all_forward_levels_.push_back(std::make_shared<ForwardADLevel>(next_idx));
-  active_forward_levels_.store(all_forward_levels_.size(),
-                               std::memory_order_release);
+  uint64_t next_idx = 0;
+  {
+    std::lock_guard<std::mutex> lock(all_forward_levels_mutex_);
+    if (all_forward_levels_.empty()) {
+      next_forward_level_id_ = 0;
+    }
+    next_idx = next_forward_level_id_++;
+    all_forward_levels_.emplace(next_idx, std::make_shared<ForwardADLevel>(next_idx));
+    active_forward_levels_.fetch_add(1, std::memory_order_release);
+  }
+  tls_forward_levels().stack.push_back(next_idx);
   return next_idx;
 }
 
 void ForwardADLevel::release_idx(uint64_t idx) {
-  std::unique_lock<std::mutex> lock(all_forward_levels_mutex_);
-  TP_CHECK(idx + 1 == all_forward_levels_.size(),
+  auto& tls = tls_forward_levels();
+  TP_CHECK(!tls.stack.empty(),
+           "Trying to exit a forward AD level but no level is active");
+  TP_CHECK(tls.stack.back() == idx,
            "Exiting a forward AD level that is not the last one that was "
            "created is not supported. Levels must be released in the reverse "
            "order they were created.");
-  TP_CHECK(!all_forward_levels_.empty(),
-           "Trying to exit a forward AD level but no level is active");
-  // Keep the level alive until we have released the lock; its destructor
-  // erases every tangent registered with it.
-  auto lvl = std::move(all_forward_levels_.back());
-  all_forward_levels_.pop_back();
-  active_forward_levels_.store(all_forward_levels_.size(),
-                               std::memory_order_release);
-  lock.unlock();
+  tls.stack.pop_back();
+  if (tls.hidden_top > tls.stack.size()) {
+    tls.hidden_top = tls.stack.size();
+  }
+
+  std::shared_ptr<ForwardADLevel> lvl;
+  {
+    std::lock_guard<std::mutex> lock(all_forward_levels_mutex_);
+    auto it = all_forward_levels_.find(idx);
+    TP_CHECK(it != all_forward_levels_.end(),
+             "Trying to exit a forward AD level that is not active");
+    // Keep the level alive until we have released the lock; its destructor
+    // erases every tangent registered with it.
+    lvl = std::move(it->second);
+    all_forward_levels_.erase(it);
+    active_forward_levels_.fetch_sub(1, std::memory_order_release);
+    if (all_forward_levels_.empty()) {
+      next_forward_level_id_ = 0;
+    }
+  }
 }
 
 bool ForwardADLevel::has_any_level() {
-  return active_forward_levels_.load(std::memory_order_acquire) != 0;
+  if (active_forward_levels_.load(std::memory_order_acquire) == 0) {
+    return false;
+  }
+  const auto& tls = tls_forward_levels();
+  return tls.stack.size() > tls.hidden_top;
+}
+
+int64_t ForwardADLevel::current_level() {
+  if (active_forward_levels_.load(std::memory_order_acquire) == 0) {
+    return -1;
+  }
+  const auto& tls = tls_forward_levels();
+  if (tls.stack.size() <= tls.hidden_top) {
+    return -1;
+  }
+  const size_t visible = tls.stack.size() - tls.hidden_top;
+  return static_cast<int64_t>(tls.stack[visible - 1]);
+}
+
+int64_t ForwardADLevel::current_thread_top_level() {
+  if (active_forward_levels_.load(std::memory_order_acquire) == 0) {
+    return -1;
+  }
+  const auto& tls = tls_forward_levels();
+  if (tls.stack.empty()) {
+    return -1;
+  }
+  return static_cast<int64_t>(tls.stack.back());
+}
+
+size_t ForwardADLevel::visible_level_count() {
+  if (active_forward_levels_.load(std::memory_order_acquire) == 0) {
+    return 0;
+  }
+  const auto& tls = tls_forward_levels();
+  return tls.stack.size() > tls.hidden_top
+      ? (tls.stack.size() - tls.hidden_top)
+      : 0;
+}
+
+std::vector<uint64_t> ForwardADLevel::active_levels() {
+  if (active_forward_levels_.load(std::memory_order_acquire) == 0) {
+    return {};
+  }
+  const auto& tls = tls_forward_levels();
+  if (tls.stack.size() <= tls.hidden_top) {
+    return {};
+  }
+  const size_t visible = tls.stack.size() - tls.hidden_top;
+  return std::vector<uint64_t>(tls.stack.begin(), tls.stack.begin() + visible);
+}
+
+void ForwardADLevel::hide_top_level() {
+  auto& tls = tls_forward_levels();
+  TP_CHECK(tls.hidden_top < tls.stack.size(),
+           "Cannot hide a forward AD level when no level is visible");
+  ++tls.hidden_top;
+}
+
+void ForwardADLevel::unhide_top_level() {
+  auto& tls = tls_forward_levels();
+  TP_CHECK(tls.hidden_top > 0,
+           "Cannot restore a forward AD level when none is hidden");
+  --tls.hidden_top;
+}
+
+ForwardADLevel::ThreadState ForwardADLevel::get_thread_state() {
+  ThreadState out;
+  out.fw_grad_enabled = FwGradMode::is_enabled();
+  if (active_forward_levels_.load(std::memory_order_acquire) != 0) {
+    const auto& tls = tls_forward_levels();
+    out.stack = tls.stack;
+    out.hidden_top = tls.hidden_top;
+  }
+  return out;
+}
+
+void ForwardADLevel::set_thread_state(ThreadState state) {
+  auto& tls = tls_forward_levels();
+  tls.stack = std::move(state.stack);
+  tls.hidden_top = state.hidden_top;
+  FwGradMode::set_enabled(state.fw_grad_enabled);
+}
+
+ForwardADLevel::ThreadStateGuard::ThreadStateGuard(ThreadState state)
+    : saved_(ForwardADLevel::get_thread_state()) {
+  ForwardADLevel::set_thread_state(std::move(state));
+}
+
+ForwardADLevel::ThreadStateGuard::~ThreadStateGuard() {
+  ForwardADLevel::set_thread_state(std::move(saved_));
 }
 
 std::shared_ptr<ForwardADLevel> ForwardADLevel::get_by_idx(uint64_t idx) {
   std::lock_guard<std::mutex> lock(all_forward_levels_mutex_);
-  TP_CHECK(idx < all_forward_levels_.size(),
+  auto it = all_forward_levels_.find(idx);
+  TP_CHECK(it != all_forward_levels_.end(),
            "Trying to access a forward AD level with an invalid index. "
            "This index was either not created or is already deleted.");
-  return all_forward_levels_[idx];
+  return it->second;
 }
 
 std::shared_ptr<ForwardADLevel> ForwardADLevel::try_get_by_idx(uint64_t idx) {
   std::lock_guard<std::mutex> lock(all_forward_levels_mutex_);
-  if (idx < all_forward_levels_.size()) {
-    return all_forward_levels_[idx];
+  auto it = all_forward_levels_.find(idx);
+  if (it != all_forward_levels_.end()) {
+    return it->second;
   }
   return nullptr;
 }
@@ -144,7 +264,18 @@ bool ForwardGrad::contains(uint64_t level) {
 }
 
 bool ForwardGrad::empty() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   return content_.empty();
+}
+
+std::vector<uint64_t> ForwardGrad::levels() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<uint64_t> out;
+  out.reserve(content_.size());
+  for (const auto& entry : content_) {
+    out.push_back(entry.first);
+  }
+  return out;
 }
 
 namespace {

@@ -12,17 +12,44 @@ void init_forward_ad(py::module_& m) {
     using tensorplay::tpx::ForwardADLevel;
     namespace timpl = tensorplay::tpx::impl;
 
-    // Enters a new forward AD level and returns its handle.  Levels cannot
-    // nest: a second entry while one is active raises.
+    // Enters a new forward AD level on the current thread and returns its
+    // handle.  Levels can nest arbitrarily and run concurrently across threads.
     m.def("_enter_dual_level", []() -> int64_t {
         return static_cast<int64_t>(ForwardADLevel::get_next_idx());
     });
 
-    // Exits the given level, erasing every tangent registered with it.  The
-    // level must be the most recently created one.
+    // Exits the given level on the current thread, erasing every tangent
+    // registered with it.  Levels on a thread must exit in LIFO order.
     m.def("_exit_dual_level", [](int64_t level) {
         ForwardADLevel::release_idx(static_cast<uint64_t>(level));
     }, "level"_a);
+
+    // Topmost active dual level entered on the current thread, or -1 if none.
+    m.def("_current_dual_level", []() -> int64_t {
+        return ForwardADLevel::current_thread_top_level();
+    });
+
+    // Innermost currently visible dual level on the current thread, or -1.
+    m.def("_visible_dual_level", []() -> int64_t {
+        return ForwardADLevel::current_level();
+    });
+
+    // Currently visible dual levels on the current thread (outermost first).
+    m.def("_active_dual_levels", []() -> std::vector<int64_t> {
+        std::vector<uint64_t> lvls = ForwardADLevel::active_levels();
+        std::vector<int64_t> out;
+        out.reserve(lvls.size());
+        for (uint64_t lvl : lvls) out.push_back(static_cast<int64_t>(lvl));
+        return out;
+    });
+
+    m.def("_hide_top_dual_level", []() {
+        ForwardADLevel::hide_top_level();
+    });
+
+    m.def("_unhide_top_dual_level", []() {
+        ForwardADLevel::unhide_top_level();
+    });
 
     m.def("_get_fwd_grad_enabled", []() -> bool {
         return FwGradMode::is_enabled();

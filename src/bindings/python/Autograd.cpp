@@ -1301,11 +1301,17 @@ struct SavedFunctionValues {
             const auto& slot = slots[i];
             Tensor value = slot.value.unpack();
             if (value.defined() && slot.output_nr && node) {
-                const Tensor tangent = tensorplay::tpx::impl::fw_grad(value, 0);
+                std::vector<std::pair<uint64_t, Tensor>> tangents;
+                if (tensorplay::tpx::ForwardADLevel::has_any_level()) {
+                    for (uint64_t lvl : tensorplay::tpx::ForwardADLevel::active_levels()) {
+                        const Tensor t = tensorplay::tpx::impl::fw_grad(value, lvl);
+                        if (t.defined()) tangents.emplace_back(lvl, t);
+                    }
+                }
                 value = value.detach();
                 tensorplay::tpx::impl::set_grad_fn(value, node, *slot.output_nr);
-                if (tangent.defined()) {
-                    tensorplay::tpx::impl::set_fw_grad(value, tangent, 0, false);
+                for (const auto& [lvl, tangent] : tangents) {
+                    tensorplay::tpx::impl::set_fw_grad(value, tangent, lvl, false);
                 }
             } else if (value.defined() && slot.input_edge.is_valid()) {
                 value = value.detach();

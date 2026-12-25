@@ -8,9 +8,9 @@ operation's forward-derivative formula (Jacobian-vector products computed
 inline -- no backward graph); ``unpack_dual`` reads the primal and tangent
 back out.  Exiting the level erases every tangent registered with it.
 
-Nesting is not supported: a single forward-AD level is active at a time.
-Higher-order forward gradients can be composed by running :func:`jvp`
-inside another :func:`jvp`.
+Forward-AD levels are thread-isolated and support arbitrary nesting so
+higher-order forward-over-forward derivatives and concurrent threads each
+operate on their own stack of dual levels.
 """
 
 from __future__ import annotations
@@ -33,53 +33,40 @@ __all__ = [
 
 _C = tp._C
 
-# Python-side mirror of the active level so make_dual / unpack_dual can use
-# it as their default; the C++ registry stays the source of truth.
-_current_level = -1
-
 
 def current_dual_level() -> int:
-    """Returns the current forward-AD level (-1 when none is active)."""
-    return _current_level
+    """Returns the current thread's active forward-AD level (-1 if none)."""
+    return int(_C._current_dual_level())
 
 
 def enter_dual_level() -> int:
-    """Enters a new forward grad level and returns its index.
+    """Enters a new forward grad level on the current thread and returns its index.
 
     This level can be used to make and unpack dual Tensors to compute
-    forward gradients.  Levels cannot nest: entering while another level is
-    active raises, so all forward AD computation happens inside one level.
+    forward gradients.  Levels can be nested on the same thread (exiting in
+    LIFO order) and entered concurrently from independent threads.
     """
-    global _current_level
-    new_level = _C._enter_dual_level()
-    if new_level != _current_level + 1:
-        raise RuntimeError(
-            "Entering a new forward AD level but the current level "
-            "is not valid. Make sure you did not modify it directly."
-        )
-    _current_level = new_level
-    return new_level
+    return int(_C._enter_dual_level())
 
 
 def exit_dual_level(*, level: int | None = None) -> None:
-    """Exits a forward grad level.
+    """Exits a forward grad level on the current thread.
 
     This deletes all the tangents associated with this level.  Only exiting
-    the most recently entered level is allowed.
+    the most recently entered level on the current thread is allowed.
     """
-    global _current_level
-    if _current_level < 0:
+    cur = int(_C._current_dual_level())
+    if cur < 0:
         raise RuntimeError(
             "Trying to exit a forward AD level but no level is active")
     if level is None:
-        level = _current_level
-    if level != _current_level:
+        level = cur
+    if level != cur:
         raise RuntimeError(
             "Trying to exit a forward AD level that was not the last one "
             "that was created. This is not supported."
         )
     _C._exit_dual_level(level)
-    _current_level = level - 1
 
 
 def make_dual(tensor: tp.Tensor, tangent: tp.Tensor, *,
@@ -102,7 +89,7 @@ def make_dual(tensor: tp.Tensor, tangent: tp.Tensor, *,
     from ..functional import _make_dual as _op_make_dual
 
     if level is None:
-        level = _current_level
+        level = current_dual_level()
 
     if level < 0:
         raise RuntimeError(
@@ -130,7 +117,7 @@ def unpack_dual(tensor: tp.Tensor, *,
     from ..functional import _unpack_dual as _op_unpack_dual
 
     if level is None:
-        level = _current_level
+        level = current_dual_level()
 
     if level < 0:
         return UnpackedDualTensor(tensor, None)
@@ -143,23 +130,28 @@ def unpack_dual(tensor: tp.Tensor, *,
     return UnpackedDualTensor(primal, tangent)
 
 
-def is_dual_tensor(tensor: Any) -> bool:
+def is_dual_tensor(tensor: Any, *, level: int | None = None) -> bool:
     """True when ``tensor`` carries a forward-mode tangent."""
     if not isinstance(tensor, tp.Tensor):
         raise TypeError(
             f"is_dual_tensor: expected a tensorplay.Tensor, got {type(tensor)}")
-    if _current_level < 0:
+    if level is not None:
+        if level < 0:
+            return False
+        return _C._fw_grad(tensor, level).defined()
+    levels = _C._active_dual_levels()
+    if not levels:
         return False
-    return _C._fw_grad(tensor, _current_level).defined()
+    return any(_C._fw_grad(tensor, lvl).defined() for lvl in levels)
 
 
 class dual_level(_DecoratorContextManager):
     """Context manager for forward AD.
 
     All forward AD computation must occur within a ``dual_level`` context,
-    which enters the level on entry and exits it (erasing its tangents) on
-    exit.  Nested ``dual_level`` contexts are not supported; to compute
-    higher-order forward gradients, use :func:`jvp`.
+    which enters a thread-local level on entry and exits it (erasing its
+    tangents) on exit.  Nested ``dual_level`` contexts compute higher-order
+    forward derivatives directly.
     """
 
     def __enter__(self) -> int:
@@ -182,3 +174,11 @@ class _set_fwd_grad_enabled(_DecoratorContextManager):
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
         _C._set_fwd_grad_enabled(self.prev)
+
+
+class _hide_top_dual_level(_DecoratorContextManager):
+    def __enter__(self) -> None:
+        _C._hide_top_dual_level()
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        _C._unhide_top_dual_level()

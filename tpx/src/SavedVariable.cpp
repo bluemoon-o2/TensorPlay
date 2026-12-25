@@ -123,12 +123,20 @@ void SavedVariable::release_fw_grad() {
 
 Tensor SavedVariable::with_fw_grad(const Tensor& value) const {
     if (!fw_grad_ || !value.defined()) return value;
-    const Tensor& tangent = fw_grad_->value(0);
-    if (!tangent.defined()) return value;
-    // A fresh alias per unpack: the tangent of a tensor cannot be set twice.
-    Tensor out = value.detach();
-    impl::set_fw_grad(out, tangent, 0, /* is_inplace_op */ false);
-    return out;
+    const std::vector<uint64_t> lvls = fw_grad_->levels();
+    if (lvls.empty()) return value;
+    Tensor out;
+    for (uint64_t lvl : lvls) {
+        if (!ForwardADLevel::try_get_by_idx(lvl)) continue;
+        const Tensor& tangent = fw_grad_->value(lvl);
+        if (!tangent.defined()) continue;
+        if (!out.defined()) {
+            // A fresh alias per unpack: the tangent of a tensor cannot be set twice.
+            out = value.detach();
+        }
+        impl::set_fw_grad(out, tangent, lvl, /* is_inplace_op */ false);
+    }
+    return out.defined() ? out : value;
 }
 
 Tensor SavedVariable::unpack_output(const std::shared_ptr<Node>& owner,
@@ -138,11 +146,19 @@ Tensor SavedVariable::unpack_output(const std::shared_ptr<Node>& owner,
         !isFloatingOrComplexType(value.dtype())) {
         return value;
     }
-    const Tensor tangent = impl::fw_grad(value, 0);
+    std::vector<std::pair<uint64_t, Tensor>> saved_tangents;
+    if (ForwardADLevel::has_any_level()) {
+        for (uint64_t lvl : ForwardADLevel::active_levels()) {
+            const Tensor t = impl::fw_grad(value, lvl);
+            if (t.defined()) saved_tangents.emplace_back(lvl, t);
+        }
+    }
     Tensor attached = value.detach();
     impl::set_requires_grad(attached, true);
     impl::set_grad_fn(attached, owner, output_nr);
-    if (tangent.defined()) impl::set_fw_grad(attached, tangent, 0, /* is_inplace_op */ false);
+    for (const auto& [lvl, tangent] : saved_tangents) {
+        impl::set_fw_grad(attached, tangent, lvl, /* is_inplace_op */ false);
+    }
     return attached;
 }
 

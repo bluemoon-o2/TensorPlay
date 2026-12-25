@@ -77,6 +77,55 @@ private:
     bool active_;
 };
 
+// Temporarily hides the innermost visible forward AD level on the current
+// thread so nested forward passes evaluate outer levels without observing
+// or re-entering the innermost level.
+class ScopedHideTopForwardLevel {
+public:
+    ScopedHideTopForwardLevel() { ForwardADLevel::hide_top_level(); }
+    ~ScopedHideTopForwardLevel() { ForwardADLevel::unhide_top_level(); }
+    ScopedHideTopForwardLevel(const ScopedHideTopForwardLevel&) = delete;
+    ScopedHideTopForwardLevel& operator=(const ScopedHideTopForwardLevel&) = delete;
+};
+
+// Strips the current top visible forward level from tensor arguments while
+// preserving all outer levels' tangents.
+inline Tensor strip_top_fw_level(const Tensor& t) {
+    return to_non_opt_primal(t);
+}
+
+inline std::optional<Tensor> strip_top_fw_level(const std::optional<Tensor>& t) {
+    if (!t.has_value()) return std::nullopt;
+    return to_non_opt_primal(*t);
+}
+
+inline std::vector<Tensor> strip_top_fw_level(const std::vector<Tensor>& ts) {
+    std::vector<Tensor> out;
+    out.reserve(ts.size());
+    for (const auto& t : ts) out.push_back(to_non_opt_primal(t));
+    return out;
+}
+
+inline std::vector<std::optional<Tensor>> strip_top_fw_level(
+    const std::vector<std::optional<Tensor>>& ts) {
+    std::vector<std::optional<Tensor>> out;
+    out.reserve(ts.size());
+    for (const auto& t : ts) out.push_back(strip_top_fw_level(t));
+    return out;
+}
+
+inline std::optional<std::vector<Tensor>> strip_top_fw_level(
+    const std::optional<std::vector<Tensor>>& ts) {
+    if (!ts.has_value()) return std::nullopt;
+    return strip_top_fw_level(*ts);
+}
+
+inline std::optional<std::vector<std::optional<Tensor>>> strip_top_fw_level(
+    const std::optional<std::vector<std::optional<Tensor>>>& ts) {
+    if (!ts.has_value()) return std::nullopt;
+    return strip_top_fw_level(*ts);
+}
+
 // Whether any tensor in a list argument carries a tangent at `level`.
 inline bool any_fw_grad_defined(const std::vector<Tensor>& ts, uint64_t level) {
     for (const auto& t : ts) {
@@ -88,6 +137,36 @@ inline bool any_fw_grad_defined(const std::vector<Tensor>& ts, uint64_t level) {
 inline bool any_fw_grad_defined(const std::vector<std::optional<Tensor>>& ts, uint64_t level) {
     for (const auto& t : ts) {
         if (is_fw_grad_defined(t, level)) return true;
+    }
+    return false;
+}
+
+// Whether a tensor (or tensor list) carries a tangent at any visible active
+// forward level on the current thread.
+inline bool is_any_active_fw_grad_defined(const Tensor& t) {
+    if (!t.defined() || !ForwardADLevel::has_any_level()) return false;
+    for (uint64_t lvl : ForwardADLevel::active_levels()) {
+        if (is_fw_grad_defined(t, lvl)) return true;
+    }
+    return false;
+}
+
+inline bool is_any_active_fw_grad_defined(const std::optional<Tensor>& t) {
+    return t.has_value() && is_any_active_fw_grad_defined(*t);
+}
+
+inline bool any_active_fw_grad_defined(const std::vector<Tensor>& ts) {
+    if (!ForwardADLevel::has_any_level()) return false;
+    for (const auto& t : ts) {
+        if (is_any_active_fw_grad_defined(t)) return true;
+    }
+    return false;
+}
+
+inline bool any_active_fw_grad_defined(const std::vector<std::optional<Tensor>>& ts) {
+    if (!ForwardADLevel::has_any_level()) return false;
+    for (const auto& t : ts) {
+        if (is_any_active_fw_grad_defined(t)) return true;
     }
     return false;
 }
@@ -118,14 +197,20 @@ inline std::vector<std::optional<Tensor>> optional_tensors_from(
     return out;
 }
 
-// Gives `out` the tangent `tangent`, unless it already has one: an output
-// that is one of the inputs, or a view reading its base's tangent.
+// Gives `out` the tangent `tangent` at the current visible level (or at
+// `level`), unless it already has one: an output that is one of the inputs,
+// or a view reading its base's tangent.
 TENSORPLAY_API void set_output_fw_grad(const Tensor& out, const Tensor& tangent);
+TENSORPLAY_API void set_output_fw_grad(const Tensor& out, const Tensor& tangent, uint64_t level);
 
-// After an in-place update, `self` takes `tangent`: copied into the tangent
-// it already has, so views sharing that tangent see the update, or attached
-// as its first one.
+// After an in-place update, `self` takes `tangent` at the current visible
+// level (or at `level`): copied into the tangent it already has, so views
+// sharing that tangent see the update, or attached as its first one.
 TENSORPLAY_API void set_inplace_fw_grad(const Tensor& self, const Tensor& tangent);
+TENSORPLAY_API void set_inplace_fw_grad(const Tensor& self, const Tensor& tangent, uint64_t level);
+
+// Copies every currently visible active forward tangent from `src` to `dst`.
+TENSORPLAY_API void copy_fw_grads(const Tensor& src, const Tensor& dst);
 
 // Raised when a tangent is due that the operation cannot carry.
 [[noreturn]] TENSORPLAY_API void refuse_forward_ad(const char* op_name, bool out_variant);

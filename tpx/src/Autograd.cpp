@@ -272,24 +272,34 @@ std::vector<Tensor> fw_grads_from_backward(const char* op_name,
                                            const ForwardRerun& rerun) {
     // Under the caller's grad mode, a primal that is part of the caller's
     // graph stays in it, so the tangent is differentiable in it too; any
-    // other primal becomes a fresh leaf.  Only inputs with a tangent are
-    // differentiated; the rest run as they are.
+    // other primal becomes a fresh leaf.  Only inputs with a tangent at the
+    // innermost visible level are differentiated; the rest run as they are.
+    const int64_t cur_level_i64 = ForwardADLevel::current_level();
+    if (cur_level_i64 < 0) return {};
+    const uint64_t cur_level = static_cast<uint64_t>(cur_level_i64);
     const bool caller_records = GradMode::is_enabled();
     std::vector<Tensor> args;
     args.reserve(inputs.size());
     std::vector<Tensor> diff_inputs, tangents;
     bool needs_graph = false;
     for (const Tensor& in : inputs) {
-        const Tensor tangent = in.defined() ? fw_grad(in, 0) : Tensor();
+        const Tensor tangent = in.defined() ? fw_grad(in, cur_level) : Tensor();
         if (!tangent.defined() || !isFloatingOrComplexType(in.dtype())) {
-            args.push_back(in);
+            args.push_back(in.defined() ? to_non_opt_primal(in) : in);
             continue;
         }
-        Tensor primal = to_non_opt_primal(in);
+        Tensor primal_orig = to_non_opt_primal(in);
+        Tensor primal = primal_orig;
         if (caller_records && primal.requires_grad()) {
             needs_graph = true;
         } else {
             primal = primal.detach();
+            // Preserve any outer-level forward tangents on the detached leaf
+            // so nested forward-over-forward passes propagate through rerun.
+            if (ForwardADLevel::visible_level_count() > 1) {
+                ScopedHideTopForwardLevel hide_cur_copy;
+                copy_fw_grads(primal_orig, primal);
+            }
             set_requires_grad(primal, true);
         }
         needs_graph = needs_graph || (caller_records && tangent.requires_grad());
@@ -300,6 +310,13 @@ std::vector<Tensor> fw_grads_from_backward(const char* op_name,
     TP_CHECK(!InferenceMode::is_enabled() || diff_inputs.empty(),
              "Trying to use forward AD with ", op_name,
              " in inference mode, which records no backward to take its tangent from.");
+
+    // Hide the current level while evaluating the rerun and its double-VJP:
+    // at single nesting depth this disables forward AD completely; under
+    // nested levels, outer-level tangents keep flowing through the backward
+    // so higher-order forward derivatives emerge naturally.
+    const bool has_outer_fw = ForwardADLevel::visible_level_count() > 1;
+    ScopedHideTopForwardLevel hide_cur;
 
     // The products are recorded whatever the caller's mode: forward AD
     // answers under no_grad too.
@@ -339,9 +356,23 @@ std::vector<Tensor> fw_grads_from_backward(const char* op_name,
     }
     std::vector<Tensor> jt;
     if (!products.empty()) {
+        // Under nested forward AD, keep GradMode enabled during the second
+        // backward pass so C++ backward helpers stay on the autograd dispatch
+        // path and propagate outer-level forward tangents; detach afterward if
+        // the caller did not ask for a backward graph.
         jt = tensorplay::tpx::grad(products, cotangents, product_tangents,
-                                   /*retain_graph=*/needs_graph, /*create_graph=*/needs_graph,
+                                   /*retain_graph=*/needs_graph,
+                                   /*create_graph=*/needs_graph || has_outer_fw,
                                    /*allow_unused=*/true);
+        if (!needs_graph && has_outer_fw) {
+            for (Tensor& t : jt) {
+                if (t.defined()) {
+                    Tensor d = t.detach();
+                    copy_fw_grads(t, d);
+                    t = std::move(d);
+                }
+            }
+        }
     }
     GradMode::set_enabled(caller_records);
     // A backward that hands its gradient straight through (clone, a copy)
@@ -358,7 +389,7 @@ std::vector<Tensor> fw_grads_from_backward(const char* op_name,
     for (size_t j = 0; j < where.size(); ++j) {
         const size_t i = where[j];
         if (j < jt.size() && jt[j].defined()) {
-            result[i] = shares_an_input_tangent(jt[j]) ? jt[j].clone() : jt[j];
+            result[i] = shares_an_input_tangent(jt[j]) ? ops::clone(jt[j]) : jt[j];
         } else {
             result[i] = ops::zeros_like(outs[i]);
         }
@@ -415,24 +446,75 @@ std::vector<Tensor> RandomReplay::run(const std::function<std::vector<Tensor>()>
     return fn();
 }
 
-void set_output_fw_grad(const Tensor& out, const Tensor& tangent) {
+void set_output_fw_grad(const Tensor& out, const Tensor& tangent, uint64_t level) {
     if (!tangent.defined() || !out.defined() || !isFloatingOrComplexType(out.dtype())) return;
-    if (is_fw_grad_defined(out, 0)) return;
-    set_fw_grad(out, tangent.dtype() == out.dtype() ? tangent : tangent.to(out.dtype()),
-                /* level */ 0, /* is_inplace_op */ false);
+    if (is_fw_grad_defined(out, level)) return;
+    Tensor value = tangent;
+    if (tangent.dtype() != out.dtype()) {
+        if (ForwardADLevel::current_level() == static_cast<int64_t>(level)) {
+            ScopedHideTopForwardLevel hide_lvl;
+            value = record_conversion(tangent, tangent.to(out.dtype()));
+        } else {
+            value = tangent.to(out.dtype());
+        }
+    }
+    set_fw_grad(out, value, level, /* is_inplace_op */ false);
 }
 
-void set_inplace_fw_grad(const Tensor& self, const Tensor& tangent) {
+void set_output_fw_grad(const Tensor& out, const Tensor& tangent) {
+    const int64_t level = ForwardADLevel::current_level();
+    if (level < 0) return;
+    set_output_fw_grad(out, tangent, static_cast<uint64_t>(level));
+}
+
+void set_inplace_fw_grad(const Tensor& self, const Tensor& tangent, uint64_t level) {
     if (!tangent.defined() || !self.defined() || !isFloatingOrComplexType(self.dtype())) return;
-    const Tensor value = tangent.dtype() == self.dtype() ? tangent : tangent.to(self.dtype());
-    Tensor existing = fw_grad(self, 0);
+    Tensor value = tangent;
+    if (tangent.dtype() != self.dtype()) {
+        if (ForwardADLevel::current_level() == static_cast<int64_t>(level)) {
+            ScopedHideTopForwardLevel hide_lvl;
+            value = record_conversion(tangent, tangent.to(self.dtype()));
+        } else {
+            value = tangent.to(self.dtype());
+        }
+    }
+    Tensor existing = fw_grad(self, level);
     if (existing.defined()) {
         if (existing.unsafeGetTensorImpl() != value.unsafeGetTensorImpl()) {
+            const auto active = ForwardADLevel::active_levels();
             ops::copy_(existing, value);
+            // ops::copy_ dispatches directly to the storage copy kernel, so
+            // propagate any outer-level tangents carried on `value` into
+            // `existing` explicitly.
+            for (uint64_t other_lvl : active) {
+                if (other_lvl == level) continue;
+                const Tensor vt = fw_grad(value, other_lvl);
+                if (vt.defined()) {
+                    set_inplace_fw_grad(existing, vt, other_lvl);
+                } else if (is_fw_grad_defined(existing, other_lvl)) {
+                    set_inplace_fw_grad(existing, ops::zeros_like(existing), other_lvl);
+                }
+            }
         }
         return;
     }
-    set_fw_grad(self, value, /* level */ 0, /* is_inplace_op */ true);
+    set_fw_grad(self, value, level, /* is_inplace_op */ true);
+}
+
+void set_inplace_fw_grad(const Tensor& self, const Tensor& tangent) {
+    const int64_t level = ForwardADLevel::current_level();
+    if (level < 0) return;
+    set_inplace_fw_grad(self, tangent, static_cast<uint64_t>(level));
+}
+
+void copy_fw_grads(const Tensor& src, const Tensor& dst) {
+    if (!src.defined() || !dst.defined() || !ForwardADLevel::has_any_level()) return;
+    for (uint64_t lvl : ForwardADLevel::active_levels()) {
+        const Tensor t = fw_grad(src, lvl);
+        if (t.defined() && !is_fw_grad_defined(dst, lvl)) {
+            set_fw_grad(dst, t, lvl, /* is_inplace_op */ false);
+        }
+    }
 }
 
 void refuse_forward_ad(const char* op_name, bool out_variant) {
@@ -442,7 +524,8 @@ void refuse_forward_ad(const char* op_name, bool out_variant) {
 }
 
 Tensor to_non_opt_fw_grad(const Tensor& t) {
-    return t.defined() ? fw_grad(t, 0) : Tensor();
+    const int64_t level = ForwardADLevel::current_level();
+    return (t.defined() && level >= 0) ? fw_grad(t, static_cast<uint64_t>(level)) : Tensor();
 }
 
 Tensor to_non_opt_primal(const Tensor& t) {
@@ -450,7 +533,9 @@ Tensor to_non_opt_primal(const Tensor& t) {
         if (t.unsafeGetTensorImpl()->is_wrapped_number()) {
             return t;
         }
-        return ops::_fw_primal(t, 0);
+        const int64_t level = ForwardADLevel::current_level();
+        if (level < 0) return t;
+        return ops::_fw_primal(t, level);
     }
     return Tensor();
 }
@@ -610,7 +695,16 @@ void AutogradMeta::set_fw_grad(
             auto res = ops::zeros(
                 static_cast<std::vector<int64_t>>(new_grad.shape()),
                 new_grad.dtype(), new_grad.device());
-            res.copy_(new_grad);
+            ops::copy_(res, new_grad);
+            if (ForwardADLevel::has_any_level()) {
+                for (uint64_t other_lvl : ForwardADLevel::active_levels()) {
+                    if (other_lvl == level) continue;
+                    const Tensor vt = impl::fw_grad(new_grad, other_lvl);
+                    if (vt.defined()) {
+                        impl::set_fw_grad(res, vt, other_lvl, /* is_inplace_op */ false);
+                    }
+                }
+            }
             new_grad = std::move(res);
         }
 
@@ -636,7 +730,9 @@ const tensorplay::Tensor& AutogradMeta::fw_grad(
         const Tensor& base = view_base_;
         const Tensor& base_val = impl::fw_grad(base, level);
         if (base_val.defined()) {
-            fw_grad_ = std::make_shared<ForwardGrad>();
+            if (!fw_grad_) {
+                fw_grad_ = std::make_shared<ForwardGrad>();
+            }
 
             Tensor new_val;
             if (has_view_fn()) {
@@ -968,11 +1064,29 @@ struct ToCopyBackward : public Node {
     }
 };
 
+namespace {
+void propagate_conversion_fw_grads(const Tensor& self, const Tensor& result) {
+    if (!ForwardADLevel::has_any_level()) return;
+    const uint64_t lvl = static_cast<uint64_t>(ForwardADLevel::current_level());
+    const Tensor tangent = impl::fw_grad(self, lvl);
+    impl::ScopedHideTopForwardLevel hide_lvl;
+    if (ForwardADLevel::has_any_level()) {
+        propagate_conversion_fw_grads(self, result);
+    }
+    if (tangent.defined()) {
+        impl::set_fw_grad(
+            result,
+            record_conversion(tangent, tangent.to(result.device(), result.dtype())),
+            lvl, /* is_inplace_op */ false);
+    }
+}
+} // namespace
+
 // Records a conversion of ``self`` into ``result``.  Only a floating or
 // complex result is differentiable; a conversion that changed nothing
 // returned ``self`` itself and has nothing to record.  The gradient flows
-// back converted to the source's dtype and device, and the tangent is
-// converted forward like the value.
+// back converted to the source's dtype and device, and every active tangent
+// is converted forward like the value.
 Tensor record_conversion(const Tensor& self, Tensor result) {
     if (!result.defined() ||
         result.unsafeGetTensorImpl() == self.unsafeGetTensorImpl() ||
@@ -988,14 +1102,8 @@ Tensor record_conversion(const Tensor& self, Tensor result) {
         impl::set_requires_grad(result, true);
         impl::set_grad_fn(result, grad_fn);
     }
-    if (impl::is_fw_grad_defined(self, /* level */ 0)) {
-        Tensor tangent = impl::to_non_opt_fw_grad(self);
-        if (tangent.defined()) {
-            impl::set_fw_grad(
-                result,
-                record_conversion(tangent, tangent.to(result.device(), result.dtype())),
-                /* level */ 0, /* is_inplace_op */ false);
-        }
+    if (ForwardADLevel::has_any_level()) {
+        propagate_conversion_fw_grads(self, result);
     }
     return result;
 }

@@ -31,10 +31,17 @@ class TestLevels:
             assert fw.current_dual_level() == 0
         assert fw.current_dual_level() == -1
 
-    def test_nesting_is_rejected(self):
-        with fw.dual_level():
-            with pytest.raises(RuntimeError):
-                fw.enter_dual_level()
+    def test_nesting_levels_are_lifo(self):
+        with fw.dual_level() as outer:
+            assert outer == 0
+            assert fw.current_dual_level() == 0
+            with fw.dual_level() as inner:
+                assert inner == 1
+                assert fw.current_dual_level() == 1
+                with pytest.raises(RuntimeError):
+                    fw.exit_dual_level(level=outer)
+            assert fw.current_dual_level() == 0
+        assert fw.current_dual_level() == -1
 
     def test_exit_without_enter_raises(self):
         with pytest.raises(RuntimeError):
@@ -51,6 +58,191 @@ class TestLevels:
             dual = fw.make_dual(x, tp.ones(3))
             assert fw.unpack_dual(dual).tangent is not None
         assert fw.unpack_dual(dual, level=0).tangent is None
+
+
+class TestNestedForwardAD:
+    def test_second_order_cubic_formula(self):
+        x = tp.tensor([2.0, -3.0, 0.5], dtype=tp.float64)
+        v0 = tp.tensor([1.0, 2.0, -1.0], dtype=tp.float64)
+        v1 = tp.tensor([0.5, -1.5, 3.0], dtype=tp.float64)
+        with fw.dual_level() as l0:
+            x0 = fw.make_dual(x, v0, level=l0)
+            with fw.dual_level() as l1:
+                x01 = fw.make_dual(x0, v1, level=l1)
+                y = x01 * x01 * x01
+                y_p, dy_l1 = fw.unpack_dual(y, level=l1)
+            assert_close(fw.unpack_dual(y_p, level=l0).primal, x ** 3)
+            assert_close(fw.unpack_dual(y_p, level=l0).tangent, 3.0 * x * x * v0)
+            dy_l1_p, d2y = fw.unpack_dual(dy_l1, level=l0)
+            assert_close(dy_l1_p, 3.0 * x * x * v1)
+            assert_close(d2y, 6.0 * x * v0 * v1)
+
+    def test_second_order_sin_and_exp(self):
+        x = tp.tensor([0.3, -0.7, 1.1], dtype=tp.float64)
+        v0 = tp.tensor([1.0, 0.5, -2.0], dtype=tp.float64)
+        v1 = tp.tensor([-0.5, 1.5, 1.0], dtype=tp.float64)
+        with fw.dual_level() as l0:
+            x0 = fw.make_dual(x, v0, level=l0)
+            with fw.dual_level() as l1:
+                x01 = fw.make_dual(x0, v1, level=l1)
+                y_sin = x01.sin()
+                y_exp = (x01 * x01).exp()
+                _, dsin_l1 = fw.unpack_dual(y_sin, level=l1)
+                _, dexp_l1 = fw.unpack_dual(y_exp, level=l1)
+            _, d2sin = fw.unpack_dual(dsin_l1, level=l0)
+            _, d2exp = fw.unpack_dual(dexp_l1, level=l0)
+        assert_close(d2sin, -x.sin() * v0 * v1)
+        assert_close(d2exp, (2.0 + 4.0 * x * x) * (x * x).exp() * v0 * v1)
+
+    def test_third_order_sin(self):
+        x = tp.tensor([0.4, -0.8], dtype=tp.float64)
+        v = tp.ones_like(x)
+        with fw.dual_level() as l0:
+            x0 = fw.make_dual(x, v, level=l0)
+            with fw.dual_level() as l1:
+                x01 = fw.make_dual(x0, v, level=l1)
+                with fw.dual_level() as l2:
+                    x012 = fw.make_dual(x01, v, level=l2)
+                    y = x012.sin()
+                    _, dy_l2 = fw.unpack_dual(y, level=l2)
+                _, d2y_l1 = fw.unpack_dual(dy_l2, level=l1)
+            _, d3y = fw.unpack_dual(d2y_l1, level=l0)
+        assert_close(d3y, -x.cos())
+
+    def test_second_order_rerun_fallback_and_views(self):
+        x = tp.tensor([[0.2, 0.4], [0.5, 0.3]], dtype=tp.float64)
+        v0 = tp.tensor([[1.0, -0.5], [0.25, 0.75]], dtype=tp.float64)
+        v1 = tp.tensor([[-0.5, 1.0], [0.5, -0.25]], dtype=tp.float64)
+        with fw.dual_level() as l0:
+            x0 = fw.make_dual(x, v0, level=l0)
+            with fw.dual_level() as l1:
+                x01 = fw.make_dual(x0, v1, level=l1)
+                y = x01.transpose(0, 1).acos()
+                _, dy_l1 = fw.unpack_dual(y, level=l1)
+            _, d2y = fw.unpack_dual(dy_l1, level=l0)
+        xt = x.transpose(0, 1)
+        v0t = v0.transpose(0, 1)
+        v1t = v1.transpose(0, 1)
+        want = -xt * v0t * v1t / ((1.0 - xt * xt) ** 1.5)
+        assert_close(d2y, want, tol=1e-5)
+
+    def test_second_order_inplace_and_outer_only_op(self):
+        x = tp.tensor([1.5, -2.0, 0.75], dtype=tp.float64)
+        v0 = tp.tensor([1.0, 0.5, -1.0], dtype=tp.float64)
+        v1 = tp.tensor([0.5, -1.0, 2.0], dtype=tp.float64)
+        with fw.dual_level() as l0:
+            x0 = fw.make_dual(x, v0, level=l0)
+            with fw.dual_level() as l1:
+                # Outer-only dual inside an inner dual_level keeps its outer tangent.
+                outer_only = x0 * x0
+                assert fw.unpack_dual(outer_only, level=l1).tangent is None
+                assert_close(fw.unpack_dual(outer_only, level=l0).tangent, 2.0 * x * v0)
+
+                x01 = fw.make_dual(x0, v1, level=l1)
+                buf = x01.clone()
+                buf.mul_(x01)
+                _, dbuf_l1 = fw.unpack_dual(buf, level=l1)
+            _, d2buf = fw.unpack_dual(dbuf_l1, level=l0)
+        assert_close(d2buf, 2.0 * v0 * v1)
+
+    def test_second_order_mixed_partials_and_mm(self):
+        a = tp.randn(2, 3, dtype=tp.float64)
+        b = tp.randn(3, 2, dtype=tp.float64)
+        da = tp.randn(2, 3, dtype=tp.float64)
+        db = tp.randn(3, 2, dtype=tp.float64)
+        with fw.dual_level() as l0:
+            a0 = fw.make_dual(a, da, level=l0)
+            with fw.dual_level() as l1:
+                b1 = fw.make_dual(b, db, level=l1)
+                out = a0 @ b1
+                _, dout_l1 = fw.unpack_dual(out, level=l1)
+            _, d2out = fw.unpack_dual(dout_l1, level=l0)
+        assert_close(d2out, da @ db)
+
+    def test_nested_custom_function_jvp(self):
+        class MySquare(Function):
+            @staticmethod
+            def forward(ctx, a):
+                ctx.save_for_backward(a)
+                return a * a
+
+            @staticmethod
+            def backward(ctx, g):
+                (a,) = ctx.saved_tensors
+                return 2.0 * a * g
+
+            @staticmethod
+            def jvp(ctx, ga):
+                (a,) = ctx.saved_tensors
+                return 2.0 * a * ga
+
+        x = tp.tensor([2.0, -1.5], dtype=tp.float64)
+        v0 = tp.tensor([1.0, 2.0], dtype=tp.float64)
+        v1 = tp.tensor([3.0, -0.5], dtype=tp.float64)
+        with fw.dual_level() as l0:
+            x0 = fw.make_dual(x, v0, level=l0)
+            with fw.dual_level() as l1:
+                x01 = fw.make_dual(x0, v1, level=l1)
+                y = MySquare.apply(x01)
+                _, dy_l1 = fw.unpack_dual(y, level=l1)
+            _, d2y = fw.unpack_dual(dy_l1, level=l0)
+        assert_close(d2y, 2.0 * v0 * v1)
+
+    @pytest.mark.skipif(not tp.cuda.is_available(), reason="needs CUDA")
+    def test_second_order_rerun_on_cuda(self):
+        x = tp.tensor([[0.2, 0.4], [0.5, 0.3]], dtype=tp.float64, device="cuda")
+        v0 = tp.tensor([[1.0, -0.5], [0.25, 0.75]], dtype=tp.float64, device="cuda")
+        v1 = tp.tensor([[-0.5, 1.0], [0.5, -0.25]], dtype=tp.float64, device="cuda")
+        with fw.dual_level() as l0:
+            x0 = fw.make_dual(x, v0, level=l0)
+            with fw.dual_level() as l1:
+                x01 = fw.make_dual(x0, v1, level=l1)
+                y = x01.transpose(0, 1).acos()
+                _, dy_l1 = fw.unpack_dual(y, level=l1)
+            _, d2y = fw.unpack_dual(dy_l1, level=l0)
+        xt = x.transpose(0, 1)
+        v0t = v0.transpose(0, 1)
+        v1t = v1.transpose(0, 1)
+        want = -xt * v0t * v1t / ((1.0 - xt * xt) ** 1.5)
+        assert_close(d2y, want, tol=1e-5)
+
+
+class TestThreadSafeForwardAD:
+    def test_concurrent_threads_isolated_dual_levels(self):
+        import concurrent.futures
+        import threading
+
+        shared_w = tp.tensor([[1.5, -0.5], [0.25, 2.0]], dtype=tp.float64)
+        barrier = threading.Barrier(8)
+
+        def worker(tid: int):
+            x = tp.tensor([float(tid + 1), float(-tid - 2)], dtype=tp.float64)
+            v0 = tp.tensor([0.5 + 0.1 * tid, -0.3 * (tid + 1)], dtype=tp.float64)
+            v1 = tp.tensor([1.0, 0.25 * (tid + 1)], dtype=tp.float64)
+            barrier.wait()
+            with fw.dual_level() as l0:
+                x0 = fw.make_dual(x, v0, level=l0)
+                y1 = (shared_w @ x0).sin()
+                p1, t1 = fw.unpack_dual(y1, level=l0)
+                with fw.dual_level() as l1:
+                    x01 = fw.make_dual(x0, v1, level=l1)
+                    y2 = (x01 * x01 * x01).sum()
+                    _, dy2_l1 = fw.unpack_dual(y2, level=l1)
+                _, d2y2 = fw.unpack_dual(dy2_l1, level=l0)
+            assert fw.current_dual_level() == -1
+            want_p1 = (shared_w @ x).sin()
+            want_t1 = (shared_w @ x).cos() * (shared_w @ v0)
+            want_d2 = (6.0 * x * v0 * v1).sum()
+            return p1, want_p1, t1, want_t1, d2y2, want_d2
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(worker, range(8)))
+
+        assert fw.current_dual_level() == -1
+        for p1, want_p1, t1, want_t1, d2y2, want_d2 in results:
+            assert_close(p1, want_p1)
+            assert_close(t1, want_t1)
+            assert_close(d2y2, want_d2)
 
 
 class TestDual:

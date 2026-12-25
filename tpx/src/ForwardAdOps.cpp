@@ -31,10 +31,25 @@ Tensor alias_sharing_version(const Tensor& self) {
     return out;
 }
 
+// Copies tangents from `src` onto `dst` for every currently visible active
+// forward level except `skip_level` so nested dual/primal wrappers preserve
+// outer-level tangents.
+void copy_fw_grads_except(const Tensor& src, const Tensor& dst,
+                          int64_t skip_level) {
+    if (!ForwardADLevel::has_any_level()) return;
+    for (uint64_t lvl : ForwardADLevel::active_levels()) {
+        if (static_cast<int64_t>(lvl) == skip_level) continue;
+        const Tensor tangent = impl::fw_grad(src, lvl);
+        if (tangent.defined()) {
+            impl::set_fw_grad(dst, tangent, lvl, /* is_inplace_op */ false);
+        }
+    }
+}
+
 // Native kernel for dual creation: the dual is an alias of the primal.  The
 // tangent is validated against the primal's forward state and attached to
 // the result here, so every entry path through the dispatcher sees the same
-// semantics.
+// semantics.  Any tangents at outer levels are preserved on the alias.
 Tensor make_dual_native(const Tensor& primal, const Tensor& tangent,
                         int64_t level) {
     TP_CHECK(primal.defined(), "_make_dual expected a defined primal tensor");
@@ -45,30 +60,35 @@ Tensor make_dual_native(const Tensor& primal, const Tensor& tangent,
         "Making a dual Tensor based on a Tensor that already has a forward "
         "gradient at the same level ", level, " is not supported.");
     Tensor out = alias_sharing_version(primal);
+    copy_fw_grads_except(primal, out, level);
     impl::set_fw_grad(out, tangent, static_cast<uint64_t>(level),
                       /* is_inplace_op */ false);
     return out;
 }
 
-// Primal extraction: returns an alias that carries no forward tangent, so
-// arithmetic on the result cannot re-enter forward propagation.
+// Primal extraction: returns an alias that strips only `level`'s tangent
+// while keeping tangents at any other active levels intact.
 Tensor fw_primal_native(const Tensor& self, int64_t level) {
     TP_CHECK(self.defined(), "_fw_primal expected a defined tensor");
+    TP_CHECK(level >= 0, "_fw_primal expected a non-negative level");
     reject_transform(self, "_fw_primal");
-    if (impl::is_fw_grad_defined(self, static_cast<uint64_t>(level))) {
-        TP_CHECK(level == 0, "Invalid level given to _fw_primal");
-    }
-    return alias_sharing_version(self);
+    Tensor out = alias_sharing_version(self);
+    copy_fw_grads_except(self, out, level);
+    return out;
 }
 
-// Unpack a dual tensor into (primal, tangent).  The tangent is read from the
-// forward-gradient storage at the given level and may be undefined.
+// Unpack a dual tensor into (primal, tangent).  The primal strips only
+// `level` (preserving outer levels) and the tangent is read from the
+// forward-gradient storage at `level` (may be undefined).
 std::tuple<Tensor, Tensor> unpack_dual_native(const Tensor& dual,
                                               int64_t level) {
     TP_CHECK(dual.defined(), "_unpack_dual expected a defined tensor");
+    TP_CHECK(level >= 0, "_unpack_dual expected a non-negative level");
     reject_transform(dual, "_unpack_dual");
+    Tensor primal = alias_sharing_version(dual);
+    copy_fw_grads_except(dual, primal, level);
     return std::make_tuple(
-        alias_sharing_version(dual),
+        std::move(primal),
         impl::fw_grad(dual, static_cast<uint64_t>(level)));
 }
 

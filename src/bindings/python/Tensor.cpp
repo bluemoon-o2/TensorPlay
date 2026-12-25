@@ -1887,10 +1887,12 @@ Tensor alias_for_subclass(const Tensor& self) {
         tensorplay::tpx::impl::set_grad_fn(out, std::move(grad_fn));
     }
     if (tensorplay::tpx::ForwardADLevel::has_any_level()) {
-        const Tensor tangent = tensorplay::tpx::impl::fw_grad(self, 0);
-        if (tangent.defined()) {
-            tensorplay::tpx::impl::set_fw_grad(
-                out, tangent, 0, /*is_inplace_op=*/false);
+        for (uint64_t lvl : tensorplay::tpx::ForwardADLevel::active_levels()) {
+            const Tensor tangent = tensorplay::tpx::impl::fw_grad(self, lvl);
+            if (tangent.defined()) {
+                tensorplay::tpx::impl::set_fw_grad(
+                    out, tangent, lvl, /*is_inplace_op=*/false);
+            }
         }
     }
     return out;
