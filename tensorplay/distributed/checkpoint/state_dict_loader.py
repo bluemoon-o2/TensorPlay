@@ -40,16 +40,22 @@ def _load_state_dict(
     coordinator_rank: int = 0,
     no_dist: bool = False,
     planner: Any = None,
+    *,
+    rollback: bool = False,
 ) -> None:
     dist_wrapper = _DistWrapper(process_group, not no_dist, coordinator_rank)
     planner = planner or DefaultLoadPlanner()
     rollback_state: dict[str, Any] | None = None
+    original_refs: dict[str, Any] | None = None
     metadata: Metadata | None = None
     use_collectives = True
 
     def local_step() -> LoadPlan:
-        nonlocal rollback_state, metadata, use_collectives
-        rollback_state = _snapshot_state_dict(state_dict)
+        nonlocal rollback_state, original_refs, metadata, use_collectives
+        if rollback:
+            rollback_state = _snapshot_state_dict(state_dict)
+        else:
+            original_refs = dict(state_dict)
         try:
             metadata = storage_reader.read_metadata()
         except BaseException as global_error:
@@ -111,6 +117,12 @@ def _load_state_dict(
                 _restore_state_dict(state_dict, rollback_state)
             except BaseException:
                 pass
+        elif original_refs is not None:
+            try:
+                state_dict.clear()
+                state_dict.update(original_refs)
+            except BaseException:
+                pass
         raise
 
 
@@ -122,6 +134,7 @@ def load(
     planner=None,
     process_group=None,
     no_dist=False,
+    rollback: bool = False,
 ) -> None:
     """Load checkpoint values into an existing state dictionary."""
     if not isinstance(state_dict, dict):
@@ -135,12 +148,14 @@ def load(
         )
     working_state_dict = stateful_state_dict
     reader = _storage_setup(storage_reader, checkpoint_id, reader=True)
+    extra_kwargs: dict[str, Any] = {"rollback": True} if rollback else {}
     _load_state_dict(
         working_state_dict,
         reader,
         process_group=process_group,
         no_dist=no_dist or not dist.is_initialized(),
         planner=planner,
+        **extra_kwargs,
     )
     for key in keys:
         value = state_dict[key]
@@ -158,8 +173,11 @@ def load_state_dict(
     coordinator_rank: int = 0,
     no_dist: bool = False,
     planner: Any = None,
+    *,
+    rollback: bool = False,
 ) -> None:
     storage_reader.reset()
+    extra_kwargs: dict[str, Any] = {"rollback": True} if rollback else {}
     _load_state_dict(
         state_dict,
         storage_reader,
@@ -167,6 +185,7 @@ def load_state_dict(
         coordinator_rank=coordinator_rank,
         no_dist=no_dist or not dist.is_initialized(),
         planner=planner,
+        **extra_kwargs,
     )
 
 

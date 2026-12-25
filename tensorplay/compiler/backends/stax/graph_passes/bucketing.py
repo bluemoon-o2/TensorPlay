@@ -64,31 +64,93 @@ def _default_bucket_mode() -> BucketMode:
     return config.tp_distributed_optimizations.bucket_mode or "default"
 
 
+def _resolve_group_size(
+    group_name: Any,
+    node: Node | None = None,
+    *,
+    is_all_gather: bool | None = None,
+) -> int:
+    if isinstance(group_name, Node):
+        pg = group_name.meta.get("val")
+        if pg is not None and hasattr(pg, "size"):
+            size = pg.size() if callable(pg.size) else pg.size
+            return int(size)
+    if isinstance(group_name, str):
+        try:
+            from .....distributed.distributed_core import _resolve_group
+
+            return int(_resolve_group(group_name).size())
+        except Exception:
+            pass
+    if node is not None and "val" in node.meta and node.all_input_nodes:
+        out_val = node.meta["val"]
+        in_val = node.all_input_nodes[0].meta.get("val")
+        if hasattr(out_val, "shape") and hasattr(in_val, "shape"):
+            out_n = _numel_hint_or_raise(out_val, context="collective group size")
+            in_n = _numel_hint_or_raise(in_val, context="collective group size")
+            if is_all_gather is True and in_n > 0 and out_n % in_n == 0:
+                return out_n // in_n
+            if is_all_gather is False and out_n > 0 and in_n % out_n == 0:
+                return in_n // out_n
+    return 1
+
+
+def _extract_ag_args(
+    node: Node,
+) -> tuple[int, Any, bool, tuple[Any, ...]]:
+    if _is_tp_collective_node(node):
+        group_name = node.args[1]
+        group_size = _resolve_group_size(group_name, node, is_all_gather=True)
+        return group_size, group_name, True, tuple(node.args[2:])
+    _, group_size, group_name = node.args[:3]
+    return int(group_size), group_name, False, ()
+
+
+def _extract_rs_args(node: Node) -> tuple[str, int, Any, bool]:
+    if _is_tp_collective_node(node):
+        group_name = node.args[1]
+        group_size = _resolve_group_size(group_name, node, is_all_gather=False)
+        return "sum", group_size, group_name, True
+    _, reduce_op, group_size, group_name = node.args[:4]
+    if not isinstance(reduce_op, str):
+        raise AssertionError(f"expected reduce_op to be str, got {type(reduce_op)}")
+    return reduce_op, int(group_size), group_name, False
+
+
+def _extract_ar_args(node: Node) -> tuple[str, Any, bool]:
+    _, reduce_op, group_name = node.args[:3]
+    if not isinstance(reduce_op, str):
+        raise AssertionError(f"expected reduce_op to be str, got {type(reduce_op)}")
+    return reduce_op, group_name, _is_tp_collective_node(node)
+
+
 # Helper functions moved to top for better organization
-def _ag_group_key(node: Node) -> tuple[str, tp.dtype]:  # type: ignore[name-defined]
-    _, group_size, group_name = node.args
+def _ag_group_key(node: Node) -> tuple[Any, ...]:  # type: ignore[name-defined]
+    _, group_name, is_tp_coll, extra_args = _extract_ag_args(node)
     dtype = node.meta["val"].dtype
-    return (_resolve_group_name(group_name), dtype)
+    resolved = _resolve_group_name(group_name)
+    if is_tp_coll and extra_args:
+        return (resolved, dtype, extra_args)
+    return (resolved, dtype)
 
 
-def _ag_group_key_multidtype(node: Node) -> tuple[str]:
-    _, group_size, group_name = node.args
-    return (_resolve_group_name(group_name),)
+def _ag_group_key_multidtype(node: Node) -> tuple[Any, ...]:
+    _, group_name, is_tp_coll, extra_args = _extract_ag_args(node)
+    resolved = _resolve_group_name(group_name)
+    if is_tp_coll and extra_args:
+        return (resolved, extra_args)
+    return (resolved,)
 
 
 def _rs_group_key(node: Node) -> tuple[str, str, tp.dtype]:  # type: ignore[name-defined]
-    _, reduce_op, group_size, group_name = node.args
+    reduce_op, _, group_name, _ = _extract_rs_args(node)
     dtype = node.meta["val"].dtype
-    if not isinstance(reduce_op, str):
-        raise AssertionError(f"expected reduce_op to be str, got {type(reduce_op)}")
     return (_resolve_group_name(group_name), reduce_op, dtype)
 
 
 def _ar_group_key(node: Node) -> tuple[str, str, tp.dtype]:
-    _, reduce_op, group_name = node.args
+    reduce_op, group_name, _ = _extract_ar_args(node)
     dtype = node.meta["val"].dtype
-    if not isinstance(reduce_op, str):
-        raise AssertionError(f"expected reduce_op to be str, got {type(reduce_op)}")
     return (_resolve_group_name(group_name), reduce_op, dtype)
 
 
@@ -172,17 +234,31 @@ def _hint_int_or_raise(value: object, *, context: str) -> int:
     return int(expr)
 
 
-def _numel_hint_or_raise(tensor: tp.Tensor, *, context: str) -> int:
-    return _hint_int_or_raise(tensor.numel(), context=context)
+def _numel_hint_or_raise(tensor: Any, *, context: str) -> int:
+    numel_attr = getattr(tensor, "numel", None)
+    if callable(numel_attr):
+        return _hint_int_or_raise(numel_attr(), context=context)
+    total = 1
+    for dim in getattr(tensor, "shape", ()):
+        total *= _hint_int_or_raise(dim, context=context)
+    return total
 
 
 def _size_bytes_hint_or_raise(
-    tensor: tp.Tensor,
+    tensor: Any,
     *,
     dtype: tp.dtype | None = None,
     context: str,
 ) -> int:
-    element_size = tensor.element_size() if dtype is None else dtype.itemsize
+    if dtype is not None:
+        element_size = dtype.itemsize
+    else:
+        elem_fn = getattr(tensor, "element_size", None)
+        if callable(elem_fn):
+            element_size = int(elem_fn())
+        else:
+            tensor_dtype = getattr(tensor, "dtype", None)
+            element_size = int(getattr(tensor_dtype, "itemsize", 4))
     return _numel_hint_or_raise(tensor, context=context) * element_size
 
 
@@ -210,8 +286,10 @@ def _get_collective_node_from_wait(node: Node) -> Node | None:
             return None
     if not isinstance(arg.target, Callable):
         return None
-    # pyrefly: ignore [missing-attribute]
-    coll: NCCL_COLL = get_collective_type_from_kernel_name(arg.target.name())
+    target_name = _get_target_name(arg.target)
+    if not target_name:
+        return None
+    coll: NCCL_COLL = get_collective_type_from_kernel_name(target_name)
     if coll == NCCL_COLL.UNSUPPORTED:
         return None
     return arg
@@ -410,6 +488,7 @@ def bucket_all_gather(
     if len(ag_buckets) == 0:
         return
     merge_all_gather(gm, ag_buckets, mode)
+    gm.recompile()
 
 
 def bucket_reduce_scatter(
@@ -430,11 +509,48 @@ def bucket_reduce_scatter(
     if len(rs_buckets) == 0:
         return
     merge_reduce_scatter(gm, rs_buckets, mode)
+    gm.recompile()
+
+
+def _get_target_name(target: Any) -> str:
+    op_def = getattr(target, "_op_def", None)
+    if op_def is not None:
+        op_name = getattr(op_def, "_name", None)
+        if isinstance(op_name, str):
+            return op_name
+    raw_name = getattr(target, "_name", None)
+    if isinstance(raw_name, str):
+        return raw_name
+    name_attr = getattr(target, "name", None)
+    if callable(name_attr):
+        try:
+            resolved = name_attr()
+            if isinstance(resolved, str):
+                return resolved
+        except Exception:
+            pass
+    elif isinstance(name_attr, str):
+        return name_attr
+    dunder_name = getattr(target, "__name__", None)
+    return dunder_name if isinstance(dunder_name, str) else ""
 
 
 def _is_custom_collective(target: Any, expected_name: str) -> bool:
-    name = getattr(target, "_name", None) or getattr(target, "__name__", None)
-    return name == expected_name
+    name = _get_target_name(target)
+    if not name:
+        return False
+    return (
+        name == expected_name
+        or name == f"{expected_name}.default"
+        or name.replace(".", "::", 1) == expected_name
+    )
+
+
+def _is_tp_collective_node(node: Node) -> bool:
+    if node.op != "call_function":
+        return False
+    name = _get_target_name(node.target)
+    return name.startswith("tp_collectives::") or name.startswith("tp_collectives.")
 
 
 def _matches_tp_op(target: Any, op_name: str) -> bool:
@@ -450,6 +566,7 @@ def _matches_tp_op(target: Any, op_name: str) -> bool:
 def is_all_gather_into_tensor(node: Node) -> bool:  # type: ignore[arg-type]
     return node.op == "call_function" and (
         _is_custom_collective(node.target, "tp_collectives::all_gather")
+        or _is_custom_collective(node.target, "tp_collectives::all_gather_async")
         or _matches_tp_op(node.target, "all_gather_into_tensor")
         or _matches_tp_op(node.target, "all_gather_into_tensor_out")
     )
@@ -458,17 +575,23 @@ def is_all_gather_into_tensor(node: Node) -> bool:  # type: ignore[arg-type]
 def is_reduce_scatter_tensor(node: Node) -> bool:
     return node.op == "call_function" and (
         _is_custom_collective(node.target, "tp_collectives::reduce_scatter")
+        or _is_custom_collective(node.target, "tp_collectives::reduce_scatter_async")
         or _matches_tp_op(node.target, "reduce_scatter_tensor")
     )
 
 
 def is_wait_tensor(node: Node) -> bool:
-    return node.op == "call_function" and _matches_tp_op(node.target, "wait_tensor")
+    return node.op == "call_function" and (
+        _is_custom_collective(node.target, "tp_collectives::wait_tensor")
+        or _matches_tp_op(node.target, "wait_tensor")
+        or _get_target_name(node.target) == "wait_tensor"
+    )
 
 
 def is_all_reduce_tensor(node: Node) -> bool:
     return node.op == "call_function" and (
         _is_custom_collective(node.target, "tp_collectives::all_reduce")
+        or _is_custom_collective(node.target, "tp_collectives::all_reduce_async")
         or _matches_tp_op(node.target, "all_reduce")
     )
 
@@ -801,6 +924,7 @@ def bucket_all_reduce(
         return
     for bucket in ar_buckets:
         merge_all_reduce_bucket(gm.graph, bucket, mode)
+    gm.recompile()
 
 
 @tp.library.custom_op("bucketing::_pre_bucket_reduce_scatter", mutates_args={})
@@ -1246,15 +1370,19 @@ def _insert_fn_trace_before_node(  # type: ignore[no-untyped-def]
 
 def has_mergeable_all_gather_convert_dtype(n: Node) -> bool:
     node_in = n.args[0]
-    return (
+    if not (
         is_all_gather_into_tensor(n)
         and isinstance(node_in, Node)
         and node_in.op == "call_function"
-        and (
-            node_in.target is tp.ops.tp.convert_element_type.default
-            or node_in.target is tp.ops.tp._to_copy.default
-        )
         and len(node_in.users) == 1
+    ):
+        return False
+    to_pkt = getattr(tp.ops.tp, "to", None)
+    to_dtype = getattr(to_pkt, "dtype", None) if to_pkt is not None else None
+    return (
+        _matches_tp_op(node_in.target, "convert_element_type")
+        or _matches_tp_op(node_in.target, "_to_copy")
+        or (to_dtype is not None and node_in.target == to_dtype)
     )
 
 
@@ -1263,44 +1391,49 @@ def _sort_bucket_region(
     new_nodes: list[Node],
     new_nodes_inputs: list[Node],
 ) -> None:
-    """Topologically sort the smallest region spanning *new_nodes* and their inputs.
+    """Topologically sort the smallest region spanning *new_nodes*, their inputs,
+    and any external users that precede the end of *new_nodes*.
 
     After bucketing inserts *new_nodes*, some *new_nodes_inputs* may sit after
-    the new collective in the linked list.  This sorts just the affected
-    region so every input precedes its consumer.
-
-    Complexity: O(D) where D = distance between the farthest input and
-    new_nodes in the linked list.  No full-graph enumeration.
+    the new collective, or some users of replaced waits may sit before it.
+    Sorting the minimal covering interval restores valid topological order.
     """
-    if not new_nodes or not new_nodes_inputs:
+    if not new_nodes:
         return
 
     new_set: OrderedSet[Node] = OrderedSet(new_nodes)
-    external: OrderedSet[Node] = OrderedSet(
+    external_inps: OrderedSet[Node] = OrderedSet(
         [inp for inp in new_nodes_inputs if inp not in new_set]
     )
-    if not external:
+    external_users: OrderedSet[Node] = OrderedSet(
+        [
+            user
+            for node in new_nodes
+            for user in node.users
+            if user not in new_set and user.op != "output"
+        ]
+    )
+    if not external_inps and not external_users:
         return
 
-    # Walk backward/forward from the new_nodes span to find all external
-    # inputs.  ``remaining`` counts how many we still need to locate;
-    # each walk stops as soon as its share is found.
     first = new_nodes[0]
     last = new_nodes[-1]
-    remaining = len(external)
+    rem_back = OrderedSet(external_inps) | OrderedSet(external_users)
+    rem_fwd = OrderedSet(external_inps)
 
     cursor: Node | None = first.prev
-    while cursor is not None and cursor.op != "placeholder" and remaining > 0:
-        if cursor in external:
+    while cursor is not None and cursor.op != "placeholder" and rem_back:
+        if cursor in rem_back:
             first = cursor
-            remaining -= 1
+            rem_back.discard(cursor)
+            rem_fwd.discard(cursor)
         cursor = cursor.prev
 
     cursor = last.next
-    while cursor is not None and cursor.op != "output" and remaining > 0:
-        if cursor in external:
+    while cursor is not None and cursor.op != "output" and rem_fwd:
+        if cursor in rem_fwd:
             last = cursor
-            remaining -= 1
+            rem_fwd.discard(cursor)
         cursor = cursor.next
 
     if first is last:
@@ -1315,6 +1448,473 @@ def _sort_bucket_region(
         cursor = cursor.next
 
     _stable_topological_sort_region(g, region)
+
+
+def _meta_empty(shape: tuple[int, ...], dtype: tp.dtype, device: Any) -> tp.Tensor:
+    return tp.empty(shape, dtype=dtype, device=device)
+
+
+def _default_direct_insert_before(g: Graph, bucket_ins: list[Node]) -> Node:
+    pos = {node: idx for idx, node in enumerate(g.nodes)}
+    latest_inp = max(bucket_ins, key=lambda n: pos[n])
+    return latest_inp.next
+
+
+def _move_early_wait_descendants_after(
+    g: Graph, bucket_waits: list[Node], anchor: Node
+) -> None:
+    pos = {node: idx for idx, node in enumerate(g.nodes)}
+    anchor_pos = pos[anchor]
+    wait_set = set(bucket_waits)
+    early_descendants: set[Node] = set()
+    stack = [
+        user
+        for wait_n in bucket_waits
+        for user in wait_n.users
+        if user.op != "output" and user not in wait_set
+    ]
+    while stack:
+        curr = stack.pop()
+        if curr in early_descendants or curr.op == "output":
+            continue
+        if pos[curr] < anchor_pos:
+            early_descendants.add(curr)
+            for user in curr.users:
+                if user not in early_descendants and user.op != "output":
+                    stack.append(user)
+    if not early_descendants:
+        return
+    ordered = sorted(early_descendants, key=lambda n: pos[n])
+    insert_before_node = anchor.next
+    for node in ordered:
+        insert_before_node.prepend(node)
+
+
+def _finalize_direct_bucket(
+    g: Graph,
+    bucket_nodes: list[Node],
+    bucket_ins: list[Node],
+    bucket_waits: list[Node],
+    new_nodes: list[Node],
+    new_outs: list[Node],
+    pre_nodes_map: dict[Node, list[Node]],
+    wait_insertion_point: Node | None,
+) -> tuple[list[Node], dict[Node, Node]]:
+    if new_nodes:
+        _move_early_wait_descendants_after(g, bucket_waits, new_nodes[-1])
+
+    replacements = {
+        orig_wait: new_out
+        for orig_wait, new_out in zip(bucket_waits, new_outs)
+    }
+    replaced_users: list[Node] = []
+    for orig_wait, new_out in zip(bucket_waits, new_outs):
+        replaced_users.extend(orig_wait.users)
+        orig_wait.replace_all_uses_with(new_out)
+    _recompute_changed_user_metadata(replaced_users)
+
+    if wait_insertion_point is not None:
+        wait_start_idx = None
+        for idx, node in enumerate(new_nodes):
+            if is_wait_tensor(node):
+                wait_start_idx = idx
+                break
+        if wait_start_idx is not None:
+            for node in new_nodes[wait_start_idx:]:
+                wait_insertion_point.prepend(node)
+
+    if bucket_nodes:
+        overlap_log.debug(
+            "Bucketing nodes: %s, New nodes: %s",
+            ",".join([n.name for n in bucket_nodes]),
+            ",".join([n.name for n in new_nodes]),
+        )
+    _populate_node_meta(bucket_nodes, new_nodes)
+
+    for node, wait_n in zip(bucket_nodes, bucket_waits):
+        g.erase_node(wait_n)
+        g.erase_node(node)
+        for pre_node in reversed(pre_nodes_map[node]):
+            g.erase_node(pre_node)
+
+    _sort_bucket_region(g, new_nodes, bucket_ins)
+    return new_nodes, replacements
+
+
+def _merge_tp_collectives_all_gather(
+    g: Graph,
+    ag_nodes: list[Node],
+    group_size: int,
+    insert_before: Node | None = None,
+    wait_insertion_point: Node | None = None,
+) -> tuple[list[Node], dict[Node, Node]]:
+    ag0 = ag_nodes[0]
+    bucket_ins: list[Node] = []
+    bucket_waits: list[Node] = []
+    pre_nodes_map: dict[Node, list[Node]] = defaultdict(list)
+
+    for n in ag_nodes:
+        if len(n.users) != 1:
+            raise AssertionError(f"Expected single user for {n}, got {n.users}")
+        wait_n = next(iter(n.users))
+        node_in = n.args[0]
+        if not isinstance(node_in, Node):
+            raise AssertionError(f"expected node_in to be a Node, got {type(node_in)}")
+        bucket_ins.append(node_in)
+        bucket_waits.append(wait_n)
+
+    if insert_before is None:
+        insert_before = _default_direct_insert_before(g, bucket_ins)
+
+    ag_target = ag0.target
+    wait_target = bucket_waits[0].target
+    ag_dtypes = [n.meta["val"].dtype for n in ag_nodes]
+    is_multidtype = len(set(ag_dtypes)) > 1
+    bucket_dtype = tp.uint8 if is_multidtype else ag_dtypes[0]
+    device = ag0.meta["val"].device
+    in_numels = [
+        _numel_hint_or_raise(inp.meta["val"], context="all-gather bucket split")
+        for inp in bucket_ins
+    ]
+    split_sizes = (
+        [
+            numel * int(out_dtype.itemsize)
+            for numel, out_dtype in zip(in_numels, ag_dtypes)
+        ]
+        if is_multidtype
+        else list(in_numels)
+    )
+    out_shapes = [tuple(int(d) for d in n.meta["val"].shape) for n in ag_nodes]
+    total_in_size = sum(split_sizes)
+
+    new_nodes: list[Node] = []
+    flat_nodes: list[Node] = []
+    new_outs: list[Node] = []
+
+    with g.inserting_before(insert_before):
+        for inp, numel, split_size, out_dtype in zip(
+            bucket_ins, in_numels, split_sizes, ag_dtypes
+        ):
+            src = inp
+            if inp.meta["val"].dtype != out_dtype:
+                src = g.call_function(
+                    tp.ops.tp.to.dtype, (inp, out_dtype), {}
+                )
+                src.meta["val"] = _meta_empty(
+                    tuple(int(d) for d in inp.meta["val"].shape),
+                    out_dtype,
+                    device,
+                )
+                new_nodes.append(src)
+            flat = g.call_function(tp.ops.tp.reshape.default, (src, [-1]), {})
+            flat.meta["val"] = _meta_empty((numel,), out_dtype, device)
+            new_nodes.append(flat)
+            if is_multidtype and out_dtype != tp.uint8:
+                flat_contig = g.call_function(
+                    tp.ops.tp.contiguous.default, (flat,), {}
+                )
+                flat_contig.meta["val"] = _meta_empty(
+                    (numel,), out_dtype, device
+                )
+                new_nodes.append(flat_contig)
+                flat = g.call_function(
+                    tp.ops.tp.view.dtype, (flat_contig, tp.uint8), {}
+                )
+                flat.meta["val"] = _meta_empty(
+                    (split_size,), tp.uint8, device
+                )
+                new_nodes.append(flat)
+            flat_nodes.append(flat)
+
+        cat_in = g.call_function(tp.ops.tp.cat.default, (flat_nodes, 0), {})
+        cat_in.meta["val"] = _meta_empty((total_in_size,), bucket_dtype, device)
+        new_nodes.append(cat_in)
+
+        bucket_ag = g.call_function(ag_target, (cat_in, *ag0.args[1:]), dict(ag0.kwargs))
+        bucket_ag.meta["val"] = _meta_empty(
+            (group_size * total_in_size,), bucket_dtype, device
+        )
+        new_nodes.append(bucket_ag)
+
+        bucket_wait = g.call_function(wait_target, (bucket_ag,), {})
+        bucket_wait.meta["val"] = _meta_empty(
+            (group_size * total_in_size,), bucket_dtype, device
+        )
+        new_nodes.append(bucket_wait)
+
+        reshaped = g.call_function(
+            tp.ops.tp.reshape.default,
+            (bucket_wait, [group_size, total_in_size]),
+            {},
+        )
+        reshaped.meta["val"] = _meta_empty(
+            (group_size, total_in_size), bucket_dtype, device
+        )
+        new_nodes.append(reshaped)
+
+        splits = g.call_function(
+            tp.ops.tp.split_with_sizes.default,
+            (reshaped, list(split_sizes), 1),
+            {},
+        )
+        splits.meta["val"] = tuple(
+            _meta_empty((group_size, sz), bucket_dtype, device)
+            for sz in split_sizes
+        )
+        new_nodes.append(splits)
+
+        for idx, (numel, split_size, out_dtype, out_shape) in enumerate(
+            zip(in_numels, split_sizes, ag_dtypes, out_shapes)
+        ):
+            part = g.call_function(operator.getitem, (splits, idx), {})
+            part.meta["val"] = _meta_empty(
+                (group_size, split_size), bucket_dtype, device
+            )
+            new_nodes.append(part)
+
+            if is_multidtype and out_dtype != tp.uint8:
+                part_flat = g.call_function(
+                    tp.ops.tp.reshape.default, (part, [-1]), {}
+                )
+                part_flat.meta["val"] = _meta_empty(
+                    (group_size * split_size,), tp.uint8, device
+                )
+                new_nodes.append(part_flat)
+                # Materialize a fresh aligned 1D byte buffer before reinterpreting
+                # as out_dtype so preceding unaligned slices never fail view().
+                part_aligned = g.call_function(
+                    tp.ops.tp.clone.default, (part_flat,), {}
+                )
+                part_aligned.meta["val"] = _meta_empty(
+                    (group_size * split_size,), tp.uint8, device
+                )
+                new_nodes.append(part_aligned)
+                part = g.call_function(
+                    tp.ops.tp.view.dtype, (part_aligned, out_dtype), {}
+                )
+                part.meta["val"] = _meta_empty(
+                    (group_size * numel,), out_dtype, device
+                )
+                new_nodes.append(part)
+
+            out_node = g.call_function(
+                tp.ops.tp.reshape.default, (part, list(out_shape)), {}
+            )
+            out_node.meta["val"] = _meta_empty(out_shape, out_dtype, device)
+            new_nodes.append(out_node)
+            new_outs.append(out_node)
+
+    return _finalize_direct_bucket(
+        g,
+        ag_nodes,
+        bucket_ins,
+        bucket_waits,
+        new_nodes,
+        new_outs,
+        pre_nodes_map,
+        wait_insertion_point,
+    )
+
+
+def _merge_tp_collectives_reduce_scatter(
+    g: Graph,
+    rs_nodes: list[Node],
+    group_size: int,
+    insert_before: Node | None = None,
+    wait_insertion_point: Node | None = None,
+) -> tuple[list[Node], dict[Node, Node]]:
+    rs0 = rs_nodes[0]
+    bucket_ins: list[Node] = []
+    bucket_waits: list[Node] = []
+    pre_nodes_map: dict[Node, list[Node]] = defaultdict(list)
+
+    for n in rs_nodes:
+        if len(n.users) != 1:
+            raise AssertionError(f"Expected single user for {n}, got {n.users}")
+        wait_n = next(iter(n.users))
+        node_in = n.args[0]
+        if not isinstance(node_in, Node):
+            raise AssertionError(f"expected node_in to be a Node, got {type(node_in)}")
+        bucket_ins.append(node_in)
+        bucket_waits.append(wait_n)
+
+    if insert_before is None:
+        insert_before = _default_direct_insert_before(g, bucket_ins)
+
+    rs_target = rs0.target
+    wait_target = bucket_waits[0].target
+    reduce_dtype = rs0.meta["val"].dtype
+    device = rs0.meta["val"].device
+    out_shapes = [tuple(int(d) for d in n.meta["val"].shape) for n in rs_nodes]
+    shard_numels = [
+        _numel_hint_or_raise(n.meta["val"], context="reduce-scatter bucket split")
+        for n in rs_nodes
+    ]
+    total_shard_numel = sum(shard_numels)
+
+    new_nodes: list[Node] = []
+    rs_flat_nodes: list[Node] = []
+    new_outs: list[Node] = []
+
+    with g.inserting_before(insert_before):
+        for inp, shard_numel in zip(bucket_ins, shard_numels):
+            flat_2d = g.call_function(
+                tp.ops.tp.reshape.default, (inp, [group_size, shard_numel]), {}
+            )
+            flat_2d.meta["val"] = _meta_empty(
+                (group_size, shard_numel), reduce_dtype, device
+            )
+            new_nodes.append(flat_2d)
+            rs_flat_nodes.append(flat_2d)
+
+        cat_2d = g.call_function(tp.ops.tp.cat.default, (rs_flat_nodes, 1), {})
+        cat_2d.meta["val"] = _meta_empty(
+            (group_size, total_shard_numel), reduce_dtype, device
+        )
+        new_nodes.append(cat_2d)
+
+        flat_in = g.call_function(tp.ops.tp.reshape.default, (cat_2d, [-1]), {})
+        flat_in.meta["val"] = _meta_empty(
+            (group_size * total_shard_numel,), reduce_dtype, device
+        )
+        new_nodes.append(flat_in)
+
+        bucket_rs = g.call_function(rs_target, (flat_in, *rs0.args[1:]), dict(rs0.kwargs))
+        bucket_rs.meta["val"] = _meta_empty(
+            (total_shard_numel,), reduce_dtype, device
+        )
+        new_nodes.append(bucket_rs)
+
+        bucket_wait = g.call_function(wait_target, (bucket_rs,), {})
+        bucket_wait.meta["val"] = _meta_empty(
+            (total_shard_numel,), reduce_dtype, device
+        )
+        new_nodes.append(bucket_wait)
+
+        splits = g.call_function(
+            tp.ops.tp.split_with_sizes.default,
+            (bucket_wait, list(shard_numels), 0),
+            {},
+        )
+        splits.meta["val"] = tuple(
+            _meta_empty((numel,), reduce_dtype, device) for numel in shard_numels
+        )
+        new_nodes.append(splits)
+
+        for idx, (numel, out_shape) in enumerate(zip(shard_numels, out_shapes)):
+            part = g.call_function(operator.getitem, (splits, idx), {})
+            part.meta["val"] = _meta_empty((numel,), reduce_dtype, device)
+            new_nodes.append(part)
+
+            out_node = g.call_function(
+                tp.ops.tp.reshape.default, (part, list(out_shape)), {}
+            )
+            out_node.meta["val"] = _meta_empty(out_shape, reduce_dtype, device)
+            new_nodes.append(out_node)
+            new_outs.append(out_node)
+
+    return _finalize_direct_bucket(
+        g,
+        rs_nodes,
+        bucket_ins,
+        bucket_waits,
+        new_nodes,
+        new_outs,
+        pre_nodes_map,
+        wait_insertion_point,
+    )
+
+
+def _merge_tp_collectives_all_reduce(
+    g: Graph,
+    ar_nodes: list[Node],
+    insert_before: Node | None = None,
+    wait_insertion_point: Node | None = None,
+) -> tuple[list[Node], dict[Node, Node]]:
+    ar0 = ar_nodes[0]
+    bucket_ins: list[Node] = []
+    bucket_waits: list[Node] = []
+    pre_nodes_map: dict[Node, list[Node]] = defaultdict(list)
+
+    for n in ar_nodes:
+        if len(n.users) != 1:
+            raise AssertionError(f"Expected single user for {n}, got {n.users}")
+        wait_n = next(iter(n.users))
+        node_in = n.args[0]
+        if not isinstance(node_in, Node):
+            raise AssertionError(f"expected node_in to be a Node, got {type(node_in)}")
+        bucket_ins.append(node_in)
+        bucket_waits.append(wait_n)
+
+    if insert_before is None:
+        insert_before = _default_direct_insert_before(g, bucket_ins)
+
+    ar_target = ar0.target
+    wait_target = bucket_waits[0].target
+    reduce_dtype = ar0.meta["val"].dtype
+    device = ar0.meta["val"].device
+    out_shapes = [tuple(int(d) for d in n.meta["val"].shape) for n in ar_nodes]
+    numels = [
+        _numel_hint_or_raise(n.meta["val"], context="all-reduce bucket split")
+        for n in ar_nodes
+    ]
+    total_numel = sum(numels)
+
+    new_nodes: list[Node] = []
+    ar_flat_nodes: list[Node] = []
+    new_outs: list[Node] = []
+
+    with g.inserting_before(insert_before):
+        for inp, numel in zip(bucket_ins, numels):
+            flat = g.call_function(tp.ops.tp.reshape.default, (inp, [-1]), {})
+            flat.meta["val"] = _meta_empty((numel,), reduce_dtype, device)
+            new_nodes.append(flat)
+            ar_flat_nodes.append(flat)
+
+        cat_in = g.call_function(tp.ops.tp.cat.default, (ar_flat_nodes, 0), {})
+        cat_in.meta["val"] = _meta_empty((total_numel,), reduce_dtype, device)
+        new_nodes.append(cat_in)
+
+        bucket_ar = g.call_function(ar_target, (cat_in, *ar0.args[1:]), dict(ar0.kwargs))
+        bucket_ar.meta["val"] = _meta_empty((total_numel,), reduce_dtype, device)
+        new_nodes.append(bucket_ar)
+
+        bucket_wait = g.call_function(wait_target, (bucket_ar,), {})
+        bucket_wait.meta["val"] = _meta_empty((total_numel,), reduce_dtype, device)
+        new_nodes.append(bucket_wait)
+
+        splits = g.call_function(
+            tp.ops.tp.split_with_sizes.default,
+            (bucket_wait, list(numels), 0),
+            {},
+        )
+        splits.meta["val"] = tuple(
+            _meta_empty((numel,), reduce_dtype, device) for numel in numels
+        )
+        new_nodes.append(splits)
+
+        for idx, (numel, out_shape) in enumerate(zip(numels, out_shapes)):
+            part = g.call_function(operator.getitem, (splits, idx), {})
+            part.meta["val"] = _meta_empty((numel,), reduce_dtype, device)
+            new_nodes.append(part)
+
+            out_node = g.call_function(
+                tp.ops.tp.reshape.default, (part, list(out_shape)), {}
+            )
+            out_node.meta["val"] = _meta_empty(out_shape, reduce_dtype, device)
+            new_nodes.append(out_node)
+            new_outs.append(out_node)
+
+    return _finalize_direct_bucket(
+        g,
+        ar_nodes,
+        bucket_ins,
+        bucket_waits,
+        new_nodes,
+        new_outs,
+        pre_nodes_map,
+        wait_insertion_point,
+    )
 
 
 def process_collective_bucket(
@@ -1435,23 +2035,34 @@ def merge_reduce_scatter_bucket(
     # Validate bucket consistency
     rs0 = rs_nodes[0]
     rs0_val = rs0.meta["val"]
-    _, reduce_op, group_size, group_name = rs0.args
+    reduce_op, group_size, group_name, is_tp_coll = _extract_rs_args(rs0)
     group_name_str = _resolve_group_name(group_name)
     reduce_dtype = rs0_val.dtype
     device = rs0_val.device
 
     for n in rs_nodes:
         rs_val = n.meta["val"]
+        n_reduce_op, n_group_size, n_group_name, n_is_tp_coll = _extract_rs_args(n)
         if not (
-            n.args[1] == reduce_op
-            and n.args[2] == group_size
-            and _resolve_group_name(n.args[3]) == group_name_str
+            n_is_tp_coll == is_tp_coll
+            and n_reduce_op == reduce_op
+            and n_group_size == group_size
+            and _resolve_group_name(n_group_name) == group_name_str
             and rs_val.device == device
             and rs_val.dtype == reduce_dtype
         ):
             raise AssertionError(
                 f"reduce_scatter node {n} does not match bucket parameters"
             )
+
+    if is_tp_coll:
+        return _merge_tp_collectives_reduce_scatter(
+            g,
+            rs_nodes,
+            group_size,
+            insert_before=insert_before,
+            wait_insertion_point=wait_insertion_point,
+        )
 
     # Choose merge function based on mode
     rs_merge_fn = reduce_scatter_merge_fn_to_trace
@@ -1496,22 +2107,32 @@ def merge_all_reduce_bucket(
 ) -> tuple[list[Node], dict[Node, Node]]:
     ar0 = ar_nodes[0]
     ar0_val = ar0.meta["val"]
-    _, reduce_op, group_name = ar0.args
+    reduce_op, group_name, is_tp_coll = _extract_ar_args(ar0)
     group_name_str = _resolve_group_name(group_name)
     reduce_dtype = ar0_val.dtype
     device = ar0_val.device
 
     for n in ar_nodes:
         ar_val = n.meta["val"]
+        n_reduce_op, n_group_name, n_is_tp_coll = _extract_ar_args(n)
         if not (
-            n.args[1] == reduce_op
-            and _resolve_group_name(n.args[2]) == group_name_str
+            n_is_tp_coll == is_tp_coll
+            and n_reduce_op == reduce_op
+            and _resolve_group_name(n_group_name) == group_name_str
             and ar_val.device == device
             and ar_val.dtype == reduce_dtype
         ):
             raise AssertionError(
                 f"all_reduce node {n} does not match bucket parameters"
             )
+
+    if is_tp_coll:
+        return _merge_tp_collectives_all_reduce(
+            g,
+            ar_nodes,
+            insert_before=insert_before,
+            wait_insertion_point=wait_insertion_point,
+        )
 
     ar_merge_fn = all_reduce_merge_fn_to_trace
 
@@ -1549,21 +2170,34 @@ def merge_all_gather_bucket(
     wait_insertion_point: Node | None = None,
 ) -> tuple[list[Node], dict[Node, Node]]:
     mode = mode or _default_bucket_mode()
-    from .....distributed.distributed_core import _resolve_process_group
+    from .....distributed.distributed_core import _resolve_group
 
     ag0 = ag_nodes[0]
-    _, group_size, group_name = ag0.args
+    group_size, group_name, is_tp_coll, extra_args = _extract_ag_args(ag0)
     group_name_str = _resolve_group_name(group_name)
     _ag_dtypes: list[tp.dtype] = []  # type: ignore[name-defined]
 
     for n in ag_nodes:
+        n_group_size, n_group_name, n_is_tp_coll, n_extra_args = _extract_ag_args(n)
         if not (
-            n.args[1] == group_size and _resolve_group_name(n.args[2]) == group_name_str
+            n_is_tp_coll == is_tp_coll
+            and n_group_size == group_size
+            and _resolve_group_name(n_group_name) == group_name_str
+            and n_extra_args == extra_args
         ):
             raise AssertionError(
                 f"all_gather node {n} does not match bucket parameters"
             )
         _ag_dtypes.append(n.meta["val"].dtype)
+
+    if is_tp_coll:
+        return _merge_tp_collectives_all_gather(
+            g,
+            ag_nodes,
+            group_size,
+            insert_before=insert_before,
+            wait_insertion_point=wait_insertion_point,
+        )
 
     bucket_dtype = pick_bucket_dtype(_ag_dtypes)
 
@@ -1575,7 +2209,7 @@ def merge_all_gather_bucket(
         ag_merge_fn = all_gather_merge_fn_to_trace_custom_ops  # type: ignore[assignment]
 
     # pyrefly: ignore [bad-argument-type]
-    rank: int = dist.get_rank(_resolve_process_group(group_name_str))
+    rank: int = dist.get_rank(_resolve_group(group_name_str))
 
     group_name_val = (
         group_name.meta["val"] if isinstance(group_name, Node) else group_name
@@ -1615,12 +2249,8 @@ def merge_reduce_scatter(
     mode = mode or _default_bucket_mode()
     with timed_block("graph.bucketing.merge_reduce_scatter"):
         trace_structured(
-            "artifact",
-            metadata_fn=lambda: {
-                "name": "graph_bucketing_passes_reduce_scatter_buckets",
-                "encoding": "string",
-            },
-            payload_fn=lambda: str(rs_buckets),
+            "graph_bucketing_passes_reduce_scatter_buckets",
+            {"buckets": str(rs_buckets)},
         )
 
         g = gm.graph
@@ -1640,12 +2270,8 @@ def merge_all_gather(
     mode = mode or _default_bucket_mode()
     with timed_block("graph.bucketing.merge_all_gather"):
         trace_structured(
-            "artifact",
-            metadata_fn=lambda: {
-                "name": "graph_bucketing_passes_all_gather_buckets",
-                "encoding": "string",
-            },
-            payload_fn=lambda: str(ag_buckets),
+            "graph_bucketing_passes_all_gather_buckets",
+            {"buckets": str(ag_buckets)},
         )
 
         g = gm.graph

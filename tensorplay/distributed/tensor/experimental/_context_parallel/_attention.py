@@ -224,22 +224,60 @@ class _AllGatherRotater(_RingRotater):
         self._pg = pg
         self._seq_dim = seq_dim
         self._aggregated_buffer: tp.Tensor | None = None
+        self._work: Any = None
+        self._send_buf: tp.Tensor | None = None
         self._idx = 0
+
+    def _wait_buffer(self) -> tp.Tensor:
+        if self._aggregated_buffer is None:
+            raise AssertionError("all-gather buffer has not been initialized")
+        if self._work is not None:
+            if self._work.wait() is False:
+                raise TimeoutError("context-parallel all-gather timed out")
+            self._work = None
+            self._send_buf = None
+        self._aggregated_buffer = _maybe_wait(self._aggregated_buffer)
+        return self._aggregated_buffer
 
     def exchange_buffers(self, curr_buffer: tp.Tensor) -> None:
         self._idx += 1
         if self._aggregated_buffer is None:
-            self._aggregated_buffer = ft_c.all_gather_single(
-                curr_buffer.contiguous(), gather_dim=0, group=self._pg
-            )
+            from tensorplay.graph import capturing
+
+            send_buf = curr_buffer.contiguous()
+            if capturing():
+                self._aggregated_buffer = ft_c.all_gather_single(
+                    send_buf, gather_dim=0, group=self._pg
+                )
+            elif tp.is_grad_enabled() and send_buf.requires_grad:
+                size = dist.get_world_size(self._pg)
+                rank = dist.get_rank(self._pg)
+                self._aggregated_buffer = ft_c.AllGatherTensorWithAutograd.apply(
+                    self._pg.group_name, size, rank, send_buf
+                )
+            else:
+                size = dist.get_world_size(self._pg)
+                out_shape = (
+                    (size * int(send_buf.shape[0]), *tuple(int(d) for d in send_buf.shape[1:]))
+                    if send_buf.ndim > 0
+                    else (size,)
+                )
+                out = tp.empty(out_shape, dtype=send_buf.dtype, device=send_buf.device)
+                self._send_buf = send_buf
+                self._work = dist.all_gather_single(
+                    out, send_buf, group=self._pg, async_op=True
+                )
+                self._aggregated_buffer = out
+        elif self._work is not None or isinstance(
+            self._aggregated_buffer, ft_c.AsyncCollectiveTensor
+        ):
+            self._wait_buffer()
 
     def next_buffer(self) -> tp.Tensor:
         rank = dist.get_rank(self._pg)
         idx = rank - self._idx
-        if self._aggregated_buffer is None:
-            raise AssertionError
-        self._aggregated_buffer = _maybe_wait(self._aggregated_buffer)
-        return self._aggregated_buffer.chunk(dist.get_world_size(self._pg))[idx]
+        aggregated = self._wait_buffer()
+        return aggregated.chunk(dist.get_world_size(self._pg))[idx]
 
 
 def _create_rotater(

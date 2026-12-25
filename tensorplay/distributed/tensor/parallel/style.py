@@ -183,7 +183,12 @@ class SequenceParallel(ParallelStyle):
         del name
         for param_name, param in list(module._parameters.items()):
             if param is not None:
-                module._parameters[param_name] = distribute_tensor(param, mesh, _single_layout(Replicate(), mesh))
+                module._parameters[param_name] = distribute_tensor(
+                    param,
+                    mesh,
+                    _single_layout(Replicate(), mesh),
+                    src_data_rank=self.src_data_rank,
+                )
 
     def _input(self, module: Any, inputs: tuple[Any, ...], mesh: Any) -> tuple[Any, ...]:
         del module

@@ -36,6 +36,362 @@ def _unwrap_local_tensor(value: Any) -> Any:
     return to_local() if callable(to_local) else value
 
 
+_PENDING_COLLECTIVE_WORK: dict[tuple[int, str], tuple[Any, Any, Any]] = {}
+
+
+def _dtype_to_name(dtype: Any) -> str:
+    if dtype is None:
+        return ""
+    name = str(dtype)
+    if "." in name:
+        name = name.rsplit(".", 1)[-1]
+    return name if hasattr(tp, name) else ""
+
+
+def _record_pending_collective(
+    tensor: tp.Tensor,
+    work: Any,
+    send_buf: Any = None,
+    post_div: Any = None,
+) -> None:
+    if work is None and post_div is None:
+        return
+    try:
+        tensor._tp_collective_work = work
+        tensor._tp_collective_send_buf = send_buf
+        if post_div is not None:
+            tensor._tp_collective_post_div = post_div
+    except AttributeError:
+        pass
+    try:
+        key = (int(tensor.data_ptr()), str(tensor.device))
+        _PENDING_COLLECTIVE_WORK[key] = (work, send_buf, post_div)
+    except (AttributeError, RuntimeError):
+        pass
+
+
+def _ensure_traceable_collective_ops() -> tuple[Any, Any, Any, Any, Any]:
+    """Ensure async functional collective custom operators are registered."""
+    from tensorplay.graph.node import register_effectful_op
+    from ..._functional_collectives import (
+        _all_gather_shape,
+        _normalize_reduce_op,
+        _reduce_scatter_shape,
+        _resolve_group,
+    )
+    from ... import distributed_core as dist
+
+    if not tp.library.has_op("tp_collectives::wait_tensor"):
+
+        @tp.library.custom_op("tp_collectives::wait_tensor", mutates_args=())
+        def _wait_tensor_op(tensor: tp.Tensor) -> tp.Tensor:
+            work = getattr(tensor, "_tp_collective_work", None)
+            post_div = getattr(tensor, "_tp_collective_post_div", None)
+            try:
+                key = (int(tensor.data_ptr()), str(tensor.device))
+                entry = _PENDING_COLLECTIVE_WORK.pop(key, None)
+            except (AttributeError, RuntimeError):
+                entry = None
+            if entry is not None:
+                entry_work, _, entry_div = entry
+                if work is None:
+                    work = entry_work
+                if post_div is None:
+                    post_div = entry_div
+            if work is not None:
+                if work.wait() is False:
+                    raise TimeoutError("collective wait timed out")
+            for attr in (
+                "_tp_collective_work",
+                "_tp_collective_send_buf",
+                "_tp_collective_post_div",
+            ):
+                if hasattr(tensor, attr):
+                    try:
+                        setattr(tensor, attr, None)
+                    except AttributeError:
+                        pass
+            if post_div is not None and post_div != 1:
+                tensor = tensor / post_div
+            return tensor
+
+        @_wait_tensor_op.register_fake
+        def _(tensor: tp.Tensor) -> tp.Tensor:
+            return tp.empty_like(tensor)
+
+        def _wait_tensor_backward(ctx: Any, grad: tp.Tensor) -> tp.Tensor:
+            del ctx
+            return grad
+
+        _wait_tensor_op.register_autograd(_wait_tensor_backward)
+        register_effectful_op(_wait_tensor_op)
+
+    wait_op = tp.library.get_op("tp_collectives::wait_tensor")
+
+    if not tp.library.has_op("tp_collectives::all_reduce_async"):
+
+        @tp.library.custom_op("tp_collectives::all_reduce_async", mutates_args=())
+        def _all_reduce_async_op(
+            tensor_input: tp.Tensor, reduce_op: str, group: str
+        ) -> tp.Tensor:
+            name, op_int = _normalize_reduce_op(reduce_op)
+            if name not in ("sum", "avg"):
+                raise ValueError(
+                    f"all_reduce_async supports sum and avg, got {name!r}"
+                )
+            pg = _resolve_group(group)
+            output = tensor_input.detach().clone().contiguous()
+            work = dist.all_reduce(output, op=op_int, group=pg, async_op=True)
+            post_div = max(1, pg.size()) if name == "avg" else None
+            _record_pending_collective(output, work, post_div=post_div)
+            return output
+
+        @_all_reduce_async_op.register_fake
+        def _(tensor_input: tp.Tensor, reduce_op: str, group: str) -> tp.Tensor:
+            del reduce_op, group
+            return tp.empty_like(tensor_input)
+
+        def _ar_async_setup(ctx: Any, inputs: Any, output: Any) -> None:
+            del output
+            ctx.reduce_op = inputs[1]
+            ctx.group = inputs[2]
+
+        def _ar_async_backward(
+            ctx: Any, grad: tp.Tensor
+        ) -> tuple[tp.Tensor, None, None]:
+            summed = wait_op(_all_reduce_async_op(grad.contiguous(), "sum", ctx.group))
+            if ctx.reduce_op == "avg":
+                summed = summed / max(1, _resolve_group(ctx.group).size())
+            return summed, None, None
+
+        _all_reduce_async_op.register_autograd(
+            _ar_async_backward, setup_context=_ar_async_setup
+        )
+        register_effectful_op(_all_reduce_async_op)
+
+    all_reduce_async_op = tp.library.get_op("tp_collectives::all_reduce_async")
+
+    if not tp.library.has_op("tp_collectives::reduce_scatter_async"):
+
+        @tp.library.custom_op("tp_collectives::reduce_scatter_async", mutates_args=())
+        def _reduce_scatter_async_op(
+            tensor_input: tp.Tensor, group: str
+        ) -> tp.Tensor:
+            pg = _resolve_group(group)
+            size = pg.size()
+            shape = tuple(int(dim) for dim in tensor_input.shape)
+            if not shape:
+                raise ValueError("reduce_scatter requires a non-scalar input")
+            if shape[0] % size:
+                raise ValueError(
+                    "reduce_scatter requires the leading dimension to divide "
+                    "evenly by the group size"
+                )
+            out = tp.empty(
+                _reduce_scatter_shape(shape, size),
+                dtype=tensor_input.dtype,
+                device=tensor_input.device,
+            )
+            send_buf = tensor_input.contiguous().reshape(-1)
+            work = dist.reduce_scatter_single(
+                out,
+                send_buf,
+                op=dist.ReduceOp.SUM,
+                group=pg,
+                async_op=True,
+            )
+            _record_pending_collective(out, work, send_buf=send_buf)
+            return out
+
+        @_reduce_scatter_async_op.register_fake
+        def _(tensor_input: tp.Tensor, group: str) -> tp.Tensor:
+            shape = _reduce_scatter_shape(
+                tensor_input.shape, _resolve_group(group).size()
+            )
+            return tp.empty(
+                shape, dtype=tensor_input.dtype, device=tensor_input.device
+            )
+
+        def _rs_async_setup(ctx: Any, inputs: Any, output: Any) -> None:
+            del output
+            ctx.group = inputs[1]
+
+        def _rs_async_backward(
+            ctx: Any, grad: tp.Tensor
+        ) -> tuple[tp.Tensor, None]:
+            ag_op = tp.library.get_op("tp_collectives::all_gather_async")
+            return (
+                wait_op(ag_op(grad.contiguous(), ctx.group, 1.0, "", "", 1.0)),
+                None,
+            )
+
+        _reduce_scatter_async_op.register_autograd(
+            _rs_async_backward, setup_context=_rs_async_setup
+        )
+        register_effectful_op(_reduce_scatter_async_op)
+
+    reduce_scatter_async_op = tp.library.get_op("tp_collectives::reduce_scatter_async")
+
+    if not tp.library.has_op("tp_collectives::all_gather_async"):
+
+        @tp.library.custom_op("tp_collectives::all_gather_async", mutates_args=())
+        def _all_gather_async_op(
+            tensor_input: tp.Tensor,
+            group: str,
+            divide_factor: float = 1.0,
+            reduce_dtype_name: str = "",
+            replicate_group: str = "",
+            replicate_divide_factor: float = 1.0,
+        ) -> tp.Tensor:
+            del (
+                divide_factor,
+                reduce_dtype_name,
+                replicate_group,
+                replicate_divide_factor,
+            )
+            pg = _resolve_group(group)
+            out = tp.empty(
+                _all_gather_shape(tensor_input.shape, pg.size()),
+                dtype=tensor_input.dtype,
+                device=tensor_input.device,
+            )
+            send_buf = tensor_input.contiguous()
+            work = dist.all_gather_single(out, send_buf, group=pg, async_op=True)
+            _record_pending_collective(out, work, send_buf=send_buf)
+            return out
+
+        @_all_gather_async_op.register_fake
+        def _(
+            tensor_input: tp.Tensor,
+            group: str,
+            divide_factor: float = 1.0,
+            reduce_dtype_name: str = "",
+            replicate_group: str = "",
+            replicate_divide_factor: float = 1.0,
+        ) -> tp.Tensor:
+            del (
+                divide_factor,
+                reduce_dtype_name,
+                replicate_group,
+                replicate_divide_factor,
+            )
+            shape = _all_gather_shape(
+                tensor_input.shape, _resolve_group(group).size()
+            )
+            return tp.empty(
+                shape, dtype=tensor_input.dtype, device=tensor_input.device
+            )
+
+        def _ag_async_setup(ctx: Any, inputs: Any, output: Any) -> None:
+            del output
+            ctx.group = inputs[1]
+            ctx.divide_factor = float(inputs[2]) if len(inputs) > 2 else 1.0
+            ctx.reduce_dtype_name = str(inputs[3]) if len(inputs) > 3 else ""
+            ctx.replicate_group = str(inputs[4]) if len(inputs) > 4 else ""
+            ctx.replicate_divide_factor = (
+                float(inputs[5]) if len(inputs) > 5 else 1.0
+            )
+            ctx.input_dtype = inputs[0].dtype
+
+        def _ag_async_backward(
+            ctx: Any, grad: tp.Tensor
+        ) -> tuple[tp.Tensor, None, None, None, None, None]:
+            grad_to_reduce = grad
+            if ctx.reduce_dtype_name:
+                target_dtype = getattr(tp, ctx.reduce_dtype_name, None)
+                if target_dtype is not None and grad_to_reduce.dtype != target_dtype:
+                    grad_to_reduce = grad_to_reduce.to(target_dtype)
+            scattered = wait_op(
+                reduce_scatter_async_op(grad_to_reduce.contiguous(), ctx.group)
+            )
+            if ctx.divide_factor != 1.0:
+                scattered = scattered / ctx.divide_factor
+            if ctx.replicate_group:
+                scattered = wait_op(
+                    all_reduce_async_op(
+                        scattered.contiguous(), "sum", ctx.replicate_group
+                    )
+                )
+                if ctx.replicate_divide_factor != 1.0:
+                    scattered = scattered / ctx.replicate_divide_factor
+            if scattered.dtype != ctx.input_dtype:
+                scattered = scattered.to(ctx.input_dtype)
+            return scattered, None, None, None, None, None
+
+        _all_gather_async_op.register_autograd(
+            _ag_async_backward, setup_context=_ag_async_setup
+        )
+        register_effectful_op(_all_gather_async_op)
+
+    all_gather_async_op = tp.library.get_op("tp_collectives::all_gather_async")
+
+    if not tp.library.has_op("tp_collectives::fsdp_replicate_sync"):
+
+        @tp.library.custom_op("tp_collectives::fsdp_replicate_sync", mutates_args=())
+        def _fsdp_replicate_sync_op(
+            tensor_input: tp.Tensor,
+            reduce_dtype_name: str = "",
+            replicate_group: str = "",
+            replicate_divide_factor: float = 1.0,
+        ) -> tp.Tensor:
+            del reduce_dtype_name, replicate_group, replicate_divide_factor
+            return tensor_input
+
+        @_fsdp_replicate_sync_op.register_fake
+        def _(
+            tensor_input: tp.Tensor,
+            reduce_dtype_name: str = "",
+            replicate_group: str = "",
+            replicate_divide_factor: float = 1.0,
+        ) -> tp.Tensor:
+            del reduce_dtype_name, replicate_group, replicate_divide_factor
+            return tp.empty_like(tensor_input)
+
+        def _rep_sync_setup(ctx: Any, inputs: Any, output: Any) -> None:
+            del output
+            ctx.reduce_dtype_name = str(inputs[1]) if len(inputs) > 1 else ""
+            ctx.replicate_group = str(inputs[2]) if len(inputs) > 2 else ""
+            ctx.replicate_divide_factor = (
+                float(inputs[3]) if len(inputs) > 3 else 1.0
+            )
+            ctx.input_dtype = inputs[0].dtype
+
+        def _rep_sync_backward(
+            ctx: Any, grad: tp.Tensor
+        ) -> tuple[tp.Tensor, None, None, None]:
+            grad_to_reduce = grad
+            if ctx.reduce_dtype_name:
+                target_dtype = getattr(tp, ctx.reduce_dtype_name, None)
+                if target_dtype is not None and grad_to_reduce.dtype != target_dtype:
+                    grad_to_reduce = grad_to_reduce.to(target_dtype)
+            reduced = grad_to_reduce
+            if ctx.replicate_group:
+                reduced = wait_op(
+                    all_reduce_async_op(
+                        reduced.contiguous(), "sum", ctx.replicate_group
+                    )
+                )
+                if ctx.replicate_divide_factor != 1.0:
+                    reduced = reduced / ctx.replicate_divide_factor
+            if reduced.dtype != ctx.input_dtype:
+                reduced = reduced.to(ctx.input_dtype)
+            return reduced, None, None, None
+
+        _fsdp_replicate_sync_op.register_autograd(
+            _rep_sync_backward, setup_context=_rep_sync_setup
+        )
+        register_effectful_op(_fsdp_replicate_sync_op)
+
+    replicate_sync_op = tp.library.get_op("tp_collectives::fsdp_replicate_sync")
+    return (
+        all_gather_async_op,
+        reduce_scatter_async_op,
+        all_reduce_async_op,
+        wait_op,
+        replicate_sync_op,
+    )
+
+
 class FSDPStateContext:
     def __init__(self) -> None:
         self.states: list[FSDPState] = []
@@ -378,26 +734,45 @@ class FSDPState:
     ) -> tuple[Any, Any]:
         """Functional traceable unshard path used when tracing under ``tp.compile``.
 
-        Emits functional ``tp_collectives::all_gather`` nodes (whose autograd
-        backward emits ``tp_collectives::reduce_scatter``) directly into the
-        captured graph with zero graph breaks, letting Stax ``comms.py`` and
-        ``bucketing.py`` overlap communication with compute.
+        Casts shards to ``param_dtype`` before communication, supports arbitrary
+        sharding dimensions, respects ``reduce_dtype`` and HSDP replication
+        groups in backward, and emits async collective + ``wait_tensor`` pairs
+        for downstream bucketing and overlap passes.
         """
         import math
         from tensorplay.graph._utils import suspend_capture
-        from ..._functional_collectives import all_gather_sync
+        from ...tensor import Shard
 
         with suspend_capture():
             self._lazy_init()
+
+        (
+            all_gather_async_op,
+            _,
+            _,
+            wait_tensor_op,
+            replicate_sync_op,
+        ) = _ensure_traceable_collective_ops()
 
         saved_params: list[tuple[Any, str, Any]] = []
         for group in self._all_param_groups():
             mesh_info = group.mesh_info
             shard_size = int(getattr(mesh_info, "shard_mesh_size", 1) or 1)
             shard_pg = getattr(mesh_info, "shard_process_group", None)
-            div_factor = getattr(group, "gradient_divide_factor", None)
-            if div_factor is None:
-                div_factor = float(shard_size) if group.reduce_grads else 1.0
+            replicate_size = int(getattr(mesh_info, "replicate_mesh_size", 1) or 1)
+            replicate_pg = getattr(mesh_info, "replicate_process_group", None)
+            reduce_grads = bool(getattr(group, "reduce_grads", True))
+            all_reduce_grads = bool(getattr(group, "all_reduce_grads", True))
+            use_replicate_ar = (
+                reduce_grads
+                and all_reduce_grads
+                and replicate_size > 1
+                and replicate_pg is not None
+            )
+            rep_group_name = replicate_pg.group_name if use_replicate_ar else ""
+            explicit_div = getattr(group, "gradient_divide_factor", None)
+
+            pending_unshards: list[dict[str, Any]] = []
             for fsdp_param in group.params:
                 owner = fsdp_param.module_info.module
                 pname = fsdp_param.module_info.param_name
@@ -408,40 +783,119 @@ class FSDPState:
                 local_shard = _unwrap_local_tensor(traced_param)
                 orig_size = tuple(int(d) for d in fsdp_param._orig_size)
                 orig_numel = math.prod(orig_size) if orig_size else 1
-                if shard_size > 1 and shard_pg is not None:
-                    flat_shard = local_shard.reshape(-1)
-                    dim0 = orig_size[0] if orig_size else 1
-                    row_elems = orig_numel // dim0 if dim0 > 0 else 1
-                    max_dim0 = (dim0 + shard_size - 1) // shard_size
-                    padded_shard_numel = max_dim0 * row_elems
-                    cur_numel = (
-                        math.prod(int(d) for d in fsdp_param.sharded_size)
-                        if fsdp_param.sharded_size
-                        else 0
-                    )
-                    if cur_numel < padded_shard_numel:
-                        pad = tp.zeros(
-                            (padded_shard_numel - cur_numel,),
-                            dtype=fsdp_param.orig_dtype,
-                            device=group.device,
-                        )
-                        flat_shard = tp.cat([flat_shard, pad], dim=0)
-                    gathered = all_gather_sync(
-                        flat_shard,
-                        group=shard_pg,
-                        divide_factor=float(div_factor),
-                    )
-                    if padded_shard_numel * shard_size != orig_numel:
-                        gathered = gathered.narrow(0, 0, orig_numel)
-                    unsharded = gathered.reshape(orig_size)
-                else:
-                    unsharded = local_shard.reshape(orig_size)
+
+                # Cast local shard to param_dtype BEFORE all-gather to halve
+                # mixed-precision communication volume.
+                comm_dtype = fsdp_param.param_dtype or fsdp_param.orig_dtype
                 if (
                     fsdp_param.param_dtype is not None
                     and fsdp_param.param_dtype != fsdp_param.orig_dtype
                 ):
-                    unsharded = unsharded.to(fsdp_param.param_dtype)
-                owner.__dict__[pname] = unsharded
+                    local_shard = local_shard.to(fsdp_param.param_dtype)
+
+                reduce_dtype = getattr(fsdp_param, "reduce_dtype", None)
+                reduce_dtype_name = (
+                    _dtype_to_name(reduce_dtype)
+                    if reduce_dtype is not None and reduce_dtype != comm_dtype
+                    else ""
+                )
+
+                placement = getattr(
+                    fsdp_param,
+                    "fsdp_placement",
+                    getattr(fsdp_param, "_placement", None),
+                )
+                use_shard = (
+                    shard_size > 1
+                    and shard_pg is not None
+                    and isinstance(placement, Shard)
+                )
+
+                if explicit_div is not None:
+                    factor = float(explicit_div)
+                    shard_div = factor if use_shard else 1.0
+                    rep_div = 1.0 if use_shard else (factor if use_replicate_ar else 1.0)
+                else:
+                    shard_div = (
+                        float(shard_size) if (use_shard and reduce_grads) else 1.0
+                    )
+                    rep_div = float(replicate_size) if use_replicate_ar else 1.0
+
+                if use_shard:
+                    shard_dim = int(getattr(placement, "dim", 0))
+                    if orig_size and shard_dim < 0:
+                        shard_dim += len(orig_size)
+                    sharded_size = tuple(int(d) for d in fsdp_param.sharded_size)
+                    flat_shard = local_shard.reshape(-1)
+                    padded_shard_numel = 0
+                    if shard_dim == 0:
+                        dim0 = orig_size[0] if orig_size else 1
+                        row_elems = orig_numel // dim0 if dim0 > 0 else 1
+                        max_dim0 = (dim0 + shard_size - 1) // shard_size
+                        padded_shard_numel = max_dim0 * row_elems
+                        cur_numel = (
+                            math.prod(sharded_size) if sharded_size else 0
+                        )
+                        if cur_numel < padded_shard_numel:
+                            pad = tp.zeros(
+                                (padded_shard_numel - cur_numel,),
+                                dtype=comm_dtype,
+                                device=group.device,
+                            )
+                            flat_shard = tp.cat([flat_shard, pad], dim=0)
+                    ag_handle = all_gather_async_op(
+                        flat_shard,
+                        shard_pg.group_name,
+                        float(shard_div),
+                        reduce_dtype_name,
+                        rep_group_name,
+                        float(rep_div),
+                    )
+                    pending_unshards.append(
+                        {
+                            "owner": owner,
+                            "pname": pname,
+                            "ag_handle": ag_handle,
+                            "orig_size": orig_size,
+                            "orig_numel": orig_numel,
+                            "shard_dim": shard_dim,
+                            "sharded_size": sharded_size,
+                            "padded_shard_numel": padded_shard_numel,
+                            "shard_size": shard_size,
+                        }
+                    )
+                else:
+                    unsharded = local_shard.reshape(orig_size)
+                    if use_replicate_ar:
+                        unsharded = replicate_sync_op(
+                            unsharded,
+                            reduce_dtype_name,
+                            rep_group_name,
+                            float(rep_div),
+                        )
+                    owner.__dict__[pname] = unsharded
+
+            # Wait on all launched async all-gathers in this parameter group.
+            for item in pending_unshards:
+                gathered = wait_tensor_op(item["ag_handle"])
+                shard_dim = item["shard_dim"]
+                orig_size = item["orig_size"]
+                if shard_dim == 0:
+                    if (
+                        item["padded_shard_numel"] * item["shard_size"]
+                        != item["orig_numel"]
+                    ):
+                        gathered = gathered.narrow(0, 0, item["orig_numel"])
+                    unsharded = gathered.reshape(orig_size)
+                else:
+                    unsharded = (
+                        gathered.reshape((item["shard_size"], *item["sharded_size"]))
+                        .movedim(0, shard_dim)
+                        .contiguous()
+                        .reshape(orig_size)
+                    )
+                item["owner"].__dict__[item["pname"]] = unsharded
+
         stack = getattr(self, "_traced_param_stack", None)
         if stack is None:
             stack = []

@@ -274,6 +274,31 @@ def save_state_dict(
     )
 
 
+def _has_cuda_tensors(value: Any, _seen: set[int] | None = None) -> bool:
+    cuda = getattr(tp, "cuda", None)
+    if not (callable(getattr(cuda, "is_available", None)) and cuda.is_available()):
+        return False
+    seen = set() if _seen is None else _seen
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if _is_distributed_tensor(current):
+            current = current.to_local()
+        if isinstance(current, tp.Tensor):
+            if getattr(getattr(current, "device", None), "type", None) == "cuda":
+                return True
+            continue
+        if isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
+    return False
+
+
 def async_save(
     state_dict,
     *,
@@ -296,39 +321,64 @@ def async_save(
         if storage_writer is not None and isinstance(storage_writer, AsyncStager):
             async_stager = storage_writer
         else:
+            has_cuda = _has_cuda_tensors(state_dict)
+            use_shared = async_checkpointer_type is AsyncCheckpointerType.PROCESS
             async_stager = DefaultStager(
                 StagingOptions(
-                    use_pinned_memory=False,
-                    use_shared_memory=False,
+                    use_pinned_memory=has_cuda,
+                    use_shared_memory=use_shared,
                     use_async_staging=False,
-                    use_non_blocking_copy=False,
+                    use_non_blocking_copy=has_cuda,
                 )
             )
             owned_stager = True
+
+    owned_stager_closed = False
+
+    def _close_owned_stager() -> None:
+        nonlocal owned_stager_closed
+        if owned_stager and not owned_stager_closed:
+            owned_stager_closed = True
+            async_stager.close()
+
+    # Order any background CUDA staging stream behind the caller's current stream
+    # so asynchronous device-to-host copies observe completed GPU writes.
+    staging_stream = getattr(async_stager, "_staging_stream", None)
+    if staging_stream is not None and callable(getattr(staging_stream, "wait_stream", None)):
+        cuda = getattr(tp, "cuda", None)
+        if callable(getattr(cuda, "is_available", None)) and cuda.is_available():
+            try:
+                staging_stream.wait_stream(cuda.current_stream())
+            except (AttributeError, RuntimeError):
+                pass
+
     try:
         staged = async_stager.stage(state_dict)
     except BaseException as error:
         failure: Future[Any] = Future()
         failure.set_exception(error)
-        if owned_stager:
-            async_stager.close()
+        _close_owned_stager()
         return failure
     executor = (
         _ProcessBasedAsyncCheckpointExecutor()
         if async_checkpointer_type is AsyncCheckpointerType.PROCESS
         else _ThreadBasedAsyncCheckpointExecutor()
     )
-    upload = executor.execute_save(
-        staged,
-        checkpoint_id=checkpoint_id,
-        storage_writer=storage_writer,
-        planner=planner,
-        process_group=process_group,
-        no_dist=no_dist,
-        use_collectives=use_collectives,
-    )
+    try:
+        upload = executor.execute_save(
+            staged,
+            checkpoint_id=checkpoint_id,
+            storage_writer=storage_writer,
+            planner=planner,
+            process_group=process_group,
+            no_dist=no_dist,
+            use_collectives=use_collectives,
+        )
+    except BaseException:
+        _close_owned_stager()
+        raise
     if owned_stager:
-        upload.add_done_callback(lambda _: async_stager.close())
+        upload.add_done_callback(lambda _: _close_owned_stager())
     if isinstance(staged, Future):
         staging_completion: Future[None] = Future()
 
@@ -339,7 +389,10 @@ def async_save(
             except BaseException as error:
                 staging_completion.set_exception(error)
 
-        staged.add_done_callback(complete)
+        if staged.done():
+            complete(staged)
+        else:
+            staged.add_done_callback(complete)
         return AsyncSaveResponse(staging_completion, upload)
     if bool(getattr(async_stager, "should_synchronize_after_execute", True)):
         async_stager.synchronize_staging()

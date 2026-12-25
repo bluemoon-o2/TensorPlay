@@ -10,7 +10,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from abc import ABC, abstractmethod
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from dataclasses import replace
@@ -737,9 +737,13 @@ class FileSystemReader(StorageReader):
         self,
         path: str | os.PathLike[str],
         _extension_registry: ExtensionRegistry | None = None,
+        thread_count: int = 1,
     ) -> None:
+        if int(thread_count) <= 0:
+            raise ValueError("thread_count must be positive")
         self.fs = FileSystem()
         self.path = self.fs.init_path(path)
+        self.thread_count = int(thread_count)
         self._metadata: Any = None
         self.storage_data: dict[Any, Any] = {}
         self._rank = 0
@@ -820,10 +824,17 @@ class FileSystemReader(StorageReader):
                 (read_item, storage_info)
             )
 
-        for relative_path, requests in per_file.items():
+        planner_lock = threading.Lock()
+        use_lock = self.thread_count > 1 and len(per_file) > 1
+
+        def _read_file(
+            relative_path: str | os.PathLike[str],
+            requests: list[tuple[Any, _StorageInfo]],
+        ) -> None:
+            ordered_requests = sorted(requests, key=lambda pair: pair[1].offset)
             path = self.fs.concat_path(self.path, relative_path)
             with self.fs.create_stream(path, "rb") as stream:
-                for read_item, storage_info in requests:
+                for read_item, storage_info in ordered_requests:
                     file_slice = self._slice_file(stream, storage_info)
                     transformed = self.transforms.transform_load_stream(
                         read_item,
@@ -834,7 +845,11 @@ class FileSystemReader(StorageReader):
                         if read_item.type is LoadItemType.BYTE_IO:
                             value = io.BytesIO(transformed.read(-1))
                             value.seek(0)
-                            planner.load_bytes(read_item, value)
+                            if use_lock:
+                                with planner_lock:
+                                    planner.load_bytes(read_item, value)
+                            else:
+                                planner.load_bytes(read_item, value)
                             continue
                         if getattr(transformed, "seekable", lambda: False)():
                             seekable = transformed
@@ -851,20 +866,42 @@ class FileSystemReader(StorageReader):
                             read_item.storage_offsets,
                             read_item.lengths,
                         )
-                        target_tensor = planner.resolve_tensor(read_item).detach()
+                        if use_lock:
+                            with planner_lock:
+                                target_tensor = planner.resolve_tensor(read_item).detach()
+                        else:
+                            target_tensor = planner.resolve_tensor(read_item).detach()
                         if tuple(target_tensor.shape) != tuple(tensor.shape):
                             raise AssertionError(
                                 f"request {read_item.storage_index} has shape "
                                 f"{tuple(tensor.shape)}, expected {tuple(target_tensor.shape)}"
                             )
                         target_tensor.copy_(tensor)
-                        planner.commit_tensor(read_item, target_tensor)
+                        if use_lock:
+                            with planner_lock:
+                                planner.commit_tensor(read_item, target_tensor)
+                        else:
+                            planner.commit_tensor(read_item, target_tensor)
                     finally:
                         if transformed is not file_slice:
                             try:
                                 transformed.close()
                             except (AttributeError, OSError, ValueError):
                                 pass
+
+        file_items = list(per_file.items())
+        if self.thread_count > 1 and len(file_items) > 1:
+            workers = min(self.thread_count, len(file_items))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                read_futures = [
+                    pool.submit(_read_file, relative_path, requests)
+                    for relative_path, requests in file_items
+                ]
+                for read_future in read_futures:
+                    read_future.result()
+        else:
+            for relative_path, requests in file_items:
+                _read_file(relative_path, requests)
 
         future: Future[None] = Future()
         future.set_result(None)

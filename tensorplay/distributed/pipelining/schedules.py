@@ -108,7 +108,11 @@ def _format_pipeline_order(pipeline_order: dict[int, list[_Action | None]], erro
     steps = max((len(actions) for actions in pipeline_order.values()), default=0)
     rows = ["step " + " ".join(f"rank {rank}" for rank in sorted(pipeline_order))]
     for index in range(steps):
-        values = [str(pipeline_order.get(rank, [None] * steps)[index] or "") for rank in sorted(pipeline_order)]
+        values = [
+            str(actions[index] or "") if index < len(actions) else ""
+            for rank in sorted(pipeline_order)
+            for actions in (pipeline_order.get(rank, ()),)
+        ]
         suffix = " <error>" if index == error_step_number else ""
         rows.append(f"{index}: " + " ".join(values) + suffix)
     return "\n".join(rows)
@@ -1070,11 +1074,9 @@ class PipelineScheduleMulti(_PipelineSchedule):
             return True
         if not dist.is_initialized():
             return True
-        if len(self._stages) == 1:
-            stage = self._stages[0]
-            return stage.num_stages <= 1 or stage.group_size <= 1
-        first_rank = self._stages[0].group_rank
-        return all(stage.group_rank == first_rank for stage in self._stages)
+        if self.pp_group_size <= 1 or len(self._stages) == self._num_stages:
+            return True
+        return False
 
     def _step_local_stages(
         self,
@@ -1282,6 +1284,8 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
         self.unshard_ops: dict[int, list[UnshardHandle]] = defaultdict(list)
         self.unsharded_stages: set[int] = set()
         self.pipeline_order_with_comms: dict[int, list[_Action | None]] | None = None
+        self._overlap_streams: dict[Any, Any] = {}
+        self._overlap_f_b_executed: int = 0
 
     def register_custom_function(
         self,
@@ -1429,8 +1433,45 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
         self.unshard_ops.clear()
         self.unsharded_stages.clear()
         send_ops: list[list[Any]] = []
+        backward_only_types = {
+            _ComputationType.FULL_BACKWARD,
+            _ComputationType.BACKWARD_INPUT,
+            _ComputationType.BACKWARD_WEIGHT,
+            _ComputationType.SEND_B,
+            _ComputationType.RECV_B,
+            _ComputationType.REDUCE_GRAD,
+        }
 
-        def perform_action(action: _Action) -> None:
+        def wait_action_inputs(action: _Action) -> None:
+            computation_type = action.computation_type
+            microbatch = action.microbatch_index
+            if microbatch is None:
+                return
+            stage_index = action.stage_index
+            stage = stage_index_to_stage[stage_index]
+            if computation_type is _ComputationType.FORWARD:
+                self._assert_unsharded(stage)
+                previous_local = stage_index - 1 in stage_index_to_stage
+                if not stage.is_first and not previous_local:
+                    key = (stage_index, microbatch)
+                    if key not in self.fwd_recv_ops:
+                        raise AssertionError(f"forward action {action} has no receive")
+                    _wait_batch_p2p(self.fwd_recv_ops.pop(key))
+            elif computation_type in {
+                _ComputationType.FULL_BACKWARD,
+                _ComputationType.BACKWARD_INPUT,
+            }:
+                self._assert_unsharded(stage)
+                next_local = stage_index + 1 in stage_index_to_stage
+                if not stage.is_last and not next_local:
+                    key = (stage_index, microbatch)
+                    if key not in self.bwd_recv_ops:
+                        raise AssertionError(f"backward action {action} has no receive")
+                    _wait_batch_p2p(self.bwd_recv_ops.pop(key))
+            elif computation_type is _ComputationType.BACKWARD_WEIGHT:
+                self._assert_unsharded(stage)
+
+        def perform_action(action: _Action, *, inputs_waited: bool = False) -> None:
             computation_type = action.computation_type
             microbatch = action.microbatch_index
             if microbatch is None and computation_type not in {
@@ -1479,12 +1520,8 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
                             submodule.reshard()
                     self.unsharded_stages.remove(stage_index)
             elif computation_type is _ComputationType.FORWARD:
-                self._assert_unsharded(stage)
-                if not stage.is_first and not previous_local:
-                    key = (stage_index, mb_index)
-                    if key not in self.fwd_recv_ops:
-                        raise AssertionError(f"forward action {action} has no receive")
-                    _wait_batch_p2p(self.fwd_recv_ops.pop(key))
+                if not inputs_waited:
+                    wait_action_inputs(action)
                 output = stage.forward_one_chunk(
                     mb_index,
                     arg_mbs[mb_index],
@@ -1495,12 +1532,8 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
                 if next_local:
                     stage_index_to_stage[stage_index + 1].set_local_fwd_input(output, mb_index)
             elif computation_type is _ComputationType.FULL_BACKWARD:
-                self._assert_unsharded(stage)
-                if not stage.is_last and not next_local:
-                    key = (stage_index, mb_index)
-                    if key not in self.bwd_recv_ops:
-                        raise AssertionError(f"backward action {action} has no receive")
-                    _wait_batch_p2p(self.bwd_recv_ops.pop(key))
+                if not inputs_waited:
+                    wait_action_inputs(action)
                 self.backward_counter[stage_index] += 1
                 last_backward = self.backward_counter[stage_index] == self._n_microbatches
                 stage.backward_one_chunk(
@@ -1514,12 +1547,8 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
                         stage.get_local_bwd_output(mb_index), mb_index
                     )
             elif computation_type is _ComputationType.BACKWARD_INPUT:
-                self._assert_unsharded(stage)
-                if not stage.is_last and not next_local:
-                    key = (stage_index, mb_index)
-                    if key not in self.bwd_recv_ops:
-                        raise AssertionError(f"backward action {action} has no receive")
-                    _wait_batch_p2p(self.bwd_recv_ops.pop(key))
+                if not inputs_waited:
+                    wait_action_inputs(action)
                 stage.backward_one_chunk(
                     mb_index,
                     loss=self._maybe_get_loss(stage, mb_index),
@@ -1531,7 +1560,8 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
                         stage.get_local_bwd_output(mb_index), mb_index
                     )
             elif computation_type is _ComputationType.BACKWARD_WEIGHT:
-                self._assert_unsharded(stage)
+                if not inputs_waited:
+                    wait_action_inputs(action)
                 self.backward_counter[stage_index] += 1
                 last_backward = self.backward_counter[stage_index] == self._n_microbatches
                 stage.backward_weight_one_chunk(mb_index, last_backward=last_backward)
@@ -1541,9 +1571,109 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
             else:
                 raise ValueError(f"unknown or unsupported action {action}")
 
+        def get_overlap_stream(device: Any) -> Any:
+            if device is None:
+                return None
+            device_type = str(getattr(device, "type", device)).split(":", 1)[0].lower()
+            cuda = getattr(tp, "cuda", None)
+            if (
+                device_type != "cuda"
+                or cuda is None
+                or not callable(getattr(cuda, "is_available", None))
+                or not cuda.is_available()
+            ):
+                return None
+            key = str(device)
+            stream = self._overlap_streams.get(key)
+            if stream is None:
+                try:
+                    stream = cuda.Stream(device=device)
+                except (RuntimeError, TypeError):
+                    return None
+                self._overlap_streams[key] = stream
+            return stream
+
+        def perform_overlap_f_b(action: _Action) -> None:
+            if action.sub_actions is None:
+                raise AssertionError("overlap action must contain sub-actions")
+            sub_actions = tuple(
+                sub_action
+                for sub_action in action.sub_actions
+                if self._has_backward
+                or sub_action.computation_type not in backward_only_types
+            )
+            if not sub_actions:
+                return
+            if len(sub_actions) != 2:
+                for sub_action in sub_actions:
+                    perform_action(sub_action)
+                return
+
+            first_sub, second_sub = sub_actions
+            fwd_action: _Action | None = None
+            bwd_action: _Action | None = None
+            if (
+                first_sub.computation_type is _ComputationType.FORWARD
+                and second_sub.computation_type
+                in {
+                    _ComputationType.FULL_BACKWARD,
+                    _ComputationType.BACKWARD_INPUT,
+                    _ComputationType.BACKWARD_WEIGHT,
+                }
+            ):
+                fwd_action, bwd_action = first_sub, second_sub
+            elif (
+                second_sub.computation_type is _ComputationType.FORWARD
+                and first_sub.computation_type
+                in {
+                    _ComputationType.FULL_BACKWARD,
+                    _ComputationType.BACKWARD_INPUT,
+                    _ComputationType.BACKWARD_WEIGHT,
+                }
+            ):
+                fwd_action, bwd_action = second_sub, first_sub
+
+            can_overlap = (
+                fwd_action is not None
+                and bwd_action is not None
+                and fwd_action.stage_index != bwd_action.stage_index
+                and fwd_action.microbatch_index != bwd_action.microbatch_index
+            )
+            if not can_overlap:
+                for sub_action in sub_actions:
+                    perform_action(sub_action)
+                return
+
+            assert fwd_action is not None and bwd_action is not None
+            # Wait for both sub-actions' unshards and P2P receives upfront before
+            # launching compute so neither side blocks mid-overlap.
+            wait_action_inputs(fwd_action)
+            wait_action_inputs(bwd_action)
+            self._overlap_f_b_executed += 1
+
+            f_stage = stage_index_to_stage[fwd_action.stage_index]
+            b_stage = stage_index_to_stage[bwd_action.stage_index]
+            overlap_stream = (
+                get_overlap_stream(b_stage.device)
+                if f_stage.device == b_stage.device
+                else None
+            )
+            if overlap_stream is not None:
+                current_stream = tp.cuda.current_stream(b_stage.device)
+                overlap_stream.wait_stream(current_stream)
+                perform_action(fwd_action, inputs_waited=True)
+                with tp.cuda.stream(overlap_stream):
+                    perform_action(bwd_action, inputs_waited=True)
+                current_stream.wait_stream(overlap_stream)
+            else:
+                perform_action(fwd_action, inputs_waited=True)
+                perform_action(bwd_action, inputs_waited=True)
+
         self.backward_counter.clear()
         for time_step, action in enumerate(self.pipeline_order_with_comms[self.rank]):
             if action is None:
+                continue
+            if not self._has_backward and action.computation_type in backward_only_types:
                 continue
             try:
                 custom = self._comp_type_to_function_map.get(action.computation_type)
@@ -1553,10 +1683,7 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
                         _PipelineContext(self, arg_mbs, kwarg_mbs, target_mbs, losses),
                     )
                 elif action.computation_type is _ComputationType.OVERLAP_F_B:
-                    if action.sub_actions is None:
-                        raise AssertionError("overlap action must contain sub-actions")
-                    for sub_action in action.sub_actions:
-                        perform_action(sub_action)
+                    perform_overlap_f_b(action)
                 else:
                     perform_action(action)
             except Exception:

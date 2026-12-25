@@ -264,17 +264,41 @@ def _pipelined_produce_and_all2all(chunk_producer: Callable[[int, tp.Tensor], No
 
 
 def reduce_partials(partials: tp.Tensor, *, dim: int, reduce_op: str, output_dtype: Any, group_size: int) -> tp.Tensor:
+    if reduce_op not in ("sum", "avg"):
+        raise ValueError("reduce_op must be sum or avg")
+    normalized_dim = dim if dim >= 0 else dim + partials.dim()
+    if (
+        normalized_dim == 0
+        and partials.device.type == "cuda"
+        and output_dtype in (tp.float16, tp.bfloat16)
+    ):
+        reduced = triton_reduce_partials_first_dim(
+            partials,
+            reduce_op=reduce_op,
+            output_dtype=output_dtype,
+            group_size=group_size,
+        )
+        if reduced is not None:
+            return reduced
     if reduce_op == "sum":
         return partials.sum(dim=dim).to(dtype=output_dtype)
-    if reduce_op == "avg":
-        return (partials.sum(dim=dim) / group_size).to(dtype=output_dtype)
-    raise ValueError("reduce_op must be sum or avg")
+    return (partials.sum(dim=dim) / group_size).to(dtype=output_dtype)
 
 
 def triton_reduce_partials_first_dim(partials: tp.Tensor, *, reduce_op: str, output_dtype: Any, group_size: int) -> tp.Tensor | None:
     if partials.dim() < 1 or int(partials.shape[0]) != group_size:
         return None
-    return reduce_partials(partials, dim=0, reduce_op=reduce_op, output_dtype=output_dtype, group_size=group_size)
+    if reduce_op not in ("sum", "avg"):
+        raise ValueError("reduce_op must be sum or avg")
+    from ._triton_kernels import reduce_partials_first_dim_kernel
+
+    out = partials.new_empty(tuple(partials.shape[1:]), dtype=output_dtype)
+    return reduce_partials_first_dim_kernel(
+        partials,
+        out,
+        group_size,
+        average=(reduce_op == "avg"),
+    )
 
 
 class _ScaleMode(Enum):
@@ -643,7 +667,8 @@ def wait_signal(hdl: _SymmetricMemory, peer: int) -> None:
 def reduce_scatter_offset(input: tp.Tensor, out: list[tp.Tensor], group: Any, *, dim: int, offsets: list[int] | None = None, dst_ranks: list[int] | None = None, red_op: str = "sum") -> None:
     if dim not in (0, 1):
         raise ValueError("dim must be 0 or 1")
-    if str(red_op).lower() not in {"sum", "avg", "average"}:
+    red_op_norm = str(red_op).lower()
+    if red_op_norm not in {"sum", "avg", "average"}:
         raise ValueError("red_op must be sum or avg")
     count = _group_size(group)
     extent = int(input.shape[dim])
@@ -661,29 +686,93 @@ def reduce_scatter_offset(input: tp.Tensor, out: list[tp.Tensor], group: Any, *,
         dst_ranks = [int(value) for value in dst_ranks]
     if len(dst_ranks) != count or any(rank < 0 or rank >= count for rank in dst_ranks):
         raise ValueError("dst_ranks must contain one valid group rank per block")
-    if len(out) != dst_ranks.count(_group_rank(group)):
+    rank = _group_rank(group)
+    if len(out) != dst_ranks.count(rank):
         raise ValueError("out does not contain one tensor per owned block")
 
-    partials = [tp.empty_like(input) for _ in range(count)]
-    if count > 1:
-        dist.all_gather(partials, input, group=group)
-    else:
-        partials[0].copy_(input)
-    reduced = partials[0]
-    for partial in partials[1:]:
-        reduced = reduced + partial
-    if str(red_op).lower() in {"avg", "average"} and count > 1:
-        reduced = reduced / count
+    is_avg = red_op_norm in {"avg", "average"}
+    starts = [0, *offsets[:-1]]
+    blocks = list(zip(starts, offsets, dst_ranks))
+    lengths = [stop - start for start, stop in zip(starts, offsets)]
 
-    rank = _group_rank(group)
+    if count == 1:
+        output_index = 0
+        for start, stop, dst_rank in blocks:
+            if dst_rank == rank:
+                _copy_into(out[output_index], input.narrow(dim, start, stop - start))
+                output_index += 1
+        return
+
+    is_real_group = group is None or isinstance(group, (dist.ProcessGroup, str))
+    if is_real_group:
+        if len(set(dst_ranks)) == count and len(set(lengths)) == 1:
+            # Uniform 1-to-1 block assignment across all ranks: single reduce_scatter.
+            rank_to_slice: dict[int, tuple[int, int]] = {
+                dst_rank: (start, stop - start) for start, stop, dst_rank in blocks
+            }
+            ordered_inputs = [
+                input.narrow(dim, rank_to_slice[r][0], rank_to_slice[r][1]).contiguous()
+                for r in range(count)
+            ]
+            expected_shape = tuple(ordered_inputs[rank].shape)
+            target = (
+                out[0]
+                if (
+                    out[0].is_contiguous()
+                    and tuple(out[0].shape) == expected_shape
+                    and out[0].dtype == input.dtype
+                    and out[0].device == input.device
+                )
+                else tp.empty(expected_shape, dtype=input.dtype, device=input.device)
+            )
+            dist.reduce_scatter(
+                target,
+                ordered_inputs,
+                op=dist.ReduceOp.SUM,
+                group=group,
+            )
+            if is_avg:
+                if target.is_floating_point():
+                    target.div_(count)
+                else:
+                    target = target / count
+            if target is not out[0]:
+                _copy_into(out[0], target)
+            return
+
+        # General uneven or multi-block routing: per-block reduce directly to dst_rank.
+        output_index = 0
+        for start, stop, dst_rank in blocks:
+            block = input.narrow(dim, start, stop - start).contiguous().clone()
+            dist.reduce(
+                block,
+                op=dist.ReduceOp.SUM,
+                group=group,
+                group_dst=dst_rank,
+            )
+            if dst_rank == rank:
+                if is_avg:
+                    block = block / count
+                _copy_into(out[output_index], block)
+                output_index += 1
+        return
+
+    # Fallback path for lightweight non-ProcessGroup test doubles.
+    partials = [tp.empty_like(input) for _ in range(count)]
+    dist.all_gather(partials, input, group=group)
+    stacked = tp.stack(partials, dim=0)
+    reduced = reduce_partials(
+        stacked,
+        dim=0,
+        reduce_op="avg" if is_avg else "sum",
+        output_dtype=input.dtype,
+        group_size=count,
+    )
     output_index = 0
-    start = 0
-    for index, stop in enumerate(offsets):
-        if dst_ranks[index] == rank:
-            block = reduced.narrow(dim, start, stop - start)
-            _copy_into(out[output_index], block)
+    for start, stop, dst_rank in blocks:
+        if dst_rank == rank:
+            _copy_into(out[output_index], reduced.narrow(dim, start, stop - start))
             output_index += 1
-        start = stop
 
 
 def is_symm_mem_tensor(tensor: tp.Tensor) -> bool:
