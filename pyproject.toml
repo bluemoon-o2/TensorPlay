@@ -14,7 +14,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "tensorplay"
 dynamic = ["version", "dependencies"]
-description = "A simple deep learning framework designed for educational purposes and small-scale experiments."
+description = "A modern tensor computing and deep learning framework with automatic differentiation, GPU acceleration, and compiler support."
 readme = "README.md"
 authors = [{ name = "zlx", email = "feedback@tensorplay.org" }]
 maintainers = [{ name = "bluemoon-o2", email = "feedback@tensorplay.org" }]

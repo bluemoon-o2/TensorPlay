@@ -341,7 +341,14 @@ from tensorplay.testing._internal.common_device_type import ops, OpDTypes
 
 
 def _to_np(t):
-    return t.detach().cpu().numpy()
+    if isinstance(t, tp.Tensor):
+        t = t.detach().cpu()
+        if t.dtype == tp.bfloat16:
+            t = t.contiguous()
+        return t.numpy()
+    if isinstance(t, tuple):
+        return tuple(_to_np(x) for x in t)
+    return t
 
 
 def _dtype_suffix(dtype):
@@ -350,28 +357,45 @@ def _dtype_suffix(dtype):
 
 def _tol(dtype):
     name = _dtype_suffix(dtype)
-    if name == "float64":
+    if name in ("float64", "complex128"):
         return {"rtol": 1e-6, "atol": 1e-6}
     if name == "float16":
         return {"rtol": 1e-2, "atol": 1e-2}
+    if name == "bfloat16":
+        return {"rtol": 3e-2, "atol": 3e-2}
     return {"rtol": 1e-4, "atol": 1e-4}
 
 
 class TestCommon(TestCase):
     @ops(op_db, dtypes=OpDTypes.supported)
     def test_reference_testing(self, device, dtype, op):
+        if op.ref is None:
+            return
         for sample in op.sample_inputs(device, dtype, requires_grad=False):
             got = op.get_op()(sample.input, *sample.args, **sample.kwargs)
-            ref_args = tuple(_to_np(a) if isinstance(a, tp.Tensor) else a
-                             for a in sample.args)
-            expected = np.asarray(
-                op.ref(_to_np(sample.input), *ref_args, **sample.kwargs))
+            ref_input = _to_np(sample.input)
+            ref_args = tuple(_to_np(a) for a in sample.args)
+            ref_kwargs = {k: _to_np(v) for k, v in sample.kwargs.items()}
+            expected = op.ref(ref_input, *ref_args, **ref_kwargs)
             msg = f"{op.name} on {device}/{_dtype_suffix(dtype)}"
-            if expected.dtype == np.bool_:
-                np.testing.assert_array_equal(_to_np(got), expected, err_msg=msg)
+            got_np = _to_np(got)
+            if isinstance(got_np, tuple):
+                self.assertIsInstance(expected, tuple, msg=msg)
+                self.assertEqual(len(got_np), len(expected), msg=msg)
+                for g_item, e_item in zip(got_np, expected):
+                    e_arr = np.asarray(e_item)
+                    if e_arr.dtype == np.bool_ or np.issubdtype(e_arr.dtype, np.integer):
+                        np.testing.assert_array_equal(g_item, e_arr, err_msg=msg)
+                    else:
+                        np.testing.assert_allclose(g_item, e_arr, **_tol(dtype),
+                                                   err_msg=msg)
             else:
-                np.testing.assert_allclose(_to_np(got), expected, **_tol(dtype),
-                                           err_msg=msg)
+                expected_arr = np.asarray(expected)
+                if expected_arr.dtype == np.bool_:
+                    np.testing.assert_array_equal(got_np, expected_arr, err_msg=msg)
+                else:
+                    np.testing.assert_allclose(got_np, expected_arr, **_tol(dtype),
+                                               err_msg=msg)
 
     @ops(op_db, dtypes=OpDTypes.supported)
     def test_dtypes(self, device, dtype, op):
