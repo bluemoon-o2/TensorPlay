@@ -19,7 +19,12 @@ import tensorplay as tp
 from ..memory_plan import SharedScratchArena, align_up, get_shared_scratch_arena
 from ..runtime import triton_compat
 from ..target_registry import TargetSpec, detect_active_target
-from .megakernel_codegen import _grid_barrier, _select_safe_resident_ctas
+from .megakernel_codegen import (
+    _admit_and_launch_persistent_kernel,
+    _default_num_warps,
+    _grid_barrier,
+    _select_safe_resident_ctas,
+)
 
 
 if triton_compat.triton is not None:
@@ -405,7 +410,7 @@ class PersistentDecodeTransformerLayer:
         block_n_dn: int = 4,
         block_k: int = 256,
         block_t: int = 32,
-        num_warps: int = 4,
+        num_warps: int | None = None,
         waves_per_sm: int = 4,
     ) -> None:
         if triton_compat.triton is None:
@@ -423,7 +428,11 @@ class PersistentDecodeTransformerLayer:
         self.block_n_dn = int(block_n_dn)
         self.block_k = int(block_k)
         self.block_t = int(block_t)
-        self.num_warps = int(num_warps)
+        self.num_warps = (
+            _default_num_warps(self.target, 128)
+            if num_warps is None
+            else int(num_warps)
+        )
         self.sm_scale = 1.0 / math.sqrt(float(cfg.head_dim))
 
         # Verify deadlock-free residency (conservative 80 regs/thread budget).
@@ -485,51 +494,55 @@ class PersistentDecodeTransformerLayer:
         c = self.cfg
         x_1d = x.view(c.hidden_size)
         dst = out if out is not None else tp.empty_like(x)
-        ck = _persistent_decode_transformer_layer_kernel[(self.num_ctas,)](
-            x_1d,
-            norm1_w,
-            w_qkv,
-            cos,
-            sin,
-            k_cache,
-            v_cache,
-            w_o,
-            norm2_w,
-            w_gu,
-            w_dn,
-            self._q_buf,
-            self._attn_out,
-            self._x_mid,
-            self._mlp_hidden,
-            self._split_m,
-            self._split_l,
-            self._split_o,
-            dst.view(c.hidden_size),
-            self._arrived,
-            self._phase,
-            int(pos),
-            c.eps,
-            self.sm_scale,
-            k_cache.stride(0),
-            k_cache.stride(1),
-            v_cache.stride(0),
-            v_cache.stride(1),
-            H=c.hidden_size,
-            HQ=c.num_q_heads,
-            HKV=c.num_kv_heads,
-            HEAD_DIM=c.head_dim,
-            I=c.intermediate_size,
-            NUM_CTAS=self.num_ctas,
-            KV_SPLITS=self.kv_splits,
-            BLOCK_P_QKV=self.block_p_qkv,
-            BLOCK_N_O=self.block_n_o,
-            BLOCK_N_GU=self.block_n_gu,
-            BLOCK_N_DN=self.block_n_dn,
-            BLOCK_K=self.block_k,
-            BLOCK_T=self.block_t,
-            num_warps=self.num_warps,
+        _admit_and_launch_persistent_kernel(
+            self,
+            _persistent_decode_transformer_layer_kernel,
+            (
+                x_1d,
+                norm1_w,
+                w_qkv,
+                cos,
+                sin,
+                k_cache,
+                v_cache,
+                w_o,
+                norm2_w,
+                w_gu,
+                w_dn,
+                self._q_buf,
+                self._attn_out,
+                self._x_mid,
+                self._mlp_hidden,
+                self._split_m,
+                self._split_l,
+                self._split_o,
+                dst.view(c.hidden_size),
+                self._arrived,
+                self._phase,
+                int(pos),
+                c.eps,
+                self.sm_scale,
+                k_cache.stride(0),
+                k_cache.stride(1),
+                v_cache.stride(0),
+                v_cache.stride(1),
+            ),
+            dict(
+                H=c.hidden_size,
+                HQ=c.num_q_heads,
+                HKV=c.num_kv_heads,
+                HEAD_DIM=c.head_dim,
+                I=c.intermediate_size,
+                KV_SPLITS=self.kv_splits,
+                BLOCK_P_QKV=self.block_p_qkv,
+                BLOCK_N_O=self.block_n_o,
+                BLOCK_N_GU=self.block_n_gu,
+                BLOCK_N_DN=self.block_n_dn,
+                BLOCK_K=self.block_k,
+                BLOCK_T=self.block_t,
+                num_warps=self.num_warps,
+            ),
         )
-        self.last_compiled_kernel = ck
         return dst
 
 

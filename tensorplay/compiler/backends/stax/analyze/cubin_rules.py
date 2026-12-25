@@ -253,6 +253,98 @@ def parse_ptx_text(text: str, *, default_symbol: str = "kernel") -> dict[str, An
     }
 
 
+_HTC_LDG_RE = re.compile(r"@llvm\.htc\.ldg(?:\.[a-z0-9_]+)*\.([a-z0-9]+)\b", re.IGNORECASE)
+_LLVM_LOAD_RE = re.compile(
+    r"\bload\s+(?:volatile\s+)?(?:<(\d+)\s*x\s*([a-z0-9]+)>|([a-z0-9]+))\s*,\s*ptr\s+addrspace\((\d+)\)",
+    re.IGNORECASE,
+)
+
+
+def _llvm_type_bits(type_tok: str) -> int:
+    tok = type_tok.lower()
+    vec_m = re.match(r"^v(\d+)([a-z]+)(\d+)$", tok)
+    if vec_m:
+        return int(vec_m.group(1)) * int(vec_m.group(3))
+    if tok in ("half", "bfloat", "bf16", "f16", "i16"):
+        return 16
+    if tok in ("float", "f32", "i32"):
+        return 32
+    if tok in ("double", "f64", "i64", "ptr"):
+        return 64
+    if tok in ("i8", "i1"):
+        return 8
+    m = re.search(r"(\d+)$", tok)
+    return int(m.group(1)) if m else 32
+
+
+def parse_llir_text(text: str, *, default_symbol: str = "kernel") -> dict[str, Any]:
+    """Parse vector load widths, barriers, and spill ops from LLVM GPU IR (HPCC/ROCm/LLVM)."""
+    sym_m = re.search(r"define\s+(?:dso_local\s+)?(?:amdgpu_kernel|ptx_kernel|dllexport\s+)?void\s+@([\w.$]+)\(", text)
+    sym = sym_m.group(1) if sym_m else default_symbol
+
+    ld_128 = 0
+    ld_64 = 0
+    ld_32 = 0
+    local_loads = 0
+    local_stores = 0
+    bar_sync = 0
+    instruction_count = 0
+
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith(";"):
+            continue
+        if "=" in s or s.startswith(("call ", "store ", "br ", "ret ", "atomicrmw ")):
+            instruction_count += 1
+        htc_m = _HTC_LDG_RE.search(s)
+        if htc_m:
+            bits = _llvm_type_bits(htc_m.group(1))
+            if bits >= 128:
+                ld_128 += 1
+            elif bits >= 64:
+                ld_64 += 1
+            else:
+                ld_32 += 1
+            continue
+        ld_m = _LLVM_LOAD_RE.search(s)
+        if ld_m:
+            vec_n, vec_t, scalar_t, addrspace = ld_m.groups()
+            as_id = int(addrspace)
+            if as_id == 5:
+                local_loads += 1
+            elif as_id in (0, 1):
+                bits = int(vec_n) * _llvm_type_bits(vec_t) if vec_n else _llvm_type_bits(scalar_t)
+                if bits >= 128:
+                    ld_128 += 1
+                elif bits >= 64:
+                    ld_64 += 1
+                else:
+                    ld_32 += 1
+        elif "store " in s and "addrspace(5)" in s:
+            local_stores += 1
+        if any(b in s for b in ("@llvm.htc.barrier", "@llvm.amdgcn.s.barrier", "@llvm.nvvm.barrier0")):
+            bar_sync += 1
+
+    return {
+        "symbol": sym,
+        "registers": None,
+        "stack_frame_bytes": 0,
+        "shared_memory_bytes": 0,
+        "instruction_count": instruction_count,
+        "ld_global_128": ld_128,
+        "ld_global_64": ld_64,
+        "ld_global_32_or_less": ld_32,
+        "local_loads": local_loads,
+        "local_stores": local_stores,
+        "tma_bulk_loads": 0,
+        "bar_sync_count": bar_sync,
+        "mbarrier_count": 0,
+        "pdl_wait_count": 0,
+        "pdl_launch_dependents_count": 0,
+        "pdl_release_position": "none",
+    }
+
+
 def _resolve_target_for_arch(arch_hint: str | None, fallback: TargetSpec) -> TargetSpec:
     if not arch_hint:
         return fallback
@@ -470,6 +562,7 @@ __all__ = [
     "analyze_cubin_file",
     "evaluate_cubin_programs",
     "find_cuobjdump",
+    "parse_llir_text",
     "parse_ptx_text",
     "parse_sass_text",
 ]

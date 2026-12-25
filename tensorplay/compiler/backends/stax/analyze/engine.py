@@ -7,7 +7,12 @@ import tempfile
 from typing import Any
 
 from ..target_registry import TargetSpec, detect_active_target
-from .cubin_rules import analyze_cubin_file, evaluate_cubin_programs, parse_ptx_text
+from .cubin_rules import (
+    analyze_cubin_file,
+    evaluate_cubin_programs,
+    parse_llir_text,
+    parse_ptx_text,
+)
 from .model import AnalysisDocument
 from .schedule_rules import analyze_schedule
 from .ttgir_rules import analyze_ttgir_file, analyze_ttgir_text
@@ -61,6 +66,27 @@ def analyze_compiled_triton_kernel(
             target=resolved_target,
             num_warps=num_warps,
             subject_meta={"source": "ptx"},
+        )
+    elif (isinstance(asm.get("llir"), str) and asm["llir"]) or any(
+        isinstance(asm.get(k), (bytes, bytearray)) and asm[k]
+        for k in ("hcfatbin", "mcfatbin", "hsaco")
+    ):
+        llir_text = asm.get("llir") if isinstance(asm.get("llir"), str) else ""
+        rec = parse_llir_text(llir_text, default_symbol=sym)
+        rec["registers"] = meta.get("n_regs")
+        rec["shared_memory_bytes"] = int(meta.get("shared", 0) or 0)
+        spills = int(meta.get("n_spills", 0) or 0)
+        if spills > 0:
+            rec["stack_frame_bytes"] = max(int(rec.get("stack_frame_bytes", 0)), spills * 4)
+        bin_kind = next(
+            (k for k in ("hcfatbin", "mcfatbin", "hsaco") if asm.get(k)),
+            "llir",
+        )
+        docs["cubin"] = evaluate_cubin_programs(
+            [rec],
+            target=resolved_target,
+            num_warps=num_warps,
+            subject_meta={"source": f"{bin_kind}+llir" if llir_text else bin_kind},
         )
     return docs
 

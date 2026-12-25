@@ -21,7 +21,12 @@ import tensorplay as tp
 from ..memory_plan import SharedScratchArena, align_up, get_shared_scratch_arena
 from ..runtime import triton_compat
 from ..target_registry import TargetSpec, detect_active_target
-from .megakernel_codegen import _grid_barrier, _select_safe_resident_ctas
+from .megakernel_codegen import (
+    _admit_and_launch_persistent_kernel,
+    _default_num_warps,
+    _grid_barrier,
+    _select_safe_resident_ctas,
+)
 from .quant_megakernel import quantize_pack_w4a16
 
 
@@ -342,7 +347,7 @@ class PersistentDecodeMoELayer:
         block_n_gu: int = 4,
         block_n_dn: int = 2,
         block_k: int = 256,
-        num_warps: int = 4,
+        num_warps: int | None = None,
         waves_per_sm: int = 4,
     ) -> None:
         if triton_compat.triton is None:
@@ -358,7 +363,11 @@ class PersistentDecodeMoELayer:
         self.block_n_gu = int(block_n_gu)
         self.block_n_dn = int(block_n_dn)
         self.block_k = int(block_k)
-        self.num_warps = int(num_warps)
+        self.num_warps = (
+            _default_num_warps(self.target, 128)
+            if num_warps is None
+            else int(num_warps)
+        )
 
         self.num_ctas, self.waves_per_sm, self.residency = _select_safe_resident_ctas(
             self.target,
@@ -414,40 +423,44 @@ class PersistentDecodeMoELayer:
         rms_arg = rms_w if rms_w is not None else x_1d
         s_gu_arg = w_gu_shared if w_gu_shared is not None else x_1d
         s_dn_arg = w_dn_shared if w_dn_shared is not None else x_1d
-        ck = _persistent_decode_moe_bf16_kernel[(self.num_ctas,)](
-            x_1d,
-            rms_arg,
-            w_router,
-            w_gu_experts,
-            w_dn_experts,
-            s_gu_arg,
-            s_dn_arg,
-            self._logits,
-            self._topk_ids,
-            self._topk_weights,
-            self._expert_hidden,
-            self._shared_hidden,
-            dst.view(c.hidden_size),
-            self._arrived,
-            self._phase,
-            c.eps,
-            H=c.hidden_size,
-            I_MOE=c.moe_intermediate_size,
-            I_SHARED=max(1, c.shared_intermediate_size),
-            NUM_EXPERTS=c.num_experts,
-            NUM_EXPERTS_PAD=self.num_experts_pad,
-            TOP_K=c.top_k,
-            RENORM_TOPK=c.renormalize_topk,
-            HAS_SHARED=self.has_shared,
-            HAS_RMSNORM=self.has_rmsnorm,
-            HAS_RESIDUAL=self.has_residual,
-            NUM_CTAS=self.num_ctas,
-            BLOCK_N_GU=self.block_n_gu,
-            BLOCK_N_DN=self.block_n_dn,
-            BLOCK_K=self.block_k,
-            num_warps=self.num_warps,
+        _admit_and_launch_persistent_kernel(
+            self,
+            _persistent_decode_moe_bf16_kernel,
+            (
+                x_1d,
+                rms_arg,
+                w_router,
+                w_gu_experts,
+                w_dn_experts,
+                s_gu_arg,
+                s_dn_arg,
+                self._logits,
+                self._topk_ids,
+                self._topk_weights,
+                self._expert_hidden,
+                self._shared_hidden,
+                dst.view(c.hidden_size),
+                self._arrived,
+                self._phase,
+                c.eps,
+            ),
+            dict(
+                H=c.hidden_size,
+                I_MOE=c.moe_intermediate_size,
+                I_SHARED=max(1, c.shared_intermediate_size),
+                NUM_EXPERTS=c.num_experts,
+                NUM_EXPERTS_PAD=self.num_experts_pad,
+                TOP_K=c.top_k,
+                RENORM_TOPK=c.renormalize_topk,
+                HAS_SHARED=self.has_shared,
+                HAS_RMSNORM=self.has_rmsnorm,
+                HAS_RESIDUAL=self.has_residual,
+                BLOCK_N_GU=self.block_n_gu,
+                BLOCK_N_DN=self.block_n_dn,
+                BLOCK_K=self.block_k,
+                num_warps=self.num_warps,
+            ),
         )
-        self.last_compiled_kernel = ck
         return dst
 
 
@@ -824,7 +837,7 @@ class PersistentDecodeMoELayer_W4A16:
         block_n_gu: int = 4,
         block_n_dn: int = 4,
         num_groups_per_step: int | None = None,
-        num_warps: int = 4,
+        num_warps: int | None = None,
         waves_per_sm: int = 4,
     ) -> None:
         if triton_compat.triton is None:
@@ -854,7 +867,11 @@ class PersistentDecodeMoELayer_W4A16:
             self.num_groups_per_step = chosen
         else:
             self.num_groups_per_step = int(num_groups_per_step)
-        self.num_warps = int(num_warps)
+        self.num_warps = (
+            _default_num_warps(self.target, 128)
+            if num_warps is None
+            else int(num_warps)
+        )
 
         self.num_ctas, self.waves_per_sm, self.residency = _select_safe_resident_ctas(
             self.target,
@@ -916,45 +933,49 @@ class PersistentDecodeMoELayer_W4A16:
         s_gu_s = w_gu_s_shared if w_gu_s_shared is not None else w_gu_s_experts
         s_dn_q = w_dn_q_shared if w_dn_q_shared is not None else w_dn_q_experts
         s_dn_s = w_dn_s_shared if w_dn_s_shared is not None else w_dn_s_experts
-        ck = _persistent_decode_moe_w4a16_kernel[(self.num_ctas,)](
-            x_1d,
-            rms_arg,
-            w_router,
-            w_gu_q_experts,
-            w_gu_s_experts,
-            w_dn_q_experts,
-            w_dn_s_experts,
-            s_gu_q,
-            s_gu_s,
-            s_dn_q,
-            s_dn_s,
-            self._logits,
-            self._topk_ids,
-            self._topk_weights,
-            self._expert_hidden,
-            self._shared_hidden,
-            dst.view(c.hidden_size),
-            self._arrived,
-            self._phase,
-            c.eps,
-            H=c.hidden_size,
-            I_MOE=c.moe_intermediate_size,
-            I_SHARED=max(self.group_size, c.shared_intermediate_size),
-            GROUP_SIZE=self.group_size,
-            NUM_EXPERTS=c.num_experts,
-            NUM_EXPERTS_PAD=self.num_experts_pad,
-            TOP_K=c.top_k,
-            RENORM_TOPK=c.renormalize_topk,
-            HAS_SHARED=self.has_shared,
-            HAS_RMSNORM=self.has_rmsnorm,
-            HAS_RESIDUAL=self.has_residual,
-            NUM_CTAS=self.num_ctas,
-            BLOCK_N_GU=self.block_n_gu,
-            BLOCK_N_DN=self.block_n_dn,
-            NUM_GROUPS_PER_STEP=self.num_groups_per_step,
-            num_warps=self.num_warps,
+        _admit_and_launch_persistent_kernel(
+            self,
+            _persistent_decode_moe_w4a16_kernel,
+            (
+                x_1d,
+                rms_arg,
+                w_router,
+                w_gu_q_experts,
+                w_gu_s_experts,
+                w_dn_q_experts,
+                w_dn_s_experts,
+                s_gu_q,
+                s_gu_s,
+                s_dn_q,
+                s_dn_s,
+                self._logits,
+                self._topk_ids,
+                self._topk_weights,
+                self._expert_hidden,
+                self._shared_hidden,
+                dst.view(c.hidden_size),
+                self._arrived,
+                self._phase,
+                c.eps,
+            ),
+            dict(
+                H=c.hidden_size,
+                I_MOE=c.moe_intermediate_size,
+                I_SHARED=max(self.group_size, c.shared_intermediate_size),
+                GROUP_SIZE=self.group_size,
+                NUM_EXPERTS=c.num_experts,
+                NUM_EXPERTS_PAD=self.num_experts_pad,
+                TOP_K=c.top_k,
+                RENORM_TOPK=c.renormalize_topk,
+                HAS_SHARED=self.has_shared,
+                HAS_RMSNORM=self.has_rmsnorm,
+                HAS_RESIDUAL=self.has_residual,
+                BLOCK_N_GU=self.block_n_gu,
+                BLOCK_N_DN=self.block_n_dn,
+                NUM_GROUPS_PER_STEP=self.num_groups_per_step,
+                num_warps=self.num_warps,
+            ),
         )
-        self.last_compiled_kernel = ck
         return dst
 
 

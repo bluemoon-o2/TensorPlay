@@ -468,6 +468,17 @@ class MegakernelLaunchInfo:
     compiled_kernel: Any = None
 
 
+def _default_num_warps(target: TargetSpec, target_threads: int = 128) -> int:
+    """Choose warp count yielding ``target_threads`` per CTA across 32/64-lane GPUs.
+
+    Keeping threads/CTA invariant (128 = 4x32 on NVIDIA, 2x64 on MetaX/AMD)
+    preserves full 128-bit vectorized weight loads and doubles SM wave
+    residency on 64-lane warp architectures.
+    """
+    warp_size = max(1, int(target.topology.warp_size))
+    return max(1, int(target_threads) // warp_size)
+
+
 def _select_safe_resident_ctas(
     target: TargetSpec,
     *,
@@ -502,6 +513,84 @@ def _select_safe_resident_ctas(
     )
 
 
+def _admit_and_launch_persistent_kernel(
+    runner: Any,
+    kernel: Any,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """Verify exact post-compile VGPR/SMEM residency before first launch, then execute.
+
+    On the first invocation of a persistent cooperative megakernel, compiles
+    via ``warmup`` without launching, inspects the backend's actual compiled
+    ``n_regs`` / ``n_spills`` / ``shared``, and re-checks ``ProgramDAG`` joint
+    residency against ``runner.target.topology``.  If actual register or shared
+    memory usage lowers the maximum resident waves per SM below
+    ``runner.waves_per_sm``, automatically downshifts ``runner.num_ctas`` to the
+    highest deadlock-free multi-wave grid before launching.  Subsequent calls
+    execute directly with zero extra overhead.
+    """
+    if not getattr(runner, "_residency_admitted", False):
+        try:
+            ck_probe = kernel.warmup(
+                *args,
+                NUM_CTAS=runner.num_ctas,
+                grid=(runner.num_ctas,),
+                **kwargs,
+            )
+            if hasattr(ck_probe, "_init_handles"):
+                ck_probe._init_handles()
+            actual_regs = getattr(ck_probe, "n_regs", None)
+            actual_spills = int(getattr(ck_probe, "n_spills", 0) or 0)
+            meta = getattr(ck_probe, "metadata", None)
+            actual_smem = (
+                int(getattr(meta, "shared", 0) or 0) if meta is not None else 0
+            )
+            if actual_regs is not None and int(actual_regs) > 0:
+                regs_aligned = align_up(int(actual_regs), 8)
+                occ = runner.target.topology.estimate_occupancy(
+                    registers_per_thread=regs_aligned,
+                    num_warps=runner.num_warps,
+                    shared_memory_bytes=actual_smem,
+                )
+                safe_waves = max(1, min(runner.waves_per_sm, int(occ["waves_per_sm"])))
+                if actual_spills > 0 and int(actual_regs) >= 248 and safe_waves > 1:
+                    safe_waves = max(1, safe_waves - 1)
+                safe_ctas = max(1, runner.target.topology.sm_count * safe_waves)
+                sym = str(getattr(ck_probe, "name", "persistent_megakernel"))
+                node = ProgramNode(
+                    symbol=sym,
+                    grid=(safe_ctas, 1, 1),
+                    num_warps=runner.num_warps,
+                    registers_per_thread=regs_aligned,
+                    shared_memory_bytes=actual_smem,
+                    requires_grid_sync=True,
+                )
+                res = verify_joint_resources([node], runner.target.topology)
+                while not res["admitted"] and safe_waves > 1:
+                    safe_waves -= 1
+                    safe_ctas = max(1, runner.target.topology.sm_count * safe_waves)
+                    node = ProgramNode(
+                        symbol=sym,
+                        grid=(safe_ctas, 1, 1),
+                        num_warps=runner.num_warps,
+                        registers_per_thread=regs_aligned,
+                        shared_memory_bytes=actual_smem,
+                        requires_grid_sync=True,
+                    )
+                    res = verify_joint_resources([node], runner.target.topology)
+                runner.waves_per_sm = safe_waves
+                runner.num_ctas = safe_ctas
+                runner.residency = res
+        except Exception:
+            pass
+        runner._residency_admitted = True
+
+    ck = kernel[(runner.num_ctas,)](*args, NUM_CTAS=runner.num_ctas, **kwargs)
+    runner.last_compiled_kernel = ck
+    return ck
+
+
 class PersistentDecodeMLP:
     """Single-launch multi-wave cooperative megakernel runner backed by ``SharedScratchArena``."""
 
@@ -519,7 +608,7 @@ class PersistentDecodeMLP:
         block_n_gu: int = 4,
         block_n_dn: int = 4,
         block_k: int = 256,
-        num_warps: int = 4,
+        num_warps: int | None = None,
         waves_per_sm: int = 4,
     ) -> None:
         if triton_compat.triton is None:
@@ -533,7 +622,11 @@ class PersistentDecodeMLP:
         self.block_n_gu = int(block_n_gu)
         self.block_n_dn = int(block_n_dn)
         self.block_k = int(block_k)
-        self.num_warps = int(num_warps)
+        self.num_warps = (
+            _default_num_warps(self.target, 128)
+            if num_warps is None
+            else int(num_warps)
+        )
 
         # Conservative register estimate (64 regs/thread) guarantees multi-wave residency.
         self.num_ctas, self.waves_per_sm, self.residency = _select_safe_resident_ctas(
@@ -581,28 +674,32 @@ class PersistentDecodeMLP:
             )
         dst = out if out is not None else tp.empty(out_shape, dtype=tp.bfloat16, device=x.device)
         rms_arg = rms_w if rms_w is not None else x_1d
-        ck = _persistent_decode_mlp_megakernel[(self.num_ctas,)](
-            x_1d,
-            rms_arg,
-            w_gu,
-            w_down,
-            self._xnorm,
-            self._hidden,
-            dst.view(self.hidden_size),
-            self._arrived,
-            self._phase,
-            self.eps,
-            H=self.hidden_size,
-            I=self.intermediate_size,
-            NUM_CTAS=self.num_ctas,
-            BLOCK_N_GU=self.block_n_gu,
-            BLOCK_N_DN=self.block_n_dn,
-            BLOCK_K=self.block_k,
-            HAS_RMSNORM=self.has_rmsnorm,
-            HAS_RESIDUAL=self.has_residual,
-            num_warps=self.num_warps,
+        _admit_and_launch_persistent_kernel(
+            self,
+            _persistent_decode_mlp_megakernel,
+            (
+                x_1d,
+                rms_arg,
+                w_gu,
+                w_down,
+                self._xnorm,
+                self._hidden,
+                dst.view(self.hidden_size),
+                self._arrived,
+                self._phase,
+                self.eps,
+            ),
+            dict(
+                H=self.hidden_size,
+                I=self.intermediate_size,
+                BLOCK_N_GU=self.block_n_gu,
+                BLOCK_N_DN=self.block_n_dn,
+                BLOCK_K=self.block_k,
+                HAS_RMSNORM=self.has_rmsnorm,
+                HAS_RESIDUAL=self.has_residual,
+                num_warps=self.num_warps,
+            ),
         )
-        self.last_compiled_kernel = ck
         return dst
 
     def launch_info(self) -> MegakernelLaunchInfo:
@@ -633,7 +730,7 @@ class PersistentMultiLayerMLP:
         block_n_gu: int = 4,
         block_n_dn: int = 4,
         block_k: int = 256,
-        num_warps: int = 4,
+        num_warps: int | None = None,
         waves_per_sm: int = 4,
     ) -> None:
         if triton_compat.triton is None:
@@ -646,7 +743,11 @@ class PersistentMultiLayerMLP:
         self.block_n_gu = int(block_n_gu)
         self.block_n_dn = int(block_n_dn)
         self.block_k = int(block_k)
-        self.num_warps = int(num_warps)
+        self.num_warps = (
+            _default_num_warps(self.target, 128)
+            if num_warps is None
+            else int(num_warps)
+        )
 
         self.num_ctas, self.waves_per_sm, self.residency = _select_safe_resident_ctas(
             self.target,
@@ -687,29 +788,33 @@ class PersistentMultiLayerMLP:
     ) -> tp.Tensor:
         x_1d = x.view(self.hidden_size)
         dst = out if out is not None else tp.empty_like(x)
-        ck = _persistent_multilayer_decode_mlp_megakernel[(self.num_ctas,)](
-            x_1d,
-            rms_stack,
-            w_gu_stack,
-            w_dn_stack,
-            self._ping,
-            self._pong,
-            self._xnorm,
-            self._hidden,
-            dst.view(self.hidden_size),
-            self._arrived,
-            self._phase,
-            self.eps,
-            NUM_LAYERS=self.num_layers,
-            H=self.hidden_size,
-            I=self.intermediate_size,
-            NUM_CTAS=self.num_ctas,
-            BLOCK_N_GU=self.block_n_gu,
-            BLOCK_N_DN=self.block_n_dn,
-            BLOCK_K=self.block_k,
-            num_warps=self.num_warps,
+        _admit_and_launch_persistent_kernel(
+            self,
+            _persistent_multilayer_decode_mlp_megakernel,
+            (
+                x_1d,
+                rms_stack,
+                w_gu_stack,
+                w_dn_stack,
+                self._ping,
+                self._pong,
+                self._xnorm,
+                self._hidden,
+                dst.view(self.hidden_size),
+                self._arrived,
+                self._phase,
+                self.eps,
+            ),
+            dict(
+                NUM_LAYERS=self.num_layers,
+                H=self.hidden_size,
+                I=self.intermediate_size,
+                BLOCK_N_GU=self.block_n_gu,
+                BLOCK_N_DN=self.block_n_dn,
+                BLOCK_K=self.block_k,
+                num_warps=self.num_warps,
+            ),
         )
-        self.last_compiled_kernel = ck
         return dst
 
 

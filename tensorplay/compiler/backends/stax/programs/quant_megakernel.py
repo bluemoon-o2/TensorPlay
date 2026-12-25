@@ -20,7 +20,12 @@ import tensorplay as tp
 from ..memory_plan import SharedScratchArena, align_up, get_shared_scratch_arena
 from ..runtime import triton_compat
 from ..target_registry import TargetSpec, detect_active_target
-from .megakernel_codegen import _grid_barrier, _select_safe_resident_ctas
+from .megakernel_codegen import (
+    _admit_and_launch_persistent_kernel,
+    _default_num_warps,
+    _grid_barrier,
+    _select_safe_resident_ctas,
+)
 
 
 def quantize_pack_w4a16(
@@ -534,7 +539,7 @@ class PersistentDecodeMLP_W4A16:
         block_n_gu: int = 8,
         block_n_dn: int = 8,
         num_groups_per_step: int = 4,
-        num_warps: int = 4,
+        num_warps: int | None = None,
         waves_per_sm: int = 4,
     ) -> None:
         if triton_compat.triton is None:
@@ -549,7 +554,11 @@ class PersistentDecodeMLP_W4A16:
         self.block_n_gu = int(block_n_gu)
         self.block_n_dn = int(block_n_dn)
         self.num_groups_per_step = int(num_groups_per_step)
-        self.num_warps = int(num_warps)
+        self.num_warps = (
+            _default_num_warps(self.target, 128)
+            if num_warps is None
+            else int(num_warps)
+        )
 
         self.num_ctas, self.waves_per_sm, self.residency = _select_safe_resident_ctas(
             self.target,
@@ -583,30 +592,34 @@ class PersistentDecodeMLP_W4A16:
         x_1d = x.view(self.hidden_size)
         dst = out if out is not None else tp.empty_like(x)
         rms_arg = rms_w if rms_w is not None else x_1d
-        ck = _persistent_decode_mlp_w4a16_kernel[(self.num_ctas,)](
-            x_1d,
-            rms_arg,
-            w_gu_q,
-            w_gu_s,
-            w_dn_q,
-            w_dn_s,
-            self._hidden,
-            dst.view(self.hidden_size),
-            self._arrived,
-            self._phase,
-            self.eps,
-            H=self.hidden_size,
-            I=self.intermediate_size,
-            GROUP_SIZE=self.group_size,
-            NUM_CTAS=self.num_ctas,
-            BLOCK_N_GU=self.block_n_gu,
-            BLOCK_N_DN=self.block_n_dn,
-            NUM_GROUPS_PER_STEP=self.num_groups_per_step,
-            HAS_RMSNORM=self.has_rmsnorm,
-            HAS_RESIDUAL=self.has_residual,
-            num_warps=self.num_warps,
+        _admit_and_launch_persistent_kernel(
+            self,
+            _persistent_decode_mlp_w4a16_kernel,
+            (
+                x_1d,
+                rms_arg,
+                w_gu_q,
+                w_gu_s,
+                w_dn_q,
+                w_dn_s,
+                self._hidden,
+                dst.view(self.hidden_size),
+                self._arrived,
+                self._phase,
+                self.eps,
+            ),
+            dict(
+                H=self.hidden_size,
+                I=self.intermediate_size,
+                GROUP_SIZE=self.group_size,
+                BLOCK_N_GU=self.block_n_gu,
+                BLOCK_N_DN=self.block_n_dn,
+                NUM_GROUPS_PER_STEP=self.num_groups_per_step,
+                HAS_RMSNORM=self.has_rmsnorm,
+                HAS_RESIDUAL=self.has_residual,
+                num_warps=self.num_warps,
+            ),
         )
-        self.last_compiled_kernel = ck
         return dst
 
 
@@ -627,7 +640,7 @@ class PersistentDecodeMLP_FP8:
         block_n_gu: int = 8,
         block_n_dn: int = 8,
         block_k: int = 256,
-        num_warps: int = 4,
+        num_warps: int | None = None,
         waves_per_sm: int = 4,
     ) -> None:
         if triton_compat.triton is None:
@@ -641,7 +654,11 @@ class PersistentDecodeMLP_FP8:
         self.block_n_gu = int(block_n_gu)
         self.block_n_dn = int(block_n_dn)
         self.block_k = int(block_k)
-        self.num_warps = int(num_warps)
+        self.num_warps = (
+            _default_num_warps(self.target, 128)
+            if num_warps is None
+            else int(num_warps)
+        )
 
         self.num_ctas, self.waves_per_sm, self.residency = _select_safe_resident_ctas(
             self.target,
@@ -675,29 +692,33 @@ class PersistentDecodeMLP_FP8:
         x_1d = x.view(self.hidden_size)
         dst = out if out is not None else tp.empty_like(x)
         rms_arg = rms_w if rms_w is not None else x_1d
-        ck = _persistent_decode_mlp_fp8_kernel[(self.num_ctas,)](
-            x_1d,
-            rms_arg,
-            w_gu_q.view(tp.uint8),
-            w_gu_s,
-            w_dn_q.view(tp.uint8),
-            w_dn_s,
-            self._hidden,
-            dst.view(self.hidden_size),
-            self._arrived,
-            self._phase,
-            self.eps,
-            H=self.hidden_size,
-            I=self.intermediate_size,
-            NUM_CTAS=self.num_ctas,
-            BLOCK_N_GU=self.block_n_gu,
-            BLOCK_N_DN=self.block_n_dn,
-            BLOCK_K=self.block_k,
-            HAS_RMSNORM=self.has_rmsnorm,
-            HAS_RESIDUAL=self.has_residual,
-            num_warps=self.num_warps,
+        _admit_and_launch_persistent_kernel(
+            self,
+            _persistent_decode_mlp_fp8_kernel,
+            (
+                x_1d,
+                rms_arg,
+                w_gu_q.view(tp.uint8),
+                w_gu_s,
+                w_dn_q.view(tp.uint8),
+                w_dn_s,
+                self._hidden,
+                dst.view(self.hidden_size),
+                self._arrived,
+                self._phase,
+                self.eps,
+            ),
+            dict(
+                H=self.hidden_size,
+                I=self.intermediate_size,
+                BLOCK_N_GU=self.block_n_gu,
+                BLOCK_N_DN=self.block_n_dn,
+                BLOCK_K=self.block_k,
+                HAS_RMSNORM=self.has_rmsnorm,
+                HAS_RESIDUAL=self.has_residual,
+                num_warps=self.num_warps,
+            ),
         )
-        self.last_compiled_kernel = ck
         return dst
 
 
@@ -719,7 +740,7 @@ class PersistentBatchedDecodeMLP:
         block_n_gu: int = 32,
         block_n_dn: int = 32,
         block_k: int = 64,
-        num_warps: int = 4,
+        num_warps: int | None = None,
         waves_per_sm: int = 2,
     ) -> None:
         if triton_compat.triton is None:
@@ -734,7 +755,11 @@ class PersistentBatchedDecodeMLP:
         self.block_n_gu = int(block_n_gu)
         self.block_n_dn = int(block_n_dn)
         self.block_k = int(block_k)
-        self.num_warps = int(num_warps)
+        self.num_warps = (
+            _default_num_warps(self.target, 128)
+            if num_warps is None
+            else int(num_warps)
+        )
 
         self.num_ctas, self.waves_per_sm, self.residency = _select_safe_resident_ctas(
             self.target,
@@ -770,29 +795,33 @@ class PersistentBatchedDecodeMLP:
             raise ValueError(f"batch {b_actual} exceeds max_batch {self.b_pad}")
         dst = out if out is not None else tp.empty_like(x)
         rms_arg = rms_w if rms_w is not None else x[0]
-        ck = _persistent_batched_decode_mlp_kernel[(self.num_ctas,)](
-            x,
-            rms_arg,
-            w_gu,
-            w_down,
-            self._hidden,
-            dst,
-            self._arrived,
-            self._phase,
-            b_actual,
-            self.eps,
-            H=self.hidden_size,
-            I=self.intermediate_size,
-            B_PAD=self.b_pad,
-            NUM_CTAS=self.num_ctas,
-            BLOCK_N_GU=self.block_n_gu,
-            BLOCK_N_DN=self.block_n_dn,
-            BLOCK_K=self.block_k,
-            HAS_RMSNORM=self.has_rmsnorm,
-            HAS_RESIDUAL=self.has_residual,
-            num_warps=self.num_warps,
+        _admit_and_launch_persistent_kernel(
+            self,
+            _persistent_batched_decode_mlp_kernel,
+            (
+                x,
+                rms_arg,
+                w_gu,
+                w_down,
+                self._hidden,
+                dst,
+                self._arrived,
+                self._phase,
+                b_actual,
+                self.eps,
+            ),
+            dict(
+                H=self.hidden_size,
+                I=self.intermediate_size,
+                B_PAD=self.b_pad,
+                BLOCK_N_GU=self.block_n_gu,
+                BLOCK_N_DN=self.block_n_dn,
+                BLOCK_K=self.block_k,
+                HAS_RMSNORM=self.has_rmsnorm,
+                HAS_RESIDUAL=self.has_residual,
+                num_warps=self.num_warps,
+            ),
         )
-        self.last_compiled_kernel = ck
         return dst
 
 

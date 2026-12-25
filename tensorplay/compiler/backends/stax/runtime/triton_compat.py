@@ -8,7 +8,13 @@ for where it might be and re-exported under one name, or the re-export is
 
 from __future__ import annotations
 
+import os
+
 import tensorplay._C as _C
+
+# Auto-populate HPCC_PATH on MetaX HPCC containers where only MACA_PATH is exported.
+if not os.environ.get("HPCC_PATH") and os.path.isdir("/opt/hpcc"):
+    os.environ["HPCC_PATH"] = "/opt/hpcc"
 
 try:
     import triton

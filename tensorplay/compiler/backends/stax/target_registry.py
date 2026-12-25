@@ -563,11 +563,12 @@ def _builtin_target_specs() -> dict[str, TargetSpec]:
                 warp_size=64,
                 binary_ext="mcfatbin",
                 sm_count=104,
-                l2_cache_bytes=64 * 1024 * 1024,
+                l2_cache_bytes=8 * 1024 * 1024,
                 shared_memory_per_sm_bytes=64 * 1024,
                 max_warps_per_sm=32,
                 max_threads_per_sm=2048,
                 max_blocks_per_sm=32,
+                registers_per_sm=131072,
                 dram_bandwidth_gbps=1600.0,
                 clock_mhz=1600.0,
             ),
@@ -1218,17 +1219,28 @@ def detect_active_target(
         smem_per_sm = int(
             getattr(props, "shared_memory_per_multiprocessor", 0)
             or getattr(props, "max_shared_memory_per_multiprocessor", 0)
+            or getattr(props, "shared_memory_per_block_optin", 0)
         )
+        regs_per_sm = int(getattr(props, "regs_per_multiprocessor", 0))
+        warp_sz = int(getattr(props, "warp_size", 0))
         major = int(getattr(props, "major", 0))
         minor = int(getattr(props, "minor", 0))
 
         hip_ver = getattr(getattr(tp, "version", None), "hip", None)
+        dev_lower = dev_name.lower()
         if hip_ver:
             gcn = str(getattr(props, "gcnArchName", "gfx1100")).split(":", 1)[0]
             base = _TARGET_REGISTRY.get(f"amd-{gcn}", _TARGET_REGISTRY["amd-gfx1100"])
-        elif os.environ.get("HPCC_PATH") or os.environ.get("MACA_PATH") or "metax" in dev_name.lower():
+        elif (
+            os.environ.get("HPCC_PATH")
+            or os.environ.get("MACA_PATH")
+            or "metax" in dev_lower
+            or "mars" in dev_lower
+            or "c550" in dev_lower
+            or "c500" in dev_lower
+        ):
             base = _TARGET_REGISTRY["metax-c550"]
-        elif os.environ.get("COREX_PATH") or "iluvatar" in dev_name.lower():
+        elif os.environ.get("COREX_PATH") or "iluvatar" in dev_lower:
             base = _TARGET_REGISTRY["iluvatar-bi-v150"]
         else:
             base = _match_nvidia_preset(major, minor, dev_name)
@@ -1238,6 +1250,8 @@ def detect_active_target(
             topo,
             profile_id=f"auto-{topo.target_name}-{sm_count or topo.sm_count}sm",
             sm_count=sm_count if sm_count > 0 else topo.sm_count,
+            warp_size=warp_sz if warp_sz > 0 else topo.warp_size,
+            registers_per_sm=regs_per_sm if regs_per_sm > 0 else topo.registers_per_sm,
             l2_cache_bytes=l2_bytes if l2_bytes > 0 else topo.l2_cache_bytes,
             shared_memory_per_sm_bytes=(
                 smem_per_sm if smem_per_sm > 0 else topo.shared_memory_per_sm_bytes
