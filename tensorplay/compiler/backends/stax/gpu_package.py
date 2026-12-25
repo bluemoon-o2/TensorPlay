@@ -289,7 +289,9 @@ namespace {{
 unsigned long long kNullArgument = 0;
 
 CUfunction g_functions[aoti::kNumKernels > 0 ? aoti::kNumKernels : 1];
+CUmodule g_modules[aoti::kNumKernels > 0 ? aoti::kNumKernels : 1] = {{nullptr}};
 bool g_ready = false;
+int g_device_index = 0;
 std::string g_kernels_dir;
 
 /// Where the kernels' binaries were unpacked.  A package is a directory, and
@@ -302,24 +304,37 @@ int set_kernels_dir(const char* dir) {{
     return 0;
 }}
 
+int set_device(int device_index) {{
+    int target = device_index >= 0 ? device_index : 0;
+    if (target != g_device_index) {{
+        g_device_index = target;
+        g_ready = false;
+    }}
+    return 0;
+}}
+
 int prepare() {{
     if (g_ready) {{
         return 0;
     }}
     // The driver API loads a module into the context the calling thread is
     // in.  A program that has not made one -- a package loaded on its own,
-    // with no framework beside it -- is given the device's primary context,
-    // which is the one a framework would have made.
+    // with no framework beside it -- is given the target device's primary
+    // context, which is the one a framework would have made.
     AOTI_CUDA_CHECK(cuInit(0));
     CUcontext context = nullptr;
     AOTI_CUDA_CHECK(cuCtxGetCurrent(&context));
     if (context == nullptr) {{
         CUdevice device = 0;
-        AOTI_CUDA_CHECK(cuDeviceGet(&device, 0));
+        AOTI_CUDA_CHECK(cuDeviceGet(&device, g_device_index));
         AOTI_CUDA_CHECK(cuDevicePrimaryCtxRetain(&context, device));
         AOTI_CUDA_CHECK(cuCtxSetCurrent(context));
     }}
     for (int i = 0; i < aoti::kNumKernels; ++i) {{
+        if (g_modules[i] != nullptr) {{
+            cuModuleUnload(g_modules[i]);
+            g_modules[i] = nullptr;
+        }}
         CUmodule module = nullptr;
         std::string path = g_kernels_dir;
         if (!path.empty() && path.back() != '/') {{
@@ -327,6 +342,7 @@ int prepare() {{
         }}
         path += aoti::kKernels[i].cubin;
         AOTI_CUDA_CHECK(cuModuleLoad(&module, path.c_str()));
+        g_modules[i] = module;
         AOTI_CUDA_CHECK(cuModuleGetFunction(&g_functions[i], module,
                                             aoti::kKernels[i].symbol));
         if (aoti::kKernels[i].shared > 0) {{
@@ -341,6 +357,10 @@ int prepare() {{
 
 }}  // namespace
 
+extern "C" int aoti_set_device(int device_index) {{
+    return set_device(device_index);
+}}
+
 extern "C" int aoti_set_kernels_dir(const char* dir) {{
     return set_kernels_dir(dir);
 }}
@@ -352,8 +372,10 @@ extern "C" int aoti_set_constants(const void* const* constants) {{
     return 0;
 }}
 
-extern "C" int aoti_entry(const void* const* inputs, void* const* outputs,
-                          const long* sizevars) {{
+extern "C" int aoti_entry_on_stream(const void* const* inputs,
+                                    void* const* outputs,
+                                    const long* sizevars,
+                                    void* stream) {{
     if (aoti::kNumSizevars > 0 && sizevars == nullptr) {{
         std::fprintf(stderr,
                      "aoti: the package was built with %d sizevars and none "
@@ -384,9 +406,9 @@ extern "C" int aoti_entry(const void* const* inputs, void* const* outputs,
         const aoti::Kernel& kernel = aoti::kKernels[k];
         // A launch hands over its arguments one after another; the numbers
         // among them are the kernel's own, read in the order it wrote them.
-        void* args[16];
-        long long scalars[16];
-        if (kernel.num_params > 16) {{
+        void* args[64];
+        long long scalars[64];
+        if (kernel.num_params > 64) {{
             std::fprintf(stderr, "aoti: kernel %s takes %d arguments\\n",
                          kernel.name, kernel.num_params);
             return 4;
@@ -422,9 +444,15 @@ extern "C" int aoti_entry(const void* const* inputs, void* const* outputs,
         AOTI_CUDA_CHECK(cuLaunchKernel(
             g_functions[k], kernel.grid_x, kernel.grid_y, kernel.grid_z,
             static_cast<unsigned>(kernel.num_warps) * {warp_size}, 1, 1,
-            static_cast<unsigned>(kernel.shared), nullptr, args, nullptr));
+            static_cast<unsigned>(kernel.shared),
+            static_cast<CUstream>(stream), args, nullptr));
     }}
     return 0;
+}}
+
+extern "C" int aoti_entry(const void* const* inputs, void* const* outputs,
+                          const long* sizevars) {{
+    return aoti_entry_on_stream(inputs, outputs, sizevars, nullptr);
 }}
 """
 
@@ -539,9 +567,10 @@ def _grid_for(kernel: Any, args: Sequence[Any]) -> tuple[int, int, int]:
     """
 
     tp_meta = getattr(kernel, "tp_meta", {}) or {}
-    if tp_meta.get("grid_type") != "Grid1D":
+    grid_type = tp_meta.get("grid_type")
+    if grid_type not in ("Grid1D", "Grid2D", "Grid3D", "SingleGrid", "FixedGrid"):
         raise GpuPackageError(
-            f"the kernel is launched with a {tp_meta.get('grid_type')!r} grid, "
+            f"the kernel is launched with a {grid_type!r} grid, "
             "which a package cannot describe yet"
         )
     launchers = getattr(kernel, "launchers", None) or ()
@@ -1072,7 +1101,7 @@ def _metadata_payload(spec: GpuPackageSpec) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def load_gpu_package(path: str):
+def load_gpu_package(path: str, *, device_index: int = -1):
     """Read a GPU package back, as a callable over this project's tensors."""
 
     files = _package_paths(path)
@@ -1089,6 +1118,13 @@ def load_gpu_package(path: str):
     if not slots:
         raise GpuPackageError(f"{path} describes no buffers")
 
+    dev_idx = (
+        int(device_index)
+        if device_index is not None and int(device_index) >= 0
+        else (int(tp.cuda.current_device()) if tp.cuda.is_available() else 0)
+    )
+    target_device = tp.device("cuda", dev_idx)
+
     library = ctypes.CDLL(files["model"])
     entry = library.aoti_entry
     entry.argtypes = [
@@ -1097,6 +1133,20 @@ def load_gpu_package(path: str):
         ctypes.POINTER(ctypes.c_long),
     ]
     entry.restype = ctypes.c_int
+    entry_on_stream = getattr(library, "aoti_entry_on_stream", None)
+    if entry_on_stream is not None:
+        entry_on_stream.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_long),
+            ctypes.c_void_p,
+        ]
+        entry_on_stream.restype = ctypes.c_int
+    set_device_fn = getattr(library, "aoti_set_device", None)
+    if set_device_fn is not None:
+        set_device_fn.argtypes = [ctypes.c_int]
+        set_device_fn.restype = ctypes.c_int
+        set_device_fn(dev_idx)
     set_constants = getattr(library, "aoti_set_constants", None)
     if set_constants is not None:
         set_constants.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
@@ -1133,12 +1183,20 @@ def load_gpu_package(path: str):
                 stride = tuple(int(s) for s in slot["stride"])
                 name = str(slot["dtype"]).rsplit(".", 1)[-1]
                 dtype = tp.dtype(getattr(tp, name))
-                value = tp.empty_strided(shape, stride, dtype=dtype, device="cuda")
+                value = tp.empty_strided(
+                    shape, stride, dtype=dtype, device=target_device
+                )
                 allocated[slot["index"]] = value
                 output_ptrs[index] = value.data_ptr()
 
             sizevars = (ctypes.c_long * max(num_sizevars, 1))()
-            status = entry(input_ptrs, output_ptrs, sizevars)
+            if entry_on_stream is not None:
+                raw_stream = tp._C._cuda_getCurrentRawStream(dev_idx)
+                status = entry_on_stream(
+                    input_ptrs, output_ptrs, sizevars, ctypes.c_void_p(raw_stream)
+                )
+            else:
+                status = entry(input_ptrs, output_ptrs, sizevars)
             if status != 0:
                 raise GpuPackageError(
                     f"the package's entry point failed ({status})"
@@ -1166,6 +1224,13 @@ def load_gpu_package(path: str):
         @property
         def slots(self):
             return tuple(slots)
+
+        @property
+        def device(self):
+            return target_device
+
+        def get_constant_fqns(self) -> list[str]:
+            return []
 
     #: Where the binaries this package launches were unpacked.
     GpuModule.kernels_dir = kernels_dir

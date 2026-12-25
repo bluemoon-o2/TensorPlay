@@ -6,6 +6,7 @@ from .decomp_utils import CustomDecompTable
 from .custom_obj import register_dataclass
 from .pt2_archive import (
     PT2ArchiveContents,
+    TPCompiledModel,
     WeightType,
     load_pt2,
     package_pt2,
@@ -72,6 +73,7 @@ __all__ = [
     "OutputKind",
     "OutputSpec",
     "PT2ArchiveContents",
+    "TPCompiledModel",
     "ShapesCollection",
     "SymBoolArgument",
     "SymFloatArgument",

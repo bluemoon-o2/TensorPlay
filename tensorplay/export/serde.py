@@ -438,10 +438,52 @@ def serialize(
     artifact = SerializedArtifact(
         exported_program=json.dumps(document).encode("utf-8"),
         example_inputs=pickle.dumps(
-            dict(program.example_inputs), protocol=pickle_protocol
+            _pack_example_value(dict(program.example_inputs)),
+            protocol=pickle_protocol,
         ),
     )
     return artifact
+
+
+_DEVICE_TENSOR_TAG = "__tp_device_example_tensor__"
+
+
+def _pack_example_value(value: Any) -> Any:
+    import tensorplay as tp
+
+    if isinstance(value, tp.Tensor):
+        if value.device.type != "cpu":
+            return (_DEVICE_TENSOR_TAG, value.detach().cpu(), str(value.device))
+        return value
+    if isinstance(value, dict):
+        return {k: _pack_example_value(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_pack_example_value(v) for v in value)
+    if isinstance(value, list):
+        return [_pack_example_value(v) for v in value]
+    return value
+
+
+def _unpack_example_value(value: Any) -> Any:
+    import tensorplay as tp
+
+    if (
+        isinstance(value, tuple)
+        and len(value) == 3
+        and value[0] == _DEVICE_TENSOR_TAG
+        and isinstance(value[1], tp.Tensor)
+    ):
+        tensor, dev_str = value[1], str(value[2])
+        if dev_str.startswith("cuda") and tp.cuda.is_available():
+            return tensor.to(tp.device(dev_str))
+        return tensor
+    if isinstance(value, dict):
+        return {k: _unpack_example_value(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_unpack_example_value(v) for v in value)
+    if isinstance(value, list):
+        return [_unpack_example_value(v) for v in value]
+    return value
 
 
 def deserialize(
@@ -459,13 +501,13 @@ def deserialize(
 
     if isinstance(artifact, SerializedArtifact):
         document = json.loads(artifact.exported_program.decode("utf-8"))
-        examples = pickle.loads(artifact.example_inputs)
+        examples = _unpack_example_value(pickle.loads(artifact.example_inputs))
     elif isinstance(artifact, (bytes, bytearray)):
         document = json.loads(bytes(artifact).decode("utf-8"))
-        examples = example_inputs or {}
+        examples = _unpack_example_value(example_inputs) if example_inputs is not None else {}
     elif isinstance(artifact, Mapping):
         document = artifact
-        examples = example_inputs or {}
+        examples = _unpack_example_value(example_inputs) if example_inputs is not None else {}
     else:
         raise TypeError(f"unsupported artifact type {type(artifact).__name__}")
 

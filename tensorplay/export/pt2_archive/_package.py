@@ -6,6 +6,9 @@ import io
 import json
 import os
 import pickle
+import shutil
+import tempfile
+import weakref
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -151,14 +154,88 @@ class PT2ArchiveContents:
     extra_files: dict[str, Any] = field(default_factory=dict)
 
 
+def _cleanup_dir(path: str) -> None:
+    shutil.rmtree(path, ignore_errors=True)
+
+
 class TPCompiledModel:
-    def __init__(self, model_name: str, files: dict[str, bytes] | None = None) -> None:
+    """Executable native AOT runner unpacked from a ``.pt2`` archive.
+
+    Supports both CPU and CUDA AOT packages (``aot_package.AOTIModule``) as
+    well as standalone GPU cubin packages (``gpu_package``).
+    """
+
+    def __init__(
+        self,
+        model_name: str,
+        files: dict[str, bytes] | None = None,
+        *,
+        workdir: str | None = None,
+        device_index: int = -1,
+        run_single_threaded: bool = False,
+        num_runners: int = 1,
+    ) -> None:
         self.model_name = model_name
         self.files = dict(files or {})
         self.constants: dict[str, Any] = {}
+        self._workdir = workdir
+        self._device_index = int(device_index)
+        self._run_single_threaded = bool(run_single_threaded)
+        self._num_runners = int(num_runners)
+        self._runner: Any = None
+        self._finalizer = (
+            weakref.finalize(self, _cleanup_dir, workdir)
+            if workdir is not None
+            else None
+        )
+        if workdir is not None:
+            self._runner = self._load_runner_from_dir(workdir, self._device_index)
+
+    @staticmethod
+    def _load_runner_from_dir(directory: str, device_index: int) -> Any:
+        meta_path = os.path.join(directory, "metadata.json")
+        so_path = os.path.join(directory, "model.so")
+        if not (os.path.isfile(meta_path) and os.path.isfile(so_path)):
+            return None
+        with open(meta_path) as fp:
+            meta = json.load(fp)
+        if meta.get("format") == "tensorplay-aot-package":
+            from ...compiler.backends.stax.aot_package import load_package
+
+            return load_package(directory, device_index=device_index)
+        if "kernels" in meta and "slots" in meta:
+            from ...compiler.backends.stax.gpu_package import load_gpu_package
+
+            return load_gpu_package(directory, device_index=device_index)
+        return None
+
+    def _require_runner(self) -> Any:
+        if self._runner is None:
+            raise RuntimeError(
+                f"compiled runner {self.model_name!r} has no executable native "
+                "artifact in this archive"
+            )
+        return self._runner
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        raise RuntimeError(f"compiled runner {self.model_name!r} is not executable in this process")
+        runner = self._require_runner()
+        if kwargs:
+            if "sizevars" in kwargs and len(kwargs) == 1:
+                return runner(*args, sizevars=kwargs["sizevars"])
+            return runner(*args, *kwargs.values())
+        return runner(*args)
+
+    def run(
+        self,
+        inputs: Any,
+        *,
+        outputs: Any = None,
+        sizevars: dict[str, int] | None = None,
+    ) -> Any:
+        runner = self._require_runner()
+        if hasattr(runner, "run"):
+            return runner.run(inputs, outputs=outputs, sizevars=sizevars)
+        return runner(*inputs)
 
     def load_constants(
         self,
@@ -166,11 +243,45 @@ class TPCompiledModel:
         *,
         check_full_update: bool = True,
         user_managed: bool = False,
+        allow_h2d_copy: bool = False,
     ) -> None:
         self.constants.update(constants_map)
+        if self._runner is not None and hasattr(self._runner, "load_constants"):
+            self._runner.load_constants(
+                constants_map,
+                check_full_update=check_full_update,
+                user_managed=user_managed,
+                allow_h2d_copy=allow_h2d_copy,
+            )
+
+    def get_constant_fqns(self) -> list[str]:
+        if self._runner is not None and hasattr(self._runner, "get_constant_fqns"):
+            return list(self._runner.get_constant_fqns())
+        return list(self.constants.keys())
 
     def get_metadata(self) -> dict[str, str]:
-        return {"model_name": self.model_name, "file_count": str(len(self.files))}
+        meta: dict[str, str] = {
+            "model_name": self.model_name,
+            "file_count": str(len(self.files)),
+            "executable": "true" if self._runner is not None else "false",
+        }
+        if self._runner is not None:
+            dev = getattr(self._runner, "device", None)
+            if dev is not None:
+                meta["device"] = str(dev)
+            spec = getattr(self._runner, "spec", None)
+            if spec is not None:
+                meta["device_type"] = str(spec.device_type)
+                meta["num_inputs"] = str(len(spec.inputs))
+                meta["num_outputs"] = str(len(spec.outputs))
+                meta["num_constants"] = str(len(spec.constants))
+                meta["num_triton_kernels"] = str(len(spec.triton_kernels))
+        return meta
+
+    def close(self) -> None:
+        self._runner = None
+        if self._finalizer is not None and self._finalizer.alive:
+            self._finalizer()
 
 
 def _programs_mapping(programs: Any) -> dict[str, Any]:
@@ -182,7 +293,11 @@ def _programs_mapping(programs: Any) -> dict[str, Any]:
 
 
 def _tensor_meta(tensor: Any) -> dict[str, Any]:
-    from ...serialization.archive import _dtype_name_of, _contiguous_stride
+    from ...serialization.archive import (
+        _contiguous_stride,
+        _device_string_of,
+        _dtype_name_of,
+    )
 
     shape = [int(dim) for dim in tuple(tensor.shape)]
     stride_fn = getattr(tensor, "stride", None)
@@ -197,6 +312,7 @@ def _tensor_meta(tensor: Any) -> dict[str, Any]:
         "strides": stride,
         "storage_offset": int(getattr(tensor, "storage_offset", lambda: 0)()),
         "requires_grad": bool(getattr(tensor, "requires_grad", False)),
+        "device": _device_string_of(tensor),
     }
 
 
@@ -262,7 +378,13 @@ def _package_weights(
     return config
 
 
-def _load_weights(reader: "PT2ArchiveReader", directory: str, config: dict[str, Any]) -> dict[str, Any]:
+def _load_weights(
+    reader: "PT2ArchiveReader",
+    directory: str,
+    config: dict[str, Any],
+    *,
+    device_index: int = -1,
+) -> dict[str, Any]:
     values: dict[str, Any] = {}
     import tensorplay as tp
 
@@ -273,6 +395,14 @@ def _load_weights(reader: "PT2ArchiveReader", directory: str, config: dict[str, 
             values[name] = pickle.loads(data)
             continue
         tensor = _tensor_from_meta(data, meta)
+        device_str = str(meta.get("device", "cpu"))
+        if device_str.startswith("cuda") and tp.cuda.is_available():
+            target_dev = (
+                tp.device("cuda", device_index)
+                if device_index >= 0
+                else tp.device(device_str)
+            )
+            tensor = tensor.to(target_dev)
         is_param = meta.get("is_param", False) or (
             meta.get("role") is not None
             and WeightType(meta.get("role")) is WeightType.PARAMETER
@@ -372,11 +502,24 @@ def package_pt2(
                 artifact.example_inputs,
             )
         if tp_files is not None:
-            files = tp_files if isinstance(tp_files, dict) else {"model": tp_files}
+            if isinstance(tp_files, dict):
+                files = tp_files
+            else:
+                files = {"model": tp_files}
             for model_name, model_files in files.items():
-                for path in model_files:
-                    path_obj = Path(path)
-                    writer.write_file(f"{TP_EXPORT_DIR}{model_name}/{path_obj.name}", path_obj)
+                if isinstance(model_files, (str, os.PathLike)):
+                    entries = [model_files]
+                else:
+                    entries = list(model_files)
+                prefix = f"{TP_EXPORT_DIR}{model_name}"
+                for entry in entries:
+                    if not entry:
+                        continue
+                    path_obj = Path(entry)
+                    if path_obj.is_dir():
+                        writer.write_folder(prefix, path_obj)
+                    else:
+                        writer.write_file(f"{prefix}/{path_obj.name}", path_obj)
         for name, content in (extra_files or {}).items():
             data = content if isinstance(content, bytes) else str(content).encode("utf-8")
             writer.write_bytes(f"{EXTRA_DIR}{name}", data)
@@ -398,10 +541,11 @@ def load_pt2(
 ) -> PT2ArchiveContents:
     from ..serde import deserialize
 
-    del expected_opset_version, run_single_threaded, num_runners, device_index
+    del expected_opset_version, load_weights_from_disk
     programs: dict[str, Any] = {}
     tp_runners: dict[str, Any] = {}
     extra: dict[str, Any] = {}
+    runner_blobs: dict[str, dict[str, bytes]] = {}
     with PT2ArchiveReader(f) as reader:
         if reader.read_string(ARCHIVE_FORMAT_PATH) != ARCHIVE_FORMAT_VALUE:
             raise ValueError("archive format marker is invalid")
@@ -418,11 +562,13 @@ def load_pt2(
                 reader,
                 WEIGHTS_DIR,
                 json.loads(reader.read_string(WEIGHTS_CONFIG_FILENAME_FORMAT.format(model_name))),
+                device_index=device_index,
             )
             constants = _load_weights(
                 reader,
                 CONSTANTS_DIR,
                 json.loads(reader.read_string(CONSTANTS_CONFIG_FILENAME_FORMAT.format(model_name))),
+                device_index=device_index,
             )
             example_inputs = pickle.loads(
                 reader.read_bytes(SAMPLE_INPUTS_FILENAME_FORMAT.format(model_name))
@@ -434,10 +580,35 @@ def load_pt2(
                 example_inputs=example_inputs,
             )
         for name in file_names:
-            if name.startswith(TP_EXPORT_DIR):
-                tp_runners.setdefault(name[len(TP_EXPORT_DIR):].split("/")[0], TPCompiledModel(name))
+            if name.startswith(TP_EXPORT_DIR) and not name.endswith("/"):
+                rel = name[len(TP_EXPORT_DIR):]
+                parts = rel.split("/", 1)
+                if len(parts) == 2 and parts[0] and parts[1]:
+                    m_name, rel_path = parts[0], parts[1]
+                    runner_blobs.setdefault(m_name, {})[rel_path] = reader.read_bytes(name)
             elif name.startswith(EXTRA_DIR):
                 extra[name[len(EXTRA_DIR):]] = reader.read_string(name)
+
+    for model_name, blobs in runner_blobs.items():
+        workdir: str | None = None
+        if "model.so" in blobs and "metadata.json" in blobs:
+            workdir = tempfile.mkdtemp(prefix=f"tp_pt2_{model_name}_")
+            for rel_path, content in blobs.items():
+                dest = os.path.normpath(os.path.join(workdir, rel_path))
+                if not dest.startswith(os.path.abspath(workdir)):
+                    shutil.rmtree(workdir, ignore_errors=True)
+                    raise ValueError(f"unsafe archive member path: {rel_path!r}")
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with open(dest, "wb") as fp:
+                    fp.write(content)
+        tp_runners[model_name] = TPCompiledModel(
+            model_name,
+            files=blobs,
+            workdir=workdir,
+            device_index=device_index,
+            run_single_threaded=run_single_threaded,
+            num_runners=num_runners,
+        )
     return PT2ArchiveContents(programs, tp_runners, extra)
 
 

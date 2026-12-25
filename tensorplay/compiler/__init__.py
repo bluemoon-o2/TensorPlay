@@ -82,6 +82,8 @@ __all__ = [
     "annotate",
     "assume_constant_result",
     "allow_in_graph",
+    "aoti_compile_and_package",
+    "aoti_load_package",
     "build_aot_package",
     "compile",
     "config",
@@ -1335,19 +1337,18 @@ def reset() -> None:
 
 def build_aot_package(
     fn: Callable[..., Any],
-    example_inputs: list[Any],
+    example_inputs: list[Any] | None,
     path: str,
     *,
     options: dict[str, bool] | None = None,
     overwrite: bool = False,
 ) -> str:
-    """Write ``fn`` for ``example_inputs`` as a deployment package.
+    """Write ``fn`` for ``example_inputs`` as a CPU or CUDA deployment package.
 
     The package is a directory holding the region's shared object, its
-    constants, and the metadata a caller needs to run it without this
-    compiler: ``load_aot_package`` reads it back, and a C++ caller includes
-    the generated header instead.  Regions whose schedule has no C++ form
-    cannot be packaged and raise :class:`PackageError`.
+    constants, any compiled device kernel binaries, and the metadata a caller
+    needs to run it without this compiler: ``load_aot_package`` reads it back,
+    and a C++ caller includes the generated header instead.
     """
 
     from .backends.stax.aot_package import build_package
@@ -1357,12 +1358,58 @@ def build_aot_package(
     )
 
 
-def load_aot_package(path: str) -> Any:
-    """Load the deployment package written under ``path``."""
+def load_aot_package(path: str, *, device_index: int = -1) -> Any:
+    """Load the CPU or CUDA deployment package written under ``path``."""
 
     from .backends.stax.aot_package import load_package
 
-    return load_package(path)
+    return load_package(path, device_index=device_index)
+
+
+def aoti_compile_and_package(
+    exported_program_or_fn: Any,
+    example_inputs: list[Any] | None = None,
+    *,
+    package_path: Any = None,
+    model_name: str = "model",
+    options: dict[str, bool] | None = None,
+    extra_files: dict[str, Any] | None = None,
+    include_exported_program: bool = False,
+) -> Any:
+    """Compile a CPU or CUDA model ahead-of-time and package it as a ``.pt2`` archive."""
+
+    from .backends.stax.aot_package import aoti_compile_and_package as _impl
+
+    return _impl(
+        exported_program_or_fn,
+        example_inputs,
+        package_path=package_path,
+        model_name=model_name,
+        options=options,
+        extra_files=extra_files,
+        include_exported_program=include_exported_program,
+    )
+
+
+def aoti_load_package(
+    path: Any,
+    model_name: str = "model",
+    *,
+    run_single_threaded: bool = False,
+    num_runners: int = 1,
+    device_index: int = -1,
+) -> Any:
+    """Load an executable native CPU or CUDA runner from a ``.pt2`` archive."""
+
+    from .backends.stax.aot_package import aoti_load_package as _impl
+
+    return _impl(
+        path,
+        model_name=model_name,
+        run_single_threaded=run_single_threaded,
+        num_runners=num_runners,
+        device_index=device_index,
+    )
 
 
 def list_backends(

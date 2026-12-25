@@ -135,6 +135,7 @@ class CppWrapperModule:
         self._triton_launches = wrapper_code.triton_launches
         self._triton_ready = False
         self._pinned_triton_kernels: list[Any] = []
+        self._triton_kernel_records: list[dict[str, Any]] = []
         self._tensor_data: Any = None
         self._sizevars: Any = None
         self._layout_cache: dict[
@@ -337,7 +338,34 @@ class CppWrapperModule:
             )
             # Keep the CompiledKernel & CachingAutotuner alive so CUmodule stays loaded
             self._pinned_triton_kernels.append((kobj, kernel))
+            asm = getattr(kernel, "asm", {}) or {}
+            cubin_blob = asm.get("cubin")
+            self._triton_kernel_records.append(
+                {
+                    "index": int(k_idx),
+                    "name": str(kname),
+                    "symbol": str(meta.name),
+                    "cubin": bytes(cubin_blob) if cubin_blob is not None else b"",
+                    "block_x": int(block_x),
+                    "shared": int(shared),
+                    "live_mask": int(live_mask),
+                    "extra_null": int(extra_null),
+                    "xblock": int(xblock),
+                    "yblock": int(yblock),
+                    "zblock": int(zblock),
+                }
+            )
         self._triton_ready = True
+
+    @property
+    def triton_kernel_records(self) -> list[dict[str, Any]]:
+        """Compiled Triton kernel binaries and launch descriptors."""
+
+        return list(self._triton_kernel_records)
+
+    @property
+    def uses_cuda(self) -> bool:
+        return bool(self._uses_cuda)
 
     def _eval_launch_arg(self, spec: dict[str, Any], sym_env: list[int]) -> int:
         if "const" in spec:
@@ -2377,10 +2405,11 @@ class CppWrapperCodegen(PythonWrapperCodegen):
                     )
                 continue
             if index >= len(args):
-                if kind == "optional_ints":
-                    # An absent list asks for the operation's defaults, which
-                    # is the empty vector.
-                    values.append(_literal_value(kind, None))
+                if kind in ("optional_ints", "optional_real", "optional_int", "optional_tensor"):
+                    # An absent optional parameter defaults to empty / nullopt.
+                    values.append(
+                        _literal_value(kind, None if kind == "optional_ints" else "None")
+                    )
                     continue
                 raise NotImplementedError(
                     f"C++ wrapper extern kernel {op_name!r} was called with "
