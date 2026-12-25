@@ -4,6 +4,18 @@ from typing import Any
 
 from .decomp_utils import CustomDecompTable
 from .custom_obj import register_dataclass
+from .play import (
+    PLAY_EXTENSION,
+    PLAY_MAGIC,
+    PlayFormatError,
+    PlayManifest,
+    PlayRunner,
+    compile_play,
+    inspect_play,
+    is_play_file,
+    load_play,
+    save_play,
+)
 from .pt2_archive import (
     PT2ArchiveContents,
     TPCompiledModel,
@@ -72,7 +84,12 @@ __all__ = [
     "ModuleCallSignature",
     "OutputKind",
     "OutputSpec",
+    "PLAY_EXTENSION",
+    "PLAY_MAGIC",
     "PT2ArchiveContents",
+    "PlayFormatError",
+    "PlayManifest",
+    "PlayRunner",
     "TPCompiledModel",
     "ShapesCollection",
     "SymBoolArgument",
@@ -82,14 +99,19 @@ __all__ = [
     "TokenArgument",
     "UnflattenedModule",
     "WeightType",
+    "compile_play",
     "default_decompositions",
     "dims",
     "draft_export",
     "export",
     "export_for_training",
+    "inspect_play",
+    "is_play_file",
+    "load_play",
     "refine_dynamic_shapes_from_suggested_fixes",
     "register_dataclass",
     "save",
+    "save_play",
     "load",
     "unflatten",
 ]
@@ -103,12 +125,19 @@ def save(
     opset_version: dict[str, int] | None = None,
     pickle_protocol: int = 4,
 ) -> None:
-    """Save an :class:`ExportedProgram` to a file or writable buffer."""
+    """Save an :class:`ExportedProgram` to a ``.play`` or ``.pt2`` file/buffer."""
+
+    import os
 
     if not isinstance(ep, ExportedProgram):
         raise TypeError(
             f"The 'ep' parameter must be an ExportedProgram, got {type(ep).__name__}"
         )
+    if isinstance(f, (str, os.PathLike)) and os.fspath(f).lower().endswith(
+        PLAY_EXTENSION
+    ):
+        save_play(ep, f, extra_files=extra_files)
+        return
     package_pt2(
         f,
         exported_programs=ep,
@@ -126,6 +155,13 @@ def load(
 ) -> Any:
     """Load an :class:`ExportedProgram` previously written by :func:`save`."""
 
+    if is_play_file(f):
+        runner = load_play(f, device="ir", allow_ir_fallback=True)
+        if extra_files is not None:
+            extra_files.update(runner.extra_files)
+        if runner.exported_program is None:
+            raise ValueError("the .play image does not contain an exported program")
+        return runner.exported_program
     contents = load_pt2(f, expected_opset_version=expected_opset_version)
     if extra_files is not None:
         extra_files.update(contents.extra_files)

@@ -1317,15 +1317,26 @@ class AOTIModule:
     be hot-swapped via :meth:`load_constants`.
     """
 
-    def __init__(self, path: str, *, device_index: int = -1) -> None:
+    def __init__(
+        self,
+        path: str,
+        *,
+        device_index: int = -1,
+        weights_override: tuple[Any, int, int] | None = None,
+        defer_weights_load: bool = False,
+    ) -> None:
         self.path = os.path.abspath(path)
         files = _package_paths(self.path)
-        for key in ("model", "weights", "metadata"):
+        required_keys = ("model", "metadata") if weights_override is not None else ("model", "weights", "metadata")
+        for key in required_keys:
             if not os.path.exists(files[key]):
                 raise PackageError(f"{files[key]} is missing; not a package")
         with open(files["metadata"]) as fp:
             self.spec = PackageSpec.from_metadata(json.load(fp))
         self._files = files
+        self._weights_override = weights_override
+        self._defer_weights_load = bool(defer_weights_load)
+        self._zero_copy_external_mmap = False
         self._uses_cuda = self.spec.uses_cuda
         if self._uses_cuda:
             if not tp.cuda.is_available():
@@ -1343,6 +1354,7 @@ class AOTIModule:
             self._target_device = tp.device("cpu")
         self._library: Any = None
         self._weights: Any = None
+        self._weights_base_offset: int = 0
         self._constant_ptrs: Any = None
         self._constant_tensors: dict[int, tp.Tensor] = {}
         self._entry: Any = None
@@ -1360,11 +1372,18 @@ class AOTIModule:
     def _load(self) -> None:
         import mmap
 
-        with open(self._files["weights"], "rb") as fp:
-            if os.path.getsize(self._files["weights"]) == 0:
-                self._weights = b""
-            else:
-                self._weights = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_COPY)
+        if self._weights_override is not None:
+            buf, base_offset, size = self._weights_override
+            self._weights = buf if size > 0 else b""
+            self._weights_base_offset = int(base_offset) if size > 0 else 0
+            self._zero_copy_external_mmap = isinstance(buf, mmap.mmap) and size > 0
+        else:
+            with open(self._files["weights"], "rb") as fp:
+                if os.path.getsize(self._files["weights"]) == 0:
+                    self._weights = b""
+                else:
+                    self._weights = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_COPY)
+            self._weights_base_offset = 0
         library = ctypes.CDLL(self._files["model"])
         entry = getattr(library, _ENTRY_SYMBOL)
         entry.restype = ctypes.c_int
@@ -1405,7 +1424,10 @@ class AOTIModule:
 
         constants = self.spec.constants
         self._constant_ptrs = (ctypes.c_void_p * max(1, len(constants)))()
+        if self._defer_weights_load:
+            return
         for position, slot in enumerate(constants):
+            abs_offset = self._weights_base_offset + slot.offset
             if _normalize_device_type(slot.device) == "cuda":
                 cpu_t = tp.empty_strided(
                     tuple(int(s) for s in slot.shape),
@@ -1415,7 +1437,7 @@ class AOTIModule:
                 )
                 if slot.nbytes > 0:
                     src_addr = ctypes.addressof(
-                        ctypes.c_char.from_buffer(self._weights, slot.offset)
+                        ctypes.c_char.from_buffer(self._weights, abs_offset)
                     )
                     ctypes.memmove(cpu_t.data_ptr(), src_addr, slot.nbytes)
                 dev_t = cpu_t.to(self._slot_device(slot))
@@ -1424,7 +1446,7 @@ class AOTIModule:
             else:
                 if slot.nbytes > 0:
                     address = ctypes.addressof(
-                        ctypes.c_char.from_buffer(self._weights, slot.offset)
+                        ctypes.c_char.from_buffer(self._weights, abs_offset)
                     )
                 else:
                     empty_t = tp.empty_strided(
@@ -1648,7 +1670,21 @@ def aoti_compile_and_package(
     """
 
     from tensorplay.export.exported_program import ExportedProgram
+    from tensorplay.export.play import PLAY_EXTENSION, compile_play
     from tensorplay.export.pt2_archive import package_pt2
+
+    if isinstance(package_path, (str, os.PathLike)) and str(package_path).lower().endswith(
+        PLAY_EXTENSION
+    ):
+        return compile_play(
+            exported_program_or_fn,
+            example_inputs,
+            package_path,
+            model_name=model_name,
+            include_ir=include_exported_program,
+            options=options,
+            extra_files=extra_files,
+        )
 
     if package_path is None:
         fd, package_path = tempfile.mkstemp(prefix="tp_aoti_", suffix=".pt2")
@@ -1685,9 +1721,17 @@ def aoti_load_package(
     num_runners: int = 1,
     device_index: int = -1,
 ) -> Any:
-    """Load an executable :class:`TPCompiledModel` from a ``.pt2`` archive."""
+    """Load an executable native runner from a ``.play`` or ``.pt2`` archive."""
 
+    from tensorplay.export.play import is_play_file, load_play
     from tensorplay.export.pt2_archive import load_pt2
+
+    if is_play_file(path):
+        return load_play(
+            path,
+            model_name=model_name,
+            device_index=device_index,
+        )
 
     contents = load_pt2(
         path,

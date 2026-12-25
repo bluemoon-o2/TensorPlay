@@ -85,6 +85,9 @@ __all__ = [
     "aoti_compile_and_package",
     "aoti_load_package",
     "build_aot_package",
+    "compile_play",
+    "inspect_play",
+    "load_play",
     "compile",
     "config",
     "disallow_in_graph",
@@ -1399,7 +1402,7 @@ def aoti_load_package(
     num_runners: int = 1,
     device_index: int = -1,
 ) -> Any:
-    """Load an executable native CPU or CUDA runner from a ``.pt2`` archive."""
+    """Load an executable native CPU or CUDA runner from a ``.play`` or ``.pt2`` archive."""
 
     from .backends.stax.aot_package import aoti_load_package as _impl
 
@@ -1410,6 +1413,66 @@ def aoti_load_package(
         num_runners=num_runners,
         device_index=device_index,
     )
+
+
+def compile_play(
+    model_or_ep: Any,
+    example_inputs: list[Any] | None = None,
+    dest: Any = None,
+    *,
+    model_name: str = "model",
+    targets: str | list[str] | tuple[str, ...] = "auto",
+    include_ir: bool = True,
+    external_weights: bool = False,
+    options: dict[str, bool] | None = None,
+    extra_files: dict[str, Any] | None = None,
+) -> Any:
+    """Compile a model into a next-gen ``.play`` universal executable image."""
+
+    from ..export.play import compile_play as _impl
+
+    return _impl(
+        model_or_ep,
+        example_inputs,
+        dest,
+        model_name=model_name,
+        targets=targets,
+        include_ir=include_ir,
+        external_weights=external_weights,
+        options=options,
+        extra_files=extra_files,
+    )
+
+
+def load_play(
+    source: Any,
+    *,
+    model_name: str = "model",
+    device: str = "auto",
+    device_index: int = -1,
+    verify: bool = False,
+    allow_ir_fallback: bool = True,
+) -> Any:
+    """Load a ``.play`` universal executable with automatic hardware dispatch."""
+
+    from ..export.play import load_play as _impl
+
+    return _impl(
+        source,
+        model_name=model_name,
+        device=device,
+        device_index=device_index,
+        verify=verify,
+        allow_ir_fallback=allow_ir_fallback,
+    )
+
+
+def inspect_play(source: Any, *, verify: bool = False) -> Any:
+    """Inspect a ``.play`` executable header and manifest in O(1) without loading weights."""
+
+    from ..export.play import inspect_play as _impl
+
+    return _impl(source, verify=verify)
 
 
 def list_backends(
