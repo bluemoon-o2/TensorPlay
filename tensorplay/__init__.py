@@ -1612,6 +1612,7 @@ if TYPE_CHECKING:
     from tensorplay import (
         export as export,
         func as func,
+        onnx as onnx,
         quantum as quantum,
     )
 
@@ -1631,6 +1632,7 @@ else:
         "metrics",
         "monitor",
         "nested",
+        "onnx",
         "package",
         "quantum",
         "return_types",
