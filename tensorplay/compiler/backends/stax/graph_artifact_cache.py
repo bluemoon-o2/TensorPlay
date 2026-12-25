@@ -33,7 +33,7 @@ from .utils import ValueWithLineMap
 #: the key below cannot see.  A key that misses such a change would hand back
 #: an artifact built by the old rules, so the version is the escape hatch:
 #: raise it, and every stored entry becomes unreadable at once.
-SCHEMA_VERSION = "8"
+SCHEMA_VERSION = "9"
 
 #: How deep a nested argument is rendered before the walk stops.  Captured
 #: arguments are shallow: nodes, scalars, and short sequences of both.
@@ -80,11 +80,27 @@ def _node_digest(node: object) -> dict:
 
 
 def _tensor_spec(tensor: object) -> list:
+    offset = 0
+    try:
+        offset = int(tensor.storage_offset())
+    except Exception:
+        offset = 0
+    is_conj = False
+    is_neg = False
+    try:
+        is_conj = bool(tensor.is_conj()) if hasattr(tensor, "is_conj") else False
+        is_neg = bool(tensor.is_neg()) if hasattr(tensor, "is_neg") else False
+    except Exception:
+        pass
     return [
         list(tensor.shape),
         str(tensor.dtype),
         list(tensor.stride()),
         f"{tensor.device.type}{tensor.device.index or 0}",
+        offset,
+        bool(getattr(tensor, "requires_grad", False)),
+        is_conj,
+        is_neg,
     ]
 
 
@@ -149,10 +165,16 @@ def _host_bytes(tensor: object) -> bytes | None:
         return None
 
     device = getattr(tensor, "device", None)
-    if device is not None and getattr(device, "type", None) not in (None, "cpu"):
-        return None
+    dev_type = getattr(device, "type", None) if device is not None else None
     try:
         value = tensor.detach() if hasattr(tensor, "detach") else tensor
+        if dev_type not in (None, "cpu"):
+            # Hash small device constants (<= 64 MiB) so CUDA models with
+            # frozen constant buffers (e.g. masks/RoPE tables) remain cacheable.
+            nbytes = int(value.numel()) * int(value.element_size())
+            if nbytes > (64 << 20):
+                return None
+            value = value.cpu()
         return bytes(memoryview(value.contiguous().numpy()).cast("B"))
     except Exception:  # noqa: BLE001 - an unreadable value disables caching
         return None
@@ -448,12 +470,22 @@ def publish(
         }
         # The pickling is done before the directory is touched, so a value
         # that cannot be written leaves no entry behind.
+        import uuid
+
         blob = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
         path = _artifact_path(key)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path + ".tmp", "wb") as fp:
-            fp.write(blob)
-        os.replace(path + ".tmp", path)
+        tmp_path = f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+        try:
+            with open(tmp_path, "wb") as fp:
+                fp.write(blob)
+            os.replace(tmp_path, path)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
     except Exception:
         if os.environ.get("TP_STAX_CACHE_DEBUG"):
             import traceback

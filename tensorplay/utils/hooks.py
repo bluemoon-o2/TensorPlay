@@ -57,14 +57,24 @@ class RemovableHandle:
             self.extra_dict_ref = tuple(weakref.ref(d) for d in extra_dict)
 
     def remove(self) -> None:
+        removed = False
         hooks_dict = self.hooks_dict_ref()
         if hooks_dict is not None and self.id in hooks_dict:
             del hooks_dict[self.id]
+            removed = True
 
         for ref in self.extra_dict_ref:
             extra_dict = ref()
             if extra_dict is not None and self.id in extra_dict:
                 del extra_dict[self.id]
+
+        if removed:
+            import sys
+            mod = sys.modules.get("tensorplay.nn.modules.module")
+            if mod is not None:
+                bump = getattr(mod, "_bump_module_hook_epoch", None)
+                if bump is not None:
+                    bump()
 
     def __getstate__(self):
         if self.extra_dict_ref is None:

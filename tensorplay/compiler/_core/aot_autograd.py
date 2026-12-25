@@ -1114,7 +1114,12 @@ def aot_function(
                 # graph is traced for one derivative only, so running it here
                 # would drop the terms that flow through saved outputs.
                 with tensorplay.enable_grad():
-                    eager_outputs = fn(*primals_for_grad)
+                    eager_call_args = (
+                        input_plan.rebuild_all(primals_for_grad)
+                        if has_subclass_inputs
+                        else primals_for_grad
+                    )
+                    eager_outputs = fn(*eager_call_args)
                     eager_flat_out, _ = flatten_output(eager_outputs)
                     eager_diff_outputs = [
                         output
@@ -1189,8 +1194,14 @@ def aot_function(
         run_args = args if not has_subclass_inputs else input_plan.unwrap_values(args)
         if not tensorplay.is_grad_enabled():
             # Called under no_grad after a training compile: the forward graph
-            # alone produces the outputs.
-            outputs = _call(compiled_fw, [run_args[i] for i in fw_input_order])
+            # alone produces the outputs (and any in-place buffer updates).
+            fw_args = [run_args[i] for i in fw_input_order]
+            written = [fw_args[argument] for argument, _ in input_updates]
+            outputs = _call(compiled_fw, fw_args)
+            if input_updates:
+                for target, (_, position) in zip(written, input_updates):
+                    target.copy_(outputs[position])
+                outputs = outputs[: len(outputs) - len(input_updates)]
             if len(outputs) < num_fwd:
                 raise AssertionError(
                     "compiled forward returned fewer outputs than the trace "

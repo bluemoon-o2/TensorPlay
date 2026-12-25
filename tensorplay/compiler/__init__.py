@@ -1479,7 +1479,9 @@ class _EvalFrameContext:
         self._fullgraph = fullgraph
         self._mode = mode
         self._options = dict(options) if options is not None else None
-        self._compiled_map: dict[int, Any] = {}
+        import weakref
+
+        self._compiled_map: Any = weakref.WeakKeyDictionary()
         self._prev_cb: Any = None
         self._lock = threading.RLock()
 
@@ -1497,9 +1499,11 @@ class _EvalFrameContext:
         if not has_tensor:
             return fn(*args)
 
-        code_key = id(fn.__code__)
+        # Key by function identity (via WeakKeyDictionary when hashable) rather
+        # than fn.__code__ so distinct closures sharing one code object do not
+        # collide and silently compute the wrong captured values.
         with self._lock:
-            wrapper = self._compiled_map.get(code_key)
+            wrapper = self._compiled_map.get(fn)
             if wrapper is None:
                 wrapper = compile(
                     fn,
@@ -1509,15 +1513,25 @@ class _EvalFrameContext:
                     mode=self._mode,
                     options=self._options,
                 )
-                self._compiled_map[code_key] = wrapper
+                try:
+                    self._compiled_map[fn] = wrapper
+                except TypeError:
+                    pass
 
         result = wrapper(*args)
 
         # Register the compiled artifact directly in fn.__code__'s co_extra so
-        # steady-state calls dispatch in C++ with zero Python wrapper frames!
+        # steady-state calls dispatch in C++ with zero Python wrapper frames,
+        # skipping direct registration when data-dependent gates, guard params,
+        # or input-aliasing checks require Python-side validation.
         inner = getattr(wrapper, "_tensorplay_dispatcher", wrapper)
         cache = getattr(inner, "_tensorplay_cache", None)
-        if cache:
+        if (
+            cache
+            and not getattr(inner, "_tensorplay_has_gate_evaluator", False)
+            and not getattr(inner, "_tensorplay_has_guard_params", False)
+            and not getattr(inner, "_tensorplay_has_input_mutation", False)
+        ):
             artifact = next(reversed(cache.values()))
             if not has_active_backend_guard(artifact):
                 grad_state = _grad_state_component()

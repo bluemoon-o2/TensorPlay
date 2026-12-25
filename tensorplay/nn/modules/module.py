@@ -36,12 +36,20 @@ __all__ = [
 #: against the one it recorded instead of re-reading every site; the count
 #: only moves forward, so an older reading never matches by accident.
 _module_write_epoch: list[int] = [0]
+_module_hook_epoch: dict[str, object] = {"token": object()}
 
 
 def _module_write_epoch_now() -> int:
     """The current number of writes to module state."""
 
     return _module_write_epoch[0]
+
+
+def _bump_module_hook_epoch() -> None:
+    """Record a module hook registration or removal for compiler guards."""
+
+    _module_write_epoch[0] += 1
+    _module_hook_epoch["token"] = object()
 
 
 _grad_t = Union[tuple[Tensor, ...], Tensor]
@@ -1303,6 +1311,7 @@ class Module:
         self._backward_pre_hooks[handle.id] = hook
         if prepend:
             self._backward_pre_hooks.move_to_end(handle.id, last=False)  # type: ignore[attr-defined]
+        _bump_module_hook_epoch()
         return handle
 
     def register_full_backward_hook(
@@ -1369,6 +1378,7 @@ class Module:
         self._backward_hooks[handle.id] = hook
         if prepend:
             self._backward_hooks.move_to_end(handle.id, last=False)  # type: ignore[attr-defined]
+        _bump_module_hook_epoch()
         return handle
 
     def _get_backward_hooks(self):
@@ -1452,6 +1462,7 @@ class Module:
 
         if prepend:
             self._forward_pre_hooks.move_to_end(handle.id, last=False)  # type: ignore[attr-defined]
+        _bump_module_hook_epoch()
         return handle
 
     def register_forward_hook(
@@ -1521,6 +1532,7 @@ class Module:
             self._forward_hooks_always_called[handle.id] = True
         if prepend:
             self._forward_hooks.move_to_end(handle.id, last=False)  # type: ignore[attr-defined]
+        _bump_module_hook_epoch()
         return handle
 
     def _wrapped_call_impl(self, *args, **kwargs):

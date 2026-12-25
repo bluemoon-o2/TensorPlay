@@ -452,30 +452,88 @@ def _lower_stax_region(
                     graph.artifact_guard_sources = guard_payload(input_guard)
                 compiled_module = graph.compile_to_module()
     except NotImplementedError as exc:
-        # A region whose printed form this compiler does not cover has no built
-        # artifact, and an artifact that cannot be entered is worse than none:
-        # the failure would arrive at the first call rather than here.  So a
-        # caller that did not ask for a built form gets the region run as it was
-        # written, and a caller that did asks for the failure instead.
-        if os.environ.get("TP_STAX_LOWER_DEBUG"):
-            import traceback as _tb
-
-            print(
-                f"[stax-lower] uncovered: {type(exc).__name__}: {exc}",
-                file=sys.stderr,
+        if use_cuda_codegen:
+            warnings.warn(
+                "Stax C++ wrapper lowering failed; falling back to Python wrapper: "
+                f"{type(exc).__name__}: {exc}",
+                stacklevel=3,
             )
-            _tb.print_exc(limit=30, file=sys.stderr)
-        if strict:
-            raise RuntimeError(
-                "strict_native Stax lowering failed: captured graph has no built "
-                f"form ({exc})"
-            ) from exc
-        warnings.warn(
-            "Stax lowering failed; falling back to the graph executor: "
-            f"{type(exc).__name__}: {exc}",
-            stacklevel=3,
-        )
-        return graph_module.recompile()
+            # Retry with the Python Triton wrapper before giving up on Stax
+            # lowering altogether when a graph uses an op the C++ wrapper does
+            # not yet emit (e.g. CuTeDSL, TileLang, or HOP subgraphs).
+            if graph is not None:
+                _exit_lowered_graph_scope()
+                graph = None
+            try:
+                py_graph = GraphLowering(
+                    graph_module,
+                    example_inputs,
+                    shape_env=ShapeEnv(duck_shape=not is_backward) if dynamic_shapes else None,
+                    cpp_wrapper=False,
+                    aot_mode=training,
+                    extern_node_serializer=None,
+                    is_inference=not training,
+                    is_backward=is_backward,
+                )
+                py_graph.artifact_key = _artifact_region_key(
+                    graph_module,
+                    example_inputs,
+                    is_inference=not training,
+                    is_backward=is_backward,
+                    aot_mode=training,
+                    use_cuda_codegen=False,
+                    dynamic=dynamic_shapes,
+                )
+                _enter_lowered_graph_scope()
+                graph = py_graph
+                with (
+                    set_fake_mode(fake_mode),
+                    VirtualMachine.set_fake_mode(fake_mode),
+                    FakeTensorMode(allow_non_fake_inputs=True),
+                    set_graph(py_graph),
+                    VirtualMachine.set_debug_handler(Debug()),
+                ):
+                    py_graph.run(*example_inputs)
+                    if dynamic_shapes:
+                        from .shape_guards import build_input_guard, guard_payload
+
+                        input_guard = build_input_guard(py_graph)
+                        py_graph.artifact_guard_sources = guard_payload(input_guard)
+                    compiled_module = py_graph.compile_to_module()
+            except Exception:
+                compiled_module = None
+            if compiled_module is None:
+                if strict:
+                    raise RuntimeError(
+                        "strict_native Stax lowering failed: captured graph has no built "
+                        f"form ({exc})"
+                    ) from exc
+                warnings.warn(
+                    "Stax lowering failed; falling back to the graph executor: "
+                    f"{type(exc).__name__}: {exc}",
+                    stacklevel=3,
+                )
+                return graph_module.recompile()
+        else:
+            if os.environ.get("TP_STAX_LOWER_DEBUG"):
+                import traceback as _tb
+
+                print(
+                    f"[stax-lower] uncovered: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+                _tb.print_exc(limit=30, file=sys.stderr)
+            if strict:
+                raise RuntimeError(
+                    "strict_native Stax lowering failed: captured graph has no built "
+                    f"form ({exc})"
+                ) from exc
+            warnings.warn(
+                "Stax lowering failed; falling back to the graph executor: "
+                f"{type(exc).__name__}: {exc}",
+                stacklevel=3,
+            )
+            return graph_module.recompile()
     except Exception as exc:
         if os.environ.get("TP_STAX_LOWER_DEBUG"):
             import traceback as _tb

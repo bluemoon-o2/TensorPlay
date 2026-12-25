@@ -155,9 +155,19 @@ class TPCompiledModel:
     def __init__(self, model_name: str, files: dict[str, bytes] | None = None) -> None:
         self.model_name = model_name
         self.files = dict(files or {})
+        self.constants: dict[str, Any] = {}
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         raise RuntimeError(f"compiled runner {self.model_name!r} is not executable in this process")
+
+    def load_constants(
+        self,
+        constants_map: dict[str, Any],
+        *,
+        check_full_update: bool = True,
+        user_managed: bool = False,
+    ) -> None:
+        self.constants.update(constants_map)
 
     def get_metadata(self) -> dict[str, str]:
         return {"model_name": self.model_name, "file_count": str(len(self.files))}

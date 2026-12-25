@@ -927,7 +927,31 @@ class Tracer:
                 self._child = child
 
             def __call__(self, *args: Any, **kwargs: Any) -> Any:
-                return self._child.forward(*args, **kwargs)
+                child = self._child
+                pre_hooks = getattr(child, "_forward_pre_hooks", None)
+                fwd_hooks = getattr(child, "_forward_hooks", None)
+                if pre_hooks:
+                    with_kwargs = getattr(child, "_forward_pre_hooks_with_kwargs", ())
+                    for hook_id, hook in pre_hooks.items():
+                        if hook_id in with_kwargs:
+                            res = hook(child, args, kwargs)
+                            if res is not None:
+                                args, kwargs = res
+                        else:
+                            res = hook(child, args)
+                            if res is not None:
+                                args = res if isinstance(res, tuple) else (res,)
+                result = child.forward(*args, **kwargs)
+                if fwd_hooks:
+                    with_kwargs = getattr(child, "_forward_hooks_with_kwargs", ())
+                    for hook_id, hook in fwd_hooks.items():
+                        if hook_id in with_kwargs:
+                            hook_res = hook(child, args, kwargs, result)
+                        else:
+                            hook_res = hook(child, args, result)
+                        if hook_res is not None:
+                            result = hook_res
+                return result
 
             def __getitem__(self, key: Any) -> Any:
                 return _InlineChild(self._child[key])

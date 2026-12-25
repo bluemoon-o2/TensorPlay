@@ -47,12 +47,29 @@ def _run_onnxruntime(model: Any, feeds: dict[str, np.ndarray]) -> list[np.ndarra
             "verify=True requires onnxruntime; install it or pass verify=False"
         ) from exc
 
-    buffer = io.BytesIO()
+    import os
+    import tempfile
     from onnx import save_model
 
-    save_model(model, buffer)
     options = ort.SessionOptions()
     options.log_severity_level = 3
+    if model.ByteSize() >= 1_500_000_000:
+        with tempfile.TemporaryDirectory(prefix="tp_onnx_verify_") as tmpdir:
+            model_path = os.path.join(tmpdir, "model.onnx")
+            save_model(
+                model,
+                model_path,
+                save_as_external_data=True,
+                all_tensors_to_one_file=True,
+                location="weights.bin",
+            )
+            session = ort.InferenceSession(
+                model_path, options, providers=["CPUExecutionProvider"]
+            )
+            return session.run(None, feeds)
+
+    buffer = io.BytesIO()
+    save_model(model, buffer)
     session = ort.InferenceSession(
         buffer.getvalue(), options, providers=["CPUExecutionProvider"]
     )

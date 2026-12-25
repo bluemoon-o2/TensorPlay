@@ -341,6 +341,7 @@ struct TpTensorBuffer {
     int64_t dim;
     int32_t dtype;
     int32_t device_type;
+    int32_t device_index;
 };
 
 extern "C" void call(TpTensorBuffer* tensor_data, long* sizevars);

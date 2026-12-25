@@ -813,6 +813,7 @@ def compile(
             and not state_changed
             and last_compiled_fn is not None
             and grad_state == last_grad_state
+            and (matched or getattr(last_compiled_fn, "_tensorplay_guard", None) is None)
         )
         last_grad_state = grad_state
         if fast_reuse:
@@ -952,13 +953,18 @@ def compile(
                     # uniformly.
                     promoted = _extract_shape_guard_params(captured_gm)
                     replay = captured_gm.meta.get("guard_replay")
+                    if _graph_writes_a_value(captured_gm):
+                        optimized._tensorplay_has_input_mutation = True  # type: ignore[attr-defined]
                     if promoted - set(guard_param_names) or (
                         replay is not None and gate_evaluator is None
                     ):
                         guard_param_names = tuple(sorted({*guard_param_names, *promoted}))
+                        if guard_param_names:
+                            optimized._tensorplay_has_guard_params = True  # type: ignore[attr-defined]
                         if replay is not None:
                             gate_target = model.forward if _is_module_like(model) else model
                             gate_evaluator = _make_gate_evaluator(replay, gate_target)
+                            optimized._tensorplay_has_gate_evaluator = True  # type: ignore[attr-defined]
                         if cache_enabled:
                             cache.clear()
                             guard_chains.clear()
@@ -994,7 +1000,11 @@ def compile(
                 last_quick_key = quick_key
                 last_compiled_fn = compiled_fn
         if not kwargs:
-            make_entry = getattr(compiled_fn, "_steady_state_entry", None)
+            make_entry = (
+                None
+                if getattr(optimized, "_tensorplay_has_input_mutation", False)
+                else getattr(compiled_fn, "_steady_state_entry", None)
+            )
             # The steady-state entry builds a C trampoline the dispatcher
             # can only use when a state certificate describes the places
             # the recording reads. Without one the trampoline is built
@@ -1011,7 +1021,9 @@ def compile(
                     last_certificate_epoch = epoch
                 if last_certificate_plan is not None:
                     fast = make_entry(len(args))
-            if fast is None:
+            if fast is None and not getattr(
+                optimized, "_tensorplay_has_input_mutation", False
+            ):
                 # An artifact without a trampoline can still publish a plain
                 # Python fast entry; the binder wraps it with the state check.
                 fast = getattr(compiled_fn, "_fast_call", None)
@@ -1062,6 +1074,9 @@ def compile(
     optimized._tensorplay_dynamic_shapes = normalized_dynamic_shapes  # type: ignore[attr-defined]
     optimized._tensorplay_region_name = name  # type: ignore[attr-defined]
     optimized._tensorplay_recompile_limit = specialization_limit  # type: ignore[attr-defined]
+    optimized._tensorplay_has_gate_evaluator = False  # type: ignore[attr-defined]
+    optimized._tensorplay_has_guard_params = False  # type: ignore[attr-defined]
+    optimized._tensorplay_has_input_mutation = False  # type: ignore[attr-defined]
     _compiled_wrappers.add(optimized)
     if dispatcher is not None:
         dispatcher._tensorplay_dispatcher = optimized  # type: ignore[attr-defined]
@@ -1280,6 +1295,28 @@ def _constant_entry(value: Any) -> Any:
         )
     if callable(value):
         return ("reference", id(value))
+    # Custom Python instances with a mutable __dict__ (configs, state boxes,
+    # caches) may have scalar/container attributes read and baked during
+    # tracing. Snapshot their __dict__ so attribute mutations invalidate cache.
+    if not isinstance(
+        value, (type, types.ModuleType, types.FunctionType, types.MethodType)
+    ):
+        obj_dict = getattr(value, "__dict__", None)
+        if isinstance(obj_dict, dict) and obj_dict:
+            import tensorplay
+
+            if not isinstance(value, (tensorplay.Tensor, tensorplay.nn.Module)):
+                snap = []
+                for k, v in sorted(obj_dict.items(), key=lambda kv: repr(kv[0])):
+                    if isinstance(k, str) and k.startswith("__"):
+                        continue
+                    if _is_immutable_constant(v):
+                        snap.append((k, _freeze_immutable_constant(v)))
+                    elif isinstance(v, (list, tuple, dict, set)):
+                        snap.append((k, _constant_entry(v)))
+                    else:
+                        snap.append((k, ("id", id(v))))
+                return ("obj_dict", id(value), tuple(snap))
     return None
 
 
@@ -1290,6 +1327,17 @@ def _reusable_by_identity(value: Any) -> bool:
         return False
     if isinstance(value, tuple):
         return _is_immutable_constant(value)
+    if _is_immutable_constant(value) or callable(value):
+        return True
+    if not isinstance(
+        value, (type, types.ModuleType, types.FunctionType, types.MethodType)
+    ):
+        obj_dict = getattr(value, "__dict__", None)
+        if isinstance(obj_dict, dict) and obj_dict:
+            import tensorplay
+
+            if not isinstance(value, (tensorplay.Tensor, tensorplay.nn.Module)):
+                return False
     return True
 
 
@@ -1537,7 +1585,7 @@ def _constant_attribute_names(
 
 
 def _module_state_part(modules: list[Any]) -> tuple[Any, ...]:
-    """Module identities, training modes and child bindings, in tree order."""
+    """Module identities, training modes, hooks and child bindings, in tree order."""
 
     return tuple(
         (
@@ -1547,6 +1595,12 @@ def _module_state_part(modules: list[Any]) -> tuple[Any, ...]:
             tuple(
                 (child_name, id(child))
                 for child_name, child in module._modules.items()
+            ),
+            (
+                tuple((k, id(v)) for k, v in getattr(module, "_forward_pre_hooks", {}).items()),
+                tuple((k, id(v)) for k, v in getattr(module, "_forward_hooks", {}).items()),
+                tuple((k, id(v)) for k, v in getattr(module, "_backward_hooks", {}).items()),
+                tuple((k, id(v)) for k, v in getattr(module, "_backward_pre_hooks", {}).items()),
             ),
         )
         for index, module in enumerate(modules)
@@ -1566,7 +1620,7 @@ def _module_state_part_unchanged(
     if len(modules) != len(recorded):
         return False
     for module, entry in zip(modules, recorded):
-        _index, module_id, training, children = entry
+        _index, module_id, training, children, hooks = entry
         if module_id != id(module) or training is not module.training:
             return False
         live = module._modules
@@ -1576,6 +1630,21 @@ def _module_state_part_unchanged(
             recorded_name, child_id = children[position]
             if child_id != id(child) or recorded_name != child_name:
                 return False
+        for h_idx, attr in enumerate(
+            ("_forward_pre_hooks", "_forward_hooks", "_backward_hooks", "_backward_pre_hooks")
+        ):
+            live_hooks = getattr(module, attr, None)
+            rec_hooks = hooks[h_idx]
+            if not live_hooks:
+                if rec_hooks:
+                    return False
+                continue
+            if len(live_hooks) != len(rec_hooks):
+                return False
+            for pos, (hk, hv) in enumerate(live_hooks.items()):
+                rk, rv_id = rec_hooks[pos]
+                if hk != rk or id(hv) != rv_id:
+                    return False
     return True
 
 
@@ -1788,6 +1857,9 @@ def _build_state_certificate(
                 if not isinstance(name, str):
                     continue
                 entries.append((3, table, name, value, True))
+    if modules:
+        from tensorplay.nn.modules.module import _module_hook_epoch
+        entries.append((3, _module_hook_epoch, "token", _module_hook_epoch["token"], True))
     return (tuple(module_part), tuple(entries))
 
 
@@ -2837,6 +2909,20 @@ def _compile_region(
             compiled._tensorplay_frontend = "frame"  # type: ignore[attr-defined]
         except AttributeError:
             pass
+    if _graph_writes_a_value(graph_module) and sum(
+        1 for v in backend_inputs if isinstance(v, tensorplay.Tensor)
+    ) >= 2:
+        prev_guard = getattr(compiled, "_tensorplay_guard", None)
+
+        def _no_alias_guard(*args, **kwargs):
+            flat_tensors = [
+                v for v in (*args, *kwargs.values()) if isinstance(v, tensorplay.Tensor)
+            ]
+            if len(flat_tensors) >= 2 and _overlapping_input_groups(flat_tensors):
+                return False
+            return prev_guard is None or prev_guard(*args, **kwargs)
+
+        compiled._tensorplay_guard = _no_alias_guard
     _release_recorded_values(graph_module)
     return compiled, graph_module
 

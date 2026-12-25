@@ -44,6 +44,8 @@ using tensorplay::graph_core::cguard_check_fast;
 struct FrameCacheEntry {
     CGuardEvaluatorObject* guard; // strong ref
     PyObject* artifact;           // strong ref
+    PyObject* expected_func_ptr;  // non-owning fast identity check (guarded by func_weakref)
+    PyObject* func_weakref;       // strong ref to weakref(PyFunctionObject) or nullptr
     uint64_t hits;
 };
 
@@ -63,6 +65,7 @@ struct CodeFrameCache {
         for (auto& e : entries) {
             Py_XDECREF(e.guard);
             Py_XDECREF(e.artifact);
+            Py_XDECREF(e.func_weakref);
         }
         entries.clear();
     }
@@ -248,8 +251,25 @@ static PyObject* tp_eval_frame(
 
     // Fast path: check installed C++ GuardEvaluators directly against frame->localsplus!
     if (!cache->entries.empty()) {
+        PyObject* cur_func = frame->f_funcobj;
         for (size_t i = 0, n = cache->entries.size(); i < n; ++i) {
             auto& entry = cache->entries[i];
+            if (entry.expected_func_ptr != nullptr) {
+                if (cur_func != entry.expected_func_ptr) {
+                    continue;
+                }
+                if (entry.func_weakref != nullptr) {
+                    PyObject* alive = nullptr;
+                    int status = PyWeakref_GetRef(entry.func_weakref, &alive);
+                    if (status <= 0) {
+                        if (status < 0) PyErr_Clear();
+                        continue;
+                    }
+                    bool same = (alive == cur_func);
+                    Py_DECREF(alive);
+                    if (!same) continue;
+                }
+            }
             if (cguard_check_fast(entry.guard, fastlocals, argcount)) {
                 entry.hits++;
                 g_stat_hits.fetch_add(1, std::memory_order_relaxed);
@@ -354,13 +374,18 @@ void init_frame_eval(py::module_& m) {
     fe.def("register_code_entry", [](py::object code_or_fn, py::object guard_obj, py::object artifact) {
         PyObject* obj = code_or_fn.ptr();
         PyCodeObject* code = nullptr;
+        PyObject* fn_obj = nullptr;
         if (PyCode_Check(obj)) {
             code = reinterpret_cast<PyCodeObject*>(obj);
         } else if (PyFunction_Check(obj)) {
+            fn_obj = obj;
             code = reinterpret_cast<PyCodeObject*>(PyFunction_GET_CODE(obj));
         } else if (PyMethod_Check(obj)) {
             PyObject* fn = PyMethod_GET_FUNCTION(obj);
-            if (PyFunction_Check(fn)) code = reinterpret_cast<PyCodeObject*>(PyFunction_GET_CODE(fn));
+            if (PyFunction_Check(fn)) {
+                fn_obj = fn;
+                code = reinterpret_cast<PyCodeObject*>(PyFunction_GET_CODE(fn));
+            }
         }
         if (!code) throw py::type_error("expected a code object, function, or bound method");
         if (Py_TYPE(guard_obj.ptr()) != &CGuardEvaluatorType) {
@@ -374,12 +399,20 @@ void init_frame_eval(py::module_& m) {
             auto& first = cache->entries.front();
             Py_XDECREF(first.guard);
             Py_XDECREF(first.artifact);
+            Py_XDECREF(first.func_weakref);
             cache->entries.erase(cache->entries.begin());
+        }
+        PyObject* func_wr = nullptr;
+        if (fn_obj != nullptr) {
+            func_wr = PyWeakref_NewRef(fn_obj, nullptr);
+            if (!func_wr) {
+                PyErr_Clear();
+            }
         }
         auto* g = reinterpret_cast<CGuardEvaluatorObject*>(guard_obj.ptr());
         Py_INCREF(g);
         Py_INCREF(artifact.ptr());
-        cache->entries.push_back(FrameCacheEntry{g, artifact.ptr(), 0});
+        cache->entries.push_back(FrameCacheEntry{g, artifact.ptr(), fn_obj, func_wr, 0});
     }, py::arg("code_or_fn"), py::arg("guard"), py::arg("artifact"));
 
     fe.def("set_code_miss_callback", [](py::object code_or_fn, py::object callback) {

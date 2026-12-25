@@ -415,6 +415,12 @@ def has_active_backend_guard(artifact: Any) -> bool:
     guard = getattr(artifact, "_tensorplay_guard", None)
     if guard is None:
         return False
+    # An instance-level override (e.g. shape guard or aliasing guard attached by
+    # _compile_region) is always active even when the underlying wrapper's own
+    # internal _guard_fn slot is None.
+    inst_dict = getattr(artifact, "__dict__", None)
+    if isinstance(inst_dict, dict) and inst_dict.get("_tensorplay_guard") is not None:
+        return True
     if hasattr(artifact, "_guard_fn") and artifact._guard_fn is None:
         return False
     return True
@@ -488,12 +494,45 @@ def build_fast_frame_guard(
         watched_dicts.add(did)
         return bool(ev.add_dict_version_guard(d))
 
+    def _is_watchable_user_object(val: Any) -> bool:
+        if val is None or isinstance(
+            val,
+            (
+                bool,
+                int,
+                float,
+                str,
+                bytes,
+                complex,
+                list,
+                tuple,
+                dict,
+                set,
+                frozenset,
+                type,
+                types.ModuleType,
+                types.FunctionType,
+                types.MethodType,
+                types.BuiltinFunctionType,
+                tensorplay.Tensor,
+                tensorplay.nn.Module,
+            ),
+        ):
+            return False
+        return isinstance(getattr(val, "__dict__", None), dict)
+
     for fn in functions:
         if not isinstance(fn, types.FunctionType):
             continue
-        if _loaded_global_names_of_code(fn.__code__):
+        loaded_globals = _loaded_global_names_of_code(fn.__code__)
+        if loaded_globals:
             if not _watch_dict(fn.__globals__):
                 return None
+            for gname in loaded_globals:
+                gval = fn.__globals__.get(gname)
+                if _is_watchable_user_object(gval):
+                    if not _watch_dict(gval.__dict__):
+                        return None
         for cell in fn.__closure__ or ():
             try:
                 val = cell.cell_contents
@@ -506,6 +545,14 @@ def build_fast_frame_guard(
             )
             if not ev.add_cell_guard(cell, identity_only=identity_only):
                 return None
+            if _is_watchable_user_object(val):
+                if not _watch_dict(val.__dict__):
+                    return None
+
+    if modules:
+        from tensorplay.nn.modules.module import _module_hook_epoch
+        if not _watch_dict(_module_hook_epoch):
+            return None
 
     for mod in modules:
         if not _watch_dict(getattr(mod, "__dict__", None)):

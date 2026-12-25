@@ -77,6 +77,7 @@ class _TpTensorBuffer(ctypes.Structure):
         ("dim", ctypes.c_int64),
         ("dtype", ctypes.c_int32),
         ("device_type", ctypes.c_int32),
+        ("device_index", ctypes.c_int32),
     ]
 
 
@@ -411,7 +412,7 @@ class CppWrapperModule:
         sizes: tuple[int, ...],
         strides: tuple[int, ...],
         dtype: Any,
-        device_type: str,
+        device_type: Any,
     ) -> None:
         _, _, size_ptr, stride_ptr = self._layout_arrays(sizes, strides)
         buf.data = ctypes.c_void_p(data_ptr)
@@ -419,9 +420,20 @@ class CppWrapperModule:
         buf.strides = stride_ptr
         buf.dim = len(sizes)
         buf.dtype = int(dtype)
-        buf.device_type = _DEVICE_TYPE_TO_INT.get(
-            getattr(device_type, "type", device_type), 10
-        )
+        dev_type_str = getattr(device_type, "type", device_type)
+        dev_idx = getattr(device_type, "index", None)
+        if dev_idx is None:
+            if isinstance(dev_type_str, str) and ":" in dev_type_str:
+                base, idx_s = dev_type_str.split(":", 1)
+                dev_type_str = base
+                try:
+                    dev_idx = int(idx_s)
+                except ValueError:
+                    dev_idx = 0 if dev_type_str == "cuda" else -1
+            else:
+                dev_idx = 0 if dev_type_str == "cuda" else -1
+        buf.device_type = _DEVICE_TYPE_TO_INT.get(dev_type_str, 10)
+        buf.device_index = int(dev_idx)
 
     def call(self, args: list) -> tuple[Any, ...]:
         if len(args) != len(self._graph_input_names):
@@ -526,7 +538,7 @@ class CppWrapperModule:
                     shp,
                     strd,
                     tensor.dtype,
-                    tensor.device.type,
+                    tensor.device,
                 )
                 self._last_input_meta[idx] = (dptr, shp, strd)
 
@@ -612,7 +624,7 @@ class CppWrapperModule:
                             size_i,
                             stride_i,
                             dtype,
-                            base_tensor.device.type,
+                            base_tensor.device,
                         )
                     seen = tp.as_strided(base_tensor, size_i, stride_i, off_i)
                     if base_tensor.dtype != dtype:
@@ -1825,10 +1837,35 @@ class CppWrapperCodegen(PythonWrapperCodegen):
                 int64_t dim;
                 int32_t dtype;
                 int32_t device_type;
+                int32_t device_index;
             };
 
             struct TpCudaDeviceGuard {
-                explicit TpCudaDeviceGuard(int) {}
+                int prev_device_ = -1;
+                bool switched_ = false;
+                using GetDevFn = int (*)(int*);
+                using SetDevFn = int (*)(int);
+                static GetDevFn resolve_get() {
+                    static GetDevFn fn = reinterpret_cast<GetDevFn>(dlsym(RTLD_DEFAULT, "cudaGetDevice"));
+                    return fn;
+                }
+                static SetDevFn resolve_set() {
+                    static SetDevFn fn = reinterpret_cast<SetDevFn>(dlsym(RTLD_DEFAULT, "cudaSetDevice"));
+                    return fn;
+                }
+                explicit TpCudaDeviceGuard(int dev) {
+                    if (dev < 0) return;
+                    auto get_fn = resolve_get();
+                    auto set_fn = resolve_set();
+                    if (get_fn && set_fn && get_fn(&prev_device_) == 0 && prev_device_ != dev) {
+                        if (set_fn(dev) == 0) switched_ = true;
+                    }
+                }
+                ~TpCudaDeviceGuard() {
+                    if (switched_ && prev_device_ >= 0) {
+                        if (auto set_fn = resolve_set()) set_fn(prev_device_);
+                    }
+                }
             };
 
             struct TpCudaStreamGuard {
@@ -1876,9 +1913,10 @@ class CppWrapperCodegen(PythonWrapperCodegen):
                 int64_t numel = 1;
                 for (int64_t s : sizes) numel *= s;
                 auto dev_type = static_cast<tensorplay::DeviceType>(buf.device_type);
-                tensorplay::Device dev(
-                    dev_type,
-                    dev_type == tensorplay::DeviceType::CUDA ? 0 : -1);
+                int32_t dev_idx = (dev_type == tensorplay::DeviceType::CUDA)
+                    ? (buf.device_index >= 0 ? buf.device_index : 0)
+                    : -1;
+                tensorplay::Device dev(dev_type, dev_idx);
                 tensorplay::Storage storage(
                     tensorplay::DataPtr(buf.data, tensorplay::deleteNothing, dev),
                     numel * tensorplay::elementSize(static_cast<tensorplay::ScalarType>(buf.dtype)),
@@ -1899,19 +1937,20 @@ class CppWrapperCodegen(PythonWrapperCodegen):
                 int zblock;
             };
 
-            static constexpr int kMaxTritonKernels = 256;
-            static TpTritonKernel g_triton_kernels[kMaxTritonKernels];
+            static std::vector<TpTritonKernel> g_triton_kernels;
 
             extern "C" void tp_set_triton_kernel(
                 int idx, void* func, unsigned block_x, unsigned shared_mem,
                 uint64_t live_mask, int extra_null_args,
                 int xblock, int yblock, int zblock) {
-                if (idx >= 0 && idx < kMaxTritonKernels) {
-                    g_triton_kernels[idx] = {
-                        func, block_x, shared_mem, live_mask,
-                        extra_null_args, xblock, yblock, zblock
-                    };
+                if (idx < 0) return;
+                if (static_cast<size_t>(idx) >= g_triton_kernels.size()) {
+                    g_triton_kernels.resize(static_cast<size_t>(idx) + 1);
                 }
+                g_triton_kernels[static_cast<size_t>(idx)] = {
+                    func, block_x, shared_mem, live_mask,
+                    extra_null_args, xblock, yblock, zblock
+                };
             }
 
             using TpCuLaunchKernelFn = int (*)(
@@ -1936,11 +1975,16 @@ class CppWrapperCodegen(PythonWrapperCodegen):
                 int64_t gx, int64_t gy, int64_t gz,
                 void* stream, void** user_args, int n_user) {
                 if (gx <= 0 || gy <= 0 || gz <= 0) return;
-                void* packed[64];
+                void* stack_packed[64];
+                std::vector<void*> heap_packed;
+                const int max_total = n_user + tk.extra_null_args;
+                void** packed = (max_total <= 64)
+                    ? stack_packed
+                    : (heap_packed.resize(static_cast<size_t>(max_total)), heap_packed.data());
                 static void* k_null_ptr = nullptr;
                 int n = 0;
                 for (int i = 0; i < n_user; ++i) {
-                    if ((tk.live_mask >> i) & 1ULL) {
+                    if (i >= 64 || ((tk.live_mask >> i) & 1ULL)) {
                         packed[n++] = user_args[i];
                     }
                 }
