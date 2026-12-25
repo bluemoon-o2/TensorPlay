@@ -117,7 +117,7 @@
 
 --------------------------------------------------------------------------------
 
-TensorPlay is a next-generation, full-stack deep learning framework. NumPy-style tensors with GPU acceleration, a lock-free 128-bit dispatcher with a C11 Stable ABI, a high-throughput explicit-DAG autograd engine (TPX), a production compiler (Stax) with Triton / CuTeDSL fusion, CUDA Graph Trees, dynamic/unbacked shapes and native CUDA C++ wrapper codegen, VMM paged/prefix KV serving, and domain stacks for language models, spiking networks and quantum simulation live in one coherent codebase. The same dispatcher reaches eleven backend families, and every layer stays in the open — no opaque binary core between your model and the hardware.
+TensorPlay is a next-generation, full-stack deep learning framework. NumPy-style tensors with GPU acceleration, a lock-free 128-bit dispatcher with a C11 Stable ABI, a high-throughput explicit-DAG autograd engine (TPX), a **Gen-3 whole-program compiler (Stax)** spanning 32 hardware targets with fork-free multi-DSL kernel negotiation (Triton / TileLang / CuTeDSL / TLE / Edge C++20), single-launch persistent cooperative megakernels (14-op GQA Transformer, Paged-KV W4A16, Sparse MoE) with post-compile residency admission, white-box stage checkpoints, 3-tier static binary analysis (SASS / HPCC LLIR / TTGIR), cross-bucket `SharedScratchArena` planning, zero-Python C11 `.play v2` edge deployment (AVX2 / ARM64 NEON / RISC-V RVV Q4_0), VMM paged/prefix KV serving, and domain stacks for language models, spiking networks and quantum simulation live in one coherent codebase. The same dispatcher reaches eleven backend families, and every layer stays in the open — no opaque binary core between your model and the hardware.
 
 <!-- toc -->
 
@@ -169,7 +169,7 @@ At a granular level, TensorPlay consists of the following components:
 | **p10** | C++20 core engine: 128-bit orthogonal lock-free dispatcher & C11/C++17 Stable ABI v1.0, VMM arena allocator, zero-copy `cuBLASLt` autotuned GEMM, native CuTe FlashAttention (GQA, packed, paged, sliding window, ALiBi, softcap, zero-copy `dQKV`), cuSOLVER complex linalg, and CPU / CUDA / ROCm / MetaX / CoreX / MPS / Vulkan kernels |
 | **tpx** | Autograd layer: explicit DAG construction and lock-free single-producer / node-granular parallel backward execution with instant activation release, fully decoupled from the core |
 | **graph & compiler** | Native C++20 `GraphCore` IR (`tensorplay.graph`: $O(1)$ intrusive nodes/graph, C++ `run_graph` interpreter, C++ `SubgraphMatcher`), native PEP 523 frame evaluation (`tp.compiler.eval_frame`), `PyDict_Watch` 34 ns `GuardEvaluator` v2 & zero-Python-frame `CompiledFrameDispatcher`, sourceless `exec()` interception, and multi-subgraph `tp.compiler.graph_break()` with chronological side effects and cross-break Autograd |
-| **stax** | Next-generation compiler (`tp.compile`): AOTAutograd min-cut rematerialization, single-pass CuTeDSL kernels (Residual RMSNorm, buffer-donating CrossEntropy), `max-autotune` Triton GEMM + Epilogue fusion, CUDA Graph Trees, dynamic shapes & Unbacked SymInt (native MoE compilation), and native CUDA C++ wrapper (`stax.cuda_codegen=True`) |
+| **stax (Gen-3)** | Whole-program compiler (`tp.compile`): 32-target hardware registry & fork-free multi-DSL provider negotiation (Triton / TileLang / CuTeDSL / TLE / Edge C++20), automatic single-launch persistent cooperative megakernel elevation (Dense SwiGLU, 14-op GQA Transformer, Paged-KV W4A16, Multi-Layer chains, BF16/W4A16 Sparse MoE) with post-compile `n_regs` deadlock-free admission & 64-lane 128-bit vectorization, white-box `StageCheckpoint` (stop/diff/override/resume), 3-tier static analyzer (Schedule / TTGIR / SASS & HPCC LLIR), cross-bucket `SharedScratchArena`, multi-stream PDL `ProgramDAG` & DTensor SBP bridge, `edge_cpp` (AVX2/NEON/RVV Q4_0) + zero-Python C11 `.play v2`, CUDA Graph Trees, Unbacked SymInt, and `tp-opt` closed-loop optimization |
 | **tensorplay.nn** | Neural network building blocks: `Module`, `Linear`, `Conv2d`, activations, losses, containers — plus the modern LLM stack: rotary embeddings, GQA / MLA / compressed-sparse / delta-rule attention, VMM paged & radix-prefix KV caches (`VMMPagedCache`, `VMMPrefixCache`), and autoregressive generation |
 | **tensorplay.snn** | Native spiking neural networks: fused CPU/CUDA LIF/IF neurons, 15 surrogate gradients, multi-step BPTT, spike encoders and deep-SNN layers |
 | **tensorplay.quantum** | Quantum simulation: statevectors and density matrices, gate-table circuits and variational ansätze, measurements and sampling, noise channels, Lindblad master equations and parameter-shift gradients |
@@ -184,7 +184,7 @@ Every call is one short, visible path — no black box between your model and th
 ```mermaid
 flowchart TB
     py["Python API — tensorplay / nn / optim / data"] --> ag["TPX autograd — lock-free explicit DAG"]
-    py --> stax["GraphCore / PEP 523 FrameEval / Stax — Triton / CuTeDSL / CUDA C++ wrapper / Graph Trees"]
+    py --> stax["GraphCore / PEP 523 FrameEval / Stax Gen-3 — Persistent Megakernels / TileLang / CuTeDSL / TLE / Edge C++20 (.play v2)"]
     py --> disp["P10 dispatcher — 128-bit keyset & C11 Stable ABI"]
     ag --> disp
     stax --> disp
@@ -220,7 +220,7 @@ One GPU backend per build: `USE_CUDA`, `USE_ROCM`, `USE_METAX` and `USE_COREX` a
 TensorPlay is built to cover the whole workflow — from tensors and kernels to compilers and domain stacks — without locking you to one accelerator or hiding the parts you may want to change.
 
 - **One coherent stack.** Tensors, autograd, `nn`, optimizers, data loading, the Stax compiler, VMM KV serving and domain libraries share the same core instead of being stitched together after the fact.
-- **Next-generation `tensorplay.graph`, PEP 523 `FrameEval` & Stax compiler.** Built on a native C++20 `GraphCore` IR engine (`12/13` faster than `torch.fx`, up to `19.76×`), native CPython PEP 523 frame evaluation (`tp.compiler.eval_frame`), 34 ns `PyDict_Watch` guards, zero-Python-frame `CompiledFrameDispatcher`, and multi-subgraph `tp.compiler.graph_break()` (`11/11` faster than PyTorch 2.13 TorchDynamo, `1.25×–31.44×`) — paired with Stax single-pass CuTeDSL fusion, `max-autotune` Triton GEMM + Epilogue fusion, in-place CrossEntropy buffer donation, min-cut activation rematerialization, CUDA Graph Trees, Unbacked SymInt MoE compilation, and native CUDA C++ wrapper codegen.
+- **Stax Gen-3 whole-program compiler — cloud GPUs to zero-Python edge.** Unifies a 32-target hardware registry (NVIDIA SM80–SM120, AMD CDNA3/RDNA3, MetaX C550/C500, Ascend/MLU/MUSA/GCU/CoreX, ARM64 NEON, x86_64 AVX2, RISC-V RVV, Hexagon DSP) with fork-free multi-DSL negotiation (Triton, TileLang on CUDA & MetaX HPCC, CuTeDSL via zero-copy DLPack, structured TLE emitters, Edge C++20), automatic single-launch persistent megakernel elevation (Dense, 14-op GQA Transformer, Paged-KV W4A16, 160-expert Sparse MoE) backed by post-compile VGPR/SMEM residency admission, white-box `StageCheckpoint` debugging, 3-tier SASS/HPCC LLIR static analysis, cross-bucket `SharedScratchArena` memory planning, zero-Python C11 `.play v2` deployment, and `tp-opt` gated autonomous optimization.
 - **VMM paged & prefix KV serving built in.** `VMMPagedCache` and `VMMPrefixCache` manage GPU virtual memory directly with radix-tree prefix sharing, page-level copy-on-write, speculative verification decode fusion, and suspend/resume without invalidating CUDA Graphs — cutting KV VRAM by 5.7×–11× and speeding up serving by 2.6×.
 - **Eleven backends, one API & Stable C11 ABI.** CPU, CUDA, ROCm/HIP, MetaX, Vulkan, MPS, Iluvatar CoreX, Cambricon MLU, Ascend NPU, Moore Threads MUSA and Enflame GCU run the same programs; out-of-tree accelerators link against the versioned C11/C++17 Stable ABI without internal C++ symbol coupling.
 - **Explicit, lock-free autograd.** TPX builds computation graphs explicitly with a frozen dependency table and lock-free single-producer dispatch, outperforming PyTorch 2.13 by 1.68×–3.39× on CPU DAGs and 1.19×–2.11× on CUDA residual/diamond/chain graphs.
@@ -493,7 +493,50 @@ compiled_cpp = tp.compile(
 )
 ```
 
-For a BF16 Llama Transformer block, Stax compresses each layer down to **1 Triton kernel in forward (`SwiGLU`) and 1 Triton kernel in backward (`SwiGLU bwd`)** alongside single-pass CuTeDSL Residual RMSNorm, zero-copy FlashAttention `dQKV`, and zero-copy `cuBLASLt` `addmm` epilogues — using **less peak VRAM** and running **faster** than PyTorch 2.13 Inductor.
+For a BF16 Llama Transformer block, Stax compresses each layer down to **1 Triton kernel in forward (`SwiGLU`) and 1 Triton kernel in backward (`SwiGLU bwd`)** alongside single-pass CuTeDSL Residual RMSNorm, zero-copy FlashAttention `dQKV`, and zero-copy `cuBLASLt` `addmm` epilogues — lowering peak VRAM and accelerating end-to-end training.
+
+#### Stax Gen-3: Persistent Megakernels, White-Box Checkpoints & Zero-Python `.play v2`
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/stax/stax-gen3-architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/stax/stax-gen3-architecture-light.svg">
+    <img src="docs/images/stax/stax-gen3-architecture-light.svg" alt="TensorPlay Stax Gen-3 Architecture: Cloud GPUs to Zero-Python Edge" width="960">
+  </picture>
+</p>
+
+Stax Gen-3 elevates whole decoder blocks — Dense SwiGLU MLPs, 14-op GQA Transformer layers (with Paged-KV + W4A16 INT4), multi-layer chains, and Sparse MoE blocks — into **single-launch persistent cooperative megakernels** verified deadlock-free by post-compile `n_regs`/`shared` residency admission across both 32-lane (NVIDIA) and 64-lane (MetaX / AMD) GPUs, while compiling the same models to **zero-Python C11 `.play v2` binaries** on AVX2 / ARM64 NEON / RISC-V RVV edge hosts:
+
+```python
+import tensorplay as tp
+from tensorplay.compiler.backends.stax.checkpoint import CheckpointSession
+from tensorplay.compiler.backends.stax.analyze import analyze_compiled_triton_kernel
+
+# 1. Automatic persistent megakernel elevation via tp.compile (Dense / Sparse MoE / 14-op GQA)
+fast_decode = tp.compile(
+    decoder_layer,
+    backend="stax",
+    options={"stax.megakernel": True, "stax.cudagraphs": True},
+)
+
+# 2. White-box stage checkpoints: stop, diff, override any compiler selection, and resume
+with CheckpointSession(region_name="decode_layer", dump_dir="./ckpt") as sess:
+    out = fast_decode(x, *weights)
+print(sess.checkpoints["scheduled"].selections)
+```
+
+```bash
+# 3. 3-tier static analysis (Schedule / TTGIR / SASS & MetaX HPCC LLIR)
+python3 -m tensorplay.compiler.backends.stax.analyze ./triton_cache --target auto
+
+# 4. Self-verify a cloud+edge fat .play v2 archive (CRC32 + zero-copy mmap + C11 ABI)
+python3 -m tensorplay.export.play verify model_fat.play
+
+# 5. Autonomous optimization gates (redline + 8-target heterogeneous generalization)
+python3 -m tools.tp_opt gate-generalization
+```
+
+Full Stax Gen-3 architecture and API reference: [**docs/source/stax.md**](docs/source/stax.md).
 
 ### Defining a Language Model
 
@@ -718,6 +761,28 @@ The [benchmark/](benchmark/) suite measures what a readable, next-generation fra
 
 > [!NOTE]
 > Full per-workload methodology, numerical tolerances, regression logs, and hardware scope (e.g., Hopper `sm90`/Blackwell `sm100` native FA3/FP8 and multi-GPU cluster runs require corresponding hardware) are tracked in [`devdoc/upgrade_to_v2/status.md`](devdoc/upgrade_to_v2/status.md).
+
+#### Stax Gen-3 Cloud-to-Edge Real-Silicon Benchmarks (RTX 3090 · MetaX C550 · ARM64 NEON)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/stax/stax-gen3-benchmarks-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/stax/stax-gen3-benchmarks-light.svg">
+    <img src="docs/images/stax/stax-gen3-benchmarks-light.svg" alt="Stax Gen-3 Measured Speedups on RTX 3090, MetaX C550, and ARM64 NEON" width="960">
+  </picture>
+</p>
+
+| Real-Silicon Workload | Hardware | Measured Performance | Speedup / Verification |
+| --- | --- | ---: | --- |
+| **Real 28L `Qwen3-0.6B` Decode — Stax Mega 1L×28 BF16** (`pos=255`) | MetaX C550 (64-lane HPCC) | **4.721 ms · 211.8 tok/s** (28 vs 392 launches) | **10.84× vs eager** · `spills=0`, `ld128=13`, `rel_err=3.38e-3` |
+| **Real 28L `Qwen3-0.6B` Decode — Stax Paged-KV W4A16** (`pos=255`) | MetaX C550 (64-lane HPCC) | **5.116 ms · 195.5 tok/s** (28 launches) | **10.01× vs eager** · `spills=0`, `ld128=9`, `rel_err=3.29e-3` |
+| **Real 28L `Qwen3-0.6B` Decode — Stax Mega 4L×7 BF16** (`pos=255`) | MetaX C550 (64-lane HPCC) | **6.797 ms · 147.1 tok/s** (only 7 launches) | **7.53× vs eager** · 3 waves/SM auto-admitted |
+| **28L `Qwen3-0.6B` Decode — Stax Paged-KV W4A16** (`pos=255`) | NVIDIA RTX 3090 (SM86) | **1.313 ms · 761.6 tok/s** | **9.56× vs eager** · `18.67 MB/bucket` shared arena |
+| **`MiniCPM5-15B-A2.5B` Sparse MoE (`160E/Top16 + Shared`) — BF16 / W4A16** | MetaX C550 (64-lane HPCC) | **188.8 us (570 GB/s) / 178.4 us** (1 launch) | **23.27× / 24.63× vs eager** · `spills=0`, `rel_err=3.55e-3` |
+| **Real `Qwen3-0.6B` L0 Batched `B=8` TC Decode MLP** | MetaX C550 (64-lane HPCC) | **78.2 us · 241.3 GB/s** (1 launch) | **5.29× vs eager** (`B=1` BF16/W4A16/FP8: **3.87×–4.10×**) |
+| **Prefill Autotuned `fused_swiglu_gemm` (`Qwen3-0.6B/1.7B/4B`)** | NVIDIA RTX 3090 (SM86) | Coalesced `[BLOCK_N, BLOCK_K]` + `tl.trans` | **1.05×–1.27×** over cuBLASLt + Triton `silu_and_mul` |
+| **Live Multi-DSL (`TileLang` + `CuTeDSL` zero-copy DLPack)** | RTX 3090 & MetaX C550 | `TileLang 0.1.15` (CUDA) & `0.1.9+hpcc` (C550) | **Native execution verified** (`rel_err <= 6.45e-3`) |
+| **Real `Qwen3-0.6B` L0 Edge `Q4_0` + Zero-Python C11 `.play v2`** | ARM64 NEON (`aarch64`) | **0.367 ms** (vs `0.672 ms` FP32) · **5.62 MB** | **1.83× faster · 6.40× smaller · `zero_copy_mmap=1` · `0.00e+00` diff** |
 
 #### Full-Stack MetaX C550 Benchmarks (HPCC 3.8.2.5, 64 GB HBM2e, BF16)
 

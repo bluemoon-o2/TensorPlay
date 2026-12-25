@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 500" width="1180" height="500">
+<defs>
+  <linearGradient id="staxCyan_light" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#0EA5E9"/>
+    <stop offset="100%" stop-color="#06B6D4"/>
+  </linearGradient>
+  <linearGradient id="staxNavy_light" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#23347A"/>
+    <stop offset="100%" stop-color="#3B52A5"/>
+  </linearGradient>
+</defs>
+<rect x="0.5" y="0.5" width="1179" height="499" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+<rect x="28.0" y="20.0" width="395.0" height="22.0" rx="11.0" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+<text x="225.5" y="34.7" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1D4ED8" text-anchor="middle">REAL SILICON · RTX 3090 + METAX C550 + ARM64 NEON</text>
+<text x="28.0" y="64.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20.5" font-weight="700" fill="#0F172A" text-anchor="start">Stax Gen-3 Persistent Megakernels &amp; Cloud-to-Edge Measured Speedups</text>
+<rect x="28" y="84" width="720" height="384" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="46.0" y="112.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A" text-anchor="start">Single-Launch Persistent Megakernel Speedup vs Eager (Real Weights &amp; Shapes)</text>
+<text x="46.0" y="130.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#64748B" text-anchor="start">0 spills across all single-layer kernels · post-compile n_regs residency admission</text>
+<text x="46.0" y="166.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0F172A" text-anchor="start">C550 · MiniCPM5-15B MoE W4A16 (160E/Top16)</text>
+<text x="730.0" y="166.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#059669" text-anchor="end">24.63x  (178.4 us · 1 launch)</text>
+<rect x="46" y="174" width="684" height="16" rx="4" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="0.8"/>
+<rect x="46" y="174" width="612.6" height="16" rx="4" fill="url(#staxCyan_light)"/>
+<text x="46.0" y="217.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0F172A" text-anchor="start">C550 · MiniCPM5-15B MoE BF16 (160E/Top16)</text>
+<text x="730.0" y="217.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#059669" text-anchor="end">23.27x  (188.8 us · 570 GB/s)</text>
+<rect x="46" y="225" width="684" height="16" rx="4" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="0.8"/>
+<rect x="46" y="225" width="578.8" height="16" rx="4" fill="url(#staxCyan_light)"/>
+<text x="46.0" y="268.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0F172A" text-anchor="start">C550 · Qwen3-0.6B 28L Real Weights BF16</text>
+<text x="730.0" y="268.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#059669" text-anchor="end">10.84x  (211.8 tok/s · 28 vs 392)</text>
+<rect x="46" y="276" width="684" height="16" rx="4" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="0.8"/>
+<rect x="46" y="276" width="269.6" height="16" rx="4" fill="url(#staxNavy_light)"/>
+<text x="46.0" y="319.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0F172A" text-anchor="start">C550 · Qwen3-0.6B 28L Real Paged-W4A16</text>
+<text x="730.0" y="319.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#059669" text-anchor="end">10.01x  (195.5 tok/s · 0 spills)</text>
+<rect x="46" y="327" width="684" height="16" rx="4" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="0.8"/>
+<rect x="46" y="327" width="249.0" height="16" rx="4" fill="url(#staxNavy_light)"/>
+<text x="46.0" y="370.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0F172A" text-anchor="start">RTX 3090 · Qwen3-0.6B 28L Paged-W4A16</text>
+<text x="730.0" y="370.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#059669" text-anchor="end">9.56x  (761.6 tok/s · 1.31 ms)</text>
+<rect x="46" y="378" width="684" height="16" rx="4" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="0.8"/>
+<rect x="46" y="378" width="237.8" height="16" rx="4" fill="url(#staxNavy_light)"/>
+<text x="46.0" y="421.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0F172A" text-anchor="start">C550 · Qwen3-0.6B L0 Batched B=8 TC MLP</text>
+<text x="730.0" y="421.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#059669" text-anchor="end">5.29x  (78.2 us · 241 GB/s)</text>
+<rect x="46" y="429" width="684" height="16" rx="4" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="0.8"/>
+<rect x="46" y="429" width="131.6" height="16" rx="4" fill="url(#staxCyan_light)"/>
+<rect x="766" y="84" width="386" height="120" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="782.0" y="104.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#1D4ED8" text-anchor="start">ZERO-PYTHON C11 .play v2 (ARM64 NEON)</text>
+<text x="782.0" y="132.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="23" font-weight="700" fill="#0F172A" text-anchor="start">0.00e+00</text>
+<text x="916.0" y="128.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="600" fill="#334155" text-anchor="start">Bit-exact Q4_0 · Qwen3-0.6B L0</text>
+<text x="782.0" y="152.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#64748B" text-anchor="start">• Weights: 36.00 MB FP32 -&gt; 5.62 MB Q4_0 (6.40x)</text>
+<text x="782.0" y="168.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#64748B" text-anchor="start">• Latency: 0.672 ms -&gt; 0.367 ms (1.83x faster)</text>
+<text x="782.0" y="184.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#64748B" text-anchor="start">• Runtime: gcc -std=c11, zero_copy_mmap=1</text>
+<rect x="766" y="216" width="386" height="120" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="782.0" y="236.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#1D4ED8" text-anchor="start">64-LANE SILICON CO-DESIGN (METAX C550)</text>
+<text x="782.0" y="264.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="23" font-weight="700" fill="#0F172A" text-anchor="start">23 / 23</text>
+<text x="916.0" y="260.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="600" fill="#334155" text-anchor="start">Full Stax Gen-3 suite on Mars X203</text>
+<text x="782.0" y="284.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#64748B" text-anchor="start">• num_warps=2 (2x64=128 thr): 100% 128b v8i16</text>
+<text x="782.0" y="300.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#64748B" text-anchor="start">• Post-compile n_regs admission: 0 deadlocks</text>
+<text x="782.0" y="316.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#64748B" text-anchor="start">• HPCC hcfatbin+llir analyzer &amp; TileLang live</text>
+<rect x="766" y="348" width="386" height="120" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="782.0" y="368.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#1D4ED8" text-anchor="start">CROSS-BUCKET MEMORY &amp; MULTI-DSL</text>
+<text x="782.0" y="396.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="23" font-weight="700" fill="#0F172A" text-anchor="start">18.67 MB</text>
+<text x="916.0" y="392.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="600" fill="#334155" text-anchor="start">SharedScratchArena pool / bucket</text>
+<text x="782.0" y="416.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#64748B" text-anchor="start">• Prefill SwiGLU GEMM: 1.05x-1.27x on RTX 3090</text>
+<text x="782.0" y="432.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#64748B" text-anchor="start">• Live TileLang (CUDA + HPCC) &amp; CuTeDSL 4.8</text>
+<text x="782.0" y="448.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#64748B" text-anchor="start">• White-box StageCheckpoint + tp-opt 8/8 gate</text>
+<text x="28.0" y="488.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400" fill="#64748B" text-anchor="start">All runs numerically verified against eager BF16/FP32 references (rel_err &lt;= 3.6e-3 GPU, bit-exact 0.00e+00 C11 edge).</text>
+</svg>

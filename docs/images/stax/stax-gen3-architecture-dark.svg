@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 504" width="1180" height="504">
+<rect x="0.5" y="0.5" width="1179" height="503" rx="14" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<rect x="28.0" y="20.0" width="340.0" height="22.0" rx="11.0" fill="#172554" stroke="#1E3A8A" stroke-width="1"/>
+<text x="198.0" y="34.7" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#93C5FD" text-anchor="middle">STAX GEN-3 · 32 TARGETS · ZERO FORK</text>
+<text x="28.0" y="64.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20.5" font-weight="700" fill="#F0F6FC" text-anchor="start">TensorPlay Stax Gen-3: Whole-Program Compiler from Cloud GPUs to Zero-Python Edge</text>
+<rect x="28" y="82.0" width="1124" height="88" rx="10" fill="#111B2E" stroke="#2563EB" stroke-width="1.2"/>
+<text x="42.0" y="130.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#C9D1D9" text-anchor="start">FRONTEND &amp; ELEVATION</text>
+<rect x="200.0" y="91.0" width="306.0" height="70" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="212.0" y="111.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">tp.compile + FrameEval</text>
+<text x="212.0" y="130.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#C9D1D9" text-anchor="start">PEP 523 zero-frame dispatch · 34 ns guards</text>
+<text x="212.0" y="146.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#8B949E" text-anchor="start">Auto-elevates Dense, MoE &amp; 14-op GQA</text>
+<rect x="516.0" y="91.0" width="306.0" height="70" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="528.0" y="111.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">White-Box Checkpoints</text>
+<text x="528.0" y="130.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#C9D1D9" text-anchor="start">StageCheckpoint: stop / diff / override</text>
+<text x="528.0" y="146.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#8B949E" text-anchor="start">Resume compilation from any stage JSON</text>
+<rect x="832.0" y="91.0" width="306.0" height="70" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="844.0" y="111.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">tp-opt Autonomous Loop</text>
+<text x="844.0" y="130.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#C9D1D9" text-anchor="start">FileGpuLease + GitWorktreeSandbox</text>
+<text x="844.0" y="146.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#8B949E" text-anchor="start">Multi-run noise, redline &amp; 8-target gates</text>
+<rect x="28" y="182.0" width="1124" height="88" rx="10" fill="#0D222B" stroke="#0891B2" stroke-width="1.2"/>
+<text x="42.0" y="230.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#C9D1D9" text-anchor="start">WHOLE-PROGRAM IR</text>
+<rect x="200.0" y="191.0" width="227.0" height="70" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="212.0" y="211.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">ProgramGraph &amp; DAG</text>
+<text x="212.0" y="230.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#C9D1D9" text-anchor="start">Dinic antichain residency · PDL streams</text>
+<text x="212.0" y="246.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#8B949E" text-anchor="start">Post-compile n_regs deadlock prevention</text>
+<rect x="437.0" y="191.0" width="227.0" height="70" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="449.0" y="211.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">SharedScratchArena</text>
+<text x="449.0" y="230.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#C9D1D9" text-anchor="start">Cross-bucket affine memory planner</text>
+<text x="449.0" y="246.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#8B949E" text-anchor="start">Zero-fragmentation 18.67 MB/bucket pool</text>
+<rect x="674.0" y="191.0" width="227.0" height="70" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="686.0" y="211.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">3-Tier Static Analyzer</text>
+<text x="686.0" y="230.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#C9D1D9" text-anchor="start">Schedule · TTGIR · SASS + HPCC LLIR</text>
+<text x="686.0" y="246.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#8B949E" text-anchor="start">Register spill, occupancy &amp; LDG.128 audit</text>
+<rect x="911.0" y="191.0" width="227.0" height="70" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="923.0" y="211.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">MeshPlacement + SBP</text>
+<text x="923.0" y="230.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#C9D1D9" text-anchor="start">DeviceMesh &lt;-&gt; DTensor SBP bridge</text>
+<text x="923.0" y="246.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#8B949E" text-anchor="start">Multi-chip 4D topology &amp; comm cost model</text>
+<rect x="28" y="282.0" width="1124" height="88" rx="10" fill="#0D261F" stroke="#059669" stroke-width="1.2"/>
+<text x="42.0" y="330.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#C9D1D9" text-anchor="start">MULTI-DSL KERNELS</text>
+<rect x="200.0" y="291.0" width="227.0" height="70" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="212.0" y="311.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">Persistent Megakernels</text>
+<text x="212.0" y="330.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#C9D1D9" text-anchor="start">14-op GQA · Paged-KV W4A16 · 4L Chain</text>
+<text x="212.0" y="346.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#8B949E" text-anchor="start">Sparse MoE BF16/W4A16 · 64-lane 128b</text>
+<rect x="437.0" y="291.0" width="227.0" height="70" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="449.0" y="311.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">TileLang &amp; CuTeDSL</text>
+<text x="449.0" y="330.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#C9D1D9" text-anchor="start">Live TileLang (CUDA + MetaX HPCC)</text>
+<text x="449.0" y="346.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#8B949E" text-anchor="start">CuTeDSL zero-copy DLPack · SM90+ TMA</text>
+<rect x="674.0" y="291.0" width="227.0" height="70" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="686.0" y="311.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">Structured TLE Emitters</text>
+<text x="686.0" y="330.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#C9D1D9" text-anchor="start">local_ptr · async pipe · remote comm</text>
+<text x="686.0" y="346.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#8B949E" text-anchor="start">Fork-free provider capability negotiation</text>
+<rect x="911.0" y="291.0" width="227.0" height="70" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="923.0" y="311.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">Edge C++20 &amp; .play v2</text>
+<text x="923.0" y="330.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#C9D1D9" text-anchor="start">AVX2 · ARM64 NEON · RISC-V RVV Q4_0</text>
+<text x="923.0" y="346.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#8B949E" text-anchor="start">Zero-Python C11 mmap PlayRuntime</text>
+<rect x="28" y="382.0" width="1124" height="88" rx="10" fill="#161B22" stroke="#4B5563" stroke-width="1.2"/>
+<text x="42.0" y="430.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#C9D1D9" text-anchor="start">32 HARDWARE TARGETS</text>
+<rect x="200.0" y="391.0" width="306.0" height="70" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="212.0" y="411.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">NVIDIA &amp; AMD GPUs</text>
+<text x="212.0" y="430.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#C9D1D9" text-anchor="start">SM80–SM120 · TileIR · CDNA3 / RDNA3</text>
+<text x="212.0" y="446.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#8B949E" text-anchor="start">32-lane &amp; 64-lane warp auto-geometry</text>
+<rect x="516.0" y="391.0" width="306.0" height="70" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="528.0" y="411.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">Domestic GPUs &amp; NPUs</text>
+<text x="528.0" y="430.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#C9D1D9" text-anchor="start">MetaX C550/C500 · Ascend · MLU · MUSA</text>
+<text x="528.0" y="446.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#8B949E" text-anchor="start">Enflame GCU · Iluvatar CoreX · Hygon</text>
+<rect x="832.0" y="391.0" width="306.0" height="70" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="844.0" y="411.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">Edge CPU / DSP / RISC-V</text>
+<text x="844.0" y="430.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#C9D1D9" text-anchor="start">x86_64 AVX2 · ARM64 NEON · RVV 1.0</text>
+<text x="844.0" y="446.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.4" font-weight="400" fill="#8B949E" text-anchor="start">Qualcomm Hexagon · SpacemiT K3 · MCU</text>
+<text x="28.0" y="492.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400" fill="#8B949E" text-anchor="start">Verified on real silicon: NVIDIA RTX 3090 (SM86) · MetaX C550 (Mars X203, HPCC 3.8.2.5) · ARM64 NEON (aarch64) · x86_64 AVX2</text>
+</svg>

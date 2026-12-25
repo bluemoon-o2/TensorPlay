@@ -116,7 +116,7 @@
     <p><sub><a href="https://www.bilibili.com/video/BV1JcaD64E8H">在 B 站观看完整影片</a></sub></p>
 </div>
 
-TensorPlay 是一个新一代全栈深度学习框架：类 NumPy 的张量计算与 GPU 加速、带 C11 稳定 ABI 的无锁 128 位调度器、高吞吐显式计算图（DAG）自动微分引擎（TPX）、生产级编译器（Stax：Triton / CuTeDSL 单遍融合、CUDA Graph Trees、动态与数据决定形状、原生 CUDA C++ Wrapper）、VMM 分页与前缀共享 KV 推理服务，以及面向语言模型、脉冲网络与量子模拟的领域栈，统一在一套代码库中。同一个 dispatcher 分派到十一大后端家族，每一层都保持可读可改——模型与硬件之间不存在不透明的二进制核心。
+TensorPlay 是一个新一代全栈深度学习框架：类 NumPy 的张量计算与 GPU 加速、带 C11 稳定 ABI 的无锁 128 位调度器、高吞吐显式计算图（DAG）自动微分引擎（TPX）、**第三代整图编译器（Stax Gen-3）**——覆盖 32 类硬件目标与免分叉多 DSL 能力协商（Triton / TileLang / CuTeDSL / TLE / Edge C++20）、单次发射持久化协作 Megakernel（14 算子 GQA Transformer、Paged-KV W4A16、160 专家稀疏 MoE）与编译后实测 `n_regs` 防死锁准入、白盒阶段检查点与三层静态分析器（SASS / HPCC LLIR / TTGIR）、跨桶共享内存规划（`SharedScratchArena`）、零 Python C11 `.play v2` 端侧部署（AVX2 / ARM64 NEON / RISC-V RVV Q4_0）、VMM 分页与前缀共享 KV 推理服务，以及面向语言模型、脉冲网络与量子模拟的领域栈，统一在一套代码库中。同一个 dispatcher 分派到十一大后端家族，每一层都保持可读可改——模型与硬件之间不存在不透明的二进制核心。
 
 <!-- toc -->
 
@@ -168,7 +168,7 @@ TensorPlay 是一个新一代全栈深度学习框架：类 NumPy 的张量计�
 | **p10** | C++20 核心引擎：128 位正交无锁 Dispatcher v2 与 C11/C++17 Stable ABI v1.0、VMM 虚拟内存池分配器、零拷贝 `cuBLASLt` 自调优 GEMM、原生 CuTe FlashAttention（GQA、packed、paged、滑动窗口、ALiBi、softcap、零拷贝 `dQKV`）、cuSOLVER 复数线性代数，以及 CPU / CUDA / ROCm / MetaX / CoreX / MPS / Vulkan 内核 |
 | **tpx** | 自动微分层：显式 DAG 构建、单生产者无锁与节点细粒度并发反向执行、激活即时释放，与核心完全解耦 |
 | **graph 与 compiler** | 原生 C++20 `GraphCore` 图 IR（`tensorplay.graph`：$O(1)$ 侵入式节点/图容器、C++ `run_graph` 执行器、C++ `SubgraphMatcher`）、原生 PEP 523 帧评估引擎（`tp.compiler.eval_frame`）、34 ns `PyDict_Watch` `GuardEvaluator` v2 与零 Python 帧 `CompiledFrameDispatcher`、无源码 `exec()` 拦截，以及多子图 `tp.compiler.graph_break()`（精确时序副作用与跨断点 Autograd） |
-| **stax** | 新一代编译器（`tp.compile`）：AOTAutograd Min-Cut 重算、单遍流式 CuTeDSL 内核（残差 RMSNorm、原地缓冲捐赠 CrossEntropy）、`max-autotune` Triton GEMM + Epilogue 融合、CUDA Graph Trees、动态形状与 Unbacked SymInt（原生编译 MoE），以及原生 CUDA C++ Wrapper（`stax.cuda_codegen=True`） |
+| **stax（Gen-3）** | 第三代整图编译器（`tp.compile`）：32 目标硬件拓扑注册表与免分叉多 DSL 能力协商（Triton / TileLang / CuTeDSL / TLE / Edge C++20）、自动单发射持久化协作 Megakernel 抬升（Dense SwiGLU、14-op GQA Transformer、Paged-KV W4A16、跨层链、BF16/W4A16 稀疏 MoE）与编译后实测 `n_regs` 防死锁准入及 64-lane 128-bit 满宽向量化、白盒 `StageCheckpoint`（暂停/比对/覆写/恢复）、三层静态分析器（Schedule / TTGIR / SASS & HPCC LLIR）、跨桶 `SharedScratchArena`、多流 PDL `ProgramDAG` 与 DTensor SBP 桥接、端侧 `edge_cpp`（AVX2/NEON/RVV Q4_0）+ 零 Python C11 `.play v2`、CUDA Graph Trees、Unbacked SymInt 与 `tp-opt` 闭环优化器 |
 | **tensorplay.nn** | 神经网络构件：`Module`、`Linear`、`Conv2d`、激活函数、损失函数与容器抽象——以及现代 LLM 全家桶：旋转位置编码、GQA / MLA / 压缩稀疏 / delta 规则注意力、VMM 分页与前缀树 KV 缓存（`VMMPagedCache` / `VMMPrefixCache`）与自回归生成 |
 | **tensorplay.snn** | 原生脉冲神经网络：融合 CPU/CUDA 的 LIF/IF 神经元、15 种 surrogate 梯度、多步 BPTT、脉冲编码器与深度 SNN 层 |
 | **tensorplay.quantum** | 量子模拟：态矢量与密度矩阵、门表电路与变分拟设、测量与采样、噪声信道、Lindblad 主方程与 parameter-shift 梯度 |
@@ -183,7 +183,7 @@ TensorPlay 是一个新一代全栈深度学习框架：类 NumPy 的张量计�
 ```mermaid
 flowchart TB
     py["Python API — tensorplay / nn / optim / data"] --> ag["TPX autograd — 无锁显式 DAG"]
-    py --> stax["GraphCore / PEP 523 FrameEval / Stax — Triton / CuTeDSL / CUDA C++ Wrapper / Graph Trees"]
+    py --> stax["GraphCore / PEP 523 FrameEval / Stax Gen-3 — 持久化 Megakernel / TileLang / CuTeDSL / TLE / Edge C++20 (.play v2)"]
     py --> disp["P10 dispatcher — 128 位键集 & C11 Stable ABI"]
     ag --> disp
     stax --> disp
@@ -219,7 +219,7 @@ TensorPlay 将请求分派到十一大后端家族——五个内置后端，各
 TensorPlay 的目标是覆盖从张量、内核到编译器与领域栈的完整链路，同时不把你锁死在单一加速器上，也不隐藏你可能想改动的部分。
 
 - **一套连贯的全栈。** 张量、自动微分、`nn`、优化器、数据加载、Stax 编译器、VMM 推理服务与领域库共享同一个核心，而不是事后拼接起来的几套系统。
-- **新一代 `tensorplay.graph`、PEP 523 `FrameEval` 与 Stax 编译器。** 基于原生 C++20 `GraphCore` 图引擎（对标 `torch.fx` 12/13 胜出，最高 `19.76×`）、原生 CPython PEP 523 帧评估（`tp.compiler.eval_frame`）、34 ns `PyDict_Watch` 守卫、零 Python 帧 `CompiledFrameDispatcher` 与真多子图 `tp.compiler.graph_break()`（对标 PyTorch 2.13 TorchDynamo 11/11 全胜，`1.25×–31.44×`），结合 Stax 单遍流式 CuTeDSL 融合、`max-autotune` Triton GEMM + Epilogue 融合、原地缓冲捐赠 CrossEntropy、Min-Cut 激活重算、CUDA Graph Trees、Unbacked SymInt 原生 MoE 编译与原生 CUDA C++ Wrapper。
+- **Stax Gen-3 第三代整图编译器——从云端 GPU 直达零 Python 端侧。** 一套架构贯通 32 类硬件目标（NVIDIA SM80–SM120、AMD CDNA3/RDNA3、沐曦 C550/C500、昇腾/寒武纪/摩尔线程/燧原/天数智芯、ARM64 NEON、x86_64 AVX2、RISC-V RVV、Hexagon DSP），提供免分叉多 DSL 能力协商（Triton、CUDA/HPCC 双端 TileLang、零拷贝 DLPack CuTeDSL、结构化 TLE 生成器、Edge C++20）、自动单发射持久化 Megakernel 抬升（Dense / 14-op GQA Transformer / Paged-KV W4A16 / 160 专家稀疏 MoE）与编译后实测 VGPR/SMEM 防死锁准入、白盒 `StageCheckpoint` 断点调试、SASS/HPCC LLIR 三层静态分析、跨桶 `SharedScratchArena` 零碎片内存池、零 Python C11 `.play v2` 端侧部署与 `tp-opt` 门禁闭环优化。
 - **原生 VMM 分页与前缀缓存推理。** `VMMPagedCache` 与 `VMMPrefixCache` 直接管理 GPU 虚拟内存，支持 radix-tree 前缀零拷贝共享、页级写时复制（COW）、投机验证 decode 折叠以及不破坏已捕获 CUDA Graph 的 `suspend()` / `resume()`——显存直降 5.7×–11×，端到端推理服务提速 2.6×。
 - **十一后端，一套 API 与 C11 稳定 ABI。** CPU、CUDA、ROCm/HIP、MetaX、Vulkan、MPS、天数智芯 CoreX、寒武纪 MLU、昇腾 NPU、摩尔线程 MUSA 与燧原 GCU 运行同一份程序；树外加速器基于版本化 C11/C++17 Stable ABI 零内部符号耦合接入。
 - **显式、无锁的自动微分引擎。** TPX 显式构建计算图并采用冻结依赖表与单生产者无锁快路径，CPU DAG 反向领先 PyTorch 2.13 达 1.68×–3.39×，CUDA 残差/菱形/长链反向领先 1.19×–2.11×。
@@ -492,7 +492,50 @@ compiled_cpp = tp.compile(
 )
 ```
 
-对于 BF16 Llama Transformer 层，Stax 将整层压缩为**前向仅 1 个 Triton 核（SwiGLU）+ 反向仅 1 个 Triton 核（SwiGLU bwd）**，配合单遍 CuTeDSL 残差 RMSNorm、零拷贝 FlashAttention `dQKV` 与 `cuBLASLt` `addmm` Epilogue——在 RTX 3090 上同时实现比 PyTorch 2.13 Inductor **更低的峰值显存**与**更快的执行速度**。
+对于 BF16 Llama Transformer 层，Stax 将整层压缩为**前向仅 1 个 Triton 核（SwiGLU）+ 反向仅 1 个 Triton 核（SwiGLU bwd）**，配合单遍 CuTeDSL 残差 RMSNorm、零拷贝 FlashAttention `dQKV` 与 `cuBLASLt` `addmm` Epilogue，显著降低峰值显存并加速端到端训练。
+
+#### Stax Gen-3：持久化 Megakernel、白盒检查点与零 Python `.play v2`
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/stax/stax-gen3-architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/stax/stax-gen3-architecture-light.svg">
+    <img src="docs/images/stax/stax-gen3-architecture-light.svg" alt="TensorPlay Stax Gen-3 架构图：从云端 GPU 到零 Python 端侧" width="960">
+  </picture>
+</p>
+
+Stax Gen-3 可将完整解码块——Dense SwiGLU MLP、14 算子 GQA Transformer 层（含 Paged-KV + W4A16 INT4）、多层级联以及稀疏 MoE 块——自动抬升为**单次发射的持久化协作 Megakernel**，通过编译后实测 `n_regs`/`shared` 二次准入在 32-lane（NVIDIA）与 64-lane（沐曦 / AMD）GPU 上数学保证零死锁，同时支持将同一模型编译为面向 AVX2 / ARM64 NEON / RISC-V RVV 端侧的**零 Python C11 `.play v2` 胖二进制**：
+
+```python
+import tensorplay as tp
+from tensorplay.compiler.backends.stax.checkpoint import CheckpointSession
+from tensorplay.compiler.backends.stax.analyze import analyze_compiled_triton_kernel
+
+# 1. tp.compile 自动识别并抬升为单发射持久化 Megakernel（Dense / Sparse MoE / 14-op GQA）
+fast_decode = tp.compile(
+    decoder_layer,
+    backend="stax",
+    options={"stax.megakernel": True, "stax.cudagraphs": True},
+)
+
+# 2. 白盒阶段检查点：任意阶段暂停、语义哈希比对、覆写决策并恢复编译
+with CheckpointSession(region_name="decode_layer", dump_dir="./ckpt") as sess:
+    out = fast_decode(x, *weights)
+print(sess.checkpoints["scheduled"].selections)
+```
+
+```bash
+# 3. 三层静态瓶颈分析（Schedule / TTGIR / SASS 与沐曦 HPCC LLIR）
+python3 -m tensorplay.compiler.backends.stax.analyze ./triton_cache --target auto
+
+# 4. 云边一体 .play v2 胖归档离线自验（CRC32 + 零拷贝 mmap + C11 ABI 契约）
+python3 -m tensorplay.export.play verify model_fat.play
+
+# 5. 自治优化门禁（8 类异构目标泛化校验）
+python3 -m tools.tp_opt gate-generalization
+```
+
+完整架构与接口说明见 [**docs/source/stax.md**](docs/source/stax.md)。
 
 ### 定义一个语言模型
 
@@ -717,6 +760,28 @@ trace = ActivationPatching(model).causal_trace(clean_ids, corrupted_ids, target_
 
 > [!NOTE]
 > 完整测试方法、数值精度容差、回归记录与硬件覆盖范围（Hopper `sm90`/Blackwell `sm100` 原生 FA3/FP8 及真实多卡集群实测需在对应硬件环境运行）详见 [`devdoc/upgrade_to_v2/status.md`](devdoc/upgrade_to_v2/status.md)。
+
+#### Stax Gen-3 云边一体实机基准（RTX 3090 · 沐曦 C550 · ARM64 NEON）
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/stax/stax-gen3-benchmarks-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/stax/stax-gen3-benchmarks-light.svg">
+    <img src="docs/images/stax/stax-gen3-benchmarks-light.svg" alt="Stax Gen-3 在 RTX 3090、沐曦 C550 与 ARM64 NEON 上的实机加速成绩" width="960">
+  </picture>
+</p>
+
+| 实机测试场景 | 硬件平台 | 实测性能 | 加速比与硬件验证 |
+| --- | --- | ---: | --- |
+| **真实 28 层 `Qwen3-0.6B` 解码 — Stax Mega 1L×28 BF16**（`pos=255`） | 沐曦 C550（64-lane HPCC） | **4.721 ms · 211.8 tok/s**（28 vs 392 次发射） | **快 10.84× vs Eager** · `spills=0`, `ld128=13`, `rel_err=3.38e-3` |
+| **真实 28 层 `Qwen3-0.6B` 解码 — Stax Paged-KV W4A16**（`pos=255`） | 沐曦 C550（64-lane HPCC） | **5.116 ms · 195.5 tok/s**（28 次发射） | **快 10.01× vs Eager** · `spills=0`, `ld128=9`, `rel_err=3.29e-3` |
+| **真实 28 层 `Qwen3-0.6B` 解码 — Stax Mega 4L×7 BF16**（`pos=255`） | 沐曦 C550（64-lane HPCC） | **6.797 ms · 147.1 tok/s**（仅 7 次发射） | **快 7.53× vs Eager** · 3 波/SM 自动准入 |
+| **28 层 `Qwen3-0.6B` 解码 — Stax Paged-KV W4A16**（`pos=255`） | NVIDIA RTX 3090（SM86） | **1.313 ms · 761.6 tok/s** | **快 9.56× vs Eager** · 跨桶共享池 `18.67 MB/桶` |
+| **`MiniCPM5-15B-A2.5B` 稀疏 MoE（`160E/Top16 + 共享专家`）— BF16 / W4A16** | 沐曦 C550（64-lane HPCC） | **188.8 us（570 GB/s）/ 178.4 us**（单次发射） | **快 23.27× / 24.63× vs Eager** · `spills=0`, `rel_err=3.55e-3` |
+| **真实 `Qwen3-0.6B` L0 批解码 `B=8` TC MLP** | 沐曦 C550（64-lane HPCC） | **78.2 us · 241.3 GB/s**（单次发射） | **快 5.29× vs Eager**（`B=1` BF16/W4A16/FP8：**3.87×–4.10×**） |
+| **Prefill 自调优 `fused_swiglu_gemm`（`Qwen3-0.6B/1.7B/4B`）** | NVIDIA RTX 3090（SM86） | 合并 `[BLOCK_N, BLOCK_K]` + `tl.trans` | 较 `cuBLASLt + Triton silu_and_mul` **快 1.05×–1.27×** |
+| **多 DSL 实机执行（`TileLang` + `CuTeDSL` 零拷贝 DLPack）** | RTX 3090 & 沐曦 C550 | `TileLang 0.1.15`（CUDA）与 `0.1.9+hpcc`（C550） | **零外部框架原生直跑**（`rel_err <= 6.45e-3`） |
+| **真实 `Qwen3-0.6B` L0 端侧 `Q4_0` + 零 Python C11 `.play v2`** | ARM64 NEON（`aarch64`） | **0.367 ms**（对比 FP32 `0.672 ms`）· **5.62 MB** | **快 1.83× · 体积缩 6.40× · `zero_copy_mmap=1` · `0.00e+00` 误差** |
 
 #### 沐曦 MetaX C550 全栈基准实测（HPCC 3.8.2.5，64 GB HBM2e，BF16）
 

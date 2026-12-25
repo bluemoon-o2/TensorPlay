@@ -43,6 +43,7 @@ TensorPlay compiles its entire CUDA C++20/kernel stack in-tree for **MetaX C550 
 | **`megaTrain` Fused CE + GQA `with_lse`** | `Qwen3-0.6B` eager 16K **19,948 tok/s**; `Qwen3-4B` full-param **3,742 tok/s (115.6 TF HFU)**; `Qwen3-8B` LoRA **132.3 TF HFU (49.0% peak)** | **-10.6 GB VRAM** on 151k-vocab models via native `_fused_ce_fwd`/`_bwd_inplace`; single-forward GQA FlashAttention backward (`0.00000` max diff, **1.19×** faster) |
 | **`megaRL` Closed-Loop GRPO** | End-to-end ARM64 C550 pass: `MegaInfer` rollout (16 trajs / 732 tok) → math reward (`0.375`) + GRPO advantage → `megaTrain` LoRA update (**512.5 ms**) | Zero Rust toolchain required on ARM64 via portable fallback; live LoRA adapter hot-served back into `MegaInfer` |
 | **Core Operators, FP8 & Multi-GPU** | **270.8 TF** FP16 GEMM · **193.9 TF** FP8 BlockWise `_scaled_mm` · **2.26×** faster SDPA · **1.47×** faster compiled RMSNorm · **43.91 GB/s** 2× MarsLink HCCL `all_reduce` | **24/24** backend validation pass; `--offload-compress` cuts `libp10.so` **10×** (`2.24 GB → 223.5 MB`); 2× C550 DDP & dual-GPU `VMMArena` verified |
+| **Stax Gen-3 Megakernels & Multi-DSL** | Real 28L `Qwen3-0.6B` decode **211.8 tok/s (10.84×)** BF16 / **195.5 tok/s (10.01×)** Paged-KV W4A16; `MiniCPM5-15B` 160E/Top-16 MoE **188.8 us (23.27×, 570 GB/s)** / **178.4 us (24.63×)** W4A16 | **23/23** Gen-3 suite pass on C550 + ARM64; 64-lane `num_warps=2` 128-bit `v8i16` loads, post-compile `n_regs` deadlock-free admission, `hcfatbin+llir` analyzer, live `TileLang 0.1.9+hpcc`, zero-Python C11 `.play v2` (`0.00e+00`) |
 
 ---
 
@@ -142,6 +143,23 @@ Checkpoint: real Moark model `hf-models/Qwen-Qwen3-0.6B` (28 layers, `H=1024`, 1
 | `Qwen3-8B` LoRA r=16 **Eager (no ckpt)** | 4,096 | **2,780 tok/s** | **89.7 TF pure MFU (33.2%)** | **45.08 GB** | Loss **`0.174 → 0.021`** | **93% / 379W** |
 | **`megaRL` Closed-Loop GRPO** (`Qwen3-0.6B`, ARM64) | 16 trajs | 732 tok / 12.7 s rollout | 512.5 ms LoRA update | Fits single card | `mean_reward=0.375`, `loss=5.5e-4`, LoRA export **PASS** | Verified |
 
+### 3. Stax Gen-3 Persistent Megakernels, Live `TileLang 0.1.9+hpcc` & ARM64 `.play v2` (C550)
+
+The full Stax Gen-3 compiler suite (`test/stax/test_stax_nextgen.py`, **23/23 passing in 48.2 s**) is verified end-to-end on real MetaX C550 (`Mars X203`, 104 SMs, `warp_size=64`, `131072 regs/SM`) + ARM64 (`aarch64`) silicon:
+
+- **64-lane warp-invariant geometry & zero-deadlock admission**: `_default_num_warps(target, 128)` automatically selects `num_warps=2` (`2×64 = 128` threads/CTA) on MetaX C550, unlocking **100% 128-bit `@llvm.htc.ldg.predicator.v8i16` weight loads** (`ld128=13, spills=0` on Qwen3-0.6B) and doubling SM wave residency; `_admit_and_launch_persistent_kernel` inspects actual post-compile `n_regs`/`shared` before first launch and re-verifies `ProgramDAG` joint residency so cooperative grid barriers never deadlock.
+- **Native HPCC binary audit & live multi-DSL**: `stax analyze` parses `hcfatbin+llir` directly (`@llvm.htc.ldg.*`, `@llvm.htc.barrier`, hardware `n_regs`/`n_spills`), and `TileLangKernelProvider` runs live `TileLang 0.1.9+hpcc` (`target="auto" -> hpcc`) BF16 GEMM and fused SwiGLU GEMM directly on TensorPlay tensors.
+
+| Stax Gen-3 Workload (Real C550 + ARM64 Silicon) | Latency / Throughput | Speedup vs Eager | Hardware Audit / Numerics |
+| --- | ---: | ---: | --- |
+| **Real 28L `Qwen3-0.6B` Decode — Stax Mega 1L×28 BF16** (`pos=255`) | **4.721 ms · 211.8 tok/s** | **10.84×** (28 vs 392 launches) | `ctas=416, warps=2, regs=198, spills=0, ld128=13, rel_err=3.38e-3` |
+| **Real 28L `Qwen3-0.6B` Decode — Stax Paged-KV W4A16** (`pos=255`) | **5.116 ms · 195.5 tok/s** | **10.01×** (28 launches) | `ctas=416, warps=2, regs=160, spills=0, ld128=9, rel_err=3.29e-3` |
+| **Real 28L `Qwen3-0.6B` Decode — Stax Mega 4L×7 BF16** (`pos=255`) | **6.797 ms · 147.1 tok/s** | **7.53×** (only 7 launches) | `ctas=312, warps=2, 3 waves/SM` auto-admitted |
+| **Real `Qwen3-0.6B` L0 Decode MLP (`B=1` BF16 / W4A16 / FP8 / `B=8` TC)** | **87.7 / 90.1 / 92.8 / 78.2 us** | **4.10× / 3.99× / 3.87× / 5.29×** | Up to **241.3 GB/s** on single-layer L0 (`H=1024, I=3072`) |
+| **`MiniCPM5-15B-A2.5B` Sparse MoE (`160E/Top16 + Shared`) — BF16 / W4A16** | **188.8 us / 178.4 us** (1 launch) | **23.27× / 24.63×** | **570.0 GB/s** BF16 · `spills=0` (both) · `rel_err=3.55e-3` |
+| **Live `TileLang 0.1.9+hpcc` & `fused_swiglu_gemm`** (`M=1024`) | Native `hpcc` execution | Verified end-to-end | `rel_err=6.45e-3`, zero external framework imports |
+| **ARM64 NEON Edge `Q4_0` + Zero-Python C11 `.play v2`** (`Qwen3-0.6B` L0) | **0.367 ms** (vs `0.672 ms` FP32) | **1.83× · 6.40× smaller** | `5.62 MB`, `zero_copy_mmap=1`, bit-exact **`0.00e+00`** diff |
+
 ---
 
 ## Operator, Compiler & Multi-GPU Benchmarks (C550)
@@ -176,7 +194,7 @@ Measured on the same MetaX C550 (`Mars X203`, `aarch64`, HPCC 3.8.2.5, `allow_tf
 | **Transformers Attention** | Native FlashAttention v2 (`libhcFlashAttn.so` / `SdpaMetax.cpp`): FP16/BF16 forward & backward, zero-copy BHSD/BSHD, GQA/MQA single-forward `with_lse` backward, causal, softcap, sliding window, ALiBi, packed varlen `mha_varlen_fwd`, and dedicated split-KV paged decode `mha_fwd_kvcache` (`block_table` + `seqused_k`); falls back to `SdpaComposed.cpp` for FP32 or SDKs without `FlashAttn` |
 | **Grouped GEMM & Quantized GEMM** | Zero-copy `libhctlassEx.so` (`GroupedGemmMetax.cpp` / `hctlassExGroupGemmBasic`) for MoE stacks + 64-wave `QuantGemmKernels.cu` (INT8/INT4 weight-only & W8A8 rescale); falls back to `GroupedGemmFallback.cpp` on SDKs without `tlassEx` |
 | **Convolution** | Shared v7/v8 kernels against `hcdnn`/`mcdnn` (`CudnnFrontendCompat.h` with cached automatic fallback to TF32-aware autotuned descriptor path) |
-| **Graph Compilation (`stax`)** | `tp.compile` lowers through MetaX's 64-lane Triton backend (`hpcc` / `maca` heuristics in `stax/runtime/triton_heuristics.py`), auto-populating `HPCC_PATH=/opt/hpcc` when present and reading `.hcfatbin` / `.mcfatbin` images |
+| **Graph Compilation (`stax` Gen-3)** | `tp.compile` lowers through MetaX's 64-lane Triton backend (`hpcc`/`maca` heuristics, auto-populating `HPCC_PATH=/opt/hpcc`) and live `TileLang 0.1.9+hpcc`; supports automatic persistent megakernel elevation (`stax.megakernel=True`), post-compile `n_regs` deadlock-free residency admission, `num_warps=2` 128-bit `v8i16` loads, and `hcfatbin+llir` static analysis |
 | **CUDA Graph Capture & Replay** | Full capture, instantiate, replay, and device-side decode self-loop (`MegaInfer` captures 9/9 buckets up to `B=256`); conditional nodes (CUDA ≥ 12.4) are cleanly version-gated |
 | **Multi-GPU Collectives** | `ProcessGroupNCCL` backed by `libhccl.so` (HPCC 2.16.5) or `libmccl.so` (MACA) when `USE_NCCL=ON`: `all_reduce`, `all_gather`, `reduce_scatter`, `all_to_all`, `hcclCommSplit`, `hcclMemAlloc`/`Free`, P2P `send`/`recv`, and `DistributedDataParallel` |
 | **Virtual Memory & IPC** | CUDA VMM (`TP_CUDA_ALLOC_CONF=expandable_segments:True`, 2 MiB granularity `tp.cuda.VMMArena`) and Linux cross-process CUDA tensor & event IPC (`CUDAIPC.cpp`, `CUDAIPCSignals.cu`) |

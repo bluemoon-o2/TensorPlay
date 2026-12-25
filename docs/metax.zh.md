@@ -43,6 +43,7 @@ TensorPlay 采用**树内零分叉集成（`-DUSE_METAX=ON`）**，将完整的 
 | **`megaTrain` 融合 CE + GQA `with_lse`** | `Qwen3-0.6B` 无 ckpt 16K **19,948 tok/s**；`Qwen3-4B` 全参 **3,742 tok/s（115.6 TF HFU）**；`Qwen3-8B` LoRA **132.3 TF HFU（49.0% 峰值）** | 151k 词表下原生 `_fused_ce_fwd`/`_bwd_inplace` 直省 **~10.6 GB 峰值显存**；GQA 单次前向反向（误差 `0.00000`，提速 **1.19×**） |
 | **`megaRL` GRPO 全闭环** | ARM64 C550 端到端通过：`MegaInfer` 采样（16 轨迹 / 732 tok）→ 数学验证（`0.375`）+ GRPO 优势 → `megaTrain` LoRA 策略更新（**512.5 ms**） | 内置可移植纯 Python 回退层，无 Rust 工具链开箱即用；导出适配器可直接热加载至 `MegaInfer` |
 | **核心算子、FP8 与多卡互联** | **270.8 TF** FP16 GEMM · **193.9 TF** FP8 块级 `_scaled_mm` · SDPA 快 **2.26×** · 编译 RMSNorm 快 **1.47×** · 2× MarsLink HCCL `all_reduce` **43.91 GB/s** | **24/24** 后端验收全绿；`--offload-compress` 将 `libp10.so` 压缩 **10×**（`2.24 GB → 223.5 MB`）；2× C550 DDP 与双卡 `VMMArena` 验证通过 |
+| **Stax Gen-3 持久化 Megakernel 与多 DSL** | 真实 28 层 `Qwen3-0.6B` 解码 **211.8 tok/s（10.84×）** BF16 / **195.5 tok/s（10.01×）** Paged-KV W4A16；`MiniCPM5-15B` 160 专家 Top-16 MoE **188.8 us（23.27×，570 GB/s）** / **178.4 us（24.63×）** W4A16 | C550 + ARM64 实机 **23/23** 全绿；64-lane `num_warps=2` 128-bit `v8i16` 满宽加载、编译后 `n_regs` 防死锁准入、`hcfatbin+llir` 静态分析、`TileLang 0.1.9+hpcc` 实机直跑、ARM64 零 Python C11 `.play v2`（`0.00e+00`） |
 
 ---
 
@@ -142,6 +143,23 @@ print(tp.cuda.get_device_name(0), tp.version.metax_stack, tp.version.metax)
 | `Qwen3-8B` LoRA r=16 **Eager（无 ckpt）** | 4,096 | **2,780 tok/s** | **89.7 TF 纯 MFU (33.2%)** | **45.08 GB** | Loss **`0.174 → 0.021`** | **93% / 379W** |
 | **`megaRL` GRPO 全闭环**（`Qwen3-0.6B`，ARM64） | 16 轨迹 | 732 tok / 12.7 s 采样 | 512.5 ms LoRA 更新 | 单卡轻松运行 | `mean_reward=0.375`, `loss=5.5e-4`, 导出 LoRA **PASS** | 验证通过 |
 
+### 3. Stax Gen-3 持久化 Megakernel、`TileLang 0.1.9+hpcc` 与 ARM64 `.play v2` 实机闭环（C550）
+
+完整 Stax Gen-3 套件（`test/stax/test_stax_nextgen.py`，**23/23 全部通过，48.2 s**）已在真实沐曦 C550（`Mars X203`，104 SM，`warp_size=64`，`131072 regs/SM`）+ ARM64（`aarch64`）实机上端到端验证：
+
+- **64-lane 满宽向量化与编译后防死锁准入**：`_default_num_warps(target, 128)` 在 C550 上自动选用 `num_warps=2`（`2×64 = 128` 线程/CTA），解锁 **100% 128-bit `@llvm.htc.ldg.predicator.v8i16` 满宽加载**（`Qwen3-0.6B` `ld128=13, spills=0`）并翻倍 SM 驻留波次；`_admit_and_launch_persistent_kernel` 在首次启动前读取实编 `n_regs`/`shared` 并经 `ProgramDAG` 重验，彻底杜绝协作网格屏障死锁。
+- **HPCC 二进制静态分析与多 DSL 直跑**：`stax analyze` 原生解析 `hcfatbin+llir`（`@llvm.htc.ldg.*`、`@llvm.htc.barrier` 与硬件 `n_regs`/`n_spills`），`TileLangKernelProvider` 原生驱动 `TileLang 0.1.9+hpcc`（`target="auto" -> hpcc`）直接在 TensorPlay 张量上运行 BF16 GEMM 与融合 SwiGLU。
+
+| Stax Gen-3 实机测试项（C550 + ARM64） | 实测延迟 / 吞吐 | 相对 Eager 加速 | 硬件审计与精度验证 |
+| --- | ---: | ---: | --- |
+| **真实 28 层 `Qwen3-0.6B` 解码 — Stax Mega 1L×28 BF16**（`pos=255`） | **4.721 ms · 211.8 tok/s** | **快 10.84×**（28 vs 392 次发射） | `ctas=416, warps=2, regs=198, spills=0, ld128=13, rel_err=3.38e-3` |
+| **真实 28 层 `Qwen3-0.6B` 解码 — Stax Paged-KV W4A16**（`pos=255`） | **5.116 ms · 195.5 tok/s** | **快 10.01×**（28 次发射） | `ctas=416, warps=2, regs=160, spills=0, ld128=9, rel_err=3.29e-3` |
+| **真实 28 层 `Qwen3-0.6B` 解码 — Stax Mega 4L×7 BF16**（`pos=255`） | **6.797 ms · 147.1 tok/s** | **快 7.53×**（仅 7 次发射） | `ctas=312, warps=2, 3 波/SM` 自动准入 |
+| **真实 `Qwen3-0.6B` L0 解码 MLP（`B=1` BF16 / W4A16 / FP8 / `B=8` TC）** | **87.7 / 90.1 / 92.8 / 78.2 us** | **4.10× / 3.99× / 3.87× / 5.29×** | 单层最高 **241.3 GB/s**（`H=1024, I=3072`） |
+| **`MiniCPM5-15B-A2.5B` 稀疏 MoE（`160E/Top16 + 共享专家`）— BF16 / W4A16** | **188.8 us / 178.4 us**（单发射） | **快 23.27× / 24.63×** | BF16 **570.0 GB/s** · 均 **`spills=0`** · `rel_err=3.55e-3` |
+| **实机 `TileLang 0.1.9+hpcc` 与 `fused_swiglu_gemm`**（`M=1024`） | 原生 `hpcc` 后端执行 | 端到端通过 | `rel_err=6.45e-3`，零外部框架依赖 |
+| **ARM64 NEON 端侧 `Q4_0` + 零 Python C11 `.play v2`**（`Qwen3-0.6B` L0） | **0.367 ms**（FP32 `0.672 ms`） | **快 1.83× · 体积缩 6.40×** | `5.62 MB`，`zero_copy_mmap=1`，**位精确 `0.00e+00`** |
+
 ---
 
 ## 核心算子、编译器与多卡实测（C550）
@@ -176,7 +194,7 @@ print(tp.cuda.get_device_name(0), tp.version.metax_stack, tp.version.metax)
 | **Transformers 注意力** | 原生 FlashAttention v2（`libhcFlashAttn.so` / `SdpaMetax.cpp`）：FP16/BF16 前反向、零拷贝 BHSD/BSHD、GQA/MQA 单次前向 `with_lse` 反向、causal、softcap、滑动窗口、ALiBi、变长 `mha_varlen_fwd` 及专用分页 split-KV 解码 `mha_fwd_kvcache`；FP32 自动回退 `SdpaComposed.cpp` |
 | **Grouped GEMM 与量化 GEMM** | 零拷贝 `libhctlassEx.so`（`GroupedGemmMetax.cpp`）加速 MoE 分组矩阵乘 + 64-wave `QuantGemmKernels.cu`（INT8/INT4 仅权重量化与 W8A8） |
 | **卷积与归一化** | 共享 v7/v8 内核对接 `hcdnn`/`mcdnn`（`CudnnFrontendCompat.h` 自动缓存回退至 TF32 自调优描述符路径） |
-| **图编译（`stax`）** | `tp.compile` 对接沐曦 64-lane Triton 后端（`hpcc` / `maca` 启发式），未设置 `HPCC_PATH` 时自动识别 `/opt/hpcc`，直接加载 `.hcfatbin` / `.mcfatbin` |
+| **图编译（`stax` Gen-3）** | `tp.compile` 对接沐曦 64-lane Triton 后端（自动设置 `HPCC_PATH=/opt/hpcc`）与实机 `TileLang 0.1.9+hpcc`；支持自动持久化 Megakernel 抬升（`stax.megakernel=True`）、编译后 `n_regs` 防死锁准入、`num_warps=2` 128-bit `v8i16` 加载与 `hcfatbin+llir` 静态分析 |
 | **CUDA Graph 捕获与回放** | 支持完整捕获、实例化、回放及设备端自循环解码（`MegaInfer` 实测 `B=1..256` 9/9 桶 0 失败）；CUDA ≥ 12.4 条件节点按版本门控拒绝 |
 | **多卡集合通信** | `USE_NCCL=ON` 时 `ProcessGroupNCCL` 链接 `libhccl.so`（HPCC 2.16.5）或 `libmccl.so`（MACA），支持 `all_reduce` / `all_gather` / `reduce_scatter` / `all_to_all` / `hcclCommSplit` / `hcclMemAlloc` / P2P 与 `DistributedDataParallel` |
 | **虚拟显存与跨进程 IPC** | 支持 2 MiB 粒度 CUDA VMM（`expandable_segments:True`、`tp.cuda.VMMArena`）及 Linux 跨进程张量/事件 IPC |
