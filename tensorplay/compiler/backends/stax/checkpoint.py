@@ -247,6 +247,63 @@ class StageCheckpoint:
             "selection_deltas": selection_deltas,
         }
 
+    def with_override(
+        self,
+        *,
+        selection_overrides: Mapping[str, str] | None = None,
+        numerical_contract: NumericalContract | None = None,
+        metadata_updates: Mapping[str, Any] | None = None,
+        reason: str = "checkpoint_override",
+    ) -> StageCheckpoint:
+        """Return a derived checkpoint carrying explicit overrides and parent lineage."""
+        overrides = dict(selection_overrides or {})
+        existing: dict[str, StageSelectionDecision] = {
+            s.selection_point: s for s in self.selections
+        }
+        updated_sels: list[StageSelectionDecision] = []
+        seen: set[str] = set()
+        for s in self.selections:
+            seen.add(s.selection_point)
+            if s.selection_point in overrides:
+                updated_sels.append(
+                    StageSelectionDecision(
+                        stage=s.stage,
+                        selection_point=s.selection_point,
+                        chosen=overrides[s.selection_point],
+                        candidates=s.candidates,
+                        reason=f"overridden:{reason}",
+                        overridden=True,
+                    )
+                )
+            else:
+                updated_sels.append(s)
+        for pt, chosen in sorted(overrides.items()):
+            if pt not in seen:
+                updated_sels.append(
+                    StageSelectionDecision(
+                        stage=self.stage,
+                        selection_point=pt,
+                        chosen=chosen,
+                        candidates=(chosen,),
+                        reason=f"overridden:{reason}",
+                        overridden=True,
+                    )
+                )
+        new_meta = dict(self.metadata)
+        if metadata_updates:
+            new_meta.update(metadata_updates)
+        return StageCheckpoint(
+            stage=self.stage,
+            region_name=self.region_name,
+            target_name=self.target_name,
+            nodes=self.nodes,
+            numerical_contract=numerical_contract or self.numerical_contract,
+            selections=tuple(updated_sels),
+            parent_hash=self.semantic_hash,
+            metadata=new_meta,
+            generated_source=self.generated_source,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": CHECKPOINT_SCHEMA,
@@ -339,18 +396,68 @@ class CheckpointSession:
         stop_after: str | None = None,
         decisions: Mapping[str, str] | None = None,
         numerical_contract: NumericalContract | None = None,
+        resume_from: StageCheckpoint | str | Path | None = None,
     ) -> None:
         if stop_after is not None and stop_after not in STAGES:
             raise ValueError(f"invalid stop_after stage {stop_after!r}")
-        self.region_name = region_name
-        self.target_name = target_name
+        resumed: StageCheckpoint | None = None
+        if resume_from is not None:
+            resumed = (
+                resume_from
+                if isinstance(resume_from, StageCheckpoint)
+                else StageCheckpoint.load(resume_from)
+            )
+            ver = resumed.verify()
+            if not ver["ok"]:
+                raise ValueError(f"cannot resume from corrupted checkpoint: {ver['errors']}")
+        self.region_name = resumed.region_name if resumed is not None and region_name == "region" else region_name
+        self.target_name = resumed.target_name if resumed is not None and target_name == "auto" else target_name
         self.dump_dir = Path(dump_dir) if dump_dir is not None else None
         self.stop_after = stop_after
-        self.decisions = dict(decisions or {})
-        self.numerical_contract = numerical_contract or NumericalContract()
+        merged_decisions: dict[str, str] = {}
+        if resumed is not None:
+            for sel in resumed.selections:
+                if sel.overridden:
+                    merged_decisions[sel.selection_point] = sel.chosen
+        if decisions:
+            merged_decisions.update(decisions)
+        self.decisions = merged_decisions
+        self.numerical_contract = (
+            numerical_contract
+            if numerical_contract is not None
+            else (resumed.numerical_contract if resumed is not None else NumericalContract())
+        )
+        self.resumed_from: StageCheckpoint | None = resumed
         self.checkpoints: dict[str, StageCheckpoint] = {}
-        self._last_hash: str | None = None
+        self._last_hash: str | None = resumed.semantic_hash if resumed is not None else None
+        if resumed is not None:
+            self.checkpoints[resumed.stage] = resumed
         self._prev: CheckpointSession | None = None
+
+    def stage_already_completed(self, stage: str) -> bool:
+        """Return True when ``stage`` is at or before the resumed checkpoint stage."""
+        if self.resumed_from is None:
+            return False
+        return STAGES.index(stage) <= STAGES.index(self.resumed_from.stage)
+
+    @classmethod
+    def resume(
+        cls,
+        checkpoint: StageCheckpoint | str | Path,
+        *,
+        decisions: Mapping[str, str] | None = None,
+        dump_dir: str | Path | None = None,
+        stop_after: str | None = None,
+        numerical_contract: NumericalContract | None = None,
+    ) -> CheckpointSession:
+        """Open a new ``CheckpointSession`` continuing from ``checkpoint``."""
+        return cls(
+            resume_from=checkpoint,
+            decisions=decisions,
+            dump_dir=dump_dir,
+            stop_after=stop_after,
+            numerical_contract=numerical_contract,
+        )
 
     def __enter__(self) -> CheckpointSession:
         self._prev = CheckpointSession._active
@@ -403,14 +510,24 @@ class CheckpointSession:
         generated_source: str | None = None,
         target_name: str | None = None,
     ) -> StageCheckpoint:
+        merged_sels: list[StageSelectionDecision] = []
+        prior = self.checkpoints.get(stage)
+        if prior is not None:
+            merged_sels.extend(prior.selections)
+        seen_pts = {s.selection_point for s in merged_sels}
+        for s in selections:
+            if s.selection_point not in seen_pts:
+                merged_sels.append(s)
+                seen_pts.add(s.selection_point)
+        parent = prior.parent_hash if prior is not None else self._last_hash
         ckpt = StageCheckpoint(
             stage=stage,
             region_name=self.region_name,
             target_name=target_name or self.target_name,
             nodes=tuple(dict(n) for n in nodes),
             numerical_contract=self.numerical_contract,
-            selections=tuple(selections),
-            parent_hash=self._last_hash,
+            selections=tuple(merged_sels),
+            parent_hash=parent,
             metadata=dict(metadata or {}),
             generated_source=generated_source,
         )

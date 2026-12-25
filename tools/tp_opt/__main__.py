@@ -8,7 +8,9 @@ import sys
 from typing import Any
 
 from .gates import run_generalization_gate, run_redline_gate
+from .runner import CandidateVariant, run_autonomous_opt_loop
 from .state import OptStateMachine
+from .worktree import FileGpuLease, GitWorktreeSandbox
 
 
 CLI_SCHEMA = "tensorplay.cli/v1"

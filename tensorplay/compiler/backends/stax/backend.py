@@ -132,8 +132,15 @@ def stax(
     cudagraphs_requested = resolved.get("stax.cudagraphs", False)
     use_megakernel = resolved.get("stax.megakernel", False)
     if use_megakernel:
+        from .checkpoint import CheckpointSession, snapshot_graph_module_nodes
         from .programs.pattern_elevation import try_elevate_megakernel
 
+        ckpt_pre = CheckpointSession.current()
+        if ckpt_pre is not None and not ckpt_pre.stage_already_completed("captured"):
+            ckpt_pre.record(
+                "captured",
+                nodes=snapshot_graph_module_nodes(graph_module),
+            )
         training = any(
             isinstance(x, tp.Tensor) and x.requires_grad and not tp.is_inference_mode_enabled()
             for x in example_inputs
@@ -474,7 +481,7 @@ def _lower_stax_region(
 
         ckpt_session = CheckpointSession.current()
         if graph is not None:
-            if ckpt_session is not None:
+            if ckpt_session is not None and not ckpt_session.stage_already_completed("captured"):
                 ckpt_session.record(
                     "captured",
                     nodes=snapshot_graph_module_nodes(graph_module),

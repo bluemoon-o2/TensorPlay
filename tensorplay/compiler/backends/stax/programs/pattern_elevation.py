@@ -21,7 +21,50 @@ from ..checkpoint import CheckpointSession, StageSelectionDecision
 from ..runtime import triton_compat
 from ..target_registry import detect_active_target
 from .megakernel_codegen import PersistentDecodeMLP, fused_swiglu_gemm
+from .moe_megakernel import MoELayerConfig, PersistentDecodeMoELayer
 from .quant_megakernel import PersistentBatchedDecodeMLP
+from .transformer_megakernel import (
+    PersistentDecodeTransformerLayer,
+    TransformerLayerConfig,
+)
+
+
+@dataclass(frozen=True)
+class MatchedMoEBlock:
+    """Extracted placeholder indices and geometry for a Sparse MoE decode block."""
+
+    x_idx: int
+    w_router_idx: int
+    w_gu_experts_idx: int
+    w_dn_experts_idx: int
+    rms_w_idx: int | None
+    w_gu_shared_idx: int | None
+    w_dn_shared_idx: int | None
+    config: MoELayerConfig
+    has_rmsnorm: bool
+    has_residual: bool
+    single_output: bool
+
+
+@dataclass(frozen=True)
+class MatchedTransformerLayer:
+    """Extracted placeholder indices and geometry for a GQA Transformer decoder layer."""
+
+    x_idx: int
+    norm1_w_idx: int
+    w_qkv_idx: int
+    cos_idx: int
+    sin_idx: int
+    k_cache_idx: int
+    v_cache_idx: int
+    w_o_idx: int
+    norm2_w_idx: int
+    w_gu_idx: int
+    w_dn_idx: int
+    pos_idx: int | None
+    config: TransformerLayerConfig
+    single_output: bool
+    num_outputs: int = 1
 
 
 @dataclass(frozen=True)
@@ -311,6 +354,322 @@ def match_swiglu_graph_module(
     )
 
 
+def match_moe_graph_module(
+    graph_module: Any,
+    example_inputs: list[Any],
+) -> MatchedMoEBlock | None:
+    """Detect a Sparse MoE decode block (Router -> Softmax -> Top-K -> Routed SwiGLU Experts)."""
+    graph = getattr(graph_module, "graph", None)
+    if graph is None:
+        return None
+    nodes = list(graph.nodes)
+    if not nodes:
+        return None
+    placeholders = [n for n in nodes if getattr(n, "op", None) == "placeholder"]
+    placeholder_index = {n: i for i, n in enumerate(placeholders)}
+    if len(placeholders) > len(example_inputs):
+        return None
+
+    out_node = nodes[-1]
+    if getattr(out_node, "op", None) != "output" or not out_node.args:
+        return None
+    raw_out = out_node.args[0]
+    single_output = not isinstance(raw_out, tuple)
+    num_outputs = 1 if single_output else len(raw_out)
+    # Functionalized in-place KV cache writes yield either 3 outputs
+    # (out, k_cache_mut, v_cache_mut) or 6 outputs
+    # (out, pos, k_rot, v_cur, k_cache_mut, v_cache_mut).
+    if num_outputs not in (1, 3, 6):
+        return None
+
+    # Find topk(softmax(linear(x_or_rms, w_router)), K)
+    topk_nodes = [n for n in nodes if _is_op(n, "topk.default", "topk")]
+    softmax_nodes = [
+        n for n in nodes if _is_op(n, "softmax.default", "softmax.int", "_softmax.default", "softmax")
+    ]
+    if not topk_nodes or not softmax_nodes:
+        return None
+
+    topk_node = topk_nodes[0]
+    if len(topk_node.args) < 2 or not isinstance(topk_node.args[1], int):
+        return None
+    top_k = int(topk_node.args[1])
+
+    # Identify 3D expert weight banks [E, 2*I_moe, H] and [E, H, I_moe].
+    w_gu_exp_idx: int | None = None
+    w_dn_exp_idx: int | None = None
+    for idx, val in enumerate(example_inputs):
+        if isinstance(val, tp.Tensor) and val.ndim == 3 and val.dtype == tp.bfloat16:
+            # Candidate expert bank
+            if w_gu_exp_idx is None:
+                w_gu_exp_idx = idx
+            elif w_dn_exp_idx is None:
+                w_dn_exp_idx = idx
+    if w_gu_exp_idx is None or w_dn_exp_idx is None:
+        return None
+    gu_e = example_inputs[w_gu_exp_idx]
+    dn_e = example_inputs[w_dn_exp_idx]
+    # Normalize ordering if down_proj appeared before gate_up_proj.
+    if (
+        int(gu_e.shape[0]) == int(dn_e.shape[0])
+        and int(gu_e.shape[1]) == int(dn_e.shape[2])
+        and int(dn_e.shape[1]) == 2 * int(gu_e.shape[2])
+    ):
+        w_gu_exp_idx, w_dn_exp_idx = w_dn_exp_idx, w_gu_exp_idx
+        gu_e, dn_e = dn_e, gu_e
+    E = int(gu_e.shape[0])
+    two_im, H = int(gu_e.shape[1]), int(gu_e.shape[2])
+    if (
+        int(dn_e.shape[0]) != E
+        or two_im % 2 != 0
+        or int(dn_e.shape[1]) != H
+        or int(dn_e.shape[2]) != two_im // 2
+    ):
+        return None
+    I_moe = two_im // 2
+    if top_k <= 0 or top_k > E:
+        return None
+
+    # Locate router weight [E, H] used in a linear op feeding softmax.
+    w_router_idx: int | None = None
+    x_idx: int | None = None
+    rms_w_idx: int | None = None
+    has_rmsnorm = False
+    eps = 1e-6
+    for node in nodes:
+        if _is_op(node, "linear.default", "linear") and len(node.args) >= 2:
+            w_arg = node.args[1]
+            if w_arg in placeholder_index:
+                wi = placeholder_index[w_arg]
+                wv = example_inputs[wi]
+                if (
+                    isinstance(wv, tp.Tensor)
+                    and wv.ndim == 2
+                    and int(wv.shape[0]) == E
+                    and int(wv.shape[1]) == H
+                ):
+                    w_router_idx = wi
+                    inp = node.args[0]
+                    if inp in placeholder_index:
+                        x_idx = placeholder_index[inp]
+                    else:
+                        rm = _match_rmsnorm(inp, placeholder_index)
+                        if rm is not None:
+                            x_node, rms_w_idx, eps = rm
+                            x_idx = placeholder_index[x_node]
+                            has_rmsnorm = True
+                    break
+    if w_router_idx is None or x_idx is None:
+        return None
+    x_val = example_inputs[x_idx]
+    if not isinstance(x_val, tp.Tensor) or x_val.ndim != 2 or int(x_val.shape[1]) != H:
+        return None
+
+    # Optional shared expert weights [2*I_sh, H] and [H, I_sh].
+    w_gu_sh_idx: int | None = None
+    w_dn_sh_idx: int | None = None
+    I_sh = 0
+    used_2d = {x_idx, w_router_idx}
+    cand_2d = [
+        i
+        for i, v in enumerate(example_inputs)
+        if i not in used_2d and isinstance(v, tp.Tensor) and v.ndim == 2 and v.dtype == tp.bfloat16
+    ]
+    for i in cand_2d:
+        vi = example_inputs[i]
+        if int(vi.shape[1]) == H and int(vi.shape[0]) % 2 == 0:
+            inter_c = int(vi.shape[0]) // 2
+            for j in cand_2d:
+                if j == i:
+                    continue
+                vj = example_inputs[j]
+                if int(vj.shape[0]) == H and int(vj.shape[1]) == inter_c:
+                    w_gu_sh_idx, w_dn_sh_idx, I_sh = i, j, inter_c
+                    break
+            if w_gu_sh_idx is not None:
+                break
+
+    # Detect trailing residual add with x.
+    root = raw_out[0] if isinstance(raw_out, tuple) else raw_out
+    cur = root
+    if _is_op(cur, "to.dtype", "to") and cur.args:
+        cur = cur.args[0]
+    has_residual = False
+    if _is_op(cur, "add.Tensor", "add") and len(cur.args) == 2:
+        for side in cur.args:
+            s_raw = side.args[0] if (_is_op(side, "to.dtype", "to") and side.args) else side
+            if s_raw in placeholder_index and placeholder_index[s_raw] == x_idx:
+                has_residual = True
+                break
+
+    return MatchedMoEBlock(
+        x_idx=x_idx,
+        w_router_idx=w_router_idx,
+        w_gu_experts_idx=w_gu_exp_idx,
+        w_dn_experts_idx=w_dn_exp_idx,
+        rms_w_idx=rms_w_idx,
+        w_gu_shared_idx=w_gu_sh_idx,
+        w_dn_shared_idx=w_dn_sh_idx,
+        config=MoELayerConfig(
+            hidden_size=H,
+            moe_intermediate_size=I_moe,
+            num_experts=E,
+            top_k=top_k,
+            shared_intermediate_size=I_sh,
+            eps=eps,
+        ),
+        has_rmsnorm=has_rmsnorm,
+        has_residual=has_residual,
+        single_output=single_output,
+    )
+
+
+def match_transformer_layer_graph_module(
+    graph_module: Any,
+    example_inputs: list[Any],
+) -> MatchedTransformerLayer | None:
+    """Detect a 14-op GQA Transformer Decoder Layer for single-launch decode elevation."""
+    graph = getattr(graph_module, "graph", None)
+    if graph is None:
+        return None
+    nodes = list(graph.nodes)
+    if not nodes:
+        return None
+    placeholders = [n for n in nodes if getattr(n, "op", None) == "placeholder"]
+    placeholder_index = {n: i for i, n in enumerate(placeholders)}
+    if len(placeholders) > len(example_inputs):
+        return None
+    out_node = nodes[-1]
+    if getattr(out_node, "op", None) != "output" or not out_node.args:
+        return None
+    raw_out = out_node.args[0]
+    single_output = not isinstance(raw_out, tuple)
+    num_outputs = 1 if single_output else len(raw_out)
+    # Functionalized in-place KV cache writes yield either 3 outputs
+    # (out, k_cache_mut, v_cache_mut) or 6 outputs
+    # (out, pos, k_rot, v_cur, k_cache_mut, v_cache_mut).
+    if num_outputs not in (1, 3, 6):
+        return None
+
+    # Require attention softmax + 2 RMSNorm rsqrt + at least 4 linear projections.
+    has_softmax = any(
+        _is_op(n, "softmax.default", "softmax.int", "_softmax.default", "softmax")
+        for n in nodes
+    )
+    rsqrt_count = sum(1 for n in nodes if _is_op(n, "rsqrt.default", "rsqrt"))
+    linears = [n for n in nodes if _is_op(n, "linear.default", "linear") and len(n.args) >= 2]
+    if not has_softmax or rsqrt_count < 2 or len(linears) < 4:
+        return None
+
+    # Identify 3D KV caches [max_seq, Hkv, D].
+    kv_indices = [
+        i
+        for i, v in enumerate(example_inputs)
+        if isinstance(v, tp.Tensor) and v.ndim == 3 and v.dtype == tp.bfloat16
+    ]
+    if len(kv_indices) < 2:
+        return None
+    k_idx, v_idx = kv_indices[0], kv_indices[1]
+    kc, vc = example_inputs[k_idx], example_inputs[v_idx]
+    if tuple(kc.shape) != tuple(vc.shape):
+        return None
+    Hkv, D = int(kc.shape[1]), int(kc.shape[2])
+    if D <= 0 or (D & (D - 1)) != 0:
+        return None
+
+    # Identify cos/sin [D//2] and norm1/norm2 [H].
+    half_d = D // 2
+    rope_1d = [
+        i
+        for i, v in enumerate(example_inputs)
+        if isinstance(v, tp.Tensor) and v.ndim == 1 and int(v.shape[0]) == half_d
+    ]
+    if len(rope_1d) < 2:
+        return None
+    cos_idx, sin_idx = rope_1d[0], rope_1d[1]
+
+    # Collect linear weight placeholder indices in topological order: QKV, O, GateUp, Down.
+    lin_w_indices: list[int] = []
+    for ln in linears:
+        wa = ln.args[1]
+        if wa in placeholder_index:
+            lin_w_indices.append(placeholder_index[wa])
+    if len(lin_w_indices) < 4:
+        return None
+    w_qkv_idx, w_o_idx, w_gu_idx, w_dn_idx = lin_w_indices[:4]
+    wqkv = example_inputs[w_qkv_idx]
+    wo = example_inputs[w_o_idx]
+    wgu = example_inputs[w_gu_idx]
+    wdn = example_inputs[w_dn_idx]
+    if not all(isinstance(t, tp.Tensor) and t.ndim == 2 for t in (wqkv, wo, wgu, wdn)):
+        return None
+    H = int(wqkv.shape[1])
+    q_dim = int(wo.shape[1])
+    if q_dim % D != 0:
+        return None
+    Hq = q_dim // D
+    if (
+        int(wqkv.shape[0]) != (Hq + 2 * Hkv) * D
+        or int(wo.shape[0]) != H
+        or int(wgu.shape[1]) != H
+        or int(wgu.shape[0]) % 2 != 0
+    ):
+        return None
+    I = int(wgu.shape[0]) // 2
+    if int(wdn.shape[0]) != H or int(wdn.shape[1]) != I or Hq % Hkv != 0:
+        return None
+
+    norm_1d = [
+        i
+        for i, v in enumerate(example_inputs)
+        if isinstance(v, tp.Tensor)
+        and v.ndim == 1
+        and int(v.shape[0]) == H
+        and i not in (cos_idx, sin_idx)
+    ]
+    if len(norm_1d) < 2:
+        return None
+    n1_idx, n2_idx = norm_1d[0], norm_1d[1]
+
+    x_cands = [
+        i
+        for i, v in enumerate(example_inputs)
+        if isinstance(v, tp.Tensor)
+        and v.ndim == 2
+        and int(v.shape[1]) == H
+        and i not in (w_qkv_idx, w_o_idx, w_gu_idx, w_dn_idx)
+    ]
+    if not x_cands:
+        return None
+    x_idx = x_cands[0]
+
+    pos_idx = next((i for i, v in enumerate(example_inputs) if isinstance(v, int)), None)
+
+    return MatchedTransformerLayer(
+        x_idx=x_idx,
+        norm1_w_idx=n1_idx,
+        w_qkv_idx=w_qkv_idx,
+        cos_idx=cos_idx,
+        sin_idx=sin_idx,
+        k_cache_idx=k_idx,
+        v_cache_idx=v_idx,
+        w_o_idx=w_o_idx,
+        norm2_w_idx=n2_idx,
+        w_gu_idx=w_gu_idx,
+        w_dn_idx=w_dn_idx,
+        pos_idx=pos_idx,
+        config=TransformerLayerConfig(
+            hidden_size=H,
+            num_q_heads=Hq,
+            num_kv_heads=Hkv,
+            head_dim=D,
+            intermediate_size=I,
+        ),
+        single_output=single_output,
+        num_outputs=num_outputs,
+    )
+
+
 def try_elevate_megakernel(
     graph_module: Any,
     example_inputs: list[Any],
@@ -319,13 +678,134 @@ def try_elevate_megakernel(
 ) -> Callable[..., Any] | None:
     """Attempt automatic elevation of a captured Stax region into a Gen-3 Megakernel.
 
-    Returns a fast callable implementing the dynamic-to-megakernel continuum
-    (``B==1 -> PersistentDecodeMLP``, ``2<=B<=16 -> PersistentBatchedDecodeMLP``,
-    ``B>16 -> fused_swiglu_gemm + down``), or ``None`` if the graph should take
-    standard Stax lowering.
+    Supports three whole-region families:
+      1. SwiGLU MLP / RMSNorm+SwiGLU+Residual (``B==1`` persistent, ``2..16``
+         Tensor Core batched, ``>16`` autotuned fused SwiGLU GEMM w/ shared arena).
+      2. Sparse MoE decode block (``PersistentDecodeMoELayer`` in 1 launch).
+      3. Full 14-op GQA Transformer Decoder Layer (``PersistentDecodeTransformerLayer``).
+    Honors ``CheckpointSession`` selection overrides (e.g. ``megakernel_elevation="standard"``).
     """
     if training or triton_compat.triton is None or not tp.cuda.is_available():
         return None
+    ckpt = CheckpointSession.current()
+    if ckpt is not None and ckpt.decisions.get("megakernel_elevation") == "standard":
+        ckpt.record(
+            "scheduled",
+            nodes=[{"name": "elevation_skipped_by_override", "op": "standard"}],
+            selections=[
+                ckpt.resolve_selection(
+                    stage="scheduled",
+                    selection_point="megakernel_elevation",
+                    default_choice="standard",
+                    candidates=("persistent_megakernel", "standard"),
+                    reason="overridden via CheckpointSession",
+                )
+            ],
+        )
+        return None
+
+    # 1. Try full Transformer Decoder Layer elevation (14 ops -> 1 launch)
+    tf_match = match_transformer_layer_graph_module(graph_module, example_inputs)
+    if tf_match is not None and tf_match.pos_idx is not None:
+        x_tf = example_inputs[tf_match.x_idx]
+        if (
+            x_tf.device.type == "cuda"
+            and x_tf.dtype == tp.bfloat16
+            and int(x_tf.shape[0]) == 1
+        ):
+            tf_runner = PersistentDecodeTransformerLayer(
+                tf_match.config, target=detect_active_target("cuda")
+            )
+
+            def _run_tf(*args: Any) -> Any:
+                out = tf_runner(
+                    args[tf_match.x_idx],
+                    args[tf_match.norm1_w_idx],
+                    args[tf_match.w_qkv_idx],
+                    args[tf_match.cos_idx],
+                    args[tf_match.sin_idx],
+                    args[tf_match.k_cache_idx],
+                    args[tf_match.v_cache_idx],
+                    args[tf_match.w_o_idx],
+                    args[tf_match.norm2_w_idx],
+                    args[tf_match.w_gu_idx],
+                    args[tf_match.w_dn_idx],
+                    int(args[tf_match.pos_idx]),
+                )
+                if tf_match.single_output:
+                    return out
+                pos_val = int(args[tf_match.pos_idx])
+                kc_t = args[tf_match.k_cache_idx]
+                vc_t = args[tf_match.v_cache_idx]
+                if tf_match.num_outputs == 3:
+                    return (out, kc_t, vc_t)
+                if tf_match.num_outputs == 6:
+                    return (out, pos_val, kc_t[pos_val], vc_t[pos_val], kc_t, vc_t)
+                return (out,)
+
+            if ckpt is not None:
+                sel = ckpt.resolve_selection(
+                    stage="scheduled",
+                    selection_point="megakernel_elevation",
+                    default_choice="persistent_transformer_14op",
+                    candidates=("persistent_transformer_14op", "standard"),
+                    reason=f"matched 14-op GQA Transformer layer (H={tf_match.config.hidden_size})",
+                )
+                ckpt.record(
+                    "scheduled",
+                    nodes=[{"name": "elevated_transformer_layer", "op": sel.chosen}],
+                    selections=[sel],
+                )
+            _run_tf._stax_megakernel_match = tf_match  # type: ignore[attr-defined]
+            _run_tf._stax_megakernel_tier = "persistent_transformer_14op"  # type: ignore[attr-defined]
+            return _run_tf
+
+    # 2. Try Sparse MoE Decode elevation (10+ ops -> 1 launch)
+    moe_match = match_moe_graph_module(graph_module, example_inputs)
+    if moe_match is not None:
+        x_moe = example_inputs[moe_match.x_idx]
+        if (
+            x_moe.device.type == "cuda"
+            and x_moe.dtype == tp.bfloat16
+            and int(x_moe.shape[0]) == 1
+        ):
+            moe_runner = PersistentDecodeMoELayer(
+                moe_match.config,
+                has_rmsnorm=moe_match.has_rmsnorm,
+                has_residual=moe_match.has_residual,
+                target=detect_active_target("cuda"),
+            )
+
+            def _run_moe(*args: Any) -> Any:
+                out = moe_runner(
+                    args[moe_match.x_idx],
+                    args[moe_match.w_router_idx],
+                    args[moe_match.w_gu_experts_idx],
+                    args[moe_match.w_dn_experts_idx],
+                    rms_w=args[moe_match.rms_w_idx] if moe_match.rms_w_idx is not None else None,
+                    w_gu_shared=args[moe_match.w_gu_shared_idx] if moe_match.w_gu_shared_idx is not None else None,
+                    w_dn_shared=args[moe_match.w_dn_shared_idx] if moe_match.w_dn_shared_idx is not None else None,
+                )
+                return out if moe_match.single_output else (out,)
+
+            if ckpt is not None:
+                sel = ckpt.resolve_selection(
+                    stage="scheduled",
+                    selection_point="megakernel_elevation",
+                    default_choice="persistent_sparse_moe",
+                    candidates=("persistent_sparse_moe", "standard"),
+                    reason=f"matched Sparse MoE (E={moe_match.config.num_experts}, K={moe_match.config.top_k})",
+                )
+                ckpt.record(
+                    "scheduled",
+                    nodes=[{"name": "elevated_sparse_moe", "op": sel.chosen}],
+                    selections=[sel],
+                )
+            _run_moe._stax_megakernel_match = moe_match  # type: ignore[attr-defined]
+            _run_moe._stax_megakernel_tier = "persistent_sparse_moe"  # type: ignore[attr-defined]
+            return _run_moe
+
+    # 3. SwiGLU DenseMLP / RMSNorm+SwiGLU+Residual elevation (3-tier continuum)
     matched = match_swiglu_graph_module(graph_module, example_inputs)
     if matched is None:
         return None
@@ -389,6 +869,14 @@ def try_elevate_megakernel(
             batched_runner[0] = r
         return r
 
+    from ..memory_plan import align_up, get_shared_scratch_arena
+
+    prefill_arena = get_shared_scratch_arena(
+        align_up(max(1, int(x_ex.shape[0])) * I * 2, 256),
+        device=str(x_ex.device),
+        pool_key="stax_prefill_swiglu_scratch",
+    )
+
     def _run_elevated(*args: Any) -> Any:
         x = args[matched.x_idx]
         w_gu = args[matched.w_gu_idx]
@@ -408,7 +896,11 @@ def try_elevate_megakernel(
                 ).to(tp.bfloat16) * rms_w
             else:
                 xn = x
-            mid = fused_swiglu_gemm(xn, w_gu)
+            need_bytes = tokens * I * 2
+            if need_bytes > prefill_arena.capacity_bytes:
+                prefill_arena.ensure_capacity(need_bytes)
+            mid_buf = prefill_arena._buffer[:need_bytes].view(tp.bfloat16).reshape(tokens, I)
+            mid = fused_swiglu_gemm(xn, w_gu, out=mid_buf)
             out = F.linear(mid, w_dn)
             if matched.has_residual:
                 out = x + out
@@ -456,7 +948,11 @@ def try_elevate_megakernel(
 
 
 __all__ = [
+    "MatchedMoEBlock",
     "MatchedSwiGLUBlock",
+    "MatchedTransformerLayer",
+    "match_moe_graph_module",
     "match_swiglu_graph_module",
+    "match_transformer_layer_graph_module",
     "try_elevate_megakernel",
 ]
