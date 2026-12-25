@@ -39,8 +39,8 @@ RAW_WHEEL_DIR="$(mktemp -d)"
 python3 "${SCRIPTPATH}/build_wheel.py" "${RAW_WHEEL_DIR}"
 mkdir -p dist
 for raw_wheel in "${RAW_WHEEL_DIR}"/*.whl; do
-  case "${raw_wheel}" in
-    *+cu*.whl|*+rocm*.whl) cp "${raw_wheel}" dist/ ;;
+  case "${GPU_ARCH_TYPE:-cpu}:${raw_wheel}" in
+    cuda:*|rocm:*|*:*+cu*.whl|*:*+rocm*.whl) cp "${raw_wheel}" dist/ ;;
     *) auditwheel repair -w dist "${raw_wheel}" ;;
   esac
 done
