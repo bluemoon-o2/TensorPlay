@@ -299,8 +299,7 @@ jobs:
             gitc=(env GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory='*' -C "$m")
             if "${gitc[@]}" show-ref --verify --quiet "refs/heads/${branch}"; then
               # Branch names keep resolving to an old local tip, so refresh
-              # just that branch: `remote update` fetches every tag/ref and
-              # is far too slow on the pod's direct GitHub link.
+              # just that branch rather than fetching every tag/ref.
               fetch_retry "${gitc[@]}" fetch origin "refs/heads/${branch}:refs/heads/${branch}"
             elif ! "${gitc[@]}" rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
               # Tags and SHAs skip the network once resolvable (repair loops
@@ -611,15 +610,8 @@ jobs:
           # matching PyTorch's `--threads 2`), and the per-dtype reduction
           # split keeps each ptxas small. Windows CPU
           # keeps three jobs because MSVC host compiles are lighter memory-
-          # wise than fat CUDA compiles. The 20-core/30 GB self-hosted pool
-          # (tensorplay-runner-*) uses four jobs with three FlashAttention
-          # jobs; the 48-core/90 GB pod profile (tensorplay-runner-48c)
-          # uses 8 jobs with 8 FlashAttention leaves and 6 generic CUDA
-          # jobs, about 60 GB peak.  Each nvcc invocation compiles two
-          # architectures in parallel, so 8 jobs means at most 16 cicc
-          # processes (~3.5 GB each); the pod's 96 GiB cgroup has
-          # memory.oom.group=1, and 21 jobs pushed 24 cicc past 86 GB anon /
-          # 92 GB current, killing the whole container at the limit.
+          # wise than fat CUDA compiles. Larger self-hosted runners use higher
+          # bounded compile parallelism while keeping peak memory controlled.
           # The auto default below only fills in when the env left MAX_JOBS
           # empty (CPU lanes, which compile far lighter objects).
           if [[ "$RUNNER_OS" != "Windows" && -z "${MAX_JOBS:-}" ]]; then

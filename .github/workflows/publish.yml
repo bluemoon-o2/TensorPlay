@@ -8,12 +8,9 @@ name: publish
 # Release tags push directly to this workflow and build the full matrix on
 # GitHub-hosted runners by default (with 6-shard CUDA prewarm for both Linux
 # and Windows so cold-cache six-architecture builds stay inside hosted limits).
-# For faster single-pod Linux CUDA execution, maintainers can optionally invoke
-# the private runner orchestrator (manually via publish-tag.yml or directly),
-# which passes linux_cuda_runner=tensorplay-runner-48c-eph and automatically
-# skips linux-cuda-prewarm. Release candidates (v*.*.0-rc*) run the same matrix
-# and create a GitHub *prerelease*, but never touch PyPI or the stable wheel
-# indexes (see RELEASE.md for the full process).
+# Release candidates (v*.*.0-rc*) run the same matrix and create a GitHub
+# *prerelease*, but never touch PyPI or the stable wheel indexes (see
+# RELEASE.md for the full process).
 
 on:
   push:

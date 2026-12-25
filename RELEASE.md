@@ -69,9 +69,7 @@ pip install --pre tensorplay --index-url https://download.tensorplay.cn/whl/nigh
 3. `publish.yml` builds the full wheel matrix on GitHub-hosted runners by
    default (with 6-shard CUDA prewarm for both Linux and Windows), creates a
    **prerelease** GitHub Release and uploads every wheel. PyPI and the stable
-   indexes are untouched. (Optional, owner-only: the repository owner can
-   manually dispatch `publish-tag.yml` or the private runner orchestrator for
-   single-pod 48-core Linux CUDA acceleration.)
+   indexes are untouched.
 4. Iterate (`-rc2`, ...) until the release is clean.
 
 ## Stable release process
@@ -89,10 +87,7 @@ pip install --pre tensorplay --index-url https://download.tensorplay.cn/whl/nigh
    (with 6-shard CUDA prewarm for both Linux and Windows), creates the release
    with `--notes-file docs/release-notes/vX.Y.0.md` (falls back to auto-notes),
    publishes CPU wheels to PyPI (trusted publishing, `pypi` environment) and
-   republishes the CUDA/ROCm indexes on `pypi-pages`. (Optional, owner-only:
-   for faster single-pod Linux CUDA execution, the repository owner can
-   manually dispatch `publish-tag.yml` or the private runner orchestrator,
-   which passes `linux_cuda_runner` and skips `linux-cuda-prewarm`.)
+   republishes the CUDA/ROCm indexes on `pypi-pages`.
 5. **Verify**: `pip install tensorplay==X.Y.0` from PyPI and each
    `whl/cuXXX/` index; check https://tensorplay.cn.
 6. **Open the next cycle**: bump `version.txt` to the next `X.(Y+1).0a0`,
@@ -171,10 +166,5 @@ the UI:
 
 - **Private vulnerability reporting**: Security tab → Settings → enable
   "Private vulnerability reporting" (SECURITY.md points reporters there).
-- **Runner dispatch token**: add `RUNNER_DISPATCH_TOKEN` as a repository
-  secret. It is a fine-grained PAT scoped only to the runner orchestrator
-  repository with Actions read/write permission; `publish-tag.yml` uses it to
-  dispatch the ephemeral-runner release workflow. Do not reuse a broad
-  personal token.
 - **Branch protection**: see checklist above.
 - **Projects board**: see setup above.

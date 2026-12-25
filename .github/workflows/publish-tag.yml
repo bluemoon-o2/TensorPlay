@@ -1,27 +1,16 @@
 name: publish-tag
 
-# Optional owner-only accelerated release bridge (manual dispatch).
-#
-# Normal v*.*.0 tag pushes build directly on GitHub-hosted runners via
-# publish.yml (including 6-shard Linux/Windows CUDA sccache prewarm).
-# Only the repository owner can optionally run this workflow manually to
-# provision a temporary high-core Linux CUDA runner via the private
-# orchestrator and dispatch publish.yml with
-# linux_cuda_runner=tensorplay-runner-48c-eph.
-# This public workflow contains no FunHPC code or credentials.
-#
-# The orchestrator dispatch token is a fine-grained PAT scoped only to the
-# orchestrator repository's Actions permission, stored as
-# RUNNER_DISPATCH_TOKEN in this repository's secrets.
+# Owner-only manual release dispatch bridge backed by a protected GitHub
+# Environment. Standard release tags push directly to publish.yml and build on
+# GitHub-hosted runners.
 
 on:
   workflow_dispatch:
     inputs:
       tag:
         description: >
-          Release tag to publish through the optional accelerated runner
-          orchestrator, e.g. v1.0.0. Leave empty only when dispatching from a
-          tag ref.
+          Release tag to publish, e.g. v1.0.0. Leave empty only when
+          dispatching from a tag ref.
         required: false
         type: string
         default: ""
@@ -38,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Restrict accelerated runner dispatch to repository owner
+      - name: Restrict manual dispatch bridge to repository owner
         shell: bash
         env:
           ACTOR: ${{ github.actor }}
@@ -47,28 +36,29 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${ACTOR}" != "${OWNER}" || "${TRIGGERING_ACTOR}" != "${OWNER}" ]]; then
-            echo "::error::Accelerated runner orchestration is restricted to repository owner (${OWNER}); actor=${ACTOR}, triggering_actor=${TRIGGERING_ACTOR}."
+            echo "::error::Manual release bridge is restricted to repository owner (${OWNER}); actor=${ACTOR}, triggering_actor=${TRIGGERING_ACTOR}."
             exit 1
           fi
 
   dispatch:
-    name: dispatch-runner-orchestrator
+    name: dispatch-release-bridge
     needs: verify-owner
     if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    environment: release-accelerator
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
-      - name: Dispatch private runner orchestration
+      - name: Dispatch external release workflow
         shell: bash
         env:
           DISPATCH_TOKEN: ${{ secrets.RUNNER_DISPATCH_TOKEN }}
-          ORCH_REPO: ohtensorplay/tensorplay-runner
-          ORCH_WORKFLOW: ephemeral-publish.yml
+          TARGET_REPO: ${{ secrets.RUNNER_DISPATCH_REPO }}
+          TARGET_WORKFLOW: ${{ secrets.RUNNER_DISPATCH_WORKFLOW }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ -z "${DISPATCH_TOKEN}" ]]; then
-            echo "::error::RUNNER_DISPATCH_TOKEN is not configured in this repository"
+          if [[ -z "${DISPATCH_TOKEN}" || -z "${TARGET_REPO}" || -z "${TARGET_WORKFLOW}" ]]; then
+            echo "::error::Required release-accelerator environment secrets are not configured"
             exit 1
           fi
           if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
@@ -85,8 +75,8 @@ jobs:
           from datetime import datetime, timezone
 
           token = os.environ["DISPATCH_TOKEN"]
-          repo = os.environ["ORCH_REPO"]
-          workflow = os.environ["ORCH_WORKFLOW"]
+          repo = os.environ["TARGET_REPO"]
+          workflow = os.environ["TARGET_WORKFLOW"]
           tag = os.environ["TAG"]
           base = f"https://api.github.com/repos/{repo}"
 
@@ -134,14 +124,13 @@ jobs:
               "lanes": "all",
               "max_jobs": "2",
               "public_ref": tag,
-              "pod_ttl_hours": "7",
           }
           api(
               "POST",
               f"/actions/workflows/{workflow}/dispatches",
               {"ref": "main", "inputs": inputs},
           )
-          print("dispatched runner orchestrator:", json.dumps(inputs, sort_keys=True))
+          print("dispatched release workflow for tag:", tag)
 
           run = None
           for _ in range(60):
@@ -158,14 +147,10 @@ jobs:
                   break
               time.sleep(2)
           if not run:
-              sys.exit("could not locate the dispatched runner orchestrator run")
+              sys.exit("could not locate the dispatched workflow run")
 
           run_id = run["id"]
-          print(f"runner orchestrator run: {run['html_url']} (id={run_id})")
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary_path:
-              with open(summary_path, "a", encoding="utf-8") as fh:
-                  fh.write(f"Runner orchestrator run: {run['html_url']}\n")
+          print(f"dispatched run id={run_id}")
 
           last = None
           deadline = time.time() + 350 * 60
@@ -173,11 +158,11 @@ jobs:
               current = api("GET", f"/actions/runs/{run_id}")
               state = (current.get("status"), current.get("conclusion"))
               if state != last:
-                  print(f"[orchestrator] status={state[0]} conclusion={state[1]}")
+                  print(f"[bridge] status={state[0]} conclusion={state[1]}")
                   last = state
               if state[0] == "completed":
-                  print(f"runner orchestrator completed: {state[1]}")
+                  print(f"dispatched workflow completed: {state[1]}")
                   sys.exit(0 if state[1] == "success" else 1)
               time.sleep(30)
-          sys.exit("timed out waiting for runner orchestrator run")
+          sys.exit("timed out waiting for dispatched workflow run")
           PY
