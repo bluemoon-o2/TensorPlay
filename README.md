@@ -70,6 +70,7 @@
     <img src="https://img.shields.io/badge/CPU-available-11B5D1?style=flat-square&labelColor=23347A" alt="CPU">
     <img src="https://img.shields.io/badge/CUDA-12.x%20%7C%2013.x-23347A?style=flat-square&labelColor=11B5D1&logo=nvidia&logoColor=white" alt="NVIDIA CUDA">
     <img src="https://img.shields.io/badge/ROCm-7.2-23347A?style=flat-square&labelColor=11B5D1&logo=amd&logoColor=white" alt="AMD ROCm">
+    <a href="./docs/metax.md"><img src="https://img.shields.io/badge/MetaX-C550%20%7C%20C500-23347A?style=flat-square&labelColor=11B5D1" alt="MetaX C550 | C500"></a>
     <img src="https://img.shields.io/badge/Vulkan-1.0-23347A?style=flat-square&labelColor=11B5D1&logo=vulkan&logoColor=white" alt="Vulkan">
     <img src="https://img.shields.io/badge/MPS-macOS%20Metal-23347A?style=flat-square&labelColor=11B5D1&logo=apple&logoColor=white" alt="Apple MPS">
     <img src="https://img.shields.io/badge/MUSA-Moore%20Threads-23347A?style=flat-square&labelColor=11B5D1" alt="Moore Threads MUSA">
@@ -203,7 +204,7 @@ TensorPlay dispatches to eleven backend families — five built in, each with a 
 | <img src="docs/images/backends/cpu.svg" height="18" alt="CPU">&nbsp;**CPU** | x86_64 / aarch64 — SIMD, BLAS, oneDNN, MKL | always built in | `tp.cpu.is_available()` |
 | <img src="docs/images/backends/nvidia.svg" height="18" alt="NVIDIA">&nbsp;**CUDA** | NVIDIA GPUs — CUDA 12.x / 13.x, cuBLAS / cuDNN | `USE_CUDA=ON` | `tp.cuda.is_available()` |
 | <img src="docs/images/backends/amd.svg" height="18" alt="AMD">&nbsp;**ROCm&nbsp;/&nbsp;HIP** | AMD GPUs — ROCm 7.2, MIOpen | `USE_ROCM=ON` | build-time flag |
-| <img src="docs/images/backends/metax.png" height="18" alt="MetaX">&nbsp;[**MetaX&nbsp;(MACA)**](docs/metax.md) | MetaX C500 (曦云) — MACA SDK, CUDA via `mxcc` | `USE_METAX=ON` | build-time flag |
+| <img src="docs/images/backends/metax.png" height="18" alt="MetaX">&nbsp;[**MetaX&nbsp;(HPCC&nbsp;/&nbsp;MACA)**](docs/metax.md) | MetaX C550 / C500 (曦云) — HPCC 3.8.2 (`htcc`) & MACA 3.3.0 (`mxcc`), native FlashAttention v2 / tlassEx / HCCL | `USE_METAX=ON` | `tp.cuda.is_available()` |
 | <img src="docs/images/backends/iluvatar.png" height="18" alt="Iluvatar">&nbsp;[**Iluvatar&nbsp;(CoreX)**](docs/corex.md) | Iluvatar GPUs (天垓 / 智铠) — CoreX SDK, CUDA via `clang++` | `USE_COREX=ON` | build-time flag |
 | <img src="docs/images/backends/vulkan.svg" height="18" alt="Vulkan">&nbsp;**Vulkan** | any Vulkan 1.0+ GPU — discrete or integrated | `USE_VULKAN=ON` | `tp.is_vulkan_available()` |
 | <img src="docs/images/backends/apple-mps.svg" height="18" alt="Apple">&nbsp;**MPS** | Apple GPUs — Metal Performance Shaders | `USE_MPS=ON` | `tp.mps.is_available()` |
@@ -717,6 +718,28 @@ The [benchmark/](benchmark/) suite measures what a readable, next-generation fra
 
 > [!NOTE]
 > Full per-workload methodology, numerical tolerances, regression logs, and hardware scope (e.g., Hopper `sm90`/Blackwell `sm100` native FA3/FP8 and multi-GPU cluster runs require corresponding hardware) are tracked in [`devdoc/upgrade_to_v2/status.md`](devdoc/upgrade_to_v2/status.md).
+
+#### Full-Stack MetaX C550 Benchmarks (HPCC 3.8.2.5, 64 GB HBM2e, BF16)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/metax/metax-c550-qwen3-06b-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/metax/metax-c550-qwen3-06b-light.svg">
+    <img src="docs/images/metax/metax-c550-qwen3-06b-light.svg" alt="Qwen3-0.6B End-to-End Serving on MetaX C550: MegaInfer vs vLLM-Mars" width="880">
+  </picture>
+</p>
+
+| Full-Stack Workload (1× MetaX C550 unless noted) | TensorPlay Mega Stack | Reference (`vllm-mars` / Vendor) | Result |
+| --- | ---: | ---: | --- |
+| **`MegaInfer` Qwen3-0.6B Cold Start** | **11.50 s** | 158.21 s (`vllm 0.28.0`) | **13.76× faster** |
+| **`MegaInfer` Qwen3-0.6B Prefill (`B=4×2048` / `8×2048`)** | **85,580 / 85,003 tok/s** | 67,622 / 78,406 tok/s | **+26.6% / +8.4% faster** |
+| **`MegaInfer` Qwen3-0.6B Decode (`B=1` / `128` / `256` E2E)** | **394 / 10,283 / 11,144 tok/s** | 266 / 7,968 / 9,631 tok/s | **+48.0% / +29.1% / +15.7% (11/11 sweep)** |
+| **`MegaInfer` Qwen3-8B `B=1` Decode / `B=8×2048` Prefill** | **86.1 tok/s (1,413.7 GB/s) / 215.2 TF** | 76.7 tok/s / 14.58k tok/s | **94.2% HBM2e peak (+12.3%) · 79.7% compute peak** |
+| **`megaTrain` Qwen3-4B Full / Qwen3-8B LoRA (`16K` BF16)** | **3,742 tok/s (115.6 TF) / 2,787 tok/s (132.3 TF)** | — | **-10.6 GB VRAM via fused CE + GQA `with_lse`** |
+| **FP8 BlockWise `_scaled_mm` / SDPA / 2× MarsLink HCCL** | **193.9 TF / 2.26× SDPA / 43.91 GB/s** | Vendor ref fails FP8 | **24/24 validation · `libp10.so` 223.5 MB (10× smaller)** |
+| **`megaRL` Closed-Loop GRPO (`Qwen3-0.6B`, ARM64)** | **16 trajs rollout → 512.5 ms LoRA update** | — | **End-to-end verified (rollout → reward → train)** |
+
+Full MetaX architecture blueprint, hardware roofline figures, and build/wheel instructions live in [**docs/metax.md**](docs/metax.md) ([中文版](docs/metax.zh.md)).
 
 - **End-to-end training & serving**: Llama / ViT / ResNet-18 / EfficientNet / Swin-T / MoE / VMM prefix-cached LLM serving on CPU and CUDA, eager and compiled (`stax`, native lowering)
 - **Micro and subsystem**: GEMM (`cuBLASLt` & Triton), FlashAttention (`dQKV` / paged / sliding window / softcap), complex linalg (`cuSOLVER`), optimizer steps, dataloader, serialization, autograd DAG overhead, custom-op dispatch, MPS operator latencies

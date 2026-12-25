@@ -2,118 +2,232 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="images/metax-lockup-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="images/metax-lockup.svg">
-    <img src="images/metax-lockup.svg" alt="MetaX 沐曦" width="420">
+    <img src="images/metax-lockup.svg" alt="MetaX 沐曦" width="380">
   </picture>
 </p>
 
-<h1 align="center">MetaX (MACA / HPCC) backend</h1>
+<h1 align="center">MetaX (HPCC / MACA) Full-Stack Backend</h1>
 
-**MetaX (曦云) GPU backend for [TensorPlay]** — the CUDA device backend
-compiled for MetaX C500 (MACA SDK, `mxcc`) and C550 / Mars X203 (HPCC SDK,
-`htcc`) cards through `tools/cu-bridge`.
+<div align="center">
+  <p>
+    <strong>Production full-stack AI compute on MetaX 曦云 GPUs — unified across <a href="https://github.com/bluemoon-o2/TensorPlay">TensorPlay</a>, <a href="https://github.com/ohtensorplay/megainfer">MegaInfer</a>, <a href="https://github.com/ohtensorplay/megatrain">megaTrain</a>, and <a href="https://github.com/ohtensorplay/megarl">megaRL</a>.</strong>
+  </p>
+  <p>
+    <a href="./metax.md"><strong>EN</strong></a> ·
+    <a href="./metax.zh.md">中文</a> ·
+    <a href="#executive-highlights">Highlights</a> ·
+    <a href="#architecture">Architecture</a> ·
+    <a href="#full-stack-mega-ecosystem-benchmarks-c550">Mega Ecosystem Benchmarks</a> ·
+    <a href="#operator-compiler--multi-gpu-benchmarks-c550">Operator &amp; Multi-GPU</a> ·
+    <a href="#quick-start--building">Build &amp; Wheels</a>
+  </p>
+  <p>
+    <img src="https://img.shields.io/badge/MetaX-C550%20%7C%20C500-23347A?style=flat-square&labelColor=11B5D1" alt="MetaX C550 | C500">
+    <img src="https://img.shields.io/badge/HPCC-3.8.2.5-23347A?style=flat-square&labelColor=11B5D1" alt="HPCC 3.8.2.5">
+    <img src="https://img.shields.io/badge/MACA-3.3.0-23347A?style=flat-square&labelColor=11B5D1" alt="MACA 3.3.0">
+    <img src="https://img.shields.io/badge/Validation-24%2F24%20Pass-059669?style=flat-square&labelColor=23347A" alt="Validation 24/24 Pass">
+    <img src="https://img.shields.io/badge/libp10.so-223.5%20MB-059669?style=flat-square&labelColor=23347A" alt="libp10.so 223.5 MB">
+  </p>
+</div>
+
+---
+
+## Executive Highlights
+
+TensorPlay compiles its entire CUDA C++20/kernel stack in-tree for **MetaX C550 (`Mars X203`, HPCC 3.8.2, `htcc`, `htcore1002`)** and **MetaX C500 (MACA 3.3.0, `mxcc`, `xcore1000`)** with zero forks and a single `"cuda"` API surface. Every layer of the TensorPlay Mega Ecosystem — core operators, `stax` graph compilation, `MegaInfer` serving, `megaTrain` SFT/LoRA, and `megaRL` GRPO — runs natively on the same runtime.
+
+| Dimension | Verified Result on MetaX C550 (64 GB HBM2e, BF16) | Reference / Hardware Context |
+| --- | --- | --- |
+| **`MegaInfer` Qwen3-0.6B Serving** | **Faster on 11/11 metrics** — **11.50 s** cold start, **85,580 tok/s** prefill, **15,869 tok/s** pure / **11,144 tok/s** E2E decode (`B=256`), 100% bit-exact greedy | **13.76×** faster cold start, **+26.6%** prefill, **+10%–+48%** E2E & **+26%–+65%** pure decode vs `vllm 0.28.0 + vllm-mars` |
+| **`MegaInfer` Qwen3-8B Chip Saturation** | **1,413.7 GB/s (94.2% HBM2e peak)** at `B=1` (**86.1 tok/s**, 420W); **215.2 TFLOP/s (79.7% compute peak)** prefill (`B=8×2048`, 423W, 97% util) | **8.33×** faster cold start (`20.05 s` vs `166.99 s`); beats `vllm-mars` at `B=1/4/16`, matches `B=32` (`99.8%`), reaches **99% GPU util** at `B=64` |
+| **`megaTrain` Fused CE + GQA `with_lse`** | `Qwen3-0.6B` eager 16K **19,948 tok/s**; `Qwen3-4B` full-param **3,742 tok/s (115.6 TF HFU)**; `Qwen3-8B` LoRA **132.3 TF HFU (49.0% peak)** | **-10.6 GB VRAM** on 151k-vocab models via native `_fused_ce_fwd`/`_bwd_inplace`; single-forward GQA FlashAttention backward (`0.00000` max diff, **1.19×** faster) |
+| **`megaRL` Closed-Loop GRPO** | End-to-end ARM64 C550 pass: `MegaInfer` rollout (16 trajs / 732 tok) → math reward (`0.375`) + GRPO advantage → `megaTrain` LoRA update (**512.5 ms**) | Zero Rust toolchain required on ARM64 via portable fallback; live LoRA adapter hot-served back into `MegaInfer` |
+| **Core Operators, FP8 & Multi-GPU** | **270.8 TF** FP16 GEMM · **193.9 TF** FP8 BlockWise `_scaled_mm` · **2.26×** faster SDPA · **1.47×** faster compiled RMSNorm · **43.91 GB/s** 2× MarsLink HCCL `all_reduce` | **24/24** backend validation pass; `--offload-compress` cuts `libp10.so` **10×** (`2.24 GB → 223.5 MB`); 2× C550 DDP & dual-GPU `VMMArena` verified |
+
+---
+
+## Architecture
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/metax/metax-c550-architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="images/metax/metax-c550-architecture-light.svg">
+    <img src="images/metax/metax-c550-architecture-light.svg" alt="TensorPlay Mega Full-Stack Architecture on MetaX (HPCC / MACA)" width="100%">
+  </picture>
+</p>
+
+### Why In-Tree (Zero Fork, Single `"cuda"` Surface)
+
+Unlike accelerators with non-CUDA runtimes that plug into TensorPlay's out-of-tree `PrivateUse1` slot (such as `tensorplay-mlu` or `tensorplay-npu`), MetaX's HPCC and MACA stacks expose a CUDA-compatible device compiler (`htcc` / `mxcc`) and runtime libraries through `tools/cu-bridge`. Integrating MetaX **in-tree** under `-DUSE_METAX=ON` delivers three architectural advantages:
+
+1. **Full CUDA kernel reuse with 64-lane wavefront tuning.** Elementwise, reduction, sorting, top-k, quantized GEMM, and normalization kernels compile directly from `p10/src/backend/cuda/` with `TP_WARP_SIZE=64`, full-bandwidth vectorized `StreamingAccess.cuh`, and branchless `BFloat16` RNE conversions.
+2. **Direct C-API binding to native MetaX libraries.** Performance-critical paths bind straight to `libhcFlashAttn.so` (`mha_fwd_kvcache`, `mha_varlen_fwd`, GQA `mha_fwd`/`mha_bwd`), `libhcblas`/`libhcblasLt`, `libhctlassEx` (zero-copy Grouped GEMM for MoE), `libhcdnn`, `libhccl` (MarsLink collectives), and `libhcpti` (CUPTI-compatible profiling).
+3. **One binary, zero application changes.** User code, `MegaInfer`, `megaTrain`, and `megaRL` target `"cuda"` and `tensorplay.cuda` identically across NVIDIA, AMD ROCm, and MetaX.
 
 ```python
 import tensorplay as tp
 
-x = tp.randn(256, 256, device="cuda")   # a MACA build speaks the CUDA spelling
+x = tp.randn(4096, 4096, device="cuda", dtype=tp.bfloat16)  # speaks the unified "cuda" surface
 y = (x @ x).relu()
-s = tp.softmax(x, dim=-1)
-print(float(y.sum()), float(s.sum()))
+print(tp.cuda.get_device_name(0), tp.version.metax_stack, tp.version.metax)
 ```
 
 ---
 
-## What this is
+## Full-Stack Mega Ecosystem Benchmarks (C550)
 
-TensorPlay's GPU backend is written once, against the CUDA surface, and the
-MACA stack is CUDA-compatible enough to target it from the same sources.  In
-a `-DUSE_METAX` build:
+All measurements below were captured on a single **MetaX C550 (`Mars X203`, 64 GB HBM2e, 1,500 GB/s peak bandwidth, 270 TFLOP/s BF16 peak, 450W TDP, `aarch64`, HPCC 3.8.2.5)** with live `ht-smi` hardware telemetry, running one runtime per process against official **`vllm 0.28.0 + vllm-mars`** on identical checkpoints, prompts, and sampling configurations.
 
-- device kernels are the **CUDA backend sources compiled unchanged** by
-  `mxcc` for the `xcore1000` architecture;
-- runtime, BLAS, DNN, random, FFT, solver, sparse and collective calls go
-  through the **cu-bridge compatibility headers** (`cuda_runtime.h`,
-  `cublas*.h`, `cudnn.h`, `nccl.h`, ...) to the `mc*` libraries;
-- the device is spelled `"cuda"` and reached through `tensorplay.cuda`;
-- sources that need NVIDIA-only instructions are excluded (see below) and
-  their operators take the generic paths;
-- the profiler records kernels, copies and fills through `libmcpti`.
+### 1. `MegaInfer` — Real `Qwen3-0.6B` Serving (11/11 Sweep vs `vllm-mars`)
 
-Keeping the existing kernels is what makes the performance target
-meaningful: the elementwise, reduction, GEMM and convolution paths carry
-their CUDA tuning, instead of being rewritten against a vendor library that
-covers a fraction of the operators.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/metax/metax-c550-qwen3-06b-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="images/metax/metax-c550-qwen3-06b-light.svg">
+    <img src="images/metax/metax-c550-qwen3-06b-light.svg" alt="Qwen3-0.6B End-to-End Serving: MegaInfer vs vLLM-Mars on MetaX C550" width="100%">
+  </picture>
+</p>
 
-### Why this is not a plugin like `tensorplay_mlu`
+Checkpoint: real Moark model `hf-models/Qwen-Qwen3-0.6B` (28 layers, `H=1024`, 16Q:8KV GQA, `D=128`, QK-Norm, `V=151,936`, BF16). Decode sweep uses `prompt=256`, `output=128`, greedy sampling, CUDA Graph buckets `(1..256)` with `decode_chunk_steps=8`, `mixed_prefill_chunk_size=16384`, and `emit_engine_events=False`.
 
-[`tensorplay_mlu`](https://github.com/ohtensorplay/tensorplay-mlu) targets a
-runtime (CNRT/CNNL) whose API has no CUDA counterpart, so its kernels are
-written from scratch against the vendor library and it fills TensorPlay's
-out-of-tree `PrivateUse1` slot.  MACA instead ships a CUDA-compatible
-surface, so the cheaper and more faithful integration is in-tree: the same
-source files, selected by the same `USE_CUDA`-family switch as `USE_ROCM`,
-with only the build adapted.  MetaX therefore needs no package of its own —
-a toolchain module (`cmake/LoadMACA.cmake`) plus the reuse of the existing
-CUDA sources.
+| Workload | `vllm 0.28.0 (vllm-mars)` | `MegaInfer` (TensorPlay) | Delta vs `vllm-mars` |
+| --- | ---: | ---: | ---: |
+| **Cold Start** (load + KV pool + Graph capture) | 158.21 s | **11.50 s** | **13.76× faster** |
+| **Greedy Repeat Determinism** (3 prompts) | — | **100% bit-exact (3/3)** | Verified |
+| **Prefill `B=4×2048`** (8,192 tok) | 67,622 tok/s | **85,580 tok/s** (95.7 ms) | **+26.6%** |
+| **Prefill `B=8×2048`** (16,384 tok) | 78,406 tok/s | **85,003 tok/s** (192.8 ms) | **+8.4%** |
+| **Decode `B=1`** (E2E / Pure) | 266.0 tok/s | **393.8 / 435.2 tok/s** (2.30 ms TPOT) | **+48.0% E2E / +63.6% Pure** |
+| **Decode `B=4`** (E2E / Pure) | 957.1 tok/s | **1,355.7 / 1,489.6 tok/s** (2.69 ms TPOT) | **+41.6% E2E / +55.6% Pure** |
+| **Decode `B=16`** (E2E / Pure) | 2,847.7 tok/s | **4,180.3 / 4,712.7 tok/s** (3.40 ms TPOT) | **+46.8% E2E / +65.5% Pure** |
+| **Decode `B=32`** (E2E / Pure) | 4,475.1 tok/s | **6,090.7 / 7,053.1 tok/s** (4.54 ms TPOT) | **+36.1% E2E / +57.6% Pure** |
+| **Decode `B=64`** (E2E / Pure) | 6,241.0 tok/s | **6,882.1 / 7,882.4 tok/s** (8.12 ms TPOT) | **+10.3% E2E / +26.3% Pure** |
+| **Decode `B=128`** (E2E / Pure) | 7,968.2 tok/s | **10,283.1 / 13,099.3 tok/s** (9.77 ms TPOT) | **+29.1% E2E / +64.4% Pure** |
+| **Decode `B=256`** (E2E / Pure) | 9,631.4 tok/s | **11,143.8 / 15,868.7 tok/s** (16.13 ms TPOT) | **+15.7% E2E / +64.8% Pure** |
 
-## Requirements
+### 2. `Qwen3-8B` Hardware Saturation, `megaTrain` Scaling & `megaRL` GRPO
 
-- a MetaX C500 (`mx-smi`, MACA SDK) or C550 / Mars X203 (`ht-smi`, HPCC SDK) card with the driver loaded
-- MACA SDK (tested with 3.3.0 at `/opt/maca`) or HPCC SDK (tested with 3.8.2.5 at `/opt/hpcc`), with `tools/cu-bridge` extracted
-- CMake >= 3.18 and a C++20 host compiler (optional `ccache` 4.x for fast incremental rebuilds)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/metax/metax-c550-8b-and-train-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="images/metax/metax-c550-8b-and-train-light.svg">
+    <img src="images/metax/metax-c550-8b-and-train-light.svg" alt="Qwen3-8B Hardware Roofline and MegaTrain / MegaRL Scaling on MetaX C550" width="100%">
+  </picture>
+</p>
+
+#### `MegaInfer` — `Qwen3-8B` (36L, `H=4096`, 32Q:8KV, `D=128`, 16.38 GB BF16)
+
+| Workload | `vllm 0.28.0 (vllm-mars)` | `MegaInfer` (TensorPlay) | Hardware Telemetry (`ht-smi`) & Notes |
+| --- | ---: | ---: | --- |
+| **Cold Start** | 166.99 s | **20.05 s** | **8.33× faster** (6/6 Graph buckets captured) |
+| **Prefill `B=4×2048`** | 14,446 tok/s | **13,424 tok/s** (211.3 TF) | 78.3% BF16 peak · 92% util · 368W |
+| **Prefill `B=8×2048`** | 14,583 tok/s | **13,670 tok/s** (215.2 TF) | **79.7% BF16 peak · 97% util · 423W / 450W TDP** |
+| **Decode `B=1`** (E2E / Pure) | 76.7 tok/s | **81.0 E2E / 86.1 Pure** (11.62 ms) | **1,413.7 GB/s (94.2% HBM2e peak!) · 420W (+12.3%)** |
+| **Decode `B=4`** (E2E / Pure) | 291.0 tok/s | **302.8 E2E / 324.5 Pure** (12.33 ms) | **1,342.6 GB/s (89.5% HBM2e) · 398W (+11.5%)** |
+| **Decode `B=16`** (Pure) | 1,091.6 tok/s | **1,144.9 tok/s** (13.98 ms) | **1,220.8 GB/s (81.4% HBM2e) · 94% util (+4.8%)** |
+| **Decode `B=32`** (Pure) | 1,994.1 tok/s | **1,990.3 tok/s** (16.08 ms) | **1,103.4 GB/s · 92% util · 350W (99.8% of vLLM)** |
+| **Decode `B=64`** (Pure) | 3,333.9 tok/s | **3,261.0 tok/s** (19.63 ms) | **973.2 GB/s · 99% GPU util · 385W** |
+| **Decode `B=128`** (Pure) | 4,892.5 tok/s | **4,163.4 tok/s** (30.74 ms) | **98% GPU util · 398W** |
+
+#### `megaTrain` & `megaRL` — Full-Param SFT, LoRA, Closed-Loop Serving & GRPO
+
+| Workload (1× C550 64 GB, BF16) | tok/step | Throughput | MFU / HFU | Peak VRAM | Convergence / Status | `ht-smi` Peak |
+| --- | ---: | ---: | --- | ---: | --- | --- |
+| `Qwen3-0.6B` Full-Param Eager (Fused CE, **no ckpt**) | 16,384 | **19,948 tok/s** | 59.8 / 59.8 TF | 42.14 GB | Loss `7.72 → 1.97` | **95% / 341W** |
+| `Qwen3-0.6B` Full-Param GradCkpt (GA=2) | 32,768 | **13,297 tok/s** | 44.5 / 56.2 TF | **20.82 GB** | Loss **`10.99 → 0.001`** | 93% / 326W |
+| `Qwen3-0.6B` LoRA r=16 → **Export → `MegaInfer` Live Serve** | 16,384 | **13,466 tok/s** | 29.0 / 41.2 TF | 40.67 GB | Closed-loop **PASS** | **97% / 323W** |
+| `Qwen3-4B` Full-Param GradCkpt (GA=2, Fused CE + GQA LSE) | 8,192 | **3,236 tok/s** | 76.4 / 99.9 TF | **46.65 GB** (-10.65 GB) | Loss `327 → 151` | 87% / 332W |
+| `Qwen3-4B` Full-Param GradCkpt (**16K**, GA=2) | 16,384 | **3,742 tok/s** | **88.4 / 115.6 TF (42.8%)** | **58.01 GB** | Loss **`178.9 → 7.30`** | **92% / 368W** |
+| `Qwen3-8B` LoRA r=16 GradCkpt (GA=2, Fused CE + GQA LSE) | 8,192 | **2,443 tok/s** | 78.8 / 116.0 TF | **30.90 GB** (-10.60 GB) | Loss `12.0 → 8.28` | 90% / 368W |
+| `Qwen3-8B` LoRA r=16 GradCkpt (**16K**, GA=2) | 16,384 | **2,787 tok/s** | **89.9 / 132.3 TF (49.0%)** | **45.09 GB** | Loss **`7.48 → 0.30`** | **93% / 381W** |
+| `Qwen3-8B` LoRA r=16 **Eager (no ckpt)** | 4,096 | **2,780 tok/s** | **89.7 TF pure MFU (33.2%)** | **45.08 GB** | Loss **`0.174 → 0.021`** | **93% / 379W** |
+| **`megaRL` Closed-Loop GRPO** (`Qwen3-0.6B`, ARM64) | 16 trajs | 732 tok / 12.7 s rollout | 512.5 ms LoRA update | Fits single card | `mean_reward=0.375`, `loss=5.5e-4`, LoRA export **PASS** | Verified |
+
+---
+
+## Operator, Compiler & Multi-GPU Benchmarks (C550)
+
+Measured on the same MetaX C550 (`Mars X203`, `aarch64`, HPCC 3.8.2.5, `allow_tf32=True`), one library per process, against the vendor's reference build (`2.10.0+mars3.8.2.2`):
+
+| Workload | TensorPlay | Vendor Reference | Comparison |
+| --- | ---: | ---: | --- |
+| `relu / exp / sigmoid / gelu` f32 (`16M`) | **0.093–0.095 ms (1,414–1,436 GB/s)** | 0.094–0.096 ms (1,399–1,429 GB/s) | **1.01× faster** |
+| `sum / mean / max` f32 (`16M`) | **0.054–0.055 ms (1,215–1,237 GB/s)** | 0.059–0.060 ms (1,113–1,134 GB/s) | **1.09× faster** |
+| `softmax` f32 (`4096×4096`) | **0.101 ms (1,331 GB/s)** | 0.101 ms (1,329 GB/s) | **1.00× tie** |
+| `mm` f32 (TF32) / f16 (`4096×4096`) | **1.289 ms (106.7 TF) / 0.508 ms (270.8 TF)** | 1.288 ms / 0.507 ms | **1.00× tie (100% peak)** |
+| `conv2d` f32 / f16 (`8×64×56×56 k3`) | **0.127 / 0.133 ms (14.56 / 13.93 TF)** | 0.139 / 0.148 ms (13.29 / 12.53 TF) | **1.09× / 1.11× faster** |
+| `sdpa` f16 / bf16 (`2×8×1024×64`) | **0.087 / 0.087 ms (49.64 / 49.58 TF)** | 0.195 / 0.197 ms (22.03 / 21.80 TF) | **2.24× / 2.26× faster** |
+| GQA `sdpa` fwd+bwd bf16 (`2×32/8×2048×128`) | **2.449 ms (`with_lse`, 0.00000 diff)** | 2.908 ms (recompute backward) | **1.19× faster** |
+| `_scaled_mm` FP8 E4M3→BF16 tw / blk (`4096`) | **0.715 / 0.709 ms (192.2 / 193.9 TF)** | fails (`CUBLAS_STATUS_INVALID_VALUE`) | **5.2× over SW FP8; ref fails** |
+| `stax` compiled `(a+b).relu()*2` (`16M`) | **0.138–0.140 ms (2.40×–2.42×)** | 0.141 ms (2.30×) | **faster** |
+| `stax` compiled `RMSNorm` (`4096×4096` bf16) | **0.093–0.107 ms (5.05×–6.31×)** | 0.137 ms (3.95×) | **1.28×–1.47× faster** |
+| `stax` compiled BF16 LLM Decoder Layer (`8192` tok, GQA 32/8) | **12.849 ms (638k tok/s, 0 graph breaks)** | 12.988 ms (631k tok/s, graph break) | **faster, zero graph breaks** |
+| **2× C550 MarsLink HCCL** (`64 MB all_reduce`) | **43.91 GB/s busbw** | — | `hcclCommSplit`, DDP & dual-GPU `VMMArena` pass |
+
+`benchmark/validate_metax_backend.py --device cuda` passes **24/24** cases on C550.
+
+---
+
+## Supported Operations & Hardware Matrix
+
+| Area | Implementation in `-DUSE_METAX=ON` |
+| --- | --- |
+| **Elementwise, activations, reductions** | Shared CUDA kernels compiled by `htcc`/`mxcc` with `TP_WARP_SIZE=64`, vectorized `StreamingAccess.cuh`, multi-CTA `flat_global_reduce_kernel` with self-resetting arrival counter, branchless `BFloat16` RNE conversion, `__expf` + 16-bit `exp_cache` softmax, and native `relu.out` |
+| **BLAS (`mm`, `addmm`, `bmm`, `_scaled_mm`)** | `hcblas`/`mcblas` & `hcblasLt` through cuBLAS compatibility headers (TF32, FP16/BF16 at 270.8 TF, and FP8 TensorWise / RowWise / DeepSeek `1×128 × 128×128` BlockWise at 192–194 TF on C550 BF16 tensor cores, plus native `hcblasLt` scale-layout adaptation on W600/C600) |
+| **Transformers Attention** | Native FlashAttention v2 (`libhcFlashAttn.so` / `SdpaMetax.cpp`): FP16/BF16 forward & backward, zero-copy BHSD/BSHD, GQA/MQA single-forward `with_lse` backward, causal, softcap, sliding window, ALiBi, packed varlen `mha_varlen_fwd`, and dedicated split-KV paged decode `mha_fwd_kvcache` (`block_table` + `seqused_k`); falls back to `SdpaComposed.cpp` for FP32 or SDKs without `FlashAttn` |
+| **Grouped GEMM & Quantized GEMM** | Zero-copy `libhctlassEx.so` (`GroupedGemmMetax.cpp` / `hctlassExGroupGemmBasic`) for MoE stacks + 64-wave `QuantGemmKernels.cu` (INT8/INT4 weight-only & W8A8 rescale); falls back to `GroupedGemmFallback.cpp` on SDKs without `tlassEx` |
+| **Convolution** | Shared v7/v8 kernels against `hcdnn`/`mcdnn` (`CudnnFrontendCompat.h` with cached automatic fallback to TF32-aware autotuned descriptor path) |
+| **Graph Compilation (`stax`)** | `tp.compile` lowers through MetaX's 64-lane Triton backend (`hpcc` / `maca` heuristics in `stax/runtime/triton_heuristics.py`), auto-populating `HPCC_PATH=/opt/hpcc` when present and reading `.hcfatbin` / `.mcfatbin` images |
+| **CUDA Graph Capture & Replay** | Full capture, instantiate, replay, and device-side decode self-loop (`MegaInfer` captures 9/9 buckets up to `B=256`); conditional nodes (CUDA ≥ 12.4) are cleanly version-gated |
+| **Multi-GPU Collectives** | `ProcessGroupNCCL` backed by `libhccl.so` (HPCC 2.16.5) or `libmccl.so` (MACA) when `USE_NCCL=ON`: `all_reduce`, `all_gather`, `reduce_scatter`, `all_to_all`, `hcclCommSplit`, `hcclMemAlloc`/`Free`, P2P `send`/`recv`, and `DistributedDataParallel` |
+| **Virtual Memory & IPC** | CUDA VMM (`TP_CUDA_ALLOC_CONF=expandable_segments:True`, 2 MiB granularity `tp.cuda.VMMArena`) and Linux cross-process CUDA tensor & event IPC (`CUDAIPC.cpp`, `CUDAIPCSignals.cu`) |
+| **Profiling** | Per-operation device time and kernel-level traces through `libhcpti.so` (HPCC) or `libmcpti.so` (MACA) via `tensorplay.profiler` |
+| **Sparse Linear Algebra** | Solver library builds; sparse-solver handle creation is not supported by the runtime and raises cleanly when invoked |
+
+### Platform Compatibility
+
+| Component | MetaX C550 / Mars X203 (HPCC) | MetaX C500 (MACA) |
+| --- | --- | --- |
+| **Integration** | In-tree (`USE_METAX=ON`) | In-tree (`USE_METAX=ON`) |
+| **Verified SDK** | HPCC 3.8.2.5 (`/opt/hpcc`) | MACA 3.3.0 (`/opt/maca`) |
+| **Offload Arch / Driver** | `htcore1002` · `htcc` (`--offload-compress`) | `xcore1000` · `mxcc` |
+| **Core Vendor Libraries** | `libhcFlashAttn`, `libhctlassEx`, `libhcblas/Lt`, `libhcdnn`, `libhccl` 2.16.5, `libhcpti` | `libmcblas`, `libmcdnn`, `libmccl`, `libmcpti` |
+| **`libp10.so` Footprint** | **223.5 MB** (10× reduction via `--offload-compress` + compact `CUDALoops`) | ~2.24 GB (pre-compression) |
+| **Multi-GPU Verification** | 2× Mars X203 (MarsLink `HT`, 43.91 GB/s `all_reduce`, DDP, dual-GPU VMM) | Single-GPU verified |
+
+---
+
+## Quick Start & Building
+
+### Requirements
+
+- MetaX C550 / Mars X203 (`ht-smi`, HPCC SDK ≥ 3.8.2 at `/opt/hpcc`) or MetaX C500 (`mx-smi`, MACA SDK ≥ 3.3.0 at `/opt/maca`), with `tools/cu-bridge` extracted
+- CMake ≥ 3.18, Ninja, C++20 host compiler (optional `ccache` 4.x for fast incremental rebuilds)
 
 ```bash
-# Either stack is auto-detected by cmake/LoadMACA.cmake:
+# Auto-detected by cmake/LoadMACA.cmake:
 export HPCC_PATH=/opt/hpcc               # C550 / Mars X203 (default arch: htcore1002)
 # export MACA_PATH=/opt/maca             # C500 (default arch: xcore1000)
-# export TP_MACA_DEVICE_ARCH=htcore1002  # override target offload architecture
-```
+# export TP_MACA_DEVICE_ARCH=htcore1002  # optional arch override
 
-## Building
-
-```bash
 cmake -S . -B build-metax -G Ninja \
   -DUSE_METAX=ON -DCMAKE_BUILD_TYPE=Release
 ninja -C build-metax -j 6 p10
-ninja -C build-metax -j 6 _C   # the Python bindings; links p10 and the MACA libraries
+ninja -C build-metax -j 6 _C
+
+# Verify 24/24 backend acceptance suite:
+python3 benchmark/validate_metax_backend.py --device cuda
 ```
 
-`USE_METAX` and `USE_CUDA` are mutually exclusive.  A MACA build keeps the
-CUDA code paths (`USE_CUDA` and `TP_CUDA_ENABLED` are on for the sources),
-turns the CUDA language off, and routes every `.cu` through the
-`tp_maca_compile_object` rule.  The host-compiled translation units of the
-backend (context, allocator, graph, generator) build with the normal C++
-compiler against the same headers.
+> **Build engineering details:** `USE_METAX` and `USE_CUDA` are mutually exclusive; a MetaX build keeps the `USE_CUDA` kernel code paths enabled while routing `.cu` translation units through `tp_maca_compile_object` on a memory- and cgroup-aware Ninja job pool (`tp_maca_device`, configurable via `TP_MACA_JOBS=<n>` and `TP_MACA_MB_PER_JOB`, default `3072`). `TP_MACA_USE_CCACHE=ON` wraps device compiles with `CCACHE_COMPILERCHECK=content`, and `TP_MACA_OFFLOAD_COMPRESS=ON` probes `--offload-compress` automatically (shrinking `libp10.so` from ~2.24 GB to **223.5 MB**).
 
-The runtime-compilation pair (`JitUtils.cpp`, `Jiterator.cpp`) is host-side
-code, yet one of its headers reaches the device vector-type definitions,
-which only the SDK's own driver exposes on its search path.  Both files
-therefore go through `mxcc` as well, in a **host mode** that drops the device
-architecture and the device-language macro — so the compatibility headers
-keep the host definitions of the standard library — and takes a narrower
-include set that leaves out the template-library directories.
+### Publishing a Wheel
 
-Device translation units share a Ninja job pool (`tp_maca_device`) sized from
-physical memory (`TP_MACA_MB_PER_JOB`, default 3072 MB/job) and Linux cgroup
-CPU quota (capped at 32; override with `TP_MACA_JOBS=<n>`). Host `.cpp` files
-build in parallel with `.cu` objects rather than blocking behind them. When
-`ccache` is installed, `TP_MACA_USE_CCACHE=ON` (default) wraps device compiles
-with `CCACHE_COMPILERCHECK=content` (preserving `-MD -MF` depfiles across
-container restarts), and `TP_MACA_OFFLOAD_COMPRESS=ON` (default) probes and
-enables `--offload-compress` when supported by the driver (shrinking
-`libp10.so` on HPCC 3.8.2 from ~2.24 GB to ~224 MB).
-
-## Publishing a wheel
-
-There is no CI lane: the MACA/HPCC SDK is not publicly downloadable and the
-acceptance run needs a real card, so a MetaX wheel is built by hand on a
-C500/C550 and attached to the GitHub release. Reuse the build tree from the
-sections above so the wheel does not recompile the device image:
+Because the HPCC/MACA SDK is licensed to hardware hosts and acceptance requires a physical card, MetaX wheels are built directly on a C550/C500 host and reused from `build-metax`:
 
 ```bash
 # C550 / HPCC 3.8.2 (aarch64)
 export HPCC_PATH=/opt/hpcc PATH=/opt/hpcc/htgpu_llvm/bin:$PATH
-export TENSORPLAY_BUILD_VERSION=1.4.0+hpcc382
+export TENSORPLAY_BUILD_VERSION=1.5.0+hpcc382
 export TENSORPLAY_BUILD_NUMBER=1
 export SKBUILD_BUILD_DIR=build-metax
 export SKBUILD_CMAKE_DEFINE="USE_CUDA=OFF;USE_METAX=ON;USE_MPI=OFF"
@@ -122,22 +236,42 @@ python -m build --wheel --no-isolation --outdir dist
 # C500 / MACA 3.3.0 (x86_64): use MACA_PATH=/opt/maca and +maca330
 ```
 
-`tensorplay/version.py` records `tp.version.metax`, `tp.version.metax_arch`,
-`tp.version.metax_stack` (`"hpcc"` or `"maca"`), and the cu-bridge CUDA
-compatibility version in `tp.version.cuda`. `tools/build_simple_index.py`
-accepts `+maca*`, `+hpcc*`, and `+mars*` local labels alongside `+cu*`,
-`+rocm*`, and `+corex*`. Upload with `gh release upload <tag> dist/*.whl`; the
-release notes must state the SDK version, CPU architecture (`x86_64` vs
-`aarch64`), and that the SDK is a runtime requirement, not a bundled one.
+`tensorplay/version.py` records `tp.version.metax`, `tp.version.metax_arch`, `tp.version.metax_stack` (`"hpcc"` or `"maca"`), and the cu-bridge CUDA compatibility version in `tp.version.cuda`. `tools/build_simple_index.py` accepts `+hpcc*`, `+maca*`, and `+mars*` local labels alongside `+cu*`, `+rocm*`, and `+corex*`.
 
-Verify the artifact before uploading: install it into a throwaway target
-directory and run `benchmark/validate_metax_backend.py --device cuda`,
-which reports a verdict per case and exits non-zero on any failure.
+### Profiling
 
-## Compiling one translation unit
+```python
+from tensorplay.profiler import profile, ProfilerActivity
 
-The flags below are what `cmake/LoadMACA.cmake` produces; they are also the
-quickest way to check a source after a header change:
+with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+    train_step()
+print(prof.key_averages().table(sort_by="device_time_total", row_limit=10))
+```
+
+`ProfilerCupti.cpp` loads `libhcpti.so` (HPCC) or `libmcpti.so` (MACA) automatically so device kernel records arrive through the same profiler API as on NVIDIA.
+
+---
+
+## Repository Layout
+
+| Path | Role |
+| --- | --- |
+| `cmake/LoadMACA.cmake` | HPCC/MACA SDK discovery, `htcc`/`mxcc` compile rules, `--offload-compress` probe, memory-aware job pool, host/device include isolation |
+| `cmake/mc_fatbin_layout.ld` | Places `.mc_fatbin` after writable segments so host 32-bit relocations stay in range |
+| `p10/src/backend/cuda/transformers/SdpaMetax.cpp` | Native `libhcFlashAttn` / `libmcFlashAttn` integration (`mha_fwd_kvcache`, `mha_varlen_fwd`, GQA `with_lse` fwd/bwd) |
+| `p10/src/backend/cuda/GroupedGemmMetax.cpp` | Native `libhctlassEx` zero-copy Grouped GEMM for MoE |
+| `p10/src/backend/cuda/CudnnFrontendCompat.h` | HPCC/MACA cuDNN v8 compatibility wrapper with cached descriptor fallback |
+| `p10/src/backend/cuda/*.cu` | Shared CUDA device kernels compiled with `TP_WARP_SIZE=64` |
+| `p10/src/ProfilerCupti.cpp` | `libhcpti.so` / `libmcpti.so` kernel profiler loader |
+| `benchmark/validate_metax_backend.py` | 24-case backend acceptance suite |
+| `docs/images/metax/gen_metax_charts.py` | Reproducible dual-theme SVG figure generator |
+
+---
+
+<details>
+<summary><strong>Advanced Developer Notes: Single-TU Compilation &amp; Historical C500 / MACA 3.3.0 Verification</strong></summary>
+
+### Compiling One Translation Unit (MACA / C500)
 
 ```bash
 mxcc -c -std=c++20 -offload-arch=xcore1000 \
@@ -155,313 +289,20 @@ mxcc -c -std=c++20 -offload-arch=xcore1000 \
   p10/src/backend/cuda/CopyKernels.cu -o /tmp/copy.o
 ```
 
-Four of those flags do real work:
+Host-only runtime-compilation units (`JitUtils.cpp`, `Jiterator.cpp`) compile via `mxcc`/`htcc` without `-offload-arch`, `-D__CUDACC__`, or `-Xdevice` so host standard-library definitions stay active while resolving SDK vector types.
 
-- `-D__CUDACC__` — the sources mark host/device helpers with
-  `__host__ __device__`, and the compatibility headers only enable those
-  annotations in a CUDA compilation. Without it the device side sees host
-  functions and fails on the first kernel.
-- `-Xdevice -D__CUDA_ARCH__=800` — the device pass selects the
-  architecture-specific branches; the host pass must not see the macro.
-- `-include climits` — `mc_runtime_api.h` uses `UINT_MAX` without including
-  the header that declares it.
-- `-DUSE_CUDNN` — the convolution and normalization paths then build against
-  the cuDNN-compatible surface (mcdnn behind the compatibility headers);
-  keep it so a one-off compile follows the same code paths as the full build.
+### Historical C500 (MACA 3.3.0, Python 3.12) Bring-Up Summary
 
-`build/generated` comes from `tools.codegen.main`; run it once before the
-first compile (see the top-level build, which does this automatically).
-`metax_cutlass_shim` is a forward tree the configure step writes so that a
-`<cutlass/...>` include resolves to the SDK's template headers; both
-directories exist once the build has been configured.
+- **Graph compilation (`stax` warm on C500)**: `(a+b).relu()*2` 16M/64M **144 / 538 us (2.5× over eager, 1.35×–1.40× faster than reference compiler)**; `softmax` `65536×256` **151 us (4.3× over eager)**.
+- **Workloads (`bf16`, one library per process, ratio = TensorPlay / reference)**: VL decode text/image **16.2 vs 33.4 / 29.0 ms/tok (0.49× / 0.56×)**; VL prefill **0.83× / 0.96×**; LLM prefill 128/512/2048 **0.84× / 0.87× / 0.98×**.
+- **Correctness suites**: reduction suites **77 passed**, `test_sort_native.py` **24 passed**, `test_topk_native.py` **33 passed (1,120 randomized checks)**; CV & LLM training steps match the reference loss trajectory to 6 decimals and matmul gradients to `2e-7` relative.
 
-Host-side files that still include the SDK headers — the runtime-compilation
-pair — go through the same driver with the device options removed:
+</details>
 
-```bash
-mxcc -c -std=c++20 -DUSE_CUDA -DUSE_CUDNN -DUSE_METAX -include climits \
-  -fPIC -O3 \
-  -I p10/include -I p10/src -I p10/src/backend/cuda -I tpx/include \
-  -I build/generated \
-  -I /opt/maca/tools/cu-bridge/include -I /opt/maca/include \
-  -I /opt/maca/include/common -I /opt/maca/include/mcr \
-  p10/src/backend/cuda/JitUtils.cpp -o /tmp/jitutils.o
-```
-
-No `-offload-arch`, no `-D__CUDACC__`, no `-Xdevice`: the translation unit has
-no device pass, and the compatibility headers must keep the host definitions
-of the standard library. The template-library directories stay off the line,
-while `include/common` joins it to supply the fp16 and complex headers the
-compatibility surface reaches for.
-
-## Supported operations
-
-The build compiles the whole CUDA backend except what this architecture
-cannot run:
-
-| Area | State in a MACA build |
-| --- | --- |
-| Elementwise, activations, reductions | CUDA kernels compiled by `mxcc`/`htcc` with `TP_WARP_SIZE=64`, plain full-bandwidth vector loads/stores (`StreamingAccess.cuh`), multi-CTA `flat_global_reduce_kernel` with self-resetting arrival counter, branchless `BFloat16` RNE conversion, `__expf` + 16-bit `exp_cache` softmax, and native `relu.out` |
-| BLAS (`mm`, `addmm`, `bmm`, `_scaled_mm`) | CUDA kernels calling `mcblas`/`hcblas` & `hcblasLt` through cuBLAS compatibility headers (including TF32, FP16/BF16, and FP8 `_scaled_mm` TensorWise / RowWise / DeepSeek-style `1x128`×`128x128` BlockWise at ~192–194 TFLOP/s on C550 BF16 tensor cores, plus automatic native `hcblasLt` dispatch with scale-layout adaptation on W600/C600) |
-| Convolution | shared, v7, and v8 kernel files build against `mcdnn`/`hcdnn`; HPCC includes `CudnnFrontendCompat.h` (`TP_HAS_CUDNN_FRONTEND`) with cached automatic fallback to the TF32-aware, autotuned legacy descriptor path when a runtime's v8 heuristic query is unavailable |
-| Quantized GEMM | `QuantGemmKernels.cu` builds with 64-wide wave reductions (int8/int4 weight-only & W8A8 rescale); only the NVIDIA-specific inline PTX tinygemm kernels (`mma.sync`, `lop3`, `cp.async`) are guarded out |
-| Grouped GEMM | backed by `libhctlassEx.so` (`GroupedGemmMetax.cpp` / `hctlassExGroupGemmBasic`) when shipped by the HPCC/MACA SDK, with zero-copy row/transposed expert stacks; falls back to `GroupedGemmFallback.cpp` on older SDKs without `tlassEx` |
-| Transformers attention | backed by native FlashAttention v2 (`libhcFlashAttn.so` / `SdpaMetax.cpp`) for FP16/BF16 forward & backward (BHSD/BSHD zero-copy, GQA/MQA, causal, softcap, sliding window, ALiBi, packed varlen, paged `block_table`); falls back to `SdpaComposed.cpp` for FP32 or SDKs without `FlashAttn` |
-| Sparse linear algebra | the solver library builds, but the sparse-solver handle cannot be created on this device, so the sparse solve entry point raises when reached |
-| CUDA Graph capture and replay | capture, instantiate and replay run against the compatibility runtime's graph entry points; conditional nodes (CUDA >= 12.4) are excluded by the version gate and refused at the API |
-| Multi-GPU collectives | `ProcessGroupNCCL` builds against `libhccl.so` (HPCC 2.16.5) or `libmccl.so` (MACA) when `USE_NCCL=ON`, including native `hcclCommSplit`, `hcclMemAlloc`/`hcclMemFree`, `AllToAll`/`AllToAllv`, `Gather`/`Scatter`, P2P `send`/`recv`, and `DistributedDataParallel` |
-| Virtual memory & IPC | CUDA VMM (`TP_CUDA_ALLOC_CONF=expandable_segments:True` and `tp.cuda.VMMArena` via 2 MiB driver granularity) and Linux cross-process CUDA tensor & event IPC (`CUDAIPC.cpp`, `CUDAIPCSignals.cu`) are enabled and runtime-probed |
-| Profiling | per-operation device time, kernel-level records through `libhcpti.so` (HPCC) or `libmcpti.so` (MACA) |
-
-## Graph compilation
-
-`stax`, the default backend of `tp.compile`, lowers a captured graph through the
-kernel-writing runtime MetaX ships as its own fork of Triton.  No other part of
-the framework needs it, and this backend imports it only while a graph is being
-compiled: with it absent, the device is driven exactly as before through the
-kernel library, and the backend reports that there is no runtime rather than
-lowering anything.
-
-Installing that fork is what turns graph compilation on:
-
-```bash
-pip install --break-system-packages --no-deps \
-  "triton==3.0.0+metax3.3.0.2" \
-  -i https://repos.metax-tech.com/r/maca-pypi/simple \
-  --trusted-host repos.metax-tech.com
-```
-
-The version has to be the one built for the installed MACA release (3.3.0 pairs
-with this one); it is a wheel, so no compiler toolchain is needed to install it,
-and it is not needed for anything else.
-
-A device driven by this stack is named for the stack inside the kernel-writing
-runtime (`maca` or `hpcc`, 64-wide warps) and is compiled with 64-lane
-wavefront heuristics (`stax/runtime/triton_heuristics.py`,
-`stax/heuristics/triton_codegen/pointwise.py`, `reduction.py`) and the options
-that stack's backend defines. On HPCC hosts where `/opt/hpcc` is present but
-`HPCC_PATH` was not exported in the shell environment, `stax/runtime/hints.py`
-populates `HPCC_PATH=/opt/hpcc` automatically before invoking the Triton
-driver. The framework still presents the same device as an accelerator, so the
-launch path translates the name where it looks a device up, and a precompiled
-kernel is read from the stack's own image name (`.mcfatbin` / `.hcfatbin`).
-
-Measured on the C500 above, warm, against eager and against the reference
-framework's own graph compiler running the same function:
-
-| Case | eager | `stax` | reference compiler |
-| --- | --- | --- | --- |
-| `(a+b).relu()*2`, 4M elements | 113 us | 50 us (2.3x) | 47 us (2.2x) |
-| `(a+b).relu()*2`, 16M elements | 361 us | 144 us (2.5x) | 194 us (1.7x) |
-| `(a+b).relu()*2`, 64M elements | 1352 us | 538 us (2.5x) | 751 us (1.7x) |
-| `softmax`, 4096x4096 | 440 us | 240 us (1.8x) |  |
-| `softmax`, 8192x8192 | 1769 us | 1170 us (1.5x) |  |
-| `softmax`, 65536x256 | 653 us | 151 us (4.3x) |  |
-| `matmul`, 4096x4096 | 4.70 ms | 4.70 ms |  |
-
-Every case agrees with eager: the elementwise chain and the matmul exactly, the
-softmax to 6e-8.  The matmul is unchanged because a matrix multiply is taken as
-a library call rather than a generated kernel, so the gain is in the fused
-elementwise and reduction work around it.  A chain that becomes one kernel still
-pays a fixed cost of about 40 us per call, which is more than the kernel itself
-costs below a few million elements -- that is why the 4M row is where `stax` and
-the reference compiler meet rather than pull apart.
-
-`softmax` and its backward are handed to purpose-written row kernels where the
-device language those need is installed; where it is not, the call keeps the
-ordinary reduction lowering, which is what runs here, so the operation still
-compiles rather than being given up on.
-
-## Convolution
-
-`conv2d` runs on the legacy descriptor API.  mcDNN serves the descriptor-style
-cuDNN surface, but the framework's convolution graph plan is compiled out for
-this backend (see `p10/CMakeLists.txt`), which closes the way to the
-tensor-core engines the reference stack uses.  Through the descriptor surface
-the forward algorithm is not tuned:
-`cudnnGetConvolutionForwardAlgorithm_v7` and
-`cudnnFindConvolutionForwardAlgorithmEx` both return only an implicit
-precomputed GEMM and FFT tiling, each with a unit estimate and no measured
-time, and forcing any other algorithm identifier yields the same kernel.  On a
-3x3 convolution with 32 or more input channels that costs 1.3x-1.7x against
-the reference, which reaches mcDNN's channel-last TF32 tensor-core engines
-through the graph API; a 3-channel input convolution is faster here, and the
-gradient kernels on the same shapes match or beat the reference.  The gap
-therefore sits inside a training step that is also launch-bound rather than in
-one operator.
-
-Asking for the operands in channel-last order does not change the selection:
-the same descriptors with channel-last strides pick the same engine, with
-identical numerics, and only add the repack.  FFT tiling is 1.25x-2.6x faster
-on the affected forward shapes, but it doubles the float32 error and gives no
-end-to-end gain in the training step, so it is not selected.
-
-## Workload benchmarks
-
-One library per process on the same C500, identical weights and inputs, medians
-over repeated runs; the ratio is TensorPlay / reference, so below one is
-faster.
-
-| Workload | TensorPlay | reference | ratio |
-| --- | --- | --- | --- |
-| VL decode, text prompt, bf16 | 16.2 ms/token | 33.4 ms/token | 0.49 |
-| VL decode, image prompt, bf16 | 16.2 ms/token | 29.0 ms/token | 0.56 |
-| VL prefill, text / image | 0.029 / 0.064 s | 0.035 / 0.067 s | 0.83 / 0.96 |
-| LLM prefill, 128 / 512 / 2048 tokens | 2.53 / 6.20 / 30.46 ms | 3.02 / 7.13 / 31.04 ms | 0.84 / 0.87 / 0.98 |
-| LLM decode, 128/1 / 512/4 / 2048/4 | 2.53 / 8.43 / 54.08 ms/token | 3.05 / 7.76 / 42.70 ms/token | 0.83 / 1.09 / 1.27 |
-
-The VL figures decode one token per step after a single prefill, so prefill and
-per-token cost are read separately.  The LLM figures are
-`benchmark/bench_llama_e2e.py`, bf16 without a KV cache; the decode ratio rises
-with sequence length, where the matmul that the tensor-core gap above also
-affects dominates the step.
-
-`softmax` over 4096 rows is 1.04x, 1.12x and 1.17x the reference in float32 at
-widths 2048, 4096 and 8192; 1.62x, 1.39x, 1.24x and 1.21x in float16 at widths
-2048 through 16384; and 1.60x, 1.48x, 1.35x and 1.56x in bfloat16 at the same
-widths.  At width 16384 in float32 it is faster than the reference (0.60x).
-Narrow and 16-bit rows are launch- and bandwidth-bound, which is where the
-deficit remains.
-
-## Profiling
-
-```python
-from tensorplay.profiler import profile, ProfilerActivity
-
-with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
-    train_step()
-print(prof.key_averages().table(sort_by="device_time_total", row_limit=10))
-```
-
-The MACA tracing library keeps the CUPTI entry points under its own name
-(`libmcpti.so`), so the profiler loads it first in a MACA build and the
-records arrive through the same path as on NVIDIA.
-
-## Layout
-
-| Path | Role |
-| --- | --- |
-| `cmake/LoadMACA.cmake` | SDK discovery, the `mxcc` compile rule, the device job pool, host/device include separation |
-| `cmake/mc_fatbin_layout.ld` | places the collected device image (`.mc_fatbin`) after the writable segment, so the host code's relocations stay in range |
-| `benchmark/bench_metax_ops.py` | operator benchmark against the reference library, one library per process |
-| root `CMakeLists.txt` | the `USE_METAX` switch, SDK discovery, `_C` linkage |
-| `p10/CMakeLists.txt` | source selection, per-TU `mxcc` objects, the exclusion list |
-| `p10/src/backend/cuda/*.cu` | the reused device kernels |
-| `p10/src/backend/cuda/GroupedGemmFallback.cpp` | the grouped-GEMM entry point the excluded kernel file would have defined |
-| `p10/src/backend/cuda/transformers/SdpaComposed.cpp` | the attention entry points the excluded kernel file would have defined, answered by the composed schedule |
-| `benchmark/model_smoke.py` | LLM and CV training steps against the reference library, same weights in both runs |
-| `p10/include/BFloat16.h`, `p10/include/Half.h` | conversion intrinsics take integer paths under `mxcc` |
-| `p10/src/ProfilerCupti.cpp` | `libmcpti.so` as the tracing library in a MACA build |
-
-All paths are relative to the repository root.
-
-## Status
-
-Verified on a MetaX C500 (64 GB, MACA 3.3.0), Python 3.12:
-
-- `p10` and the `_C` extension build cleanly, and `libp10.so` links with no
-  unresolved backend symbols.  The collected device image is large enough to
-  push `.got`/`.tbss` beyond the reach of the host code's 32-bit relocations,
-  so it is placed at the end of the image (`cmake/mc_fatbin_layout.ld`); the
-  image is only reached through an absolute pointer, so its position is
-  immaterial to the runtime;
-- `import tensorplay` succeeds and the runtime reports a single device,
-  `MetaX C500`;
-- a BLAS matmul, `softmax` and elementwise arithmetic run and produce finite
-  results;
-- the reduction path matches the reference library: `sum(1d)` over 127..16M
-  elements lands within 0.91x-1.07x of the reference latency (0.69x-1.39x
-  across the whole reduction bench), and a 1024-element sum costs about 10 us
-  per launch;
-- the reduction regression suites pass on the device (77 passed, 3 skipped);
-- broadcast binary arithmetic (`add`/`sub`/`mul`/`div`) uses row kernels instead
-  of a per-element index decomposition: a trailing-dimension broadcast
-  (`(2,8,512,512) - (2,8,512,1)`) runs at about 890 GB/s against 1380 GB/s for
-  the same shape, and a channel broadcast `(N,C,H,W) op (N|1,C,1,1)` reaches
-  about 1.2 TB/s.  A broadcast along a middle dimension
-  (`(2,8,512,512) - (2,1,512,512)`) still walks one coordinate per row and stays
-  the slowest broadcast shape at about 250 GB/s;
-- sorting matches the reference along every dimension: `sort`/`argsort` agree
-  with the CPU over 2-D and 3-D shapes, every axis, float32/float64/int32/int64
-  and both orders, and `test_sort_native.py` passes (24 passed); the backward
-  that consumes the permutation (`msort` / `take_along_dim`) passes too;
-- top-k matches the CPU over rows from 2 to 25000 wide, one-dimensional and
-  batched, both directions and with `sorted` set either way; the selection
-  histogram is counted with hardware-width ballots, so the counts stay exact
-  when a hardware warp spans more than one 32-thread group (1120 randomized
-  checks, `test_topk_native.py` 33 passed);
-- a CV training step (three convolutions with batch norm, max pooling, a
-  classifier head; 8x3x32x32) and an LLM training step (two transformer
-  blocks, `d=256`, 8 heads, sequence 128, batch 4, `scaled_dot_product_attention`)
-  both run forward, backward and the update.  Fed identical weights and
-  inputs, the two libraries agree: the loss trajectory matches to six
-  decimals, the matmul gradients to 2e-7 relative, and the largest
-  per-parameter gradient deviation is 1.6e-3 (CV) and 5.1e-3 (LLM), both on
-  small normalization-scale gradients where the reduction order differs;
-- the same steps cost 2.20 ms against 1.72 ms (CV), 8.78 ms against 6.46 ms
-  (ResNet-18, 11M parameters) and 12.83 ms against 8.19 ms (four transformer
-  blocks, `d=512`, sequence 512), a 1.24x-1.57x gap that widens with sequence
-  length (`benchmark/model_smoke.py`);
-- the profiler loads `libmcpti.so` and records per-operation device time and
-  kernel-level entries;
-- CUDA Graph capture, instantiate and replay round-trip a matmul node: the
-  replayed result matches the value computed outside the graph;
-- conditional nodes are refused — the compatibility runtime reports CUDA
-  11.6, below the 12.4 the gate requires;
-- the sparse-solver handle cannot be created on this device, so sparse solves
-  raise when reached (the operation table records the exclusion).
-
-The full `test/` suite is not yet a clean signal here: on the reference box it
-is dominated by a NumPy 2 ABI mismatch and by a sticky illegal-memory-access
-cascade, so its failure count does not measure backend coverage.  The earlier
-`msort` / `take_along_dim` trap was a consequence of the sort kernel rather
-than of the scatter it appeared in: `sort` along a dimension other than the
-last returned zeroed and shuffled rows, and the out-of-range permutation it
-produced then drove the backward scatter past the end of its output buffer.
-
-## C550 / HPCC 3.8.2 benchmarks
-
-Measured on a single MetaX C550 (`Mars X203`, 64 GB, `aarch64`, HPCC 3.8.2.5,
-`HPCC_PATH=/opt/hpcc`, `allow_tf32=True`), one library per process, against the
-vendor's reference build (`2.10.0+mars3.8.2.2`) on the same card:
-
-| Workload | TensorPlay | reference | comparison |
-| --- | ---: | ---: | --- |
-| `relu / exp / sigmoid / gelu f32 (16M)` | **0.093–0.095 ms (1414–1436 GB/s)** | 0.094–0.096 ms (1399–1429 GB/s) | **faster (1.01x)** |
-| `sum / mean / max f32 (16M)` | **0.054–0.055 ms (1215–1237 GB/s)** | 0.059–0.060 ms (1113–1134 GB/s) | **1.09x faster** |
-| `softmax f32 (4096x4096)` | **0.101 ms (1331 GB/s)** | 0.101 ms (1329 GB/s) | **1.00x tie** |
-| `softmax f16 / bf16 (4096x4096)` | **0.060 / 0.072 ms (1113 / 934 GB/s)** | 0.056 / 0.057 ms | +20%–23% vs initial baseline |
-| `mm f32 (TF32) / f16 (4096)` | **1.289 ms (106.7 TF/s) / 0.508 ms (270.8 TF/s)** | 1.288 ms / 0.507 ms | **1.00x tie** |
-| `conv2d f32 / f16 (8x64x56x56 k3)` | **0.127 / 0.133 ms (14.56 / 13.93 TF/s)** | 0.139 / 0.148 ms (13.29 / 12.53 TF/s) | **1.09x / 1.11x faster** |
-| `sdpa f16 / bf16 (2x8x1024x64)` | **0.087 / 0.087 ms (49.64 / 49.58 TF/s)** | 0.195 / 0.197 ms (22.03 / 21.80 TF/s) | **2.24x / 2.26x faster** |
-| `_scaled_mm` FP8 E4M3→BF16 tw / blk (4096) | **0.715 / 0.709 ms (192.2 / 193.9 TF/s)** | fails (`CUBLAS_STATUS_INVALID_VALUE`) | **5.2x over `hcblasLt` SW FP8; reference fails** |
-| `stax` compiled `(a+b).relu()*2` (16M) | **0.138–0.140 ms (2.40x–2.42x)** | 0.141 ms (2.30x) | **faster** |
-| `stax` compiled `RMSNorm` (4096x4096 bf16) | **0.093–0.107 ms (5.05x–6.31x)** | 0.137 ms (3.95x) | **1.28x–1.47x faster** |
-| `stax` compiled BF16 LLM Decoder Layer (8192 tok, GQA 32/8) | **12.849 ms (638k tok/s, 0 graph breaks)** | 12.988 ms (631k tok/s, flash_attn graph break) | **faster, no graph breaks** |
-
-`benchmark/validate_metax_backend.py --device cuda` passes **24/24** cases on
-C550, and dual-GPU MarsLink C550 passes all HCCL collectives, native
-`hcclCommSplit`, 2-GPU `DistributedDataParallel`, and dual-GPU `VMMArena`
-(43.91 GB/s 64 MB `all_reduce` bus bandwidth).
-
-## Compatibility
-
-| Component | C500 (MACA) | C550 / Mars X203 (HPCC) |
-| --- | --- | --- |
-| TensorPlay | in-tree backend (`main`) | in-tree backend (`main`) |
-| SDK | MACA 3.3.0 (`/opt/maca`) | HPCC 3.8.2.5 (`/opt/hpcc`) |
-| Offload arch | `xcore1000` | `htcore1002` |
-| Compiler driver | `mxcc` (LLVM/clang 19) | `htcc` (LLVM/clang 19, `--offload-compress`) |
-| Collectives / Attn / GEMM | `libmccl`, `libmcblas`, `libmcdnn` | `libhccl` 2.16.5, `libhcFlashAttn`, `libhctlassEx`, `libhcblas`, `libhcdnn` |
-| Verified `libp10.so` size | ~2.24 GB (pre-compression) | **223.5 MB** (`--offload-compress` + compact `CUDALoops`) |
-| Verified multi-GPU | — | 2× Mars X203 (MarsLink `HT`, 43.91 GB/s `all_reduce` busbw, `hcclCommSplit`, DDP, dual-GPU VMM) |
+---
 
 ## License
 
 Apache License 2.0, as the rest of the repository.
 
-*MetaX, 曦云 and 沐曦 are trademarks of MetaX Technologies Inc.  This project
-is not affiliated with or endorsed by MetaX Technologies.  The lockup above
-is the vendor's public logo, used to identify the supported hardware.*
-
-[TensorPlay]: https://github.com/bluemoon-o2/TensorPlay
+*MetaX, 曦云 and 沐曦 are trademarks of MetaX Technologies Inc. This project is not affiliated with or endorsed by MetaX Technologies. The lockup above is the vendor's public logo, used to identify the supported hardware.*

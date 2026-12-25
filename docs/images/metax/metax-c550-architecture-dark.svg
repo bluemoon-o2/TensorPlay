@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 474" width="1180" height="474">
+<rect x="0.5" y="0.5" width="1179" height="473" rx="14" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<rect x="28.0" y="20.0" width="260.0" height="22.0" rx="11.0" fill="#172554" stroke="#1E3A8A" stroke-width="1"/>
+<text x="158.0" y="34.7" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#93C5FD" text-anchor="middle">ZERO FORK · SINGLE "CUDA" SURFACE</text>
+<text x="28.0" y="64.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="21" font-weight="700" fill="#F0F6FC" text-anchor="start">TensorPlay Mega Full-Stack Architecture on MetaX (HPCC / MACA)</text>
+<rect x="28" y="82" width="1124" height="86" rx="10" fill="#111B2E" stroke="#2563EB" stroke-width="1.2"/>
+<text x="42.0" y="129.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#C9D1D9" text-anchor="start">MEGA ECOSYSTEM</text>
+<rect x="186.0" y="90.0" width="310.7" height="70.0" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="198.0" y="110.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">MegaInfer</text>
+<text x="198.0" y="129.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#C9D1D9" text-anchor="start">Continuous batching · CUDA Graph self-loop</text>
+<text x="198.0" y="145.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#8B949E" text-anchor="start">Radix prefix cache · Multi-LoRA · OpenAI API</text>
+<rect x="506.7" y="90.0" width="310.7" height="70.0" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="518.7" y="110.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">megaTrain</text>
+<text x="518.7" y="129.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#C9D1D9" text-anchor="start">Fused Linear CE · GQA with_lse backward</text>
+<text x="518.7" y="145.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#8B949E" text-anchor="start">GradCkpt · Fused AdamW · DDP / FSDP</text>
+<rect x="827.3" y="90.0" width="310.7" height="70.0" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="839.3" y="110.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">megaRL</text>
+<text x="839.3" y="129.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#C9D1D9" text-anchor="start">GRPO / PPO / DAPO · StalenessBudget</text>
+<text x="839.3" y="145.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#8B949E" text-anchor="start">MegaInfer rollout ↔ MegaTrain weight sync</text>
+<rect x="28" y="182" width="1124" height="86" rx="10" fill="#0D222B" stroke="#0891B2" stroke-width="1.2"/>
+<text x="42.0" y="229.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#C9D1D9" text-anchor="start">TENSORPLAY CORE</text>
+<rect x="186.0" y="190.0" width="230.5" height="70.0" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="198.0" y="210.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">p10 C++20 Core</text>
+<text x="198.0" y="229.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#C9D1D9" text-anchor="start">128-bit lock-free dispatcher</text>
+<text x="198.0" y="245.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#8B949E" text-anchor="start">64-wave kernels · 223.5 MB libp10</text>
+<rect x="426.5" y="190.0" width="230.5" height="70.0" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="438.5" y="210.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">tpx Autograd</text>
+<text x="438.5" y="229.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#C9D1D9" text-anchor="start">Explicit DAG backward engine</text>
+<text x="438.5" y="245.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#8B949E" text-anchor="start">GQA with_lse single-forward bwd</text>
+<rect x="667.0" y="190.0" width="230.5" height="70.0" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="679.0" y="210.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">stax Compiler</text>
+<text x="679.0" y="229.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#C9D1D9" text-anchor="start">tp.compile · 64-lane Triton</text>
+<text x="679.0" y="245.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#8B949E" text-anchor="start">Zero graph-break LLM blocks</text>
+<rect x="907.5" y="190.0" width="230.5" height="70.0" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="919.5" y="210.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">VMM &amp; Distributed</text>
+<text x="919.5" y="229.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#C9D1D9" text-anchor="start">VMMArena 2 MiB · CUDA IPC</text>
+<text x="919.5" y="245.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#8B949E" text-anchor="start">ProcessGroupNCCL (HCCL/MCCL)</text>
+<rect x="28" y="282" width="1124" height="86" rx="10" fill="#0D261F" stroke="#059669" stroke-width="1.2"/>
+<text x="42.0" y="329.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#C9D1D9" text-anchor="start">HPCC / MACA SDK</text>
+<rect x="186.0" y="290.0" width="230.5" height="70.0" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="198.0" y="310.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">libhcFlashAttn</text>
+<text x="198.0" y="329.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#C9D1D9" text-anchor="start">mha_fwd_kvcache (split-KV)</text>
+<text x="198.0" y="345.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#8B949E" text-anchor="start">mha_varlen_fwd · GQA fwd/bwd</text>
+<rect x="426.5" y="290.0" width="230.5" height="70.0" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="438.5" y="310.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">libhcblas / Lt</text>
+<text x="438.5" y="329.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#C9D1D9" text-anchor="start">270.8 TFLOP/s FP16 GEMM</text>
+<text x="438.5" y="345.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#8B949E" text-anchor="start">193.9 TF FP8 BlockWise GEMM</text>
+<rect x="667.0" y="290.0" width="230.5" height="70.0" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="679.0" y="310.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">libhctlassEx</text>
+<text x="679.0" y="329.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#C9D1D9" text-anchor="start">Zero-copy Grouped GEMM</text>
+<text x="679.0" y="345.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#8B949E" text-anchor="start">Hardware-native MoE dispatch</text>
+<rect x="907.5" y="290.0" width="230.5" height="70.0" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="919.5" y="310.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">hcdnn · hccl · hcpti</text>
+<text x="919.5" y="329.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#C9D1D9" text-anchor="start">Conv / Norm · Profiler traces</text>
+<text x="919.5" y="345.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#8B949E" text-anchor="start">43.91 GB/s MarsLink all_reduce</text>
+<rect x="28" y="382" width="1124" height="64" rx="10" fill="#161B22" stroke="#4B5563" stroke-width="1.2"/>
+<text x="42.0" y="418.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#C9D1D9" text-anchor="start">METAX SILICON</text>
+<rect x="186.0" y="390.0" width="471.0" height="48.0" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="198.0" y="409.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">MetaX C550 (Mars X203 · htcore1002)</text>
+<text x="198.0" y="427.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#8B949E" text-anchor="start">64 GB HBM2e · 1,500 GB/s · 270 TF BF16 · 450W TDP · MarsLink HT</text>
+<rect x="667.0" y="390.0" width="471.0" height="48.0" rx="7" fill="#0D1117" stroke="#262E3A" stroke-width="1"/>
+<text x="679.0" y="409.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#F0F6FC" text-anchor="start">MetaX C500 (xcore1000)</text>
+<text x="679.0" y="427.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#8B949E" text-anchor="start">64 GB HBM · MACA 3.3.0 (mxcc) · Shared in-tree CUDA kernel surface</text>
+<line x1="360" y1="168" x2="360" y2="182" stroke="#22D3EE" stroke-width="1.8"/>
+<polygon points="356,177 364,177 360,183" fill="#22D3EE"/>
+<line x1="660" y1="168" x2="660" y2="182" stroke="#22D3EE" stroke-width="1.8"/>
+<polygon points="656,177 664,177 660,183" fill="#22D3EE"/>
+<line x1="960" y1="168" x2="960" y2="182" stroke="#22D3EE" stroke-width="1.8"/>
+<polygon points="956,177 964,177 960,183" fill="#22D3EE"/>
+<line x1="360" y1="268" x2="360" y2="282" stroke="#22D3EE" stroke-width="1.8"/>
+<polygon points="356,277 364,277 360,283" fill="#22D3EE"/>
+<line x1="660" y1="268" x2="660" y2="282" stroke="#22D3EE" stroke-width="1.8"/>
+<polygon points="656,277 664,277 660,283" fill="#22D3EE"/>
+<line x1="960" y1="268" x2="960" y2="282" stroke="#22D3EE" stroke-width="1.8"/>
+<polygon points="956,277 964,277 960,283" fill="#22D3EE"/>
+<line x1="360" y1="368" x2="360" y2="382" stroke="#22D3EE" stroke-width="1.8"/>
+<polygon points="356,377 364,377 360,383" fill="#22D3EE"/>
+<line x1="660" y1="368" x2="660" y2="382" stroke="#22D3EE" stroke-width="1.8"/>
+<polygon points="656,377 664,377 660,383" fill="#22D3EE"/>
+<line x1="960" y1="368" x2="960" y2="382" stroke="#22D3EE" stroke-width="1.8"/>
+<polygon points="956,377 964,377 960,383" fill="#22D3EE"/>
+<text x="28.0" y="464.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#8B949E" text-anchor="start">In-tree USE_METAX=ON backend · Compiled via htcc/mxcc through tools/cu-bridge · Same tensorplay.cuda API across 11 hardware families</text>
+</svg>

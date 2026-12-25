@@ -70,6 +70,7 @@
     <img src="https://img.shields.io/badge/CPU-可用-11B5D1?style=flat-square&labelColor=23347A" alt="CPU">
     <img src="https://img.shields.io/badge/CUDA-12.x%20%7C%2013.x-23347A?style=flat-square&labelColor=11B5D1&logo=nvidia&logoColor=white" alt="NVIDIA CUDA">
     <img src="https://img.shields.io/badge/ROCm-7.2-23347A?style=flat-square&labelColor=11B5D1&logo=amd&logoColor=white" alt="AMD ROCm">
+    <a href="./docs/metax.zh.md"><img src="https://img.shields.io/badge/MetaX-C550%20%7C%20C500-23347A?style=flat-square&labelColor=11B5D1" alt="MetaX C550 | C500"></a>
     <img src="https://img.shields.io/badge/Vulkan-1.0-23347A?style=flat-square&labelColor=11B5D1&logo=vulkan&logoColor=white" alt="Vulkan">
     <img src="https://img.shields.io/badge/MPS-macOS%20Metal-23347A?style=flat-square&labelColor=11B5D1&logo=apple&logoColor=white" alt="Apple MPS">
     <img src="https://img.shields.io/badge/MUSA-Moore%20Threads-23347A?style=flat-square&labelColor=11B5D1" alt="Moore Threads MUSA">
@@ -202,7 +203,7 @@ TensorPlay 将请求分派到十一大后端家族——五个内置后端，各
 | <img src="docs/images/backends/cpu.svg" height="18" alt="CPU">&nbsp;**CPU** | x86_64 / aarch64 —— SIMD、BLAS、oneDNN、MKL | 始终内置 | `tp.cpu.is_available()` |
 | <img src="docs/images/backends/nvidia.svg" height="18" alt="NVIDIA">&nbsp;**CUDA** | NVIDIA GPU —— CUDA 12.x / 13.x，cuBLAS / cuDNN | `USE_CUDA=ON` | `tp.cuda.is_available()` |
 | <img src="docs/images/backends/amd.svg" height="18" alt="AMD">&nbsp;**ROCm&nbsp;/&nbsp;HIP** | AMD GPU —— ROCm 7.2，MIOpen | `USE_ROCM=ON` | 构建期开关 |
-| <img src="docs/images/backends/metax.png" height="18" alt="MetaX">&nbsp;[**MetaX&nbsp;(MACA)**](docs/metax.md) | MetaX C500（曦云）—— MACA SDK，`mxcc` 编译 | `USE_METAX=ON` | 构建期开关 |
+| <img src="docs/images/backends/metax.png" height="18" alt="MetaX">&nbsp;[**MetaX&nbsp;(HPCC&nbsp;/&nbsp;MACA)**](docs/metax.zh.md) | 沐曦 C550 / C500（曦云）—— HPCC 3.8.2（`htcc`）与 MACA 3.3.0（`mxcc`），原生 FlashAttention v2 / tlassEx / HCCL | `USE_METAX=ON` | `tp.cuda.is_available()` |
 | <img src="docs/images/backends/iluvatar.png" height="18" alt="Iluvatar">&nbsp;[**天数智芯&nbsp;(CoreX)**](docs/corex.md) | 天数智芯 GPU（天垓 / 智铠）—— CoreX SDK，`clang++` 编译 CUDA | `USE_COREX=ON` | 构建期开关 |
 | <img src="docs/images/backends/vulkan.svg" height="18" alt="Vulkan">&nbsp;**Vulkan** | 任意 Vulkan 1.0+ GPU —— 独立显卡或集成显卡 | `USE_VULKAN=ON` | `tp.is_vulkan_available()` |
 | <img src="docs/images/backends/apple-mps.svg" height="18" alt="Apple">&nbsp;**MPS** | Apple GPU —— Metal Performance Shaders | `USE_MPS=ON` | `tp.mps.is_available()` |
@@ -716,6 +717,28 @@ trace = ActivationPatching(model).causal_trace(clean_ids, corrupted_ids, target_
 
 > [!NOTE]
 > 完整测试方法、数值精度容差、回归记录与硬件覆盖范围（Hopper `sm90`/Blackwell `sm100` 原生 FA3/FP8 及真实多卡集群实测需在对应硬件环境运行）详见 [`devdoc/upgrade_to_v2/status.md`](devdoc/upgrade_to_v2/status.md)。
+
+#### 沐曦 MetaX C550 全栈基准实测（HPCC 3.8.2.5，64 GB HBM2e，BF16）
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/metax/metax-c550-qwen3-06b-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/metax/metax-c550-qwen3-06b-light.svg">
+    <img src="docs/images/metax/metax-c550-qwen3-06b-light.svg" alt="沐曦 C550 上 Qwen3-0.6B 端到端推理：MegaInfer 对比 vLLM-Mars" width="880">
+  </picture>
+</p>
+
+| 全栈实测场景（除注明外均为单卡 MetaX C550） | TensorPlay Mega 全栈 | 参考基线（`vllm-mars` / 厂商构建） | 实测结论 |
+| --- | ---: | ---: | --- |
+| **`MegaInfer` Qwen3-0.6B 冷启动耗时** | **11.50 s** | 158.21 s（`vllm 0.28.0`） | **快 13.76×** |
+| **`MegaInfer` Qwen3-0.6B Prefill（`B=4×2048` / `8×2048`）** | **85,580 / 85,003 tok/s** | 67,622 / 78,406 tok/s | **快 +26.6% / +8.4%** |
+| **`MegaInfer` Qwen3-0.6B Decode（`B=1` / `128` / `256` E2E）** | **394 / 10,283 / 11,144 tok/s** | 266 / 7,968 / 9,631 tok/s | **快 +48.0% / +29.1% / +15.7%（11/11 全胜）** |
+| **`MegaInfer` Qwen3-8B `B=1` 解码 / `B=8×2048` 预填充** | **86.1 tok/s（1,413.7 GB/s）/ 215.2 TF** | 76.7 tok/s / 14.58k tok/s | **94.2% HBM2e 峰值（+12.3%）· 79.7% 算力峰值** |
+| **`megaTrain` Qwen3-4B 全参 / Qwen3-8B LoRA（`16K` BF16）** | **3,742 tok/s（115.6 TF）/ 2,787 tok/s（132.3 TF）** | — | **融合 CE + GQA `with_lse` 直省 10.6 GB 显存** |
+| **FP8 块级 `_scaled_mm` / SDPA / 双卡 MarsLink HCCL** | **193.9 TF / SDPA 快 2.26× / 43.91 GB/s** | 厂商参考构建 FP8 失败 | **24/24 验收通过 · `libp10.so` 压缩至 223.5 MB（10×）** |
+| **`megaRL` GRPO 强化学习全闭环（`Qwen3-0.6B`，ARM64）** | **16 条轨迹采样 → 512.5 ms LoRA 更新** | — | **采样 → 奖励 → 训练导出全链路打通** |
+
+完整架构蓝图、硬件饱和度图表与源码构建指南详见 [**docs/metax.zh.md**](docs/metax.zh.md)（[English](docs/metax.md)）。
 
 - **端到端训练与推理服务**：Llama / ViT / ResNet-18 / EfficientNet / Swin-T / MoE / VMM 前缀缓存 LLM 推理服务，覆盖 CPU 与 CUDA、eager 与编译模式（`stax`，原生下沉）
 - **微观与子系统**：GEMM（`cuBLASLt` 与 Triton）、FlashAttention（`dQKV` / 分页 / 滑动窗口 / softcap）、复数线性代数（`cuSOLVER`）、优化器 step、dataloader、序列化、autograd DAG 开销、自定义算子调度、MPS 算子延迟

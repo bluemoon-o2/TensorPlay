@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 560" width="1180" height="560">
+<defs>
+  <linearGradient id="gradCyan_light" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#0EA5E9"/>
+    <stop offset="100%" stop-color="#06B6D4"/>
+  </linearGradient>
+  <linearGradient id="gradNavy_light" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#23347A"/>
+    <stop offset="100%" stop-color="#3B52A5"/>
+  </linearGradient>
+</defs>
+<rect x="0.5" y="0.5" width="1179" height="559" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+<rect x="28.0" y="22.0" width="232.0" height="22.0" rx="11.0" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+<text x="144.0" y="36.7" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1D4ED8" text-anchor="middle">METAX C550 · HPCC 3.8.2.5 · BF16</text>
+<text x="28.0" y="68.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#0F172A" text-anchor="start">Qwen3-0.6B End-to-End Serving: MegaInfer vs vLLM-Mars</text>
+<text x="28.0" y="88.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#64748B" text-anchor="start">1× MetaX C550 (64 GB HBM2e, aarch64) · Real checkpoint (hf-models/Qwen-Qwen3-0.6B) · Faster on 11/11 metrics</text>
+<rect x="28.0" y="104" width="270.0" height="68" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<rect x="28.0" y="104" width="4" height="68" rx="2" fill="#0EA5E9"/>
+<text x="44.0" y="132.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="21" font-weight="700" fill="#0F172A" text-anchor="start">13.76×</text>
+<text x="44.0" y="149.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155" text-anchor="start">Faster Cold Start</text>
+<text x="44.0" y="164.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400" fill="#64748B" text-anchor="start">11.50 s vs 158.21 s</text>
+<rect x="312.6" y="104" width="270.0" height="68" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<rect x="312.6" y="104" width="4" height="68" rx="2" fill="#059669"/>
+<text x="328.6" y="132.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="21" font-weight="700" fill="#0F172A" text-anchor="start">+26.6%</text>
+<text x="328.6" y="149.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155" text-anchor="start">Prefill B=4×2048</text>
+<text x="328.6" y="164.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400" fill="#64748B" text-anchor="start">85,580 vs 67,622 tok/s</text>
+<rect x="597.2" y="104" width="270.0" height="68" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<rect x="597.2" y="104" width="4" height="68" rx="2" fill="#0EA5E9"/>
+<text x="613.2" y="132.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="21" font-weight="700" fill="#0F172A" text-anchor="start">15,869</text>
+<text x="613.2" y="149.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155" text-anchor="start">Peak Decode tok/s</text>
+<text x="613.2" y="164.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400" fill="#64748B" text-anchor="start">B=256 Pure (+64.8% vs vLLM)</text>
+<rect x="881.8" y="104" width="270.0" height="68" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<rect x="881.8" y="104" width="4" height="68" rx="2" fill="#059669"/>
+<text x="897.8" y="132.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="21" font-weight="700" fill="#0F172A" text-anchor="start">100%</text>
+<text x="897.8" y="149.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155" text-anchor="start">Greedy Determinism</text>
+<text x="897.8" y="164.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400" fill="#64748B" text-anchor="start">3/3 bit-exact · 9/9 Graph buckets</text>
+<rect x="28" y="188" width="672" height="344" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="46.0" y="214.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#0F172A" text-anchor="start">Continuous-Batching Decode Throughput (tok/s)</text>
+<text x="46.0" y="231.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748B" text-anchor="start">prompt = 256, output = 128 tokens · higher is better</text>
+<rect x="393" y="204" width="10" height="10" rx="2.5" fill="#0EA5E9"/>
+<text x="407.0" y="213.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#334155" text-anchor="start">MegaInfer Pure</text>
+<rect x="506" y="204" width="10" height="10" rx="2.5" fill="#23347A"/>
+<text x="520.0" y="213.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#334155" text-anchor="start">MegaInfer E2E</text>
+<rect x="608" y="204" width="10" height="10" rx="2.5" fill="#94A3B8"/>
+<text x="622.0" y="213.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#334155" text-anchor="start">vLLM-Mars</text>
+<line x1="96.0" y1="244" x2="96.0" y2="474" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="96.0" y="488.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#64748B" text-anchor="middle">0</text>
+<line x1="208.7" y1="244" x2="208.7" y2="474" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="208.7" y="488.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#64748B" text-anchor="middle">4k</text>
+<line x1="321.5" y1="244" x2="321.5" y2="474" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="321.5" y="488.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#64748B" text-anchor="middle">8k</text>
+<line x1="434.2" y1="244" x2="434.2" y2="474" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="434.2" y="488.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#64748B" text-anchor="middle">12k</text>
+<line x1="546.9" y1="244" x2="546.9" y2="474" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="546.9" y="488.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#64748B" text-anchor="middle">16k</text>
+<text x="86.0" y="274.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end">B=16</text>
+<rect x="96.0" y="254" width="132.8" height="10" rx="3" fill="url(#gradCyan_light)"/>
+<text x="234.8" y="262.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#0EA5E9" text-anchor="start">4,713</text>
+<rect x="96.0" y="266" width="117.8" height="10" rx="3" fill="url(#gradNavy_light)"/>
+<text x="219.8" y="274.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#23347A" text-anchor="start">4,180</text>
+<rect x="96.0" y="278" width="80.3" height="9" rx="3" fill="#94A3B8"/>
+<text x="182.3" y="286.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400" fill="#64748B" text-anchor="start">2,848</text>
+<rect x="604.0" y="262.0" width="82.0" height="20.0" rx="10.0" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+<text x="645.0" y="275.3" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700" fill="#059669" text-anchor="middle">+46.8% E2E</text>
+<text x="86.0" y="318.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end">B=32</text>
+<rect x="96.0" y="298" width="198.8" height="10" rx="3" fill="url(#gradCyan_light)"/>
+<text x="300.8" y="306.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#0EA5E9" text-anchor="start">7,053</text>
+<rect x="96.0" y="310" width="171.6" height="10" rx="3" fill="url(#gradNavy_light)"/>
+<text x="273.6" y="318.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#23347A" text-anchor="start">6,091</text>
+<rect x="96.0" y="322" width="126.1" height="9" rx="3" fill="#94A3B8"/>
+<text x="228.1" y="330.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400" fill="#64748B" text-anchor="start">4,475</text>
+<rect x="604.0" y="306.0" width="82.0" height="20.0" rx="10.0" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+<text x="645.0" y="319.3" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700" fill="#059669" text-anchor="middle">+36.1% E2E</text>
+<text x="86.0" y="362.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end">B=64</text>
+<rect x="96.0" y="342" width="222.1" height="10" rx="3" fill="url(#gradCyan_light)"/>
+<text x="324.1" y="350.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#0EA5E9" text-anchor="start">7,882</text>
+<rect x="96.0" y="354" width="194.0" height="10" rx="3" fill="url(#gradNavy_light)"/>
+<text x="296.0" y="362.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#23347A" text-anchor="start">6,882</text>
+<rect x="96.0" y="366" width="175.9" height="9" rx="3" fill="#94A3B8"/>
+<text x="277.9" y="374.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400" fill="#64748B" text-anchor="start">6,241</text>
+<rect x="604.0" y="350.0" width="82.0" height="20.0" rx="10.0" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+<text x="645.0" y="363.3" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700" fill="#059669" text-anchor="middle">+10.3% E2E</text>
+<text x="86.0" y="406.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end">B=128</text>
+<rect x="96.0" y="386" width="369.2" height="10" rx="3" fill="url(#gradCyan_light)"/>
+<text x="471.2" y="394.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#0EA5E9" text-anchor="start">13,099</text>
+<rect x="96.0" y="398" width="289.8" height="10" rx="3" fill="url(#gradNavy_light)"/>
+<text x="391.8" y="406.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#23347A" text-anchor="start">10,283</text>
+<rect x="96.0" y="410" width="224.6" height="9" rx="3" fill="#94A3B8"/>
+<text x="326.6" y="418.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400" fill="#64748B" text-anchor="start">7,968</text>
+<rect x="604.0" y="394.0" width="82.0" height="20.0" rx="10.0" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+<text x="645.0" y="407.3" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700" fill="#059669" text-anchor="middle">+29.1% E2E</text>
+<text x="86.0" y="450.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end">B=256</text>
+<rect x="96.0" y="430" width="447.2" height="10" rx="3" fill="url(#gradCyan_light)"/>
+<text x="549.2" y="438.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#0EA5E9" text-anchor="start">15,869</text>
+<rect x="96.0" y="442" width="314.1" height="10" rx="3" fill="url(#gradNavy_light)"/>
+<text x="416.1" y="450.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#23347A" text-anchor="start">11,144</text>
+<rect x="96.0" y="454" width="271.4" height="9" rx="3" fill="#94A3B8"/>
+<text x="373.4" y="462.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400" fill="#64748B" text-anchor="start">9,631</text>
+<rect x="604.0" y="438.0" width="82.0" height="20.0" rx="10.0" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+<text x="645.0" y="451.3" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700" fill="#059669" text-anchor="middle">+15.7% E2E</text>
+<rect x="44" y="496" width="640" height="26" rx="6" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="1"/>
+<text x="54.0" y="513.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#334155" text-anchor="start">Low-latency interactive:   B=1: 435.2 Pure / 393.8 E2E vs 266.0 (+48.0% E2E · 2.30 ms TPOT)   ·   B=4: 1,490 / 1,356 vs 957 (+41.6%)</text>
+<rect x="716" y="188" width="436" height="148" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="734.0" y="214.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#0F172A" text-anchor="start">Cold Start to First Request (seconds)</text>
+<text x="734.0" y="231.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748B" text-anchor="start">Model load + KV pool + CUDA Graph capture · lower is better</text>
+<rect x="1038.0" y="203.0" width="98.0" height="22.0" rx="11.0" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+<text x="1087.0" y="217.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#059669" text-anchor="middle">13.76× FASTER</text>
+<text x="802.0" y="269.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#0F172A" text-anchor="end">MegaInfer</text>
+<rect x="812" y="254" width="18.1" height="22" rx="5" fill="url(#gradCyan_light)"/>
+<text x="838.1" y="269.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F172A" text-anchor="start">11.50 s</text>
+<text x="802.0" y="303.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#64748B" text-anchor="end">vLLM-Mars</text>
+<rect x="812" y="288" width="249.3" height="22" rx="5" fill="#94A3B8"/>
+<text x="1069.3" y="303.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="500" fill="#64748B" text-anchor="start">158.21 s</text>
+<rect x="716" y="350" width="436" height="182" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="734.0" y="376.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#0F172A" text-anchor="start">Compute-Bound Prefill Throughput (tok/s)</text>
+<text x="734.0" y="393.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748B" text-anchor="start">Native HPCC libhcFlashAttn paged varlen · zero-copy output</text>
+<text x="790.0" y="432.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0F172A" text-anchor="end">B=4×2048</text>
+<rect x="800" y="414" width="230.7" height="15" rx="4" fill="url(#gradCyan_light)"/>
+<text x="1036.7" y="425.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0EA5E9" text-anchor="start">85,580</text>
+<rect x="800" y="433" width="182.3" height="13" rx="4" fill="#94A3B8"/>
+<text x="988.3" y="443.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#64748B" text-anchor="start">67,622</text>
+<rect x="1086.0" y="420.0" width="54.0" height="20.0" rx="10.0" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+<text x="1113.0" y="433.3" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700" fill="#059669" text-anchor="middle">+26.6%</text>
+<text x="790.0" y="486.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0F172A" text-anchor="end">B=8×2048</text>
+<rect x="800" y="468" width="229.1" height="15" rx="4" fill="url(#gradCyan_light)"/>
+<text x="1035.1" y="479.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0EA5E9" text-anchor="start">85,003</text>
+<rect x="800" y="487" width="211.4" height="13" rx="4" fill="#94A3B8"/>
+<text x="1017.4" y="497.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#64748B" text-anchor="start">78,406</text>
+<rect x="1086.0" y="474.0" width="54.0" height="20.0" rx="10.0" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+<text x="1113.0" y="487.3" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700" fill="#059669" text-anchor="middle">+8.4%</text>
+<text x="28.0" y="550.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#64748B" text-anchor="start">Measured 2026-12-25 on 1× MetaX C550 (Mars X203, 64 GB HBM2e, HPCC 3.8.2.5) · TensorPlay main + MegaInfer vs vLLM 0.28.0 + vllm-mars</text>
+</svg>

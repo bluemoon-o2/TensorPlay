@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 540" width="1180" height="540">
+<defs>
+  <linearGradient id="gradCyan2_light" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#0EA5E9"/>
+    <stop offset="100%" stop-color="#06B6D4"/>
+  </linearGradient>
+  <linearGradient id="gradNavy2_light" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#23347A"/>
+    <stop offset="100%" stop-color="#3B52A5"/>
+  </linearGradient>
+</defs>
+<rect x="0.5" y="0.5" width="1179" height="539" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+<rect x="28.0" y="22.0" width="272.0" height="22.0" rx="11.0" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+<text x="164.0" y="36.7" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1D4ED8" text-anchor="middle">CHIP SATURATION · TRAINING · RL</text>
+<text x="28.0" y="68.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#0F172A" text-anchor="start">Qwen3-8B Hardware Roofline &amp; MegaTrain / MegaRL Scaling on C550</text>
+<text x="28.0" y="88.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#64748B" text-anchor="start">1× MetaX C550 (1,500 GB/s HBM2e · 270 TFLOP/s BF16 · 450W TDP) · Native mha_fwd_kvcache, GQA with_lse &amp; Fused Linear CE</text>
+<rect x="28" y="108" width="562" height="404" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="46.0" y="136.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#0F172A" text-anchor="start">Qwen3-8B (16.38 GB BF16) — HBM2e Bandwidth Saturation</text>
+<text x="46.0" y="153.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748B" text-anchor="start">Effective bandwidth during CUDA Graph decode vs 1,500 GB/s hardware peak</text>
+<line x1="433.9" y1="170" x2="433.9" y2="400" stroke="#DC2626" stroke-width="1.5" stroke-dasharray="4,3"/>
+<text x="433.9" y="166.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700" fill="#DC2626" text-anchor="middle">1,500 GB/s Peak</text>
+<text x="90.0" y="196.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end">B=1</text>
+<rect x="100" y="182" width="345.0" height="20" rx="5" fill="#F1F5F9"/>
+<rect x="100" y="182" width="314.7" height="20" rx="5" fill="url(#gradCyan2_light)"/>
+<text x="110.0" y="196.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#FFFFFF" text-anchor="start">1,413.7 GB/s (94.2%)</text>
+<text x="457.0" y="196.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#334155" text-anchor="start">420W</text>
+<text x="100.0" y="214.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#334155" text-anchor="start">86.1 tok/s (+12.3% vs vLLM)</text>
+<text x="90.0" y="240.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end">B=4</text>
+<rect x="100" y="226" width="345.0" height="20" rx="5" fill="#F1F5F9"/>
+<rect x="100" y="226" width="298.8" height="20" rx="5" fill="url(#gradCyan2_light)"/>
+<text x="110.0" y="240.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#FFFFFF" text-anchor="start">1,342.6 GB/s (89.5%)</text>
+<text x="457.0" y="240.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#334155" text-anchor="start">398W</text>
+<text x="100.0" y="258.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#334155" text-anchor="start">324.5 tok/s (+11.5% vs vLLM)</text>
+<text x="90.0" y="284.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end">B=16</text>
+<rect x="100" y="270" width="345.0" height="20" rx="5" fill="#F1F5F9"/>
+<rect x="100" y="270" width="271.7" height="20" rx="5" fill="url(#gradCyan2_light)"/>
+<text x="110.0" y="284.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#FFFFFF" text-anchor="start">1,220.8 GB/s (81.4%)</text>
+<text x="457.0" y="284.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#334155" text-anchor="start">94% util</text>
+<text x="100.0" y="302.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#334155" text-anchor="start">1,145 tok/s (+4.8% vs vLLM)</text>
+<text x="90.0" y="328.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end">B=32</text>
+<rect x="100" y="314" width="345.0" height="20" rx="5" fill="#F1F5F9"/>
+<rect x="100" y="314" width="245.6" height="20" rx="5" fill="url(#gradCyan2_light)"/>
+<text x="110.0" y="328.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#FFFFFF" text-anchor="start">1,103.4 GB/s (73.6%)</text>
+<text x="457.0" y="328.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#334155" text-anchor="start">350W</text>
+<text x="100.0" y="346.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#334155" text-anchor="start">1,990 tok/s (99.8% of vLLM)</text>
+<text x="90.0" y="372.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end">B=64</text>
+<rect x="100" y="358" width="345.0" height="20" rx="5" fill="#F1F5F9"/>
+<rect x="100" y="358" width="216.6" height="20" rx="5" fill="url(#gradCyan2_light)"/>
+<text x="110.0" y="372.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#FFFFFF" text-anchor="start">973.2 GB/s (64.9%)</text>
+<text x="457.0" y="372.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#334155" text-anchor="start">385W</text>
+<text x="100.0" y="390.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#334155" text-anchor="start">3,261 tok/s (99% util)</text>
+<rect x="44" y="414" width="530" height="82" rx="9" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="1"/>
+<text x="58.0" y="435.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0F172A" text-anchor="start">Qwen3-8B Compute Saturation &amp; Cold Start</text>
+<text x="58.0" y="462.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#0EA5E9" text-anchor="start">215.2 TF</text>
+<text x="58.0" y="480.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#64748B" text-anchor="start">79.7% BF16 Peak (8×2048)</text>
+<text x="230.0" y="462.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#0EA5E9" text-anchor="start">423W / 450W</text>
+<text x="230.0" y="480.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#64748B" text-anchor="start">97% GPU-Util · 13,670 tok/s</text>
+<text x="402.0" y="462.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#0EA5E9" text-anchor="start">20.05 s</text>
+<text x="402.0" y="480.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="400" fill="#64748B" text-anchor="start">8.33× faster cold start vs vLLM</text>
+<rect x="606" y="108" width="546" height="404" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="624.0" y="136.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#0F172A" text-anchor="start">MegaTrain Next-Gen (Fused Linear CE + GQA with_lse)</text>
+<text x="624.0" y="153.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748B" text-anchor="start">Wave 15 vs Wave 14 on 1× C550 64 GB · Single-forward GQA backward (0.00000 diff)</text>
+<rect x="622" y="170" width="514" height="70" rx="8" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="1"/>
+<text x="634.0" y="189.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#0F172A" text-anchor="start">Qwen3-0.6B Full-Param (Eager 16K, No GradCkpt)</text>
+<rect x="996.0" y="177.0" width="130.0" height="19.0" rx="9.5" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+<text x="1061.0" y="189.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700" fill="#059669" text-anchor="middle">+20.3% tok/s</text>
+<rect x="634" y="197" width="275.6" height="10" rx="3" fill="url(#gradNavy2_light)"/>
+<text x="915.6" y="205.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#23347A" text-anchor="start">Wave 15: 19,948 tok/s</text>
+<rect x="634" y="210" width="229.1" height="8" rx="3" fill="#94A3B8"/>
+<text x="869.1" y="217.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400" fill="#64748B" text-anchor="start">Wave 14: 16,581</text>
+<text x="634.0" y="232.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748B" text-anchor="start">59.8 TF MFU · 42.1 GB · 95% util · 341W · 32K loss 10.99→0.001</text>
+<rect x="622" y="250" width="514" height="70" rx="8" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="1"/>
+<text x="634.0" y="269.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#0F172A" text-anchor="start">Qwen3-4B Full-Param BF16 (16K, GA=2)</text>
+<rect x="996.0" y="257.0" width="130.0" height="19.0" rx="9.5" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+<text x="1061.0" y="269.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700" fill="#059669" text-anchor="middle">+22.3% · -10.65 GB</text>
+<rect x="634" y="277" width="270.8" height="10" rx="3" fill="url(#gradNavy2_light)"/>
+<text x="910.8" y="285.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#23347A" text-anchor="start">Wave 15: 3,742 tok/s</text>
+<rect x="634" y="290" width="221.4" height="8" rx="3" fill="#94A3B8"/>
+<text x="861.4" y="297.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400" fill="#64748B" text-anchor="start">Wave 14: 3,059</text>
+<text x="634.0" y="312.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748B" text-anchor="start">115.6 TF HFU (42.8%) · 58.0 GB (unlocked from OOM) · 92% util · 368W</text>
+<rect x="622" y="330" width="514" height="70" rx="8" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="1"/>
+<text x="634.0" y="349.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#0F172A" text-anchor="start">Qwen3-8B LoRA r=16 BF16 (16K, GA=2)</text>
+<rect x="996.0" y="337.0" width="130.0" height="19.0" rx="9.5" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+<text x="1061.0" y="349.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700" fill="#059669" text-anchor="middle">+12.0% · -10.60 GB</text>
+<rect x="634" y="357" width="264.8" height="10" rx="3" fill="url(#gradNavy2_light)"/>
+<text x="904.8" y="365.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#23347A" text-anchor="start">Wave 15: 2,787 tok/s</text>
+<rect x="634" y="370" width="236.4" height="8" rx="3" fill="#94A3B8"/>
+<text x="876.4" y="377.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400" fill="#64748B" text-anchor="start">Wave 14: 2,488</text>
+<text x="634.0" y="392.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748B" text-anchor="start">132.3 TF HFU (49.0% peak) · 45.1 GB · 4K Eager unlocked · 93% util · 381W</text>
+<rect x="622" y="414" width="514" height="82" rx="9" fill="#F0FDF4" stroke="#86EFAC" stroke-width="1"/>
+<text x="636.0" y="436.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0F172A" text-anchor="start">MegaRL Closed-Loop GRPO Verified on ARM64 MetaX C550</text>
+<rect x="1064.0" y="423.0" width="60.0" height="20.0" rx="10.0" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+<text x="1094.0" y="436.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#059669" text-anchor="middle">PASS</text>
+<rect x="636" y="447" width="152" height="38" rx="6" fill="#FFFFFF" stroke="#86EFAC" stroke-width="1"/>
+<text x="646.0" y="463.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="700" fill="#0F172A" text-anchor="start">1. MegaInfer Rollout</text>
+<text x="646.0" y="477.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400" fill="#64748B" text-anchor="start">16 trajs · 732 tok</text>
+<text x="795.0" y="470.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#059669" text-anchor="middle">→</text>
+<rect x="804" y="447" width="152" height="38" rx="6" fill="#FFFFFF" stroke="#86EFAC" stroke-width="1"/>
+<text x="814.0" y="463.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="700" fill="#0F172A" text-anchor="start">2. MegaRL Verify+Adv</text>
+<text x="814.0" y="477.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400" fill="#64748B" text-anchor="start">reward 0.375 · GRPO</text>
+<text x="963.0" y="470.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#059669" text-anchor="middle">→</text>
+<rect x="972" y="447" width="152" height="38" rx="6" fill="#FFFFFF" stroke="#86EFAC" stroke-width="1"/>
+<text x="982.0" y="463.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="700" fill="#0F172A" text-anchor="start">3. MegaTrain Update</text>
+<text x="982.0" y="477.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400" fill="#64748B" text-anchor="start">512 ms · LoRA export</text>
+<text x="28.0" y="530.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#64748B" text-anchor="start">Hardware telemetry captured via live ht-smi sampling · Full-stack validation on 1× C550 &amp; 2× MarsLink C550 (43.91 GB/s HCCL all_reduce)</text>
+</svg>
