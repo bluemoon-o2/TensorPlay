@@ -1,0 +1,672 @@
+"""Cross-op Persistent Cooperative Megakernel & Fused SwiGLU Codegen for Stax.
+
+Implements single-launch persistent cooperative megakernels that fuse full
+Transformer decode MLP blocks (``RMSNorm + Gate/Up GEMV + SiLU*Up + Down GEMV
++ Residual``) — including multi-layer chains — into ONE GPU launch synchronized
+via a self-resetting lock-free sense-reversing grid barrier over a shared
+L2-hot ``SharedScratchArena``, verified deadlock-free by ``ProgramDAG``
+residency admission.
+
+Also provides a register-fused SwiGLU GEMM-epilogue kernel for prefill batches
+that eliminates intermediate ``[M, 2*I]`` materialization and standalone
+activation launches.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import tensorplay as tp
+
+from ..memory_plan import SharedScratchArena, align_up, get_shared_scratch_arena
+from ..runtime import triton_compat
+from ..target_registry import TargetSpec, detect_active_target
+from .program_dag import ProgramNode, verify_joint_resources
+
+
+if triton_compat.triton is not None:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _grid_barrier(arrived_ptr, phase_ptr, NUM_CTAS: tl.constexpr):
+        """Self-resetting lock-free sense-reversing GPU-scoped CTA barrier."""
+        my_phase = tl.atomic_add(phase_ptr, 0, sem="acquire", scope="gpu")
+        old = tl.atomic_add(arrived_ptr, 1, sem="release", scope="gpu")
+        if old == NUM_CTAS - 1:
+            tl.atomic_xchg(arrived_ptr, 0, sem="relaxed", scope="gpu")
+            tl.atomic_add(phase_ptr, 1, sem="release", scope="gpu")
+        else:
+            while tl.atomic_add(phase_ptr, 0, sem="acquire", scope="gpu") == my_phase:
+                pass
+
+    @triton.jit
+    def _persistent_decode_mlp_megakernel(
+        x_ptr,
+        rms_w_ptr,
+        w_gu_ptr,
+        w_down_ptr,
+        xnorm_scratch_ptr,
+        hidden_scratch_ptr,
+        out_ptr,
+        arrived_ptr,
+        phase_ptr,
+        eps,
+        H: tl.constexpr,
+        I: tl.constexpr,
+        NUM_CTAS: tl.constexpr,
+        BLOCK_N_GU: tl.constexpr,
+        BLOCK_N_DN: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        HAS_RMSNORM: tl.constexpr,
+        HAS_RESIDUAL: tl.constexpr,
+    ):
+        """Single-launch persistent cooperative megakernel for B=1 decode MLP.
+
+        Microarchitectural optimizations:
+        - Computes ``inv_rms`` locally per CTA in registers (eliminating an
+          entire grid barrier and CTA-0 serialization!).
+        - Accumulates 2D ``[BLOCK_N, BLOCK_K]`` register tiles across K and
+          performs ``tl.sum(..., axis=1)`` ONLY ONCE outside the K-loop.
+        - Uses ``eviction_policy="evict_first"`` on streaming weights so small
+          activation vectors stay resident in L1/L2 across all persistent tiles.
+        """
+        pid = tl.program_id(0)
+
+        # Phase 0: Every CTA computes inv_rms locally from L1/L2-hot x (zero barrier!).
+        inv_rms = 1.0
+        if HAS_RMSNORM:
+            sq_acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
+            for k0 in range(0, H, BLOCK_K):
+                offs_k = tl.max_contiguous(
+                    tl.multiple_of(k0 + tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K
+                )
+                mask_k = offs_k < H
+                xv = tl.load(x_ptr + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+                sq_acc += xv * xv
+            inv_rms = tl.rsqrt(tl.sum(sq_acc, axis=0) / H + eps)
+
+        # Phase 1: Persistent split-N paired Gate/Up GEMV + fused SiLU*Up.
+        num_gu_tiles = tl.cdiv(I, BLOCK_N_GU)
+        tile_id = pid
+        while tile_id < num_gu_tiles:
+            offs_n = tile_id * BLOCK_N_GU + tl.arange(0, BLOCK_N_GU)
+            mask_n = offs_n < I
+            acc_g_2d = tl.zeros((BLOCK_N_GU, BLOCK_K), dtype=tl.float32)
+            acc_u_2d = tl.zeros((BLOCK_N_GU, BLOCK_K), dtype=tl.float32)
+
+            for k0 in range(0, H, BLOCK_K):
+                offs_k = tl.max_contiguous(
+                    tl.multiple_of(k0 + tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K
+                )
+                mask_k = offs_k < H
+                xv = tl.load(x_ptr + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+                if HAS_RMSNORM:
+                    rw = tl.load(rms_w_ptr + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+                    xv = xv * inv_rms * rw
+
+                mask_2d = mask_n[:, None] & mask_k[None, :]
+                g_ptrs = w_gu_ptr + offs_n[:, None] * H + offs_k[None, :]
+                u_ptrs = w_gu_ptr + (offs_n[:, None] + I) * H + offs_k[None, :]
+                wg = tl.load(
+                    g_ptrs, mask=mask_2d, other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
+                wu = tl.load(
+                    u_ptrs, mask=mask_2d, other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
+                acc_g_2d += wg * xv[None, :]
+                acc_u_2d += wu * xv[None, :]
+
+            acc_g = tl.sum(acc_g_2d, axis=1)
+            acc_u = tl.sum(acc_u_2d, axis=1)
+            h_val = (acc_g * tl.sigmoid(acc_g)) * acc_u
+            tl.store(
+                hidden_scratch_ptr + offs_n,
+                h_val.to(tl.bfloat16),
+                mask=mask_n,
+            )
+            tile_id += NUM_CTAS
+
+        _grid_barrier(arrived_ptr, phase_ptr, NUM_CTAS)
+
+        # Phase 2: Persistent split-N Down GEMV reading L2-hot hidden_scratch.
+        # In single-layer mode, hidden_scratch was never loaded prior to the barrier,
+        # so normal L1-cached loads are both coherent and stay L1-resident across tiles.
+        num_dn_tiles = tl.cdiv(H, BLOCK_N_DN)
+        tile_id = pid
+        while tile_id < num_dn_tiles:
+            offs_n = tile_id * BLOCK_N_DN + tl.arange(0, BLOCK_N_DN)
+            mask_n = offs_n < H
+            acc_o_2d = tl.zeros((BLOCK_N_DN, BLOCK_K), dtype=tl.float32)
+
+            for k0 in range(0, I, BLOCK_K):
+                offs_k = tl.max_contiguous(
+                    tl.multiple_of(k0 + tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K
+                )
+                mask_k = offs_k < I
+                hv = tl.load(
+                    hidden_scratch_ptr + offs_k,
+                    mask=mask_k,
+                    other=0.0,
+                ).to(tl.float32)
+                mask_2d = mask_n[:, None] & mask_k[None, :]
+                d_ptrs = w_down_ptr + offs_n[:, None] * I + offs_k[None, :]
+                wd = tl.load(
+                    d_ptrs, mask=mask_2d, other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
+                acc_o_2d += wd * hv[None, :]
+
+            acc_o = tl.sum(acc_o_2d, axis=1)
+            if HAS_RESIDUAL:
+                res = tl.load(x_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+                acc_o += res
+            tl.store(out_ptr + offs_n, acc_o.to(tl.bfloat16), mask=mask_n)
+            tile_id += NUM_CTAS
+
+    @triton.jit
+    def _persistent_multilayer_decode_mlp_megakernel(
+        x_in_ptr,
+        rms_stack_ptr,
+        w_gu_stack_ptr,
+        w_dn_stack_ptr,
+        ping_ptr,
+        pong_ptr,
+        xnorm_scratch_ptr,
+        hidden_scratch_ptr,
+        out_ptr,
+        arrived_ptr,
+        phase_ptr,
+        eps,
+        NUM_LAYERS: tl.constexpr,
+        H: tl.constexpr,
+        I: tl.constexpr,
+        NUM_CTAS: tl.constexpr,
+        BLOCK_N_GU: tl.constexpr,
+        BLOCK_N_DN: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Multi-layer single-launch persistent megakernel chaining ``NUM_LAYERS`` blocks."""
+        pid = tl.program_id(0)
+        gu_layer_stride = 2 * I * H
+        dn_layer_stride = H * I
+        num_gu_tiles = tl.cdiv(I, BLOCK_N_GU)
+        num_dn_tiles = tl.cdiv(H, BLOCK_N_DN)
+
+        # Layer 0 reads directly from x_in_ptr; subsequent layers ping-pong via L2 scratch.
+        for layer in range(NUM_LAYERS):
+            use_ping_as_in = (layer % 2) == 1
+            cur_in = x_in_ptr if layer == 0 else (ping_ptr if use_ping_as_in else pong_ptr)
+            cur_out = ping_ptr if (layer % 2) == 0 else pong_ptr
+            rms_ptr = rms_stack_ptr + layer * H
+            gu_ptr = w_gu_stack_ptr + layer * gu_layer_stride
+            dn_ptr = w_dn_stack_ptr + layer * dn_layer_stride
+
+            # Compute inv_rms locally in registers across all CTAs (eliminates RMSNorm barrier!).
+            sq_acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
+            for k0 in range(0, H, BLOCK_K):
+                offs_k = tl.max_contiguous(
+                    tl.multiple_of(k0 + tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K
+                )
+                mask_k = offs_k < H
+                xv = tl.load(
+                    cur_in + offs_k, mask=mask_k, other=0.0, cache_modifier=".cg"
+                ).to(tl.float32)
+                sq_acc += xv * xv
+            inv_rms = tl.rsqrt(tl.sum(sq_acc, axis=0) / H + eps)
+
+            # Stage 1: Gate/Up GEMV + SiLU*Up with outer reduction
+            tile_id = pid
+            while tile_id < num_gu_tiles:
+                offs_n = tile_id * BLOCK_N_GU + tl.arange(0, BLOCK_N_GU)
+                mask_n = offs_n < I
+                acc_g_2d = tl.zeros((BLOCK_N_GU, BLOCK_K), dtype=tl.float32)
+                acc_u_2d = tl.zeros((BLOCK_N_GU, BLOCK_K), dtype=tl.float32)
+                for k0 in range(0, H, BLOCK_K):
+                    offs_k = tl.max_contiguous(
+                        tl.multiple_of(k0 + tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K
+                    )
+                    mask_k = offs_k < H
+                    xv = tl.load(
+                        cur_in + offs_k,
+                        mask=mask_k,
+                        other=0.0,
+                        cache_modifier=".cg",
+                    ).to(tl.float32)
+                    rw = tl.load(rms_ptr + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+                    xn = xv * inv_rms * rw
+                    mask_2d = mask_n[:, None] & mask_k[None, :]
+                    wg = tl.load(
+                        gu_ptr + offs_n[:, None] * H + offs_k[None, :],
+                        mask=mask_2d,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    wu = tl.load(
+                        gu_ptr + (offs_n[:, None] + I) * H + offs_k[None, :],
+                        mask=mask_2d,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    acc_g_2d += wg * xn[None, :]
+                    acc_u_2d += wu * xn[None, :]
+                acc_g = tl.sum(acc_g_2d, axis=1)
+                acc_u = tl.sum(acc_u_2d, axis=1)
+                h_val = (acc_g * tl.sigmoid(acc_g)) * acc_u
+                tl.store(hidden_scratch_ptr + offs_n, h_val.to(tl.bfloat16), mask=mask_n)
+                tile_id += NUM_CTAS
+
+            _grid_barrier(arrived_ptr, phase_ptr, NUM_CTAS)
+
+            # Stage 2: Down GEMV + Residual
+            dst_ptr = out_ptr if layer == NUM_LAYERS - 1 else cur_out
+            tile_id = pid
+            while tile_id < num_dn_tiles:
+                offs_n = tile_id * BLOCK_N_DN + tl.arange(0, BLOCK_N_DN)
+                mask_n = offs_n < H
+                acc_o_2d = tl.zeros((BLOCK_N_DN, BLOCK_K), dtype=tl.float32)
+                for k0 in range(0, I, BLOCK_K):
+                    offs_k = tl.max_contiguous(tl.multiple_of(k0 + tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K)
+                    mask_k = offs_k < I
+                    hv = tl.load(
+                        hidden_scratch_ptr + offs_k,
+                        mask=mask_k,
+                        other=0.0,
+                        cache_modifier=".cg",
+                    ).to(tl.float32)
+                    mask_2d = mask_n[:, None] & mask_k[None, :]
+                    wd = tl.load(
+                        dn_ptr + offs_n[:, None] * I + offs_k[None, :],
+                        mask=mask_2d,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    acc_o_2d += wd * hv[None, :]
+                acc_o = tl.sum(acc_o_2d, axis=1)
+                res = tl.load(
+                    cur_in + offs_n, mask=mask_n, other=0.0, cache_modifier=".cg"
+                ).to(tl.float32)
+                tl.store(dst_ptr + offs_n, (acc_o + res).to(tl.bfloat16), mask=mask_n)
+                tile_id += NUM_CTAS
+
+            if layer < NUM_LAYERS - 1:
+                _grid_barrier(arrived_ptr, phase_ptr, NUM_CTAS)
+
+    @triton.jit
+    def _fused_swiglu_gemm_kernel(
+        x_ptr,
+        w_gu_ptr,
+        out_ptr,
+        M,
+        H: tl.constexpr,
+        I: tl.constexpr,
+        stride_xm,
+        stride_xk,
+        stride_wn,
+        stride_wk,
+        stride_om,
+        stride_on,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+    ):
+        """Register-fused Gate/Up GEMM + SiLU*Up epilogue for prefill batches."""
+        pid = tl.program_id(0)
+        num_pid_m = tl.cdiv(M, BLOCK_M)
+        num_pid_n = tl.cdiv(I, BLOCK_N)
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + (pid % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+
+        mask_m = offs_m < M
+        mask_n = offs_n < I
+
+        acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        acc_u = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+        for k0 in range(0, H, BLOCK_K):
+            k_idx = k0 + offs_k
+            mask_k = k_idx < H
+            x_tile = tl.load(
+                x_ptr + offs_m[:, None] * stride_xm + k_idx[None, :] * stride_xk,
+                mask=mask_m[:, None] & mask_k[None, :],
+                other=0.0,
+            )
+            wg_tile = tl.load(
+                w_gu_ptr + offs_n[None, :] * stride_wn + k_idx[:, None] * stride_wk,
+                mask=mask_k[:, None] & mask_n[None, :],
+                other=0.0,
+            )
+            wu_tile = tl.load(
+                w_gu_ptr + (offs_n[None, :] + I) * stride_wn + k_idx[:, None] * stride_wk,
+                mask=mask_k[:, None] & mask_n[None, :],
+                other=0.0,
+            )
+            acc_g = tl.dot(x_tile, wg_tile, acc_g)
+            acc_u = tl.dot(x_tile, wu_tile, acc_u)
+
+        out = (acc_g * tl.sigmoid(acc_g)) * acc_u
+        tl.store(
+            out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+            out.to(tl.bfloat16),
+            mask=mask_m[:, None] & mask_n[None, :],
+        )
+
+
+@dataclass
+class MegakernelLaunchInfo:
+    """Metadata and residency certificate for a compiled persistent megakernel."""
+
+    symbol: str
+    num_ctas: int
+    waves_per_sm: int
+    num_warps: int
+    scratch_bytes: int
+    residency_check: dict[str, Any]
+    compiled_kernel: Any = None
+
+
+def _select_safe_resident_ctas(
+    target: TargetSpec,
+    *,
+    num_warps: int,
+    estimated_regs: int,
+    shared_memory_bytes: int,
+    desired_waves_per_sm: int,
+) -> tuple[int, int, dict[str, Any]]:
+    """Select the highest residency CTA count proven deadlock-free by ProgramDAG."""
+    occ = target.topology.estimate_occupancy(
+        registers_per_thread=estimated_regs,
+        num_warps=num_warps,
+        shared_memory_bytes=shared_memory_bytes,
+    )
+    max_safe_waves = max(1, min(desired_waves_per_sm, occ["waves_per_sm"]))
+    for waves in range(max_safe_waves, 0, -1):
+        ctas = max(1, target.topology.sm_count * waves)
+        node = ProgramNode(
+            symbol="persistent_megakernel_candidate",
+            grid=(ctas, 1, 1),
+            num_warps=num_warps,
+            registers_per_thread=estimated_regs,
+            shared_memory_bytes=shared_memory_bytes,
+            requires_grid_sync=True,
+        )
+        res = verify_joint_resources([node], target.topology)
+        if res["admitted"]:
+            return ctas, waves, res
+    raise RuntimeError(
+        f"cannot admit persistent cooperative grid on {target.name} "
+        f"(warps={num_warps}, regs={estimated_regs}, smem={shared_memory_bytes})"
+    )
+
+
+class PersistentDecodeMLP:
+    """Single-launch multi-wave cooperative megakernel runner backed by ``SharedScratchArena``."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        *,
+        eps: float = 1e-6,
+        has_rmsnorm: bool = True,
+        has_residual: bool = True,
+        target: TargetSpec | None = None,
+        arena: SharedScratchArena | None = None,
+        pool_key: str = "stax_megakernel",
+        block_n_gu: int = 4,
+        block_n_dn: int = 4,
+        block_k: int = 256,
+        num_warps: int = 4,
+        waves_per_sm: int = 4,
+    ) -> None:
+        if triton_compat.triton is None:
+            raise RuntimeError("Triton is required for PersistentDecodeMLP")
+        self.hidden_size = int(hidden_size)
+        self.intermediate_size = int(intermediate_size)
+        self.eps = float(eps)
+        self.has_rmsnorm = bool(has_rmsnorm)
+        self.has_residual = bool(has_residual)
+        self.target = target or detect_active_target()
+        self.block_n_gu = int(block_n_gu)
+        self.block_n_dn = int(block_n_dn)
+        self.block_k = int(block_k)
+        self.num_warps = int(num_warps)
+
+        # Conservative register estimate (64 regs/thread) guarantees multi-wave residency.
+        self.num_ctas, self.waves_per_sm, self.residency = _select_safe_resident_ctas(
+            self.target,
+            num_warps=self.num_warps,
+            estimated_regs=64,
+            shared_memory_bytes=2048,
+            desired_waves_per_sm=int(waves_per_sm),
+        )
+
+        self._arrived_off = 0
+        self._phase_off = 256
+        self._xnorm_off = 512
+        self._hidden_off = align_up(self._xnorm_off + self.hidden_size * 2, 256)
+        self._total_scratch = align_up(self._hidden_off + self.intermediate_size * 2, 256)
+        self.arena = arena or get_shared_scratch_arena(
+            self._total_scratch, device="cuda", pool_key=pool_key
+        )
+        self.arena.ensure_capacity(self._total_scratch)
+        self._arrived = self.arena.view(self._arrived_off, (1,), tp.int32)
+        self._phase = self.arena.view(self._phase_off, (1,), tp.int32)
+        self._xnorm = self.arena.view(self._xnorm_off, (self.hidden_size,), tp.bfloat16)
+        self._hidden = self.arena.view(self._hidden_off, (self.intermediate_size,), tp.bfloat16)
+        self._arrived.zero_()
+        self._phase.zero_()
+        self.last_compiled_kernel: Any = None
+
+    def __call__(
+        self,
+        x: tp.Tensor,
+        w_gu: tp.Tensor,
+        w_down: tp.Tensor,
+        rms_w: tp.Tensor | None = None,
+        out: tp.Tensor | None = None,
+    ) -> tp.Tensor:
+        if x.ndim == 2 and x.shape[0] == 1:
+            x_1d = x.view(self.hidden_size)
+            out_shape = (1, self.hidden_size)
+        elif x.ndim == 1 and x.shape[0] == self.hidden_size:
+            x_1d = x
+            out_shape = (self.hidden_size,)
+        else:
+            raise ValueError(
+                f"PersistentDecodeMLP expects [H] or [1, H] with H={self.hidden_size}, got {tuple(x.shape)}"
+            )
+        dst = out if out is not None else tp.empty(out_shape, dtype=tp.bfloat16, device=x.device)
+        rms_arg = rms_w if rms_w is not None else x_1d
+        ck = _persistent_decode_mlp_megakernel[(self.num_ctas,)](
+            x_1d,
+            rms_arg,
+            w_gu,
+            w_down,
+            self._xnorm,
+            self._hidden,
+            dst.view(self.hidden_size),
+            self._arrived,
+            self._phase,
+            self.eps,
+            H=self.hidden_size,
+            I=self.intermediate_size,
+            NUM_CTAS=self.num_ctas,
+            BLOCK_N_GU=self.block_n_gu,
+            BLOCK_N_DN=self.block_n_dn,
+            BLOCK_K=self.block_k,
+            HAS_RMSNORM=self.has_rmsnorm,
+            HAS_RESIDUAL=self.has_residual,
+            num_warps=self.num_warps,
+        )
+        self.last_compiled_kernel = ck
+        return dst
+
+    def launch_info(self) -> MegakernelLaunchInfo:
+        return MegakernelLaunchInfo(
+            symbol="_persistent_decode_mlp_megakernel",
+            num_ctas=self.num_ctas,
+            waves_per_sm=self.waves_per_sm,
+            num_warps=self.num_warps,
+            scratch_bytes=self._total_scratch,
+            residency_check=self.residency,
+            compiled_kernel=self.last_compiled_kernel,
+        )
+
+
+class PersistentMultiLayerMLP:
+    """Single-launch multi-wave persistent megakernel executing ``num_layers`` stacked blocks."""
+
+    def __init__(
+        self,
+        num_layers: int,
+        hidden_size: int,
+        intermediate_size: int,
+        *,
+        eps: float = 1e-6,
+        target: TargetSpec | None = None,
+        arena: SharedScratchArena | None = None,
+        pool_key: str = "stax_multilayer_mega",
+        block_n_gu: int = 4,
+        block_n_dn: int = 4,
+        block_k: int = 256,
+        num_warps: int = 4,
+        waves_per_sm: int = 4,
+    ) -> None:
+        if triton_compat.triton is None:
+            raise RuntimeError("Triton is required for PersistentMultiLayerMLP")
+        self.num_layers = int(num_layers)
+        self.hidden_size = int(hidden_size)
+        self.intermediate_size = int(intermediate_size)
+        self.eps = float(eps)
+        self.target = target or detect_active_target()
+        self.block_n_gu = int(block_n_gu)
+        self.block_n_dn = int(block_n_dn)
+        self.block_k = int(block_k)
+        self.num_warps = int(num_warps)
+
+        self.num_ctas, self.waves_per_sm, self.residency = _select_safe_resident_ctas(
+            self.target,
+            num_warps=self.num_warps,
+            estimated_regs=64,
+            shared_memory_bytes=2048,
+            desired_waves_per_sm=int(waves_per_sm),
+        )
+
+        self._arrived_off = 0
+        self._phase_off = 256
+        self._ping_off = 512
+        self._pong_off = align_up(self._ping_off + self.hidden_size * 2, 256)
+        self._xnorm_off = align_up(self._pong_off + self.hidden_size * 2, 256)
+        self._hidden_off = align_up(self._xnorm_off + self.hidden_size * 2, 256)
+        self._total_scratch = align_up(self._hidden_off + self.intermediate_size * 2, 256)
+        self.arena = arena or get_shared_scratch_arena(
+            self._total_scratch, device="cuda", pool_key=pool_key
+        )
+        self.arena.ensure_capacity(self._total_scratch)
+        self._arrived = self.arena.view(self._arrived_off, (1,), tp.int32)
+        self._phase = self.arena.view(self._phase_off, (1,), tp.int32)
+        self._ping = self.arena.view(self._ping_off, (self.hidden_size,), tp.bfloat16)
+        self._pong = self.arena.view(self._pong_off, (self.hidden_size,), tp.bfloat16)
+        self._xnorm = self.arena.view(self._xnorm_off, (self.hidden_size,), tp.bfloat16)
+        self._hidden = self.arena.view(self._hidden_off, (self.intermediate_size,), tp.bfloat16)
+        self._arrived.zero_()
+        self._phase.zero_()
+        self.last_compiled_kernel: Any = None
+
+    def __call__(
+        self,
+        x: tp.Tensor,
+        rms_stack: tp.Tensor,
+        w_gu_stack: tp.Tensor,
+        w_dn_stack: tp.Tensor,
+        out: tp.Tensor | None = None,
+    ) -> tp.Tensor:
+        x_1d = x.view(self.hidden_size)
+        dst = out if out is not None else tp.empty_like(x)
+        ck = _persistent_multilayer_decode_mlp_megakernel[(self.num_ctas,)](
+            x_1d,
+            rms_stack,
+            w_gu_stack,
+            w_dn_stack,
+            self._ping,
+            self._pong,
+            self._xnorm,
+            self._hidden,
+            dst.view(self.hidden_size),
+            self._arrived,
+            self._phase,
+            self.eps,
+            NUM_LAYERS=self.num_layers,
+            H=self.hidden_size,
+            I=self.intermediate_size,
+            NUM_CTAS=self.num_ctas,
+            BLOCK_N_GU=self.block_n_gu,
+            BLOCK_N_DN=self.block_n_dn,
+            BLOCK_K=self.block_k,
+            num_warps=self.num_warps,
+        )
+        self.last_compiled_kernel = ck
+        return dst
+
+
+def fused_swiglu_gemm(
+    x: tp.Tensor,
+    w_gu: tp.Tensor,
+    *,
+    out: tp.Tensor | None = None,
+    block_m: int = 128,
+    block_n: int = 64,
+    block_k: int = 32,
+    group_m: int = 8,
+    num_warps: int = 4,
+    num_stages: int = 3,
+) -> tp.Tensor:
+    """Compute ``SiLU(x @ W_gate^T) * (x @ W_up^T)`` in one fused GEMM-epilogue kernel."""
+    if triton_compat.triton is None:
+        raise RuntimeError("Triton is required for fused_swiglu_gemm")
+    m, h = int(x.shape[0]), int(x.shape[1])
+    two_i, h_w = int(w_gu.shape[0]), int(w_gu.shape[1])
+    if h != h_w or two_i % 2 != 0:
+        raise ValueError(f"shape mismatch: x={tuple(x.shape)} w_gu={tuple(w_gu.shape)}")
+    inter = two_i // 2
+    dst = out if out is not None else tp.empty((m, inter), dtype=tp.bfloat16, device=x.device)
+    grid = (triton.cdiv(m, block_m) * triton.cdiv(inter, block_n),)
+    _fused_swiglu_gemm_kernel[grid](
+        x,
+        w_gu,
+        dst,
+        m,
+        H=h,
+        I=inter,
+        stride_xm=x.stride(0),
+        stride_xk=x.stride(1),
+        stride_wn=w_gu.stride(0),
+        stride_wk=w_gu.stride(1),
+        stride_om=dst.stride(0),
+        stride_on=dst.stride(1),
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        GROUP_M=group_m,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    return dst
+
+
+__all__ = [
+    "MegakernelLaunchInfo",
+    "PersistentDecodeMLP",
+    "PersistentMultiLayerMLP",
+    "fused_swiglu_gemm",
+]
