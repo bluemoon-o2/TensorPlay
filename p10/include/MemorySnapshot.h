@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "Macros.h"
@@ -75,6 +76,12 @@ P10_API double get_per_process_memory_fraction(int device = -1);
 
 // Updates runtime allocator settings (comma-separated key:value options).
 P10_API void set_allocator_settings(const std::string& env);
+
+// Pinned host caching allocator controls and statistics.
+P10_API void empty_host_cache();
+P10_API std::unordered_map<std::string, uint64_t> host_memory_stats();
+P10_API void reset_peak_host_memory_stats();
+P10_API void reset_accumulated_host_memory_stats();
 
 } // namespace cuda
 } // namespace tensorplay

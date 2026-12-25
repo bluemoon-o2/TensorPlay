@@ -412,6 +412,142 @@ std::tuple<Tensor, Tensor> fused_rms_norm_backward_kernel(
     Tensor gw = want_w ? empty_meta(normalized_shape, weight->dtype(), input.device()) : Tensor();
     return {gx, gw};
 }
+
+// ---------------------------------------------------------------------------
+// SyncBatchNorm / decomposed batch_norm primitives.
+// ---------------------------------------------------------------------------
+
+std::tuple<Tensor, Tensor> batch_norm_stats_kernel(const Tensor& input,
+                                                   double /*eps*/) {
+    if (input.dim() < 2) {
+        TP_THROW(RuntimeError,
+                 "batch_norm_stats: input must have at least 2 dimensions");
+    }
+    if (!isFloatingType(input.dtype())) {
+        TP_THROW(NotImplementedError,
+                 "batch_norm_stats: only floating point dtypes are supported");
+    }
+    const int64_t channels = input.size(1);
+    const DType stat_dt = norm_stat_dtype(input.dtype());
+    return {empty_meta({channels}, stat_dt, input.device()),
+            empty_meta({channels}, stat_dt, input.device())};
+}
+
+Tensor batch_norm_elemt_kernel(const Tensor& input,
+                               const std::optional<Tensor>& /*weight*/,
+                               const std::optional<Tensor>& /*bias*/,
+                               const Tensor& /*mean*/,
+                               const Tensor& /*invstd*/, double /*eps*/) {
+    if (input.dim() < 2) {
+        TP_THROW(RuntimeError,
+                 "batch_norm_elemt: input must have at least 2 dimensions");
+    }
+    if (!isFloatingType(input.dtype())) {
+        TP_THROW(NotImplementedError,
+                 "batch_norm_elemt: only floating point dtypes are supported");
+    }
+    return empty_meta_like_layout(input, input.dtype());
+}
+
+Tensor& batch_norm_elemt_out_kernel(const Tensor& input,
+                                    const std::optional<Tensor>& weight,
+                                    const std::optional<Tensor>& bias,
+                                    const Tensor& mean, const Tensor& invstd,
+                                    double eps, Tensor& out) {
+    const Tensor spec =
+        batch_norm_elemt_kernel(input, weight, bias, mean, invstd, eps);
+    if (shape_of(out) != shape_of(spec)) {
+        out.resize_(shape_of(spec));
+    }
+    return out;
+}
+
+std::tuple<Tensor, Tensor> batch_norm_gather_stats_with_counts_kernel(
+    const Tensor& /*input*/, const Tensor& mean, const Tensor& invstd,
+    const std::optional<Tensor>& /*running_mean*/,
+    const std::optional<Tensor>& /*running_var*/, double /*momentum*/,
+    double /*eps*/, const Tensor& counts) {
+    if (mean.dim() != 2) {
+        TP_THROW(RuntimeError,
+                 "batch_norm_gather_stats_with_counts: expected mean to be 2D");
+    }
+    if (shape_of(invstd) != shape_of(mean)) {
+        TP_THROW(RuntimeError,
+                 "batch_norm_gather_stats_with_counts: invstd shape must match mean");
+    }
+    if (counts.numel() < mean.size(0)) {
+        TP_THROW(RuntimeError,
+                 "batch_norm_gather_stats_with_counts: counts length is too small");
+    }
+    const int64_t features = mean.size(1);
+    const DType stat_dt = norm_stat_dtype(mean.dtype());
+    return {empty_meta({features}, stat_dt, mean.device()),
+            empty_meta({features}, stat_dt, mean.device())};
+}
+
+std::tuple<Tensor, Tensor> batch_norm_gather_stats_kernel(
+    const Tensor& /*input*/, const Tensor& mean, const Tensor& invstd,
+    const std::optional<Tensor>& /*running_mean*/,
+    const std::optional<Tensor>& /*running_var*/, double /*momentum*/,
+    double /*eps*/, int64_t /*count*/) {
+    if (mean.dim() != 2) {
+        TP_THROW(RuntimeError,
+                 "batch_norm_gather_stats: expected mean to be 2D");
+    }
+    if (shape_of(invstd) != shape_of(mean)) {
+        TP_THROW(RuntimeError,
+                 "batch_norm_gather_stats: invstd shape must match mean");
+    }
+    const int64_t features = mean.size(1);
+    const DType stat_dt = norm_stat_dtype(mean.dtype());
+    return {empty_meta({features}, stat_dt, mean.device()),
+            empty_meta({features}, stat_dt, mean.device())};
+}
+
+std::tuple<Tensor, Tensor> batch_norm_update_stats_kernel(
+    const Tensor& input, const std::optional<Tensor>& running_mean,
+    const std::optional<Tensor>& running_var, double /*momentum*/) {
+    if (input.dim() < 2) {
+        TP_THROW(RuntimeError,
+                 "batch_norm_update_stats: input must have at least 2 dimensions");
+    }
+    const bool has_mean = running_mean.has_value() && running_mean->defined();
+    const bool has_var = running_var.has_value() && running_var->defined();
+    if (has_mean != has_var) {
+        TP_THROW(RuntimeError,
+                 "batch_norm_update_stats: running_mean and running_var must both be defined or both undefined");
+    }
+    const int64_t channels = input.size(1);
+    const DType stat_dt = norm_stat_dtype(input.dtype());
+    return {empty_meta({channels}, stat_dt, input.device()),
+            empty_meta({channels}, stat_dt, input.device())};
+}
+
+std::tuple<Tensor, Tensor, Tensor, Tensor> batch_norm_backward_reduce_kernel(
+    const Tensor& /*grad_out*/, const Tensor& input, const Tensor& mean,
+    const Tensor& invstd, const std::optional<Tensor>& weight, bool input_g,
+    bool weight_g, bool bias_g) {
+    if (mean.dtype() != invstd.dtype()) {
+        TP_THROW(RuntimeError,
+                 "batch_norm_backward_reduce: mean and invstd dtypes must match");
+    }
+    const int64_t channels = input.size(1);
+    const bool has_weight = weight.has_value() && weight->defined();
+    const DType param_dt = has_weight ? weight->dtype() : mean.dtype();
+    Tensor sum_dy = input_g ? empty_meta(shape_of(mean), mean.dtype(), mean.device()) : Tensor();
+    Tensor sum_dy_xmu = input_g ? empty_meta(shape_of(mean), mean.dtype(), mean.device()) : Tensor();
+    Tensor grad_weight = weight_g ? empty_meta({channels}, param_dt, input.device()) : Tensor();
+    Tensor grad_bias = bias_g ? empty_meta({channels}, param_dt, input.device()) : Tensor();
+    return {sum_dy, sum_dy_xmu, grad_weight, grad_bias};
+}
+
+Tensor batch_norm_backward_elemt_kernel(
+    const Tensor& grad_out, const Tensor& input, const Tensor& /*mean*/,
+    const Tensor& /*invstd*/, const std::optional<Tensor>& /*weight*/,
+    const Tensor& /*sum_dy*/, const Tensor& /*sum_dy_xmu*/,
+    const Tensor& /*count*/) {
+    return empty_meta_like_layout(input, grad_out.dtype());
+}
 } // anonymous namespace
 
 TENSORPLAY_LIBRARY_IMPL(Meta, MetaNormalization) {
@@ -423,6 +559,15 @@ TENSORPLAY_LIBRARY_IMPL(Meta, MetaNormalization) {
     m.impl("batch_norm", batch_norm_kernel);
     m.impl("native_batch_norm_backward", native_batch_norm_backward_kernel);
     m.impl("batch_norm_backward", batch_norm_backward_kernel);
+    m.impl("batch_norm_stats", batch_norm_stats_kernel);
+    m.impl("batch_norm_elemt", batch_norm_elemt_kernel);
+    m.impl("batch_norm_elemt.out", batch_norm_elemt_out_kernel);
+    m.impl("batch_norm_gather_stats", batch_norm_gather_stats_kernel);
+    m.impl("batch_norm_gather_stats_with_counts",
+           batch_norm_gather_stats_with_counts_kernel);
+    m.impl("batch_norm_update_stats", batch_norm_update_stats_kernel);
+    m.impl("batch_norm_backward_reduce", batch_norm_backward_reduce_kernel);
+    m.impl("batch_norm_backward_elemt", batch_norm_backward_elemt_kernel);
     m.impl("rms_norm", rms_norm_kernel);
     m.impl("_fused_rms_norm", fused_rms_norm_kernel);
     m.impl("_fused_rms_norm_backward", fused_rms_norm_backward_kernel);

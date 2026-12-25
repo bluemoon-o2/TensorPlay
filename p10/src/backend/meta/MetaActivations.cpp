@@ -775,6 +775,41 @@ Tensor cumsum_backward_kernel(const Tensor& grad, int64_t dim) {
     return empty_meta_like_layout(grad, grad.dtype());
 }
 
+Tensor silu_mul_kernel(const Tensor& gate, const Tensor& up) {
+    check_all_meta(gate, up);
+    const DType dt = gate.dtype();
+    if (dt != DType::Float32 && dt != DType::Float64 &&
+        dt != DType::Float16 && dt != DType::BFloat16) {
+        TP_THROW(NotImplementedError, "silu_mul: unsupported dtype");
+    }
+    if (up.dtype() != dt || shape_of(up) != shape_of(gate)) {
+        TP_THROW(RuntimeError,
+                 "silu_mul: gate and up must match in shape and dtype");
+    }
+    return empty_meta_like_layout(gate, dt);
+}
+
+Tensor silu_and_mul_kernel(const Tensor& input) {
+    if (input.dim() < 1) {
+        TP_THROW(RuntimeError,
+                 "silu_and_mul: input must have at least one dimension");
+    }
+    const int64_t width = input.size(-1);
+    if ((width & 1) != 0) {
+        TP_THROW(RuntimeError,
+                 "silu_and_mul: the packed last dimension must be even");
+    }
+    const DType dt = input.dtype();
+    if (dt != DType::Float32 && dt != DType::Float64 &&
+        dt != DType::Float16 && dt != DType::BFloat16) {
+        TP_THROW(NotImplementedError,
+                 "silu_and_mul: only floating point dtypes are supported");
+    }
+    std::vector<int64_t> out_shape = shape_of(input);
+    out_shape.back() = width / 2;
+    return empty_meta(out_shape, dt, input.device());
+}
+
 std::tuple<Tensor, Tensor> fused_swiglu_backward_kernel(const Tensor& grad,
                                                         const Tensor& gate,
                                                         const Tensor& up) {
@@ -889,6 +924,9 @@ TENSORPLAY_LIBRARY_IMPL(Meta, MetaActivations) {
     // Scans and the outer product.
     m.impl("clamp_backward", clamp_backward_kernel);
     m.impl("cumsum_backward", cumsum_backward_kernel);
+    m.impl("silu_mul", silu_mul_kernel);
+    m.impl("fused_swiglu", silu_mul_kernel);
+    m.impl("silu_and_mul", silu_and_mul_kernel);
     m.impl("fused_swiglu_backward", fused_swiglu_backward_kernel);
     m.impl("silu_mul_backward", fused_swiglu_backward_kernel);
     m.impl("silu_and_mul_backward", silu_and_mul_backward_kernel);

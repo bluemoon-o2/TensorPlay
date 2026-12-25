@@ -117,6 +117,7 @@ _queued_calls: list[
     tuple[Callable[[], None], list[str]]
 ] = []  # don't invoke these until initialization occurs
 _is_in_bad_fork = getattr(_lcuda, "_is_in_bad_fork", lambda: False)
+_is_cpp_initialized = getattr(_lcuda, "_is_initialized", lambda: False)
 
 _HAS_PYNVML = False
 _PYNVML_ERR = None
@@ -357,7 +358,7 @@ If you want to use the {} GPU with TensorPlay, please check the instructions on 
 
 def is_initialized():
     r"""Return whether TensorPlay's CUDA state has been initialized."""
-    return _initialized and not _is_in_bad_fork()
+    return (_initialized or (not _queued_calls and _is_cpp_initialized())) and not _is_in_bad_fork()
 
 
 def _lazy_call(callable, **kwargs):
@@ -410,15 +411,11 @@ def init():
 
 def _lazy_init():
     global _initialized, _queued_calls
-    if is_initialized() or hasattr(_tls, "is_initializing"):
+    if (_initialized and not _is_in_bad_fork()) or hasattr(_tls, "is_initializing"):
         return
     with _initialization_lock:
-        # We be double-checked locking, boys!  This is OK because
-        # the above test was GIL protected anyway.  The inner test
-        # is for when a thread blocked on some other thread which was
-        # doing the initialization; when they get the lock, they will
-        # find there is nothing left to do.
-        if is_initialized():
+        # Double-checked locking under the GIL.
+        if _initialized and not _is_in_bad_fork():
             return
         # It is important to prevent other threads from entering _lazy_init
         # immediately, while we are still guaranteed to have the GIL, because some
@@ -1184,6 +1181,7 @@ __all__ = [
     "device_memory_used",
     "device_of",
     "empty_cache",
+    "empty_host_cache",
     "export_dot",
     "gds",
     "get_allocator_backend",

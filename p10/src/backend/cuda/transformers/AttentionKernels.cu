@@ -2526,10 +2526,27 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute(
                ? Tensor::empty({B, lk, H, d}, query.dtype(), query.device()).transpose(1, 2)
                : Tensor::empty({B, H, lk, d}, query.dtype(), query.device()));
   }
-  Tensor dq_accum = packed
-      ? Tensor::empty({total_q + 128 * B, H, d}, DType::Float32,
-                      query.device())
-      : Tensor::empty({B, lq_rounded, H, d}, DType::Float32, query.device());
+  const bool deterministic = globalContext().deterministicAlgorithms();
+  int num_sm = 0;
+  if (deterministic) {
+    TP_CUDA_CHECK(cudaDeviceGetAttribute(
+        &num_sm, cudaDevAttrMultiProcessorCount,
+        getCurrentCUDAStream().device_index()));
+  }
+  const int64_t det_splits = deterministic
+      ? std::max<int64_t>(1, (static_cast<int64_t>(num_sm) + B * H - 1) / (B * H))
+      : 1;
+  Tensor dq_accum = deterministic
+      ? (packed
+             ? Tensor::zeros({det_splits, total_q + 128 * B, H, d}, DType::Float32,
+                             query.device())
+             : Tensor::zeros({det_splits, B, lq_rounded, H, d}, DType::Float32,
+                             query.device()))
+      : (packed
+             ? Tensor::empty({total_q + 128 * B, H, d}, DType::Float32,
+                             query.device())
+             : Tensor::empty({B, lq_rounded, H, d}, DType::Float32,
+                             query.device()));
   Tensor dsoftmax_sum = packed
       ? Tensor::empty({H, total_q + 128 * B}, DType::Float32, query.device())
       : Tensor::empty({B, H, lq_rounded}, DType::Float32, query.device());
@@ -2642,8 +2659,8 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute(
   params.dk_accum_ptr = nullptr;
   params.dv_accum_ptr = nullptr;
   params.dsoftmax_sum = dsoftmax_sum.data_ptr<float>();
-  params.deterministic = false;
-  params.dq_accum_split_stride = 0;
+  params.deterministic = deterministic;
+  params.dq_accum_split_stride = deterministic ? dq_accum.stride(0) : 0;
   set_alibi_slopes(params, alibi_slopes, q, B, H);
 
   const cudaStream_t stream = getCurrentCUDAStream().stream();
@@ -3055,15 +3072,30 @@ Tensor sdpa_kernel_cuda_plain(const Tensor& query, const Tensor& key,
                "sdpa impl=5 (aligned WMMA flash) requires dtype=float16/bfloat16 and a supported head dimension");
     }
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
-    // Use the native CUTE/CUTLASS aligned path for both full and tail tiles;
-    // its internal predicate schedule is also needed by autoregressive decode
-    // once T grows past a multiple of 64.
-    SdpaFusedLaunch launch;
-    // Causal is the window whose right bound is zero with the left unbounded;
-    // the launcher reads the mask off the bounds the same way.
-    launch.window_right = is_causal ? 0 : -1;
-    return std::get<0>(
-        sdpa_fused_forward_cuda(q, k, v, launch, scale, /*enable_gqa=*/false));
+    int major = 0;
+    TP_CUDA_CHECK(cudaDeviceGetAttribute(
+        &major, cudaDevAttrComputeCapabilityMajor,
+        getCurrentCUDAStream().device_index()));
+    if (major >= 8) {
+      // Use the native CUTE/CUTLASS aligned path for both full and tail tiles;
+      // its internal predicate schedule is also needed by autoregressive decode
+      // once T grows past a multiple of 64.
+      SdpaFusedLaunch launch;
+      // Causal is the window whose right bound is zero with the left unbounded;
+      // the launcher reads the mask off the bounds the same way.
+      launch.window_right = is_causal ? 0 : -1;
+      return std::get<0>(
+          sdpa_fused_forward_cuda(q, k, v, launch, scale, /*enable_gqa=*/false));
+    }
+    if (dtype == DType::Float16) {
+      return sdpa_gemm_native<tensorplay::Half>(
+          q, k, v, B, H, H, T, T, D, is_causal);
+    }
+    if (dtype == DType::BFloat16) {
+      return sdpa_gemm_native<tensorplay::BFloat16>(
+          q, k, v, B, H, H, T, T, D, is_causal);
+    }
+    return sdpa_gemm_native<float>(q, k, v, B, H, H, T, T, D, is_causal);
 #elif defined(USE_ROCM) || !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 700)
 #if defined(USE_ROCM)
     // CDNA has no wave32 WMMA instruction; the aligned flash body below is

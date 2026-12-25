@@ -206,13 +206,39 @@ Tensor embedding_bag_backward_meta_kernel(
         scale_grad_by_freq, mode, per_sample_weights, padding_idx);
 }
 
+std::tuple<Tensor, Tensor, Tensor, Tensor> embedding_bag_public_meta_kernel(
+    const Tensor& weight, const Tensor& indices, const Tensor& offsets,
+    bool scale_grad_by_freq, int64_t mode, bool sparse,
+    const std::optional<Tensor>& per_sample_weights,
+    bool include_last_offset) {
+    return embedding_bag_meta_kernel(weight, indices, offsets,
+                                     scale_grad_by_freq, mode, sparse,
+                                     per_sample_weights, include_last_offset,
+                                     -1);
+}
+
+std::tuple<Tensor, Tensor, Tensor, Tensor>
+embedding_bag_padding_idx_meta_kernel(
+    const Tensor& weight, const Tensor& indices, const Tensor& offsets,
+    bool scale_grad_by_freq, int64_t mode, bool sparse,
+    const std::optional<Tensor>& per_sample_weights, bool include_last_offset,
+    std::optional<int64_t> padding_idx) {
+    return embedding_bag_meta_kernel(weight, indices, offsets,
+                                     scale_grad_by_freq, mode, sparse,
+                                     per_sample_weights, include_last_offset,
+                                     padding_idx.value_or(-1));
+}
+
 } // anonymous namespace
 
 TENSORPLAY_LIBRARY_IMPL(Meta, MetaEmbedding) {
     m.impl("embedding", embedding_kernel);
     m.impl("embedding_backward", embedding_backward_kernel);
     m.impl("embedding_dense_backward", embedding_dense_backward_kernel);
+    m.impl("embedding_bag", embedding_bag_public_meta_kernel);
+    m.impl("embedding_bag.padding_idx", embedding_bag_padding_idx_meta_kernel);
     m.impl("_embedding_bag", embedding_bag_meta_kernel);
+    m.impl("_embedding_bag_forward_only", embedding_bag_meta_kernel);
     m.impl("_embedding_bag_backward", embedding_bag_backward_meta_kernel);
     m.impl("_embedding_bag_dense_backward", embedding_bag_dense_backward_kernel);
     m.impl("_embedding_bag_per_sample_weights_backward",

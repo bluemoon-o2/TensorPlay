@@ -197,6 +197,46 @@ Tensor rotary_embedding_backward_meta(const Tensor& grad_out,
                                       int64_t /*position_offset*/) {
     return empty_meta_like_layout(grad_out, grad_out.dtype());
 }
+
+std::tuple<Tensor, Tensor> fused_rope_meta(const Tensor& query,
+                                           const Tensor& key,
+                                           const Tensor& cos,
+                                           const Tensor& sin,
+                                           int64_t /*position_offset*/) {
+    check_all_meta(query, key);
+    check_all_meta(query, cos);
+    check_all_meta(query, sin);
+    if (query.dtype() != key.dtype()) {
+        TP_THROW(RuntimeError,
+                 "fused_rope: query and key must have the same dtype");
+    }
+    if (query.dim() != key.dim() || query.size(-1) != key.size(-1)) {
+        TP_THROW(RuntimeError,
+                 "fused_rope: query and key must have matching rank and head dimension");
+    }
+    return {empty_meta_like_layout(query, query.dtype()),
+            empty_meta_like_layout(key, key.dtype())};
+}
+
+Tensor fused_rope_neox_meta(const Tensor& input, const Tensor& cos,
+                            const Tensor& sin) {
+    check_all_meta(input, cos);
+    check_all_meta(input, sin);
+    if (input.dim() != 4) {
+        TP_THROW(RuntimeError,
+                 "fused_rope_neox: input must be 4D [batch, heads, tokens, width]");
+    }
+    if ((input.size(3) & 1) != 0) {
+        TP_THROW(RuntimeError, "fused_rope_neox: the head width must be even");
+    }
+    return empty_meta(shape_of(input), input.dtype(), input.device());
+}
+
+Tensor fused_rope_neox_backward_meta(const Tensor& grad_out,
+                                     const Tensor& /*input*/,
+                                     const Tensor& cos, const Tensor& sin) {
+    return fused_rope_neox_meta(grad_out, cos, sin);
+}
 } // anonymous namespace
 TENSORPLAY_LIBRARY_IMPL(Meta, MetaAttention) {
     m.impl("scaled_dot_product_attention", sdpa_kernel);
@@ -207,6 +247,9 @@ TENSORPLAY_LIBRARY_IMPL(Meta, MetaAttention) {
     m.impl("_scaled_dot_product_attention_math", sdpa_math_kernel);
     m.impl("rotary_embedding", rotary_embedding_meta);
     m.impl("rotary_embedding_backward", rotary_embedding_backward_meta);
+    m.impl("fused_rope", fused_rope_meta);
+    m.impl("_fused_rope_neox", fused_rope_neox_meta);
+    m.impl("_fused_rope_neox_backward", fused_rope_neox_backward_meta);
 }
 
 } // namespace meta

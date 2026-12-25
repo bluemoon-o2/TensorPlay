@@ -724,6 +724,32 @@ Tensor matrix_power_kernel(const Tensor& self, int64_t n) {
     }
     return empty_meta(shape_of(self), self.dtype(), self.device());
 }
+
+std::tuple<Tensor, Tensor> triangular_solve_kernel(const Tensor& self,
+                                                   const Tensor& A,
+                                                   bool /*upper*/,
+                                                   bool /*transpose*/,
+                                                   bool /*unitriangular*/) {
+    const char* api = "triangular_solve";
+    check_linalg_matrix(self, api, "b");
+    check_linalg_square(A, api, "A");
+    check_linalg_same_device(self, A, api);
+    check_linalg_same_dtype(self, A, api);
+    if (!isFloatingType(A.dtype()) && !isComplexType(A.dtype())) {
+        TP_THROW(TypeError,
+                 "triangular_solve: only floating-point or complex tensors are supported");
+    }
+    if (A.size(-1) != self.size(-2)) {
+        TP_THROW(RuntimeError, api,
+                 ": Incompatible shapes of A and b (", A.size(-2), "x",
+                 A.size(-1), " and ", self.size(-2), "x", self.size(-1), ")");
+    }
+    const auto batch =
+        linalg_broadcast(linalg_batch_shape(A), linalg_batch_shape(self));
+    return {empty_meta(append_dims(batch, {self.size(-2), self.size(-1)}),
+                       self.dtype(), self.device()),
+            empty_meta(shape_of(A), A.dtype(), A.device())};
+}
 } // anonymous namespace
 TENSORPLAY_LIBRARY_IMPL(Meta, MetaLinalg) {
     m.impl("_linalg_check_errors", linalg_check_errors_kernel);
@@ -736,6 +762,7 @@ TENSORPLAY_LIBRARY_IMPL(Meta, MetaLinalg) {
     m.impl("linalg_lu", lu_kernel);
     m.impl("linalg_lu_solve", lu_solve_kernel);
     m.impl("linalg_solve_triangular", solve_triangular_kernel);
+    m.impl("triangular_solve", triangular_solve_kernel);
     m.impl("_linalg_eigh", eigh_kernel);
     m.impl("_linalg_eigvals", eigvals_kernel);
     m.impl("linalg_eig", eig_kernel);

@@ -323,6 +323,7 @@ void init_device(py::module_& m) {
     
 #ifdef USE_CUDA
     cuda.def("_is_in_bad_fork", &tensorplay::cuda::isInBadFork);
+    cuda.def("_is_initialized", &tensorplay::cuda::isCudaInitialized);
     cuda.def("can_device_access_peer", [](int device, int peer) {
         int accessible = 0;
         tensorplay::cuda::checkCuda(cudaDeviceCanAccessPeer(&accessible, device, peer),
@@ -789,6 +790,34 @@ void init_device(py::module_& m) {
     cuda.def("empty_cache", []() {
 #ifdef USE_CUDA
         tensorplay::cuda::empty_cache();
+#endif
+    });
+
+    cuda.def("empty_host_cache", []() {
+#ifdef USE_CUDA
+        tensorplay::cuda::empty_host_cache();
+#endif
+    });
+
+    cuda.def("host_memory_stats", []() -> py::dict {
+        py::dict out;
+#ifdef USE_CUDA
+        for (const auto& [key, value] : tensorplay::cuda::host_memory_stats()) {
+            out[key.c_str()] = py::cast(value);
+        }
+#endif
+        return out;
+    });
+
+    cuda.def("reset_peak_host_memory_stats", []() {
+#ifdef USE_CUDA
+        tensorplay::cuda::reset_peak_host_memory_stats();
+#endif
+    });
+
+    cuda.def("reset_accumulated_host_memory_stats", []() {
+#ifdef USE_CUDA
+        tensorplay::cuda::reset_accumulated_host_memory_stats();
 #endif
     });
 

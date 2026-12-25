@@ -372,12 +372,12 @@ Tensor prepare_matrix_for_cublas(const Tensor& tensor, bool& transpose_flag) {
     return tensor.contiguous();
 }
 
-#if defined(CUDA_VERSION) && CUDA_VERSION >= 12080
+#if (defined(CUDA_VERSION) && CUDA_VERSION >= 12080) || defined(TP_METAX_IS_HPCC)
 int to_cublaslt_scale_mode(ScalingMode mode) {
     switch (mode) {
         case ScalingMode::TensorWise:
             return CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F;
-#if CUDA_VERSION >= 12090
+#if (defined(CUDA_VERSION) && CUDA_VERSION >= 12090) || defined(TP_METAX_IS_HPCC)
         case ScalingMode::RowWise:
             return CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
         case ScalingMode::BlockWise1x128:
@@ -522,12 +522,17 @@ bool can_use_native_cublaslt_fp8(
         mode_b == ScalingMode::TensorWise) {
         return true;
     }
-#if defined(CUDA_VERSION) && CUDA_VERSION >= 12090
+#if defined(TP_METAX_IS_HPCC)
+    // HPCC hcblasLt exposes tensorwise, outer-vector rowwise, 1x128, and
+    // 128x128 FP8 scaling modes through cublasLt_to_hcblasLt_adaptor.h.
+    (void)use_fast_accum;
+    return true;
+#elif defined(CUDA_VERSION) && CUDA_VERSION >= 12090
     if (cc.major >= 9 && cublasLtGetVersion() >= 120900) {
         if (mode_a == ScalingMode::RowWise && mode_b == ScalingMode::RowWise) {
-            // cuBLASLt 1D outer-vector scaling requires SM 9.0 (Hopper);
-            // Blackwell uses tiled 1D factor layouts.
-            return cc.major == 9;
+            // cuBLASLt 12.9+ supports 1D outer-vector row-wise FP8 scaling on
+            // Hopper (SM 9.0) and Blackwell (SM 10.0+).
+            return cc.major >= 9;
         }
         if (!use_fast_accum) {
             return true;
@@ -626,7 +631,7 @@ bool try_native_cublaslt_fp8(
     (void)use_fast_accum;
 #endif
 
-#if defined(CUDA_VERSION) && CUDA_VERSION >= 12080
+#if (defined(CUDA_VERSION) && CUDA_VERSION >= 12080) || defined(TP_METAX_IS_HPCC)
     const int a_scale_mode = to_cublaslt_scale_mode(scaling_mata);
     const int b_scale_mode = to_cublaslt_scale_mode(scaling_matb);
     if (a_scale_mode < 0 || b_scale_mode < 0) {
@@ -725,6 +730,28 @@ bool try_native_cublaslt_fp8(
     const void* dummy_c_ptr = mata.data_ptr();
     cudaStream_t stream = getCurrentCUDAStream().stream();
 
+#if defined(TP_METAX_IS_HPCC)
+    const cublasStatus_t exec_status = cublasLtMatmul(
+        handle,
+        compute_desc.get(),
+        &alpha,
+        mata.data_ptr(),
+        a_desc.get(),
+        matb.data_ptr(),
+        b_desc.get(),
+        &beta,
+        dummy_c_ptr,
+        c_desc.get(),
+        result_mat.data_ptr(),
+        d_desc.get(),
+        algo,
+        workspace,
+        kWorkspaceBytes,
+        stream);
+    if (exec_status != CUBLAS_STATUS_SUCCESS) {
+        return false;
+    }
+#else
     SCALED_CUBLASLT_CHECK(cublasLtMatmul(
         handle,
         compute_desc.get(),
@@ -742,6 +769,7 @@ bool try_native_cublaslt_fp8(
         workspace,
         kWorkspaceBytes,
         stream));
+#endif
 
     if (result_was_copied) {
         out.copy_(result_mat);

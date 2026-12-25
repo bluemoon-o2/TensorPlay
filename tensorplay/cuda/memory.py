@@ -30,6 +30,7 @@ __all__ = [
     "get_per_process_memory_fraction",
     "set_per_process_memory_fraction",
     "empty_cache",
+    "empty_host_cache",
     "memory_stats",
     "memory_stats_as_nested_dict",
     "reset_accumulated_memory_stats",
@@ -225,8 +226,17 @@ def reset_peak_memory_stats(device: Any = None) -> None:
     _lcuda.reset_peak_memory_stats(idx)
 
 
+def empty_host_cache() -> None:
+    r"""Release all unoccupied cached pinned host memory."""
+    if hasattr(_lcuda, "empty_host_cache"):
+        _lcuda.empty_host_cache()
+
+
 def host_memory_stats() -> dict[str, Any]:
     r"""Return a dictionary of pinned (host) allocator statistics."""
+    if hasattr(_lcuda, "host_memory_stats"):
+        raw = dict(_lcuda.host_memory_stats())
+        return collections.OrderedDict(sorted(raw.items()))
     result = []
     stats = host_memory_stats_as_nested_dict()
     _recurse_add_to_result(result, "", stats, str)
@@ -236,17 +246,29 @@ def host_memory_stats() -> dict[str, Any]:
 
 def host_memory_stats_as_nested_dict() -> dict[str, Any]:
     r"""Return the result of :func:`~tensorplay.cuda.host_memory_stats` as a nested dictionary."""
-    return {}
+    if not hasattr(_lcuda, "host_memory_stats"):
+        return {}
+    raw = dict(_lcuda.host_memory_stats())
+    nested: dict[str, Any] = {}
+    for k, v in raw.items():
+        if "." in k:
+            group, metric = k.split(".", 1)
+            nested.setdefault(group, {})[metric] = v
+        else:
+            nested[k] = v
+    return nested
 
 
 def reset_accumulated_host_memory_stats() -> None:
     r"""Reset the "accumulated" (historical) stats tracked by the host memory allocator."""
-    pass
+    if hasattr(_lcuda, "reset_accumulated_host_memory_stats"):
+        _lcuda.reset_accumulated_host_memory_stats()
 
 
 def reset_peak_host_memory_stats() -> None:
     r"""Reset the "peak" stats tracked by the host memory allocator."""
-    pass
+    if hasattr(_lcuda, "reset_peak_host_memory_stats"):
+        _lcuda.reset_peak_host_memory_stats()
 
 
 def memory_allocated(device: Any = None) -> int:

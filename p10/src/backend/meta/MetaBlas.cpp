@@ -167,7 +167,7 @@ Tensor reshape_kernel(const Tensor& self, const std::vector<int64_t>& shape) {
                  "' is invalid for input of size ", self.numel());
     }
     // Preserve true view-aliasing semantics whenever the input's strides are
-    // view-compatible with `out` (matching CPU/CUDA and PyTorch Meta).
+    // view-compatible with `out`.
     intrusive_ptr<TensorImpl> impl = self.unsafeGetTensorImpl();
     auto view_strides = SizesAndStrides::compute_view_strides(
         impl->sizes().vec(), impl->strides().vec(), out);
@@ -604,12 +604,111 @@ Tensor matmul_backward_other_meta(const Tensor& grad_output,
     check_all_meta(grad_output, other);
     return empty_meta(shape_of(other), grad_output.dtype(), other.device());
 }
+
+Tensor grouped_mm_kernel(const Tensor& self, const Tensor& mat2,
+                         const Tensor& offs) {
+    check_all_meta(self, mat2);
+    if (self.dim() != 2 || mat2.dim() != 3) {
+        TP_THROW(RuntimeError,
+                 "grouped_mm(): expected 2D self and 3D mat2, got ", self.dim(),
+                 "D and ", mat2.dim(), "D");
+    }
+    const int64_t M = self.size(0);
+    const int64_t K = self.size(1);
+    const int64_t G = mat2.size(0);
+    const int64_t N = mat2.size(2);
+    if (mat2.size(1) != K) {
+        TP_THROW(RuntimeError,
+                 "grouped_mm(): self.size(1) must match mat2.size(1): ", K,
+                 " vs ", mat2.size(1));
+    }
+    if (offs.dim() != 1 || offs.numel() != G) {
+        TP_THROW(RuntimeError,
+                 "grouped_mm(): offs must be 1D of length mat2.size(0)=", G,
+                 ", got ", offs.dim(), "D/", offs.numel(), " elements");
+    }
+    if (offs.dtype() != DType::Int32 && offs.dtype() != DType::Int64) {
+        TP_THROW(TypeError, "grouped_mm(): offs must be int32 or int64");
+    }
+    return empty_meta({M, N}, self.dtype(), self.device());
+}
+
+Tensor int_mm_kernel(const Tensor& self, const Tensor& mat2) {
+    check_all_meta(self, mat2);
+    if (self.dim() != 2) {
+        TP_THROW(RuntimeError, "_int_mm: self must be a 2D tensor");
+    }
+    if (mat2.dim() != 2) {
+        TP_THROW(RuntimeError, "_int_mm: mat2 must be a 2D tensor");
+    }
+    if (self.dtype() != DType::Int8 && self.dtype() != DType::UInt8) {
+        TP_THROW(TypeError,
+                 "_int_mm: expected self to be int8 or uint8, got ",
+                 scalarTypeName(self.dtype()));
+    }
+    if (mat2.dtype() != DType::Int8) {
+        TP_THROW(TypeError, "_int_mm: expected mat2 to be int8, got ",
+                 scalarTypeName(mat2.dtype()));
+    }
+    if (self.size(1) != mat2.size(0)) {
+        TP_THROW(RuntimeError,
+                 "Incompatible matrix sizes for _int_mm (", self.size(0), "x",
+                 self.size(1), " and ", mat2.size(0), "x", mat2.size(1), ")");
+    }
+    return empty_meta({self.size(0), mat2.size(1)}, DType::Int32,
+                      self.device());
+}
+
+Tensor& int_mm_out_kernel(const Tensor& self, const Tensor& mat2, Tensor& out) {
+    const Tensor spec = int_mm_kernel(self, mat2);
+    if (out.dtype() != DType::Int32) {
+        TP_THROW(TypeError, "_int_mm.out: expected int32 out tensor, got ",
+                 scalarTypeName(out.dtype()));
+    }
+    if (shape_of(out) != shape_of(spec)) {
+        out.resize_(shape_of(spec));
+    }
+    return out;
+}
+
+Tensor int8_mm_rescale_kernel(const Tensor& out, const Tensor& row_scale,
+                              const Tensor& col_scale) {
+    check_all_meta(out, row_scale);
+    check_all_meta(out, col_scale);
+    if (out.dim() != 2 || out.dtype() != DType::Int32) {
+        TP_THROW(ValueError,
+                 "_int8_mm_rescale(): expected a 2-D int32 output");
+    }
+    return empty_meta({out.size(0), out.size(1)}, DType::Float32, out.device());
+}
+
+Tensor int8_mm_rescale_epilogue_kernel(const Tensor& out,
+                                       const Tensor& row_scale,
+                                       const Tensor& col_scale,
+                                       const std::optional<Tensor>& /*bias*/,
+                                       int64_t out_dtype_code) {
+    check_all_meta(out, row_scale);
+    check_all_meta(out, col_scale);
+    if (out.dim() != 2 || out.dtype() != DType::Int32) {
+        TP_THROW(ValueError,
+                 "_int8_mm_rescale_epilogue(): expected a 2-D int32 output");
+    }
+    DType out_dtype = DType::Float32;
+    if (out_dtype_code == 1) out_dtype = DType::Float16;
+    else if (out_dtype_code == 2) out_dtype = DType::BFloat16;
+    return empty_meta({out.size(0), out.size(1)}, out_dtype, out.device());
+}
 } // anonymous namespace
 TENSORPLAY_LIBRARY_IMPL(Meta, MetaBlas) {
     m.impl("mm", mm_kernel);
     m.impl("matmul", matmul_kernel);
     m.impl("matmul_backward_self", matmul_backward_self_meta);
     m.impl("matmul_backward_other", matmul_backward_other_meta);
+    m.impl("grouped_mm", grouped_mm_kernel);
+    m.impl("_int_mm", int_mm_kernel);
+    m.impl("_int_mm.out", int_mm_out_kernel);
+    m.impl("_int8_mm_rescale", int8_mm_rescale_kernel);
+    m.impl("_int8_mm_rescale_epilogue", int8_mm_rescale_epilogue_kernel);
     m.impl("reshape", reshape_kernel);
     m.impl("bmm", bmm_kernel);
     m.impl("addmm", addmm_kernel);

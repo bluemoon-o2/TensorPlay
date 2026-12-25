@@ -370,7 +370,8 @@ public:
         return MappedRange{base_addr() + begin * chunk_size_, mapped};
     }
 
-    MappedRange unmapInterior(uintptr_t addr, size_t size) {
+    MappedRange unmapInterior(uintptr_t addr, size_t size,
+                              bool already_synced = false) {
         const auto& api = VmmDriverApi::get();
         if (size < chunk_size_ || addr < base_addr()) return MappedRange{addr, 0};
         const size_t begin =
@@ -380,8 +381,10 @@ public:
 
         // Synchronize the owning stream before unmapping physical pages so
         // in-flight kernels on this stream cannot fault.
-        CUDAGuard guard(device_);
-        checkCuda(cudaStreamSynchronize(stream_), "cudaStreamSynchronize (unmap)");
+        if (!already_synced) {
+            CUDAGuard guard(device_);
+            checkCuda(cudaStreamSynchronize(stream_), "cudaStreamSynchronize (unmap)");
+        }
 
         size_t unmapped_chunks = 0;
         for (size_t i = begin; i < end; ++i) {
@@ -417,7 +420,7 @@ private:
     cudaStream_t stream() const noexcept { return nullptr; }
     size_t alignedMapSize(uintptr_t, size_t) const noexcept { return 0; }
     MappedRange map(uintptr_t addr, size_t) { return MappedRange{addr, 0}; }
-    MappedRange unmapInterior(uintptr_t addr, size_t) { return MappedRange{addr, 0}; }
+    MappedRange unmapInterior(uintptr_t addr, size_t, bool = false) { return MappedRange{addr, 0}; }
 #endif
 };
 
@@ -528,6 +531,7 @@ struct DeviceStats {
     std::array<Stat, kStatCount> allocated_bytes{};
     std::array<Stat, kStatCount> reserved_bytes{};
     std::array<Stat, kStatCount> active_bytes{};
+    std::array<Stat, kStatCount> requested_bytes{};
     std::array<Stat, kStatCount> allocation{};
     std::array<Stat, kStatCount> segment{};
     std::array<Stat, kStatCount> active{};
@@ -541,6 +545,7 @@ struct DeviceStats {
             allocated_bytes[i].reset_peak();
             reserved_bytes[i].reset_peak();
             active_bytes[i].reset_peak();
+            requested_bytes[i].reset_peak();
             allocation[i].reset_peak();
             segment[i].reset_peak();
             active[i].reset_peak();
@@ -552,6 +557,7 @@ struct DeviceStats {
             allocated_bytes[i].reset_accumulated();
             reserved_bytes[i].reset_accumulated();
             active_bytes[i].reset_accumulated();
+            requested_bytes[i].reset_accumulated();
             allocation[i].reset_accumulated();
             segment[i].reset_accumulated();
             active[i].reset_accumulated();
@@ -632,6 +638,7 @@ uint64_t currentThreadMemPool(int device) {
 struct GlobalCustomAllocatorState {
     std::mutex mutex;
     std::shared_ptr<CUDAPluggableAllocator> allocator;
+    std::atomic<bool> has_allocator{false};
     std::atomic<bool> initialized{false};
 
     static GlobalCustomAllocatorState& instance() {
@@ -746,6 +753,45 @@ public:
             }
         }
 
+        // Proactive garbage collection: when reserved memory would exceed
+        // garbage_collection_threshold * total_device_mem, flush unused cached
+        // segments before requesting new device memory from CUDA.
+        if (pool_target == 0 &&
+            global_active_captures_.load(std::memory_order_acquire) == 0) {
+            const double gc_thresh =
+                AllocatorConfig::instance().garbage_collection_threshold();
+            if (gc_thresh > 0.0) {
+                size_t total_mem = 0;
+                size_t cur_reserved = 0;
+                {
+                    std::lock_guard<std::mutex> lock(dev.mutex);
+                    total_mem = dev.total_global_mem;
+                    cur_reserved = static_cast<size_t>(
+                        dev.stats.reserved_bytes[kStatAll].current);
+                }
+                if (total_mem == 0) {
+                    size_t free_b = 0, total_b = 0;
+                    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+                        std::lock_guard<std::mutex> lock(dev.mutex);
+                        dev.total_global_mem = total_b;
+                        total_mem = total_b;
+                    } else {
+                        (void)cudaGetLastError();
+                    }
+                }
+                if (total_mem > 0 &&
+                    static_cast<double>(cur_reserved + rounded) >
+                        gc_thresh * static_cast<double>(total_mem)) {
+                    emptyCacheDevice(device);
+                    std::lock_guard<std::mutex> lock(dev.mutex);
+                    if (auto block = takeCachedLocked(dev, rounded, allocation_stream)) {
+                        activateLocked(dev, block, allocation_stream, nbytes);
+                        return block;
+                    }
+                }
+            }
+        }
+
         const bool use_expandable =
             pool_target == 0 &&
             AllocatorConfig::instance().expandable_segments() &&
@@ -778,6 +824,14 @@ public:
                     dev, device, allocation_stream, small_req, rounded, nbytes,
                     exp_capped, exp_cap_bytes)) {
                 return block;
+            }
+            if (reclaimUseOnOomPools(dev, device)) {
+                exp_capped = false;
+                if (auto block = tryAllocateExpandable(
+                        dev, device, allocation_stream, small_req, rounded, nbytes,
+                        exp_capped, exp_cap_bytes)) {
+                    return block;
+                }
             }
             size_t free_bytes = 0;
             size_t total_bytes = 0;
@@ -1028,6 +1082,8 @@ public:
                 dev.stats.allocation[pool_idx].decrease(1);
                 dev.stats.allocated_bytes[kStatAll].decrease(block->requested_size);
                 dev.stats.allocated_bytes[pool_idx].decrease(block->requested_size);
+                dev.stats.requested_bytes[kStatAll].decrease(block->requested_size);
+                dev.stats.requested_bytes[pool_idx].decrease(block->requested_size);
                 streams.assign(block->streams.begin(), block->streams.end());
                 // Graph-owned dependencies follow capture ordering. Recording
                 // independent runtime events into that capture is invalid.
@@ -2161,6 +2217,8 @@ private:
         dev.stats.allocation[pool_idx].increase(1);
         dev.stats.allocated_bytes[kStatAll].increase(requested_size);
         dev.stats.allocated_bytes[pool_idx].increase(requested_size);
+        dev.stats.requested_bytes[kStatAll].increase(requested_size);
+        dev.stats.requested_bytes[pool_idx].increase(requested_size);
         dev.stats.active[kStatAll].increase(1);
         dev.stats.active[pool_idx].increase(1);
         dev.stats.active_bytes[kStatAll].increase(block->size);
@@ -2318,6 +2376,7 @@ private:
         emitStatGroup("allocated_bytes", dev.stats.allocated_bytes);
         emitStatGroup("reserved_bytes", dev.stats.reserved_bytes);
         emitStatGroup("active_bytes", dev.stats.active_bytes);
+        emitStatGroup("requested_bytes", dev.stats.requested_bytes);
         emitStatGroup("allocation", dev.stats.allocation);
         emitStatGroup("segment", dev.stats.segment);
         emitStatGroup("active", dev.stats.active);
@@ -2326,12 +2385,49 @@ private:
         uint64_t free_bytes = 0;
         uint64_t largest_free = 0;
         uint64_t pending_bytes = 0;
+        std::array<Stat, kStatCount> inactive_split_bytes{};
+        std::array<Stat, kStatCount> inactive_split{};
         for (const auto* pmap : {&dev.small, &dev.large}) {
+            const StatPool pool_idx = (pmap == &dev.small) ? kStatSmall : kStatLarge;
             for (const auto& [size, bucket] : *pmap) {
                 free_blocks += bucket.size();
                 free_bytes += static_cast<uint64_t>(size) * bucket.size();
                 if (size > largest_free) largest_free = size;
+                for (const auto& blk : bucket) {
+                    if (blk->segment && blk->segment->block_count > 1) {
+                        inactive_split_bytes[kStatAll].current += blk->size;
+                        inactive_split_bytes[pool_idx].current += blk->size;
+                        inactive_split[kStatAll].current += 1;
+                        inactive_split[pool_idx].current += 1;
+                    }
+                }
             }
+        }
+        for (size_t i = 0; i < kStatCount; ++i) {
+            inactive_split_bytes[i].peak = inactive_split_bytes[i].current;
+            inactive_split[i].peak = inactive_split[i].current;
+        }
+        emitStatGroup("inactive_split_bytes", inactive_split_bytes);
+        emitStatGroup("inactive_split", inactive_split);
+
+        const size_t max_split = AllocatorConfig::instance().max_split_size();
+        uint64_t oversize_allocs = 0;
+        uint64_t oversize_segs = 0;
+        if (max_split < std::numeric_limits<size_t>::max()) {
+            for (const auto& [ptr, blk] : dev.live_blocks) {
+                (void)ptr;
+                if (blk->size >= max_split) ++oversize_allocs;
+            }
+            for (const auto& [ptr, seg] : dev.segments) {
+                (void)ptr;
+                if (seg->size >= max_split) ++oversize_segs;
+            }
+        }
+        for (const char* m : {"current", "peak", "allocated", "freed"}) {
+            out[std::string("oversize_allocations.") + m] =
+                (std::string(m) == "current" || std::string(m) == "peak") ? oversize_allocs : 0;
+            out[std::string("oversize_segments.") + m] =
+                (std::string(m) == "current" || std::string(m) == "peak") ? oversize_segs : 0;
         }
         for (const auto& block : dev.pending) {
             ++free_blocks;
@@ -2447,6 +2543,30 @@ private:
         // their blocks return to the free lists and coalesce with neighbors.
         drainPendingSyncUnlocked(dev, device);
 
+        // Step 1b: Synchronize streams owning any expandable segments BEFORE
+        // acquiring dev.mutex for unmapInterior() so cudaStreamSynchronize is
+        // never called while holding the device allocator lock.
+        std::vector<cudaStream_t> exp_streams;
+        {
+            std::lock_guard<std::mutex> lock(dev.mutex);
+            for (Segment* seg : dev.expandable_segments) {
+                if (seg && seg->expandable) {
+                    cudaStream_t st = seg->expandable->stream();
+                    if (std::find(exp_streams.begin(), exp_streams.end(), st) ==
+                        exp_streams.end()) {
+                        exp_streams.push_back(st);
+                    }
+                }
+            }
+        }
+        if (!exp_streams.empty()) {
+            CUDAGuard guard(device);
+            for (cudaStream_t st : exp_streams) {
+                (void)cudaStreamSynchronize(st);
+                (void)cudaGetLastError();
+            }
+        }
+
         // Step 2: Identify segments that are 100% unoccupied (every block in
         // the segment is currently cached free). Partially-live segments keep
         // their free slices intact so they stay reusable and coalescible.
@@ -2480,7 +2600,8 @@ private:
                             reinterpret_cast<uintptr_t>(block->ptr);
                         const size_t blk_size = block->size;
                         const auto unmapped =
-                            segment->expandable->unmapInterior(blk_start, blk_size);
+                            segment->expandable->unmapInterior(
+                                blk_start, blk_size, /*already_synced=*/true);
                         if (unmapped.size == 0) continue;
 
                         eraseCachedLocked(dev, block);
@@ -2575,6 +2696,8 @@ private:
 
 class PinnedAllocatorState {
 public:
+    static constexpr size_t kMaxPinnedCacheBytes = 512ULL * 1024 * 1024;
+
     static PinnedAllocatorState& instance() {
         // See AllocatorState::instance(): pinned buffers can also outlive the
         // Python module during interpreter shutdown.
@@ -2592,19 +2715,35 @@ public:
                 auto block = it->second.back();
                 it->second.pop_back();
                 if (it->second.empty()) cache_.erase(it);
-                activateLocked(block);
+                cached_bytes_ -= std::min(cached_bytes_, block->size);
+                activateLocked(block, nbytes);
                 return block;
             }
         }
 
         void* ptr = nullptr;
-        checkCuda(cudaHostAlloc(&ptr, rounded, cudaHostAllocPortable), "cudaHostAlloc");
+        cudaError_t err = cudaHostAlloc(&ptr, rounded, cudaHostAllocPortable);
+        if (err == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                num_alloc_retries_++;
+            }
+            emptyCache();
+            err = cudaHostAlloc(&ptr, rounded, cudaHostAllocPortable);
+            if (err == cudaErrorMemoryAllocation) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                num_ooms_++;
+            }
+        }
+        checkCuda(err, "cudaHostAlloc");
         auto block = std::make_shared<PinnedBlock>();
         block->ptr = ptr;
         block->size = rounded;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            activateLocked(block);
+            reserved_bytes_.increase(rounded);
+            activateLocked(block, nbytes);
         }
         return block;
     }
@@ -2618,6 +2757,8 @@ public:
                 auto it = live_.find(block->ptr);
                 if (it == live_.end()) return;
                 live_.erase(it);
+                allocation_.decrease(1);
+                allocated_bytes_.decrease(block->size);
                 streams.swap(block->streams);
             }
 
@@ -2650,16 +2791,107 @@ public:
                 }
             }
 
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (block->events.empty()) {
-                cache_[block->size].push_back(block);
-            } else {
-                pending_.push_back(block);
+            std::vector<void*> to_free;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (block->events.empty()) {
+                    active_.decrease(1);
+                    active_bytes_.decrease(block->size);
+                    cache_[block->size].push_back(block);
+                    cached_bytes_ += block->size;
+                    evictExcessLocked(to_free);
+                } else {
+                    pending_.push_back(block);
+                }
+            }
+            for (void* p : to_free) {
+                (void)cudaFreeHost(p);
             }
         } catch (...) {
             // A shutdown-time CUDA failure may leak one host block, but it
             // must never cause early reuse or throw from a DataPtr deleter.
         }
+    }
+
+    void emptyCache() {
+        std::vector<std::shared_ptr<PinnedBlock>> to_sync;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            to_sync.swap(pending_);
+        }
+        for (auto& block : to_sync) {
+            for (const auto& ev : block->events) {
+                CUDAGuard guard(ev.device);
+                (void)cudaEventSynchronize(ev.event);
+                (void)cudaEventDestroy(ev.event);
+                (void)cudaGetLastError();
+            }
+            block->events.clear();
+        }
+        std::vector<void*> to_free;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto& block : to_sync) {
+                active_.decrease(1);
+                active_bytes_.decrease(block->size);
+                reserved_bytes_.decrease(block->size);
+                to_free.push_back(block->ptr);
+            }
+            for (auto& [sz, bucket] : cache_) {
+                (void)sz;
+                for (auto& block : bucket) {
+                    reserved_bytes_.decrease(block->size);
+                    to_free.push_back(block->ptr);
+                }
+            }
+            cache_.clear();
+            cached_bytes_ = 0;
+        }
+        for (void* p : to_free) {
+            (void)cudaFreeHost(p);
+        }
+    }
+
+    std::unordered_map<std::string, uint64_t> stats() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        reclaimCompletedLocked();
+        std::unordered_map<std::string, uint64_t> out;
+        auto emit = [&](const char* name, const Stat& st) {
+            out[std::string(name) + ".current"] = st.current;
+            out[std::string(name) + ".peak"] = st.peak;
+            out[std::string(name) + ".allocated"] = st.allocated;
+            out[std::string(name) + ".freed"] = st.freed;
+        };
+        emit("allocated_bytes", allocated_bytes_);
+        emit("reserved_bytes", reserved_bytes_);
+        emit("active_bytes", active_bytes_);
+        emit("allocation", allocation_);
+        emit("active", active_);
+        out["num_alloc_retries"] = num_alloc_retries_;
+        out["num_ooms"] = num_ooms_;
+        out["cached_bytes"] = cached_bytes_;
+        out["pending_blocks"] = pending_.size();
+        return out;
+    }
+
+    void resetPeaks() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        allocated_bytes_.reset_peak();
+        reserved_bytes_.reset_peak();
+        active_bytes_.reset_peak();
+        allocation_.reset_peak();
+        active_.reset_peak();
+    }
+
+    void resetAccumulated() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        allocated_bytes_.reset_accumulated();
+        reserved_bytes_.reset_accumulated();
+        active_bytes_.reset_accumulated();
+        allocation_.reset_accumulated();
+        active_.reset_accumulated();
+        num_alloc_retries_ = 0;
+        num_ooms_ = 0;
     }
 
     void record(void* ptr, const CUDAStream& stream) {
@@ -2682,10 +2914,28 @@ private:
         return ((nbytes + quantum - 1) / quantum) * quantum;
     }
 
-    void activateLocked(const std::shared_ptr<PinnedBlock>& block) {
+    void activateLocked(const std::shared_ptr<PinnedBlock>& block, size_t /*req*/) {
         block->streams.clear();
         block->events.clear();
         live_[block->ptr] = block;
+        allocation_.increase(1);
+        allocated_bytes_.increase(block->size);
+        active_.increase(1);
+        active_bytes_.increase(block->size);
+    }
+
+    void evictExcessLocked(std::vector<void*>& to_free) {
+        while (cached_bytes_ > kMaxPinnedCacheBytes && !cache_.empty()) {
+            // Evict largest cached blocks first so host RAM drops promptly.
+            auto it = std::prev(cache_.end());
+            auto& bucket = it->second;
+            auto blk = bucket.front();
+            bucket.erase(bucket.begin());
+            if (bucket.empty()) cache_.erase(it);
+            cached_bytes_ -= std::min(cached_bytes_, blk->size);
+            reserved_bytes_.decrease(blk->size);
+            to_free.push_back(blk->ptr);
+        }
     }
 
     void reclaimCompletedLocked() {
@@ -2713,7 +2963,10 @@ private:
                     checkCuda(cudaEventDestroy(event.event), "cudaEventDestroy");
                 }
                 block->events.clear();
+                active_.decrease(1);
+                active_bytes_.decrease(block->size);
                 cache_[block->size].push_back(block);
+                cached_bytes_ += block->size;
             } else {
                 pending_[output++] = block;
             }
@@ -2725,6 +2978,14 @@ private:
     std::map<size_t, std::vector<std::shared_ptr<PinnedBlock>>> cache_;
     std::vector<std::shared_ptr<PinnedBlock>> pending_;
     std::unordered_map<void*, std::shared_ptr<PinnedBlock>> live_;
+    size_t cached_bytes_ = 0;
+    Stat allocated_bytes_{};
+    Stat reserved_bytes_{};
+    Stat active_bytes_{};
+    Stat allocation_{};
+    Stat active_{};
+    uint64_t num_alloc_retries_ = 0;
+    uint64_t num_ooms_ = 0;
 
 public:
     // Raw-pointer entry point for DataPtr's function-pointer deleter.
@@ -2783,6 +3044,22 @@ void empty_cache() {
     AllocatorState::instance().emptyCache();
 }
 
+void empty_host_cache() {
+    PinnedAllocatorState::instance().emptyCache();
+}
+
+std::unordered_map<std::string, uint64_t> host_memory_stats() {
+    return PinnedAllocatorState::instance().stats();
+}
+
+void reset_peak_host_memory_stats() {
+    PinnedAllocatorState::instance().resetPeaks();
+}
+
+void reset_accumulated_host_memory_stats() {
+    PinnedAllocatorState::instance().resetAccumulated();
+}
+
 #ifdef TP_HAS_CUDA_IPC
 IpcAllocation pinIpcAllocation(const Storage& storage) {
     return AllocatorState::instance().pinIpc(storage);
@@ -2790,6 +3067,9 @@ IpcAllocation pinIpcAllocation(const Storage& storage) {
 #endif
 
 void recordStream(void* base_ptr, const CUDAStream& stream) {
+    if (auto global_alloc = getCurrentCUDAPluggableAllocator()) {
+        global_alloc->recordStream(base_ptr, stream.stream());
+    }
     AllocatorState::instance().record(base_ptr, stream);
 }
 
@@ -3022,16 +3302,23 @@ void changeCurrentCUDAAllocator(
     }
     state.allocator = std::move(allocator);
     state.allocator->init(deviceCount());
+    state.has_allocator.store(true, std::memory_order_release);
 }
 
 std::shared_ptr<CUDAPluggableAllocator> getCurrentCUDAPluggableAllocator() {
     auto& state = GlobalCustomAllocatorState::instance();
+    if (!state.has_allocator.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
     std::lock_guard<std::mutex> lock(state.mutex);
     return state.allocator;
 }
 
 std::string getCUDAAllocatorBackend() {
     auto& state = GlobalCustomAllocatorState::instance();
+    if (!state.has_allocator.load(std::memory_order_acquire)) {
+        return "native";
+    }
     std::lock_guard<std::mutex> lock(state.mutex);
     return state.allocator ? "pluggable" : "native";
 }
