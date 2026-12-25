@@ -1609,6 +1609,8 @@ class PythonWrapperCodegen(CodeGen):
         self.multi_kernel_state = MultiKernelState()
         self.already_codegened_subgraphs: OrderedSet[str] = OrderedSet()
         self.allocated_workspaces: dict[str, Any] = {}
+        self._shared_workspace_offsets: dict[str, int] = {}
+        self._shared_workspace_cursor: int = 0
 
         # intermediate tensor value printing utility
         self.debug_printer = DebugPrinterManager(
@@ -1677,7 +1679,10 @@ class PythonWrapperCodegen(CodeGen):
                 from math import inf, nan
                 from cmath import nanj
                 from tensorplay.compiler.backends.stax.runtime.hooks import run_intermediate_hooks
-                from tensorplay.compiler.backends.stax.runtime.pooled_allocator import alloc_from_pool
+                from tensorplay.compiler.backends.stax.runtime.pooled_allocator import (
+                    alloc_from_pool,
+                    alloc_shared_workspace,
+                )
                 from tensorplay.compiler.backends.stax.utils import _align as align
                 from tensorplay.compiler.backends.stax.runtime.runtime_utils import (
                     assert_size_stride,
@@ -4453,6 +4458,41 @@ class PythonWrapperCodegen(CodeGen):
         allocation_shape = tuple(V.graph.get_allocation_size(buffer))
         stride = tuple(buffer.get_stride())
         is_pinned = buffer.get_is_pinned()
+        if (
+            isinstance(buffer, WorkspaceArg)
+            and config.shared_workspace_pool
+            and not config.test_configs.track_memory_lifecycle
+            and device is not None
+            and device.type == "cuda"
+        ):
+            ws_name = buffer.get_name()
+            if ws_name in self._shared_workspace_offsets:
+                ws_offset: int | None = self._shared_workspace_offsets[ws_name]
+            else:
+                try:
+                    nbytes = int(buffer.count) * int(dtype.itemsize)
+                except Exception:
+                    nbytes = -1
+                if nbytes >= 0:
+                    ws_offset = self._shared_workspace_cursor
+                    self._shared_workspace_offsets[ws_name] = ws_offset
+                    self._shared_workspace_cursor = (
+                        (ws_offset + max(256, nbytes) + 255) // 256
+                    ) * 256
+                elif self._shared_workspace_cursor == 0:
+                    ws_offset = 0
+                    self._shared_workspace_offsets[ws_name] = 0
+                    self._shared_workspace_cursor = -1
+                else:
+                    ws_offset = None
+            if ws_offset is not None:
+                codegen_shape_tuple = self.codegen_python_shape_tuple(allocation_shape)
+                codegen_stride_tuple = self.codegen_python_shape_tuple(stride)
+                return (
+                    f"{ws_name} = alloc_shared_workspace("
+                    f"{ws_offset}, {codegen_shape_tuple}, {codegen_stride_tuple}, "
+                    f"{dtype}, '{device}')"
+                )
         return self.make_allocation(
             buffer.get_name(), device, dtype, shape, stride, allocation_shape, is_pinned
         )

@@ -2020,3 +2020,7 @@ small_memory_access_threshold: int = 16777216
 #: which is what tells a fusion that cannot be scheduled from one that merely
 #: schedules badly.
 check_stack_no_cycles_TESTING_ONLY: bool = False
+#: Route CUDA kernel workspaces through the cross-bucket SharedScratchArena so
+#: multi-bucket compiled regions share one high-water slab instead of growing
+#: device memory linearly per bucket.
+shared_workspace_pool: bool = True
