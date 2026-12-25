@@ -40,9 +40,19 @@ from .quant_megakernel import (
     quantize_fp8_rowwise,
     quantize_pack_w4a16,
 )
+from .moe_megakernel import (
+    MoELayerConfig,
+    PersistentDecodeMoELayer,
+    PersistentDecodeMoELayer_W4A16,
+    quantize_pack_w4a16_3d,
+)
 from .transformer_megakernel import (
     PersistentDecodeTransformerLayer,
     TransformerLayerConfig,
+)
+from .transformer_paged_w4a16 import (
+    PersistentDecodeTransformerLayer_PagedW4A16,
+    PersistentMultiLayerTransformer,
 )
 
 __all__ = [
@@ -52,12 +62,17 @@ __all__ = [
     "MatchedSwiGLUBlock",
     "MegakernelLaunchInfo",
     "MeshPlacement",
+    "MoELayerConfig",
     "PersistentBatchedDecodeMLP",
     "PersistentDecodeMLP",
     "PersistentDecodeMLP_FP8",
     "PersistentDecodeMLP_W4A16",
+    "PersistentDecodeMoELayer",
+    "PersistentDecodeMoELayer_W4A16",
     "PersistentDecodeTransformerLayer",
+    "PersistentDecodeTransformerLayer_PagedW4A16",
     "PersistentMultiLayerMLP",
+    "PersistentMultiLayerTransformer",
     "ProgramNode",
     "ProgramPlan",
     "ReduceKind",
@@ -77,6 +92,7 @@ __all__ = [
     "plan_execution_program",
     "quantize_fp8_rowwise",
     "quantize_pack_w4a16",
+    "quantize_pack_w4a16_3d",
     "select_optimal_matmul_sharding",
     "try_elevate_megakernel",
     "verify_joint_resources",
