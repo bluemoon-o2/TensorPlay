@@ -1,0 +1,196 @@
+"""Self-verifying ``.play`` archive inspection and multi-bucket shared-weight packaging."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Mapping
+
+from ._container import PlayFormatError, PlayReader, PlayWriter
+from .constants import (
+    DEFAULT_PAGE_ALIGNMENT,
+    FLAG_FAT_BINARY,
+    FLAG_SHA256_INDEXED,
+    FLAG_ZERO_PICKLE,
+)
+
+
+VERIFY_SCHEMA = "tensorplay.play.verify/v1"
+MULTI_BUCKET_SCHEMA = "tensorplay.play.multi-bucket/v1"
+
+
+def _canonical_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def save_multi_bucket_play(
+    path: str | Path,
+    *,
+    model_name: str,
+    weights: Mapping[str, bytes | bytearray | memoryview],
+    buckets: Mapping[str, Mapping[str, Any]],
+    shared_pool_bytes: int = 0,
+    numerical_contract: Mapping[str, Any] | None = None,
+    target_artifacts: Mapping[str, Mapping[str, Any]] | None = None,
+    page_alignment: int = DEFAULT_PAGE_ALIGNMENT,
+) -> dict[str, Any]:
+    """Write a self-verifying multi-bucket ``.play`` container sharing one weight arena.
+
+    Every weight blob is stored once in the page-aligned content-addressed arena
+    and referenced across all shape buckets.  An independent ``abi_contract_sha256``
+    seals weight digests, bucket shapes, pool size, and numerical contract.
+    """
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with PlayWriter(out_path, page_alignment=page_alignment) as writer:
+        weight_index: dict[str, dict[str, Any]] = {}
+        for wname, wbytes in sorted(weights.items()):
+            digest = writer.add_blob(
+                wbytes,
+                media_type="application/x-tensorplay-weight",
+                alignment=page_alignment,
+            )
+            weight_index[wname] = {"sha256": digest, "nbytes": len(wbytes)}
+
+        targets_manifest: dict[str, dict[str, Any]] = {}
+        flags = FLAG_SHA256_INDEXED | FLAG_ZERO_PICKLE
+        if target_artifacts:
+            if len(target_artifacts) > 1:
+                flags |= FLAG_FAT_BINARY
+            for tname, tinfo in sorted(target_artifacts.items()):
+                entry = dict(tinfo)
+                if "binary_bytes" in entry:
+                    bdata = entry.pop("binary_bytes")
+                    entry["binary_sha256"] = writer.add_blob(
+                        bdata,
+                        media_type="application/x-tensorplay-native-bin",
+                        alignment=page_alignment,
+                    )
+                    entry["binary_nbytes"] = len(bdata)
+                targets_manifest[tname] = entry
+
+        bucket_index = {str(k): dict(v) for k, v in sorted(buckets.items())}
+        abi_contract_payload = {
+            "schema": MULTI_BUCKET_SCHEMA,
+            "model_name": model_name,
+            "weights": weight_index,
+            "buckets": bucket_index,
+            "shared_pool_bytes": int(shared_pool_bytes),
+            "numerical_contract": dict(numerical_contract or {}),
+            "targets": targets_manifest,
+        }
+        abi_contract_sha256 = _canonical_sha256(abi_contract_payload)
+
+        manifest = {
+            "model_name": model_name,
+            "multi_bucket": {
+                **abi_contract_payload,
+                "abi_contract_sha256": abi_contract_sha256,
+            },
+            "targets": targets_manifest,
+        }
+        writer.finalize(manifest, flags=flags)
+        dedup_saved = writer.dedup_saved_bytes
+
+    return {
+        "path": str(out_path),
+        "abi_contract_sha256": abi_contract_sha256,
+        "weight_count": len(weight_index),
+        "bucket_count": len(bucket_index),
+        "shared_pool_bytes": int(shared_pool_bytes),
+        "dedup_saved_bytes": dedup_saved,
+    }
+
+
+def verify_play_archive(path: str | Path) -> dict[str, Any]:
+    """Perform full independent verification of a ``.play`` archive.
+
+    Checks:
+      1. Fixed 64-byte header magic, size, and manifest CRC32.
+      2. Every payload blob's SHA-256 digest, declared alignment, and non-overlap.
+      3. Independent re-derivation of ``multi_bucket.abi_contract_sha256`` when present.
+    """
+    errors: list[str] = []
+    blob_count = 0
+    abi_verified: bool | None = None
+    manifest_summary: dict[str, Any] = {}
+
+    try:
+        with PlayReader(path) as reader:
+            blob_count = reader.verify_all_blobs()
+            spans: list[tuple[int, int, str]] = []
+            for digest, info in reader.manifest.get("blobs", {}).items():
+                off = int(info["offset"])
+                size = int(info["size"])
+                align = int(info.get("alignment", 1))
+                if align > 1 and (off % align) != 0:
+                    errors.append(
+                        f"blob {digest[:12]} offset {off} not aligned to {align}"
+                    )
+                if off + size > reader.header.manifest_offset:
+                    errors.append(
+                        f"blob {digest[:12]} [{off},{off + size}) overlaps manifest at {reader.header.manifest_offset}"
+                    )
+                spans.append((off, off + size, digest))
+
+            spans.sort()
+            for i in range(1, len(spans)):
+                prev_start, prev_end, prev_d = spans[i - 1]
+                cur_start, _, cur_d = spans[i]
+                if cur_start < prev_end:
+                    errors.append(
+                        f"overlapping payload blobs {prev_d[:12]} and {cur_d[:12]} at byte {cur_start}"
+                    )
+
+            mb = reader.manifest.get("multi_bucket")
+            if isinstance(mb, dict):
+                recorded = str(mb.get("abi_contract_sha256", ""))
+                recomputed = _canonical_sha256(
+                    {k: v for k, v in mb.items() if k != "abi_contract_sha256"}
+                )
+                if recorded != recomputed:
+                    abi_verified = False
+                    errors.append(
+                        f"abi_contract_sha256 mismatch: recorded={recorded} recomputed={recomputed}"
+                    )
+                else:
+                    abi_verified = True
+                # Verify every referenced weight and target binary exists in blob table.
+                blobs_table = reader.manifest.get("blobs", {})
+                for wname, winfo in mb.get("weights", {}).items():
+                    if winfo.get("sha256") not in blobs_table:
+                        errors.append(f"missing weight blob for {wname!r}")
+                for tname, tinfo in mb.get("targets", {}).items():
+                    bsha = tinfo.get("binary_sha256")
+                    if bsha and bsha not in blobs_table:
+                        errors.append(f"missing target binary blob for {tname!r}")
+
+            manifest_summary = {
+                "format": reader.manifest.get("format"),
+                "version": reader.manifest.get("version"),
+                "model_name": reader.manifest.get("model_name"),
+                "file_size": reader.header.total_file_size,
+                "page_alignment": reader.header.page_alignment,
+            }
+    except (OSError, PlayFormatError, ValueError) as exc:
+        errors.append(str(exc))
+
+    return {
+        "schema": VERIFY_SCHEMA,
+        "ok": not errors,
+        "path": str(path),
+        "blob_count": blob_count,
+        "abi_contract_verified": abi_verified,
+        "manifest": manifest_summary,
+        "errors": errors,
+    }
+
+
+__all__ = [
+    "MULTI_BUCKET_SCHEMA",
+    "VERIFY_SCHEMA",
+    "save_multi_bucket_play",
+    "verify_play_archive",
+]
