@@ -194,9 +194,26 @@ class WeightsOnlyUnpickler(pickle._Unpickler):
         if isinstance(state, tuple) and len(state) == 2:
             state, slotstate = state
         if state:
+            if not isinstance(state, dict):
+                raise pickle.UnpicklingError(
+                    f"Expected dict state in BUILD, got {type(state)!r}"
+                )
+            for key in state:
+                if isinstance(key, str) and key.startswith("__") and key.endswith("__"):
+                    raise pickle.UnpicklingError(
+                        f"Refusing to overwrite dunder attribute {key!r} in weights_only BUILD"
+                    )
             inst.__dict__.update(state)
         if slotstate:
+            if not isinstance(slotstate, dict):
+                raise pickle.UnpicklingError(
+                    f"Expected dict slotstate in BUILD, got {type(slotstate)!r}"
+                )
             for key, value in slotstate.items():
+                if isinstance(key, str) and key.startswith("__") and key.endswith("__"):
+                    raise pickle.UnpicklingError(
+                        f"Refusing to set dunder attribute {key!r} in weights_only BUILD"
+                    )
                 setattr(inst, key, value)
 
     # -- container mutation -------------------------------------------------
@@ -269,6 +286,21 @@ class WeightsOnlyUnpickler(pickle._Unpickler):
 
     # -- protocol 0/1 object creation is not part of the data format --------
 
+    def load_additems(self):
+        items = self.pop_mark()
+        target = self.stack[-1]
+        if type(target) is not set:
+            raise pickle.UnpicklingError(
+                f"Can only add items to sets, but got {type(target)!r}"
+            )
+        target.update(items)
+
+    def load_next_buffer(self):
+        raise pickle.UnpicklingError("the NEXT_BUFFER opcode is not supported")
+
+    def load_readonly_buffer(self):
+        raise pickle.UnpicklingError("the READONLY_BUFFER opcode is not supported")
+
     def load_inst(self):
         raise pickle.UnpicklingError("the INST opcode is not supported")
 
@@ -287,6 +319,9 @@ for opcode, handler in (
     (pickle.APPENDS, WeightsOnlyUnpickler.load_appends),
     (pickle.SETITEM, WeightsOnlyUnpickler.load_setitem),
     (pickle.SETITEMS, WeightsOnlyUnpickler.load_setitems),
+    (pickle.ADDITEMS, WeightsOnlyUnpickler.load_additems),
+    (pickle.NEXT_BUFFER, WeightsOnlyUnpickler.load_next_buffer),
+    (pickle.READONLY_BUFFER, WeightsOnlyUnpickler.load_readonly_buffer),
     (pickle.PERSID, WeightsOnlyUnpickler.load_persid),
     (pickle.BINPERSID, WeightsOnlyUnpickler.load_binpersid),
     (pickle.INST, WeightsOnlyUnpickler.load_inst),

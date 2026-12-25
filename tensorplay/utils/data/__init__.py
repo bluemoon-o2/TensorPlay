@@ -265,6 +265,21 @@ class _SharedBatchSlot:
         self.tensor = tp.frombuffer(self.view, dtype=dtype).reshape(self.shape)
         self.requires_grad = False
 
+    def close(self):
+        self.tensor = None
+        if self.view is not None:
+            try:
+                self.view.close()
+            except Exception:
+                pass
+            self.view = None
+        if self.fd is not None and self.fd >= 0:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = -1
+
 
 class _SharedBatchState:
     """Per-worker pool used while a batch is on its way to the consumer."""
@@ -286,6 +301,13 @@ class _SharedBatchState:
         self.slots: dict[int, _SharedBatchSlot] = {}
         self.free: dict[tuple, list[_SharedBatchSlot]] = {}
         self.next_slot = 0
+        self.bytes = 0
+
+    def close(self):
+        for slot in self.slots.values():
+            slot.close()
+        self.slots.clear()
+        self.free.clear()
         self.bytes = 0
 
     def _drain_acks(self):
@@ -1835,6 +1857,13 @@ def _worker_loop(
                 # Acknowledge the main process
                 data_queue.put((r, None))
                 iteration_end = False
+                if r.seed is not None:
+                    new_seed = r.seed + worker_id
+                    random.seed(new_seed)
+                    tp.manual_seed(new_seed)
+                    np.random.seed(_generate_state(r.seed, worker_id))
+                    if _worker_info is not None:
+                        _worker_info.seed = new_seed
                 # Recreate the fetcher for the worker-reuse policy
                 fetcher = _DatasetKind.create_fetcher(
                     dataset_kind, dataset, auto_collation, collate_fn, drop_last
@@ -1877,6 +1906,8 @@ def _worker_loop(
         # Main process will raise KeyboardInterrupt anyways.
         pass
     finally:
+        if slot_state is not None:
+            slot_state.close()
         _worker_info = None
     if done_event.is_set():
         data_queue.cancel_join_thread()
@@ -2249,8 +2280,14 @@ class _MultiProcessDataLoaderIter(_BaseDataLoaderIter):
         self._worker_queue_idx_cycle = itertools.cycle(range(self._num_workers))
         # We resume the prefetching in case it was enabled (persistent workers).
         if not first_iter:
+            next_seed = self._base_seed
+            try:
+                next_seed = int(tp.empty((), dtype=tp.int64).random_().item())
+            except Exception:
+                next_seed = self._base_seed + 1
+            self._base_seed = next_seed
             for idx in range(self._num_workers):
-                self._index_queues[idx].put(_ResumeIteration())
+                self._index_queues[idx].put(_ResumeIteration(seed=next_seed))
             resume_iteration_cnt = self._num_workers
             while resume_iteration_cnt > 0:
                 return_idx, return_data = self._get_data()
@@ -2432,6 +2469,8 @@ class _MultiProcessDataLoaderIter(_BaseDataLoaderIter):
                 # Send something to wake the pin thread up in case it waits.
                 self._worker_result_queue.put((None, None))
                 self._pin_memory_thread.join()
+
+            if hasattr(self, "_worker_result_queue"):
                 self._worker_result_queue.cancel_join_thread()
                 self._worker_result_queue.close()
 

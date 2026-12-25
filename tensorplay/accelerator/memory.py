@@ -34,29 +34,37 @@ def _has_accelerator() -> bool:
 
 
 def _backend():
-    _require_accelerator()
-    import tensorplay.cuda.memory as _mem
+    from ._utils import _device_module_for_accelerator
 
-    return _mem
+    dev_mod = _device_module_for_accelerator()
+    mem_mod = getattr(dev_mod, "memory", None)
+    return mem_mod if mem_mod is not None else dev_mod
 
 
 def empty_cache() -> None:
     """Release unoccupied cached device memory held by the allocator."""
     if not _has_accelerator():
         return
-    _backend().empty_cache()
+    fn = getattr(_backend(), "empty_cache", None)
+    if callable(fn):
+        fn()
 
 
 def empty_host_cache() -> None:
-    """Release unoccupied cached host memory.
-
-    The host side keeps no releasable block cache, so this only probes
-    accelerator presence and returns; it exists so generic code can
-    spell the same cleanup sequence on any device.
-    """
+    """Release unoccupied cached host memory."""
     if not _has_accelerator():
         return
-    return None
+    backend = _backend()
+    fn = getattr(backend, "empty_host_cache", None)
+    if callable(fn):
+        fn()
+        return
+    from ._utils import _native
+
+    mod = _native()
+    native_fn = getattr(mod, "_cuda_emptyHostCache", None) if mod is not None else None
+    if callable(native_fn):
+        native_fn()
 
 
 def get_memory_info(device: Any = None) -> tuple[int, int]:

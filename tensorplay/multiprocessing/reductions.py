@@ -183,6 +183,10 @@ def rebuild_empty_tensor(cls, shape, dtype, requires_grad):
     # map), so they are rebuilt from metadata alone. Strides carry no
     # information without elements.
     t = tensorplay.empty(shape, dtype=dtype)
+    if cls is tensorplay.nn.Parameter:
+        return cls(t, requires_grad=requires_grad)
+    if cls is not tensorplay.Tensor and issubclass(cls, tensorplay.Tensor):
+        t = t.as_subclass(cls)
     t.requires_grad = requires_grad
     return t
 
@@ -230,6 +234,10 @@ def rebuild_shared_tensor_fd(cls, df, nbytes, shape, dtype, requires_grad):
         os.close(fd)
     tensor = tensorplay.frombuffer(view, dtype=DType(dtype))
     tensor = tensor.reshape(shape)
+    if cls is tensorplay.nn.Parameter:
+        return cls(tensor, requires_grad=requires_grad)
+    if cls is not tensorplay.Tensor and issubclass(cls, tensorplay.Tensor):
+        tensor = tensor.as_subclass(cls)
     tensor.requires_grad = requires_grad
     return tensor
 

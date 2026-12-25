@@ -129,9 +129,27 @@ def register(fd):
     global _key
     with _lock:
         _ensure_listener()
+        # Cap orphaned pending descriptors if a peer died before detaching.
+        if len(_pending) >= 4096:
+            stale_keys = list(_pending.keys())[:-2048]
+            for stale_key in stale_keys:
+                entry = _pending.pop(stale_key, None)
+                if entry is not None:
+                    entry[1]()
         _key += 1
         _pending[_key] = (send, close)
         return (_address, _key)
+
+
+def cancel(handle):
+    """Close and drop an unconsumed pending descriptor owned by this process."""
+    address, key = handle
+    with _lock:
+        if address != _address:
+            return
+        entry = _pending.pop(key, None)
+    if entry is not None:
+        entry[1]()
 
 
 def _connection(address):
@@ -189,12 +207,35 @@ class SharedFd:
 
     def __init__(self, fd):
         self._id = register(fd)
+        self._owner_pid = os.getpid()
+        self._pickled = False
+
+    def __getstate__(self):
+        self._pickled = True
+        return (self._id, self._owner_pid)
+
+    def __setstate__(self, state):
+        self._id, self._owner_pid = state
+        self._pickled = False
 
     def detach(self):
         ident, self._id = self._id, None
         if ident is None:
             raise RuntimeError("descriptor handle already detached")
         return detach(ident)
+
+    def __del__(self):
+        ident = getattr(self, "_id", None)
+        if (
+            ident is not None
+            and not getattr(self, "_pickled", False)
+            and getattr(self, "_owner_pid", None) == os.getpid()
+        ):
+            self._id = None
+            try:
+                cancel(ident)
+            except Exception:
+                pass
 
 
 def _after_fork():

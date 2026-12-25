@@ -102,10 +102,11 @@ def register_multi_grad_hook(
     lock = threading.Lock()
 
     if mode == "all":
-        # Per-pass state: a pass id from the engine keys the call counter and
-        # the gradient buffer, so concurrent or nested passes stay separate.
+        # Per-pass state: a pass id from the engine keys the call counter,
+        # expected call count, and gradient buffer, so concurrent or nested
+        # passes stay separate without races across worker threads.
         count: dict = {}
-        nb_calls = None
+        nb_calls_by_pass: dict = {}
         buffer: dict = {}
 
         grad_fns = list(map(_get_grad_fn_or_grad_acc, tensors))
@@ -113,33 +114,35 @@ def register_multi_grad_hook(
 
         def get_inner_hook(idx):
             def inner_hook(grad):
-                nonlocal count, nb_calls, buffer, fn
                 pass_id = _native_autograd._current_graph_task_id()
                 if pass_id == -1:
                     raise AssertionError(
                         "expected this hook to be called inside a backward call")
-                count[pass_id] = count.get(pass_id, 0)
-                buffer[pass_id] = buffer.get(pass_id, [None] * len_tensors)
 
+                ready_grads = None
                 with lock:
-                    curr_count, count[pass_id] = count[pass_id], count[pass_id] + 1
+                    curr_count = count.get(pass_id, 0)
+                    buf = buffer.get(pass_id)
+                    if buf is None:
+                        buf = [None] * len_tensors
+                        buffer[pass_id] = buf
+                    buf[idx] = grad
+                    count[pass_id] = curr_count + 1
                     if curr_count == 0:
-                        # The pass structure decides how many of the tensors
-                        # actually receive a gradient; count them on the first
-                        # arrival, when the engine has already laid it out.
-                        nb_calls = sum(
+                        nb_calls_by_pass[pass_id] = sum(
                             _native_autograd._will_engine_execute_node(node)
                             for node in grad_fns
                             if node is not None)
+                    nb_calls = nb_calls_by_pass.get(pass_id)
+                    if nb_calls is None:
+                        raise AssertionError("Expected nb_calls to be set")
+                    if curr_count + 1 >= nb_calls:
+                        ready_grads = buffer.pop(pass_id)
+                        count.pop(pass_id, None)
+                        nb_calls_by_pass.pop(pass_id, None)
 
-                buffer[pass_id][idx] = grad
-
-                if nb_calls is None:
-                    raise AssertionError("Expected nb_calls to be set")
-                if curr_count == nb_calls - 1:
-                    fn(buffer[pass_id])
-                    del count[pass_id]
-                    del buffer[pass_id]
+                if ready_grads is not None:
+                    fn(ready_grads)
 
             return inner_hook
 
@@ -147,19 +150,23 @@ def register_multi_grad_hook(
             tensor.register_hook(get_inner_hook(i))
             for i, tensor in enumerate(tensors))
     else:
-        ran_hook: dict = defaultdict(bool)
+        ran_hook: dict = {}
 
         @functools.wraps(fn)
         def wrapped_fn(grad):
-            nonlocal ran_hook
             pass_id = _native_autograd._current_graph_task_id()
             if pass_id == -1:
                 raise AssertionError(
                     "expected this hook to be called inside a backward call")
             with lock:
-                prev, ran_hook[pass_id] = ran_hook[pass_id], True
-            if prev:
-                return
+                if pass_id in ran_hook:
+                    return
+                if len(ran_hook) > 1024:
+                    # Evict oldest completed pass ids to bound memory across
+                    # long-running training loops.
+                    for old_id in list(ran_hook.keys())[:-256]:
+                        ran_hook.pop(old_id, None)
+                ran_hook[pass_id] = True
             fn(grad)
 
         handles = tuple(

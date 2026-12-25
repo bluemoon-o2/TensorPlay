@@ -26,24 +26,30 @@ __all__ = [
 
 
 def _backend():
-    _require_accelerator()
-    import tensorplay.cuda.random as _rng
+    from ._utils import _device_module_for_accelerator
 
-    return _rng
+    dev_mod = _device_module_for_accelerator()
+    rng_mod = getattr(dev_mod, "random", None)
+    return rng_mod if rng_mod is not None else dev_mod
 
 
 def _with_device(device: Any, fn):
     index = _resolve_device(device, optional=True)
     if index < 0:
         return fn()
-    import tensorplay.cuda as _cuda
+    from ._utils import _device_module_for_accelerator
 
-    prev = int(_cuda.current_device())
+    dev_mod = _device_module_for_accelerator()
+    current_fn = getattr(dev_mod, "current_device", None)
+    set_fn = getattr(dev_mod, "set_device", None)
+    if not callable(current_fn) or not callable(set_fn):
+        return fn()
+    prev = int(current_fn())
     try:
-        _cuda.set_device(index)
+        set_fn(index)
         return fn()
     finally:
-        _cuda.set_device(prev)
+        set_fn(prev)
 
 
 def get_rng_state(device: Any = None):
@@ -58,14 +64,15 @@ def get_rng_state_all() -> list:
 
 def set_rng_state(new_state, device: Any = None) -> None:
     """Set the generator state of the given accelerator device."""
-    _require_accelerator()
-    import tensorplay.cuda.random as _rng
-
+    rng = _backend()
     index = _resolve_device(device, optional=True)
     if index < 0:
-        _rng.set_rng_state(new_state)
+        rng.set_rng_state(new_state)
     else:
-        _rng.set_rng_state(new_state, index)
+        try:
+            rng.set_rng_state(new_state, index)
+        except TypeError:
+            _with_device(index, lambda: rng.set_rng_state(new_state))
 
 
 def set_rng_state_all(new_states: Iterable) -> None:

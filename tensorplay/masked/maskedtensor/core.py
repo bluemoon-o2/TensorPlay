@@ -88,7 +88,7 @@ def _map_mt_args_kwargs(args, kwargs, map_fn):
         impl_args.append(_helper(a, map_fn))
     impl_kwargs = {}
     for k in kwargs:
-        impl_kwargs[k] = _helper(a, map_fn)
+        impl_kwargs[k] = _helper(kwargs[k], map_fn)
     return impl_args, impl_kwargs
 
 
@@ -335,6 +335,10 @@ class MaskedTensor:
 
     def __lt__(self, other):
         if is_masked_tensor(other):
+            if not _masks_match(self, other):
+                raise ValueError(
+                    "Input masks must match. If you need support for this, please open an issue."
+                )
             return MaskedTensor(self.get_data() < _get_data(other), self.get_mask())
         return MaskedTensor(self.get_data() < other, self.get_mask())
 

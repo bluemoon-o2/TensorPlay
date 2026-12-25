@@ -7,6 +7,7 @@ backend and replays it with reduced launch overhead.
 
 from typing import Any
 
+from ._utils import _require_accelerator
 from tensorplay.cuda.graphs import CUDAGraph
 
 __all__ = ["Graph"]
@@ -33,6 +34,11 @@ class Graph(CUDAGraph):
         pool: Any = None,
         capture_error_mode: str = "global",
     ) -> None:
+        acc = _require_accelerator()
+        if acc.type != "cuda":
+            raise NotImplementedError(
+                f"Graph capture is not yet implemented for accelerator '{acc.type}'"
+            )
         super().__init__()
         self.keep_graph = keep_graph
         self.graph_pool = pool

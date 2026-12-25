@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import warnings
 from collections import defaultdict
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from enum import Enum
 from typing import Any, Callable, Iterable
 
@@ -94,8 +94,21 @@ def _infer_device_type(*args: Any) -> str:
     return next(iter(types))
 
 
+def _get_device_module(device_type: str):
+    import tensorplay as tp
+
+    getter = getattr(tp, "get_device_module", None)
+    if callable(getter):
+        try:
+            return getter(device_type)
+        except Exception:
+            pass
+    return getattr(tp, device_type, None)
+
+
 def get_device_states(*args: Any) -> tuple[list[int], list[Any]]:
     devices: list[int] = []
+    seen: set[int] = set()
     states: list[Any] = []
     for tensor in _walk_tensors(args):
         device = tensor.device
@@ -105,17 +118,24 @@ def get_device_states(*args: Any) -> tuple[list[int], list[Any]]:
         index = device.index
         if index is None or index < 0:
             continue
-        devices.append(int(index))
+        idx = int(index)
+        if idx not in seen:
+            seen.add(idx)
+            devices.append(idx)
 
     if not devices:
         return devices, states
 
-    if _infer_device_type(*args) == "cuda":
-        from tensorplay import cuda
-
+    device_type = _infer_device_type(*args)
+    device_module = _get_device_module(device_type)
+    if device_module is not None and hasattr(device_module, "get_rng_state"):
+        dev_ctx = getattr(device_module, "device", None)
         for index in devices:
-            with cuda.device(index):
-                states.append(cuda.get_rng_state(index))
+            if callable(dev_ctx):
+                with dev_ctx(index):
+                    states.append(device_module.get_rng_state(index))
+            else:
+                states.append(device_module.get_rng_state())
     return devices, states
 
 
@@ -128,13 +148,17 @@ def set_device_states(
     selected_type = device_type or DefaultDeviceType.get_device_type()
     if selected_type == "meta":
         return
-    if selected_type != "cuda":
+    device_module = _get_device_module(selected_type)
+    if device_module is None or not hasattr(device_module, "set_rng_state"):
         return
-    from tensorplay import cuda
-
+    dev_ctx = getattr(device_module, "device", None)
     for device, state in zip(devices, states):
-        with cuda.device(int(device)):
-            cuda.set_rng_state(state, int(device))
+        idx = int(device)
+        if callable(dev_ctx):
+            with dev_ctx(idx):
+                device_module.set_rng_state(state, idx)
+        else:
+            device_module.set_rng_state(state)
 
 
 def detach_variable(inputs: tuple[Any, ...]) -> tuple[Any, ...]:
@@ -207,6 +231,64 @@ class _CheckpointedFunction:
         return type(self)(getter(instance, owner), **self.options)
 
 
+def _capture_autocast_states() -> list[tuple[str, bool, Any, bool]]:
+    """Snapshot autocast state across all supported devices for recomputation."""
+    import tensorplay as tp
+
+    states: list[tuple[str, bool, Any, bool]] = []
+    cache_enabled = True
+    try:
+        cache_enabled = bool(tp.is_autocast_cache_enabled())
+    except Exception:
+        cache_enabled = True
+
+    for device_type in ("cuda", "cpu", "mps", "privateuse1"):
+        try:
+            avail_fn = getattr(tp.amp, "is_autocast_available", None)
+            if callable(avail_fn) and not avail_fn(device_type):
+                continue
+            enabled = bool(tp.is_autocast_enabled(device_type))
+            dtype = tp.get_autocast_dtype(device_type)
+            states.append((device_type, enabled, dtype, cache_enabled))
+        except Exception:
+            continue
+    return states
+
+
+class _AutocastCheckpointWrapper:
+    """Wraps a checkpointed callable so backward recomputation restores forward autocast."""
+
+    def __init__(
+        self,
+        fn: Callable[..., Any],
+        autocast_states: list[tuple[str, bool, Any, bool]],
+    ) -> None:
+        self._fn = fn
+        self._autocast_states = autocast_states
+        self._in_forward = True
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._fn, name)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if self._in_forward:
+            self._in_forward = False
+            return self._fn(*args, **kwargs)
+        import tensorplay as tp
+
+        with ExitStack() as stack:
+            for device_type, enabled, dtype, cache_enabled in self._autocast_states:
+                stack.enter_context(
+                    tp.amp.autocast(
+                        device_type,
+                        dtype=dtype,
+                        enabled=enabled,
+                        cache_enabled=cache_enabled,
+                    )
+                )
+            return self._fn(*args, **kwargs)
+
+
 def checkpoint(
     function: Callable[..., Any] | None = None,
     *args: Any,
@@ -248,11 +330,18 @@ def checkpoint(
     if _checkpoint_debug_enabled is not None:
         debug = _checkpoint_debug_enabled
 
+    autocast_states = _capture_autocast_states()
+    wrapped_fn: Callable[..., Any] = (
+        _AutocastCheckpointWrapper(function, autocast_states)
+        if autocast_states and callable(function)
+        else function
+    )
+
     native_entry = getattr(_native_autograd, "_activation_checkpoint", None)
     if native_entry is None:
         raise RuntimeError("native activation checkpoint entry is unavailable")
     return native_entry(
-        function,
+        wrapped_fn,
         tuple(args),
         dict(kwargs),
         bool(use_reentrant),

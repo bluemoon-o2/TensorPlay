@@ -408,7 +408,7 @@ def _make_global_resolver():
                 return name
             if name == "_get_layout":
                 return lambda layout: layout
-            if name in _NUMPY_DTYPES or name == "bfloat16":
+            if name in _NUMPY_DTYPES or name == "bfloat16" or name in _FLOAT8_DTYPES:
                 return _tp_dtype(name)
             if name in {"Tensor"}:
                 return tp.Tensor
@@ -602,19 +602,19 @@ def _mmap_flat(mapping, offset: int, numel: int, dtype_name: str):
 
     if numel == 0:
         return tp.empty((0,), dtype=_tp_dtype(dtype_name))
-    np_name = "u2" if dtype_name == "bfloat16" else _NUMPY_DTYPES[dtype_name]
-    array = np.frombuffer(mapping, dtype=np_name, count=numel, offset=offset)
     if dtype_name == "bfloat16":
-        try:
-            flat = tp.from_dlpack(array)
-        except (AttributeError, TypeError):
-            flat = tp.from_dlpack(array.__dlpack__())
-        flat = flat.view(_tp_dtype("bfloat16"))
+        np_name = "u2"
+    elif dtype_name in _FLOAT8_DTYPES:
+        np_name = "u1"
     else:
-        try:
-            flat = tp.from_dlpack(array)
-        except (AttributeError, TypeError):
-            flat = tp.from_dlpack(array.__dlpack__())
+        np_name = _NUMPY_DTYPES[dtype_name]
+    array = np.frombuffer(mapping, dtype=np_name, count=numel, offset=offset)
+    try:
+        flat = tp.from_dlpack(array)
+    except (AttributeError, TypeError):
+        flat = tp.from_dlpack(array.__dlpack__())
+    if dtype_name == "bfloat16" or dtype_name in _FLOAT8_DTYPES:
+        flat = flat.view(_tp_dtype(dtype_name))
     try:
         flat._serialization_keepalive = mapping
     except (AttributeError, TypeError):
@@ -721,7 +721,8 @@ def _read_zip_archive(
     names = set(archive.namelist())
     if "constants.pkl" in names:
         raise RuntimeError(
-            "modules. Export the weights as a state_dict instead."
+            "Serialized script module archives are not supported. "
+            "Export the weights as a state_dict instead."
         )
     if "data.pkl" not in names:
         raise ValueError("not a legacy checkpoint: missing data.pkl record")
@@ -1096,6 +1097,32 @@ _PT_STORAGE_CLASSES = {
     dtype_name: _make_pt_storage_class(dtype_name) for dtype_name in _STORAGE_NAMES_BY_DTYPE
 }
 
+_PT_UNTYPED_STORAGE_CLASS = type(
+    "UntypedStorage",
+    (),
+    {
+        "__module__": "torch.storage",
+        "__qualname__": "UntypedStorage",
+        "__name__": "UntypedStorage",
+    },
+)
+_PT_UNTYPED_STORAGE_CLASS._tp_backend_ref = ("torch.storage", "UntypedStorage")
+
+
+def _make_pt_dtype_token(dtype_name: str):
+    cls = type(
+        f"_DTypeToken_{dtype_name}",
+        (),
+        {"__module__": "torch", "__qualname__": dtype_name, "__name__": dtype_name},
+    )
+    cls._tp_backend_ref = ("torch", dtype_name)
+    return cls
+
+
+_PT_DTYPE_TOKENS = {
+    dtype_name: _make_pt_dtype_token(dtype_name) for dtype_name in _FLOAT8_DTYPES
+}
+
 
 class _TorchCompatPickler(pickle._Pickler):
     """Pickler that emits the external storage class names required by the format."""
@@ -1184,8 +1211,22 @@ def _serialize_object(obj: Any, pickle_protocol: int, *, legacy: bool = False):
             from .quantized import quantized_tensor_reduction
             return quantized_tensor_reduction(tensor)
         ref = storage_record(tensor)
+        dtype_name = record_by_key[ref.key]["dtype"]
         shape = [int(dim) for dim in tensor.shape]
         stride = [int(step) for step in tensor.stride()]
+        if dtype_name in _FLOAT8_DTYPES:
+            return (
+                _rebuild_tensor_v3,
+                (
+                    ref,
+                    int(tensor.storage_offset()),
+                    shape,
+                    stride,
+                    bool(getattr(tensor, "requires_grad", False)),
+                    {},
+                    _PT_DTYPE_TOKENS[dtype_name],
+                ),
+            )
         return (
             _rebuild_tensor_v2,
             (
@@ -1218,10 +1259,13 @@ def _serialize_object(obj: Any, pickle_protocol: int, *, legacy: bool = False):
             record = record_by_key[value.key]
             storage_cls = _PT_STORAGE_CLASSES.get(record["dtype"])
             if storage_cls is None:
-                raise NotImplementedError(
-                    f"dtype {record['dtype']!r} is not representable in '.pt'; "
-                    "use '.mega' or '.safetensors'"
-                )
+                if record["dtype"] in _FLOAT8_DTYPES:
+                    storage_cls = _PT_UNTYPED_STORAGE_CLASS
+                else:
+                    raise NotImplementedError(
+                        f"dtype {record['dtype']!r} is not representable in '.pt'; "
+                        "use '.mega' or '.safetensors'"
+                    )
             result = (
                 "storage",
                 storage_cls,

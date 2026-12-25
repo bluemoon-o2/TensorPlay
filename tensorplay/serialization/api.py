@@ -181,7 +181,8 @@ def save(
         with open(filename, "wb") as handle:
             _backend.write_safetensors_file(handle, obj, metadata=metadata)
         return
-    if lower.endswith((".pt", ".pth")) or not lower.rsplit(".", 1)[-1]:
+    _, ext = os.path.splitext(lower)
+    if ext in ("", ".pt", ".pth", ".ckpt", ".tar", ".pkl"):
         with open(filename, "wb") as handle:
             if _use_new_zipfile_serialization:
                 _backend.write_torch_file(
@@ -197,7 +198,7 @@ def save(
                 )
         return
     raise ValueError(
-        f"Supported checkpoint extensions are .mega, .safetensors, .pt, and .pth; "
+        f"Supported checkpoint extensions are .mega, .safetensors, .pt, .pth, .ckpt, .tar, and .pkl; "
         f"got {filename!r}"
     )
 

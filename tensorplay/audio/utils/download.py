@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import os
 from os import PathLike
 from pathlib import Path
 from typing import Union
@@ -8,6 +9,7 @@ import tensorplay as tensorplay
 from tensorplay.hub import download_url_to_file
 
 _LG = logging.getLogger(__name__)
+_DEFAULT_ASSET_BASE_URL = "https://assets.tensorplay.dev/audio"
 
 
 def _get_local_path(key):
@@ -17,7 +19,8 @@ def _get_local_path(key):
 
 
 def _download(key, path, progress):
-    url = f"https://download.pytorch.org/torchaudio/{key}"
+    base_url = os.environ.get("TP_AUDIO_ASSET_BASE_URL", _DEFAULT_ASSET_BASE_URL).rstrip("/")
+    url = f"{base_url}/{key}"
     download_url_to_file(url, path, progress=progress)
 
 

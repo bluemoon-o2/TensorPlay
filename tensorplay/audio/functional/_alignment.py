@@ -8,7 +8,73 @@ from ._extension import fail_if_no_align
 __all__ = []
 
 
-@fail_if_no_align
+def _ctc_forced_align_single(
+    log_probs_2d: Tensor,
+    targets_1d: Tensor,
+    T: int,
+    L: int,
+    blank: int,
+) -> Tuple[Tensor, Tensor]:
+    """Exact Viterbi CTC forced alignment for one sequence."""
+    device = log_probs_2d.device
+    lp = log_probs_2d[:T].detach().to(device="cpu", dtype=tensorplay.float64)
+    tgt = [int(v) for v in targets_1d[:L].detach().to(device="cpu").tolist()]
+    if L == 0:
+        path = tensorplay.full((T,), blank, dtype=tensorplay.int64, device=device)
+        scores = log_probs_2d[:T, blank].clone()
+        return path, scores
+
+    repeats = sum(1 for i in range(1, L) if tgt[i] == tgt[i - 1])
+    if T < L + repeats:
+        raise ValueError(
+            f"Input length ({T}) must be >= target length ({L}) + consecutive repeats ({repeats})."
+        )
+
+    # Extended CTC state sequence: [blank, y0, blank, y1, ..., y_{L-1}, blank]
+    S = 2 * L + 1
+    ext = [blank if (s % 2 == 0) else tgt[s // 2] for s in range(S)]
+    neg_inf = float("-inf")
+    lp_list = lp.tolist()
+
+    dp_prev = [neg_inf] * S
+    dp_prev[0] = lp_list[0][ext[0]]
+    dp_prev[1] = lp_list[0][ext[1]]
+    backptr = [[0] * S for _ in range(T)]
+
+    for t in range(1, T):
+        dp_curr = [neg_inf] * S
+        row = lp_list[t]
+        bt_row = backptr[t]
+        for s in range(S):
+            best_val = dp_prev[s]
+            best_prev = s
+            if s > 0 and dp_prev[s - 1] > best_val:
+                best_val = dp_prev[s - 1]
+                best_prev = s - 1
+            if (
+                s > 1
+                and ext[s] != blank
+                and ext[s] != ext[s - 2]
+                and dp_prev[s - 2] > best_val
+            ):
+                best_val = dp_prev[s - 2]
+                best_prev = s - 2
+            dp_curr[s] = best_val + row[ext[s]]
+            bt_row[s] = best_prev
+        dp_prev = dp_curr
+
+    # Backtrack from the better of final blank (S - 1) and final label (S - 2)
+    cur_s = S - 1 if dp_prev[S - 1] >= dp_prev[S - 2] else S - 2
+    path_list = [0] * T
+    for t in range(T - 1, -1, -1):
+        path_list[t] = ext[cur_s]
+        cur_s = backptr[t][cur_s]
+
+    path = tensorplay.tensor(path_list, dtype=tensorplay.int64, device=device)
+    scores = log_probs_2d[:T][tensorplay.arange(T, device=device), path]
+    return path, scores
+
+
 def forced_align(
     log_probs: Tensor,
     targets: Tensor,
@@ -31,44 +97,42 @@ def forced_align(
             Lengths of the inputs (max value must each be <= `T`). 1-D Tensor of shape `(B,)`.
         target_lengths (Tensor or None, optional):
             Lengths of the targets. 1-D Tensor of shape `(B,)`.
-        blank_id (int, optional): The index of blank symbol in CTC emission. (Default: 0)
+        blank (int, optional): The index of blank symbol in CTC emission. (Default: 0)
 
     Returns:
         Tuple(Tensor, Tensor):
             Tensor: Label for each time step in the alignment path computed using forced alignment.
 
             Tensor: Log probability scores of the labels for each time step.
-
-    Note:
-        The sequence length of `log_probs` must satisfy:
-
-
-        .. math::
-            L_{\text{log\_probs}} \ge L_{\text{label}} + N_{\text{repeat}}
-
-        where :math:`N_{\text{repeat}}` is the number of consecutively repeated tokens.
-        For example, in str `"aabbc"`, the number of repeats are `2`.
-
-    Note:
-        The current version only supports ``batch_size==1``.
     """
-    if blank in targets:
-        raise ValueError(f"targets Tensor shouldn't contain blank index. Found {targets}.")
-    if tensorplay.max(targets) >= log_probs.shape[-1]:
-        raise ValueError("targets values must be less than the CTC dimension")
+    if log_probs.ndim != 3:
+        raise ValueError(f"log_probs must be 3D (B, T, C), got shape {tuple(log_probs.shape)}")
+    if targets.ndim != 2:
+        raise ValueError(f"targets must be 2D (B, L), got shape {tuple(targets.shape)}")
+    if targets.numel() > 0:
+        if bool((targets == blank).any().item()):
+            raise ValueError(f"targets Tensor shouldn't contain blank index. Found {targets}.")
+        if int(tensorplay.max(targets).item()) >= log_probs.shape[-1]:
+            raise ValueError("targets values must be less than the CTC dimension")
 
+    batch_size, max_t = int(log_probs.size(0)), int(log_probs.size(1))
     if input_lengths is None:
-        batch_size, length = log_probs.size(0), log_probs.size(1)
-        input_lengths = tensorplay.full((batch_size,), length, dtype=tensorplay.int64, device=log_probs.device)
+        input_lengths = tensorplay.full((batch_size,), max_t, dtype=tensorplay.int64, device=log_probs.device)
     if target_lengths is None:
-        batch_size, length = targets.size(0), targets.size(1)
-        target_lengths = tensorplay.full((batch_size,), length, dtype=tensorplay.int64, device=targets.device)
+        target_lengths = tensorplay.full((batch_size,), int(targets.size(1)), dtype=tensorplay.int64, device=targets.device)
 
-    assert input_lengths is not None
-    assert target_lengths is not None
+    in_lens = [int(v) for v in input_lengths.detach().to("cpu").tolist()]
+    tgt_lens = [int(v) for v in target_lengths.detach().to("cpu").tolist()]
 
-    paths, scores = tensorplay.ops.torchaudio.forced_align(log_probs, targets, input_lengths, target_lengths, blank)
-    return paths, scores[:, tensorplay.arange(scores.shape[1]), paths[0]]
+    out_paths = tensorplay.full((batch_size, max_t), blank, dtype=tensorplay.int64, device=log_probs.device)
+    out_scores = tensorplay.zeros((batch_size, max_t), dtype=log_probs.dtype, device=log_probs.device)
+    for b in range(batch_size):
+        T_b = in_lens[b]
+        L_b = tgt_lens[b]
+        p_b, s_b = _ctc_forced_align_single(log_probs[b], targets[b], T_b, L_b, blank)
+        out_paths[b, :T_b] = p_b
+        out_scores[b, :T_b] = s_b
+    return out_paths, out_scores
 
 
 @dataclass

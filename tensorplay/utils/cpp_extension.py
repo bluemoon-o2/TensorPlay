@@ -133,6 +133,60 @@ def _corex_lib_dir(corex_home: str) -> str:
     return os.path.join(corex_home, "lib64")
 
 
+def _find_cuda_home() -> Optional[str]:
+    for env_name in ("CUDA_HOME", "CUDA_PATH", "CUDA_ROOT"):
+        candidate = os.environ.get(env_name)
+        if candidate and os.path.isdir(candidate):
+            return candidate
+    import shutil
+
+    nvcc = shutil.which("nvcc")
+    if nvcc:
+        return os.path.dirname(os.path.dirname(os.path.realpath(nvcc)))
+    for candidate in ("/usr/local/cuda", "/opt/cuda"):
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+
+
+def _cuda_lib_dir(cuda_home: str) -> str:
+    for sub in ("lib64", "lib"):
+        candidate = os.path.join(cuda_home, sub)
+        if os.path.isdir(candidate):
+            return candidate
+    return os.path.join(cuda_home, "lib64")
+
+
+def _nvcc_arch_flags() -> list[str]:
+    arch_env = os.environ.get("TP_CUDA_ARCH_LIST")
+    if arch_env:
+        flags: list[str] = []
+        for token in arch_env.replace(",", ";").replace(" ", ";").split(";"):
+            token = token.strip()
+            if not token:
+                continue
+            ptx = token.endswith("+PTX")
+            if ptx:
+                token = token[:-4]
+            code = token.replace(".", "")
+            if code.isdigit():
+                flags.extend(["-gencode", f"arch=compute_{code},code=sm_{code}"])
+                if ptx:
+                    flags.extend(["-gencode", f"arch=compute_{code},code=compute_{code}"])
+        if flags:
+            return flags
+    try:
+        import tensorplay as tp
+
+        if tp.cuda.is_available():
+            major, minor = tp.cuda.get_device_capability()
+            code = f"{major}{minor}"
+            return ["-gencode", f"arch=compute_{code},code=sm_{code}"]
+    except Exception:
+        pass
+    return []
+
+
 def _compile_command(compiler: str, source: str, output: str,
                      cflags: Sequence[str], includes: Sequence[str]) -> list[str]:
     if source.endswith(".cu") and _is_corex_build():
@@ -159,6 +213,28 @@ def _compile_command(compiler: str, source: str, output: str,
             *cflags,
             "-c", source, "-o", output,
         ]
+    if source.endswith(".cu"):
+        cuda_home = _find_cuda_home()
+        if not cuda_home:
+            raise RuntimeError(
+                "CUDA toolkit not found (set CUDA_HOME or add nvcc to PATH) "
+                f"while compiling device source {source}"
+            )
+        nvcc = os.path.join(cuda_home, "bin", "nvcc")
+        cuda_inc = os.path.join(cuda_home, "include")
+        all_includes = list(includes)
+        if cuda_inc not in all_includes and os.path.isdir(cuda_inc):
+            all_includes.append(cuda_inc)
+        return [
+            nvcc,
+            "-std=c++20", "-O3",
+            "-Xcompiler", "-fPIC",
+            "-DUSE_CUDA",
+            *_nvcc_arch_flags(),
+            *[f"-I{path}" for path in all_includes],
+            *cflags,
+            "-c", source, "-o", output,
+        ]
     extra_inc = []
     extra_defs = []
     if _is_corex_build():
@@ -179,7 +255,7 @@ def _compile_command(compiler: str, source: str, output: str,
 
 
 def _link_command(compiler: str, objects: Sequence[str], output: str,
-                  ldflags: Sequence[str]) -> list[str]:
+                  ldflags: Sequence[str], *, with_cuda: bool = False) -> list[str]:
     libs = list(library_paths())
     extra_libs = []
     if _is_corex_build():
@@ -187,6 +263,13 @@ def _link_command(compiler: str, objects: Sequence[str], output: str,
         if corex_home:
             lib_dir = _corex_lib_dir(corex_home)
             if lib_dir not in libs:
+                libs.append(lib_dir)
+            extra_libs.append("-lcudart")
+    elif with_cuda:
+        cuda_home = _find_cuda_home()
+        if cuda_home:
+            lib_dir = _cuda_lib_dir(cuda_home)
+            if lib_dir not in libs and os.path.isdir(lib_dir):
                 libs.append(lib_dir)
             extra_libs.append("-lcudart")
     return [
@@ -329,8 +412,15 @@ def load(
                         future.result()
             fd, partial = tempfile.mkstemp(prefix=f".{name}_", suffix=".so", dir=directory)
             os.close(fd)
+            has_cuda_sources = any(path.endswith(".cu") for path in sources)
             try:
-                _run(_link_command(compiler, objects, partial, ldflags), name, verbose)
+                _run(
+                    _link_command(
+                        compiler, objects, partial, ldflags, with_cuda=has_cuda_sources
+                    ),
+                    name,
+                    verbose,
+                )
                 os.replace(partial, output)
             finally:
                 if os.path.exists(partial):
