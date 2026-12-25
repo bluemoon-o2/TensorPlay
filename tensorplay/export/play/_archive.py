@@ -20,7 +20,6 @@ from typing import Any, Mapping, Sequence
 import tensorplay as tp
 
 from ..exported_program import ExportedProgram
-from ..pt2_archive._package_weights import WeightType
 from ._container import PlayFormatError, PlayReader, PlayWriter, is_play_file
 from .constants import (
     DEFAULT_BLOB_ALIGNMENT,
@@ -29,6 +28,7 @@ from .constants import (
     FLAG_FAT_BINARY,
     FLAG_HAS_EXTERNAL_SHARDS,
     PLAY_EXTENSION,
+    WeightType,
 )
 
 
@@ -407,6 +407,37 @@ def _ingest_aot_dir_as_target(
     }
 
 
+def _export_state_values(
+    program: ExportedProgram,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, WeightType]]:
+    """Split program state into parameters, buffers, and lifted constants."""
+
+    signature = program.graph_signature
+    root = program.graph_module.root
+    state: dict[str, Any] = {}
+    roles: dict[str, WeightType] = {}
+
+    def fetch(target: str) -> Any:
+        value = root
+        for atom in target.split("."):
+            value = getattr(value, atom)
+        return value
+
+    for target in signature.parameters:
+        state[target] = fetch(target)
+        roles[target] = WeightType.PARAMETER
+    for target in signature.buffers:
+        state[target] = fetch(target)
+        roles[target] = WeightType.BUFFER
+    constants: dict[str, Any] = dict(
+        getattr(program.graph_module, "meta", {}).get("constants", {})
+    )
+    for target in signature.lifted_tensor_constants:
+        if target not in constants:
+            constants[target] = fetch(target)
+    return state, constants, roles
+
+
 def _embed_exported_program(
     writer: PlayWriter,
     program: ExportedProgram,
@@ -416,7 +447,6 @@ def _embed_exported_program(
 ) -> dict[str, Any]:
     """Serialize an ExportedProgram into zero-pickle JSON IR + aligned weight blobs."""
 
-    from ..pt2_archive._package import _export_state_values
     from ..serde import serialize
 
     state, constants, roles = _export_state_values(program)
@@ -1009,6 +1039,12 @@ class PlayRunner:
             self._ep.invalidate_unlifted()
 
     def get_metadata(self) -> dict[str, str]:
+        spec = getattr(self._native, "spec", None)
+        triton_kernels = (
+            len(getattr(spec, "triton_kernels", ()))
+            if spec is not None
+            else 0
+        )
         return {
             "format": self.manifest.format,
             "version": str(self.manifest.version),
@@ -1016,6 +1052,8 @@ class PlayRunner:
             "execution_mode": self.execution_mode,
             "target_id": self.target_id,
             "device": str(self.device),
+            "device_type": str(self.device.type),
+            "num_triton_kernels": str(triton_kernels),
             "blob_count": str(self.manifest.blob_count),
             "dedup_saved_bytes": str(self.manifest.dedup_saved_bytes),
             "zero_copy_mmap": "true"
@@ -1238,11 +1276,52 @@ def load_play(
         raise
 
 
+def load_play_programs(
+    source: Any,
+    *,
+    device: str = "auto",
+    verify: bool = False,
+    extra_files: dict[str, Any] | None = None,
+) -> dict[str, ExportedProgram]:
+    """Load all portable :class:`ExportedProgram`s stored in a ``.play`` image."""
+
+    with PlayReader(source) as reader:
+        if verify:
+            reader.verify_all_blobs()
+        m = reader.manifest
+        if extra_files is not None:
+            for ename, emeta in m.get("extra", {}).items():
+                raw = reader.blob_bytes(str(emeta["blob"]), verify=verify)
+                extra_files[ename] = (
+                    raw.decode("utf-8") if emeta.get("is_text", True) else raw
+                )
+        target_dev: tp.Device | None
+        if device == "cpu":
+            target_dev = tp.device("cpu")
+        elif device.startswith("cuda") and tp.cuda.is_available():
+            target_dev = tp.device(device)
+        else:
+            target_dev = None
+        programs: dict[str, ExportedProgram] = {}
+        for mname, mentry in m.get("models", {}).items():
+            if not mentry.get("ir_blob"):
+                continue
+            programs[mname] = _reconstruct_exported_program(
+                reader,
+                mname,
+                mentry,
+                target_device=target_dev,
+                verify=verify,
+            )
+        return programs
+
+
 __all__ = [
     "PlayManifest",
     "PlayRunner",
     "compile_play",
     "inspect_play",
     "load_play",
+    "load_play_programs",
     "save_play",
 ]

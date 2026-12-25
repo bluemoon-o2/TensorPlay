@@ -27,7 +27,9 @@
     tensorplay.export.ModuleCallSignature
     tensorplay.export.OutputKind
     tensorplay.export.OutputSpec
-    tensorplay.export.PT2ArchiveContents
+    tensorplay.export.PlayFormatError
+    tensorplay.export.PlayManifest
+    tensorplay.export.PlayRunner
     tensorplay.export.ShapesCollection
     tensorplay.export.SymBoolArgument
     tensorplay.export.SymFloatArgument
@@ -45,16 +47,20 @@
     :toctree: generated
     :nosignatures:
 
+    tensorplay.export.compile_play
     tensorplay.export.default_decompositions
     tensorplay.export.dims
     tensorplay.export.draft_export
     tensorplay.export.export
     tensorplay.export.export_for_training
+    tensorplay.export.inspect_play
+    tensorplay.export.is_play_file
     tensorplay.export.load
-    tensorplay.export.load_pt2
-    tensorplay.export.package_pt2
+    tensorplay.export.load_play
+    tensorplay.export.load_play_programs
     tensorplay.export.refine_dynamic_shapes_from_suggested_fixes
     tensorplay.export.register_dataclass
     tensorplay.export.save
+    tensorplay.export.save_play
     tensorplay.export.unflatten
 ```

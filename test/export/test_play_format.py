@@ -210,14 +210,14 @@ def test_play_external_mega_weight_shard_and_fresh_process(tmp_path):
     assert "weights_0" in manifest.external_shards
     assert manifest.targets("model")[0]["weights_blob"] is None
 
-    # Execute via aoti_load_package (auto-detects .play) in a fresh Python process
+    # Execute via tp.compiler.load_play in a fresh Python process
     with tp.no_grad():
         ref = model(x).cpu().tolist()
     x_list = x.cpu().tolist()
 
     script = (
         "import json, tensorplay as tp; "
-        f"runner = tp.compiler.aoti_load_package({str(play_path)!r}); "
+        f"runner = tp.compiler.load_play({str(play_path)!r}); "
         f"x = tp.tensor({x_list!r}, dtype=tp.float32, device='cuda'); "
         "out = runner(x); "
         "tp.cuda.synchronize(); "
@@ -497,4 +497,108 @@ int main(int argc, char** argv) {
             np.frombuffer(out_cuda_bin.read_bytes(), dtype=np.float32).reshape(ref_cpu.shape).copy()
         )
         assert tp.allclose(got_cuda, ref_cpu, atol=1e-4, rtol=1e-4)
+
+
+def test_play_cpu_bytes_buffer_roundtrip_and_weight_swap():
+    import io
+
+    fn = lambda a: tp.relu(a * 2.0 + 1.0)
+    x = tp.randn(8, 16)
+    buf = io.BytesIO()
+    compile_play(fn, [x], buf, include_ir=False, extra_files={"note.txt": "mem"})
+    buf.seek(0)
+    assert is_play_file(buf)
+    runner = load_play(buf)
+    assert runner.extra_files["note.txt"] == "mem"
+    assert tp.allclose(runner(x), fn(x), atol=1e-5)
+    runner.close()
+
+    # CPU weight hot-swap
+    model = _PlayMLP(16, 32, 8).eval()
+    xm = tp.randn(4, 16)
+    buf2 = io.BytesIO()
+    compile_play(model, [xm], buf2, targets=("cpu",), include_ir=True)
+    buf2.seek(0)
+    r2 = load_play(buf2, device="cpu")
+    new_state = {k: v * 0.5 for k, v in model.state_dict().items()}
+    r2.load_constants(new_state, check_full_update=True, user_managed=False)
+    model2 = _PlayMLP(16, 32, 8).eval()
+    model2.load_state_dict(new_state)
+    with tp.no_grad():
+        assert tp.allclose(r2(xm), model2(xm), atol=1e-5, rtol=1e-5)
+    r2.close()
+
+
+@requires_cuda
+def test_play_cuda_stream_weight_swap_and_triton_cubin(tmp_path):
+    model = _PlayMLP(64, 128, 32).cuda().eval()
+    x = tp.randn(8, 64, device="cuda")
+    ep = tp_export.export(model, x)
+
+    play_path = tmp_path / "cuda_mlp.play"
+    compile_play(ep, dest=str(play_path), model_name="cuda_mlp", include_ir=True)
+    assert is_play_file(play_path)
+
+    runner = load_play(play_path, model_name="cuda_mlp", device="cuda:0")
+    meta = runner.get_metadata()
+    assert meta["execution_mode"] == "native"
+    assert meta["device_type"] == "cuda"
+    assert int(meta["num_triton_kernels"]) >= 1
+    assert set(runner.get_constant_fqns()) >= {"fc1.weight", "fc2.bias", "ln.weight"}
+
+    with tp.no_grad():
+        ref = model(x)
+        got = runner(x)
+    assert got.device.type == "cuda"
+    assert tp.allclose(got, ref, atol=1e-4, rtol=1e-4)
+
+    # Portable IR restore on CUDA from the same .play image
+    ep_loaded = tp_export.load(str(play_path), model_name="cuda_mlp")
+    with tp.no_grad():
+        assert tp.allclose(ep_loaded(x), ref, atol=1e-4, rtol=1e-4)
+
+    # Non-default CUDA stream execution
+    stream = tp.cuda.Stream()
+    x2 = tp.randn(8, 64, device="cuda")
+    with tp.cuda.stream(stream), tp.no_grad():
+        got_s = runner(x2)
+        ref_s = model(x2)
+    stream.synchronize()
+    assert tp.allclose(got_s, ref_s, atol=1e-4, rtol=1e-4)
+
+    # Hot-swap CUDA weights from CPU state_dict via allow_h2d_copy=True
+    cpu_new_state = {
+        k: (v.detach().cpu() * -0.25) for k, v in model.state_dict().items()
+    }
+    runner.load_constants(
+        cpu_new_state,
+        check_full_update=True,
+        user_managed=False,
+        allow_h2d_copy=True,
+    )
+    model_swapped = _PlayMLP(64, 128, 32).cuda().eval()
+    model_swapped.load_state_dict({k: v.cuda() for k, v in cpu_new_state.items()})
+    with tp.no_grad():
+        assert tp.allclose(runner(x2), model_swapped(x2), atol=1e-4, rtol=1e-4)
+    runner.close()
+
+    # Standalone GPU Triton cubin-only function
+    x_ln = tp.randn(256, 512, device="cuda")
+    ln_path = tmp_path / "ln_relu.play"
+    compile_play(
+        lambda a: tp.nn.functional.layer_norm(tp.relu(a), (512,)),
+        [x_ln],
+        str(ln_path),
+        model_name="ln_relu",
+        targets=("cuda",),
+        include_ir=False,
+    )
+    ln_runner = load_play(ln_path, model_name="ln_relu", device="cuda")
+    out_ln = ln_runner(x_ln)
+    assert out_ln.device.type == "cuda"
+    assert tp.allclose(
+        out_ln, tp.nn.functional.layer_norm(tp.relu(x_ln), (512,)), atol=1e-4, rtol=1e-4
+    )
+    ln_runner.close()
+
 

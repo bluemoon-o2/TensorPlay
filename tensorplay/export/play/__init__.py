@@ -11,6 +11,7 @@ from ._archive import (
     compile_play,
     inspect_play,
     load_play,
+    load_play_programs,
     save_play,
 )
 from ._container import (
@@ -27,6 +28,7 @@ from .constants import (
     PLAY_FORMAT_VERSION,
     PLAY_HEADER_SIZE,
     PLAY_MAGIC,
+    WeightType,
 )
 
 __all__ = [
@@ -42,9 +44,11 @@ __all__ = [
     "PlayReader",
     "PlayRunner",
     "PlayWriter",
+    "WeightType",
     "compile_play",
     "inspect_play",
     "is_play_file",
     "load_play",
+    "load_play_programs",
     "save_play",
 ]

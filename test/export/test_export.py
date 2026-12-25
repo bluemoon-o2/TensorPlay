@@ -170,7 +170,7 @@ def test_save_load_roundtrip_buffer_and_file(tmp_path):
     loaded = tp_export.load(buffer)
     assert loaded(x).tolist() == model(x).tolist()
 
-    path = tmp_path / "model.pt2"
+    path = tmp_path / "model.play"
     tp_export.save(program, str(path))
     assert tp_export.load(str(path))(x).tolist() == model(x).tolist()
 
@@ -839,7 +839,7 @@ def test_save_load_lifted_state_roundtrip(tmp_path):
     model = MLP()
     x = tp.randn(3, 4)
     program = tp_export.export(model, x)
-    path = tmp_path / "lifted.pt2"
+    path = tmp_path / "lifted.play"
     tp_export.save(program, str(path))
     loaded = tp_export.load(str(path))
     assert not [n for n in loaded.graph.nodes if n.op == "get_attr"]
@@ -915,7 +915,7 @@ def test_load_preserves_default_argument_bindings(tmp_path):
             return self.head(x) * scale
 
     program = tp_export.export(Net(), tp.randn(4, 4))
-    path = tmp_path / "defaults.pt2"
+    path = tmp_path / "defaults.play"
     tp_export.save(program, str(path))
     loaded = tp_export.load(str(path))
     assert loaded.example_inputs.get("scale") == 1.0
@@ -1189,13 +1189,13 @@ def test_weight_type_roles_declared():
 
 
 def test_multimodal_archive_save_and_load(tmp_path):
-    from tensorplay.export.pt2_archive import load_multimodal_pt2, save_multimodal_pt2
+    from tensorplay.export.play import load_play_programs, save_play
 
     encoder = tp_export.export(MLP(), tp.randn(3, 4))
     head = tp_export.export(lambda t: t.relu(), tp.randn(5))
-    path = tmp_path / "multi.pt2"
-    save_multimodal_pt2(str(path), {"encoder": encoder, "head": head})
-    loaded = load_multimodal_pt2(str(path))
+    path = tmp_path / "multi.play"
+    save_play({"encoder": encoder, "head": head}, str(path))
+    loaded = load_play_programs(str(path))
     assert set(loaded) == {"encoder", "head"}
     x = tp.randn(2, 4)
     assert loaded["encoder"](x).tolist() == encoder(x).tolist()

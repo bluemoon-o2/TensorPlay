@@ -82,8 +82,6 @@ __all__ = [
     "annotate",
     "assume_constant_result",
     "allow_in_graph",
-    "aoti_compile_and_package",
-    "aoti_load_package",
     "build_aot_package",
     "compile_play",
     "inspect_play",
@@ -1367,52 +1365,6 @@ def load_aot_package(path: str, *, device_index: int = -1) -> Any:
     from .backends.stax.aot_package import load_package
 
     return load_package(path, device_index=device_index)
-
-
-def aoti_compile_and_package(
-    exported_program_or_fn: Any,
-    example_inputs: list[Any] | None = None,
-    *,
-    package_path: Any = None,
-    model_name: str = "model",
-    options: dict[str, bool] | None = None,
-    extra_files: dict[str, Any] | None = None,
-    include_exported_program: bool = False,
-) -> Any:
-    """Compile a CPU or CUDA model ahead-of-time and package it as a ``.pt2`` archive."""
-
-    from .backends.stax.aot_package import aoti_compile_and_package as _impl
-
-    return _impl(
-        exported_program_or_fn,
-        example_inputs,
-        package_path=package_path,
-        model_name=model_name,
-        options=options,
-        extra_files=extra_files,
-        include_exported_program=include_exported_program,
-    )
-
-
-def aoti_load_package(
-    path: Any,
-    model_name: str = "model",
-    *,
-    run_single_threaded: bool = False,
-    num_runners: int = 1,
-    device_index: int = -1,
-) -> Any:
-    """Load an executable native CPU or CUDA runner from a ``.play`` or ``.pt2`` archive."""
-
-    from .backends.stax.aot_package import aoti_load_package as _impl
-
-    return _impl(
-        path,
-        model_name=model_name,
-        run_single_threaded=run_single_threaded,
-        num_runners=num_runners,
-        device_index=device_index,
-    )
 
 
 def compile_play(

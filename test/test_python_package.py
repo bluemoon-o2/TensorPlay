@@ -66,15 +66,14 @@ import importlib.util
 import io
 import sys
 import types
-import zipfile
 from pathlib import Path
 
 root = Path(sys.argv[1])
-archive_dir = root / "tensorplay" / "export" / "pt2_archive"
+play_dir = root / "tensorplay" / "export" / "play"
 for name, path in {
     "tensorplay": root / "tensorplay",
     "tensorplay.export": root / "tensorplay" / "export",
-    "tensorplay.export.pt2_archive": archive_dir,
+    "tensorplay.export.play": play_dir,
 }.items():
     module = types.ModuleType(name)
     module.__path__ = [str(path)]
@@ -87,18 +86,16 @@ def load(name, path):
     spec.loader.exec_module(module)
     return module
 
-load("tensorplay.export.pt2_archive.constants", archive_dir / "constants.py")
-load(
-    "tensorplay.export.pt2_archive._package_weights",
-    archive_dir / "_package_weights.py",
-)
-archive = load("tensorplay.export.pt2_archive._package", archive_dir / "_package.py")
+constants = load("tensorplay.export.play.constants", play_dir / "constants.py")
+container = load("tensorplay.export.play._container", play_dir / "_container.py")
 
-buffer = io.BytesIO()
-with zipfile.ZipFile(buffer, "w") as writer:
-    writer.writestr("archive_format", "pt2")
-assert archive.is_pt2_package(buffer.getvalue())
-assert not archive.is_pt2_package(b"not an archive")
+buf = io.BytesIO()
+with container.PlayWriter(buf) as writer:
+    writer.finalize({"models": {}, "external_shards": {}, "extra": {}})
+assert container.is_play_file(buf.getvalue())
+buf.seek(0)
+assert container.is_play_file(buf)
+assert not container.is_play_file(b"not a play binary")
 """
         result = subprocess.run(
             [sys.executable, "-c", script, str(ROOT)],

@@ -33,9 +33,10 @@ inputs).  Constants the region reads from its program are baked into
 
 Both CPU and CUDA schedules produced by the C++ wrapper (host kernels,
 runtime-dispatched extern kernels such as GEMM/attention, and compiled Triton
-``.cubin`` kernels) are supported and can be archived into ``.pt2`` packages
-via :func:`aoti_compile_and_package` and executed natively via
-:func:`aoti_load_package` or :func:`tensorplay.export.pt2_archive.load_pt2`.
+``.cubin`` kernels) are supported and packaged into zero-copy ``.play``
+executables via :func:`tensorplay.export.compile_play` and executed natively
+via :func:`tensorplay.export.load_play` or the zero-Python C11 ``tp_play_*``
+runtime in ``libp10``.
 """
 
 from __future__ import annotations
@@ -1651,110 +1652,12 @@ def load_package(path: str, *, device_index: int = -1) -> AOTIModule:
     return AOTIModule(path, device_index=device_index)
 
 
-def aoti_compile_and_package(
-    exported_program_or_fn: Any,
-    example_inputs: Optional[Sequence[Any]] = None,
-    *,
-    package_path: Any = None,
-    model_name: str = "model",
-    options: Optional[dict[str, bool]] = None,
-    extra_files: Optional[dict[str, Any]] = None,
-    include_exported_program: bool = False,
-) -> Any:
-    """Compile a CPU or CUDA model ahead-of-time and archive it as a ``.pt2`` package.
-
-    ``exported_program_or_fn`` may be an :class:`ExportedProgram`, an
-    :class:`nn.Module`, or a plain callable.  When ``package_path`` is a file
-    path or writable buffer, the ``.pt2`` archive is written there; otherwise a
-    new temporary ``.pt2`` file is created and its path is returned.
-    """
-
-    from tensorplay.export.exported_program import ExportedProgram
-    from tensorplay.export.play import PLAY_EXTENSION, compile_play
-    from tensorplay.export.pt2_archive import package_pt2
-
-    if isinstance(package_path, (str, os.PathLike)) and str(package_path).lower().endswith(
-        PLAY_EXTENSION
-    ):
-        return compile_play(
-            exported_program_or_fn,
-            example_inputs,
-            package_path,
-            model_name=model_name,
-            include_ir=include_exported_program,
-            options=options,
-            extra_files=extra_files,
-        )
-
-    if package_path is None:
-        fd, package_path = tempfile.mkstemp(prefix="tp_aoti_", suffix=".pt2")
-        os.close(fd)
-
-    with tempfile.TemporaryDirectory(prefix="tp_aoti_build_") as staging:
-        build_package(
-            exported_program_or_fn,
-            example_inputs,
-            staging,
-            options=options,
-            overwrite=True,
-        )
-        exported_programs = (
-            {model_name: exported_program_or_fn}
-            if include_exported_program
-            and isinstance(exported_program_or_fn, ExportedProgram)
-            else None
-        )
-        package_pt2(
-            package_path,
-            exported_programs=exported_programs,
-            tp_files={model_name: staging},
-            extra_files=extra_files,
-        )
-    return package_path
-
-
-def aoti_load_package(
-    path: Any,
-    model_name: str = "model",
-    *,
-    run_single_threaded: bool = False,
-    num_runners: int = 1,
-    device_index: int = -1,
-) -> Any:
-    """Load an executable native runner from a ``.play`` or ``.pt2`` archive."""
-
-    from tensorplay.export.play import is_play_file, load_play
-    from tensorplay.export.pt2_archive import load_pt2
-
-    if is_play_file(path):
-        return load_play(
-            path,
-            model_name=model_name,
-            device_index=device_index,
-        )
-
-    contents = load_pt2(
-        path,
-        run_single_threaded=run_single_threaded,
-        num_runners=num_runners,
-        device_index=device_index,
-    )
-    if model_name not in contents.tp_runners:
-        raise KeyError(
-            f"compiled model {model_name!r} not found in archive "
-            f"(available: {sorted(contents.tp_runners)})"
-        )
-    return contents.tp_runners[model_name]
-
-
 __all__ = [
     "AOTIModule",
     "PackageError",
     "PackageSlot",
     "PackageSpec",
     "TritonKernelMeta",
-    "aoti_compile_and_package",
-    "aoti_load_package",
     "build_package",
     "load_package",
 ]

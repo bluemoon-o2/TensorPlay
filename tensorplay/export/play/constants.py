@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from enum import IntEnum
+
 #: 8-byte binary signature: 6-byte ASCII brand + 2-byte big-endian format tag (v0.1 -> v1).
 PLAY_MAGIC = b"TPPLAY\x00\x01"
 PLAY_EXTENSION = ".play"
@@ -36,6 +38,22 @@ FLAG_FAT_BINARY = 1 << 3
 #: Default model slot name when packaging a single model.
 DEFAULT_MODEL_NAME = "model"
 
+
+class WeightType(IntEnum):
+    """Role a packaged weight plays in the exported program."""
+
+    PARAMETER = 0
+    BUFFER = 1
+    OPTIONAL_STATE = 2
+    USER_INPUT = 3
+    USER_OUTPUT = 4
+    PARAMETER_MUTATION = 5
+    BUFFER_MUTATION = 6
+    USER_INPUT_MUTATION = 7
+    GRADIENT_TO_PARAMETER = 8
+    GRADIENT_TO_USER_INPUT = 9
+
+
 __all__ = [
     "DEFAULT_BLOB_ALIGNMENT",
     "DEFAULT_MODEL_NAME",
@@ -50,4 +68,5 @@ __all__ = [
     "PLAY_HEADER_SIZE",
     "PLAY_HEADER_STRUCT",
     "PLAY_MAGIC",
+    "WeightType",
 ]
