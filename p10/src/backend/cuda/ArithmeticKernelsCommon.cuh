@@ -581,21 +581,17 @@ __global__ void binary_same_shape_vectorized_kernel(
     T* __restrict__ y, typename BinaryOpMath<T>::type alpha, Op op) {
     using M = typename BinaryOpMath<T>::type;
     using PackT = TPVecPack<T, VecSize>;
-    // The counters stay 32-bit.  Each pack costs one add and one compare, and a
-    // 64-bit index makes both a pair of instructions, which the stream shows as
-    // a fraction of a microsecond per launch once the traffic is at the copy
-    // roof.  A run too long to count in 32 bits never reaches this kernel.
+    // 32-bit index arithmetic: the launcher only enters here for counts within
+    // INT_MAX, so the vector count fits in a signed 32-bit register.
+    const int tid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                    static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(blockDim.x) * static_cast<int>(gridDim.x);
     const int vec_n = n / VecSize;
-    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    const int stride = blockDim.x * gridDim.x;
+    const PackT* sa = reinterpret_cast<const PackT*>(a);
+    const PackT* sb = reinterpret_cast<const PackT*>(b);
     for (int i = tid; i < vec_n; i += stride) {
-        const PackT* sa = reinterpret_cast<const PackT*>(a + i * VecSize);
-        const PackT* sb = reinterpret_cast<const PackT*>(b + i * VecSize);
-        // The policy is a template argument, not a flag read in the loop: a
-        // runtime choice here serialises the two loads against the branch and
-        // costs more than the hint earns.
-        const PackT pa = Streaming ? load_vec_streaming(sa) : *sa;
-        const PackT pb = Streaming ? load_vec_streaming(sb) : *sb;
+        const PackT pa = Streaming ? load_vec_streaming(sa + i) : sa[i];
+        const PackT pb = Streaming ? load_vec_streaming(sb + i) : sb[i];
         PackT po;
 #pragma unroll
         for (int v = 0; v < VecSize; ++v)
@@ -639,9 +635,16 @@ inline bool launch_binary_vec(
     if ((reinterpret_cast<uintptr_t>(pa) | reinterpret_cast<uintptr_t>(pb) |
          reinterpret_cast<uintptr_t>(py)) & align_mask) return false;
 
+#if defined(USE_METAX)
+    // 256 threads = 4 full 64-lane wavefronts per block (1024 fp32 elems/block),
+    // halving grid CTA count relative to 128 threads while keeping 1 pack/thread
+    // register pressure.
+    dim3 block(256);
+#else
     // 128 threads per block: at equal total threads the narrower block keeps
     // more blocks resident, and the block count carries the grid width.
     dim3 block(128);
+#endif
 #endif
     const int vec_n = n / kVec;
     const int want = (vec_n + static_cast<int>(block.x) - 1) / static_cast<int>(block.x);

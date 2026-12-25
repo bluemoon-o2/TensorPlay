@@ -23,6 +23,8 @@
 #include "Dispatcher.h"
 #include "DType.h"
 #include "Exception.h"
+#include "Float8_e4m3fn.h"
+#include "Float8_e5m2.h"
 #include "Tensor.h"
 
 #include <cuda_bf16.h>
@@ -36,6 +38,12 @@
 namespace tensorplay {
 namespace cuda {
 namespace {
+
+#if defined(TP_WARP_SIZE) && TP_WARP_SIZE == 64
+constexpr unsigned long long kFp8SubWarpMask = 0xffffffffffffffffull;
+#else
+constexpr unsigned int kFp8SubWarpMask = 0xffffffffu;
+#endif
 
 constexpr int kFp8ColumnsPerLane = 4;
 constexpr int kFp8ColumnsPerBlock = 32 * kFp8ColumnsPerLane;
@@ -56,23 +64,44 @@ constexpr int kFp8BiasFloat = 1;
 constexpr int kFp8BiasHalf = 2;
 constexpr int kFp8BiasBFloat16 = 3;
 
-// The device converts a pair of eight-bit values to half in one instruction, so
-// decoding costs no more than the multiply that follows it.
+// The device converts a pair of eight-bit values to half in one instruction on
+// CUDA, while MetaX uses the exact bit-level Float8 decoders (which also seed
+// the 256-entry shared LUT once per block with zero inner-loop overhead).
 template <bool kE5M2>
 __device__ __forceinline__ void decodePair(uint16_t raw, float* first, float* second) {
+#if defined(USE_METAX)
+    const uint8_t lo = static_cast<uint8_t>(raw & 0xFFu);
+    const uint8_t hi = static_cast<uint8_t>(raw >> 8);
+    if constexpr (kE5M2) {
+        *first = tensorplay::detail::fp8e5m2_to_fp32_value(lo);
+        *second = tensorplay::detail::fp8e5m2_to_fp32_value(hi);
+    } else {
+        *first = tensorplay::detail::fp8e4m3fn_to_fp32_value(lo);
+        *second = tensorplay::detail::fp8e4m3fn_to_fp32_value(hi);
+    }
+#else
     const __half2 pair = __nv_cvt_fp8x2_to_halfraw2(
         static_cast<__nv_fp8x2_storage_t>(raw), kE5M2 ? __NV_E5M2 : __NV_E4M3);
     const float2 wide = __half22float2(pair);
     *first = wide.x;
     *second = wide.y;
+#endif
 }
 
 template <bool kE5M2>
 __device__ __forceinline__ float narrowToFloat(uint8_t raw) {
+#if defined(USE_METAX)
+    if constexpr (kE5M2) {
+        return tensorplay::detail::fp8e5m2_to_fp32_value(raw);
+    } else {
+        return tensorplay::detail::fp8e4m3fn_to_fp32_value(raw);
+    }
+#else
     float first = 0.0f;
     float second = 0.0f;
     decodePair<kE5M2>(raw, &first, &second);
     return first;
+#endif
 }
 
 __device__ __forceinline__ float biasAt(const void* bias, int kind, int64_t col) {
@@ -83,7 +112,10 @@ __device__ __forceinline__ float biasAt(const void* bias, int kind, int64_t col)
         return __half2float(__ldg(static_cast<const __half*>(bias) + col));
     }
     if (kind == kFp8BiasBFloat16) {
-#if defined(USE_ROCM)
+#if defined(USE_METAX)
+        return tensorplay::detail::bfloat16_to_float_bits(
+            __ldg(static_cast<const uint16_t*>(bias) + col));
+#elif defined(USE_ROCM)
         // ROCm's __ldg overload set does not include __hip_bfloat16.
         return __bfloat162float(static_cast<const __nv_bfloat16*>(bias)[col]);
 #else
@@ -769,7 +801,7 @@ __global__ void fp8TransposedGemvKernel(
             float total = acc[c][r];
 #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1) {
-                total += __shfl_down_sync(0xffffffffffffffffull, total, offset);
+                total += __shfl_down_sync(kFp8SubWarpMask, total, offset, 32);
             }
             if (lane == 0) {
                 const float sa = rowwise_a ? __ldg(scale_a + r) : __ldg(scale_a);
@@ -998,7 +1030,7 @@ __global__ void fp8WeightOnlyGemvKernel(
             float total = acc[c][r];
 #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1) {
-                total += __shfl_down_sync(0xffffffffffffffffull, total, offset);
+                total += __shfl_down_sync(kFp8SubWarpMask, total, offset, 32);
             }
             if (lane == 0) {
                 const float val = total * sc + b_val;
@@ -1050,11 +1082,33 @@ void launchFp8WoGemv(const uint16_t* x, const uint8_t* w, const float* sc,
 }
 
 template <typename HalfT>
+__device__ __forceinline__ uint16_t fp8FloatToHalfBits(float v);
+
+template <>
+__device__ __forceinline__ uint16_t fp8FloatToHalfBits<__nv_bfloat16>(float v) {
+#if defined(USE_METAX)
+    return tensorplay::detail::float_to_bfloat16_bits(v);
+#else
+    return __bfloat16_as_ushort(__float2bfloat16(v));
+#endif
+}
+
+template <>
+__device__ __forceinline__ uint16_t fp8FloatToHalfBits<__half>(float v) {
+    return __half_as_ushort(__float2half(v));
+}
+
+template <typename HalfT>
 __device__ __forceinline__ HalfT fp8FloatToHalf(float v);
 
 template <>
 __device__ __forceinline__ __nv_bfloat16 fp8FloatToHalf<__nv_bfloat16>(float v) {
+#if defined(USE_METAX)
+    const uint16_t bits = tensorplay::detail::float_to_bfloat16_bits(v);
+    return *reinterpret_cast<const __nv_bfloat16*>(&bits);
+#else
     return __float2bfloat16(v);
+#endif
 }
 
 template <>
@@ -1062,11 +1116,43 @@ __device__ __forceinline__ __half fp8FloatToHalf<__half>(float v) {
     return __float2half(v);
 }
 
-// Vectorized 16-element FP8 -> BF16/FP16 row-scaled dequantization kernel.
+__device__ __forceinline__ float load_fp8_row_scale(
+    const float* __restrict__ scales,
+    int scale_mode,
+    bool scale_transposed,
+    int64_t scale_stride0,
+    int64_t r,
+    int64_t c) {
+    if (scale_mode == 0) {
+        return __ldg(scales);
+    }
+    if (scale_mode == 1) {
+        return __ldg(scales + r);
+    }
+    if (scale_mode == 2) {
+        // BlockWise1x128: [M, k_blocks] for lhs, [k_blocks, N] for transposed rhs.
+        if (scale_transposed) {
+            return __ldg(scales + (c >> 7) * scale_stride0 + r);
+        }
+        return __ldg(scales + r * scale_stride0 + (c >> 7));
+    }
+    // BlockWise128x128: [m_blocks, k_blocks] for lhs, [k_blocks, n_blocks] for transposed rhs.
+    if (scale_transposed) {
+        return __ldg(scales + (c >> 7) * scale_stride0 + (r >> 7));
+    }
+    return __ldg(scales + (r >> 7) * scale_stride0 + (c >> 7));
+}
+
+// Vectorized 16-element FP8 -> BF16/FP16 scaled dequantization kernel.
+// Because 128 is a multiple of 16, every 16-element vector pack along `cols`
+// shares a single scale factor for TensorWise, RowWise, 1x128, and 128x128.
 template <typename HalfT, bool kE5M2>
 __global__ void fp8_dequant_vec16_kernel(const uint8_t* __restrict__ src,
                                          const float* __restrict__ scales,
-                                         bool per_row, int64_t rows,
+                                         int scale_mode,
+                                         bool scale_transposed,
+                                         int64_t scale_stride0,
+                                         int64_t rows,
                                          int64_t cols,
                                          HalfT* __restrict__ dst) {
     __shared__ float lut[256];
@@ -1081,28 +1167,36 @@ __global__ void fp8_dequant_vec16_kernel(const uint8_t* __restrict__ src,
          idx < total;
          idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         const int64_t r = idx / c_packs;
-        const float sc = per_row ? __ldg(scales + r) : __ldg(scales);
+        const int64_t c = (idx - r * c_packs) << 4;
+        const float sc = load_fp8_row_scale(
+            scales, scale_mode, scale_transposed, scale_stride0, r, c);
         const uint4 raw = src_v[idx];
         const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
-        HalfT out16[16];
+        uint32_t out_w[8];
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
             const uint32_t qw = words[g];
-            out16[g * 4 + 0] = fp8FloatToHalf<HalfT>(lut[qw & 0xffu] * sc);
-            out16[g * 4 + 1] = fp8FloatToHalf<HalfT>(lut[(qw >> 8) & 0xffu] * sc);
-            out16[g * 4 + 2] = fp8FloatToHalf<HalfT>(lut[(qw >> 16) & 0xffu] * sc);
-            out16[g * 4 + 3] = fp8FloatToHalf<HalfT>(lut[qw >> 24] * sc);
+            const uint16_t h0 = fp8FloatToHalfBits<HalfT>(lut[qw & 0xffu] * sc);
+            const uint16_t h1 = fp8FloatToHalfBits<HalfT>(lut[(qw >> 8) & 0xffu] * sc);
+            const uint16_t h2 = fp8FloatToHalfBits<HalfT>(lut[(qw >> 16) & 0xffu] * sc);
+            const uint16_t h3 = fp8FloatToHalfBits<HalfT>(lut[qw >> 24] * sc);
+            out_w[g * 2 + 0] =
+                static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+            out_w[g * 2 + 1] =
+                static_cast<uint32_t>(h2) | (static_cast<uint32_t>(h3) << 16);
         }
-        const uint4* out_u4 = reinterpret_cast<const uint4*>(out16);
-        dst_v[idx * 2 + 0] = out_u4[0];
-        dst_v[idx * 2 + 1] = out_u4[1];
+        dst_v[idx * 2 + 0] = make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
+        dst_v[idx * 2 + 1] = make_uint4(out_w[4], out_w[5], out_w[6], out_w[7]);
     }
 }
 
 template <typename HalfT, bool kE5M2>
 __global__ void fp8_dequant_scalar_kernel(const uint8_t* __restrict__ src,
                                           const float* __restrict__ scales,
-                                          bool per_row, int64_t rows,
+                                          int scale_mode,
+                                          bool scale_transposed,
+                                          int64_t scale_stride0,
+                                          int64_t rows,
                                           int64_t cols,
                                           HalfT* __restrict__ dst) {
     const int64_t total = rows * cols;
@@ -1110,24 +1204,40 @@ __global__ void fp8_dequant_scalar_kernel(const uint8_t* __restrict__ src,
          i < total;
          i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         const int64_t r = i / cols;
-        const float sc = per_row ? __ldg(scales + r) : __ldg(scales);
+        const int64_t c = i - r * cols;
+        const float sc = load_fp8_row_scale(
+            scales, scale_mode, scale_transposed, scale_stride0, r, c);
         dst[i] = fp8FloatToHalf<HalfT>(narrowToFloat<kE5M2>(src[i]) * sc);
     }
 }
 
-// Column-wise scale variant for non-transposed [K, N] FP8 matrix.
+// Scale variant for non-transposed [K, N] FP8 rhs matrix.
 template <typename HalfT, bool kE5M2>
 __global__ void fp8_dequant_colscale_kernel(const uint8_t* __restrict__ src,
                                             const float* __restrict__ scales,
-                                            bool per_col, int64_t rows,
+                                            int scale_mode,
+                                            int64_t scale_stride0,
+                                            int64_t rows,
                                             int64_t cols,
                                             HalfT* __restrict__ dst) {
     const int64_t total = rows * cols;
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < total;
          i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        const int64_t c = i % cols;
-        const float sc = per_col ? __ldg(scales + c) : __ldg(scales);
+        const int64_t r = i / cols;
+        const int64_t c = i - r * cols;
+        float sc;
+        if (scale_mode == 0) {
+            sc = __ldg(scales);
+        } else if (scale_mode == 1) {
+            sc = __ldg(scales + c);
+        } else if (scale_mode == 2) {
+            // BlockWise1x128: [k_blocks, N]
+            sc = __ldg(scales + (r >> 7) * scale_stride0 + c);
+        } else {
+            // BlockWise128x128: [k_blocks, n_blocks]
+            sc = __ldg(scales + (r >> 7) * scale_stride0 + (c >> 7));
+        }
         dst[i] = fp8FloatToHalf<HalfT>(narrowToFloat<kE5M2>(src[i]) * sc);
     }
 }
@@ -1143,7 +1253,12 @@ __global__ void add_bias_rows_kernel(HalfT* __restrict__ out,
         const int64_t col = i % N;
         float v;
         if constexpr (std::is_same_v<HalfT, __nv_bfloat16>) {
+#if defined(USE_METAX)
+            v = tensorplay::detail::bfloat16_to_float_bits(
+                *reinterpret_cast<const uint16_t*>(&out[i]));
+#else
             v = __bfloat162float(out[i]);
+#endif
         } else {
             v = __half2float(out[i]);
         }
@@ -1152,9 +1267,10 @@ __global__ void add_bias_rows_kernel(HalfT* __restrict__ out,
 }
 
 template <typename HalfT, bool kE5M2>
-void launchFp8DequantRow(const uint8_t* src, const float* scales, bool per_row,
-                         int64_t rows, int64_t cols, HalfT* dst,
-                         cudaStream_t stream) {
+void launchFp8DequantRow(const uint8_t* src, const float* scales,
+                         int scale_mode, bool scale_transposed,
+                         int64_t scale_stride0, int64_t rows, int64_t cols,
+                         HalfT* dst, cudaStream_t stream) {
     const bool vec16 = (cols % 16 == 0) &&
                        ((reinterpret_cast<uintptr_t>(src) & 15u) == 0) &&
                        ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0);
@@ -1163,13 +1279,15 @@ void launchFp8DequantRow(const uint8_t* src, const float* scales, bool per_row,
         const int64_t blocks = (total + 255) / 256;
         fp8_dequant_vec16_kernel<HalfT, kE5M2>
             <<<static_cast<unsigned>(blocks > 65535 ? 65535 : blocks), 256, 0,
-               stream>>>(src, scales, per_row, rows, cols, dst);
+               stream>>>(src, scales, scale_mode, scale_transposed,
+                         scale_stride0, rows, cols, dst);
     } else {
         const int64_t total = rows * cols;
         const int64_t blocks = (total + 255) / 256;
         fp8_dequant_scalar_kernel<HalfT, kE5M2>
             <<<static_cast<unsigned>(blocks > 65535 ? 65535 : blocks), 256, 0,
-               stream>>>(src, scales, per_row, rows, cols, dst);
+               stream>>>(src, scales, scale_mode, scale_transposed,
+                         scale_stride0, rows, cols, dst);
     }
 }
 
@@ -1177,7 +1295,8 @@ void launchFp8DequantRow(const uint8_t* src, const float* scales, bool per_row,
 
 bool try_fp8_emulated_half_mm(const Tensor& mat1, const Tensor& mat2,
                               const Tensor& scale_a, const Tensor& scale_b,
-                              bool rowwise_a, bool rowwise_b,
+                              Fp8EmulatedScaleMode mode_a,
+                              Fp8EmulatedScaleMode mode_b,
                               const std::optional<Tensor>& bias,
                               const std::optional<Tensor>& scale_result,
                               Tensor& out) {
@@ -1197,6 +1316,20 @@ bool try_fp8_emulated_half_mm(const Tensor& mat1, const Tensor& mat2,
     const int64_t K = mat1.size(1);
     const int64_t N = mat2.size(1);
     if (M == 0 || K == 0 || N == 0) return false;
+
+    const int sa_mode = static_cast<int>(mode_a);
+    const int sb_mode = static_cast<int>(mode_b);
+    const int64_t k_blocks = (K + 127) / 128;
+    const int64_t n_blocks = (N + 127) / 128;
+    const int64_t sa_stride0 =
+        (mode_a == Fp8EmulatedScaleMode::BlockWise1x128 ||
+         mode_a == Fp8EmulatedScaleMode::BlockWise128x128)
+            ? k_blocks
+            : 1;
+    const int64_t sb_stride0 =
+        (mode_b == Fp8EmulatedScaleMode::BlockWise1x128)
+            ? N
+            : (mode_b == Fp8EmulatedScaleMode::BlockWise128x128 ? n_blocks : 1);
 
     const Tensor a_c = mat1.contiguous();
     const Tensor sa_c = scale_a.dtype() == DType::Float32
@@ -1226,24 +1359,28 @@ bool try_fp8_emulated_half_mm(const Tensor& mat1, const Tensor& mat2,
         if (a_e5m2) {
             launchFp8DequantRow<HalfT, true>(
                 static_cast<const uint8_t*>(a_c.data_ptr()),
-                static_cast<const float*>(sa_c.data_ptr()), rowwise_a, M, K,
-                reinterpret_cast<HalfT*>(a_half.data_ptr()), stream);
+                static_cast<const float*>(sa_c.data_ptr()), sa_mode, false,
+                sa_stride0, M, K, reinterpret_cast<HalfT*>(a_half.data_ptr()),
+                stream);
         } else {
             launchFp8DequantRow<HalfT, false>(
                 static_cast<const uint8_t*>(a_c.data_ptr()),
-                static_cast<const float*>(sa_c.data_ptr()), rowwise_a, M, K,
-                reinterpret_cast<HalfT*>(a_half.data_ptr()), stream);
+                static_cast<const float*>(sa_c.data_ptr()), sa_mode, false,
+                sa_stride0, M, K, reinterpret_cast<HalfT*>(a_half.data_ptr()),
+                stream);
         }
         if (mat2_transposed) {
             if (b_e5m2) {
                 launchFp8DequantRow<HalfT, true>(
                     static_cast<const uint8_t*>(b_src.data_ptr()),
-                    static_cast<const float*>(sb_c.data_ptr()), rowwise_b, N, K,
+                    static_cast<const float*>(sb_c.data_ptr()), sb_mode, true,
+                    sb_stride0, N, K,
                     reinterpret_cast<HalfT*>(b_half.data_ptr()), stream);
             } else {
                 launchFp8DequantRow<HalfT, false>(
                     static_cast<const uint8_t*>(b_src.data_ptr()),
-                    static_cast<const float*>(sb_c.data_ptr()), rowwise_b, N, K,
+                    static_cast<const float*>(sb_c.data_ptr()), sb_mode, true,
+                    sb_stride0, N, K,
                     reinterpret_cast<HalfT*>(b_half.data_ptr()), stream);
             }
         } else {
@@ -1254,15 +1391,17 @@ bool try_fp8_emulated_half_mm(const Tensor& mat1, const Tensor& mat2,
                     <<<static_cast<unsigned>(blocks > 65535 ? 65535 : blocks),
                        256, 0, stream>>>(
                         static_cast<const uint8_t*>(b_src.data_ptr()),
-                        static_cast<const float*>(sb_c.data_ptr()), rowwise_b,
-                        K, N, reinterpret_cast<HalfT*>(b_half.data_ptr()));
+                        static_cast<const float*>(sb_c.data_ptr()), sb_mode,
+                        sb_stride0, K, N,
+                        reinterpret_cast<HalfT*>(b_half.data_ptr()));
             } else {
                 fp8_dequant_colscale_kernel<HalfT, false>
                     <<<static_cast<unsigned>(blocks > 65535 ? 65535 : blocks),
                        256, 0, stream>>>(
                         static_cast<const uint8_t*>(b_src.data_ptr()),
-                        static_cast<const float*>(sb_c.data_ptr()), rowwise_b,
-                        K, N, reinterpret_cast<HalfT*>(b_half.data_ptr()));
+                        static_cast<const float*>(sb_c.data_ptr()), sb_mode,
+                        sb_stride0, K, N,
+                        reinterpret_cast<HalfT*>(b_half.data_ptr()));
             }
         }
 
@@ -1394,13 +1533,15 @@ Tensor _weight_fp8_mm_cuda(const Tensor& self, const Tensor& weight_fp8,
         if (e5m2) {
             launchFp8DequantRow<HalfT, true>(
                 static_cast<const uint8_t*>(w_c.data_ptr()),
-                static_cast<const float*>(sc_c.data_ptr()), per_row, N, K,
-                reinterpret_cast<HalfT*>(w_half.data_ptr()), stream);
+                static_cast<const float*>(sc_c.data_ptr()), per_row ? 1 : 0,
+                false, 1, N, K, reinterpret_cast<HalfT*>(w_half.data_ptr()),
+                stream);
         } else {
             launchFp8DequantRow<HalfT, false>(
                 static_cast<const uint8_t*>(w_c.data_ptr()),
-                static_cast<const float*>(sc_c.data_ptr()), per_row, N, K,
-                reinterpret_cast<HalfT*>(w_half.data_ptr()), stream);
+                static_cast<const float*>(sc_c.data_ptr()), per_row ? 1 : 0,
+                false, 1, N, K, reinterpret_cast<HalfT*>(w_half.data_ptr()),
+                stream);
         }
         const auto handle = CUDAContext::getCublasHandle();
         cublasSetStream(handle, stream);
@@ -1453,7 +1594,7 @@ __global__ void quantize_fp8_rowwise_shared_kernel(
         absmax = fmaxf(absmax, fabsf(v));
     }
     for (int offset = 16; offset > 0; offset >>= 1) {
-        absmax = fmaxf(absmax, __shfl_down_sync(0xffffffffffffffffull, absmax, offset));
+        absmax = fmaxf(absmax, __shfl_down_sync(kFp8SubWarpMask, absmax, offset, 32));
     }
     __shared__ float s_max[32];
     const int lane = tid & 31;
@@ -1463,7 +1604,7 @@ __global__ void quantize_fp8_rowwise_shared_kernel(
     if (warp == 0) {
         absmax = (lane < (nthreads >> 5)) ? s_max[lane] : 0.0f;
         for (int offset = 16; offset > 0; offset >>= 1) {
-            absmax = fmaxf(absmax, __shfl_down_sync(0xffffffffffffffffull, absmax, offset));
+            absmax = fmaxf(absmax, __shfl_down_sync(kFp8SubWarpMask, absmax, offset, 32));
         }
         if (lane == 0) s_max[0] = absmax;
     }
@@ -1475,9 +1616,14 @@ __global__ void quantize_fp8_rowwise_shared_kernel(
 
     uint8_t* dst = codes + row * K;
     for (int64_t i = tid; i < K; i += nthreads) {
+        const float scaled = s_row[i] * inv_scale;
+#if defined(USE_METAX)
+        dst[i] = kE5M2 ? tensorplay::detail::fp8e5m2_from_fp32_value(scaled)
+                       : tensorplay::detail::fp8e4m3fn_from_fp32_value(scaled);
+#else
         dst[i] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(
-            s_row[i] * inv_scale, __NV_SATFINITE,
-            kE5M2 ? __NV_E5M2 : __NV_E4M3));
+            scaled, __NV_SATFINITE, kE5M2 ? __NV_E5M2 : __NV_E4M3));
+#endif
     }
 }
 
@@ -1495,7 +1641,7 @@ __global__ void quantize_fp8_rowwise_kernel(
         absmax = fmaxf(absmax, fabsf(static_cast<float>(row_ptr[i])));
     }
     for (int offset = 16; offset > 0; offset >>= 1) {
-        absmax = fmaxf(absmax, __shfl_down_sync(0xffffffffffffffffull, absmax, offset));
+        absmax = fmaxf(absmax, __shfl_down_sync(kFp8SubWarpMask, absmax, offset, 32));
     }
     __shared__ float s_max[32];
     const int lane = tid & 31;
@@ -1505,7 +1651,7 @@ __global__ void quantize_fp8_rowwise_kernel(
     if (warp == 0) {
         absmax = (lane < (nthreads >> 5)) ? s_max[lane] : 0.0f;
         for (int offset = 16; offset > 0; offset >>= 1) {
-            absmax = fmaxf(absmax, __shfl_down_sync(0xffffffffffffffffull, absmax, offset));
+            absmax = fmaxf(absmax, __shfl_down_sync(kFp8SubWarpMask, absmax, offset, 32));
         }
         if (lane == 0) s_max[0] = absmax;
     }
@@ -1517,9 +1663,14 @@ __global__ void quantize_fp8_rowwise_kernel(
 
     uint8_t* dst = codes + row * K;
     for (int64_t i = tid; i < K; i += nthreads) {
+        const float scaled = static_cast<float>(row_ptr[i]) * inv_scale;
+#if defined(USE_METAX)
+        dst[i] = kE5M2 ? tensorplay::detail::fp8e5m2_from_fp32_value(scaled)
+                       : tensorplay::detail::fp8e4m3fn_from_fp32_value(scaled);
+#else
         dst[i] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(
-            static_cast<float>(row_ptr[i]) * inv_scale, __NV_SATFINITE,
-            kE5M2 ? __NV_E5M2 : __NV_E4M3));
+            scaled, __NV_SATFINITE, kE5M2 ? __NV_E5M2 : __NV_E4M3));
+#endif
     }
 }
 

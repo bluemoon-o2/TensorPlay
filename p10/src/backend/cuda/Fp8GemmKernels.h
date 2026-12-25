@@ -32,14 +32,22 @@ bool try_fp8_weight_gemv(const Tensor& self,
                          const std::optional<Tensor>& scale_result,
                          Tensor& out);
 
-// Fast BF16/FP16 Tensor Core emulated _scaled_mm for pre-sm89 GPUs (sm80/sm86)
-// when TensorWise or RowWise scaling is used and output is BF16/FP16.
+enum class Fp8EmulatedScaleMode : int {
+    TensorWise = 0,
+    RowWise = 1,
+    BlockWise1x128 = 2,
+    BlockWise128x128 = 3,
+};
+
+// Fast BF16/FP16 Tensor Core emulated _scaled_mm for GPUs without native FP8
+// tensor cores when TensorWise, RowWise, or 128-block scaling is used and
+// output is BF16/FP16.
 bool try_fp8_emulated_half_mm(const Tensor& mat1,
                               const Tensor& mat2,
                               const Tensor& scale_a,
                               const Tensor& scale_b,
-                              bool rowwise_a,
-                              bool rowwise_b,
+                              Fp8EmulatedScaleMode mode_a,
+                              Fp8EmulatedScaleMode mode_b,
                               const std::optional<Tensor>& bias,
                               const std::optional<Tensor>& scale_result,
                               Tensor& out);

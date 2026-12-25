@@ -23,6 +23,8 @@
 #include <limits>
 #include <mutex>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace tensorplay {
 namespace cuda {
@@ -35,7 +37,7 @@ constexpr int kDefaultValuesPerThread = 4;
 constexpr int kMaxCachedReduceDevices = 64;
 // Bump when the header-only launch path changes; this also keeps generated
 // CUDA objects from silently reusing an older reduction implementation.
-constexpr int kReductionEngineRevision = 18;
+constexpr int kReductionEngineRevision = 19;
 
 // Load width of one reduction unit: 16-bit elements take eight per
 // instruction (one 16B vector), wider elements four.  The width is a property
@@ -1567,6 +1569,179 @@ flat_reduce_kernel(int64_t numel, const InputT* __restrict__ input,
 // reduces the whole extent to one value needs the block-wide form.
 constexpr int kFlatReduceThreads = kWarpSize * kFlatReduceWarps;
 
+// Multi-CTA contiguous full-tensor reduction.
+//
+// Large contiguous full-tensor reductions (e.g. sum/mean/max/min over millions
+// of elements) do not need the 64-dim shape/stride arrays or runtime layout
+// branches of the general ReduceOp kernel. Passing a compact parameter block,
+// unrolling four aligned vector loads per thread in 32-bit index arithmetic,
+// and reusing a per-(device, stream) scratch buffer whose arrival counter is
+// reset by the finalizing CTA removes both the per-launch memset and the
+// general kernel's parameter/register overhead.
+constexpr int kFlatGlobalReduceThreads = 256;
+constexpr int kFlatGlobalReduceWarps = kFlatGlobalReduceThreads / kWarpSize;
+constexpr int kFlatGlobalMaxCtas = 4096;
+
+struct FlatGlobalReduceScratch {
+    DataPtr buffer;
+    void* ptr = nullptr;
+    size_t bytes = 0;
+};
+
+inline void* get_flat_global_reduce_scratch(
+        int device, cudaStream_t stream, size_t needed_bytes) {
+    static std::mutex mutex;
+    // Intentionally leaked so static teardown never frees device buffers after
+    // the GPU runtime has already shut down.
+    static auto* per_device =
+        new std::array<std::vector<std::pair<void*, FlatGlobalReduceScratch>>,
+                       kMaxCachedReduceDevices>();
+    if (device < 0 || device >= kMaxCachedReduceDevices) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& entries = (*per_device)[device];
+    void* stream_key = static_cast<void*>(stream);
+    for (auto& kv : entries) {
+        if (kv.first == stream_key) {
+            if (kv.second.bytes < needed_bytes) {
+                kv.second.buffer = getAllocator(DeviceType::CUDA)->allocate(
+                    needed_bytes, Device(DeviceType::CUDA, device));
+                kv.second.ptr = kv.second.buffer.get();
+                kv.second.bytes = needed_bytes;
+                checkCuda(cudaMemsetAsync(kv.second.ptr, 0, 64, stream),
+                          "CUDA flat global reduce counter init");
+            }
+            return kv.second.ptr;
+        }
+    }
+    FlatGlobalReduceScratch entry;
+    entry.buffer = getAllocator(DeviceType::CUDA)->allocate(
+        needed_bytes, Device(DeviceType::CUDA, device));
+    entry.ptr = entry.buffer.get();
+    entry.bytes = needed_bytes;
+    checkCuda(cudaMemsetAsync(entry.ptr, 0, 64, stream),
+              "CUDA flat global reduce counter init");
+    void* result = entry.ptr;
+    entries.emplace_back(stream_key, std::move(entry));
+    return result;
+}
+
+template <typename InputT, typename AccT, typename OutputT, typename Ops,
+          int VecSize>
+#if defined(USE_METAX)
+__global__ void __launch_bounds__(kFlatGlobalReduceThreads)
+#else
+__global__ void __launch_bounds__(kFlatGlobalReduceThreads, 4)
+#endif
+flat_global_reduce_kernel(
+        uint32_t numel, const InputT* __restrict__ input,
+        OutputT* __restrict__ output, AccT* __restrict__ partials,
+        unsigned int* __restrict__ counter, AccT identity, Ops ops) {
+    constexpr int kUnroll = 4;
+    AccT acc[kUnroll];
+    #pragma unroll
+    for (int i = 0; i < kUnroll; ++i) acc[i] = identity;
+
+    const uint32_t tid = blockIdx.x * kFlatGlobalReduceThreads + threadIdx.x;
+    const uint32_t stride = gridDim.x * kFlatGlobalReduceThreads;
+
+    if constexpr (VecSize > 1) {
+        using Vec = aligned_vector<InputT, VecSize>;
+        const Vec* __restrict__ vec_in = reinterpret_cast<const Vec*>(input);
+        const uint32_t units = numel / static_cast<uint32_t>(VecSize);
+        uint32_t u = tid;
+        const uint32_t group_span =
+            static_cast<uint32_t>(kUnroll - 1) * stride;
+        const uint32_t group_step =
+            static_cast<uint32_t>(kUnroll) * stride;
+        while (u + group_span < units) {
+            #pragma unroll
+            for (int i = 0; i < kUnroll; ++i) {
+                const uint32_t idx_u = u + static_cast<uint32_t>(i) * stride;
+                const Vec v = vec_in[idx_u];
+                const int64_t base_elem = static_cast<int64_t>(idx_u) * VecSize;
+                #pragma unroll
+                for (int j = 0; j < VecSize; ++j) {
+                    acc[i] = ops.reduce(acc[i], v.val[j], base_elem + j);
+                }
+            }
+            u += group_step;
+        }
+        while (u < units) {
+            const Vec v = vec_in[u];
+            const int64_t base_elem = static_cast<int64_t>(u) * VecSize;
+            #pragma unroll
+            for (int j = 0; j < VecSize; ++j) {
+                acc[0] = ops.reduce(acc[0], v.val[j], base_elem + j);
+            }
+            u += stride;
+        }
+        const uint32_t tail_start = units * static_cast<uint32_t>(VecSize);
+        for (uint32_t idx = tail_start + tid; idx < numel; idx += stride) {
+            acc[0] = ops.reduce(acc[0], input[idx], static_cast<int64_t>(idx));
+        }
+    } else {
+        for (uint32_t idx = tid; idx < numel; idx += stride) {
+            acc[0] = ops.reduce(acc[0], input[idx], static_cast<int64_t>(idx));
+        }
+    }
+
+    #pragma unroll
+    for (int i = 1; i < kUnroll; ++i) {
+        acc[0] = ops.combine(acc[0], acc[i]);
+    }
+    AccT val = acc[0];
+    for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+        val = ops.combine(val, reduce_warp_shuffle_down(val, TP_WARP_MASK, offset));
+    }
+
+    alignas(AccT) __shared__ char warp_storage[kFlatGlobalReduceWarps * sizeof(AccT)];
+    AccT* warp_acc = reinterpret_cast<AccT*>(warp_storage);
+    const uint32_t lane = threadIdx.x & (kWarpSize - 1);
+    const uint32_t warp = threadIdx.x / kWarpSize;
+    if (lane == 0) warp_acc[warp] = val;
+    __syncthreads();
+
+    __shared__ bool is_last_block;
+    if (warp == 0) {
+        AccT bval = (lane < kFlatGlobalReduceWarps) ? warp_acc[lane] : identity;
+        for (int offset = kFlatGlobalReduceWarps / 2; offset > 0; offset >>= 1) {
+            bval = ops.combine(bval, reduce_warp_shuffle_down(bval, TP_WARP_MASK, offset));
+        }
+        if (lane == 0) {
+            partials[blockIdx.x] = bval;
+            __threadfence();
+            const unsigned int prev = atomicAdd(counter, 1u);
+            is_last_block = (prev == gridDim.x - 1u);
+        }
+    }
+    __syncthreads();
+
+    if (is_last_block) {
+        __threadfence();
+        AccT fval = identity;
+        for (uint32_t i = threadIdx.x; i < gridDim.x; i += kFlatGlobalReduceThreads) {
+            fval = ops.combine(fval, partials[i]);
+        }
+        for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+            fval = ops.combine(fval, reduce_warp_shuffle_down(fval, TP_WARP_MASK, offset));
+        }
+        if (lane == 0) warp_acc[warp] = fval;
+        __syncthreads();
+        if (warp == 0) {
+            AccT rval = (lane < kFlatGlobalReduceWarps) ? warp_acc[lane] : identity;
+            for (int offset = kFlatGlobalReduceWarps / 2; offset > 0; offset >>= 1) {
+                rval = ops.combine(rval, reduce_warp_shuffle_down(rval, TP_WARP_MASK, offset));
+            }
+            if (lane == 0) {
+                output[0] = ops.project(rval);
+                *counter = 0u;
+            }
+        }
+    }
+}
+
 // Flattened offset of a 32-bit sub-iterator's start inside the original
 // reduction index space.  Reduced dims are reordered to the front, so the
 // base is the sum over reduced dims of view_offset * product of faster
@@ -1776,6 +1951,80 @@ inline void launch_reduce(
                 config.num_inputs, input, output, identity, ops);
         checkCuda(cudaGetLastError(), "CUDA flat reduction kernel launch");
         return;
+    }
+
+    // Large contiguous full-tensor reduction: run the lightweight multi-CTA
+    // flat global reduction kernel instead of passing the 64-dim ReduceConfig
+    // struct and issuing a per-launch counter memset.
+    const bool flat_global_reduce =
+        config.index32 &&
+        config.ndim >= 1 &&
+        config.num_outputs == 1 &&
+        config.num_reduce_dims == config.ndim &&
+        config.global_reduce &&
+        config.ctas_per_output > 1 &&
+        config.output_vec_size == 1 &&
+        config.num_inputs > 0 &&
+        config.num_inputs <= (1LL << 30) &&
+        input_contiguous &&
+        output2 == nullptr &&
+        acc_buf == nullptr &&
+        base_idx == 0 &&
+        !iter.should_accumulate() &&
+        iter.is_final_output() &&
+        std::is_arithmetic_v<AccT>;
+    if (flat_global_reduce) {
+        constexpr int kVecSize = input_vec_width_v<InputT>;
+        const bool aligned_vec =
+            kVecSize > 1 &&
+            reduction_pointer_aligned(iter, sizeof(InputT) * kVecSize);
+        const int64_t units = aligned_vec
+            ? (config.num_inputs / kVecSize)
+            : config.num_inputs;
+        const int device = iter.device().index();
+        const auto& props = reduce_device_props(device);
+        const int blocks_per_sm =
+            std::max(1, props.max_threads_per_sm / kFlatGlobalReduceThreads);
+        int64_t ctas = static_cast<int64_t>(props.multi_processor_count) *
+            blocks_per_sm;
+        const int64_t max_useful_ctas = std::max<int64_t>(
+            1, (units + static_cast<int64_t>(kFlatGlobalReduceThreads) * 4 - 1) /
+                   (static_cast<int64_t>(kFlatGlobalReduceThreads) * 4));
+        ctas = std::min<int64_t>(ctas, max_useful_ctas);
+        ctas = std::min<int64_t>(ctas, kFlatGlobalMaxCtas);
+        if (ctas > 1) {
+            constexpr size_t kCounterBytes = 64;
+            const size_t scratch_bytes =
+                kCounterBytes + static_cast<size_t>(ctas) * sizeof(AccT);
+            void* scratch = get_flat_global_reduce_scratch(
+                device, stream, scratch_bytes);
+            if (scratch != nullptr) {
+                auto* counter = static_cast<unsigned int*>(scratch);
+                auto* partials = reinterpret_cast<AccT*>(
+                    static_cast<char*>(scratch) + kCounterBytes);
+                const auto* input = static_cast<const InputT*>(iter.data_ptr(1));
+                auto* output = static_cast<OutputT*>(iter.data_ptr(0));
+                const dim3 block(kFlatGlobalReduceThreads);
+                const dim3 grid(static_cast<unsigned int>(ctas));
+                const uint32_t numel32 = static_cast<uint32_t>(config.num_inputs);
+                if constexpr (kVecSize > 1) {
+                    if (aligned_vec) {
+                        flat_global_reduce_kernel<InputT, AccT, OutputT, Ops, kVecSize>
+                            <<<grid, block, 0, stream>>>(
+                                numel32, input, output, partials, counter, identity, ops);
+                        checkCuda(cudaGetLastError(),
+                                  "CUDA flat global reduction kernel launch");
+                        return;
+                    }
+                }
+                flat_global_reduce_kernel<InputT, AccT, OutputT, Ops, 1>
+                    <<<grid, block, 0, stream>>>(
+                        numel32, input, output, partials, counter, identity, ops);
+                checkCuda(cudaGetLastError(),
+                          "CUDA flat global reduction kernel launch");
+                return;
+            }
+        }
     }
 
     DataPtr dimension_buffer;

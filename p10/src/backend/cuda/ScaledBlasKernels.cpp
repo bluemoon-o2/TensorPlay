@@ -20,6 +20,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -52,6 +55,7 @@ enum class ScalingMode {
 struct DeviceComputeCapability {
     int major = 0;
     int minor = 0;
+    bool metax_has_hw_fp8 = false;
 };
 
 DeviceComputeCapability current_device_cc(int device) {
@@ -65,7 +69,19 @@ DeviceComputeCapability current_device_cc(int device) {
     cudaDeviceProp prop{};
     checkCuda(cudaGetDeviceProperties(&prop, device),
               "cudaGetDeviceProperties");
-    DeviceComputeCapability cc{prop.major, prop.minor};
+    DeviceComputeCapability cc{prop.major, prop.minor, false};
+#if defined(TP_METAX_IS_HPCC)
+    // On MetaX C500/C550 (HTcore10, major=8 minor=0), hcblasLt executes FP8
+    // through a software-dequantized 64x64 kernel (~37 TFLOP/s), whereas
+    // vectorized FP8->BF16/FP16 dequant + BF16/FP16 tensor cores reaches
+    // ~200+ TFLOP/s. Next-gen chips (W600/C600, major>=9) expose native FP8
+    // tensor cores. TP_METAX_NATIVE_FP8=1 forces the hcblasLt FP8 path.
+    const char* force_native = std::getenv("TP_METAX_NATIVE_FP8");
+    const bool forced = (force_native != nullptr && force_native[0] == '1');
+    const bool is_nextgen =
+        (prop.major >= 9) || (std::strstr(prop.name, "600") != nullptr);
+    cc.metax_has_hw_fp8 = forced || is_nextgen;
+#endif
     cc_cache[device] = cc;
     return cc;
 }
@@ -440,6 +456,7 @@ constexpr size_t kAlgoSlots = 64;
 struct AlgoEntry {
     AlgoKey key;
     cublasLtMatmulAlgo_t algo{};
+    bool supported = false;
 };
 
 struct AlgoTable {
@@ -454,8 +471,24 @@ AlgoTable& algo_table() {
     return *table;
 }
 
+void mark_fp8_algo_unsupported(const AlgoKey& key) {
+    AlgoTable& table = algo_table();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    for (size_t index = 0; index < table.count; ++index) {
+        if (table.entries[index].key == key) {
+            table.entries[index].supported = false;
+            return;
+        }
+    }
+    const size_t slot =
+        table.count < kAlgoSlots ? table.count++ : table.next++ % kAlgoSlots;
+    table.entries[slot].key = key;
+    table.entries[slot].supported = false;
+}
+
 // Returns the algorithm for this descriptor set, querying on a miss.  A null
-// return means the pipe offered nothing for these operands.
+// return means the pipe offered nothing for these operands (also cached so
+// GPUs without native FP8 tensor cores skip repeated heuristic probes).
 const cublasLtMatmulAlgo_t* resolve_fp8_algo(
     const AlgoKey& key,
     cublasLtHandle_t handle,
@@ -470,7 +503,9 @@ const cublasLtMatmulAlgo_t* resolve_fp8_algo(
         std::lock_guard<std::mutex> lock(table.mutex);
         for (size_t index = 0; index < table.count; ++index) {
             if (table.entries[index].key == key) {
-                return &table.entries[index].algo;
+                return table.entries[index].supported
+                           ? &table.entries[index].algo
+                           : nullptr;
             }
         }
     }
@@ -479,21 +514,25 @@ const cublasLtMatmulAlgo_t* resolve_fp8_algo(
     const cublasStatus_t status = cublasLtMatmulAlgoGetHeuristic(
         handle, compute, a_layout, b_layout, c_layout, d_layout, preference, 1,
         &heuristic, &returned_results);
-    if (status != CUBLAS_STATUS_SUCCESS || returned_results == 0) {
-        return nullptr;
-    }
+    const bool ok = (status == CUBLAS_STATUS_SUCCESS && returned_results > 0);
     std::lock_guard<std::mutex> lock(table.mutex);
     // Another caller may have filled the slot while this one was querying.
     for (size_t index = 0; index < table.count; ++index) {
         if (table.entries[index].key == key) {
-            return &table.entries[index].algo;
+            return table.entries[index].supported
+                       ? &table.entries[index].algo
+                       : nullptr;
         }
     }
     const size_t slot =
         table.count < kAlgoSlots ? table.count++ : table.next++ % kAlgoSlots;
     table.entries[slot].key = key;
-    table.entries[slot].algo = heuristic.algo;
-    return &table.entries[slot].algo;
+    table.entries[slot].supported = ok;
+    if (ok) {
+        table.entries[slot].algo = heuristic.algo;
+        return &table.entries[slot].algo;
+    }
+    return nullptr;
 }
 
 bool can_use_native_cublaslt_fp8(
@@ -502,7 +541,9 @@ bool can_use_native_cublaslt_fp8(
     const Tensor& mat2,
     ScalingMode mode_a,
     ScalingMode mode_b,
-    bool use_fast_accum) {
+    bool use_fast_accum,
+    DType out_dtype,
+    bool has_scale_result) {
     if (!supports_native_fp8(cc)) {
         return false;
     }
@@ -518,16 +559,29 @@ bool can_use_native_cublaslt_fp8(
         mat2.size(1) % 16 != 0) {
         return false;
     }
+#if defined(TP_METAX_IS_HPCC)
+    // HPCC hcblasLt narrow-precision GEMM supports tensorwise and 128-block
+    // scaling (1D1D, 1D2D, 2D1D), not outer-vector rowwise scaling.
+    if (mode_a == ScalingMode::RowWise || mode_b == ScalingMode::RowWise) {
+        return false;
+    }
+    // On MetaX GPUs without native FP8 tensor cores (C500/C550), prefer the
+    // vectorized FP8->BF16/FP16 dequant + tensor-core GEMM path for BF16/FP16
+    // outputs (~6x faster than hcblasLt's software 64x64 FP8 kernel).
+    if (!cc.metax_has_hw_fp8 && !has_scale_result &&
+        (out_dtype == DType::BFloat16 || out_dtype == DType::Float16)) {
+        return false;
+    }
+    (void)use_fast_accum;
+    return true;
+#else
+    (void)out_dtype;
+    (void)has_scale_result;
     if (mode_a == ScalingMode::TensorWise &&
         mode_b == ScalingMode::TensorWise) {
         return true;
     }
-#if defined(TP_METAX_IS_HPCC)
-    // HPCC hcblasLt exposes tensorwise, outer-vector rowwise, 1x128, and
-    // 128x128 FP8 scaling modes through cublasLt_to_hcblasLt_adaptor.h.
-    (void)use_fast_accum;
-    return true;
-#elif defined(CUDA_VERSION) && CUDA_VERSION >= 12090
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12090
     if (cc.major >= 9 && cublasLtGetVersion() >= 120900) {
         if (mode_a == ScalingMode::RowWise && mode_b == ScalingMode::RowWise) {
             // cuBLASLt 12.9+ supports 1D outer-vector row-wise FP8 scaling on
@@ -542,6 +596,49 @@ bool can_use_native_cublaslt_fp8(
     (void)use_fast_accum;
 #endif
     return false;
+#endif
+}
+
+// Materializes the memory layout required by cuBLASLt/hcBLASLt for FP8 scale
+// tensors (zero-copy when the caller already supplies the required strides):
+//   - BlockWise1x128: outer-dim-major (`[M, k_blocks]` with stride (1, M) for
+//     lhs; `[k_blocks, N]` with stride (N, 1) for rhs).
+//   - BlockWise128x128: K-block-major (`[m_blocks, k_blocks]` with stride
+//     (k_blocks, 1) for lhs; `[k_blocks, n_blocks]` with stride (1, k_blocks)
+//     for rhs).
+Tensor prepare_cublaslt_scale(
+    const Tensor& scale,
+    ScalingMode mode,
+    bool is_lhs) {
+    if (mode == ScalingMode::BlockWise1x128) {
+        if (is_lhs) {
+            if (scale.dim() == 2 && scale.stride(0) == 1 &&
+                (scale.size(1) <= 1 || scale.stride(1) == scale.size(0))) {
+                return scale;
+            }
+            return scale.t().contiguous();
+        }
+        if (scale.dim() == 2 && scale.stride(1) == 1 &&
+            (scale.size(0) <= 1 || scale.stride(0) == scale.size(1))) {
+            return scale;
+        }
+        return scale.contiguous();
+    }
+    if (mode == ScalingMode::BlockWise128x128) {
+        if (is_lhs) {
+            if (scale.dim() == 2 && scale.stride(1) == 1 &&
+                (scale.size(0) <= 1 || scale.stride(0) == scale.size(1))) {
+                return scale;
+            }
+            return scale.contiguous();
+        }
+        if (scale.dim() == 2 && scale.stride(0) == 1 &&
+            (scale.size(1) <= 1 || scale.stride(1) == scale.size(0))) {
+            return scale;
+        }
+        return scale.t().contiguous();
+    }
+    return scale.is_contiguous() ? scale : scale.contiguous();
 }
 
 bool try_native_cublaslt_fp8(
@@ -584,8 +681,14 @@ bool try_native_cublaslt_fp8(
     Tensor matb = prepare_matrix_for_cublas(
         transpose_result ? lhs : rhs, transpose_b);
 
-    Tensor scale_mata_holder = (transpose_result ? scale_b : scale_a).contiguous();
-    Tensor scale_matb_holder = (transpose_result ? scale_a : scale_b).contiguous();
+    Tensor scale_lhs_prepared =
+        prepare_cublaslt_scale(scale_a, mode_a, /*is_lhs=*/true);
+    Tensor scale_rhs_prepared =
+        prepare_cublaslt_scale(scale_b, mode_b, /*is_lhs=*/false);
+    Tensor scale_mata_holder =
+        transpose_result ? scale_rhs_prepared : scale_lhs_prepared;
+    Tensor scale_matb_holder =
+        transpose_result ? scale_lhs_prepared : scale_rhs_prepared;
     const ScalingMode scaling_mata = transpose_result ? mode_b : mode_a;
     const ScalingMode scaling_matb = transpose_result ? mode_a : mode_b;
 
@@ -712,10 +815,10 @@ bool try_native_cublaslt_fp8(
     key.scale_result = scale_result.has_value() ? 1 : 0;
     // Some algorithms want the scale words on a sixteen-byte boundary; a view
     // into a larger buffer can land elsewhere, so the offset class joins the key.
-    key.scale_a_align =
-        static_cast<int>(reinterpret_cast<uintptr_t>(scale_a.data_ptr()) % 16);
-    key.scale_b_align =
-        static_cast<int>(reinterpret_cast<uintptr_t>(scale_b.data_ptr()) % 16);
+    key.scale_a_align = static_cast<int>(
+        reinterpret_cast<uintptr_t>(scale_mata_holder.data_ptr()) % 16);
+    key.scale_b_align = static_cast<int>(
+        reinterpret_cast<uintptr_t>(scale_matb_holder.data_ptr()) % 16);
 
     const cublasLtMatmulAlgo_t* algo = resolve_fp8_algo(
         key, handle, compute_desc.get(), a_desc.get(), b_desc.get(),
@@ -749,6 +852,7 @@ bool try_native_cublaslt_fp8(
         kWorkspaceBytes,
         stream);
     if (exec_status != CUBLAS_STATUS_SUCCESS) {
+        mark_fp8_algo_unsupported(key);
         return false;
     }
 #else
@@ -811,6 +915,20 @@ Tensor apply_scale_emulated(
     return fp32_mat.mul(expanded);
 }
 
+Fp8EmulatedScaleMode to_emulated_scale_mode(ScalingMode mode) {
+    switch (mode) {
+        case ScalingMode::TensorWise:
+            return Fp8EmulatedScaleMode::TensorWise;
+        case ScalingMode::RowWise:
+            return Fp8EmulatedScaleMode::RowWise;
+        case ScalingMode::BlockWise1x128:
+            return Fp8EmulatedScaleMode::BlockWise1x128;
+        case ScalingMode::BlockWise128x128:
+            return Fp8EmulatedScaleMode::BlockWise128x128;
+    }
+    return Fp8EmulatedScaleMode::TensorWise;
+}
+
 void run_emulated_cuda_scaled_mm(
     const Tensor& mat1,
     const Tensor& mat2,
@@ -821,13 +939,11 @@ void run_emulated_cuda_scaled_mm(
     const std::optional<Tensor>& bias,
     const std::optional<Tensor>& scale_result,
     Tensor& out) {
-    if ((mode_a == ScalingMode::TensorWise || mode_a == ScalingMode::RowWise) &&
-        (mode_b == ScalingMode::TensorWise || mode_b == ScalingMode::RowWise) &&
-        (out.dtype() == DType::BFloat16 || out.dtype() == DType::Float16)) {
+    if (out.dtype() == DType::BFloat16 || out.dtype() == DType::Float16) {
         if (try_fp8_emulated_half_mm(
                 mat1, mat2, scale_a, scale_b,
-                mode_a == ScalingMode::RowWise,
-                mode_b == ScalingMode::RowWise,
+                to_emulated_scale_mode(mode_a),
+                to_emulated_scale_mode(mode_b),
                 bias, scale_result, out)) {
             return;
         }
@@ -886,17 +1002,36 @@ Tensor& _scaled_mm_out_cuda(
         return out;
     }
 
+    const bool debug_scaled = []() {
+        const char* v = std::getenv("TP_SCALED_MM_DEBUG");
+        return v != nullptr && v[0] == '1';
+    }();
     const int device = self.device().index();
     const DeviceComputeCapability cc = current_device_cc(device);
     if (can_use_native_cublaslt_fp8(
-            cc, self, mat2, mode_a, mode_b, use_fast_accum)) {
+            cc, self, mat2, mode_a, mode_b, use_fast_accum,
+            out.dtype(), scale_result.has_value())) {
         if (try_native_cublaslt_fp8(
                 cc, self, mat2, scale_a, scale_b, mode_a, mode_b, bias,
                 scale_result, use_fast_accum, out)) {
+            if (debug_scaled) {
+                std::fprintf(stderr,
+                             "[TP_SCALED_MM] path=native_cublaslt M=%lld K=%lld N=%lld ma=%d mb=%d\n",
+                             static_cast<long long>(M), static_cast<long long>(K),
+                             static_cast<long long>(N), static_cast<int>(mode_a),
+                             static_cast<int>(mode_b));
+            }
             return out;
         }
     }
 
+    if (debug_scaled) {
+        std::fprintf(stderr,
+                     "[TP_SCALED_MM] path=emulated M=%lld K=%lld N=%lld ma=%d mb=%d out_dtype=%d\n",
+                     static_cast<long long>(M), static_cast<long long>(K),
+                     static_cast<long long>(N), static_cast<int>(mode_a),
+                     static_cast<int>(mode_b), static_cast<int>(out.dtype()));
+    }
     run_emulated_cuda_scaled_mm(
         self, mat2, scale_a, scale_b, mode_a, mode_b, bias, scale_result, out);
     return out;

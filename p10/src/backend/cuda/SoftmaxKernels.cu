@@ -604,6 +604,7 @@ __device__ __forceinline__ compute_t softmax_block_reduce(
     value = kIsMax ? (other > value ? other : value) : (value + other);
   }
   const int warps = static_cast<int>(blockDim.x) / kWave;
+  if (warps == 1) return value;
   if (lane == 0) scratch[warp] = value;
   __syncthreads();
   if (warp == 0) {
@@ -611,8 +612,11 @@ __device__ __forceinline__ compute_t softmax_block_reduce(
         ? scratch[lane]
         : (kIsMax ? -std::numeric_limits<compute_t>::infinity()
                   : compute_t(0));
-#pragma unroll
-    for (int offset = kWave / 2; offset > 0; offset /= 2) {
+    const int start_offset = (warps <= 2)
+        ? 1
+        : ((warps <= 4) ? 2
+                        : ((warps <= 8) ? 4 : ((warps <= 16) ? 8 : (kWave / 2))));
+    for (int offset = start_offset; offset > 0; offset >>= 1) {
       const compute_t other = __shfl_xor_sync(mask, value, offset, kWave);
       value = kIsMax ? (other > value ? other : value) : (value + other);
     }

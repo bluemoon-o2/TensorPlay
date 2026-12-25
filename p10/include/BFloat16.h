@@ -28,14 +28,13 @@
 #define TP_BIT_CAST(dst_t, src) std::bit_cast<dst_t>(src)
 #endif
 
-// The conversions go through the toolkit intrinsics under nvcc.  The MACA
-// compiler (mxcc) declares its intrinsics device-only, and its device backend
-// aborts in live-variable analysis on kernels that keep many bf16 values live
-// through them (the register-resident softmax rows), so under mxcc both sides
-// take the integer path below, which is a shift one way and a rounding add
-// the other.
-#if (defined(__CUDA_ARCH__) || defined(__CUDACC__)) && !defined(__MXCC__) && \
-    !defined(__HTCC__) && !defined(USE_METAX)
+// Device conversions use hardware intrinsics under nvcc (__CUDA_ARCH__ >= 800).
+// Both MACA (mxcc) and HPCC (htcc 1.0.0) abort in LLVM live-variable analysis
+// on kernels that keep many bf16 conversions live across unrolled loops, so
+// MetaX builds use the branchless bit-level RNE conversion below.
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_METAX)) || \
+    (defined(__CUDACC__) && !defined(__MXCC__) && !defined(__HTCC__) && \
+     !defined(USE_METAX))
 #define TP_BF16_INTRINSIC_CONVERT 1
 #else
 #define TP_BF16_INTRINSIC_CONVERT 0
@@ -94,17 +93,17 @@ struct alignas(2) BFloat16 {
 
 namespace detail {
 
-// Round-to-nearest-even conversion from f32 to bf16
+// Branchless round-to-nearest-even conversion from f32 to bf16.
 inline TP_HOST_DEVICE uint16_t float_to_bfloat16_bits(float f) {
   uint32_t bits = TP_BIT_CAST(uint32_t, f);
   // A not-a-number keeps its standing instead of being rounded: a payload
   // that fills the low bits would carry into the exponent and sign and land
-  // on a number of some order.
-  if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0) {
-    return static_cast<uint16_t>(0x7FC0u);
-  }
+  // on a finite or infinite value.  Predicate the select instead of branching
+  // so hot device loops compile straight-line.
   uint32_t rounded = bits + 0x7FFFu + ((bits >> 16) & 1u);
-  return static_cast<uint16_t>(rounded >> 16);
+  uint16_t rne = static_cast<uint16_t>(rounded >> 16);
+  return ((bits & 0x7FFFFFFFu) > 0x7F800000u) ? static_cast<uint16_t>(0x7FC0u)
+                                              : rne;
 }
 
 inline TP_HOST_DEVICE float bfloat16_to_float_bits(uint16_t b) {
