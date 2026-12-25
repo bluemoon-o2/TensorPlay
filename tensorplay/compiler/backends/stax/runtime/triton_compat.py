@@ -149,8 +149,21 @@ if triton is not None:
         "_semantic" in _inspect.signature(triton.language.core.view).parameters
     )
 
+    try:
+        import triton.experimental.tle as tle  # type: ignore[import-not-found]
+        import triton.experimental.tle.language as tle_language  # type: ignore[import-not-found]
+
+        HAS_TLE = True
+    except Exception:
+        tle = None
+        tle_language = None
+        HAS_TLE = False
+
 else:  # pragma: no cover - the kernel-writing runtime is absent
     tl = None
+    tle = None
+    tle_language = None
+    HAS_TLE = False
     CompiledKernel = None
     Config = object
     GPUTarget = None

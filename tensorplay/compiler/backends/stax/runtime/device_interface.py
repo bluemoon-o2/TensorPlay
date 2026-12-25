@@ -251,6 +251,80 @@ class CpuInterface(DeviceInterface):
         return cls._module.get_device_properties(device)
 
 
+class GenericAcceleratorInterface(DeviceInterface):
+    """Generic stream-capable interface for out-of-tree accelerator plugins.
+
+    Delegates device queries directly to the registered TensorPlay device
+    module (for example ``npu``, ``musa``, ``gcu``, ``mlu``, ``hcu``, or
+    ``ppu``) so external plugins integrate with Stax without patching core.
+    """
+
+    def __init__(self, module: Any, device_type: str = "") -> None:
+        self._module = module
+        self._device_type = device_type
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._module, name)
+
+    def is_available(self) -> bool:
+        fn = getattr(self._module, "is_available", None)
+        return bool(fn()) if callable(fn) else False
+
+    def current_device(self) -> int:
+        fn = getattr(self._module, "current_device", None)
+        return int(fn()) if callable(fn) else 0
+
+    def get_raw_stream(self, device_idx: Any) -> int:
+        c_name = f"_{self._device_type}_getCurrentRawStream"
+        c_fn = getattr(tp._C, c_name, None)
+        if callable(c_fn):
+            return int(c_fn(device_idx))
+        stream_fn = getattr(self._module, "current_stream", None)
+        if callable(stream_fn):
+            stream = stream_fn(device_idx)
+            for attr in ("stream_id", "raw_stream", "cuda_stream", "ptr"):
+                val = getattr(stream, attr, None)
+                if val is not None:
+                    return int(val)
+        return 0
+
+    def exchange_device(self, device_idx: int) -> int:
+        fn = getattr(self._module, "_exchange_device", None)
+        if callable(fn):
+            return int(fn(device_idx))
+        prev = self.current_device()
+        set_fn = getattr(self._module, "set_device", None)
+        if callable(set_fn):
+            set_fn(device_idx)
+        return prev
+
+    def maybe_exchange_device(self, device_idx: int) -> int:
+        fn = getattr(self._module, "_maybe_exchange_device", None)
+        if callable(fn):
+            return int(fn(device_idx))
+        if device_idx < 0:
+            return -1
+        return self.exchange_device(device_idx)
+
+    def get_compute_capability(self, device: Any = None) -> Any:
+        fn = getattr(self._module, "get_device_capability", None)
+        if callable(fn):
+            cap = fn(device)
+            if isinstance(cap, tuple) and len(cap) == 2:
+                return cap[0] * 10 + cap[1]
+            return cap
+        return ""
+
+    def synchronize(self, device: Any = None) -> None:
+        fn = getattr(self._module, "synchronize", None)
+        if callable(fn):
+            fn(device)
+
+    def get_device_properties(self, device: Any = None) -> Any:
+        fn = getattr(self._module, "get_device_properties", None)
+        return fn(device) if callable(fn) else None
+
+
 #: Which of these answers for which kind of device.  A kind that is not named
 #: here has no interface of its own, and asking for one says so rather than
 #: handing back something that would answer some of the questions.
@@ -262,6 +336,16 @@ INTERFACES: dict[str, type[DeviceInterface]] = {
     "cpu": CpuInterface,
 }
 
+_CUDA_SURFACE_ALIASES = frozenset({"hip", "maca", "hpcc", "corex", "hcu"})
+
+
+def register_device_interface(
+    device_type: str,
+    interface_cls: type[DeviceInterface],
+) -> None:
+    """Register a custom Stax DeviceInterface for an accelerator backend."""
+    INTERFACES[device_type.lower()] = interface_cls
+
 
 def get_device_interface(device_type: str) -> DeviceInterface:
     """The interface for this kind of device, over the module that talks to it.
@@ -270,12 +354,14 @@ def get_device_interface(device_type: str) -> DeviceInterface:
     called and which of them this kind of device answers itself.
     """
 
-    device_type = (
-        device_type.replace("hip", "cuda")
-        .replace("maca", "cuda")
-        .replace("hpcc", "cuda")
-    )
-    cls = INTERFACES.get(device_type)
-    if cls is None:
-        raise NotImplementedError(f"there is no device interface for {device_type}")
-    return cls(tp.get_device_module(device_type))
+    norm = device_type.lower()
+    if norm in _CUDA_SURFACE_ALIASES:
+        norm = "cuda"
+    cls = INTERFACES.get(norm)
+    if cls is not None:
+        return cls(tp.get_device_module(norm))
+    try:
+        mod = tp.get_device_module(norm)
+    except Exception as exc:
+        raise NotImplementedError(f"there is no device interface for {device_type}") from exc
+    return GenericAcceleratorInterface(mod, device_type=norm)
