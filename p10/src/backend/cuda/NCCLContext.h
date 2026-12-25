@@ -35,6 +35,10 @@ P10_API bool available();
 // NCCL/RCCL runtime version string "maj.min.rev".
 P10_API const char* version();
 
+// Returns true when the linked collective library supports native FP8
+// reductions (NCCL >= 2.24, non-RCCL).
+P10_API bool supportsFp8Reduction();
+
 P10_API void getUniqueId(uint8_t* out128);
 
 P10_API Comm commInitRank(int rank, int world_size, const uint8_t* uid128);

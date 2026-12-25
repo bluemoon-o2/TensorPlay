@@ -4,7 +4,9 @@
 #include <memory>
 #include <unordered_map>
 #include <cstdint>
+#include <cstring>
 #include <functional>
+#include <optional>
 #include <typeinfo>
 #include <string>
 #if defined(__GNUG__) && !defined(TP_NO_CXA_DEMANGLE)
@@ -12,6 +14,7 @@
 #endif
 #include "Macros.h"
 #include "Edge.h"
+#include "Scalar.h"
 #include "Tensor.h"
 #include "AnomalyMode.h"
 
@@ -43,6 +46,97 @@ inline uint64_t get_and_increment_sequence_nr() {
 // backward nodes as e.g. "MulBackward0", never namespace-qualified).
 inline std::string demangle_node_name(const char* mangled);
 #endif
+
+namespace detail {
+
+inline void hash_combine_u64(uint64_t& seed, uint64_t v) noexcept {
+    v += 0x9e3779b97f4a7c15ULL;
+    v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
+    v ^= (v >> 31);
+    seed ^= v + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+}
+
+inline void hash_saved_attr(uint64_t& h, bool v) noexcept {
+    hash_combine_u64(h, v ? 1ULL : 0ULL);
+}
+
+inline void hash_saved_attr(uint64_t& h, int64_t v) noexcept {
+    hash_combine_u64(h, static_cast<uint64_t>(v));
+}
+
+inline void hash_saved_attr(uint64_t& h, uint64_t v) noexcept {
+    hash_combine_u64(h, v);
+}
+
+inline void hash_saved_attr(uint64_t& h, double v) noexcept {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    hash_combine_u64(h, bits);
+}
+
+inline void hash_saved_attr(uint64_t& h, DType v) noexcept {
+    hash_combine_u64(h, static_cast<uint64_t>(static_cast<int>(v)));
+}
+
+inline void hash_saved_attr(uint64_t& h, const Device& v) noexcept {
+    hash_combine_u64(h, static_cast<uint64_t>(static_cast<int>(v.type())));
+    hash_combine_u64(h, static_cast<uint64_t>(v.index()));
+}
+
+inline void hash_saved_attr(uint64_t& h, const SymInt& v) {
+    if (auto concrete = v.maybe_as_int()) {
+        hash_combine_u64(h, 1ULL);
+        hash_combine_u64(h, static_cast<uint64_t>(*concrete));
+    } else {
+        hash_combine_u64(h, 2ULL);
+        hash_combine_u64(h, static_cast<uint64_t>(v.as_int_unchecked()));
+    }
+}
+
+inline void hash_saved_attr(uint64_t& h, const Scalar& v) {
+    const DType dt = v.dtype();
+    hash_saved_attr(h, dt);
+    if (dt == DType::Undefined) return;
+    if (v.isBoolean()) {
+        hash_saved_attr(h, v.to<bool>());
+    } else if (v.isIntegral(false)) {
+        hash_saved_attr(h, v.to<int64_t>());
+    } else if (v.isFloatingPoint()) {
+        hash_saved_attr(h, v.toDouble());
+    } else if (v.isComplex()) {
+        const auto c = v.to<std::complex<double>>();
+        hash_saved_attr(h, c.real());
+        hash_saved_attr(h, c.imag());
+    }
+}
+
+inline void hash_saved_attr(uint64_t& h, const std::string& v) noexcept {
+    hash_combine_u64(h, static_cast<uint64_t>(v.size()));
+    for (unsigned char ch : v) {
+        hash_combine_u64(h, static_cast<uint64_t>(ch));
+    }
+}
+
+template <typename T>
+inline void hash_saved_attr(uint64_t& h, const std::vector<T>& vec) {
+    hash_combine_u64(h, static_cast<uint64_t>(vec.size()));
+    for (const auto& item : vec) {
+        hash_saved_attr(h, item);
+    }
+}
+
+template <typename T>
+inline void hash_saved_attr(uint64_t& h, const std::optional<T>& opt) {
+    if (opt.has_value()) {
+        hash_combine_u64(h, 1ULL);
+        hash_saved_attr(h, *opt);
+    } else {
+        hash_combine_u64(h, 0ULL);
+    }
+}
+
+} // namespace detail
 
 class TENSORPLAY_API Node : public std::enable_shared_from_this<Node> {
 public:
@@ -183,6 +277,35 @@ public:
     // nothing still reaches its leaves, and one that saved something fails
     // when it unpacks.
     virtual void release_variables() {}
+
+    // Appends every live tensor saved by this node (activations, weights,
+    // masks) to `out` in deterministic field order without consuming or
+    // releasing saved state.  Subclasses that save tensors override this.
+    virtual void collect_saved_tensors(std::vector<Tensor>& out) const {
+        (void)out;
+    }
+
+    // Convenience accessor returning all live saved tensors for this node.
+    std::vector<Tensor> saved_tensors() const {
+        std::vector<Tensor> out;
+        collect_saved_tensors(out);
+        return out;
+    }
+
+    // Deterministic 64-bit digest of this node's non-tensor saved attributes
+    // (scalars, dims, shapes, flags, dtypes).  Used to distinguish nodes of
+    // the same class with different saved configuration in compiled caches.
+    virtual uint64_t saved_attributes_hash() const { return 0; }
+
+    // Whether any tensor pre-hook, retains-grad hook, node pre-hook, or node
+    // post-hook is attached to this node.
+    bool has_hooks() const {
+        if (!const_tensor_pre_hooks().empty()) return true;
+        if (!has_extra_state()) return false;
+        return !extra_->pre_hooks.empty() ||
+               !extra_->post_hooks.empty() ||
+               !extra_->retains_grad_hooks.empty();
+    }
 
     uint64_t sequence_nr() const { return sequence_nr_; }
     void set_sequence_nr(uint64_t nr) { sequence_nr_ = nr; }

@@ -107,6 +107,7 @@ Node::PreHookFn retains_grad_hook(const Tensor& t, uint32_t output_nr) {
         auto* meta = get_autograd_meta(self);
         if (meta == nullptr) return std::move(grads);
         const Tensor& incoming = grads[output_nr];
+        std::lock_guard<std::mutex> lock(meta->mutex());
         const Tensor current = meta->grad();
         meta->set_grad(current.defined() ? ops::add(current, incoming) : ops::clone(incoming));
         return std::move(grads);
@@ -568,32 +569,111 @@ bool has_same_fw_meta(const Tensor& base, const Tensor& other) {
 
 } // namespace impl
 
+namespace {
+
+std::shared_ptr<Node> get_or_create_grad_accumulator(const Tensor& t,
+                                                     AutogradMeta* meta) {
+    std::lock_guard<std::mutex> lock(meta->mutex());
+    std::shared_ptr<Node> acc = meta->grad_accumulator();
+    if (!acc) {
+        acc = std::make_shared<AccumulateGrad>(t);
+        meta->set_grad_accumulator(acc);
+    }
+    return acc;
+}
+
+} // namespace
+
 void AutogradMeta::accum_grad(const tensorplay::Tensor& grad) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool grad_mode = GradMode::is_enabled();
+    const bool incoming_sparse = grad.is_sparse();
+    const bool incoming_compressed = grad.is_sparse_compressed();
+    const bool incoming_nested =
+        grad.unsafeGetTensorImpl() && grad.unsafeGetTensorImpl()->is_nested();
+
     if (!grad_.defined()) {
         // The first gradient is kept as-is only when the caller's handle is
         // its sole holder and no second-order graph is being recorded.  A
         // gradient that fans out (an addend's gradient reaching two leaves,
         // or a leaf and a buffered interior node) is deep-copied, so later
         // in-place updates of this slot or of the other holder stay private.
-        if (grad.is_sparse() && !grad.is_sparse_compressed()) {
-            grad_ = GradMode::is_enabled() ? grad.clone() : grad;
-        } else if (!GradMode::is_enabled() &&
+        if (incoming_nested) {
+            if (!grad_mode && grad.impl().use_count() <= 1) {
+                grad_ = grad;
+            } else {
+                grad_ = grad.to(grad.dtype(), /*non_blocking=*/false, /*copy=*/true);
+            }
+        } else if (incoming_sparse) {
+            if (!grad_mode && !incoming_compressed && grad.impl().use_count() <= 1) {
+                grad_ = grad;
+            } else {
+                grad_ = grad_mode ? ops::clone(grad) : grad.clone();
+            }
+        } else if (!grad_mode &&
                    grad.impl().use_count() <= 1 &&
                    (!grad.unsafeGetTensorImpl()->has_storage() ||
                     grad.unsafeGetTensorImpl()->storage().use_count() <= 1)) {
             grad_ = grad;
         } else {
-            grad_ = grad.clone();
+            grad_ = grad_mode ? ops::clone(grad) : grad.clone();
         }
-    } else if (grad_.is_sparse() && grad.is_sparse() &&
-               !grad_.is_sparse_compressed() && !grad.is_sparse_compressed()) {
+        return;
+    }
+
+    const bool existing_sparse = grad_.is_sparse();
+    const bool existing_compressed = grad_.is_sparse_compressed();
+    const bool existing_coo = existing_sparse && !existing_compressed;
+    const bool incoming_coo = incoming_sparse && !incoming_compressed;
+
+    if (existing_coo && incoming_coo) {
         grad_ = ops::sparse_add(grad_, grad);
-    } else if (!GradMode::is_enabled()) {
+    } else if (existing_sparse && incoming_sparse) {
+        // At least one operand is in a compressed sparse layout (CSR/CSC/BSR/BSC).
+        // Materialize safely to dense so accumulation never invokes unsupported
+        // in-place compressed addition.
+        if (!grad_mode) {
+            if (existing_compressed && incoming_coo) {
+                Tensor dense_sum = grad_.to_dense();
+                dense_sum += grad;
+                grad_ = std::move(dense_sum);
+            } else if (existing_coo && incoming_compressed) {
+                Tensor dense_sum = grad.to_dense();
+                dense_sum += grad_;
+                grad_ = std::move(dense_sum);
+            } else {
+                Tensor dense_sum = grad_.to_dense();
+                dense_sum += grad.to_dense();
+                grad_ = std::move(dense_sum);
+            }
+        } else {
+            grad_ = ops::add(ops::to_dense(grad_), ops::to_dense(grad));
+        }
+    } else if (existing_sparse) {
+        // Sparse existing grad + dense incoming grad: result is dense and
+        // computed out-of-place without mutating either operand.
+        if (!grad_mode) {
+            grad_ = grad + grad_.to_dense();
+        } else {
+            grad_ = ops::add(grad, ops::to_dense(grad_));
+        }
+    } else if (incoming_sparse) {
+        // Dense existing grad + sparse incoming grad.
+        if (!grad_mode) {
+            if (incoming_compressed) {
+                grad_ += grad.to_dense();
+            } else {
+                grad_ += grad;
+            }
+        } else {
+            grad_ = ops::add(grad_, ops::to_dense(grad));
+        }
+    } else if (!grad_mode) {
         // First-order accumulation keeps the stored tensor's identity:
         // handles to `.grad` taken earlier observe the running sum.
         grad_ += grad;
     } else {
-        grad_ = grad_ + grad;
+        grad_ = ops::add(grad_, grad);
     }
 }
 
@@ -787,11 +867,7 @@ std::vector<Edge> collect_next_edges(const Tensor& t) {
             if (meta) {
                 // Hold a strong reference locally: the graph edge becomes its
                 // owner, while the tensor only keeps a weak cache reference.
-                std::shared_ptr<Node> acc = meta->grad_accumulator();
-                if (!acc) {
-                    acc = std::make_shared<AccumulateGrad>(t);
-                    meta->set_grad_accumulator(acc);
-                }
+                std::shared_ptr<Node> acc = get_or_create_grad_accumulator(t, meta);
                 Edge edge(std::move(acc), 0, std::move(shape));
                 fill_metadata(edge);
                 edges.push_back(std::move(edge));
@@ -866,11 +942,7 @@ void backward(const std::vector<Tensor>& tensors, const std::vector<Tensor>& gra
             // Leaf node
             auto* meta = impl::get_autograd_meta(tensor);
             if (meta) {
-                std::shared_ptr<Node> acc = meta->grad_accumulator();
-                if (!acc) {
-                    acc = std::make_shared<AccumulateGrad>(tensor);
-                    meta->set_grad_accumulator(acc);
-                }
+                std::shared_ptr<Node> acc = get_or_create_grad_accumulator(tensor, meta);
                 roots.emplace_back(std::move(acc), 0);
             }
         }
@@ -889,11 +961,7 @@ void backward(const std::vector<Tensor>& tensors, const std::vector<Tensor>& gra
             impl::retain_grad(input);
             output_edges.emplace_back(fn, impl::output_nr(input));
         } else if (auto* meta = impl::get_autograd_meta(input)) {
-            std::shared_ptr<Node> acc = meta->grad_accumulator();
-            if (!acc) {
-                acc = std::make_shared<AccumulateGrad>(input);
-                meta->set_grad_accumulator(acc);
-            }
+            std::shared_ptr<Node> acc = get_or_create_grad_accumulator(input, meta);
             output_edges.emplace_back(std::move(acc), 0);
         } else {
             TP_THROW(RuntimeError, "Could not determine gradient edge for input");
@@ -950,11 +1018,7 @@ std::vector<Tensor> grad(
             // Leaf
             auto* meta = impl::get_autograd_meta(output);
             if (meta) {
-                std::shared_ptr<Node> acc = meta->grad_accumulator();
-                if (!acc) {
-                    acc = std::make_shared<AccumulateGrad>(output);
-                    meta->set_grad_accumulator(acc);
-                }
+                std::shared_ptr<Node> acc = get_or_create_grad_accumulator(output, meta);
                 roots.emplace_back(std::move(acc), 0);
             }
         }
@@ -977,11 +1041,7 @@ std::vector<Tensor> grad(
             // Leaf
             auto* meta = impl::get_autograd_meta(input);
             if (meta) {
-                std::shared_ptr<Node> acc = meta->grad_accumulator();
-                if (!acc) {
-                    acc = std::make_shared<AccumulateGrad>(input);
-                    meta->set_grad_accumulator(acc);
-                }
+                std::shared_ptr<Node> acc = get_or_create_grad_accumulator(input, meta);
                 edge = Edge(std::move(acc), 0);
             }
         }

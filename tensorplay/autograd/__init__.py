@@ -30,6 +30,7 @@ from .graph import (
     saved_tensor_hooks as saved_tensors_hooks,
 )
 from . import forward_ad
+from . import _compiled_autograd as compiled_autograd
 from .._C._autograd import (
     backward as _backward,
     grad as _grad,
@@ -53,6 +54,7 @@ __all__ = [
     "inference_mode",
     "no_grad",
     "set_grad_enabled",
+    "compiled_autograd",
     "saved_tensors_hooks",
     "save_on_cpu",
     # inference mode

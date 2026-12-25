@@ -1993,9 +1993,11 @@ PYBIND11_MODULE(_C, m) {
             }
             // FLOP estimate for the aggregation view: computed here (once
             // per event, off the hot path) from the already-captured input
-            // shapes; 0 when shapes are absent or the op is not covered.
+            // shapes, dtypes, and output byte volume; 0 when shapes are
+            // absent or the op is not covered.
             const int64_t flops =
-                e.shapes ? tensorplay::prof::estimate_flops(e.name, *e.shapes)
+                e.shapes ? tensorplay::prof::estimate_flops(
+                               e.name, *e.shapes, e.dtypes.get(), e.out_bytes)
                          : 0;
             out_ops.append(py::make_tuple(
                 std::string(e.name), char(e.kind), e.start_ns, e.end_ns,
@@ -2033,6 +2035,17 @@ PYBIND11_MODULE(_C, m) {
     m.def("_profiler_user_end", []() {
         tensorplay::prof::user_span_end();
     });
+    m.def("_profiler_estimate_flops",
+          [](const std::string& name,
+             const tensorplay::prof::ShapeVec& shapes,
+             const std::optional<tensorplay::prof::DtypeVec>& dtypes,
+             int64_t out_bytes) {
+              return tensorplay::prof::estimate_flops(
+                  name.c_str(), shapes,
+                  dtypes.has_value() ? &(*dtypes) : nullptr, out_bytes);
+          },
+          py::arg("name"), py::arg("shapes"),
+          py::arg("dtypes") = py::none(), py::arg("out_bytes") = -1);
     // On-demand capture of the caller's Python frames, for a caller that wants
     // a call site recorded outside a profiling session -- the same walk the
     // session hook does, asked for directly.

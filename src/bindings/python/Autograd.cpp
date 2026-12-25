@@ -1368,6 +1368,7 @@ struct SavedFunctionValues {
         tensorplay::tpx::SavedVariable value;
         std::optional<uint32_t> output_nr;
         tensorplay::tpx::Edge input_edge;
+        bool is_leaf = false;
     };
 
     std::weak_ptr<tensorplay::tpx::Node> owner;
@@ -1393,9 +1394,27 @@ struct SavedFunctionValues {
                     tensorplay::tpx::impl::set_fw_grad(value, tangent, lvl, false);
                 }
             } else if (value.defined() && slot.input_edge.is_valid()) {
+                std::vector<std::pair<uint64_t, Tensor>> tangents;
+                if (tensorplay::tpx::ForwardADLevel::has_any_level()) {
+                    for (uint64_t lvl : tensorplay::tpx::ForwardADLevel::active_levels()) {
+                        const Tensor t = tensorplay::tpx::impl::fw_grad(value, lvl);
+                        if (t.defined()) tangents.emplace_back(lvl, t);
+                    }
+                }
                 value = value.detach();
-                tensorplay::tpx::impl::set_grad_fn(
-                    value, slot.input_edge.function, slot.input_edge.input_nr);
+                if (slot.is_leaf ||
+                    dynamic_cast<tensorplay::tpx::AccumulateGrad*>(
+                        slot.input_edge.function.get()) != nullptr) {
+                    tensorplay::tpx::impl::set_requires_grad(value, true);
+                    tensorplay::tpx::impl::set_grad_accumulator(
+                        value, slot.input_edge.function);
+                } else {
+                    tensorplay::tpx::impl::set_grad_fn(
+                        value, slot.input_edge.function, slot.input_edge.input_nr);
+                }
+                for (const auto& [lvl, tangent] : tangents) {
+                    tensorplay::tpx::impl::set_fw_grad(value, tangent, lvl, false);
+                }
             }
             if (value.defined()) {
                 PyObject* wrapped = tensorplay::python_c::tpx_py_wrap(value);
@@ -1465,6 +1484,7 @@ public:
             if (is_output) {
                 slot.output_nr = tensorplay::tpx::impl::output_nr(tensor);
             } else if (python_hooks && tensor.requires_grad()) {
+                slot.is_leaf = tensorplay::tpx::impl::is_leaf(tensor);
                 auto edges = tensorplay::tpx::collect_next_edges(tensor);
                 if (!edges.empty()) slot.input_edge = std::move(edges.front());
             }
@@ -1942,7 +1962,24 @@ void init_autograd(py::module_& m) {
                 return std::nullopt;
             }
             return acc->value_;
-        });
+        })
+        .def("collect_saved_tensors", [](const tensorplay::tpx::Node& self) {
+            std::vector<tensorplay::tpx::Tensor> out;
+            self.collect_saved_tensors(out);
+            return out;
+        })
+        .def("saved_attributes_hash", &tensorplay::tpx::Node::saved_attributes_hash)
+        .def("has_hooks", &tensorplay::tpx::Node::has_hooks)
+        .def("release_variables", &tensorplay::tpx::Node::release_variables)
+        .def("_accumulate_grad", [](tensorplay::tpx::Node& self, const Tensor& grad) {
+            auto* acc = dynamic_cast<tensorplay::tpx::AccumulateGrad*>(&self);
+            if (acc == nullptr) {
+                throw std::runtime_error("_accumulate_grad requires an AccumulateGrad node");
+            }
+            tensorplay::tpx::variable_list inputs;
+            inputs.push_back(grad);
+            acc->apply(std::move(inputs));
+        }, py::arg("grad"));
 
     py::module_ autograd = m.def_submodule("_autograd", "Autograd mechanism");
 
@@ -2885,6 +2922,125 @@ void init_autograd(py::module_& m) {
         "retain_graph"_a = py::none(), "create_graph"_a = false,
         "target_nodes"_a = std::vector<std::shared_ptr<tensorplay::tpx::Node>>{},
         "target_output_nrs"_a = std::vector<uint32_t>{});
+
+    autograd.def(
+        "_set_compiled_autograd_hook",
+        [](py::object hook) {
+            if (hook.is_none()) {
+                tensorplay::tpx::Engine::set_compiled_autograd_hook(nullptr);
+                return;
+            }
+            if (!PyCallable_Check(hook.ptr())) {
+                throw py::type_error("compiled autograd hook must be callable or None");
+            }
+            auto hook_ref = retain_pyobject(hook);
+            tensorplay::tpx::Engine::set_compiled_autograd_hook(
+                [hook_ref = std::move(hook_ref)](
+                    const tensorplay::tpx::edge_list& roots,
+                    const tensorplay::tpx::variable_list& inputs,
+                    bool keep_graph,
+                    bool create_graph,
+                    bool accumulate_grad,
+                    const tensorplay::tpx::edge_list& outputs)
+                    -> tensorplay::tpx::variable_list {
+                    py::gil_scoped_acquire gil;
+                    py::list root_nodes(roots.size());
+                    py::list root_nrs(roots.size());
+                    for (size_t i = 0; i < roots.size(); ++i) {
+                        root_nodes[i] = roots[i].function
+                            ? py::cast(roots[i].function) : py::none();
+                        root_nrs[i] = py::int_(roots[i].input_nr);
+                    }
+                    py::list py_inputs(inputs.size());
+                    for (size_t i = 0; i < inputs.size(); ++i) {
+                        py_inputs[i] = inputs[i].defined()
+                            ? py::cast(inputs[i]) : py::none();
+                    }
+                    py::list out_nodes(outputs.size());
+                    py::list out_nrs(outputs.size());
+                    for (size_t i = 0; i < outputs.size(); ++i) {
+                        out_nodes[i] = outputs[i].function
+                            ? py::cast(outputs[i].function) : py::none();
+                        out_nrs[i] = py::int_(outputs[i].input_nr);
+                    }
+                    py::object res = borrow_pyobject(hook_ref)(
+                        root_nodes, root_nrs, py_inputs,
+                        keep_graph, create_graph, accumulate_grad,
+                        out_nodes, out_nrs);
+                    tensorplay::tpx::variable_list captured;
+                    if (!res.is_none()) {
+                        py::sequence seq = res.cast<py::sequence>();
+                        captured.reserve(seq.size());
+                        for (py::handle item : seq) {
+                            captured.push_back(
+                                item.is_none() ? Tensor() : py::cast<Tensor>(item));
+                        }
+                    }
+                    return captured;
+                });
+        },
+        "hook"_a.none());
+
+    autograd.def("_has_compiled_autograd_hook",
+                 &tensorplay::tpx::Engine::has_compiled_autograd_hook);
+
+    autograd.def(
+        "_execute_eager_bypass",
+        [](const std::vector<std::shared_ptr<tensorplay::tpx::Node>>& root_nodes,
+           const std::vector<uint32_t>& root_input_nrs,
+           const std::vector<std::optional<Tensor>>& grad_outputs,
+           bool keep_graph,
+           bool create_graph,
+           bool accumulate_grad,
+           const std::vector<std::shared_ptr<tensorplay::tpx::Node>>& output_nodes,
+           const std::vector<uint32_t>& output_input_nrs) {
+            if (root_nodes.size() != root_input_nrs.size() ||
+                root_nodes.size() != grad_outputs.size()) {
+                throw std::runtime_error(
+                    "_execute_eager_bypass: root nodes, output indices, and grad_outputs must have the same length");
+            }
+            if (output_nodes.size() != output_input_nrs.size()) {
+                throw std::runtime_error(
+                    "_execute_eager_bypass: output nodes and output indices must have the same length");
+            }
+            tensorplay::tpx::edge_list roots;
+            roots.reserve(root_nodes.size());
+            tensorplay::tpx::variable_list root_grads;
+            root_grads.reserve(grad_outputs.size());
+            for (size_t i = 0; i < root_nodes.size(); ++i) {
+                if (!root_nodes[i]) {
+                    throw std::runtime_error("root node must not be None");
+                }
+                roots.emplace_back(root_nodes[i], root_input_nrs[i]);
+                root_grads.push_back(
+                    grad_outputs[i].has_value() ? *grad_outputs[i] : Tensor());
+            }
+            tensorplay::tpx::edge_list targets;
+            targets.reserve(output_nodes.size());
+            for (size_t i = 0; i < output_nodes.size(); ++i) {
+                if (!output_nodes[i]) {
+                    throw std::runtime_error("output node must not be None");
+                }
+                targets.emplace_back(output_nodes[i], output_input_nrs[i]);
+            }
+            tensorplay::tpx::variable_list captured;
+            {
+                py::gil_scoped_release release;
+                captured = tensorplay::tpx::Engine::get_default_engine()
+                    .execute_eager_bypass(
+                        roots, root_grads, keep_graph, create_graph,
+                        accumulate_grad, targets);
+            }
+            py::list result(captured.size());
+            for (size_t i = 0; i < captured.size(); ++i) {
+                result[i] = captured[i].defined()
+                    ? py::cast(std::move(captured[i])) : py::none();
+            }
+            return result;
+        },
+        "root_nodes"_a, "root_input_nrs"_a, "grad_outputs"_a,
+        "keep_graph"_a, "create_graph"_a, "accumulate_grad"_a,
+        "output_nodes"_a, "output_input_nrs"_a);
 
     autograd.def("is_grad_enabled", &tensorplay::tpx::GradMode::is_enabled);
     autograd.def("set_grad_enabled", &tensorplay::tpx::GradMode::set_enabled);

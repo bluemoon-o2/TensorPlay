@@ -2,7 +2,7 @@
 #define TENSORPLAY_PLAY_C_API_H
 
 /*
- * TensorPlay .play Zero-Python Native Runtime C ABI (v1.0)
+ * TensorPlay .play Zero-Python Native Runtime C ABI (v1.1)
  *
  * Self-contained C11 interface for loading and executing .play universal
  * executable model binaries directly from C, C++, Rust, Go, or embedded
@@ -20,7 +20,7 @@
 #include <stdint.h>
 
 #define TP_PLAY_ABI_VERSION_MAJOR 1u
-#define TP_PLAY_ABI_VERSION_MINOR 0u
+#define TP_PLAY_ABI_VERSION_MINOR 1u
 
 #if defined(TP_STATIC_BUILD)
     #define TP_PLAY_API
@@ -117,17 +117,40 @@ TP_PLAY_API TP_PlayStatus tp_play_open(const char* path,
                                        const TP_PlayOpenOptions* opts,
                                        TP_PlayHandle* out_handle);
 
+/* Open a .play image directly from an in-memory buffer. The runtime owns a
+ * private copy of the bytes, so the caller may free `data` after return. */
+TP_PLAY_API TP_PlayStatus tp_play_open_from_memory(const void* data,
+                                                   size_t size,
+                                                   const TP_PlayOpenOptions* opts,
+                                                   TP_PlayHandle* out_handle);
+
 /* Query loaded model and target metadata. */
 TP_PLAY_API TP_PlayStatus tp_play_get_info(TP_PlayHandle handle,
                                            TP_PlayInfo* out_info);
 
-/* Query input/output slot descriptors (0 <= index < num_inputs / num_outputs). */
+/* Query input/output slot descriptors (0 <= index < num_inputs / num_outputs).
+ * Dynamic dimensions are reported as -1 in `sizes`/`strides` and `nbytes`. */
 TP_PLAY_API TP_PlayStatus tp_play_get_input_slot(TP_PlayHandle handle,
                                                  int32_t index,
                                                  TP_PlaySlotInfo* out_slot);
 TP_PLAY_API TP_PlayStatus tp_play_get_output_slot(TP_PlayHandle handle,
                                                   int32_t index,
                                                   TP_PlaySlotInfo* out_slot);
+
+/* Query symbolic size variable metadata (0 for static-shape models). */
+TP_PLAY_API TP_PlayStatus tp_play_get_num_sizevars(TP_PlayHandle handle,
+                                                   int32_t* out_num_sizevars);
+TP_PLAY_API TP_PlayStatus tp_play_get_sizevar_name(TP_PlayHandle handle,
+                                                   int32_t index,
+                                                   const char** out_name);
+
+/* Evaluate concrete output slot dimensions, strides, and byte size for a
+ * given `sizevars` assignment (length = num_sizevars; may be NULL for static
+ * models). */
+TP_PLAY_API TP_PlayStatus tp_play_query_output_slot(TP_PlayHandle handle,
+                                                    int32_t index,
+                                                    const int64_t* sizevars,
+                                                    TP_PlaySlotInfo* out_slot);
 
 /* Hot-swap live constant buffer pointers (device pointers for CUDA, host for CPU). */
 TP_PLAY_API TP_PlayStatus tp_play_set_constants(TP_PlayHandle handle,

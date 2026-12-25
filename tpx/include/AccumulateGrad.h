@@ -60,49 +60,58 @@ struct AccumulateGrad : public Node {
                 value_.device().toString() + " (param) and " + grad.device().toString() + " (grad)!");
         }
 
-        const auto& param_sizes = value_.impl()->sizes();
-        // Shape mismatch check without materializing either shape into a
-        // heap vector (this node runs once per leaf per backward).
-        const size_t p_dim = param_sizes.size();
-        bool same_shape = grad.dim() == static_cast<int64_t>(p_dim);
-        if (same_shape) {
-            for (size_t i = 0; i < p_dim; ++i) {
-                if (grad.size(i) != param_sizes[i]) {
-                    same_shape = false;
-                    break;
-                }
-            }
-        }
+        const bool grad_sparse = grad.is_sparse();
+        const bool grad_nested = grad.impl() && grad.impl()->is_nested();
+        const bool value_sparse = value_.is_sparse();
+        const bool value_nested = value_.impl() && value_.impl()->is_nested();
+        const bool dense_grad = !grad_sparse && !grad_nested;
+        const bool dense_value = !value_sparse && !value_nested;
 
-        if (!same_shape) {
-            const int64_t g_dim = grad.dim();
-            std::vector<int64_t> g_sizes(g_dim);
-            for (int64_t i = 0; i < g_dim; ++i) {
-                g_sizes[static_cast<size_t>(i)] = grad.size(i);
-            }
-            int64_t p_dim_signed = static_cast<int64_t>(p_dim);
-
-            if (g_dim >= p_dim_signed) {
-                std::vector<int64_t> reduce_dims;
-                int64_t dim_diff = g_dim - p_dim_signed;
-
-                // 1. Reduce extra leading dimensions
-                for (int64_t i = 0; i < dim_diff; ++i) {
-                    reduce_dims.push_back(i);
-                }
-
-                // 2. Reduce broadcasted dimensions
-                for (int64_t i = 0; i < p_dim_signed; ++i) {
-                    if (param_sizes[i] == 1 && g_sizes[i + dim_diff] > 1) {
-                        reduce_dims.push_back(i + dim_diff);
+        if (dense_grad && dense_value) {
+            const auto& param_sizes = value_.impl()->sizes();
+            // Shape mismatch check without materializing either shape into a
+            // heap vector (this node runs once per leaf per backward).
+            const size_t p_dim = param_sizes.size();
+            bool same_shape = grad.dim() == static_cast<int64_t>(p_dim);
+            if (same_shape) {
+                for (size_t i = 0; i < p_dim; ++i) {
+                    if (grad.size(i) != param_sizes[i]) {
+                        same_shape = false;
+                        break;
                     }
                 }
+            }
 
-                if (!reduce_dims.empty()) {
-                    // Sum reduction
-                    grad = ops::sum(grad, reduce_dims, false);
-                    // Reshape to ensure correct output shape (e.g. restoring dims of size 1)
-                    grad = ops::reshape(grad, param_sizes);
+            if (!same_shape) {
+                const int64_t g_dim = grad.dim();
+                std::vector<int64_t> g_sizes(g_dim);
+                for (int64_t i = 0; i < g_dim; ++i) {
+                    g_sizes[static_cast<size_t>(i)] = grad.size(i);
+                }
+                int64_t p_dim_signed = static_cast<int64_t>(p_dim);
+
+                if (g_dim >= p_dim_signed) {
+                    std::vector<int64_t> reduce_dims;
+                    int64_t dim_diff = g_dim - p_dim_signed;
+
+                    // 1. Reduce extra leading dimensions
+                    for (int64_t i = 0; i < dim_diff; ++i) {
+                        reduce_dims.push_back(i);
+                    }
+
+                    // 2. Reduce broadcasted dimensions
+                    for (int64_t i = 0; i < p_dim_signed; ++i) {
+                        if (param_sizes[i] == 1 && g_sizes[i + dim_diff] > 1) {
+                            reduce_dims.push_back(i + dim_diff);
+                        }
+                    }
+
+                    if (!reduce_dims.empty()) {
+                        // Sum reduction
+                        grad = ops::sum(grad, reduce_dims, false);
+                        // Reshape to ensure correct output shape (e.g. restoring dims of size 1)
+                        grad = ops::reshape(grad, param_sizes);
+                    }
                 }
             }
         }
@@ -110,21 +119,25 @@ struct AccumulateGrad : public Node {
         if (auto* meta = impl::get_autograd_meta(value_)) {
             // Gradient layout rule: a densely stored parameter stashes its
             // grad in the parameter's own canonical layout, so a channels-last
-            // chain keeps grads repack-free end to end; every other parameter
-            // materializes the grad row-major (foreach optimizers, .numpy()
-            // and Reducer-style consumers rely on dense storage).
-            const bool param_cl = value_.is_contiguous(MemoryFormat::ChannelsLast);
-            const bool param_cl3d = value_.is_contiguous(MemoryFormat::ChannelsLast3d);
-            if (param_cl) {
-                if (!grad.is_contiguous(MemoryFormat::ChannelsLast)) {
-                    grad = detail::contiguous_impl(grad, static_cast<int64_t>(MemoryFormat::ChannelsLast));
+            // chain keeps grads repack-free end to end; every other dense
+            // gradient materializes row-major (foreach optimizers, .numpy()
+            // and Reducer-style consumers rely on dense storage). Sparse and
+            // nested gradients preserve their layout without forcing dense
+            // contiguity.
+            if (dense_grad) {
+                const bool param_cl = dense_value && value_.is_contiguous(MemoryFormat::ChannelsLast);
+                const bool param_cl3d = dense_value && value_.is_contiguous(MemoryFormat::ChannelsLast3d);
+                if (param_cl) {
+                    if (!grad.is_contiguous(MemoryFormat::ChannelsLast)) {
+                        grad = ::tensorplay::detail::contiguous_impl(grad, static_cast<int64_t>(MemoryFormat::ChannelsLast));
+                    }
+                } else if (param_cl3d) {
+                    if (!grad.is_contiguous(MemoryFormat::ChannelsLast3d)) {
+                        grad = ::tensorplay::detail::contiguous_impl(grad, static_cast<int64_t>(MemoryFormat::ChannelsLast3d));
+                    }
+                } else if (!grad.is_contiguous()) {
+                    grad = grad.contiguous();
                 }
-            } else if (param_cl3d) {
-                if (!grad.is_contiguous(MemoryFormat::ChannelsLast3d)) {
-                    grad = detail::contiguous_impl(grad, static_cast<int64_t>(MemoryFormat::ChannelsLast3d));
-                }
-            } else if (!grad.is_contiguous()) {
-                grad = grad.contiguous();
             }
             meta->accum_grad(grad);
             for (const auto& hook : meta->post_acc_grad_hooks()) {

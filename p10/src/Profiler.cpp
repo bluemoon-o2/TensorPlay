@@ -1,4 +1,5 @@
 #include "Profiler.h"
+#include "DType.h"
 
 #include <algorithm>
 #include <chrono>
@@ -442,13 +443,9 @@ TENSORPLAY_API std::string site_string(uint32_t id) {
 // ---- Op-level FLOP estimation ----------------------------------------------
 // Runs once per collected event at session stop (inside the binding's batch
 // conversion), never on the dispatch hot path.  A multiply-accumulate pair
-// counts as two operations.  Only operand shapes are available -- op
-// attributes are not captured -- so:
-//   * convolution assumes stride 1 / padding 0 / dilation 1;
-//   * ops whose arithmetic depends on non-captured attributes (einsum's
-//     equation) return 0;
-//   * ops that decompose into counted primitives (linear -> addmm) return 0
-//     so per-session totals never double count.
+// counts as two operations.  When output volume (`out_bytes`) and input
+// dtypes are available, convolution uses the exact output element count so
+// strided, dilated, and valid-padded convolutions report exact FLOPs.
 // Event names may carry an overload suffix ("mm.Tensor"); matching keys on
 // the base spelling.
 
@@ -505,20 +502,98 @@ int64_t flops_matmul(const ShapeVec& shapes) {
            b[b.size() - 1];
 }
 
-int64_t flops_conv(const ShapeVec& shapes) {
-    // Input [N, C, *D_in], weight [Cout, C/groups, *k]; output spatial size
-    // approximated by the input's (stride 1 / padding 0 / dilation 1).
+int64_t flops_linear(const ShapeVec& shapes) {
     const auto& inp = shapes[0];
     const auto& weight = shapes[1];
-    if (inp.size() < 3 || weight.size() < 3) return 0;
-    return 2 * inp[0] * weight[0] * flops_prod_from(inp, 2) * weight[1] *
-           flops_prod_from(weight, 2);
+    if (inp.empty() || weight.empty()) return 0;
+    const int64_t k = inp.back();
+    const int64_t m = flops_batch_prefix(inp, inp.size() - 1);
+    if (weight.size() == 1) {
+        return 2 * m * k;
+    }
+    if (weight.size() == 2) {
+        return 2 * m * weight[0] * k;
+    }
+    return 0;
+}
+
+int64_t flops_grouped_mm(const ShapeVec& shapes) {
+    const auto& a = shapes[0];
+    const auto& b = shapes[1];
+    if (a.size() == 2 && b.size() == 3) {
+        // [M_total, K] x [G, K, N] -> [M_total, N]
+        return 2 * a[0] * a[1] * b[2];
+    }
+    if (a.size() == 3 && b.size() == 2) {
+        // [G, M, K] x [K, N_total] -> [M, N_total]
+        return 2 * a[1] * a[2] * b[1];
+    }
+    if (a.size() == 2 && b.size() == 2) {
+        // [M, K_total] x [K_total, N] -> [G, M, N]
+        return 2 * a[0] * a[1] * b[1];
+    }
+    if (a.size() == 3 && b.size() == 3) {
+        // [G, M, K] x [G, K, N] -> [G, M, N]
+        return 2 * a[0] * a[1] * a[2] * b[2];
+    }
+    return 0;
+}
+
+int64_t flops_conv(const ShapeVec& shapes, const DtypeVec* dtypes,
+                   int64_t out_bytes) {
+    // Input [N, C_in, *D_in] (or unbatched [C_in, *D_in]),
+    // weight [C_out, C_in/groups, *K].
+    const auto& inp = shapes[0];
+    const auto& weight = shapes[1];
+    if (weight.size() < 3 || inp.size() < 2) return 0;
+    const int64_t kernel_macs_per_out = weight[1] * flops_prod_from(weight, 2);
+    if (out_bytes >= 0 && dtypes != nullptr && !dtypes->empty()) {
+        const size_t elem_size = elementSize(static_cast<DType>((*dtypes)[0]));
+        if (elem_size > 0) {
+            const int64_t out_numel = out_bytes / static_cast<int64_t>(elem_size);
+            return 2 * out_numel * kernel_macs_per_out;
+        }
+    }
+    // Fallback when output byte volume or dtype was not captured.
+    if (inp.size() < 3) return 0;
+    return 2 * inp[0] * weight[0] * flops_prod_from(inp, 2) *
+           kernel_macs_per_out;
+}
+
+int64_t flops_sdpa(const ShapeVec& shapes, bool bshd) {
+    if (shapes.size() < 3) return 0;
+    const auto& q = shapes[0];
+    const auto& k = shapes[1];
+    const auto& v = shapes[2];
+    if (bshd) {
+        // 4D [B, S, H, D] layout (_flash_attention_forward,
+        // _efficient_attention_forward).
+        if (q.size() != 4 || k.size() != 4 || v.size() != 4) return 0;
+        const int64_t b = std::max(q[0], k[0]);
+        const int64_t s_q = q[1];
+        const int64_t h_q = std::max(q[2], k[2]);
+        const int64_t d_qk = q[3];
+        const int64_t s_k = k[1];
+        const int64_t d_v = v[3];
+        return 2 * b * h_q * s_q * s_k * (d_qk + d_v);
+    }
+    // General [..., S, D] / 4D [B, H, S, D] layout (supports GQA via head
+    // broadcasting on leading dimensions).
+    if (q.size() < 2 || k.size() < 2 || v.size() < 2) return 0;
+    const int64_t bh = flops_batch_dims(q, k);
+    const int64_t s_q = q[q.size() - 2];
+    const int64_t d_qk = q[q.size() - 1];
+    const int64_t s_k = k[k.size() - 2];
+    const int64_t d_v = v[v.size() - 1];
+    return 2 * bh * s_q * s_k * (d_qk + d_v);
 }
 
 } // namespace
 
 TENSORPLAY_API int64_t estimate_flops(const char* name,
-                                      const ShapeVec& shapes) {
+                                      const ShapeVec& shapes,
+                                      const DtypeVec* dtypes,
+                                      int64_t out_bytes) {
     if (name == nullptr || shapes.size() < 2) return 0;
     const char* dot = std::strchr(name, '.');
     const std::string base(name, dot ? static_cast<size_t>(dot - name)
@@ -526,7 +601,7 @@ TENSORPLAY_API int64_t estimate_flops(const char* name,
     const auto& s0 = shapes[0];
     const auto& s1 = shapes[1];
 
-    if (base == "mm") {
+    if (base == "mm" || base == "_scaled_mm" || base == "_scaled_mm_v2") {
         if (s0.size() < 2 || s1.empty()) return 0;
         return 2 * s0[s0.size() - 2] * s0[s0.size() - 1] * s1[s1.size() - 1];
     }
@@ -554,10 +629,33 @@ TENSORPLAY_API int64_t estimate_flops(const char* name,
     if (base == "matmul") {
         return flops_matmul(shapes);
     }
-    if (base == "conv1d" || base == "conv2d" || base == "conv3d") {
-        return flops_conv(shapes);
+    if (base == "linear") {
+        return flops_linear(shapes);
+    }
+    if (base == "grouped_mm" || base == "_grouped_mm") {
+        return flops_grouped_mm(shapes);
+    }
+    if (base == "conv1d" || base == "conv2d" || base == "conv3d" ||
+        base == "convolution") {
+        return flops_conv(shapes, dtypes, out_bytes);
+    }
+    if (base == "scaled_dot_product_attention" ||
+        base == "_scaled_dot_product_attention_with_lse" ||
+        base == "_scaled_dot_product_flash_attention" ||
+        base == "_scaled_dot_product_cudnn_attention" ||
+        base == "_scaled_dot_product_efficient_attention") {
+        return flops_sdpa(shapes, /*bshd=*/false);
+    }
+    if (base == "_flash_attention_forward" ||
+        base == "_efficient_attention_forward") {
+        return flops_sdpa(shapes, /*bshd=*/true);
     }
     return 0;
+}
+
+TENSORPLAY_API int64_t estimate_flops(const char* name,
+                                      const ShapeVec& shapes) {
+    return estimate_flops(name, shapes, nullptr, -1);
 }
 
 } // namespace prof

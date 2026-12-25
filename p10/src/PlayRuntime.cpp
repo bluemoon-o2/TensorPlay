@@ -14,6 +14,8 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -44,21 +46,22 @@ void clear_error() {
 // ---------------------------------------------------------------------------
 
 uint32_t ieee_crc32(const uint8_t* data, size_t len) {
-    static uint32_t table[256];
-    static bool initialized = false;
-    if (!initialized) {
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) {
-                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+    struct CrcTable {
+        uint32_t entries[256];
+        CrcTable() {
+            for (uint32_t i = 0; i < 256; ++i) {
+                uint32_t c = i;
+                for (int k = 0; k < 8; ++k) {
+                    c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                }
+                entries[i] = c;
             }
-            table[i] = c;
         }
-        initialized = true;
-    }
+    };
+    static const CrcTable table;
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; ++i) {
-        crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+        crc = table.entries[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
     }
     return crc ^ 0xFFFFFFFFu;
 }
@@ -406,7 +409,7 @@ struct CudaDynApi {
     CudaMallocFn cudaMalloc = nullptr;
     CudaFreeFn cudaFree = nullptr;
     CudaMemcpyFn cudaMemcpy = nullptr;
-    bool initialized = false;
+    std::once_flag init_flag;
 
     static void* resolve_sym(void* handle, const char* name) {
         void* sym = dlsym(RTLD_DEFAULT, name);
@@ -415,21 +418,21 @@ struct CudaDynApi {
     }
 
     void init() {
-        if (initialized) return;
-        initialized = true;
-        void* h_drv = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
-        void* h_rt = dlopen("libcudart.so", RTLD_LAZY | RTLD_LOCAL);
-        if (!h_rt) h_rt = dlopen("libcudart.so.13", RTLD_LAZY | RTLD_LOCAL);
-        if (!h_rt) h_rt = dlopen("libcudart.so.12", RTLD_LAZY | RTLD_LOCAL);
-        cuInit = reinterpret_cast<CuInitFn>(resolve_sym(h_drv, "cuInit"));
-        cuDeviceGetCount = reinterpret_cast<CuDeviceGetCountFn>(resolve_sym(h_drv, "cuDeviceGetCount"));
-        cuDeviceGet = reinterpret_cast<CuDeviceGetFn>(resolve_sym(h_drv, "cuDeviceGet"));
-        cuDeviceGetAttribute = reinterpret_cast<CuDeviceGetAttributeFn>(
-            resolve_sym(h_drv, "cuDeviceGetAttribute"));
-        cudaSetDevice = reinterpret_cast<CudaSetDeviceFn>(resolve_sym(h_rt, "cudaSetDevice"));
-        cudaMalloc = reinterpret_cast<CudaMallocFn>(resolve_sym(h_rt, "cudaMalloc"));
-        cudaFree = reinterpret_cast<CudaFreeFn>(resolve_sym(h_rt, "cudaFree"));
-        cudaMemcpy = reinterpret_cast<CudaMemcpyFn>(resolve_sym(h_rt, "cudaMemcpy"));
+        std::call_once(init_flag, [this]() {
+            void* h_drv = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+            void* h_rt = dlopen("libcudart.so", RTLD_LAZY | RTLD_LOCAL);
+            if (!h_rt) h_rt = dlopen("libcudart.so.13", RTLD_LAZY | RTLD_LOCAL);
+            if (!h_rt) h_rt = dlopen("libcudart.so.12", RTLD_LAZY | RTLD_LOCAL);
+            cuInit = reinterpret_cast<CuInitFn>(resolve_sym(h_drv, "cuInit"));
+            cuDeviceGetCount = reinterpret_cast<CuDeviceGetCountFn>(resolve_sym(h_drv, "cuDeviceGetCount"));
+            cuDeviceGet = reinterpret_cast<CuDeviceGetFn>(resolve_sym(h_drv, "cuDeviceGet"));
+            cuDeviceGetAttribute = reinterpret_cast<CuDeviceGetAttributeFn>(
+                resolve_sym(h_drv, "cuDeviceGetAttribute"));
+            cudaSetDevice = reinterpret_cast<CudaSetDeviceFn>(resolve_sym(h_rt, "cudaSetDevice"));
+            cudaMalloc = reinterpret_cast<CudaMallocFn>(resolve_sym(h_rt, "cudaMalloc"));
+            cudaFree = reinterpret_cast<CudaFreeFn>(resolve_sym(h_rt, "cudaFree"));
+            cudaMemcpy = reinterpret_cast<CudaMemcpyFn>(resolve_sym(h_rt, "cudaMemcpy"));
+        });
     }
 
     bool query_cuda_arch(int device_index, std::string& out_arch) {
@@ -495,6 +498,21 @@ void copy_str_field(char* dst, size_t cap, const std::string& src) {
     dst[n] = '\0';
 }
 
+std::string make_temp_workdir() {
+    const char* env_tmp = std::getenv("TMPDIR");
+    std::string base_dir =
+        (env_tmp && env_tmp[0] != '\0') ? std::string(env_tmp) : std::string("/tmp");
+    while (base_dir.size() > 1 && base_dir.back() == '/') {
+        base_dir.pop_back();
+    }
+    std::string tmpl_str = base_dir + "/tp_play_c_XXXXXX";
+    std::vector<char> tmpl(tmpl_str.begin(), tmpl_str.end());
+    tmpl.push_back('\0');
+    char* dir_cstr = mkdtemp(tmpl.data());
+    if (!dir_cstr) return {};
+    return std::string(dir_cstr);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -507,23 +525,28 @@ struct TP_PlayHandle_ {
     using SetConstantsFn = int (*)(const void* const*);
     using SetDeviceFn = int (*)(int);
     using SetKernelsDirFn = int (*)(const char*);
+    using QueryOutputShapeFn = int (*)(int, const long*, int64_t*, int64_t*, int64_t*);
 
     int fd = -1;
     void* mmap_base = MAP_FAILED;
     size_t mmap_size = 0;
+    std::vector<uint8_t> owned_buffer;
 
     std::string workdir;
     void* so_handle = nullptr;
     EntryFn entry_fn = nullptr;
     EntryStreamFn entry_stream_fn = nullptr;
     SetConstantsFn set_constants_fn = nullptr;
+    QueryOutputShapeFn query_output_shape_fn = nullptr;
 
     TP_PlayInfo info{};
     std::vector<TP_PlaySlotInfo> input_slots;
     std::vector<TP_PlaySlotInfo> output_slots;
+    std::vector<std::string> sizevar_names;
     std::vector<void*> cuda_constant_allocs;
     std::vector<const void*> active_constant_ptrs;
     bool constants_bound = false;
+    std::mutex run_mutex;
 
     ~TP_PlayHandle_() {
         if (!cuda_constant_allocs.empty()) {
@@ -612,13 +635,18 @@ TP_PlaySlotInfo parse_slot_info(const JsonValue& entry) {
         slot.itemsize = static_cast<int32_t>(it->as_int(0));
     }
     int64_t numel = 1;
+    bool has_dynamic = false;
     if (const auto* sh = entry.get("shape")) {
         if (const auto* arr = sh->as_array()) {
             slot.dim = static_cast<int32_t>(
                 std::min<size_t>(arr->size(), static_cast<size_t>(TP_PLAY_MAX_RANK)));
             for (int32_t i = 0; i < slot.dim; ++i) {
                 slot.sizes[i] = (*arr)[static_cast<size_t>(i)].as_int(0);
-                numel *= slot.sizes[i];
+                if (slot.sizes[i] < 0) {
+                    has_dynamic = true;
+                } else {
+                    numel *= slot.sizes[i];
+                }
             }
         }
     }
@@ -633,11 +661,323 @@ TP_PlaySlotInfo parse_slot_info(const JsonValue& entry) {
     }
     if (const auto* nb = entry.get("nbytes")) {
         const int64_t explicit_nb = nb->as_int(0);
-        slot.nbytes = explicit_nb > 0 ? explicit_nb : (numel * slot.itemsize);
+        slot.nbytes = explicit_nb > 0 ? explicit_nb : (has_dynamic ? -1 : numel * slot.itemsize);
     } else {
-        slot.nbytes = numel * slot.itemsize;
+        slot.nbytes = has_dynamic ? -1 : (numel * slot.itemsize);
     }
     return slot;
+}
+
+TP_PlayStatus open_play_from_buffer(
+    std::unique_ptr<TP_PlayHandle_> handle,
+    const uint8_t* base,
+    size_t total_size,
+    bool is_mmap,
+    const TP_PlayOpenOptions* opts,
+    TP_PlayHandle* out_handle) {
+    TP_PlayOpenOptions cfg{};
+    cfg.struct_size = sizeof(TP_PlayOpenOptions);
+    cfg.model_name = nullptr;
+    cfg.device_preference = TP_PLAY_DEVICE_AUTO;
+    cfg.device_index = -1;
+    cfg.verify_crc32 = 1;
+    if (opts) {
+        if (opts->struct_size < sizeof(uint32_t)) {
+            return set_error(TP_PLAY_ERR_INVALID_ARG, "invalid TP_PlayOpenOptions.struct_size");
+        }
+        const size_t copy_n = std::min<size_t>(opts->struct_size, sizeof(TP_PlayOpenOptions));
+        std::memcpy(&cfg, opts, copy_n);
+    }
+
+    if (!base || total_size < sizeof(PlayDiskHeader)) {
+        return set_error(TP_PLAY_ERR_FORMAT, ".play image is missing or smaller than 64-byte header");
+    }
+
+    PlayDiskHeader hdr{};
+    std::memcpy(&hdr, base, sizeof(PlayDiskHeader));
+    static constexpr char kMagic[8] = {'T', 'P', 'P', 'L', 'A', 'Y', '\0', '\x01'};
+    if (std::memcmp(hdr.magic, kMagic, 8) != 0) {
+        return set_error(TP_PLAY_ERR_FORMAT, "invalid .play magic header");
+    }
+    if (hdr.header_size != sizeof(PlayDiskHeader)) {
+        return set_error(TP_PLAY_ERR_FORMAT, "unsupported .play header_size");
+    }
+    if (hdr.total_file_size != total_size) {
+        return set_error(TP_PLAY_ERR_FORMAT, ".play file size mismatch (file truncated or corrupt)");
+    }
+    if (hdr.manifest_offset + hdr.manifest_size > total_size) {
+        return set_error(TP_PLAY_ERR_FORMAT, ".play manifest extends past end of file");
+    }
+
+    const uint8_t* manifest_ptr = base + hdr.manifest_offset;
+    if (cfg.verify_crc32) {
+        const uint32_t actual_crc = ieee_crc32(manifest_ptr, static_cast<size_t>(hdr.manifest_size));
+        if (actual_crc != hdr.manifest_crc32) {
+            return set_error(TP_PLAY_ERR_FORMAT, ".play manifest CRC32 mismatch");
+        }
+    }
+
+    JsonValue manifest;
+    std::string parse_err;
+    JsonParser parser(reinterpret_cast<const char*>(manifest_ptr), static_cast<size_t>(hdr.manifest_size));
+    if (!parser.parse(manifest, parse_err)) {
+        return set_error(TP_PLAY_ERR_FORMAT, "failed to parse .play manifest JSON: " + parse_err);
+    }
+    if (const auto* fmt = manifest.get("format"); !fmt || fmt->as_string() != "tensorplay-play") {
+        return set_error(TP_PLAY_ERR_FORMAT, "manifest format is not 'tensorplay-play'");
+    }
+    if (const auto* ver = manifest.get("version"); !ver || ver->as_int(-1) != 1) {
+        return set_error(TP_PLAY_ERR_FORMAT, "unsupported .play manifest version");
+    }
+
+    const JsonValue* blobs_obj = manifest.get("blobs");
+    const JsonValue* models_obj = manifest.get("models");
+    if (!blobs_obj || !blobs_obj->is_object() || !models_obj || !models_obj->is_object()) {
+        return set_error(TP_PLAY_ERR_FORMAT, "manifest missing 'blobs' or 'models' section");
+    }
+
+    std::string chosen_model = cfg.model_name ? std::string(cfg.model_name) : std::string("model");
+    const JsonValue* model_entry = models_obj->get(chosen_model);
+    if (!model_entry && !cfg.model_name && models_obj->as_object()->size() == 1) {
+        const auto& first = *models_obj->as_object()->begin();
+        chosen_model = first.first;
+        model_entry = &first.second;
+    }
+    if (!model_entry || !model_entry->is_object()) {
+        return set_error(TP_PLAY_ERR_NO_TARGET, "model not found in .play manifest: " + chosen_model);
+    }
+
+    const JsonValue* targets_val = model_entry->get("targets");
+    const auto* targets_arr = targets_val ? targets_val->as_array() : nullptr;
+    if (!targets_arr || targets_arr->empty()) {
+        return set_error(TP_PLAY_ERR_NO_TARGET, "no native compiled targets present in .play image");
+    }
+
+    const int32_t requested_dev_idx = cfg.device_index >= 0 ? cfg.device_index : 0;
+    const std::string abi = host_abi_string();
+    const std::string cpu_arch = host_cpu_arch();
+    std::string cuda_arch;
+    const bool has_cuda = (cfg.device_preference != TP_PLAY_DEVICE_CPU) &&
+                          cuda_dyn().query_cuda_arch(requested_dev_idx, cuda_arch);
+
+    const JsonValue* best_target = nullptr;
+    int best_score = -1;
+    for (const auto& t : *targets_arr) {
+        if (!t.is_object()) continue;
+        const auto* t_abi = t.get("abi");
+        if (t_abi && t_abi->as_string() != abi) continue;
+        const auto* t_dev_v = t.get("device_type");
+        const std::string t_dev = t_dev_v ? t_dev_v->as_string("cpu") : "cpu";
+        const auto* t_arch_v = t.get("arch");
+        const std::string t_arch = t_arch_v ? t_arch_v->as_string() : "";
+
+        if (cfg.device_preference == TP_PLAY_DEVICE_CPU && t_dev != "cpu") continue;
+        if (cfg.device_preference == TP_PLAY_DEVICE_CUDA && t_dev != "cuda") continue;
+        if (t_dev == "cuda") {
+            if (!has_cuda || t_arch != cuda_arch) continue;
+        }
+        int score = static_cast<int>(t.get("priority") ? t.get("priority")->as_int(50) : 50);
+        if (t_dev == "cuda" && t_arch == cuda_arch) score += 100;
+        if (t_dev == "cpu" && t_arch == cpu_arch) score += 20;
+        if (score > best_score) {
+            best_score = score;
+            best_target = &t;
+        }
+    }
+    if (!best_target) {
+        return set_error(TP_PLAY_ERR_NO_TARGET, "no compatible native target in .play for this host/device");
+    }
+
+    const bool is_cuda = best_target->get("device_type") &&
+                         best_target->get("device_type")->as_string() == "cuda";
+    const bool is_external_weights = best_target->get("external_weights") &&
+                                     best_target->get("external_weights")->as_bool(false);
+
+    // Parse target metadata JSON (slot table, sizevars, constants offsets, triton kernel count)
+    const auto* meta_digest_v = best_target->get("metadata_blob");
+    const auto* so_digest_v = best_target->get("entry_so");
+    if (!meta_digest_v || !so_digest_v) {
+        return set_error(TP_PLAY_ERR_FORMAT, "target missing metadata_blob or entry_so");
+    }
+
+    size_t meta_off = 0, meta_sz = 0;
+    std::string span_err;
+    if (!lookup_blob_span(*blobs_obj, meta_digest_v->as_string(), total_size, meta_off, meta_sz, span_err)) {
+        return set_error(TP_PLAY_ERR_FORMAT, span_err);
+    }
+    JsonValue target_meta;
+    JsonParser mparser(reinterpret_cast<const char*>(base + meta_off), meta_sz);
+    if (!mparser.parse(target_meta, parse_err)) {
+        return set_error(TP_PLAY_ERR_FORMAT, "failed to parse target metadata.json: " + parse_err);
+    }
+
+    if (const auto* sv_v = target_meta.get("sizevars")) {
+        if (const auto* sv_arr = sv_v->as_array()) {
+            handle->sizevar_names.reserve(sv_arr->size());
+            for (const auto& item : *sv_arr) {
+                handle->sizevar_names.push_back(item.as_string());
+            }
+        }
+    }
+
+    // Unpack only model.so and any CUDA .cubin kernels (never weights.bin!)
+    handle->workdir = make_temp_workdir();
+    if (handle->workdir.empty()) {
+        return set_error(TP_PLAY_ERR_IO, "mkdtemp failed for .play runtime staging");
+    }
+
+    size_t so_off = 0, so_sz = 0;
+    if (!lookup_blob_span(*blobs_obj, so_digest_v->as_string(), total_size, so_off, so_sz, span_err)) {
+        return set_error(TP_PLAY_ERR_FORMAT, span_err);
+    }
+    const std::string so_path = handle->workdir + "/model.so";
+    if (!write_bytes_to_file(so_path, base + so_off, so_sz)) {
+        return set_error(TP_PLAY_ERR_IO, "failed to stage model.so");
+    }
+
+    std::string kernels_dir;
+    int32_t num_triton = 0;
+    if (const auto* kernels_v = best_target->get("kernels")) {
+        if (const auto* kobj = kernels_v->as_object(); kobj && !kobj->empty()) {
+            kernels_dir = handle->workdir + "/kernels";
+            std::error_code ec;
+            std::filesystem::create_directories(kernels_dir, ec);
+            if (ec) {
+                return set_error(TP_PLAY_ERR_IO, "failed to create kernels directory");
+            }
+            for (const auto& [kname, kdigest_v] : *kobj) {
+                size_t koff = 0, ksz = 0;
+                if (!lookup_blob_span(*blobs_obj, kdigest_v.as_string(), total_size, koff, ksz, span_err)) {
+                    return set_error(TP_PLAY_ERR_FORMAT, span_err);
+                }
+                if (!write_bytes_to_file(kernels_dir + "/" + kname, base + koff, ksz)) {
+                    return set_error(TP_PLAY_ERR_IO, "failed to stage cubin: " + kname);
+                }
+                ++num_triton;
+            }
+        }
+    }
+
+    handle->so_handle = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!handle->so_handle) {
+        const char* dl_err = dlerror();
+        return set_error(TP_PLAY_ERR_RUNTIME, std::string("dlopen(model.so) failed: ") + (dl_err ? dl_err : ""));
+    }
+
+    handle->entry_fn = reinterpret_cast<TP_PlayHandle_::EntryFn>(dlsym(handle->so_handle, "aoti_entry"));
+    handle->entry_stream_fn = reinterpret_cast<TP_PlayHandle_::EntryStreamFn>(
+        dlsym(handle->so_handle, "aoti_entry_on_stream"));
+    handle->set_constants_fn = reinterpret_cast<TP_PlayHandle_::SetConstantsFn>(
+        dlsym(handle->so_handle, "aoti_set_constants"));
+    handle->query_output_shape_fn = reinterpret_cast<TP_PlayHandle_::QueryOutputShapeFn>(
+        dlsym(handle->so_handle, "aoti_query_output_shape"));
+    auto set_device_fn = reinterpret_cast<TP_PlayHandle_::SetDeviceFn>(
+        dlsym(handle->so_handle, "aoti_set_device"));
+    auto set_kernels_dir_fn = reinterpret_cast<TP_PlayHandle_::SetKernelsDirFn>(
+        dlsym(handle->so_handle, "aoti_set_kernels_dir"));
+
+    if (!handle->entry_fn && !handle->entry_stream_fn) {
+        return set_error(TP_PLAY_ERR_RUNTIME, "model.so missing aoti_entry symbol");
+    }
+    if (is_cuda && set_device_fn) {
+        set_device_fn(requested_dev_idx);
+    }
+    if (!kernels_dir.empty() && set_kernels_dir_fn) {
+        set_kernels_dir_fn(kernels_dir.c_str());
+    }
+
+    // Collect slot metadata and bind weights directly from .play buffer
+    size_t weights_off = 0, weights_sz = 0;
+    bool has_weights_blob = false;
+    if (const auto* wb = best_target->get("weights_blob"); wb && wb->is_string() && !wb->as_string().empty()) {
+        if (!lookup_blob_span(*blobs_obj, wb->as_string(), total_size, weights_off, weights_sz, span_err)) {
+            return set_error(TP_PLAY_ERR_FORMAT, span_err);
+        }
+        has_weights_blob = true;
+    }
+
+    int32_t num_constants = 0;
+    if (const auto* slots_v = target_meta.get("slots")) {
+        if (const auto* slots_arr = slots_v->as_array()) {
+            for (const auto& s : *slots_arr) {
+                TP_PlaySlotInfo slot = parse_slot_info(s);
+                if (slot.role == TP_PLAY_ROLE_INPUT) {
+                    handle->input_slots.push_back(slot);
+                } else if (slot.role == TP_PLAY_ROLE_OUTPUT) {
+                    handle->output_slots.push_back(slot);
+                } else if (slot.role == TP_PLAY_ROLE_CONSTANT) {
+                    ++num_constants;
+                    if (is_external_weights || !has_weights_blob) {
+                        continue;
+                    }
+                    const int64_t rel_off = s.get("offset") ? s.get("offset")->as_int(0) : 0;
+                    const int64_t nbytes = s.get("nbytes") ? s.get("nbytes")->as_int(0) : 0;
+                    if (nbytes > 0 && static_cast<size_t>(rel_off + nbytes) > weights_sz) {
+                        return set_error(TP_PLAY_ERR_FORMAT, "constant offset exceeds weights_blob size");
+                    }
+                    const uint8_t* src_ptr = base + weights_off + rel_off;
+                    if (slot.device == 1) {
+                        auto& api = cuda_dyn();
+                        api.init();
+                        if (!api.cudaMalloc || !api.cudaMemcpy) {
+                            return set_error(TP_PLAY_ERR_RUNTIME, "CUDA runtime symbols unavailable for constant upload");
+                        }
+                        if (api.cudaSetDevice) {
+                            api.cudaSetDevice(requested_dev_idx);
+                        }
+                        void* dev_ptr = nullptr;
+                        const size_t req = nbytes > 0 ? static_cast<size_t>(nbytes) : 64u;
+                        if (api.cudaMalloc(&dev_ptr, req) != 0) {
+                            return set_error(TP_PLAY_ERR_OOM, "cudaMalloc failed for .play constant");
+                        }
+                        handle->cuda_constant_allocs.push_back(dev_ptr);
+                        if (nbytes > 0) {
+                            constexpr int kHostToDevice = 1;
+                            if (api.cudaMemcpy(dev_ptr, src_ptr, static_cast<size_t>(nbytes), kHostToDevice) != 0) {
+                                return set_error(TP_PLAY_ERR_RUNTIME, "cudaMemcpy H2D failed for .play constant");
+                            }
+                        }
+                        handle->active_constant_ptrs.push_back(dev_ptr);
+                    } else {
+                        // Direct zero-copy pointer into the 4KB-aligned .play image.
+                        handle->active_constant_ptrs.push_back(src_ptr);
+                    }
+                }
+            }
+        }
+    }
+
+    if (num_constants == 0) {
+        handle->constants_bound = true;
+    } else if (!is_external_weights && has_weights_blob) {
+        if (!handle->set_constants_fn) {
+            return set_error(TP_PLAY_ERR_RUNTIME, "model.so missing aoti_set_constants symbol");
+        }
+        if (handle->set_constants_fn(handle->active_constant_ptrs.data()) != 0) {
+            return set_error(TP_PLAY_ERR_RUNTIME, "aoti_set_constants failed");
+        }
+        handle->constants_bound = true;
+    }
+
+    handle->info.format_version = 1;
+    handle->info.flags = hdr.flags;
+    handle->info.page_alignment = hdr.page_alignment;
+    handle->info.total_file_size = hdr.total_file_size;
+    handle->info.device_type = is_cuda ? 1 : 0;
+    handle->info.device_index = is_cuda ? requested_dev_idx : -1;
+    handle->info.zero_copy_mmap = (!is_cuda && has_weights_blob && is_mmap) ? 1 : 0;
+    handle->info.num_inputs = static_cast<int32_t>(handle->input_slots.size());
+    handle->info.num_outputs = static_cast<int32_t>(handle->output_slots.size());
+    handle->info.num_constants = num_constants;
+    handle->info.num_triton_kernels = num_triton;
+    copy_str_field(
+        handle->info.target_id,
+        sizeof(handle->info.target_id),
+        best_target->get("id") ? best_target->get("id")->as_string() : "");
+    copy_str_field(handle->info.model_name, sizeof(handle->info.model_name), chosen_model);
+
+    *out_handle = handle.release();
+    return TP_PLAY_OK;
 }
 
 }  // namespace
@@ -673,20 +1013,6 @@ TP_PLAY_API TP_PlayStatus tp_play_open(
         }
         *out_handle = nullptr;
 
-        TP_PlayOpenOptions cfg{};
-        cfg.struct_size = sizeof(TP_PlayOpenOptions);
-        cfg.model_name = nullptr;
-        cfg.device_preference = TP_PLAY_DEVICE_AUTO;
-        cfg.device_index = -1;
-        cfg.verify_crc32 = 1;
-        if (opts) {
-            if (opts->struct_size < sizeof(uint32_t)) {
-                return set_error(TP_PLAY_ERR_INVALID_ARG, "invalid TP_PlayOpenOptions.struct_size");
-            }
-            const size_t copy_n = std::min<size_t>(opts->struct_size, sizeof(TP_PlayOpenOptions));
-            std::memcpy(&cfg, opts, copy_n);
-        }
-
         auto handle = std::make_unique<TP_PlayHandle_>();
         handle->fd = open(path, O_RDONLY);
         if (handle->fd < 0) {
@@ -704,286 +1030,43 @@ TP_PLAY_API TP_PlayStatus tp_play_open(
         }
 
         const auto* base = static_cast<const uint8_t*>(handle->mmap_base);
-        PlayDiskHeader hdr{};
-        std::memcpy(&hdr, base, sizeof(PlayDiskHeader));
-        static constexpr char kMagic[8] = {'T', 'P', 'P', 'L', 'A', 'Y', '\0', '\x01'};
-        if (std::memcmp(hdr.magic, kMagic, 8) != 0) {
-            return set_error(TP_PLAY_ERR_FORMAT, "invalid .play magic header");
-        }
-        if (hdr.header_size != sizeof(PlayDiskHeader)) {
-            return set_error(TP_PLAY_ERR_FORMAT, "unsupported .play header_size");
-        }
-        if (hdr.total_file_size != handle->mmap_size) {
-            return set_error(TP_PLAY_ERR_FORMAT, ".play file size mismatch (file truncated or corrupt)");
-        }
-        if (hdr.manifest_offset + hdr.manifest_size > handle->mmap_size) {
-            return set_error(TP_PLAY_ERR_FORMAT, ".play manifest extends past end of file");
-        }
-
-        const uint8_t* manifest_ptr = base + hdr.manifest_offset;
-        if (cfg.verify_crc32) {
-            const uint32_t actual_crc = ieee_crc32(manifest_ptr, static_cast<size_t>(hdr.manifest_size));
-            if (actual_crc != hdr.manifest_crc32) {
-                return set_error(TP_PLAY_ERR_FORMAT, ".play manifest CRC32 mismatch");
-            }
-        }
-
-        JsonValue manifest;
-        std::string parse_err;
-        JsonParser parser(reinterpret_cast<const char*>(manifest_ptr), static_cast<size_t>(hdr.manifest_size));
-        if (!parser.parse(manifest, parse_err)) {
-            return set_error(TP_PLAY_ERR_FORMAT, "failed to parse .play manifest JSON: " + parse_err);
-        }
-        if (const auto* fmt = manifest.get("format"); !fmt || fmt->as_string() != "tensorplay-play") {
-            return set_error(TP_PLAY_ERR_FORMAT, "manifest format is not 'tensorplay-play'");
-        }
-        if (const auto* ver = manifest.get("version"); !ver || ver->as_int(-1) != 1) {
-            return set_error(TP_PLAY_ERR_FORMAT, "unsupported .play manifest version");
-        }
-
-        const JsonValue* blobs_obj = manifest.get("blobs");
-        const JsonValue* models_obj = manifest.get("models");
-        if (!blobs_obj || !blobs_obj->is_object() || !models_obj || !models_obj->is_object()) {
-            return set_error(TP_PLAY_ERR_FORMAT, "manifest missing 'blobs' or 'models' section");
-        }
-
-        std::string chosen_model = cfg.model_name ? std::string(cfg.model_name) : std::string("model");
-        const JsonValue* model_entry = models_obj->get(chosen_model);
-        if (!model_entry && !cfg.model_name && models_obj->as_object()->size() == 1) {
-            const auto& first = *models_obj->as_object()->begin();
-            chosen_model = first.first;
-            model_entry = &first.second;
-        }
-        if (!model_entry || !model_entry->is_object()) {
-            return set_error(TP_PLAY_ERR_NO_TARGET, "model not found in .play manifest: " + chosen_model);
-        }
-
-        const JsonValue* targets_val = model_entry->get("targets");
-        const auto* targets_arr = targets_val ? targets_val->as_array() : nullptr;
-        if (!targets_arr || targets_arr->empty()) {
-            return set_error(TP_PLAY_ERR_NO_TARGET, "no native compiled targets present in .play image");
-        }
-
-        const int32_t requested_dev_idx = cfg.device_index >= 0 ? cfg.device_index : 0;
-        const std::string abi = host_abi_string();
-        const std::string cpu_arch = host_cpu_arch();
-        std::string cuda_arch;
-        const bool has_cuda = (cfg.device_preference != TP_PLAY_DEVICE_CPU) &&
-                              cuda_dyn().query_cuda_arch(requested_dev_idx, cuda_arch);
-
-        const JsonValue* best_target = nullptr;
-        int best_score = -1;
-        for (const auto& t : *targets_arr) {
-            if (!t.is_object()) continue;
-            const auto* t_abi = t.get("abi");
-            if (t_abi && t_abi->as_string() != abi) continue;
-            const auto* t_dev_v = t.get("device_type");
-            const std::string t_dev = t_dev_v ? t_dev_v->as_string("cpu") : "cpu";
-            const auto* t_arch_v = t.get("arch");
-            const std::string t_arch = t_arch_v ? t_arch_v->as_string() : "";
-
-            if (cfg.device_preference == TP_PLAY_DEVICE_CPU && t_dev != "cpu") continue;
-            if (cfg.device_preference == TP_PLAY_DEVICE_CUDA && t_dev != "cuda") continue;
-            if (t_dev == "cuda") {
-                if (!has_cuda || t_arch != cuda_arch) continue;
-            }
-            int score = static_cast<int>(t.get("priority") ? t.get("priority")->as_int(50) : 50);
-            if (t_dev == "cuda" && t_arch == cuda_arch) score += 100;
-            if (t_dev == "cpu" && t_arch == cpu_arch) score += 20;
-            if (score > best_score) {
-                best_score = score;
-                best_target = &t;
-            }
-        }
-        if (!best_target) {
-            return set_error(TP_PLAY_ERR_NO_TARGET, "no compatible native target in .play for this host/device");
-        }
-
-        const bool is_cuda = best_target->get("device_type") &&
-                             best_target->get("device_type")->as_string() == "cuda";
-        const bool is_external_weights = best_target->get("external_weights") &&
-                                         best_target->get("external_weights")->as_bool(false);
-
-        // Parse target metadata JSON (slot table, constants offsets, triton kernel count)
-        const auto* meta_digest_v = best_target->get("metadata_blob");
-        const auto* so_digest_v = best_target->get("entry_so");
-        if (!meta_digest_v || !so_digest_v) {
-            return set_error(TP_PLAY_ERR_FORMAT, "target missing metadata_blob or entry_so");
-        }
-
-        size_t meta_off = 0, meta_sz = 0;
-        std::string span_err;
-        if (!lookup_blob_span(*blobs_obj, meta_digest_v->as_string(), handle->mmap_size, meta_off, meta_sz, span_err)) {
-            return set_error(TP_PLAY_ERR_FORMAT, span_err);
-        }
-        JsonValue target_meta;
-        JsonParser mparser(reinterpret_cast<const char*>(base + meta_off), meta_sz);
-        if (!mparser.parse(target_meta, parse_err)) {
-            return set_error(TP_PLAY_ERR_FORMAT, "failed to parse target metadata.json: " + parse_err);
-        }
-
-        // Unpack only model.so and any CUDA .cubin kernels (never weights.bin!)
-        char tmpl[] = "/tmp/tp_play_c_XXXXXX";
-        char* dir_cstr = mkdtemp(tmpl);
-        if (!dir_cstr) {
-            return set_error(TP_PLAY_ERR_IO, "mkdtemp failed for .play runtime staging");
-        }
-        handle->workdir = dir_cstr;
-
-        size_t so_off = 0, so_sz = 0;
-        if (!lookup_blob_span(*blobs_obj, so_digest_v->as_string(), handle->mmap_size, so_off, so_sz, span_err)) {
-            return set_error(TP_PLAY_ERR_FORMAT, span_err);
-        }
-        const std::string so_path = handle->workdir + "/model.so";
-        if (!write_bytes_to_file(so_path, base + so_off, so_sz)) {
-            return set_error(TP_PLAY_ERR_IO, "failed to stage model.so");
-        }
-
-        std::string kernels_dir;
-        int32_t num_triton = 0;
-        if (const auto* kernels_v = best_target->get("kernels")) {
-            if (const auto* kobj = kernels_v->as_object(); kobj && !kobj->empty()) {
-                kernels_dir = handle->workdir + "/kernels";
-                std::error_code ec;
-                std::filesystem::create_directories(kernels_dir, ec);
-                if (ec) {
-                    return set_error(TP_PLAY_ERR_IO, "failed to create kernels directory");
-                }
-                for (const auto& [kname, kdigest_v] : *kobj) {
-                    size_t koff = 0, ksz = 0;
-                    if (!lookup_blob_span(*blobs_obj, kdigest_v.as_string(), handle->mmap_size, koff, ksz, span_err)) {
-                        return set_error(TP_PLAY_ERR_FORMAT, span_err);
-                    }
-                    if (!write_bytes_to_file(kernels_dir + "/" + kname, base + koff, ksz)) {
-                        return set_error(TP_PLAY_ERR_IO, "failed to stage cubin: " + kname);
-                    }
-                    ++num_triton;
-                }
-            }
-        }
-
-        handle->so_handle = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (!handle->so_handle) {
-            const char* dl_err = dlerror();
-            return set_error(TP_PLAY_ERR_RUNTIME, std::string("dlopen(model.so) failed: ") + (dl_err ? dl_err : ""));
-        }
-
-        handle->entry_fn = reinterpret_cast<TP_PlayHandle_::EntryFn>(dlsym(handle->so_handle, "aoti_entry"));
-        handle->entry_stream_fn = reinterpret_cast<TP_PlayHandle_::EntryStreamFn>(
-            dlsym(handle->so_handle, "aoti_entry_on_stream"));
-        handle->set_constants_fn = reinterpret_cast<TP_PlayHandle_::SetConstantsFn>(
-            dlsym(handle->so_handle, "aoti_set_constants"));
-        auto set_device_fn = reinterpret_cast<TP_PlayHandle_::SetDeviceFn>(
-            dlsym(handle->so_handle, "aoti_set_device"));
-        auto set_kernels_dir_fn = reinterpret_cast<TP_PlayHandle_::SetKernelsDirFn>(
-            dlsym(handle->so_handle, "aoti_set_kernels_dir"));
-
-        if (!handle->entry_fn && !handle->entry_stream_fn) {
-            return set_error(TP_PLAY_ERR_RUNTIME, "model.so missing aoti_entry symbol");
-        }
-        if (is_cuda && set_device_fn) {
-            set_device_fn(requested_dev_idx);
-        }
-        if (!kernels_dir.empty() && set_kernels_dir_fn) {
-            set_kernels_dir_fn(kernels_dir.c_str());
-        }
-
-        // Collect slot metadata and bind weights directly from .play mmap
-        size_t weights_off = 0, weights_sz = 0;
-        bool has_weights_blob = false;
-        if (const auto* wb = best_target->get("weights_blob"); wb && wb->is_string() && !wb->as_string().empty()) {
-            if (!lookup_blob_span(*blobs_obj, wb->as_string(), handle->mmap_size, weights_off, weights_sz, span_err)) {
-                return set_error(TP_PLAY_ERR_FORMAT, span_err);
-            }
-            has_weights_blob = true;
-        }
-
-        int32_t num_constants = 0;
-        if (const auto* slots_v = target_meta.get("slots")) {
-            if (const auto* slots_arr = slots_v->as_array()) {
-                for (const auto& s : *slots_arr) {
-                    TP_PlaySlotInfo slot = parse_slot_info(s);
-                    if (slot.role == TP_PLAY_ROLE_INPUT) {
-                        handle->input_slots.push_back(slot);
-                    } else if (slot.role == TP_PLAY_ROLE_OUTPUT) {
-                        handle->output_slots.push_back(slot);
-                    } else if (slot.role == TP_PLAY_ROLE_CONSTANT) {
-                        ++num_constants;
-                        if (is_external_weights || !has_weights_blob) {
-                            continue;
-                        }
-                        const int64_t rel_off = s.get("offset") ? s.get("offset")->as_int(0) : 0;
-                        const int64_t nbytes = s.get("nbytes") ? s.get("nbytes")->as_int(0) : 0;
-                        if (nbytes > 0 && static_cast<size_t>(rel_off + nbytes) > weights_sz) {
-                            return set_error(TP_PLAY_ERR_FORMAT, "constant offset exceeds weights_blob size");
-                        }
-                        const uint8_t* src_ptr = base + weights_off + rel_off;
-                        if (slot.device == 1) {
-                            auto& api = cuda_dyn();
-                            api.init();
-                            if (!api.cudaMalloc || !api.cudaMemcpy) {
-                                return set_error(TP_PLAY_ERR_RUNTIME, "CUDA runtime symbols unavailable for constant upload");
-                            }
-                            if (api.cudaSetDevice) {
-                                api.cudaSetDevice(requested_dev_idx);
-                            }
-                            void* dev_ptr = nullptr;
-                            const size_t req = nbytes > 0 ? static_cast<size_t>(nbytes) : 64u;
-                            if (api.cudaMalloc(&dev_ptr, req) != 0) {
-                                return set_error(TP_PLAY_ERR_OOM, "cudaMalloc failed for .play constant");
-                            }
-                            handle->cuda_constant_allocs.push_back(dev_ptr);
-                            if (nbytes > 0) {
-                                constexpr int kHostToDevice = 1;
-                                if (api.cudaMemcpy(dev_ptr, src_ptr, static_cast<size_t>(nbytes), kHostToDevice) != 0) {
-                                    return set_error(TP_PLAY_ERR_RUNTIME, "cudaMemcpy H2D failed for .play constant");
-                                }
-                            }
-                            handle->active_constant_ptrs.push_back(dev_ptr);
-                        } else {
-                            // Direct zero-copy pointer into the 4KB-aligned .play mmap!
-                            handle->active_constant_ptrs.push_back(src_ptr);
-                        }
-                    }
-                }
-            }
-        }
-
-        if (num_constants == 0) {
-            handle->constants_bound = true;
-        } else if (!is_external_weights && has_weights_blob) {
-            if (!handle->set_constants_fn) {
-                return set_error(TP_PLAY_ERR_RUNTIME, "model.so missing aoti_set_constants symbol");
-            }
-            if (handle->set_constants_fn(handle->active_constant_ptrs.data()) != 0) {
-                return set_error(TP_PLAY_ERR_RUNTIME, "aoti_set_constants failed");
-            }
-            handle->constants_bound = true;
-        }
-
-        handle->info.format_version = 1;
-        handle->info.flags = hdr.flags;
-        handle->info.page_alignment = hdr.page_alignment;
-        handle->info.total_file_size = hdr.total_file_size;
-        handle->info.device_type = is_cuda ? 1 : 0;
-        handle->info.device_index = is_cuda ? requested_dev_idx : -1;
-        handle->info.zero_copy_mmap = (!is_cuda && has_weights_blob) ? 1 : 0;
-        handle->info.num_inputs = static_cast<int32_t>(handle->input_slots.size());
-        handle->info.num_outputs = static_cast<int32_t>(handle->output_slots.size());
-        handle->info.num_constants = num_constants;
-        handle->info.num_triton_kernels = num_triton;
-        copy_str_field(
-            handle->info.target_id,
-            sizeof(handle->info.target_id),
-            best_target->get("id") ? best_target->get("id")->as_string() : "");
-        copy_str_field(handle->info.model_name, sizeof(handle->info.model_name), chosen_model);
-
-        *out_handle = handle.release();
-        return TP_PLAY_OK;
+        const size_t total_size = handle->mmap_size;
+        return open_play_from_buffer(
+            std::move(handle), base, total_size, /*is_mmap=*/true, opts, out_handle);
     } catch (const std::exception& ex) {
         return set_error(TP_PLAY_ERR_RUNTIME, ex.what());
     } catch (...) {
         return set_error(TP_PLAY_ERR_RUNTIME, "unknown C++ exception in tp_play_open");
+    }
+}
+
+TP_PLAY_API TP_PlayStatus tp_play_open_from_memory(
+    const void* data,
+    size_t size,
+    const TP_PlayOpenOptions* opts,
+    TP_PlayHandle* out_handle) {
+    try {
+        clear_error();
+        if (!data || !out_handle) {
+            return set_error(TP_PLAY_ERR_INVALID_ARG, "data and out_handle must be non-null");
+        }
+        *out_handle = nullptr;
+        if (size < sizeof(PlayDiskHeader)) {
+            return set_error(TP_PLAY_ERR_FORMAT, ".play buffer is smaller than 64-byte header");
+        }
+
+        auto handle = std::make_unique<TP_PlayHandle_>();
+        handle->owned_buffer.resize(size);
+        std::memcpy(handle->owned_buffer.data(), data, size);
+        const uint8_t* base = handle->owned_buffer.data();
+        return open_play_from_buffer(
+            std::move(handle), base, size, /*is_mmap=*/false, opts, out_handle);
+    } catch (const std::bad_alloc&) {
+        return set_error(TP_PLAY_ERR_OOM, "failed to allocate memory copy for .play image");
+    } catch (const std::exception& ex) {
+        return set_error(TP_PLAY_ERR_RUNTIME, ex.what());
+    } catch (...) {
+        return set_error(TP_PLAY_ERR_RUNTIME, "unknown C++ exception in tp_play_open_from_memory");
     }
 }
 
@@ -1022,6 +1105,77 @@ TP_PLAY_API TP_PlayStatus tp_play_get_output_slot(
     return TP_PLAY_OK;
 }
 
+TP_PLAY_API TP_PlayStatus tp_play_get_num_sizevars(
+    TP_PlayHandle handle, int32_t* out_num_sizevars) {
+    if (!handle || !out_num_sizevars) {
+        return set_error(TP_PLAY_ERR_INVALID_ARG, "handle and out_num_sizevars must be non-null");
+    }
+    *out_num_sizevars = static_cast<int32_t>(handle->sizevar_names.size());
+    clear_error();
+    return TP_PLAY_OK;
+}
+
+TP_PLAY_API TP_PlayStatus tp_play_get_sizevar_name(
+    TP_PlayHandle handle, int32_t index, const char** out_name) {
+    if (!handle || !out_name) {
+        return set_error(TP_PLAY_ERR_INVALID_ARG, "handle and out_name must be non-null");
+    }
+    if (index < 0 || static_cast<size_t>(index) >= handle->sizevar_names.size()) {
+        return set_error(TP_PLAY_ERR_INDEX, "sizevar index out of range");
+    }
+    *out_name = handle->sizevar_names[static_cast<size_t>(index)].c_str();
+    clear_error();
+    return TP_PLAY_OK;
+}
+
+TP_PLAY_API TP_PlayStatus tp_play_query_output_slot(
+    TP_PlayHandle handle,
+    int32_t index,
+    const int64_t* sizevars,
+    TP_PlaySlotInfo* out_slot) {
+    if (!handle || !out_slot) {
+        return set_error(TP_PLAY_ERR_INVALID_ARG, "handle and out_slot must be non-null");
+    }
+    if (index < 0 || static_cast<size_t>(index) >= handle->output_slots.size()) {
+        return set_error(TP_PLAY_ERR_INDEX, "output slot index out of range");
+    }
+    if (!handle->sizevar_names.empty() && !sizevars) {
+        return set_error(
+            TP_PLAY_ERR_INVALID_ARG,
+            "sizevars must be non-null when querying dynamic-shape outputs");
+    }
+    TP_PlaySlotInfo slot = handle->output_slots[static_cast<size_t>(index)];
+    static_assert(sizeof(long) == sizeof(int64_t), "expected 64-bit long on Linux x86_64/aarch64");
+    if (handle->query_output_shape_fn) {
+        std::vector<int64_t> sizes_buf(
+            static_cast<size_t>(std::max<int32_t>(slot.dim, TP_PLAY_MAX_RANK)), 0);
+        std::vector<int64_t> strides_buf(
+            static_cast<size_t>(std::max<int32_t>(slot.dim, TP_PLAY_MAX_RANK)), 0);
+        int64_t nbytes = 0;
+        const long* sv = reinterpret_cast<const long*>(sizevars);
+        const int rc = handle->query_output_shape_fn(
+            index, sv, sizes_buf.data(), strides_buf.data(), &nbytes);
+        if (rc != 0) {
+            return set_error(
+                TP_PLAY_ERR_RUNTIME,
+                "aoti_query_output_shape returned status " + std::to_string(rc));
+        }
+        const int32_t copy_dims = std::min<int32_t>(slot.dim, TP_PLAY_MAX_RANK);
+        for (int32_t d = 0; d < copy_dims; ++d) {
+            slot.sizes[d] = sizes_buf[static_cast<size_t>(d)];
+            slot.strides[d] = strides_buf[static_cast<size_t>(d)];
+        }
+        slot.nbytes = nbytes;
+    } else if (!handle->sizevar_names.empty()) {
+        return set_error(
+            TP_PLAY_ERR_RUNTIME,
+            "loaded model has no aoti_query_output_shape symbol for dynamic shapes");
+    }
+    *out_slot = slot;
+    clear_error();
+    return TP_PLAY_OK;
+}
+
 TP_PLAY_API TP_PlayStatus tp_play_set_constants(
     TP_PlayHandle handle, const void* const* constants, int32_t num_constants) {
     if (!handle || (num_constants > 0 && !constants)) {
@@ -1037,6 +1191,7 @@ TP_PLAY_API TP_PlayStatus tp_play_set_constants(
     if (!handle->set_constants_fn) {
         return set_error(TP_PLAY_ERR_RUNTIME, "loaded model has no aoti_set_constants symbol");
     }
+    std::lock_guard<std::mutex> lock(handle->run_mutex);
     handle->active_constant_ptrs.assign(constants, constants + num_constants);
     if (handle->set_constants_fn(handle->active_constant_ptrs.data()) != 0) {
         return set_error(TP_PLAY_ERR_RUNTIME, "aoti_set_constants failed");
@@ -1055,16 +1210,22 @@ TP_PLAY_API TP_PlayStatus tp_play_run(
     if (!handle) {
         return set_error(TP_PLAY_ERR_INVALID_ARG, "handle must be non-null");
     }
-    if (handle->info.num_constants > 0 && !handle->constants_bound) {
-        return set_error(
-            TP_PLAY_ERR_RUNTIME,
-            "external_weights model requires tp_play_set_constants before tp_play_run");
-    }
     if (handle->info.num_inputs > 0 && !inputs) {
         return set_error(TP_PLAY_ERR_INVALID_ARG, "inputs must be non-null");
     }
     if (handle->info.num_outputs > 0 && !outputs) {
         return set_error(TP_PLAY_ERR_INVALID_ARG, "outputs must be non-null");
+    }
+    if (!handle->sizevar_names.empty() && !sizevars) {
+        return set_error(
+            TP_PLAY_ERR_INVALID_ARG,
+            "sizevars must be non-null for dynamic-shape models");
+    }
+    std::lock_guard<std::mutex> lock(handle->run_mutex);
+    if (handle->info.num_constants > 0 && !handle->constants_bound) {
+        return set_error(
+            TP_PLAY_ERR_RUNTIME,
+            "external_weights model requires tp_play_set_constants before tp_play_run");
     }
     static_assert(sizeof(long) == sizeof(int64_t), "expected 64-bit long on Linux x86_64/aarch64");
     const long* sv = reinterpret_cast<const long*>(sizevars);

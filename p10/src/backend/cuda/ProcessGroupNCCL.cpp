@@ -96,6 +96,10 @@ void validate(Collective& op, int device, int rank, int size) {
         case DType::Float16:
         case DType::Float32:
         case DType::Float64:
+        case DType::Float8_e4m3fn:
+        case DType::Float8_e5m2:
+        case DType::ComplexFloat:
+        case DType::ComplexDouble:
             break;
         default:
             TP_THROW(TypeError, "Unsupported NCCL dtype ", static_cast<int>(t.dtype()));
@@ -106,6 +110,12 @@ void validate(Collective& op, int device, int rank, int size) {
         if (t.dtype() == DType::Bool) {
             TP_CHECK(op.reduction != ReduceOp::Avg, "Cannot average boolean tensors");
             if (op.reduction == ReduceOp::Sum) op.reduction = ReduceOp::Max;
+        } else if (t.dtype() == DType::ComplexFloat || t.dtype() == DType::ComplexDouble) {
+            TP_CHECK(op.reduction == ReduceOp::Sum || op.reduction == ReduceOp::Avg,
+                     "NCCL reductions on complex tensors only support Sum and Avg");
+        } else if (t.dtype() == DType::Float8_e4m3fn || t.dtype() == DType::Float8_e5m2) {
+            TP_CHECK(nccl::supportsFp8Reduction(),
+                     "NCCL FP8 reductions require NCCL 2.24 or newer on compute capability >= 9.0 (SM90+) devices");
         }
     }
     if (op.kind == Kind::Broadcast || op.kind == Kind::Reduce || op.kind == Kind::Gather ||
@@ -136,48 +146,74 @@ void launch(const Collective& op, Comm comm, void* stream, int size) {
     const Tensor& t = primary(op);
     void* buffer = t.data_ptr();
     const auto count = static_cast<size_t>(t.numel());
-    const auto type = t.dtype();
+    DType wire_type = t.dtype();
+    size_t wire_scale = 1;
+    if (wire_type == DType::ComplexFloat) {
+        wire_type = DType::Float32;
+        wire_scale = 2;
+    } else if (wire_type == DType::ComplexDouble) {
+        wire_type = DType::Float64;
+        wire_scale = 2;
+    }
+    const size_t wire_count = count * wire_scale;
     switch (op.kind) {
         case Kind::AllReduce:
         case Kind::Barrier:
-            nccl::allReduce(buffer, count, type, op.reduction, comm, stream);
+            nccl::allReduce(buffer, wire_count, wire_type, op.reduction, comm, stream);
             break;
         case Kind::Broadcast:
-            broadcast(buffer, count, type, op.peer, comm, stream);
+            broadcast(buffer, wire_count, wire_type, op.peer, comm, stream);
             break;
         case Kind::Reduce:
-            reduce(buffer, count, type, op.reduction, op.peer, comm, stream);
+            reduce(buffer, wire_count, wire_type, op.reduction, op.peer, comm, stream);
             break;
         case Kind::AllGather:
-            allGather(buffer, op.output.data_ptr(), count, type, comm, stream);
+            allGather(buffer, op.output.data_ptr(), wire_count, wire_type, comm, stream);
             break;
         case Kind::ReduceScatter:
-            reduceScatter(buffer, op.output.data_ptr(), op.output.numel(), type,
-                          op.reduction, comm, stream);
+            reduceScatter(buffer, op.output.data_ptr(),
+                          static_cast<size_t>(op.output.numel()) * wire_scale,
+                          wire_type, op.reduction, comm, stream);
             break;
         case Kind::Gather:
             gather(buffer, op.output.defined() ? op.output.data_ptr() : nullptr,
-                   count, type, op.peer, comm, stream);
+                   wire_count, wire_type, op.peer, comm, stream);
             break;
         case Kind::Scatter:
             scatter(op.input.defined() ? op.input.data_ptr() : nullptr, buffer,
-                    count, type, op.peer, comm, stream);
+                    wire_count, wire_type, op.peer, comm, stream);
             break;
         case Kind::Send:
-            send(buffer, count, type, op.peer, comm, stream);
+            send(buffer, wire_count, wire_type, op.peer, comm, stream);
             break;
         case Kind::Recv:
-            recv(buffer, count, type, op.peer, comm, stream);
+            recv(buffer, wire_count, wire_type, op.peer, comm, stream);
             break;
         case Kind::AllToAll:
             if (op.send_counts.empty() && op.recv_counts.empty()) {
-                allToAllSingleEqualSplit(buffer, op.output.data_ptr(), count, type, comm, stream);
+                allToAllSingleEqualSplit(buffer, op.output.data_ptr(), wire_count, wire_type, comm, stream);
             } else {
                 auto src = displacements(op.send_counts, count, size);
                 auto dst = displacements(op.recv_counts, op.output.numel(), size);
-                allToAllSingleUnequalSplit(buffer, op.send_counts.data(), src.data(),
-                                           op.output.data_ptr(), op.recv_counts.data(), dst.data(),
-                                           t.itemsize(), type, comm, stream);
+                if (wire_scale != 1) {
+                    std::vector<size_t> scaled_send(op.send_counts.size());
+                    std::vector<size_t> scaled_recv(op.recv_counts.size());
+                    for (size_t i = 0; i < scaled_send.size(); ++i) {
+                        scaled_send[i] = op.send_counts[i] * wire_scale;
+                        src[i] *= wire_scale;
+                    }
+                    for (size_t i = 0; i < scaled_recv.size(); ++i) {
+                        scaled_recv[i] = op.recv_counts[i] * wire_scale;
+                        dst[i] *= wire_scale;
+                    }
+                    allToAllSingleUnequalSplit(buffer, scaled_send.data(), src.data(),
+                                               op.output.data_ptr(), scaled_recv.data(), dst.data(),
+                                               t.itemsize() / wire_scale, wire_type, comm, stream);
+                } else {
+                    allToAllSingleUnequalSplit(buffer, op.send_counts.data(), src.data(),
+                                               op.output.data_ptr(), op.recv_counts.data(), dst.data(),
+                                               t.itemsize(), wire_type, comm, stream);
+                }
             }
             break;
     }

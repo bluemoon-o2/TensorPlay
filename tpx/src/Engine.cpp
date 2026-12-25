@@ -6,6 +6,7 @@
 #include "DTypeNames.h"
 #include "Parallel.h"
 #include "Profiler.h"
+#include "LocalDispatchKeySet.h"
 #include "tensorplay/ops/TPXOpsGenerated.h"
 #ifdef USE_CUDA
 #include "CUDARuntime.h"
@@ -24,10 +25,28 @@ void setDeviceCached(int device_index);
 namespace tpx {
 
 thread_local int g_nested_depth = 0;
+thread_local bool g_compiled_autograd_bypass = false;
 
 int& Engine::nested_depth() { return g_nested_depth; }
 
+CompiledAutogradBypassGuard::CompiledAutogradBypassGuard()
+    : prev_(g_compiled_autograd_bypass) {
+    g_compiled_autograd_bypass = true;
+}
+
+CompiledAutogradBypassGuard::~CompiledAutogradBypassGuard() {
+    g_compiled_autograd_bypass = prev_;
+}
+
+bool CompiledAutogradBypassGuard::is_active() {
+    return g_compiled_autograd_bypass;
+}
+
 namespace {
+std::mutex g_compiled_autograd_mutex;
+Engine::CompiledAutogradFn g_compiled_autograd_hook;
+std::atomic<bool> g_has_compiled_autograd_hook{false};
+
 thread_local GraphTask* current_graph_task = nullptr;
 
 struct GraphTaskGuard {
@@ -217,6 +236,24 @@ Engine& Engine::get_default_engine() {
     // Deliberately leaked: worker threads and queued tasks may outlive static
     static Engine* engine = new Engine();
     return *engine;
+}
+
+Engine::CompiledAutogradFn Engine::set_compiled_autograd_hook(
+    CompiledAutogradFn fn) {
+    CompiledAutogradFn previous;
+    {
+        std::lock_guard<std::mutex> lock(g_compiled_autograd_mutex);
+        previous = std::move(g_compiled_autograd_hook);
+        g_compiled_autograd_hook = std::move(fn);
+        g_has_compiled_autograd_hook.store(
+            static_cast<bool>(g_compiled_autograd_hook),
+            std::memory_order_release);
+    }
+    return previous;
+}
+
+bool Engine::has_compiled_autograd_hook() {
+    return g_has_compiled_autograd_hook.load(std::memory_order_acquire);
 }
 
 ReadyQueue* Engine::queue_for_device(int device_index) {
@@ -854,6 +891,24 @@ void Engine::enqueue_task(GraphTask& task, ReadyQueue::NodeTask&& node_task) {
     }
 }
 
+variable_list Engine::execute_eager_bypass(const edge_list& root_edges,
+                                           const variable_list& inputs,
+                                           bool keep_graph,
+                                           bool create_graph,
+                                           bool accumulate_grad,
+                                           const edge_list& outputs) {
+    CompiledAutogradBypassGuard bypass_guard;
+    // When invoked from a top-level compiled-autograd hook, clear the outer
+    // callback-holder GraphTask so eager fallback retains normal top-level
+    // execution semantics (unless python dispatch tracing forces single-thread).
+    std::optional<GraphTaskGuard> clear_task_guard;
+    if (nested_depth() == 0 && current_graph_task != nullptr) {
+        clear_task_guard.emplace(nullptr);
+    }
+    return execute(root_edges, inputs, keep_graph, create_graph,
+                   accumulate_grad, outputs);
+}
+
 variable_list Engine::execute(const edge_list& root_edges, const variable_list& inputs,
                               bool keep_graph, bool create_graph, bool accumulate_grad,
                               const edge_list& outputs) {
@@ -867,6 +922,32 @@ variable_list Engine::execute(const edge_list& root_edges, const variable_list& 
     }
     if (!accumulate_grad && outputs.empty()) {
         TP_THROW(RuntimeError, "grad requires non-empty inputs");
+    }
+
+    if (!create_graph &&
+        nested_depth() == 0 &&
+        current_graph_task == nullptr &&
+        !CompiledAutogradBypassGuard::is_active() &&
+        has_compiled_autograd_hook() &&
+        !current_cuda_stream_is_capturing()) {
+        CompiledAutogradFn hook;
+        {
+            std::lock_guard<std::mutex> lock(g_compiled_autograd_mutex);
+            hook = g_compiled_autograd_hook;
+        }
+        if (hook) {
+            CompiledAutogradBypassGuard bypass_guard;
+            // Provide a lightweight GraphTask on the calling thread so final
+            // callbacks registered via Engine::queue_callback() inside
+            // post-accumulate-grad hooks execute cleanly after the pass.
+            GraphTask compiled_task(keep_graph, create_graph);
+            compiled_task.trace_id_ = EngineTrace::next_graph_id();
+            GraphTaskGuard task_guard(&compiled_task);
+            variable_list result = hook(root_edges, inputs, keep_graph,
+                                        create_graph, accumulate_grad, outputs);
+            compiled_task.run_final_callbacks();
+            return result;
+        }
     }
 
     GraphTask graph_task(keep_graph, create_graph);
@@ -919,7 +1000,8 @@ variable_list Engine::execute(const edge_list& root_edges, const variable_list& 
     // longer service its own ready queue, so a task pushed there would never
     // run -- every task must stay on the local queue this call drains itself.
     const bool nested = nested_depth() > 0 || current_graph_task != nullptr ||
-                        current_cuda_stream_is_capturing();
+                        current_cuda_stream_is_capturing() ||
+                        ::tensorplay::impl::python_dispatch_active();
 
     // CPU work belongs to this pass. A top-level call drains the calling
     // thread's own queue, so concurrent passes cannot steal one another's

@@ -1,6 +1,7 @@
 #include "Device.h"
 #include "DeviceGuard.h"
 #include "Exception.h"
+#include "PrivateUse1Hooks.h"
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -174,5 +175,29 @@ Device::Device(const std::string& type_str, int64_t index) : index_(index) {
 void OptionalDeviceGuard::enterCuda(int) {}
 void OptionalDeviceGuard::leaveCuda() noexcept {}
 #endif
+
+void OptionalDeviceGuard::enterPrivateUse1(int64_t device_index) {
+    if (!is_privateuse1_hooks_registered() || device_index < 0) {
+        return;
+    }
+    auto& hooks = get_privateuse1_hooks();
+    const int64_t current = hooks.current_device();
+    if (device_index != current) {
+        hooks.set_device(device_index);
+        original_privateuse1_device_ = current;
+        is_privateuse1_ = true;
+        changed_ = true;
+    }
+}
+
+void OptionalDeviceGuard::leavePrivateUse1() noexcept {
+    if (!is_privateuse1_hooks_registered()) {
+        return;
+    }
+    try {
+        get_privateuse1_hooks().set_device(original_privateuse1_device_);
+    } catch (...) {
+    }
+}
 
 } // namespace tensorplay

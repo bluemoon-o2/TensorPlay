@@ -331,6 +331,18 @@ struct BlockDiagBackward : public Node {
         }
         return grads;
     }
+
+    void collect_saved_tensors(std::vector<Tensor>& out) const override {
+        for (const auto& sv : tensors_) {
+            Tensor t = sv.unpack();
+            if (t.defined()) out.push_back(std::move(t));
+        }
+    }
+
+    void release_variables() override {
+        Node::release_variables();
+        for (auto& sv : tensors_) sv.reset_data();
+    }
 };
 
 struct GraphRoot : public Node {
@@ -486,6 +498,17 @@ struct AsStridedBackward : public Node {
         return {as_strided_backward(inputs[0], input_sizes_, input_strides_, input_offset_,
                                     view_sizes_, view_strides_, view_offset_)};
     }
+
+    uint64_t saved_attributes_hash() const override {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        detail::hash_saved_attr(h, input_sizes_);
+        detail::hash_saved_attr(h, input_strides_);
+        detail::hash_saved_attr(h, input_offset_);
+        detail::hash_saved_attr(h, view_sizes_);
+        detail::hash_saved_attr(h, view_strides_);
+        detail::hash_saved_attr(h, view_offset_);
+        return h;
+    }
 };
 
 struct CopySlices : public Node {
@@ -558,6 +581,28 @@ struct CopySlices : public Node {
         return outputs;
     }
 
+    void collect_saved_tensors(std::vector<Tensor>& out) const override {
+        if (fn_) fn_->collect_saved_tensors(out);
+    }
+
+    uint64_t saved_attributes_hash() const override {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        detail::hash_saved_attr(h, base_size_);
+        detail::hash_saved_attr(h, base_stride_);
+        detail::hash_saved_attr(h, base_storage_offset_);
+        detail::hash_saved_attr(h, base_dtype_);
+        detail::hash_saved_attr(h, base_device_);
+        detail::hash_saved_attr(h, view_size_);
+        detail::hash_saved_attr(h, view_stride_);
+        detail::hash_saved_attr(h, view_storage_offset_);
+        detail::hash_saved_attr(h, static_cast<bool>(view_fn_));
+        if (fn_) {
+            detail::hash_saved_attr(h, fn_->name());
+            detail::hash_saved_attr(h, fn_->saved_attributes_hash());
+        }
+        return h;
+    }
+
     void release_variables() override {
         Node::release_variables();
         fn_.reset();
@@ -583,6 +628,13 @@ struct MeanBackward : public Node {
         Tensor grad = inputs[0];
         if (grad.dtype() != dtype_) grad = grad.to(dtype_);
         return {mean_backward_symint(grad, sizes_, {}, false)};
+    }
+
+    uint64_t saved_attributes_hash() const override {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        detail::hash_saved_attr(h, sizes_);
+        detail::hash_saved_attr(h, dtype_);
+        return h;
     }
 };
 
@@ -713,6 +765,17 @@ struct MatmulBackward : public Node {
         return {grad_self, grad_other};
     }
 
+    void collect_saved_tensors(std::vector<Tensor>& out) const override {
+        {
+            Tensor s = self_.unpack();
+            if (s.defined()) out.push_back(std::move(s));
+        }
+        {
+            Tensor o = other_.unpack();
+            if (o.defined()) out.push_back(std::move(o));
+        }
+    }
+
     void release_variables() override {
         Node::release_variables();
         self_.reset_data();
@@ -749,6 +812,19 @@ struct CatBackward : public Node {
             offset += size;
         }
         return grads;
+    }
+
+    void collect_saved_tensors(std::vector<Tensor>& out) const override {
+        for (const auto& saved : tensors_) {
+            Tensor t = saved.unpack();
+            if (t.defined()) out.push_back(std::move(t));
+        }
+    }
+
+    uint64_t saved_attributes_hash() const override {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        detail::hash_saved_attr(h, dim_);
+        return h;
     }
 
     void release_variables() override {
@@ -825,6 +901,15 @@ struct UnbindBackward : public Node {
         if (grads.empty()) return {Tensor()};
         return {ops::stack(grads, dim_)};
     }
+
+    uint64_t saved_attributes_hash() const override {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        detail::hash_saved_attr(h, dim_);
+        detail::hash_saved_attr(h, shapes_);
+        detail::hash_saved_attr(h, dtype_);
+        detail::hash_saved_attr(h, device_);
+        return h;
+    }
 };
 
 // all three (chunk is CompositeImplicitAutograd through split).
@@ -846,6 +931,15 @@ struct SplitBackward : public Node {
         if (grads.empty()) return {Tensor()};
         return {ops::cat(grads, dim_)};
     }
+
+    uint64_t saved_attributes_hash() const override {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        detail::hash_saved_attr(h, dim_);
+        detail::hash_saved_attr(h, shapes_);
+        detail::hash_saved_attr(h, dtype_);
+        detail::hash_saved_attr(h, device_);
+        return h;
+    }
 };
 
 // Roll backward negates each requested shift and preserves dimension order.
@@ -865,6 +959,13 @@ struct RollBackward : public Node {
         std::vector<int64_t> neg_shifts(shifts_.size());
         for (size_t i = 0; i < shifts_.size(); ++i) neg_shifts[i] = -shifts_[i];
         return {tensorplay::tpx::ops::roll(grad, neg_shifts, dims_)};
+    }
+
+    uint64_t saved_attributes_hash() const override {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        detail::hash_saved_attr(h, shifts_);
+        detail::hash_saved_attr(h, dims_);
+        return h;
     }
 };
 
@@ -889,6 +990,19 @@ struct StackBackward : public Node {
             grads.push_back(ops::select(grad, dim, static_cast<int64_t>(i)));
         }
         return grads;
+    }
+
+    void collect_saved_tensors(std::vector<Tensor>& out) const override {
+        for (const auto& saved : tensors_) {
+            Tensor t = saved.unpack();
+            if (t.defined()) out.push_back(std::move(t));
+        }
+    }
+
+    uint64_t saved_attributes_hash() const override {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        detail::hash_saved_attr(h, dim_);
+        return h;
     }
 
     void release_variables() override {
@@ -1700,6 +1814,28 @@ struct IndexBackward : public Node {
         return grads;
     }
 
+    void collect_saved_tensors(std::vector<Tensor>& out) const override {
+        {
+            Tensor s = self_.unpack();
+            if (s.defined()) out.push_back(std::move(s));
+        }
+        for (const auto& index : indices_) {
+            if (index.has_value()) {
+                Tensor idx = index->unpack();
+                if (idx.defined()) out.push_back(std::move(idx));
+            }
+        }
+    }
+
+    uint64_t saved_attributes_hash() const override {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        detail::hash_saved_attr(h, static_cast<int64_t>(indices_.size()));
+        for (const auto& index : indices_) {
+            detail::hash_saved_attr(h, index.has_value());
+        }
+        return h;
+    }
+
     void release_variables() override {
         Node::release_variables();
         self_.reset_data();
@@ -1755,6 +1891,29 @@ struct IndexPutBackward : public Node {
         return grads;
     }
 
+    void collect_saved_tensors(std::vector<Tensor>& out) const override {
+        for (const auto& index : indices_) {
+            if (index.has_value()) {
+                Tensor idx = index->unpack();
+                if (idx.defined()) out.push_back(std::move(idx));
+            }
+        }
+        {
+            Tensor v = values_.unpack();
+            if (v.defined()) out.push_back(std::move(v));
+        }
+    }
+
+    uint64_t saved_attributes_hash() const override {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        detail::hash_saved_attr(h, accumulate_);
+        detail::hash_saved_attr(h, static_cast<int64_t>(indices_.size()));
+        for (const auto& index : indices_) {
+            detail::hash_saved_attr(h, index.has_value());
+        }
+        return h;
+    }
+
     void release_variables() override {
         Node::release_variables();
         for (auto& index : indices_) {
@@ -1802,6 +1961,18 @@ struct AminmaxBackward : public Node {
         return {result};
     }
 
+    void collect_saved_tensors(std::vector<Tensor>& out) const override {
+        Tensor s = self_.unpack();
+        if (s.defined()) out.push_back(std::move(s));
+    }
+
+    uint64_t saved_attributes_hash() const override {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        detail::hash_saved_attr(h, dims_);
+        detail::hash_saved_attr(h, keepdim_);
+        return h;
+    }
+
     void release_variables() override {
         Node::release_variables();
         self_.reset_data();
@@ -1838,6 +2009,19 @@ struct VarMeanBackward : public Node {
             gself = gself.defined() ? gself + aux : std::move(aux);
         }
         return {gself};
+    }
+
+    void collect_saved_tensors(std::vector<Tensor>& out) const override {
+        Tensor s = self_.unpack();
+        if (s.defined()) out.push_back(std::move(s));
+    }
+
+    uint64_t saved_attributes_hash() const override {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        detail::hash_saved_attr(h, dims_);
+        detail::hash_saved_attr(h, unbiased_);
+        detail::hash_saved_attr(h, keepdim_);
+        return h;
     }
 
     void release_variables() override {
@@ -1878,6 +2062,19 @@ struct StdMeanBackward : public Node {
             gself = gself.defined() ? gself + aux : std::move(aux);
         }
         return {gself};
+    }
+
+    void collect_saved_tensors(std::vector<Tensor>& out) const override {
+        Tensor s = self_.unpack();
+        if (s.defined()) out.push_back(std::move(s));
+    }
+
+    uint64_t saved_attributes_hash() const override {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        detail::hash_saved_attr(h, dims_);
+        detail::hash_saved_attr(h, unbiased_);
+        detail::hash_saved_attr(h, keepdim_);
+        return h;
     }
 
     void release_variables() override {

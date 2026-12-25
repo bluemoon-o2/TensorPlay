@@ -199,6 +199,7 @@ namespace nccl {
 
 bool available() { return false; }
 const char* version() { return ""; }
+bool supportsFp8Reduction() { return false; }
 
 void getUniqueId(uint8_t*) {
     TP_THROW(RuntimeError, "TensorPlay was built without collective support");
@@ -354,6 +355,13 @@ void waitNonBlockingReady(ncclComm_t comm, const char* op, int64_t timeout_ms = 
 #endif
 }
 
+#if defined(NCCL_VERSION_CODE) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 24, 0) && \
+    !defined(USE_RCCL) && !defined(TP_METAX_IS_HPCC)
+#define TP_NCCL_HAS_FP8 1
+#else
+#define TP_NCCL_HAS_FP8 0
+#endif
+
 ncclDataType_t toNcclDType(DType dtype) {
     switch (dtype) {
         case DType::Int8: return ncclInt8;
@@ -367,6 +375,18 @@ ncclDataType_t toNcclDType(DType dtype) {
         case DType::Float32: return ncclFloat32;
         case DType::Float64: return ncclFloat64;
         case DType::BFloat16: return ncclBfloat16;
+        case DType::Float8_e4m3fn:
+#if TP_NCCL_HAS_FP8
+            return supportsFp8Reduction() ? ncclFloat8e4m3 : ncclUint8;
+#else
+            return ncclUint8;
+#endif
+        case DType::Float8_e5m2:
+#if TP_NCCL_HAS_FP8
+            return supportsFp8Reduction() ? ncclFloat8e5m2 : ncclUint8;
+#else
+            return ncclUint8;
+#endif
         default:
 #ifdef USE_RCCL
             const char* library = "RCCL";
@@ -396,7 +416,12 @@ inline bool shouldSendRecv(size_t count) { return count != 0; }
 [[maybe_unused]] size_t ncclElemSize(ncclDataType_t type) {
     switch (type) {
         case ncclInt8:
-        case ncclUint8: return 1;
+        case ncclUint8:
+#if TP_NCCL_HAS_FP8
+        case ncclFloat8e4m3:
+        case ncclFloat8e5m2:
+#endif
+            return 1;
         case ncclInt32:
         case ncclUint32: return 4;
         case ncclInt64:
@@ -432,6 +457,24 @@ inline bool shouldSendRecv(size_t count) { return count != 0; }
 }  // namespace
 
 bool available() { return true; }
+
+bool supportsFp8Reduction() {
+#if TP_NCCL_HAS_FP8
+    int ver = 0;
+    if (ncclGetVersion(&ver) != ncclSuccess || ver < NCCL_VERSION(2, 24, 0)) {
+        return false;
+    }
+    int dev = 0;
+    int major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        return false;
+    }
+    return major >= 9;
+#else
+    return false;
+#endif
+}
 
 const char* version() {
     static std::string value;

@@ -68,6 +68,10 @@ private:
     mutable std::shared_ptr<ForwardGrad> fw_grad_;
     mutable std::mutex fw_mutex_;
 
+    // Guards concurrent lazy grad_accumulator creation and gradient
+    // accumulation on shared leaf tensors across threads.
+    mutable std::mutex mutex_;
+
 public:
     explicit AutogradMeta(bool requires_grad = false) : requires_grad_(requires_grad) {}
     ~AutogradMeta() override;
@@ -117,6 +121,7 @@ public:
     }
     bool has_view_fn() const { return static_cast<bool>(view_fn_); }
     std::mutex& view_mutex() const { return view_mutex_; }
+    std::mutex& mutex() const { return mutex_; }
 
     // Forward-mode AD tangent accessors.  ``self`` is the tensor owning this
     // metadata; it is needed to replay views when a tangent must be read

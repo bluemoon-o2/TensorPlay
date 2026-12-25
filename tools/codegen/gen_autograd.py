@@ -1362,6 +1362,47 @@ def generate_autograd_nodes(
                 if m in tensor_members:
                     lines.append(f"        {m}_.reset_data();")
             lines.append("    }")
+        saved_tensor_fields = [
+            (m, t) for m, t in dv.members
+            if t in ("Tensor", "std::optional<Tensor>", "std::vector<Tensor>")
+        ]
+        if saved_tensor_fields:
+            lines.append("")
+            lines.append("    void collect_saved_tensors(std::vector<Tensor>& out) const override {")
+            for m, t in saved_tensor_fields:
+                if t == "Tensor":
+                    lines.append("        {")
+                    lines.append(f"            Tensor __tp_sv = {m}_.unpack();")
+                    lines.append("            if (__tp_sv.defined()) out.push_back(std::move(__tp_sv));")
+                    lines.append("        }")
+                elif t == "std::optional<Tensor>":
+                    lines.append(f"        if ({m}_.has_value() && {m}_->defined()) out.push_back(*{m}_);")
+                elif t == "std::vector<Tensor>":
+                    lines.append(f"        for (const auto& __tp_item : {m}_) {{")
+                    lines.append("            if (__tp_item.defined()) out.push_back(__tp_item);")
+                    lines.append("        }")
+            lines.append("    }")
+        attr_fields = [
+            (m, t) for m, t in dv.members
+            if t not in ("Tensor", "std::optional<Tensor>", "std::vector<Tensor>")
+        ]
+        opt_or_vec_tensor_fields = [
+            (m, t) for m, t in dv.members
+            if t in ("std::optional<Tensor>", "std::vector<Tensor>")
+        ]
+        if attr_fields or opt_or_vec_tensor_fields:
+            lines.append("")
+            lines.append("    uint64_t saved_attributes_hash() const override {")
+            lines.append("        uint64_t __tp_h = 0xcbf29ce484222325ULL;")
+            for m, _t in attr_fields:
+                lines.append(f"        detail::hash_saved_attr(__tp_h, {m}_);")
+            for m, t in opt_or_vec_tensor_fields:
+                if t == "std::optional<Tensor>":
+                    lines.append(f"        detail::hash_saved_attr(__tp_h, {m}_.has_value() && {m}_->defined());")
+                elif t == "std::vector<Tensor>":
+                    lines.append(f"        detail::hash_saved_attr(__tp_h, static_cast<int64_t>({m}_.size()));")
+            lines.append("        return __tp_h;")
+            lines.append("    }")
         lines.append("};")
         lines.append("")
 

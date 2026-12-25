@@ -115,15 +115,45 @@ private:
     std::vector<NodeTask> heap_;
 };
 
+// Thread-local RAII guard that bypasses the compiled-autograd hook on the
+// calling thread (used during trace capture, eager fallback, and re-entrant
+// execution).
+class TENSORPLAY_API CompiledAutogradBypassGuard {
+public:
+    CompiledAutogradBypassGuard();
+    ~CompiledAutogradBypassGuard();
+    CompiledAutogradBypassGuard(const CompiledAutogradBypassGuard&) = delete;
+    CompiledAutogradBypassGuard& operator=(const CompiledAutogradBypassGuard&) = delete;
+
+    static bool is_active();
+
+private:
+    bool prev_;
+};
+
 class TENSORPLAY_API Engine {
 private:
 public:
+    using CompiledAutogradFn = std::function<variable_list(
+        const edge_list& roots,
+        const variable_list& inputs,
+        bool keep_graph,
+        bool create_graph,
+        bool accumulate_grad,
+        const edge_list& outputs)>;
+
     static Engine& get_default_engine();
     static bool current_graph_task_keep_graph();
     // Id of the pass running on this thread, or -1 outside a pass.
     static int64_t current_graph_task_id();
     // Whether the pass running on this thread will evaluate `fn`.
     static bool will_engine_execute(const Node* fn);
+
+    // Registers (or clears when empty/null) the compiled-autograd hook
+    // invoked at the top of Engine::execute.  Returns the previous hook.
+    static CompiledAutogradFn set_compiled_autograd_hook(CompiledAutogradFn fn);
+    // Lock-free fast check for whether a compiled-autograd hook is installed.
+    static bool has_compiled_autograd_hook();
 
     ~Engine();
 
@@ -136,6 +166,15 @@ public:
                           bool create_graph,
                           bool accumulate_grad,
                           const edge_list& outputs);
+
+    // Executes the graph directly through the eager engine, bypassing any
+    // installed compiled-autograd hook on this thread.
+    variable_list execute_eager_bypass(const edge_list& roots,
+                                       const variable_list& inputs,
+                                       bool keep_graph,
+                                       bool create_graph,
+                                       bool accumulate_grad,
+                                       const edge_list& outputs);
 
     void queue_callback(std::function<void()> callback);
 
