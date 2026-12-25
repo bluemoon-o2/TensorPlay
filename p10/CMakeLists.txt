@@ -43,6 +43,11 @@ set(P10_SOURCES
     src/backend/cpu/ConvKernels.cpp
     src/backend/cpu/Convolution.cpp
     src/backend/cpu/CopyKernels.cpp
+    src/backend/cpu/copy_shards/CopyFloat.cpp
+    src/backend/cpu/copy_shards/CopySignedInt.cpp
+    src/backend/cpu/copy_shards/CopyUnsignedInt.cpp
+    src/backend/cpu/copy_shards/CopyFP8.cpp
+    src/backend/cpu/copy_shards/CopyComplex.cpp
     src/backend/cpu/DeformConvKernels.cpp
     src/backend/cpu/EmbeddingBagKernels.cpp
     src/backend/cpu/Cross.cpp
@@ -619,6 +624,14 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/ReduceProdKernels.cu
         src/backend/cuda/ReduceMaxValuesKernels.cu
         src/backend/cuda/ReduceMinValuesKernels.cu
+        src/backend/cuda/reduce_extrema/MaxFloat.cu
+        src/backend/cuda/reduce_extrema/MaxHalf.cu
+        src/backend/cuda/reduce_extrema/MaxSignedInt.cu
+        src/backend/cuda/reduce_extrema/MaxUnsignedIntBool.cu
+        src/backend/cuda/reduce_extrema/MinFloat.cu
+        src/backend/cuda/reduce_extrema/MinHalf.cu
+        src/backend/cuda/reduce_extrema/MinSignedInt.cu
+        src/backend/cuda/reduce_extrema/MinUnsignedIntBool.cu
         src/backend/cuda/ReduceAMinMaxKernels.cu
         src/backend/cuda/ReduceMomentKernels.cu
         src/backend/cuda/ReduceNormKernels.cu
@@ -854,14 +867,28 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         if(TP_CUDA_FLASH_SOURCES)
             list(REMOVE_ITEM TP_CUDA_BACKEND_SOURCES ${TP_CUDA_FLASH_SOURCES})
         endif()
-        foreach(_tp_src IN LISTS TP_CUDA_BACKEND_SOURCES TP_CUDA_FLASH_SOURCES)
+        set(TP_CUDA_DEVICE_SOURCES "")
+        set(TP_CUDA_HOST_SOURCES "")
+        foreach(_tp_src IN LISTS TP_CUDA_BACKEND_SOURCES)
+            if(_tp_src MATCHES "\\.cu$")
+                set_source_files_properties("${_tp_src}" PROPERTIES
+                    COMPILE_OPTIONS "${TP_CUDA_ARCH_FLAGS}")
+                list(APPEND TP_CUDA_DEVICE_SOURCES "${_tp_src}")
+            else()
+                list(APPEND TP_CUDA_HOST_SOURCES "${_tp_src}")
+            endif()
+        endforeach()
+        foreach(_tp_src IN LISTS TP_CUDA_FLASH_SOURCES)
             if(_tp_src MATCHES "\\.cu$")
                 set_source_files_properties("${_tp_src}" PROPERTIES
                     COMPILE_OPTIONS "${TP_CUDA_ARCH_FLAGS}")
             endif()
         endforeach()
         if(NOT MSVC)
-            list(APPEND P10_SOURCES ${TP_CUDA_BACKEND_SOURCES})
+            # Keep host C++ files inside p10 (unthrottled CPU pool) while .cu
+            # device sources build in the dedicated p10_cuda OBJECT target
+            # bound to the cuda_compile pool.
+            list(APPEND P10_SOURCES ${TP_CUDA_HOST_SOURCES})
         endif()
     endif()
 endif()
@@ -1630,7 +1657,12 @@ set_source_files_properties(${GEN_CPP} ${GEN_TPX_OPS_CPP} PROPERTIES SKIP_UNITY_
 if(CMAKE_GENERATOR MATCHES "Ninja")
     set_property(TARGET p10 PROPERTY JOB_POOL_LINK link)
     if(USE_CUDA)
-        set_property(TARGET p10 PROPERTY JOB_POOL_COMPILE cuda_compile)
+        # Only bind p10 itself to cuda_compile when device TUs still live
+        # directly in p10 (ROCm/MetaX/CoreX); standard CUDA builds place .cu
+        # files in p10_cuda / p10_cuda_flash so pure C++ TUs run unthrottled.
+        if(USE_ROCM OR USE_METAX OR USE_COREX)
+            set_property(TARGET p10 PROPERTY JOB_POOL_COMPILE cuda_compile)
+        endif()
         if(TARGET p10_cuda)
             set_property(TARGET p10_cuda PROPERTY JOB_POOL_COMPILE cuda_compile)
         endif()
@@ -1850,6 +1882,56 @@ set_source_files_properties(
 # the remaining CUDA and C++ translation units keep full parallelism.  This
 # mirrors PyTorch's flash_attention object library and FLASH_ATTENTION_MAX_JOBS
 # pool, but keeps the complete CUDA architecture catalog for every leaf.
+# Separate standard CUDA .cu translation units into an OBJECT library on
+# non-MSVC platforms so Ninja applies the bounded cuda_compile pool only to
+# nvcc invocations while the 300+ pure C++ sources in p10 compile across all
+# CPU cores without throttling.
+if(USE_CUDA AND NOT MSVC AND NOT USE_ROCM AND NOT USE_METAX AND NOT USE_COREX AND TP_CUDA_DEVICE_SOURCES)
+    add_library(p10_cuda OBJECT ${TP_CUDA_DEVICE_SOURCES})
+    add_dependencies(p10_cuda generate_code)
+    get_target_property(_tp_p10_cuda_includes p10 INCLUDE_DIRECTORIES)
+    get_target_property(_tp_p10_cuda_defs p10 COMPILE_DEFINITIONS)
+    get_target_property(_tp_p10_cuda_opts p10 COMPILE_OPTIONS)
+    if(_tp_p10_cuda_includes)
+        target_include_directories(p10_cuda PRIVATE ${_tp_p10_cuda_includes})
+    endif()
+    if(CUDAToolkit_INCLUDE_DIRS)
+        target_include_directories(p10_cuda SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+    endif()
+    if(_tp_p10_cuda_defs)
+        target_compile_definitions(p10_cuda PRIVATE ${_tp_p10_cuda_defs})
+    endif()
+    target_compile_definitions(p10_cuda PRIVATE p10_EXPORTS)
+    if(_tp_p10_cuda_opts)
+        target_compile_options(p10_cuda PRIVATE ${_tp_p10_cuda_opts})
+    endif()
+    set_target_properties(p10_cuda PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+        set_property(TARGET p10_cuda PROPERTY JOB_POOL_COMPILE cuda_compile)
+    endif()
+    target_sources(p10 PRIVATE $<TARGET_OBJECTS:p10_cuda>)
+endif()
+
+# Optional C++20 STL precompiled header for pure-C++ p10 sources (safe because
+# device .cu files live in p10_cuda / p10_cuda_flash).
+if(TP_USE_PCH AND NOT MSVC AND NOT USE_ROCM AND NOT USE_METAX AND NOT USE_COREX)
+    target_precompile_headers(p10 PRIVATE
+        <algorithm>
+        <atomic>
+        <cmath>
+        <cstddef>
+        <cstdint>
+        <cstring>
+        <memory>
+        <optional>
+        <stdexcept>
+        <string>
+        <tuple>
+        <utility>
+        <vector>
+    )
+endif()
+
 if(USE_CUDA AND NOT USE_ROCM AND NOT USE_METAX AND NOT USE_COREX AND TP_CUDA_FLASH_SOURCES)
     add_library(p10_cuda_flash OBJECT ${TP_CUDA_FLASH_SOURCES})
     add_dependencies(p10_cuda_flash generate_code)

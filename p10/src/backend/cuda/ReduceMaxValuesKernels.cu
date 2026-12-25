@@ -1,16 +1,34 @@
-#include "ReduceEngine.cuh"
+#include "ReduceKernels.cuh"
+#include "ReduceExtremaDecl.cuh"
 
 #include "QuantTensorOperators.h"
 
 namespace tensorplay {
 namespace cuda {
 
-using namespace reduce_family;
-
 Tensor amax_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim,
                        bool keepdim) {
-    const ReductionSpec spec = make_reduction_spec(self, dim);
-    TP_DISPATCH_REDUCTION(max_same_dtype, self.dtype(), self, spec, keepdim);
+    switch (self.dtype()) {
+        case DType::Float32:
+        case DType::Float64:
+            return max_values_kernel_float(self, dim, keepdim);
+        case DType::Float16:
+        case DType::BFloat16:
+            return max_values_kernel_half(self, dim, keepdim);
+        case DType::Int8:
+        case DType::Int16:
+        case DType::Int32:
+        case DType::Int64:
+            return max_values_kernel_signed_int(self, dim, keepdim);
+        case DType::UInt8:
+        case DType::UInt16:
+        case DType::UInt32:
+        case DType::UInt64:
+        case DType::Bool:
+            return max_values_kernel_unsigned_int_bool(self, dim, keepdim);
+        default:
+            TP_THROW(NotImplementedError, "CUDA reduction: unsupported dtype");
+    }
 }
 
 // Max
@@ -25,14 +43,27 @@ std::tuple<Tensor, Tensor> max_dim_kernel(const Tensor& self, int64_t dim0, bool
     if (self.size(dim) == 0) {
         TP_THROW(IndexError, "max(): Expected reduction dim ", dim, " to have non-zero size.");
     }
-    const ReductionSpec spec = make_reduction_spec(self, {dim});
-    // The dispatch macros expand to a returning switch; route them through an
-    // immediately-invoked lambda to capture both outputs.
-    return [&]() -> std::tuple<Tensor, Tensor> {
-        TP_DISPATCH_REDUCTION(
-            max_with_indices_same_dtype, self.dtype(), self, spec, keepdim);
-        TP_THROW(NotImplementedError, "max(dim): unsupported dtype");
-    }();
+    switch (self.dtype()) {
+        case DType::Float32:
+        case DType::Float64:
+            return max_with_indices_kernel_float(self, dim, keepdim);
+        case DType::Float16:
+        case DType::BFloat16:
+            return max_with_indices_kernel_half(self, dim, keepdim);
+        case DType::Int8:
+        case DType::Int16:
+        case DType::Int32:
+        case DType::Int64:
+            return max_with_indices_kernel_signed_int(self, dim, keepdim);
+        case DType::UInt8:
+        case DType::UInt16:
+        case DType::UInt32:
+        case DType::UInt64:
+        case DType::Bool:
+            return max_with_indices_kernel_unsigned_int_bool(self, dim, keepdim);
+        default:
+            TP_THROW(NotImplementedError, "CUDA reduction: unsupported dtype");
+    }
 }
 
 Tensor max_kernel(const Tensor& self) {
@@ -42,12 +73,7 @@ Tensor max_kernel(const Tensor& self) {
         TP_THROW(RuntimeError, "max(): Expected reduction dim to be specified for input.numel() == 0. "
                  "Specify the reduction dim with the 'dim' argument.");
     }
-    auto spec = make_reduction_spec(self, {});
-    Tensor values = [&]() -> Tensor {
-        TP_DISPATCH_REDUCTION(max_same_dtype, self.dtype(), self, spec, false);
-        return Tensor();
-    }();
-    return values;
+    return amax_dim_kernel(self, {}, false);
 }
 
 Tensor amax_cuda2(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim) {
