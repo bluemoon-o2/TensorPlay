@@ -920,6 +920,34 @@ class Tracer:
         missing = object()
         patches: list[tuple[Any, str, Any]] = []
 
+        def _call_with_hooks(
+            mod: Any, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> Any:
+            pre_hooks = getattr(mod, "_forward_pre_hooks", None)
+            fwd_hooks = getattr(mod, "_forward_hooks", None)
+            if pre_hooks:
+                with_kwargs = getattr(mod, "_forward_pre_hooks_with_kwargs", ())
+                for hook_id, hook in pre_hooks.items():
+                    if hook_id in with_kwargs:
+                        res = hook(mod, args, kwargs)
+                        if res is not None:
+                            args, kwargs = res
+                    else:
+                        res = hook(mod, args)
+                        if res is not None:
+                            args = res if isinstance(res, tuple) else (res,)
+            result = fn(*args, **kwargs)
+            if fwd_hooks:
+                with_kwargs = getattr(mod, "_forward_hooks_with_kwargs", ())
+                for hook_id, hook in fwd_hooks.items():
+                    if hook_id in with_kwargs:
+                        hook_res = hook(mod, args, kwargs, result)
+                    else:
+                        hook_res = hook(mod, args, result)
+                    if hook_res is not None:
+                        result = hook_res
+            return result
+
         class _InlineChild:
             """Callable module view that also preserves container access."""
 
@@ -927,31 +955,7 @@ class Tracer:
                 self._child = child
 
             def __call__(self, *args: Any, **kwargs: Any) -> Any:
-                child = self._child
-                pre_hooks = getattr(child, "_forward_pre_hooks", None)
-                fwd_hooks = getattr(child, "_forward_hooks", None)
-                if pre_hooks:
-                    with_kwargs = getattr(child, "_forward_pre_hooks_with_kwargs", ())
-                    for hook_id, hook in pre_hooks.items():
-                        if hook_id in with_kwargs:
-                            res = hook(child, args, kwargs)
-                            if res is not None:
-                                args, kwargs = res
-                        else:
-                            res = hook(child, args)
-                            if res is not None:
-                                args = res if isinstance(res, tuple) else (res,)
-                result = child.forward(*args, **kwargs)
-                if fwd_hooks:
-                    with_kwargs = getattr(child, "_forward_hooks_with_kwargs", ())
-                    for hook_id, hook in fwd_hooks.items():
-                        if hook_id in with_kwargs:
-                            hook_res = hook(child, args, kwargs, result)
-                        else:
-                            hook_res = hook(child, args, result)
-                        if hook_res is not None:
-                            result = hook_res
-                return result
+                return _call_with_hooks(self._child, self._child.forward, args, kwargs)
 
             def __getitem__(self, key: Any) -> Any:
                 return _InlineChild(self._child[key])
@@ -1036,6 +1040,13 @@ class Tracer:
                         ),
                     )
 
+            if getattr(root, "_forward_pre_hooks", None) or getattr(
+                root, "_forward_hooks", None
+            ):
+                def _root_with_hooks(*args: Any, **kwargs: Any) -> Any:
+                    return _call_with_hooks(root, function, args, kwargs)
+
+                return self._invoke(_root_with_hooks, parameters, values)
             return self._invoke(function, parameters, values)
         finally:
             for module, name, previous in reversed(patches):
