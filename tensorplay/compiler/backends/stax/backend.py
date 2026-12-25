@@ -51,6 +51,7 @@ _STAX_OPTIONS = (
     "stax.freezing",
     "stax.max_autotune",
     "stax.coordinate_descent_tuning",
+    "stax.megakernel",
 )
 
 def _is_scalar(value: Any) -> bool:
@@ -128,6 +129,34 @@ def stax(
         "stax.coordinate_descent_tuning", False
     )
     freezing = resolved.get("stax.freezing", False)
+    cudagraphs_requested = resolved.get("stax.cudagraphs", False)
+    use_megakernel = resolved.get("stax.megakernel", False)
+    if use_megakernel:
+        from .programs.pattern_elevation import try_elevate_megakernel
+
+        training = any(
+            isinstance(x, tp.Tensor) and x.requires_grad and not tp.is_inference_mode_enabled()
+            for x in example_inputs
+        )
+        elevated = try_elevate_megakernel(
+            graph_module, example_inputs, training=training
+        )
+        if elevated is not None:
+            if not cudagraphs_requested:
+                return elevated
+            from ..cudagraphs import cudagraph_wrap
+
+            wrapped, reason = cudagraph_wrap(
+                elevated,
+                graph_module,
+                example_inputs,
+                dynamic=dynamic,
+                allow_input_mutations=True,
+            )
+            if reason is not None:
+                graph_module._stax_cudagraph_skip_reason = reason
+                return elevated
+            return wrapped
     # ``use_fusion``, ``max_autotune`` and ``coordinate_descent_tuning`` act by
     # the settings patched below: the rewrites and search tiers read those
     # while the region is lowered.  Passing them on as arguments as well would
@@ -140,7 +169,6 @@ def stax(
             "stax.triton=False is not supported: this backend writes kernels "
             "for this device as Triton programs and has no other form for them"
         )
-    cudagraphs_requested = resolved.get("stax.cudagraphs", False)
     # A setting the caller asked for is a setting something reads: the search
     # tiers and the graph rewrites read these while the region is lowered, so
     # they are set for exactly that long and the rest of the run keeps what it
