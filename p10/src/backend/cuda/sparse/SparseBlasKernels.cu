@@ -4,6 +4,7 @@
 
 #include "SparseKernels.cuh"
 #include "SparseKernels.h"
+#include "CuSparseHelpers.cuh"
 #include "CUDARuntime.h"
 #include "Complex.h"
 
@@ -203,23 +204,13 @@ Tensor& sparse_sampled_addmm_out_sparse_csr_cuda(
                  "device");
     }
     const DType dtype = self.dtype();
-    if (dtype != DType::Float32 && dtype != DType::Float64 &&
+    if (dtype != DType::Float16 && dtype != DType::BFloat16 &&
+        dtype != DType::Float32 && dtype != DType::Float64 &&
         dtype != DType::ComplexFloat && dtype != DType::ComplexDouble) {
         TP_THROW(RuntimeError,
                  "sparse_sampled_addmm: expected self to be a "
                  "floating-point or complex tensor, but got ",
                  toString(dtype));
-    }
-
-    if (&result != &self || !result._values().is_contiguous()) {
-        Tensor crow = self._crow_indices().contiguous().clone();
-        Tensor col = self._col_indices().contiguous().clone();
-        Tensor values = self._values().contiguous().clone();
-        result.unsafeGetTensorImpl()->set_sparse_compressed_state(
-            crow.unsafeGetTensorImpl(), col.unsafeGetTensorImpl(),
-            values.unsafeGetTensorImpl(),
-            static_cast<std::vector<int64_t>>(self.shape()),
-            TensorImpl::kSparseCSRLayout, {0, 0});
     }
 
     const int64_t nnz = self._nnz();
@@ -230,6 +221,27 @@ Tensor& sparse_sampled_addmm_out_sparse_csr_cuda(
 
     const int64_t K = mat1.size(mat1.dim() - 1);
     const int64_t N = mat2.size(mat2.dim() - 1);
+
+#if TP_HAS_NATIVE_CUSPARSE
+    if (cusparse_supports_dtype(dtype)) {
+        const int64_t dim = result.dim();
+        const int64_t batch = dim == 2 ? 1 : result.size(0);
+        const int64_t M = result.size(dim - 2);
+        const int64_t nnz_per_batch = result._values().size(-1);
+        Tensor crow_flat = result._crow_indices().reshape({-1}).contiguous();
+        Tensor col_flat = result._col_indices().reshape({-1}).contiguous();
+        Tensor val_flat = result._values().reshape({-1});
+        cusparse_csr_sddmm(
+            mat1, mat2,
+            CUSPARSE_OPERATION_NON_TRANSPOSE,
+            CUSPARSE_OPERATION_NON_TRANSPOSE,
+            crow_flat, col_flat, val_flat,
+            batch, M, K, N, nnz_per_batch,
+            alpha, beta);
+        return result;
+    }
+#endif
+
     Tensor mat1_c = mat1.is_contiguous() ? mat1 : mat1.contiguous();
     Tensor mat2_t = mat2.transpose(-1, -2).contiguous();
     FlatCsr flat = flatten_csr(result);

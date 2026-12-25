@@ -121,6 +121,14 @@ Tensor sparse_mm_cuda(const Tensor& self, const Tensor& dense);
 Tensor _sparse_addmm_cuda(const Tensor& self, const Tensor& mat1,
                           const Tensor& mat2, const Scalar& beta,
                           const Scalar& alpha);
+// SparseCUDA matrix/vector products routed through native cuSPARSE (SpMM,
+// SpMV, and CSR SpGEMM).
+Tensor mm_sparse_cuda(const Tensor& self, const Tensor& other);
+Tensor addmm_sparse_cuda(const Tensor& input, const Tensor& mat1,
+                         const Tensor& mat2, const Scalar& beta,
+                         const Scalar& alpha);
+Tensor mv_sparse_cuda(const Tensor& self, const Tensor& vec);
+Tensor matmul_sparse_cuda(const Tensor& self, const Tensor& other);
 // Sparse CSR sampled SpMM on CUDA: out = alpha * (mat1 @ mat2)[pattern] +
 // beta * out, evaluated only on the stored entries of `self`/`out`.
 Tensor& sparse_sampled_addmm_out_sparse_csr_cuda(

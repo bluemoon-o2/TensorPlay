@@ -4,6 +4,7 @@
 
 #include "SparseKernels.cuh"
 #include "SparseKernels.h"
+#include "CuSparseHelpers.cuh"
 #include "CUDARuntime.h"
 #include "Atomic.cuh"
 #include "Complex.h"
@@ -277,6 +278,18 @@ std::tuple<Tensor, Tensor> _sparse_mm_reduce_impl_sparse_csr_cuda(
         return std::make_tuple(std::move(out), std::move(arg_out));
     }
 
+#if TP_HAS_NATIVE_CUSPARSE
+    if (op == 0 && cusparse_supports_dtype(self_csr.dtype())) {
+        cusparse_csr_spmm(
+            self_csr._crow_indices(), self_csr._col_indices(),
+            self_csr._values(), M, self_csr.size(1), nnz,
+            CUSPARSE_OPERATION_NON_TRANSPOSE, other, out,
+            Scalar(1.0), Scalar(0.0));
+        return std::make_tuple(std::move(out), std::move(arg_out));
+    }
+#endif
+
+    Tensor other_c = other.is_contiguous() ? other : other.contiguous();
     const bool need_arg = GradMode::is_enabled() &&
                           (self.requires_grad() || other.requires_grad()) &&
                           (op == 2 || op == 3);
@@ -301,7 +314,7 @@ std::tuple<Tensor, Tensor> _sparse_mm_reduce_impl_sparse_csr_cuda(
                     <<<blocks, threads, 0, stream>>>(
                         total, K, nnz, crow.data_ptr<int64_t>(),
                         col.data_ptr<int64_t>(), val.data_ptr<scalar_t>(),
-                        other.const_data_ptr<scalar_t>(),
+                        other_c.const_data_ptr<scalar_t>(),
                         out.data_ptr<scalar_t>(),
                         arg_i64.data_ptr<int64_t>(), op);
             }
@@ -322,7 +335,7 @@ std::tuple<Tensor, Tensor> _sparse_mm_reduce_impl_sparse_csr_cuda(
                         reinterpret_cast<const CudaComplexPair<real_t>*>(
                             val.data_ptr()),
                         reinterpret_cast<const CudaComplexPair<real_t>*>(
-                            other.const_data_ptr()),
+                            other_c.const_data_ptr()),
                         reinterpret_cast<CudaComplexPair<real_t>*>(
                             out.data_ptr()),
                         op);
@@ -331,7 +344,7 @@ std::tuple<Tensor, Tensor> _sparse_mm_reduce_impl_sparse_csr_cuda(
                     <<<blocks, threads, 0, stream>>>(
                         total, K, crow.data_ptr<int64_t>(),
                         col.data_ptr<int64_t>(), val.data_ptr<scalar_t>(),
-                        other.const_data_ptr<scalar_t>(),
+                        other_c.const_data_ptr<scalar_t>(),
                         out.data_ptr<scalar_t>(), op);
             }
         });
@@ -406,6 +419,19 @@ std::tuple<Tensor, Tensor> _sparse_mm_reduce_impl_backward_sparse_csr_cuda(
                       "CUDA spmm_reduce backward input arg kernel");
         } else {
             // row indices of each stored element.
+#if TP_HAS_NATIVE_CUSPARSE
+            if (op == 0 && cusparse_supports_dtype(self.dtype()) && nnz > 0) {
+                Tensor grad_vals = grad_self._values();
+                cusparse_csr_sddmm(
+                    grad_out_c, other_c,
+                    CUSPARSE_OPERATION_NON_TRANSPOSE,
+                    CUSPARSE_OPERATION_TRANSPOSE,
+                    crow, col, grad_vals,
+                    /*batch=*/1, M, K, self.size(1), nnz,
+                    Scalar(1.0), Scalar(0.0));
+            } else
+#endif
+            {
             Tensor row = Tensor::_convert_indices_from_csr_to_coo(
                 crow, col, /*out_int32=*/false, /*transpose=*/false)
                              .select(0, 0)
@@ -424,6 +450,7 @@ std::tuple<Tensor, Tensor> _sparse_mm_reduce_impl_backward_sparse_csr_cuda(
             });
             checkCuda(cudaGetLastError(),
                       "CUDA spmm_reduce backward input kernel");
+            }
         }
     }
 
@@ -448,6 +475,16 @@ std::tuple<Tensor, Tensor> _sparse_mm_reduce_impl_backward_sparse_csr_cuda(
             checkCuda(cudaGetLastError(),
                       "CUDA spmm_reduce backward other arg kernel");
         } else {
+#if TP_HAS_NATIVE_CUSPARSE
+            if (op == 0 && cusparse_supports_dtype(self.dtype()) && nnz > 0) {
+                cusparse_csr_spmm(
+                    self._crow_indices(), self._col_indices(), self._values(),
+                    M, self.size(1), nnz,
+                    CUSPARSE_OPERATION_TRANSPOSE, grad_out_c, grad_other,
+                    Scalar(1.0), Scalar(0.0));
+            } else
+#endif
+            {
             Tensor row = Tensor::_convert_indices_from_csr_to_coo(
                 crow, col, /*out_int32=*/false, /*transpose=*/false)
                              .select(0, 0)
@@ -465,6 +502,7 @@ std::tuple<Tensor, Tensor> _sparse_mm_reduce_impl_backward_sparse_csr_cuda(
             });
             checkCuda(cudaGetLastError(),
                       "CUDA spmm_reduce backward other kernel");
+            }
         }
     }
     return std::make_tuple(std::move(grad_self), std::move(grad_other));

@@ -1,5 +1,6 @@
 #include "SparseKernels.cuh"
 #include "SparseKernels.h"
+#include "CuSparseHelpers.cuh"
 #include "CUDARuntime.h"
 #include "Complex.h"
 
@@ -89,6 +90,33 @@ __global__ void sparse_csr_mm_complex_kernel(
     out[linear].imag = static_cast<real_t>(imag);
 }
 
+Tensor to_canonical_csr_cuda(const Tensor& tensor, const char* op_name) {
+    if (!tensor.is_sparse()) {
+        TP_THROW(RuntimeError, op_name, ": expected a sparse tensor");
+    }
+    if (tensor.dim() != 2) {
+        TP_THROW(RuntimeError, op_name, ": matrices expected, got ",
+                 tensor.dim(), "-D tensor");
+    }
+    const bool blocked = tensor.is_sparse_bsr() || tensor.is_sparse_bsc();
+    if (tensor.sparse_dim() != 2 ||
+        (tensor._values().dim() != 1 && !blocked)) {
+        TP_THROW(RuntimeError, op_name, ": hybrid sparse tensors are not supported");
+    }
+    if (tensor.is_sparse_csr()) {
+        return tensor;
+    }
+    if (tensor.is_sparse_csc() || tensor.is_sparse_bsr() ||
+        tensor.is_sparse_bsc()) {
+        return compressed_to_csr_cuda(tensor);
+    }
+    Tensor canonical = tensor.is_coalesced() ? tensor : tensor.coalesce();
+    if (canonical._values().dim() != 1) {
+        TP_THROW(RuntimeError, op_name, ": hybrid COO tensors are not supported");
+    }
+    return coo_to_csr_native(canonical);
+}
+
 } // namespace
 
 
@@ -112,34 +140,32 @@ Tensor sparse_mm_cuda(const Tensor& self, const Tensor& dense) {
         TP_THROW(DeviceMismatchError,
                  "sparse_mm(): operands must be on the same device");
     }
-    constexpr int threads = 128;
-    Tensor source = self;
-    if (self.is_sparse_csr()) {
-        if (self.sparse_dim() != 2 || self._values().dim() != 1) {
-            TP_THROW(RuntimeError,
-                     "sparse_mm(): hybrid CSR tensors are not supported");
-        }
-    } else {
-        if (self.sparse_dim() != 2) {
-            TP_THROW(RuntimeError,
-                     "sparse_mm(): hybrid COO tensors are not supported");
-        }
-        Tensor canonical = self.is_coalesced() ? self : self.coalesce();
-        if (canonical._values().dim() != 1) {
-            TP_THROW(RuntimeError,
-                     "sparse_mm(): hybrid COO tensors are not supported");
-        }
-        source = coo_to_csr_native(canonical);
+    Tensor source = to_canonical_csr_cuda(self, "sparse_mm()");
+    const int64_t rows = self.size(0);
+    const int64_t inner = self.size(1);
+    const int64_t cols = dense.size(1);
+    Tensor out = Tensor::empty({rows, cols}, self.dtype(), self.device());
+    if (rows == 0 || cols == 0) {
+        return out;
     }
-
+#if TP_HAS_NATIVE_CUSPARSE
+    if (cusparse_supports_dtype(self.dtype())) {
+        cusparse_csr_spmm(source._crow_indices(), source._col_indices(),
+                          source._values(), rows, inner, source._nnz(),
+                          CUSPARSE_OPERATION_NON_TRANSPOSE, dense, out,
+                          Scalar(1.0), Scalar(0.0));
+        return out;
+    }
+#endif
+    out.zero_();
+    constexpr int threads = 128;
     Tensor crow = source._crow_indices().contiguous();
     Tensor col = source._col_indices().contiguous();
     Tensor values = source._values().contiguous();
+    if (crow.dtype() != DType::Int64) crow = crow.to(DType::Int64);
+    if (col.dtype() != DType::Int64) col = col.to(DType::Int64);
     Tensor dense_contiguous = dense.is_contiguous() ? dense : dense.contiguous();
-    Tensor out = Tensor::zeros({self.size(0), dense.size(1)}, self.dtype(),
-                               self.device());
-    const int64_t cols = dense.size(1);
-    const int64_t total = self.size(0) * cols;
+    const int64_t total = rows * cols;
     if (total > 0) {
         const cudaStream_t mm_stream = getCurrentCUDAStream().stream();
         const int blocks = static_cast<int>((total + threads - 1) / threads);
@@ -321,21 +347,33 @@ Tensor _sparse_addmm_cuda(const Tensor& self, const Tensor& mat1,
     }
 
     Tensor self_b = broadcast_addmm_seed_cuda(self, rows, cols);
-    Tensor source = mat1;
-    if (mat1.is_sparse_csc() || mat1.is_sparse_bsr() ||
-        mat1.is_sparse_bsc()) {
-        source = compressed_to_csr_cuda(mat1);
-    } else if (!mat1.is_sparse_csr()) {
-        Tensor canonical = mat1.is_coalesced() ? mat1 : mat1.coalesce();
-        source = coo_to_csr_native(canonical);
+    Tensor source = to_canonical_csr_cuda(mat1, "_sparse_addmm()");
+    Tensor out = Tensor::empty({rows, cols}, mat1.dtype(), mat1.device());
+    const int64_t total = rows * cols;
+    if (total == 0) {
+        return out;
     }
+
+#if TP_HAS_NATIVE_CUSPARSE
+    if (cusparse_supports_dtype(mat1.dtype())) {
+        if (!scalar_is_zero(beta, mat1.dtype())) {
+            out.copy_(self_b);
+        }
+        cusparse_csr_spmm(source._crow_indices(), source._col_indices(),
+                          source._values(), rows, inner, source._nnz(),
+                          CUSPARSE_OPERATION_NON_TRANSPOSE, mat2, out,
+                          alpha, beta);
+        return out;
+    }
+#endif
+
     Tensor crow = source._crow_indices().contiguous();
     Tensor col = source._col_indices().contiguous();
     Tensor values = source._values().contiguous();
+    if (crow.dtype() != DType::Int64) crow = crow.to(DType::Int64);
+    if (col.dtype() != DType::Int64) col = col.to(DType::Int64);
     Tensor dense_contiguous = mat2.is_contiguous() ? mat2 : mat2.contiguous();
-    Tensor out = Tensor::empty({rows, cols}, mat1.dtype(), mat1.device());
 
-    const int64_t total = rows * cols;
     if (total > 0) {
         constexpr int threads = 128;
         const cudaStream_t mm_stream = getCurrentCUDAStream().stream();
@@ -378,6 +416,151 @@ Tensor _sparse_addmm_cuda(const Tensor& self, const Tensor& mat1,
         checkCuda(cudaGetLastError(), "CUDA _sparse_addmm kernel");
     }
     return out;
+}
+
+Tensor mm_sparse_cuda(const Tensor& self, const Tensor& other) {
+    if (self.dim() != 2 || other.dim() != 2) {
+        TP_THROW(RuntimeError, "mm(): expected 2-D matrices, got ",
+                 self.dim(), "-D and ", other.dim(), "-D");
+    }
+    if (self.size(1) != other.size(0)) {
+        TP_THROW(RuntimeError, "mm(): mat1 and mat2 shapes cannot be multiplied (",
+                 self.size(0), "x", self.size(1), " and ",
+                 other.size(0), "x", other.size(1), ")");
+    }
+    if (self.dtype() != other.dtype()) {
+        TP_THROW(TypeError, "mm(): expected operands to share one dtype");
+    }
+    if (self.device() != other.device()) {
+        TP_THROW(DeviceMismatchError, "mm(): operands must be on the same device");
+    }
+
+    if (self.is_sparse() && !other.is_sparse()) {
+        return sparse_mm_cuda(self, other);
+    }
+
+#if TP_HAS_NATIVE_CUSPARSE
+    if (cusparse_supports_dtype(self.dtype())) {
+        if (!self.is_sparse() && other.is_sparse()) {
+            // (self @ other) = (other^T @ self^T)^T
+            Tensor other_csr = to_canonical_csr_cuda(other, "mm()");
+            const int64_t M = self.size(0);
+            const int64_t K = self.size(1);
+            const int64_t N = other.size(1);
+            Tensor out_t = Tensor::empty({N, M}, self.dtype(), self.device());
+            if (M > 0 && N > 0) {
+                cusparse_csr_spmm(other_csr._crow_indices(),
+                                  other_csr._col_indices(),
+                                  other_csr._values(), K, N, other_csr._nnz(),
+                                  CUSPARSE_OPERATION_TRANSPOSE,
+                                  self.transpose(0, 1), out_t,
+                                  Scalar(1.0), Scalar(0.0));
+            }
+            return out_t.transpose(0, 1).contiguous();
+        }
+        if (self.is_sparse() && other.is_sparse()) {
+            Tensor a_csr = to_canonical_csr_cuda(self, "mm()");
+            Tensor b_csr = to_canonical_csr_cuda(other, "mm()");
+            return cusparse_csr_spgemm(a_csr, b_csr, Scalar(1.0));
+        }
+    }
+#endif
+    TP_THROW(NotImplementedError,
+             "mm(): unsupported sparse layout/dtype combination on CUDA");
+}
+
+Tensor addmm_sparse_cuda(const Tensor& input, const Tensor& mat1,
+                         const Tensor& mat2, const Scalar& beta,
+                         const Scalar& alpha) {
+    if (mat1.is_sparse() && !mat2.is_sparse() && !input.is_sparse()) {
+        return _sparse_addmm_cuda(input, mat1, mat2, beta, alpha);
+    }
+#if TP_HAS_NATIVE_CUSPARSE
+    if (cusparse_supports_dtype(mat1.dtype())) {
+        if (!mat1.is_sparse() && mat2.is_sparse() && !input.is_sparse()) {
+            if (mat1.dim() != 2 || mat2.dim() != 2 || mat1.size(1) != mat2.size(0)) {
+                TP_THROW(RuntimeError, "addmm(): incompatible matrix shapes");
+            }
+            if (mat1.dtype() != mat2.dtype() || input.dtype() != mat1.dtype()) {
+                TP_THROW(TypeError, "addmm(): all operands must share one dtype");
+            }
+            if (mat1.device() != mat2.device() || input.device() != mat1.device()) {
+                TP_THROW(DeviceMismatchError,
+                         "addmm(): all operands must be on the same device");
+            }
+            const int64_t M = mat1.size(0);
+            const int64_t K = mat1.size(1);
+            const int64_t N = mat2.size(1);
+            Tensor mat2_csr = to_canonical_csr_cuda(mat2, "addmm()");
+            Tensor seed = broadcast_addmm_seed_cuda(input, M, N);
+            Tensor out_t = Tensor::empty({N, M}, mat1.dtype(), mat1.device());
+            if (M > 0 && N > 0) {
+                if (!scalar_is_zero(beta, mat1.dtype())) {
+                    out_t.copy_(seed.transpose(0, 1));
+                }
+                cusparse_csr_spmm(mat2_csr._crow_indices(),
+                                  mat2_csr._col_indices(),
+                                  mat2_csr._values(), K, N, mat2_csr._nnz(),
+                                  CUSPARSE_OPERATION_TRANSPOSE,
+                                  mat1.transpose(0, 1), out_t, alpha, beta);
+            }
+            return out_t.transpose(0, 1).contiguous();
+        }
+        if (mat1.is_sparse() && mat2.is_sparse() &&
+            scalar_is_zero(beta, mat1.dtype())) {
+            Tensor a_csr = to_canonical_csr_cuda(mat1, "addmm()");
+            Tensor b_csr = to_canonical_csr_cuda(mat2, "addmm()");
+            return cusparse_csr_spgemm(a_csr, b_csr, alpha);
+        }
+    }
+#endif
+    TP_THROW(NotImplementedError,
+             "addmm(): unsupported sparse layout/dtype combination on CUDA");
+}
+
+Tensor mv_sparse_cuda(const Tensor& self, const Tensor& vec) {
+    if (!self.is_sparse() || vec.is_sparse()) {
+        TP_THROW(RuntimeError,
+                 "mv(): expected sparse 2-D matrix and dense 1-D vector");
+    }
+    if (self.dim() != 2 || vec.dim() != 1) {
+        TP_THROW(RuntimeError, "mv(): expected 2-D matrix and 1-D vector");
+    }
+    if (self.size(1) != vec.size(0)) {
+        TP_THROW(RuntimeError, "mv(): shape mismatch (", self.size(0), "x",
+                 self.size(1), " and ", vec.size(0), ")");
+    }
+    if (self.dtype() != vec.dtype()) {
+        TP_THROW(TypeError, "mv(): operands must share one dtype");
+    }
+    if (self.device() != vec.device()) {
+        TP_THROW(DeviceMismatchError, "mv(): operands must be on the same device");
+    }
+    Tensor src_csr = to_canonical_csr_cuda(self, "mv()");
+    const int64_t M = self.size(0);
+    const int64_t K = self.size(1);
+#if TP_HAS_NATIVE_CUSPARSE
+    if (cusparse_supports_dtype(self.dtype())) {
+        Tensor out = Tensor::empty({M}, self.dtype(), self.device());
+        cusparse_csr_spmv(src_csr._crow_indices(), src_csr._col_indices(),
+                          src_csr._values(), M, K, src_csr._nnz(),
+                          CUSPARSE_OPERATION_NON_TRANSPOSE, vec, out,
+                          Scalar(1.0), Scalar(0.0));
+        return out;
+    }
+#endif
+    return sparse_mm_cuda(src_csr, vec.unsqueeze(-1)).squeeze(-1);
+}
+
+Tensor matmul_sparse_cuda(const Tensor& self, const Tensor& other) {
+    if (self.dim() == 2 && other.dim() == 2) {
+        return mm_sparse_cuda(self, other);
+    }
+    if (self.dim() == 2 && other.dim() == 1 && self.is_sparse() && !other.is_sparse()) {
+        return mv_sparse_cuda(self, other);
+    }
+    TP_THROW(NotImplementedError,
+             "matmul(): sparse CUDA supports 2-D x 2-D and 2-D x 1-D operands");
 }
 
 namespace {

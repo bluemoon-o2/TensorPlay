@@ -1420,6 +1420,14 @@ Tensor clone_impl(const Tensor& self, std::optional<MemoryFormat> memory_format)
             TP_THROW(RuntimeError, "unsupported memory format option ",
                      toString(*memory_format));
         }
+        if (self.is_sparse_compressed()) {
+            return Tensor::make_sparse_compressed_tensor(
+                self._crow_indices().clone(), self._col_indices().clone(),
+                self._values().clone(),
+                static_cast<std::vector<int64_t>>(self.shape()),
+                self.unsafeGetTensorImpl()->sparse_layout(),
+                self.sparse_blocksize());
+        }
         return Tensor::make_sparse_coo_tensor(self._indices().clone(), self._values().clone(),
                                               static_cast<std::vector<int64_t>>(self.shape()),
                                               self.is_coalesced());

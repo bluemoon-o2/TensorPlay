@@ -41,6 +41,10 @@ TENSORPLAY_LIBRARY_IMPL(SparseCUDA, CopySparseKernels) {
     m.impl("_nnz", sparse_nnz_cuda);
     m.impl("sparse_mm", sparse_mm_cuda);
     m.impl("_sparse_addmm", _sparse_addmm_cuda);
+    m.impl("mm", mm_sparse_cuda);
+    m.impl("addmm", addmm_sparse_cuda);
+    m.impl("mv", mv_sparse_cuda);
+    m.impl("matmul", matmul_sparse_cuda);
     m.impl("sparse_sampled_addmm", sparse_sampled_addmm_sparse_csr_cuda);
     m.impl("sparse_sampled_addmm.out",
            sparse_sampled_addmm_out_sparse_csr_cuda);

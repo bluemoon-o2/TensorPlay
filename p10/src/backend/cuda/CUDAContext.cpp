@@ -52,6 +52,14 @@ void checkCusolver(cusolverStatus_t error, const char* operation) {
     }
 }
 
+void checkCusparse(cusparseStatus_t error, const char* operation) {
+    if (error != CUSPARSE_STATUS_SUCCESS) {
+        TP_THROW(RuntimeError,
+                 std::string(operation) + " failed: cusparse error " +
+                     std::to_string(static_cast<int>(error)));
+    }
+}
+
 #ifdef USE_CUDNN
 void checkCudnn(cudnnStatus_t error, const char* operation) {
     if (error != CUDNN_STATUS_SUCCESS) {
@@ -64,6 +72,7 @@ void checkCudnn(cudnnStatus_t error, const char* operation) {
 struct DeviceHandles {
     cusolverDnHandle_t cusolver_dn = nullptr;
     cusolverSpHandle_t cusolver_sp = nullptr;
+    cusparseHandle_t cusparse = nullptr;
     cublasHandle_t cublas = nullptr;
     cublasLtHandle_t cublas_lt = nullptr;
 #ifdef USE_CUDNN
@@ -83,12 +92,11 @@ DeviceHandles& handlesForCurrentDevice() {
     auto* created = new DeviceHandles();
     checkCusolver(cusolverDnCreate(&created->cusolver_dn), "cusolverDnCreate");
 #if defined(USE_METAX) || defined(USE_COREX)
-    // The compatibility sparse-solver entry point reports this device as
-    // unsupported, so the handle cannot be created up front.  It is created
-    // on demand by the accessor, which then surfaces the failure at the
-    // point a sparse routine is actually reached.
+    // The compatibility sparse entry points may report this device as
+    // unsupported, so sparse handles are created on demand by their accessors.
 #else
     checkCusolver(cusolverSpCreate(&created->cusolver_sp), "cusolverSpCreate");
+    checkCusparse(cusparseCreate(&created->cusparse), "cusparseCreate");
 #endif
     checkCublas(cublasCreate(&created->cublas), "cublasCreate");
     checkCublas(cublasLtCreate(&created->cublas_lt), "cublasLtCreate");
@@ -146,6 +154,18 @@ cusolverSpHandle_t CUDAContext::getCusolverSpHandle() {
     checkCusolver(cusolverSpSetStream(handles.cusolver_sp, getCurrentCUDAStream().stream()),
                   "cusolverSpSetStream");
     return handles.cusolver_sp;
+}
+
+cusparseHandle_t CUDAContext::getCusparseHandle() {
+    auto& handles = handlesForCurrentDevice();
+#if defined(USE_METAX) || defined(USE_COREX)
+    if (handles.cusparse == nullptr) {
+        checkCusparse(cusparseCreate(&handles.cusparse), "cusparseCreate");
+    }
+#endif
+    checkCusparse(cusparseSetStream(handles.cusparse, getCurrentCUDAStream().stream()),
+                  "cusparseSetStream");
+    return handles.cusparse;
 }
 
 void CUDAContext::warmupHandles() {

@@ -10,6 +10,7 @@
 #include <cublasLt.h>
 #include <cusolverDn.h>
 #include <cusolverSp.h>
+#include <cusparse.h>
 #include <cuda_runtime.h>
 
 namespace tensorplay {
@@ -24,6 +25,7 @@ public:
     static cublasLtHandle_t getCublasLtHandle();
     static cusolverDnHandle_t getCusolverDnHandle();
     static cusolverSpHandle_t getCusolverSpHandle();
+    static cusparseHandle_t getCusparseHandle();
     // Creates every lazy library handle for the current device up front.
     // Handle creation performs internal allocations, which are illegal once
     // CUDAGraph::capture_begin calls this before cudaStreamBeginCapture.
