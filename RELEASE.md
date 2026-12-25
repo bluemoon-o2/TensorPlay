@@ -66,12 +66,12 @@ pip install --pre tensorplay --index-url https://download.tensorplay.cn/whl/nigh
 1. Make sure `docs/release-notes/vX.Y.0.md` is drafted (see below) — RCs can
    ship without it (GitHub auto-notes are used), but the stable must not.
 2. Tag and push: `git tag vX.Y.0-rc1 && git push origin vX.Y.0-rc1`.
-3. `publish-tag.yml` hands the tag to the runner orchestration workflow,
-   which provisions the temporary Linux CUDA runner and dispatches
-   `publish.yml` with `linux_cuda_runner=tensorplay-runner-48c-eph`. The
-   release run builds the full wheel matrix, creates a **prerelease**
-   GitHub Release and uploads every wheel; the pod is released afterwards.
-   PyPI and the stable indexes are untouched.
+3. `publish.yml` builds the full wheel matrix on GitHub-hosted runners by
+   default (with 6-shard CUDA prewarm for both Linux and Windows), creates a
+   **prerelease** GitHub Release and uploads every wheel. PyPI and the stable
+   indexes are untouched. (Optional, owner-only: the repository owner can
+   manually dispatch `publish-tag.yml` or the private runner orchestrator for
+   single-pod 48-core Linux CUDA acceleration.)
 4. Iterate (`-rc2`, ...) until the release is clean.
 
 ## Stable release process
@@ -85,14 +85,14 @@ pip install --pre tensorplay --index-url https://download.tensorplay.cn/whl/nigh
    result as `docs/release-notes/vX.Y.0.md`.
 2. **Set the version**: `version.txt` -> `X.Y.0` (no suffix).
 3. **Tag and push**: `git tag vX.Y.0 && git push origin vX.Y.0`.
-4. `publish-tag.yml` hands the tag to the runner orchestration workflow,
-   which provisions the temporary Linux CUDA runner and dispatches
-   `publish.yml` with `linux_cuda_runner=tensorplay-runner-48c-eph`. The
-   release run builds the matrix, creates the release with
-   `--notes-file docs/release-notes/vX.Y.0.md` (falls back to auto-notes),
+4. `publish.yml` builds the full matrix on GitHub-hosted runners by default
+   (with 6-shard CUDA prewarm for both Linux and Windows), creates the release
+   with `--notes-file docs/release-notes/vX.Y.0.md` (falls back to auto-notes),
    publishes CPU wheels to PyPI (trusted publishing, `pypi` environment) and
-   republishes the CUDA indexes on `pypi-pages`; the pod is released
-   afterwards.
+   republishes the CUDA/ROCm indexes on `pypi-pages`. (Optional, owner-only:
+   for faster single-pod Linux CUDA execution, the repository owner can
+   manually dispatch `publish-tag.yml` or the private runner orchestrator,
+   which passes `linux_cuda_runner` and skips `linux-cuda-prewarm`.)
 5. **Verify**: `pip install tensorplay==X.Y.0` from PyPI and each
    `whl/cuXXX/` index; check https://tensorplay.cn.
 6. **Open the next cycle**: bump `version.txt` to the next `X.(Y+1).0a0`,

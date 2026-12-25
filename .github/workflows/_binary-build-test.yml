@@ -487,6 +487,16 @@ jobs:
           python -m venv "$RUNNER_TEMP/build-venv"
           echo "$RUNNER_TEMP/build-venv/bin" >> "$GITHUB_PATH"
 
+      # Hosted ubuntu-22.04 runners carry ~25-30 GB of preinstalled SDKs
+      # unused by CUDA wheel builds; reclaiming them keeps headroom for the
+      # CUDA toolkit, 24 GB swapfile and multi-architecture fatbin links.
+      - name: Free disk space on hosted Linux CUDA runner
+        if: ${{ runner.os == 'Linux' && inputs.cuda != 'cpu' && runner.environment == 'github-hosted' }}
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h / /mnt || df -h /
+
       # Reuse a toolkit the runner machine already carries when its release
       # matches the lane's major.minor; only fall back to the installer
       # download (~4GB per CUDA version) when nothing suitable is installed.
@@ -634,7 +644,13 @@ jobs:
           export SCCACHE_BASEDIRS
           echo "SCCACHE_BASEDIRS=$SCCACHE_BASEDIRS"
           case "$RUNNER_OS" in
-            Linux)  bash .github/ci/linux/build.sh ;;
+            Linux)
+              if [[ "${{ inputs.prewarm_only }}" == "true" ]]; then
+                bash .github/ci/linux/build.sh shard "${{ inputs.compile_shard }}"
+              else
+                bash .github/ci/linux/build.sh
+              fi
+              ;;
             macOS)  bash .github/ci/macos/build.sh ;;
             Windows)
               if [[ "${{ inputs.prewarm_only }}" == "true" ]]; then

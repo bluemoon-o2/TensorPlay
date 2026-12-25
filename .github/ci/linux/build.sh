@@ -27,6 +27,10 @@ python3 "${SCRIPTPATH}/build_install_deps.py" "${REPO_ROOT}"
 bash "${SCRIPTPATH}/../../scripts/warm_sccache.sh"
 
 cd "${REPO_ROOT}"
+if [[ "${1:-}" == "shard" ]]; then
+  python3 "${SCRIPTPATH}/build_shard.py" "${2:-}"
+  exit 0
+fi
 # Build into a raw directory first. CPU wheels are then repacked through
 # auditwheel: it bundles the libraries the manylinux policy requires to
 # capture (libgomp among them), rewrites their RPATHs, and retags the

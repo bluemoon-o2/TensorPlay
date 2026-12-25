@@ -1,26 +1,27 @@
 name: publish-tag
 
-# Tag bridge for release publication.
+# Optional owner-only accelerated release bridge (manual dispatch).
 #
-# A matching v*.*.0 tag push dispatches the private runner orchestration
-# workflow, which provisions the temporary Linux CUDA runner, calls
-# publish.yml with linux_cuda_runner=tensorplay-runner-48c-eph, waits for the
-# release run and always cleans up the pod.  This public workflow only carries
-# the generic tag hand-off; it contains no FunHPC code or credentials.
+# Normal v*.*.0 tag pushes build directly on GitHub-hosted runners via
+# publish.yml (including 6-shard Linux/Windows CUDA sccache prewarm).
+# Only the repository owner can optionally run this workflow manually to
+# provision a temporary high-core Linux CUDA runner via the private
+# orchestrator and dispatch publish.yml with
+# linux_cuda_runner=tensorplay-runner-48c-eph.
+# This public workflow contains no FunHPC code or credentials.
 #
 # The orchestrator dispatch token is a fine-grained PAT scoped only to the
 # orchestrator repository's Actions permission, stored as
 # RUNNER_DISPATCH_TOKEN in this repository's secrets.
 
 on:
-  push:
-    tags: ['v*.*.0', 'v*.*.0-rc*']
   workflow_dispatch:
     inputs:
       tag:
         description: >
-          Release tag to publish through the runner orchestrator, e.g. v1.0.0.
-          Leave empty only when manually dispatching from a tag ref.
+          Release tag to publish through the optional accelerated runner
+          orchestrator, e.g. v1.0.0. Leave empty only when dispatching from a
+          tag ref.
         required: false
         type: string
         default: ""
@@ -32,8 +33,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify-owner:
+    name: verify-owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Restrict accelerated runner dispatch to repository owner
+        shell: bash
+        env:
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [[ "${ACTOR}" != "${OWNER}" || "${TRIGGERING_ACTOR}" != "${OWNER}" ]]; then
+            echo "::error::Accelerated runner orchestration is restricted to repository owner (${OWNER}); actor=${ACTOR}, triggering_actor=${TRIGGERING_ACTOR}."
+            exit 1
+          fi
+
   dispatch:
     name: dispatch-runner-orchestrator
+    needs: verify-owner
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:

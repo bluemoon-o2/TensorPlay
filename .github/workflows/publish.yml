@@ -5,14 +5,19 @@ name: publish
 # tested CUDA wheels through GitHub Releases, and let the wheel-index workflow
 # trigger the download-site rebuild.
 #
-# Release tags enter through publish-tag.yml, which provisions the temporary
-# Linux CUDA runner and dispatches this workflow with its tag and runner
-# override. Manual dispatches and repair runs can invoke this workflow
-# directly. Release candidates (v*.*.0-rc*) run the same matrix and create a
-# GitHub *prerelease*, but never touch PyPI or the stable wheel indexes (see
-# RELEASE.md for the full process).
+# Release tags push directly to this workflow and build the full matrix on
+# GitHub-hosted runners by default (with 6-shard CUDA prewarm for both Linux
+# and Windows so cold-cache six-architecture builds stay inside hosted limits).
+# For faster single-pod Linux CUDA execution, maintainers can optionally invoke
+# the private runner orchestrator (manually via publish-tag.yml or directly),
+# which passes linux_cuda_runner=tensorplay-runner-48c-eph and automatically
+# skips linux-cuda-prewarm. Release candidates (v*.*.0-rc*) run the same matrix
+# and create a GitHub *prerelease*, but never touch PyPI or the stable wheel
+# indexes (see RELEASE.md for the full process).
 
 on:
+  push:
+    tags: ['v*.*.0', 'v*.*.0-rc*']
   workflow_dispatch:
     inputs:
       tag:
@@ -154,8 +159,20 @@ jobs:
           echo "stable_tag=$stable_tag" >> "$GITHUB_OUTPUT"
           # The linux_cuda_runner input re-points the linux-x86_64 CUDA
           # lanes at dispatch time (hosted pool or a registered runner)
-          # without touching the checked-in default.
-          cuda_matrix="$(jq -c --slurpfile variants .github/cuda-variants.json --arg lcr "${{ inputs.linux_cuda_runner }}" --arg wcr "${{ inputs.windows_cuda_runner }}" '
+          # without touching the checked-in default.  Restrict overrides to
+          # the repository owner so non-owners cannot target an active
+          # owner-provisioned self-hosted runner.
+          lcr="${{ inputs.linux_cuda_runner }}"
+          if [[ -n "$lcr" ]]; then
+            actor="${{ github.actor }}"
+            triggering_actor="${{ github.triggering_actor }}"
+            owner="${{ github.repository_owner }}"
+            if [[ "$actor" != "$owner" || "$triggering_actor" != "$owner" ]]; then
+              echo "::error::linux_cuda_runner override is restricted to repository owner (${owner}); actor=${actor}, triggering_actor=${triggering_actor}."
+              exit 1
+            fi
+          fi
+          cuda_matrix="$(jq -c --slurpfile variants .github/cuda-variants.json --arg lcr "$lcr" --arg wcr "${{ inputs.windows_cuda_runner }}" '
             [
               .cuda_platforms[] as $platform |
               (if $lcr != "" and $platform.name == "linux-x86_64"
@@ -279,6 +296,46 @@ jobs:
               "${notes_args[@]}"
           fi
 
+  # On GitHub-hosted ubuntu-22.04 runners (4 cores / 16 GB), a cold-cache
+  # six-architecture cu130 build can approach the six-hour job limit.  Fan the
+  # compile out over 6 parallel hosted shards to populate sccache first; skip
+  # automatically when an optional self-hosted Linux CUDA runner is provided.
+  linux-cuda-prewarm:
+    name: linux-cuda-prewarm-${{ matrix.shard }}
+    if: >-
+      inputs.pypi_only != 'true' && !cancelled()
+      && inputs.linux_cuda_runner == ''
+      && contains(needs.define-wheel-matrix.outputs.cuda, 'linux-x86_64-cu130')
+    needs:
+      - define-wheel-matrix
+      - create-release
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_binary-build-test.yml
+    with:
+      build_name: tensorplay-linux-x86_64-cu130-prewarm-${{ matrix.shard }}
+      build_environment: release-linux-x86_64-py3.12-cu130-prewarm-${{ matrix.shard }}
+      runs_on: ubuntu-22.04
+      python_version: "3.12"
+      cuda: cu130
+      cuda_toolkit: "13.0.2"
+      upload_release: false
+      save_cache: false
+      checkout_ref: ${{ inputs.build_ref != '' && inputs.build_ref || inputs.tag }}
+      release_tag_name: ${{ inputs.tag }}
+      max_jobs: ${{ inputs.max_jobs }}
+      s3_cache: ${{ inputs.s3_cache }}
+      prewarm_only: true
+      compile_shard: "${{ matrix.shard }}/6"
+    secrets: inherit
+
   # A full-architecture Windows CUDA build compiles every CUDA translation
   # unit (including the fused-attention leaves) for six architectures.  That
   # does not fit a single six-hour GitHub-hosted Windows job, so fan the
@@ -370,11 +427,14 @@ jobs:
     # so both success and skipped outcomes let the CUDA matrix run.
     if: >-
       inputs.pypi_only != 'true' && !cancelled()
+      && (needs.linux-cuda-prewarm.result == 'success'
+          || needs.linux-cuda-prewarm.result == 'skipped')
       && (needs.windows-cuda-prewarm.result == 'success'
           || needs.windows-cuda-prewarm.result == 'skipped')
     needs:
       - define-wheel-matrix
       - create-release
+      - linux-cuda-prewarm
       - windows-cuda-prewarm
     strategy:
       fail-fast: false
