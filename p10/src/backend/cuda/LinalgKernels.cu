@@ -147,7 +147,9 @@ struct LinalgMath<cuComplex> {
     static constexpr bool is_complex = true;
     __host__ __device__ static inline cuComplex zero() { return make_cuFloatComplex(0.0f, 0.0f); }
     __host__ __device__ static inline cuComplex one() { return make_cuFloatComplex(1.0f, 0.0f); }
-    __host__ __device__ static inline cuComplex mul(cuComplex a, cuComplex b) { return cuCmulf(a, b); }
+    __host__ __device__ static inline cuComplex mul(cuComplex a, cuComplex b) {
+        return make_cuFloatComplex(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+    }
     __host__ __device__ static inline cuComplex neg(cuComplex a) { return make_cuFloatComplex(-a.x, -a.y); }
     __device__ static inline float abs_val(cuComplex a) { return hypotf(a.x, a.y); }
     __device__ static inline float abs2(cuComplex a) { return a.x * a.x + a.y * a.y; }
@@ -168,7 +170,9 @@ struct LinalgMath<cuDoubleComplex> {
     static constexpr bool is_complex = true;
     __host__ __device__ static inline cuDoubleComplex zero() { return make_cuDoubleComplex(0.0, 0.0); }
     __host__ __device__ static inline cuDoubleComplex one() { return make_cuDoubleComplex(1.0, 0.0); }
-    __host__ __device__ static inline cuDoubleComplex mul(cuDoubleComplex a, cuDoubleComplex b) { return cuCmul(a, b); }
+    __host__ __device__ static inline cuDoubleComplex mul(cuDoubleComplex a, cuDoubleComplex b) {
+        return make_cuDoubleComplex(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+    }
     __host__ __device__ static inline cuDoubleComplex neg(cuDoubleComplex a) { return make_cuDoubleComplex(-a.x, -a.y); }
     __device__ static inline double abs_val(cuDoubleComplex a) { return ::hypot(a.x, a.y); }
     __device__ static inline double abs2(cuDoubleComplex a) { return a.x * a.x + a.y * a.y; }
