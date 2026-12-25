@@ -5,7 +5,8 @@
 
 namespace tensorplay {
 
-SizesAndStrides::SizesAndStrides(const std::vector<int64_t>& sizes) {
+SizesAndStrides::SizesAndStrides(const std::vector<int64_t>& sizes)
+    : size_(0), inline_storage_{}, numel_cache_(-1) {
     set_extent(sizes.size());
     if (!sizes.empty()) {
         std::copy(sizes.begin(), sizes.end(), sizes_data());
@@ -16,7 +17,8 @@ SizesAndStrides::SizesAndStrides(const std::vector<int64_t>& sizes) {
     }
 }
 
-SizesAndStrides::SizesAndStrides(const std::vector<int64_t>& sizes, const std::vector<int64_t>& strides) {
+SizesAndStrides::SizesAndStrides(const std::vector<int64_t>& sizes, const std::vector<int64_t>& strides)
+    : size_(0), inline_storage_{}, numel_cache_(-1) {
     if (sizes.size() != strides.size()) {
         TP_THROW(ValueError, "Sizes and strides must have the same length");
     }
@@ -28,33 +30,35 @@ SizesAndStrides::SizesAndStrides(const std::vector<int64_t>& sizes, const std::v
 }
 
 SizesAndStrides::SizesAndStrides(const SizesAndStrides& other)
-    : size_(other.size_),
-      inline_sizes_{},
-      inline_strides_{},
-      heap_sizes_(other.is_heap() ? std::unique_ptr<int64_t[]>(new int64_t[other.size_]) : nullptr),
-      heap_strides_(other.is_heap() ? std::unique_ptr<int64_t[]>(new int64_t[other.size_]) : nullptr),
-      numel_cache_(other.numel_cache_) {
-    if (size_ == 0) return;
-    if (is_heap()) {
-        std::copy(other.sizes_data(), other.sizes_data() + size_, heap_sizes_.get());
-        std::copy(other.strides_data(), other.strides_data() + size_, heap_strides_.get());
+    : size_(other.size_), inline_storage_{}, numel_cache_(other.numel_cache_) {
+    if (is_inline()) {
+        if (size_ > 0) {
+            std::copy(other.inline_storage_,
+                      other.inline_storage_ + kInlineSize * 2,
+                      inline_storage_);
+        }
     } else {
-        std::copy(other.inline_sizes_, other.inline_sizes_ + size_, inline_sizes_);
-        std::copy(other.inline_strides_, other.inline_strides_ + size_, inline_strides_);
+        out_of_line_ = new int64_t[size_ * 2];
+        std::copy(other.out_of_line_,
+                  other.out_of_line_ + size_ * 2,
+                  out_of_line_);
     }
 }
 
 SizesAndStrides::SizesAndStrides(SizesAndStrides&& other) noexcept
-    : size_(other.size_),
-      inline_sizes_{},
-      inline_strides_{},
-      heap_sizes_(std::move(other.heap_sizes_)),
-      heap_strides_(std::move(other.heap_strides_)),
-      numel_cache_(other.numel_cache_) {
-    if (!is_heap() && size_ > 0) {
-        std::copy(other.inline_sizes_, other.inline_sizes_ + size_, inline_sizes_);
-        std::copy(other.inline_strides_, other.inline_strides_ + size_, inline_strides_);
+    : size_(other.size_), inline_storage_{}, numel_cache_(other.numel_cache_) {
+    if (is_inline()) {
+        if (size_ > 0) {
+            std::copy(other.inline_storage_,
+                      other.inline_storage_ + kInlineSize * 2,
+                      inline_storage_);
+        }
+    } else {
+        out_of_line_ = other.out_of_line_;
+        other.out_of_line_ = nullptr;
     }
+    other.size_ = 0;
+    other.numel_cache_ = -1;
 }
 
 SizesAndStrides& SizesAndStrides::operator=(const SizesAndStrides& other) {
@@ -77,13 +81,16 @@ void SizesAndStrides::set_extent(size_t new_size) {
     const bool was_heap = is_heap();
     const bool will_be_heap = new_size > kInlineSize;
     if (will_be_heap) {
-        if (!was_heap || size_ != new_size) {
-            heap_sizes_.reset(new int64_t[new_size]);
-            heap_strides_.reset(new int64_t[new_size]);
+        if (!was_heap) {
+            out_of_line_ = new int64_t[new_size * 2];
+        } else if (size_ != new_size) {
+            int64_t* fresh = new int64_t[new_size * 2];
+            delete[] out_of_line_;
+            out_of_line_ = fresh;
         }
     } else if (was_heap) {
-        heap_sizes_.reset();
-        heap_strides_.reset();
+        delete[] out_of_line_;
+        std::fill(inline_storage_, inline_storage_ + kInlineSize * 2, int64_t{0});
     }
     size_ = new_size;
     numel_cache_ = -1;

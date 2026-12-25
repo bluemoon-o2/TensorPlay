@@ -18,7 +18,13 @@ public:
     static constexpr size_t kInlineSize = 5;
 
     // Default constructor: 0-dim (scalar) tensor.
-    SizesAndStrides() = default;
+    SizesAndStrides() noexcept : size_(0), inline_storage_{}, numel_cache_(-1) {}
+
+    ~SizesAndStrides() noexcept {
+        if (!is_inline()) {
+            delete[] out_of_line_;
+        }
+    }
 
     // Constructor with sizes only (computes contiguous strides)
     explicit SizesAndStrides(const std::vector<int64_t>& sizes);
@@ -33,13 +39,28 @@ public:
 
     friend void swap(SizesAndStrides& a, SizesAndStrides& b) noexcept {
         using std::swap;
-        swap(a.size_, b.size_);
-        for (size_t i = 0; i < kInlineSize; ++i) {
-            swap(a.inline_sizes_[i], b.inline_sizes_[i]);
-            swap(a.inline_strides_[i], b.inline_strides_[i]);
+        const bool a_inline = a.is_inline();
+        const bool b_inline = b.is_inline();
+        if (a_inline && b_inline) {
+            for (size_t i = 0; i < kInlineSize * 2; ++i) {
+                swap(a.inline_storage_[i], b.inline_storage_[i]);
+            }
+        } else if (!a_inline && !b_inline) {
+            swap(a.out_of_line_, b.out_of_line_);
+        } else if (a_inline) {
+            int64_t* b_ptr = b.out_of_line_;
+            for (size_t i = 0; i < kInlineSize * 2; ++i) {
+                b.inline_storage_[i] = a.inline_storage_[i];
+            }
+            a.out_of_line_ = b_ptr;
+        } else {
+            int64_t* a_ptr = a.out_of_line_;
+            for (size_t i = 0; i < kInlineSize * 2; ++i) {
+                a.inline_storage_[i] = b.inline_storage_[i];
+            }
+            b.out_of_line_ = a_ptr;
         }
-        swap(a.heap_sizes_, b.heap_sizes_);
-        swap(a.heap_strides_, b.heap_strides_);
+        swap(a.size_, b.size_);
         swap(a.numel_cache_, b.numel_cache_);
     }
 
@@ -115,24 +136,39 @@ public:
     }
 
 private:
-    bool is_heap() const { return size_ > kInlineSize; }
-    const int64_t* sizes_data() const { return is_heap() ? heap_sizes_.get() : inline_sizes_; }
-    int64_t* sizes_data() { return is_heap() ? heap_sizes_.get() : inline_sizes_; }
-    const int64_t* strides_data() const { return is_heap() ? heap_strides_.get() : inline_strides_; }
-    int64_t* strides_data() { return is_heap() ? heap_strides_.get() : inline_strides_; }
+    bool is_inline() const noexcept { return size_ <= kInlineSize; }
+    bool is_heap() const noexcept { return size_ > kInlineSize; }
+    const int64_t* sizes_data() const noexcept {
+        return is_inline() ? &inline_storage_[0] : out_of_line_;
+    }
+    int64_t* sizes_data() noexcept {
+        return is_inline() ? &inline_storage_[0] : out_of_line_;
+    }
+    const int64_t* strides_data() const noexcept {
+        return is_inline() ? &inline_storage_[kInlineSize] : (out_of_line_ + size_);
+    }
+    int64_t* strides_data() noexcept {
+        return is_inline() ? &inline_storage_[kInlineSize] : (out_of_line_ + size_);
+    }
 
     // Grows/shrinks storage to hold exactly `new_size` dims. Contents are not
     // preserved across a heap/inline transition; callers initialize after.
     void set_extent(size_t new_size);
 
     size_t size_ = 0;
-    int64_t inline_sizes_[kInlineSize] = {};
-    int64_t inline_strides_[kInlineSize] = {};
-    std::unique_ptr<int64_t[]> heap_sizes_;   // null while rank <= kInlineSize
-    std::unique_ptr<int64_t[]> heap_strides_;
+    // Inline storage for ranks <= kInlineSize (sizes in [0..kInlineSize),
+    // strides in [kInlineSize..2*kInlineSize)), or a single heap block of
+    // 2*size_ elements (sizes followed by strides) for higher ranks.
+    union {
+        int64_t* out_of_line_;
+        int64_t inline_storage_[kInlineSize * 2];
+    };
     // Product of the sizes, computed on first use and reused until a size
     // changes. -1 means "not computed yet" (a real numel is never negative).
     mutable int64_t numel_cache_ = -1;
 };
+
+static_assert(sizeof(SizesAndStrides) == 96,
+              "SizesAndStrides layout must pack inline and out-of-line storage");
 
 } // namespace tensorplay

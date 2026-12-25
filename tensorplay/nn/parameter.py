@@ -34,8 +34,11 @@ class Parameter(Tensor):
         if data is None:
             data = tp.empty(0)
         super().__init__()
-        # In TensorPlay, assigning to self.data updates the underlying implementation
-        self.data = data
+        if type(self) is Parameter:
+            tp._C._set_detached_data(self, data)
+        else:
+            # Subclasses may share the underlying implementation via self.data.
+            self.data = data
         self.requires_grad = requires_grad
 
     def __repr__(self):
@@ -202,7 +205,10 @@ class Buffer(Tensor):
         if data is None:
             data = tp.empty(0)
         super().__init__()
-        self.data = data
+        if type(self) is Buffer:
+            tp._C._set_detached_data(self, data)
+        else:
+            self.data = data
         self.requires_grad = data.requires_grad
         self.persistent = persistent
         self._is_buffer = True

@@ -264,6 +264,12 @@ struct tpx_py_GilRelease {
 // ---- packing ---------------------------------------------------------------
 void tpx_py_set_tensor_type(PyTypeObject* type);
 PyObject* tpx_py_wrap(const Tensor& t);
+PyObject* tpx_py_wrap(Tensor&& t);
+PyObject* tpx_py_wrap_with_type(Tensor t, PyTypeObject* desired_type);
+void tpx_py_attach_preserved(PyObject* self_obj, const Tensor& t);
+void tpx_py_dealloc_tensor(PyObject* self);
+void tpx_py_swap_tensor_impl(PyObject* first_obj, PyObject* second_obj);
+int tpx_py_install_tensor_init_hooks(PyObject* type_obj);
 PyObject* tpx_py_wrap_optional_tensor(const std::optional<Tensor>& t);
 PyObject* tpx_py_wrap_scalar(const Scalar& s);
 PyObject* tpx_py_wrap_optional_scalar(const std::optional<Scalar>& s);

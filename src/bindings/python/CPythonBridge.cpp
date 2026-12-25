@@ -3,12 +3,13 @@
 // registered type casters for Tensor/Scalar/DType are available; the
 // generated METH_FASTCALL layer (TensorCPythonGenerated.h) calls these
 // helpers and therefore never touches pybind11 dispatch itself.
-#include "CPythonBridge.h"
-#include "PythonRuntime.h"
-
 #include <pybind11/pybind11.h>
 // List/optional packers below cast standard containers.
 #include <pybind11/stl.h>
+
+#include "CPythonBridge.h"
+#include "TensorTypeCaster.h"
+#include "PythonRuntime.h"
 
 #include <cstdlib>
 #include <cstddef>
@@ -1470,7 +1471,94 @@ namespace {
 // init_tensor time (and lazily on first cast as fallback).  With it, both
 // unwraps and wraps skip pybind11's type-info & registered_instances tables.
 PyTypeObject* g_tensor_type = nullptr;
-bool g_tensor_fast_unique_ptr = false;
+bool g_tensor_fast_inline = false;
+
+static_assert(sizeof(Tensor) <= sizeof(void*),
+              "Tensor must fit inside a single pointer slot for inline wrapping");
+static_assert(alignof(Tensor) <= alignof(void*),
+              "Tensor alignment must fit inside pybind11 simple_value_holder");
+
+inline void enable_try_incref(PyObject* obj) noexcept {
+#if PY_VERSION_HEX >= 0x030E00A5
+    PyUnstable_EnableTryIncRef(obj);
+#elif defined(Py_GIL_DISABLED)
+    (void)obj;
+#else
+    (void)obj;
+#endif
+}
+
+inline bool try_incref_pyobj(PyObject* obj) noexcept {
+#if PY_VERSION_HEX >= 0x030E00A5
+    return PyUnstable_TryIncRef(obj) != 0;
+#elif defined(Py_GIL_DISABLED)
+    return _Py_TryIncref(obj) != 0;
+#else
+    if (Py_REFCNT(obj) > 0) {
+        Py_INCREF(obj);
+        return true;
+    }
+    return false;
+#endif
+}
+
+void pyobj_hook_incref(void* raw) noexcept {
+    if (raw == nullptr || !interpreter_active()) return;
+    PyObject* obj = static_cast<PyObject*>(raw);
+    if (PyGILState_Check()) {
+        Py_INCREF(obj);
+        return;
+    }
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    if (interpreter_active()) {
+        Py_INCREF(obj);
+    }
+    PyGILState_Release(gstate);
+}
+
+void pyobj_hook_decref(void* raw) noexcept {
+    if (raw == nullptr || !interpreter_active()) return;
+    PyObject* obj = static_cast<PyObject*>(raw);
+    if (PyGILState_Check()) {
+        Py_DECREF(obj);
+        return;
+    }
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    if (interpreter_active()) {
+        Py_DECREF(obj);
+    }
+    PyGILState_Release(gstate);
+}
+
+bool pyobj_hook_try_incref(const std::atomic<void*>* slot) noexcept {
+    if (slot == nullptr || !interpreter_active()) return false;
+    if (PyGILState_Check()) {
+        void* raw = slot->load(std::memory_order_acquire);
+        return raw != nullptr && try_incref_pyobj(static_cast<PyObject*>(raw));
+    }
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    bool ok = false;
+    if (interpreter_active()) {
+        void* raw = slot->load(std::memory_order_acquire);
+        if (raw != nullptr) {
+            ok = try_incref_pyobj(static_cast<PyObject*>(raw));
+        }
+    }
+    PyGILState_Release(gstate);
+    return ok;
+}
+
+size_t pyobj_hook_refcnt(void* raw) noexcept {
+    if (raw == nullptr || !interpreter_active()) return 0;
+    PyObject* obj = static_cast<PyObject*>(raw);
+    if (PyGILState_Check()) {
+        return static_cast<size_t>(Py_REFCNT(obj));
+    }
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    size_t count = interpreter_active() ? static_cast<size_t>(Py_REFCNT(obj)) : 0;
+    PyGILState_Release(gstate);
+    return count;
+}
 
 }  // namespace
 
@@ -1478,13 +1566,15 @@ void tpx_py_set_tensor_type(PyTypeObject* type) {
     g_tensor_type = type;
     if (type != nullptr) {
         const auto* tinfo = py::detail::get_type_info(type);
-        g_tensor_fast_unique_ptr =
-            (tinfo != nullptr &&
-             tinfo->holder_enum_v == py::detail::holder_enum_t::std_unique_ptr &&
-             tinfo->simple_type &&
-             sizeof(std::unique_ptr<Tensor>) <= sizeof(void*));
+        g_tensor_fast_inline = (tinfo != nullptr && tinfo->simple_type);
+        PyObjectHooks hooks{};
+        hooks.incref = &pyobj_hook_incref;
+        hooks.decref = &pyobj_hook_decref;
+        hooks.try_incref = &pyobj_hook_try_incref;
+        hooks.refcnt = &pyobj_hook_refcnt;
+        register_pyobject_hooks(hooks);
     } else {
-        g_tensor_fast_unique_ptr = false;
+        g_tensor_fast_inline = false;
     }
 }
 
@@ -1982,84 +2072,366 @@ std::optional<DType> tpx_py_opt_dtype(PyObject* obj) {
 
 namespace {
 
-// True when `wrapper` is a plain tensor wrapper whose current value still
-// points at `impl`.  A wrapper that has since been rebound reports false and
-// its stale pyobj_slot entry is dropped.
-bool wrapper_still_holds(PyObject* wrapper, const void* impl) {
-    if (wrapper == nullptr || g_tensor_type == nullptr ||
-        !PyObject_TypeCheck(wrapper, g_tensor_type)) {
-        return false;
-    }
-    auto* inst = reinterpret_cast<py::detail::instance*>(wrapper);
-    if (!inst->simple_layout || inst->simple_value_holder[0] == nullptr) {
-        return false;
-    }
-    const auto* held = static_cast<const Tensor*>(inst->simple_value_holder[0]);
-    return held->unsafeGetTensorImpl().get() == impl;
-}
-
-// Fast TensorBase wrapper construction: allocates a TensorBase instance and
-// constructs its unique_ptr<Tensor> holder directly, skipping pybind11's
-// global type_info lookup, registered_instances hash map, PyCapsule, and
-// Python instance __dict__ allocation.
-PyObject* fast_new_tensor_wrapper(const Tensor& t) {
-    if (g_tensor_fast_unique_ptr && g_tensor_type != nullptr) {
-        PyObject* obj = py::detail::make_new_instance(g_tensor_type);
+// Fast TensorBase (or subclass) wrapper construction: allocates the Python
+// instance and placement-constructs the Tensor directly inside
+// simple_value_holder[1] with zero extra heap allocation, skipping pybind11's
+// global type_info lookup, registered_instances map, and __dict__ allocation.
+PyObject* fast_new_tensor_wrapper(Tensor t, PyTypeObject* type) {
+    PyTypeObject* target_type = type != nullptr ? type : g_tensor_type;
+    if (g_tensor_fast_inline && target_type != nullptr) {
+        PyObject* obj = py::detail::make_new_instance(target_type);
         if (obj == nullptr) return nullptr;
         auto* inst = reinterpret_cast<py::detail::instance*>(obj);
         if (inst->simple_layout) {
-            Tensor* ptr = new Tensor(t);
-            inst->simple_value_holder[0] = ptr;
-            ::new (static_cast<void*>(&inst->simple_value_holder[1]))
-                std::unique_ptr<Tensor>(ptr);
-            inst->owned = true;
+            void* slot = static_cast<void*>(&inst->simple_value_holder[1]);
+            ::new (slot) Tensor(std::move(t));
+            inst->simple_value_holder[0] = slot;
+            inst->owned = false;
             inst->simple_holder_constructed = true;
             inst->simple_instance_registered = false;
             return obj;
         }
+        // Multiple-inheritance non-simple layout: fall back to standard
+        // construction on the requested subclass type.
         Py_DECREF(obj);
+        if (target_type != g_tensor_type) {
+            PyObject* created = PyObject_CallNoArgs(
+                reinterpret_cast<PyObject*>(target_type));
+            if (created == nullptr) return nullptr;
+            try {
+                tpx_py_tensor_mref(created) = std::move(t);
+            } catch (const std::exception& e) {
+                Py_DECREF(created);
+                tpx_py_set_error(e);
+                return nullptr;
+            }
+            return created;
+        }
     }
-    return py::cast(t).release().ptr();
+    return py::detail::type_caster_base<Tensor>::cast(
+        std::move(t), py::return_value_policy::move, py::handle()).ptr();
+}
+
+void attach_wrapper_to_impl(PyObject* obj, const TensorImpl* impl) noexcept {
+    if (obj == nullptr || impl == nullptr) return;
+    enable_try_incref(obj);
+    if (impl->pyobj_slot() != nullptr) return;
+
+    // Fast path: sole strong and weak owner with no wrapper yet.
+    if (!impl->has_pyobject_preserved() &&
+        impl->try_mark_pyobject_sole_owner()) {
+        // Store the slot before releasing any copy of the impl to other
+        // threads (sole owner means no concurrent reader can exist here).
+        impl->set_pyobj_slot_relaxed(obj);
+        return;
+    }
+
+    // Slow path: publish the wrapper pointer atomically before marking
+    // kHasPyObj so concurrent readers observing kHasPyObj see a valid pointer.
+    void* expected = nullptr;
+    if (!impl->cas_pyobj_slot(expected, obj)) {
+        return;
+    }
+    impl->mark_pyobject_preserved(
+        [obj]() noexcept { Py_INCREF(obj); },
+        [obj]() noexcept { Py_DECREF(obj); });
+}
+
+template <typename TensorRef>
+PyObject* wrap_tensor_impl(TensorRef&& t, PyTypeObject* desired_type) {
+    const TensorImpl* impl = t.unsafeGetTensorImpl().get();
+    if (impl == nullptr) {
+        return fast_new_tensor_wrapper(Tensor(), desired_type);
+    }
+
+    if (PyObject* existing = static_cast<PyObject*>(impl->pyobj_slot())) {
+        if (try_incref_pyobj(existing)) {
+            if (desired_type != nullptr &&
+                !PyObject_TypeCheck(existing, desired_type)) {
+                Py_DECREF(existing);
+                PyErr_Format(
+                    PyExc_RuntimeError,
+                    "Creating a Tensor subclass %.200s, but the underlying "
+                    "TensorImpl is already associated with an object of type %.200s",
+                    desired_type->tp_name, Py_TYPE(existing)->tp_name);
+                return nullptr;
+            }
+            return existing;
+        }
+        impl->clear_pyobj_slot_if(existing);
+    }
+
+    PyObject* obj = fast_new_tensor_wrapper(
+        std::forward<TensorRef>(t), desired_type);
+    if (obj == nullptr) return nullptr;
+
+    enable_try_incref(obj);
+
+    // Fast path: sole owner (common for rvalue returns and newly created views).
+    if (!impl->has_pyobject_preserved() &&
+        impl->try_mark_pyobject_sole_owner()) {
+        impl->set_pyobj_slot_relaxed(obj);
+        return obj;
+    }
+
+    // Slow path: atomically publish our wrapper; if another thread won the
+    // race, discard ours and return a new reference to the winner.
+    void* expected = nullptr;
+    if (!impl->cas_pyobj_slot(expected, obj)) {
+        PyObject* winner = static_cast<PyObject*>(expected);
+        if (winner != nullptr && try_incref_pyobj(winner)) {
+            Py_DECREF(obj);
+            if (desired_type != nullptr &&
+                !PyObject_TypeCheck(winner, desired_type)) {
+                Py_DECREF(winner);
+                PyErr_Format(
+                    PyExc_RuntimeError,
+                    "Creating a Tensor subclass %.200s, but the underlying "
+                    "TensorImpl is already associated with an object of type %.200s",
+                    desired_type->tp_name, Py_TYPE(winner)->tp_name);
+                return nullptr;
+            }
+            return winner;
+        }
+        // Winner was concurrently deallocated; try claiming once more.
+        if (!impl->cas_pyobj_slot(expected, obj)) {
+            return obj;
+        }
+    }
+
+    impl->mark_pyobject_preserved(
+        [obj]() noexcept { Py_INCREF(obj); },
+        [obj]() noexcept { Py_DECREF(obj); });
+    return obj;
+}
+
+PyObject* g_orig_tensor_init = nullptr;
+PyObject* g_orig_tensor_setstate = nullptr;
+
+PyObject* call_unbound_with_self(PyObject* orig_callable,
+                                 PyObject* self,
+                                 PyObject* const* args,
+                                 Py_ssize_t nargs,
+                                 PyObject* kwnames) {
+    const Py_ssize_t nkw =
+        (kwnames != nullptr && PyTuple_Check(kwnames)) ? PyTuple_GET_SIZE(kwnames) : 0;
+    const Py_ssize_t total = 1 + nargs + nkw;
+    std::array<PyObject*, 16> stack_buf;
+    std::vector<PyObject*> heap_buf;
+    PyObject** vargs = stack_buf.data();
+    if (total > static_cast<Py_ssize_t>(stack_buf.size())) {
+        heap_buf.resize(static_cast<size_t>(total));
+        vargs = heap_buf.data();
+    }
+    vargs[0] = self;
+    for (Py_ssize_t i = 0; i < nargs + nkw; ++i) {
+        vargs[1 + i] = args[i];
+    }
+    PyObject* func = PyInstanceMethod_Check(orig_callable)
+        ? PyInstanceMethod_GET_FUNCTION(orig_callable)
+        : orig_callable;
+    return PyObject_Vectorcall(func, vargs, static_cast<size_t>(nargs + 1), kwnames);
+}
+
+void release_inline_tensor_if_present(PyObject* self) noexcept {
+    auto* inst = reinterpret_cast<py::detail::instance*>(self);
+    if (!inst->simple_layout || !inst->simple_holder_constructed) return;
+    void* inline_slot = static_cast<void*>(&inst->simple_value_holder[1]);
+    if (inst->simple_value_holder[0] != inline_slot) return;
+    Tensor* held = static_cast<Tensor*>(inline_slot);
+    if (held->defined()) {
+        held->unsafeGetTensorImpl()->clear_pyobj_slot_if(self);
+    }
+    Tensor dead = std::move(*held);
+    held->~Tensor();
+    inst->simple_value_holder[0] = nullptr;
+    inst->simple_holder_constructed = false;
+    inst->owned = false;
+    dead = Tensor();
+}
+
+extern "C" PyObject* tpx_tensor_init_trampoline(PyObject* self,
+                                                PyObject* const* args,
+                                                Py_ssize_t nargs,
+                                                PyObject* kwnames) {
+    release_inline_tensor_if_present(self);
+    PyObject* res = call_unbound_with_self(
+        g_orig_tensor_init, self, args, nargs, kwnames);
+    if (res == nullptr) return nullptr;
+    try {
+        const Tensor& t = tpx_py_tensor_cref(self);
+        tpx_py_attach_preserved(self, t);
+    } catch (...) {
+        PyErr_Clear();
+    }
+    return res;
+}
+
+extern "C" PyObject* tpx_tensor_setstate_trampoline(PyObject* self,
+                                                    PyObject* const* args,
+                                                    Py_ssize_t nargs,
+                                                    PyObject* kwnames) {
+    release_inline_tensor_if_present(self);
+    PyObject* res = call_unbound_with_self(
+        g_orig_tensor_setstate, self, args, nargs, kwnames);
+    if (res == nullptr) return nullptr;
+    try {
+        const Tensor& t = tpx_py_tensor_cref(self);
+        tpx_py_attach_preserved(self, t);
+    } catch (...) {
+        PyErr_Clear();
+    }
+    return res;
 }
 
 }  // namespace
 
 PyObject* tpx_py_wrap(const Tensor& t) {
-    const TensorImpl* impl = t.unsafeGetTensorImpl().get();
-    if (impl != nullptr) {
-        if (PyObject* cached = static_cast<PyObject*>(impl->pyobj_slot())) {
-            if (Py_REFCNT(cached) > 0 && wrapper_still_holds(cached, impl)) {
-                Py_INCREF(cached);
-                return cached;
+    return wrap_tensor_impl(t, nullptr);
+}
+
+PyObject* tpx_py_wrap(Tensor&& t) {
+    return wrap_tensor_impl(std::move(t), nullptr);
+}
+
+PyObject* tpx_py_wrap_with_type(Tensor t, PyTypeObject* desired_type) {
+    return wrap_tensor_impl(std::move(t), desired_type);
+}
+
+void tpx_py_attach_preserved(PyObject* self_obj, const Tensor& t) {
+    if (self_obj == nullptr || !t.defined()) return;
+    attach_wrapper_to_impl(self_obj, t.unsafeGetTensorImpl().get());
+}
+
+void tpx_py_dealloc_tensor(PyObject* self) {
+    auto* inst = reinterpret_cast<py::detail::instance*>(self);
+    if (inst->simple_layout && inst->simple_holder_constructed &&
+        inst->simple_value_holder[0] != nullptr) {
+        void* inline_slot = static_cast<void*>(&inst->simple_value_holder[1]);
+        if (inst->simple_value_holder[0] == inline_slot) {
+            // Inline Tensor stored directly inside simple_value_holder[1].
+            Tensor* held = static_cast<Tensor*>(inline_slot);
+            if (held->defined()) {
+                held->unsafeGetTensorImpl()->clear_pyobj_slot_if(self);
             }
-            impl->clear_pyobj_slot_if(cached);
+            Tensor dead = std::move(*held);
+            held->~Tensor();
+            inst->simple_value_holder[0] = nullptr;
+            inst->simple_holder_constructed = false;
+            inst->owned = false;
+            dead = Tensor();
+            py::detail::pybind11_object_dealloc(self);
+            return;
+        }
+        const auto* held = static_cast<const Tensor*>(inst->simple_value_holder[0]);
+        if (held->defined()) {
+            held->unsafeGetTensorImpl()->clear_pyobj_slot_if(self);
+        }
+    } else if (!inst->simple_layout) {
+        auto v_h = inst->get_value_and_holder();
+        if (v_h && v_h.value_ptr<Tensor>() != nullptr) {
+            const auto* held = v_h.value_ptr<Tensor>();
+            if (held->defined()) {
+                held->unsafeGetTensorImpl()->clear_pyobj_slot_if(self);
+            }
         }
     }
-    PyObject* wrapped = fast_new_tensor_wrapper(t);
-    if (wrapped == nullptr) return nullptr;
-    if (impl != nullptr) {
-        impl->set_pyobj_slot(wrapped);
+    py::detail::pybind11_object_dealloc(self);
+}
+
+void tpx_py_swap_tensor_impl(PyObject* first_obj, PyObject* second_obj) {
+    Tensor& first = tpx_py_tensor_mref(first_obj);
+    Tensor& second = tpx_py_tensor_mref(second_obj);
+    if (!first.defined() || !second.defined()) {
+        if (first.defined()) {
+            first.unsafeGetTensorImpl()->clear_pyobj_slot_if(first_obj);
+        }
+        if (second.defined()) {
+            second.unsafeGetTensorImpl()->clear_pyobj_slot_if(second_obj);
+        }
+        first.swap_impl(second);
+        if (first.defined()) tpx_py_attach_preserved(first_obj, first);
+        if (second.defined()) tpx_py_attach_preserved(second_obj, second);
+        return;
     }
-    return wrapped;
+    if (first.unsafeGetTensorImpl().get() == second.unsafeGetTensorImpl().get()) {
+        return;
+    }
+
+    tpx_py_attach_preserved(first_obj, first);
+    tpx_py_attach_preserved(second_obj, second);
+
+    TP_CHECK(first.unsafeGetTensorImpl().weak_use_count() == 1,
+             "Expected no C++ weakrefs to first tensor during swap, got ",
+             first.unsafeGetTensorImpl().weak_use_count() - 1);
+    TP_CHECK(second.unsafeGetTensorImpl().weak_use_count() == 1,
+             "Expected no C++ weakrefs to second tensor during swap, got ",
+             second.unsafeGetTensorImpl().weak_use_count() - 1);
+
+    // Local copies keep both impls at refcount >= 2 while their wrapper slots
+    // are exchanged so wrapper refcounts balance automatically on scope exit.
+    Tensor tmp_a = first;
+    Tensor tmp_b = second;
+
+    first = tmp_b;
+    second = tmp_a;
+
+    if (first.unsafeGetTensorImpl()->pyobj_slot() == second_obj) {
+        first.unsafeGetTensorImpl()->set_pyobj_slot(first_obj);
+    }
+    if (second.unsafeGetTensorImpl()->pyobj_slot() == first_obj) {
+        second.unsafeGetTensorImpl()->set_pyobj_slot(second_obj);
+    }
+}
+
+int tpx_py_install_tensor_init_hooks(PyObject* type_obj) {
+    auto* type = reinterpret_cast<PyTypeObject*>(type_obj);
+    auto wrap_slot = [&](const char* name, PyObject*& saved, PyCFunction fn) -> int {
+        PyObject* orig = PyDict_GetItemString(type->tp_dict, name);
+        if (orig == nullptr) return 0;
+        Py_INCREF(orig);
+        Py_XDECREF(saved);
+        saved = orig;
+
+        static PyMethodDef init_def{
+            "__init__",
+            reinterpret_cast<PyCFunction>(tpx_tensor_init_trampoline),
+            METH_FASTCALL | METH_KEYWORDS,
+            nullptr,
+        };
+        static PyMethodDef setstate_def{
+            "__setstate__",
+            reinterpret_cast<PyCFunction>(tpx_tensor_setstate_trampoline),
+            METH_FASTCALL | METH_KEYWORDS,
+            nullptr,
+        };
+        PyMethodDef* def = (fn == reinterpret_cast<PyCFunction>(tpx_tensor_init_trampoline))
+            ? &init_def
+            : &setstate_def;
+        PyObject* descr = PyDescr_NewMethod(type, def);
+        if (descr == nullptr) return -1;
+        int rc = PyObject_SetAttrString(type_obj, name, descr);
+        Py_DECREF(descr);
+        return rc;
+    };
+
+    if (wrap_slot("__init__", g_orig_tensor_init,
+                  reinterpret_cast<PyCFunction>(tpx_tensor_init_trampoline)) != 0) {
+        return -1;
+    }
+    if (wrap_slot("__setstate__", g_orig_tensor_setstate,
+                  reinterpret_cast<PyCFunction>(tpx_tensor_setstate_trampoline)) != 0) {
+        return -1;
+    }
+    PyType_Modified(type);
+    return 0;
 }
 
 namespace {
 
-// Results handed back inside a list or tuple reuse any existing live wrapper
-// via TensorImpl::pyobj_slot_, and otherwise allocate a lightweight wrapper
-// directly without populating the slot.
+// List/tuple tensor returns share the same O(1) wrapper preservation path.
 PyObject* wrap_unregistered(const Tensor& t) {
-    const TensorImpl* impl = t.unsafeGetTensorImpl().get();
-    if (impl != nullptr) {
-        if (PyObject* cached = static_cast<PyObject*>(impl->pyobj_slot())) {
-            if (Py_REFCNT(cached) > 0 && wrapper_still_holds(cached, impl)) {
-                Py_INCREF(cached);
-                return cached;
-            }
-            impl->clear_pyobj_slot_if(cached);
-        }
-    }
-    return fast_new_tensor_wrapper(t);
+    return tpx_py_wrap(t);
 }
 
 }  // namespace
@@ -2315,7 +2687,7 @@ long long tpx_tensor_version(PyObject* obj) {
     // traverse Python attribute machinery.
     try {
         const Tensor& t = tpx_py_tensor_cref(obj);
-        auto impl = t.unsafeGetTensorImpl();
+        const auto& impl = t.unsafeGetTensorImpl();
         if (!impl) return -1;
         return static_cast<long long>(impl->version());
     } catch (...) {
@@ -2338,7 +2710,7 @@ int tpx_tensor_requires_grad(PyObject* obj) {
 int tpx_tensor_guard_probe(PyObject* obj, long long* version_out) {
     try {
         const Tensor& t = tpx_py_tensor_cref(obj);
-        auto impl = t.unsafeGetTensorImpl();
+        const auto& impl = t.unsafeGetTensorImpl();
         if (!impl) return -1;
         if (impl->is_inference()) return 1;
         *version_out = static_cast<long long>(impl->version());
@@ -2356,7 +2728,7 @@ int tpx_tensor_slot_meta(PyObject* obj, TensorSlotMeta* out) {
     // skip rebuilding a signature in Python for every new batch.
     try {
         const Tensor& t = tpx_py_tensor_cref(obj);
-        auto impl = t.unsafeGetTensorImpl();
+        const auto& impl = t.unsafeGetTensorImpl();
         if (!impl) return 0;
         int64_t rank = impl->dim();
         if (rank < 0 || rank > kTensorSlotMaxRank) return 0;

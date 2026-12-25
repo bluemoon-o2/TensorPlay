@@ -1291,17 +1291,12 @@ static int tpx_data_set(PyObject* self_obj, PyObject* value, void*) {
         Tensor& self = py::cast<Tensor&>(py::handle(self_obj));
         const Tensor& other = tpx_py_tensor_cref(value);
         if (!self.defined() || !other.defined()) {
-            if (!self.defined() && other.defined()) {
-                // Give this wrapper its own detached TensorImpl sharing
-                // storage and version counter so its PyObjectSlot stays
-                // distinct from `other`'s wrapper (e.g. Parameter(data)).
-                self = other.detach();
+            if (self.defined() && !other.defined()) {
+                self.unsafeGetTensorImpl()->clear_pyobj_slot_if(self_obj);
+            }
+            self = other;
+            if (self.defined()) {
                 tpx_py_attach_preserved(self_obj, self);
-            } else if (!other.defined()) {
-                if (self.defined()) {
-                    self.unsafeGetTensorImpl()->clear_pyobj_slot_if(self_obj);
-                }
-                self = Tensor();
             }
             return 0;
         }
@@ -3842,11 +3837,36 @@ void init_tensor(py::module_& m) {
     m.def("_make_subclass",
           [](py::object cls, const Tensor& data, bool require_grad) -> py::object {
               check_tensor_subclass_type(cls, "_make_subclass");
-              Tensor fresh = data.detach();
+              Tensor fresh = data.defined()
+                  ? Tensor(tensorplay::make_intrusive<tensorplay::TensorImpl>(
+                        *data.unsafeGetTensorImpl()))
+                  : Tensor();
               tensorplay::tpx::impl::set_requires_grad(fresh, require_grad);
               return wrap_tensor_as_type(std::move(fresh), cls);
           },
           "cls"_a, "data"_a, "require_grad"_a = false);
+
+    // Populate an already-allocated Tensor subclass wrapper with its own
+    // detached TensorImpl sharing storage and version counter with `data`,
+    // without triggering Python dispatch modes.
+    m.def("_set_detached_data",
+          [](py::object self_obj, const Tensor& data) {
+              Tensor& self =
+                  tensorplay::python_c::tpx_py_tensor_mref(self_obj.ptr());
+              if (self.defined()) {
+                  self.unsafeGetTensorImpl()->clear_pyobj_slot_if(
+                      self_obj.ptr());
+              }
+              if (data.defined()) {
+                  self = Tensor(tensorplay::make_intrusive<tensorplay::TensorImpl>(
+                      *data.unsafeGetTensorImpl()));
+                  tensorplay::python_c::tpx_py_attach_preserved(
+                      self_obj.ptr(), self);
+              } else {
+                  self = Tensor();
+              }
+          },
+          "self"_a, "data"_a);
 
     // Attach preserved PyObject slots right after __init__ and __setstate__.
     if (tensorplay::python_c::tpx_py_install_tensor_init_hooks(tensor.ptr()) != 0) {

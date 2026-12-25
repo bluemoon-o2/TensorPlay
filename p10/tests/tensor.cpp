@@ -82,3 +82,151 @@ TEST(TensorTest, MatmulValues) {
         EXPECT_FLOAT_EQ(v, 12.0f);
     }
 }
+
+TEST(TensorTest, CompactPointerLayouts) {
+    EXPECT_EQ(sizeof(Tensor), sizeof(void*));
+    EXPECT_EQ(sizeof(Storage), sizeof(void*));
+    EXPECT_EQ(sizeof(VariableVersion), sizeof(void*));
+    EXPECT_EQ(sizeof(SizesAndStrides), 96u);
+    EXPECT_LE(sizeof(TensorImpl), 216u);
+}
+
+TEST(TensorTest, SizesAndStridesHighRankTransitions) {
+    // Inline -> heap -> resize heap -> copy/move/swap -> shrink to inline.
+    SizesAndStrides s({2, 3});
+    EXPECT_EQ(s.dim(), 2u);
+    EXPECT_EQ(s.numel(), 6);
+
+    s.resize({2, 1, 2, 1, 2, 3, 2});
+    EXPECT_EQ(s.dim(), 7u);
+    EXPECT_EQ(s.numel(), 48);
+    EXPECT_TRUE(s.is_contiguous());
+
+    SizesAndStrides copied(s);
+    EXPECT_EQ(copied, s);
+    EXPECT_EQ(copied.numel(), 48);
+
+    SizesAndStrides moved(std::move(copied));
+    EXPECT_EQ(moved.dim(), 7u);
+    EXPECT_EQ(moved.numel(), 48);
+    EXPECT_EQ(copied.dim(), 0u);
+
+    SizesAndStrides small({4, 5});
+    swap(moved, small);
+    EXPECT_EQ(small.dim(), 7u);
+    EXPECT_EQ(small.numel(), 48);
+    EXPECT_EQ(moved.dim(), 2u);
+    EXPECT_EQ(moved.numel(), 20);
+
+    small.resize({3, 4});
+    EXPECT_EQ(small.dim(), 2u);
+    EXPECT_EQ(small.numel(), 12);
+    EXPECT_EQ(small.stride(0), 4);
+    EXPECT_EQ(small.stride(1), 1);
+}
+
+TEST(TensorTest, VariableVersionIntrusiveSharing) {
+    VariableVersion v1;
+    EXPECT_TRUE(v1.is_enabled());
+    EXPECT_TRUE(v1.unique());
+    EXPECT_EQ(v1.current_version(), 0u);
+
+    VariableVersion v2 = v1;
+    EXPECT_FALSE(v1.unique());
+    EXPECT_TRUE(v1.shares_counter(v2));
+    v1.bump();
+    EXPECT_EQ(v2.current_version(), 1u);
+
+    VariableVersion disabled(false);
+    EXPECT_FALSE(disabled.is_enabled());
+    EXPECT_TRUE(disabled.unique());
+    disabled.bump();
+    EXPECT_EQ(disabled.current_version(), 0u);
+    EXPECT_THROW(disabled.set_version(1), std::runtime_error);
+}
+
+TEST(TensorTest, IntrusivePtrPyObjectPreservationHooks) {
+    struct HookState {
+        int increfs = 0;
+        int decrefs = 0;
+        int try_increfs = 0;
+        bool allow_try_incref = true;
+        void* expected_obj = nullptr;
+    };
+    static HookState state;
+    state = HookState{};
+    int sentinel = 0;
+    state.expected_obj = &sentinel;
+
+    const PyObjectHooks prev = get_pyobject_hooks();
+    PyObjectHooks mock{};
+    mock.incref = [](void* p) noexcept {
+        if (p == state.expected_obj) ++state.increfs;
+    };
+    mock.decref = [](void* p) noexcept {
+        if (p == state.expected_obj) ++state.decrefs;
+    };
+    mock.try_incref = [](const std::atomic<void*>* slot) noexcept -> bool {
+        ++state.try_increfs;
+        void* p = slot ? slot->load(std::memory_order_acquire) : nullptr;
+        if (!state.allow_try_incref || p != state.expected_obj) return false;
+        ++state.increfs;
+        return true;
+    };
+    register_pyobject_hooks(mock);
+
+    {
+        auto impl = make_intrusive<TensorImpl>(
+            std::vector<int64_t>{2, 2}, DType::Float32, Device(DeviceType::CPU));
+        EXPECT_TRUE(impl.is_uniquely_owned());
+        EXPECT_TRUE(impl->try_mark_pyobject_sole_owner());
+        impl->set_pyobj_slot_relaxed(&sentinel);
+        EXPECT_TRUE(impl->has_pyobject_preserved());
+
+        // 1 -> 2 must incref wrapper once; 2 -> 3 must not.
+        auto copy1 = impl;
+        EXPECT_EQ(state.increfs, 1);
+        EXPECT_EQ(state.decrefs, 0);
+        {
+            auto copy2 = copy1;
+            EXPECT_EQ(state.increfs, 1);
+            EXPECT_EQ(state.decrefs, 0);
+        }
+        // 3 -> 2 must not decref wrapper.
+        EXPECT_EQ(state.decrefs, 0);
+
+        // 2 -> 1 must decref wrapper once.
+        copy1.reset();
+        EXPECT_EQ(state.decrefs, 1);
+
+        // Weak lock while strong == 1 invokes try_incref before raising strong to 2.
+        weak_intrusive_ptr<TensorImpl> weak(impl);
+        EXPECT_EQ(impl.weak_use_count(), 2u);
+        {
+            auto locked = weak.lock();
+            ASSERT_TRUE(locked.defined());
+            EXPECT_EQ(state.try_increfs, 1);
+            EXPECT_EQ(state.increfs, 2);
+            EXPECT_EQ(state.decrefs, 1);
+        }
+        EXPECT_EQ(state.decrefs, 2);
+
+        // If try_incref rejects (simulating concurrent dealloc), lock fails safely.
+        state.allow_try_incref = false;
+        {
+            auto locked = weak.lock();
+            EXPECT_FALSE(locked.defined());
+            EXPECT_EQ(state.try_increfs, 2);
+            EXPECT_EQ(state.increfs, 2);
+        }
+
+        // Clearing slot and dropping strong 1 -> 0 must not decref wrapper;
+        // lingering weak ref keeps shell alive until weak dies.
+        impl->clear_pyobj_slot_if(&sentinel);
+        impl.reset();
+        EXPECT_EQ(state.decrefs, 2);
+        EXPECT_TRUE(weak.expired());
+    }
+
+    register_pyobject_hooks(prev);
+}

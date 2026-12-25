@@ -846,7 +846,12 @@ PYBIND11_MODULE(_C, m) {
         for (auto item : kwargs) {
             kwnames[k++] = item.first;
             if (output_value_handle && py::cast<std::string>(item.first) == "out") {
-                output_handle = py::cast(Tensor(item.second.cast<const Tensor&>()));
+                const Tensor& out_ref = item.second.cast<const Tensor&>();
+                Tensor detached = out_ref.defined()
+                    ? Tensor(tensorplay::make_intrusive<tensorplay::TensorImpl>(
+                          *out_ref.unsafeGetTensorImpl()))
+                    : Tensor();
+                output_handle = py::cast(std::move(detached));
                 stack.push_back(output_handle.ptr());
             } else stack.push_back(item.second.ptr());
         }
@@ -2127,11 +2132,7 @@ PYBIND11_MODULE(_C, m) {
     });
 
     m.def("_swap_tensor_impl", [](py::object first, py::object second) {
-        Tensor& first_tensor =
-            tensorplay::python_c::tpx_py_tensor_mref(first.ptr());
-        Tensor& second_tensor =
-            tensorplay::python_c::tpx_py_tensor_mref(second.ptr());
-        first_tensor.swap_impl(second_tensor);
+        tensorplay::python_c::tpx_py_swap_tensor_impl(first.ptr(), second.ptr());
     }, "first"_a, "second"_a);
 
     // METH_FASTCALL function layer goes in LAST, after every pybind11

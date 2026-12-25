@@ -17,6 +17,8 @@
 #include <vector>
 
 #include "Autograd.h"
+#include "CPythonBridge.h"
+#include "TensorTypeCaster.h"
 #include "Device.h"
 #include "DType.h"
 #include "Exception.h"

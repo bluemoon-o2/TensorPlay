@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <vector>
 #include <memory>
 #include <string>
@@ -26,76 +27,37 @@
 namespace tensorplay {
 
 class Tensor;
+class TensorImpl;
 class Quantizer;
 
+// Hooks installed by the Python binding layer so p10 can maintain wrapper
+// reference counts across C++ <-> Python boundaries without linking libpython.
+struct P10_API PyObjectHooks {
+    void (*incref)(void* pyobj) noexcept = nullptr;
+    void (*decref)(void* pyobj) noexcept = nullptr;
+    bool (*try_incref)(const std::atomic<void*>* slot) noexcept = nullptr;
+    size_t (*refcnt)(void* pyobj) noexcept = nullptr;
+};
+
+P10_API void register_pyobject_hooks(const PyObjectHooks& hooks) noexcept;
+P10_API const PyObjectHooks& get_pyobject_hooks() noexcept;
+
+namespace detail {
+template <>
+struct TargetTraits<TensorImpl> {
+    static constexpr bool can_have_pyobject = true;
+};
+} // namespace detail
+
 class P10_API TensorImpl : public IntrusivePtrTarget {
-private:
-    size_t storage_offset_;
-    SizesAndStrides sizes_and_strides_;
-    DType dtype_;
-    Device device_;
-    tensorplay::VariableVersion version_counter_{!InferenceMode::is_enabled()};
-    bool inference_tensor_ = InferenceMode::is_enabled();
-
-    bool is_contiguous_;
-    // Layout tag: Contiguous, ChannelsLast (NHWC) or ChannelsLast3d (NDHWC).
-    // Never Preserve on a live tensor. Replaces the old is_channels_last_
-    // bool so the full format (including 3-D) is representable.
-    MemoryFormat memory_format_ = MemoryFormat::Contiguous;
-
-    // Autograd extension point.
-    // Never copied by TensorImpl copy operations: copies start without
-    std::shared_ptr<AutogradMetaBase> autograd_meta_;
-
-    // View identity for operations that alias the input storage, so detach_()
-    // can reject views created by shallow_copy_and_detach.
-    bool is_view_ = false;
-
-    // Lazy O(1) conjugate view bit (DispatchKey::Conjugate): when set on a
-    // complex tensor, the logical values are the complex conjugate of the
-    // underlying storage without copying or launching a kernel.
-    mutable bool conjugated_ = false;
-
-    // Borrowed CPython wrapper pointer (TensorBase instance) for O(1) Python
-    // wrap identity without hash maps, PyCapsules, or instance __dict__s.
-    // Cleared by TensorBase's tp_dealloc; never copied or moved across impls.
-    struct PyObjSlot {
-        mutable void* ptr = nullptr;
-        PyObjSlot() noexcept = default;
-        PyObjSlot(const PyObjSlot&) noexcept : ptr(nullptr) {}
-        PyObjSlot(PyObjSlot&&) noexcept : ptr(nullptr) {}
-        PyObjSlot& operator=(const PyObjSlot&) noexcept { return *this; }
-        PyObjSlot& operator=(PyObjSlot&&) noexcept { return *this; }
-    };
-    PyObjSlot pyobj_slot_;
-
-    // True when the tensor was auto-wrapped from a C++/Python number
-    // ('t + 2' wraps 2).  Wrapped numbers participate in the result type
-    // computation only when no plain tensor operand is present, so integer
-    // literals combine with floating tensors instead of demoting them.
-    bool is_wrapped_number_ = false;
-
-    // Opaque pointer to OneDNN memory descriptor (std::shared_ptr<dnnl::memory::desc>)
-    // std::shared_ptr<void> onednn_md_;
-    
-    // Rebinding from a const data-pointer access (the copy-on-write detach)
-    // is why the handle is mutable.
-    mutable Storage storage_;
-
+public:
     struct SharedState {
         std::shared_ptr<void> onednn_md;
     };
-    std::shared_ptr<SharedState> shared_state_;
 
-    // COO/CSR sparse tensors have no dense storage of their own.  Keep the
-    // sparse metadata next to the dense metadata, split between logical sizes
-    // and the storage implementation.  The
-    // component tensors are shared handles, so ordinary Tensor copies
-    // (shape [sparse_dim, nnz]); CSR (2D only) stores row pointers in
-    // `crow` (shape [rows+1]) and column coordinates in `col` (shape [nnz]).
-    // CSC stores column pointers in `crow` and row coordinates in `col`.
-    // BSR/BSC additionally store a 3-D values tensor of blocks and record
-    // the two block sizes in `blocksize`.
+    // COO/CSR/CSC/BSR/BSC sparse tensors have no dense storage of their own.
+    // Component tensors are shared handles, so ordinary Tensor copies share
+    // the sparse representation without duplicating indices or values.
     struct SparseState {
         int layout = 0;  // 0 = SparseCOO, 1 = SparseCSR, 2 = SparseCSC,
                          // 3 = SparseBSR, 4 = SparseBSC
@@ -107,7 +69,6 @@ private:
         std::vector<int64_t> sparse_sizes;
         bool coalesced = false;
     };
-    std::shared_ptr<SparseState> sparse_state_;
 
     // Nested (jagged) tensors keep one flat buffer plus per-constituent
     // metadata.  `nested_sizes` is a [B, R] Int64 tensor whose row i is the
@@ -123,36 +84,130 @@ private:
         // rows), 6 = jagged (rows split out of one values buffer).
         int64_t layout = 5;
     };
-    std::shared_ptr<NestedState> nested_state_;
 
-    // A transform wrapper keeps the physical value separate from its public
-    // logical metadata. The wrapper is immutable with respect to storage;
-    // batching rules create a new wrapper for each result.
-    intrusive_ptr<TensorImpl> transform_value_;
-    int64_t transform_batch_dim_ = -1;
-    int64_t transform_level_ = -1;
+    // Cold optional metadata allocated lazily behind a single unique_ptr so
+    // ordinary dense tensors pay only one null pointer word.
+    struct ExtraMeta {
+        std::shared_ptr<SharedState> shared_state;
+        std::shared_ptr<SparseState> sparse_state;
+        std::shared_ptr<NestedState> nested_state;
+        intrusive_ptr<TensorImpl> transform_value;
+        int64_t transform_batch_dim = -1;
+        int64_t transform_level = -1;
+        std::shared_ptr<Quantizer> quantizer;
+    };
 
-    // Quantized tensors carry their affine parameters (scheme, scale,
-    // zero point, per-channel tables) in an immutable, shared quantizer.
-    // Plain integer tensors over the same storage keep this null.
-    std::shared_ptr<Quantizer> quantizer_;
+private:
+    // Atomic wrapper slot for O(1) Python wrap identity and bidirectional
+    // wrapper preservation with IntrusivePtrTarget::kHasPyObj. Cleared on
+    // wrapper deallocation; never copied or moved across impls.
+    struct PyObjSlot {
+        mutable std::atomic<void*> ptr{nullptr};
+        PyObjSlot() noexcept = default;
+        PyObjSlot(const PyObjSlot&) noexcept : ptr(nullptr) {}
+        PyObjSlot(PyObjSlot&&) noexcept : ptr(nullptr) {}
+        PyObjSlot& operator=(const PyObjSlot&) noexcept { return *this; }
+        PyObjSlot& operator=(PyObjSlot&&) noexcept { return *this; }
+
+        void* load(std::memory_order order = std::memory_order_acquire) const noexcept {
+            return ptr.load(order);
+        }
+        void store(void* obj, std::memory_order order = std::memory_order_release) const noexcept {
+            ptr.store(obj, order);
+        }
+        bool compare_exchange_strong(void*& expected, void* desired) const noexcept {
+            return ptr.compare_exchange_strong(
+                expected, desired, std::memory_order_acq_rel, std::memory_order_acquire);
+        }
+        void clear_if(void* obj) const noexcept {
+            void* expected = obj;
+            ptr.compare_exchange_strong(
+                expected, nullptr, std::memory_order_acq_rel, std::memory_order_relaxed);
+        }
+    };
+
+    // Rebinding from a const data-pointer access (the copy-on-write detach)
+    // is why the handle is mutable.
+    mutable Storage storage_;
+
+    // Autograd extension point. Uniquely owned by this TensorImpl and never
+    // copied by TensorImpl copy operations.
+    std::unique_ptr<AutogradMetaBase> autograd_meta_;
+
+    // Optional cold metadata (sparse, nested, batched, quantized, oneDNN).
+    std::unique_ptr<ExtraMeta> extra_meta_;
+
+    tensorplay::VariableVersion version_counter_{!InferenceMode::is_enabled()};
+    PyObjSlot pyobj_slot_;
+
+    SizesAndStrides sizes_and_strides_;
+    size_t storage_offset_ = 0;
+    Device device_;
 
     // Dispatch-key set is derived from device/layout/batching mode.  It is
     // stable for the life of those properties, so compute it once on the first
     // lookup and reuse it until a setter below invalidates it.
     mutable DispatchKeySet key_set_cache_{};
-    mutable bool key_set_cache_valid_ = false;
 
-    void invalidate_key_set() const { key_set_cache_valid_ = false; }
+    DType dtype_ = DType::Float32;
+    // Layout tag: Contiguous, ChannelsLast (NHWC) or ChannelsLast3d (NDHWC).
+    // Never Preserve on a live tensor.
+    MemoryFormat memory_format_ = MemoryFormat::Contiguous;
+    bool inference_tensor_ : 1;
+    bool is_contiguous_ : 1;
+    // View identity for operations that alias the input storage, so detach_()
+    // can reject views created by shallow_copy_and_detach.
+    bool is_view_ : 1;
+    // Lazy O(1) conjugate view bit (DispatchKey::Conjugate): when set on a
+    // complex tensor, the logical values are the complex conjugate of the
+    // underlying storage without copying or launching a kernel.
+    mutable bool conjugated_ : 1;
+    // True when the tensor was auto-wrapped from a C++/Python number
+    // ('t + 2' wraps 2).  Wrapped numbers participate in the result type
+    // computation only when no plain tensor operand is present, so integer
+    // literals combine with floating tensors instead of demoting them.
+    bool is_wrapped_number_ : 1;
+    mutable bool key_set_cache_valid_ : 1;
+
+    void invalidate_key_set() const noexcept { key_set_cache_valid_ = false; }
+
+    ExtraMeta& ensure_extra_meta() {
+        if (!extra_meta_) {
+            extra_meta_ = std::make_unique<ExtraMeta>();
+        }
+        return *extra_meta_;
+    }
 
 protected:
-    // Frees the byte buffer and lightweight metadata when only weak
-    // references remain, so device memory is not pinned by an observer.
+    // Frees the byte buffer and cold metadata when only weak references
+    // remain, so device memory is not pinned by an observer.
     void release_resources() override {
         clear_storage();
-        sparse_state_.reset();
-        nested_state_.reset();
-        transform_value_.reset();
+        extra_meta_.reset();
+    }
+
+    void incref_pyobject() const noexcept override {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (void* obj = pyobj_slot_.load(std::memory_order_acquire)) {
+            if (auto fn = get_pyobject_hooks().incref) {
+                fn(obj);
+            }
+        }
+    }
+
+    void decref_pyobject() const noexcept override {
+        if (void* obj = pyobj_slot_.load(std::memory_order_acquire)) {
+            if (auto fn = get_pyobject_hooks().decref) {
+                fn(obj);
+            }
+        }
+    }
+
+    bool try_incref_pyobject() const noexcept override {
+        if (auto fn = get_pyobject_hooks().try_incref) {
+            return fn(&pyobj_slot_.ptr);
+        }
+        return false;
     }
 
 public:
@@ -207,7 +262,8 @@ public:
     // dense kernels a plain device lookup would find.
     DispatchKeySet key_set() const {
         if (TP_LIKELY(key_set_cache_valid_)) return key_set_cache_;
-        const DispatchKey backend = sparse_state_
+        const bool has_sparse = extra_meta_ && extra_meta_->sparse_state != nullptr;
+        const DispatchKey backend = has_sparse
             ? (device_.is_cuda() ? DispatchKey::SparseCUDA
                : device_.is_cpu() ? DispatchKey::SparseCPU
                    : DispatchKey::Sparse)
@@ -234,23 +290,40 @@ public:
         }
     }
 
-    void* pyobj_slot() const noexcept { return pyobj_slot_.ptr; }
-    void set_pyobj_slot(void* obj) const noexcept { pyobj_slot_.ptr = obj; }
+    void* pyobj_slot() const noexcept { return pyobj_slot_.load(std::memory_order_acquire); }
+    void set_pyobj_slot(void* obj) const noexcept { pyobj_slot_.store(obj, std::memory_order_release); }
+    void set_pyobj_slot_relaxed(void* obj) const noexcept {
+        pyobj_slot_.store(obj, std::memory_order_relaxed);
+    }
+    bool cas_pyobj_slot(void*& expected, void* desired) const noexcept {
+        return pyobj_slot_.compare_exchange_strong(expected, desired);
+    }
     void clear_pyobj_slot_if(void* obj) const noexcept {
-        if (pyobj_slot_.ptr == obj) pyobj_slot_.ptr = nullptr;
+        pyobj_slot_.clear_if(obj);
     }
 
-    bool is_inference() const { return inference_tensor_; }
+    bool is_inference() const noexcept { return inference_tensor_; }
 
-    bool is_nested() const { return nested_state_ != nullptr; }
-    const std::shared_ptr<NestedState>& nested_state() const { return nested_state_; }
+    bool is_nested() const noexcept {
+        return extra_meta_ && extra_meta_->nested_state != nullptr;
+    }
+    const std::shared_ptr<NestedState>& nested_state() const {
+        static const std::shared_ptr<NestedState> empty;
+        return extra_meta_ ? extra_meta_->nested_state : empty;
+    }
     // Descriptor tag of a nested tensor's entry representation; dense tensors
     // report the strided tag.
-    int64_t nested_layout() const {
-        return nested_state_ ? nested_state_->layout : 5;
+    int64_t nested_layout() const noexcept {
+        return (extra_meta_ && extra_meta_->nested_state)
+            ? extra_meta_->nested_state->layout
+            : 5;
     }
     void set_nested_state(std::shared_ptr<NestedState> state) {
-        nested_state_ = std::move(state);
+        if (!state) {
+            if (extra_meta_) extra_meta_->nested_state.reset();
+            return;
+        }
+        ensure_extra_meta().nested_state = std::move(state);
     }
     // Mounts per-constituent metadata (all three tables Int64 on the buffer
     // device) onto a flat buffer impl.  `layout` records the entry
@@ -264,28 +337,41 @@ public:
         state->nested_strides = std::move(strides);
         state->storage_offsets = std::move(offsets);
         state->layout = layout;
-        nested_state_ = std::move(state);
+        ensure_extra_meta().nested_state = std::move(state);
     }
 
-    bool is_batched() const { return transform_value_ != nullptr; }
-    int64_t batch_dim() const { return transform_batch_dim_; }
-    int64_t batch_level() const { return transform_level_; }
-    int64_t batch_size() const {
-        return is_batched() ? transform_value_->size(static_cast<size_t>(transform_batch_dim_)) : 0;
+    bool is_batched() const noexcept {
+        return extra_meta_ && extra_meta_->transform_value != nullptr;
     }
-    intrusive_ptr<TensorImpl> transform_value_impl() const { return transform_value_; }
+    int64_t batch_dim() const noexcept {
+        return extra_meta_ ? extra_meta_->transform_batch_dim : -1;
+    }
+    int64_t batch_level() const noexcept {
+        return extra_meta_ ? extra_meta_->transform_level : -1;
+    }
+    int64_t batch_size() const {
+        return is_batched()
+            ? extra_meta_->transform_value->size(static_cast<size_t>(extra_meta_->transform_batch_dim))
+            : 0;
+    }
+    intrusive_ptr<TensorImpl> transform_value_impl() const {
+        return extra_meta_ ? extra_meta_->transform_value : nullptr;
+    }
     void set_transform_value(intrusive_ptr<TensorImpl> value,
                              int64_t batch_dim,
                              int64_t level) {
-        transform_value_ = std::move(value);
-        transform_batch_dim_ = batch_dim;
-        transform_level_ = level;
+        auto& extra = ensure_extra_meta();
+        extra.transform_value = std::move(value);
+        extra.transform_batch_dim = batch_dim;
+        extra.transform_level = level;
         invalidate_key_set();
     }
     void clear_transform_value() {
-        transform_value_.reset();
-        transform_batch_dim_ = -1;
-        transform_level_ = -1;
+        if (extra_meta_) {
+            extra_meta_->transform_value.reset();
+            extra_meta_->transform_batch_dim = -1;
+            extra_meta_->transform_level = -1;
+        }
         invalidate_key_set();
     }
     
@@ -354,66 +440,84 @@ public:
         }
     }
 
-    bool is_sparse() const { return sparse_state_ != nullptr; }
-    int sparse_layout() const { return sparse_state_ ? sparse_state_->layout : kSparseCOOLayout; }
+    const SparseState* sparse_state_ptr() const noexcept {
+        return extra_meta_ ? extra_meta_->sparse_state.get() : nullptr;
+    }
+    bool is_sparse() const noexcept { return sparse_state_ptr() != nullptr; }
+    int sparse_layout() const noexcept {
+        const auto* st = sparse_state_ptr();
+        return st ? st->layout : kSparseCOOLayout;
+    }
     // Any of the compressed layouts (CSR/CSC/BSR/BSC).
-    bool is_sparse_compressed() const {
-        return sparse_state_ && sparse_state_->layout != kSparseCOOLayout;
+    bool is_sparse_compressed() const noexcept {
+        const auto* st = sparse_state_ptr();
+        return st && st->layout != kSparseCOOLayout;
     }
     // Row-compressed (CSR/BSR): the compressed axis enumerates rows.
-    bool is_sparse_row_compressed() const {
-        return sparse_state_ && (sparse_state_->layout == kSparseCSRLayout ||
-                                 sparse_state_->layout == kSparseBSRLayout);
+    bool is_sparse_row_compressed() const noexcept {
+        const auto* st = sparse_state_ptr();
+        return st && (st->layout == kSparseCSRLayout ||
+                      st->layout == kSparseBSRLayout);
     }
-    bool is_sparse_csr() const {
-        return sparse_state_ && sparse_state_->layout == kSparseCSRLayout;
+    bool is_sparse_csr() const noexcept {
+        const auto* st = sparse_state_ptr();
+        return st && st->layout == kSparseCSRLayout;
     }
-    bool is_sparse_csc() const {
-        return sparse_state_ && sparse_state_->layout == kSparseCSCLayout;
+    bool is_sparse_csc() const noexcept {
+        const auto* st = sparse_state_ptr();
+        return st && st->layout == kSparseCSCLayout;
     }
-    bool is_sparse_bsr() const {
-        return sparse_state_ && sparse_state_->layout == kSparseBSRLayout;
+    bool is_sparse_bsr() const noexcept {
+        const auto* st = sparse_state_ptr();
+        return st && st->layout == kSparseBSRLayout;
     }
-    bool is_sparse_bsc() const {
-        return sparse_state_ && sparse_state_->layout == kSparseBSCLayout;
+    bool is_sparse_bsc() const noexcept {
+        const auto* st = sparse_state_ptr();
+        return st && st->layout == kSparseBSCLayout;
     }
     // Block sizes for BSR/BSC; {0, 0} for the other layouts.
-    std::array<int64_t, 2> sparse_blocksize() const {
-        return sparse_state_ ? sparse_state_->blocksize
-                             : std::array<int64_t, 2>{0, 0};
+    std::array<int64_t, 2> sparse_blocksize() const noexcept {
+        const auto* st = sparse_state_ptr();
+        return st ? st->blocksize : std::array<int64_t, 2>{0, 0};
     }
-    bool is_coalesced() const { return sparse_state_ && sparse_state_->coalesced; }
+    bool is_coalesced() const noexcept {
+        const auto* st = sparse_state_ptr();
+        return st && st->coalesced;
+    }
     intrusive_ptr<TensorImpl> sparse_indices_impl() const {
-        return (sparse_state_ && sparse_state_->layout == kSparseCOOLayout)
-                   ? sparse_state_->indices : nullptr;
+        const auto* st = sparse_state_ptr();
+        return (st && st->layout == kSparseCOOLayout) ? st->indices : nullptr;
     }
     intrusive_ptr<TensorImpl> sparse_values_impl() const {
-        return sparse_state_ ? sparse_state_->values : nullptr;
+        const auto* st = sparse_state_ptr();
+        return st ? st->values : nullptr;
     }
     // Compressed-axis pointers (crow for CSR/BSR, ccol for CSC/BSC).
     intrusive_ptr<TensorImpl> sparse_crow_impl() const {
-        return (sparse_state_ && sparse_state_->layout != kSparseCOOLayout)
-                   ? sparse_state_->crow : nullptr;
+        const auto* st = sparse_state_ptr();
+        return (st && st->layout != kSparseCOOLayout) ? st->crow : nullptr;
     }
     // Plain-axis coordinates (col for CSR/BSR, row for CSC/BSC).
     intrusive_ptr<TensorImpl> sparse_col_impl() const {
-        return (sparse_state_ && sparse_state_->layout != kSparseCOOLayout)
-                   ? sparse_state_->col : nullptr;
+        const auto* st = sparse_state_ptr();
+        return (st && st->layout != kSparseCOOLayout) ? st->col : nullptr;
     }
     const std::vector<int64_t>& sparse_sizes() const {
         static const std::vector<int64_t> empty;
-        return sparse_state_ ? sparse_state_->sparse_sizes : empty;
+        const auto* st = sparse_state_ptr();
+        return st ? st->sparse_sizes : empty;
     }
     void set_sparse_state(intrusive_ptr<TensorImpl> indices,
                           intrusive_ptr<TensorImpl> values,
                           std::vector<int64_t> sparse_sizes,
                           bool coalesced) {
-        sparse_state_ = std::make_shared<SparseState>();
-        sparse_state_->layout = kSparseCOOLayout;
-        sparse_state_->indices = std::move(indices);
-        sparse_state_->values = std::move(values);
-        sparse_state_->sparse_sizes = std::move(sparse_sizes);
-        sparse_state_->coalesced = coalesced;
+        auto st = std::make_shared<SparseState>();
+        st->layout = kSparseCOOLayout;
+        st->indices = std::move(indices);
+        st->values = std::move(values);
+        st->sparse_sizes = std::move(sparse_sizes);
+        st->coalesced = coalesced;
+        ensure_extra_meta().sparse_state = std::move(st);
         is_contiguous_ = false;
         storage_offset_ = 0;
         clear_storage();
@@ -445,16 +549,17 @@ public:
         TP_CHECK(layout == kSparseCSRLayout || layout == kSparseCSCLayout ||
                      layout == kSparseBSRLayout || layout == kSparseBSCLayout,
                  "set_sparse_compressed_state: invalid compressed layout");
-        sparse_state_ = std::make_shared<SparseState>();
-        sparse_state_->layout = layout;
-        sparse_state_->crow = std::move(crow);
-        sparse_state_->col = std::move(col);
-        sparse_state_->values = std::move(values);
-        sparse_state_->blocksize =
+        auto st = std::make_shared<SparseState>();
+        st->layout = layout;
+        st->crow = std::move(crow);
+        st->col = std::move(col);
+        st->values = std::move(values);
+        st->blocksize =
             (layout == kSparseBSRLayout || layout == kSparseBSCLayout)
                 ? blocksize : std::array<int64_t, 2>{0, 0};
-        sparse_state_->sparse_sizes = std::move(dense_sizes);
-        sparse_state_->coalesced = true;  // compressed layouts are canonical
+        st->sparse_sizes = std::move(dense_sizes);
+        st->coalesced = true;  // compressed layouts are canonical
+        ensure_extra_meta().sparse_state = std::move(st);
         is_contiguous_ = false;
         storage_offset_ = 0;
         clear_storage();
@@ -526,7 +631,7 @@ public:
     }
 
     // Raw underlying buffer pointer without materializing deferred conjugate
-    // views (matches PyTorch Tensor::data_ptr() storage-sharing semantics).
+    // views, preserving storage-sharing semantics.
     void* raw_data_ptr() const {
         if (!has_storage()) return nullptr;
         void* base_ptr = storage_.data();
@@ -562,27 +667,48 @@ public:
     void cow_materialize() const;
 
     void set_onednn_md(std::shared_ptr<void> md) {
-        if (!shared_state_) shared_state_ = std::make_shared<SharedState>();
-        shared_state_->onednn_md = std::move(md);
+        if (!md) {
+            if (extra_meta_ && extra_meta_->shared_state) {
+                extra_meta_->shared_state->onednn_md.reset();
+            }
+            return;
+        }
+        auto& extra = ensure_extra_meta();
+        if (!extra.shared_state) extra.shared_state = std::make_shared<SharedState>();
+        extra.shared_state->onednn_md = std::move(md);
     }
     std::shared_ptr<void> get_onednn_md() const {
-        return shared_state_ ? shared_state_->onednn_md : nullptr;
+        return (extra_meta_ && extra_meta_->shared_state)
+            ? extra_meta_->shared_state->onednn_md
+            : nullptr;
     }
-    bool has_onednn_md() const {
-        return shared_state_ && shared_state_->onednn_md != nullptr;
+    bool has_onednn_md() const noexcept {
+        return extra_meta_ && extra_meta_->shared_state &&
+               extra_meta_->shared_state->onednn_md != nullptr;
     }
 
-    void set_autograd_meta(std::shared_ptr<AutogradMetaBase> meta) { autograd_meta_ = std::move(meta); }
-    AutogradMetaBase* autograd_meta() const { return autograd_meta_.get(); }
-    bool has_autograd_meta() const { return autograd_meta_ != nullptr; }
-    std::shared_ptr<AutogradMetaBase> autograd_meta_shared() const { return autograd_meta_; }
+    void set_autograd_meta(std::unique_ptr<AutogradMetaBase> meta) {
+        autograd_meta_ = std::move(meta);
+    }
+    AutogradMetaBase* autograd_meta() const noexcept { return autograd_meta_.get(); }
+    bool has_autograd_meta() const noexcept { return autograd_meta_ != nullptr; }
     void set_requires_grad(bool requires_grad);
 
     // Quantizer metadata: present exactly on quantized tensors.  The
     // quantizer is shared between views/copies and is immutable.
-    void set_quantizer(std::shared_ptr<Quantizer> q) { quantizer_ = std::move(q); }
-    std::shared_ptr<Quantizer> quantizer() const { return quantizer_; }
-    bool has_quantizer() const { return quantizer_ != nullptr; }
+    void set_quantizer(std::shared_ptr<Quantizer> q) {
+        if (!q) {
+            if (extra_meta_) extra_meta_->quantizer.reset();
+            return;
+        }
+        ensure_extra_meta().quantizer = std::move(q);
+    }
+    std::shared_ptr<Quantizer> quantizer() const {
+        return extra_meta_ ? extra_meta_->quantizer : nullptr;
+    }
+    bool has_quantizer() const noexcept {
+        return extra_meta_ && extra_meta_->quantizer != nullptr;
+    }
 
     // resize_ support: adopt new logical sizes with fresh contiguous strides.
     // Storage growth is the caller's job (kernels grow it first so the old
@@ -616,8 +742,15 @@ public:
     // Share storage state from another TensorImpl
     void share_storage_from(const TensorImpl& other) {
         storage_ = other.storage_;
-        shared_state_ = other.shared_state_;
+        if (other.extra_meta_ && other.extra_meta_->shared_state) {
+            ensure_extra_meta().shared_state = other.extra_meta_->shared_state;
+        } else if (extra_meta_) {
+            extra_meta_->shared_state.reset();
+        }
     }
 };
+
+static_assert(sizeof(TensorImpl) <= 216,
+              "TensorImpl exceeded compact size budget");
 
 } // namespace tensorplay
