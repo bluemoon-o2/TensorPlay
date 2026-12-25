@@ -943,3 +943,260 @@ def test_edge_cpp_q4_0_openmp_and_fat_play_archive(tmp_path: Path):
     ver = verify_play_archive(fat_path)
     assert ver["ok"] and ver["abi_contract_verified"] is True
 
+
+# ---------------------------------------------------------------------------
+# 10. Wave-3 CUDA tests: Paged-KV W4A16, Multi-Layer Transformer, Sparse MoE
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_cuda_paged_kv_w4a16_transformer_megakernel():
+    import math
+    from tensorplay.compiler.backends.stax.programs import (
+        PersistentDecodeTransformerLayer_PagedW4A16,
+        TransformerLayerConfig,
+        dequantize_w4a16,
+        quantize_pack_w4a16,
+    )
+
+    cfg = TransformerLayerConfig(
+        hidden_size=1024,
+        num_q_heads=16,
+        num_kv_heads=8,
+        head_dim=64,
+        intermediate_size=3072,
+    )
+    H, Hq, Hkv, D, I = (
+        cfg.hidden_size,
+        cfg.num_q_heads,
+        cfg.num_kv_heads,
+        cfg.head_dim,
+        cfg.intermediate_size,
+    )
+    page_size = 16
+    max_seq = 512
+    num_pages = max_seq // page_size + 8
+
+    tp.manual_seed(101)
+    x = tp.randn(1, H, dtype=tp.bfloat16, device="cuda") * 0.5
+    n1 = tp.randn(H, dtype=tp.bfloat16, device="cuda") * 0.1 + 1.0
+    n2 = tp.randn(H, dtype=tp.bfloat16, device="cuda") * 0.1 + 1.0
+    wqkv_q, wqkv_s = quantize_pack_w4a16(tp.randn((Hq + 2 * Hkv) * D, H, dtype=tp.bfloat16, device="cuda") * 0.02)
+    wo_q, wo_s = quantize_pack_w4a16(tp.randn(H, Hq * D, dtype=tp.bfloat16, device="cuda") * 0.02)
+    wgu_q, wgu_s = quantize_pack_w4a16(tp.randn(2 * I, H, dtype=tp.bfloat16, device="cuda") * 0.02)
+    wdn_q, wdn_s = quantize_pack_w4a16(tp.randn(H, I, dtype=tp.bfloat16, device="cuda") * 0.02)
+    wqkv_dq, wo_dq = dequantize_w4a16(wqkv_q, wqkv_s), dequantize_w4a16(wo_q, wo_s)
+    wgu_dq, wdn_dq = dequantize_w4a16(wgu_q, wgu_s), dequantize_w4a16(wdn_q, wdn_s)
+
+    theta = tp.randn(D // 2, dtype=tp.float32, device="cuda")
+    cos, sin = tp.cos(theta), tp.sin(theta)
+    block_table = tp.randperm(num_pages, dtype=tp.int32, device="cuda")
+    k_flat = tp.randn(max_seq, Hkv, D, dtype=tp.bfloat16, device="cuda") * 0.1
+    v_flat = tp.randn(max_seq, Hkv, D, dtype=tp.bfloat16, device="cuda") * 0.1
+    k_paged = tp.zeros(num_pages, page_size, Hkv, D, dtype=tp.bfloat16, device="cuda")
+    v_paged = tp.zeros(num_pages, page_size, Hkv, D, dtype=tp.bfloat16, device="cuda")
+    for lp in range(max_seq // page_size):
+        pp = int(block_table[lp].item())
+        k_paged[pp] = k_flat[lp * page_size : (lp + 1) * page_size]
+        v_paged[pp] = v_flat[lp * page_size : (lp + 1) * page_size]
+
+    runner = PersistentDecodeTransformerLayer_PagedW4A16(cfg, page_size=page_size, kv_splits=8)
+    pos = 255
+    with tp.inference_mode():
+        xf = x.float()
+        xn1 = (xf * tp.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + cfg.eps)).to(tp.bfloat16) * n1
+        qkv = F.linear(xn1, wqkv_dq).view(-1)
+        q = qkv[: Hq * D].view(Hq, D).float()
+        k = qkv[Hq * D : (Hq + Hkv) * D].view(Hkv, D).float()
+        v = qkv[(Hq + Hkv) * D :].view(Hkv, D)
+        half = D // 2
+        q_rot = tp.cat([q[:, :half] * cos - q[:, half:] * sin, q[:, half:] * cos + q[:, :half] * sin], dim=-1).to(tp.bfloat16)
+        k_rot = tp.cat([k[:, :half] * cos - k[:, half:] * sin, k[:, half:] * cos + k[:, :half] * sin], dim=-1).to(tp.bfloat16)
+        k_flat[pos] = k_rot
+        v_flat[pos] = v
+        g = Hq // Hkv
+        k_seq = k_flat[: pos + 1].permute(1, 0, 2).repeat_interleave(g, dim=0).float()
+        v_seq = v_flat[: pos + 1].permute(1, 0, 2).repeat_interleave(g, dim=0).float()
+        probs = F.softmax(tp.bmm(q_rot.float().unsqueeze(1), k_seq.transpose(1, 2)) / math.sqrt(D), dim=-1)
+        attn = tp.bmm(probs, v_seq).squeeze(1).reshape(1, Hq * D).to(tp.bfloat16)
+        x_mid = x + F.linear(attn, wo_dq)
+        xmf = x_mid.float()
+        xn2 = (xmf * tp.rsqrt((xmf * xmf).mean(dim=-1, keepdim=True) + cfg.eps)).to(tp.bfloat16) * n2
+        h = F.linear(xn2, wgu_dq)
+        y_ref = x_mid + F.linear(F.silu(h[:, :I]) * h[:, I:], wdn_dq)
+
+        y_w4 = runner(
+            x, n1, wqkv_q, wqkv_s, cos, sin, k_paged, v_paged, block_table,
+            wo_q, wo_s, n2, wgu_q, wgu_s, wdn_q, wdn_s, pos,
+        )
+        tp.cuda.synchronize()
+    rel = (y_w4.float() - y_ref.float()).abs().max().item() / max(y_ref.float().abs().max().item(), 1.0)
+    assert rel < 2.5e-2
+    pp_cur = int(block_table[pos // page_size].item())
+    assert (k_paged[pp_cur, pos % page_size].float() - k_flat[pos].float()).abs().max().item() < 3e-2
+    assert (v_paged[pp_cur, pos % page_size].float() - v_flat[pos].float()).abs().max().item() < 3e-2
+    assert getattr(runner.last_compiled_kernel, "n_spills", 0) == 0
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_cuda_multilayer_full_transformer_single_launch():
+    from tensorplay.compiler.backends.stax.programs import (
+        PersistentDecodeTransformerLayer,
+        PersistentMultiLayerTransformer,
+        TransformerLayerConfig,
+    )
+
+    L = 4
+    cfg = TransformerLayerConfig(
+        hidden_size=1024, num_q_heads=16, num_kv_heads=8, head_dim=64, intermediate_size=3072
+    )
+    H, Hq, Hkv, D, I = cfg.hidden_size, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim, cfg.intermediate_size
+    tp.manual_seed(202)
+    x = tp.randn(1, H, dtype=tp.bfloat16, device="cuda") * 0.5
+    n1 = tp.ones(L, H, dtype=tp.bfloat16, device="cuda")
+    n2 = tp.ones(L, H, dtype=tp.bfloat16, device="cuda")
+    wqkv = tp.randn(L, (Hq + 2 * Hkv) * D, H, dtype=tp.bfloat16, device="cuda") * 0.02
+    wo = tp.randn(L, H, Hq * D, dtype=tp.bfloat16, device="cuda") * 0.02
+    wgu = tp.randn(L, 2 * I, H, dtype=tp.bfloat16, device="cuda") * 0.02
+    wdn = tp.randn(L, H, I, dtype=tp.bfloat16, device="cuda") * 0.02
+    theta = tp.randn(D // 2, dtype=tp.float32, device="cuda")
+    cos, sin = tp.cos(theta), tp.sin(theta)
+    kc_init = tp.randn(L, 256, Hkv, D, dtype=tp.bfloat16, device="cuda") * 0.1
+    vc_init = tp.randn(L, 256, Hkv, D, dtype=tp.bfloat16, device="cuda") * 0.1
+
+    single = PersistentDecodeTransformerLayer(cfg)
+    multi = PersistentMultiLayerTransformer(L, cfg)
+    pos = 127
+    kc_r, vc_r = kc_init.clone(), vc_init.clone()
+    kc_m, vc_m = kc_init.clone(), vc_init.clone()
+    with tp.inference_mode():
+        h_ref = x
+        for l in range(L):
+            h_ref = single(h_ref, n1[l], wqkv[l], cos, sin, kc_r[l], vc_r[l], wo[l], n2[l], wgu[l], wdn[l], pos)
+        h_multi = multi(x, n1, wqkv, cos, sin, kc_m, vc_m, wo, n2, wgu, wdn, pos)
+        tp.cuda.synchronize()
+    rel = (h_multi.float() - h_ref.float()).abs().max().item() / max(h_ref.float().abs().max().item(), 1.0)
+    assert rel < 2.5e-2
+    assert (kc_m[:, pos].float() - kc_r[:, pos].float()).abs().max().item() < 3e-2
+    assert (vc_m[:, pos].float() - vc_r[:, pos].float()).abs().max().item() < 3e-2
+    assert getattr(multi.last_compiled_kernel, "n_spills", 0) == 0
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_cuda_sparse_moe_bf16_and_w4a16_megakernels():
+    from tensorplay.compiler.backends.stax.programs import (
+        MoELayerConfig,
+        PersistentDecodeMoELayer,
+        PersistentDecodeMoELayer_W4A16,
+        dequantize_w4a16,
+        quantize_pack_w4a16,
+        quantize_pack_w4a16_3d,
+    )
+
+    cfg = MoELayerConfig(
+        hidden_size=1024,
+        moe_intermediate_size=512,
+        num_experts=16,
+        top_k=4,
+        shared_intermediate_size=256,
+    )
+    H, Im, E, K, Is = cfg.hidden_size, cfg.moe_intermediate_size, cfg.num_experts, cfg.top_k, cfg.shared_intermediate_size
+    tp.manual_seed(303)
+    x = tp.randn(1, H, dtype=tp.bfloat16, device="cuda") * 0.5
+    rms_w = tp.randn(H, dtype=tp.bfloat16, device="cuda") * 0.1 + 1.0
+    w_router = tp.randn(E, H, dtype=tp.bfloat16, device="cuda") * 0.1
+    w_gu = tp.randn(E, 2 * Im, H, dtype=tp.bfloat16, device="cuda") * 0.02
+    w_dn = tp.randn(E, H, Im, dtype=tp.bfloat16, device="cuda") * 0.02
+    w_gu_sh = tp.randn(2 * Is, H, dtype=tp.bfloat16, device="cuda") * 0.02
+    w_dn_sh = tp.randn(H, Is, dtype=tp.bfloat16, device="cuda") * 0.02
+
+    def ref_moe(gu_e, dn_e, gu_s, dn_s):
+        xf = x.float()
+        xn = (xf * tp.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + cfg.eps)).to(tp.bfloat16) * rms_w
+        logits = F.linear(xn, w_router).float().view(-1)
+        probs = F.softmax(logits, dim=-1)
+        top_w, top_i = tp.topk(probs, K, dim=-1)
+        top_w = top_w / top_w.sum()
+        acc = tp.zeros(1, H, dtype=tp.float32, device="cuda")
+        for s in range(K):
+            eid = int(top_i[s].item())
+            h_gu = F.linear(xn, gu_e[eid])
+            acc = acc + top_w[s] * F.linear(F.silu(h_gu[:, :Im]) * h_gu[:, Im:], dn_e[eid]).float()
+        hs = F.linear(xn, gu_s)
+        acc = acc + F.linear(F.silu(hs[:, :Is]) * hs[:, Is:], dn_s).float()
+        return (acc + x.float()).to(tp.bfloat16), top_i, top_w
+
+    # BF16 Sparse MoE + Shared Expert
+    moe_bf = PersistentDecodeMoELayer(cfg)
+    with tp.inference_mode():
+        y_ref_bf, ref_ids, ref_w = ref_moe(w_gu, w_dn, w_gu_sh, w_dn_sh)
+        y_bf = moe_bf(x, w_router, w_gu, w_dn, rms_w=rms_w, w_gu_shared=w_gu_sh, w_dn_shared=w_dn_sh)
+        tp.cuda.synchronize()
+    assert moe_bf._topk_ids.cpu().tolist() == ref_ids.cpu().tolist()
+    assert (moe_bf._topk_weights - ref_w).abs().max().item() < 5e-3
+    assert (y_bf.float() - y_ref_bf.float()).abs().max().item() / max(y_ref_bf.float().abs().max().item(), 1.0) < 2e-2
+    assert getattr(moe_bf.last_compiled_kernel, "n_spills", 0) == 0
+
+    # W4A16 INT4 Sparse MoE + Shared Expert
+    gu_q, gu_s = quantize_pack_w4a16_3d(w_gu)
+    dn_q, dn_s = quantize_pack_w4a16_3d(w_dn)
+    sh_gu_q, sh_gu_s = quantize_pack_w4a16(w_gu_sh)
+    sh_dn_q, sh_dn_s = quantize_pack_w4a16(w_dn_sh)
+    gu_dq = dequantize_w4a16(gu_q.reshape(E * 2 * Im, H // 2), gu_s.reshape(E * 2 * Im, H // 128)).reshape(E, 2 * Im, H)
+    dn_dq = dequantize_w4a16(dn_q.reshape(E * H, Im // 2), dn_s.reshape(E * H, Im // 128)).reshape(E, H, Im)
+    sh_gu_dq, sh_dn_dq = dequantize_w4a16(sh_gu_q, sh_gu_s), dequantize_w4a16(sh_dn_q, sh_dn_s)
+
+    moe_w4 = PersistentDecodeMoELayer_W4A16(cfg)
+    with tp.inference_mode():
+        y_ref_w4, _, _ = ref_moe(gu_dq, dn_dq, sh_gu_dq, sh_dn_dq)
+        y_w4 = moe_w4(
+            x, w_router, gu_q, gu_s, dn_q, dn_s,
+            rms_w=rms_w, w_gu_q_shared=sh_gu_q, w_gu_s_shared=sh_gu_s,
+            w_dn_q_shared=sh_dn_q, w_dn_s_shared=sh_dn_s,
+        )
+        tp.cuda.synchronize()
+    assert moe_w4._topk_ids.cpu().tolist() == ref_ids.cpu().tolist()
+    assert (y_w4.float() - y_ref_w4.float()).abs().max().item() / max(y_ref_w4.float().abs().max().item(), 1.0) < 2.5e-2
+    assert getattr(moe_w4.last_compiled_kernel, "n_spills", 0) == 0
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_cuda_autotuned_swiglu_and_none_bias_elevation():
+    from tensorplay.compiler.backends.stax.programs import fused_swiglu_gemm
+
+    # Non-multiple-of-64 H tests EVEN_K=False masking path cleanly.
+    x_odd = tp.randn(80, 160, dtype=tp.bfloat16, device="cuda") * 0.5
+    w_odd = tp.randn(2 * 192, 160, dtype=tp.bfloat16, device="cuda") * 0.05
+    with tp.inference_mode():
+        gu_ref = F.linear(x_odd, w_odd)
+        y_ref = F.silu(gu_ref[:, :192]) * gu_ref[:, 192:]
+        y_auto = fused_swiglu_gemm(x_odd, w_odd, autotune=True)
+        y_man = fused_swiglu_gemm(x_odd, w_odd, block_m=64, block_n=64, block_k=64, autotune=False)
+        tp.cuda.synchronize()
+    scale = max(y_ref.float().abs().max().item(), 1.0)
+    assert (y_auto.float() - y_ref.float()).abs().max().item() / scale < 2e-2
+    assert (y_man.float() - y_ref.float()).abs().max().item() / scale < 2e-2
+
+    # 5-arg runtime-alias signature with explicit None biases elevates cleanly.
+    H, I = 1024, 3072
+    w_gu = tp.nn.Parameter(tp.randn(2 * I, H, dtype=tp.bfloat16, device="cuda") * 0.02, requires_grad=True)
+    w_dn = tp.nn.Parameter(tp.randn(H, I, dtype=tp.bfloat16, device="cuda") * 0.02, requires_grad=True)
+
+    def functional_mlp(x, gu_w, gu_b, dn_w, dn_b):
+        h = F.linear(x, gu_w, gu_b)
+        g, u = h[:, :I], h[:, I:]
+        return F.linear((g * g.sigmoid()) * u, dn_w, dn_b)
+
+    compiled = tp.compile(
+        functional_mlp,
+        backend="stax",
+        strict_native=True,
+        options={"stax.megakernel": True},
+    )
+    x = tp.randn(64, H, dtype=tp.bfloat16, device="cuda") * 0.5
+    with tp.inference_mode():
+        ref = functional_mlp(x, w_gu, None, w_dn, None)
+        out = compiled(x, w_gu, None, w_dn, None)
+        tp.cuda.synchronize()
+    assert (out.float() - ref.float()).abs().max().item() / max(ref.float().abs().max().item(), 1.0) < 2e-2
+
+
