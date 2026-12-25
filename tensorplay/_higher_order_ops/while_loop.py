@@ -422,7 +422,7 @@ class WhileLoopAutogradOp(tensorplay.autograd.Function):
             for t in ctx.additional_inputs
         ]
 
-        init_idx = tensorplay.zeros((), dtype=tensorplay.int64)
+        init_idx = 0
         init_grad_carries = tuple(
             grad.clone() if isinstance(grad, Tensor) else grad
             for grad in filter_with_masks(grads, carries_tensor_masks)
@@ -455,25 +455,54 @@ class WhileLoopAutogradOp(tensorplay.autograd.Function):
         )
         num_carry = len(ctx.carries)
         num_additional = len(ctx.additional_inputs)
+        n_grad_carries = sum(1 for m in carries_tensor_masks if m)
+        n_grad_additional = sum(1 for m in additional_inputs_tensor_masks if m)
+        if loop_ref is None:
+            return (
+                None,
+                None,
+                None,
+                None,
+                *fill_none_with_masks(init_grad_carries, carries_tensor_masks),
+                *fill_none_with_masks(
+                    init_grad_additional_inputs, additional_inputs_tensor_masks
+                ),
+            )
+        num_steps = int(loop_ref.size(0))
 
         def cond_fn(idx: Any, *args: Any) -> Any:
-            return idx < loop_ref.size(0)
+            return idx < num_steps
+
+        def _select_step(ckp: Tensor, rev_idx: Any) -> Tensor:
+            if isinstance(rev_idx, int):
+                return ckp.select(0, rev_idx)
+            idx_t = rev_idx.to(device=ckp.device, dtype=tensorplay.int64).reshape(1)
+            return ckp.index_select(0, idx_t).squeeze(0)
 
         def body_fn(*args: Any) -> Any:
             idx = args[0]
-            grad_carries = args[1 : 1 + num_carry]
-            grad_additional_inputs = args[1 + num_carry : 1 + num_carry + num_additional]
-            reversed_idx = loop_ref.size(0) - idx - 1
+            grad_carries = args[1 : 1 + n_grad_carries]
+            grad_additional_inputs = args[
+                1 + n_grad_carries : 1 + n_grad_carries + n_grad_additional
+            ]
+            reversed_idx = num_steps - idx - 1
             selected_fw_carries = [
-                (
-                    ckp.select(0, int(reversed_idx.item()))
-                    if isinstance(ckp, Tensor)
-                    else ckp
-                )
+                (_select_step(ckp, reversed_idx) if isinstance(ckp, Tensor) else ckp)
                 for ckp in fw_carries
             ]
+            # Expand cotangents so non-floating tensor carries (e.g. int loop
+            # counters) receive None in their slot rather than shifting floating
+            # cotangents onto the wrong carry inside create_bw_fn.
+            expanded_grad_carries = [
+                g
+                for g, c in zip(
+                    fill_none_with_masks(grad_carries, carries_tensor_masks),
+                    ctx.carries,
+                )
+                if isinstance(c, Tensor)
+            ]
             step_out = bw_body_fn(
-                *selected_fw_carries, *ctx.additional_inputs, *grad_carries
+                *selected_fw_carries, *ctx.additional_inputs, *expanded_grad_carries
             )
             cur_grad_carries, cur_grad_additional = split_into_chunks(
                 step_out, [num_carry, num_additional]
@@ -493,7 +522,6 @@ class WhileLoopAutogradOp(tensorplay.autograd.Function):
                 ),
             )
 
-        n_grad_carries = sum(1 for m in carries_tensor_masks if m)
         _, final_grad_carries, final_grad_additional = split_into_chunks(
             while_loop_op(
                 cond_fn,
@@ -501,7 +529,7 @@ class WhileLoopAutogradOp(tensorplay.autograd.Function):
                 (init_idx, *init_grad_carries, *init_grad_additional_inputs),
                 (),
             ),
-            [1, n_grad_carries, num_additional],
+            [1, n_grad_carries, n_grad_additional],
         )
         return (
             None,

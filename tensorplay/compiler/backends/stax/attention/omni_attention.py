@@ -23,6 +23,7 @@ measuring rather than fixing here.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import math
@@ -80,6 +81,7 @@ _BACKEND_TRITON_DECODE = "TRITON_DECODE"
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class JointOutputResult:
     """What the backward pass produced, taken apart into the parts a kernel wants.
 
@@ -118,12 +120,12 @@ def process_joint_outputs(all_joint_outputs: Any, num_placeholders: int) -> Any:
     # gradients of what the caller captured, one per captured value, and nothing
     # for a captured value that does not need one.
     grad_input = all_joint_outputs[0]
+    if grad_input is None:
+        raise AssertionError("joint_subgraph_buffer is None")
     if not isinstance(grad_input, ComputedBuffer):
         raise AssertionError(
             f"Expected ComputedBuffer for the query's gradient, got {type(grad_input)}"
         )
-    if grad_input.name is None:
-        raise AssertionError("ComputedBuffer name must not be None")
 
     other_grads = all_joint_outputs[num_placeholders - 1 :]
 
@@ -1081,6 +1083,53 @@ def lower_omni_attention(
     )
 
 
+def _ensure_joint_graph_module(
+    joint_graph: Any,
+    fw_graph: Any,
+    query: Any,
+    score_mod_other_buffers: Any,
+) -> Any:
+    """Convert a plain callable joint score-mod backward into a GraphModule."""
+    if hasattr(joint_graph, "graph") or hasattr(joint_graph, "graph_module"):
+        return joint_graph
+
+    from tensorplay.graph import Graph, GraphModule
+    from .omni_flash_attention import is_trivial_score_graph
+
+    fw_gm = getattr(fw_graph, "graph_module", fw_graph)
+    if (
+        hasattr(fw_gm, "graph")
+        and is_trivial_score_graph(fw_gm)
+        and len(score_mod_other_buffers) == 0
+    ):
+        g = Graph()
+        g.placeholder("score")
+        g.placeholder("b")
+        g.placeholder("h")
+        g.placeholder("m")
+        g.placeholder("n")
+        grad_score = g.placeholder("grad_score_mod")
+        g.output((grad_score, None, None, None, None))
+        return GraphModule({}, g)
+
+    from tensorplay.graph.experimental.proxy_tensor import make_graph
+
+    device = query.get_device()
+    dtype = query.get_dtype()
+    score_ex = tp.zeros((), dtype=dtype, device=device, requires_grad=True)
+    idx_ex = [tp.zeros((), dtype=tp.int32, device=device) for _ in range(4)]
+    cot_ex = tp.zeros((), dtype=dtype, device=device)
+    other_ex = []
+    for buf in score_mod_other_buffers:
+        buf_shape = tuple(int(s) for s in buf.get_size())
+        buf_dtype = buf.get_dtype()
+        t = tp.zeros(buf_shape, dtype=buf_dtype, device=buf.get_device())
+        if buf_dtype.is_floating_point:
+            t.requires_grad_(True)
+        other_ex.append(t)
+    return make_graph(joint_graph)(score_ex, *idx_ex, cot_ex, *other_ex)
+
+
 def create_omni_attention_backward_kernel(
     query: Any,
     key: Any,
@@ -1091,30 +1140,14 @@ def create_omni_attention_backward_kernel(
     grad_logsumexp: Any,
     scale: float,
     kernel_options: Any,
-    subgraph_buffer: SubgraphResults,
+    fw_subgraph_buffer: SubgraphResults,
     mask_graph_buffer: SubgraphResults,
     joint_outputs: Any,
     score_mod_other_buffers: Any,
     mask_mod_other_buffers: Any,
-    sparse_q_block_size: int,
-    sparse_kv_block_size: int,
+    mask_parts: Any,
 ) -> Any:
-    """Write the pass that goes back the way attention came.
-
-    Three values rather than one, and the difference is arithmetic rather than
-    bookkeeping.  The gradient of the query is computed.  The gradients of the key
-    and the value are accumulated into, because each is read by every query that
-    may see it -- so neither is finished by whichever program arrives last, and
-    the order they are added in is not something the hardware decides.
-
-    What makes that accumulation correct is the fourth thing computed here and
-    never handed back: how much each key contributed to the row it was read in.
-    The answer to a row is a weighted sum over the keys that were visible, and
-    the weight of a key depends on the total of the row -- so the key's gradient
-    cannot be formed until the total is known, and the total is the same for every
-    key in the row.  Computing it once per row is what turns the accumulation
-    from a sum of differently scaled numbers into a sum of numbers.
-    """
+    """Lower the backward pass into the tiled Triton backward kernel."""
 
     from ..ir import ExternKernel
     from ..op_lowerings import (
@@ -1123,9 +1156,13 @@ def create_omni_attention_backward_kernel(
         lower_mul,
         lower_sub,
         lower_sum,
+        to_dtype,
     )
     from ..utils import can_use_tma
     from .omni_flash_attention import (
+        can_skip_boundary_checks,
+        create_indices_fake,
+        create_num_blocks_fake_generator,
         is_power_of_2,
         is_tensor_ir_node,
         maybe_realize,
@@ -1134,6 +1171,35 @@ def create_omni_attention_backward_kernel(
 
     bq, hq, seq_len_q, qk_head_dim = query.get_size()
     bkv, hkv, seq_len_kv, v_head_dim = value.get_size()
+
+    if not V.graph.sizevars.evaluate_expr(sympy.Eq(bq, bkv) | sympy.Eq(bkv, 1)):
+        raise AssertionError(
+            f"Bq and Bkv must be broadcastable. Got Bq={bq} and Bkv={bkv}"
+        )
+
+    kv_num_blocks = mask_parts["kv_num_blocks"]
+    kv_indices = mask_parts["kv_indices"]
+    full_kv_num_blocks = mask_parts["full_kv_num_blocks"]
+    full_kv_indices = mask_parts["full_kv_indices"]
+    q_num_blocks = mask_parts["q_num_blocks"]
+    q_indices = mask_parts["q_indices"]
+    full_q_num_blocks = mask_parts["full_q_num_blocks"]
+    full_q_indices = mask_parts["full_q_indices"]
+    sparse_q_block_size = V.graph.sizevars.guard_int(mask_parts["sparse_q_block_size"])
+    sparse_kv_block_size = V.graph.sizevars.guard_int(mask_parts["sparse_kv_block_size"])
+
+    kernel_options = {
+        k: V.graph.sizevars.guard_int(v) if isinstance(v, sympy.Symbol) else v
+        for k, v in dict(kernel_options).items()
+    }
+    kernel_options.setdefault("FLOAT32_PRECISION", get_float32_precision())
+    kernel_options.setdefault("PRESCALE_QK", False)
+    kernel_options.setdefault("ROWS_GUARANTEED_SAFE", False)
+    kernel_options.setdefault("BLOCKS_ARE_CONTIGUOUS", False)
+    kernel_options.setdefault("WRITE_DQ", True)
+    seq_q_divisible = can_skip_boundary_checks(seq_len_q, sparse_q_block_size)
+    seq_kv_divisible = can_skip_boundary_checks(seq_len_kv, sparse_kv_block_size)
+    kernel_options.setdefault("IS_DIVISIBLE", bool(seq_q_divisible and seq_kv_divisible))
 
     key_size = [bq, hkv, seq_len_kv, qk_head_dim]
     key_strides = infer_dense_strides(key_size, key.get_stride())
@@ -1145,17 +1211,11 @@ def create_omni_attention_backward_kernel(
         stride=[sympy.sympify(s) for s in key_strides],
     )
 
-    # What each key was worth to the row it was read in, and what the row's
-    # weights came to.  The second is the same for every key in a row, which is
-    # the whole reason the first can be turned into a gradient at all.
+    # Precompute row-wise delta = sum(out * grad_out, dim=-1) in float32.
     mul_delta = lower_mul(out, grad_out)
-    delta = lower_sum(mul_delta, dims=-1)
+    delta = lower_sum(mul_delta, dim=-1)
     delta = _convert_element_type(delta, tp.float32)
     if grad_logsumexp is not None:
-        # A gradient of the running total says how much the total itself is worth
-        # moving, and the total was held in units of doubling -- so the amount is
-        # restated in the units the weight was computed in before it is taken
-        # off.
         grad_lse_exp2 = lower_mul(grad_logsumexp, 1 / math.log(2))
         grad_lse_exp2 = ExternKernel.require_contiguous(grad_lse_exp2)
         delta = lower_sub(delta, grad_lse_exp2)
@@ -1174,36 +1234,28 @@ def create_omni_attention_backward_kernel(
         device=query.get_device(),
     )
 
-    # The key's gradient is added into, and it is added into at the distances the
-    # value had -- because it is the value's positions that say which key each
-    # element belongs to.
     value_size = [bq, hkv, seq_len_kv, v_head_dim]
     value_strides = infer_dense_strides(value_size, value.get_stride())
-    grad_value = empty_strided(
+    broadcasted_grad_value = empty_strided(
         value_size,
         stride=[sympy.sympify(s) for s in value_strides],
         dtype=value.get_dtype(),
         device=value.get_device(),
     )
-    grad_key = empty_strided(
-        key_size,
-        stride=[sympy.sympify(s) for s in key_strides],
-        dtype=key.get_dtype(),
-        device=key.get_device(),
-    )
 
     kernel_options.setdefault("SM_SCALE", scale)
-
     gqa_shared_heads = FloorDiv(hq, hkv)
     kernel_options.setdefault("GQA_SHARED_HEADS", gqa_shared_heads)
 
-    has_full_blocks = True
+    has_full_blocks = full_kv_num_blocks is not None
     kernel_options.setdefault("HAS_FULL_BLOCKS", has_full_blocks)
+    if not has_full_blocks:
+        full_kv_num_blocks, full_kv_indices, full_q_num_blocks, full_q_indices = (
+            empty_strided([0], stride=[1], dtype=tp.int32, device=query.get_device())
+            for _ in range(4)
+        )
 
     set_head_dim_values(kernel_options, qk_head_dim, v_head_dim, V.graph.sizevars)
-
-    sparse_q_block_size = V.graph.sizevars.guard_int(sparse_q_block_size)
-    sparse_kv_block_size = V.graph.sizevars.guard_int(sparse_kv_block_size)
 
     choices: list = []
     dtype = query.get_dtype()
@@ -1215,12 +1267,28 @@ def create_omni_attention_backward_kernel(
     invalid_block_options: Any = None
     original_kernel_options = kernel_options.copy()
 
+    input_nodes = [
+        query,
+        key,
+        value,
+        logsumexp,
+        delta,
+        grad_out,
+        grad_query,
+        broadcasted_grad_value,
+        kv_num_blocks,
+        kv_indices,
+        q_num_blocks,
+        q_indices,
+        full_kv_num_blocks,
+        full_kv_indices,
+        full_q_num_blocks,
+        full_q_indices,
+    ]
+    call_sizes = list(query.get_size()) + list(key.get_size()[1:3])
+
     for conf in configs:
         cur_kernel_options = original_kernel_options.copy()
-        # The prefix says which pass an option is for, and a kernel is only ever
-        # given options for its own pass.  The backward's own prefix is this one,
-        # so it comes off rather than being handed to a kernel that has never
-        # heard of it.
         for k in list(cur_kernel_options.keys()):
             if k.startswith("bwd_"):
                 v = cur_kernel_options.pop(k)
@@ -1234,10 +1302,6 @@ def create_omni_attention_backward_kernel(
         if cur_kernel_options["USE_TMA"] and not can_use_tma(query, key, value):
             cur_kernel_options["USE_TMA"] = False
 
-        # A tile wider than the block it walks is wasted lanes and a boundary mask
-        # paid for on every step.  Narrowed only when there is one candidate and
-        # both block sizes are whole powers of two -- a program that pinned the
-        # tile keeps it, and is told if it does not divide.
         block_m1, block_n1 = conf.block_m1, conf.block_n1
         block_m2, block_n2 = conf.block_m2, conf.block_n2
         if len(configs) == 1 and all(
@@ -1248,6 +1312,8 @@ def create_omni_attention_backward_kernel(
             block_n1 = min(block_n1, sparse_kv_block_size)
             block_m2 = min(block_m2, sparse_q_block_size)
             block_n2 = min(block_n2, sparse_kv_block_size)
+            block_m1 = min(block_m1, block_n1)
+            block_n2 = min(block_n2, block_m2)
         cur_kernel_options.setdefault("BLOCK_M1", block_m1)
         cur_kernel_options.setdefault("BLOCK_N1", block_n1)
         cur_kernel_options.setdefault("BLOCK_M2", block_m2)
@@ -1255,12 +1321,12 @@ def create_omni_attention_backward_kernel(
         cur_kernel_options.setdefault("SPARSE_Q_BLOCK_SIZE", sparse_q_block_size)
         cur_kernel_options.setdefault("SPARSE_KV_BLOCK_SIZE", sparse_kv_block_size)
 
-        # The two walks are paired rather than independent: one reads the keys
-        # for a block of queries and the other reads the queries for a block of
-        # keys, and each tile has to divide the other's -- so only half the
-        # combinations satisfy both and pairing is what makes one check enough.
         if (
-            cur_kernel_options["BLOCK_N1"] % cur_kernel_options["BLOCK_M1"] != 0
+            cur_kernel_options["SPARSE_KV_BLOCK_SIZE"] % cur_kernel_options["BLOCK_N1"] != 0
+            or cur_kernel_options["SPARSE_Q_BLOCK_SIZE"] % cur_kernel_options["BLOCK_M1"] != 0
+            or cur_kernel_options["SPARSE_KV_BLOCK_SIZE"] % cur_kernel_options["BLOCK_N2"] != 0
+            or cur_kernel_options["SPARSE_Q_BLOCK_SIZE"] % cur_kernel_options["BLOCK_M2"] != 0
+            or cur_kernel_options["BLOCK_N1"] % cur_kernel_options["BLOCK_M1"] != 0
             or cur_kernel_options["BLOCK_M2"] % cur_kernel_options["BLOCK_N2"] != 0
         ):
             invalid_block_options = cur_kernel_options
@@ -1280,21 +1346,20 @@ def create_omni_attention_backward_kernel(
 
         error = OMNI_ATTENTION_BACKWARD.maybe_append_choice(
             choices=choices,
-            input_nodes=[
-                query,
-                key,
-                value,
-                out,
-                grad_out,
-                logsumexp,
-                delta,
-                grad_key,
-                grad_value,
-            ],
+            input_nodes=input_nodes,
             layout=layout_broadcasted_k,
-            subgraphs=[subgraph_buffer, mask_graph_buffer],
-            mutated_inputs=[grad_key, grad_value],
-            call_sizes=query.get_size(),
+            subgraphs=[
+                fw_subgraph_buffer,
+                joint_outputs.grad_input,
+                mask_graph_buffer,
+                joint_outputs.captured_grads_compute,
+            ],
+            mutated_inputs=[
+                grad_query,
+                broadcasted_grad_value,
+                *joint_outputs.mutated_grads,
+            ],
+            call_sizes=call_sizes,
             **cur_kernel_options,
         )
         if error is not None and len(configs) == 1:
@@ -1309,20 +1374,27 @@ def create_omni_attention_backward_kernel(
             sparse_kv_block_size,
         )
 
-    inputs_for_autotuning = [
-        query,
-        key,
-        value,
-        out,
-        grad_out,
-        logsumexp,
-        delta,
-        grad_key,
-        grad_value,
-    ]
-    input_gen_fns: Any = None
+    score_mod_other_buffers = maybe_realize(score_mod_other_buffers)
+    mask_mod_other_buffers = maybe_realize(mask_mod_other_buffers)
 
-    grad_query, _ = autotune_select_algorithm(
+    inputs_for_autotuning = (
+        input_nodes
+        + list(score_mod_other_buffers)
+        + list(mask_mod_other_buffers)
+        + list(joint_outputs.mutated_grads)
+    )
+    input_gen_fns: Any = {
+        8: create_num_blocks_fake_generator(kv_indices),
+        9: create_indices_fake,
+        10: create_num_blocks_fake_generator(q_indices),
+        11: create_indices_fake,
+        12: create_num_blocks_fake_generator(full_kv_indices),
+        13: create_indices_fake,
+        14: create_num_blocks_fake_generator(full_q_indices),
+        15: create_indices_fake,
+    }
+
+    broadcasted_grad_key, _ = autotune_select_algorithm(
         "omni_attention_backward",
         choices,
         [x for x in inputs_for_autotuning if is_tensor_ir_node(x)],
@@ -1330,32 +1402,38 @@ def create_omni_attention_backward_kernel(
         input_gen_fns=input_gen_fns,
     )
 
-    grad_query.data.data.subgraph_outs = get_bwd_subgraph_outputs(
-        subgraph_buffer, mask_graph_buffer, joint_outputs
+    broadcasted_grad_key.data.data.subgraph_outs = get_bwd_subgraph_outputs(
+        fw_subgraph_buffer, mask_graph_buffer, joint_outputs
     )
-    grad_query.data.data.delta = delta
-    grad_query.data.data.subgraph_inps = list(score_mod_other_buffers) + list(
+    broadcasted_grad_key.data.data.delta = delta
+    broadcasted_grad_key.data.data.subgraph_inps = list(score_mod_other_buffers) + list(
         mask_mod_other_buffers
     )
 
-    return (grad_query, grad_key, grad_value)
+    if V.graph.sizevars.evaluate_expr(sympy.Eq(bq, bkv)):
+        grad_key = broadcasted_grad_key
+        grad_value = broadcasted_grad_value
+    else:
+        if not V.graph.sizevars.evaluate_expr(sympy.Gt(bq, 1) & sympy.Eq(bkv, 1)):
+            raise AssertionError(
+                f"Bq and Bkv must be broadcastable. Got Bq={bq} and Bkv={bkv}"
+            )
+        grad_key = lower_sum(broadcasted_grad_key, dim=0, keepdim=True)
+        grad_value = lower_sum(broadcasted_grad_value, dim=0, keepdim=True)
+
+    captured_grads = tuple(
+        to_dtype(g, orig.get_dtype())
+        if g is not None and g.get_dtype() != orig.get_dtype()
+        else g
+        for g, orig in zip(joint_outputs.captured_grads, score_mod_other_buffers)
+    )
+
+    return (grad_query, grad_key, grad_value, captured_grads)
 
 
 @register_lowering(omni_attention_backward_hop, type_promotion_kind=None)
 def lower_omni_attention_backward(*args: Any, **kwargs: Any) -> Any:
-    """Write the pass that goes back the way attention came.
-
-    A backward pass is a forward pass and its own arithmetic.  The caller has
-    already differentiated the program it wrote, so what arrives here is that
-    program run backwards: it produces the gradient of the score, which is a value
-    like any other, and this turns that value into the gradients of the three
-    things that went in.
-
-    The two devices that are written as programs rather than as tiles are asked
-    first, and a device that has neither is refused by name -- because the tiled
-    path below would produce a kernel that device cannot run, which is an answer
-    that is wrong rather than one that is missing.
-    """
+    """Lower ``omni_attention_backward`` to the tiled GPU backward kernel."""
 
     from .omni_flash_attention import (
         build_subgraph_buffer,
@@ -1424,27 +1502,35 @@ def lower_omni_attention_backward(*args: Any, **kwargs: Any) -> Any:
         if _key in mask_parts:
             mask_parts[_key] = _val
 
-    backend = kernel_options.get("BACKEND", _BACKEND_AUTO)
+    device = query.get_device()
+    dtype = query.get_dtype()
+    kernel_options, backend = sanitize_kernel_options_for_triton(kernel_options)
 
-    # What the caller's program, run backwards, produced.  Taken apart before
-    # anything else, because whether a captured gradient is read or added to is
-    # something the kernel should not have to know.
-    joint_placeholder_inps = [
-        create_placeholder(name, dtype, query.get_device())
-        for name, dtype in [
-            ("delta", tp.float32),
+    fwd_placeholder_inps = [
+        create_placeholder(name, ph_dtype, device)
+        for name, ph_dtype in [
+            ("score", dtype),
             ("b", tp.int32),
             ("h", tp.int32),
             ("m", tp.int32),
             ("n", tp.int32),
         ]
     ]
-    joint_subgraph_buffer = build_subgraph_buffer(
-        joint_placeholder_inps + list(score_mod_other_buffers), joint_graph
+    fw_subgraph_buffer = build_subgraph_buffer(
+        fwd_placeholder_inps + list(score_mod_other_buffers), fw_graph
     )
-    freeze_irnodes(joint_subgraph_buffer)
+    freeze_irnodes(fw_subgraph_buffer)
 
-    all_joint_outputs = joint_subgraph_buffer
+    joint_graph_mod = _ensure_joint_graph_module(
+        joint_graph, fw_graph, query, score_mod_other_buffers
+    )
+    joint_placeholder_inps = fwd_placeholder_inps + [
+        create_placeholder("grad_score_mod", dtype, device)
+    ]
+    all_joint_outputs = build_subgraph_buffer(
+        joint_placeholder_inps + list(score_mod_other_buffers),
+        joint_graph_mod,
+    )
     freeze_irnodes(all_joint_outputs)
 
     joint_outputs = process_joint_outputs(
@@ -1452,8 +1538,8 @@ def lower_omni_attention_backward(*args: Any, **kwargs: Any) -> Any:
     )
 
     mask_graph_placeholder_inps = [
-        create_placeholder(name, dtype, query.get_device())
-        for name, dtype in [
+        create_placeholder(name, ph_dtype, device)
+        for name, ph_dtype in [
             ("b", tp.int32),
             ("h", tp.int32),
             ("m", tp.int32),
@@ -1493,7 +1579,7 @@ def lower_omni_attention_backward(*args: Any, **kwargs: Any) -> Any:
             kernel_options,
             mask_parts["sparse_q_block_size"],
             mask_parts["sparse_kv_block_size"],
-            fw_subgraph_buffer=None if score_is_trivial else joint_subgraph_buffer,
+            fw_subgraph_buffer=None if score_is_trivial else fw_subgraph_buffer,
             joint_subgraph_buffer=None
             if score_is_trivial
             else joint_outputs.grad_input,
@@ -1518,11 +1604,10 @@ def lower_omni_attention_backward(*args: Any, **kwargs: Any) -> Any:
         grad_logsumexp,
         scale,
         kernel_options,
-        joint_subgraph_buffer,
+        fw_subgraph_buffer,
         mask_graph_buffer,
         joint_outputs,
         score_mod_other_buffers,
         mask_mod_other_buffers,
-        mask_parts["sparse_q_block_size"],
-        mask_parts["sparse_kv_block_size"],
+        mask_parts,
     )

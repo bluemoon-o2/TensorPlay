@@ -737,16 +737,63 @@ def create_offsets(offs_box, m1_is_2d, m2_is_2d, m, n, k, alignment: int = 1):
 
 
 def grouped_mm_args(mat1, mat2, offs=None, layout=None, out_dtype=None):
-    """What a grouped call's operands say, and the boundaries they are cut at."""
+    """Realize grouped GEMM operands and construct the aligned output layout."""
 
-    from .mm_common import mm_args
+    from ..ir import FixedLayout
 
-    _m, n, k, out_layout = mm_args(mat1, mat2, layout=layout)
-    sizes = (
-        tuple(int(v) for v in mat1.get_size()),
-        tuple(int(v) for v in mat2.get_size()),
-    )
-    return [_m, n, k, out_layout, mat1, mat2, offs], sizes
+    mat1, mat2 = realize_inputs(mat1, mat2)
+    if offs is not None:
+        offs = realize_inputs(offs)
+    mat1_size = mat1.get_size()
+    mat2_size = mat2.get_size()
+
+    m1dim, m2dim = len(mat1_size), len(mat2_size)
+    if m1dim not in (2, 3):
+        raise AssertionError(f"Expected 2D or 3D mat1, got {m1dim}D")
+    if m2dim not in (2, 3):
+        raise AssertionError(f"Expected 2D or 3D mat2, got {m2dim}D")
+
+    if layout is None:
+        if out_dtype is None:
+            out_dtype = mat1.get_dtype()
+        itemsize = dtype_size(out_dtype)
+        alignment = max(1, 16 // itemsize)
+
+        if m1dim == 2:
+            if m2dim == 2:
+                if offs is None:
+                    raise AssertionError("offs must be provided for 2D x 2D grouped mm")
+                out_size = [offs.get_size()[0], mat1_size[0], mat2_size[1]]
+            else:
+                out_size = [mat1_size[0], mat2_size[-1]]
+        else:
+            if m2dim == 2:
+                out_size = [mat1_size[1], mat2_size[1]]
+            else:
+                out_size = [mat1_size[0], mat1_size[1], mat2_size[-1]]
+
+        if getattr(tp.version, "hip", None):
+            if len(out_size) == 2:
+                out_stride = [out_size[1], 1]
+            else:
+                out_stride = [out_size[1] * out_size[2], out_size[2], 1]
+        else:
+            size_padded = (out_size[-1] + alignment - 1) // alignment * alignment
+            if len(out_size) == 2:
+                out_stride = [size_padded, 1]
+            else:
+                out_stride = [out_size[1] * size_padded, size_padded, 1]
+
+        layout = FixedLayout(
+            mat1.get_device(),
+            out_dtype,
+            out_size,
+            out_stride,
+        )
+    elif out_dtype is not None:
+        raise AssertionError("out_dtype is ignored if layout is specified.")
+
+    return (mat1_size, mat2_size, layout, mat1, mat2, offs)
 
 
 @dataclasses.dataclass

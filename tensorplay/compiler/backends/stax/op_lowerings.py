@@ -282,6 +282,7 @@ POINTWISE_TYPE_PROMOTION_KIND: dict = {}
 #: is slower than a kernel and correct, and the point of recording it is that the
 #: set is what a caller checks before deciding something can be done here.
 FALLBACKS: set = set()
+FALLBACK_KEYS: set[str] = set()
 
 
 def select_decomp_table() -> dict:
@@ -671,6 +672,8 @@ def _register_lowering(
     type_promotion_kind: Any,
     convert_input_to_bool: bool,
     lowering_dict: dict,
+    *,
+    _is_fallback: bool = False,
 ):
     """Put one operation's lowering into the table, wrapped so it is called right.
 
@@ -711,7 +714,26 @@ def _register_lowering(
         validate_ir(out)
         return out
 
-    lowering_dict.update(dict.fromkeys(get_overloads(op), wrapped))
+    keys = get_overloads(op, allow_override_fallbacks=not _is_fallback)
+    if lowering_dict is LOWERINGS:
+        if _is_fallback:
+            FALLBACK_KEYS.update(keys)
+        else:
+            FALLBACK_KEYS.difference_update(keys)
+            _fb = globals().get("fallbacks")
+            for fn in (op if isinstance(op, (list, tuple)) else (op,)):
+                FALLBACKS.discard(fn)
+                if _fb is not None:
+                    _fb.discard(fn)
+                overloads = getattr(fn, "overloads", None)
+                if callable(overloads):
+                    for ov in overloads():
+                        ov_fn = getattr(fn, ov, None)
+                        if ov_fn is not None and _lowering_key(ov_fn) in keys:
+                            FALLBACKS.discard(ov_fn)
+                            if _fb is not None:
+                                _fb.discard(ov_fn)
+    lowering_dict.update(dict.fromkeys(keys, wrapped))
     return wrapped
 
 
@@ -1091,14 +1113,15 @@ def register_inplace(*names: str, outplace_op: Callable[..., Any]):
         return mutate_to(args[0], result)
 
     return register(*names)(fn)
-def get_overloads(op: Any) -> list[Any]:
+def get_overloads(op: Any, *, allow_override_fallbacks: bool = True) -> list[Any]:
     """The table's keys for an operation, one for each of its forms.
 
     A whole operation names its forms itself, and registering the operation means
     registering every form of it -- a caller who asks for the operation has not
     said which form it meant, and the forms differ enough that answering for the
     wrong one would compute a different thing.  A form already in the table is
-    left out, so a form registered on its own keeps the lowering it was given.
+    left out unless it is only a placeholder fallback being replaced by a real
+    lowering, so an explicit per-overload lowering keeps what it was given.
     """
 
     if not isinstance(op, (list, tuple)):
@@ -1112,7 +1135,12 @@ def get_overloads(op: Any) -> list[Any]:
             continue
         for other_name in overloads():
             other_fn = getattr(fn, other_name, None)
-            if other_fn is not None and _lowering_key(other_fn) not in LOWERINGS:
+            if other_fn is None:
+                continue
+            key = _lowering_key(other_fn)
+            if key not in LOWERINGS or (
+                allow_override_fallbacks and key in FALLBACK_KEYS
+            ):
                 op.append(other_fn)
 
     return [_lowering_key(fn) for fn in op]
@@ -7781,6 +7809,9 @@ def make_fallback(
     """
 
     def register_fallback(op_overload: Any) -> None:
+        key = _lowering_key(op_overload)
+        if key in LOWERINGS and key not in FALLBACK_KEYS:
+            return
         add_needs_realized_inputs(op_overload)
         if layout_constraint is not None:
             add_layout_constraint(op_overload, layout_constraint)
@@ -7790,7 +7821,15 @@ def make_fallback(
         # operation into the name the table is keyed by; going in directly
         # would file it under the operation rather than under its name, and the
         # two would then be two entries for one operation.
-        register_lowering(op_overload, type_promotion_kind=None)(handler)
+        _register_lowering(
+            op_overload,
+            handler,
+            broadcast=False,
+            type_promotion_kind=None,
+            convert_input_to_bool=False,
+            lowering_dict=LOWERINGS,
+            _is_fallback=True,
+        )
 
     if callable(getattr(op, "overloads", None)):
         # What an operation names are its forms; each is reached by name on the
