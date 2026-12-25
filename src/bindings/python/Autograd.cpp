@@ -1562,16 +1562,24 @@ inline tensorplay::tpx::Node* node_from_py(PyObject* self) {
 }
 
 namespace {
-struct NodeWrapperTable {
-    std::mutex mutex;
-    std::unordered_map<tensorplay::tpx::Node*, PyObject*> wrappers;
-};
 
-// Leaked on purpose: wrappers are forgotten from deallocators, which may run
-// late in interpreter shutdown, after ordinary static storage is gone.
-NodeWrapperTable& node_wrapper_table() {
-    static NodeWrapperTable* table = new NodeWrapperTable();
-    return *table;
+inline void enable_node_try_incref(PyObject* obj) noexcept {
+#if PY_VERSION_HEX >= 0x030D0000 && defined(Py_GIL_DISABLED)
+    PyUnstable_EnableTryIncRef(obj);
+#else
+    (void)obj;
+#endif
+}
+
+inline bool try_incref_node_pyobj(PyObject* obj) noexcept {
+    if (obj == nullptr) return false;
+#if PY_VERSION_HEX >= 0x030D0000 && defined(Py_GIL_DISABLED)
+    return PyUnstable_TryIncRef(obj) != 0;
+#else
+    if (Py_REFCNT(obj) == 0) return false;
+    Py_INCREF(obj);
+    return true;
+#endif
 }
 
 }  // namespace
@@ -1580,32 +1588,33 @@ PyObject* node_wrapper_cached(const std::shared_ptr<tensorplay::tpx::Node>& node
     if (!node) {
         Py_RETURN_NONE;
     }
-    auto& table = node_wrapper_table();
-    {
-        std::lock_guard<std::mutex> lock(table.mutex);
-        auto it = table.wrappers.find(node.get());
-        if (it != table.wrappers.end() && it->second != nullptr) {
-            Py_INCREF(it->second);
-            return it->second;
+    if (void* existing = node->load_pyobj()) {
+        PyObject* obj = static_cast<PyObject*>(existing);
+        if (try_incref_node_pyobj(obj)) {
+            return obj;
         }
+        node->clear_pyobj_slot_if(existing);
     }
     py::object wrapper = py::cast(node);
-    {
-        std::lock_guard<std::mutex> lock(table.mutex);
-        table.wrappers[node.get()] = wrapper.ptr();
+    PyObject* raw = wrapper.ptr();
+    enable_node_try_incref(raw);
+    void* expected = nullptr;
+    if (node->cas_pyobj_slot(expected, raw)) {
+        return wrapper.release().ptr();
     }
+    if (expected != nullptr &&
+        try_incref_node_pyobj(static_cast<PyObject*>(expected))) {
+        return static_cast<PyObject*>(expected);
+    }
+    // Concurrent wrapper was tearing down; attempt to claim the cleared slot.
+    node->cas_pyobj_slot(expected, raw);
     return wrapper.release().ptr();
 }
 
 void node_wrapper_forget(PyObject* self) {
     auto* node = node_from_py(self);
     if (node == nullptr) return;
-    auto& table = node_wrapper_table();
-    std::lock_guard<std::mutex> lock(table.mutex);
-    auto it = table.wrappers.find(node);
-    if (it != table.wrappers.end() && it->second == self) {
-        table.wrappers.erase(it);
-    }
+    node->clear_pyobj_slot_if(self);
 }
 
 extern "C" void node_tp_dealloc(PyObject* self) {

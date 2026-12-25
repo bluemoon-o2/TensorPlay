@@ -47,6 +47,7 @@ public:
         std::vector<tensorplay::Tensor>&&)>;
     using PostAccumulateGradHookFn = std::function<void(const tensorplay::Tensor&)>;
     std::vector<TensorPreHookFn>& hooks() { return hooks_; }
+    const std::vector<TensorPreHookFn>& hooks() const { return hooks_; }
     std::vector<PostAccumulateGradHookFn>& post_acc_grad_hooks() {
         return post_acc_grad_hooks_;
     }

@@ -132,7 +132,9 @@ void move_retains_grad_hook(const Tensor& t, const std::shared_ptr<Node>& previo
     const std::shared_ptr<Node> current = meta->grad_fn();
     const uint32_t nr = meta->output_nr();
     if (current == previous && nr == previous_nr) return;
-    if (previous) previous->retains_grad_hooks().erase(previous_nr);
+    if (previous && previous->has_extra_state()) {
+        previous->retains_grad_hooks().erase(previous_nr);
+    }
     if (current) current->retains_grad_hooks()[nr] = retains_grad_hook(t, nr);
 }
 

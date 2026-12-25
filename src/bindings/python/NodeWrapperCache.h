@@ -8,10 +8,11 @@ namespace tensorplay::tpx {
 class Node;
 }
 
-// One Python wrapper per graph node, as long as anything in Python refers to
-// it.  The cache holds a borrowed pointer only: the wrapper's lifetime is the
-// reference count the interpreter gives it, and its deallocator empties the
-// entry, so no cycle through the cache can keep a finished wrapper alive.
+// One Python wrapper per graph node, cached lock-free in Node's embedded
+// atomic pyobj_slot for as long as anything in Python refers to it.  The slot
+// holds a borrowed pointer only: the wrapper's lifetime is the reference count
+// the interpreter gives it, and its deallocator clears the slot before
+// releasing the node, so no cycle through the slot can keep a wrapper alive.
 //
 // Returns a new (owned) reference.
 PyObject* node_wrapper_cached(const std::shared_ptr<tensorplay::tpx::Node>& node);

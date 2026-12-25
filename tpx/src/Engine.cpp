@@ -523,11 +523,14 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs)
     if (!exec_info_.empty()) {
         GraphTask::ExecInfo& fn_info = exec_info_.at(func);
         if (!fn_info.needed_) {
-            for (const auto& hook : func->tensor_pre_hooks()) {
+            for (const auto& hook : func->const_tensor_pre_hooks()) {
                 inputs.buffer = hook(std::move(inputs.buffer));
             }
-            for (const auto& entry : func->retains_grad_hooks()) {
-                inputs.buffer = entry.second(std::move(inputs.buffer));
+            if (TP_UNLIKELY(func->has_extra_state())) {
+                const auto& cfunc = *static_cast<const Node*>(func);
+                for (const auto& entry : cfunc.retains_grad_hooks()) {
+                    inputs.buffer = entry.second(std::move(inputs.buffer));
+                }
             }
             if (auto* capture_vec = fn_info.captures_.get()) {
                 std::lock_guard<std::mutex> lock(task.mutex_);
@@ -579,8 +582,10 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs)
         // undefined gradient and answers for it itself: its next edges
         // describe the forward inputs, whose shapes say nothing about the
         // outputs whose gradients are missing.
-        if (func->materialize_grads()) {
-            const auto& out_metas = func->output_metas();
+        const bool has_extra = func->has_extra_state();
+        const Node& cfunc = *static_cast<const Node*>(func);
+        if (TP_UNLIKELY(has_extra) && func->materialize_grads()) {
+            const auto& out_metas = cfunc.output_metas();
             const size_t n = std::min(vars.size(), out_metas.size());
             for (size_t i = 0; i < n; ++i) {
                 if (vars[i].defined() || !out_metas[i].valid) continue;
@@ -590,11 +595,13 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs)
                 vars[i] = ops::zeros(meta.shape, meta.dtype, dev);
             }
         }
-        for (const auto& hook : func->tensor_pre_hooks()) {
+        for (const auto& hook : func->const_tensor_pre_hooks()) {
             vars = hook(std::move(vars));
         }
-        for (const auto& entry : func->retains_grad_hooks()) {
-            vars = entry.second(std::move(vars));
+        if (TP_UNLIKELY(has_extra)) {
+            for (const auto& entry : cfunc.retains_grad_hooks()) {
+                vars = entry.second(std::move(vars));
+            }
         }
         if (deferred_captures != nullptr) {
             std::lock_guard<std::mutex> lock(task.mutex_);
@@ -602,13 +609,15 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs)
                 task.captured_vars_[capture.output_idx_] = vars[capture.input_idx_];
             }
         }
-        for (const auto& hook : func->pre_hooks()) {
-            vars = hook(std::move(vars));
+        if (TP_UNLIKELY(has_extra)) {
+            for (const auto& hook : cfunc.pre_hooks()) {
+                vars = hook(std::move(vars));
+            }
         }
         // The gradients the node consumes, kept only when post hooks exist:
         // they receive (grad_inputs, grad_outputs) and may rewrite the
         // former.  Nodes without hooks pay nothing here.
-        const bool has_post_hooks = !func->post_hooks().empty();
+        const bool has_post_hooks = TP_UNLIKELY(has_extra) && !cfunc.post_hooks().empty();
         variable_list grad_outputs;
         if (has_post_hooks) {
             grad_outputs = vars;
@@ -630,8 +639,10 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs)
         } else {
             outputs = func->apply(std::move(vars));
         }
-        for (const auto& hook : func->post_hooks()) {
-            outputs = hook(outputs, variable_list(grad_outputs));
+        if (TP_UNLIKELY(has_post_hooks)) {
+            for (const auto& hook : cfunc.post_hooks()) {
+                outputs = hook(outputs, variable_list(grad_outputs));
+            }
         }
     }
     if (EngineTrace::level() >= 2) {

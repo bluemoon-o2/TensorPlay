@@ -4,6 +4,7 @@
 
 #include "Tensor.h"
 #include "MaybeOwned.h"
+#include "Node.h"
 #include "tensorplay/ops/TPXOpsGenerated.h"
 
 #include <vector>
@@ -343,4 +344,45 @@ TEST(TensorTest, MaybeOwnedBorrowingSkipsRefcountAndPyObjectHooks) {
     }
 
     register_pyobject_hooks(prev);
+}
+
+TEST(TensorTest, NodeCompactLayoutAndPyObjSlot) {
+    struct DummyNode : tensorplay::tpx::Node {
+        tensorplay::tpx::variable_list apply(
+            tensorplay::tpx::variable_list&& grads) override {
+            return std::move(grads);
+        }
+    };
+
+    EXPECT_LE(sizeof(tensorplay::tpx::Node), 96u);
+    auto node = std::make_shared<DummyNode>();
+    const tensorplay::tpx::Node& cnode = *node;
+    EXPECT_FALSE(cnode.has_extra_state());
+    EXPECT_TRUE(cnode.pre_hooks().empty());
+    EXPECT_TRUE(cnode.post_hooks().empty());
+    EXPECT_TRUE(cnode.const_tensor_pre_hooks().empty());
+    EXPECT_TRUE(cnode.output_metas().empty());
+    EXPECT_TRUE(cnode.forward_op_name().empty());
+    // Const queries must not allocate cold ExtraState.
+    EXPECT_FALSE(cnode.has_extra_state());
+
+    // Lock-free embedded PyObjSlot CAS & clear semantics.
+    int sentinel_a = 0;
+    int sentinel_b = 0;
+    EXPECT_EQ(node->load_pyobj(), nullptr);
+    void* expected = nullptr;
+    EXPECT_TRUE(node->cas_pyobj_slot(expected, &sentinel_a));
+    EXPECT_EQ(node->load_pyobj(), &sentinel_a);
+    expected = nullptr;
+    EXPECT_FALSE(node->cas_pyobj_slot(expected, &sentinel_b));
+    EXPECT_EQ(expected, &sentinel_a);
+    node->clear_pyobj_slot_if(&sentinel_b);
+    EXPECT_EQ(node->load_pyobj(), &sentinel_a);
+    node->clear_pyobj_slot_if(&sentinel_a);
+    EXPECT_EQ(node->load_pyobj(), nullptr);
+
+    // Mutating cold metadata lazily creates ExtraState.
+    node->set_forward_op_name("test_op");
+    EXPECT_TRUE(node->has_extra_state());
+    EXPECT_EQ(node->forward_op_name(), "test_op");
 }

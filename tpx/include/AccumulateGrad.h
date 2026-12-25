@@ -27,6 +27,13 @@ struct AccumulateGrad : public Node {
         return Node::tensor_pre_hooks();
     }
 
+    const std::vector<PreHookFn>& const_tensor_pre_hooks() const override {
+        if (const auto* meta = impl::get_autograd_meta(value_)) {
+            return meta->hooks();
+        }
+        return Node::const_tensor_pre_hooks();
+    }
+
     variable_list apply(variable_list&& inputs) override {
         if (inputs.empty() || !inputs[0].defined()) return {};
 

@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <vector>
 #include <memory>
 #include <unordered_map>
@@ -49,8 +50,36 @@ public:
     using PreHookFn = std::function<variable_list(variable_list&&)>;
     using PostHookFn = std::function<variable_list(const variable_list&, variable_list&&)>;
 
-    Node() : sequence_nr_(get_and_increment_sequence_nr()) { init_anomaly_metadata(); }
-    explicit Node(uint64_t sequence_nr) : sequence_nr_(sequence_nr) { init_anomaly_metadata(); }
+    Node()
+        : sequence_nr_(get_and_increment_sequence_nr()),
+          materialize_grads_(true),
+          is_view_fn_(false),
+          multi_output_view_(false) {
+        init_anomaly_metadata();
+    }
+    explicit Node(uint64_t sequence_nr)
+        : sequence_nr_(sequence_nr),
+          materialize_grads_(true),
+          is_view_fn_(false),
+          multi_output_view_(false) {
+        init_anomaly_metadata();
+    }
+
+    // Lock-free embedded slot caching this node's live Python wrapper.
+    void* load_pyobj() const noexcept {
+        return pyobj_slot_.load(std::memory_order_acquire);
+    }
+    bool cas_pyobj_slot(void*& expected, void* desired) const noexcept {
+        return pyobj_slot_.compare_exchange_strong(
+            expected, desired, std::memory_order_acq_rel, std::memory_order_acquire);
+    }
+    void clear_pyobj_slot_if(void* obj) const noexcept {
+        void* expected = obj;
+        pyobj_slot_.compare_exchange_strong(
+            expected, nullptr, std::memory_order_acq_rel, std::memory_order_relaxed);
+    }
+
+    bool has_extra_state() const noexcept { return extra_ != nullptr; }
 
     // undefined input gradients through as-is instead of zero-filling them
     // from the edge's recorded InputMetadata.
@@ -66,13 +95,23 @@ public:
     // modified in-place; check_inplace reports them with forward_op_name().
     bool is_multi_output_view() const { return multi_output_view_; }
     void set_multi_output_view(bool v) { multi_output_view_ = v; }
-    const std::string& forward_op_name() const { return forward_op_name_; }
-    void set_forward_op_name(std::string n) { forward_op_name_ = std::move(n); }
+    const std::string& forward_op_name() const {
+        static const std::string kEmpty;
+        return extra_ ? extra_->forward_op_name : kEmpty;
+    }
+    void set_forward_op_name(std::string n) {
+        ensure_extra().forward_op_name = std::move(n);
+    }
 
     // Backward-input (output-slot) metadata, filled by custom-function nodes
     // at attach time; empty for generated derivative nodes.
-    const std::vector<OutputSlotMeta>& output_metas() const { return output_metas_; }
-    std::vector<OutputSlotMeta>& output_metas() { return output_metas_; }
+    const std::vector<OutputSlotMeta>& output_metas() const {
+        static const std::vector<OutputSlotMeta> kEmpty;
+        return extra_ ? extra_->output_metas : kEmpty;
+    }
+    std::vector<OutputSlotMeta>& output_metas() {
+        return ensure_extra().output_metas;
+    }
 
     virtual variable_list apply(variable_list&& inputs) = 0;
 
@@ -152,41 +191,83 @@ public:
 
     // Hook registration (thread-safe enough for graph-construction time; the
     // engine reads them during backward while the graph is immutable).
-    void add_pre_hook(PreHookFn hook) { pre_hooks_.push_back(std::move(hook)); }
-    void add_post_hook(PostHookFn hook) { post_hooks_.push_back(std::move(hook)); }
+    void add_pre_hook(PreHookFn hook) { ensure_extra().pre_hooks.push_back(std::move(hook)); }
+    void add_post_hook(PostHookFn hook) { ensure_extra().post_hooks.push_back(std::move(hook)); }
     // Hooks a tensor registered on the gradient this node receives; the
     // engine runs them before the node's own pre-hooks.  A leaf's
     // accumulator answers with the leaf's own hook list.
-    virtual std::vector<PreHookFn>& tensor_pre_hooks() { return tensor_pre_hooks_; }
+    virtual std::vector<PreHookFn>& tensor_pre_hooks() {
+        return ensure_extra().tensor_pre_hooks;
+    }
+    virtual const std::vector<PreHookFn>& const_tensor_pre_hooks() const {
+        static const std::vector<PreHookFn> kEmpty;
+        return extra_ ? extra_->tensor_pre_hooks : kEmpty;
+    }
     void add_tensor_pre_hook(PreHookFn hook) {
         tensor_pre_hooks().push_back(std::move(hook));
     }
-    const std::vector<PreHookFn>& pre_hooks() const { return pre_hooks_; }
+    const std::vector<PreHookFn>& pre_hooks() const {
+        static const std::vector<PreHookFn> kEmpty;
+        return extra_ ? extra_->pre_hooks : kEmpty;
+    }
     // One hook per output slot whose tensor retains its gradient
     // (retain_grad); the engine runs them after the tensor hooks, so the
     // retained gradient is the one those hooks hand on, and before the
     // node's own pre-hooks.
-    std::unordered_map<uint32_t, PreHookFn>& retains_grad_hooks() { return retains_grad_hooks_; }
-    const std::vector<PostHookFn>& post_hooks() const { return post_hooks_; }
+    std::unordered_map<uint32_t, PreHookFn>& retains_grad_hooks() {
+        return ensure_extra().retains_grad_hooks;
+    }
+    const std::unordered_map<uint32_t, PreHookFn>& retains_grad_hooks() const {
+        static const std::unordered_map<uint32_t, PreHookFn> kEmpty;
+        return extra_ ? extra_->retains_grad_hooks : kEmpty;
+    }
+    const std::vector<PostHookFn>& post_hooks() const {
+        static const std::vector<PostHookFn> kEmpty;
+        return extra_ ? extra_->post_hooks : kEmpty;
+    }
 
     // Python objects behind the hooks, owned by the bindings layer.  Opaque
     // here: the engine only runs the closures.  The slot exists so the node's
     // Python wrapper can report those objects to the collector, which is what
     // makes a hook that captured its own node collectable.
-    const std::shared_ptr<void>& py_hook_state() const { return py_hook_state_; }
+    const std::shared_ptr<void>& py_hook_state() const {
+        static const std::shared_ptr<void> kEmpty;
+        return extra_ ? extra_->py_hook_state : kEmpty;
+    }
     void set_py_hook_state(std::shared_ptr<void> state) {
-        py_hook_state_ = std::move(state);
+        ensure_extra().py_hook_state = std::move(state);
     }
 
     // Debug metadata for anomaly mode, created lazily on first access.
     AnomalyMetadata* anomaly_metadata() {
-        if (!anomaly_metadata_) {
-            anomaly_metadata_ = std::make_unique<AnomalyMetadata>();
+        auto& extra = ensure_extra();
+        if (!extra.anomaly_metadata) {
+            extra.anomaly_metadata = std::make_unique<AnomalyMetadata>();
         }
-        return anomaly_metadata_.get();
+        return extra.anomaly_metadata.get();
     }
 
 private:
+    // Cold per-node metadata allocated only when hooks, custom-function output
+    // metadata, view op names, or anomaly stacks are attached.
+    struct ExtraState {
+        std::string forward_op_name;
+        std::vector<OutputSlotMeta> output_metas;
+        std::vector<PreHookFn> tensor_pre_hooks;
+        std::vector<PreHookFn> pre_hooks;
+        std::unordered_map<uint32_t, PreHookFn> retains_grad_hooks;
+        std::vector<PostHookFn> post_hooks;
+        std::shared_ptr<void> py_hook_state;
+        std::unique_ptr<AnomalyMetadata> anomaly_metadata;
+    };
+
+    ExtraState& ensure_extra() {
+        if (!extra_) {
+            extra_ = std::make_unique<ExtraState>();
+        }
+        return *extra_;
+    }
+
     // capture where (in which stack) this node was created and record the
     // node being evaluated (if any) as its parent.
     void init_anomaly_metadata() {
@@ -209,21 +290,18 @@ private:
 protected:
     std::vector<Edge> next_edges_;
     uint64_t sequence_nr_ = 0;
-    bool materialize_grads_ = true;
-    bool is_view_fn_ = false;
-    bool multi_output_view_ = false;
-    std::string forward_op_name_;
-    std::vector<OutputSlotMeta> output_metas_;
     uint64_t topological_nr_ = 0;
 
 private:
-    std::vector<PreHookFn> tensor_pre_hooks_;
-    std::vector<PreHookFn> pre_hooks_;
-    std::unordered_map<uint32_t, PreHookFn> retains_grad_hooks_;
-    std::vector<PostHookFn> post_hooks_;
-    std::shared_ptr<void> py_hook_state_;
-    std::unique_ptr<AnomalyMetadata> anomaly_metadata_ = nullptr;
+    mutable std::atomic<void*> pyobj_slot_{nullptr};
+    std::unique_ptr<ExtraState> extra_;
+    bool materialize_grads_ : 1;
+    bool is_view_fn_ : 1;
+    bool multi_output_view_ : 1;
 };
+
+static_assert(sizeof(Node) <= 96,
+              "Keep hot autograd Node compact with cold metadata out-of-line");
 
 #if defined(__GNUG__) && !defined(TP_NO_CXA_DEMANGLE)
 
