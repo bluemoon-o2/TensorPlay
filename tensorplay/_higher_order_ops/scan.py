@@ -94,6 +94,97 @@ def _stack_y(y: Tensor, scan_length: int) -> Tensor:
     return y.unsqueeze(0).repeat(*([scan_length] + [1] * y.dim()))
 
 
+def _is_tracer_proxy(value: Any) -> bool:
+    from tensorplay.graph.proxy import Proxy
+
+    return isinstance(value, Proxy)
+
+
+def _capture_scan_with_tracer(
+    combine_fn: Callable,
+    init: tuple[Any, ...],
+    xs: tuple[Any, ...],
+    additional_inputs: tuple[Any, ...],
+    *,
+    real_xs_override: Sequence[Any] | None = None,
+) -> tuple[Any, ...]:
+    import operator
+    from tensorplay._higher_order_ops.cond import (
+        _PauseTracerCapture,
+        _lift_proxy_closures,
+        _resolve_proxy_sample,
+    )
+    from tensorplay.graph.experimental._dispatch_trace import dispatch_make_graph
+
+    tracer = next(
+        (
+            item.tracer
+            for item in (*init, *xs, *additional_inputs)
+            if _is_tracer_proxy(item)
+        ),
+        None,
+    )
+    assert tracer is not None
+
+    real_init = tuple(_resolve_proxy_sample(tracer, item) for item in init)
+    if real_xs_override is not None:
+        real_xs = tuple(real_xs_override)
+    else:
+        real_xs = tuple(_resolve_proxy_sample(tracer, item) for item in xs)
+    real_additional = tuple(
+        _resolve_proxy_sample(tracer, item) for item in additional_inputs
+    )
+    sample_init = tuple(
+        v.clone() if isinstance(v, Tensor) else v for v in real_init
+    )
+    sample_xs = tuple(
+        first_slice_copy(v) if isinstance(v, Tensor) else v for v in real_xs
+    )
+
+    (c_fn,), extra_proxies, extra_samples = _lift_proxy_closures(
+        [combine_fn], tracer
+    )
+    with _PauseTracerCapture(tracer), tensorplay.no_grad():
+        combine_graph = dispatch_make_graph(c_fn)(
+            *sample_init, *sample_xs, *real_additional, *extra_samples
+        )
+
+    closed_over = lift_closed_over_tensors([combine_graph], tracer)
+    all_additional = (*additional_inputs, *extra_proxies, *closed_over)
+    out_proxy = tracer.create_proxy(
+        "call_function",
+        scan_op,
+        (
+            combine_graph,
+            tuple(init),
+            tuple(xs),
+            all_additional,
+        ),
+        {},
+    )
+    out_sample = _resolve_proxy_sample(tracer, out_proxy)
+    if not isinstance(out_sample, (tuple, list)):
+        real_all_additional = tuple(
+            _resolve_proxy_sample(tracer, item) for item in all_additional
+        )
+        with _PauseTracerCapture(tracer), tensorplay.no_grad():
+            out_sample = scan_op_dense(
+                combine_graph, real_init, real_xs, real_all_additional
+            )
+        tracer._node_samples[out_proxy.node.name] = out_sample
+    num_outputs = len(out_sample) if isinstance(out_sample, (tuple, list)) else 1
+    leaves = tuple(
+        tracer.create_proxy(
+            "call_function", operator.getitem, (out_proxy, idx), {}
+        )
+        for idx in range(num_outputs)
+    )
+    if isinstance(out_sample, (tuple, list)):
+        for idx, leaf in enumerate(leaves):
+            tracer._node_samples[leaf.node.name] = out_sample[idx]
+    return leaves
+
+
 def scan(
     combine_fn: Callable,
     init: Any,
@@ -179,9 +270,12 @@ def scan(
     for leaf in leaves_xs_orig:
         if not _tensor_like(leaf):
             raise RuntimeError(f"All xs leaves must be a Tensor but got {leaf}")
+    has_proxy_leaves = any(
+        _is_tracer_proxy(leaf) for leaf in (*leaves_init, *leaves_xs_orig)
+    )
     # Rank, size-agreement and length checks compare symbolic values under a
     # capture, so they run on the eager path only.
-    if get_proxy_mode() is None:
+    if get_proxy_mode() is None and not has_proxy_leaves:
         if any(leaf.dim() <= dim for leaf in leaves_xs_orig):
             raise RuntimeError("All xs leaves must have at least 'dim + 1' dimensions")
         if any(
@@ -193,6 +287,39 @@ def scan(
                 f"scan() length={length} does not match xs size along dim={dim}: "
                 f"{leaves_xs_orig[0].size(dim)}"
             )
+
+    # Capture real xs samples before movedim/flip so tracers with execute=False
+    # still have concrete tensor slices for tracing the combine subgraph.
+    real_xs_samples: list[Any] | None = None
+    if get_proxy_mode() is None and has_proxy_leaves:
+        from tensorplay._higher_order_ops.cond import (
+            _PauseTracerCapture,
+            _resolve_proxy_sample,
+        )
+
+        active_tracer = next(
+            (
+                leaf.tracer
+                for leaf in (*leaves_init, *leaves_xs_orig)
+                if _is_tracer_proxy(leaf)
+            ),
+            None,
+        )
+        if active_tracer is not None:
+            raw_samples = [
+                _resolve_proxy_sample(active_tracer, leaf)
+                for leaf in leaves_xs_orig
+            ]
+            if all(isinstance(s, Tensor) for s in raw_samples):
+                with _PauseTracerCapture(active_tracer), tensorplay.no_grad():
+                    real_xs_samples = [
+                        tensorplay.movedim(s, dim, 0) if dim != 0 else s
+                        for s in raw_samples
+                    ]
+                    if reverse:
+                        real_xs_samples = [
+                            tensorplay.flip(s, [0]) for s in real_xs_samples
+                        ]
 
     # The scan always runs along dim 0 internally; move the user's dim there
     # and back, flipping for reverse scans.
@@ -207,7 +334,18 @@ def scan(
     flat_combine = _wrap_combine_fn_flat(
         combine_fn, spec_init, spec_xs, len(leaves_init), out_specs
     )
-    flat_out = scan_op(flat_combine, tuple(leaves_init), tuple(leaves_xs), ())
+    if get_proxy_mode() is None and any(
+        _is_tracer_proxy(leaf) for leaf in (*leaves_init, *leaves_xs)
+    ):
+        flat_out = _capture_scan_with_tracer(
+            flat_combine,
+            tuple(leaves_init),
+            tuple(leaves_xs),
+            (),
+            real_xs_override=real_xs_samples,
+        )
+    else:
+        flat_out = scan_op(flat_combine, tuple(leaves_init), tuple(leaves_xs), ())
     # The step has run by now -- eagerly or while it was traced -- so the
     # shapes of the carry and of the output are known, and the operator's flat
     # results are read back into them.

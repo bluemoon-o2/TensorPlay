@@ -140,10 +140,12 @@ class WhileLoopOp:
 def _trace_side(
     fn: Callable[..., Any], sample_carry: Any, side: str
 ) -> GraphModule:
+    from .._higher_order_ops.cond import _PauseTracerCapture
     from .experimental._dispatch_trace import dispatch_make_graph
 
     try:
-        graph_module = dispatch_make_graph(fn)(sample_carry)
+        with _PauseTracerCapture(), tensorplay.no_grad():
+            graph_module = dispatch_make_graph(fn)(sample_carry)
     except Exception as exc:  # noqa: BLE001 - rewrap with loop context
         raise GraphCaptureError(
             f"while_loop {side} could not be traced: {exc}"
@@ -159,16 +161,17 @@ def _capture_while_loop(
     flat, template, _ = _flatten(carried_inputs)
     if not flat:
         raise GraphCaptureError("while_loop carry must contain at least one tensor")
-    tracers = {id(getattr(proxy, "tracer", None)) for proxy in flat}
-    if len(tracers) != 1 or not all(isinstance(proxy, Proxy) for proxy in flat):
+    proxy_leaves = [item for item in flat if isinstance(item, Proxy)]
+    tracers = {id(proxy.tracer) for proxy in proxy_leaves}
+    if len(tracers) != 1:
         raise GraphCaptureError(
             "while_loop carry values must come from one active capture"
         )
-    tracer = flat[0].tracer
+    tracer = proxy_leaves[0].tracer
 
     samples: list[Any] = []
-    for proxy in flat:
-        sample = proxy._sample()
+    for item in flat:
+        sample = item._sample() if isinstance(item, Proxy) else item
         if sample is None or not _is_tensor(sample):
             raise GraphCaptureError(
                 "while_loop needs execute-mode tensor samples for every "
@@ -192,10 +195,17 @@ def _capture_while_loop(
     node = out_proxy.node
     out_sample = tracer._node_samples.get(node.name)
     if out_sample is None:
-        raise GraphCaptureError(
-            "while_loop sample execution produced no value; the condition "
-            "or body failed on the captured carry"
-        )
+        from .._higher_order_ops.cond import _PauseTracerCapture
+
+        try:
+            with _PauseTracerCapture(), tensorplay.no_grad():
+                out_sample = loop_op(*samples)
+            tracer._node_samples[node.name] = out_sample
+        except Exception as exc:  # noqa: BLE001
+            raise GraphCaptureError(
+                f"while_loop sample execution produced no value; the condition "
+                f"or body failed on the captured carry ({exc})"
+            ) from exc
     out_flat, _out_template, _ = _flatten(out_sample)
     if _leaf_count(template) != len(out_flat):
         raise GraphCaptureError(
@@ -209,6 +219,7 @@ def _capture_while_loop(
         leaf = tracer.create_proxy(
             "call_function", operator.getitem, (out_proxy, index), {}
         )
+        tracer._node_samples[leaf.node.name] = out_flat[index]
         leaves.append(leaf)
     return _build(template, leaves)
 

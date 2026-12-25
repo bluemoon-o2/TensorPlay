@@ -433,6 +433,8 @@ class ExportTracer(Tracer):
             if entry is not None:
                 return Proxy(entry[0], self)
         proxy = super().create_proxy(kind, target, args, kwargs)
+        if not isinstance(proxy, Proxy):
+            return proxy
         node = proxy.node
         if self._module_stack:
             node.meta["nn_module_stack"] = self._module_stack

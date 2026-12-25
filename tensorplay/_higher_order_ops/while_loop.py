@@ -127,6 +127,104 @@ class WhileLoopStackOutputOp(HigherOrderOperator):
 while_loop_stack_output_op = WhileLoopStackOutputOp()
 
 
+def _is_tracer_proxy(value: Any) -> bool:
+    from tensorplay.graph.proxy import Proxy
+
+    return isinstance(value, Proxy)
+
+
+def _capture_while_loop_with_tracer(
+    cond_fn: Callable,
+    body_fn: Callable,
+    carried_inputs: Any,
+) -> Any:
+    import operator
+    from tensorplay._higher_order_ops.cond import (
+        _PauseTracerCapture,
+        _lift_proxy_closures,
+        _resolve_proxy_sample,
+    )
+    from tensorplay.graph.experimental._dispatch_trace import dispatch_make_graph
+
+    pytree = tensorplay.utils._pytree
+    is_flat_seq = isinstance(carried_inputs, (tuple, list)) and all(
+        isinstance(t, (Tensor, int)) or _is_tracer_proxy(t)
+        for t in carried_inputs
+    )
+    if is_flat_seq:
+        flat_carried = list(carried_inputs)
+        in_spec = None
+    else:
+        flat_carried, in_spec = pytree.tree_flatten(carried_inputs)
+
+    tracer = next(
+        (item.tracer for item in flat_carried if _is_tracer_proxy(item)), None
+    )
+    assert tracer is not None
+
+    real_carried = tuple(
+        _resolve_proxy_sample(tracer, item) for item in flat_carried
+    )
+    (c_fn_base, b_fn_base), extra_proxies, extra_samples = _lift_proxy_closures(
+        [cond_fn, body_fn], tracer
+    )
+
+    num_carried = len(flat_carried)
+    if in_spec is None:
+        c_fn, b_fn = c_fn_base, b_fn_base
+    else:
+        def c_fn(*all_args: Any) -> Any:
+            restored = pytree.tree_unflatten(list(all_args[:num_carried]), in_spec)
+            return c_fn_base(*restored, *all_args[num_carried:])
+
+        def b_fn(*all_args: Any) -> Any:
+            restored = pytree.tree_unflatten(list(all_args[:num_carried]), in_spec)
+            out = b_fn_base(*restored, *all_args[num_carried:])
+            return tuple(pytree.tree_flatten(out)[0])
+
+    with _PauseTracerCapture(tracer), tensorplay.no_grad():
+        cond_graph = dispatch_make_graph(c_fn)(*real_carried, *extra_samples)
+        body_graph = dispatch_make_graph(b_fn)(*real_carried, *extra_samples)
+
+    closed_over = lift_closed_over_tensors([cond_graph, body_graph], tracer)
+    all_additional = (*extra_proxies, *closed_over)
+    out_proxy = tracer.create_proxy(
+        "call_function",
+        while_loop_op,
+        (
+            cond_graph,
+            body_graph,
+            tuple(flat_carried),
+            all_additional,
+        ),
+        {},
+    )
+    out_sample = _resolve_proxy_sample(tracer, out_proxy)
+    if out_sample is None:
+        real_additional = tuple(
+            _resolve_proxy_sample(tracer, item)
+            for item in all_additional
+        )
+        with _PauseTracerCapture(tracer), tensorplay.no_grad():
+            out_sample = while_loop_dense(
+                cond_graph, body_graph, real_carried, real_additional
+            )
+        tracer._node_samples[out_proxy.node.name] = out_sample
+    leaves = [
+        tracer.create_proxy(
+            "call_function", operator.getitem, (out_proxy, idx), {}
+        )
+        for idx in range(len(flat_carried))
+    ]
+    if isinstance(out_sample, (tuple, list)):
+        for idx, leaf in enumerate(leaves):
+            if idx < len(out_sample):
+                tracer._node_samples[leaf.node.name] = out_sample[idx]
+    if in_spec is None:
+        return tuple(leaves)
+    return pytree.tree_unflatten(leaves, in_spec)
+
+
 def while_loop(
     cond_fn: Callable,
     body_fn: Callable,
@@ -174,6 +272,12 @@ def while_loop(
     """
     if not callable(cond_fn) or not callable(body_fn):
         raise RuntimeError("Expect cond_fn and body_fn to be callable.")
+    if get_proxy_mode() is None:
+        pytree = tensorplay.utils._pytree
+        if pytree.tree_any(_is_tracer_proxy, carried_inputs):
+            return _capture_while_loop_with_tracer(
+                cond_fn, body_fn, carried_inputs
+            )
     # A flat tuple of tensors and ints passes the callables straight
     # through: the operator invokes them positionally, and fixed signatures
     # stay traceable (varargs wrappers are not capturable by the frontend).

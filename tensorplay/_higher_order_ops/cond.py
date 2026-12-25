@@ -105,6 +105,230 @@ class CondOp(HigherOrderOperator):
 cond_op = CondOp()
 
 
+def _is_tracer_proxy(value: Any) -> bool:
+    from tensorplay.graph.proxy import Proxy
+
+    return isinstance(value, Proxy)
+
+
+def _resolve_proxy_sample(tracer: Any, item: Any) -> Any:
+    """Resolve a Tracer Proxy (including intermediate/state nodes) to its concrete sample."""
+    if not _is_tracer_proxy(item):
+        return item
+    sample = item._sample()
+    if isinstance(sample, (Tensor, int, float, bool, tuple, list)):
+        return sample
+    er = getattr(tracer, "example_run", None)
+    if er is not None:
+        val = er.value(item.node)
+        if isinstance(val, (Tensor, int, float, bool, tuple, list)):
+            return val
+    return None
+
+
+class _PauseTracerCapture:
+    """Temporarily suspend outer FX Tracer state while tracing a HOP subgraph."""
+
+    def __init__(self, tracer: Any = None) -> None:
+        self._tracer = tracer
+        self._injected_keys: list[str] = []
+
+    def __enter__(self) -> "_PauseTracerCapture":
+        from tensorplay.graph import _utils, tracer as tracer_mod
+
+        self._saved_depth = _utils._TRACE_DEPTH
+        _utils._TRACE_DEPTH = 0
+        self._tracer_token = tracer_mod._active_tracer.set(None)
+        self._enclosing_token = _utils._reading_enclosing_values.set(True)
+        # Ensure lifted module parameters/buffers and example_run intermediates
+        # are visible to Tracer._enclosing_samples during subgraph tracing.
+        if self._tracer is not None:
+            samples = getattr(self._tracer, "_node_samples", None)
+            state_values = getattr(self._tracer, "_state_values", None)
+            if isinstance(samples, dict) and isinstance(state_values, dict):
+                for sname, svalue in state_values.items():
+                    if sname not in samples and isinstance(svalue, Tensor):
+                        samples[sname] = svalue
+                        self._injected_keys.append(sname)
+            er = getattr(self._tracer, "example_run", None)
+            if isinstance(samples, dict) and er is not None:
+                er_vals = getattr(er, "_values", None)
+                if isinstance(er_vals, dict):
+                    for k, v in er_vals.items():
+                        if k not in samples and isinstance(v, Tensor):
+                            samples[k] = v
+                            self._injected_keys.append(k)
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        from tensorplay.graph import _utils, tracer as tracer_mod
+
+        if self._tracer is not None and self._injected_keys:
+            samples = getattr(self._tracer, "_node_samples", None)
+            if isinstance(samples, dict):
+                for k in self._injected_keys:
+                    samples.pop(k, None)
+            self._injected_keys.clear()
+        _utils._reading_enclosing_values.reset(self._enclosing_token)
+        tracer_mod._active_tracer.reset(self._tracer_token)
+        _utils._TRACE_DEPTH = self._saved_depth
+
+
+def _lift_proxy_closures(
+    fns: Sequence[Callable], tracer: Any
+) -> tuple[list[Callable], list[Any], list[Any]]:
+    """Lift outer Tracer Proxies closed over by any function in ``fns`` into trailing args.
+
+    Returns ``(wrapped_fns, extra_proxies, extra_samples)`` where each wrapped
+    function expects ``(*orig_args, *extra_values)`` and rebinds its closure
+    cells from the lifted Proxies to the corresponding positional arguments.
+    """
+    import types
+
+    extra_proxies: list[Any] = []
+    extra_samples: list[Any] = []
+    proxy_index: dict[int, int] = {}
+
+    def _scan(val: Any) -> None:
+        if _is_tracer_proxy(val) and getattr(val, "tracer", None) is tracer:
+            key = id(val)
+            if key not in proxy_index:
+                proxy_index[key] = len(extra_proxies)
+                extra_proxies.append(val)
+                extra_samples.append(_resolve_proxy_sample(tracer, val))
+        elif isinstance(val, (tuple, list)):
+            for item in val:
+                _scan(item)
+        elif isinstance(val, dict):
+            for item in val.values():
+                _scan(item)
+
+    for fn in fns:
+        closure = getattr(fn, "__closure__", None)
+        if closure and isinstance(fn, types.FunctionType):
+            for cell in closure:
+                try:
+                    _scan(cell.cell_contents)
+                except ValueError:
+                    pass
+
+    if not extra_proxies:
+        return list(fns), [], []
+
+    def _substitute(val: Any, extras: tuple[Any, ...]) -> Any:
+        if _is_tracer_proxy(val) and id(val) in proxy_index:
+            return extras[proxy_index[id(val)]]
+        if isinstance(val, tuple):
+            return tuple(_substitute(x, extras) for x in val)
+        if isinstance(val, list):
+            return [_substitute(x, extras) for x in val]
+        if isinstance(val, dict):
+            return {k: _substitute(v, extras) for k, v in val.items()}
+        return val
+
+    num_extra = len(extra_proxies)
+    wrapped_fns: list[Callable] = []
+    for fn in fns:
+        closure = getattr(fn, "__closure__", None)
+        if not closure or not isinstance(fn, types.FunctionType):
+            def _drop_extra(*all_args: Any, _fn=fn, _n=num_extra) -> Any:
+                return _fn(*all_args[:-_n])
+
+            wrapped_fns.append(_drop_extra)
+            continue
+
+        def _make_wrapper(_fn: types.FunctionType, _n: int) -> Callable:
+            def _wrapped(*all_args: Any) -> Any:
+                orig_args = all_args[:-_n]
+                extras = all_args[-_n:]
+                new_cells = []
+                for cell in _fn.__closure__ or ():
+                    try:
+                        c = cell.cell_contents
+                    except ValueError:
+                        new_cells.append(cell)
+                        continue
+                    new_cells.append(types.CellType(_substitute(c, extras)))
+                rebound = types.FunctionType(
+                    _fn.__code__,
+                    _fn.__globals__,
+                    _fn.__name__,
+                    _fn.__defaults__,
+                    tuple(new_cells),
+                )
+                return rebound(*orig_args)
+
+            return _wrapped
+
+        wrapped_fns.append(_make_wrapper(fn, num_extra))
+
+    return wrapped_fns, extra_proxies, extra_samples
+
+
+def _capture_cond_with_tracer(
+    pred: Any,
+    true_fn: Callable,
+    false_fn: Callable,
+    operands: tuple[Any, ...],
+) -> Any:
+    import operator
+    from tensorplay.graph.experimental._dispatch_trace import dispatch_make_graph
+
+    tracer = None
+    if _is_tracer_proxy(pred):
+        tracer = pred.tracer
+    else:
+        for item in operands:
+            if _is_tracer_proxy(item):
+                tracer = item.tracer
+                break
+    assert tracer is not None
+
+    real_operands = tuple(
+        _resolve_proxy_sample(tracer, item) for item in operands
+    )
+    (t_fn, f_fn), extra_proxies, extra_samples = _lift_proxy_closures(
+        [true_fn, false_fn], tracer
+    )
+
+    graphs = []
+    with _PauseTracerCapture(tracer), tensorplay.no_grad():
+        for branch in (t_fn, f_fn):
+            gm = dispatch_make_graph(branch)(*real_operands, *extra_samples)
+            graphs.append(gm)
+    true_graph, false_graph = graphs
+
+    closed_over = lift_closed_over_tensors([true_graph, false_graph], tracer)
+    all_operands = (*operands, *extra_proxies, *closed_over)
+    out_proxy = tracer.create_proxy(
+        "call_function",
+        cond_op,
+        (pred, true_graph, false_graph, all_operands),
+        {},
+    )
+    out_sample = _resolve_proxy_sample(tracer, out_proxy)
+    if out_sample is None:
+        real_pred = _resolve_proxy_sample(tracer, pred)
+        real_all = tuple(
+            _resolve_proxy_sample(tracer, item)
+            for item in all_operands
+        )
+        with _PauseTracerCapture(tracer), tensorplay.no_grad():
+            out_sample = cond_op_dense(real_pred, true_graph, false_graph, real_all)
+        tracer._node_samples[out_proxy.node.name] = out_sample
+    if isinstance(out_sample, (tuple, list)):
+        items = [
+            tracer.create_proxy(
+                "call_function", operator.getitem, (out_proxy, idx), {}
+            )
+            for idx in range(len(out_sample))
+        ]
+        for idx, item_proxy in enumerate(items):
+            tracer._node_samples[item_proxy.node.name] = out_sample[idx]
+        return tuple(items) if isinstance(out_sample, tuple) else items
+    return out_proxy
+
+
 def cond(
     pred: bool | int | float | Tensor,
     true_fn: Callable,
@@ -166,6 +390,11 @@ def cond(
         # Constant predicate: only the selected branch is evaluated (and,
         # under a capture, only that branch is inlined).
         return true_fn(*operands) if pred else false_fn(*operands)
+
+    if get_proxy_mode() is None and (
+        _is_tracer_proxy(pred) or any(_is_tracer_proxy(op) for op in operands)
+    ):
+        return _capture_cond_with_tracer(pred, true_fn, false_fn, tuple(operands))
 
     _validate_input(pred, operands)
 

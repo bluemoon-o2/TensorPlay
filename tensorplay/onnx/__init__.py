@@ -251,6 +251,12 @@ class _Converter:
         dynamic_axes: Mapping[str, Any] | None,
         state_values: Mapping[str, Any] | None = None,
         num_mutations: int = 0,
+        builder: GraphBuilder | None = None,
+        bound_placeholders: Mapping[str, Value] | None = None,
+        shared_used_names: set[str] | None = None,
+        shared_counters: dict[str, int] | None = None,
+        graph_name: str = "tensorplay_model",
+        parent_static_dims: Any = None,
     ) -> None:
         self.graph_module = graph_module
         self.example_inputs = dict(example_inputs)
@@ -259,7 +265,15 @@ class _Converter:
         self.input_names = list(input_names) if input_names else None
         self.output_names = list(output_names) if output_names else None
         self.dynamic_axes = dict(dynamic_axes or {})
-        self.builder = GraphBuilder(opset_version)
+        self.bound_placeholders = dict(bound_placeholders or {})
+        if builder is not None:
+            self.builder = builder
+        else:
+            self.builder = GraphBuilder(opset_version, name=graph_name)
+            if shared_used_names is not None:
+                self.builder._used_names = shared_used_names
+            if shared_counters is not None:
+                self.builder._counters = shared_counters
         self.env: dict[str, Any] = {}
         self.samples = _propagate_metadata(
             graph_module, {**self.state_values, **self.example_inputs}
@@ -267,7 +281,9 @@ class _Converter:
         self.graph_inputs: list[Any] = []
         self.eager_outputs: Any = None
         self._inferred: tuple[int, dict[str, list[int | None]]] | None = None
-        self.builder.static_dims = self._static_dims
+        self._parent_static_dims = parent_static_dims
+        if builder is None:
+            self.builder.static_dims = self._static_dims
 
     # -- extents ------------------------------------------------------------
 
@@ -282,13 +298,25 @@ class _Converter:
 
         if value.shape is None:
             return None
-        if not any(
-            dim.HasField("dim_param")
+        has_dynamic = any(
+            dim.HasField("dim_param") or (not dim.HasField("dim_value"))
             for info in self.graph_inputs
             for dim in info.type.tensor_type.shape.dim
-        ):
+        )
+        if not has_dynamic:
+            if self._parent_static_dims is not None:
+                p_dims = self._parent_static_dims(value)
+                if p_dims is not None:
+                    return list(p_dims)
             return list(value.shape)
-        return self._inferred_shapes().get(value.name)
+        inferred = self._inferred_shapes().get(value.name)
+        if inferred is not None:
+            return inferred
+        if self._parent_static_dims is not None:
+            p_dims = self._parent_static_dims(value)
+            if p_dims is not None:
+                return list(p_dims)
+        return [None] * len(value.shape)
 
     def _inferred_shapes(self) -> dict[str, list[int | None]]:
         count = len(self.builder.nodes)
@@ -410,7 +438,565 @@ class _Converter:
         sample = self.samples.get(node.name)
         return sample if _is_tensor(sample) else None
 
+    # -- control flow (If / Loop / Scan) ------------------------------------
+
+    def _materialize_value(self, item: Any, name_hint: str = "cf_const") -> Value:
+        if isinstance(item, Value):
+            return item
+        array = _to_numpy(item)
+        name = self.builder.constant(array, name_hint=name_hint)
+        return Value(name, tuple(array.shape), array.dtype)
+
+    def _ensure_scalar_bool(self, value: Value, hint: str = "cond") -> Value:
+        import numpy as np
+
+        cur = value
+        if cur.dtype != np.dtype(np.bool_):
+            cast_name = self.builder.op(
+                "Cast", [cur.name], to=TensorProto.BOOL, name_hint=f"{hint}_bool"
+            )
+            cur = Value(cast_name, cur.shape, np.dtype(np.bool_))
+        if cur.shape is None or len(cur.shape) != 0:
+            shape_const = self.builder.int64_1d([], name_hint=f"{hint}_scalar_shape")
+            res_name = self.builder.op(
+                "Reshape", [cur.name, shape_const], name_hint=f"{hint}_scalar"
+            )
+            cur = Value(res_name, (), np.dtype(np.bool_))
+        return cur
+
+    def _dims_for_value_info(self, value: Value, *, drop_leading: bool = False) -> list[int | None] | None:
+        if value.shape is None:
+            return None
+        dims = self._static_dims(value)
+        if dims is None:
+            dims = [None] * len(value.shape)
+        else:
+            dims = list(dims)
+        if drop_leading:
+            dims = dims[1:]
+        return dims
+
+    def _make_subgraph_value_info(
+        self, name: str, value: Value, dims: Sequence[int | None] | None = None
+    ) -> Any:
+        if value.dtype is None:
+            return helper.make_tensor_value_info(name, TensorProto.UNDEFINED, None)
+        shape = list(dims) if dims is not None else (
+            list(value.shape) if value.shape is not None else None
+        )
+        return helper.make_tensor_value_info(name, _np_dtype_to_onnx(value.dtype), shape)
+
+    def _resolve_sample_arg(self, raw_arg: Any) -> Any:
+        from ..graph.node import Node
+
+        if isinstance(raw_arg, Node):
+            return self.samples.get(raw_arg.name)
+        if isinstance(raw_arg, tuple):
+            return tuple(self._resolve_sample_arg(x) for x in raw_arg)
+        if isinstance(raw_arg, list):
+            return [self._resolve_sample_arg(x) for x in raw_arg]
+        return raw_arg
+
+    def _inline_subgraph(
+        self,
+        gm: Any,
+        bound_values: Sequence[Value],
+        bound_samples: Sequence[Any],
+    ) -> list[Value]:
+        """Lower ``gm`` directly into ``self.builder`` and return its output ``Value``s."""
+
+        placeholders = list(gm.graph.placeholders)
+        bound_map = {
+            ph.name: val for ph, val in zip(placeholders, bound_values)
+        }
+        sample_map = {
+            ph.name: sample for ph, sample in zip(placeholders, bound_samples)
+        }
+        child = _Converter(
+            gm,
+            sample_map,
+            opset_version=self.builder.opset,
+            input_names=None,
+            output_names=None,
+            dynamic_axes=None,
+            builder=self.builder,
+            bound_placeholders=bound_map,
+            parent_static_dims=self._static_dims,
+        )
+        return child._convert_body_values()
+
+    def _build_subgraph_proto(
+        self,
+        gm: Any,
+        bound_values: Sequence[Value],
+        bound_samples: Sequence[Any],
+        *,
+        graph_name: str,
+        explicit_inputs: Sequence[tuple[str, Value, Sequence[int | None] | None]] = (),
+        force_dynamic_outputs: bool = False,
+    ) -> tuple[Any, list[Value]]:
+        """Lower ``gm`` into a standalone ONNX ``GraphProto`` sharing parent name space."""
+
+        placeholders = list(gm.graph.placeholders)
+        bound_map = {
+            ph.name: val for ph, val in zip(placeholders, bound_values)
+        }
+        sample_map = {
+            ph.name: sample for ph, sample in zip(placeholders, bound_samples)
+        }
+        child = _Converter(
+            gm,
+            sample_map,
+            opset_version=self.builder.opset,
+            input_names=None,
+            output_names=None,
+            dynamic_axes=None,
+            bound_placeholders=bound_map,
+            shared_used_names=self.builder._used_names,
+            shared_counters=self.builder._counters,
+            graph_name=self.builder.unique(graph_name),
+            parent_static_dims=self._static_dims,
+        )
+        for in_name, in_val, in_dims in explicit_inputs:
+            child.builder.reserve(in_name)
+            child.graph_inputs.append(
+                child._make_subgraph_value_info(in_name, in_val, in_dims)
+            )
+
+        raw_outputs = child._convert_body_values()
+        local_defs = {
+            out_name for n in child.builder.nodes for out_name in n.output if out_name
+        }
+        input_names = {info.name for info in child.graph_inputs}
+        seen_out: set[str] = set()
+        graph_outputs = []
+        final_values: list[Value] = []
+        for idx, val in enumerate(raw_outputs):
+            if (
+                val.name in seen_out
+                or val.name in input_names
+                or val.name not in local_defs
+            ):
+                fresh = child.builder.unique(f"{graph_name}_out_{idx}")
+                child.builder.op("Identity", [val.name], outputs=[fresh])
+                val = Value(fresh, val.shape, val.dtype)
+            seen_out.add(val.name)
+            out_dims = (
+                [None] * len(val.shape)
+                if (force_dynamic_outputs and val.shape is not None)
+                else child._dims_for_value_info(val)
+            )
+            graph_outputs.append(
+                child._make_subgraph_value_info(val.name, val, out_dims)
+            )
+            final_values.append(val)
+
+        proto = helper.make_graph(
+            child.builder.nodes,
+            child.builder.name,
+            child.graph_inputs,
+            graph_outputs,
+            initializer=child.builder.initializers,
+            value_info=child.builder.value_info,
+        )
+        return proto, final_values
+
+    def _lower_cond(self, node: Any) -> Any:
+        pred_raw, true_graph_raw, false_graph_raw, operands_raw = node.args
+        true_graph = self._resolve(true_graph_raw)
+        false_graph = self._resolve(false_graph_raw)
+        pred_val = self._ensure_scalar_bool(
+            self._materialize_value(self._resolve(pred_raw), f"{node.name}_pred"),
+            hint=f"{node.name}_pred",
+        )
+        resolved_ops = [
+            self._materialize_value(self._resolve(op), f"{node.name}_op_{i}")
+            for i, op in enumerate(operands_raw)
+        ]
+        sample_ops = [self._resolve_sample_arg(op) for op in operands_raw]
+        has_dynamic = any(
+            d is None
+            for op in resolved_ops
+            for d in (self._dims_for_value_info(op) or ())
+        )
+
+        then_proto, then_vals = self._build_subgraph_proto(
+            true_graph,
+            resolved_ops,
+            sample_ops,
+            graph_name=f"{node.name}_then",
+            force_dynamic_outputs=has_dynamic,
+        )
+        else_proto, else_vals = self._build_subgraph_proto(
+            false_graph,
+            resolved_ops,
+            sample_ops,
+            graph_name=f"{node.name}_else",
+            force_dynamic_outputs=has_dynamic,
+        )
+        if len(then_vals) != len(else_vals):
+            raise UnsupportedOperatorError(
+                f"cond branches returned different output counts: "
+                f"{len(then_vals)} vs {len(else_vals)}"
+            )
+
+        out_names = self.builder.op(
+            "If",
+            [pred_val.name],
+            num_outputs=len(then_vals),
+            name_hint=node.name,
+            then_branch=then_proto,
+            else_branch=else_proto,
+        )
+        if isinstance(out_names, str):
+            out_names = [out_names]
+
+        out_vals = [
+            Value(out_name, t_val.shape, t_val.dtype)
+            for out_name, t_val in zip(out_names, then_vals)
+        ]
+        sample = self.samples.get(node.name)
+        if len(out_vals) == 1 and not isinstance(sample, (tuple, list)):
+            return out_vals[0]
+        return tuple(out_vals)
+
+    def _lower_while_loop_impl(
+        self,
+        node: Any,
+        cond_graph: Any,
+        body_graph: Any,
+        carried_raw: Sequence[Any],
+        additional_raw: Sequence[Any],
+        *,
+        stack_output: bool = False,
+        single_return: bool = False,
+    ) -> Any:
+        import numpy as np
+
+        carried_vals = [
+            self._materialize_value(self._resolve(c), f"{node.name}_carry_{i}")
+            for i, c in enumerate(carried_raw)
+        ]
+        carried_samples = [self._resolve_sample_arg(c) for c in carried_raw]
+        additional_vals = [
+            self._materialize_value(self._resolve(a), f"{node.name}_add_{i}")
+            for i, a in enumerate(additional_raw)
+        ]
+        additional_samples = [self._resolve_sample_arg(a) for a in additional_raw]
+
+        # 1. Evaluate initial loop condition in outer graph.
+        init_cond_vals = self._inline_subgraph(
+            cond_graph,
+            [*carried_vals, *additional_vals],
+            [*carried_samples, *additional_samples],
+        )
+        if len(init_cond_vals) != 1:
+            raise UnsupportedOperatorError(
+                f"while_loop cond_fn must return 1 boolean value, got {len(init_cond_vals)}"
+            )
+        init_cond = self._ensure_scalar_bool(init_cond_vals[0], hint=f"{node.name}_init_cond")
+
+        # 2. Build ONNX Loop body GraphProto:
+        #    inputs:  (iter_num, cond_in, carried_in...)
+        #    outputs: (cond_out, carried_next..., [scan_outputs...])
+        body_builder = GraphBuilder(
+            self.builder.opset, name=self.builder.unique(f"{node.name}_body")
+        )
+        body_builder._used_names = self.builder._used_names
+        body_builder._counters = self.builder._counters
+
+        iter_name = body_builder.unique(f"{node.name}_iter")
+        cond_in_name = body_builder.unique(f"{node.name}_cond_in")
+        body_graph_inputs = [
+            helper.make_tensor_value_info(iter_name, TensorProto.INT64, []),
+            helper.make_tensor_value_info(cond_in_name, TensorProto.BOOL, []),
+        ]
+        carry_in_vals: list[Value] = []
+        carry_in_dims: list[list[int | None] | None] = []
+        for idx, c_val in enumerate(carried_vals):
+            c_in_name = body_builder.unique(f"{node.name}_carry_in_{idx}")
+            c_dims = self._dims_for_value_info(c_val)
+            carry_in_dims.append(c_dims)
+            c_in_val = Value(c_in_name, c_val.shape, c_val.dtype)
+            carry_in_vals.append(c_in_val)
+            body_graph_inputs.append(
+                self._make_subgraph_value_info(c_in_name, c_in_val, c_dims)
+            )
+
+        body_placeholders = list(body_graph.graph.placeholders)
+        body_bound = {
+            ph.name: val
+            for ph, val in zip(body_placeholders, [*carry_in_vals, *additional_vals])
+        }
+        body_samples = {
+            ph.name: s
+            for ph, s in zip(body_placeholders, [*carried_samples, *additional_samples])
+        }
+        body_conv = _Converter(
+            body_graph,
+            body_samples,
+            opset_version=self.builder.opset,
+            input_names=None,
+            output_names=None,
+            dynamic_axes=None,
+            builder=body_builder,
+            bound_placeholders=body_bound,
+            parent_static_dims=self._static_dims,
+        )
+        body_conv.graph_inputs = list(body_graph_inputs)
+        next_carry_vals = body_conv._convert_body_values()
+        if len(next_carry_vals) != len(carried_vals):
+            raise UnsupportedOperatorError(
+                f"while_loop body_fn returned {len(next_carry_vals)} values for "
+                f"{len(carried_vals)} carried inputs"
+            )
+
+        # Evaluate cond_graph on updated carries inside the same Loop body.
+        cond_placeholders = list(cond_graph.graph.placeholders)
+        cond_bound = {
+            ph.name: val
+            for ph, val in zip(cond_placeholders, [*next_carry_vals, *additional_vals])
+        }
+        cond_samples = {
+            ph.name: s
+            for ph, s in zip(cond_placeholders, [*carried_samples, *additional_samples])
+        }
+        cond_conv = _Converter(
+            cond_graph,
+            cond_samples,
+            opset_version=self.builder.opset,
+            input_names=None,
+            output_names=None,
+            dynamic_axes=None,
+            builder=body_builder,
+            bound_placeholders=cond_bound,
+            parent_static_dims=self._static_dims,
+        )
+        cond_conv.graph_inputs = list(body_graph_inputs)
+        cond_out_vals = cond_conv._convert_body_values()
+        if len(cond_out_vals) != 1:
+            raise UnsupportedOperatorError(
+                f"while_loop cond_fn must return 1 boolean value, got {len(cond_out_vals)}"
+            )
+        cond_out_val = cond_conv._ensure_scalar_bool(
+            cond_out_vals[0], hint=f"{node.name}_cond_out"
+        )
+
+        # Ensure every body output is locally produced and uniquely named.
+        local_defs = {
+            out_name for n in body_builder.nodes for out_name in n.output if out_name
+        }
+        body_in_names = {info.name for info in body_graph_inputs}
+        seen_out: set[str] = set()
+        raw_body_outs: list[tuple[Value, Sequence[int | None] | None]] = [
+            (cond_out_val, [])
+        ]
+        for v, dims in zip(next_carry_vals, carry_in_dims):
+            raw_body_outs.append((v, dims))
+        if stack_output:
+            for v, dims in zip(next_carry_vals, carry_in_dims):
+                raw_body_outs.append((v, dims))
+
+        body_graph_outputs = []
+        for idx, (val, dims) in enumerate(raw_body_outs):
+            if (
+                val.name in seen_out
+                or val.name in body_in_names
+                or val.name not in local_defs
+            ):
+                fresh = body_builder.unique(f"{node.name}_body_out_{idx}")
+                body_builder.op("Identity", [val.name], outputs=[fresh])
+                val = Value(fresh, val.shape, val.dtype)
+            seen_out.add(val.name)
+            body_graph_outputs.append(
+                self._make_subgraph_value_info(val.name, val, dims)
+            )
+
+        body_proto = helper.make_graph(
+            body_builder.nodes,
+            body_builder.name,
+            body_graph_inputs,
+            body_graph_outputs,
+            initializer=body_builder.initializers,
+            value_info=body_builder.value_info,
+        )
+
+        num_loop_outputs = len(carried_vals) * (2 if stack_output else 1)
+        loop_out_names = self.builder.op(
+            "Loop",
+            ["", init_cond.name, *(v.name for v in carried_vals)],
+            num_outputs=num_loop_outputs,
+            name_hint=node.name,
+            body=body_proto,
+        )
+        if isinstance(loop_out_names, str):
+            loop_out_names = [loop_out_names]
+
+        if stack_output:
+            scan_names = loop_out_names[len(carried_vals):]
+            sample = self.samples.get(node.name)
+            sample_seq = sample if isinstance(sample, (tuple, list)) else ()
+            out_vals = []
+            for idx, (out_name, c_val) in enumerate(zip(scan_names, carried_vals)):
+                s_item = sample_seq[idx] if idx < len(sample_seq) else None
+                out_shape = (
+                    _size_to_tuple(s_item.shape)
+                    if _is_tensor(s_item)
+                    else (None, *(c_val.shape or ()))
+                )
+                out_vals.append(Value(out_name, out_shape, c_val.dtype))
+            return tuple(out_vals)
+
+        out_vals = [
+            Value(out_name, c_val.shape, c_val.dtype)
+            for out_name, c_val in zip(loop_out_names, carried_vals)
+        ]
+        if single_return and len(out_vals) == 1:
+            return out_vals[0]
+        return tuple(out_vals)
+
+    def _lower_while_loop(self, node: Any, *, stack_output: bool = False) -> Any:
+        cond_graph_raw, body_graph_raw, carried_raw, additional_raw = node.args
+        cond_graph = self._resolve(cond_graph_raw)
+        body_graph = self._resolve(body_graph_raw)
+        return self._lower_while_loop_impl(
+            node,
+            cond_graph,
+            body_graph,
+            carried_raw,
+            additional_raw,
+            stack_output=stack_output,
+            single_return=False,
+        )
+
+    def _lower_cf_while_loop(self, node: Any) -> Any:
+        loop_op = node.target
+        sample = self.samples.get(node.name)
+        single = len(node.args) == 1 and not isinstance(sample, (tuple, list))
+        return self._lower_while_loop_impl(
+            node,
+            loop_op.cond_graph,
+            loop_op.body_graph,
+            node.args,
+            (),
+            stack_output=False,
+            single_return=single,
+        )
+
+    def _lower_scan(self, node: Any) -> Any:
+        from .._higher_order_ops.utils import first_slice_copy
+
+        combine_graph_raw, init_raw, xs_raw, additional_raw = node.args
+        combine_graph = self._resolve(combine_graph_raw)
+        init_vals = [
+            self._materialize_value(self._resolve(v), f"{node.name}_init_{i}")
+            for i, v in enumerate(init_raw)
+        ]
+        xs_vals = [
+            self._materialize_value(self._resolve(v), f"{node.name}_xs_{i}")
+            for i, v in enumerate(xs_raw)
+        ]
+        additional_vals = [
+            self._materialize_value(self._resolve(v), f"{node.name}_add_{i}")
+            for i, v in enumerate(additional_raw)
+        ]
+
+        init_samples = [self._resolve_sample_arg(v) for v in init_raw]
+        xs_samples = [self._resolve_sample_arg(v) for v in xs_raw]
+        xs_elem_samples = [
+            first_slice_copy(s) if _is_tensor(s) else s for s in xs_samples
+        ]
+        additional_samples = [self._resolve_sample_arg(v) for v in additional_raw]
+
+        explicit_inputs: list[tuple[str, Value, Sequence[int | None] | None]] = []
+        bound_vals: list[Value] = []
+        for idx, v in enumerate(init_vals):
+            in_name = self.builder.unique(f"{node.name}_carry_in_{idx}")
+            in_dims = self._dims_for_value_info(v)
+            in_val = Value(in_name, v.shape, v.dtype)
+            explicit_inputs.append((in_name, in_val, in_dims))
+            bound_vals.append(in_val)
+        for idx, v in enumerate(xs_vals):
+            in_name = self.builder.unique(f"{node.name}_elem_in_{idx}")
+            in_dims = self._dims_for_value_info(v, drop_leading=True)
+            elem_shape = v.shape[1:] if v.shape is not None else None
+            in_val = Value(in_name, elem_shape, v.dtype)
+            explicit_inputs.append((in_name, in_val, in_dims))
+            bound_vals.append(in_val)
+        bound_vals.extend(additional_vals)
+
+        has_dynamic = any(
+            d is None
+            for _, _, dims in explicit_inputs
+            for d in (dims or ())
+        )
+        body_proto, body_outs = self._build_subgraph_proto(
+            combine_graph,
+            bound_vals,
+            [*init_samples, *xs_elem_samples, *additional_samples],
+            graph_name=f"{node.name}_body",
+            explicit_inputs=explicit_inputs,
+            force_dynamic_outputs=has_dynamic,
+        )
+
+        num_carry = len(init_vals)
+        num_scan_inputs = len(xs_vals)
+        num_scan_outputs = len(body_outs) - num_carry
+        if num_scan_outputs < 0:
+            raise UnsupportedOperatorError(
+                f"scan combine_fn returned {len(body_outs)} values, fewer than "
+                f"{num_carry} carries"
+            )
+
+        scan_out_names = self.builder.op(
+            "Scan",
+            [*(v.name for v in init_vals), *(v.name for v in xs_vals)],
+            num_outputs=len(body_outs),
+            name_hint=node.name,
+            body=body_proto,
+            num_scan_inputs=num_scan_inputs,
+            scan_input_directions=[0] * num_scan_inputs,
+            scan_output_directions=[0] * num_scan_outputs,
+        )
+        if isinstance(scan_out_names, str):
+            scan_out_names = [scan_out_names]
+
+        xs0_dims = self._dims_for_value_info(xs_vals[0]) if xs_vals else None
+        seq_len = xs0_dims[0] if (xs0_dims is not None and len(xs0_dims) > 0) else None
+        out_vals: list[Value] = []
+        for idx, (out_name, b_val) in enumerate(zip(scan_out_names, body_outs)):
+            if idx < num_carry:
+                out_vals.append(Value(out_name, b_val.shape, b_val.dtype))
+            else:
+                stacked_shape = (
+                    (seq_len, *b_val.shape)
+                    if b_val.shape is not None
+                    else None
+                )
+                out_vals.append(Value(out_name, stacked_shape, b_val.dtype))
+        return tuple(out_vals)
+
     def _call(self, node: Any) -> Any:
+        if node.op == "call_function":
+            from .._higher_order_ops.cond import CondOp
+            from .._higher_order_ops.scan import ScanOp
+            from .._higher_order_ops.while_loop import (
+                WhileLoopOp,
+                WhileLoopStackOutputOp,
+            )
+            from ..graph.control_flow import WhileLoopOp as _CFWhileLoopOp
+
+            if isinstance(node.target, CondOp):
+                return self._lower_cond(node)
+            if isinstance(node.target, WhileLoopOp):
+                return self._lower_while_loop(node, stack_output=False)
+            if isinstance(node.target, WhileLoopStackOutputOp):
+                return self._lower_while_loop(node, stack_output=True)
+            if isinstance(node.target, _CFWhileLoopOp):
+                return self._lower_cf_while_loop(node)
+            if isinstance(node.target, ScanOp):
+                return self._lower_scan(node)
+
         settled = self._settled_factory(node)
         if settled is not None:
             name = self.builder.unique(node.name)
@@ -505,7 +1091,7 @@ class _Converter:
 
     # -- driver -------------------------------------------------------------
 
-    def convert(self) -> Any:
+    def _convert_body_values(self) -> list[Value]:
         placeholder_index = 0
         outputs: list[Value] = []
         checks = _runtime_checks(self.graph_module.graph)
@@ -513,6 +1099,9 @@ class _Converter:
             if node in checks:
                 continue
             if node.op == "placeholder":
+                if node.name in self.bound_placeholders:
+                    self.env[node.name] = self.bound_placeholders[node.name]
+                    continue
                 if node.name in self.state_values:
                     # lifted state becomes a constant, not a graph input
                     self.env[node.name] = self._state_initializer(node)
@@ -522,6 +1111,8 @@ class _Converter:
             elif node.op == "get_attr":
                 self.env[node.name] = self._get_attr(node)
             elif node.op in ("call_function", "call_method"):
+                if not node.users:
+                    continue
                 self.env[node.name] = self._call(node)
             elif node.op == "output":
                 flattened = self._flatten_outputs([self._resolve(node.args[0])])
@@ -535,6 +1126,10 @@ class _Converter:
                 )
             else:  # pragma: no cover - Graph.lint rejects other kinds
                 raise UnsupportedOperatorError(f"unsupported node kind {node.op!r}")
+        return outputs
+
+    def convert(self) -> Any:
+        outputs = self._convert_body_values()
 
         graph_outputs = []
         seen: set[str] = set()
@@ -768,6 +1363,26 @@ def export(
 def is_supported(target: Any) -> bool:
     """Whether a captured ``call_function`` target has an ONNX lowering."""
 
+    from .._higher_order_ops.cond import CondOp, cond
+    from .._higher_order_ops.scan import ScanOp, scan
+    from .._higher_order_ops.while_loop import (
+        WhileLoopOp,
+        WhileLoopStackOutputOp,
+        while_loop,
+    )
+    from ..graph.control_flow import (
+        WhileLoopOp as _CFWhileLoopOp,
+        while_loop as _cf_while_loop,
+    )
+
+    if (
+        isinstance(
+            target,
+            (CondOp, WhileLoopOp, WhileLoopStackOutputOp, ScanOp, _CFWhileLoopOp),
+        )
+        or target in (cond, while_loop, scan, _cf_while_loop)
+    ):
+        return True
     module = getattr(target, "__module__", "") or ""
     name = getattr(target, "__qualname__", "") or getattr(target, "__name__", "")
     return lookup_function_handler(module, name.rsplit(".", 1)[-1]) is not None

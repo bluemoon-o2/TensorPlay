@@ -10,9 +10,42 @@ from __future__ import annotations
 from typing import Any, Callable
 
 import numpy as np
-from onnx import GraphProto, ModelProto, helper, numpy_helper
+from onnx import AttributeProto, GraphProto, ModelProto, helper, numpy_helper
 
 __all__ = ["optimize", "constant_folding", "eliminate_identity", "eliminate_dead_nodes"]
+
+
+def _iter_subgraphs(node: Any):
+    """Yield every nested ``GraphProto`` attached to ``node``'s attributes."""
+
+    for attr in node.attribute:
+        if attr.type == AttributeProto.GRAPH and attr.HasField("g"):
+            yield attr.g
+        elif attr.type == AttributeProto.GRAPHS:
+            yield from attr.graphs
+
+
+def _subgraph_external_refs(graph: GraphProto) -> set[str]:
+    """Return value names referenced by ``graph`` (or nested subgraphs) from outer scope."""
+
+    defined: set[str] = {v.name for v in graph.input}
+    defined |= {init.name for init in graph.initializer}
+    refs: set[str] = set()
+    for node in graph.node:
+        for name in node.input:
+            if name and name not in defined:
+                refs.add(name)
+        for sub in _iter_subgraphs(node):
+            for ext in _subgraph_external_refs(sub):
+                if ext and ext not in defined:
+                    refs.add(ext)
+        for name in node.output:
+            if name:
+                defined.add(name)
+    for out in graph.output:
+        if out.name and out.name not in defined:
+            refs.add(out.name)
+    return refs
 
 
 # ---------------------------------------------------------------------------
@@ -114,6 +147,8 @@ def constant_folding(graph: GraphProto) -> int:
     kept: list[Any] = []
     folded = 0
     for node in graph.node:
+        for sub in _iter_subgraphs(node):
+            folded += constant_folding(sub)
         if node.op_type == "Constant" and not node.input:
             attrs = _attrs(node)
             value = attrs.get("value")
@@ -165,12 +200,19 @@ def eliminate_identity(graph: GraphProto) -> int:
     initializers = {initializer.name for initializer in graph.initializer}
     removed = 0
 
+    for node in graph.node:
+        for sub in _iter_subgraphs(node):
+            removed += eliminate_identity(sub)
+
     while True:
         producers: dict[str, Any] = {}
         use_count: dict[str, int] = {}
         for node in graph.node:
             for name in node.input:
                 use_count[name] = use_count.get(name, 0) + 1
+            for sub in _iter_subgraphs(node):
+                for ext in _subgraph_external_refs(sub):
+                    use_count[ext] = use_count.get(ext, 0) + 1
             for name in node.output:
                 producers[name] = node
         for name in graph_outputs:
@@ -204,21 +246,36 @@ def eliminate_identity(graph: GraphProto) -> int:
         removed += 1
 
 
-def _rename_value(graph: GraphProto, old: str, new: str) -> None:
+def _rename_value(graph: GraphProto, old: str, new: str, *, _nested: bool = False) -> None:
+    if _nested:
+        # Stop descending if the subgraph shadows ``old`` locally.
+        local_defs = {v.name for v in graph.input} | {i.name for i in graph.initializer}
+        for node in graph.node:
+            local_defs.update(o for o in node.output if o)
+        if old in local_defs:
+            return
     for node in graph.node:
         for index, name in enumerate(node.input):
             if name == old:
                 node.input[index] = new
-        for index, name in enumerate(node.output):
-            if name == old:
-                node.output[index] = new
-    for collection in (graph.input, graph.output, graph.value_info):
-        for value in collection:
+        for sub in _iter_subgraphs(node):
+            _rename_value(sub, old, new, _nested=True)
+        if not _nested:
+            for index, name in enumerate(node.output):
+                if name == old:
+                    node.output[index] = new
+    if not _nested:
+        for collection in (graph.input, graph.output, graph.value_info):
+            for value in collection:
+                if value.name == old:
+                    value.name = new
+        for initializer in graph.initializer:
+            if initializer.name == old:
+                initializer.name = new
+    else:
+        for value in graph.output:
             if value.name == old:
                 value.name = new
-    for initializer in graph.initializer:
-        if initializer.name == old:
-            initializer.name = new
 
 
 # ---------------------------------------------------------------------------
@@ -247,13 +304,25 @@ def eliminate_dead_nodes(graph: GraphProto) -> int:
             if source and source not in live_values:
                 live_values.add(source)
                 pending.append(source)
+        for sub in _iter_subgraphs(node):
+            for ext in _subgraph_external_refs(sub):
+                if ext and ext not in live_values:
+                    live_values.add(ext)
+                    pending.append(ext)
 
     kept = [node for node in graph.node if id(node) in live_nodes]
     removed = len(graph.node) - len(kept)
     del graph.node[:]
     graph.node.extend(kept)
 
+    for node in graph.node:
+        for sub in _iter_subgraphs(node):
+            removed += eliminate_dead_nodes(sub)
+
     used = {name for node in graph.node for name in node.input if name}
+    for node in graph.node:
+        for sub in _iter_subgraphs(node):
+            used |= _subgraph_external_refs(sub)
     used |= {value.name for value in graph.output}
     initializers = [item for item in graph.initializer if item.name in used]
     removed += len(graph.initializer) - len(initializers)
