@@ -57,6 +57,14 @@ class DefaultStager(AsyncStager):
         return bool(getattr(self, "_synchronize_after_execute", True))
 
     def stage(self, state_dict: dict[str, Any], **kwargs: Any) -> dict[str, Any] | Future[dict[str, Any]]:
+        if (
+            self._staging_stream is not None
+            and callable(getattr(self._staging_stream, "wait_stream", None))
+            and tp.cuda.is_available()
+        ):
+            # Order the staging stream behind the calling thread's current CUDA
+            # stream before launching D2H copies on a background worker thread.
+            self._staging_stream.wait_stream(tp.cuda.current_stream())
         if self._staging_executor is None:
             return self._stage(state_dict, **kwargs)
         self._staging_future = self._staging_executor.submit(
@@ -90,7 +98,13 @@ class DefaultStager(AsyncStager):
             else:
                 tp.cuda.synchronize()
             return state_dict
-        return self._stager.stage(state_dict, non_blocking=False, **kwargs)
+        context = (
+            self._staging_stream
+            if self._staging_stream is not None
+            else nullcontext()
+        )
+        with context:
+            return self._stager.stage(state_dict, non_blocking=False, **kwargs)
 
     def close(self) -> None:
         self.synchronize_staging()

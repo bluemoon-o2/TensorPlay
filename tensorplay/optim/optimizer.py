@@ -530,7 +530,7 @@ class Optimizer:
         
         # Validate state_dict
         groups = self.param_groups
-        # ``params`` lists in place below.  TensorPlay tensors support the
+        # Deepcopy saved groups because ``params`` entries are updated in place below.
         saved_groups = copy.deepcopy(state_dict['param_groups'])
 
         if len(groups) != len(saved_groups):
@@ -549,30 +549,31 @@ class Optimizer:
             )
         )
 
-        def _cast(param, value, param_id=None, key=None):
+        def _cast(param, value, param_id=None, param_groups=None, key=None):
             if isinstance(value, tp.Tensor):
-                if key == "step":
-                    capturable = False
-                    fused = False
-                    for group in state_dict["param_groups"]:
-                        if param_id in group["params"]:
-                            capturable = group.get("capturable", False)
-                            fused = group.get("fused", False)
-                            break
-                    if capturable or fused:
-                        return value.to(dtype=tp.float32, device=param.device)
-                    return value
-                if param.is_floating_point():
-                    return value.to(dtype=param.dtype, device=param.device)
-                return value.to(device=param.device)
+                return Optimizer._process_value_according_to_param_policy(
+                    param, value, param_id, param_groups, key=key
+                )
             if isinstance(value, dict):
                 return {
-                    k: _cast(param, v, param_id=param_id, key=k)
+                    k: _cast(
+                        param,
+                        v,
+                        param_id=param_id,
+                        param_groups=param_groups,
+                        key=k,
+                    )
                     for k, v in value.items()
                 }
             if isinstance(value, Iterable) and not isinstance(value, (str, bytes)):
                 return type(value)(
-                    _cast(param, v, param_id=param_id) for v in value
+                    _cast(
+                        param,
+                        v,
+                        param_id=param_id,
+                        param_groups=param_groups,
+                    )
+                    for v in value
                 )
             return value
 
@@ -582,7 +583,10 @@ class Optimizer:
             if p_id in id_map:
                 param = id_map[p_id]
                 new_state[param] = _cast(
-                    param, s, param_id=p_id
+                    param,
+                    s,
+                    param_id=p_id,
+                    param_groups=state_dict['param_groups'],
                 )
             else:
                 new_state[p_id] = s
@@ -709,11 +713,22 @@ class Optimizer:
                 break
         if key == 'step':
             if capturable or fused:
-                return value.to(dtype=tp.float32, device=param.device)
-            return value
-        if param.is_floating_point():
-            return value.to(dtype=param.dtype, device=param.device)
-        return value.to(device=param.device)
+                result = value.to(dtype=tp.float32, device=param.device)
+            else:
+                result = value
+        elif param.is_floating_point():
+            result = value.to(dtype=param.dtype, device=param.device)
+        else:
+            result = value.to(device=param.device)
+        # Clone when the cast did not allocate fresh storage so loading an
+        # in-process state_dict never aliases live optimizer state buffers.
+        if result is value or (
+            result.device == value.device
+            and result.numel() > 0
+            and result.data_ptr() == value.data_ptr()
+        ):
+            result = result.clone()
+        return result
 
     def _patch_step_function(self):
         self._zero_grad_profile_name = (

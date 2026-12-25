@@ -311,6 +311,7 @@ def chunk_cat(tensors: Sequence[Any], dim: int, num_chunks: int, out: Any = None
     return out
 
 
+@tp.no_grad()
 def _get_param_all_gather_inputs(fsdp_params: Sequence[Any]) -> list[Any]:
     def use_foreach_copy(param: Any) -> bool:
         local = param._sharded_local_tensor()
@@ -358,6 +359,7 @@ def _get_param_all_gather_inputs(fsdp_params: Sequence[Any]) -> list[Any]:
     return param_all_gather_inputs
 
 
+@tp.no_grad()
 def foreach_all_gather(fsdp_params: Sequence[Any], group: Any, async_op: bool, all_gather_copy_in_stream: Any, all_gather_stream: Any, device: Any, all_gather_comm: AllGather | None = None) -> AllGatherResult:
     comm = all_gather_comm or DefaultAllGather()
     current_stream = _current_stream(device)
@@ -415,6 +417,7 @@ def foreach_all_gather(fsdp_params: Sequence[Any], group: Any, async_op: bool, a
     )
 
 
+@tp.no_grad()
 def foreach_all_gather_copy_out(all_gather_result: AllGatherResult, fsdp_params: Sequence[Any], group: Any) -> None:
     _wait_event(all_gather_result.event, _current_stream(all_gather_result.output.device))
     all_gather_result.wait()
@@ -473,13 +476,20 @@ def foreach_all_gather_copy_out(all_gather_result: AllGatherResult, fsdp_params:
             post_shape = getattr(param, "_post_forward_shape", None)
             if post_data is not None and post_shape is not None:
                 padded_size = list(int(size) for size in post_shape)
-                other_numel = math.prod(
-                    size for index, size in enumerate(padded_size) if index != shard_dim
+                norm_dim = (
+                    shard_dim + len(padded_size) if shard_dim < 0 else shard_dim
                 )
-                padded_size[shard_dim] = int(post_data.numel()) // max(other_numel, 1)
+                other_numel = math.prod(
+                    size for index, size in enumerate(padded_size) if index != norm_dim
+                )
+                padded_size[norm_dim] = int(post_data.numel()) // max(other_numel, 1)
                 padded_size = tuple(padded_size)
         if not padded_size:
             raise ValueError("all-gather parameter shape metadata is missing")
+        if shard_dim < 0:
+            shard_dim += len(padded_size)
+        if shard_dim < 0 or shard_dim >= len(padded_size):
+            raise ValueError("shard dimension is outside the parameter")
         pre_size = list(padded_size)
         pre_size[0] *= world_size
         post_size = list(padded_size)
@@ -494,6 +504,7 @@ def foreach_all_gather_copy_out(all_gather_result: AllGatherResult, fsdp_params:
                 )
 
 
+@tp.no_grad()
 def foreach_reduce(
     fsdp_params: Sequence[Any],
     unsharded_grads: list[Any],

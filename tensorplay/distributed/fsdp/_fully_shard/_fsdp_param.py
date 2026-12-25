@@ -939,45 +939,37 @@ class FSDPParam:
         if count <= 1:
             return gathered
         gathered = gathered.reshape(-1)
-        shard_dim = int(self._placement.dim)
         width = int(gathered.numel()) // count
         padded_size = tuple(int(value) for value in self.padded_sharded_param_size)
+        if (
+            self._state == ShardedState.SHARDED_POST_FORWARD
+            and self._sharded_post_forward_param_data is not None
+            and getattr(self, "_post_forward_shape", None) is not None
+        ):
+            shard_dim = int(self._placement.dim)
+            if shard_dim < 0:
+                shard_dim += len(self._post_forward_shape)
+            post_padded = list(int(size) for size in self._post_forward_shape)
+            other_numel = math.prod(
+                size for index, size in enumerate(post_padded) if index != shard_dim
+            )
+            post_padded[shard_dim] = (
+                int(self._sharded_post_forward_param_data.numel())
+                // max(other_numel, 1)
+            )
+            padded_size = tuple(post_padded)
         if math.prod(padded_size) != width:
             raise RuntimeError("all-gather slot does not match the padded shard")
         local = self._sharded_local_tensor()
-        if getattr(local, "dtype", None) != getattr(gathered, "dtype", None):
-            local = local.to(dtype=gathered.dtype)
         if int(local.numel()) > width:
             raise RuntimeError("local shard is larger than the all-gather slot")
-        if shard_dim == 0:
-            # all_gather already placed this rank's shard in slot `rank`, so
-            # when dtypes match there is no need to allocate and cat a fresh
-            # copy of the entire unsharded parameter on every unshard.
-            return gathered.detach()
-        local_shape = tuple(int(value) for value in local.shape)
-        if local_shape != padded_size:
-            if any(
-                left != right
-                for index, (left, right) in enumerate(zip(local_shape, padded_size))
-                if index != shard_dim
-            ) or local_shape[shard_dim] > padded_size[shard_dim]:
-                raise RuntimeError("local shard shape does not match the padded shard")
-            padding_shape = list(local_shape)
-            padding_shape[shard_dim] = padded_size[shard_dim] - local_shape[shard_dim]
-            local = tp.cat((local, local.new_zeros(tuple(padding_shape))), dim=shard_dim)
-        pieces = [
-            gathered.narrow(0, index * width, width).detach().view(padded_size)
-            for index in range(count)
-        ]
-        rank = int(mesh_info.mesh.get_local_rank(mesh_dim))
-        # The local piece must enter the gathered result detached: keeping it
-        # graph-connected would let backward deposit a raw, un-reduced slice
-        # of the unsharded gradient straight onto the sharded parameter,
-        # bypassing (and corrupting) the reduce-scatter that owns gradient
-        # reduction.  The unsharded gradient is captured by the registered
-        # hook and reduced centrally instead.
-        pieces[rank] = local.detach()
-        return tp.cat(tuple(pieces), dim=shard_dim)
+        # foreach_all_gather_copy_out already writes the final unsharded layout
+        # into param.all_gather_outputs for both Shard(0) and Shard(dim != 0).
+        # Returning the gathered buffer detached keeps backward gradients routed
+        # through the registered unsharded-param hook and centralized
+        # reduce-scatter instead of writing raw slices directly into the local
+        # shard.
+        return gathered.detach()
 
     def _clear_full_gradient_hook(self) -> None:
         handles = getattr(self, "_full_gradient_hook_handles", None)

@@ -2130,70 +2130,6 @@ def device_supports_fp64(device: tp.device | None) -> bool:
     return True
 
 
-#: The operations that move data between the ranks of a group, and whose value
-#: is therefore the same on every rank rather than computed on one.  A candidate
-#: that performs one of these is a candidate whose time says nothing about how
-#: it will run in a program -- the time is the group's, not the kernel's -- so
-#: it is recognised rather than measured.
-#:
-#: Named by the function a graph node's target carries, which is how both
-#: callers reach this: one asks the target for its name, the other for its
-#: printed form.  Setup and query calls are not here: they are not part of what
-#: a kernel computes, so how long they take says nothing about a candidate.
-COLLECTIVE_OPS = OrderedSet(
-    (
-        "all_gather",
-        "all_gather_into_tensor",
-        "all_gather_object",
-        "all_reduce",
-        "all_to_all",
-        "all_to_all_single",
-        "barrier",
-        "batch_isend_irecv",
-        "broadcast",
-        "broadcast_object_list",
-        "gather",
-        "gather_into_tensor",
-        "gather_object",
-        "irecv",
-        "isend",
-        "recv",
-        "recv_object_list",
-        "reduce_scatter",
-        "reduce_scatter_tensor",
-        "scatter",
-        "scatter_object_list",
-        "send",
-        "send_object_list",
-    )
-)
-
-
-def is_collective_op(op_name: Any) -> bool:
-    """Whether an operation is one whose value is shared across the ranks.
-
-    Takes whatever a caller happens to be holding: the target itself, its name,
-    or its printed form.  A printed target reads as ``<function all_reduce at
-    0x...>``, so the name is taken out of that rather than compared whole --
-    otherwise the comparison would be against an address and never match.
-    """
-
-    if op_name is None:
-        return False
-    if not isinstance(op_name, str):
-        name = getattr(op_name, "__name__", None)
-        if name is None:
-            return False
-    else:
-        name = op_name
-        if name.startswith("<") and " " in name:
-            # A printed target: "<function all_reduce at 0x...>" -> all_reduce
-            parts = name.split()
-            if len(parts) >= 2 and parts[1] != "at":
-                name = parts[1]
-            else:
-                return False
-    return name in COLLECTIVE_OPS
 class _Counter(int):
     """A number that can be asked to count.
 
@@ -2969,12 +2905,50 @@ def apply_subprocess_env(extra_env: Mapping[str, str | None] | None) -> None:
             os.environ[key] = value
 
 
-#: The operations that move data between ranks, by the name this project
-#: gives them.  Written out rather than derived, because which operations
-#: count as moving data between ranks is a fact about the program, not about
-#: what any of them is implemented with.
+#: The operations that wait on an asynchronous collective transfer.
+WAIT_OPS = OrderedSet(
+    [
+        "wait_tensor",
+        "tp.wait_tensor",
+        "tp.wait_tensor.default",
+        "tp_collectives::wait_tensor",
+        "tp_collectives.wait_tensor",
+        "tp_collectives.wait_tensor.default",
+    ]
+)
+
+#: The operations that move data between ranks (or synchronize on such
+#: transfers), across qualified, overloaded, custom-op, and bare spellings.
 COLLECTIVE_OPS = OrderedSet(
     [
+        "all_gather",
+        "all_gather_async",
+        "all_gather_into_tensor",
+        "all_gather_object",
+        "all_reduce",
+        "all_reduce_async",
+        "all_to_all",
+        "all_to_all_single",
+        "barrier",
+        "batch_isend_irecv",
+        "batch_p2p_ops",
+        "broadcast",
+        "broadcast_object_list",
+        "gather",
+        "gather_into_tensor",
+        "gather_object",
+        "irecv",
+        "isend",
+        "recv",
+        "recv_object_list",
+        "reduce_scatter",
+        "reduce_scatter_async",
+        "reduce_scatter_tensor",
+        "scatter",
+        "scatter_object_list",
+        "send",
+        "send_object_list",
+        "wait_tensor",
         "tp.all_reduce.default",
         "tp.all_reduce_.default",
         "tp.all_gather_into_tensor.default",
@@ -2983,46 +2957,109 @@ COLLECTIVE_OPS = OrderedSet(
         "tp.isend.default",
         "tp.irecv.default",
         "tp.batch_p2p_ops.default",
+        "tp.wait_tensor.default",
+        "tp_collectives::all_reduce",
+        "tp_collectives::all_reduce_async",
+        "tp_collectives::all_gather",
+        "tp_collectives::all_gather_async",
+        "tp_collectives::reduce_scatter",
+        "tp_collectives::reduce_scatter_async",
+        "tp_collectives::wait_tensor",
+        "tp_collectives.all_reduce",
         "tp_collectives.all_reduce.default",
+        "tp_collectives.all_reduce_async",
+        "tp_collectives.all_reduce_async.default",
+        "tp_collectives.all_gather",
         "tp_collectives.all_gather.default",
+        "tp_collectives.all_gather_async",
+        "tp_collectives.all_gather_async.default",
+        "tp_collectives.reduce_scatter",
         "tp_collectives.reduce_scatter.default",
+        "tp_collectives.reduce_scatter_async",
+        "tp_collectives.reduce_scatter_async.default",
+        "tp_collectives.wait_tensor",
+        "tp_collectives.wait_tensor.default",
     ]
 )
 
 
-def is_collective_op(op_name: str) -> bool:
-    """Whether an operation, by name, moves data between ranks."""
-    return op_name in COLLECTIVE_OPS
+def _normalize_collective_op_name(op_name: Any) -> str | None:
+    """Extract a canonical operation name from a string, callable, or repr."""
+    if op_name is None:
+        return None
+    if not isinstance(op_name, str):
+        name_attr = getattr(op_name, "name", None)
+        if callable(name_attr):
+            name = name_attr()
+        else:
+            name = getattr(op_name, "__name__", None)
+        if not isinstance(name, str):
+            return None
+    else:
+        name = op_name
+        if name.startswith("<") and " " in name:
+            # Printed target forms such as "<function all_reduce at 0x...>" or
+            # "<custom_op tp_collectives::all_gather_async>".
+            parts = name.split()
+            if len(parts) >= 2 and parts[1] != "at":
+                name = parts[1].rstrip(">")
+            else:
+                return None
+    if name.startswith("tp.ops."):
+        name = name[len("tp.ops.") :]
+    return name
+
+
+def is_wait_op(op_name: Any) -> bool:
+    """Whether an operation, by name or target, is a collective wait."""
+    name = _normalize_collective_op_name(op_name)
+    return name is not None and name in WAIT_OPS
+
+
+def is_collective_op(op_name: Any) -> bool:
+    """Whether an operation, by name or target, moves data between ranks."""
+    name = _normalize_collective_op_name(op_name)
+    return name is not None and name in COLLECTIVE_OPS
 
 
 def is_wait(node: Any) -> bool:
-    """Whether a value is a wait: a thing to be waited on rather than done.
+    """Whether a node represents a collective wait operation.
 
-    A wait is not a collective even though it is written like one and
-    happens next to one, which is why it is asked about separately.
-    """
-    from . import ir
-
-    return type(node) is ir._WaitKernel
-
-
-def is_collective(node: Any, op: Any = None) -> bool:
-    """Whether a value is a collective, optionally of one particular kind.
-
-    A collective is a kernel that moves data between ranks.  It is not any
-    value that mentions a group: a wait mentions one and moves nothing, and
-    a fallback that happens to have been given a collective's name is
-    decided by what it actually is rather than by what it is called.
+    A wait is not treated as a collective launch by ``is_collective``, so
+    scheduling and communication passes can raise collectives and sink waits
+    independently.
     """
     if node is None:
         return False
     from . import ir
 
-    return (
-        isinstance(node, ir._CollectiveKernel)
-        and not isinstance(node, ir._WaitKernel)
-        and (op is None or node.op_overload is op)
-    )
+    if type(node) is ir._WaitKernel:
+        return True
+    if isinstance(node, ir.FallbackKernel):
+        op_overload = getattr(node, "op_overload", None)
+        kernel_name = getattr(node, "python_kernel_name", None)
+        return is_wait_op(op_overload) or is_wait_op(kernel_name)
+    return False
+
+
+def is_collective(node: Any, op: Any = None) -> bool:
+    """Whether a node is a collective launch, optionally matching ``op``.
+
+    Recognizes both dedicated collective IR kernels and custom collective
+    fallback kernels while excluding wait nodes.
+    """
+    if node is None or is_wait(node):
+        return False
+    from . import ir
+
+    if isinstance(node, ir._CollectiveKernel):
+        return op is None or node.op_overload is op
+    if isinstance(node, ir.FallbackKernel):
+        op_overload = getattr(node, "op_overload", None)
+        kernel_name = getattr(node, "python_kernel_name", None)
+        if is_collective_op(op_overload) or is_collective_op(kernel_name):
+            return op is None or op_overload is op
+    return False
 
 
 def contains_collective(snode: Any, filter_fn: Any = None) -> bool:
