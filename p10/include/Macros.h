@@ -1,8 +1,9 @@
 #pragma once
 
-// Hardware wave width.  The build sets it to 64 for the Iluvatar backend and
-// leaves it at the CUDA default otherwise; the kernels that hard-code a
-// shuffle width use it so the same source tree covers both.
+// Hardware wave width.  The build sets it to 64 for 64-lane wavefront backends
+// (MetaX and Iluvatar) and leaves it at the 32-lane default otherwise; the
+// kernels that hard-code a shuffle width use it so the same source tree covers
+// both.
 #ifndef TP_WARP_SIZE
     #define TP_WARP_SIZE 32
 #endif

@@ -35,7 +35,7 @@ constexpr int kDefaultValuesPerThread = 4;
 constexpr int kMaxCachedReduceDevices = 64;
 // Bump when the header-only launch path changes; this also keeps generated
 // CUDA objects from silently reusing an older reduction implementation.
-constexpr int kReductionEngineRevision = 17;
+constexpr int kReductionEngineRevision = 18;
 
 // Load width of one reduction unit: 16-bit elements take eight per
 // instruction (one 16B vector), wider elements four.  The width is a property
@@ -1444,15 +1444,23 @@ inline constexpr int kReduceMinBlocks = sizeof(AccT) > 8 ? 2 : 4;
 template <typename InputT, typename AccT, typename OutputT, typename Ops,
           int ValuesPerThread, int InputVecSize, typename SecondOutputT = OutputT,
           bool Generic = false>
+#if defined(USE_METAX)
+__global__ void __launch_bounds__(kMaxReduceThreads)
+#else
 __global__ void __launch_bounds__(kMaxReduceThreads, kReduceMinBlocks<AccT>)
+#endif
 reduce_kernel(ReduceOp<InputT, AccT, OutputT, Ops, ValuesPerThread,
                     InputVecSize, SecondOutputT> op) {
     op.template run<1, Generic>();
 }
 
 template <int OutputVecSize, typename Reduction>
+#if defined(USE_METAX)
+__global__ void __launch_bounds__(kMaxReduceThreads / OutputVecSize)
+#else
 __global__ void __launch_bounds__(kMaxReduceThreads / OutputVecSize,
                                   kReduceMinBlocks<typename Reduction::acc_type>)
+#endif
 reduce_output_kernel(Reduction op) {
     op.template run<OutputVecSize>();
 }

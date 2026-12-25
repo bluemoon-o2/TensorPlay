@@ -42,10 +42,9 @@
 namespace tensorplay {
 namespace cuda {
 
-#if defined(USE_COREX) || defined(__ILUVATAR__)
-// 64-lane wavefront architecture: 256 threads (4 waves) per block and 4 bytes
-// per lane (256-byte coalesced wave transaction) maximize HBM throughput while
-// avoiding wide-packet register pressure and redundant vector instantiations.
+#if defined(USE_COREX) || defined(__ILUVATAR__) || defined(USE_METAX)
+// 64-lane wavefront architectures: 256 threads (4 waves) per block match the
+// 4-warp latency-hiding balance of 32-lane GPUs across 4-SIMD CUs.
 constexpr uint32_t kLoopNumThreads = 256;
 constexpr int kLoopThreadWorkSize = 4;
 #else

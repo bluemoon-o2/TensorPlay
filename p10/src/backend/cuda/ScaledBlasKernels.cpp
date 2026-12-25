@@ -71,7 +71,14 @@ DeviceComputeCapability current_device_cc(int device) {
 }
 
 bool supports_native_fp8(DeviceComputeCapability cc) {
+#if defined(TP_METAX_IS_HPCC)
+    // HPCC cu-bridge reports major=8 minor=0 even on FP8-capable Mars X203
+    // hardware; allow heuristic lookup and fall back cleanly when unsupported.
+    (void)cc;
+    return true;
+#else
     return cc.major > 8 || (cc.major == 8 && cc.minor >= 9);
+#endif
 }
 
 void* scaled_gemm_workspace(int device, size_t bytes) {

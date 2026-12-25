@@ -64,20 +64,20 @@ __global__ void conv2d_grad_bias_reduce_kernel(
         }
     }
 
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
+    for (int offset = TP_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        value += __shfl_down_sync(TP_WARP_MASK, value, offset, TP_WARP_SIZE);
     }
     __shared__ AccT warp_values[32];
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x % TP_WARP_SIZE;
+    const int warp = threadIdx.x / TP_WARP_SIZE;
     if (lane == 0) warp_values[warp] = value;
     __syncthreads();
 
     if (warp == 0) {
-        const int warp_count = (blockDim.x + 31) / 32;
+        const int warp_count = (blockDim.x + TP_WARP_SIZE - 1) / TP_WARP_SIZE;
         value = lane < warp_count ? warp_values[lane] : AccT(0);
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
+        for (int offset = TP_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+            value += __shfl_down_sync(TP_WARP_MASK, value, offset, TP_WARP_SIZE);
         }
         if (lane == 0) grad_bias[channel] = static_cast<OutputT>(value);
     }
@@ -110,20 +110,20 @@ __global__ void conv2d_grad_bias_vec_half_kernel(
         }
     }
 
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
+    for (int offset = TP_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        value += __shfl_down_sync(TP_WARP_MASK, value, offset, TP_WARP_SIZE);
     }
     __shared__ float warp_values[32];
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x % TP_WARP_SIZE;
+    const int warp = threadIdx.x / TP_WARP_SIZE;
     if (lane == 0) warp_values[warp] = value;
     __syncthreads();
 
     if (warp == 0) {
-        const int warp_count = (blockDim.x + 31) / 32;
+        const int warp_count = (blockDim.x + TP_WARP_SIZE - 1) / TP_WARP_SIZE;
         value = lane < warp_count ? warp_values[lane] : 0.0f;
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
+        for (int offset = TP_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+            value += __shfl_down_sync(TP_WARP_MASK, value, offset, TP_WARP_SIZE);
         }
         if (lane == 0) grad_bias[channel] = static_cast<OutputT>(value);
     }
@@ -152,20 +152,20 @@ __global__ void conv2d_grad_bias_half2_kernel(
         }
     }
 
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
+    for (int offset = TP_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        value += __shfl_down_sync(TP_WARP_MASK, value, offset, TP_WARP_SIZE);
     }
     __shared__ float warp_values[32];
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x % TP_WARP_SIZE;
+    const int warp = threadIdx.x / TP_WARP_SIZE;
     if (lane == 0) warp_values[warp] = value;
     __syncthreads();
 
     if (warp == 0) {
-        const int warp_count = (blockDim.x + 31) / 32;
+        const int warp_count = (blockDim.x + TP_WARP_SIZE - 1) / TP_WARP_SIZE;
         value = lane < warp_count ? warp_values[lane] : 0.0f;
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
+        for (int offset = TP_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+            value += __shfl_down_sync(TP_WARP_MASK, value, offset, TP_WARP_SIZE);
         }
         if (lane == 0) grad_bias[channel] = static_cast<OutputT>(value);
     }
@@ -192,20 +192,20 @@ __global__ void conv2d_grad_bias_strided_kernel(
             n * stride_n + channel * stride_c + h * stride_h + w * stride_w]);
     }
 
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
+    for (int offset = TP_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        value += __shfl_down_sync(TP_WARP_MASK, value, offset, TP_WARP_SIZE);
     }
     __shared__ AccT warp_values[32];
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x % TP_WARP_SIZE;
+    const int warp = threadIdx.x / TP_WARP_SIZE;
     if (lane == 0) warp_values[warp] = value;
     __syncthreads();
 
     if (warp == 0) {
-        const int warp_count = (blockDim.x + 31) / 32;
+        const int warp_count = (blockDim.x + TP_WARP_SIZE - 1) / TP_WARP_SIZE;
         value = lane < warp_count ? warp_values[lane] : AccT(0);
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
+        for (int offset = TP_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+            value += __shfl_down_sync(TP_WARP_MASK, value, offset, TP_WARP_SIZE);
         }
         if (lane == 0) grad_bias[channel] = static_cast<OutputT>(value);
     }

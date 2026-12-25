@@ -206,11 +206,12 @@ std::shared_ptr<CachedFilterDesc> get_cached_filter_desc(const Tensor& t) {
 std::shared_ptr<CachedConvDesc> get_cached_conv_desc(
     int pad_h, int pad_w, int str_h, int str_w, int dil_h, int dil_w,
     int groups, DType dtype) {
+    const bool allow_tf32 = tensorplay::globalContext().allowTF32CuDNN();
     std::string key = std::to_string(static_cast<int>(dtype)) + ":" +
         std::to_string(pad_h) + ":" + std::to_string(pad_w) + ":" +
         std::to_string(str_h) + ":" + std::to_string(str_w) + ":" +
         std::to_string(dil_h) + ":" + std::to_string(dil_w) + ":" +
-        std::to_string(groups);
+        std::to_string(groups) + ":" + (allow_tf32 ? "1" : "0");
     std::lock_guard<std::mutex> lock(g_conv_desc_cache_mutex);
     auto it = g_conv_desc_cache.find(key);
     if (it != g_conv_desc_cache.end()) return it->second;
@@ -223,7 +224,7 @@ std::shared_ptr<CachedConvDesc> get_cached_conv_desc(
     // Same math-type policy as the per-call descriptor above.
     cudnnMathType_t math_type = CUDNN_DEFAULT_MATH;
     if (dtype == DType::Float16 || dtype == DType::BFloat16 ||
-        (dtype == DType::Float32 && tensorplay::globalContext().allowTF32CuDNN())) {
+        (dtype == DType::Float32 && allow_tf32)) {
         math_type = CUDNN_TENSOR_OP_MATH;
     }
     CUDNN_CHECK(cudnnSetConvolutionMathType(desc, math_type));

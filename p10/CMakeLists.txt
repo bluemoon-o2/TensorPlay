@@ -1517,7 +1517,7 @@ if(USE_METAX)
     # The mcdnn library serves the descriptor-style cuDNN API through the
     # compatibility headers; the graph-plan frontend has no counterpart, so
     # TP_HAS_CUDNN_FRONTEND stays off and the legacy convolution path runs.
-    target_compile_definitions(p10 PRIVATE USE_CUDA USE_CUDNN USE_METAX)
+    target_compile_definitions(p10 PRIVATE USE_CUDA USE_CUDNN USE_METAX TP_WARP_SIZE=64)
     if(USE_NCCL AND TP_MACA_HAS_CCL)
         target_compile_definitions(p10 PRIVATE USE_NCCL)
     endif()
