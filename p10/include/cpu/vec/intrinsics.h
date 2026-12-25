@@ -112,8 +112,8 @@
 // Runtime capability detection: used by the dispatch layer to select the
 // kernel compiled for the CPU's instruction set.
 // GCC/Clang expose __builtin_cpu_supports. MSVC has no such builtin, so the
-// same bits are read straight from CPUID/XGETBV there -- the route PyTorch's
-// bundled cpuinfo takes on Windows. Without this branch the dispatcher
+// same bits are read straight from CPUID/XGETBV on Windows. Without this
+// branch the dispatcher
 // reports DEFAULT on MSVC no matter what the hardware supports, and the
 // AVX2/AVX512 tier copies the build already produced are never selected.
 #if defined(_M_X86_)

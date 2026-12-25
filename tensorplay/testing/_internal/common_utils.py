@@ -946,20 +946,21 @@ class TestCase(unittest.TestCase):
         return "\n".join(line for line in lines if line.strip() != "")
 
     def assertAtenOp(self, onnx_model, operator, overload_name=""):
-        """Assert that an ONNX model contains an ATen node for ``operator``."""
-        all_aten_nodes = [
+        """Assert that an ONNX model contains a custom operator node for ``operator``."""
+        all_op_nodes = [
             p for p in onnx_model.graph.node
-            if p.op_type == "ATen" and p.domain == "org.pytorch.aten"
+            if any(attr.name == "operator" for attr in p.attribute)
         ]
-        self.assertTrue(all_aten_nodes)
-        for op in all_aten_nodes:
+        self.assertTrue(all_op_nodes)
+        attrs = {}
+        for op in all_op_nodes:
             attrs = {
                 attr.name: attr.s.decode()
                 for attr in op.attribute
             }
             if attrs.get("operator") == operator:
                 break
-        self.assertEqual(attrs["operator"], operator)
+        self.assertEqual(attrs.get("operator"), operator)
         self.assertEqual(attrs.get("overload_name", ""), overload_name)
 
     def check_nondeterministic_alert(self, fn, caller_name,

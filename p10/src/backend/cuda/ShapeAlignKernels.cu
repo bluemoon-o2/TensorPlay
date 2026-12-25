@@ -22,6 +22,14 @@
 namespace tensorplay {
 namespace cuda {
 
+constexpr int kRepeatMaxAxes = 16;
+
+struct RepeatAxes {
+    int64_t tstrides[kRepeatMaxAxes];
+    int64_t padded[kRepeatMaxAxes];
+    int64_t pstrides[kRepeatMaxAxes];
+};
+
 namespace {
 
 int64_t checked_repeat_extent(int64_t source, int64_t repeat) {
@@ -96,13 +104,6 @@ __device__ inline void store_run_chunk(VecT* dst, const VecT value) {
 // instead would put an allocation and a synchronous host-to-device copy in
 // front of every call, which on a bulk copy is worth several microseconds of
 // the wall time the kernel itself does not need.
-constexpr int kRepeatMaxAxes = 16;
-
-struct RepeatAxes {
-    int64_t tstrides[kRepeatMaxAxes];
-    int64_t padded[kRepeatMaxAxes];
-    int64_t pstrides[kRepeatMaxAxes];
-};
 
 // One block copies one chunk of one contiguous source run into the places that
 // run takes in the answer.  The run is a whole number of elements that the
@@ -327,9 +328,41 @@ Tensor repeat_cuda(const Tensor& self, const std::vector<int64_t>& repeats) {
         return out;
     }
 
-    // The per-element path indexes with the same three arrays, but it walks
-    // them once per element from inside a general kernel, so they stay in
-    // device memory there.
+    // Per-element path: ranks up to kRepeatMaxAxes pass the axis table by value
+    // as kernel parameters (graph-capture safe with no H2D copy); taller ranks
+    // stage the three arrays into an allocator-backed device tensor on the
+    // active stream.
+    if (out_nd <= kRepeatMaxAxes) {
+        RepeatAxes axes{};
+        for (int64_t i = 0; i < out_nd; ++i) {
+            axes.tstrides[i] = tstrides[i];
+            axes.padded[i] = padded[i];
+            axes.pstrides[i] = padded_strides[i];
+        }
+#define TP_REPEAT_CUDA_INLINE_CASE(ctype, name)                                         \
+    case DType::name: {                                                                  \
+        const ctype* source = sc.data_ptr<ctype>();                                      \
+        gpu_kernel_with_index(out, [=] GPU_LAMBDA(int64_t flat_index) -> ctype {        \
+            int64_t remainder = flat_index;                                              \
+            int64_t source_offset = 0;                                                   \
+            for (int64_t i = 0; i < out_nd; ++i) {                                       \
+                const int64_t coordinate = remainder / axes.tstrides[i];                 \
+                remainder %= axes.tstrides[i];                                           \
+                source_offset += (coordinate % axes.padded[i]) * axes.pstrides[i];       \
+            }                                                                             \
+            return source[source_offset];                                                \
+        });                                                                               \
+        break;                                                                            \
+    }
+        switch (self.dtype()) {
+            TENSORPLAY_FORALL_SCALAR_TYPES(TP_REPEAT_CUDA_INLINE_CASE)
+            TENSORPLAY_FORALL_QINT_TYPES(TP_REPEAT_CUDA_INLINE_CASE)
+            default: TP_THROW(TypeError, "repeat: unsupported dtype");
+        }
+#undef TP_REPEAT_CUDA_INLINE_CASE
+        return out;
+    }
+
     std::vector<int64_t> h_idx;
     h_idx.reserve(static_cast<size_t>(out_nd) * 3);
     h_idx.insert(h_idx.end(), tstrides.begin(), tstrides.end());
@@ -337,8 +370,15 @@ Tensor repeat_cuda(const Tensor& self, const std::vector<int64_t>& repeats) {
     h_idx.insert(h_idx.end(), padded_strides.begin(), padded_strides.end());
     Tensor idx_d = Tensor::empty({static_cast<int64_t>(h_idx.size())}, DType::Int64,
                                  self.device());
-    CUDA_CHECK(cudaMemcpy(idx_d.data_ptr<int64_t>(), h_idx.data(),
-                          h_idx.size() * sizeof(int64_t), cudaMemcpyHostToDevice));
+    auto current_stream = getCurrentCUDAStream();
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(current_stream.stream(), &cap_status));
+    TP_CHECK(cap_status == cudaStreamCaptureStatusNone,
+             "CUDA repeat with rank > 16 is not supported during CUDA graph capture");
+    CUDA_CHECK(cudaMemcpyAsync(idx_d.data_ptr<int64_t>(), h_idx.data(),
+                               h_idx.size() * sizeof(int64_t),
+                               cudaMemcpyHostToDevice, current_stream.stream()));
+    current_stream.synchronize();
     const int64_t* tstrides_d = idx_d.data_ptr<int64_t>();
     const int64_t* padded_d = tstrides_d + out_nd;
     const int64_t* pstrides_d = padded_d + out_nd;

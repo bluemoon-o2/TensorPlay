@@ -6,7 +6,7 @@ import tensorplay._C
 
 class _ClassNamespace(types.ModuleType):
     def __init__(self, name: str) -> None:
-        super().__init__("torch.classes" + name)
+        super().__init__("tensorplay.classes." + name)
         self.name = name
 
     def __getattr__(self, attr: str) -> Any:
@@ -20,7 +20,7 @@ class _Classes(types.ModuleType):
     __file__ = "_classes.py"
 
     def __init__(self) -> None:
-        super().__init__("torch.classes")
+        super().__init__("tensorplay.classes")
 
     def __getattr__(self, name: str) -> _ClassNamespace:
         namespace = _ClassNamespace(name)

@@ -307,15 +307,24 @@ Tensor quantized_linear_cuda(const Tensor& input, const Tensor& weight,
 
 namespace {
 
+constexpr int kQuantBinaryMaxInlineDims = 24;
+
+struct QuantBinaryStridesArg {
+    int rank = 0;
+    int64_t a_strides[kQuantBinaryMaxInlineDims];
+    int64_t b_strides[kQuantBinaryMaxInlineDims];
+    int64_t out_strides[kQuantBinaryMaxInlineDims];
+    const int64_t* ext_a_strides = nullptr;
+    const int64_t* ext_b_strides = nullptr;
+    const int64_t* ext_out_strides = nullptr;
+};
+
 __global__ void quantized_binary_kernel(
     int64_t numel,
     const int8_t* __restrict__ a,
     const int8_t* __restrict__ b,
     int8_t* __restrict__ out,
-    const int64_t* __restrict__ a_strides,
-    const int64_t* __restrict__ b_strides,
-    const int64_t* __restrict__ out_strides,
-    int rank,
+    QuantBinaryStridesArg strides,
     float a_scale, float a_zp,
     float b_scale, float b_zp,
     float inv_out_scale, float out_zp,
@@ -323,9 +332,14 @@ __global__ void quantized_binary_kernel(
     const int64_t flat = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (flat >= numel) return;
 
+    const int64_t* a_strides = strides.ext_a_strides ? strides.ext_a_strides : strides.a_strides;
+    const int64_t* b_strides = strides.ext_b_strides ? strides.ext_b_strides : strides.b_strides;
+    const int64_t* out_strides =
+        strides.ext_out_strides ? strides.ext_out_strides : strides.out_strides;
+
     int64_t rem = flat;
     int64_t ia = 0, ib = 0;
-    for (int d = 0; d < rank; ++d) {
+    for (int d = 0; d < strides.rank; ++d) {
         const int64_t coord = rem / out_strides[d];
         rem -= coord * out_strides[d];
         ia += coord * a_strides[d];
@@ -367,41 +381,66 @@ Tensor quantized_binary_cuda_impl(
                          static_cast<std::vector<int64_t>>(b.shape()));
     Tensor out = Tensor::empty(out_sizes, DType::QInt8, a.device());
 
+    const Tensor ac = a.is_contiguous() ? a : a.contiguous();
+    const Tensor bc = b.is_contiguous() ? b : b.contiguous();
+    const int64_t numel = out.numel();
+    if (numel == 0) {
+        out.impl()->set_quantizer(make_per_tensor_affine_quantizer(
+            out_scale, out_zero_point, DType::QInt8));
+        return out;
+    }
+
     // Broadcast strides pin singleton dimensions with a zero step, so one
     // flat index decomposition addresses both operands without materializing
     // an expanded copy.
-    const std::vector<int64_t> sa = broadcast_strides(a, out_sizes);
-    const std::vector<int64_t> sb = broadcast_strides(b, out_sizes);
+    const std::vector<int64_t> sa = broadcast_strides(ac, out_sizes);
+    const std::vector<int64_t> sb = broadcast_strides(bc, out_sizes);
     const std::vector<int64_t> so =
         SizesAndStrides::compute_contiguous_strides(out_sizes);
     const int rank = static_cast<int>(out_sizes.size());
 
-    Tensor strides_gpu = Tensor::empty(
-        {static_cast<int64_t>(rank) * 3}, DType::Int64, a.device());
-    int64_t* host = static_cast<int64_t*>(
-        malloc(sizeof(int64_t) * rank * 3));
-    for (int d = 0; d < rank; ++d) {
-        host[d] = sa[d];
-        host[rank + d] = sb[d];
-        host[2 * rank + d] = so[d];
+    const CUDAStream current_stream = getCurrentCUDAStream();
+    QuantBinaryStridesArg strides_arg{};
+    strides_arg.rank = rank;
+    Tensor strides_gpu;
+    if (rank <= kQuantBinaryMaxInlineDims) {
+        for (int d = 0; d < rank; ++d) {
+            strides_arg.a_strides[d] = sa[d];
+            strides_arg.b_strides[d] = sb[d];
+            strides_arg.out_strides[d] = so[d];
+        }
+    } else {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        checkCuda(cudaStreamIsCapturing(current_stream.stream(), &cap_status),
+                  "CUDA quantized binary cudaStreamIsCapturing");
+        TP_CHECK(cap_status == cudaStreamCaptureStatusNone,
+                 "CUDA quantized binary op with rank > 24 is not supported during CUDA graph capture");
+        strides_gpu = Tensor::empty(
+            {static_cast<int64_t>(rank) * 3}, DType::Int64, a.device());
+        std::vector<int64_t> host(static_cast<size_t>(rank) * 3);
+        for (int d = 0; d < rank; ++d) {
+            host[d] = sa[d];
+            host[rank + d] = sb[d];
+            host[2 * rank + d] = so[d];
+        }
+        checkCuda(cudaMemcpyAsync(strides_gpu.data_ptr<int64_t>(), host.data(),
+                                  host.size() * sizeof(int64_t),
+                                  cudaMemcpyHostToDevice,
+                                  current_stream.stream()),
+                  "CUDA quantized binary strides H2D copy");
+        current_stream.synchronize();
+        const int64_t* strides_ptr = strides_gpu.data_ptr<int64_t>();
+        strides_arg.ext_a_strides = strides_ptr;
+        strides_arg.ext_b_strides = strides_ptr + rank;
+        strides_arg.ext_out_strides = strides_ptr + 2 * rank;
     }
-    cudaMemcpy(strides_gpu.data_ptr<int64_t>(), host,
-               sizeof(int64_t) * rank * 3, cudaMemcpyHostToDevice);
-    free(host);
 
-    const Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    const Tensor bc = b.is_contiguous() ? b : b.contiguous();
-
-    const int64_t numel = out.numel();
     const int threads = 256;
     const int blocks = static_cast<int>((numel + threads - 1) / threads);
-    quantized_binary_kernel<<<blocks, threads, 0, getCurrentCUDAStream().stream()>>>(
+    quantized_binary_kernel<<<blocks, threads, 0, current_stream.stream()>>>(
         numel, ac.data_ptr<int8_t>(), bc.data_ptr<int8_t>(),
         out.data_ptr<int8_t>(),
-        strides_gpu.data_ptr<int64_t>(),
-        strides_gpu.data_ptr<int64_t>() + rank,
-        strides_gpu.data_ptr<int64_t>() + 2 * rank,
-        rank,
+        strides_arg,
         static_cast<float>(a_scale), static_cast<float>(a_zero_point),
         static_cast<float>(b_scale), static_cast<float>(b_zero_point),
         static_cast<float>(1.0 / out_scale),

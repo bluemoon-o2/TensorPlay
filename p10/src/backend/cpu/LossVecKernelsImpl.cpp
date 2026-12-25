@@ -1331,7 +1331,7 @@ std::tuple<double, double> nll_rows_typed(const T* input,
         rows, 512, [&](int64_t begin, int64_t end) -> double {
             double total = 0.0;
             // One element per row, and the rows are 2 KB apart, so the walk is
-            // a chain of cold lines.  ATen's NLL loop does exactly this with no
+            // a chain of cold lines.  The scalar NLL loop runs with no
             // software prefetch: the out-of-order window already keeps several
             // rows in flight, and a T0 hint 16 rows ahead only evicts the line
             // before it is wanted.

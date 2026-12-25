@@ -176,7 +176,7 @@ def _resolve_return_nodes(
         if qualname is not None:
             nodes_by_qualname.setdefault(qualname, node)
             # Track the final node emitted by each enclosing submodule prefix
-            # (e.g. "layer2" -> "layer2.3.relu_1") to match torchvision parity.
+            # (e.g. "layer2" -> "layer2.3.relu_1") so submodule keys resolve to their output.
             parts = qualname.split(".")
             for i in range(1, len(parts)):
                 last_node_by_prefix[".".join(parts[:i])] = node

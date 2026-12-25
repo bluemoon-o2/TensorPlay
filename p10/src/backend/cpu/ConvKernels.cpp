@@ -3134,10 +3134,13 @@ static void apply_fused_relu_inplace(Tensor& out) {
     });
 }
 
-static Tensor conv2d_cpu_impl(const Tensor& input_arg, const Tensor& weight_arg, const Tensor& bias, const std::vector<int64_t>& stride_arg, const std::vector<int64_t>& padding_arg, const std::vector<int64_t>& dilation_arg, int64_t groups, bool fused_relu) {
+static Tensor conv2d_cpu_impl(const Tensor& input_arg, const Tensor& weight_arg, const Tensor& bias_arg, const std::vector<int64_t>& stride_arg, const std::vector<int64_t>& padding_arg, const std::vector<int64_t>& dilation_arg, int64_t groups, bool fused_relu) {
     const bool use_cl = conv2d_use_channels_last(input_arg, weight_arg);
     Tensor input = contiguous_in(input_arg, use_cl);
     Tensor weight = weight_arg.contiguous();
+    Tensor bias = (bias_arg.defined() && bias_arg.numel() > 0 && !bias_arg.is_contiguous())
+                      ? bias_arg.contiguous()
+                      : bias_arg;
     
     if (input.dim() != 4 || weight.dim() != 4) TP_THROW(RuntimeError, "conv2d: Expected 4D input and weight");
     
@@ -3453,12 +3456,15 @@ Tensor conv1d_cpu(const Tensor& input, const Tensor& weight, const Tensor& bias,
     return out_2d.squeeze(2);
 }
 
-Tensor conv3d_cpu(const Tensor& input_arg, const Tensor& weight_arg, const Tensor& bias, const std::vector<int64_t>& stride_arg, const std::vector<int64_t>& padding_arg, const std::vector<int64_t>& dilation_arg, int64_t groups) {
+Tensor conv3d_cpu(const Tensor& input_arg, const Tensor& weight_arg, const Tensor& bias_arg, const std::vector<int64_t>& stride_arg, const std::vector<int64_t>& padding_arg, const std::vector<int64_t>& dilation_arg, int64_t groups) {
     // A channels-last (NDHWC) operand is consumed in its own layout and the
     // result adopts it, so consecutive convolutions reuse it without repacking.
     const bool use_cl3d = conv3d_use_channels_last3d(input_arg, weight_arg);
     Tensor input = contiguous_in3d(input_arg, use_cl3d);
     Tensor weight = weight_arg.contiguous();
+    Tensor bias = (bias_arg.defined() && bias_arg.numel() > 0 && !bias_arg.is_contiguous())
+                      ? bias_arg.contiguous()
+                      : bias_arg;
 
     if (input.dim() != 5 || weight.dim() != 5) TP_THROW(RuntimeError, "conv3d: Expected 5D input and weight");
     convolution::check_conv_shapes(input, weight, bias, groups, false);
@@ -4139,7 +4145,7 @@ static bool conv_transpose3d_onednn(const Tensor& input, const Tensor& weight, c
 }
 #endif // USE_ONEDNN
 
-Tensor conv_transpose2d_cpu(const Tensor& input_arg, const Tensor& weight_arg, const Tensor& bias, const std::vector<int64_t>& stride_arg, const std::vector<int64_t>& padding_arg, const std::vector<int64_t>& output_padding_arg, int64_t groups, const std::vector<int64_t>& dilation_arg) {
+Tensor conv_transpose2d_cpu(const Tensor& input_arg, const Tensor& weight_arg, const Tensor& bias_arg, const std::vector<int64_t>& stride_arg, const std::vector<int64_t>& padding_arg, const std::vector<int64_t>& output_padding_arg, int64_t groups, const std::vector<int64_t>& dilation_arg) {
     // Input: (N, C_in, H_in, W_in)
     // Weight: (C_in, C_out/groups, kH, kW) - NOTE: Inverted compared to conv2d!
     // Output: (N, C_out, H_out, W_out)
@@ -4147,10 +4153,13 @@ Tensor conv_transpose2d_cpu(const Tensor& input_arg, const Tensor& weight_arg, c
     // adopts it when the deconvolution path claims the call; the kernels
     // below address activations as row-major and fall back to the canonical
     // layout instead.
-    convolution::check_conv_shapes(input_arg, weight_arg, bias, groups, true);
+    convolution::check_conv_shapes(input_arg, weight_arg, bias_arg, groups, true);
     const bool use_cl = conv2d_use_channels_last(input_arg, weight_arg);
     Tensor input = contiguous_in(input_arg, use_cl);
     const Tensor weight = weight_arg.contiguous();
+    const Tensor bias = (bias_arg.defined() && bias_arg.numel() > 0 && !bias_arg.is_contiguous())
+                            ? bias_arg.contiguous()
+                            : bias_arg;
     if (conv_is_low_precision(input.dtype())) {
         return conv_transpose2d_cpu(input.to(DType::Float32), weight.to(DType::Float32),
                                     (bias.defined() && bias.numel() > 0) ? bias.to(DType::Float32) : bias,
@@ -4280,9 +4289,14 @@ Tensor conv_transpose2d_cpu(const Tensor& input_arg, const Tensor& weight_arg, c
     return out;
 }
 
-Tensor conv_transpose3d_cpu(const Tensor& input, const Tensor& weight, const Tensor& bias, const std::vector<int64_t>& stride_arg, const std::vector<int64_t>& padding_arg, const std::vector<int64_t>& output_padding_arg, int64_t groups, const std::vector<int64_t>& dilation_arg) {
-    if (input.dim() != 5 || weight.dim() != 5) TP_THROW(RuntimeError, "conv_transpose3d: Expected 5D input and weight");
-    convolution::check_conv_shapes(input, weight, bias, groups, true);
+Tensor conv_transpose3d_cpu(const Tensor& input_arg, const Tensor& weight_arg, const Tensor& bias_arg, const std::vector<int64_t>& stride_arg, const std::vector<int64_t>& padding_arg, const std::vector<int64_t>& output_padding_arg, int64_t groups, const std::vector<int64_t>& dilation_arg) {
+    if (input_arg.dim() != 5 || weight_arg.dim() != 5) TP_THROW(RuntimeError, "conv_transpose3d: Expected 5D input and weight");
+    convolution::check_conv_shapes(input_arg, weight_arg, bias_arg, groups, true);
+    const Tensor input = input_arg.is_contiguous() ? input_arg : input_arg.contiguous();
+    const Tensor weight = weight_arg.is_contiguous() ? weight_arg : weight_arg.contiguous();
+    const Tensor bias = (bias_arg.defined() && bias_arg.numel() > 0 && !bias_arg.is_contiguous())
+                            ? bias_arg.contiguous()
+                            : bias_arg;
 
     if (conv_is_low_precision(input.dtype())) {
         return conv_transpose3d_cpu(input.to(DType::Float32), weight.to(DType::Float32),
@@ -4581,7 +4595,8 @@ Tensor conv2d_grad_input_cpu(const Tensor& grad_output, const Tensor& input, con
         int64_t col_size = C_in_group * kH * kW;
         int64_t out_spatial = H_out * W_out;
         
-        Tensor weight_reshaped = weight.reshape({groups, C_out_group, col_size});
+        Tensor weight_contig = weight.is_contiguous() ? weight : weight.contiguous();
+        Tensor weight_reshaped = weight_contig.reshape({groups, C_out_group, col_size});
         
         #pragma omp parallel
         {
@@ -6353,11 +6368,16 @@ static void conv_transpose3d_naive_frame(const T* in, const T* w, const T* bias,
 
 // --- public Float64 / low-precision entry glue ------------------------------
 
-static Tensor slow_conv2d_forward(const Tensor& input, const Tensor& weight, const Tensor& bias,
+static Tensor slow_conv2d_forward(const Tensor& input_arg, const Tensor& weight_arg, const Tensor& bias_arg,
                                   const std::vector<int64_t>& stride,
                                   const std::vector<int64_t>& padding,
                                   const std::vector<int64_t>& dilation,
                                   int64_t groups, bool fused_relu) {
+    Tensor input = input_arg.is_contiguous() ? input_arg : input_arg.contiguous();
+    Tensor weight = weight_arg.is_contiguous() ? weight_arg : weight_arg.contiguous();
+    Tensor bias = (bias_arg.defined() && bias_arg.numel() > 0 && !bias_arg.is_contiguous())
+                      ? bias_arg.contiguous()
+                      : bias_arg;
     const int64_t N = input.size(0), C_in = input.size(1), H = input.size(2), W = input.size(3);
     const int64_t C_out = weight.size(0), cg_in = weight.size(1);
     const int64_t kH = weight.size(2), kW = weight.size(3);
@@ -6379,11 +6399,13 @@ static Tensor slow_conv2d_forward(const Tensor& input, const Tensor& weight, con
     return out;
 }
 
-static Tensor slow_conv2d_grad_input(const Tensor& grad_output, const Tensor& input, const Tensor& weight,
+static Tensor slow_conv2d_grad_input(const Tensor& grad_output_arg, const Tensor& input, const Tensor& weight_arg,
                                      const std::vector<int64_t>& stride,
                                      const std::vector<int64_t>& padding,
                                      const std::vector<int64_t>& dilation,
                                      int64_t groups) {
+    Tensor grad_output = grad_output_arg.is_contiguous() ? grad_output_arg : grad_output_arg.contiguous();
+    Tensor weight = weight_arg.is_contiguous() ? weight_arg : weight_arg.contiguous();
     const int64_t N = input.size(0), C_in = input.size(1), H = input.size(2), W = input.size(3);
     const int64_t C_out = weight.size(0), kH = weight.size(2), kW = weight.size(3);
     const int64_t OH = grad_output.size(2), OW = grad_output.size(3);
@@ -6402,11 +6424,13 @@ static Tensor slow_conv2d_grad_input(const Tensor& grad_output, const Tensor& in
     return gin;
 }
 
-static Tensor slow_conv2d_grad_weight(const Tensor& grad_output, const Tensor& input, const Tensor& weight,
+static Tensor slow_conv2d_grad_weight(const Tensor& grad_output_arg, const Tensor& input_arg, const Tensor& weight,
                                       const std::vector<int64_t>& stride,
                                       const std::vector<int64_t>& padding,
                                       const std::vector<int64_t>& dilation,
                                       int64_t groups) {
+    Tensor grad_output = grad_output_arg.is_contiguous() ? grad_output_arg : grad_output_arg.contiguous();
+    Tensor input = input_arg.is_contiguous() ? input_arg : input_arg.contiguous();
     const int64_t N = input.size(0), C_in = input.size(1), H = input.size(2), W = input.size(3);
     const int64_t C_out = weight.size(0), kH = weight.size(2), kW = weight.size(3);
     const int64_t OH = grad_output.size(2), OW = grad_output.size(3);
@@ -6424,11 +6448,16 @@ static Tensor slow_conv2d_grad_weight(const Tensor& grad_output, const Tensor& i
     return gw;
 }
 
-static Tensor slow_conv3d_forward(const Tensor& input, const Tensor& weight, const Tensor& bias,
+static Tensor slow_conv3d_forward(const Tensor& input_arg, const Tensor& weight_arg, const Tensor& bias_arg,
                                   const std::vector<int64_t>& stride,
                                   const std::vector<int64_t>& padding,
                                   const std::vector<int64_t>& dilation,
                                   int64_t groups) {
+    Tensor input = input_arg.is_contiguous() ? input_arg : input_arg.contiguous();
+    Tensor weight = weight_arg.is_contiguous() ? weight_arg : weight_arg.contiguous();
+    Tensor bias = (bias_arg.defined() && bias_arg.numel() > 0 && !bias_arg.is_contiguous())
+                      ? bias_arg.contiguous()
+                      : bias_arg;
     const int64_t N = input.size(0), C_in = input.size(1);
     const int64_t D = input.size(2), H = input.size(3), W = input.size(4);
     const int64_t C_out = weight.size(0);
@@ -6454,11 +6483,13 @@ static Tensor slow_conv3d_forward(const Tensor& input, const Tensor& weight, con
     return out;
 }
 
-static Tensor slow_conv3d_grad_input(const Tensor& grad_output, const Tensor& input, const Tensor& weight,
+static Tensor slow_conv3d_grad_input(const Tensor& grad_output_arg, const Tensor& input, const Tensor& weight_arg,
                                      const std::vector<int64_t>& stride,
                                      const std::vector<int64_t>& padding,
                                      const std::vector<int64_t>& dilation,
                                      int64_t groups) {
+    Tensor grad_output = grad_output_arg.is_contiguous() ? grad_output_arg : grad_output_arg.contiguous();
+    Tensor weight = weight_arg.is_contiguous() ? weight_arg : weight_arg.contiguous();
     const int64_t N = input.size(0), C_in = input.size(1);
     const int64_t D = input.size(2), H = input.size(3), W = input.size(4);
     const int64_t C_out = weight.size(0);
@@ -6481,11 +6512,13 @@ static Tensor slow_conv3d_grad_input(const Tensor& grad_output, const Tensor& in
     return gin;
 }
 
-static Tensor slow_conv3d_grad_weight(const Tensor& grad_output, const Tensor& input, const Tensor& weight,
+static Tensor slow_conv3d_grad_weight(const Tensor& grad_output_arg, const Tensor& input_arg, const Tensor& weight,
                                       const std::vector<int64_t>& stride,
                                       const std::vector<int64_t>& padding,
                                       const std::vector<int64_t>& dilation,
                                       int64_t groups) {
+    Tensor grad_output = grad_output_arg.is_contiguous() ? grad_output_arg : grad_output_arg.contiguous();
+    Tensor input = input_arg.is_contiguous() ? input_arg : input_arg.contiguous();
     const int64_t N = input.size(0), C_in = input.size(1);
     const int64_t D = input.size(2), H = input.size(3), W = input.size(4);
     const int64_t C_out = weight.size(0);
@@ -6507,13 +6540,16 @@ static Tensor slow_conv3d_grad_weight(const Tensor& grad_output, const Tensor& i
     return gw;
 }
 
-static Tensor conv_transpose2d_naive(const Tensor& input_arg, const Tensor& weight_arg, const Tensor& bias,
+static Tensor conv_transpose2d_naive(const Tensor& input_arg, const Tensor& weight_arg, const Tensor& bias_arg,
                                      const std::vector<int64_t>& stride,
                                      const std::vector<int64_t>& padding,
                                      const std::vector<int64_t>& output_padding,
                                      int64_t groups, const std::vector<int64_t>& dilation) {
     Tensor input = input_arg.contiguous();
     Tensor weight = weight_arg.contiguous();
+    Tensor bias = (bias_arg.defined() && bias_arg.numel() > 0 && !bias_arg.is_contiguous())
+                      ? bias_arg.contiguous()
+                      : bias_arg;
     const int64_t N = input.size(0), C_in = input.size(1), H_in = input.size(2), W_in = input.size(3);
     const int64_t C_out_group = weight.size(1), kH = weight.size(2), kW = weight.size(3);
     const int64_t C_out = C_out_group * groups;
@@ -6535,13 +6571,16 @@ static Tensor conv_transpose2d_naive(const Tensor& input_arg, const Tensor& weig
     return out;
 }
 
-static Tensor conv_transpose3d_naive(const Tensor& input_arg, const Tensor& weight_arg, const Tensor& bias,
+static Tensor conv_transpose3d_naive(const Tensor& input_arg, const Tensor& weight_arg, const Tensor& bias_arg,
                                      const std::vector<int64_t>& stride,
                                      const std::vector<int64_t>& padding,
                                      const std::vector<int64_t>& output_padding,
                                      int64_t groups, const std::vector<int64_t>& dilation) {
     Tensor input = input_arg.contiguous();
     Tensor weight = weight_arg.contiguous();
+    Tensor bias = (bias_arg.defined() && bias_arg.numel() > 0 && !bias_arg.is_contiguous())
+                      ? bias_arg.contiguous()
+                      : bias_arg;
     const int64_t N = input.size(0), C_in = input.size(1);
     const int64_t D_in = input.size(2), H_in = input.size(3), W_in = input.size(4);
     const int64_t C_out_group = weight.size(1);

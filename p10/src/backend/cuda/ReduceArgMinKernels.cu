@@ -36,7 +36,7 @@ Tensor argmin_kernel(const Tensor& self, std::optional<int64_t> dim, bool keepdi
         case DType::UInt64:
             return argmin_kernel_unsigned_int(input, dims, keepdim);
         case DType::Bool:
-            TP_THROW(NotImplementedError, "argmax/argmin not implemented for Bool");
+            return argmin_kernel_unsigned_int(input.to(DType::UInt8), dims, keepdim);
         default:
             TP_THROW(NotImplementedError, "CUDA reduction: unsupported dtype");
     }

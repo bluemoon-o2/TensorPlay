@@ -29,11 +29,42 @@ namespace {
 // double).
 // ---------------------------------------------------------------------------
 
+template <typename scalar_t>
+inline scalar_t compute_scales_value(const std::optional<double>& scale,
+                                     int64_t input_size, int64_t output_size) {
+    return (scale.has_value() && scale.value() > 0.)
+        ? static_cast<scalar_t>(1.0 / scale.value())
+        : static_cast<scalar_t>(static_cast<double>(input_size) / output_size);
+}
+
+template <typename scalar_t>
+inline scalar_t area_pixel_compute_scale(int64_t input_size, int64_t output_size,
+                                         bool align_corners,
+                                         const std::optional<double>& scale) {
+    if (align_corners) {
+        if (output_size > 1) {
+            return static_cast<scalar_t>(input_size - 1) / (output_size - 1);
+        }
+        return static_cast<scalar_t>(0);
+    }
+    return compute_scales_value<scalar_t>(scale, input_size, output_size);
+}
+
+template <typename scalar_t>
+inline scalar_t area_pixel_compute_source_index(scalar_t scale, int64_t dst_index,
+                                                bool align_corners, bool cubic) {
+    if (align_corners) {
+        return scale * dst_index;
+    }
+    scalar_t src_idx =
+        scale * (static_cast<scalar_t>(dst_index) + static_cast<scalar_t>(0.5)) -
+        static_cast<scalar_t>(0.5);
+    return (!cubic && src_idx < static_cast<scalar_t>(0)) ? static_cast<scalar_t>(0) : src_idx;
+}
+
 inline float compute_scales_value_f(const std::optional<double>& scale,
                                     int64_t input_size, int64_t output_size) {
-    return (scale.has_value() && scale.value() > 0.)
-        ? static_cast<float>(1.0 / scale.value())
-        : static_cast<float>(static_cast<double>(input_size) / output_size);
+    return compute_scales_value<float>(scale, input_size, output_size);
 }
 
 // index math wants the output/input ratio, and an explicit scale_factor is
@@ -496,15 +527,15 @@ Tensor upsample_trilinear3d_cpu(const Tensor& self, const std::vector<int64_t>& 
     UP_DISPATCH(in, {
         const scalar_t* idata = in.data_ptr<scalar_t>();
         scalar_t* odata = result.data_ptr<scalar_t>();
-        const accscalar_t rdepth = area_pixel_compute_scale_f(depth1, depth2, align_corners, scales_d);
-        const accscalar_t rheight = area_pixel_compute_scale_f(height1, height2, align_corners, scales_h);
-        const accscalar_t rwidth = area_pixel_compute_scale_f(width1, width2, align_corners, scales_w);
+        const accscalar_t rdepth = area_pixel_compute_scale<accscalar_t>(depth1, depth2, align_corners, scales_d);
+        const accscalar_t rheight = area_pixel_compute_scale<accscalar_t>(height1, height2, align_corners, scales_h);
+        const accscalar_t rwidth = area_pixel_compute_scale<accscalar_t>(width1, width2, align_corners, scales_w);
 
         // per-column weights hoisted into a shared table.
         std::vector<int64_t> w1_tab(width2), w1p_tab(width2);
         std::vector<accscalar_t> w1l_tab(width2), w0l_tab(width2);
         for (int64_t w2 = 0; w2 < width2; ++w2) {
-            const accscalar_t w1r = area_pixel_compute_source_index_f(rwidth, w2, align_corners, false);
+            const accscalar_t w1r = area_pixel_compute_source_index<accscalar_t>(rwidth, w2, align_corners, false);
             const int64_t w1 = static_cast<int64_t>(w1r);
             w1_tab[w2] = w1;
             w1p_tab[w2] = (w1 < width1 - 1) ? 1 : 0;
@@ -518,13 +549,13 @@ Tensor upsample_trilinear3d_cpu(const Tensor& self, const std::vector<int64_t>& 
                 const int64_t t2 = (idx / height2) % depth2;
                 const int64_t nc = idx / (height2 * depth2);
 
-                const accscalar_t t1r = area_pixel_compute_source_index_f(rdepth, t2, align_corners, false);
+                const accscalar_t t1r = area_pixel_compute_source_index<accscalar_t>(rdepth, t2, align_corners, false);
                 const int64_t t1 = static_cast<int64_t>(t1r);
                 const int64_t t1p = (t1 < depth1 - 1) ? 1 : 0;
                 const accscalar_t t1lambda = t1r - static_cast<accscalar_t>(t1);
                 const accscalar_t t0lambda = static_cast<accscalar_t>(1) - t1lambda;
 
-                const accscalar_t h1r = area_pixel_compute_source_index_f(rheight, h2, align_corners, false);
+                const accscalar_t h1r = area_pixel_compute_source_index<accscalar_t>(rheight, h2, align_corners, false);
                 const int64_t h1 = static_cast<int64_t>(h1r);
                 const int64_t h1p = (h1 < height1 - 1) ? 1 : 0;
                 const accscalar_t h1lambda = h1r - static_cast<accscalar_t>(h1);
@@ -926,13 +957,13 @@ Tensor upsample_trilinear3d_backward_cpu(const Tensor& grad_output, const std::v
     UP_DISPATCH(go, {
         const scalar_t* odata = go.data_ptr<scalar_t>();
         scalar_t* idata = grad_input.data_ptr<scalar_t>();
-        const accscalar_t rdepth = area_pixel_compute_scale_f(depth1, depth2, align_corners, scales_d);
-        const accscalar_t rheight = area_pixel_compute_scale_f(height1, height2, align_corners, scales_h);
-        const accscalar_t rwidth = area_pixel_compute_scale_f(width1, width2, align_corners, scales_w);
+        const accscalar_t rdepth = area_pixel_compute_scale<accscalar_t>(depth1, depth2, align_corners, scales_d);
+        const accscalar_t rheight = area_pixel_compute_scale<accscalar_t>(height1, height2, align_corners, scales_h);
+        const accscalar_t rwidth = area_pixel_compute_scale<accscalar_t>(width1, width2, align_corners, scales_w);
         std::vector<int64_t> w1_tab(width2), w1p_tab(width2);
         std::vector<accscalar_t> w1l_tab(width2), w0l_tab(width2);
         for (int64_t w2 = 0; w2 < width2; ++w2) {
-            const accscalar_t w1r = area_pixel_compute_source_index_f(rwidth, w2, align_corners, false);
+            const accscalar_t w1r = area_pixel_compute_source_index<accscalar_t>(rwidth, w2, align_corners, false);
             const int64_t w1 = static_cast<int64_t>(w1r);
             w1_tab[w2] = w1;
             w1p_tab[w2] = (w1 < width1 - 1) ? 1 : 0;
@@ -945,13 +976,13 @@ Tensor upsample_trilinear3d_backward_cpu(const Tensor& grad_output, const std::v
                 const scalar_t* optr = odata + nc * depth2 * height2 * width2;
                 scalar_t* iptr = idata + nc * depth1 * height1 * width1;
                 for (int64_t t2 = 0; t2 < depth2; ++t2) {
-                    const accscalar_t t1r = area_pixel_compute_source_index_f(rdepth, t2, align_corners, false);
+                    const accscalar_t t1r = area_pixel_compute_source_index<accscalar_t>(rdepth, t2, align_corners, false);
                     const int64_t t1 = static_cast<int64_t>(t1r);
                     const int64_t t1p = (t1 < depth1 - 1) ? 1 : 0;
                     const accscalar_t t1lambda = t1r - static_cast<accscalar_t>(t1);
                     const accscalar_t t0lambda = static_cast<accscalar_t>(1) - t1lambda;
                     for (int64_t h2 = 0; h2 < height2; ++h2) {
-                        const accscalar_t h1r = area_pixel_compute_source_index_f(rheight, h2, align_corners, false);
+                        const accscalar_t h1r = area_pixel_compute_source_index<accscalar_t>(rheight, h2, align_corners, false);
                         const int64_t h1 = static_cast<int64_t>(h1r);
                         const int64_t h1p = (h1 < height1 - 1) ? 1 : 0;
                         const accscalar_t h1lambda = h1r - static_cast<accscalar_t>(h1);

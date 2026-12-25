@@ -211,7 +211,7 @@ Tensor randint_like_kernel(const Tensor& self, int64_t /*low*/, int64_t /*high*/
 // A copy is a value of its own: the same geometry and element type, and none
 // of the source's memory.  Honors explicit memory_format requests (Contiguous,
 // ChannelsLast, ChannelsLast3d, Preserve); when omitted, keeps the source's
-// layout/strides (matching PyTorch Preserve semantics).
+// layout/strides (Preserve memory-format semantics).
 Tensor clone_kernel(const Tensor& self, std::optional<int64_t> memory_format) {
     const auto shape = shape_of(self);
     if (memory_format.has_value()) {

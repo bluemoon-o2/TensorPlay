@@ -148,23 +148,20 @@ Tensor upsample_bilinear2d_backward_cuda(const Tensor& grad_output, const std::v
     return grad_input;
 }
 
-inline double aa_triangle_h(double x) {
-    x = std::abs(x);
+__device__ __forceinline__ double aa_triangle_d(double x) {
+    x = fabs(x);
     return x < 1.0 ? 1.0 - x : 0.0;
 }
 
 // Keys cubic convolution (a = -0.5); the antialias path uses the Keys kernel
 // for PIL compatibility, unlike the non-antialias bicubic path (a = -0.75).
-
-inline double aa_cubic_h(double x) {
+__device__ __forceinline__ double aa_cubic_d(double x) {
     constexpr double A = -0.5;
-    x = std::abs(x);
-    if (x < 1.0) return ((A + 2) * x - (A + 3)) * x * x + 1;
-    if (x < 2.0) return ((A * x - 5 * A) * x + 8 * A) * x - 4 * A;
+    x = fabs(x);
+    if (x < 1.0) return ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0;
+    if (x < 2.0) return ((A * x - 5.0 * A) * x + 8.0 * A) * x - 4.0 * A;
     return 0.0;
 }
-
-using aa_filter_h = double (*)(double);
 
 inline double aa_axis_scale_h(int64_t in_size, int64_t out_size, bool align_corners,
                               const std::optional<double>& scale) {
@@ -185,33 +182,46 @@ struct AaTablesDevice {
     Tensor weights;  // accscalar dtype [out_size * max_taps]
 };
 
+template <typename accscalar_t, bool IsCubic>
+__global__ void aa_build_tables_kernel(
+    int64_t in_size, int64_t out_size, int64_t max_taps,
+    double scale, double support, double invscale,
+    int64_t* begins, int64_t* taps, accscalar_t* weights) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= out_size) return;
+    const double center = scale * (static_cast<double>(i) + 0.5);
+    const int64_t lo_raw = static_cast<int64_t>(center - support + 0.5);
+    const int64_t lo = lo_raw > 0 ? lo_raw : 0;
+    const int64_t hi_raw = static_cast<int64_t>(center + support + 0.5);
+    const int64_t hi = hi_raw < in_size ? hi_raw : in_size;
+    int64_t n = hi - lo;
+    if (n < 0) n = 0;
+    if (n > max_taps) n = max_taps;
+    double total = 0.0;
+    for (int64_t j = 0; j < n; ++j) {
+        const double arg = (static_cast<double>(j + lo) - center + 0.5) * invscale;
+        total += IsCubic ? aa_cubic_d(arg) : aa_triangle_d(arg);
+    }
+    accscalar_t* w_row = weights + static_cast<size_t>(i) * max_taps;
+    for (int64_t j = 0; j < n; ++j) {
+        const double arg = (static_cast<double>(j + lo) - center + 0.5) * invscale;
+        const double w = IsCubic ? aa_cubic_d(arg) : aa_triangle_d(arg);
+        w_row[j] = static_cast<accscalar_t>(total != 0.0 ? w / total : 0.0);
+    }
+    for (int64_t j = n; j < max_taps; ++j) {
+        w_row[j] = static_cast<accscalar_t>(0);
+    }
+    begins[i] = lo;
+    taps[i] = n;
+}
+
 template <typename accscalar_t>
 AaTablesDevice aa_make_tables(const Tensor& proto, int64_t in_size, int64_t out_size,
-                              double scale, int taps_half, aa_filter_h filter) {
+                              double scale, int taps_half, bool is_cubic) {
     const double support = (scale >= 1.0) ? static_cast<double>(taps_half) * scale
                                           : static_cast<double>(taps_half);
     const int64_t max_taps = static_cast<int64_t>(std::ceil(support)) * 2 + 1;
     const double invscale = (scale >= 1.0) ? 1.0 / scale : 1.0;
-    std::vector<int64_t> hb(static_cast<size_t>(out_size));
-    std::vector<int64_t> ht(static_cast<size_t>(out_size));
-    std::vector<accscalar_t> hw(static_cast<size_t>(out_size) * static_cast<size_t>(max_taps),
-                                static_cast<accscalar_t>(0));
-    for (int64_t i = 0; i < out_size; ++i) {
-        const double center = scale * (static_cast<double>(i) + 0.5);
-        const int64_t lo = std::max<int64_t>(static_cast<int64_t>(center - support + 0.5), 0);
-        int64_t n = std::min<int64_t>(static_cast<int64_t>(center + support + 0.5), in_size) - lo;
-        n = std::clamp<int64_t>(n, 0, max_taps);
-        double total = 0.0;
-        for (int64_t j = 0; j < n; ++j)
-            total += filter((static_cast<double>(j + lo) - center + 0.5) * invscale);
-        for (int64_t j = 0; j < n; ++j) {
-            const double w = filter((static_cast<double>(j + lo) - center + 0.5) * invscale);
-            hw[static_cast<size_t>(i) * max_taps + j] =
-                static_cast<accscalar_t>(total != 0.0 ? w / total : 0.0);
-        }
-        hb[static_cast<size_t>(i)] = lo;
-        ht[static_cast<size_t>(i)] = n;
-    }
     AaTablesDevice t;
     t.max_taps = max_taps;
     t.begins = Tensor::empty({out_size}, DType::Int64, proto.device());
@@ -219,12 +229,23 @@ AaTablesDevice aa_make_tables(const Tensor& proto, int64_t in_size, int64_t out_
     t.weights = Tensor::empty({out_size * max_taps},
                               std::is_same<accscalar_t, float>::value ? DType::Float32 : DType::Float64,
                               proto.device());
-    CUDA_CHECK(cudaMemcpy(t.begins.data_ptr<int64_t>(), hb.data(),
-                          hb.size() * sizeof(int64_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(t.taps.data_ptr<int64_t>(), ht.data(),
-                          ht.size() * sizeof(int64_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(t.weights.data_ptr<accscalar_t>(), hw.data(),
-                          hw.size() * sizeof(accscalar_t), cudaMemcpyHostToDevice));
+    if (out_size > 0) {
+        dim3 block, grid;
+        launch_dims(out_size, block, grid);
+        const cudaStream_t stream = getCurrentCUDAStream().stream();
+        if (is_cubic) {
+            aa_build_tables_kernel<accscalar_t, true><<<grid, block, 0, stream>>>(
+                in_size, out_size, max_taps, scale, support, invscale,
+                t.begins.data_ptr<int64_t>(), t.taps.data_ptr<int64_t>(),
+                t.weights.data_ptr<accscalar_t>());
+        } else {
+            aa_build_tables_kernel<accscalar_t, false><<<grid, block, 0, stream>>>(
+                in_size, out_size, max_taps, scale, support, invscale,
+                t.begins.data_ptr<int64_t>(), t.taps.data_ptr<int64_t>(),
+                t.weights.data_ptr<accscalar_t>());
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
     return t;
 }
 
@@ -299,7 +320,7 @@ __global__ void aa_2d_backward_frame(
 Tensor aa_2d_forward_cuda(const Tensor& in, const std::vector<int64_t>& output_size,
                           bool align_corners, const std::optional<double>& scales_h,
                           const std::optional<double>& scales_w,
-                          int taps_half, aa_filter_h filter) {
+                          int taps_half, bool is_cubic) {
     Tensor result = Tensor::empty(out_shape(in, output_size), in.dtype(), in.device());
     const int64_t N = in.size(0), C = in.size(1);
     const int64_t H1 = in.size(2), W1 = in.size(3);
@@ -309,8 +330,8 @@ Tensor aa_2d_forward_cuda(const Tensor& in, const std::vector<int64_t>& output_s
     const double sh = aa_axis_scale_h(H1, H2, align_corners, scales_h);
     const double sw = aa_axis_scale_h(W1, W2, align_corners, scales_w);
     UP_DISPATCH(in, {
-        const AaTablesDevice th = aa_make_tables<accscalar_t>(in, H1, H2, sh, taps_half, filter);
-        const AaTablesDevice tw = aa_make_tables<accscalar_t>(in, W1, W2, sw, taps_half, filter);
+        const AaTablesDevice th = aa_make_tables<accscalar_t>(in, H1, H2, sh, taps_half, is_cubic);
+        const AaTablesDevice tw = aa_make_tables<accscalar_t>(in, W1, W2, sw, taps_half, is_cubic);
         dim3 block, grid;
         launch_dims(N * C * H1 * W2, block, grid);
         aa_2d_horizontal_frame<accscalar_t, scalar_t><<<grid, block, 0, getCurrentCUDAStream().stream()>>>(
@@ -332,7 +353,7 @@ Tensor aa_2d_forward_cuda(const Tensor& in, const std::vector<int64_t>& output_s
 Tensor aa_2d_backward_cuda(const Tensor& grad_output, const std::vector<int64_t>& output_size,
                            const std::vector<int64_t>& input_size, bool align_corners,
                            const std::optional<double>& scales_h, const std::optional<double>& scales_w,
-                           int taps_half, aa_filter_h filter) {
+                           int taps_half, bool is_cubic) {
     Tensor go = grad_output.is_contiguous() ? grad_output : grad_output.contiguous();
     Tensor grad_input = Tensor::zeros(grad_input_shape(go, input_size), go.dtype(), go.device());
     const int64_t N = go.size(0), C = go.size(1);
@@ -342,8 +363,8 @@ Tensor aa_2d_backward_cuda(const Tensor& grad_output, const std::vector<int64_t>
     const double sh = aa_axis_scale_h(H1, H2, align_corners, scales_h);
     const double sw = aa_axis_scale_h(W1, W2, align_corners, scales_w);
     UP_DISPATCH(go, {
-        const AaTablesDevice th = aa_make_tables<accscalar_t>(go, H1, H2, sh, taps_half, filter);
-        const AaTablesDevice tw = aa_make_tables<accscalar_t>(go, W1, W2, sw, taps_half, filter);
+        const AaTablesDevice th = aa_make_tables<accscalar_t>(go, H1, H2, sh, taps_half, is_cubic);
+        const AaTablesDevice tw = aa_make_tables<accscalar_t>(go, W1, W2, sw, taps_half, is_cubic);
         dim3 block, grid;
         launch_dims(N * C * H2 * W2, block, grid);
         aa_2d_backward_frame<accscalar_t, scalar_t><<<grid, block, 0, getCurrentCUDAStream().stream()>>>(
@@ -363,7 +384,7 @@ Tensor upsample_bilinear2d_aa_cuda(const Tensor& self, const std::vector<int64_t
                                    std::optional<double> scales_w) {
     Tensor in = self.is_contiguous() ? self : self.contiguous();
     return aa_2d_forward_cuda(in, output_size, align_corners, scales_h, scales_w,
-                              /*taps_half=*/1, aa_triangle_h);
+                              /*taps_half=*/1, /*is_cubic=*/false);
 }
 
 Tensor upsample_bicubic2d_aa_cuda(const Tensor& self, const std::vector<int64_t>& output_size,
@@ -371,21 +392,21 @@ Tensor upsample_bicubic2d_aa_cuda(const Tensor& self, const std::vector<int64_t>
                                   std::optional<double> scales_w) {
     Tensor in = self.is_contiguous() ? self : self.contiguous();
     return aa_2d_forward_cuda(in, output_size, align_corners, scales_h, scales_w,
-                              /*taps_half=*/2, aa_cubic_h);
+                              /*taps_half=*/2, /*is_cubic=*/true);
 }
 
 Tensor upsample_bilinear2d_aa_backward_cuda(const Tensor& grad_output, const std::vector<int64_t>& output_size,
                                             const std::vector<int64_t>& input_size, bool align_corners,
                                             std::optional<double> scales_h, std::optional<double> scales_w) {
     return aa_2d_backward_cuda(grad_output, output_size, input_size, align_corners, scales_h, scales_w,
-                               /*taps_half=*/1, aa_triangle_h);
+                               /*taps_half=*/1, /*is_cubic=*/false);
 }
 
 Tensor upsample_bicubic2d_aa_backward_cuda(const Tensor& grad_output, const std::vector<int64_t>& output_size,
                                            const std::vector<int64_t>& input_size, bool align_corners,
                                            std::optional<double> scales_h, std::optional<double> scales_w) {
     return aa_2d_backward_cuda(grad_output, output_size, input_size, align_corners, scales_h, scales_w,
-                               /*taps_half=*/2, aa_cubic_h);
+                               /*taps_half=*/2, /*is_cubic=*/true);
 }
 
 Tensor& upsample_bilinear2d_aa_out_cuda(const Tensor& self, const std::vector<int64_t>& output_size,

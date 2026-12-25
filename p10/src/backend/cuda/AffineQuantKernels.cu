@@ -803,30 +803,72 @@ Tensor dequantize_per_tensor_dtype_cuda(const Tensor& self, double scale,
 
 // ---- Block-wise affine quantization (quantize_affine/dequantize_affine) ----
 
-__device__ __forceinline__ int64_t cuda_block_of(
-    int64_t linear, int64_t dim, const int64_t* sizes, const int64_t* blocks,
-    const int64_t* block_stride, const int64_t* size_stride) {
-    int64_t b = 0;
-    for (int64_t d = 0; d < dim; ++d) {
-        const int64_t coord = (linear / size_stride[d]) % sizes[d];
-        b += (coord / blocks[d]) * block_stride[d];
+// Block-grid metadata carried inline as kernel parameters for common ranks
+// (avoiding per-op device allocations and host-to-device copies so CUDA graph
+// capture and replay work without staging).  Higher ranks spill to a single
+// allocator-backed Int64 tensor owned by the caller.
+constexpr int kAffineMaxInlineDims = 24;
+
+struct AffineGridArg {
+    int64_t dim = 0;
+    int64_t sizes[kAffineMaxInlineDims];
+    int64_t blocks[kAffineMaxInlineDims];
+    int64_t block_stride[kAffineMaxInlineDims];
+    int64_t size_stride[kAffineMaxInlineDims];
+    const int64_t* ext_sizes = nullptr;
+    const int64_t* ext_blocks = nullptr;
+    const int64_t* ext_block_stride = nullptr;
+    const int64_t* ext_size_stride = nullptr;
+
+    __device__ __forceinline__ int64_t block_of(int64_t linear) const {
+        const int64_t* sz = ext_sizes ? ext_sizes : sizes;
+        const int64_t* bl = ext_blocks ? ext_blocks : blocks;
+        const int64_t* bs = ext_block_stride ? ext_block_stride : block_stride;
+        const int64_t* ss = ext_size_stride ? ext_size_stride : size_stride;
+        int64_t b = 0;
+        for (int64_t d = 0; d < dim; ++d) {
+            const int64_t coord = (linear / ss[d]) % sz[d];
+            b += (coord / bl[d]) * bs[d];
+        }
+        return b;
     }
-    return b;
-}
+
+    __device__ __forceinline__ int64_t block_base(int64_t b) const {
+        const int64_t* sz = ext_sizes ? ext_sizes : sizes;
+        const int64_t* bl = ext_blocks ? ext_blocks : blocks;
+        const int64_t* bs = ext_block_stride ? ext_block_stride : block_stride;
+        const int64_t* ss = ext_size_stride ? ext_size_stride : size_stride;
+        int64_t base = 0;
+        for (int64_t d = 0; d < dim; ++d) {
+            const int64_t per = (sz[d] + bl[d] - 1) / bl[d];
+            const int64_t bc = (b / bs[d]) % per;
+            base += (bc * bl[d]) * ss[d];
+        }
+        return base;
+    }
+
+    __device__ __forceinline__ int64_t block_size_at(int64_t d) const {
+        return (ext_blocks ? ext_blocks : blocks)[d];
+    }
+
+    __device__ __forceinline__ int64_t size_stride_at(int64_t d) const {
+        return (ext_size_stride ? ext_size_stride : size_stride)[d];
+    }
+};
 
 template <typename Storage, bool HasZero>
 __global__ void quantize_affine_group_kernel(
-    const float* input, Storage* output, int64_t numel, int64_t dim,
-    const int64_t* sizes, const int64_t* blocks, const int64_t* block_stride,
-    const int64_t* size_stride, const float* scales, const float* zeros,
+    const float* input, Storage* output, int64_t numel, AffineGridArg grid,
+    const float* scales, int64_t scale_stride,
+    const float* zeros, int64_t zero_stride,
     int64_t quant_min, int64_t quant_max) {
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        const int64_t b =
-            cuda_block_of(i, dim, sizes, blocks, block_stride, size_stride);
-        const float inv = scales[b] == 0.f ? 1.f : 1.f / scales[b];
+        const int64_t b = grid.block_of(i);
+        const float sc = scales[b * scale_stride];
+        const float inv = sc == 0.f ? 1.f : 1.f / sc;
         const double position = HasZero
-            ? nearbyint(input[i] * inv) + zeros[b]
+            ? nearbyint(input[i] * inv) + zeros[b * zero_stride]
             : nearbyint(input[i] * inv);
         const int64_t wide = position >= -0x1p63 && position < 0x1p63
             ? static_cast<int64_t>(position)
@@ -838,23 +880,23 @@ __global__ void quantize_affine_group_kernel(
 
 template <typename Storage, bool HasZero>
 __global__ void dequantize_affine_group_kernel(
-    const Storage* input, float* output, int64_t numel, int64_t dim,
-    const int64_t* sizes, const int64_t* blocks, const int64_t* block_stride,
-    const int64_t* size_stride, const float* scales, const float* zeros) {
+    const Storage* input, float* output, int64_t numel, AffineGridArg grid,
+    const float* scales, int64_t scale_stride,
+    const float* zeros, int64_t zero_stride) {
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        const int64_t b =
-            cuda_block_of(i, dim, sizes, blocks, block_stride, size_stride);
+        const int64_t b = grid.block_of(i);
         output[i] = (static_cast<float>(input[i]) -
-                     (HasZero ? zeros[b] : 0.f)) * scales[b];
+                     (HasZero ? zeros[b * zero_stride] : 0.f)) *
+                    scales[b * scale_stride];
     }
 }
 
 template <int Bits, bool HasZero>
 __global__ void quantize_affine_subbyte_group_kernel(
-    const float* input, uint8_t* output, int64_t numel, int64_t dim,
-    const int64_t* sizes, const int64_t* blocks, const int64_t* block_stride,
-    const int64_t* size_stride, const float* scales, const float* zeros,
+    const float* input, uint8_t* output, int64_t numel, AffineGridArg grid,
+    const float* scales, int64_t scale_stride,
+    const float* zeros, int64_t zero_stride,
     int64_t quant_min, int64_t quant_max) {
     constexpr int pack = 8 / Bits;
     const int64_t bytes = (numel + pack - 1) / pack;
@@ -863,11 +905,11 @@ __global__ void quantize_affine_subbyte_group_kernel(
         uint8_t value = 0;
         for (int lane = 0; lane < pack && byte * pack + lane < numel; ++lane) {
             const int64_t i = byte * pack + lane;
-            const int64_t b =
-                cuda_block_of(i, dim, sizes, blocks, block_stride, size_stride);
-            const float inv = scales[b] == 0.f ? 1.f : 1.f / scales[b];
+            const int64_t b = grid.block_of(i);
+            const float sc = scales[b * scale_stride];
+            const float inv = sc == 0.f ? 1.f : 1.f / sc;
             const float position = HasZero
-                ? __fadd_rn(nearbyintf(input[i] * inv), zeros[b])
+                ? __fadd_rn(nearbyintf(input[i] * inv), zeros[b * zero_stride])
                 : nearbyintf(input[i] * inv);
             const int64_t wide = position >= -0x1p63f && position < 0x1p63f
                 ? static_cast<int64_t>(position)
@@ -884,9 +926,9 @@ __global__ void quantize_affine_subbyte_group_kernel(
 
 template <int Bits, bool HasZero>
 __global__ void dequantize_affine_subbyte_group_kernel(
-    const uint8_t* input, float* output, int64_t numel, int64_t dim,
-    const int64_t* sizes, const int64_t* blocks, const int64_t* block_stride,
-    const int64_t* size_stride, const float* scales, const float* zeros) {
+    const uint8_t* input, float* output, int64_t numel, AffineGridArg grid,
+    const float* scales, int64_t scale_stride,
+    const float* zeros, int64_t zero_stride) {
     constexpr int pack = 8 / Bits;
     constexpr int mask = (1 << Bits) - 1;
     const int64_t bytes = (numel + pack - 1) / pack;
@@ -894,10 +936,10 @@ __global__ void dequantize_affine_subbyte_group_kernel(
          byte < bytes; byte += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         for (int lane = 0; lane < pack && byte * pack + lane < numel; ++lane) {
             const int64_t i = byte * pack + lane;
-            const int64_t b =
-                cuda_block_of(i, dim, sizes, blocks, block_stride, size_stride);
+            const int64_t b = grid.block_of(i);
             output[i] = (static_cast<float>((input[byte] >> (lane * Bits)) & mask) -
-                         (HasZero ? zeros[b] : 0.f)) * scales[b];
+                         (HasZero ? zeros[b * zero_stride] : 0.f)) *
+                        scales[b * scale_stride];
         }
     }
 }
@@ -940,6 +982,45 @@ AffineGroupParamsCuda make_affine_group_params_cuda(
     return p;
 }
 
+AffineGridArg make_affine_grid_arg(const AffineGroupParamsCuda& p,
+                                   const Device& device,
+                                   const CUDAStream& stream,
+                                   Tensor& ext_buf) {
+    AffineGridArg arg{};
+    arg.dim = p.dim;
+    if (p.dim <= kAffineMaxInlineDims) {
+        for (int64_t d = 0; d < p.dim; ++d) {
+            arg.sizes[d] = p.sizes[d];
+            arg.blocks[d] = p.blocks[d];
+            arg.block_stride[d] = p.block_stride[d];
+            arg.size_stride[d] = p.size_stride[d];
+        }
+        return arg;
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    checkCuda(cudaStreamIsCapturing(stream.stream(), &cap_status),
+              "affine_quant cudaStreamIsCapturing");
+    TP_CHECK(cap_status == cudaStreamCaptureStatusNone,
+             "CUDA affine quantization with rank > 24 is not supported during CUDA graph capture");
+    std::vector<int64_t> host;
+    host.reserve(static_cast<size_t>(p.dim) * 4);
+    host.insert(host.end(), p.sizes.begin(), p.sizes.end());
+    host.insert(host.end(), p.blocks.begin(), p.blocks.end());
+    host.insert(host.end(), p.block_stride.begin(), p.block_stride.end());
+    host.insert(host.end(), p.size_stride.begin(), p.size_stride.end());
+    ext_buf = Tensor::empty({p.dim * 4}, DType::Int64, device);
+    checkCuda(cudaMemcpyAsync(ext_buf.data_ptr<int64_t>(), host.data(),
+                              host.size() * sizeof(int64_t),
+                              cudaMemcpyHostToDevice, stream.stream()),
+              "affine_quant cudaMemcpyAsync grid metadata");
+    stream.synchronize();
+    arg.ext_sizes = ext_buf.data_ptr<int64_t>();
+    arg.ext_blocks = arg.ext_sizes + p.dim;
+    arg.ext_block_stride = arg.ext_blocks + p.dim;
+    arg.ext_size_stride = arg.ext_block_stride + p.dim;
+    return arg;
+}
+
 template <bool Quantize>
 Tensor quantize_affine_cuda_impl(const Tensor& self,
                                  const std::vector<int64_t>& block_size,
@@ -958,7 +1039,9 @@ Tensor quantize_affine_cuda_impl(const Tensor& self,
                      "quantize_affine(): block_size entries must be positive");
         }
     }
-    const Tensor input = self.contiguous();
+    const Tensor input = Quantize
+        ? (self.dtype() == DType::Float32 ? self : self.to(DType::Float32)).contiguous()
+        : self.contiguous();
     const AffineGroupParamsCuda p =
         make_affine_group_params_cuda(input.shape(), block_size);
     if (scales.numel() != p.num_blocks && scales.numel() != 1) {
@@ -991,70 +1074,28 @@ Tensor quantize_affine_cuda_impl(const Tensor& self,
                                self.device());
     if (input.numel() == 0) return out;
 
-    // Scales/zero points may live on the device; pull them to the host to
-    // build the per-block buffers, then upload the buffers once for the
-    // kernels (which need device-resident scale/zero arrays).
-    const Tensor sc = scales.to(Device(DeviceType::CPU), DType::Float32)
-                          .contiguous();
-    std::vector<float> scale_buf(p.num_blocks);
-    if (sc.numel() == 1) {
-        std::fill(scale_buf.begin(), scale_buf.end(), *sc.data_ptr<float>());
-    } else {
-        std::memcpy(scale_buf.data(), sc.data_ptr<float>(),
-                     sizeof(float) * p.num_blocks);
+    const Tensor scales_f32 =
+        (scales.dtype() == DType::Float32 && scales.is_contiguous())
+            ? scales
+            : scales.to(DType::Float32).contiguous();
+    const int64_t scale_stride = scales_f32.numel() == 1 ? 0 : 1;
+
+    const bool has_zero = zero_points.has_value() && zero_points->numel() > 0;
+    Tensor zeros_f32;
+    int64_t zero_stride = 1;
+    if (has_zero) {
+        zeros_f32 = (zero_points->dtype() == DType::Float32 && zero_points->is_contiguous())
+                        ? *zero_points
+                        : zero_points->to(DType::Float32).contiguous();
+        zero_stride = zeros_f32.numel() == 1 ? 0 : 1;
     }
 
-    std::vector<float> zero_buf;
-    const float* zeros = nullptr;
-    bool has_zero = false;
-    if (zero_points.has_value() && zero_points->numel() > 0) {
-        has_zero = true;
-        const Tensor z = zero_points->to(Device(DeviceType::CPU), DType::Float32)
-                             .contiguous();
-        zero_buf.resize(p.num_blocks);
-        if (z.numel() == 1) {
-            std::fill(zero_buf.begin(), zero_buf.end(), *z.data_ptr<float>());
-        } else {
-            std::memcpy(zero_buf.data(), z.data_ptr<float>(),
-                         sizeof(float) * p.num_blocks);
-        }
-        zeros = zero_buf.data();
-    }
+    const CUDAStream current_stream = getCurrentCUDAStream();
+    const cudaStream_t stream = current_stream.stream();
+    Tensor grid_ext_buf;
+    const AffineGridArg grid =
+        make_affine_grid_arg(p, self.device(), current_stream, grid_ext_buf);
 
-    // Upload the block-grid metadata once per call; the grids are tiny
-    // (one entry per input dimension).  A scalar input has rank 0: the
-    // kernels never dereference the metadata, but the device buffers still
-    // need a valid allocation.
-    const int64_t rank = p.dim;
-    const int64_t rank_alloc = std::max<int64_t>(rank, 1);
-    int64_t* d_sizes = nullptr;
-    int64_t* d_blocks = nullptr;
-    int64_t* d_block_stride = nullptr;
-    int64_t* d_size_stride = nullptr;
-    checkCuda(cudaMalloc(&d_sizes, rank_alloc * sizeof(int64_t)),
-              "quantize_affine cudaMalloc sizes");
-    checkCuda(cudaMalloc(&d_blocks, rank_alloc * sizeof(int64_t)),
-              "quantize_affine cudaMalloc blocks");
-    checkCuda(cudaMalloc(&d_block_stride, rank_alloc * sizeof(int64_t)),
-              "quantize_affine cudaMalloc block_stride");
-    checkCuda(cudaMalloc(&d_size_stride, rank_alloc * sizeof(int64_t)),
-              "quantize_affine cudaMalloc size_stride");
-    if (rank > 0) {
-        checkCuda(cudaMemcpy(d_sizes, p.sizes.data(), rank * sizeof(int64_t),
-                             cudaMemcpyHostToDevice),
-                  "quantize_affine cudaMemcpy sizes");
-        checkCuda(cudaMemcpy(d_blocks, p.blocks.data(), rank * sizeof(int64_t),
-                             cudaMemcpyHostToDevice),
-                  "quantize_affine cudaMemcpy blocks");
-        checkCuda(cudaMemcpy(d_block_stride, p.block_stride.data(),
-                             rank * sizeof(int64_t), cudaMemcpyHostToDevice),
-                  "quantize_affine cudaMemcpy block_stride");
-        checkCuda(cudaMemcpy(d_size_stride, p.size_stride.data(),
-                             rank * sizeof(int64_t), cudaMemcpyHostToDevice),
-                  "quantize_affine cudaMemcpy size_stride");
-    }
-
-    const cudaStream_t stream = getCurrentCUDAStream().stream();
     const int64_t numel = input.numel();
     const int bits = dtype == DType::QUInt4x2 ? 4
                     : dtype == DType::QUInt2x4 ? 2
@@ -1067,22 +1108,8 @@ Tensor quantize_affine_cuda_impl(const Tensor& self,
         std::min<int64_t>((work + threads - 1) / threads, 65535));
 
     const float* in = Quantize ? input.data_ptr<float>() : nullptr;
-    float* d_scales = nullptr;
-    float* d_zeros = nullptr;
-    const int64_t num_blocks_alloc = std::max<int64_t>(p.num_blocks, 1);
-    checkCuda(cudaMalloc(&d_scales, num_blocks_alloc * sizeof(float)),
-              "quantize_affine cudaMalloc scales");
-    checkCuda(cudaMemcpy(d_scales, scale_buf.data(),
-                         p.num_blocks * sizeof(float), cudaMemcpyHostToDevice),
-              "quantize_affine cudaMemcpy scales");
-    if (has_zero) {
-        checkCuda(cudaMalloc(&d_zeros, num_blocks_alloc * sizeof(float)),
-                  "quantize_affine cudaMalloc zeros");
-        checkCuda(cudaMemcpy(d_zeros, zero_buf.data(),
-                            p.num_blocks * sizeof(float),
-                            cudaMemcpyHostToDevice),
-                  "quantize_affine cudaMemcpy zeros");
-    }
+    const float* d_scales = scales_f32.data_ptr<float>();
+    const float* d_zeros = has_zero ? zeros_f32.data_ptr<float>() : nullptr;
 
     if (subbyte) {
         if (Quantize) {
@@ -1091,34 +1118,34 @@ Tensor quantize_affine_cuda_impl(const Tensor& self,
                 if (has_zero)
                     quantize_affine_subbyte_group_kernel<4, true>
                         <<<blocks, threads, 0, stream>>>(
-                            in, outp, numel, rank, d_sizes, d_blocks,
-                            d_block_stride, d_size_stride, d_scales, d_zeros, qmin, qmax);
+                            in, outp, numel, grid, d_scales, scale_stride,
+                            d_zeros, zero_stride, qmin, qmax);
                 else
                     quantize_affine_subbyte_group_kernel<4, false>
                         <<<blocks, threads, 0, stream>>>(
-                            in, outp, numel, rank, d_sizes, d_blocks,
-                            d_block_stride, d_size_stride, d_scales, d_zeros, qmin, qmax);
+                            in, outp, numel, grid, d_scales, scale_stride,
+                            d_zeros, zero_stride, qmin, qmax);
             } else if (bits == 2) {
                 if (has_zero)
                     quantize_affine_subbyte_group_kernel<2, true>
                         <<<blocks, threads, 0, stream>>>(
-                            in, outp, numel, rank, d_sizes, d_blocks,
-                            d_block_stride, d_size_stride, d_scales, d_zeros, qmin, qmax);
+                            in, outp, numel, grid, d_scales, scale_stride,
+                            d_zeros, zero_stride, qmin, qmax);
                 else
                     quantize_affine_subbyte_group_kernel<2, false>
                         <<<blocks, threads, 0, stream>>>(
-                            in, outp, numel, rank, d_sizes, d_blocks,
-                            d_block_stride, d_size_stride, d_scales, d_zeros, qmin, qmax);
+                            in, outp, numel, grid, d_scales, scale_stride,
+                            d_zeros, zero_stride, qmin, qmax);
             } else if (has_zero)
                 quantize_affine_subbyte_group_kernel<1, true>
                     <<<blocks, threads, 0, stream>>>(
-                        in, outp, numel, rank, d_sizes, d_blocks,
-                        d_block_stride, d_size_stride, d_scales, d_zeros, qmin, qmax);
+                        in, outp, numel, grid, d_scales, scale_stride,
+                        d_zeros, zero_stride, qmin, qmax);
             else
                 quantize_affine_subbyte_group_kernel<1, false>
                     <<<blocks, threads, 0, stream>>>(
-                        in, outp, numel, rank, d_sizes, d_blocks,
-                        d_block_stride, d_size_stride, d_scales, d_zeros, qmin, qmax);
+                        in, outp, numel, grid, d_scales, scale_stride,
+                        d_zeros, zero_stride, qmin, qmax);
         } else {
             auto* outp = out.data_ptr<float>();
             if (bits == 4) {
@@ -1126,39 +1153,39 @@ Tensor quantize_affine_cuda_impl(const Tensor& self,
                     dequantize_affine_subbyte_group_kernel<4, true>
                         <<<blocks, threads, 0, stream>>>(
                             static_cast<const uint8_t*>(input.data_ptr()),
-                            outp, numel, rank, d_sizes, d_blocks,
-                            d_block_stride, d_size_stride, d_scales, d_zeros);
+                            outp, numel, grid, d_scales, scale_stride,
+                            d_zeros, zero_stride);
                 else
                     dequantize_affine_subbyte_group_kernel<4, false>
                         <<<blocks, threads, 0, stream>>>(
                             static_cast<const uint8_t*>(input.data_ptr()),
-                            outp, numel, rank, d_sizes, d_blocks,
-                            d_block_stride, d_size_stride, d_scales, d_zeros);
+                            outp, numel, grid, d_scales, scale_stride,
+                            d_zeros, zero_stride);
             } else if (bits == 2) {
                 if (has_zero)
                     dequantize_affine_subbyte_group_kernel<2, true>
                         <<<blocks, threads, 0, stream>>>(
                             static_cast<const uint8_t*>(input.data_ptr()), outp,
-                            numel, rank, d_sizes, d_blocks, d_block_stride,
-                            d_size_stride, d_scales, d_zeros);
+                            numel, grid, d_scales, scale_stride,
+                            d_zeros, zero_stride);
                 else
                     dequantize_affine_subbyte_group_kernel<2, false>
                         <<<blocks, threads, 0, stream>>>(
                             static_cast<const uint8_t*>(input.data_ptr()), outp,
-                            numel, rank, d_sizes, d_blocks, d_block_stride,
-                            d_size_stride, d_scales, d_zeros);
+                            numel, grid, d_scales, scale_stride,
+                            d_zeros, zero_stride);
             } else if (has_zero)
                 dequantize_affine_subbyte_group_kernel<1, true>
                     <<<blocks, threads, 0, stream>>>(
                         static_cast<const uint8_t*>(input.data_ptr()), outp,
-                        numel, rank, d_sizes, d_blocks, d_block_stride,
-                        d_size_stride, d_scales, d_zeros);
+                        numel, grid, d_scales, scale_stride,
+                        d_zeros, zero_stride);
             else
                 dequantize_affine_subbyte_group_kernel<1, false>
                     <<<blocks, threads, 0, stream>>>(
                         static_cast<const uint8_t*>(input.data_ptr()), outp,
-                        numel, rank, d_sizes, d_blocks, d_block_stride,
-                        d_size_stride, d_scales, d_zeros);
+                        numel, grid, d_scales, scale_stride,
+                        d_zeros, zero_stride);
         }
     } else {
         if (Quantize) {
@@ -1167,43 +1194,43 @@ Tensor quantize_affine_cuda_impl(const Tensor& self,
                     if (has_zero)
                         quantize_affine_group_kernel<int8_t, true>
                             <<<blocks, threads, 0, stream>>>(
-                                in, out.data_ptr<int8_t>(), numel, rank,
-                                d_sizes, d_blocks, d_block_stride,
-                                d_size_stride, d_scales, d_zeros, qmin, qmax);
+                                in, out.data_ptr<int8_t>(), numel, grid,
+                                d_scales, scale_stride, d_zeros, zero_stride,
+                                qmin, qmax);
                     else
                         quantize_affine_group_kernel<int8_t, false>
                             <<<blocks, threads, 0, stream>>>(
-                                in, out.data_ptr<int8_t>(), numel, rank,
-                                d_sizes, d_blocks, d_block_stride,
-                                d_size_stride, d_scales, d_zeros, qmin, qmax);
+                                in, out.data_ptr<int8_t>(), numel, grid,
+                                d_scales, scale_stride, d_zeros, zero_stride,
+                                qmin, qmax);
                     break;
                 case DType::QUInt8:
                     if (has_zero)
                         quantize_affine_group_kernel<uint8_t, true>
                             <<<blocks, threads, 0, stream>>>(
-                                in, out.data_ptr<uint8_t>(), numel, rank,
-                                d_sizes, d_blocks, d_block_stride,
-                                d_size_stride, d_scales, d_zeros, qmin, qmax);
+                                in, out.data_ptr<uint8_t>(), numel, grid,
+                                d_scales, scale_stride, d_zeros, zero_stride,
+                                qmin, qmax);
                     else
                         quantize_affine_group_kernel<uint8_t, false>
                             <<<blocks, threads, 0, stream>>>(
-                                in, out.data_ptr<uint8_t>(), numel, rank,
-                                d_sizes, d_blocks, d_block_stride,
-                                d_size_stride, d_scales, d_zeros, qmin, qmax);
+                                in, out.data_ptr<uint8_t>(), numel, grid,
+                                d_scales, scale_stride, d_zeros, zero_stride,
+                                qmin, qmax);
                     break;
                 case DType::QInt32:
                     if (has_zero)
                         quantize_affine_group_kernel<int32_t, true>
                             <<<blocks, threads, 0, stream>>>(
-                                in, out.data_ptr<int32_t>(), numel, rank,
-                                d_sizes, d_blocks, d_block_stride,
-                                d_size_stride, d_scales, d_zeros, qmin, qmax);
+                                in, out.data_ptr<int32_t>(), numel, grid,
+                                d_scales, scale_stride, d_zeros, zero_stride,
+                                qmin, qmax);
                     else
                         quantize_affine_group_kernel<int32_t, false>
                             <<<blocks, threads, 0, stream>>>(
-                                in, out.data_ptr<int32_t>(), numel, rank,
-                                d_sizes, d_blocks, d_block_stride,
-                                d_size_stride, d_scales, d_zeros, qmin, qmax);
+                                in, out.data_ptr<int32_t>(), numel, grid,
+                                d_scales, scale_stride, d_zeros, zero_stride,
+                                qmin, qmax);
                     break;
                 default:
                     break;
@@ -1215,43 +1242,37 @@ Tensor quantize_affine_cuda_impl(const Tensor& self,
                     if (has_zero)
                         dequantize_affine_group_kernel<int8_t, true>
                             <<<blocks, threads, 0, stream>>>(
-                                input.data_ptr<int8_t>(), outp, numel, rank,
-                                d_sizes, d_blocks, d_block_stride,
-                                d_size_stride, d_scales, d_zeros);
+                                input.data_ptr<int8_t>(), outp, numel, grid,
+                                d_scales, scale_stride, d_zeros, zero_stride);
                     else
                         dequantize_affine_group_kernel<int8_t, false>
                             <<<blocks, threads, 0, stream>>>(
-                                input.data_ptr<int8_t>(), outp, numel, rank,
-                                d_sizes, d_blocks, d_block_stride,
-                                d_size_stride, d_scales, d_zeros);
+                                input.data_ptr<int8_t>(), outp, numel, grid,
+                                d_scales, scale_stride, d_zeros, zero_stride);
                     break;
                 case DType::QUInt8:
                     if (has_zero)
                         dequantize_affine_group_kernel<uint8_t, true>
                             <<<blocks, threads, 0, stream>>>(
-                                input.data_ptr<uint8_t>(), outp, numel, rank,
-                                d_sizes, d_blocks, d_block_stride,
-                                d_size_stride, d_scales, d_zeros);
+                                input.data_ptr<uint8_t>(), outp, numel, grid,
+                                d_scales, scale_stride, d_zeros, zero_stride);
                     else
                         dequantize_affine_group_kernel<uint8_t, false>
                             <<<blocks, threads, 0, stream>>>(
-                                input.data_ptr<uint8_t>(), outp, numel, rank,
-                                d_sizes, d_blocks, d_block_stride,
-                                d_size_stride, d_scales, d_zeros);
+                                input.data_ptr<uint8_t>(), outp, numel, grid,
+                                d_scales, scale_stride, d_zeros, zero_stride);
                     break;
                 case DType::QInt32:
                     if (has_zero)
                         dequantize_affine_group_kernel<int32_t, true>
                             <<<blocks, threads, 0, stream>>>(
-                                input.data_ptr<int32_t>(), outp, numel, rank,
-                                d_sizes, d_blocks, d_block_stride,
-                                d_size_stride, d_scales, d_zeros);
+                                input.data_ptr<int32_t>(), outp, numel, grid,
+                                d_scales, scale_stride, d_zeros, zero_stride);
                     else
                         dequantize_affine_group_kernel<int32_t, false>
                             <<<blocks, threads, 0, stream>>>(
-                                input.data_ptr<int32_t>(), outp, numel, rank,
-                                d_sizes, d_blocks, d_block_stride,
-                                d_size_stride, d_scales, d_zeros);
+                                input.data_ptr<int32_t>(), outp, numel, grid,
+                                d_scales, scale_stride, d_zeros, zero_stride);
                     break;
                 default:
                     break;
@@ -1259,14 +1280,6 @@ Tensor quantize_affine_cuda_impl(const Tensor& self,
         }
     }
     checkCuda(cudaGetLastError(), "quantize_affine kernel");
-    checkCuda(cudaFree(d_sizes), "quantize_affine cudaFree sizes");
-    checkCuda(cudaFree(d_blocks), "quantize_affine cudaFree blocks");
-    checkCuda(cudaFree(d_block_stride), "quantize_affine cudaFree block_stride");
-    checkCuda(cudaFree(d_size_stride), "quantize_affine cudaFree size_stride");
-    checkCuda(cudaFree(d_scales), "quantize_affine cudaFree scales");
-    if (has_zero) {
-        checkCuda(cudaFree(d_zeros), "quantize_affine cudaFree zeros");
-    }
     return out;
 }
 
@@ -1347,79 +1360,14 @@ float float8_max_value(DType dtype) {
     }
 }
 
-struct Float8LaunchParams {
-    int64_t rank = 0;
-    int64_t num_blocks = 0;
-    int64_t* d_sizes = nullptr;
-    int64_t* d_blocks = nullptr;
-    int64_t* d_block_stride = nullptr;
-    int64_t* d_size_stride = nullptr;
-    float* d_scales = nullptr;
-};
-
-Float8LaunchParams upload_float8_affine_params(
-    const AffineGroupParamsCuda& p, const std::vector<float>& scale_buf) {
-    Float8LaunchParams lp;
-    lp.rank = p.dim;
-    lp.num_blocks = p.num_blocks;
-    const int64_t rank_alloc = std::max<int64_t>(p.dim, 1);
-    const int64_t num_blocks_alloc = std::max<int64_t>(p.num_blocks, 1);
-    checkCuda(cudaMalloc(&lp.d_sizes, rank_alloc * sizeof(int64_t)),
-            "quantize_affine_float8 cudaMalloc sizes");
-    checkCuda(cudaMalloc(&lp.d_blocks, rank_alloc * sizeof(int64_t)),
-            "quantize_affine_float8 cudaMalloc blocks");
-    checkCuda(cudaMalloc(&lp.d_block_stride, rank_alloc * sizeof(int64_t)),
-            "quantize_affine_float8 cudaMalloc block_stride");
-    checkCuda(cudaMalloc(&lp.d_size_stride, rank_alloc * sizeof(int64_t)),
-            "quantize_affine_float8 cudaMalloc size_stride");
-    if (p.dim > 0) {
-        checkCuda(cudaMemcpy(lp.d_sizes, p.sizes.data(),
-                             p.dim * sizeof(int64_t),
-                             cudaMemcpyHostToDevice),
-                  "quantize_affine_float8 cudaMemcpy sizes");
-        checkCuda(cudaMemcpy(lp.d_blocks, p.blocks.data(),
-                             p.dim * sizeof(int64_t),
-                             cudaMemcpyHostToDevice),
-                  "quantize_affine_float8 cudaMemcpy blocks");
-        checkCuda(cudaMemcpy(lp.d_block_stride, p.block_stride.data(),
-                             p.dim * sizeof(int64_t),
-                             cudaMemcpyHostToDevice),
-                  "quantize_affine_float8 cudaMemcpy block_stride");
-        checkCuda(cudaMemcpy(lp.d_size_stride, p.size_stride.data(),
-                             p.dim * sizeof(int64_t),
-                             cudaMemcpyHostToDevice),
-                  "quantize_affine_float8 cudaMemcpy size_stride");
-    }
-    checkCuda(cudaMalloc(&lp.d_scales, num_blocks_alloc * sizeof(float)),
-              "quantize_affine_float8 cudaMalloc scales");
-    checkCuda(cudaMemcpy(lp.d_scales, scale_buf.data(),
-                         p.num_blocks * sizeof(float),
-                         cudaMemcpyHostToDevice),
-              "quantize_affine_float8 cudaMemcpy scales");
-    return lp;
-}
-
-void free_float8_affine_params(Float8LaunchParams& lp) {
-    checkCuda(cudaFree(lp.d_sizes), "quantize_affine_float8 cudaFree sizes");
-    checkCuda(cudaFree(lp.d_blocks), "quantize_affine_float8 cudaFree blocks");
-    checkCuda(cudaFree(lp.d_block_stride),
-              "quantize_affine_float8 cudaFree block_stride");
-    checkCuda(cudaFree(lp.d_size_stride),
-              "quantize_affine_float8 cudaFree size_stride");
-    checkCuda(cudaFree(lp.d_scales),
-              "quantize_affine_float8 cudaFree scales");
-}
-
 template <typename Float8T>
 __global__ void quantize_affine_float8_group_kernel(
-    const float* input, Float8T* output, int64_t numel, int64_t dim,
-    const int64_t* sizes, const int64_t* blocks, const int64_t* block_stride,
-    const int64_t* size_stride, const float* scales, float max_value) {
+    const float* input, Float8T* output, int64_t numel, AffineGridArg grid,
+    const float* scales, int64_t scale_stride, float max_value) {
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        const int64_t b =
-            cuda_block_of(i, dim, sizes, blocks, block_stride, size_stride);
-        const float scaled = input[i] / scales[b];
+        const int64_t b = grid.block_of(i);
+        const float scaled = input[i] / scales[b * scale_stride];
         const float clamped = fmaxf(-max_value, fminf(max_value, scaled));
         output[i] = Float8T(clamped);
     }
@@ -1427,47 +1375,32 @@ __global__ void quantize_affine_float8_group_kernel(
 
 template <typename Float8T>
 __global__ void dequantize_affine_float8_group_kernel(
-    const Float8T* input, float* output, int64_t numel, int64_t dim,
-    const int64_t* sizes, const int64_t* blocks, const int64_t* block_stride,
-    const int64_t* size_stride, const float* scales) {
+    const Float8T* input, float* output, int64_t numel, AffineGridArg grid,
+    const float* scales, int64_t scale_stride) {
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        const int64_t b =
-            cuda_block_of(i, dim, sizes, blocks, block_stride, size_stride);
-        output[i] = static_cast<float>(input[i]) * scales[b];
+        const int64_t b = grid.block_of(i);
+        output[i] = static_cast<float>(input[i]) * scales[b * scale_stride];
     }
-}
-
-__device__ __forceinline__ int64_t cuda_block_base(
-    int64_t b, int64_t dim, const int64_t* sizes, const int64_t* blocks,
-    const int64_t* block_stride, const int64_t* size_stride) {
-    int64_t base = 0;
-    for (int64_t d = 0; d < dim; ++d) {
-        const int64_t per = (sizes[d] + blocks[d] - 1) / blocks[d];
-        const int64_t bc = (b / block_stride[d]) % per;
-        base += (bc * blocks[d]) * size_stride[d];
-    }
-    return base;
 }
 
 __global__ void choose_scale_float8_kernel(
-    const float* input, float* output, int64_t num_blocks, int64_t dim,
-    const int64_t* sizes, const int64_t* blocks, const int64_t* block_stride,
-    const int64_t* size_stride, float lb, float ub, float max_value) {
+    const float* input, float* output, int64_t num_blocks, AffineGridArg grid,
+    float lb, float ub, float max_value) {
     for (int64_t b = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          b < num_blocks; b += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         float max_abs = 0.f;
-        const int64_t base =
-            cuda_block_base(b, dim, sizes, blocks, block_stride, size_stride);
+        const int64_t base = grid.block_base(b);
         int64_t block_numel = 1;
-        for (int64_t d = 0; d < dim; ++d) block_numel *= blocks[d];
+        for (int64_t d = 0; d < grid.dim; ++d) block_numel *= grid.block_size_at(d);
         for (int64_t t = 0; t < block_numel; ++t) {
             int64_t local = t;
             int64_t idx = base;
-            for (int64_t d = dim - 1; d >= 0; --d) {
-                const int64_t td = local % blocks[d];
-                local /= blocks[d];
-                idx += td * size_stride[d];
+            for (int64_t d = grid.dim - 1; d >= 0; --d) {
+                const int64_t blk = grid.block_size_at(d);
+                const int64_t td = local % blk;
+                local /= blk;
+                idx += td * grid.size_stride_at(d);
             }
             max_abs = fmaxf(max_abs, fabsf(input[idx]));
         }
@@ -1503,65 +1436,62 @@ Tensor quantize_affine_float8_cuda(const Tensor& self, const Tensor& scale,
     Tensor out = Tensor::empty(input.shape(), dtype, self.device());
     if (input.numel() == 0) return out;
 
-    const Tensor sc =
-        scale.to(Device(DeviceType::CPU), DType::Float32).contiguous();
     std::vector<int64_t> scale_sizes(dim, 1);
-    if (sc.numel() != 1) {
-        for (int64_t d = 0; d < dim; ++d) scale_sizes[d] = sc.size(d);
+    if (scale.numel() != 1) {
+        for (int64_t d = 0; d < dim; ++d) scale_sizes[d] = scale.size(d);
     }
     const std::vector<int64_t> block_size =
         float8_scale_block_size(input.shape(), scale_sizes,
                                "quantize_affine_float8");
     const AffineGroupParamsCuda p =
         make_affine_group_params_cuda(input.shape(), block_size);
-    std::vector<float> scale_buf(p.num_blocks);
-    if (sc.numel() == 1) {
-        std::fill(scale_buf.begin(), scale_buf.end(), *sc.data_ptr<float>());
-    } else {
-        std::memcpy(scale_buf.data(), sc.data_ptr<float>(),
-                    sizeof(float) * p.num_blocks);
-    }
-    Float8LaunchParams lp = upload_float8_affine_params(p, scale_buf);
-    const cudaStream_t stream = getCurrentCUDAStream().stream();
+    const Tensor scale_f32 =
+        (scale.dtype() == DType::Float32 && scale.is_contiguous())
+            ? scale
+            : scale.to(DType::Float32).contiguous();
+    const int64_t scale_stride = scale_f32.numel() == 1 ? 0 : 1;
+
+    const CUDAStream current_stream = getCurrentCUDAStream();
+    const cudaStream_t stream = current_stream.stream();
+    Tensor grid_ext_buf;
+    const AffineGridArg grid =
+        make_affine_grid_arg(p, self.device(), current_stream, grid_ext_buf);
+
     const int64_t numel = input.numel();
     const int threads = 128;
     const int blocks = static_cast<int>(
         std::min<int64_t>((numel + threads - 1) / threads, 65535));
     const float* in = input.data_ptr<float>();
+    const float* d_scales = scale_f32.data_ptr<float>();
     switch (dtype) {
         case DType::Float8_e4m3fn:
             quantize_affine_float8_group_kernel<Float8_e4m3fn>
                 <<<blocks, threads, 0, stream>>>(
-                    in, out.data_ptr<Float8_e4m3fn>(), numel, lp.rank,
-                    lp.d_sizes, lp.d_blocks, lp.d_block_stride,
-                    lp.d_size_stride, lp.d_scales, max_value);
+                    in, out.data_ptr<Float8_e4m3fn>(), numel, grid,
+                    d_scales, scale_stride, max_value);
             break;
         case DType::Float8_e4m3fnuz:
             quantize_affine_float8_group_kernel<Float8_e4m3fnuz>
                 <<<blocks, threads, 0, stream>>>(
-                    in, out.data_ptr<Float8_e4m3fnuz>(), numel, lp.rank,
-                    lp.d_sizes, lp.d_blocks, lp.d_block_stride,
-                    lp.d_size_stride, lp.d_scales, max_value);
+                    in, out.data_ptr<Float8_e4m3fnuz>(), numel, grid,
+                    d_scales, scale_stride, max_value);
             break;
         case DType::Float8_e5m2:
             quantize_affine_float8_group_kernel<Float8_e5m2>
                 <<<blocks, threads, 0, stream>>>(
-                    in, out.data_ptr<Float8_e5m2>(), numel, lp.rank,
-                    lp.d_sizes, lp.d_blocks, lp.d_block_stride,
-                    lp.d_size_stride, lp.d_scales, max_value);
+                    in, out.data_ptr<Float8_e5m2>(), numel, grid,
+                    d_scales, scale_stride, max_value);
             break;
         case DType::Float8_e5m2fnuz:
             quantize_affine_float8_group_kernel<Float8_e5m2fnuz>
                 <<<blocks, threads, 0, stream>>>(
-                    in, out.data_ptr<Float8_e5m2fnuz>(), numel, lp.rank,
-                    lp.d_sizes, lp.d_blocks, lp.d_block_stride,
-                    lp.d_size_stride, lp.d_scales, max_value);
+                    in, out.data_ptr<Float8_e5m2fnuz>(), numel, grid,
+                    d_scales, scale_stride, max_value);
             break;
         default:
             break;
     }
     checkCuda(cudaGetLastError(), "quantize_affine_float8 kernel");
-    free_float8_affine_params(lp);
     return out;
 }
 
@@ -1590,65 +1520,62 @@ Tensor dequantize_affine_float8_cuda(const Tensor& self, const Tensor& scale,
         return out;
     }
 
-    const Tensor sc =
-        scale.to(Device(DeviceType::CPU), DType::Float32).contiguous();
     std::vector<int64_t> scale_sizes(dim, 1);
-    if (sc.numel() != 1) {
-        for (int64_t d = 0; d < dim; ++d) scale_sizes[d] = sc.size(d);
+    if (scale.numel() != 1) {
+        for (int64_t d = 0; d < dim; ++d) scale_sizes[d] = scale.size(d);
     }
     const std::vector<int64_t> block_size =
         float8_scale_block_size(input.shape(), scale_sizes,
                                 "dequantize_affine_float8");
     const AffineGroupParamsCuda p =
         make_affine_group_params_cuda(input.shape(), block_size);
-    std::vector<float> scale_buf(p.num_blocks);
-    if (sc.numel() == 1) {
-        std::fill(scale_buf.begin(), scale_buf.end(), *sc.data_ptr<float>());
-    } else {
-        std::memcpy(scale_buf.data(), sc.data_ptr<float>(),
-                    sizeof(float) * p.num_blocks);
-    }
-    Float8LaunchParams lp = upload_float8_affine_params(p, scale_buf);
-    const cudaStream_t stream = getCurrentCUDAStream().stream();
+    const Tensor scale_f32 =
+        (scale.dtype() == DType::Float32 && scale.is_contiguous())
+            ? scale
+            : scale.to(DType::Float32).contiguous();
+    const int64_t scale_stride = scale_f32.numel() == 1 ? 0 : 1;
+
+    const CUDAStream current_stream = getCurrentCUDAStream();
+    const cudaStream_t stream = current_stream.stream();
+    Tensor grid_ext_buf;
+    const AffineGridArg grid =
+        make_affine_grid_arg(p, self.device(), current_stream, grid_ext_buf);
+
     const int64_t numel = input.numel();
     const int threads = 128;
     const int blocks = static_cast<int>(
         std::min<int64_t>((numel + threads - 1) / threads, 65535));
     float* outp = out.data_ptr<float>();
+    const float* d_scales = scale_f32.data_ptr<float>();
     switch (self.dtype()) {
         case DType::Float8_e4m3fn:
             dequantize_affine_float8_group_kernel<Float8_e4m3fn>
                 <<<blocks, threads, 0, stream>>>(
-                    input.data_ptr<Float8_e4m3fn>(), outp, numel, lp.rank,
-                    lp.d_sizes, lp.d_blocks, lp.d_block_stride,
-                    lp.d_size_stride, lp.d_scales);
+                    input.data_ptr<Float8_e4m3fn>(), outp, numel, grid,
+                    d_scales, scale_stride);
             break;
         case DType::Float8_e4m3fnuz:
             dequantize_affine_float8_group_kernel<Float8_e4m3fnuz>
                 <<<blocks, threads, 0, stream>>>(
-                    input.data_ptr<Float8_e4m3fnuz>(), outp, numel, lp.rank,
-                    lp.d_sizes, lp.d_blocks, lp.d_block_stride,
-                    lp.d_size_stride, lp.d_scales);
+                    input.data_ptr<Float8_e4m3fnuz>(), outp, numel, grid,
+                    d_scales, scale_stride);
             break;
         case DType::Float8_e5m2:
             dequantize_affine_float8_group_kernel<Float8_e5m2>
                 <<<blocks, threads, 0, stream>>>(
-                    input.data_ptr<Float8_e5m2>(), outp, numel, lp.rank,
-                    lp.d_sizes, lp.d_blocks, lp.d_block_stride,
-                    lp.d_size_stride, lp.d_scales);
+                    input.data_ptr<Float8_e5m2>(), outp, numel, grid,
+                    d_scales, scale_stride);
             break;
         case DType::Float8_e5m2fnuz:
             dequantize_affine_float8_group_kernel<Float8_e5m2fnuz>
                 <<<blocks, threads, 0, stream>>>(
-                    input.data_ptr<Float8_e5m2fnuz>(), outp, numel, lp.rank,
-                    lp.d_sizes, lp.d_blocks, lp.d_block_stride,
-                    lp.d_size_stride, lp.d_scales);
+                    input.data_ptr<Float8_e5m2fnuz>(), outp, numel, grid,
+                    d_scales, scale_stride);
             break;
         default:
             break;
     }
     checkCuda(cudaGetLastError(), "dequantize_affine_float8 kernel");
-    free_float8_affine_params(lp);
     if (output_dtype != DType::Float32) {
         out = out.to(output_dtype);
     }
@@ -1693,53 +1620,19 @@ Tensor choose_scale_float8_cuda(const Tensor& self,
         ? static_cast<float>(*hp_value_ub)
         : std::numeric_limits<float>::infinity();
 
-    const int64_t rank_alloc = std::max<int64_t>(p.dim, 1);
-    const int64_t num_blocks_alloc = std::max<int64_t>(p.num_blocks, 1);
-    int64_t* d_sizes = nullptr;
-    int64_t* d_blocks = nullptr;
-    int64_t* d_block_stride = nullptr;
-    int64_t* d_size_stride = nullptr;
-    checkCuda(cudaMalloc(&d_sizes, rank_alloc * sizeof(int64_t)),
-              "choose_scale_float8 cudaMalloc sizes");
-    checkCuda(cudaMalloc(&d_blocks, rank_alloc * sizeof(int64_t)),
-              "choose_scale_float8 cudaMalloc blocks");
-    checkCuda(cudaMalloc(&d_block_stride, rank_alloc * sizeof(int64_t)),
-              "choose_scale_float8 cudaMalloc block_stride");
-    checkCuda(cudaMalloc(&d_size_stride, rank_alloc * sizeof(int64_t)),
-              "choose_scale_float8 cudaMalloc size_stride");
-    if (p.dim > 0) {
-        checkCuda(cudaMemcpy(d_sizes, p.sizes.data(),
-                             p.dim * sizeof(int64_t),
-                             cudaMemcpyHostToDevice),
-                  "choose_scale_float8 cudaMemcpy sizes");
-        checkCuda(cudaMemcpy(d_blocks, p.blocks.data(),
-                             p.dim * sizeof(int64_t),
-                             cudaMemcpyHostToDevice),
-                  "choose_scale_float8 cudaMemcpy blocks");
-        checkCuda(cudaMemcpy(d_block_stride, p.block_stride.data(),
-                             p.dim * sizeof(int64_t),
-                             cudaMemcpyHostToDevice),
-                  "choose_scale_float8 cudaMemcpy block_stride");
-        checkCuda(cudaMemcpy(d_size_stride, p.size_stride.data(),
-                             p.dim * sizeof(int64_t),
-                             cudaMemcpyHostToDevice),
-                  "choose_scale_float8 cudaMemcpy size_stride");
-    }
+    const CUDAStream current_stream = getCurrentCUDAStream();
+    const cudaStream_t stream = current_stream.stream();
+    Tensor grid_ext_buf;
+    const AffineGridArg grid =
+        make_affine_grid_arg(p, self.device(), current_stream, grid_ext_buf);
 
-    const cudaStream_t stream = getCurrentCUDAStream().stream();
     const int threads = 128;
     const int blocks = static_cast<int>(
         std::min<int64_t>((p.num_blocks + threads - 1) / threads, 65535));
     choose_scale_float8_kernel<<<blocks, threads, 0, stream>>>(
-        input.data_ptr<float>(), out.data_ptr<float>(), p.num_blocks, p.dim,
-        d_sizes, d_blocks, d_block_stride, d_size_stride, lb, ub, max_value);
+        input.data_ptr<float>(), out.data_ptr<float>(), p.num_blocks, grid,
+        lb, ub, max_value);
     checkCuda(cudaGetLastError(), "choose_scale_float8 kernel");
-    checkCuda(cudaFree(d_sizes), "choose_scale_float8 cudaFree sizes");
-    checkCuda(cudaFree(d_blocks), "choose_scale_float8 cudaFree blocks");
-    checkCuda(cudaFree(d_block_stride),
-              "choose_scale_float8 cudaFree block_stride");
-    checkCuda(cudaFree(d_size_stride),
-              "choose_scale_float8 cudaFree size_stride");
     return out;
 }
 

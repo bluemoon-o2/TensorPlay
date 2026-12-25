@@ -98,7 +98,7 @@ class EffectType(enum.Enum):
     UNORDERED = "unordered"
 
 
-#: Sentinel markers matching ``torch.library`` for schema-less & deprecated APIs.
+#: Sentinel markers for schema-less & deprecated custom-op APIs.
 NAMELESS_SCHEMA = "NAMELESS_SCHEMA"
 deprecated = "deprecated"
 
@@ -159,7 +159,7 @@ class CustomOpContext:
     ) -> Any:
         """Allocate a fresh unbacked ``SymInt`` representing a data-dependent extent.
 
-        Accepts both PyTorch's ``min``/``max`` and ``min_size``/``max_size`` keywords.
+        Accepts both ``min``/``max`` and ``min_size``/``max_size`` keywords.
         """
 
         eff_min = min if min is not None else (min_size if min_size is not None else 0)
@@ -593,7 +593,7 @@ class CustomOpDef:
 
     @property
     def default(self) -> "OpOverload":
-        """Default overload view (``op.default``), matching ``torch.ops``."""
+        """Default overload view (``op.default``)."""
 
         if self._default_overload is None:
             self._default_overload = OpOverload(self, "default")
@@ -943,7 +943,7 @@ class CustomOpDef:
             #    get_ctx().new_dynamic_size()).
             # 2) triton_op / tile_lang_op run their Python wrapper body while
             #    wrap_triton / wrap_tilelang skip GPU kernel launches on meta
-            #    tensors — matching torch.library.triton_op zero-boilerplate fake!
+            #    tensors for zero-boilerplate metadata propagation.
             # 3) Explicit "meta" kernel or device-agnostic composite body.
             target_fn = self._fake_fn
             if target_fn is None:

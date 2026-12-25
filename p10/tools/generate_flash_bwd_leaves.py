@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Emit one translation unit per fused-attention backward leaf.
 
-Mirrors generate_flash_leaves.py: splitting the backward schedule by head dim,
+Follows the same layout as generate_flash_leaves.py: splitting the backward schedule by head dim,
 element type, causal flag, and dropout flag lets nvcc compile all 44 leaves in
 parallel instead of serializing every backward kernel instantiation inside
 AttentionKernels.cu.

@@ -91,7 +91,7 @@ __global__ void upsample_trilinear3d_backward_out_frame(
 
     const int64_t w2 = index % width2;
     const int64_t h2 = (index / width2) % height2;
-    const int64_t t2 = index / (height2 * width2);
+    const int64_t t2 = (index / (height2 * width2)) % depth2;
     const int64_t n_c = index / (depth2 * height2 * width2);
 
     const accscalar_t t1r = area_pixel_compute_source_index(rdepth, t2, align_corners, false);
@@ -136,7 +136,7 @@ Tensor upsample_trilinear3d_cuda(const Tensor& self, const std::vector<int64_t>&
     const int64_t batchsize = in.size(0), channels = in.size(1);
     const int64_t depth1 = in.size(2), height1 = in.size(3), width1 = in.size(4);
     const int64_t depth2 = output_size[0], height2 = output_size[1], width2 = output_size[2];
-    if (in.numel() == 0) return result;
+    if (in.numel() == 0 || depth2 == 0 || height2 == 0 || width2 == 0) return result;
     UP_DISPATCH(in, {
         dim3 block, grid;
         launch_dims(depth2 * height2 * width2, block, grid);
@@ -164,11 +164,12 @@ Tensor upsample_trilinear3d_backward_cuda(const Tensor& grad_output, const std::
     const int64_t depth1 = input_size[2], height1 = input_size[3], width1 = input_size[4];
     const int64_t depth2 = output_size[0], height2 = output_size[1], width2 = output_size[2];
     if (go.numel() == 0 || depth1 * height1 * width1 == 0 || depth2 * height2 * width2 == 0) return grad_input;
+    const int64_t o_numel = batchsize * channels * depth2 * height2 * width2;
     UP_DISPATCH(go, {
         dim3 block, grid;
-        launch_dims(depth2 * height2 * width2, block, grid);
+        launch_dims(o_numel, block, grid);
         upsample_trilinear3d_backward_out_frame<accscalar_t, scalar_t><<<grid, block, 0, getCurrentCUDAStream().stream()>>>(
-            depth2 * height2 * width2,
+            o_numel,
             area_pixel_compute_scale_h<accscalar_t>(depth1, depth2, align_corners, scales_d),
             area_pixel_compute_scale_h<accscalar_t>(height1, height2, align_corners, scales_h),
             area_pixel_compute_scale_h<accscalar_t>(width1, width2, align_corners, scales_w),
