@@ -9,6 +9,7 @@ set(P10_SOURCES
     src/PrivateUse1Hooks.cpp
     src/HostFallback.cpp
     src/StableABI.cpp
+    src/PlayRuntime.cpp
     src/Exception.cpp
     src/FileCheck.cpp
     src/Generator.cpp

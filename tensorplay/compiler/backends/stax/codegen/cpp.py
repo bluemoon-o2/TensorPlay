@@ -3182,14 +3182,19 @@ class CppVecKernel(CppKernel):
         stride = self._try_get_const_stride(index, tiling_var)
         code = IndentedBuffer()
         if stride == 1:
+            full_vec = (
+                dtype == tp.float
+                and self.tail_size is None
+                and self.num_elems == self.vec_isa.nelements(dtype)
+            )
             if accu_store:
                 load = (
                     f"{self._get_vec_type(dtype)}::loadu({var_expr})"
-                    if dtype == tp.float and self.tail_size is None
+                    if full_vec
                     else f"{self._get_vec_type(dtype)}::loadu({var_expr}, {cexpr_index(self.num_elems)})"
                 )
                 value = f"({value} + {load})"
-            if dtype == tp.float and self.tail_size is None:
+            if full_vec:
                 code.writeline(f"{value}.store({var_expr});")
             else:
                 code.writeline(
@@ -4030,12 +4035,19 @@ class CppTile2DKernel(CppVecKernel):
             )
             # vector store inside the kernel inner loop
             storebuf = f"{tile_var} + {cexpr_index(inner * self.num_elems)}"
-            if self.tail_size or V.graph.get_dtype(name) in DTYPE_LOWP_FP + [
-                tp.uint8,
-                tp.int8,
-                tp.float8_e4m3fn,
-                tp.float8_e5m2,
-            ]:
+            dtype_name = V.graph.get_dtype(name)
+            if (
+                self.tail_size
+                or self.num_elems != self.vec_isa.nelements(dtype_name)
+                or dtype_name
+                in DTYPE_LOWP_FP
+                + [
+                    tp.uint8,
+                    tp.int8,
+                    tp.float8_e4m3fn,
+                    tp.float8_e5m2,
+                ]
+            ):
                 line = f"{value}.store({storebuf}, {cexpr_index(self.num_elems)});"
             else:
                 line = f"{value}.store({storebuf});"

@@ -233,3 +233,268 @@ def test_play_external_mega_weight_shard_and_fresh_process(tmp_path):
     assert res.returncode == 0, res.stderr + res.stdout
     got = tp.tensor(json.loads(res.stdout.strip()))
     assert tp.allclose(got, tp.tensor(ref), atol=1e-4, rtol=1e-4)
+
+
+def _find_play_c_runtime_paths():
+    """Locate tensorplay/play/c_api.h and libp10.so for standalone C11 tests."""
+    import ctypes
+    from pathlib import Path
+
+    pkg_dir = Path(tp.__file__).resolve().parent
+    repo_root = pkg_dir.parent
+    include_dir = None
+    for candidate in (repo_root / "p10" / "include", pkg_dir / "include" / "p10"):
+        if (candidate / "tensorplay" / "play" / "c_api.h").is_file():
+            include_dir = candidate
+            break
+    libp10 = pkg_dir / "lib" / "libp10.so"
+    if include_dir is None or not libp10.is_file():
+        return None
+    try:
+        lib = ctypes.CDLL(str(libp10))
+        if not hasattr(lib, "tp_play_open"):
+            return None
+    except OSError:
+        return None
+    return include_dir, libp10
+
+
+def test_play_c11_zero_python_runtime_cpu_and_cuda(tmp_path):
+    """Compile and run a pure C++ binary linking ONLY libp10.so (zero Python)."""
+    import shutil
+
+    paths = _find_play_c_runtime_paths()
+    if paths is None:
+        pytest.skip("libp10.so without tp_play_* C11 runtime symbols")
+    cxx = shutil.which("g++") or shutil.which("clang++")
+    if cxx is None:
+        pytest.skip("C++ compiler not available")
+
+    include_dir, libp10 = paths
+    has_cuda = tp.cuda.is_available()
+
+    model = _PlayMLP(16, 32, 8).eval()
+    x_cpu = tp.randn(4, 16)
+    with tp.no_grad():
+        ref_cpu = model(x_cpu)
+
+    play_path = tmp_path / "c11_universal.play"
+    if has_cuda:
+        model_cuda = _PlayMLP(16, 32, 8).cuda().eval()
+        model_cuda.load_state_dict(model.state_dict())
+        x_cuda = x_cpu.cuda()
+        compile_play(
+            model_cuda,
+            [x_cuda],
+            str(play_path),
+            targets=("cuda", "cpu"),
+            include_ir=False,
+        )
+    else:
+        compile_play(
+            model,
+            [x_cpu],
+            str(play_path),
+            targets=("cpu",),
+            include_ir=False,
+        )
+
+    # Write input & expected output float32 raw binary files for the pure C++ binary
+    in_bin = tmp_path / "input.bin"
+    out_cpu_bin = tmp_path / "out_cpu.bin"
+    out_cuda_bin = tmp_path / "out_cuda.bin"
+    in_bin.write_bytes(x_cpu.contiguous().numpy().tobytes())
+
+    cpp_src = tmp_path / "play_runner_zero_python.cpp"
+    cpp_src.write_text(
+        r'''
+#include "tensorplay/play/c_api.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <fstream>
+#include <vector>
+
+static bool read_file(const char* path, std::vector<float>& buf) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    auto sz = in.tellg();
+    in.seekg(0);
+    buf.resize(static_cast<size_t>(sz) / sizeof(float));
+    return static_cast<bool>(in.read(reinterpret_cast<char*>(buf.data()), sz));
+}
+
+static bool write_file(const char* path, const std::vector<float>& buf) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(buf.data()),
+              static_cast<std::streamsize>(buf.size() * sizeof(float)));
+    return out.good();
+}
+
+int main(int argc, char** argv) {
+    if (argc < 5) {
+        std::fprintf(stderr, "usage: runner <play> <in.bin> <out.bin> <cpu|cuda>\n");
+        return 2;
+    }
+    const char* play_path = argv[1];
+    const char* in_path = argv[2];
+    const char* out_path = argv[3];
+    const bool want_cuda = std::strcmp(argv[4], "cuda") == 0;
+
+    uint32_t major = 0, minor = 0;
+    if (tp_play_abi_version(&major, &minor) != TP_PLAY_OK || major != 1) {
+        std::fprintf(stderr, "abi_version failed: %s\n", tp_play_last_error());
+        return 3;
+    }
+
+    TP_PlayOpenOptions opts{};
+    opts.struct_size = sizeof(opts);
+    opts.model_name = nullptr;
+    opts.device_preference = want_cuda ? TP_PLAY_DEVICE_CUDA : TP_PLAY_DEVICE_CPU;
+    opts.device_index = 0;
+    opts.verify_crc32 = 1;
+
+    TP_PlayHandle handle = nullptr;
+    if (tp_play_open(play_path, &opts, &handle) != TP_PLAY_OK) {
+        std::fprintf(stderr, "tp_play_open failed: %s\n", tp_play_last_error());
+        return 4;
+    }
+
+    TP_PlayInfo info{};
+    if (tp_play_get_info(handle, &info) != TP_PLAY_OK) {
+        std::fprintf(stderr, "tp_play_get_info failed: %s\n", tp_play_last_error());
+        tp_play_close(handle);
+        return 5;
+    }
+    if (info.num_inputs != 1 || info.num_outputs != 1) {
+        std::fprintf(stderr, "unexpected io counts: %d/%d\n", info.num_inputs, info.num_outputs);
+        tp_play_close(handle);
+        return 6;
+    }
+    if (!want_cuda && info.zero_copy_mmap != 1) {
+        std::fprintf(stderr, "expected zero_copy_mmap=1 on CPU, got %d\n", info.zero_copy_mmap);
+        tp_play_close(handle);
+        return 7;
+    }
+
+    TP_PlaySlotInfo in_slot{}, out_slot{};
+    if (tp_play_get_input_slot(handle, 0, &in_slot) != TP_PLAY_OK ||
+        tp_play_get_output_slot(handle, 0, &out_slot) != TP_PLAY_OK) {
+        std::fprintf(stderr, "slot query failed: %s\n", tp_play_last_error());
+        tp_play_close(handle);
+        return 8;
+    }
+
+    std::vector<float> x_host;
+    if (!read_file(in_path, x_host) ||
+        static_cast<int64_t>(x_host.size() * sizeof(float)) != in_slot.nbytes) {
+        std::fprintf(stderr, "input read/size mismatch\n");
+        tp_play_close(handle);
+        return 9;
+    }
+    std::vector<float> y_host(static_cast<size_t>(out_slot.nbytes) / sizeof(float), 0.0f);
+
+    if (!want_cuda) {
+        const void* ins[1] = { x_host.data() };
+        void* outs[1] = { y_host.data() };
+        if (tp_play_run(handle, ins, outs, nullptr, nullptr) != TP_PLAY_OK) {
+            std::fprintf(stderr, "tp_play_run CPU failed: %s\n", tp_play_last_error());
+            tp_play_close(handle);
+            return 10;
+        }
+    } else {
+        using CudaMallocFn = int (*)(void**, size_t);
+        using CudaFreeFn = int (*)(void*);
+        using CudaMemcpyFn = int (*)(void*, const void*, size_t, int);
+        using CudaSyncFn = int (*)();
+        auto pMalloc = reinterpret_cast<CudaMallocFn>(dlsym(RTLD_DEFAULT, "cudaMalloc"));
+        auto pFree = reinterpret_cast<CudaFreeFn>(dlsym(RTLD_DEFAULT, "cudaFree"));
+        auto pMemcpy = reinterpret_cast<CudaMemcpyFn>(dlsym(RTLD_DEFAULT, "cudaMemcpy"));
+        auto pSync = reinterpret_cast<CudaSyncFn>(dlsym(RTLD_DEFAULT, "cudaDeviceSynchronize"));
+        if (!pMalloc || !pFree || !pMemcpy || !pSync) {
+            std::fprintf(stderr, "CUDA runtime symbols missing\n");
+            tp_play_close(handle);
+            return 11;
+        }
+        void* d_in = nullptr;
+        void* d_out = nullptr;
+        if (pMalloc(&d_in, static_cast<size_t>(in_slot.nbytes)) != 0 ||
+            pMalloc(&d_out, static_cast<size_t>(out_slot.nbytes)) != 0) {
+            std::fprintf(stderr, "cudaMalloc failed\n");
+            tp_play_close(handle);
+            return 12;
+        }
+        pMemcpy(d_in, x_host.data(), static_cast<size_t>(in_slot.nbytes), 1);
+        const void* ins[1] = { d_in };
+        void* outs[1] = { d_out };
+        if (tp_play_run(handle, ins, outs, nullptr, nullptr) != TP_PLAY_OK) {
+            std::fprintf(stderr, "tp_play_run CUDA failed: %s\n", tp_play_last_error());
+            pFree(d_in);
+            pFree(d_out);
+            tp_play_close(handle);
+            return 13;
+        }
+        pSync();
+        pMemcpy(y_host.data(), d_out, static_cast<size_t>(out_slot.nbytes), 2);
+        pFree(d_in);
+        pFree(d_out);
+    }
+
+    tp_play_close(handle);
+    if (!write_file(out_path, y_host)) {
+        std::fprintf(stderr, "failed to write output\n");
+        return 14;
+    }
+    return 0;
+}
+''',
+        encoding="utf-8",
+    )
+
+    exe = tmp_path / "play_runner_zero_python"
+    compile_cmd = [
+        cxx,
+        "-std=c++17",
+        "-O2",
+        str(cpp_src),
+        f"-I{include_dir}",
+        str(libp10),
+        f"-Wl,-rpath,{libp10.parent}",
+        "-ldl",
+        "-o",
+        str(exe),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, timeout=60)
+    assert comp.returncode == 0, comp.stderr + comp.stdout
+
+    # Run pure C++ binary on CPU (zero-copy mmap, zero Python!)
+    run_cpu = subprocess.run(
+        [str(exe), str(play_path), str(in_bin), str(out_cpu_bin), "cpu"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert run_cpu.returncode == 0, run_cpu.stderr + run_cpu.stdout
+    import numpy as np
+
+    got_cpu = tp.tensor(
+        np.frombuffer(out_cpu_bin.read_bytes(), dtype=np.float32).reshape(ref_cpu.shape).copy()
+    )
+    assert tp.allclose(got_cpu, ref_cpu, atol=1e-4, rtol=1e-4)
+
+    # Run the exact same pure C++ binary on CUDA (RTX GPU, embedded Triton cubins!)
+    if has_cuda:
+        run_cuda = subprocess.run(
+            [str(exe), str(play_path), str(in_bin), str(out_cuda_bin), "cuda"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert run_cuda.returncode == 0, run_cuda.stderr + run_cuda.stdout
+        got_cuda = tp.tensor(
+            np.frombuffer(out_cuda_bin.read_bytes(), dtype=np.float32).reshape(ref_cpu.shape).copy()
+        )
+        assert tp.allclose(got_cuda, ref_cpu, atol=1e-4, rtol=1e-4)
+

@@ -80,7 +80,7 @@ def test_builder_reports_failure_detail(tmp_path):
 def test_vec_isa_metadata():
     assert VecAVX2().bit_width == 256
     assert VecAVX2().nelements() == 8
-    assert VecDefault().nelements() == 4
+    assert VecDefault().nelements() == VecDefault().bit_width // 32
     assert "-mavx2" in VecAVX2().build_arch_flags()
     assert VecAVX2().definitions()[0] == "-DCPU_CAPABILITY_AVX2"
     assert not InvalidVecISA()

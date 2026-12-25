@@ -18,15 +18,14 @@ from __future__ import annotations
 
 import ctypes
 import os
+import platform
 import subprocess
 import tempfile
 from typing import Any, Optional
 
 from .kernel_cache import default_cache
 
-# Lane counts per element width for each SIMD tier (used by codegen to size
-# the per-chunk element tile).
-_NELEMENTS_F32 = {"avx512": 16, "avx2": 8, "default": 4}
+_IS_AARCH64 = platform.machine().lower() in ("aarch64", "arm64")
 
 
 class VecISA:
@@ -52,19 +51,19 @@ class VecISA:
     def nelements(self, dtype=None) -> int:
         """How many values of this type one vector of the machine's width holds.
 
-        The answer depends on the type: a machine whose vector is 512 bits wide
-        holds sixteen single-precision values in it and thirty-two half-width
-        ones, so a caller that is told the width in values rather than in bits
-        has to say which type it meant.
+        Computed directly from ``bit_width`` so the codegen lane count always
+        matches ``Vectorized<T>::size()`` (``VECTOR_WIDTH / sizeof(T)``) in
+        ``cpu/vec/vec_base.h``.
         """
 
-        import tensorplay as tp
-
-        n = _NELEMENTS_F32.get(self.name, 4)
+        width_bytes = self.bit_width // 8
+        if width_bytes <= 0:
+            return 0
         if dtype is None:
-            return n
-        itemsize = getattr(dtype, "itemsize", 4) or 4
-        return max(1, n * 4 // int(itemsize))
+            itemsize = 4
+        else:
+            itemsize = getattr(dtype, "itemsize", 4) or 4
+        return max(1, width_bytes // int(itemsize))
 
     def definitions(self) -> list[str]:
         macros = list(self.macros)
@@ -90,10 +89,11 @@ class VecISA:
 
         return "|".join(
             (
-                "stax-cpu-isa-v1",
+                "stax-cpu-isa-v2",
                 self.name,
                 get_compiler_version_info(get_cpp_compiler()),
                 _package_version(),
+                _runtime_lib_stamp(self._dirs),
             )
         )
 
@@ -189,6 +189,13 @@ class VecISA:
                     fh.write("ok\n")
             except OSError:
                 pass
+        else:
+            # Remove a broken probe binary so subsequent runs after fixing
+            # the runtime library do not keep retrying a stale artifact.
+            try:
+                os.unlink(output_path)
+            except OSError:
+                pass
         return load_ok
 
 
@@ -232,6 +239,20 @@ def _package_version() -> str:
         return "unknown"
 
 
+def _runtime_lib_stamp(dirs: Optional[tuple[str, str, str]]) -> str:
+    if dirs is None:
+        return "nolib"
+    lib_dir = dirs[2]
+    for name in ("libp10.so", "libp10.dylib", "p10.dll"):
+        path = os.path.join(lib_dir, name)
+        try:
+            st = os.stat(path)
+            return f"{name}:{st.st_mtime_ns}:{st.st_size}"
+        except OSError:
+            continue
+    return "nolib"
+
+
 class VecAVX512(VecISA):
     name = "avx512"
     @property
@@ -263,7 +284,7 @@ class VecDefault(VecISA):
     name = "default"
     @property
     def bit_width(self) -> int:
-        return 256
+        return 128 if _IS_AARCH64 else 256
 
     macros = ("CPU_CAPABILITY_DEFAULT", "HAVE_AVX2_CPU_DEFINITION")
     arch_flags = ()
