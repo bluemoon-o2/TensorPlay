@@ -95,7 +95,7 @@ struct TensorEncoder final {
     const DeviceMap& device_map;
 
     size_t storage_index(const tensorplay::Tensor& tensor) {
-        const auto impl = tensor.unsafeGetTensorImpl();
+        const auto& impl = tensor.unsafeGetTensorImpl();
         if (!impl || !impl->has_storage()) {
             throw std::runtime_error("RPC tensor has no transferable storage");
         }
@@ -139,7 +139,7 @@ struct TensorEncoder final {
                 py::cast(tensor.is_coalesced()),
                 py::cast(tensor.requires_grad()));
         }
-        const auto impl = tensor.unsafeGetTensorImpl();
+        const auto& impl = tensor.unsafeGetTensorImpl();
         const size_t index = storage_index(tensor);
         return py::make_tuple(
             py::str("dense"),

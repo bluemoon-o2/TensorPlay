@@ -62,8 +62,8 @@ inline bool destination_takes(const Tensor& out, const Device& device, DType wan
 // stored; a second window, or the same window read at another width, leaves
 // whichever value the chunks stored last.
 inline bool read_while_write_is_safe(const Tensor& operand, const Tensor& out) {
-    const auto operand_impl = operand.unsafeGetTensorImpl();
-    const auto out_impl = out.unsafeGetTensorImpl();
+    const auto& operand_impl = operand.unsafeGetTensorImpl();
+    const auto& out_impl = out.unsafeGetTensorImpl();
     if (!operand_impl || !out_impl) {
         return false;
     }

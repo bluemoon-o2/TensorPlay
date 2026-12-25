@@ -77,9 +77,42 @@ inline Target cast_value(const Source& src) {
     }
 }
  
+template <typename T>
+struct MaybeOwnedTraits;
+
+template <typename T>
+class MaybeOwned;
+
+template <typename T>
+struct ExclusivelyOwnedTraits;
+
+class TensorRef;
+class OptionalTensorRef;
+
 class P10_API Tensor {
 private:
     intrusive_ptr<TensorImpl> impl_;
+
+public:
+    struct unsafe_borrow_t {
+        explicit unsafe_borrow_t() = default;
+    };
+
+private:
+    // Construct a +0 non-owning handle referencing rhs's TensorImpl without
+    // modifying reference counts.  Must be released via unsafeReleaseTensorImpl
+    // before destruction.
+    explicit Tensor(unsafe_borrow_t, const Tensor& rhs) noexcept
+        : impl_(intrusive_ptr<TensorImpl>::reclaim(rhs.impl_.get())) {}
+
+    TensorImpl* unsafeReleaseTensorImpl() noexcept {
+        return impl_.release_raw();
+    }
+
+    friend struct MaybeOwnedTraits<Tensor>;
+    friend struct ExclusivelyOwnedTraits<Tensor>;
+    friend class TensorRef;
+    friend class OptionalTensorRef;
 
 public:
     // Constructors
@@ -182,6 +215,13 @@ public:
     Tensor transform_value() const;
     bool is_pinned() const;
     Tensor pin_memory() const;
+    // Borrow *this with zero reference-count traffic when it already satisfies
+    // `memory_format`, or materialize an owned contiguous copy otherwise.
+    // Definition lives in MaybeOwned.h.
+    MaybeOwned<Tensor> expect_contiguous(
+        MemoryFormat memory_format = MemoryFormat::Contiguous) const &;
+    MaybeOwned<Tensor> expect_contiguous(
+        MemoryFormat memory_format = MemoryFormat::Contiguous) && = delete;
     // Tensor contiguous() const; // Generated
     // Materializes *this with the canonical strides of `format` (NHWC /
     // NDHWC); returns *this unchanged when it already matches. Preserve

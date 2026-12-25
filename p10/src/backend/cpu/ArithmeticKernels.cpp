@@ -1,4 +1,5 @@
 #include "Tensor.h"
+#include "MaybeOwned.h"
 #include "Complex.h"
 #include "SparseKernels.h"
 #include "Dispatcher.h"
@@ -2139,8 +2140,8 @@ Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
 #endif
     #ifdef USE_ONEDNN
     if (OneDNNContext::is_enabled()) {
-        auto self_impl = self.unsafeGetTensorImpl();
-        auto other_impl = other.unsafeGetTensorImpl();
+        const auto& self_impl = self.unsafeGetTensorImpl();
+        const auto& other_impl = other.unsafeGetTensorImpl();
         bool self_blocked = self_impl->has_onednn_md();
         bool other_blocked = other_impl->has_onednn_md();
 
@@ -2850,8 +2851,8 @@ Tensor mul_kernel(const Tensor& self, const Tensor& other) {
 #endif
     #ifdef USE_ONEDNN
     if (OneDNNContext::is_enabled()) {
-        auto self_impl = self.unsafeGetTensorImpl();
-        auto other_impl = other.unsafeGetTensorImpl();
+        const auto& self_impl = self.unsafeGetTensorImpl();
+        const auto& other_impl = other.unsafeGetTensorImpl();
         bool self_blocked = self_impl->has_onednn_md();
         bool other_blocked = other_impl->has_onednn_md();
 
@@ -2959,13 +2960,13 @@ Tensor mul_kernel(const Tensor& self, const Tensor& other) {
          self.dtype() == DType::ComplexDouble) &&
         other.dtype() == self.dtype() && self.shape() == other.shape() &&
         self.numel() >= 4096) {
-        Tensor self_contig = self.is_contiguous() ? self : self.contiguous();
-        Tensor other_contig = other.is_contiguous() ? other : other.contiguous();
+        auto self_contig = self.expect_contiguous();
+        auto other_contig = other.expect_contiguous();
         Tensor out = Tensor::empty(
             static_cast<std::vector<int64_t>>(self.shape()), self.dtype(),
             self.device());
-        if (veccomplex::try_binary(self_contig.data_ptr(),
-                                   other_contig.data_ptr(), out.data_ptr(),
+        if (veccomplex::try_binary(self_contig->data_ptr(),
+                                   other_contig->data_ptr(), out.data_ptr(),
                                    self.numel(), self.dtype(),
                                    veccomplex::Op::Mul)) {
             return out;
@@ -2977,20 +2978,20 @@ Tensor mul_kernel(const Tensor& self, const Tensor& other) {
     if ((self.dtype() == DType::Float32 || self.dtype() == DType::Float64) &&
         other.dtype() == self.dtype() && self.shape() == other.shape() &&
         self.numel() >= 4096 && cpu_has_avx512()) {
-        Tensor a = self.is_contiguous() ? self : self.contiguous();
-        Tensor b = other.is_contiguous() ? other : other.contiguous();
+        auto a = self.expect_contiguous();
+        auto b = other.expect_contiguous();
         Tensor out = Tensor::empty(
             static_cast<std::vector<int64_t>>(self.shape()), self.dtype(),
             self.device());
         const bool f32 = self.dtype() == DType::Float32;
         parallel_for(0, self.numel(), GRAIN_SIZE, [&](int64_t begin, int64_t end) {
             if (f32)
-                binary_f32_avx512(BIN_MUL, a.data_ptr<float>() + begin,
-                                  b.data_ptr<float>() + begin,
+                binary_f32_avx512(BIN_MUL, a->data_ptr<float>() + begin,
+                                  b->data_ptr<float>() + begin,
                                   out.data_ptr<float>() + begin, end - begin, 0.f);
             else
-                binary_f64_avx512(BIN_MUL, a.data_ptr<double>() + begin,
-                                  b.data_ptr<double>() + begin,
+                binary_f64_avx512(BIN_MUL, a->data_ptr<double>() + begin,
+                                  b->data_ptr<double>() + begin,
                                   out.data_ptr<double>() + begin, end - begin, 0.0);
         });
         return out;
@@ -3069,8 +3070,8 @@ Tensor div_kernel(const Tensor& self, const Tensor& other) {
 #endif
     #ifdef USE_ONEDNN
     if (OneDNNContext::is_enabled()) {
-        auto self_impl = self.unsafeGetTensorImpl();
-        auto other_impl = other.unsafeGetTensorImpl();
+        const auto& self_impl = self.unsafeGetTensorImpl();
+        const auto& other_impl = other.unsafeGetTensorImpl();
         bool self_blocked = self_impl->has_onednn_md();
         bool other_blocked = other_impl->has_onednn_md();
 
@@ -3179,13 +3180,13 @@ Tensor div_kernel(const Tensor& self, const Tensor& other) {
          self.dtype() == DType::ComplexDouble) &&
         other.dtype() == self.dtype() && self.shape() == other.shape() &&
         self.numel() >= 4096) {
-        Tensor self_contig = self.is_contiguous() ? self : self.contiguous();
-        Tensor other_contig = other.is_contiguous() ? other : other.contiguous();
+        auto self_contig = self.expect_contiguous();
+        auto other_contig = other.expect_contiguous();
         Tensor out = Tensor::empty(
             static_cast<std::vector<int64_t>>(self.shape()), self.dtype(),
             self.device());
-        if (veccomplex::try_binary(self_contig.data_ptr(),
-                                   other_contig.data_ptr(), out.data_ptr(),
+        if (veccomplex::try_binary(self_contig->data_ptr(),
+                                   other_contig->data_ptr(), out.data_ptr(),
                                    self.numel(), self.dtype(),
                                    veccomplex::Op::Div)) {
             return out;
@@ -3198,20 +3199,20 @@ Tensor div_kernel(const Tensor& self, const Tensor& other) {
     if ((self.dtype() == DType::Float32 || self.dtype() == DType::Float64) &&
         other.dtype() == self.dtype() && self.shape() == other.shape() &&
         self.numel() >= 4096 && cpu_has_avx512()) {
-        Tensor a = self.is_contiguous() ? self : self.contiguous();
-        Tensor b = other.is_contiguous() ? other : other.contiguous();
+        auto a = self.expect_contiguous();
+        auto b = other.expect_contiguous();
         Tensor out = Tensor::empty(
             static_cast<std::vector<int64_t>>(self.shape()), self.dtype(),
             self.device());
         const bool f32 = self.dtype() == DType::Float32;
         parallel_for(0, self.numel(), GRAIN_SIZE, [&](int64_t begin, int64_t end) {
             if (f32)
-                binary_f32_avx512(BIN_DIV, a.data_ptr<float>() + begin,
-                                  b.data_ptr<float>() + begin,
+                binary_f32_avx512(BIN_DIV, a->data_ptr<float>() + begin,
+                                  b->data_ptr<float>() + begin,
                                   out.data_ptr<float>() + begin, end - begin, 0.f);
             else
-                binary_f64_avx512(BIN_DIV, a.data_ptr<double>() + begin,
-                                  b.data_ptr<double>() + begin,
+                binary_f64_avx512(BIN_DIV, a->data_ptr<double>() + begin,
+                                  b->data_ptr<double>() + begin,
                                   out.data_ptr<double>() + begin, end - begin, 0.0);
         });
         return out;
@@ -3347,8 +3348,8 @@ Tensor& add_inplace_kernel(Tensor& self, const Tensor& other, const Scalar& alph
 
     #ifdef USE_ONEDNN
     if (OneDNNContext::is_enabled()) {
-        auto self_impl = self.unsafeGetTensorImpl();
-        auto other_impl = other.unsafeGetTensorImpl();
+        const auto& self_impl = self.unsafeGetTensorImpl();
+        const auto& other_impl = other.unsafeGetTensorImpl();
         bool self_blocked = self_impl->has_onednn_md();
         bool other_blocked = other_impl->has_onednn_md();
         
@@ -3686,8 +3687,8 @@ Tensor& mul_inplace_kernel(Tensor& self, const Tensor& other) {
 
     #ifdef USE_ONEDNN
     if (OneDNNContext::is_enabled()) {
-        auto self_impl = self.unsafeGetTensorImpl();
-        auto other_impl = other.unsafeGetTensorImpl();
+        const auto& self_impl = self.unsafeGetTensorImpl();
+        const auto& other_impl = other.unsafeGetTensorImpl();
         bool self_blocked = self_impl->has_onednn_md();
         bool other_blocked = other_impl->has_onednn_md();
         
@@ -3875,8 +3876,8 @@ Tensor& div_inplace_kernel(Tensor& self, const Tensor& other) {
 
     #ifdef USE_ONEDNN
     if (OneDNNContext::is_enabled()) {
-        auto self_impl = self.unsafeGetTensorImpl();
-        auto other_impl = other.unsafeGetTensorImpl();
+        const auto& self_impl = self.unsafeGetTensorImpl();
+        const auto& other_impl = other.unsafeGetTensorImpl();
         bool self_blocked = self_impl->has_onednn_md();
         bool other_blocked = other_impl->has_onednn_md();
         

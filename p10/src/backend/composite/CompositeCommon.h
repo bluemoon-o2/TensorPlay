@@ -19,7 +19,7 @@ constexpr int64_t kContiguous = 0;
 // public metadata describes the unbatched view while the payload lives in the
 // transform wrapper, so plain backend kernels must not touch it.
 inline bool under_active_transform(const Tensor& t) {
-    const auto impl = t.unsafeGetTensorImpl();
+    const auto& impl = t.unsafeGetTensorImpl();
     return impl && impl->is_batched();
 }
 

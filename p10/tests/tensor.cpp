@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include "Tensor.h"
+#include "MaybeOwned.h"
 #include "tensorplay/ops/TPXOpsGenerated.h"
 
 #include <vector>
@@ -226,6 +227,119 @@ TEST(TensorTest, IntrusivePtrPyObjectPreservationHooks) {
         impl.reset();
         EXPECT_EQ(state.decrefs, 2);
         EXPECT_TRUE(weak.expired());
+    }
+
+    register_pyobject_hooks(prev);
+}
+
+TEST(TensorTest, MaybeOwnedBorrowingSkipsRefcountAndPyObjectHooks) {
+    struct HookCounts {
+        int increfs = 0;
+        int decrefs = 0;
+        void* sentinel = nullptr;
+    };
+    static HookCounts counts;
+    counts = HookCounts{};
+    int sentinel = 0;
+    counts.sentinel = &sentinel;
+
+    const PyObjectHooks prev = get_pyobject_hooks();
+    PyObjectHooks mock{};
+    mock.incref = [](void* p) noexcept {
+        if (p == counts.sentinel) ++counts.increfs;
+    };
+    mock.decref = [](void* p) noexcept {
+        if (p == counts.sentinel) ++counts.decrefs;
+    };
+    register_pyobject_hooks(mock);
+
+    {
+        Tensor t({2, 3}, DType::Float32);
+        ASSERT_TRUE(t.unsafeGetTensorImpl()->try_mark_pyobject_sole_owner());
+        t.unsafeGetTensorImpl()->set_pyobj_slot_relaxed(&sentinel);
+        ASSERT_EQ(t.unsafeGetTensorImpl().use_count(), 1u);
+
+        // Borrowing via MaybeOwned must not touch refcounts or PyObject hooks.
+        {
+            auto borrowed = MaybeOwned<Tensor>::borrowed(t);
+            EXPECT_TRUE(borrowed.unsafeIsBorrowed());
+            EXPECT_EQ(t.unsafeGetTensorImpl().use_count(), 1u);
+            EXPECT_EQ(counts.increfs, 0);
+            EXPECT_EQ(counts.decrefs, 0);
+            EXPECT_EQ(borrowed->numel(), 6);
+
+            auto copied_borrow = borrowed;
+            EXPECT_TRUE(copied_borrow.unsafeIsBorrowed());
+            EXPECT_EQ(t.unsafeGetTensorImpl().use_count(), 1u);
+            EXPECT_EQ(counts.increfs, 0);
+
+            auto moved_borrow = std::move(copied_borrow);
+            EXPECT_TRUE(moved_borrow.unsafeIsBorrowed());
+            EXPECT_EQ(t.unsafeGetTensorImpl().use_count(), 1u);
+            EXPECT_EQ(counts.increfs, 0);
+        }
+        EXPECT_EQ(t.unsafeGetTensorImpl().use_count(), 1u);
+        EXPECT_EQ(counts.increfs, 0);
+        EXPECT_EQ(counts.decrefs, 0);
+
+        // TensorRef & OptionalTensorRef also preserve +0 refcount.
+        {
+            TensorRef ref(t);
+            OptionalTensorRef opt_ref(t);
+            std::optional<Tensor> empty_opt = std::nullopt;
+            OptionalTensorRef empty_ref(empty_opt);
+            EXPECT_FALSE(empty_ref.has_value());
+            EXPECT_TRUE(opt_ref.has_value());
+            EXPECT_EQ(ref->numel(), 6);
+            EXPECT_EQ(opt_ref->numel(), 6);
+            EXPECT_EQ(t.unsafeGetTensorImpl().use_count(), 1u);
+            EXPECT_EQ(counts.increfs, 0);
+            EXPECT_EQ(counts.decrefs, 0);
+        }
+        EXPECT_EQ(counts.increfs, 0);
+        EXPECT_EQ(counts.decrefs, 0);
+
+        // expect_contiguous() on an already-contiguous tensor borrows with +0.
+        {
+            auto contig = t.expect_contiguous();
+            EXPECT_TRUE(contig.unsafeIsBorrowed());
+            EXPECT_EQ(contig->data_ptr(), t.data_ptr());
+            EXPECT_EQ(t.unsafeGetTensorImpl().use_count(), 1u);
+            EXPECT_EQ(counts.increfs, 0);
+            EXPECT_EQ(counts.decrefs, 0);
+        }
+        EXPECT_EQ(counts.increfs, 0);
+        EXPECT_EQ(counts.decrefs, 0);
+
+        // expect_contiguous() on a non-contiguous view materializes an owned copy.
+        Tensor transposed = t.transpose(0, 1);
+        EXPECT_FALSE(transposed.is_contiguous());
+        {
+            auto contig = transposed.expect_contiguous();
+            EXPECT_FALSE(contig.unsafeIsBorrowed());
+            EXPECT_TRUE(contig->is_contiguous());
+            EXPECT_NE(contig->data_ptr(), transposed.data_ptr());
+            EXPECT_EQ(contig->numel(), 6);
+        }
+
+        // Owned MaybeOwned<Tensor> transitions cleanly and rvalue * moves out.
+        {
+            auto owned = MaybeOwned<Tensor>::owned(Tensor({4}, DType::Float32));
+            EXPECT_FALSE(owned.unsafeIsBorrowed());
+            const TensorImpl* raw = owned->unsafeGetTensorImpl().get();
+            Tensor extracted = *std::move(owned);
+            EXPECT_EQ(extracted.unsafeGetTensorImpl().get(), raw);
+            EXPECT_EQ(extracted.unsafeGetTensorImpl().use_count(), 1u);
+        }
+
+        t.unsafeGetTensorImpl()->clear_pyobj_slot_if(&sentinel);
+    }
+
+    // ExclusivelyOwned destroys sole-owner temporary cleanly without atomic dec.
+    {
+        ExclusivelyOwned<Tensor> excl(std::in_place, std::vector<int64_t>{3, 3}, DType::Float32);
+        EXPECT_EQ(excl->numel(), 9);
+        EXPECT_EQ(excl->unsafeGetTensorImpl().use_count(), 1u);
     }
 
     register_pyobject_hooks(prev);

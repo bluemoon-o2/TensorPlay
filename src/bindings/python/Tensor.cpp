@@ -8,6 +8,7 @@
 #include "dlpack_types.h"
 #include "DLPackConvert.h"
 #include "TensorImpl.h" // For unsafeGetTensorImpl
+#include "MaybeOwned.h"
 #include "Autograd.h" // tpx autograd helpers; Tensor is the p10 tensor type
 #include "Storage.h"
 #include "DataPtr.h"
@@ -314,7 +315,7 @@ static py::capsule to_dlpack(py::object self_obj, std::optional<int64_t> stream 
     // We need persistent pointers for shape and strides.
     // The Python object owns the C++ Tensor, which owns the TensorImpl, which owns the vectors.
     // So as long as self_obj is alive, these pointers are valid.
-    auto impl = self.unsafeGetTensorImpl();
+    const auto& impl = self.unsafeGetTensorImpl();
     
     dl.shape = const_cast<int64_t*>(impl->sizes().data());
     dl.strides = const_cast<int64_t*>(impl->strides().data());
@@ -2517,7 +2518,7 @@ void init_tensor(py::module_& m) {
         // 5 = strided (dense); sparse layouts use their stable 0..4 tags and a
         // nested tensor reports the tag recorded by its entry representation.
         .def_property_readonly("layout", [](const Tensor& t) -> int64_t {
-            const auto impl = t.unsafeGetTensorImpl();
+            const auto& impl = t.unsafeGetTensorImpl();
             if (impl->is_nested()) return impl->nested_layout();
             if (!t.is_sparse()) return 5;
             return impl->sparse_layout();
@@ -2688,7 +2689,7 @@ void init_tensor(py::module_& m) {
                           "tensor is on " + self.device().toString() +
                           " but stream is on " + stream.device().toString());
              }
-             auto impl = self.unsafeGetTensorImpl();
+             const auto& impl = self.unsafeGetTensorImpl();
              tensorplay::cuda::recordStream(impl->storage().data(), stream);
         }, "stream"_a)
 #endif
@@ -3543,19 +3544,19 @@ void init_tensor(py::module_& m) {
                 ));
             }
             
-            Tensor contig = self.is_contiguous() ? self : self.contiguous();
-            size_t nbytes = contig.numel() * contig.itemsize();
+            auto contig = self.expect_contiguous();
+            size_t nbytes = contig->numel() * contig->itemsize();
             
             // Create bytes object from data
-            py::bytes data_bytes((const char*)contig.data_ptr(), nbytes);
+            py::bytes data_bytes((const char*)contig->data_ptr(), nbytes);
             
             return py::tuple(py::make_tuple(
                 data_bytes,
-                static_cast<std::vector<int64_t>>(contig.shape()), 
-                contig.strides(),
-                (int)contig.dtype(), 
-                (int)contig.device().type(), 
-                contig.device().index(),
+                static_cast<std::vector<int64_t>>(contig->shape()), 
+                contig->strides(),
+                (int)contig->dtype(), 
+                (int)contig->device().type(), 
+                contig->device().index(),
                 self.requires_grad()
             ));
         

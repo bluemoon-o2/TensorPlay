@@ -365,8 +365,8 @@ Tensor rrelu_with_noise_train_cpu(const Tensor& input, Tensor& noise,
 
 // Whether two tensors are filled from separate blocks of storage.
 inline bool stored_apart(const Tensor& first, const Tensor& second) {
-    const auto first_impl = first.unsafeGetTensorImpl();
-    const auto second_impl = second.unsafeGetTensorImpl();
+    const auto& first_impl = first.unsafeGetTensorImpl();
+    const auto& second_impl = second.unsafeGetTensorImpl();
     if (!first_impl || !second_impl) return false;
     const auto& first_storage = first_impl->storage();
     const auto& second_storage = second_impl->storage();

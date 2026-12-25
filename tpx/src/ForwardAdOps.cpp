@@ -14,7 +14,7 @@ namespace {
 // describes an unbatched view while the payload lives in the transform
 // wrapper, so these storage-level kernels must not touch it.
 void reject_transform(const Tensor& t, const char* op) {
-    const auto impl = t.unsafeGetTensorImpl();
+    const auto& impl = t.unsafeGetTensorImpl();
     if (impl && impl->is_batched()) {
         TP_THROW(NotImplementedError, std::string(op),
                  " is not supported for tensors inside an active transform layer");
@@ -24,7 +24,7 @@ void reject_transform(const Tensor& t, const char* op) {
 // Alias that shares the source's storage and version counter so writes
 // through the alias stay tracked; autograd metadata is not carried over.
 Tensor alias_sharing_version(const Tensor& self) {
-    const auto impl = self.unsafeGetTensorImpl();
+    const auto& impl = self.unsafeGetTensorImpl();
     Tensor out(impl->storage(), impl->sizes().vec(), impl->strides().vec(),
                impl->dtype(), impl->storage_offset());
     out.unsafeGetTensorImpl()->share_version_counter(*impl);

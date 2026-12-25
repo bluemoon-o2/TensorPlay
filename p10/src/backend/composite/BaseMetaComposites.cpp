@@ -166,7 +166,7 @@ namespace {
 
 Tensor compressed_indices_slot(const Tensor& self, const char* name,
                                bool column_compressed) {
-    const auto impl = self.unsafeGetTensorImpl();
+    const auto& impl = self.unsafeGetTensorImpl();
     if (!impl || !impl->is_sparse() ||
         (column_compressed ?
              !(impl->is_sparse_csc() || impl->is_sparse_bsc()) :
@@ -184,7 +184,7 @@ Tensor compressed_indices_slot(const Tensor& self, const char* name,
 
 Tensor plain_indices_slot(const Tensor& self, const char* name,
                           bool column_compressed) {
-    const auto impl = self.unsafeGetTensorImpl();
+    const auto& impl = self.unsafeGetTensorImpl();
     if (!impl || !impl->is_sparse() ||
         (column_compressed ?
              !(impl->is_sparse_csc() || impl->is_sparse_bsc()) :
@@ -225,7 +225,7 @@ Tensor row_indices_copy_native(const Tensor& self) {
 // are canonical by construction, so only the coalesced request is accepted.
 Tensor& _coalesced__native(Tensor& self, bool coalesced) {
     reject_active_transform(self, "_coalesced_");
-    const auto impl = self.unsafeGetTensorImpl();
+    const auto& impl = self.unsafeGetTensorImpl();
     TP_CHECK(impl && impl->is_sparse(),
              "_coalesced_ expected a sparse tensor");
     if (impl->sparse_layout() == TensorImpl::kSparseCOOLayout) {
@@ -291,7 +291,7 @@ bool _is_zerotensor_native(const Tensor& self) {
     if (!self.defined()) {
         return false;
     }
-    const auto impl = self.unsafeGetTensorImpl();
+    const auto& impl = self.unsafeGetTensorImpl();
     return !impl->has_storage() || impl->storage().nbytes() == 0;
 }
 
@@ -300,8 +300,8 @@ bool _is_zerotensor_native(const Tensor& self) {
 bool _has_compatible_shallow_copy_type_native(const Tensor& self,
                                               const Tensor& from) {
     reject_active_transform(self, "_has_compatible_shallow_copy_type");
-    const auto a = self.unsafeGetTensorImpl();
-    const auto b = from.unsafeGetTensorImpl();
+    const auto& a = self.unsafeGetTensorImpl();
+    const auto& b = from.unsafeGetTensorImpl();
     if (!a || !b) {
         return false;
     }

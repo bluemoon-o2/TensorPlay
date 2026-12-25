@@ -218,8 +218,8 @@ static bool destination_writable(const Tensor& self, const Tensor& out,
     // stride is not one would be written as though it were packed, leaving the
     // places between the steps untouched.
     if (!out.is_contiguous() && !flat_layout_pair(self, out)) return false;
-    auto self_impl = self.unsafeGetTensorImpl();
-    auto out_impl = out.unsafeGetTensorImpl();
+    const auto& self_impl = self.unsafeGetTensorImpl();
+    const auto& out_impl = out.unsafeGetTensorImpl();
     const bool one_block = self_impl && out_impl &&
         self_impl->storage().defined() && out_impl->storage().defined() &&
         self_impl->storage().data() == out_impl->storage().data();
@@ -4372,8 +4372,8 @@ Tensor log_softmax_kernel(const Tensor& self, int64_t dim, DType dtype) {
 
 // Whether two tensors are filled from separate blocks of storage.
 static bool stored_apart(const Tensor& first, const Tensor& second) {
-    const auto first_impl = first.unsafeGetTensorImpl();
-    const auto second_impl = second.unsafeGetTensorImpl();
+    const auto& first_impl = first.unsafeGetTensorImpl();
+    const auto& second_impl = second.unsafeGetTensorImpl();
     if (!first_impl || !second_impl) return false;
     const auto& first_storage = first_impl->storage();
     const auto& second_storage = second_impl->storage();

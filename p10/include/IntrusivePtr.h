@@ -346,6 +346,30 @@ public:
 
     void swap(intrusive_ptr& rhs) noexcept { std::swap(target_, rhs.target_); }
 
+    // Yield the raw pointer without releasing ownership.  The caller becomes
+    // responsible for reclaiming or destroying the reference.
+    T* release_raw() noexcept {
+        T* result = target_;
+        target_ = nullptr;
+        return result;
+    }
+
+    // Adopt a raw pointer without incrementing its reference count.
+    static intrusive_ptr reclaim(T* raw) noexcept {
+        return intrusive_ptr(raw, adopt_ref);
+    }
+
+    // Destroy an exclusively owned target (strong == 1, weak == 1, no
+    // preserved wrapper) directly without an atomic decrement round trip.
+    static void destroy_exclusively_owned(T* raw) noexcept {
+        if (!raw) return;
+        assert(raw->combined_.load(std::memory_order_acquire) ==
+                   IntrusivePtrTarget::kSoleOwner &&
+               "exclusively owned target must have strong == 1, weak == 1, and no wrapper");
+        raw->combined_.store(0, std::memory_order_relaxed);
+        delete raw;
+    }
+
     uint32_t use_count() const noexcept {
         return target_ ? target_->strong_count() : 0;
     }

@@ -137,7 +137,7 @@ void move_retains_grad_hook(const Tensor& t, const std::shared_ptr<Node>& previo
 }
 
 void set_requires_grad(const Tensor& t, bool requires_grad) {
-    auto impl = t.unsafeGetTensorImpl();
+    const auto& impl = t.unsafeGetTensorImpl();
     if (!impl) return;
     if (!requires_grad && !impl->autograd_meta()) return;
 
@@ -157,8 +157,8 @@ void set_view_metadata(
     std::function<Tensor(const Tensor&)> view_fn,
     bool force_view_fn) {
     if (!view.defined() || !base.defined()) return;
-    auto view_impl = view.unsafeGetTensorImpl();
-    auto base_impl = base.unsafeGetTensorImpl();
+    const auto& view_impl = view.unsafeGetTensorImpl();
+    const auto& base_impl = base.unsafeGetTensorImpl();
     if (!view_impl || !base_impl || view_impl == base_impl) return;
     if (view_impl->is_inference()) return;
     if (!view_impl->has_storage() || !base_impl->has_storage() ||

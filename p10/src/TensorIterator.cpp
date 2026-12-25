@@ -81,8 +81,8 @@ bool same_sizes(const Tensor& a, const DimVector& sizes) {
 }
 
 bool tensors_share_storage(const Tensor& a, const Tensor& b) {
-  auto impl_a = a.unsafeGetTensorImpl();
-  auto impl_b = b.unsafeGetTensorImpl();
+  const auto& impl_a = a.unsafeGetTensorImpl();
+  const auto& impl_b = b.unsafeGetTensorImpl();
   if (!impl_a || !impl_b) {
     return false;
   }

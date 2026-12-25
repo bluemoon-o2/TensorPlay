@@ -1542,7 +1542,7 @@ Tensor contiguous_impl(const Tensor& self, int64_t memory_format_raw) {
 // on the converted storage so the per-row geometry is preserved.
 Tensor nested_to(const Tensor& self, std::optional<Device> device,
                  std::optional<DType> dtype, bool non_blocking, bool copy) {
-    const auto impl = self.unsafeGetTensorImpl();
+    const auto& impl = self.unsafeGetTensorImpl();
     const auto& st = impl->nested_state();
     const Device target_device = device.value_or(self.device());
     const DType target_dtype = dtype.value_or(self.dtype());

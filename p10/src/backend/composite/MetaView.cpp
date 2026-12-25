@@ -157,8 +157,8 @@ int64_t storage_offset_kernel(const Tensor& self) {
 }
 
 bool is_set_to_kernel(const Tensor& self, const Tensor& other) {
-    const auto self_impl = self.unsafeGetTensorImpl();
-    const auto other_impl = other.unsafeGetTensorImpl();
+    const auto& self_impl = self.unsafeGetTensorImpl();
+    const auto& other_impl = other.unsafeGetTensorImpl();
     if (!self_impl || !other_impl || !self_impl->has_storage() ||
         !other_impl->has_storage()) {
         return false;

@@ -90,7 +90,7 @@ inline Tensor& set_storage_and_metadata(
     if (!storage.defined()) {
         TP_THROW(RuntimeError, "cannot set a tensor from undefined storage");
     }
-    auto impl = result.unsafeGetTensorImpl();
+    const auto& impl = result.unsafeGetTensorImpl();
     if (impl->is_sparse()) {
         TP_THROW(RuntimeError, "set_ is unavailable for sparse tensors");
     }

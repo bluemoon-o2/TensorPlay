@@ -168,7 +168,7 @@ Tensor alias_native(const Tensor& self) {
     if (under_active_transform(self)) {
         return self;
     }
-    const auto impl = self.unsafeGetTensorImpl();
+    const auto& impl = self.unsafeGetTensorImpl();
     Tensor out(impl->storage(), impl->sizes().vec(), impl->strides().vec(),
                impl->dtype(), impl->storage_offset());
     out.unsafeGetTensorImpl()->share_version_counter(*impl);
@@ -281,7 +281,7 @@ Tensor _reshape_alias_native(const Tensor& self,
     TP_CHECK(self.defined(), "_reshape_alias expected a defined tensor");
     TP_CHECK(size.size() == stride.size(),
              "_reshape_alias: size and stride must have the same length");
-    const auto impl = self.unsafeGetTensorImpl();
+    const auto& impl = self.unsafeGetTensorImpl();
     Tensor out(impl->storage(), size, stride, impl->dtype(),
                impl->storage_offset());
     out.unsafeGetTensorImpl()->share_version_counter(*impl);
@@ -297,7 +297,7 @@ Tensor _reshape_alias_copy_native(const Tensor& self,
     TP_CHECK(size.size() == stride.size(),
              "_reshape_alias: size and stride must have the same length");
     Tensor out = ops::clone(self, kContiguous);
-    const auto impl = out.unsafeGetTensorImpl();
+    const auto& impl = out.unsafeGetTensorImpl();
     Tensor view(impl->storage(), size, stride, impl->dtype(),
                 impl->storage_offset());
     view.unsafeGetTensorImpl()->share_version_counter(*impl);
@@ -325,7 +325,7 @@ Tensor as_strided_scatter_native(
         std::optional<int64_t> storage_offset) {
     reject_active_transform(self, "as_strided_scatter");
     Tensor out = ops::clone(self, kContiguous);
-    const auto impl = out.unsafeGetTensorImpl();
+    const auto& impl = out.unsafeGetTensorImpl();
     Tensor view(impl->storage(), size, stride, impl->dtype(),
                 static_cast<size_t>(storage_offset.value_or(0)));
     view.unsafeGetTensorImpl()->share_version_counter(*impl);

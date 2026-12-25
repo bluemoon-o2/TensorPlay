@@ -81,7 +81,7 @@ bool is_floating_point_native(const Tensor& self) {
 }
 
 bool is_inference_native(const Tensor& self) {
-    const auto impl = self.unsafeGetTensorImpl();
+    const auto& impl = self.unsafeGetTensorImpl();
     return impl && impl->is_inference();
 }
 
