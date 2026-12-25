@@ -625,6 +625,9 @@ jobs:
           # and Python versions, so strip them and let lanes share entries.
           # The build scripts restart the server, which reads this at start.
           basedirs=("$GITHUB_WORKSPACE" "$RUNNER_TEMP")
+          if [[ -n "${CUDA_PATH:-}" ]]; then
+            basedirs+=("$CUDA_PATH")
+          fi
           if [[ -n "${pythonLocation:-}" ]]; then
             basedirs+=("$pythonLocation")
           fi

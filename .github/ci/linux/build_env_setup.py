@@ -31,6 +31,7 @@ Environment variables expected:
 import argparse
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -107,6 +108,34 @@ def toolkit_line(cuda_path: str) -> str:
     return leaf
 
 
+def _hardlink_or_copy(src: str, dst: str) -> str:
+    try:
+        os.link(src, dst)
+        return dst
+    except OSError:
+        return shutil.copy2(src, dst)
+
+
+def _stage_cuda_dep(src: Path, name: str) -> Path:
+    """Expose a Python-package CUDA dependency under a version-neutral path.
+
+    Linux venvs place wheels under lib/python3.X/site-packages, which bakes
+    the Python minor version into every nvcc/g++ -I/-isystem flag even after
+    SCCACHE_BASEDIRS strips RUNNER_TEMP. Staging into $RUNNER_TEMP/cuda-deps/
+    via hardlinked real directories keeps realpath() version-free so 3.11,
+    3.12 and 3.13 share 100% of CUDA and C++ sccache entries.
+    """
+    runner_temp = os.environ.get("RUNNER_TEMP", "").strip()
+    if not runner_temp or not src.is_dir():
+        return src
+    dest = Path(runner_temp) / "cuda-deps" / name
+    if dest.exists() or dest.is_symlink():
+        shutil.rmtree(dest) if dest.is_dir() and not dest.is_symlink() else dest.unlink()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src, dest, symlinks=True, copy_function=_hardlink_or_copy)
+    return dest
+
+
 def setup_cuda() -> dict[str, str]:
     """Wire the CUDA toolkit installed by the workflow's toolkit step."""
     cuda_path = os.environ.get("CUDA_PATH", "")
@@ -119,8 +148,8 @@ def setup_cuda() -> dict[str, str]:
     if arch_list is None:
         sys.exit(f"no TP_CUDA_ARCH_LIST entry for toolkit root {cuda_path!r}")
     site_packages = Path(sysconfig.get_path("purelib"))
-    cudnn_root = site_packages / "nvidia" / "cudnn"
-    nccl_root = site_packages / "nvidia" / "nccl"
+    cudnn_root = _stage_cuda_dep(site_packages / "nvidia" / "cudnn", "cudnn")
+    nccl_root = _stage_cuda_dep(site_packages / "nvidia" / "nccl", "nccl")
     runtime_libs = f"{cudnn_root}/lib:{nccl_root}/lib"
     if os.environ.get("LD_LIBRARY_PATH"):
         runtime_libs = f"{runtime_libs}:{os.environ['LD_LIBRARY_PATH']}"
