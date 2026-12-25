@@ -292,6 +292,13 @@ class DeviceMesh:
             raise IndexError("mesh dimension is out of range")
         if dim in self._dim_groups:
             return self._dim_groups[dim]
+        if self._root_mesh is not None:
+            axis_dims = self._get_axis_root_dims()
+            if dim < len(axis_dims) and len(axis_dims[dim]) == 1:
+                root_dim = axis_dims[dim][0]
+                group = self._root_mesh._get_or_create_group_for_dim(root_dim)
+                self._dim_groups[dim] = group
+                return group
         my_global = dist.get_rank()
         try:
             pos = self._rank_map.index(my_global)

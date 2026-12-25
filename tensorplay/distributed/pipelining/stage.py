@@ -513,11 +513,10 @@ class _PipelineStageBase(ABC):
                 param.grad.div_(grad_scale_factor)
 
     def backward_maybe_with_nosync(self, backward_type: Any, bwd_kwargs: dict[str, Any], last_backward: bool = False) -> Any:
-        del last_backward
-
+        is_last = bool(last_backward)
         fsdp_flags = (
-            ("set_is_last_backward", False),
-            ("set_reshard_after_backward", False),
+            ("set_is_last_backward", is_last),
+            ("set_reshard_after_backward", is_last),
             ("set_requires_gradient_sync", False),
         )
         for method_name, value in fsdp_flags:
@@ -723,7 +722,17 @@ class _PipelineStageBase(ABC):
                 groups_getter = getattr(state_item, "_all_param_groups", None)
                 if callable(groups_getter):
                     for param_group in groups_getter():
-                        param_group.post_backward()
+                        has_pending = any(
+                            getattr(p, "unsharded_accumulated_grad", None) is not None
+                            or (
+                                callable(getattr(p, "_unsharded_gradient", None))
+                                and p._unsharded_gradient() is not None
+                            )
+                            for p in getattr(param_group, "params", ())
+                        )
+                        if has_pending or not getattr(param_group, "_post_backward_done", False):
+                            param_group._post_backward_done = False
+                            param_group.post_backward()
             callback = getattr(state, "_root_post_backward_final_callback", None)
             if callable(callback):
                 callback()

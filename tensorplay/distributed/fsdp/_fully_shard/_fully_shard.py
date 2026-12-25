@@ -154,6 +154,7 @@ def fully_shard(
         managed_modules=managed_modules,
     )
     for group in state._all_param_groups():
+        group._register_state_dict_hooks()
         for fsdp_param in group.params:
             if fsdp_param.param in state.ignored_params:
                 continue

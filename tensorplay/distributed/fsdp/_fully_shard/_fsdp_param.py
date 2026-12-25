@@ -860,12 +860,13 @@ class FSDPParam:
 
     def _get_unsharded_dtensor_spec(self, unsharded_param: Any) -> Any:
         if self._unsharded_dtensor_spec is not None:
+            meta = self._unsharded_dtensor_spec.tensor_meta
             return DTensorSpec(
                 self._unsharded_dtensor_spec.mesh,
                 self._unsharded_dtensor_spec.placements,
                 TensorMeta(
-                    tuple(unsharded_param.shape),
-                    tuple(unsharded_param.stride()),
+                    tuple(meta.shape),
+                    tuple(meta.stride),
                     unsharded_param.dtype,
                 ),
             )
@@ -914,9 +915,20 @@ class FSDPParam:
         else:
             unsharded_param = Parameter(tensor, requires_grad=self.param_requires_grad)
         self._unsharded_param = unsharded_param
-        self._full_tensor = unsharded_param
-        self._setattr_on_modules(unsharded_param)
-        return unsharded_param
+        if self.is_dtensor and self._unsharded_dtensor_spec is not None:
+            spec = self._get_unsharded_dtensor_spec(unsharded_param)
+            full_value: Any = DTensor(
+                unsharded_param,
+                spec.mesh,
+                spec.placements,
+                shape=spec.tensor_meta.shape,
+                stride=spec.tensor_meta.stride,
+            )
+        else:
+            full_value = unsharded_param
+        self._full_tensor = full_value
+        self._setattr_on_modules(full_value)
+        return full_value
 
     def _attach_local_gradient_to_all_gather(self, gathered: Any) -> Any:
         mesh_info = self._active_mesh_info()
@@ -1494,7 +1506,28 @@ class FSDPParam:
         return self._get_grad_inner_tensor(self.unsharded_accumulated_grad)
 
     def unsharded_zero_grad_data(self) -> Any:
-        return tp.zeros_like(self.unsharded_param())
+        if self._unsharded_param is not None:
+            return tp.zeros_like(self._unsharded_param)
+        full = self.unsharded_param()
+        return tp.zeros_like(full.to_local() if isinstance(full, DTensor) else full)
+
+    def _sync_sharded_storage_from_param(self) -> None:
+        if getattr(self, "_wrapper_sharded_param", False):
+            local = self._sharded_local_tensor()
+            self._sharded_tensor = self.to_sharded_dtensor(local)
+            return
+        if not hasattr(self, "_sharded_param_data") or self._sharded_param_data is None:
+            return
+        local = self._sharded_local_tensor()
+        shard_dim = int(self._placement.dim) if isinstance(self._placement, Shard) else 0
+        padded_size = tuple(int(value) for value in self.padded_sharded_param_size)
+        padded = self._sharded_param_data.view(padded_size)
+        if int(local.numel()) > 0:
+            length = int(local.shape[shard_dim])
+            target = padded.narrow(shard_dim, 0, length)
+            if target.data_ptr() != local.data_ptr():
+                target.copy_(local.detach())
+        self._sharded_tensor = self.to_sharded_dtensor(local)
 
     def _get_grad_inner_tensor(self, grad: Any) -> Any:
         if getattr(self, "is_spmd_types", False):

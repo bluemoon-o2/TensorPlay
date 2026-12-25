@@ -417,8 +417,11 @@ def _maybe_full_or_cpu_state_dict(state_dict: dict[str, Any], info: _StateDictIn
     if info.full_state_dict:
         result: dict[str, Any] = {}
         for key, value in state_dict.items():
-            if _is_distributed(value) and callable(getattr(value, "gather", None)):
-                value = value.gather()
+            if _is_distributed(value):
+                if callable(getattr(value, "full_tensor", None)):
+                    value = value.full_tensor()
+                elif callable(getattr(value, "gather", None)):
+                    value = value.gather()
             elif _is_sharded(value) and callable(getattr(value, "gather", None)):
                 value = value.gather()
             result[key] = value

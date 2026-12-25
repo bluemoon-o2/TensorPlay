@@ -7,6 +7,7 @@ import tensorplay as tp
 from tensorplay.autograd import Function
 
 from ... import distributed_core as dist
+from ...tensor import DTensor, Shard
 from ...utils import _apply_to_tensors
 from ._fsdp_api import CPUOffloadPolicy
 from ._fsdp_collectives import (
@@ -35,7 +36,7 @@ from ._fsdp_common import (
     _disable_capture,
     is_bw,
 )
-from ._fsdp_param import FSDPParam, ParamModuleInfo, ShardedState
+from ._fsdp_param import FSDPParam, ParamModuleInfo, ShardedState, _chunk_with_empty
 
 __all__ = [
     "FSDPCommContext",
@@ -625,7 +626,10 @@ class FSDPParamGroup:
                 param._unsharded_grad = None
             if self._reshard_after_backward_enabled:
                 self.reshard()
-            self._post_backward_done = True
+            # Keep _post_backward_done False when gradient sync is deferred so
+            # subsequent microbatches (e.g. GPipe) continue accumulating and a
+            # later perform_reduce_grad() executes reduce-scatter.
+            self._training_state = TrainingState.IDLE
             return
         if not fsdp_params_with_grad:
             if self._reshard_after_backward_enabled:
@@ -860,11 +864,26 @@ class FSDPParamGroup:
             return
         for param in self.params:
             source = param.unsharded_param()
-            if not getattr(source, "requires_grad", False):
-                continue
-            wrapped = RegisterPostBackwardFunction.apply(self, source)
-            if isinstance(wrapped, tuple):
-                wrapped = wrapped[0]
+            if isinstance(source, DTensor):
+                local_src = source.to_local()
+                if not getattr(local_src, "requires_grad", False):
+                    continue
+                wrapped_local = RegisterPostBackwardFunction.apply(self, local_src)
+                if isinstance(wrapped_local, tuple):
+                    wrapped_local = wrapped_local[0]
+                wrapped: Any = DTensor(
+                    wrapped_local,
+                    source.device_mesh,
+                    source.placements,
+                    shape=source.shape,
+                    stride=source.stride(),
+                )
+            else:
+                if not getattr(source, "requires_grad", False):
+                    continue
+                wrapped = RegisterPostBackwardFunction.apply(self, source)
+                if isinstance(wrapped, tuple):
+                    wrapped = wrapped[0]
             param._setattr_on_modules(wrapped)
         self._post_backward_wrapped = True
 
@@ -878,7 +897,9 @@ class FSDPParamGroup:
         if num_pre_save_hooks > 0:
             self._state_dict_hooks_registered = True
             return
-        modules_with_params = {param.module_info.module for param in self.params}
+        module_to_params: dict[Any, list[FSDPParam]] = {}
+        for param in self.params:
+            module_to_params.setdefault(param.module_info.module, []).append(param)
 
         def to_sharded_hook(*args: Any, **kwargs: Any) -> None:
             del args, kwargs
@@ -890,13 +911,91 @@ class FSDPParamGroup:
                 return
             self._to_sharded()
 
-        for module in modules_with_params:
+        def make_post_save_hook(owned_params: list[FSDPParam]) -> Any:
+            def post_save_hook(
+                module: Any,
+                destination: dict[str, Any],
+                prefix: str,
+                local_metadata: Any,
+            ) -> Any:
+                del module, local_metadata
+                if getattr(
+                    getattr(self, "_fsdp_state", None),
+                    "_summoning_full_params",
+                    False,
+                ):
+                    return None
+                for param in owned_params:
+                    if getattr(param, "_wrapper_sharded_param", False):
+                        continue
+                    key = f"{prefix}{param.module_info.param_name}"
+                    if key in destination:
+                        local = param._sharded_local_tensor()
+                        param._sharded_tensor = param.to_sharded_dtensor(local)
+                        destination[key] = param._sharded_tensor
+                return None
+
+            return post_save_hook
+
+        def make_pre_load_hook(owned_params: list[FSDPParam]) -> Any:
+            def pre_load_hook(
+                state_dict: dict[str, Any],
+                prefix: str,
+                *args: Any,
+                **kwargs: Any,
+            ) -> None:
+                del args, kwargs
+                to_sharded_hook()
+                if not isinstance(state_dict, dict):
+                    return
+                for param in owned_params:
+                    if getattr(param, "_wrapper_sharded_param", False):
+                        continue
+                    key = f"{prefix}{param.module_info.param_name}"
+                    if key not in state_dict:
+                        continue
+                    incoming = state_dict[key]
+                    if isinstance(incoming, DTensor):
+                        state_dict[key] = incoming.to_local()
+                    elif (
+                        isinstance(incoming, tp.Tensor)
+                        and tuple(incoming.shape) == param._orig_size
+                        and tuple(incoming.shape) != param.sharded_size
+                    ):
+                        shard_dim = (
+                            int(param._placement.dim)
+                            if isinstance(param._placement, Shard)
+                            else 0
+                        )
+                        world_size, rank = param._shard_count_and_rank(param.mesh_info)
+                        chunks = _chunk_with_empty(incoming, world_size, dim=shard_dim)
+                        state_dict[key] = chunks[rank]
+
+            return pre_load_hook
+
+        def make_post_load_hook(owned_params: list[FSDPParam]) -> Any:
+            def post_load_hook(module: Any, incompatible_keys: Any) -> None:
+                del module, incompatible_keys
+                for param in owned_params:
+                    param._sync_sharded_storage_from_param()
+
+            return post_load_hook
+
+        for module, owned_params in module_to_params.items():
             self._module_to_pre_save_state_dict_hook_handle[module] = (
                 module.register_state_dict_pre_hook(to_sharded_hook)
             )
             self._module_to_pre_load_state_dict_hook_handle[module] = (
-                module._register_load_state_dict_pre_hook(to_sharded_hook)
+                module._register_load_state_dict_pre_hook(
+                    make_pre_load_hook(owned_params)
+                )
             )
+            post_save = getattr(module, "register_state_dict_post_hook", None)
+            if callable(post_save):
+                post_save(make_post_save_hook(owned_params))
+            post_load = getattr(module, "register_load_state_dict_post_hook", None)
+            if callable(post_load):
+                post_load(make_post_load_hook(owned_params))
         self._state_dict_hooks_registered = True
 
     def _reshard_after_forward(self) -> bool:
