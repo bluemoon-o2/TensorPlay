@@ -142,6 +142,7 @@ def stax(
             graph_module, example_inputs, training=training
         )
         if elevated is not None:
+            _publish_codegen(elevated, "stax-megakernel", backward=False)
             if not cudagraphs_requested:
                 return elevated
             from ..cudagraphs import cudagraph_wrap
@@ -156,6 +157,7 @@ def stax(
             if reason is not None:
                 graph_module._stax_cudagraph_skip_reason = reason
                 return elevated
+            _publish_codegen(wrapped, "stax-megakernel+cudagraph", backward=False)
             return wrapped
     # ``use_fusion``, ``max_autotune`` and ``coordinate_descent_tuning`` act by
     # the settings patched below: the rewrites and search tiers read those

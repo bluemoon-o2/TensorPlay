@@ -310,6 +310,7 @@ if triton_compat.triton is not None:
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
         GROUP_M: tl.constexpr,
+        EVEN_K: tl.constexpr,
     ):
         """Register-fused Gate/Up GEMM + SiLU*Up epilogue for prefill batches."""
         pid = tl.program_id(0)
@@ -322,36 +323,129 @@ if triton_compat.triton is not None:
         pid_m = first_pid_m + (pid % group_size_m)
         pid_n = (pid % num_pid_in_group) // group_size_m
 
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        offs_k = tl.arange(0, BLOCK_K)
+        offs_m = tl.max_contiguous(
+            tl.multiple_of(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M
+        )
+        offs_n = tl.max_contiguous(
+            tl.multiple_of(pid_n * BLOCK_N + tl.arange(0, BLOCK_N), BLOCK_N), BLOCK_N
+        )
+        offs_k = tl.max_contiguous(
+            tl.multiple_of(tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K
+        )
 
         mask_m = offs_m < M
         mask_n = offs_n < I
+
+        # Coalesced [BLOCK_M, BLOCK_K] for X and [BLOCK_N, BLOCK_K] for W_gate / W_up
+        # enables 128-bit cp.async vector loads and free ldmatrix.trans inside tl.dot.
+        x_ptrs = x_ptr + (offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk)
+        wg_ptrs = w_gu_ptr + (offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk)
+        wu_ptrs = w_gu_ptr + ((offs_n[:, None] + I) * stride_wn + offs_k[None, :] * stride_wk)
 
         acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         acc_u = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
         for k0 in range(0, H, BLOCK_K):
-            k_idx = k0 + offs_k
-            mask_k = k_idx < H
-            x_tile = tl.load(
-                x_ptr + offs_m[:, None] * stride_xm + k_idx[None, :] * stride_xk,
-                mask=mask_m[:, None] & mask_k[None, :],
-                other=0.0,
-            )
-            wg_tile = tl.load(
-                w_gu_ptr + offs_n[None, :] * stride_wn + k_idx[:, None] * stride_wk,
-                mask=mask_k[:, None] & mask_n[None, :],
-                other=0.0,
-            )
-            wu_tile = tl.load(
-                w_gu_ptr + (offs_n[None, :] + I) * stride_wn + k_idx[:, None] * stride_wk,
-                mask=mask_k[:, None] & mask_n[None, :],
-                other=0.0,
-            )
-            acc_g = tl.dot(x_tile, wg_tile, acc_g)
-            acc_u = tl.dot(x_tile, wu_tile, acc_u)
+            if EVEN_K:
+                x_tile = tl.load(x_ptrs, mask=mask_m[:, None], other=0.0)
+                wg_tile = tl.load(wg_ptrs, mask=mask_n[:, None], other=0.0)
+                wu_tile = tl.load(wu_ptrs, mask=mask_n[:, None], other=0.0)
+            else:
+                mask_k = (k0 + offs_k) < H
+                x_tile = tl.load(x_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0)
+                wg_tile = tl.load(wg_ptrs, mask=mask_n[:, None] & mask_k[None, :], other=0.0)
+                wu_tile = tl.load(wu_ptrs, mask=mask_n[:, None] & mask_k[None, :], other=0.0)
+            acc_g = tl.dot(x_tile, tl.trans(wg_tile), acc_g)
+            acc_u = tl.dot(x_tile, tl.trans(wu_tile), acc_u)
+            x_ptrs += BLOCK_K * stride_xk
+            wg_ptrs += BLOCK_K * stride_wk
+            wu_ptrs += BLOCK_K * stride_wk
+
+        out = (acc_g * tl.sigmoid(acc_g)) * acc_u
+        tl.store(
+            out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+            out.to(tl.bfloat16),
+            mask=mask_m[:, None] & mask_n[None, :],
+        )
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_warps=4, num_stages=3),
+            triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, num_warps=4, num_stages=3),
+            triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64, "GROUP_M": 8}, num_warps=4, num_stages=3),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 32, "GROUP_M": 8}, num_warps=4, num_stages=4),
+            triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_warps=8, num_stages=3),
+            triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 32, "GROUP_M": 8}, num_warps=4, num_stages=4),
+            triton.Config({"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 32, "GROUP_M": 8}, num_warps=4, num_stages=3),
+        ],
+        key=["M", "H", "I"],
+    )
+    @triton.jit
+    def _fused_swiglu_gemm_autotuned(
+        x_ptr,
+        w_gu_ptr,
+        out_ptr,
+        M,
+        H: tl.constexpr,
+        I: tl.constexpr,
+        stride_xm,
+        stride_xk,
+        stride_wn,
+        stride_wk,
+        stride_om,
+        stride_on,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+    ):
+        """Autotuned register-fused Gate/Up GEMM + SiLU*Up epilogue."""
+        pid = tl.program_id(0)
+        num_pid_m = tl.cdiv(M, BLOCK_M)
+        num_pid_n = tl.cdiv(I, BLOCK_N)
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + (pid % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+
+        offs_m = tl.max_contiguous(
+            tl.multiple_of(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M
+        )
+        offs_n = tl.max_contiguous(
+            tl.multiple_of(pid_n * BLOCK_N + tl.arange(0, BLOCK_N), BLOCK_N), BLOCK_N
+        )
+        offs_k = tl.max_contiguous(
+            tl.multiple_of(tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K
+        )
+
+        mask_m = offs_m < M
+        mask_n = offs_n < I
+
+        x_ptrs = x_ptr + (offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk)
+        wg_ptrs = w_gu_ptr + (offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk)
+        wu_ptrs = w_gu_ptr + ((offs_n[:, None] + I) * stride_wn + offs_k[None, :] * stride_wk)
+
+        acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        acc_u = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+        EVEN_K: tl.constexpr = (H % BLOCK_K) == 0
+        for k0 in range(0, H, BLOCK_K):
+            if EVEN_K:
+                x_tile = tl.load(x_ptrs, mask=mask_m[:, None], other=0.0)
+                wg_tile = tl.load(wg_ptrs, mask=mask_n[:, None], other=0.0)
+                wu_tile = tl.load(wu_ptrs, mask=mask_n[:, None], other=0.0)
+            else:
+                mask_k = (k0 + offs_k) < H
+                x_tile = tl.load(x_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0)
+                wg_tile = tl.load(wg_ptrs, mask=mask_n[:, None] & mask_k[None, :], other=0.0)
+                wu_tile = tl.load(wu_ptrs, mask=mask_n[:, None] & mask_k[None, :], other=0.0)
+            acc_g = tl.dot(x_tile, tl.trans(wg_tile), acc_g)
+            acc_u = tl.dot(x_tile, tl.trans(wu_tile), acc_u)
+            x_ptrs += BLOCK_K * stride_xk
+            wg_ptrs += BLOCK_K * stride_wk
+            wu_ptrs += BLOCK_K * stride_wk
 
         out = (acc_g * tl.sigmoid(acc_g)) * acc_u
         tl.store(
@@ -624,12 +718,13 @@ def fused_swiglu_gemm(
     w_gu: tp.Tensor,
     *,
     out: tp.Tensor | None = None,
-    block_m: int = 128,
-    block_n: int = 64,
-    block_k: int = 32,
+    block_m: int | None = None,
+    block_n: int | None = None,
+    block_k: int | None = None,
     group_m: int = 8,
     num_warps: int = 4,
     num_stages: int = 3,
+    autotune: bool = True,
 ) -> tp.Tensor:
     """Compute ``SiLU(x @ W_gate^T) * (x @ W_up^T)`` in one fused GEMM-epilogue kernel."""
     if triton_compat.triton is None:
@@ -640,27 +735,48 @@ def fused_swiglu_gemm(
         raise ValueError(f"shape mismatch: x={tuple(x.shape)} w_gu={tuple(w_gu.shape)}")
     inter = two_i // 2
     dst = out if out is not None else tp.empty((m, inter), dtype=tp.bfloat16, device=x.device)
-    grid = (triton.cdiv(m, block_m) * triton.cdiv(inter, block_n),)
-    _fused_swiglu_gemm_kernel[grid](
-        x,
-        w_gu,
-        dst,
-        m,
-        H=h,
-        I=inter,
-        stride_xm=x.stride(0),
-        stride_xk=x.stride(1),
-        stride_wn=w_gu.stride(0),
-        stride_wk=w_gu.stride(1),
-        stride_om=dst.stride(0),
-        stride_on=dst.stride(1),
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        BLOCK_K=block_k,
-        GROUP_M=group_m,
-        num_warps=num_warps,
-        num_stages=num_stages,
-    )
+    if autotune and block_m is None and block_n is None and block_k is None:
+        grid = lambda meta: (triton.cdiv(m, meta["BLOCK_M"]) * triton.cdiv(inter, meta["BLOCK_N"]),)
+        _fused_swiglu_gemm_autotuned[grid](
+            x,
+            w_gu,
+            dst,
+            m,
+            H=h,
+            I=inter,
+            stride_xm=x.stride(0),
+            stride_xk=x.stride(1),
+            stride_wn=w_gu.stride(0),
+            stride_wk=w_gu.stride(1),
+            stride_om=dst.stride(0),
+            stride_on=dst.stride(1),
+        )
+    else:
+        bm = 64 if block_m is None else int(block_m)
+        bn = 64 if block_n is None else int(block_n)
+        bk = 32 if block_k is None else int(block_k)
+        grid = (triton.cdiv(m, bm) * triton.cdiv(inter, bn),)
+        _fused_swiglu_gemm_kernel[grid](
+            x,
+            w_gu,
+            dst,
+            m,
+            H=h,
+            I=inter,
+            stride_xm=x.stride(0),
+            stride_xk=x.stride(1),
+            stride_wn=w_gu.stride(0),
+            stride_wk=w_gu.stride(1),
+            stride_om=dst.stride(0),
+            stride_on=dst.stride(1),
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=bk,
+            GROUP_M=group_m,
+            EVEN_K=(h % bk) == 0,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
     return dst
 
 

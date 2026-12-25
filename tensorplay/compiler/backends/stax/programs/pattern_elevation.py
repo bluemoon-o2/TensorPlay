@@ -56,6 +56,18 @@ def _is_op(node: Any, *substrings: str) -> bool:
     return any(s == t or t.endswith(f".{s}") or t.startswith(f"tp.{s}") for s in substrings)
 
 
+def _is_none_arg(
+    arg: Any,
+    placeholder_index: dict[Any, int],
+    example_inputs: list[Any],
+) -> bool:
+    if arg is None:
+        return True
+    if arg in placeholder_index:
+        return example_inputs[placeholder_index[arg]] is None
+    return False
+
+
 def _unwrap_identity_slices(node: Any, linear_gu: Any) -> tuple[Any, int | None, int | None]:
     """Unwrap slice chains to recover ``(root, start, end)`` on the last dim."""
     cur = node
@@ -64,10 +76,10 @@ def _unwrap_identity_slices(node: Any, linear_gu: Any) -> tuple[Any, int | None,
     for _ in range(4):
         if _is_op(cur, "slice.Tensor", "slice"):
             args = cur.args
-            if len(args) >= 4:
+            if len(args) >= 3:
                 dim = int(args[1])
                 start = args[2]
-                end = args[3]
+                end = args[3] if len(args) >= 4 else None
                 if dim in (1, -1):
                     last_start = int(start) if start is not None else 0
                     last_end = int(end) if end is not None else None
@@ -220,7 +232,9 @@ def match_swiglu_graph_module(
     if not _is_op(down_node, "linear.default", "linear") or len(down_node.args) < 2:
         return None
     # Bias-free fast path for megakernel
-    if len(down_node.args) >= 3 and down_node.args[2] is not None:
+    if len(down_node.args) >= 3 and not _is_none_arg(
+        down_node.args[2], placeholder_index, example_inputs
+    ):
         return None
     swiglu_mul, w_dn_node = down_node.args[0], down_node.args[1]
     if w_dn_node not in placeholder_index:
@@ -235,7 +249,10 @@ def match_swiglu_graph_module(
     if matched_gu is None:
         return None
     lin_gu, _ = matched_gu
-    if len(lin_gu.args) < 2 or (len(lin_gu.args) >= 3 and lin_gu.args[2] is not None):
+    if len(lin_gu.args) < 2 or (
+        len(lin_gu.args) >= 3
+        and not _is_none_arg(lin_gu.args[2], placeholder_index, example_inputs)
+    ):
         return None
     mlp_in, w_gu_node = lin_gu.args[0], lin_gu.args[1]
     if w_gu_node not in placeholder_index:
