@@ -201,8 +201,8 @@ cannot run:
 
 | Area | State in a MACA build |
 | --- | --- |
-| Elementwise, activations, reductions | CUDA kernels compiled by `mxcc`/`htcc` with `TP_WARP_SIZE=64`, plain full-bandwidth vector loads/stores (`StreamingAccess.cuh`), `__expf` + 16-bit `exp_cache` softmax, and native `relu.out` |
-| BLAS (`mm`, `addmm`, `bmm`, `_scaled_mm`) | CUDA kernels calling `mcblas`/`hcblas` & `hcblasLt` through cuBLAS compatibility headers (including TF32, FP16/BF16, and FP8 `_scaled_mm` with HPCC scaling modes + clean fallback) |
+| Elementwise, activations, reductions | CUDA kernels compiled by `mxcc`/`htcc` with `TP_WARP_SIZE=64`, plain full-bandwidth vector loads/stores (`StreamingAccess.cuh`), multi-CTA `flat_global_reduce_kernel` with self-resetting arrival counter, branchless `BFloat16` RNE conversion, `__expf` + 16-bit `exp_cache` softmax, and native `relu.out` |
+| BLAS (`mm`, `addmm`, `bmm`, `_scaled_mm`) | CUDA kernels calling `mcblas`/`hcblas` & `hcblasLt` through cuBLAS compatibility headers (including TF32, FP16/BF16, and FP8 `_scaled_mm` TensorWise / RowWise / DeepSeek-style `1x128`×`128x128` BlockWise at ~192–194 TFLOP/s on C550 BF16 tensor cores, plus automatic native `hcblasLt` dispatch with scale-layout adaptation on W600/C600) |
 | Convolution | shared, v7, and v8 kernel files build against `mcdnn`/`hcdnn`; HPCC includes `CudnnFrontendCompat.h` (`TP_HAS_CUDNN_FRONTEND`) with cached automatic fallback to the TF32-aware, autotuned legacy descriptor path when a runtime's v8 heuristic query is unavailable |
 | Quantized GEMM | `QuantGemmKernels.cu` builds with 64-wide wave reductions (int8/int4 weight-only & W8A8 rescale); only the NVIDIA-specific inline PTX tinygemm kernels (`mma.sync`, `lop3`, `cp.async`) are guarded out |
 | Grouped GEMM | backed by `libhctlassEx.so` (`GroupedGemmMetax.cpp` / `hctlassExGroupGemmBasic`) when shipped by the HPCC/MACA SDK, with zero-copy row/transposed expert stacks; falls back to `GroupedGemmFallback.cpp` on older SDKs without `tlassEx` |
@@ -428,14 +428,16 @@ vendor's reference build (`2.10.0+mars3.8.2.2`) on the same card:
 | Workload | TensorPlay | reference | comparison |
 | --- | ---: | ---: | --- |
 | `relu / exp / sigmoid / gelu f32 (16M)` | **0.093–0.095 ms (1414–1436 GB/s)** | 0.094–0.096 ms (1399–1429 GB/s) | **faster (1.01x)** |
+| `sum / mean / max f32 (16M)` | **0.054–0.055 ms (1215–1237 GB/s)** | 0.059–0.060 ms (1113–1134 GB/s) | **1.09x faster** |
 | `softmax f32 (4096x4096)` | **0.101 ms (1331 GB/s)** | 0.101 ms (1329 GB/s) | **1.00x tie** |
+| `softmax f16 / bf16 (4096x4096)` | **0.060 / 0.072 ms (1113 / 934 GB/s)** | 0.056 / 0.057 ms | +20%–23% vs initial baseline |
 | `mm f32 (TF32) / f16 (4096)` | **1.289 ms (106.7 TF/s) / 0.508 ms (270.8 TF/s)** | 1.288 ms / 0.507 ms | **1.00x tie** |
 | `conv2d f32 / f16 (8x64x56x56 k3)` | **0.127 / 0.133 ms (14.56 / 13.93 TF/s)** | 0.139 / 0.148 ms (13.29 / 12.53 TF/s) | **1.09x / 1.11x faster** |
 | `sdpa f16 / bf16 (2x8x1024x64)` | **0.087 / 0.087 ms (49.64 / 49.58 TF/s)** | 0.195 / 0.197 ms (22.03 / 21.80 TF/s) | **2.24x / 2.26x faster** |
-| `stax` compiled `(a+b).relu()*2` (16M) | **0.138 ms (2.42x)** | 0.141 ms (2.30x) | **faster** |
-| `stax` compiled `RMSNorm` (4096x4096 bf16) | **0.093–0.119 ms (4.9x–6.3x)** | 0.137 ms (3.95x) | **1.15x–1.47x faster** |
-| `stax` compiled BF16 LLM Decoder Layer (8192 tok, GQA 32/8) | **12.936 ms (633k tok/s, 0 graph breaks)** | 12.988 ms (631k tok/s, flash_attn graph break) | **faster, no graph breaks** |
-| `_scaled_mm` FP8 E4M3→BF16 (4096) | **3.647 ms (37.7 TF/s)** | fails (`CUBLAS_STATUS_INVALID_VALUE`) | **functional advantage** |
+| `_scaled_mm` FP8 E4M3→BF16 tw / blk (4096) | **0.715 / 0.709 ms (192.2 / 193.9 TF/s)** | fails (`CUBLAS_STATUS_INVALID_VALUE`) | **5.2x over `hcblasLt` SW FP8; reference fails** |
+| `stax` compiled `(a+b).relu()*2` (16M) | **0.138–0.140 ms (2.40x–2.42x)** | 0.141 ms (2.30x) | **faster** |
+| `stax` compiled `RMSNorm` (4096x4096 bf16) | **0.093–0.107 ms (5.05x–6.31x)** | 0.137 ms (3.95x) | **1.28x–1.47x faster** |
+| `stax` compiled BF16 LLM Decoder Layer (8192 tok, GQA 32/8) | **12.849 ms (638k tok/s, 0 graph breaks)** | 12.988 ms (631k tok/s, flash_attn graph break) | **faster, no graph breaks** |
 
 `benchmark/validate_metax_backend.py --device cuda` passes **24/24** cases on
 C550, and dual-GPU MarsLink C550 passes all HCCL collectives, native
