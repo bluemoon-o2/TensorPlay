@@ -746,7 +746,10 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
                 list(APPEND P10_SOURCES "${_tp_src}")
             endif()
         endforeach()
-        list(APPEND P10_SOURCES ${TP_METAX_CU_OBJECTS})
+        # Attach custom device objects to a dedicated target and pass them at
+        # link time so host .cpp compilation in p10 is not serialized behind
+        # cmake_object_order_depends_target_p10 waiting on all device .cu rules.
+        add_custom_target(p10_metax_objects DEPENDS ${TP_METAX_CU_OBJECTS})
         # Native grouped GEMM via hctlassEx/mctlassEx when shipped by the SDK;
         # otherwise fall back to the per-group BLAS stub.
         if(TP_MACA_HAS_TLASS_EX)
@@ -1510,11 +1513,14 @@ if(USE_METAX)
     target_include_directories(p10 PRIVATE ${TP_MACA_HOST_INCLUDE_DIRS})
     target_compile_options(p10 PRIVATE -include climits)
     target_link_directories(p10 PRIVATE ${TP_MACA_LIBRARY_DIR})
-    target_link_libraries(p10 PRIVATE ${TP_MACA_LIBRARIES})
+    target_link_libraries(p10 PRIVATE ${TP_METAX_CU_OBJECTS} ${TP_MACA_LIBRARIES})
     # The mcdnn library serves the descriptor-style cuDNN API through the
     # compatibility headers; the graph-plan frontend has no counterpart, so
     # TP_HAS_CUDNN_FRONTEND stays off and the legacy convolution path runs.
     target_compile_definitions(p10 PRIVATE USE_CUDA USE_CUDNN USE_METAX)
+    if(USE_NCCL AND TP_MACA_HAS_CCL)
+        target_compile_definitions(p10 PRIVATE USE_NCCL)
+    endif()
     if(TP_MACA_IS_HPCC)
         target_compile_definitions(p10 PRIVATE TP_METAX_IS_HPCC)
     endif()
