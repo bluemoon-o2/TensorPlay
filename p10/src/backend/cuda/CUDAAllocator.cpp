@@ -47,6 +47,8 @@ constexpr size_t kEventPoolMaxPerDevice = 512;
 constexpr size_t kSmallExpandableChunk = 2 * 1024 * 1024;
 constexpr size_t kLargeExpandableChunk = 20 * 1024 * 1024;
 
+std::atomic<bool> g_cuda_allocator_initialized{false};
+
 size_t roundAllocation(size_t nbytes) {
     if (nbytes == 0) return 0;
     const size_t quantum = nbytes <= kSmallAllocation ? kSmallRound : kLargeRound;
@@ -74,10 +76,22 @@ public:
         return expandable_segments_.load(std::memory_order_relaxed);
     }
 
+    bool use_cuda_malloc_async() const noexcept {
+        return use_cuda_malloc_async_.load(std::memory_order_acquire);
+    }
+
+    double initial_memory_fraction() const noexcept {
+        return initial_memory_fraction_.load(std::memory_order_relaxed);
+    }
+
     void parseArgs(const std::string& spec) {
         size_t new_max_split = max_split_size_.load(std::memory_order_relaxed);
         double new_gc = gc_threshold_.load(std::memory_order_relaxed);
         bool new_expandable = expandable_segments_.load(std::memory_order_relaxed);
+        bool new_async = use_cuda_malloc_async_.load(std::memory_order_acquire);
+        bool backend_specified = false;
+        double new_mem_fraction =
+            initial_memory_fraction_.load(std::memory_order_relaxed);
 
         size_t start = 0;
         while (start < spec.size()) {
@@ -96,7 +110,27 @@ public:
             std::string key = trim(token.substr(0, colon));
             std::string val = trim(token.substr(colon + 1));
 
-            if (key == "max_split_size_mb") {
+            if (key == "backend") {
+                backend_specified = true;
+                if (val == "native") {
+                    new_async = false;
+                } else if (val == "cudaMallocAsync"
+#if defined(USE_ROCM)
+                           || val == "hipMallocAsync"
+#endif
+                ) {
+#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+                    new_async = true;
+#else
+                    TP_THROW(RuntimeError,
+                             "backend:cudaMallocAsync requires CUDA Runtime >= 11.2");
+#endif
+                } else {
+                    TP_THROW(ValueError,
+                             "Unknown allocator backend '" + val +
+                                 "' (expected 'native' or 'cudaMallocAsync')");
+                }
+            } else if (key == "max_split_size_mb") {
                 long long mb = 0;
                 try {
                     mb = std::stoll(val);
@@ -128,6 +162,20 @@ public:
                              "garbage_collection_threshold must be in [0.0, 1.0]");
                 }
                 new_gc = thresh;
+            } else if (key == "per_process_memory_fraction") {
+                double frac = 1.0;
+                try {
+                    frac = std::stod(val);
+                } catch (...) {
+                    TP_THROW(ValueError,
+                             "Invalid per_process_memory_fraction value: '" +
+                                 val + "'");
+                }
+                if (frac < 0.0 || frac > 1.0) {
+                    TP_THROW(ValueError,
+                             "per_process_memory_fraction must be in [0.0, 1.0]");
+                }
+                new_mem_fraction = frac;
             } else if (key == "expandable_segments") {
                 std::string lower = val;
                 std::transform(lower.begin(), lower.end(), lower.begin(),
@@ -147,9 +195,19 @@ public:
             }
         }
 
+        if (backend_specified &&
+            g_cuda_allocator_initialized.load(std::memory_order_acquire) &&
+            new_async != use_cuda_malloc_async_.load(std::memory_order_acquire)) {
+            TP_THROW(RuntimeError,
+                     "Cannot switch CUDA allocator backend after allocations "
+                     "have already started");
+        }
+
         max_split_size_.store(new_max_split, std::memory_order_relaxed);
         gc_threshold_.store(new_gc, std::memory_order_relaxed);
         expandable_segments_.store(new_expandable, std::memory_order_relaxed);
+        use_cuda_malloc_async_.store(new_async, std::memory_order_release);
+        initial_memory_fraction_.store(new_mem_fraction, std::memory_order_relaxed);
     }
 
 private:
@@ -170,6 +228,8 @@ private:
     std::atomic<size_t> max_split_size_{std::numeric_limits<size_t>::max()};
     std::atomic<double> gc_threshold_{0.0};
     std::atomic<bool> expandable_segments_{false};
+    std::atomic<bool> use_cuda_malloc_async_{false};
+    std::atomic<double> initial_memory_fraction_{1.0};
 };
 
 // Lazy CUDA Driver VMM entry-point table for expandable segments.
@@ -3002,37 +3062,617 @@ public:
     }
 };
 
+// ---------------------------------------------------------------------------
+// Stream-ordered CUDA allocator backend (cudaMallocAsync / cudaFreeAsync).
+//
+// Selected via TP_CUDA_ALLOC_CONF=backend:cudaMallocAsync or
+// set_allocator_settings("backend:cudaMallocAsync") prior to the first CUDA
+// allocation.  Uses the driver's default cudaMemPool_t per device with
+// unlimited release threshold so freed blocks stay cached for async reuse,
+// event-synchronized unifying streams for multi-stream recordStream frees,
+// and deferred uncaptured frees during CUDA graph capture.
+// ---------------------------------------------------------------------------
+class CudaMallocAsyncState {
+public:
+    static CudaMallocAsyncState& instance() {
+        static auto* state = new CudaMallocAsyncState();
+        return *state;
+    }
+
+    void* allocate(size_t nbytes, int device, cudaStream_t stream) {
+#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+        CUDAGuard guard(device);
+        std::lock_guard<std::mutex> lock(mutex_);
+        ensureDevicesLocked();
+        validateDeviceLocked(device);
+
+        if (!capture_underway_ && !deferred_uncaptured_frees_.empty()) {
+            flushDeferredFreesLocked();
+        }
+        lazyInitDeviceLocked(device);
+
+        cudaError_t err = cudaGetLastError();
+        checkCuda(err, "pre-existing CUDA error before cudaMallocAsync");
+
+        void* ptr = nullptr;
+        auto& dev = devices_[static_cast<size_t>(device)];
+        if (nbytes > dev.memory_limit ||
+            dev.used_bytes > dev.memory_limit - nbytes) {
+            err = cudaErrorMemoryAllocation;
+        } else {
+            err = cudaMallocAsync(&ptr, nbytes, stream);
+            if (err == cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();
+                cudaMemPool_t mempool = nullptr;
+                if (cudaDeviceGetDefaultMemPool(&mempool, device) == cudaSuccess) {
+                    cudaError_t sync_err = cudaStreamSynchronize(stream);
+                    if (sync_err == cudaSuccess) {
+                        (void)cudaMemPoolTrimTo(mempool, 0);
+                        dev.num_alloc_retries++;
+                        err = cudaMallocAsync(&ptr, nbytes, stream);
+                    } else {
+                        err = sync_err;
+                    }
+                }
+            }
+        }
+
+        if (err == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            dev.num_ooms++;
+            size_t free_bytes = 0, total_bytes = 0;
+            (void)cudaMemGetInfo(&free_bytes, &total_bytes);
+            std::ostringstream msg;
+            msg << "CUDA out of memory on cuda:" << device
+                << " (backend:cudaMallocAsync). Tried to allocate " << nbytes
+                << " bytes; " << free_bytes << " bytes free of " << total_bytes
+                << " total; currently allocated=" << dev.used_bytes
+                << ", limit=" << dev.memory_limit;
+            checkCuda(err, msg.str().c_str());
+        } else {
+            checkCuda(err, "cudaMallocAsync");
+        }
+
+        PtrUsage usage;
+        usage.creation_stream = {stream, device};
+        usage.size = nbytes;
+        usage.captured = capture_underway_;
+        ptr_info_.emplace(ptr, std::move(usage));
+        dev.used_bytes += nbytes;
+        dev.peak_used_bytes = std::max(dev.peak_used_bytes, dev.used_bytes);
+        dev.alloc_count++;
+        dev.alloc_bytes_total += nbytes;
+        prof::mem_record_alloc(ptr, static_cast<int64_t>(nbytes), /*cuda=*/true,
+                               static_cast<int32_t>(device),
+                               reinterpret_cast<int64_t>(stream));
+        return ptr;
+#else
+        (void)nbytes; (void)device; (void)stream;
+        TP_THROW(RuntimeError,
+                 "backend:cudaMallocAsync requires CUDA Runtime >= 11.2");
+#endif
+    }
+
+    void freeRaw(void* ptr) noexcept {
+#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+        if (!ptr) return;
+        try {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = ptr_info_.find(ptr);
+            if (it == ptr_info_.end()) return;
+            if (capture_underway_ && !it->second.captured) {
+                deferred_uncaptured_frees_.push_back(ptr);
+                return;
+            }
+            freeImplLocked(it);
+        } catch (...) {
+            // Deleters must remain noexcept.
+        }
+#else
+        (void)ptr;
+#endif
+    }
+
+    void record(void* ptr, const CUDAStream& stream) {
+#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+        if (!ptr) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = ptr_info_.find(ptr);
+        if (it == ptr_info_.end()) return;
+        UsageStream u{stream.stream(), stream.device_index()};
+        if (!(u == it->second.creation_stream)) {
+            it->second.recorded_streams.insert(u);
+        }
+#else
+        (void)ptr; (void)stream;
+#endif
+    }
+
+    void emptyCache() {
+#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (size_t dev = 0; dev < devices_.size(); ++dev) {
+            if (!devices_[dev].initialized) continue;
+            CUDAGuard guard(static_cast<int>(dev));
+            cudaMemPool_t mempool = nullptr;
+            checkCuda(cudaDeviceGetDefaultMemPool(&mempool, static_cast<int>(dev)),
+                      "cudaDeviceGetDefaultMemPool");
+            checkCuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
+            checkCuda(cudaMemPoolTrimTo(mempool, 0), "cudaMemPoolTrimTo");
+        }
+#endif
+    }
+
+    void setMemoryFraction(double fraction, int device) {
+#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+        TP_CHECK(fraction >= 0.0 && fraction <= 1.0,
+                 "Invalid memory fraction: expected value in [0.0, 1.0]");
+        device = device < 0 ? currentDevice() : device;
+        std::lock_guard<std::mutex> lock(mutex_);
+        ensureDevicesLocked();
+        validateDeviceLocked(device);
+        lazyInitDeviceLocked(device);
+        CUDAGuard guard(device);
+        size_t free_bytes = 0, total_bytes = 0;
+        checkCuda(cudaMemGetInfo(&free_bytes, &total_bytes), "cudaMemGetInfo");
+        auto& dev = devices_[static_cast<size_t>(device)];
+        dev.memory_fraction = fraction;
+        dev.memory_limit = static_cast<size_t>(
+            fraction * static_cast<double>(total_bytes));
+#else
+        (void)fraction; (void)device;
+#endif
+    }
+
+    double getMemoryFraction(int device) {
+#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+        device = device < 0 ? currentDevice() : device;
+        std::lock_guard<std::mutex> lock(mutex_);
+        ensureDevicesLocked();
+        validateDeviceLocked(device);
+        return devices_[static_cast<size_t>(device)].memory_fraction;
+#else
+        (void)device;
+        return 1.0;
+#endif
+    }
+
+    bool isCapturing() const noexcept {
+        return capture_underway_atomic_.load(std::memory_order_acquire);
+    }
+
+    uint64_t beginGraphCapture(int device, const CUDAStream& stream,
+                               uint64_t requested_pool_id) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ensureDevicesLocked();
+        validateDeviceLocked(device);
+        lazyInitDeviceLocked(device);
+        TP_CHECK(!capture_underway_,
+                 "Only one CUDA graph capture at a time is allowed");
+        capture_underway_ = true;
+        capture_underway_atomic_.store(true, std::memory_order_release);
+        capture_device_ = device;
+        capture_stream_ = stream.stream();
+        capture_free_streams_.clear();
+        const uint64_t pool_id =
+            requested_pool_id != 0 ? requested_pool_id : ++next_pool_id_;
+        return pool_id;
+    }
+
+    void endGraphCapture(uint64_t /*pool_id*/) {
+#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!capture_underway_) return;
+        for (const auto& fs : capture_free_streams_) {
+            CUDAGuard guard(fs.device);
+            syncRaw(fs.stream, capture_stream_);
+        }
+        capture_free_streams_.clear();
+        capture_underway_ = false;
+        capture_underway_atomic_.store(false, std::memory_order_release);
+        flushDeferredFreesLocked();
+#endif
+    }
+
+    struct AsyncPoolQuery {
+        uint64_t used_current = 0;
+        uint64_t used_peak = 0;
+        uint64_t reserved_current = 0;
+        uint64_t reserved_peak = 0;
+        uint64_t alloc_count = 0;
+        uint64_t free_count = 0;
+        uint64_t alloc_bytes = 0;
+        uint64_t free_bytes = 0;
+        uint64_t live_count = 0;
+        uint64_t num_alloc_retries = 0;
+        uint64_t num_ooms = 0;
+    };
+
+    AsyncPoolQuery queryStats(int device) {
+        device = device < 0 ? currentDevice() : device;
+        AsyncPoolQuery q;
+#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (device < 0 || static_cast<size_t>(device) >= devices_.size() ||
+            !devices_[static_cast<size_t>(device)].initialized) {
+            return q;
+        }
+        const auto& dev = devices_[static_cast<size_t>(device)];
+        CUDAGuard guard(device);
+        cudaMemPool_t mempool = nullptr;
+        checkCuda(cudaDeviceGetDefaultMemPool(&mempool, device),
+                  "cudaDeviceGetDefaultMemPool");
+        checkCuda(cudaMemPoolGetAttribute(
+                      mempool, cudaMemPoolAttrReservedMemCurrent,
+                      &q.reserved_current),
+                  "cudaMemPoolAttrReservedMemCurrent");
+        checkCuda(cudaMemPoolGetAttribute(
+                      mempool, cudaMemPoolAttrReservedMemHigh, &q.reserved_peak),
+                  "cudaMemPoolAttrReservedMemHigh");
+        checkCuda(cudaMemPoolGetAttribute(
+                      mempool, cudaMemPoolAttrUsedMemCurrent, &q.used_current),
+                  "cudaMemPoolAttrUsedMemCurrent");
+        checkCuda(cudaMemPoolGetAttribute(
+                      mempool, cudaMemPoolAttrUsedMemHigh, &q.used_peak),
+                  "cudaMemPoolAttrUsedMemHigh");
+
+        auto get_graph_attr = [device](cudaGraphMemAttributeType attr) -> uint64_t {
+            uint64_t value = 0;
+            cudaError_t err = cudaDeviceGetGraphMemAttribute(device, attr, &value);
+            if (err == cudaErrorNotSupported) {
+                (void)cudaGetLastError();
+                return 0;
+            }
+            checkCuda(err, "cudaDeviceGetGraphMemAttribute");
+            return value;
+        };
+        q.reserved_current += get_graph_attr(cudaGraphMemAttrReservedMemCurrent);
+        q.reserved_peak += get_graph_attr(cudaGraphMemAttrReservedMemHigh);
+        q.used_current += get_graph_attr(cudaGraphMemAttrUsedMemCurrent);
+        q.used_peak += get_graph_attr(cudaGraphMemAttrUsedMemHigh);
+
+        q.alloc_count = dev.alloc_count;
+        q.free_count = dev.free_count;
+        q.alloc_bytes = dev.alloc_bytes_total;
+        q.free_bytes = dev.free_bytes_total;
+        q.live_count = dev.alloc_count >= dev.free_count
+                           ? dev.alloc_count - dev.free_count
+                           : 0;
+        q.num_alloc_retries = dev.num_alloc_retries;
+        q.num_ooms = dev.num_ooms;
+#endif
+        return q;
+    }
+
+    size_t allocated(int device) { return static_cast<size_t>(queryStats(device).used_current); }
+    size_t reserved(int device) { return static_cast<size_t>(queryStats(device).reserved_current); }
+    size_t maxAllocated(int device) { return static_cast<size_t>(queryStats(device).used_peak); }
+    size_t maxReserved(int device) { return static_cast<size_t>(queryStats(device).reserved_peak); }
+
+    void resetPeaks(int device) {
+#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+        device = device < 0 ? currentDevice() : device;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (device < 0 || static_cast<size_t>(device) >= devices_.size() ||
+            !devices_[static_cast<size_t>(device)].initialized) {
+            return;
+        }
+        CUDAGuard guard(device);
+        cudaMemPool_t mempool = nullptr;
+        checkCuda(cudaDeviceGetDefaultMemPool(&mempool, device),
+                  "cudaDeviceGetDefaultMemPool");
+        uint64_t zero = 0;
+        checkCuda(cudaMemPoolSetAttribute(
+                      mempool, cudaMemPoolAttrReservedMemHigh, &zero),
+                  "reset cudaMemPoolAttrReservedMemHigh");
+        checkCuda(cudaMemPoolSetAttribute(
+                      mempool, cudaMemPoolAttrUsedMemHigh, &zero),
+                  "reset cudaMemPoolAttrUsedMemHigh");
+        auto reset_graph_high = [device](cudaGraphMemAttributeType attr) {
+            uint64_t z = 0;
+            cudaError_t err = cudaDeviceSetGraphMemAttribute(device, attr, &z);
+            if (err == cudaErrorNotSupported) {
+                (void)cudaGetLastError();
+                return;
+            }
+            checkCuda(err, "cudaDeviceSetGraphMemAttribute");
+        };
+        reset_graph_high(cudaGraphMemAttrReservedMemHigh);
+        reset_graph_high(cudaGraphMemAttrUsedMemHigh);
+        auto& dev = devices_[static_cast<size_t>(device)];
+        dev.peak_used_bytes = dev.used_bytes;
+#else
+        (void)device;
+#endif
+    }
+
+    void resetAccumulated(int device) {
+        device = device < 0 ? currentDevice() : device;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (device < 0 || static_cast<size_t>(device) >= devices_.size()) return;
+        auto& dev = devices_[static_cast<size_t>(device)];
+        dev.alloc_count = 0;
+        dev.free_count = 0;
+        dev.alloc_bytes_total = 0;
+        dev.free_bytes_total = 0;
+        dev.num_alloc_retries = 0;
+        dev.num_ooms = 0;
+    }
+
+    std::unordered_map<std::string, uint64_t> memoryStatsSnapshot(int device) {
+        const auto q = queryStats(device);
+        std::unordered_map<std::string, uint64_t> out;
+        auto emit_pool_zero = [&](const std::string& prefix) {
+            for (const char* pool : {"all", "small_pool", "large_pool"}) {
+                out[prefix + "." + pool + ".current"] = 0;
+                out[prefix + "." + pool + ".peak"] = 0;
+                out[prefix + "." + pool + ".allocated"] = 0;
+                out[prefix + "." + pool + ".freed"] = 0;
+            }
+        };
+        for (const char* g :
+             {"allocated_bytes", "reserved_bytes", "active_bytes",
+              "requested_bytes", "inactive_split_bytes", "allocation",
+              "segment", "active", "inactive_split"}) {
+            emit_pool_zero(g);
+        }
+        out["allocated_bytes.all.current"] = q.used_current;
+        out["allocated_bytes.all.peak"] = q.used_peak;
+        out["allocated_bytes.all.allocated"] = q.alloc_bytes;
+        out["allocated_bytes.all.freed"] = q.free_bytes;
+        out["active_bytes.all.current"] = q.used_current;
+        out["active_bytes.all.peak"] = q.used_peak;
+        out["active_bytes.all.allocated"] = q.alloc_bytes;
+        out["active_bytes.all.freed"] = q.free_bytes;
+        out["requested_bytes.all.current"] = q.used_current;
+        out["requested_bytes.all.peak"] = q.used_peak;
+        out["requested_bytes.all.allocated"] = q.alloc_bytes;
+        out["requested_bytes.all.freed"] = q.free_bytes;
+        out["reserved_bytes.all.current"] = q.reserved_current;
+        out["reserved_bytes.all.peak"] = q.reserved_peak;
+        out["allocation.all.current"] = q.live_count;
+        out["allocation.all.allocated"] = q.alloc_count;
+        out["allocation.all.freed"] = q.free_count;
+        out["active.all.current"] = q.live_count;
+        out["active.all.allocated"] = q.alloc_count;
+        out["active.all.freed"] = q.free_count;
+        out["oversize_allocations.current"] = 0;
+        out["oversize_allocations.peak"] = 0;
+        out["oversize_allocations.allocated"] = 0;
+        out["oversize_allocations.freed"] = 0;
+        out["oversize_segments.current"] = 0;
+        out["oversize_segments.peak"] = 0;
+        out["oversize_segments.allocated"] = 0;
+        out["oversize_segments.freed"] = 0;
+        out["num_alloc_retries"] = q.num_alloc_retries;
+        out["num_ooms"] = q.num_ooms;
+        out["max_split_size"] = 0;
+        return out;
+    }
+
+private:
+    struct UsageStream {
+        cudaStream_t stream = nullptr;
+        int device = 0;
+        bool operator==(const UsageStream& other) const noexcept {
+            return stream == other.stream && device == other.device;
+        }
+    };
+
+    struct UsageStreamHash {
+        size_t operator()(const UsageStream& u) const noexcept {
+            return std::hash<void*>{}(u.stream) ^
+                   (static_cast<size_t>(u.device) * 0x9e3779b97f4a7c15ULL);
+        }
+    };
+
+    struct PtrUsage {
+        UsageStream creation_stream;
+        std::unordered_set<UsageStream, UsageStreamHash> recorded_streams;
+        size_t size = 0;
+        bool captured = false;
+    };
+
+    struct DeviceEntry {
+        bool initialized = false;
+        UsageStream unifying_stream;
+        size_t used_bytes = 0;
+        size_t peak_used_bytes = 0;
+        size_t memory_limit = std::numeric_limits<size_t>::max();
+        double memory_fraction = 1.0;
+        uint64_t alloc_count = 0;
+        uint64_t free_count = 0;
+        uint64_t alloc_bytes_total = 0;
+        uint64_t free_bytes_total = 0;
+        uint64_t num_alloc_retries = 0;
+        uint64_t num_ooms = 0;
+    };
+
+    void ensureDevicesLocked() {
+        if (!devices_.empty()) return;
+        const int count = std::max(deviceCount(), 1);
+        devices_.resize(static_cast<size_t>(count));
+    }
+
+    void validateDeviceLocked(int device) const {
+        TP_CHECK(device >= 0 && static_cast<size_t>(device) < devices_.size(),
+                 "Invalid CUDA device index ", device);
+    }
+
+    static void syncRaw(cudaStream_t dependency, cudaStream_t dependent) {
+        cudaEvent_t ev = nullptr;
+        checkCuda(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming),
+                  "cudaEventCreateWithFlags");
+        checkCuda(cudaEventRecord(ev, dependency), "cudaEventRecord");
+        checkCuda(cudaStreamWaitEvent(dependent, ev, 0), "cudaStreamWaitEvent");
+        checkCuda(cudaEventDestroy(ev), "cudaEventDestroy");
+    }
+
+    void lazyInitDeviceLocked(int device) {
+#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+        auto& dev = devices_[static_cast<size_t>(device)];
+        if (dev.initialized) return;
+        CUDAGuard guard(device);
+        int supported = 0;
+        checkCuda(cudaDeviceGetAttribute(
+                      &supported, cudaDevAttrMemoryPoolsSupported, device),
+                  "cudaDeviceGetAttribute(MemoryPoolsSupported)");
+        TP_CHECK(supported != 0,
+                 "CUDA device ", device,
+                 " does not support stream-ordered memory pools (cudaMallocAsync)");
+
+        cudaMemPool_t mempool = nullptr;
+        checkCuda(cudaDeviceGetDefaultMemPool(&mempool, device),
+                  "cudaDeviceGetDefaultMemPool");
+        uint64_t threshold = std::numeric_limits<uint64_t>::max();
+        checkCuda(cudaMemPoolSetAttribute(
+                      mempool, cudaMemPoolAttrReleaseThreshold, &threshold),
+                  "cudaMemPoolAttrReleaseThreshold");
+        int enable = 1;
+        checkCuda(cudaMemPoolSetAttribute(
+                      mempool, cudaMemPoolReuseFollowEventDependencies, &enable),
+                  "cudaMemPoolReuseFollowEventDependencies");
+        checkCuda(cudaMemPoolSetAttribute(
+                      mempool, cudaMemPoolReuseAllowOpportunistic, &enable),
+                  "cudaMemPoolReuseAllowOpportunistic");
+        checkCuda(cudaMemPoolSetAttribute(
+                      mempool, cudaMemPoolReuseAllowInternalDependencies, &enable),
+                  "cudaMemPoolReuseAllowInternalDependencies");
+
+        CUDAStream unify = getStreamFromPool(0, device);
+        dev.unifying_stream = {unify.stream(), device};
+        dev.memory_fraction = AllocatorConfig::instance().initial_memory_fraction();
+        if (dev.memory_fraction < 1.0) {
+            size_t free_bytes = 0, total_bytes = 0;
+            checkCuda(cudaMemGetInfo(&free_bytes, &total_bytes), "cudaMemGetInfo");
+            dev.memory_limit = static_cast<size_t>(
+                dev.memory_fraction * static_cast<double>(total_bytes));
+        } else {
+            dev.memory_limit = std::numeric_limits<size_t>::max();
+        }
+        dev.initialized = true;
+#else
+        (void)device;
+#endif
+    }
+
+    void freeImplLocked(std::unordered_map<void*, PtrUsage>::iterator it) {
+#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+        void* ptr = it->first;
+        const auto creation = it->second.creation_stream;
+        const size_t size = it->second.size;
+        CUDAGuard guard(creation.device);
+        if (it->second.recorded_streams.empty()) {
+            checkCuda(cudaFreeAsync(ptr, creation.stream), "cudaFreeAsync");
+            if (capture_underway_) {
+                capture_free_streams_.insert(creation);
+            }
+        } else {
+            auto& dev = devices_[static_cast<size_t>(creation.device)];
+            const auto unify = dev.unifying_stream;
+            syncRaw(creation.stream, unify.stream);
+            for (const auto& rs : it->second.recorded_streams) {
+                CUDAGuard rs_guard(rs.device);
+                syncRaw(rs.stream, unify.stream);
+            }
+            checkCuda(cudaFreeAsync(ptr, unify.stream), "cudaFreeAsync");
+            if (capture_underway_) {
+                capture_free_streams_.insert(unify);
+            }
+        }
+        auto& dev = devices_[static_cast<size_t>(creation.device)];
+        dev.used_bytes -= std::min(dev.used_bytes, size);
+        dev.free_count++;
+        dev.free_bytes_total += size;
+        prof::mem_record_free(ptr, static_cast<int64_t>(size), /*cuda=*/true,
+                              static_cast<int32_t>(creation.device),
+                              reinterpret_cast<int64_t>(creation.stream));
+        ptr_info_.erase(it);
+#else
+        (void)it;
+#endif
+    }
+
+    void flushDeferredFreesLocked() {
+        for (void* ptr : deferred_uncaptured_frees_) {
+            auto it = ptr_info_.find(ptr);
+            if (it != ptr_info_.end()) {
+                freeImplLocked(it);
+            }
+        }
+        deferred_uncaptured_frees_.clear();
+    }
+
+    std::mutex mutex_;
+    std::vector<DeviceEntry> devices_;
+    std::unordered_map<void*, PtrUsage> ptr_info_;
+    std::vector<void*> deferred_uncaptured_frees_;
+    std::unordered_set<UsageStream, UsageStreamHash> capture_free_streams_;
+    bool capture_underway_ = false;
+    std::atomic<bool> capture_underway_atomic_{false};
+    int capture_device_ = 0;
+    cudaStream_t capture_stream_ = nullptr;
+    uint64_t next_pool_id_ = 1;
+};
+
 } // namespace
 
 size_t memory_allocated(int device) {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        return CudaMallocAsyncState::instance().allocated(device);
+    }
     return AllocatorState::instance().allocated(device);
 }
 
 size_t memory_reserved(int device) {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        return CudaMallocAsyncState::instance().reserved(device);
+    }
     return AllocatorState::instance().reserved(device);
 }
 
 size_t max_memory_allocated(int device) {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        return CudaMallocAsyncState::instance().maxAllocated(device);
+    }
     return AllocatorState::instance().maxAllocated(device);
 }
 
 size_t max_memory_reserved(int device) {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        return CudaMallocAsyncState::instance().maxReserved(device);
+    }
     return AllocatorState::instance().maxReserved(device);
 }
 
 void reset_peak_memory_stats(int device) {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        CudaMallocAsyncState::instance().resetPeaks(device);
+        return;
+    }
     AllocatorState::instance().resetPeaks(device);
 }
 
 void reset_accumulated_memory_stats(int device) {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        CudaMallocAsyncState::instance().resetAccumulated(device);
+        return;
+    }
     AllocatorState::instance().resetAccumulated(device);
 }
 
 void set_per_process_memory_fraction(double fraction, int device) {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        CudaMallocAsyncState::instance().setMemoryFraction(fraction, device);
+        return;
+    }
     AllocatorState::instance().setMemoryFraction(fraction, device);
 }
 
 double get_per_process_memory_fraction(int device) {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        return CudaMallocAsyncState::instance().getMemoryFraction(device);
+    }
     return AllocatorState::instance().getMemoryFraction(device);
 }
 
@@ -3041,6 +3681,10 @@ void set_allocator_settings(const std::string& env) {
 }
 
 void empty_cache() {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        CudaMallocAsyncState::instance().emptyCache();
+        return;
+    }
     AllocatorState::instance().emptyCache();
 }
 
@@ -3070,6 +3714,10 @@ void recordStream(void* base_ptr, const CUDAStream& stream) {
     if (auto global_alloc = getCurrentCUDAPluggableAllocator()) {
         global_alloc->recordStream(base_ptr, stream.stream());
     }
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        CudaMallocAsyncState::instance().record(base_ptr, stream);
+        return;
+    }
     AllocatorState::instance().record(base_ptr, stream);
 }
 
@@ -3078,6 +3726,9 @@ void recordPinnedStream(void* base_ptr, const CUDAStream& stream) {
 }
 
 bool isCapturing() {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        return CudaMallocAsyncState::instance().isCapturing();
+    }
     return AllocatorState::instance().isCapturing();
 }
 
@@ -3088,27 +3739,41 @@ uint64_t graph_pool_handle() {
 uint64_t beginAllocateToPool(int device, const CUDAStream& stream,
                              uint64_t requested_pool_id) {
     device = device < 0 ? currentDevice() : device;
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        return CudaMallocAsyncState::instance().beginGraphCapture(
+            device, stream, requested_pool_id);
+    }
     return AllocatorState::instance().beginGraphCapture(device, stream,
                                                         requested_pool_id);
 }
 
 void endAllocateToPool(uint64_t pool_id) {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        CudaMallocAsyncState::instance().endGraphCapture(pool_id);
+        return;
+    }
     AllocatorState::instance().endGraphCapture(pool_id);
 }
 
 void routeStreamToPool(int device, const CUDAStream& stream, uint64_t pool_id) {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) return;
     AllocatorState::instance().routeStreamToGraphPool(device, stream, pool_id);
 }
 
 void unrouteStreamFromPool(const CUDAStream& stream) {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) return;
     AllocatorState::instance().unrouteStreamFromGraphPool(stream);
 }
 
 void releasePool(uint64_t pool_id) {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) return;
     AllocatorState::instance().releaseGraphPool(pool_id);
 }
 
 std::unordered_map<std::string, uint64_t> memory_stats(int device) {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        return CudaMallocAsyncState::instance().memoryStatsSnapshot(device);
+    }
     return AllocatorState::instance().memoryStatsSnapshot(device);
 }
 
@@ -3316,11 +3981,14 @@ std::shared_ptr<CUDAPluggableAllocator> getCurrentCUDAPluggableAllocator() {
 
 std::string getCUDAAllocatorBackend() {
     auto& state = GlobalCustomAllocatorState::instance();
-    if (!state.has_allocator.load(std::memory_order_acquire)) {
-        return "native";
+    if (state.has_allocator.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (state.allocator) return "pluggable";
     }
-    std::lock_guard<std::mutex> lock(state.mutex);
-    return state.allocator ? "pluggable" : "native";
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        return "cudaMallocAsync";
+    }
+    return "native";
 }
 
 uint64_t createOrIncrefPool(
@@ -3400,7 +4068,10 @@ void cudaReleaseBlockCtx(void* ctx) noexcept {
     cuda::AllocatorState::instance().releaseRaw(static_cast<cuda::Block*>(ctx));
 }
 
-
+void cudaAsyncReleasePtr(void* ptr) noexcept {
+    if (!ptr) return;
+    cuda::CudaMallocAsyncState::instance().freeRaw(ptr);
+}
 
 class CUDAAllocator : public Allocator {
 public:
@@ -3418,6 +4089,7 @@ public:
         if (nbytes == 0) {
             return DataPtr(nullptr, nullptr, Device(DeviceType::CUDA, device));
         }
+        cuda::g_cuda_allocator_initialized.store(true, std::memory_order_release);
         cuda::GlobalCustomAllocatorState::instance().initialized.store(
             true, std::memory_order_release);
         const cudaStream_t stream = cuda::getCurrentCUDAStream(device).stream();
@@ -3431,6 +4103,13 @@ public:
         // Global pluggable allocator (set via change_current_allocator).
         if (auto global_alloc = cuda::getCurrentCUDAPluggableAllocator()) {
             return global_alloc->allocate(nbytes, device, stream);
+        }
+        // Stream-ordered CUDA memory pool backend (backend:cudaMallocAsync).
+        if (cuda::AllocatorConfig::instance().use_cuda_malloc_async()) {
+            void* ptr = cuda::CudaMallocAsyncState::instance().allocate(
+                nbytes, device, stream);
+            return DataPtr(ptr, ptr, &cudaAsyncReleasePtr,
+                           Device(DeviceType::CUDA, device));
         }
         auto block = cuda::AllocatorState::instance().allocate(nbytes, device);
         // Allocator-level memory capture (profile_memory sessions).  The
