@@ -444,20 +444,44 @@ TP_DECLARE_MTA_LIST_ALPHA(sub)
 void foreach_lerp_scalar_mta_inplace_cuda(
         std::vector<Tensor> self, const std::vector<Tensor>& end,
         const Scalar& weight);
+std::vector<Tensor> foreach_lerp_scalar_mta_ret_cuda(
+        const std::vector<Tensor>& self, const std::vector<Tensor>& end,
+        const Scalar& weight);
 void foreach_lerp_scalar_list_mta_inplace_cuda(
         std::vector<Tensor> self, const std::vector<Tensor>& end,
         const std::vector<Scalar>& weights);
+std::vector<Tensor> foreach_lerp_scalar_list_mta_ret_cuda(
+        const std::vector<Tensor>& self, const std::vector<Tensor>& end,
+        const std::vector<Scalar>& weights);
+void foreach_lerp_list_mta_inplace_cuda(
+        std::vector<Tensor> self, const std::vector<Tensor>& end,
+        const std::vector<Tensor>& weights);
+std::vector<Tensor> foreach_lerp_list_mta_ret_cuda(
+        const std::vector<Tensor>& self, const std::vector<Tensor>& end,
+        const std::vector<Tensor>& weights);
 void foreach_addcmul_scalar_mta_inplace_cuda(
         std::vector<Tensor> self, const std::vector<Tensor>& tensor1,
+        const std::vector<Tensor>& tensor2, const Scalar& value);
+std::vector<Tensor> foreach_addcmul_scalar_mta_ret_cuda(
+        const std::vector<Tensor>& self, const std::vector<Tensor>& tensor1,
         const std::vector<Tensor>& tensor2, const Scalar& value);
 void foreach_addcmul_scalar_list_mta_inplace_cuda(
         std::vector<Tensor> self, const std::vector<Tensor>& tensor1,
         const std::vector<Tensor>& tensor2, const std::vector<Scalar>& scalars);
+std::vector<Tensor> foreach_addcmul_scalar_list_mta_ret_cuda(
+        const std::vector<Tensor>& self, const std::vector<Tensor>& tensor1,
+        const std::vector<Tensor>& tensor2, const std::vector<Scalar>& scalars);
 void foreach_addcdiv_scalar_mta_inplace_cuda(
         std::vector<Tensor> self, const std::vector<Tensor>& tensor1,
         const std::vector<Tensor>& tensor2, const Scalar& value);
+std::vector<Tensor> foreach_addcdiv_scalar_mta_ret_cuda(
+        const std::vector<Tensor>& self, const std::vector<Tensor>& tensor1,
+        const std::vector<Tensor>& tensor2, const Scalar& value);
 void foreach_addcdiv_scalar_list_mta_inplace_cuda(
         std::vector<Tensor> self, const std::vector<Tensor>& tensor1,
+        const std::vector<Tensor>& tensor2, const std::vector<Scalar>& scalars);
+std::vector<Tensor> foreach_addcdiv_scalar_list_mta_ret_cuda(
+        const std::vector<Tensor>& self, const std::vector<Tensor>& tensor1,
         const std::vector<Tensor>& tensor2, const std::vector<Scalar>& scalars);
 
 }  // namespace cuda

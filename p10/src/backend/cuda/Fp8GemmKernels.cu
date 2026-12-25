@@ -22,10 +22,12 @@
 #include "CUDARuntime.h"
 #include "Dispatcher.h"
 #include "DType.h"
+#include "DTypeNames.h"
 #include "Exception.h"
 #include "Float8_e4m3fn.h"
 #include "Float8_e5m2.h"
 #include "Tensor.h"
+#include "tensorplay/ops/TPXOpsGenerated.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -34,6 +36,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 namespace tensorplay {
 namespace cuda {
@@ -1742,9 +1745,658 @@ std::tuple<Tensor, Tensor> _quantize_fp8_rowwise_cuda(const Tensor& self,
     return {codes, scales};
 }
 
+// ---------------------------------------------------------------------------
+// Native CUDA _scaled_grouped_mm:
+// Supports FP8 (float8_e4m3fn / float8_e5m2) operands with TensorWise and
+// RowWise FP32 scales across all four rank combinations (2Dx3D, 3Dx2D, 2Dx2D,
+// 3Dx3D).  All scaling and FP8 decoding run on-device with zero host sync,
+// preserving transposed layouts for zero-copy consumption by _grouped_mm.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct GroupedScaleDesc {
+    Tensor data;
+    int64_t s0 = 0;
+    int64_t s1 = 0;
+    int64_t s2 = 0;
+};
+
+template <typename OutT>
+__device__ __forceinline__ OutT fp8FloatToOut(float v);
+
+template <>
+__device__ __forceinline__ float fp8FloatToOut<float>(float v) {
+    return v;
+}
+
+template <>
+__device__ __forceinline__ __nv_bfloat16 fp8FloatToOut<__nv_bfloat16>(float v) {
+    return fp8FloatToHalf<__nv_bfloat16>(v);
+}
+
+template <>
+__device__ __forceinline__ __half fp8FloatToOut<__half>(float v) {
+    return fp8FloatToHalf<__half>(v);
+}
+
+template <typename InT>
+__device__ __forceinline__ float fp8InToFloat(InT v);
+
+template <>
+__device__ __forceinline__ float fp8InToFloat<float>(float v) {
+    return v;
+}
+
+template <>
+__device__ __forceinline__ float fp8InToFloat<__nv_bfloat16>(__nv_bfloat16 v) {
+#if defined(USE_METAX)
+    return tensorplay::detail::bfloat16_to_float_bits(
+        *reinterpret_cast<const uint16_t*>(&v));
+#else
+    return __bfloat162float(v);
+#endif
+}
+
+template <>
+__device__ __forceinline__ float fp8InToFloat<__half>(__half v) {
+    return __half2float(v);
+}
+
+template <bool kE5M2>
+__global__ void fp8_dequant_3d_bf16_vec16_kernel(
+    const uint8_t* __restrict__ src,
+    const float* __restrict__ scales,
+    int64_t s0,
+    int64_t s1,
+    int64_t D0,
+    int64_t D1,
+    int64_t D2,
+    __nv_bfloat16* __restrict__ dst) {
+    __shared__ float lut[256];
+    lut[threadIdx.x] = narrowToFloat<kE5M2>(static_cast<uint8_t>(threadIdx.x));
+    __syncthreads();
+
+    const int64_t c_packs = D2 >> 4;
+    const int64_t total = D0 * D1 * c_packs;
+    const uint4* src_v = reinterpret_cast<const uint4*>(src);
+    uint4* dst_v = reinterpret_cast<uint4*>(dst);
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t row = idx / c_packs;
+        const int64_t d0 = row / D1;
+        const int64_t d1 = row - d0 * D1;
+        const float sc = scales ? __ldg(scales + d0 * s0 + d1 * s1) : 1.0f;
+        const uint4 raw = src_v[idx];
+        const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+        uint32_t out_w[8];
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t qw = words[g];
+            const uint16_t h0 = fp8FloatToHalfBits<__nv_bfloat16>(lut[qw & 0xffu] * sc);
+            const uint16_t h1 = fp8FloatToHalfBits<__nv_bfloat16>(lut[(qw >> 8) & 0xffu] * sc);
+            const uint16_t h2 = fp8FloatToHalfBits<__nv_bfloat16>(lut[(qw >> 16) & 0xffu] * sc);
+            const uint16_t h3 = fp8FloatToHalfBits<__nv_bfloat16>(lut[qw >> 24] * sc);
+            out_w[g * 2 + 0] =
+                static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+            out_w[g * 2 + 1] =
+                static_cast<uint32_t>(h2) | (static_cast<uint32_t>(h3) << 16);
+        }
+        dst_v[idx * 2 + 0] = make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
+        dst_v[idx * 2 + 1] = make_uint4(out_w[4], out_w[5], out_w[6], out_w[7]);
+    }
+}
+
+template <typename OutT, bool kE5M2>
+__global__ void fp8_dequant_3d_general_kernel(
+    const uint8_t* __restrict__ src,
+    const float* __restrict__ scales,
+    int64_t s0,
+    int64_t s1,
+    int64_t s2,
+    int64_t D0,
+    int64_t D1,
+    int64_t D2,
+    OutT* __restrict__ dst) {
+    __shared__ float lut[256];
+    lut[threadIdx.x] = narrowToFloat<kE5M2>(static_cast<uint8_t>(threadIdx.x));
+    __syncthreads();
+
+    const int64_t total = D0 * D1 * D2;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t d2 = idx % D2;
+        const int64_t rem = idx / D2;
+        const int64_t d1 = rem % D1;
+        const int64_t d0 = rem / D1;
+        const float sc =
+            scales ? __ldg(scales + d0 * s0 + d1 * s1 + d2 * s2) : 1.0f;
+        dst[idx] = fp8FloatToOut<OutT>(lut[src[idx]] * sc);
+    }
+}
+
+template <typename InT, typename OutT>
+__global__ void grouped_2d2d_postscale_kernel(
+    const InT* __restrict__ in,
+    const float* __restrict__ scale_a,
+    int64_t sa0,
+    int64_t sa1,
+    const float* __restrict__ scale_b,
+    int64_t sb0,
+    int64_t sb2,
+    const float* __restrict__ scale_result,
+    int64_t G,
+    int64_t M,
+    int64_t N,
+    OutT* __restrict__ out) {
+    const float sr = scale_result ? __ldg(scale_result) : 1.0f;
+    const int64_t total = G * M * N;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t n = idx % N;
+        const int64_t rem = idx / N;
+        const int64_t m = rem % M;
+        const int64_t g = rem / M;
+        const float sa = __ldg(scale_a + g * sa0 + m * sa1);
+        const float sb = __ldg(scale_b + g * sb0 + n * sb2);
+        out[idx] = fp8FloatToOut<OutT>(fp8InToFloat<InT>(in[idx]) * (sa * sb) * sr);
+    }
+}
+
+template <typename InT, typename OutT>
+__global__ void grouped_scalar_scale_cast_kernel(
+    const InT* __restrict__ in,
+    const float* __restrict__ scale_result,
+    int64_t total,
+    OutT* __restrict__ out) {
+    const float sr = __ldg(scale_result);
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        out[idx] = fp8FloatToOut<OutT>(fp8InToFloat<InT>(in[idx]) * sr);
+    }
+}
+
+GroupedScaleDesc parse_left_scale(const Tensor& scale, bool is_3d,
+                                  int64_t G, int64_t M) {
+    const Tensor sc = scale.contiguous();
+    const int64_t n = sc.numel();
+    if (n == 1) {
+        return {sc, 0, 0, 0};
+    }
+    if (!is_3d) {
+        if ((sc.dim() == 1 && sc.size(0) == M) ||
+            (sc.dim() == 2 && sc.size(0) == M && sc.size(1) == 1)) {
+            return {sc, 0, 1, 0};
+        }
+    } else {
+        if ((sc.dim() == 2 && sc.size(0) == G && sc.size(1) == M) ||
+            (sc.dim() == 3 && sc.size(0) == G && sc.size(1) == M && sc.size(2) == 1)) {
+            return {sc, M, 1, 0};
+        }
+        if ((sc.dim() == 2 && sc.size(0) == 1 && sc.size(1) == M) ||
+            (sc.dim() == 2 && sc.size(0) == M && sc.size(1) == 1) ||
+            (sc.dim() == 3 && sc.size(0) == 1 && sc.size(1) == M && sc.size(2) == 1)) {
+            return {sc, 0, 1, 0};
+        }
+        if ((sc.dim() == 2 && sc.size(0) == G && sc.size(1) == 1) ||
+            (sc.dim() == 3 && sc.size(0) == G && sc.size(1) == 1 && sc.size(2) == 1)) {
+            return {sc, 1, 0, 0};
+        }
+        if (sc.dim() == 1 && sc.size(0) == M) {
+            return {sc, 0, 1, 0};
+        }
+        if (sc.dim() == 1 && sc.size(0) == G) {
+            return {sc, 1, 0, 0};
+        }
+    }
+    TP_THROW(ValueError,
+             "_scaled_grouped_mm: incompatible scale_a shape for mat_a");
+}
+
+GroupedScaleDesc parse_right_scale(const Tensor& scale, bool is_3d,
+                                   int64_t G, int64_t N) {
+    const Tensor sc = scale.contiguous();
+    const int64_t n = sc.numel();
+    if (n == 1) {
+        return {sc, 0, 0, 0};
+    }
+    if (!is_3d) {
+        if ((sc.dim() == 1 && sc.size(0) == N) ||
+            (sc.dim() == 2 && sc.size(0) == 1 && sc.size(1) == N)) {
+            return {sc, 0, 0, 1};
+        }
+    } else {
+        if ((sc.dim() == 2 && sc.size(0) == G && sc.size(1) == N) ||
+            (sc.dim() == 3 && sc.size(0) == G && sc.size(1) == 1 && sc.size(2) == N)) {
+            return {sc, N, 0, 1};
+        }
+        if ((sc.dim() == 2 && sc.size(0) == 1 && sc.size(1) == N) ||
+            (sc.dim() == 3 && sc.size(0) == 1 && sc.size(1) == 1 && sc.size(2) == N)) {
+            return {sc, 0, 0, 1};
+        }
+        if ((sc.dim() == 2 && sc.size(0) == G && sc.size(1) == 1) ||
+            (sc.dim() == 3 && sc.size(0) == G && sc.size(1) == 1 && sc.size(2) == 1)) {
+            return {sc, 1, 0, 0};
+        }
+        if (sc.dim() == 1 && sc.size(0) == N) {
+            return {sc, 0, 0, 1};
+        }
+        if (sc.dim() == 1 && sc.size(0) == G) {
+            return {sc, 1, 0, 0};
+        }
+    }
+    TP_THROW(ValueError,
+             "_scaled_grouped_mm: incompatible scale_b shape for mat_b");
+}
+
+GroupedScaleDesc parse_2d2d_out_scale(const Tensor& scale, int64_t G,
+                                      int64_t free_dim, bool is_left) {
+    const Tensor sc = scale.contiguous();
+    if (sc.numel() == 1) {
+        return {sc, 0, 0, 0};
+    }
+    const bool per_group_rowwise =
+        (sc.dim() == 2 && sc.size(0) == G && sc.size(1) == free_dim) ||
+        (sc.dim() == 1 && G > 1 && sc.size(0) == G * free_dim) ||
+        (is_left && sc.dim() == 3 && sc.size(0) == G &&
+         sc.size(1) == free_dim && sc.size(2) == 1) ||
+        (!is_left && sc.dim() == 3 && sc.size(0) == G &&
+         sc.size(1) == 1 && sc.size(2) == free_dim);
+    if (per_group_rowwise) {
+        return is_left ? GroupedScaleDesc{sc, free_dim, 1, 0}
+                       : GroupedScaleDesc{sc, free_dim, 0, 1};
+    }
+    const bool shared_rowwise =
+        (sc.dim() == 1 && sc.size(0) == free_dim) ||
+        (sc.dim() == 2 && sc.size(0) == 1 && sc.size(1) == free_dim) ||
+        (is_left && sc.dim() == 2 && sc.size(0) == free_dim && sc.size(1) == 1) ||
+        (is_left && sc.dim() == 3 && sc.size(0) == 1 &&
+         sc.size(1) == free_dim && sc.size(2) == 1) ||
+        (!is_left && sc.dim() == 3 && sc.size(0) == 1 &&
+         sc.size(1) == 1 && sc.size(2) == free_dim);
+    if (shared_rowwise) {
+        return is_left ? GroupedScaleDesc{sc, 0, 1, 0}
+                       : GroupedScaleDesc{sc, 0, 0, 1};
+    }
+    const bool per_group_tensorwise =
+        (sc.dim() == 1 && sc.size(0) == G) ||
+        (sc.dim() == 2 && sc.size(0) == G && sc.size(1) == 1) ||
+        (sc.dim() == 3 && sc.size(0) == G && sc.size(1) == 1 && sc.size(2) == 1);
+    if (per_group_tensorwise) {
+        return {sc, 1, 0, 0};
+    }
+    TP_THROW(ValueError,
+             "_scaled_grouped_mm: incompatible scale shape for 2D x 2D grouped GEMM");
+}
+
+void launch_fp8_dequant_3d(const uint8_t* src,
+                           bool e5m2,
+                           const float* scales,
+                           int64_t s0,
+                           int64_t s1,
+                           int64_t s2,
+                           int64_t D0,
+                           int64_t D1,
+                           int64_t D2,
+                           DType dst_dtype,
+                           void* dst,
+                           cudaStream_t stream) {
+    const int64_t total = D0 * D1 * D2;
+    if (total == 0) return;
+
+    if (dst_dtype == DType::BFloat16) {
+        auto* out_bf16 = reinterpret_cast<__nv_bfloat16*>(dst);
+        const bool vec16 = (s2 == 0) && ((D2 & 15) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(src) & 15u) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(out_bf16) & 15u) == 0);
+        if (vec16) {
+            const int64_t packs = D0 * D1 * (D2 >> 4);
+            const int64_t blocks = (packs + 255) / 256;
+            const unsigned grid = static_cast<unsigned>(blocks > 65535 ? 65535 : blocks);
+            if (e5m2) {
+                fp8_dequant_3d_bf16_vec16_kernel<true><<<grid, 256, 0, stream>>>(
+                    src, scales, s0, s1, D0, D1, D2, out_bf16);
+            } else {
+                fp8_dequant_3d_bf16_vec16_kernel<false><<<grid, 256, 0, stream>>>(
+                    src, scales, s0, s1, D0, D1, D2, out_bf16);
+            }
+            return;
+        }
+        const int64_t blocks = (total + 255) / 256;
+        const unsigned grid = static_cast<unsigned>(blocks > 65535 ? 65535 : blocks);
+        if (e5m2) {
+            fp8_dequant_3d_general_kernel<__nv_bfloat16, true><<<grid, 256, 0, stream>>>(
+                src, scales, s0, s1, s2, D0, D1, D2, out_bf16);
+        } else {
+            fp8_dequant_3d_general_kernel<__nv_bfloat16, false><<<grid, 256, 0, stream>>>(
+                src, scales, s0, s1, s2, D0, D1, D2, out_bf16);
+        }
+        return;
+    }
+
+    auto* out_f32 = static_cast<float*>(dst);
+    const int64_t blocks = (total + 255) / 256;
+    const unsigned grid = static_cast<unsigned>(blocks > 65535 ? 65535 : blocks);
+    if (e5m2) {
+        fp8_dequant_3d_general_kernel<float, true><<<grid, 256, 0, stream>>>(
+            src, scales, s0, s1, s2, D0, D1, D2, out_f32);
+    } else {
+        fp8_dequant_3d_general_kernel<float, false><<<grid, 256, 0, stream>>>(
+            src, scales, s0, s1, s2, D0, D1, D2, out_f32);
+    }
+}
+
+// Decode + scale an FP8 2D or 3D operand into `work_dtype` (BF16 or FP32).
+// Preserves transposed-contiguous layout when present so downstream grouped
+// GEMM kernels consume column-major operands without an extra transpose copy.
+Tensor dequant_grouped_operand(const Tensor& mat,
+                               const GroupedScaleDesc* sc,
+                               DType work_dtype,
+                               cudaStream_t stream) {
+    const bool e5m2 = (mat.dtype() == DType::Float8_e5m2);
+    const float* sc_ptr = sc ? static_cast<const float*>(sc->data.data_ptr()) : nullptr;
+    const int64_t s0 = sc ? sc->s0 : 0;
+    const int64_t s1 = sc ? sc->s1 : 0;
+    const int64_t s2 = sc ? sc->s2 : 0;
+
+    if (mat.dim() == 2) {
+        const int64_t R = mat.size(0);
+        const int64_t C = mat.size(1);
+        const bool is_transposed_contig =
+            !mat.is_contiguous() && mat.stride(0) == 1 && mat.stride(1) == R;
+        if (is_transposed_contig) {
+            // Underlying storage is contiguous [C, R]; swap scale strides (s1, s2).
+            Tensor dst_t = Tensor::empty({C, R}, work_dtype, mat.device());
+            launch_fp8_dequant_3d(
+                static_cast<const uint8_t*>(mat.data_ptr()), e5m2,
+                sc_ptr, s0, s2, s1, 1, C, R, work_dtype, dst_t.data_ptr(),
+                stream);
+            return dst_t.transpose(0, 1);
+        }
+        const Tensor src_c = mat.is_contiguous() ? mat : mat.contiguous();
+        Tensor dst = Tensor::empty({R, C}, work_dtype, mat.device());
+        launch_fp8_dequant_3d(
+            static_cast<const uint8_t*>(src_c.data_ptr()), e5m2,
+            sc_ptr, s0, s1, s2, 1, R, C, work_dtype, dst.data_ptr(), stream);
+        return dst;
+    }
+
+    const int64_t G = mat.size(0);
+    const int64_t R = mat.size(1);
+    const int64_t C = mat.size(2);
+    const int64_t batch_span = R * C;
+    const bool dense_stack = (G == 1) || (mat.stride(0) == batch_span);
+    const bool is_transposed_contig =
+        dense_stack && mat.stride(1) == 1 && mat.stride(2) == R;
+    if (is_transposed_contig) {
+        // Underlying storage is contiguous [G, C, R]; swap scale strides (s1, s2).
+        Tensor dst_t = Tensor::empty({G, C, R}, work_dtype, mat.device());
+        launch_fp8_dequant_3d(
+            static_cast<const uint8_t*>(mat.data_ptr()), e5m2,
+            sc_ptr, s0, s2, s1, G, C, R, work_dtype, dst_t.data_ptr(), stream);
+        return dst_t.transpose(1, 2);
+    }
+    const Tensor src_c = mat.is_contiguous() ? mat : mat.contiguous();
+    Tensor dst = Tensor::empty({G, R, C}, work_dtype, mat.device());
+    launch_fp8_dequant_3d(
+        static_cast<const uint8_t*>(src_c.data_ptr()), e5m2,
+        sc_ptr, s0, s1, s2, G, R, C, work_dtype, dst.data_ptr(), stream);
+    return dst;
+}
+
+template <typename InT>
+void launch_2d2d_postscale(const Tensor& in,
+                           const GroupedScaleDesc& sa,
+                           const GroupedScaleDesc& sb,
+                           const float* sr_ptr,
+                           int64_t G,
+                           int64_t M,
+                           int64_t N,
+                           Tensor& out,
+                           cudaStream_t stream) {
+    const int64_t total = G * M * N;
+    if (total == 0) return;
+    const int64_t blocks = (total + 255) / 256;
+    const unsigned grid = static_cast<unsigned>(blocks > 65535 ? 65535 : blocks);
+    const auto* in_ptr = reinterpret_cast<const InT*>(in.data_ptr());
+    const auto* sa_ptr = static_cast<const float*>(sa.data.data_ptr());
+    const auto* sb_ptr = static_cast<const float*>(sb.data.data_ptr());
+    if (out.dtype() == DType::BFloat16) {
+        grouped_2d2d_postscale_kernel<InT, __nv_bfloat16><<<grid, 256, 0, stream>>>(
+            in_ptr, sa_ptr, sa.s0, sa.s1, sb_ptr, sb.s0, sb.s2, sr_ptr,
+            G, M, N, reinterpret_cast<__nv_bfloat16*>(out.data_ptr()));
+    } else if (out.dtype() == DType::Float16) {
+        grouped_2d2d_postscale_kernel<InT, __half><<<grid, 256, 0, stream>>>(
+            in_ptr, sa_ptr, sa.s0, sa.s1, sb_ptr, sb.s0, sb.s2, sr_ptr,
+            G, M, N, reinterpret_cast<__half*>(out.data_ptr()));
+    } else {
+        grouped_2d2d_postscale_kernel<InT, float><<<grid, 256, 0, stream>>>(
+            in_ptr, sa_ptr, sa.s0, sa.s1, sb_ptr, sb.s0, sb.s2, sr_ptr,
+            G, M, N, static_cast<float*>(out.data_ptr()));
+    }
+}
+
+template <typename InT>
+void launch_scalar_scale_cast(const Tensor& in,
+                              const float* sr_ptr,
+                              Tensor& out,
+                              cudaStream_t stream) {
+    const int64_t total = in.numel();
+    if (total == 0) return;
+    const int64_t blocks = (total + 255) / 256;
+    const unsigned grid = static_cast<unsigned>(blocks > 65535 ? 65535 : blocks);
+    const auto* in_ptr = reinterpret_cast<const InT*>(in.data_ptr());
+    if (out.dtype() == DType::BFloat16) {
+        grouped_scalar_scale_cast_kernel<InT, __nv_bfloat16><<<grid, 256, 0, stream>>>(
+            in_ptr, sr_ptr, total,
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr()));
+    } else if (out.dtype() == DType::Float16) {
+        grouped_scalar_scale_cast_kernel<InT, __half><<<grid, 256, 0, stream>>>(
+            in_ptr, sr_ptr, total, reinterpret_cast<__half*>(out.data_ptr()));
+    } else {
+        grouped_scalar_scale_cast_kernel<InT, float><<<grid, 256, 0, stream>>>(
+            in_ptr, sr_ptr, total, static_cast<float*>(out.data_ptr()));
+    }
+}
+
+}  // namespace
+
+Tensor _scaled_grouped_mm_cuda(const Tensor& self,
+                               const Tensor& mat2,
+                               const Tensor& scale_a,
+                               const Tensor& scale_b,
+                               const std::optional<Tensor>& offs,
+                               const std::optional<Tensor>& bias,
+                               const std::optional<Tensor>& scale_result,
+                               std::optional<DType> out_dtype,
+                               bool /*use_fast_accum*/) {
+    TP_CHECK_VALUE(!bias.has_value(),
+                   "_scaled_grouped_mm: bias is not supported");
+    TP_CHECK(self.device().is_cuda() && mat2.device().is_cuda() &&
+                 scale_a.device().is_cuda() && scale_b.device().is_cuda(),
+             "_scaled_grouped_mm: operands and scales must reside on CUDA");
+    TP_CHECK_VALUE(
+        (self.dtype() == DType::Float8_e4m3fn ||
+         self.dtype() == DType::Float8_e5m2) &&
+            (mat2.dtype() == DType::Float8_e4m3fn ||
+             mat2.dtype() == DType::Float8_e5m2),
+        "_scaled_grouped_mm: expected float8_e4m3fn or float8_e5m2 operands, got ",
+        scalarTypeName(self.dtype()), " and ", scalarTypeName(mat2.dtype()));
+    TP_CHECK_VALUE(
+        scale_a.dtype() == DType::Float32 && scale_b.dtype() == DType::Float32,
+        "_scaled_grouped_mm: scale_a and scale_b must be float32, got ",
+        scalarTypeName(scale_a.dtype()), " and ",
+        scalarTypeName(scale_b.dtype()));
+    TP_CHECK_VALUE(self.dim() == 2 || self.dim() == 3,
+                   "_scaled_grouped_mm: self must be 2D or 3D, got ",
+                   self.dim(), "D");
+    TP_CHECK_VALUE(mat2.dim() == 2 || mat2.dim() == 3,
+                   "_scaled_grouped_mm: mat2 must be 2D or 3D, got ",
+                   mat2.dim(), "D");
+
+    const bool a_is_2d = self.dim() == 2;
+    const bool b_is_2d = mat2.dim() == 2;
+    TP_CHECK_VALUE(
+        offs.has_value() == (a_is_2d || b_is_2d),
+        "_scaled_grouped_mm: offs must be provided iff at least one operand is 2D");
+    if (offs.has_value()) {
+        TP_CHECK_VALUE(offs->dim() == 1,
+                       "_scaled_grouped_mm: offs must be 1D, got ",
+                       offs->dim(), "D");
+        TP_CHECK_VALUE(offs->dtype() == DType::Int32 ||
+                           offs->dtype() == DType::Int64,
+                       "_scaled_grouped_mm: offs must be int32 or int64");
+    }
+
+    std::optional<Tensor> sr_c;
+    if (scale_result.has_value()) {
+        TP_CHECK_VALUE(scale_result->numel() == 1 &&
+                           scale_result->dtype() == DType::Float32 &&
+                           scale_result->device().is_cuda(),
+                       "_scaled_grouped_mm: scale_result must be a single float32 CUDA element");
+        sr_c = scale_result->contiguous();
+    }
+
+    const DType resolved_out_dtype = out_dtype.value_or(DType::BFloat16);
+    TP_CHECK_VALUE(resolved_out_dtype == DType::BFloat16 ||
+                       resolved_out_dtype == DType::Float16 ||
+                       resolved_out_dtype == DType::Float32,
+                   "_scaled_grouped_mm: unsupported out_dtype ",
+                   scalarTypeName(resolved_out_dtype));
+
+    const DType work_dtype =
+        (resolved_out_dtype == DType::Float32) ? DType::Float32 : DType::BFloat16;
+    cudaStream_t stream = getCurrentCUDAStream().stream();
+
+    if (a_is_2d && b_is_2d) {
+        // 2D x 2D: [M, K_total] x [K_total, N], offs[G] -> [G, M, N]
+        const int64_t M = self.size(0);
+        const int64_t K = self.size(1);
+        const int64_t N = mat2.size(1);
+        const int64_t G = offs->size(0);
+        TP_CHECK_VALUE(mat2.size(0) == K,
+                       "_scaled_grouped_mm: contraction dimensions must match");
+        GroupedScaleDesc sa = parse_2d2d_out_scale(scale_a, G, M, true);
+        GroupedScaleDesc sb = parse_2d2d_out_scale(scale_b, G, N, false);
+        if (G == 0 || M == 0 || N == 0) {
+            return Tensor::empty({G, M, N}, resolved_out_dtype, self.device());
+        }
+        if (K == 0) {
+            Tensor z = Tensor::empty({G, M, N}, resolved_out_dtype, self.device());
+            z.zero_();
+            return z;
+        }
+        Tensor a_work = dequant_grouped_operand(self, nullptr, work_dtype, stream);
+        Tensor b_work = dequant_grouped_operand(mat2, nullptr, work_dtype, stream);
+        Tensor raw = tpx::ops::_grouped_mm(a_work, b_work, offs, std::nullopt, work_dtype);
+        Tensor raw_c = raw.is_contiguous() ? raw : raw.contiguous();
+        Tensor out = Tensor::empty({G, M, N}, resolved_out_dtype, self.device());
+        const float* sr_ptr =
+            sr_c.has_value() ? static_cast<const float*>(sr_c->data_ptr()) : nullptr;
+        if (work_dtype == DType::BFloat16) {
+            launch_2d2d_postscale<__nv_bfloat16>(
+                raw_c, sa, sb, sr_ptr, G, M, N, out, stream);
+        } else {
+            launch_2d2d_postscale<float>(
+                raw_c, sa, sb, sr_ptr, G, M, N, out, stream);
+        }
+        const cudaError_t st = cudaGetLastError();
+        if (st != cudaSuccess) {
+            TP_THROW(RuntimeError, cudaGetErrorString(st));
+        }
+        return out;
+    }
+
+    GroupedScaleDesc sa;
+    GroupedScaleDesc sb;
+    std::vector<int64_t> out_shape;
+    int64_t K = 0;
+    if (a_is_2d && !b_is_2d) {
+        // 2D x 3D: [M, K] x [G, K, N], offs[G] -> [M, N]
+        const int64_t M = self.size(0);
+        K = self.size(1);
+        const int64_t G = mat2.size(0);
+        const int64_t N = mat2.size(2);
+        TP_CHECK_VALUE(mat2.size(1) == K,
+                       "_scaled_grouped_mm: contraction dimensions must match");
+        TP_CHECK_VALUE(offs->size(0) == G,
+                       "_scaled_grouped_mm: offs length must match mat2.size(0)");
+        sa = parse_left_scale(scale_a, false, 1, M);
+        sb = parse_right_scale(scale_b, true, G, N);
+        out_shape = {M, N};
+    } else if (!a_is_2d && b_is_2d) {
+        // 3D x 2D: [G, M, K] x [K, N], offs[G] -> [M, N]
+        const int64_t G = self.size(0);
+        const int64_t M = self.size(1);
+        K = self.size(2);
+        const int64_t N = mat2.size(1);
+        TP_CHECK_VALUE(mat2.size(0) == K,
+                       "_scaled_grouped_mm: contraction dimensions must match");
+        TP_CHECK_VALUE(offs->size(0) == G,
+                       "_scaled_grouped_mm: offs length must match self.size(0)");
+        sa = parse_left_scale(scale_a, true, G, M);
+        sb = parse_right_scale(scale_b, false, 1, N);
+        out_shape = {M, N};
+    } else {
+        // 3D x 3D: [G, M, K] x [G, K, N] -> [G, M, N]
+        const int64_t G = self.size(0);
+        const int64_t M = self.size(1);
+        K = self.size(2);
+        const int64_t N = mat2.size(2);
+        TP_CHECK_VALUE(mat2.size(0) == G,
+                       "_scaled_grouped_mm: batch dimensions must match");
+        TP_CHECK_VALUE(mat2.size(1) == K,
+                       "_scaled_grouped_mm: contraction dimensions must match");
+        sa = parse_left_scale(scale_a, true, G, M);
+        sb = parse_right_scale(scale_b, true, G, N);
+        out_shape = {G, M, N};
+    }
+
+    int64_t out_numel = 1;
+    for (int64_t d : out_shape) out_numel *= d;
+    if (out_numel == 0) {
+        return Tensor::empty(out_shape, resolved_out_dtype, self.device());
+    }
+    if (K == 0) {
+        Tensor z = Tensor::empty(out_shape, resolved_out_dtype, self.device());
+        z.zero_();
+        return z;
+    }
+
+    Tensor a_work = dequant_grouped_operand(self, &sa, work_dtype, stream);
+    Tensor b_work = dequant_grouped_operand(mat2, &sb, work_dtype, stream);
+    const cudaError_t deq_st = cudaGetLastError();
+    if (deq_st != cudaSuccess) {
+        TP_THROW(RuntimeError, cudaGetErrorString(deq_st));
+    }
+
+    Tensor out = tpx::ops::_grouped_mm(a_work, b_work, offs, std::nullopt, work_dtype);
+    if (sr_c.has_value()) {
+        Tensor out_c = out.is_contiguous() ? out : out.contiguous();
+        Tensor scaled = Tensor::empty(out_shape, resolved_out_dtype, self.device());
+        const float* sr_ptr = static_cast<const float*>(sr_c->data_ptr());
+        if (work_dtype == DType::BFloat16) {
+            launch_scalar_scale_cast<__nv_bfloat16>(out_c, sr_ptr, scaled, stream);
+        } else {
+            launch_scalar_scale_cast<float>(out_c, sr_ptr, scaled, stream);
+        }
+        const cudaError_t sc_st = cudaGetLastError();
+        if (sc_st != cudaSuccess) {
+            TP_THROW(RuntimeError, cudaGetErrorString(sc_st));
+        }
+        return scaled;
+    }
+    return out.dtype() == resolved_out_dtype ? out : out.to(resolved_out_dtype);
+}
+
 TENSORPLAY_LIBRARY_IMPL(CUDA, Fp8GemmKernels) {
     m.impl("_weight_fp8_mm", _weight_fp8_mm_cuda);
     m.impl("_quantize_fp8_rowwise", _quantize_fp8_rowwise_cuda);
+    m.impl("_scaled_grouped_mm", _scaled_grouped_mm_cuda);
 }
 
 }  // namespace cuda

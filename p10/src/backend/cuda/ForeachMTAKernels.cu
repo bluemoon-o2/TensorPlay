@@ -565,5 +565,159 @@ TP_MTA_SCALAR_LIST_RET(maximum, foreach_mta::BinaryMaximumScalarList)
 TP_MTA_SCALAR_LIST_RET(minimum, foreach_mta::BinaryMinimumScalarList)
 #undef TP_MTA_SCALAR_LIST_RET
 
+void foreach_lerp_list_mta_inplace_cuda(
+        std::vector<Tensor> self, const std::vector<Tensor>& end,
+        const std::vector<Tensor>& weights) {
+    if (!mta_ready(self) || !foreach_mta::eligible_ternary(self, end, weights)) {
+        foreach_lerp_list_inplace_cuda(std::move(self), end, weights);
+        return;
+    }
+    const bool launched = foreach_mta::dispatch_dtype(
+        self[0].dtype(), [&]<typename T, typename M>() {
+            foreach_mta::launch<3, 0, T, M>(
+                std::array<const std::vector<Tensor>*, 3>{&self, &end, &weights},
+                foreach_mta::TernaryLerpList<M>{},
+                "_foreach_lerp_.List.cuda");
+        });
+    if (!launched) {
+        foreach_lerp_list_inplace_cuda(std::move(self), end, weights);
+        return;
+    }
+    mta_bump(self);
+}
+
+std::vector<Tensor> foreach_lerp_scalar_mta_ret_cuda(
+        const std::vector<Tensor>& self, const std::vector<Tensor>& end,
+        const Scalar& weight) {
+    if (!mta_ready(self) || !foreach_mta::eligible_pair(self, end)) {
+        return foreach_lerp_scalar_cuda(self, end, weight);
+    }
+    std::vector<Tensor> out = foreach_alloc_like_cuda(self);
+    const bool launched = foreach_mta::dispatch_dtype(
+        self[0].dtype(), [&]<typename T, typename M>() {
+            foreach_mta::launch<3, 2, T, M>(
+                std::array<const std::vector<Tensor>*, 3>{&self, &end, &out},
+                foreach_mta::BinaryLerp<M>{weight.to<M>()},
+                "_foreach_lerp.Scalar.cuda");
+        });
+    if (!launched) return foreach_lerp_scalar_cuda(self, end, weight);
+    return out;
+}
+
+std::vector<Tensor> foreach_lerp_scalar_list_mta_ret_cuda(
+        const std::vector<Tensor>& self, const std::vector<Tensor>& end,
+        const std::vector<Scalar>& weights) {
+    if (!mta_ready(self) || !foreach_mta::eligible_pair(self, end) ||
+        self.size() != weights.size()) {
+        return foreach_lerp_scalar_list_cuda(self, end, weights);
+    }
+    std::vector<Tensor> out = foreach_alloc_like_cuda(self);
+    const bool launched = foreach_mta::dispatch_dtype(
+        self[0].dtype(), [&]<typename T, typename M>() {
+            const std::vector<M> values = mta_scalar_values<M>(weights);
+            foreach_mta::launch_scalar_list<3, 2, T, M>(
+                std::array<const std::vector<Tensor>*, 3>{&self, &end, &out},
+                values, foreach_mta::BinaryLerpScalarList<M>{},
+                "_foreach_lerp.ScalarList.cuda");
+        });
+    if (!launched) return foreach_lerp_scalar_list_cuda(self, end, weights);
+    return out;
+}
+
+std::vector<Tensor> foreach_lerp_list_mta_ret_cuda(
+        const std::vector<Tensor>& self, const std::vector<Tensor>& end,
+        const std::vector<Tensor>& weights) {
+    if (!mta_ready(self) || !foreach_mta::eligible_ternary(self, end, weights)) {
+        return foreach_lerp_list_cuda(self, end, weights);
+    }
+    std::vector<Tensor> out = foreach_alloc_like_cuda(self);
+    const bool launched = foreach_mta::dispatch_dtype(
+        self[0].dtype(), [&]<typename T, typename M>() {
+            foreach_mta::launch<4, 3, T, M>(
+                std::array<const std::vector<Tensor>*, 4>{
+                    &self, &end, &weights, &out},
+                foreach_mta::TernaryLerpList<M>{},
+                "_foreach_lerp.List.cuda");
+        });
+    if (!launched) return foreach_lerp_list_cuda(self, end, weights);
+    return out;
+}
+
+std::vector<Tensor> foreach_addcmul_scalar_mta_ret_cuda(
+        const std::vector<Tensor>& self, const std::vector<Tensor>& t1,
+        const std::vector<Tensor>& t2, const Scalar& value) {
+    if (!mta_ready(self) || !foreach_mta::eligible_ternary(self, t1, t2)) {
+        return foreach_addcmul_scalar_cuda(self, t1, t2, value);
+    }
+    std::vector<Tensor> out = foreach_alloc_like_cuda(self);
+    const bool launched = foreach_mta::dispatch_dtype(
+        self[0].dtype(), [&]<typename T, typename M>() {
+            foreach_mta::launch<4, 3, T, M>(
+                std::array<const std::vector<Tensor>*, 4>{&self, &t1, &t2, &out},
+                foreach_mta::TernaryAddcmul<M>{value.to<M>()},
+                "_foreach_addcmul.Scalar.cuda");
+        });
+    if (!launched) return foreach_addcmul_scalar_cuda(self, t1, t2, value);
+    return out;
+}
+
+std::vector<Tensor> foreach_addcmul_scalar_list_mta_ret_cuda(
+        const std::vector<Tensor>& self, const std::vector<Tensor>& t1,
+        const std::vector<Tensor>& t2, const std::vector<Scalar>& scalars) {
+    if (!mta_ready(self) || !foreach_mta::eligible_ternary(self, t1, t2) ||
+        self.size() != scalars.size()) {
+        return foreach_addcmul_scalar_list_cuda(self, t1, t2, scalars);
+    }
+    std::vector<Tensor> out = foreach_alloc_like_cuda(self);
+    const bool launched = foreach_mta::dispatch_dtype(
+        self[0].dtype(), [&]<typename T, typename M>() {
+            const std::vector<M> values = mta_scalar_values<M>(scalars);
+            foreach_mta::launch_scalar_list<4, 3, T, M>(
+                std::array<const std::vector<Tensor>*, 4>{&self, &t1, &t2, &out},
+                values, foreach_mta::TernaryAddcmulScalarList<M>{},
+                "_foreach_addcmul.ScalarList.cuda");
+        });
+    if (!launched) return foreach_addcmul_scalar_list_cuda(self, t1, t2, scalars);
+    return out;
+}
+
+std::vector<Tensor> foreach_addcdiv_scalar_mta_ret_cuda(
+        const std::vector<Tensor>& self, const std::vector<Tensor>& t1,
+        const std::vector<Tensor>& t2, const Scalar& value) {
+    if (!mta_ready(self) || !foreach_mta::eligible_ternary(self, t1, t2)) {
+        return foreach_addcdiv_scalar_cuda(self, t1, t2, value);
+    }
+    std::vector<Tensor> out = foreach_alloc_like_cuda(self);
+    const bool launched = foreach_mta::dispatch_dtype(
+        self[0].dtype(), [&]<typename T, typename M>() {
+            foreach_mta::launch<4, 3, T, M>(
+                std::array<const std::vector<Tensor>*, 4>{&self, &t1, &t2, &out},
+                foreach_mta::TernaryAddcdiv<M>{value.to<M>()},
+                "_foreach_addcdiv.Scalar.cuda");
+        });
+    if (!launched) return foreach_addcdiv_scalar_cuda(self, t1, t2, value);
+    return out;
+}
+
+std::vector<Tensor> foreach_addcdiv_scalar_list_mta_ret_cuda(
+        const std::vector<Tensor>& self, const std::vector<Tensor>& t1,
+        const std::vector<Tensor>& t2, const std::vector<Scalar>& scalars) {
+    if (!mta_ready(self) || !foreach_mta::eligible_ternary(self, t1, t2) ||
+        self.size() != scalars.size()) {
+        return foreach_addcdiv_scalar_list_cuda(self, t1, t2, scalars);
+    }
+    std::vector<Tensor> out = foreach_alloc_like_cuda(self);
+    const bool launched = foreach_mta::dispatch_dtype(
+        self[0].dtype(), [&]<typename T, typename M>() {
+            const std::vector<M> values = mta_scalar_values<M>(scalars);
+            foreach_mta::launch_scalar_list<4, 3, T, M>(
+                std::array<const std::vector<Tensor>*, 4>{&self, &t1, &t2, &out},
+                values, foreach_mta::TernaryAddcdivScalarList<M>{},
+                "_foreach_addcdiv.ScalarList.cuda");
+        });
+    if (!launched) return foreach_addcdiv_scalar_list_cuda(self, t1, t2, scalars);
+    return out;
+}
+
 }  // namespace cuda
 }  // namespace tensorplay

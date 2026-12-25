@@ -10,6 +10,7 @@
 #include "Exception.h"
 #include "CUDARuntime.h"
 #include "Atomic.cuh"
+#include "BFloat16.h"
 #include "Half.h"
 #include <cuda_runtime.h>
 #include <vector>
@@ -218,6 +219,11 @@ Tensor ps_roi_align_cuda(const Tensor& input, const Tensor& rois, double spatial
                 nthreads, ic.data_ptr<Half>(), rc.data_ptr<Half>(), output.data_ptr<Half>(),
                 N, C, H, W, scale, pooled_height, pooled_width, sampling_ratio, channels);
             break;
+        case DType::BFloat16:
+            ps_roi_align_forward_kernel<BFloat16, float><<<grid_dim, block, 0, getCurrentCUDAStream().stream()>>>(
+                nthreads, ic.data_ptr<BFloat16>(), rc.data_ptr<BFloat16>(), output.data_ptr<BFloat16>(),
+                N, C, H, W, scale, pooled_height, pooled_width, sampling_ratio, channels);
+            break;
         default: TP_THROW(TypeError, "ps_roi_align: unsupported dtype");
     }
     return output;
@@ -256,6 +262,11 @@ Tensor ps_roi_align_backward_cuda(const Tensor& grad_output, const Tensor& rois,
         case DType::Float16:
             ps_roi_align_backward_kernel<Half, float><<<grid_dim, block, 0, getCurrentCUDAStream().stream()>>>(
                 nthreads, gc.data_ptr<Half>(), rc.data_ptr<Half>(), grad_input.data_ptr<Half>(),
+                N, C, H, W, scale, pooled_height, pooled_width, sampling_ratio, channels);
+            break;
+        case DType::BFloat16:
+            ps_roi_align_backward_kernel<BFloat16, float><<<grid_dim, block, 0, getCurrentCUDAStream().stream()>>>(
+                nthreads, gc.data_ptr<BFloat16>(), rc.data_ptr<BFloat16>(), grad_input.data_ptr<BFloat16>(),
                 N, C, H, W, scale, pooled_height, pooled_width, sampling_ratio, channels);
             break;
         default: TP_THROW(TypeError, "ps_roi_align_backward: unsupported dtype");

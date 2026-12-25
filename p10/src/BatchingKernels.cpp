@@ -1133,6 +1133,7 @@ using namespace tensorplay;
 using namespace tensorplay::transform::batch;
 using tensorplay::transform::make_batched;
 using tensorplay::transform::Layer;
+using tensorplay::transform::Randomness;
 using tensorplay::transform::current_layer;
 
 #define TP_BATCH_UNARY(NAME, OP) \
@@ -2471,7 +2472,7 @@ Tensor& batch_copy_(Tensor& self, const Tensor& src, bool non_blocking) {
     Operand src_operand = unwrap_operand(src);
     if (!self_operand.bdim.has_value() && src_operand.bdim.has_value()) {
         TP_THROW(RuntimeError,
-                 "vmap: inplace arithmetic (copy_) is not possible "
+                 "vmap: inplace arithmetic (copy_) on an unbatched tensor is not possible "
                  "because there exists a Tensor other than 'self' in the "
                  "current vmap level");
     }
@@ -2922,6 +2923,11 @@ Tensor batch_scaled_dot_product_attention(
     double dropout_p, bool is_causal,
     std::optional<double> scale, bool enable_gqa,
     std::optional<double> softcap) {
+    const Layer active = current_vmap_layer();
+    if (dropout_p > 0.0) {
+        check_randomness(active);
+    }
+
     Operand q_op = unwrap_operand(query);
     Operand k_op = unwrap_operand(key);
     Operand v_op = unwrap_operand(value);
@@ -2929,7 +2935,17 @@ Tensor batch_scaled_dot_product_attention(
     const bool has_mask = attn_mask.has_value() && attn_mask->defined();
     if (has_mask) m_op = unwrap_operand(*attn_mask);
 
-    const Layer active = current_vmap_layer();
+    const bool any_batched = q_op.bdim.has_value() || k_op.bdim.has_value() ||
+                             v_op.bdim.has_value() || m_op.bdim.has_value();
+    if (!any_batched) {
+        if (dropout_p == 0.0 || active.randomness == Randomness::Same) {
+            transform::DynamicLayerBackGuard below;
+            return tpx::ops::scaled_dot_product_attention(
+                query, key, value, attn_mask, dropout_p, is_causal, scale,
+                enable_gqa, softcap);
+        }
+    }
+
     const int64_t batch_size = active.batch_size;
     const int64_t q_logical_rank =
         static_cast<int64_t>(q_op.value.dim()) - (q_op.bdim.has_value() ? 1 : 0);
@@ -4021,6 +4037,777 @@ Tensor batch_linalg_norm(
 }
 
 // ---------------------------------------------------------------------------
+// Randomness batch rules (registered on VmapMode so unbatched calls under
+// vmap also enforce Randomness::Error and honor Same / Different semantics).
+// ---------------------------------------------------------------------------
+
+Tensor batch_dropout(const Tensor& input, double p, bool train) {
+    const Layer active = current_vmap_layer();
+    Operand op = unwrap_operand(input);
+    if (train) {
+        check_randomness(active);
+    }
+    if (!train) {
+        if (!op.bdim.has_value()) {
+            transform::DynamicLayerBackGuard below;
+            return tpx::ops::dropout(op.value, p, false);
+        }
+        Tensor out;
+        {
+            transform::DynamicLayerBackGuard below;
+            out = tpx::ops::dropout(op.value, p, false);
+        }
+        return make_batched(out, *op.bdim, active.level);
+    }
+    if (active.randomness == Randomness::Different) {
+        Tensor out;
+        {
+            transform::DynamicLayerBackGuard below;
+            Tensor val = ensure_bdim_front_below(op, active.batch_size);
+            out = tpx::ops::dropout(val, p, true);
+        }
+        return make_batched(out, 0, active.level);
+    }
+    // Randomness::Same
+    if (!op.bdim.has_value()) {
+        transform::DynamicLayerBackGuard below;
+        return tpx::ops::dropout(op.value, p, true);
+    }
+    Tensor out;
+    {
+        transform::DynamicLayerBackGuard below;
+        Tensor front = move_bdim_front_below(op);
+        std::vector<int64_t> lshape;
+        lshape.reserve(static_cast<size_t>(std::max<int64_t>(0, front.dim() - 1)));
+        for (int64_t d = 1; d < front.dim(); ++d) {
+            lshape.push_back(front.size(static_cast<size_t>(d)));
+        }
+        Tensor ones = Tensor::ones(lshape, front.dtype(), front.device());
+        Tensor scaled_mask = tpx::ops::dropout(ones, p, true);
+        out = tpx::ops::mul(front, scaled_mask);
+    }
+    return make_batched(out, 0, active.level);
+}
+
+std::tuple<Tensor, Tensor> batch_native_dropout(
+    const Tensor& input, double p, std::optional<bool> train) {
+    const Layer active = current_vmap_layer();
+    Operand op = unwrap_operand(input);
+    const bool is_train = !train.has_value() || *train;
+    if (is_train) {
+        check_randomness(active);
+    }
+    if (!is_train) {
+        if (!op.bdim.has_value()) {
+            transform::DynamicLayerBackGuard below;
+            return tpx::ops::native_dropout(op.value, p, train);
+        }
+        std::tuple<Tensor, Tensor> res;
+        {
+            transform::DynamicLayerBackGuard below;
+            res = tpx::ops::native_dropout(op.value, p, train);
+        }
+        return std::make_tuple(
+            make_batched(std::get<0>(res), *op.bdim, active.level),
+            make_batched(std::get<1>(res), *op.bdim, active.level));
+    }
+    if (active.randomness == Randomness::Different) {
+        std::tuple<Tensor, Tensor> res;
+        {
+            transform::DynamicLayerBackGuard below;
+            Tensor val = ensure_bdim_front_below(op, active.batch_size);
+            res = tpx::ops::native_dropout(val, p, train);
+        }
+        return std::make_tuple(
+            make_batched(std::get<0>(res), 0, active.level),
+            make_batched(std::get<1>(res), 0, active.level));
+    }
+    // Randomness::Same
+    if (!op.bdim.has_value()) {
+        transform::DynamicLayerBackGuard below;
+        return tpx::ops::native_dropout(op.value, p, train);
+    }
+    Tensor out;
+    Tensor mask_exp;
+    {
+        transform::DynamicLayerBackGuard below;
+        Tensor front = move_bdim_front_below(op);
+        std::vector<int64_t> lshape;
+        lshape.reserve(static_cast<size_t>(std::max<int64_t>(0, front.dim() - 1)));
+        for (int64_t d = 1; d < front.dim(); ++d) {
+            lshape.push_back(front.size(static_cast<size_t>(d)));
+        }
+        Tensor ones = Tensor::ones(lshape, front.dtype(), front.device());
+        auto [scaled_mask, bool_mask] = tpx::ops::native_dropout(ones, p, true);
+        out = tpx::ops::mul(front, scaled_mask);
+        mask_exp = tpx::ops::expand(
+            tpx::ops::unsqueeze(bool_mask, 0),
+            prepend_batch_size(lshape, active.batch_size), false);
+    }
+    return std::make_tuple(
+        make_batched(out, 0, active.level),
+        make_batched(mask_exp, 0, active.level));
+}
+
+Tensor batch_bernoulli(const Tensor& self, std::optional<Generator> generator) {
+    const Layer active = current_vmap_layer();
+    check_randomness(active);
+    Operand op = unwrap_operand(self);
+    if (active.randomness == Randomness::Different) {
+        Tensor out;
+        {
+            transform::DynamicLayerBackGuard below;
+            Tensor val = ensure_bdim_front_below(op, active.batch_size);
+            out = tpx::ops::bernoulli(val, generator);
+        }
+        return make_batched(out, 0, active.level);
+    }
+    if (op.bdim.has_value()) {
+        TP_THROW(RuntimeError,
+                 "vmap: randomness='same' is not supported for bernoulli with a batched input tensor");
+    }
+    transform::DynamicLayerBackGuard below;
+    return tpx::ops::bernoulli(op.value, generator);
+}
+
+Tensor batch_bernoulli_p(const Tensor& self, double p,
+                         std::optional<Generator> generator) {
+    const Layer active = current_vmap_layer();
+    check_randomness(active);
+    Operand op = unwrap_operand(self);
+    if (active.randomness == Randomness::Different) {
+        Tensor out;
+        {
+            transform::DynamicLayerBackGuard below;
+            Tensor val = ensure_bdim_front_below(op, active.batch_size);
+            out = tpx::ops::bernoulli(val, p, generator);
+        }
+        return make_batched(out, 0, active.level);
+    }
+    if (!op.bdim.has_value()) {
+        transform::DynamicLayerBackGuard below;
+        return tpx::ops::bernoulli(op.value, p, generator);
+    }
+    Tensor sample;
+    {
+        transform::DynamicLayerBackGuard below;
+        Tensor tmpl = Tensor::empty(
+            logical_shape(op), op.value.dtype(), op.value.device());
+        sample = tpx::ops::bernoulli(tmpl, p, generator);
+    }
+    return expand_same_random(std::move(sample), active);
+}
+
+Tensor batch_poisson(const Tensor& self, std::optional<Generator> generator) {
+    const Layer active = current_vmap_layer();
+    check_randomness(active);
+    Operand op = unwrap_operand(self);
+    if (active.randomness == Randomness::Different) {
+        Tensor out;
+        {
+            transform::DynamicLayerBackGuard below;
+            Tensor val = ensure_bdim_front_below(op, active.batch_size);
+            out = tpx::ops::poisson(val, generator);
+        }
+        return make_batched(out, 0, active.level);
+    }
+    if (op.bdim.has_value()) {
+        TP_THROW(RuntimeError,
+                 "vmap: randomness='same' is not supported for poisson with a batched input tensor");
+    }
+    transform::DynamicLayerBackGuard below;
+    return tpx::ops::poisson(op.value, generator);
+}
+
+Tensor batch_normal_tensor_float(const Tensor& mean, double std,
+                                 std::optional<Generator> generator) {
+    const Layer active = current_vmap_layer();
+    check_randomness(active);
+    Operand op = unwrap_operand(mean);
+    if (active.randomness == Randomness::Different) {
+        Tensor out;
+        {
+            transform::DynamicLayerBackGuard below;
+            Tensor val = ensure_bdim_front_below(op, active.batch_size);
+            out = tpx::ops::normal(val, std, generator);
+        }
+        return make_batched(out, 0, active.level);
+    }
+    if (!op.bdim.has_value()) {
+        transform::DynamicLayerBackGuard below;
+        return tpx::ops::normal(op.value, std, generator);
+    }
+    Tensor out;
+    {
+        transform::DynamicLayerBackGuard below;
+        Tensor front = move_bdim_front_below(op);
+        Tensor noise = tpx::ops::normal(
+            0.0, std, logical_shape(op), generator, front.dtype(),
+            std::nullopt, front.device(), std::nullopt);
+        out = tpx::ops::add(front, noise, Scalar(1));
+    }
+    return make_batched(out, 0, active.level);
+}
+
+Tensor batch_normal_float_tensor(double mean, const Tensor& std,
+                                 std::optional<Generator> generator) {
+    const Layer active = current_vmap_layer();
+    check_randomness(active);
+    Operand op = unwrap_operand(std);
+    if (active.randomness == Randomness::Different) {
+        Tensor out;
+        {
+            transform::DynamicLayerBackGuard below;
+            Tensor val = ensure_bdim_front_below(op, active.batch_size);
+            out = tpx::ops::normal(mean, val, generator);
+        }
+        return make_batched(out, 0, active.level);
+    }
+    if (!op.bdim.has_value()) {
+        transform::DynamicLayerBackGuard below;
+        return tpx::ops::normal(mean, op.value, generator);
+    }
+    Tensor out;
+    {
+        transform::DynamicLayerBackGuard below;
+        Tensor front = move_bdim_front_below(op);
+        Tensor z = tpx::ops::normal(
+            0.0, 1.0, logical_shape(op), generator, front.dtype(),
+            std::nullopt, front.device(), std::nullopt);
+        out = tpx::ops::add(tpx::ops::mul(front, z), Scalar(mean), Scalar(1));
+    }
+    return make_batched(out, 0, active.level);
+}
+
+Tensor batch_normal_tensor_tensor(const Tensor& mean, const Tensor& std,
+                                  std::optional<Generator> generator) {
+    const Layer active = current_vmap_layer();
+    check_randomness(active);
+    Operand m_op = unwrap_operand(mean);
+    Operand s_op = unwrap_operand(std);
+    const bool any_batched = m_op.bdim.has_value() || s_op.bdim.has_value();
+    if (active.randomness == Randomness::Different) {
+        Tensor out;
+        {
+            transform::DynamicLayerBackGuard below;
+            if (!any_batched) {
+                Tensor m_exp = ensure_bdim_front_below(m_op, active.batch_size);
+                out = tpx::ops::normal(m_exp, s_op.value, generator);
+            } else {
+                auto vals = broadcast_values(m_op, s_op);
+                out = tpx::ops::normal(vals.first, vals.second, generator);
+            }
+        }
+        return make_batched(out, 0, active.level);
+    }
+    if (!any_batched) {
+        transform::DynamicLayerBackGuard below;
+        return tpx::ops::normal(m_op.value, s_op.value, generator);
+    }
+    Tensor out;
+    {
+        transform::DynamicLayerBackGuard below;
+        auto vals = broadcast_values(m_op, s_op);
+        Tensor zero_like = tpx::ops::add(vals.first, vals.second, Scalar(0));
+        std::vector<int64_t> lshape;
+        lshape.reserve(static_cast<size_t>(std::max<int64_t>(0, zero_like.dim() - 1)));
+        for (int64_t d = 1; d < zero_like.dim(); ++d) {
+            lshape.push_back(zero_like.size(static_cast<size_t>(d)));
+        }
+        Tensor z = tpx::ops::normal(
+            0.0, 1.0, lshape, generator, zero_like.dtype(),
+            std::nullopt, zero_like.device(), std::nullopt);
+        out = tpx::ops::add(vals.first, tpx::ops::mul(vals.second, z), Scalar(1));
+    }
+    return make_batched(out, 0, active.level);
+}
+
+Tensor batch_normal_float_float(
+    double mean, double std, const std::vector<int64_t>& size,
+    std::optional<Generator> generator, std::optional<DType> dtype,
+    std::optional<int64_t> layout, std::optional<Device> device,
+    std::optional<bool> pin_memory) {
+    const Layer active = current_vmap_layer();
+    check_randomness(active);
+    if (active.randomness == Randomness::Different) {
+        Tensor out;
+        {
+            transform::DynamicLayerBackGuard below;
+            out = tpx::ops::normal(
+                mean, std, prepend_batch_size(size, active.batch_size),
+                generator, dtype, layout, device, pin_memory);
+        }
+        return make_batched(out, 0, active.level);
+    }
+    Tensor sample;
+    {
+        transform::DynamicLayerBackGuard below;
+        sample = tpx::ops::normal(
+            mean, std, size, generator, dtype, layout, device, pin_memory);
+    }
+    return expand_same_random(std::move(sample), active);
+}
+
+Tensor& batch_uniform_(Tensor& self, double from, double to,
+                       std::optional<Generator> generator) {
+    const Layer active = current_vmap_layer();
+    check_randomness(active);
+    Operand op = unwrap_operand(self);
+    if (active.randomness == Randomness::Different) {
+        TP_CHECK(op.bdim.has_value(),
+                 "vmap: cannot use different inplace randomness (uniform_) on an unbatched tensor");
+        transform::DynamicLayerBackGuard below;
+        Tensor front = move_bdim_front_below(op);
+        tpx::ops::uniform_(front, from, to, generator);
+        return self;
+    }
+    transform::DynamicLayerBackGuard below;
+    if (!op.bdim.has_value()) {
+        tpx::ops::uniform_(op.value, from, to, generator);
+        return self;
+    }
+    Tensor tmp = Tensor::empty(
+        logical_shape(op), op.value.dtype(), op.value.device());
+    tpx::ops::uniform_(tmp, from, to, generator);
+    Tensor front = move_bdim_front_below(op);
+    front.copy_(tmp);
+    return self;
+}
+
+Tensor& batch_normal_(Tensor& self, double mean, double std,
+                      std::optional<Generator> generator) {
+    const Layer active = current_vmap_layer();
+    check_randomness(active);
+    Operand op = unwrap_operand(self);
+    if (active.randomness == Randomness::Different) {
+        TP_CHECK(op.bdim.has_value(),
+                 "vmap: cannot use different inplace randomness (normal_) on an unbatched tensor");
+        transform::DynamicLayerBackGuard below;
+        Tensor front = move_bdim_front_below(op);
+        tpx::ops::normal_(front, mean, std, generator);
+        return self;
+    }
+    transform::DynamicLayerBackGuard below;
+    if (!op.bdim.has_value()) {
+        tpx::ops::normal_(op.value, mean, std, generator);
+        return self;
+    }
+    Tensor tmp = Tensor::empty(
+        logical_shape(op), op.value.dtype(), op.value.device());
+    tpx::ops::normal_(tmp, mean, std, generator);
+    Tensor front = move_bdim_front_below(op);
+    front.copy_(tmp);
+    return self;
+}
+
+Tensor batch_multinomial(const Tensor& self, int64_t num_samples,
+                         bool replacement, std::optional<Generator> generator) {
+    const Layer active = current_vmap_layer();
+    check_randomness(active);
+    Operand op = unwrap_operand(self);
+    if (active.randomness == Randomness::Different) {
+        const int64_t logical_rank =
+            static_cast<int64_t>(op.value.dim()) - (op.bdim.has_value() ? 1 : 0);
+        Tensor out;
+        {
+            transform::DynamicLayerBackGuard below;
+            Tensor val = ensure_bdim_front_below(op, active.batch_size);
+            if (logical_rank == 2) {
+                val = fold_front_into(val, 0);
+                out = tpx::ops::multinomial(val, num_samples, replacement, generator);
+                out = unfold_dim(out, 0, active.batch_size);
+            } else {
+                out = tpx::ops::multinomial(val, num_samples, replacement, generator);
+            }
+        }
+        return make_batched(out, 0, active.level);
+    }
+    if (op.bdim.has_value()) {
+        TP_THROW(RuntimeError,
+                 "vmap: randomness='same' is not supported for multinomial with a batched input tensor");
+    }
+    transform::DynamicLayerBackGuard below;
+    return tpx::ops::multinomial(op.value, num_samples, replacement, generator);
+}
+
+// ---------------------------------------------------------------------------
+// Native batch rules for BLAS fused ops, masked_fill, topk, sort, diagonal,
+// triu, einsum, and in-place arithmetic / fills.
+// ---------------------------------------------------------------------------
+
+Tensor batch_addmm(const Tensor& self, const Tensor& mat1, const Tensor& mat2,
+                   const Scalar& beta, const Scalar& alpha) {
+    const Layer active = current_vmap_layer();
+    const int64_t B = active.batch_size;
+    Operand s_op = unwrap_operand(self);
+    Operand m1_op = unwrap_operand(mat1);
+    Operand m2_op = unwrap_operand(mat2);
+    Tensor out;
+    {
+        transform::DynamicLayerBackGuard below;
+        Tensor m1 = ensure_bdim_front_below(m1_op, B);
+        Tensor m2 = ensure_bdim_front_below(m2_op, B);
+        const int64_t M = m1.size(1);
+        const int64_t N = m2.size(2);
+        Tensor s_base = s_op.bdim.has_value() ? move_bdim_front_below(s_op) : s_op.value;
+        Tensor s_padded = pad_front_to_rank_below(s_base, s_op.bdim.has_value(), 2);
+        Tensor s_exp = tpx::ops::expand(s_padded, {B, M, N}, false);
+        out = tpx::ops::baddbmm(s_exp, m1, m2, beta, alpha);
+    }
+    return make_batched(out, 0, active.level);
+}
+
+Tensor batch_baddbmm(const Tensor& self, const Tensor& batch1, const Tensor& batch2,
+                     const Scalar& beta, const Scalar& alpha) {
+    const Layer active = current_vmap_layer();
+    const int64_t B = active.batch_size;
+    Operand s_op = unwrap_operand(self);
+    Operand b1_op = unwrap_operand(batch1);
+    Operand b2_op = unwrap_operand(batch2);
+    Tensor out;
+    {
+        transform::DynamicLayerBackGuard below;
+        Tensor b1 = ensure_bdim_front_below(b1_op, B);
+        Tensor b2 = ensure_bdim_front_below(b2_op, B);
+        const int64_t G = b1.size(1);
+        const int64_t M = b1.size(2);
+        const int64_t P = b2.size(3);
+        Tensor s_base = s_op.bdim.has_value() ? move_bdim_front_below(s_op) : s_op.value;
+        Tensor s_padded = pad_front_to_rank_below(s_base, s_op.bdim.has_value(), 3);
+        Tensor s_exp = tpx::ops::expand(s_padded, {B, G, M, P}, false);
+        Tensor s_flat = fold_front_into(s_exp, 0);
+        Tensor b1_flat = fold_front_into(b1, 0);
+        Tensor b2_flat = fold_front_into(b2, 0);
+        out = tpx::ops::baddbmm(s_flat, b1_flat, b2_flat, beta, alpha);
+        out = unfold_dim(out, 0, B);
+    }
+    return make_batched(out, 0, active.level);
+}
+
+Tensor batch_masked_fill_scalar_impl(const char* op_name, const Tensor& self,
+                                     const Tensor& mask, const Scalar& value) {
+    return binary_impl(self, mask, [&](const Tensor& a, const Tensor& m) {
+        return call_next<Tensor, const Tensor&, const Tensor&, const Scalar&>(
+            op_name, a, a, m, value);
+    });
+}
+
+Tensor batch_masked_fill(const Tensor& self, const Tensor& mask,
+                         const Scalar& value) {
+    return batch_masked_fill_scalar_impl("masked_fill", self, mask, value);
+}
+
+Tensor batch_masked_fill_scalar(const Tensor& self, const Tensor& mask,
+                                const Scalar& value) {
+    return batch_masked_fill_scalar_impl("masked_fill.Scalar", self, mask, value);
+}
+
+Tensor batch_masked_fill_tensor(const Tensor& self, const Tensor& mask,
+                                const Tensor& value) {
+    const Layer active = current_vmap_layer();
+    Operand s_op = unwrap_operand(self);
+    Operand m_op = unwrap_operand(mask);
+    Operand v_op = unwrap_operand(value);
+    if (!v_op.bdim.has_value()) {
+        return binary_impl(self, mask, [&](const Tensor& a, const Tensor& m) {
+            return call_next<Tensor, const Tensor&, const Tensor&, const Tensor&>(
+                "masked_fill.Tensor", a, a, m, value);
+        });
+    }
+    // Batched scalar value: lower to vectorized where(mask, value, self).
+    const int64_t s_rank =
+        static_cast<int64_t>(s_op.value.dim()) - (s_op.bdim.has_value() ? 1 : 0);
+    const int64_t m_rank =
+        static_cast<int64_t>(m_op.value.dim()) - (m_op.bdim.has_value() ? 1 : 0);
+    const int64_t v_rank =
+        static_cast<int64_t>(v_op.value.dim()) - (v_op.bdim.has_value() ? 1 : 0);
+    const int64_t max_rank = std::max({s_rank, m_rank, v_rank});
+    Tensor out;
+    {
+        transform::DynamicLayerBackGuard below;
+        Tensor sv = s_op.bdim.has_value()
+            ? pad_front_to_rank_below(move_bdim_front_below(s_op), true, max_rank)
+            : s_op.value;
+        Tensor mv = m_op.bdim.has_value()
+            ? pad_front_to_rank_below(move_bdim_front_below(m_op), true, max_rank)
+            : m_op.value;
+        Tensor vv = pad_front_to_rank_below(move_bdim_front_below(v_op), true, max_rank);
+        if (vv.dtype() != sv.dtype()) {
+            vv = vv.to(sv.dtype());
+        }
+        out = tpx::ops::where(mv, vv, sv);
+    }
+    return make_batched(out, 0, active.level);
+}
+
+std::tuple<Tensor, Tensor> batch_topk(const Tensor& self, int64_t k, int64_t dim,
+                                      bool largest, bool sorted, int64_t impl) {
+    Operand op = unwrap_operand(self);
+    const int64_t public_dim = normalize_dim(dim, self.dim());
+    const int64_t actual = public_dim < *op.bdim ? public_dim : public_dim + 1;
+    auto res = call_next<std::tuple<Tensor, Tensor>, const Tensor&, int64_t,
+                         int64_t, bool, bool, int64_t>(
+        "topk", op.value, op.value, k, actual, largest, sorted, impl);
+    return std::make_tuple(
+        make_batched(std::get<0>(res), *op.bdim, op.level),
+        make_batched(std::get<1>(res), *op.bdim, op.level));
+}
+
+std::tuple<Tensor, Tensor> batch_sort(const Tensor& self, int64_t dim,
+                                      bool descending) {
+    Operand op = unwrap_operand(self);
+    const int64_t public_dim = normalize_dim(dim, self.dim());
+    const int64_t actual = public_dim < *op.bdim ? public_dim : public_dim + 1;
+    auto res = call_next<std::tuple<Tensor, Tensor>, const Tensor&, int64_t, bool>(
+        "sort", op.value, op.value, actual, descending);
+    return std::make_tuple(
+        make_batched(std::get<0>(res), *op.bdim, op.level),
+        make_batched(std::get<1>(res), *op.bdim, op.level));
+}
+
+std::tuple<Tensor, Tensor> batch_sort_stable(const Tensor& self,
+                                             std::optional<bool> stable,
+                                             int64_t dim, bool descending) {
+    Operand op = unwrap_operand(self);
+    const int64_t public_dim = normalize_dim(dim, self.dim());
+    const int64_t actual = public_dim < *op.bdim ? public_dim : public_dim + 1;
+    auto res = call_next<std::tuple<Tensor, Tensor>, const Tensor&,
+                         std::optional<bool>, int64_t, bool>(
+        "sort.stable", op.value, op.value, stable, actual, descending);
+    return std::make_tuple(
+        make_batched(std::get<0>(res), *op.bdim, op.level),
+        make_batched(std::get<1>(res), *op.bdim, op.level));
+}
+
+Tensor batch_diagonal(const Tensor& self, int64_t offset, int64_t dim1,
+                      int64_t dim2) {
+    Operand op = unwrap_operand(self);
+    const int64_t rank = self.dim();
+    const int64_t d1 = normalize_dim(dim1, rank) + 1;
+    const int64_t d2 = normalize_dim(dim2, rank) + 1;
+    Tensor front = move_to_front(op.value, *op.bdim);
+    Tensor out = call_next<Tensor, const Tensor&, int64_t, int64_t, int64_t>(
+        "diagonal", front, front, offset, d1, d2);
+    return make_batched(out, 0, op.level);
+}
+
+Tensor batch_triu(const Tensor& input, int64_t diagonal) {
+    Operand op = unwrap_operand(input);
+    Tensor front = move_to_front(op.value, *op.bdim);
+    Tensor out = call_next<Tensor, const Tensor&, int64_t>(
+        "triu", front, front, diagonal);
+    return make_batched(out, 0, op.level);
+}
+
+Tensor batch_einsum(const std::string& equation,
+                    const std::vector<Tensor>& operands,
+                    const std::vector<int64_t>& path) {
+    const Layer active = current_vmap_layer();
+    std::vector<Operand> unwrapped;
+    unwrapped.reserve(operands.size());
+    for (const Tensor& t : operands) {
+        unwrapped.push_back(unwrap_operand(t));
+    }
+
+    // Choose a fresh subscript letter not present in `equation`.
+    char batch_char = 0;
+    for (char c = 'a'; c <= 'z'; ++c) {
+        if (equation.find(c) == std::string::npos) {
+            batch_char = c;
+            break;
+        }
+    }
+    if (batch_char == 0) {
+        for (char c = 'A'; c <= 'Z'; ++c) {
+            if (equation.find(c) == std::string::npos) {
+                batch_char = c;
+                break;
+            }
+        }
+    }
+    TP_CHECK(batch_char != 0,
+             "vmap(einsum): no unused subscript letter available for batch dimension");
+
+    const size_t arrow = equation.find("->");
+    const std::string lhs = arrow == std::string::npos ? equation : equation.substr(0, arrow);
+    const bool has_rhs = arrow != std::string::npos;
+    std::string rhs = has_rhs ? equation.substr(arrow + 2) : std::string();
+
+    auto trim = [](const std::string& s) {
+        size_t b = 0;
+        while (b < s.size() && (s[b] == ' ' || s[b] == '\t')) ++b;
+        size_t e = s.size();
+        while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t')) --e;
+        return s.substr(b, e - b);
+    };
+
+    std::vector<std::string> terms;
+    size_t start = 0;
+    while (true) {
+        const size_t comma = lhs.find(',', start);
+        if (comma == std::string::npos) {
+            terms.push_back(trim(lhs.substr(start)));
+            break;
+        }
+        terms.push_back(trim(lhs.substr(start, comma - start)));
+        start = comma + 1;
+    }
+    TP_CHECK(terms.size() == operands.size(),
+             "vmap(einsum): equation operand count does not match tensor list");
+
+    if (!has_rhs) {
+        // Compute implicit output subscripts (alphabetical letters with count 1,
+        // preserving leading ellipsis if present).
+        int counts[128] = {};
+        bool has_ellipsis = false;
+        for (const auto& term : terms) {
+            if (term.find("...") != std::string::npos) has_ellipsis = true;
+            for (char ch : term) {
+                if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+                    ++counts[static_cast<unsigned char>(ch)];
+                }
+            }
+        }
+        if (has_ellipsis) rhs += "...";
+        for (int c = 'A'; c <= 'Z'; ++c) {
+            if (counts[c] == 1) rhs.push_back(static_cast<char>(c));
+        }
+        for (int c = 'a'; c <= 'z'; ++c) {
+            if (counts[c] == 1) rhs.push_back(static_cast<char>(c));
+        }
+    } else {
+        rhs = trim(rhs);
+    }
+
+    std::string new_eq;
+    for (size_t i = 0; i < terms.size(); ++i) {
+        if (i > 0) new_eq.push_back(',');
+        if (unwrapped[i].bdim.has_value()) {
+            new_eq.push_back(batch_char);
+        }
+        new_eq += terms[i];
+    }
+    new_eq += "->";
+    new_eq.push_back(batch_char);
+    new_eq += rhs;
+
+    Tensor out;
+    {
+        transform::DynamicLayerBackGuard below;
+        std::vector<Tensor> phys_ops;
+        phys_ops.reserve(unwrapped.size());
+        for (const auto& op : unwrapped) {
+            phys_ops.push_back(
+                op.bdim.has_value() ? move_bdim_front_below(op) : op.value);
+        }
+        out = tpx::ops::einsum(new_eq, phys_ops, path);
+    }
+    return make_batched(out, 0, active.level);
+}
+
+Tensor& batch_add__tensor(Tensor& self, const Tensor& other, const Scalar& alpha) {
+    Operand s_op = unwrap_operand(self);
+    Operand o_op = unwrap_operand(other);
+    if (!s_op.bdim.has_value() && o_op.bdim.has_value()) {
+        TP_THROW(RuntimeError,
+                 "vmap: inplace arithmetic (add_) on an unbatched tensor is not possible because "
+                 "there exists a Tensor other than 'self' in the current vmap level");
+    }
+    const int64_t s_rank =
+        static_cast<int64_t>(s_op.value.dim()) - (s_op.bdim.has_value() ? 1 : 0);
+    {
+        transform::DynamicLayerBackGuard below;
+        Tensor s_front = move_bdim_front_below(s_op);
+        Tensor o_val = o_op.bdim.has_value()
+            ? pad_front_to_rank_below(move_bdim_front_below(o_op), true, s_rank)
+            : o_op.value;
+        tpx::ops::add_(s_front, o_val, alpha);
+    }
+    return self;
+}
+
+Tensor& batch_add__scalar(Tensor& self, const Scalar& other, const Scalar& alpha) {
+    Operand s_op = unwrap_operand(self);
+    {
+        transform::DynamicLayerBackGuard below;
+        tpx::ops::add_(s_op.value, other, alpha);
+    }
+    return self;
+}
+
+Tensor& batch_mul__tensor(Tensor& self, const Tensor& other) {
+    Operand s_op = unwrap_operand(self);
+    Operand o_op = unwrap_operand(other);
+    if (!s_op.bdim.has_value() && o_op.bdim.has_value()) {
+        TP_THROW(RuntimeError,
+                 "vmap: inplace arithmetic (mul_) on an unbatched tensor is not possible because "
+                 "there exists a Tensor other than 'self' in the current vmap level");
+    }
+    const int64_t s_rank =
+        static_cast<int64_t>(s_op.value.dim()) - (s_op.bdim.has_value() ? 1 : 0);
+    {
+        transform::DynamicLayerBackGuard below;
+        Tensor s_front = move_bdim_front_below(s_op);
+        Tensor o_val = o_op.bdim.has_value()
+            ? pad_front_to_rank_below(move_bdim_front_below(o_op), true, s_rank)
+            : o_op.value;
+        tpx::ops::mul_(s_front, o_val);
+    }
+    return self;
+}
+
+Tensor& batch_mul__scalar(Tensor& self, const Scalar& other) {
+    Operand s_op = unwrap_operand(self);
+    {
+        transform::DynamicLayerBackGuard below;
+        tpx::ops::mul_(s_op.value, other);
+    }
+    return self;
+}
+
+Tensor& batch_fill__scalar(Tensor& self, const Scalar& value) {
+    Operand s_op = unwrap_operand(self);
+    {
+        transform::DynamicLayerBackGuard below;
+        tpx::ops::fill_(s_op.value, value);
+    }
+    return self;
+}
+
+Tensor& batch_fill__tensor(Tensor& self, const Tensor& value) {
+    Operand s_op = unwrap_operand(self);
+    Operand v_op = unwrap_operand(value);
+    if (!s_op.bdim.has_value() && v_op.bdim.has_value()) {
+        TP_THROW(RuntimeError,
+                 "vmap: inplace arithmetic (fill_) on an unbatched tensor is not possible because "
+                 "there exists a Tensor other than 'self' in the current vmap level");
+    }
+    {
+        transform::DynamicLayerBackGuard below;
+        if (!v_op.bdim.has_value()) {
+            tpx::ops::fill_(s_op.value, v_op.value);
+        } else {
+            Tensor s_front = move_bdim_front_below(s_op);
+            Tensor v_front = move_bdim_front_below(v_op);
+            while (v_front.dim() < s_front.dim()) {
+                v_front = tpx::ops::unsqueeze(v_front, -1);
+            }
+            s_front.copy_(v_front);
+        }
+    }
+    return self;
+}
+
+Tensor& batch_zero_(Tensor& self) {
+    Operand s_op = unwrap_operand(self);
+    {
+        transform::DynamicLayerBackGuard below;
+        tpx::ops::zero_(s_op.value);
+    }
+    return self;
+}
+
+// ---------------------------------------------------------------------------
 // Generic boxed loop fallback for operators without a dedicated batch rule.
 // Unwraps every batched operand at the active level, loops over the batch
 // dimension via boxed dispatch beneath the current transform layer (so
@@ -4206,9 +4993,180 @@ void vmap_boxed_fallback(const OperatorHandle& handle, DispatchKey vmap_key,
              "vmap: in-place or out= operation '", handle.name(),
              "' cannot write into an unbatched tensor when another argument is batched");
     const int64_t batch_size = active.batch_size;
-    TP_CHECK(batch_size > 0,
-             "vmap: fallback path for '", handle.name(),
-             "' does not support an empty batch dimension (size 0)");
+
+    // Empty batch dimension (batch_size == 0): infer per-sample output shapes
+    // and dtypes via Meta dispatch and construct [0, S...] batched outputs.
+    if (batch_size == 0) {
+        Device target_device(DeviceType::CPU);
+        bool have_device = false;
+        auto record_device = [&](const Tensor& t) {
+            if (!have_device && t.defined()) {
+                target_device = t.device();
+                have_device = true;
+            }
+        };
+        auto meta_excl =
+            DispatchKeySet::vmap_keys() | DispatchKeySet::autograd_keys();
+        meta_excl.add(DispatchKey::VmapMode);
+        auto to_meta_slice = [&](const Tensor& t, int64_t drop_bdim) -> Tensor {
+            if (!t.defined()) return Tensor();
+            record_device(t);
+            auto sh = static_cast<std::vector<int64_t>>(t.shape());
+            if (drop_bdim >= 0 && drop_bdim < static_cast<int64_t>(sh.size())) {
+                sh.erase(sh.begin() + drop_bdim);
+            }
+            transform::DynamicLayerBackGuard below;
+            impl::ExcludeDispatchKeyGuard meta_guard(meta_excl);
+            return Tensor::empty(sh, t.dtype(), Device(DeviceType::Meta));
+        };
+
+        BoxedStack meta_stack;
+        meta_stack.reserve(stack.size());
+        std::vector<Tensor> meta_mutables(stack.size());
+
+        for (size_t i = 0; i < stack.size(); ++i) {
+            const auto& info = arg_infos[i];
+            if (info.kind == FallbackSlotKind::MutableTensorRef) {
+                const Tensor& t = *info.orig_mutable;
+                if (info.has_batched) {
+                    Operand op = unwrap_operand(t);
+                    meta_mutables[i] = to_meta_slice(op.value, *op.bdim);
+                } else {
+                    meta_mutables[i] = to_meta_slice(t, -1);
+                }
+                meta_stack.emplace_back(std::ref(meta_mutables[i]));
+            } else if (info.kind == FallbackSlotKind::TensorVal) {
+                const Tensor& t = stack[i].get_if<Tensor>()
+                    ? *stack[i].get_if<Tensor>()
+                    : stack[i].get_if<std::reference_wrapper<const Tensor>>()->get();
+                if (info.has_batched) {
+                    Operand op = unwrap_operand(t);
+                    meta_stack.emplace_back(to_meta_slice(op.value, *op.bdim));
+                } else {
+                    meta_stack.emplace_back(to_meta_slice(t, -1));
+                }
+            } else if (info.kind == FallbackSlotKind::OptTensorVal) {
+                const auto& opt = stack[i].get_if<std::optional<Tensor>>()
+                    ? *stack[i].get_if<std::optional<Tensor>>()
+                    : stack[i].get_if<std::reference_wrapper<const std::optional<Tensor>>>()->get();
+                if (opt.has_value() && opt->defined()) {
+                    if (info.has_batched) {
+                        Operand op = unwrap_operand(*opt);
+                        meta_stack.emplace_back(
+                            std::optional<Tensor>(to_meta_slice(op.value, *op.bdim)));
+                    } else {
+                        meta_stack.emplace_back(
+                            std::optional<Tensor>(to_meta_slice(*opt, -1)));
+                    }
+                } else {
+                    meta_stack.emplace_back(std::optional<Tensor>(std::nullopt));
+                }
+            } else if (info.kind == FallbackSlotKind::VecTensorVal) {
+                const auto& v = stack[i].get_if<std::vector<Tensor>>()
+                    ? *stack[i].get_if<std::vector<Tensor>>()
+                    : stack[i].get_if<std::reference_wrapper<const std::vector<Tensor>>>()->get();
+                std::vector<Tensor> mv;
+                mv.reserve(v.size());
+                for (size_t k = 0; k < v.size(); ++k) {
+                    if (info.vec_batched[k]) {
+                        Operand op = unwrap_operand(v[k]);
+                        mv.push_back(to_meta_slice(op.value, *op.bdim));
+                    } else {
+                        mv.push_back(to_meta_slice(v[k], -1));
+                    }
+                }
+                meta_stack.emplace_back(std::move(mv));
+            } else if (info.kind == FallbackSlotKind::VecOptTensorVal) {
+                const auto& v = stack[i].get_if<std::vector<std::optional<Tensor>>>()
+                    ? *stack[i].get_if<std::vector<std::optional<Tensor>>>()
+                    : stack[i].get_if<std::reference_wrapper<const std::vector<std::optional<Tensor>>>>()->get();
+                std::vector<std::optional<Tensor>> mv;
+                mv.reserve(v.size());
+                for (size_t k = 0; k < v.size(); ++k) {
+                    if (!info.vec_present[k] || !v[k]->defined()) {
+                        mv.emplace_back(std::nullopt);
+                    } else if (info.vec_batched[k]) {
+                        Operand op = unwrap_operand(*v[k]);
+                        mv.emplace_back(to_meta_slice(op.value, *op.bdim));
+                    } else {
+                        mv.emplace_back(to_meta_slice(*v[k], -1));
+                    }
+                }
+                meta_stack.emplace_back(std::move(mv));
+            } else {
+                // Non-tensor slot (or unbatched optional tensor that wasn't flagged):
+                // still convert any unbatched defined optional tensor to Meta.
+                if (auto* ot = stack[i].get_if<std::optional<Tensor>>()) {
+                    if (ot->has_value() && (*ot)->defined()) {
+                        meta_stack.emplace_back(
+                            std::optional<Tensor>(to_meta_slice(**ot, -1)));
+                    } else {
+                        meta_stack.push_back(stack[i]);
+                    }
+                } else if (auto* or_ = stack[i].get_if<std::reference_wrapper<const std::optional<Tensor>>>()) {
+                    if (or_->get().has_value() && or_->get()->defined()) {
+                        meta_stack.emplace_back(
+                            std::optional<Tensor>(to_meta_slice(*or_->get(), -1)));
+                    } else {
+                        meta_stack.push_back(stack[i]);
+                    }
+                } else {
+                    meta_stack.push_back(stack[i]);
+                }
+            }
+        }
+
+        {
+            transform::DynamicLayerBackGuard below;
+            impl::ExcludeDispatchKeyGuard meta_guard(meta_excl);
+            Dispatcher::singleton().callBoxed(handle, DispatchKey::Meta, meta_stack);
+        }
+
+        auto make_empty_batched = [&](const Tensor& m_out) -> Tensor {
+            if (!m_out.defined()) return Tensor();
+            auto sh = prepend_batch_size(
+                static_cast<std::vector<int64_t>>(m_out.shape()), 0);
+            Tensor empty_phys;
+            {
+                transform::DynamicLayerBackGuard below;
+                empty_phys = Tensor::empty(sh, m_out.dtype(), target_device);
+            }
+            return make_batched(empty_phys, 0, active.level);
+        };
+
+        BoxedStack result_stack;
+        result_stack.reserve(meta_stack.size());
+        for (size_t r = 0; r < meta_stack.size(); ++r) {
+            auto& out_slot = meta_stack[r];
+            if (auto* mref = out_slot.get_if<std::reference_wrapper<Tensor>>()) {
+                bool matched = false;
+                for (size_t i = 0; i < stack.size(); ++i) {
+                    if (arg_infos[i].kind == FallbackSlotKind::MutableTensorRef &&
+                        std::addressof(meta_mutables[i]) == std::addressof(mref->get())) {
+                        result_stack.emplace_back(std::ref(*arg_infos[i].orig_mutable));
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    result_stack.emplace_back(make_empty_batched(mref->get()));
+                }
+            } else if (auto* mt = out_slot.get_if<Tensor>()) {
+                result_stack.emplace_back(make_empty_batched(*mt));
+            } else if (auto* mvt = out_slot.get_if<std::vector<Tensor>>()) {
+                std::vector<Tensor> bvec;
+                bvec.reserve(mvt->size());
+                for (const auto& mt : *mvt) {
+                    bvec.push_back(make_empty_batched(mt));
+                }
+                result_stack.emplace_back(std::move(bvec));
+            } else {
+                result_stack.push_back(std::move(out_slot));
+            }
+        }
+        stack = std::move(result_stack);
+        return;
+    }
 
     // 2. Unwrap batched operands at `active.level` before stepping below the layer.
     struct RawUnwrapped {
@@ -4690,7 +5648,7 @@ void register_batch_rules(tensorplay::Library& library) {
     register_batch_rule<&batch_conv_transpose1d>(library, "conv_transpose1d");
     register_batch_rule<&batch_conv_transpose2d>(library, "conv_transpose2d");
     register_batch_rule<&batch_conv_transpose3d>(library, "conv_transpose3d");
-    register_batch_rule<&batch_scaled_dot_product_attention>(library, "scaled_dot_product_attention");
+    register_batch_rule<&batch_scaled_dot_product_attention, true>(library, "scaled_dot_product_attention");
     register_batch_rule<&batch_layer_norm>(library, "layer_norm");
     register_batch_rule<&batch_native_layer_norm>(library, "native_layer_norm");
     register_batch_rule<&batch_rms_norm>(library, "rms_norm");
@@ -4743,6 +5701,38 @@ void register_batch_rules(tensorplay::Library& library) {
     register_batch_rule<&batch_linalg_vector_norm>(library, "linalg_vector_norm");
     register_batch_rule<&batch_linalg_matrix_norm>(library, "linalg_matrix_norm");
     register_batch_rule<&batch_linalg_norm>(library, "linalg_norm");
+    // VmapMode randomness rules
+    register_batch_rule<&batch_dropout, true>(library, "dropout");
+    register_batch_rule<&batch_native_dropout, true>(library, "native_dropout");
+    register_batch_rule<&batch_bernoulli, true>(library, "bernoulli");
+    register_batch_rule<&batch_bernoulli_p, true>(library, "bernoulli.p");
+    register_batch_rule<&batch_poisson, true>(library, "poisson");
+    register_batch_rule<&batch_normal_tensor_float, true>(library, "normal.Tensor_float");
+    register_batch_rule<&batch_normal_float_tensor, true>(library, "normal.float_Tensor");
+    register_batch_rule<&batch_normal_tensor_tensor, true>(library, "normal.Tensor_Tensor");
+    register_batch_rule<&batch_normal_float_float, true>(library, "normal.float_float");
+    register_batch_rule<&batch_uniform_, true>(library, "uniform_");
+    register_batch_rule<&batch_normal_, true>(library, "normal_");
+    register_batch_rule<&batch_multinomial, true>(library, "multinomial");
+    // Native batch rules
+    register_batch_rule<&batch_addmm>(library, "addmm");
+    register_batch_rule<&batch_baddbmm>(library, "baddbmm");
+    register_batch_rule<&batch_masked_fill>(library, "masked_fill");
+    register_batch_rule<&batch_masked_fill_scalar>(library, "masked_fill.Scalar");
+    register_batch_rule<&batch_masked_fill_tensor>(library, "masked_fill.Tensor");
+    register_batch_rule<&batch_topk>(library, "topk");
+    register_batch_rule<&batch_sort>(library, "sort");
+    register_batch_rule<&batch_sort_stable>(library, "sort.stable");
+    register_batch_rule<&batch_diagonal>(library, "diagonal");
+    register_batch_rule<&batch_triu>(library, "triu");
+    register_batch_rule<&batch_einsum>(library, "einsum");
+    register_batch_rule<&batch_add__tensor>(library, "add_.Tensor");
+    register_batch_rule<&batch_add__scalar>(library, "add_.Scalar");
+    register_batch_rule<&batch_mul__tensor>(library, "mul_.Tensor");
+    register_batch_rule<&batch_mul__scalar>(library, "mul_.Scalar");
+    register_batch_rule<&batch_fill__scalar>(library, "fill_.Scalar");
+    register_batch_rule<&batch_fill__tensor>(library, "fill_.Tensor");
+    register_batch_rule<&batch_zero_>(library, "zero_");
 }
 
 } // namespace

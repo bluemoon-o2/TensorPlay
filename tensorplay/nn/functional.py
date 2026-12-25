@@ -4877,10 +4877,6 @@ def scaled_grouped_mm(mat_a, mat_b, scale_a, scale_recipe_a, scale_b, scale_reci
     if contraction_dim not in ((), None, (-1, -2), [-1, -2]):
         raise RuntimeError("this path contracts the last axis of mat_a with the "
                            "first axis of mat_b; contraction_dim has to be (-1, -2)")
-    if use_fast_accum:
-        warnings.warn("scaled_grouped_mm: use_fast_accum is a kernel-side "
-                      "accumulator width and has no effect on this path.",
-                      stacklevel=2)
     _check_swizzle(swizzle_a if swizzle_a is not None else SwizzleType.NO_SWIZZLE,
                    "swizzle_a")
     _check_swizzle(swizzle_b if swizzle_b is not None else SwizzleType.NO_SWIZZLE,
@@ -4904,13 +4900,11 @@ def scaled_grouped_mm(mat_a, mat_b, scale_a, scale_recipe_a, scale_b, scale_reci
                                "end; both operands here are stacked")
         if offs.dim() != 1 or offs.dtype != DType.int32:
             raise RuntimeError("offs must be a 1-dimensional int32 tensor")
-        ends = offs.tolist()
     elif a_packed or b_packed:
         raise RuntimeError("a packed operand needs offsets to say where its groups end")
     else:
         if mat_a.shape[0] != mat_b.shape[0]:
             raise RuntimeError("stacked operands must agree on their group count")
-        ends = [None] * mat_a.shape[0]
     scales_a = _scaling_levels(scale_a)
     recipes_a = _scaling_levels(scale_recipe_a)
     scales_b = _scaling_levels(scale_b)
@@ -4921,6 +4915,128 @@ def scaled_grouped_mm(mat_a, mat_b, scale_a, scale_recipe_a, scale_b, scale_reci
         if _as_recipe(recipe) is ScalingType.BlockWise128x128:
             raise RuntimeError("a grouped scale cannot cover a square block: a group "
                                "ends where it ends, not on a 128-row boundary")
+
+    # Native C++ fast path: TensorWise or RowWise FP32 single-level scales
+    # run directly through _scaled_grouped_mm with zero host sync (no
+    # offs.tolist()) and no Python loop.
+    if (len(scales_a) == 1 and len(scales_b) == 1 and
+            mat_b.device == mat_a.device):
+        ra = _as_recipe(recipes_a[0])
+        rb = _as_recipe(recipes_b[0])
+        if (ra in (ScalingType.TensorWise, ScalingType.RowWise) and
+                rb in (ScalingType.TensorWise, ScalingType.RowWise)):
+            sa = _check_scale(scales_a[0], "scale_a")
+            sb = _check_scale(scales_b[0], "scale_b")
+            offs_dev_ok = (
+                offs is None or offs.device == mat_a.device or
+                (mat_a.device.type == "cuda" and offs.device.type == "cpu")
+            )
+            if (sa.dtype == DType.float32 and sb.dtype == DType.float32 and
+                    sa.device == mat_a.device and sb.device == mat_a.device and
+                    offs_dev_ok):
+                sa_norm = None
+                sb_norm = None
+                if a_packed and not b_packed:
+                    M, _ = mat_a.shape
+                    G, _, N = mat_b.shape
+                    if ra is ScalingType.TensorWise and sa.numel() == 1:
+                        sa_norm = sa.reshape((1,))
+                    elif ra is ScalingType.RowWise and sa.numel() == M:
+                        sa_norm = sa.reshape((M, 1))
+                    if rb is ScalingType.TensorWise:
+                        if sb.numel() == 1:
+                            sb_norm = sb.reshape((1,))
+                        elif sb.numel() == G:
+                            sb_norm = sb.reshape((G, 1, 1))
+                    elif rb is ScalingType.RowWise:
+                        if sb.dim() >= 2 and sb.shape[0] == G and sb.numel() == G * N:
+                            sb_norm = sb.reshape((G, 1, N))
+                        elif sb.numel() == N:
+                            sb_norm = sb.reshape((1, 1, N))
+                elif not a_packed and not b_packed:
+                    G, M, _ = mat_a.shape
+                    _, _, N = mat_b.shape
+                    if ra is ScalingType.TensorWise:
+                        if sa.numel() == 1:
+                            sa_norm = sa.reshape((1,))
+                        elif sa.numel() == G:
+                            sa_norm = sa.reshape((G, 1, 1))
+                    elif ra is ScalingType.RowWise:
+                        if sa.dim() >= 2 and sa.shape[0] == G and sa.numel() == G * M:
+                            sa_norm = sa.reshape((G, M, 1))
+                        elif sa.numel() == M:
+                            sa_norm = sa.reshape((1, M, 1))
+                    if rb is ScalingType.TensorWise:
+                        if sb.numel() == 1:
+                            sb_norm = sb.reshape((1,))
+                        elif sb.numel() == G:
+                            sb_norm = sb.reshape((G, 1, 1))
+                    elif rb is ScalingType.RowWise:
+                        if sb.dim() >= 2 and sb.shape[0] == G and sb.numel() == G * N:
+                            sb_norm = sb.reshape((G, 1, N))
+                        elif sb.numel() == N:
+                            sb_norm = sb.reshape((1, 1, N))
+                elif not a_packed and b_packed:
+                    G, M, _ = mat_a.shape
+                    _, N = mat_b.shape
+                    if ra is ScalingType.TensorWise:
+                        if sa.numel() == 1:
+                            sa_norm = sa.reshape((1,))
+                        elif sa.numel() == G:
+                            sa_norm = sa.reshape((G, 1, 1))
+                    elif ra is ScalingType.RowWise:
+                        if sa.dim() >= 2 and sa.shape[0] == G and sa.numel() == G * M:
+                            sa_norm = sa.reshape((G, M, 1))
+                        elif sa.numel() == M:
+                            sa_norm = sa.reshape((1, M, 1))
+                    if rb is ScalingType.TensorWise and sb.numel() == 1:
+                        sb_norm = sb.reshape((1,))
+                    elif rb is ScalingType.RowWise and sb.numel() == N:
+                        sb_norm = sb.reshape((1, N))
+                else:
+                    M, _ = mat_a.shape
+                    _, N = mat_b.shape
+                    G = offs.shape[0]
+                    if ra is ScalingType.TensorWise:
+                        if sa.numel() == 1:
+                            sa_norm = sa.reshape((1,))
+                        elif sa.numel() == G:
+                            sa_norm = sa.reshape((G, 1, 1))
+                    elif ra is ScalingType.RowWise:
+                        if sa.numel() == G * M:
+                            sa_norm = sa.reshape((G, M, 1))
+                        elif sa.numel() == M:
+                            sa_norm = sa.reshape((1, M, 1))
+                    if rb is ScalingType.TensorWise:
+                        if sb.numel() == 1:
+                            sb_norm = sb.reshape((1,))
+                        elif sb.numel() == G:
+                            sb_norm = sb.reshape((G, 1, 1))
+                    elif rb is ScalingType.RowWise:
+                        if sb.numel() == G * N:
+                            sb_norm = sb.reshape((G, 1, N))
+                        elif sb.numel() == N:
+                            sb_norm = sb.reshape((1, 1, N))
+
+                if sa_norm is not None and sb_norm is not None:
+                    target_dtype = output_dtype if output_dtype is not None else DType.float32
+                    return tensorplay.functional._scaled_grouped_mm(
+                        mat_a,
+                        mat_b,
+                        sa_norm,
+                        sb_norm,
+                        offs=offs,
+                        bias=None,
+                        scale_result=None,
+                        out_dtype=target_dtype,
+                        use_fast_accum=use_fast_accum,
+                    )
+
+    if use_fast_accum:
+        warnings.warn("scaled_grouped_mm: use_fast_accum is a kernel-side "
+                      "accumulator width and has no effect on this path.",
+                      stacklevel=2)
+    ends = offs.tolist() if offs is not None else [None] * mat_a.shape[0]
 
     pieces = []
     start = 0

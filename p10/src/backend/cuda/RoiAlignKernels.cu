@@ -9,6 +9,7 @@
 #include "Exception.h"
 #include "CUDARuntime.h"
 #include "Atomic.cuh"
+#include "BFloat16.h"
 #include "Half.h"
 #include <cuda_runtime.h>
 #include <limits>
@@ -328,6 +329,8 @@ Tensor roi_align_cuda(const Tensor& input, const Tensor& rois, double spatial_sc
             return roi_align_cuda_impl<double, double>(ic, rc, spatial_scale, pooled_height, pooled_width, sampling_ratio, aligned);
         case DType::Float16:
             return roi_align_cuda_impl<Half, float>(ic, rc, scale, pooled_height, pooled_width, sampling_ratio, aligned);
+        case DType::BFloat16:
+            return roi_align_cuda_impl<BFloat16, float>(ic, rc, scale, pooled_height, pooled_width, sampling_ratio, aligned);
         default: TP_THROW(TypeError, "roi_align: unsupported dtype");
     }
 }
@@ -350,6 +353,8 @@ Tensor roi_align_backward_cuda(const Tensor& grad_output, const Tensor& rois,
             return roi_align_backward_cuda_impl<double, double>(gc, rc, spatial_scale, pooled_height, pooled_width, sampling_ratio, aligned, input_size);
         case DType::Float16:
             return roi_align_backward_cuda_impl<Half, float>(gc, rc, scale, pooled_height, pooled_width, sampling_ratio, aligned, input_size);
+        case DType::BFloat16:
+            return roi_align_backward_cuda_impl<BFloat16, float>(gc, rc, scale, pooled_height, pooled_width, sampling_ratio, aligned, input_size);
         default: TP_THROW(TypeError, "roi_align_backward: unsupported dtype");
     }
 }

@@ -10,6 +10,7 @@
 #include "Exception.h"
 #include "CUDARuntime.h"
 #include "Atomic.cuh"
+#include "BFloat16.h"
 #include "Half.h"
 #include <cuda_runtime.h>
 #include <vector>
@@ -339,6 +340,8 @@ Tensor deform_conv2d_cuda(const Tensor& input, const Tensor& weight, const Tenso
             return deform_conv2d_cuda_impl<double, double>(ic, wc, oc, mc, bc, stride, padding, dilation, groups, offset_groups, use_mask);
         case DType::Float16:
             return deform_conv2d_cuda_impl<Half, float>(ic, wc, oc, mc, bc, stride, padding, dilation, groups, offset_groups, use_mask);
+        case DType::BFloat16:
+            return deform_conv2d_cuda_impl<BFloat16, float>(ic, wc, oc, mc, bc, stride, padding, dilation, groups, offset_groups, use_mask);
         default: TP_THROW(TypeError, "deform_conv2d: unsupported dtype");
     }
 }
@@ -365,6 +368,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> deform_conv2d_backward_cuda(
             return deform_conv2d_backward_cuda_impl<double, double>(gc, ic, wc, oc, mc, bc, stride, padding, dilation, groups, offset_groups, use_mask, output_mask);
         case DType::Float16:
             return deform_conv2d_backward_cuda_impl<Half, float>(gc, ic, wc, oc, mc, bc, stride, padding, dilation, groups, offset_groups, use_mask, output_mask);
+        case DType::BFloat16:
+            return deform_conv2d_backward_cuda_impl<BFloat16, float>(gc, ic, wc, oc, mc, bc, stride, padding, dilation, groups, offset_groups, use_mask, output_mask);
         default: TP_THROW(TypeError, "deform_conv2d_backward: unsupported dtype");
     }
 }

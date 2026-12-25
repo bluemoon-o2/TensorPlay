@@ -633,6 +633,174 @@ Tensor grouped_mm_kernel(const Tensor& self, const Tensor& mat2,
     return empty_meta({M, N}, self.dtype(), self.device());
 }
 
+Tensor _grouped_mm_meta(const Tensor& self, const Tensor& mat2,
+                        const std::optional<Tensor>& offs,
+                        const std::optional<Tensor>& bias,
+                        std::optional<DType> out_dtype) {
+    check_all_meta(self, mat2);
+    if (bias.has_value()) {
+        TP_THROW(RuntimeError, "_grouped_mm: bias is not supported");
+    }
+    auto is_fp = [](DType dt) {
+        return dt == DType::Float32 || dt == DType::Float64 ||
+               dt == DType::Float16 || dt == DType::BFloat16;
+    };
+    if (!is_fp(self.dtype()) || !is_fp(mat2.dtype())) {
+        TP_THROW(TypeError, "_grouped_mm: expected floating-point tensors");
+    }
+    if (self.dtype() != mat2.dtype()) {
+        TP_THROW(TypeError, "_grouped_mm: self and mat2 must have the same dtype");
+    }
+    if (self.dim() != 2 && self.dim() != 3) {
+        TP_THROW(RuntimeError, "_grouped_mm: self must be 2D or 3D, got ",
+                 self.dim(), "D");
+    }
+    if (mat2.dim() != 2 && mat2.dim() != 3) {
+        TP_THROW(RuntimeError, "_grouped_mm: mat2 must be 2D or 3D, got ",
+                 mat2.dim(), "D");
+    }
+    const bool a_is_2d = self.dim() == 2;
+    const bool b_is_2d = mat2.dim() == 2;
+    if (offs.has_value() != (a_is_2d || b_is_2d)) {
+        TP_THROW(RuntimeError,
+                 "_grouped_mm: offs must be provided iff at least one operand is 2D");
+    }
+    if (offs.has_value()) {
+        if (offs->dim() != 1) {
+            TP_THROW(RuntimeError, "_grouped_mm: offs must be 1D, got ",
+                     offs->dim(), "D");
+        }
+        if (offs->dtype() != DType::Int32 && offs->dtype() != DType::Int64) {
+            TP_THROW(TypeError, "_grouped_mm: offs must be int32 or int64");
+        }
+    }
+    const DType resolved_out_dtype = out_dtype.value_or(self.dtype());
+    if (!is_fp(resolved_out_dtype)) {
+        TP_THROW(TypeError, "_grouped_mm: unsupported out_dtype");
+    }
+    std::vector<int64_t> out_shape;
+    if (a_is_2d && !b_is_2d) {
+        if (self.size(1) != mat2.size(1)) {
+            TP_THROW(RuntimeError, "_grouped_mm: contraction dimensions must match");
+        }
+        if (offs->size(0) != mat2.size(0)) {
+            TP_THROW(RuntimeError, "_grouped_mm: offs length must match mat2.size(0)");
+        }
+        out_shape = {self.size(0), mat2.size(2)};
+    } else if (!a_is_2d && b_is_2d) {
+        if (self.size(2) != mat2.size(0)) {
+            TP_THROW(RuntimeError, "_grouped_mm: contraction dimensions must match");
+        }
+        if (offs->size(0) != self.size(0)) {
+            TP_THROW(RuntimeError, "_grouped_mm: offs length must match self.size(0)");
+        }
+        out_shape = {self.size(1), mat2.size(1)};
+    } else if (a_is_2d && b_is_2d) {
+        if (self.size(1) != mat2.size(0)) {
+            TP_THROW(RuntimeError, "_grouped_mm: contraction dimensions must match");
+        }
+        out_shape = {offs->size(0), self.size(0), mat2.size(1)};
+    } else {
+        if (self.size(0) != mat2.size(0)) {
+            TP_THROW(RuntimeError, "_grouped_mm: batch dimensions must match");
+        }
+        if (self.size(2) != mat2.size(1)) {
+            TP_THROW(RuntimeError, "_grouped_mm: contraction dimensions must match");
+        }
+        out_shape = {self.size(0), self.size(1), mat2.size(2)};
+    }
+    return empty_meta(out_shape, resolved_out_dtype, self.device());
+}
+
+Tensor _scaled_grouped_mm_meta(const Tensor& self, const Tensor& mat2,
+                               const Tensor& scale_a, const Tensor& scale_b,
+                               const std::optional<Tensor>& offs,
+                               const std::optional<Tensor>& bias,
+                               const std::optional<Tensor>& scale_result,
+                               std::optional<DType> out_dtype,
+                               bool /*use_fast_accum*/) {
+    check_all_meta(self, mat2);
+    check_all_meta(self, scale_a);
+    check_all_meta(self, scale_b);
+    if (bias.has_value()) {
+        TP_THROW(ValueError, "_scaled_grouped_mm: bias is not supported");
+    }
+    if (!isFloat8Type(self.dtype()) || !isFloat8Type(mat2.dtype())) {
+        TP_THROW(ValueError,
+                 "_scaled_grouped_mm: self and mat2 must be float8 types");
+    }
+    if (scale_a.dtype() != DType::Float32 || scale_b.dtype() != DType::Float32) {
+        TP_THROW(ValueError,
+                 "_scaled_grouped_mm: scale_a and scale_b must be float32");
+    }
+    if (scale_result.has_value()) {
+        check_all_meta(self, *scale_result);
+        if (scale_result->numel() != 1 ||
+            scale_result->dtype() != DType::Float32) {
+            TP_THROW(ValueError,
+                     "_scaled_grouped_mm: scale_result must be a single float32 element");
+        }
+    }
+    if (self.dim() != 2 && self.dim() != 3) {
+        TP_THROW(ValueError, "_scaled_grouped_mm: self must be 2D or 3D");
+    }
+    if (mat2.dim() != 2 && mat2.dim() != 3) {
+        TP_THROW(ValueError, "_scaled_grouped_mm: mat2 must be 2D or 3D");
+    }
+    const bool a_is_2d = self.dim() == 2;
+    const bool b_is_2d = mat2.dim() == 2;
+    if (offs.has_value() != (a_is_2d || b_is_2d)) {
+        TP_THROW(ValueError,
+                 "_scaled_grouped_mm: offs must be provided iff at least one operand is 2D");
+    }
+    if (offs.has_value()) {
+        if (offs->dim() != 1) {
+            TP_THROW(ValueError, "_scaled_grouped_mm: offs must be 1D");
+        }
+        if (offs->dtype() != DType::Int32 && offs->dtype() != DType::Int64) {
+            TP_THROW(ValueError, "_scaled_grouped_mm: offs must be int32 or int64");
+        }
+    }
+    const DType resolved_out_dtype = out_dtype.value_or(DType::BFloat16);
+    if (resolved_out_dtype != DType::BFloat16 &&
+        resolved_out_dtype != DType::Float16 &&
+        resolved_out_dtype != DType::Float32) {
+        TP_THROW(ValueError, "_scaled_grouped_mm: unsupported out_dtype");
+    }
+    std::vector<int64_t> out_shape;
+    if (a_is_2d && !b_is_2d) {
+        if (self.size(1) != mat2.size(1)) {
+            TP_THROW(ValueError, "_scaled_grouped_mm: contraction dimensions must match");
+        }
+        if (offs->size(0) != mat2.size(0)) {
+            TP_THROW(ValueError, "_scaled_grouped_mm: offs length must match mat2.size(0)");
+        }
+        out_shape = {self.size(0), mat2.size(2)};
+    } else if (!a_is_2d && b_is_2d) {
+        if (self.size(2) != mat2.size(0)) {
+            TP_THROW(ValueError, "_scaled_grouped_mm: contraction dimensions must match");
+        }
+        if (offs->size(0) != self.size(0)) {
+            TP_THROW(ValueError, "_scaled_grouped_mm: offs length must match self.size(0)");
+        }
+        out_shape = {self.size(1), mat2.size(1)};
+    } else if (a_is_2d && b_is_2d) {
+        if (self.size(1) != mat2.size(0)) {
+            TP_THROW(ValueError, "_scaled_grouped_mm: contraction dimensions must match");
+        }
+        out_shape = {offs->size(0), self.size(0), mat2.size(1)};
+    } else {
+        if (self.size(0) != mat2.size(0)) {
+            TP_THROW(ValueError, "_scaled_grouped_mm: batch dimensions must match");
+        }
+        if (self.size(2) != mat2.size(1)) {
+            TP_THROW(ValueError, "_scaled_grouped_mm: contraction dimensions must match");
+        }
+        out_shape = {self.size(0), self.size(1), mat2.size(2)};
+    }
+    return empty_meta(out_shape, resolved_out_dtype, self.device());
+}
+
 Tensor int_mm_kernel(const Tensor& self, const Tensor& mat2) {
     check_all_meta(self, mat2);
     if (self.dim() != 2) {
@@ -705,6 +873,8 @@ TENSORPLAY_LIBRARY_IMPL(Meta, MetaBlas) {
     m.impl("matmul_backward_self", matmul_backward_self_meta);
     m.impl("matmul_backward_other", matmul_backward_other_meta);
     m.impl("grouped_mm", grouped_mm_kernel);
+    m.impl("_grouped_mm", _grouped_mm_meta);
+    m.impl("_scaled_grouped_mm", _scaled_grouped_mm_meta);
     m.impl("_int_mm", int_mm_kernel);
     m.impl("_int_mm.out", int_mm_out_kernel);
     m.impl("_int8_mm_rescale", int8_mm_rescale_kernel);

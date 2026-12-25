@@ -184,9 +184,15 @@ struct TensorListMetadata {
     int64_t numel_for_tensor[kMaxTensors]{};
     BlockTensorIndex block_to_tensor[kMaxBlocksPerLaunch]{};
     int32_t block_to_chunk[kMaxBlocksPerLaunch]{};
-    // Used only by ScalarList overloads.  Keeping it in the same metadata
-    float scalar_values_float[kMaxTensors]{};
-    double scalar_values_double[kMaxTensors]{};
+    // Used by ScalarList (float/double values) or indexed device-pointer
+    // kernels (original tensor indices); mutually exclusive per launch.
+    union {
+        struct {
+            float scalar_values_float[kMaxTensors];
+            double scalar_values_double[kMaxTensors];
+        };
+        int32_t tensor_indices[kMaxTensors];
+    };
     int32_t scalar_value_kind = 0;
 };
 
@@ -340,7 +346,79 @@ __global__ void multi_tensor_scalar_list_kernel(
     }
 }
 
-template <bool HasScalarList, int Depth, int OutputIndex,
+template <int Depth, int OutputIndex, typename T, typename M, typename Op>
+__global__ void multi_tensor_indexed_kernel(
+        TensorListMetadata<Depth> metadata, Op op) {
+    const int32_t block_index = static_cast<int32_t>(blockIdx.x);
+    const int32_t tensor_index =
+        static_cast<int32_t>(metadata.block_to_tensor[block_index]);
+    const int32_t global_tensor_index = metadata.tensor_indices[tensor_index];
+    const int64_t begin = static_cast<int64_t>(metadata.block_to_chunk[block_index]) *
+                          kChunkSize;
+    const int64_t end = metadata.numel_for_tensor[tensor_index];
+
+    const T* inputs[Depth];
+    T* output = const_cast<T*>(static_cast<const T*>(
+        metadata.addresses[OutputIndex][tensor_index]));
+#pragma unroll
+    for (int depth = 0; depth < Depth; ++depth) {
+        inputs[depth] = static_cast<const T*>(
+            metadata.addresses[depth][tensor_index]);
+    }
+
+    const int64_t count = end - begin;
+    bool aligned = (count % kILP == 0) && (kChunkSize % kILP == 0);
+#pragma unroll
+    for (int depth = 0; depth < Depth; ++depth) {
+        aligned = aligned && is_aligned(inputs[depth] + begin);
+    }
+    aligned = aligned && is_aligned(output + begin);
+
+    if (aligned) {
+        alignas(kILP * sizeof(T)) T packed[Depth][kILP];
+        for (int64_t vector_index = static_cast<int64_t>(threadIdx.x);
+             vector_index * kILP < count &&
+                 vector_index * kILP < kChunkSize;
+             vector_index += static_cast<int64_t>(blockDim.x)) {
+#pragma unroll
+            for (int depth = 0; depth < Depth; ++depth) {
+                load_store(packed[depth], inputs[depth] + begin,
+                           0, vector_index);
+            }
+#pragma unroll
+            for (int lane = 0; lane < kILP; ++lane) {
+                M values[Depth];
+#pragma unroll
+                for (int depth = 0; depth < Depth; ++depth) {
+                    values[depth] = static_cast<M>(packed[depth][lane]);
+                }
+                packed[OutputIndex][lane] =
+                    static_cast<T>(op(values, global_tensor_index));
+            }
+            load_store(output + begin, packed[OutputIndex],
+                       vector_index, 0);
+        }
+    } else {
+        for (int64_t i_start = 0; i_start < count && i_start < kChunkSize;
+             i_start += static_cast<int64_t>(blockDim.x) * kILP) {
+#pragma unroll
+            for (int lane = 0; lane < kILP; ++lane) {
+                const int64_t index = i_start + threadIdx.x +
+                                      static_cast<int64_t>(lane) * blockDim.x;
+                if (index >= count) continue;
+                M values[Depth];
+#pragma unroll
+                for (int depth = 0; depth < Depth; ++depth) {
+                    values[depth] = static_cast<M>(inputs[depth][begin + index]);
+                }
+                output[begin + index] =
+                    static_cast<T>(op(values, global_tensor_index));
+            }
+        }
+    }
+}
+
+template <bool HasScalarList, bool HasTensorIndex, int Depth, int OutputIndex,
           typename T, typename M, typename Op>
 void launch_impl(const std::array<const std::vector<Tensor>*, Depth>& lists,
                 const std::vector<M>* scalar_values,
@@ -398,6 +476,9 @@ void launch_impl(const std::array<const std::vector<Tensor>*, Depth>& lists,
                             (*scalar_values)[tensor_index];
                         metadata.scalar_value_kind = 2;
                     }
+                } else if constexpr (HasTensorIndex) {
+                    metadata.tensor_indices[tensor_slots] =
+                        static_cast<int32_t>(tensor_index);
                 }
                 ++tensor_slots;
             }
@@ -421,11 +502,16 @@ void launch_impl(const std::array<const std::vector<Tensor>*, Depth>& lists,
         }
 
         if (block_count == 0) {
+            if (tensor_index == tensor_count) break;
             TP_THROW(ValueError, std::string(op_name) +
                 ": unable to construct a CUDA foreach launch");
         }
         if constexpr (HasScalarList) {
             multi_tensor_scalar_list_kernel<Depth, OutputIndex, T, M, Op><<<
+                static_cast<unsigned int>(block_count), kBlockSize, 0, stream>>>(
+                    metadata, op);
+        } else if constexpr (HasTensorIndex) {
+            multi_tensor_indexed_kernel<Depth, OutputIndex, T, M, Op><<<
                 static_cast<unsigned int>(block_count), kBlockSize, 0, stream>>>(
                     metadata, op);
         } else {
@@ -440,7 +526,7 @@ void launch_impl(const std::array<const std::vector<Tensor>*, Depth>& lists,
 template <int Depth, int OutputIndex, typename T, typename M, typename Op>
 void launch(const std::array<const std::vector<Tensor>*, Depth>& lists,
             Op op, const char* op_name) {
-    launch_impl<false, Depth, OutputIndex, T, M, Op>(
+    launch_impl<false, false, Depth, OutputIndex, T, M, Op>(
         lists, nullptr, op, op_name);
 }
 
@@ -448,8 +534,16 @@ template <int Depth, int OutputIndex, typename T, typename M, typename Op>
 void launch_scalar_list(
         const std::array<const std::vector<Tensor>*, Depth>& lists,
         const std::vector<M>& scalar_values, Op op, const char* op_name) {
-    launch_impl<true, Depth, OutputIndex, T, M, Op>(
+    launch_impl<true, false, Depth, OutputIndex, T, M, Op>(
         lists, &scalar_values, op, op_name);
+}
+
+template <int Depth, int OutputIndex, typename T, typename M, typename Op>
+void launch_indexed(
+        const std::array<const std::vector<Tensor>*, Depth>& lists,
+        Op op, const char* op_name) {
+    launch_impl<false, true, Depth, OutputIndex, T, M, Op>(
+        lists, nullptr, op, op_name);
 }
 
 template <typename M>
@@ -730,6 +824,72 @@ struct BinaryLerpScalarList {
             : values[1] - (values[1] - values[0]) * (M(1) - scalar);
     }
 };
+template <typename M>
+struct TernaryLerpList {
+    __device__ M operator()(M* values) const {
+        const M weight = values[2];
+        return (weight > M(-0.5) && weight < M(0.5))
+            ? values[0] + weight * (values[1] - values[0])
+            : values[1] - (values[1] - values[0]) * (M(1) - weight);
+    }
+};
+
+// Device-pointer zero-sync ternary functors: stride == 0 handles a 0-D scalar
+// tensor, while stride == scalars.stride(0) handles a 1-D per-tensor scalar
+// tensor directly on device without host synchronization.
+template <typename S, typename M>
+struct TernaryAddcmulTensor {
+    const S* scalars = nullptr;
+    int64_t stride = 0;
+    __device__ M operator()(M* values, int32_t global_tensor_index) const {
+        const M scalar = static_cast<M>(
+            scalars[static_cast<int64_t>(global_tensor_index) * stride]);
+        if (scalar == M(1)) {
+            return fma(values[1], values[2], values[0]);
+        }
+        return fma(scalar, values[1] * values[2], values[0]);
+    }
+};
+template <typename S, typename M>
+struct TernaryAddcdivTensor {
+    const S* scalars = nullptr;
+    int64_t stride = 0;
+    __device__ M operator()(M* values, int32_t global_tensor_index) const {
+        const M scalar = static_cast<M>(
+            scalars[static_cast<int64_t>(global_tensor_index) * stride]);
+        const M quotient = values[1] / values[2];
+        if (scalar == M(1)) {
+            return values[0] + quotient;
+        }
+        return fma(scalar, quotient, values[0]);
+    }
+};
+
+template <typename F>
+bool dispatch_scalar_dtype(DType dtype, F&& fn) {
+    switch (dtype) {
+        case DType::Float16:
+            fn.template operator()<Half>();
+            return true;
+        case DType::BFloat16:
+            fn.template operator()<BFloat16>();
+            return true;
+        case DType::Float32:
+            fn.template operator()<float>();
+            return true;
+        case DType::Float64:
+            fn.template operator()<double>();
+            return true;
+        case DType::Int64:
+            fn.template operator()<int64_t>();
+            return true;
+        case DType::Int32:
+            fn.template operator()<int32_t>();
+            return true;
+        default:
+            return false;
+    }
+}
 
 } // namespace foreach_mta
 } // namespace cuda

@@ -275,30 +275,40 @@ def semi_sparse_scaled_mm(
     args: tuple[Any, ...] = (),
     kwargs: dict[str, Any] | None = None,
 ) -> Any:
+    import tensorplay
+
     del func, types
-    values = list(args)
-    if len(values) < 7:
-        names = (
-            "self",
-            "other",
-            "self_scale",
-            "other_scale",
-            "bias",
-            "scale_result",
-            "out_dtype",
+    left = _value_at(args, kwargs, 0, "self", "input")
+    right = _value_at(args, kwargs, 1, "mat2", "other")
+    left_scale = _value_at(args, kwargs, 2, "scale_a", "self_scale")
+    right_scale = _value_at(args, kwargs, 3, "scale_b", "other_scale")
+    bias = _value_at(args, kwargs, 4, "bias", default=None)
+    result_scale = _value_at(args, kwargs, 5, "scale_result", "result_scale", default=None)
+    out_dtype = _value_at(args, kwargs, 6, "out_dtype", default=None)
+    if left is None or right is None or left_scale is None or right_scale is None:
+        raise ValueError(
+            "scaled matrix multiplication requires self, mat2, scale_a, and scale_b"
         )
-        values.extend(
-            _value_at(args, kwargs, index, names[index])
-            for index in range(len(values), len(names))
-        )
-    if len(values) < 7:
-        raise ValueError("scaled matrix multiplication requires seven arguments")
-    left, right, left_scale, right_scale, bias, result_scale, out_dtype = values[:7]
-    del bias, result_scale
     if not _is_semi(left):
         raise TypeError("the first operand must be semi-structured")
-    result = left._mm(right)
-    result = result * left_scale * right_scale
+    if left.dtype in (
+        tensorplay.float8_e4m3fn,
+        tensorplay.float8_e5m2,
+        tensorplay.float16,
+        tensorplay.bfloat16,
+    ):
+        result = left._mm(right, out_dtype=tensorplay.float32)
+    else:
+        result = left._mm(right).to(dtype=tensorplay.float32)
+
+    def _as_fp32(val: Any) -> Any:
+        return val.to(dtype=tensorplay.float32) if hasattr(val, "to") else val
+
+    result = result * _as_fp32(left_scale) * _as_fp32(right_scale)
+    if bias is not None:
+        result = result + _as_fp32(bias)
+    if result_scale is not None:
+        result = result * _as_fp32(result_scale)
     return result if out_dtype is None else result.to(dtype=out_dtype)
 
 

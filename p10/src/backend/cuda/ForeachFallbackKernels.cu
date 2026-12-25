@@ -176,7 +176,7 @@ std::vector<Tensor> foreach_map_pair_scalars_inplace(
     return self;
 }
 
-#define DEFINE_FOREACH_ADD_SUB(NAME, METHOD) \
+#define DEFINE_FOREACH_ADD_SUB(NAME, METHOD, FUNCTOR) \
 std::vector<Tensor> foreach_##NAME##_scalar_cuda(const std::vector<Tensor>& self, const Scalar& scalar) { \
     return foreach_map(self, [&](const Tensor& value) { return value.METHOD(scalar); }); \
 } \
@@ -187,6 +187,19 @@ std::vector<Tensor> foreach_##NAME##_scalar_list_cuda(const std::vector<Tensor>&
     return foreach_map_scalars(self, scalars, [&](const Tensor& value, const Scalar& scalar) { return value.METHOD(scalar); }); \
 } \
 std::vector<Tensor> foreach_##NAME##_tensor_cuda(const std::vector<Tensor>& self, const Tensor& other, const Scalar& alpha) { \
+    if (foreach_tensor_scalar_mta_ready(self, other)) { \
+        std::vector<Tensor> out; \
+        out.reserve(self.size()); \
+        for (const Tensor& value : self) out.push_back(Tensor::empty_like(value)); \
+        const bool launched = foreach_mta::dispatch_dtype( \
+            self[0].dtype(), [&]<typename T, typename M>() { \
+                foreach_mta::launch<2, 1, T, M>( \
+                    std::array<const std::vector<Tensor>*, 2>{&self, &out}, \
+                    FUNCTOR<T, M>{other.data_ptr<T>(), alpha.to<M>()}, \
+                    "_foreach_" #NAME ".Tensor.cuda"); \
+            }); \
+        if (launched) return out; \
+    } \
     return foreach_map(self, [&](const Tensor& value) { return value.METHOD(other, alpha); }); \
 } \
 void foreach_##NAME##_scalar_inplace_cuda(std::vector<Tensor> self, const Scalar& scalar) { \
@@ -199,10 +212,23 @@ void foreach_##NAME##_scalar_list_inplace_cuda(std::vector<Tensor> self, const s
     foreach_map_scalars_inplace(self, scalars, [&](Tensor& value, const Scalar& scalar) { value.METHOD##_(scalar); }); \
 } \
 void foreach_##NAME##_tensor_inplace_cuda(std::vector<Tensor> self, const Tensor& other, const Scalar& alpha) { \
+    if (foreach_tensor_scalar_mta_ready(self, other)) { \
+        const bool launched = foreach_mta::dispatch_dtype( \
+            self[0].dtype(), [&]<typename T, typename M>() { \
+                foreach_mta::launch<1, 0, T, M>( \
+                    std::array<const std::vector<Tensor>*, 1>{&self}, \
+                    FUNCTOR<T, M>{other.data_ptr<T>(), alpha.to<M>()}, \
+                    "_foreach_" #NAME "_.Tensor.cuda"); \
+            }); \
+        if (launched) { \
+            foreach_bump_versions(self); \
+            return; \
+        } \
+    } \
     foreach_map_inplace(self, [&](Tensor& value) { value.METHOD##_(other, alpha); }); \
 }
 
-DEFINE_FOREACH_ADD_SUB(sub, sub)
+DEFINE_FOREACH_ADD_SUB(sub, sub, foreach_mta::BinarySubTensor)
 #undef DEFINE_FOREACH_ADD_SUB
 
 std::vector<Tensor> foreach_add_scalar_cuda(const std::vector<Tensor>& self, const Scalar& scalar) {
@@ -215,6 +241,20 @@ std::vector<Tensor> foreach_add_scalar_list_cuda(const std::vector<Tensor>& self
     return foreach_map_scalars(self, scalars, [&](const Tensor& value, Scalar scalar) { return value.add(scalar); });
 }
 std::vector<Tensor> foreach_add_tensor_cuda(const std::vector<Tensor>& self, const Tensor& other, const Scalar& alpha) {
+    if (foreach_tensor_scalar_mta_ready(self, other)) {
+        std::vector<Tensor> out;
+        out.reserve(self.size());
+        for (const Tensor& value : self) out.push_back(Tensor::empty_like(value));
+        const bool launched = foreach_mta::dispatch_dtype(
+            self[0].dtype(), [&]<typename T, typename M>() {
+                foreach_mta::launch<2, 1, T, M>(
+                    std::array<const std::vector<Tensor>*, 2>{&self, &out},
+                    foreach_mta::BinaryAddTensor<T, M>{
+                        other.data_ptr<T>(), alpha.to<M>()},
+                    "_foreach_add.Tensor.cuda");
+            });
+        if (launched) return out;
+    }
     return foreach_map(self, [&](const Tensor& value) { return value.add(other, alpha); });
 }
 void foreach_add_scalar_inplace_cuda(std::vector<Tensor> self, const Scalar& scalar) {
@@ -227,6 +267,20 @@ void foreach_add_scalar_list_inplace_cuda(std::vector<Tensor> self, const std::v
     foreach_map_scalars_inplace(self, scalars, [&](Tensor& value, Scalar scalar) { value.add_(scalar); });
 }
 void foreach_add_tensor_inplace_cuda(std::vector<Tensor> self, const Tensor& other, const Scalar& alpha) {
+    if (foreach_tensor_scalar_mta_ready(self, other)) {
+        const bool launched = foreach_mta::dispatch_dtype(
+            self[0].dtype(), [&]<typename T, typename M>() {
+                foreach_mta::launch<1, 0, T, M>(
+                    std::array<const std::vector<Tensor>*, 1>{&self},
+                    foreach_mta::BinaryAddTensor<T, M>{
+                        other.data_ptr<T>(), alpha.to<M>()},
+                    "_foreach_add_.Tensor.cuda");
+            });
+        if (launched) {
+            foreach_bump_versions(self);
+            return;
+        }
+    }
     foreach_map_inplace(self, [&](Tensor& value) { value.add_(other, alpha); });
 }
 
@@ -340,15 +394,114 @@ void foreach_addcmul_scalar_list_inplace_cuda(
             x.addcmul_(a, b, value);
         });
 }
+namespace {
+
+bool foreach_ternary_tensor_scalar_mta_ready(
+        const std::vector<Tensor>& self,
+        const std::vector<Tensor>& tensor1,
+        const std::vector<Tensor>& tensor2,
+        const Tensor& scalars,
+        int64_t* stride_out) {
+    if (self.empty() || !foreach_mta::eligible_ternary(self, tensor1, tensor2) ||
+        !scalars.defined() || scalars.is_sparse() ||
+        scalars.device() != self.front().device()) {
+        return false;
+    }
+    if (scalars.dim() == 0 && scalars.numel() == 1) {
+        *stride_out = 0;
+        return true;
+    }
+    if (scalars.dim() == 1 &&
+        static_cast<size_t>(scalars.size(0)) == self.size()) {
+        *stride_out = scalars.stride(0);
+        return true;
+    }
+    return false;
+}
+
+std::vector<Scalar> unpack_host_scalars(const Tensor& scalars, size_t count) {
+    if (scalars.dim() == 0 && scalars.numel() == 1) {
+        return std::vector<Scalar>(count, scalars.item());
+    }
+    if (scalars.dim() == 1 && static_cast<size_t>(scalars.size(0)) == count) {
+        Tensor cpu_s = scalars.device().is_cpu()
+                           ? scalars.contiguous()
+                           : scalars.to(Device(DeviceType::CPU)).contiguous();
+        std::vector<Scalar> vals;
+        vals.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            vals.push_back(cpu_s.select(0, static_cast<int64_t>(i)).item());
+        }
+        return vals;
+    }
+    TP_THROW(ValueError,
+             "foreach ternary tensor scalars must be 0-D or 1-D matching list length");
+}
+
+}  // namespace
+
 std::vector<Tensor> foreach_addcmul_tensor_cuda(
         const std::vector<Tensor>& self, const std::vector<Tensor>& tensor1,
         const std::vector<Tensor>& tensor2, const Tensor& scalars) {
-    return foreach_addcmul_scalar_cuda(self, tensor1, tensor2, scalars.item());
+    int64_t scalar_stride = 0;
+    if (foreach_ternary_tensor_scalar_mta_ready(
+            self, tensor1, tensor2, scalars, &scalar_stride)) {
+        std::vector<Tensor> out;
+        out.reserve(self.size());
+        for (const Tensor& value : self) out.push_back(Tensor::empty_like(value));
+        bool launched = false;
+        foreach_mta::dispatch_dtype(
+            self[0].dtype(), [&]<typename T, typename M>() {
+                launched = foreach_mta::dispatch_scalar_dtype(
+                    scalars.dtype(), [&]<typename S>() {
+                        foreach_mta::launch_indexed<4, 3, T, M>(
+                            std::array<const std::vector<Tensor>*, 4>{
+                                &self, &tensor1, &tensor2, &out},
+                            foreach_mta::TernaryAddcmulTensor<S, M>{
+                                scalars.data_ptr<S>(), scalar_stride},
+                            "_foreach_addcmul.Tensor.cuda");
+                    });
+            });
+        if (launched) return out;
+    }
+    if (scalars.defined() && scalars.dim() == 1) {
+        return foreach_addcmul_scalar_list_mta_ret_cuda(
+            self, tensor1, tensor2, unpack_host_scalars(scalars, self.size()));
+    }
+    return foreach_addcmul_scalar_mta_ret_cuda(self, tensor1, tensor2, scalars.item());
 }
 void foreach_addcmul_tensor_inplace_cuda(
         std::vector<Tensor> self, const std::vector<Tensor>& tensor1,
         const std::vector<Tensor>& tensor2, const Tensor& scalars) {
-    foreach_addcmul_scalar_inplace_cuda(std::move(self), tensor1, tensor2, scalars.item());
+    int64_t scalar_stride = 0;
+    if (foreach_ternary_tensor_scalar_mta_ready(
+            self, tensor1, tensor2, scalars, &scalar_stride)) {
+        bool launched = false;
+        foreach_mta::dispatch_dtype(
+            self[0].dtype(), [&]<typename T, typename M>() {
+                launched = foreach_mta::dispatch_scalar_dtype(
+                    scalars.dtype(), [&]<typename S>() {
+                        foreach_mta::launch_indexed<3, 0, T, M>(
+                            std::array<const std::vector<Tensor>*, 3>{
+                                &self, &tensor1, &tensor2},
+                            foreach_mta::TernaryAddcmulTensor<S, M>{
+                                scalars.data_ptr<S>(), scalar_stride},
+                            "_foreach_addcmul_.Tensor.cuda");
+                    });
+            });
+        if (launched) {
+            foreach_bump_versions(self);
+            return;
+        }
+    }
+    if (scalars.defined() && scalars.dim() == 1) {
+        foreach_addcmul_scalar_list_mta_inplace_cuda(
+            std::move(self), tensor1, tensor2,
+            unpack_host_scalars(scalars, self.size()));
+        return;
+    }
+    foreach_addcmul_scalar_mta_inplace_cuda(
+        std::move(self), tensor1, tensor2, scalars.item());
 }
 
 std::vector<Tensor> foreach_addcdiv_scalar_list_cuda(
@@ -370,12 +523,65 @@ void foreach_addcdiv_scalar_list_inplace_cuda(
 std::vector<Tensor> foreach_addcdiv_tensor_cuda(
         const std::vector<Tensor>& self, const std::vector<Tensor>& tensor1,
         const std::vector<Tensor>& tensor2, const Tensor& scalars) {
-    return foreach_addcdiv_scalar_cuda(self, tensor1, tensor2, scalars.item());
+    int64_t scalar_stride = 0;
+    if (foreach_ternary_tensor_scalar_mta_ready(
+            self, tensor1, tensor2, scalars, &scalar_stride)) {
+        std::vector<Tensor> out;
+        out.reserve(self.size());
+        for (const Tensor& value : self) out.push_back(Tensor::empty_like(value));
+        bool launched = false;
+        foreach_mta::dispatch_dtype(
+            self[0].dtype(), [&]<typename T, typename M>() {
+                launched = foreach_mta::dispatch_scalar_dtype(
+                    scalars.dtype(), [&]<typename S>() {
+                        foreach_mta::launch_indexed<4, 3, T, M>(
+                            std::array<const std::vector<Tensor>*, 4>{
+                                &self, &tensor1, &tensor2, &out},
+                            foreach_mta::TernaryAddcdivTensor<S, M>{
+                                scalars.data_ptr<S>(), scalar_stride},
+                            "_foreach_addcdiv.Tensor.cuda");
+                    });
+            });
+        if (launched) return out;
+    }
+    if (scalars.defined() && scalars.dim() == 1) {
+        return foreach_addcdiv_scalar_list_mta_ret_cuda(
+            self, tensor1, tensor2, unpack_host_scalars(scalars, self.size()));
+    }
+    return foreach_addcdiv_scalar_mta_ret_cuda(self, tensor1, tensor2, scalars.item());
 }
 void foreach_addcdiv_tensor_inplace_cuda(
         std::vector<Tensor> self, const std::vector<Tensor>& tensor1,
         const std::vector<Tensor>& tensor2, const Tensor& scalars) {
-    foreach_addcdiv_scalar_inplace_cuda(std::move(self), tensor1, tensor2, scalars.item());
+    int64_t scalar_stride = 0;
+    if (foreach_ternary_tensor_scalar_mta_ready(
+            self, tensor1, tensor2, scalars, &scalar_stride)) {
+        bool launched = false;
+        foreach_mta::dispatch_dtype(
+            self[0].dtype(), [&]<typename T, typename M>() {
+                launched = foreach_mta::dispatch_scalar_dtype(
+                    scalars.dtype(), [&]<typename S>() {
+                        foreach_mta::launch_indexed<3, 0, T, M>(
+                            std::array<const std::vector<Tensor>*, 3>{
+                                &self, &tensor1, &tensor2},
+                            foreach_mta::TernaryAddcdivTensor<S, M>{
+                                scalars.data_ptr<S>(), scalar_stride},
+                            "_foreach_addcdiv_.Tensor.cuda");
+                    });
+            });
+        if (launched) {
+            foreach_bump_versions(self);
+            return;
+        }
+    }
+    if (scalars.defined() && scalars.dim() == 1) {
+        foreach_addcdiv_scalar_list_mta_inplace_cuda(
+            std::move(self), tensor1, tensor2,
+            unpack_host_scalars(scalars, self.size()));
+        return;
+    }
+    foreach_addcdiv_scalar_mta_inplace_cuda(
+        std::move(self), tensor1, tensor2, scalars.item());
 }
 
 std::vector<Tensor> foreach_lerp_scalar_cuda(const std::vector<Tensor>& self, const std::vector<Tensor>& end, const Scalar& weight) {

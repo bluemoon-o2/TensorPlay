@@ -8,6 +8,7 @@
 #include "Exception.h"
 #include "CUDARuntime.h"
 #include "Atomic.cuh"
+#include "BFloat16.h"
 #include "Half.h"
 #include "tensorplay/ops/TPXOpsGenerated.h"
 #include <cuda_runtime.h>
@@ -27,26 +28,34 @@ inline int64_t ceil_div_blocks(int64_t n, int64_t threads) {
     return blocks > 65535 ? 65535 : blocks;
 }
 
-template <typename T>
-__device__ inline T iou_single_cuda(const T* a, const T* b) {
-    const T ix1 = max(a[0], b[0]);
-    const T iy1 = max(a[1], b[1]);
-    const T ix2 = min(a[2], b[2]);
-    const T iy2 = min(a[3], b[3]);
-    const T iw = max(ix2 - ix1, T(0));
-    const T ih = max(iy2 - iy1, T(0));
-    const T inter = iw * ih;
-    const T area_a = (a[2] - a[0]) * (a[3] - a[1]);
-    const T area_b = (b[2] - b[0]) * (b[3] - b[1]);
-    const T uni = area_a + area_b - inter;
-    return uni > T(0) ? inter / uni : T(0);
+template <typename storage_t, typename acc_t>
+__device__ inline acc_t iou_single_cuda(const storage_t* a, const storage_t* b) {
+    const acc_t ax1 = static_cast<acc_t>(a[0]);
+    const acc_t ay1 = static_cast<acc_t>(a[1]);
+    const acc_t ax2 = static_cast<acc_t>(a[2]);
+    const acc_t ay2 = static_cast<acc_t>(a[3]);
+    const acc_t bx1 = static_cast<acc_t>(b[0]);
+    const acc_t by1 = static_cast<acc_t>(b[1]);
+    const acc_t bx2 = static_cast<acc_t>(b[2]);
+    const acc_t by2 = static_cast<acc_t>(b[3]);
+    const acc_t ix1 = max(ax1, bx1);
+    const acc_t iy1 = max(ay1, by1);
+    const acc_t ix2 = min(ax2, bx2);
+    const acc_t iy2 = min(ay2, by2);
+    const acc_t iw = max(ix2 - ix1, acc_t(0));
+    const acc_t ih = max(iy2 - iy1, acc_t(0));
+    const acc_t inter = iw * ih;
+    const acc_t area_a = (ax2 - ax1) * (ay2 - ay1);
+    const acc_t area_b = (bx2 - bx1) * (by2 - by1);
+    const acc_t uni = area_a + area_b - inter;
+    return uni > acc_t(0) ? inter / uni : acc_t(0);
 }
 
-template <typename T>
+template <typename storage_t, typename acc_t>
 __global__ void nms_suppression_mask_kernel(
         const int64_t n,
-        const T* __restrict__ sorted_boxes,
-        const float iou_threshold,
+        const storage_t* __restrict__ sorted_boxes,
+        const acc_t iou_threshold,
         uint64_t* __restrict__ mask,
         const int64_t words_per_row) {
     const int64_t total = n * words_per_row;
@@ -55,7 +64,7 @@ __global__ void nms_suppression_mask_kernel(
         const int64_t i = index / words_per_row;
         const int64_t word = index % words_per_row;
         uint64_t bits = 0;
-        const T* bi = sorted_boxes + i * 4;
+        const storage_t* bi = sorted_boxes + i * 4;
         const int64_t j_begin = word * 64;
         const int64_t j_end = min(j_begin + 64, n);
         // The walk only reads entries past the current row, so the words that
@@ -65,7 +74,7 @@ __global__ void nms_suppression_mask_kernel(
             continue;
         }
         for (int64_t j = max(j_begin, i + 1); j < j_end; ++j) {
-            if (iou_single_cuda(bi, sorted_boxes + j * 4) > T(iou_threshold)) {
+            if (iou_single_cuda<storage_t, acc_t>(bi, sorted_boxes + j * 4) > iou_threshold) {
                 bits |= (uint64_t(1) << (j - j_begin));
             }
         }
@@ -83,18 +92,19 @@ __global__ void gather_rows_kernel(const T* __restrict__ src,
     dst[index] = src[rows[index / 4] * 4 + index % 4];
 }
 
-template <typename T>
+template <typename storage_t, typename acc_t>
 __global__ void box_iou_kernel(
         const int64_t n1, const int64_t n2,
-        const T* __restrict__ boxes1,
-        const T* __restrict__ boxes2,
-        T* __restrict__ out) {
+        const storage_t* __restrict__ boxes1,
+        const storage_t* __restrict__ boxes2,
+        storage_t* __restrict__ out) {
     const int64_t total = n1 * n2;
     for (int64_t index = blockIdx.x * blockDim.x + threadIdx.x; index < total;
          index += blockDim.x * gridDim.x) {
         const int64_t i = index / n2;
         const int64_t j = index % n2;
-        out[index] = iou_single_cuda(boxes1 + i * 4, boxes2 + j * 4);
+        out[index] = static_cast<storage_t>(
+            iou_single_cuda<storage_t, acc_t>(boxes1 + i * 4, boxes2 + j * 4));
     }
 }
 
@@ -119,39 +129,58 @@ Tensor nms_cuda(const Tensor& boxes, const Tensor& scores, double iou_threshold)
     if (bc.dtype() != sc.dtype()) {
         TP_THROW(RuntimeError, "nms: boxes and scores must have the same dtype");
     }
-    const bool is_f32 = bc.dtype() == DType::Float32;
+    if (bc.dtype() != DType::Float32 && bc.dtype() != DType::Float64 &&
+        bc.dtype() != DType::Float16 && bc.dtype() != DType::BFloat16) {
+        TP_THROW(TypeError, "nms: unsupported dtype");
+    }
     const auto ranked = tpx::ops::sort(sc, /*stable=*/true, /*dim=*/0,
                                        /*descending=*/true);
     const Tensor order = std::get<1>(ranked);
     Tensor sorted_boxes = Tensor::empty({n, 4}, bc.dtype(), bc.device());
-    {
-        dim3 block(kThreads);
-        dim3 grid_dim(ceil_div_blocks(n * 4, kThreads));
-        auto stream = getCurrentCUDAStream().stream();
-        if (is_f32) {
-            gather_rows_kernel<float><<<grid_dim, block, 0, stream>>>(
-                bc.data_ptr<float>(), order.data_ptr<int64_t>(),
-                sorted_boxes.data_ptr<float>(), n);
-        } else {
-            gather_rows_kernel<double><<<grid_dim, block, 0, stream>>>(
-                bc.data_ptr<double>(), order.data_ptr<int64_t>(),
-                sorted_boxes.data_ptr<double>(), n);
-        }
-    }
     const int64_t words_per_row = (n + 63) / 64;
     Tensor mask = Tensor::empty({n * words_per_row}, DType::Int64, bc.device());
     {
-        const int64_t total = n * words_per_row;
+        auto stream_handle = getCurrentCUDAStream().stream();
         dim3 block(kThreads);
-        dim3 grid_dim(ceil_div_blocks(total, kThreads));
-        if (bc.dtype() == DType::Float32) {
-            nms_suppression_mask_kernel<float><<<grid_dim, block, 0, getCurrentCUDAStream().stream()>>>(
-                n, sorted_boxes.data_ptr<float>(), static_cast<float>(iou_threshold),
-                reinterpret_cast<uint64_t*>(mask.data_ptr<int64_t>()), words_per_row);
-        } else {
-            nms_suppression_mask_kernel<double><<<grid_dim, block, 0, getCurrentCUDAStream().stream()>>>(
-                n, sorted_boxes.data_ptr<double>(), iou_threshold,
-                reinterpret_cast<uint64_t*>(mask.data_ptr<int64_t>()), words_per_row);
+        dim3 gather_grid(ceil_div_blocks(n * 4, kThreads));
+        const int64_t total = n * words_per_row;
+        dim3 mask_grid(ceil_div_blocks(total, kThreads));
+        auto* mask_ptr = reinterpret_cast<uint64_t*>(mask.data_ptr<int64_t>());
+        switch (bc.dtype()) {
+            case DType::Float32:
+                gather_rows_kernel<float><<<gather_grid, block, 0, stream_handle>>>(
+                    bc.data_ptr<float>(), order.data_ptr<int64_t>(),
+                    sorted_boxes.data_ptr<float>(), n);
+                nms_suppression_mask_kernel<float, float><<<mask_grid, block, 0, stream_handle>>>(
+                    n, sorted_boxes.data_ptr<float>(), static_cast<float>(iou_threshold),
+                    mask_ptr, words_per_row);
+                break;
+            case DType::Float64:
+                gather_rows_kernel<double><<<gather_grid, block, 0, stream_handle>>>(
+                    bc.data_ptr<double>(), order.data_ptr<int64_t>(),
+                    sorted_boxes.data_ptr<double>(), n);
+                nms_suppression_mask_kernel<double, double><<<mask_grid, block, 0, stream_handle>>>(
+                    n, sorted_boxes.data_ptr<double>(), iou_threshold,
+                    mask_ptr, words_per_row);
+                break;
+            case DType::Float16:
+                gather_rows_kernel<Half><<<gather_grid, block, 0, stream_handle>>>(
+                    bc.data_ptr<Half>(), order.data_ptr<int64_t>(),
+                    sorted_boxes.data_ptr<Half>(), n);
+                nms_suppression_mask_kernel<Half, float><<<mask_grid, block, 0, stream_handle>>>(
+                    n, sorted_boxes.data_ptr<Half>(), static_cast<float>(iou_threshold),
+                    mask_ptr, words_per_row);
+                break;
+            case DType::BFloat16:
+                gather_rows_kernel<BFloat16><<<gather_grid, block, 0, stream_handle>>>(
+                    bc.data_ptr<BFloat16>(), order.data_ptr<int64_t>(),
+                    sorted_boxes.data_ptr<BFloat16>(), n);
+                nms_suppression_mask_kernel<BFloat16, float><<<mask_grid, block, 0, stream_handle>>>(
+                    n, sorted_boxes.data_ptr<BFloat16>(), static_cast<float>(iou_threshold),
+                    mask_ptr, words_per_row);
+                break;
+            default:
+                TP_THROW(TypeError, "nms: unsupported dtype");
         }
     }
     // Greedy walk over the bitmask rows on the host (cheap: n^2/64 bit tests).
@@ -207,23 +236,40 @@ Tensor box_iou_cuda(const Tensor& boxes1, const Tensor& boxes2) {
         boxes2.dim() != 2 || boxes2.size(1) != 4) {
         TP_THROW(RuntimeError, "box_iou: boxes must be 2-D tensors of shape (N, 4)");
     }
+    if (boxes1.dtype() != boxes2.dtype()) {
+        TP_THROW(RuntimeError, "box_iou: boxes1 and boxes2 must have the same dtype");
+    }
     const Tensor a = boxes1.contiguous();
     const Tensor b = boxes2.contiguous();
     const int64_t n1 = a.size(0);
     const int64_t n2 = b.size(0);
     Tensor out = Tensor::empty({n1, n2}, a.dtype(), a.device());
     const int64_t total = n1 * n2;
-    if (total == 0) return out;
+    if (total == 0) {
+        if (a.dtype() != DType::Float32 && a.dtype() != DType::Float64 &&
+            a.dtype() != DType::Float16 && a.dtype() != DType::BFloat16) {
+            TP_THROW(TypeError, "box_iou: unsupported dtype");
+        }
+        return out;
+    }
     dim3 block(kThreads);
     dim3 grid_dim(ceil_div_blocks(total, kThreads));
     switch (a.dtype()) {
         case DType::Float32:
-            box_iou_kernel<float><<<grid_dim, block, 0, getCurrentCUDAStream().stream()>>>(
+            box_iou_kernel<float, float><<<grid_dim, block, 0, getCurrentCUDAStream().stream()>>>(
                 n1, n2, a.data_ptr<float>(), b.data_ptr<float>(), out.data_ptr<float>());
             break;
         case DType::Float64:
-            box_iou_kernel<double><<<grid_dim, block, 0, getCurrentCUDAStream().stream()>>>(
+            box_iou_kernel<double, double><<<grid_dim, block, 0, getCurrentCUDAStream().stream()>>>(
                 n1, n2, a.data_ptr<double>(), b.data_ptr<double>(), out.data_ptr<double>());
+            break;
+        case DType::Float16:
+            box_iou_kernel<Half, float><<<grid_dim, block, 0, getCurrentCUDAStream().stream()>>>(
+                n1, n2, a.data_ptr<Half>(), b.data_ptr<Half>(), out.data_ptr<Half>());
+            break;
+        case DType::BFloat16:
+            box_iou_kernel<BFloat16, float><<<grid_dim, block, 0, getCurrentCUDAStream().stream()>>>(
+                n1, n2, a.data_ptr<BFloat16>(), b.data_ptr<BFloat16>(), out.data_ptr<BFloat16>());
             break;
         default: TP_THROW(TypeError, "box_iou: unsupported dtype");
     }

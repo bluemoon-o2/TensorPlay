@@ -4,6 +4,7 @@
 #include "ForeachMultiTensor.cuh"
 
 #include <algorithm>
+#include <cmath>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -132,7 +133,21 @@ struct ForeachNormMetadata {
     int32_t max_chunks = 0;
 };
 
-template <typename T, typename M>
+enum class NormKind { L1, L2, LInf };
+
+template <typename M>
+__device__ __forceinline__ M norm_abs_val(M x) {
+    return std::is_same_v<M, float>
+        ? static_cast<M>(fabsf(static_cast<float>(x)))
+        : static_cast<M>(fabs(static_cast<double>(x)));
+}
+
+template <typename M>
+__device__ __forceinline__ M norm_max_propagate_nan(M a, M b) {
+    return (::isnan(a) || ::isnan(b)) ? (a + b) : (a > b ? a : b);
+}
+
+template <NormKind Kind, typename T, typename M>
 __global__ void foreach_norm_partial_kernel(
         ForeachNormMetadata<T, M> metadata) {
     const int32_t tensor = static_cast<int32_t>(blockIdx.x);
@@ -147,11 +162,6 @@ __global__ void foreach_norm_partial_kernel(
 
     M value = M(0);
     const T* input = metadata.inputs[tensor];
-    // Packed fast path: four contiguous elements per thread per round.  The
-    // chunk size and chunk starts are multiples of 4, so a tensor whose length
-    // is a multiple of 4 and whose base is aligned keeps every chunk aligned
-    // too; other tensors fall back to the scalar walk.  Half-precision rows
-    // otherwise pay four times the load instructions per byte moved.
     if (count % foreach_mta::kILP == 0 &&
         foreach_mta::is_aligned(input + begin)) {
         using Vec = foreach_mta::AlignedVec<T>;
@@ -162,13 +172,25 @@ __global__ void foreach_norm_partial_kernel(
 #pragma unroll
             for (int lane = 0; lane < foreach_mta::kILP; ++lane) {
                 const M x = static_cast<M>(quad.values[lane]);
-                value += x * x;
+                if constexpr (Kind == NormKind::L1) {
+                    value += norm_abs_val(x);
+                } else if constexpr (Kind == NormKind::L2) {
+                    value += x * x;
+                } else {
+                    value = norm_max_propagate_nan(value, norm_abs_val(x));
+                }
             }
         }
     } else {
         for (int64_t i = begin + threadIdx.x; i < end; i += blockDim.x) {
             const M x = static_cast<M>(input[i]);
-            value += x * x;
+            if constexpr (Kind == NormKind::L1) {
+                value += norm_abs_val(x);
+            } else if constexpr (Kind == NormKind::L2) {
+                value += x * x;
+            } else {
+                value = norm_max_propagate_nan(value, norm_abs_val(x));
+            }
         }
     }
 
@@ -176,7 +198,14 @@ __global__ void foreach_norm_partial_kernel(
     values[threadIdx.x] = value;
     __syncthreads();
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) values[threadIdx.x] += values[threadIdx.x + stride];
+        if (threadIdx.x < stride) {
+            if constexpr (Kind == NormKind::LInf) {
+                values[threadIdx.x] = norm_max_propagate_nan(
+                    values[threadIdx.x], values[threadIdx.x + stride]);
+            } else {
+                values[threadIdx.x] += values[threadIdx.x + stride];
+            }
+        }
         __syncthreads();
     }
     if (threadIdx.x == 0) {
@@ -185,7 +214,7 @@ __global__ void foreach_norm_partial_kernel(
     }
 }
 
-template <typename T, typename M>
+template <NormKind Kind, typename T, typename M>
 __global__ void foreach_norm_finalize_kernel(
         ForeachNormMetadata<T, M> metadata) {
     const int32_t tensor = static_cast<int32_t>(blockIdx.x);
@@ -195,26 +224,41 @@ __global__ void foreach_norm_finalize_kernel(
     const int32_t chunks = static_cast<int32_t>(foreach_norm_chunk_count(count));
     M value = M(0);
     for (int32_t chunk = threadIdx.x; chunk < chunks; chunk += blockDim.x) {
-        value += metadata.partials[
+        const M partial = metadata.partials[
             static_cast<int64_t>(tensor) * metadata.max_chunks + chunk];
+        if constexpr (Kind == NormKind::LInf) {
+            value = norm_max_propagate_nan(value, partial);
+        } else {
+            value += partial;
+        }
     }
 
     __shared__ M values[kNormThreads];
     values[threadIdx.x] = value;
     __syncthreads();
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) values[threadIdx.x] += values[threadIdx.x + stride];
+        if (threadIdx.x < stride) {
+            if constexpr (Kind == NormKind::LInf) {
+                values[threadIdx.x] = norm_max_propagate_nan(
+                    values[threadIdx.x], values[threadIdx.x + stride]);
+            } else {
+                values[threadIdx.x] += values[threadIdx.x + stride];
+            }
+        }
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        const M result = std::is_same_v<M, float>
-            ? static_cast<M>(sqrtf(static_cast<float>(values[0])))
-            : static_cast<M>(::sqrt(static_cast<double>(values[0])));
+        M result = values[0];
+        if constexpr (Kind == NormKind::L2) {
+            result = std::is_same_v<M, float>
+                ? static_cast<M>(sqrtf(static_cast<float>(result)))
+                : static_cast<M>(::sqrt(static_cast<double>(result)));
+        }
         metadata.outputs[tensor][0] = static_cast<T>(result);
     }
 }
 
-template <typename T, typename M>
+template <NormKind Kind, typename T, typename M>
 void launch_foreach_norm(const std::vector<Tensor>& self,
                          std::vector<Tensor>& out) {
     const int64_t tensor_count = static_cast<int64_t>(self.size());
@@ -246,11 +290,11 @@ void launch_foreach_norm(const std::vector<Tensor>& self,
             metadata.numels[i] = self[base + i].numel();
         }
 
-        foreach_norm_partial_kernel<T, M><<<
+        foreach_norm_partial_kernel<Kind, T, M><<<
             dim3(static_cast<unsigned>(count), static_cast<unsigned>(max_chunks)),
             kNormThreads, 0, stream>>>(metadata);
         checkCuda(cudaGetLastError(), "foreach norm partial kernel launch");
-        foreach_norm_finalize_kernel<T, M><<<
+        foreach_norm_finalize_kernel<Kind, T, M><<<
             static_cast<unsigned>(count), kNormThreads, 0, stream>>>(metadata);
         checkCuda(cudaGetLastError(), "foreach norm finalize kernel launch");
     }
@@ -263,16 +307,19 @@ std::vector<Tensor> foreach_norm_cuda(const std::vector<Tensor>& self,
                                       std::optional<DType> dtype) {
     std::vector<Tensor> out;
     out.reserve(self.size());
-    // One pass decides both list eligibility and per-tensor fast-path
-    // suitability; walking the list twice cost measurable host time at
-    // optimizer-scale list lengths.
-    bool fast_l2 = !self.empty() && !dtype.has_value() && ord.toDouble() == 2.0;
-    if (fast_l2) {
+    const double p = ord.toDouble();
+    const bool is_l1 = (p == 1.0);
+    const bool is_l2 = (p == 2.0);
+    const bool is_linf = std::isinf(p) && p > 0.0;
+    bool fast_mta = !self.empty() && !dtype.has_value() &&
+                    (is_l1 || is_l2 || is_linf);
+    if (fast_mta) {
         const Tensor& first = self.front();
-        fast_l2 = first.defined() && !first.is_sparse() && first.is_contiguous() &&
-            foreach_mta::supported_dtype(first.dtype());
+        fast_mta = first.defined() && !first.is_sparse() &&
+                   first.is_contiguous() &&
+                   foreach_mta::supported_dtype(first.dtype());
     }
-    if (fast_l2) {
+    if (fast_mta) {
         const DType first_dtype = self.front().dtype();
         const Device first_device = self.front().device();
         for (const auto& value : self) {
@@ -280,23 +327,29 @@ std::vector<Tensor> foreach_norm_cuda(const std::vector<Tensor>& self,
                 value.dtype() != first_dtype || value.device() != first_device ||
                 value.requires_grad() || value.numel() == 0 ||
                 foreach_norm_chunk_count(value.numel()) > kNormMaxGridY) {
-                fast_l2 = false;
+                fast_mta = false;
                 break;
             }
         }
     }
-    if (fast_l2) {
+    if (fast_mta) {
         for (const auto& value : self) {
             out.push_back(Tensor::empty({}, value.dtype(), value.device()));
         }
         foreach_mta::dispatch_dtype(self[0].dtype(), [&]<typename T, typename M>() {
-            launch_foreach_norm<T, M>(self, out);
+            if (is_l1) {
+                launch_foreach_norm<NormKind::L1, T, M>(self, out);
+            } else if (is_l2) {
+                launch_foreach_norm<NormKind::L2, T, M>(self, out);
+            } else {
+                launch_foreach_norm<NormKind::LInf, T, M>(self, out);
+            }
         });
         return out;
     }
     for (const auto& value : self) {
         Tensor input = dtype.has_value() ? value.to(*dtype) : value;
-        out.push_back(input.norm(ord.toDouble()));
+        out.push_back(input.norm(p));
     }
     return out;
 }
@@ -475,65 +528,53 @@ void foreach_addcmul_scalar_out_cuda(const std::vector<Tensor>& self,
                                      const std::vector<Tensor>& tensor1,
                                      const std::vector<Tensor>& tensor2, const Scalar& value,
                                      std::vector<Tensor> out) {
-    std::vector<Tensor> result;
-    result.reserve(self.size());
-    for (size_t i = 0; i < self.size(); ++i)
-        result.push_back(self[i].addcmul(tensor1[i], tensor2[i], value));
-    copy_foreach_out_cuda(std::move(result), std::move(out), "_foreach_addcmul.Scalar_out");
+    copy_foreach_out_cuda(
+        foreach_addcmul_scalar_mta_ret_cuda(self, tensor1, tensor2, value),
+        std::move(out), "_foreach_addcmul.Scalar_out");
 }
 void foreach_addcmul_scalar_list_out_cuda(const std::vector<Tensor>& self,
                                           const std::vector<Tensor>& tensor1,
                                           const std::vector<Tensor>& tensor2,
                                           const std::vector<Scalar>& scalars,
                                           std::vector<Tensor> out) {
-    std::vector<Tensor> result;
-    result.reserve(self.size());
-    for (size_t i = 0; i < self.size(); ++i)
-        result.push_back(self[i].addcmul(tensor1[i], tensor2[i], scalars[i]));
-    copy_foreach_out_cuda(std::move(result), std::move(out), "_foreach_addcmul.ScalarList_out");
+    copy_foreach_out_cuda(
+        foreach_addcmul_scalar_list_mta_ret_cuda(self, tensor1, tensor2, scalars),
+        std::move(out), "_foreach_addcmul.ScalarList_out");
 }
 void foreach_addcmul_tensor_out_cuda(const std::vector<Tensor>& self,
                                      const std::vector<Tensor>& tensor1,
                                      const std::vector<Tensor>& tensor2,
                                      const Tensor& scalars,
                                      std::vector<Tensor> out) {
-    std::vector<Tensor> result;
-    result.reserve(self.size());
-    for (size_t i = 0; i < self.size(); ++i)
-        result.push_back(self[i].addcmul(tensor1[i], tensor2[i], scalars.item()));
-    copy_foreach_out_cuda(std::move(result), std::move(out), "_foreach_addcmul.Tensor_out");
+    copy_foreach_out_cuda(
+        foreach_addcmul_tensor_cuda(self, tensor1, tensor2, scalars),
+        std::move(out), "_foreach_addcmul.Tensor_out");
 }
 void foreach_addcdiv_scalar_out_cuda(const std::vector<Tensor>& self,
                                      const std::vector<Tensor>& tensor1,
                                      const std::vector<Tensor>& tensor2, const Scalar& value,
                                      std::vector<Tensor> out) {
-    std::vector<Tensor> result;
-    result.reserve(self.size());
-    for (size_t i = 0; i < self.size(); ++i)
-        result.push_back(self[i].addcdiv(tensor1[i], tensor2[i], value));
-    copy_foreach_out_cuda(std::move(result), std::move(out), "_foreach_addcdiv.Scalar_out");
+    copy_foreach_out_cuda(
+        foreach_addcdiv_scalar_mta_ret_cuda(self, tensor1, tensor2, value),
+        std::move(out), "_foreach_addcdiv.Scalar_out");
 }
 void foreach_addcdiv_scalar_list_out_cuda(const std::vector<Tensor>& self,
                                           const std::vector<Tensor>& tensor1,
                                           const std::vector<Tensor>& tensor2,
                                           const std::vector<Scalar>& scalars,
                                           std::vector<Tensor> out) {
-    std::vector<Tensor> result;
-    result.reserve(self.size());
-    for (size_t i = 0; i < self.size(); ++i)
-        result.push_back(self[i].addcdiv(tensor1[i], tensor2[i], scalars[i]));
-    copy_foreach_out_cuda(std::move(result), std::move(out), "_foreach_addcdiv.ScalarList_out");
+    copy_foreach_out_cuda(
+        foreach_addcdiv_scalar_list_mta_ret_cuda(self, tensor1, tensor2, scalars),
+        std::move(out), "_foreach_addcdiv.ScalarList_out");
 }
 void foreach_addcdiv_tensor_out_cuda(const std::vector<Tensor>& self,
                                      const std::vector<Tensor>& tensor1,
                                      const std::vector<Tensor>& tensor2,
                                      const Tensor& scalars,
                                      std::vector<Tensor> out) {
-    std::vector<Tensor> result;
-    result.reserve(self.size());
-    for (size_t i = 0; i < self.size(); ++i)
-        result.push_back(self[i].addcdiv(tensor1[i], tensor2[i], scalars.item()));
-    copy_foreach_out_cuda(std::move(result), std::move(out), "_foreach_addcdiv.Tensor_out");
+    copy_foreach_out_cuda(
+        foreach_addcdiv_tensor_cuda(self, tensor1, tensor2, scalars),
+        std::move(out), "_foreach_addcdiv.Tensor_out");
 }
 
 void foreach_max_out_cuda(const std::vector<Tensor>& self, std::vector<Tensor> out) {

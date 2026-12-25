@@ -1,4 +1,6 @@
 #include "SemiStructuredKernels.h"
+#include "Float8_e4m3fn.h"
+#include "Float8_e5m2.h"
 
 #include <algorithm>
 #include <array>
@@ -26,11 +28,13 @@ SemiConfig semi_config(DType dtype) {
         case DType::Float32:
             return {2, 1, 4, DType::Int16};
         case DType::Int8:
+        case DType::Float8_e4m3fn:
+        case DType::Float8_e5m2:
             return {4, 2, 8, DType::Int32};
         default:
             TP_THROW(NotImplementedError,
                      "semi-structured sparsity supports Float16, BFloat16, "
-                     "Float32, and Int8");
+                     "Float32, Int8, Float8_e4m3fn, and Float8_e5m2");
     }
 }
 
@@ -457,6 +461,42 @@ Tensor mm_dispatch(const Tensor& packed, const Tensor& meta,
                     packed, meta, dense, output_dtype, bias, alpha, beta);
             }
             break;
+        case DType::Float8_e4m3fn:
+            if (output_dtype == DType::Float8_e4m3fn) {
+                return mm_same_typed<Float8_e4m3fn, int32_t, 4, 2, 8>(
+                    packed, meta, dense, bias, alpha, beta);
+            }
+            if (output_dtype == DType::Float32) {
+                return mm_typed<Float8_e4m3fn, int32_t, float, float, 4, 2, 8>(
+                    packed, meta, dense, output_dtype, bias, alpha, beta);
+            }
+            if (output_dtype == DType::Float16) {
+                return mm_typed<Float8_e4m3fn, int32_t, Half, float, 4, 2, 8>(
+                    packed, meta, dense, output_dtype, bias, alpha, beta);
+            }
+            if (output_dtype == DType::BFloat16) {
+                return mm_typed<Float8_e4m3fn, int32_t, BFloat16, float, 4, 2, 8>(
+                    packed, meta, dense, output_dtype, bias, alpha, beta);
+            }
+            break;
+        case DType::Float8_e5m2:
+            if (output_dtype == DType::Float8_e5m2) {
+                return mm_same_typed<Float8_e5m2, int32_t, 4, 2, 8>(
+                    packed, meta, dense, bias, alpha, beta);
+            }
+            if (output_dtype == DType::Float32) {
+                return mm_typed<Float8_e5m2, int32_t, float, float, 4, 2, 8>(
+                    packed, meta, dense, output_dtype, bias, alpha, beta);
+            }
+            if (output_dtype == DType::Float16) {
+                return mm_typed<Float8_e5m2, int32_t, Half, float, 4, 2, 8>(
+                    packed, meta, dense, output_dtype, bias, alpha, beta);
+            }
+            if (output_dtype == DType::BFloat16) {
+                return mm_typed<Float8_e5m2, int32_t, BFloat16, float, 4, 2, 8>(
+                    packed, meta, dense, output_dtype, bias, alpha, beta);
+            }
+            break;
         default:
             break;
     }
@@ -522,6 +562,12 @@ std::tuple<Tensor, Tensor> sparse_semi_structured_compress_cpu(
         case DType::Int8:
             compress_typed<int8_t, int32_t, 4, 2, 8>(dense, packed, meta);
             break;
+        case DType::Float8_e4m3fn:
+            compress_typed<Float8_e4m3fn, int32_t, 4, 2, 8>(dense, packed, meta);
+            break;
+        case DType::Float8_e5m2:
+            compress_typed<Float8_e5m2, int32_t, 4, 2, 8>(dense, packed, meta);
+            break;
         default:
             TP_THROW(NotImplementedError,
                      "requested semi-structured dtype is not supported");
@@ -555,6 +601,14 @@ Tensor sparse_semi_structured_to_dense_cpu(const Tensor& packed,
             break;
         case DType::Int8:
             decompress_typed<int8_t, int32_t, 4, 2, 8>(
+                packed_contiguous, meta_contiguous, dense);
+            break;
+        case DType::Float8_e4m3fn:
+            decompress_typed<Float8_e4m3fn, int32_t, 4, 2, 8>(
+                packed_contiguous, meta_contiguous, dense);
+            break;
+        case DType::Float8_e5m2:
+            decompress_typed<Float8_e5m2, int32_t, 4, 2, 8>(
                 packed_contiguous, meta_contiguous, dense);
             break;
         default:
@@ -604,6 +658,14 @@ Tensor sparse_semi_structured_mask_grad_cpu(
             mask_grad_typed<int8_t, int32_t, 4, 2, 8>(
                 grad_contiguous, packed, meta, result);
             break;
+        case DType::Float8_e4m3fn:
+            mask_grad_typed<Float8_e4m3fn, int32_t, 4, 2, 8>(
+                grad_contiguous, packed, meta, result);
+            break;
+        case DType::Float8_e5m2:
+            mask_grad_typed<Float8_e5m2, int32_t, 4, 2, 8>(
+                grad_contiguous, packed, meta, result);
+            break;
         default:
             TP_THROW(NotImplementedError,
                      "requested semi-structured gradient dtype is not supported");
@@ -636,6 +698,14 @@ Tensor sparse_semi_structured_gather_grad_cpu(
             break;
         case DType::Int8:
             gather_grad_typed<int8_t, int32_t, 4, 2, 8>(
+                grad_contiguous, packed, meta, result);
+            break;
+        case DType::Float8_e4m3fn:
+            gather_grad_typed<Float8_e4m3fn, int32_t, 4, 2, 8>(
+                grad_contiguous, packed, meta, result);
+            break;
+        case DType::Float8_e5m2:
+            gather_grad_typed<Float8_e5m2, int32_t, 4, 2, 8>(
                 grad_contiguous, packed, meta, result);
             break;
         default:
@@ -719,6 +789,54 @@ Tensor sparse_semi_structured_mm_right_cpu(
                     result_dtype);
             }
             break;
+        case DType::Float8_e4m3fn:
+            if (result_dtype == DType::Float8_e4m3fn) {
+                return mm_right_same_typed<Float8_e4m3fn, int32_t, 4, 2, 8>(
+                    dense_contiguous, packed_contiguous, meta_contiguous,
+                    result_dtype);
+            }
+            if (result_dtype == DType::Float32) {
+                return mm_right_float_typed<Float8_e4m3fn, int32_t, 4, 2, 8>(
+                    dense_contiguous, packed_contiguous, meta_contiguous,
+                    result_dtype);
+            }
+            if (result_dtype == DType::Float16) {
+                return mm_right_typed<Float8_e4m3fn, int32_t, Half, float,
+                                      4, 2, 8>(
+                    dense_contiguous, packed_contiguous, meta_contiguous,
+                    result_dtype);
+            }
+            if (result_dtype == DType::BFloat16) {
+                return mm_right_typed<Float8_e4m3fn, int32_t, BFloat16, float,
+                                      4, 2, 8>(
+                    dense_contiguous, packed_contiguous, meta_contiguous,
+                    result_dtype);
+            }
+            break;
+        case DType::Float8_e5m2:
+            if (result_dtype == DType::Float8_e5m2) {
+                return mm_right_same_typed<Float8_e5m2, int32_t, 4, 2, 8>(
+                    dense_contiguous, packed_contiguous, meta_contiguous,
+                    result_dtype);
+            }
+            if (result_dtype == DType::Float32) {
+                return mm_right_float_typed<Float8_e5m2, int32_t, 4, 2, 8>(
+                    dense_contiguous, packed_contiguous, meta_contiguous,
+                    result_dtype);
+            }
+            if (result_dtype == DType::Float16) {
+                return mm_right_typed<Float8_e5m2, int32_t, Half, float,
+                                      4, 2, 8>(
+                    dense_contiguous, packed_contiguous, meta_contiguous,
+                    result_dtype);
+            }
+            if (result_dtype == DType::BFloat16) {
+                return mm_right_typed<Float8_e5m2, int32_t, BFloat16, float,
+                                      4, 2, 8>(
+                    dense_contiguous, packed_contiguous, meta_contiguous,
+                    result_dtype);
+            }
+            break;
         default:
             break;
     }
@@ -738,10 +856,16 @@ Tensor sparse_semi_structured_addmm_cpu(
     const bool promoted_output =
         (packed.dtype() == DType::Float16 ||
          packed.dtype() == DType::BFloat16) && result_dtype == DType::Float32;
+    const bool fp8_promoted =
+        (packed.dtype() == DType::Float8_e4m3fn ||
+         packed.dtype() == DType::Float8_e5m2) &&
+        (result_dtype == DType::Float32 || result_dtype == DType::Float16 ||
+         result_dtype == DType::BFloat16);
     const bool integer_output =
         packed.dtype() == DType::Int8 && result_dtype == DType::Int32;
     if (!input.defined() ||
-        (result_dtype != packed.dtype() && !promoted_output && !integer_output) ||
+        (result_dtype != packed.dtype() && !promoted_output &&
+         !fp8_promoted && !integer_output) ||
         input.dim() != 1 ||
         input.size(0) != rows || input.dtype() != result_dtype ||
         input.device() != packed.device()) {

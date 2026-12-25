@@ -60,11 +60,19 @@ def _raw_representation(sparse):
     raise RuntimeError("the compressed tensor has no compressed representation")
 
 
-def _native_left(packed, meta, dense):
+def _native_left(packed, meta, dense, out_dtype=None):
+    if out_dtype is not None:
+        return _native("_sparse_semi_structured_mm")(
+            packed, meta, dense, out_dtype=out_dtype
+        )
     return _native("_sparse_semi_structured_mm")(packed, meta, dense)
 
 
-def _native_right(dense, packed, meta):
+def _native_right(dense, packed, meta, out_dtype=None):
+    if out_dtype is not None:
+        return _native("_sparse_semi_structured_mm_right")(
+            dense, packed, meta, out_dtype=out_dtype
+        )
     return _native("_sparse_semi_structured_mm_right")(dense, packed, meta)
 
 
@@ -262,7 +270,13 @@ class SparseSemiStructuredTensor(Tensor):
         kept = self.shape[0] * self.shape[1] // 2
         metadata = self.packed.view(-1)[kept:]
         metadata_dtype = (
-            tensorplay.int32 if self.dtype == tensorplay.int8 else tensorplay.int16
+            tensorplay.int32
+            if self.dtype in (
+                tensorplay.int8,
+                tensorplay.float8_e4m3fn,
+                tensorplay.float8_e5m2,
+            )
+            else tensorplay.int16
         )
         return metadata.view(metadata_dtype).view(self.shape[0], -1)
 
@@ -274,7 +288,15 @@ class SparseSemiStructuredTensor(Tensor):
         dense = _native("_sparse_semi_structured_to_dense")(packed, meta)
         return dense.transpose(0, 1).contiguous() if transposed else dense
 
-    def _mm(self, dense, *, bias=None, should_transpose_dense=False, **kwargs):
+    def _mm(
+        self,
+        dense,
+        *,
+        bias=None,
+        should_transpose_dense=False,
+        out_dtype=None,
+        **kwargs,
+    ):
         if isinstance(dense, SparseSemiStructuredTensor):
             raise ValueError("compressed matrix multiplication needs a dense second operand")
         if self.ndim != 2 or dense.dim() != 2:
@@ -290,10 +312,13 @@ class SparseSemiStructuredTensor(Tensor):
         if should_transpose_dense:
             packed, meta, transposed = _raw_representation(self)
             if transposed:
-                result = _native_right(dense, packed, meta)
+                result = _native_right(dense, packed, meta, out_dtype=out_dtype)
             else:
                 result = _native_left(
-                    packed, meta, dense.transpose(0, 1).contiguous()
+                    packed,
+                    meta,
+                    dense.transpose(0, 1).contiguous(),
+                    out_dtype=out_dtype,
                 ).transpose(0, 1).contiguous()
             if bias is not None:
                 result = _scale(result, alpha) + _scale(bias, beta)
@@ -301,21 +326,29 @@ class SparseSemiStructuredTensor(Tensor):
         packed, meta, transposed = _raw_representation(self)
         if transposed:
             result = _native_right(
-                dense.transpose(0, 1).contiguous(), packed, meta
+                dense.transpose(0, 1).contiguous(),
+                packed,
+                meta,
+                out_dtype=out_dtype,
             ).transpose(0, 1).contiguous()
             if bias is not None:
                 result = _scale(result, alpha) + _scale(bias, beta)
             return result
         if bias is not None:
+            addmm_kwargs = {
+                "alpha": tensorplay.Scalar(_scalar_value(alpha)),
+                "beta": tensorplay.Scalar(_scalar_value(beta)),
+            }
+            if out_dtype is not None:
+                addmm_kwargs["out_dtype"] = out_dtype
             return _native("_sparse_semi_structured_addmm")(
                 bias,
                 packed,
                 meta,
                 dense,
-                alpha=tensorplay.Scalar(_scalar_value(alpha)),
-                beta=tensorplay.Scalar(_scalar_value(beta)),
+                **addmm_kwargs,
             )
-        return _native_left(packed, meta, dense)
+        return _native_left(packed, meta, dense, out_dtype=out_dtype)
 
     def __matmul__(self, other):
         return tensorplay.mm(self, other)
@@ -543,6 +576,8 @@ class SparseSemiStructuredTensorCUTLASS(SparseSemiStructuredTensor):
     BACKEND = "cutlass"
     _DTYPE_SHAPE_CONSTRAINTS = {
         tensorplay.int8: _SEMI_STRUCTURED_SPARSE_CONFIG(16, 128, 16, 16),
+        tensorplay.float8_e4m3fn: _SEMI_STRUCTURED_SPARSE_CONFIG(16, 32, 16, 16),
+        tensorplay.float8_e5m2: _SEMI_STRUCTURED_SPARSE_CONFIG(16, 32, 16, 16),
         tensorplay.float16: _SEMI_STRUCTURED_SPARSE_CONFIG(32, 64, 8, 8),
         tensorplay.bfloat16: _SEMI_STRUCTURED_SPARSE_CONFIG(32, 64, 8, 8),
         tensorplay.float32: _SEMI_STRUCTURED_SPARSE_CONFIG(32, 32, 4, 4),
@@ -553,6 +588,8 @@ class SparseSemiStructuredTensorCUSPARSELT(SparseSemiStructuredTensor):
     BACKEND = "cusparselt"
     _DTYPE_SHAPE_CONSTRAINTS = {
         tensorplay.int8: _SEMI_STRUCTURED_SPARSE_CONFIG(32, 32, 16, 16),
+        tensorplay.float8_e4m3fn: _SEMI_STRUCTURED_SPARSE_CONFIG(32, 32, 16, 16),
+        tensorplay.float8_e5m2: _SEMI_STRUCTURED_SPARSE_CONFIG(32, 32, 16, 16),
         tensorplay.float16: _SEMI_STRUCTURED_SPARSE_CONFIG(16, 16, 8, 8),
         tensorplay.bfloat16: _SEMI_STRUCTURED_SPARSE_CONFIG(16, 16, 8, 8),
     }

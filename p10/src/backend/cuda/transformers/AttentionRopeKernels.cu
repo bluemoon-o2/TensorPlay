@@ -9,6 +9,7 @@
 #include "Context.h"
 #include "CUDNNAttention.h"
 #include "Dispatcher.h"
+#include "DTypeNames.h"
 #include "CUDARuntime.h"
 #include "Exception.h"
 #include "Allocator.h"
@@ -885,6 +886,168 @@ std::tuple<Tensor, Tensor> grouped_mm_backward_cuda(
   return std::make_tuple(std::move(grad_self), std::move(grad_mat2));
 }
 
+// Generalized grouped GEMM over all four rank combinations:
+//   - 2D x 3D ([M, K] x [G, K, N], offs[G]) -> [M, N] (reuses zero-D2H-sync grouped_mm_cuda)
+//   - 3D x 2D ([G, M, K] x [K, N], offs[G]) -> [M, N] (transpose to 2D x 3D via grouped_mm_cuda)
+//   - 2D x 2D ([M, K] x [K, N], offs[G])    -> [G, M, N] (reuses zero-D2H-sync try_grouped_gemm_dw_tensor_op)
+//   - 3D x 3D ([G, M, K] x [G, K, N], none) -> [G, M, N] (strided batched GEMM via bmm)
+Tensor _grouped_mm_cuda(const Tensor& mat_a, const Tensor& mat_b,
+                        const std::optional<Tensor>& offs,
+                        const std::optional<Tensor>& bias,
+                        std::optional<DType> out_dtype) {
+  if (bias.has_value()) {
+    TP_THROW(RuntimeError, "_grouped_mm: bias is not supported");
+  }
+  if (!rope_float_dtype(mat_a.dtype()) || !rope_float_dtype(mat_b.dtype())) {
+    TP_THROW(TypeError,
+             "_grouped_mm: expected floating-point tensors, got ",
+             scalarTypeName(mat_a.dtype()), " and ",
+             scalarTypeName(mat_b.dtype()));
+  }
+  if (mat_a.dtype() != mat_b.dtype()) {
+    TP_THROW(TypeError, "_grouped_mm: mat_a and mat_b must have the same dtype");
+  }
+  if (mat_a.dim() != 2 && mat_a.dim() != 3) {
+    TP_THROW(RuntimeError, "_grouped_mm: mat_a must be 2D or 3D, got ",
+             mat_a.dim(), "D");
+  }
+  if (mat_b.dim() != 2 && mat_b.dim() != 3) {
+    TP_THROW(RuntimeError, "_grouped_mm: mat_b must be 2D or 3D, got ",
+             mat_b.dim(), "D");
+  }
+  const bool a_is_2d = mat_a.dim() == 2;
+  const bool b_is_2d = mat_b.dim() == 2;
+  if (offs.has_value() != (a_is_2d || b_is_2d)) {
+    TP_THROW(RuntimeError,
+             "_grouped_mm: offs must be provided iff at least one operand is 2D");
+  }
+  if (offs.has_value()) {
+    if (offs->dim() != 1) {
+      TP_THROW(RuntimeError, "_grouped_mm: offs must be 1D, got ",
+               offs->dim(), "D");
+    }
+    if (offs->dtype() != DType::Int32 && offs->dtype() != DType::Int64) {
+      TP_THROW(TypeError, "_grouped_mm: offs must be int32 or int64");
+    }
+  }
+  const DType resolved_out_dtype = out_dtype.value_or(mat_a.dtype());
+  if (!rope_float_dtype(resolved_out_dtype)) {
+    TP_THROW(TypeError, "_grouped_mm: unsupported out_dtype ",
+             scalarTypeName(resolved_out_dtype));
+  }
+
+  Tensor out;
+  if (a_is_2d && !b_is_2d) {
+    // 2D x 3D: [M, K] x [G, K, N] -> [M, N]
+    out = grouped_mm_cuda(mat_a, mat_b, *offs);
+  } else if (!a_is_2d && b_is_2d) {
+    // 3D x 2D: [G, M, K] x [K, N] -> [M, N]
+    const int64_t G = mat_a.size(0);
+    const int64_t M = mat_a.size(1);
+    const int64_t K = mat_a.size(2);
+    const int64_t N = mat_b.size(1);
+    if (mat_b.size(0) != K) {
+      TP_THROW(RuntimeError,
+               "_grouped_mm: contraction dimensions must match: ", K, " vs ",
+               mat_b.size(0));
+    }
+    if (offs->size(0) != G) {
+      TP_THROW(RuntimeError,
+               "_grouped_mm: offs length must match mat_a.size(0)=", G,
+               ", got ", offs->size(0));
+    }
+    if (M == 0 || N == 0) {
+      return Tensor::empty({M, N}, resolved_out_dtype, mat_a.device());
+    }
+    if (K == 0 || G == 0) {
+      out = Tensor::empty({M, N}, resolved_out_dtype, mat_a.device());
+      zero_matmul_output_cuda(out);
+      return out;
+    }
+    // Transpose (A[g] @ B[:, start:end])^T = B[:, start:end]^T @ A[g]^T
+    // so the 3D x 2D problem maps directly onto zero-D2H-sync 2D x 3D grouped GEMM.
+    Tensor b_t = mat_b.transpose(0, 1);
+    Tensor a_t = mat_a.transpose(1, 2);
+    Tensor out_t = grouped_mm_cuda(b_t, a_t, *offs);
+    out = out_t.transpose(0, 1).contiguous();
+  } else if (a_is_2d && b_is_2d) {
+    // 2D x 2D: [M, K_total] x [K_total, N] with offs[G] -> [G, M, N]
+    const int64_t M = mat_a.size(0);
+    const int64_t K = mat_a.size(1);
+    const int64_t N = mat_b.size(1);
+    const int64_t G = offs->size(0);
+    if (mat_b.size(0) != K) {
+      TP_THROW(RuntimeError,
+               "_grouped_mm: contraction dimensions must match: ", K, " vs ",
+               mat_b.size(0));
+    }
+    if (G == 0 || M == 0 || N == 0) {
+      return Tensor::empty({G, M, N}, resolved_out_dtype, mat_a.device());
+    }
+    out = Tensor::empty({G, M, N}, mat_a.dtype(), mat_a.device());
+    if (K == 0) {
+      zero_matmul_output_cuda(out);
+    } else {
+      Tensor offs_c = offs->is_contiguous() ? *offs : offs->contiguous();
+      // mat_a.transpose(0, 1) has shape [K, M]; when mat_a is a transposed view
+      // of a contiguous [K, M] matrix it is consumed zero-copy by the persistent
+      // device-scheduled dW grouped GEMM kernel without host synchronization.
+      Tensor mat_a_t = mat_a.transpose(0, 1);
+      Tensor mat_b_c = mat_b.is_contiguous() ? mat_b : mat_b.contiguous();
+      if (!try_grouped_gemm_dw_tensor_op(mat_a_t, mat_b_c, offs_c, out,
+                                         nullptr)) {
+        const int64_t nbytes = G * (offs_c.dtype() == DType::Int32 ? 4 : 8);
+        std::vector<unsigned char> hoff(static_cast<size_t>(nbytes));
+        if (offs_c.device().type() != DeviceType::CUDA) {
+          std::memcpy(hoff.data(), offs_c.data_ptr(),
+                      static_cast<size_t>(nbytes));
+        } else {
+          cudaStream_t cur = getCurrentCUDAStream().stream();
+          TP_CUDA_CHECK(cudaMemcpyAsync(hoff.data(), offs_c.data_ptr(), nbytes,
+                                        cudaMemcpyDeviceToHost, cur));
+          TP_CUDA_CHECK(cudaStreamSynchronize(cur));
+        }
+        zero_matmul_output_cuda(out);
+        int64_t start = 0;
+        for (int64_t g = 0; g < G; ++g) {
+          int64_t end =
+              offs_c.dtype() == DType::Int32
+                  ? static_cast<int64_t>(
+                        reinterpret_cast<const int32_t*>(hoff.data())[g])
+                  : reinterpret_cast<const int64_t*>(hoff.data())[g];
+          if (end < start || end > K) {
+            TP_THROW(RuntimeError,
+                     "_grouped_mm: offs must be non-decreasing in [0, K=", K,
+                     "], got offs[", g, "]=", end);
+          }
+          if (end > start) {
+            Tensor a_s = mat_a.slice(1, start, end);
+            Tensor b_s = mat_b_c.slice(0, start, end);
+            Tensor o_g = out.select(0, g);
+            gemm_impl(a_s, b_s, o_g, 1.0, 0.0, nullptr);
+          }
+          start = end;
+        }
+      }
+    }
+  } else {
+    // 3D x 3D: [G, M, K] x [G, K, N] -> [G, M, N]
+    if (mat_a.size(0) != mat_b.size(0)) {
+      TP_THROW(RuntimeError,
+               "_grouped_mm: batch sizes must match: ", mat_a.size(0), " vs ",
+               mat_b.size(0));
+    }
+    if (mat_a.size(2) != mat_b.size(1)) {
+      TP_THROW(RuntimeError,
+               "_grouped_mm: contraction dimensions must match: ",
+               mat_a.size(2), " vs ", mat_b.size(1));
+    }
+    out = mat_a.bmm(mat_b);
+  }
+
+  return out.dtype() == resolved_out_dtype ? out : out.to(resolved_out_dtype);
+}
+
 std::tuple<Tensor, Tensor> sdpa_math_cuda(
     const Tensor& query, const Tensor& key, const Tensor& value,
     const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal,
@@ -1063,6 +1226,7 @@ TENSORPLAY_LIBRARY_IMPL(CUDA, AttentionRopeKernels) {
   m.impl("_native_multi_head_attention", native_multi_head_attention_cuda);
   m.impl("_fused_sdp_choice", fused_sdp_choice_cuda);
   m.impl("grouped_mm", grouped_mm_cuda);
+  m.impl("_grouped_mm", _grouped_mm_cuda);
   m.impl("_grouped_mm_forward_cuda", grouped_mm_forward_cuda);
   m.impl("_grouped_mm_backward_cuda", grouped_mm_backward_cuda);
   m.impl("rotary_embedding", rotary_embedding_cuda);

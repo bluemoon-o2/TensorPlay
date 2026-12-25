@@ -1752,23 +1752,23 @@ TENSORPLAY_LIBRARY_IMPL(CUDA, OptimizerKernels) {
     m.impl("_foreach_addcdiv.Tensor_out", foreach_addcdiv_tensor_out_cuda);
 #undef REGISTER_FOREACH_UNARY
 
-    m.impl("_foreach_addcmul.Scalar", foreach_addcmul_scalar_cuda);
+    m.impl("_foreach_addcmul.Scalar", foreach_addcmul_scalar_mta_ret_cuda);
     m.impl("_foreach_addcmul_.Scalar", foreach_addcmul_scalar_mta_inplace_cuda);
-    m.impl("_foreach_addcmul.ScalarList", foreach_addcmul_scalar_list_cuda);
+    m.impl("_foreach_addcmul.ScalarList", foreach_addcmul_scalar_list_mta_ret_cuda);
     m.impl("_foreach_addcmul_.ScalarList", foreach_addcmul_scalar_list_mta_inplace_cuda);
     m.impl("_foreach_addcmul.Tensor", foreach_addcmul_tensor_cuda);
     m.impl("_foreach_addcmul_.Tensor", foreach_addcmul_tensor_inplace_cuda);
-    m.impl("_foreach_addcdiv.Scalar", foreach_addcdiv_scalar_cuda);
+    m.impl("_foreach_addcdiv.Scalar", foreach_addcdiv_scalar_mta_ret_cuda);
     m.impl("_foreach_addcdiv_.Scalar", foreach_addcdiv_scalar_mta_inplace_cuda);
-    m.impl("_foreach_addcdiv.ScalarList", foreach_addcdiv_scalar_list_cuda);
+    m.impl("_foreach_addcdiv.ScalarList", foreach_addcdiv_scalar_list_mta_ret_cuda);
     m.impl("_foreach_addcdiv_.ScalarList", foreach_addcdiv_scalar_list_mta_inplace_cuda);
     m.impl("_foreach_addcdiv.Tensor", foreach_addcdiv_tensor_cuda);
     m.impl("_foreach_addcdiv_.Tensor", foreach_addcdiv_tensor_inplace_cuda);
-    m.impl("_foreach_lerp.Scalar", foreach_lerp_scalar_cuda);
-    m.impl("_foreach_lerp.List", foreach_lerp_list_cuda);
+    m.impl("_foreach_lerp.Scalar", foreach_lerp_scalar_mta_ret_cuda);
+    m.impl("_foreach_lerp.List", foreach_lerp_list_mta_ret_cuda);
     m.impl("_foreach_lerp_.Scalar", foreach_lerp_scalar_mta_inplace_cuda);
-    m.impl("_foreach_lerp_.List", foreach_lerp_list_inplace_cuda);
-    m.impl("_foreach_lerp.ScalarList", foreach_lerp_scalar_list_cuda);
+    m.impl("_foreach_lerp_.List", foreach_lerp_list_mta_inplace_cuda);
+    m.impl("_foreach_lerp.ScalarList", foreach_lerp_scalar_list_mta_ret_cuda);
     m.impl("_foreach_lerp_.ScalarList", foreach_lerp_scalar_list_mta_inplace_cuda);
     m.impl("_foreach_pow.Scalar", foreach_pow_scalar_mta_ret_cuda);
     m.impl("_foreach_pow.ScalarAndTensor", foreach_pow_scalar_tensor_cuda);
