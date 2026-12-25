@@ -271,6 +271,13 @@ struct TPVariable {
     PyObject* weakreflist;
 };
 
+// Pure CPython UntypedStorage object layout (32 bytes, no GC header).
+struct TPStorage {
+    PyObject_HEAD
+    Storage cdata;
+    PyObject* weakreflist;
+};
+
 // ---- packing ---------------------------------------------------------------
 PyObject* tpx_py_create_tensor_type(
     PyObject* module,
@@ -307,7 +314,22 @@ PyObject* tpx_py_wrap_optional_symboollist(
 PyObject* tpx_py_wrap_optional_symfloatlist(
     const std::optional<std::vector<SymFloat>>& values);
 PyObject* tpx_py_wrap_generator(const Generator& g);
+PyObject* tpx_py_create_storage_type(
+    PyObject* module,
+    newfunc tp_new,
+    initproc tp_init,
+    reprfunc tp_repr,
+    lenfunc mp_length,
+    inquiry nb_bool,
+    PyMethodDef* methods,
+    PyGetSetDef* getset);
+PyTypeObject* tpx_py_storage_type() noexcept;
+bool tpx_py_is_storage(PyObject* obj) noexcept;
+Storage* tpx_py_storage_ptr(PyObject* obj) noexcept;
+void tpx_py_attach_preserved_storage(PyObject* self_obj, const Storage& storage);
+void tpx_py_dealloc_storage(PyObject* self);
 PyObject* tpx_py_wrap_storage(const Storage& storage);
+PyObject* tpx_py_wrap_storage(Storage&& storage);
 void tpx_py_register_dtype_singletons(
     PyObject* dtype_type,
     const std::pair<DType, PyObject*>* entries,

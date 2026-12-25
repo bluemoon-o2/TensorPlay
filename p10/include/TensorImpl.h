@@ -18,6 +18,7 @@
 #include "Dispatcher.h"
 #include "InferenceMode.h"
 #include "IntrusivePtr.h"
+#include "PyObjectHooks.h"
 #include "MemoryFormat.h"
 #include "VariableVersion.h"
 #include "Storage.h"
@@ -31,18 +32,6 @@ namespace tensorplay {
 class Tensor;
 class TensorImpl;
 class Quantizer;
-
-// Hooks installed by the Python binding layer so p10 can maintain wrapper
-// reference counts across C++ <-> Python boundaries without linking libpython.
-struct P10_API PyObjectHooks {
-    void (*incref)(void* pyobj) noexcept = nullptr;
-    void (*decref)(void* pyobj) noexcept = nullptr;
-    bool (*try_incref)(const std::atomic<void*>* slot) noexcept = nullptr;
-    size_t (*refcnt)(void* pyobj) noexcept = nullptr;
-};
-
-P10_API void register_pyobject_hooks(const PyObjectHooks& hooks) noexcept;
-P10_API const PyObjectHooks& get_pyobject_hooks() noexcept;
 
 namespace detail {
 template <>

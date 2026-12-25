@@ -4175,8 +4175,9 @@ void init_tensor(py::module_& m) {
                         return Tensor::empty(shape, self.dtype(), target);
                     }
                 }
-                if (py::isinstance<tensorplay::Storage>(arg)) {
-                    const auto& storage = arg.cast<const tensorplay::Storage&>();
+                if (tensorplay::python_c::tpx_py_is_storage(arg.ptr())) {
+                    const auto& storage =
+                        *tensorplay::python_c::tpx_py_storage_ptr(arg.ptr());
                     const int64_t nbytes = static_cast<int64_t>(storage.nbytes());
                     const int64_t numel =
                         nbytes / static_cast<int64_t>(self.itemsize());

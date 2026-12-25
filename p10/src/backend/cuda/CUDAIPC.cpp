@@ -281,6 +281,9 @@ std::string shareIpcStorage(const Storage& storage, int consumers) {
     TP_CHECK(consumers > 0, "CUDA IPC needs at least one consumer");
     TP_CHECK(!isInBadFork(), "Cannot export CUDA storage from a forked subprocess");
     TP_CHECK(!isCapturing(), "Cannot export CUDA storage during graph capture");
+    // Materialize copy-on-write storage before exporting so another owner
+    // cannot observe mutations written through the IPC handle.
+    storage.unsafeGetStorageImpl()->detach_bytes();
     TP_CHECK(storage.unsafeGetStorageImpl()->ptr().get_deleter() != &releaseImport,
              "Attempted to send CUDA tensor received from another process. "
              "Clone the tensor before sending it.");

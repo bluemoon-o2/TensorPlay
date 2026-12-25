@@ -1483,11 +1483,16 @@ namespace {
 // when tpx_py_create_tensor_type runs.  Every Tensor instance is a TPVariable
 // with Tensor embedded inline right after PyObject_HEAD.
 PyTypeObject* g_tensor_type = nullptr;
+PyTypeObject* g_storage_type = nullptr;
 
 static_assert(sizeof(Tensor) == sizeof(void*),
               "Tensor must be a single intrusive_ptr handle");
 static_assert(sizeof(TPVariable) == sizeof(PyObject) + 3 * sizeof(void*),
               "TPVariable layout must stay compact");
+static_assert(sizeof(Storage) == sizeof(void*),
+              "Storage must be a single intrusive_ptr handle");
+static_assert(sizeof(TPStorage) == sizeof(PyObject) + 2 * sizeof(void*),
+              "TPStorage layout must stay compact");
 
 extern "C" Py_hash_t tp_variable_hash(PyObject* self) noexcept {
     Py_hash_t h = reinterpret_cast<Py_hash_t>(self);
@@ -1739,11 +1744,11 @@ std::optional<Generator> tpx_py_opt_generator(PyObject* obj) {
     return tpx_py_generator(obj);
 }
 Storage tpx_py_storage(PyObject* obj) {
-    try {
-        return py::cast<Storage>(py::reinterpret_borrow<py::object>(obj));
-    } catch (const py::cast_error&) {
-        cast_error(obj, "a Storage");
+    if (obj != nullptr && g_storage_type != nullptr &&
+        PyObject_TypeCheck(obj, g_storage_type) != 0) {
+        return reinterpret_cast<const TPStorage*>(obj)->cdata;
     }
+    cast_error(obj, "a Storage");
 }
 Device tpx_device_from_string(const std::string& text) {
     Device device(text);
@@ -1890,11 +1895,8 @@ bool obj_is_tensor(PyObject* obj) {
 }
 
 bool obj_is_storage(PyObject* obj) {
-    try {
-        return py::isinstance<Storage>(py::handle(obj));
-    } catch (...) {
-        return false;
-    }
+    return obj != nullptr && g_storage_type != nullptr &&
+           PyObject_TypeCheck(obj, g_storage_type) != 0;
 }
 
 bool seq_item_is_number(PyObject* o) {
@@ -2445,8 +2447,194 @@ PyObject* tpx_py_wrap_optional_symfloatlist(
 PyObject* tpx_py_wrap_generator(const Generator& g) {
     return py::cast(g).release().ptr();
 }
+
+namespace {
+
+PyObject* fast_new_storage_wrapper(Storage s) {
+    if (g_storage_type == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "UntypedStorage type is not initialized");
+        return nullptr;
+    }
+    PyObject* obj = g_storage_type->tp_alloc(g_storage_type, 0);
+    if (obj == nullptr) return nullptr;
+    auto* st = reinterpret_cast<TPStorage*>(obj);
+    ::new (&st->cdata) Storage(std::move(s));
+    return obj;
+}
+
+void attach_storage_wrapper_to_impl(PyObject* obj, const StorageImpl* impl) noexcept {
+    if (obj == nullptr || impl == nullptr) return;
+    enable_try_incref(obj);
+    if (impl->pyobj_slot() != nullptr) return;
+
+    if (!impl->has_pyobject_preserved() &&
+        impl->try_mark_pyobject_sole_owner()) {
+        impl->set_pyobj_slot_relaxed(obj);
+        return;
+    }
+
+    void* expected = nullptr;
+    if (!impl->cas_pyobj_slot(expected, obj)) {
+        return;
+    }
+    impl->mark_pyobject_preserved(
+        [obj]() noexcept { Py_INCREF(obj); },
+        [obj]() noexcept { Py_DECREF(obj); });
+}
+
+template <typename StorageRef>
+PyObject* wrap_storage_impl(StorageRef&& s) {
+    const StorageImpl* impl = s.unsafeGetStorageImpl().get();
+    if (impl == nullptr) {
+        return fast_new_storage_wrapper(Storage());
+    }
+
+    if (PyObject* existing = static_cast<PyObject*>(impl->pyobj_slot())) {
+        if (try_incref_pyobj(existing)) {
+            return existing;
+        }
+        impl->clear_pyobj_slot_if(existing);
+    }
+
+    PyObject* obj = fast_new_storage_wrapper(std::forward<StorageRef>(s));
+    if (obj == nullptr) return nullptr;
+
+    enable_try_incref(obj);
+
+    if (!impl->has_pyobject_preserved() &&
+        impl->try_mark_pyobject_sole_owner()) {
+        impl->set_pyobj_slot_relaxed(obj);
+        return obj;
+    }
+
+    void* expected = nullptr;
+    if (!impl->cas_pyobj_slot(expected, obj)) {
+        PyObject* winner = static_cast<PyObject*>(expected);
+        if (winner != nullptr && try_incref_pyobj(winner)) {
+            Py_DECREF(obj);
+            return winner;
+        }
+        if (!impl->cas_pyobj_slot(expected, obj)) {
+            return obj;
+        }
+    }
+
+    impl->mark_pyobject_preserved(
+        [obj]() noexcept { Py_INCREF(obj); },
+        [obj]() noexcept { Py_DECREF(obj); });
+    return obj;
+}
+
+}  // namespace
+
+PyObject* tpx_py_create_storage_type(
+    PyObject* module,
+    newfunc tp_new,
+    initproc tp_init,
+    reprfunc tp_repr,
+    lenfunc mp_length,
+    inquiry nb_bool,
+    PyMethodDef* methods,
+    PyGetSetDef* getset) {
+    static PyMemberDef members[] = {
+        {const_cast<char*>("__weaklistoffset__"), T_PYSSIZET,
+         static_cast<Py_ssize_t>(offsetof(TPStorage, weakreflist)), READONLY,
+         nullptr},
+        {nullptr, 0, 0, 0, nullptr},
+    };
+    PyType_Slot slots[] = {
+        {Py_tp_new, reinterpret_cast<void*>(tp_new)},
+        {Py_tp_init, reinterpret_cast<void*>(tp_init)},
+        {Py_tp_dealloc, reinterpret_cast<void*>(tpx_py_dealloc_storage)},
+        {Py_tp_repr, reinterpret_cast<void*>(tp_repr)},
+        {Py_tp_hash, reinterpret_cast<void*>(tp_variable_hash)},
+        {Py_mp_length, reinterpret_cast<void*>(mp_length)},
+        {Py_nb_bool, reinterpret_cast<void*>(nb_bool)},
+        {Py_tp_members, members},
+        {Py_tp_methods, methods},
+        {Py_tp_getset, getset},
+        {0, nullptr},
+    };
+    PyType_Spec spec{};
+    spec.name = "tensorplay._C.UntypedStorage";
+    spec.basicsize = static_cast<int>(sizeof(TPStorage));
+    spec.itemsize = 0;
+    spec.flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE;
+    spec.slots = slots;
+
+    PyObject* type_obj = PyType_FromSpec(&spec);
+    if (type_obj == nullptr) return nullptr;
+
+    g_storage_type = reinterpret_cast<PyTypeObject*>(type_obj);
+
+    if (module != nullptr) {
+        PyObject* mod_name = PyUnicode_FromString("tensorplay._C");
+        if (mod_name == nullptr) {
+            Py_DECREF(type_obj);
+            return nullptr;
+        }
+        int set_rc = PyObject_SetAttrString(type_obj, "__module__", mod_name);
+        Py_DECREF(mod_name);
+        if (set_rc != 0) {
+            Py_DECREF(type_obj);
+            return nullptr;
+        }
+        Py_INCREF(type_obj);
+        if (PyModule_AddObject(module, "UntypedStorage", type_obj) != 0) {
+            Py_DECREF(type_obj);
+            Py_DECREF(type_obj);
+            return nullptr;
+        }
+    }
+    return type_obj;
+}
+
+PyTypeObject* tpx_py_storage_type() noexcept {
+    return g_storage_type;
+}
+
+bool tpx_py_is_storage(PyObject* obj) noexcept {
+    return obj != nullptr && g_storage_type != nullptr &&
+           PyObject_TypeCheck(obj, g_storage_type) != 0;
+}
+
+Storage* tpx_py_storage_ptr(PyObject* obj) noexcept {
+    if (obj != nullptr && g_storage_type != nullptr &&
+        PyObject_TypeCheck(obj, g_storage_type) != 0) {
+        return &reinterpret_cast<TPStorage*>(obj)->cdata;
+    }
+    return nullptr;
+}
+
+void tpx_py_attach_preserved_storage(PyObject* self_obj, const Storage& storage) {
+    if (self_obj == nullptr || !storage.defined()) return;
+    attach_storage_wrapper_to_impl(self_obj, storage.unsafeGetStorageImpl().get());
+}
+
+void tpx_py_dealloc_storage(PyObject* self) {
+    PyTypeObject* tp = Py_TYPE(self);
+    auto* st = reinterpret_cast<TPStorage*>(self);
+    if (st->weakreflist != nullptr) {
+        PyObject_ClearWeakRefs(self);
+    }
+    if (st->cdata.defined()) {
+        st->cdata.unsafeGetStorageImpl()->clear_pyobj_slot_if(self);
+    }
+    {
+        Storage dead = std::move(st->cdata);
+        st->cdata.~Storage();
+        dead = Storage();
+    }
+    tp->tp_free(self);
+    Py_DECREF(tp);
+}
+
 PyObject* tpx_py_wrap_storage(const Storage& storage) {
-    return py::cast(storage).release().ptr();
+    return wrap_storage_impl(storage);
+}
+
+PyObject* tpx_py_wrap_storage(Storage&& storage) {
+    return wrap_storage_impl(std::move(storage));
 }
 PyObject* tpx_py_wrap_optional_tensor(const std::optional<Tensor>& t) {
     if (!t.has_value()) {

@@ -120,6 +120,22 @@ public:
         return ptr;
     }
 
+    // Extract (ctx, deleter) without invoking the deleter, leaving data_ and
+    // device_ intact so callers can wrap or replace the ownership context.
+    std::pair<void*, DeleterFnPtr> release_context() noexcept {
+        std::pair<void*, DeleterFnPtr> res{ctx_, deleter_};
+        ctx_ = nullptr;
+        deleter_ = nullptr;
+        return res;
+    }
+
+    // Replace (ctx, deleter) without invoking the previous deleter (the caller
+    // must already have transferred or released ownership of the old context).
+    void reset_context_no_delete(void* new_ctx, DeleterFnPtr new_deleter) noexcept {
+        ctx_ = new_ctx;
+        deleter_ = new_deleter;
+    }
+
     operator bool() const { return data_ != nullptr; }
 
     Device device_;

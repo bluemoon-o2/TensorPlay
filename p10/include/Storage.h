@@ -33,10 +33,9 @@ public:
         impl_ = make_intrusive<StorageImpl>(std::move(data_ptr), nbytes, allocator, resizable);
     }
 
-    // Storage over bytes held jointly with another storage (copy on write).
-    Storage(std::shared_ptr<StorageImpl::SharedBytes> bytes) {
-        impl_ = make_intrusive<StorageImpl>(std::move(bytes));
-    }
+    // Storage wrapping an existing StorageImpl handle.
+    explicit Storage(intrusive_ptr<StorageImpl> impl)
+        : impl_(std::move(impl)) {}
 
     // Accessors
     void* data() const { return impl_ ? impl_->data() : nullptr; }

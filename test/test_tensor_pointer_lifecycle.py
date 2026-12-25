@@ -237,3 +237,32 @@ def test_pure_cpython_tpvariable_layout_and_cached_metadata():
     del sub
     gc.collect()
     assert w() is None
+
+
+def test_pure_cpython_tpstorage_identity_and_cow():
+    t = tp.arange(12, dtype=tp.float32).reshape(3, 4)
+    s1 = t.untyped_storage()
+    s2 = t.untyped_storage()
+    s3 = t.view(-1).untyped_storage()
+
+    assert type(s1).__mro__ == (tp.UntypedStorage, object)
+    assert sys.getsizeof(s1) <= 40
+    assert s1 is s2
+    assert s1 is s3
+    assert tp.is_storage(s1)
+    assert len(s1) == 48 and s1.nbytes() == 48 and s1.size() == 48
+    assert s1.device is t.device
+
+    w = weakref.ref(s1)
+    assert w() is s1
+    del s1, s2, s3
+    gc.collect()
+    # Tensor `t` still owns StorageImpl, so preserved UntypedStorage survives
+    # across C++ <-> Python crossings until both `t` and all wrappers are gone.
+    assert t.untyped_storage() is w()
+
+    # Lazy COW / negation preserves source values and materializes cleanly.
+    a = tp.tensor([1.0, -2.0, 3.0, -4.0])
+    b = -a
+    assert b.tolist() == [-1.0, 2.0, -3.0, 4.0]
+    assert a.tolist() == [1.0, -2.0, 3.0, -4.0]

@@ -5,6 +5,8 @@
 #include "Tensor.h"
 #include "tensorplay/ops/TensorRedispatchGenerated.h"
 #include <mutex>
+#include <shared_mutex>
+#include <variant>
 
 namespace tensorplay {
 
@@ -16,8 +18,146 @@ std::recursive_mutex& cow_materialize_mutex() {
     return m;
 }
 
+std::mutex& cow_share_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+// Refcounted deleter context embedded inside DataPtr when a byte buffer is
+// copy-on-write shared across multiple StorageImpls.  Decrementing from N>1
+// returns a shared_lock so a concurrent last-reference release blocks until
+// any in-flight copy finishes; decrementing from 1 returns the original
+// (ctx, deleter) pair so the sole remaining owner can reclaim it zero-copy.
+class COWDeleterContext {
+public:
+    struct LastReference {
+        void* ctx;
+        DeleterFnPtr deleter;
+    };
+    using NotLastReference = std::shared_lock<std::shared_mutex>;
+
+    COWDeleterContext(void* orig_ctx, DeleterFnPtr orig_deleter, int64_t initial_refs)
+        : orig_ctx_(orig_ctx), orig_deleter_(orig_deleter), refcount_(initial_refs) {}
+
+    void increment_refcount() noexcept {
+        refcount_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    int64_t use_count() const noexcept {
+        return refcount_.load(std::memory_order_acquire);
+    }
+
+    std::variant<NotLastReference, LastReference> decrement_refcount() {
+        const int64_t prev = refcount_.fetch_sub(1, std::memory_order_acq_rel);
+        if (prev == 1) {
+            std::unique_lock<std::shared_mutex> lock(mutex_);
+            LastReference res{orig_ctx_, orig_deleter_};
+            orig_ctx_ = nullptr;
+            orig_deleter_ = nullptr;
+            lock.unlock();
+            delete this;
+            return res;
+        }
+        return std::shared_lock<std::shared_mutex>(mutex_);
+    }
+
+private:
+    ~COWDeleterContext() {
+        if (orig_deleter_ != nullptr) {
+            orig_deleter_(orig_ctx_);
+        }
+    }
+
+    std::shared_mutex mutex_;
+    void* orig_ctx_;
+    DeleterFnPtr orig_deleter_;
+    std::atomic<int64_t> refcount_;
+};
+
+void cow_deleter(void* raw) {
+    auto* ctx = static_cast<COWDeleterContext*>(raw);
+    auto result = ctx->decrement_refcount();
+    if (auto* last = std::get_if<COWDeleterContext::LastReference>(&result)) {
+        if (last->deleter != nullptr) {
+            last->deleter(last->ctx);
+        }
+    }
+}
+
 PyObjectHooks g_pyobject_hooks{};
 } // namespace
+
+int64_t StorageImpl::cow_use_count() const noexcept {
+    if (!cow_ || data_ptr.get_deleter() != &cow_deleter) return 1;
+    auto* ctx = static_cast<const COWDeleterContext*>(data_ptr.get_context());
+    return ctx != nullptr ? ctx->use_count() : 1;
+}
+
+intrusive_ptr<StorageImpl> StorageImpl::share_bytes() {
+    std::lock_guard<std::mutex> lock(cow_share_mutex());
+    void* raw_ptr = data_ptr.get();
+    const Device dev = data_ptr.device_;
+    if (raw_ptr == nullptr || nbytes == 0) {
+        return make_intrusive<StorageImpl>(
+            DataPtr(nullptr, nullptr, nullptr, dev), nbytes, allocator,
+            static_cast<bool>(resizable), false);
+    }
+
+    COWDeleterContext* cow_ctx = nullptr;
+    if (!cow_) {
+        auto [orig_ctx, orig_deleter] = data_ptr.release_context();
+        cow_ctx = new COWDeleterContext(orig_ctx, orig_deleter, /*initial_refs=*/2);
+        data_ptr.reset_context_no_delete(cow_ctx, &cow_deleter);
+        cow_ = true;
+    } else {
+        cow_ctx = static_cast<COWDeleterContext*>(data_ptr.get_context());
+        cow_ctx->increment_refcount();
+    }
+
+    return make_intrusive<StorageImpl>(
+        DataPtr(raw_ptr, cow_ctx, &cow_deleter, dev),
+        nbytes, allocator, static_cast<bool>(resizable), /*cow=*/true);
+}
+
+void StorageImpl::detach_bytes() const {
+    if (!cow_) return;
+    std::lock_guard<std::mutex> lock(cow_share_mutex());
+    if (!cow_) return;
+    StorageImpl* self = const_cast<StorageImpl*>(this);
+    if (self->data_ptr.get_deleter() != &cow_deleter) {
+        self->cow_ = false;
+        return;
+    }
+    auto* cow_ctx = static_cast<COWDeleterContext*>(self->data_ptr.get_context());
+    if (cow_ctx == nullptr) {
+        self->cow_ = false;
+        return;
+    }
+    // Externally owned (null allocator) or zero-byte buffers cannot be
+    // reallocated while another owner still shares them.
+    if (cow_ctx->use_count() > 1 && (self->allocator == nullptr || self->nbytes == 0)) {
+        return;
+    }
+
+    auto result = cow_ctx->decrement_refcount();
+    if (auto* last = std::get_if<COWDeleterContext::LastReference>(&result)) {
+        // Sole remaining owner: reclaim the original deleter zero-copy.
+        self->data_ptr.reset_context_no_delete(last->ctx, last->deleter);
+        self->cow_ = false;
+        return;
+    }
+
+    // Shared lock in `result` keeps the shared buffer alive until copy finishes.
+    const Device dev = self->data_ptr.device_;
+    const void* src_ptr = self->data_ptr.get();
+    DataPtr priv = self->allocator->allocate(self->nbytes, dev);
+    copyAllocationBytes(priv.get(), priv.device_, src_ptr, dev, self->nbytes);
+    // Refcount on cow_ctx was already decremented above; drop context before
+    // replacing data_ptr so cow_deleter does not run a second time.
+    (void)self->data_ptr.release_context();
+    self->data_ptr = std::move(priv);
+    self->cow_ = false;
+}
 
 void register_pyobject_hooks(const PyObjectHooks& hooks) noexcept {
     g_pyobject_hooks = hooks;

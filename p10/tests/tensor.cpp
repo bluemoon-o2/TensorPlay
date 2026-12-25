@@ -475,3 +475,75 @@ TEST(TensorTest, TensorIteratorBorrowsWithoutPyObjectHookTraffic) {
 
     register_pyobject_hooks(prev);
 }
+
+TEST(TensorTest, StorageImplCompactCowAndPyObjPreservation) {
+    static_assert(sizeof(StorageImpl) <= 96);
+
+    // 1. Copy-on-write sharing via DataPtr context: shared -> private copy.
+    Storage s1(4 * sizeof(float), getCPUAllocator());
+    auto* p1 = s1.data<float>();
+    p1[0] = 1.0f; p1[1] = 2.0f; p1[2] = 3.0f; p1[3] = 4.0f;
+
+    Storage s2 = s1.share_bytes();
+    EXPECT_TRUE(s1.is_shared());
+    EXPECT_TRUE(s2.is_shared());
+    EXPECT_EQ(s1.data(), s2.data());
+    EXPECT_EQ(s2.nbytes(), s1.nbytes());
+
+    // Materialize s2 while s1 is alive -> s2 gets private copy, s1 retains original bytes.
+    s2.unsafeGetStorageImpl()->detach_bytes();
+    EXPECT_FALSE(s2.is_shared());
+    EXPECT_FALSE(s1.is_shared());
+    EXPECT_NE(s1.data(), s2.data());
+    EXPECT_FLOAT_EQ(s2.data<float>()[3], 4.0f);
+    s2.data<float>()[0] = 99.0f;
+    EXPECT_FLOAT_EQ(s1.data<float>()[0], 1.0f);
+
+    // 2. Last-owner reclaim after peer dies -> zero-copy detach keeps exact pointer.
+    void* orig_ptr = s1.data();
+    {
+        Storage s3 = s1.share_bytes();
+        EXPECT_TRUE(s1.is_shared());
+        EXPECT_EQ(s3.data(), orig_ptr);
+    }
+    EXPECT_FALSE(s1.is_shared());
+    s1.unsafeGetStorageImpl()->detach_bytes();
+    EXPECT_EQ(s1.data(), orig_ptr);
+    EXPECT_FLOAT_EQ(s1.data<float>()[2], 3.0f);
+
+    // 3. PyObject preservation hooks on intrusive_ptr<StorageImpl>.
+    struct HookCounts {
+        int increfs = 0;
+        int decrefs = 0;
+        void* obj = nullptr;
+    };
+    static HookCounts counts;
+    counts = HookCounts{};
+    int sentinel = 0;
+    counts.obj = &sentinel;
+
+    const PyObjectHooks prev = get_pyobject_hooks();
+    PyObjectHooks mock{};
+    mock.incref = [](void* p) noexcept { if (p == counts.obj) ++counts.increfs; };
+    mock.decref = [](void* p) noexcept { if (p == counts.obj) ++counts.decrefs; };
+    register_pyobject_hooks(mock);
+
+    {
+        Storage st(16, getCPUAllocator());
+        auto* impl = st.unsafeGetStorageImpl().get();
+        ASSERT_TRUE(impl->try_mark_pyobject_sole_owner());
+        impl->set_pyobj_slot_relaxed(&sentinel);
+
+        {
+            Storage st_copy = st;  // 1 -> 2 triggers PyObject incref
+            EXPECT_EQ(counts.increfs, 1);
+            EXPECT_EQ(counts.decrefs, 0);
+        }  // 2 -> 1 triggers PyObject decref
+        EXPECT_EQ(counts.increfs, 1);
+        EXPECT_EQ(counts.decrefs, 1);
+
+        impl->clear_pyobj_slot_if(&sentinel);
+    }
+
+    register_pyobject_hooks(prev);
+}
