@@ -137,9 +137,17 @@ Tensor empty_transform_output(const Tensor& self) {
 Tensor pack_i64(const std::vector<int64_t>& v, const Device& dev) {
     Tensor t = Tensor::empty({static_cast<int64_t>(std::max<size_t>(v.size(), 1))},
                              DType::Int64, dev);
-    if (!v.empty())
-        cudaMemcpy(t.data_ptr<int64_t>(), v.data(), v.size() * sizeof(int64_t),
-                   cudaMemcpyHostToDevice);
+    if (!v.empty()) {
+        auto stream = getCurrentCUDAStream();
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream.stream(), &cap_status));
+        TP_CHECK(cap_status == cudaStreamCaptureStatusNone,
+                 "CUDA flip with rank > 32 is not supported during CUDA graph capture");
+        CUDA_CHECK(cudaMemcpyAsync(t.data_ptr<int64_t>(), v.data(),
+                                   v.size() * sizeof(int64_t),
+                                   cudaMemcpyHostToDevice, stream.stream()));
+        stream.synchronize();
+    }
     return t;
 }
 
@@ -441,7 +449,7 @@ namespace {
 
 // Reversing the innermost dimension is a row-wise reversal: the row index
 // rides on the grid, so the kernel needs no per-element division. Each thread
-// walks a strided slice of its row, mirroring the column index.
+// walks a strided slice of its row, reversing the column index.
 template <typename T>
 __global__ void flip_last_dim_kernel(int64_t size, const T* __restrict__ in,
                                      T* __restrict__ out) {
@@ -625,7 +633,7 @@ Tensor flip_cuda(const Tensor& self, const std::vector<int64_t>& dims) {
     dim3 grid = make_grid(n), block(kThreads);
     // Ranks up to kFlipMaxInlineDims travel in the launch parameters; anything
     // taller keeps the table on the device.
-    constexpr int kFlipMaxInlineDims = 8;
+    constexpr int kFlipMaxInlineDims = 32;
     if (nd <= kFlipMaxInlineDims) {
         const auto shape = static_cast<std::vector<int64_t>>(sc.shape());
         FlipShape<kFlipMaxInlineDims> packed{};
@@ -1207,6 +1215,246 @@ Tensor diagonal_scatter_cuda(const Tensor& self, const Tensor& src,
     return output;
 }
 
+namespace {
+
+template <typename T>
+inline T cast_jagged_pad_value(double padding_value) {
+    if constexpr (std::is_same_v<T, bool>) {
+        return padding_value != 0.0;
+    } else if constexpr (std::is_integral_v<T>) {
+        if (std::isinf(padding_value)) {
+            return padding_value > 0.0 ? std::numeric_limits<T>::max()
+                                       : std::numeric_limits<T>::lowest();
+        }
+        return static_cast<T>(padding_value);
+    } else {
+        return Scalar(padding_value).to<T>();
+    }
+}
+
+inline dim3 make_jagged_grid(int64_t total) {
+    constexpr int64_t kMaxBlocks = int64_t{1} << 20;
+    const int64_t blocks = (total + kThreads - 1) / kThreads;
+    return dim3(static_cast<unsigned>(std::min<int64_t>(blocks, kMaxBlocks)));
+}
+
+template <typename T>
+__global__ void jagged_to_padded_dense_kernel(
+    int64_t total,
+    int64_t max_len,
+    int64_t inner,
+    int64_t total_values_rows,
+    const T* __restrict__ values,
+    const int64_t* __restrict__ offsets,
+    T* __restrict__ out,
+    T pad_val) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    const int64_t row_elems = max_len * inner;
+    for (; idx < total; idx += stride) {
+        const int64_t b = idx / row_elems;
+        const int64_t rem = idx - b * row_elems;
+        const int64_t l = rem / inner;
+        const int64_t d = rem - l * inner;
+        const int64_t start = offsets[b];
+        const int64_t end = offsets[b + 1];
+        const int64_t seq_len = end - start;
+        if (l < seq_len && start >= 0 && (start + l) < total_values_rows) {
+            out[idx] = values[(start + l) * inner + d];
+        } else {
+            out[idx] = pad_val;
+        }
+    }
+}
+
+template <typename T>
+__global__ void padded_dense_to_jagged_kernel(
+    int64_t total,
+    int64_t batch,
+    int64_t max_len,
+    int64_t inner,
+    const T* __restrict__ padded,
+    const int64_t* __restrict__ offsets,
+    T* __restrict__ out,
+    T zero_val) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (; idx < total; idx += stride) {
+        const int64_t row = idx / inner;
+        const int64_t d = idx - row * inner;
+        // Upper-bound binary search on offsets[1..batch] to find the batch
+        // index b such that offsets[b] <= row < offsets[b + 1].
+        int64_t lo = 1;
+        int64_t hi = batch;
+        while (lo < hi) {
+            const int64_t mid = lo + ((hi - lo) >> 1);
+            if (offsets[mid] <= row) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (batch > 0 && offsets[lo] > row) {
+            const int64_t b = lo - 1;
+            const int64_t start = offsets[b];
+            const int64_t l = row - start;
+            if (l >= 0 && l < max_len) {
+                out[idx] = padded[(b * max_len + l) * inner + d];
+            } else {
+                out[idx] = zero_val;
+            }
+        } else {
+            out[idx] = zero_val;
+        }
+    }
+}
+
+} // anonymous namespace
+
+Tensor jagged_to_padded_dense_forward_cuda(
+    const Tensor& values, const std::vector<Tensor>& offsets_list,
+    const std::vector<int64_t>& max_lengths, double padding_value) {
+    if (offsets_list.size() != 1 || max_lengths.size() != 1) {
+        TP_THROW(RuntimeError,
+                 "_jagged_to_padded_dense_forward(): only a single jagged "
+                 "dim is supported for now");
+    }
+    const Tensor& offsets = offsets_list[0];
+    if (offsets.dim() != 1 || offsets.dtype() != DType::Int64 || offsets.size(0) < 1) {
+        TP_THROW(RuntimeError,
+                 "_jagged_to_padded_dense_forward(): expected 1-D Int64 "
+                 "offsets");
+    }
+    if (values.dim() < 1) {
+        TP_THROW(RuntimeError,
+                 "_jagged_to_padded_dense_forward(): expected values of rank "
+                 "at least 1");
+    }
+    const int64_t batch = offsets.size(0) - 1;
+    const int64_t max_length = max_lengths[0];
+    if (max_length < 0) {
+        TP_THROW(ValueError,
+                 "_jagged_to_padded_dense_forward(): max_length must be "
+                 "non-negative");
+    }
+    std::vector<int64_t> padded_shape{batch, max_length};
+    int64_t inner = 1;
+    for (int64_t j = 1; j < values.dim(); ++j) {
+        padded_shape.push_back(values.size(j));
+        inner *= values.size(j);
+    }
+    Tensor padded = Tensor::empty(padded_shape, values.dtype(), values.device());
+    const int64_t total = batch * max_length * inner;
+    if (total == 0) {
+        return padded;
+    }
+    Tensor values_c = values.contiguous();
+    Tensor offsets_c = offsets.device() == values.device()
+        ? offsets.contiguous()
+        : offsets.to(values.device()).contiguous();
+    const int64_t total_values_rows = values_c.size(0);
+    auto stream = getCurrentCUDAStream().stream();
+    dim3 grid = make_jagged_grid(total), block(kThreads);
+#define TP_J2PD(ctype, name_)                                               \
+    case DType::name_: {                                                    \
+        const ctype pad_val = cast_jagged_pad_value<ctype>(padding_value);  \
+        jagged_to_padded_dense_kernel<ctype><<<grid, block, 0, stream>>>(   \
+            total, max_length, inner, total_values_rows,                    \
+            values_c.data_ptr<ctype>(), offsets_c.data_ptr<int64_t>(),      \
+            padded.data_ptr<ctype>(), pad_val);                             \
+        break;                                                              \
+    }
+    switch (values.dtype()) {
+        TENSORPLAY_FORALL_SCALAR_TYPES_WITH_COMPLEX(TP_J2PD)
+        default:
+            TP_THROW(TypeError,
+                     "_jagged_to_padded_dense_forward: unsupported dtype");
+    }
+#undef TP_J2PD
+    CUDA_CHECK(cudaGetLastError());
+    return padded;
+}
+
+Tensor padded_dense_to_jagged_forward_cuda(
+    const Tensor& padded, const std::vector<Tensor>& offsets_list,
+    std::optional<int64_t> total_l) {
+    if (offsets_list.size() != 1) {
+        TP_THROW(RuntimeError,
+                 "_padded_dense_to_jagged_forward(): only a single jagged "
+                 "dim is supported for now");
+    }
+    const Tensor& offsets = offsets_list[0];
+    if (offsets.dim() != 1 || offsets.dtype() != DType::Int64 || offsets.size(0) < 1) {
+        TP_THROW(RuntimeError,
+                 "_padded_dense_to_jagged_forward(): expected 1-D Int64 "
+                 "offsets");
+    }
+    if (padded.dim() < 2) {
+        TP_THROW(RuntimeError,
+                 "_padded_dense_to_jagged_forward(): expected a padded batch "
+                 "of rank at least 2");
+    }
+    const int64_t batch = offsets.size(0) - 1;
+    if (padded.size(0) != batch) {
+        TP_THROW(RuntimeError,
+                 "_padded_dense_to_jagged_forward(): padded batch size must "
+                 "match offsets.size(0) - 1");
+    }
+    Tensor offsets_c = offsets.device() == padded.device()
+        ? offsets.contiguous()
+        : offsets.to(padded.device()).contiguous();
+    auto stream = getCurrentCUDAStream().stream();
+    int64_t total_length = 0;
+    if (total_l.has_value()) {
+        total_length = *total_l;
+        if (total_length < 0) {
+            TP_THROW(ValueError,
+                     "_padded_dense_to_jagged_forward(): total_L must be "
+                     "non-negative");
+        }
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(
+            &total_length,
+            offsets_c.data_ptr<int64_t>() + batch,
+            sizeof(int64_t),
+            cudaMemcpyDeviceToHost,
+            stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    std::vector<int64_t> values_shape{total_length};
+    int64_t inner = 1;
+    for (int64_t j = 2; j < padded.dim(); ++j) {
+        values_shape.push_back(padded.size(j));
+        inner *= padded.size(j);
+    }
+    Tensor values = Tensor::empty(values_shape, padded.dtype(), padded.device());
+    const int64_t total = total_length * inner;
+    if (total == 0) {
+        return values;
+    }
+    Tensor padded_c = padded.contiguous();
+    const int64_t max_len = padded_c.size(1);
+    dim3 grid = make_jagged_grid(total), block(kThreads);
+#define TP_PD2J(ctype, name_)                                               \
+    case DType::name_: {                                                    \
+        const ctype zero_val = cast_jagged_pad_value<ctype>(0.0);           \
+        padded_dense_to_jagged_kernel<ctype><<<grid, block, 0, stream>>>(   \
+            total, batch, max_len, inner,                                   \
+            padded_c.data_ptr<ctype>(), offsets_c.data_ptr<int64_t>(),      \
+            values.data_ptr<ctype>(), zero_val);                            \
+        break;                                                              \
+    }
+    switch (padded.dtype()) {
+        TENSORPLAY_FORALL_SCALAR_TYPES_WITH_COMPLEX(TP_PD2J)
+        default:
+            TP_THROW(TypeError,
+                     "_padded_dense_to_jagged_forward: unsupported dtype");
+    }
+#undef TP_PD2J
+    CUDA_CHECK(cudaGetLastError());
+    return values;
+}
+
 
 TENSORPLAY_LIBRARY_IMPL(CUDA, ShapeOpsKernels) {
     m.impl("trace", trace_cuda);
@@ -1226,6 +1474,8 @@ TENSORPLAY_LIBRARY_IMPL(CUDA, ShapeOpsKernels) {
     m.impl("select_scatter", select_scatter_cuda);
     m.impl("slice_scatter", slice_scatter_cuda);
     m.impl("diagonal_scatter", diagonal_scatter_cuda);
+    m.impl("_jagged_to_padded_dense_forward", jagged_to_padded_dense_forward_cuda);
+    m.impl("_padded_dense_to_jagged_forward", padded_dense_to_jagged_forward_cuda);
 }
 
 } // namespace cuda

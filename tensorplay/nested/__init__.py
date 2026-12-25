@@ -22,8 +22,12 @@ from tensorplay._C import (
     _nested_tensor_from_tensor_list,
     _nested_view_from_buffer,
     nested_to_padded_tensor,
-    _nested_view_from_jagged,
-    _nested_get_jagged_dummy,
+)
+from ._internal.nested_tensor import (
+    NestedTensor,
+    jagged_from_dense as _jagged_from_dense_impl,
+    jagged_from_list as _jagged_from_list_impl,
+    nested_view_from_values_offsets as _nested_view_from_values_offsets,
 )
 
 __all__ = [
@@ -123,49 +127,13 @@ def _jagged_ragged_axis(sizes):
 
 def _jagged_from_list(tensors, dtype=None, device=None):
     """Packs a tensor list into one buffer split by cumulative offsets."""
-    tensors = list(tensors)
-    if not tensors:
-        raise RuntimeError(
-            "nested tensor construction: expected a non-empty list of tensors"
-        )
-    if len({t.dim() for t in tensors}) != 1:
-        raise RuntimeError(
-            "nested tensor construction: all constituents must have the same "
-            "dim()"
-        )
-    if tensors[0].dim() == 0:
-        raise RuntimeError(
-            "nested tensor construction: constituents must not be zero-dim"
-        )
-    sizes = [tuple(t.shape) for t in tensors]
-    ragged_idx = _jagged_ragged_axis(sizes)
-    values = tp.cat(tensors, ragged_idx - 1)
-    if dtype is not None or device is not None:
-        values = values.to(device=device, dtype=dtype)
-    ragged_lengths = tp.tensor(
-        [size[ragged_idx - 1] for size in sizes],
-        dtype=tp.int64,
-        device=values.device,
-    )
-    offsets = _lengths_to_offsets(ragged_lengths)
-    return _nested_view_from_jagged(
-        values, offsets, _nested_get_jagged_dummy(values), None, ragged_idx,
-        None, None,
-    )
+    nt, _ = _jagged_from_list_impl(tensors, dtype=dtype, device=device)
+    return nt
 
 
 def _jagged_from_dense(ts, dtype=None, device=None):
     """Splits a dense batch along its second axis into equal-length rows."""
-    batch, ragged = ts.size(0), ts.size(1)
-    values = ts.reshape(batch * ragged, *tuple(ts.shape)[2:])
-    if dtype is not None or device is not None:
-        values = values.to(device=device, dtype=dtype)
-    offsets = tp.arange(
-        0, batch * ragged + 1, ragged, dtype=tp.int64, device=values.device
-    )
-    return _nested_view_from_jagged(
-        values, offsets, _nested_get_jagged_dummy(values), None, 1, None, None
-    )
+    return _jagged_from_dense_impl(ts, dtype=dtype, device=device)
 
 
 def _broadcast_ints(value, batch, name):
@@ -283,7 +251,8 @@ def nested_tensor(ts, *, dtype=None, device=None, requires_grad=False,
                 "nested_tensor(): pin_memory is not supported for the jagged "
                 "layout"
             )
-        nt = _jagged_from_list(ts, dtype=dtype, device=device)
+        with tp.no_grad():
+            nt = _jagged_from_list(ts, dtype=dtype, device=device)
     else:
         nt = _nested_tensor_from_tensor_list(
             list(ts), dtype=dtype, layout=_STRIDED_TAG, device=device,
@@ -354,9 +323,13 @@ def nested_tensor_from_jagged(values, offsets=None, lengths=None,
         raise ValueError(
             "expected jagged_dim >= 1, but got " + str(jagged_dim)
         )
-    return _nested_view_from_jagged(
-        values, offsets, _nested_get_jagged_dummy(values), lengths, jagged_dim,
-        None, None,
+    return _nested_view_from_values_offsets(
+        values,
+        offsets,
+        lengths=lengths,
+        ragged_idx=jagged_dim,
+        min_seqlen=min_seqlen,
+        max_seqlen=max_seqlen,
     )
 
 
@@ -431,14 +404,13 @@ def narrow(tensor, dim, start, length, layout=None):
         dtype=tp.int64,
         device=tensor.device,
     )
-    return _nested_view_from_jagged(
+    return _nested_view_from_values_offsets(
         values,
         offsets,
-        _nested_get_jagged_dummy(values),
-        tp.tensor(row_lengths, dtype=tp.int64, device=tensor.device),
-        1,
-        None,
-        None,
+        lengths=tp.tensor(row_lengths, dtype=tp.int64, device=tensor.device),
+        ragged_idx=1,
+        min_seqlen=min(row_lengths) if row_lengths else 0,
+        max_seqlen=max(row_lengths) if row_lengths else 0,
     )
 
 
@@ -471,9 +443,11 @@ def masked_select(tensor, mask):
     expanded_mask = mask.expand(tensor.shape)
     res_lengths = expanded_mask.sum(dim=tensor.dim() - 1).view(-1)
     offsets = _lengths_to_offsets(res_lengths)
-    return _nested_view_from_jagged(
-        res_values, offsets, _nested_get_jagged_dummy(res_values), None, 1,
-        None, None,
+    return _nested_view_from_values_offsets(
+        res_values,
+        offsets,
+        lengths=None,
+        ragged_idx=1,
     )
 
 
@@ -499,7 +473,10 @@ def to_padded_tensor(input, padding, output_size=None, out=None):
     Returns:
         Tensor: the dense padded tensor.
     """
-    result = nested_to_padded_tensor(input, padding, output_size)
+    if isinstance(input, NestedTensor):
+        result = input.to_padded_tensor(padding, output_size=output_size)
+    else:
+        result = nested_to_padded_tensor(input, padding, output_size)
     if out is not None:
         out.copy_(result)
         return out

@@ -263,17 +263,24 @@ public:
     void clear_symbolic_sizes_strides();
 
     // The dispatch key set describing this tensor and its backend. Sparse
-    // layouts route to the Sparse backend key regardless of the device's
-    // dense backend, so sparse registrations are selected ahead of the
-    // dense kernels a plain device lookup would find.
+    // layouts route to the Sparse backend key, and nested layouts route to
+    // the NestedTensor backend key, ahead of the device's dense backend.
+    // Nested tensors retain the device's dense autograd key so autograd
+    // registrations on AutogradCPU / AutogradCUDA remain reachable.
     DispatchKeySet key_set() const {
         if (TP_LIKELY(key_set_cache_valid_)) return key_set_cache_;
         const bool has_sparse = extra_meta_ && extra_meta_->sparse_state != nullptr;
+        const bool has_nested = extra_meta_ && extra_meta_->nested_state != nullptr;
+        const DispatchKey dense_backend = computeDispatchKey(device_);
         const DispatchKey backend = has_sparse
             ? (device_.is_cuda() ? DispatchKey::SparseCUDA
                : device_.is_cpu() ? DispatchKey::SparseCPU
                    : DispatchKey::Sparse)
-            : computeDispatchKey(device_);
+            : (has_nested
+                ? (device_.is_cuda() ? DispatchKey::NestedTensorCUDA
+                   : device_.is_cpu() ? DispatchKey::NestedTensorCPU
+                       : dense_backend)
+                : dense_backend);
         DispatchKeySet ks;
         ks.add(backend);
         if (conjugated_) ks.add(DispatchKey::Conjugate);
@@ -281,7 +288,7 @@ public:
         if (is_batched()) {
             ks.add(toVmapKey(backend));
         } else if (!inference_tensor_) {
-            ks.add(toAutogradKey(backend));
+            ks.add(toAutogradKey(has_nested && !has_sparse ? dense_backend : backend));
         }
         key_set_cache_ = ks;
         key_set_cache_valid_ = true;
@@ -327,9 +334,11 @@ public:
     void set_nested_state(std::shared_ptr<NestedState> state) {
         if (!state) {
             if (extra_meta_) extra_meta_->nested_state.reset();
+            invalidate_key_set();
             return;
         }
         ensure_extra_meta().nested_state = std::move(state);
+        invalidate_key_set();
     }
     // Mounts per-constituent metadata (all three tables Int64 on the buffer
     // device) onto a flat buffer impl.  `layout` records the entry
@@ -344,6 +353,7 @@ public:
         state->storage_offsets = std::move(offsets);
         state->layout = layout;
         ensure_extra_meta().nested_state = std::move(state);
+        invalidate_key_set();
     }
 
     bool is_batched() const noexcept {
