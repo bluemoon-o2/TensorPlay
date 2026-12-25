@@ -141,6 +141,9 @@ int register_host_fallbacks(DispatchKey key) {
         const std::string name(schema.name);
         if (!dispatcher.has_kernel(name, key) &&
             !dispatcher.has_kernel(name, DispatchKey::Composite) &&
+            !dispatcher.has_kernel(name, DispatchKey::CompositeExplicitAutograd) &&
+            !dispatcher.has_kernel(name, DispatchKey::CompositeExplicitAutogradNonFunctional) &&
+            !dispatcher.has_kernel(name, DispatchKey::CompositeImplicitAutograd) &&
             dispatcher.has_kernel(name, DispatchKey::CPU)) {
             dispatcher.registerBoxedKernel(name, key, detail::host_fallback);
             ++count;

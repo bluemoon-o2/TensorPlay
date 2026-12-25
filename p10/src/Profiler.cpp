@@ -67,6 +67,10 @@ thread_local struct {
     uint32_t stack_id = Event::kNoSite;
 } t_pending_site;
 
+// Live user-annotation slots of this thread (strict LIFO via the context
+// manager contract).
+thread_local std::vector<size_t> t_user_stack;
+
 void clear_session_locked() {
     if (!g_events) g_events = new std::vector<Event>();
     if (!g_mem_events) g_mem_events = new std::vector<MemEvent>();
@@ -92,6 +96,10 @@ TENSORPLAY_API std::atomic<bool> g_mem_capture{false};
 void profiler_start() {
     std::lock_guard<std::mutex> lock(g_mutex);
     clear_session_locked();
+    t_user_stack.clear();
+    t_pending_site.valid = false;
+    t_pending_site.site_id = Event::kNoSite;
+    t_pending_site.stack_id = Event::kNoSite;
     g_active.store(true, std::memory_order_release);
 }
 
@@ -119,6 +127,7 @@ std::vector<Event> profiler_stop() {
         });
     }
     std::lock_guard<std::mutex> lock(g_mutex);
+    t_user_stack.clear();
     std::vector<Event> out;
     if (g_events) {
         out = std::move(*g_events);
@@ -142,6 +151,7 @@ void set_python_site(const char* file, int line) {
     const uint32_t id = intern_site(file, line);
     t_pending_site.valid = true;
     t_pending_site.site_id = id;
+    t_pending_site.stack_id = Event::kNoSite;
 }
 
 void set_python_stack(std::vector<ProfFrame>&& frames) {
@@ -266,7 +276,7 @@ uint32_t intern_site(const char* file, int line) {
     if (it != g_site_index->end()) return it->second;
     const uint32_t id = static_cast<uint32_t>(g_site_table->size());
     g_site_table->emplace_back(std::move(key), line);
-    (*g_site_index)[key] = id;
+    (*g_site_index)[g_site_table->back().first] = id;
     return id;
 }
 
@@ -379,12 +389,6 @@ void OpRecord::set_shapes(ShapeVec&& shapes) {
     set_io_meta(std::move(shapes), DtypeVec{});
 }
 
-namespace {
-// Live user-annotation slots of this thread (strict LIFO via the context
-// manager contract).
-thread_local std::vector<size_t> t_user_stack;
-} // namespace
-
 void user_span_begin(const std::string& name) {
     if (!g_active.load(std::memory_order_acquire)) return;
     const uint64_t start = now_ns();
@@ -414,9 +418,9 @@ void user_span_begin(const std::string& name) {
 
 void user_span_end() {
     const uint64_t end = now_ns();
-    tensorplay::prof::nvtx_span_end();
     std::lock_guard<std::mutex> lock(g_mutex);
     if (t_user_stack.empty()) return;
+    tensorplay::prof::nvtx_span_end();
     const size_t slot = t_user_stack.back();
     t_user_stack.pop_back();
     if (slot < g_events->size()) (*g_events)[slot].end_ns = end;

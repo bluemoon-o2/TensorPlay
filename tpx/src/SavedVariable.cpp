@@ -60,6 +60,7 @@ void SavedVariable::save(const Tensor& tensor, bool is_output) {
         data_ = Tensor();
         packed_.reset();
         hooks_.reset();
+        version_counter_ = VariableVersion(false);
         saved_version_ = 0;
         return;
     }
@@ -74,7 +75,8 @@ void SavedVariable::save(const Tensor& tensor, bool is_output) {
     was_default_constructed_ = false;
     hooks_ = current_saved_variable_hooks();
     data_ = is_output ? tensor.detach() : tensor;
-    saved_version_ = tensor.unsafeGetTensorImpl()->version();
+    version_counter_ = tensor.unsafeGetTensorImpl()->version_counter();
+    saved_version_ = version_counter_.current_version();
     // The detached output loses its tangent; a forward-over-reverse pass
     // reads it back, so it is kept as it is now.  Hold the output's own
     // tangent slot rather than a copy: the generated wrapper attaches the
@@ -146,6 +148,16 @@ Tensor SavedVariable::unpack_output(const std::shared_ptr<Node>& owner,
 
 Tensor SavedVariable::unpack() const {
     if (hooks_) {
+        if (version_counter_.is_enabled()) {
+            const uint32_t current = version_counter_.current_version();
+            if (current != saved_version_) {
+                TP_THROW(RuntimeError,
+                         "one of the variables needed for gradient computation has "
+                         "been modified by an inplace operation: [saved version: " +
+                             std::to_string(saved_version_) +
+                             "; current version: " + std::to_string(current) + "]");
+            }
+        }
         return with_fw_grad(hooks_->unpack(packed_));
     }
     if (!data_.defined()) {

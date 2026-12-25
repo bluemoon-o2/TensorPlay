@@ -16,10 +16,15 @@ namespace python_dispatch {
 // pointer is what lets it be destroyed on demand: the guard is neither
 // copyable nor movable, and this has to be movable to be handed to Python.
 struct PythonDispatcherGuard {
-    explicit PythonDispatcherGuard(DispatchKey key)
-        : guard_(std::make_unique<impl::IncludeDispatchKeyGuard>(key)) {}
+    explicit PythonDispatcherGuard(DispatchKey key) : key_(key) {}
+    void acquire() {
+        if (!guard_) {
+            guard_ = std::make_unique<impl::IncludeDispatchKeyGuard>(key_);
+        }
+    }
     void release() { guard_.reset(); }
 
+    DispatchKey key_;
     std::unique_ptr<impl::IncludeDispatchKeyGuard> guard_;
 };
 
@@ -179,7 +184,16 @@ KernelFunction implicit_autograd_kernel(const OpEntry& entry,
     // An operator with a derivative records its history whole and is the
     // mode's to see whole.
     if (handle.getKernel(toAutogradKey(backend)) != nullptr) return nullptr;
-    const KernelFunction composite = handle.getKernel(DispatchKey::Composite);
+    KernelFunction composite = handle.getKernel(DispatchKey::CompositeImplicitAutograd);
+    if (composite == nullptr) {
+        composite = handle.getKernel(DispatchKey::Composite);
+    }
+    if (composite == nullptr) {
+        composite = handle.getKernel(DispatchKey::CompositeExplicitAutograd);
+    }
+    if (composite == nullptr) {
+        composite = handle.getKernel(DispatchKey::CompositeExplicitAutogradNonFunctional);
+    }
     if (composite == nullptr) return nullptr;
     // A backend kernel of its own is a primitive the mode has to see.
     const KernelFunction own = dispatcher.direct_kernel(entry.name, backend);
@@ -456,7 +470,7 @@ void init_python_dispatch(py::module_& m) {
     using Guard = tensorplay::python_dispatch::PythonDispatcherGuard;
     py::class_<Guard>(m, "_IncludePythonDispatcher")
         .def(py::init([]() { return Guard{tensorplay::DispatchKey::Python}; }))
-        .def("__enter__", [](Guard&) -> void {})
+        .def("__enter__", [](Guard& self) -> void { self.acquire(); })
         .def(
             "__exit__",
             [](Guard& self, const py::object&, const py::object&,
@@ -464,8 +478,4 @@ void init_python_dispatch(py::module_& m) {
                 self.release();
                 return false;
             });
-    m.def("_python_dispatch_key_included", []() {
-        return tensorplay::impl::tls_local_dispatch_key_set().included.has(
-            tensorplay::DispatchKey::Python);
-    });
 }

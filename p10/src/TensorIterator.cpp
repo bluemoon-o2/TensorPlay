@@ -1,5 +1,6 @@
 #include "TensorIterator.h"
 #include "TensorIteratorInternal.h"
+#include "Context.h"
 #include "SizesAndStrides.h"
 #include "Tensor.h"
 #include "ErrorReporting.h"
@@ -151,10 +152,22 @@ bool reaches_partial_overlap(const Tensor& output, const Tensor& input) {
          input_begin < output_begin + output_bytes;
 }
 
-// Simplified canCast: casting is always allowed between the supported CPU
-// types; only undefined dtypes are rejected.
+// Safe dtype cast rules for output enforcement: disallow complex -> non-complex,
+// floating -> integral, and non-bool -> bool.
 bool can_cast(ScalarType from, ScalarType to) {
-  return from != ScalarType::Undefined && to != ScalarType::Undefined;
+  if (from == ScalarType::Undefined || to == ScalarType::Undefined) {
+    return false;
+  }
+  if (isComplexType(from) && !isComplexType(to)) {
+    return false;
+  }
+  if (isFloatingType(from) && isIntegralType(to, /*includeBool=*/false)) {
+    return false;
+  }
+  if (from != ScalarType::Bool && to == ScalarType::Bool) {
+    return false;
+  }
+  return true;
 }
 
 Tensor resize_output(const Tensor& t, const DimVector& sizes) {
@@ -437,7 +450,7 @@ void TensorIteratorBase::compute_types(const TensorIteratorConfig& config) {
   // Promotes common dtype to the default float scalar type, if needed
   if (config.promote_integer_inputs_to_float_ &&
       isIntegralType(common_dtype_, /*includeBool=*/true)) {
-    common_dtype_ = DType::Float32;
+    common_dtype_ = globalContext().defaultDType();
   }
 
   // Reviews operands (2/2)
@@ -1061,7 +1074,14 @@ bool TensorIteratorBase::can_use_32bit_indexing() const {
   for (auto& op : operands_) {
     int64_t max_offset = 1;
     for (const auto dim : irange(ndim())) {
-      max_offset += (shape_[dim] - 1) * op.stride_bytes[dim];
+      if (shape_[dim] == 0) {
+        continue;
+      }
+      const int64_t span = (shape_[dim] - 1) * std::abs(op.stride_bytes[dim]);
+      if (span < 0 || span > max_value - max_offset) {
+        return false;
+      }
+      max_offset += span;
     }
     if (max_offset > max_value) {
       return false;

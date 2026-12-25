@@ -342,7 +342,20 @@ enum class ArithOp { Add, Sub, Mul, Div };
 
 inline PyObject* arithmetic_call(PyObject* self_obj, PyObject* const* args,
                                  Py_ssize_t nargs, PyObject* kwnames,
-                                 int index, ArithOp op, bool reflected) {
+                                 int index, const char* op_name,
+                                 ArithOp op, bool reflected) {
+    if (tpx_py_hooks_active(self_obj, args, nargs, kwnames)) {
+        PyObject* dispatch_result = nullptr;
+        const int mode_status = tpx_py_try_function_mode_dispatch(
+            op_name, self_obj, true, args, nargs, kwnames, &dispatch_result);
+        if (mode_status != 0) return dispatch_result;
+        const int fn_status = tpx_py_try_tensor_function_dispatch(
+            op_name, self_obj, true, args, nargs, kwnames, &dispatch_result);
+        if (fn_status != 0) return dispatch_result;
+        const int sub_status = tpx_py_try_tensor_subclass_dispatch(
+            op_name, self_obj, true, args, nargs, kwnames, &dispatch_result);
+        if (sub_status != 0) return dispatch_result;
+    }
     if (nargs == 1 && (kwnames == nullptr || PyTuple_GET_SIZE(kwnames) == 0)) {
         PyObject* other = args[0];
         if (Py_TYPE(self_obj) == Py_TYPE(other) &&
@@ -384,21 +397,21 @@ inline PyObject* arithmetic_call(PyObject* self_obj, PyObject* const* args,
     return forward(g_arithmetic[index], self_obj, args, nargs, kwnames);
 }
 
-#define TPX_ARITH_TRAMPOLINE(name, index, op, reflected)                    \
+#define TPX_ARITH_TRAMPOLINE(name, index, op_str, op, reflected)            \
     inline PyObject* arith_##name(PyObject* self_obj, PyObject* const* args, \
                                   Py_ssize_t nargs, PyObject* kwnames) {     \
-        return arithmetic_call(self_obj, args, nargs, kwnames, index, op,    \
-                               reflected);                                  \
+        return arithmetic_call(self_obj, args, nargs, kwnames, index,        \
+                               op_str, op, reflected);                       \
     }
 
-TPX_ARITH_TRAMPOLINE(add, 0, ArithOp::Add, false)
-TPX_ARITH_TRAMPOLINE(sub, 1, ArithOp::Sub, false)
-TPX_ARITH_TRAMPOLINE(mul, 2, ArithOp::Mul, false)
-TPX_ARITH_TRAMPOLINE(truediv, 3, ArithOp::Div, false)
-TPX_ARITH_TRAMPOLINE(radd, 4, ArithOp::Add, true)
-TPX_ARITH_TRAMPOLINE(rsub, 5, ArithOp::Sub, true)
-TPX_ARITH_TRAMPOLINE(rmul, 6, ArithOp::Mul, true)
-TPX_ARITH_TRAMPOLINE(rtruediv, 7, ArithOp::Div, true)
+TPX_ARITH_TRAMPOLINE(add, 0, "__add__", ArithOp::Add, false)
+TPX_ARITH_TRAMPOLINE(sub, 1, "__sub__", ArithOp::Sub, false)
+TPX_ARITH_TRAMPOLINE(mul, 2, "__mul__", ArithOp::Mul, false)
+TPX_ARITH_TRAMPOLINE(truediv, 3, "__truediv__", ArithOp::Div, false)
+TPX_ARITH_TRAMPOLINE(radd, 4, "__radd__", ArithOp::Add, true)
+TPX_ARITH_TRAMPOLINE(rsub, 5, "__rsub__", ArithOp::Sub, true)
+TPX_ARITH_TRAMPOLINE(rmul, 6, "__rmul__", ArithOp::Mul, true)
+TPX_ARITH_TRAMPOLINE(rtruediv, 7, "__rtruediv__", ArithOp::Div, true)
 
 #undef TPX_ARITH_TRAMPOLINE
 

@@ -4,8 +4,28 @@
 #include "Storage.h"
 #include "Tensor.h"
 #include "tensorplay/ops/TensorRedispatchGenerated.h"
+#include <mutex>
 
 namespace tensorplay {
+
+namespace {
+// Guards deferred copy-on-write, pending negation, and lazy conjugate
+// materialization against concurrent const data() accesses on the same tensor.
+std::recursive_mutex& cow_materialize_mutex() {
+    static std::recursive_mutex m;
+    return m;
+}
+
+PyObjectHooks g_pyobject_hooks{};
+} // namespace
+
+void register_pyobject_hooks(const PyObjectHooks& hooks) noexcept {
+    g_pyobject_hooks = hooks;
+}
+
+const PyObjectHooks& get_pyobject_hooks() noexcept {
+    return g_pyobject_hooks;
+}
 
 // Resolve the deferred state carried by this tensor's bytes: take a private
 // block while another storage still observes it, then apply a pending sign to
@@ -15,19 +35,28 @@ namespace tensorplay {
 // Runs at most once per deferral, and a tensor that is never reached pays
 // nothing: the last holder simply takes the block back instead of copying.
 void TensorImpl::cow_materialize() const {
+    std::lock_guard<std::recursive_mutex> lock(cow_materialize_mutex());
     if (!storage_.defined()) return;
     StorageImpl* impl = storage_.unsafeGetStorageImpl().get();
     if (impl != nullptr) {
         impl->detach_bytes();
         if (impl->take_negation()) {
             // The bytes now hold the values as stored, and this tensor's logical values
-            // are their negation; fold the sign into the bytes so that every later
-            // reader (kernels, exports, views) sees the final values directly.
-            const bool saved_conj = conjugated_;
-            conjugated_ = false;
-            Tensor mirror(make_intrusive<TensorImpl>(*const_cast<TensorImpl*>(this)));
-            conjugated_ = saved_conj;
-            detail::redispatch_neg_out_function(mirror, mirror);
+            // are their negation; fold the sign into the entire detached storage so
+            // sibling views sharing this storage also observe the negated values.
+            invalidate_key_set();
+            const size_t nbytes = storage_.nbytes();
+            const size_t elem_size = elementSize(dtype_);
+            const int64_t count = elem_size > 0 ? static_cast<int64_t>(nbytes / elem_size) : 0;
+            if (count > 0 && !device_.is_meta()) {
+                Tensor flat(make_intrusive<TensorImpl>(
+                    storage_, std::vector<int64_t>{count}, dtype_, 0));
+                impl::ExcludeDispatchKeyGuard below(
+                    DispatchKeySet::autograd_keys() |
+                    DispatchKeySet::autocast_keys() |
+                    DispatchKeySet::vmap_keys());
+                detail::redispatch_neg_out_function(flat, flat);
+            }
         }
     }
     if (conjugated_) {
@@ -72,8 +101,16 @@ const char* toString(MemoryFormat format) {
 }
 
 TensorImpl::TensorImpl()
-    : storage_offset_(0), dtype_(DType::Float32), device_(DeviceType::CPU),
-      is_contiguous_(true) {
+    : storage_offset_(0),
+      device_(DeviceType::CPU),
+      dtype_(DType::Float32),
+      memory_format_(MemoryFormat::Contiguous),
+      inference_tensor_(InferenceMode::is_enabled()),
+      is_contiguous_(true),
+      is_view_(false),
+      conjugated_(false),
+      is_wrapped_number_(false),
+      key_set_cache_valid_(false) {
 }
 
 TensorImpl::TensorImpl(const std::vector<int64_t>& sizes, DType dtype, const Device& device)
@@ -81,8 +118,17 @@ TensorImpl::TensorImpl(const std::vector<int64_t>& sizes, DType dtype, const Dev
 
 TensorImpl::TensorImpl(const std::vector<int64_t>& sizes, DType dtype,
                        const Device& device, bool allocate_storage)
-    : storage_offset_(0), sizes_and_strides_(sizes), dtype_(dtype), device_(device),
-      is_contiguous_(true) {
+    : sizes_and_strides_(sizes),
+      storage_offset_(0),
+      device_(device),
+      dtype_(dtype),
+      memory_format_(MemoryFormat::Contiguous),
+      inference_tensor_(InferenceMode::is_enabled()),
+      is_contiguous_(true),
+      is_view_(false),
+      conjugated_(false),
+      is_wrapped_number_(false),
+      key_set_cache_valid_(false) {
     // Every dense allocation derives its byte count from these values, so a
     // negative entry would wrap the size_t product into a bogus (huge)
     // allocation or an out-of-range memset rather than failing loudly.
@@ -104,8 +150,17 @@ TensorImpl::TensorImpl(const std::vector<int64_t>& sizes, DType dtype,
 }
 
 TensorImpl::TensorImpl(const std::vector<int64_t>& sizes, const std::vector<int64_t>& strides, DType dtype, const Device& device)
-    : storage_offset_(0), sizes_and_strides_(sizes, strides), dtype_(dtype), device_(device),
-      is_contiguous_(false) {
+    : sizes_and_strides_(sizes, strides),
+      storage_offset_(0),
+      device_(device),
+      dtype_(dtype),
+      memory_format_(MemoryFormat::Contiguous),
+      inference_tensor_(InferenceMode::is_enabled()),
+      is_contiguous_(false),
+      is_view_(false),
+      conjugated_(false),
+      is_wrapped_number_(false),
+      key_set_cache_valid_(false) {
     is_contiguous_ = sizes_and_strides_.is_contiguous();
 
     for (const int64_t s : sizes) {
@@ -124,73 +179,114 @@ TensorImpl::TensorImpl(const std::vector<int64_t>& sizes, const std::vector<int6
 }
 
 TensorImpl::TensorImpl(Storage storage, const std::vector<int64_t>& sizes, DType dtype, size_t storage_offset)
-    : storage_offset_(storage_offset), sizes_and_strides_(sizes), dtype_(dtype),
-      device_(storage.device()), is_contiguous_(true) {
-    storage_ = std::move(storage);
+    : storage_(std::move(storage)),
+      sizes_and_strides_(sizes),
+      storage_offset_(storage_offset),
+      device_(storage_.device()),
+      dtype_(dtype),
+      memory_format_(MemoryFormat::Contiguous),
+      inference_tensor_(InferenceMode::is_enabled()),
+      is_contiguous_(true),
+      is_view_(false),
+      conjugated_(false),
+      is_wrapped_number_(false),
+      key_set_cache_valid_(false) {
     is_contiguous_ = sizes_and_strides_.is_contiguous();
 }
 
 TensorImpl::TensorImpl(Storage storage, const std::vector<int64_t>& sizes, const std::vector<int64_t>& strides, DType dtype, size_t storage_offset)
-    : storage_offset_(storage_offset), sizes_and_strides_(sizes, strides), dtype_(dtype),
-      device_(storage.device()), is_contiguous_(false) {
-    storage_ = std::move(storage);
+    : storage_(std::move(storage)),
+      sizes_and_strides_(sizes, strides),
+      storage_offset_(storage_offset),
+      device_(storage_.device()),
+      dtype_(dtype),
+      memory_format_(MemoryFormat::Contiguous),
+      inference_tensor_(InferenceMode::is_enabled()),
+      is_contiguous_(false),
+      is_view_(false),
+      conjugated_(false),
+      is_wrapped_number_(false),
+      key_set_cache_valid_(false) {
     is_contiguous_ = sizes_and_strides_.is_contiguous();
 }
 
 TensorImpl::TensorImpl(intrusive_ptr<TensorImpl> transform_value,
                        const std::vector<int64_t>& sizes,
                        const std::vector<int64_t>& strides)
-    : storage_offset_(0), sizes_and_strides_(sizes, strides),
-      dtype_(transform_value ? transform_value->dtype() : DType::Undefined),
+    : sizes_and_strides_(sizes, strides),
+      storage_offset_(0),
       device_(transform_value ? transform_value->device() : Device(DeviceType::CPU)),
+      dtype_(transform_value ? transform_value->dtype() : DType::Undefined),
+      memory_format_(MemoryFormat::Contiguous),
+      inference_tensor_(InferenceMode::is_enabled()),
       is_contiguous_(sizes_and_strides_.is_contiguous()),
-      transform_value_(std::move(transform_value)) {
-    shared_state_ = std::make_shared<SharedState>();
+      is_view_(false),
+      conjugated_(false),
+      is_wrapped_number_(false),
+      key_set_cache_valid_(false) {
+    auto& extra = ensure_extra_meta();
+    extra.transform_value = std::move(transform_value);
+    extra.shared_state = std::make_shared<SharedState>();
 }
 
-// Copy does not carry autograd metadata: copies start fresh, matching
+// Copy does not carry autograd metadata or wrapper identity: copies start fresh.
 TensorImpl::TensorImpl(const TensorImpl& other)
-    : storage_offset_(other.storage_offset_),
-      sizes_and_strides_(other.sizes_and_strides_),
-      dtype_(other.dtype_),
-      device_(other.device_),
+    : storage_(other.storage_),
+      extra_meta_(other.extra_meta_ ? std::make_unique<ExtraMeta>(*other.extra_meta_) : nullptr),
       version_counter_(other.version_counter_),
-      inference_tensor_(other.inference_tensor_),
-      is_contiguous_(other.is_contiguous_),
-      memory_format_(other.memory_format_),
-      conjugated_(other.conjugated_),
-      storage_(other.storage_),
-      shared_state_(other.shared_state_),
-      sparse_state_(other.sparse_state_),
-      nested_state_(other.nested_state_),
-      transform_value_(other.transform_value_),
-      transform_batch_dim_(other.transform_batch_dim_),
-      transform_level_(other.transform_level_),
-      quantizer_(other.quantizer_) {}
-TensorImpl::TensorImpl(TensorImpl&& other) noexcept
-    : storage_offset_(other.storage_offset_),
-      sizes_and_strides_(std::move(other.sizes_and_strides_)),
+      sizes_and_strides_(other.sizes_and_strides_),
+      storage_offset_(other.storage_offset_),
+      device_(other.device_),
       dtype_(other.dtype_),
-      device_(std::move(other.device_)),
-      version_counter_(std::move(other.version_counter_)),
+      memory_format_(other.memory_format_),
       inference_tensor_(other.inference_tensor_),
       is_contiguous_(other.is_contiguous_),
-      memory_format_(other.memory_format_),
+      is_view_(false),
+      conjugated_(other.conjugated_),
+      is_wrapped_number_(false),
+      key_set_cache_valid_(false) {}
+
+TensorImpl::TensorImpl(TensorImpl&& other) noexcept
+    : storage_(std::move(other.storage_)),
       autograd_meta_(std::move(other.autograd_meta_)),
+      extra_meta_(std::move(other.extra_meta_)),
+      version_counter_(std::move(other.version_counter_)),
+      sizes_and_strides_(std::move(other.sizes_and_strides_)),
+      storage_offset_(other.storage_offset_),
+      device_(std::move(other.device_)),
+      key_set_cache_(other.key_set_cache_),
+      dtype_(other.dtype_),
+      memory_format_(other.memory_format_),
+      inference_tensor_(other.inference_tensor_),
+      is_contiguous_(other.is_contiguous_),
       is_view_(other.is_view_),
       conjugated_(other.conjugated_),
       is_wrapped_number_(other.is_wrapped_number_),
-      storage_(std::move(other.storage_)),
-      shared_state_(std::move(other.shared_state_)),
-      sparse_state_(std::move(other.sparse_state_)),
-      nested_state_(std::move(other.nested_state_)),
-      transform_value_(std::move(other.transform_value_)),
-      transform_batch_dim_(other.transform_batch_dim_),
-      transform_level_(other.transform_level_),
-      quantizer_(std::move(other.quantizer_)),
-      key_set_cache_(other.key_set_cache_),
       key_set_cache_valid_(other.key_set_cache_valid_) {}
-TensorImpl& TensorImpl::operator=(const TensorImpl& other) = default;
+
+TensorImpl& TensorImpl::operator=(const TensorImpl& other) {
+    if (this == &other) return *this;
+    storage_offset_ = other.storage_offset_;
+    sizes_and_strides_ = other.sizes_and_strides_;
+    dtype_ = other.dtype_;
+    device_ = other.device_;
+    version_counter_ = other.version_counter_;
+    inference_tensor_ = other.inference_tensor_;
+    is_contiguous_ = other.is_contiguous_;
+    memory_format_ = other.memory_format_;
+    // Copy assignment does not copy autograd_meta_ or pyobj_slot_, preserving
+    // the copy constructor invariant.
+    autograd_meta_.reset();
+    is_view_ = other.is_view_;
+    conjugated_ = other.conjugated_;
+    is_wrapped_number_ = other.is_wrapped_number_;
+    storage_ = other.storage_;
+    extra_meta_ = other.extra_meta_
+        ? std::make_unique<ExtraMeta>(*other.extra_meta_)
+        : nullptr;
+    invalidate_key_set();
+    return *this;
+}
 TensorImpl& TensorImpl::operator=(TensorImpl&& other) noexcept = default;
 
 void TensorImpl::set_requires_grad(bool requires_grad) {
@@ -209,7 +305,9 @@ void TensorImpl::set_requires_grad(bool requires_grad) {
 
 void TensorImpl::copy_metadata_from(const TensorImpl& other) {
     storage_ = other.storage_;
-    shared_state_ = other.shared_state_;
+    extra_meta_ = other.extra_meta_
+        ? std::make_unique<ExtraMeta>(*other.extra_meta_)
+        : nullptr;
     storage_offset_ = other.storage_offset_;
     sizes_and_strides_ = other.sizes_and_strides_;
     dtype_ = other.dtype_;
@@ -217,12 +315,6 @@ void TensorImpl::copy_metadata_from(const TensorImpl& other) {
     is_contiguous_ = other.is_contiguous_;
     memory_format_ = other.memory_format_;
     conjugated_ = other.conjugated_;
-    sparse_state_ = other.sparse_state_;
-    nested_state_ = other.nested_state_;
-    transform_value_ = other.transform_value_;
-    transform_batch_dim_ = other.transform_batch_dim_;
-    transform_level_ = other.transform_level_;
-    quantizer_ = other.quantizer_;
     invalidate_key_set();
 }
 

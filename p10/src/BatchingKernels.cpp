@@ -1404,6 +1404,10 @@ Tensor batch_movedim(const Tensor& input, const std::vector<int64_t>& source,
                      const std::vector<int64_t>& destination) {
     return movedim(input, source, destination);
 }
+Tensor batch_movedim_intlist(const Tensor& input, const std::vector<int64_t>& source,
+                             const std::vector<int64_t>& destination) {
+    return movedim(input, source, destination);
+}
 Tensor batch_movedim_int(const Tensor& input, int64_t source, int64_t destination) {
     return movedim(input, std::vector<int64_t>{source},
                    std::vector<int64_t>{destination});
@@ -2738,7 +2742,7 @@ void register_batch_rules(tensorplay::Library& library) {
     register_batch_rule<&batch_transpose>(library, "transpose");
     register_batch_rule<&batch_movedim>(library, "movedim");
     register_batch_rule<&batch_movedim_int>(library, "movedim.int");
-    register_batch_rule<&batch_movedim>(library, "movedim.intlist");
+    register_batch_rule<&batch_movedim_intlist>(library, "movedim.intlist");
     register_batch_rule<&split_sizes>(library, "split.sizes");
     register_batch_rule<&batch_split_int>(library, "split.Tensor");
     register_batch_rule<&batch_unflatten_int>(library, "unflatten.int");
@@ -2858,5 +2862,17 @@ TENSORPLAY_LIBRARY_IMPL(VmapCUDA, NativeBatchRulesCUDA) {
 // The rules only rearrange batch dimensions and call operators on the
 // unwrapped tensors, so they serve the out-of-tree device unchanged.
 TENSORPLAY_LIBRARY_IMPL(VmapPrivateUse1, NativeBatchRulesPrivateUse1) {
+    register_batch_rules(m);
+}
+
+TENSORPLAY_LIBRARY_IMPL(VmapMeta, NativeBatchRulesMeta) {
+    register_batch_rules(m);
+}
+
+TENSORPLAY_LIBRARY_IMPL(VmapMPS, NativeBatchRulesMPS) {
+    register_batch_rules(m);
+}
+
+TENSORPLAY_LIBRARY_IMPL(VmapVulkan, NativeBatchRulesVulkan) {
     register_batch_rules(m);
 }

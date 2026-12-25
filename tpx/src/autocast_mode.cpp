@@ -39,11 +39,11 @@ Tensor cached_cast(DType to_type, const Tensor& arg, DeviceType device_type) {
                 return casted.t();
             }
         }
-        // Only cache fp32 leaf tensors that require grad (matching PyTorch
-        // autocast semantics). Under no_grad(), model nn.Parameters still have
-        // requires_grad()==true && is_leaf()==true so weights stay cached across
-        // rollout steps, while transient fp32 activations (e.g. GroupNorm/SiLU)
-        // have requires_grad()==false and are never retained in VRAM until exit.
+        // Only cache fp32 leaf tensors that require grad. Under no_grad(),
+        // model parameters still have requires_grad()==true && is_leaf()==true
+        // so weights stay cached across rollout steps, while transient fp32
+        // activations (e.g. GroupNorm/SiLU) have requires_grad()==false and
+        // are never retained in VRAM until exit.
         bool can_try_cache =
             (to_type == get_lower_precision_fp_from_device_type(device_type) &&
              arg.dtype() == DType::Float32 &&

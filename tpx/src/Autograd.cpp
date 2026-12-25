@@ -29,12 +29,12 @@ AutogradMeta* get_autograd_meta(const Tensor& t) {
 }
 
 AutogradMeta* get_or_create_autograd_meta(const Tensor& t) {
-    auto impl = t.unsafeGetTensorImpl();
+    const auto& impl = t.unsafeGetTensorImpl();
     if (!impl) return nullptr;
     if (auto* meta = impl->autograd_meta()) {
         return static_cast<AutogradMeta*>(meta);
     }
-    auto meta = std::make_shared<AutogradMeta>();
+    auto meta = std::make_unique<AutogradMeta>();
     auto* raw = meta.get();
     impl->set_autograd_meta(std::move(meta));
     return raw;
@@ -173,9 +173,11 @@ void set_view_metadata(
     }
     if (!root_base.defined()) return;
 
-    if (!force_view_fn && view.dtype() == base.dtype()) {
+    if (!force_view_fn && view.dtype() == base.dtype() &&
+        !(base_meta && base_meta->has_view_fn())) {
         view_fn = {};
-    } else if (view_fn && base_meta && base_meta->has_view_info()) {
+    } else if (base_meta && base_meta->has_view_info() &&
+               (view_fn || base_meta->has_view_fn())) {
         std::function<Tensor(const Tensor&)> parent_view_fn;
         if (base_meta->has_view_fn()) {
             parent_view_fn = base_meta->view_fn();
@@ -195,6 +197,23 @@ void set_view_metadata(
             };
         }
         auto current_view_fn = std::move(view_fn);
+        if (!current_view_fn) {
+            const auto child_size =
+                static_cast<std::vector<int64_t>>(view.shape());
+            const auto child_stride = view.strides();
+            const int64_t child_offset =
+                static_cast<int64_t>(view_impl->storage_offset());
+            const int64_t base_offset =
+                static_cast<int64_t>(base_impl->storage_offset());
+            const int64_t rel_offset = child_offset - base_offset;
+            current_view_fn = [child_size, child_stride, rel_offset](
+                                  const Tensor& parent) {
+                const int64_t p_off = static_cast<int64_t>(
+                    parent.unsafeGetTensorImpl()->storage_offset());
+                return parent.as_strided(
+                    child_size, child_stride, p_off + rel_offset);
+            };
+        }
         view_fn = [parent_view_fn = std::move(parent_view_fn),
                    current_view_fn = std::move(current_view_fn)](
                       const Tensor& root) {
@@ -469,7 +488,10 @@ void AutogradMeta::accum_grad(const tensorplay::Tensor& grad) {
         // in-place updates of this slot or of the other holder stay private.
         if (grad.is_sparse() && !grad.is_sparse_compressed()) {
             grad_ = GradMode::is_enabled() ? grad.clone() : grad;
-        } else if (!GradMode::is_enabled() && grad.impl().use_count() <= 1) {
+        } else if (!GradMode::is_enabled() &&
+                   grad.impl().use_count() <= 1 &&
+                   (!grad.unsafeGetTensorImpl()->has_storage() ||
+                    grad.unsafeGetTensorImpl()->storage().use_count() <= 1)) {
             grad_ = grad;
         } else {
             grad_ = grad.clone();
@@ -817,8 +839,7 @@ std::vector<Tensor> grad(
             if (output.numel() != 1) {
                 TP_THROW(RuntimeError, "grad can be implicitly created only for scalar outputs");
             }
-            std::vector<float> data = {1.0f};
-            gradient = Tensor::tensor(data, output.dtype(), output.device()).reshape({});
+            gradient = Tensor::ones_like(output);
         }
         root_grads.push_back(gradient);
 

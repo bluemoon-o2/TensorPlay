@@ -55,6 +55,13 @@ Tensor view_as_real_impl(const Tensor& self) {
                 "view_as_real is only supported for complex tensors, but got " +
                 std::string(toString(self.dtype())));
     }
+    if (self.is_conj()) {
+        TP_THROW(RuntimeError,
+                 "view_as_real doesn't work on unresolved conjugated tensors. "
+                 "To resolve the conjugate tensor so you can view it as real, use "
+                 "self.resolve_conj(); however, be warned that the resulting tensor "
+                 "will NOT alias the original.");
+    }
 
     std::vector<int64_t> sizes = static_cast<std::vector<int64_t>>(self.shape());
     std::vector<int64_t> strides = self.strides();

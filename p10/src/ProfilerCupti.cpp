@@ -491,29 +491,32 @@ int64_t g_start_offset_estimate = 0;
 TENSORPLAY_API bool cupti_available() {
     if (g_fns != nullptr) return true;
     std::lock_guard<std::mutex> lock(g_cupti_mutex);
-    if (g_fns != nullptr) return true;
-    if (g_last_error.empty()) {
-        // Probe without loading anything new: only a runtime that is already
-        // mapped into the process counts as "available" here.
-        std::vector<DllCandidate> candidates;
-        collect_dll_candidates(candidates);
-        for (const auto& cand : candidates) {
+    if (g_fns != nullptr || g_cupti_lib != nullptr) return true;
+    std::vector<DllCandidate> candidates;
+    collect_dll_candidates(candidates);
+    for (const auto& cand : candidates) {
 #if defined(_WIN32)
-            HMODULE mapped = nullptr;
-            if (GetModuleHandleExA(0, cand.name.c_str(), &mapped) &&
-                mapped != nullptr) {
-                return true;
-            }
-#else
-            if (void* lib = dlopen(cand.path.c_str(),
-                                   RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD)) {
-                dlclose(lib);
-                return true;
-            }
-#endif
+        HMODULE mapped = nullptr;
+        if (GetModuleHandleExA(0, cand.name.c_str(), &mapped) &&
+            mapped != nullptr) {
+            return true;
         }
-        g_last_error = "CUPTI runtime not found among the probed candidates";
+#else
+        if (void* lib = dlopen(cand.path.c_str(),
+                               RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD)) {
+            dlclose(lib);
+            return true;
+        }
+#endif
     }
+    for (const auto& cand : candidates) {
+        if (DlHandle lib = dl_open(cand.path.c_str())) {
+            g_cupti_lib = lib;
+            g_last_error.clear();
+            return true;
+        }
+    }
+    g_last_error = "CUPTI runtime not found among the probed candidates";
     return false;
 }
 

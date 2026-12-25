@@ -69,21 +69,18 @@ py::object converted_or_self(const py::object& self_obj, Tensor result) {
 }
 
 extern "C" void tensor_pyobj_dealloc(PyObject* self) {
-    auto* inst = reinterpret_cast<py::detail::instance*>(self);
-    if (inst->simple_layout && inst->simple_holder_constructed &&
-        inst->simple_value_holder[0] != nullptr) {
-        const auto* held = static_cast<const Tensor*>(inst->simple_value_holder[0]);
-        if (held->defined()) {
-            held->unsafeGetTensorImpl()->clear_pyobj_slot_if(self);
-        }
-    }
-    py::detail::pybind11_object_dealloc(self);
+    tensorplay::python_c::tpx_py_dealloc_tensor(self);
 }
 
 int tensor_autograd_traverse(PyObject* self, visitproc visit, void* arg) {
     if (int result = py::detail::pybind11_traverse(self, visit, arg)) return result;
     auto* instance = reinterpret_cast<py::detail::instance*>(self);
-    auto* tensor = instance->get_value_and_holder().value_ptr<Tensor>();
+    Tensor* tensor = nullptr;
+    if (instance->simple_layout) {
+        tensor = static_cast<Tensor*>(instance->simple_value_holder[0]);
+    } else {
+        tensor = instance->get_value_and_holder().value_ptr<Tensor>();
+    }
     if (!tensor || !tensor->defined() || !tensor->unsafeGetTensorImpl().unique()) {
         return 0;
     }
@@ -94,9 +91,31 @@ int tensor_autograd_traverse(PyObject* self, visitproc visit, void* arg) {
     // local copy is the second owner when only this TensorImpl holds the node.
     auto node = meta->grad_fn();
     if (node && node.use_count() == 2) {
-        return visit_node_python_references(*node, visit, arg);
+        if (int r = visit_node_python_references(*node, visit, arg)) return r;
+    }
+    const Tensor& g = meta->grad();
+    if (g.defined() && g.unsafeGetTensorImpl()->pyobj_slot() != nullptr) {
+        Py_VISIT(static_cast<PyObject*>(g.unsafeGetTensorImpl()->pyobj_slot()));
+    }
+    if (meta->has_view_info()) {
+        const Tensor& vb = meta->view_base();
+        if (vb.defined() && vb.unsafeGetTensorImpl()->pyobj_slot() != nullptr) {
+            Py_VISIT(static_cast<PyObject*>(vb.unsafeGetTensorImpl()->pyobj_slot()));
+        }
     }
     return 0;
+}
+
+int tensor_autograd_clear(PyObject* self) {
+    auto* instance = reinterpret_cast<py::detail::instance*>(self);
+    auto* tensor = instance->get_value_and_holder().value_ptr<Tensor>();
+    if (tensor && tensor->defined() && tensor->unsafeGetTensorImpl().unique()) {
+        auto* meta = tensorplay::tpx::impl::get_autograd_meta(*tensor);
+        if (meta) {
+            meta->set_grad(Tensor());
+        }
+    }
+    return py::detail::pybind11_clear(self);
 }
 
 std::string tensor_repr(const Tensor& self) {
@@ -1272,7 +1291,18 @@ static int tpx_data_set(PyObject* self_obj, PyObject* value, void*) {
         Tensor& self = py::cast<Tensor&>(py::handle(self_obj));
         const Tensor& other = tpx_py_tensor_cref(value);
         if (!self.defined() || !other.defined()) {
-            self = other;
+            if (!self.defined() && other.defined()) {
+                // Give this wrapper its own detached TensorImpl sharing
+                // storage and version counter so its PyObjectSlot stays
+                // distinct from `other`'s wrapper (e.g. Parameter(data)).
+                self = other.detach();
+                tpx_py_attach_preserved(self_obj, self);
+            } else if (!other.defined()) {
+                if (self.defined()) {
+                    self.unsafeGetTensorImpl()->clear_pyobj_slot_if(self_obj);
+                }
+                self = Tensor();
+            }
             return 0;
         }
         // Update the impl's data/metadata in place: this keeps other
@@ -1837,10 +1867,46 @@ void check_tensor_subclass_type(py::object cls, const char* fn) {
     }
 }
 
-py::object wrap_tensor_as_type(const Tensor& t, py::object cls) {
-    py::object inst = cls();
-    *inst.cast<Tensor*>() = t;
-    return inst;
+struct SubclassAliasBackward : public tensorplay::tpx::Node {
+    SubclassAliasBackward() = default;
+    std::string name() const override { return "AliasBackward0"; }
+    tensorplay::tpx::variable_list apply(
+        tensorplay::tpx::variable_list&& grads) override {
+        return std::move(grads);
+    }
+};
+
+Tensor alias_for_subclass(const Tensor& self) {
+    if (!self.defined()) return Tensor();
+    Tensor out(tensorplay::make_intrusive<tensorplay::TensorImpl>(
+        *self.unsafeGetTensorImpl()));
+    out.unsafeGetTensorImpl()->set_is_view(true);
+    if (tensorplay::GradMode::is_enabled() && self.requires_grad()) {
+        tensorplay::tpx::impl::set_view_metadata(out, self);
+        auto grad_fn = std::make_shared<SubclassAliasBackward>();
+        grad_fn->set_view_fn(true);
+        grad_fn->add_next_edge_list(
+            tensorplay::tpx::collect_next_edges(self));
+        tensorplay::tpx::impl::set_requires_grad(out, true);
+        tensorplay::tpx::impl::set_grad_fn(out, std::move(grad_fn));
+    }
+    if (tensorplay::tpx::ForwardADLevel::has_any_level()) {
+        const Tensor tangent = tensorplay::tpx::impl::fw_grad(self, 0);
+        if (tangent.defined()) {
+            tensorplay::tpx::impl::set_fw_grad(
+                out, tangent, 0, /*is_inplace_op=*/false);
+        }
+    }
+    return out;
+}
+
+py::object wrap_tensor_as_type(Tensor t, py::object cls) {
+    PyObject* wrapped = tensorplay::python_c::tpx_py_wrap_with_type(
+        std::move(t), reinterpret_cast<PyTypeObject*>(cls.ptr()));
+    if (wrapped == nullptr) {
+        throw py::error_already_set();
+    }
+    return py::reinterpret_steal<py::object>(wrapped);
 }
 
 // Buffer-protocol view: zero-copy, owner kept alive through the DataPtr.
@@ -2387,6 +2453,7 @@ void init_tensor(py::module_& m) {
         m, "TensorBase", py::dynamic_attr(),
         py::custom_type_setup([](PyHeapTypeObject* heap) {
             heap->ht_type.tp_traverse = tensor_autograd_traverse;
+            heap->ht_type.tp_clear = tensor_autograd_clear;
             heap->ht_type.tp_dealloc = tensor_pyobj_dealloc;
         }));
     tensorplay::python_c::tpx_py_set_tensor_type(
@@ -3175,7 +3242,13 @@ void init_tensor(py::module_& m) {
         })
 
         // Operators
-        .def("__neg__", [](const Tensor& t) { return t.neg(); })
+        .def("__neg__", [](const Tensor& t) { return t.neg(); }, py::call_guard<py::gil_scoped_release>())
+        .def("__pos__", [](const Tensor& t) { return t; })
+        .def("__round__", [](const Tensor& t) { return tensorplay::tpx::ops::round(t); }, py::call_guard<py::gil_scoped_release>())
+        .def("__round__", [](const Tensor& t, int64_t ndigits) { return tensorplay::tpx::ops::round(t, ndigits); }, "ndigits"_a, py::call_guard<py::gil_scoped_release>())
+        .def("__floor__", [](const Tensor& t) { return tensorplay::tpx::ops::floor(t); }, py::call_guard<py::gil_scoped_release>())
+        .def("__ceil__", [](const Tensor& t) { return tensorplay::tpx::ops::ceil(t); }, py::call_guard<py::gil_scoped_release>())
+        .def("__trunc__", [](const Tensor& t) { return tensorplay::tpx::ops::trunc(t); }, py::call_guard<py::gil_scoped_release>())
         .def("__add__", [](const Tensor& a, const Tensor& b) { return a.add(b); })
         .def("__sub__", [](const Tensor& a, const Tensor& b) { return a.sub(b); })
         .def("__mul__", [](const Tensor& a, const Tensor& b) { return a.mul(b); })
@@ -3213,6 +3286,9 @@ void init_tensor(py::module_& m) {
         // quotient's width follows the divisor's formula, not the numerator's
         // storage.  A complex number has no scalar overload to ride, so it
         // still materializes.
+        .def("__rsub__", [](const Tensor& t, bool s) {
+            return tensorplay::tpx::ops::rsub(t, Scalar(s));
+        })
         .def("__rsub__", [](const Tensor& t, int64_t s) {
             return tensorplay::tpx::ops::rsub(t, Scalar(s));
         })
@@ -3243,47 +3319,116 @@ void init_tensor(py::module_& m) {
         .def("__iadd__", [](Tensor& self, const Tensor& other) {
             tensorplay::tpx::ops::add_(self, other);
             return self;
-        })
+        }, py::call_guard<py::gil_scoped_release>())
         .def("__isub__", [](Tensor& self, const Tensor& other) {
             tensorplay::tpx::ops::sub_(self, other);
             return self;
-        })
+        }, py::call_guard<py::gil_scoped_release>())
         .def("__imul__", [](Tensor& self, const Tensor& other) {
             tensorplay::tpx::ops::mul_(self, other);
             return self;
-        })
+        }, py::call_guard<py::gil_scoped_release>())
         .def("__itruediv__", [](Tensor& self, const Tensor& other) {
             tensorplay::tpx::ops::div_(self, other);
             return self;
-        })
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("__iadd__", [](Tensor& self, bool s) {
+            tensorplay::tpx::ops::add_(self, Scalar(s));
+            return self;
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("__isub__", [](Tensor& self, bool s) {
+            tensorplay::tpx::ops::sub_(self, Scalar(s));
+            return self;
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("__imul__", [](Tensor& self, bool s) {
+            tensorplay::tpx::ops::mul_(self, Scalar(s));
+            return self;
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("__itruediv__", [](Tensor& self, bool s) {
+            tensorplay::tpx::ops::div_(self, Scalar(s));
+            return self;
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("__iadd__", [](Tensor& self, int64_t s) {
+            tensorplay::tpx::ops::add_(self, Scalar(s));
+            return self;
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("__isub__", [](Tensor& self, int64_t s) {
+            tensorplay::tpx::ops::sub_(self, Scalar(s));
+            return self;
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("__imul__", [](Tensor& self, int64_t s) {
+            tensorplay::tpx::ops::mul_(self, Scalar(s));
+            return self;
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("__itruediv__", [](Tensor& self, int64_t s) {
+            tensorplay::tpx::ops::div_(self, Scalar(s));
+            return self;
+        }, py::call_guard<py::gil_scoped_release>())
         .def("__iadd__", [](Tensor& self, double s) {
             tensorplay::tpx::ops::add_(self, Scalar(s));
             return self;
-        })
+        }, py::call_guard<py::gil_scoped_release>())
         .def("__isub__", [](Tensor& self, double s) {
             tensorplay::tpx::ops::sub_(self, Scalar(s));
             return self;
-        })
+        }, py::call_guard<py::gil_scoped_release>())
         .def("__imul__", [](Tensor& self, double s) {
             tensorplay::tpx::ops::mul_(self, Scalar(s));
             return self;
-        })
+        }, py::call_guard<py::gil_scoped_release>())
         .def("__itruediv__", [](Tensor& self, double s) {
             tensorplay::tpx::ops::div_(self, Scalar(s));
             return self;
-        })
-        
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("__iadd__", [](Tensor& self, std::complex<double> s) {
+            tensorplay::tpx::ops::add_(self, Scalar(s));
+            return self;
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("__isub__", [](Tensor& self, std::complex<double> s) {
+            tensorplay::tpx::ops::sub_(self, Scalar(s));
+            return self;
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("__imul__", [](Tensor& self, std::complex<double> s) {
+            tensorplay::tpx::ops::mul_(self, Scalar(s));
+            return self;
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("__itruediv__", [](Tensor& self, std::complex<double> s) {
+            tensorplay::tpx::ops::div_(self, Scalar(s));
+            return self;
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("__ipow__", [](Tensor& self, const Tensor& other) {
+            tensorplay::tpx::ops::pow_(self, other);
+            return self;
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("__ipow__", [](Tensor& self, int64_t s) {
+            tensorplay::tpx::ops::pow_(self, Scalar(s));
+            return self;
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("__ipow__", [](Tensor& self, double s) {
+            tensorplay::tpx::ops::pow_(self, Scalar(s));
+            return self;
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("__imatmul__", [](Tensor& self, const Tensor& other) {
+            Tensor res = self.matmul(other);
+            tensorplay::tpx::ops::copy_(self, res);
+            return self;
+        }, py::call_guard<py::gil_scoped_release>())
+
         // Explicit arithmetic
-                                                                                                                                                .def("__matmul__", [](const Tensor& self, const Tensor& other) { return self.matmul(other); }, "other"_a)
+        .def("__matmul__", [](const Tensor& self, const Tensor& other) { return self.matmul(other); }, "other"_a, py::call_guard<py::gil_scoped_release>())
 
         // Comparison operators
         .def("__hash__", [](const Tensor& self) { return (intptr_t)&self; })
         .def("__eq__", [](const Tensor& self, const Tensor& other) { return self.eq(other); })
+        .def("__eq__", [](const Tensor& self, bool other) { return self.eq(Scalar(other)); })
         .def("__eq__", [](const Tensor& self, int64_t other) { return self.eq(Scalar(other)); })
         .def("__eq__", [](const Tensor& self, double other) { return self.eq(Scalar(other)); })
+        .def("__eq__", [](const Tensor& self, std::complex<double> other) { return self.eq(Scalar(other)); })
         .def("__ne__", [](const Tensor& self, const Tensor& other) { return self.ne(other); })
+        .def("__ne__", [](const Tensor& self, bool other) { return self.ne(Scalar(other)); })
         .def("__ne__", [](const Tensor& self, int64_t other) { return self.ne(Scalar(other)); })
         .def("__ne__", [](const Tensor& self, double other) { return self.ne(Scalar(other)); })
+        .def("__ne__", [](const Tensor& self, std::complex<double> other) { return self.ne(Scalar(other)); })
         .def("__lt__", [](const Tensor& self, const Tensor& other) { return self.lt(other); })
         .def("__lt__", [](const Tensor& self, int64_t other) { return self.lt(Scalar(other)); })
         .def("__lt__", [](const Tensor& self, double other) { return self.lt(Scalar(other)); })
@@ -3317,8 +3462,8 @@ void init_tensor(py::module_& m) {
         .def("__ge__", [](const Tensor&, py::object) { return not_implemented(); })
 
         // Pointwise ops
-                                                                                                                .def("__pow__", [](const Tensor& self, Scalar exponent) { return self.pow(exponent); }, "exponent"_a)
-        .def("__pow__", [](const Tensor& self, const Tensor& exponent) { return self.pow(exponent); }, "exponent"_a)
+        .def("__pow__", [](const Tensor& self, Scalar exponent) { return self.pow(exponent); }, "exponent"_a, py::call_guard<py::gil_scoped_release>())
+        .def("__pow__", [](const Tensor& self, const Tensor& exponent) { return self.pow(exponent); }, "exponent"_a, py::call_guard<py::gil_scoped_release>())
         // A base on the left of a power rides the scalar-base overload, which
         // reads the exponent's width and materializes only what the result
         // needs: the base itself never has to become a payload of the device
@@ -3635,8 +3780,16 @@ void init_tensor(py::module_& m) {
 
         .def("as_subclass", [](py::object self_obj, py::object cls) -> py::object {
             check_tensor_subclass_type(cls, "as_subclass");
-            return wrap_tensor_as_type(self_obj.cast<const Tensor&>(), cls);
+            const Tensor& self =
+                tensorplay::python_c::tpx_py_tensor_cref(self_obj.ptr());
+            return wrap_tensor_as_type(alias_for_subclass(self), cls);
         }, "cls"_a)
+
+        .def("_fix_weakref", [](py::object self_obj) {
+            const Tensor& self =
+                tensorplay::python_c::tpx_py_tensor_cref(self_obj.ptr());
+            tensorplay::python_c::tpx_py_attach_preserved(self_obj.ptr(), self);
+        })
 
         // Named-tensor names are not tracked by this build; the accessor
         // always reports the unnamed state.
@@ -3691,9 +3844,14 @@ void init_tensor(py::module_& m) {
               check_tensor_subclass_type(cls, "_make_subclass");
               Tensor fresh = data.detach();
               tensorplay::tpx::impl::set_requires_grad(fresh, require_grad);
-              return wrap_tensor_as_type(fresh, cls);
+              return wrap_tensor_as_type(std::move(fresh), cls);
           },
           "cls"_a, "data"_a, "require_grad"_a = false);
+
+    // Attach preserved PyObject slots right after __init__ and __setstate__.
+    if (tensorplay::python_c::tpx_py_install_tensor_init_hooks(tensor.ptr()) != 0) {
+        throw py::error_already_set();
+    }
 
     // FASTCALL method layer goes in LAST: it fills names nothing above
     // bound, and must never shadow a hand-written pybind overload (e.g.

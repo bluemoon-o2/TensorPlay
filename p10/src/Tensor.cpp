@@ -895,11 +895,34 @@ std::string Tensor::toString() const {
 
     if (is_sparse()) {
         std::stringstream sparse;
-        sparse << "tensor(indices=" << _indices().toString()
-               << ", values=" << _values().toString()
-               << ", size=" << shape()
-               << ", nnz=" << _indices().size(1)
-               << ", layout=sparse_coo)";
+        if (is_sparse_compressed()) {
+            const char* layout_name = "sparse_csr";
+            const char* compressed_name = "crow_indices";
+            const char* plain_name = "col_indices";
+            if (impl_->is_sparse_csc()) {
+                layout_name = "sparse_csc";
+                compressed_name = "ccol_indices";
+                plain_name = "row_indices";
+            } else if (impl_->is_sparse_bsr()) {
+                layout_name = "sparse_bsr";
+            } else if (impl_->is_sparse_bsc()) {
+                layout_name = "sparse_bsc";
+                compressed_name = "ccol_indices";
+                plain_name = "row_indices";
+            }
+            sparse << "tensor(" << compressed_name << "=" << _crow_indices().toString()
+                   << ", " << plain_name << "=" << _col_indices().toString()
+                   << ", values=" << _values().toString()
+                   << ", size=" << shape()
+                   << ", nnz=" << _values().size(0)
+                   << ", layout=" << layout_name << ")";
+        } else {
+            sparse << "tensor(indices=" << _indices().toString()
+                   << ", values=" << _values().toString()
+                   << ", size=" << shape()
+                   << ", nnz=" << _indices().size(1)
+                   << ", layout=sparse_coo)";
+        }
         return sparse.str();
     }
 
@@ -1174,7 +1197,18 @@ Tensor Tensor::view_dtype(DType dtype) const {
         if (impl_->has_quantizer()) {
             out.unsafeGetTensorImpl()->set_quantizer(impl_->quantizer());
         }
+        if (impl_->is_conj()) {
+            out.unsafeGetTensorImpl()->set_conj(true);
+        }
         return out;
+    }
+    if (impl_->is_conj()) {
+        TP_THROW(RuntimeError,
+                 "Tensor.view is not supported for conjugate view tensors when converting to a different dtype.");
+    }
+    if (impl_->storage().is_negated()) {
+        TP_THROW(RuntimeError,
+                 "Tensor.view is not supported for tensors with negative bit set when converting to a different dtype.");
     }
     // A reinterpretation crosses VkFormat boundaries on the Vulkan payload:
     // the texture was allocated for the source element type, so aliasing it

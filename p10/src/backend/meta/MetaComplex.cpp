@@ -113,6 +113,13 @@ Tensor view_as_real_kernel(const Tensor& self) {
                  "view_as_real is only supported for complex tensors, but got ",
                  toString(self.dtype()));
     }
+    if (self.is_conj()) {
+        TP_THROW(RuntimeError,
+                 "view_as_real doesn't work on unresolved conjugated tensors. "
+                 "To resolve the conjugate tensor so you can view it as real, use "
+                 "self.resolve_conj(); however, be warned that the resulting tensor "
+                 "will NOT alias the original.");
+    }
     std::vector<int64_t> sizes = shape_of(self);
     std::vector<int64_t> strides = self.strides();
     // Every element splits into two consecutive scalars, so each stride and

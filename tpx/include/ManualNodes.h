@@ -489,7 +489,11 @@ struct AsStridedBackward : public Node {
 };
 
 struct CopySlices : public Node {
-    Tensor base_;
+    std::vector<int64_t> base_size_;
+    std::vector<int64_t> base_stride_;
+    int64_t base_storage_offset_ = 0;
+    DType base_dtype_ = DType::Undefined;
+    Device base_device_;
     std::vector<int64_t> view_size_;
     std::vector<int64_t> view_stride_;
     int64_t view_storage_offset_ = 0;
@@ -497,11 +501,16 @@ struct CopySlices : public Node {
     std::shared_ptr<Node> fn_;
 
     CopySlices(
-        Tensor base,
+        const Tensor& base,
         const Tensor& view,
         std::function<Tensor(const Tensor&)> view_fn,
         std::shared_ptr<Node> fn)
-        : base_(std::move(base)),
+        : base_size_(static_cast<std::vector<int64_t>>(base.shape())),
+          base_stride_(base.strides()),
+          base_storage_offset_(static_cast<int64_t>(
+              base.unsafeGetTensorImpl()->storage_offset())),
+          base_dtype_(base.dtype()),
+          base_device_(base.device()),
           view_size_(static_cast<std::vector<int64_t>>(view.shape())),
           view_stride_(view.strides()),
           view_storage_offset_(static_cast<int64_t>(
@@ -509,7 +518,7 @@ struct CopySlices : public Node {
           view_fn_(std::move(view_fn)),
           fn_(std::move(fn)) {
         TP_CHECK(fn_ != nullptr, "CopySlices requires an inner backward node");
-        add_next_edge_list(collect_next_edges(base_));
+        add_next_edge_list(collect_next_edges(base));
         const auto& inner_edges = fn_->next_edges();
         for (size_t i = 1; i < inner_edges.size(); ++i) {
             add_next_edge(inner_edges[i]);
@@ -523,19 +532,15 @@ struct CopySlices : public Node {
         TP_CHECK(fn_ != nullptr, backward_twice_message());
 
         const Tensor& grad = inputs[0];
-        const auto base_size = static_cast<std::vector<int64_t>>(base_.shape());
-        const auto base_stride = base_.strides();
         Tensor result = ops::empty_strided(
-            base_size, base_stride, base_.dtype(), base_.device(), false);
+            base_size_, base_stride_, base_dtype_, base_device_, false);
         result.copy_(grad);
 
         Tensor grad_slice;
         if (view_fn_) {
             grad_slice = view_fn_(result);
         } else {
-            const int64_t base_offset = static_cast<int64_t>(
-                base_.unsafeGetTensorImpl()->storage_offset());
-            const int64_t relative_offset = view_storage_offset_ - base_offset;
+            const int64_t relative_offset = view_storage_offset_ - base_storage_offset_;
             grad_slice = result.as_strided(
                 view_size_, view_stride_, relative_offset);
         }
@@ -556,7 +561,7 @@ struct CopySlices : public Node {
     void release_variables() override {
         Node::release_variables();
         fn_.reset();
-        base_ = Tensor();
+        view_fn_ = {};
     }
 };
 

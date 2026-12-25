@@ -12,7 +12,7 @@ Tensor resolve_conj_native(const Tensor& self) {
     const TensorImpl* impl = self.unsafeGetTensorImpl().get();
     if (impl == nullptr || !impl->is_conj()) return self;
     // Materialize a non-conjugated tensor holding the conjugated values while
-    // leaving `self` itself as a lazy view (matching PyTorch resolve_conj).
+    // leaving `self` itself as a lazy view.
     auto raw_impl = make_intrusive<TensorImpl>(*impl);
     raw_impl->set_conj(false);
     Tensor raw(std::move(raw_impl));

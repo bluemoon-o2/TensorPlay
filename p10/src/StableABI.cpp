@@ -917,14 +917,13 @@ TP_Status tp_stable_tensor_empty(
         Device dev{};
         if (!to_cpp_device(device, dev)) throw std::invalid_argument("invalid TP_Device");
         std::vector<int64_t> sz(sizes, sizes + ndim);
-        size_t numel = 1;
         for (int64_t d : sz) {
             if (d < 0) TP_THROW(ValueError, "negative tensor dimension: ", d);
-            numel *= static_cast<size_t>(d);
         }
         Allocator* alloc = getAllocator(dev.type());
         TP_CHECK(alloc != nullptr, "no allocator registered for device ", dev.toString());
-        Storage storage(numel * elementSize(dt), alloc, dev);
+        const size_t nbytes = static_cast<size_t>(subByteStorageSize(sz, dt));
+        Storage storage(nbytes, alloc, dev);
         Tensor t(std::move(storage), sz, dt);
         *out_tensor = new TP_TensorOpaque{std::move(t)};
         return TP_OK;

@@ -67,6 +67,7 @@ public:
         packed_.reset();
         hooks_.reset();
         release_fw_grad();
+        version_counter_ = VariableVersion(false);
         saved_version_ = 0;
     }
 
@@ -83,6 +84,7 @@ private:
     std::shared_ptr<ForwardGrad> fw_grad_;
     std::shared_ptr<void> packed_;
     std::shared_ptr<SavedVariableHooks> hooks_;
+    VariableVersion version_counter_{false};
     uint32_t saved_version_ = 0;
     // True until a defined tensor is saved; only then does an empty slot
     // mean "freed" rather than "nothing was saved".

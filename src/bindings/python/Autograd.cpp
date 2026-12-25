@@ -599,7 +599,16 @@ public:
           determinism_check_(std::move(determinism_check)),
           debug_(debug),
           early_stop_(early_stop),
-          preserve_rng_state_(preserve_rng_state) {}
+          preserve_rng_state_(preserve_rng_state) {
+        saved_input_versions_.reserve(saved_inputs_.size());
+        for (const auto& t : saved_inputs_) {
+            if (t.defined() && !t.unsafeGetTensorImpl()->is_inference()) {
+                saved_input_versions_.push_back(t.unsafeGetTensorImpl()->version());
+            } else {
+                saved_input_versions_.push_back(0);
+            }
+        }
+    }
 
     std::shared_ptr<void> pack(const Tensor& tensor) override {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -887,6 +896,18 @@ private:
             std::vector<Tensor> replay_inputs;
             replay_inputs.reserve(saved_inputs_.size());
             for (size_t i = 0; i < saved_inputs_.size(); ++i) {
+                if (saved_inputs_[i].defined() &&
+                    !saved_inputs_[i].unsafeGetTensorImpl()->is_inference() &&
+                    i < saved_input_versions_.size()) {
+                    const uint32_t cur_ver = saved_inputs_[i].unsafeGetTensorImpl()->version();
+                    if (cur_ver != saved_input_versions_[i]) {
+                        throw std::runtime_error(
+                            "one of the checkpoint input tensors needed for gradient "
+                            "computation has been modified by an inplace operation: "
+                            "[saved version: " + std::to_string(saved_input_versions_[i]) +
+                            "; current version: " + std::to_string(cur_ver) + "]");
+                    }
+                }
                 Tensor replay = saved_inputs_[i].detach();
                 if (saved_inputs_[i].requires_grad()) {
                     Tensor correction = tensorplay::tpx::ops::sub(
@@ -953,6 +974,7 @@ private:
     bool debug_ = false;
     bool early_stop_ = true;
     bool preserve_rng_state_ = true;
+    std::vector<uint32_t> saved_input_versions_;
 
     mutable std::mutex mutex_;
     std::condition_variable replay_cv_;
@@ -1200,6 +1222,7 @@ private:
     bool released_ = false;
     bool use_reentrant_ = false;
     bool preserve_rng_state_ = true;
+    std::vector<uint32_t> saved_input_versions_;
     PyObjectRef replay_context_;
     std::string determinism_check_;
     bool debug_ = false;
@@ -1453,8 +1476,16 @@ public:
         }
     }
 
+    void clear_context() noexcept {
+        if (ctx_ != nullptr) {
+            PyObject* old = ctx_;
+            ctx_ = nullptr;
+            Py_DECREF(old);
+        }
+    }
+
     void release_variables() override {
-        if (tensorplay::python_c::interpreter_active()) {
+        if (ctx_ != nullptr && tensorplay::python_c::interpreter_active()) {
             py::gil_scoped_acquire gil;
             py::object release = py::getattr(ctx(), "release_saved", py::none());
             if (!release.is_none()) release();
@@ -1609,6 +1640,12 @@ extern "C" int node_tp_traverse(PyObject* self, visitproc visit, void* arg) {
 }
 
 extern "C" int node_tp_clear(PyObject* self) {
+    auto* node = node_from_py(self);
+    if (node != nullptr && node->weak_from_this().use_count() == 1) {
+        if (auto* py_node = dynamic_cast<PyNode*>(node)) {
+            py_node->clear_context();
+        }
+    }
     return py::detail::pybind11_clear(self);
 }
 
@@ -1928,19 +1965,45 @@ void init_autograd(py::module_& m) {
                     }
                     metas.push_back(std::move(m));
                 };
+                auto is_marked_non_diff = [](PyObject* ctx_obj, PyObject* item_obj) -> bool {
+                    if (ctx_obj == nullptr || item_obj == nullptr) return false;
+                    PyObject* non_diff = PyObject_GetAttrString(ctx_obj, "_non_differentiable");
+                    if (!non_diff) {
+                        PyErr_Clear();
+                        return false;
+                    }
+                    bool found = false;
+                    if (PyAnySet_Check(non_diff) || PyDict_Check(non_diff)) {
+                        PyObject* item_id = PyLong_FromVoidPtr(item_obj);
+                        if (item_id) {
+                            int contains = PySequence_Contains(non_diff, item_id);
+                            if (contains < 0) PyErr_Clear();
+                            found = (contains == 1);
+                            Py_DECREF(item_id);
+                        }
+                    }
+                    Py_DECREF(non_diff);
+                    return found;
+                };
                 if (py::isinstance<Tensor>(outputs)) {
                     record_slot(outputs);
                     Tensor& t = py::cast<Tensor&>(outputs);
-                    tensorplay::tpx::impl::set_requires_grad(t, true);
-                    tensorplay::tpx::impl::set_grad_fn(t, node, 0);
+                    if (isFloatingOrComplexType(t.dtype()) &&
+                        !is_marked_non_diff(self.context_ptr(), outputs.ptr())) {
+                        tensorplay::tpx::impl::set_requires_grad(t, true);
+                        tensorplay::tpx::impl::set_grad_fn(t, node, 0);
+                    }
                     return;
                 }
                 for (auto item : outputs.cast<py::sequence>()) {
                     record_slot(item);
                     if (py::isinstance<Tensor>(item)) {
                         Tensor& t = py::cast<Tensor&>(item);
-                        tensorplay::tpx::impl::set_requires_grad(t, true);
-                        tensorplay::tpx::impl::set_grad_fn(t, node, idx);
+                        if (isFloatingOrComplexType(t.dtype()) &&
+                            !is_marked_non_diff(self.context_ptr(), item.ptr())) {
+                            tensorplay::tpx::impl::set_requires_grad(t, true);
+                            tensorplay::tpx::impl::set_grad_fn(t, node, idx);
+                        }
                     }
                     ++idx;
                 }
@@ -2289,12 +2352,25 @@ void init_autograd(py::module_& m) {
                 auto& metas = node->output_metas();
                 metas.clear();
                 int idx = 0;
+                PyObject* non_diff_set = PyObject_GetAttrString(ctx.ptr(), "_non_differentiable");
+                if (!non_diff_set) PyErr_Clear();
+                auto is_non_diff = [&](PyObject* item_obj) -> bool {
+                    if (!non_diff_set || !item_obj) return false;
+                    PyObject* item_id = PyLong_FromVoidPtr(item_obj);
+                    if (!item_id) return false;
+                    int c = PySequence_Contains(non_diff_set, item_id);
+                    if (c < 0) PyErr_Clear();
+                    Py_DECREF(item_id);
+                    return c == 1;
+                };
                 auto mark = [&](py::handle item) {
                     tensorplay::tpx::OutputSlotMeta m;
                     if (fast_is_tensor(item.ptr())) {
                         Tensor& t = py::cast<Tensor&>(item);
-                        tensorplay::tpx::impl::set_requires_grad(t, true);
-                        tensorplay::tpx::impl::set_grad_fn(t, shared, idx);
+                        if (isFloatingOrComplexType(t.dtype()) && !is_non_diff(item.ptr())) {
+                            tensorplay::tpx::impl::set_requires_grad(t, true);
+                            tensorplay::tpx::impl::set_grad_fn(t, shared, idx);
+                        }
                         m.shape =
                             static_cast<std::vector<int64_t>>(t.shape());
                         m.dtype = t.dtype();
@@ -2310,6 +2386,7 @@ void init_autograd(py::module_& m) {
                 } else if (py::isinstance<py::sequence>(output)) {
                     for (auto item : output.cast<py::sequence>()) mark(item);
                 }
+                Py_XDECREF(non_diff_set);
                 // Metadata is enough to zero-fill missing gradients.
                 PyObject* num = PyLong_FromLong(idx);
                 set_attr(ctx.ptr(), g_apply_names.n_outputs, num);
@@ -2460,12 +2537,25 @@ void init_autograd(py::module_& m) {
             auto& metas = node->output_metas();
             metas.clear();
             int idx = 0;
+            PyObject* non_diff_set = PyObject_GetAttrString(ctx_ptr, "_non_differentiable");
+            if (!non_diff_set) PyErr_Clear();
+            auto is_non_diff = [&](PyObject* item_obj) -> bool {
+                if (!non_diff_set || !item_obj) return false;
+                PyObject* item_id = PyLong_FromVoidPtr(item_obj);
+                if (!item_id) return false;
+                int c = PySequence_Contains(non_diff_set, item_id);
+                if (c < 0) PyErr_Clear();
+                Py_DECREF(item_id);
+                return c == 1;
+            };
             auto mark = [&](py::handle item) {
                 tensorplay::tpx::OutputSlotMeta m;
                 if (fast_is_tensor(item.ptr())) {
                     Tensor& t = py::cast<Tensor&>(item);
-                    tensorplay::tpx::impl::set_requires_grad(t, true);
-                    tensorplay::tpx::impl::set_grad_fn(t, shared, idx);
+                    if (isFloatingOrComplexType(t.dtype()) && !is_non_diff(item.ptr())) {
+                        tensorplay::tpx::impl::set_requires_grad(t, true);
+                        tensorplay::tpx::impl::set_grad_fn(t, shared, idx);
+                    }
                     m.shape = static_cast<std::vector<int64_t>>(t.shape());
                     m.dtype = t.dtype();
                     m.device_type = t.device().type();
@@ -2480,6 +2570,7 @@ void init_autograd(py::module_& m) {
             } else if (py::isinstance<py::sequence>(output)) {
                 for (auto item : output.cast<py::sequence>()) mark(item);
             }
+            Py_XDECREF(non_diff_set);
             PyObject* num = PyLong_FromLong(idx);
             set_attr(ctx_ptr, g_apply_names.n_outputs, num);
             Py_DECREF(num);

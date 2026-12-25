@@ -519,6 +519,7 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs)
     }
 #endif
 
+    const std::vector<GraphTask::ExecInfo::Capture>* deferred_captures = nullptr;
     if (!exec_info_.empty()) {
         GraphTask::ExecInfo& fn_info = exec_info_.at(func);
         if (!fn_info.needed_) {
@@ -528,17 +529,13 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs)
             for (const auto& entry : func->retains_grad_hooks()) {
                 inputs.buffer = entry.second(std::move(inputs.buffer));
             }
-        }
-        // Captured gradients (grad() mode) are read straight out of the
-        // input buffer; no whole-buffer copy for nodes without captures.
-        if (auto* capture_vec = fn_info.captures_.get()) {
-            std::lock_guard<std::mutex> lock(task.mutex_);
-            for (const auto& capture : *capture_vec) {
-                task.captured_vars_[capture.output_idx_] =
-                    inputs.buffer[capture.input_idx_];
+            if (auto* capture_vec = fn_info.captures_.get()) {
+                std::lock_guard<std::mutex> lock(task.mutex_);
+                for (const auto& capture : *capture_vec) {
+                    task.captured_vars_[capture.output_idx_] =
+                        inputs.buffer[capture.input_idx_];
+                }
             }
-        }
-        if (!fn_info.needed_) {
             // Skip execution if we don't need to execute the function.
             auto owner = task.cpu_ready_queue_;
             if (task.task_completed()) {
@@ -546,6 +543,7 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs)
             }
             return;
         }
+        deferred_captures = fn_info.captures_.get();
     }
 
     variable_list outputs;
@@ -597,6 +595,12 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs)
         }
         for (const auto& entry : func->retains_grad_hooks()) {
             vars = entry.second(std::move(vars));
+        }
+        if (deferred_captures != nullptr) {
+            std::lock_guard<std::mutex> lock(task.mutex_);
+            for (const auto& capture : *deferred_captures) {
+                task.captured_vars_[capture.output_idx_] = vars[capture.input_idx_];
+            }
         }
         for (const auto& hook : func->pre_hooks()) {
             vars = hook(std::move(vars));
@@ -678,9 +682,11 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs)
             // Non-floating hints (bool masks / index tensors) never carry
             // gradients and are left alone.
             const auto& grad_dt = out_edges[i].grad_dtype;
-            if (grad_dt.has_value() && isFloatingType(*grad_dt) &&
-                isFloatingType(outputs[i].dtype()) &&
-                outputs[i].dtype() != *grad_dt && !InferenceMode::is_enabled()) {
+            if (grad_dt.has_value() && isFloatingOrComplexType(*grad_dt) &&
+                isFloatingOrComplexType(outputs[i].dtype()) &&
+                outputs[i].dtype() != *grad_dt && !InferenceMode::is_enabled() &&
+                (isFloatingType(outputs[i].dtype()) ||
+                 isComplexType(*grad_dt) == isComplexType(outputs[i].dtype()))) {
                 outputs[i] = tpx::to(outputs[i], *grad_dt);
             }
         }
@@ -689,9 +695,14 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs)
     if (AnomalyMode::is_enabled() && AnomalyMode::should_check_nan()) {
         GradModeGuard grad_guard(false);
         for (size_t i = 0; i < outputs.size(); ++i) {
-            TP_THROW_IF(tensor_has_nan(outputs[i]), RuntimeError,
-                        "Function '", func->name(), "' returned nan values in its ",
-                        i, "th output.");
+            if (tensor_has_nan(outputs[i])) {
+                if (auto* metadata = func->anomaly_metadata()) {
+                    metadata->print_stack(func->name());
+                }
+                TP_THROW(RuntimeError,
+                         "Function '", func->name(), "' returned nan values in its ",
+                         i, "th output.");
+            }
         }
     }
 
@@ -910,7 +921,20 @@ variable_list Engine::execute(const edge_list& root_edges, const variable_list& 
 
     if (skip_dummy_node) {
         InputBuffer input_buffer(root_edges.at(0).function->num_inputs());
-        input_buffer.add(root_edges.at(0).input_nr, Tensor(inputs.at(0)), create_graph);
+        Tensor root_grad(inputs.at(0));
+        std::optional<Stream> producer_stream;
+#ifdef USE_CUDA
+        if (root_grad.defined() && root_grad.device().type() == DeviceType::CUDA) {
+            producer_stream = cuda::getCurrentStream(root_grad.device().index());
+        }
+#endif
+        input_buffer.add(
+            root_edges.at(0).input_nr,
+            std::move(root_grad),
+            producer_stream,
+            root_edges.at(0).function->stream(),
+            root_edges.at(0).function.get(),
+            create_graph);
         enqueue_task(graph_task,
                      ReadyQueue::NodeTask(root_edges.at(0).function, std::move(input_buffer), &graph_task));
     } else {

@@ -19,10 +19,14 @@ tensorplay::transform::Randomness parse_randomness(const std::string& value) {
 namespace {
 
 struct PyDisableTransforms {
-    PyDisableTransforms()
-        : guard(std::make_unique<tensorplay::transform::DisableTransformsGuard>()) {}
+    PyDisableTransforms() = default;
 
-    PyDisableTransforms& enter() { return *this; }
+    PyDisableTransforms& enter() {
+        if (!guard) {
+            guard = std::make_unique<tensorplay::transform::DisableTransformsGuard>();
+        }
+        return *this;
+    }
 
     bool exit(const py::object&, const py::object&, const py::object&) {
         guard.reset();
