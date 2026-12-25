@@ -1750,6 +1750,14 @@ class VMMPagedCache(Cache):
             state.host_snapshot = None
         self._suspended = False
 
+    def register_reset_callback(self, callback: Any) -> None:
+        """Register a listener invoked whenever :meth:`reset` clears the cache."""
+        callbacks = getattr(self, "_reset_callbacks", None)
+        if callbacks is None:
+            callbacks = []
+            self._reset_callbacks = callbacks
+        callbacks.append(callback)
+
     def reset(self) -> None:
         """Release all pages and clear all layers' tables; the cache can be
         reused from empty afterwards."""
@@ -1758,6 +1766,8 @@ class VMMPagedCache(Cache):
                 region.unmap()
         self._layers.clear()
         self._suspended = False
+        for callback in getattr(self, "_reset_callbacks", ()):
+            callback()
 
     def __del__(self) -> None:
         # Regions are owned by the arena; the arena releases mapped chunks when

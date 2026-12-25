@@ -29,7 +29,10 @@ def read_dump(prefix: str, filename: str) -> dict[str, Any]:
     except (pickle.UnpicklingError, UnicodeDecodeError, EOFError, ValueError, AttributeError, TypeError):
         with open(filename, encoding="utf-8") as stream:
             rows = [json.loads(line) for line in stream if line.strip()]
-        payload = {"entries": rows, "version": "0.0", "pg_config": {}}
+        if len(rows) == 1 and isinstance(rows[0], dict) and isinstance(rows[0].get("entries"), list):
+            payload = rows[0]
+        else:
+            payload = {"entries": rows, "version": "0.0", "pg_config": {}}
     result = dict(payload)
     result.setdefault("host_name", f"host_rank{rank}")
     result["rank"] = rank

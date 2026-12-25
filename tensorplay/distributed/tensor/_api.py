@@ -307,6 +307,38 @@ class DTensor:
             grad_placements=grad_placements,
         )
 
+    def __tensor_flatten__(self) -> tuple[list[str], Any]:
+        return (
+            ["_local_tensor"],
+            (
+                self._device_mesh,
+                self._placements,
+                self._shape,
+                self._stride,
+                self._grad_placements,
+                self._backward_dtype,
+            ),
+        )
+
+    @classmethod
+    def __tensor_unflatten__(
+        cls,
+        inner_tensors: dict[str, Any],
+        metadata: Any,
+        outer_size: Any = None,
+        outer_stride: Any = None,
+    ) -> "DTensor":
+        mesh, placements, shape, stride, grad_placements, backward_dtype = metadata
+        return cls(
+            inner_tensors["_local_tensor"],
+            mesh,
+            placements,
+            shape=outer_size if outer_size is not None else shape,
+            stride=outer_stride if outer_stride is not None else stride,
+            grad_placements=grad_placements,
+            backward_dtype=backward_dtype,
+        )
+
     @property
     def device_mesh(self) -> DeviceMesh:
         return self._device_mesh

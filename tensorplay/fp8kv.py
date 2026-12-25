@@ -32,33 +32,39 @@ def quantize(cache_fp8):
     and ``scale`` is ``[batch, heads]`` float32.  One scale per head is what the
     fused kernel reads, so the cache stays four bytes a key instead of eight.
     """
-    if hasattr(cache_fp8, "detach"):
-        device = cache_fp8.device
-        wide = cache_fp8.detach().float().cpu().numpy().astype(np.float32)
-    else:
-        device, wide = "cpu", np.asarray(cache_fp8, dtype=np.float32)
+    if isinstance(cache_fp8, tp.Tensor):
+        if cache_fp8.shape[-1] != WIDTH:
+            raise ValueError("quantize expects a trailing width of 128")
+        if cache_fp8.dim() < 2:
+            raise ValueError("quantize expects at least one batch and one head axis")
+        wide = cache_fp8.detach().to(tp.float32)
+        lead = tuple(wide.shape[:-1])
+        peak = wide.abs().amax(dim=(-1, -2), keepdim=True)
+        min_scale = float(np.finfo(np.float32).tiny)
+        scale = (peak / 448.0).clamp(min=min_scale)
+        packed = (wide / scale).clamp(-448.0, 448.0).to(tp.float8_e4m3fn)
+        return packed, scale.reshape(lead[:-1]).contiguous()
+
+    wide = np.asarray(cache_fp8, dtype=np.float32)
     if wide.shape[-1] != WIDTH:
         raise ValueError("quantize expects a trailing width of 128")
     if wide.ndim < 2:
         raise ValueError("quantize expects at least one batch and one head axis")
     lead = wide.shape[:-1]
-    # One scale covers the whole cached sequence of a head, which is the layout
-    # the fused kernel reads: a single factor multiplies the scores and a single
-    # factor multiplies the output.
     peak = np.max(np.abs(wide), axis=(-1, -2), keepdims=True)
-    # 448 is the widest magnitude an E4M3 code carries.
     scale = np.maximum(peak / 448.0, np.finfo(np.float32).tiny)
     narrow = (wide / scale).astype(np.float32)
-    return (_upload(narrow, tp.float8_e4m3fn, device),
-            _upload(scale.reshape(lead[:-1]), tp.float32, device))
+    return (_upload(narrow, tp.float8_e4m3fn, "cpu"),
+            _upload(scale.reshape(lead[:-1]), tp.float32, "cpu"))
 
 
 def dequantize(packed, scale):
     """Wide reference decode, ``packed * scale[..., None]``."""
-    wide = packed.detach().float().cpu().numpy().astype(np.float32)
-    values = scale.detach().float().cpu().numpy().astype(np.float32)
-    trailing = (1,) * (wide.ndim - values.ndim)
-    return wide * values.reshape(values.shape + trailing)
+    wide = packed.detach().to(tp.float32)
+    values = scale.detach().to(tp.float32)
+    trailing = (1,) * (wide.dim() - values.dim())
+    out = wide * values.reshape(tuple(values.shape) + trailing)
+    return out.cpu().numpy().astype(np.float32)
 
 
 def attention(query, key, value, k_scale, v_scale, scale=-1.0):

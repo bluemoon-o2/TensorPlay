@@ -163,30 +163,80 @@ class QuantizedKVCache(nn.Module):
             kq, ks = self._quant_int8(key)
             vq, vs = self._quant_int8(value)
             if entry is None:
+                prealloc = self.max_seq_len is not None and S_new <= self.max_seq_len
+                if prealloc:
+                    k_buf = tp.empty((B, H, self.max_seq_len, D), dtype=kq.dtype, device=key.device)
+                    v_buf = tp.empty((B, H, self.max_seq_len, D), dtype=vq.dtype, device=value.device)
+                    ks_buf = tp.empty((B, H, self.max_seq_len, 1), dtype=ks.dtype, device=key.device)
+                    vs_buf = tp.empty((B, H, self.max_seq_len, 1), dtype=vs.dtype, device=value.device)
+                    k_buf[:, :, :S_new, :].copy_(kq)
+                    v_buf[:, :, :S_new, :].copy_(vq)
+                    ks_buf[:, :, :S_new, :].copy_(ks)
+                    vs_buf[:, :, :S_new, :].copy_(vs)
+                    kq, vq, ks, vs = k_buf, v_buf, ks_buf, vs_buf
                 self._layers[layer_idx] = {
                     "k": kq, "v": vq, "ks": ks, "vs": vs,
                     "seq_len": S_new, "head_dim": D, "logical_dtype": key.dtype,
+                    "preallocated": prealloc,
                 }
             else:
-                entry["k"] = tp.cat([entry["k"], kq], dim=2).contiguous()
-                entry["v"] = tp.cat([entry["v"], vq], dim=2).contiguous()
-                entry["ks"] = tp.cat([entry["ks"], ks], dim=2).contiguous()
-                entry["vs"] = tp.cat([entry["vs"], vs], dim=2).contiguous()
-                entry["seq_len"] = int(entry["k"].shape[2])
+                cur_len = int(entry["seq_len"])
+                new_len = cur_len + S_new
+                if entry.get("preallocated", False) and new_len <= int(entry["k"].shape[2]):
+                    entry["k"][:, :, cur_len:new_len, :].copy_(kq)
+                    entry["v"][:, :, cur_len:new_len, :].copy_(vq)
+                    entry["ks"][:, :, cur_len:new_len, :].copy_(ks)
+                    entry["vs"][:, :, cur_len:new_len, :].copy_(vs)
+                    entry["seq_len"] = new_len
+                else:
+                    k_prev, v_prev = self._active_kv(layer_idx)
+                    ks_prev = entry["ks"][:, :, :cur_len, :] if entry.get("preallocated", False) else entry["ks"]
+                    vs_prev = entry["vs"][:, :, :cur_len, :] if entry.get("preallocated", False) else entry["vs"]
+                    entry["k"] = tp.cat([k_prev, kq], dim=2).contiguous()
+                    entry["v"] = tp.cat([v_prev, vq], dim=2).contiguous()
+                    entry["ks"] = tp.cat([ks_prev, ks], dim=2).contiguous()
+                    entry["vs"] = tp.cat([vs_prev, vs], dim=2).contiguous()
+                    entry["seq_len"] = int(entry["k"].shape[2])
+                    entry["preallocated"] = False
         else:  # int4
             kq, ks = self._quant_int4(key)
             vq, vs = self._quant_int4(value)
             if entry is None:
+                prealloc = self.max_seq_len is not None and S_new <= self.max_seq_len
+                if prealloc:
+                    k_buf = tp.empty((B, H, self.max_seq_len, int(kq.shape[3])), dtype=kq.dtype, device=key.device)
+                    v_buf = tp.empty((B, H, self.max_seq_len, int(vq.shape[3])), dtype=vq.dtype, device=value.device)
+                    ks_buf = tp.empty((B, H, self.max_seq_len, int(ks.shape[3])), dtype=ks.dtype, device=key.device)
+                    vs_buf = tp.empty((B, H, self.max_seq_len, int(vs.shape[3])), dtype=vs.dtype, device=value.device)
+                    k_buf[:, :, :S_new, :].copy_(kq)
+                    v_buf[:, :, :S_new, :].copy_(vq)
+                    ks_buf[:, :, :S_new, :].copy_(ks)
+                    vs_buf[:, :, :S_new, :].copy_(vs)
+                    kq, vq, ks, vs = k_buf, v_buf, ks_buf, vs_buf
                 self._layers[layer_idx] = {
                     "k": kq, "v": vq, "ks": ks, "vs": vs,
                     "seq_len": S_new, "head_dim": D, "logical_dtype": key.dtype,
+                    "preallocated": prealloc,
                 }
             else:
-                entry["k"] = tp.cat([entry["k"], kq], dim=2).contiguous()
-                entry["v"] = tp.cat([entry["v"], vq], dim=2).contiguous()
-                entry["ks"] = tp.cat([entry["ks"], ks], dim=2).contiguous()
-                entry["vs"] = tp.cat([entry["vs"], vs], dim=2).contiguous()
-                entry["seq_len"] = int(entry["k"].shape[2])
+                cur_len = int(entry["seq_len"])
+                new_len = cur_len + S_new
+                if entry.get("preallocated", False) and new_len <= int(entry["k"].shape[2]):
+                    entry["k"][:, :, cur_len:new_len, :].copy_(kq)
+                    entry["v"][:, :, cur_len:new_len, :].copy_(vq)
+                    entry["ks"][:, :, cur_len:new_len, :].copy_(ks)
+                    entry["vs"][:, :, cur_len:new_len, :].copy_(vs)
+                    entry["seq_len"] = new_len
+                else:
+                    k_prev, v_prev = self._active_kv(layer_idx)
+                    ks_prev = entry["ks"][:, :, :cur_len, :] if entry.get("preallocated", False) else entry["ks"]
+                    vs_prev = entry["vs"][:, :, :cur_len, :] if entry.get("preallocated", False) else entry["vs"]
+                    entry["k"] = tp.cat([k_prev, kq], dim=2).contiguous()
+                    entry["v"] = tp.cat([v_prev, vq], dim=2).contiguous()
+                    entry["ks"] = tp.cat([ks_prev, ks], dim=2).contiguous()
+                    entry["vs"] = tp.cat([vs_prev, vs], dim=2).contiguous()
+                    entry["seq_len"] = int(entry["k"].shape[2])
+                    entry["preallocated"] = False
         return self._layers[layer_idx]["seq_len"]
 
     def _active_kv(self, layer_idx: int) -> Tuple[Tensor, Tensor]:
@@ -200,17 +250,21 @@ class QuantizedKVCache(nn.Module):
         entry = self._layers[layer_idx]
         dt = dtype if dtype is not None else entry["logical_dtype"]
         k_raw, v_raw = self._active_kv(layer_idx)
+        s = int(entry["seq_len"])
+        prealloc = bool(entry.get("preallocated", False))
         if self.quant_dtype == "fp8":
             k = (k_raw.to(tp.float32) * entry["ks"].unsqueeze(-1).unsqueeze(-1)).to(dt)
             v = (v_raw.to(tp.float32) * entry["vs"].unsqueeze(-1).unsqueeze(-1)).to(dt)
             return k, v
+        ks = entry["ks"][:, :, :s, :] if prealloc else entry["ks"]
+        vs = entry["vs"][:, :, :s, :] if prealloc else entry["vs"]
         if self.quant_dtype == "int8":
-            k = (k_raw.to(tp.float32) * entry["ks"].to(tp.float32)).to(dt)
-            v = (v_raw.to(tp.float32) * entry["vs"].to(tp.float32)).to(dt)
+            k = (k_raw.to(tp.float32) * ks.to(tp.float32)).to(dt)
+            v = (v_raw.to(tp.float32) * vs.to(tp.float32)).to(dt)
             return k, v
         return (
-            self._dequant_int4(k_raw, entry["ks"], dt),
-            self._dequant_int4(v_raw, entry["vs"], dt),
+            self._dequant_int4(k_raw, ks, dt),
+            self._dequant_int4(v_raw, vs, dt),
         )
 
     def attention(
@@ -223,21 +277,23 @@ class QuantizedKVCache(nn.Module):
     ) -> Tensor:
         """Compute attention of ``query`` ``[B, H_q, S_q, D]`` over cached KV.
 
-        When ``quant_dtype="fp8"`` on CUDA with decode query ``S_q == 1`` and
-        supported BF16/FP16 head dimensions, dispatches directly to the native
-        CUDA ``_fp8_kv_attention`` kernel without dequantizing K/V to HBM.
-        (For single-token decode ``S_q == 1``, causal and non-causal attention
-        over the cached prefix are mathematically identical.)
+        When ``quant_dtype="fp8"`` on CUDA with decode query ``S_q == 1``,
+        head width 128, and GQA group ratio 4 (``H_q == 4 * H_kv``), dispatches
+        directly to the native CUDA ``_fp8_kv_attention`` kernel without
+        dequantizing K/V to HBM.
         """
         entry = self._layers[layer_idx]
         D = int(query.shape[-1])
         sm_scale = float(scale) if scale is not None else (1.0 / math.sqrt(float(D)))
+        h_q = int(query.shape[1])
+        h_kv = int(entry["k"].shape[1])
         if (
             self.quant_dtype == "fp8"
             and query.device.type == "cuda"
             and query.dtype in (tp.bfloat16, tp.float16)
             and int(query.shape[2]) == 1
             and D == 128
+            and h_q == h_kv * 4
             and hasattr(tp._C, "_fp8_kv_attention")
         ):
             k_raw, v_raw = self._active_kv(layer_idx)
@@ -251,7 +307,7 @@ class QuantizedKVCache(nn.Module):
             )
             return out[0] if isinstance(out, (tuple, list)) else out
         k, v = self.get_dequantized(layer_idx, dtype=query.dtype)
-        enable_gqa = int(query.shape[1]) != int(k.shape[1])
+        enable_gqa = h_q != int(k.shape[1])
         return F.scaled_dot_product_attention(
             query, k, v, is_causal=is_causal, scale=sm_scale, enable_gqa=enable_gqa
         )

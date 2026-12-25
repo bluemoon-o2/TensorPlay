@@ -122,91 +122,102 @@ class _LowBitAdamWBase(Optimizer):
             with tp.enable_grad():
                 loss = closure()
 
-        for group in self.param_groups:
-            lr = group["lr"]
-            beta1, beta2 = group["betas"]
-            eps = group["eps"]
-            wd = group["weight_decay"]
-            bs = int(group["block_size"])
-            min_n = int(group["min_quantized_numel"])
+        with tp.no_grad():
+            for group in self.param_groups:
+                lr = group["lr"]
+                beta1, beta2 = group["betas"]
+                eps = group["eps"]
+                wd = group["weight_decay"]
+                bs = int(group["block_size"])
+                min_n = int(group["min_quantized_numel"])
 
-            for p in group["params"]:
-                if p.grad is None:
-                    continue
-                grad = p.grad.detach().to(tp.float32)
-                state = self.state[p]
-                quantize_state = int(p.numel()) >= min_n
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    grad = p.grad.detach()
+                    if grad.dtype != tp.float32:
+                        grad = grad.to(tp.float32)
+                    state = self.state[p]
+                    quantize_state = int(p.numel()) >= min_n
 
-                if len(state) == 0:
-                    state["step"] = 0
-                    state["quantized"] = quantize_state
-                    if quantize_state:
-                        z = tp.zeros_like(grad)
-                        if self._bits == 8:
-                            q1, s1, n1 = _quantize_blockwise_8bit(z, bs, signed=True)
-                            q2, s2, _ = _quantize_blockwise_8bit(z, bs, signed=False)
+                    if len(state) == 0:
+                        state["step"] = 0
+                        state["quantized"] = quantize_state
+                        if quantize_state:
+                            z = tp.zeros_like(grad)
+                            if self._bits == 8:
+                                q1, s1, n1 = _quantize_blockwise_8bit(z, bs, signed=True)
+                                q2, s2, _ = _quantize_blockwise_8bit(z, bs, signed=False)
+                            else:
+                                q1, s1, n1 = _quantize_blockwise_4bit(z, bs, signed=True)
+                                q2, s2, _ = _quantize_blockwise_4bit(z, bs, signed=False)
+                            state["exp_avg_q"] = q1
+                            state["exp_avg_s"] = s1
+                            state["exp_avg_sq_q"] = q2
+                            state["exp_avg_sq_s"] = s2
+                            state["numel"] = n1
                         else:
-                            q1, s1, n1 = _quantize_blockwise_4bit(z, bs, signed=True)
-                            q2, s2, _ = _quantize_blockwise_4bit(z, bs, signed=False)
+                            state["exp_avg"] = tp.zeros_like(grad)
+                            state["exp_avg_sq"] = tp.zeros_like(grad)
+
+                    state["step"] += 1
+                    step_t = state["step"]
+                    if state["quantized"]:
+                        if self._bits == 8:
+                            m = _dequantize_blockwise_8bit(
+                                state["exp_avg_q"], state["exp_avg_s"], bs, True, p.shape
+                            )
+                            v = _dequantize_blockwise_8bit(
+                                state["exp_avg_sq_q"], state["exp_avg_sq_s"], bs, False, p.shape
+                            )
+                        else:
+                            n1 = state["numel"]
+                            m = _dequantize_blockwise_4bit(
+                                state["exp_avg_q"], state["exp_avg_s"], bs, True, n1, p.shape
+                            )
+                            v = _dequantize_blockwise_4bit(
+                                state["exp_avg_sq_q"], state["exp_avg_sq_s"], bs, False, n1, p.shape
+                            )
+                    else:
+                        m = state["exp_avg"]
+                        v = state["exp_avg_sq"]
+
+                    # In-place decoupled weight decay and moment updates in FP32
+                    # avoid allocating redundant full-parameter temporaries.
+                    m.mul_(beta1).add_(grad, alpha=1.0 - beta1)
+                    v.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
+
+                    bc1 = 1.0 - (beta1 ** step_t)
+                    bc2 = 1.0 - (beta2 ** step_t)
+                    step_size = lr / bc1
+                    denom = v.sqrt().div_(math.sqrt(bc2)).add_(eps)
+
+                    if p.dtype == tp.float32:
+                        pf = p.data
+                        if wd != 0.0:
+                            pf.mul_(1.0 - lr * wd)
+                        pf.addcdiv_(m, denom, value=-step_size)
+                    else:
+                        pf = p.detach().to(tp.float32)
+                        if wd != 0.0:
+                            pf.mul_(1.0 - lr * wd)
+                        pf.addcdiv_(m, denom, value=-step_size)
+                        p.data.copy_(pf.to(p.dtype))
+
+                    if state["quantized"]:
+                        if self._bits == 8:
+                            q1, s1, _ = _quantize_blockwise_8bit(m, bs, signed=True)
+                            q2, s2, _ = _quantize_blockwise_8bit(v, bs, signed=False)
+                        else:
+                            q1, s1, _ = _quantize_blockwise_4bit(m, bs, signed=True)
+                            q2, s2, _ = _quantize_blockwise_4bit(v, bs, signed=False)
                         state["exp_avg_q"] = q1
                         state["exp_avg_s"] = s1
                         state["exp_avg_sq_q"] = q2
                         state["exp_avg_sq_s"] = s2
-                        state["numel"] = n1
                     else:
-                        state["exp_avg"] = tp.zeros_like(grad)
-                        state["exp_avg_sq"] = tp.zeros_like(grad)
-
-                state["step"] += 1
-                step_t = state["step"]
-                if state["quantized"]:
-                    if self._bits == 8:
-                        m = _dequantize_blockwise_8bit(
-                            state["exp_avg_q"], state["exp_avg_s"], bs, True, p.shape
-                        )
-                        v = _dequantize_blockwise_8bit(
-                            state["exp_avg_sq_q"], state["exp_avg_sq_s"], bs, False, p.shape
-                        )
-                    else:
-                        n1 = state["numel"]
-                        m = _dequantize_blockwise_4bit(
-                            state["exp_avg_q"], state["exp_avg_s"], bs, True, n1, p.shape
-                        )
-                        v = _dequantize_blockwise_4bit(
-                            state["exp_avg_sq_q"], state["exp_avg_sq_s"], bs, False, n1, p.shape
-                        )
-                else:
-                    m = state["exp_avg"]
-                    v = state["exp_avg_sq"]
-
-                # Decoupled weight decay + Adam moment updates in FP32
-                pf = p.detach().to(tp.float32)
-                if wd != 0.0:
-                    pf = pf * (1.0 - lr * wd)
-                m = m * beta1 + grad * (1.0 - beta1)
-                v = v * beta2 + (grad * grad) * (1.0 - beta2)
-
-                bc1 = 1.0 - (beta1 ** step_t)
-                bc2 = 1.0 - (beta2 ** step_t)
-                step_size = lr / bc1
-                denom = (tp.sqrt(v) / math.sqrt(bc2)) + eps
-                pf = pf - step_size * (m / denom)
-                p.data.copy_(pf.to(p.dtype))
-
-                if state["quantized"]:
-                    if self._bits == 8:
-                        q1, s1, _ = _quantize_blockwise_8bit(m, bs, signed=True)
-                        q2, s2, _ = _quantize_blockwise_8bit(v, bs, signed=False)
-                    else:
-                        q1, s1, _ = _quantize_blockwise_4bit(m, bs, signed=True)
-                        q2, s2, _ = _quantize_blockwise_4bit(v, bs, signed=False)
-                    state["exp_avg_q"] = q1
-                    state["exp_avg_s"] = s1
-                    state["exp_avg_sq_q"] = q2
-                    state["exp_avg_sq_s"] = s2
-                else:
-                    state["exp_avg"] = m
-                    state["exp_avg_sq"] = v
+                        state["exp_avg"] = m
+                        state["exp_avg_sq"] = v
         return loss
 
 

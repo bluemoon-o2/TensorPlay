@@ -138,19 +138,17 @@ def _layer_scan(step_inputs, hidden, params, cell, pre_compute_input):
     return step_outputs, hidden
 
 
-def _full_layer(input, input_hidden, params, cell, is_cpu):
-    # input projection is computed as one GEMM before the scan
-    # (pre_compute_input).
-    if is_cpu:
+def _full_layer(input, input_hidden, params, cell, pre_compute_input=True):
+    # Pre-compute the input-to-hidden projection across all time steps in one
+    # batched GEMM on both CPU and GPU to avoid T small matmul launches.
+    if pre_compute_input:
         input_w = F.linear(input, params[0], params[2])
-        # select views (not unbind) keep the autograd graph: unbind, like
-        # chunk, has no registered derivative.
+        # select views (not unbind) keep the autograd graph.
         step_inputs = [input_w.select(0, i) for i in range(input_w.size(0))]
         step_outputs, final_hidden = _layer_scan(
             step_inputs, input_hidden, params, cell, True
         )
     else:
-        # select views keep autograd (unbind has no derivative)
         step_inputs = [input.select(0, i) for i in range(input.size(0))]
         step_outputs, final_hidden = _layer_scan(
             step_inputs, input_hidden, params, cell, False
@@ -160,10 +158,10 @@ def _full_layer(input, input_hidden, params, cell, is_cpu):
     return tp.stack(step_outputs, 0), final_hidden
 
 
-def _full_bidirectional_layer(input, input_hidden, params_pair, cell, is_cpu):
+def _full_bidirectional_layer(input, input_hidden, params_pair, cell, pre_compute_input=True):
     fw_params, rev_params = params_pair
     fw_hidden, rev_hidden = input_hidden
-    if is_cpu:
+    if pre_compute_input:
         input_w = F.linear(input, fw_params[0], fw_params[2])
         fw_outputs, fw_hidden_out = _layer_scan(
             [input_w.select(0, i) for i in range(input_w.size(0))],
@@ -181,7 +179,6 @@ def _full_bidirectional_layer(input, input_hidden, params_pair, cell, is_cpu):
         rev_outputs.reverse()
         rev_output = tp.stack(rev_outputs, 0)
     else:
-        # select views keep autograd (unbind has no derivative)
         step_inputs = [input.select(0, i) for i in range(input.size(0))]
         fw_outputs, fw_hidden_out = _layer_scan(
             step_inputs, fw_hidden, fw_params, cell, False
@@ -366,13 +363,13 @@ def _one_hidden_rnn(cell, input, hx, flat_weights, has_biases, num_layers,
     _check_attributes(input, flat_weights, [hx])
     input = input.transpose(0, 1) if batch_first else input
     params = _gather_params(flat_weights, has_biases)
-    is_cpu = not input.is_cuda
+    pre_compute_input = True
     if bidirectional:
         params = [(params[2 * i], params[2 * i + 1]) for i in range(num_layers)]
         hiddens = [(hx[2 * i], hx[2 * i + 1]) for i in range(num_layers)]
 
         def layer_fn(layer_input, hidden, param):
-            return _full_bidirectional_layer(layer_input, hidden, param, cell, is_cpu)
+            return _full_bidirectional_layer(layer_input, hidden, param, cell, pre_compute_input)
 
         layer_input, final_hidden = _apply_layer_stack(
             layer_fn, input, hiddens, params, num_layers, dropout_p, train
@@ -384,7 +381,7 @@ def _one_hidden_rnn(cell, input, hx, flat_weights, has_biases, num_layers,
     else:
 
         def layer_fn(layer_input, hidden, param):
-            return _full_layer(layer_input, hidden, param, cell, is_cpu)
+            return _full_layer(layer_input, hidden, param, cell, pre_compute_input)
 
         output, final_hidden = _apply_layer_stack(
             layer_fn, input,
@@ -402,13 +399,13 @@ def _one_hidden_rnn_packed(cell, data, batch_sizes, hx, flat_weights, has_biases
     packed_input = PackedSequence(data, batch_sizes)
     _check_attributes(data, flat_weights, [hx])
     params = _gather_params(flat_weights, has_biases)
-    is_cpu = not data.is_cuda
+    pre_compute_input = True
     if bidirectional:
         params = [(params[2 * i], params[2 * i + 1]) for i in range(num_layers)]
         hiddens = [(hx[2 * i], hx[2 * i + 1]) for i in range(num_layers)]
 
         def layer_fn(layer_input, hidden, param):
-            return _packed_bidirectional_layer(layer_input, hidden, param, cell, is_cpu)
+            return _packed_bidirectional_layer(layer_input, hidden, param, cell, pre_compute_input)
 
         layer_input, final_hidden = _apply_layer_stack(
             layer_fn, packed_input, hiddens, params, num_layers, dropout_p, train
@@ -420,7 +417,7 @@ def _one_hidden_rnn_packed(cell, data, batch_sizes, hx, flat_weights, has_biases
     else:
 
         def layer_fn(layer_input, hidden, param):
-            return _packed_layer(layer_input, hidden, param, cell, is_cpu)
+            return _packed_layer(layer_input, hidden, param, cell, pre_compute_input)
 
         layer_input, final_hidden = _apply_layer_stack(
             layer_fn, packed_input,
@@ -489,10 +486,9 @@ def _lstm(input, hx, flat_weights, has_biases, num_layers, dropout_p, train,
     # if cells are of different size, that means projections are used
     has_projections = hx[0].size(2) != hx[1].size(2)
     params = _gather_params(flat_weights, has_biases, has_projections)
-    is_cpu = not input.is_cuda
     output, hy, cy = _lstm_impl(
         _lstm_cell, input, hx[0], hx[1], params, num_layers, dropout_p, train,
-        bidirectional, is_cpu,
+        bidirectional, True,
     )
     if batch_first:
         output = output.transpose(0, 1)
@@ -508,10 +504,9 @@ def _lstm_packed(data, batch_sizes, hx, flat_weights, has_biases, num_layers,
     # if cells are of different size, that means projections are used
     has_projections = hx[0].size(2) != hx[1].size(2)
     params = _gather_params(flat_weights, has_biases, has_projections)
-    is_cpu = not data.is_cuda
     output, hy, cy = _lstm_impl(
         _lstm_cell, packed_input, hx[0], hx[1], params, num_layers, dropout_p,
-        train, bidirectional, is_cpu,
+        train, bidirectional, True,
     )
     return output.data, hy, cy
 

@@ -114,10 +114,30 @@ class ProcessGroupAllocMixin:
         if backend is None and self.group is not None:
             backend_name = str(getattr(self.group, "backend", "")).lower()
             backend = getattr(self.group, f"{backend_name}_pg", None)
+            if backend is None:
+                backend = getattr(self.group, "comm", None)
         supports = getattr(backend, "supports_tensor_alloc", None)
         allocate = getattr(backend, "allocate_tensor", None)
-        if callable(supports) and callable(allocate) and supports(device):
-            return allocate(math.prod(int(value) for value in size), dtype=dtype, device=device)
+        if callable(supports):
+            try:
+                supported = bool(supports(device))
+            except TypeError:
+                supported = bool(supports())
+            if supported:
+                if callable(allocate):
+                    return allocate(
+                        math.prod(int(value) for value in size),
+                        dtype=dtype,
+                        device=device,
+                    )
+                mem_alloc_fn = getattr(backend, "mem_allocator", None)
+                if callable(mem_alloc_fn):
+                    try:
+                        pool = tp.cuda.MemPool(allocator=mem_alloc_fn())
+                        with tp.cuda.use_mem_pool(pool):
+                            return tp.empty(tuple(size), dtype=dtype, device=device)
+                    except Exception:
+                        pass
         return tp.empty(tuple(size), dtype=dtype, device=device)
 
 
@@ -759,10 +779,15 @@ def _get_gradient_divide_factors(reduce_scatter_group: Any, all_reduce_group: An
                 return None, None, dist.ReduceOp.SUM, dist.ReduceOp.SUM
             return None, None, dist.ReduceOp.AVG, dist.ReduceOp.AVG
         factor = float(factor)
-        reduce_op = dist.ReduceOp.AVG if reduce_world > 1 and factor == reduce_world else dist.ReduceOp.PREMUL_SUM
-        if reduce_op == dist.ReduceOp.PREMUL_SUM:
-            reduce_op = dist.ReduceOp.SUM
-        return None, None, reduce_op, dist.ReduceOp.SUM
+        if factor <= 0:
+            raise ValueError("gradient divide factor must be positive")
+        if reduce_world > 1 and factor == reduce_world and all_reduce_world == 1:
+            return None, None, dist.ReduceOp.AVG, dist.ReduceOp.SUM
+        if reduce_world == 1 and all_reduce_world > 1 and factor == all_reduce_world:
+            return None, None, dist.ReduceOp.SUM, dist.ReduceOp.AVG
+        if factor == 1.0:
+            return None, None, dist.ReduceOp.SUM, dist.ReduceOp.SUM
+        return None, factor, dist.ReduceOp.SUM, dist.ReduceOp.SUM
     divisor = float(total if factor is None else factor)
     if divisor <= 0:
         raise ValueError("gradient divide factor must be positive")

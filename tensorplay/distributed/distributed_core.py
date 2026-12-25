@@ -3198,8 +3198,36 @@ def all_to_all(output_tensor_list: List[tp.Tensor],
             base.copy_(flat_out[offset : offset + n].reshape(base.shape))
             offset += n
 
+    class _ChainedWork:
+        def __init__(self, inner_work, finish_fn):
+            self._inner = inner_work
+            self._finish = finish_fn
+            self._done = False
+
+        def wait(self, timeout=None):
+            if not self._done:
+                self._finish()
+                self._done = True
+            return True
+
+        def is_completed(self):
+            if self._done:
+                return True
+            if hasattr(self._inner, "is_completed"):
+                return bool(self._inner.is_completed())
+            return False
+
+        def is_success(self):
+            return self.is_completed()
+
+        def get_future(self):
+            fut = tp.futures.Future()
+            self.wait()
+            fut.set_result(output_tensor_list)
+            return fut
+
     if async_op:
-        return Work(work._event, done=done)
+        return _ChainedWork(work, done)
     done()
     return None
 

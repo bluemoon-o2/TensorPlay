@@ -65,6 +65,13 @@ class VMMPrefixCache:
         self.prefix_tokens_matched = 0
         self.requests = 0
         cache.set_page_evictor(self.evict)
+        if hasattr(cache, "register_reset_callback"):
+            cache.register_reset_callback(self.clear)
+
+    def clear(self) -> None:
+        """Drop all tracked prefix radix nodes (e.g. when the backing cache resets)."""
+        self._root = _RadixNode(None, ())
+        self._nodes.clear()
 
     # -- helpers -----------------------------------------------------------
 

@@ -117,9 +117,26 @@ def memory_stats_as_nested_dict(device: Any = None) -> dict[str, Any]:
     allocated_bytes = _stat_pool_group("allocated_bytes", alloc_cur, alloc_peak)
     reserved_bytes = _stat_pool_group("reserved_bytes", res_cur, res_peak)
     active_bytes = _stat_pool_group("active_bytes", alloc_cur, alloc_peak)
+    requested_bytes = _stat_pool_group("requested_bytes", alloc_cur, alloc_peak)
+    inactive_cur = int(allocator_native.get("inactive_split_bytes", 0))
+    inactive_split_bytes = _stat_pool_group(
+        "inactive_split_bytes", inactive_cur, inactive_cur
+    )
     allocation = _stat_pool_group("allocation")
     segment = _stat_pool_group("segment")
     active = _stat_pool_group("active")
+    inactive_split = _stat_pool_group("inactive_split")
+
+    def _flat_stat(name: str) -> dict[str, int]:
+        return {
+            "current": int(allocator_native.get(f"{name}.current", 0)),
+            "peak": int(allocator_native.get(f"{name}.peak", 0)),
+            "allocated": int(allocator_native.get(f"{name}.allocated", 0)),
+            "freed": int(allocator_native.get(f"{name}.freed", 0)),
+        }
+
+    oversize_allocations = _flat_stat("oversize_allocations")
+    oversize_segments = _flat_stat("oversize_segments")
 
     return {
         "allocator": {
@@ -128,13 +145,21 @@ def memory_stats_as_nested_dict(device: Any = None) -> dict[str, Any]:
             "segment": segment,
             "active": active,
             "active_bytes": active_bytes,
+            "requested_bytes": requested_bytes,
+            "inactive_split": inactive_split,
+            "inactive_split_bytes": inactive_split_bytes,
         },
         "allocated_bytes": allocated_bytes,
         "reserved_bytes": reserved_bytes,
+        "requested_bytes": requested_bytes,
+        "inactive_split_bytes": inactive_split_bytes,
         "allocation": allocation,
         "segment": segment,
         "active": active,
         "active_bytes": active_bytes,
+        "inactive_split": inactive_split,
+        "oversize_allocations": oversize_allocations,
+        "oversize_segments": oversize_segments,
         "num_alloc_retries": int(allocator_native.get("num_alloc_retries", 0)),
         "num_ooms": int(allocator_native.get("num_ooms", 0)),
         "max_split_size": int(allocator_native.get("max_split_size", 0)),

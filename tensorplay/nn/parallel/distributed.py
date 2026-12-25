@@ -312,10 +312,9 @@ class DistributedDataParallel(Module, Joinable):
         their readiness approximates gradient production order. Per-param
         ``bucket_views_in``) so the backward hot path never recreates them.
         """
-        # Reverse parameters first and use a 1 MB first-bucket cap (matching
-        # PyTorch DDP) so the first bucket launches NCCL immediately when the
-        # earliest backward gradient lands, while shrinking the non-overlapped
-        # tail bucket at the end of backward.
+        # Reverse parameters first and use a 1 MB first-bucket cap so the first
+        # bucket launches NCCL immediately when the earliest backward gradient
+        # lands, while shrinking the non-overlapped tail bucket at the end.
         rev_params = list(reversed(parameters))
         rev_sparse = list(reversed(expect_sparse_gradient))
         first_bucket_cap = min(1024 * 1024, self.bucket_bytes_cap)
@@ -392,6 +391,9 @@ class DistributedDataParallel(Module, Joinable):
         self._c_reducer = None
         _dist_mod = getattr(_C, "_distributed", None)
         _c_reducer_cls = getattr(_dist_mod, "DDPReducer", None) if _dist_mod is not None else getattr(_C, "DDPReducer", None)
+        has_complex_param = any(
+            p.requires_grad and p.is_complex() for p in parameters
+        )
         if (
             self.device_type == "cuda"
             and self._comm_handle is not None
@@ -399,6 +401,7 @@ class DistributedDataParallel(Module, Joinable):
             and not self.find_unused_parameters
             and not self._comm_hooks
             and not self._sparse_grad_keys
+            and not has_complex_param
         ):
             self._c_reducer = _c_reducer_cls(
                 [b["params"] for b in self._buckets],
@@ -791,6 +794,18 @@ class DistributedDataParallel(Module, Joinable):
                 "should be registered before calling backward."
             )
         self._comm_hooks.append((hook, state))
+        if self._c_reducer is not None:
+            # Hand gradient reduction back to the Python hook path so custom
+            # comm hooks (FP16/BF16/PowerSGD/user hooks) actually execute.
+            self._c_reducer = None
+            for bstate in self._buckets:
+                for param in bstate["params"]:
+                    if param.requires_grad:
+                        self._grad_hooks.append(
+                            param.register_post_accumulate_grad_hook(
+                                self._make_reducer_hook(param)
+                            )
+                        )
 
     def _build_params_for_reducer(self):
         """Build deduplicated parameters and sparse-gradient expectations."""
