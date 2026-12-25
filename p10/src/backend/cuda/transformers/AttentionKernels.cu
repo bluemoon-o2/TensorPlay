@@ -3571,10 +3571,10 @@ bool fused_schedule_serves(const Tensor& q, const Tensor& k, const Tensor& v,
 
 // Whether the fused schedule can answer a paged call: packed query
 // (total, heads, dim), a pool of key/value pages (pages, page_size, heads,
-// dim), and grouped heads a whole number of runs.  The page walk advances the
-// key/value tile a whole block at a time inside one page, so the page size has
-// to hold an integer number of the schedule's widest key tile (128 rows for
-// the half-precision schedules); anything else is gathered by the composite.
+// dim) with any positive page_size, and grouped heads a whole number of runs.
+// Page sizes that divide the tile width use tile-level page-table walks;
+// arbitrary smaller or unaligned page sizes resolve pages per row with direct
+// cp.async loads inside the fused schedule.
 bool paged_schedule_serves(const Tensor& q, const Tensor& k, const Tensor& v) {
   if (q.dim() != 3 || k.dim() != 4 || v.dim() != 4) return false;
   const DType dt = q.dtype();
@@ -3594,7 +3594,6 @@ bool paged_schedule_serves(const Tensor& q, const Tensor& k, const Tensor& v) {
       k.size(2) <= 0) {
     return false;
   }
-  if (k.size(1) % 128 != 0) return false;
   if (q.size(1) % k.size(2) != 0) return false;
   return true;
 }
@@ -3669,7 +3668,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_cuda(
          (cum_seq_k->dtype() == DType::Int32 && cum_seq_k->dim() == 1 &&
           cum_seq_k->size(0) == cum_seq_q->size(0) &&
           cum_seq_k->is_contiguous())) &&
-        block_table->dtype() == DType::Int32 && block_table->dim() == 2 &&
+        (block_table->dtype() == DType::Int32 ||
+         block_table->dtype() == DType::Int64) && block_table->dim() == 2 &&
         block_table->size(0) == cum_seq_q->size(0) - 1 &&
         block_table->size(1) > 0 && block_table->device() == query.device() &&
         seqused_k.has_value() && seqused_k->defined() &&
@@ -3678,7 +3678,9 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_cuda(
         seqused_k->device() == query.device() &&
         key.device() == query.device() && value.device() == query.device() &&
         max_q > 0 && max_k > 0 && paged_schedule_serves(q, k, v)) {
-      block_table_c = block_table->contiguous();
+      block_table_c = block_table->dtype() == DType::Int32
+                          ? block_table->contiguous()
+                          : block_table->to(DType::Int32).contiguous();
       seqused_c = seqused_k->contiguous();
       block_table_ptr = block_table_c.data_ptr<int32_t>();
       seqused_ptr = seqused_c.data_ptr<int32_t>();
@@ -3816,7 +3818,8 @@ cudnn_attention_forward_cuda(
         cum_seq_k->size(0) == cum_seq_q->size(0) &&
         cum_seq_k->is_contiguous() &&
         cum_seq_k->device() == query.device() &&
-        block_table->dtype() == DType::Int32 &&
+        (block_table->dtype() == DType::Int32 ||
+         block_table->dtype() == DType::Int64) &&
         block_table->dim() == 2 &&
         block_table->size(0) == cum_seq_q->size(0) - 1 &&
         block_table->size(1) > 0 && block_table->device() == query.device() &&
@@ -3827,7 +3830,9 @@ cudnn_attention_forward_cuda(
         key.device() == query.device() && value.device() == query.device() &&
         max_q > 0 && max_k > 0 &&
         paged_schedule_serves(query, key, value)) {
-      block_table_c = block_table->contiguous();
+      block_table_c = block_table->dtype() == DType::Int32
+                          ? block_table->contiguous()
+                          : block_table->to(DType::Int32).contiguous();
       seqused_c = seqused_k->contiguous();
       block_table_ptr = block_table_c.data_ptr<int32_t>();
       seqused_ptr = seqused_c.data_ptr<int32_t>();

@@ -365,3 +365,109 @@ def test_paged_cudnn_forward_fused_and_composite(dtype, causal, page_size):
         out.double().cpu().numpy(), lse.double().cpu().numpy(), want,
         tol, 1e-2 if dtype == tp.float16 else 2e-2,
     )
+
+
+@CUDA
+@pytest.mark.parametrize("page_size", [1, 7, 16, 32, 48, 64, 96, 128, 256])
+@pytest.mark.parametrize("dtype", [tp.float16, tp.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+def test_paged_flash_forward_arbitrary_page_size_multi_tile(page_size, dtype, causal):
+    """Fused paged FlashAttention across arbitrary page sizes (both < kBlockN
+    and non-multiples of kBlockN) spanning multiple key tiles and page boundaries."""
+    case = _make_case(
+        100 + page_size,
+        [1, 19, 71],
+        [137, 265, 300],
+        heads_q=6,
+        heads_k=2,
+        dim=64,
+        page_size=page_size,
+    )
+    want = _reference(case, causal=causal, scale=0.125)
+    q = _as_tensor(case["q"], "cuda", dtype)
+    k = _as_tensor(case["k"], "cuda", dtype)
+    v = _as_tensor(case["v"], "cuda", dtype)
+    cum_q = _as_tensor(case["cum_q"], "cuda")
+    used = _as_tensor(case["used"], "cuda")
+    table = _as_tensor(case["table"], "cuda")
+
+    out, lse, *_ = tp.ops.tp._flash_attention_forward(
+        q, k, v, cum_q, None, max(case["q_lengths"]), max(case["k_lengths"]),
+        0.0, causal, False, scale=0.125, seqused_k=used, block_table=table,
+    )
+    tol = 3e-2 if dtype == tp.float16 else 8e-2
+    lse_tol = 1e-2 if dtype == tp.float16 else 3e-2
+    _check(out.double().cpu().numpy(), lse.double().cpu().numpy(), want, tol, lse_tol)
+
+
+@CUDA
+@pytest.mark.parametrize("head_dim", [32, 64, 96, 128, 192, 256])
+@pytest.mark.parametrize("page_size", [16, 48, 64])
+def test_paged_flash_forward_arbitrary_page_size_all_head_dims(head_dim, page_size):
+    """Fused paged FlashAttention for every supported head dimension at non-128 page sizes."""
+    case = _make_case(
+        200 + head_dim + page_size,
+        [1, 17],
+        [150, 210],
+        heads_q=4,
+        heads_k=2,
+        dim=head_dim,
+        page_size=page_size,
+    )
+    want = _reference(case, causal=True, softcap=10.0)
+    q = _as_tensor(case["q"], "cuda", tp.float16)
+    k = _as_tensor(case["k"], "cuda", tp.float16)
+    v = _as_tensor(case["v"], "cuda", tp.float16)
+    cum_q = _as_tensor(case["cum_q"], "cuda")
+    used = _as_tensor(case["used"], "cuda")
+    table = _as_tensor(case["table"], "cuda")
+
+    out, lse, *_ = tp.ops.tp._flash_attention_forward(
+        q, k, v, cum_q, None, max(case["q_lengths"]), max(case["k_lengths"]),
+        0.0, True, False, seqused_k=used, block_table=table, softcap=10.0,
+    )
+    _check(out.double().cpu().numpy(), lse.double().cpu().numpy(), want, 4e-2, 2e-2)
+
+
+@CUDA
+@pytest.mark.parametrize("page_size", [16, 32, 64])
+def test_paged_flash_arbitrary_page_size_stays_fused_no_gather(page_size):
+    """Verify small page_size uses the fused paged kernel directly without
+    materializing an O(T_k) gathered KV buffer or O(T^2) attention matrix."""
+    case = _make_case(
+        300 + page_size,
+        [1, 1],
+        [4096, 3072],
+        heads_q=8,
+        heads_k=2,
+        dim=128,
+        page_size=page_size,
+    )
+    q = _as_tensor(case["q"], "cuda", tp.float16)
+    k = _as_tensor(case["k"], "cuda", tp.float16)
+    v = _as_tensor(case["v"], "cuda", tp.float16)
+    cum_q = _as_tensor(case["cum_q"], "cuda")
+    used = _as_tensor(case["used"], "cuda")
+    table = _as_tensor(case["table"], "cuda")
+
+    # Warmup once
+    out, lse, *_ = tp.ops.tp._flash_attention_forward(
+        q, k, v, cum_q, None, 1, 4096,
+        0.0, True, False, seqused_k=used, block_table=table,
+    )
+    tp.cuda.synchronize()
+    tp.cuda.reset_peak_memory_stats()
+    base_alloc = tp.cuda.memory_allocated()
+
+    out, lse, *_ = tp.ops.tp._flash_attention_forward(
+        q, k, v, cum_q, None, 1, 4096,
+        0.0, True, False, seqused_k=used, block_table=table,
+    )
+    tp.cuda.synchronize()
+    peak_delta = tp.cuda.max_memory_allocated() - base_alloc
+    assert peak_delta < 2 * 1024 * 1024, (
+        f"page_size={page_size} allocated {peak_delta} bytes (likely fell back to gather)"
+    )
+    want = _reference(case, causal=True)
+    _check(out.double().cpu().numpy(), lse.double().cpu().numpy(), want, 4e-2, 2e-2)
+

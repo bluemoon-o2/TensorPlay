@@ -18,6 +18,7 @@
 #include "block_info.h"
 #include "kernel_traits.h"
 #include "utils.h"
+#include "paged_copy.h"
 #include "softmax.h"
 #include "mask.h"
 #include "dropout.h"
@@ -606,16 +607,30 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
     // We move K and V to the last block.
     const int bidb_cache = params.cache_batch_idx == nullptr ? bidb : params.cache_batch_idx[bidb];
     const int *block_table = params.block_table == nullptr ? nullptr : params.block_table + bidb * params.block_table_batch_stride;
-    const int block_table_idx = block_table == nullptr ? 0 : (n_block_max - 1) * kBlockN / params.page_block_size;
-    const int block_table_offset = block_table == nullptr ? 0 : (n_block_max - 1) * kBlockN - block_table_idx * params.page_block_size;
+    const int page_size = params.page_block_size;
+    const bool paged_per_row = (block_table != nullptr) &&
+        (page_size < kBlockN || (page_size % kBlockN) != 0);
+    const bool page_size_pow2 = paged_per_row && (page_size > 0) && ((page_size & (page_size - 1)) == 0);
+    const int page_size_shift = page_size_pow2 ? (__ffs(page_size) - 1) : 0;
+    const int page_size_mask = page_size - 1;
+    const index_t kv_head_offset_k = (bidh / params.h_h_k_ratio) * params.k_head_stride;
+    const index_t kv_head_offset_v = (bidh / params.h_h_k_ratio) * params.v_head_stride;
+    Element *k_head_ptr = reinterpret_cast<Element *>(params.k_ptr) + kv_head_offset_k;
+    Element *v_head_ptr = reinterpret_cast<Element *>(params.v_ptr) + kv_head_offset_v;
+    const int block_table_idx = (block_table == nullptr || paged_per_row) ? 0 : (n_block_max - 1) * kBlockN / page_size;
+    const int block_table_offset = (block_table == nullptr || paged_per_row) ? 0 : (n_block_max - 1) * kBlockN - block_table_idx * page_size;
     const index_t row_offset_k = block_table == nullptr
         ? binfo.k_offset(params.k_batch_stride, params.k_row_stride, bidb_cache)
-          + (n_block_max - 1) * kBlockN * params.k_row_stride + (bidh / params.h_h_k_ratio) * params.k_head_stride
-        : block_table[block_table_idx] * params.k_batch_stride + block_table_offset * params.k_row_stride + (bidh / params.h_h_k_ratio) * params.k_head_stride;
+          + (n_block_max - 1) * kBlockN * params.k_row_stride + kv_head_offset_k
+        : (paged_per_row
+            ? kv_head_offset_k
+            : block_table[block_table_idx] * params.k_batch_stride + block_table_offset * params.k_row_stride + kv_head_offset_k);
     const index_t row_offset_v = block_table == nullptr
         ? binfo.k_offset(params.v_batch_stride, params.v_row_stride, bidb_cache)
-          + (n_block_max - 1) * kBlockN * params.v_row_stride + (bidh / params.h_h_k_ratio) * params.v_head_stride
-        : block_table[block_table_idx] * params.v_batch_stride + block_table_offset * params.v_row_stride + (bidh / params.h_h_k_ratio) * params.v_head_stride;
+          + (n_block_max - 1) * kBlockN * params.v_row_stride + kv_head_offset_v
+        : (paged_per_row
+            ? kv_head_offset_v
+            : block_table[block_table_idx] * params.v_batch_stride + block_table_offset * params.v_row_stride + kv_head_offset_v);
 
     Tensor mQ = make_tensor(make_gmem_ptr(reinterpret_cast<Element*>(params.q_ptr) + binfo.q_offset(params.q_batch_stride, params.q_row_stride, bidb)),
                             make_shape(binfo.actual_seqlen_q, params.h, params.d),
@@ -755,14 +770,34 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         auto tKgK_data = tKgK.data();
         auto tVgV_data = tVgV.data();
         for (int n_block = n_block_max - 1; n_block >= n_block_copy_min; n_block--) {
-            FLASH_NAMESPACE::copy_w_min_idx<Is_even_K>(
-                tVgVnew, tVgV, tKVcKV, tKVpKV, binfo.actual_seqlen_k - n_block * kBlockN, binfo.seqlen_k_cache - n_block * kBlockN
-            );
+            if (paged_per_row) {
+                FLASH_NAMESPACE::copy_w_min_idx_paged<Is_even_K>(
+                    tVgVnew, tVgV, v_head_ptr, block_table,
+                    params.v_batch_stride, params.v_row_stride,
+                    n_block * kBlockN, page_size, page_size_pow2,
+                    page_size_shift, page_size_mask,
+                    tKVcKV, tKVpKV, binfo.actual_seqlen_k - n_block * kBlockN,
+                    binfo.seqlen_k_cache - n_block * kBlockN);
+            } else {
+                FLASH_NAMESPACE::copy_w_min_idx<Is_even_K>(
+                    tVgVnew, tVgV, tKVcKV, tKVpKV, binfo.actual_seqlen_k - n_block * kBlockN, binfo.seqlen_k_cache - n_block * kBlockN
+                );
+            }
             tVgVnew.data() = tVgVnew.data() + (-int(kBlockN * params.vnew_row_stride));
             if (params.rotary_dim == 0) {
-                FLASH_NAMESPACE::copy_w_min_idx<Is_even_K>(
-                    tKgKnew, tKgK, tKVcKV, tKVpKV, binfo.actual_seqlen_k - n_block * kBlockN, binfo.seqlen_k_cache - n_block * kBlockN
-                );
+                if (paged_per_row) {
+                    FLASH_NAMESPACE::copy_w_min_idx_paged<Is_even_K>(
+                        tKgKnew, tKgK, k_head_ptr, block_table,
+                        params.k_batch_stride, params.k_row_stride,
+                        n_block * kBlockN, page_size, page_size_pow2,
+                        page_size_shift, page_size_mask,
+                        tKVcKV, tKVpKV, binfo.actual_seqlen_k - n_block * kBlockN,
+                        binfo.seqlen_k_cache - n_block * kBlockN);
+                } else {
+                    FLASH_NAMESPACE::copy_w_min_idx<Is_even_K>(
+                        tKgKnew, tKgK, tKVcKV, tKVpKV, binfo.actual_seqlen_k - n_block * kBlockN, binfo.seqlen_k_cache - n_block * kBlockN
+                    );
+                }
             } else {
                 if (params.is_rotary_interleaved) {
                     // Don't clear OOB_K because we're writing to global memory
@@ -787,12 +822,12 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
             if (block_table == nullptr) {
                 tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
                 tKgK.data() = tKgK.data() + (-int(kBlockN * params.k_row_stride));
-            } else {
+            } else if (!paged_per_row) {
                 if (n_block > n_block_copy_min) {
-                    const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
-                    const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
-                    const int block_table_idx_next = (n_block - 1) * kBlockN / params.page_block_size;
-                    const int block_table_offset_next = (n_block - 1) * kBlockN - block_table_idx_next * params.page_block_size;
+                    const int block_table_idx_cur = n_block * kBlockN / page_size;
+                    const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * page_size;
+                    const int block_table_idx_next = (n_block - 1) * kBlockN / page_size;
+                    const int block_table_offset_next = (n_block - 1) * kBlockN - block_table_idx_next * page_size;
                     const int table_diff = block_table[block_table_idx_next] - block_table[block_table_idx_cur];
                     const int offset_diff = block_table_offset_next - block_table_offset_cur;
                     tVgV.data() = tVgV.data() + table_diff * params.v_batch_stride + offset_diff * params.v_row_stride;
@@ -846,8 +881,16 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
 
     int n_block = n_block_max - 1;
     // We don't need to clear the sK smem tiles since we'll mask out the scores anyway.
-    FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K>(gmem_tiled_copy_QKV, tKgK, tKsK, tKVcKV, tKVpKV,
-                                       binfo.actual_seqlen_k - n_block * kBlockN);
+    if (paged_per_row) {
+        FLASH_NAMESPACE::copy_paged<Is_even_MN, Is_even_K>(
+            gmem_tiled_copy_QKV, tKgK, k_head_ptr, block_table,
+            params.k_batch_stride, params.k_row_stride, n_block * kBlockN,
+            page_size, page_size_pow2, page_size_shift, page_size_mask,
+            tKsK, tKVcKV, tKVpKV, binfo.actual_seqlen_k - n_block * kBlockN);
+    } else {
+        FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K>(gmem_tiled_copy_QKV, tKgK, tKsK, tKVcKV, tKVpKV,
+                                           binfo.actual_seqlen_k - n_block * kBlockN);
+    }
     cute::cp_async_fence();
 
     // FLASH_NAMESPACE::cp_async_wait<0>();
@@ -882,21 +925,37 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
 
         // Advance gV
         if (masking_step > 0) {
-            if (block_table == nullptr) {
-                tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
+            if (paged_per_row) {
+                FLASH_NAMESPACE::copy_paged</*Is_even_MN=*/true, Is_even_K>(
+                    gmem_tiled_copy_QKV, tVgV, v_head_ptr, block_table,
+                    params.v_batch_stride, params.v_row_stride, n_block * kBlockN,
+                    page_size, page_size_pow2, page_size_shift, page_size_mask,
+                    tVsV, tKVcKV, tKVpKV);
             } else {
-                const int block_table_idx_cur = (n_block + 1) * kBlockN / params.page_block_size;
-                const int block_table_offset_cur = (n_block + 1) * kBlockN - block_table_idx_cur * params.page_block_size;
-                const int block_table_idx_next = n_block * kBlockN / params.page_block_size;
-                const int block_table_offset_next = n_block * kBlockN - block_table_idx_next * params.page_block_size;
-                tVgV.data() = tVgV.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.v_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.v_row_stride;
+                if (block_table == nullptr) {
+                    tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
+                } else {
+                    const int block_table_idx_cur = (n_block + 1) * kBlockN / page_size;
+                    const int block_table_offset_cur = (n_block + 1) * kBlockN - block_table_idx_cur * page_size;
+                    const int block_table_idx_next = n_block * kBlockN / page_size;
+                    const int block_table_offset_next = n_block * kBlockN - block_table_idx_next * page_size;
+                    tVgV.data() = tVgV.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.v_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.v_row_stride;
+                }
+                FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV, tVsV, tKVcKV, tKVpKV);
             }
-            FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV, tVsV, tKVcKV, tKVpKV);
         } else {
             // Clear the smem tiles to account for predicated off loads
-            FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/true>(
-                gmem_tiled_copy_QKV, tVgV, tVsV, tKVcKV, tKVpKV, binfo.actual_seqlen_k - n_block * kBlockN
-            );
+            if (paged_per_row) {
+                FLASH_NAMESPACE::copy_paged<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/true>(
+                    gmem_tiled_copy_QKV, tVgV, v_head_ptr, block_table,
+                    params.v_batch_stride, params.v_row_stride, n_block * kBlockN,
+                    page_size, page_size_pow2, page_size_shift, page_size_mask,
+                    tVsV, tKVcKV, tKVpKV, binfo.actual_seqlen_k - n_block * kBlockN);
+            } else {
+                FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/true>(
+                    gmem_tiled_copy_QKV, tVgV, tVsV, tKVcKV, tKVpKV, binfo.actual_seqlen_k - n_block * kBlockN
+                );
+            }
         }
         cute::cp_async_fence();
 
@@ -921,16 +980,24 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
 
         if (n_block > n_block_min) {
             // Advance gK
-            if (block_table == nullptr) {
-                tKgK.data() = tKgK.data() + (-int(kBlockN * params.k_row_stride));
+            if (paged_per_row) {
+                FLASH_NAMESPACE::copy_paged</*Is_even_MN=*/true, Is_even_K>(
+                    gmem_tiled_copy_QKV, tKgK, k_head_ptr, block_table,
+                    params.k_batch_stride, params.k_row_stride, (n_block - 1) * kBlockN,
+                    page_size, page_size_pow2, page_size_shift, page_size_mask,
+                    tKsK, tKVcKV, tKVpKV);
             } else {
-                const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
-                const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
-                const int block_table_idx_next = (n_block - 1) * kBlockN / params.page_block_size;
-                const int block_table_offset_next =(n_block - 1) * kBlockN - block_table_idx_next * params.page_block_size;
-                tKgK.data() = tKgK.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.k_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.k_row_stride;
+                if (block_table == nullptr) {
+                    tKgK.data() = tKgK.data() + (-int(kBlockN * params.k_row_stride));
+                } else {
+                    const int block_table_idx_cur = n_block * kBlockN / page_size;
+                    const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * page_size;
+                    const int block_table_idx_next = (n_block - 1) * kBlockN / page_size;
+                    const int block_table_offset_next =(n_block - 1) * kBlockN - block_table_idx_next * page_size;
+                    tKgK.data() = tKgK.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.k_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.k_row_stride;
+                }
+                FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tKgK, tKsK, tKVcKV, tKVpKV);
             }
-            FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tKgK, tKsK, tKVcKV, tKVpKV);
             // This cp_async_fence needs to be in the if block, otherwise the synchronization
             // isn't right and we get race conditions.
             cute::cp_async_fence();
@@ -964,16 +1031,24 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         FLASH_NAMESPACE::cp_async_wait<0>();
         __syncthreads();
         // Advance gV
-        if (block_table == nullptr) {
-            tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
+        if (paged_per_row) {
+            FLASH_NAMESPACE::copy_paged</*Is_even_MN=*/true, Is_even_K>(
+                gmem_tiled_copy_QKV, tVgV, v_head_ptr, block_table,
+                params.v_batch_stride, params.v_row_stride, n_block * kBlockN,
+                page_size, page_size_pow2, page_size_shift, page_size_mask,
+                tVsV, tKVcKV, tKVpKV);
         } else {
-            const int block_table_idx_cur = (n_block + 1) * kBlockN / params.page_block_size;
-            const int block_table_offset_cur = (n_block + 1) * kBlockN - block_table_idx_cur * params.page_block_size;
-            const int block_table_idx_next = n_block * kBlockN / params.page_block_size;
-            const int block_table_offset_next = n_block * kBlockN - block_table_idx_next * params.page_block_size;
-            tVgV.data() = tVgV.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.v_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.v_row_stride;
+            if (block_table == nullptr) {
+                tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
+            } else {
+                const int block_table_idx_cur = (n_block + 1) * kBlockN / page_size;
+                const int block_table_offset_cur = (n_block + 1) * kBlockN - block_table_idx_cur * page_size;
+                const int block_table_idx_next = n_block * kBlockN / page_size;
+                const int block_table_offset_next = n_block * kBlockN - block_table_idx_next * page_size;
+                tVgV.data() = tVgV.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.v_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.v_row_stride;
+            }
+            FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV, tVsV, tKVcKV, tKVpKV);
         }
-        FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV, tVsV, tKVcKV, tKVpKV);
         cute::cp_async_fence();
 
         FLASH_NAMESPACE::gemm(
@@ -988,16 +1063,24 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         __syncthreads();
         if (n_block > n_block_min) {
             // Advance gK
-            if (block_table == nullptr) {
-                tKgK.data() = tKgK.data() + (-int(kBlockN * params.k_row_stride));
+            if (paged_per_row) {
+                FLASH_NAMESPACE::copy_paged</*Is_even_MN=*/true, Is_even_K>(
+                    gmem_tiled_copy_QKV, tKgK, k_head_ptr, block_table,
+                    params.k_batch_stride, params.k_row_stride, (n_block - 1) * kBlockN,
+                    page_size, page_size_pow2, page_size_shift, page_size_mask,
+                    tKsK, tKVcKV, tKVpKV);
             } else {
-                const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
-                const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
-                const int block_table_idx_next = (n_block - 1) * kBlockN / params.page_block_size;
-                const int block_table_offset_next = (n_block - 1) * kBlockN - block_table_idx_next * params.page_block_size;
-                tKgK.data() = tKgK.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.k_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.k_row_stride;
+                if (block_table == nullptr) {
+                    tKgK.data() = tKgK.data() + (-int(kBlockN * params.k_row_stride));
+                } else {
+                    const int block_table_idx_cur = n_block * kBlockN / page_size;
+                    const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * page_size;
+                    const int block_table_idx_next = (n_block - 1) * kBlockN / page_size;
+                    const int block_table_offset_next = (n_block - 1) * kBlockN - block_table_idx_next * page_size;
+                    tKgK.data() = tKgK.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.k_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.k_row_stride;
+                }
+                FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tKgK, tKsK, tKVcKV, tKVpKV);
             }
-            FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tKgK, tKsK, tKVcKV, tKVpKV);
             // This cp_async_fence needs to be in the if block, otherwise the synchronization
             // isn't right and we get race conditions.
             cute::cp_async_fence();

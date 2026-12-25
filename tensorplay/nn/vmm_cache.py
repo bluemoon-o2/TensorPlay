@@ -1068,7 +1068,7 @@ class VMMPagedCache(Cache):
         state.prefix_plans[key] = None
         if self.batch_size < 2:
             return None
-        if self.block_size % 128 != 0:
+        if self.block_size <= 0:
             return None
         if self.dtype not in (tensorplay.float16, tensorplay.bfloat16):
             return None
@@ -1093,11 +1093,11 @@ class VMMPagedCache(Cache):
             else:
                 break
         # Short shared prefixes are already served well by the grouped path;
-        # only split when there are enough pages to fill the device and repay
-        # the partial-result reduction.
-        if common_pages < 8:
-            return None
+        # only split when there are enough shared tokens to fill the device
+        # and repay the partial-result reduction.
         prefix_len = common_pages * self.block_size
+        if prefix_len < 1024 or common_pages < 2:
+            return None
         if any(length < prefix_len for length in lengths):
             return None
         row_suffix_lens = [length - prefix_len for length in lengths]
