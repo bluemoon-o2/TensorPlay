@@ -30,6 +30,15 @@
 #define TP_DYNAMIC_CAST_ERROR(msg) TP_THROW(TypeError, msg);
 #endif
 
+// Keep the 20-way runtime dtype switch out of line in MetaX device passes so
+// unrolled mixed-dtype kernels share one conversion helper per dtype instead
+// of duplicating the switch across every functor in a translation unit.
+#if defined(USE_METAX) && defined(__CUDACC__)
+#define TP_DYNAMIC_CAST_NOINLINE __attribute__((noinline))
+#else
+#define TP_DYNAMIC_CAST_NOINLINE
+#endif
+
 namespace tensorplay {
 
 namespace detail {
@@ -67,8 +76,8 @@ TP_DYNAMIC_CAST_HOST_DEVICE inline dest_t scalar_convert(src_t v) {
 // Fetch a value with dynamic type src_type from ptr and convert it to the
 // static type dest_t.
 template <typename dest_t>
-TP_DYNAMIC_CAST_HOST_DEVICE dest_t fetch_and_cast(const ScalarType src_type,
-                                                  const void* ptr) {
+TP_DYNAMIC_CAST_HOST_DEVICE TP_DYNAMIC_CAST_NOINLINE dest_t
+fetch_and_cast(const ScalarType src_type, const void* ptr) {
     switch (src_type) {
         TENSORPLAY_FORALL_SCALAR_TYPES_WITH_COMPLEX(TP_FETCH_AND_CAST_CASE)
         TENSORPLAY_FORALL_FP8_TYPES(TP_FETCH_AND_CAST_CASE)
@@ -88,8 +97,8 @@ TP_DYNAMIC_CAST_HOST_DEVICE dest_t fetch_and_cast(const ScalarType src_type,
 // Convert a statically typed value into the dynamic type dest_type and
 // store it to ptr.
 template <typename src_t>
-TP_DYNAMIC_CAST_HOST_DEVICE void cast_and_store(const ScalarType dest_type,
-                                                void* ptr, src_t value) {
+TP_DYNAMIC_CAST_HOST_DEVICE TP_DYNAMIC_CAST_NOINLINE void
+cast_and_store(const ScalarType dest_type, void* ptr, src_t value) {
     switch (dest_type) {
         TENSORPLAY_FORALL_SCALAR_TYPES_WITH_COMPLEX(TP_CAST_AND_STORE_CASE)
         TENSORPLAY_FORALL_FP8_TYPES(TP_CAST_AND_STORE_CASE)

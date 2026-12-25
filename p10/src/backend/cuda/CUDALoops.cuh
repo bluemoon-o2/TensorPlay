@@ -1124,13 +1124,26 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
         return;
     }
     auto offset_calc = make_offset_calculator<traits::arity + 1>(iter);
+#ifndef USE_ROCM
+    constexpr int unroll_factor = sizeof(arg0_t) >= 4 ? 2 : 4;
+    launch_legacy_kernel<128, unroll_factor>(
+        numel, [=] __device__(int idx) {
+            auto offsets = offset_calc.get(idx);
+            arg0_t* out = reinterpret_cast<arg0_t*>(data[0] + offsets[0]);
+            *out = invoke(f, &data[1], &offsets[1], 1);
+        });
+#else
     constexpr int unroll_factor = sizeof(arg0_t) >= 4 ? 4 : 8;
     constexpr int grp_sz = 128;
     launch_legacy_kernel_manual_unroll<grp_sz, unroll_factor>(
         numel, [=] __device__(int idx, bool unrl) {
-            // Runtime branch over the compile-time constant: nvcc rejects
-            // `if constexpr` here because the extended-lambda first-capture
-            // rule trips inside the discarded-statement context.
+            if (!unrl) {
+                auto offsets = offset_calc.get(idx);
+                arg0_t* out =
+                    reinterpret_cast<arg0_t*>(data[0] + offsets[0]);
+                *out = invoke(f, &data[1], &offsets[1], 1);
+                return;
+            }
             if (unroll_factor == 4) {
                 auto offsets0 = offset_calc.get(idx);
                 auto offsets1 = offset_calc.get(idx + grp_sz);
@@ -1171,6 +1184,7 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
                 }
             }
         });
+#endif
 }
 
 namespace detail {
@@ -1309,6 +1323,15 @@ void gpu_kernel_impl(TensorIteratorBase& iter, const func_t& f) {
     bool contiguous = iter.is_contiguous();
 
     if (contiguous) {
+#ifndef USE_ROCM
+        auto loader = memory::LoadWithCast<traits::arity>(iter);
+        auto storer = memory::StoreWithCast<1>(iter);
+        auto input_offset_calculator = TrivialOffsetCalculator<traits::arity>();
+        auto output_offset_calculator = TrivialOffsetCalculator<1>();
+        launch_unrolled_kernel<kLoopThreadWorkSize>(
+            numel, f, data, input_offset_calculator, output_offset_calculator,
+            loader, storer);
+#else
         std::array<ScalarType, ntensors> dtypes;
         auto inner_strides = iter.get_inner_strides();
         std::array<int, ntensors> strides;
@@ -1348,12 +1371,21 @@ void gpu_kernel_impl(TensorIteratorBase& iter, const func_t& f) {
                                                        result);
                 }
             });
+#endif
     } else {
         std::array<ScalarType, ntensors> dtypes;
         for (int i = 0; i < ntensors; i++) {
             dtypes[i] = iter.dtype(i);
         }
         auto offset_calc = make_offset_calculator<traits::arity + 1>(iter);
+#ifndef USE_ROCM
+        launch_legacy_kernel<128, 4>(numel, [=] __device__(int idx) {
+            auto offsets = offset_calc.get(idx);
+            void* out = data[0] + offsets[0];
+            arg0_t result = invoke(f, &data[1], &offsets[1], &dtypes[1], 1);
+            tensorplay::cast_and_store<arg0_t>(dtypes[0], out, result);
+        });
+#else
         // The specialized bodies invoke the functor with two operands, so
         // the arity test is compile-time: scalar-folded unary wrappers (and
         // any other arity) never instantiate this branch and keep the
@@ -1405,6 +1437,7 @@ void gpu_kernel_impl(TensorIteratorBase& iter, const func_t& f) {
                                                        result);
                 }
             });
+#endif
     }
 }
 
