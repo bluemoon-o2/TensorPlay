@@ -331,26 +331,47 @@ static inline void store_cmp8_bool(__m256 c0, __m128i ones128, bool* dst) {
     _mm_storel_epi64(reinterpret_cast<__m128i*>(dst), b);
 }
 
-// Pack 4 AVX2 double comparison masks (16 lanes total) into 16 bool bytes.
+// Pack 8 AVX2 double comparison masks (32 lanes total) into 32 bool bytes
+// using in-lane vpshufb with zero cross-lane permutes and a single 32B store.
 __attribute__((target("avx2"), always_inline))
-static inline void store_cmp16_pd_bool(__m256d c0, __m256d c1, __m256d c2, __m256d c3,
-                                       __m128i ones128, bool* dst) {
-    const __m256i m01 = _mm256_permute4x64_epi64(
-        _mm256_castps_si256(_mm256_shuffle_ps(
-            _mm256_castpd_ps(c0), _mm256_castpd_ps(c1), 0x88)),
-        0xD8);
-    const __m256i m23 = _mm256_permute4x64_epi64(
-        _mm256_castps_si256(_mm256_shuffle_ps(
-            _mm256_castpd_ps(c2), _mm256_castpd_ps(c3), 0x88)),
-        0xD8);
-    const __m256i p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(m01, m23), 0xD8);
-    const __m128i b = _mm_packs_epi16(_mm256_castsi256_si128(p16),
-                                      _mm256_extracti128_si256(p16, 1));
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm_and_si128(b, ones128));
+static inline void store_cmp32_pd_bool(
+    __m256d c0, __m256d c1, __m256d c2, __m256d c3,
+    __m256d c4, __m256d c5, __m256d c6, __m256d c7,
+    __m256i shuf, __m256i bitmask, __m256i ones, bool* dst) {
+    const uint32_t m =
+          static_cast<uint32_t>(_mm256_movemask_pd(c0))
+        | (static_cast<uint32_t>(_mm256_movemask_pd(c1)) << 4)
+        | (static_cast<uint32_t>(_mm256_movemask_pd(c2)) << 8)
+        | (static_cast<uint32_t>(_mm256_movemask_pd(c3)) << 12)
+        | (static_cast<uint32_t>(_mm256_movemask_pd(c4)) << 16)
+        | (static_cast<uint32_t>(_mm256_movemask_pd(c5)) << 20)
+        | (static_cast<uint32_t>(_mm256_movemask_pd(c6)) << 24)
+        | (static_cast<uint32_t>(_mm256_movemask_pd(c7)) << 28);
+    const __m256i v = _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int>(m)), shuf);
+    const __m256i b = _mm256_and_si256(
+        _mm256_cmpeq_epi8(_mm256_and_si256(v, bitmask), bitmask), ones);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), b);
 }
 
-// One sweep of the f32/f64 comparison against a broadcast scalar: 32-wide (f32)
-// or 16-wide (f64) packed byte stores with no scalar bit-unpack loop.
+// Pack 4 AVX2 double comparison masks (16 lanes total) into 16 bool bytes
+// using 128-bit vpshufb with zero cross-lane permutes.
+__attribute__((target("avx2"), always_inline))
+static inline void store_cmp16_pd_bool(__m256d c0, __m256d c1, __m256d c2, __m256d c3,
+                                       __m128i shuf128, __m128i bitmask128,
+                                       __m128i ones128, bool* dst) {
+    const int m =
+          _mm256_movemask_pd(c0)
+        | (_mm256_movemask_pd(c1) << 4)
+        | (_mm256_movemask_pd(c2) << 8)
+        | (_mm256_movemask_pd(c3) << 12);
+    const __m128i v = _mm_shuffle_epi8(_mm_cvtsi32_si128(m), shuf128);
+    const __m128i b = _mm_and_si128(
+        _mm_cmpeq_epi8(_mm_and_si128(v, bitmask128), bitmask128), ones128);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), b);
+}
+
+// One sweep of the f32/f64 comparison against a broadcast scalar: 32-wide
+// packed byte stores with no scalar bit-unpack loop.
 template <int PRED, typename T>
 __attribute__((target("avx2,fma"), noinline))
 static void compare_scalar_sweep(const T* xp, T val, bool* rp, int64_t n) {
@@ -374,15 +395,38 @@ static void compare_scalar_sweep(const T* xp, T val, bool* rp, int64_t n) {
         for (; i < n; ++i) rp[i] = op_pred<T, PRED>(xp[i], val);
     } else {
         const __m256d v = _mm256_set1_pd(val);
-        const __m128i ones128 = _mm_set1_epi8(1);
+        const __m256i shuf = _mm256_setr_epi8(
+            0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
+            2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3);
+        const __m256i bitmask = _mm256_setr_epi8(
+            1,2,4,8,16,32,64,static_cast<char>(0x80),
+            1,2,4,8,16,32,64,static_cast<char>(0x80),
+            1,2,4,8,16,32,64,static_cast<char>(0x80),
+            1,2,4,8,16,32,64,static_cast<char>(0x80));
+        const __m256i ones = _mm256_set1_epi8(1);
+        const __m128i shuf128 = _mm256_castsi256_si128(shuf);
+        const __m128i bitmask128 = _mm256_castsi256_si128(bitmask);
+        const __m128i ones128 = _mm256_castsi256_si128(ones);
         int64_t i = 0;
+        for (; i + 32 <= n; i += 32) {
+            store_cmp32_pd_bool(
+                _mm256_cmp_pd(_mm256_loadu_pd(xp + i),      v, PRED),
+                _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 4),  v, PRED),
+                _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 8),  v, PRED),
+                _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 12), v, PRED),
+                _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 16), v, PRED),
+                _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 20), v, PRED),
+                _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 24), v, PRED),
+                _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 28), v, PRED),
+                shuf, bitmask, ones, rp + i);
+        }
         for (; i + 16 <= n; i += 16) {
             store_cmp16_pd_bool(
                 _mm256_cmp_pd(_mm256_loadu_pd(xp + i),      v, PRED),
                 _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 4),  v, PRED),
                 _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 8),  v, PRED),
                 _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 12), v, PRED),
-                ones128, rp + i);
+                shuf128, bitmask128, ones128, rp + i);
         }
         for (; i < n; ++i) rp[i] = op_pred<T, PRED>(xp[i], val);
     }
@@ -413,15 +457,38 @@ static void compare_sweep(const T* xp, const T* yp, bool* rp, int64_t n) {
 template <int PRED, typename T>
 __attribute__((target("avx2,fma"), noinline))
 static void compare_sweep_pd(const T* xp, const T* yp, bool* rp, int64_t n) {
-    const __m128i ones128 = _mm_set1_epi8(1);
+    const __m256i shuf = _mm256_setr_epi8(
+        0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
+        2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3);
+    const __m256i bitmask = _mm256_setr_epi8(
+        1,2,4,8,16,32,64,static_cast<char>(0x80),
+        1,2,4,8,16,32,64,static_cast<char>(0x80),
+        1,2,4,8,16,32,64,static_cast<char>(0x80),
+        1,2,4,8,16,32,64,static_cast<char>(0x80));
+    const __m256i ones = _mm256_set1_epi8(1);
+    const __m128i shuf128 = _mm256_castsi256_si128(shuf);
+    const __m128i bitmask128 = _mm256_castsi256_si128(bitmask);
+    const __m128i ones128 = _mm256_castsi256_si128(ones);
     int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        store_cmp32_pd_bool(
+            _mm256_cmp_pd(_mm256_loadu_pd(xp + i),      _mm256_loadu_pd(yp + i),      PRED),
+            _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 4),  _mm256_loadu_pd(yp + i + 4),  PRED),
+            _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 8),  _mm256_loadu_pd(yp + i + 8),  PRED),
+            _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 12), _mm256_loadu_pd(yp + i + 12), PRED),
+            _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 16), _mm256_loadu_pd(yp + i + 16), PRED),
+            _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 20), _mm256_loadu_pd(yp + i + 20), PRED),
+            _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 24), _mm256_loadu_pd(yp + i + 24), PRED),
+            _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 28), _mm256_loadu_pd(yp + i + 28), PRED),
+            shuf, bitmask, ones, rp + i);
+    }
     for (; i + 16 <= n; i += 16) {
         store_cmp16_pd_bool(
             _mm256_cmp_pd(_mm256_loadu_pd(xp + i),      _mm256_loadu_pd(yp + i),      PRED),
             _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 4),  _mm256_loadu_pd(yp + i + 4),  PRED),
             _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 8),  _mm256_loadu_pd(yp + i + 8),  PRED),
             _mm256_cmp_pd(_mm256_loadu_pd(xp + i + 12), _mm256_loadu_pd(yp + i + 12), PRED),
-            ones128, rp + i);
+            shuf128, bitmask128, ones128, rp + i);
     }
     for (; i < n; ++i) rp[i] = op_pred<T, PRED>(xp[i], yp[i]);
 }
@@ -439,18 +506,30 @@ template <int PRED>
 static void compare_pair_f32_parallel(const float* xp, const float* yp, bool* rp, int64_t n) {
     if (n <= 0) return;
     constexpr int64_t kCmpGrain = 8192;
-    tensorplay::parallel::parallel_for(0, n, kCmpGrain, [&](int64_t begin, int64_t end) {
-        compare_sweep<PRED>(xp + begin, yp + begin, rp + begin, end - begin);
-    });
+    if (n >= 262144) {
+        tensorplay::parallel::parallel_for_balanced(0, n, kCmpGrain, [&](int64_t begin, int64_t end) {
+            compare_sweep<PRED>(xp + begin, yp + begin, rp + begin, end - begin);
+        });
+    } else {
+        tensorplay::parallel::parallel_for(0, n, kCmpGrain, [&](int64_t begin, int64_t end) {
+            compare_sweep<PRED>(xp + begin, yp + begin, rp + begin, end - begin);
+        });
+    }
 }
 
 template <int PRED>
 static void compare_pair_f64_parallel(const double* xp, const double* yp, bool* rp, int64_t n) {
     if (n <= 0) return;
     constexpr int64_t kCmpGrain = 8192;
-    tensorplay::parallel::parallel_for(0, n, kCmpGrain, [&](int64_t begin, int64_t end) {
-        compare_sweep_pd<PRED>(xp + begin, yp + begin, rp + begin, end - begin);
-    });
+    if (n >= 262144) {
+        tensorplay::parallel::parallel_for_balanced(0, n, kCmpGrain, [&](int64_t begin, int64_t end) {
+            compare_sweep_pd<PRED>(xp + begin, yp + begin, rp + begin, end - begin);
+        });
+    } else {
+        tensorplay::parallel::parallel_for(0, n, kCmpGrain, [&](int64_t begin, int64_t end) {
+            compare_sweep_pd<PRED>(xp + begin, yp + begin, rp + begin, end - begin);
+        });
+    }
 }
 #endif  // x86
 
