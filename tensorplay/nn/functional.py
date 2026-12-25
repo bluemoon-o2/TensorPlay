@@ -3553,12 +3553,47 @@ def _grouped_heads_fusable(query, key, value) -> bool:
     )
 
 
+_METAX_CUDA_DEVICE_CACHE: dict[str, bool] = {}
+
+
+def _is_metax_cuda_device(device) -> bool:
+    if device.type != "cuda":
+        return False
+    key = str(device)
+    cached = _METAX_CUDA_DEVICE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        name = str(tensorplay.cuda.get_device_name(device)).lower()
+    except Exception:
+        name = ""
+    flag = ("mars" in name) or ("metax" in name) or ("mx" in name)
+    _METAX_CUDA_DEVICE_CACHE[key] = flag
+    return flag
+
+
 def _grouped_scaled_dot_product_attention(query, key, value, is_causal, softcap=None):
     # Each key head serves a contiguous block of query heads.  The fused
     # entry indexes the key head from the query head, so the call reaches the
     # kernel without first repeating the key and value up to the query head
     # count -- that repetition is two full copies of the context between the
     # caller and the kernel, and the kernel does not need them.
+    # On MetaX GPUs, the fused FlashAttention v2 _with_lse kernel natively
+    # supports GQA forward and backward, saving the logsumexp during forward
+    # so backward avoids recomputing the forward pass.
+    if (
+        _is_metax_cuda_device(query.device)
+        and (softcap is None or softcap <= 0.0)
+        and 0 < query.size(-1) <= 256
+        and (query.size(-1) % 8) == 0
+        and key.size(2) == value.size(2)
+        and _fused_attention_element_type(query, key, value) in (
+            tensorplay.bfloat16, tensorplay.float16
+        )
+    ):
+        output, _ = _C._scaled_dot_product_attention_with_lse(
+            query, key, value, is_causal=is_causal)
+        return output
     return _C.scaled_dot_product_attention(
         query, key, value, None, 0.0, is_causal, scale=None, enable_gqa=True,
         softcap=softcap)

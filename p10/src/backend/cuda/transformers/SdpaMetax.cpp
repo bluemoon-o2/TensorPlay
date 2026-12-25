@@ -20,6 +20,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -231,7 +232,9 @@ bool run_fa_forward_4d(const Tensor& query_in, const Tensor& key_in,
            : std::vector<int64_t>{B, Sq, Hq, D};
   Tensor out = Tensor::empty(out_shape, q.dtype(), q.device());
   Tensor lse = Tensor::empty({B, Hq, Sq}, DType::Float32, q.device());
-  Tensor rng = Tensor::zeros({2}, DType::Int64, q.device());
+  Tensor rng = dropout_p == 0.0
+                   ? Tensor::empty({2}, DType::Int64, q.device())
+                   : Tensor::zeros({2}, DType::Int64, q.device());
 
   FaTensorGuard q_g = wrap_4d(q, bhsd, dt);
   FaTensorGuard k_g = wrap_4d(k, bhsd, dt);
@@ -430,9 +433,10 @@ Tensor sdpa_metax(const Tensor& query, const Tensor& key, const Tensor& value,
 std::tuple<Tensor, Tensor> sdpa_metax_with_lse(
     const Tensor& query, const Tensor& key, const Tensor& value, bool is_causal,
     int64_t impl) {
+  const bool enable_gqa =
+      query.dim() == 4 && key.dim() == 4 && query.size(1) != key.size(1);
   if (impl == 0 &&
-      fa_sdpa_eligible(query, key, value, std::nullopt, 0.0,
-                       /*enable_gqa=*/false)) {
+      fa_sdpa_eligible(query, key, value, std::nullopt, 0.0, enable_gqa)) {
     Tensor out, lse;
     if (run_fa_forward_4d(query, key, value, /*bhsd=*/true, is_causal, 0.0,
                           std::nullopt, -1, -1, std::nullopt, std::nullopt,
@@ -442,7 +446,7 @@ std::tuple<Tensor, Tensor> sdpa_metax_with_lse(
   }
   return composite::sdpa_math_composite_with_lse(
       query, key, value, std::nullopt, 0.0, is_causal, std::nullopt,
-      std::nullopt, false);
+      std::nullopt, enable_gqa);
 }
 
 std::tuple<Tensor, Tensor, Tensor> sdpa_metax_backward(
@@ -473,11 +477,12 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_metax_backward_with_lse(
     const Tensor& grad_output, const Tensor& query, const Tensor& key,
     const Tensor& value, const Tensor& output, const Tensor& logsumexp,
     bool is_causal, int64_t impl) {
+  const bool enable_gqa =
+      query.dim() == 4 && key.dim() == 4 && query.size(1) != key.size(1);
   if (impl == 0 && grad_output.defined() && output.defined() &&
       logsumexp.defined() && grad_output.dtype() == query.dtype() &&
       output.dtype() == query.dtype() &&
-      fa_sdpa_eligible(query, key, value, std::nullopt, 0.0,
-                       /*enable_gqa=*/false)) {
+      fa_sdpa_eligible(query, key, value, std::nullopt, 0.0, enable_gqa)) {
     Tensor dq, dk, dv;
     if (run_fa_backward_4d(grad_output, query, key, value, output, logsumexp,
                            /*bhsd=*/true, is_causal, 0.0, std::nullopt, -1, -1,
@@ -488,7 +493,7 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_metax_backward_with_lse(
   }
   return composite::sdpa_math_backward_composite(
       grad_output, query, key, value, std::nullopt, 0.0, is_causal,
-      std::nullopt, false);
+      std::nullopt, enable_gqa);
 }
 
 std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_metax(
@@ -557,7 +562,9 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_metax
           (D % 8) == 0 && (Hq % Hkv) == 0 && max_q > 0 && max_k > 0) {
         Tensor out = Tensor::empty({total_q, Hq, D}, q.dtype(), q.device());
         Tensor lse = Tensor::empty({B, Hq, max_q}, DType::Float32, q.device());
-        Tensor rng = Tensor::zeros({2}, DType::Int64, q.device());
+        Tensor rng = dropout_p == 0.0
+                         ? Tensor::empty({2}, DType::Int64, q.device())
+                         : Tensor::zeros({2}, DType::Int64, q.device());
 
         FaTensorGuard q_g = wrap_3d(q, dt);
         FaTensorGuard k_g = block_table.has_value() ? wrap_4d(k, false, dt)
@@ -612,6 +619,87 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> flash_attention_forward_metax
                               : (1.0 / std::sqrt(static_cast<double>(D))));
         FaStream_t stream =
             reinterpret_cast<FaStream_t>(getCurrentCUDAStream().stream());
+
+        // Dedicated split-KV paged decode path when every sequence has a
+        // single query token and KV cache is indexed by block_table.
+        static const bool use_kvcache_decode = []() {
+          const char* env = std::getenv("TP_METAX_FA_KVCACHE");
+          return env == nullptr || env[0] != '0';
+        }();
+        if (use_kvcache_decode && block_table.has_value() &&
+            block_table->defined() && seqused_k.has_value() &&
+            seqused_k->defined() && max_q == 1 && total_q == B &&
+            dropout_p == 0.0) {
+          FaTensorGuard q_kv(make_tensor4d(
+              const_cast<void*>(q.data_ptr()), dt, static_cast<int>(B), 1,
+              static_cast<int>(Hq), static_cast<int>(D),
+              static_cast<int>(q.stride(0)), static_cast<int>(q.stride(0)),
+              static_cast<int>(q.stride(1)), static_cast<int>(q.stride(2))));
+          FaTensorGuard o_kv(make_tensor4d(
+              out.data_ptr(), dt, static_cast<int>(B), 1,
+              static_cast<int>(Hq), static_cast<int>(D),
+              static_cast<int>(out.stride(0)), static_cast<int>(out.stride(0)),
+              static_cast<int>(out.stride(1)), static_cast<int>(out.stride(2))));
+          FaTensorGuard bt_g(make_contiguous_tensor2d(
+              bt_keep.data_ptr(), kFaDTypeInt32,
+              static_cast<int>(bt_keep.size(0)),
+              static_cast<int>(bt_keep.size(1))));
+          FaExtendGuard kv_ext_g;
+          if (composite::softcap_active(softcap)) {
+            kv_ext_g = FaExtendGuard(make_extend_param());
+            set_extend_parameter_softcap(kv_ext_g.get(),
+                                         static_cast<float>(*softcap));
+          }
+          int splits = 1;
+          if (num_splits.has_value() && *num_splits > 0) {
+            splits = static_cast<int>(*num_splits);
+          } else {
+            splits = compute_num_splits(static_cast<int>(B),
+                                        static_cast<int>(Hq),
+                                        static_cast<int>(D),
+                                        static_cast<int>(max_k), 1);
+            if (splits < 1) splits = 1;
+            if (splits > 128) splits = 128;
+          }
+          Tensor lse_accum, out_accum;
+          FaTensorGuard lse_acc_g, out_acc_g;
+          if (splits > 1) {
+            const int64_t d_pad = round_up(D, 32);
+            lse_accum = Tensor::empty({splits, B, Hq, 1}, DType::Float32,
+                                      q.device());
+            out_accum = Tensor::empty({splits, B, Hq, 1, d_pad},
+                                      DType::Float32, q.device());
+            lse_acc_g = FaTensorGuard(make_contiguous_tensor4d(
+                lse_accum.data_ptr(), kFaDTypeFp32, splits,
+                static_cast<int>(B), static_cast<int>(Hq), 1));
+            out_acc_g = FaTensorGuard(make_contiguous_tensor5d(
+                out_accum.data_ptr(), kFaDTypeFp32, splits,
+                static_cast<int>(B), static_cast<int>(Hq), 1,
+                static_cast<int>(d_pad)));
+          }
+          FaStatus_t kv_st = mha_fwd_kvcache(
+              q_kv.get(), k_g.get(), v_g.get(),
+              /*k=*/nullptr, /*v=*/nullptr, seqk_g.get(),
+              /*rotary_cos=*/nullptr, /*rotary_sin=*/nullptr,
+              /*cache_batch_idx=*/nullptr, bt_g.get(), alibi_g.get(),
+              lse_g.get(), o_kv.get(), sm_scale, is_causal, w_left, w_right,
+              /*is_rotary_interleaved=*/false, stream, splits,
+              lse_acc_g.get(), out_acc_g.get(), kv_ext_g.get());
+          if (kv_st != kFaStatusSuccess && splits > 1) {
+            kv_st = mha_fwd_kvcache(
+                q_kv.get(), k_g.get(), v_g.get(), nullptr, nullptr,
+                seqk_g.get(), nullptr, nullptr, nullptr, bt_g.get(),
+                alibi_g.get(), lse_g.get(), o_kv.get(), sm_scale, is_causal,
+                w_left, w_right, false, stream, 1, nullptr, nullptr,
+                kv_ext_g.get());
+          }
+          if (kv_st == kFaStatusSuccess) {
+            Tensor unused = Tensor::empty({0}, DType::Float32, query.device());
+            Tensor dbg = Tensor::empty({0}, query.dtype(), query.device());
+            return {std::move(out), std::move(lse), std::move(rng),
+                    std::move(unused), std::move(dbg)};
+          }
+        }
 
         const FaStatus_t st = mha_varlen_fwd(
             B, total_q, Hq, total_k, Hkv, D,

@@ -146,9 +146,20 @@ std::tuple<Tensor, Tensor> sdpa_with_lse_kernel(const Tensor& query,
         TP_THROW(NotImplementedError,
                  "sdpa math: expected float32/float64/float16/bfloat16");
     }
+    Tensor k = key;
+    Tensor v = value;
+    if (query.dim() == 4 && key.dim() == 4 && value.dim() == 4 &&
+        query.size(1) != key.size(1)) {
+        std::vector<int64_t> key_shape;
+        std::vector<int64_t> value_shape;
+        check_attention_shapes(query, key, value, /*enable_gqa=*/true,
+                               key_shape, value_shape);
+        k = empty_meta(key_shape, key.dtype(), key.device());
+        v = empty_meta(value_shape, value.dtype(), value.device());
+    }
     Tensor out;
     Tensor lse;
-    std::tie(out, lse) = sdpa_planes(query, key, value, std::nullopt, origin);
+    std::tie(out, lse) = sdpa_planes(query, k, v, std::nullopt, origin);
     return {empty_meta(shape_of(out), query.dtype(), query.device()), lse};
 }
 
