@@ -41,14 +41,26 @@
 #define TP_VECRED_AVX2_F16C_INLINE
 #define TP_VECRED_AVX2_F16C_NOINLINE __declspec(noinline)
 #define TP_VECRED_AVX2_INLINE
+#define TP_VECRED_AVX2_NOINLINE __declspec(noinline)
+#define TP_VECRED_AVX2_FMA_NOINLINE __declspec(noinline)
+#define TP_VECRED_AVX2_FMA_F16C_INLINE
+#define TP_VECRED_AVX2_FMA_F16C_NOINLINE __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
 #define TP_VECRED_AVX2_F16C_INLINE __attribute__((target("avx2,f16c"), always_inline))
 #define TP_VECRED_AVX2_F16C_NOINLINE __attribute__((target("avx2,f16c"), noinline))
 #define TP_VECRED_AVX2_INLINE __attribute__((target("avx2"), always_inline))
+#define TP_VECRED_AVX2_NOINLINE __attribute__((target("avx2"), noinline))
+#define TP_VECRED_AVX2_FMA_NOINLINE __attribute__((target("avx2,fma"), noinline))
+#define TP_VECRED_AVX2_FMA_F16C_INLINE __attribute__((target("avx2,fma,f16c"), always_inline))
+#define TP_VECRED_AVX2_FMA_F16C_NOINLINE __attribute__((target("avx2,fma,f16c"), noinline))
 #else
 #define TP_VECRED_AVX2_F16C_INLINE
 #define TP_VECRED_AVX2_F16C_NOINLINE
 #define TP_VECRED_AVX2_INLINE
+#define TP_VECRED_AVX2_NOINLINE
+#define TP_VECRED_AVX2_FMA_NOINLINE
+#define TP_VECRED_AVX2_FMA_F16C_INLINE
+#define TP_VECRED_AVX2_FMA_F16C_NOINLINE
 #endif
 
 namespace tensorplay {
@@ -233,15 +245,21 @@ inline uint16_t narrow_one_hw(float value) {
         0));
 }
 
-// One element crossed into single precision the same way, for a walk outside
-// a target region.
-TP_VECRED_AVX2_F16C_NOINLINE
-inline float widen_one(uint16_t bits) {
+// One element crossed into single precision inside an F16C target region.
+TP_VECRED_AVX2_F16C_INLINE
+inline float widen_one_inline(uint16_t bits) {
 #if defined(_MSC_VER)
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(bits))));
 #else
     return _cvtsh_ss(bits);
 #endif
+}
+
+// One element crossed into single precision the same way, for a walk outside
+// a target region.
+TP_VECRED_AVX2_F16C_NOINLINE
+inline float widen_one(uint16_t bits) {
+    return widen_one_inline(bits);
 }
 
 // Sixteen answers landed by one store, given in the two-answer form that the

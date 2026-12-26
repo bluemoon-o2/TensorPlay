@@ -4682,7 +4682,7 @@ Tensor& div_scalar_inplace_kernel(Tensor& self, const Scalar& other) {
 // The elements that do not fill a step are answered by the software walk,
 // one element at a time.
 template <bool Stream>
-__attribute__((target("avx2,f16c"), noinline))
+TP_VECRED_AVX2_F16C_NOINLINE
 void addcmul_half_avx2(const tensorplay::Half* self,
                        const tensorplay::Half* tensor1,
                        const tensorplay::Half* tensor2, float alpha,
@@ -4764,7 +4764,7 @@ void addcmul_half_avx2(const tensorplay::Half* self,
 }
 
 template <bool Stream>
-__attribute__((target("avx2,f16c"), noinline))
+TP_VECRED_AVX2_F16C_NOINLINE
 void addcdiv_half_avx2(const tensorplay::Half* self,
                        const tensorplay::Half* tensor1,
                        const tensorplay::Half* tensor2, float alpha,
@@ -4846,7 +4846,7 @@ void addcdiv_half_avx2(const tensorplay::Half* self,
 }
 // The other reduced width crosses by a shift of the single-precision
 // pattern, so its walk is the same shape as the half one.
-__attribute__((target("avx2,fma"), noinline))
+TP_VECRED_AVX2_FMA_NOINLINE
 void addcmul_bf16_walk(const tensorplay::BFloat16* self,
                         const tensorplay::BFloat16* tensor1,
                         const tensorplay::BFloat16* tensor2, float alpha,
@@ -4906,7 +4906,7 @@ void addcmul_bf16_walk(const tensorplay::BFloat16* self,
     }
 }
 
-__attribute__((target("avx2,fma"), noinline))
+TP_VECRED_AVX2_FMA_NOINLINE
 void addcdiv_bf16_walk(const tensorplay::BFloat16* self,
                         const tensorplay::BFloat16* tensor1,
                         const tensorplay::BFloat16* tensor2, float alpha,
@@ -4969,7 +4969,7 @@ void addcdiv_bf16_walk(const tensorplay::BFloat16* self,
 // elements at a time.  The scaled product is rounded before it is applied,
 // the same way the scalar walk rounds it.
 template <bool Stream>
-__attribute__((target("avx2,fma"), noinline))
+TP_VECRED_AVX2_FMA_NOINLINE
 void addcmul_f32_avx2(const float* self, const float* tensor1,
                       const float* tensor2, float alpha, float* result,
                       int64_t begin, int64_t end) {
@@ -5061,7 +5061,7 @@ void addcmul_f32_avx2(const float* self, const float* tensor1,
 }
 
 template <bool Stream>
-__attribute__((target("avx2,fma"), noinline))
+TP_VECRED_AVX2_FMA_NOINLINE
 void addcdiv_f32_avx2(const float* self, const float* tensor1,
                       const float* tensor2, float alpha, float* result,
                       int64_t begin, int64_t end) {
@@ -5155,7 +5155,7 @@ void addcdiv_f32_avx2(const float* self, const float* tensor1,
     }
 }
 
-__attribute__((target("avx2,fma"), noinline))
+TP_VECRED_AVX2_FMA_NOINLINE
 void addcmul_f64_avx2(const double* self, const double* tensor1,
                       const double* tensor2, double alpha, double* result,
                       int64_t begin, int64_t end) {
@@ -5187,7 +5187,7 @@ void addcmul_f64_avx2(const double* self, const double* tensor1,
     }
 }
 
-__attribute__((target("avx2,fma"), noinline))
+TP_VECRED_AVX2_FMA_NOINLINE
 void addcdiv_f64_avx2(const double* self, const double* tensor1,
                       const double* tensor2, double alpha, double* result,
                       int64_t begin, int64_t end) {

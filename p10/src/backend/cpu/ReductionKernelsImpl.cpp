@@ -449,7 +449,7 @@ static bool try_normsq_real(const void* xv, int64_t n, DType dt, double* out) {
 // The plain sum of a reduced-width stream, in single precision like the
 // squares above: one row of twenty-four lanes folded through four chains.
 template <bool BFloat>
-__attribute__((target("avx2,fma,f16c"), noinline))
+TP_VECRED_AVX2_FMA_F16C_NOINLINE
 float sum_reduced_chunk(const uint16_t* x, int64_t b, int64_t e) {
     __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
     __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
@@ -499,7 +499,7 @@ enum class ThinRowFold { Sum, AbsSum, Product, TwoNorm };
 // float scratch at once, so the crossings are a streaming walk rather than a
 // call per row, and the rows are folded in single precision there.
 template <bool BFloat, ThinRowFold Fold>
-__attribute__((target("avx2,fma,f16c"), noinline))
+TP_VECRED_AVX2_FMA_F16C_NOINLINE
 void fold_thin_rows(const uint16_t* in, int64_t rows, int64_t run,
                     uint16_t* out) {
     static thread_local std::vector<float> scratch;
@@ -553,7 +553,7 @@ void fold_thin_rows(const uint16_t* in, int64_t rows, int64_t run,
 // once so that the scaling can never overflow.  Columns are scaled one at a
 // time, so a band whose columns decay at different rates keeps every one of
 // them in the range where a multiply answers at full speed.
-__attribute__((target("avx2,fma,f16c"), always_inline)) inline
+TP_VECRED_AVX2_FMA_F16C_INLINE inline
 void keep_totals_in_range(__m256& a, __m256i& shiftv) {
     // A column is scaled by its own magnitude: a negative column of ordinary
     // size is not small, and a column that is already zero stays there.
@@ -593,7 +593,7 @@ void keep_totals_in_range(__m256& a, __m256i& shiftv) {
 // carry is applied to the row's answer once, as one factor, so no intermediate
 // is ever written below the range.
 template <bool BFloat>
-__attribute__((target("avx2,fma,f16c"), noinline))
+TP_VECRED_AVX2_FMA_F16C_NOINLINE
 float product_reduced_chunk(const uint16_t* x, int64_t b, int64_t e) {
     const __m256 one = _mm256_set1_ps(1.0f);
     __m256 a0 = one, a1 = one, a2 = one, a3 = one;
@@ -678,14 +678,14 @@ float product_reduced_chunk(const uint16_t* x, int64_t b, int64_t e) {
 // A packed row of a reduced width summed through a range of columns, folded
 // into the column totals a caller keeps.
 template <bool BFloat>
-__attribute__((target("avx2,fma,f16c"), always_inline))
+TP_VECRED_AVX2_FMA_F16C_INLINE
 inline __m256 widen_row(const uint16_t* p) {
     if constexpr (BFloat) return tensorplay::cpu::vecreduced::widen_bf16_8(p);
     return tensorplay::cpu::vecreduced::widen8(p);
 }
 
 template <bool BFloat>
-__attribute__((target("avx2,fma,f16c"), noinline))
+TP_VECRED_AVX2_FMA_F16C_NOINLINE
 void accumulate_rows_reduced(const uint16_t* x, int64_t begin, int64_t end,
                              int64_t cols, float* acc) {
     // Four rows land in one column total before that total is read back, so
@@ -717,8 +717,8 @@ void accumulate_rows_reduced(const uint16_t* x, int64_t begin, int64_t end,
             }
         } else {
             for (; c < cols; ++c) {
-                acc[c] += ((_cvtsh_ss(r0[c]) + _cvtsh_ss(r1[c])) +
-                           (_cvtsh_ss(r2[c]) + _cvtsh_ss(r3[c])));
+                acc[c] += ((tensorplay::cpu::vecreduced::widen_one_inline(r0[c]) + tensorplay::cpu::vecreduced::widen_one_inline(r1[c])) +
+                           (tensorplay::cpu::vecreduced::widen_one_inline(r2[c]) + tensorplay::cpu::vecreduced::widen_one_inline(r3[c])));
             }
         }
     }
@@ -732,7 +732,7 @@ void accumulate_rows_reduced(const uint16_t* x, int64_t begin, int64_t end,
         }
         for (; c < cols; ++c) {
             acc[c] += BFloat ? tensorplay::cpu::vecreduced::widen_bf16_one(rp[c])
-                             : _cvtsh_ss(rp[c]);
+                             : tensorplay::cpu::vecreduced::widen_one_inline(rp[c]);
         }
     }
 }
@@ -740,7 +740,7 @@ void accumulate_rows_reduced(const uint16_t* x, int64_t begin, int64_t end,
 // The column totals of every worker, merged in the order the workers were
 // numbered and crossed to the layout of the answer a vector at a time.
 template <bool BFloat>
-__attribute__((target("avx2,fma,f16c"), noinline))
+TP_VECRED_AVX2_FMA_F16C_NOINLINE
 void store_column_totals(const float* const* partials, int64_t nthreads,
                          int64_t cols, uint16_t* out) {
     int64_t c = 0;
@@ -770,7 +770,7 @@ void store_column_totals(const float* const* partials, int64_t nthreads,
 // worker multiply a lane at a time and the packed answer is formed once per
 // band rather than once per column.
 template <bool BFloat>
-__attribute__((target("avx2,fma,f16c"), noinline))
+TP_VECRED_AVX2_FMA_F16C_NOINLINE
 void store_column_products(const float* const* partials, int64_t nthreads,
                            int64_t cols, uint16_t* out) {
     int64_t c = 0;
@@ -849,7 +849,7 @@ inline std::optional<Tensor> try_product_lastdim_reduced(
 // One step of eight packed values widened into single precision.  It is a free
 // function so that a caller keeping its own target attribute can reach it.
 template <bool BFloat>
-__attribute__((target("avx2,fma,f16c"), always_inline)) inline
+TP_VECRED_AVX2_FMA_F16C_INLINE inline
 __m256 widen_row8(const uint16_t* p) {
     using tensorplay::cpu::vecreduced::widen8;
     using tensorplay::cpu::vecreduced::widen_bf16_8;
@@ -863,7 +863,7 @@ __m256 widen_row8(const uint16_t* p) {
 // one; folding a group first keeps the group's own products in the normal range
 // so the total crosses the range a group at a time.
 template <bool BFloat, int64_t Group>
-__attribute__((target("avx2,fma,f16c"), always_inline)) inline
+TP_VECRED_AVX2_FMA_F16C_INLINE inline
 __m256 fold_rows_hw(const uint16_t* p, int64_t cols) {
     if constexpr (Group == 4) {
         return _mm256_mul_ps(
@@ -880,7 +880,7 @@ __m256 fold_rows_hw(const uint16_t* p, int64_t cols) {
 // The scaling a band carries applied to its totals, one power of two at a time:
 // each step leaves a value no smaller than the answer that follows, so an
 // intermediate cannot flush to zero while the answer would not.
-__attribute__((target("avx2,fma,f16c"), always_inline)) inline
+TP_VECRED_AVX2_FMA_F16C_INLINE inline
 void rescale_totals(__m256& a, __m256i shiftv) {
     __m256i live = _mm256_cmpgt_epi32(shiftv, _mm256_setzero_si256());
     while (_mm256_movemask_ps(_mm256_castsi256_ps(live)) != 0) {
@@ -896,7 +896,7 @@ void rescale_totals(__m256& a, __m256i shiftv) {
 // of a float as the walk wants is formed exactly in double precision and the
 // totals cross back in a single multiply, so a total that has been carried a
 // long way does not spend a dependent multiply per step it was scaled by.
-__attribute__((target("avx2,fma,f16c"), always_inline)) inline
+TP_VECRED_AVX2_FMA_F16C_INLINE inline
 void rescale_totals_wide(__m256& a, __m256i shiftv) {
     if (_mm256_testz_si256(shiftv, shiftv) != 0) return;
     shiftv = _mm256_min_epi32(shiftv, _mm256_set1_epi32(1022));
@@ -923,7 +923,7 @@ void rescale_totals_wide(__m256& a, __m256i shiftv) {
 // return, which would cost a dependent multiply on a value a float carries
 // without full precision at the head of every block.  The totals are taken back
 // once, after the last block.
-__attribute__((target("avx2,fma,f16c"), noinline))
+TP_VECRED_AVX2_FMA_F16C_NOINLINE
 void unravel_column_totals(float* acc, const int32_t* shifts, int64_t cols) {
     int64_t c = 0;
     for (; c + 8 <= cols; c += 8) {
@@ -943,7 +943,7 @@ void unravel_column_totals(float* acc, const int32_t* shifts, int64_t cols) {
 // The leading axis of a packed tensor, multiplied a whole row into per-worker
 // column totals.
 template <bool BFloat>
-__attribute__((target("avx2,fma,f16c"), noinline))
+TP_VECRED_AVX2_FMA_F16C_NOINLINE
 void multiply_rows_reduced(const uint16_t* x, int64_t begin, int64_t end,
                            int64_t cols, float* acc, int32_t* shifts) {
     // A block of rows folds into the column totals while four bands of eight
@@ -1230,7 +1230,7 @@ inline void product_blocks_real(const Tensor& input, Tensor& out, int64_t outer,
 // float holds, and that step costs far more than the ones above it, while the
 // answer is a zero either way.  The bound is the largest magnitude that rounds
 // to zero in the packed width.
-__attribute__((target("avx2,fma,f16c"), always_inline)) inline
+TP_VECRED_AVX2_FMA_F16C_INLINE inline
 void rescale_totals_half(__m256& a, __m256i& shiftv) {
     const __m256i wide =
         _mm256_cmpgt_epi32(shiftv, _mm256_set1_epi32(128));
@@ -1249,7 +1249,7 @@ void rescale_totals_half(__m256& a, __m256i& shiftv) {
 // answered once.  Four bands run side by side so that the multiplies of one
 // band are not what the loop waits on.
 template <bool BFloat, int64_t NB>
-__attribute__((target("avx2,fma,f16c"), always_inline)) inline
+TP_VECRED_AVX2_FMA_F16C_INLINE inline
 void product_band_group(const uint16_t* first, int64_t red, int64_t cols,
                         uint16_t* dst) {
     using tensorplay::cpu::vecreduced::lay_f16_8;
@@ -1318,7 +1318,7 @@ void product_band_group(const uint16_t* first, int64_t red, int64_t cols,
 // answers once, so the rows are read exactly once, no identity is laid down
 // first, and nothing but the answer passes through memory.
 template <bool BFloat>
-__attribute__((target("avx2,fma,f16c"), noinline))
+TP_VECRED_AVX2_FMA_F16C_NOINLINE
 void product_short_packed_hw(const uint16_t* in, uint16_t* out, int64_t outer,
                              int64_t red, int64_t inner) {
     for (int64_t o = 0; o < outer; ++o) {
@@ -5085,7 +5085,7 @@ inline std::optional<Tensor> review_permuted_reduction(
 
 #if defined(TP_VECREDUCED_X86)
 // Four answers of a band summed into the wider integer the total is kept in.
-__attribute__((target("avx2"), always_inline)) inline
+TP_VECRED_AVX2_INLINE inline
 int64_t sum_band_i64(__m256i v) {
     const __m128i pair = _mm_add_epi64(_mm256_castsi256_si128(v),
                                        _mm256_extracti128_si256(v, 1));
@@ -5099,7 +5099,7 @@ int64_t sum_band_i64(__m256i v) {
 // row that is eight times its size.  A partial sum in the narrow width is
 // folded into the wide one before it can overflow, so every answer is exact.
 template <typename T>
-__attribute__((target("avx2"), always_inline)) inline
+TP_VECRED_AVX2_INLINE inline
 int64_t sum_row_int(const T* x, int64_t n) {
     __m256i wide = _mm256_setzero_si256();
     int64_t i = 0;
@@ -5231,7 +5231,7 @@ int64_t sum_row_int(const T* x, int64_t n) {
 // many rows are summed.  A whole band stays in two registers across the rows,
 // so each element is read exactly once and no converted copy is made.
 template <typename T, int64_t Step>
-__attribute__((target("avx2"), always_inline)) inline
+TP_VECRED_AVX2_INLINE inline
 void sum_cols_int_band(const T* in, int64_t rows, int64_t cols, int64_t c,
                        int64_t* out) {
     __m256i lo = _mm256_setzero_si256();
@@ -5322,7 +5322,7 @@ void sum_cols_int_band(const T* in, int64_t rows, int64_t cols, int64_t c,
 
 // One span of column bands, so a worker's share is a single call.
 template <typename T>
-__attribute__((target("avx2"), noinline))
+TP_VECRED_AVX2_NOINLINE
 void sum_cols_int_span(const T* in, int64_t rows, int64_t cols, int64_t begin,
                        int64_t end, int64_t* out) {
     int64_t c = begin;
@@ -5423,7 +5423,7 @@ inline std::optional<Tensor> try_sum_leading_int(
 
 // Every row of an integral tensor summed the same way, split among the workers.
 template <typename T>
-__attribute__((target("avx2"), noinline))
+TP_VECRED_AVX2_NOINLINE
 static void sum_rows_int_span(const T* in, int64_t* outp, int64_t begin,
                               int64_t end, int64_t d_size) {
     for (int64_t r = begin; r < end; ++r) {
@@ -5493,7 +5493,7 @@ inline std::optional<Tensor> try_sum_lastdim_int(
 // plane is summed where it lies, one band of columns at a time, instead of
 // through a converted copy of the whole input.
 template <typename T>
-__attribute__((target("avx2"), noinline))
+TP_VECRED_AVX2_NOINLINE
 static void sum_middle_int_span(const T* in, int64_t* outp, int64_t red,
                                 int64_t inner, int64_t begin, int64_t end) {
     for (int64_t o = begin; o < end; ++o) {
@@ -5581,7 +5581,7 @@ inline std::optional<Tensor> try_sum_middle_int(
 // Four factors of one row widened into the wide integer, so that a band of
 // columns is multiplied in the width its answer is kept in.
 template <typename T>
-__attribute__((target("avx2"), always_inline)) inline
+TP_VECRED_AVX2_INLINE inline
 __m256i load_widen_i64(const T* p) {
     if constexpr (sizeof(T) == 8) {
         return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
@@ -5615,7 +5615,7 @@ __m256i load_widen_i64(const T* p) {
 
 // Four consecutive elements of any integral width widened into one register.
 template <typename T>
-__attribute__((target("avx2"), always_inline)) inline
+TP_VECRED_AVX2_INLINE inline
 __m256i load_widen4_i64(const T* p) {
     if constexpr (sizeof(T) == 8) {
         return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
@@ -5647,7 +5647,7 @@ __m256i load_widen4_i64(const T* p) {
 
 // The low 64 bits of each lane's product: the low halves multiplied as 32-bit
 // unsigned products plus the two cross terms shifted into place.
-__attribute__((target("avx2"), always_inline)) inline
+TP_VECRED_AVX2_INLINE inline
 __m256i mul_i64_low(const __m256i& a, const __m256i& b) {
     const __m256i low = _mm256_mul_epu32(a, b);
     const __m256i cross =
@@ -5657,7 +5657,7 @@ __m256i mul_i64_low(const __m256i& a, const __m256i& b) {
 }
 
 template <typename T>
-__attribute__((target("avx2"), noinline))
+TP_VECRED_AVX2_NOINLINE
 static void prod_lastdim_int_span(const T* in, int64_t* outp, int64_t begin,
                                   int64_t end, int64_t d_size) {
     int64_t r = begin;
@@ -5782,7 +5782,7 @@ inline std::optional<Tensor> try_prod_lastdim_int(
 // eight columns at a time, and the products wrap in that width, so the answer
 // is the exact product modulo it.
 template <typename T>
-__attribute__((target("avx2"), noinline))
+TP_VECRED_AVX2_NOINLINE
 static void prod_middle_int_span(const T* in, int64_t* outp, int64_t red,
                                  int64_t inner, int64_t begin, int64_t end) {
     for (int64_t o = begin; o < end; ++o) {
@@ -6951,7 +6951,7 @@ inline int nan_lanes(const Vectorized<ctype>& value) {
 #if defined(TP_VECREDUCED_X86)
 // A compare that reports a not-a-number from either operand.
 template <bool WantMax>
-__attribute__((target("avx2,fma,f16c"), always_inline)) inline
+TP_VECRED_AVX2_FMA_F16C_INLINE inline
 __m256 extremum_step8(const __m256& a, const __m256& b) {
     const __m256 pick = WantMax ? _mm256_max_ps(a, b) : _mm256_min_ps(a, b);
     return _mm256_or_ps(pick, _mm256_cmp_ps(a, b, _CMP_UNORD_Q));
@@ -7163,7 +7163,7 @@ inline void fold_short_rows(const ctype* data, int64_t run, int64_t begin,
 // the tensor's own last row reads through a padded copy.
 #if defined(TP_VECREDUCED_X86)
 template <bool BFloat, bool WantMax>
-__attribute__((target("avx2,fma,f16c"), noinline))
+TP_VECRED_AVX2_FMA_F16C_NOINLINE
 void fold_step_rows_hw(const uint16_t* in, int64_t run, int64_t begin,
                        int64_t end, uint16_t* out, int64_t last_row) {
     alignas(32) int32_t keep_bits[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -7218,7 +7218,7 @@ void fold_step_rows_hw(const uint16_t* in, int64_t run, int64_t begin,
 // the band is compared.  The tensor's own last row instead reads through a copy
 // whose remaining lanes repeat one of the row's own values.
 template <bool BFloat>
-__attribute__((target("avx2,fma,f16c"), always_inline)) inline
+TP_VECRED_AVX2_FMA_F16C_INLINE inline
 __m256 fold_kept_band_hw(const uint16_t* p, int64_t keep, const __m256& ident,
                          const __m256& drop, bool pad) {
     if (pad) {
@@ -7233,7 +7233,7 @@ __m256 fold_kept_band_hw(const uint16_t* p, int64_t keep, const __m256& ident,
 // One packed row of a few dozen columns, widened a band at a time and compared
 // in single precision.  A run narrower than one band is that one kept band.
 template <bool BFloat, bool WantMax>
-__attribute__((target("avx2,fma,f16c"), always_inline)) inline
+TP_VECRED_AVX2_FMA_F16C_INLINE inline
 __m256 fold_row_bands_hw(const uint16_t* p, int64_t wide, int64_t rem,
                          const __m256& ident, const __m256& drop, bool pad) {
     if (wide == 0) {
@@ -7251,7 +7251,7 @@ __m256 fold_row_bands_hw(const uint16_t* p, int64_t wide, int64_t rem,
 }
 
 template <bool WantMax>
-__attribute__((target("avx2,fma,f16c"), always_inline)) inline
+TP_VECRED_AVX2_FMA_F16C_INLINE inline
 float horizontal_extremum8(const __m256& v) {
     __m256 folded = WantMax
         ? _mm256_max_ps(v, _mm256_permute2f128_ps(v, v, 0x1))
@@ -7270,7 +7270,7 @@ float horizontal_extremum8(const __m256& v) {
 // not-a-number takes the exact walk, since a horizontal fold drops one from the
 // lane it sits in when a later lane wins the compare.
 template <bool BFloat, bool WantMax>
-__attribute__((target("avx2,fma,f16c"), noinline))
+TP_VECRED_AVX2_FMA_F16C_NOINLINE
 void fold_short_rows_hw(const uint16_t* in, int64_t run, int64_t begin,
                         int64_t end, uint16_t* out, int64_t last_row) {
     using Packed = std::conditional_t<BFloat, tensorplay::BFloat16,
@@ -7920,7 +7920,7 @@ bool fold_whole_extrema(Tensor& result, const Tensor& self, int64_t ndim,
 // answer through a call that cannot be inlined.
 #if defined(TP_VECREDUCED_X86)
 template <bool BFloat>
-__attribute__((target("avx2,fma,f16c"), always_inline)) inline
+TP_VECRED_AVX2_FMA_F16C_INLINE inline
 void store_band_hw(uint16_t* acc, int64_t j, const __m256& a) {
     if constexpr (BFloat) {
         tensorplay::cpu::vecreduced::store_bf16_8(acc + j, a);
@@ -7937,7 +7937,7 @@ void store_band_hw(uint16_t* acc, int64_t j, const __m256& a) {
 // would.  Four bands run side by side so that the chain of compares on one band
 // is not what the loop waits on.
 template <bool BFloat, bool WantMax>
-__attribute__((target("avx2,fma,f16c"), noinline))
+TP_VECRED_AVX2_FMA_F16C_NOINLINE
 void fold_leading_block_hw(const uint16_t* in, uint16_t* acc, int64_t cols,
                            int64_t row_begin, int64_t n) {
     const int64_t wide = cols & ~static_cast<int64_t>(7);

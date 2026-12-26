@@ -1254,7 +1254,7 @@ void lerp_tensor_f32_avx2(const float* self, const float* end,
 // when it is below a half, and the answer is narrowed where it is stored.
 #if defined(TP_VECREDUCED_X86)
 template <bool Stream>
-__attribute__((target("avx2,f16c,fma"), noinline))
+TP_VECRED_AVX2_FMA_F16C_NOINLINE
 void lerp_tensor_half_walk(const tensorplay::Half* self,
                            const tensorplay::Half* end,
                            const tensorplay::Half* weight,
@@ -1529,7 +1529,7 @@ void lerp_tensor_contiguous(const T* self, const T* end, const T* weight,
     } else if constexpr (std::is_same_v<T, tensorplay::Half>) {
 #if defined(TP_VECREDUCED_X86)
         if (tensorplay::cpu::vecreduced::f16c_available() &&
-            __builtin_cpu_supports("fma")) {
+            ::tp_cpu_supports_fma()) {
             if (tensorplay::cpu::streamdst::ternary_works_past_cache(
                     n, result, self, end, weight)) {
                 parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t finish) {
