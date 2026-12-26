@@ -5,7 +5,7 @@ Central definition of the commit message convention, consumed by:
 
   - the commit-msg pre-commit hook        (.pre-commit-config.yaml)
   - the PR title check                    (.github/workflows/pr-title.yml)
-  - the advisory main-branch commit check (.github/workflows/commit-lint.yml)
+  - the advisory main-branch commit check (.github/workflows/lint.yml)
 
 The scope-enum maps 1:1 to the "release notes: *" label family
 (.github/config/labels.yml), so commit scopes, PR labels and release-notes sections

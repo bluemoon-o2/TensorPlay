@@ -1,15 +1,29 @@
 name: lint
 
-# the lint rules live in [tool.ruff] in pyproject.toml).
+# Fast static checks for Python sources (rules live in [tool.ruff] in
+# pyproject.toml) plus advisory Conventional Commits verification on main.
 
 on:
   pull_request:
     branches-ignore:
       - nightly
+    paths:
+      - "tensorplay/**/*.py"
+      - "tpx/**/*.py"
+      - "tools/**/*.py"
+      - "test/**/*.py"
+      - "pyproject.toml"
+      - ".github/workflows/lint.yml"
   push:
     branches:
       - main
-      - release/*
+    paths:
+      - "tensorplay/**/*.py"
+      - "tpx/**/*.py"
+      - "tools/**/*.py"
+      - "test/**/*.py"
+      - "pyproject.toml"
+      - ".github/workflows/lint.yml"
   workflow_dispatch:
 
 concurrency:
@@ -22,19 +36,29 @@ jobs:
   lint:
     name: ruff-lint
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: false
           show-progress: false
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.11'
-
-      - name: Install ruff
-        run: python -m pip install ruff
+          fetch-depth: ${{ github.event_name == 'push' && 20 || 1 }}
 
       - name: Ruff lint
-        run: ruff check tensorplay tpx tools test
+        uses: astral-sh/ruff-action@v3
+        with:
+          args: "check tensorplay tpx tools test"
+
+      - name: Advisory commit schema check
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          before="${{ github.event.before }}"
+          if [[ -z "$before" || "$before" =~ ^0+$ ]]; then
+            range="HEAD~20..HEAD"
+          else
+            range="$before..${{ github.sha }}"
+          fi
+          python3 tools/commit_schema.py --range "$range"
