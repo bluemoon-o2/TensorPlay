@@ -1,0 +1,179 @@
+name: auto-retry-timeout
+
+# Automatically retries long-running trunk/nightly/publish runs that hit the
+# 6-hour GitHub Actions job timeout during cold multi-arch CUDA/ROCm builds.
+# Because sccache persists every compiled object to object storage before the
+# runner stops, re-running failed/cancelled jobs picks up seamlessly without
+# manual intervention.
+#
+# Safety guards:
+#   1. Only runs when conclusion is cancelled or timed_out (never on compile/test failure).
+#   2. Requires zero failed jobs and at least one timed-out job (conclusion == timed_out,
+#      or cancelled after >= 330 minutes of runtime), filtering out manual cancellations
+#      and concurrency cancellations from newer pushes.
+#   3. For push-triggered runs, verifies head_sha is still the branch tip so superseded
+#      commits are never resurrected.
+#   4. Caps retries at run_attempt < 3 (at most 2 automatic retries / 3 total attempts).
+
+on:
+  workflow_run:
+    workflows:
+      - trunk
+      - nightly
+      - publish
+    types:
+      - completed
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: auto-retry-timeout-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry-on-timeout:
+    name: retry-on-timeout
+    if: >-
+      (github.event.workflow_run.conclusion == 'cancelled'
+       || github.event.workflow_run.conclusion == 'timed_out')
+      && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Evaluate timeout guards and rerun failed jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
+          EVENT_NAME: ${{ github.event.workflow_run.event }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          MIN_TIMEOUT_MINUTES: "330"
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          tok = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+          run_id = os.environ["RUN_ID"]
+          attempt = int(os.environ["RUN_ATTEMPT"])
+          wf_name = os.environ["WORKFLOW_NAME"]
+          event_name = os.environ["EVENT_NAME"]
+          head_branch = os.environ.get("HEAD_BRANCH", "")
+          head_sha = os.environ.get("HEAD_SHA", "")
+          min_timeout_min = int(os.environ.get("MIN_TIMEOUT_MINUTES", "330"))
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+
+          def log_summary(msg: str) -> None:
+              print(msg)
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as f:
+                      f.write(msg + "\n")
+
+          def gh(path: str, method: str = "GET", body: dict | None = None):
+              url = f"https://api.github.com{path}"
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(
+                  url,
+                  data=data,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {tok}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "Content-Type": "application/json",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  raw = resp.read().decode("utf-8", errors="replace")
+                  return resp.status, (json.loads(raw) if raw.strip() else None)
+
+          # Guard 1: For push runs, confirm head_sha is still the branch tip.
+          if event_name == "push" and head_branch and head_sha:
+              encoded_branch = urllib.parse.quote(head_branch, safe="/")
+              try:
+                  _, ref = gh(f"/repos/{repo}/git/ref/heads/{encoded_branch}")
+                  tip_sha = ref["object"]["sha"]
+                  if tip_sha != head_sha:
+                      log_summary(
+                          f"Skip retry for {wf_name} #{run_id}: branch `{head_branch}` "
+                          f"moved from `{head_sha[:8]}` to `{tip_sha[:8]}`."
+                      )
+                      sys.exit(0)
+              except urllib.error.HTTPError as e:
+                  log_summary(
+                      f"Skip retry for {wf_name} #{run_id}: could not verify branch "
+                      f"`{head_branch}` tip (HTTP {e.code})."
+                  )
+                  sys.exit(0)
+
+          # Guard 2: Inspect every job in the latest attempt of the run.
+          jobs = []
+          page = 1
+          while True:
+              _, data = gh(
+                  f"/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs"
+                  f"?per_page=100&page={page}"
+              )
+              batch = data.get("jobs", [])
+              if not batch:
+                  break
+              jobs.extend(batch)
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          failed_jobs = [j["name"] for j in jobs if j.get("conclusion") == "failure"]
+          if failed_jobs:
+              log_summary(
+                  f"Skip retry for {wf_name} #{run_id}: {len(failed_jobs)} job(s) "
+                  f"failed with real errors ({', '.join(failed_jobs[:3])})."
+              )
+              sys.exit(0)
+
+          def duration_minutes(job: dict) -> float:
+              st = job.get("started_at")
+              ct = job.get("completed_at")
+              if not st or not ct:
+                  return 0.0
+              t0 = datetime.datetime.fromisoformat(st.replace("Z", "+00:00"))
+              t1 = datetime.datetime.fromisoformat(ct.replace("Z", "+00:00"))
+              return max(0.0, (t1 - t0).total_seconds() / 60.0)
+
+          timed_out_jobs = []
+          for j in jobs:
+              conc = j.get("conclusion")
+              dur = duration_minutes(j)
+              if conc == "timed_out" or (conc == "cancelled" and dur >= min_timeout_min):
+                  timed_out_jobs.append((j["name"], conc, dur))
+
+          if not timed_out_jobs:
+              log_summary(
+                  f"Skip retry for {wf_name} #{run_id}: no job hit timeout "
+                  f"(>= {min_timeout_min} min); likely manual or concurrency cancellation."
+              )
+              sys.exit(0)
+
+          # All guards passed -> rerun only failed/cancelled jobs.
+          status, _ = gh(
+              f"/repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs",
+              method="POST",
+              body={},
+          )
+          desc = "; ".join(f"`{n}` ({c}, {d:.0f}m)" for n, c, d in timed_out_jobs)
+          log_summary(
+              f"Triggered automatic retry (attempt {attempt} -> {attempt + 1}) for "
+              f"**{wf_name}** run `#{run_id}` (HTTP {status}). Timed-out job(s): {desc}."
+          )
+          PY
