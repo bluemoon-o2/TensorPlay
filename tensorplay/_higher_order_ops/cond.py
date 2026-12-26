@@ -10,7 +10,7 @@ as one opaque node carrying both traced branch subgraphs.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import tensorplay

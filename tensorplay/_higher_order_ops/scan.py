@@ -15,7 +15,7 @@ cost of a graph proportional to the scan length.
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import tensorplay

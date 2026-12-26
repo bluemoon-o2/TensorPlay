@@ -541,9 +541,9 @@ class StackDataset(Dataset[_T]):
         # add batched sampling support when parent datasets supports it.
         if isinstance(self.datasets, dict):
             dict_batch: list[dict] = [{} for _ in indices]
-            for k, dataset in self.datasets.items():
-                if callable(getattr(dataset, "__getitems__", None)):
-                    items = dataset.__getitems__(indices)
+            for k, ds in self.datasets.items():
+                if callable(getattr(ds, "__getitems__", None)):
+                    items = ds.__getitems__(indices)
                     if len(items) != len(indices):
                         raise ValueError(
                             "Nested dataset's output size mismatch."
@@ -553,14 +553,14 @@ class StackDataset(Dataset[_T]):
                         d_sample[k] = data
                 else:
                     for idx, d_sample in zip(indices, dict_batch, strict=True):
-                        d_sample[k] = dataset[idx]
+                        d_sample[k] = ds[idx]
             return dict_batch
 
         # tuple data
         list_batch: list[list] = [[] for _ in indices]
-        for dataset in self.datasets:
-            if callable(getattr(dataset, "__getitems__", None)):
-                items = dataset.__getitems__(indices)
+        for ds in self.datasets:
+            if callable(getattr(ds, "__getitems__", None)):
+                items = ds.__getitems__(indices)
                 if len(items) != len(indices):
                     raise ValueError(
                         "Nested dataset's output size mismatch."
@@ -570,7 +570,7 @@ class StackDataset(Dataset[_T]):
                     t_sample.append(data)
             else:
                 for idx, t_sample in zip(indices, list_batch, strict=True):
-                    t_sample.append(dataset[idx])
+                    t_sample.append(ds[idx])
         tuple_batch: list[tuple] = [tuple(sample) for sample in list_batch]
         return tuple_batch
 
@@ -578,8 +578,8 @@ class StackDataset(Dataset[_T]):
         """Compose native batches from children when every child supports it."""
         if isinstance(self.datasets, dict):
             result = {}
-            for key, dataset in self.datasets.items():
-                getter = getattr(dataset, "_tp_get_batch", None)
+            for key, ds in self.datasets.items():
+                getter = getattr(ds, "_tp_get_batch", None)
                 if not callable(getter):
                     return _FAST_BATCH_UNAVAILABLE
                 batch = getter(indices)
@@ -589,8 +589,8 @@ class StackDataset(Dataset[_T]):
             return result
 
         result = []
-        for dataset in self.datasets:
-            getter = getattr(dataset, "_tp_get_batch", None)
+        for ds in self.datasets:
+            getter = getattr(ds, "_tp_get_batch", None)
             if not callable(getter):
                 return _FAST_BATCH_UNAVAILABLE
             batch = getter(indices)
