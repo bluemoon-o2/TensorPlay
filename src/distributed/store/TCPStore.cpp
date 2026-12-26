@@ -135,13 +135,17 @@ bool setSocketTimeout(
   if (timeout.count() < 0) {
     return true;
   }
+  // On POSIX, timeval{0, 0} disables SO_RCVTIMEO/SO_SNDTIMEO (infinite wait).
+  // Callers check expired deadlines before calling here; clamp positive or
+  // zero durations to at least 1ms so a socket timeout never becomes infinite.
+  const int64_t clamped_ms = std::max<int64_t>(1, timeout.count());
   struct timeval value{};
   using Seconds = decltype(value.tv_sec);
-  const int64_t seconds = timeout.count() / 1000;
+  const int64_t seconds = clamped_ms / 1000;
   value.tv_sec = static_cast<Seconds>(std::min<int64_t>(
       seconds, static_cast<int64_t>(std::numeric_limits<Seconds>::max())));
   value.tv_usec = static_cast<decltype(value.tv_usec)>(
-      (timeout.count() % 1000) * 1000);
+      (clamped_ms % 1000) * 1000);
   return socket_setsockopt(
              fd,
              SOL_SOCKET,
@@ -488,87 +492,112 @@ void TCPStore::Server::handleConnection(int fd) {
     const uint8_t notFound = static_cast<uint8_t>(Status::NOT_FOUND);
     switch (request.op) {
       case Op::SET: {
-        std::lock_guard<std::mutex> lock(mutex_);
-        data_[request.key] = request.value;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          data_[request.key] = std::move(request.value);
+        }
         sendAll(fd, &ok, 1);
         break;
       }
       case Op::GET: {
+        bool found = false;
         std::vector<uint8_t> value;
         {
           std::lock_guard<std::mutex> lock(mutex_);
           auto it = data_.find(request.key);
-          if (it == data_.end()) {
-            sendAll(fd, &notFound, 1);
-            break;
+          if (it != data_.end()) {
+            found = true;
+            value = it->second;
           }
-          value = it->second;
+        }
+        if (!found) {
+          sendAll(fd, &notFound, 1);
+          break;
         }
         sendAll(fd, &ok, 1);
         sendFrame(fd, value.data(), value.size());
         break;
       }
       case Op::ADD: {
-        std::lock_guard<std::mutex> lock(mutex_);
-        // Counters are stored as decimal ASCII text, matching the set/get
-        // representation clients observe.
-        int64_t current = 0;
-        auto it = data_.find(request.key);
-        if (it != data_.end()) {
+        bool overflow = false;
+        std::string text;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          // Counters are stored as decimal ASCII text, matching the set/get
+          // representation clients observe.
+          int64_t current = 0;
+          auto it = data_.find(request.key);
+          if (it != data_.end()) {
+            try {
+              current = std::stoll(
+                  std::string(it->second.begin(), it->second.end()));
+            } catch (const std::exception&) {
+              current = 0;
+            }
+          }
+          int64_t updated = 0;
           try {
-            current = std::stoll(
-                std::string(it->second.begin(), it->second.end()));
+            updated = checkedAdd(current, bytesI64(request.value));
           } catch (const std::exception&) {
-            current = 0;
+            overflow = true;
+          }
+          if (!overflow) {
+            text = std::to_string(updated);
+            data_[request.key] = std::vector<uint8_t>(text.begin(), text.end());
           }
         }
-        int64_t updated = 0;
-        try {
-          updated = checkedAdd(current, bytesI64(request.value));
-        } catch (const std::exception&) {
+        if (overflow) {
           const uint8_t error = static_cast<uint8_t>(Status::ERROR);
           sendAll(fd, &error, 1);
           break;
         }
-        const std::string text = std::to_string(updated);
-        data_[request.key] = std::vector<uint8_t>(text.begin(), text.end());
         sendAll(fd, &ok, 1);
         sendFrame(fd, text.data(), text.size());
         break;
       }
       case Op::HAS: {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const uint8_t present =
-            data_.count(request.key) > 0 ? ok : notFound;
+        uint8_t present = notFound;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          present = data_.count(request.key) > 0 ? ok : notFound;
+        }
         sendAll(fd, &present, 1);
         break;
       }
       case Op::CAS: {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = data_.find(request.key);
-        std::vector<uint8_t> current =
-            it == data_.end() ? std::vector<uint8_t>{} : it->second;
-        if (current == request.expected) {
-          data_[request.key] = request.value;
+        std::vector<uint8_t> current;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          auto it = data_.find(request.key);
+          if (it != data_.end()) {
+            current = it->second;
+          }
+          if (current == request.expected) {
+            data_[request.key] = std::move(request.value);
+          }
         }
         sendAll(fd, &ok, 1);
         sendFrame(fd, current.data(), current.size());
         break;
       }
       case Op::DEL: {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const uint8_t removed =
-            data_.erase(request.key) > 0 ? ok : notFound;
+        uint8_t removed = notFound;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          removed = data_.erase(request.key) > 0 ? ok : notFound;
+        }
         sendAll(fd, &removed, 1);
         break;
       }
       case Op::CHECK: {
-        std::lock_guard<std::mutex> lock(mutex_);
         bool allPresent = true;
-        for (const auto& key : request.keys) {
-          if (data_.find(key) == data_.end()) {
-            allPresent = false;
-            break;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          for (const auto& key : request.keys) {
+            if (data_.find(key) == data_.end()) {
+              allPresent = false;
+              break;
+            }
           }
         }
         sendAll(fd, &ok, 1);
@@ -577,10 +606,14 @@ void TCPStore::Server::handleConnection(int fd) {
         break;
       }
       case Op::NUMKEYS: {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const auto count = static_cast<int64_t>(data_.size());
+        int64_t count = 0;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          count = static_cast<int64_t>(data_.size());
+        }
         sendAll(fd, &ok, 1);
-        sendFrame(fd, i64Bytes(count).data(), sizeof(int64_t));
+        const auto payload = i64Bytes(count);
+        sendFrame(fd, payload.data(), payload.size());
         break;
       }
       default:
@@ -768,11 +801,16 @@ bool exchange(
   if (fd < 0) {
     return false;
   }
-  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - start);
-  const auto remaining = timeout.count() < 0
-      ? std::chrono::milliseconds(-1)
-      : (elapsed >= timeout ? std::chrono::milliseconds(0) : timeout - elapsed);
+  std::chrono::milliseconds remaining(-1);
+  if (timeout.count() >= 0) {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start);
+    if (elapsed >= timeout) {
+      close_socket(fd);
+      return false;
+    }
+    remaining = timeout - elapsed;
+  }
   if (!setSocketTimeout(fd, remaining)) {
     close_socket(fd);
     return false;

@@ -2733,7 +2733,8 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cuda_with_lse(
         return sdpa_flash_backward_cute(
             grad_output_c, query_c, key_c, value_c, output_c, logsumexp,
             query_c.size(3), s, /*is_dropout=*/false, is_causal, 0.0, Tensor(),
-            std::nullopt, std::nullopt);
+            std::nullopt, std::nullopt, /*packed_layout=*/nullptr,
+            /*causal_diagonal_top_left=*/true);
       }
     }
 #endif
@@ -3284,6 +3285,7 @@ Tensor sdpa_kernel_cuda(const Tensor& query, const Tensor& key,
             !attn_mask.has_value() && key.dtype() == dt && value.dtype() == dt &&
             key.size(3) == D && value.size(3) == D &&
             key.size(0) == query.size(0) && value.size(0) == query.size(0) &&
+            value.size(1) == key.size(1) &&
             key.size(2) == value.size(2) && query.size(2) > 0 &&
             key.size(2) > 0 && query.size(1) > 0 && key.size(1) > 0 &&
             (((dt == DType::Float16 || dt == DType::BFloat16) &&
@@ -3535,6 +3537,16 @@ void heads_second(const Tensor& t, bool sequence_major, Tensor* out) {
   *out = sequence_major ? t.transpose(1, 2) : t;
 }
 
+bool device_supports_sm80_flash(const Tensor& q) {
+  int major = 0;
+  const int dev = q.device().index() >= 0
+      ? q.device().index()
+      : getCurrentCUDAStream().device_index();
+  TP_CUDA_CHECK(
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  return major >= 8;
+}
+
 // Whether the fused schedule can answer this call at all.  Inputs are in the
 // heads-second layout the schedule reads: (batch, heads, sequence, dim) for a
 // batched call and (total, heads, dim) for a packed one.  Everything it cannot
@@ -3542,6 +3554,7 @@ void heads_second(const Tensor& t, bool sequence_major, Tensor* out) {
 // never has to know which of the two ran.
 bool fused_schedule_serves(const Tensor& q, const Tensor& k, const Tensor& v,
                            bool packed, int64_t rank) {
+  if (!device_supports_sm80_flash(q)) return false;
   if (packed) {
     if (rank != 3) return false;
   } else if (rank != 4) {
@@ -3564,7 +3577,8 @@ bool fused_schedule_serves(const Tensor& q, const Tensor& k, const Tensor& v,
   // heads-second and keeps it on the second-last axis.
   const int64_t heads_q = packed ? q.size(1) : q.size(-3);
   const int64_t heads_k = packed ? k.size(1) : k.size(-3);
-  if (heads_q == 0 || heads_k == 0) return false;
+  const int64_t heads_v = packed ? v.size(1) : v.size(-3);
+  if (heads_q == 0 || heads_k == 0 || heads_v != heads_k) return false;
   if (heads_q % heads_k != 0) return false;
   return true;
 }
@@ -3576,6 +3590,7 @@ bool fused_schedule_serves(const Tensor& q, const Tensor& k, const Tensor& v,
 // arbitrary smaller or unaligned page sizes resolve pages per row with direct
 // cp.async loads inside the fused schedule.
 bool paged_schedule_serves(const Tensor& q, const Tensor& k, const Tensor& v) {
+  if (!device_supports_sm80_flash(q)) return false;
   if (q.dim() != 3 || k.dim() != 4 || v.dim() != 4) return false;
   const DType dt = q.dtype();
   if (dt != DType::Float16 && dt != DType::BFloat16) return false;

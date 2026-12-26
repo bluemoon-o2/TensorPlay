@@ -1859,7 +1859,7 @@ Tensor nonzero_cpu_impl(const Tensor& self) {
         return Tensor::empty({0, nd}, DType::Int64, self.device());
     }
 
-    const int64_t thread_count = get_num_threads();
+    const int64_t thread_count = std::max<int64_t>(1, get_num_threads());
     const bool use_parallel = n > GRAIN_SIZE && thread_count > 1 &&
         !in_parallel_region();
     const int64_t chunk_size = use_parallel
@@ -1868,12 +1868,34 @@ Tensor nonzero_cpu_impl(const Tensor& self) {
     const int64_t chunk_count = (n + chunk_size - 1) / chunk_size;
     std::vector<int64_t> chunk_offsets(static_cast<size_t>(chunk_count + 1), 0);
     const scalar_t* input_data = input.data_ptr<scalar_t>();
-    parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+
+    // Dispatch explicitly over chunk indices so pass 1 and pass 2 use identical
+    // deterministic [chunk * chunk_size, min(n, (chunk + 1) * chunk_size))
+    // boundaries regardless of parallel_for's internal range splitting.
+    auto run_chunks = [&](auto&& fn) {
+        if (use_parallel && chunk_count > 1) {
+            parallel_for(0, chunk_count, 1, [&](int64_t c_begin, int64_t c_end) {
+                for (int64_t c = c_begin; c < c_end; ++c) {
+                    const int64_t begin = c * chunk_size;
+                    const int64_t end = std::min(n, begin + chunk_size);
+                    fn(c, begin, end);
+                }
+            });
+        } else {
+            for (int64_t c = 0; c < chunk_count; ++c) {
+                const int64_t begin = c * chunk_size;
+                const int64_t end = std::min(n, begin + chunk_size);
+                fn(c, begin, end);
+            }
+        }
+    };
+
+    run_chunks([&](int64_t c, int64_t begin, int64_t end) {
         int64_t count = 0;
         for (int64_t i = begin; i < end; ++i) {
             count += (input_data[i] != scalar_t(0)) ? 1 : 0;
         }
-        chunk_offsets[static_cast<size_t>(begin / chunk_size + 1)] = count;
+        chunk_offsets[static_cast<size_t>(c + 1)] = count;
     });
     for (int64_t i = 1; i <= chunk_count; ++i) {
         chunk_offsets[static_cast<size_t>(i)] +=
@@ -1887,9 +1909,8 @@ Tensor nonzero_cpu_impl(const Tensor& self) {
     // One-dimensional input: the fill is a flat index copy — the cartesian
     // coordinate maintenance of the generic walk below is pure overhead.
     if (nd == 1) {
-        parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
-            int64_t output_index =
-                chunk_offsets[static_cast<size_t>(begin / chunk_size)];
+        run_chunks([&](int64_t c, int64_t begin, int64_t end) {
+            int64_t output_index = chunk_offsets[static_cast<size_t>(c)];
             for (int64_t i = begin; i < end; ++i) {
                 if (input_data[i] != scalar_t(0)) {
                     result_data[output_index++] = i;
@@ -1900,9 +1921,8 @@ Tensor nonzero_cpu_impl(const Tensor& self) {
     }
     const std::vector<int64_t> sizes =
         static_cast<std::vector<int64_t>>(input.shape());
-    parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
-        int64_t output_index =
-            chunk_offsets[static_cast<size_t>(begin / chunk_size)];
+    run_chunks([&](int64_t c, int64_t begin, int64_t end) {
+        int64_t output_index = chunk_offsets[static_cast<size_t>(c)];
         std::vector<int64_t> coordinates(static_cast<size_t>(nd), 0);
         int64_t remaining = begin;
         for (int64_t d = nd - 1; d >= 0; --d) {

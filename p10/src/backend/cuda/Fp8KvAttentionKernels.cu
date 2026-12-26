@@ -90,15 +90,25 @@ __device__ __forceinline__ void decodeFour(uint32_t raw, float* wide) {
 }
 
 __device__ __forceinline__ float warpMax(float value) {
+#if defined(USE_ROCM)
+    constexpr unsigned long long kWarpMask = 0xffffffffffffffffull;
+#else
+    constexpr unsigned kWarpMask = 0xffffffffu;
+#endif
     for (int offset = 16; offset > 0; offset >>= 1) {
-        value = fmaxf(value, __shfl_xor_sync(0xffffffffffffffffull, value, offset));
+        value = fmaxf(value, __shfl_xor_sync(kWarpMask, value, offset));
     }
     return value;
 }
 
 __device__ __forceinline__ float warpSum(float value) {
+#if defined(USE_ROCM)
+    constexpr unsigned long long kWarpMask = 0xffffffffffffffffull;
+#else
+    constexpr unsigned kWarpMask = 0xffffffffu;
+#endif
     for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_xor_sync(0xffffffffffffffffull, value, offset);
+        value += __shfl_xor_sync(kWarpMask, value, offset);
     }
     return value;
 }
@@ -134,6 +144,18 @@ __global__ __launch_bounds__(kThreads) void fp8KvDecodeKernel(
     const int64_t begin = split * chunk;
     const int64_t end = begin + chunk < seq ? begin + chunk : seq;
     if (begin >= end) {
+        const int64_t row_index = static_cast<int64_t>(batch) * heads + head;
+        const int lane_bytes = lane * 4;
+        float* slot = partial + (row_index * splits + split) * kHeadWidth;
+#pragma unroll
+        for (int dim = 0; dim < kDimsPerLane; ++dim) {
+            slot[lane_bytes + dim] = 0.0f;
+        }
+        if (lane == 0) {
+            float* record = stats + (row_index * splits + split) * 2;
+            record[0] = -INFINITY;
+            record[1] = 0.0f;
+        }
         return;
     }
 
@@ -309,13 +331,19 @@ __global__ void fp8KvCombineKernel(const float* __restrict__ partial,
 
     float row_max = -INFINITY;
     for (int64_t split = 0; split < splits; ++split) {
-        row_max = fmaxf(row_max, stats[(row_index * splits + split) * 2]);
+        const float* record = stats + (row_index * splits + split) * 2;
+        if (record[1] > 0.0f) {
+            row_max = fmaxf(row_max, record[0]);
+        }
     }
 
     float numerator = 0.0f;
     float denominator = 0.0f;
     for (int64_t split = 0; split < splits; ++split) {
         const float* record = stats + (row_index * splits + split) * 2;
+        if (record[1] <= 0.0f) {
+            continue;
+        }
         const float weight = __expf(record[0] - row_max);
         numerator += weight * partial[(row_index * splits + split) * kHeadWidth +
                                       dim];
@@ -335,10 +363,16 @@ Tensor fp8KvAttention(const Tensor& query, const Tensor& key, const Tensor& valu
                  value.device().is_cuda() && k_scale.device().is_cuda() &&
                  v_scale.device().is_cuda(),
              "fp8 kv attention expects CUDA tensors");
+    TP_CHECK(key.device() == query.device() && value.device() == query.device() &&
+                 k_scale.device() == query.device() &&
+                 v_scale.device() == query.device(),
+             "fp8 kv attention expects all tensors on the same CUDA device");
     TP_CHECK(query.dtype() == DType::BFloat16 || query.dtype() == DType::Float16,
              "fp8 kv attention expects a half-precision query");
     TP_CHECK(key.dtype() == DType::Float8_e4m3fn && value.dtype() == DType::Float8_e4m3fn,
              "fp8 kv attention expects E4M3 caches");
+    TP_CHECK(k_scale.dtype() == DType::Float32 && v_scale.dtype() == DType::Float32,
+             "fp8 kv attention expects Float32 k_scale and v_scale");
     TP_CHECK(key.size(0) == query.size(0) && key.size(2) == value.size(2) &&
                  key.size(3) == value.size(3) && value.size(1) == key.size(1),
              "fp8 kv attention expects key and value of the same shape");
@@ -351,14 +385,21 @@ Tensor fp8KvAttention(const Tensor& query, const Tensor& key, const Tensor& valu
     TP_CHECK(queries == 1, "fp8 kv attention serves one query row per call");
     TP_CHECK(width == kHeadWidth, "fp8 kv attention serves a head width of 128");
     TP_CHECK(key.size(3) == kHeadWidth, "fp8 kv attention expects cache width 128");
-    TP_CHECK(heads == kv_heads * kGroup,
+    TP_CHECK(kv_heads >= 1 && heads == kv_heads * kGroup,
              "fp8 kv attention expects four query heads per cache head");
     TP_CHECK(seq >= 1, "fp8 kv attention expects a non-empty cache");
     TP_CHECK(k_scale.numel() == batches * kv_heads &&
                  v_scale.numel() == batches * kv_heads,
              "fp8 kv attention expects one scale per cache head");
-    TP_CHECK(query.is_contiguous() && key.is_contiguous() && value.is_contiguous(),
+    TP_CHECK(query.is_contiguous() && key.is_contiguous() && value.is_contiguous() &&
+                 k_scale.is_contiguous() && v_scale.is_contiguous(),
              "fp8 kv attention expects contiguous operands");
+
+    CUDAGuard device_guard(query.device().index());
+    if (batches == 0) {
+        return Tensor::empty({batches, heads, queries, width}, query.dtype(),
+                             query.device());
+    }
 
     const int64_t groups = batches * kv_heads;
     int64_t splits = (kTargetBlocks + groups - 1) / groups;
@@ -370,6 +411,9 @@ Tensor fp8KvAttention(const Tensor& query, const Tensor& key, const Tensor& valu
         splits = 1;
     }
     const int64_t chunk = (seq + splits - 1) / splits;
+    // Clamp splits to the actual number of non-empty chunks so no trailing
+    // split has begin >= seq.
+    splits = (seq + chunk - 1) / chunk;
 
     const float softmax_scale =
         scale > 0.0 ? static_cast<float>(scale)
@@ -383,7 +427,7 @@ Tensor fp8KvAttention(const Tensor& query, const Tensor& key, const Tensor& valu
                                query.device());
 
     const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(groups));
-    const cudaStream_t stream = getCurrentCUDAStream().stream();
+    const cudaStream_t stream = getCurrentCUDAStream(query.device().index()).stream();
     const uint8_t* key_ptr = static_cast<const uint8_t*>(key.data_ptr());
     const uint8_t* value_ptr = static_cast<const uint8_t*>(value.data_ptr());
     const float* k_scale_ptr = static_cast<const float*>(k_scale.data_ptr());

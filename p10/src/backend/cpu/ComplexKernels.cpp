@@ -1097,49 +1097,51 @@ bool try_angle_impl(const void* xv, void* real_out, int64_t n, int dt_i) {
 #endif
 }
 
+#ifdef TP_VECCPLX_SLEEF
+template <typename VecT, typename ScalarT>
+void sum_parallel(const ScalarT* x, int64_t n, double* re_out, double* im_out) {
+    const int nthreads = std::max(1, tensorplay::parallel::get_num_threads());
+    if (n <= kGrain || nthreads == 1 || tensorplay::parallel::in_parallel_region()) {
+        ScalarT r = ScalarT(0), i = ScalarT(0);
+        sum_core<VecT>(x, n, &r, &i);
+        *re_out = static_cast<double>(r);
+        *im_out = static_cast<double>(i);
+        return;
+    }
+    struct alignas(64) ThreadPartial {
+        double re = 0.0;
+        double im = 0.0;
+    };
+    std::vector<ThreadPartial> partials(static_cast<size_t>(nthreads));
+    tensorplay::parallel::parallel_for(0, n, kGrain, [&](int64_t b, int64_t e) {
+        ScalarT r = ScalarT(0), i = ScalarT(0);
+        sum_core<VecT>(x + 2 * b, e - b, &r, &i);
+        const int tid = tensorplay::parallel::get_thread_num();
+        partials[static_cast<size_t>(tid)].re += static_cast<double>(r);
+        partials[static_cast<size_t>(tid)].im += static_cast<double>(i);
+    });
+    double rr = 0.0, ri = 0.0;
+    for (const auto& p : partials) {
+        rr += p.re;
+        ri += p.im;
+    }
+    *re_out = rr;
+    *im_out = ri;
+}
+#endif
+
 bool try_sum_impl(const void* xv, int64_t n, int dt_i, double* re_out, double* im_out) {
     const DType dt = static_cast<DType>(dt_i);
 #ifdef TP_VECCPLX_SLEEF
     if (n <= 0) return false;
-    const int64_t nslots = (n + kGrain - 1) / kGrain;
 #ifdef TP_VECCPLX_AVX512
     if (avx512_available()) {
         if (dt == DType::ComplexFloat) {
-            const float* x = static_cast<const float*>(xv);
-            std::vector<float> pr(nslots, 0.f), pi(nslots, 0.f);
-            tensorplay::parallel::parallel_for(0, n, kGrain,
-                [&](int64_t b, int64_t e) {
-                    float r, i;
-                    sum_core<__m512>(x + 2 * b, e - b, &r, &i);
-                    pr[b / kGrain] = r;
-                    pi[b / kGrain] = i;
-                });
-            float rr = 0.f, ri = 0.f;
-            for (int64_t slot = 0; slot < nslots; ++slot) {
-                rr += pr[slot];
-                ri += pi[slot];
-            }
-            *re_out = rr;
-            *im_out = ri;
+            sum_parallel<__m512, float>(static_cast<const float*>(xv), n, re_out, im_out);
             return true;
         }
         if (dt == DType::ComplexDouble) {
-            const double* x = static_cast<const double*>(xv);
-            std::vector<double> pr(nslots, 0.), pi(nslots, 0.);
-            tensorplay::parallel::parallel_for(0, n, kGrain,
-                [&](int64_t b, int64_t e) {
-                    double r, i;
-                    sum_core<__m512d>(x + 2 * b, e - b, &r, &i);
-                    pr[b / kGrain] = r;
-                    pi[b / kGrain] = i;
-                });
-            double rr = 0., ri = 0.;
-            for (int64_t slot = 0; slot < nslots; ++slot) {
-                rr += pr[slot];
-                ri += pi[slot];
-            }
-            *re_out = rr;
-            *im_out = ri;
+            sum_parallel<__m512d, double>(static_cast<const double*>(xv), n, re_out, im_out);
             return true;
         }
         return false;
@@ -1147,29 +1149,11 @@ bool try_sum_impl(const void* xv, int64_t n, int dt_i, double* re_out, double* i
 #endif
     if (!avx2_available()) return false;
     if (dt == DType::ComplexFloat) {
-        const float* x = static_cast<const float*>(xv);
-        std::vector<float> pr(nslots, 0.f), pi(nslots, 0.f);
-        tensorplay::parallel::parallel_for(0, n, kGrain, [&](int64_t b, int64_t e) {
-            float r, i;
-            sum_core<__m256>(x + 2 * b, e - b, &r, &i);
-            pr[b / kGrain] = r; pi[b / kGrain] = i;
-        });
-        float rr = 0.f, ri = 0.f;
-        for (int64_t sI = 0; sI < nslots; ++sI) { rr += pr[sI]; ri += pi[sI]; }
-        *re_out = rr; *im_out = ri;
+        sum_parallel<__m256, float>(static_cast<const float*>(xv), n, re_out, im_out);
         return true;
     }
     if (dt == DType::ComplexDouble) {
-        const double* x = static_cast<const double*>(xv);
-        std::vector<double> pr(nslots, 0.), pi(nslots, 0.);
-        tensorplay::parallel::parallel_for(0, n, kGrain, [&](int64_t b, int64_t e) {
-            double r, i;
-            sum_core<__m256d>(x + 2 * b, e - b, &r, &i);
-            pr[b / kGrain] = r; pi[b / kGrain] = i;
-        });
-        double rr = 0., ri = 0.;
-        for (int64_t sI = 0; sI < nslots; ++sI) { rr += pr[sI]; ri += pi[sI]; }
-        *re_out = rr; *im_out = ri;
+        sum_parallel<__m256d, double>(static_cast<const double*>(xv), n, re_out, im_out);
         return true;
     }
     return false;

@@ -76,6 +76,7 @@ std::vector<uint8_t> waitOrThrow(
     int64_t timeout_ms) {
   const auto timeout = toTimeout(timeout_ms);
   if (timeout < std::chrono::milliseconds(0)) {
+    py::gil_scoped_release release;
     return store.get(key);
   }
   const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -125,7 +126,9 @@ void bindStores(py::module_& dist) {
   py::class_<Store, std::shared_ptr<Store>>(dist, "Store")
       .def("set",
            [](Store& store, const std::string& key, const py::bytes& v) {
-             store.set(key, toBytes(v));
+             auto data = toBytes(v);
+             py::gil_scoped_release release;
+             store.set(key, data);
            },
            py::arg("key"), py::arg("value"))
       .def("get",
@@ -137,6 +140,7 @@ void bindStores(py::module_& dist) {
            py::arg("key"), py::arg("timeout_ms") = -1)
       .def("add",
            [](Store& store, const std::string& key, int64_t amount) {
+             py::gil_scoped_release release;
              return store.add(key, amount);
            })
       .def("compare_and_swap",
@@ -144,24 +148,36 @@ void bindStores(py::module_& dist) {
               const std::string& key,
               const py::bytes& expected,
               const py::bytes& value) {
-             auto current =
-                 store.compareSet(key, toBytes(expected), toBytes(value));
+             auto expected_bytes = toBytes(expected);
+             auto value_bytes = toBytes(value);
+             std::vector<uint8_t> current;
+             {
+               py::gil_scoped_release release;
+               current = store.compareSet(key, expected_bytes, value_bytes);
+             }
              return py::make_tuple(
-                 current == toBytes(expected), fromBytes(current));
+                 current == expected_bytes, fromBytes(current));
            })
       .def("compare_set",
            [](Store& store,
               const std::string& key,
               const py::bytes& expected,
               const py::bytes& value) {
-             auto current =
-                 store.compareSet(key, toBytes(expected), toBytes(value));
-             return current == toBytes(expected) ? value : fromBytes(current);
+             auto expected_bytes = toBytes(expected);
+             auto value_bytes = toBytes(value);
+             std::vector<uint8_t> current;
+             {
+               py::gil_scoped_release release;
+               current = store.compareSet(key, expected_bytes, value_bytes);
+             }
+             return current == expected_bytes ? value : fromBytes(current);
            })
       .def("has", [](Store& store, const std::string& key) {
+        py::gil_scoped_release release;
         return store.check({key});
       })
       .def("delete_key", [](Store& store, const std::string& key) {
+        py::gil_scoped_release release;
         return store.deleteKey(key);
       })
       .def("wait",
@@ -178,7 +194,8 @@ void bindStores(py::module_& dist) {
              return done;
            },
            py::arg("keys"), py::arg("timeout_ms") = -1)
-      .def("num_keys", &Store::getNumKeys);
+      .def("num_keys", &Store::getNumKeys,
+           py::call_guard<py::gil_scoped_release>());
 
   py::class_<FileStore, std::shared_ptr<FileStore>, Store>(
       dist, "FileStore")
@@ -197,6 +214,7 @@ void bindStores(py::module_& dist) {
                       int port,
                       bool is_master,
                       int64_t timeout_ms) {
+            py::gil_scoped_release release;
             return std::make_shared<TCPStore>(
                 host,
                 static_cast<uint16_t>(port),

@@ -2343,6 +2343,30 @@ inline bool reduce_avx2_available() {
     return ok;
 }
 
+template <typename T, typename ChunkFn>
+static T product_real_parallel(const T* x, int64_t n, int64_t grain,
+                               ChunkFn chunk_fn) {
+    const int64_t nthreads =
+        std::max<int64_t>(1, tensorplay::parallel::get_num_threads());
+    if (n <= grain || nthreads == 1 || tensorplay::parallel::in_parallel_region()) {
+        return chunk_fn(x, 0, n);
+    }
+    struct alignas(64) ThreadPartial {
+        T value = T(1);
+    };
+    std::vector<ThreadPartial> partials(static_cast<size_t>(nthreads));
+    tensorplay::parallel::parallel_for(0, n, grain, [&](int64_t b, int64_t e) {
+        const size_t tid =
+            static_cast<size_t>(tensorplay::parallel::get_thread_num());
+        partials[tid].value *= chunk_fn(x, b, e);
+    });
+    T product = T(1);
+    for (const auto& p : partials) {
+        product *= p.value;
+    }
+    return product;
+}
+
 // The AVX2 tier of the product reduction: same shape as the AVX512 one,
 // for hosts whose lanes stop at 256 bits.  Small sizes answer serially —
 // the partials plumbing costs more than the walk itself.
@@ -2352,36 +2376,13 @@ static bool try_product_real_avx2(const void* xv, int64_t n, DType dt,
     constexpr int64_t kGrain = 32768;
     if (dt == DType::Float32) {
         const float* x = static_cast<const float*>(xv);
-        float product;
-        if (n < kGrain) {
-            product = product_f32_chunk_avx2(x, 0, n);
-        } else {
-            const int64_t nslots = (n + kGrain - 1) / kGrain;
-            std::vector<float> partials(nslots, 1.0f);
-            tensorplay::parallel::parallel_for(0, n, kGrain, [&](int64_t b, int64_t e) {
-                partials[b / kGrain] = product_f32_chunk_avx2(x, b, e);
-            });
-            product = 1.0f;
-            for (int64_t k = 0; k < nslots; ++k) product *= partials[k];
-        }
-        *out = static_cast<double>(product);
+        *out = static_cast<double>(
+            product_real_parallel(x, n, kGrain, product_f32_chunk_avx2));
         return true;
     }
     if (dt == DType::Float64) {
         const double* x = static_cast<const double*>(xv);
-        double product;
-        if (n < kGrain) {
-            product = product_f64_chunk_avx2(x, 0, n);
-        } else {
-            const int64_t nslots = (n + kGrain - 1) / kGrain;
-            std::vector<double> partials(nslots, 1.0);
-            tensorplay::parallel::parallel_for(0, n, kGrain, [&](int64_t b, int64_t e) {
-                partials[b / kGrain] = product_f64_chunk_avx2(x, b, e);
-            });
-            product = 1.0;
-            for (int64_t k = 0; k < nslots; ++k) product *= partials[k];
-        }
-        *out = product;
+        *out = product_real_parallel(x, n, kGrain, product_f64_chunk_avx2);
         return true;
     }
     return false;
@@ -2389,29 +2390,17 @@ static bool try_product_real_avx2(const void* xv, int64_t n, DType dt,
 
 static bool try_product_real_avx512(const void* xv, int64_t n, DType dt,
                                     double* out) {
-    if (!reduce_avx512_available() || n < 4096) return false;    constexpr int64_t kGrain = 32768;
+    if (!reduce_avx512_available() || n < 4096) return false;
+    constexpr int64_t kGrain = 32768;
     if (dt == DType::Float32) {
         const float* x = static_cast<const float*>(xv);
-        const int64_t nslots = (n + kGrain - 1) / kGrain;
-        std::vector<float> partials(nslots, 1.0f);
-        tensorplay::parallel::parallel_for(0, n, kGrain, [&](int64_t b, int64_t e) {
-            partials[b / kGrain] = product_f32_chunk_avx512(x, b, e);
-        });
-        float product = 1.0f;
-        for (int64_t k = 0; k < nslots; ++k) product *= partials[k];
-        *out = static_cast<double>(product);
+        *out = static_cast<double>(
+            product_real_parallel(x, n, kGrain, product_f32_chunk_avx512));
         return true;
     }
     if (dt == DType::Float64) {
         const double* x = static_cast<const double*>(xv);
-        const int64_t nslots = (n + kGrain - 1) / kGrain;
-        std::vector<double> partials(nslots, 1.0);
-        tensorplay::parallel::parallel_for(0, n, kGrain, [&](int64_t b, int64_t e) {
-            partials[b / kGrain] = product_f64_chunk_avx512(x, b, e);
-        });
-        double product = 1.0;
-        for (int64_t k = 0; k < nslots; ++k) product *= partials[k];
-        *out = product;
+        *out = product_real_parallel(x, n, kGrain, product_f64_chunk_avx512);
         return true;
     }
     return false;
@@ -4705,10 +4694,15 @@ double max_f64_chunk_avx2(const double* x, int64_t b, int64_t e, bool* has_nan) 
     int64_t i = b;
     for (; i + 8 <= e; i += 8) {
         const __m256d v0 = _mm256_loadu_pd(x + i);
+        const __m256d v1 = _mm256_loadu_pd(x + i + 4);
         nan_mask |= _mm256_movemask_pd(_mm256_cmp_pd(v0, v0, _CMP_UNORD_Q));
+        nan_mask |= _mm256_movemask_pd(_mm256_cmp_pd(v1, v1, _CMP_UNORD_Q));
         a0 = _mm256_max_pd(a0, _mm256_blendv_pd(
             _mm256_set1_pd(-std::numeric_limits<double>::infinity()), v0,
             _mm256_cmp_pd(v0, v0, _CMP_ORD_Q)));
+        a1 = _mm256_max_pd(a1, _mm256_blendv_pd(
+            _mm256_set1_pd(-std::numeric_limits<double>::infinity()), v1,
+            _mm256_cmp_pd(v1, v1, _CMP_ORD_Q)));
     }
     alignas(32) double lanes[4];
     _mm256_storeu_pd(lanes, _mm256_max_pd(a0, a1));
@@ -4727,6 +4721,41 @@ double max_f64_chunk_avx2(const double* x, int64_t b, int64_t e, bool* has_nan) 
     return best;
 }
 
+template <typename T, typename ChunkFn>
+static T max_real_parallel(const T* x, int64_t n, int64_t grain,
+                           ChunkFn chunk_fn, bool* has_nan) {
+    const int64_t nthreads =
+        std::max<int64_t>(1, tensorplay::parallel::get_num_threads());
+    if (n <= grain || nthreads == 1 || tensorplay::parallel::in_parallel_region()) {
+        return chunk_fn(x, 0, n, has_nan);
+    }
+    struct alignas(64) ThreadPartial {
+        T value = -std::numeric_limits<T>::infinity();
+        bool has_nan = false;
+    };
+    std::vector<ThreadPartial> partials(static_cast<size_t>(nthreads));
+    tensorplay::parallel::parallel_for(0, n, grain, [&](int64_t b, int64_t e) {
+        bool local_nan = false;
+        const T local_max = chunk_fn(x, b, e, &local_nan);
+        const size_t tid =
+            static_cast<size_t>(tensorplay::parallel::get_thread_num());
+        partials[tid].has_nan = partials[tid].has_nan || local_nan;
+        if (local_max > partials[tid].value) {
+            partials[tid].value = local_max;
+        }
+    });
+    T best = -std::numeric_limits<T>::infinity();
+    bool any_nan = false;
+    for (const auto& p : partials) {
+        any_nan = any_nan || p.has_nan;
+        if (p.value > best) {
+            best = p.value;
+        }
+    }
+    *has_nan = any_nan;
+    return best;
+}
+
 // The AVX2 tier of the max reduction: same shape and NaN semantics as the
 // AVX512 one, for hosts whose lanes stop at 256 bits.  Small sizes answer
 // serially — the partials plumbing costs more than the walk itself.
@@ -4734,43 +4763,15 @@ static bool try_max_real_avx2(const void* xv, int64_t n, DType dt,
                               double* out, bool* has_nan) {
     if (!reduce_avx2_available() || n < 512) return false;
     constexpr int64_t kGrain = 32768;
-    const int64_t nslots = (n + kGrain - 1) / kGrain;
     if (dt == DType::Float32) {
         const float* x = static_cast<const float*>(xv);
-        std::vector<float> part(nslots, -std::numeric_limits<float>::infinity());
-        std::vector<uint8_t> nan(nslots, 0);
-        tensorplay::parallel::parallel_for(0, n, kGrain, [&](int64_t b, int64_t e) {
-            bool local_nan = false;
-            part[b / kGrain] = max_f32_chunk_avx2(x, b, e, &local_nan);
-            nan[b / kGrain] = static_cast<uint8_t>(local_nan);
-        });
-        float best = part[0];
-        bool any_nan = nan[0] != 0;
-        for (int64_t k = 1; k < nslots; ++k) {
-            any_nan = any_nan || nan[k] != 0;
-            if (part[k] > best) best = part[k];
-        }
-        *out = static_cast<double>(best);
-        *has_nan = any_nan;
+        *out = static_cast<double>(
+            max_real_parallel(x, n, kGrain, max_f32_chunk_avx2, has_nan));
         return true;
     }
     if (dt == DType::Float64) {
         const double* x = static_cast<const double*>(xv);
-        std::vector<double> part(nslots, -std::numeric_limits<double>::infinity());
-        std::vector<uint8_t> nan(nslots, 0);
-        tensorplay::parallel::parallel_for(0, n, kGrain, [&](int64_t b, int64_t e) {
-            bool local_nan = false;
-            part[b / kGrain] = max_f64_chunk_avx2(x, b, e, &local_nan);
-            nan[b / kGrain] = static_cast<uint8_t>(local_nan);
-        });
-        double best = part[0];
-        bool any_nan = nan[0] != 0;
-        for (int64_t k = 1; k < nslots; ++k) {
-            any_nan = any_nan || nan[k] != 0;
-            if (part[k] > best) best = part[k];
-        }
-        *out = best;
-        *has_nan = any_nan;
+        *out = max_real_parallel(x, n, kGrain, max_f64_chunk_avx2, has_nan);
         return true;
     }
     return false;
@@ -4778,44 +4779,17 @@ static bool try_max_real_avx2(const void* xv, int64_t n, DType dt,
 
 static bool try_max_real_avx512(const void* xv, int64_t n, DType dt,
                                 double* out, bool* has_nan) {
-    if (!reduce_avx512_available() || n < 4096) return false;    constexpr int64_t kGrain = 32768;
-    const int64_t nslots = (n + kGrain - 1) / kGrain;
+    if (!reduce_avx512_available() || n < 4096) return false;
+    constexpr int64_t kGrain = 32768;
     if (dt == DType::Float32) {
         const float* x = static_cast<const float*>(xv);
-        std::vector<float> part(nslots, -std::numeric_limits<float>::infinity());
-        std::vector<uint8_t> nan(nslots, 0);
-        tensorplay::parallel::parallel_for(0, n, kGrain, [&](int64_t b, int64_t e) {
-            bool local_nan = false;
-            part[b / kGrain] = max_f32_chunk_avx512(x, b, e, &local_nan);
-            nan[b / kGrain] = static_cast<uint8_t>(local_nan);
-        });
-        float best = part[0];
-        bool any_nan = nan[0] != 0;
-        for (int64_t k = 1; k < nslots; ++k) {
-            any_nan = any_nan || nan[k] != 0;
-            if (part[k] > best) best = part[k];
-        }
-        *out = static_cast<double>(best);
-        *has_nan = any_nan;
+        *out = static_cast<double>(
+            max_real_parallel(x, n, kGrain, max_f32_chunk_avx512, has_nan));
         return true;
     }
     if (dt == DType::Float64) {
         const double* x = static_cast<const double*>(xv);
-        std::vector<double> part(nslots, -std::numeric_limits<double>::infinity());
-        std::vector<uint8_t> nan(nslots, 0);
-        tensorplay::parallel::parallel_for(0, n, kGrain, [&](int64_t b, int64_t e) {
-            bool local_nan = false;
-            part[b / kGrain] = max_f64_chunk_avx512(x, b, e, &local_nan);
-            nan[b / kGrain] = static_cast<uint8_t>(local_nan);
-        });
-        double best = part[0];
-        bool any_nan = nan[0] != 0;
-        for (int64_t k = 1; k < nslots; ++k) {
-            any_nan = any_nan || nan[k] != 0;
-            if (part[k] > best) best = part[k];
-        }
-        *out = best;
-        *has_nan = any_nan;
+        *out = max_real_parallel(x, n, kGrain, max_f64_chunk_avx512, has_nan);
         return true;
     }
     return false;
