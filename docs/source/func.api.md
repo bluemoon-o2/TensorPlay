@@ -33,8 +33,11 @@ and Jacobian-vector products directly; {func}`jacrev` and {func}`jacfwd`
 assemble full Jacobians with reverse- and forward-mode AD; {func}`hessian`
 composes the two into a Hessian; and {func}`linearize` evaluates a function
 once and returns its value together with a callable forward-mode
-linearization at that point. {func}`functionalize` removes mutations from a
-function, and {func}`rearrange` reshapes tensors by naming their axes.
+linearization at that point. {func}`functionalize` removes mutations (and optionally views with
+`remove="mutations_and_views"`) via a dispatch mode while preserving autograd,
+validating in-place broadcast shape and cross-kind dtype-cast rules, and
+composing cleanly with `vmap` and `grad`; and {func}`rearrange` reshapes
+tensors by naming their axes.
 
 {func}`chunk_vmap` is {func}`vmap` with the batch split into a fixed number
 of chunks — prefer `vmap(..., chunk_size=...)`, which bounds peak memory in

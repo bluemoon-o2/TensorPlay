@@ -358,8 +358,10 @@ used to share information between processes in the group as well as to
 initialize the distributed package in
 {func}`tensorplay.distributed.init_process_group` (by explicitly creating the store
 as an alternative to specifying `init_method`.) There are 3 choices for
-Key-Value Stores: {class}`~tensorplay.distributed.TCPStore`,
-{class}`~tensorplay.distributed.FileStore`, and {class}`~tensorplay.distributed.HashStore`.
+Key-Value Stores: {class}`~tensorplay.distributed.TCPStore` (supporting `0ms`
+infinite timeouts, mutex-free sends, and GIL release during blocking store
+operations), {class}`~tensorplay.distributed.FileStore`, and
+{class}`~tensorplay.distributed.HashStore`.
 
 ## Profiling Collective Communication
 

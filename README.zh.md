@@ -29,7 +29,7 @@
     <a href="https://github.com/bluemoon-o2/TensorPlay/actions/workflows/lint.yml"><img src="https://img.shields.io/github/actions/workflow/status/bluemoon-o2/TensorPlay/lint.yml?style=flat-square&label=lint&color=23347A&labelColor=11B5D1&logo=githubactions&logoColor=white" alt="Lint"></a>
     <!-- tp-stats:tests-badge:begin -->
     <a href="https://github.com/bluemoon-o2/TensorPlay/actions/workflows/trunk.yml">
-        <img src="https://img.shields.io/badge/tests-18751%20defined-23347A?style=flat-square&labelColor=11B5D1&logo=pytest&logoColor=white" alt="Tests">
+        <img src="https://img.shields.io/badge/tests-18804%20defined-23347A?style=flat-square&labelColor=11B5D1&logo=pytest&logoColor=white" alt="Tests">
     </a>
     <!-- tp-stats:tests-badge:end -->
     <a href="https://github.com/bluemoon-o2/TensorPlay/stargazers"><img src="https://img.shields.io/github/stars/bluemoon-o2/TensorPlay?style=flat-square&color=23347A&labelColor=11B5D1&logo=github&logoColor=white" alt="GitHub Stars"></a>
@@ -346,7 +346,7 @@ out = generate(model, (tp.arange(8) % model.vocab_size).unsqueeze(0), max_new_to
 
 ### 覆盖度与验证快照
 
-来自 [TensorPlay 与 Mega 生态技术白皮书](docs/whitepaper/main.pdf)（13 章 + 附录，`v1.5.0a0`）：dispatcher 在 CPU、CUDA 与 Vulkan 路径上开销均低于 1%；Vulkan 现已交付 **576** 条算子注册与 **302** 个 GLSL 计算着色器（25.7k 行）；Apple MPS 交付 **282** 条算子（38 个 `.mm` + 24 个 `.metal`）并在 CI 中维护性能底线（[`bench_mps_operator.py`](benchmark/bench_mps_operator.py)、[`mps-benchmark.yml`](.github/workflows/mps-benchmark.yml)）。CPU 融合回归指标较参考实现分别加速 **3.3×**（MSE 10k×64）、**2.8×**（MAE 10k×64）与 **26×**（Kendall tau-b, n=200）。pytest 套件共定义 <!-- tp-stats:tests-collected:begin -->18,751<!-- tp-stats:tests-collected:end --> 个测试函数。
+来自 [TensorPlay 与 Mega 生态技术白皮书](docs/whitepaper/main.pdf)（13 章 + 附录，`v1.5.0a0`）：dispatcher 在 CPU、CUDA 与 Vulkan 路径上开销均低于 1%；Vulkan 现已交付 **576** 条算子注册与 **302** 个 GLSL 计算着色器（25.7k 行）；Apple MPS 交付 **282** 条算子（38 个 `.mm` + 24 个 `.metal`）并在 CI 中维护性能底线（[`bench_mps_operator.py`](benchmark/bench_mps_operator.py)、[`mps-benchmark.yml`](.github/workflows/mps-benchmark.yml)）。CPU 融合回归指标较参考实现分别加速 **3.3×**（MSE 10k×64）、**2.8×**（MAE 10k×64）与 **26×**（Kendall tau-b, n=200）。pytest 套件共定义 <!-- tp-stats:tests-collected:begin -->18,804<!-- tp-stats:tests-collected:end --> 个测试函数。
 
 ## 核心架构与领域套件
 

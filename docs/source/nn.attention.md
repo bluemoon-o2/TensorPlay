@@ -16,8 +16,9 @@ On CUDA (`sm80+`), native CuTe FlashAttention forward and backward kernels
 cover fp16/bf16 head dimensions `D=32..256`, GQA, packed variable-length
 `cu_seqlens`, paged KV caches with arbitrary `page_size` and `seqused_k`,
 sliding-window attention, ALiBi slopes, logit softcapping (`softcap`),
-dropout, top-left/bottom-right causal diagonals, and zero-copy fused `dQKV`
-backward output.
+exact-mask `dropout_p > 0` backward (including finite all-masked row handling),
+rectangular top-left/bottom-right causal diagonals, FP8 KV attention, and
+zero-copy fused `dQKV` backward output.
 
 `scaled_dot_product_attention` routes each call to one of a small set of kernels — the
 math fallback, flash attention, or memory-efficient attention. Which one is eligible

@@ -59,7 +59,9 @@ two record streams describe one graph.
 - {func}`~tensorplay.distributed.autograd.backward` runs the backward pass
   rooted at the given tensors. Every worker that recorded operations under
   the context participates: each sends its local gradients to wherever they
-  are needed, following the recorded send/recv edges between workers.
+  are needed, following the recorded send/recv edges between workers, while
+  capturing leaf gradients into the distributed context without racing on or
+  overwriting live `.grad` attributes or installing spurious local hooks.
   Pass `retain_graph=True` to keep the recorded graph for a second
   backward.
 - {func}`~tensorplay.distributed.autograd.get_gradients` returns the mapping

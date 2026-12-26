@@ -36,13 +36,15 @@ evaluation hook (`_PyInterpreterState_SetEvalFrameFunc`) with per-code-object
       out = helper_b(helper_a(x))
   ```
 
-* **Sourceless `exec()` support & `PyDict_Watch` guards**: Dynamically
-  generated functions (`exec(...)`) are intercepted and compiled without source
-  files.  Global dictionaries, `nn.Module` state dictionaries (`__dict__`,
-  `_modules`, `_parameters`, `_buffers`), closure cells, `module.training`, and
-  scalar arguments are guarded in C++ via CPython 3.12+ `PyDict_Watch` (1-ns
-  atomic version checks) so mutations trigger automatic invalidation and
-  recompilation.
+* **Sourceless `exec()` support & recursive `PyDict_Watch` guards**:
+  Dynamically generated functions (`exec(...)`) are intercepted and compiled
+  without source files.  Global dictionaries, `nn.Module` state dictionaries
+  (`__dict__`, `_modules`, `_parameters`, `_buffers`), nested plain dicts,
+  closure cells, `module.training`, and scalar arguments are guarded in C++
+  via CPython 3.12+ `PyDict_Watch` (1-ns atomic version checks); unwatchable
+  mutable containers (`list`, `set`, `dict` subclasses, slotted mutable
+  objects) fall back cleanly to Python state snapshots so in-place mutations
+  never reuse stale compiled artifacts.
 * `tensorplay.compiler.reset()` clears both wrapper caches and all PEP 523 code
   entries in $O(1)$ via an atomic reset epoch.
 
@@ -137,9 +139,11 @@ region.
 
 Regions compiled with STAX or an AOT autograd backend support reverse-mode
 first-order gradients and compiled second-order gradients (`create_graph=True`
-/ double backward) across supported operators.  For higher-order derivatives
-beyond second order or operators without double-backward lowering, run the
-function eagerly without compilation.
+/ double backward) across supported operators — including graphs with mixed
+non-grad/unused/used inputs and mixed differentiable/non-differentiable
+multi-outputs, with guard validation against in-place tensor metadata
+mutations.  For higher-order derivatives beyond second order or operators
+without double-backward lowering, run the function eagerly without compilation.
 
 ## Classes
 

@@ -185,7 +185,10 @@ Verified compositions of the transforms with each other:
 | `vmap(grad(f))`, differentiable argument shared via `in_dims=None` | works — per-sample gradients |
 | `vmap(vmap(f))` | works — two independent batch dimensions |
 | `grad(vmap(f))` | works |
+| `vmap(functionalize(f))` & `functionalize(vmap(f))` | works — CPU and CUDA (`remove="mutations"` & `"mutations_and_views"`) |
+| `vmap(vmap(functionalize(f)))` & `grad(vmap(vmap(functionalize(f))))` | works — nested batch-safe view/scatter functionalization |
 | `hessian(f)` (forward-over-reverse on multi-argument functions) | works on CPU and CUDA |
+| `jacrev(jacfwd(jacrev(f)))` (3rd-order mixed AD through view/reshape/permute) | works on CPU and CUDA |
 
 ## Norm layers
 

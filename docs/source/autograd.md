@@ -20,9 +20,12 @@
 ## Forward-mode Automatic Differentiation
 
 TensorPlay supports nested multi-level forward-mode AD (LIFO dual levels)
-across **302** forward-derivative operator rules (`config/derivatives.yaml`)
-and custom {class}`~tensorplay.autograd.function.Function` subclasses
-overriding `jvp(ctx, *grad_inputs)`.
+across **302** forward-derivative operator rules (`config/derivatives.yaml`),
+preserving tangent grad edges across view/reshape/movedim/permute operations
+for higher-order mixed differentiation (such as 3rd-order
+`jacrev(jacfwd(jacrev))`), as well as custom
+{class}`~tensorplay.autograd.function.Function` subclasses overriding
+`jvp(ctx, *grad_inputs)`.
 
 ```{eval-rst}
 .. autosummary::

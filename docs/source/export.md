@@ -3,6 +3,8 @@
 `tensorplay.export` captures a standalone, sound computation graph
 ({class}`~tensorplay.export.ExportedProgram`) with explicit input/output
 signatures and symbolic shape constraints ({class}`~tensorplay.export.Dim`),
+provides multi-topology {func}`~tensorplay.export.unflatten` reconstruction
+and a **635-operator** {func}`~tensorplay.export.default_decompositions` table,
 and standardizes serialization and ahead-of-time deployment on the **`.play`
 v2** executable archive format.
 

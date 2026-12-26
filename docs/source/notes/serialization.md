@@ -342,14 +342,18 @@ but got <class 'numpy.dtypes.Float32DType'>
 
 This can be allowlisted via `{add_}safe_globals([np.dtypes.Float32DType])`.
 
-#### Forcing the restricted set
+#### Restricted vs. full unpickling (`weights_only`)
 
-`tensorplay.load` always restricts unpickling to registered data types. The
-`weights_only` argument is therefore not a way to unlock executable object
-loading: passing `weights_only=False` emits a `UserWarning` and the restricted
-set still applies. There is no environment variable that relaxes it — every
-`tensorplay.load` callsite in a process behaves the same way, and the allowlist
-is the only lever. Widen it with `{add_}safe_globals`.
+`tensorplay.load` defaults to `weights_only=True`, running a hardened
+bytecode-level restricted opcode interpreter (`WeightsOnlyUnpickler`) that
+validates every opcode and `BUILD` step against the allowlist without
+executing arbitrary callables. Passing `weights_only=False` opts into full
+unpickling (`_FullUnpickler`) as a trusted escape hatch for legacy checkpoints
+containing custom objects and emits a `UserWarning` because arbitrary code
+execution protection is disabled. When loading with `mmap=True`, mapped storage
+handles — including FP8 storages — retain buffer keepalives for the lifetime
+of the loaded tensors. Widen the safe path without opting out via
+`{add_}safe_globals`.
 
 (utility functions)=
 

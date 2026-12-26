@@ -74,10 +74,14 @@ counters, reset with the corresponding `reset_peak_*` /
 `reset_accumulated_*` functions.
 :::
 
-A per-process cap can be declared with
-{func}`tensorplay.cuda.set_per_process_memory_fraction`; in this build the
-fraction is recorded for API compatibility but not enforced by the
-allocator, so treat it as documentation for tooling rather than a limit.
+A per-process cap can be enforced with
+{func}`tensorplay.cuda.set_per_process_memory_fraction` (or via
+`TP_CUDA_ALLOC_CONF="per_process_memory_fraction:..."`). Both the default
+caching allocator (featuring per-device locking, same-stream fast-path reuse,
+event pools, VMM `expandable_segments`, and OOM cache reclamation) and the
+`cudaMallocAsync` backend (`TP_CUDA_ALLOC_CONF="backend:cudaMallocAsync"`,
+supporting `memory_snapshot`, memory history recording, and
+`garbage_collection_threshold`) enforce the configured limit.
 
 ## Asynchronous execution
 

@@ -29,7 +29,7 @@
     <a href="https://github.com/bluemoon-o2/TensorPlay/actions/workflows/lint.yml"><img src="https://img.shields.io/github/actions/workflow/status/bluemoon-o2/TensorPlay/lint.yml?style=flat-square&label=lint&color=23347A&labelColor=11B5D1&logo=githubactions&logoColor=white" alt="Lint"></a>
     <!-- tp-stats:tests-badge:begin -->
     <a href="https://github.com/bluemoon-o2/TensorPlay/actions/workflows/trunk.yml">
-        <img src="https://img.shields.io/badge/tests-18751%20defined-23347A?style=flat-square&labelColor=11B5D1&logo=pytest&logoColor=white" alt="Tests">
+        <img src="https://img.shields.io/badge/tests-18804%20defined-23347A?style=flat-square&labelColor=11B5D1&logo=pytest&logoColor=white" alt="Tests">
     </a>
     <!-- tp-stats:tests-badge:end -->
     <a href="https://github.com/bluemoon-o2/TensorPlay/stargazers"><img src="https://img.shields.io/github/stars/bluemoon-o2/TensorPlay?style=flat-square&color=23347A&labelColor=11B5D1&logo=github&logoColor=white" alt="GitHub Stars"></a>
@@ -346,7 +346,7 @@ Full MetaX blueprint, roofline charts, and build guide: [**docs/metax.md**](docs
 
 ### Coverage & Verification Snapshot
 
-From the [TensorPlay & Mega White Paper](docs/whitepaper/main.pdf) (13 chapters + appendix, `v1.5.0a0`): dispatcher adds sub-1% overhead across CPU, CUDA, and Vulkan; Vulkan now ships **576** registered ops across **302** GLSL shaders (25.7k lines); Apple MPS ships **282** ops across 38 `.mm` + 24 `.metal` kernels with CI regression floors ([`bench_mps_operator.py`](benchmark/bench_mps_operator.py), [`mps-benchmark.yml`](.github/workflows/mps-benchmark.yml)). Fused CPU regression metrics beat reference baselines by **3.3×** (MSE 10k×64), **2.8×** (MAE 10k×64), and **26×** (Kendall tau-b, n=200). The pytest suite defines <!-- tp-stats:tests-collected:begin -->18,751<!-- tp-stats:tests-collected:end --> test functions.
+From the [TensorPlay & Mega White Paper](docs/whitepaper/main.pdf) (13 chapters + appendix, `v1.5.0a0`): dispatcher adds sub-1% overhead across CPU, CUDA, and Vulkan; Vulkan now ships **576** registered ops across **302** GLSL shaders (25.7k lines); Apple MPS ships **282** ops across 38 `.mm` + 24 `.metal` kernels with CI regression floors ([`bench_mps_operator.py`](benchmark/bench_mps_operator.py), [`mps-benchmark.yml`](.github/workflows/mps-benchmark.yml)). Fused CPU regression metrics beat reference baselines by **3.3×** (MSE 10k×64), **2.8×** (MAE 10k×64), and **26×** (Kendall tau-b, n=200). The pytest suite defines <!-- tp-stats:tests-collected:begin -->18,804<!-- tp-stats:tests-collected:end --> test functions.
 
 ## Architecture & Domain Stacks
 
