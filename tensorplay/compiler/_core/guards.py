@@ -444,7 +444,11 @@ def build_fast_frame_guard(
         return None
     import types
     import tensorplay
-    from .api import _loaded_global_names_of_code
+    from .api import (
+        _constant_attribute_names,
+        _constant_attribute_names_of_type,
+        _loaded_global_names_of_code,
+    )
 
     ev = _CGuardEvaluator(len(args), grad_mode)
     for idx, val in enumerate(args):
@@ -484,42 +488,140 @@ def build_fast_frame_guard(
         modules = list(model.modules())
 
     watched_dicts: set[int] = set()
+    watched_modules: set[int] = {id(m) for m in modules}
 
     def _watch_dict(d: Any) -> bool:
         if not isinstance(d, dict):
             return True
+        if type(d) is not dict:
+            return False
         did = id(d)
         if did in watched_dicts:
             return True
         watched_dicts.add(did)
         return bool(ev.add_dict_version_guard(d))
 
-    def _is_watchable_user_object(val: Any) -> bool:
-        if val is None or isinstance(
-            val,
-            (
-                bool,
-                int,
-                float,
-                str,
-                bytes,
-                complex,
-                list,
-                tuple,
-                dict,
-                set,
-                frozenset,
-                type,
-                types.ModuleType,
-                types.FunctionType,
-                types.MethodType,
-                types.BuiltinFunctionType,
-                tensorplay.Tensor,
-                tensorplay.nn.Module,
-            ),
-        ):
+    _max_watch_depth = 8
+    _max_watch_nodes = 256
+    _seen_values: set[int] = set()
+    _visited_nodes = [0]
+
+    _extra_leaf_types = tuple(
+        t
+        for t in (
+            getattr(tensorplay, "dtype", None),
+            getattr(tensorplay, "device", None),
+            getattr(tensorplay, "layout", None),
+            getattr(tensorplay, "memory_format", None),
+        )
+        if isinstance(t, type)
+    )
+    _immutable_leaf_types = (
+        bool,
+        int,
+        float,
+        str,
+        bytes,
+        complex,
+        range,
+        slice,
+        type,
+        staticmethod,
+        classmethod,
+        property,
+        types.ModuleType,
+        types.FunctionType,
+        types.MethodType,
+        types.BuiltinFunctionType,
+        types.BuiltinMethodType,
+        types.WrapperDescriptorType,
+        types.MethodWrapperType,
+        types.MethodDescriptorType,
+        types.GetSetDescriptorType,
+        types.MemberDescriptorType,
+        types.CodeType,
+        tensorplay.Tensor,
+    ) + _extra_leaf_types
+
+    def _has_mutable_slots(obj: Any) -> bool:
+        for cls in type(obj).__mro__:
+            slots = cls.__dict__.get("__slots__")
+            if not slots:
+                continue
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if slot not in ("__dict__", "__weakref__"):
+                    return True
+        return False
+
+    def _watch_value(val: Any, depth: int = 0) -> bool:
+        if val is None or val is Ellipsis or val is NotImplemented:
+            return True
+        if isinstance(val, tensorplay.nn.Module):
+            return id(val) in watched_modules
+        if isinstance(val, _immutable_leaf_types):
+            return True
+        if depth >= _max_watch_depth:
             return False
-        return isinstance(getattr(val, "__dict__", None), dict)
+        oid = id(val)
+        if oid in _seen_values:
+            return True
+        _visited_nodes[0] += 1
+        if _visited_nodes[0] > _max_watch_nodes:
+            return False
+        _seen_values.add(oid)
+
+        # Plain dicts are watched via CPython PyDict_Watch (1-ns version
+        # compare), and their keys/values are walked recursively so nested
+        # mutable containers are either watched too or fall back cleanly to
+        # the Python guard evaluator.
+        if type(val) is dict:
+            if not _watch_dict(val):
+                return False
+            for k, v in val.items():
+                if not _watch_value(k, depth + 1):
+                    return False
+                if not _watch_value(v, depth + 1):
+                    return False
+            return True
+
+        # Immutable sequence/set containers can still hold mutable elements
+        # (e.g. ([2.0],) or ({"scale": 2.0},)); validate every element.
+        if type(val) is tuple or type(val) is frozenset:
+            for item in val:
+                if not _watch_value(item, depth + 1):
+                    return False
+            return True
+
+        # Tuple subclasses without instance dicts or mutable slots (such as
+        # namedtuple or Size) are immutable over their elements.
+        if isinstance(val, tuple):
+            if getattr(val, "__dict__", None) is not None or _has_mutable_slots(val):
+                return False
+            for item in val:
+                if not _watch_value(item, depth + 1):
+                    return False
+            return True
+
+        # Lists, sets, bytearrays, memoryviews, and dict subclasses have no
+        # C++ version watch hook: bail out to Python state guards.
+        if isinstance(val, (list, set, bytearray, memoryview, dict)):
+            return False
+
+        # Plain Python objects with a watchable __dict__ and no mutable
+        # __slots__ are watched via PyDict_Watch on __dict__ plus recursive
+        # validation of all stored attribute values.
+        obj_dict = getattr(val, "__dict__", None)
+        if type(obj_dict) is dict and not _has_mutable_slots(val):
+            if not _watch_dict(obj_dict):
+                return False
+            for v in obj_dict.values():
+                if not _watch_value(v, depth + 1):
+                    return False
+            return True
+
+        return False
 
     for fn in functions:
         if not isinstance(fn, types.FunctionType):
@@ -529,25 +631,23 @@ def build_fast_frame_guard(
             if not _watch_dict(fn.__globals__):
                 return None
             for gname in loaded_globals:
-                gval = fn.__globals__.get(gname)
-                if _is_watchable_user_object(gval):
-                    if not _watch_dict(gval.__dict__):
+                if gname in fn.__globals__:
+                    if not _watch_value(fn.__globals__[gname]):
                         return None
         for cell in fn.__closure__ or ():
             try:
                 val = cell.cell_contents
             except ValueError:
                 return None
-            # Mutable side-effect sinks (lists/dicts/sets/objects) are guarded
-            # by object identity; scalars/immutables by exact value equality.
+            # Guard cell rebinding (identity for containers/objects, exact
+            # equality for scalars) and watch/validate nested container values.
             identity_only = not (
                 val is None or isinstance(val, (bool, int, float, str))
             )
             if not ev.add_cell_guard(cell, identity_only=identity_only):
                 return None
-            if _is_watchable_user_object(val):
-                if not _watch_dict(val.__dict__):
-                    return None
+            if not _watch_value(val):
+                return None
 
     if modules:
         from tensorplay.nn.modules.module import _module_hook_epoch
@@ -555,7 +655,8 @@ def build_fast_frame_guard(
             return None
 
     for mod in modules:
-        if not _watch_dict(getattr(mod, "__dict__", None)):
+        mod_dict = getattr(mod, "__dict__", None)
+        if not _watch_dict(mod_dict):
             return None
         if not _watch_dict(getattr(mod, "_modules", None)):
             return None
@@ -566,6 +667,19 @@ def build_fast_frame_guard(
         if hasattr(mod, "training"):
             if not ev.add_attr_guard(mod, "training", identity_only=True):
                 return None
+        if type(mod_dict) is dict:
+            if mod_dict.get("forward") is not None:
+                attr_names = _constant_attribute_names(type(mod), mod.forward)
+            else:
+                attr_names = _constant_attribute_names_of_type(type(mod))
+            for attr_name in attr_names:
+                if attr_name in mod_dict:
+                    if not _watch_value(mod_dict[attr_name]):
+                        return None
+                else:
+                    cls_val = getattr(type(mod), attr_name, None)
+                    if cls_val is not None and not _watch_value(cls_val):
+                        return None
 
     return ev
 

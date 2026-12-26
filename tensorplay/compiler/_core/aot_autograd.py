@@ -142,9 +142,17 @@ def _hold_arguments(values: Sequence[Any]) -> tuple[Any, ...]:
     return tuple(_hold_value(value) for value in values)
 
 
-def _hold_value(value: Any) -> tuple[Any, Any]:
+def _hold_value(value: Any) -> tuple[Any, ...]:
     if isinstance(value, tensorplay.Tensor):
-        return (_WEAK_SLOT, weakref.ref(value))
+        return (
+            _WEAK_SLOT,
+            weakref.ref(value),
+            tuple(value.shape),
+            tuple(value.stride()),
+            value.dtype,
+            value.device,
+            value.requires_grad,
+        )
     if isinstance(value, list):
         return ("list", tuple(_hold_value(item) for item in value))
     if isinstance(value, tuple):
@@ -154,10 +162,17 @@ def _hold_value(value: Any) -> tuple[Any, Any]:
     return ("value", value)
 
 
-def _hold_matches(held: tuple[Any, Any], value: Any) -> bool:
+def _hold_matches(held: tuple[Any, ...], value: Any) -> bool:
     kind = held[0]
     if kind is _WEAK_SLOT:
-        return held[1]() is value
+        return (
+            held[1]() is value
+            and tuple(value.shape) == held[2]
+            and tuple(value.stride()) == held[3]
+            and value.dtype == held[4]
+            and value.device == held[5]
+            and value.requires_grad == held[6]
+        )
     if kind == "list":
         return (
             type(value) is list
@@ -1121,15 +1136,26 @@ def aot_function(
                     )
                     eager_outputs = fn(*eager_call_args)
                     eager_flat_out, _ = flatten_output(eager_outputs)
-                    eager_diff_outputs = [
-                        output
-                        for output, differentiable in zip(
-                            eager_flat_out, diff_out_mask
+                    eager_diff_pairs = [
+                        (output, grad)
+                        for output, grad in zip(
+                            (
+                                out
+                                for out, differentiable in zip(
+                                    eager_flat_out, diff_out_mask
+                                )
+                                if differentiable
+                            ),
+                            diff_grads,
                         )
-                        if differentiable
-                        and _is_tensor(output)
-                        and output.requires_grad
+                        if _is_tensor(output) and output.requires_grad
                     ]
+                    eager_diff_outputs = [
+                        output for output, _ in eager_diff_pairs
+                    ]
+                    eager_diff_grads = tuple(
+                        grad for _, grad in eager_diff_pairs
+                    )
                     target_positions = [
                         index
                         for index, (needed, primal) in enumerate(
@@ -1144,19 +1170,18 @@ def aot_function(
                         computed = tensorplay.autograd.grad(
                             eager_diff_outputs,
                             target_primals,
-                            tuple(diff_grads),
+                            eager_diff_grads,
                             allow_unused=True,
                             create_graph=True,
                         )
                     else:
                         computed = (None,) * len(target_primals)
                 computed_by_position = dict(zip(target_positions, computed))
+                reached_iter = iter(grad_reached)
                 reached_positions = [
                     index
-                    for index, (needed, reached) in enumerate(
-                        zip(grad_mask, grad_reached)
-                    )
-                    if needed and reached
+                    for index, needed in enumerate(grad_mask)
+                    if needed and next(reached_iter)
                 ]
                 grads = iter(
                     [
@@ -1489,9 +1514,11 @@ def aot_module_simplified(
                     return replay_steady(full)
                 return self._compiled(*full)
             full = tuple(state) + tuple(bound)
-            self._cached_state = state
-            self._cached_arguments = _hold_arguments(bound)
-            return self._compiled(*full)
+            result = self._compiled(*full)
+            if self._guard_fn is None:
+                self._cached_state = state
+                self._cached_arguments = _hold_arguments(bound)
+            return result
 
         def __getattr__(self, name: str) -> Any:
             return getattr(self._compiled, name)
@@ -1512,9 +1539,11 @@ def aot_module_simplified(
             if guard is None:
                 return True
             full = tuple(state) + tuple(bound)
-            self._cached_state = state
-            self._cached_arguments = _hold_arguments(bound)
-            return guard(*full)
+            ok = bool(guard(*full))
+            if ok:
+                self._cached_state = state
+                self._cached_arguments = _hold_arguments(bound)
+            return ok
 
     return _AotForward(compiled, module, read_state, _bind_graph_inputs)
 
