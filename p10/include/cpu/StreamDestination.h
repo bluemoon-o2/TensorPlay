@@ -18,7 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
 
@@ -26,13 +26,15 @@ namespace tensorplay {
 namespace cpu {
 namespace streamdst {
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
 // One block of eight single-precision answers, laid either through the cache
 // or past it.  The streamed form writes a whole block and asks that its
 // address begin on one, which is what the walk's leading step of one element
 // at a time is for.
 template <bool Stream>
+#if defined(__GNUC__) || defined(__clang__)
 __attribute__((target("avx2"), always_inline))
+#endif
 inline void lay_f32_block(float* at, const __m256 answer) {
     if constexpr (Stream) {
         _mm256_stream_ps(at, answer);
@@ -48,6 +50,7 @@ inline void lay_f32_block(float* at, const __m256 answer) {
 inline int64_t last_level_bytes() {
     static const int64_t bytes = []() -> int64_t {
         int64_t size = 0;
+#if defined(__linux__)
         if (std::FILE* file = std::fopen(
                 "/sys/devices/system/cpu/cpu0/cache/index3/size", "re")) {
             char text[32] = {};
@@ -67,6 +70,7 @@ inline int64_t last_level_bytes() {
             }
             std::fclose(file);
         }
+#endif
         return size;
     }();
     return bytes;
@@ -76,6 +80,7 @@ inline int64_t last_level_bytes_per_core() {
     static const int64_t bytes = []() -> int64_t {
         const int64_t size = last_level_bytes();
         int64_t sharing = 0;
+#if defined(__linux__)
         if (std::FILE* file = std::fopen(
                 "/sys/devices/system/cpu/cpu0/cache/index3/shared_cpu_list",
                 "re")) {
@@ -104,6 +109,7 @@ inline int64_t last_level_bytes_per_core() {
             }
             std::fclose(file);
         }
+#endif
         if (size <= 0 || sharing <= 0) {
             return 1 << 20;
         }
@@ -147,9 +153,13 @@ inline bool ternary_works_past_cache(int64_t n, const T* result, const T* self,
     if (bytes <= 0) {
         return false;
     }
+    const int64_t llc = last_level_bytes();
+    if (llc <= 0) {
+        return false;
+    }
     const int64_t team = parallel::get_num_threads();
     if (bytes <= last_level_bytes_per_core() * team &&
-        bytes * 2 <= last_level_bytes()) {
+        bytes * 2 <= llc) {
         return false;
     }
     return ranges_apart(result, self, bytes) &&
