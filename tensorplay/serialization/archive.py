@@ -309,9 +309,15 @@ class _PendingStorageValue:
 def _rebuild_tensor_v3(storage, storage_offset, size, stride, requires_grad,
                        backward_hooks, dtype, metadata=None):
     flat = storage.materialize()
+    keepalive = getattr(flat, "_serialization_keepalive", None)
     dtype_name = _dtype_name_from_dtype(dtype)
     if getattr(storage, "dtype_name", dtype_name) != dtype_name:
         flat = flat.view(_tp_dtype(dtype_name))
+        if keepalive is not None:
+            try:
+                flat._serialization_keepalive = keepalive
+            except (AttributeError, TypeError):
+                pass
     return _rebuild_tensor_v2(
         _PendingStorageValue(flat),
         storage_offset,
@@ -356,14 +362,34 @@ _rebuild_parameter._tp_backend_ref = ("torch.nn.parameter", "_rebuild_parameter"
 def _rebuild_parameter_with_state(data, requires_grad, backward_hooks, state):
     parameter = _rebuild_parameter(data, requires_grad, backward_hooks)
     if state and hasattr(parameter, "__dict__"):
+        def _safe_update(mapping):
+            if not isinstance(mapping, dict):
+                raise pickle.UnpicklingError(
+                    f"Expected dict state for Parameter rebuild, got {type(mapping)!r}"
+                )
+            for key in mapping:
+                if type(key) is not str:
+                    raise pickle.UnpicklingError(
+                        f"Refusing non-string attribute key {key!r} in Parameter state"
+                    )
+                if key.startswith("__") and key.endswith("__"):
+                    raise pickle.UnpicklingError(
+                        f"Refusing to overwrite dunder attribute {key!r} in Parameter state"
+                    )
+            parameter.__dict__.update(mapping)
+
         if isinstance(state, tuple) and len(state) == 2:
             dictionary, slots = state
-            if isinstance(dictionary, dict):
-                parameter.__dict__.update(dictionary)
-            if isinstance(slots, dict):
-                parameter.__dict__.update(slots)
+            if dictionary:
+                _safe_update(dictionary)
+            if slots:
+                _safe_update(slots)
         elif isinstance(state, dict):
-            parameter.__dict__.update(state)
+            _safe_update(state)
+        else:
+            raise pickle.UnpicklingError(
+                f"Expected dict or 2-tuple state for Parameter rebuild, got {type(state)!r}"
+            )
     return parameter
 
 
@@ -463,12 +489,39 @@ def _make_global_resolver():
             "bytearray", "complex", "frozenset", "set", "slice"
         }:
             return getattr(__import__("builtins"), name)
-        if module == "copyreg" and name in {"_reconstructor", "__newobj__"}:
-            return getattr(copyreg, name)
+        if module == "copyreg" and name == "__newobj__":
+            return copyreg.__newobj__
+        if module == "copyreg" and name == "_reconstructor":
+            def _safe_reconstructor(cls, base, state):
+                if (
+                    not isinstance(cls, type)
+                    or not isinstance(base, type)
+                    or issubclass(cls, type)
+                    or not issubclass(cls, base)
+                ):
+                    raise pickle.UnpicklingError(
+                        "copyreg._reconstructor requires non-metaclass subtype arguments"
+                    )
+                if base not in (
+                    object,
+                    tuple,
+                    list,
+                    dict,
+                    OrderedDict,
+                    tp.Tensor,
+                    getattr(tp.nn, "Parameter", tp.Tensor),
+                ):
+                    raise pickle.UnpicklingError(
+                        f"Disallowed base class {base!r} in copyreg._reconstructor"
+                    )
+                return copyreg._reconstructor(cls, base, state)
+
+            return _safe_reconstructor
         if module == "numpy" and name == "dtype":
             return np.dtype
         if module in {"numpy.core.multiarray", "numpy._core.multiarray"} and name == "_reconstruct":
-            return np.core.multiarray._reconstruct
+            np_core = getattr(np, "_core", None) or np.core
+            return np_core.multiarray._reconstruct
         if module in {"numpy", "numpy.dtypes"} and name.startswith("unsignedinteger"):
             return None
         return None
@@ -546,6 +599,12 @@ class _KeepAliveTuple(tuple):
 
 
 def _attach_keepalive(value, owner):
+    if isinstance(value, tp.Tensor):
+        try:
+            value._serialization_keepalive = owner
+        except (AttributeError, TypeError):
+            pass
+        return value
     if isinstance(value, OrderedDict):
         result = _KeepAliveDict(value)
         result._serialization_keepalive = owner
@@ -886,7 +945,7 @@ def _read_magic_number_stream(
     # Storage payloads follow the pickle stream, consumed in the order of the
     stored_keys = _make_unpickler(
         fileobj, persistent_load=lambda saved_id: None,
-        resolve_global=trivial_resolver, weights_only=False,
+        resolve_global=trivial_resolver, weights_only=weights_only,
         **load_args,
     ).load()
 

@@ -66,10 +66,31 @@ class VMMPrefixCache:
         self.requests = 0
         cache.set_page_evictor(self.evict)
         if hasattr(cache, "register_reset_callback"):
-            cache.register_reset_callback(self.clear)
+            cache.register_reset_callback(self._on_cache_reset)
+
+    def _on_cache_reset(self) -> None:
+        """Drop tracked radix nodes after the backing cache resets its layers."""
+        for node in self._nodes:
+            node.parent = None
+            node.children.clear()
+            node.pages.clear()
+        self._root = _RadixNode(None, ())
+        self._nodes.clear()
 
     def clear(self) -> None:
-        """Drop all tracked prefix radix nodes (e.g. when the backing cache resets)."""
+        """Drop all tracked prefix radix nodes and release any live page refs."""
+        if self.cache.is_suspended:
+            raise RuntimeError(
+                "VMMPagedCache is suspended; call resume() before clear"
+            )
+        live_layers = set(self.cache.populated_layers())
+        for node in self._nodes:
+            for layer, page in node.pages.items():
+                if layer in live_layers:
+                    self.cache.release_page(page, layer)
+            node.parent = None
+            node.children.clear()
+            node.pages.clear()
         self._root = _RadixNode(None, ())
         self._nodes.clear()
 
@@ -147,6 +168,14 @@ class VMMPrefixCache:
         set only that layer's row state is replaced; otherwise all populated
         layers are replaced together.  Returns the number of attached tokens.
         """
+        if isinstance(row, bool) or row < 0 or row >= self.cache.batch_size:
+            raise IndexError(f"batch index {row} out of range")
+        if int(leave_tokens) < 0:
+            raise ValueError(f"leave_tokens must be non-negative, got {leave_tokens}")
+        if self.cache.is_suspended:
+            raise RuntimeError(
+                "VMMPagedCache is suspended; call resume() before adopt_prefix"
+            )
         token_list = self._tokens(tokens)
         if layer_idx is None:
             layers = self.cache.populated_layers()
@@ -187,6 +216,12 @@ class VMMPrefixCache:
         one node reference per populated layer page.  Returns the number of
         newly registered blocks.
         """
+        if isinstance(row, bool) or row < 0 or row >= self.cache.batch_size:
+            raise IndexError(f"batch index {row} out of range")
+        if self.cache.is_suspended:
+            raise RuntimeError(
+                "VMMPagedCache is suspended; call resume() before register_row_blocks"
+            )
         token_list = self._tokens(tokens)
         full_blocks = len(token_list) // self.block_size
         if full_blocks <= 0:
@@ -194,9 +229,24 @@ class VMMPrefixCache:
         if layers is None:
             layer_list = self.cache.populated_layers()
         else:
-            layer_list = tuple(sorted(int(layer) for layer in layers))
+            layer_list = tuple(sorted(set(int(layer) for layer in layers)))
         if not layer_list:
             return 0
+        # Validate every requested layer has at least `full_blocks` complete
+        # blocks cached before retaining any page so partial tail blocks are
+        # never published and errors never leak partial page refcounts.
+        required_tokens = full_blocks * self.block_size
+        populated = set(self.cache.populated_layers())
+        for layer in layer_list:
+            if layer not in populated:
+                raise RuntimeError(f"layer {layer} has not been populated")
+            seq_lens = self.cache.row_seq_lengths(layer)
+            if seq_lens[row] < required_tokens:
+                raise ValueError(
+                    f"row {row} in layer {layer} has only {seq_lens[row]} cached "
+                    f"tokens; cannot register {full_blocks} full blocks "
+                    f"({required_tokens} tokens)"
+                )
         node = self._root
         stamp = self._tick()
         added = 0
@@ -218,6 +268,12 @@ class VMMPrefixCache:
                 self._nodes.add(child)
                 self.blocks_registered += 1
                 added += 1
+            else:
+                for layer in layer_list:
+                    if layer not in child.pages:
+                        page = self.cache.row_block_page(row, block_idx, layer)
+                        self.cache.retain_page(page, layer)
+                        child.pages[layer] = page
             child.last_used = stamp
             node = child
         return added
@@ -229,9 +285,12 @@ class VMMPrefixCache:
     # -- eviction ----------------------------------------------------------
 
     def _evictable(self, node: _RadixNode) -> bool:
-        if node.children:
+        if node.children or not node.pages:
             return False
+        populated = set(self.cache.populated_layers())
         for layer, page in node.pages.items():
+            if layer not in populated:
+                return False
             if self.cache.page_refcount(page, layer) != 1:
                 return False
         return True
@@ -242,8 +301,11 @@ class VMMPrefixCache:
         Each node releases one page in every populated layer.  Returns the
         number of nodes evicted.
         """
+        needed = int(needed_pages)
+        if needed <= 0:
+            return 0
         evicted = 0
-        while evicted < needed_pages:
+        while evicted < needed:
             candidate = None
             for node in self._nodes:
                 if not self._evictable(node):

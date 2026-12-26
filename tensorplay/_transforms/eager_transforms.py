@@ -1444,20 +1444,1840 @@ def linearize(func: Callable, *primals) -> tuple[Any, Callable]:
 # ---------------------------------------------------------- functionalize --
 
 
+import inspect as _inspect
+import operator as _operator
+
+
+_active_functionalize_modes: contextvars.ContextVar[tuple[Any, ...]] = (
+    contextvars.ContextVar("tensorplay_active_functionalize_modes", default=())
+)
+
+
+class _AliasBox:
+    """Mutable cell holding the latest functional tensor for one logical buffer."""
+
+    __slots__ = ("current", "gen", "handles")
+
+    def __init__(self, tensor: tensorplay.Tensor) -> None:
+        self.current = tensor
+        self.gen = 0
+        self.handles: list[Any] = []
+
+
+def _is_batched_tensor(value: Any) -> bool:
+    return isinstance(value, tensorplay.Tensor) and bool(
+        tensorplay._C._transform_is_batched(value)
+    )
+
+
+def _logical_to_physical_dim(
+    dim: int,
+    logical_ndim: int,
+    layers: list[tuple[int, int]],
+    physical_ndim: int,
+) -> int:
+    norm = dim + logical_ndim if dim < 0 else dim
+    if norm < 0 or norm >= logical_ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of "
+            f"[{-logical_ndim}, {logical_ndim - 1}], but got {dim})"
+        )
+    bdims = {bdim for bdim, _ in layers}
+    non_batch = [d for d in range(physical_ndim) if d not in bdims]
+    return non_batch[norm]
+
+
+def _align_batched_pair(
+    parent: tensorplay.Tensor, other: tensorplay.Tensor
+) -> tuple[tensorplay.Tensor, tensorplay.Tensor, list[tuple[int, int]]]:
+    """Unwrap both tensors and align their batch dimensions at front axes ``0..k-1``."""
+    p_phys, p_layers = _unwrap_transform_layers(parent)
+    s_phys, s_layers = _unwrap_transform_layers(other)
+
+    level_sizes: dict[int, int] = {}
+    for bdim, lvl in p_layers:
+        level_sizes[lvl] = int(p_phys.shape[bdim])
+    for bdim, lvl in s_layers:
+        level_sizes.setdefault(lvl, int(s_phys.shape[bdim]))
+    ordered = sorted(level_sizes.items(), key=lambda item: item[0], reverse=True)
+
+    def _move_to_front(
+        phys: tensorplay.Tensor, layers: list[tuple[int, int]]
+    ) -> tensorplay.Tensor:
+        cur = phys
+        cur_map = {lvl: bdim for bdim, lvl in layers}
+        for target_pos, (lvl, bsz) in enumerate(ordered):
+            if lvl in cur_map:
+                src_pos = cur_map[lvl]
+                if src_pos != target_pos:
+                    cur = tensorplay.movedim(cur, src_pos, target_pos)
+                    for k_lvl, pos in list(cur_map.items()):
+                        if k_lvl == lvl:
+                            cur_map[k_lvl] = target_pos
+                        elif target_pos <= pos < src_pos:
+                            cur_map[k_lvl] = pos + 1
+                        elif src_pos < pos <= target_pos:
+                            cur_map[k_lvl] = pos - 1
+            else:
+                cur = cur.unsqueeze(target_pos)
+                new_shape = list(cur.shape)
+                new_shape[target_pos] = bsz
+                cur = cur.expand(new_shape)
+                for k_lvl, pos in list(cur_map.items()):
+                    if pos >= target_pos:
+                        cur_map[k_lvl] = pos + 1
+                cur_map[lvl] = target_pos
+        return cur
+
+    p_front = _move_to_front(p_phys, p_layers)
+    s_front = _move_to_front(s_phys, s_layers)
+    out_layers = [(idx, lvl) for idx, (lvl, _) in enumerate(ordered)]
+    return p_front, s_front, out_layers
+
+
+def _batch_safe_full_like(
+    target: tensorplay.Tensor, fill_value: Any
+) -> tensorplay.Tensor:
+    if _is_batched_tensor(target):
+        phys, layers = _unwrap_transform_layers(target)
+        return _rewrap_transform_layers(
+            tensorplay.full_like(phys, fill_value), layers
+        )
+    return tensorplay.full_like(target, fill_value)
+
+
+def _can_cast_inplace(src_dtype: Any, dst_dtype: Any) -> bool:
+    if src_dtype == dst_dtype:
+        return True
+    if tensorplay.can_cast(src_dtype, dst_dtype):
+        return True
+    # Same-category narrowing (e.g. float32 -> float16, int64 -> int32) is
+    # valid for in-place updates, while cross-kind lossy conversions
+    # (complex -> real, floating -> integer/bool, integer -> bool) are rejected.
+    if src_dtype.is_floating_point and dst_dtype.is_floating_point:
+        return True
+    if src_dtype.is_complex and dst_dtype.is_complex:
+        return True
+    if (
+        not src_dtype.is_floating_point
+        and not src_dtype.is_complex
+        and src_dtype != tensorplay.bool
+        and not dst_dtype.is_floating_point
+        and not dst_dtype.is_complex
+        and dst_dtype != tensorplay.bool
+    ):
+        return True
+    return False
+
+
+def _validate_inplace_result(
+    target: tensorplay.Tensor,
+    new_val: tensorplay.Tensor,
+    *,
+    allow_any_cast: bool = False,
+) -> tensorplay.Tensor:
+    if tuple(new_val.shape) != tuple(target.shape):
+        raise RuntimeError(
+            f"output with shape {tuple(target.shape)} doesn't match the "
+            f"broadcast shape {tuple(new_val.shape)}"
+        )
+    if new_val.dtype != target.dtype:
+        if not allow_any_cast and not _can_cast_inplace(new_val.dtype, target.dtype):
+            raise RuntimeError(
+                f"result type {new_val.dtype} can't be cast to the desired "
+                f"output type {target.dtype}"
+            )
+        new_val = new_val.to(target.dtype)
+    return new_val
+
+
+class _ViewStep:
+    """One recorded view transformation linking a parent tensor to a child view."""
+
+    __slots__ = ("opname", "args", "kwargs", "in_shape", "out_shape")
+
+    def __init__(
+        self,
+        opname: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        in_shape: tuple[int, ...],
+        out_shape: tuple[int, ...],
+    ) -> None:
+        self.opname = opname
+        self.args = args
+        self.kwargs = kwargs
+        self.in_shape = in_shape
+        self.out_shape = out_shape
+
+    def apply_forward(
+        self, parent: tensorplay.Tensor, *, remove_views: bool = False
+    ) -> tensorplay.Tensor:
+        op = self.opname
+        args = self.args
+        kwargs = self.kwargs
+        if op == "view_dtype":
+            res = parent.view(args[0])
+            return res.clone() if remove_views else res
+        if _is_batched_tensor(parent):
+            if op == "select":
+                dim = kwargs.get("dim", args[0])
+                index = kwargs.get("index", args[1])
+                phys, layers = _unwrap_transform_layers(parent)
+                phys_d = _logical_to_physical_dim(
+                    dim, parent.dim(), layers, phys.dim()
+                )
+                res_p = phys.select(phys_d, index)
+                if remove_views:
+                    res_p = res_p.clone()
+                new_layers = [
+                    (b - 1 if b > phys_d else b, lvl) for b, lvl in layers
+                ]
+                return _rewrap_transform_layers(res_p, new_layers)
+            if op == "slice":
+                dim = kwargs.get("dim", args[0] if len(args) > 0 else 0)
+                start = kwargs.get("start", args[1] if len(args) > 1 else None)
+                end = kwargs.get("end", args[2] if len(args) > 2 else None)
+                step = kwargs.get("step", args[3] if len(args) > 3 else 1)
+                phys, layers = _unwrap_transform_layers(parent)
+                phys_d = _logical_to_physical_dim(
+                    dim, parent.dim(), layers, phys.dim()
+                )
+                res_p = tensorplay.ops.tp.slice.Tensor(
+                    phys, phys_d, start, end, step
+                )
+                if remove_views:
+                    res_p = res_p.clone()
+                return _rewrap_transform_layers(res_p, layers)
+            if op == "narrow":
+                dim = kwargs.get("dim", args[0])
+                start = kwargs.get("start", args[1])
+                length = kwargs.get("length", args[2])
+                phys, layers = _unwrap_transform_layers(parent)
+                phys_d = _logical_to_physical_dim(
+                    dim, parent.dim(), layers, phys.dim()
+                )
+                res_p = phys.narrow(phys_d, start, length)
+                if remove_views:
+                    res_p = res_p.clone()
+                return _rewrap_transform_layers(res_p, layers)
+            if op == "unsqueeze":
+                dim = kwargs.get("dim", args[0])
+                phys, layers = _unwrap_transform_layers(parent)
+                norm = dim + parent.dim() + 1 if dim < 0 else dim
+                bdims = {b for b, _ in layers}
+                non_batch = [d for d in range(phys.dim()) if d not in bdims]
+                phys_d = non_batch[norm] if norm < len(non_batch) else phys.dim()
+                res_p = phys.unsqueeze(phys_d)
+                if remove_views:
+                    res_p = res_p.clone()
+                new_layers = [
+                    (b + 1 if b >= phys_d else b, lvl) for b, lvl in layers
+                ]
+                return _rewrap_transform_layers(res_p, new_layers)
+            if op == "diagonal":
+                offset = kwargs.get("offset", args[0] if len(args) > 0 else 0)
+                dim1 = kwargs.get("dim1", args[1] if len(args) > 1 else 0)
+                dim2 = kwargs.get("dim2", args[2] if len(args) > 2 else 1)
+                phys, layers = _unwrap_transform_layers(parent)
+                pd1 = _logical_to_physical_dim(
+                    dim1, parent.dim(), layers, phys.dim()
+                )
+                pd2 = _logical_to_physical_dim(
+                    dim2, parent.dim(), layers, phys.dim()
+                )
+                res_p = phys.diagonal(offset, pd1, pd2)
+                if remove_views:
+                    res_p = res_p.clone()
+                new_layers = [
+                    (
+                        b - (1 if b > pd1 else 0) - (1 if b > pd2 else 0),
+                        lvl,
+                    )
+                    for b, lvl in layers
+                ]
+                return _rewrap_transform_layers(res_p, new_layers)
+        if remove_views:
+            copy_pkt = getattr(tensorplay.ops.tp, f"{op}_copy", None)
+            if copy_pkt is not None:
+                try:
+                    return copy_pkt(parent, *args, **kwargs)
+                except (TypeError, RuntimeError):
+                    pass
+        pkt = getattr(tensorplay.ops.tp, op, None)
+        if pkt is not None:
+            result = pkt(parent, *args, **kwargs)
+            return result.clone() if remove_views else result
+        method = getattr(parent, op, None)
+        if callable(method):
+            result = method(*args, **kwargs)
+            return result.clone() if remove_views else result
+        raise RuntimeError(f"functionalize: cannot replay view op {op!r}")
+
+    def apply_reverse(
+        self,
+        parent: tensorplay.Tensor,
+        new_view: tensorplay.Tensor,
+        *,
+        remove_views: bool = False,
+    ) -> tensorplay.Tensor:
+        op = self.opname
+        args = self.args
+        kwargs = self.kwargs
+        if op == "view_dtype":
+            res = new_view.view(parent.dtype)
+            return res.clone() if remove_views else res
+        if op in (
+            "view",
+            "reshape",
+            "_reshape_alias",
+            "unsafe_view",
+            "flatten",
+            "unflatten",
+            "ravel",
+        ):
+            res = (
+                tensorplay.ops.tp.view_copy.default(new_view, list(parent.shape))
+                if remove_views and new_view.is_contiguous()
+                else new_view.reshape(parent.shape)
+            )
+            return res.clone() if remove_views else res
+        if op in ("alias", "contiguous"):
+            return new_view.clone() if remove_views else new_view
+        if op == "t":
+            res = (
+                tensorplay.ops.tp.t_copy.default(new_view)
+                if remove_views and hasattr(tensorplay.ops.tp, "t_copy")
+                else new_view.t()
+            )
+            return res.clone() if remove_views else res
+        if op in ("transpose", "swapdims", "swapaxes"):
+            dim0 = kwargs.get("dim0", args[0])
+            dim1 = kwargs.get("dim1", args[1])
+            if remove_views and hasattr(tensorplay.ops.tp, "transpose_copy"):
+                return tensorplay.ops.tp.transpose_copy.int(new_view, dim0, dim1)
+            res = new_view.transpose(dim0, dim1)
+            return res.clone() if remove_views else res
+        if op == "permute":
+            dims = list(kwargs.get("dims", args[0]))
+            ndim = len(dims)
+            norm = [d + ndim if d < 0 else d for d in dims]
+            inv = [0] * ndim
+            for out_idx, in_idx in enumerate(norm):
+                inv[in_idx] = out_idx
+            if remove_views and hasattr(tensorplay.ops.tp, "permute_copy"):
+                return tensorplay.ops.tp.permute_copy.default(new_view, inv)
+            res = new_view.permute(inv)
+            return res.clone() if remove_views else res
+        if op == "unsqueeze":
+            dim = kwargs.get("dim", args[0])
+            if remove_views and hasattr(tensorplay.ops.tp, "squeeze_copy"):
+                return tensorplay.ops.tp.squeeze_copy.dim(new_view, dim)
+            res = new_view.squeeze(dim)
+            return res.clone() if remove_views else res
+        if op == "squeeze":
+            res = new_view.reshape(parent.shape)
+            return res.clone() if remove_views else res
+        if op in ("movedim", "moveaxis"):
+            src = kwargs.get("source", args[0])
+            dst = kwargs.get("destination", args[1])
+            res = tensorplay.movedim(new_view, dst, src)
+            return res.clone() if remove_views else res
+        if op == "select":
+            dim = kwargs.get("dim", args[0])
+            index = kwargs.get("index", args[1])
+            if _is_batched_tensor(parent) or _is_batched_tensor(new_view):
+                p_front, s_front, out_layers = _align_batched_pair(parent, new_view)
+                norm_dim = dim + parent.dim() if dim < 0 else dim
+                res_p = tensorplay.ops.tp.select_scatter.default(
+                    p_front, s_front, len(out_layers) + norm_dim, index
+                )
+                return _rewrap_transform_layers(res_p, out_layers)
+            return tensorplay.ops.tp.select_scatter.default(parent, new_view, dim, index)
+        if op == "slice":
+            dim = kwargs.get("dim", args[0] if len(args) > 0 else 0)
+            start = kwargs.get("start", args[1] if len(args) > 1 else None)
+            end = kwargs.get("end", args[2] if len(args) > 2 else None)
+            step = kwargs.get("step", args[3] if len(args) > 3 else 1)
+            if _is_batched_tensor(parent) or _is_batched_tensor(new_view):
+                p_front, s_front, out_layers = _align_batched_pair(parent, new_view)
+                norm_dim = dim + parent.dim() if dim < 0 else dim
+                res_p = tensorplay.ops.tp.slice_scatter.default(
+                    p_front, s_front, len(out_layers) + norm_dim, start, end, step
+                )
+                return _rewrap_transform_layers(res_p, out_layers)
+            return tensorplay.ops.tp.slice_scatter.default(
+                parent, new_view, dim, start, end, step
+            )
+        if op == "narrow":
+            dim = kwargs.get("dim", args[0])
+            start = kwargs.get("start", args[1])
+            length = kwargs.get("length", args[2])
+            if isinstance(start, tensorplay.Tensor):
+                start = int(start.item())
+            if _is_batched_tensor(parent) or _is_batched_tensor(new_view):
+                p_front, s_front, out_layers = _align_batched_pair(parent, new_view)
+                norm_dim = dim + parent.dim() if dim < 0 else dim
+                res_p = tensorplay.ops.tp.slice_scatter.default(
+                    p_front, s_front, len(out_layers) + norm_dim, start, start + length, 1
+                )
+                return _rewrap_transform_layers(res_p, out_layers)
+            return tensorplay.ops.tp.slice_scatter.default(
+                parent, new_view, dim, start, start + length, 1
+            )
+        if op == "diagonal":
+            offset = kwargs.get("offset", args[0] if len(args) > 0 else 0)
+            dim1 = kwargs.get("dim1", args[1] if len(args) > 1 else 0)
+            dim2 = kwargs.get("dim2", args[2] if len(args) > 2 else 1)
+            if _is_batched_tensor(parent) or _is_batched_tensor(new_view):
+                p_front, s_front, out_layers = _align_batched_pair(parent, new_view)
+                k = len(out_layers)
+                nd1 = dim1 + parent.dim() if dim1 < 0 else dim1
+                nd2 = dim2 + parent.dim() if dim2 < 0 else dim2
+                res_p = tensorplay.ops.tp.diagonal_scatter.default(
+                    p_front, s_front, offset, k + nd1, k + nd2
+                )
+                return _rewrap_transform_layers(res_p, out_layers)
+            return tensorplay.ops.tp.diagonal_scatter.default(
+                parent, new_view, offset, dim1, dim2
+            )
+        if op == "as_strided":
+            size = kwargs.get("size", args[0])
+            stride = kwargs.get("stride", args[1])
+            storage_offset = kwargs.get(
+                "storage_offset", args[2] if len(args) > 2 else None
+            )
+            return tensorplay.ops.tp.as_strided_scatter.default(
+                parent, new_view, size, stride, storage_offset
+            )
+        if op == "expand":
+            if tuple(new_view.shape) == tuple(parent.shape):
+                return new_view.clone() if remove_views else new_view
+            raise RuntimeError(
+                "functionalize: mutating a broadcast-expanded view is not supported"
+            )
+        raise RuntimeError(
+            f"functionalize: mutating through view op {op!r} is not supported"
+        )
+
+
+class _TensorRecord:
+    """Tracks one tensor handle's alias box, view chain, and synced value."""
+
+    __slots__ = ("box", "chain", "synced_gen", "cached", "handle")
+
+    def __init__(
+        self,
+        box: _AliasBox,
+        chain: tuple[_ViewStep, ...],
+        synced_gen: int,
+        cached: tensorplay.Tensor,
+        handle: Any,
+    ) -> None:
+        self.box = box
+        self.chain = chain
+        self.synced_gen = synced_gen
+        self.cached = cached
+        # Keep a strong reference to the handle so Python cannot recycle id(handle)
+        # for a different temporary tensor while this functionalization scope is live.
+        self.handle = handle
+
+
+_VIEW_OP_NAMES = frozenset(
+    {
+        "view",
+        "reshape",
+        "_reshape_alias",
+        "unsafe_view",
+        "transpose",
+        "t",
+        "permute",
+        "slice",
+        "select",
+        "narrow",
+        "unsqueeze",
+        "squeeze",
+        "diagonal",
+        "as_strided",
+        "expand",
+        "alias",
+        "movedim",
+        "moveaxis",
+        "swapdims",
+        "swapaxes",
+        "flatten",
+        "unflatten",
+        "ravel",
+    }
+)
+
+_INPLACE_VIEW_OP_NAMES = frozenset(
+    {
+        "unsqueeze_",
+        "squeeze_",
+        "t_",
+        "transpose_",
+        "swapdims_",
+        "swapaxes_",
+    }
+)
+
+
+def _functional_copy(
+    dst: tensorplay.Tensor, src: tensorplay.Tensor
+) -> tensorplay.Tensor:
+    """Out-of-place differentiable copy preserving autograd through ``src``."""
+    val = src
+    if val.dtype != dst.dtype or val.device != dst.device:
+        val = val.to(dtype=dst.dtype, device=dst.device)
+    if tuple(val.shape) != tuple(dst.shape):
+        val = val.expand(dst.shape)
+    return val.clone()
+
+
+def _parse_basic_index(
+    shape: tuple[int, ...], idx: Any
+) -> list[_ViewStep] | None:
+    """Decompose basic indexing into ``_ViewStep``s, or return ``None`` for fancy indexing."""
+    items = idx if isinstance(idx, tuple) else (idx,)
+    ellipsis_pos: int | None = None
+    non_none_count = 0
+    for pos, item in enumerate(items):
+        if item is Ellipsis:
+            if ellipsis_pos is not None:
+                return None
+            ellipsis_pos = pos
+        elif item is None:
+            continue
+        elif isinstance(item, bool):
+            return None
+        elif isinstance(item, int):
+            non_none_count += 1
+        elif isinstance(item, slice):
+            if item.step is not None and item.step <= 0:
+                return None
+            non_none_count += 1
+        else:
+            return None
+
+    ndim = len(shape)
+    if non_none_count > ndim:
+        return None
+    if ellipsis_pos is not None:
+        fill = (slice(None),) * (ndim - non_none_count)
+        items = items[:ellipsis_pos] + fill + items[ellipsis_pos + 1 :]
+
+    steps: list[_ViewStep] = []
+    cur_shape = list(shape)
+    cur_dim = 0
+    for item in items:
+        if item is None:
+            in_sh = tuple(cur_shape)
+            cur_shape.insert(cur_dim, 1)
+            steps.append(
+                _ViewStep("unsqueeze", (cur_dim,), {}, in_sh, tuple(cur_shape))
+            )
+            cur_dim += 1
+        elif isinstance(item, int):
+            dim_size = cur_shape[cur_dim]
+            norm_idx = item + dim_size if item < 0 else item
+            if norm_idx < 0 or norm_idx >= dim_size:
+                raise IndexError(
+                    f"index {item} is out of bounds for dimension {cur_dim} with size {dim_size}"
+                )
+            in_sh = tuple(cur_shape)
+            cur_shape.pop(cur_dim)
+            steps.append(
+                _ViewStep(
+                    "select", (cur_dim, norm_idx), {}, in_sh, tuple(cur_shape)
+                )
+            )
+        else:
+            # slice with positive or default step
+            dim_size = cur_shape[cur_dim]
+            if item == slice(None):
+                cur_dim += 1
+                continue
+            start, stop, step = item.indices(dim_size)
+            new_len = max(0, (stop - start + step - 1) // step)
+            in_sh = tuple(cur_shape)
+            cur_shape[cur_dim] = new_len
+            steps.append(
+                _ViewStep(
+                    "slice",
+                    (cur_dim, start, stop, step),
+                    {},
+                    in_sh,
+                    tuple(cur_shape),
+                )
+            )
+            cur_dim += 1
+    return steps
+
+
+class _FunctionalTensor(tensorplay.Tensor):
+    """Tensor wrapper routing Python slots (``+=``, ``__setitem__``,
+    ``__getitem__``, ``view``, ``slice``, ``as_strided``) through the active
+    functionalization alias table above autograd.
+    """
+
+    def __init__(
+        self, state: "_FunctionalizeState", rec: _TensorRecord
+    ) -> None:
+        super().__init__()
+        self._ft_state = state
+        self._ft_rec = rec
+        rec.box.handles.append(self)
+        self._sync_meta()
+
+    def _sync_meta(self) -> None:
+        val = self._ft_rec.cached
+        try:
+            tensorplay._C._set_detached_data(self, val.detach())
+        except Exception:
+            pass
+
+    def _resolve(self) -> tensorplay.Tensor:
+        prev_gen = self._ft_rec.synced_gen
+        val = self._ft_state.resolve_record(self._ft_rec)
+        if self._ft_rec.synced_gen != prev_gen:
+            self._sync_meta()
+        return val
+
+    @property
+    def requires_grad(self) -> bool:
+        return bool(self._resolve().requires_grad)
+
+    @requires_grad.setter
+    def requires_grad(self, mode: bool) -> None:
+        self.requires_grad_(bool(mode))
+
+    @property
+    def grad_fn(self):
+        return self._resolve().grad_fn
+
+    @property
+    def is_leaf(self) -> bool:
+        return bool(self._resolve().is_leaf)
+
+    @property
+    def data(self) -> tensorplay.Tensor:
+        return self._resolve().detach()
+
+    @data.setter
+    def data(self, value: tensorplay.Tensor) -> None:
+        resolved = self._ft_state.resolve(value)
+        if not isinstance(resolved, tensorplay.Tensor):
+            raise TypeError(f"Expected Tensor for data assignment, got {type(value)}")
+        self._ft_state.commit_record(self._ft_rec, resolved.detach())
+        self._sync_meta()
+
+    @property
+    def T(self) -> "_FunctionalTensor":
+        ndim = self.ndim
+        if ndim < 2:
+            return self
+        return self.permute(*range(ndim - 1, -1, -1))
+
+    @property
+    def mT(self) -> "_FunctionalTensor":
+        return self.transpose(-2, -1)
+
+    def __repr__(self) -> str:
+        return repr(self._resolve())
+
+    def __str__(self) -> str:
+        return str(self._resolve())
+
+    def item(self):
+        return self._resolve().item()
+
+    def tolist(self):
+        return self._resolve().tolist()
+
+    def numpy(self, *, force: bool = False):
+        return self._resolve().numpy(force=force)
+
+    def __bool__(self) -> bool:
+        return bool(self._resolve())
+
+    def __int__(self) -> int:
+        return int(self._resolve())
+
+    def __float__(self) -> float:
+        return float(self._resolve())
+
+    def __index__(self) -> int:
+        return int(self._resolve().item())
+
+    def __len__(self) -> int:
+        return len(self._resolve())
+
+    def __iter__(self):
+        n = len(self)
+        for i in range(n):
+            yield self[i]
+
+    def requires_grad_(self, requires_grad: bool = True) -> "_FunctionalTensor":
+        flag = bool(requires_grad)
+        state = self._ft_state
+        cur = self._resolve()
+        if bool(cur.requires_grad) == flag:
+            return self
+        state.in_internal_op += 1
+        try:
+            if flag:
+                new_val = cur.clone().requires_grad_(True)
+            else:
+                new_val = cur.detach()
+        finally:
+            state.in_internal_op -= 1
+        state.commit_record(self._ft_rec, new_val)
+        self._sync_meta()
+        return self
+
+    def detach_(self) -> "_FunctionalTensor":
+        state = self._ft_state
+        cur = self._resolve()
+        state.in_internal_op += 1
+        try:
+            new_val = cur.detach()
+        finally:
+            state.in_internal_op -= 1
+        state.commit_record(self._ft_rec, new_val)
+        self._sync_meta()
+        return self
+
+    # -- augmented assignments (intercepted above autograd) -----------------
+
+    def _inplace_binop(self, other: Any, fn: Callable[[Any, Any], Any]) -> "_FunctionalTensor":
+        state = self._ft_state
+        lhs = self._resolve()
+        rhs = state.resolve_tree(other)
+        state.in_internal_op += 1
+        try:
+            new_val = fn(lhs, rhs)
+            new_val = _validate_inplace_result(lhs, new_val)
+        finally:
+            state.in_internal_op -= 1
+        state.commit_record(self._ft_rec, new_val)
+        self._sync_meta()
+        return self
+
+    def __iadd__(self, other):
+        return self._inplace_binop(other, _operator.add)
+
+    def __isub__(self, other):
+        return self._inplace_binop(other, _operator.sub)
+
+    def __imul__(self, other):
+        return self._inplace_binop(other, _operator.mul)
+
+    def __itruediv__(self, other):
+        return self._inplace_binop(other, _operator.truediv)
+
+    def __ifloordiv__(self, other):
+        return self._inplace_binop(other, _operator.floordiv)
+
+    def __imod__(self, other):
+        return self._inplace_binop(other, _operator.mod)
+
+    def __ipow__(self, other):
+        return self._inplace_binop(other, _operator.pow)
+
+    def __iand__(self, other):
+        return self._inplace_binop(other, _operator.and_)
+
+    def __ior__(self, other):
+        return self._inplace_binop(other, _operator.or_)
+
+    def __ixor__(self, other):
+        return self._inplace_binop(other, _operator.xor)
+
+    def __ilshift__(self, other):
+        return self._inplace_binop(other, _operator.lshift)
+
+    def __irshift__(self, other):
+        return self._inplace_binop(other, _operator.rshift)
+
+    def __imatmul__(self, other):
+        return self._inplace_binop(other, _operator.matmul)
+
+    # -- C++-bound view & indexing slots (intercepted above autograd) -------
+
+    def view(self, *shape):
+        state = self._ft_state
+        resolved = self._resolve()
+        if len(shape) == 1 and isinstance(shape[0], tensorplay.dtype):
+            dtype = shape[0]
+            state.in_internal_op += 1
+            try:
+                res = resolved.view(dtype)
+                if state.remove_views:
+                    res = res.clone()
+            finally:
+                state.in_internal_op -= 1
+            step = _ViewStep(
+                "view_dtype",
+                (dtype,),
+                {},
+                tuple(resolved.shape),
+                tuple(res.shape),
+            )
+            return state.make_view_handle(self._ft_rec, (step,), res)
+
+        if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+            target_shape = list(shape[0])
+        else:
+            target_shape = list(shape)
+        state.in_internal_op += 1
+        try:
+            if state.remove_views and hasattr(tensorplay.ops.tp, "view_copy"):
+                res = tensorplay.ops.tp.view_copy.default(resolved, target_shape)
+            else:
+                res = resolved.view(*target_shape)
+                if state.remove_views:
+                    res = res.clone()
+        finally:
+            state.in_internal_op -= 1
+        step = _ViewStep(
+            "view",
+            (target_shape,),
+            {},
+            tuple(resolved.shape),
+            tuple(res.shape),
+        )
+        return state.make_view_handle(self._ft_rec, (step,), res)
+
+    def slice(self, dim: int = 0, start=None, end=None, step: int = 1):
+        state = self._ft_state
+        resolved = self._resolve()
+        vstep = _ViewStep(
+            "slice",
+            (dim, start, end, step),
+            {},
+            tuple(resolved.shape),
+            (),
+        )
+        state.in_internal_op += 1
+        try:
+            res = vstep.apply_forward(resolved, remove_views=state.remove_views)
+        finally:
+            state.in_internal_op -= 1
+        vstep.out_shape = tuple(res.shape)
+        return state.make_view_handle(self._ft_rec, (vstep,), res)
+
+    def as_strided(self, size, stride, storage_offset=None):
+        state = self._ft_state
+        resolved = self._resolve()
+        state.in_internal_op += 1
+        try:
+            if state.remove_views and hasattr(tensorplay.ops.tp, "as_strided_copy"):
+                res = tensorplay.ops.tp.as_strided_copy.default(
+                    resolved, list(size), list(stride), storage_offset
+                )
+            else:
+                if storage_offset is None:
+                    res = resolved.as_strided(list(size), list(stride))
+                else:
+                    res = resolved.as_strided(
+                        list(size), list(stride), storage_offset
+                    )
+                if state.remove_views:
+                    res = res.clone()
+        finally:
+            state.in_internal_op -= 1
+        vstep = _ViewStep(
+            "as_strided",
+            (list(size), list(stride), storage_offset),
+            {},
+            tuple(resolved.shape),
+            tuple(res.shape),
+        )
+        return state.make_view_handle(self._ft_rec, (vstep,), res)
+
+    def __getitem__(self, idx):
+        state = self._ft_state
+        resolved = self._resolve()
+        resolved_idx = state.resolve_tree(idx)
+        steps = _parse_basic_index(tuple(resolved.shape), resolved_idx)
+        if steps is not None:
+            state.in_internal_op += 1
+            try:
+                cur = resolved
+                for step in steps:
+                    cur = step.apply_forward(cur, remove_views=state.remove_views)
+            finally:
+                state.in_internal_op -= 1
+            return state.make_view_handle(self._ft_rec, tuple(steps), cur)
+        # Fancy indexing returns a copy, not a view.
+        state.in_internal_op += 1
+        try:
+            res = resolved[resolved_idx]
+        finally:
+            state.in_internal_op -= 1
+        return state.wrap_fresh(res) if isinstance(res, tensorplay.Tensor) else res
+
+    def __setitem__(self, idx, value) -> None:
+        state = self._ft_state
+        base = self._resolve()
+        resolved_idx = state.resolve_tree(idx)
+        resolved_val = state.resolve_tree(value)
+        steps = _parse_basic_index(tuple(base.shape), resolved_idx)
+        state.in_internal_op += 1
+        try:
+            if steps is not None:
+                parents: list[tensorplay.Tensor] = [base]
+                for step in steps:
+                    parents.append(
+                        step.apply_forward(
+                            parents[-1], remove_views=state.remove_views
+                        )
+                    )
+                target_view = parents[-1]
+                if isinstance(resolved_val, tensorplay.Tensor):
+                    cur = _functional_copy(target_view, resolved_val)
+                else:
+                    cur = _batch_safe_full_like(target_view, resolved_val)
+                for parent, step in zip(reversed(parents[:-1]), reversed(steps)):
+                    cur = step.apply_reverse(
+                        parent, cur, remove_views=state.remove_views
+                    )
+                new_base = cur
+            else:
+                # Boolean mask or fancy tensor indexing
+                raw_items = (
+                    resolved_idx
+                    if isinstance(resolved_idx, tuple)
+                    else (resolved_idx,)
+                )
+                if (
+                    len(raw_items) == 1
+                    and isinstance(raw_items[0], tensorplay.Tensor)
+                    and raw_items[0].dtype == tensorplay.bool
+                ):
+                    mask = raw_items[0]
+                    if isinstance(resolved_val, tensorplay.Tensor):
+                        val_t = resolved_val.to(
+                            dtype=base.dtype, device=base.device
+                        )
+                    else:
+                        val_t = tensorplay.tensor(
+                            resolved_val, dtype=base.dtype, device=base.device
+                        )
+                    if val_t.dim() == 0 or tuple(val_t.shape) == tuple(base.shape):
+                        new_base = tensorplay.where(mask, val_t, base)
+                    else:
+                        new_base = tensorplay.ops.tp.index_put.default(
+                            base, [mask], val_t, False
+                        )
+                else:
+                    idx_list: list[tensorplay.Tensor | None] = []
+                    for item in raw_items:
+                        if isinstance(item, tensorplay.Tensor):
+                            idx_list.append(item)
+                        elif isinstance(item, slice) and item == slice(None):
+                            idx_list.append(None)
+                        elif isinstance(item, int) and not isinstance(item, bool):
+                            idx_list.append(
+                                tensorplay.tensor(
+                                    item, dtype=tensorplay.int64, device=base.device
+                                )
+                            )
+                        elif isinstance(item, (list, tuple)):
+                            idx_list.append(
+                                tensorplay.tensor(
+                                    item, dtype=tensorplay.int64, device=base.device
+                                )
+                            )
+                        else:
+                            raise RuntimeError(
+                                f"functionalize: unsupported index element {type(item)} in __setitem__"
+                            )
+                    if isinstance(resolved_val, tensorplay.Tensor):
+                        val_t = resolved_val.to(
+                            dtype=base.dtype, device=base.device
+                        )
+                    else:
+                        val_t = tensorplay.tensor(
+                            resolved_val, dtype=base.dtype, device=base.device
+                        )
+                    new_base = tensorplay.ops.tp.index_put.default(
+                        base, idx_list, val_t, False
+                    )
+        finally:
+            state.in_internal_op -= 1
+        state.commit_record(self._ft_rec, new_base)
+        self._sync_meta()
+
+
+class _FunctionalizeState:
+    """Shared alias/view table backing _FunctionalTensor, FunctionMode, and DispatchMode."""
+
+    def __init__(self, *, remove_views: bool = False) -> None:
+        self.remove_views = bool(remove_views)
+        self.records: dict[int, _TensorRecord] = {}
+        self.suppress_dispatch_view: int = 0
+        self.in_internal_op: int = 0
+        self.outer_grad_enabled: bool = bool(tensorplay.is_grad_enabled())
+
+    def register_base(self, tensor: tensorplay.Tensor) -> _TensorRecord:
+        if isinstance(tensor, _FunctionalTensor) and tensor._ft_state is self:
+            return tensor._ft_rec
+        tid = id(tensor)
+        rec = self.records.get(tid)
+        if rec is None:
+            box = _AliasBox(tensor)
+            rec = _TensorRecord(box, (), 0, tensor, tensor)
+            self.records[tid] = rec
+        return rec
+
+    def wrap_fresh(self, tensor: tensorplay.Tensor) -> _FunctionalTensor:
+        if isinstance(tensor, _FunctionalTensor) and tensor._ft_state is self:
+            return tensor
+        box = _AliasBox(tensor)
+        rec = _TensorRecord(box, (), 0, tensor, None)
+        ft = _FunctionalTensor(self, rec)
+        rec.handle = ft
+        self.records[id(ft)] = rec
+        return ft
+
+    def wrap_tree(self, obj: Any) -> Any:
+        if isinstance(obj, _FunctionalTensor) and obj._ft_state is self:
+            return obj
+        if isinstance(obj, tensorplay.Tensor):
+            return self.wrap_fresh(obj)
+        if isinstance(obj, tuple):
+            wrapped_items = tuple(self.wrap_tree(item) for item in obj)
+            if hasattr(obj, "_fields"):
+                try:
+                    return type(obj)(*wrapped_items)
+                except Exception:
+                    return wrapped_items
+            return wrapped_items
+        if isinstance(obj, list):
+            return [self.wrap_tree(item) for item in obj]
+        if isinstance(obj, dict):
+            return {k: self.wrap_tree(v) for k, v in obj.items()}
+        return obj
+
+    def make_view_handle(
+        self,
+        parent_rec: _TensorRecord,
+        extra_steps: tuple[_ViewStep, ...],
+        result: tensorplay.Tensor,
+    ) -> _FunctionalTensor:
+        rec = _TensorRecord(
+            parent_rec.box,
+            parent_rec.chain + extra_steps,
+            parent_rec.box.gen,
+            result,
+            None,
+        )
+        ft = _FunctionalTensor(self, rec)
+        rec.handle = ft
+        self.records[id(ft)] = rec
+        return ft
+
+    def resolve_record(self, rec: _TensorRecord) -> tensorplay.Tensor:
+        if rec.synced_gen != rec.box.gen:
+            self.in_internal_op += 1
+            try:
+                cur = rec.box.current
+                for step in rec.chain:
+                    cur = step.apply_forward(cur, remove_views=self.remove_views)
+                rec.cached = cur
+                rec.synced_gen = rec.box.gen
+            finally:
+                self.in_internal_op -= 1
+        return rec.cached
+
+    def resolve(self, value: Any) -> Any:
+        if isinstance(value, _FunctionalTensor) and value._ft_state is self:
+            return value._resolve()
+        if not isinstance(value, tensorplay.Tensor):
+            return value
+        rec = self.records.get(id(value))
+        if rec is None:
+            return value
+        return self.resolve_record(rec)
+
+    def resolve_tree(self, obj: Any) -> Any:
+        if isinstance(obj, tensorplay.Tensor):
+            return self.resolve(obj)
+        if isinstance(obj, tuple):
+            return tuple(self.resolve_tree(item) for item in obj)
+        if isinstance(obj, list):
+            return [self.resolve_tree(item) for item in obj]
+        if isinstance(obj, dict):
+            return {k: self.resolve_tree(v) for k, v in obj.items()}
+        return obj
+
+    def _sync_box_handles_if_batched(self, box: _AliasBox) -> None:
+        from .vmap import active_vmap_layers
+
+        if not active_vmap_layers():
+            return
+        for handle in box.handles:
+            if isinstance(handle, _FunctionalTensor):
+                self.resolve_record(handle._ft_rec)
+                handle._sync_meta()
+
+    def commit_record(
+        self, rec: _TensorRecord, new_value: tensorplay.Tensor
+    ) -> None:
+        if not rec.chain:
+            rec.box.current = new_value
+            rec.box.gen += 1
+            rec.cached = new_value
+            rec.synced_gen = rec.box.gen
+            self._sync_box_handles_if_batched(rec.box)
+            return
+
+        self.in_internal_op += 1
+        try:
+            parents: list[tensorplay.Tensor] = [rec.box.current]
+            for step in rec.chain[:-1]:
+                parents.append(
+                    step.apply_forward(
+                        parents[-1], remove_views=self.remove_views
+                    )
+                )
+            cur = new_value
+            for parent, step in zip(reversed(parents), reversed(rec.chain)):
+                cur = step.apply_reverse(
+                    parent, cur, remove_views=self.remove_views
+                )
+        finally:
+            self.in_internal_op -= 1
+        rec.box.current = cur
+        rec.box.gen += 1
+        rec.cached = new_value
+        rec.synced_gen = rec.box.gen
+        self._sync_box_handles_if_batched(rec.box)
+
+    def commit_mutation(
+        self, target: tensorplay.Tensor, new_value: tensorplay.Tensor
+    ) -> tensorplay.Tensor:
+        rec = self.register_base(target)
+        self.commit_record(rec, new_value)
+        if isinstance(target, _FunctionalTensor):
+            target._sync_meta()
+        return target
+
+    def apply_inplace_view(
+        self,
+        target: tensorplay.Tensor,
+        opname: str,
+        resolved_args: tuple[Any, ...],
+        resolved_kwargs: dict[str, Any],
+    ) -> tensorplay.Tensor:
+        base_op = opname[:-1]
+        rec = self.register_base(target)
+        resolved_parent = resolved_args[0]
+        self.in_internal_op += 1
+        try:
+            if self.remove_views:
+                copy_pkt = getattr(tensorplay.ops.tp, f"{base_op}_copy", None)
+                result = None
+                if copy_pkt is not None:
+                    try:
+                        result = copy_pkt(*resolved_args, **resolved_kwargs)
+                    except (TypeError, RuntimeError):
+                        result = None
+                if result is None:
+                    pkt = getattr(tensorplay.ops.tp, base_op, None)
+                    raw = (
+                        pkt(*resolved_args, **resolved_kwargs)
+                        if pkt is not None
+                        else getattr(resolved_parent, base_op)(
+                            *resolved_args[1:], **resolved_kwargs
+                        )
+                    )
+                    result = raw.clone()
+            else:
+                pkt = getattr(tensorplay.ops.tp, base_op, None)
+                result = (
+                    pkt(*resolved_args, **resolved_kwargs)
+                    if pkt is not None
+                    else getattr(resolved_parent, base_op)(
+                        *resolved_args[1:], **resolved_kwargs
+                    )
+                )
+        finally:
+            self.in_internal_op -= 1
+        step = _ViewStep(
+            base_op,
+            tuple(resolved_args[1:]),
+            dict(resolved_kwargs),
+            tuple(resolved_parent.shape),
+            tuple(result.shape),
+        )
+        rec.chain = rec.chain + (step,)
+        rec.cached = result
+        rec.synced_gen = rec.box.gen
+        if isinstance(target, _FunctionalTensor):
+            target._sync_meta()
+        return target
+
+    def run_functional_inplace(
+        self,
+        func: Any,
+        opname: str,
+        overload_name: str,
+        resolved_args: tuple[Any, ...],
+        resolved_kwargs: dict[str, Any],
+    ) -> tensorplay.Tensor:
+        target = resolved_args[0]
+        if opname == "zero_":
+            return _batch_safe_full_like(target, 0)
+        if opname == "fill_":
+            val = resolved_args[1]
+            if isinstance(val, tensorplay.Tensor):
+                return _functional_copy(target, val)
+            return _batch_safe_full_like(target, val)
+        if opname == "copy_":
+            return _functional_copy(target, resolved_args[1])
+        if opname == "index_put_":
+            return _validate_inplace_result(
+                target,
+                tensorplay.ops.tp.index_put.default(
+                    *resolved_args, **resolved_kwargs
+                ),
+            )
+        if opname == "masked_fill_":
+            val = resolved_args[2]
+            if isinstance(val, tensorplay.Tensor):
+                raw = tensorplay.ops.tp.masked_fill.Tensor(
+                    *resolved_args, **resolved_kwargs
+                )
+            else:
+                raw = tensorplay.ops.tp.masked_fill.Scalar(
+                    *resolved_args, **resolved_kwargs
+                )
+            return _validate_inplace_result(target, raw)
+
+        base_name = opname[:-1]
+        out_pkt = getattr(tensorplay.ops.tp, base_name, None)
+        if out_pkt is not None:
+            if overload_name:
+                out_ov = getattr(out_pkt, overload_name, None)
+                if out_ov is not None:
+                    try:
+                        return _validate_inplace_result(
+                            target, out_ov(*resolved_args, **resolved_kwargs)
+                        )
+                    except (TypeError, RuntimeError):
+                        pass
+            try:
+                raw = out_pkt(*resolved_args, **resolved_kwargs)
+            except (TypeError, RuntimeError):
+                raw = None
+            if raw is not None:
+                return _validate_inplace_result(target, raw)
+        tp_fn = getattr(tensorplay, base_name, None)
+        if callable(tp_fn):
+            try:
+                raw = tp_fn(*resolved_args, **resolved_kwargs)
+            except (TypeError, RuntimeError):
+                raw = None
+            if raw is not None:
+                return _validate_inplace_result(target, raw)
+        method_fn = getattr(target, base_name, None)
+        if callable(method_fn):
+            try:
+                raw = method_fn(*resolved_args[1:], **resolved_kwargs)
+            except (TypeError, RuntimeError):
+                raw = None
+            if raw is not None:
+                return _validate_inplace_result(target, raw)
+
+        # Fallback for stateful in-place-only ops (e.g. uniform_/normal_):
+        # clone privately first so no external storage or saved tensor mutates.
+        private_clone = target.clone()
+        return _validate_inplace_result(
+            target, func(private_clone, *resolved_args[1:], **resolved_kwargs)
+        )
+
+    def register_single_view(
+        self,
+        opname: str,
+        parent_handle: tensorplay.Tensor,
+        resolved_parent: tensorplay.Tensor,
+        result: tensorplay.Tensor,
+        view_args: tuple[Any, ...],
+        view_kwargs: dict[str, Any],
+        *,
+        wrap_handle: bool = True,
+    ) -> tensorplay.Tensor:
+        parent_rec = self.register_base(parent_handle)
+        step = _ViewStep(
+            opname,
+            view_args,
+            view_kwargs,
+            tuple(resolved_parent.shape),
+            tuple(result.shape),
+        )
+        if wrap_handle:
+            return self.make_view_handle(parent_rec, (step,), result)
+        self.records[id(result)] = _TensorRecord(
+            parent_rec.box,
+            parent_rec.chain + (step,),
+            parent_rec.box.gen,
+            result,
+            result,
+        )
+        return result
+
+    def register_multi_view(
+        self,
+        opname: str,
+        parent_handle: tensorplay.Tensor,
+        resolved_parent: tensorplay.Tensor,
+        results: tuple[Any, ...],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        *,
+        wrap_handle: bool = True,
+    ) -> tuple[Any, ...]:
+        parent_rec = self.register_base(parent_handle)
+        parent_shape = tuple(resolved_parent.shape)
+        wrapped: list[Any] = []
+        if opname == "unbind":
+            dim = kwargs.get("dim", args[1] if len(args) > 1 else 0)
+            for idx, item in enumerate(results):
+                if isinstance(item, tensorplay.Tensor):
+                    out_item = item.clone() if self.remove_views else item
+                    step = _ViewStep(
+                        "select", (dim, idx), {}, parent_shape, tuple(out_item.shape)
+                    )
+                    if wrap_handle:
+                        wrapped.append(
+                            self.make_view_handle(parent_rec, (step,), out_item)
+                        )
+                    else:
+                        self.records[id(out_item)] = _TensorRecord(
+                            parent_rec.box,
+                            parent_rec.chain + (step,),
+                            parent_rec.box.gen,
+                            out_item,
+                            out_item,
+                        )
+                        wrapped.append(out_item)
+                else:
+                    wrapped.append(item)
+            return tuple(wrapped)
+
+        dim = kwargs.get("dim", args[2] if len(args) > 2 else 0)
+        offset = 0
+        for item in results:
+            if isinstance(item, tensorplay.Tensor):
+                length = int(item.shape[dim])
+                out_item = item.clone() if self.remove_views else item
+                step = _ViewStep(
+                    "slice",
+                    (dim, offset, offset + length, 1),
+                    {},
+                    parent_shape,
+                    tuple(out_item.shape),
+                )
+                if wrap_handle:
+                    wrapped.append(
+                        self.make_view_handle(parent_rec, (step,), out_item)
+                    )
+                else:
+                    self.records[id(out_item)] = _TensorRecord(
+                        parent_rec.box,
+                        parent_rec.chain + (step,),
+                        parent_rec.box.gen,
+                        out_item,
+                        out_item,
+                    )
+                    wrapped.append(out_item)
+                offset += length
+            else:
+                wrapped.append(item)
+        return tuple(wrapped)
+
+
+def _normalize_function_opname(func: Any) -> str:
+    return getattr(func, "__name__", "") or ""
+
+
+class _FunctionalizeFunctionMode(tensorplay.overrides.TensorPlayFunctionMode):
+    """Above-autograd mode intercepting Python/method in-place, out=, and view calls.
+
+    Intercepting above autograd guarantees that in-place writes on leaf
+    variables or tensors saved for backward are replaced by pure out-of-place
+    functional operations before autograd records version bumps or leaf checks.
+    """
+
+    def __init__(self, state: _FunctionalizeState) -> None:
+        self._state = state
+
+    def __tensorplay_function__(self, func, types_, args=(), kwargs=None):
+        del types_
+        state = self._state
+        kwargs = {} if kwargs is None else dict(kwargs)
+        if state.in_internal_op > 0:
+            return func(*args, **kwargs)
+
+        opname = _normalize_function_opname(func)
+        resolved_args = state.resolve_tree(args)
+        resolved_kwargs = state.resolve_tree(kwargs)
+
+        # 0. In-place view/metadata ops (`unsqueeze_`, `squeeze_`, `t_`, `transpose_`).
+        if (
+            opname in _INPLACE_VIEW_OP_NAMES
+            and len(args) >= 1
+            and isinstance(args[0], tensorplay.Tensor)
+        ):
+            return state.apply_inplace_view(
+                args[0], opname, resolved_args, resolved_kwargs
+            )
+
+        # 1. In-place method / op (`add_`, `relu_`, `copy_`, `zero_`, `fill_`, etc.)
+        if (
+            opname.endswith("_")
+            and not opname.endswith("__")
+            and len(args) >= 1
+            and isinstance(args[0], tensorplay.Tensor)
+        ):
+            state.in_internal_op += 1
+            try:
+                new_val = state.run_functional_inplace(
+                    func, opname, "", resolved_args, resolved_kwargs
+                )
+            finally:
+                state.in_internal_op -= 1
+            return state.commit_mutation(args[0], new_val)
+
+        # 1b. Functional ops with `inplace=True` (e.g. `F.relu(x, inplace=True)`).
+        if (
+            kwargs.get("inplace") is True
+            and len(args) >= 1
+            and isinstance(args[0], tensorplay.Tensor)
+        ):
+            non_inplace_kwargs = dict(resolved_kwargs)
+            non_inplace_kwargs["inplace"] = False
+            state.in_internal_op += 1
+            try:
+                new_val = func(*resolved_args, **non_inplace_kwargs)
+            finally:
+                state.in_internal_op -= 1
+            if isinstance(new_val, tensorplay.Tensor):
+                return state.commit_mutation(args[0], new_val)
+            return new_val
+
+        # 2. `out=` mutation ops (`tp.add(a, b, out=c)`).
+        if "out" in kwargs and isinstance(kwargs["out"], tensorplay.Tensor):
+            out_target = kwargs["out"]
+            no_out_kwargs = {
+                k: v for k, v in resolved_kwargs.items() if k != "out"
+            }
+            state.in_internal_op += 1
+            try:
+                new_val = func(*resolved_args, **no_out_kwargs)
+            except (TypeError, RuntimeError):
+                private_out = resolved_kwargs["out"].clone()
+                no_out_kwargs["out"] = private_out
+                new_val = func(*resolved_args, **no_out_kwargs)
+            finally:
+                state.in_internal_op -= 1
+            return state.commit_mutation(out_target, new_val)
+
+        # 3. Multi-output view ops (unbind / split / chunk / tensor_split).
+        if (
+            opname in ("unbind", "split", "split_with_sizes", "chunk", "tensor_split")
+            and len(args) >= 1
+            and isinstance(args[0], tensorplay.Tensor)
+        ):
+            state.in_internal_op += 1
+            try:
+                raw = func(*resolved_args, **resolved_kwargs)
+            finally:
+                state.in_internal_op -= 1
+            if isinstance(raw, (tuple, list)):
+                res = state.register_multi_view(
+                    opname,
+                    args[0],
+                    resolved_args[0],
+                    tuple(raw),
+                    resolved_args,
+                    resolved_kwargs,
+                    wrap_handle=True,
+                )
+                return list(res) if isinstance(raw, list) else res
+            return raw
+
+        # 4. Single-output view ops (`reshape`, `transpose`, `t`, `permute`, `narrow`, ...).
+        if (
+            opname in _VIEW_OP_NAMES
+            and len(args) >= 1
+            and isinstance(args[0], tensorplay.Tensor)
+        ):
+            state.in_internal_op += 1
+            try:
+                if _is_batched_tensor(resolved_args[0]) and opname in (
+                    "select",
+                    "slice",
+                    "narrow",
+                    "unsqueeze",
+                    "diagonal",
+                ):
+                    step = _ViewStep(
+                        opname,
+                        tuple(resolved_args[1:]),
+                        dict(resolved_kwargs),
+                        tuple(resolved_args[0].shape),
+                        (),
+                    )
+                    result = step.apply_forward(
+                        resolved_args[0], remove_views=state.remove_views
+                    )
+                elif state.remove_views:
+                    copy_pkt = getattr(tensorplay.ops.tp, f"{opname}_copy", None)
+                    result = None
+                    if copy_pkt is not None:
+                        try:
+                            result = copy_pkt(*resolved_args, **resolved_kwargs)
+                        except (TypeError, RuntimeError):
+                            result = None
+                    if result is None:
+                        raw = func(*resolved_args, **resolved_kwargs)
+                        result = (
+                            raw.clone()
+                            if isinstance(raw, tensorplay.Tensor)
+                            else raw
+                        )
+                else:
+                    result = func(*resolved_args, **resolved_kwargs)
+            finally:
+                state.in_internal_op -= 1
+            if isinstance(result, tensorplay.Tensor):
+                return state.register_single_view(
+                    opname,
+                    args[0],
+                    resolved_args[0],
+                    result,
+                    tuple(resolved_args[1:]),
+                    dict(resolved_kwargs),
+                    wrap_handle=True,
+                )
+            return result
+
+        # 5. Ordinary functional operator: pass resolved tensors through and
+        #    wrap returned tensors in _FunctionalTensor so subsequent `+=`,
+        #    `__setitem__`, `__getitem__`, and `.view()` are intercepted above
+        #    autograd.
+        state.suppress_dispatch_view += 1
+        try:
+            out = func(*resolved_args, **resolved_kwargs)
+        finally:
+            state.suppress_dispatch_view -= 1
+        return state.wrap_tree(out)
+
+
+class _FunctionalizeDispatchMode(tensorplay.utils._dispatch.TensorPlayDispatchMode):
+    """Dispatch mode converting lower-level in-place, view, and indexing ops.
+
+    Catches operators that operate on plain tensors (e.g. tensors produced by
+    factory functions like ``tp.zeros``) while sharing the same alias/view table
+    as :class:`_FunctionalizeFunctionMode`.
+    """
+
+    def __init__(
+        self,
+        state: _FunctionalizeState | None = None,
+        *,
+        remove_views: bool = False,
+    ) -> None:
+        super().__init__()
+        self._state = (
+            state if state is not None else _FunctionalizeState(remove_views=remove_views)
+        )
+        self._mode_token: Any = None
+
+    def __enter__(self):
+        super().__enter__()
+        current = _active_functionalize_modes.get()
+        self._mode_token = _active_functionalize_modes.set((*current, self))
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._mode_token is not None:
+            _active_functionalize_modes.reset(self._mode_token)
+            self._mode_token = None
+        return super().__exit__(exc_type, exc_val, exc_tb)
+
+    def _resolve(self, value: Any) -> Any:
+        return self._state.resolve(value)
+
+    def __tensorplay_dispatch__(self, func, types, args=(), kwargs=None):
+        del types
+        state = self._state
+        kwargs = {} if kwargs is None else dict(kwargs)
+        if state.in_internal_op > 0:
+            return func(*args, **kwargs)
+
+        opname = getattr(func, "_opname", "")
+        overload_name = getattr(func, "_overloadname", "")
+        resolved_args = state.resolve_tree(args)
+        resolved_kwargs = state.resolve_tree(kwargs)
+        restore_grad = state.outer_grad_enabled and any(
+            isinstance(leaf, tensorplay.Tensor) and leaf.requires_grad
+            for leaf in (*tree_leaves(resolved_args), *tree_leaves(resolved_kwargs))
+        )
+
+        # 0. In-place view/metadata ops on plain tensors.
+        if (
+            opname in _INPLACE_VIEW_OP_NAMES
+            and len(args) >= 1
+            and isinstance(args[0], tensorplay.Tensor)
+        ):
+            with tensorplay.set_grad_enabled(restore_grad):
+                return state.apply_inplace_view(
+                    args[0], opname, resolved_args, resolved_kwargs
+                )
+
+        # 1. In-place mutation ops (`foo_`) on plain tensors.
+        if (
+            opname.endswith("_")
+            and not opname.endswith("__")
+            and len(args) >= 1
+            and isinstance(args[0], tensorplay.Tensor)
+        ):
+            with tensorplay.set_grad_enabled(restore_grad):
+                state.in_internal_op += 1
+                try:
+                    new_val = state.run_functional_inplace(
+                        func, opname, overload_name, resolved_args, resolved_kwargs
+                    )
+                finally:
+                    state.in_internal_op -= 1
+                return state.commit_mutation(args[0], new_val)
+
+        # 2. `out=` mutation ops.
+        if "out" in kwargs and isinstance(kwargs["out"], tensorplay.Tensor):
+            out_target = kwargs["out"]
+            no_out_kwargs = {
+                k: v for k, v in resolved_kwargs.items() if k != "out"
+            }
+            with tensorplay.set_grad_enabled(restore_grad):
+                state.in_internal_op += 1
+                try:
+                    out_pkt = getattr(tensorplay.ops.tp, opname, None)
+                    if out_pkt is not None:
+                        try:
+                            new_val = out_pkt(*resolved_args, **no_out_kwargs)
+                        except (TypeError, RuntimeError):
+                            private_out = resolved_kwargs["out"].clone()
+                            no_out_kwargs["out"] = private_out
+                            new_val = func(*resolved_args, **no_out_kwargs)
+                    else:
+                        private_out = resolved_kwargs["out"].clone()
+                        no_out_kwargs["out"] = private_out
+                        new_val = func(*resolved_args, **no_out_kwargs)
+                finally:
+                    state.in_internal_op -= 1
+                return state.commit_mutation(out_target, new_val)
+
+        # 3. Multi-output view ops.
+        if (
+            state.suppress_dispatch_view == 0
+            and opname in ("unbind", "split", "split_with_sizes", "chunk", "tensor_split")
+            and len(args) >= 1
+            and isinstance(args[0], tensorplay.Tensor)
+        ):
+            with tensorplay.set_grad_enabled(restore_grad):
+                state.in_internal_op += 1
+                try:
+                    raw = func(*resolved_args, **resolved_kwargs)
+                finally:
+                    state.in_internal_op -= 1
+                if isinstance(raw, (tuple, list)):
+                    res = state.register_multi_view(
+                        opname,
+                        args[0],
+                        resolved_args[0],
+                        tuple(raw),
+                        resolved_args,
+                        resolved_kwargs,
+                        wrap_handle=False,
+                    )
+                    return list(res) if isinstance(raw, list) else res
+                return raw
+
+        # 4. Single-output view ops on plain tensors.
+        is_view = bool(getattr(func, "is_view", False)) or opname in _VIEW_OP_NAMES
+        if (
+            state.suppress_dispatch_view == 0
+            and is_view
+            and not overload_name.endswith("out")
+            and len(args) >= 1
+            and isinstance(args[0], tensorplay.Tensor)
+        ):
+            parent_handle = args[0]
+            resolved_parent = resolved_args[0]
+            with tensorplay.set_grad_enabled(restore_grad):
+                state.in_internal_op += 1
+                try:
+                    if state.remove_views:
+                        copy_pkt = getattr(tensorplay.ops.tp, f"{opname}_copy", None)
+                        result = None
+                        if copy_pkt is not None:
+                            try:
+                                result = copy_pkt(*resolved_args, **resolved_kwargs)
+                            except (TypeError, RuntimeError):
+                                result = None
+                        if result is None:
+                            raw = func(*resolved_args, **resolved_kwargs)
+                            result = (
+                                raw.clone()
+                                if isinstance(raw, tensorplay.Tensor)
+                                else raw
+                            )
+                    else:
+                        result = func(*resolved_args, **resolved_kwargs)
+                finally:
+                    state.in_internal_op -= 1
+            if isinstance(result, tensorplay.Tensor):
+                state.register_single_view(
+                    opname,
+                    parent_handle,
+                    resolved_parent,
+                    result,
+                    tuple(resolved_args[1:]),
+                    dict(resolved_kwargs),
+                    wrap_handle=False,
+                )
+            return result
+
+        # 5. Ordinary functional operator on plain tensors.
+        if restore_grad and any(
+            a is not b
+            for a, b in zip(tree_leaves(args), tree_leaves(resolved_args))
+            if isinstance(a, tensorplay.Tensor)
+        ):
+            with tensorplay.set_grad_enabled(True):
+                state.in_internal_op += 1
+                try:
+                    return func(*resolved_args, **resolved_kwargs)
+                finally:
+                    state.in_internal_op -= 1
+        return func(*resolved_args, **resolved_kwargs)
+
+
+def _ensure_distinct_outputs(outputs: Any, input_ptrs: set[int]) -> Any:
+    """Clone any output tensor that aliases an input or a sibling output."""
+    seen_ptrs = set(input_ptrs)
+
+    def _dedup(leaf: Any) -> Any:
+        if not isinstance(leaf, tensorplay.Tensor) or leaf.numel() == 0:
+            return leaf
+        ptr = int(leaf.data_ptr())
+        if ptr in seen_ptrs:
+            leaf = leaf.clone()
+            ptr = int(leaf.data_ptr())
+        seen_ptrs.add(ptr)
+        return leaf
+
+    return tree_map(_dedup, outputs)
+
+
+def _try_commute_transform(func: Callable, remove: str) -> Callable | None:
+    """Push ``functionalize`` inside direct ``vmap``/``grad`` wrappers so
+    native batch/grad unwrapping sees fully resolved functional tensors.
+    """
+    code = getattr(func, "__code__", None)
+    if code is None or not getattr(func, "__closure__", None):
+        return None
+    if not code.co_filename.endswith("apis.py"):
+        return None
+    try:
+        nonlocals = _inspect.getclosurevars(func).nonlocals
+    except Exception:
+        return None
+
+    inner = nonlocals.get("func")
+    if not callable(inner):
+        return None
+
+    remove_views = remove == "mutations_and_views"
+
+    if code.co_name == "wrapped" and {
+        "in_dims",
+        "out_dims",
+        "randomness",
+        "chunk_size",
+    }.issubset(nonlocals):
+        in_dims = nonlocals["in_dims"]
+        out_dims = nonlocals["out_dims"]
+        randomness = nonlocals["randomness"]
+        chunk_size = nonlocals["chunk_size"]
+        fn_inner = functionalize(inner, remove=remove)
+
+        @functools.wraps(func)
+        def wrapped_vmap(*args, **kwargs):
+            in_ptrs = (
+                {
+                    int(t.data_ptr())
+                    for t in tree_leaves((args, kwargs))
+                    if isinstance(t, tensorplay.Tensor) and t.numel() > 0
+                }
+                if remove_views
+                else set()
+            )
+            out = vmap_impl(
+                fn_inner, in_dims, out_dims, randomness, chunk_size, *args, **kwargs
+            )
+            return _ensure_distinct_outputs(out, in_ptrs) if remove_views else out
+
+        return wrapped_vmap
+
+    if code.co_name == "wrapper" and {"argnums", "has_aux"}.issubset(nonlocals):
+        qual = getattr(code, "co_qualname", "")
+        argnums = nonlocals["argnums"]
+        has_aux = nonlocals["has_aux"]
+        fn_inner = functionalize(inner, remove=remove)
+        if "grad_and_value" in qual:
+
+            @functools.wraps(func)
+            def wrapped_gav(*args, **kwargs):
+                return grad_and_value_impl(fn_inner, argnums, has_aux, args, kwargs)
+
+            return wrapped_gav
+        if "grad" in qual:
+
+            @functools.wraps(func)
+            def wrapped_grad(*args, **kwargs):
+                return grad_impl(fn_inner, argnums, has_aux, args, kwargs)
+
+            return wrapped_grad
+
+    return None
+
+
 @exposed_in("tensorplay.func")
 def functionalize(func: Callable, *, remove: str = "mutations") -> Callable:
-    """Returns a version of ``func`` that leaves its arguments untouched.
+    """Returns a version of ``func`` with in-place mutations removed.
 
-    ``func`` may write into its inputs in place; the wrapper hands it private
-    copies instead, so the caller's tensors -- and any views onto them -- come
-    back exactly as they went in, while the returned value is unchanged.
+    Inside the wrapped call, functional tensor handles and active function and
+    dispatch modes intercept in-place operators (``add_``, ``mul_``, ``relu_``,
+    ``copy_``, ``zero_``, ``fill_``, ``scatter_``, ``index_put_``,
+    ``masked_fill_``, augmented assignments, item assignments, in-place view
+    updates, and ``out=`` writes) and replace them with out-of-place functional
+    equivalents while tracking storage aliases and view chains.  Original input
+    tensors are never mutated, mutations through views remain visible through
+    their base and sibling views, and autograd history is preserved end-to-end
+    (including ``grad(functionalize(f))``, ``vmap(functionalize(f))``, and
+    ``functionalize(vmap(f))``).
 
     Args:
         func (Callable): the function to make side-effect free.
-        remove (str): ``"mutations"`` copies every tensor argument.
-            ``"mutations_and_views"`` additionally detaches the copies from any
-            aliasing they arrived with, so writes through a view of an argument
-            cannot reach another argument either.
+        remove (str): ``"mutations"`` removes in-place and ``out=`` mutations.
+            ``"mutations_and_views"`` additionally replaces aliasing view
+            operators with non-aliasing copies.
 
     Example:
 
@@ -1474,19 +3294,36 @@ def functionalize(func: Callable, *, remove: str = "mutations") -> Callable:
             f"functionalize(f, remove='{remove}'): remove must be one of "
             f"'mutations' or 'mutations_and_views'"
         )
+    commuted = _try_commute_transform(func, remove)
+    if commuted is not None:
+        return commuted
 
-    def copy_leaf(value):
-        if not isinstance(value, tensorplay.Tensor):
-            return value
-        if remove == "mutations_and_views":
-            # A contiguous copy shares storage with nothing, so writes through
-            # one argument can no longer be observed through another.
-            return value.detach().clone().contiguous().requires_grad_(value.requires_grad)
-        return value.clone()
+    remove_views = remove == "mutations_and_views"
 
     @functools.wraps(func)
     def wrapped(*args, **kwargs):
-        return func(*tree_map(copy_leaf, args), **tree_map(copy_leaf, kwargs))
+        state = _FunctionalizeState(remove_views=remove_views)
+        input_ptrs: set[int] = set()
+        if remove_views:
+            for leaf in tree_leaves((args, kwargs)):
+                if isinstance(leaf, tensorplay.Tensor) and leaf.numel() > 0:
+                    input_ptrs.add(int(leaf.data_ptr()))
+
+        def _prepare_input(leaf: Any) -> Any:
+            if not isinstance(leaf, tensorplay.Tensor):
+                return leaf
+            return state.wrap_fresh(leaf)
+
+        prep_args = tree_map(_prepare_input, args)
+        prep_kwargs = tree_map(_prepare_input, kwargs)
+        dispatch_mode = _FunctionalizeDispatchMode(state)
+        fn_mode = _FunctionalizeFunctionMode(state)
+        with dispatch_mode, fn_mode:
+            outputs = func(*prep_args, **prep_kwargs)
+        resolved_outputs = tree_map(state.resolve, outputs)
+        if remove_views:
+            return _ensure_distinct_outputs(resolved_outputs, input_ptrs)
+        return resolved_outputs
 
     return wrapped
 
@@ -1495,13 +3332,49 @@ def functionalize(func: Callable, *, remove: str = "mutations") -> Callable:
 def debug_unwrap(tensor: Any, *, recurse: bool = True) -> Any:
     """Returns the plain tensor underlying a transform's temporary wrapper.
 
-    Transforms in this build hand ordinary tensors to the function they wrap,
-    so there is nothing to strip and the argument is returned unchanged.  The
-    entry point exists so that debugging code written against it keeps working
-    if a wrapper representation is introduced later.
+    Unwraps active functionalization handles/aliases, batched transform tensors,
+    and forward-AD dual tensors.  Intended for debugging and inspection only.
     """
-    del recurse
-    return tensor
+    if not isinstance(tensor, tensorplay.Tensor):
+        return tensor
+
+    def _unwrap_once(value: tensorplay.Tensor) -> tuple[tensorplay.Tensor, bool]:
+        if isinstance(value, _FunctionalTensor):
+            return value._resolve(), True
+        modes = _active_functionalize_modes.get()
+        for mode in reversed(modes):
+            resolved = mode._resolve(value)
+            if resolved is not value:
+                return resolved, True
+        is_batched = getattr(tensorplay._C, "_transform_is_batched", None)
+        if callable(is_batched) and is_batched(value):
+            unwrap_all = getattr(tensorplay._C, "_transform_unwrap_all", None)
+            if recurse and callable(unwrap_all):
+                unwrapped = unwrap_all(value)
+                if unwrapped is not value:
+                    return unwrapped, True
+            unwrap_one = getattr(tensorplay._C, "_transform_unwrap", None)
+            if callable(unwrap_one):
+                for level in range(32, 0, -1):
+                    try:
+                        unwrapped, bdim = unwrap_one(value, level)
+                        if bdim is not None:
+                            return unwrapped, True
+                    except Exception:
+                        continue
+        active_dual = getattr(tensorplay._C, "_visible_dual_level", None)
+        if callable(active_dual) and active_dual() >= 0:
+            primal, tangent = tensorplay.autograd.forward_ad.unpack_dual(value)
+            if tangent is not None:
+                return primal, True
+        return value, False
+
+    current = tensor
+    while True:
+        next_val, changed = _unwrap_once(current)
+        current = next_val
+        if not changed or not recurse:
+            return current
 
 
 # ------------------------------------------------------------------- grad --

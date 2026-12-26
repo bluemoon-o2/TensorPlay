@@ -34,6 +34,18 @@ from ._cache_protocol import Cache
 
 __all__ = ["VMMPagedCache"]
 
+_FP8_KV_DTYPES: tuple[Any, ...] = tuple(
+    dt
+    for name in ("float8_e4m3fn", "float8_e5m2")
+    if (dt := getattr(tensorplay, name, None)) is not None
+)
+_SUPPORTED_CACHE_DTYPES: tuple[Any, ...] = (
+    tensorplay.float16,
+    tensorplay.bfloat16,
+    tensorplay.float32,
+    *_FP8_KV_DTYPES,
+)
+
 
 class _LayerState:
     __slots__ = (
@@ -153,6 +165,11 @@ class VMMPagedCache(Cache):
             raise ValueError(f"num_layers must be positive, got {num_layers}")
         if not isinstance(dtype, tensorplay.dtype):
             dtype = getattr(tensorplay, str(dtype))
+        if dtype not in _SUPPORTED_CACHE_DTYPES:
+            raise TypeError(
+                f"VMMPagedCache does not support dtype {dtype}; "
+                f"supported dtypes are {_SUPPORTED_CACHE_DTYPES}"
+            )
         if max_blocks_per_row is None:
             max_blocks_per_row = num_pages
         max_blocks_per_row = int(max_blocks_per_row)
@@ -423,20 +440,40 @@ class VMMPagedCache(Cache):
         state = self._require_layer(layer_idx)
         if row < 0 or row >= self.batch_size:
             raise IndexError(f"batch index {row} out of range")
-        return int(state.pages_per_row[row][block_idx])
+        pages = state.pages_per_row[row]
+        if block_idx < 0 or block_idx >= len(pages):
+            raise IndexError(
+                f"block_idx {block_idx} out of range for row {row} "
+                f"({len(pages)} blocks)"
+            )
+        return int(pages[block_idx])
 
     def page_refcount(self, page: int, layer_idx: int = 0) -> int:
         state = self._require_layer(layer_idx)
-        return int(state.page_refs.get(int(page), 0))
+        page_i = int(page)
+        if page_i < 0 or page_i >= self.num_pages:
+            raise IndexError(f"page index {page_i} out of range")
+        return int(state.page_refs.get(page_i, 0))
 
     def retain_page(self, page: int, layer_idx: int = 0) -> None:
         self._require_active("retain_page")
+        page_i = int(page)
+        if page_i < 0 or page_i >= self.num_pages:
+            raise IndexError(f"page index {page_i} out of range")
         state = self._ensure_layer(layer_idx)
-        self._retain_pages(state, [int(page)])
+        if page_i not in state.allocated:
+            raise RuntimeError(
+                f"cannot retain unallocated page {page_i} in layer {layer_idx}"
+            )
+        self._retain_pages(state, [page_i])
 
     def release_page(self, page: int, layer_idx: int = 0) -> None:
+        self._require_active("release_page")
+        page_i = int(page)
+        if page_i < 0 or page_i >= self.num_pages:
+            raise IndexError(f"page index {page_i} out of range")
         state = self._ensure_layer(layer_idx)
-        self._release_pages(state, [int(page)])
+        self._release_pages(state, [page_i])
 
     def adopt_row_pages(
         self,
@@ -469,13 +506,24 @@ class VMMPagedCache(Cache):
                 f"row {row} needs {needed} blocks, "
                 f"block table holds {self.max_blocks_per_row}"
             )
-        if state.pages_per_row[row]:
-            self._release_pages(state, state.pages_per_row[row])
-            state.pages_per_row[row] = []
-            state.table[row].fill_(-1)
+        for page_i in page_list:
+            if page_i < 0 or page_i >= self.num_pages:
+                raise IndexError(f"page index {page_i} out of range")
+            if page_i not in state.allocated:
+                raise RuntimeError(
+                    f"cannot adopt unallocated page {page_i} in layer {layer_idx}"
+                )
+        # Retain new pages BEFORE releasing old pages so overlapping adoption
+        # (including self-adoption) never drops a live page's refcount to zero
+        # or unmaps its physical VMM chunk.
+        old_pages = list(state.pages_per_row[row])
         if page_list:
             self._retain_pages(state, page_list)
-            state.pages_per_row[row] = list(page_list)
+        if old_pages:
+            self._release_pages(state, old_pages)
+        state.pages_per_row[row] = list(page_list)
+        state.table[row].fill_(-1)
+        if page_list:
             state.table[row, :needed] = tensorplay.tensor(
                 page_list, dtype=tensorplay.int32, device=self._device
             )
@@ -1006,8 +1054,8 @@ class VMMPagedCache(Cache):
         self, row: int, layer_idx: int = 0
     ) -> tuple[Tensor, Tensor]:
         """Gather one row as ``[heads, length, head_dim]`` tensors."""
-        state = self._require_layer(layer_idx)
         self._require_active("gather_row")
+        state = self._require_layer(layer_idx)
         if row < 0 or row >= self.batch_size:
             raise IndexError(f"batch index {row} out of range")
         length = state.seq_lens[row]
@@ -1365,6 +1413,69 @@ class VMMPagedCache(Cache):
         )
         return out, lse
 
+    def _normalize_fp8_scale(
+        self,
+        scale: float | Tensor | None,
+        target_dtype: Any,
+        name: str,
+    ) -> float | Tensor | None:
+        if scale is None:
+            return None
+        if not isinstance(scale, Tensor):
+            return float(scale)
+        s = scale.to(device=self._device, dtype=target_dtype)
+        if s.dim() == 0:
+            return s
+        if s.dim() == 1:
+            n = int(s.shape[0])
+            if n == 1:
+                return s.view(1, 1, 1, 1)
+            if n == self.num_kv_heads:
+                return s.view(1, 1, self.num_kv_heads, 1)
+            raise ValueError(
+                f"{name} 1-D scale must have length 1 or num_kv_heads "
+                f"({self.num_kv_heads}), got {tuple(s.shape)}"
+            )
+        if s.dim() == 4:
+            return s
+        if s.numel() == 1:
+            return s.reshape(1, 1, 1, 1)
+        raise ValueError(
+            f"unsupported {name} shape {tuple(s.shape)} for FP8 KV cache "
+            f"(expected scalar, 0-D, (1,), ({self.num_kv_heads},), or broadcastable 4-D)"
+        )
+
+    def _dequantize_fp8_pools(
+        self,
+        state: _LayerState,
+        target_dtype: Any,
+        k_scale: float | Tensor | None,
+        v_scale: float | Tensor | None,
+    ) -> tuple[Tensor, Tensor]:
+        """Cast live allocated FP8 pages into ``target_dtype`` for flash attention."""
+        ks = self._normalize_fp8_scale(k_scale, target_dtype, "k_scale")
+        vs = self._normalize_fp8_scale(v_scale, target_dtype, "v_scale")
+        k_cast = tensorplay.zeros(
+            state.k_pool.shape, dtype=target_dtype, device=self._device
+        )
+        v_cast = tensorplay.zeros(
+            state.v_pool.shape, dtype=target_dtype, device=self._device
+        )
+        ids = sorted(state.allocated)
+        if ids:
+            ids_dev = tensorplay.tensor(
+                ids, dtype=tensorplay.int64, device=self._device
+            )
+            k_live = state.k_pool.index_select(0, ids_dev).to(target_dtype)
+            v_live = state.v_pool.index_select(0, ids_dev).to(target_dtype)
+            if ks is not None:
+                k_live = k_live * ks
+            if vs is not None:
+                v_live = v_live * vs
+            k_cast.index_copy_(0, ids_dev, k_live)
+            v_cast.index_copy_(0, ids_dev, v_live)
+        return k_cast, v_cast
+
     def attention(
         self,
         query: Tensor,
@@ -1378,6 +1489,8 @@ class VMMPagedCache(Cache):
         cu_seq_q: Tensor | None = None,
         max_q: int | None = None,
         max_k: int | None = None,
+        k_scale: float | Tensor | None = None,
+        v_scale: float | Tensor | None = None,
     ) -> Tensor | tuple[Tensor, Tensor]:
         """Run paged attention for ``query`` against this cache layer.
 
@@ -1386,16 +1499,40 @@ class VMMPagedCache(Cache):
         the flash/varlen bottom-right convention: causal ``(-1, 0)`` lets a
         decode row see the whole cached prefix.  When capturing this call in
         a CUDA Graph that will replay after the cache grows, pass a fixed
-        ``max_k`` covering the final sequence length.
+        ``max_k`` covering the final sequence length.  For FP8 KV caches
+        (``float8_e4m3fn`` / ``float8_e5m2``), ``query`` may be ``float16``,
+        ``bfloat16``, ``float32``, or match the cache dtype, with optional
+        dequantization scales ``k_scale`` and ``v_scale``.
         """
         self._require_active("attention")
         state = self._require_layer(layer_idx)
         if not query.is_cuda:
             raise ValueError("query must be a CUDA tensor")
-        if query.dtype != self.dtype:
-            raise TypeError(
-                f"query dtype {query.dtype} does not match cache dtype {self.dtype}"
+        is_fp8_cache = self.dtype in _FP8_KV_DTYPES
+        if is_fp8_cache:
+            if query.dtype not in (
+                tensorplay.float16,
+                tensorplay.bfloat16,
+                tensorplay.float32,
+                self.dtype,
+            ):
+                raise TypeError(
+                    f"FP8 VMMPagedCache expects float16, bfloat16, float32, or "
+                    f"{self.dtype} query, got {query.dtype}"
+                )
+            compute_dtype = (
+                tensorplay.float16
+                if query.dtype in _FP8_KV_DTYPES
+                else query.dtype
             )
+            if query.dtype != compute_dtype:
+                query = query.to(compute_dtype)
+        else:
+            if query.dtype != self.dtype:
+                raise TypeError(
+                    f"query dtype {query.dtype} does not match cache dtype {self.dtype}"
+                )
+            compute_dtype = self.dtype
         if query.device != self._device_obj:
             raise ValueError(
                 f"query is on {query.device}, expected {self._device}"
@@ -1428,6 +1565,11 @@ class VMMPagedCache(Cache):
                 )
             if seq_q <= 0:
                 raise ValueError("query sequence length must be positive")
+            if heads <= 0 or heads % self.num_kv_heads != 0:
+                raise ValueError(
+                    f"query heads {heads} must be a positive multiple of "
+                    f"{self.num_kv_heads} KV heads"
+                )
             # A grouped query folds the query heads of one KV-head group into
             # the query-row axis so each key/value tile is loaded once for the
             # whole group.  For a single decode token that is a row-only fold;
@@ -1451,6 +1593,11 @@ class VMMPagedCache(Cache):
                     f"query head_dim {dim} does not match cache head_dim "
                     f"{self.head_dim}"
                 )
+            if heads <= 0 or heads % self.num_kv_heads != 0:
+                raise ValueError(
+                    f"query heads {heads} must be a positive multiple of "
+                    f"{self.num_kv_heads} KV heads"
+                )
             if cu_seq_q is None:
                 raise ValueError("packed query requires cu_seq_q")
             if (
@@ -1462,29 +1609,28 @@ class VMMPagedCache(Cache):
                 raise ValueError(
                     "cu_seq_q must be a CUDA int32 tensor of length batch_size + 1"
                 )
+            cu_vals = cu_seq_q.cpu().tolist()
+            if cu_vals[0] != 0 or cu_vals[-1] != total_q:
+                raise ValueError(
+                    f"cu_seq_q endpoints must be [0, {total_q}], "
+                    f"got [{cu_vals[0]}, {cu_vals[-1]}]"
+                )
+            lengths = [cu_vals[i + 1] - cu_vals[i] for i in range(self.batch_size)]
+            if any(length < 0 for length in lengths):
+                raise ValueError("cu_seq_q must be monotonically non-decreasing")
             packed_q = query.contiguous()
             cu_q = cu_seq_q
-            if max_q is None:
-                lengths = [
-                    int(cu_seq_q[i + 1]) - int(cu_seq_q[i])
-                    for i in range(self.batch_size)
-                ]
-                resolved_max_q = max(lengths) if lengths else 0
-            else:
-                resolved_max_q = int(max_q)
+            resolved_max_q = (
+                max(lengths) if max_q is None else int(max_q)
+            )
             if resolved_max_q <= 0:
                 raise ValueError("query must contain at least one token")
         else:
             raise ValueError(
                 f"query must have rank 3 (packed) or 4 (batched), got {query.dim()}"
             )
-        if heads <= 0 or heads % self.num_kv_heads != 0:
-            raise ValueError(
-                f"query heads {heads} must be a positive multiple of "
-                f"{self.num_kv_heads} KV heads"
-            )
         resolved_max_k = live_max if max_k is None else max(int(max_k), live_max)
-        if grouped_decode or folded_multi:
+        if not is_fp8_cache and (grouped_decode or folded_multi):
             shared = self._shared_prefix_attention(
                 state,
                 query,
@@ -1531,10 +1677,16 @@ class VMMPagedCache(Cache):
         if grouped_decode:
             call_window_left = -1
             call_window_right = -1
+        if is_fp8_cache:
+            k_pool_attn, v_pool_attn = self._dequantize_fp8_pools(
+                state, compute_dtype, k_scale, v_scale
+            )
+        else:
+            k_pool_attn, v_pool_attn = state.k_pool, state.v_pool
         out, lse, *_ = tensorplay.ops.tp._flash_attention_forward(
             packed_q,
-            state.k_pool,
-            state.v_pool,
+            k_pool_attn,
+            v_pool_attn,
             cu_q,
             None,
             resolved_max_q,
@@ -1580,6 +1732,8 @@ class VMMPagedCache(Cache):
         softcap: float | None = None,
         max_k: int | None = None,
         return_lse: bool = False,
+        k_scale: float | Tensor | None = None,
+        v_scale: float | Tensor | None = None,
     ) -> Tensor | tuple[Tensor, Tensor]:
         """Run paged attention for one row independently of the cache batch.
 
@@ -1595,10 +1749,31 @@ class VMMPagedCache(Cache):
             raise IndexError(f"batch index {row} out of range")
         if not query.is_cuda:
             raise ValueError("query must be a CUDA tensor")
-        if query.dtype != self.dtype:
-            raise TypeError(
-                f"query dtype {query.dtype} does not match cache dtype {self.dtype}"
+        is_fp8_cache = self.dtype in _FP8_KV_DTYPES
+        if is_fp8_cache:
+            if query.dtype not in (
+                tensorplay.float16,
+                tensorplay.bfloat16,
+                tensorplay.float32,
+                self.dtype,
+            ):
+                raise TypeError(
+                    f"FP8 VMMPagedCache expects float16, bfloat16, float32, or "
+                    f"{self.dtype} query, got {query.dtype}"
+                )
+            compute_dtype = (
+                tensorplay.float16
+                if query.dtype in _FP8_KV_DTYPES
+                else query.dtype
             )
+            if query.dtype != compute_dtype:
+                query = query.to(compute_dtype)
+        else:
+            if query.dtype != self.dtype:
+                raise TypeError(
+                    f"query dtype {query.dtype} does not match cache dtype {self.dtype}"
+                )
+            compute_dtype = self.dtype
         if query.device != self._device_obj:
             raise ValueError(
                 f"query is on {query.device}, expected {self._device}"
@@ -1637,10 +1812,16 @@ class VMMPagedCache(Cache):
         )
         table_rows = state.table[row : row + 1].contiguous()
         is_causal = tuple(window_size) == (-1, 0)
+        if is_fp8_cache:
+            k_pool_attn, v_pool_attn = self._dequantize_fp8_pools(
+                state, compute_dtype, k_scale, v_scale
+            )
+        else:
+            k_pool_attn, v_pool_attn = state.k_pool, state.v_pool
         out, lse, *_ = tensorplay.ops.tp._flash_attention_forward(
             packed_q,
-            state.k_pool,
-            state.v_pool,
+            k_pool_attn,
+            v_pool_attn,
             cu_q,
             None,
             seq_q,
@@ -1675,10 +1856,16 @@ class VMMPagedCache(Cache):
     def drop_rows(self, batch_indices: int | Iterable[int]) -> None:
         """Release all pages owned by the named batch rows."""
         self._require_active("drop_rows")
+        if isinstance(batch_indices, bool):
+            raise TypeError("batch_indices must be an int or iterable of ints, not bool")
         if isinstance(batch_indices, int):
             rows = [batch_indices]
         else:
-            rows = [int(index) for index in batch_indices]
+            rows = []
+            for index in batch_indices:
+                if isinstance(index, bool):
+                    raise TypeError("batch index must be an int, not bool")
+                rows.append(int(index))
         for row in rows:
             if row < 0 or row >= self.batch_size:
                 raise IndexError(f"batch index {row} out of range")
@@ -1756,7 +1943,8 @@ class VMMPagedCache(Cache):
         if callbacks is None:
             callbacks = []
             self._reset_callbacks = callbacks
-        callbacks.append(callback)
+        if callback not in callbacks:
+            callbacks.append(callback)
 
     def reset(self) -> None:
         """Release all pages and clear all layers' tables; the cache can be
