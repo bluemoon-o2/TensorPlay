@@ -49,8 +49,10 @@ jobs:
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
           EVENT_NAME: ${{ github.event.workflow_run.event }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_CREATED_AT: ${{ github.event.workflow_run.created_at }}
           MIN_TIMEOUT_MINUTES: "330"
         shell: bash
         run: |
@@ -70,8 +72,10 @@ jobs:
           attempt = int(os.environ["RUN_ATTEMPT"])
           wf_name = os.environ["WORKFLOW_NAME"]
           event_name = os.environ["EVENT_NAME"]
+          workflow_id = os.environ["WORKFLOW_ID"]
           head_branch = os.environ.get("HEAD_BRANCH", "")
           head_sha = os.environ.get("HEAD_SHA", "")
+          run_created_at = os.environ.get("RUN_CREATED_AT", "")
           min_timeout_min = int(os.environ.get("MIN_TIMEOUT_MINUTES", "330"))
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
 
@@ -99,22 +103,27 @@ jobs:
                   raw = resp.read().decode("utf-8", errors="replace")
                   return resp.status, (json.loads(raw) if raw.strip() else None)
 
-          # Guard 1: For push runs, confirm head_sha is still the branch tip.
-          if event_name == "push" and head_branch and head_sha:
-              encoded_branch = urllib.parse.quote(head_branch, safe="/")
+          # Guard 1: For push runs, skip only if a newer run of the same workflow
+          # already exists on the same branch (docs/.github pushes ignored by
+          # paths-ignore advance the git tip without superseding this run).
+          if event_name == "push" and head_branch and run_created_at:
+              q = urllib.parse.urlencode({"branch": head_branch, "event": "push", "per_page": "10"})
               try:
-                  _, ref = gh(f"/repos/{repo}/git/ref/heads/{encoded_branch}")
-                  tip_sha = ref["object"]["sha"]
-                  if tip_sha != head_sha:
+                  _, recent = gh(f"/repos/{repo}/actions/workflows/{workflow_id}/runs?{q}")
+                  newer = [
+                      r for r in recent.get("workflow_runs", [])
+                      if str(r["id"]) != str(run_id) and r.get("created_at", "") > run_created_at
+                  ]
+                  if newer:
                       log_summary(
-                          f"Skip retry for {wf_name} #{run_id}: branch `{head_branch}` "
-                          f"moved from `{head_sha[:8]}` to `{tip_sha[:8]}`."
+                          f"Skip retry for {wf_name} #{run_id}: superseded by newer run "
+                          f"`#{newer[0]['id']}` (`{newer[0]['head_sha'][:8]}`) on `{head_branch}`."
                       )
                       sys.exit(0)
               except urllib.error.HTTPError as e:
                   log_summary(
-                      f"Skip retry for {wf_name} #{run_id}: could not verify branch "
-                      f"`{head_branch}` tip (HTTP {e.code})."
+                      f"Skip retry for {wf_name} #{run_id}: could not inspect newer runs "
+                      f"on `{head_branch}` (HTTP {e.code})."
                   )
                   sys.exit(0)
 
