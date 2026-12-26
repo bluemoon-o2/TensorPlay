@@ -740,7 +740,7 @@ jobs:
           PY
 
       - name: Run regression tests
-        if: ${{ (inputs.cuda == 'cpu' && inputs.rocm == '') || inputs.run_test_suite }}
+        if: ${{ ((inputs.cuda == 'cpu' && inputs.rocm == '') || inputs.run_test_suite) && matrix.test_files != '' }}
         shell: bash
         env:
           TEST_FILES: ${{ matrix.test_files }}

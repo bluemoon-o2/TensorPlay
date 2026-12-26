@@ -1243,14 +1243,25 @@ TP_PLAY_API TP_PlayStatus tp_play_query_output_slot(
             "sizevars must be non-null when querying dynamic-shape outputs");
     }
     TP_PlaySlotInfo slot = handle->output_slots[static_cast<size_t>(index)];
-    static_assert(sizeof(long) == sizeof(int64_t), "expected 64-bit long on Linux x86_64/aarch64");
     if (handle->query_output_shape_fn) {
         std::vector<int64_t> sizes_buf(
             static_cast<size_t>(std::max<int32_t>(slot.dim, TP_PLAY_MAX_RANK)), 0);
         std::vector<int64_t> strides_buf(
             static_cast<size_t>(std::max<int32_t>(slot.dim, TP_PLAY_MAX_RANK)), 0);
         int64_t nbytes = 0;
-        const long* sv = reinterpret_cast<const long*>(sizevars);
+        std::vector<long> sv_narrow;
+        const long* sv = nullptr;
+        if (sizevars) {
+            if constexpr (sizeof(long) == sizeof(int64_t)) {
+                sv = reinterpret_cast<const long*>(sizevars);
+            } else {
+                sv_narrow.resize(handle->sizevar_names.size());
+                for (size_t i = 0; i < sv_narrow.size(); ++i) {
+                    sv_narrow[i] = static_cast<long>(sizevars[i]);
+                }
+                sv = sv_narrow.data();
+            }
+        }
         const int rc = handle->query_output_shape_fn(
             index, sv, sizes_buf.data(), strides_buf.data(), &nbytes);
         if (rc != 0) {
@@ -1325,8 +1336,19 @@ TP_PLAY_API TP_PlayStatus tp_play_run(
             TP_PLAY_ERR_RUNTIME,
             "external_weights model requires tp_play_set_constants before tp_play_run");
     }
-    static_assert(sizeof(long) == sizeof(int64_t), "expected 64-bit long on Linux x86_64/aarch64");
-    const long* sv = reinterpret_cast<const long*>(sizevars);
+    std::vector<long> sv_narrow;
+    const long* sv = nullptr;
+    if (sizevars) {
+        if constexpr (sizeof(long) == sizeof(int64_t)) {
+            sv = reinterpret_cast<const long*>(sizevars);
+        } else {
+            sv_narrow.resize(handle->sizevar_names.size());
+            for (size_t i = 0; i < sv_narrow.size(); ++i) {
+                sv_narrow[i] = static_cast<long>(sizevars[i]);
+            }
+            sv = sv_narrow.data();
+        }
+    }
     int rc = 0;
     if (handle->entry_stream_fn) {
         rc = handle->entry_stream_fn(inputs, outputs, sv, stream);
