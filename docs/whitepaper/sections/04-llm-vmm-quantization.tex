@@ -1,0 +1,101 @@
+% ==============================================================================
+% 第 4 章：前沿大模型原语、VMM 显存服务与全链路低比特量化
+% ==============================================================================
+\section{前沿大模型原语、VMM 显存服务与全链路低比特量化}
+\label{sec:llm-vmm-quant}
+
+当前基础模型的架构创新已远超标准多头注意力（MHA）与稠密前馈网络的范畴：多头潜变量注意力（MLA）~\cite{deepseek2024mla}、门控线性注意力（GatedDeltaNet）~\cite{yang2024gdn}、压缩稀疏注意力（CSA）、百专家细粒度路由以及超长上下文分页键值缓存管理~\cite{kwon2023paged,zheng2024radix}，都已成为前沿模型的常态配置。如果底层框架缺乏对这些机制的一等公民支持，研究者与生产团队就会被迫在不同脚本中重复实现低效胶水，导致图编译中断与显存浪费。TensorPlay 在模型库与量化库中将这些组件原生收敛并全线打通 Stax 图编译。
+
+\subsection{可组合前沿模型积木与块稀疏灵活注意力}
+\label{subsec:llm-primitives}
+
+TensorPlay 围绕统一的可组合 Transformer 块抽象，允许通过声明式配置任意混搭不同注意力与前馈结构：注意力家族完整覆盖分组查询注意力（GQA）、支持低秩压缩矩阵吸收进投影权重的 MLA 潜变量解码路径~\cite{deepseek2024mla}、采用分块 WY 表示消除循环串行瓶颈的 GatedDeltaNet 与 KimiDeltaAttention 线性注意力~\cite{yang2024gdn}，以及配备闪电索引器的压缩稀疏注意力（CSA）；配套提供 6 种长上下文缩放旋转位置编码（RoPE）变体与对接零同步分组矩阵乘的混合专家层（MoE）。
+
+针对文档隔离、前缀双向、滑动窗口加全局汇点以及投机解码树形掩码等非标准注意力需求，框架原生实现灵活注意力（\texttt{flex\_attention}），其核心是将逐位置掩码判定函数提升为二维分块稀疏结构，如图~\ref{fig:block-mask} 所示。在按 $128\times 128$ 划分后的注意力网格中，空块整块跳过零计算，完整块直接走无掩码满速 FlashAttention 分块矩阵乘~\cite{dao2023fa2}，仅对跨越边界的少量部分块逐位置求值掩码函数，从而兼顾算法表达自由度与硬件高吞吐。
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.86\textwidth]{figures/10-block-mask.png}
+  \caption{灵活注意力（\texttt{flex\_attention}）的块稀疏掩码压缩原理。将逐位置因果掩码按 $128\times 128$ 分块划分为完整块、部分块与空块，仅对边界部分块调用掩码函数，整块跳过空白区域。}
+  \label{fig:block-mask}
+\end{figure}
+
+\subsection{驱动级 VMM 分页 KV 缓存与地址不变前缀服务}
+\label{subsec:llm-vmm-kv}
+
+在线推理中的 KV 缓存管理已历经两代演进：PagedAttention~\cite{kwon2023paged} 通过软件页表逻辑切片消除了静态预分配导致的显存空置，RadixAttention~\cite{zheng2024radix} 进一步借助基数树实现了多轮对话与系统提示词的零拷贝前缀复用。但在强化学习交替训练/采样或高并发显存抢占场景下，纯软件分页仍面临一处棘手瓶颈：一旦为了给训练腾出显存而释放 KV 缓存块，重新分配后底层张量指针发生变化，导致此前录制的全部 CUDA Graph 作废，触发秒级重录开销。
+
+TensorPlay 基于第~\ref{subsec:core-p10-memory} 章的驱动级 CUDA VMM Arena，内置了 \textbf{VMMPagedCache} 与内容寻址基数树前缀缓存 \textbf{VMMPrefixCache}，将分页与前缀复用直接下沉到虚拟内存硬件页表层，如图~\ref{fig:vmm-kv-evolution} 所示。每一层注意力在初始化时仅预留一段固定基址的连续虚拟地址区间（不消耗任何物理显存），随后在序列增长时按需映射 2 MiB 对齐物理页；共享相同提示词前缀的请求直接共享底层物理页，并在内容分叉写入时触发页级写时复制（CoW）。
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tpfigurebox}
+  \begin{tikzpicture}[font=\sffamily]
+    % Stage 1
+    \node[anchor=west, font=\footnotesize\bfseries, color=tpindigo] at (0, 3.35) {阶段 1：活跃推理（按需映射 + 前缀共享）};
+    \draw[tpblue, thick, rounded corners=3pt, fill=tpbluelight!55] (0, 1.95) rectangle (4.55, 3.08);
+    \node[font=\scriptsize\bfseries, color=tpindigo] at (2.28, 2.86) {固定虚拟地址 VA = \texttt{0x7f00\_0000}};
+    \fill[tpbluesoft!55, draw=tpblue] (0.20, 2.15) rectangle (1.45, 2.62);
+    \node[font=\tiny\bfseries, color=tpnavy] at (0.82, 2.38) {共享前缀页};
+    \fill[tpgreenlight, draw=tpgreen] (1.55, 2.15) rectangle (2.75, 2.62);
+    \node[font=\tiny\bfseries, color=tpgreen!85!black] at (2.15, 2.38) {请求私有页};
+    \fill[tpslatelight, draw=tpborder, dashed] (2.85, 2.15) rectangle (4.35, 2.62);
+    \node[font=\tiny, color=tpslate] at (3.60, 2.38) {未映射 (0 B)};
+
+    \draw[tpgreen, thick, rounded corners=3pt, fill=tpgreenlight!70] (0, 0.45) rectangle (4.55, 1.30);
+    \node[font=\scriptsize\bfseries, color=tpgreen!85!black] at (2.28, 1.06) {物理显存页池（仅 24.0 MiB）};
+    \node[font=\tiny, color=tpslate] at (2.28, 0.72) {对比静态预分配 264.2 MiB（降低 11.01$\times$）};
+    \draw[tpbluearrow] (0.82, 2.15) -- (1.10, 1.30);
+    \draw[tpbluearrow] (2.15, 2.15) -- (2.35, 1.30);
+
+    % Arrow 1->2
+    \draw[tparrow, line width=1.15pt, color=tpamber!90!black] (4.70, 2.52) -- node[above, font=\scriptsize\bfseries, color=tpamber!85!black] {挂起} node[below, font=\tiny, color=tpslate] {解除映射} (5.70, 2.52);
+
+    % Stage 2
+    \node[anchor=west, font=\footnotesize\bfseries, color=tpamber!85!black] at (5.85, 3.35) {阶段 2：挂起休眠（0 B 物理显存）};
+    \draw[tpblue, thick, rounded corners=3pt, fill=tpbluelight!55] (5.85, 1.95) rectangle (10.40, 3.08);
+    \node[font=\scriptsize\bfseries, color=tpindigo] at (8.12, 2.86) {固定虚拟地址 VA = \texttt{0x7f00\_0000}（不变）};
+    \fill[tpamberlight, draw=tpamber, dashed] (6.05, 2.15) rectangle (10.20, 2.62);
+    \node[font=\tiny\bfseries, color=tpamber!85!black] at (8.12, 2.38) {虚拟地址区间完整保留 $\cdot$ 物理页已全部归还驱动};
+
+    \draw[tpamber, thick, rounded corners=3pt, fill=tpamberlight!80] (5.85, 0.45) rectangle (10.40, 1.30);
+    \node[font=\scriptsize\bfseries, color=tpamber!85!black] at (8.12, 1.06) {物理显存占用 = 0 B};
+    \node[font=\tiny, color=tpslate] at (8.12, 0.72) {显存全量让渡给训练或强化学习更新阶段};
+
+    % Arrow 2->3
+    \draw[tpgreenarrow, line width=1.15pt] (10.55, 2.52) -- node[above, font=\scriptsize\bfseries, color=tpgreen!85!black] {恢复} node[below, font=\tiny, color=tpslate] {重新映射} (11.55, 2.52);
+
+    % Stage 3
+    \node[anchor=west, font=\footnotesize\bfseries, color=tpgreen!85!black] at (11.70, 3.35) {阶段 3：恢复服务（CUDA Graph 零重录）};
+    \draw[tpblue, thick, rounded corners=3pt, fill=tpbluelight!55] (11.70, 1.95) rectangle (16.25, 3.08);
+    \node[font=\scriptsize\bfseries, color=tpindigo] at (13.98, 2.86) {固定虚拟地址 VA = \texttt{0x7f00\_0000}（恒定）};
+    \fill[tpbluesoft!55, draw=tpblue] (11.90, 2.15) rectangle (13.35, 2.62);
+    \node[font=\tiny\bfseries, color=tpnavy] at (12.62, 2.38) {新物理页 A};
+    \fill[tpgreenlight, draw=tpgreen] (13.45, 2.15) rectangle (14.90, 2.62);
+    \node[font=\tiny\bfseries, color=tpgreen!85!black] at (14.18, 2.38) {新物理页 B};
+    \fill[tpslatelight, draw=tpborder, dashed] (15.00, 2.15) rectangle (16.05, 2.62);
+    \node[font=\tiny, color=tpslate] at (15.52, 2.38) {未映射};
+
+    \draw[tpblue, thick, rounded corners=3pt, fill=tpbluelight!80] (11.70, 0.45) rectangle (16.25, 1.30);
+    \node[font=\scriptsize\bfseries, color=tpindigo] at (13.98, 1.06) {已录 CUDA Graph 指针 100\% 有效};
+    \node[font=\tiny, color=tpslate] at (13.98, 0.72) {挂起/恢复快 4.8$\times$--9.6$\times$ $\cdot$ 端到端服务提速 2.60$\times$};
+    \draw[tpbluearrow] (12.62, 2.15) -- (13.10, 1.30);
+    \draw[tpbluearrow] (14.18, 2.15) -- (14.55, 1.30);
+  \end{tikzpicture}
+  \end{tpfigurebox}
+  \caption{驱动级 VMM 分页 KV 缓存在活跃服务、挂起休眠与恢复服务三个阶段的地址演化机制。解耦固定虚拟地址与离散物理页后，物理显存可清零让渡给训练任务，同时完整保留已录制 CUDA Graph 的指针有效性。}
+  \label{fig:vmm-kv-evolution}
+\end{figure}
+
+当推理实例进入挂起态时，系统仅解除物理页映射并将显存归还驱动（物理显存占用严格归零），但虚拟地址空间完好保留；恢复服务时向同一虚拟基址重新映射新物理页，已录制的 CUDA Graph 无需重新捕获即可直接重放。实测表明，在多请求共享前缀基准中，VMM 前缀缓存将物理 KV 显存由 264.2 MiB 压降至 \textbf{24.0 MiB}（降低 \textbf{11.01$\times$}），Prefill 阶段提速 \textbf{3.90$\times$}，端到端服务提速 \textbf{2.60$\times$}，投机解码验证提速 \textbf{1.87$\times$--6.10$\times$}，挂起与恢复切换较重建缓存快 \textbf{4.8$\times$--9.6$\times$}。
+
+\subsection{全链路可编译量化、2:4 硬件稀疏与低比特优化器}
+\label{subsec:llm-ao}
+
+模型压缩工具箱 \texttt{tensorplay.ao} 将权重量化、训练感知量化、半结构化剪枝、KV 缓存量化与低比特优化器整合为统一的可编译体系，解决了传统量化权重一旦封装便无法进入图编译器的顽疾。
+
+\textbf{12 类编译安全权重张量子类。} 依托 128 位分发器的 Python 拦截键，压缩权重以一等张量子类封装底层低比特数据与缩放因子，全部 12 种格式均原生兼容 \texttt{tp.compile} 图编译。格式谱系涵盖面向 Blackwell 硬件的 \textbf{NVFP4}（16 元素块双层缩放，单次反量化核仅 29.7 $\mu$s）、符合 OCP 微缩放规范~\cite{ocpmx2023} 的 \textbf{MXFP4}（4.25 比特/权重）与 \textbf{MXFP8}、分组 \textbf{Int4}（26.6 $\mu$s）、面向 QLoRA 的 \textbf{NF4}，以及按通道/按张量 \textbf{Int8} 与 \textbf{Float8} 权重。在训练侧，提供带延迟缩放因子的可训练 FP8 线性层，借鉴细粒度 FP8 混合精度训练实践~\cite{deepseek2024mla} 在保证梯度动态范围稳定的同时加速矩阵乘。
+
+\textbf{混合精度配方、主流量化算法与 2:4 硬件稀疏。} 针对不同层对低比特截断敏感度的显著差异，工具箱提供基于模块全限定名的混合精度路由与信噪比（SQNR）敏感度分析，自动将嵌入层与敏感投影保留高精度，其余主体层下推至 4 比特或 8 比特；完整内置 GPTQ~\cite{frantar2023gptq}、AWQ~\cite{lin2024awq}、SmoothQuant~\cite{xiao2023sq} 训练后量化与带直通估计器的量化感知训练（QAT）。在结构化稀疏方面，结合 Wanda 权重-激活联合重要性剪枝生成 2:4 稀疏掩码，直接对接 P10 的 SM80+ 硬件稀疏张量核心内核。
+
+\textbf{低比特 KV 缓存与低比特优化器。} 在推理端提供支持原生 FP8 解码内核的量化 KV 缓存，将单词元缓存体积再压减半；在训练端提供原生融合 CUDA 8 比特与 4 比特 AdamW 优化器，在单内核内完成一二阶动量的反量化读取、参数更新与动态块重压缩写回，将优化器状态显存分别削减 \textbf{74\%} 与 \textbf{86\%}，显著拓宽单卡微调的参数规模上限。

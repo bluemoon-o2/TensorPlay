@@ -1,77 +1,47 @@
-# TensorPlay 白皮书 — LaTeX 可发表版
+# TensorPlay 核心框架与 Mega 生态技术白皮书（v1.5.0a0）
 
-**业界最高标准，Windows `E:\texlive` 本地可编译，已全面中文化**
+本目录包含 **TensorPlay 核心框架与 Mega 生态技术白皮书**的完整 LaTeX 源码、统一色板矢量图表与编译产物 [`main.pdf`](main.pdf)。全书按业界旗舰技术白皮书体例编排：极简封面（p.1）、三段式克制摘要与读者导引（p.2）、单页紧凑目录（p.3），**第 4 页直接进入第 1 章正文**；正文收束为 8 个纵深主章，每章新页起章并配动态章名页眉，全书原位补齐 14 篇学术/工程文献引用，源码导航、复现命令与双栏缩略语/术语表统一归档于书末附录 A--B。
 
-本目录包含 TensorPlay 白皮书的可发表 LaTeX 源码。与高层概述不同，本文档以 `path:line` 援引**具体**机制：33 槽 `DispatchTable`、`TENSORPLAY_LIBRARY_IMPL` 静态注册、7 步 `TensorIterator` 流水线、显式有向无环图（无 Tape）、按 `sequence_nr` 排序的 `ReadyQueue`、`SavedVariable` 版本守卫、偏移 23 的 `Vmap` 键，以及 `OpRecord / GpuTimerPair / Cupti / Nvtx` 剖析器栈。**全文已译为中文**，正文、标题、图表标题、术语表均为中文，代码清单与 `path:line` 援引保持原文。
+## 目录结构（8 大主章 + 参考文献 + 附录 A--B）
 
-## 文件结构
-
-```
+```text
 docs/whitepaper/
-├── main.tex                 # 导言 + 摘要 + \input{sections/*.tex}（已配置 ctex 中文支持）
+├── main.tex                                         # 封面、摘要、单页目录、统一色板与主控模板
+├── main.pdf                                         # 最新编译产物（本地构建，不入 Git）
 ├── sections/
-│   ├── 01-introduction.tex  # 问题、核心机制、范围（已中文化）
-│   ├── 02-architecture.tex  # 四支柱、CMake 有向无环图、虚接口（已中文化）
-│   ├── 03-redispatch.tex    # 分发键 13、分发器 214 行、宏、双绑定（已中文化）
-│   ├── 04-profiler.tex      # OpRecord、GpuTimerPair、Cupti/Nvtx/Itt、开销（已中文化）
-│   ├── 05-autograd.tex      # Node/Edge/GraphTask/InputBuffer/Engine、SavedVariable、Anomaly（已中文化）
-│   ├── 06-vmap.tex          # 偏移 23 的向量化映射、TransformDispatch、BatchingKernels（已中文化）
-│   ├── 07-memory.tex        # DataPtr、Storage、TensorImpl、Tensor、MemoryFormat（已中文化）
-│   ├── 07b-tensoriterator.tex # 张量迭代器流水线（已中文化）
-│   ├── 08-codegen.tex       # YAML 契约、7 个生成器、构建分段（已中文化）
-│   ├── 08b-compiler-frontend.tex # 图编译管线（一）：捕获、六 pass 流水线、两套分解、AOT 联合图与最小割分割、守卫四元组、区域缓存
-│   ├── 08c-stax-lowering.tex # 图编译管线（二）：stax 后端入口与选项、12 级降级查找链、循环 IR、物化阈值、调度器节点族、三条代码生成路线、两级缓存
-│   ├── 08d-native-graph.tex # 原生图运行时：ValueNode/OpNode/Graph、最后一次使用即释放、并行门控、fused_mul_add 融合、custom_op 桥
-│   ├── 09-evaluation.tex    # 可读性、正确性守卫、裁剪轴（已中文化）
-│   └── 10-appendix.tex      # 可复现性、Windows 构建、文件地图（已中文化）
-├── glossary.tex             # 术语与缩写（已中文化）
-└── figures/                 # TikZ 内联插图，无需外部 PDF
+│   ├── 01-architecture-overview.tex                 # 第 1 章：背景、设计约束与全栈体系结构
+│   ├── 02-core-runtime-autograd.tex                 # 第 2 章：TensorPlay 核引擎（P10、128 位分发、C11 ABI、TPX）
+│   ├── 03-compiler-stax-deployment.tex              # 第 3 章：全栈编译与云端同源部署（GraphCore、Stax Gen-3、.play v2、TRT）
+│   ├── 04-llm-vmm-quantization.tex                  # 第 4 章：前沿大模型原语、VMM 显存服务与全链路低比特量化
+│   ├── 05-distributed-megatrain.tex                 # 第 5 章：5D 分布式并行与 megaTrain 大规模训练引擎
+│   ├── 06-megainfer-serving.tex                     # 第 6 章：MegaInfer：配置优先 Day-0 高吞吐推理服务引擎
+│   ├── 07-megarl-posttraining.tex                   # 第 7 章：megaRL：异步强化学习后训练与高效增量权重同步
+│   ├── 08-heterogeneous-benchmarks-governance.tex   # 第 8 章：异构算力、领域生态、全栈实测与工程治理
+│   ├── 09-appendix-engineering.tex                  # 附录 A：全栈源码导航地图、环境变量与开发者复现清单
+│   └── 10-appendix-glossary.tex                     # 附录 B：双栏缩略语速查与分层核心架构术语表
+└── figures/
+    ├── cover_preview.png                            # 由最新 main.pdf 第 1 页生成的极简封面预览
+    ├── mega-ecosystem-zh.pdf                        # TensorPlay 1.5.0 与 Mega 生态分层图
+    ├── 10-block-mask.png                            # flex_attention 块稀疏掩码压缩图
+    ├── config-first-day0-zh.pdf                     # Manifest-First Day-0 单一事实来源契约图
+    ├── megainfer-vs-vllm-zh.png                     # MegaInfer vs vLLM 0.35.0 Decode 吞吐图
+    └── chart_*.pdf                                  # 6 张同色板矢量实测图（megaTrain / 瀑布 / megaRL / 编译 / Gen-3 / MetaX）
 ```
 
-## 在 Windows `E:\texlive` 上编译（中文）
+## 本地编译（TeX Live 2024/2026）
 
-TeX Live 预期位于 `E:\texlive`。所需集合：`collection-latexrecommended`、`collection-fontsrecommended`、`collection-latexextra`（`booktabs`、`listings`、`tikz`）及中文支持 `collection-langchinese`（`ctex`、`fandol` 字体）。
+仅需两轮 `xelatex`（无需 `makeglossaries`）：
 
-在 `E:\TensorPlay\docs\whitepaper\` 打开 **PowerShell** 或 **cmd**：
-
-```powershell
-# 推荐：xelatex（中文首选，ctex + fandol）
-latexmk -xelatex main.tex
-# 或
-xelatex main.tex
-xelatex main.tex
-
-# 回退：pdflatex（需安装 CJK 支持，效果略逊于 xelatex）
-latexmk -pdf main.tex
-
-# 输出：main.pdf（A4，11pt，含目录、插图目录、表格目录）
+```bash
+cd docs/whitepaper
+xelatex -interaction=nonstopmode main.tex
+xelatex -interaction=nonstopmode main.tex
 ```
 
-`main.tex` 已配置 `\usepackage[UTF8, fontset=fandol]{ctex}`，封面、摘要、目录、图表标题、术语表均已设为中文；`fancyhdr` 页眉显示“TensorPlay 白皮书”。如在 Windows 上缺 `fandol`，可将 `fontset=fandol` 改为 `fontset=windows` 或 `fontset=founder`。
+依赖宏包：`ctex`（默认使用 `Noto Serif/Sans/Mono CJK SC` 完整覆盖包括“昇”在内的 CJK 字符）、`tikz`、`tcolorbox`、`listings`、`booktabs`、`tabularx`、`titletoc`、`multicol`、`needspace`。
 
-无需外部数据或联网；所有插图为 TikZ，所有代码清单来自所引 `path:line`。
+## 质量门禁
 
-## 源码验证
-
-所有结构性主张均以 `path:line` 对 `version.txt:1`（1.0.0rc0）处的源码树援引。快速检查：
-
-```powershell
-grep -rn "tpx" p10/include/ | wc -l   # 期望 0 — 头文件隔离
-grep -n "enum class DispatchKey" p10/include/DispatchKey.h -A 18
-ls -lh build/generated/tensorplay/ops/  # 10 个产物
-```
-
-## 样式说明
-
-- 文档类：`article`（A4，11pt），`ctex`（中文）+ `lmodern`/`microtype`/`booktabs`/`tikz`/`listings`/`hyperref`。
-- 代码清单：`style=cppstyle`（7.5pt，行号，`codebg`），支持中文注释（`extendedchars=true`）。
-- 插图：仅 TikZ，无外部 PDF，标准 TeX Live 即可编译。
-- 参考文献：内联 `thebibliography`（无需 `.bib`）。
-- 语言：**中文正文**（可发表），含中文摘要/关键词，`fancyhdr` 带版本页脚；中文化通过 `ctex` 实现，术语表与缩写表已译为中文。
-
-## 何为具体（非高层）
-
-- 剖析器：每算子 `OpRecord`/`GpuTimerPair`、`RingBuffer`、`cuptiSubscribe`、`nvtxRangePushA`，禁用开销约 2 周期。
-- 自动微分：`Node:150 next_edges_`、`Edge:14 shape_hint`、`GraphTask:22 dependencies_`、`InputBuffer:16 accumulate`、`Engine:621 execute` 带 `local_queue` 重入、`SavedVariable:15` 版本守卫。
-- 向量化映射：`VmapCPU=23` 于 `kVmapKeyOffset=23`、`TransformDispatch` 在 `Autograd` 前解包、按切片回退 vs. 批量内核。
-- 重分发：`array<atomic<void*>,13>` + `Composite` 回退、`TP_CONCAT` 唯一命名、`Library::impl` 链式、`DispatchStub::call` 自动混合精度关口。
+- **红线与品牌核查**：0 处 `AGENTS.md` 禁用词、0 处中英文品牌名混拼、0 处 AI 腔调套话。
+- **可读性与学术溯源**：正文第 1--8 章 0 `path:line`、0 代码块、14/14 参考文献正文原位引用。
+- **版面逐页核验**：正文第 4 页起读、单页目录、0 错误/0 缺字/0 Overfull、0 单字孤寡行与孤立空白大图页。

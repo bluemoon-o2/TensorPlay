@@ -1,0 +1,117 @@
+% ==============================================================================
+% 第 7 章：megaRL：异步强化学习后训练与高效增量权重同步
+% ==============================================================================
+\section{megaRL：异步强化学习后训练与高效增量权重同步}
+\label{sec:megarl}
+
+面向复杂数学推理、代码生成与多轮工具调用的强化学习后训练（如 GRPO~\cite{shao2024grpo}、PPO 与在线策略蒸馏），已成为大模型能力跃升的关键阶段。但当前主流后训练框架大多将重型通用任务调度器、独立推理引擎与独立训练框架做同步串行拼接，导致三项沉重系统税：第一，拉起数十个隔离进程与重编译引擎常耗费 2 分钟以上冷启动；第二，同步循环须等待整批最长推理轨迹结束才能进入参数更新，造成超过半数 GPU 长期空转于长尾气泡；第三，每步更新后须把数 GB 至数十 GB 完整权重序列化并全量推送至采样端，且常需在显存中常驻历史基线副本。
+
+Mega 生态的后训练平台 \textbf{megaRL}~\cite{tp2026} 重构了强化学习执行架构，将 MegaInfer 高吞吐采样、megaTrain 分布式策略更新与 \textbf{9 个原生 Rust Crate} 构成的异步控制面、零拷贝数据面和稀疏权重同步织网融为一体。
+
+\subsection{六层异步架构、AReaL 陈旧度预算与 AdamW 权重逆推}
+\label{subsec:megarl-arch}
+
+megaRL 在系统层严格解耦控制流、轨迹数据流与权重同步流，如图~\ref{fig:megarl-arch} 所示。9 个 Rust Crate 分别实现底层二进制协议（MGRL v1）、异步陈旧度预算调度、逐词元版本账本（VersionLedger）、基于租约超时（TTL）的共享内存与 RDMA 零拷贝数据通道、服务注册发现、Axum 网关、AdamW 权重逆推引擎、符号化 LaTeX 数学验证器与多格式工具调用解析器。规则打分、轨迹排队与版本账本全程运行在无 GIL 的 Rust 线程中，Python 侧完全退出控制面热点。
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tpfigurebox}
+  \begin{tikzpicture}[font=\sffamily]
+    % Top control plane
+    \node[tpbluecard, minimum width=15.4cm, minimum height=1.18cm, anchor=north west] (ctrl) at (0, 4.15) {
+      \textbf{Rust 异步控制面（9 Crates $\cdot$ 零 GIL $\cdot$ MGRL v1 协议）}\\[2pt]
+      \scriptsize AReaL 陈旧度预算准入 $\cdot$ 逐词元 \texttt{VersionLedger} $\cdot$ TTL 租约共享内存/RDMA 表 $\cdot$ 符号 LaTeX 验证与工具解析
+    };
+
+    % Middle 3 blocks
+    \node[tpcard, minimum width=4.65cm, minimum height=1.62cm, anchor=north west] (roll) at (0, 2.50) {
+      \textbf{异步采样池（MegaInfer）}\\[2pt]
+      \scriptsize 连续批流式生成推理轨迹\\
+      \scriptsize 消除整批长尾同步空泡\\
+      \scriptsize 标定每段词元权重版本 $v_i$
+    };
+
+    \node[tpambercard, minimum width=4.85cm, minimum height=1.62cm, anchor=north west] (buf) at (5.25, 2.50) {
+      \textbf{零拷贝轨迹缓冲与验证面}\\[2pt]
+      \scriptsize SHM / RDMA 租约页传递样本\\
+      \scriptsize Rust 并发执行数学/代码/工具打分\\
+      \scriptsize 过滤超预算陈旧轨迹保障收敛
+    };
+
+    \node[tpgreencard, minimum width=4.65cm, minimum height=1.62cm, anchor=north west] (train) at (10.75, 2.50) {
+      \textbf{策略更新池（megaTrain）}\\[2pt]
+      \scriptsize 统一 11 目标 \texttt{policy\_loss}\\
+      \scriptsize 4 种对数概率偏差校正\\
+      \scriptsize 共享同一 P10 底座零数值漂移
+    };
+
+    % Bottom sync plane
+    \node[tpbluecard, minimum width=15.4cm, minimum height=1.05cm, anchor=north west] (sync) at (0, 0.35) {
+      \textbf{增量权重同步织网（AdamW 权重逆推 + VMM 指针稳定热更）}\\[1pt]
+      \scriptsize 由 $(\theta_t, m_t, v_t)$ 解析反演 $\theta_{t-1}$（零 FP32 基线显存副本） $\rightarrow$ 稀疏增量压至 1\%--3\% 流量（实测 48.89 GB/s 同步）
+    };
+
+    \draw[tpbluearrow] (ctrl.south -| roll.north) -- (roll.north);
+    \draw[tpbluearrow] (ctrl.south -| buf.north) -- (buf.north);
+    \draw[tpbluearrow] (ctrl.south -| train.north) -- (train.north);
+    \draw[tparrow] (roll.east) -- (buf.west);
+    \draw[tparrow] (buf.east) -- (train.west);
+    \draw[tpgreenarrow] (train.south) -- (sync.north -| train.south);
+    \draw[tpbluearrow] (sync.north -| roll.south) -- (roll.south);
+  \end{tikzpicture}
+  \end{tpfigurebox}
+  \caption{megaRL 六层异步强化学习后训练架构与三平面数据流。Rust 异步控制面消除同步长尾气泡，AdamW 权重逆推叠加 VMM 地址不变热更将权重同步带宽压低至全量的 1\%--3\%。}
+  \label{fig:megarl-arch}
+\end{figure}
+
+在异步采样与更新并发推进时，过高的策略滞后会引发重要度采样方差爆炸。megaRL 吸收 AReaL 异步强化学习理论~\cite{fu2025areal}，采用\textbf{陈旧度预算准入不等式}对采样池施加精确背压：
+\begin{equation}
+  N_{\mathrm{inflight}} + N_{\mathrm{ready}} \le \left(\eta_{\mathrm{max}} + 1\right) \cdot B_{\mathrm{train}}
+  \label{eq:staleness-budget}
+\end{equation}
+其中 $N_{\mathrm{inflight}}$ 为采样池在途轨迹数，$N_{\mathrm{ready}}$ 为已验证待消费样本数，$B_{\mathrm{train}}$ 为策略更新批大小，$\eta_{\mathrm{max}}$ 为允许的最大版本滞后阈值。结合逐词元版本账本，系统在最大化 GPU 利用率的同时从数学上封顶策略陈旧度，并精准标记中途权重热更新跨越的词元边界。
+
+针对权重同步中的显存与带宽双重瓶颈，megaRL 的 Rust 优化器组件引入了\textbf{AdamW 权重逆推算法}。传统增量同步须常驻一份更新前的完整 FP32 基线副本以计算差值 $\Delta \theta_t = \theta_t - \theta_{t-1}$；而 megaRL 直接利用单步更新后的参数 $\theta_t$ 以及优化器本就持有的一阶动量 $m_t$、二阶动量 $v_t$，通过封闭公式精确反演更新前权重：
+\begin{equation}
+  \theta_{t-1} = \frac{\theta_t + \alpha_t \cdot \dfrac{\hat{m}_t}{\sqrt{\hat{v}_t} + \epsilon}}{1 - \alpha_t \lambda}
+  \label{eq:adamw-inversion}
+\end{equation}
+其中 $\alpha_t$ 为学习率，$\lambda$ 为权重衰减系数，$\hat{m}_t, \hat{v}_t$ 为偏差校正后的一二阶矩。该解析反演省去整份 FP32 基线副本，仅提取超出阈值的稀疏更新增量（传输量压低至全量 BF16 权重的 \textbf{1\%--3\%}），再经零 CPU 拷贝通道直接覆写采样端 VMM 物理页。
+
+\subsection{统一策略损失家族与多模态后训练扩展}
+\label{subsec:megarl-algos}
+
+算法层面，megaRL 将主流强化学习与偏好优化目标收敛为高度参数化的\textbf{统一策略损失内核}，统一承载 GRPO~\cite{shao2024grpo}、BNPO、Dr.GRPO、DAPO、PPO、CISPO、SAPO、GSPO、VESPO、DPO 以及在线策略蒸馏（OPD）共 11 种目标函数，并内置 4 种训练-推理对数概率偏差校正估计器。针对前沿应用场景，平台同步提供四类专项扩展：面向多轮工具与搜索智能体的协作分叉协调器（CoForkCoordinator，复用多分支共享 KV 前缀）、面向视觉-语言-动作（VLA）的三层具身智能后训练管线、桌面自主操控智能体框架（CUA 2.0）以及包含 10 个子包的扩散大语言模型（dLLM）后训练套件。
+
+\subsection{真机实测：对比官方 veRL 0.10.0 的端到端耗时拆解}
+\label{subsec:megarl-bench}
+
+在双卡 RTX 5090 平台上，我们对 megaRL 与官方 \texttt{veRL 0.10.0}（基于 Ray 与 vLLM）开展了真实权重 GRPO 端到端对比，并逐段拆解 Rollout 采样、策略/参考更新与权重同步耗时，结果如图~\ref{fig:megarl-vs-verl} 与表~\ref{tab:megarl-5090} 所示。
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.84\textwidth]{figures/chart_megarl_vs_verl.pdf}
+  \caption{双卡 RTX 5090 上 megaRL 与官方 \texttt{veRL 0.10.0} 的 GRPO 单步耗时三段拆解（Rollout 采样、GRPO+Ref 更新与权重同步）。megaRL 在真实权重 \texttt{Qwen3-1.7B} 与分离式 \texttt{Qwen4-MoE 220M} 场景下分别提速 4.77$\times$ 与 6.55$\times$。}
+  \label{fig:megarl-vs-verl}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \renewcommand{\arraystretch}{1.06}
+  \caption{双卡 RTX 5090 上 megaRL 全栈与官方 \texttt{veRL 0.10.0} 实测拆解对照}
+  \label{tab:megarl-5090}
+  \begin{tabularx}{\textwidth}{@{}p{3.0cm}p{2.3cm}p{2.3cm}p{1.6cm}X@{}}
+    \toprule
+    \textbf{评测维度（2$\times$ 5090）} & \textbf{megaRL 全栈} & \textbf{官方 veRL 0.10.0} & \textbf{提速倍数} & \textbf{核心性能来源} \\
+    \midrule
+    冷启动至首步就绪 & \textbf{2.09 s} & $\sim$120.0 s & \textbf{57.4$\times$} & 零 Ray 集群拉起，MegaInfer 配置优先直启。 \\
+    Qwen3-1.7B Rollout 耗时 & \textbf{493.0 ms} & 2,072.6 ms & 4.20$\times$ & 不断裂 CUDA Graph 与零 GIL 连续批调度。 \\
+    Qwen3-1.7B 更新耗时 & \textbf{300.0 ms} & 1,200.3 ms & 4.00$\times$ & megaTrain 原地融合交叉熵与紧凑反向图。 \\
+    3.44 GB 权重同步耗时 & \textbf{70.4 ms}（48.89 GB/s） & 749.3 ms & \textbf{10.64$\times$} & 零 CPU 拷贝与 VMM 地址稳定热覆写。 \\
+    Qwen3-1.7B 整步中位耗时 & \textbf{866.3 ms}（923.5 tok/s/GPU） & 4,134.3 ms（185.3 tok/s/GPU） & \textbf{4.77$\times$} & 单卡吞吐提升 \textbf{4.98$\times$}，全链路零跨栈序列化税。 \\
+    Qwen4-MoE 220M 分离式 & \textbf{60.90 ms}（8.46+43.16+9.26） & 403.03 ms & \textbf{6.55$\times$} & 256 专家零同步分组计算与极速步间通信。 \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+拆解结果清晰印证了统一底座在强化学习中的系统乘数效应：采样、训练与通信共享同一套 P10 张量内存与虚拟地址模型后，原本横亘在独立引擎间的序列化拷贝与多进程拉起开销全部消失，单步吞吐提升近五倍，冷启动由两分钟压缩至两秒。

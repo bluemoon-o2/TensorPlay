@@ -1,0 +1,79 @@
+% ==============================================================================
+% 第 1 章：背景、设计约束与全栈体系结构
+% ==============================================================================
+\section{背景、设计约束与全栈体系结构}
+\label{sec:overview}
+
+大语言模型与多模态基础模型的演进，正在把底层 AI 软件栈推向一处结构性拐点。早期深度学习框架围绕相对单一的稠密 Transformer 拓扑与同构 GPU 集群演化而来：算法团队在动态图框架中验证模型，工程团队则在独立的分布式训练框架、独立的在线推理引擎、独立的强化学习后训练编排器以及独立的端侧部署工具链中，将同一个模型重新实现三到四遍。当模型结构迅速演进为线性注意力与全注意力混合堆叠、数百专家细粒度稀疏路由、数十 GB 外置词法嵌入以及多厂商算力混部时，这种拼装式软件栈的隐性成本急剧放大。
+
+第一类系统税来自\textbf{跨栈数值漂移}。训练引擎、推理服务与强化学习采样器各自维护一套矩阵乘内核、显存分配器与低比特反量化实现，即便加载完全相同的权重文件，前向对数概率的微小舍入差异也会在长思维链强化学习采样中不断累积，造成策略梯度估计偏差与训练震荡。第二类系统税来自\textbf{Day-0 适配延迟}。主流推理引擎通常为每类模型维护数十个手工建模文件与硬编码白名单，每当开源社区发布新架构，工程团队往往需要等待数周才能完成专用建模、量化核适配与版本发布。第三类系统税来自\textbf{异构算力维护分裂}：每接入一款国产或专用加速器，传统框架往往需要深度侵入核心 C++ 源码并与宿主编译期 ABI 强绑定，上游一次编译器或容器升级便引发大面积二进制不兼容。
+
+\subsection{三项核心设计约束}
+\label{subsec:overview-constraints}
+
+针对上述结构性分裂，TensorPlay 与 Mega 生态~\cite{tp2026} 在立项之初确立了三项贯穿整个软件栈的工程约束，后续所有数据结构、编译阶段与跨语言协议的取舍均直接受其制约。
+
+\textbf{第一，统一算子与数值底座。} TensorPlay 主框架（主干版本 \texttt{v1.5.0a0}，全仓库约 163 万行代码）提供从底层张量内存、异构计算内核、自动微分到全程序图编译的完整核心能力；生长在其底座之上的 Mega 生态（megaTrain、MegaInfer、megaRL、MegaHub 与可观测性组件）全部直接运行在同一套 P10 算子库与 TPX 自动微分引擎之上。上层引擎只表达各自的并行拓扑、连续批调度与异步控制面逻辑，使预训练、后训练与在线推理共享一致的数值语义。
+
+\textbf{第二，稳定二进制边界与全栈硬件分层。} 硬件扩展不应侵入核心框架实现。TensorPlay 在运行时最底层采用 128 位无锁正交分发器承载 85 个正交分发维度，并对树外加速器插件暴露纯 C11 风格的稳定二进制接口（Stable ABI v1.0，84 个导出符号），严格隔离 C++ 标准库内存布局、运行时类型信息与跨界异常。在编译层，Stax Gen-3 维护覆盖 32 个硬件目标的统一架构描述与 5 种内核领域语言的自动能力协商机制，使同一份上层模型定义能够跨 11 个硬件后端家族（7 个树内后端与 4 个树外插件）直接编译执行。
+
+\textbf{第三，白盒可验证与云端同源交付。} 当现代图编译器将十余个算子融合成单个持久核函数时，黑盒自动调优会拉长冷启动时间并制造难以归因的线上回归。TensorPlay 将白盒诊断内建为编译与运行基础设施：Stax Gen-3 在六个编译阶段均提供可停机、可对比差异、可覆写策略的检查点，离线结合三层静态二进制分析器与 SHA-256 优化证据锁固化最优配方；在交付出口，则提供零 Python 的 C11 可执行模型容器 \texttt{.play v2} 与原生 TensorRT 混合引擎，打通云端研究与边缘部署。
+
+\subsection{TensorPlay 核心与 Mega 生态的分工边界}
+\label{subsec:overview-landscape}
+
+在产品边界与代码组织上，\textbf{TensorPlay} 与 \textbf{Mega 生态}是两个层次清晰、职责分离的实体。TensorPlay 是底层的通用深度学习核心框架，自身遵循严格单向依赖的四层架构：P10 张量内核与异构硬件调度层位于底端，TPX 显式图自动微分层位于其上，Stax 全程序编译器与原生前端构成编译栈，NN 模型原语、低比特量化与前沿科学计算库面向算法研究者提供高层抽象。Mega 生态则是构建在 TensorPlay 底座之上的生产级应用集群，涵盖大规模训练引擎 megaTrain、配置优先的 Day-0 推理服务引擎 MegaInfer、异步强化学习后训练平台 megaRL 以及开放模型与算力社区 MegaHub。图~\ref{fig:mega-ecosystem-flow} 展示了这一全栈分层结构。
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/mega-ecosystem-zh.pdf}
+  \caption{TensorPlay 核心框架（四层单向依赖底座）与 Mega 生态（训练、推理、强化学习与开放社区）的全栈分层架构。核心框架与上层生产引擎共享同一套底层算子与数值底座，并通过纯 C11 稳定二进制接口跨 11 类硬件家族运行。}
+  \label{fig:mega-ecosystem-flow}
+\end{figure}
+
+表~\ref{tab:overview-repos} 汇总了整个技术栈中主要代码仓库的层次归属、主力实现语言与核心实测能力。为保持正文专注阐述架构原理与实证分析，全栈源码入口路径、环境变量与复现命令统一归档在附录~\ref{app:engineering}。
+
+\begin{table}[htbp]
+  \centering
+  \caption{TensorPlay 核心框架与 Mega 生态主要代码仓库职责与规模总览（截至 2026 年 12 月）}
+  \label{tab:overview-repos}
+  \begin{tabularx}{\textwidth}{@{}p{2.9cm}p{1.9cm}p{2.3cm}X@{}}
+    \toprule
+    \textbf{模块 / 仓库} & \textbf{层次归属} & \textbf{主力语言} & \textbf{核心职责与代表性实测能力} \\
+    \midrule
+    TensorPlay 主仓库 & 核心底座 & C++20 / CUDA / Python & 约 163 万行代码；P10 内存与内核、128 位分发、C11 Stable ABI、TPX 自动微分、GraphCore、Stax Gen-3、VMM KV 与领域库；含 18,751 项测试定义。 \\
+    megaTrain & Mega 训练 & Python & 11 种声明式分布式并行、原地融合交叉熵、外置词法嵌入 CPU 卸载与零同步序列打包；双卡 RTX 5090 混合 MoE 提速 5.39$\times$--17.30$\times$。 \\
+    MegaInfer & Mega 推理 & Rust (8 Crate) + Python & 配置优先 Day-0 编译（零模型文件）、零 GIL 网关、五级主动内存回收与 VMM 权重热更；60 GB 模型冷启动 12.89 s，MetaX C550 全批大小领先。 \\
+    megaRL & Mega 后训练 & Rust (9 Crate) + Python & 六层异步控制面、AReaL 陈旧度预算、AdamW 权重逆推增量同步（48.89 GB/s）与统一策略损失；较官方 veRL 0.10.0 提速 4.77$\times$--6.55$\times$。 \\
+    Observability & 观测与验证 & Python + Rust & 五类遥测信号统一契约、零第三方依赖接入、SHA-256 证据账本与四路字节一致性校验。 \\
+    TensorRT 集成 & 推理加速 & C++20 + Python & 80 个强类型转换器、离线 NVFP4/SmoothQuant 量化、无环图混合切分与零拷贝 CUDA Graph；RTX 5090 最高提速 9.62$\times$。 \\
+    4 个树外硬件插件 & 异构硬件 & C++ / C11 ABI & 覆盖寒武纪 MLU、华为昇腾 NPU、摩尔线程 MUSA 与燧原 GCU，通过专用分发槽位独立构建接入。 \\
+    MegaHub / megatensors & 社区与格式 & Rust / TS / Python & 边缘异构算力控制面、29 工具 MCP 协议、Xet 分片流式存储，以及零 pickle 的 4 KB 对齐 \texttt{.mega} 权重格式。 \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{与传统拼装式 AI 软件栈的架构对照}
+\label{subsec:overview-comparison}
+
+从系统工程视角审视，TensorPlay 与 Mega 生态相比早期动态图框架与多引擎拼装方案的根本区别，在于跨层契约的收敛程度。表~\ref{tab:overview-gen-diff} 从六个决定生产成本的关键维度对比了两类软件栈的设计差异。
+
+\begin{table}[H]
+  \centering
+  \caption{传统多栈拼装方案与 TensorPlay + Mega 生态全栈一体化架构的六个核心维度对照}
+  \label{tab:overview-gen-diff}
+  \begin{tabularx}{\textwidth}{@{}p{2.4cm}p{5.0cm}X@{}}
+    \toprule
+    \textbf{架构维度} & \textbf{传统多栈拼装方案} & \textbf{TensorPlay + Mega 生态一体化设计} \\
+    \midrule
+    前端分发与图捕获 & 纯 Python 字典守卫与字节码追踪路径长，图断裂后冷编译与运行守卫耗时显著。 & 原生 C++20 GraphCore IR、34 ns 字典监听守卫与 PEP 523 零帧分发；双子图断点冷编译提速 31.44$\times$。 \\
+    跨硬件扩展机制 & 强耦合宿主 C++ ABI 与核心源码侵入修改，插件随上游编译器或小版本升级频繁失效。 & 128 位正交分发矩阵加纯 C11 Stable ABI v1.0，树外插件独立编译并长期保持二进制向前兼容。 \\
+    算子融合与部署 & 逐算子发射与黑盒调优导致小批解码带宽受限；端侧部署须重写模型或携带 Python 运行时。 & Stax Gen-3 持久协作巨核加编译后实测寄存器准入门禁；零 Python C11 \texttt{.play v2} 容器实现云端同源执行。 \\
+    推理模型接入 & 每类新架构须维护数十个模型专属文件，大参数冷启动预热耗时常达 3--6 分钟。 & Manifest-First 配置优先 Day-0 编译，冷启动前由 Rust 验证签名清单，60 GB 模型 12.89 s 就绪。 \\
+    长上下文显存 & 静态预分配整块显存或依赖触发 OOM 后被动抢占，显存释放重分配会破坏 CUDA Graph 地址。 & 驱动级 VMM 固定虚拟地址分页缓存，物理显存压降 11.01$\times$ 且挂起恢复保持虚拟地址恒定。 \\
+    RL 后训练架构 & 同步阻塞循环加全量权重序列化推送，采样长尾与权重同步形成长串行空泡。 & 异步控制面、无副本 AdamW 权重逆推稀疏增量同步与零拷贝共享内存，整步耗时压低 4.77$\times$--6.55$\times$。 \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+后续七章将自底向上逐层展开这一体系：第~\ref{sec:core-runtime} 章深入 TensorPlay 核引擎的内存布局、128 位分发、C11 稳定接口与 TPX 自动微分；第~\ref{sec:compiler-deploy} 章剖析 GraphCore 前端、Stax Gen-3 持久协作巨核与云边端部署；第~\ref{sec:llm-vmm-quant} 章聚焦现代大模型原语、VMM 虚拟内存 KV 服务与全链路低比特量化；第~\ref{sec:megatrain} 至第~\ref{sec:megarl} 章依次解析 megaTrain、MegaInfer 与 megaRL 三大生产引擎的设计权衡与真机实证；第~\ref{sec:hetero-bench} 章汇总 11 类异构硬件、前沿领域库、跨平台全景基准、工程治理及当前客观边界。

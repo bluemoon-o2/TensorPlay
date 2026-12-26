@@ -1,0 +1,79 @@
+% ==============================================================================
+% 第 6 章：MegaInfer：配置优先 Day-0 高吞吐推理服务引擎
+% ==============================================================================
+\section{MegaInfer：配置优先 Day-0 高吞吐推理服务引擎}
+\label{sec:megainfer}
+
+主流大语言模型推理服务引擎普遍面临两类结构性摩擦：一是“模型建模文件爆炸”，每当新模型引入混合线性注意力~\cite{yang2024gdn}、细粒度专家路由或外置词法嵌入，推理引擎便须手工编写数十个专属建模文件并维护架构白名单，造成数周的上线滞后；二是“长冷启动与 Python 调度税”，数十 GB 规模模型在启动阶段往往耗费 3 到 6 分钟进行图编译与权重重排，同时高并发分词、流式组装与请求调度若停留在 Python 解释器中，会持续受全局解释器锁（GIL）制约。
+
+作为 Mega 生态的在线服务引擎，\textbf{MegaInfer}~\cite{tp2026} 以“配置优先 Day-0 编译 + 8 个 Rust Crate 控制面 + TensorPlay 统一执行底座”重构了推理栈，在不编写任何模型专属文件的前提下实现新架构首日运行与十秒级冷启动。
+
+\subsection{Manifest-First Day-0 编译与 Rust+Python 混合运行时}
+\label{subsec:megainfer-arch}
+
+MegaInfer 将模型拓扑从硬编码脚本转化为可验证的数据契约。如图~\ref{fig:megainfer-day0} 所示，在拉起任何 GPU 工作进程前，原生 Rust 清单编译器直接读取权重目录的配置与张量文件头，自动推导网络层序、注意力变体比例、专家路由结构、词表切分与张量并行约束，产出带 SHA-256 摘要签名的单一事实来源清单（\texttt{manifest.json}）。在 60 GB \texttt{Qwen4-35B-A3B-FP8} 真实权重上，整个编译校验仅需 \textbf{0.69 秒}，开箱覆盖 80\% 以上主流 LLM 与 VLM 骨干网络，且该契约同时被 MegaInfer、megaRL 与 megaTrain 三套引擎直接消费。
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/config-first-day0-zh.pdf}
+  \caption{MegaInfer 配置优先（Manifest-First）Day-0 编译管线。从权重配置与文件头生成经 SHA-256 校验的单一事实来源清单，转化为不断裂 CUDA Graph 与融合执行计划，并贯通推理、强化学习与训练全栈。}
+  \label{fig:megainfer-day0}
+\end{figure}
+
+在进程边界上，MegaInfer 将全部 I/O 密集与调度密集职责剥离至 \textbf{8 个原生 Rust Crate}，移出 Python GIL 竞争区：最外层基于 Axum 0.8 提供覆盖 25 个端点的 OpenAI 与 Anthropic 兼容网关；控制面与 GPU 工作进程间通过 10 字节紧凑二进制协议（MGLM v6）与带密封属性的匿名共享内存描述符（\texttt{memfd} + \texttt{SCM\_RIGHTS}）传递批次元数据与零拷贝句柄，并配备 500 ms 级张量并行健康守护进程实现故障快速隔离与自愈。
+
+\subsection{五级主动内存回收、分级 KV 卸载与零重录热更新}
+\label{subsec:megainfer-systems}
+
+高并发推理服务的尾延迟稳定性取决于显存逼近上限时的有序降级能力。MegaInfer 不依赖触发运行时 OOM 异常再被动中止请求，而是将连续批调度器与显存预算紧耦合为严格有序的\textbf{五级主动内存回收状态机}：随显存水位上升，系统依次执行空闲前缀块淘汰、冷对话 KV 块异步换出至锁页主机内存、非活跃请求分页压缩、局部批次退让与低优先级请求安全抢占。
+
+在此基础上，MegaInfer 融合了五项生产级服务机制：第一，吸收分页与基数树前缀复用思想~\cite{kwon2023paged,zheng2024radix}，构建事务型分页、基数前缀共享与三层分级 KV 卸载（GPU 显存 $\leftrightarrow$ 锁页主机内存 $\leftrightarrow$ 本地高速文件系统）；第二，内置 6 种在线量化 KV 缓存格式并叠加随机哈达玛变换（RHT）平滑离群通道；第三，提供固定槽位池的 Multi-LoRA 批量分组矩阵向量乘（BGMV），支持单实例并发服务数十个租户适配器而不碎片化显存；第四，通过统一草稿源抽象（DraftSource）整合小模型草稿、多词元预测头（MTP）与 n-gram 检索，实现零拷贝树形投机解码；第五，将冷启动收敛为确定性六阶段流水线，并基于第~\ref{subsec:llm-vmm-kv} 章的 VMM 固定虚拟地址机制支持运行期权重指针稳定热更新——直接覆写底层权重物理页而无需重启进程，也不破坏已捕获的 CUDA Graph。
+
+\subsection{四阶段解码优化瀑布与跨平台实测对照}
+\label{subsec:megainfer-bench}
+
+为精确拆解各层优化的真实收益，我们在双卡 RTX 5090（TP=2 + EP=2）上以 60.16 GB 真实权重的 \texttt{Qwen4-35B-A3B-FP8} 为评测对象（$B=1, S=512$），记录了全程零模型硬编码条件下单步解码延迟（TPOT）由 40.07 ms 演进至 4.91 ms 的完整四阶段优化路径，如图~\ref{fig:megainfer-waterfall} 所示。
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/chart_megainfer_waterfall.pdf}
+  \caption{MegaInfer 在双卡 RTX 5090 上对 60.16 GB \texttt{Qwen4-35B-A3B-FP8} 模型的四阶段单并发解码优化瀑布。全程零模型专属硬编码，依靠不断裂 CUDA Graph、通用 FP8 MoE 核融合与通信优化实现 8.16$\times$ 端到端提速。}
+  \label{fig:megainfer-waterfall}
+\end{figure}
+
+第一阶段将穿插在各层的 CPU 外置词法嵌入查询统一提前至图外，解锁端到端不断裂 CUDA Graph 捕获，同时将专家计算收敛为双核 FP8 MoE、将每步集合归约由 120 次压缩至 80 次并切换至低延迟协议（LL），单步耗时骤降 \textbf{6.40$\times$}（40.07 ms $\to$ 6.26 ms）。第二阶段引入路由并行原子 FP8 MoE、融合残差门控、紧凑打包门控线性注意力（GDN）与词表并行输出头，延迟压低至 5.34 ms（187.3 tok/s）。第三阶段叠加窥孔融合、打包路由与共享专家、线性注意力块尺寸调优（$BV=16$）、中继解码流水与 NCCL 2.30.7 低延迟通道，最终收官于 \textbf{4.91 ms}（\textbf{203.5 tok/s}，累计提速 \textbf{8.16$\times$}），前 50 个生成词元与 vLLM 0.35.0 逐位一致。
+
+图~\ref{fig:megainfer-vs-vllm} 与表~\ref{tab:megainfer-5090} 给出了双卡 RTX 5090 真实权重对比 vLLM 0.35.0（48 个模型文件）以及国产沐曦 MetaX C550 的完整横向实测数据。
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/megainfer-vs-vllm-zh.png}
+  \caption{双卡 RTX 5090 上 MegaInfer（零模型文件）与 vLLM 0.35.0（48 个模型文件）在 \texttt{Qwen4-35B-A3B-FP8} 上的多批大小解码吞吐对比。MegaInfer 冷启动快 26.59$\times$，在 $B=1, 4, 16$ 领先最高 8.47$\times$；图中同时如实标注了 $B=8$ 暂落后 12\% 的实测结果。}
+  \label{fig:megainfer-vs-vllm}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \caption{MegaInfer 在双卡 RTX 5090 与国产沐曦 MetaX C550 上的跨平台推理实测汇总}
+  \label{tab:megainfer-5090}
+  \begin{tabularx}{\textwidth}{@{}p{2.2cm}p{3.4cm}p{2.3cm}p{2.3cm}X@{}}
+    \toprule
+    \textbf{硬件与模型} & \textbf{评测场景} & \textbf{MegaInfer} & \textbf{对照引擎} & \textbf{对比结论与客观归因} \\
+    \midrule
+    2$\times$ RTX 5090 & 端到端冷启动就绪 & \textbf{12.89 s} & 342.70 s（vLLM 0.35） & 快 \textbf{26.59$\times$}；Rust 清单编译 0.69 s，免长时图编译。 \\
+    Qwen4-35B-FP8 & Decode $B=1 / B=4$（$S=512$） & \textbf{203.5 / 584.2 tok/s} & 199.9 / 69.0 tok/s & 领先 \textbf{1.02$\times$ / 8.47$\times$}；不断裂 CUDA Graph 与融合 MoE 胜出。 \\
+    （TP=2+EP=2） & Decode $B=8$（$S=512$） & 981.4 tok/s & \textbf{1,114.0 tok/s} & 暂落后 12\%（0.88$\times$）；中批 MoE 矩阵乘分块尚待调优。 \\
+    & Decode $B=16$（$S=256$） & \textbf{1,526.3}（W8A8 \textbf{1,579.8}） & 491.5 tok/s & 领先 \textbf{3.11$\times$ / 3.21$\times$}；高并发连续批与无 GIL 调度胜出。 \\
+    & Decode $B=1, S=2048$ & 138.1 tok/s & \textbf{200.5 tok/s} & 长上下文单并发全注意力层读取带宽利用率尚待提升。 \\
+    & Prefill（多长度综合） & 6.7k--12.9k tok/s & \textbf{14.4k--24.0k tok/s} & 大尺寸分块预填充 GEMM 调度当前落后，列为下阶段重点。 \\
+    \midrule
+    1$\times$ MetaX C550 & Qwen3-0.6B 冷启动 & \textbf{11.50 s} & 158.21 s（vLLM-Mars） & 快 \textbf{13.76$\times$}；统一异构底座原生对接 HPCC 驱动。 \\
+    （HPCC/MACA） & Qwen3-0.6B $B=1 \to 256$ & \textbf{393.8 $\to$ 11,143.8}（Pure \textbf{15,868.7}） & 266.0 $\to$ 9,631.4 tok/s & 11/11 全批大小全面领先（完整曲线见第~\ref{sec:hetero-bench} 章图~\ref{fig:bench-metax-scaling}）。 \\
+    & Qwen3-8B 单并发解码 / 预填充 & \textbf{86.1 tok/s} / \textbf{215.2 TF} & --- & 达 \textbf{1,413.7 GB/s}（94.2\% HBM2e 峰值）与 79.7\% 算力峰值。 \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\begin{tpinsight}[关于当前推理短板的透明评估]
+MegaInfer 在冷启动速度、$B=1, 4, 16$ 解码吞吐与国产 MetaX 芯片全并发区间扩展上优势显著，但在大批量 Prefill 计算密集段、$B=8$ 中批分块及 $S=2048$ 单并发长上下文全注意力层上仍落后于深度特化的 vLLM 0.35.0。这一差距源于配置优先路线优先打通通用路径的阶段性权衡，后续将在不引入模型专属代码的前提下通过通用分块预填充与自动矩阵分块调度补齐。
+\end{tpinsight}

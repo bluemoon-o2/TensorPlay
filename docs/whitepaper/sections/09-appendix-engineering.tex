@@ -1,0 +1,111 @@
+% ==============================================================================
+% 附录 A：全栈源码导航地图、环境变量与开发者复现清单
+% ==============================================================================
+\section{全栈源码导航地图、环境变量与开发者复现清单}
+\label{app:engineering}
+
+本附录集中汇总面向贡献者与系统工程师的源码入口路径、构建与运行环境变量、自定义算子与白盒检查点最小范例以及一站式基准复现命令。
+
+\subsection{核心子系统源码导航地图（\texttt{v1.5.0a0}）}
+\label{subsec:app-codemap}
+
+\begin{table}[H]
+\centering
+\renewcommand{\arraystretch}{1.04}
+\caption{TensorPlay 与 Mega 生态核心子系统源码入口总览}
+\label{tab:app-codemap}
+\begin{adjustbox}{max width=\textwidth, center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+子系统 / 机制 & 仓库与目录路径 & 关键源码与行号索引 \\
+\midrule
+对象模型与侵入式指针 & \texttt{tensorplay-main/p10/include/} & \texttt{IntrusivePtr.h:59--549}, \texttt{StorageImpl.h:195}, \texttt{TensorImpl.h:775} \\
+128 位正交分发与 RCU 表 & \texttt{tensorplay-main/p10/} & \texttt{DispatchKey.h:15--602}（85 键）, \texttt{Dispatcher.h:87--408} \\
+C11 Stable ABI v1.0 & \texttt{tensorplay-main/p10/} & \texttt{include/tensorplay/stable/c\_api.h}（84 符号）, \texttt{src/StableABI.cpp} \\
+CUDA VMM 与高性能内核 & \texttt{tensorplay-main/p10/src/backend/cuda/} & \texttt{VMMArena.cpp}, \texttt{GroupedGemmKernels.cu}, \texttt{SemiStructuredKernels.cu}, \texttt{AttentionKernels.cu} \\
+TPX 自动微分与前向 AD & \texttt{tensorplay-main/tpx/} & \texttt{Engine.cpp:225--1078}, \texttt{SavedVariable.cpp}, \texttt{ForwardGrad.h}, \texttt{ForwardFallback.h} \\
+\texttt{vmap} 322 规则与回退 & \texttt{tensorplay-main/p10/src/} & \texttt{TransformDispatch.cpp:1--260}, \texttt{BatchingKernels.cpp:1--5770} \\
+GraphCore 与字典监听守卫 & \texttt{tensorplay-main/src/bindings/python/} & \texttt{GraphCore.cpp:175--4784}, \texttt{FrameEval.cpp:1--506} \\
+Graph Break 与最小割 & \texttt{tensorplay-main/tensorplay/} & \texttt{graph/region\_splitter.py}, \texttt{compiler/\_core/aot.py:801--1370} \\
+Stax Gen-3 全程序编译 & \texttt{tensorplay-main/tensorplay/compiler/backends/stax/} & \texttt{target\_registry.py}, \texttt{programs/*.py}, \texttt{checkpoint.py}, \texttt{analyze/*.py} \\
+\texttt{.play v2} 容器与 C11 核 & \texttt{tensorplay-main/} & \texttt{tensorplay/export/play/}, \texttt{p10/include/tensorplay/play/c\_api.h}, \texttt{PlayRuntime.cpp} \\
+VMM 分页/前缀 KV 服务 & \texttt{tensorplay-main/tensorplay/} & \texttt{cuda/vmm.py}, \texttt{nn/vmm\_cache.py}, \texttt{nn/vmm\_prefix\_cache.py} \\
+量化、稀疏与低比特优化器 & \texttt{tensorplay-main/tensorplay/ao/} & \texttt{quantization/\{nextgen\_formats,float8,gptq,awq,smoothquant\}.py}, \texttt{optim/lowbit\_adam.py} \\
+5D 分布式与训练引擎 & \texttt{tensorplay-main} + \texttt{megaTrain/} & \texttt{distributed/fsdp/}, \texttt{pipelining/schedules.py}, \texttt{megaTrain/src/megatrain/} \\
+Rust+Py 推理与异步 RL & \texttt{megaInfer/} + \texttt{megaRL/} & \texttt{megaInfer/rust/}（8 Crates）, \texttt{megaRL/rust/}（9 Crates） \\
+可观测与证据锁 & \texttt{tensorplay-observability/} & \texttt{src/tp\_observability/evidence.py}, \texttt{rust/src/evidence.rs} \\
+TensorRT 与 4 硬件插件 & \texttt{tensorplay-\{tensorrt,mlu,npu,musa,gcu\}/} & \texttt{csrc/trt\_fast\_runtime.cpp}, 各插件 \texttt{csrc/} 与 \texttt{PrivateUse1} 钩子 \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table}
+
+\subsection{关键构建与运行时环境变量速查}
+\label{subsec:app-env}
+
+\begin{table}[H]
+\centering
+\renewcommand{\arraystretch}{1.04}
+\caption{TensorPlay 常用构建与运行时调优环境变量}
+\label{tab:app-env}
+\begin{adjustbox}{max width=\textwidth, center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+环境变量 & 典型取值 & 核心作用 \\
+\midrule
+\texttt{USE\_CUDA / USE\_ROCM / USE\_METAX / USE\_COREX} & \texttt{ON} / \texttt{OFF} & 四选一树内 GPU 后端（\texttt{USE\_VULKAN/MPS} 可独立共存） \\
+\texttt{TP\_CUDA\_ARCH\_LIST} & \texttt{"7.5;8.0;8.6;9.0;10.0;12.0"} & 指定编译目标 SM 架构（默认自动探测本机显卡） \\
+\texttt{TP\_MACA\_OFFLOAD\_COMPRESS} & \texttt{ON} & 启用 MetaX 设备码压缩（核心动态库缩小 10$\times$ 至 223.5 MB） \\
+\texttt{TP\_CUDA\_ALLOC\_CONF} & \texttt{expandable\_segments:True,...} & 配置 CUDA 分配器后端、VMM 扩展段、切分与回收阈值 \\
+\texttt{TP\_TUNABLEOP\_*} & \texttt{ENABLED/TUNING/FILENAME} & 控制 cuBLASLt \texttt{TunableOp} 在线调优与 CSV 缓存复用 \\
+\texttt{TP\_NCCL\_TRACE\_BUFFER\_SIZE} & 整数（条数） & 启用原生 NCCL 进程组飞行记录器环形轨迹 \\
+\texttt{TENSORPLAY\_DEVICE\_BACKEND\_AUTOLOAD} & \texttt{0} / \texttt{1} & 禁用或启用树外 \texttt{PrivateUse1} 硬件插件自动加载 \\
+\texttt{MAX\_JOBS} / \texttt{DEBUG} & 整数 / \texttt{1} & 控制 Ninja 并行编译度与调试符号构建 \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table}
+
+\clearpage
+\subsection{开发者速查：安装、自定义算子与基准复现命令}
+\label{subsec:app-cli}
+
+\begin{tpguide}[一站式安装、自验与端到端基准复现命令]
+\begin{lstlisting}[style=shstyle, basicstyle=\ttfamily\fontsize{7.2}{8.8}\selectfont]
+# 1. 安装核心包（CPU / CUDA 13.2 / ROCm 10.2）与树外加速插件
+pip install tensorplay --upgrade
+pip install tensorplay --index-url https://download.tensorplay.cn/whl/cu132/ --extra-index-url https://pypi.org/simple
+pip install tensorplay --index-url https://download.tensorplay.cn/whl/rocm102-multiarch/ --extra-index-url https://pypi.org/simple
+pip install tensorplay-mlu   # 或 tensorplay-npu / tensorplay-musa / tensorplay-gcu
+
+# 2. 回归自验、三层静态分析、.play v2 校验与 8 目标泛化门禁
+pytest test/ -q && python3 tools/update_readme_stats.py --check
+python3 -m tensorplay.compiler.backends.stax.analyze cache ./triton_cache --target auto
+python3 -m tensorplay.export.play verify model_fat.play && python3 -m tools.tp_opt gate-generalization
+
+# 3. 复现核心基准报告（均带严格数值门禁并导出 JSON）
+python3 benchmark/bench_nextgen_proof.py --json-out proof.json
+python3 benchmark/bench_graph_vs_fx.py --json-out graph.json
+python3 benchmark/bench_compile_vs_inductor.py --json-out stax.json
+python3 benchmark/bench_ao_nextgen.py --json-out ao.json
+\end{lstlisting}
+\end{tpguide}
+
+\begin{tpguide}[自定义算子与 Stax Gen-3 白盒检查点最小调用范例]
+\begin{lstlisting}[style=pystyle, basicstyle=\ttfamily\fontsize{7.2}{8.8}\selectfont]
+import tensorplay as tp
+from tensorplay.compiler.backends.stax.checkpoint import StageCheckpoint
+
+@tp.library.custom_op("demo::scaled_silu", mutates_args=())
+def scaled_silu(x: tp.Tensor, alpha: float) -> tp.Tensor:
+    return x * tp.sigmoid(x) * alpha
+
+@scaled_silu.register_fake
+def _(x: tp.Tensor, alpha: float) -> tp.Tensor:
+    return tp.empty_like(x)
+
+# 在 scheduled 阶段停机保存白盒检查点，支持差异对比与覆写续跑
+ckpt = StageCheckpoint(stop_at="scheduled", dump_dir="./stax_ckpt")
+opt_fn = tp.compile(scaled_silu, backend="stax", options={"checkpoint": ckpt})
+\end{lstlisting}
+\end{tpguide}
