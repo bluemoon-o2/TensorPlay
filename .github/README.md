@@ -20,7 +20,7 @@ ROCm 10.2 (`rocm102-multiarch`), OIDC Trusted Publishing, and Sigstore attestati
 - `ci/{linux,macos,windows}/` — Per-platform build, dependency (`uv`-accelerated), sharded prewarm, and wheel packaging scripts
 - `scripts/` — Shared release helpers (`filter_published_wheels.py`, `nightly_version.py`, `prune_superseded_wheels.py`, `restore-vendored-deps.sh`, `warm_sccache.sh`)
 - `workflows/` — Flat GitHub Actions entrypoints grouped by role:
-  - **Core engine**: `_binary-build-test.yml`, `auto-retry-timeout.yml`
+  - **Core engine**: `_binary-build-test.yml`, `_prewarm-shards.yml`, `auto-retry-timeout.yml`
   - **Code & PR gates**: `pull.yml`, `trunk.yml`, `lint.yml`
   - **Release & index**: `publish.yml`, `publish-tag.yml`, `nightly.yml`, `wheel-index.yml`, `release-sign.yml`
   - **Hardware acceptance & benchmarks**: `cuda-acceptance.yml`, `mps-acceptance.yml`, `operator-benchmark.yml`, `mps-benchmark.yml`

@@ -236,7 +236,7 @@ jobs:
   # OS to populate the shared sccache before the real wheel lanes run, using
   # the exact same cuda_arch_list ("8.6;12.0") so every object hits cache.
   linux-cuda-prewarm:
-    name: linux-cuda-prewarm-${{ matrix.shard }}
+    name: linux-cuda-prewarm
     if: >-
       needs.define-wheel-matrix.outputs.build_skip != 'true'
       && needs.release-window.outputs.open != 'true'
@@ -244,33 +244,24 @@ jobs:
     needs:
       - define-wheel-matrix
       - release-window
-    strategy:
-      fail-fast: true
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5]
     permissions:
       contents: write
       actions: read
       id-token: write
       attestations: write
-    uses: ./.github/workflows/_binary-build-test.yml
+    uses: ./.github/workflows/_prewarm-shards.yml
     with:
-      build_name: tensorplay-linux-x86_64-cu132-prewarm-${{ matrix.shard }}
-      build_environment: trunk-linux-x86_64-py3.12-cu132-prewarm-${{ matrix.shard }}
+      build_name_prefix: tensorplay-linux-x86_64-cu132-prewarm
+      build_environment_prefix: trunk-linux-x86_64-py3.12-cu132-prewarm
       runs_on: ubuntu-24.04
-      python_version: "3.12"
       cuda: cu132
       cuda_toolkit: "13.2.2"
-      build_version: ${{ needs.define-wheel-matrix.outputs.nightly_version }}
       cuda_arch_list: "8.6;12.0"
-      upload_release: false
-      save_cache: false
-      prewarm_only: true
-      compile_shard: "${{ matrix.shard }}/6"
+      build_version: ${{ needs.define-wheel-matrix.outputs.nightly_version }}
     secrets: inherit
 
   windows-cuda-prewarm:
-    name: windows-cuda-prewarm-${{ matrix.shard }}
+    name: windows-cuda-prewarm
     if: >-
       needs.define-wheel-matrix.outputs.build_skip != 'true'
       && needs.release-window.outputs.open != 'true'
@@ -278,29 +269,20 @@ jobs:
     needs:
       - define-wheel-matrix
       - release-window
-    strategy:
-      fail-fast: true
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5]
     permissions:
       contents: write
       actions: read
       id-token: write
       attestations: write
-    uses: ./.github/workflows/_binary-build-test.yml
+    uses: ./.github/workflows/_prewarm-shards.yml
     with:
-      build_name: tensorplay-windows-x86_64-cu132-prewarm-${{ matrix.shard }}
-      build_environment: trunk-windows-x86_64-py3.12-cu132-prewarm-${{ matrix.shard }}
+      build_name_prefix: tensorplay-windows-x86_64-cu132-prewarm
+      build_environment_prefix: trunk-windows-x86_64-py3.12-cu132-prewarm
       runs_on: windows-2022
-      python_version: "3.12"
       cuda: cu132
       cuda_toolkit: "13.2.2"
-      build_version: ${{ needs.define-wheel-matrix.outputs.nightly_version }}
       cuda_arch_list: "8.6;12.0"
-      upload_release: false
-      save_cache: false
-      prewarm_only: true
-      compile_shard: "${{ matrix.shard }}/6"
+      build_version: ${{ needs.define-wheel-matrix.outputs.nightly_version }}
     secrets: inherit
 
   cuda-build:

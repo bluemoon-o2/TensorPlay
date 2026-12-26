@@ -1,0 +1,119 @@
+name: prewarm-shards
+
+# Reusable 6-shard sccache prewarm workflow shared by trunk, nightly, and
+# publish. Fans heavy multi-arch CUDA/ROCm compiles across 6 parallel runners
+# via _binary-build-test.yml (prewarm_only=true) so downstream wheel builds
+# reuse cached objects without hitting the 6-hour GitHub Actions job timeout.
+
+on:
+  workflow_call:
+    inputs:
+      build_name_prefix:
+        required: true
+        type: string
+        description: Prefix for per-shard build_name (shard index appended as -<shard>)
+      build_name_suffix:
+        required: false
+        type: string
+        default: ""
+        description: Optional suffix appended after -<shard> (e.g. "-nightly")
+      build_environment_prefix:
+        required: true
+        type: string
+        description: Prefix for per-shard build_environment (shard index appended as -<shard>)
+      runs_on:
+        required: true
+        type: string
+        description: GitHub runner label
+      python_version:
+        required: false
+        type: string
+        default: "3.12"
+      cuda:
+        required: false
+        type: string
+        default: "cpu"
+      cuda_toolkit:
+        required: false
+        type: string
+        default: "13.2.2"
+      cuda_arch_list:
+        required: false
+        type: string
+        default: ""
+      rocm:
+        required: false
+        type: string
+        default: ""
+      rocm_arch:
+        required: false
+        type: string
+        default: ""
+      rocm_image:
+        required: false
+        type: string
+        default: ""
+      build_version:
+        required: false
+        type: string
+        default: ""
+      build_number:
+        required: false
+        type: string
+        default: "1"
+      checkout_ref:
+        required: false
+        type: string
+        default: ""
+      release_tag_name:
+        required: false
+        type: string
+        default: ""
+      max_jobs:
+        required: false
+        type: string
+        default: ""
+      s3_cache:
+        required: false
+        type: string
+        default: ""
+      fail_fast:
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  prewarm:
+    name: shard-${{ matrix.shard }}
+    strategy:
+      fail-fast: ${{ inputs.fail_fast }}
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_binary-build-test.yml
+    with:
+      build_name: ${{ format('{0}-{1}{2}', inputs.build_name_prefix, matrix.shard, inputs.build_name_suffix) }}
+      build_environment: ${{ format('{0}-{1}', inputs.build_environment_prefix, matrix.shard) }}
+      runs_on: ${{ inputs.runs_on }}
+      python_version: ${{ inputs.python_version }}
+      cuda: ${{ inputs.cuda }}
+      cuda_toolkit: ${{ inputs.cuda_toolkit }}
+      cuda_arch_list: ${{ inputs.cuda_arch_list }}
+      rocm: ${{ inputs.rocm }}
+      rocm_arch: ${{ inputs.rocm_arch }}
+      rocm_image: ${{ inputs.rocm_image }}
+      build_version: ${{ inputs.build_version }}
+      build_number: ${{ inputs.build_number }}
+      checkout_ref: ${{ inputs.checkout_ref }}
+      release_tag_name: ${{ inputs.release_tag_name }}
+      max_jobs: ${{ inputs.max_jobs }}
+      s3_cache: ${{ inputs.s3_cache }}
+      upload_release: false
+      save_cache: false
+      prewarm_only: true
+      compile_shard: "${{ matrix.shard }}/6"
+    secrets: inherit

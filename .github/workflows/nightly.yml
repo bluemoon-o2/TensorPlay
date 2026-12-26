@@ -384,69 +384,53 @@ jobs:
     secrets: inherit
 
   linux-cuda-prewarm:
-    name: linux-cuda-prewarm-${{ matrix.shard }}
+    name: linux-cuda-prewarm
     needs:
       - define-wheel-matrix
       - prepare
     if: >-
       needs.prepare.outputs.version != ''
       && contains(needs.define-wheel-matrix.outputs.cuda, 'linux-x86_64-cu132')
-    strategy:
-      fail-fast: true
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5]
     permissions:
       contents: write
       actions: read
       id-token: write
       attestations: write
-    uses: ./.github/workflows/_binary-build-test.yml
+    uses: ./.github/workflows/_prewarm-shards.yml
     with:
-      build_name: tensorplay-linux-x86_64-cu132-prewarm-${{ matrix.shard }}-nightly
-      build_environment: nightly-linux-x86_64-py3.12-cu132-prewarm-${{ matrix.shard }}
+      build_name_prefix: tensorplay-linux-x86_64-cu132-prewarm
+      build_name_suffix: -nightly
+      build_environment_prefix: nightly-linux-x86_64-py3.12-cu132-prewarm
       runs_on: ubuntu-24.04
-      python_version: "3.12"
       cuda: cu132
       cuda_toolkit: "13.2.2"
       build_version: ${{ needs.prepare.outputs.version }}
       build_number: ${{ needs.prepare.outputs.build_number }}
-      upload_release: false
-      save_cache: false
-      prewarm_only: true
-      compile_shard: "${{ matrix.shard }}/6"
     secrets: inherit
 
   windows-cuda-prewarm:
-    name: windows-cuda-prewarm-${{ matrix.shard }}
+    name: windows-cuda-prewarm
     needs:
       - define-wheel-matrix
       - prepare
     if: >-
       needs.prepare.outputs.version != ''
       && contains(needs.define-wheel-matrix.outputs.cuda, 'windows-x86_64-cu132')
-    strategy:
-      fail-fast: true
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5]
     permissions:
       contents: write
       actions: read
       id-token: write
       attestations: write
-    uses: ./.github/workflows/_binary-build-test.yml
+    uses: ./.github/workflows/_prewarm-shards.yml
     with:
-      build_name: tensorplay-windows-x86_64-cu132-prewarm-${{ matrix.shard }}-nightly
-      build_environment: nightly-windows-x86_64-py3.12-cu132-prewarm-${{ matrix.shard }}
+      build_name_prefix: tensorplay-windows-x86_64-cu132-prewarm
+      build_name_suffix: -nightly
+      build_environment_prefix: nightly-windows-x86_64-py3.12-cu132-prewarm
       runs_on: windows-2022
-      python_version: "3.12"
       cuda: cu132
       cuda_toolkit: "13.2.2"
       build_version: ${{ needs.prepare.outputs.version }}
       build_number: ${{ needs.prepare.outputs.build_number }}
-      upload_release: false
-      save_cache: false
-      prewarm_only: true
-      compile_shard: "${{ matrix.shard }}/6"
     secrets: inherit
 
   cuda-build:
@@ -491,37 +475,30 @@ jobs:
     secrets: inherit
 
   linux-rocm-prewarm:
-    name: linux-rocm-prewarm-${{ matrix.shard }}
+    name: linux-rocm-prewarm
     needs:
       - define-wheel-matrix
       - prepare
     if: >-
       needs.prepare.outputs.version != ''
       && contains(needs.define-wheel-matrix.outputs.rocm, 'rocm102-multiarch')
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5]
     permissions:
       contents: write
       actions: read
       id-token: write
       attestations: write
-    uses: ./.github/workflows/_binary-build-test.yml
+    uses: ./.github/workflows/_prewarm-shards.yml
     with:
-      build_name: tensorplay-linux-x86_64-rocm102-multiarch-prewarm-${{ matrix.shard }}-nightly
-      build_environment: nightly-linux-x86_64-py3.12-rocm102-multiarch-prewarm-${{ matrix.shard }}
+      build_name_prefix: tensorplay-linux-x86_64-rocm102-multiarch-prewarm
+      build_name_suffix: -nightly
+      build_environment_prefix: nightly-linux-x86_64-py3.12-rocm102-multiarch-prewarm
       runs_on: ${{ fromJSON(needs.define-wheel-matrix.outputs.rocm)[0].runner }}
-      python_version: "3.12"
       rocm: ${{ fromJSON(needs.define-wheel-matrix.outputs.rocm)[0].variant }}
       rocm_arch: ${{ fromJSON(needs.define-wheel-matrix.outputs.rocm)[0].arch }}
       rocm_image: ${{ fromJSON(needs.define-wheel-matrix.outputs.rocm)[0].image }}
       build_version: ${{ needs.prepare.outputs.version }}
       build_number: ${{ needs.prepare.outputs.build_number }}
-      upload_release: false
-      save_cache: false
-      prewarm_only: true
-      compile_shard: "${{ matrix.shard }}/6"
+      fail_fast: false
     secrets: inherit
 
   rocm-build:
