@@ -16,7 +16,7 @@ name: wheel-index
 # Cancellation is the failure mode to avoid: several publisher runs finish in
 # a burst, and cancelling a queued prune/dispatch is how the index ended up
 # frozen on an older wheel set. Runs are cheap and idempotent, so they queue
-# instead of cancelling, and the hourly schedule reconciles anything missed.
+# instead of cancelling, and the daily schedule reconciles anything missed.
 
 on:
   workflow_run:
@@ -27,7 +27,7 @@ on:
   release:
     types: [published, edited, unpublished, deleted]
   schedule:
-    - cron: "23 * * * *"
+    - cron: "23 4 * * *"
   workflow_dispatch:
 
 permissions: read-all
@@ -41,7 +41,7 @@ jobs:
     name: prune-nightly-and-dispatch-site
     # Skipped/cancelled upstream runs uploaded nothing new (cancellation is
     # only triggered by a newer run of the same workflow, which will notify
-    # us itself).  The hourly schedule still reconciles the rare manual
+    # us itself).  The daily schedule still reconciles the rare manual
     # cancel that has no successor.
     if: >-
       github.event_name != 'workflow_run' ||
