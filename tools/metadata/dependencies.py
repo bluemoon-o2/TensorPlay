@@ -39,6 +39,19 @@ _LINUX_CU130_DEPS: tuple[str, ...] = (
     f"nvidia-nccl-cu13>=2.29.0,<3; {_LINUX_X86_64_MARKER}",
 )
 
+_LINUX_CU132_DEPS: tuple[str, ...] = (
+    f"nvidia-cuda-runtime>=13.2.51,<13.3; {_LINUX_X86_64_MARKER}",
+    f"nvidia-cuda-nvrtc>=13.2.51,<13.3; {_LINUX_X86_64_MARKER}",
+    f"nvidia-nvjitlink>=13.2.51,<13.3; {_LINUX_X86_64_MARKER}",
+    f"nvidia-cublas>=13.2.0.9,<13.5; {_LINUX_X86_64_MARKER}",
+    f"nvidia-cufft>=12.1.0.31,<12.3; {_LINUX_X86_64_MARKER}",
+    f"nvidia-cusolver>=12.1.0.51,<12.3; {_LINUX_X86_64_MARKER}",
+    f"nvidia-cusparse>=12.7.2.19,<12.9; {_LINUX_X86_64_MARKER}",
+    f"nvidia-nvjpeg>=13.2.2.35,<13.3; {_LINUX_X86_64_MARKER}",
+    f"nvidia-cudnn-cu13>=9.20.0,<10; {_LINUX_X86_64_MARKER}",
+    f"nvidia-nccl-cu13>=2.29.0,<3; {_LINUX_X86_64_MARKER}",
+)
+
 _LINUX_CU12_DEPS: tuple[str, ...] = (
     f"nvidia-cuda-runtime-cu12>=12.4,<13; {_LINUX_X86_64_MARKER}",
     f"nvidia-cuda-nvrtc-cu12>=12.4,<13; {_LINUX_X86_64_MARKER}",
@@ -53,7 +66,7 @@ _LINUX_CU12_DEPS: tuple[str, ...] = (
 )
 
 
-def _detect_linux_cuda_major(project: Mapping[str, Any]) -> str | None:
+def _detect_linux_cuda_series(project: Mapping[str, Any]) -> str | None:
     if not sys.platform.startswith("linux"):
         return None
     if (
@@ -69,9 +82,15 @@ def _detect_linux_cuda_major(project: Mapping[str, Any]) -> str | None:
         or project.get("version")
         or ""
     )
-    match = re.search(r"\+cu(\d{2})", version)
+    match = re.search(r"\+cu(\d{3})", version)
     if match:
-        return match.group(1)
+        tag = match.group(1)
+        if tag == "132":
+            return "13.2"
+        if tag.startswith("13"):
+            return "13.0"
+        if tag.startswith("12"):
+            return "12"
 
     # Untagged binary CI builds (workflow_dispatch without a release tag) set
     # TENSORPLAY_BINARY_BUILD=1 alongside USE_CUDA=1 / GPU_ARCH_TYPE=cuda.
@@ -79,11 +98,19 @@ def _detect_linux_cuda_major(project: Mapping[str, Any]) -> str | None:
         os.environ.get("GPU_ARCH_TYPE") == "cuda" or os.environ.get("USE_CUDA") == "1"
     ):
         cuda_path = os.environ.get("CUDA_PATH", "")
-        path_match = re.search(r"cuda-(\d+)", cuda_path)
+        path_match = re.search(r"cuda-(\d+)\.(\d+)", cuda_path)
         if path_match:
-            return path_match.group(1)
+            major, minor = path_match.group(1), path_match.group(2)
+            if major == "13" and int(minor) >= 2:
+                return "13.2"
+            if major == "13":
+                return "13.0"
+            if major == "12":
+                return "12"
+        if os.environ.get("CUDA_PATH_V13_2"):
+            return "13.2"
         if os.environ.get("CUDA_PATH_V13_0"):
-            return "13"
+            return "13.0"
     return None
 
 
@@ -101,10 +128,12 @@ def dynamic_metadata(
         raise RuntimeError("'base' setting must be a list of dependency strings")
 
     deps = list(base)
-    cuda_major = _detect_linux_cuda_major(project)
-    if cuda_major == "13":
+    cuda_series = _detect_linux_cuda_series(project)
+    if cuda_series == "13.2":
+        deps.extend(_LINUX_CU132_DEPS)
+    elif cuda_series == "13.0":
         deps.extend(_LINUX_CU130_DEPS)
-    elif cuda_major == "12":
+    elif cuda_series == "12":
         deps.extend(_LINUX_CU12_DEPS)
 
     return {"dependencies": deps}

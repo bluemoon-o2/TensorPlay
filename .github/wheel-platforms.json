@@ -36,7 +36,7 @@
     {
       "name": "linux-x86_64",
       "runner": "ubuntu-22.04",
-      "variants": ["rocm72-multiarch"]
+      "variants": ["rocm102-multiarch"]
     }
   ]
 }

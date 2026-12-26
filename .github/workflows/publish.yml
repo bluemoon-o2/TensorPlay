@@ -1,6 +1,6 @@
 name: publish
 
-# Release orchestrator: build and validate the cu130 wheel matrix and the CPU
+# Release orchestrator: build and validate the cu132 wheel matrix and the CPU
 # wheel matrix, publish CPU wheels to PyPI via trusted publishing, publish the
 # tested CUDA wheels through GitHub Releases, and let the wheel-index workflow
 # trigger the download-site rebuild.
@@ -37,7 +37,7 @@ on:
       lanes:
         description: >
           Comma-separated substrings of build_name to rebuild, e.g.
-          "linux-x86_64-cu130-py3_11" or "-cpu". Only lanes whose build_name
+          "linux-x86_64-cu132-py3_11" or "-cpu". Only lanes whose build_name
           contains any of the substrings run, which is how a failed release
           is repaired without rebuilding the lanes that already shipped.
           Empty means the full matrix.
@@ -182,7 +182,7 @@ jobs:
               end) as $platform |
               .python_versions[] as $python |
               $variants[0][] as $cuda |
-              select($cuda.variant == "cu130") |
+              select($cuda.variant == "cu132") |
               {
                 platform: $platform.name,
                 runner: $platform.runner,
@@ -294,7 +294,7 @@ jobs:
           fi
 
   # On GitHub-hosted ubuntu-22.04 runners (4 cores / 16 GB), a cold-cache
-  # six-architecture cu130 build can approach the six-hour job limit.  Fan the
+  # six-architecture cu132 build can approach the six-hour job limit.  Fan the
   # compile out over 6 parallel hosted shards to populate sccache first; skip
   # automatically when an optional self-hosted Linux CUDA runner is provided.
   linux-cuda-prewarm:
@@ -302,7 +302,7 @@ jobs:
     if: >-
       inputs.pypi_only != 'true' && !cancelled()
       && inputs.linux_cuda_runner == ''
-      && contains(needs.define-wheel-matrix.outputs.cuda, 'linux-x86_64-cu130')
+      && contains(needs.define-wheel-matrix.outputs.cuda, 'linux-x86_64-cu132')
     needs:
       - define-wheel-matrix
       - create-release
@@ -317,12 +317,12 @@ jobs:
       attestations: write
     uses: ./.github/workflows/_binary-build-test.yml
     with:
-      build_name: tensorplay-linux-x86_64-cu130-prewarm-${{ matrix.shard }}
-      build_environment: release-linux-x86_64-py3.12-cu130-prewarm-${{ matrix.shard }}
+      build_name: tensorplay-linux-x86_64-cu132-prewarm-${{ matrix.shard }}
+      build_environment: release-linux-x86_64-py3.12-cu132-prewarm-${{ matrix.shard }}
       runs_on: ubuntu-22.04
       python_version: "3.12"
-      cuda: cu130
-      cuda_toolkit: "13.0.2"
+      cuda: cu132
+      cuda_toolkit: "13.2.2"
       upload_release: false
       save_cache: false
       checkout_ref: ${{ inputs.build_ref != '' && inputs.build_ref || inputs.tag }}
@@ -343,7 +343,7 @@ jobs:
     name: windows-cuda-prewarm-${{ matrix.shard }}
     if: >-
       inputs.pypi_only != 'true' && !cancelled()
-      && contains(needs.define-wheel-matrix.outputs.cuda, 'windows-x86_64-cu130')
+      && contains(needs.define-wheel-matrix.outputs.cuda, 'windows-x86_64-cu132')
     needs:
       - define-wheel-matrix
       - create-release
@@ -358,12 +358,12 @@ jobs:
       attestations: write
     uses: ./.github/workflows/_binary-build-test.yml
     with:
-      build_name: tensorplay-windows-x86_64-cu130-prewarm-${{ matrix.shard }}
-      build_environment: release-windows-x86_64-py3.12-cu130-prewarm-${{ matrix.shard }}
+      build_name: tensorplay-windows-x86_64-cu132-prewarm-${{ matrix.shard }}
+      build_environment: release-windows-x86_64-py3.12-cu132-prewarm-${{ matrix.shard }}
       runs_on: ${{ inputs.windows_cuda_runner != '' && inputs.windows_cuda_runner || 'windows-2022' }}
       python_version: "3.12"
-      cuda: cu130
-      cuda_toolkit: "13.0.2"
+      cuda: cu132
+      cuda_toolkit: "13.2.2"
       upload_release: false
       save_cache: false
       checkout_ref: ${{ inputs.build_ref != '' && inputs.build_ref || inputs.tag }}
@@ -379,7 +379,9 @@ jobs:
     # A dispatch from a branch skips the release job, and a plain needs
     # gate would skip every lane with it; !cancelled() keeps the lanes
     # running there while a cancelled run still stops everything.
-    if: inputs.pypi_only != 'true' && !cancelled()
+    if: >-
+      inputs.pypi_only != 'true' && !cancelled()
+      && needs.define-wheel-matrix.outputs.cpu != '[]'
     needs:
       - define-wheel-matrix
       - create-release
@@ -424,6 +426,7 @@ jobs:
     # so both success and skipped outcomes let the CUDA matrix run.
     if: >-
       inputs.pypi_only != 'true' && !cancelled()
+      && needs.define-wheel-matrix.outputs.cuda != '[]'
       && (needs.linux-cuda-prewarm.result == 'success'
           || needs.linux-cuda-prewarm.result == 'skipped')
       && (needs.windows-cuda-prewarm.result == 'success'
@@ -467,7 +470,7 @@ jobs:
     name: linux-rocm-prewarm-${{ matrix.shard }}
     if: >-
       inputs.pypi_only != 'true' && !cancelled()
-      && contains(needs.define-wheel-matrix.outputs.rocm, 'rocm72-multiarch')
+      && contains(needs.define-wheel-matrix.outputs.rocm, 'rocm102-multiarch')
     needs:
       - define-wheel-matrix
       - create-release
@@ -482,8 +485,8 @@ jobs:
       attestations: write
     uses: ./.github/workflows/_binary-build-test.yml
     with:
-      build_name: tensorplay-linux-x86_64-rocm72-multiarch-prewarm-${{ matrix.shard }}
-      build_environment: release-linux-x86_64-py3.12-rocm72-multiarch-prewarm-${{ matrix.shard }}
+      build_name: tensorplay-linux-x86_64-rocm102-multiarch-prewarm-${{ matrix.shard }}
+      build_environment: release-linux-x86_64-py3.12-rocm102-multiarch-prewarm-${{ matrix.shard }}
       runs_on: ${{ fromJSON(needs.define-wheel-matrix.outputs.rocm)[0].runner }}
       python_version: "3.12"
       rocm: ${{ fromJSON(needs.define-wheel-matrix.outputs.rocm)[0].variant }}
@@ -506,6 +509,7 @@ jobs:
     # running there while a cancelled run still stops everything.
     if: >-
       inputs.pypi_only != 'true' && !cancelled()
+      && needs.define-wheel-matrix.outputs.rocm != '[]'
       && (needs.linux-rocm-prewarm.result == 'success'
           || needs.linux-rocm-prewarm.result == 'skipped')
     needs:

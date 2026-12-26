@@ -10,5 +10,9 @@
   {
     "variant": "cu130",
     "toolkit": "13.0.2"
+  },
+  {
+    "variant": "cu132",
+    "toolkit": "13.2.2"
   }
 ]

@@ -32,16 +32,17 @@ on:
       cuda_variant:
         description: Variant tag of the wheel under test
         required: false
-        default: "cu130"
+        default: "cu132"
         type: choice
         options:
           - cu124
           - cu126
           - cu130
+          - cu132
       cuda_toolkit:
         description: CUDA Toolkit version that builds the variant above
         required: false
-        default: "13.0.2"
+        default: "13.2.2"
         type: string
       python_version:
         description: Python version of the wheel under test
@@ -93,12 +94,12 @@ jobs:
       attestations: write
     uses: ./.github/workflows/_binary-build-test.yml
     with:
-      build_name: ${{ format('tensorplay-linux-x86_64-py{0}-{1}', needs.build-tags.outputs.python_tag, inputs.cuda_variant || 'cu130') }}
-      build_environment: ${{ format('cuda-acceptance-linux-x86_64-py{0}-{1}', needs.build-tags.outputs.python_tag, inputs.cuda_variant || 'cu130') }}
+      build_name: ${{ format('tensorplay-linux-x86_64-py{0}-{1}', needs.build-tags.outputs.python_tag, inputs.cuda_variant || 'cu132') }}
+      build_environment: ${{ format('cuda-acceptance-linux-x86_64-py{0}-{1}', needs.build-tags.outputs.python_tag, inputs.cuda_variant || 'cu132') }}
       runs_on: ${{ inputs.runs_on }}
       python_version: ${{ inputs.python_version || '3.12' }}
-      cuda: ${{ inputs.cuda_variant || 'cu130' }}
-      cuda_toolkit: ${{ inputs.cuda_toolkit || '13.0.2' }}
+      cuda: ${{ inputs.cuda_variant || 'cu132' }}
+      cuda_toolkit: ${{ inputs.cuda_toolkit || '13.2.2' }}
       run_test_suite: true
       require_two_gpus: ${{ inputs.require_two_gpus }}
       test_matrix: >-

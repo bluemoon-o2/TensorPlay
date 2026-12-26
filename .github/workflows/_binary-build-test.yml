@@ -47,7 +47,7 @@ on:
         type: string
         default: ""
         description: >
-          ROCm variant tag (e.g. "rocm72-multiarch"). Empty means this lane
+          ROCm variant tag (e.g. "rocm102-multiarch"). Empty means this lane
           is not a ROCm build; a non-empty value activates the HIP toolchain
           path inside the ROCm build container.
       rocm_arch:
@@ -56,14 +56,14 @@ on:
         default: ""
         description: >
           Semicolon-separated HIP architecture list for the ROCm build
-          (e.g. "gfx90a;gfx942;gfx950;gfx1100"), forwarded as TP_ROCM_ARCH.
+          (e.g. "gfx90a;gfx942;gfx950;gfx1100;gfx1201"), forwarded as TP_ROCM_ARCH.
       rocm_image:
         required: false
         type: string
         default: ""
         description: >
           Docker image for the ROCm build container (e.g.
-          "rocm/dev-ubuntu-22.04:7.2.4-complete"). Empty means the lane runs
+          "rocm/dev-ubuntu-22.04:10.2.0-full"). Empty means the lane runs
           directly on the runner host.
       upload_release:
         required: false

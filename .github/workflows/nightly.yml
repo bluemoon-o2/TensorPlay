@@ -56,10 +56,10 @@ on:
       cuda_variants:
         required: false
         type: string
-        default: "cu130"
+        default: "cu132"
         description: >-
           Space-separated CUDA variants from .github/cuda-variants.json to
-          build. Only "cu130" is supported; empty also selects cu130.
+          build. Only "cu132" is supported; empty also selects cu132.
       rocm_variants:
         required: false
         type: string
@@ -106,13 +106,13 @@ jobs:
           if [[ -n "$CPU_PLATFORMS" ]]; then
             cpu_list="$(printf '%s\n' $CPU_PLATFORMS | jq -R . | jq -s -c .)"
           fi
-          cuda_list='["cu130"]'
+          cuda_list='["cu132"]'
           if [[ -n "$CUDA_VARIANTS" ]]; then
             cuda_list="$(printf '%s\n' $CUDA_VARIANTS | jq -R . | jq -s -c .)"
           fi
-          invalid_cuda="$(jq '[.[] | select(. != "cu130")] | length' <<< "$cuda_list")"
+          invalid_cuda="$(jq '[.[] | select(. != "cu132")] | length' <<< "$cuda_list")"
           if [[ "$invalid_cuda" != "0" ]]; then
-            echo "Nightly CUDA builds support only cu130" >&2
+            echo "Nightly CUDA builds support only cu132" >&2
             exit 1
           fi
           rocm_list='[]'
@@ -390,7 +390,7 @@ jobs:
       - prepare
     if: >-
       needs.prepare.outputs.version != ''
-      && contains(needs.define-wheel-matrix.outputs.cuda, 'windows-x86_64-cu130')
+      && contains(needs.define-wheel-matrix.outputs.cuda, 'windows-x86_64-cu132')
     strategy:
       fail-fast: true
       matrix:
@@ -402,12 +402,12 @@ jobs:
       attestations: write
     uses: ./.github/workflows/_binary-build-test.yml
     with:
-      build_name: tensorplay-windows-x86_64-cu130-prewarm-${{ matrix.shard }}-nightly
-      build_environment: nightly-windows-x86_64-py3.12-cu130-prewarm-${{ matrix.shard }}
+      build_name: tensorplay-windows-x86_64-cu132-prewarm-${{ matrix.shard }}-nightly
+      build_environment: nightly-windows-x86_64-py3.12-cu132-prewarm-${{ matrix.shard }}
       runs_on: windows-2022
       python_version: "3.12"
-      cuda: cu130
-      cuda_toolkit: "13.0.2"
+      cuda: cu132
+      cuda_toolkit: "13.2.2"
       build_version: ${{ needs.prepare.outputs.version }}
       build_number: ${{ needs.prepare.outputs.build_number }}
       upload_release: false

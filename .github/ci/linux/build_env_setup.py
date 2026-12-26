@@ -57,12 +57,13 @@ CPU_BUILD_ENV: dict[str, str] = {
 TP_CUDA_ARCH_LIST_TABLE: dict[str, str] = {
     "12.4": "5.0;6.0;7.0;7.5;8.0;8.6;9.0",
     "12.6": "5.0;6.0;7.0;7.5;8.0;8.6;9.0",
-    # CUDA 13.0 wheels match PyTorch's x86_64 cu130 release catalog:
-    # Maxwell/Turing 7.5, Ampere/Ada 8.0/8.6, Hopper 9.0, Blackwell
-    # 10.0/12.0.  Fatbin compression, the per-dtype reduction split and
-    # single-threaded nvcc architecture compiles on low-memory hosts keep
-    # the wide build inside a 16 GB hosted runner.
+    # CUDA 13.x wheels match PyTorch's x86_64 cu130/cu132 release catalog:
+    # Turing 7.5, Ampere/Ada 8.0/8.6, Hopper 9.0, Blackwell 10.0/12.0.
+    # Fatbin compression, the per-dtype reduction split and single-threaded
+    # nvcc architecture compiles on low-memory hosts keep the wide build
+    # inside a 16 GB hosted runner.
     "13.0": "7.5;8.0;8.6;9.0;10.0;12.0",
+    "13.2": "7.5;8.0;8.6;9.0;10.0;12.0",
 }
 
 # Nightly builds carry PTX for the newest target so newer compute

@@ -56,10 +56,11 @@ def prepend_path(*entries: Path | str) -> str:
 TP_CUDA_ARCH_LIST_TABLE: dict[str, str] = {
     "12.4": "5.0;6.0;7.0;7.5;8.0;8.6;9.0",
     "12.6": "5.0;6.0;7.0;7.5;8.0;8.6;9.0",
-    # Same PyTorch-aligned cu130 catalog as the Linux wheel.  See the
+    # Same PyTorch-aligned cu130/cu132 catalog as the Linux wheel.  See the
     # Linux build_env_setup.py for the rationale; the CMake compression
     # flags and per-dtype reduction split are shared by both lanes.
     "13.0": "7.5;8.0;8.6;9.0;10.0;12.0",
+    "13.2": "7.5;8.0;8.6;9.0;10.0;12.0",
 }
 
 NIGHTLY_PTX_ARCH = "12.0"
