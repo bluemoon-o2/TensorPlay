@@ -10,11 +10,11 @@ namespace tensorplay {
 namespace cpu {
 namespace vecunary {
 
-#ifdef TP_VECUNARY_SLEEF
+#if defined(__x86_64__) || defined(_M_X64)
 
 // Reciprocal via rcp + two Newton-Raphson steps (~0.5 ulp on positive normal
 // denominators). Callers ensure denominators are finite, nonzero, and normal.
-__attribute__((target("avx2,fma"), always_inline))
+TP_TARGET_AVX2_FMA_INLINE
 inline __m256 v_rcp_nr_ps(__m256 d) {
     __m256 r = _mm256_rcp_ps(d);
     r = _mm256_mul_ps(r, _mm256_fnmadd_ps(d, r, _mm256_set1_ps(2.0f)));
@@ -23,7 +23,7 @@ inline __m256 v_rcp_nr_ps(__m256 d) {
 
 // Range-restricted exp for inputs already proved to lie in [-87, 88].
 // The output is always a normal float, so a single exponent shift suffices.
-__attribute__((target("avx2,fma"), always_inline))
+TP_TARGET_AVX2_FMA_INLINE
 inline __m256 v_exp_f32_fast(__m256 x) {
     const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
     const __m256 ln2 = _mm256_set1_ps(0.693147182464599609375f);
@@ -41,7 +41,7 @@ inline __m256 v_exp_f32_fast(__m256 x) {
     return _mm256_mul_ps(p, s);
 }
 
-__attribute__((target("avx2,fma"), always_inline))
+TP_TARGET_AVX2_FMA_INLINE
 inline __m256 v_exp_f32(__m256 x) {
     // Inputs past the underflow bound have no representable result, and
     // letting them through would drive the polynomial to -inf where the
@@ -86,7 +86,7 @@ inline __m256 v_exp_f32(__m256 x) {
 
 // erf on float lanes. The decay term exp(-x*x) is capped at the short exp
 // floor; past |x| > 9.3 it is below float rounding of 1.0.
-__attribute__((target("avx2,fma"), always_inline))
+TP_TARGET_AVX2_FMA_INLINE
 inline __m256 v_erf_f32(__m256 x) {
     const __m256 sign_bit = _mm256_set1_ps(-0.0f);
     const __m256 one = _mm256_set1_ps(1.0f);
@@ -112,7 +112,7 @@ inline __m256 v_erf_f32(__m256 x) {
 // - |x| >= 0.5: 1 - 2 / (exp(2 * min(|x|, 9.1)) + 1) using a degree-6 exp
 //   polynomial and two-step Newton reciprocal, <= 4 ulp (max abs err 1.19e-7),
 //   saturating cleanly to +-1.0 for |x| >= 9.1 and +-inf while keeping NaN.
-__attribute__((target("avx2,fma"), always_inline))
+TP_TARGET_AVX2_FMA_INLINE
 inline __m256 v_tanh_f32(__m256 x) {
     const __m256 signbit = _mm256_set1_ps(-0.0f);
     const __m256 one = _mm256_set1_ps(1.0f);
@@ -151,14 +151,14 @@ inline __m256 v_tanh_f32(__m256 x) {
                             _mm256_cmp_ps(ax, _mm256_set1_ps(0.5f), _CMP_LT_OQ));
 }
 
-__attribute__((target("avx2,fma"), always_inline))
+TP_TARGET_AVX2_FMA_INLINE
 inline __m256d v_softplus_f64(__m256d beta, __m256d threshold, __m256d x) {
     __m256d bx = _mm256_mul_pd(x, beta);
     __m256d sp = _mm256_div_pd(tensorplay::tpsleef::log1p(tensorplay::tpsleef::exp(bx)), beta);
     return _mm256_blendv_pd(sp, x, _mm256_cmp_pd(bx, threshold, _CMP_GT_OQ));
 }
 
-__attribute__((target("avx2,fma"), always_inline))
+TP_TARGET_AVX2_FMA_INLINE
 inline __m256d v_exp_f64(__m256d x) {
     const __m256d kLog2e = _mm256_set1_pd(1.4426950408889634074);
     const __m256d ln2_hi = _mm256_set1_pd(0x1.62e42fef00000p-1);
@@ -201,7 +201,7 @@ inline __m256d v_exp_f64(__m256d x) {
     return _mm256_mul_pd(_mm256_mul_pd(p, s1), s2);
 }
 
-__attribute__((target("avx2,fma"), always_inline))
+TP_TARGET_AVX2_FMA_INLINE
 inline __m256d v_tanh_f64(__m256d x) {
     const __m256d signbit = _mm256_set1_pd(-0.0);
     const __m256d ax = _mm256_andnot_pd(signbit, x);
@@ -228,7 +228,7 @@ inline __m256d v_tanh_f64(__m256d x) {
                             _mm256_cmp_pd(ax, _mm256_set1_pd(0.5), _CMP_LT_OQ));
 }
 
-#endif // TP_VECUNARY_SLEEF
+#endif // defined(__x86_64__) || defined(_M_X64)
 
 } // namespace vecunary
 } // namespace cpu

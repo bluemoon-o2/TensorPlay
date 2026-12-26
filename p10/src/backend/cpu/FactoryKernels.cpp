@@ -20,6 +20,10 @@
 #include <algorithm>
 #include <cstring>
 
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
+
 namespace tensorplay {
 namespace cpu {
 
@@ -124,13 +128,38 @@ Tensor rand_kernel(const std::vector<int64_t>& size, DType dtype, Device device)
 namespace {
 // E|z|^2 == 1; complex rand draws components uniform on [0, 1).
 constexpr double kComplexComponentStd = 0.7071067811865476;  // 1/sqrt(2)
+
+// Spread large zero fills across the intra-op pool in 256 KB chunks so
+// multi-megabyte buffers saturate aggregate memory write bandwidth rather than
+// a single core's store queue.
+void zero_fill(void* data, size_t nbytes) {
+    constexpr size_t kChunk = 256 * 1024;
+#if defined(_OPENMP)
+    if (nbytes > kChunk && !omp_in_parallel()) {
+#else
+    if (nbytes > kChunk) {
+#endif
+        const int64_t chunks =
+            static_cast<int64_t>((nbytes + kChunk - 1) / kChunk);
+        tensorplay::parallel::parallel_for(
+            0, chunks, 1, [&](int64_t begin, int64_t end) {
+                for (int64_t c = begin; c < end; ++c) {
+                    const size_t off = static_cast<size_t>(c) * kChunk;
+                    const size_t len = std::min(kChunk, nbytes - off);
+                    std::memset(static_cast<char*>(data) + off, 0, len);
+                }
+            });
+        return;
+    }
+    std::memset(data, 0, nbytes);
+}
 }  // namespace
 
 Tensor zeros_kernel(const std::vector<int64_t>& size, DType dtype, Device device, bool pin_memory) {
     Tensor t = allocate_cpu_tensor(size, dtype, pin_memory);
     size_t nbytes = t.numel() * t.itemsize();
     if (t.data_ptr()) {
-        std::memset(t.data_ptr(), 0, nbytes);
+        zero_fill(t.data_ptr(), nbytes);
     }
     return t;
 }

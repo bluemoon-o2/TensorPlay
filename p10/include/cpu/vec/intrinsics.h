@@ -122,7 +122,14 @@
 namespace tp_cpu_detail {
 // XCR0's XMM/YMM (bits 1-2) and opmask/ZMM (bits 5-7) state bits: the OS has
 // to have enabled them before any VEX/EVEX-encoded instruction is legal.
-#if defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__)
+#if defined(_MSC_VER)
+// MSVC declares _xgetbv() on every x86 target, independent of /arch, and
+// emits the XGETBV instruction inline. Gating it on __AVX__ made this return
+// 0 in baseline TUs, where runtime dispatch probes the CPU.
+inline unsigned long long xcr0() {
+  return _xgetbv(0);
+}
+#elif defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__)
 inline unsigned long long xcr0() {
   return _xgetbv(0);
 }
@@ -131,6 +138,12 @@ inline unsigned long long xcr0() {
   return 0;
 }
 #endif
+
+inline bool cpuid_leaf1_ecx(int bit) {
+  int regs[4] = {0, 0, 0, 0};
+  __cpuid(regs, 1);
+  return (regs[2] & static_cast<int>(1u << bit)) != 0;
+}
 
 inline bool avx_os_enabled() {
   int regs[4] = {0, 0, 0, 0};
@@ -167,6 +180,34 @@ inline bool tp_cpu_supports_avx2() {
     return false;
   }
   return tp_cpu_detail::cpuid_leaf7_ebx(5);  // AVX2
+#else
+  return false;
+#endif
+}
+
+inline bool tp_cpu_supports_fma() {
+#if (defined(__x86_64__) || defined(__i386__)) && \
+    (defined(__GNUC__) || defined(__clang__))
+  return __builtin_cpu_supports("fma");
+#elif defined(_M_X86_)
+  if (!tp_cpu_detail::avx_os_enabled()) {
+    return false;
+  }
+  return tp_cpu_detail::cpuid_leaf1_ecx(12);  // FMA3
+#else
+  return false;
+#endif
+}
+
+inline bool tp_cpu_supports_f16c() {
+#if (defined(__x86_64__) || defined(__i386__)) && \
+    (defined(__GNUC__) || defined(__clang__))
+  return __builtin_cpu_supports("f16c");
+#elif defined(_M_X86_)
+  if (!tp_cpu_detail::avx_os_enabled()) {
+    return false;
+  }
+  return tp_cpu_detail::cpuid_leaf1_ecx(29);  // F16C
 #else
   return false;
 #endif

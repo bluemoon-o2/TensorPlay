@@ -15,6 +15,7 @@
 #include "DType.h"
 #include "Exception.h"
 #include "cpu/VecUnary.h"
+#include "cpu/VecUnaryPrimitives.h"
 #include "cpu/vec/vec.h"
 
 #include <cstdint>
@@ -111,7 +112,23 @@ bool unary_chunk(const T* s, T* d, int64_t begin, int64_t end, int op,
             for (; i + W <= end; i += W) V::loadu(s + i).cosh().store(d + i);
             break;
         case vecunary::VOp::Tanh:
+#if defined(CPU_CAPABILITY_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+            if constexpr (std::is_same_v<T, float>) {
+                for (; i + 32 <= end; i += 32) {
+                    _mm256_storeu_ps(d + i,      vecunary::v_tanh_f32(_mm256_loadu_ps(s + i)));
+                    _mm256_storeu_ps(d + i + 8,  vecunary::v_tanh_f32(_mm256_loadu_ps(s + i + 8)));
+                    _mm256_storeu_ps(d + i + 16, vecunary::v_tanh_f32(_mm256_loadu_ps(s + i + 16)));
+                    _mm256_storeu_ps(d + i + 24, vecunary::v_tanh_f32(_mm256_loadu_ps(s + i + 24)));
+                }
+                for (; i + 8 <= end; i += 8) {
+                    _mm256_storeu_ps(d + i, vecunary::v_tanh_f32(_mm256_loadu_ps(s + i)));
+                }
+            } else {
+                for (; i + W <= end; i += W) V::loadu(s + i).tanh().store(d + i);
+            }
+#else
             for (; i + W <= end; i += W) V::loadu(s + i).tanh().store(d + i);
+#endif
             break;
         case vecunary::VOp::Asinh:
             for (; i + W <= end; i += W) V::loadu(s + i).asinh().store(d + i);
@@ -123,9 +140,17 @@ bool unary_chunk(const T* s, T* d, int64_t begin, int64_t end, int op,
             for (; i + W <= end; i += W) V::loadu(s + i).atanh().store(d + i);
             break;
         case vecunary::VOp::Erf:
+            for (; i + 2 * W <= end; i += 2 * W) {
+                V::loadu(s + i).erf().store(d + i);
+                V::loadu(s + i + W).erf().store(d + i + W);
+            }
             for (; i + W <= end; i += W) V::loadu(s + i).erf().store(d + i);
             break;
         case vecunary::VOp::Erfc:
+            for (; i + 2 * W <= end; i += 2 * W) {
+                V::loadu(s + i).erfc().store(d + i);
+                V::loadu(s + i + W).erfc().store(d + i + W);
+            }
             for (; i + W <= end; i += W) V::loadu(s + i).erfc().store(d + i);
             break;
         case vecunary::VOp::Hardtanh: {
@@ -139,40 +164,193 @@ bool unary_chunk(const T* s, T* d, int64_t begin, int64_t end, int op,
             break;
         }
         case vecunary::VOp::Sigmoid:
+#if defined(CPU_CAPABILITY_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+            if constexpr (std::is_same_v<T, float>) {
+                const __m256 one = _mm256_set1_ps(1.0f);
+                const __m256 signbit = _mm256_set1_ps(-0.0f);
+                const __m256 lo = _mm256_set1_ps(-87.0f);
+                const __m256 hi = _mm256_set1_ps(87.0f);
+                auto sig_fast = [&](__m256 x) {
+                    return vecunary::v_rcp_nr_ps(
+                        _mm256_add_ps(one, vecunary::v_exp_f32_fast(_mm256_xor_ps(x, signbit))));
+                };
+                auto sig_safe = [&](__m256 x) {
+                    return _mm256_div_ps(
+                        one, _mm256_add_ps(one, vecunary::v_exp_f32(_mm256_xor_ps(x, signbit))));
+                };
+                for (; i + 32 <= end; i += 32) {
+                    const __m256 x0 = _mm256_loadu_ps(s + i);
+                    const __m256 x1 = _mm256_loadu_ps(s + i + 8);
+                    const __m256 x2 = _mm256_loadu_ps(s + i + 16);
+                    const __m256 x3 = _mm256_loadu_ps(s + i + 24);
+                    __m256 bad = _mm256_or_ps(
+                        _mm256_or_ps(_mm256_cmp_ps(x0, lo, _CMP_NGE_UQ),
+                                     _mm256_cmp_ps(x0, hi, _CMP_NLE_UQ)),
+                        _mm256_or_ps(_mm256_cmp_ps(x1, lo, _CMP_NGE_UQ),
+                                     _mm256_cmp_ps(x1, hi, _CMP_NLE_UQ)));
+                    bad = _mm256_or_ps(bad, _mm256_or_ps(
+                        _mm256_or_ps(_mm256_cmp_ps(x2, lo, _CMP_NGE_UQ),
+                                     _mm256_cmp_ps(x2, hi, _CMP_NLE_UQ)),
+                        _mm256_or_ps(_mm256_cmp_ps(x3, lo, _CMP_NGE_UQ),
+                                     _mm256_cmp_ps(x3, hi, _CMP_NLE_UQ))));
+                    if (_mm256_movemask_ps(bad) == 0) {
+                        _mm256_storeu_ps(d + i,      sig_fast(x0));
+                        _mm256_storeu_ps(d + i + 8,  sig_fast(x1));
+                        _mm256_storeu_ps(d + i + 16, sig_fast(x2));
+                        _mm256_storeu_ps(d + i + 24, sig_fast(x3));
+                    } else {
+                        _mm256_storeu_ps(d + i,      sig_safe(x0));
+                        _mm256_storeu_ps(d + i + 8,  sig_safe(x1));
+                        _mm256_storeu_ps(d + i + 16, sig_safe(x2));
+                        _mm256_storeu_ps(d + i + 24, sig_safe(x3));
+                    }
+                }
+                for (; i + 8 <= end; i += 8) {
+                    _mm256_storeu_ps(d + i, sig_safe(_mm256_loadu_ps(s + i)));
+                }
+            } else {
+                for (; i + W <= end; i += W) {
+                    const V x = V::loadu(s + i);
+                    (V(T(1)) / (V(T(1)) + x.neg().exp())).store(d + i);
+                }
+            }
+#else
             for (; i + W <= end; i += W) {
                 const V x = V::loadu(s + i);
                 (V(T(1)) / (V(T(1)) + x.neg().exp())).store(d + i);
             }
+#endif
             break;
         case vecunary::VOp::Silu:
+#if defined(CPU_CAPABILITY_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+            if constexpr (std::is_same_v<T, float>) {
+                const __m256 one = _mm256_set1_ps(1.0f);
+                const __m256 signbit = _mm256_set1_ps(-0.0f);
+                const __m256 lo = _mm256_set1_ps(-87.0f);
+                const __m256 hi = _mm256_set1_ps(87.0f);
+                auto silu_fast = [&](__m256 x) {
+                    return _mm256_mul_ps(x, vecunary::v_rcp_nr_ps(
+                        _mm256_add_ps(one, vecunary::v_exp_f32_fast(_mm256_xor_ps(x, signbit)))));
+                };
+                auto silu_safe = [&](__m256 x) {
+                    return _mm256_div_ps(
+                        x, _mm256_add_ps(one, vecunary::v_exp_f32(_mm256_xor_ps(x, signbit))));
+                };
+                for (; i + 32 <= end; i += 32) {
+                    const __m256 x0 = _mm256_loadu_ps(s + i);
+                    const __m256 x1 = _mm256_loadu_ps(s + i + 8);
+                    const __m256 x2 = _mm256_loadu_ps(s + i + 16);
+                    const __m256 x3 = _mm256_loadu_ps(s + i + 24);
+                    __m256 bad = _mm256_or_ps(
+                        _mm256_or_ps(_mm256_cmp_ps(x0, lo, _CMP_NGE_UQ),
+                                     _mm256_cmp_ps(x0, hi, _CMP_NLE_UQ)),
+                        _mm256_or_ps(_mm256_cmp_ps(x1, lo, _CMP_NGE_UQ),
+                                     _mm256_cmp_ps(x1, hi, _CMP_NLE_UQ)));
+                    bad = _mm256_or_ps(bad, _mm256_or_ps(
+                        _mm256_or_ps(_mm256_cmp_ps(x2, lo, _CMP_NGE_UQ),
+                                     _mm256_cmp_ps(x2, hi, _CMP_NLE_UQ)),
+                        _mm256_or_ps(_mm256_cmp_ps(x3, lo, _CMP_NGE_UQ),
+                                     _mm256_cmp_ps(x3, hi, _CMP_NLE_UQ))));
+                    if (_mm256_movemask_ps(bad) == 0) {
+                        _mm256_storeu_ps(d + i,      silu_fast(x0));
+                        _mm256_storeu_ps(d + i + 8,  silu_fast(x1));
+                        _mm256_storeu_ps(d + i + 16, silu_fast(x2));
+                        _mm256_storeu_ps(d + i + 24, silu_fast(x3));
+                    } else {
+                        _mm256_storeu_ps(d + i,      silu_safe(x0));
+                        _mm256_storeu_ps(d + i + 8,  silu_safe(x1));
+                        _mm256_storeu_ps(d + i + 16, silu_safe(x2));
+                        _mm256_storeu_ps(d + i + 24, silu_safe(x3));
+                    }
+                }
+                for (; i + 8 <= end; i += 8) {
+                    _mm256_storeu_ps(d + i, silu_safe(_mm256_loadu_ps(s + i)));
+                }
+            } else {
+                for (; i + W <= end; i += W) {
+                    const V x = V::loadu(s + i);
+                    (x / (V(T(1)) + x.neg().exp())).store(d + i);
+                }
+            }
+#else
             for (; i + W <= end; i += W) {
                 const V x = V::loadu(s + i);
                 (x / (V(T(1)) + x.neg().exp())).store(d + i);
             }
+#endif
             break;
         case vecunary::VOp::GeluNone:
 #ifdef CPU_CAPABILITY_AVX2
             // The float copy answers from the fitted polynomial on |x| <= 2.12
             // and from erf() outside it; the double copy keeps the erf form.
             if constexpr (std::is_same_v<T, float>) {
+                for (; i + 2 * W <= end; i += 2 * W) {
+                    V::loadu(s + i).gelu_none().store(d + i);
+                    V::loadu(s + i + W).gelu_none().store(d + i + W);
+                }
                 for (; i + W <= end; i += W)
                     V::loadu(s + i).gelu_none().store(d + i);
             } else {
+                const T kAlpha = static_cast<T>(0.70710678118654752440);
+                for (; i + 2 * W <= end; i += 2 * W) {
+                    const V x0 = V::loadu(s + i);
+                    const V x1 = V::loadu(s + i + W);
+                    (T(0.5) * x0 * (V(T(1)) + (x0 * V(kAlpha)).erf())).store(d + i);
+                    (T(0.5) * x1 * (V(T(1)) + (x1 * V(kAlpha)).erf())).store(d + i + W);
+                }
                 for (; i + W <= end; i += W) {
                     const V x = V::loadu(s + i);
-                    const T kAlpha = static_cast<T>(0.70710678118654752440);
                     (T(0.5) * x * (V(T(1)) + (x * V(kAlpha)).erf())).store(d + i);
                 }
             }
 #else
-            for (; i + W <= end; i += W) {
-                const V x = V::loadu(s + i);
+            {
                 const T kAlpha = static_cast<T>(0.70710678118654752440);
-                (T(0.5) * x * (V(T(1)) + (x * V(kAlpha)).erf())).store(d + i);
+                for (; i + 2 * W <= end; i += 2 * W) {
+                    const V x0 = V::loadu(s + i);
+                    const V x1 = V::loadu(s + i + W);
+                    (T(0.5) * x0 * (V(T(1)) + (x0 * V(kAlpha)).erf())).store(d + i);
+                    (T(0.5) * x1 * (V(T(1)) + (x1 * V(kAlpha)).erf())).store(d + i + W);
+                }
+                for (; i + W <= end; i += W) {
+                    const V x = V::loadu(s + i);
+                    (T(0.5) * x * (V(T(1)) + (x * V(kAlpha)).erf())).store(d + i);
+                }
             }
 #endif
             break;
         case vecunary::VOp::GeluTanh:
+#if defined(CPU_CAPABILITY_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+            if constexpr (std::is_same_v<T, float>) {
+                const __m256 half = _mm256_set1_ps(0.5f);
+                const __m256 one = _mm256_set1_ps(1.0f);
+                const __m256 kBeta = _mm256_set1_ps(0.79788456080286535588f);
+                const __m256 kKappa = _mm256_set1_ps(0.044715f);
+                auto gelu_t = [&](__m256 x) {
+                    const __m256 inner = _mm256_mul_ps(
+                        _mm256_mul_ps(kBeta, x),
+                        _mm256_fmadd_ps(kKappa, _mm256_mul_ps(x, x), one));
+                    return _mm256_mul_ps(
+                        _mm256_mul_ps(half, x),
+                        _mm256_add_ps(one, vecunary::v_tanh_f32(inner)));
+                };
+                for (; i + 16 <= end; i += 16) {
+                    _mm256_storeu_ps(d + i,     gelu_t(_mm256_loadu_ps(s + i)));
+                    _mm256_storeu_ps(d + i + 8, gelu_t(_mm256_loadu_ps(s + i + 8)));
+                }
+                for (; i + 8 <= end; i += 8) {
+                    _mm256_storeu_ps(d + i, gelu_t(_mm256_loadu_ps(s + i)));
+                }
+            } else {
+                const T kBeta = static_cast<T>(0.79788456080286535588);
+                const T kKappa = static_cast<T>(0.044715);
+                for (; i + W <= end; i += W) {
+                    const V x = V::loadu(s + i);
+                    const V inner = V(kBeta) * (x + V(kKappa) * x * x * x);
+                    (T(0.5) * x * (V(T(1)) + inner.tanh())).store(d + i);
+                }
+            }
+#else
             for (; i + W <= end; i += W) {
                 const V x = V::loadu(s + i);
                 // kBeta = 1.41421356237309504880 * 1.12837916709551257390 * 0.5
@@ -181,6 +359,7 @@ bool unary_chunk(const T* s, T* d, int64_t begin, int64_t end, int op,
                 const V inner = V(kBeta) * (x + V(kKappa) * x * x * x);
                 (T(0.5) * x * (V(T(1)) + inner.tanh())).store(d + i);
             }
+#endif
             break;
         case vecunary::VOp::Mish:
             for (; i + W <= end; i += W) {

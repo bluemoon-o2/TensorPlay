@@ -33,8 +33,22 @@
 
 #include <cstdint>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if (defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))) || defined(_M_X64)
 #define TP_VECREDUCED_X86 1
+#endif
+
+#if defined(_MSC_VER)
+#define TP_VECRED_AVX2_F16C_INLINE
+#define TP_VECRED_AVX2_F16C_NOINLINE __declspec(noinline)
+#define TP_VECRED_AVX2_INLINE
+#elif defined(__GNUC__) || defined(__clang__)
+#define TP_VECRED_AVX2_F16C_INLINE __attribute__((target("avx2,f16c"), always_inline))
+#define TP_VECRED_AVX2_F16C_NOINLINE __attribute__((target("avx2,f16c"), noinline))
+#define TP_VECRED_AVX2_INLINE __attribute__((target("avx2"), always_inline))
+#else
+#define TP_VECRED_AVX2_F16C_INLINE
+#define TP_VECRED_AVX2_F16C_NOINLINE
+#define TP_VECRED_AVX2_INLINE
 #endif
 
 namespace tensorplay {
@@ -44,13 +58,12 @@ namespace vecreduced {
 #if defined(TP_VECREDUCED_X86)
 
 inline bool f16c_available() {
-    static const bool ok = __builtin_cpu_supports("avx2") != 0 &&
-                           __builtin_cpu_supports("f16c") != 0;
+    static const bool ok = ::tp_cpu_supports_avx2() && ::tp_cpu_supports_f16c();
     return ok;
 }
 
 // The half layout, held in single precision: eight elements at a time.
-__attribute__((target("avx2,f16c"), always_inline))
+TP_VECRED_AVX2_F16C_INLINE
 inline __m256 widen8(const uint16_t* p) {
     return _mm256_cvtph_ps(
         _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
@@ -59,7 +72,7 @@ inline __m256 widen8(const uint16_t* p) {
 // A block of sixteen halfs taken whole.  One move takes what two crossings
 // would otherwise fetch, and a walk that takes a pair of blocks at the head
 // of its step has the operands of both in hand before either is crossed.
-__attribute__((target("avx2,f16c"), always_inline))
+TP_VECRED_AVX2_F16C_INLINE
 inline __m256i load_f16_16(const uint16_t* p) {
     return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
 }
@@ -67,14 +80,14 @@ inline __m256i load_f16_16(const uint16_t* p) {
 // A block of sixteen halfs crossed into single precision.  The leading eight
 // are the low half of the block and are crossed where they lie; the trailing
 // eight are moved into the low half of a register first.
-__attribute__((target("avx2,f16c"), always_inline))
+TP_VECRED_AVX2_F16C_INLINE
 inline void widen_f16_16_block(__m256i bits, __m256& lo, __m256& hi) {
     lo = _mm256_cvtph_ps(_mm256_castsi256_si128(bits));
     hi = _mm256_cvtph_ps(_mm256_extractf128_si256(bits, 1));
 }
 
 // The single-precision answer, held in the half layout.
-__attribute__((target("avx2,f16c"), always_inline))
+TP_VECRED_AVX2_F16C_INLINE
 inline __m128i narrow8(__m256 v) {
     return _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
 }
@@ -90,7 +103,7 @@ inline __m128i narrow8(__m256 v) {
 // writes whole blocks and asks that the address begin on one, which is what a
 // walk's leading step of one element at a time is for.
 template <bool Stream>
-__attribute__((target("avx2,f16c"), always_inline))
+TP_VECRED_AVX2_F16C_INLINE
 inline void store_f16_block(uint16_t* p, __m256i bits) {
     if constexpr (Stream) {
         _mm256_stream_si256(reinterpret_cast<__m256i*>(p), bits);
@@ -101,7 +114,7 @@ inline void store_f16_block(uint16_t* p, __m256i bits) {
 
 // Sixteen answers narrowed and left in one register, for a step that answers
 // two blocks before it stores either of them.
-__attribute__((target("avx2,f16c"), always_inline))
+TP_VECRED_AVX2_F16C_INLINE
 inline __m256i narrow_f16_block(__m256 lo, __m256 hi) {
     const __m128i low = narrow8(lo);
     const __m128i high = narrow8(hi);
@@ -109,19 +122,19 @@ inline __m256i narrow_f16_block(__m256 lo, __m256 hi) {
 }
 
 template <bool Stream>
-__attribute__((target("avx2,f16c"), always_inline))
+TP_VECRED_AVX2_F16C_INLINE
 inline void lay_f16_block(uint16_t* p, __m256 lo, __m256 hi) {
     store_f16_block<Stream>(p, narrow_f16_block(lo, hi));
 }
 
-__attribute__((target("avx2,f16c"), always_inline))
+TP_VECRED_AVX2_F16C_INLINE
 inline void store_f16_16(uint16_t* p, __m256 lo, __m256 hi) {
     lay_f16_block<false>(p, lo, hi);
 }
 
 // Eight answers landed by one store, laid either through the cache or past it.
 template <bool Stream>
-__attribute__((target("avx2,f16c"), always_inline))
+TP_VECRED_AVX2_F16C_INLINE
 inline void lay_f16_8(uint16_t* p, __m256 v) {
     const __m128i bits = narrow8(v);
     if constexpr (Stream) {
@@ -133,7 +146,7 @@ inline void lay_f16_8(uint16_t* p, __m256 v) {
 
 // The other reduced width, held in single precision: eight elements at a
 // time.  The layout is the upper half of the single-precision pattern.
-__attribute__((target("avx2"), always_inline))
+TP_VECRED_AVX2_INLINE
 inline __m256 widen_bf16_8(const uint16_t* p) {
     // The pattern is moved into the upper half of the single-precision
     // pattern; it is a move of bits, not a number to be converted.
@@ -153,7 +166,7 @@ inline __m256 widen_bf16_8(const uint16_t* p) {
 // register, the second the trailing four.  A walk that keeps the two answers
 // together until the store therefore needs no moving of its own before it
 // writes, which is what the paired store below counts on.
-__attribute__((target("avx2"), always_inline))
+TP_VECRED_AVX2_INLINE
 inline void widen_bf16_16(const uint16_t* p, __m256& lo, __m256& hi) {
     const __m256i bits =
         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
@@ -163,7 +176,7 @@ inline void widen_bf16_16(const uint16_t* p, __m256& lo, __m256& hi) {
 }
 
 // The eight answers held in `v`, gathered into the low half of the result.
-__attribute__((target("avx2"), always_inline))
+TP_VECRED_AVX2_INLINE
 inline __m256i narrow_bf16_8(__m256 v) {
     const __m256i bits = _mm256_castps_si256(v);
     const __m256i tie = _mm256_and_si256(
@@ -182,7 +195,7 @@ inline __m256i narrow_bf16_8(__m256 v) {
 // The single-precision answer, held in the other reduced width.  The
 // rounding is to nearest with ties to even: the bit that is about to be
 // dropped breaks the tie.
-__attribute__((target("avx2"), always_inline))
+TP_VECRED_AVX2_INLINE
 inline void store_bf16_8(uint16_t* p, __m256 v) {
     // The answer is the upper half of each lane.  Moving those halves down
     // leaves numbers that are not signed, so the packing that gathers them
@@ -200,7 +213,7 @@ inline void store_bf16_8(uint16_t* p, __m256 v) {
 
 // Sixteen answers landed by one store: the two packs are gathered into the
 // quarters of one register, each pack keeping its own order.
-__attribute__((target("avx2"), always_inline))
+TP_VECRED_AVX2_INLINE
 inline void store_bf16_16(uint16_t* p, __m256 lo, __m256 hi) {
     const __m256i packed = _mm256_packus_epi32(narrow_bf16_8(lo),
                                                narrow_bf16_8(hi));
@@ -212,7 +225,7 @@ inline void store_bf16_16(uint16_t* p, __m256 lo, __m256 hi) {
 // One answer crossed to the half layout by the hardware conversion, for a
 // walk whose step answers a single element; the software conversion it
 // replaces is a branchy normalisation.
-__attribute__((target("avx2,f16c"), noinline))
+TP_VECRED_AVX2_F16C_NOINLINE
 inline uint16_t narrow_one_hw(float value) {
     return static_cast<uint16_t>(_mm_extract_epi16(
         _mm_cvtps_ph(_mm_set_ss(value),
@@ -222,7 +235,7 @@ inline uint16_t narrow_one_hw(float value) {
 
 // One element crossed into single precision the same way, for a walk outside
 // a target region.
-__attribute__((target("avx2,f16c"), noinline))
+TP_VECRED_AVX2_F16C_NOINLINE
 inline float widen_one(uint16_t bits) { return _cvtsh_ss(bits); }
 
 // Sixteen answers landed by one store, given in the two-answer form that the
@@ -231,7 +244,7 @@ inline float widen_one(uint16_t bits) { return _cvtsh_ss(bits); }
 // the same group of eight, so the words come out in the order the elements
 // went in: the moving that a sequential pair of answers would need is already
 // in the crossing, and costs nothing here.
-__attribute__((target("avx2"), always_inline))
+TP_VECRED_AVX2_INLINE
 inline void store_bf16_16_pair(uint16_t* p, __m256 lo, __m256 hi) {
     _mm256_storeu_si256(
         reinterpret_cast<__m256i*>(p),

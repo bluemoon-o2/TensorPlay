@@ -269,13 +269,12 @@ void onednn_matmul_gemm(bool transA, bool transB, int64_t M, int64_t N, int64_t 
 
     dnnl::memory src_mem(entry->user_src, eng, const_cast<float*>(A));
     dnnl::memory wei_mem(entry->user_wei, eng, const_cast<float*>(B));
-    dnnl::memory dst_mem(entry->user_dst, eng, C);
 
     // Result buffer: the primitive computes dst = src * weights; the
-    // alpha/beta combination is applied afterwards.
+    // alpha/beta combination is applied afterwards.  The direct path below
+    // writes the user buffer, so the staging copy is only built for a caller
+    // that actually needs the mix.
     int64_t out_count = M * N;
-    std::vector<float> tmp(out_count, 0.0f);
-    dnnl::memory tmp_mem(entry->user_dst, eng, tmp.data());
 
     Storage src_tmp, wei_tmp;
     if (entry->reorder_src) {
@@ -290,6 +289,24 @@ void onednn_matmul_gemm(bool transA, bool transB, int64_t M, int64_t N, int64_t 
         dnnl::reorder(wei_mem, m).execute(s, wei_mem, m);
         wei_mem = m;
     }
+
+    // dst == C * 1.0 + 0.0 is the shape the 1x1 projection asks for, and
+    // there the plain destination descriptor already matches the user buffer:
+    // writing C directly drops a full-size staging buffer and the copy back.
+    if (!entry->reorder_dst && alpha == 1.0f && beta == 0.0f) {
+        dnnl::memory direct_dst(entry->user_dst, eng, C);
+        entry->prim.execute(s, {
+            {DNNL_ARG_SRC, src_mem},
+            {DNNL_ARG_WEIGHTS, wei_mem},
+            {DNNL_ARG_DST, direct_dst},
+            {DNNL_ARG_SCRATCHPAD, sit->second},
+        });
+        s.wait();
+        return;
+    }
+
+    std::vector<float> tmp(out_count, 0.0f);
+    dnnl::memory tmp_mem(entry->user_dst, eng, tmp.data());
 
     entry->prim.execute(s, {
         {DNNL_ARG_SRC, src_mem},
@@ -3038,7 +3055,7 @@ namespace {
 // claimed because only this backend understands that layout.
 bool onednn_claims_conv2d(const Tensor& input, const Tensor& weight,
                           int64_t sH, int64_t sW, int64_t dH, int64_t dW,
-                          int64_t groups) {
+                          int64_t groups, int64_t pad_sum, bool cl_out) {
     if (!tensorplay::globalContext().userEnabledMkldnn()) return false;
     if (input.unsafeGetTensorImpl()->has_onednn_md()) return true;
     // Reduced-precision activations have no native kernel behind this call:
@@ -3051,6 +3068,12 @@ bool onednn_claims_conv2d(const Tensor& input, const Tensor& weight,
     const int64_t N = input.size(0);
     const int64_t kH = weight.size(2);
     const int64_t kW = weight.size(3);
+    // Pure 1x1 projection on a contiguous NCHW batch runs faster through
+    // direct GEMM per image (writing directly into out without staging/reorder).
+    if (N > 1 && kH == 1 && kW == 1 && !strided && !dilated &&
+        groups == 1 && pad_sum == 0 && !cl_out) {
+        return false;
+    }
     const bool shape_prefers_onednn =
         strided || dilated || N >= 16 || kW != 1 || kH != 1 ||
         tensorplay::parallel::get_num_threads() > 1;
@@ -3205,7 +3228,8 @@ static Tensor conv2d_cpu_impl(const Tensor& input_arg, const Tensor& weight_arg,
 #ifdef USE_ONEDNN
     // oneDNN claims the call first when enabled and its shape heuristics hold;
     // otherwise the call falls through to NNPACK or the native kernels.
-    if (onednn_claims_conv2d(input, weight, sH, sW, dH, dW, groups)) {
+    if (onednn_claims_conv2d(input, weight, sH, sW, dH, dW, groups,
+                             pH_top + pH_bottom + pW_left + pW_right, use_cl)) {
         handled = conv2d_onednn(input, weight, bias, stride, pH_top, pH_bottom, pW_left, pW_right, dilation, groups, out, fused_relu);
     }
 #endif
@@ -3249,7 +3273,22 @@ static Tensor conv2d_cpu_impl(const Tensor& input_arg, const Tensor& weight_arg,
         const float* in_ptr = input.data_ptr<float>();
         const float* w_ptr = weight.data_ptr<float>();
         float* out_ptr = out.data_ptr<float>();
-        
+
+        const bool is_1x1 = (kH == 1 && kW == 1 && sH == 1 && sW == 1 && dH == 1 && dW == 1 &&
+                             pH_top == 0 && pH_bottom == 0 && pW_left == 0 && pW_right == 0);
+
+        // A 1x1 projection feeds the GEMM one raw activation block per batch
+        // image, and that GEMM threads internally over the intra-op pool;
+        // keeping the outer batch loop on the calling thread avoids nested
+        // OpenMP regions and scratchpad contention.
+        if (is_1x1 && groups == 1 && N > 1) {
+            for (int64_t n = 0; n < N; ++n) {
+                gemm_direct(false, false, C_out, out_spatial, C_in, 1.0f,
+                            w_ptr, C_in,
+                            in_ptr + n * C_in * out_spatial, out_spatial,
+                            0.0f, out_ptr + n * C_out * out_spatial, out_spatial);
+            }
+        } else {
         // Parallelize over batch size N
         // Each thread needs its own 'col' buffer
         #ifdef _OPENMP
@@ -3259,10 +3298,6 @@ static Tensor conv2d_cpu_impl(const Tensor& input_arg, const Tensor& weight_arg,
             #ifdef USE_MKL
             mkl_set_num_threads_local(1);
             #endif
-
-            // Optimization: 1x1 Conv check (Stride 1, Pad 0)
-            bool is_1x1 = (kH == 1 && kW == 1 && sH == 1 && sW == 1 && dH == 1 && dW == 1 && 
-                           pH_top == 0 && pH_bottom == 0 && pW_left == 0 && pW_right == 0);
 
             // Optimization: Avoid zero-initialization using unique_ptr + new[]
             std::unique_ptr<float[]> col_buffer;
@@ -3374,6 +3409,7 @@ static Tensor conv2d_cpu_impl(const Tensor& input_arg, const Tensor& weight_arg,
                                 0.0f, out_n_g, out_spatial);
                 }
             }
+        }
         }
         
         // Add bias if present (Parallelized)

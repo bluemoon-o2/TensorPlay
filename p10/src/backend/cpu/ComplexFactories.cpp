@@ -11,6 +11,7 @@
 #include "Utils.h"
 #include "Exception.h"
 
+#include <limits>
 #include <vector>
 
 namespace tensorplay {
@@ -45,6 +46,29 @@ std::vector<int64_t> shape_of(const Tensor& t) {
     return static_cast<std::vector<int64_t>>(t.shape());
 }
 
+Tensor complex_component_view(const Tensor& self, size_t component_offset,
+                              const char* op_name) {
+    std::vector<int64_t> sizes = shape_of(self);
+    std::vector<int64_t> strides = self.strides();
+    for (auto& stride : strides) {
+        if (stride > std::numeric_limits<int64_t>::max() / 2 ||
+            stride < std::numeric_limits<int64_t>::min() / 2) {
+            TP_THROW(RuntimeError, op_name, ": stride overflow");
+        }
+        stride *= 2;
+    }
+    const size_t offset = self.unsafeGetTensorImpl()->storage_offset();
+    if (offset > (std::numeric_limits<size_t>::max() - component_offset) / 2) {
+        TP_THROW(RuntimeError, op_name, ": storage offset overflow");
+    }
+    Tensor result(self.unsafeGetTensorImpl()->storage(), sizes, strides,
+                  toRealValueType(self.dtype()), offset * 2 + component_offset);
+    result.unsafeGetTensorImpl()->set_is_view(true);
+    result.unsafeGetTensorImpl()->share_version_counter(
+        *self.unsafeGetTensorImpl());
+    return result;
+}
+
 }  // namespace
 
 Tensor real_cpu(const Tensor& self) {
@@ -59,44 +83,18 @@ Tensor real_cpu(const Tensor& self) {
         }
         return self;
     }
-    Tensor out = Tensor::empty(shape_of(self), toRealValueType(self.dtype()), self.device());
-    Tensor sc = self.contiguous();
-    int64_t n = self.numel();
-    switch (self.dtype()) {
-        case DType::ComplexHalf: {
-            const tensorplay::complex<Half>* sp = sc.data_ptr<tensorplay::complex<Half>>();
-            Half* dp = out.data_ptr<Half>();
-            for (int64_t i = 0; i < n; ++i) dp[i] = sp[i].real();
-            break;
-        }
-        case DType::ComplexFloat: {
-            const tensorplay::complex<float>* sp = sc.data_ptr<tensorplay::complex<float>>();
-            float* dp = out.data_ptr<float>();
-            for (int64_t i = 0; i < n; ++i) dp[i] = sp[i].real();
-            break;
-        }
-        case DType::ComplexDouble: {
-            const tensorplay::complex<double>* sp = sc.data_ptr<tensorplay::complex<double>>();
-            double* dp = out.data_ptr<double>();
-            for (int64_t i = 0; i < n; ++i) dp[i] = sp[i].real();
-            break;
-        }
-        case DType::BComplex32: {
-            const tensorplay::complex<BFloat16>* sp =
-                sc.data_ptr<tensorplay::complex<BFloat16>>();
-            BFloat16* dp = out.data_ptr<BFloat16>();
-            for (int64_t i = 0; i < n; ++i) dp[i] = sp[i].real();
-            break;
-        }
-        default:
-            TP_THROW(NotImplementedError, "real does not support this dtype");
-    }
-    return out;
+    // Zero-copy strided view matching PyTorch's real() semantics (strides * 2,
+    // storage_offset * 2). Re(conj(z)) == Re(z), so even conjugated inputs
+    // share storage directly without resolving conjugation.
+    return complex_component_view(self, 0, "real");
 }
 
 Tensor imag_cpu(const Tensor& self) {
     if (!is_cplx(self.dtype()))
         return Tensor::zeros(shape_of(self), self.dtype(), self.device());
+    if (!self.is_conj() && self.numel() > 0) {
+        return complex_component_view(self, 1, "imag");
+    }
     Tensor out = Tensor::empty(shape_of(self), toRealValueType(self.dtype()), self.device());
     Tensor sc = self.contiguous();
     int64_t n = self.numel();

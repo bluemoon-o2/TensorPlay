@@ -193,3 +193,37 @@ def test_complex_autograd_gradient():
     # The squared magnitude differentiates to twice the value itself.
     np.testing.assert_allclose(_numpy(real.grad), 2 * np.array(SAMPLE[0], dtype=np.float32))
     np.testing.assert_allclose(_numpy(imag.grad), 2 * np.array(SAMPLE[1], dtype=np.float32))
+
+
+def test_real_imag_zero_copy_view():
+    c = tp.complex(
+        tp.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]),
+        tp.tensor([[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]]),
+    )
+    r = c.real
+    im = c.imag
+    assert r.data_ptr() == c.data_ptr()
+    assert im.data_ptr() == c.data_ptr() + 4
+    assert r.stride() == (6, 2)
+    assert im.stride() == (6, 2)
+
+    # Write-through aliasing matches PyTorch view semantics.
+    r[0, 1] = 99.0
+    im[1, 2] = -77.0
+    assert float(c.real[0, 1].item()) == 99.0
+    assert float(c.imag[1, 2].item()) == -77.0
+
+    # Conjugation preserves the real view and negates the imaginary component.
+    cc = c.conj()
+    assert cc.real.data_ptr() == c.data_ptr()
+    assert float(cc.real[0, 1].item()) == 99.0
+    assert float(cc.imag[1, 2].item()) == 77.0
+
+    # Non-zero storage offset and empty complex tensors.
+    cs = c[:, 1:]
+    assert float(cs.real[0, 0].item()) == 99.0
+    assert float(cs.imag[1, 1].item()) == -77.0
+
+    ce = tp.complex(tp.zeros((0, 3)), tp.zeros((0, 3)))
+    assert ce.real.shape == (0, 3)
+    assert ce.imag.shape == (0, 3)

@@ -8,6 +8,13 @@
 #include <numeric>
 #include <algorithm>
 #include <limits>
+#include <cmath>
+#include <cstring>
+#include "Parallel.h"
+#include "cpu/vec/intrinsics.h"
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 namespace tensorplay {
 namespace cpu {
@@ -353,6 +360,60 @@ Tensor unsqueeze_kernel(const Tensor& self, int64_t dim) {
 
 // --- Joining Ops ---
 
+namespace {
+
+#if defined(_M_X64) || defined(__x86_64__)
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__AVX2__)
+__attribute__((target("avx2"), noinline))
+#endif
+void stream_run_f32(float* out, const float* src, int64_t len) {
+    int64_t i = 0;
+    for (; i + 8 <= len; i += 8)
+        _mm256_stream_ps(out + i, _mm256_loadu_ps(src + i));
+    for (; i < len; ++i) out[i] = src[i];
+}
+#endif
+
+// Concatenation along a dimension whose slices are contiguous runs. Each input
+// contributes `size * inner` consecutive elements per outer index; long aligned
+// runs stream directly to DRAM on AVX2 hosts to drop read-for-ownership traffic.
+void cat_runs_f32(float* dst, const float* const* srcs, const int64_t* sizes,
+                  int64_t nsrc, int64_t outer, int64_t inner,
+                  int64_t out_at_dim) {
+    const int64_t runs = outer * nsrc;
+#if defined(_M_X64) || defined(__x86_64__)
+    static const bool has_avx2 = ::tp_cpu_supports_avx2();
+#endif
+    parallel::parallel_for(0, runs, 1, [&](int64_t b, int64_t e) {
+        for (int64_t r = b; r < e; ++r) {
+            const int64_t o = r / nsrc;
+            const int64_t k = r - o * nsrc;
+            int64_t prefix = 0;
+            for (int64_t j = 0; j < k; ++j) prefix += sizes[j];
+            const int64_t len = sizes[k] * inner;
+            const float* src = srcs[k] + (o * sizes[k] * inner);
+            float* out = dst + (o * out_at_dim + prefix) * inner;
+#if defined(_M_X64) || defined(__x86_64__)
+            if (has_avx2 && len >= 512 &&
+                ((reinterpret_cast<uintptr_t>(out) & 31u) == 0)) {
+                stream_run_f32(out, src, len);
+                continue;
+            }
+#endif
+            std::memcpy(out, src, static_cast<size_t>(len) * sizeof(float));
+        }
+    });
+#if defined(_M_X64) || defined(__x86_64__)
+    if (has_avx2) {
+        _mm_sfence();
+    }
+#endif
+}
+
+}  // namespace
+
 Tensor cat_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     // check_cat_no_zero_dim -> legacy_cat_wrap_dim -> non-empty check ->
     // first-valid-tensor selection -> shape checks -> result_type promotion.
@@ -418,6 +479,38 @@ Tensor cat_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     }
 
     Tensor out = Tensor::empty(out_shape, out_dtype, tensors[0].device());
+
+    // Dense Float32 inputs can be filled directly run-by-run without
+    // per-input slice/copy_ overhead.
+    if (out_dtype == DType::Float32 && valid >= 0 && out.numel() > 0) {
+        bool dense = true;
+        for (const auto& t : tensors) {
+            if (join_detail::should_skip(t)) continue;
+            if (t.dtype() != DType::Float32 || !t.is_contiguous()) {
+                dense = false;
+                break;
+            }
+        }
+        if (dense) {
+            std::vector<const float*> srcs;
+            std::vector<int64_t> sizes;
+            srcs.reserve(tensors.size());
+            sizes.reserve(tensors.size());
+            for (const auto& t : tensors) {
+                if (join_detail::should_skip(t)) continue;
+                srcs.push_back(t.data_ptr<float>());
+                sizes.push_back(t.size(dim));
+            }
+            int64_t outer = 1;
+            for (int64_t d = 0; d < dim; ++d) outer *= out.size(d);
+            int64_t inner = 1;
+            for (int64_t d = dim + 1; d < out.dim(); ++d) inner *= out.size(d);
+            cat_runs_f32(out.data_ptr<float>(), srcs.data(), sizes.data(),
+                         static_cast<int64_t>(sizes.size()), outer, inner,
+                         out.size(dim));
+            return out;
+        }
+    }
 
     int64_t offset = 0;
     for (const auto& t : tensors) {

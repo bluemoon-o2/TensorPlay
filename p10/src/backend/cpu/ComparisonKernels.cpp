@@ -12,7 +12,7 @@
 #include "cpu/PairMath.h"
 #include "cpu/VecUnary.h"
 #include "cpu/SelectVecKernels.h"
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
 #include <vector>
@@ -41,10 +41,10 @@ inline bool narrow_cmp(float x, float y) {
     return false;
 }
 
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
 namespace {
 
-__attribute__((target("avx512f")))
+TP_TARGET_AVX512F
 inline void where_f32_avx512(const bool* condition, const float* self,
                              const float* other, float* result,
                              int64_t begin, int64_t end) {
@@ -64,7 +64,7 @@ inline void where_f32_avx512(const bool* condition, const float* self,
     }
 }
 
-__attribute__((target("avx512f")))
+TP_TARGET_AVX512F
 inline void where_f64_avx512(const bool* condition, const double* self,
                              const double* other, double* result,
                              int64_t begin, int64_t end) {
@@ -87,7 +87,7 @@ inline void where_f64_avx512(const bool* condition, const double* self,
 // 256-bit twins.  The select runs on the sign bit of a mask that is widened
 // from the byte-per-element condition, so eight lanes leave the condition
 // array in one load and no lane is branched on.
-__attribute__((target("avx2")))
+TP_TARGET_AVX2
 inline void where_f32_avx2(const bool* condition, const float* self,
                            const float* other, float* result,
                            int64_t begin, int64_t end) {
@@ -106,7 +106,7 @@ inline void where_f32_avx2(const bool* condition, const float* self,
     }
 }
 
-__attribute__((target("avx2")))
+TP_TARGET_AVX2
 inline void where_f64_avx2(const bool* condition, const double* self,
                            const double* other, double* result,
                            int64_t begin, int64_t end) {
@@ -158,7 +158,7 @@ constexpr int narrow_cmp_imm() {
 // which is a zero-extend plus a shift rather than the branchy per-element
 // widening that kept the loop scalar.
 template <bool kHalf>
-__attribute__((target("avx2,fma,f16c"), always_inline))
+TP_TARGET_AVX2_FMA_F16C_INLINE
 inline __m256 narrow_widen8(const uint16_t* p) {
     if (kHalf) {
         return _mm256_cvtph_ps(
@@ -169,7 +169,7 @@ inline __m256 narrow_widen8(const uint16_t* p) {
 }
 
 template <bool kHalf>
-__attribute__((target("avx2,fma,f16c"), always_inline))
+TP_TARGET_AVX2_FMA_F16C_INLINE
 inline float narrow_widen1(const uint16_t p) {
     if (kHalf) return _cvtsh_ss(p);
     const uint32_t bits = static_cast<uint32_t>(p) << 16;
@@ -179,7 +179,7 @@ inline float narrow_widen1(const uint16_t p) {
 }
 
 template <NarrowCmp C, bool kHalf, bool kBcastB>
-__attribute__((target("avx2,fma,f16c")))
+TP_TARGET_AVX2_FMA_F16C
 inline void narrow_compare_avx2(const uint16_t* a, const uint16_t* b, bool* out,
                                 int64_t begin, int64_t end) {
     // A compare lane answers all-zero or all-one, so its low byte is already
@@ -243,7 +243,7 @@ Tensor dequantize_self_cpu(const Tensor& self);
 template <NarrowCmp C>
 bool narrow_compare_path(const Tensor& result, const Tensor& a, const Tensor& b,
                          DType common) {
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
     const bool half = common == DType::Float16;
     if (!half && common != DType::BFloat16) return false;
     if (!narrow_compare_ready(half)) return false;
@@ -296,7 +296,7 @@ Tensor comparison_kernel_impl(const Tensor& self, const Tensor& other, Op op);
 // broadcast, reorder, coalesce, parallelism and the overlap judgment over the
 // destination.
 // The scalar comparison matching the lane predicate, for the sweep tails.
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
 template <typename T, int PRED>
 inline bool op_pred(T x, T y) {
     switch (PRED) {
@@ -310,7 +310,7 @@ inline bool op_pred(T x, T y) {
 }
 
 // Pack 4 AVX2 float comparison masks (32 lanes total) into 32 bool bytes.
-__attribute__((target("avx2"), always_inline))
+TP_TARGET_AVX2_INLINE
 static inline void store_cmp32_bool(__m256 c0, __m256 c1, __m256 c2, __m256 c3,
                                     __m256i ones, bool* dst) {
     const __m256i p01 = _mm256_permute4x64_epi64(
@@ -322,7 +322,7 @@ static inline void store_cmp32_bool(__m256 c0, __m256 c1, __m256 c2, __m256 c3,
 }
 
 // Pack 1 AVX2 float comparison mask (8 lanes) into 8 bool bytes.
-__attribute__((target("avx2"), always_inline))
+TP_TARGET_AVX2_INLINE
 static inline void store_cmp8_bool(__m256 c0, __m128i ones128, bool* dst) {
     const __m256i m = _mm256_castps_si256(c0);
     const __m128i p16 = _mm_packs_epi32(_mm256_castsi256_si128(m),
@@ -333,7 +333,7 @@ static inline void store_cmp8_bool(__m256 c0, __m128i ones128, bool* dst) {
 
 // Pack 8 AVX2 double comparison masks (32 lanes total) into 32 bool bytes
 // using in-lane vpshufb with zero cross-lane permutes and a single 32B store.
-__attribute__((target("avx2"), always_inline))
+TP_TARGET_AVX2_INLINE
 static inline void store_cmp32_pd_bool(
     __m256d c0, __m256d c1, __m256d c2, __m256d c3,
     __m256d c4, __m256d c5, __m256d c6, __m256d c7,
@@ -355,7 +355,7 @@ static inline void store_cmp32_pd_bool(
 
 // Pack 4 AVX2 double comparison masks (16 lanes total) into 16 bool bytes
 // using 128-bit vpshufb with zero cross-lane permutes.
-__attribute__((target("avx2"), always_inline))
+TP_TARGET_AVX2_INLINE
 static inline void store_cmp16_pd_bool(__m256d c0, __m256d c1, __m256d c2, __m256d c3,
                                        __m128i shuf128, __m128i bitmask128,
                                        __m128i ones128, bool* dst) {
@@ -373,7 +373,7 @@ static inline void store_cmp16_pd_bool(__m256d c0, __m256d c1, __m256d c2, __m25
 // One sweep of the f32/f64 comparison against a broadcast scalar: 32-wide
 // packed byte stores with no scalar bit-unpack loop.
 template <int PRED, typename T>
-__attribute__((target("avx2,fma"), noinline))
+TP_TARGET_AVX2_FMA
 static void compare_scalar_sweep(const T* xp, T val, bool* rp, int64_t n) {
     if constexpr (std::is_same_v<T, float>) {
         const __m256 v = _mm256_set1_ps(val);
@@ -433,7 +433,7 @@ static void compare_scalar_sweep(const T* xp, T val, bool* rp, int64_t n) {
 }
 
 template <int PRED, typename T>
-__attribute__((target("avx2,fma"), noinline))
+TP_TARGET_AVX2_FMA
 static void compare_sweep(const T* xp, const T* yp, bool* rp, int64_t n) {
     const __m256i ones = _mm256_set1_epi8(1);
     const __m128i ones128 = _mm_set1_epi8(1);
@@ -455,7 +455,7 @@ static void compare_sweep(const T* xp, const T* yp, bool* rp, int64_t n) {
 }
 
 template <int PRED, typename T>
-__attribute__((target("avx2,fma"), noinline))
+TP_TARGET_AVX2_FMA
 static void compare_sweep_pd(const T* xp, const T* yp, bool* rp, int64_t n) {
     const __m256i shuf = _mm256_setr_epi8(
         0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
@@ -540,7 +540,7 @@ void comparison_pass(Tensor& result, const Tensor& self, const Tensor& other,
     Tensor other_casted = (other.dtype() == common_dtype) ? other : other.to(common_dtype);
     // A scalar other broadcasts over the base: the lane compare runs with
     // the scalar in a broadcast register across intra-op workers.
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
     if (vecunary::avx2_available() &&
         (common_dtype == DType::Float32 || common_dtype == DType::Float64) &&
         self_casted.is_contiguous() && result.is_contiguous() &&
@@ -775,7 +775,7 @@ Tensor where_kernel_impl(const Tensor& condition, const Tensor& self,
     if (flat) {
         const int64_t n = result.numel();
         const bool* cond = condition.data_ptr<bool>();
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
         if (common_dtype == DType::Float32 && vecunary::avx512_available()) {
             const float* a = self_casted.data_ptr<float>();
             const float* b = other_casted.data_ptr<float>();

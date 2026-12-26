@@ -33,13 +33,49 @@
 
 #include <SpecialMath.h>
 
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 #define TP_VECUNARY_X86 1
 #endif
 
-#if defined(TP_VECUNARY_X86) && defined(__x86_64__) \
-    && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #define TP_VECUNARY_SLEEF 1
+#endif
+
+// Portable per-function ISA target / noinline markers.
+// On GCC/Clang these keep the baseline TU ISA-neutral while emitting AVX2/FMA/
+// AVX-512 code inside the runtime-dispatched body. On MSVC, intrinsics are
+// legal in baseline TUs and __declspec(noinline) keeps VEX/EVEX instructions
+// behind the runtime capability gate.
+#if defined(_MSC_VER)
+#define TP_TARGET_AVX2 __declspec(noinline)
+#define TP_TARGET_AVX2_FMA __declspec(noinline)
+#define TP_TARGET_AVX2_F16C __declspec(noinline)
+#define TP_TARGET_AVX2_FMA_F16C __declspec(noinline)
+#define TP_TARGET_AVX512F __declspec(noinline)
+#define TP_TARGET_AVX2_INLINE
+#define TP_TARGET_AVX2_FMA_INLINE
+#define TP_TARGET_AVX2_F16C_INLINE
+#define TP_TARGET_AVX2_FMA_F16C_INLINE
+#elif defined(__GNUC__) || defined(__clang__)
+#define TP_TARGET_AVX2 __attribute__((target("avx2"), noinline))
+#define TP_TARGET_AVX2_FMA __attribute__((target("avx2,fma"), noinline))
+#define TP_TARGET_AVX2_F16C __attribute__((target("avx2,f16c"), noinline))
+#define TP_TARGET_AVX2_FMA_F16C __attribute__((target("avx2,fma,f16c"), noinline))
+#define TP_TARGET_AVX512F __attribute__((target("avx512f"), noinline))
+#define TP_TARGET_AVX2_INLINE __attribute__((target("avx2"), always_inline))
+#define TP_TARGET_AVX2_FMA_INLINE __attribute__((target("avx2,fma"), always_inline))
+#define TP_TARGET_AVX2_F16C_INLINE __attribute__((target("avx2,f16c"), always_inline))
+#define TP_TARGET_AVX2_FMA_F16C_INLINE __attribute__((target("avx2,fma,f16c"), always_inline))
+#else
+#define TP_TARGET_AVX2
+#define TP_TARGET_AVX2_FMA
+#define TP_TARGET_AVX2_F16C
+#define TP_TARGET_AVX2_FMA_F16C
+#define TP_TARGET_AVX512F
+#define TP_TARGET_AVX2_INLINE
+#define TP_TARGET_AVX2_FMA_INLINE
+#define TP_TARGET_AVX2_F16C_INLINE
+#define TP_TARGET_AVX2_FMA_F16C_INLINE
 #endif
 
 namespace tensorplay {
@@ -79,7 +115,7 @@ struct VParams {
 
 inline bool avx2_available() {
 #if defined(TP_VECUNARY_X86)
-    static const bool ok = __builtin_cpu_supports("avx2") != 0;
+    static const bool ok = ::tp_cpu_supports_avx2();
     return ok;
 #else
     return false;
@@ -88,7 +124,7 @@ inline bool avx2_available() {
 
 inline bool f16c_available() {
 #if defined(TP_VECUNARY_X86)
-    static const bool ok = __builtin_cpu_supports("f16c") != 0;
+    static const bool ok = ::tp_cpu_supports_f16c();
     return ok;
 #else
     return false;
@@ -97,7 +133,7 @@ inline bool f16c_available() {
 
 inline bool fma_available() {
 #if defined(TP_VECUNARY_X86)
-    static const bool ok = __builtin_cpu_supports("fma") != 0;
+    static const bool ok = ::tp_cpu_supports_fma();
     return ok;
 #else
     return false;
@@ -109,9 +145,7 @@ inline bool fma_available() {
 // compiling without global ISA flags.
 inline bool avx512_available() {
 #if defined(TP_VECUNARY_X86)
-    static const bool ok = __builtin_cpu_supports("avx512f") != 0 &&
-                           __builtin_cpu_supports("avx512vl") != 0 &&
-                           __builtin_cpu_supports("avx512dq") != 0;
+    static const bool ok = ::tp_cpu_supports_avx512();
     return ok;
 #else
     return false;

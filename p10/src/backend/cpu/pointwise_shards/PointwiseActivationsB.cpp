@@ -26,9 +26,9 @@ Tensor& hardswish_out_cpu(const Tensor& self, Tensor& out) {
 // piecewise-linear map with the bounds compared per lane.  The target
 // attribute is what keeps the lane loop; the translation unit compiles
 // without the ISA.
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
 template <bool GradScalar>
-__attribute__((target("avx2,fma"), noinline))
+TP_TARGET_AVX2_FMA
 static void hardswish_backward_f32_sweep(const float* gp, const float* xp,
                                          float* dp, int64_t n) {
     const __m256 neg3 = _mm256_set1_ps(-3.0f);
@@ -60,7 +60,7 @@ static void hardswish_backward_f32_sweep(const float* gp, const float* xp,
 Tensor hardswish_backward_kernel_impl(const Tensor& grad_output, const Tensor& self) {
     // Contiguous float32 pairs (and 0-stride scalar grad_output) answer in
     // parallel AVX2 sweeps.
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
     if (grad_output.dtype() == DType::Float32 && self.dtype() == DType::Float32 &&
         grad_output.numel() == self.numel() && vecunary::avx2_available()) {
         const int64_t n = grad_output.numel();
@@ -107,10 +107,10 @@ struct SiluBackward {
     }
 };
 
-#if defined(__x86_64__) && defined(TP_VECUNARY_SLEEF)
+#if defined(__x86_64__) || defined(_M_X64)
 namespace {
 
-__attribute__((target("avx2,fma"), always_inline))
+TP_TARGET_AVX2_FMA_INLINE
 inline __m256 silu_bwd_vec_f32_fast(__m256 dy, __m256 x, __m256 one, __m256 signbit) {
     const __m256 den = _mm256_add_ps(one, vecunary::v_exp_f32_fast(_mm256_xor_ps(x, signbit)));
     const __m256 s = vecunary::v_rcp_nr_ps(den);
@@ -119,7 +119,7 @@ inline __m256 silu_bwd_vec_f32_fast(__m256 dy, __m256 x, __m256 one, __m256 sign
     return _mm256_mul_ps(dy, deriv);
 }
 
-__attribute__((target("avx2,fma"), always_inline))
+TP_TARGET_AVX2_FMA_INLINE
 inline __m256 silu_bwd_vec_f32_safe(__m256 dy, __m256 x, __m256 one, __m256 signbit) {
     const __m256 den = _mm256_add_ps(one, vecunary::v_exp_f32(_mm256_xor_ps(x, signbit)));
     const __m256 s = _mm256_div_ps(one, den);
@@ -128,7 +128,7 @@ inline __m256 silu_bwd_vec_f32_safe(__m256 dy, __m256 x, __m256 one, __m256 sign
 }
 
 template <bool GradScalar>
-__attribute__((target("avx2,fma"), noinline))
+TP_TARGET_AVX2_FMA
 void silu_bwd_f32_avx2(const float* dy, const float* x, float* dst, int64_t n) {
     const __m256 one = _mm256_set1_ps(1.0f);
     const __m256 signbit = _mm256_set1_ps(-0.0f);
@@ -178,7 +178,7 @@ void silu_bwd_f32_avx2(const float* dy, const float* x, float* dst, int64_t n) {
 }
 
 template <bool GradScalar>
-__attribute__((target("avx2,fma"), noinline))
+TP_TARGET_AVX2_FMA
 void silu_bwd_f64_avx2(const double* dy, const double* x, double* dst, int64_t n) {
     const __m256d one = _mm256_set1_pd(1.0);
     const __m256d signbit = _mm256_set1_pd(-0.0);
@@ -202,7 +202,7 @@ void silu_bwd_f64_avx2(const double* dy, const double* x, double* dst, int64_t n
 }
 
 template <bool GradScalar>
-__attribute__((target("avx2,fma"), noinline))
+TP_TARGET_AVX2_FMA
 void silu_bwd_bf16_avx2(const uint16_t* dy, const uint16_t* x, uint16_t* dst, int64_t n) {
     const __m256 one = _mm256_set1_ps(1.0f);
     const __m256 signbit = _mm256_set1_ps(-0.0f);
@@ -223,7 +223,7 @@ void silu_bwd_bf16_avx2(const uint16_t* dy, const uint16_t* x, uint16_t* dst, in
 }
 
 template <bool GradScalar>
-__attribute__((target("avx2,fma,f16c"), noinline))
+TP_TARGET_AVX2_FMA_F16C
 void silu_bwd_f16_avx2(const uint16_t* dy, const uint16_t* x, uint16_t* dst, int64_t n) {
     const __m256 one = _mm256_set1_ps(1.0f);
     const __m256 signbit = _mm256_set1_ps(-0.0f);
@@ -247,7 +247,7 @@ void silu_bwd_f16_avx2(const uint16_t* dy, const uint16_t* x, uint16_t* dst, int
 #endif
 
 Tensor silu_backward_kernel_impl(const Tensor& grad_output, const Tensor& self) {
-#if defined(__x86_64__) && defined(TP_VECUNARY_SLEEF)
+#if defined(__x86_64__) || defined(_M_X64)
     const DType dt = grad_output.dtype();
     const bool vec_dt =
         (dt == DType::Float32 || dt == DType::Float64 || dt == DType::BFloat16 ||
@@ -348,9 +348,9 @@ struct HardsigmoidBackward {
 // open band (-3, 3) scales the gradient by 1/6 and the bounds steer to zero.
 // The target attribute is what keeps the lane loop; the translation unit
 // compiles without the ISA.
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
 template <bool GradScalar>
-__attribute__((target("avx2,fma"), noinline))
+TP_TARGET_AVX2_FMA
 static void hardsigmoid_backward_f32_sweep(const float* gp, const float* xp,
                                            float* dp, int64_t n) {
     const __m256 neg3 = _mm256_set1_ps(-3.0f);
@@ -378,7 +378,7 @@ static void hardsigmoid_backward_f32_sweep(const float* gp, const float* xp,
 Tensor hardsigmoid_backward_kernel_impl(const Tensor& grad_output, const Tensor& self) {
     // Contiguous float32 pairs (and 0-stride scalar grad_output) answer in
     // parallel AVX2 sweeps; the open band scales the gradient by 1/6.
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
     if (grad_output.dtype() == DType::Float32 && self.dtype() == DType::Float32 &&
         grad_output.numel() == self.numel() && vecunary::avx2_available()) {
         const int64_t n = grad_output.numel();
@@ -569,8 +569,8 @@ struct EluBackwardAt {
 // positive branch passes the gradient, the negative branch scales by the
 // exponential.  The target attribute is what keeps the lane loop; the
 // translation unit compiles without the ISA.
-#if defined(__x86_64__) || defined(__i386__)
-__attribute__((target("avx2,fma"), noinline))
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
+TP_TARGET_AVX2_FMA
 static void elu_backward_f32_sweep(const float* gp, const float* xp,
                                    float* dp, int64_t n) {
     int64_t i = 0;
@@ -595,8 +595,9 @@ Tensor elu_backward_kernel_impl(const Tensor& grad_output, const Scalar& alpha, 
     double negiptcoef = input_scale.toDouble();
     // The default spelling with a contiguous float32 pair answers in one
     // lane sweep; the lane exp matches libm to its last ulp.
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
     if (!is_result && negcoef == 1.0 && poscoef == 1.0 && negiptcoef == 1.0 &&
+        vecunary::avx2_available() && vecunary::fma_available() &&
         grad_output.dtype() == DType::Float32 &&
         grad_output.is_contiguous() && self_or_result.is_contiguous() &&
         grad_output.numel() == self_or_result.numel()) {
@@ -650,15 +651,10 @@ Tensor& mish_out_cpu(const Tensor& self, Tensor& out) {
 // tanh and sigmoid run in the lane helpers; tanh comes from sigmoid as
 // 2*sigmoid(2z) - 1.  The target attribute is what keeps the lane loop; the
 // translation unit compiles without the ISA.
-#if defined(__x86_64__) || defined(__i386__)
-__attribute__((target("avx2,fma"), noinline))
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
+TP_TARGET_AVX2_FMA
 static void mish_backward_f32_sweep(const float* gp, const float* xp,
                                     float* dp, int64_t n) {
-    const __m256 one = _mm256_set1_ps(1.0f);
-    const __m256 zero = _mm256_setzero_ps();
-    const __m256 signbit = _mm256_set1_ps(-0.0f);
-    const __m256 beta = _mm256_set1_ps(1.0f);
-    const __m256 threshold = _mm256_set1_ps(20.0f);
     int64_t i = 0;
     for (; i + 8 <= n; i += 8) {
         // The whole chain runs in f64 lanes: the gradient is a difference of
@@ -702,8 +698,9 @@ static void mish_backward_f32_sweep(const float* gp, const float* xp,
 Tensor mish_backward_kernel_impl(const Tensor& grad_output, const Tensor& self) {
     // Contiguous float32 pairs answer in one lane sweep; the composite map
     // below falls back to scalar libm calls per element.
-#if defined(__x86_64__) || defined(__i386__)
-    if (grad_output.dtype() == DType::Float32 &&
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
+    if (vecunary::avx2_available() && vecunary::fma_available() &&
+        grad_output.dtype() == DType::Float32 &&
         grad_output.is_contiguous() && self.is_contiguous() &&
         grad_output.numel() == self.numel()) {
         Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(grad_output.shape()),

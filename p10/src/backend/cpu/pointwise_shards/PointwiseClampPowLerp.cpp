@@ -487,11 +487,11 @@ Tensor& clamp_max__kernel(Tensor& self, const Scalar& max) {
     return self;
 }
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
 namespace {
 
 template <bool GradScalar>
-__attribute__((target("avx2"), noinline))
+TP_TARGET_AVX2
 void threshold_bwd_f32_avx2(const float* grad, const float* src, float* dst,
                             int64_t n, float thresh) {
     const __m256 vthr = _mm256_set1_ps(thresh);
@@ -518,7 +518,7 @@ void threshold_bwd_f32_avx2(const float* grad, const float* src, float* dst,
 }
 
 template <bool GradScalar>
-__attribute__((target("avx2"), noinline))
+TP_TARGET_AVX2
 void threshold_bwd_f64_avx2(const double* grad, const double* src, double* dst,
                             int64_t n, double thresh) {
     const __m256d vthr = _mm256_set1_pd(thresh);
@@ -545,7 +545,7 @@ void threshold_bwd_f64_avx2(const double* grad, const double* src, double* dst,
 }
 
 template <bool GradScalar>
-__attribute__((target("avx2"), noinline))
+TP_TARGET_AVX2
 void threshold_bwd_bf16_avx2(const uint16_t* grad, const uint16_t* src, uint16_t* dst,
                              int64_t n, float thresh) {
     const __m256 vthr = _mm256_set1_ps(thresh);
@@ -565,7 +565,7 @@ void threshold_bwd_bf16_avx2(const uint16_t* grad, const uint16_t* src, uint16_t
 }
 
 template <bool GradScalar>
-__attribute__((target("avx2,f16c"), noinline))
+TP_TARGET_AVX2_F16C
 void threshold_bwd_f16_avx2(const uint16_t* grad, const uint16_t* src, uint16_t* dst,
                             int64_t n, float thresh) {
     const __m256 vthr = _mm256_set1_ps(thresh);
@@ -585,7 +585,7 @@ void threshold_bwd_f16_avx2(const uint16_t* grad, const uint16_t* src, uint16_t*
 }
 
 template <bool GradScalar>
-__attribute__((target("avx2"), noinline))
+TP_TARGET_AVX2
 void clamp_bwd_f32_avx2(const float* grad, const float* src, float* dst, int64_t n,
                         bool has_min, float lo, bool has_max, float hi) {
     const __m256 vlo = _mm256_set1_ps(lo);
@@ -610,7 +610,7 @@ void clamp_bwd_f32_avx2(const float* grad, const float* src, float* dst, int64_t
 }
 
 template <bool GradScalar>
-__attribute__((target("avx2"), noinline))
+TP_TARGET_AVX2
 void clamp_bwd_f64_avx2(const double* grad, const double* src, double* dst, int64_t n,
                         bool has_min, double lo, bool has_max, double hi) {
     const __m256d vlo = _mm256_set1_pd(lo);
@@ -647,7 +647,7 @@ Tensor clamp_backward_kernel(const Tensor& grad_output, const Tensor& self, cons
     Tensor self_contig = self.contiguous();
     Tensor grad_contig = grad_scalar ? grad_output : grad_output.contiguous();
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
     if (vecunary::avx2_available() && self.dtype() == grad_output.dtype() &&
         (self.dtype() == DType::Float32 || self.dtype() == DType::Float64)) {
         const bool has_min = min.has_value();
@@ -716,7 +716,7 @@ Tensor threshold_backward_kernel(const Tensor& grad_output, const Tensor& output
     Tensor output_contig = output.contiguous();
     Tensor grad_contig = grad_scalar ? grad_output : grad_output.contiguous();
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
     if (vecunary::avx2_available() && output.dtype() == grad_output.dtype()) {
         const DType dt = output.dtype();
         if (dt == DType::Float32) {

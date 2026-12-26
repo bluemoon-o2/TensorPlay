@@ -9,6 +9,8 @@
 #include "TypePromotion.h"
 #include "Utils.h"
 #include "cpu/ParallelCopy.h"
+#include "cpu/BlockTranspose.h"
+#include "cpu/vec/intrinsics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -628,6 +630,46 @@ void copy_cpu_for_dst(Tensor& self, const Tensor& src) {
                 return;
             }
         }
+
+#if defined(__x86_64__) || defined(_M_X64)
+        // NCHW -> NHWC tiled transpose for 4-byte dtypes with 16-channel
+        // alignment: moves each source cache line once with optional NT stores.
+        if constexpr (std::is_same_v<self_t, src_t> && sizeof(self_t) == 4) {
+            static const bool has_avx2 = ::tp_cpu_supports_avx2();
+            if (has_avx2 && self.dim() == 4 && self.shape() == src.shape() &&
+                self.numel() > 0) {
+                const int64_t n = self.size(0), c = self.size(3);
+                const int64_t h = self.size(1), w = self.size(2);
+                const int64_t spatial = h * w;
+                if (c % 16 == 0 && spatial % 16 == 0 &&
+                    self_strides[0] == spatial * c && self_strides[1] == w * c &&
+                    self_strides[2] == c && self_strides[3] == 1 &&
+                    src_strides[0] == c * spatial && src_strides[1] == w &&
+                    src_strides[2] == 1 && src_strides[3] == spatial) {
+                    const int64_t per_image = c / 16;
+                    const int64_t blocks = n * per_image;
+                    constexpr bool perm_nt = true;
+                    const float* sptr = static_cast<const float*>(src.data_ptr());
+                    float* dptr = static_cast<float*>(self.data_ptr());
+                    parallel::parallel_for(0, blocks, 1, [&](int64_t b, int64_t e) {
+                        for (int64_t k = b; k < e; ++k) {
+                            const int64_t img = k / per_image;
+                            const int64_t cb = k % per_image;
+                            const float* in = sptr + (img * c + cb * 16) * spatial;
+                            float* out = dptr + img * spatial * c + cb * 16;
+                            if (c % 64 == 0) {
+                                if (cb % 4 == 0)
+                                    blk16::planes_to_pixels64(in, out, spatial, c, perm_nt);
+                                continue;
+                            }
+                            blk16::planes_to_pixels(in, out, 1, spatial, c, perm_nt);
+                        }
+                    });
+                    return;
+                }
+            }
+        }
+#endif
 
         parallel_strided_copy(self.data_ptr<self_t>(), self_strides,
                               src.data_ptr<src_t>(), src_strides,

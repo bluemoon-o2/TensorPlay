@@ -603,12 +603,12 @@ Tensor& gelu_out_cpu(const Tensor& self, const std::string& approximate,
     return write_out(out, allocating(self));
 }
 
-#if defined(__x86_64__) && defined(TP_VECUNARY_SLEEF)
+#if defined(__x86_64__) || defined(_M_X64)
 namespace {
 
 // Exact GELU derivative on 8 float lanes, reusing a single exp(-0.5*x^2)
 // for both erf(x / sqrt(2)) and pdf = kBeta * exp(-0.5*x^2).
-__attribute__((target("avx2,fma"), always_inline))
+TP_TARGET_AVX2_FMA_INLINE
 inline __m256 gelu_bwd_none_vec_f32(__m256 dy, __m256 x) {
     const __m256 signbit = _mm256_set1_ps(-0.0f);
     const __m256 one = _mm256_set1_ps(1.0f);
@@ -642,7 +642,7 @@ inline __m256 gelu_bwd_none_vec_f32(__m256 dy, __m256 x) {
 }
 
 // Tanh-approximated GELU derivative on 8 float lanes using inline v_tanh_f32.
-__attribute__((target("avx2,fma"), always_inline))
+TP_TARGET_AVX2_FMA_INLINE
 inline __m256 gelu_bwd_tanh_vec_f32(__m256 dy, __m256 x) {
     const __m256 one = _mm256_set1_ps(1.0f);
     const __m256 half = _mm256_set1_ps(0.5f);
@@ -664,7 +664,7 @@ inline __m256 gelu_bwd_tanh_vec_f32(__m256 dy, __m256 x) {
 }
 
 template <bool TanhMode, bool GradScalar>
-__attribute__((target("avx2,fma"), noinline))
+TP_TARGET_AVX2_FMA
 void gelu_bwd_f32_avx2(const float* dy, const float* x, float* dst, int64_t n) {
     const __m256 g0 = GradScalar ? _mm256_set1_ps(dy[0]) : _mm256_setzero_ps();
     int64_t i = 0;
@@ -699,7 +699,7 @@ void gelu_bwd_f32_avx2(const float* dy, const float* x, float* dst, int64_t n) {
 }
 
 template <bool TanhMode, bool GradScalar>
-__attribute__((target("avx2,fma"), noinline))
+TP_TARGET_AVX2_FMA
 void gelu_bwd_f64_avx2(const double* dy, const double* x, double* dst, int64_t n) {
     const __m256d one = _mm256_set1_pd(1.0);
     const __m256d half = _mm256_set1_pd(0.5);
@@ -745,7 +745,7 @@ void gelu_bwd_f64_avx2(const double* dy, const double* x, double* dst, int64_t n
 }
 
 template <bool TanhMode, bool GradScalar>
-__attribute__((target("avx2,fma"), noinline))
+TP_TARGET_AVX2_FMA
 void gelu_bwd_bf16_avx2(const uint16_t* dy, const uint16_t* x, uint16_t* dst, int64_t n) {
     const float gs = GradScalar ? vecreduced::widen_bf16_one(dy[0]) : 0.0f;
     const __m256 g0 = _mm256_set1_ps(gs);
@@ -767,7 +767,7 @@ void gelu_bwd_bf16_avx2(const uint16_t* dy, const uint16_t* x, uint16_t* dst, in
 }
 
 template <bool TanhMode, bool GradScalar>
-__attribute__((target("avx2,fma,f16c"), noinline))
+TP_TARGET_AVX2_FMA_F16C
 void gelu_bwd_f16_avx2(const uint16_t* dy, const uint16_t* x, uint16_t* dst, int64_t n) {
     const float gs = GradScalar ? vecreduced::widen_one(dy[0]) : 0.0f;
     const __m256 g0 = _mm256_set1_ps(gs);
@@ -855,13 +855,13 @@ Tensor gelu_backward_impl(const Tensor& grad_output, const Tensor& self, const s
     if (!is_none && !is_tanh) {
         TP_THROW(ValueError, "approximate argument must be either none or tanh, but got " + approximate);
     }
-#if defined(__x86_64__) && defined(TP_VECUNARY_SLEEF)
+#if defined(__x86_64__) || defined(_M_X64)
     const DType dt = grad_output.dtype();
     const bool vec_dt =
         (dt == DType::Float32 || dt == DType::Float64 || dt == DType::BFloat16 ||
          (dt == DType::Float16 && vecreduced::f16c_available()));
     if (vec_dt && self.dtype() == dt && grad_output.numel() == self.numel() &&
-        vecunary::avx2_available()) {
+        vecunary::avx2_available() && vecunary::fma_available()) {
         return is_none ? gelu_bwd_vec_dispatch<false>(grad_output, self)
                        : gelu_bwd_vec_dispatch<true>(grad_output, self);
     }
@@ -960,10 +960,10 @@ struct HardtanhBackwardAt {
     }
 };
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
 namespace {
 template <bool GradScalar>
-__attribute__((target("avx2"), noinline))
+TP_TARGET_AVX2
 void hardtanh_bwd_f32_avx2(const float* dy, const float* x, float* dst, int64_t n,
                            float lo, float hi) {
     const __m256 vlo = _mm256_set1_ps(lo);
@@ -1000,7 +1000,7 @@ void hardtanh_bwd_f32_avx2(const float* dy, const float* x, float* dst, int64_t 
 Tensor hardtanh_backward_kernel_impl(const Tensor& grad_output, const Tensor& self, const Scalar& min_val, const Scalar& max_val) {
     double lo = min_val.toDouble();
     double hi = max_val.toDouble();
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
     if (grad_output.dtype() == DType::Float32 && self.dtype() == DType::Float32 &&
         grad_output.numel() == self.numel() && vecunary::avx2_available()) {
         const int64_t n = grad_output.numel();
