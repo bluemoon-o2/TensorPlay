@@ -1927,6 +1927,14 @@ def _functional_copy(
     dst: tensorplay.Tensor, src: tensorplay.Tensor
 ) -> tensorplay.Tensor:
     """Out-of-place differentiable copy preserving autograd through ``src``."""
+    if _is_batched_tensor(dst) or _is_batched_tensor(src):
+        d_front, s_front, out_layers = _align_batched_pair(dst, src)
+        val = s_front
+        if val.dtype != d_front.dtype or val.device != d_front.device:
+            val = val.to(dtype=d_front.dtype, device=d_front.device)
+        if tuple(val.shape) != tuple(d_front.shape):
+            val = val.expand(d_front.shape)
+        return _rewrap_transform_layers(val.clone(), out_layers)
     val = src
     if val.dtype != dst.dtype or val.device != dst.device:
         val = val.to(dtype=dst.dtype, device=dst.device)

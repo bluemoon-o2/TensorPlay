@@ -508,6 +508,22 @@ class TestFunctionalizeAndDebugUnwrap:
         out3 = vmap(vmap(functionalize(f_nested)))(inp3)
         assert tp.allclose(out3, exp3)
 
+        # Nested vmap(vmap(functionalize(f_idx))) with tensor RHS __setitem__ + grad
+        exp_idx3 = tp.stack(
+            [tp.stack([f_idx(row.clone()) for row in mat]) for mat in inp3]
+        )
+        out_idx3 = vmap(vmap(functionalize(f_idx)))(inp3)
+        assert tp.allclose(out_idx3, exp_idx3)
+        out_idx3_mv = vmap(
+            vmap(functionalize(f_idx, remove="mutations_and_views"))
+        )(inp3)
+        assert tp.allclose(out_idx3_mv, exp_idx3)
+        g_idx3 = grad(lambda t: vmap(vmap(functionalize(f_idx)))(t).sum())(inp3)
+        g_idx3_expected = tp.tensor(
+            [[[10.0, 1.0, 1.0, 1.0]] * 3] * 2, dtype=tp.float32, device=device
+        )
+        assert tp.allclose(g_idx3, g_idx3_expected)
+
 
 # ---------------------------------------------------------------------------
 # Section 2: VMMPagedCache & VMMPrefixCache Hardening + FP8 KV Cache
