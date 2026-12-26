@@ -84,7 +84,7 @@ public:
         return initial_memory_fraction_.load(std::memory_order_relaxed);
     }
 
-    void parseArgs(const std::string& spec) {
+    void parseArgs(const std::string& spec, bool from_env = false) {
         size_t new_max_split = max_split_size_.load(std::memory_order_relaxed);
         double new_gc = gc_threshold_.load(std::memory_order_relaxed);
         bool new_expandable = expandable_segments_.load(std::memory_order_relaxed);
@@ -195,7 +195,7 @@ public:
             }
         }
 
-        if (backend_specified &&
+        if (backend_specified && !from_env &&
             g_cuda_allocator_initialized.load(std::memory_order_acquire) &&
             new_async != use_cuda_malloc_async_.load(std::memory_order_acquire)) {
             TP_THROW(RuntimeError,
@@ -214,7 +214,7 @@ private:
     AllocatorConfig() {
         const char* env = std::getenv("TP_CUDA_ALLOC_CONF");
         if (env != nullptr && *env != '\0') {
-            parseArgs(env);
+            parseArgs(env, /*from_env=*/true);
         }
     }
 
@@ -720,6 +720,9 @@ struct alignas(64) DeviceAllocator {
     std::unordered_map<void*, std::unique_ptr<Segment>> segments;
     std::vector<Segment*> expandable_segments;
     std::unordered_map<void*, std::shared_ptr<Block>> live_blocks;
+    // Lock-free count of live_blocks entries so recordStream can skip
+    // locking devices that hold no live allocations.
+    std::atomic<size_t> live_block_count{0};
     std::vector<ActiveCapture> active_captures;
     std::unordered_map<uint64_t, GraphPool> pools;
     // Per-device pool of recycled cudaEventDisableTiming handles to avoid
@@ -963,6 +966,16 @@ public:
                     return block;
                 }
             }
+            if (exceedsFractionCap(cap_bytes, reserved_before_cap) &&
+                pool_target == 0 &&
+                reclaimUseOnOomPools(dev, device)) {
+                std::lock_guard<std::mutex> lock(dev.mutex);
+                if (auto block = takeCachedLocked(dev, rounded, allocation_stream)) {
+                    if (relax) cudaThreadExchangeStreamCaptureMode(&previous_mode);
+                    activateLocked(dev, block, allocation_stream, nbytes);
+                    return block;
+                }
+            }
             if (exceedsFractionCap(cap_bytes, reserved_before_cap)) {
                 capped = true;
                 error = cudaErrorMemoryAllocation;
@@ -1137,6 +1150,7 @@ public:
                 auto live = dev.live_blocks.find(block->ptr);
                 if (live == dev.live_blocks.end()) return;
                 dev.live_blocks.erase(live);
+                dev.live_block_count.fetch_sub(1, std::memory_order_release);
                 const StatPool pool_idx = blockStatPool(block.get());
                 dev.stats.allocation[kStatAll].decrease(1);
                 dev.stats.allocation[pool_idx].decrease(1);
@@ -1222,11 +1236,18 @@ public:
         const int stream_dev = stream.device_index();
         {
             DeviceAllocator& dev = deviceAllocator(stream_dev);
-            std::lock_guard<std::mutex> lock(dev.mutex);
-            auto it = dev.live_blocks.find(ptr);
-            if (it != dev.live_blocks.end()) {
-                it->second->streams.insert(stream.stream());
-                return;
+            if (dev.live_block_count.load(std::memory_order_acquire) != 0) {
+                std::lock_guard<std::mutex> lock(dev.mutex);
+                auto it = dev.live_blocks.find(ptr);
+                if (it != dev.live_blocks.end()) {
+                    // The allocation stream is already ordered with frees on
+                    // that stream; skip hash-set insertion on the common
+                    // same-stream fast path.
+                    if (stream.stream() != it->second->allocation_stream) {
+                        it->second->streams.insert(stream.stream());
+                    }
+                    return;
+                }
             }
         }
 #ifdef TP_HAS_CUDA_IPC
@@ -1238,6 +1259,9 @@ public:
         for (int d = 0; d < count; ++d) {
             if (d == stream_dev) continue;
             DeviceAllocator& other = deviceAllocator(d);
+            if (other.live_block_count.load(std::memory_order_acquire) == 0) {
+                continue;
+            }
             std::lock_guard<std::mutex> lock(other.mutex);
             auto it = other.live_blocks.find(ptr);
             if (it != other.live_blocks.end()) {
@@ -1489,11 +1513,15 @@ public:
                 pool.use_count = 1;
                 pool.use_on_oom = use_on_oom;
                 pool.no_split = no_split;
+                if (allocator) {
+                    custom_pool_count_.fetch_add(1, std::memory_order_release);
+                }
                 pool.custom_allocator = std::move(allocator);
                 dev.pools[pool_id] = std::move(pool);
             } else {
                 it->second.use_count++;
                 if (allocator && !it->second.custom_allocator) {
+                    custom_pool_count_.fetch_add(1, std::memory_order_release);
                     it->second.custom_allocator = std::move(allocator);
                 }
                 if (use_on_oom) it->second.use_on_oom = true;
@@ -1693,6 +1721,9 @@ public:
 
     std::shared_ptr<CUDAPluggableAllocator> activePoolCustomAllocator(
         int device, cudaStream_t stream) {
+        if (custom_pool_count_.load(std::memory_order_acquire) == 0) {
+            return nullptr;
+        }
         device = normalizeDevice(device);
         DeviceAllocator& dev = deviceAllocator(device);
         std::lock_guard<std::mutex> lock(dev.mutex);
@@ -1851,6 +1882,9 @@ private:
             dev.stats.reserved_bytes[pool_idx].decrease(segment->size);
             dev.stats.num_device_free++;
             dev.segments.erase(segment->ptr);
+        }
+        if (pool.custom_allocator) {
+            custom_pool_count_.fetch_sub(1, std::memory_order_release);
         }
         dev.pools.erase(it);
         return true;
@@ -2270,8 +2304,12 @@ private:
         block->allocation_stream = allocation_stream;
         block->requested_size = requested_size;
         block->context_stack = memhist::capture_stack();
-        block->streams.insert(allocation_stream);
-        dev.live_blocks[block->ptr] = block;
+        auto [live_it, inserted] = dev.live_blocks.emplace(block->ptr, block);
+        if (inserted) {
+            dev.live_block_count.fetch_add(1, std::memory_order_release);
+        } else {
+            live_it->second = block;
+        }
         const StatPool pool_idx = blockStatPool(block.get());
         dev.stats.allocation[kStatAll].increase(1);
         dev.stats.allocation[pool_idx].increase(1);
@@ -2752,6 +2790,7 @@ private:
     std::unordered_map<uint64_t, int> pool_to_device_;
     std::atomic<uint64_t> next_pool_id_{1};
     std::atomic<int> global_active_captures_{0};
+    std::atomic<size_t> custom_pool_count_{0};
 };
 
 class PinnedAllocatorState {
@@ -3100,6 +3139,25 @@ public:
             dev.used_bytes > dev.memory_limit - nbytes) {
             err = cudaErrorMemoryAllocation;
         } else {
+            // Honor garbage_collection_threshold by proactively trimming idle
+            // pool memory back to the driver before requesting new pages.
+            const double gc_thresh =
+                AllocatorConfig::instance().garbage_collection_threshold();
+            if (gc_thresh > 0.0 && !capture_underway_ && dev.total_global_mem > 0) {
+                cudaMemPool_t mempool = nullptr;
+                uint64_t reserved_cur = 0;
+                if (cudaDeviceGetDefaultMemPool(&mempool, device) == cudaSuccess &&
+                    cudaMemPoolGetAttribute(mempool,
+                                            cudaMemPoolAttrReservedMemCurrent,
+                                            &reserved_cur) == cudaSuccess) {
+                    if (static_cast<double>(reserved_cur + nbytes) >
+                        gc_thresh * static_cast<double>(dev.total_global_mem)) {
+                        (void)cudaMemPoolTrimTo(mempool, 0);
+                    }
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
             err = cudaMallocAsync(&ptr, nbytes, stream);
             if (err == cudaErrorMemoryAllocation) {
                 (void)cudaGetLastError();
@@ -3122,6 +3180,7 @@ public:
             dev.num_ooms++;
             size_t free_bytes = 0, total_bytes = 0;
             (void)cudaMemGetInfo(&free_bytes, &total_bytes);
+            memhist::record_oom(nbytes, free_bytes, device);
             std::ostringstream msg;
             msg << "CUDA out of memory on cuda:" << device
                 << " (backend:cudaMallocAsync). Tried to allocate " << nbytes
@@ -3133,10 +3192,12 @@ public:
             checkCuda(err, "cudaMallocAsync");
         }
 
+        const uint32_t context_stack = memhist::capture_stack();
         PtrUsage usage;
         usage.creation_stream = {stream, device};
         usage.size = nbytes;
         usage.captured = capture_underway_;
+        usage.context_stack = context_stack;
         ptr_info_.emplace(ptr, std::move(usage));
         dev.used_bytes += nbytes;
         dev.peak_used_bytes = std::max(dev.peak_used_bytes, dev.used_bytes);
@@ -3145,6 +3206,9 @@ public:
         prof::mem_record_alloc(ptr, static_cast<int64_t>(nbytes), /*cuda=*/true,
                                static_cast<int32_t>(device),
                                reinterpret_cast<int64_t>(stream));
+        memhist::record_alloc(ptr, nbytes, device,
+                              reinterpret_cast<int64_t>(stream),
+                              /*pool_id=*/0, context_stack);
         return ptr;
 #else
         (void)nbytes; (void)device; (void)stream;
@@ -3179,7 +3243,15 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = ptr_info_.find(ptr);
         if (it == ptr_info_.end()) return;
-        UsageStream u{stream.stream(), stream.device_index()};
+        const int stream_dev = stream.device_index();
+        const int alloc_dev = it->second.creation_stream.device;
+        if (stream_dev != alloc_dev) {
+            TP_THROW(DeviceMismatchError,
+                     "CUDA storage on cuda:" + std::to_string(alloc_dev) +
+                     " was used with a stream on cuda:" +
+                     std::to_string(stream_dev));
+        }
+        UsageStream u{stream.stream(), stream_dev};
         if (!(u == it->second.creation_stream)) {
             it->second.recorded_streams.insert(u);
         }
@@ -3450,6 +3522,64 @@ public:
         return out;
     }
 
+    std::vector<MemorySegmentSnapshot> memorySnapshot(int device_filter) {
+        memhist::record_snapshot();
+        std::vector<MemorySegmentSnapshot> out;
+        std::lock_guard<std::mutex> lock(mutex_);
+        out.reserve(ptr_info_.size());
+        for (const auto& [ptr, usage] : ptr_info_) {
+            const int dev = usage.creation_stream.device;
+            if (device_filter >= 0 && dev != device_filter) continue;
+            MemorySegmentSnapshot seg;
+            seg.device = dev;
+            seg.address = ptr;
+            seg.total_size = usage.size;
+            seg.allocated_size = usage.size;
+            seg.active_size = usage.size;
+            seg.requested_size = usage.size;
+            seg.stream = reinterpret_cast<int64_t>(usage.creation_stream.stream);
+            seg.is_large = usage.size > kSmallAllocation;
+            seg.pool_id = 0;
+            seg.is_expandable = false;
+
+            MemoryBlockSnapshot blk;
+            blk.address = ptr;
+            blk.size = usage.size;
+            blk.requested_size = usage.size;
+            blk.allocated = true;
+            blk.active = true;
+            blk.frames = resolveFrames(usage.context_stack);
+            seg.blocks.push_back(std::move(blk));
+            out.push_back(std::move(seg));
+        }
+        std::sort(out.begin(), out.end(),
+                  [](const MemorySegmentSnapshot& a,
+                     const MemorySegmentSnapshot& b) {
+                      if (a.device != b.device) return a.device < b.device;
+                      return reinterpret_cast<uintptr_t>(a.address) <
+                             reinterpret_cast<uintptr_t>(b.address);
+                  });
+        return out;
+    }
+
+    std::vector<MemoryFrame> allocationFrames(void* address) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = ptr_info_.find(address);
+        if (it == ptr_info_.end()) return {};
+        return resolveFrames(it->second.context_stack);
+    }
+
+    void annotateBlock(void* address, const std::string& metadata) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = ptr_info_.find(address);
+        if (it == ptr_info_.end()) return;
+        const uint32_t stack = memhist::capture_stack();
+        memhist::record_annotate(
+            address, it->second.size, it->second.creation_stream.device,
+            reinterpret_cast<int64_t>(it->second.creation_stream.stream),
+            /*pool_id=*/0, metadata, stack);
+    }
+
 private:
     struct UsageStream {
         cudaStream_t stream = nullptr;
@@ -3471,6 +3601,7 @@ private:
         std::unordered_set<UsageStream, UsageStreamHash> recorded_streams;
         size_t size = 0;
         bool captured = false;
+        uint32_t context_stack = 0;
     };
 
     struct DeviceEntry {
@@ -3478,6 +3609,7 @@ private:
         UsageStream unifying_stream;
         size_t used_bytes = 0;
         size_t peak_used_bytes = 0;
+        size_t total_global_mem = 0;
         size_t memory_limit = std::numeric_limits<size_t>::max();
         double memory_fraction = 1.0;
         uint64_t alloc_count = 0;
@@ -3541,10 +3673,11 @@ private:
 
         CUDAStream unify = getStreamFromPool(0, device);
         dev.unifying_stream = {unify.stream(), device};
+        size_t free_bytes = 0, total_bytes = 0;
+        checkCuda(cudaMemGetInfo(&free_bytes, &total_bytes), "cudaMemGetInfo");
+        dev.total_global_mem = total_bytes;
         dev.memory_fraction = AllocatorConfig::instance().initial_memory_fraction();
         if (dev.memory_fraction < 1.0) {
-            size_t free_bytes = 0, total_bytes = 0;
-            checkCuda(cudaMemGetInfo(&free_bytes, &total_bytes), "cudaMemGetInfo");
             dev.memory_limit = static_cast<size_t>(
                 dev.memory_fraction * static_cast<double>(total_bytes));
         } else {
@@ -3561,6 +3694,11 @@ private:
         void* ptr = it->first;
         const auto creation = it->second.creation_stream;
         const size_t size = it->second.size;
+        const uint32_t free_stack = memhist::capture_stack();
+        memhist::record_free_requested(
+            ptr, size, creation.device,
+            reinterpret_cast<int64_t>(creation.stream), /*pool_id=*/0,
+            free_stack);
         CUDAGuard guard(creation.device);
         if (it->second.recorded_streams.empty()) {
             checkCuda(cudaFreeAsync(ptr, creation.stream), "cudaFreeAsync");
@@ -3587,6 +3725,9 @@ private:
         prof::mem_record_free(ptr, static_cast<int64_t>(size), /*cuda=*/true,
                               static_cast<int32_t>(creation.device),
                               reinterpret_cast<int64_t>(creation.stream));
+        memhist::record_free_completed(
+            ptr, size, creation.device,
+            reinterpret_cast<int64_t>(creation.stream), /*pool_id=*/0, 0);
         ptr_info_.erase(it);
 #else
         (void)it;
@@ -3778,14 +3919,24 @@ std::unordered_map<std::string, uint64_t> memory_stats(int device) {
 }
 
 std::vector<MemorySegmentSnapshot> memory_snapshot(int device) {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        return CudaMallocAsyncState::instance().memorySnapshot(device);
+    }
     return AllocatorState::instance().memorySnapshot(device);
 }
 
 std::vector<MemoryFrame> memory_allocation_frames(void* address) {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        return CudaMallocAsyncState::instance().allocationFrames(address);
+    }
     return AllocatorState::instance().allocationFrames(address);
 }
 
 void annotate_allocation(void* address, const std::string& metadata) {
+    if (AllocatorConfig::instance().use_cuda_malloc_async()) {
+        CudaMallocAsyncState::instance().annotateBlock(address, metadata);
+        return;
+    }
     AllocatorState::instance().annotateBlock(address, metadata);
 }
 
@@ -4089,6 +4240,10 @@ public:
         if (nbytes == 0) {
             return DataPtr(nullptr, nullptr, Device(DeviceType::CUDA, device));
         }
+        // Materialize AllocatorConfig from TP_CUDA_ALLOC_CONF before locking
+        // backend selection on the first allocation.
+        const bool use_async_backend =
+            cuda::AllocatorConfig::instance().use_cuda_malloc_async();
         cuda::g_cuda_allocator_initialized.store(true, std::memory_order_release);
         cuda::GlobalCustomAllocatorState::instance().initialized.store(
             true, std::memory_order_release);
@@ -4105,7 +4260,7 @@ public:
             return global_alloc->allocate(nbytes, device, stream);
         }
         // Stream-ordered CUDA memory pool backend (backend:cudaMallocAsync).
-        if (cuda::AllocatorConfig::instance().use_cuda_malloc_async()) {
+        if (use_async_backend) {
             void* ptr = cuda::CudaMallocAsyncState::instance().allocate(
                 nbytes, device, stream);
             return DataPtr(ptr, ptr, &cudaAsyncReleasePtr,

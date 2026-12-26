@@ -1066,21 +1066,33 @@ void TensorIteratorBase::compute_strides(const TensorIteratorConfig& config) {
 }
 
 bool TensorIteratorBase::can_use_32bit_indexing() const {
-  int64_t max_value = std::numeric_limits<int32_t>::max();
-  if (numel() > max_value) {
+  const int64_t max_value = std::numeric_limits<int32_t>::max();
+  const int64_t total = numel();
+  if (total == 0) {
+    return true;
+  }
+  if (total > max_value) {
     return false;
   }
   for (auto& op : operands_) {
     int64_t max_offset = 1;
     for (const auto dim : irange(ndim())) {
-      if (shape_[dim] == 0) {
+      const int64_t size = shape_[dim];
+      if (size <= 1) {
         continue;
       }
-      const int64_t span = (shape_[dim] - 1) * std::abs(op.stride_bytes[dim]);
-      if (span < 0 || span > max_value - max_offset) {
+      const int64_t stride = op.stride_bytes[dim];
+      if (stride == 0) {
+        continue;
+      }
+      if (stride == std::numeric_limits<int64_t>::min()) {
         return false;
       }
-      max_offset += span;
+      const int64_t abs_stride = stride < 0 ? -stride : stride;
+      if (size - 1 > (max_value - max_offset) / abs_stride) {
+        return false;
+      }
+      max_offset += (size - 1) * abs_stride;
     }
     if (max_offset > max_value) {
       return false;
@@ -1114,8 +1126,22 @@ int TensorIteratorBase::get_dim_to_split() const {
       continue;
     }
     for (auto& op : operands_) {
-      // std::abs is necessary to handle some special cases where we support negative strides
-      const int64_t extent = (size - 1) * std::abs(op.stride_bytes[dim]);
+      // Negative strides are supported on reversed views; use absolute stride
+      // with overflow clamping so extreme strides never trigger signed UB.
+      const int64_t stride = op.stride_bytes[dim];
+      int64_t extent = 0;
+      if (size > 1 && stride != 0) {
+        if (stride == std::numeric_limits<int64_t>::min()) {
+          extent = std::numeric_limits<int64_t>::max();
+        } else {
+          const int64_t abs_stride = stride < 0 ? -stride : stride;
+          if (size - 1 > std::numeric_limits<int64_t>::max() / abs_stride) {
+            extent = std::numeric_limits<int64_t>::max();
+          } else {
+            extent = (size - 1) * abs_stride;
+          }
+        }
+      }
       if (extent > max_extent) {
         max_extent = extent;
         dim_to_split = dim;

@@ -7,6 +7,8 @@
 #include "Dispatcher.h"
 #include "Exception.h"
 #include "CUDARuntime.h"
+#include "Half.h"
+#include "BFloat16.h"
 #include "../composite/AttentionComposite.h"
 
 #include <cuda_runtime.h>
@@ -17,11 +19,30 @@
 #include <limits>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace tensorplay {
 namespace cuda {
 namespace {
+
+template <typename acc_t>
+__device__ inline acc_t ctc_exp(acc_t x) {
+    if constexpr (std::is_same_v<acc_t, float>) {
+        return expf(x);
+    } else {
+        return ::exp(x);
+    }
+}
+
+template <typename acc_t>
+__device__ inline acc_t ctc_log(acc_t x) {
+    if constexpr (std::is_same_v<acc_t, float>) {
+        return logf(x);
+    } else {
+        return ::log(x);
+    }
+}
 
 template <typename target_t>
 __device__ inline int64_t get_target_prime(const target_t* targets,
@@ -32,20 +53,21 @@ __device__ inline int64_t get_target_prime(const target_t* targets,
         ? blank : targets[batch_offset + (index / 2) * target_stride];
 }
 
-template <typename scalar_t, typename target_t>
+template <typename scalar_t, typename acc_t, typename target_t>
 __global__ void ctc_loss_log_alpha_gpu_kernel(
-        scalar_t* __restrict__ log_alpha,
+        acc_t* __restrict__ log_alpha,
         const scalar_t* __restrict__ log_probs,
         const int64_t* __restrict__ input_lengths,
         const target_t* __restrict__ targets,
         const int64_t* __restrict__ target_offsets,
         const int64_t* __restrict__ target_lengths,
         scalar_t* __restrict__ neg_log_likelihood,
+        acc_t* __restrict__ neg_log_likelihood_acc,
         int64_t max_input_length, int64_t num_labels,
         int64_t target_stride,
         int64_t max_target_length,
         int64_t batch_size, int64_t blank) {
-    constexpr scalar_t neginf = -std::numeric_limits<scalar_t>::infinity();
+    constexpr acc_t neginf = -std::numeric_limits<acc_t>::infinity();
 
     const int64_t b = static_cast<int64_t>(threadIdx.y) +
                       static_cast<int64_t>(blockIdx.y) * blockDim.y;
@@ -61,13 +83,13 @@ __global__ void ctc_loss_log_alpha_gpu_kernel(
     // empty sequence instead of returning early.
     for (int64_t block_s = 0; block_s < states; block_s += blockDim.x) {
         const int64_t s = block_s + threadIdx.x;
-        scalar_t value = neginf;
+        acc_t value = neginf;
         if (valid_batch && input_length > 0 && s == 0) {
-            value = log_probs[b * num_labels + blank];
+            value = static_cast<acc_t>(log_probs[b * num_labels + blank]);
         } else if (valid_batch && input_length > 0 && s == 1 && target_length > 0) {
             const int64_t target = get_target_prime(
                     targets, target_offsets[b], target_stride, 1, blank);
-            value = log_probs[b * num_labels + target];
+            value = static_cast<acc_t>(log_probs[b * num_labels + target]);
         }
         if (valid_batch && s < states) {
             log_alpha[batch_alpha_offset + s] = value;
@@ -90,11 +112,11 @@ __global__ void ctc_loss_log_alpha_gpu_kernel(
         for (int64_t t = 1; t < max_input_length; ++t) {
             __syncthreads();
             if (valid_batch && input_length > t && s < 2 * target_length + 1) {
-                const scalar_t la1 = log_alpha[
+                const acc_t la1 = log_alpha[
                     batch_alpha_offset + (t - 1) * state_stride + s];
-                scalar_t lamax = la1;
-                scalar_t la2 = neginf;
-                scalar_t la3 = neginf;
+                acc_t lamax = la1;
+                acc_t la2 = neginf;
+                acc_t la3 = neginf;
                 if (s > 0) {
                     la2 = log_alpha[
                         batch_alpha_offset + (t - 1) * state_stride + s - 1];
@@ -105,13 +127,14 @@ __global__ void ctc_loss_log_alpha_gpu_kernel(
                         batch_alpha_offset + (t - 1) * state_stride + s - 2];
                     if (la3 > lamax) lamax = la3;
                 }
-                if (lamax == neginf) lamax = static_cast<scalar_t>(0);
-                const scalar_t sum = std::exp(la1 - lamax) +
-                                     std::exp(la2 - lamax) +
-                                     std::exp(la3 - lamax);
+                if (lamax == neginf) lamax = static_cast<acc_t>(0);
+                const acc_t sum = ctc_exp(la1 - lamax) +
+                                  ctc_exp(la2 - lamax) +
+                                  ctc_exp(la3 - lamax);
                 log_alpha[batch_alpha_offset + t * state_stride + s] =
-                    std::log(sum) + lamax +
-                    log_probs[(t * batch_size + b) * num_labels + current_char];
+                    ctc_log(sum) + lamax +
+                    static_cast<acc_t>(
+                        log_probs[(t * batch_size + b) * num_labels + current_char]);
             } else if (valid_batch && s < states) {
                 log_alpha[batch_alpha_offset + t * state_stride + s] = neginf;
             }
@@ -120,29 +143,35 @@ __global__ void ctc_loss_log_alpha_gpu_kernel(
     }
 
     if (valid_batch && threadIdx.x == 0) {
+        acc_t nll_val;
         if (input_length == 0) {
-            neg_log_likelihood[b] = target_length == 0
-                ? static_cast<scalar_t>(0) : -neginf;
-            return;
+            nll_val = target_length == 0 ? static_cast<acc_t>(0) : -neginf;
+        } else {
+            const int64_t last = input_length - 1;
+            const acc_t l1 = log_alpha[
+                batch_alpha_offset + last * state_stride + 2 * target_length];
+            const acc_t l2 = target_length > 0
+                ? log_alpha[batch_alpha_offset + last * state_stride +
+                            2 * target_length - 1]
+                : neginf;
+            acc_t m = l1 > l2 ? l1 : l2;
+            if (m == neginf) m = static_cast<acc_t>(0);
+            const acc_t log_likelihood =
+                ctc_log(ctc_exp(l1 - m) + ctc_exp(l2 - m)) + m;
+            nll_val = -log_likelihood;
         }
-        const int64_t last = input_length - 1;
-        const scalar_t l1 = log_alpha[
-            batch_alpha_offset + last * state_stride + 2 * target_length];
-        const scalar_t l2 = target_length > 0
-            ? log_alpha[batch_alpha_offset + last * state_stride +
-                        2 * target_length - 1]
-            : neginf;
-        scalar_t m = l1 > l2 ? l1 : l2;
-        if (m == neginf) m = static_cast<scalar_t>(0);
-        const scalar_t log_likelihood =
-            std::log(std::exp(l1 - m) + std::exp(l2 - m)) + m;
-        neg_log_likelihood[b] = -log_likelihood;
+        if (neg_log_likelihood != nullptr) {
+            neg_log_likelihood[b] = static_cast<scalar_t>(nll_val);
+        }
+        if (neg_log_likelihood_acc != nullptr) {
+            neg_log_likelihood_acc[b] = nll_val;
+        }
     }
 }
 
-template <typename scalar_t, typename target_t>
+template <typename scalar_t, typename acc_t, typename target_t>
 __global__ void ctc_loss_backward_log_beta_gpu_kernel(
-        scalar_t* __restrict__ log_beta,
+        acc_t* __restrict__ log_beta,
         const scalar_t* __restrict__ log_probs,
         const int64_t* __restrict__ input_lengths,
         const target_t* __restrict__ targets,
@@ -152,7 +181,7 @@ __global__ void ctc_loss_backward_log_beta_gpu_kernel(
         int64_t target_stride,
         int64_t max_target_length,
         int64_t batch_size, int64_t blank) {
-    constexpr scalar_t neginf = -std::numeric_limits<scalar_t>::infinity();
+    constexpr acc_t neginf = -std::numeric_limits<acc_t>::infinity();
 
     const int64_t b = static_cast<int64_t>(threadIdx.y) +
                       static_cast<int64_t>(blockIdx.y) * blockDim.y;
@@ -164,14 +193,16 @@ __global__ void ctc_loss_backward_log_beta_gpu_kernel(
     const int64_t last_block = states - 1 - (states - 1) % blockDim.x;
     for (int64_t block_s = last_block; block_s >= 0; block_s -= blockDim.x) {
         const int64_t s = block_s + threadIdx.x;
-        scalar_t value = neginf;
+        acc_t value = neginf;
         if (valid_batch && input_length > 0 && s == 2 * target_length) {
-            value = log_probs[((input_length - 1) * batch_size + b) * num_labels + blank];
+            value = static_cast<acc_t>(
+                log_probs[((input_length - 1) * batch_size + b) * num_labels + blank]);
         } else if (valid_batch && input_length > 0 &&
                    s == 2 * target_length - 1) {
             const int64_t target = get_target_prime(
                 targets, target_offsets[b], target_stride, s, blank);
-            value = log_probs[((input_length - 1) * batch_size + b) * num_labels + target];
+            value = static_cast<acc_t>(
+                log_probs[((input_length - 1) * batch_size + b) * num_labels + target]);
         }
         if (valid_batch && s < states) {
             log_beta[batch_beta_offset +
@@ -194,11 +225,11 @@ __global__ void ctc_loss_backward_log_beta_gpu_kernel(
             __syncthreads();
             if (valid_batch && t < input_length - 1 &&
                 s < 2 * target_length + 1) {
-                const scalar_t lb1 = log_beta[
+                const acc_t lb1 = log_beta[
                     batch_beta_offset + (t + 1) * states + s];
-                scalar_t lbmax = lb1;
-                scalar_t lb2 = neginf;
-                scalar_t lb3 = neginf;
+                acc_t lbmax = lb1;
+                acc_t lb2 = neginf;
+                acc_t lb3 = neginf;
                 if (s < 2 * target_length) {
                     lb2 = log_beta[
                         batch_beta_offset + (t + 1) * states + s + 1];
@@ -209,12 +240,13 @@ __global__ void ctc_loss_backward_log_beta_gpu_kernel(
                         batch_beta_offset + (t + 1) * states + s + 2];
                     if (lb3 > lbmax) lbmax = lb3;
                 }
-                if (lbmax == neginf) lbmax = static_cast<scalar_t>(0);
+                if (lbmax == neginf) lbmax = static_cast<acc_t>(0);
                 log_beta[batch_beta_offset + t * states + s] =
-                    std::log(std::exp(lb1 - lbmax) +
-                             std::exp(lb2 - lbmax) +
-                             std::exp(lb3 - lbmax)) + lbmax +
-                    log_probs[(t * batch_size + b) * num_labels + current_char];
+                    ctc_log(ctc_exp(lb1 - lbmax) +
+                            ctc_exp(lb2 - lbmax) +
+                            ctc_exp(lb3 - lbmax)) + lbmax +
+                    static_cast<acc_t>(
+                        log_probs[(t * batch_size + b) * num_labels + current_char]);
             } else if (valid_batch && s < states &&
                        (s >= 2 * target_length + 1 || t >= input_length)) {
                 log_beta[batch_beta_offset + t * states + s] = neginf;
@@ -224,23 +256,27 @@ __global__ void ctc_loss_backward_log_beta_gpu_kernel(
     }
 }
 
-template <typename scalar_t, typename target_t>
+template <typename scalar_t, typename acc_t, typename target_t>
 __global__ void ctc_loss_backward_collect_gpu_kernel(
-        scalar_t* __restrict__ gradient,
+        scalar_t* gradient_out,
+        acc_t* grad_workspace,
         const scalar_t* __restrict__ grad_out,
-        const scalar_t* __restrict__ log_alpha,
-        const scalar_t* __restrict__ log_beta,
+        int64_t grad_stride,
+        const acc_t* __restrict__ log_alpha,
+        const acc_t* __restrict__ log_beta,
         const scalar_t* __restrict__ log_probs,
         const int64_t* __restrict__ input_lengths,
         const target_t* __restrict__ targets,
         const int64_t* __restrict__ target_offsets,
         const int64_t* __restrict__ target_lengths,
-        const scalar_t* __restrict__ neg_log_likelihood,
+        const acc_t* __restrict__ neg_log_likelihood_acc,
+        const scalar_t* __restrict__ neg_log_likelihood_orig,
         int64_t max_input_length, int64_t batch_size, int64_t num_labels,
         int64_t target_stride,
         int64_t max_target_length, int64_t blank,
         bool zero_infinity) {
-    constexpr scalar_t neginf = -std::numeric_limits<scalar_t>::infinity();
+    constexpr acc_t neginf = -std::numeric_limits<acc_t>::infinity();
+    constexpr acc_t posinf = std::numeric_limits<acc_t>::infinity();
     const int64_t t = static_cast<int64_t>(threadIdx.x) +
                       static_cast<int64_t>(blockIdx.x) * blockDim.x;
     const int64_t b = static_cast<int64_t>(threadIdx.y) +
@@ -254,37 +290,40 @@ __global__ void ctc_loss_backward_collect_gpu_kernel(
     const int64_t alpha_offset = (b * max_input_length + t) * states;
     const int64_t beta_offset = alpha_offset;
     const int64_t grad_offset = lp_offset;
-    // Collect log(alpha * beta) for all augmented states sharing a label.
-    // One thread owns one (batch, timestep) row, so the label collection is
-    // deterministic and needs no atomic adds.
+    // Collect log(alpha * beta) in accumulation precision for all augmented
+    // states sharing a label. One thread owns one (batch, timestep) row, so
+    // the label collection is deterministic and needs no atomic adds.
     for (int64_t s = 0; s < 2 * target_length + 1; ++s) {
         const int64_t label = get_target_prime(
             targets, target_offsets[b], target_stride, s, blank);
-        const scalar_t log_alpha_beta =
+        const acc_t log_alpha_beta =
             log_alpha[alpha_offset + s] + log_beta[beta_offset + s];
-        scalar_t& collected = gradient[grad_offset + label];
+        acc_t& collected = grad_workspace[grad_offset + label];
         if (collected == neginf) {
             collected = log_alpha_beta;
         } else {
-            const scalar_t m = collected > log_alpha_beta
+            const acc_t m = collected > log_alpha_beta
                 ? collected : log_alpha_beta;
-            collected = std::log(std::exp(collected - m) +
-                                 std::exp(log_alpha_beta - m)) + m;
+            collected = ctc_log(ctc_exp(collected - m) +
+                                ctc_exp(log_alpha_beta - m)) + m;
         }
     }
 
-    const scalar_t nll = neg_log_likelihood[b];
-    const scalar_t grad_scale = grad_out[b];
+    const acc_t nll = neg_log_likelihood_acc[b];
+    const bool nll_is_inf =
+        (nll == posinf) ||
+        (neg_log_likelihood_orig != nullptr &&
+         static_cast<acc_t>(neg_log_likelihood_orig[b]) == posinf);
+    const acc_t grad_scale = static_cast<acc_t>(grad_out[b * grad_stride]);
     for (int64_t c = 0; c < num_labels; ++c) {
-        scalar_t& result = gradient[grad_offset + c];
-        if (t < input_length &&
-            (!zero_infinity ||
-             nll != std::numeric_limits<scalar_t>::infinity())) {
-            const scalar_t lp = log_probs[lp_offset + c];
-            result = (std::exp(lp) -
-                      std::exp(result + nll - lp)) * grad_scale;
+        const acc_t collected = grad_workspace[grad_offset + c];
+        if (t < input_length && (!zero_infinity || !nll_is_inf)) {
+            const acc_t lp = static_cast<acc_t>(log_probs[lp_offset + c]);
+            const acc_t res = (ctc_exp(lp) -
+                               ctc_exp(collected + nll - lp)) * grad_scale;
+            gradient_out[grad_offset + c] = static_cast<scalar_t>(res);
         } else {
-            result = static_cast<scalar_t>(0);
+            gradient_out[grad_offset + c] = static_cast<scalar_t>(0);
         }
     }
 }
@@ -338,9 +377,12 @@ CtcPrepared prepare_ctc(const Tensor& log_probs, const Tensor& targets,
     if (blank < 0 || blank >= log_probs.size(2)) {
         TP_THROW(ValueError, "_ctc_loss: blank must be in the label range");
     }
-    if (log_probs.dtype() != DType::Float32 && log_probs.dtype() != DType::Float64) {
+    if (log_probs.dtype() != DType::Float16 &&
+        log_probs.dtype() != DType::BFloat16 &&
+        log_probs.dtype() != DType::Float32 &&
+        log_probs.dtype() != DType::Float64) {
         TP_THROW(NotImplementedError,
-                 "_ctc_loss CUDA supports Float32 and Float64 only");
+                 "_ctc_loss CUDA supports Float16, BFloat16, Float32, and Float64 only");
     }
 
     const int64_t batch_size = log_probs.size(1);
@@ -414,46 +456,58 @@ void check_ctc_launch(const char* op) {
     }
 }
 
-template <typename scalar_t, typename target_t>
+template <typename scalar_t, typename acc_t, typename target_t>
 std::tuple<Tensor, Tensor> ctc_loss_cuda_impl(const CtcPrepared& prepared,
                                               int64_t blank) {
     const int64_t max_input_length = prepared.log_probs.size(0);
     const int64_t batch_size = prepared.log_probs.size(1);
     const int64_t num_labels = prepared.log_probs.size(2);
     const int64_t states = 2 * prepared.max_target_length + 1;
-    Tensor neg_log_likelihood = Tensor::empty(
-        {batch_size}, prepared.log_probs.dtype(), prepared.log_probs.device());
-    Tensor log_alpha = Tensor::empty(
-        {batch_size, max_input_length, states},
-        prepared.log_probs.dtype(), prepared.log_probs.device());
+    const DType out_dtype = prepared.log_probs.dtype();
+    const DType acc_dtype = std::is_same_v<acc_t, double> ? DType::Float64 : DType::Float32;
+    const Device device = prepared.log_probs.device();
+    Tensor neg_log_likelihood = Tensor::empty({batch_size}, out_dtype, device);
+    Tensor log_alpha_acc = Tensor::empty(
+        {batch_size, max_input_length, states}, acc_dtype, device);
 
     const CtcStateLaunch launch = state_launch(states, batch_size);
     const dim3 block(launch.threads_state, launch.threads_batch);
     const dim3 grid(1, (batch_size + launch.threads_batch - 1) /
                            launch.threads_batch);
-    ctc_loss_log_alpha_gpu_kernel<scalar_t, target_t><<<
+    ctc_loss_log_alpha_gpu_kernel<scalar_t, acc_t, target_t><<<
         grid, block, 0, getCurrentCUDAStream().stream()>>>(
-        log_alpha.data_ptr<scalar_t>(),
+        log_alpha_acc.data_ptr<acc_t>(),
         prepared.log_probs.data_ptr<scalar_t>(),
         prepared.input_lengths.data_ptr<int64_t>(),
         prepared.targets.data_ptr<target_t>(),
         prepared.target_offsets.data_ptr<int64_t>(),
         prepared.target_lengths.data_ptr<int64_t>(),
         neg_log_likelihood.data_ptr<scalar_t>(),
+        nullptr,
         max_input_length, num_labels, ctc_target_stride(prepared),
         prepared.max_target_length, batch_size, blank);
     check_ctc_launch("_ctc_loss CUDA alpha kernel");
-    return {neg_log_likelihood, log_alpha};
+    if constexpr (std::is_same_v<scalar_t, acc_t>) {
+        return {neg_log_likelihood, log_alpha_acc};
+    } else {
+        return {neg_log_likelihood, log_alpha_acc.to(out_dtype)};
+    }
 }
 
-template <typename scalar_t, typename target_t>
+template <typename scalar_t, typename acc_t, typename target_t>
 Tensor ctc_loss_backward_cuda_impl(const Tensor& grad,
                                    const CtcPrepared& prepared,
                                    const Tensor& neg_log_likelihood,
                                    const Tensor& log_alpha, int64_t blank,
                                    bool zero_infinity) {
-    const Tensor grad_c = grad.contiguous();
-    const Tensor nll_c = neg_log_likelihood.contiguous();
+    const DType out_dtype = prepared.log_probs.dtype();
+    const DType acc_dtype = std::is_same_v<acc_t, double> ? DType::Float64 : DType::Float32;
+    const Device device = prepared.log_probs.device();
+    const Tensor grad_c = (grad.dtype() == out_dtype ? grad : grad.to(out_dtype)).contiguous();
+    const Tensor nll_c = (neg_log_likelihood.dtype() == out_dtype
+                              ? neg_log_likelihood
+                              : neg_log_likelihood.to(out_dtype))
+                             .contiguous();
     const Tensor alpha_c = log_alpha.contiguous();
     const int64_t max_input_length = prepared.log_probs.size(0);
     const int64_t batch_size = prepared.log_probs.size(1);
@@ -463,23 +517,69 @@ Tensor ctc_loss_backward_cuda_impl(const Tensor& grad,
         alpha_c.size(1) != max_input_length || alpha_c.size(2) != states) {
         TP_THROW(ValueError, "_ctc_loss_backward: invalid log_alpha shape");
     }
-    if (nll_c.numel() != batch_size || grad_c.numel() != batch_size) {
-        TP_THROW(ValueError, "_ctc_loss_backward: grad and nll must match the batch size");
+    if (grad_c.numel() != 1 && grad_c.numel() != batch_size) {
+        TP_THROW(RuntimeError,
+                 "_ctc_loss_backward: grad_output must hold one entry per sequence");
     }
+    if (nll_c.numel() != batch_size) {
+        TP_THROW(ValueError, "_ctc_loss_backward: nll must match the batch size");
+    }
+    const int64_t grad_stride = grad_c.numel() == 1 ? 0 : 1;
 
-    const scalar_t neginf = -std::numeric_limits<scalar_t>::infinity();
-    Tensor log_beta = Tensor::full_like(
-        alpha_c, Scalar(static_cast<double>(neginf)));
-    Tensor gradient = Tensor::full_like(
-        prepared.log_probs, Scalar(static_cast<double>(neginf)));
-
+    const auto stream = getCurrentCUDAStream().stream();
     const CtcStateLaunch state_cfg = state_launch(states, batch_size);
     const dim3 state_block(state_cfg.threads_state, state_cfg.threads_batch);
     const dim3 state_grid(1, (batch_size + state_cfg.threads_batch - 1) /
                               state_cfg.threads_batch);
-    ctc_loss_backward_log_beta_gpu_kernel<scalar_t, target_t><<<
-        state_grid, state_block, 0, getCurrentCUDAStream().stream()>>>(
-        log_beta.data_ptr<scalar_t>(),
+
+    constexpr acc_t neginf = -std::numeric_limits<acc_t>::infinity();
+    // For reduced-precision inputs (Float16/BFloat16), recompute log_alpha and
+    // nll in float32 so exp(log_alpha + log_beta + nll - lp) avoids half-precision
+    // exponent cancellation while preserving exact log_alpha output dtype.
+    Tensor alpha_acc;
+    Tensor nll_acc;
+    const scalar_t* nll_orig_ptr = nullptr;
+    if constexpr (std::is_same_v<scalar_t, acc_t>) {
+        alpha_acc = alpha_c.dtype() == acc_dtype ? alpha_c : alpha_c.to(acc_dtype).contiguous();
+        nll_acc = nll_c;
+    } else {
+        alpha_acc = Tensor::empty({batch_size, max_input_length, states}, acc_dtype, device);
+        nll_acc = Tensor::empty({batch_size}, acc_dtype, device);
+        ctc_loss_log_alpha_gpu_kernel<scalar_t, acc_t, target_t><<<
+            state_grid, state_block, 0, stream>>>(
+            alpha_acc.data_ptr<acc_t>(),
+            prepared.log_probs.data_ptr<scalar_t>(),
+            prepared.input_lengths.data_ptr<int64_t>(),
+            prepared.targets.data_ptr<target_t>(),
+            prepared.target_offsets.data_ptr<int64_t>(),
+            prepared.target_lengths.data_ptr<int64_t>(),
+            nullptr,
+            nll_acc.data_ptr<acc_t>(),
+            max_input_length, num_labels, ctc_target_stride(prepared),
+            prepared.max_target_length, batch_size, blank);
+        check_ctc_launch("_ctc_loss_backward CUDA alpha recompute kernel");
+        nll_orig_ptr = nll_c.data_ptr<scalar_t>();
+    }
+
+    Tensor log_beta = Tensor::full(
+        {batch_size, max_input_length, states},
+        Scalar(static_cast<double>(neginf)), acc_dtype, device);
+    Tensor gradient;
+    Tensor grad_workspace;
+    if constexpr (std::is_same_v<scalar_t, acc_t>) {
+        gradient = Tensor::full_like(
+            prepared.log_probs, Scalar(static_cast<double>(neginf)));
+        grad_workspace = gradient;
+    } else {
+        gradient = Tensor::empty_like(prepared.log_probs);
+        grad_workspace = Tensor::full(
+            prepared.log_probs.shape(),
+            Scalar(static_cast<double>(neginf)), acc_dtype, device);
+    }
+
+    ctc_loss_backward_log_beta_gpu_kernel<scalar_t, acc_t, target_t><<<
+        state_grid, state_block, 0, stream>>>(
+        log_beta.data_ptr<acc_t>(),
         prepared.log_probs.data_ptr<scalar_t>(),
         prepared.input_lengths.data_ptr<int64_t>(),
         prepared.targets.data_ptr<target_t>(),
@@ -497,21 +597,50 @@ Tensor ctc_loss_backward_cuda_impl(const Tensor& grad,
     const dim3 collect_grid(
         (max_input_length + threads_time - 1) / threads_time,
         (batch_size + threads_batch - 1) / threads_batch);
-    ctc_loss_backward_collect_gpu_kernel<scalar_t, target_t><<<
-        collect_grid, collect_block, 0, getCurrentCUDAStream().stream()>>>(
-        gradient.data_ptr<scalar_t>(), grad_c.data_ptr<scalar_t>(),
-        alpha_c.data_ptr<scalar_t>(), log_beta.data_ptr<scalar_t>(),
+    ctc_loss_backward_collect_gpu_kernel<scalar_t, acc_t, target_t><<<
+        collect_grid, collect_block, 0, stream>>>(
+        gradient.data_ptr<scalar_t>(),
+        grad_workspace.data_ptr<acc_t>(),
+        grad_c.data_ptr<scalar_t>(),
+        grad_stride,
+        alpha_acc.data_ptr<acc_t>(),
+        log_beta.data_ptr<acc_t>(),
         prepared.log_probs.data_ptr<scalar_t>(),
         prepared.input_lengths.data_ptr<int64_t>(),
         prepared.targets.data_ptr<target_t>(),
         prepared.target_offsets.data_ptr<int64_t>(),
         prepared.target_lengths.data_ptr<int64_t>(),
-        nll_c.data_ptr<scalar_t>(), max_input_length, batch_size, num_labels,
+        nll_acc.data_ptr<acc_t>(),
+        nll_orig_ptr,
+        max_input_length, batch_size, num_labels,
         ctc_target_stride(prepared),
         prepared.max_target_length, blank,
         zero_infinity);
     check_ctc_launch("_ctc_loss_backward CUDA collect kernel");
     return gradient;
+}
+
+template <typename scalar_t, typename acc_t>
+std::tuple<Tensor, Tensor> dispatch_ctc_loss_target(const CtcPrepared& prepared,
+                                                    int64_t blank) {
+    if (prepared.targets.dtype() == DType::Int64) {
+        return ctc_loss_cuda_impl<scalar_t, acc_t, int64_t>(prepared, blank);
+    }
+    return ctc_loss_cuda_impl<scalar_t, acc_t, int32_t>(prepared, blank);
+}
+
+template <typename scalar_t, typename acc_t>
+Tensor dispatch_ctc_loss_backward_target(const Tensor& grad,
+                                         const CtcPrepared& prepared,
+                                         const Tensor& neg_log_likelihood,
+                                         const Tensor& log_alpha,
+                                         int64_t blank, bool zero_infinity) {
+    if (prepared.targets.dtype() == DType::Int64) {
+        return ctc_loss_backward_cuda_impl<scalar_t, acc_t, int64_t>(
+            grad, prepared, neg_log_likelihood, log_alpha, blank, zero_infinity);
+    }
+    return ctc_loss_backward_cuda_impl<scalar_t, acc_t, int32_t>(
+        grad, prepared, neg_log_likelihood, log_alpha, blank, zero_infinity);
 }
 
 }  // namespace
@@ -524,16 +653,19 @@ std::tuple<Tensor, Tensor> _ctc_loss_cuda(const Tensor& log_probs,
     (void)zero_infinity;
     CtcPrepared prepared = prepare_ctc(
         log_probs, targets, input_lengths, target_lengths, blank);
-    if (prepared.log_probs.dtype() == DType::Float32) {
-        if (prepared.targets.dtype() == DType::Int64) {
-            return ctc_loss_cuda_impl<float, int64_t>(prepared, blank);
-        }
-        return ctc_loss_cuda_impl<float, int32_t>(prepared, blank);
+    switch (prepared.log_probs.dtype()) {
+        case DType::Float16:
+            return dispatch_ctc_loss_target<Half, float>(prepared, blank);
+        case DType::BFloat16:
+            return dispatch_ctc_loss_target<BFloat16, float>(prepared, blank);
+        case DType::Float32:
+            return dispatch_ctc_loss_target<float, float>(prepared, blank);
+        case DType::Float64:
+            return dispatch_ctc_loss_target<double, double>(prepared, blank);
+        default:
+            TP_THROW(NotImplementedError,
+                     "_ctc_loss CUDA supports Float16, BFloat16, Float32, and Float64 only");
     }
-    if (prepared.targets.dtype() == DType::Int64) {
-        return ctc_loss_cuda_impl<double, int64_t>(prepared, blank);
-    }
-    return ctc_loss_cuda_impl<double, int32_t>(prepared, blank);
 }
 
 Tensor _ctc_loss_backward_cuda(const Tensor& grad, const Tensor& log_probs,
@@ -551,20 +683,23 @@ Tensor _ctc_loss_backward_cuda(const Tensor& grad, const Tensor& log_probs,
         TP_THROW(DeviceMismatchError,
                  "_ctc_loss_backward: all CUDA tensors must be on the same device");
     }
-    if (prepared.log_probs.dtype() == DType::Float32) {
-        if (prepared.targets.dtype() == DType::Int64) {
-            return ctc_loss_backward_cuda_impl<float, int64_t>(
+    switch (prepared.log_probs.dtype()) {
+        case DType::Float16:
+            return dispatch_ctc_loss_backward_target<Half, float>(
                 grad, prepared, neg_log_likelihood, log_alpha, blank, zero_infinity);
-        }
-        return ctc_loss_backward_cuda_impl<float, int32_t>(
-            grad, prepared, neg_log_likelihood, log_alpha, blank, zero_infinity);
+        case DType::BFloat16:
+            return dispatch_ctc_loss_backward_target<BFloat16, float>(
+                grad, prepared, neg_log_likelihood, log_alpha, blank, zero_infinity);
+        case DType::Float32:
+            return dispatch_ctc_loss_backward_target<float, float>(
+                grad, prepared, neg_log_likelihood, log_alpha, blank, zero_infinity);
+        case DType::Float64:
+            return dispatch_ctc_loss_backward_target<double, double>(
+                grad, prepared, neg_log_likelihood, log_alpha, blank, zero_infinity);
+        default:
+            TP_THROW(NotImplementedError,
+                     "_ctc_loss_backward CUDA supports Float16, BFloat16, Float32, and Float64 only");
     }
-    if (prepared.targets.dtype() == DType::Int64) {
-        return ctc_loss_backward_cuda_impl<double, int64_t>(
-            grad, prepared, neg_log_likelihood, log_alpha, blank, zero_infinity);
-    }
-    return ctc_loss_backward_cuda_impl<double, int32_t>(
-        grad, prepared, neg_log_likelihood, log_alpha, blank, zero_infinity);
 }
 
 

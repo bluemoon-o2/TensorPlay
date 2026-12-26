@@ -97,7 +97,7 @@ static int find_split_dim(TensorIteratorBase& iter) {
     }
   }
 
-  TP_CHECK(!iter.is_dim_reduced(best_dim), "no split dim found");
+  TP_CHECK(best_dim >= 0 && !iter.is_dim_reduced(best_dim), "no split dim found");
   return best_dim;
 }
 
@@ -260,7 +260,7 @@ void DimCounter::increment(const std::array<int64_t, 2>& step) {
   int64_t overflow = step[0];
   size_t i = 0;
   if (step[1] != 1) {
-    TP_CHECK(step[0] == shape[0] && values[0] == 0, "invalid step");
+    TP_CHECK(!shape.empty() && step[0] == shape[0] && values[0] == 0, "invalid step");
     i = 1;
     overflow = step[1];
   }
@@ -281,7 +281,9 @@ void DimCounter::increment(const std::array<int64_t, 2>& step) {
 }
 
 std::array<int64_t, 2> DimCounter::max_2d_step() const {
-  if (shape.empty()) return {1, 1};
+  if (shape.empty()) {
+    return {std::max<int64_t>(0, std::min<int64_t>(1, range.end - offset)), 1};
+  }
   int64_t step0 = std::min(shape[0] - values[0], range.end - offset);
   int64_t step1 = 1;
   if (shape.size() >= 2 && step0 == shape[0] && shape[0] > 0) {
