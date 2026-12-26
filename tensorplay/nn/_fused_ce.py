@@ -18,8 +18,16 @@ destructive and intended for buffers owned exclusively by the loss.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import tensorplay as tp
 from tensorplay.graph import capturing as _capturing
+
+
+def _cuda_device_ctx(device):
+    if getattr(device, "type", None) == "cuda":
+        return tp.cuda.device(device)
+    return nullcontext()
 
 __all__ = [
     "fused_cross_entropy",
@@ -52,7 +60,8 @@ class _FusedCrossEntropy(tp.autograd.Function):
 
     @staticmethod
     def forward(ctx, logits, target, ignore_index):
-        tok_loss, maxes, sums = tp._C._fused_ce_fwd(logits, target, int(ignore_index))
+        with _cuda_device_ctx(logits.device):
+            tok_loss, maxes, sums = tp._C._fused_ce_fwd(logits, target, int(ignore_index))
         ctx.logits = logits
         ctx.target = target
         ctx.maxes = maxes
@@ -63,10 +72,11 @@ class _FusedCrossEntropy(tp.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        grad = grad_out.contiguous()
-        dlogits = tp._C._fused_ce_bwd_inplace(
-            ctx.logits, ctx.target, ctx.maxes, ctx.sums, grad, ctx.ignore_index
-        )
+        with _cuda_device_ctx(ctx.logits.device):
+            grad = grad_out.contiguous()
+            dlogits = tp._C._fused_ce_bwd_inplace(
+                ctx.logits, ctx.target, ctx.maxes, ctx.sums, grad, ctx.ignore_index
+            )
         ctx.logits = ctx.target = ctx.maxes = ctx.sums = None
         return dlogits, None, None
 

@@ -27,5 +27,16 @@ bool try_grouped_gemm_tensor_op(const Tensor& self, const Tensor& mat2,
     return false;
 }
 
+bool try_grouped_gemm_dw_tensor_op(const Tensor& self, const Tensor& grad_out,
+                                   const Tensor& offs, Tensor& grad_mat2,
+                                   const int64_t* ends_host) {
+    (void)self;
+    (void)grad_out;
+    (void)offs;
+    (void)grad_mat2;
+    (void)ends_host;
+    return false;
+}
+
 }  // namespace cuda
 }  // namespace tensorplay

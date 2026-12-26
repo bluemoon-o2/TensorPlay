@@ -1231,6 +1231,7 @@ std::tuple<Tensor, Tensor, Tensor> fused_ce_fwd_cuda(
   if (logits.dim() != 2 || target.dim() != 1 || logits.size(0) != target.size(0)) {
     TP_THROW(RuntimeError, "_fused_ce_fwd: expected 2-D logits [R,V] and 1-D target [R]");
   }
+  CUDAGuard device_guard(logits.device());
   const int64_t R = logits.size(0);
   const int64_t V = logits.size(1);
   Tensor l_c = logits.contiguous();
@@ -1304,6 +1305,7 @@ Tensor fused_ce_bwd_inplace_cuda(
   if (!logits.is_contiguous()) {
     TP_THROW(RuntimeError, "_fused_ce_bwd_inplace: logits must be contiguous");
   }
+  CUDAGuard device_guard(logits.device());
   const int64_t R = logits.size(0);
   const int64_t V = logits.size(1);
   if (R == 0 || V == 0) {

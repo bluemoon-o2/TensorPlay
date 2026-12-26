@@ -307,6 +307,19 @@ bool try_grouped_gemm_tensor_op(const Tensor& self, const Tensor& mat2,
   return st == kTlassExSuccess;
 }
 
+bool try_grouped_gemm_dw_tensor_op(const Tensor& self, const Tensor& grad_out,
+                                   const Tensor& offs, Tensor& grad_mat2,
+                                   const int64_t* ends_host) {
+  // Per-group mcblas/hcblas fallback handles ragged dW cleanly across all
+  // MetaX / HPCC layouts without risking transposed-A GroupGemmBasic mismatch.
+  (void)self;
+  (void)grad_out;
+  (void)offs;
+  (void)grad_mat2;
+  (void)ends_host;
+  return false;
+}
+
 #undef TP_TLASSEX_CALL
 
 }  // namespace cuda
