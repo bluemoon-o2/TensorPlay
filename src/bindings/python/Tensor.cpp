@@ -3722,44 +3722,67 @@ void init_tensor(py::module_& m) {
             DType dtype = self.dtype();
 
             if (dtype == DType::BFloat16) {
-                // NumPy has no native bfloat16: convert element-wise to float32.
-                size_t numel = self.numel();
-                std::vector<float> buf(numel);
-                const tensorplay::BFloat16* src = self.data_ptr<tensorplay::BFloat16>();
-                for (size_t i = 0; i < numel; ++i) buf[i] = static_cast<float>(src[i]);
-                // Copy into a NumPy-owned buffer, then reshape to the tensor's
-                // shape.  Constructing array_t explicitly is important here:
-                // py::cast(vector<float>) may choose NumPy's default float64.
-                py::array_t<float> f32(numel);
-                std::memcpy(f32.mutable_data(), buf.data(), numel * sizeof(float));
-                auto sizes = self.shape();
+                // NumPy has no native bfloat16: materialize contiguous host
+                // data before converting element-wise to float32 so strided,
+                // transposed, sliced, and broadcast views keep exact values.
+                Tensor src_tensor = self.is_neg()
+                    ? tensorplay::tpx::ops::resolve_neg(self)
+                    : self;
+                if (!src_tensor.is_contiguous()) {
+                    src_tensor = src_tensor.contiguous();
+                }
+                const auto sizes = src_tensor.shape();
                 std::vector<py::ssize_t> shape(sizes.begin(), sizes.end());
-                return py::array(f32.attr("reshape")(py::cast(shape)));
+                py::array_t<float> f32(shape);
+                const size_t numel = src_tensor.numel();
+                if (numel > 0) {
+                    const tensorplay::BFloat16* src =
+                        src_tensor.data_ptr<tensorplay::BFloat16>();
+                    float* dst = f32.mutable_data();
+                    for (size_t i = 0; i < numel; ++i) {
+                        dst[i] = static_cast<float>(src[i]);
+                    }
+                }
+                return py::array(std::move(f32));
             }
 
             if (dtype == DType::ComplexHalf || dtype == DType::BComplex32) {
-                // NumPy has no complex-half or complex-bfloat16 dtype. Match
-                size_t numel = self.numel();
-                std::vector<std::complex<float>> buf(numel);
-                auto sizes = self.shape();
-                if (dtype == DType::ComplexHalf) {
-                    const auto* src = self.data_ptr<std::complex<tensorplay::Half>>();
-                    for (size_t i = 0; i < numel; ++i) {
-                        buf[i] = {static_cast<float>(src[i].real()),
-                                  static_cast<float>(src[i].imag())};
-                    }
-                } else {
-                    const auto* src = self.data_ptr<std::complex<tensorplay::BFloat16>>();
-                    for (size_t i = 0; i < numel; ++i) {
-                        buf[i] = {static_cast<float>(src[i].real()),
-                                  static_cast<float>(src[i].imag())};
+                // NumPy has no complex-half or complex-bfloat16 dtype: resolve
+                // lazy view bits and materialize contiguous storage before
+                // widening each element to complex64.
+                Tensor src_tensor = self;
+                if (src_tensor.is_conj()) {
+                    src_tensor = tensorplay::tpx::ops::resolve_conj(src_tensor);
+                }
+                if (src_tensor.is_neg()) {
+                    src_tensor = tensorplay::tpx::ops::resolve_neg(src_tensor);
+                }
+                if (!src_tensor.is_contiguous()) {
+                    src_tensor = src_tensor.contiguous();
+                }
+                const auto sizes = src_tensor.shape();
+                std::vector<py::ssize_t> shape(sizes.begin(), sizes.end());
+                py::array_t<std::complex<float>> c64(shape);
+                const size_t numel = src_tensor.numel();
+                if (numel > 0) {
+                    auto* dst = c64.mutable_data();
+                    if (dtype == DType::ComplexHalf) {
+                        const auto* src =
+                            src_tensor.data_ptr<std::complex<tensorplay::Half>>();
+                        for (size_t i = 0; i < numel; ++i) {
+                            dst[i] = {static_cast<float>(src[i].real()),
+                                      static_cast<float>(src[i].imag())};
+                        }
+                    } else {
+                        const auto* src =
+                            src_tensor.data_ptr<std::complex<tensorplay::BFloat16>>();
+                        for (size_t i = 0; i < numel; ++i) {
+                            dst[i] = {static_cast<float>(src[i].real()),
+                                      static_cast<float>(src[i].imag())};
+                        }
                     }
                 }
-                py::array_t<std::complex<float>> c64(numel);
-                std::memcpy(c64.mutable_data(), buf.data(),
-                            numel * sizeof(std::complex<float>));
-                std::vector<py::ssize_t> shape(sizes.begin(), sizes.end());
-                return py::array(c64.attr("reshape")(py::cast(shape)));
+                return py::array(std::move(c64));
             }
 
             std::string fmt;

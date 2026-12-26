@@ -6,6 +6,7 @@
 #include "agent_utils.h"
 #include "python_functions.h"
 
+#include "TensorTypeCaster.h"
 #include <pybind11/stl.h>
 
 #ifdef TENSORPLAY_TENSORPIPE_CUDA

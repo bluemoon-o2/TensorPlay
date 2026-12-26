@@ -1,4 +1,5 @@
 #include "rpc_runtime.h"
+#include "TensorTypeCaster.h"
 
 #include "../autograd/autograd.h"
 #include "../autograd/context/container.h"

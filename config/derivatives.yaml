@@ -274,6 +274,7 @@
 # incoming grad is not viewable, so non-contiguous grads never error here.
 - name: view(Tensor self, SymInt[] size) -> Tensor
   self: reshape_symint(grad, self.sym_sizes())
+  result: auto_linear
 
 - name: clone(Tensor self, *, MemoryFormat? memory_format=None) -> Tensor
   self: grad
@@ -306,6 +307,7 @@
 # our kernel materializes the slice view, backward reuses the slice formula.
 - name: narrow(Tensor self, int dim, int start, int length) -> Tensor
   self: tensorplay::tpx::ops::slice_backward(grad, self, dim, start, start + length, 1)
+  result: auto_linear
 
 # windows scattered back onto `dim`, accumulating where step < size overlaps.
 - name: unfold(Tensor self, int dimension, int size, int step) -> Tensor
@@ -316,6 +318,7 @@
 # inverse reshape, recorded through reshape's own derivative.
 - name: unflatten.int(Tensor self, int dim, int[] sizes) -> Tensor
   self: reshape_symint(grad, self.sym_sizes())
+  result: auto_linear
 
 # matmul's backward branches on the input dims (dot / vec@mat / mat@vec /
 # batched), which the formula DSL cannot express.  The hand-written node in
@@ -441,10 +444,12 @@
 - name: permute_backward(Tensor grad_output, Tensor self, int[] dims) -> Tensor
   grad_output: permute(grad, dims)
   self: zeros_like(self)
+  result: permute_backward(grad_output_t, self_p, dims)
 
 - name: squeeze_backward(Tensor grad_output, Tensor self) -> Tensor
   grad_output: squeeze(grad)
   self: zeros_like(self)
+  result: squeeze_backward(grad_output_t, self_p)
 
 - name: sin(Tensor self) -> Tensor
   self: grad * self.cos().conj()
@@ -540,6 +545,7 @@
 
 - name: reshape(Tensor self, int[] shape) -> Tensor
   self: reshape_symint(grad, self.sym_sizes())
+  result: auto_linear
 
 - name: log_softmax(Tensor self, int dim, ScalarType dtype=Undefined) -> Tensor
   self: _log_softmax_backward_data(grad, result, dim, self.dtype())

@@ -15,6 +15,7 @@
 #include "Allocator.h"
 #include "CudaGemm.h"
 #include "GradMode.h"
+#include "InferenceMode.h"
 #include "../composite/AttentionComposite.h"
 
 #include <cuda_runtime.h>
@@ -696,7 +697,8 @@ Tensor grouped_mm_cuda(const Tensor& self, const Tensor& mat2,
   if (offs_on_host || strict_validate) validate_host();
 
   const bool needs_grad =
-      GradMode::is_enabled() && (self.requires_grad() || mat2.requires_grad());
+      GradMode::is_enabled() && !InferenceMode::is_enabled() &&
+      (self.requires_grad() || mat2.requires_grad());
   if (needs_grad) {
     // Route through the dedicated CUDA autograd wrapper registered by tpx so
     // forward AND backward run via persistent device-scheduled grouped GEMM

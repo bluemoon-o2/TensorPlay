@@ -2,6 +2,7 @@
 
 #include "rpc/python_functions.h"
 
+#include "TensorTypeCaster.h"
 #include <pybind11/stl.h>
 
 #include <stdexcept>

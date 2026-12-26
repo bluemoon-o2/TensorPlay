@@ -11,6 +11,7 @@
 #include "profiler/server_process_global_profiler.h"
 
 #include <pybind11/pybind11.h>
+#include "TensorTypeCaster.h"
 
 #include <atomic>
 #include <condition_variable>

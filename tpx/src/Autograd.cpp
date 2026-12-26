@@ -197,8 +197,9 @@ void set_view_metadata(
             const int64_t relative_offset = parent_offset - root_offset;
             parent_view_fn = [parent_size, parent_stride, relative_offset](
                                  const Tensor& root) {
-                return root.as_strided(
-                    parent_size, parent_stride, relative_offset);
+                return ops::as_strided(
+                    root, parent_size, parent_stride,
+                    std::optional<int64_t>(relative_offset));
             };
         }
         auto current_view_fn = std::move(view_fn);
@@ -215,8 +216,9 @@ void set_view_metadata(
                                   const Tensor& parent) {
                 const int64_t p_off = static_cast<int64_t>(
                     parent.unsafeGetTensorImpl()->storage_offset());
-                return parent.as_strided(
-                    child_size, child_stride, p_off + rel_offset);
+                return ops::as_strided(
+                    parent, child_size, child_stride,
+                    std::optional<int64_t>(p_off + rel_offset));
             };
         }
         view_fn = [parent_view_fn = std::move(parent_view_fn),
@@ -755,10 +757,12 @@ void AutogradMeta::set_fw_grad(
                     if (has_view_fn()) {
                         new_fw_grad_value = view_fn()(new_base_fw_grad);
                     } else {
-                        new_fw_grad_value = new_base_fw_grad.as_strided(
-                            self_base.shape(), self_base.strides(),
-                            static_cast<int64_t>(
-                                self_base.unsafeGetTensorImpl()->storage_offset()));
+                        new_fw_grad_value = ops::as_strided(
+                            new_base_fw_grad,
+                            static_cast<std::vector<int64_t>>(self_base.shape()),
+                            self_base.strides(),
+                            std::optional<int64_t>(static_cast<int64_t>(
+                                self_base.unsafeGetTensorImpl()->storage_offset())));
                     }
 
                     new_fw_grad_value.copy_(new_grad);
@@ -773,14 +777,18 @@ void AutogradMeta::set_fw_grad(
         // primal's shape so in-place tangent updates stay valid.  The fresh
         // buffer is contiguous -- reproducing a degenerate primal layout
         // (e.g. stride-0 broadcast dims) would make the copy collapse.
+        // Materialize via ops::clone so any reverse-mode grad_fn attached to
+        // `new_grad` stays connected for higher-order forward-over-reverse
+        // differentiation.
         if (!impl::has_same_fw_meta(new_grad, self_base)) {
-            auto res = ops::zeros(
-                static_cast<std::vector<int64_t>>(new_grad.shape()),
-                new_grad.dtype(), new_grad.device());
-            ops::copy_(res, new_grad);
+            Tensor res = ops::clone(
+                new_grad,
+                std::optional<int64_t>(
+                    static_cast<int64_t>(MemoryFormat::Contiguous)));
             if (ForwardADLevel::has_any_level()) {
                 for (uint64_t other_lvl : ForwardADLevel::active_levels()) {
                     if (other_lvl == level) continue;
+                    if (impl::is_fw_grad_defined(res, other_lvl)) continue;
                     const Tensor vt = impl::fw_grad(new_grad, other_lvl);
                     if (vt.defined()) {
                         impl::set_fw_grad(res, vt, other_lvl, /* is_inplace_op */ false);
@@ -820,10 +828,18 @@ const tensorplay::Tensor& AutogradMeta::fw_grad(
             if (has_view_fn()) {
                 new_val = view_fn()(base_val);
             } else {
-                new_val = base_val.as_strided(
-                    self.shape(), self.strides(),
-                    static_cast<int64_t>(
-                        self.unsafeGetTensorImpl()->storage_offset()));
+                const int64_t self_off = static_cast<int64_t>(
+                    self.unsafeGetTensorImpl()->storage_offset());
+                const int64_t base_off = static_cast<int64_t>(
+                    base.unsafeGetTensorImpl()->storage_offset());
+                const int64_t base_val_off = static_cast<int64_t>(
+                    base_val.unsafeGetTensorImpl()->storage_offset());
+                const int64_t target_off = base_val_off + (self_off - base_off);
+                new_val = ops::as_strided(
+                    base_val,
+                    static_cast<std::vector<int64_t>>(self.shape()),
+                    self.strides(),
+                    std::optional<int64_t>(target_off));
             }
 
             fw_grad_->set_value(std::move(new_val), level);
@@ -1250,6 +1266,15 @@ struct GroupedMmBackward : public Node {
 
     size_t num_inputs() const override { return 1; }
 
+    void collect_saved_tensors(std::vector<Tensor>& out) const override {
+        Tensor s = self_saved_.unpack();
+        if (s.defined()) out.push_back(std::move(s));
+        Tensor m = mat2_saved_.unpack();
+        if (m.defined()) out.push_back(std::move(m));
+        Tensor o = offs_saved_.unpack();
+        if (o.defined()) out.push_back(std::move(o));
+    }
+
     void release_variables() override {
         self_saved_.reset_data();
         mat2_saved_.reset_data();
@@ -1308,6 +1333,24 @@ struct GroupedMmBackward : public Node {
             return {std::move(grad_self), std::move(grad_mat2)};
         }
 
+        // Under an active Python dispatch mode (such as FLOP counting), route
+        // backward GEMMs through dispatched grouped_mm / _grouped_mm ops so
+        // modes observe backward work while keeping the zero-D2H-sync kernels.
+        if (tensorplay::impl::python_dispatch_active()) {
+            Tensor grad_self;
+            if (need_self) {
+                grad_self = ops::grouped_mm(
+                    grad_out, ops::transpose(mat2_val, 1, 2), offs_val);
+            }
+            Tensor grad_mat2;
+            if (need_mat2) {
+                grad_mat2 = ops::_grouped_mm(
+                    ops::transpose(self_val, 0, 1), grad_out,
+                    std::optional<Tensor>(offs_val));
+            }
+            return {std::move(grad_self), std::move(grad_mat2)};
+        }
+
         // Fast zero-D2H-sync CUDA grouped GEMM backward for both dSelf and dMat2.
         static const OperatorHandle bwd_handle =
             Dispatcher::singleton().findHandle("_grouped_mm_backward_cuda");
@@ -1330,9 +1373,14 @@ Tensor grouped_mm_autograd_cuda(const Tensor& self, const Tensor& mat2,
         fwd_handle, DispatchKey::CUDA, self, mat2, offs);
     const bool req_self = self.requires_grad();
     const bool req_mat2 = mat2.requires_grad();
+    // grouped_mm records autograd inside the CUDA kernel path rather than via
+    // an AutogradCUDA wrapper.  When a Python dispatch mode invokes the kernel,
+    // ModeCall excludes keys above DispatchKey::Python (including Autograd*);
+    // keep recording history here whenever GradMode is enabled and
+    // InferenceMode is not active.
     const bool requires_grad =
         GradMode::is_enabled() && !InferenceMode::is_enabled() &&
-        (req_self || req_mat2) && !autograd_dispatch_excluded();
+        (req_self || req_mat2);
     if (requires_grad) {
         auto grad_fn = std::make_shared<GroupedMmBackward>(
             self, mat2, offs, req_self, req_mat2);

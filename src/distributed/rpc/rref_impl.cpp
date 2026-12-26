@@ -1,4 +1,5 @@
 #include "rref_impl.h"
+#include "TensorTypeCaster.h"
 
 #include "../autograd/autograd.h"
 #include "../autograd/rpc_messages/rref_backward_req.h"

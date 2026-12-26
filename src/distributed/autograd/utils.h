@@ -7,6 +7,7 @@
 #include "rpc_messages/autograd_metadata.h"
 
 #include <pybind11/pybind11.h>
+#include "TensorTypeCaster.h"
 
 #include <cstdint>
 #include <memory>

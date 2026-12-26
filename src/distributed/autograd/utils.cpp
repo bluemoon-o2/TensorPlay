@@ -1,4 +1,5 @@
 #include "utils.h"
+#include "TensorTypeCaster.h"
 
 #include "AccumulateGrad.h"
 #include "Autograd.h"
