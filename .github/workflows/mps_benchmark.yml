@@ -112,7 +112,7 @@ jobs:
     # chained run times something else entirely (mean of several calls per
     # sample), so it never joins that history.
     if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.chain_reps == '1') && always() && needs.mps-operator-benchmark.result != 'skipped' && needs.mps-operator-benchmark.result != 'cancelled' }}
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     # The workflow defaults to read-all; the forced push to the orphan
     # bench-data branch needs contents write on the job's own token.

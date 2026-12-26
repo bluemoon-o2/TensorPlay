@@ -58,7 +58,7 @@ on:
       linux_cuda_runner:
         description: >
           Optional runner override for the linux-x86_64 CUDA lanes, e.g.
-          "ubuntu-22.04" or "self-hosted". Empty keeps the value from
+          "ubuntu-24.04" or "self-hosted". Empty keeps the value from
           .github/wheel-platforms.json.
         required: false
         type: string
@@ -293,7 +293,7 @@ jobs:
               "${notes_args[@]}"
           fi
 
-  # On GitHub-hosted ubuntu-22.04 runners (4 cores / 16 GB), a cold-cache
+  # On GitHub-hosted ubuntu-24.04 runners (4 cores / 16 GB), a cold-cache
   # six-architecture cu132 build can approach the six-hour job limit.  Fan the
   # compile out over 6 parallel hosted shards to populate sccache first; skip
   # automatically when an optional self-hosted Linux CUDA runner is provided.
@@ -319,7 +319,7 @@ jobs:
     with:
       build_name: tensorplay-linux-x86_64-cu132-prewarm-${{ matrix.shard }}
       build_environment: release-linux-x86_64-py3.12-cu132-prewarm-${{ matrix.shard }}
-      runs_on: ubuntu-22.04
+      runs_on: ubuntu-24.04
       python_version: "3.12"
       cuda: cu132
       cuda_toolkit: "13.2.2"

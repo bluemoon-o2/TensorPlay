@@ -39,7 +39,6 @@ BUILD_PACKAGES: list[str] = [
 ]
 
 CUDA_RUNTIME_PACKAGES = {
-    "12": ("nvidia-cudnn-cu12", "nvidia-nccl-cu12"),
     "13": ("nvidia-cudnn-cu13==9.20.0.48", "nvidia-nccl-cu13==2.29.7"),
 }
 
@@ -58,6 +57,10 @@ def retry(cmd: list[str], delays: tuple[int, ...] = (1, 2, 4, 8)) -> None:
 
 
 def pip_install(*args: str) -> None:
+    uv = shutil.which("uv")
+    if uv:
+        retry([uv, "pip", "install", "--python", sys.executable, *args])
+        return
     retry([sys.executable, "-m", "pip", "install", *args])
 
 

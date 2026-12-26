@@ -35,9 +35,6 @@ on:
         default: "cu132"
         type: choice
         options:
-          - cu124
-          - cu126
-          - cu130
           - cu132
       cuda_toolkit:
         description: CUDA Toolkit version that builds the variant above

@@ -20,7 +20,7 @@ body:
         ```bash
         python -c "import tensorplay; print(tensorplay.__version__)"
         ```
-      placeholder: "1.0.0a0+gite7c5c3d"
+      placeholder: "1.5.0a0+gite7c5c3d"
     validations:
       required: true
   - type: dropdown
@@ -29,9 +29,8 @@ body:
       label: Install source
       options:
         - PyPI (CPU wheel)
-        - CUDA index (cu124)
-        - CUDA index (cu126)
-        - CUDA index (cu130)
+        - CUDA index (cu132)
+        - ROCm index (rocm102-multiarch)
         - Nightly index (whl/nightly/*)
         - Built from source
     validations:
@@ -51,7 +50,7 @@ body:
     id: python
     attributes:
       label: Python version
-      placeholder: "3.11"
+      placeholder: "3.12"
     validations:
       required: true
   - type: dropdown
@@ -69,14 +68,14 @@ body:
     id: working-version
     attributes:
       label: Last known working version (regressions only)
-      placeholder: "1.0.0.dev20260901"
+      placeholder: "1.4.0"
     validations:
       required: false
   - type: input
     id: cuda
     attributes:
-      label: CUDA Toolkit / driver version (GPU issues only)
-      placeholder: "12.4 / 550.xx"
+      label: CUDA / ROCm Toolkit & driver version (GPU issues only)
+      placeholder: "CUDA 13.2 / 595.xx or ROCm 10.2"
     validations:
       required: false
   - type: textarea

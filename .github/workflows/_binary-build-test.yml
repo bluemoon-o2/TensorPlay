@@ -27,7 +27,7 @@ on:
         required: false
         type: string
         default: "cpu"
-        description: Variant tag, cpu or a CUDA tag such as cu124
+        description: Variant tag, cpu or a CUDA tag such as cu132
       cuda_toolkit:
         required: false
         type: string
@@ -63,7 +63,7 @@ on:
         default: ""
         description: >
           Docker image for the ROCm build container (e.g.
-          "rocm/dev-ubuntu-22.04:10.2.0-full"). Empty means the lane runs
+          "rocm/dev-ubuntu-24.04:10.2.0-full"). Empty means the lane runs
           directly on the runner host.
       upload_release:
         required: false
@@ -234,7 +234,7 @@ on:
         default: ""
         description: >-
           Explicit PEP 440 base version (nightly/preview channel), for example
-          1.0.0.dev20260828. The variant local label (+cu124, +cpu) is appended
+          1.5.0.dev20261226. The variant local label (+cu132, +cpu) is appended
           here, following the repository's binary versioning rule. Wheels are uploaded
           to the rolling "nightly" release instead of the current tag.
       build_number:
@@ -486,7 +486,7 @@ jobs:
           python -m venv "$RUNNER_TEMP/build-venv"
           echo "$RUNNER_TEMP/build-venv/bin" >> "$GITHUB_PATH"
 
-      # Hosted ubuntu-22.04 runners carry ~25-30 GB of preinstalled SDKs
+      # Hosted ubuntu-24.04 runners carry ~25-30 GB of preinstalled SDKs
       # unused by CUDA wheel builds; reclaiming them keeps headroom for the
       # CUDA toolkit, 24 GB swapfile and multi-architecture fatbin links.
       - name: Free disk space on hosted Linux CUDA runner

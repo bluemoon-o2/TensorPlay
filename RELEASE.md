@@ -21,7 +21,7 @@ through three channels.
   Linux/Windows CPU wheels get `+cpu`, macOS wheels get no suffix.
 - The **ROCm** lane (AMD/HIP, ROCm 10.2) is a default part of the release and
   nightly wheel matrices, exactly like the CUDA lanes. ROCm wheels are built
-  in the ROCm build container (`rocm/dev-ubuntu-22.04:10.2.0-full`), keep
+  in the ROCm build container (`rocm/dev-ubuntu-24.04:10.2.0-full`), keep
   the bare `linux_*` platform tag, and land on the same GitHub Release as the
   CUDA wheels. The download-site rebuild publishes them on a ROCm pip index:
   `whl/rocm102-multiarch/` for stable and `whl/nightly/rocm102-multiarch/` for

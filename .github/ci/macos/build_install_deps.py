@@ -47,6 +47,10 @@ def retry(cmd: list[str], delays: tuple[int, ...] = (1, 2, 4, 8)) -> None:
 
 
 def pip_install(*args: str) -> None:
+    uv = shutil.which("uv")
+    if uv:
+        retry([uv, "pip", "install", "--python", sys.executable, *args])
+        return
     retry([sys.executable, "-m", "pip", "install", *args])
 
 

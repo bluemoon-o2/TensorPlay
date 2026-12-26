@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Compile one shard of the Linux CUDA wheel objects into the shared sccache.
 
-A full six-architecture cu130 Linux build compiles ~950 translation units
+A full six-architecture cu132 Linux build compiles ~950 translation units
 including the fused-attention leaves.  On a cold cache, a single 4-core
-GitHub-hosted ubuntu-22.04 job can approach the six-hour limit, so the release
+GitHub-hosted ubuntu-24.04 job can approach the six-hour limit, so the release
 pipeline splits the project's compiler object targets round-robin across six
 parallel prewarm jobs when running on GitHub-hosted runners.  Every shard
 configures the exact same wheel build (including BLAS paths so sccache keys

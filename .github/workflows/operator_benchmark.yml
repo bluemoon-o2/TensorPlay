@@ -46,7 +46,7 @@ jobs:
     with:
       build_name: tensorplay-cpu-operator
       build_environment: cpu-operator-benchmark
-      runs_on: ubuntu-22.04
+      runs_on: ubuntu-24.04
       python_version: "3.12"
       run_cpu_benchmarks: true
       cpu_benchmark_suite: ${{ inputs.test_mode || 'short' }}
@@ -63,7 +63,7 @@ jobs:
     # history, whether or not the performance gate passed, so new operators
     # and dtypes become part of the baseline from their first run onward.
     if: ${{ github.event_name != 'pull_request' && always() && needs.cpu-operator-benchmark.result != 'skipped' && needs.cpu-operator-benchmark.result != 'cancelled' }}
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     # The workflow defaults to read-all; the forced push to the orphan
     # bench-data branch needs contents write on the job's own token.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile one shard of the Windows wheel objects into the shared sccache.
 
-A full cu130 Windows build has to compile every CUDA translation unit for the
+A full cu132 Windows build has to compile every CUDA translation unit for the
 six-architecture catalog, including the 124 fused-attention leaves.  On the
 four-core GitHub-hosted Windows runner that is well past the six-hour job
 limit, so the release/nightly pipelines split the compile object targets
