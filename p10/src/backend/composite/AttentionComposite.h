@@ -22,6 +22,11 @@
 // locally because tpx headers are not visible below the p10 layer -- same
 // pattern as Einsum.cpp).
 namespace tensorplay {
+namespace tpx {
+TENSORPLAY_API Tensor to(const Tensor& self, DType dtype, bool non_blocking,
+                         bool copy);
+} // namespace tpx
+
 // Dispatcher-level entry points (tensorplay::tpx::ops) are declared by the
 // generated TPXOpsGenerated.h included above; no local re-declarations here,
 // so inline-merged wrappers stay bindable at every call site.
@@ -42,8 +47,10 @@ inline Tensor safe_softmax_lastdim(const Tensor& scores) {
       where(eq(row_max, Scalar(kNegInf)), Scalar(0), row_max);
   Tensor e = exp(sub(scores, finite_max));
   Tensor denom = sum(e, {-1}, true);
-  Tensor probs = div(e, denom);
-  return where(eq(denom, Scalar(0)), Scalar(0), probs);
+  // Replace zero denominators before dividing so fully masked rows yield
+  // exact zeros in both forward and backward without 0/0 NaN gradients.
+  Tensor safe_denom = where(eq(denom, Scalar(0)), Scalar(1), denom);
+  return div(e, safe_denom);
 }
 
 // Additive float mask from a bool mask (True entries attend, False -> -inf).
@@ -184,9 +191,14 @@ inline std::tuple<Tensor, Tensor> sdpa_math_composite(
     const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal,
     const std::optional<Tensor>& dropout_mask, std::optional<double> scale,
     bool enable_gqa, std::optional<double> softcap = std::nullopt) {
-  using ops::to, ops::matmul, ops::mul, ops::transpose, ops::add, ops::softmax,
+  using ops::matmul, ops::mul, ops::transpose, ops::add, ops::softmax,
       ops::where, ops::native_dropout;
   check_softcap_dropout(softcap, dropout_p);
+  if (dropout_p < 0.0 || dropout_p > 1.0) {
+    TP_THROW(ValueError,
+             "sdpa math: dropout probability must be in [0, 1], got ",
+             dropout_p);
+  }
   const DType origin_dtype = query.dtype();
   if (origin_dtype != DType::Float32 && origin_dtype != DType::Float64 &&
       origin_dtype != DType::Float16 && origin_dtype != DType::BFloat16) {
@@ -199,9 +211,9 @@ inline std::tuple<Tensor, Tensor> sdpa_math_composite(
   }
   const bool reduce = origin_dtype == DType::Float16 ||
                       origin_dtype == DType::BFloat16;
-  Tensor q = reduce ? to(query, DType::Float32) : query;
-  Tensor k = reduce ? to(key, DType::Float32) : key;
-  Tensor v = reduce ? to(value, DType::Float32) : value;
+  Tensor q = reduce ? tpx::to(query, DType::Float32, false, false) : query;
+  Tensor k = reduce ? tpx::to(key, DType::Float32, false, false) : key;
+  Tensor v = reduce ? tpx::to(value, DType::Float32, false, false) : value;
 
   std::tie(k, v) = expand_gqa(q, k, v, enable_gqa);
   if (k.shape() != v.shape()) {
@@ -241,7 +253,7 @@ inline std::tuple<Tensor, Tensor> sdpa_math_composite(
     if (m.dtype() == DType::Bool) {
       scores = add(scores, bool_mask_to_additive(m, q.dtype()));
     } else {
-      scores = add(scores, to(m, q.dtype()));
+      scores = add(scores, tpx::to(m, q.dtype(), false, false));
     }
   }
 
@@ -260,7 +272,8 @@ inline std::tuple<Tensor, Tensor> sdpa_math_composite(
 
   Tensor out = matmul(probs, v);
   if (reduce) {
-    return {to(out, origin_dtype), to(probs, origin_dtype)};
+    return {tpx::to(out, origin_dtype, false, false),
+            tpx::to(probs, origin_dtype, false, false)};
   }
   return {out, probs};
 }

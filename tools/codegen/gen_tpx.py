@@ -1044,6 +1044,20 @@ def generate_tpx_ops_cpp_shards(funcs: list[NativeFunction], *,
         if f.func_name in autocast_ops:
             _emit_autocast_block(lines, f, arg_types)
 
+        if f.func_name == 'scaled_dot_product_attention':
+            lines.append('    if (dropout_p > 0.0 && query.defined() && !query.is_batched() &&')
+            lines.append('        !key.is_batched() && !value.is_batched() &&')
+            lines.append('        !(attn_mask.has_value() && attn_mask->defined() && attn_mask->is_batched())) {')
+            lines.append('        static const OperatorHandle __tp_sdpa_math =')
+            lines.append('            Dispatcher::singleton().findHandle("_scaled_dot_product_attention_math");')
+            lines.append('        if (__tp_sdpa_math &&')
+            lines.append('            __tp_sdpa_math.getKernel(toBackendKey(computeDispatchKey(query.device())))) {')
+            lines.append('            return std::get<0>(::tensorplay::tpx::ops::_scaled_dot_product_attention_math(')
+            lines.append('                query, key, value, attn_mask, dropout_p, is_causal,')
+            lines.append('                std::nullopt, scale, enable_gqa, softcap));')
+            lines.append('        }')
+            lines.append('    }')
+
         # ---- fast path -------------------------------------------------------
         # Under no autograd and no forward-AD the bookkeeping below is a
         # no-op, so a fresh-tensor return answers through the core call

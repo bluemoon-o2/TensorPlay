@@ -5,12 +5,12 @@
 #include "Engine.h"
 #include "ManualNodes.h"
 #include "context/container.h"
-#include "tensorplay/ops/TPXOpsGenerated.h"
+#include "functions/recvrpc_backward.h"
 
-#include <algorithm>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace tensorplay::distributed::autograd {
 
@@ -34,105 +34,122 @@ private:
     bool previous_;
 };
 
-struct LeafState final {
-    tensorplay::Tensor variable;
-    tensorplay::Tensor before;
+struct RecvCapture final {
+    std::shared_ptr<RecvRpcBackward> node;
+    size_t start_slot = 0;
+    size_t num_inputs = 0;
 };
 
-// Restores each leaf's local `.grad` back to its pre-backward snapshot on
-// scope exit so distributed autograd never pollutes local parameter gradients,
-// including when execution throws partway through.
-class LeafGradRestoreGuard final {
-public:
-    explicit LeafGradRestoreGuard(const std::vector<LeafState>& leaves)
-        : leaves_(leaves) {}
-
-    ~LeafGradRestoreGuard() {
-        restore();
-    }
-
-    void restore() noexcept {
-        if (restored_) {
-            return;
-        }
-        restored_ = true;
-        for (const auto& leaf : leaves_) {
-            try {
-                auto var = leaf.variable;
-                var.set_grad(leaf.before);
-            } catch (...) {
-            }
-        }
-    }
-
-    LeafGradRestoreGuard(const LeafGradRestoreGuard&) = delete;
-    LeafGradRestoreGuard& operator=(const LeafGradRestoreGuard&) = delete;
-
-private:
-    const std::vector<LeafState>& leaves_;
-    bool restored_{false};
+struct GraphCapturePlan final {
+    tensorplay::tpx::edge_list output_edges;
+    std::vector<std::pair<size_t, tensorplay::Tensor>> leaf_captures;
+    std::vector<RecvCapture> recv_captures;
 };
 
-tensorplay::Tensor copy_gradient(const tensorplay::Tensor& gradient) {
-    if (!gradient.defined()) {
-        return {};
-    }
-    return tensorplay::tpx::ops::clone(gradient.detach());
-}
-
-void collect_leaves(
+void collect_capture_targets(
     const std::shared_ptr<tensorplay::tpx::Node>& function,
-    std::vector<tensorplay::Tensor>& leaves,
-    std::unordered_set<tensorplay::tpx::Node*>& seen,
-    std::unordered_set<const void*>& seen_variables) {
-    if (!function || !seen.insert(function.get()).second) {
+    GraphCapturePlan& plan,
+    std::unordered_set<tensorplay::tpx::Node*>& seen_nodes,
+    std::unordered_set<const void*>& seen_leaves,
+    std::unordered_set<tensorplay::tpx::Node*>& seen_recvs) {
+    if (!function || !seen_nodes.insert(function.get()).second) {
         return;
     }
     if (auto* accumulate =
             dynamic_cast<tensorplay::tpx::AccumulateGrad*>(function.get())) {
         const auto variable = accumulate->value_;
         if (variable.defined() &&
-            seen_variables.insert(variable.unsafeGetTensorImpl().get()).second) {
-            leaves.push_back(variable);
+            seen_leaves.insert(variable.unsafeGetTensorImpl().get()).second) {
+            const size_t slot = plan.output_edges.size();
+            plan.output_edges.emplace_back(function, 0);
+            plan.leaf_captures.emplace_back(slot, variable);
+        }
+        return;
+    }
+    if (auto recv = std::dynamic_pointer_cast<RecvRpcBackward>(function)) {
+        const size_t n = recv->num_inputs();
+        if (n > 0 && seen_recvs.insert(recv.get()).second) {
+            const size_t start_slot = plan.output_edges.size();
+            for (size_t i = 0; i < n; ++i) {
+                plan.output_edges.emplace_back(recv, static_cast<uint32_t>(i));
+            }
+            plan.recv_captures.push_back({std::move(recv), start_slot, n});
         }
         return;
     }
     for (const auto& edge : function->next_edges()) {
-        collect_leaves(edge.function, leaves, seen, seen_variables);
+        collect_capture_targets(
+            edge.function, plan, seen_nodes, seen_leaves, seen_recvs);
     }
 }
 
-std::vector<LeafState> snapshot_leaves(
+GraphCapturePlan build_capture_plan(
     const std::vector<std::shared_ptr<tensorplay::tpx::Node>>& roots) {
-    std::vector<tensorplay::Tensor> leaves;
-    std::unordered_set<tensorplay::tpx::Node*> seen;
-    std::unordered_set<const void*> seen_variables;
+    GraphCapturePlan plan;
+    std::unordered_set<tensorplay::tpx::Node*> seen_nodes;
+    std::unordered_set<const void*> seen_leaves;
+    std::unordered_set<tensorplay::tpx::Node*> seen_recvs;
     for (const auto& root : roots) {
-        collect_leaves(root, leaves, seen, seen_variables);
+        collect_capture_targets(
+            root, plan, seen_nodes, seen_leaves, seen_recvs);
     }
-    std::vector<LeafState> result;
-    result.reserve(leaves.size());
-    for (auto& variable : leaves) {
-        result.push_back({variable, copy_gradient(variable.grad())});
-    }
-    return result;
+    return plan;
 }
 
-void accumulate_deltas(
+// Runs the local portion of a distributed backward pass by capturing gradients
+// at every reachable AccumulateGrad and RecvRpcBackward sink with
+// accumulate_grad=false.  Leaf `.grad` tensors are never read or mutated and
+// local post-accumulate-grad hooks are never fired, keeping concurrent
+// distributed backward passes race-free and isolated from local autograd.
+void execute_graph_into_context(
     const ContextPtr& context,
-    const std::vector<LeafState>& leaves) {
-    for (const auto& leaf : leaves) {
-        const auto after = leaf.variable.grad();
-        if (!after.defined()) {
-            continue;
+    const tensorplay::tpx::edge_list& root_edges,
+    const tensorplay::tpx::variable_list& gradients,
+    const std::vector<std::shared_ptr<tensorplay::tpx::Node>>& graph_roots,
+    bool retain_graph) {
+    const GraphCapturePlan plan = build_capture_plan(graph_roots);
+    context->set_retain_graph(retain_graph);
+    if (!plan.output_edges.empty()) {
+        auto captured = tensorplay::tpx::Engine::get_default_engine().execute(
+            root_edges,
+            gradients,
+            retain_graph,
+            /*create_graph=*/false,
+            /*accumulate_grad=*/false,
+            plan.output_edges);
+        for (const auto& [slot, variable] : plan.leaf_captures) {
+            if (slot < captured.size() && captured[slot].defined()) {
+                context->accumulate_grad(variable, captured[slot].detach());
+            }
         }
-        tensorplay::Tensor delta = after.detach();
-        if (leaf.before.defined()) {
-            delta = delta - leaf.before;
+        for (const auto& entry : plan.recv_captures) {
+            tensorplay::tpx::variable_list recv_grads;
+            recv_grads.reserve(entry.num_inputs);
+            bool any_defined = false;
+            for (size_t i = 0; i < entry.num_inputs; ++i) {
+                const size_t slot = entry.start_slot + i;
+                if (slot < captured.size() && captured[slot].defined()) {
+                    any_defined = true;
+                    recv_grads.push_back(captured[slot]);
+                } else {
+                    recv_grads.emplace_back();
+                }
+            }
+            if (any_defined) {
+                entry.node->apply(std::move(recv_grads));
+            }
         }
-        if (delta.defined()) {
-            context->accumulate_grad(leaf.variable, std::move(delta));
-        }
+    } else {
+        // No AccumulateGrad or RecvRpcBackward sink is reachable from the
+        // roots; execute normally for any non-leaf hooks without touching
+        // leaf `.grad` storage.
+        tensorplay::tpx::Engine::get_default_engine().execute(
+            root_edges,
+            gradients,
+            retain_graph,
+            /*create_graph=*/false,
+            /*accumulate_grad=*/true,
+            {});
     }
 }
 
@@ -205,22 +222,12 @@ void DistEngine::execute(
         graph_roots.push_back(std::move(function));
     }
 
-    const auto leaves = snapshot_leaves(graph_roots);
-    LeafGradRestoreGuard grad_restore(leaves);
-    context->set_retain_graph(retain_graph);
     begin(context_id);
     BackwardPassCleanupGuard cleanup(context_id);
     ContextGuard context_guard(context_id);
     GradModeGuard grad_mode(false);
-    tensorplay::tpx::Engine::get_default_engine().execute(
-        root_edges,
-        gradients,
-        retain_graph,
-        false,
-        true,
-        {});
-    accumulate_deltas(context, leaves);
-    grad_restore.restore();
+    execute_graph_into_context(
+        context, root_edges, gradients, graph_roots, retain_graph);
     context->wait_outstanding_rpcs();
     context->clear_outstanding_rpcs();
 }
@@ -245,9 +252,6 @@ void DistEngine::execute_send_function(
         }
     }
 
-    const auto leaves = snapshot_leaves({function});
-    LeafGradRestoreGuard grad_restore(leaves);
-    context->set_retain_graph(retain_graph);
     begin(context->context_id());
     BackwardPassCleanupGuard cleanup(context->context_id());
     ContextGuard context_guard(context->context_id());
@@ -255,15 +259,12 @@ void DistEngine::execute_send_function(
 
     tensorplay::tpx::edge_list root_edges;
     root_edges.emplace_back(function, 0);
-    tensorplay::tpx::Engine::get_default_engine().execute(
+    execute_graph_into_context(
+        context,
         root_edges,
         {tensorplay::Tensor()},
-        retain_graph,
-        false,
-        true,
-        {});
-    accumulate_deltas(context, leaves);
-    grad_restore.restore();
+        {function},
+        retain_graph);
     context->wait_outstanding_rpcs();
     context->clear_outstanding_rpcs();
 }
