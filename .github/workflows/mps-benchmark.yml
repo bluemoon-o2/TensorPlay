@@ -92,6 +92,7 @@ jobs:
       build_environment: mps-operator-benchmark
       runs_on: ${{ inputs.runs_on || 'macos-26' }}
       python_version: "3.12"
+      test_matrix: '[{"name":"bench","test_files":""}]'
       run_mps_benchmarks: true
       mps_benchmark_suite: ${{ inputs.test_mode || 'short' }}
       mps_benchmark_chain_reps: ${{ inputs.chain_reps || '1' }}

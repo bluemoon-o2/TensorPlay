@@ -7,9 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <exception>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -17,12 +15,26 @@
 #include <mutex>
 #include <new>
 #include <string>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <utility>
 #include <variant>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <random>
+#else
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -412,17 +424,28 @@ struct CudaDynApi {
     std::once_flag init_flag;
 
     static void* resolve_sym(void* handle, const char* name) {
+#ifdef _WIN32
+        if (!handle) return nullptr;
+        return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(handle), name));
+#else
         void* sym = dlsym(RTLD_DEFAULT, name);
         if (!sym && handle) sym = dlsym(handle, name);
         return sym;
+#endif
     }
 
     void init() {
         std::call_once(init_flag, [this]() {
+#ifdef _WIN32
+            void* h_drv = static_cast<void*>(LoadLibraryA("nvcuda.dll"));
+            void* h_rt = static_cast<void*>(LoadLibraryA("cudart64_13.dll"));
+            if (!h_rt) h_rt = static_cast<void*>(LoadLibraryA("cudart64_12.dll"));
+#else
             void* h_drv = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
             void* h_rt = dlopen("libcudart.so", RTLD_LAZY | RTLD_LOCAL);
             if (!h_rt) h_rt = dlopen("libcudart.so.13", RTLD_LAZY | RTLD_LOCAL);
             if (!h_rt) h_rt = dlopen("libcudart.so.12", RTLD_LAZY | RTLD_LOCAL);
+#endif
             cuInit = reinterpret_cast<CuInitFn>(resolve_sym(h_drv, "cuInit"));
             cuDeviceGetCount = reinterpret_cast<CuDeviceGetCountFn>(resolve_sym(h_drv, "cuDeviceGetCount"));
             cuDeviceGet = reinterpret_cast<CuDeviceGetFn>(resolve_sym(h_drv, "cuDeviceGet"));
@@ -499,6 +522,24 @@ void copy_str_field(char* dst, size_t cap, const std::string& src) {
 }
 
 std::string make_temp_workdir() {
+#ifdef _WIN32
+    std::error_code ec;
+    auto base = std::filesystem::temp_directory_path(ec);
+    if (ec) return {};
+    std::random_device rd;
+    std::mt19937_64 gen(rd());
+    std::uniform_int_distribution<uint64_t> dist;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "tp_play_c_%012llx",
+                      static_cast<unsigned long long>(dist(gen) & 0xFFFFFFFFFFFFull));
+        auto candidate = base / buf;
+        if (std::filesystem::create_directory(candidate, ec) && !ec) {
+            return candidate.string();
+        }
+    }
+    return {};
+#else
     const char* env_tmp = std::getenv("TMPDIR");
     std::string base_dir =
         (env_tmp && env_tmp[0] != '\0') ? std::string(env_tmp) : std::string("/tmp");
@@ -511,6 +552,40 @@ std::string make_temp_workdir() {
     char* dir_cstr = mkdtemp(tmpl.data());
     if (!dir_cstr) return {};
     return std::string(dir_cstr);
+#endif
+}
+
+inline void* play_dlopen(const char* path) {
+#ifdef _WIN32
+    return static_cast<void*>(LoadLibraryA(path));
+#else
+    return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+inline void* play_dlsym(void* handle, const char* sym) {
+#ifdef _WIN32
+    return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(handle), sym));
+#else
+    return dlsym(handle, sym);
+#endif
+}
+
+inline void play_dlclose(void* handle) {
+#ifdef _WIN32
+    FreeLibrary(static_cast<HMODULE>(handle));
+#else
+    dlclose(handle);
+#endif
+}
+
+inline std::string play_dlerror() {
+#ifdef _WIN32
+    return "Win32 error " + std::to_string(GetLastError());
+#else
+    const char* e = dlerror();
+    return e ? std::string(e) : std::string();
+#endif
 }
 
 }  // namespace
@@ -527,9 +602,11 @@ struct TP_PlayHandle_ {
     using SetKernelsDirFn = int (*)(const char*);
     using QueryOutputShapeFn = int (*)(int, const long*, int64_t*, int64_t*, int64_t*);
 
+#ifndef _WIN32
     int fd = -1;
     void* mmap_base = MAP_FAILED;
     size_t mmap_size = 0;
+#endif
     std::vector<uint8_t> owned_buffer;
 
     std::string workdir;
@@ -560,9 +637,10 @@ struct TP_PlayHandle_ {
             cuda_constant_allocs.clear();
         }
         if (so_handle) {
-            dlclose(so_handle);
+            play_dlclose(so_handle);
             so_handle = nullptr;
         }
+#ifndef _WIN32
         if (mmap_base != MAP_FAILED && mmap_base != nullptr) {
             munmap(mmap_base, mmap_size);
             mmap_base = MAP_FAILED;
@@ -571,6 +649,7 @@ struct TP_PlayHandle_ {
             close(fd);
             fd = -1;
         }
+#endif
         if (!workdir.empty()) {
             std::error_code ec;
             std::filesystem::remove_all(workdir, ec);
@@ -858,23 +937,22 @@ TP_PlayStatus open_play_from_buffer(
         }
     }
 
-    handle->so_handle = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    handle->so_handle = play_dlopen(so_path.c_str());
     if (!handle->so_handle) {
-        const char* dl_err = dlerror();
-        return set_error(TP_PLAY_ERR_RUNTIME, std::string("dlopen(model.so) failed: ") + (dl_err ? dl_err : ""));
+        return set_error(TP_PLAY_ERR_RUNTIME, "dlopen(model.so) failed: " + play_dlerror());
     }
 
-    handle->entry_fn = reinterpret_cast<TP_PlayHandle_::EntryFn>(dlsym(handle->so_handle, "aoti_entry"));
+    handle->entry_fn = reinterpret_cast<TP_PlayHandle_::EntryFn>(play_dlsym(handle->so_handle, "aoti_entry"));
     handle->entry_stream_fn = reinterpret_cast<TP_PlayHandle_::EntryStreamFn>(
-        dlsym(handle->so_handle, "aoti_entry_on_stream"));
+        play_dlsym(handle->so_handle, "aoti_entry_on_stream"));
     handle->set_constants_fn = reinterpret_cast<TP_PlayHandle_::SetConstantsFn>(
-        dlsym(handle->so_handle, "aoti_set_constants"));
+        play_dlsym(handle->so_handle, "aoti_set_constants"));
     handle->query_output_shape_fn = reinterpret_cast<TP_PlayHandle_::QueryOutputShapeFn>(
-        dlsym(handle->so_handle, "aoti_query_output_shape"));
+        play_dlsym(handle->so_handle, "aoti_query_output_shape"));
     auto set_device_fn = reinterpret_cast<TP_PlayHandle_::SetDeviceFn>(
-        dlsym(handle->so_handle, "aoti_set_device"));
+        play_dlsym(handle->so_handle, "aoti_set_device"));
     auto set_kernels_dir_fn = reinterpret_cast<TP_PlayHandle_::SetKernelsDirFn>(
-        dlsym(handle->so_handle, "aoti_set_kernels_dir"));
+        play_dlsym(handle->so_handle, "aoti_set_kernels_dir"));
 
     if (!handle->entry_fn && !handle->entry_stream_fn) {
         return set_error(TP_PLAY_ERR_RUNTIME, "model.so missing aoti_entry symbol");
@@ -1014,6 +1092,25 @@ TP_PLAY_API TP_PlayStatus tp_play_open(
         *out_handle = nullptr;
 
         auto handle = std::make_unique<TP_PlayHandle_>();
+#ifdef _WIN32
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        if (!in.is_open()) {
+            return set_error(TP_PLAY_ERR_IO, std::string("failed to open .play file: ") + path);
+        }
+        const auto file_size = in.tellg();
+        if (file_size < static_cast<std::streampos>(sizeof(PlayDiskHeader))) {
+            return set_error(TP_PLAY_ERR_FORMAT, ".play file is missing or smaller than 64-byte header");
+        }
+        handle->owned_buffer.resize(static_cast<size_t>(file_size));
+        in.seekg(0, std::ios::beg);
+        if (!in.read(reinterpret_cast<char*>(handle->owned_buffer.data()), file_size)) {
+            return set_error(TP_PLAY_ERR_IO, std::string("failed to read .play file: ") + path);
+        }
+        const uint8_t* base = handle->owned_buffer.data();
+        const size_t total_size = handle->owned_buffer.size();
+        return open_play_from_buffer(
+            std::move(handle), base, total_size, /*is_mmap=*/false, opts, out_handle);
+#else
         handle->fd = open(path, O_RDONLY);
         if (handle->fd < 0) {
             return set_error(TP_PLAY_ERR_IO, std::string("failed to open .play file: ") + path);
@@ -1033,6 +1130,7 @@ TP_PLAY_API TP_PlayStatus tp_play_open(
         const size_t total_size = handle->mmap_size;
         return open_play_from_buffer(
             std::move(handle), base, total_size, /*is_mmap=*/true, opts, out_handle);
+#endif
     } catch (const std::exception& ex) {
         return set_error(TP_PLAY_ERR_RUNTIME, ex.what());
     } catch (...) {

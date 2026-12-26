@@ -55,6 +55,7 @@ jobs:
       build_environment: cpu-operator-benchmark
       runs_on: ubuntu-24.04
       python_version: "3.12"
+      test_matrix: '[{"name":"bench","test_files":""}]'
       run_cpu_benchmarks: true
       cpu_benchmark_suite: ${{ inputs.test_mode || 'short' }}
       enforce_benchmark_floor: ${{ inputs.enforce_floor == true }}
