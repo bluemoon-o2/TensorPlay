@@ -34,16 +34,26 @@ template <> struct Acc<BFloat16> { using type = float; };
 
 template <typename M> inline M sig(M x) { return M(1) / (M(1) + std::exp(-x)); }
 
+inline Tensor ensure_contiguous(const Tensor& t) {
+    return t.is_contiguous() ? t : t.contiguous();
+}
+
 // --- forward cells (used by rnn_impl) ---------------------------------------
 
 // LSTM: ig/hg are (N,4H) with b_ih/b_hh already folded in by the caller.
 template <typename T>
-inline std::tuple<Tensor, Tensor> lstm_cell(const Tensor& ig, const Tensor& hg,
-                                            const Tensor& cx) {
+inline std::tuple<Tensor, Tensor> lstm_cell(const Tensor& ig_in, const Tensor& hg_in,
+                                            const Tensor& cx_in) {
     using M = typename Acc<T>::type;
+    TP_CHECK(ig_in.device().is_cpu() && hg_in.device().is_cpu() && cx_in.device().is_cpu(),
+             "rnn_cpu::lstm_cell requires CPU tensors");
+    const Tensor ig = ensure_contiguous(ig_in);
+    const Tensor hg = ensure_contiguous(hg_in);
+    const Tensor cx = ensure_contiguous(cx_in);
     const int64_t N = ig.size(0), H = ig.size(1) / 4;
     Tensor hy = Tensor::empty({N, H}, ig.dtype(), ig.device());
     Tensor cy = Tensor::empty({N, H}, ig.dtype(), ig.device());
+    if (N == 0 || H == 0) return {hy, cy};
     const T* igp = ig.data_ptr<T>();
     const T* hgp = hg.data_ptr<T>();
     const T* cxp = cx.data_ptr<T>();
@@ -67,15 +77,23 @@ inline std::tuple<Tensor, Tensor> lstm_cell(const Tensor& ig, const Tensor& hg,
 // GRU: ig is (N,3H) with b_ih folded in; hg is (N,3H) WITHOUT b_hh (caller
 // adds the three b_hh segments per-gate, reproduced here).
 template <typename T>
-inline Tensor gru_cell(const Tensor& ig, const Tensor& hg, const Tensor& hx,
-                       const Tensor& b_hh) {
+inline Tensor gru_cell(const Tensor& ig_in, const Tensor& hg_in, const Tensor& hx_in,
+                       const Tensor& b_hh_in) {
     using M = typename Acc<T>::type;
+    TP_CHECK(ig_in.device().is_cpu() && hg_in.device().is_cpu() && hx_in.device().is_cpu(),
+             "rnn_cpu::gru_cell requires CPU tensors");
+    const Tensor ig = ensure_contiguous(ig_in);
+    const Tensor hg = ensure_contiguous(hg_in);
+    const Tensor hx = ensure_contiguous(hx_in);
+    const bool has_b = b_hh_in.defined() && b_hh_in.numel() > 0;
+    const Tensor b_hh = has_b ? ensure_contiguous(b_hh_in) : Tensor();
     const int64_t N = ig.size(0), H = ig.size(1) / 3;
     Tensor hy = Tensor::empty({N, H}, ig.dtype(), ig.device());
+    if (N == 0 || H == 0) return hy;
     const T* igp = ig.data_ptr<T>();
     const T* hgp = hg.data_ptr<T>();
     const T* hxp = hx.data_ptr<T>();
-    const T* bp = b_hh.defined() ? b_hh.data_ptr<T>() : nullptr;
+    const T* bp = has_b ? b_hh.data_ptr<T>() : nullptr;
     T* hyp = hy.data_ptr<T>();
     parallel::parallel_for(0, N * H, parallel::GRAIN_SIZE, [&](int64_t b, int64_t e) {
         for (int64_t li = b; li < e; ++li) {
@@ -99,12 +117,18 @@ inline Tensor gru_cell(const Tensor& ig, const Tensor& hg, const Tensor& hx,
 // LSTM replay: returns (hy, cy, gates) with gates=(N,4H)=[i,f,g,o].
 template <typename T>
 inline std::tuple<Tensor, Tensor, Tensor> lstm_cell_replay(
-        const Tensor& ig, const Tensor& hg, const Tensor& cx) {
+        const Tensor& ig_in, const Tensor& hg_in, const Tensor& cx_in) {
     using M = typename Acc<T>::type;
+    TP_CHECK(ig_in.device().is_cpu() && hg_in.device().is_cpu() && cx_in.device().is_cpu(),
+             "rnn_cpu::lstm_cell_replay requires CPU tensors");
+    const Tensor ig = ensure_contiguous(ig_in);
+    const Tensor hg = ensure_contiguous(hg_in);
+    const Tensor cx = ensure_contiguous(cx_in);
     const int64_t N = ig.size(0), H = ig.size(1) / 4;
     Tensor hy = Tensor::empty({N, H}, ig.dtype(), ig.device());
     Tensor cy = Tensor::empty({N, H}, ig.dtype(), ig.device());
     Tensor gates = Tensor::empty({N, 4 * H}, ig.dtype(), ig.device());
+    if (N == 0 || H == 0) return {hy, cy, gates};
     const T* igp = ig.data_ptr<T>();
     const T* hgp = hg.data_ptr<T>();
     const T* cxp = cx.data_ptr<T>();
@@ -133,16 +157,25 @@ inline std::tuple<Tensor, Tensor, Tensor> lstm_cell_replay(
 // GRU replay: returns (hy, gates, hn_lin) with gates=(N,3H)=[r,z,n].
 template <typename T>
 inline std::tuple<Tensor, Tensor, Tensor> gru_cell_replay(
-        const Tensor& ig, const Tensor& hg, const Tensor& hx, const Tensor& b_hh) {
+        const Tensor& ig_in, const Tensor& hg_in, const Tensor& hx_in,
+        const Tensor& b_hh_in) {
     using M = typename Acc<T>::type;
+    TP_CHECK(ig_in.device().is_cpu() && hg_in.device().is_cpu() && hx_in.device().is_cpu(),
+             "rnn_cpu::gru_cell_replay requires CPU tensors");
+    const Tensor ig = ensure_contiguous(ig_in);
+    const Tensor hg = ensure_contiguous(hg_in);
+    const Tensor hx = ensure_contiguous(hx_in);
+    const bool has_b = b_hh_in.defined() && b_hh_in.numel() > 0;
+    const Tensor b_hh = has_b ? ensure_contiguous(b_hh_in) : Tensor();
     const int64_t N = ig.size(0), H = ig.size(1) / 3;
     Tensor hy = Tensor::empty({N, H}, ig.dtype(), ig.device());
     Tensor gates = Tensor::empty({N, 3 * H}, ig.dtype(), ig.device());
     Tensor hn_lin = Tensor::empty({N, H}, ig.dtype(), ig.device());
+    if (N == 0 || H == 0) return {hy, gates, hn_lin};
     const T* igp = ig.data_ptr<T>();
     const T* hgp = hg.data_ptr<T>();
     const T* hxp = hx.data_ptr<T>();
-    const T* bp = b_hh.defined() ? b_hh.data_ptr<T>() : nullptr;
+    const T* bp = has_b ? b_hh.data_ptr<T>() : nullptr;
     T* hyp = hy.data_ptr<T>();
     T* gp = gates.data_ptr<T>();
     T* hnp = hn_lin.data_ptr<T>();
@@ -173,12 +206,22 @@ inline std::tuple<Tensor, Tensor, Tensor> gru_cell_replay(
 // Matches RNNBackward.h decomposed sweep / CUDA lstm_cell_backward_kernel.
 template <typename T>
 inline std::tuple<Tensor, Tensor> lstm_cell_backward(
-        const Tensor& dh, const Tensor& dc_in, const Tensor& c,
-        const Tensor& c_prev, const Tensor& gates) {
+        const Tensor& dh_in, const Tensor& dc_in_raw, const Tensor& c_in,
+        const Tensor& c_prev_in, const Tensor& gates_in) {
     using M = typename Acc<T>::type;
+    TP_CHECK(dh_in.device().is_cpu() && dc_in_raw.device().is_cpu() &&
+                 c_in.device().is_cpu() && c_prev_in.device().is_cpu() &&
+                 gates_in.device().is_cpu(),
+             "rnn_cpu::lstm_cell_backward requires CPU tensors");
+    const Tensor dh = ensure_contiguous(dh_in);
+    const Tensor dc_in = ensure_contiguous(dc_in_raw);
+    const Tensor c = ensure_contiguous(c_in);
+    const Tensor c_prev = ensure_contiguous(c_prev_in);
+    const Tensor gates = ensure_contiguous(gates_in);
     const int64_t N = dh.size(0), H = dh.size(1);
     Tensor dpre = Tensor::empty({N, 4 * H}, dh.dtype(), dh.device());
     Tensor dc_next = Tensor::empty({N, H}, dh.dtype(), dh.device());
+    if (N == 0 || H == 0) return {dpre, dc_next};
     const T* dhp = dh.data_ptr<T>();
     const T* dcp = dc_in.data_ptr<T>();
     const T* cp = c.data_ptr<T>();
@@ -217,13 +260,21 @@ inline std::tuple<Tensor, Tensor> lstm_cell_backward(
 // Matches RNNBackward.h decomposed sweep / CUDA gru_cell_backward_kernel.
 template <typename T>
 inline std::tuple<Tensor, Tensor, Tensor> gru_cell_backward(
-        const Tensor& dh, const Tensor& h_prev, const Tensor& gates,
-        const Tensor& hn_lin) {
+        const Tensor& dh_in, const Tensor& h_prev_in, const Tensor& gates_in,
+        const Tensor& hn_lin_in) {
     using M = typename Acc<T>::type;
+    TP_CHECK(dh_in.device().is_cpu() && h_prev_in.device().is_cpu() &&
+                 gates_in.device().is_cpu() && hn_lin_in.device().is_cpu(),
+             "rnn_cpu::gru_cell_backward requires CPU tensors");
+    const Tensor dh = ensure_contiguous(dh_in);
+    const Tensor h_prev = ensure_contiguous(h_prev_in);
+    const Tensor gates = ensure_contiguous(gates_in);
+    const Tensor hn_lin = ensure_contiguous(hn_lin_in);
     const int64_t N = dh.size(0), H = dh.size(1);
     Tensor dpre = Tensor::empty({N, 3 * H}, dh.dtype(), dh.device());
     Tensor dhid = Tensor::empty({N, 3 * H}, dh.dtype(), dh.device());
     Tensor ghx = Tensor::empty({N, H}, dh.dtype(), dh.device());
+    if (N == 0 || H == 0) return {dpre, dhid, ghx};
     const T* dhp = dh.data_ptr<T>();
     const T* hpp = h_prev.data_ptr<T>();
     const T* gp = gates.data_ptr<T>();

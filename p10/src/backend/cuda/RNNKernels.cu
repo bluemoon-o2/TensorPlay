@@ -258,13 +258,16 @@ __global__ void gru_cell_backward_kernel(
 
 inline Tensor cont(const Tensor& t) { return t.is_contiguous() ? t : t.contiguous(); }
 
-// AT_DISPATCH_FLOATING_TYPES_AND2(kHalf, kBFloat16) equivalent).
-#define TP_RNN_DISPATCH(FN)                                             \
-    switch (dtype) {                                                    \
-        case DType::Float64: FN(double{}); break;                       \
-        case DType::Float16: FN(tensorplay::Half{}); break;             \
-        case DType::BFloat16: FN(tensorplay::BFloat16{}); break;        \
-        default: FN(float{}); break;                                    \
+// Dispatch across supported floating-point element types.
+#define TP_RNN_DISPATCH(FN)                                                    \
+    switch (dtype) {                                                           \
+        case DType::Float32: FN(float{}); break;                               \
+        case DType::Float64: FN(double{}); break;                              \
+        case DType::Float16: FN(tensorplay::Half{}); break;                    \
+        case DType::BFloat16: FN(tensorplay::BFloat16{}); break;               \
+        default:                                                               \
+            TP_THROW(NotImplementedError,                                      \
+                     "CUDA RNN kernels support Float16/BFloat16/Float32/Float64 only"); \
     }
 
 } // namespace
@@ -272,6 +275,7 @@ inline Tensor cont(const Tensor& t) { return t.is_contiguous() ? t : t.contiguou
 std::tuple<Tensor, Tensor, Tensor> fused_lstm_cell(
         const Tensor& input_gates, const Tensor& hidden_gates,
         const Tensor& cx, const Tensor& input_bias, const Tensor& hidden_bias) {
+    CUDAGuard device_guard(cx.device());
     const DType dtype = input_gates.dtype();
     Tensor ig = cont(input_gates);
     Tensor hg = cont(hidden_gates);
@@ -288,13 +292,14 @@ std::tuple<Tensor, Tensor, Tensor> fused_lstm_cell(
     Tensor hy = Tensor::empty({N, H}, dtype, c.device());
     Tensor cy = Tensor::empty_like(hy, DType::Undefined, hy.device());
     Tensor workspace = Tensor::empty({N, 4 * H}, dtype, c.device());
+    if (total == 0) return {hy, cy, workspace};
 
     auto launch = [&](auto tag) -> void {
         using T = decltype(tag);
         const T* b1p = has_bias ? b1.data_ptr<T>() : nullptr;
         const T* b2p = has_bias ? b2.data_ptr<T>() : nullptr;
         lstm_cell_forward_kernel<T><<<make_grid(total), kThreads, 0,
-                                     getCurrentCUDAStream().stream()>>>(
+                                     getCurrentCUDAStream(c.device().index()).stream()>>>(
             total, H, ig.data_ptr<T>(), hg.data_ptr<T>(), b1p, b2p,
             c.data_ptr<T>(), hy.data_ptr<T>(), cy.data_ptr<T>(),
             workspace.data_ptr<T>());
@@ -307,6 +312,7 @@ std::tuple<Tensor, Tensor, Tensor> fused_lstm_cell(
 std::tuple<Tensor, Tensor> fused_gru_cell(
         const Tensor& input_gates, const Tensor& hidden_gates,
         const Tensor& hx, const Tensor& input_bias, const Tensor& hidden_bias) {
+    CUDAGuard device_guard(hx.device());
     const DType dtype = input_gates.dtype();
     Tensor ig = cont(input_gates);
     Tensor hg = cont(hidden_gates);
@@ -322,13 +328,14 @@ std::tuple<Tensor, Tensor> fused_gru_cell(
 
     Tensor hy = Tensor::empty_like(h, DType::Undefined, h.device());
     Tensor workspace = Tensor::empty({N, 5 * H}, dtype, h.device());
+    if (total == 0) return {hy, workspace};
 
     auto launch = [&](auto tag) -> void {
         using T = decltype(tag);
         const T* b1p = has_bias ? b1.data_ptr<T>() : nullptr;
         const T* b2p = has_bias ? b2.data_ptr<T>() : nullptr;
         gru_cell_forward_kernel<T><<<make_grid(total), kThreads, 0,
-                                    getCurrentCUDAStream().stream()>>>(
+                                    getCurrentCUDAStream(h.device().index()).stream()>>>(
             total, H, ig.data_ptr<T>(), hg.data_ptr<T>(), b1p, b2p,
             h.data_ptr<T>(), hy.data_ptr<T>(), workspace.data_ptr<T>());
         CUDA_CHECK(cudaGetLastError());
@@ -340,17 +347,14 @@ std::tuple<Tensor, Tensor> fused_gru_cell(
 std::tuple<Tensor, Tensor, Tensor> fused_lstm_cell_backward_impl(
         const Tensor& grad_hy, const Tensor& grad_cy,
         const Tensor& cx, const Tensor& cy, const Tensor& workspace) {
+    CUDAGuard device_guard(workspace.device());
     const DType dtype = workspace.dtype();
-    const bool has_hy = grad_hy.numel() > 0;
-    const bool has_cy = grad_cy.numel() > 0;
-    if (!has_hy && !has_cy) {
+    if (!grad_hy.defined() && !grad_cy.defined()) {
         TP_THROW(RuntimeError, "lstm cell backward: both gradients undefined");
     }
     Tensor c = cont(cx);
     Tensor y = cont(cy);
     Tensor ws = cont(workspace);
-    Tensor gh = has_hy ? cont(grad_hy) : Tensor();
-    Tensor gc = has_cy ? cont(grad_cy) : Tensor();
 
     const int64_t N = c.size(0);
     const int64_t H = c.size(1);
@@ -358,13 +362,25 @@ std::tuple<Tensor, Tensor, Tensor> fused_lstm_cell_backward_impl(
 
     Tensor grad_gates = Tensor::empty_like(ws, DType::Undefined, ws.device());
     Tensor grad_cx_out = Tensor::empty_like(c, DType::Undefined, c.device());
+    if (total == 0) {
+        Tensor zero;
+        return {grad_gates, grad_cx_out, zero};
+    }
+
+    const bool has_hy = grad_hy.defined() && grad_hy.numel() > 0;
+    const bool has_cy = grad_cy.defined() && grad_cy.numel() > 0;
+    if (!has_hy && !has_cy) {
+        TP_THROW(RuntimeError, "lstm cell backward: both gradients empty");
+    }
+    Tensor gh = has_hy ? cont(grad_hy) : Tensor();
+    Tensor gc = has_cy ? cont(grad_cy) : Tensor();
 
     auto launch = [&](auto tag) -> void {
         using T = decltype(tag);
         const T* ghp = has_hy ? gh.data_ptr<T>() : nullptr;
         const T* gcp = has_cy ? gc.data_ptr<T>() : nullptr;
         lstm_cell_backward_kernel<T><<<make_grid(total), kThreads, 0,
-                                      getCurrentCUDAStream().stream()>>>(
+                                      getCurrentCUDAStream(ws.device().index()).stream()>>>(
             total, H, ghp, gcp, c.data_ptr<T>(), y.data_ptr<T>(),
             ws.data_ptr<T>(), grad_gates.data_ptr<T>(),
             grad_cx_out.data_ptr<T>());
@@ -378,6 +394,7 @@ std::tuple<Tensor, Tensor, Tensor> fused_lstm_cell_backward_impl(
 
 std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> fused_gru_cell_backward(
         const Tensor& grad_hy, const Tensor& workspace) {
+    CUDAGuard device_guard(workspace.device());
     const DType dtype = workspace.dtype();
     Tensor gh = cont(grad_hy);
     Tensor ws = cont(workspace);
@@ -389,11 +406,15 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> fused_gru_cell_backward(
     Tensor grad_ig = Tensor::empty({N, 3 * H}, dtype, ws.device());
     Tensor grad_hg = Tensor::empty({N, 3 * H}, dtype, ws.device());
     Tensor grad_hx = Tensor::empty_like(gh, DType::Undefined, gh.device());
+    if (total == 0) {
+        Tensor zero;
+        return {grad_ig, grad_hg, grad_hx, zero, zero};
+    }
 
     auto launch = [&](auto tag) -> void {
         using T = decltype(tag);
         gru_cell_backward_kernel<T><<<make_grid(total), kThreads, 0,
-                                     getCurrentCUDAStream().stream()>>>(
+                                     getCurrentCUDAStream(ws.device().index()).stream()>>>(
             total, H, gh.data_ptr<T>(), ws.data_ptr<T>(),
             grad_ig.data_ptr<T>(), grad_hg.data_ptr<T>(),
             grad_hx.data_ptr<T>());
@@ -439,6 +460,7 @@ static std::tuple<Tensor, Tensor, Tensor> rnn_cuda_impl(
     const std::vector<Tensor>& params, bool has_biases, int64_t num_layers,
     bool bidirectional, bool batch_first,
     double dropout_p, bool training) {
+    CUDAGuard device_guard(input.device());
     RnnForwardNoGrad no_grad_guard;
     using tensorplay::cuda::rnn::fused_gru_cell;
     using tensorplay::cuda::rnn::fused_lstm_cell;
@@ -452,6 +474,15 @@ static std::tuple<Tensor, Tensor, Tensor> rnn_cuda_impl(
     const int64_t dirs = bidirectional ? 2 : 1;
     const int64_t H = hx[0].size(-1);
     const DType dt = x.dtype();
+
+    if (T == 0 || N == 0) {
+        std::vector<int64_t> out_shape = batch_first
+            ? std::vector<int64_t>{N, T, H * dirs}
+            : std::vector<int64_t>{T, N, H * dirs};
+        return {Tensor::empty(out_shape, dt, x.device()),
+                hx[0].clone(),
+                kind == 0 ? hx[1].clone() : Tensor()};
+    }
 
     Tensor hn_out = Tensor::zeros({L * dirs, N, H}, hx[0].dtype(), x.device());
     Tensor cn_out = kind == 0
@@ -479,15 +510,15 @@ static std::tuple<Tensor, Tensor, Tensor> rnn_cuda_impl(
             if (has_biases) {
                 b_ih = param_at();
                 b_hh = param_at();
-                if (!(b_ih.numel() > 0)) b_ih = Tensor();
-                if (!(b_hh.numel() > 0)) b_hh = Tensor();
+                if (!b_ih.defined() || b_ih.numel() == 0) b_ih = Tensor();
+                if (!b_hh.defined() || b_hh.numel() == 0) b_hh = Tensor();
             }
 
             // Input-side gates for the whole sequence in one GEMM:
             // (T*N, feat) @ (feat, G)^T -> (T*N, G).
             Tensor x2d = x.reshape({T * N, x.size(2)});
             Tensor in_gates = x2d.mm(w_ih.t());
-            if (b_ih.numel() > 0) in_gates = in_gates + b_ih;
+            if (b_ih.defined() && b_ih.numel() > 0) in_gates = in_gates + b_ih;
             const int64_t G = in_gates.size(1);
 
             Tensor dir_out = Tensor::zeros({T, N, H}, dt, x.device());
@@ -495,7 +526,7 @@ static std::tuple<Tensor, Tensor, Tensor> rnn_cuda_impl(
                 const int64_t tt = dir == 0 ? t : (T - 1 - t);
                 Tensor ig_row = in_gates.narrow(0, tt * N, N);
                 Tensor hg_row = h.mm(w_hh.t());
-                if (b_hh.numel() > 0) hg_row = hg_row + b_hh;
+                if (b_hh.defined() && b_hh.numel() > 0) hg_row = hg_row + b_hh;
 
                 if (kind == 0) {
                     auto r = fused_lstm_cell(ig_row, hg_row, c, Tensor(), Tensor());

@@ -22,6 +22,10 @@ namespace tpx {
 
 namespace rnn_bwd_detail {
 
+inline Tensor ensure_contiguous_op(const Tensor& t) {
+    return t.is_contiguous() ? t : ops::contiguous(t);
+}
+
 inline Tensor narrow_gate(const Tensor& gates, int64_t off, int64_t h) {
     return ops::narrow(gates, 1, off, h);
 }
@@ -57,11 +61,12 @@ inline std::vector<LayerReplay> replay(
         bool bidirectional, int64_t T, int64_t N) {
     const int64_t dirs = bidirectional ? 2 : 1;
     const int64_t H = hx[0].size(-1);
-    // Fused-cell replay fast path: only when the graph is not being recorded
-    // (create_graph=False -> GradMode disabled by the engine) and fp32/fp64.
-    // create_graph=True must keep the recordable decomposed ops below.
+    // Fused CPU cell replay fast path: only on CPU, when the graph is not
+    // being recorded (create_graph=False -> GradMode disabled by the engine),
+    // and fp32/fp64. Non-CPU devices and create_graph=True use the dispatched
+    // decomposed ops below.
     const DType rdt = x0.dtype();
-    const bool fused = !GradMode::is_enabled() &&
+    const bool fused = x0.device().is_cpu() && !GradMode::is_enabled() &&
                        (rdt == DType::Float32 || rdt == DType::Float64);
     std::vector<LayerReplay> layers;
     Tensor x = x0;
@@ -72,8 +77,8 @@ inline std::vector<LayerReplay> replay(
         for (int64_t dir = 0; dir < dirs; ++dir) {
             const int64_t si = layer * dirs + dir;
             DirReplay dr;
-            dr.h0 = ops::contiguous(ops::select(hx[0], 0, si));
-            dr.c0 = kind == 0 ? ops::contiguous(ops::select(hx[1], 0, si))
+            dr.h0 = ensure_contiguous_op(ops::select(hx[0], 0, si));
+            dr.c0 = kind == 0 ? ensure_contiguous_op(ops::select(hx[1], 0, si))
                               : Tensor();
             const Tensor& w_ih = params.at(ppi);
             const Tensor& w_hh = params.at(ppi + 1);
@@ -189,29 +194,48 @@ rnn_backward_impl(int kind, const Tensor& grad_y_in, const Tensor& grad_hy_in,
                   const std::vector<Tensor>& params, bool has_biases,
                   int64_t num_layers, bool bidirectional, bool batch_first) {
     using namespace rnn_bwd_detail;
-    Tensor x0 = batch_first ? ops::contiguous(ops::transpose(input, 0, 1))
-                            : ops::contiguous(input);
+    Tensor x0 = batch_first ? ensure_contiguous_op(ops::transpose(input, 0, 1))
+                            : ensure_contiguous_op(input);
     const int64_t T = x0.size(0), N = x0.size(1);
     const int64_t L = num_layers;
     const int64_t dirs = bidirectional ? 2 : 1;
     const int64_t H = hx[0].size(-1);
     const DType dt = input.dtype();
-    // Same fused gate as replay(): only when not recording (create_graph=False)
-    // and fp32/fp64.  Must match replay() so gates_hist layout is consistent.
-    const bool fused = !GradMode::is_enabled() &&
+    // Same fused CPU gate as replay(): only on CPU, when not recording
+    // (create_graph=False), and fp32/fp64. Must match replay() so gates_hist
+    // layout is consistent and CUDA tensors never enter CPU pointer kernels.
+    const bool fused = input.device().is_cpu() && !GradMode::is_enabled() &&
                        (dt == DType::Float32 || dt == DType::Float64);
 
+    if (T == 0 || N == 0) {
+        Tensor grad_input = ops::zeros_like(input);
+        std::vector<Tensor> hx_grads;
+        hx_grads.push_back(grad_hy_in.defined()
+            ? ensure_contiguous_op(grad_hy_in)
+            : ops::zeros({L * dirs, N, H}, dt, input.device()));
+        if (kind == 0) {
+            hx_grads.push_back(grad_cy_in.defined()
+                ? ensure_contiguous_op(grad_cy_in)
+                : ops::zeros({L * dirs, N, H}, dt, input.device()));
+        }
+        std::vector<Tensor> grad_params;
+        grad_params.reserve(params.size());
+        for (const auto& p : params) {
+            grad_params.push_back(ops::zeros_like(p));
+        }
+        return {grad_input, hx_grads, grad_params};
+    }
+
     Tensor grad_y = batch_first
-        ? ops::contiguous(ops::transpose(grad_y_in, 0, 1))
-        : ops::contiguous(grad_y_in);
+        ? ensure_contiguous_op(ops::transpose(grad_y_in, 0, 1))
+        : ensure_contiguous_op(grad_y_in);
 
 #ifdef USE_ONEDNN
-    // lstm fast path: fused oneDNN lstm_backward (one primitive per
-    // layer+direction).  Only when not recording a graph -- create_graph=True
-    // must keep the recordable decomposed sweep below so double-backward works.
-    // onednn_lstm_backward itself gates on fp32 + oneDNN availability and
-    // returns nullopt to fall through to the replay path.
-    if (kind == 0 && !GradMode::is_enabled()) {
+    // CPU lstm fast path: fused oneDNN lstm_backward (one primitive per
+    // layer+direction). Only on CPU and when not recording a graph --
+    // create_graph=True must keep the recordable decomposed sweep below so
+    // double-backward works.
+    if (kind == 0 && input.device().is_cpu() && !GradMode::is_enabled()) {
         if (auto r = ::tensorplay::cpu::onednn_lstm_backward(grad_y_in, grad_hy_in, grad_cy_in,
                                                input, hx, params, has_biases,
                                                num_layers, bidirectional,
@@ -251,10 +275,10 @@ rnn_backward_impl(int kind, const Tensor& grad_y_in, const Tensor& grad_hy_in,
                 : ops::narrow(grad_cur, 2, dir * H, H);
 
             Tensor dh_next = grad_hy_in.defined()
-                ? ops::select(grad_hy_in, 0, si)
+                ? ensure_contiguous_op(ops::select(grad_hy_in, 0, si))
                 : ops::zeros({N, H}, dt, input.device());
             Tensor dc_next = (kind == 0 && grad_cy_in.defined())
-                ? ops::select(grad_cy_in, 0, si)
+                ? ensure_contiguous_op(ops::select(grad_cy_in, 0, si))
                 : ops::zeros({N, H}, dt, input.device());
 
             const Tensor w_hh_t = ops::t(w_hh);
@@ -365,7 +389,7 @@ rnn_backward_impl(int kind, const Tensor& grad_y_in, const Tensor& grad_hy_in,
     }
 
     Tensor grad_input = batch_first
-        ? ops::contiguous(ops::transpose(grad_cur, 0, 1))
+        ? ensure_contiguous_op(ops::transpose(grad_cur, 0, 1))
         : grad_cur;
     Tensor grad_hx = ops::stack(grad_hx_list, 0);
     std::vector<Tensor> hx_grads{grad_hx};
