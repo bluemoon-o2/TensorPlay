@@ -1,9 +1,8 @@
 r"""Recurrent modules: RNN, LSTM, GRU and their single-step cells.
 
-The recurrence kernels are Python ports of the CPU cell functors and the
-``LSTMCell``, ``GRUCell``, ``FullLayer``, ``FullBidirectionalLayer``,
-``PackedLayer``, ``ReversedPackedLayer``, ``apply_layer_stack``), including
-the one-GEMM input pre-computation the CPU path performs per layer.  The
+Implements stacked unidirectional and bidirectional RNN, LSTM, and GRU layers
+over dense and packed sequences using batched input pre-projection GEMMs,
+fused gate activations, and native CPU fused kernels when eligible.
 """
 
 import math
@@ -130,7 +129,160 @@ def _hidden_as_output(hidden):
 # ---------------------------------------------------------------------------
 
 
+def _is_eager_tensor(tensor) -> bool:
+    return type(tensor) in (Tensor, Parameter)
+
+
+def _is_cuda_tensor(tensor) -> bool:
+    return (
+        _is_eager_tensor(tensor)
+        and getattr(tensor, "device", None) is not None
+        and tensor.device.type == "cuda"
+    )
+
+
+def _combine_biases(b_ih, b_hh):
+    if b_ih is not None and b_hh is not None:
+        return b_ih + b_hh
+    return b_ih if b_ih is not None else b_hh
+
+
+def _can_use_native_cpu_lstm(
+    input,
+    hx,
+    flat_weights,
+    has_biases: bool,
+    num_layers: int,
+    dropout_p: float,
+    train: bool,
+    batch_first: bool,
+    has_projections: bool,
+) -> bool:
+    """Check whether the native fused CPU LSTM kernel is exact and eligible."""
+    if has_projections or not has_biases:
+        return False
+    if _any_autocast_enabled():
+        return False
+    # Keep active dispatch modes (such as FlopCounterMode) on the decomposed
+    # matmul/linear path so mode hooks observe the individual op dispatches.
+    len_modes = getattr(getattr(tp, "_C", None), "_len_dispatch_mode", None)
+    if callable(len_modes) and len_modes() > 0:
+        return False
+    try:
+        from tensorplay.utils._dispatch import is_in_tensorplay_dispatch_mode
+
+        if is_in_tensorplay_dispatch_mode():
+            return False
+    except Exception:
+        pass
+    if dropout_p != 0.0 and train and num_layers > 1:
+        return False
+    if not _is_eager_tensor(input) or input.device.type != "cpu":
+        return False
+    if input.dtype != tp.float32:
+        return False
+    seq_len = input.size(1) if batch_first else input.size(0)
+    batch_size = input.size(0) if batch_first else input.size(1)
+    hidden_size = hx[1].size(2)
+    # Weight-layout packing in the fused CPU kernel only pays off once the
+    # sequence-batch-hidden work exceeds the packing/dispatch overhead.
+    if seq_len <= 0 or hidden_size < 16 or seq_len * batch_size * hidden_size < 4096:
+        return False
+    if not _is_eager_tensor(hx[0]) or not _is_eager_tensor(hx[1]):
+        return False
+    return all(_is_eager_tensor(w) for w in flat_weights)
+
+
 def _layer_scan(step_inputs, hidden, params, cell, pre_compute_input):
+    w_ih, w_hh, b_ih, b_hh, w_hr = params
+    if pre_compute_input:
+        use_addmm = bool(step_inputs) and _is_cuda_tensor(step_inputs[0])
+        w_hh_t = w_hh.t() if use_addmm else None
+        if cell is _lstm_cell:
+            hx, cx = hidden
+            H = cx.size(1)
+            w_hr_t = w_hr.t() if w_hr is not None else None
+            step_outputs = []
+            if use_addmm:
+                for inp in step_inputs:
+                    gates = tp.addmm(inp, hx, w_hh_t)
+                    if_gates = gates.narrow(1, 0, 2 * H).sigmoid()
+                    cx = (
+                        if_gates.narrow(1, H, H) * cx
+                        + if_gates.narrow(1, 0, H) * gates.narrow(1, 2 * H, H).tanh()
+                    )
+                    hx = gates.narrow(1, 3 * H, H).sigmoid() * cx.tanh()
+                    if w_hr_t is not None:
+                        hx = hx.matmul(w_hr_t)
+                    step_outputs.append(hx)
+            else:
+                for inp in step_inputs:
+                    gates = F.linear(hx, w_hh) + inp
+                    if_gates = gates.narrow(1, 0, 2 * H).sigmoid()
+                    cx = (
+                        if_gates.narrow(1, H, H) * cx
+                        + if_gates.narrow(1, 0, H) * gates.narrow(1, 2 * H, H).tanh()
+                    )
+                    hx = gates.narrow(1, 3 * H, H).sigmoid() * cx.tanh()
+                    if w_hr_t is not None:
+                        hx = hx.matmul(w_hr_t)
+                    step_outputs.append(hx)
+            return step_outputs, (hx, cx)
+        if cell is _gru_cell:
+            H = hidden.size(1)
+            step_outputs = []
+            if use_addmm:
+                for inp in step_inputs:
+                    hgates = (
+                        tp.addmm(b_hh, hidden, w_hh_t)
+                        if b_hh is not None
+                        else hidden.matmul(w_hh_t)
+                    )
+                    rz = (
+                        hgates.narrow(1, 0, 2 * H) + inp.narrow(1, 0, 2 * H)
+                    ).sigmoid()
+                    new_gate = (
+                        inp.narrow(1, 2 * H, H)
+                        + hgates.narrow(1, 2 * H, H) * rz.narrow(1, 0, H)
+                    ).tanh()
+                    hidden = (hidden - new_gate) * rz.narrow(1, H, H) + new_gate
+                    step_outputs.append(hidden)
+            else:
+                for inp in step_inputs:
+                    hgates = F.linear(hidden, w_hh, b_hh)
+                    rz = (
+                        hgates.narrow(1, 0, 2 * H) + inp.narrow(1, 0, 2 * H)
+                    ).sigmoid()
+                    new_gate = (
+                        inp.narrow(1, 2 * H, H)
+                        + hgates.narrow(1, 2 * H, H) * rz.narrow(1, 0, H)
+                    ).tanh()
+                    hidden = (hidden - new_gate) * rz.narrow(1, H, H) + new_gate
+                    step_outputs.append(hidden)
+            return step_outputs, hidden
+        if cell is _rnn_tanh_cell:
+            step_outputs = []
+            if use_addmm:
+                for inp in step_inputs:
+                    hidden = tp.addmm(inp, hidden, w_hh_t).tanh()
+                    step_outputs.append(hidden)
+            else:
+                for inp in step_inputs:
+                    hidden = (F.linear(hidden, w_hh) + inp).tanh()
+                    step_outputs.append(hidden)
+            return step_outputs, hidden
+        if cell is _rnn_relu_cell:
+            step_outputs = []
+            if use_addmm:
+                for inp in step_inputs:
+                    hidden = tp.addmm(inp, hidden, w_hh_t).relu()
+                    step_outputs.append(hidden)
+            else:
+                for inp in step_inputs:
+                    hidden = (F.linear(hidden, w_hh) + inp).relu()
+                    step_outputs.append(hidden)
+            return step_outputs, hidden
+
     step_outputs = []
     for inp in step_inputs:
         hidden = cell(inp, hidden, params, pre_compute_input)
@@ -138,12 +290,75 @@ def _layer_scan(step_inputs, hidden, params, cell, pre_compute_input):
     return step_outputs, hidden
 
 
+def _precompute_bias(params, cell):
+    """Bias for the batched input projection (fuses b_ih + b_hh when valid)."""
+    if cell in (_lstm_cell, _rnn_tanh_cell, _rnn_relu_cell):
+        return _combine_biases(params[2], params[3])
+    return params[2]
+
+
+def _step_fast(step_input, hidden, params, cell, w_hh_t, w_hr_t, use_addmm):
+    """Execute one pre-projected recurrence step with hoisted weight views."""
+    w_ih, w_hh, b_ih, b_hh, w_hr = params
+    if cell is _lstm_cell:
+        hx, cx = hidden
+        H = cx.size(1)
+        gates = (
+            tp.addmm(step_input, hx, w_hh_t)
+            if use_addmm
+            else F.linear(hx, w_hh) + step_input
+        )
+        if_gates = gates.narrow(1, 0, 2 * H).sigmoid()
+        cy = (
+            if_gates.narrow(1, H, H) * cx
+            + if_gates.narrow(1, 0, H) * gates.narrow(1, 2 * H, H).tanh()
+        )
+        hy = gates.narrow(1, 3 * H, H).sigmoid() * cy.tanh()
+        if w_hr_t is not None:
+            hy = hy.matmul(w_hr_t)
+        return hy, cy
+    if cell is _gru_cell:
+        H = hidden.size(1)
+        if use_addmm:
+            hgates = (
+                tp.addmm(b_hh, hidden, w_hh_t)
+                if b_hh is not None
+                else hidden.matmul(w_hh_t)
+            )
+        else:
+            hgates = F.linear(hidden, w_hh, b_hh)
+        rz = (
+            hgates.narrow(1, 0, 2 * H) + step_input.narrow(1, 0, 2 * H)
+        ).sigmoid()
+        new_gate = (
+            step_input.narrow(1, 2 * H, H)
+            + hgates.narrow(1, 2 * H, H) * rz.narrow(1, 0, H)
+        ).tanh()
+        return (hidden - new_gate) * rz.narrow(1, H, H) + new_gate
+    if cell is _rnn_tanh_cell:
+        pre = (
+            tp.addmm(step_input, hidden, w_hh_t)
+            if use_addmm
+            else F.linear(hidden, w_hh) + step_input
+        )
+        return pre.tanh()
+    if cell is _rnn_relu_cell:
+        pre = (
+            tp.addmm(step_input, hidden, w_hh_t)
+            if use_addmm
+            else F.linear(hidden, w_hh) + step_input
+        )
+        return pre.relu()
+    return cell(step_input, hidden, params, True)
+
+
 def _full_layer(input, input_hidden, params, cell, pre_compute_input=True):
     # Pre-compute the input-to-hidden projection across all time steps in one
     # batched GEMM on both CPU and GPU to avoid T small matmul launches.
     if pre_compute_input:
-        input_w = F.linear(input, params[0], params[2])
-        # select views (not unbind) keep the autograd graph.
+        proj_bias = _precompute_bias(params, cell)
+        input_w = F.linear(input, params[0], proj_bias)
+        # select views keep the autograd graph intact on every backend.
         step_inputs = [input_w.select(0, i) for i in range(input_w.size(0))]
         step_outputs, final_hidden = _layer_scan(
             step_inputs, input_hidden, params, cell, True
@@ -162,17 +377,27 @@ def _full_bidirectional_layer(input, input_hidden, params_pair, cell, pre_comput
     fw_params, rev_params = params_pair
     fw_hidden, rev_hidden = input_hidden
     if pre_compute_input:
-        input_w = F.linear(input, fw_params[0], fw_params[2])
+        fw_bias = _precompute_bias(fw_params, cell)
+        rev_bias = _precompute_bias(rev_params, cell)
+        gate_dim = fw_params[0].size(0)
+        w_ih_bi = tp.cat([fw_params[0], rev_params[0]], 0)
+        b_ih_bi = (
+            tp.cat([fw_bias, rev_bias], 0)
+            if (fw_bias is not None and rev_bias is not None)
+            else None
+        )
+        input_w_bi = F.linear(input, w_ih_bi, b_ih_bi)
+        fw_input_w = input_w_bi.narrow(2, 0, gate_dim)
+        rev_input_w = input_w_bi.narrow(2, gate_dim, gate_dim)
+        seq_len = input_w_bi.size(0)
         fw_outputs, fw_hidden_out = _layer_scan(
-            [input_w.select(0, i) for i in range(input_w.size(0))],
+            [fw_input_w.select(0, i) for i in range(seq_len)],
             fw_hidden, fw_params, cell, True
         )
         if not fw_outputs:
             raise RuntimeError("Expected sequence length to be larger than 0 in RNN")
         fw_output = tp.stack(fw_outputs, 0)
-        input_w = F.linear(input, rev_params[0], rev_params[2])
-        rev_step_inputs = [input_w.select(0, i)
-                           for i in range(input_w.size(0))][::-1]
+        rev_step_inputs = [rev_input_w.select(0, i) for i in range(seq_len - 1, -1, -1)]
         rev_outputs, rev_hidden_out = _layer_scan(
             rev_step_inputs, rev_hidden, rev_params, cell, True
         )
@@ -196,19 +421,35 @@ def _full_bidirectional_layer(input, input_hidden, params_pair, cell, pre_comput
     return output, (fw_hidden_out, rev_hidden_out)
 
 
-def _packed_layer(packed_input, input_hidden, params, cell, is_cpu):
-    data = packed_input.data
-    batch_sizes = packed_input.batch_sizes.tolist()
+def _packed_layer(
+    packed_input,
+    input_hidden,
+    params,
+    cell,
+    is_cpu,
+    batch_sizes_list=None,
+    precomputed_data=None,
+):
+    data = precomputed_data if precomputed_data is not None else packed_input.data
+    batch_sizes = (
+        batch_sizes_list
+        if batch_sizes_list is not None
+        else packed_input.batch_sizes.tolist()
+    )
     step_outputs = []
     hiddens = []
     input_offset = 0
     num_steps = len(batch_sizes)
     last_batch_size = batch_sizes[0]
 
-    pre_compute_input = False
-    if is_cpu:
-        data = F.linear(data, params[0], params[2])
+    pre_compute_input = precomputed_data is not None
+    if is_cpu and not pre_compute_input:
+        data = F.linear(data, params[0], _precompute_bias(params, cell))
         pre_compute_input = True
+
+    use_addmm = pre_compute_input and _is_cuda_tensor(data)
+    w_hh_t = params[1].t() if use_addmm else None
+    w_hr_t = params[4].t() if (pre_compute_input and params[4] is not None) else None
 
     # Batch sizes is a sequence of decreasing lengths, which are offsets
     # into a 1D list of inputs. At every step we slice out batch_size elements,
@@ -229,7 +470,12 @@ def _packed_layer(packed_input, input_hidden, params, cell, is_cpu):
             hidden = _hidden_slice(hidden, 0, last_batch_size - dec)
 
         last_batch_size = batch_size
-        hidden = cell(step_input, hidden, params, pre_compute_input)
+        if pre_compute_input:
+            hidden = _step_fast(
+                step_input, hidden, params, cell, w_hh_t, w_hr_t, use_addmm
+            )
+        else:
+            hidden = cell(step_input, hidden, params, False)
         step_outputs.append(_hidden_as_output(hidden))
     hiddens.append(hidden)
     hiddens.reverse()
@@ -238,18 +484,34 @@ def _packed_layer(packed_input, input_hidden, params, cell, is_cpu):
     return output, _hidden_cat(hiddens)
 
 
-def _reversed_packed_layer(packed_input, input_hidden, params, cell, is_cpu):
-    data = packed_input.data
-    batch_sizes = packed_input.batch_sizes.tolist()
+def _reversed_packed_layer(
+    packed_input,
+    input_hidden,
+    params,
+    cell,
+    is_cpu,
+    batch_sizes_list=None,
+    precomputed_data=None,
+):
+    data = precomputed_data if precomputed_data is not None else packed_input.data
+    batch_sizes = (
+        batch_sizes_list
+        if batch_sizes_list is not None
+        else packed_input.batch_sizes.tolist()
+    )
     step_outputs = []
     input_offset = data.size(0)
     num_steps = len(batch_sizes)
     last_batch_size = batch_sizes[num_steps - 1]
 
-    pre_compute_input = False
-    if is_cpu:
-        data = F.linear(data, params[0], params[2])
+    pre_compute_input = precomputed_data is not None
+    if is_cpu and not pre_compute_input:
+        data = F.linear(data, params[0], _precompute_bias(params, cell))
         pre_compute_input = True
+
+    use_addmm = pre_compute_input and _is_cuda_tensor(data)
+    w_hh_t = params[1].t() if use_addmm else None
+    w_hr_t = params[4].t() if (pre_compute_input and params[4] is not None) else None
 
     # Here the situation is similar to above, except we start out with the
     # smallest batch size (and a small set of hidden states we actually use),
@@ -266,18 +528,58 @@ def _reversed_packed_layer(packed_input, input_hidden, params, cell, is_cpu):
         step_input = data.narrow(0, input_offset - batch_size, batch_size)
         input_offset -= batch_size
         last_batch_size = batch_size
-        hidden = cell(step_input, hidden, params, pre_compute_input)
+        if pre_compute_input:
+            hidden = _step_fast(
+                step_input, hidden, params, cell, w_hh_t, w_hr_t, use_addmm
+            )
+        else:
+            hidden = cell(step_input, hidden, params, False)
         step_outputs.append(_hidden_as_output(hidden))
     step_outputs.reverse()
     output = PackedSequence(tp.cat(step_outputs, 0), packed_input.batch_sizes)
     return output, hidden
 
 
-def _packed_bidirectional_layer(packed_input, input_hidden, params_pair, cell, is_cpu):
+def _packed_bidirectional_layer(
+    packed_input, input_hidden, params_pair, cell, is_cpu, batch_sizes_list=None
+):
     fw_params, rev_params = params_pair
     fw_hidden, rev_hidden = input_hidden
-    fw_result = _packed_layer(packed_input, fw_hidden, fw_params, cell, is_cpu)
-    rev_result = _reversed_packed_layer(packed_input, rev_hidden, rev_params, cell, is_cpu)
+    if batch_sizes_list is None:
+        batch_sizes_list = packed_input.batch_sizes.tolist()
+    fw_pre = None
+    rev_pre = None
+    if is_cpu:
+        fw_bias = _precompute_bias(fw_params, cell)
+        rev_bias = _precompute_bias(rev_params, cell)
+        gate_dim = fw_params[0].size(0)
+        w_ih_bi = tp.cat([fw_params[0], rev_params[0]], 0)
+        b_ih_bi = (
+            tp.cat([fw_bias, rev_bias], 0)
+            if (fw_bias is not None and rev_bias is not None)
+            else None
+        )
+        data_bi = F.linear(packed_input.data, w_ih_bi, b_ih_bi)
+        fw_pre = data_bi.narrow(1, 0, gate_dim)
+        rev_pre = data_bi.narrow(1, gate_dim, gate_dim)
+    fw_result = _packed_layer(
+        packed_input,
+        fw_hidden,
+        fw_params,
+        cell,
+        is_cpu,
+        batch_sizes_list=batch_sizes_list,
+        precomputed_data=fw_pre,
+    )
+    rev_result = _reversed_packed_layer(
+        packed_input,
+        rev_hidden,
+        rev_params,
+        cell,
+        is_cpu,
+        batch_sizes_list=batch_sizes_list,
+        precomputed_data=rev_pre,
+    )
     output = PackedSequence(
         tp.cat([fw_result[0].data, rev_result[0].data], -1), packed_input.batch_sizes
     )
@@ -399,13 +701,21 @@ def _one_hidden_rnn_packed(cell, data, batch_sizes, hx, flat_weights, has_biases
     packed_input = PackedSequence(data, batch_sizes)
     _check_attributes(data, flat_weights, [hx])
     params = _gather_params(flat_weights, has_biases)
+    batch_sizes_list = batch_sizes.tolist()
     pre_compute_input = True
     if bidirectional:
         params = [(params[2 * i], params[2 * i + 1]) for i in range(num_layers)]
         hiddens = [(hx[2 * i], hx[2 * i + 1]) for i in range(num_layers)]
 
         def layer_fn(layer_input, hidden, param):
-            return _packed_bidirectional_layer(layer_input, hidden, param, cell, pre_compute_input)
+            return _packed_bidirectional_layer(
+                layer_input,
+                hidden,
+                param,
+                cell,
+                pre_compute_input,
+                batch_sizes_list=batch_sizes_list,
+            )
 
         layer_input, final_hidden = _apply_layer_stack(
             layer_fn, packed_input, hiddens, params, num_layers, dropout_p, train
@@ -417,7 +727,14 @@ def _one_hidden_rnn_packed(cell, data, batch_sizes, hx, flat_weights, has_biases
     else:
 
         def layer_fn(layer_input, hidden, param):
-            return _packed_layer(layer_input, hidden, param, cell, pre_compute_input)
+            return _packed_layer(
+                layer_input,
+                hidden,
+                param,
+                cell,
+                pre_compute_input,
+                batch_sizes_list=batch_sizes_list,
+            )
 
         layer_input, final_hidden = _apply_layer_stack(
             layer_fn, packed_input,
@@ -429,7 +746,7 @@ def _one_hidden_rnn_packed(cell, data, batch_sizes, hx, flat_weights, has_biases
 
 
 def _lstm_impl(cell, packed_input, hx, cx, params, num_layers, dropout_p, train,
-               bidirectional, is_cpu):
+               bidirectional, is_cpu, batch_sizes_list=None):
     # into per-layer pairs, run the stack, and stack hy/cy back.
     layer_hx = [hx.select(0, i) for i in range(hx.size(0))]
     layer_cx = [cx.select(0, i) for i in range(cx.size(0))]
@@ -442,7 +759,14 @@ def _lstm_impl(cell, packed_input, hx, cx, params, num_layers, dropout_p, train,
         if isinstance(packed_input, PackedSequence):
 
             def layer_fn(layer_input, hidden, param):
-                return _packed_bidirectional_layer(layer_input, hidden, param, cell, is_cpu)
+                return _packed_bidirectional_layer(
+                    layer_input,
+                    hidden,
+                    param,
+                    cell,
+                    is_cpu,
+                    batch_sizes_list=batch_sizes_list,
+                )
 
         else:
 
@@ -461,7 +785,14 @@ def _lstm_impl(cell, packed_input, hx, cx, params, num_layers, dropout_p, train,
         if isinstance(packed_input, PackedSequence):
 
             def layer_fn(layer_input, hidden, param):
-                return _packed_layer(layer_input, hidden, param, cell, is_cpu)
+                return _packed_layer(
+                    layer_input,
+                    hidden,
+                    param,
+                    cell,
+                    is_cpu,
+                    batch_sizes_list=batch_sizes_list,
+                )
 
         else:
 
@@ -482,9 +813,31 @@ def _lstm(input, hx, flat_weights, has_biases, num_layers, dropout_p, train,
     if len(hx) != 2:
         raise RuntimeError("lstm expects two hidden states")
     _check_attributes(input, flat_weights, hx)
-    input = input.transpose(0, 1) if batch_first else input
     # if cells are of different size, that means projections are used
     has_projections = hx[0].size(2) != hx[1].size(2)
+    if _can_use_native_cpu_lstm(
+        input,
+        hx,
+        flat_weights,
+        has_biases,
+        num_layers,
+        dropout_p,
+        train,
+        batch_first,
+        has_projections,
+    ):
+        return tp.lstm(
+            input,
+            [hx[0], hx[1]],
+            list(flat_weights),
+            has_biases,
+            num_layers,
+            float(dropout_p),
+            bool(train),
+            bool(bidirectional),
+            bool(batch_first),
+        )
+    input = input.transpose(0, 1) if batch_first else input
     params = _gather_params(flat_weights, has_biases, has_projections)
     output, hy, cy = _lstm_impl(
         _lstm_cell, input, hx[0], hx[1], params, num_layers, dropout_p, train,
@@ -504,9 +857,10 @@ def _lstm_packed(data, batch_sizes, hx, flat_weights, has_biases, num_layers,
     # if cells are of different size, that means projections are used
     has_projections = hx[0].size(2) != hx[1].size(2)
     params = _gather_params(flat_weights, has_biases, has_projections)
+    batch_sizes_list = batch_sizes.tolist()
     output, hy, cy = _lstm_impl(
         _lstm_cell, packed_input, hx[0], hx[1], params, num_layers, dropout_p,
-        train, bidirectional, True,
+        train, bidirectional, True, batch_sizes_list=batch_sizes_list,
     )
     return output.data, hy, cy
 

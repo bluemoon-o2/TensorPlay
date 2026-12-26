@@ -377,41 +377,81 @@ class ExportedProgram:
             verifier.check(self)
 
     def run_decompositions(self, decomp_table: Any = None) -> "ExportedProgram":
-        """Return a copied program after applying registered graph rewrites.
+        """Return a copied program after applying registered decompositions.
 
-        Entries map a graph target (a callable, a method name, or a target
-        string) to a builder invoked as ``builder(graph, node)``; the builder
-        creates the replacement nodes and returns the value users should
-        consume.  Nodes whose target has no entry are left untouched.
+        Entries may be either:
+        - Graph-level builders mapping a target (callable, method name, or
+          string) to ``builder(graph, node) -> Node``.
+        - Tensor-level decompositions (such as entries from
+          :func:`tensorplay._decomp.core_decompositions` or
+          :func:`tensorplay._decomp.get_decompositions`) mapping an operator
+          overload or callable to ``fn(*tensor_args, **tensor_kwargs)``.
+
+        When ``decomp_table`` is ``None``, :func:`default_decompositions` is
+        used (combining graph-level rewrites with the core decomposition
+        registry).  Nodes without an applicable entry are left untouched.
         """
 
-        if decomp_table is None:
+        is_default_table = decomp_table is None
+        if is_default_table:
             decomp_table = default_decompositions()
         if not hasattr(decomp_table, "get"):
             raise TypeError("decomp_table must provide mapping access")
         result = copy.deepcopy(self)
         graph = result.graph
+        sample_values: dict[str, Any] | None = None
+        skipped_nodes: set[int] = set()
         for _round in range(8):
             changed = False
             for node in list(graph.nodes):
                 if node.op not in {"call_function", "call_method"}:
                     continue
-                replacement = _lookup_decomp(decomp_table, node)
-                if replacement is None:
+                if id(node) in skipped_nodes:
                     continue
+                resolved = _lookup_decomp(decomp_table, node)
+                if resolved is None:
+                    continue
+                kind, replacement = resolved
                 if not callable(replacement):
                     raise TypeError(f"decomposition for {node.target!r} is not callable")
-                with graph.inserting_before(node):
-                    new_value = replacement(graph, node)
+                if kind == "graph":
+                    with graph.inserting_before(node):
+                        new_value = replacement(graph, node)
+                else:
+                    if sample_values is None:
+                        sample_values = _collect_sample_values(result)
+                    new_value = _apply_tensor_decomp(
+                        graph,
+                        node,
+                        replacement,
+                        sample_values,
+                        preserve_dynamic=is_default_table,
+                    )
+                    if new_value is None:
+                        skipped_nodes.add(id(node))
+                        continue
                 if new_value is None:
                     continue
                 if new_value is not node:
+                    old_name = node.name
+                    new_name = getattr(new_value, "name", None)
                     node.replace_all_uses_with(new_value)
+                    if isinstance(new_name, str) and new_name != old_name:
+                        result.graph_signature.replace_all_uses(old_name, new_name)
+                        for entry in result.module_call_graph:
+                            if entry.signature is not None:
+                                entry.signature.replace_all_uses_with(old_name, new_name)
+                    if sample_values is not None and old_name in sample_values and isinstance(new_name, str):
+                        sample_values[new_name] = sample_values[old_name]
                 graph.erase_node(node)
                 changed = True
             if not changed:
                 break
+            # Invalidate cached samples so subsequent rounds have concrete
+            # values for newly inlined intermediate nodes.
+            sample_values = None
         graph.eliminate_dead_code()
+        result.invalidate_unlifted()
         result.graph_module.recompile()
         result.validate()
         return result
@@ -651,8 +691,122 @@ class ExportedProgram:
         return f"ExportedProgram({self.graph_module!r})"
 
 
-def _lookup_decomp(decomp_table: Any, node: Any) -> Callable[..., Any] | None:
-    """Resolve the decomposition entry for a node, if one is registered."""
+_SHAPE_BAKING_OPS = frozenset(
+    {
+        "view",
+        "_unsafe_view",
+        "reshape",
+        "expand",
+        "broadcast_to",
+        "full",
+        "empty",
+        "empty_strided",
+        "zeros",
+        "ones",
+        "new_empty",
+        "new_zeros",
+        "new_ones",
+        "new_full",
+    }
+)
+
+
+def _is_graph_builder_entry(key: Any, fn: Callable[..., Any]) -> bool:
+    """Return True when ``fn`` follows the ``(graph, node) -> Node`` builder protocol."""
+
+    import inspect
+
+    from .._ops import OpOverload, OpOverloadPacket
+
+    if isinstance(key, (OpOverload, OpOverloadPacket)):
+        return False
+    try:
+        from ..graph.passes.decompose import _DECOMP_METHODS
+
+        if fn in _DECOMP_METHODS.values():
+            return True
+    except Exception:
+        pass
+    try:
+        params = [
+            p
+            for p in inspect.signature(fn).parameters.values()
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        ]
+    except (TypeError, ValueError):
+        return isinstance(key, str)
+    if len(params) == 2 and params[0].name in {"graph", "g"} and params[1].name in {"node", "n"}:
+        return True
+    return False
+
+
+def _candidate_overloads_for_node(node: Any) -> list[Any]:
+    """Return matching ``OpOverload`` objects for a graph node target."""
+
+    import tensorplay as tp
+    from .._ops import OpOverload, OpOverloadPacket
+
+    target = node.target
+    if isinstance(target, OpOverload):
+        return [target]
+    if isinstance(target, OpOverloadPacket):
+        out: list[Any] = []
+        default_ov = getattr(target, "default", None)
+        if default_ov is not None:
+            out.append(default_ov)
+        for name in target.overloads():
+            ov = getattr(target, name)
+            if ov not in out:
+                out.append(ov)
+        return out
+
+    op_name = target if isinstance(target, str) else getattr(target, "__name__", None)
+    if not isinstance(op_name, str) or not op_name:
+        return []
+    # Skip in-place call_method/function names unless matched explicitly as an overload.
+    if op_name.endswith("_"):
+        return []
+    if node.kwargs.get("inplace", False):
+        return []
+
+    ops_ns = getattr(getattr(tp, "ops", None), "tp", None)
+    if ops_ns is None:
+        return []
+    try:
+        packet = getattr(ops_ns, op_name)
+    except AttributeError:
+        return []
+    if isinstance(packet, OpOverload):
+        return [packet]
+    if not isinstance(packet, OpOverloadPacket):
+        return []
+    candidates: list[Any] = []
+    for preferred in ("default", "Tensor", "int", "Scalar"):
+        try:
+            ov = getattr(packet, preferred)
+        except AttributeError:
+            continue
+        if isinstance(ov, OpOverload) and ov not in candidates:
+            candidates.append(ov)
+    for name in packet.overloads():
+        if name.endswith("out"):
+            continue
+        ov = getattr(packet, name)
+        if isinstance(ov, OpOverload) and ov not in candidates:
+            candidates.append(ov)
+    return candidates
+
+
+def _lookup_decomp(decomp_table: Any, node: Any) -> tuple[str, Callable[..., Any]] | None:
+    """Resolve the decomposition entry for a node, if one is registered.
+
+    Returns ``("graph", builder)`` for ``(graph, node)`` graph builders or
+    ``("tensor", fn)`` for tensor-level decomposition callables.
+    """
 
     target = node.target
     for key in (target, getattr(target, "__name__", None), getattr(target, "name", None)):
@@ -663,13 +817,286 @@ def _lookup_decomp(decomp_table: Any, node: Any) -> Callable[..., Any] | None:
         except Exception:
             entry = None
         if entry is not None:
-            return entry
+            kind = "graph" if _is_graph_builder_entry(key, entry) else "tensor"
+            return (kind, entry)
+
+    for overload in _candidate_overloads_for_node(node):
+        try:
+            entry = decomp_table.get(overload)
+        except Exception:
+            entry = None
+        if entry is not None:
+            return ("tensor", entry)
     return None
 
 
+def _collect_sample_values(program: ExportedProgram) -> dict[str, Any]:
+    """Run the graph once with example inputs to obtain per-node sample tensors."""
+
+    from ..graph.interpreter import Interpreter
+
+    values: dict[str, Any] = {}
+    try:
+        flat_inputs = program._graph_module_flat_inputs((), {})
+    except Exception:
+        return values
+
+    class _Recorder(Interpreter):
+        def run_node(self, n: Any) -> Any:
+            val = super().run_node(n)
+            values[n.name] = val
+            return val
+
+    try:
+        _Recorder(program.graph_module).run(*flat_inputs)
+    except Exception:
+        pass
+    return values
+
+
+def _extract_node_leaves(
+    args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[list[Any], Callable[[tuple[Any, ...]], tuple[tuple[Any, ...], dict[str, Any]]]]:
+    """Extract all ``Node`` leaves from ``(args, kwargs)`` and return a rebuilder."""
+
+    from ..graph.node import Node as _NodeType
+
+    node_list: list[Any] = []
+    node_to_idx: dict[Any, int] = {}
+
+    def scan(val: Any) -> Any:
+        if isinstance(val, _NodeType):
+            idx = node_to_idx.get(val)
+            if idx is None:
+                idx = len(node_list)
+                node_to_idx[val] = idx
+                node_list.append(val)
+            return ("__NODE__", idx)
+        if isinstance(val, tuple):
+            return ("__TUPLE__", tuple(scan(item) for item in val))
+        if isinstance(val, list):
+            return ("__LIST__", [scan(item) for item in val])
+        if isinstance(val, dict):
+            return ("__DICT__", {k: scan(v) for k, v in val.items()})
+        return ("__LIT__", val)
+
+    args_template = tuple(scan(a) for a in args)
+    kwargs_template = {k: scan(v) for k, v in kwargs.items()}
+
+    def rebuild(values: tuple[Any, ...]) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        def fill(tmpl: Any) -> Any:
+            tag, payload = tmpl
+            if tag == "__NODE__":
+                return values[payload]
+            if tag == "__TUPLE__":
+                return tuple(fill(item) for item in payload)
+            if tag == "__LIST__":
+                return [fill(item) for item in payload]
+            if tag == "__DICT__":
+                return {k: fill(v) for k, v in payload.items()}
+            return payload
+
+        return (
+            tuple(fill(item) for item in args_template),
+            {k: fill(v) for k, v in kwargs_template.items()},
+        )
+
+    return node_list, rebuild
+
+
+def _bind_tensor_decomp_kwargs(
+    fn: Callable[..., Any],
+    call_args: tuple[Any, ...],
+    call_kwargs: dict[str, Any],
+) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
+    """Adapt functional kwargs (such as ``inplace=False``) to ``fn``'s signature."""
+
+    import inspect
+
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return call_args, call_kwargs
+
+    params = sig.parameters
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    cleaned_kwargs = dict(call_kwargs)
+    if not has_var_kw and "inplace" in cleaned_kwargs and "inplace" not in params:
+        if cleaned_kwargs["inplace"]:
+            return None
+        cleaned_kwargs.pop("inplace")
+    try:
+        sig.bind(*call_args, **cleaned_kwargs)
+    except TypeError:
+        return None
+    return call_args, cleaned_kwargs
+
+
+def _subgraph_bakes_input_dims(
+    sub_graph: Graph,
+    sample_args: list[Any],
+    literal_ints: set[int],
+) -> bool:
+    """Detect shape-changing ops in ``sub_graph`` that baked concrete input sizes."""
+
+    input_dims: set[int] = set()
+    for sample in sample_args:
+        shape = getattr(sample, "shape", None)
+        if shape is None:
+            continue
+        prod = 1
+        for dim in shape:
+            if isinstance(dim, int):
+                prod *= dim
+                if dim > 1:
+                    input_dims.add(dim)
+        if prod > 1:
+            input_dims.add(prod)
+    suspicious = input_dims - literal_ints
+    if not suspicious:
+        return False
+
+    def contains_baked(val: Any) -> bool:
+        if isinstance(val, bool):
+            return False
+        if isinstance(val, int):
+            return val in suspicious
+        if isinstance(val, (tuple, list)):
+            return any(contains_baked(item) for item in val)
+        return False
+
+    for sub_node in sub_graph.nodes:
+        if sub_node.op not in {"call_function", "call_method"}:
+            continue
+        target = sub_node.target
+        op_name = target if isinstance(target, str) else getattr(target, "__name__", "")
+        packet = getattr(target, "overloadpacket", None)
+        if packet is not None:
+            op_name = getattr(packet, "_opname", op_name)
+        if op_name in _SHAPE_BAKING_OPS:
+            if contains_baked(sub_node.args[1:]) or contains_baked(sub_node.kwargs):
+                return True
+    return False
+
+
+def _apply_tensor_decomp(
+    graph: Graph,
+    node: Any,
+    fn: Callable[..., Any],
+    sample_values: dict[str, Any],
+    *,
+    preserve_dynamic: bool = True,
+) -> Any | None:
+    """Trace a tensor-level decomposition and inline its subgraph before ``node``."""
+
+    import inspect
+
+    from ..graph.experimental.proxy_tensor import PythonKeyTracer, dispatch_trace
+    from ..graph.node import Node as _NodeType
+
+    node_leaves, rebuild = _extract_node_leaves(node.args, node.kwargs)
+    if not node_leaves:
+        return None
+    sample_inputs: list[Any] = []
+    for leaf in node_leaves:
+        if leaf.name not in sample_values:
+            return None
+        sample_inputs.append(sample_values[leaf.name])
+
+    sample_args, sample_kwargs = rebuild(tuple(sample_inputs))
+    bound = _bind_tensor_decomp_kwargs(fn, sample_args, sample_kwargs)
+    if bound is None:
+        return None
+    # Re-run bind check on the template structure to determine dropped kwargs.
+    dropped_inplace = (
+        "inplace" in sample_kwargs and "inplace" not in bound[1]
+    )
+
+    def wrapper(*flat_vals: Any) -> Any:
+        c_args, c_kwargs = rebuild(flat_vals)
+        if dropped_inplace:
+            c_kwargs = {k: v for k, v in c_kwargs.items() if k != "inplace"}
+        return fn(*c_args, **c_kwargs)
+
+    ph_names = [f"_decomp_arg_{i}" for i in range(len(node_leaves))]
+    wrapper.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+        [
+            inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            for name in ph_names
+        ]
+    )
+    tracer = PythonKeyTracer(decomposition_table={}, execute=False)
+    try:
+        traced = dispatch_trace(wrapper, tracer, dict(zip(ph_names, sample_inputs)))
+    except Exception:
+        return None
+
+    sub_graph = traced.graph
+    body_nodes = [
+        n for n in sub_graph.nodes if n.op not in {"placeholder", "output"}
+    ]
+    # Guard against no-op self-recursion where the decomposition just emitted
+    # the exact same operator overload.
+    if len(body_nodes) == 1 and body_nodes[0].target == node.target:
+        return None
+
+    if preserve_dynamic:
+        literal_ints: set[int] = set()
+
+        def collect_ints(val: Any) -> None:
+            if isinstance(val, int) and not isinstance(val, bool):
+                literal_ints.add(val)
+            elif isinstance(val, (tuple, list)):
+                for item in val:
+                    collect_ints(item)
+            elif isinstance(val, dict):
+                for item in val.values():
+                    collect_ints(item)
+
+        collect_ints(node.args)
+        collect_ints(node.kwargs)
+        if _subgraph_bakes_input_dims(sub_graph, sample_inputs, literal_ints):
+            return None
+
+    output_val = sub_graph.output_node.args[0]
+    if not isinstance(output_val, _NodeType):
+        return None
+
+    val_map: dict[Any, Any] = {}
+    for ph, orig_node in zip(sub_graph.placeholders, node_leaves):
+        val_map[ph] = orig_node
+
+    with graph.inserting_before(node):
+        for sub_node in body_nodes:
+            if sub_node.op == "get_attr":
+                return None
+            val_map[sub_node] = graph.node_copy(sub_node, lambda n: val_map[n])
+    return val_map.get(output_val)
+
+
 def default_decompositions() -> Any:
-    """Return the mutable table of built-in graph rewrites."""
+    """Return the mutable table of built-in decompositions.
 
-    from .decomp_utils import CustomDecompTable
+    Combines the graph-level rewrites with the core operator decomposition
+    registry from :mod:`tensorplay._decomp`.
+    """
 
-    return CustomDecompTable()
+    from .decomp_utils import CustomDecompTable, PRESERVED_METHODS
+
+    table = CustomDecompTable(defaults=True)
+    try:
+        from .._decomp import core_decompositions
+
+        core = core_decompositions()
+    except Exception:
+        core = {}
+    for overload, fn in core.items():
+        op_name = getattr(getattr(overload, "overloadpacket", None), "_opname", None)
+        if op_name in PRESERVED_METHODS or overload in PRESERVED_METHODS:
+            continue
+        if overload not in table._defaults:
+            table._defaults[overload] = fn
+    for name in PRESERVED_METHODS:
+        if name in table:
+            table.remove(name)
+    return table
