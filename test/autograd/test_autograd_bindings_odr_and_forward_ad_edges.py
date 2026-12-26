@@ -510,3 +510,75 @@ def test_forward_over_reverse_direct_dual_grad_on_views(device, op_name, op_fn):
     assert tp.allclose(g3, expected, atol=1e-4, rtol=1e-4), (
         f"{op_name}: direct 3rd derivative mismatch: got {g3.tolist()}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 5. Same-TensorImpl* identity fast paths must never clobber AutogradMeta
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_contiguous_identity_preserves_leaf_and_grad_fn(device):
+    """Identity contiguous fast paths (including 2D channels_last /
+    channels_last_3d fallback, 4D already-channels_last, and C++ callers such
+    as _weight_norm / flatten_dense_tensors) must never mark an input leaf as a
+    view or attach ContiguousBackward onto the input's own TensorImpl.
+    """
+    for fmt in (tp.contiguous_format, tp.channels_last, tp.channels_last_3d, tp.preserve_format):
+        x = tp.randn(3, 4, device=device, requires_grad=True)
+        y = x.contiguous(memory_format=fmt)
+        assert x.is_leaf, f"fmt={fmt}: leaf mutated to non-leaf"
+        assert x.grad_fn is None, f"fmt={fmt}: leaf grad_fn overwritten with {x.grad_fn}"
+        assert not x._is_view(), f"fmt={fmt}: leaf marked as view"
+        assert y.is_leaf and y.grad_fn is None
+
+        # First and second order autograd through y must still target leaf x.
+        (g1,) = tp.autograd.grad((y * y).sum(), x, create_graph=True)
+        (g2,) = tp.autograd.grad(g1.sum(), x)
+        assert tp.allclose(g1, 2.0 * x, atol=1e-5, rtol=1e-5)
+        assert tp.allclose(g2, tp.full_like(x, 2.0), atol=1e-5, rtol=1e-5)
+
+    # Non-leaf already-contiguous tensor keeps its original grad_fn intact.
+    base = tp.randn(3, 4, device=device, requires_grad=True)
+    non_leaf = base * 3.0
+    orig_gf = non_leaf.grad_fn
+    assert orig_gf is not None
+    y_nl = non_leaf.contiguous(memory_format=tp.channels_last)
+    assert non_leaf.grad_fn is orig_gf
+    assert not non_leaf._is_view()
+    assert y_nl.grad_fn is orig_gf
+    (gb,) = tp.autograd.grad((y_nl * 2.0).sum(), base)
+    assert tp.allclose(gb, tp.full_like(base, 6.0), atol=1e-5, rtol=1e-5)
+
+    # Non-contiguous view allocates a fresh TensorImpl and still records ContiguousBackward.
+    src = tp.randn(3, 4, device=device, requires_grad=True)
+    v = src.t()
+    assert not v.is_contiguous()
+    y_copy = v.contiguous()
+    assert src.is_leaf and src.grad_fn is None and not src._is_view()
+    assert y_copy.is_contiguous()
+    assert y_copy.grad_fn is not None and y_copy.grad_fn is not v.grad_fn
+    (g_src,) = tp.autograd.grad((y_copy * 2.0).sum(), src)
+    assert tp.allclose(g_src, tp.full_like(src, 2.0), atol=1e-5, rtol=1e-5)
+
+    # Forward AD dual on an identity contiguous path preserves primal leaf and tangent.
+    x_fw = tp.randn(3, 4, device=device, requires_grad=True)
+    t_fw = tp.randn(3, 4, device=device, requires_grad=True)
+    with forward_ad.dual_level():
+        dual = forward_ad.make_dual(x_fw, t_fw)
+        out_dual = dual.contiguous(memory_format=tp.channels_last)
+        primal, tangent = forward_ad.unpack_dual(out_dual)
+        assert x_fw.is_leaf and x_fw.grad_fn is None and not x_fw._is_view()
+        assert primal.is_leaf and primal.grad_fn is None
+        assert tangent is not None and tp.allclose(tangent, t_fw)
+
+    # C++ composite callers of ops::contiguous(leaf, kContiguous) must preserve leaves.
+    v_wn = tp.randn(3, 4, device=device, requires_grad=True)
+    g_wn = tp.randn(3, 1, device=device, requires_grad=True)
+    if hasattr(tp._C, "_weight_norm"):
+        w = tp._C._weight_norm(v_wn, g_wn, 0)
+        assert v_wn.is_leaf and v_wn.grad_fn is None and not v_wn._is_view()
+        assert g_wn.is_leaf and g_wn.grad_fn is None and not g_wn._is_view()
+        (gv, gg) = tp.autograd.grad(w.sum(), (v_wn, g_wn))
+        assert gv is not None and gg is not None
+

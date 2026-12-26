@@ -964,6 +964,33 @@ def _emit_fw_setters(lines, f, plan):
         lines.append('    }')
 
 
+def _same_input_impl_cond(f: NativeFunction, result_expr: str) -> str | None:
+    """C++ predicate that is true when ``result_expr`` shares the exact
+    ``TensorImpl*`` of any direct Tensor input of ``f``."""
+    checks: list[str] = []
+    for a in f.args:
+        if not a.type.is_tensor_like or a.type.is_list:
+            continue
+        if a.type.is_opt:
+            checks.append(
+                f'({a.name}.has_value() && {a.name}->defined() && '
+                f'{result_expr}.unsafeGetTensorImpl() == '
+                f'{a.name}->unsafeGetTensorImpl())'
+            )
+        else:
+            checks.append(
+                f'({a.name}.defined() && '
+                f'{result_expr}.unsafeGetTensorImpl() == '
+                f'{a.name}.unsafeGetTensorImpl())'
+            )
+    if not checks:
+        return None
+    joined = ' || '.join(checks)
+    if len(checks) == 1:
+        return f'{result_expr}.defined() && {joined}'
+    return f'{result_expr}.defined() && ({joined})'
+
+
 def generate_tpx_ops_cpp_shards(funcs: list[NativeFunction], *,
                                 autocast_ops: set[str],
                                 derivatives: dict[str, OpDerivatives],
@@ -1159,6 +1186,32 @@ def generate_tpx_ops_cpp_shards(funcs: list[NativeFunction], *,
                        and _self.name != 'requires_grad')
         _is_view = (not _is_inplace and _self is not None
                     and f.returns_view_of_input and kind == 'value')
+
+        _fw_lines: list[str] = []
+        _dv_fw = derivatives.get(f.func_name)
+        if _dv_fw is not None and _dv_fw.fw_formulas:
+            _emit_fw_derivative_block(_fw_lines, f, _dv_fw, native_op_names)
+        _emit_fw_post_core(_fw_lines, f, *_fw)
+        _emit_fw_setters(_fw_lines, f, _fw[0])
+        _defer_fw = kind == 'value' and not _is_view and not _is_inplace
+
+        dv_nd = derivatives.get(f.func_name)
+        _non_diff = dv_nd is not None and dv_nd.non_differentiable_output
+
+        # An out-of-place op whose underlying kernel takes an identity fast
+        # path (e.g. contiguous on an already-contiguous tensor) returns the
+        # exact same TensorImpl* as an input tensor.  Never mutate is_view,
+        # view metadata, forward tangents, or grad_fn on that shared impl, as
+        # doing so would clobber the input's leaf status and autograd history.
+        if (not _is_inplace and kind == 'value'
+                and cpp_return_type(f) == 'Tensor'
+                and (_is_view or (has_ag and not _non_diff) or bool(_fw_lines))):
+            _same_cond = _same_input_impl_cond(f, 'result')
+            if _same_cond is not None:
+                lines.append(f'    if ({_same_cond}) {{')
+                lines.append('        return result;')
+                lines.append('    }')
+
         if _is_inplace:
             # Version bumping is owned exclusively by the below-autograd
             # redispatch layer (gen_api.py emits it inside
@@ -1195,19 +1248,10 @@ def generate_tpx_ops_cpp_shards(funcs: list[NativeFunction], *,
         # from a result that is itself differentiable, so differentiating a
         # tangent in reverse mode (grad of jvp, hessian-vector products
         # forward-over-reverse) sees the dependence through the result too.
-        _fw_lines: list[str] = []
-        _dv_fw = derivatives.get(f.func_name)
-        if _dv_fw is not None and _dv_fw.fw_formulas:
-            _emit_fw_derivative_block(_fw_lines, f, _dv_fw, native_op_names)
-        _emit_fw_post_core(_fw_lines, f, *_fw)
-        _emit_fw_setters(_fw_lines, f, _fw[0])
-        _defer_fw = kind == 'value' and not _is_view and not _is_inplace
         if not _defer_fw:
             lines.extend(_fw_lines)
 
         # ---- backward node --------------------------------------------------
-        dv_nd = derivatives.get(f.func_name)
-        _non_diff = dv_nd is not None and dv_nd.non_differentiable_output
         if has_ag and not _non_diff:
             lines.append('    std::shared_ptr<Node> grad_fn;')
             lines.append('    if (requires_grad) {')
@@ -1261,11 +1305,15 @@ def generate_tpx_ops_cpp_shards(funcs: list[NativeFunction], *,
                     or differentiable_outputs[i])
                 if (tt == 'Tensor' and has_ag and not _non_diff
                         and output_is_differentiable):
+                    _tup_item = f'std::get<{i}>({result_var})'
+                    _same_tup = _same_input_impl_cond(f, _tup_item)
+                    _not_same_tup = f' && !({_same_tup})' if _same_tup is not None else ''
                     lines.append(
-                        f'    if (requires_grad && std::get<{i}>({result_var}).defined() '
-                        f'&& tensorplay::isFloatingOrComplexType(std::get<{i}>({result_var}).dtype())) {{')
+                        f'    if (requires_grad && {_tup_item}.defined() '
+                        f'&& tensorplay::isFloatingOrComplexType({_tup_item}.dtype())'
+                        f'{_not_same_tup}) {{')
                     lines.append(
-                        f'        tensorplay::tpx::impl::set_grad_fn(std::get<{i}>({result_var}), grad_fn, {i});')
+                        f'        tensorplay::tpx::impl::set_grad_fn({_tup_item}, grad_fn, {i});')
                     lines.append('    }')
             lines.append(f'    return {result_var};')
         elif kind == 'value':
@@ -1285,6 +1333,10 @@ def generate_tpx_ops_cpp_shards(funcs: list[NativeFunction], *,
                 # attach the shared backward node with a per-element
                 # output_nr for unbind/split views.
                 lines.append('    for (size_t __tp_i = 0; __tp_i < core_result.size(); ++__tp_i) {')
+                lines.append(
+                    f'        if (!core_result[__tp_i].defined() || '
+                    f'core_result[__tp_i].unsafeGetTensorImpl() == '
+                    f'{_self_lv.name}.unsafeGetTensorImpl()) continue;')
                 lines.append(
                     f'        core_result[__tp_i].unsafeGetTensorImpl()->share_version_counter('
                     f'*{_self_lv.name}.unsafeGetTensorImpl());')
