@@ -153,11 +153,6 @@ Tensor& abs_out_cpu(const Tensor& self, Tensor& out) {
     return unary_out_kernel(self, out, abs_kernel, abs_scalar, vecunary::VOp::Abs);
 }
 
-// Vectorized complex unary driver — defined below the float kernels; declared
-// here because neg/square route through it.
-template <typename F>
-static Tensor cplx_unary_vec(const Tensor& self, veccomplex::Op op, F fb);
-
 static constexpr auto neg_scalar = [](auto x) {
     if constexpr (std::is_same_v<decltype(x), bool>) {
         return x;  // neg of a bool keeps the bool

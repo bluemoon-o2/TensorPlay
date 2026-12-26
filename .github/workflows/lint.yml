@@ -47,7 +47,8 @@ jobs:
       - name: Ruff lint
         uses: astral-sh/ruff-action@v3
         with:
-          args: "check tensorplay tpx tools test"
+          args: "check"
+          src: "tensorplay tpx tools test"
 
       - name: Advisory commit schema check
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}

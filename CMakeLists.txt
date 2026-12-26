@@ -2290,13 +2290,16 @@ if(UNIX AND NOT APPLE AND CMAKE_BUILD_TYPE STREQUAL "Release" AND "$ENV{TENSORPL
 endif()
 option(TP_STRIP_BINARIES "Strip unneeded symbols from shared libraries on Linux" ${_tp_strip_default})
 if(TP_STRIP_BINARIES AND UNIX AND NOT APPLE AND CMAKE_STRIP)
-    foreach(_tp_strip_target IN ITEMS p10 _C tp_python stax tp_distributed)
-        if(TARGET ${_tp_strip_target})
-            add_custom_command(TARGET ${_tp_strip_target} POST_BUILD
-                COMMAND "${CMAKE_STRIP}" --strip-unneeded "$<TARGET_FILE:${_tp_strip_target}>"
-                COMMENT "Stripping unneeded symbols from ${_tp_strip_target}")
-        endif()
-    endforeach()
+    install(CODE "
+        file(GLOB_RECURSE _tp_so_files
+            \"\${CMAKE_INSTALL_PREFIX}/tensorplay/*.so\"
+            \"\${CMAKE_INSTALL_PREFIX}/tensorplay/*.so.*\")
+        foreach(_so IN LISTS _tp_so_files)
+            if(NOT IS_SYMLINK \"\${_so}\")
+                execute_process(COMMAND \"${CMAKE_STRIP}\" --strip-unneeded \"\${_so}\")
+            endif()
+        endforeach()
+    ")
 endif()
 
 # Testing support

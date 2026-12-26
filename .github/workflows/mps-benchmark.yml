@@ -118,7 +118,7 @@ jobs:
     # and dtypes become part of the baseline from their first run onward.  A
     # chained run times something else entirely (mean of several calls per
     # sample), so it never joins that history.
-    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.chain_reps == '1') && always() && needs.mps-operator-benchmark.result != 'skipped' && needs.mps-operator-benchmark.result != 'cancelled' }}
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.chain_reps == '1') && needs.mps-operator-benchmark.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # The workflow defaults to read-all; the forced push to the orphan
