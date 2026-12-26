@@ -109,6 +109,7 @@ jobs:
         test/distributed/test_compiled_fsdp2_dcp_pp_symm.py test/ao/test_float8_training_and_quant_ops.py test/nn/test_moe_rope_optim_data_flops.py test/stax/test_mark_dynamic_transforms_onnx_play.py
         test/test_fsdp2_shard_staging_optim_stax.py test/test_opinfo_extended_and_cpp_extension.py test/test_autograd_nccl_profiler_play_v11.py test/test_nested_jagged_varlen_fa2.py test/cuda/test_grouped_mm_sparse24_foreach_vmap.py test/test_forward_ad_sparse_bsr_triton.py test/autograd/test_compiled_autograd.py
         test/test_quant_vectorized_mp_dataloader.py test/test_conv_trilinear_argmax_graph_kernels.py test/test_quant_compile_play_sparse_autograd.py
+        test/test_accelerator_export_and_rnn_fastpath.py test/test_functionalize_vmm_and_serialization_hardening.py test/autograd/test_autograd_bindings_odr_and_forward_ad_edges.py test/cuda/test_tensoriterator_allocator_and_fp16_kernels.py test/cuda/test_complex_sum_fp8kv_attn_and_tcpstore.py test/autograd/test_dist_engine_and_sdpa_dropout_bwd.py test/stax/test_aot_double_bwd_and_mutable_guards.py
         test/distributed/_cuda_workers.py test/distributed/test_cuda_symmetric_memory.py test/distributed/test_nccl_process_group.py test/distributed/test_distributed.py"}]
       pytest_extra_args: ${{ format('--rootdir . {0}', inputs.pytest_extra_args) }}
       upload_release: false
