@@ -592,8 +592,11 @@ Tensor conv3d_cuda(const Tensor& input, const Tensor& weight, const Tensor& bias
             CUDNN_CONVOLUTION_FWD_ALGO_COUNT, &returned, perf));
         int chosen = -1;
         for (int i = 0; i < returned; ++i) {
-            if (perf[i].status == CUDNN_STATUS_SUCCESS &&
-                (!deterministic || perf[i].determinism == CUDNN_DETERMINISTIC)) {
+            if (perf[i].status == CUDNN_STATUS_SUCCESS
+#if !defined(USE_ROCM)
+                && (!deterministic || perf[i].determinism == CUDNN_DETERMINISTIC)
+#endif
+                ) {
                 chosen = i;
                 break;
             }
@@ -687,8 +690,11 @@ Tensor conv3d_grad_input_cuda(const Tensor& grad_output, const Tensor& input, co
             CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT, &returned, perf));
         int chosen = -1;
         for (int i = 0; i < returned; ++i) {
-            if (perf[i].status == CUDNN_STATUS_SUCCESS &&
-                (!deterministic || perf[i].determinism == CUDNN_DETERMINISTIC)) {
+            if (perf[i].status == CUDNN_STATUS_SUCCESS
+#if !defined(USE_ROCM)
+                && (!deterministic || perf[i].determinism == CUDNN_DETERMINISTIC)
+#endif
+                ) {
                 chosen = i;
                 break;
             }
@@ -782,8 +788,11 @@ Tensor conv3d_grad_weight_cuda(const Tensor& grad_output, const Tensor& input, c
             CUDNN_CONVOLUTION_BWD_FILTER_ALGO_COUNT, &returned, perf));
         int chosen = -1;
         for (int i = 0; i < returned; ++i) {
-            if (perf[i].status == CUDNN_STATUS_SUCCESS &&
-                (!deterministic || perf[i].determinism == CUDNN_DETERMINISTIC)) {
+            if (perf[i].status == CUDNN_STATUS_SUCCESS
+#if !defined(USE_ROCM)
+                && (!deterministic || perf[i].determinism == CUDNN_DETERMINISTIC)
+#endif
+                ) {
                 chosen = i;
                 break;
             }

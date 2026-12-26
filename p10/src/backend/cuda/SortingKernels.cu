@@ -436,11 +436,22 @@ void launch_sort_block_radix_keys(
                 inner); \
         return; \
     }
+#if defined(USE_ROCM)
+    // AMD clang-22 (ROCm 7.2) hits a SelectionDAGISel constrainRegClass ICE
+    // on hipcub::BlockRadixSort<uint32_t, 128, 8>.  Keep 4 items/thread so
+    // every block size (64..1024) stays a clean multiple of the 64-lane wave.
+    TP_SORT_KEYS_BLOCK_CASE(256, 4)
+    TP_SORT_KEYS_BLOCK_CASE(512, 4)
+    TP_SORT_KEYS_BLOCK_CASE(1024, 4)
+    TP_SORT_KEYS_BLOCK_CASE(2048, 4)
+    TP_SORT_KEYS_BLOCK_CASE(4096, 4)
+#else
     TP_SORT_KEYS_BLOCK_CASE(256, 4)
     TP_SORT_KEYS_BLOCK_CASE(512, 8)
     TP_SORT_KEYS_BLOCK_CASE(1024, 8)
     TP_SORT_KEYS_BLOCK_CASE(2048, 8)
     TP_SORT_KEYS_BLOCK_CASE(4096, 8)
+#endif
 #undef TP_SORT_KEYS_BLOCK_CASE
 }
 

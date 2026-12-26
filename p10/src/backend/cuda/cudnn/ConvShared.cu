@@ -464,8 +464,11 @@ Tensor conv_forward_channel_last(const Tensor& input, const Tensor& weight,
                 CUDNN_CONVOLUTION_FWD_ALGO_COUNT, &returned, perf_results));
             int chosen = -1;
             for (int i = 0; i < returned; ++i) {
-                if (perf_results[i].status == CUDNN_STATUS_SUCCESS &&
-                    (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)) {
+                if (perf_results[i].status == CUDNN_STATUS_SUCCESS
+#if !defined(USE_ROCM)
+                    && (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)
+#endif
+                    ) {
                     chosen = i;
                     break;
                 }
@@ -563,8 +566,11 @@ Tensor conv_grad_input_channel_last(const Tensor& grad_output, const Tensor& inp
                 CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT, &returned, perf_results));
             int chosen = -1;
             for (int i = 0; i < returned; ++i) {
-                if (perf_results[i].status == CUDNN_STATUS_SUCCESS &&
-                    (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)) {
+                if (perf_results[i].status == CUDNN_STATUS_SUCCESS
+#if !defined(USE_ROCM)
+                    && (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)
+#endif
+                    ) {
                     chosen = i;
                     break;
                 }
@@ -651,8 +657,11 @@ Tensor conv_grad_weight_channel_last(const Tensor& grad_output, const Tensor& in
                 CUDNN_CONVOLUTION_BWD_FILTER_ALGO_COUNT, &returned, perf_results));
             int chosen = -1;
             for (int i = 0; i < returned; ++i) {
-                if (perf_results[i].status == CUDNN_STATUS_SUCCESS &&
-                    (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)) {
+                if (perf_results[i].status == CUDNN_STATUS_SUCCESS
+#if !defined(USE_ROCM)
+                    && (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)
+#endif
+                    ) {
                     chosen = i;
                     break;
                 }

@@ -356,8 +356,11 @@ Tensor conv2d_cudnn_legacy(
             // Same skip-unexecutable rule as the fused path.
             int chosen = -1;
             for (int i = 0; i < returned_algo_count; ++i) {
-                if (perf_results[i].status == CUDNN_STATUS_SUCCESS &&
-                    (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)) {
+                if (perf_results[i].status == CUDNN_STATUS_SUCCESS
+#if !defined(USE_ROCM)
+                    && (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)
+#endif
+                    ) {
                     chosen = i;
                     break;
                 }

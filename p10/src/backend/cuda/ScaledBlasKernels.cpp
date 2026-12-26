@@ -727,11 +727,9 @@ bool try_native_cublaslt_fp8(
         compute_desc.set(CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, scale_d_ptr);
     }
 
-#if !defined(USE_ROCM)
     const int8_t fast_accum = use_fast_accum ? 1 : 0;
+#if !defined(USE_ROCM)
     compute_desc.set(CUBLASLT_MATMUL_DESC_FAST_ACCUM, fast_accum);
-#else
-    (void)use_fast_accum;
 #endif
 
 #if (defined(CUDA_VERSION) && CUDA_VERSION >= 12080) || defined(TP_METAX_IS_HPCC)

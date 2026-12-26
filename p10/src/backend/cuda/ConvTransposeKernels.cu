@@ -385,8 +385,11 @@ Tensor conv_transpose2d_cuda(const Tensor& input, const Tensor& weight, const Te
             CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT, &returned, perf));
         int chosen = -1;
         for (int i = 0; i < returned; ++i) {
-            if (perf[i].status == CUDNN_STATUS_SUCCESS &&
-                (!deterministic || perf[i].determinism == CUDNN_DETERMINISTIC)) {
+            if (perf[i].status == CUDNN_STATUS_SUCCESS
+#if !defined(USE_ROCM)
+                && (!deterministic || perf[i].determinism == CUDNN_DETERMINISTIC)
+#endif
+                ) {
                 chosen = i;
                 break;
             }
@@ -514,8 +517,11 @@ Tensor conv_transpose3d_cuda(const Tensor& input, const Tensor& weight, const Te
             CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT, &returned, perf));
         int chosen = -1;
         for (int i = 0; i < returned; ++i) {
-            if (perf[i].status == CUDNN_STATUS_SUCCESS &&
-                (!deterministic || perf[i].determinism == CUDNN_DETERMINISTIC)) {
+            if (perf[i].status == CUDNN_STATUS_SUCCESS
+#if !defined(USE_ROCM)
+                && (!deterministic || perf[i].determinism == CUDNN_DETERMINISTIC)
+#endif
+                ) {
                 chosen = i;
                 break;
             }

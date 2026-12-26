@@ -244,11 +244,19 @@ __global__ void bincount_warp_hist_kernel(int64_t n, const T* __restrict__ x,
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + tid; i < n;
          i += stride) {
         const int64_t v = static_cast<int64_t>(x[i]);
+#if defined(USE_ROCM)
+        const uint64_t active = __activemask();
+        const uint64_t same = __match_any_sync(active, static_cast<unsigned>(v));
+        if (lane == __ffsll(static_cast<long long>(same)) - 1) {
+            atomic_add_rel(mine + v, static_cast<int64_t>(__popcll(same)));
+        }
+#else
         const unsigned active = __activemask();
         const unsigned same = __match_any_sync(active, static_cast<unsigned>(v));
         if (lane == __ffs(same) - 1) {
             atomic_add_rel(mine + v, static_cast<int64_t>(__popc(same)));
         }
+#endif
     }
     __syncthreads();
     // Fold the replicas and add each bin once.
