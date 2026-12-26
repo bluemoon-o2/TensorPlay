@@ -174,6 +174,15 @@ on:
           Fail when the MPS benchmark is not faster than the second runtime
           overall. Off by default so a recording run still publishes its
           numbers. Only meaningful together with mps_compare_reference.
+      enforce_benchmark_floor:
+        required: false
+        type: boolean
+        default: false
+        description: >
+          Fail the job when a CPU or MPS benchmark regresses past the
+          recorded floor. Off by default on shared hosted VMs so transient
+          host jitter is recorded in the step summary and bench-data without
+          causing false-red failures.
       test_matrix:
         required: false
         type: string
@@ -799,6 +808,7 @@ jobs:
           suite: ${{ inputs.cpu_benchmark_suite }}
           build-name: ${{ inputs.build_name }}
           gh-token: ${{ github.token }}
+          enforce-floor: ${{ inputs.enforce_benchmark_floor }}
 
       - name: Run MPS benchmarks and performance floor
         if: ${{ inputs.run_mps_benchmarks && runner.os == 'macOS' }}
@@ -808,6 +818,7 @@ jobs:
           suite: ${{ inputs.mps_benchmark_suite }}
           build-name: ${{ inputs.build_name }}
           gh-token: ${{ github.token }}
+          enforce-floor: ${{ inputs.enforce_benchmark_floor }}
           mps-chain-reps: ${{ inputs.mps_benchmark_chain_reps || '1' }}
           mps-compare-reference: ${{ inputs.mps_compare_reference }}
           mps-reference-requirement: ${{ inputs.mps_reference_requirement }}

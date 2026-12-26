@@ -18,6 +18,10 @@ inputs:
   gh-token:
     description: GitHub token used to clone bench-data history.
     required: true
+  enforce-floor:
+    description: Fail the job on regression floor violations (default false records summary/violations without noisy shared-VM false reds).
+    required: false
+    default: "false"
   mps-chain-reps:
     description: MPS benchmark chain repetitions.
     required: false
@@ -84,6 +88,7 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.gh-token }}
+        ENFORCE_FLOOR: ${{ inputs.enforce-floor }}
       run: |
         set -euo pipefail
         rm -rf bench-data-history
@@ -94,6 +99,7 @@ runs:
             "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
             bench-data-history || true
         fi
+        set +e
         python benchmark/check_performance_regression.py \
           --operator-json benchmark-results/cpu-operator.json \
           --operator-f64-json benchmark-results/cpu-operator-f64.json \
@@ -108,6 +114,15 @@ runs:
           --stax-compile-max-slowdown 0.50 \
           --summary-out benchmark-results/cpu-regression-summary.md \
           --violations-out benchmark-results/cpu-regression-violations.json
+        status=$?
+        set -e
+        if [[ "$ENFORCE_FLOOR" == "true" && "$status" != "0" ]]; then
+          echo "::error::CPU performance floor regression detected"
+          exit "$status"
+        fi
+        if [[ "$status" != "0" ]]; then
+          echo "::warning::CPU performance floor reported regressions (recorded in summary and bench-data; enforce-floor=false)"
+        fi
 
     - name: Publish CPU performance summary
       if: ${{ always() && inputs.mode == 'cpu' }}
@@ -176,6 +191,7 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.gh-token }}
+        ENFORCE_FLOOR: ${{ inputs.enforce-floor }}
       run: |
         set -euo pipefail
         rm -rf bench-data-history
@@ -188,6 +204,7 @@ runs:
         fi
         python benchmark/test_mps_performance_regression.py
         python benchmark/test_mps_reference_speedup.py
+        set +e
         python benchmark/check_mps_performance_regression.py \
           --operator-json benchmark-results/mps-operator.json \
           --operator-reference-json benchmark-results/mps-operator-reference.json \
@@ -195,6 +212,15 @@ runs:
           --host-probe benchmark-results/host-probe.json \
           --operator-max-slowdown 0.30 \
           --summary-out benchmark-results/mps-regression-summary.md
+        status=$?
+        set -e
+        if [[ "$ENFORCE_FLOOR" == "true" && "$status" != "0" ]]; then
+          echo "::error::MPS performance floor regression detected"
+          exit "$status"
+        fi
+        if [[ "$status" != "0" ]]; then
+          echo "::warning::MPS performance floor reported regressions (recorded in summary and bench-data; enforce-floor=false)"
+        fi
 
     - name: Enforce MPS speedup over the reference
       if: ${{ inputs.mode == 'mps' && inputs.mps-compare-reference == 'true' }}
