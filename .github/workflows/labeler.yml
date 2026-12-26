@@ -1,6 +1,6 @@
 name: labeler
 
-# the label inventory lives in .github/labels.yml. The "release notes: *"
+# the label inventory lives in .github/config/labels.yml. The "release notes: *"
 # labels bucket merged PRs for compiling release notes (see
 # docs/release-notes/TEMPLATE.md).
 
@@ -23,4 +23,5 @@ jobs:
     steps:
       - uses: actions/labeler@v7
         with:
+          configuration-path: .github/config/labeler.yml
           sync-labels: true

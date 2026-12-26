@@ -1,0 +1,78 @@
+name: Resolve TensorPlay Build Version
+description: >-
+  Compute TENSORPLAY_BUILD_VERSION and TENSORPLAY_BUILD_NUMBER for release tags,
+  repair dispatches, or nightly builds.
+
+inputs:
+  cuda:
+    description: CUDA variant tag (e.g. "cu132") or "cpu".
+    required: true
+  rocm:
+    description: ROCm variant tag (e.g. "rocm102-multiarch") or empty.
+    required: false
+    default: ""
+  release-tag-name:
+    description: Explicit release tag for repair dispatches (e.g. "v1.5.0").
+    required: false
+    default: ""
+  build-version:
+    description: Base nightly version (e.g. "1.5.0.dev20261226") or empty.
+    required: false
+    default: ""
+  build-number:
+    description: Nightly build number (defaults to "1").
+    required: false
+    default: "1"
+
+runs:
+  using: composite
+  steps:
+    - name: Set TENSORPLAY_BUILD_VERSION on release tags
+      if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.release-tag-name != '' }}
+      shell: bash
+      env:
+        RELEASE_TAG_NAME: ${{ inputs.release-tag-name }}
+        CUDA_VARIANT: ${{ inputs.cuda }}
+        ROCM_VARIANT: ${{ inputs.rocm }}
+      run: |
+        set -euo pipefail
+        if [[ -n "$RELEASE_TAG_NAME" ]]; then
+          build_version="${RELEASE_TAG_NAME#v}"
+        else
+          build_version="${GITHUB_REF_NAME#v}"
+        fi
+        # Release candidate tags use PEP 440 rc segments: v1.5.0-rc1 -> 1.5.0rc1
+        build_version="${build_version/-rc/rc}"
+        if [[ "$CUDA_VARIANT" != "cpu" ]]; then
+          build_version="${build_version}+${CUDA_VARIANT}"
+        elif [[ -n "$ROCM_VARIANT" ]]; then
+          build_version="${build_version}+${ROCM_VARIANT}"
+        fi
+        echo "TENSORPLAY_BUILD_VERSION=${build_version}" >> "$GITHUB_ENV"
+        echo "TENSORPLAY_BUILD_NUMBER=1" >> "$GITHUB_ENV"
+
+    - name: Set TENSORPLAY_BUILD_VERSION for nightly
+      if: ${{ inputs.build-version != '' }}
+      shell: bash
+      env:
+        NIGHTLY_BASE: ${{ inputs.build-version }}
+        NIGHTLY_NUM: ${{ inputs.build-number }}
+        CUDA_VARIANT: ${{ inputs.cuda }}
+        ROCM_VARIANT: ${{ inputs.rocm }}
+      run: |
+        set -euo pipefail
+        build_version="$NIGHTLY_BASE"
+        case "$CUDA_VARIANT" in
+          cpu)
+            if [[ -n "$ROCM_VARIANT" ]]; then
+              build_version="${build_version}+${ROCM_VARIANT}"
+            elif [[ "$RUNNER_OS" != "macOS" ]]; then
+              build_version="${build_version}+cpu"
+            fi
+            ;;
+          *)
+            build_version="${build_version}+${CUDA_VARIANT}"
+            ;;
+        esac
+        echo "TENSORPLAY_BUILD_VERSION=${build_version}" >> "$GITHUB_ENV"
+        echo "TENSORPLAY_BUILD_NUMBER=${NIGHTLY_NUM:-1}" >> "$GITHUB_ENV"

@@ -17,7 +17,7 @@ on:
       - "tensorplay/profiler/**"
       - "test/mps/test_mps.py"
       - "p10/CMakeLists.txt"
-      - ".github/workflows/mps_acceptance.yml"
+      - ".github/workflows/mps-acceptance.yml"
       - ".github/workflows/_binary-build-test.yml"
   workflow_dispatch:
     inputs:

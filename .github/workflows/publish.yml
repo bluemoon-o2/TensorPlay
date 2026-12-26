@@ -59,7 +59,7 @@ on:
         description: >
           Optional runner override for the linux-x86_64 CUDA lanes, e.g.
           "ubuntu-24.04" or "self-hosted". Empty keeps the value from
-          .github/wheel-platforms.json.
+          .github/config/wheel-platforms.json.
         required: false
         type: string
         default: ""
@@ -67,7 +67,7 @@ on:
         description: >
           Optional runner override for the windows-x86_64 CUDA lanes, e.g.
           a larger-runner label. Empty keeps the value from
-          .github/wheel-platforms.json.
+          .github/config/wheel-platforms.json.
         required: false
         type: string
         default: ""
@@ -169,7 +169,7 @@ jobs:
               exit 1
             fi
           fi
-          cuda_matrix="$(jq -c --slurpfile variants .github/cuda-variants.json --arg lcr "$lcr" --arg wcr "${{ inputs.windows_cuda_runner }}" '
+          cuda_matrix="$(jq -c --slurpfile variants .github/config/cuda-variants.json --arg lcr "$lcr" --arg wcr "${{ inputs.windows_cuda_runner }}" '
             [
               .cuda_platforms[] as $platform |
               (if $lcr != "" and $platform.name == "linux-x86_64"
@@ -192,7 +192,7 @@ jobs:
                 build_name: ("tensorplay-" + $platform.name + "-" + $cuda.variant + "-py" + ($python | gsub("\\."; "_")))
               }
             ]
-          ' .github/wheel-platforms.json)"
+          ' .github/config/wheel-platforms.json)"
           # The CPU matrix is unvarianted: one lane per platform x Python.
           # CPU wheels are the only ones PyPI carries (it rejects the +cu
           # local version segment), so the release must always rebuild them.
@@ -207,12 +207,12 @@ jobs:
                 build_name: ("tensorplay-" + $platform.name + "-py" + ($python | gsub("\\."; "_")) + "-cpu")
               }
             ]
-          ' .github/wheel-platforms.json)"
+          ' .github/config/wheel-platforms.json)"
           # The ROCm matrix is a first-class release lane, exactly like the
           # CUDA one: the platform list in wheel-platforms.json names the
           # variants to build by default, and rocm-variants.json carries
           # the per-variant HIP architecture list and build container.
-          rocm_matrix="$(jq -c --slurpfile variants .github/rocm-variants.json '
+          rocm_matrix="$(jq -c --slurpfile variants .github/config/rocm-variants.json '
             [
               .rocm_platforms[] as $platform
               | .python_versions[] as $python
@@ -231,7 +231,7 @@ jobs:
                   build_name: ("tensorplay-" + $platform.name + "-" + $rocm.variant + "-py" + ($python | gsub("\\."; "_")))
                 }
             ]
-          ' .github/wheel-platforms.json)"
+          ' .github/config/wheel-platforms.json)"
           # A repair dispatch narrows the matrices to build names whose
           # text matches any comma-separated substring; an empty filter
           # keeps every lane.

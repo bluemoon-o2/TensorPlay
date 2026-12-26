@@ -365,103 +365,24 @@ jobs:
       # (measured at a near-perfect hit rate) for C, C++, and CUDA alike.
       # Every lane must use the shared object-store backend. A missing secret
       # is a configuration error, not permission to compile without a cache.
-      - name: Set compiler cache location
-        shell: bash
-        env:
-          S3_CACHE_BUCKET: ${{ secrets.S3_CACHE_BUCKET }}
-          S3_CACHE_ENDPOINT: ${{ secrets.S3_CACHE_ENDPOINT }}
-          S3_CACHE_REGION: ${{ secrets.S3_CACHE_REGION }}
-          S3_CACHE_ACCESS_KEY_ID: ${{ secrets.S3_CACHE_ACCESS_KEY_ID }}
-          S3_CACHE_SECRET_ACCESS_KEY: ${{ secrets.S3_CACHE_SECRET_ACCESS_KEY }}
-        run: |
-          if [[ "${{ inputs.s3_cache }}" == '0' ]]; then
-            echo "S3 compiler cache is mandatory; s3_cache=0 is unsupported" >&2
-            exit 1
-          fi
-          for required in S3_CACHE_BUCKET S3_CACHE_ENDPOINT S3_CACHE_ACCESS_KEY_ID S3_CACHE_SECRET_ACCESS_KEY; do
-            if [[ -z "${!required}" ]]; then
-              echo "Missing required S3 compiler-cache secret: $required" >&2
-              exit 1
-            fi
-          done
-          echo "Compiler cache backend: object storage"
-          echo "TP_S3_CACHE=1" >> "$GITHUB_ENV"
-          echo "SCCACHE_BUCKET=$S3_CACHE_BUCKET" >> "$GITHUB_ENV"
-          echo "SCCACHE_ENDPOINT=$S3_CACHE_ENDPOINT" >> "$GITHUB_ENV"
-          echo "SCCACHE_REGION=${S3_CACHE_REGION:-us-east-1}" >> "$GITHUB_ENV"
-          echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
-          # The server must daemonize on unix: a foreground server inherits
-          # the spawning compile's output pipe and keeps it open forever,
-          # which leaves ninja waiting on task EOF (observed as a silent
-          # full-matrix stall). Windows never daemonizes and is unaffected.
-          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
-          echo "AWS_ACCESS_KEY_ID=$S3_CACHE_ACCESS_KEY_ID" >> "$GITHUB_ENV"
-          echo "AWS_SECRET_ACCESS_KEY=$S3_CACHE_SECRET_ACCESS_KEY" >> "$GITHUB_ENV"
-          proxy_exclusions="${NO_PROXY:-${no_proxy:-}}"
-          for host in s3.hf.co .actions.githubusercontent.com api.github.com; do
-            case ",$proxy_exclusions," in
-              *",$host,"*) ;;
-              *) proxy_exclusions="${proxy_exclusions:+$proxy_exclusions,}$host" ;;
-            esac
-          done
-          echo "NO_PROXY=$proxy_exclusions" >> "$GITHUB_ENV"
-          echo "no_proxy=$proxy_exclusions" >> "$GITHUB_ENV"
-          sccache_config="$RUNNER_TEMP/sccache-config"
-          printf '%s\n' 'server_startup_timeout_ms = 120000' > "$sccache_config"
-          echo "SCCACHE_CONF=$sccache_config" >> "$GITHUB_ENV"
-          echo "SCCACHE_ERROR_LOG=$RUNNER_TEMP/sccache-error.log" >> "$GITHUB_ENV"
+      - name: Configure S3 compiler cache
+        uses: ./.github/actions/setup-sccache
+        with:
+          s3-cache: ${{ inputs.s3_cache }}
+          bucket: ${{ secrets.S3_CACHE_BUCKET }}
+          endpoint: ${{ secrets.S3_CACHE_ENDPOINT }}
+          region: ${{ secrets.S3_CACHE_REGION }}
+          access-key-id: ${{ secrets.S3_CACHE_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.S3_CACHE_SECRET_ACCESS_KEY }}
 
-      # Release tags pin the exact version. A repair dispatch derives it
-      # from the requested tag for the same reason -- the wheels it builds
-      # must be identical in version to a fresh tag push. CUDA wheels use a
-      # local version suffix so CPU and CUDA files can coexist in one
-      # GitHub Release.
-      - name: Set TENSORPLAY_BUILD_VERSION on release tags
-        if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.release_tag_name != '' }}
-        shell: bash
-        run: |
-          if [[ -n "${{ inputs.release_tag_name }}" ]]; then
-            build_version="${{ inputs.release_tag_name }}"
-            build_version="${build_version#v}"
-          else
-            build_version="${GITHUB_REF_NAME#v}"
-          fi
-          # Release candidate tags use PEP 440 rc segments:
-          # v1.0.0-rc1 -> 1.0.0rc1
-          build_version="${build_version/-rc/rc}"
-          if [[ "${{ inputs.cuda }}" != "cpu" ]]; then
-            build_version="${build_version}+${{ inputs.cuda }}"
-          elif [[ "${{ inputs.rocm }}" != "" ]]; then
-            build_version="${build_version}+${{ inputs.rocm }}"
-          fi
-          echo "TENSORPLAY_BUILD_VERSION=${build_version}" >> "$GITHUB_ENV"
-          echo "TENSORPLAY_BUILD_NUMBER=1" >> "$GITHUB_ENV"
-
-      # Nightly/preview channel: the caller computed the base version
-      # (X.Y.0.dev<date>, see tools/generate_tensorplay_version.py). Variant
-      # are appended as-is, CPU gets +cpu except on macOS.
-      - name: Set TENSORPLAY_BUILD_VERSION for nightly
-        if: ${{ inputs.build_version != '' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          build_version="${{ inputs.build_version }}"
-          case "${{ inputs.cuda }}" in
-            cpu)
-              if [[ "${{ inputs.rocm }}" != "" ]]; then
-                build_version="${build_version}+${{ inputs.rocm }}"
-              elif [[ "$RUNNER_OS" != "macOS" ]]; then
-                build_version="${build_version}+cpu"
-              fi
-              ;;
-            *)
-              build_version="${build_version}+${{ inputs.cuda }}"
-              ;;
-          esac
-          echo "TENSORPLAY_BUILD_VERSION=${build_version}" >> "$GITHUB_ENV"
-          # The caller's build_number is only non-empty on workflow_dispatch;
-          # fall back to 1 so the version metadata never sees an empty value.
-          echo "TENSORPLAY_BUILD_NUMBER=${{ inputs.build_number || '1' }}" >> "$GITHUB_ENV"
+      - name: Resolve TensorPlay build version
+        uses: ./.github/actions/resolve-version
+        with:
+          cuda: ${{ inputs.cuda }}
+          rocm: ${{ inputs.rocm }}
+          release-tag-name: ${{ inputs.release_tag_name }}
+          build-version: ${{ inputs.build_version }}
+          build-number: ${{ inputs.build_number }}
 
       # ROCm lanes run in a container that mounts the host tool cache at
       # /__t, but the cached interpreter's pip script keeps its host
@@ -496,75 +417,13 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
           df -h / /mnt || df -h /
 
-      # Reuse a toolkit the runner machine already carries when its release
-      # matches the lane's major.minor; only fall back to the installer
-      # download (~4GB per CUDA version) when nothing suitable is installed.
-      - name: Detect preinstalled CUDA toolkit
-        id: cuda-detect
-        if: ${{ inputs.cuda != 'cpu' && runner.os == 'Linux' }}
-        shell: bash
-        run: |
-          want="${{ inputs.cuda_toolkit }}"
-          major_minor="${want%.*}"
-          want_rel="release ${major_minor/./\\.}"
-          search=("/usr/local/cuda-${major_minor}" "/usr/local/cuda")
-          if [[ -n "${TP_TOOLKIT_ROOT:-}" ]]; then
-            # Root-less self-hosted runners stage toolkits under a writable
-            # prefix; prefer that over the installer fallback.
-            search=("${TP_TOOLKIT_ROOT}/cuda-${major_minor}" "${search[@]}")
-          fi
-          for d in "${search[@]}"; do
-            if [[ -x "$d/bin/nvcc" ]] &&
-               "$d/bin/nvcc" --version | grep -q "$want_rel"; then
-              found="$d"
-              break
-            fi
-          done
-          if [[ -n "${found:-}" ]]; then
-            echo "preinstalled=$found" >> "$GITHUB_OUTPUT"
-            echo "CUDA_PATH=$found" >> "$GITHUB_ENV"
-            echo "CUDA_PATH_V${major_minor/./_}=$found" >> "$GITHUB_ENV"
-            echo "$found/bin" >> "$GITHUB_PATH"
-          fi
-
-      # This installs the compiler/toolkit only. Free GitHub-hosted runners
-      # have no GPU, so CUDA kernels are never executed in this workflow.
-      # Cache the toolkit installer across hosted jobs. Compiler objects use
-      # the separate S3 backend, so this cache cannot evict them.
-      - uses: jimver/cuda-toolkit@v0.2.36
-        if: ${{ inputs.cuda != 'cpu' && steps.cuda-detect.outputs.preinstalled == '' }}
-        with:
-          cuda: ${{ inputs.cuda_toolkit }}
-          use-github-cache: 'true'
-
-      - name: Provision CUDA runtime libraries
+      - name: Setup CUDA toolkit and runtime
         if: ${{ inputs.cuda != 'cpu' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          case "${{ inputs.cuda_toolkit }}" in
-            12.*)
-              cudnn_pkg=nvidia-cudnn-cu12
-              nccl_pkg=nvidia-nccl-cu12
-              ;;
-            13.*)
-              cudnn_pkg=nvidia-cudnn-cu13==9.20.0.48
-              nccl_pkg=nvidia-nccl-cu13==2.29.7
-              ;;
-            *)
-              echo "Unsupported CUDA toolkit: ${{ inputs.cuda_toolkit }}" >&2
-              exit 1
-              ;;
-          esac
-          python -m pip install -q "$cudnn_pkg"
-          runtime_root="$(python -c 'import nvidia.cudnn; print(list(nvidia.cudnn.__path__)[0])')"
-          if [[ "$RUNNER_OS" == "Linux" ]]; then
-            python -m pip install -q "$nccl_pkg"
-            nccl_root="$(python -c 'import nvidia.nccl; print(list(nvidia.nccl.__path__)[0])')"
-            echo "LD_LIBRARY_PATH=$runtime_root/lib:$nccl_root/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
-          else
-            echo "$runtime_root/bin" >> "$GITHUB_PATH"
-          fi
+        uses: ./.github/actions/setup-cuda
+        with:
+          cuda: ${{ inputs.cuda }}
+          cuda-toolkit: ${{ inputs.cuda_toolkit }}
+          export-lib64: "false"
 
       # The hosted Linux runners carry 16 GB of RAM and a 3 GB swap file.
       # Multi-architecture compiles and the remaining reduction TUs still
@@ -773,72 +632,13 @@ jobs:
           python -m venv "$RUNNER_TEMP/test-venv"
           echo "$RUNNER_TEMP/test-venv/bin" >> "$GITHUB_PATH"
 
-      - name: Detect preinstalled CUDA toolkit
-        id: cuda-detect
-        if: ${{ inputs.cuda != 'cpu' && runner.os == 'Linux' }}
-        shell: bash
-        run: |
-          want="${{ inputs.cuda_toolkit }}"
-          major_minor="${want%.*}"
-          want_rel="release ${major_minor/./\\.}"
-          search=("/usr/local/cuda-${major_minor}" "/usr/local/cuda")
-          if [[ -n "${TP_TOOLKIT_ROOT:-}" ]]; then
-            search=("${TP_TOOLKIT_ROOT}/cuda-${major_minor}" "${search[@]}")
-          fi
-          for d in "${search[@]}"; do
-            if [[ -x "$d/bin/nvcc" ]] &&
-               "$d/bin/nvcc" --version | grep -q "$want_rel"; then
-              found="$d"
-              break
-            fi
-          done
-          if [[ -n "${found:-}" ]]; then
-            echo "preinstalled=$found" >> "$GITHUB_OUTPUT"
-            echo "CUDA_PATH=$found" >> "$GITHUB_ENV"
-            echo "CUDA_PATH_V${major_minor/./_}=$found" >> "$GITHUB_ENV"
-            echo "$found/bin" >> "$GITHUB_PATH"
-            if [[ -d "$found/lib64" ]]; then
-              echo "LD_LIBRARY_PATH=$found/lib64:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
-            fi
-          fi
-
-      # Windows CUDA wheels resolve their runtime DLLs (cudart, cublas, ...)
-      # from the toolkit's bin directory on PATH; without it the _C extension
-      # fails to import on the test runners.
-      - uses: jimver/cuda-toolkit@v0.2.36
-        if: ${{ inputs.cuda != 'cpu' && steps.cuda-detect.outputs.preinstalled == '' }}
-        with:
-          cuda: ${{ inputs.cuda_toolkit }}
-          use-github-cache: 'true'
-
-      - name: Install CUDA runtime libraries for tests
+      - name: Setup CUDA toolkit and runtime for tests
         if: ${{ inputs.cuda != 'cpu' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          case "${{ inputs.cuda_toolkit }}" in
-            12.*)
-              cudnn_pkg=nvidia-cudnn-cu12
-              nccl_pkg=nvidia-nccl-cu12
-              ;;
-            13.*)
-              cudnn_pkg=nvidia-cudnn-cu13==9.20.0.48
-              nccl_pkg=nvidia-nccl-cu13==2.29.7
-              ;;
-            *)
-              echo "Unsupported CUDA toolkit: ${{ inputs.cuda_toolkit }}" >&2
-              exit 1
-              ;;
-          esac
-          python -m pip install -q "$cudnn_pkg"
-          runtime_root="$(python -c 'import nvidia.cudnn; print(list(nvidia.cudnn.__path__)[0])')"
-          if [[ "$RUNNER_OS" == "Linux" ]]; then
-            python -m pip install -q "$nccl_pkg"
-            nccl_root="$(python -c 'import nvidia.nccl; print(list(nvidia.nccl.__path__)[0])')"
-            echo "LD_LIBRARY_PATH=$runtime_root/lib:$nccl_root/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
-          else
-            echo "$runtime_root/bin" >> "$GITHUB_PATH"
-          fi
+        uses: ./.github/actions/setup-cuda
+        with:
+          cuda: ${{ inputs.cuda }}
+          cuda-toolkit: ${{ inputs.cuda_toolkit }}
+          export-lib64: "true"
 
       - name: Install Linux CPU runtime dependencies
         if: ${{ inputs.cuda == 'cpu' && inputs.rocm == '' && runner.os == 'Linux' }}
@@ -991,230 +791,28 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
-      - name: Run CPU operator, training, and Stax benchmarks
+      - name: Run CPU benchmarks and performance floor
         if: ${{ inputs.run_cpu_benchmarks && inputs.cuda == 'cpu' && inputs.rocm == '' }}
-        shell: bash
-        env:
-          OMP_NUM_THREADS: "2"
-          MKL_NUM_THREADS: "2"
-          OPENBLAS_NUM_THREADS: "2"
-        run: |
-          set -euo pipefail
-          mkdir -p benchmark-results
-          suite="${{ inputs.cpu_benchmark_suite }}"
-          if [[ "$suite" == "all" ]]; then
-            suite=long
-          fi
-          python benchmark/host_probe.py --threads 2 \
-            --json-out benchmark-results/host-probe.json \
-            | tee benchmark-results/host-probe.log
-          python benchmark/bench_cpu_operator.py --suite "$suite" --dtype f32 \
-            --reps 3 --threads 2 --flops --json-out benchmark-results/cpu-operator.json \
-            | tee benchmark-results/cpu-operator.log
-          python benchmark/bench_cpu_operator.py --suite "$suite" --dtype f64 \
-            --reps 3 --threads 2 --flops --json-out benchmark-results/cpu-operator-f64.json \
-            | tee benchmark-results/cpu-operator-f64.log
-          python benchmark/bench_cpu_operator.py --suite "$suite" --dtype bf16 \
-            --reps 3 --threads 2 --flops --json-out benchmark-results/cpu-operator-bf16.json \
-            | tee benchmark-results/cpu-operator-bf16.log
-          python benchmark/bench_train_cpu.py --reps 2 --threads 2 \
-            --json-out benchmark-results/cpu-train.json \
-            | tee benchmark-results/cpu-train.log
-          python benchmark/bench_stax_cpu.py --reps 3 --warmup 2 --threads 2 \
-            --json-out benchmark-results/stax-cpu.json \
-            | tee benchmark-results/stax-cpu.log
-          python benchmark/bench_scaling_curves.py --reps 3 --threads 2 \
-            --json-out benchmark-results/scaling.json \
-            | tee benchmark-results/scaling.log
-
-      - name: Enforce CPU performance floor
-        if: ${{ inputs.run_cpu_benchmarks && inputs.cuda == 'cpu' && inputs.rocm == '' }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          suite="${{ inputs.cpu_benchmark_suite }}"
-          if [[ "$suite" == "all" ]]; then
-            suite=long
-          fi
-          # The gate compares against the same-runner history maintained on
-          # the bench-data branch: each hardware model keeps the most recent
-          # runs, and a new model has no baseline yet, so its first run is
-          # recorded rather than gated.
-          rm -rf bench-data-history
-          if git ls-remote --heads \
-              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
-              bench-data >/dev/null 2>&1; then
-            git clone -q --depth 1 --branch bench-data \
-              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
-              bench-data-history || true
-          fi
-          python benchmark/check_performance_regression.py \
-            --operator-json benchmark-results/cpu-operator.json \
-            --operator-f64-json benchmark-results/cpu-operator-f64.json \
-            --operator-bf16-json benchmark-results/cpu-operator-bf16.json \
-            --train-json benchmark-results/cpu-train.json \
-            --stax-json benchmark-results/stax-cpu.json \
-            --history bench-data-history/latest.json \
-            --host-probe benchmark-results/host-probe.json \
-            --operator-max-slowdown 0.30 \
-            --train-max-slowdown 0.20 \
-            --stax-max-slowdown 0.25 \
-            --stax-compile-max-slowdown 0.50 \
-            --summary-out benchmark-results/cpu-regression-summary.md \
-            --violations-out benchmark-results/cpu-regression-violations.json
-
-      - name: Publish CPU performance summary
-        if: ${{ always() && inputs.run_cpu_benchmarks && inputs.cuda == 'cpu' && inputs.rocm == '' }}
-        shell: bash
-        run: |
-          if [[ -f benchmark-results/cpu-regression-summary.md ]]; then
-            cat benchmark-results/cpu-regression-summary.md >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Upload CPU performance logs
-        if: ${{ always() && inputs.run_cpu_benchmarks && inputs.cuda == 'cpu' && inputs.rocm == '' }}
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/run-benchmarks
         with:
-          name: ${{ inputs.build_name }}-performance
-          path: benchmark-results/
-          retention-days: 30
-          if-no-files-found: warn
+          mode: cpu
+          suite: ${{ inputs.cpu_benchmark_suite }}
+          build-name: ${{ inputs.build_name }}
+          gh-token: ${{ github.token }}
 
-      - name: Run MPS operator benchmark
+      - name: Run MPS benchmarks and performance floor
         if: ${{ inputs.run_mps_benchmarks && runner.os == 'macOS' }}
-        shell: bash
-        env:
-          MPS_BENCH_SUITE: ${{ inputs.mps_benchmark_suite }}
-          MPS_BENCH_CHAIN: ${{ inputs.mps_benchmark_chain_reps || '1' }}
-          MPS_COMPARE_REFERENCE: ${{ inputs.mps_compare_reference }}
-          MPS_REFERENCE_REQUIREMENT: ${{ inputs.mps_reference_requirement }}
-          MPS_REFERENCE_SKIP_CASES: ${{ inputs.mps_reference_skip_cases }}
-          # The CI virtual machine reports its unified memory as almost fully
-          # allocated, so the second runtime's allocator would refuse device
-          # buffers. Disabling its watermark check is the documented way to
-          # run there.
-          PYTORCH_MPS_HIGH_WATERMARK_RATIO: "0.0"
-        run: |
-          set -euo pipefail
-          mkdir -p benchmark-results
-          suite="$MPS_BENCH_SUITE"
-          if [[ "$suite" == "all" ]]; then
-            suite=long
-          fi
-          python benchmark/host_probe.py \
-            --json-out benchmark-results/host-probe.json \
-            | tee benchmark-results/host-probe.log
-          if [[ "$MPS_COMPARE_REFERENCE" == "true" ]]; then
-            # One process times both runtimes: the samples of a case alternate
-            # between the two sides, so each pair shares the host window that
-            # produced it instead of depending on when its pass happened to
-            # run.  The macOS 15 image creates the heaps the second runtime
-            # allocates from, and the watermark override above keeps it from
-            # refusing device buffers.
-            python -m pip install -q "$MPS_REFERENCE_REQUIREMENT"
-            # A pass can abort mid-run on a device the second runtime does not
-            # handle well; the cases it already timed are kept and the gate
-            # reports the rest as unpaired.
-            set +e
-            python benchmark/bench_mps_operator.py --paired \
-              --suite "$suite" --dtype f32 --reps 3 --chain "$MPS_BENCH_CHAIN" \
-              --skip-cases "$MPS_REFERENCE_SKIP_CASES" \
-              --json-out benchmark-results/mps-operator.json \
-              --reference-json-out benchmark-results/mps-operator-reference.json \
-              | tee benchmark-results/mps-operator.log
-            status=${PIPESTATUS[0]}
-            set -e
-            if [[ "$status" != "0" ]]; then
-              echo "::warning::the paired benchmark pass ended with status $status"
-            fi
-          else
-            python benchmark/bench_mps_operator.py --suite "$suite" \
-              --dtype f32 --reps 3 --chain "$MPS_BENCH_CHAIN" \
-              --json-out benchmark-results/mps-operator.json \
-              | tee benchmark-results/mps-operator.log
-          fi
-
-      - name: Enforce MPS performance floor
-        if: ${{ inputs.run_mps_benchmarks && runner.os == 'macOS' }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          suite="${{ inputs.mps_benchmark_suite }}"
-          if [[ "$suite" == "all" ]]; then
-            suite=long
-          fi
-          # The gate compares against the same-runner history maintained on
-          # the bench-data branch: each hardware model keeps the most recent
-          # runs, and a new model has no baseline yet, so its first run is
-          # recorded rather than gated.
-          rm -rf bench-data-history
-          if git ls-remote --heads \
-              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
-              bench-data >/dev/null 2>&1; then
-            git clone -q --depth 1 --branch bench-data \
-              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
-              bench-data-history || true
-          fi
-          python benchmark/test_mps_performance_regression.py
-          python benchmark/test_mps_reference_speedup.py
-          python benchmark/check_mps_performance_regression.py \
-            --operator-json benchmark-results/mps-operator.json \
-            --operator-reference-json benchmark-results/mps-operator-reference.json \
-            --history bench-data-history/latest.json \
-            --host-probe benchmark-results/host-probe.json \
-            --operator-max-slowdown 0.30 \
-            --summary-out benchmark-results/mps-regression-summary.md
-
-      - name: Enforce MPS speedup over the reference
-        if: ${{ inputs.run_mps_benchmarks && inputs.mps_compare_reference && runner.os == 'macOS' }}
-        shell: bash
-        env:
-          REQUIRE_SPEEDUP_WIN: ${{ inputs.mps_require_speedup_win }}
-        run: |
-          set -euo pipefail
-          # The run records whether the paired inventory was actually timed;
-          # a missing pair is a gate failure, not a pass.
-          set +e
-          python benchmark/check_mps_reference_speedup.py \
-            --operator-json benchmark-results/mps-operator.json \
-            --reference-json benchmark-results/mps-operator-reference.json \
-            --min-geomean 1.0 \
-            --min-win-rate 0.0 \
-            --summary-out benchmark-results/mps-speedup-summary.md \
-            | tee benchmark-results/mps-speedup.log
-          status=${PIPESTATUS[0]}
-          set -e
-          if [[ "$REQUIRE_SPEEDUP_WIN" == "true" && "$status" != "0" ]]; then
-            echo "::error::MPS speedup gate failed"
-            exit "$status"
-          fi
-          if [[ "$status" != "0" ]]; then
-            echo "::warning::MPS speedup gate reported a shortfall; the run is recording only"
-          fi
-
-      - name: Publish MPS performance summary
-        if: ${{ always() && inputs.run_mps_benchmarks && runner.os == 'macOS' }}
-        shell: bash
-        run: |
-          if [[ -f benchmark-results/mps-regression-summary.md ]]; then
-            cat benchmark-results/mps-regression-summary.md >> "$GITHUB_STEP_SUMMARY"
-          fi
-          if [[ -f benchmark-results/mps-speedup-summary.md ]]; then
-            cat benchmark-results/mps-speedup-summary.md >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Upload MPS performance logs
-        if: ${{ always() && inputs.run_mps_benchmarks && runner.os == 'macOS' }}
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/run-benchmarks
         with:
-          name: ${{ inputs.build_name }}-mps-performance
-          path: benchmark-results/
-          retention-days: 30
-          if-no-files-found: warn
+          mode: mps
+          suite: ${{ inputs.mps_benchmark_suite }}
+          build-name: ${{ inputs.build_name }}
+          gh-token: ${{ github.token }}
+          mps-chain-reps: ${{ inputs.mps_benchmark_chain_reps || '1' }}
+          mps-compare-reference: ${{ inputs.mps_compare_reference }}
+          mps-reference-requirement: ${{ inputs.mps_reference_requirement }}
+          mps-reference-skip-cases: ${{ inputs.mps_reference_skip_cases }}
+          mps-require-speedup-win: ${{ inputs.mps_require_speedup_win }}
 
   release:
     name: ${{ inputs.build_name }}-release

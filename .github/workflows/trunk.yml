@@ -60,7 +60,7 @@ jobs:
           set -euo pipefail
           # Trunk lane: newest toolkit only, one wheel per CUDA platform;
           # tags and release branches build every configured variant.
-          cuda_trunk_matrix="$(jq -c --slurpfile variants .github/cuda-variants.json '
+          cuda_trunk_matrix="$(jq -c --slurpfile variants .github/config/cuda-variants.json '
             [
               .cuda_platforms[] as $platform |
               {
@@ -72,7 +72,7 @@ jobs:
                 build_name: ("tensorplay-" + $platform.name + "-" + ($variants[0][-1].variant) + "-py3_12")
               }
             ]
-          ' .github/wheel-platforms.json)"
+          ' .github/config/wheel-platforms.json)"
           echo "cuda_trunk=$cuda_trunk_matrix" >> "$GITHUB_OUTPUT"
           # Trunk verifies one Python per platform (matching the CUDA
           # trunk lane): the four wheels of a platform compile identical
@@ -89,8 +89,8 @@ jobs:
                 build_name: ("tensorplay-" + $platform.name + "-py3_12-cpu")
               }
             ]
-          ' .github/wheel-platforms.json)"
-          cuda_matrix="$(jq -c --slurpfile variants .github/cuda-variants.json '
+          ' .github/config/wheel-platforms.json)"
+          cuda_matrix="$(jq -c --slurpfile variants .github/config/cuda-variants.json '
             [
               .cuda_platforms[] as $platform |
               .python_versions[] as $python |
@@ -104,7 +104,7 @@ jobs:
                 build_name: ("tensorplay-" + $platform.name + "-" + $cuda.variant + "-py" + ($python | gsub("\\."; "_")))
               }
             ]
-          ' .github/wheel-platforms.json)"
+          ' .github/config/wheel-platforms.json)"
           echo "cpu=$cpu_matrix" >> "$GITHUB_OUTPUT"
           echo "cuda=$cuda_matrix" >> "$GITHUB_OUTPUT"
       - id: nightly-version

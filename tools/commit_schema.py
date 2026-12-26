@@ -8,7 +8,7 @@ Central definition of the commit message convention, consumed by:
   - the advisory main-branch commit check (.github/workflows/commit-lint.yml)
 
 The scope-enum maps 1:1 to the "release notes: *" label family
-(.github/labels.yml), so commit scopes, PR labels and release-notes sections
+(.github/config/labels.yml), so commit scopes, PR labels and release-notes sections
 stay consistent.
 
 Versioning is deliberately NOT handled here or by `cz bump`: versions follow
@@ -41,7 +41,7 @@ TYPE_ENUM = (
     "test",
 )
 
-# 1:1 with the "release notes: *" label family in .github/labels.yml.
+# 1:1 with the "release notes: *" label family in .github/config/labels.yml.
 SCOPE_ENUM = (
     "frontend",
     "autograd",

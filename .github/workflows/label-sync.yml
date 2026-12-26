@@ -28,7 +28,7 @@ jobs:
 
       - uses: EndBug/label-sync@v2
         with:
-          config-file: .github/labels.yml
+          config-file: .github/config/labels.yml
           dry-run: ${{ inputs.dry_run }}
           # Never delete labels that are not in the inventory: release-notes
           # labels already applied to merged PRs must survive.

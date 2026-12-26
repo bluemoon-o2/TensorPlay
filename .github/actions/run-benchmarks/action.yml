@@ -1,0 +1,242 @@
+name: Run Performance Benchmarks and Floors
+description: >-
+  Run CPU or MPS operator/training/Stax benchmarks, enforce same-hardware
+  regression floors against the bench-data branch, publish step summaries,
+  and upload benchmark logs.
+
+inputs:
+  mode:
+    description: Benchmark mode ("cpu" or "mps").
+    required: true
+  suite:
+    description: Benchmark suite ("short", "long", or "all").
+    required: false
+    default: "short"
+  build-name:
+    description: Build lane name used as artifact prefix.
+    required: true
+  gh-token:
+    description: GitHub token used to clone bench-data history.
+    required: true
+  mps-chain-reps:
+    description: MPS benchmark chain repetitions.
+    required: false
+    default: "1"
+  mps-compare-reference:
+    description: Run paired reference comparison on MPS.
+    required: false
+    default: "false"
+  mps-reference-requirement:
+    description: Pip requirement string for the MPS reference runtime.
+    required: false
+    default: ""
+  mps-reference-skip-cases:
+    description: Comma-separated cases skipped in paired MPS comparison.
+    required: false
+    default: ""
+  mps-require-speedup-win:
+    description: Fail the job if MPS speedup gate fails.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Run CPU operator, training, and Stax benchmarks
+      if: ${{ inputs.mode == 'cpu' }}
+      shell: bash
+      env:
+        BENCH_SUITE: ${{ inputs.suite }}
+        OMP_NUM_THREADS: "2"
+        MKL_NUM_THREADS: "2"
+        OPENBLAS_NUM_THREADS: "2"
+      run: |
+        set -euo pipefail
+        mkdir -p benchmark-results
+        suite="$BENCH_SUITE"
+        if [[ "$suite" == "all" ]]; then
+          suite=long
+        fi
+        python benchmark/host_probe.py --threads 2 \
+          --json-out benchmark-results/host-probe.json \
+          | tee benchmark-results/host-probe.log
+        python benchmark/bench_cpu_operator.py --suite "$suite" --dtype f32 \
+          --reps 3 --threads 2 --flops --json-out benchmark-results/cpu-operator.json \
+          | tee benchmark-results/cpu-operator.log
+        python benchmark/bench_cpu_operator.py --suite "$suite" --dtype f64 \
+          --reps 3 --threads 2 --flops --json-out benchmark-results/cpu-operator-f64.json \
+          | tee benchmark-results/cpu-operator-f64.log
+        python benchmark/bench_cpu_operator.py --suite "$suite" --dtype bf16 \
+          --reps 3 --threads 2 --flops --json-out benchmark-results/cpu-operator-bf16.json \
+          | tee benchmark-results/cpu-operator-bf16.log
+        python benchmark/bench_train_cpu.py --reps 2 --threads 2 \
+          --json-out benchmark-results/cpu-train.json \
+          | tee benchmark-results/cpu-train.log
+        python benchmark/bench_stax_cpu.py --reps 3 --warmup 2 --threads 2 \
+          --json-out benchmark-results/stax-cpu.json \
+          | tee benchmark-results/stax-cpu.log
+        python benchmark/bench_scaling_curves.py --reps 3 --threads 2 \
+          --json-out benchmark-results/scaling.json \
+          | tee benchmark-results/scaling.log
+
+    - name: Enforce CPU performance floor
+      if: ${{ inputs.mode == 'cpu' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.gh-token }}
+      run: |
+        set -euo pipefail
+        rm -rf bench-data-history
+        if git ls-remote --heads \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            bench-data >/dev/null 2>&1; then
+          git clone -q --depth 1 --branch bench-data \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            bench-data-history || true
+        fi
+        python benchmark/check_performance_regression.py \
+          --operator-json benchmark-results/cpu-operator.json \
+          --operator-f64-json benchmark-results/cpu-operator-f64.json \
+          --operator-bf16-json benchmark-results/cpu-operator-bf16.json \
+          --train-json benchmark-results/cpu-train.json \
+          --stax-json benchmark-results/stax-cpu.json \
+          --history bench-data-history/latest.json \
+          --host-probe benchmark-results/host-probe.json \
+          --operator-max-slowdown 0.30 \
+          --train-max-slowdown 0.20 \
+          --stax-max-slowdown 0.25 \
+          --stax-compile-max-slowdown 0.50 \
+          --summary-out benchmark-results/cpu-regression-summary.md \
+          --violations-out benchmark-results/cpu-regression-violations.json
+
+    - name: Publish CPU performance summary
+      if: ${{ always() && inputs.mode == 'cpu' }}
+      shell: bash
+      run: |
+        if [[ -f benchmark-results/cpu-regression-summary.md ]]; then
+          cat benchmark-results/cpu-regression-summary.md >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Upload CPU performance logs
+      if: ${{ always() && inputs.mode == 'cpu' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.build-name }}-performance
+        path: benchmark-results/
+        retention-days: 30
+        if-no-files-found: warn
+
+    - name: Run MPS operator benchmark
+      if: ${{ inputs.mode == 'mps' }}
+      shell: bash
+      env:
+        MPS_BENCH_SUITE: ${{ inputs.suite }}
+        MPS_BENCH_CHAIN: ${{ inputs.mps-chain-reps || '1' }}
+        MPS_COMPARE_REFERENCE: ${{ inputs.mps-compare-reference }}
+        MPS_REFERENCE_REQUIREMENT: ${{ inputs.mps-reference-requirement }}
+        MPS_REFERENCE_SKIP_CASES: ${{ inputs.mps-reference-skip-cases }}
+        PYTORCH_MPS_HIGH_WATERMARK_RATIO: "0.0"
+      run: |
+        set -euo pipefail
+        mkdir -p benchmark-results
+        suite="$MPS_BENCH_SUITE"
+        if [[ "$suite" == "all" ]]; then
+          suite=long
+        fi
+        python benchmark/host_probe.py \
+          --json-out benchmark-results/host-probe.json \
+          | tee benchmark-results/host-probe.log
+        if [[ "$MPS_COMPARE_REFERENCE" == "true" ]]; then
+          if command -v uv >/dev/null 2>&1; then
+            uv pip install --python "$(command -v python)" -q "$MPS_REFERENCE_REQUIREMENT"
+          else
+            python -m pip install -q "$MPS_REFERENCE_REQUIREMENT"
+          fi
+          set +e
+          python benchmark/bench_mps_operator.py --paired \
+            --suite "$suite" --dtype f32 --reps 3 --chain "$MPS_BENCH_CHAIN" \
+            --skip-cases "$MPS_REFERENCE_SKIP_CASES" \
+            --json-out benchmark-results/mps-operator.json \
+            --reference-json-out benchmark-results/mps-operator-reference.json \
+            | tee benchmark-results/mps-operator.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [[ "$status" != "0" ]]; then
+            echo "::warning::the paired benchmark pass ended with status $status"
+          fi
+        else
+          python benchmark/bench_mps_operator.py --suite "$suite" \
+            --dtype f32 --reps 3 --chain "$MPS_BENCH_CHAIN" \
+            --json-out benchmark-results/mps-operator.json \
+            | tee benchmark-results/mps-operator.log
+        fi
+
+    - name: Enforce MPS performance floor
+      if: ${{ inputs.mode == 'mps' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.gh-token }}
+      run: |
+        set -euo pipefail
+        rm -rf bench-data-history
+        if git ls-remote --heads \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            bench-data >/dev/null 2>&1; then
+          git clone -q --depth 1 --branch bench-data \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            bench-data-history || true
+        fi
+        python benchmark/test_mps_performance_regression.py
+        python benchmark/test_mps_reference_speedup.py
+        python benchmark/check_mps_performance_regression.py \
+          --operator-json benchmark-results/mps-operator.json \
+          --operator-reference-json benchmark-results/mps-operator-reference.json \
+          --history bench-data-history/latest.json \
+          --host-probe benchmark-results/host-probe.json \
+          --operator-max-slowdown 0.30 \
+          --summary-out benchmark-results/mps-regression-summary.md
+
+    - name: Enforce MPS speedup over the reference
+      if: ${{ inputs.mode == 'mps' && inputs.mps-compare-reference == 'true' }}
+      shell: bash
+      env:
+        REQUIRE_SPEEDUP_WIN: ${{ inputs.mps-require-speedup-win }}
+      run: |
+        set -euo pipefail
+        set +e
+        python benchmark/check_mps_reference_speedup.py \
+          --operator-json benchmark-results/mps-operator.json \
+          --reference-json benchmark-results/mps-operator-reference.json \
+          --min-geomean 1.0 \
+          --min-win-rate 0.0 \
+          --summary-out benchmark-results/mps-speedup-summary.md \
+          | tee benchmark-results/mps-speedup.log
+        status=${PIPESTATUS[0]}
+        set -e
+        if [[ "$REQUIRE_SPEEDUP_WIN" == "true" && "$status" != "0" ]]; then
+          echo "::error::MPS speedup gate failed"
+          exit "$status"
+        fi
+        if [[ "$status" != "0" ]]; then
+          echo "::warning::MPS speedup gate reported a shortfall; the run is recording only"
+        fi
+
+    - name: Publish MPS performance summary
+      if: ${{ always() && inputs.mode == 'mps' }}
+      shell: bash
+      run: |
+        if [[ -f benchmark-results/mps-regression-summary.md ]]; then
+          cat benchmark-results/mps-regression-summary.md >> "$GITHUB_STEP_SUMMARY"
+        fi
+        if [[ -f benchmark-results/mps-speedup-summary.md ]]; then
+          cat benchmark-results/mps-speedup-summary.md >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Upload MPS performance logs
+      if: ${{ always() && inputs.mode == 'mps' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.build-name }}-mps-performance
+        path: benchmark-results/
+        retention-days: 30
+        if-no-files-found: warn

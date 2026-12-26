@@ -60,7 +60,7 @@ on:
       - "benchmark/check_mps_performance_regression.py"
       - "benchmark/check_mps_reference_speedup.py"
       - "benchmark/test_mps_reference_speedup.py"
-      - ".github/workflows/mps_benchmark.yml"
+      - ".github/workflows/mps-benchmark.yml"
       - ".github/workflows/_binary-build-test.yml"
 permissions: read-all
 

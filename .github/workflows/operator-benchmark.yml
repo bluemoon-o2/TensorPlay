@@ -20,7 +20,7 @@ on:
   pull_request:
     paths:
       - "benchmark/**"
-      - ".github/workflows/operator_benchmark.yml"
+      - ".github/workflows/operator-benchmark.yml"
 permissions: read-all
 
 concurrency:

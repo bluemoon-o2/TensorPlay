@@ -306,9 +306,9 @@ pip install tensorplay \
 ```
 
 > [!NOTE]
-> Make sure your Python version matches the wheel tags (e.g. `cp311` for Python 3.11). Prebuilt wheels cover Python 3.11–3.13; 3.14 and 3.15 build from source. For CUDA wheels, the driver and runtime must support the CUDA version of the wheel. The full variant list lives in [`.github/cuda-variants.json`](.github/cuda-variants.json).
+> Make sure your Python version matches the wheel tags (e.g. `cp311` for Python 3.11). Prebuilt wheels cover Python 3.11–3.13; 3.14 and 3.15 build from source. For CUDA wheels, the driver and runtime must support the CUDA version of the wheel. The full variant list lives in [`.github/config/cuda-variants.json`](.github/config/cuda-variants.json).
 >
-> **Backends by channel.** The macOS CPU wheels carry the **MPS** (Metal Performance Shaders) backend enabled by default — no separate wheel is needed. **ROCm** wheels (AMD/HIP) are built as a default release lane and published on their own ROCm pip index ([`.github/rocm-variants.json`](.github/rocm-variants.json)).
+> **Backends by channel.** The macOS CPU wheels carry the **MPS** (Metal Performance Shaders) backend enabled by default — no separate wheel is needed. **ROCm** wheels (AMD/HIP) are built as a default release lane and published on their own ROCm pip index ([`.github/config/rocm-variants.json`](.github/config/rocm-variants.json)).
 
 > [!TIP]
 > The CUDA 13.0 wheels carry native SASS for compute capabilities `7.5`, `8.0`, `8.6`, `9.0`, `10.0` and `12.0`, with fatbin compression enabled; nightly wheels also embed `12.0` PTX so newer capabilities such as 12.1 can JIT. If your GPU has a different compute capability (or the wheel fails to run on your device), [build from source](#from-source) instead and set `TP_CUDA_ARCH_LIST` (or `CMAKE_CUDA_ARCHITECTURES`) to your targets — the default auto-detects the local GPU.
@@ -819,7 +819,7 @@ Metric kernels use fused reductions where possible. On CPU (AVX2, 8 threads), se
 | MAE (10k×64) | 0.01 ms | 0.04 ms | 2.8× |
 | Kendall tau-b (n=200) | 4.8 ms | 124 ms | 26× |
 
-Measured highlights from the [white paper](docs/whitepaper/main.pdf), §9 — a snapshot of current `main`: the dispatcher adds the same sub-1% sliver on CPU, CUDA and Vulkan paths; the CUDA backend covers 1,262 unique ops (97% of the CPU surface, 1,233 ops); the Vulkan backend ships 224 ops backed by 6.8k lines of GLSL shaders across 102 files. The **MPS** backend adds Metal-accelerated kernels on macOS — tensor ops, convolutions, attention/LLM kernels (RMSNorm, SDPA, top-k sampling, fused AdamW) — with its own operator benchmark and a CI performance floor ([`bench_mps_operator.py`](benchmark/bench_mps_operator.py), [`mps_benchmark.yml`](.github/workflows/mps_benchmark.yml)). The **ROCm** lane builds and smoke-tests AMD/HIP wheels in the ROCm container on every release and nightly run. The pytest suite defines <!-- tp-stats:tests-collected:begin -->18,712<!-- tp-stats:tests-collected:end --> test functions.
+Measured highlights from the [white paper](docs/whitepaper/main.pdf), §9 — a snapshot of current `main`: the dispatcher adds the same sub-1% sliver on CPU, CUDA and Vulkan paths; the CUDA backend covers 1,262 unique ops (97% of the CPU surface, 1,233 ops); the Vulkan backend ships 224 ops backed by 6.8k lines of GLSL shaders across 102 files. The **MPS** backend adds Metal-accelerated kernels on macOS — tensor ops, convolutions, attention/LLM kernels (RMSNorm, SDPA, top-k sampling, fused AdamW) — with its own operator benchmark and a CI performance floor ([`bench_mps_operator.py`](benchmark/bench_mps_operator.py), [`mps-benchmark.yml`](.github/workflows/mps-benchmark.yml)). The **ROCm** lane builds and smoke-tests AMD/HIP wheels in the ROCm container on every release and nightly run. The pytest suite defines <!-- tp-stats:tests-collected:begin -->18,712<!-- tp-stats:tests-collected:end --> test functions.
 
 Scripts and methodology: [benchmark/README.md](benchmark/README.md).
 

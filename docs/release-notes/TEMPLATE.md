@@ -5,7 +5,7 @@ Compile these notes with the following workflow:
 
 1. Bucket: every merged PR between the previous release tag and this one
    carries a "release notes: *" label (applied automatically from paths via
-   .github/labeler.yml, adjust manually when needed). List them with:
+   .github/config/labeler.yml, adjust manually when needed). List them with:
 
      gh pr list --repo bluemoon-o2/TensorPlay --state merged --limit 200 \
        --search "label:\"release notes: compiler\" merged:>=<prev-release-date>" \

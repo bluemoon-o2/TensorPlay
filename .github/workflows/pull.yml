@@ -33,7 +33,7 @@ jobs:
       actions: read
       id-token: write
       attestations: write
-    uses: ./.github/workflows/cuda_acceptance.yml
+    uses: ./.github/workflows/cuda-acceptance.yml
     with:
       runs_on: ${{ vars.TP_CUDA_TEST_RUNNER }}
     secrets: inherit

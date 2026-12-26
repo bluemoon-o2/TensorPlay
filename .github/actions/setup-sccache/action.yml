@@ -1,0 +1,76 @@
+name: Setup S3 sccache
+description: >-
+  Configure mandatory object-storage sccache environment variables, proxy
+  exclusions, and daemon startup timeout for C, C++, CUDA, and HIP builds.
+
+inputs:
+  s3-cache:
+    description: Must not be '0'; S3 compiler cache is mandatory.
+    required: false
+    default: "1"
+  bucket:
+    description: S3 bucket name for sccache.
+    required: true
+  endpoint:
+    description: S3 endpoint URL for sccache.
+    required: true
+  region:
+    description: S3 region (defaults to us-east-1).
+    required: false
+    default: "us-east-1"
+  access-key-id:
+    description: S3 access key ID.
+    required: true
+  secret-access-key:
+    description: S3 secret access key.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Set compiler cache location
+      shell: bash
+      env:
+        S3_CACHE_ENABLED: ${{ inputs.s3-cache }}
+        S3_CACHE_BUCKET: ${{ inputs.bucket }}
+        S3_CACHE_ENDPOINT: ${{ inputs.endpoint }}
+        S3_CACHE_REGION: ${{ inputs.region }}
+        S3_CACHE_ACCESS_KEY_ID: ${{ inputs.access-key-id }}
+        S3_CACHE_SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
+      run: |
+        set -euo pipefail
+        if [[ "$S3_CACHE_ENABLED" == '0' ]]; then
+          echo "S3 compiler cache is mandatory; s3_cache=0 is unsupported" >&2
+          exit 1
+        fi
+        for required in S3_CACHE_BUCKET S3_CACHE_ENDPOINT S3_CACHE_ACCESS_KEY_ID S3_CACHE_SECRET_ACCESS_KEY; do
+          if [[ -z "${!required}" ]]; then
+            echo "Missing required S3 compiler-cache secret: $required" >&2
+            exit 1
+          fi
+        done
+        echo "Compiler cache backend: object storage"
+        echo "TP_S3_CACHE=1" >> "$GITHUB_ENV"
+        echo "SCCACHE_BUCKET=$S3_CACHE_BUCKET" >> "$GITHUB_ENV"
+        echo "SCCACHE_ENDPOINT=$S3_CACHE_ENDPOINT" >> "$GITHUB_ENV"
+        echo "SCCACHE_REGION=${S3_CACHE_REGION:-us-east-1}" >> "$GITHUB_ENV"
+        echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
+        # The server must daemonize on unix: a foreground server inherits
+        # the spawning compile's output pipe and keeps it open forever,
+        # which leaves ninja waiting on task EOF.
+        echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+        echo "AWS_ACCESS_KEY_ID=$S3_CACHE_ACCESS_KEY_ID" >> "$GITHUB_ENV"
+        echo "AWS_SECRET_ACCESS_KEY=$S3_CACHE_SECRET_ACCESS_KEY" >> "$GITHUB_ENV"
+        proxy_exclusions="${NO_PROXY:-${no_proxy:-}}"
+        for host in s3.hf.co .actions.githubusercontent.com api.github.com; do
+          case ",$proxy_exclusions," in
+            *",$host,"*) ;;
+            *) proxy_exclusions="${proxy_exclusions:+$proxy_exclusions,}$host" ;;
+          esac
+        done
+        echo "NO_PROXY=$proxy_exclusions" >> "$GITHUB_ENV"
+        echo "no_proxy=$proxy_exclusions" >> "$GITHUB_ENV"
+        sccache_config="$RUNNER_TEMP/sccache-config"
+        printf '%s\n' 'server_startup_timeout_ms = 120000' > "$sccache_config"
+        echo "SCCACHE_CONF=$sccache_config" >> "$GITHUB_ENV"
+        echo "SCCACHE_ERROR_LOG=$RUNNER_TEMP/sccache-error.log" >> "$GITHUB_ENV"

@@ -96,7 +96,7 @@ pip install --pre tensorplay --index-url https://download.tensorplay.cn/whl/nigh
 ## Release notes mechanics
 
 - The labeler workflow applies `release notes: *` labels from paths
-  (`.github/labeler.yml`); adjust labels manually when a PR spans subsystems.
+  (`.github/config/labeler.yml`); adjust labels manually when a PR spans subsystems.
 - Commit scopes map 1:1 to the label family (see CONTRIBUTING.md table), so
   direct pushes stay bucketable too.
 - `BREAKING CHANGE:` footers are collected into the Backwards Incompatible

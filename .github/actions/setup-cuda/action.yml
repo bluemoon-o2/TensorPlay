@@ -1,0 +1,91 @@
+name: Setup CUDA Toolkit and Runtime
+description: >-
+  Detect a preinstalled CUDA toolkit or install the requested version via
+  jimver/cuda-toolkit, then provision pinned cuDNN and NCCL runtime libraries.
+
+inputs:
+  cuda:
+    description: CUDA variant tag (e.g. "cu132") or "cpu" to skip.
+    required: true
+  cuda-toolkit:
+    description: CUDA Toolkit version (e.g. "13.2.2").
+    required: true
+  export-lib64:
+    description: Add <cuda>/lib64 to LD_LIBRARY_PATH when preinstalled on Linux.
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Detect preinstalled CUDA toolkit
+      id: cuda-detect
+      if: ${{ inputs.cuda != 'cpu' && runner.os == 'Linux' }}
+      shell: bash
+      env:
+        WANT_TOOLKIT: ${{ inputs.cuda-toolkit }}
+        EXPORT_LIB64: ${{ inputs.export-lib64 }}
+      run: |
+        set -euo pipefail
+        major_minor="${WANT_TOOLKIT%.*}"
+        want_rel="release ${major_minor/./\\.}"
+        search=("/usr/local/cuda-${major_minor}" "/usr/local/cuda")
+        if [[ -n "${TP_TOOLKIT_ROOT:-}" ]]; then
+          search=("${TP_TOOLKIT_ROOT}/cuda-${major_minor}" "${search[@]}")
+        fi
+        for d in "${search[@]}"; do
+          if [[ -x "$d/bin/nvcc" ]] &&
+             "$d/bin/nvcc" --version | grep -q "$want_rel"; then
+            found="$d"
+            break
+          fi
+        done
+        if [[ -n "${found:-}" ]]; then
+          echo "preinstalled=$found" >> "$GITHUB_OUTPUT"
+          echo "CUDA_PATH=$found" >> "$GITHUB_ENV"
+          echo "CUDA_PATH_V${major_minor/./_}=$found" >> "$GITHUB_ENV"
+          echo "$found/bin" >> "$GITHUB_PATH"
+          if [[ "$EXPORT_LIB64" == "true" && -d "$found/lib64" ]]; then
+            echo "LD_LIBRARY_PATH=$found/lib64:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          fi
+        fi
+
+    - uses: jimver/cuda-toolkit@v0.2.36
+      if: ${{ inputs.cuda != 'cpu' && steps.cuda-detect.outputs.preinstalled == '' }}
+      with:
+        cuda: ${{ inputs.cuda-toolkit }}
+        use-github-cache: 'true'
+
+    - name: Provision CUDA runtime libraries
+      if: ${{ inputs.cuda != 'cpu' }}
+      shell: bash
+      env:
+        WANT_TOOLKIT: ${{ inputs.cuda-toolkit }}
+      run: |
+        set -euo pipefail
+        case "$WANT_TOOLKIT" in
+          13.*)
+            cudnn_pkg="nvidia-cudnn-cu13==9.20.0.48"
+            nccl_pkg="nvidia-nccl-cu13==2.29.7"
+            ;;
+          *)
+            echo "Unsupported CUDA toolkit: $WANT_TOOLKIT (CUDA 13.x required)" >&2
+            exit 1
+            ;;
+        esac
+        install_pkg() {
+          if command -v uv >/dev/null 2>&1; then
+            uv pip install --python "$(command -v python)" -q "$@"
+          else
+            python -m pip install -q "$@"
+          fi
+        }
+        install_pkg "$cudnn_pkg"
+        runtime_root="$(python -c 'import nvidia.cudnn; print(list(nvidia.cudnn.__path__)[0])')"
+        if [[ "$RUNNER_OS" == "Linux" ]]; then
+          install_pkg "$nccl_pkg"
+          nccl_root="$(python -c 'import nvidia.nccl; print(list(nvidia.nccl.__path__)[0])')"
+          echo "LD_LIBRARY_PATH=$runtime_root/lib:$nccl_root/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+        else
+          echo "$runtime_root/bin" >> "$GITHUB_PATH"
+        fi

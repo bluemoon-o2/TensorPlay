@@ -51,23 +51,23 @@ on:
         type: string
         default: ""
         description: >-
-          Space-separated CPU platform names from .github/wheel-platforms.json
+          Space-separated CPU platform names from .github/config/wheel-platforms.json
           to build, for example "linux-x86_64 macos-arm64". Empty means all.
       cuda_variants:
         required: false
         type: string
         default: "cu132"
         description: >-
-          Space-separated CUDA variants from .github/cuda-variants.json to
+          Space-separated CUDA variants from .github/config/cuda-variants.json to
           build. Only "cu132" is supported; empty also selects cu132.
       rocm_variants:
         required: false
         type: string
         default: ""
         description: >-
-          Space-separated ROCm variants from .github/rocm-variants.json to
+          Space-separated ROCm variants from .github/config/rocm-variants.json to
           build. Empty builds every variant listed in the rocm platform
-          definitions of .github/wheel-platforms.json.
+          definitions of .github/config/wheel-platforms.json.
 
 permissions: read-all
 
@@ -131,9 +131,9 @@ jobs:
                   build_name: ("tensorplay-" + $platform.name + "-py" + ($python | gsub("\\."; "_")) + "-cpu-nightly")
                 }
             ]
-          ' .github/wheel-platforms.json)"
+          ' .github/config/wheel-platforms.json)"
           cuda_matrix="$(jq -c \
-            --slurpfile variants .github/cuda-variants.json \
+            --slurpfile variants .github/config/cuda-variants.json \
             --argjson cuda_list "$cuda_list" '
             [
               .cuda_platforms[] as $platform
@@ -149,9 +149,9 @@ jobs:
                   build_name: ("tensorplay-" + $platform.name + "-" + $cuda.variant + "-py" + ($python | gsub("\\."; "_")) + "-nightly")
                 }
             ]
-          ' .github/wheel-platforms.json)"
+          ' .github/config/wheel-platforms.json)"
           rocm_matrix="$(jq -c \
-            --slurpfile variants .github/rocm-variants.json \
+            --slurpfile variants .github/config/rocm-variants.json \
             --argjson rocm_list "$rocm_list" '
             [
               .rocm_platforms[] as $platform
@@ -172,12 +172,12 @@ jobs:
                   build_name: ("tensorplay-" + $platform.name + "-" + $rocm.variant + "-py" + ($python | gsub("\\."; "_")) + "-nightly")
                 }
             ]
-          ' .github/wheel-platforms.json)"
+          ' .github/config/wheel-platforms.json)"
           active_variants="$(jq -c \
-            --slurpfile variants .github/cuda-variants.json \
+            --slurpfile variants .github/config/cuda-variants.json \
             --argjson cuda_list "$cuda_list" '
             [$variants[0][] | select(($cuda_list | length == 0) or (.variant | IN($cuda_list[])))]
-          ' .github/wheel-platforms.json)"
+          ' .github/config/wheel-platforms.json)"
           if [[ "$(jq 'length' <<< "$cpu_matrix")" == "0" && "$(jq 'length' <<< "$cuda_matrix")" == "0" && "$(jq 'length' <<< "$rocm_matrix")" == "0" ]]; then
             echo "The platform/variant filters selected no wheels" >&2
             exit 1
@@ -331,7 +331,7 @@ jobs:
       actions: read
       id-token: write
       attestations: write
-    uses: ./.github/workflows/cuda_acceptance.yml
+    uses: ./.github/workflows/cuda-acceptance.yml
     with:
       runs_on: ${{ vars.TP_CUDA_TEST_RUNNER }}
     secrets: inherit
