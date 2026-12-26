@@ -28,6 +28,8 @@ TARGETS_PER_INVOCATION = 40
 
 def configure_blas_env() -> None:
     """Match build_wheel.py's BLAS env so CMake flags and sccache keys align."""
+    if os.environ.get("GPU_ARCH_TYPE", "") == "rocm":
+        return
     if platform.machine() == "x86_64":
         mkl_root = Path(os.environ.get("TP_MKL_ROOT", "/opt/intel"))
         if (mkl_root / "include").is_dir():

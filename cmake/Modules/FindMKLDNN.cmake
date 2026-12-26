@@ -122,10 +122,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i686)")
     set(DNNL_EXPERIMENTAL_UKERNEL ON CACHE BOOL "" FORCE)
 endif()
 
-# The graph API ships on Linux desktop/server configurations.
-if(NOT APPLE AND NOT WIN32)
-    set(ONEDNN_BUILD_GRAPH ON CACHE BOOL "" FORCE)
-endif()
+# oneDNN Graph API is unused by TensorPlay (only primitive + x86 brgemm
+# ukernel APIs are linked); keep it disabled to shrink libdnnl and build time.
+set(ONEDNN_BUILD_GRAPH OFF CACHE BOOL "" FORCE)
 
 # Portable codegen by default; HostOpts only under an explicit native-arch
 # request (release packaging stays compatible with older CPUs).

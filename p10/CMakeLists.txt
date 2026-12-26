@@ -891,10 +891,9 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         # The leaves are the heaviest compiler-memory consumers (a single
         # sm80-schedule TU peaks around 4 GiB), so the target gets a
         # dedicated Ninja job pool while every other TU can still use the
-        # host's full parallelism.  All leaves receive the complete wheel
-        # architecture catalog (7.5;8.0;8.6;9.0;10.0;12.0), matching
-        # PyTorch instead of relying on sm80 SASS binary compatibility or
-        # PTX JIT on newer parts.
+        # host's full parallelism.  Multi-architecture wheels compile the
+        # sm80 leaves with TP_CUDA_FLASH_ARCH_FLAGS (default 8.0;9.0+PTX)
+        # while all other CUDA kernels keep the full TP_CUDA_ARCH_FLAGS.
         set(TP_CUDA_FLASH_SOURCES "")
         foreach(_tp_src IN LISTS TP_CUDA_BACKEND_SOURCES)
             if(_tp_src MATCHES "^src/backend/cuda/transformers/flash_.*\\.cu$")
@@ -915,10 +914,14 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
                 list(APPEND TP_CUDA_HOST_SOURCES "${_tp_src}")
             endif()
         endforeach()
+        set(_tp_flash_arch_flags "${TP_CUDA_FLASH_ARCH_FLAGS}")
+        if(NOT _tp_flash_arch_flags)
+            set(_tp_flash_arch_flags "${TP_CUDA_ARCH_FLAGS}")
+        endif()
         foreach(_tp_src IN LISTS TP_CUDA_FLASH_SOURCES)
             if(_tp_src MATCHES "\\.cu$")
                 set_source_files_properties("${_tp_src}" PROPERTIES
-                    COMPILE_OPTIONS "${TP_CUDA_ARCH_FLAGS}")
+                    COMPILE_OPTIONS "${_tp_flash_arch_flags}")
             endif()
         endforeach()
         if(NOT MSVC)
@@ -1653,6 +1656,21 @@ if(MSVC)
     target_compile_options(p10 PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:/bigobj>
         $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
+elseif(UNIX AND NOT APPLE)
+    # Drop unreferenced host functions/data and keep heavy third-party archives
+    # (MKL, oneDNN, NNPACK) out of libp10's dynamic symbol table while keeping
+    # libsleef exported for stax JIT/AOT SIMD vector math kernels.
+    target_compile_options(p10 PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-ffunction-sections;-fdata-sections>)
+    target_link_options(p10 PRIVATE
+        -Wl,--gc-sections
+        -Wl,--exclude-libs,libdnnl.a
+        -Wl,--exclude-libs,libmkl_intel_lp64.a
+        -Wl,--exclude-libs,libmkl_gnu_thread.a
+        -Wl,--exclude-libs,libmkl_core.a
+        -Wl,--exclude-libs,libnnpack.a
+        -Wl,--exclude-libs,libcpuinfo.a
+        -Wl,--exclude-libs,libpthreadpool.a)
 endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i386|i686")
     # Tell DispatchStub (and every TU) that AVX2 kernel copies exist, so the

@@ -190,6 +190,33 @@ if(USE_CUDA)
         string(REGEX MATCHALL "-gencode" _tp_cuda_gencode_list
                "${NVCC_ARCH_FLAGS_EXTRA}")
         list(LENGTH _tp_cuda_gencode_list _tp_cuda_arch_count)
+        # FlashAttention-2 leaves (*_sm80.cu) only target sm_80+ Ampere MMA
+        # instructions and account for ~124 heavy translation units.  In
+        # multi-architecture release wheels, compiling all 124 leaves for 6
+        # separate SASS targets (including sm_75 where FA2 never executes)
+        # bloats .nv_fatbin by hundreds of megabytes.  Use a focused sm_80+
+        # catalog (8.0;9.0+PTX when >=9.0 is present, else 8.0+PTX) so
+        # Ampere/Ada/Hopper execute native SASS with zero JIT and newer
+        # Blackwell GPUs JIT once from compute_90 PTX, while single-arch local
+        # builds keep the exact requested target.
+        if((NOT DEFINED TP_CUDA_FLASH_ARCH_LIST) AND (DEFINED ENV{TP_CUDA_FLASH_ARCH_LIST}))
+            set(TP_CUDA_FLASH_ARCH_LIST "$ENV{TP_CUDA_FLASH_ARCH_LIST}")
+        endif()
+        if(TP_CUDA_FLASH_ARCH_LIST)
+            cuda_select_nvcc_arch_flags(TP_CUDA_FLASH_ARCH_FLAGS ${TP_CUDA_FLASH_ARCH_LIST})
+        elseif(_tp_cuda_arch_count GREATER 1)
+            if(NVCC_ARCH_FLAGS_EXTRA MATCHES "compute_(90|100|110|120)")
+                cuda_select_nvcc_arch_flags(TP_CUDA_FLASH_ARCH_FLAGS "8.0;9.0+PTX")
+            elseif(NVCC_ARCH_FLAGS_EXTRA MATCHES "compute_(80|86|89)")
+                cuda_select_nvcc_arch_flags(TP_CUDA_FLASH_ARCH_FLAGS "8.0+PTX")
+            else()
+                set(TP_CUDA_FLASH_ARCH_FLAGS "${TP_CUDA_ARCH_FLAGS}")
+            endif()
+        else()
+            set(TP_CUDA_FLASH_ARCH_FLAGS "${TP_CUDA_ARCH_FLAGS}")
+        endif()
+        string(REPLACE ";" " " NVCC_FLASH_ARCH_FLAGS_EXTRA "${TP_CUDA_FLASH_ARCH_FLAGS}")
+        message(STATUS "Added FlashAttention CUDA NVCC flags for: ${NVCC_FLASH_ARCH_FLAGS_EXTRA}")
         # Compress the embedded device images.  This is the same policy the
         # PyTorch binary wheels use: compress every fatbin image, and on
         # CUDA 13+ ask for the size-oriented codec.  It shrinks both the
@@ -425,7 +452,6 @@ if(USE_CUDA)
                 "cublas64_*.dll"
                 "cublasLt64_*.dll"
                 "cufft64_*.dll"
-                "curand64_*.dll"
                 "cusolver64_*.dll"
                 "cusparse64_*.dll"
                 "nvrtc*64_*.dll"
@@ -439,6 +465,9 @@ if(USE_CUDA)
                      # Try x64 subdirectory (seen in CUDA 13.0+)
                      file(GLOB CUDA_DLLS "${CUDA_BIN_DIR}/x64/${PATTERN}")
                 endif()
+                # Skip NVIDIA's duplicate alternate NVRTC binary (e.g.
+                # nvrtc64_130_0.alt.dll, ~110 MB) matched by nvrtc*64_*.dll.
+                list(FILTER CUDA_DLLS EXCLUDE REGEX "\\.alt\\.dll$")
 
                 if(CUDA_DLLS)
                     foreach(DLL ${CUDA_DLLS})
@@ -495,6 +524,11 @@ if(USE_CUDA)
                 "to import where cuDNN is not on PATH "
                 "(CUDNN_LIBRARY=${CUDNN_LIBRARY})")
         endif()
+
+        # Skip cudnn_adv (~222 MB raw / ~159 MB compressed): legacy RNN/CTC/MHA
+        # sub-library never called by TensorPlay (cudnn64_9 loads sub-libraries
+        # lazily on demand).
+        list(FILTER CUDNN_DLLS EXCLUDE REGEX "cudnn_adv[^/\\\\]*\\.dll$")
 
         foreach(DLL ${CUDNN_DLLS})
             file(COPY ${DLL} DESTINATION ${CMAKE_BINARY_DIR}/bin)
@@ -612,7 +646,7 @@ set(_tp_launcher_configured FALSE)
 if(USE_CCACHE)
     find_program(CCACHE_EXECUTABLE ccache)
     if(CCACHE_EXECUTABLE)
-        foreach(_LANG C CXX CUDA)
+        foreach(_LANG C CXX CUDA HIP)
             set(CMAKE_${_LANG}_COMPILER_LAUNCHER
                 "${CCACHE_EXECUTABLE}"
                 CACHE STRING "${_LANG} compiler launcher" FORCE)
@@ -621,6 +655,11 @@ if(USE_CCACHE)
             set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_INCLUDES 0)
             set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_LIBRARIES 0)
             set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_OBJECTS 0)
+        endif()
+        if(USE_ROCM)
+            set(CMAKE_HIP_USE_RESPONSE_FILE_FOR_INCLUDES 0)
+            set(CMAKE_HIP_USE_RESPONSE_FILE_FOR_LIBRARIES 0)
+            set(CMAKE_HIP_USE_RESPONSE_FILE_FOR_OBJECTS 0)
         endif()
         set(_tp_launcher_configured TRUE)
         message(STATUS "Compiler cache enabled: ccache (${CCACHE_EXECUTABLE})")
@@ -631,7 +670,7 @@ endif()
 if(NOT _tp_launcher_configured AND USE_SCCACHE)
     find_program(SCCACHE_EXECUTABLE sccache)
     if(SCCACHE_EXECUTABLE)
-        foreach(_LANG C CXX CUDA)
+        foreach(_LANG C CXX CUDA HIP)
             set(CMAKE_${_LANG}_COMPILER_LAUNCHER
                 "${SCCACHE_EXECUTABLE}"
                 CACHE STRING "${_LANG} compiler launcher")
@@ -640,6 +679,11 @@ if(NOT _tp_launcher_configured AND USE_SCCACHE)
             set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_INCLUDES 0)
             set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_LIBRARIES 0)
             set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_OBJECTS 0)
+        endif()
+        if(USE_ROCM)
+            set(CMAKE_HIP_USE_RESPONSE_FILE_FOR_INCLUDES 0)
+            set(CMAKE_HIP_USE_RESPONSE_FILE_FOR_LIBRARIES 0)
+            set(CMAKE_HIP_USE_RESPONSE_FILE_FOR_OBJECTS 0)
         endif()
     else()
         message(STATUS
@@ -1005,8 +1049,7 @@ if(USE_BLAS)
                         "mkl_def*.dll"
                         "mkl_avx2*.dll"
                         "mkl_vml_avx2*.dll"
-                        "libiomp5md*.dll"
-                        "libiompstubs5md*.dll"
+                        "libiomp5md.dll"
                     )
                     foreach(PATTERN ${MKL_PATTERNS})
                         file(GLOB MKL_DLLS "${MKL_BIN_DIR}/${PATTERN}")
@@ -1184,7 +1227,7 @@ endif()
 if(USE_MKLDNN)
     find_package(MKLDNN QUIET)
     if(MKLDNN_FOUND)
-        list(APPEND COMPUTE_LIBS ${MKLDNN_LIBRARIES})
+        list(PREPEND COMPUTE_LIBS ${MKLDNN_LIBRARIES})
         foreach(_inc ${MKLDNN_INCLUDE_DIRS})
             include_directories(SYSTEM ${_inc})
         endforeach()
@@ -1850,6 +1893,10 @@ else()
         target_compile_options(_C PRIVATE -fvisibility=hidden)
     endif()
 endif()
+if(UNIX AND NOT APPLE)
+    target_compile_options(_C PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(_C PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL)
+endif()
 set_target_properties(_C PROPERTIES UNITY_BUILD ON)
 if(CMAKE_GENERATOR MATCHES "Ninja")
     set_property(TARGET _C PROPERTY JOB_POOL_LINK link)
@@ -2234,6 +2281,23 @@ add_custom_target(build_python
     COMMENT "Building Python extension"
 )
 
+
+# Strip non-dynamic symbol tables (.symtab/.strtab) and debug sections from
+# Linux binary release wheels while preserving .dynsym and .nv_fatbin.
+set(_tp_strip_default OFF)
+if(UNIX AND NOT APPLE AND CMAKE_BUILD_TYPE STREQUAL "Release" AND "$ENV{TENSORPLAY_BINARY_BUILD}" STREQUAL "1")
+    set(_tp_strip_default ON)
+endif()
+option(TP_STRIP_BINARIES "Strip unneeded symbols from shared libraries on Linux" ${_tp_strip_default})
+if(TP_STRIP_BINARIES AND UNIX AND NOT APPLE AND CMAKE_STRIP)
+    foreach(_tp_strip_target IN ITEMS p10 _C tp_python stax tp_distributed)
+        if(TARGET ${_tp_strip_target})
+            add_custom_command(TARGET ${_tp_strip_target} POST_BUILD
+                COMMAND "${CMAKE_STRIP}" --strip-unneeded "$<TARGET_FILE:${_tp_strip_target}>"
+                COMMENT "Stripping unneeded symbols from ${_tp_strip_target}")
+        endif()
+    endforeach()
+endif()
 
 # Testing support
 option(BUILD_TESTS "Build tests" OFF)

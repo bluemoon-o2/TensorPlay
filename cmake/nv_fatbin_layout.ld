@@ -15,6 +15,6 @@
  */
 SECTIONS
 {
-  .nv_fatbin : { *(.nv_fatbin) }
+  .nv_fatbin : { KEEP(*(.nv_fatbin)) }
 }
 INSERT AFTER .bss;

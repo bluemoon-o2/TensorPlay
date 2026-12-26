@@ -460,15 +460,58 @@ jobs:
       s3_cache: ${{ inputs.s3_cache }}
     secrets: inherit
 
+  # Fan multi-architecture ROCm HIP compiles out over 6 parallel hosted
+  # shards to populate the shared sccache before the three Python wheel
+  # lanes run, avoiding 3x redundant HIP compiles across 3.11/3.12/3.13.
+  linux-rocm-prewarm:
+    name: linux-rocm-prewarm-${{ matrix.shard }}
+    if: >-
+      inputs.pypi_only != 'true' && !cancelled()
+      && contains(needs.define-wheel-matrix.outputs.rocm, 'rocm72-multiarch')
+    needs:
+      - define-wheel-matrix
+      - create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_binary-build-test.yml
+    with:
+      build_name: tensorplay-linux-x86_64-rocm72-multiarch-prewarm-${{ matrix.shard }}
+      build_environment: release-linux-x86_64-py3.12-rocm72-multiarch-prewarm-${{ matrix.shard }}
+      runs_on: ${{ fromJSON(needs.define-wheel-matrix.outputs.rocm)[0].runner }}
+      python_version: "3.12"
+      rocm: ${{ fromJSON(needs.define-wheel-matrix.outputs.rocm)[0].variant }}
+      rocm_arch: ${{ fromJSON(needs.define-wheel-matrix.outputs.rocm)[0].arch }}
+      rocm_image: ${{ fromJSON(needs.define-wheel-matrix.outputs.rocm)[0].image }}
+      upload_release: false
+      save_cache: false
+      checkout_ref: ${{ inputs.build_ref != '' && inputs.build_ref || inputs.tag }}
+      release_tag_name: ${{ inputs.tag }}
+      max_jobs: ${{ inputs.max_jobs }}
+      s3_cache: ${{ inputs.s3_cache }}
+      prewarm_only: true
+      compile_shard: "${{ matrix.shard }}/6"
+    secrets: inherit
+
   rocm-build:
     name: ${{ matrix.build_name }}-build-test
     # A dispatch from a branch skips the release job, and a plain needs
     # gate would skip every lane with it; !cancelled() keeps the lanes
     # running there while a cancelled run still stops everything.
-    if: inputs.pypi_only != 'true' && !cancelled()
+    if: >-
+      inputs.pypi_only != 'true' && !cancelled()
+      && (needs.linux-rocm-prewarm.result == 'success'
+          || needs.linux-rocm-prewarm.result == 'skipped')
     needs:
       - define-wheel-matrix
       - create-release
+      - linux-rocm-prewarm
     strategy:
       fail-fast: false
       max-parallel: ${{ inputs.max_parallel == '' && 20 || fromJSON(inputs.max_parallel) }}
