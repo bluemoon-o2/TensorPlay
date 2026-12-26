@@ -154,6 +154,12 @@ Control helpers: `enable()`, `disable()`, `is_enabled()`, `reset()`, and
 after pack/unpack hooks and preserve hook semantics across double backward
 (`create_graph=True`).
 
+Out-of-place operations whose kernel takes an identity fast path returning an
+unchanged input `TensorImpl*` (such as `x.contiguous()` on an already-contiguous
+tensor, including `memory_format` no-op paths and C++ callers such as
+`_weight_norm`) preserve the input's `is_leaf`, `grad_fn`, `_is_view()`, and
+forward-mode dual tangent rather than mutating `AutogradMeta` in place.
+
 ```{eval-rst}
 .. autosummary::
     :toctree: generated

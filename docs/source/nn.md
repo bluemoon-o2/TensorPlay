@@ -90,9 +90,12 @@ modern decoder-only and mixture-of-experts architectures:
   `float8_e5m2` KV pools with scalar, 1-D per-KV-head, or 4-D `k_scale` /
   `v_scale`), and `VMMPrefixCache` (see `tensorplay.nn.cache`).
 - **Accelerated Recurrent, Normalization & Loss Layers**: `RNN`, `LSTM`, and
-  `GRU` use oneDNN / pre-projected GEMM fast paths; CUDA `CTCLoss` and
-  `InstanceNorm` support native `float16` / `bfloat16` inputs with `float32`
-  accumulation and running statistics.
+  `GRU` use oneDNN / pre-projected GEMM fast paths on CPU (including
+  `bias=False` and `float64` `LSTM` backward) and native CUDA `tp.lstm` /
+  `tp.gru` forward and backward kernels across single-layer, multi-layer, and
+  bidirectional configurations; CUDA `CTCLoss` and `InstanceNorm` support
+  native `float16` / `bfloat16` inputs with `float32` accumulation and running
+  statistics.
 
 ## Quantized Functions
 
