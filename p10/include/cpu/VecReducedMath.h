@@ -236,7 +236,13 @@ inline uint16_t narrow_one_hw(float value) {
 // One element crossed into single precision the same way, for a walk outside
 // a target region.
 TP_VECRED_AVX2_F16C_NOINLINE
-inline float widen_one(uint16_t bits) { return _cvtsh_ss(bits); }
+inline float widen_one(uint16_t bits) {
+#if defined(_MSC_VER)
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(bits))));
+#else
+    return _cvtsh_ss(bits);
+#endif
+}
 
 // Sixteen answers landed by one store, given in the two-answer form that the
 // widening above hands back.  The packing takes four words from each register

@@ -171,7 +171,13 @@ inline __m256 narrow_widen8(const uint16_t* p) {
 template <bool kHalf>
 TP_TARGET_AVX2_FMA_F16C_INLINE
 inline float narrow_widen1(const uint16_t p) {
-    if (kHalf) return _cvtsh_ss(p);
+    if (kHalf) {
+#if defined(_MSC_VER)
+        return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(p))));
+#else
+        return _cvtsh_ss(p);
+#endif
+    }
     const uint32_t bits = static_cast<uint32_t>(p) << 16;
     float f;
     std::memcpy(&f, &bits, 4);
