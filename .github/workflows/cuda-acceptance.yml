@@ -59,7 +59,8 @@ concurrency:
   group: cuda-acceptance-${{ github.workflow }}-${{ github.ref_name }}
   cancel-in-progress: true
 
-permissions: read-all
+permissions:
+  contents: read
 
 jobs:
   build-tags:
