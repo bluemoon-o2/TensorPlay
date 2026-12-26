@@ -402,6 +402,112 @@ class TestFunctionalizeAndDebugUnwrap:
         assert debug_unwrap(plain) is plain
         assert debug_unwrap("not-a-tensor") == "not-a-tensor"
 
+    def test_inplace_broadcast_shape_and_dtype_cast_validation(self):
+        # Broadcast shape expansion must raise RuntimeError like eager
+        x = tp.ones(4)
+        y = tp.ones(2, 4)
+        with pytest.raises(RuntimeError, match="broadcast shape"):
+            functionalize(lambda a, b: (a.add_(b), a)[1])(x, y)
+        with pytest.raises(RuntimeError, match="broadcast shape"):
+            functionalize(lambda a, b: (a.__iadd__(b), a)[1])(x, y)
+
+        # Disallowed float -> int, complex -> float, int -> bool casts must raise
+        xi = tp.tensor([1, 2, 3], dtype=tp.int64)
+        with pytest.raises(RuntimeError, match="can't be cast"):
+            functionalize(lambda a: (a.add_(0.5), a)[1])(xi)
+        with pytest.raises(RuntimeError, match="can't be cast"):
+            functionalize(lambda a: (a.__iadd__(0.5), a)[1])(xi)
+        with pytest.raises(RuntimeError, match="can't be cast"):
+            functionalize(lambda a, b: (a.add_(b), a)[1])(
+                xi, tp.tensor([0.5, 0.5, 0.5])
+            )
+        with pytest.raises(RuntimeError, match="can't be cast"):
+            functionalize(lambda a, b: (a.add_(b), a)[1])(
+                tp.tensor([1.0, 2.0]), tp.tensor([1 + 1j, 2 + 2j], dtype=tp.complex64)
+            )
+        with pytest.raises(RuntimeError, match="can't be cast"):
+            functionalize(lambda a, b: (a.add_(b), a)[1])(
+                tp.tensor([True, False]), tp.tensor([1, 1], dtype=tp.int64)
+            )
+
+        # Valid same-kind / widening in-place casts and explicit copy_ still succeed
+        out_i = functionalize(lambda a, b: (a.add_(b), a)[1])(
+            xi, tp.tensor([1, 2, 3], dtype=tp.int32)
+        )
+        assert out_i.dtype == tp.int64
+        assert tp.equal(out_i, tp.tensor([2, 4, 6], dtype=tp.int64))
+
+        out_h = functionalize(lambda a, b: (a.add_(b), a)[1])(
+            tp.tensor([1.0, 2.0], dtype=tp.float16),
+            tp.tensor([0.5, 0.5], dtype=tp.float32),
+        )
+        assert out_h.dtype == tp.float16
+        assert tp.allclose(out_h, tp.tensor([1.5, 2.5], dtype=tp.float16))
+
+        out_copy = functionalize(lambda a, b: (a.copy_(b), a)[1])(
+            xi, tp.tensor([1.5, 2.5, 3.5])
+        )
+        assert out_copy.dtype == tp.int64
+        assert tp.equal(out_copy, tp.tensor([1, 2, 3], dtype=tp.int64))
+
+    @pytest.mark.parametrize(
+        "device",
+        [
+            "cpu",
+            pytest.param(
+                "cuda",
+                marks=pytest.mark.skipif(
+                    not tp.cuda.is_available(), reason="CUDA not available"
+                ),
+            ),
+        ],
+    )
+    def test_vmap_functionalize_indexing_and_view_mutations(self, device):
+        def f_idx(x):
+            v = x[1:]
+            v.add_(2.0)
+            x[0] = x[0] * 10.0
+            return x
+
+        inp = tp.arange(12, dtype=tp.float32, device=device).reshape(3, 4)
+        inp_snap = inp.clone()
+        expected = tp.stack([f_idx(row.clone()) for row in inp_snap])
+
+        out_vf = vmap(functionalize(f_idx))(inp)
+        assert tp.allclose(out_vf, expected)
+        assert tp.equal(inp, inp_snap)
+
+        out_fv = functionalize(vmap(f_idx))(inp)
+        assert tp.allclose(out_fv, expected)
+        assert tp.equal(inp, inp_snap)
+
+        out_mv = vmap(functionalize(f_idx, remove="mutations_and_views"))(inp)
+        assert tp.allclose(out_mv, expected)
+
+        # Autograd through vmap(functionalize(f_idx))
+        g_vf = grad(lambda t: vmap(functionalize(f_idx))(t).sum())(inp_snap)
+        g_expected = tp.tensor(
+            [[10.0, 1.0, 1.0, 1.0]] * 3, dtype=tp.float32, device=device
+        )
+        assert tp.allclose(g_vf, g_expected)
+
+        # Scalar __setitem__, select, narrow, and nested vmap(vmap(functionalize))
+        def f_nested(x):
+            x.select(0, 1).add_(3.0)
+            x.narrow(0, 2, 2).mul_(2.0)
+            x[0] = 5.0
+            return x
+
+        inp3 = tp.arange(24, dtype=tp.float32, device=device).reshape(2, 3, 4)
+        exp3 = tp.stack(
+            [
+                tp.stack([f_nested(row.clone()) for row in mat])
+                for mat in inp3
+            ]
+        )
+        out3 = vmap(vmap(functionalize(f_nested)))(inp3)
+        assert tp.allclose(out3, exp3)
+
 
 # ---------------------------------------------------------------------------
 # Section 2: VMMPagedCache & VMMPrefixCache Hardening + FP8 KV Cache
@@ -493,6 +599,92 @@ class TestVMMCacheAndPrefixCacheHardening:
         gk2, gv2 = cache.gather_row(0, layer_idx=0)
         assert tp.equal(gk2.view(tp.uint8), k_fp8[0].view(tp.uint8))
         assert tp.equal(gv2.view(tp.uint8), v_fp8[0].view(tp.uint8))
+        cache.reset()
+        ref_cache.reset()
+
+    def test_fp8_kv_cache_per_head_1d_and_4d_scales(self):
+        from tensorplay.nn.vmm_cache import VMMPagedCache
+
+        cache = VMMPagedCache(
+            block_size=16,
+            num_pages=16,
+            batch_size=2,
+            num_kv_heads=2,
+            head_dim=64,
+            dtype=tp.float8_e4m3fn,
+        )
+        k_fp8 = (tp.randn(2, 2, 20, 64, device="cuda", dtype=tp.float16) * 0.5).to(
+            tp.float8_e4m3fn
+        )
+        v_fp8 = (tp.randn(2, 2, 20, 64, device="cuda", dtype=tp.float16) * 0.5).to(
+            tp.float8_e4m3fn
+        )
+        cache.append(k_fp8, v_fp8, layer_idx=0)
+        q = tp.randn(2, 4, 4, 64, device="cuda", dtype=tp.float16) * 0.5
+
+        k_scale_1d = tp.tensor([1.5, 0.5], device="cuda", dtype=tp.float32)
+        v_scale_1d = tp.tensor([0.75, 1.25], device="cuda", dtype=tp.float32)
+        out_1d = cache.attention(
+            q,
+            layer_idx=0,
+            window_size=(-1, 0),
+            k_scale=k_scale_1d,
+            v_scale=v_scale_1d,
+        )
+        out_row_1d = cache.attention_row(
+            1,
+            q[1],
+            layer_idx=0,
+            window_size=(-1, -1),
+            k_scale=k_scale_1d,
+            v_scale=v_scale_1d,
+        )
+
+        ref_cache = VMMPagedCache(
+            block_size=16,
+            num_pages=16,
+            batch_size=2,
+            num_kv_heads=2,
+            head_dim=64,
+            dtype=tp.float16,
+        )
+        ref_cache.append(
+            k_fp8.to(tp.float16) * k_scale_1d.to(tp.float16).view(1, 2, 1, 1),
+            v_fp8.to(tp.float16) * v_scale_1d.to(tp.float16).view(1, 2, 1, 1),
+            layer_idx=0,
+        )
+        out_ref = ref_cache.attention(q, layer_idx=0, window_size=(-1, 0))
+        out_row_ref = ref_cache.attention_row(
+            1, q[1], layer_idx=0, window_size=(-1, -1)
+        )
+        assert (out_1d - out_ref).abs().max().item() < 1e-2
+        assert (out_row_1d - out_row_ref).abs().max().item() < 1e-2
+
+        # 0-D, (1,), and 4-D broadcastable scales also succeed
+        out_4d = cache.attention(
+            q,
+            layer_idx=0,
+            window_size=(-1, 0),
+            k_scale=k_scale_1d.view(1, 1, 2, 1),
+            v_scale=v_scale_1d.view(1, 1, 2, 1),
+        )
+        assert tp.allclose(out_1d, out_4d, atol=1e-3, rtol=1e-3)
+        out_0d = cache.attention(
+            q,
+            layer_idx=0,
+            window_size=(-1, 0),
+            k_scale=tp.tensor(1.0, device="cuda"),
+            v_scale=tp.tensor([1.0], device="cuda"),
+        )
+        assert out_0d.shape == q.shape
+
+        # Mismatched 1-D scale length raises ValueError cleanly
+        with pytest.raises(ValueError, match="num_kv_heads"):
+            cache.attention(
+                q,
+                layer_idx=0,
+                k_scale=tp.ones(3, device="cuda", dtype=tp.float32),
+            )
         cache.reset()
         ref_cache.reset()
 

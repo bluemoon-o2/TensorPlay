@@ -2664,11 +2664,11 @@ class _FunctionalizeState:
                 out_ov = getattr(out_pkt, overload_name, None)
                 if out_ov is not None:
                     try:
-                        return _validate_inplace_result(
-                            target, out_ov(*resolved_args, **resolved_kwargs)
-                        )
+                        raw = out_ov(*resolved_args, **resolved_kwargs)
                     except (TypeError, RuntimeError):
-                        pass
+                        raw = None
+                    if raw is not None:
+                        return _validate_inplace_result(target, raw)
             try:
                 raw = out_pkt(*resolved_args, **resolved_kwargs)
             except (TypeError, RuntimeError):
