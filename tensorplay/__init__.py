@@ -175,6 +175,10 @@ elif sys.platform.startswith('linux'):
         from .version import cuda as _tp_cuda_toolkit
     except ImportError:
         _tp_cuda_toolkit = None
+    try:
+        from .version import hip as _tp_hip_toolkit
+    except ImportError:
+        _tp_hip_toolkit = None
     _tp_cuda_wheel_dir = _tp_cuda_toolkit.split('.', 1)[0] if _tp_cuda_toolkit else None
 
     def _get_cuda_dep_paths(path, lib_folder, lib_name):
@@ -264,24 +268,122 @@ elif sys.platform.startswith('linux'):
         # A toolkit without the legacy tools extension still works.
         _preload_cuda_lib('nvtx', 'libnvToolsExt.so.*[0-9]', required=False)
 
+    def _get_rocm_lib_dirs():
+        dirs = []
+        seen = set()
+
+        def _add(d):
+            if d and d not in seen and os.path.isdir(d):
+                seen.add(d)
+                dirs.append(d)
+
+        for env_name in ('ROCM_HOME', 'ROCM_PATH', 'HIP_PATH'):
+            root = os.environ.get(env_name)
+            if root:
+                _add(os.path.join(root, 'lib'))
+                for core_lib in sorted(glob.glob(os.path.join(root, 'core-*', 'lib')), reverse=True):
+                    _add(core_lib)
+        _add('/opt/rocm/lib')
+        for core_lib in sorted(glob.glob('/opt/rocm/core-*/lib'), reverse=True):
+            _add(core_lib)
+        for ver_lib in sorted(glob.glob('/opt/rocm-*/lib'), reverse=True):
+            _add(ver_lib)
+        for path in sys.path:
+            for sdk_lib in sorted(glob.glob(os.path.join(path, '_rocm_sdk*', 'lib'))):
+                _add(sdk_lib)
+        _add(os.path.join(os.path.dirname(__file__), 'lib'))
+        return dirs
+
+    def _preload_rocm_deps(err=None):
+        rocm_libs = (
+            'libhsa-runtime64.so.*[0-9]',
+            'libamd_comgr.so.*[0-9]',
+            'libamdhip64.so.*[0-9]',
+            'libhiprtc.so.*[0-9]',
+            'libroctx64.so.*[0-9]',
+            'librocblas.so.*[0-9]',
+            'libhipblaslt.so.*[0-9]',
+            'libhipblas.so.*[0-9]',
+            'librocfft.so.*[0-9]',
+            'libhipfft.so.*[0-9]',
+            'librocsparse.so.*[0-9]',
+            'libhipsparse.so.*[0-9]',
+            'librocsolver.so.*[0-9]',
+            'libhipsolver.so.*[0-9]',
+            'librocrand.so.*[0-9]',
+            'libhiprand.so.*[0-9]',
+            'libMIOpen.so.*[0-9]',
+            'librccl.so.*[0-9]',
+        )
+        lib_dirs = _get_rocm_lib_dirs()
+        if not lib_dirs:
+            if err is not None:
+                raise err
+            return False
+
+        loaded_any = False
+        for pattern in rocm_libs:
+            for d in lib_dirs:
+                candidates = sorted(glob.glob(os.path.join(d, pattern)), key=len)
+                if candidates:
+                    try:
+                        ctypes.CDLL(candidates[0])
+                        loaded_any = True
+                        break
+                    except OSError:
+                        continue
+
+        if err is not None:
+            message = str(err)
+            missing = message.split(':', 1)[0].strip()
+            if '.so' in missing:
+                for d in lib_dirs:
+                    cand = os.path.join(d, missing)
+                    if os.path.exists(cand):
+                        try:
+                            ctypes.CDLL(cand)
+                            loaded_any = True
+                            break
+                        except OSError:
+                            continue
+            if not loaded_any:
+                raise err
+        return loaded_any
+
 # -------------------------------------------------------------------------
 # Core Imports
 # -------------------------------------------------------------------------
 # Front-load component wheels so their SONAMEs are already resident when the
 # extension's DT_NEEDED entries are resolved.  A build with no toolkit version
 # in its metadata is a CPU-only build and skips this entirely.
-if sys.platform.startswith('linux') and _tp_cuda_wheel_dir is not None:
-    try:
-        _preload_cuda_deps(required=False)
-    except Exception:
-        pass
+if sys.platform.startswith('linux'):
+    if _tp_hip_toolkit is not None:
+        try:
+            _preload_rocm_deps()
+        except Exception:
+            pass
+    elif _tp_cuda_wheel_dir is not None:
+        try:
+            _preload_cuda_deps(required=False)
+        except Exception:
+            pass
 
 try:
     from . import _C as _C
 except (ImportError, OSError) as _load_error:
-    if sys.platform.startswith('linux') and '_preload_cuda_deps' in globals():
-        _preload_cuda_deps(_load_error)
-        from . import _C as _C
+    if sys.platform.startswith('linux'):
+        _msg = str(_load_error)
+        _is_rocm_err = _tp_hip_toolkit is not None or builtins.any(
+            k in _msg for k in ('libamdhip64', 'libhip', 'libroc', 'libMIOpen', 'librccl', 'libhsa-runtime64')
+        )
+        if _is_rocm_err and '_preload_rocm_deps' in globals():
+            _preload_rocm_deps(_load_error)
+            from . import _C as _C
+        elif '_preload_cuda_deps' in globals():
+            _preload_cuda_deps(_load_error)
+            from . import _C as _C
+        else:
+            raise
     else:
         raise
 
