@@ -259,9 +259,9 @@ def mm_args(
     from ..ir import ExternKernel
 
     if hasattr(mat1, "realize") and not isinstance(mat1, (int, float)):
-        mat1 = ExternKernel.realize_input(mat1)
+        mat1 = ExternKernel.realize_input(mat1, allow_shared=True)
     if hasattr(mat2, "realize") and not isinstance(mat2, (int, float)):
-        mat2 = ExternKernel.realize_input(mat2)
+        mat2 = ExternKernel.realize_input(mat2, allow_shared=True)
 
     m = k1 = k2 = n = 0
     left = list(mat1.get_size()) if hasattr(mat1, "get_size") else []

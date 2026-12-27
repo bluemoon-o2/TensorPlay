@@ -276,11 +276,29 @@ def last_power_of_2(n: int) -> int:
 
 
 
+_C_ASSERT_METADATA_CHECK: Any = None
+_C_ASSERT_METADATA_RESOLVED: bool = False
+
+
+def _resolve_c_assert_metadata() -> Any:
+    global _C_ASSERT_METADATA_CHECK, _C_ASSERT_METADATA_RESOLVED
+    if not _C_ASSERT_METADATA_RESOLVED:
+        try:
+            from tensorplay._C import _assert_tensor_metadata as _c_check
+            _C_ASSERT_METADATA_CHECK = _c_check
+        except ImportError:
+            _C_ASSERT_METADATA_CHECK = None
+        _C_ASSERT_METADATA_RESOLVED = True
+    return _C_ASSERT_METADATA_CHECK
+
+
 def _c_assert_metadata(tensor: Any, size: Any, stride: Any, dtype: Any = None) -> bool:
+    check = _C_ASSERT_METADATA_CHECK if _C_ASSERT_METADATA_RESOLVED else _resolve_c_assert_metadata()
+    if check is None:
+        return False
     try:
-        from tensorplay._C import _assert_tensor_metadata as _c_check
-        return _c_check(tensor, size, stride, dtype) or True
-    except (ImportError, TypeError, ValueError, RuntimeError):
+        return check(tensor, size, stride, dtype) or True
+    except (TypeError, ValueError, RuntimeError):
         return False
 
 

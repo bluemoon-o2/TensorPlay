@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import heapq
 import inspect
+import math
 import operator
+import struct
 from collections import deque
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -1156,6 +1158,155 @@ def _memory_budget_fraction(memory_budget: Any) -> float:
     return budget
 
 
+_CSE_SKIP_NAMES = frozenset({
+    "dropout", "_fused_dropout", "_standard_gamma", "bernoulli",
+    "multinomial", "native_dropout", "normal", "poisson", "binomial",
+    "rrelu", "rand_like", "rand", "randint", "randn", "randperm",
+    "uniform", "empty", "empty_like", "empty_strided", "new_empty",
+    "new_empty_strided", "record_stream",
+})
+
+
+def _cse_normalize_arg(value: Any) -> Tuple[bool, Any]:
+    """Build a hashable structural key for a node argument, or (False, None)."""
+
+    if isinstance(value, Node):
+        return True, ("node", id(value))
+    if value is None or isinstance(value, (bool, int, str, bytes)):
+        return True, (type(value), value)
+    if type(value) is float:
+        if math.isnan(value):
+            return False, None
+        return True, ("float", struct.pack(">d", value))
+    if type(value) is complex:
+        if math.isnan(value.real) or math.isnan(value.imag):
+            return False, None
+        return True, ("complex", struct.pack(">dd", value.real, value.imag))
+    if isinstance(value, (tuple, list)):
+        items = []
+        for item in value:
+            ok, key = _cse_normalize_arg(item)
+            if not ok:
+                return False, None
+            items.append(key)
+        return True, (type(value), tuple(items))
+    if isinstance(value, dict):
+        items = []
+        for k, v in value.items():
+            ok_k, kk = _cse_normalize_arg(k)
+            ok_v, kv = _cse_normalize_arg(v)
+            if not (ok_k and ok_v):
+                return False, None
+            items.append((kk, kv))
+        return True, ("dict", tuple(items))
+    if isinstance(value, slice):
+        ok_a, ka = _cse_normalize_arg(value.start)
+        ok_b, kb = _cse_normalize_arg(value.stop)
+        ok_c, kc = _cse_normalize_arg(value.step)
+        if not (ok_a and ok_b and ok_c):
+            return False, None
+        return True, ("slice", ka, kb, kc)
+    try:
+        hash(value)
+    except TypeError:
+        return False, None
+    return True, (type(value), value)
+
+
+def _value_storage_tag(val: Any) -> Any:
+    """Identify the backing storage of a recorded tensor metadata or tensor."""
+
+    if val is None:
+        return None
+    storage_id = getattr(val, "_storage_id", None)
+    if storage_id is not None:
+        return ("sid", storage_id)
+    untyped = getattr(val, "untyped_storage", None)
+    if callable(untyped):
+        try:
+            st = untyped()
+            return ("ptr", st.data_ptr(), st.nbytes())
+        except Exception:
+            return None
+    return None
+
+
+def _cse_joint_graph(
+    joint: Graph,
+    user_outputs: Sequence[Any],
+    bwd_out_args: Sequence[Any],
+) -> None:
+    """Eliminate duplicate pure expressions inside a joint graph before partitioning.
+
+    Nodes are partitioned by backward tag, backward reachability, and mutation
+    epoch so that a forward-only value is never merged with one needed by the
+    backward pass, and pure calls are never merged across in-place writes or
+    side-effecting ops.  Direct graph outputs and values aliasing their backing
+    storage are left distinct.
+    """
+
+    bwd_deps: set[Node] = set()
+    stack = [a for a in bwd_out_args if isinstance(a, Node)]
+    while stack:
+        cur = stack.pop()
+        if cur in bwd_deps:
+            continue
+        bwd_deps.add(cur)
+        stack.extend(cur.all_input_nodes)
+
+    output_nodes = {
+        a for a in (*user_outputs, *bwd_out_args) if isinstance(a, Node)
+    }
+    output_storages = set()
+    for out_n in output_nodes:
+        tag = _value_storage_tag(out_n.meta.get("val"))
+        if tag is not None:
+            output_storages.add(tag)
+
+    seen: Dict[Any, Node] = {}
+    mutation_epoch = 0
+    for node in list(joint.nodes):
+        if node.op in ("placeholder", "get_attr", "output"):
+            continue
+        if node.is_impure() or _write_destination(node) is not None:
+            mutation_epoch += 1
+            continue
+        if node in output_nodes:
+            continue
+        op_name = _op_name(node)
+        if op_name in _CSE_SKIP_NAMES:
+            continue
+        val = node.meta.get("val")
+        if val is not None:
+            storage_tag = _value_storage_tag(val)
+            if storage_tag is not None and storage_tag in output_storages:
+                continue
+            free_syms = getattr(val, "free_symbols", None)
+            if free_syms:
+                continue
+        ok_args, args_key = _cse_normalize_arg(node.args)
+        if not ok_args:
+            continue
+        ok_kwargs, kwargs_key = _cse_normalize_arg(node.kwargs)
+        if not ok_kwargs:
+            continue
+        key = (
+            node.op,
+            node.target,
+            args_key,
+            kwargs_key,
+            bool(node.meta.get("is_backward")),
+            node in bwd_deps,
+            mutation_epoch,
+        )
+        prev = seen.get(key)
+        if prev is not None:
+            node.replace_all_uses_with(prev)
+            joint.erase_node(node)
+            continue
+        seen[key] = node
+
+
 def partition_min_cut(
     joint_gm: GraphModule,
     *,
@@ -1183,6 +1334,20 @@ def partition_min_cut(
     """
 
     joint = joint_gm.graph
+    out_args = [a for a in joint.output_node.args]
+    if out_args and isinstance(out_args[0], tuple):
+        out_args = list(out_args[0])
+    user_outputs = out_args[:num_fwd_outputs]
+    bwd_out_args = out_args[num_fwd_outputs:]
+
+    _cse_joint_graph(joint, user_outputs, bwd_out_args)
+
+    out_args = [a for a in joint.output_node.args]
+    if out_args and isinstance(out_args[0], tuple):
+        out_args = list(out_args[0])
+    user_outputs = out_args[:num_fwd_outputs]
+    bwd_out_args = out_args[num_fwd_outputs:]
+
     fwd_nodes: List[Node] = []
     bwd_nodes: List[Node] = []
     for node in joint.nodes:
@@ -1192,12 +1357,6 @@ def partition_min_cut(
             bwd_nodes.append(node)
         else:
             fwd_nodes.append(node)
-
-    out_args = [a for a in joint.output_node.args]
-    if out_args and isinstance(out_args[0], tuple):
-        out_args = list(out_args[0])
-    user_outputs = out_args[:num_fwd_outputs]
-    bwd_out_args = out_args[num_fwd_outputs:]
 
     saved_set = _choose_saved_values(
         joint, user_outputs, bwd_out_args, heuristics=ban_fusible_chains

@@ -17,11 +17,14 @@ from .rmsnorm import add_rmsnorm_bwd, add_rmsnorm_fwd, rmsnorm_bwd, rmsnorm_fwd
 from .softmax import softmax_bwd, softmax_bwd_uniform, softmax_fwd
 
 
+_TP_TENSOR = tp.Tensor
+
+
 def standing_in(*values) -> bool:
     """Whether any of these values only describes the value it stands for."""
 
     for value in values:
-        if _is_fake_tensor(value):
+        if type(value) is not _TP_TENSOR and _is_fake_tensor(value):
             return True
     return False
 
@@ -72,27 +75,31 @@ def softmax_backward_uniform(output, grad):
     return dx.reshape(output.shape)
 
 
-def rms_norm(x, weight, eps):
+def rms_norm(x, weight, eps, out_dtype=None):
     """The normalised value and the per-row scale it was normalised by."""
 
     rows, n = _matrix(x)
+    rstd_shape = _row_shape(rows, len(x.shape))
     if standing_in(x):
-        out = tp.empty_like(x)
-        rstd = tp.empty(_row_shape(rows, len(x.shape)), dtype=tp.float32,
-                        device=x.device)
+        out = tp.empty_like(x, dtype=out_dtype) if out_dtype is not None else tp.empty_like(x)
+        rstd = tp.empty(rstd_shape, dtype=tp.float32, device=x.device)
         return out, rstd
-    out, rstd = rmsnorm_fwd(x.reshape(rows, n), weight.reshape(n), float(eps))
-    return out.reshape(x.shape), rstd.reshape(_row_shape(rows, len(x.shape)))
+    if not x.is_contiguous():
+        x = x.contiguous()
+    out, rstd = rmsnorm_fwd(
+        x.reshape(rows, n), weight.reshape(n), float(eps), out_dtype=out_dtype
+    )
+    return out.reshape(x.shape), rstd.reshape(rstd_shape)
 
 
-def add_rms_norm(a, b, weight, eps):
+def add_rms_norm(a, b, weight, eps, out_dtype=None):
     """Fused residual add + RMSNorm returning ``(a + b, norm(a + b), rstd)``."""
 
     rows, n = _matrix(a)
     rstd_shape = tuple(a.shape[:-1]) + (1,)
     if standing_in(a, b, weight):
         res = tp.empty_like(a)
-        out = tp.empty_like(a)
+        out = tp.empty_like(a, dtype=out_dtype) if out_dtype is not None else tp.empty_like(a)
         rstd = tp.empty(rstd_shape, dtype=tp.float32, device=a.device)
         return res, out, rstd
     if not a.is_contiguous():
@@ -100,7 +107,11 @@ def add_rms_norm(a, b, weight, eps):
     if not b.is_contiguous():
         b = b.contiguous()
     res, out, rstd = add_rmsnorm_fwd(
-        a.reshape(rows, n), b.reshape(rows, n), weight.reshape(n), float(eps)
+        a.reshape(rows, n),
+        b.reshape(rows, n),
+        weight.reshape(n),
+        float(eps),
+        out_dtype=out_dtype,
     )
     return (
         res.reshape(a.shape),

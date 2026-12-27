@@ -40,8 +40,9 @@ DTYPE_MAP = {
 
 
 class RmsNormFwd:
-    def __init__(self, dtype, n: int, threads: int, vec: int):
+    def __init__(self, dtype, n: int, threads: int, vec: int, out_dtype=None):
         self.dtype = dtype
+        self.out_dtype = dtype if out_dtype is None else out_dtype
         self.n = n
         self.threads = threads
         self.vec = vec
@@ -53,14 +54,24 @@ class RmsNormFwd:
     def __call__(self, x, w, out, rstd, eps, stream):
         atom, tiled_copy = tiled_copy_for(x.element_type, self.threads, self.vec)
         load, store = stream_atoms(x.element_type, self.vec)
-        self.kernel(x, w, out, rstd, eps, atom, load, store, tiled_copy,
-                    self.tiler_n).launch(
+        if const_expr(self.out_dtype == self.dtype):
+            tiled_copy_out = tiled_copy
+            store_out = store
+        else:
+            _, tiled_copy_out = tiled_copy_for(out.element_type, self.threads, self.vec)
+            _, store_out = stream_atoms(out.element_type, self.vec)
+        self.kernel(
+            x, w, out, rstd, eps, atom, load, store_out,
+            tiled_copy, tiled_copy_out, self.tiler_n,
+        ).launch(
             grid=[x.shape[0], 1, 1], block=[self.threads, 1, 1], stream=stream
         )
 
     @cute.kernel
-    def kernel(self, x, w, out, rstd, eps, atom, load, store, tiled_copy,
-               tiler_n: cutlass.Constexpr):
+    def kernel(
+        self, x, w, out, rstd, eps, atom, load, store_out,
+        tiled_copy, tiled_copy_out, tiler_n: cutlass.Constexpr,
+    ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         n = self.n
@@ -69,12 +80,18 @@ class RmsNormFwd:
 
         w2 = cute.make_tensor(w.iterator, cute.make_layout((1, n), stride=(0, 1)))
         thr = tiled_copy.get_slice(tidx)
+        thr_out = thr if const_expr(self.out_dtype == self.dtype) else tiled_copy_out.get_slice(tidx)
         gX = thr.partition_S(cute.local_tile(x, (1, tiler_n), (bidx, 0)))
         gW = thr.partition_S(cute.local_tile(w2, (1, tiler_n), (0, 0)))
-        gO = thr.partition_D(cute.local_tile(out, (1, tiler_n), (bidx, 0)))
+        gO = thr_out.partition_D(cute.local_tile(out, (1, tiler_n), (bidx, 0)))
         gR = cute.local_tile(rstd, (1,), (bidx,))
 
         pred = tail_predicate(thr, tiler_n, n) if const_expr(tiler_n != n) else None
+        pred_out = (
+            pred
+            if const_expr(self.out_dtype == self.dtype or tiler_n == n)
+            else tail_predicate(thr_out, tiler_n, n)
+        )
         rX = cute.make_rmem_tensor_like(gX)
         rW = cute.make_rmem_tensor_like(gW)
         # Positions past the row are neutral for the sum of squares and are
@@ -95,10 +112,15 @@ class RmsNormFwd:
         )
         scale = cute.math.rsqrt(total / n + eps)
         y = v * scale * rW.load().to(Float32)
-        # The row is dead once it has been scaled, so the output goes back over
-        # it and the block keeps one row of registers rather than two.
-        rX.store(y.to(rX.element_type))
-        cute.copy(store, rX, gO, pred=pred)
+        if const_expr(self.out_dtype == self.dtype):
+            # The row is dead once it has been scaled, so the output goes back over
+            # it and the block keeps one row of registers rather than two.
+            rX.store(y.to(rX.element_type))
+            cute.copy(store_out, rX, gO, pred=pred_out)
+        else:
+            rO = cute.make_rmem_tensor_like(gO)
+            rO.store(y.to(rO.element_type))
+            cute.copy(store_out, rO, gO, pred=pred_out)
         if tidx == 0:
             gR[0] = scale
 
@@ -108,11 +130,15 @@ class AddRmsNormFwd:
 
     Reads ``a``, ``b`` and ``w`` once, writes ``res = a + b``, reduces the row
     mean square from registers, and writes ``out = rms_norm(res, w, eps)`` and
-    ``rstd`` without round-tripping ``res`` through global memory.
+    ``rstd`` without round-tripping ``res`` through global memory.  Supports
+    homogeneous dtypes, mixed-precision residual adds (``a``/``w`` float32 with
+    ``b`` float16/bfloat16), and fused output narrowing (``out`` float16/bfloat16).
     """
 
-    def __init__(self, dtype, n: int, threads: int, vec: int):
+    def __init__(self, dtype, n: int, threads: int, vec: int, b_dtype=None, out_dtype=None):
         self.dtype = dtype
+        self.b_dtype = dtype if b_dtype is None else b_dtype
+        self.out_dtype = dtype if out_dtype is None else out_dtype
         self.n = n
         self.threads = threads
         self.vec = vec
@@ -124,14 +150,30 @@ class AddRmsNormFwd:
     def __call__(self, a, b, w, res, out, rstd, eps, stream):
         atom, tiled_copy = tiled_copy_for(a.element_type, self.threads, self.vec)
         load, store = stream_atoms(a.element_type, self.vec)
-        self.kernel(a, b, w, res, out, rstd, eps, atom, load, store, tiled_copy,
-                    self.tiler_n).launch(
+        if const_expr(self.b_dtype == self.dtype):
+            tiled_copy_b = tiled_copy
+            load_b = load
+        else:
+            _, tiled_copy_b = tiled_copy_for(b.element_type, self.threads, self.vec)
+            load_b, _ = stream_atoms(b.element_type, self.vec)
+        if const_expr(self.out_dtype == self.dtype):
+            tiled_copy_out = tiled_copy
+            store_out = store
+        else:
+            _, tiled_copy_out = tiled_copy_for(out.element_type, self.threads, self.vec)
+            _, store_out = stream_atoms(out.element_type, self.vec)
+        self.kernel(
+            a, b, w, res, out, rstd, eps, atom, load, load_b, store, store_out,
+            tiled_copy, tiled_copy_b, tiled_copy_out, self.tiler_n,
+        ).launch(
             grid=[a.shape[0], 1, 1], block=[self.threads, 1, 1], stream=stream
         )
 
     @cute.kernel
-    def kernel(self, a, b, w, res, out, rstd, eps, atom, load, store, tiled_copy,
-               tiler_n: cutlass.Constexpr):
+    def kernel(
+        self, a, b, w, res, out, rstd, eps, atom, load, load_b, store, store_out,
+        tiled_copy, tiled_copy_b, tiled_copy_out, tiler_n: cutlass.Constexpr,
+    ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         n = self.n
@@ -140,14 +182,26 @@ class AddRmsNormFwd:
 
         w2 = cute.make_tensor(w.iterator, cute.make_layout((1, n), stride=(0, 1)))
         thr = tiled_copy.get_slice(tidx)
+        thr_b = thr if const_expr(self.b_dtype == self.dtype) else tiled_copy_b.get_slice(tidx)
+        thr_out = thr if const_expr(self.out_dtype == self.dtype) else tiled_copy_out.get_slice(tidx)
         gA = thr.partition_S(cute.local_tile(a, (1, tiler_n), (bidx, 0)))
-        gB = thr.partition_S(cute.local_tile(b, (1, tiler_n), (bidx, 0)))
+        gB = thr_b.partition_S(cute.local_tile(b, (1, tiler_n), (bidx, 0)))
         gW = thr.partition_S(cute.local_tile(w2, (1, tiler_n), (0, 0)))
         gRes = thr.partition_D(cute.local_tile(res, (1, tiler_n), (bidx, 0)))
-        gO = thr.partition_D(cute.local_tile(out, (1, tiler_n), (bidx, 0)))
+        gO = thr_out.partition_D(cute.local_tile(out, (1, tiler_n), (bidx, 0)))
         gR = cute.local_tile(rstd, (1,), (bidx,))
 
         pred = tail_predicate(thr, tiler_n, n) if const_expr(tiler_n != n) else None
+        pred_b = (
+            pred
+            if const_expr(self.b_dtype == self.dtype or tiler_n == n)
+            else tail_predicate(thr_b, tiler_n, n)
+        )
+        pred_out = (
+            pred
+            if const_expr(self.out_dtype == self.dtype or tiler_n == n)
+            else tail_predicate(thr_out, tiler_n, n)
+        )
         rA = cute.make_rmem_tensor_like(gA)
         rB = cute.make_rmem_tensor_like(gB)
         rW = cute.make_rmem_tensor_like(gW)
@@ -156,7 +210,7 @@ class AddRmsNormFwd:
             rB[None, None, self.chunks - 1].fill(0.0)
             rW[None, None, self.chunks - 1].fill(0.0)
         cute.copy(load, gA, rA, pred=pred)
-        cute.copy(load, gB, rB, pred=pred)
+        cute.copy(load_b, gB, rB, pred=pred_b)
         cute.copy(atom, gW, rW, pred=pred)
 
         s = rA.load().to(Float32) + rB.load().to(Float32)
@@ -174,8 +228,13 @@ class AddRmsNormFwd:
         )
         scale = cute.math.rsqrt(total / n + eps)
         y = v * scale * rW.load().to(Float32)
-        rA.store(y.to(rA.element_type))
-        cute.copy(store, rA, gO, pred=pred)
+        if const_expr(self.out_dtype == self.dtype):
+            rA.store(y.to(rA.element_type))
+            cute.copy(store_out, rA, gO, pred=pred_out)
+        else:
+            rO = cute.make_rmem_tensor_like(gO)
+            rO.store(y.to(rO.element_type))
+            cute.copy(store_out, rO, gO, pred=pred_out)
         if tidx == 0:
             gR[0] = scale
 
@@ -574,7 +633,18 @@ _fwd_fast: dict = {}
 _add_fwd_fast: dict = {}
 _bwd_fast: dict = {}
 _add_bwd_fast: dict = {}
+_eps_f32_cache: dict = {}
 _sm_count: int | None = None
+_empty_strided = tp._C.empty_strided
+
+
+def _eps_f32(eps: float):
+    val = _eps_f32_cache.get(eps)
+    if val is None:
+        val = Float32(eps)
+        if len(_eps_f32_cache) < 64:
+            _eps_f32_cache[eps] = val
+    return val
 
 
 def _multiprocessors() -> int:
@@ -585,19 +655,22 @@ def _multiprocessors() -> int:
 
 
 def rmsnorm_fwd(x: tp.Tensor, weight: tp.Tensor, eps: float = 1e-6,
-                threads: int | None = None):
+                threads: int | None = None, out_dtype=None):
     """Normalise each row of ``x`` by its root mean square, scaled by ``weight``."""
 
     m, n = x.shape
     dtype = x.dtype
-    out = tp.empty_like(x)
-    rstd = tp.empty(m, dtype=tp.float32, device=x.device)
+    eff_out_dtype = dtype if out_dtype is None else out_dtype
+    dev = x.device
+    out = _empty_strided((m, n), (n, 1), dtype=eff_out_dtype, device=dev)
+    rstd = _empty_strided((m,), (1,), dtype=tp.float32, device=dev)
     if threads is None:
-        entry = _fwd_fast.get((n, dtype))
+        entry = _fwd_fast.get((n, dtype, eff_out_dtype))
         if entry is not None and entry[0] in _fwd_cache:
-            entry[1](x, weight, out, rstd, Float32(eps))
+            entry[1](x, weight, out, rstd, _eps_f32(eps))
             return out, rstd
     cutlass_dtype = DTYPE_MAP[dtype]
+    cutlass_out_dtype = DTYPE_MAP[eff_out_dtype]
     vec = vector_length(n, cutlass_dtype.width)
     eff_threads = threads
     if eff_threads is None:
@@ -607,21 +680,21 @@ def rmsnorm_fwd(x: tp.Tensor, weight: tp.Tensor, eps: float = 1e-6,
 
     def build():
         return cute.compile(
-            RmsNormFwd(cutlass_dtype, n, eff_threads, vec),
+            RmsNormFwd(cutlass_dtype, n, eff_threads, vec, out_dtype=cutlass_out_dtype),
             fake_tensor(cutlass_dtype, (cute.sym_int(), n), vec),
             fake_tensor(cutlass_dtype, (n,), vec),
-            fake_tensor(cutlass_dtype, (cute.sym_int(), n), vec),
+            fake_tensor(cutlass_out_dtype, (cute.sym_int(), n), vec),
             fake_tensor(Float32, (cute.sym_int(),), 1),
             Float32(0.0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi",
         )
 
-    cache_key = (n, dtype, eff_threads, vec)
+    cache_key = (n, dtype, eff_out_dtype, eff_threads, vec)
     fn = compile_cached(_fwd_cache, cache_key, build)
     if threads is None:
-        _fwd_fast[(n, dtype)] = (cache_key, fn)
-    fn(x, weight, out, rstd, Float32(eps))
+        _fwd_fast[(n, dtype, eff_out_dtype)] = (cache_key, fn)
+    fn(x, weight, out, rstd, _eps_f32(eps))
     return out, rstd
 
 
@@ -630,21 +703,26 @@ _add_fwd_cache: dict = {}
 
 def add_rmsnorm_fwd(
     a: tp.Tensor, b: tp.Tensor, weight: tp.Tensor, eps: float = 1e-6,
-    threads: int | None = None,
+    threads: int | None = None, out_dtype=None,
 ):
     """Compute ``res = a + b`` and ``rms_norm(res, weight, eps)`` in one kernel."""
 
     m, n = a.shape
     dtype = a.dtype
-    res = tp.empty_like(a)
-    out = tp.empty_like(a)
-    rstd = tp.empty(m, dtype=tp.float32, device=a.device)
+    b_dtype = b.dtype
+    eff_out_dtype = dtype if out_dtype is None else out_dtype
+    dev = a.device
+    res = _empty_strided((m, n), (n, 1), dtype=dtype, device=dev)
+    out = _empty_strided((m, n), (n, 1), dtype=eff_out_dtype, device=dev)
+    rstd = _empty_strided((m,), (1,), dtype=tp.float32, device=dev)
     if threads is None:
-        entry = _add_fwd_fast.get((n, dtype))
+        entry = _add_fwd_fast.get((n, dtype, b_dtype, eff_out_dtype))
         if entry is not None and entry[0] in _add_fwd_cache:
-            entry[1](a, b, weight, res, out, rstd, Float32(eps))
+            entry[1](a, b, weight, res, out, rstd, _eps_f32(eps))
             return res, out, rstd
     cutlass_dtype = DTYPE_MAP[dtype]
+    cutlass_b_dtype = DTYPE_MAP[b_dtype]
+    cutlass_out_dtype = DTYPE_MAP[eff_out_dtype]
     vec = vector_length(n, cutlass_dtype.width)
     eff_threads = threads
     if eff_threads is None:
@@ -654,23 +732,26 @@ def add_rmsnorm_fwd(
 
     def build():
         return cute.compile(
-            AddRmsNormFwd(cutlass_dtype, n, eff_threads, vec),
+            AddRmsNormFwd(
+                cutlass_dtype, n, eff_threads, vec,
+                b_dtype=cutlass_b_dtype, out_dtype=cutlass_out_dtype,
+            ),
             fake_tensor(cutlass_dtype, (cute.sym_int(), n), vec),
-            fake_tensor(cutlass_dtype, (cute.sym_int(), n), vec),
+            fake_tensor(cutlass_b_dtype, (cute.sym_int(), n), vec),
             fake_tensor(cutlass_dtype, (n,), vec),
             fake_tensor(cutlass_dtype, (cute.sym_int(), n), vec),
-            fake_tensor(cutlass_dtype, (cute.sym_int(), n), vec),
+            fake_tensor(cutlass_out_dtype, (cute.sym_int(), n), vec),
             fake_tensor(Float32, (cute.sym_int(),), 1),
             Float32(0.0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi",
         )
 
-    cache_key = (n, dtype, eff_threads, vec)
+    cache_key = (n, dtype, b_dtype, eff_out_dtype, eff_threads, vec)
     fn = compile_cached(_add_fwd_cache, cache_key, build)
     if threads is None:
-        _add_fwd_fast[(n, dtype)] = (cache_key, fn)
-    fn(a, b, weight, res, out, rstd, Float32(eps))
+        _add_fwd_fast[(n, dtype, b_dtype, eff_out_dtype)] = (cache_key, fn)
+    fn(a, b, weight, res, out, rstd, _eps_f32(eps))
     return res, out, rstd
 
 
@@ -683,10 +764,12 @@ def rmsnorm_bwd(
     m, n = x.shape
     dtype = x.dtype
     w_dtype = weight.dtype
-    eff_blocks = min(m, _multiprocessors()) if blocks is None else blocks
-    dx = tp.empty_like(x)
-    dw_partial = tp.empty(eff_blocks, n, dtype=tp.float32, device=x.device)
-    dw = tp.empty(n, dtype=w_dtype, device=x.device)
+    sm = _sm_count if _sm_count is not None else _multiprocessors()
+    eff_blocks = (m if m < sm else sm) if blocks is None else blocks
+    dev = x.device
+    dx = _empty_strided((m, n), (n, 1), dtype=dtype, device=dev)
+    dw_partial = _empty_strided((eff_blocks, n), (n, 1), dtype=tp.float32, device=dev)
+    dw = _empty_strided((n,), (1,), dtype=w_dtype, device=dev)
     if threads is None and blocks is None:
         entry = _bwd_fast.get((n, dtype, eff_blocks, w_dtype))
         if entry is not None and entry[0] in _bwd_cache:
@@ -733,10 +816,12 @@ def add_rmsnorm_bwd(
     m, n = x.shape
     dtype = x.dtype
     w_dtype = weight.dtype
-    eff_blocks = min(m, _multiprocessors()) if blocks is None else blocks
-    dx = tp.empty_like(x)
-    dw_partial = tp.empty(eff_blocks, n, dtype=tp.float32, device=x.device)
-    dw = tp.empty(n, dtype=w_dtype, device=x.device)
+    sm = _sm_count if _sm_count is not None else _multiprocessors()
+    eff_blocks = (m if m < sm else sm) if blocks is None else blocks
+    dev = x.device
+    dx = _empty_strided((m, n), (n, 1), dtype=dtype, device=dev)
+    dw_partial = _empty_strided((eff_blocks, n), (n, 1), dtype=tp.float32, device=dev)
+    dw = _empty_strided((n,), (1,), dtype=w_dtype, device=dev)
     if threads is None and blocks is None:
         entry = _add_bwd_fast.get((n, dtype, eff_blocks, w_dtype))
         if entry is not None and entry[0] in _add_bwd_cache:

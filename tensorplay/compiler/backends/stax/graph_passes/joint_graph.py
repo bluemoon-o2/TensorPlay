@@ -2,6 +2,7 @@
 import functools
 import itertools
 import logging
+import math
 import operator
 import typing
 from collections import Counter
@@ -892,6 +893,296 @@ def _make_tensor_meta(like: Any, shape: tuple[int, ...], dtype: Any = None) -> A
     return like.new_empty_strided(shape, stride, dtype=dtype)
 
 
+def _parse_sdpa_call(node: Node, is_backward: bool):
+    """Extract normalized ``(grad_out, q, k, v, attn_mask, dropout_p, is_causal, scale, enable_gqa, softcap)``."""
+
+    args = node.args
+    kw = node.kwargs
+    if is_backward:
+        if len(args) < 4:
+            return None
+        grad_out, q, k, v = args[0], args[1], args[2], args[3]
+        rest = args[4:]
+    else:
+        if len(args) < 3:
+            return None
+        grad_out = None
+        q, k, v = args[0], args[1], args[2]
+        rest = args[3:]
+    attn_mask = rest[0] if len(rest) >= 1 else kw.get("attn_mask", None)
+    dropout_p = rest[1] if len(rest) >= 2 else kw.get("dropout_p", 0.0)
+    is_causal = rest[2] if len(rest) >= 3 else kw.get("is_causal", False)
+    scale = rest[3] if len(rest) >= 4 else kw.get("scale", None)
+    enable_gqa = rest[4] if len(rest) >= 5 else kw.get("enable_gqa", False)
+    softcap = rest[5] if len(rest) >= 6 else kw.get("softcap", None)
+    return (
+        grad_out,
+        q,
+        k,
+        v,
+        attn_mask,
+        dropout_p,
+        bool(is_causal),
+        scale,
+        bool(enable_gqa),
+        softcap,
+    )
+
+
+def decompose_fp32_sdpa_joint(
+    graph: tp.graph.Graph,
+    input_device: tp.device | None = None,
+) -> int:
+    """Decompose short/medium-sequence CUDA FP32 SDPA (fwd + bwd) into ``bmm`` + fused softmax.
+
+    FP16/BF16 attention stays on native fused Flash attention, while FP32 SDPA
+    backward otherwise recomputes the full attention pass via a slower fallback
+    path.  Decomposing FP32 SDPA on bounded score matrices (``Lq * Lk <= 512**2``
+    and score buffer ``<= 32 MiB``) lowers ``bmm`` directly to cuBLAS and fuses
+    scaling + causal masking + softmax in Triton/CuTeDSL.
+    """
+
+    dev_type = str(getattr(input_device, "type", input_device or ""))
+    if dev_type != "cuda":
+        return 0
+
+    bwd_by_key: dict[tuple[Any, ...], list[Node]] = {}
+    for node in graph.nodes:
+        if (
+            node.op == "call_function"
+            and node.target is tp_ops.scaled_dot_product_attention_backward.default
+        ):
+            parsed = _parse_sdpa_call(node, is_backward=True)
+            if parsed is None:
+                continue
+            _, qb, kb, vb, maskb, dpb, causalb, scaleb, gqab, softcapb = parsed
+            key = (qb, kb, vb, maskb, float(dpb or 0.0), causalb, scaleb, gqab, softcapb)
+            bwd_by_key.setdefault(key, []).append(node)
+
+    count = 0
+    for fwd_node in list(graph.nodes):
+        if (
+            fwd_node.op != "call_function"
+            or fwd_node.target is not tp_ops.scaled_dot_product_attention.default
+            or fwd_node.meta.get("is_backward")
+        ):
+            continue
+        parsed = _parse_sdpa_call(fwd_node, is_backward=False)
+        if parsed is None:
+            continue
+        _, q, k, v, attn_mask, dropout_p, is_causal, scale, enable_gqa, softcap = parsed
+        if (
+            not isinstance(q, Node)
+            or not isinstance(k, Node)
+            or not isinstance(v, Node)
+        ):
+            continue
+        if attn_mask is not None or softcap is not None:
+            continue
+        try:
+            if float(dropout_p or 0.0) != 0.0:
+                continue
+        except (TypeError, ValueError):
+            continue
+        q_val = q.meta.get("val")
+        k_val = k.meta.get("val")
+        v_val = v.meta.get("val")
+        out_val = fwd_node.meta.get("val")
+        if (
+            q_val is None
+            or k_val is None
+            or v_val is None
+            or out_val is None
+            or q_val.dtype != tp.float32
+            or k_val.dtype != tp.float32
+            or v_val.dtype != tp.float32
+            or out_val.dtype != tp.float32
+        ):
+            continue
+        try:
+            q_shape = tuple(int(s) for s in q_val.shape)
+            k_shape = tuple(int(s) for s in k_val.shape)
+            v_shape = tuple(int(s) for s in v_val.shape)
+            out_shape = tuple(int(s) for s in out_val.shape)
+        except Exception:
+            continue
+        if len(q_shape) != 4 or len(k_shape) != 4 or len(v_shape) != 4 or len(out_shape) != 4:
+            continue
+        B, Hq, Lq, D = q_shape
+        Bk, Hkv, Lk, Dk = k_shape
+        Bv, Hkv2, Lv, Dv = v_shape
+        if (
+            B <= 0 or Hq <= 0 or Lq <= 0 or D <= 0 or Lk <= 0 or Dv <= 0
+            or Bk != B or Bv != B or Hkv != Hkv2 or Dk != D or Lv != Lk
+            or out_shape != (B, Hq, Lq, Dv)
+        ):
+            continue
+        if Hq != Hkv and not (enable_gqa and Hkv > 0 and Hq % Hkv == 0):
+            continue
+        if is_causal and Lq != Lk:
+            continue
+        # Keep score matrix bounded so long sequences remain on memory-efficient SDPA.
+        if Lq * Lk > 512 * 512 or B * Hq * Lq * Lk * 4 > 32 * 1024 * 1024:
+            continue
+        rep = Hq // Hkv
+        scale_val = float(scale) if scale is not None else (1.0 / math.sqrt(float(D)))
+        bh = B * Hq
+        dev = _value_device(q_val)
+
+        # Match paired backward node (if training joint graph).
+        key = (q, k, v, None, 0.0, is_causal, scale, enable_gqa, None)
+        cand_bwds = bwd_by_key.get(key)
+        bwd_node = None
+        if cand_bwds:
+            bwd_node = cand_bwds.pop(0)
+            if any(
+                u.op != "call_function"
+                or u.target is not operator.getitem
+                or len(u.args) < 2
+                or u.args[1] not in (0, 1, 2)
+                for u in bwd_node.users
+            ):
+                # Unexpected consumer pattern on backward tuple; skip this pair.
+                continue
+
+        def _emit(target, args=(), kwargs=None, *, shape, dtype=tp.float32, is_bw=False):
+            n = graph.call_function(target, args, kwargs or {})
+            n.meta["val"] = _make_tensor_meta(q_val, shape, dtype=dtype)
+            if is_bw:
+                n.meta["is_backward"] = True
+            return n
+
+        with graph.inserting_before(fwd_node):
+            q3 = _emit(tp_ops.reshape.default, (q, [bh, Lq, D]), shape=(bh, Lq, D))
+            if rep > 1:
+                k_u = _emit(tp_ops.unsqueeze.default, (k, 2), shape=(B, Hkv, 1, Lk, D))
+                k_e = _emit(
+                    tp_ops.expand.default, (k_u, [B, Hkv, rep, Lk, D]), shape=(B, Hkv, rep, Lk, D)
+                )
+                k3 = _emit(tp_ops.reshape.default, (k_e, [bh, Lk, D]), shape=(bh, Lk, D))
+                v_u = _emit(tp_ops.unsqueeze.default, (v, 2), shape=(B, Hkv, 1, Lk, Dv))
+                v_e = _emit(
+                    tp_ops.expand.default, (v_u, [B, Hkv, rep, Lk, Dv]), shape=(B, Hkv, rep, Lk, Dv)
+                )
+                v3 = _emit(tp_ops.reshape.default, (v_e, [bh, Lk, Dv]), shape=(bh, Lk, Dv))
+            else:
+                k3 = _emit(tp_ops.reshape.default, (k, [bh, Lk, D]), shape=(bh, Lk, D))
+                v3 = _emit(tp_ops.reshape.default, (v, [bh, Lk, Dv]), shape=(bh, Lk, Dv))
+
+            k3_t = _emit(tp_ops.transpose.default, (k3, 1, 2), shape=(bh, D, Lk))
+            raw_scores = _emit(tp_ops.bmm.default, (q3, k3_t), shape=(bh, Lq, Lk))
+            scores = _emit(tp_ops.mul.Scalar, (raw_scores, scale_val), shape=(bh, Lq, Lk))
+            if is_causal:
+                row_1d = _emit(
+                    tp_ops.arange.start_step,
+                    (0, Lq, 1),
+                    {"dtype": tp.int64, "device": dev},
+                    shape=(Lq,),
+                    dtype=tp.int64,
+                )
+                col_1d = _emit(
+                    tp_ops.arange.start_step,
+                    (0, Lk, 1),
+                    {"dtype": tp.int64, "device": dev},
+                    shape=(Lk,),
+                    dtype=tp.int64,
+                )
+                row_2d = _emit(tp_ops.unsqueeze.default, (row_1d, 1), shape=(Lq, 1), dtype=tp.int64)
+                col_2d = _emit(tp_ops.unsqueeze.default, (col_1d, 0), shape=(1, Lk), dtype=tp.int64)
+                causal_mask = _emit(tp_ops.gt.Tensor, (col_2d, row_2d), shape=(Lq, Lk), dtype=tp.bool)
+                scores = _emit(
+                    tp_ops.where.ScalarSelf,
+                    (causal_mask, float("-inf"), scores),
+                    shape=(bh, Lq, Lk),
+                )
+            probs = _emit(tp_ops._softmax.default, (scores, -1, False), shape=(bh, Lq, Lk))
+            out3 = _emit(tp_ops.bmm.default, (probs, v3), shape=(bh, Lq, Dv))
+            out4 = _emit(tp_ops.reshape.default, (out3, [B, Hq, Lq, Dv]), shape=(B, Hq, Lq, Dv))
+
+        fwd_node.replace_all_uses_with(out4)
+        graph.erase_node(fwd_node)
+
+        if bwd_node is not None:
+            grad_out = bwd_node.args[0]
+            with graph.inserting_before(bwd_node):
+                g3 = _emit(
+                    tp_ops.reshape.default, (grad_out, [bh, Lq, Dv]), shape=(bh, Lq, Dv), is_bw=True
+                )
+                v3_t = _emit(tp_ops.transpose.default, (v3, 1, 2), shape=(bh, Dv, Lk), is_bw=True)
+                d_probs = _emit(tp_ops.bmm.default, (g3, v3_t), shape=(bh, Lq, Lk), is_bw=True)
+                probs_t = _emit(
+                    tp_ops.transpose.default, (probs, 1, 2), shape=(bh, Lk, Lq), is_bw=True
+                )
+                d_v3 = _emit(tp_ops.bmm.default, (probs_t, g3), shape=(bh, Lk, Dv), is_bw=True)
+                d_scores_raw = _emit(
+                    tp_ops._softmax_backward_data.default,
+                    (d_probs, probs, -1, tp.float32),
+                    shape=(bh, Lq, Lk),
+                    is_bw=True,
+                )
+                d_q3_raw = _emit(
+                    tp_ops.bmm.default, (d_scores_raw, k3), shape=(bh, Lq, D), is_bw=True
+                )
+                d_q3 = _emit(
+                    tp_ops.mul.Scalar, (d_q3_raw, scale_val), shape=(bh, Lq, D), is_bw=True
+                )
+                d_scores_t = _emit(
+                    tp_ops.transpose.default, (d_scores_raw, 1, 2), shape=(bh, Lk, Lq), is_bw=True
+                )
+                d_k3_raw = _emit(
+                    tp_ops.bmm.default, (d_scores_t, q3), shape=(bh, Lk, D), is_bw=True
+                )
+                d_q = _emit(
+                    tp_ops.reshape.default, (d_q3, [B, Hq, Lq, D]), shape=(B, Hq, Lq, D), is_bw=True
+                )
+                if rep > 1:
+                    d_k5 = _emit(
+                        tp_ops.reshape.default,
+                        (d_k3_raw, [B, Hkv, rep, Lk, D]),
+                        shape=(B, Hkv, rep, Lk, D),
+                        is_bw=True,
+                    )
+                    d_k_raw = _emit(
+                        tp_ops.sum.dim_IntList, (d_k5, [2], False), shape=(B, Hkv, Lk, D), is_bw=True
+                    )
+                    d_k = _emit(
+                        tp_ops.mul.Scalar, (d_k_raw, scale_val), shape=(B, Hkv, Lk, D), is_bw=True
+                    )
+                    d_v5 = _emit(
+                        tp_ops.reshape.default,
+                        (d_v3, [B, Hkv, rep, Lk, Dv]),
+                        shape=(B, Hkv, rep, Lk, Dv),
+                        is_bw=True,
+                    )
+                    d_v = _emit(
+                        tp_ops.sum.dim_IntList, (d_v5, [2], False), shape=(B, Hkv, Lk, Dv), is_bw=True
+                    )
+                else:
+                    d_k3 = _emit(
+                        tp_ops.mul.Scalar, (d_k3_raw, scale_val), shape=(bh, Lk, D), is_bw=True
+                    )
+                    d_k = _emit(
+                        tp_ops.reshape.default,
+                        (d_k3, [B, Hkv, Lk, D]),
+                        shape=(B, Hkv, Lk, D),
+                        is_bw=True,
+                    )
+                    d_v = _emit(
+                        tp_ops.reshape.default,
+                        (d_v3, [B, Hkv, Lk, Dv]),
+                        shape=(B, Hkv, Lk, Dv),
+                        is_bw=True,
+                    )
+
+            replacements = (d_q, d_k, d_v)
+            for u in list(bwd_node.users):
+                u.replace_all_uses_with(replacements[u.args[1]])
+                graph.erase_node(u)
+            graph.erase_node(bwd_node)
+        count += 1
+    return count
+
+
 def fuse_cross_entropy_joint(
     graph: tp.graph.Graph,
     input_device: tp.device | None = None,
@@ -1275,6 +1566,11 @@ def joint_graph_passes(
         graph, "fuse_cross_entropy_joint"
     ).apply_graph_pass(
         functools.partial(fuse_cross_entropy_joint, input_device=input_device)
+    )
+    count += GraphTransformObserver(
+        graph, "decompose_fp32_sdpa_joint"
+    ).apply_graph_pass(
+        functools.partial(decompose_fp32_sdpa_joint, input_device=input_device)
     )
 
     if config.joint_graph_constant_folding:

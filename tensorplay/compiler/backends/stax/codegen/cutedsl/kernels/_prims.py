@@ -417,9 +417,15 @@ class ColumnSum:
 
 
 _colsum_cache: dict = {}
+_colsum_fast: dict = {}
 
 
 def _colsum_run(key, src, dst, rows: int, n: int, out_dtype):
+    fn = _colsum_fast.get(key)
+    if fn is not None and key in _colsum_cache:
+        fn(src, dst)
+        return
+
     def build():
         return cute.compile(
             ColumnSum(out_dtype, n, rows),
@@ -429,11 +435,18 @@ def _colsum_run(key, src, dst, rows: int, n: int, out_dtype):
             options="--enable-tvm-ffi",
         )
 
-    compile_cached(_colsum_cache, key, build)(src, dst)
+    fn = compile_cached(_colsum_cache, key, build)
+    _colsum_fast[key] = fn
+    fn(src, dst)
 
 
 def column_sum(src, dst, rows: int, n: int, out_dtype, out_key):
     """Write the row sum of ``src`` into ``dst``; ``out_key`` identifies the dtype."""
 
-    _colsum_run((n, rows, out_key), src.view(-1), dst, rows, n, out_dtype)
+    key = (n, rows, out_key)
+    fn = _colsum_fast.get(key)
+    if fn is not None and key in _colsum_cache:
+        fn(src.view(-1), dst)
+        return dst
+    _colsum_run(key, src.view(-1), dst, rows, n, out_dtype)
     return dst

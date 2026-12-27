@@ -10015,7 +10015,18 @@ LOWERINGS["_fused_rms_norm_backward.default"] = _rms_norm_backward_lowering(
 )
 
 
-def _add_rms_norm_lowering(a, b, weight, eps):
+def _rms_norm_extern_lowering(x, weight, eps, out_dtype=None):
+    if out_dtype is not None:
+        return _row_kernel("rms_norm", x, weight, eps, out_dtype)
+    return _row_kernel("rms_norm", x, weight, eps)
+
+
+LOWERINGS["rms_norm"] = _rms_norm_extern_lowering
+
+
+def _add_rms_norm_lowering(a, b, weight, eps, out_dtype=None):
+    if out_dtype is not None:
+        return _row_kernel("add_rms_norm", a, b, weight, eps, out_dtype)
     return _row_kernel("add_rms_norm", a, b, weight, eps)
 
 

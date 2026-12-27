@@ -7239,6 +7239,19 @@ class ExternKernel(InputsKernel):
             try:
                 return cls.convert_to_reinterpret_view(x)
             except NotImplementedError:
+                # When an outer PermuteView wraps a non-affine BaseView (e.g.
+                # transpose of a reshaped non-contiguous grad) and shared
+                # realization is permitted, realize the inner view once so the
+                # transposed reader reuses the same buffer via ReinterpretView
+                # instead of writing a duplicate transposed copy.
+                if allow_shared and isinstance(x, PermuteView):
+                    inner = cls.realize_input(x.data, allow_shared=True)
+                    try:
+                        return cls.convert_to_reinterpret_view(
+                            PermuteView(data=inner, dims=x.dims)
+                        )
+                    except NotImplementedError:
+                        pass
                 # The value's indexing cannot be described as a shape, a
                 # stride and an offset, so it has to be walked into memory
                 # instead of read as a window onto what is already there.
