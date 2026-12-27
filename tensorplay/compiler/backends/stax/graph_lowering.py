@@ -450,6 +450,23 @@ _CONVOLUTION_TARGET_PREFIXES = (
 # operand, so they are handed their activations in that order.
 _LAYOUT_KEEPING_FALLBACKS = frozenset({"group_norm", "group_norm_backward"})
 
+# Framework calls that must not be executed speculatively while probing output
+# strides (random draws advance generator state, collectives synchronize across
+# ranks, and host/control calls carry side effects).
+_UNPROBEABLE_FALLBACK_OPS = frozenset({
+    "rand", "rand_like", "randn", "randn_like", "randint", "randint_like",
+    "randperm", "bernoulli", "dropout", "native_dropout", "_fused_dropout",
+    "normal", "uniform", "exponential", "cauchy", "geometric", "log_normal",
+    "multinomial", "poisson", "rrelu", "rrelu_with_noise",
+    "all_reduce", "all_gather", "all_gather_into_tensor",
+    "reduce_scatter", "reduce_scatter_tensor",
+    "all_to_all", "all_to_all_single", "broadcast", "barrier",
+    "wait_tensor", "send", "recv",
+    "print", "record_stream", "item", "_local_scalar_dense",
+    "_assert_scalar", "_assert_tensor_metadata", "_assert_async",
+    "_enter_autocast", "_exit_autocast", "_set_grad_enabled", "control_deps",
+})
+
 
 def _is_convolution_node(node) -> bool:
     """Whether a node is a convolution or one of a convolution's gradients."""
@@ -1746,39 +1763,82 @@ class GraphLowering(Interpreter):
             0,
         )
 
-    def _probe_fallback_result(self, node, tensor_args, other_args, unflatten):
-        """What a described call returns for operands laid out as they are here.
+    @staticmethod
+    def _extract_probe_layout(value):
+        """Extract lightweight (shape, dtype, stride) metadata from a probe output.
 
-        The traced result says how the call arranged its result for the
-        operands the program was traced with.  A region that chooses its own
-        layouts hands the call operands arranged differently, and a call that
-        keeps its operand's arrangement then returns its result arranged
-        differently too.  So where layouts are chosen, the call is run once on
-        empty operands with the arrangements they have here, and the result's
-        strides are read from that run.  Nothing is returned when layouts are
-        left as traced, or when the call cannot be run this way.
+        Strips tensor storage references immediately so probing never retains
+        device allocations past the probe call.
         """
 
+        if _is_tensor(value):
+            if hasattr(value, "defined") and not value.defined():
+                return None
+            return (
+                tuple(int(s) for s in value.shape),
+                value.dtype,
+                tuple(int(s) for s in value.stride()),
+            )
+        if isinstance(value, (list, tuple)):
+            return tuple(GraphLowering._extract_probe_layout(v) for v in value)
+        return None
+
+    @staticmethod
+    def _can_probe_fallback(node) -> bool:
+        """Whether calling ``node.target`` on empty inputs is side-effect-free."""
+
         if node.op != "call_function":
-            return None
-        op_name = target_name(node.target)
-        probe_complex_view = op_name in (
-            "real",
-            "real.default",
-            "imag",
-            "imag.default",
-            "view_as_real",
-            "view_as_real.default",
-            "view_as_complex",
-            "view_as_complex.default",
+            return False
+        target = node.target
+        from tensorplay.library import (
+            CustomOpDef as _CustomOpDef,
+            OpOverload as _LibOpOverload,
         )
-        if not probe_complex_view:
-            if not self.layout_opt:
-                return None
-            # Only a four-dimensional operand can be laid out differently
-            # from how it was traced.
-            if not any(len(x.get_size()) == 4 for x in tensor_args):
-                return None
+
+        if isinstance(target, (_CustomOpDef, _LibOpOverload)):
+            return False
+        if hasattr(node, "is_impure") and node.is_impure(impure_random=True):
+            return False
+        schema = ir._parsed_schema(target)
+        if schema is not None and (
+            schema.is_mutable or ir._schema_mutates_and_returns_first_arg(schema)
+        ):
+            return False
+        op_name = target_name(target)
+        base_name = op_name.split(".", 1)[0]
+        if base_name.endswith("_") or base_name in _UNPROBEABLE_FALLBACK_OPS:
+            return False
+        target_text = str(target)
+        if "c10d" in target_text or "distributed" in target_text:
+            return False
+        namespace = getattr(target, "namespace", None)
+        if namespace is not None:
+            return namespace in ("tp", "prims", "stax")
+        module_name = getattr(target, "__module__", "") or ""
+        return module_name == "tensorplay" or module_name.startswith("tensorplay.")
+
+    def _probe_fallback_result(self, node, tensor_args, other_args, unflatten):
+        """Determine runtime output strides for a pure framework fallback call.
+
+        Shape propagation may run on meta stand-ins whose backend layout policy
+        differs from the target execution device (for example, dense transposed
+        meta strides vs. row-major device allocations on non-contiguous inputs),
+        and lowering may also realize operands with strides different from the
+        traced example. Running a pure built-in operator once on empty operands
+        with their realized strides yields exact target-backend output strides
+        without retaining the temporary probe tensors.
+        """
+
+        if not self._can_probe_fallback(node):
+            return None
+        from . import unbacked as _unbacked
+
+        if _unbacked.operands_read_unbacked(tensor_args):
+            return None
+        if tensor_args and all(
+            getattr(x.get_device(), "type", None) == "meta" for x in tensor_args
+        ):
+            return None
         try:
             for x in tensor_args:
                 if ir.is_storage_and_layout(x):
@@ -1788,10 +1848,19 @@ class GraphLowering(Interpreter):
                 if not isinstance(x, ir.BaseView) and x.get_name() in self.constants:
                     example.append(self.constants[x.get_name()])
                 else:
-                    example.append(ir.ir_node_to_tensor(x))
-            args, kwargs = unflatten(example, list(other_args))
+                    example.append(
+                        ir.ir_node_to_tensor(x, replace_symbols_with_hints=True)
+                    )
+            resolved_other = [
+                int(self.sizevars.optimization_hint(a))
+                if isinstance(a, sympy.Basic)
+                else a
+                for a in other_args
+            ]
+            args, kwargs = unflatten(example, resolved_other)
             with tp.no_grad():
-                return node.target(*args, **kwargs)
+                raw_result = node.target(*args, **kwargs)
+            return self._extract_probe_layout(raw_result)
         except Exception:
             return None
 
@@ -1805,13 +1874,26 @@ class GraphLowering(Interpreter):
                 cursor = cursor[index]
         except (TypeError, IndexError, KeyError):
             return None
-        if not _is_tensor(cursor) or not _is_tensor(item):
+        if not _is_tensor(item) or cursor is None:
             return None
-        if tuple(int(s) for s in cursor.shape) != tuple(int(s) for s in item.shape):
+        if _is_tensor(cursor):
+            probed_shape = tuple(int(s) for s in cursor.shape)
+            probed_dtype = cursor.dtype
+            probed_stride = tuple(int(s) for s in cursor.stride())
+        elif (
+            isinstance(cursor, tuple)
+            and len(cursor) == 3
+            and isinstance(cursor[0], tuple)
+            and isinstance(cursor[2], tuple)
+        ):
+            probed_shape, probed_dtype, probed_stride = cursor
+        else:
             return None
-        if cursor.dtype != item.dtype:
+        if probed_shape != tuple(int(s) for s in item.shape):
             return None
-        return tuple(int(s) for s in cursor.stride())
+        if probed_dtype != item.dtype:
+            return None
+        return probed_stride
 
     def _broadcast_symbolic_sizes(self, left, right):
         """The shape two shapes broadcast to, keeping symbolic extents."""
@@ -2188,7 +2270,13 @@ class GraphLowering(Interpreter):
             )
             layout = ir.NoneLayout(device=eff_dev)
         else:
-            probed = self._probe_fallback_result(node, tensor_args, other_args, unflatten)
+            probed = (
+                None
+                if symbolic_layout is not None
+                else self._probe_fallback_result(
+                    node, tensor_args, other_args, unflatten
+                )
+            )
             if not _is_tensor(val):
                 # A structured result has no tensor storage of its own, even
                 # when only one slot holds a tensor. Each tensor is extracted
@@ -2348,7 +2436,9 @@ class GraphLowering(Interpreter):
                 )
             return item
 
-        return wrap(val, [])
+        wrapped = wrap(val, [])
+        kernel.probed_result = None
+        return wrapped
 
     @staticmethod
     def _is_image_box(value) -> bool:

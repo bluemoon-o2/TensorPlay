@@ -375,3 +375,129 @@ def test_p2_08_selective_scan_compiled_accuracy_remat_and_no_step_leak(dtype):
         f"Per-step CUDA memory growth detected: step1={mem_step1}, step5={mem_step5}"
     )
     tp.compiler.reset()
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu"] + (["cuda"] if CUDA_AVAILABLE else []),
+)
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_p2_08_strided_depthwise_conv1d_backward_layout_probe(device, dynamic):
+    """Non-dense transposed Conv1d input backward must use target-device strides.
+
+    When backward shape propagation runs on meta stand-ins, conv1d_grad_input
+    metadata can report transposed strides while the target backend returns a
+    row-major contiguous tensor; fallback layout probing must observe the real
+    output strides so downstream fused transpose/cat kernels index accurately.
+    """
+    tp.compiler.reset()
+    tp.manual_seed(7)
+
+    class _GatedCausalConv(nn.Module):
+        def __init__(self, d_model: int = 32, d_inner: int = 64) -> None:
+            super().__init__()
+            self.in_proj = nn.Linear(d_model, 2 * d_inner, bias=False)
+            self.conv1d = nn.Conv1d(
+                d_inner, d_inner, kernel_size=4, padding=3, groups=d_inner, bias=True
+            )
+
+        def forward(self, h: tp.Tensor) -> tp.Tensor:
+            seqlen = h.shape[1]
+            xz = self.in_proj(h)
+            x, z = xz.chunk(2, dim=-1)
+            x_conv = self.conv1d(x.transpose(1, 2))[..., :seqlen].transpose(1, 2)
+            return (tp.nn.functional.silu(x_conv) * tp.nn.functional.silu(z)).sum()
+
+    m_ref = _GatedCausalConv().to(device)
+    m_cmp = _GatedCausalConv().to(device)
+    m_cmp.load_state_dict(m_ref.state_dict())
+
+    h_ref = tp.randn(4, 16, 32, device=device, requires_grad=True)
+    h_cmp = h_ref.detach().clone().requires_grad_(True)
+
+    loss_ref = m_ref(h_ref)
+    loss_ref.backward()
+
+    compiled = tp.compile(m_cmp, dynamic=dynamic)
+    loss_cmp = compiled(h_cmp)
+    loss_cmp.backward()
+
+    assert tp.allclose(loss_cmp, loss_ref, atol=1e-4, rtol=1e-4)
+    assert tp.allclose(h_cmp.grad, h_ref.grad, atol=1e-4, rtol=1e-4)
+    for (name, p_ref), (_, p_cmp) in zip(
+        m_ref.named_parameters(), m_cmp.named_parameters()
+    ):
+        assert tp.allclose(p_cmp.grad, p_ref.grad, atol=1e-4, rtol=1e-4), (
+            f"Gradient mismatch on {name} (device={device}, dynamic={dynamic})"
+        )
+    tp.compiler.reset()
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu"] + (["cuda"] if CUDA_AVAILABLE else []),
+)
+def test_p2_08_strided_conv_transpose1d_backward_layout_probe(device):
+    """Non-contiguous transposed ConvTranspose1d backward uses true output strides."""
+    tp.compiler.reset()
+    tp.manual_seed(8)
+
+    class _GatedDeconv(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(16, 32, bias=False)
+            self.deconv = nn.ConvTranspose1d(16, 16, kernel_size=3, bias=True)
+
+        def forward(self, h: tp.Tensor) -> tp.Tensor:
+            a, b = self.proj(h).chunk(2, dim=-1)
+            y = self.deconv(a.transpose(1, 2))[..., : h.shape[1]].transpose(1, 2)
+            return (y * b).sum()
+
+    m_ref = _GatedDeconv().to(device)
+    m_cmp = _GatedDeconv().to(device)
+    m_cmp.load_state_dict(m_ref.state_dict())
+
+    h_ref = tp.randn(3, 12, 16, device=device, requires_grad=True)
+    h_cmp = h_ref.detach().clone().requires_grad_(True)
+
+    m_ref(h_ref).backward()
+    tp.compile(m_cmp)(h_cmp).backward()
+
+    assert tp.allclose(h_cmp.grad, h_ref.grad, atol=1e-4, rtol=1e-4)
+    for (name, p_ref), (_, p_cmp) in zip(
+        m_ref.named_parameters(), m_cmp.named_parameters()
+    ):
+        assert tp.allclose(p_cmp.grad, p_ref.grad, atol=1e-4, rtol=1e-4), (
+            f"Gradient mismatch on {name} (device={device})"
+        )
+    tp.compiler.reset()
+
+
+def test_p2_08_fallback_probe_skips_user_custom_op():
+    """Fallback layout probing must not speculatively invoke user custom ops."""
+    from tensorplay._stax.stax import stax
+    from tensorplay.graph.passes.shape_prop import ShapeProp
+
+    tp.compiler.reset()
+    calls = 0
+
+    @tp.library.custom_op("p208probe::counted_inc", mutates_args=())
+    def counted_inc(x: tp.Tensor) -> tp.Tensor:
+        nonlocal calls
+        calls += 1
+        return x + 1.0
+
+    x = tp.randn(4, 8)
+    gm = tp.graph.Tracer().trace(
+        lambda a: counted_inc(a) * 2.0,
+        sample_inputs={"a": x},
+    )
+    ShapeProp([x])(gm)
+    calls_before_lower = calls
+    compiled = stax(gm, [x])
+    # Lowering must not invoke user custom ops during fallback stride probing.
+    assert calls == calls_before_lower
+    out = compiled(x)
+    assert calls == calls_before_lower + 1
+    assert tp.allclose(out, (x + 1.0) * 2.0)
+    tp.compiler.reset()
