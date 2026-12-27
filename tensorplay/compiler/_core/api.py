@@ -2890,6 +2890,68 @@ def _adapt_backend_to_region(
     return adapted
 
 
+def _tensor_values_equal(current: Any, snapshot: Any) -> bool:
+    """Whether two dense tensors have identical element values (NaN-safe)."""
+
+    import tensorplay
+
+    if tuple(current.shape) != tuple(snapshot.shape):
+        return False
+    if current.numel() == 0:
+        return True
+    try:
+        diff = current != snapshot
+        if not bool(diff.any().item()):
+            return True
+        if current.is_floating_point():
+            both_nan = tensorplay.isnan(current) & tensorplay.isnan(snapshot)
+            return not bool((diff & ~both_nan).any().item())
+        return False
+    except Exception:
+        return False
+
+
+def _snapshot_preserved_tensor(tensor: Any) -> tuple[Any, Any, Any, int] | None:
+    """Capture a dense strided tensor's value and version before capture."""
+
+    import tensorplay
+
+    if (
+        not isinstance(tensor, tensorplay.Tensor)
+        or getattr(tensor, "is_sparse", False)
+        or tensor.layout != tensorplay.strided
+        or getattr(tensor, "is_meta", False)
+    ):
+        return None
+    target = tensor
+    for dim in reversed(range(tensor.dim())):
+        if tensor.size(dim) > 1 and tensor.stride(dim) == 0:
+            target = target.select(dim, 0)
+    try:
+        cloned = target.clone()
+    except (NotImplementedError, RuntimeError):
+        return None
+    return (tensor, target, cloned, int(tensor._version))
+
+
+def _restore_preserved_tensors(saved: list[tuple[Any, Any, Any, int]]) -> None:
+    """Restore only tensors that were actually mutated during capture.
+
+    Avoiding unnecessary ``copy_`` calls prevents bumping autograd ``_version``
+    on read-only inputs and parameters that may be saved by an enclosing
+    differentiation graph.
+    """
+
+    for original, target, snapshot, before_version in saved:
+        if tuple(target.shape) != tuple(snapshot.shape):
+            continue
+        if (
+            int(original._version) != before_version
+            or not _tensor_values_equal(target, snapshot)
+        ):
+            target.copy_(snapshot)
+
+
 @contextlib.contextmanager
 def _preserve_module_state(program: Any) -> Any:
     """Undo the state updates an executing capture makes.
@@ -2897,7 +2959,7 @@ def _preserve_module_state(program: Any) -> Any:
     Capture runs the program to record it; in-place updates it performs on
     the parameters and buffers of the modules it reaches (running statistics,
     counters) must not count as a call, so their values are restored
-    afterwards.
+    afterwards without bumping autograd version counters on untouched tensors.
     """
 
     import tensorplay
@@ -2907,20 +2969,20 @@ def _preserve_module_state(program: Any) -> Any:
         yield
         return
     seen: set[int] = set()
-    saved = []
+    saved: list[tuple[Any, Any, Any, int]] = []
     with tensorplay.no_grad():
         for module in modules:
             for t in (*module.parameters(), *module.buffers()):
                 if id(t) not in seen:
                     seen.add(id(t))
-                    saved.append((t, t.clone()))
+                    entry = _snapshot_preserved_tensor(t)
+                    if entry is not None:
+                        saved.append(entry)
     try:
         yield
     finally:
         with tensorplay.no_grad():
-            for tensor, value in saved:
-                if tuple(tensor.shape) == tuple(value.shape):
-                    tensor.copy_(value)
+            _restore_preserved_tensors(saved)
 
 
 @contextlib.contextmanager
@@ -2929,25 +2991,21 @@ def _preserve_input_values(*values: Any) -> Any:
 
     Capture, propagation and lowering all execute the captured program to
     record or measure it; in-place updates it performs on its input tensors
-    must not count as a call, so the input values are restored afterwards.
-    The same values stand in for every compile-time run, which is what lets a
-    program that mutates one of its arguments behave identically at compile
-    time and at runtime without rewriting the caller's tensor.
+    must not count as a call, so modified input values are restored
+    afterwards while leaving unmodified inputs (and their autograd versions)
+    untouched.  Non-strided tensors are skipped.
     """
 
     import tensorplay
 
     with tensorplay.no_grad():
-        saved: list[tuple[Any, Any]] = []
+        saved: list[tuple[Any, Any, Any, int]] = []
 
         def _save(value: Any) -> None:
             if isinstance(value, tensorplay.Tensor):
-                target = value
-                if value.layout == tensorplay.strided:
-                    for dim in reversed(range(value.dim())):
-                        if value.size(dim) > 1 and value.stride(dim) == 0:
-                            target = target.select(dim, 0)
-                saved.append((target, target.clone()))
+                entry = _snapshot_preserved_tensor(value)
+                if entry is not None:
+                    saved.append(entry)
             elif isinstance(value, (tuple, list)):
                 for item in value:
                     _save(item)
@@ -2960,9 +3018,7 @@ def _preserve_input_values(*values: Any) -> Any:
         yield
     finally:
         with tensorplay.no_grad():
-            for tensor, value in saved:
-                if tuple(tensor.shape) == tuple(value.shape):
-                    tensor.copy_(value)
+            _restore_preserved_tensors(saved)
 
 
 def _has_marked_dynamic_dims(

@@ -1098,28 +1098,19 @@ def aot_function(
                 )
                 if diff
             ]
-            named = list(zip(tangent_names, diff_grads))
-            inputs = bw_example_inputs(
-                _restore_saved(ctx, saved_names), named, ctx.run_primals
-            )
             recording = tensorplay.is_grad_enabled()
             primals_for_grad = ctx.run_primals if recording else ()
             keep_graph = tensorplay._C._autograd._get_current_graph_task_keep_graph()
+            inputs = None
+            if not recording:
+                named = list(zip(tangent_names, diff_grads))
+                inputs = bw_example_inputs(
+                    _restore_saved(ctx, saved_names), named, ctx.run_primals
+                )
             ctx.maybe_clear_saved_tensors()
             if not keep_graph:
                 ctx.saved_plain = ()
                 ctx.run_primals = None
-            if not compiled_bw_box:
-                from tensorplay.graph.passes.shape_prop import ShapeProp
-
-                with tensorplay.no_grad():
-                    ShapeProp(inputs, record_values=False)(bw_module)
-                compiled_bw_box.append(bw_compiler(bw_module, inputs))
-                _mark_replays_under_autograd(compiled_bw_box[0])
-                _release_recorded_values(bw_module)
-                run_training._tensorplay_backward_codegen = getattr(
-                    compiled_bw_box[0], "_tensorplay_codegen", None
-                )
             if recording:
                 # A higher-order pass needs the first gradients to carry a
                 # differentiable path back to the primal inputs and incoming
@@ -1127,7 +1118,9 @@ def aot_function(
                 # autograd recording enabled and take the first derivative
                 # through the ordinary eager engine.  The partition's backward
                 # graph is traced for one derivative only, so running it here
-                # would drop the terms that flow through saved outputs.
+                # would drop the terms that flow through saved outputs, and
+                # compiling it here would bake higher-order tangent strides
+                # into the first-order backward artifact.
                 with tensorplay.enable_grad():
                     eager_call_args = (
                         input_plan.rebuild_all(primals_for_grad)
@@ -1190,6 +1183,17 @@ def aot_function(
                     ]
                 )
             else:
+                if not compiled_bw_box:
+                    from tensorplay.graph.passes.shape_prop import ShapeProp
+
+                    with tensorplay.no_grad():
+                        ShapeProp(inputs, record_values=False)(bw_module)
+                    compiled_bw_box.append(bw_compiler(bw_module, inputs))
+                    _mark_replays_under_autograd(compiled_bw_box[0])
+                    _release_recorded_values(bw_module)
+                    run_training._tensorplay_backward_codegen = getattr(
+                        compiled_bw_box[0], "_tensorplay_codegen", None
+                    )
                 grads = iter(_call(compiled_bw_box[0], inputs))
             reached = iter(grad_reached)
             out = []
