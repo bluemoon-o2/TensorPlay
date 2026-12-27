@@ -2479,10 +2479,12 @@ def make_view(x: TensorBox, size, reindex) -> TensorBox:
     # reader that needs this view in memory realizes down through them.
     # Peeling those would leave an unwritten body that has no way to be asked
     # for memory, and every later realize through this view would fail.
+    # Custom index remappings must use GenericView (not View) so layout
+    # resolution does not mistake them for element-preserving reshapes.
     body = _underlying(x)
     if IRNode.is_realized_node(body):
-        return TensorBox(View(data=body, size=size, reindex=reindex))
-    return TensorBox(View(data=x, size=size, reindex=reindex))
+        return TensorBox(ir.GenericView(data=body, size=size, reindex=reindex))
+    return TensorBox(ir.GenericView(data=x, size=size, reindex=reindex))
 
 
 def _underlying(box):

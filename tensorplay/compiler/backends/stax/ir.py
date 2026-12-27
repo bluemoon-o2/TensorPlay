@@ -7006,11 +7006,21 @@ class ExternKernel(InputsKernel):
                 stride = list(layout.stride)
                 offset = layout.offset
                 continue
-            if isinstance(view, View) and not isinstance(view, SliceView):
+            if type(view) is View:
+                view_size = list(view.get_size())
                 if is_contiguous_strides_for_shape(stride, size):
-                    size = list(view.get_size())
-                    stride = list(FlexibleLayout.contiguous_strides(size))
-                    continue
+                    old_numel = sympy_product(size)
+                    new_numel = sympy_product(view_size)
+                    sizevars = getattr(V.graph, "sizevars", None)
+                    same_numel = (
+                        sizevars.statically_known_equals(old_numel, new_numel)
+                        if sizevars is not None
+                        else sympy.simplify(old_numel - new_numel) == 0
+                    )
+                    if same_numel:
+                        size = view_size
+                        stride = list(FlexibleLayout.contiguous_strides(size))
+                        continue
             new_size = list(view.get_size())
             index_args, _var_ranges = dependencies.index_vars_squeeze(
                 new_size, prefix="r"
