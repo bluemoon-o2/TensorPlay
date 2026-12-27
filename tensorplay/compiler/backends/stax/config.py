@@ -1373,17 +1373,64 @@ realize_cpu_acc_reads_threshold = 12
 #: elements, however few times it is read.  Left unset, size is not considered.
 realize_acc_reads_size_threshold: int | None = None
 
+#: Upper bound on default concurrent kernel-compile worker processes.
+_DEFAULT_MAX_COMPILE_THREADS = 8
+
+#: Host RAM budget (GiB) per default forked compile worker process.
+_RAM_GIB_PER_COMPILE_WORKER = 6
+
+
+def _host_ram_worker_cap() -> int | None:
+    """Upper bound on compile workers derived from physical host memory."""
+
+    total_bytes: int | None = None
+    try:
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        phys_pages = os.sysconf("SC_PHYS_PAGES")
+        if page_size > 0 and phys_pages > 0:
+            total_bytes = page_size * phys_pages
+    except (AttributeError, OSError, ValueError):
+        total_bytes = None
+    if total_bytes is None:
+        return None
+    total_gib = total_bytes // (1024 ** 3)
+    return max(1, total_gib // _RAM_GIB_PER_COMPILE_WORKER)
+
+
+def decide_compile_threads() -> int:
+    """Resolve the worker count for concurrent kernel compilation.
+
+    An explicit ``TP_COMPILE_THREADS`` environment variable always takes
+    precedence.  Otherwise the default is capped by both CPU count,
+    ``_DEFAULT_MAX_COMPILE_THREADS``, and available host RAM so forked
+    compile worker pools cannot exhaust host memory on many-core machines.
+    """
+
+    import logging
+
+    log = logging.getLogger(__name__)
+
+    if "TP_COMPILE_THREADS" in os.environ:
+        threads = max(1, int(os.environ["TP_COMPILE_THREADS"]))
+        log.info("compile_threads set to %d via env", threads)
+        return threads
+    if sys.platform == "win32":
+        log.info("compile_threads set to 1 for win32")
+        return 1
+    cpu_count = max(1, os.cpu_count() or 1)
+    cap = _DEFAULT_MAX_COMPILE_THREADS
+    ram_cap = _host_ram_worker_cap()
+    if ram_cap is not None:
+        cap = min(cap, ram_cap)
+    threads = max(1, min(cap, cpu_count))
+    log.info("compile_threads set to %d", threads)
+    return threads
+
+
 #: How many builds run at once.  Resolved from the environment first, then from
-#: the machine: one thread means every build stays on the calling thread, which
-#: is what keeps stepping through a build possible.
-if "TP_COMPILE_THREADS" in os.environ:
-    compile_threads = int(os.environ["TP_COMPILE_THREADS"])
-elif sys.platform == "win32":
-    # Starting a thread per build is unreliable here, so a build is run on the
-    # calling thread instead.
-    compile_threads = 1
-else:
-    compile_threads = max(1, (os.cpu_count() or 1))
+#: the machine's CPU count and physical RAM: one thread means every build stays
+#: on the calling thread, which keeps stepping through a build possible.
+compile_threads = decide_compile_threads()
 
 
 # ---------------------------------------------------------------------------
@@ -1958,37 +2005,6 @@ tp_choices_class: Callable[[], Any] | None = None
 distributed_max_autotune_gemm = (
     os.environ.get("TP_DISTRIBUTED_MAX_AUTOTUNE_GEMM") == "1"
 )
-
-
-def decide_compile_threads() -> int:
-    """How many candidates may be chosen at once.
-
-    A number the environment names is that number, because a program that
-    names one has a reason for it that nothing here can see.  Failing that, a
-    single thread on a platform where starting threads is unreliable, and
-    otherwise however many the machine has.
-    """
-
-    import logging
-
-    from .utils import get_num_threads
-
-    log = logging.getLogger(__name__)
-
-    if "TP_COMPILE_THREADS" in os.environ:
-        compile_threads = int(os.environ["TP_COMPILE_THREADS"])
-        log.info("compile_threads set to %d via env", compile_threads)
-    elif sys.platform == "win32":
-        compile_threads = 1
-        log.info("compile_threads set to 1 for win32")
-    else:
-        cpu_count = get_num_threads()
-        if not cpu_count:
-            raise AssertionError(f"expected nonzero cpu_count, got {cpu_count}")
-        compile_threads = min(32, cpu_count)
-        log.info("compile_threads set to %d", compile_threads)
-
-    return compile_threads
 
 
 #: Operations whose results carry a symbol whose value comes from data.  An
