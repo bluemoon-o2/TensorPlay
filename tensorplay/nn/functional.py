@@ -2405,6 +2405,12 @@ def _none_or_dtype(input: Optional[Tensor]):
         return None
     elif isinstance(input, Tensor):
         return input.dtype
+    elif (
+        hasattr(input, "dtype")
+        and (hasattr(input, "shape") or hasattr(input, "size"))
+        and type(input).__module__.startswith("tensorplay.")
+    ):
+        return input.dtype
     raise RuntimeError("input to _none_or_dtype() must be None or Tensor")
 
 

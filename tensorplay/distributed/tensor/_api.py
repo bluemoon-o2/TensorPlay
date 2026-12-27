@@ -375,6 +375,83 @@ class DTensor:
     def device(self) -> Any:
         return self._local_tensor.device
 
+    @property
+    def requires_grad(self) -> bool:
+        return bool(self._local_tensor.requires_grad)
+
+    @requires_grad.setter
+    def requires_grad(self, value: bool) -> None:
+        self._local_tensor.requires_grad = bool(value)
+
+    @property
+    def grad(self) -> "DTensor | None":
+        local_grad = self._local_tensor.grad
+        if local_grad is None:
+            return None
+        if isinstance(local_grad, DTensor):
+            return local_grad
+        grad_placements = (
+            self._grad_placements
+            if self._grad_placements is not None
+            else _normalize_grad_placements(
+                self._placements, self._device_mesh, self.ndim
+            )
+        )
+        local_stride = tuple(int(v) for v in local_grad.stride())
+        self_local_stride = tuple(int(v) for v in self._local_tensor.stride())
+        if grad_placements == self._placements and local_stride == self_local_stride:
+            grad_stride = self._stride
+        else:
+            try:
+                _, grad_stride = compute_global_tensor_info(
+                    local_grad, self._device_mesh, grad_placements
+                )
+                grad_stride = tuple(int(v) for v in grad_stride)
+            except (RuntimeError, ValueError):
+                grad_stride = _contiguous_strides(self._shape)
+        return DTensor(
+            local_grad,
+            self._device_mesh,
+            grad_placements,
+            shape=self._shape,
+            stride=grad_stride,
+        )
+
+    @grad.setter
+    def grad(self, value: Any) -> None:
+        if value is None:
+            self._local_tensor.grad = None
+        elif isinstance(value, DTensor):
+            self._local_tensor.grad = value.to_local()
+        else:
+            self._local_tensor.grad = value
+
+    @property
+    def T(self) -> "DTensor":
+        if self.ndim < 2:
+            return self
+        if self.ndim == 2:
+            return self._op_dispatcher.dispatch_method(self, "t", (), {})
+        dims = tuple(reversed(range(self.ndim)))
+        return self._op_dispatcher.dispatch_method(self, "permute", (dims,), {})
+
+    @property
+    def mT(self) -> "DTensor":
+        if self.ndim < 2:
+            raise RuntimeError(
+                "tensor.mT is only supported on matrices or batches of matrices. "
+                f"Got {self.ndim}-D tensor."
+            )
+        return self._op_dispatcher.dispatch_method(self, "transpose", (-2, -1), {})
+
+    @property
+    def real(self) -> "DTensor":
+        return self._op_dispatcher.dispatch(tensorplay.real, (self,), {})
+
+    @property
+    def imag(self) -> "DTensor":
+        return self._op_dispatcher.dispatch(tensorplay.imag, (self,), {})
+
     def numel(self) -> int:
         return math.prod(self._shape)
 

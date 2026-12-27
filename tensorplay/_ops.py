@@ -68,6 +68,17 @@ _NEEDS_DTYPE_ALIGN_OPS = {
     "_scaled_dot_product_attention_forward",
 }
 
+# Convolution overloads whose C++ autocast dispatch expects an undefined
+# Tensor handle rather than an empty optional when bias is omitted.
+_CONV_OPT_BIAS_OPS = frozenset({
+    "conv1d",
+    "conv2d",
+    "conv3d",
+    "conv_transpose1d",
+    "conv_transpose2d",
+    "conv_transpose3d",
+})
+
 def _align_eager_dtypes(args: tuple[Any, ...]) -> tuple[Any, ...]:
     """Give every tensor operand of a call one element type.
 
@@ -134,6 +145,7 @@ class OpOverload:
         "_overloadname",
         "_opname",
         "_align_dtypes",
+        "_guard_opt_bias",
         "_key",
         "_tags",
         "__weakref__",
@@ -150,6 +162,7 @@ class OpOverload:
             and schema.name not in _MIXED_DTYPE_OPS
             and schema.name != "to"
         )
+        self._guard_opt_bias = schema.name in _CONV_OPT_BIAS_OPS
         self._key = key
         self._tags = tags
         self.__name__ = f"{schema.name}.{self._overloadname}"
@@ -176,6 +189,12 @@ class OpOverload:
         mode = _symbolic_call_mode.get()
         if mode is not None:
             return mode.call_with_symbolic_args(self, args, kwargs)
+        if self._guard_opt_bias:
+            if len(args) > 2 and args[2] is None:
+                args = args[:2] + (tensorplay.Tensor(),) + args[3:]
+            elif "bias" in kwargs and kwargs["bias"] is None:
+                kwargs = dict(kwargs)
+                kwargs["bias"] = tensorplay.Tensor()
         return _C._call_overload(self._key, args, kwargs)
 
     @property

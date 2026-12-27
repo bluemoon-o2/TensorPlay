@@ -47,8 +47,27 @@ def _generate_square_subsequent_mask(
     )
 
 
+def _is_nested_tensor(tensor: Any) -> bool:
+    if isinstance(tensor, Tensor):
+        flag = getattr(tensor, "is_nested", False)
+        return bool(flag() if callable(flag) else flag)
+    sample_fn = getattr(tensor, "_sample", None)
+    if callable(sample_fn):
+        sample = sample_fn()
+        if sample is not None:
+            flag = getattr(sample, "is_nested", False)
+            return bool(flag() if callable(flag) else flag)
+    cls_attr = getattr(type(tensor), "is_nested", None)
+    if cls_attr is not None:
+        val = getattr(tensor, "is_nested")
+        res = val() if callable(val) else val
+        if isinstance(res, bool):
+            return res
+    return False
+
+
 def _get_seq_len(src: Tensor, batch_first: bool) -> int | None:
-    if getattr(src, "is_nested", lambda: False)():
+    if _is_nested_tensor(src):
         return None
     else:
         src_size = src.size()
@@ -944,6 +963,8 @@ def _detect_is_causal_mask(
     make_causal = is_causal is True
 
     if is_causal is None and mask is not None:
+        if not isinstance(mask, Tensor):
+            return False
         sz = size if size is not None else mask.size(-2)
         causal_comparison = _generate_square_subsequent_mask(
             sz, device=mask.device, dtype=mask.dtype

@@ -4,8 +4,6 @@ import operator
 
 from tensorplay import digamma, gammainc, gammaincc, lgamma, zeta
 
-from ._common import lgamma_scalar
-
 __all__ = [
     "digamma",
     "gammainc",
@@ -56,7 +54,6 @@ def multigammaln(input, p):
     for _ in range(1, p):
         res = res + lgamma(input - j / 2.0)
         j += 1.0
-    # Constant term: p(p-1)/4 * log(pi) + sum_{j=1..p} lgamma(j/2)
-    const = p * (p - 1) / 4.0 * math.log(math.pi) \
-        + sum(lgamma_scalar(j / 2.0) for j in range(1, p + 1))
+    # Constant term: p(p - 1) / 4 * log(pi)
+    const = p * (p - 1) / 4.0 * math.log(math.pi)
     return res + const
