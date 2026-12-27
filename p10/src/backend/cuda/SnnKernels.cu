@@ -207,8 +207,10 @@ __global__ void lif_step_backward_kernel(
         ComputeT grad_h;
         ComputeT grad_th;
         if (detach_reset) {
-            // The spike is a constant in the voltage-update path.
-            grad_h = (has_reset ? (ComputeT(1) - s) : ComputeT(1)) * gv;
+            // The spike is a constant in the voltage-update path, while
+            // the direct spike output still carries the surrogate slope.
+            grad_h = (has_reset ? (ComputeT(1) - s) : ComputeT(1)) * gv +
+                     sg * gs;
             if (has_reset) {
                 grad_th = -sg * gs;
             } else {
@@ -319,7 +321,7 @@ Tensor snn_sum_to_shape(const Tensor& grad_full, const Tensor& target) {
     auto gs = static_cast<std::vector<int64_t>>(grad_full.shape());
     auto ts = static_cast<std::vector<int64_t>>(target.shape());
     if (gs == ts) return grad_full;
-    if (target.numel() == 1) return ops::sum(grad_full);
+    if (target.numel() == 1) return ops::view(ops::sum(grad_full), ts);
     const int64_t offset = static_cast<int64_t>(gs.size()) -
                            static_cast<int64_t>(ts.size());
     std::vector<int64_t> dims;
@@ -327,7 +329,7 @@ Tensor snn_sum_to_shape(const Tensor& grad_full, const Tensor& target) {
         const int64_t t = (i < offset) ? 1 : ts[i - offset];
         if (t == 1 && gs[i] != 1) dims.push_back(i);
     }
-    if (dims.empty()) return grad_full;
+    if (dims.empty()) return ops::view(grad_full, ts);
     return ops::view(ops::sum(grad_full, dims, /*keepdim=*/true), ts);
 }
 
@@ -468,12 +470,12 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> snn_lif_step_backward_cuda(
     }
 #undef TP_SNN_CUDA_BWD_DISPATCH
 
-    const Tensor grad_decay = snn_sum_to_shape(grad_decay_full, decay_c);
+    const Tensor grad_decay = snn_sum_to_shape(grad_decay_full, decay);
     const Tensor grad_threshold =
-        snn_sum_to_shape(grad_threshold_full, threshold_c);
+        snn_sum_to_shape(grad_threshold_full, threshold);
     const Tensor grad_v_reset = has_reset
                                     ? snn_sum_to_shape(grad_v_reset_full,
-                                                       v_reset_c)
+                                                       *v_reset)
                                     : Tensor::empty({}, dt, input.device());
     return {grad_input, grad_v_init, grad_decay, grad_threshold, grad_v_reset};
 }
@@ -611,7 +613,8 @@ __global__ void lif_seq_backward_kernel(
             ComputeT grad_h;
             ComputeT grad_th;
             if (detach_reset) {
-                grad_h = (has_reset ? (ComputeT(1) - s) : ComputeT(1)) * gv;
+                grad_h = (has_reset ? (ComputeT(1) - s) : ComputeT(1)) * gv +
+                         sg * gs;
                 if (has_reset) {
                     grad_th = -sg * gs;
                 } else {
@@ -842,14 +845,16 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> snn_lif_seq_backward_cuda(
     }
 #undef TP_SNN_CUDA_SEQ_BWD_DISPATCH
 
-    const Tensor grad_decay = snn_sum_to_shape(grad_decay_full, decay_c);
+    const Tensor grad_v_init_out = snn_sum_to_shape(grad_v_init, v_init);
+    const Tensor grad_decay = snn_sum_to_shape(grad_decay_full, decay);
     const Tensor grad_threshold =
-        snn_sum_to_shape(grad_threshold_full, threshold_c);
+        snn_sum_to_shape(grad_threshold_full, threshold);
     const Tensor grad_v_reset = has_reset
                                     ? snn_sum_to_shape(grad_v_reset_full,
-                                                       v_reset_c)
+                                                       *v_reset)
                                     : Tensor::empty({}, dt, input.device());
-    return {grad_input, grad_v_init, grad_decay, grad_threshold, grad_v_reset};
+    return {grad_input, grad_v_init_out, grad_decay, grad_threshold,
+            grad_v_reset};
 }
 
 }  // namespace
