@@ -253,11 +253,16 @@ def _worker_pp_fsdp2_gpipe_accum_and_reduce_scatter(rank: int, world_size: int):
     stage.perform_reduce_grad(float(num_mb))
 
     # Gather FSDP2 sharded gradients across ranks and verify exact match with reference
+    from tensorplay.distributed.tensor import DTensor
+
     for (name, p_ref), (_, p_fsdp) in zip(ref.named_parameters(), model.named_parameters()):
         assert p_fsdp.grad is not None, f"rank {rank}: missing grad on {name} after perform_reduce_grad"
-        parts = [tp.empty_like(p_fsdp.grad) for _ in range(world_size)]
-        dist.all_gather(parts, p_fsdp.grad.contiguous())
-        full_grad = tp.cat(parts, dim=0)
+        if isinstance(p_fsdp.grad, DTensor):
+            full_grad = p_fsdp.grad.full_tensor()
+        else:
+            parts = [tp.empty_like(p_fsdp.grad) for _ in range(world_size)]
+            dist.all_gather(parts, p_fsdp.grad.contiguous())
+            full_grad = tp.cat(parts, dim=0)
         assert tp.allclose(full_grad, p_ref.grad, atol=1e-5, rtol=1e-5), (
             f"rank {rank}: PP+FSDP2 grad mismatch on {name}, "
             f"max_diff={(full_grad - p_ref.grad).abs().max().item()}"

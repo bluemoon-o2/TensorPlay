@@ -16,6 +16,7 @@ from ._utils import (
     capturable_supported,
     ensure_state_step,
     scalar_value,
+    unwrap_dtensor_arg,
     zeros_like,
 )
 
@@ -96,15 +97,16 @@ class Adam(Optimizer):
             max_exp_avg_sqs, state_steps):
         has_complex = False
         for p in group["params"]:
-            if p.grad is None:
+            grad = p.grad
+            if grad is None:
                 continue
             has_complex |= p.is_complex()
-            params_with_grad.append(p)
-            if p.grad.is_sparse:
+            params_with_grad.append(unwrap_dtensor_arg(p))
+            if grad.is_sparse:
                 raise RuntimeError(
                     "Adam does not support sparse gradients, please consider SparseAdam instead"
                 )
-            grads.append(p.grad)
+            grads.append(unwrap_dtensor_arg(grad))
 
             state = self.state[p]
             if len(state) == 0:
@@ -128,10 +130,10 @@ class Adam(Optimizer):
                         state["max_exp_avg_sq"] = _new_moments(
                             p, state["exp_avg"].dtype)
 
-            exp_avgs.append(state["exp_avg"])
-            exp_avg_sqs.append(state["exp_avg_sq"])
+            exp_avgs.append(unwrap_dtensor_arg(state["exp_avg"]))
+            exp_avg_sqs.append(unwrap_dtensor_arg(state["exp_avg_sq"]))
             if group["amsgrad"]:
-                max_exp_avg_sqs.append(state["max_exp_avg_sq"])
+                max_exp_avg_sqs.append(unwrap_dtensor_arg(state["max_exp_avg_sq"]))
             if group["differentiable"] and state["step"].requires_grad:
                 raise RuntimeError(
                     "`requires_grad` is not supported for `step` in differentiable mode"
@@ -764,6 +766,11 @@ def adam(
         decoupled_weight_decay=False, *, amsgrad, beta1, beta2, lr,
         weight_decay, eps, maximize):
     """Functional API that performs the Adam algorithm computation."""
+    params = [unwrap_dtensor_arg(p) for p in params]
+    grads = [unwrap_dtensor_arg(g) for g in grads]
+    exp_avgs = [unwrap_dtensor_arg(m) for m in exp_avgs]
+    exp_avg_sqs = [unwrap_dtensor_arg(v) for v in exp_avg_sqs]
+    max_exp_avg_sqs = [unwrap_dtensor_arg(mv) for mv in max_exp_avg_sqs]
     # TensorPlay has a native CPU fused body with the same state/update
     # contract; select it only for the ordinary homogeneous eager layout so
     # the public default avoids one Python/native dispatch per parameter.

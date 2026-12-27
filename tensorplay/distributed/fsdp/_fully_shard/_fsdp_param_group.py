@@ -426,12 +426,20 @@ class FSDPParamGroup:
             # wrapping a fresh one: holders (optimizers, hooks) captured it
             # once and must keep seeing gradients and steps.
             local = param.sharded_param
+            local_shape = (
+                tuple(local.to_local().shape)
+                if isinstance(local, DTensor)
+                else tuple(local.shape)
+            )
+            old_grad_local = (
+                old_grad.to_local() if isinstance(old_grad, DTensor) else old_grad
+            )
             if (
-                old_grad is not None
+                old_grad_local is not None
                 and old_local is not local
-                and tuple(old_grad.shape) == tuple(local.shape)
+                and tuple(old_grad_local.shape) == local_shape
             ):
-                local.grad = old_grad.detach()
+                local.grad = old_grad_local.detach()
             param.bind_local_param(local)
             param._setattr_on_modules(local)
         self._is_unsharded = False
@@ -799,14 +807,16 @@ class FSDPParamGroup:
             return
         for param in self.params:
             param.to_sharded_post_forward()
-            from tensorplay.nn.parameter import Parameter
+            local = param._sharded_post_forward_param
+            if local is None:
+                from tensorplay.nn.parameter import Parameter
 
-            local = param._sharded_local_tensor()
-            if not isinstance(local, Parameter):
-                local = Parameter(
-                    local,
-                    requires_grad=param.param.requires_grad,
-                )
+                local = param._sharded_local_tensor()
+                if not isinstance(local, Parameter):
+                    local = Parameter(
+                        local,
+                        requires_grad=param.param.requires_grad,
+                    )
             param.bind_local_param(local)
             param._setattr_on_modules(local)
         self._is_unsharded = False
@@ -955,8 +965,11 @@ class FSDPParamGroup:
                     if key not in state_dict:
                         continue
                     incoming = state_dict[key]
+                    target_param = getattr(param, "sharded_param", None)
+                    target_is_dtensor = isinstance(target_param, DTensor)
                     if isinstance(incoming, DTensor):
-                        state_dict[key] = incoming.to_local()
+                        if not target_is_dtensor:
+                            state_dict[key] = incoming.to_local()
                     elif (
                         isinstance(incoming, tp.Tensor)
                         and tuple(incoming.shape) == param._orig_size
@@ -969,7 +982,19 @@ class FSDPParamGroup:
                         )
                         world_size, rank = param._shard_count_and_rank(param.mesh_info)
                         chunks = _chunk_with_empty(incoming, world_size, dim=shard_dim)
-                        state_dict[key] = chunks[rank]
+                        local_chunk = chunks[rank]
+                        state_dict[key] = (
+                            param.to_sharded_dtensor(local_chunk)
+                            if target_is_dtensor
+                            else local_chunk
+                        )
+                    elif (
+                        target_is_dtensor
+                        and isinstance(incoming, tp.Tensor)
+                        and tuple(incoming.shape) == param.sharded_size
+                        and tuple(incoming.shape) != param._orig_size
+                    ):
+                        state_dict[key] = param.to_sharded_dtensor(incoming)
 
             return pre_load_hook
 

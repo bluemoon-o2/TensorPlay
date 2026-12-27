@@ -159,12 +159,16 @@ def fully_shard(
             if fsdp_param.param in state.ignored_params:
                 continue
             fsdp_param.to_sharded()
-            local = fsdp_param._sharded_local_tensor()
-            if not isinstance(local, Parameter):
-                local = Parameter(
-                    local,
-                    requires_grad=fsdp_param.param.requires_grad,
-                )
+            sharded = getattr(fsdp_param, "sharded_param", None)
+            if isinstance(sharded, Parameter):
+                local = sharded
+            else:
+                local = fsdp_param._sharded_local_tensor()
+                if not isinstance(local, Parameter):
+                    local = Parameter(
+                        local,
+                        requires_grad=fsdp_param.param.requires_grad,
+                    )
             fsdp_param.bind_local_param(local)
             fsdp_param._setattr_on_modules(local)
     for item in root_modules:

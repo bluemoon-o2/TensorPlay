@@ -163,6 +163,130 @@ def copy__functionalize(tensor: Any, data: Any) -> Any:
     return copy_(tensor, data)
 
 
+class _FSDPShardedParameter(DTensor, Parameter):
+    """Sharded module parameter exposing both Parameter and DTensor interfaces.
+
+    Its native tensor storage aliases the local shard so autograd, state-dict
+    copies, and graph capture operate on the local shard while public metadata
+    reflects the global distributed tensor layout.
+    """
+
+    def __init__(
+        self,
+        local_tensor: Any,
+        device_mesh: Any,
+        placements: Any,
+        *,
+        shape: Any = None,
+        stride: Any = None,
+        grad_placements: Any = None,
+        backward_dtype: Any = None,
+        requires_grad: bool | None = None,
+    ) -> None:
+        tp.Tensor.__init__(self)
+        tp._C._set_detached_data(self, local_tensor)
+        DTensor.__init__(
+            self,
+            local_tensor,
+            device_mesh,
+            placements,
+            shape=shape,
+            stride=stride,
+            grad_placements=grad_placements,
+            backward_dtype=backward_dtype,
+        )
+        flag = (
+            bool(getattr(local_tensor, "requires_grad", False))
+            if requires_grad is None
+            else bool(requires_grad)
+        )
+        tp.Tensor.requires_grad.__set__(self, flag)
+        if hasattr(local_tensor, "requires_grad_"):
+            local_tensor.requires_grad_(flag)
+
+    def detach(self) -> DTensor:
+        return DTensor(
+            self._local_tensor.detach(),
+            self._device_mesh,
+            self._placements,
+            shape=self._shape,
+            stride=self._stride,
+            grad_placements=self._grad_placements,
+            backward_dtype=self._backward_dtype,
+        )
+
+    def clone(self) -> DTensor:
+        return DTensor(
+            self._local_tensor.clone(),
+            self._device_mesh,
+            self._placements,
+            shape=self._shape,
+            stride=self._stride,
+            grad_placements=self._grad_placements,
+            backward_dtype=self._backward_dtype,
+        )
+
+    @property
+    def requires_grad(self) -> bool:
+        return bool(tp.Tensor.requires_grad.__get__(self))
+
+    @requires_grad.setter
+    def requires_grad(self, value: bool) -> None:
+        flag = bool(value)
+        tp.Tensor.requires_grad.__set__(self, flag)
+        self._local_tensor.requires_grad = flag
+
+    def requires_grad_(self, requires_grad: bool = True) -> "_FSDPShardedParameter":
+        flag = bool(requires_grad)
+        tp.Tensor.requires_grad_(self, flag)
+        self._local_tensor.requires_grad_(flag)
+        return self
+
+    @property
+    def grad(self) -> DTensor | None:
+        base_grad = tp.Tensor.grad.__get__(self)
+        local_grad = base_grad if base_grad is not None else self._local_tensor.grad
+        if local_grad is None:
+            return None
+        if isinstance(local_grad, DTensor):
+            return local_grad
+        if self._local_tensor.grad is not local_grad:
+            self._local_tensor.grad = local_grad
+        return super().grad
+
+    @grad.setter
+    def grad(self, value: Any) -> None:
+        local_val = value.to_local() if isinstance(value, DTensor) else value
+        tp.Tensor.grad.__set__(self, local_val)
+        self._local_tensor.grad = local_val
+
+    def copy_(self, src: Any, non_blocking: bool = False) -> "_FSDPShardedParameter":
+        src_local = src.to_local() if isinstance(src, DTensor) else src
+        self._local_tensor.copy_(src_local, non_blocking=non_blocking)
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_FSDPShardedParameter":
+        if id(self) in memo:
+            return memo[id(self)]
+        result = _FSDPShardedParameter(
+            self._local_tensor.detach().clone(),
+            self._device_mesh,
+            self._placements,
+            shape=self._shape,
+            stride=self._stride,
+            requires_grad=self.requires_grad,
+        )
+        memo[id(self)] = result
+        return result
+
+    def __repr__(self) -> str:
+        return (
+            "Parameter containing:\n"
+            f"DTensor(local_tensor={self._local_tensor!r}, "
+            f"device_mesh={self._device_mesh!r}, placements={self._placements!r})"
+        )
+
+
 class FSDPParam:
     """Owns one logical parameter and its local sharded representation."""
 
@@ -332,7 +456,15 @@ class FSDPParam:
         if hasattr(local, "contiguous"):
             local = local.contiguous()
         self._sharded_tensor = self.to_sharded_dtensor(local)
-        self.sharded_param = Parameter(local, requires_grad=self.param_requires_grad)
+        self.sharded_param = _FSDPShardedParameter(
+            local,
+            self._sharded_tensor.device_mesh,
+            self._sharded_tensor.placements,
+            shape=self._sharded_tensor.shape,
+            stride=self._sharded_tensor.stride(),
+            requires_grad=self.param_requires_grad,
+        )
+        self._sharded_tensor = self.sharded_param
         self._sharded_post_forward_tensor = None
         self._sharded_post_forward_param_data = None
         self._sharded_post_forward_param = None
@@ -1110,9 +1242,15 @@ class FSDPParam:
         )
         self._sharded_post_forward_param_data = chunks[rank].view(-1)
         self._sharded_post_forward_tensor = self.to_sharded_post_forward_dtensor(local)
-        self._sharded_post_forward_param = Parameter(
-            local, requires_grad=self.param_requires_grad
+        self._sharded_post_forward_param = _FSDPShardedParameter(
+            local,
+            self._sharded_post_forward_tensor.device_mesh,
+            self._sharded_post_forward_tensor.placements,
+            shape=self._sharded_post_forward_tensor.shape,
+            stride=self._sharded_post_forward_tensor.stride(),
+            requires_grad=self.param_requires_grad,
         )
+        self._sharded_post_forward_tensor = self._sharded_post_forward_param
         self._unsharded_param = None
         self._full_tensor = None
         self._setattr_on_modules(self._sharded_post_forward_param)
@@ -1192,7 +1330,8 @@ class FSDPParam:
         if current is source and getattr(current, "is_leaf", False):
             return gradient
 
-        if tuple(current.shape) == tuple(gradient.shape):
+        local_current = current.to_local() if isinstance(current, DTensor) else current
+        if tuple(local_current.shape) == tuple(gradient.shape):
             local_gradient = gradient
         else:
             if not hasattr(self._placement, "dim"):
@@ -1208,7 +1347,7 @@ class FSDPParam:
                 mesh_info.mesh.get_local_rank(mesh_info.shard_mesh_dim)
             )
             start = min(rank * width, int(self.param.shape[dim]))
-            length = int(current.shape[dim])
+            length = int(local_current.shape[dim])
             slices = [slice(None)] * int(gradient.dim())
             slices[dim] = slice(start, start + length)
             local_gradient = gradient[tuple(slices)]
@@ -1671,6 +1810,13 @@ class FSDPParam:
         self._sharded_grad = grad
         target = self._sharded_local_tensor()
         target.grad = grad
+        param = (
+            self._sharded_post_forward_param
+            if self._state == ShardedState.SHARDED_POST_FORWARD
+            else getattr(self, "sharded_param", None)
+        )
+        if param is not None and param is not target:
+            param.grad = grad
 
     def __repr__(self) -> str:
         return f"FSDPParam(fqn={self.module_info.fqn!r}, state={self._state!r})"

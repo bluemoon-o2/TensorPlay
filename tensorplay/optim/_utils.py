@@ -35,7 +35,29 @@ def validate_unit_interval(value, name, *, inclusive_one=False):
     return value
 
 
+def unwrap_dtensor_arg(value):
+    from tensorplay.distributed.tensor import DTensor
+
+    if isinstance(value, DTensor):
+        return value.to_local()
+    sample_fn = getattr(value, "_sample", None)
+    if callable(sample_fn) and isinstance(sample_fn(), DTensor):
+        return value.to_local()
+    return value
+
+
 def zeros_like(param):
+    from tensorplay.distributed.tensor import DTensor
+
+    if isinstance(param, DTensor):
+        local_zeros = zeros_like(param.to_local())
+        return DTensor(
+            local_zeros,
+            param.device_mesh,
+            param.placements,
+            shape=param.shape,
+            stride=param.stride(),
+        )
     # TensorPlay's generated zeros_like currently materializes a contiguous
     # result, so reproduce preserve_format explicitly for strided parameters.
     if param.is_contiguous():
@@ -56,6 +78,17 @@ def zeros_like(param):
 
 
 def full_like(param, value):
+    from tensorplay.distributed.tensor import DTensor
+
+    if isinstance(param, DTensor):
+        local_full = full_like(param.to_local(), value)
+        return DTensor(
+            local_full,
+            param.device_mesh,
+            param.placements,
+            shape=param.shape,
+            stride=param.stride(),
+        )
     if param.is_contiguous():
         return tp.full(param.shape, value, dtype=param.dtype, device=param.device)
     strides = tuple(param.stride())

@@ -284,3 +284,116 @@ def test_p1_35_and_p2_13_dtensor_T_mT_real_imag_and_grad():
     for p in procs:
         p.join(timeout=15)
     assert not errors, "\n".join(errors)
+
+
+def _worker_fsdp2_named_params_dtensor(rank: int, world_size: int, port: int, q) -> None:
+    import copy
+    import tensorplay.distributed as dist
+    from tensorplay.distributed.checkpoint.state_dict import (
+        StateDictOptions,
+        get_model_state_dict,
+    )
+    from tensorplay.distributed.device_mesh import init_device_mesh
+    from tensorplay.distributed.fsdp import fully_shard
+    from tensorplay.distributed.tensor import DTensor
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    try:
+        dist.init_process_group(
+            backend="gloo", init_method="env://", rank=rank, world_size=world_size
+        )
+        mesh = init_device_mesh("cpu", (world_size,))
+        tp.manual_seed(321)
+
+        class TinyNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.fc1 = nn.Linear(8, 12)
+                self.fc2 = nn.Linear(12, 4)
+
+            def forward(self, x):
+                return self.fc2(self.fc1(x).relu())
+
+        ref = TinyNet()
+        model = copy.deepcopy(ref)
+        fully_shard(model, mesh=mesh)
+
+        # 1. named_parameters() exposes DTensor-backed Parameters with global shape
+        named = dict(model.named_parameters())
+        assert len(named) == 4
+        for name, p in named.items():
+            assert isinstance(p, DTensor), f"{name}: expected DTensor, got {type(p)}"
+            assert isinstance(p, nn.Parameter), f"{name}: expected Parameter"
+            ref_p = dict(ref.named_parameters())[name]
+            assert tuple(p.shape) == tuple(ref_p.shape)
+            assert tuple(p.to_local().shape) == (
+                ref_p.shape[0] // world_size,
+                *ref_p.shape[1:],
+            )
+
+        # 2. Training with AdamW & compiled step + DTensor grads and sharded optim state
+        opt_ref = tp.optim.AdamW(ref.parameters(), lr=1e-2, weight_decay=1e-2)
+        opt = tp.optim.AdamW(model.parameters(), lr=1e-2, weight_decay=1e-2)
+        compiled_step = tp.compile(opt.step)
+
+        for step in range(2):
+            tp.manual_seed(900 + step * 10 + rank)
+            x_local = tp.randn(3, 8)
+            x_all = [tp.empty_like(x_local) for _ in range(world_size)]
+            dist.all_gather(x_all, x_local)
+
+            opt_ref.zero_grad()
+            sum(ref(xb).pow(2).sum() for xb in x_all).div(world_size).backward()
+            opt_ref.step()
+
+            opt.zero_grad()
+            model(x_local).pow(2).sum().backward()
+            for name, p in model.named_parameters():
+                assert isinstance(p.grad, DTensor), f"{name}: grad is not DTensor"
+                g_full = p.grad.full_tensor()
+                ref_g = dict(ref.named_parameters())[name].grad
+                assert tp.allclose(g_full, ref_g, atol=1e-5, rtol=1e-5)
+            compiled_step()
+
+        # Verify AdamW state holds sharded DTensor moments
+        for p in model.parameters():
+            st = opt.state[p]
+            assert isinstance(st["exp_avg"], DTensor)
+            assert isinstance(st["exp_avg_sq"], DTensor)
+            assert tuple(st["exp_avg"].to_local().shape) == tuple(p.to_local().shape)
+
+        # 3. Full state dict matches reference weights exactly
+        full_sd = get_model_state_dict(
+            model, options=StateDictOptions(full_state_dict=True)
+        )
+        ref_sd = ref.state_dict()
+        for k, rv in ref_sd.items():
+            assert tp.allclose(full_sd[k], rv, atol=1e-5, rtol=1e-5), f"mismatch on {k}"
+
+        q.put((rank, None))
+    except BaseException:
+        q.put((rank, traceback.format_exc()))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_p2_13_fsdp2_named_parameters_dtensor_and_compiled_adamw():
+    port = _free_port()
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    procs = [
+        ctx.Process(target=_worker_fsdp2_named_params_dtensor, args=(r, 2, port, q))
+        for r in range(2)
+    ]
+    for p in procs:
+        p.start()
+    errors = []
+    for _ in range(2):
+        r, err = q.get(timeout=90)
+        if err is not None:
+            errors.append(f"rank {r}:\n{err}")
+    for p in procs:
+        p.join(timeout=15)
+    assert not errors, "\n".join(errors)

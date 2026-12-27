@@ -231,10 +231,16 @@ class TestFSDPSingleRankInProcess(unittest.TestCase):
 
         for w_param, r_param in zip(wrapped.parameters(), ref.parameters()):
             self.assertEqual(tuple(w_param.shape), tuple(r_param.shape))
-            tp.testing.assert_close(w_param, r_param)
+            w_val = w_param.to_local() if hasattr(w_param, "to_local") else w_param
+            tp.testing.assert_close(w_val, r_param)
         for w_param, r_param in zip(wrapped.parameters(), ref.parameters()):
             self.assertIsNotNone(r_param.grad)
-            tp.testing.assert_close(w_param.grad, r_param.grad)
+            g_val = (
+                w_param.grad.to_local()
+                if hasattr(w_param.grad, "to_local")
+                else w_param.grad
+            )
+            tp.testing.assert_close(g_val, r_param.grad)
 
     def test_resharding_lifecycle(self):
         device = tp.device("cpu")
@@ -293,7 +299,12 @@ class TestFSDPSingleRankInProcess(unittest.TestCase):
         wrapped(xs[2]).pow(2).sum().backward()
 
         for w_param, exp in zip(wrapped.parameters(), expected):
-            tp.testing.assert_close(w_param.grad, exp)
+            g_val = (
+                w_param.grad.to_local()
+                if hasattr(w_param.grad, "to_local")
+                else w_param.grad
+            )
+            tp.testing.assert_close(g_val, exp)
 
     def test_multi_iteration_matches_reference(self):
         """Several fwd/bwd/step cycles must track the unwrapped reference.
@@ -330,7 +341,8 @@ class TestFSDPSingleRankInProcess(unittest.TestCase):
             opt.step()
             ref_opt.step()
             for w_param, r_param in zip(wrapped.parameters(), ref.parameters()):
-                tp.testing.assert_close(w_param, r_param)
+                w_val = w_param.to_local() if hasattr(w_param, "to_local") else w_param
+                tp.testing.assert_close(w_val, r_param)
             losses.append(float(loss))
         self.assertLess(losses[-1], losses[0])
 
@@ -355,7 +367,8 @@ class TestFSDPSingleRankInProcess(unittest.TestCase):
         opt.step()
         ref_opt.step()
         for w_param, r_param in zip(model.parameters(), ref.parameters()):
-            tp.testing.assert_close(w_param, r_param)
+            w_val = w_param.full_tensor() if hasattr(w_param, "full_tensor") else w_param
+            tp.testing.assert_close(w_val, r_param)
 
     def test_checkpoint_roundtrip_with_optimizer(self):
         from tensorplay.distributed import checkpoint as dcp
@@ -393,7 +406,9 @@ class TestFSDPSingleRankInProcess(unittest.TestCase):
                 optim_state_dict=fresh_optim_sd,
             )
             for a, b in zip(wrapped.parameters(), fresh.parameters()):
-                tp.testing.assert_close(a, b)
+                a_val = a.to_local() if hasattr(a, "to_local") else a
+                b_val = b.to_local() if hasattr(b, "to_local") else b
+                tp.testing.assert_close(a_val, b_val)
             self.assertEqual(
                 len(fresh_opt.state_dict()["state"]),
                 len(opt.state_dict()["state"]),
@@ -448,7 +463,12 @@ def _fsdp_two_rank_body(rank: int, world: int, port: int) -> None:
         lo, hi = rank * (rows // world), (rank + 1) * (rows // world)
         expected = mean_grad[lo:hi]
         assert w_param.grad is not None, f"rank {rank} param {idx} has no grad"
-        diff = (w_param.grad - expected).abs().max().item()
+        g_local = (
+            w_param.grad.to_local()
+            if hasattr(w_param.grad, "to_local")
+            else w_param.grad
+        )
+        diff = (g_local - expected).abs().max().item()
         assert diff < 1e-5, f"rank {rank} param {idx} grad diff {diff}"
 
     opt.step()
@@ -541,14 +561,16 @@ loss.backward()
 ref_loss.backward()
 for w_param, r_param in zip(wrapped.parameters(), ref.parameters()):
     assert r_param.grad is not None
-    tp.testing.assert_close(w_param.grad, r_param.grad)
+    g_val = w_param.grad.to_local() if hasattr(w_param.grad, "to_local") else w_param.grad
+    tp.testing.assert_close(g_val, r_param.grad)
 
 opt = tp.optim.SGD(wrapped.parameters(), lr=0.1)
 ref_opt = tp.optim.SGD(ref.parameters(), lr=0.1)
 opt.step()
 ref_opt.step()
 for w_param, r_param in zip(wrapped.parameters(), ref.parameters()):
-    tp.testing.assert_close(w_param, r_param)
+    w_val = w_param.to_local() if hasattr(w_param, "to_local") else w_param
+    tp.testing.assert_close(w_val, r_param)
 
 assert all(p._state == ShardedState.SHARDED
            for g in groups for p in g.fsdp_params), "not resharded after bwd"
@@ -585,7 +607,9 @@ with tempfile.TemporaryDirectory() as tmp:
     set_state_dict(fresh_wrapped, fresh_opt, model_state_dict=fresh_msd,
                    optim_state_dict=fresh_osd)
     for a, b in zip(wrapped.parameters(), fresh_wrapped.parameters()):
-        tp.testing.assert_close(a, b)
+        a_val = a.to_local() if hasattr(a, "to_local") else a
+        b_val = b.to_local() if hasattr(b, "to_local") else b
+        tp.testing.assert_close(a_val, b_val)
 
 dist.barrier()
 dist.destroy_process_group()

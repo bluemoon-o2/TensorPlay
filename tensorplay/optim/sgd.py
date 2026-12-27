@@ -3,7 +3,7 @@ from typing import cast
 import tensorplay as tp
 from tensorplay import Tensor
 
-from ._utils import scalar_value
+from ._utils import scalar_value, unwrap_dtensor_arg
 from .optimizer import (
     DeviceDict,
     Optimizer,
@@ -92,8 +92,8 @@ class SGD(Optimizer):
                 _device_dtype_check_for_fused(p)
                 self._need_device_dtype_check_for_fused = False
                 need_fused_check = False
-            params.append(p)
-            grads.append(grad)
+            params.append(unwrap_dtensor_arg(p))
+            grads.append(unwrap_dtensor_arg(grad))
             if grad.is_sparse:
                 has_sparse_grad = True
                 native_cuda_group = False
@@ -109,7 +109,7 @@ class SGD(Optimizer):
                 native_cuda_group = False
             if has_momentum:
                 buffer = state[p].get("momentum_buffer")
-                momentum_buffer_list.append(buffer)
+                momentum_buffer_list.append(unwrap_dtensor_arg(buffer))
                 saw_momentum_buffer |= buffer is not None
                 saw_missing_momentum_buffer |= buffer is None
         momentum_buffer_state = (
@@ -154,9 +154,24 @@ class SGD(Optimizer):
             # steady-state step; only first/mixed initialization needs the
             # Python-side state writeback.
             if group["momentum"] != 0 and momentum_buffer_state != 1:
+                from tensorplay.distributed.tensor import DTensor
+
+                state_params = [p for p in group["params"] if p.grad is not None]
                 for p, momentum_buffer in zip(
-                    params, momentum_buffer_list, strict=True
+                    state_params, momentum_buffer_list, strict=True
                 ):
+                    if (
+                        isinstance(p, DTensor)
+                        and momentum_buffer is not None
+                        and not isinstance(momentum_buffer, DTensor)
+                    ):
+                        momentum_buffer = DTensor(
+                            momentum_buffer,
+                            p.device_mesh,
+                            p.placements,
+                            shape=p.shape,
+                            stride=p.stride(),
+                        )
                     state[p]["momentum_buffer"] = momentum_buffer
 
         return loss
@@ -607,6 +622,19 @@ def sgd(
     native_cuda_group=None,
     momentum_buffer_state=None,
 ):
+    from tensorplay.distributed.tensor import DTensor
+
+    orig_params = params
+    has_dtensor = any(
+        isinstance(p, DTensor)
+        or (callable(getattr(p, "_sample", None)) and isinstance(p._sample(), DTensor))
+        for p in params
+    )
+    local_buffers = momentum_buffer_list
+    if has_dtensor:
+        params = [unwrap_dtensor_arg(p) for p in params]
+        d_p_list = [unwrap_dtensor_arg(g) for g in d_p_list]
+        local_buffers = [unwrap_dtensor_arg(b) for b in momentum_buffer_list]
     if foreach is None and fused is None:
         # The group initializer already established the common CUDA native
         # on every step; the native helper still validates the complete list.
@@ -625,7 +653,7 @@ def sgd(
     fused = bool(fused)
     if foreach:
         _multi_tensor_sgd(
-            params, d_p_list, momentum_buffer_list, grad_scale, found_inf,
+            params, d_p_list, local_buffers, grad_scale, found_inf,
             weight_decay=weight_decay, momentum=momentum, lr=lr,
             dampening=dampening, nesterov=nesterov, maximize=maximize,
             has_sparse_grad=has_sparse_grad,
@@ -634,7 +662,7 @@ def sgd(
         )
     elif fused:
         _fused_sgd(
-            params, d_p_list, momentum_buffer_list, grad_scale, found_inf,
+            params, d_p_list, local_buffers, grad_scale, found_inf,
             weight_decay=weight_decay, momentum=momentum, lr=lr,
             dampening=dampening, nesterov=nesterov, maximize=maximize,
             has_sparse_grad=has_sparse_grad,
@@ -643,8 +671,23 @@ def sgd(
         )
     else:
         _single_tensor_sgd(
-            params, d_p_list, momentum_buffer_list, grad_scale, found_inf,
+            params, d_p_list, local_buffers, grad_scale, found_inf,
             weight_decay=weight_decay, momentum=momentum, lr=lr,
             dampening=dampening, nesterov=nesterov, maximize=maximize,
             has_sparse_grad=has_sparse_grad,
         )
+    if has_dtensor:
+        for i, buf in enumerate(local_buffers):
+            if buf is None:
+                continue
+            orig_p = orig_params[i]
+            if isinstance(orig_p, DTensor) and momentum_buffer_list[i] is None:
+                momentum_buffer_list[i] = DTensor(
+                    buf,
+                    orig_p.device_mesh,
+                    orig_p.placements,
+                    shape=orig_p.shape,
+                    stride=orig_p.stride(),
+                )
+            elif not isinstance(momentum_buffer_list[i], DTensor):
+                momentum_buffer_list[i] = buf
