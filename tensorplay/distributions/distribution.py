@@ -11,6 +11,20 @@ from tensorplay.distributions._types import _size
 __all__ = ["Distribution"]
 
 
+def _is_tracing_or_compiling(value=None) -> bool:
+    """Return True when executing under compiler/export graph capture or on a Proxy."""
+    compiler = getattr(tensorplay, "compiler", None)
+    if compiler is not None:
+        if compiler.is_compiling() or compiler.is_exporting():
+            return True
+    if value is not None:
+        from tensorplay.graph.proxy import Proxy
+
+        if isinstance(value, Proxy):
+            return True
+    return False
+
+
 class Distribution:
     r"""
     Distribution is the abstract base class for probability distributions.
@@ -52,7 +66,7 @@ class Distribution:
         self._event_shape = event_shape
         if validate_args is not None:
             self._validate_args = validate_args
-        if self._validate_args:
+        if self._validate_args and not _is_tracing_or_compiling():
             try:
                 arg_constraints = self.arg_constraints
             except NotImplementedError:
@@ -71,6 +85,8 @@ class Distribution:
                 ):
                     continue  # skip checking lazily-constructed args
                 value = getattr(self, param)
+                if _is_tracing_or_compiling(value):
+                    continue
                 valid = constraint.check(value)
                 if not _is_all_true(valid):
                     raise ValueError(
@@ -279,6 +295,8 @@ class Distribution:
             ValueError: when the rightmost dimensions of `value` do not match the
                 distribution's batch and event shapes.
         """
+        if _is_tracing_or_compiling(value):
+            return
         if not isinstance(value, tensorplay.Tensor):
             raise ValueError("The value argument to log_prob must be a Tensor")
 
