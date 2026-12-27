@@ -54,21 +54,51 @@ def _is_sparse(value: Any) -> bool:
     return False
 
 
+def _is_nested(value: Any) -> bool:
+    return bool(_value_or_call(getattr(value, "is_nested", False), False))
+
+
+def _contains_nested(value: Any) -> bool:
+    if _is_nested(value):
+        return True
+    if isinstance(value, (tuple, list)):
+        return any(_contains_nested(item) for item in value)
+    if isinstance(value, dict):
+        return any(_contains_nested(item) for item in value.values())
+    return False
+
+
 def _extract_tensor_metadata(
     value: Any, include_contiguity: bool = True
 ) -> "TensorMetadata":
-    shape = _value_or_call(getattr(value, "shape", ()), ())
-    if not isinstance(shape, tuple):
-        shape = tuple(shape)
+    nested = _is_nested(value)
+    try:
+        shape = _value_or_call(getattr(value, "shape", ()), ())
+        if not isinstance(shape, tuple):
+            shape = tuple(shape)
+    except (TypeError, RuntimeError):
+        shape = ()
     stride = ()
-    if not _is_sparse(value):
+    if not nested and not _is_sparse(value):
         stride = tuple(_value_or_call(getattr(value, "stride", ()), ()))
     memory_format = (
-        _value_or_call(getattr(value, "memory_format", None))
-        if include_contiguity
-        else None
+        None
+        if nested
+        else (
+            _value_or_call(getattr(value, "memory_format", None))
+            if include_contiguity
+            else None
+        )
     )
-    is_quantized = bool(_value_or_call(getattr(value, "is_quantized", False), False))
+    if nested:
+        is_quantized = False
+    else:
+        try:
+            is_quantized = bool(
+                _value_or_call(getattr(value, "is_quantized", False), False)
+            )
+        except (TypeError, RuntimeError):
+            is_quantized = False
     return TensorMetadata(
         shape,
         _value_or_call(getattr(value, "dtype", None)),
@@ -147,9 +177,12 @@ class _ShapePropInterpreter(Interpreter):
         if found_tensor:
             node.meta["tensor_meta"] = metadata
             if _is_tensor(value):
-                node.meta["tensor_shape"] = tuple(
-                    _value_or_call(getattr(value, "shape", ()), ())
-                )
+                try:
+                    node.meta["tensor_shape"] = tuple(
+                        _value_or_call(getattr(value, "shape", ()), ())
+                    )
+                except (TypeError, RuntimeError):
+                    pass
         return value
 
 
@@ -189,6 +222,15 @@ class ShapeProp(_ShapePropInterpreter, PassBase):
     def propagate(self, *args: Any, **kwargs: Any) -> Any:
         if self.module is None:
             raise RuntimeError("ShapeProp.propagate requires a GraphModule")
+        if self.fake_mode is not None and (
+            _contains_nested(args) or _contains_nested(kwargs)
+        ):
+            saved_fake_mode = self.fake_mode
+            self.fake_mode = None
+            try:
+                return Interpreter.run(self, *args, **kwargs)
+            finally:
+                self.fake_mode = saved_fake_mode
         return Interpreter.run(
             self,
             *self._propagate_inputs(args),

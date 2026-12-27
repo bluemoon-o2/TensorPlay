@@ -1558,8 +1558,14 @@ class Graph:
             node.meta["default"] = args[0]
         return node
 
-    def get_attr(self, qualified_name: str, type_expr: Any = None) -> Node:
-        return self.create_node("get_attr", qualified_name, type_expr=type_expr)
+    def get_attr(
+        self,
+        qualified_name: str,
+        type_expr: Any = None,
+        *,
+        name: str | None = None,
+    ) -> Node:
+        return self.create_node("get_attr", qualified_name, name=name, type_expr=type_expr)
 
     def call_module(
         self,

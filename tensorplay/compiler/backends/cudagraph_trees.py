@@ -50,8 +50,40 @@ class MarkStepBox:
     mark_step_counter: int = 0
 
 
-_step_lock = threading.Lock()
+_step_lock = threading.RLock()
 _tree_managers: "weakref.WeakSet[CUDAGraphTreeManager]" = weakref.WeakSet()
+_shared_tree_managers: "dict[int, CUDAGraphTreeManager]" = {}
+
+
+def get_shared_tree_manager(
+    device_index: Optional[int] = None,
+) -> "CUDAGraphTreeManager":
+    """Return the shared per-device tree manager so regions reuse one pool."""
+
+    if device_index is None:
+        try:
+            import tensorplay
+
+            device_index = (
+                int(tensorplay.cuda.current_device())
+                if tensorplay.cuda.is_available()
+                else 0
+            )
+        except Exception:  # noqa: BLE001 - CPU-only or stand-in build
+            device_index = 0
+    device_index = int(device_index)
+    with _step_lock:
+        manager = _shared_tree_managers.get(device_index)
+        if manager is None:
+            manager = CUDAGraphTreeManager(
+                native=None,
+                max_entries=256,
+                copy_outputs=(),
+                bind_stable=True,
+                device_index=device_index,
+            )
+            _shared_tree_managers[device_index] = manager
+        return manager
 
 
 def current_step_epoch() -> int:
@@ -116,6 +148,19 @@ def _input_nbytes(value: Any) -> int:
         count *= int(extent)
     dtype = getattr(value, "dtype", None)
     return count * int(getattr(dtype, "itemsize", 4))
+
+
+def _storage_ptr(value: Any) -> Optional[int]:
+    """Backing storage address of a tensor-like value, or None."""
+
+    try:
+        ptr = value.untyped_storage().data_ptr()
+        if ptr:
+            return int(ptr)
+    except Exception:  # noqa: BLE001 - stand-in without untyped_storage
+        pass
+    ptr = _input_ptr(value)
+    return int(ptr) if ptr else None
 
 
 class GraphNode:
@@ -233,9 +278,11 @@ class CUDAGraphTreeManager:
         copy_outputs: Optional[Sequence[int]] = None,
         *,
         bind_stable: bool = False,
+        device_index: Optional[int] = None,
     ) -> None:
         self._native_module = native
         self.max_entries = max_entries
+        self._device_index = device_index
         # A caller that keeps some inputs at the same address across calls
         # (module state, values handed on from another recording) would pay a
         # copy of them on every replay for nothing: the recording can read
@@ -253,6 +300,7 @@ class CUDAGraphTreeManager:
         self._root = GraphNode("", (), None, None, [], [], (), ())
         self._last: Optional[GraphNode] = None
         self._pool_handle: Optional[int] = None
+        self._capture_stream: Any = None
         self._tick = 0
         self._step_epoch = current_step_epoch()
         self._step_count = 0
@@ -285,31 +333,40 @@ class CUDAGraphTreeManager:
 
     @property
     def native(self) -> Any:
-        if self._native_module is None:
-            from .cudagraphs import _default_native
+        if self._native_module is not None:
+            return self._native_module
+        from .cudagraphs import _default_native
 
-            self._native_module = _default_native()
-        return self._native_module
+        return _default_native()
 
     def _new_graph(self) -> Any:
         return self.native.CUDAGraph()
 
     def _new_capture_stream(self) -> Any:
-        """A dedicated stream to warm up and capture a node on, or ``None``.
+        """A dedicated stream to warm up and capture nodes on, or ``None``.
 
-        The warmup and the capture share it so that a library workspace first
-        allocated during warmup (a cuBLASLt GEMM scratch) is already present
-        when the capture runs, rather than being cudaMalloc'd inside the
-        capture window.  A stand-in native (tests) with no stream facility
-        yields ``None``.
+        The caching allocator keys free blocks in a graph pool by their
+        allocation stream, so all warmups and captures sharing this manager's
+        pool must run on the same side stream for segments to be reused across
+        forward, backward, and re-recorded graphs.  A stand-in native (tests)
+        with no stream facility yields ``None``.
         """
 
         try:
             import tensorplay
 
+            if self._device_index is not None:
+                return tensorplay.cuda.Stream(device=self._device_index)
             return tensorplay.cuda.Stream()
         except Exception:  # noqa: BLE001 - no CUDA runtime: default side stream
             return None
+
+    def _get_capture_stream(self) -> Any:
+        """Return this manager's single persistent capture stream."""
+
+        if self._capture_stream is None:
+            self._capture_stream = self._new_capture_stream()
+        return self._capture_stream
 
     def _pool(self) -> int:
         """The one pool every recording of this manager captures into."""
@@ -343,6 +400,11 @@ class CUDAGraphTreeManager:
         self._sync_step_epoch()
         signature = _shape_signature(sample_args)
         existing = self._nodes.get(key)
+        is_replace = False
+        parent = self._last if self._last is not None else self._root
+        children: dict[Any, GraphNode] = {}
+        prev_layout_bound: frozenset[int] = frozenset()
+        prev_structure: tuple = ("unsupported",)
         if existing is not None:
             if existing.signature != signature:
                 raise CudaGraphError(
@@ -355,6 +417,30 @@ class CUDAGraphTreeManager:
                 existing.last_used = self._next_tick()
                 self._last = existing
                 return existing
+            # Release the prior recording BEFORE allocating new staged inputs
+            # or starting re-capture so its graph-pool blocks and staged input
+            # buffers return to the allocator immediately rather than pinning
+            # both graphs simultaneously.
+            is_replace = True
+            parent = existing.parent if existing.parent is not None else self._root
+            children = dict(existing.children)
+            prev_layout_bound = existing.layout_bound
+            prev_structure = existing.warmup_structure
+            self._nodes.pop(key, None)
+            if self._last is existing:
+                self._last = None
+            if existing.parent is not None:
+                existing.parent.children.pop(existing.key, None)
+            existing.children.clear()
+            existing.static_inputs = []
+            existing.static_outputs = []
+            existing.staged_static = ()
+            existing.fn = None
+            reset = getattr(existing.graph, "reset", None)
+            if reset is not None:
+                reset()
+            existing.graph = None
+            existing = None
         else:
             while len(self._nodes) >= self.max_entries and self._nodes:
                 self._evict_one()
@@ -365,7 +451,32 @@ class CUDAGraphTreeManager:
         # input the caller knows stays in place -- or whose layout cannot be
         # reproduced (an expanded view) -- is read where the caller keeps it
         # instead and checked by address on replay.
-        requested_bound = frozenset(int(index) for index in bound_positions)
+        requested_bound = set(int(index) for index in bound_positions)
+        if self._bind_stable and not is_replace:
+            # Pre-bind parameters and tensors already living in this tree's
+            # recorded outputs (e.g. forward saved activations consumed by
+            # backward) so the initial capture avoids cloning gigabytes of
+            # static inputs and avoids re-capturing on subsequent steps.
+            known_output_storages: set[int] = set()
+            for prev_node in self._nodes.values():
+                for out_val in prev_node.static_outputs:
+                    sptr = _storage_ptr(out_val)
+                    if sptr is not None:
+                        known_output_storages.add(sptr)
+            param_type: Any = None
+            try:
+                from ...nn import Parameter as param_type
+            except Exception:  # noqa: BLE001
+                param_type = None
+            for index, arg in enumerate(sample_args):
+                if index in requested_bound or not _looks_tensor(arg):
+                    continue
+                if param_type is not None and isinstance(arg, param_type):
+                    requested_bound.add(index)
+                elif known_output_storages:
+                    sptr = _storage_ptr(arg)
+                    if sptr is not None and sptr in known_output_storages:
+                        requested_bound.add(index)
         static_inputs: list[Any] = []
         bound: set[int] = set()
         layout_bound: set[int] = set()
@@ -384,24 +495,27 @@ class CUDAGraphTreeManager:
                 static_inputs.append(arg)
             else:
                 static_inputs.append(buffer)
-        if existing is not None:
+        if is_replace:
             # Layouts that could not be staged stay that way across
             # re-recording; only learned bindings are reconsidered.
-            layout_bound |= set(existing.layout_bound)
+            layout_bound |= set(prev_layout_bound)
         tensor_positions = tuple(
             index for index, arg in enumerate(sample_args) if _looks_tensor(arg)
         )
         graph = self._new_graph()
-        structure: tuple = ("unsupported",)
+        structure: tuple = prev_structure if is_replace else ("unsupported",)
         try:
             # Warmup runs lazy initialisations outside the capture (cuBLAS
             # workspaces and the like), on the very stream the capture uses:
             # a workspace first allocated inside a live capture is an illegal
-            # cudaMalloc that aborts it.
-            capture_stream = self._new_capture_stream()
+            # cudaMalloc that aborts it.  Re-captures (replace=True) reuse the
+            # same callable, signature, and stream, so warmup is already done.
+            capture_stream = self._get_capture_stream()
             if capture_stream is None:
-                warmup_output = fn(*static_inputs)
-                structure = _output_structure(warmup_output)
+                if not is_replace:
+                    warmup_output = fn(*static_inputs)
+                    structure = _output_structure(warmup_output)
+                    del warmup_output
                 self.capturing = key
                 graph.capture_begin(self._pool())
                 restore_stream = _pin_launch_stream_to_capture()
@@ -420,12 +534,28 @@ class CUDAGraphTreeManager:
                     if restore_stream is not None:
                         restore_stream()
                 graph.capture_end()
+                if is_replace:
+                    structure = _output_structure(outputs)
             else:
                 import tensorplay
 
+                has_real_cuda = any(
+                    isinstance(arg, tensorplay.Tensor) and arg.device.is_cuda()
+                    for arg in static_inputs
+                )
+                if has_real_cuda:
+                    capture_stream.wait_stream(tensorplay.cuda.current_stream())
                 with tensorplay.cuda.stream(capture_stream):
-                    warmup_output = fn(*static_inputs)
-                    structure = _output_structure(warmup_output)
+                    if not is_replace:
+                        warmup_output = fn(*static_inputs)
+                        structure = _output_structure(warmup_output)
+                        del warmup_output
+                    if has_real_cuda:
+                        # Flush unused normal-allocator blocks from warmup or
+                        # torn-down staged inputs before allocating into the
+                        # graph-private pool so segments are not stranded.
+                        capture_stream.synchronize()
+                        tensorplay.cuda.empty_cache()
                     self.capturing = key
                     graph.capture_begin(self._pool(), "global", capture_stream._stream)
                     restore_stream = _pin_launch_stream_to_capture()
@@ -444,16 +574,12 @@ class CUDAGraphTreeManager:
                         if restore_stream is not None:
                             restore_stream()
                     graph.capture_end()
+                if is_replace:
+                    structure = _output_structure(outputs)
         finally:
             self.capturing = None
 
         static_outputs = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
-        if existing is not None:
-            parent = existing.parent if existing.parent is not None else self._root
-            children = existing.children
-        else:
-            parent = self._last if self._last is not None else self._root
-            children = {}
         node = GraphNode(
             key,
             signature,
@@ -471,13 +597,9 @@ class CUDAGraphTreeManager:
         for child in children.values():
             child.parent = node
         node.last_used = self._next_tick()
-        parent.children[signature] = node
+        parent.children[key] = node
         self._nodes[key] = node
         self._last = node
-        if existing is not None:
-            reset = getattr(existing.graph, "reset", None)
-            if reset is not None:
-                reset()
         return node
 
     def _learn_input_binding(
@@ -536,18 +658,40 @@ class CUDAGraphTreeManager:
         # keeps the existing drift answer rather than re-recording forever.
         if node.layout_bound & changed:
             return node, ptrs
-        stable = set(tensor_positions) - changed
+        # Inputs whose backing storage belongs to another live recorded node's
+        # static outputs (e.g. saved activations from a forward node that was
+        # just re-recorded) stay bound rather than being cloned into staged
+        # buffers; re-recording rebinds them to the producer's new addresses.
+        pool_outputs: set[int] = set()
+        if changed:
+            other_output_storages: set[int] = set()
+            for other_key, other_node in self._nodes.items():
+                if other_key == node.key:
+                    continue
+                for out_val in other_node.static_outputs:
+                    sptr = _storage_ptr(out_val)
+                    if sptr is not None:
+                        other_output_storages.add(sptr)
+            if other_output_storages:
+                for pos in changed:
+                    sptr = _storage_ptr(args[pos])
+                    if sptr is not None and sptr in other_output_storages:
+                        pool_outputs.add(pos)
+        stable = (set(tensor_positions) - changed) | pool_outputs
         desired_bound = frozenset(node.layout_bound | stable)
-        if desired_bound == node.bound_positions:
+        if desired_bound == node.bound_positions and not pool_outputs:
             return node, ptrs
-        promoting = any(
+        promoting = bool(pool_outputs) or any(
             position in node.bound_positions
             and position not in node.layout_bound
             and position not in desired_bound
             for position in tensor_positions
         )
         if not promoting:
-            stable_bytes = sum(_input_nbytes(args[position]) for position in stable)
+            newly_bound = desired_bound - node.bound_positions
+            stable_bytes = sum(
+                _input_nbytes(args[position]) for position in newly_bound
+            )
             if stable_bytes < _STABLE_BIND_MIN_BYTES:
                 return node, ptrs
         rebound = self.capture(
@@ -643,13 +787,18 @@ class CUDAGraphTreeManager:
                 self._last = None
         for node in nodes:
             if node.parent is not None:
-                node.parent.children.pop(node.signature, None)
+                node.parent.children.pop(node.key, None)
             for child in node.children.values():
                 child.parent = None
             node.children.clear()
+            node.static_inputs = []
+            node.static_outputs = []
+            node.staged_static = ()
+            node.fn = None
             reset = getattr(node.graph, "reset", None)
             if reset is not None:
                 reset()
+            node.graph = None
 
     def tree(self) -> list[tuple[tuple, ...]]:
         """The recorded paths, each from the root to one node."""

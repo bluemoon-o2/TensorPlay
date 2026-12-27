@@ -927,8 +927,8 @@ def sort_with_index(
     idxs,
     rnumel,
     dim: tl.constexpr = None,
-    stable: tl.constexpr = _tl_constexpr(False),
-    descending: tl.constexpr = _tl_constexpr(False),
+    stable: tl.constexpr = False,
+    descending: tl.constexpr = False,
 ):
     """``x`` sorted along its last axis by bitonic merges, with ``idxs``
     carried along; positions at or past ``rnumel`` sort last."""

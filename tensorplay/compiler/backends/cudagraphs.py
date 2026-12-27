@@ -458,6 +458,7 @@ class CudaGraphManager:
         self._entries: Dict[str, _GraphEntry] = {}
         self.max_entries = max_entries
         self.capturing: Optional[str] = None
+        self._capture_stream: Any = None
 
     # -- native plumbing ------------------------------------------------------
 
@@ -487,6 +488,11 @@ class CudaGraphManager:
             return tensorplay.cuda.Stream()
         except Exception:  # noqa: BLE001 - no CUDA runtime: default side stream
             return None
+
+    def _get_capture_stream(self) -> Any:
+        if self._capture_stream is None:
+            self._capture_stream = self._new_capture_stream()
+        return self._capture_stream
 
     # -- API ------------------------------------------------------------------
 
@@ -562,13 +568,14 @@ class CudaGraphManager:
             # keeps those allocations outside the capture window.  Regions
             # without a library workspace (a pure-convolution region) are
             # unaffected.
-            capture_stream = self._new_capture_stream()
+            capture_stream = self._get_capture_stream()
             if capture_stream is None:
                 # No CUDA runtime to hand out a stream (a stand-in native in
                 # tests): warm up and capture on the current stream and let the
                 # native pick its own side stream, as before.
                 warmup_output = fn(*warmup_args)
                 warmup_structure: Tuple = _output_structure(warmup_output)
+                del warmup_output
                 self.capturing = key
                 graph.capture_begin()
                 restore_stream = _pin_launch_stream_to_capture()
@@ -588,9 +595,19 @@ class CudaGraphManager:
             else:
                 import tensorplay
 
+                has_real_cuda = any(
+                    isinstance(arg, tensorplay.Tensor) and arg.device.is_cuda()
+                    for arg in static_inputs
+                )
+                if has_real_cuda:
+                    capture_stream.wait_stream(tensorplay.cuda.current_stream())
                 with tensorplay.cuda.stream(capture_stream):
                     warmup_output = fn(*warmup_args)
                     warmup_structure: Tuple = _output_structure(warmup_output)
+                    del warmup_output
+                    if has_real_cuda:
+                        capture_stream.synchronize()
+                        tensorplay.cuda.empty_cache()
                     self.capturing = key
                     graph.capture_begin(0, "global", capture_stream._stream)
                     restore_stream = _pin_launch_stream_to_capture()
@@ -708,6 +725,8 @@ class CudaGraphManager:
             entry = self._entries.pop(key, None)
             entries = [] if entry is None else [entry]
         for entry in entries:
+            entry.static_inputs = []
+            entry.static_outputs = []
             reset = getattr(entry.graph, "reset", None)
             if reset is not None:
                 reset()
@@ -1252,6 +1271,20 @@ def _visible_output_indices(gm: Any) -> tuple[int, ...] | None:
     return tuple(int(index) for index in marked)
 
 
+def _static_input_indices(gm: Any) -> tuple[int, ...]:
+    """Placeholder indices marked as persistent module state (params/buffers)."""
+
+    graph = getattr(gm, "graph", None)
+    placeholders = getattr(graph, "placeholders", None)
+    if not placeholders:
+        return ()
+    return tuple(
+        index
+        for index, node in enumerate(placeholders)
+        if getattr(node, "meta", None) and node.meta.get("aot_static_input")
+    )
+
+
 def wrap_skip_reason(
     compiled: Any,
     gm: Any,
@@ -1319,6 +1352,17 @@ def _cudagraph_trees_enabled() -> bool:
     return bool(getattr(stax_config.triton, "cudagraph_trees", False))
 
 
+def _release_shared_keys(manager: Any, keys: set[str]) -> None:
+    """Clear nodes owned by a garbage-collected callable from a shared tree."""
+
+    for key in list(keys):
+        try:
+            manager.clear(key)
+        except Exception:  # noqa: BLE001 - interpreter teardown safety
+            pass
+    keys.clear()
+
+
 class CudagraphCompiledCallable:
     """Capture a compiled artifact once and replay it against its inputs.
 
@@ -1343,9 +1387,16 @@ class CudagraphCompiledCallable:
         visible_outputs: Optional[Sequence[int]] = None,
         mutates_inputs: bool = False,
         mutated_positions: Optional[Sequence[int]] = None,
+        device_index: Optional[int] = None,
+        static_inputs: Optional[Sequence[int]] = None,
     ) -> None:
         self._compiled = compiled
         self._native = native
+        self._device_index = device_index
+        self._owned_keys: set[str] = set()
+        self._static_inputs: tuple[int, ...] = tuple(
+            int(index) for index in (static_inputs or ())
+        )
         if trees is None:
             # The staging switch is off by default: a compiled artifact's
             # arguments are its parameters plus the input buffers, parameters
@@ -1400,13 +1451,23 @@ class CudagraphCompiledCallable:
             getattr(runtime, "_C", None), "_WeakTensorRef", None
         )
         if self._trees:
-            from .cudagraph_trees import CUDAGraphTreeManager
-
-            # The wrapper owns copying, so the manager hands every result back
-            # as recorded and the wrapper copies just the read ones.
-            self._manager: Any = CUDAGraphTreeManager(
-                native=native, copy_outputs=(), bind_stable=True
+            from .cudagraph_trees import (
+                CUDAGraphTreeManager,
+                get_shared_tree_manager,
             )
+
+            # Share a single per-device tree manager (pool + capture stream)
+            # across forward and backward callables on the real CUDA runtime so
+            # activation segments are reused; custom test natives stay isolated.
+            if native is None:
+                self._manager: Any = get_shared_tree_manager(device_index)
+                weakref.finalize(
+                    self, _release_shared_keys, self._manager, self._owned_keys
+                )
+            else:
+                self._manager = CUDAGraphTreeManager(
+                    native=native, copy_outputs=(), bind_stable=True
+                )
         else:
             self._manager = CudaGraphManager(native=native)
         CudagraphsBackend._managers.add(self._manager)
@@ -1673,7 +1734,13 @@ class CudagraphCompiledCallable:
         # there; the direct manager reads the caller's storage and is told
         # which positions it cannot read there.
         if self._trees:
-            return self._manager.capture(key, self._compiled, *args)
+            self._owned_keys.add(key)
+            return self._manager.capture(
+                key,
+                self._compiled,
+                *args,
+                bound_positions=self._static_inputs,
+            )
         return self._manager.capture(key, self._compiled, *args, staged=self._staged)
 
     def _shape_outputs(self, outputs: Sequence[Any]) -> Any:
@@ -1880,11 +1947,22 @@ class CudagraphCompiledCallable:
         which the drift count has established by now.
         """
 
-        from .cudagraph_trees import CUDAGraphTreeManager
+        from .cudagraph_trees import (
+            CUDAGraphTreeManager,
+            get_shared_tree_manager,
+        )
 
         CudagraphsBackend._managers.discard(self._manager)
         self._manager.clear()
-        self._manager = CUDAGraphTreeManager(copy_outputs=(), native=self._native)
+        if self._native is None:
+            self._manager = get_shared_tree_manager(self._device_index)
+            weakref.finalize(
+                self, _release_shared_keys, self._manager, self._owned_keys
+            )
+        else:
+            self._manager = CUDAGraphTreeManager(
+                copy_outputs=(), native=self._native
+            )
         CudagraphsBackend._managers.add(self._manager)
         self._trees = True
         self._state = "cold"
@@ -2049,12 +2127,19 @@ def cudagraph_wrap(
         mutated_positions = tuple(
             sorted(find_input_mutations(gm) | declared_input_mutations(gm))
         )
+    device_index: Optional[int] = None
+    for value in example_inputs:
+        if _is_tensor(value) and value.device.is_cuda():
+            device_index = getattr(value.device, "index", None)
+            break
     return (
         CudagraphCompiledCallable(
             compiled, native=native, trees=trees,
             visible_outputs=_visible_output_indices(gm),
             mutates_inputs=mutates_inputs,
             mutated_positions=mutated_positions,
+            device_index=device_index,
+            static_inputs=_static_input_indices(gm),
         ),
         None,
     )

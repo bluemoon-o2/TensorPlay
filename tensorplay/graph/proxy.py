@@ -757,6 +757,28 @@ class Proxy:
     def requires_grad(self) -> "Proxy":
         return self._property("requires_grad")
 
+    @property
+    def real(self) -> Any:
+        sample = self._sample()
+        if isinstance(sample, (int, float, complex)) and not isinstance(sample, bool):
+            return sample.real
+        import tensorplay
+
+        return type(self).__tensorplay_function__(
+            tensorplay.real, (type(self),), (self,), {}
+        )
+
+    @property
+    def imag(self) -> Any:
+        sample = self._sample()
+        if isinstance(sample, (int, float, complex)) and not isinstance(sample, bool):
+            return sample.imag
+        import tensorplay
+
+        return type(self).__tensorplay_function__(
+            tensorplay.imag, (type(self),), (self,), {}
+        )
+
     def __getattr__(self, name: str) -> Callable[..., "Proxy"]:
         return Attribute(self, name)
 
@@ -1019,9 +1041,13 @@ class Attribute(Proxy):
     @property
     def node(self) -> Node:
         if self._node is None:
-            self._node = self.tracer.create_proxy(
+            proxy = self.tracer.create_proxy(
                 "call_function", getattr, (self.root, self.attr), {}
-            ).node
+            )
+            self._node = proxy.node
+            track = getattr(self.tracer, "_track_proxy", None)
+            if track is not None:
+                track(self)
         return self._node
 
     def __call__(self, *args: Any, **kwargs: Any) -> Proxy:

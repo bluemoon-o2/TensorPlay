@@ -873,6 +873,7 @@ def aot_function(
         # so the compiler does not have to guess which arguments are weights.
         if flat_state_count:
             fw_module._tensorplay_state_input_count = flat_state_count
+            _mark_static_input_nodes(fw_module.graph.placeholders, flat_state_count)
         # A leaf result and no writes let a backend consume the positional
         # input list directly. Structured outputs still need reconstruction.
         direct_inference = (
@@ -1001,6 +1002,14 @@ def aot_function(
     )
     primal_names = [p.name for p in joint.graph.placeholders if not p.meta.get("is_backward")]
     tangent_names = [p.name for p in joint.graph.placeholders if p.meta.get("is_backward")]
+    if flat_state_count:
+        static_primal_names = set(primal_names[: max(0, int(flat_state_count))])
+        for p in fw_module.graph.placeholders:
+            if p.name in static_primal_names:
+                p.meta["aot_static_input"] = True
+        for p in bw_module.graph.placeholders:
+            if p.name in static_primal_names:
+                p.meta["aot_static_input"] = True
 
     fw_inputs = [
         trace_primals[primal_names.index(p.name)] for p in fw_module.graph.placeholders

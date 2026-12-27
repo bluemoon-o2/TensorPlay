@@ -121,6 +121,11 @@ class TensorMetadata:
                 result.append(value)
 
 
+def _is_nested_tensor(t: Any) -> bool:
+    flag = getattr(t, "is_nested", False)
+    return bool(flag() if callable(flag) else flag)
+
+
 def extract_tensor_metadata(t) -> TensorMetadata:
     """The metadata of a tensor, with what does not belong to it removed.
 
@@ -131,35 +136,60 @@ def extract_tensor_metadata(t) -> TensorMetadata:
     """
 
     layout = t.layout
-    sparse = is_sparse_any(t)
+    nested = _is_nested_tensor(t)
+    sparse = (not nested) and is_sparse_any(t)
     # Whether a tensor is contiguous has to be asked with numbers in hand.  A
     # tensor whose shape is not yet a number has no answer to that question,
     # and asking anyway would work it out by arithmetic on symbols -- producing
     # a value that is then thrown away, and producing guards as it went.
-    if getattr(t, "_has_symbolic_sizes_strides", False) or sparse:
+    if getattr(t, "_has_symbolic_sizes_strides", False) or sparse or nested:
         memory_format = None
     else:
         memory_format = suggest_memory_format(t)
         if not t.is_contiguous(memory_format=memory_format):
             memory_format = None
 
+    if nested:
+        try:
+            shape = tuple(t.shape)
+        except (TypeError, RuntimeError):
+            shape = ()
+        stride = ()
+        storage_offset = 0
+        storage_bytes = None
+        is_quantized = False
+        is_conj = False
+        is_neg = False
+        is_inference = bool(getattr(t, "is_inference", False))
+        is_sparse = False
+    else:
+        shape = t.shape
+        stride = t.stride() if layout == Layout.Strided else ()
+        storage_offset = t.storage_offset()
+        # A sparse tensor has no storage of its own to measure.
+        storage_bytes = t.untyped_storage().nbytes() if not sparse else None
+        is_quantized = t.is_quantized
+        is_conj = t.is_conj()
+        is_neg = t.is_neg()
+        is_inference = t.is_inference
+        is_sparse = t.is_sparse
+
     return TensorMetadata(
         t.dtype,
-        t.shape,
-        t.stride() if layout == Layout.Strided else (),
+        shape,
+        stride,
         t.device,
         layout,
         memory_format,
-        t.storage_offset(),
-        # A sparse tensor has no storage of its own to measure.
-        t.untyped_storage().nbytes() if not sparse else None,
+        storage_offset,
+        storage_bytes,
         t.requires_grad,
-        t.is_quantized,
-        t.is_conj(),
-        t.is_neg(),
-        t.is_inference,
-        t.is_sparse,
-        t.is_coalesced() if t.is_sparse else None,
+        is_quantized,
+        is_conj,
+        is_neg,
+        is_inference,
+        is_sparse,
+        t.is_coalesced() if is_sparse else None,
         t.dense_dim() if sparse else None,
         t.sparse_dim() if sparse else None,
     )
@@ -216,7 +246,7 @@ class FakeTensorMode:
 
         if not isinstance(value, tp.Tensor):
             return value
-        if value.device.type == "meta":
+        if value.device.type == "meta" or _is_nested_tensor(value):
             return value
         from tensorplay._higher_order_ops._hop_base import mark_fake_tensor
 
