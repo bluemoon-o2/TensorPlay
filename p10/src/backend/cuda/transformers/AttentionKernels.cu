@@ -2055,13 +2055,15 @@ std::tuple<Tensor, Tensor> sdpa_fused_forward_cuda(
    // can reach and a combine pass over slices that hold nothing.
    const int64_t split_seqlen_k =
        params.is_causal && !packed ? std::min(Tkv, Tq) : Tkv;
-   const SdpaSplitBuffers split = packed || launch.dropout_p > 0.0
+   const bool fp32_d64 = q.dtype() == DType::Float32 && D == 64;
+   const SdpaSplitBuffers split = packed || launch.dropout_p > 0.0 || fp32_d64
        ? SdpaSplitBuffers{}
        : sdpa_set_params_splitkv(params, grid_b, Hq, D, split_seqlen_k, Tq, D,
                                  launch.num_splits, q.device());
     // Each key tile draws dropout positions when it is visited.  Evaluating a
     // second key partition would repeat those draws, so dropout uses one pass.
-    if (launch.dropout_p > 0.0) params.num_splits = 1;
+    // The float32 head-64 leaf is single-pass only, so keep num_splits at 1.
+    if (launch.dropout_p > 0.0 || fp32_d64) params.num_splits = 1;
     // The page-table walk lives in the splitting leaf, and asking it for one
     // partition selects the aligned tile whose key width fits a page.
     if (paged) params.num_splits = 1;
@@ -2341,6 +2343,636 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_from_lse(
   return {restored(d_q), restored(d_k), restored(d_v)};
 }
 
+// ---------------------------------------------------------------------------
+// O(S) memory-efficient tiled FP32 attention forward & backward.
+//
+// Avoids materializing O(S^2) score/probability buffers for float32 attention
+// by streaming key/value tiles in shared memory and accumulating gradients in
+// registers.  Output tensors are always contiguous [B, H, T, D] so the meta
+// stride contract stays exact across every head width.
+// ---------------------------------------------------------------------------
+
+inline bool fp32_tiled_sdp_allowed(const Context& ctx) {
+  return ctx.userEnabledMemEfficientSDP() ||
+         (ctx.userEnabledFlashSDP() && !ctx.userEnabledMathSDP());
+}
+
+__global__ void sdpa_fp32_tiled_fwd_kernel(
+    const float* __restrict__ q_ptr, const float* __restrict__ k_ptr,
+    const float* __restrict__ v_ptr, float* __restrict__ out_ptr,
+    float* __restrict__ lse_ptr, int64_t B, int64_t Hq, int64_t Hkv,
+    int64_t Tq, int64_t Tk, int64_t D, int64_t q_bs, int64_t q_hs,
+    int64_t q_rs, int64_t k_bs, int64_t k_hs, int64_t k_rs, int64_t v_bs,
+    int64_t v_hs, int64_t v_rs, float scale, float softcap, bool is_causal) {
+  constexpr int kWarps = 4;
+  constexpr int kKTile = 64;
+  constexpr unsigned long long full_mask = 0xffffffffffffffffull;
+
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int64_t bh = static_cast<int64_t>(blockIdx.x);
+  const int64_t b = bh / Hq;
+  const int64_t hq = bh % Hq;
+  const int64_t hkv = hq / (Hq / Hkv);
+  const int64_t qg = static_cast<int64_t>(blockIdx.y) * kWarps + warp;
+  if (qg >= Tq) return;
+
+  const float* q_row = q_ptr + b * q_bs + hq * q_hs + qg * q_rs;
+  const float* k_head = k_ptr + b * k_bs + hkv * k_hs;
+  const float* v_head = v_ptr + b * v_bs + hkv * v_hs;
+  float* out_row = out_ptr + (bh * Tq + qg) * D;
+
+  __shared__ float probs[kWarps][kKTile];
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float row_max = -INFINITY;
+  float row_sum = 0.f;
+
+  const int64_t last_k = (is_causal && (qg + 1) < Tk) ? (qg + 1) : Tk;
+  for (int64_t k0 = 0; k0 < last_k; k0 += kKTile) {
+    for (int kk = 0; kk < kKTile; ++kk) {
+      const int64_t kg = k0 + kk;
+      if (kg < last_k) {
+        const float* k_row = k_head + kg * k_rs;
+        float dot = 0.f;
+        for (int64_t d = lane; d < D; d += 32) {
+          dot = fmaf(q_row[d], k_row[d], dot);
+        }
+        dot = warpReduceSum(dot);
+        if (lane == 0) {
+          float sc = dot * scale;
+          if (softcap > 0.f) sc = softcap * tanhf(sc / softcap);
+          probs[warp][kk] = sc;
+        }
+      } else if (lane == 0) {
+        probs[warp][kk] = -INFINITY;
+      }
+    }
+    __syncwarp(full_mask);
+
+    float tile_max = -INFINITY;
+    for (int kk = lane; kk < kKTile; kk += 32) {
+      tile_max = max(tile_max, probs[warp][kk]);
+    }
+    tile_max = __shfl_sync(full_mask, warpReduceMax(tile_max), 0);
+    const float new_max = max(row_max, tile_max);
+    const float alpha = isfinite(row_max) ? expf(row_max - new_max) : 0.f;
+
+    float tile_sum = 0.f;
+    for (int kk = lane; kk < kKTile; kk += 32) {
+      const float sc = probs[warp][kk];
+      const float p = isfinite(sc) ? expf(sc - new_max) : 0.f;
+      probs[warp][kk] = p;
+      tile_sum += p;
+    }
+    tile_sum = __shfl_sync(full_mask, warpReduceSum(tile_sum), 0);
+    row_sum = row_sum * alpha + tile_sum;
+    row_max = new_max;
+    __syncwarp(full_mask);
+
+    const int64_t rem_k = last_k - k0;
+    const int kk_lim = rem_k < kKTile ? static_cast<int>(rem_k) : kKTile;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int64_t d = lane + static_cast<int64_t>(j) * 32;
+      if (d >= D) break;
+      float val = acc[j] * alpha;
+      for (int kk = 0; kk < kk_lim; ++kk) {
+        val = fmaf(probs[warp][kk], v_head[(k0 + kk) * v_rs + d], val);
+      }
+      acc[j] = val;
+    }
+    __syncwarp(full_mask);
+  }
+
+  const float inv = row_sum > 0.f ? (1.f / row_sum) : 0.f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int64_t d = lane + static_cast<int64_t>(j) * 32;
+    if (d < D) out_row[d] = acc[j] * inv;
+  }
+  if (lane == 0 && lse_ptr != nullptr) {
+    lse_ptr[bh * Tq + qg] =
+        row_sum > 0.f ? (row_max + logf(row_sum)) : -INFINITY;
+  }
+}
+
+std::tuple<Tensor, Tensor> sdpa_fp32_tiled_forward_cuda(
+    const Tensor& query, const Tensor& key, const Tensor& value,
+    bool is_causal, std::optional<double> scale, bool enable_gqa,
+    std::optional<double> softcap, bool compute_lse) {
+  auto feature_contiguous = [](const Tensor& t) {
+    return t.stride(3) == 1 ? t : t.contiguous();
+  };
+  const Tensor q = feature_contiguous(query);
+  const Tensor k = feature_contiguous(key);
+  const Tensor v = feature_contiguous(value);
+  const int64_t B = q.size(0), Hq = q.size(1), Tq = q.size(2), D = q.size(3);
+  const int64_t Hkv = enable_gqa ? k.size(1) : Hq;
+  const int64_t Tk = k.size(2);
+  Tensor out = Tensor::empty({B, Hq, Tq, D}, DType::Float32, q.device());
+  Tensor lse = compute_lse
+      ? Tensor::empty({B, Hq, Tq}, DType::Float32, q.device())
+      : Tensor::empty({0}, DType::Float32, q.device());
+  if (B == 0 || Hq == 0 || Tq == 0 || D == 0) {
+    return {out, lse};
+  }
+  const float s = static_cast<float>(
+      scale.has_value() ? *scale : 1.0 / std::sqrt(static_cast<double>(D)));
+  const float cap = composite::softcap_active(softcap)
+      ? static_cast<float>(*softcap)
+      : 0.f;
+  constexpr int kWarps = 4;
+  dim3 grid(static_cast<unsigned>(B * Hq),
+            static_cast<unsigned>((Tq + kWarps - 1) / kWarps));
+  sdpa_fp32_tiled_fwd_kernel<<<grid, kWarps * 32, 0,
+                               getCurrentCUDAStream().stream()>>>(
+      q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(),
+      out.data_ptr<float>(), compute_lse ? lse.data_ptr<float>() : nullptr,
+      B, Hq, Hkv, Tq, Tk, D, q.stride(0), q.stride(1), q.stride(2),
+      k.stride(0), k.stride(1), k.stride(2), v.stride(0), v.stride(1),
+      v.stride(2), s, cap, is_causal);
+  TP_CUDA_CHECK(cudaGetLastError());
+  return {out, lse};
+}
+
+__global__ void sdpa_fp32_bwd_delta_strided_kernel(
+    const float* __restrict__ do_ptr, const float* __restrict__ o_ptr,
+    float* __restrict__ delta_ptr, int64_t B, int64_t Hq, int64_t Tq,
+    int64_t D, int64_t do_bs, int64_t do_hs, int64_t do_rs, int64_t o_bs,
+    int64_t o_hs, int64_t o_rs) {
+  const int64_t r = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5) +
+                    (threadIdx.x >> 5);
+  const int64_t total_rows = B * Hq * Tq;
+  if (r >= total_rows) return;
+  const int lane = threadIdx.x & 31;
+  const int64_t bh = r / Tq;
+  const int64_t qg = r - bh * Tq;
+  const int64_t b = bh / Hq;
+  const int64_t hq = bh - b * Hq;
+  const float* do_row = do_ptr + b * do_bs + hq * do_hs + qg * do_rs;
+  const float* o_row = o_ptr + b * o_bs + hq * o_hs + qg * o_rs;
+  float acc = 0.f;
+  for (int64_t d = lane; d < D; d += 32) {
+    acc = fmaf(do_row[d], o_row[d], acc);
+  }
+  acc = warpReduceSum(acc);
+  if (lane == 0) delta_ptr[r] = acc;
+}
+
+template <int kBM, int kBN, int kMaxD, bool HasSoftcap>
+__global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
+    const float* __restrict__ q_ptr, const float* __restrict__ k_ptr,
+    const float* __restrict__ v_ptr, const float* __restrict__ do_ptr,
+    const float* __restrict__ lse_ptr, const float* __restrict__ delta_ptr,
+    float* __restrict__ dq_ptr, float* __restrict__ dk_ptr,
+    float* __restrict__ dv_ptr, int64_t Hq, int64_t Hkv, int64_t Tq,
+    int64_t Tk, int64_t D, int64_t q_bs, int64_t q_hs, int64_t q_rs,
+    int64_t k_bs, int64_t k_hs, int64_t k_rs, int64_t v_bs, int64_t v_hs,
+    int64_t v_rs, int64_t do_bs, int64_t do_hs, int64_t do_rs, float scale,
+    float softcap, bool is_causal) {
+  static_assert(kBM % 16 == 0 && kBN % 16 == 0 && kMaxD % 16 == 0,
+                "Tile dimensions must be multiples of 16");
+  constexpr int kTM = kBM / 16;
+  constexpr int kTN = kBN / 16;
+  constexpr int kTD = kMaxD / 16;
+  constexpr int kD_pad = kMaxD + 1;
+  constexpr int kBN_pad = kBN + 1;
+
+  extern __shared__ float smem[];
+  float* sK = smem;
+  float* sV = sK + kBN * kD_pad;
+  float* sQ = sV + kBN * kD_pad;
+  float* sDO = sQ + kBM * kD_pad;
+  float* sP = sDO + kBM * kD_pad;
+  float* sLse = sP + kBM * kBN_pad;
+  float* sDelta = sLse + kBM;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int ty = tid >> 4;
+  const int tx = tid & 15;
+
+  const int64_t b = static_cast<int64_t>(blockIdx.z);
+  const int64_t hq = static_cast<int64_t>(blockIdx.y);
+  const int64_t group = Hq / Hkv;
+  const int64_t hkv = hq / group;
+  const int64_t k0 = static_cast<int64_t>(blockIdx.x) * kBN;
+
+  const float* q_base = q_ptr + b * q_bs + hq * q_hs;
+  const float* k_base = k_ptr + b * k_bs + hkv * k_hs;
+  const float* v_base = v_ptr + b * v_bs + hkv * v_hs;
+  const float* do_base = do_ptr + b * do_bs + hq * do_hs;
+  const float* lse_base = lse_ptr + (b * Hq + hq) * Tq;
+  const float* delta_base = delta_ptr + (b * Hq + hq) * Tq;
+  float* dq_base = dq_ptr + (b * Hq + hq) * Tq * D;
+  float* dk_base = dk_ptr + (b * Hkv + hkv) * Tk * D;
+  float* dv_base = dv_ptr + (b * Hkv + hkv) * Tk * D;
+
+  for (int idx = tid; idx < kBN * kMaxD; idx += 256) {
+    const int n = idx / kMaxD;
+    const int d = idx - n * kMaxD;
+    const int64_t kg = k0 + n;
+    const bool valid = (kg < Tk) && (d < D);
+    sK[n * kD_pad + d] = valid ? k_base[kg * k_rs + d] : 0.f;
+    sV[n * kD_pad + d] = valid ? v_base[kg * v_rs + d] : 0.f;
+  }
+  __syncthreads();
+
+  float acc_dK[kTN][kTD];
+  float acc_dV[kTN][kTD];
+#pragma unroll
+  for (int r = 0; r < kTN; ++r) {
+#pragma unroll
+    for (int c = 0; c < kTD; ++c) {
+      acc_dK[r][c] = 0.f;
+      acc_dV[r][c] = 0.f;
+    }
+  }
+
+  const int64_t q_start = is_causal ? (k0 / kBM) * kBM : 0;
+  for (int64_t q0 = q_start; q0 < Tq; q0 += kBM) {
+    for (int idx = tid; idx < kBM * kMaxD; idx += 256) {
+      const int m = idx / kMaxD;
+      const int d = idx - m * kMaxD;
+      const int64_t qg = q0 + m;
+      const bool valid = (qg < Tq) && (d < D);
+      sQ[m * kD_pad + d] = valid ? q_base[qg * q_rs + d] : 0.f;
+      sDO[m * kD_pad + d] = valid ? do_base[qg * do_rs + d] : 0.f;
+    }
+    if (tid < kBM) {
+      const int64_t qg = q0 + tid;
+      sLse[tid] = (qg < Tq) ? lse_base[qg] : 0.f;
+      sDelta[tid] = (qg < Tq) ? delta_base[qg] : 0.f;
+    }
+    __syncthreads();
+
+    // 1. S = Q @ K^T * scale, P = exp(S - lse) (zero on masked/padded cells).
+    float p_reg[kTM][kTN];
+#pragma unroll
+    for (int r = 0; r < kTM; ++r)
+#pragma unroll
+      for (int c = 0; c < kTN; ++c) p_reg[r][c] = 0.f;
+
+    for (int d = 0; d < D; ++d) {
+      float qv[kTM];
+      float kv[kTN];
+#pragma unroll
+      for (int r = 0; r < kTM; ++r) qv[r] = sQ[(ty + r * 16) * kD_pad + d];
+#pragma unroll
+      for (int c = 0; c < kTN; ++c) kv[c] = sK[(tx + c * 16) * kD_pad + d];
+#pragma unroll
+      for (int r = 0; r < kTM; ++r)
+#pragma unroll
+        for (int c = 0; c < kTN; ++c)
+          p_reg[r][c] = fmaf(qv[r], kv[c], p_reg[r][c]);
+    }
+
+    float cap_deriv[HasSoftcap ? kTM : 1][HasSoftcap ? kTN : 1];
+    (void)cap_deriv;
+#pragma unroll
+    for (int r = 0; r < kTM; ++r) {
+      const int m = ty + r * 16;
+      const int64_t qg = q0 + m;
+      const float lse_m = sLse[m];
+#pragma unroll
+      for (int c = 0; c < kTN; ++c) {
+        const int n = tx + c * 16;
+        const int64_t kg = k0 + n;
+        float p = 0.f;
+        float cd = 1.f;
+        if (qg < Tq && kg < Tk && (!is_causal || kg <= qg)) {
+          float sc = p_reg[r][c] * scale;
+          if constexpr (HasSoftcap) {
+            const float th = tanhf(sc / softcap);
+            sc = softcap * th;
+            cd = 1.f - th * th;
+          }
+          p = isfinite(lse_m) ? expf(sc - lse_m) : 0.f;
+        }
+        p_reg[r][c] = p;
+        if constexpr (HasSoftcap) cap_deriv[r][c] = cd;
+        sP[m * kBN_pad + n] = p;
+      }
+    }
+    __syncthreads();
+
+    // 2. dV += P^T @ dO.
+    for (int m = 0; m < kBM; ++m) {
+      float pv[kTN];
+      float dov[kTD];
+#pragma unroll
+      for (int r = 0; r < kTN; ++r) pv[r] = sP[m * kBN_pad + (ty + r * 16)];
+#pragma unroll
+      for (int c = 0; c < kTD; ++c) dov[c] = sDO[m * kD_pad + (tx + c * 16)];
+#pragma unroll
+      for (int r = 0; r < kTN; ++r)
+#pragma unroll
+        for (int c = 0; c < kTD; ++c)
+          acc_dV[r][c] = fmaf(pv[r], dov[c], acc_dV[r][c]);
+    }
+
+    // 3. dP = dO @ V^T, dS = P * (dP - delta) * scale (* cap_deriv).
+    float dp_reg[kTM][kTN];
+#pragma unroll
+    for (int r = 0; r < kTM; ++r)
+#pragma unroll
+      for (int c = 0; c < kTN; ++c) dp_reg[r][c] = 0.f;
+
+    for (int d = 0; d < D; ++d) {
+      float dov[kTM];
+      float vv[kTN];
+#pragma unroll
+      for (int r = 0; r < kTM; ++r) dov[r] = sDO[(ty + r * 16) * kD_pad + d];
+#pragma unroll
+      for (int c = 0; c < kTN; ++c) vv[c] = sV[(tx + c * 16) * kD_pad + d];
+#pragma unroll
+      for (int r = 0; r < kTM; ++r)
+#pragma unroll
+        for (int c = 0; c < kTN; ++c)
+          dp_reg[r][c] = fmaf(dov[r], vv[c], dp_reg[r][c]);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int r = 0; r < kTM; ++r) {
+      const int m = ty + r * 16;
+      const float delta_m = sDelta[m];
+#pragma unroll
+      for (int c = 0; c < kTN; ++c) {
+        const int n = tx + c * 16;
+        const float p = p_reg[r][c];
+        float ds = (p == 0.f) ? 0.f : (p * (dp_reg[r][c] - delta_m) * scale);
+        if constexpr (HasSoftcap) ds *= cap_deriv[r][c];
+        sP[m * kBN_pad + n] = ds;
+      }
+    }
+    __syncthreads();
+
+    // 4. dK += dS^T @ Q.
+    for (int m = 0; m < kBM; ++m) {
+      float dsv[kTN];
+      float qv[kTD];
+#pragma unroll
+      for (int r = 0; r < kTN; ++r) dsv[r] = sP[m * kBN_pad + (ty + r * 16)];
+#pragma unroll
+      for (int c = 0; c < kTD; ++c) qv[c] = sQ[m * kD_pad + (tx + c * 16)];
+#pragma unroll
+      for (int r = 0; r < kTN; ++r)
+#pragma unroll
+        for (int c = 0; c < kTD; ++c)
+          acc_dK[r][c] = fmaf(dsv[r], qv[c], acc_dK[r][c]);
+    }
+
+    // 5. dQ += dS @ K.
+    float dq_reg[kTM][kTD];
+#pragma unroll
+    for (int r = 0; r < kTM; ++r)
+#pragma unroll
+      for (int c = 0; c < kTD; ++c) dq_reg[r][c] = 0.f;
+
+    for (int n = 0; n < kBN; ++n) {
+      float dsv[kTM];
+      float kv[kTD];
+#pragma unroll
+      for (int r = 0; r < kTM; ++r) dsv[r] = sP[(ty + r * 16) * kBN_pad + n];
+#pragma unroll
+      for (int c = 0; c < kTD; ++c) kv[c] = sK[n * kD_pad + (tx + c * 16)];
+#pragma unroll
+      for (int r = 0; r < kTM; ++r)
+#pragma unroll
+        for (int c = 0; c < kTD; ++c)
+          dq_reg[r][c] = fmaf(dsv[r], kv[c], dq_reg[r][c]);
+    }
+
+#pragma unroll
+    for (int r = 0; r < kTM; ++r) {
+      const int64_t qg = q0 + ty + r * 16;
+      if (qg < Tq) {
+#pragma unroll
+        for (int c = 0; c < kTD; ++c) {
+          const int d = tx + c * 16;
+          if (d < D) {
+            atomicAdd(&dq_base[qg * D + d], dq_reg[r][c]);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int r = 0; r < kTN; ++r) {
+    const int64_t kg = k0 + ty + r * 16;
+    if (kg < Tk) {
+#pragma unroll
+      for (int c = 0; c < kTD; ++c) {
+        const int d = tx + c * 16;
+        if (d < D) {
+          if (group == 1) {
+            dk_base[kg * D + d] = acc_dK[r][c];
+            dv_base[kg * D + d] = acc_dV[r][c];
+          } else {
+            atomicAdd(&dk_base[kg * D + d], acc_dK[r][c]);
+            atomicAdd(&dv_base[kg * D + d], acc_dV[r][c]);
+          }
+        }
+      }
+    }
+  }
+}
+
+template <int kBM, int kBN, int kMaxD, bool HasSoftcap>
+void launch_sdpa_fp32_tiled_bwd(
+    const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& go,
+    const Tensor& lse, const Tensor& delta, Tensor& dQ, Tensor& dK, Tensor& dV,
+    int64_t B, int64_t Hq, int64_t Hkv, int64_t Tq, int64_t Tk, int64_t D,
+    float scale, float softcap, bool is_causal, cudaStream_t stream) {
+  const size_t smem_bytes =
+      (static_cast<size_t>(2 * kBN + 2 * kBM) * (kMaxD + 1) +
+       static_cast<size_t>(kBM) * (kBN + 1) +
+       static_cast<size_t>(2 * kBM)) *
+      sizeof(float);
+  if (smem_bytes > 48 * 1024) {
+    TP_CUDA_CHECK(cudaFuncSetAttribute(
+        sdpa_fp32_tiled_bwd_kernel<kBM, kBN, kMaxD, HasSoftcap>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(smem_bytes)));
+  }
+  dim3 grid(static_cast<unsigned>((Tk + kBN - 1) / kBN),
+            static_cast<unsigned>(Hq), static_cast<unsigned>(B));
+  sdpa_fp32_tiled_bwd_kernel<kBM, kBN, kMaxD, HasSoftcap>
+      <<<grid, 256, smem_bytes, stream>>>(
+          q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(),
+          go.data_ptr<float>(), lse.data_ptr<float>(), delta.data_ptr<float>(),
+          dQ.data_ptr<float>(), dK.data_ptr<float>(), dV.data_ptr<float>(),
+          Hq, Hkv, Tq, Tk, D, q.stride(0), q.stride(1), q.stride(2),
+          k.stride(0), k.stride(1), k.stride(2), v.stride(0), v.stride(1),
+          v.stride(2), go.stride(0), go.stride(1), go.stride(2), scale,
+          softcap, is_causal);
+  TP_CUDA_CHECK(cudaGetLastError());
+}
+
+std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
+    const Tensor& grad_output, const Tensor& query, const Tensor& key,
+    const Tensor& value, const Tensor& output, const Tensor& logsumexp,
+    bool is_causal, double scale, double softcap) {
+  const int64_t B = query.size(0), Hq = query.size(1), Tq = query.size(2),
+                D = query.size(3);
+  const int64_t Hkv = key.size(1), Tk = key.size(2);
+  if (B == 0 || Hq == 0 || Hkv == 0 || Tq == 0 || Tk == 0 || D == 0) {
+    return std::make_tuple(
+        Tensor::zeros({B, Hq, Tq, D}, DType::Float32, query.device()),
+        Tensor::zeros({B, Hkv, Tk, D}, DType::Float32, query.device()),
+        Tensor::zeros({B, Hkv, Tk, D}, DType::Float32, query.device()));
+  }
+  if (D > 256 || B > 65535 || Hq > 65535 || Hq % Hkv != 0) {
+    return std::nullopt;
+  }
+  int max_smem = 0;
+  TP_CUDA_CHECK(cudaDeviceGetAttribute(
+      &max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin,
+      getCurrentCUDAStream().device_index()));
+  const bool has_softcap = softcap > 0.0;
+  if (D > 64 && D <= 128 && max_smem < 72 * 1024) return std::nullopt;
+  if (D > 128 && max_smem < 68 * 1024) return std::nullopt;
+
+  auto feature_contiguous = [](const Tensor& t) {
+    return t.stride(3) == 1 ? t : t.contiguous();
+  };
+  const Tensor q = feature_contiguous(query);
+  const Tensor k = feature_contiguous(key);
+  const Tensor v = feature_contiguous(value);
+  const Tensor o = feature_contiguous(output);
+  const Tensor go = feature_contiguous(grad_output);
+  const Tensor lse = logsumexp.is_contiguous() ? logsumexp : logsumexp.contiguous();
+
+  const int64_t group = Hq / Hkv;
+  Tensor delta = Tensor::empty({B, Hq, Tq}, DType::Float32, query.device());
+  Tensor dQ = Tensor::zeros({B, Hq, Tq, D}, DType::Float32, query.device());
+  Tensor dK = (group == 1)
+      ? Tensor::empty({B, Hkv, Tk, D}, DType::Float32, query.device())
+      : Tensor::zeros({B, Hkv, Tk, D}, DType::Float32, query.device());
+  Tensor dV = (group == 1)
+      ? Tensor::empty({B, Hkv, Tk, D}, DType::Float32, query.device())
+      : Tensor::zeros({B, Hkv, Tk, D}, DType::Float32, query.device());
+
+  cudaStream_t stream = getCurrentCUDAStream().stream();
+  const int64_t total_rows = B * Hq * Tq;
+  constexpr int kDeltaWarps = 4;
+  sdpa_fp32_bwd_delta_strided_kernel<<<
+      static_cast<unsigned>((total_rows + kDeltaWarps - 1) / kDeltaWarps),
+      kDeltaWarps * 32, 0, stream>>>(
+      go.data_ptr<float>(), o.data_ptr<float>(), delta.data_ptr<float>(),
+      B, Hq, Tq, D, go.stride(0), go.stride(1), go.stride(2),
+      o.stride(0), o.stride(1), o.stride(2));
+  TP_CUDA_CHECK(cudaGetLastError());
+
+  const float s = static_cast<float>(scale);
+  const float cap = has_softcap ? static_cast<float>(softcap) : 0.f;
+  if (has_softcap) {
+    if (D <= 64) {
+      launch_sdpa_fp32_tiled_bwd<32, 32, 64, true>(
+          q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, cap,
+          is_causal, stream);
+    } else if (D <= 128) {
+      launch_sdpa_fp32_tiled_bwd<32, 32, 128, true>(
+          q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, cap,
+          is_causal, stream);
+    } else {
+      launch_sdpa_fp32_tiled_bwd<16, 16, 256, true>(
+          q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, cap,
+          is_causal, stream);
+    }
+  } else {
+    if (D <= 64) {
+      if (max_smem >= 84 * 1024) {
+        launch_sdpa_fp32_tiled_bwd<64, 64, 64, false>(
+            q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
+            is_causal, stream);
+      } else {
+        launch_sdpa_fp32_tiled_bwd<32, 32, 64, false>(
+            q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
+            is_causal, stream);
+      }
+    } else if (D <= 128) {
+      launch_sdpa_fp32_tiled_bwd<32, 32, 128, false>(
+          q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
+          is_causal, stream);
+    } else {
+      launch_sdpa_fp32_tiled_bwd<16, 16, 256, false>(
+          q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
+          is_causal, stream);
+    }
+  }
+  return std::make_tuple(std::move(dQ), std::move(dK), std::move(dV));
+}
+
+std::optional<std::tuple<Tensor, Tensor, Tensor>>
+try_sdpa_fp32_tiled_backward_cuda(
+    const Tensor& grad_output, const Tensor& query, const Tensor& key,
+    const Tensor& value, bool is_causal, std::optional<double> scale,
+    bool enable_gqa, std::optional<double> softcap) {
+  if (query.dtype() != DType::Float32 || key.dtype() != DType::Float32 ||
+      value.dtype() != DType::Float32 || grad_output.dtype() != DType::Float32) {
+    return std::nullopt;
+  }
+  if (query.dim() != 4 || key.dim() != 4 || value.dim() != 4 ||
+      grad_output.dim() != 4) {
+    return std::nullopt;
+  }
+  const int64_t B = query.size(0), Hq = query.size(1), Tq = query.size(2),
+                D = query.size(3);
+  const int64_t Hkv = key.size(1), Tk = key.size(2);
+  if (B <= 0 || Hq <= 0 || Hkv <= 0 || Tq <= 0 || Tk <= 0 || D <= 0 ||
+      D > 256) {
+    return std::nullopt;
+  }
+  if (key.size(0) != B || value.size(0) != B || value.size(1) != Hkv ||
+      value.size(2) != Tk || key.size(3) != D || value.size(3) != D) {
+    return std::nullopt;
+  }
+  if (grad_output.size(0) != B || grad_output.size(1) != Hq ||
+      grad_output.size(2) != Tq || grad_output.size(3) != D) {
+    return std::nullopt;
+  }
+  if (enable_gqa ? (Hq % Hkv != 0) : (Hq != Hkv)) return std::nullopt;
+  if (key.device() != query.device() || value.device() != query.device() ||
+      grad_output.device() != query.device()) {
+    return std::nullopt;
+  }
+
+  Tensor out, lse;
+  bool used_cute_fwd = false;
+#if defined(TP_HAS_NATIVE_CUTE_FLASH)
+  if (D == 64 || D == 128) {
+    int major = 0;
+    TP_CUDA_CHECK(cudaDeviceGetAttribute(
+        &major, cudaDevAttrComputeCapabilityMajor,
+        getCurrentCUDAStream().device_index()));
+    if (major >= 8) {
+      SdpaFusedLaunch launch;
+      launch.window_right = is_causal ? 0 : -1;
+      launch.causal_diagonal_top_left = true;
+      launch.softcap = softcap;
+      launch.lse_out = &lse;
+      if (D == 64) launch.num_splits = 1;
+      std::tie(out, lse) = sdpa_fused_forward_cuda(
+          query, key, value, launch, scale, enable_gqa);
+      used_cute_fwd = true;
+    }
+  }
+#endif
+  if (!used_cute_fwd) {
+    std::tie(out, lse) = sdpa_fp32_tiled_forward_cuda(
+        query, key, value, is_causal, scale, enable_gqa, softcap,
+        /*compute_lse=*/true);
+  }
+  const double s =
+      scale.has_value() ? *scale : 1.0 / std::sqrt(static_cast<double>(D));
+  const double cap = composite::softcap_active(softcap) ? *softcap : 0.0;
+  return sdpa_fp32_tiled_backward_cuda(
+      grad_output, query, key, value, out, lse, is_causal, s, cap);
+}
+
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
 std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_backward_cuda(
     const Tensor& grad_output, const Tensor& query, const Tensor& key,
@@ -2357,6 +2989,13 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cuda(
     TP_THROW(RuntimeError, "sdpa backward: q/k/v/grad_output must be 4D");
   }
   composite::check_softcap_dropout(softcap, dropout_p);
+  if (!attn_mask.has_value() && dropout_p == 0.0 &&
+      query.dtype() == DType::Float32 &&
+      fp32_tiled_sdp_allowed(globalContext())) {
+    auto tiled = try_sdpa_fp32_tiled_backward_cuda(
+        grad_output, query, key, value, is_causal, scale, enable_gqa, softcap);
+    if (tiled.has_value()) return *tiled;
+  }
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
   // The public forward already hands fp16/bf16 calls with grouped heads, a
   // rectangular context, an explicit scale or a softcap to the fused schedule.
@@ -2738,6 +3377,25 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cuda_with_lse(
       }
     }
 #endif
+  }
+  if (impl == 0 && compute_dtype == DType::Float32 &&
+      fp32_tiled_sdp_allowed(globalContext()) &&
+      query_c.dim() == 4 && key_c.dim() == 4 && value_c.dim() == 4 &&
+      output_c.dim() == 4 && grad_output_c.dim() == 4 &&
+      query_c.size(0) == key_c.size(0) && key_c.size(0) == value_c.size(0) &&
+      query_c.size(1) == key_c.size(1) && key_c.size(1) == value_c.size(1) &&
+      key_c.size(2) == value_c.size(2) &&
+      query_c.size(3) == key_c.size(3) && key_c.size(3) == value_c.size(3) &&
+      query_c.shape() == output_c.shape() &&
+      query_c.shape() == grad_output_c.shape() &&
+      query_c.size(3) > 0 && query_c.size(3) <= 256 &&
+      logsumexp.dtype() == DType::Float32 && logsumexp.is_contiguous() &&
+      logsumexp.numel() == query_c.size(0) * query_c.size(1) * query_c.size(2)) {
+    const double s = 1.0 / std::sqrt(static_cast<double>(query_c.size(3)));
+    auto tiled = sdpa_fp32_tiled_backward_cuda(
+        grad_output_c, query_c, key_c, value_c, output_c, logsumexp,
+        is_causal, s, /*softcap=*/0.0);
+    if (tiled.has_value()) return *tiled;
   }
   if (impl == 0 && query_c.dim() == 4 && output_c.dim() == 4 &&
       query_c.shape() == key_c.shape() && key_c.shape() == value_c.shape() &&
@@ -3276,6 +3934,9 @@ Tensor sdpa_kernel_cuda(const Tensor& query, const Tensor& key,
   const auto order = ctx.sdpPriorityOrder();
   for (SDPBackend backend : order) {
     if (backend == SDPBackend::flash_attention && ctx.userEnabledFlashSDP()) {
+      if (query.dtype() == DType::Float32 && !fp32_tiled_sdp_allowed(ctx)) {
+        continue;
+      }
       if (composite::softcap_active(softcap)) {
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
         const DType dt = query.dtype();
@@ -3303,6 +3964,7 @@ Tensor sdpa_kernel_cuda(const Tensor& query, const Tensor& key,
           if (major >= 8) {
             SdpaFusedLaunch launch;
             launch.window_right = is_causal ? 0 : -1;
+            launch.causal_diagonal_top_left = true;
             launch.softcap = softcap;
             return std::get<0>(sdpa_fused_forward_cuda(
                 query, key, value, launch, scale, enable_gqa));
@@ -3331,9 +3993,58 @@ Tensor sdpa_kernel_cuda(const Tensor& query, const Tensor& key,
           break;
 #endif
         case composite::FusedSdpaSchedule::kCrossGemm:
+          if (query.dtype() == DType::Float32 &&
+              ctx.userEnabledMemEfficientSDP()) {
+            break;
+          }
           return sdpa_gemm_cross_cuda(query, key, value, is_causal);
         case composite::FusedSdpaSchedule::kNone:
           break;
+      }
+    } else if (backend == SDPBackend::efficient_attention &&
+               ctx.userEnabledMemEfficientSDP()) {
+      const DType dt = query.dtype();
+      const bool valid_4d =
+          !attn_mask.has_value() && dropout_p == 0.0 &&
+          query.dim() == 4 && key.dim() == 4 && value.dim() == 4 &&
+          key.dtype() == dt && value.dtype() == dt &&
+          key.size(0) == query.size(0) && value.size(0) == query.size(0) &&
+          value.size(1) == key.size(1) && key.size(2) == value.size(2) &&
+          key.size(3) == query.size(3) && value.size(3) == query.size(3) &&
+          query.size(0) > 0 && query.size(1) > 0 && key.size(1) > 0 &&
+          query.size(2) > 0 && key.size(2) > 0 && query.size(3) > 0;
+      if (valid_4d) {
+        const int64_t hq = query.size(1), hk = key.size(1);
+        const int64_t D = query.size(3);
+        const bool heads_ok = enable_gqa ? (hq % hk == 0) : (hq == hk);
+        if (heads_ok) {
+#if defined(TP_HAS_NATIVE_CUTE_FLASH)
+          const bool cute_supported =
+              (dt == DType::Float32 && (D == 64 || D == 128)) ||
+              ((dt == DType::Float16 || dt == DType::BFloat16) &&
+               (D == 32 || D == 64 || D == 96 || D == 128 || D == 192 ||
+                D == 256));
+          if (cute_supported) {
+            int major = 0;
+            TP_CUDA_CHECK(cudaDeviceGetAttribute(
+                &major, cudaDevAttrComputeCapabilityMajor,
+                getCurrentCUDAStream().device_index()));
+            if (major >= 8) {
+              SdpaFusedLaunch launch;
+              launch.window_right = is_causal ? 0 : -1;
+              launch.causal_diagonal_top_left = true;
+              launch.softcap = softcap;
+              return std::get<0>(sdpa_fused_forward_cuda(
+                  query, key, value, launch, scale, enable_gqa));
+            }
+          }
+#endif
+          if (dt == DType::Float32 && D <= 256) {
+            return std::get<0>(sdpa_fp32_tiled_forward_cuda(
+                query, key, value, is_causal, scale, enable_gqa, softcap,
+                /*compute_lse=*/false));
+          }
+        }
       }
     } else if (backend == SDPBackend::cudnn_attention &&
                ctx.userEnabledCuDNNSDP()) {
@@ -3379,6 +4090,13 @@ std::tuple<Tensor, Tensor> sdpa_kernel_cuda_with_lse(
                       query.dtype(), query.device()),
         Tensor::empty({query.size(0), query.size(1), query.size(2)},
                       DType::Float32, query.device()));
+  }
+  if (impl == 0 && query.dtype() == DType::Float32 &&
+      !fp32_tiled_sdp_allowed(globalContext())) {
+    return composite::sdpa_math_composite(
+        query, key, value, /*attn_mask=*/std::nullopt, /*dropout_p=*/0.0,
+        is_causal, /*dropout_mask=*/std::nullopt, /*scale=*/std::nullopt,
+        /*enable_gqa=*/false, /*softcap=*/std::nullopt);
   }
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
   if (impl == 0 && query.dim() == 4 && key.dim() == 4 && value.dim() == 4 &&
@@ -3449,7 +4167,8 @@ std::tuple<Tensor, Tensor> sdpa_kernel_cuda_with_lse(
                                        /*enable_gqa=*/false);
       }
 #endif
-    } else if (dtype == DType::Float32 && query.size(3) == 128) {
+    } else if (dtype == DType::Float32 &&
+               (query.size(3) == 64 || query.size(3) == 128)) {
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
       int major = 0;
       TP_CUDA_CHECK(cudaDeviceGetAttribute(
@@ -3467,15 +4186,18 @@ std::tuple<Tensor, Tensor> sdpa_kernel_cuda_with_lse(
         SdpaFusedLaunch launch;
         launch.lse_out = &lse;
         launch.window_right = is_causal ? 0 : -1;
+        launch.causal_diagonal_top_left = true;
         return sdpa_fused_forward_cuda(q, k, v, launch, s,
                                        /*enable_gqa=*/false);
       }
 #endif
 #if !defined(USE_ROCM)
-      Tensor lse;
-      Tensor output =
-          sdpa_wide_tiled_cuda_with_lse(query, key, value, is_causal, lse);
-      return {output, lse};
+      if (query.size(3) == 128) {
+        Tensor lse;
+        Tensor output =
+            sdpa_wide_tiled_cuda_with_lse(query, key, value, is_causal, lse);
+        return {output, lse};
+      }
 #endif
     }
   }
@@ -3513,6 +4235,20 @@ std::tuple<Tensor, Tensor> sdpa_kernel_cuda_with_lse(
     }
   }
 #endif
+  if (impl == 0 && query.dim() == 4 && key.dim() == 4 && value.dim() == 4 &&
+      query.dtype() == DType::Float32 && key.dtype() == DType::Float32 &&
+      value.dtype() == DType::Float32 &&
+      query.size(0) == key.size(0) && key.size(0) == value.size(0) &&
+      query.size(1) == key.size(1) && key.size(1) == value.size(1) &&
+      key.size(2) == value.size(2) &&
+      query.size(3) == key.size(3) && key.size(3) == value.size(3) &&
+      query.size(3) > 0 && query.size(3) <= 256 &&
+      (query.size(2) >= 256 || key.size(2) >= 256)) {
+    return sdpa_fp32_tiled_forward_cuda(
+        query, key, value, is_causal, /*scale=*/std::nullopt,
+        /*enable_gqa=*/false, /*softcap=*/std::nullopt,
+        /*compute_lse=*/true);
+  }
   Tensor output = sdpa_kernel_cuda_plain(query, key, value, is_causal, impl);
   Tensor lse = Tensor::empty({0}, DType::Float32, query.device());
   return {output, lse};

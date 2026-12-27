@@ -124,6 +124,11 @@ inline Tensor empty_meta_bshd_view(int64_t B, int64_t H, int64_t T, int64_t D,
                               dtype, device);
 }
 
+inline bool meta_fp32_tiled_sdp_allowed(const Context& ctx) {
+    return ctx.userEnabledMemEfficientSDP() ||
+           (ctx.userEnabledFlashSDP() && !ctx.userEnabledMathSDP());
+}
+
 // Whether the CUDA fused forward kernel allocates sequence-major (BSHD)
 // output strides for this `scaled_dot_product_attention` invocation.
 inline bool sdpa_uses_seq_major_out(const Tensor& query, const Tensor& key,
@@ -166,8 +171,12 @@ inline bool sdpa_uses_seq_major_out(const Tensor& query, const Tensor& key,
     }
     auto& ctx = globalContext();
     const bool has_softcap = softcap.has_value() && *softcap > 0.0;
+    const bool fp32_tiled_ok = meta_fp32_tiled_sdp_allowed(ctx);
     for (SDPBackend backend : ctx.sdpPriorityOrder()) {
         if (backend == SDPBackend::flash_attention && ctx.userEnabledFlashSDP()) {
+            if (dt == DType::Float32 && !fp32_tiled_ok) {
+                continue;
+            }
             if (has_softcap) {
                 return is_flash_fwd_supported(dt, D);
             }
@@ -179,7 +188,18 @@ inline bool sdpa_uses_seq_major_out(const Tensor& query, const Tensor& key,
             if (reduced) {
                 return true;
             }
+            if (dt == DType::Float32 && D == 128 && Tq != Tkv &&
+                !scale.has_value()) {
+                return false;
+            }
+            if (dt == DType::Float32 && ctx.userEnabledMemEfficientSDP()) {
+                continue;
+            }
             return false;
+        }
+        if (backend == SDPBackend::efficient_attention &&
+            ctx.userEnabledMemEfficientSDP()) {
+            return is_flash_fwd_supported(dt, D);
         }
         if (backend == SDPBackend::math && ctx.userEnabledMathSDP()) {
             return false;
@@ -205,6 +225,10 @@ inline bool sdpa_with_lse_uses_seq_major_out(const Tensor& query,
     if (key.dtype() != dt || value.dtype() != dt) {
         return false;
     }
+    if (dt == DType::Float32 && impl == 0 &&
+        !meta_fp32_tiled_sdp_allowed(globalContext())) {
+        return false;
+    }
     if (query.size(0) != key.size(0) || key.size(0) != value.size(0) ||
         query.size(1) != key.size(1) || key.size(1) != value.size(1) ||
         key.size(2) != value.size(2) || query.size(3) != key.size(3) ||
@@ -223,7 +247,7 @@ inline bool sdpa_with_lse_uses_seq_major_out(const Tensor& query,
     if (dt == DType::Float16 || dt == DType::BFloat16) {
         return D > 0 && D <= kFusedMaxHeadDim;
     }
-    return dt == DType::Float32 && D == 128;
+    return dt == DType::Float32 && (D == 64 || D == 128);
 }
 
 // Allocates meta backward gradient tensors matching the fused CUDA backward
