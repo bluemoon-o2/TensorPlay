@@ -776,14 +776,27 @@ class CompileResult(Generic[_T]):
         """
 
         grid = GridExpr.from_meta(self.tp_meta, self.config)
+        use_fast_signature = (
+            not pre_runner_lines
+            and "benchmark_run" not in def_args
+            and "__stax_runner" not in def_args
+        )
+        if use_fast_signature:
+            sig = ", ".join(
+                [*def_args, "stream", "benchmark_run=False", "__stax_runner=runner"]
+            )
+            call_stmt = f"    __stax_runner({', '.join(runner_args)})"
+        else:
+            sig = ", ".join([*def_args, "stream"])
+            call_stmt = f"    runner({', '.join(runner_args)})"
         lines = [
-            f"def launcher({', '.join(def_args)}, stream):",
+            f"def launcher({sig}):",
             *[f"    {line}" for line in grid.prefix],
             f"    grid_0 = {grid.x_grid}",
             f"    grid_1 = {grid.y_grid}",
             f"    grid_2 = {grid.z_grid}",
             *(f"    {l}" for l in (pre_runner_lines or [])),
-            f"    runner({', '.join(runner_args)})",
+            call_stmt,
         ]
         launcher_code = "\n".join(lines)
         exec(launcher_code, scope)
@@ -792,6 +805,7 @@ class CompileResult(Generic[_T]):
         # it, so that a caller passing the wrong number is told without having
         # to read the launcher back and count.
         launcher._expected_positional_count = len(def_args)
+        launcher._direct_run_eligible = use_fast_signature
         return launcher
 
     def _get_arg_lists(self, arg_names, constexprs):
@@ -1469,6 +1483,7 @@ class CachingAutotuner(KernelInterface):
         self.compile_results = []
         self.benchmark_failure_reasons.clear()
         self._cached_launcher = None
+        self.__dict__.pop("run", None)
         self._debug_call = None
 
     def is_statically_launchable(self):
@@ -1590,6 +1605,11 @@ class CachingAutotuner(KernelInterface):
             and len(self.launchers) == 1
         ):
             self._cached_launcher = launcher
+            if (
+                not self._plugins
+                and getattr(launcher, "_direct_run_eligible", False)
+            ):
+                self.run = launcher
         return result
 
     @property
@@ -2663,6 +2683,7 @@ class CachingAutotuner(KernelInterface):
         self.fn.repr = _ConstRepr(self.fn.repr(self.fn))
         self.launchers = []
         self._cached_launcher = None
+        self.__dict__.pop("run", None)
         self.benchmark_failure_reasons = {}
         self.fn._hash_lock = None
         return old_values
@@ -2676,6 +2697,7 @@ class CachingAutotuner(KernelInterface):
         """
 
         self._cached_launcher = None
+        self.__dict__.pop("run", None)
         if old_values:
             (
                 self.fn.fn,
@@ -3423,22 +3445,55 @@ class TritonCompileResult(CompileResult[CompiledKernel]):
             # `bin.launch_metadata` is relatively expensive, and returns None unless a
             # `launch_enter_hook` is installed.  So if we don't have that hook installed,
             # we want to burn None in to the launch args with zero overhead.
-            if launch_enter:
+            from . import fastlaunch as _fastlaunch
+
+            no_hooks = _fastlaunch.hooks_clear()
+            if not no_hooks and launch_enter:
                 launch_metadata = f"bin.launch_metadata((grid_0, grid_1, grid_2), stream, {', '.join(call_args)})"
             else:
                 launch_metadata = "None"
-            runner_args = [
-                "grid_0",
-                "grid_1",
-                "grid_2",
-                "stream",
-                "function",
-                "metadata",
-                launch_metadata,
-                "launch_enter_hook",
-                "launch_exit_hook",
-                *call_args,
-            ]
+                if no_hooks:
+                    scope["launch_enter_hook"] = None
+                    scope["launch_exit_hook"] = None
+            use_native_launcher = False
+            if (
+                no_hooks
+                and not none_args
+                and not self.tp_meta.get("host_tma_descriptor_args")
+                and hasattr(binary, "src")
+                and hasattr(binary.src, "signature")
+                and list(binary.src.signature.keys()) == list(fn.arg_names)
+            ):
+                native = _fastlaunch._native_for_kernel(binary, len(call_args))
+                if native is not None:
+                    scope["runner"] = native[0]
+                    use_native_launcher = True
+            if use_native_launcher:
+                runner_args = [
+                    "grid_0",
+                    "grid_1",
+                    "grid_2",
+                    "stream",
+                    "None",
+                    "None",
+                    "None",
+                    "None",
+                    "None",
+                    *call_args,
+                ]
+            else:
+                runner_args = [
+                    "grid_0",
+                    "grid_1",
+                    "grid_2",
+                    "stream",
+                    "function",
+                    "metadata",
+                    launch_metadata,
+                    "launch_enter_hook",
+                    "launch_exit_hook",
+                    *call_args,
+                ]
 
         pre_runner_lines, runner_args = self._host_tma_pre_runner_lines(
             runner_args, call_args

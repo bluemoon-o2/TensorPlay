@@ -1120,7 +1120,17 @@ def _meta_with_shape(val: Any, shape: tuple[int, ...], stride: tuple[int, ...] |
         out._storage_id = None
         out._storage_offset = 0
         return out
-    return val.new_empty_strided(shape, stride)
+    out = val.new_empty_strided(shape, stride)
+    if isinstance(val, tp.Tensor) and val.is_meta:
+        from tensorplay._higher_order_ops._hop_base import (
+            is_fake_tensor,
+            mark_fake_tensor,
+            stand_in_device,
+        )
+
+        if is_fake_tensor(val):
+            mark_fake_tensor(out, stand_in_device(val))
+    return out
 
 
 def _static_positive_shape(val: Any) -> tuple[int, ...] | None:

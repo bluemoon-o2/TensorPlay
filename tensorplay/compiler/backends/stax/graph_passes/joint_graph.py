@@ -890,7 +890,17 @@ def _make_tensor_meta(like: Any, shape: tuple[int, ...], dtype: Any = None) -> A
         out._storage_id = None
         out._storage_offset = 0
         return out
-    return like.new_empty_strided(shape, stride, dtype=dtype)
+    out = like.new_empty_strided(shape, stride, dtype=dtype)
+    if isinstance(like, tp.Tensor) and like.is_meta:
+        from tensorplay._higher_order_ops._hop_base import (
+            is_fake_tensor,
+            mark_fake_tensor,
+            stand_in_device,
+        )
+
+        if is_fake_tensor(like):
+            mark_fake_tensor(out, stand_in_device(like))
+    return out
 
 
 def _parse_sdpa_call(node: Node, is_backward: bool):

@@ -144,7 +144,7 @@ def unsupported_input_tensor(t: tp.Tensor, node=None):
         _warn_complex_not_supported()
         return True
 
-    if t.is_meta:
+    if t.is_meta and not is_fake_tensor(t):
         return True
 
     if t.is_sparse:
@@ -485,7 +485,10 @@ def unsupported_output_tensor(t, node=None) -> bool:
         return False
     if unsupported_input_tensor(t, node):
         return True
-    return t.device.type == "cpu" and config.disable_cpp_codegen
+    from tensorplay._higher_order_ops._hop_base import value_device
+
+    dev = value_device(t)
+    return dev.type == "cpu" and config.disable_cpp_codegen
 
 
 def _traced_value_dtype(value):
@@ -5177,6 +5180,35 @@ def lower_upsample_nearest1d(x, output_size, scales_d=None, **kwargs):
 
 @register("linear.default")
 def lower_linear(x, weight, bias=None):
+    x_size = x.get_size()
+    w_size = weight.get_size()
+    x_dev = x.get_device()
+    x_dtype = x.get_dtype()
+    w_dtype = weight.get_dtype()
+    if (
+        x_dev is not None
+        and x_dev.type == "cuda"
+        and len(x_size) >= 2
+        and len(w_size) == 2
+        and x_dtype in (tp.float16, tp.bfloat16, tp.float32, tp.float64)
+        and x_dtype == w_dtype
+        and (bias is None or bias.get_dtype() == x_dtype)
+    ):
+        from .templates.mm import tuned_mm
+
+        rows = prod(x_size[:-1])
+        k = x_size[-1]
+        n = w_size[0]
+        x_box = _as_box(x)
+        w_box = _as_box(weight)
+        x_2d = view(x_box, [rows, k]) if len(x_size) > 2 else x_box
+        w_t = permute(w_box, [1, 0])
+        product = tuned_mm(x_2d, w_t)
+        if len(x_size) > 2:
+            product = view(product, [*x_size[:-1], n])
+        if bias is None:
+            return product
+        return pointwise(lambda p, b: ops.add(p, b), product, _as_box(bias))
     if bias is None:
         return fallback_handler(tp_ops.linear.default, add_to_fallback_set=False)(
             x, weight, None

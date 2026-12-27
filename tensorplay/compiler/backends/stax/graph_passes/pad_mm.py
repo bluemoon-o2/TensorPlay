@@ -103,7 +103,15 @@ def get_alignment_size_dtype(dtype: tp.dtype) -> int:
 
 
 def check_device(a: tp.Tensor, b: tp.Tensor) -> bool:
-    return (a.is_cuda and b.is_cuda) or (a.is_xpu and b.is_xpu)
+    from tensorplay._higher_order_ops._hop_base import value_device
+
+    da = value_device(a)
+    db = value_device(b)
+    if da is None or db is None:
+        return False
+    return (da.type == "cuda" and db.type == "cuda") or (
+        da.type == "xpu" and db.type == "xpu"
+    )
 
 
 def check_dtype(a: tp.Tensor, b: tp.Tensor) -> bool:

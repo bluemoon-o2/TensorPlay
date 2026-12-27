@@ -152,3 +152,99 @@ def test_p1_34_export_transformer_and_encoder(device):
     out_enc_e = enc(src)
     out_enc_x = ep_enc.module()(src)
     assert float((out_enc_e - out_enc_x).abs().max().item()) < 1e-5
+
+
+# ---------------------------------------------------------------------------
+# P2-12: Stax fake-tensor metadata preservation, linear lowering, fast launch
+# ---------------------------------------------------------------------------
+
+
+def test_p2_12_post_grad_and_joint_graph_preserve_fake_tensor_meta():
+    """Graph pass metadata helpers preserve fake-tensor registration and device."""
+    from tensorplay._higher_order_ops._hop_base import is_fake_tensor, stand_in_device
+    from tensorplay._subclasses.fake_tensor import FakeTensorMode
+    from tensorplay.compiler.backends.stax.graph_passes.joint_graph import (
+        _make_tensor_meta,
+    )
+    from tensorplay.compiler.backends.stax.graph_passes.post_grad import (
+        _meta_with_shape,
+    )
+    from tensorplay.compiler.backends.stax.graph_passes.pad_mm import check_device
+
+    target_dev = tp.device("cuda:0") if _has_cuda() else tp.device("cpu")
+    mode = FakeTensorMode(target_dev)
+    real = tp.randn(2, 4, 8, dtype=tp.float32)
+    fake = mode.from_tensor(real)
+    assert is_fake_tensor(fake)
+    assert stand_in_device(fake) == target_dev
+
+    reshaped = _meta_with_shape(fake, (8, 8))
+    assert reshaped.is_meta
+    assert is_fake_tensor(reshaped)
+    assert stand_in_device(reshaped) == target_dev
+    assert tuple(reshaped.shape) == (8, 8)
+
+    cloned_meta = _make_tensor_meta(fake, (4, 16))
+    assert cloned_meta.is_meta
+    assert is_fake_tensor(cloned_meta)
+    assert stand_in_device(cloned_meta) == target_dev
+    assert tuple(cloned_meta.shape) == (4, 16)
+
+    assert check_device(reshaped, cloned_meta) is (target_dev.type == "cuda")
+
+
+@pytest.mark.skipif(not _has_cuda(), reason="CUDA required")
+def test_p2_12_stax_fast_launcher_and_linear_lowering():
+    """Stax lowers 3D linear to mm and uses native fast launch with exact grads."""
+    import tensorplay.nn.functional as F
+
+    tp.manual_seed(123)
+
+    class MiniConformerBlock(nn.Module):
+        def __init__(self, d=64):
+            super().__init__()
+            self.ln1 = nn.LayerNorm(d)
+            self.fc1 = nn.Linear(d, d * 2)
+            self.fc2 = nn.Linear(d * 2, d)
+            self.ln2 = nn.LayerNorm(d)
+            self.attn = nn.MultiheadAttention(d, 4, batch_first=True)
+            self.pw1 = nn.Conv1d(d, d * 2, 1)
+            self.dw = nn.Conv1d(d, d, 3, padding=1, groups=d, bias=False)
+            self.bn = nn.BatchNorm1d(d)
+            self.pw2 = nn.Conv1d(d, d, 1)
+
+        def forward(self, x):
+            x = x + 0.5 * self.fc2(F.silu(self.fc1(self.ln1(x))))
+            h = self.ln2(x)
+            a, _ = self.attn(h, h, h, need_weights=False)
+            x = x + a
+            c = F.glu(self.pw1(x.transpose(1, 2)), dim=1)
+            c = self.pw2(F.silu(self.bn(self.dw(c)))).transpose(1, 2)
+            return x + c
+
+    m_eager = MiniConformerBlock().to("cuda")
+    m_comp = copy.deepcopy(m_eager)
+    x1 = tp.randn(4, 12, 64, device="cuda", requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+
+    y_e = m_eager(x1)
+    y_e.sum().backward()
+
+    cm = tp.compile(m_comp)
+    y_c = cm(x2)
+    y_c.sum().backward()
+
+    assert float((y_e - y_c).abs().max().item()) < 1e-4
+    g1 = x1.grad.flatten()
+    g2 = x2.grad.flatten()
+    cos = float((g1 * g2).sum().item() / (g1.norm().item() * g2.norm().item() + 1e-12))
+    assert cos >= 0.99999
+    for (_, p1), (_, p2) in zip(m_eager.named_parameters(), m_comp.named_parameters()):
+        if p1.grad is None or float(p1.grad.norm().item()) < 1e-6:
+            continue
+        assert p2.grad is not None
+        a = p1.grad.flatten()
+        b = p2.grad.flatten()
+        pcos = float((a * b).sum().item() / (a.norm().item() * b.norm().item() + 1e-12))
+        assert pcos >= 0.99999
+

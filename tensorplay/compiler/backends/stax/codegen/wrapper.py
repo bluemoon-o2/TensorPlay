@@ -1703,14 +1703,16 @@ class PythonWrapperCodegen(CodeGen):
                 _as_strided = tp._C.as_strided
                 _device_cpu = tp.device("cpu")
                 _device_cuda = tp.device("cuda")
-                def empty_strided_cpu(size, stride, dtype, **kwargs):
-                    return _empty_strided(size, stride, dtype=dtype, device=_device_cpu, **kwargs)
-                empty_strided_cpu_pinned = lambda size, stride, dtype: _empty_strided(size, stride, dtype=dtype, device=_device_cpu, pin_memory=True)
-                def empty_strided_cuda(size, stride, dtype, **kwargs):
-                    return _empty_strided(size, stride, dtype=dtype, device=_device_cuda, **kwargs)
+                def empty_strided_cpu(size, stride, dtype, _es=_empty_strided, _dev=_device_cpu):
+                    return _es(size, stride, dtype=dtype, device=_dev)
+                def empty_strided_cpu_pinned(size, stride, dtype, _es=_empty_strided, _dev=_device_cpu):
+                    return _es(size, stride, dtype=dtype, device=_dev, pin_memory=True)
+                def empty_strided_cuda(size, stride, dtype, _es=_empty_strided, _dev=_device_cuda):
+                    return _es(size, stride, dtype=dtype, device=_dev)
                 empty_strided_xpu = lambda *args, **kwargs: tp.empty_strided(*args, device="xpu", **kwargs)
                 empty_strided_mtia = lambda *args, **kwargs: tp.empty_strided(*args, device="mtia", **kwargs)
-                reinterpret_tensor = lambda t, size, stride, offset: _as_strided(t, size, stride, t.storage_offset() + offset)
+                def reinterpret_tensor(t, size, stride, offset, _as=_as_strided):
+                    return _as(t, size, stride, t.storage_offset() + offset)
             """,
             strip=True,
         )
@@ -2072,10 +2074,12 @@ class PythonWrapperCodegen(CodeGen):
         call rather than on the shape that was wrong.
         """
 
-        self.imports.writeline(
-            "from tensorplay.compiler.backends.stax.runtime.alignment import "
-            "assert_size_stride_grouped"
-        )
+        if not getattr(self, "_imported_assert_size_stride_grouped", False):
+            self._imported_assert_size_stride_grouped = True
+            self.imports.writeline(
+                "from tensorplay.compiler.backends.stax.runtime.alignment import "
+                "assert_size_stride_grouped"
+            )
         self.writeline(GroupedAssertSizeStrideLine(self, asserts, op_name))
 
     def _codegen_assert_size_stride_grouped(
