@@ -162,6 +162,27 @@ class ValueRangeAnalysis(SymPyValueRangeAnalysis, DefaultHandler):
     def sub(cls, a, b):
         return cls.add(a, cls.neg(b))
 
+    @classmethod
+    def mod(cls, x, y):
+        x = ValueRanges.wrap(x)
+        y = ValueRanges.wrap(y)
+        infs = (int_oo, -int_oo, sympy.S.Infinity, sympy.S.NegativeInfinity)
+        if 0 in y:
+            return ValueRanges.unknown_int()
+        if x.lower in infs or x.upper in infs:
+            if y.is_singleton():
+                y_val = abs(y.lower)
+                if y_val in infs:
+                    return ValueRanges.unknown_int()
+                if x.upper < 0:
+                    return ValueRanges(-y_val + 1, 0)
+                if x.lower > 0:
+                    return ValueRanges(0, y_val - 1)
+                return ValueRanges(max(-y_val + 1, x.lower), min(y_val - 1, x.upper))
+            upper = cls.abs(y).upper - 1
+            return ValueRanges(-upper, upper)
+        return super().mod(x, y)
+
 
 class BoundVars:
     """What range each value of a loop body can take.

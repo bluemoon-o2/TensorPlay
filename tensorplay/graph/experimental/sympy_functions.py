@@ -2332,6 +2332,7 @@ class IntegerInfinity(sympy.core.numbers.Number, metaclass=sympy.core.singleton.
             return new
         return None
 
+    @sympy.core.decorators._sympifyit("other", NotImplemented)
     def __add__(self, other):
         if isinstance(other, sympy.Number) and sympy.core.parameters.global_parameters.evaluate:
             if other in (sympy.S.Infinity, sympy.S.NegativeInfinity):
@@ -2343,6 +2344,7 @@ class IntegerInfinity(sympy.core.numbers.Number, metaclass=sympy.core.singleton.
 
     __radd__ = __add__
 
+    @sympy.core.decorators._sympifyit("other", NotImplemented)
     def __sub__(self, other):
         if isinstance(other, sympy.Number) and sympy.core.parameters.global_parameters.evaluate:
             if other is sympy.S.Infinity:
@@ -2354,9 +2356,11 @@ class IntegerInfinity(sympy.core.numbers.Number, metaclass=sympy.core.singleton.
             return self
         return sympy.core.numbers.Number.__sub__(self, other)
 
+    @sympy.core.decorators._sympifyit("other", NotImplemented)
     def __rsub__(self, other):
         return (-self).__add__(other)
 
+    @sympy.core.decorators._sympifyit("other", NotImplemented)
     def __mul__(self, other):
         if isinstance(other, sympy.Number) and sympy.core.parameters.global_parameters.evaluate:
             if other.is_zero or other is sympy.S.NaN:
@@ -2368,6 +2372,7 @@ class IntegerInfinity(sympy.core.numbers.Number, metaclass=sympy.core.singleton.
 
     __rmul__ = __mul__
 
+    @sympy.core.decorators._sympifyit("other", NotImplemented)
     def __truediv__(self, other):
         if isinstance(other, sympy.Number) and sympy.core.parameters.global_parameters.evaluate:
             if other in (
@@ -2453,20 +2458,11 @@ class IntegerInfinity(sympy.core.numbers.Number, metaclass=sympy.core.singleton.
         else:
             return sympy.false
 
+    @sympy.core.decorators._sympifyit("other", NotImplemented)
     def __mod__(self, other):
         if not isinstance(other, sympy.Expr):
             return NotImplemented
-        if other is sympy.S.Infinity:
-            return sympy.S.NaN
-        if other is sympy.S.NegativeInfinity:
-            return sympy.S.NaN
-        if other is _INT_OO:
-            return sympy.S.NaN
-        if other is _NEG_INT_OO:
-            return sympy.S.NaN
-        if other is sympy.S.NaN:
-            return other
-        return sympy.core.numbers.Number.__mod__(self, other)
+        return sympy.S.NaN
 
     __rmod__ = __mod__
 
@@ -2506,6 +2502,7 @@ class NegativeIntegerInfinity(sympy.core.numbers.Number, metaclass=sympy.core.si
     def _as_mpf_val(self, prec):
         return sympy.Float("-inf")._as_mpf_val(prec)
 
+    @sympy.core.decorators._sympifyit("other", NotImplemented)
     def __add__(self, other):
         if isinstance(other, sympy.Number) and sympy.core.parameters.global_parameters.evaluate:
             if other is sympy.S.NegativeInfinity:
@@ -2517,6 +2514,7 @@ class NegativeIntegerInfinity(sympy.core.numbers.Number, metaclass=sympy.core.si
 
     __radd__ = __add__
 
+    @sympy.core.decorators._sympifyit("other", NotImplemented)
     def __sub__(self, other):
         if isinstance(other, sympy.Number) and sympy.core.parameters.global_parameters.evaluate:
             if other is sympy.S.NegativeInfinity:
@@ -2528,20 +2526,23 @@ class NegativeIntegerInfinity(sympy.core.numbers.Number, metaclass=sympy.core.si
             return self
         return sympy.core.numbers.Number.__sub__(self, other)
 
+    @sympy.core.decorators._sympifyit("other", NotImplemented)
     def __rsub__(self, other):
         return (-self).__add__(other)
 
+    @sympy.core.decorators._sympifyit("other", NotImplemented)
     def __mul__(self, other):
         if isinstance(other, sympy.Number) and sympy.core.parameters.global_parameters.evaluate:
             if other.is_zero or other is sympy.S.NaN:
                 return sympy.S.NaN
-            if other.is_extended_negative:
+            if other.is_extended_positive:
                 return self
             return _INT_OO
         return sympy.core.numbers.Number.__mul__(self, other)
 
     __rmul__ = __mul__
 
+    @sympy.core.decorators._sympifyit("other", NotImplemented)
     def __truediv__(self, other):
         if isinstance(other, sympy.Number) and sympy.core.parameters.global_parameters.evaluate:
             if other in (
@@ -2552,7 +2553,7 @@ class NegativeIntegerInfinity(sympy.core.numbers.Number, metaclass=sympy.core.si
                 sympy.S.NaN,
             ):
                 return sympy.S.NaN
-            if other.is_extended_nonpositive:
+            if other.is_extended_nonnegative:
                 return self
             return sympy.S.Infinity
         return sympy.core.numbers.Number.__truediv__(self, other)
@@ -2621,11 +2622,19 @@ class NegativeIntegerInfinity(sympy.core.numbers.Number, metaclass=sympy.core.si
 
     def __le__(self, other):
         if other is sympy.S.NegativeInfinity:
-            return sympy.true
+            return sympy.false
         elif other is _NEG_INT_OO:
             return sympy.true
         else:
-            return sympy.false
+            return sympy.true
+
+    @sympy.core.decorators._sympifyit("other", NotImplemented)
+    def __mod__(self, other):
+        if not isinstance(other, sympy.Expr):
+            return NotImplemented
+        return sympy.S.NaN
+
+    __rmod__ = __mod__
 
     def floor(self):
         return self

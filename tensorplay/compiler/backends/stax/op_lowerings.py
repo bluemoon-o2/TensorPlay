@@ -41,6 +41,7 @@ from .utils import (
     is_view,
     parallel_num_threads,
     register_op_dtype_propagation_rules,
+    sympy_product,
 )
 
 from tensorplay.primitives.common import (
@@ -1295,6 +1296,11 @@ def register_pointwise_numeric(*names: str):
 def target_name(target) -> str:
     if target is operator.getitem:
         return "getitem"
+    mod = getattr(target, "__module__", None)
+    if isinstance(mod, str) and mod.endswith(".cutedsl.kernels._extern"):
+        name = getattr(target, "__name__", None)
+        if name:
+            return f"_extern.{name}"
     return str(getattr(target, "__name__", target))
 
 
@@ -3046,6 +3052,8 @@ def lower_chunk(x, chunks, dim=0):
 
 @register("split.Tensor", "split.default", "unsafe_split.Tensor")
 def lower_split(x, split_size, dim=0):
+    if isinstance(split_size, (list, tuple)):
+        return lower_split_with_sizes(x, split_size, dim=dim)
     size = list(x.get_size())
     dim = normalize_dim(dim, len(size))
     step = int(split_size)
@@ -5196,7 +5204,7 @@ def lower_linear(x, weight, bias=None):
     ):
         from .templates.mm import tuned_mm
 
-        rows = prod(x_size[:-1])
+        rows = sympy_product(x_size[:-1])
         k = x_size[-1]
         n = w_size[0]
         x_box = _as_box(x)
@@ -10100,7 +10108,78 @@ def _rms_norm_extern_lowering(x, weight, eps, out_dtype=None):
     return _row_kernel("rms_norm", x, weight, eps)
 
 
-LOWERINGS["rms_norm"] = _rms_norm_extern_lowering
+LOWERINGS["_extern.rms_norm"] = _rms_norm_extern_lowering
+
+
+_fallback_rms_norm = fallback_handler(
+    tp_ops.rms_norm.default, add_to_fallback_set=False
+)
+
+
+@register("rms_norm.default", "rms_norm")
+def lower_rms_norm(x, normalized_shape, weight=None, eps=None):
+    """Root mean square normalization over trailing axes."""
+
+    shape = (
+        list(normalized_shape)
+        if isinstance(normalized_shape, (list, tuple))
+        else [normalized_shape]
+    )
+    size = [sympy.sympify(extent) for extent in x.get_size()]
+    if (
+        not shape
+        or len(shape) > len(size)
+        or any(
+            isinstance(extent, (int, sympy.Integer)) and int(extent) == 0
+            for extent in size
+        )
+    ):
+        return _fallback_rms_norm(x, normalized_shape, weight, eps)
+    inner = size[-len(shape) :]
+    if any(
+        not (isinstance(extent, (int, sympy.Integer)) and int(extent) > 0)
+        for extent in inner
+    ):
+        return _fallback_rms_norm(x, normalized_shape, weight, eps)
+    view = _RowView(size, len(shape))
+    device = x.get_device()
+    in_dtype = x.get_dtype()
+    acc = _accumulation_dtype(in_dtype)
+    eps_val = float(tp.finfo(acc).eps) if eps is None else float(eps)
+    x_l = x.make_loader()
+
+    def sq_element(row, col):
+        val = ops.to_dtype(x_l(view.full(row, col)), acc)
+        return ops.mul(val, val)
+
+    sq_sum = _reduce_rows(device, acc, view.rows, view.cols, sq_element, "sum")
+    sq_sum_l = sq_sum.make_loader()
+    rstd = Pointwise.create(
+        device=device,
+        dtype=acc,
+        inner_fn=lambda index: ops.rsqrt(
+            ops.add(
+                ops.truediv(sq_sum_l(index), ops.constant(float(view.cols), acc)),
+                ops.constant(eps_val, acc),
+            )
+        ),
+        ranges=[view.rows],
+    )
+    rstd.realize()
+    rstd_l = rstd.make_loader()
+    w_l = weight.make_loader() if _given(weight) else None
+
+    def out_fn(index):
+        row = [view.row_of(index)]
+        v = ops.mul(ops.to_dtype(x_l(index), acc), rstd_l(row))
+        if w_l is not None:
+            inner_idx = list(index[view.axis :])
+            v = ops.mul(v, ops.to_dtype(w_l(inner_idx), acc))
+        return ops.to_dtype(v, in_dtype)
+
+    return Pointwise.create(
+        device=device, dtype=in_dtype, inner_fn=out_fn, ranges=size
+    )
 
 
 def _add_rms_norm_lowering(a, b, weight, eps, out_dtype=None):
@@ -10109,6 +10188,7 @@ def _add_rms_norm_lowering(a, b, weight, eps, out_dtype=None):
     return _row_kernel("add_rms_norm", a, b, weight, eps)
 
 
+LOWERINGS["_extern.add_rms_norm"] = _add_rms_norm_lowering
 LOWERINGS["add_rms_norm"] = _add_rms_norm_lowering
 
 
@@ -10116,6 +10196,7 @@ def _add_rms_norm_backward_lowering(grad_out, d_res, x, weight, rstd):
     return _row_kernel("add_rms_norm_backward", grad_out, d_res, x, weight, rstd)
 
 
+LOWERINGS["_extern.add_rms_norm_backward"] = _add_rms_norm_backward_lowering
 LOWERINGS["add_rms_norm_backward"] = _add_rms_norm_backward_lowering
 
 
@@ -10129,7 +10210,9 @@ def _cross_entropy_backward_lowering(x, target, lse, dloss, ignore_index=-100, d
     return _row_kernel("cross_entropy_backward", x, target, lse, dloss, ignore_index)
 
 
+LOWERINGS["_extern.cross_entropy_forward"] = _cross_entropy_forward_lowering
 LOWERINGS["cross_entropy_forward"] = _cross_entropy_forward_lowering
+LOWERINGS["_extern.cross_entropy_backward"] = _cross_entropy_backward_lowering
 LOWERINGS["cross_entropy_backward"] = _cross_entropy_backward_lowering
 
 
@@ -10137,6 +10220,7 @@ def _sdpa_backward_qkv_lowering(grad_out, q, k, v, out, lse, is_causal, impl):
     return _row_kernel("sdpa_backward_qkv", grad_out, q, k, v, out, lse, is_causal, impl)
 
 
+LOWERINGS["_extern.sdpa_backward_qkv"] = _sdpa_backward_qkv_lowering
 LOWERINGS["sdpa_backward_qkv"] = _sdpa_backward_qkv_lowering
 
 #: A histogram whose edges are given rather than counted is a different
@@ -11124,7 +11208,7 @@ def lower_gather(x, dim, index, sparse_grad=False):
     """Each element read from ``x`` at the position ``index`` holds along
     ``dim``, the others in place."""
 
-    if V.graph.sizevars.statically_known_equals(prod(index.get_size()), 0):
+    if V.graph.sizevars.statically_known_equals(sympy_product(index.get_size()), 0):
         return new_empty(x, index.get_size())
     size = list(x.get_size())
     scalar = len(size) == 0

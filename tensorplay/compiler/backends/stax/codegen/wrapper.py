@@ -4445,12 +4445,12 @@ class PythonWrapperCodegen(CodeGen):
             for n, t in opaque_types.items():
                 V.graph.opaque_value_type_classes[n] = t
             return obj_repr
-        elif isinstance(s, tp.device) and _coor_enabled() and s.index is not None:
-            # compile-on-one-rank: repr() of an indexed device would bake this rank's
-            # index into the wrapper (e.g. a fallback's device= arg renders as
-            # device(type='cuda', index=0)), which the "cuda:N" checks do not catch.
-            # Emit the bare type so the value follows the enclosing runtime device guard.
-            return repr(tp.device(s.type))
+        elif isinstance(s, tp.device):
+            if _coor_enabled() and s.index is not None:
+                # compile-on-one-rank: emit the bare type so the value follows
+                # the enclosing runtime device guard rather than baking a rank index.
+                return f"tp.device({s.type!r})"
+            return f"tp.device({str(s)!r})"
         else:
             return repr(s)
 

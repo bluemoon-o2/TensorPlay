@@ -417,6 +417,12 @@ class CppWrapperModule:
 
         return list(self._view_meta)
 
+    @property
+    def view_meta(self) -> dict[str, tuple[str, tuple[Any, ...], tuple[Any, ...], Any, Any]]:
+        """Base buffer, shape, stride, offset and dtype recorded for every view."""
+
+        return dict(self._view_meta)
+
     def _layout_arrays(self, sizes, strides) -> tuple[Any, Any]:
         key = (tuple(sizes), tuple(strides))
         found = self._layout_cache.get(key)

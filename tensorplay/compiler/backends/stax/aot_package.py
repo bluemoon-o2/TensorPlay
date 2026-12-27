@@ -41,6 +41,7 @@ runtime in ``libp10``.
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import hashlib
 import json
@@ -139,6 +140,10 @@ class PackageSlot:
     nbytes: int = 0
     sym_shape: tuple[str, ...] = ()
     sym_stride: tuple[str, ...] = ()
+    base_shape: tuple[int, ...] = ()
+    storage_offset: int = 0
+    base_slot: int = -1
+    view_byte_offset: int = 0
 
     @property
     def is_dynamic(self) -> bool:
@@ -225,6 +230,10 @@ class PackageSpec:
                 entry_dict["sym_shape"] = list(slot.sym_shape)
             if slot.sym_stride:
                 entry_dict["sym_stride"] = list(slot.sym_stride)
+            if slot.base_shape:
+                entry_dict["base_shape"] = list(slot.base_shape)
+            if slot.storage_offset:
+                entry_dict["storage_offset"] = int(slot.storage_offset)
             slots_payload.append(entry_dict)
         payload: dict[str, Any] = {
             "format": PACKAGE_FORMAT,
@@ -292,6 +301,8 @@ class PackageSpec:
                     nbytes=int(entry.get("nbytes", 0)),
                     sym_shape=tuple(str(s) for s in entry.get("sym_shape", ())),
                     sym_stride=tuple(str(s) for s in entry.get("sym_stride", ())),
+                    base_shape=tuple(int(s) for s in entry.get("base_shape", ())),
+                    storage_offset=int(entry.get("storage_offset", 0)),
                 )
             )
         slots.sort(key=lambda slot: slot.index)
@@ -364,6 +375,9 @@ struct Slot {{
     // Where this slot's bytes sit in weights.bin, for a constant.
     int64_t offset;
     int64_t nbytes;
+    // When >= 0, this slot aliases table[base_slot].data + view_byte_offset.
+    int base_slot;
+    int64_t view_byte_offset;
 }};
 
 struct TritonKernel {{
@@ -583,7 +597,8 @@ def _emit_metadata_header(spec: PackageSpec) -> str:
             f"    {{{_cpp_string(slot.name)}, {_ROLE_CODES[slot.role]}, "
             f"{len(slot.shape)}, {slot.dtype_code}, {slot.itemsize}, "
             f"{dev_code}, {shape_name}, {stride_name}, "
-            f"{int(slot.offset)}, {int(slot.nbytes)}}}"
+            f"{int(slot.offset)}, {int(slot.nbytes)}, "
+            f"{int(slot.base_slot)}, {int(slot.view_byte_offset)}}}"
         )
         sym_shape = slot.sym_shape if len(slot.sym_shape) == len(slot.shape) else tuple(str(int(s)) for s in slot.shape)
         sym_stride = slot.sym_stride if len(slot.sym_stride) == len(slot.stride) else tuple(str(int(s)) for s in slot.stride)
@@ -642,6 +657,8 @@ def _emit_metadata_header(spec: PackageSpec) -> str:
 
     counts = {role: 0 for role in _ROLE_CODES}
     for slot in spec.slots:
+        if slot.role == ROLE_INTERMEDIATE and slot.base_slot >= 0:
+            continue
         counts[slot.role] += 1
     out_indices_str = ", ".join(str(idx) for idx in output_slot_indices) if output_slot_indices else "0"
     return _HEADER_TEMPLATE.format(
@@ -997,7 +1014,7 @@ bool prepare_locked() {
         if (aoti::kNumSizevars == 0) {
             int index = 0;
             for (int i = 0; i < aoti::kNumSlots; ++i) {
-                if (kSlots[i].role != aoti::kIntermediate) {
+                if (kSlots[i].role != aoti::kIntermediate || kSlots[i].base_slot >= 0) {
                     continue;
                 }
                 if (!ensure_scratch_buffer_locked(index, kSlots[i], kSlots[i].sizes)) {
@@ -1139,6 +1156,9 @@ extern "C" int aoti_entry_on_stream(const void* const* inputs,
     int scratch_index = 0;
     for (int i = 0; i < aoti::kNumSlots; ++i) {
         table[i].device_index = (kSlots[i].device == 1) ? dev_idx : -1;
+        if (kSlots[i].base_slot >= 0) {
+            continue;
+        }
         void* data = nullptr;
         switch (kSlots[i].role) {
             case aoti::kInput:
@@ -1165,6 +1185,18 @@ extern "C" int aoti_entry_on_stream(const void* const* inputs,
             return 3;
         }
         table[i].data = data;
+    }
+    for (int i = 0; i < aoti::kNumSlots; ++i) {
+        if (kSlots[i].base_slot < 0) {
+            continue;
+        }
+        void* base_data = table[kSlots[i].base_slot].data;
+        if (base_data == nullptr) {
+            std::fprintf(stderr, "aoti: view slot %s base slot %d has no buffer\\n",
+                         kSlots[i].name, kSlots[i].base_slot);
+            return 3;
+        }
+        table[i].data = static_cast<char*>(base_data) + kSlots[i].view_byte_offset;
     }
 
     if (aoti::kNumIntermediates == 0) {
@@ -1225,6 +1257,149 @@ def _apply_const_subs(expr: Any, subs_by_name: dict[str, int]) -> sympy.Expr:
     return s.subs(repl) if repl else s
 
 
+def _is_contiguous_layout(
+    shape: Sequence[int], stride: Sequence[int]
+) -> bool:
+    """Whether ``stride`` is row-major contiguous for ``shape``."""
+
+    if len(shape) != len(stride):
+        return False
+    expected = 1
+    for dim, step in zip(reversed(shape), reversed(stride)):
+        if int(dim) != 1 and int(step) != expected:
+            return False
+        expected *= int(dim)
+    return True
+
+
+def _resolve_constant_view(
+    module: CppWrapperModule,
+    name: str,
+    constant_names: set[str],
+    constants_by_name: dict[str, Any],
+    subs: dict[str, int],
+) -> Optional[
+    tuple[str, tuple[int, ...], tuple[int, ...], int, int, Any, Any, tuple[int, ...]]
+]:
+    """Resolve a view slot that sits on a baked constant buffer.
+
+    Returns ``(root_base, shape, stride, byte_offset, nbytes, dtype, device,
+    base_shape)`` when ``name`` is a static view of a constant (and not a graph
+    output), or ``None`` otherwise.
+    """
+
+    if name in module.output_names:
+        return None
+    view_meta = module.view_meta
+    if name not in view_meta:
+        return None
+
+    first = view_meta[name]
+    _, raw_size, raw_stride, _, final_dtype = first
+    if isinstance(raw_size, int):
+        raw_size = (raw_size,)
+    if isinstance(raw_stride, int):
+        raw_stride = (raw_stride,)
+
+    size_ints: list[int] = []
+    for dim_expr in raw_size:
+        resolved = _apply_const_subs(dim_expr, subs)
+        if not resolved.is_Integer or int(resolved) < 0:
+            return None
+        size_ints.append(int(resolved))
+
+    stride_ints: list[int] = []
+    for stride_expr in raw_stride:
+        resolved = _apply_const_subs(stride_expr, subs)
+        if not resolved.is_Integer or int(resolved) < 0:
+            return None
+        stride_ints.append(int(resolved))
+
+    total_byte_offset = 0
+    cur = name
+    seen: set[str] = set()
+    while cur in view_meta:
+        if cur in seen:
+            return None
+        seen.add(cur)
+        base, _, _, off_expr, step_dtype = view_meta[cur]
+        resolved_off = _apply_const_subs(off_expr, subs)
+        if not resolved_off.is_Integer or int(resolved_off) < 0:
+            return None
+        total_byte_offset += int(resolved_off) * int(tp.dtype(int(step_dtype)).itemsize)
+        cur = base
+
+    root_base = cur
+    if root_base not in constant_names:
+        return None
+    base_value = constants_by_name.get(root_base)
+    if base_value is None:
+        return None
+
+    base_meta = module.buffer_meta.get(root_base)
+    device = base_meta[3] if base_meta is not None else base_value.device
+    base_shape = tuple(int(d) for d in base_value.shape)
+    base_total_bytes = int(base_value.numel()) * int(base_value.dtype.itemsize)
+    final_itemsize = int(tp.dtype(int(final_dtype)).itemsize)
+
+    if any(s == 0 for s in size_ints):
+        view_nbytes = 0
+    else:
+        max_elem = 0
+        for s, st in zip(size_ints, stride_ints):
+            max_elem += (s - 1) * st
+        view_nbytes = (max_elem + 1) * final_itemsize
+
+    if total_byte_offset < 0 or total_byte_offset + view_nbytes > base_total_bytes:
+        return None
+
+    return (
+        root_base,
+        tuple(size_ints),
+        tuple(stride_ints),
+        total_byte_offset,
+        view_nbytes,
+        final_dtype,
+        device,
+        base_shape,
+    )
+
+
+def _resolve_view_chain(
+    view_meta: dict[str, tuple[str, tuple[Any, ...], tuple[Any, ...], Any, Any]],
+    name: str,
+    subs: dict[str, int],
+) -> Optional[tuple[str, tuple[Any, ...], tuple[Any, ...], int, Any]]:
+    """Walk ``view_meta`` from ``name`` to its root base buffer.
+
+    Returns ``(root_base, raw_size, raw_stride, total_byte_offset, final_dtype)``
+    when the offset resolves to a static non-negative integer, or ``None``.
+    """
+
+    if name not in view_meta:
+        return None
+    _, raw_size, raw_stride, _, final_dtype = view_meta[name]
+    if isinstance(raw_size, int):
+        raw_size = (raw_size,)
+    if isinstance(raw_stride, int):
+        raw_stride = (raw_stride,)
+
+    total_byte_offset = 0
+    cur = name
+    seen: set[str] = set()
+    while cur in view_meta:
+        if cur in seen:
+            return None
+        seen.add(cur)
+        base, _, _, off_expr, step_dtype = view_meta[cur]
+        resolved_off = _apply_const_subs(off_expr, subs)
+        if not resolved_off.is_Integer or int(resolved_off) < 0:
+            return None
+        total_byte_offset += int(resolved_off) * int(tp.dtype(int(step_dtype)).itemsize)
+        cur = base
+    return cur, tuple(raw_size), tuple(raw_stride), total_byte_offset, final_dtype
+
+
 def _slot_table(
     module: CppWrapperModule,
     constants: Sequence[Any],
@@ -1241,7 +1416,10 @@ def _slot_table(
     subs = const_subs if const_subs is not None else _extract_const_symbol_subs(module, constants)
     input_names = list(module.graph_input_names)
     constant_names = set(input_names[: len(constants)])
+    user_input_names = set(input_names[len(constants) :])
+    constants_by_name = dict(zip(input_names[: len(constants)], constants))
     names_by_index = {index: name for name, index in module.tensor_index.items()}
+    view_meta = module.view_meta
 
     ordered_syms: list[str] = []
     seen_syms: set[str] = set()
@@ -1254,41 +1432,13 @@ def _slot_table(
                 seen_syms.add(fname)
                 ordered_syms.append(fname)
 
-    # First collect expressions expected by the generated wrapper's `call_stream`.
-    kernel_sv_exprs: list[str] = []
-    for sym_key, _sv_idx in sorted(
-        module.wrapper_code.sizevar_index.items(), key=lambda item: item[1]
-    ):
-        resolved = _apply_const_subs(sym_key, subs)
-        _collect_syms(resolved)
-        kernel_sv_exprs.append(str(resolved))
-
-    slots: list[PackageSlot] = []
-    for index in range(module.num_tensors):
-        name = names_by_index.get(index)
-        if name is None:
-            raise PackageError(
-                f"buffer {index} has no name; the generated wrapper would "
-                "read a slot nothing describes"
-            )
-        meta = module.buffer_meta.get(name)
-        if meta is None:
-            if name in module.view_names:
-                raise PackageError(
-                    f"buffer {name!r} is a view of another buffer; a "
-                    "package lays out storage of its own and cannot "
-                    "describe one"
-                )
-            raise PackageError(
-                f"buffer {name!r} has no recorded shape; the package could "
-                "not describe it"
-            )
-        raw_shape, raw_stride, dtype, device = meta
+    def _resolve_shape_stride(
+        raw_shape: Any, raw_stride: Any
+    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[str, ...], tuple[str, ...]]:
         if isinstance(raw_shape, int):
             raw_shape = (raw_shape,)
         if isinstance(raw_stride, int):
             raw_stride = (raw_stride,)
-
         static_shape: list[int] = []
         sym_shape_list: list[str] = []
         has_dynamic = False
@@ -1317,13 +1467,204 @@ def _slot_table(
                 _collect_syms(resolved)
                 static_stride.append(-1)
                 sym_stride_list.append(str(resolved))
+        return (
+            tuple(static_shape),
+            tuple(static_stride),
+            tuple(sym_shape_list) if has_dynamic else (),
+            tuple(sym_stride_list) if has_dynamic else (),
+        )
 
+    # First collect expressions expected by the generated wrapper's `call_stream`.
+    kernel_sv_exprs: list[str] = []
+    for sym_key, _sv_idx in sorted(
+        module.wrapper_code.sizevar_index.items(), key=lambda item: item[1]
+    ):
+        resolved = _apply_const_subs(sym_key, subs)
+        _collect_syms(resolved)
+        kernel_sv_exprs.append(str(resolved))
+
+    # Track zero-offset contiguous output reshape views so the underlying
+    # intermediate writes directly into the caller-owned output buffer.
+    output_reshape_owner: dict[str, int] = {}
+    output_view_slots: dict[str, tuple[str, tuple[Any, ...], tuple[Any, ...], Any, Any]] = {}
+    for out_name in module.output_names:
+        if out_name not in view_meta or out_name not in module.tensor_index:
+            continue
+        chain = _resolve_view_chain(view_meta, out_name, subs)
+        if chain is None:
+            continue
+        root_base, raw_size, raw_stride, byte_offset, final_dtype = chain
+        if (
+            byte_offset != 0
+            or root_base in input_names
+            or root_base in module.output_names
+            or root_base not in module.tensor_index
+            or root_base in output_reshape_owner
+        ):
+            continue
+        base_meta = module.buffer_meta.get(root_base)
+        if base_meta is None:
+            continue
+        base_raw_shape, base_raw_stride, base_dtype, base_device = base_meta
+        if int(base_dtype) != int(final_dtype):
+            continue
+        v_shape, v_stride, _, _ = _resolve_shape_stride(raw_size, raw_stride)
+        b_shape, b_stride, _, _ = _resolve_shape_stride(base_raw_shape, base_raw_stride)
+        if (
+            any(d < 0 for d in v_shape)
+            or any(d < 0 for d in b_shape)
+            or not _is_contiguous_layout(v_shape, v_stride)
+            or not _is_contiguous_layout(b_shape, b_stride)
+        ):
+            continue
+        v_numel = 1
+        for d in v_shape:
+            v_numel *= d
+        b_numel = 1
+        for d in b_shape:
+            b_numel *= d
+        if v_numel != b_numel:
+            continue
+        output_reshape_owner[root_base] = module.tensor_index[out_name]
+        output_view_slots[out_name] = (root_base, raw_size, raw_stride, final_dtype, base_device)
+
+    # Extra user-input slots appended after `module.num_tensors` when a user
+    # input is only referenced through an internal view.
+    extra_input_slots: dict[str, int] = {}
+    next_extra_index = module.num_tensors
+
+    def _ensure_user_input_slot(base_name: str) -> Optional[int]:
+        nonlocal next_extra_index
+        if base_name in module.tensor_index:
+            return module.tensor_index[base_name]
+        if base_name in extra_input_slots:
+            return extra_input_slots[base_name]
+        if base_name in user_input_names and base_name in module.buffer_meta:
+            idx = next_extra_index
+            next_extra_index += 1
+            extra_input_slots[base_name] = idx
+            return idx
+        return None
+
+    slots: list[PackageSlot] = []
+    for index in range(module.num_tensors):
+        name = names_by_index.get(index)
+        if name is None:
+            raise PackageError(
+                f"buffer {index} has no name; the generated wrapper would "
+                "read a slot nothing describes"
+            )
+        meta = module.buffer_meta.get(name)
+        if meta is None:
+            if name in module.view_names:
+                resolved_view = _resolve_constant_view(
+                    module, name, constant_names, constants_by_name, subs
+                )
+                if resolved_view is not None:
+                    (
+                        _root_base,
+                        view_shape,
+                        view_stride,
+                        byte_offset,
+                        view_nbytes,
+                        view_dtype,
+                        view_device,
+                        base_shape,
+                    ) = resolved_view
+                    slots.append(
+                        PackageSlot(
+                            index=index,
+                            name=str(name),
+                            role=ROLE_CONSTANT,
+                            shape=view_shape,
+                            stride=view_stride,
+                            dtype=str(view_dtype),
+                            dtype_code=int(view_dtype),
+                            itemsize=int(tp.dtype(int(view_dtype)).itemsize),
+                            device=_normalize_device_type(view_device),
+                            nbytes=view_nbytes,
+                            base_shape=base_shape,
+                            storage_offset=byte_offset,
+                        )
+                    )
+                    continue
+                if name in output_view_slots:
+                    _root_base, raw_size, raw_stride, view_dtype, view_device = output_view_slots[name]
+                    v_shape, v_stride, v_sym_shape, v_sym_stride = _resolve_shape_stride(
+                        raw_size, raw_stride
+                    )
+                    slots.append(
+                        PackageSlot(
+                            index=index,
+                            name=str(name),
+                            role=ROLE_OUTPUT,
+                            shape=v_shape,
+                            stride=v_stride,
+                            dtype=str(view_dtype),
+                            dtype_code=int(view_dtype),
+                            itemsize=int(tp.dtype(int(view_dtype)).itemsize),
+                            device=_normalize_device_type(view_device),
+                            sym_shape=v_sym_shape,
+                            sym_stride=v_sym_stride,
+                        )
+                    )
+                    continue
+                if name not in module.output_names:
+                    chain = _resolve_view_chain(view_meta, name, subs)
+                    if chain is not None:
+                        root_base, raw_size, raw_stride, byte_offset, view_dtype = chain
+                        base_slot_idx = output_reshape_owner.get(root_base)
+                        if base_slot_idx is None:
+                            base_slot_idx = module.tensor_index.get(root_base)
+                        if base_slot_idx is None:
+                            base_slot_idx = _ensure_user_input_slot(root_base)
+                        base_meta = module.buffer_meta.get(root_base)
+                        if base_slot_idx is not None and base_meta is not None:
+                            v_shape, v_stride, v_sym_shape, v_sym_stride = _resolve_shape_stride(
+                                raw_size, raw_stride
+                            )
+                            slots.append(
+                                PackageSlot(
+                                    index=index,
+                                    name=str(name),
+                                    role=ROLE_INTERMEDIATE,
+                                    shape=v_shape,
+                                    stride=v_stride,
+                                    dtype=str(view_dtype),
+                                    dtype_code=int(view_dtype),
+                                    itemsize=int(tp.dtype(int(view_dtype)).itemsize),
+                                    device=_normalize_device_type(base_meta[3]),
+                                    sym_shape=v_sym_shape,
+                                    sym_stride=v_sym_stride,
+                                    base_slot=base_slot_idx,
+                                    view_byte_offset=byte_offset,
+                                )
+                            )
+                            continue
+                raise PackageError(
+                    f"buffer {name!r} is a view of another buffer; a "
+                    "package lays out storage of its own and cannot "
+                    "describe one"
+                )
+            raise PackageError(
+                f"buffer {name!r} has no recorded shape; the package could "
+                "not describe it"
+            )
+        raw_shape, raw_stride, dtype, device = meta
+        static_shape, static_stride, sym_shape, sym_stride = _resolve_shape_stride(
+            raw_shape, raw_stride
+        )
+
+        base_slot = -1
         if name in constant_names:
             role = ROLE_CONSTANT
         elif name in input_names:
             role = ROLE_INPUT
         elif name in module.output_names:
             role = ROLE_OUTPUT
+        elif name in output_reshape_owner:
+            role = ROLE_INTERMEDIATE
+            base_slot = output_reshape_owner[name]
         else:
             role = ROLE_INTERMEDIATE
         slots.append(
@@ -1331,14 +1672,36 @@ def _slot_table(
                 index=index,
                 name=str(name),
                 role=role,
-                shape=tuple(static_shape),
-                stride=tuple(static_stride),
+                shape=static_shape,
+                stride=static_stride,
                 dtype=str(dtype),
                 dtype_code=int(dtype),
                 itemsize=int(tp.dtype(int(dtype)).itemsize),
                 device=_normalize_device_type(device),
-                sym_shape=tuple(sym_shape_list) if has_dynamic else (),
-                sym_stride=tuple(sym_stride_list) if has_dynamic else (),
+                sym_shape=sym_shape,
+                sym_stride=sym_stride,
+                base_slot=base_slot,
+            )
+        )
+
+    for base_name, extra_idx in sorted(extra_input_slots.items(), key=lambda kv: kv[1]):
+        raw_shape, raw_stride, dtype, device = module.buffer_meta[base_name]
+        static_shape, static_stride, sym_shape, sym_stride = _resolve_shape_stride(
+            raw_shape, raw_stride
+        )
+        slots.append(
+            PackageSlot(
+                index=extra_idx,
+                name=str(base_name),
+                role=ROLE_INPUT,
+                shape=static_shape,
+                stride=static_stride,
+                dtype=str(dtype),
+                dtype_code=int(dtype),
+                itemsize=int(tp.dtype(int(dtype)).itemsize),
+                device=_normalize_device_type(device),
+                sym_shape=sym_shape,
+                sym_stride=sym_stride,
             )
         )
     return tuple(slots), tuple(ordered_syms), tuple(kernel_sv_exprs)
@@ -1351,23 +1714,56 @@ def _slots_and_weights(
 
     Constants arrive contiguous (the builder makes them so) and device
     constants are copied to host bytes before baking into ``weights.bin``.
+    Constant views (such as transposed linear weights) reference the raw
+    byte span of their base constant buffer so the runtime binds the exact
+    strided view without copying or altering layout.
     """
 
-    slots, sizevar_names, kernel_sizevar_exprs = _slot_table(module, constants)
-    values = dict(zip(module.graph_input_names, constants))
-    constant_names = [slot.name for slot in slots if slot.role == ROLE_CONSTANT]
-    blob = bytearray()
-    offsets: dict[str, tuple[int, int]] = {}
-    for name in constant_names:
-        value = values.get(name)
+    subs = _extract_const_symbol_subs(module, constants)
+    slots, sizevar_names, kernel_sizevar_exprs = _slot_table(
+        module, constants, const_subs=subs
+    )
+    input_names = list(module.graph_input_names)
+    constant_names_set = set(input_names[: len(constants)])
+    values = dict(zip(input_names[: len(constants)], constants))
+    input_order = {name: pos for pos, name in enumerate(input_names[: len(constants)])}
+
+    # Resolve each constant slot to (root_base_name, byte_offset, nbytes).
+    slot_sources: dict[str, tuple[str, int, int]] = {}
+    for slot in slots:
+        if slot.role != ROLE_CONSTANT:
+            continue
+        if slot.name in values:
+            val = values[slot.name]
+            nbytes = int(val.numel()) * int(val.dtype.itemsize)
+            slot_sources[slot.name] = (slot.name, 0, nbytes)
+            continue
+        resolved_view = _resolve_constant_view(
+            module, slot.name, constant_names_set, values, subs
+        )
+        if resolved_view is None:
+            raise PackageError(
+                f"constant {slot.name!r} has no value; the region read more "
+                "buffers than it was given"
+            )
+        root_base, _, _, byte_offset, view_nbytes, _, _, _ = resolved_view
+        slot_sources[slot.name] = (root_base, byte_offset, view_nbytes)
+
+    host_cache: dict[str, Any] = {}
+
+    def _host_contiguous(base_name: str) -> Any:
+        cached = host_cache.get(base_name)
+        if cached is not None:
+            return cached
+        value = values.get(base_name)
         if value is None:
             raise PackageError(
-                f"constant {name!r} has no value; the region read more "
+                f"constant {base_name!r} has no value; the region read more "
                 "buffers than it was given"
             )
         if not value.is_contiguous():
             raise PackageError(
-                f"constant {name!r} is a view; a package can only bake a "
+                f"constant {base_name!r} is a view; a package can only bake a "
                 "buffer of its own"
             )
         host_value = value.detach()
@@ -1375,10 +1771,37 @@ def _slots_and_weights(
             host_value = host_value.cpu()
         if not host_value.is_contiguous():
             host_value = host_value.contiguous()
-        nbytes = int(host_value.numel()) * int(host_value.dtype.itemsize)
-        offsets[name] = (len(blob), nbytes)
+        host_cache[base_name] = host_value
+        return host_value
+
+    # Pack constants in deterministic graph_input_names order and deduplicate
+    # identical (root_base, byte_offset, nbytes) spans across slots.
+    ordered_constant_slots = sorted(
+        (slot for slot in slots if slot.role == ROLE_CONSTANT),
+        key=lambda s: (
+            input_order.get(slot_sources[s.name][0], len(input_order)),
+            slot_sources[s.name][1],
+            slot_sources[s.name][2],
+            s.index,
+        ),
+    )
+
+    blob = bytearray()
+    span_offsets: dict[tuple[str, int, int], tuple[int, int]] = {}
+    offsets: dict[str, tuple[int, int]] = {}
+    for slot in ordered_constant_slots:
+        key = slot_sources[slot.name]
+        existing = span_offsets.get(key)
+        if existing is not None:
+            offsets[slot.name] = existing
+            continue
+        root_base, byte_offset, nbytes = key
+        host_value = _host_contiguous(root_base)
+        entry = (len(blob), nbytes)
+        span_offsets[key] = entry
+        offsets[slot.name] = entry
         if nbytes > 0:
-            blob.extend(ctypes.string_at(host_value.data_ptr(), nbytes))
+            blob.extend(ctypes.string_at(host_value.data_ptr() + byte_offset, nbytes))
 
     described: list[PackageSlot] = []
     for slot in slots:
@@ -1401,6 +1824,8 @@ def _slots_and_weights(
                 nbytes=nbytes,
                 sym_shape=slot.sym_shape,
                 sym_stride=slot.sym_stride,
+                base_shape=slot.base_shape,
+                storage_offset=slot.storage_offset,
             )
         )
     return tuple(described), bytes(blob), sizevar_names, kernel_sizevar_exprs
@@ -1600,6 +2025,7 @@ def _extract_exported_program_inputs(
     """Extract (graph_module, constants, constant_fqns, user_inputs) from an ExportedProgram."""
 
     from tensorplay.export.graph_signature import InputKind
+    from tensorplay.graph import GraphModule
 
     constants: list[Any] = []
     constant_fqns: list[str] = []
@@ -1608,8 +2034,17 @@ def _extract_exported_program_inputs(
     const_dict = program.constants
 
     for spec in program.graph_signature.input_specs:
-        if spec.kind in (InputKind.PARAMETER, InputKind.BUFFER):
+        if spec.kind is InputKind.PARAMETER:
             tensor = state_dict[spec.target]
+            constants.append(tensor if tensor.is_contiguous() else tensor.contiguous())
+            constant_fqns.append(str(spec.target))
+        elif spec.kind is InputKind.BUFFER:
+            if spec.target in state_dict:
+                tensor = state_dict[spec.target]
+            elif spec.target in const_dict:
+                tensor = const_dict[spec.target]
+            else:
+                tensor = program._resolve_state_value(spec.target)
             constants.append(tensor if tensor.is_contiguous() else tensor.contiguous())
             constant_fqns.append(str(spec.target))
         elif spec.kind is InputKind.CONSTANT_TENSOR:
@@ -1619,23 +2054,84 @@ def _extract_exported_program_inputs(
         elif spec.kind is InputKind.USER_INPUT:
             user_placeholder_names.append(spec.arg.name)
 
-    if example_inputs is None:
-        raw_examples = getattr(program, "example_inputs", None)
-        if isinstance(raw_examples, dict):
-            inputs = [raw_examples[name] for name in user_placeholder_names if name in raw_examples]
-        elif isinstance(raw_examples, (tuple, list)):
-            inputs = list(raw_examples)
-        else:
-            inputs = []
-    else:
-        inputs = list(example_inputs)
+    graph_module = program.graph_module
+    placeholders_by_name = {ph.name: ph for ph in graph_module.graph.placeholders}
+    raw_examples = getattr(program, "example_inputs", None)
 
-    if len(inputs) != len(user_placeholder_names):
+    def _is_dead_none_placeholder(name: str, supplied: Any = None, has_supplied: bool = False) -> bool:
+        ph = placeholders_by_name.get(name)
+        if ph is None or ph.users:
+            return False
+        if has_supplied:
+            return supplied is None
+        if isinstance(raw_examples, dict) and name in raw_examples:
+            return raw_examples[name] is None
+        return bool(ph.args) and ph.args[0] is None
+
+    dead_none_names: set[str] = set()
+    if example_inputs is None:
+        inputs: list[Any] = []
+        if isinstance(raw_examples, dict):
+            for name in user_placeholder_names:
+                if name in raw_examples:
+                    val = raw_examples[name]
+                    if val is None and _is_dead_none_placeholder(name, val, True):
+                        dead_none_names.add(name)
+                    else:
+                        inputs.append(val)
+                elif _is_dead_none_placeholder(name):
+                    dead_none_names.add(name)
+        elif isinstance(raw_examples, (tuple, list)):
+            for idx, name in enumerate(user_placeholder_names):
+                if idx < len(raw_examples):
+                    val = raw_examples[idx]
+                    if val is None and _is_dead_none_placeholder(name, val, True):
+                        dead_none_names.add(name)
+                    else:
+                        inputs.append(val)
+                elif _is_dead_none_placeholder(name):
+                    dead_none_names.add(name)
+    else:
+        provided = list(example_inputs)
+        inputs = []
+        if len(provided) == len(user_placeholder_names):
+            for name, val in zip(user_placeholder_names, provided):
+                if val is None and _is_dead_none_placeholder(name, val, True):
+                    dead_none_names.add(name)
+                else:
+                    inputs.append(val)
+        elif len(provided) < len(user_placeholder_names):
+            # Allow omitting trailing unused optional None arguments.
+            trailing = user_placeholder_names[len(provided) :]
+            if all(_is_dead_none_placeholder(name) for name in trailing):
+                dead_none_names.update(trailing)
+                for name, val in zip(user_placeholder_names[: len(provided)], provided):
+                    if val is None and _is_dead_none_placeholder(name, val, True):
+                        dead_none_names.add(name)
+                    else:
+                        inputs.append(val)
+            else:
+                inputs = provided
+        else:
+            inputs = provided
+
+    live_user_names = [n for n in user_placeholder_names if n not in dead_none_names]
+    if len(inputs) != len(live_user_names):
         raise PackageError(
-            f"ExportedProgram expects {len(user_placeholder_names)} user inputs, "
+            f"ExportedProgram expects {len(live_user_names)} user inputs, "
             f"got {len(inputs)}"
         )
-    return program.graph_module, constants, constant_fqns, inputs
+
+    if dead_none_names:
+        cloned_graph = copy.deepcopy(graph_module.graph)
+        for ph in list(cloned_graph.placeholders):
+            if ph.name in dead_none_names and not ph.users:
+                cloned_graph.erase_node(ph)
+        cloned_gm = GraphModule(graph_module.root, cloned_graph)
+        cloned_gm.meta = dict(getattr(graph_module, "meta", {}) or {})
+        graph_module = cloned_gm
+
+    return graph_module, constants, constant_fqns, inputs
 
 
 def build_package(
@@ -1896,10 +2392,24 @@ def build_package(
     constant_slots = [slot for slot in slots if slot.role == ROLE_CONSTANT]
     if not constant_fqns:
         constant_fqns = [slot.name for slot in constant_slots]
-    elif len(constant_fqns) != len(constant_slots):
-        # Re-align FQNs with slot order using graph_input_names mapping.
-        fqn_by_input = dict(zip(module.graph_input_names[: len(constant_fqns)], constant_fqns))
-        constant_fqns = [fqn_by_input.get(slot.name, slot.name) for slot in constant_slots]
+    else:
+        # Map every constant slot (including constant views) back to its input FQN.
+        fqn_by_input = dict(
+            zip(module.graph_input_names[: len(constant_fqns)], constant_fqns)
+        )
+        view_meta = module.view_meta
+
+        def _slot_fqn(slot_name: str) -> str:
+            if slot_name in fqn_by_input:
+                return fqn_by_input[slot_name]
+            cur = slot_name
+            seen: set[str] = set()
+            while cur in view_meta and cur not in seen:
+                seen.add(cur)
+                cur = view_meta[cur][0]
+            return fqn_by_input.get(cur, slot_name)
+
+        constant_fqns = [_slot_fqn(slot.name) for slot in constant_slots]
 
     if module.uses_cuda:
         target_device_type = "cuda"
@@ -2144,18 +2654,15 @@ class AOTIModule:
         for position, slot in enumerate(constants):
             abs_offset = self._weights_base_offset + slot.offset
             if _normalize_device_type(slot.device) == "cuda":
-                cpu_t = tp.empty_strided(
-                    tuple(int(s) for s in slot.shape),
-                    tuple(int(s) for s in slot.stride),
-                    dtype=tp.dtype(slot.dtype_code),
-                    device="cpu",
-                )
                 if slot.nbytes > 0:
+                    cpu_raw = tp.empty((slot.nbytes,), dtype=tp.uint8, device="cpu")
                     src_addr = ctypes.addressof(
                         ctypes.c_char.from_buffer(self._weights, abs_offset)
                     )
-                    ctypes.memmove(cpu_t.data_ptr(), src_addr, slot.nbytes)
-                dev_t = cpu_t.to(self._slot_device(slot))
+                    ctypes.memmove(cpu_raw.data_ptr(), src_addr, slot.nbytes)
+                    dev_t = cpu_raw.to(self._slot_device(slot))
+                else:
+                    dev_t = tp.empty((0,), dtype=tp.uint8, device=self._slot_device(slot))
                 self._constant_tensors[slot.index] = dev_t
                 self._constant_ptrs[position] = dev_t.data_ptr()
             else:
@@ -2219,12 +2726,17 @@ class AOTIModule:
                     f"constant {fqn!r} must be a Tensor, got {type(tensor).__name__}"
                 )
             expected_shape = tuple(int(s) for s in slot.shape)
-            if tuple(int(s) for s in tensor.shape) != expected_shape:
+            expected_stride = tuple(int(s) for s in slot.stride)
+            expected_dtype = tp.dtype(slot.dtype_code)
+            got_shape = tuple(int(s) for s in tensor.shape)
+            is_base_shape_match = bool(slot.base_shape) and got_shape == tuple(
+                int(s) for s in slot.base_shape
+            )
+            if not is_base_shape_match and got_shape != expected_shape:
                 raise ValueError(
                     f"constant {fqn!r} shape mismatch: expected {expected_shape}, "
-                    f"got {tuple(int(s) for s in tensor.shape)}"
+                    f"got {got_shape}"
                 )
-            expected_dtype = tp.dtype(slot.dtype_code)
             if tensor.dtype != expected_dtype:
                 raise ValueError(
                     f"constant {fqn!r} dtype mismatch: expected {expected_dtype}, "
@@ -2232,7 +2744,37 @@ class AOTIModule:
                 )
             target_dev = self._slot_device(slot)
             t = tensor.detach()
-            if not t.is_contiguous():
+            if is_base_shape_match:
+                if not t.is_contiguous():
+                    t = t.contiguous()
+                full_nbytes = int(t.numel()) * int(t.dtype.itemsize)
+                if slot.storage_offset > 0 or (slot.nbytes > 0 and slot.nbytes < full_nbytes):
+                    raw_cpu = t.cpu() if t.device.type != "cpu" else t
+                    raw_bytes = tp.empty((slot.nbytes,), dtype=tp.uint8, device="cpu")
+                    if slot.nbytes > 0:
+                        ctypes.memmove(
+                            raw_bytes.data_ptr(),
+                            raw_cpu.data_ptr() + slot.storage_offset,
+                            slot.nbytes,
+                        )
+                    t = raw_bytes
+            elif not _is_contiguous_layout(expected_shape, expected_stride):
+                # Materialize into the slot's strided byte layout before staging.
+                src_cpu = t.cpu() if t.device.type != "cpu" else t
+                strided_cpu = tp.empty_strided(
+                    expected_shape, expected_stride, dtype=expected_dtype, device="cpu"
+                )
+                strided_cpu.copy_(src_cpu)
+                if target_dev.type == "cuda":
+                    raw_bytes = tp.empty((slot.nbytes,), dtype=tp.uint8, device="cpu")
+                    if slot.nbytes > 0:
+                        ctypes.memmove(
+                            raw_bytes.data_ptr(), strided_cpu.data_ptr(), slot.nbytes
+                        )
+                    t = raw_bytes
+                else:
+                    t = strided_cpu
+            elif not t.is_contiguous():
                 t = t.contiguous()
             if t.device != target_dev:
                 if target_dev.type == "cuda" and (allow_h2d_copy or not user_managed):
