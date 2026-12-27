@@ -642,6 +642,41 @@ def _gather_params(flat_weights, has_biases, has_projections=False):
     return result
 
 
+def _autocast_rnn_tensors(input, hiddens, flat_weights):
+    """Cast eligible floating-point RNN inputs, states, and weights under active autocast."""
+    device = getattr(input, "device", None)
+    if device is None:
+        return input, hiddens, flat_weights
+    device_type = device.type
+    try:
+        enabled = bool(tp.is_autocast_enabled(device_type))
+    except Exception:
+        enabled = False
+    if not enabled:
+        return input, hiddens, flat_weights
+    if not input.is_floating_point() or input.dtype == tp.float64:
+        return input, hiddens, flat_weights
+    target_dtype = tp.get_autocast_dtype(device_type)
+    if target_dtype is None:
+        return input, hiddens, flat_weights
+
+    def _cast(tensor):
+        if (
+            tensor is None
+            or not tensor.is_floating_point()
+            or tensor.dtype == tp.float64
+            or tensor.device.type != device_type
+            or tensor.dtype == target_dtype
+        ):
+            return tensor
+        return tensor.to(dtype=target_dtype)
+
+    cast_input = _cast(input)
+    cast_hiddens = [_cast(h) for h in hiddens]
+    cast_weights = [_cast(w) for w in flat_weights]
+    return cast_input, cast_hiddens, cast_weights
+
+
 def _check_attributes(input, flat_weights, hiddens):
     # the hidden states must share one dtype and live on one device.
     for tensor in flat_weights:
@@ -662,6 +697,7 @@ def _check_attributes(input, flat_weights, hiddens):
 
 def _one_hidden_rnn(cell, input, hx, flat_weights, has_biases, num_layers,
                     dropout_p, train, bidirectional, batch_first):
+    input, [hx], flat_weights = _autocast_rnn_tensors(input, [hx], flat_weights)
     _check_attributes(input, flat_weights, [hx])
     input = input.transpose(0, 1) if batch_first else input
     params = _gather_params(flat_weights, has_biases)
@@ -698,6 +734,7 @@ def _one_hidden_rnn(cell, input, hx, flat_weights, has_biases, num_layers,
 
 def _one_hidden_rnn_packed(cell, data, batch_sizes, hx, flat_weights, has_biases,
                            num_layers, dropout_p, train, bidirectional):
+    data, [hx], flat_weights = _autocast_rnn_tensors(data, [hx], flat_weights)
     packed_input = PackedSequence(data, batch_sizes)
     _check_attributes(data, flat_weights, [hx])
     params = _gather_params(flat_weights, has_biases)
@@ -812,6 +849,8 @@ def _lstm(input, hx, flat_weights, has_biases, num_layers, dropout_p, train,
           bidirectional, batch_first):
     if len(hx) != 2:
         raise RuntimeError("lstm expects two hidden states")
+    input, hx_cast, flat_weights = _autocast_rnn_tensors(input, hx, flat_weights)
+    hx = (hx_cast[0], hx_cast[1])
     _check_attributes(input, flat_weights, hx)
     # if cells are of different size, that means projections are used
     has_projections = hx[0].size(2) != hx[1].size(2)
@@ -852,6 +891,8 @@ def _lstm_packed(data, batch_sizes, hx, flat_weights, has_biases, num_layers,
                  dropout_p, train, bidirectional):
     if len(hx) != 2:
         raise RuntimeError("lstm expects two hidden states")
+    data, hx_cast, flat_weights = _autocast_rnn_tensors(data, hx, flat_weights)
+    hx = (hx_cast[0], hx_cast[1])
     packed_input = PackedSequence(data, batch_sizes)
     _check_attributes(data, flat_weights, hx)
     # if cells are of different size, that means projections are used
@@ -2161,7 +2202,9 @@ class RNNCell(RNNCellBase):
         else:
             hx = hx.unsqueeze(0) if not is_batched else hx
 
-        params = (self.weight_ih, self.weight_hh, self.bias_ih, self.bias_hh, None)
+        input, [hx], params = _autocast_rnn_tensors(
+            input, [hx], (self.weight_ih, self.weight_hh, self.bias_ih, self.bias_hh, None)
+        )
         if self.nonlinearity == "tanh":
             ret = _rnn_tanh_cell(input, hx, params)
         elif self.nonlinearity == "relu":
@@ -2267,7 +2310,10 @@ class LSTMCell(RNNCellBase):
         else:
             hx = (hx[0].unsqueeze(0), hx[1].unsqueeze(0)) if not is_batched else hx
 
-        params = (self.weight_ih, self.weight_hh, self.bias_ih, self.bias_hh, None)
+        input, hx_cast, params = _autocast_rnn_tensors(
+            input, hx, (self.weight_ih, self.weight_hh, self.bias_ih, self.bias_hh, None)
+        )
+        hx = (hx_cast[0], hx_cast[1])
         ret = _lstm_cell(input, hx, params)
 
         if not is_batched:
@@ -2366,7 +2412,9 @@ class GRUCell(RNNCellBase):
         else:
             hx = hx.unsqueeze(0) if not is_batched else hx
 
-        params = (self.weight_ih, self.weight_hh, self.bias_ih, self.bias_hh, None)
+        input, [hx], params = _autocast_rnn_tensors(
+            input, [hx], (self.weight_ih, self.weight_hh, self.bias_ih, self.bias_hh, None)
+        )
         ret = _gru_cell(input, hx, params)
 
         if not is_batched:
