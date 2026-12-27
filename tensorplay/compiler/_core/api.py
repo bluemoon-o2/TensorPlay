@@ -2914,8 +2914,13 @@ def _adapt_backend_to_region(
     return adapted
 
 
-def _tensor_values_equal(current: Any, snapshot: Any) -> bool:
-    """Whether two dense tensors have identical element values (NaN-safe)."""
+def _tensor_values_equal(current: Any, snapshot: Any) -> bool | None:
+    """Whether two dense tensors have identical element values (NaN-safe).
+
+    Returns ``None`` if the comparison cannot be evaluated even after retrying
+    once (e.g. a fatal device error).  A single retry absorbs a stale pending
+    device error left behind when a guarded capture/propagation step raises.
+    """
 
     import tensorplay
 
@@ -2923,16 +2928,22 @@ def _tensor_values_equal(current: Any, snapshot: Any) -> bool:
         return False
     if current.numel() == 0:
         return True
-    try:
-        diff = current != snapshot
-        if not bool(diff.any().item()):
-            return True
-        if current.is_floating_point():
-            both_nan = tensorplay.isnan(current) & tensorplay.isnan(snapshot)
-            return not bool((diff & ~both_nan).any().item())
-        return False
-    except Exception:
-        return False
+    for attempt in range(2):
+        try:
+            diff = current != snapshot
+            if not bool(diff.any().item()):
+                return True
+            if current.is_floating_point():
+                both_nan = tensorplay.isnan(current) & tensorplay.isnan(snapshot)
+                return not bool((diff & ~both_nan).any().item())
+            return False
+        except RuntimeError:
+            if attempt == 0:
+                continue
+            return None
+        except Exception:
+            return None
+    return None
 
 
 def _snapshot_preserved_tensor(tensor: Any) -> tuple[Any, Any, Any, int] | None:
@@ -2969,10 +2980,11 @@ def _restore_preserved_tensors(saved: list[tuple[Any, Any, Any, int]]) -> None:
     for original, target, snapshot, before_version in saved:
         if tuple(target.shape) != tuple(snapshot.shape):
             continue
-        if (
-            int(original._version) != before_version
-            or not _tensor_values_equal(target, snapshot)
-        ):
+        if int(original._version) != before_version:
+            target.copy_(snapshot)
+            continue
+        equal = _tensor_values_equal(target, snapshot)
+        if equal is False:
             target.copy_(snapshot)
 
 
