@@ -17,6 +17,7 @@ no_dispatch = _disable_current_modes
 Tensor = tp.Tensor
 
 from .. import config, utils
+from ..op_lowerings import trace_decompositions
 from ..autoheuristic.autoheuristic import (
     AHContext,
     AutoHeuristic,
@@ -1053,6 +1054,7 @@ def _pad_mm_init(input_device: tp.device | None = None) -> None:
             extra_check=extra_check,
             scalar_workaround=workaround,
             skip_duplicates=True,
+            get_decomp_fn=trace_decompositions,
         )
 
         gen_register_replacement(
@@ -1067,4 +1069,5 @@ def _pad_mm_init(input_device: tp.device | None = None) -> None:
             extra_check=extra_check,
             scalar_workaround=workaround,
             skip_duplicates=True,
+            get_decomp_fn=trace_decompositions,
         )

@@ -2025,7 +2025,10 @@ def register_replacement(
             def refresh_arg(arg: Any) -> Any:
                 nonlocal invalid_args
                 grad = next(requires_grad_values)
-                if not isinstance(arg, tp.Tensor):
+                if not (
+                    isinstance(arg, tp.Tensor)
+                    or type(arg).__name__ == "_RecordedTensorMetadata"
+                ):
                     return arg
 
                 if grad and is_integer_dtype(arg.dtype):
