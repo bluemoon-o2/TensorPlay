@@ -421,10 +421,25 @@ def mm(sparse, dense, *, reduce="sum"):
 
     ``reduce`` selects how duplicated coordinates are combined during the
     evaluation: ``"sum"``, ``"mean"``, ``"amax"`` or ``"amin"`` (default
-    ``"sum"``).  COO in returns a COO tensor; CSR/CSC/BSR/BSC return a dense
-    tensor.  Eligible CUDA BSR inputs with ``reduce="sum"`` execute on the
-    Triton block-sparse matmul kernel without dense materialization.
+    ``"sum"``).  Multiplying a sparse matrix by a dense matrix returns a dense
+    tensor across all supported sparse layouts (COO/CSR/CSC/BSR/BSC).
+    Eligible CUDA BSR inputs with ``reduce="sum"`` execute on the Triton
+    block-sparse matmul kernel without dense materialization.
     """
+    from tensorplay.graph.proxy import Proxy
+
+    if isinstance(sparse, Proxy) or isinstance(dense, Proxy):
+        from tensorplay.graph.frame_frontend import _OpaqueCall
+
+        tracer = sparse.tracer if isinstance(sparse, Proxy) else dense.tracer
+        proxy = tracer.create_proxy(
+            "call_function",
+            _OpaqueCall(mm),
+            (sparse, dense),
+            {"reduce": reduce},
+        )
+        proxy.node.meta["tp_sample_is_tensor"] = True
+        return proxy
     if (
         isinstance(sparse, tensorplay.Tensor)
         and type(sparse) is not tensorplay.Tensor
@@ -453,7 +468,7 @@ def mm(sparse, dense, *, reduce="sum"):
         result, _ = tensorplay.functional._sparse_mm_reduce_impl(
             csr, dense, reduce
         )
-        return result.to_sparse()
+        return result
     if (
         sparse.layout == tensorplay.sparse_bsr
         and reduce == "sum"
@@ -480,6 +495,20 @@ def addmm(mat, mat1, mat2, *, beta=1.0, alpha=1.0):
     and ``mat`` are dense.  Eligible CUDA BSR inputs route directly to the
     Triton block-sparse addmm kernel without dense materialization.
     """
+    from tensorplay.graph.proxy import Proxy
+
+    if any(isinstance(value, Proxy) for value in (mat, mat1, mat2)):
+        from tensorplay.graph.frame_frontend import _OpaqueCall
+
+        tracer = next(value.tracer for value in (mat, mat1, mat2) if isinstance(value, Proxy))
+        proxy = tracer.create_proxy(
+            "call_function",
+            _OpaqueCall(addmm),
+            (mat, mat1, mat2),
+            {"beta": beta, "alpha": alpha},
+        )
+        proxy.node.meta["tp_sample_is_tensor"] = True
+        return proxy
     if any(
         isinstance(value, tensorplay.Tensor)
         and type(value) is not tensorplay.Tensor

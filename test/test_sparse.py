@@ -89,8 +89,8 @@ class TestSparseMM(unittest.TestCase):
         d = tp.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
         out = sparse.mm(s, d)
         expect = tp.tensor([[1.0, 2.0], [10.0, 12.0]])
-        self.assertTrue(out.is_sparse)
-        self.assertTrue(tp.allclose(out.to_dense(), expect))
+        self.assertFalse(out.is_sparse)
+        self.assertTrue(tp.allclose(out, expect))
 
     def test_csr_mm(self):
         d0 = tp.tensor([[1.0, 0.0, 2.0], [0.0, 1.0, 0.0]])
@@ -388,7 +388,8 @@ class TestSparseArithmeticDetails(unittest.TestCase):
         dense = tp.ones(4, 2)
         got = sparse.mm(s, dense)
         expected = tp.tensor(s.to_dense().numpy() @ dense.numpy())
-        self.assertTrue(tp.allclose(got.to_dense(), expected))
+        self.assertFalse(got.is_sparse)
+        self.assertTrue(tp.allclose(got, expected))
 
     def test_sparse_mm_requires_a_sparse_first_operand(self):
         with self.assertRaises(RuntimeError):
