@@ -85,7 +85,23 @@ class PropagationRule(ABC):
         def _backward_hook_output(grad):
             sign = tensorplay.sign(outputs)
             sign[sign == 0] = 1
-            relevance = grad / (outputs + sign * self.STABILITY_FACTOR)
+            if outputs.dtype in (tensorplay.float16, tensorplay.bfloat16) or grad.dtype in (
+                tensorplay.float16,
+                tensorplay.bfloat16,
+            ):
+                low_dtype = (
+                    outputs.dtype
+                    if outputs.dtype in (tensorplay.float16, tensorplay.bfloat16)
+                    else grad.dtype
+                )
+                eff_eps = max(
+                    float(self.STABILITY_FACTOR),
+                    float(tensorplay.finfo(low_dtype).tiny),
+                )
+                denom = outputs.float() + sign.float() * eff_eps
+                relevance = (grad.float() / denom).to(grad.dtype)
+            else:
+                relevance = grad / (outputs + sign * self.STABILITY_FACTOR)
             self.relevance_output[grad.device] = grad.data
             return relevance
 

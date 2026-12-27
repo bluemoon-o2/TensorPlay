@@ -884,6 +884,32 @@ class DeepLiftShap(DeepLift):
         return tensorplay.mean(attribution.view(attr_shape), dim=1, keepdim=False)
 
 
+def _safe_div_multiplier(
+    delta_in: Tensor,
+    numerator: Tensor,
+    fallback: Tensor,
+    eps: float,
+) -> Tensor:
+    if delta_in.dtype in (tensorplay.float16, tensorplay.bfloat16) or numerator.dtype in (
+        tensorplay.float16,
+        tensorplay.bfloat16,
+    ):
+        low_dtype = (
+            delta_in.dtype
+            if delta_in.dtype in (tensorplay.float16, tensorplay.bfloat16)
+            else numerator.dtype
+        )
+        eff_eps = max(float(eps), float(tensorplay.finfo(low_dtype).tiny))
+        di_f32 = delta_in.float()
+        small = di_f32.abs() < eff_eps
+        safe_di = tensorplay.where(small, tensorplay.ones_like(di_f32), di_f32)
+        ratio = (numerator.float() / safe_di).to(fallback.dtype)
+        return tensorplay.where(small, fallback, ratio)
+    small = abs(delta_in) < eps
+    safe_di = tensorplay.where(small, tensorplay.ones_like(delta_in), delta_in)
+    return tensorplay.where(small, fallback, numerator / safe_di)
+
+
 def nonlinear(
     module: Module,
     inputs: Tensor,
@@ -898,8 +924,8 @@ def nonlinear(
     """
     delta_in, delta_out = _compute_diffs(inputs, outputs)
 
-    new_grad_inp = tensorplay.where(
-        abs(delta_in) < eps, grad_input, grad_output * delta_out / delta_in
+    new_grad_inp = _safe_div_multiplier(
+        delta_in, grad_output * delta_out, grad_input, eps
     )
 
     return new_grad_inp
@@ -915,8 +941,8 @@ def softmax(
 ) -> Tensor:
     delta_in, delta_out = _compute_diffs(inputs, outputs)
 
-    grad_input_unnorm = tensorplay.where(
-        abs(delta_in) < eps, grad_input, grad_output * delta_out / delta_in
+    grad_input_unnorm = _safe_div_multiplier(
+        delta_in, grad_output * delta_out, grad_input, eps
     )
     # normalizing
     n = grad_input.numel()
@@ -1047,8 +1073,8 @@ def maxpool(
             "the following layer."
         )
 
-    new_grad_inp = tensorplay.where(
-        abs(delta_in) < eps, grad_input[0], unpool_grad_out_delta / delta_in
+    new_grad_inp = _safe_div_multiplier(
+        delta_in, unpool_grad_out_delta, grad_input[0], eps
     )
     return new_grad_inp
 
