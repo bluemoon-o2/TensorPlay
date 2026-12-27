@@ -987,6 +987,36 @@ Tensor matmul(const Tensor& left, const Tensor& right) {
         return make_batched(result, 0, level);
     }
     auto values = matmul_values(left, right, a, b);
+    auto unsqueeze_after_batch = [&](Tensor tensor, int64_t logical_rank,
+                                     int64_t target_rank) {
+        for (int64_t i = logical_rank; i < target_rank; ++i) {
+            tensor = call_next<Tensor, const Tensor&, int64_t>(
+                "unsqueeze", tensor, tensor, 1);
+        }
+        return tensor;
+    };
+    if (left_ndim == 1 && right_ndim >= 2) {
+        // Batched 1-D left against an unbatched 2-D matrix is a single 2-D GEMM.
+        if (a.bdim.has_value() && !b.bdim.has_value() && right_ndim == 2) {
+            Tensor result = call_next<Tensor, const Tensor&, const Tensor&>(
+                "matmul", values.first, values.first, values.second);
+            return make_batched(result, 0, level);
+        }
+        Tensor a_mat = call_next<Tensor, const Tensor&, int64_t>(
+            "unsqueeze", values.first, values.first, -2);
+        const int64_t max_rank = std::max<int64_t>(2, right_ndim);
+        if (a.bdim.has_value()) {
+            a_mat = unsqueeze_after_batch(std::move(a_mat), 2, max_rank);
+        }
+        Tensor b_val = b.bdim.has_value()
+            ? unsqueeze_after_batch(values.second, right_ndim, max_rank)
+            : values.second;
+        Tensor product = call_next<Tensor, const Tensor&, const Tensor&>(
+            "matmul", a_mat, a_mat, b_val);
+        Tensor result = call_next<Tensor, const Tensor&, int64_t>(
+            "squeeze.dim", product, product, -2);
+        return make_batched(result, 0, level);
+    }
     // A mapped 1-D right operand contracts as a per-batch mat-vec against a
     // plain 2-D left operand: reshape to a matrix product over the
     // transposed batch, then lead the result with the batch dim.
@@ -1000,8 +1030,36 @@ Tensor matmul(const Tensor& left, const Tensor& right) {
             "transpose", product, product, 0, 1);
         return make_batched(result, 0, level);
     }
+    if (right_ndim == 1 && left_ndim >= 2) {
+        if (a.bdim.has_value() && !b.bdim.has_value()) {
+            Tensor result = call_next<Tensor, const Tensor&, const Tensor&>(
+                "matmul", values.first, values.first, values.second);
+            return make_batched(result, 0, level);
+        }
+        Tensor b_mat = call_next<Tensor, const Tensor&, int64_t>(
+            "unsqueeze", values.second, values.second, -1);
+        const int64_t max_rank = std::max<int64_t>(left_ndim, 2);
+        Tensor a_val = a.bdim.has_value()
+            ? unsqueeze_after_batch(values.first, left_ndim, max_rank)
+            : values.first;
+        if (b.bdim.has_value()) {
+            b_mat = unsqueeze_after_batch(std::move(b_mat), 2, max_rank);
+        }
+        Tensor product = call_next<Tensor, const Tensor&, const Tensor&>(
+            "matmul", a_val, a_val, b_mat);
+        Tensor result = call_next<Tensor, const Tensor&, int64_t>(
+            "squeeze.dim", product, product, -1);
+        return make_batched(result, 0, level);
+    }
+    const int64_t max_rank = std::max(left_ndim, right_ndim);
+    Tensor a_val = a.bdim.has_value()
+        ? unsqueeze_after_batch(values.first, left_ndim, max_rank)
+        : values.first;
+    Tensor b_val = b.bdim.has_value()
+        ? unsqueeze_after_batch(values.second, right_ndim, max_rank)
+        : values.second;
     Tensor result = call_next<Tensor, const Tensor&, const Tensor&>(
-        "matmul", values.first, values.first, values.second);
+        "matmul", a_val, a_val, b_val);
     return make_batched(result, 0, level);
 }
 
@@ -1032,52 +1090,98 @@ Tensor bmm(const Tensor& left, const Tensor& right) {
 
 Tensor linear(const Tensor& input, const Tensor& weight,
               std::optional<Tensor> bias) {
-    Operand input_operand = unwrap_operand(input);
-    Operand weight_operand = unwrap_operand(weight);
-    std::optional<Operand> bias_operand;
-    if (bias.has_value() && bias->defined()) {
-        bias_operand = unwrap_operand(*bias);
+    int64_t level = -1;
+    if (input.defined() && input.is_batched()) {
+        level = std::max(level, input.batch_level());
     }
-
-    const Operand* mapped = input_operand.bdim.has_value()
-        ? &input_operand
-        : (weight_operand.bdim.has_value()
-            ? &weight_operand
-            : (bias_operand.has_value() && bias_operand->bdim.has_value()
-                ? &*bias_operand : nullptr));
-    if (mapped == nullptr) {
+    if (weight.defined() && weight.is_batched()) {
+        level = std::max(level, weight.batch_level());
+    }
+    if (bias.has_value() && bias->defined() && bias->is_batched()) {
+        level = std::max(level, bias->batch_level());
+    }
+    if (level < 0) {
         TP_THROW(RuntimeError, "linear batch rule received no mapped operand");
     }
-    const Layer& active = layer_for(mapped->level);
-    const auto weight_shape = logical_shape(weight_operand);
-    if (weight_shape.size() != 2) {
+
+    Operand input_operand = operand_at_level(input, level);
+    Operand weight_operand = operand_at_level(weight, level);
+    std::optional<Operand> bias_operand;
+    if (bias.has_value() && bias->defined()) {
+        bias_operand = operand_at_level(*bias, level);
+    }
+
+    const int64_t input_logical_ndim =
+        static_cast<int64_t>(input_operand.value.dim()) -
+        (input_operand.bdim.has_value() ? 1 : 0);
+    const int64_t weight_logical_ndim =
+        static_cast<int64_t>(weight_operand.value.dim()) -
+        (weight_operand.bdim.has_value() ? 1 : 0);
+    if (input_logical_ndim < 1) {
+        TP_THROW(RuntimeError, "linear batch rule expects at least 1D input");
+    }
+    if (weight_logical_ndim != 2) {
         TP_THROW(RuntimeError, "linear batch rule expects a 2D weight");
     }
 
-    const auto align = [&](const Operand& operand) {
-        if (operand.bdim.has_value()) {
-            return move_to_front(operand.value, *operand.bdim);
-        }
-        return expand_unbatched(operand.value, active.batch_size,
-                                logical_shape(operand));
-    };
-    Tensor input_value = align(input_operand);
-    Tensor weight_value = align(weight_operand);
+    Tensor input_value = input_operand.bdim.has_value()
+        ? move_to_front(input_operand.value, *input_operand.bdim)
+        : input_operand.value;
+    Tensor weight_value = weight_operand.bdim.has_value()
+        ? move_to_front(weight_operand.value, *weight_operand.bdim)
+        : weight_operand.value;
     Tensor transposed_weight = call_next<Tensor, const Tensor&, int64_t, int64_t>(
         "transpose", weight_value, weight_value,
         weight_value.dim() - 2, weight_value.dim() - 1);
-    Tensor result = call_next<Tensor, const Tensor&, const Tensor&>(
-        "matmul", input_value, input_value, transposed_weight);
-    if (bias_operand.has_value()) {
-        Tensor bias_value = align(*bias_operand);
-        while (bias_value.dim() < result.dim()) {
-            bias_value = call_next<Tensor, const Tensor&, int64_t>(
-                "unsqueeze", bias_value, bias_value, 1);
+
+    Tensor result;
+    if (weight_operand.bdim.has_value()) {
+        if (input_logical_ndim == 1) {
+            // Pair each batched/unbatched 1-D input vector with its matching
+            // weight matrix slice without broadcasting (B, H_in) against
+            // (B, H_in, H_out) into (B, B, H_out).
+            Tensor input_row = call_next<Tensor, const Tensor&, int64_t>(
+                "unsqueeze", input_value, input_value, -2);
+            Tensor product = call_next<Tensor, const Tensor&, const Tensor&>(
+                "matmul", input_row, input_row, transposed_weight);
+            result = call_next<Tensor, const Tensor&, int64_t>(
+                "squeeze.dim", product, product, -2);
+        } else {
+            // Align batched weight (B, H_in, H_out) to (B, 1, ..., H_in, H_out)
+            // when logical input has leading batch/sequence dimensions.
+            const int64_t target_dim = input_logical_ndim + 1;
+            while (transposed_weight.dim() < target_dim) {
+                transposed_weight = call_next<Tensor, const Tensor&, int64_t>(
+                    "unsqueeze", transposed_weight, transposed_weight, 1);
+            }
+            result = call_next<Tensor, const Tensor&, const Tensor&>(
+                "matmul", input_value, input_value, transposed_weight);
         }
-        result = call_next<Tensor, const Tensor&, const Tensor&, Scalar>(
-            "add.Tensor", result, result, bias_value, Scalar(1));
+    } else {
+        // Keep unbatched 2-D weight unexpanded so 1-D batched input (B, H_in)
+        // contracts via a single 2-D GEMM into (B, H_out), and higher-rank
+        // batched or unbatched inputs broadcast naturally on the last dim.
+        result = call_next<Tensor, const Tensor&, const Tensor&>(
+            "matmul", input_value, input_value, transposed_weight);
     }
-    return make_batched(result, 0, mapped->level);
+
+    if (bias_operand.has_value()) {
+        if (bias_operand->bdim.has_value()) {
+            Tensor bias_value = move_to_front(
+                bias_operand->value, *bias_operand->bdim);
+            const int64_t expected_batched_dim = input_logical_ndim + 1;
+            while (bias_value.dim() < expected_batched_dim) {
+                bias_value = call_next<Tensor, const Tensor&, int64_t>(
+                    "unsqueeze", bias_value, bias_value, 1);
+            }
+            result = call_next<Tensor, const Tensor&, const Tensor&, Scalar>(
+                "add.Tensor", result, result, bias_value, Scalar(1));
+        } else {
+            result = call_next<Tensor, const Tensor&, const Tensor&, Scalar>(
+                "add.Tensor", result, result, bias_operand->value, Scalar(1));
+        }
+    }
+    return make_batched(result, 0, level);
 }
 
 Tensor rand(const std::vector<int64_t>& shape, std::optional<DType> dtype,
