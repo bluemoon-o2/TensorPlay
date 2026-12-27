@@ -35,9 +35,27 @@ def validate_unit_interval(value, name, *, inclusive_one=False):
     return value
 
 
-def unwrap_dtensor_arg(value):
-    from tensorplay.distributed.tensor import DTensor
+_DTENSOR_UNRESOLVED = object()
+_dtensor_cls = _DTENSOR_UNRESOLVED
 
+
+def dtensor_type():
+    """Return DTensor class when distributed support is compiled, else None."""
+    global _dtensor_cls
+    if _dtensor_cls is _DTENSOR_UNRESOLVED:
+        try:
+            from tensorplay.distributed.tensor import DTensor
+        except ImportError:
+            _dtensor_cls = None
+        else:
+            _dtensor_cls = DTensor
+    return _dtensor_cls
+
+
+def unwrap_dtensor_arg(value):
+    DTensor = dtensor_type()
+    if DTensor is None:
+        return value
     if isinstance(value, DTensor):
         return value.to_local()
     sample_fn = getattr(value, "_sample", None)
@@ -47,9 +65,8 @@ def unwrap_dtensor_arg(value):
 
 
 def zeros_like(param):
-    from tensorplay.distributed.tensor import DTensor
-
-    if isinstance(param, DTensor):
+    DTensor = dtensor_type()
+    if DTensor is not None and isinstance(param, DTensor):
         local_zeros = zeros_like(param.to_local())
         return DTensor(
             local_zeros,
@@ -78,9 +95,8 @@ def zeros_like(param):
 
 
 def full_like(param, value):
-    from tensorplay.distributed.tensor import DTensor
-
-    if isinstance(param, DTensor):
+    DTensor = dtensor_type()
+    if DTensor is not None and isinstance(param, DTensor):
         local_full = full_like(param.to_local(), value)
         return DTensor(
             local_full,

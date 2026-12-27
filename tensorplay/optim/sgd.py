@@ -154,14 +154,16 @@ class SGD(Optimizer):
             # steady-state step; only first/mixed initialization needs the
             # Python-side state writeback.
             if group["momentum"] != 0 and momentum_buffer_state != 1:
-                from tensorplay.distributed.tensor import DTensor
+                from ._utils import dtensor_type
 
+                DTensor = dtensor_type()
                 state_params = [p for p in group["params"] if p.grad is not None]
                 for p, momentum_buffer in zip(
                     state_params, momentum_buffer_list, strict=True
                 ):
                     if (
-                        isinstance(p, DTensor)
+                        DTensor is not None
+                        and isinstance(p, DTensor)
                         and momentum_buffer is not None
                         and not isinstance(momentum_buffer, DTensor)
                     ):
@@ -622,10 +624,11 @@ def sgd(
     native_cuda_group=None,
     momentum_buffer_state=None,
 ):
-    from tensorplay.distributed.tensor import DTensor
+    from ._utils import dtensor_type
 
+    DTensor = dtensor_type()
     orig_params = params
-    has_dtensor = any(
+    has_dtensor = DTensor is not None and any(
         isinstance(p, DTensor)
         or (callable(getattr(p, "_sample", None)) and isinstance(p._sample(), DTensor))
         for p in params
