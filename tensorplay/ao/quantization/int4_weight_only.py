@@ -104,9 +104,22 @@ def _pack_int4_weight(
 def _int4_mm(
     input: tp.Tensor, packed: tp.Tensor, scale_zero: tp.Tensor, groupsize: int
 ) -> tp.Tensor:
-    if input.device.type == "cuda":
-        return tp._C._weight_int4pack_mm(input, packed, groupsize, scale_zero)
-    return tp._C._weight_int4pack_mm_for_cpu(input, packed, groupsize, scale_zero)
+    orig_shape = tuple(input.shape)
+    if input.dim() == 1:
+        x_2d = input.unsqueeze(0).contiguous()
+    elif input.dim() > 2:
+        x_2d = input.reshape(-1, orig_shape[-1]).contiguous()
+    else:
+        x_2d = input if input.is_contiguous() else input.contiguous()
+    if x_2d.device.type == "cuda":
+        out_2d = tp._C._weight_int4pack_mm(x_2d, packed, groupsize, scale_zero)
+    else:
+        out_2d = tp._C._weight_int4pack_mm_for_cpu(x_2d, packed, groupsize, scale_zero)
+    if len(orig_shape) == 1:
+        return out_2d.squeeze(0)
+    if len(orig_shape) > 2:
+        return out_2d.reshape(*orig_shape[:-1], out_2d.shape[-1])
+    return out_2d
 
 
 class _Int4WeightOnlyLinear(Function):
