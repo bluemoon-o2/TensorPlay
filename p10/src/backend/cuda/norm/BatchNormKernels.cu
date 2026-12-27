@@ -3,6 +3,8 @@
 #include "Dispatcher.h"
 #include "CUDARuntime.h"
 #include "CUDAContext.h"
+#include "GradMode.h"
+#include "InferenceMode.h"
 #include "Exception.h"
 #include "CUDNNUtils.h"
 #include "Half.h"
@@ -30,6 +32,149 @@ namespace tensorplay {
 namespace cuda {
 
 namespace ops = tensorplay::tpx::ops;
+
+namespace {
+
+// A normalization forward derives the batch statistics its backward needs,
+// and the two calls share the same operand.  Keeping the derived pair until
+// the backward asks for it spares a second reduction of that operand.
+// Storing a weak reference to the operand's TensorImpl prevents ABA pointer
+// reuse while allowing its device storage to be released immediately when no
+// strong reference remains; the version counter guards against in-place edits.
+struct RememberedStatistics {
+    weak_intrusive_ptr<TensorImpl> operand_weak;
+    const TensorImpl* operand_ptr = nullptr;
+    Tensor mean;
+    Tensor invstd;
+    uint32_t version = 0;
+    const void* stream = nullptr;
+    double eps = 0.0;
+
+    void clear() {
+        operand_weak.reset();
+        operand_ptr = nullptr;
+        mean = Tensor();
+        invstd = Tensor();
+        version = 0;
+        stream = nullptr;
+        eps = 0.0;
+    }
+
+    bool expired() const noexcept {
+        return operand_ptr == nullptr || operand_weak.expired();
+    }
+};
+
+constexpr size_t kStatisticsSlots = 32;
+
+// One instance per program: the extended routine and the dense routine of
+// this file are emitted separately, so the storage lives behind an inline
+// accessor whose local static the linker keeps once.
+struct StatisticsSlots {
+    std::mutex mutex;
+    std::array<RememberedStatistics, kStatisticsSlots> slots;
+    size_t next = 0;
+};
+
+inline StatisticsSlots& statistics_slots() {
+    static StatisticsSlots storage;
+    return storage;
+}
+
+bool batch_norm_needs_grad(const Tensor& input,
+                           const std::optional<Tensor>& weight,
+                           const std::optional<Tensor>& bias) {
+    if (!GradMode::is_enabled() || InferenceMode::is_enabled() ||
+        autograd_dispatch_excluded()) {
+        return false;
+    }
+    if (input.requires_grad()) return true;
+    if (weight.has_value() && weight->defined() && weight->requires_grad()) {
+        return true;
+    }
+    if (bias.has_value() && bias->defined() && bias->requires_grad()) {
+        return true;
+    }
+    return false;
+}
+
+void remember_batch_statistics(const Tensor& operand, const Tensor& mean,
+                               const Tensor& invstd, double eps) {
+    if (!operand.defined() || !GradMode::is_enabled() ||
+        InferenceMode::is_enabled() || autograd_dispatch_excluded()) {
+        return;
+    }
+    const TensorImpl* key = operand.impl().get();
+    const void* stream = getCurrentCUDAStream().stream();
+    StatisticsSlots& cache = statistics_slots();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    // One entry per operand: a second forward of the same tensor replaces the
+    // pair its predecessor left, so a lookup always answers with the most
+    // recent derivation instead of an older one that still matches.
+    RememberedStatistics* found = nullptr;
+    RememberedStatistics* reusable = nullptr;
+    for (RememberedStatistics& candidate : cache.slots) {
+        if (candidate.expired()) {
+            if (candidate.operand_ptr != nullptr) {
+                candidate.clear();
+            }
+            if (reusable == nullptr) {
+                reusable = &candidate;
+            }
+            continue;
+        }
+        if (candidate.operand_ptr == key) {
+            found = &candidate;
+            break;
+        }
+    }
+    RememberedStatistics& slot = found != nullptr
+        ? *found
+        : (reusable != nullptr
+               ? *reusable
+               : cache.slots[cache.next++ % kStatisticsSlots]);
+    slot.operand_weak =
+        weak_intrusive_ptr<TensorImpl>(operand.unsafeGetTensorImpl());
+    slot.operand_ptr = key;
+    // The backward consumes the pair as values the forward derived, not as a
+    // path back to the operand, so it carries no dependency of its own.
+    slot.mean = mean.detach();
+    slot.invstd = invstd.detach();
+    slot.version = operand._version();
+    slot.stream = stream;
+    slot.eps = eps;
+}
+
+bool recall_batch_statistics(const Tensor& operand, double eps, Tensor& mean,
+                             Tensor& invstd) {
+    if (!operand.defined() || !operand.impl()->version_counter().is_enabled()) {
+        return false;
+    }
+    const TensorImpl* key = operand.impl().get();
+    const uint32_t version = operand._version();
+    const void* stream = getCurrentCUDAStream().stream();
+    StatisticsSlots& cache = statistics_slots();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    for (RememberedStatistics& slot : cache.slots) {
+        if (slot.expired()) {
+            if (slot.operand_ptr != nullptr) {
+                slot.clear();
+            }
+            continue;
+        }
+        if (slot.operand_ptr == key &&
+            slot.version == version && slot.stream == stream &&
+            slot.eps == eps) {
+            mean = std::move(slot.mean);
+            invstd = std::move(slot.invstd);
+            slot.clear();
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
 
 #ifdef USE_CUDNN
 
@@ -87,86 +232,6 @@ namespace batch_norm {
 std::tuple<Tensor, Tensor> batch_norm_stats_cuda(const Tensor& input,
                                                  double epsilon);
 }
-
-namespace {
-
-// A normalization forward derives the batch statistics its backward needs,
-// and the two calls share the same operand.  Keeping the derived pair until
-// the backward asks for it spares a second reduction of that operand.  The
-// entry holds the operand itself, so its storage cannot be recycled in
-// between, and the version guards an in-place edit of its values.
-struct RememberedStatistics {
-    Tensor operand;
-    Tensor mean;
-    Tensor invstd;
-    uint32_t version = 0;
-    const void* stream = nullptr;
-    double eps = 0.0;
-};
-
-constexpr size_t kStatisticsSlots = 32;
-
-// One instance per program: the extended routine and the dense routine of
-// this file are emitted separately, so the storage lives behind an inline
-// accessor whose local static the linker keeps once.
-struct StatisticsSlots {
-    std::mutex mutex;
-    std::array<RememberedStatistics, kStatisticsSlots> slots;
-    size_t next = 0;
-};
-
-inline StatisticsSlots& statistics_slots() {
-    static StatisticsSlots storage;
-    return storage;
-}
-
-void remember_batch_statistics(const Tensor& operand, const Tensor& mean,
-                               const Tensor& invstd, double eps) {
-    StatisticsSlots& cache = statistics_slots();
-    std::lock_guard<std::mutex> lock(cache.mutex);
-    // One entry per operand: a second forward of the same tensor replaces the
-    // pair its predecessor left, so a lookup always answers with the most
-    // recent derivation instead of an older one that still matches.
-    RememberedStatistics* found = nullptr;
-    for (RememberedStatistics& candidate : cache.slots) {
-        if (candidate.operand.defined() &&
-            candidate.operand.impl() == operand.impl()) {
-            found = &candidate;
-            break;
-        }
-    }
-    RememberedStatistics& slot = found != nullptr
-        ? *found
-        : cache.slots[cache.next++ % kStatisticsSlots];
-    slot.operand = operand;
-    // The backward consumes the pair as values the forward derived, not as a
-    // path back to the operand, so it carries no dependency of its own.
-    slot.mean = mean.detach();
-    slot.invstd = invstd.detach();
-    slot.version = operand._version();
-    slot.stream = getCurrentCUDAStream().stream();
-    slot.eps = eps;
-}
-
-bool recall_batch_statistics(const Tensor& operand, double eps, Tensor& mean,
-                             Tensor& invstd) {
-    if (!operand.impl()->version_counter().is_enabled()) return false;
-    const void* stream = getCurrentCUDAStream().stream();
-    StatisticsSlots& cache = statistics_slots();
-    std::lock_guard<std::mutex> lock(cache.mutex);
-    for (RememberedStatistics& slot : cache.slots) {
-        if (slot.operand.defined() && slot.operand.impl() == operand.impl() &&
-            slot.version == operand._version() && slot.stream == stream &&
-            slot.eps == eps) {
-            mean = slot.mean;
-            invstd = slot.invstd;
-            return true;
-        }
-    }
-    return false;
-}
-
-}  // namespace
 
 Tensor batch_norm_cudnn(
     const Tensor& input,
@@ -284,8 +349,8 @@ Tensor batch_norm_cudnn(
     CUDNN_CHECK(cudnnDestroyTensorDescriptor(bn_desc));
     CUDNN_CHECK(cudnnDestroyTensorDescriptor(y_desc));
     CUDNN_CHECK(cudnnDestroyTensorDescriptor(x_desc));
-    if (training) {
-        remember_batch_statistics(input_bn, saved_mean, saved_inverse_variance,
+    if (training && batch_norm_needs_grad(input, weight_opt, bias_opt)) {
+        remember_batch_statistics(input, saved_mean, saved_inverse_variance,
                                   eps);
     }
     return output;
@@ -335,7 +400,7 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_cudnn(
     if (training) {
         // The forward derived the batch statistics and left them for this
         // call; only a miss falls back to reducing the operand again.
-        if (!recall_batch_statistics(input_bn, eps, saved_mean,
+        if (!recall_batch_statistics(input, eps, saved_mean,
                                      saved_inverse_variance)) {
             std::tie(saved_mean, saved_inverse_variance) =
                 batch_norm::batch_norm_stats_cuda(input_bn, eps);
@@ -1522,8 +1587,10 @@ Tensor batch_norm_cuda(
             x, running_mean, running_var, momentum);
         invstd = ops::rsqrt(var + Scalar(eps));
         // The backward asks for the same pair, so leave it keyed on the
-        // operand it belongs to.
-        remember_batch_statistics(x, mean, invstd, eps);
+        // operand it belongs to when a backward pass may follow.
+        if (batch_norm_needs_grad(input, weight, bias)) {
+            remember_batch_statistics(input, mean, invstd, eps);
+        }
     } else {
         std::tie(mean, invstd) = running_statistics(x, running_mean, running_var, eps);
     }
@@ -1557,7 +1624,7 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_cuda(
     if (training) {
         // The forward derived this pair and left it for this call; only a miss
         // reduces the operand again.
-        if (!recall_batch_statistics(x, eps, mean, invstd)) {
+        if (!recall_batch_statistics(input, eps, mean, invstd)) {
             std::tie(mean, invstd) = batch_norm::batch_norm_stats_cuda(x, eps);
         }
     } else {
