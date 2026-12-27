@@ -356,15 +356,35 @@ If you want to use the {} GPU with TensorPlay, please check the instructions on 
             )
 
 
+def _has_queued_calls() -> bool:
+    return bool(_queued_calls) or any(_lazy_seed_tracker.get_calls())
+
+
 def is_initialized():
     r"""Return whether TensorPlay's CUDA state has been initialized."""
-    return (_initialized or (not _queued_calls and _is_cpp_initialized())) and not _is_in_bad_fork()
+    return (
+        _initialized or (not _has_queued_calls() and _is_cpp_initialized())
+    ) and not _is_in_bad_fork()
 
 
 def _lazy_call(callable, **kwargs):
+    # Never invoke user callbacks while holding _initialization_lock:
+    # callbacks such as manual_seed_all may re-enter _lazy_init or _lazy_call.
+    # While _lazy_init drains _queued_calls on this thread, is_initializing is
+    # set so reentrant callbacks run immediately without re-acquiring the lock.
+    if is_initialized() or hasattr(_tls, "is_initializing"):
+        callable()
+        return
+
+    if _is_cpp_initialized() and not _is_in_bad_fork():
+        _lazy_init()
+        callable()
+        return
+
+    run_now = False
     with _initialization_lock:
-        if is_initialized():
-            callable()
+        if is_initialized() or (_is_cpp_initialized() and not _is_in_bad_fork()):
+            run_now = True
         else:
             global _lazy_seed_tracker
             if kwargs.get("seed_all", False):
@@ -374,6 +394,11 @@ def _lazy_call(callable, **kwargs):
             else:
                 # Don't store the actual traceback to avoid memory cycle
                 _queued_calls.append((callable, traceback.format_stack()))
+
+    if run_now:
+        if not is_initialized():
+            _lazy_init()
+        callable()
 
 
 class DeferredCudaCallError(Exception):
