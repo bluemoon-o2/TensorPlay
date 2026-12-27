@@ -638,8 +638,31 @@ def _lower_stax_region(
         )
         return graph_module.recompile()
     finally:
+        single_output_from_graph = (
+            bool(getattr(graph, "single_output", False))
+            if graph is not None
+            else None
+        )
         if graph is not None:
             _exit_lowered_graph_scope()
+            # Release lowering-time references to live example inputs and IR
+            # containers immediately so closures on GraphLowering cannot retain
+            # Step-0 activations until a cyclic GC pass runs.
+            graph.example_inputs = ()
+            graph.env = {}
+            graph.args_iter = iter(())
+            graph._keyword_args = {}
+            graph.user_to_last_uses = {}
+            graph.submodules = {}
+            graph.last_node = None
+            if hasattr(graph, "constants"):
+                graph.constants = {}
+            if hasattr(graph, "graph_inputs"):
+                graph.graph_inputs = {}
+            if hasattr(graph, "buffers"):
+                graph.buffers = []
+            graph.scheduler = None
+            graph = None
     # The generated entry point takes the region's arguments as one sequence,
     # because that is how the written-out code receives them, and it hands back
     # a sequence of results for the same reason.  Everything that calls a
@@ -653,8 +676,8 @@ def _lower_stax_region(
 
         input_guard = guard_from_payload(artifact.guard_sources)
     single_output = (
-        bool(getattr(graph, "single_output", False))
-        if graph is not None
+        single_output_from_graph
+        if single_output_from_graph is not None
         else artifact.single_output
     )
     # The generated entry point takes the region's arguments as one sequence,

@@ -426,6 +426,10 @@ class TpChoices:
         xvals_per_block = 128
         xblocks = (numel_hint + xvals_per_block - 1) // xvals_per_block
         if total < min_elements_per_device:
+            # Tiny outer reductions finish faster in a single launch than
+            # paying a split scratch buffer write/read and second launch.
+            if reduction_numel_hint <= 256 and total <= 131072:
+                return 1
             split_size = min_elements_per_thread
         elif total < max_elements_per_device:
             target_blocks = num_sm * threads_per_sm // num_threads

@@ -377,6 +377,27 @@ class SymbolicGraphInterpreter(Interpreter):
             return self.call_method("reshape", args, kwargs)
         if target is tp.flatten:
             return self.call_method("flatten", args, kwargs)
+        cat_targets = (
+            tp.cat,
+            getattr(tp, "concat", None),
+            getattr(tp, "concatenate", None),
+            getattr(getattr(tp.ops.tp, "cat", None), "default", None),
+        )
+        if target in cat_targets and tp.is_grad_enabled() and not kwargs.get("out"):
+            tensors = args[0] if args else kwargs.get("tensors", ())
+            dim = args[1] if len(args) > 1 else kwargs.get("dim", 0)
+            if (
+                isinstance(tensors, (list, tuple))
+                and len(tensors) > 1
+                and any(isinstance(t, tp.Tensor) and t.requires_grad for t in tensors)
+            ):
+                norm_dim = int(dim)
+                if norm_dim < 0:
+                    norm_dim += tensors[0].dim()
+                sizes = tuple(
+                    tp.ops.tp.sym_size.int(t, norm_dim) for t in tensors
+                )
+                return _SymbolicCat.apply(norm_dim, sizes, *tensors)
         return super().call_function(target, args, kwargs)
 
     def basic_index(self, value, index):
@@ -482,6 +503,32 @@ def map_native_symbol(tracer, value):
     result = emit(ast.parse(text, mode="eval").body)
     tracer.native_shape_nodes[text] = result
     return result
+
+
+class _SymbolicCat(tp.autograd.Function):
+    """Preserve symbolic slice bounds across cat backward under dynamic tracing."""
+
+    @staticmethod
+    def forward(ctx, dim, sizes, *tensors):
+        ctx.dim = dim
+        ctx.sizes = sizes
+        return tp.ops.tp.cat.default(list(tensors), dim)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        dim = ctx.dim
+        offset = 0
+        grads = []
+        for index, sz in enumerate(ctx.sizes):
+            end = offset + sz
+            if ctx.needs_input_grad[index + 2]:
+                grads.append(
+                    tp.ops.tp.slice.Tensor(grad_output, dim, offset, end, 1)
+                )
+            else:
+                grads.append(None)
+            offset = end
+        return (None, None, *grads)
 
 
 class SymbolicDispatchMode(ProxyTensorDispatchMode):

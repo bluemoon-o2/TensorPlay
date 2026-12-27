@@ -1036,6 +1036,11 @@ def lower_matmul_default(mat1, mat2):
         if dtype1 != dtype2:
             mat2 = to_dtype(mat2, dtype1)
             mat2.data.realize()
+    from .bmm import maybe_decompose_degenerate_bmm
+
+    decomposed = maybe_decompose_degenerate_bmm(mat1, mat2)
+    if decomposed is not None:
+        return decomposed
     flipped = _flipped_matmul(mat1, mat2)
     if flipped is not None:
         return flipped

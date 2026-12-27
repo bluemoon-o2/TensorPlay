@@ -718,13 +718,19 @@ _RECOMPUTABLE_NAMES = frozenset({
     "scalar_tensor", "ones", "new_zeros", "lift_fresh_copy", "arange", "triu",
     "var_mean", "isinf", "any", "full", "as_strided", "zeros", "empty",
     "empty_like", "argmax", "maximum", "index", "gather", "alias", "t",
-    "permute", "split", "chunk", "zeros_like",
+    "permute", "split", "chunk", "zeros_like", "detach", "transpose",
+    "adjoint", "mT", "mH", "conj", "conj_physical", "movedim", "moveaxis",
+    "swapaxes", "swapdims", "narrow", "unbind", "diagonal", "view_as_real",
+    "view_as_complex", "broadcast_to", "contiguous",
 })
 
 #: Operations that only re-read memory another value owns.
 _VIEW_NAMES = frozenset({
-    "squeeze", "unsqueeze", "alias", "view", "slice", "t", "expand",
-    "as_strided", "permute", "select", "split", "chunk",
+    "squeeze", "unsqueeze", "alias", "view", "_unsafe_view", "slice", "t",
+    "expand", "as_strided", "permute", "select", "split", "chunk", "detach",
+    "transpose", "adjoint", "mT", "mH", "conj", "movedim", "moveaxis",
+    "swapaxes", "swapdims", "narrow", "unbind", "diagonal", "view_as_real",
+    "view_as_complex", "broadcast_to",
 })
 
 #: Operations that draw from a generator: computing one again gives another
@@ -962,6 +968,8 @@ def _choose_saved_values(
             return None
         if _op_name(node) == "getitem":
             return None
+        if _is_layout_reader(node):
+            return None
         if not _is_recomputable(node):
             return "not a cheap operation"
         if materialized_in_backward(node) and not _ancestors_already_saved_for_backward(node):
@@ -981,6 +989,10 @@ def _choose_saved_values(
         if not _is_tensor_val(val):
             # Several values, or none: there is no one buffer to keep.
             return _INF
+        if _is_layout_reader(node):
+            # Views and reshapes alias or cheaply re-index their base tensor
+            # and are recomputed in the backward pass instead of saved.
+            return _INF
         size = int(_nbytes(val) * (1.1 ** max(min(dist[node], 100), 1)))
         return size if materialized(node) else size * 2
 
@@ -992,7 +1004,7 @@ def _choose_saved_values(
         capacity.setdefault(u, {})[v] = c
 
     def ban(node: Node) -> None:
-        if _is_view(node) or is_leaf(node) or is_bw(node):
+        if _is_layout_reader(node) or is_leaf(node) or is_bw(node):
             return
         banned.add(node)
         edge(source, f"{node.name}_in", _INF)

@@ -222,26 +222,39 @@ class ShapeProp(_ShapePropInterpreter, PassBase):
     def propagate(self, *args: Any, **kwargs: Any) -> Any:
         if self.module is None:
             raise RuntimeError("ShapeProp.propagate requires a GraphModule")
-        if self.fake_mode is not None and (
-            _contains_nested(args) or _contains_nested(kwargs)
-        ):
-            saved_fake_mode = self.fake_mode
-            self.fake_mode = None
-            try:
-                return Interpreter.run(self, *args, **kwargs)
-            finally:
-                self.fake_mode = saved_fake_mode
-        return Interpreter.run(
-            self,
-            *self._propagate_inputs(args),
-            **kwargs,
-        )
+        try:
+            if self.fake_mode is not None and (
+                _contains_nested(args) or _contains_nested(kwargs)
+            ):
+                saved_fake_mode = self.fake_mode
+                self.fake_mode = None
+                try:
+                    return Interpreter.run(self, *args, **kwargs)
+                finally:
+                    self.fake_mode = saved_fake_mode
+            return Interpreter.run(
+                self,
+                *self._propagate_inputs(args),
+                **kwargs,
+            )
+        finally:
+            self.env.clear()
+            self.args_iter = iter(())
+            self._keyword_args = {}
+            self.last_node = None
 
     def __call__(self, graph_module: Any, *args: Any, **kwargs: Any) -> Any:
         if isinstance(graph_module, GraphModule):
             self._set_module(graph_module)
             values = self.example_inputs if not args and not kwargs else args
-            self.propagate(*values, **kwargs)
+            try:
+                self.propagate(*values, **kwargs)
+            finally:
+                self.example_inputs = ()
+                self.submodules = {}
+                self.user_to_last_uses = {}
+                self.module = None
+                self.graph = None
             return PassResult(graph_module, False)
         if self.module is None:
             raise TypeError("ShapeProp expects a GraphModule before input values")

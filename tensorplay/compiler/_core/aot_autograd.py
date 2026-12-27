@@ -1194,16 +1194,34 @@ def aot_function(
             else:
                 if not compiled_bw_box:
                     from tensorplay.graph.passes.shape_prop import ShapeProp
+                    from tensorplay._subclasses import FakeTensorMode
 
+                    bw_device = next(
+                        (
+                            value.device
+                            for value in inputs
+                            if isinstance(value, tensorplay.Tensor)
+                        ),
+                        None,
+                    )
                     with tensorplay.no_grad():
-                        ShapeProp(inputs, record_values=False)(bw_module)
+                        try:
+                            ShapeProp(
+                                inputs,
+                                FakeTensorMode(bw_device),
+                                record_values=False,
+                            )(bw_module)
+                        except Exception:  # noqa: BLE001 - concrete fallback
+                            ShapeProp(inputs, record_values=False)(bw_module)
                     compiled_bw_box.append(bw_compiler(bw_module, inputs))
                     _mark_replays_under_autograd(compiled_bw_box[0])
                     _release_recorded_values(bw_module)
                     run_training._tensorplay_backward_codegen = getattr(
                         compiled_bw_box[0], "_tensorplay_codegen", None
                     )
-                grads = iter(_call(compiled_bw_box[0], inputs))
+                bw_out = _call(compiled_bw_box[0], inputs)
+                inputs = None
+                grads = iter(bw_out)
             reached = iter(grad_reached)
             out = []
             for needed in grad_mask:

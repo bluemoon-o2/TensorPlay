@@ -234,22 +234,28 @@ def fallback_node_due_to_unsupported_type(node, allow_cpu_inputs=True):
         if not isinstance(inp_out_node, Node):
             return False
 
-        if "val" not in inp_out_node.meta:
-            return False
+        candidates = []
+        if "val" in inp_out_node.meta:
+            candidates.extend(tree_leaves(inp_out_node.meta["val"]))
+        if "tensor_meta" in inp_out_node.meta:
+            candidates.extend(tree_leaves(inp_out_node.meta["tensor_meta"]))
 
-        for meta in tree_leaves(inp_out_node.meta["val"]):
-            # The value recorded on a node is what a lowering reads the type
-            # from, and only a tensor carries a type; anything else in the
-            # position says nothing about what the node holds.
-            if not isinstance(meta, tp.Tensor):
+        for meta in candidates:
+            if isinstance(meta, tp.Tensor):
+                if is_output:
+                    if unsupported_output_tensor(meta, node):
+                        return True
+                else:
+                    if unsupported_input_tensor(meta, node):
+                        return True
                 continue
-
-            if is_output:
-                if unsupported_output_tensor(meta, node):
-                    return True
-            else:
-                if unsupported_input_tensor(meta, node):
-                    return True
+            dtype = getattr(meta, "dtype", None)
+            if dtype is not None and _is_complex(dtype):
+                if is_output and target_name(node.target) == "view.dtype":
+                    continue
+                return True
+            if bool(getattr(meta, "is_sparse", False)):
+                return True
 
         return False
 
@@ -363,6 +369,47 @@ def trace_decompositions() -> dict:
         ):
             continue
         traced[op] = fn
+    _emb_bwd_op = getattr(tp_ops, "embedding_dense_backward", None)
+    _emb_bwd_default = getattr(_emb_bwd_op, "default", None) if _emb_bwd_op is not None else None
+    if _emb_bwd_default is not None and _emb_bwd_default in traced:
+        _orig_emb_bwd = traced[_emb_bwd_default]
+
+        def _symint_safe_embedding_dense_backward(
+            grad_output, indices, num_weights, padding_idx, scale_grad_by_freq
+        ):
+            has_sym = any(
+                isinstance(s, tp.SymInt)
+                for s in (*grad_output.shape, *indices.shape)
+            ) or isinstance(num_weights, tp.SymInt)
+            if not has_sym:
+                return _orig_emb_bwd(
+                    grad_output, indices, num_weights, padding_idx, scale_grad_by_freq
+                )
+            result_dtype = grad_output.dtype
+            comp_dtype = (
+                tp.float32
+                if result_dtype in (tp.float16, tp.bfloat16)
+                else result_dtype
+            )
+            grad_out = grad_output.to(comp_dtype)
+            idx = indices.to(tp.int64)
+            valid = (idx >= 0) & (idx < num_weights)
+            if scale_grad_by_freq:
+                counts = idx.new_zeros((num_weights,))
+                counts = tp.ops.tp._unsafe_masked_index_put_accumulate.default(
+                    counts, valid, [idx], tp.ones_like(idx)
+                )
+                scale = tp.ops.tp._unsafe_masked_index.default(counts, valid, [idx], 1)
+                grad_out = grad_out / scale.unsqueeze(-1)
+            mask = valid & (idx != padding_idx)
+            mask = mask.reshape(tuple(mask.shape) + (1,) * (grad_out.dim() - mask.dim()))
+            trailing = tuple(grad_out.shape[idx.dim() :])
+            grad_weight = grad_out.new_zeros((num_weights,) + trailing)
+            return tp.ops.tp._unsafe_masked_index_put_accumulate.default(
+                grad_weight, mask, [idx], grad_out
+            ).to(result_dtype)
+
+        traced[_emb_bwd_default] = _symint_safe_embedding_dense_backward
     return traced
 
 

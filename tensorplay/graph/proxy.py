@@ -372,6 +372,15 @@ def _container_element(sample: Any, key: Any) -> Any:
     return element
 
 
+def _is_domain_leaving_proxy(proxy: "Proxy") -> bool:
+    node = getattr(proxy, "node", None)
+    return (
+        node is not None
+        and node.op == "call_method"
+        and node.target in ("tolist", "numpy")
+    )
+
+
 class Proxy:
     """Symbolic value used while the frontend captures Python operations.
 
@@ -478,8 +487,14 @@ class Proxy:
         # A container-typed sample whose element is a plain Python value (a
         # callable, a scalar, ...) resolves concretely: such elements are not
         # graph values, and their extraction is part of the compile
-        # signature the way other metadata is.  Tensor elements stay symbolic.
-        if isinstance(key, (int, slice)) and not isinstance(key, bool):
+        # signature the way other metadata is.  Tensor elements and runtime
+        # data extracted via domain-leaving methods (.tolist()/.numpy()) stay
+        # symbolic so downstream indexing reads live values across graph breaks.
+        if (
+            isinstance(key, (int, slice))
+            and not isinstance(key, bool)
+            and not _is_domain_leaving_proxy(self)
+        ):
             sample = self._sample()
             if isinstance(sample, (tuple, list)):
                 element = _container_element(sample, key)
@@ -878,6 +893,13 @@ class Proxy:
         sample = self._sample()
         if isinstance(sample, (tuple, list)):
             if sample and any(_is_tp_tensor(item) for item in sample):
+                return (self[index] for index in range(len(sample)))
+            if _is_domain_leaving_proxy(self):
+                length_proxy = self.tracer.create_proxy(
+                    "call_function", len, (self,), {}
+                )
+                if length_proxy._sample() is not None:
+                    length_proxy._specialize("int", len(sample))
                 return (self[index] for index in range(len(sample)))
             self.tracer.data_specializations.append((self.node.name, "iter"))
             keep = getattr(self.tracer, "_keep_sample", None)

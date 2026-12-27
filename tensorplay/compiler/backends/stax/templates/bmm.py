@@ -227,6 +227,98 @@ def _bmm_shared_a_configs(dtype):
         }
 
 
+def maybe_decompose_degenerate_bmm(mat1, mat2, out_dtype=None, *, layout=None):
+    """Decompose degenerate 3D batched products into pointwise/reduction IR.
+
+    Handles two memory-bound shapes before operand realization so surrounding
+    elementwise and reduction loops can fuse without launching a GEMM kernel:
+    - Outer products ``[B, M, 1] x [B, 1, N]`` -> broadcasted multiply.
+    - Batched matvec / dot products (``M == 1`` or ``N == 1``, bounded ``K``)
+      -> multiply + reduction along ``K`` (with FP32 accumulation for half types).
+    """
+
+    if layout is not None:
+        return None
+    if not (hasattr(mat1, "get_size") and hasattr(mat2, "get_size")):
+        return None
+    sizevars = V.graph.sizevars
+    raw_left_size = list(mat1.get_size())
+    raw_right_size = list(mat2.get_size())
+    if len(raw_left_size) != 3 or len(raw_right_size) != 3:
+        return None
+    dtype = mat1.get_dtype()
+    target_dtype = out_dtype if out_dtype is not None else dtype
+    device_type = mat1.get_device().type
+    _decomposable_dtypes = (tp.float16, tp.bfloat16, tp.float32, tp.float64)
+    if (
+        device_type != mat2.get_device().type
+        or dtype != mat2.get_dtype()
+        or dtype not in _decomposable_dtypes
+        or target_dtype not in _decomposable_dtypes
+    ):
+        return None
+
+    b_dim, m_dim, k_dim = raw_left_size
+    b2_dim, k2_dim, n_dim = raw_right_size
+    if not sizevars.statically_known_true(b_dim == b2_dim):
+        return None
+    if not sizevars.statically_known_true(k_dim == k2_dim):
+        return None
+    nonempty = (
+        not sizevars.statically_known_true(b_dim == 0)
+        and not sizevars.statically_known_true(m_dim == 0)
+        and not sizevars.statically_known_true(n_dim == 0)
+    )
+    if not nonempty:
+        return None
+
+    # Outer-product specialization: [B, M, 1] x [B, 1, N] -> [B, M, N].
+    if sizevars.statically_known_true(k_dim == 1):
+        from ..op_lowerings import lower_mul, to_dtype
+
+        a_ir, b_ir = mat1, mat2
+        if dtype in (tp.float16, tp.bfloat16):
+            a_ir = to_dtype(a_ir, tp.float32)
+            b_ir = to_dtype(b_ir, tp.float32)
+        out_ir = lower_mul(a_ir, b_ir)
+        if out_ir.get_dtype() != target_dtype:
+            out_ir = to_dtype(out_ir, target_dtype)
+        return out_ir
+
+    # Batched matvec / dot-product specialization: M == 1 or N == 1 with
+    # bounded contraction length K.
+    m_is_one = sizevars.statically_known_true(m_dim == 1)
+    n_is_one = sizevars.statically_known_true(n_dim == 1)
+    if (
+        (m_is_one or n_is_one)
+        and sizevars.statically_known_gt(k_dim, 0)
+        and (
+            device_type == "cpu"
+            or (
+                device_type == "cuda"
+                and sizevars.statically_known_leq(k_dim, 512)
+            )
+        )
+    ):
+        from ..op_lowerings import lower_mul, lower_permute, lower_sum, to_dtype
+
+        a_ir, b_ir = mat1, mat2
+        if dtype in (tp.float16, tp.bfloat16):
+            a_ir = to_dtype(a_ir, tp.float32)
+            b_ir = to_dtype(b_ir, tp.float32)
+        if n_is_one:
+            prod = lower_mul(a_ir, lower_permute(b_ir, [0, 2, 1]))
+            out_ir = lower_sum(prod, dim=2, keepdim=True)
+        else:
+            prod = lower_mul(lower_permute(a_ir, [0, 2, 1]), b_ir)
+            out_ir = lower_sum(prod, dim=1, keepdim=True)
+        if out_ir.get_dtype() != target_dtype:
+            out_ir = to_dtype(out_ir, target_dtype)
+        return out_ir
+
+    return None
+
+
 @register_lowering(framework.bmm)
 def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
     """A product over a leading axis, and the candidates to measure it with.
@@ -245,6 +337,12 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
     )
     from ..kernel_inputs import MMKernelInputs
     from .select_algorithm import autotune_select_algorithm, get_template_configs
+
+    decomposed = maybe_decompose_degenerate_bmm(
+        mat1, mat2, out_dtype=out_dtype, layout=layout
+    )
+    if decomposed is not None:
+        return decomposed
 
     # A call the framework's own product is better at is not offered a template
     # at all: the measurement would be comparing two answers to a different

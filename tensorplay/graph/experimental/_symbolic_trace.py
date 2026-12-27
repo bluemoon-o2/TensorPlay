@@ -243,6 +243,40 @@ class SymbolicShapeTracer(Tracer):
                 size if index == axis else item for index, item in enumerate(shape)
             )
 
+    def resolve_sample(self, value):
+        from ..node import Node
+        from ..proxy import Proxy
+        from ..tracer import _UNRESOLVED
+
+        resolved = super().resolve_sample(value)
+        if resolved is not _UNRESOLVED or self.example_run is None:
+            return resolved
+        from tensorplay.export._example_run import MISSING
+
+        if isinstance(value, Proxy):
+            item = self.example_run.value(value.node)
+            return _UNRESOLVED if item is MISSING else self.example_run._concrete(item)
+        if isinstance(value, Node):
+            item = self.example_run.value(value)
+            return _UNRESOLVED if item is MISSING else self.example_run._concrete(item)
+        if isinstance(value, tuple):
+            items = [self.resolve_sample(v) for v in value]
+            return _UNRESOLVED if any(i is _UNRESOLVED for i in items) else tuple(items)
+        if isinstance(value, list):
+            items = [self.resolve_sample(v) for v in value]
+            return _UNRESOLVED if any(i is _UNRESOLVED for i in items) else items
+        if isinstance(value, dict):
+            items = {k: self.resolve_sample(v) for k, v in value.items()}
+            return _UNRESOLVED if any(v is _UNRESOLVED for v in items.values()) else items
+        if isinstance(value, slice):
+            start = self.resolve_sample(value.start)
+            stop = self.resolve_sample(value.stop)
+            step = self.resolve_sample(value.step)
+            if start is _UNRESOLVED or stop is _UNRESOLVED or step is _UNRESOLVED:
+                return _UNRESOLVED
+            return slice(start, stop, step)
+        return resolved
+
     def known_metadata(self, proxy, name):
         from tensorplay.export._shape_rules import Shaped
 
@@ -298,7 +332,7 @@ class SymbolicShapeTracer(Tracer):
                 return result
         proxy = super().create_proxy(kind, target, args, kwargs)
         if kind in ("call_function", "call_method") and self.example_run is not None:
-            from tensorplay.export._shape_rules import Shaped
+            from tensorplay.export._shape_rules import Data, Shaped
             from ..node import map_aggregate
 
             leaves = []
@@ -321,5 +355,8 @@ class SymbolicShapeTracer(Tracer):
                     value, None, pytype, bool(hint) if pytype is bool else int(hint)
                 )
             elif isinstance(value, Shaped):
+                proxy.node.meta["val"] = value.example
+            elif isinstance(value, Data):
+                self._node_samples[proxy.node.name] = value.example
                 proxy.node.meta["val"] = value.example
         return proxy

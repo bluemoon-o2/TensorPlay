@@ -52,6 +52,15 @@ from .tracer import _UNRESOLVED
 _MISSING = object()
 _IO_TYPES = (io.TextIOBase, io.BufferedIOBase, io.RawIOBase)
 _MUTABLE_CONTAINER_TYPES = (list, dict, set, bytearray, collections.deque, *_IO_TYPES)
+_LOCAL_CONTAINER_CONSTRUCTORS = frozenset(
+    {
+        builtins.list,
+        builtins.dict,
+        builtins.set,
+        builtins.bytearray,
+        collections.deque,
+    }
+)
 
 # Methods whose invocation mutates a Python container or external sink.
 _MUTATING_METHODS = frozenset(
@@ -485,6 +494,70 @@ def _collect_object_refs(spec: Any, out: list[Any]) -> None:
             _collect_object_refs(item, out)
 
 
+def _collect_container_ids(
+    value: Any,
+    local_ids: set[int],
+    out: set[int],
+    seen: set[int] | None = None,
+) -> None:
+    if seen is None:
+        seen = set()
+    if isinstance(value, (_ObjectRef, _Const)):
+        _collect_container_ids(value.value, local_ids, out, seen)
+        return
+    if isinstance(value, _NodeRef):
+        return
+    if isinstance(value, tuple) and value and value[0] in ("tuple", "list", "dict", "slice"):
+        kind = value[0]
+        if kind in ("tuple", "list"):
+            for item in value[1]:
+                _collect_container_ids(item, local_ids, out, seen)
+        elif kind == "dict":
+            for key, item in value[1]:
+                _collect_container_ids(key, local_ids, out, seen)
+                _collect_container_ids(item, local_ids, out, seen)
+        elif kind == "slice":
+            for item in value[1:]:
+                _collect_container_ids(item, local_ids, out, seen)
+        return
+    if value is None or isinstance(
+        value, (bool, int, float, complex, str, bytes, range, type, Node, Proxy, tensorplay.Tensor)
+    ):
+        return
+    marker = id(value)
+    if marker in seen:
+        return
+    seen.add(marker)
+    if marker in local_ids:
+        out.add(marker)
+    if isinstance(value, (tuple, list, set, frozenset, collections.deque)):
+        for item in value:
+            _collect_container_ids(item, local_ids, out, seen)
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            _collect_container_ids(key, local_ids, out, seen)
+            _collect_container_ids(item, local_ids, out, seen)
+
+
+def _action_receiver(action: _Action) -> Any:
+    owner = getattr(action.target, "__self__", None)
+    if owner is not None:
+        return owner
+    idx = _receiver_argument_index(action.target)
+    if idx is not None:
+        args_spec = action.args_spec
+        if (
+            isinstance(args_spec, tuple)
+            and len(args_spec) == 2
+            and args_spec[0] == "tuple"
+            and idx < len(args_spec[1])
+        ):
+            receiver_spec = args_spec[1][idx]
+            if isinstance(receiver_spec, (_ObjectRef, _Const)):
+                return receiver_spec.value
+    return _MISSING
+
+
 def _receiver_argument_index(target: Any) -> int | None:
     if target in (
         operator.setitem,
@@ -697,6 +770,8 @@ class _FrameRuntime:
         self._transformed: dict[int, Any] = {}
         self._originals: dict[int, Any] = {}
         self._state_containers: set[int] = set()
+        self._local_containers: set[int] = set()
+        self._local_container_refs: list[Any] = []
         self._opaque_samples: dict[str, Any] = {}
         self._used_opaque = False
         self._lock = threading.RLock()
@@ -704,6 +779,12 @@ class _FrameRuntime:
         # Bound helper name is injected as a closure free variable so user
         # globals are never modified by the frontend.
         self._closure_name = "__tp_frame_runtime__"
+
+    def track_local(self, obj: Any) -> Any:
+        if isinstance(obj, _MUTABLE_CONTAINER_TYPES) and not isinstance(obj, _IO_TYPES):
+            self._local_containers.add(id(obj))
+            self._local_container_refs.append(obj)
+        return obj
 
     # -- call routing -------------------------------------------------------
 
@@ -722,8 +803,23 @@ class _FrameRuntime:
 
         try:
             if transformed_target is not None:
-                return transformed_target(*args, **kwargs)
-            return target(*args, **kwargs)
+                result = transformed_target(*args, **kwargs)
+            else:
+                result = target(*args, **kwargs)
+            if (
+                isinstance(result, _MUTABLE_CONTAINER_TYPES)
+                and not isinstance(result, _IO_TYPES)
+                and not isinstance(target, (Proxy, Node))
+                and (
+                    (isinstance(target, type) and target in _LOCAL_CONTAINER_CONSTRUCTORS)
+                    or (
+                        getattr(target, "__name__", None) == "copy"
+                        and isinstance(getattr(target, "__self__", None), _MUTABLE_CONTAINER_TYPES)
+                    )
+                )
+            ):
+                return self.track_local(result)
+            return result
         except GraphCaptureError:
             raise
         except Exception as error:  # noqa: BLE001 - converted below
@@ -995,6 +1091,16 @@ class _FrameRuntime:
         tracer._node_samples[node.name] = sample_output
         self._opaque_samples[node.name] = sample_output
         node.meta["val"] = sample_output
+        example_run = getattr(tracer, "example_run", None)
+        if example_run is not None:
+            from tensorplay.export._shape_rules import Data
+
+            if isinstance(sample_output, tensorplay.Tensor):
+                example_run._values[node.name] = example_run._wrap_fixed(
+                    sample_output, copy=False
+                )
+            else:
+                example_run._values[node.name] = Data(sample_output)
         return proxy
 
     # -- source instrumentation --------------------------------------------
@@ -1077,11 +1183,70 @@ class _FrameRuntime:
 
         return not self._used_opaque and self.extra_count == 0
 
+    def _prune_non_escaping_local_actions(self, graph: Any) -> None:
+        if not self.actions or not self._local_containers:
+            return
+        local_ids = self._local_containers
+        receivers = [_action_receiver(action) for action in self.actions]
+
+        escaped_actions: set[int] = set()
+        escaped_containers: set[int] = set()
+
+        # Any local container returned directly as a constant in the graph
+        # output is observable by the caller and counts as escaped.
+        output_node = graph.output_node
+        if output_node is not None:
+            _collect_container_ids(output_node.args, local_ids, escaped_containers)
+
+        # Seed with every action whose receiver is external (not a local
+        # container created inside the traced frame).
+        for idx, receiver in enumerate(receivers):
+            if receiver is _MISSING or id(receiver) not in local_ids:
+                escaped_actions.add(idx)
+
+        # Fixed-point propagation: any local container referenced by an
+        # escaped action escapes as well, pulling in mutations on it.
+        worklist = list(escaped_actions)
+        while worklist:
+            idx = worklist.pop()
+            action = self.actions[idx]
+            newly_found: set[int] = set()
+            _collect_container_ids(action.args_spec, local_ids, newly_found)
+            _collect_container_ids(action.kwargs_spec, local_ids, newly_found)
+            newly_found -= escaped_containers
+            if newly_found:
+                escaped_containers.update(newly_found)
+                for other_idx, receiver in enumerate(receivers):
+                    if (
+                        other_idx not in escaped_actions
+                        and receiver is not _MISSING
+                        and id(receiver) in newly_found
+                    ):
+                        escaped_actions.add(other_idx)
+                        worklist.append(other_idx)
+
+        if len(escaped_actions) == len(self.actions):
+            return
+
+        keep_indices = sorted(escaped_actions)
+        old_to_new = {old: new for new, old in enumerate(keep_indices)}
+        self.actions = [self.actions[i] for i in keep_indices]
+        for node in list(graph.nodes):
+            if node.op == "call_function" and isinstance(node.target, _EffectMarker):
+                new_idx = old_to_new.get(node.target.action_index)
+                if new_idx is None:
+                    graph.erase_node(node)
+                else:
+                    node.target.action_index = new_idx
+
     def finalize_graph(self, graph_module: Any) -> None:
         if self._finalized:
             return
-        self._materialize_side_effects()
         graph = graph_module.graph
+        self._prune_non_escaping_local_actions(graph)
+        self._local_container_refs.clear()
+        self._local_containers.clear()
+        self._materialize_side_effects()
 
         # Stamp sample tensor-ness before tracer._node_samples is cleared so
         # region_splitter knows exact Tensor vs non-Tensor break boundaries.
@@ -1091,8 +1256,7 @@ class _FrameRuntime:
                 if "tp_sample_is_tensor" not in node.meta and node.name in node_samples:
                     sample_val = node_samples[node.name]
                     node.meta["tp_sample_is_tensor"] = isinstance(
-                        sample_val,
-                        (tensorplay.Tensor, int, float, bool, type(None)),
+                        sample_val, tensorplay.Tensor
                     )
 
         from .region_splitter import has_graph_breaks
@@ -1276,7 +1440,39 @@ _AUGMENTED_OP_NAMES = {
 }
 
 
+def _runtime_track_local_ast(node: ast.expr) -> ast.Call:
+    runtime = ast.Name(id="__tp_frame_runtime__", ctx=ast.Load())
+    method = ast.Attribute(value=runtime, attr="track_local", ctx=ast.Load())
+    return ast.Call(func=method, args=[node], keywords=[])
+
+
 class _FrameTransformer(ast.NodeTransformer):
+    def visit_List(self, node: ast.List) -> ast.AST:
+        node = self.generic_visit(node)
+        if isinstance(node.ctx, ast.Load):
+            return _runtime_track_local_ast(node)
+        return node
+
+    def visit_Dict(self, node: ast.Dict) -> ast.AST:
+        node = self.generic_visit(node)
+        return _runtime_track_local_ast(node)
+
+    def visit_Set(self, node: ast.Set) -> ast.AST:
+        node = self.generic_visit(node)
+        return _runtime_track_local_ast(node)
+
+    def visit_ListComp(self, node: ast.ListComp) -> ast.AST:
+        node = self.generic_visit(node)
+        return _runtime_track_local_ast(node)
+
+    def visit_DictComp(self, node: ast.DictComp) -> ast.AST:
+        node = self.generic_visit(node)
+        return _runtime_track_local_ast(node)
+
+    def visit_SetComp(self, node: ast.SetComp) -> ast.AST:
+        node = self.generic_visit(node)
+        return _runtime_track_local_ast(node)
+
     def visit_Call(self, node: ast.Call) -> ast.AST:
         node = self.generic_visit(node)
         return _runtime_call_ast(node)

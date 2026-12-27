@@ -2870,6 +2870,8 @@ DTYPE_TO_COMPUTATION_DTYPE: dict = {
             tp.bool,
             tp.float32,
             tp.float64,
+            tp.complex64,
+            tp.complex128,
             tp.int8,
             tp.int16,
             tp.int32,

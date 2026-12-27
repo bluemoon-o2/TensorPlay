@@ -47,10 +47,8 @@ def _is_break_marker_target(target: Any) -> bool:
 def _is_tensor_like_sample(val: Any) -> bool:
     if isinstance(val, tensorplay.Tensor):
         return True
-    if isinstance(val, (int, float, bool, type(None), slice, str)):
-        return True
-    if isinstance(val, (tuple, list)):
-        return all(_is_tensor_like_sample(item) for item in val)
+    if isinstance(val, (tuple, list)) and val:
+        return any(_is_tensor_like_sample(item) for item in val)
     return False
 
 
@@ -108,11 +106,7 @@ def _classify_break_nodes(graph: Graph) -> tuple[set[Node], list[str]]:
             if reason is not None:
                 reasons.append(reason)
             meta = node.meta or {}
-            if "tp_sample_is_tensor" in meta:
-                is_tensor_out = bool(meta["tp_sample_is_tensor"])
-            elif "val" in meta and meta["val"] is not None:
-                is_tensor_out = _is_tensor_like_sample(meta["val"])
-            elif node.op == "call_method" and node.target in _DOMAIN_LEAVING_METHODS:
+            if node.op == "call_method" and node.target in _DOMAIN_LEAVING_METHODS:
                 is_tensor_out = False
             elif node.op == "call_function" and isinstance(
                 node.target, (_GraphBreakMarker, _EffectMarker)
@@ -124,6 +118,10 @@ def _classify_break_nodes(graph: Graph) -> tuple[set[Node], list[str]]:
                 tensorplay.tensor,
             ):
                 is_tensor_out = True
+            elif "tp_sample_is_tensor" in meta:
+                is_tensor_out = bool(meta["tp_sample_is_tensor"])
+            elif "val" in meta and meta["val"] is not None:
+                is_tensor_out = _is_tensor_like_sample(meta["val"])
             else:
                 # Conservative: an untyped break result stays in break space
                 # until a known Tensor producer restores the Tensor domain.
@@ -361,8 +359,33 @@ def _fetch_attr(root: Any, target: str) -> Any:
     return cur
 
 
+def _seg_input_sig(seg_args: list[Any]) -> tuple[Any, ...]:
+    sig: list[Any] = []
+    for arg in seg_args:
+        if isinstance(arg, tensorplay.Tensor):
+            sig.append((tuple(arg.shape), arg.dtype, arg.device, arg.requires_grad))
+        else:
+            sig.append((type(arg), arg))
+    return tuple(sig)
+
+
 class _CompiledSubgraphStep:
-    __slots__ = ("compiled", "graph_module", "in_slots", "out_slots", "single_out", "free_slots")
+    __slots__ = (
+        "compiled",
+        "graph_module",
+        "in_slots",
+        "out_slots",
+        "single_out",
+        "free_slots",
+        "is_dynamic",
+        "last_sig",
+        "shape_cache",
+        "dynamic_compiled",
+        "dynamic_failed",
+        "compiler_fn",
+        "backend_kwargs",
+        "adapt_backend_fn",
+    )
 
     def __init__(
         self,
@@ -371,6 +394,11 @@ class _CompiledSubgraphStep:
         in_slots: tuple[int, ...],
         out_slots: tuple[int, ...],
         free_slots: tuple[int, ...],
+        *,
+        initial_sig: tuple[Any, ...] = (),
+        compiler_fn: Callable[..., Any] | None = None,
+        backend_kwargs: dict[str, Any] | None = None,
+        adapt_backend_fn: Callable[..., Callable[..., Any]] | None = None,
     ) -> None:
         self.compiled = compiled
         self.graph_module = graph_module
@@ -378,6 +406,99 @@ class _CompiledSubgraphStep:
         self.out_slots = out_slots
         self.single_out = len(out_slots) == 1
         self.free_slots = free_slots
+        self.is_dynamic = bool((backend_kwargs or {}).get("dynamic"))
+        self.last_sig = initial_sig
+        self.shape_cache: dict[tuple[Any, ...], Callable[..., Any]] = {
+            initial_sig: compiled
+        }
+        self.dynamic_compiled: Callable[..., Any] | None = (
+            compiled if self.is_dynamic else None
+        )
+        self.dynamic_failed = False
+        self.compiler_fn = compiler_fn
+        self.backend_kwargs = dict(backend_kwargs or {})
+        self.adapt_backend_fn = adapt_backend_fn
+
+    def _compile_variant(self, seg_args: list[Any], *, dynamic: bool) -> Callable[..., Any]:
+        assert self.compiler_fn is not None and self.adapt_backend_fn is not None
+        kw = dict(self.backend_kwargs)
+        kw["dynamic"] = dynamic
+        sub_gm = self.graph_module
+        advisory_device = next(
+            (v.device for v in seg_args if isinstance(v, tensorplay.Tensor)),
+            None,
+        )
+        from .passes.shape_prop import ShapeProp
+        from tensorplay._subclasses import FakeTensorMode
+
+        try:
+            with tensorplay.no_grad():
+                ShapeProp(seg_args, FakeTensorMode(advisory_device))(sub_gm)
+        except Exception:
+            try:
+                with tensorplay.no_grad():
+                    ShapeProp(seg_args)(sub_gm)
+            except Exception:
+                pass
+        adapted = self.adapt_backend_fn(
+            self.compiler_fn,
+            tuple(seg_args),
+            {},
+            sub_gm,
+            kw,
+        )
+        return adapted(sub_gm, seg_args, **kw)
+
+    def run(self, seg_args: list[Any]) -> Any:
+        if self.is_dynamic:
+            guard = getattr(self.compiled, "_tensorplay_guard", None)
+            if guard is None or guard(*seg_args):
+                try:
+                    return self.compiled(*seg_args)
+                except AssertionError:
+                    pass
+            return self.graph_module(*seg_args)
+
+        sig = _seg_input_sig(seg_args)
+        if sig == self.last_sig:
+            return self.compiled(*seg_args)
+        cached = self.shape_cache.get(sig)
+        if cached is not None:
+            return cached(*seg_args)
+        if self.dynamic_compiled is not None:
+            guard = getattr(self.dynamic_compiled, "_tensorplay_guard", None)
+            if guard is None or guard(*seg_args):
+                try:
+                    return self.dynamic_compiled(*seg_args)
+                except AssertionError:
+                    pass
+            return self.graph_module(*seg_args)
+        if (
+            not self.dynamic_failed
+            and self.compiler_fn is not None
+            and getattr(self.compiler_fn, "supports_symbolic_shapes", False)
+            and self.adapt_backend_fn is not None
+        ):
+            try:
+                dyn = self._compile_variant(seg_args, dynamic=True)
+                self.dynamic_compiled = dyn
+                self.compiled = dyn
+                self.is_dynamic = True
+                return dyn(*seg_args)
+            except Exception:
+                self.dynamic_failed = True
+        if (
+            len(self.shape_cache) < 8
+            and self.compiler_fn is not None
+            and self.adapt_backend_fn is not None
+        ):
+            try:
+                variant = self._compile_variant(seg_args, dynamic=False)
+                self.shape_cache[sig] = variant
+                return variant(*seg_args)
+            except Exception:
+                pass
+        return self.graph_module(*seg_args)
 
 
 class _CompiledBreakStep:
@@ -567,7 +688,7 @@ class SegmentedGraphRunner:
         for step in self._steps:
             if isinstance(step, _CompiledSubgraphStep):
                 seg_args = [slots[i] for i in step.in_slots]
-                res = step.compiled(*seg_args)
+                res = step.run(seg_args)
                 if step.single_out:
                     slots[step.out_slots[0]] = res
                 else:
@@ -721,6 +842,10 @@ def compile_segmented_graph(
                     in_slots=tuple(node_to_slot[inp] for inp in step.inputs),
                     out_slots=tuple(node_to_slot[out] for out in step.outputs),
                     free_slots=free_slots,
+                    initial_sig=_seg_input_sig(sub_inputs),
+                    compiler_fn=compiler_fn,
+                    backend_kwargs=backend_kwargs,
+                    adapt_backend_fn=adapt_backend_fn,
                 )
             )
         elif isinstance(step, _BreakPlan):

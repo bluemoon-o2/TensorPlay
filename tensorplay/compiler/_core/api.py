@@ -3569,7 +3569,7 @@ def _compile_region(
                             )
                         tracer = Tracer(execute=True)
 
-                    use_frame = not symbolic and prefer_frame
+                    use_frame = prefer_frame
                     frame_runtime = (
                         frame_frontend.make_runtime(tracer) if use_frame else None
                     )
@@ -3591,7 +3591,7 @@ def _compile_region(
                     except GraphCaptureError:
                         raise
                     except Exception as first_error:
-                        if symbolic or frontend == "graph" or not can_frame:
+                        if frontend == "graph" or not can_frame:
                             raise
                         if frame_runtime is not None:
                             if frontend != "auto":
@@ -3599,7 +3599,16 @@ def _compile_region(
                             # A program whose body the transform cannot follow
                             # keeps the proxy tracer; the first failure is only
                             # replaced when that retry succeeds.
-                            retry_tracer = Tracer(execute=True)
+                            if symbolic:
+                                from tensorplay.graph.experimental._symbolic_trace import (
+                                    SymbolicShapeTracer,
+                                )
+
+                                retry_tracer = SymbolicShapeTracer(
+                                    samples or {}, dim_spec=shape_spec
+                                )
+                            else:
+                                retry_tracer = Tracer(execute=True)
                             try:
                                 graph_module = _trace_region(
                                     model, samples, retry_tracer, None
@@ -3614,7 +3623,16 @@ def _compile_region(
                             # call that rejects a stand-in, for instance) gets
                             # a second capture with the frame frontend, which
                             # turns that call into an opaque graph node.
-                            retry_tracer = Tracer(execute=True)
+                            if symbolic:
+                                from tensorplay.graph.experimental._symbolic_trace import (
+                                    SymbolicShapeTracer,
+                                )
+
+                                retry_tracer = SymbolicShapeTracer(
+                                    samples or {}, dim_spec=shape_spec
+                                )
+                            else:
+                                retry_tracer = Tracer(execute=True)
                             retry_runtime = frame_frontend.make_runtime(retry_tracer)
                             try:
                                 graph_module = _trace_region(

@@ -1759,13 +1759,27 @@ class GraphLowering(Interpreter):
         left as traced, or when the call cannot be run this way.
         """
 
-        if not self.layout_opt or node.op != "call_function":
+        if node.op != "call_function":
             return None
-        try:
+        op_name = target_name(node.target)
+        probe_complex_view = op_name in (
+            "real",
+            "real.default",
+            "imag",
+            "imag.default",
+            "view_as_real",
+            "view_as_real.default",
+            "view_as_complex",
+            "view_as_complex.default",
+        )
+        if not probe_complex_view:
+            if not self.layout_opt:
+                return None
             # Only a four-dimensional operand can be laid out differently
             # from how it was traced.
             if not any(len(x.get_size()) == 4 for x in tensor_args):
                 return None
+        try:
             for x in tensor_args:
                 if ir.is_storage_and_layout(x):
                     ir.as_storage_and_layout(x, freeze=True)
@@ -2870,6 +2884,20 @@ class GraphLowering(Interpreter):
 
         return to_dtype(result, val.dtype)
 
+    @staticmethod
+    def _has_complex_ir_arg(args, kwargs) -> bool:
+        from .op_lowerings import _is_complex
+
+        for item in pytree.tree_leaves((args, kwargs)):
+            if isinstance(item, (TensorBox, IRNode)):
+                try:
+                    dtype = item.get_dtype()
+                except Exception:
+                    dtype = None
+                if dtype is not None and _is_complex(dtype):
+                    return True
+        return False
+
     def call_method(self, target, args, kwargs):
         """What the region means by a method call, as a value the rest can be
         written against.
@@ -2897,6 +2925,13 @@ class GraphLowering(Interpreter):
             or user_lowerings.get(target)
             or find_lowering(name)
         )
+        force_extern = False
+        if lowering is not None and (
+            fallback_node_due_to_unsupported_type(node)
+            or self._has_complex_ir_arg(args, kwargs)
+        ):
+            lowering = None
+            force_extern = True
         with self.set_current_node(node), set_current_node(node):
             if lowering is not None:
                 method_args = args[1:]
@@ -2909,7 +2944,7 @@ class GraphLowering(Interpreter):
                     ):
                         method_args = (tuple(method_args),)
                 result = lowering(args[0], *method_args, **kwargs)
-            elif in_place:
+            elif in_place or force_extern:
                 result = self.make_extern(node, args, kwargs)
             else:
                 raise AssertionError
@@ -2948,6 +2983,7 @@ class GraphLowering(Interpreter):
             name == "getitem"
             and len(args) == 2
             and isinstance(args[0], (TensorBox, ir.BaseView))
+            and not self._has_complex_ir_arg((args[0],), {})
         ):
             # Basic indexing names a window of the value: written as views it
             # is read in place by whatever consumes it.
@@ -2984,7 +3020,13 @@ class GraphLowering(Interpreter):
 
             if _unbacked.is_producer_wrapper(target):
                 lowering = None
-        if lowering is not None and fallback_node_due_to_unsupported_type(node):
+        if lowering is not None and (
+            fallback_node_due_to_unsupported_type(node)
+            or (
+                name not in ("view.dtype", "view_as_complex")
+                and self._has_complex_ir_arg(args, kwargs)
+            )
+        ):
             # A value no kernel here can hold is read or written by this call,
             # so the framework runs the call and the region keeps the rest.
             lowering = None
