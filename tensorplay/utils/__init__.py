@@ -58,6 +58,6 @@ def __getattr__(name):
     # import_module, not ``from . import``: a from-import probes the parent
     # with hasattr, which re-enters this hook before the submodule lands and
     # recurses without bound.
-    if name in ("viz", "tensorboard", "cpp_jit", "cpp_extension"):
+    if name in ("viz", "tensorboard", "cpp_jit", "cpp_extension", "checkpoint"):
         return importlib.import_module(f".{name}", __name__)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

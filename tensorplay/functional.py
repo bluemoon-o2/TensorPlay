@@ -2790,6 +2790,17 @@ def arange(*args, dtype=DType.undefined, device=None, requires_grad=False, out=N
             _captured = _capture_call(arange, (*args,), {'out': out})
             if _captured is not None:
                 return _captured
+        if builtins.any(isinstance(_a, tensorplay.SymInt) for _a in args):
+            from tensorplay._ops import _symbolic_call_mode
+            if _symbolic_call_mode.get() is not None:
+                if len(args) == 1:
+                    return tensorplay.ops.tp.arange.out(args[0], out=out)
+                if len(args) == 2:
+                    return tensorplay.ops.tp.arange.start_out(args[0], args[1], 1, out=out)
+                if len(args) == 3:
+                    return tensorplay.ops.tp.arange.start_out(args[0], args[1], args[2], out=out)
+                raise TypeError(f'arange expected 1-3 positional arguments, got {len(args)}')
+            args = tuple(_a.guard_int("", 0) if isinstance(_a, tensorplay.SymInt) else _a for _a in args)
         if len(args) == 1:
             return _C.arange(args[0], out=out)
         if len(args) == 2:
@@ -2800,7 +2811,7 @@ def arange(*args, dtype=DType.undefined, device=None, requires_grad=False, out=N
     _captured = _capture_call(arange, tuple(args), {'dtype': dtype, 'device': device, 'requires_grad': requires_grad})
     if _captured is not None:
         return _captured
-    if dtype == DType.undefined:
+    if dtype is None or dtype == DType.undefined:
         _has_float = False
         for _a in args:
             if isinstance(_a, float):
@@ -2810,6 +2821,18 @@ def arange(*args, dtype=DType.undefined, device=None, requires_grad=False, out=N
             dtype = DType.float32
         else:
             dtype = DType.int64
+    if builtins.any(isinstance(_a, tensorplay.SymInt) for _a in args):
+        from tensorplay._ops import _symbolic_call_mode
+        if _symbolic_call_mode.get() is not None:
+            _dev = _ensure_device(device)
+            if len(args) == 1:
+                return tensorplay.ops.tp.arange.end(args[0], dtype=dtype, device=_dev, requires_grad=requires_grad)
+            if len(args) == 2:
+                return tensorplay.ops.tp.arange.default(args[0], args[1], 1, dtype=dtype, device=_dev, requires_grad=requires_grad)
+            if len(args) == 3:
+                return tensorplay.ops.tp.arange.default(args[0], args[1], args[2], dtype=dtype, device=_dev, requires_grad=requires_grad)
+            raise TypeError(f'arange expected 1-3 positional arguments, got {len(args)}')
+        args = tuple(_a.guard_int("", 0) if isinstance(_a, tensorplay.SymInt) else _a for _a in args)
     if len(args) == 1:
         return _C.arange(end=args[0], dtype=dtype, device=_ensure_device(device), requires_grad=requires_grad)
     elif len(args) == 2:

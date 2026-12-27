@@ -248,6 +248,52 @@ def jagged_unbind(nt: NestedTensor, dim: int = 0) -> Tuple[tp.Tensor, ...]:
     return tuple(nt._values.narrow(r, offs[i], lens[i]) for i in range(len(lens)))
 
 
+def _non_ragged_inner_dim(nt: NestedTensor, dim: int, op_name: str) -> int:
+    d = _canonicalize_dim(nt.dim(), int(dim))
+    if d == 0:
+        raise RuntimeError(
+            f"{op_name}(): not supported for NestedTensor on dim=0"
+        )
+    if d == nt._ragged_idx:
+        raise RuntimeError(
+            f"{op_name}(): not supported for NestedTensor on ragged dim"
+        )
+    return d - 1
+
+
+def jagged_chunk(
+    nt: NestedTensor, chunks: int, dim: int = 0
+) -> Tuple[NestedTensor, ...]:
+    inner_dim = _non_ragged_inner_dim(nt, dim, "chunk")
+    jagged_kw = extract_jagged_kwargs(nt)
+    return tuple(
+        NestedTensor(v, **jagged_kw)
+        for v in nt._values.chunk(int(chunks), dim=inner_dim)
+    )
+
+
+def jagged_split(
+    nt: NestedTensor, split_size_or_sections, dim: int = 0
+) -> Tuple[NestedTensor, ...]:
+    inner_dim = _non_ragged_inner_dim(nt, dim, "split")
+    jagged_kw = extract_jagged_kwargs(nt)
+    return tuple(
+        NestedTensor(v, **jagged_kw)
+        for v in nt._values.split(split_size_or_sections, dim=inner_dim)
+    )
+
+
+def jagged_split_with_sizes(
+    nt: NestedTensor, split_sizes: Sequence[int], dim: int = 0
+) -> Tuple[NestedTensor, ...]:
+    inner_dim = _non_ragged_inner_dim(nt, dim, "split_with_sizes")
+    jagged_kw = extract_jagged_kwargs(nt)
+    return tuple(
+        NestedTensor(v, **jagged_kw)
+        for v in nt._values.split_with_sizes(split_sizes, dim=inner_dim)
+    )
+
+
 def jagged_to_padded_tensor(
     nt: NestedTensor,
     padding: float,
@@ -1020,6 +1066,8 @@ def _dispatch_jagged(op_name: str, args: Tuple[Any, ...], kwargs: dict[str, Any]
     if op_name == "is_nested":
         inp, _, _ = _extract_unary_arg(args, kwargs)
         return isinstance(inp, NestedTensor)
+    if op_name == "is_quantized":
+        return False
     if op_name == "_nested_get_values":
         inp, _, _ = _extract_unary_arg(args, kwargs)
         return inp._values
@@ -1080,6 +1128,26 @@ def _dispatch_jagged(op_name: str, args: Tuple[Any, ...], kwargs: dict[str, Any]
         inp, extra, kw = _extract_unary_arg(args, kwargs)
         dim = extra[0] if extra else kw.get("dim", 0)
         return jagged_unbind(inp, dim=dim)
+    if op_name == "chunk":
+        inp, extra, kw = _extract_unary_arg(args, kwargs)
+        chunks = extra[0] if len(extra) >= 1 else kw["chunks"]
+        dim = extra[1] if len(extra) >= 2 else kw.get("dim", 0)
+        return jagged_chunk(inp, chunks, dim=dim)
+    if op_name == "split":
+        inp, extra, kw = _extract_unary_arg(args, kwargs)
+        if len(extra) >= 1:
+            split_size = extra[0]
+        elif "split_size_or_sections" in kw:
+            split_size = kw["split_size_or_sections"]
+        else:
+            split_size = kw["split_size"]
+        dim = extra[1] if len(extra) >= 2 else kw.get("dim", 0)
+        return jagged_split(inp, split_size, dim=dim)
+    if op_name == "split_with_sizes":
+        inp, extra, kw = _extract_unary_arg(args, kwargs)
+        split_sizes = extra[0] if len(extra) >= 1 else kw["split_sizes"]
+        dim = extra[1] if len(extra) >= 2 else kw.get("dim", 0)
+        return jagged_split_with_sizes(inp, split_sizes, dim=dim)
     if op_name == "transpose":
         inp, extra, kw = _extract_unary_arg(args, kwargs)
         dim0 = extra[0] if len(extra) >= 1 else kw["dim0"]

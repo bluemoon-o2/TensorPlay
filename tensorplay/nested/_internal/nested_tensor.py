@@ -19,21 +19,25 @@ import tensorplay as tp
 class _NestedFlag:
     """Boolean-like flag that also supports zero-argument method calls.
 
-    Allows both ``nt.is_nested`` truthiness checks and ``nt.is_nested()``
-    method calls on jagged nested tensors.
+    Allows both attribute truthiness checks (``nt.is_nested``,
+    ``nt.is_quantized``) and zero-argument method calls (``nt.is_nested()``,
+    ``nt.is_quantized()``) on jagged nested tensors.
     """
 
+    def __init__(self, value: bool = True) -> None:
+        self._value = bool(value)
+
     def __bool__(self) -> bool:
-        return True
+        return self._value
 
     def __call__(self) -> bool:
-        return True
+        return self._value
 
     def __eq__(self, other: Any) -> Any:
         if isinstance(other, (bool, int)):
-            return bool(other) is True
+            return bool(other) is self._value
         if isinstance(other, _NestedFlag):
-            return True
+            return other._value is self._value
         return NotImplemented
 
     def __ne__(self, other: Any) -> Any:
@@ -42,11 +46,15 @@ class _NestedFlag:
             return NotImplemented
         return not eq
 
+    def __hash__(self) -> int:
+        return hash(self._value)
+
     def __repr__(self) -> str:
-        return "True"
+        return repr(self._value)
 
 
-_IS_NESTED_TRUE = _NestedFlag()
+_IS_NESTED_TRUE = _NestedFlag(True)
+_IS_QUANTIZED_FALSE = _NestedFlag(False)
 
 
 def _canonicalize_dim(ndim: int, dim: int) -> int:
@@ -85,6 +93,7 @@ class NestedTensor(tp.Tensor):
     _B: int
 
     is_nested = _IS_NESTED_TRUE
+    is_quantized = _IS_QUANTIZED_FALSE
 
     def __init__(
         self,
@@ -507,6 +516,25 @@ class NestedTensor(tp.Tensor):
         from .ops import jagged_unbind
 
         return jagged_unbind(self, dim=dim)
+
+    def chunk(self, chunks: int, dim: int = 0) -> Tuple["NestedTensor", ...]:
+        from .ops import jagged_chunk
+
+        return jagged_chunk(self, chunks, dim=dim)
+
+    def split(
+        self, split_size_or_sections, dim: int = 0
+    ) -> Tuple["NestedTensor", ...]:
+        from .ops import jagged_split
+
+        return jagged_split(self, split_size_or_sections, dim=dim)
+
+    def split_with_sizes(
+        self, split_sizes: Sequence[int], dim: int = 0
+    ) -> Tuple["NestedTensor", ...]:
+        from .ops import jagged_split_with_sizes
+
+        return jagged_split_with_sizes(self, split_sizes, dim=dim)
 
     def to_padded_tensor(
         self, padding: float, output_size: Optional[Sequence[int]] = None

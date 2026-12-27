@@ -2752,11 +2752,12 @@ def _rms_norm_impl(
         if value is None:
             return False
         if isinstance(value, Proxy):
-            sample = value._sample()
-            return bool(getattr(sample, "requires_grad", False)) if sample is not None else False
+            return True
         return bool(getattr(value, "requires_grad", False))
 
     def _concrete_device_type(value) -> Optional[str]:
+        if value is None:
+            return None
         if isinstance(value, Proxy):
             sample = value._sample()
             dev = getattr(sample, "device", None) if sample is not None else None
@@ -2768,7 +2769,12 @@ def _rms_norm_impl(
         _concrete_requires_grad(input) or _concrete_requires_grad(weight)
     )
     if needs_grad:
-        if _concrete_device_type(input) in _FUSED_RMS_NORM_DEVICES:
+        dev_type = _concrete_device_type(input)
+        if dev_type is None:
+            dev_type = _concrete_device_type(weight)
+        if dev_type in _FUSED_RMS_NORM_DEVICES or (
+            dev_type is None and isinstance(input, Proxy)
+        ):
             output, _ = tensorplay._C._fused_rms_norm(
                 input,
                 norm_shape,
