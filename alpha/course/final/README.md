@@ -38,7 +38,7 @@ nn.Sequential(
 | `tp.no_grad()` | 上下文管理器；内部不建图，用于推理 |
 | `tp.reshape(t, shape)` | 返回改形状后的张量；反向 reshape 回原形状 |
 | `tp.nn.Module` | 持有子模块/参数；`parameters()` 递归返回需要梯度的张量 |
-| `tp.nn.Linear(in, out)` | `y = xW^{\top} + b`，`x:(...,in)`，`W:(out,in)`，`b:(out,)` |
+| `tp.nn.Linear(in, out)` | $y = xW^{\top} + b$，`x:(...,in)`，`W:(out,in)`，`b:(out,)` |
 | `tp.nn.ReLU()` | 逐元素 `max(0,x)` |
 | `tp.nn.Conv2d(in, out, k, padding)` | `x:(B,H,W,in)`，`W:(out,k,k,in)`，`b:(out,)`，stride 固定为 1，输出 `(B,H+2p-k+1,W+2p-k+1,out)` |
 | `tp.nn.MaxPool2d(k)` | `(B,H,W,C) -> (B,H/k,W/k,C)`，stride 等于窗口；反向只把梯度送到窗口最大值 |
@@ -90,12 +90,12 @@ runner 在测试集上算一组指标，不只报一个数：
 | top-1 准确率 | 整体正确率 |
 | macro-F1 | 10 类 F1 的算术平均，不因某类样本多而偏向它 |
 | balanced accuracy | 10 类召回的算术平均 |
-| 最差类召回 | 最难那一类的召回；暴露"总体高、某个数字几乎认不出" |
+| 最差类召回 | 最难那一类的召回；暴露“总体高、某个数字几乎认不出” |
 | 每类召回 | 10 个数字各一行，用于定位错误集中在哪里 |
 | NLL | 负对数似然，衡量概率质量，随机猜测为 $\ln 10\approx2.30$ |
-| ECE | 15 桶期望校准误差，衡量"置信度是否可信" |
+| ECE | 15 桶期望校准误差，衡量“置信度是否可信” |
 
-混淆矩阵写入 `--json` 输出。MNIST 类别平衡，top-1 与 balanced accuracy 很接近；但最差类召回会把"9 认成 4"这类尾部错误单独拎出来，这正是单看准确率会漏掉的。
+混淆矩阵写入 `--json` 输出。MNIST 类别平衡，top-1 与 balanced accuracy 很接近；但最差类召回会把“9 认成 4”这类尾部错误单独拎出来，这正是单看准确率会漏掉的。
 
 ## 计分
 
@@ -118,7 +118,7 @@ A=0.5\,\text{top1}+0.3\,\text{macroF1}+0.2\,\text{worstRecall}
 | 0.955 | 120 s | 84.4 |
 | top-1 0.95 | 30 s | 0（未过门槛） |
 
-七成综合准确率、三成速度：多个指标保证"不是只把多数类拟合对"，速度保证框架不是"每个算子一次 Python 分配、逐样本循环"。
+七成综合准确率、三成速度：多个指标保证“不是只把多数类拟合对”，速度保证框架不是“每个算子一次 Python 分配、逐样本循环”。
 
 参考量级（本机实测，参考框架）：top-1 0.9766、macro-F1 0.9764、最差类召回 0.9374、NLL 0.0723、ECE 0.0028；逐算子实现训练约 35–85 s（随机器负载波动）。把卷积写成 `im2col + GEMM`、减少临时数组、避免逐样本循环，可以压到 20 s 以内。分数从 80 到 98 的差距，主要在这里。
 
@@ -154,7 +154,7 @@ flatten 49*16 -> Linear(784,10)
 | `nn.MultiHeadAttention(d_model, n_heads)` | Q/K/V/O 四个投影、按头切分、$QK^\top/\sqrt{d_k}$、softmax、多头拼接；输入 `(B,T,C)` |
 | `nn.GELU()` | 精确或 tanh 近似的 GELU，反向要和前向一致 |
 
-注意 `nn.Linear` 要支持三维输入 `(B,T,C)`（对最后一维做 `xW^\top+b`）；或者只在 `MultiHeadAttention` 内部实现三维投影。`LayerNorm`、注意力里的转置与 softmax 都封装在各自模块内部，不需要再暴露公共 API。
+注意 `nn.Linear` 要支持三维输入 `(B,T,C)`（对最后一维做 $xW^{\top}+b$）；或者只在 `MultiHeadAttention` 内部实现三维投影。`LayerNorm`、注意力里的转置与 softmax 都封装在各自模块内部，不需要再暴露公共 API。
 
 评分：加分题单独跑一次训练与测试，不改变主线分数。
 
@@ -180,8 +180,9 @@ python run_final.py --framework my_framework --data-dir data --bonus
 
 ## 怎么跑
 
+下载或进入评测目录（[model.py](model.py)、[model_bonus.py](model_bonus.py)、[mnist.py](mnist.py)、[run_final.py](run_final.py)）后运行：
+
 ```bash
-cd alpha/course/final
 python run_final.py --framework my_framework --data-dir data
 
 # 加分题

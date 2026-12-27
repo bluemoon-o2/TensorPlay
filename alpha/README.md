@@ -54,12 +54,7 @@ TP 301 不训练 API 熟练度；它要求学生把 Tensor 存储、VJP、拓扑
 
 ## 第一次动手（约 40 分钟）
 
-```bash
-cd alpha
-xdg-open course/slides/pdf/L01.pdf
-```
-
-阅读 L01 讲义，写两个类：`Tensor`（保存 `data`、`grad`、`op`）与 `Operator`（`forward` 记录输出，`backward` 返回局部梯度）。本步骤不要求完成反向传播，只要求能说明一次前向在内存中留下了什么。
+先翻阅 [L01 幻灯片](course/slides/pdf/L01.pdf)（本地克隆仓库后也可直接打开 `alpha/course/slides/pdf/L01.pdf`），再阅读 [L01 讲义](course/notes/L01.md)，写两个类：`Tensor`（保存 `data`、`grad`、`op`）与 `Operator`（`forward` 记录输出，`backward` 返回局部梯度）。本步骤不要求完成反向传播，只要求能说明一次前向在内存中留下了什么。
 
 课程全貌见[课程总览](course/outline.md)；完整幻灯片见[合订本](course/slides/TP301-slides.pdf)。
 
