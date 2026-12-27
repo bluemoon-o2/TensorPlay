@@ -1,5 +1,6 @@
 #include "QuantTensorOperators.h"
 // High-throughput indexing, masking, scan, and sorting operators.
+#include "Macros.h"
 #include "Tensor.h"
 #include "Dispatcher.h"
 #include "Scalar.h"
@@ -1283,8 +1284,8 @@ static void scatter_broadcast_inner(
             const T* v_g = vp + g * idx_dim_size * idx_inner;
             T* d_g = d + g * self_dim_size * self_inner;
             for (int64_t j = 0; j < idx_dim_size; ++j) {
-                T* __restrict__ dst = d_g + ip_g[j] * self_inner;
-                const T* __restrict__ src = v_g + j * idx_inner;
+                T* TP_RESTRICT dst = d_g + ip_g[j] * self_inner;
+                const T* TP_RESTRICT src = v_g + j * idx_inner;
                 if constexpr (Mode == ScatterMode::Assign) {
                     std::memcpy(dst, src, static_cast<size_t>(idx_inner) * sizeof(T));
                 } else {
@@ -1315,8 +1316,8 @@ static void scatter_broadcast_inner(
             const T* v_g = vp + g * idx_dim_size * idx_inner;
             T* d_g = d + g * self_dim_size * self_inner;
             for (int64_t j = 0; j < idx_dim_size; ++j) {
-                T* __restrict__ dst = d_g + ip_g[j] * self_inner + t0;
-                const T* __restrict__ src = v_g + j * idx_inner + t0;
+                T* TP_RESTRICT dst = d_g + ip_g[j] * self_inner + t0;
+                const T* TP_RESTRICT src = v_g + j * idx_inner + t0;
                 if constexpr (Mode == ScatterMode::Assign) {
                     std::memcpy(dst, src, static_cast<size_t>(len) * sizeof(T));
                 } else {
@@ -1802,12 +1803,12 @@ static void index_add_into(Tensor& dest, const Tensor& self, int64_t dim,
             ctype* d_o = d + o * row * inner; \
             const ctype* s_o = sp + o * n_idx * inner; \
             for (int64_t k = 0; k < n_idx; ++k) { \
-                ctype* __restrict__ dv = d_o + ip[k] * inner; \
+                ctype* TP_RESTRICT dv = d_o + ip[k] * inner; \
                 if (source_is_scalar) { \
                     const ctype sv0 = sp[0]; \
                     for (int64_t c = 0; c < inner; ++c) dv[c] += sv0; \
                 } else { \
-                    const ctype* __restrict__ sv = s_o + k * inner; \
+                    const ctype* TP_RESTRICT sv = s_o + k * inner; \
                     for (int64_t c = 0; c < inner; ++c) dv[c] += sv[c]; \
                 } \
             } \
@@ -1841,8 +1842,8 @@ static void index_add_into(Tensor& dest, const Tensor& self, int64_t dim,
                 const int64_t t0 = task * run; \
                 const int64_t len = std::min(t0 + run, inner) - t0; \
                 for (int64_t k = 0; k < n_idx; ++k) { \
-                    ctype* __restrict__ dv = d + ip[k] * inner + t0; \
-                    const ctype* __restrict__ sv = sp + k * inner + t0; \
+                    ctype* TP_RESTRICT dv = d + ip[k] * inner + t0; \
+                    const ctype* TP_RESTRICT sv = sp + k * inner + t0; \
                     for (int64_t c = 0; c < len; ++c) dv[c] += sv[c]; \
                 } \
             } \
@@ -4227,16 +4228,16 @@ Tensor sr_reduce_forward(const Tensor& self, int64_t dim, const Tensor& index,
             const int64_t len = t1 - t0;                                        \
             if (!include_self) {                                                \
                 for (int64_t t = 0; t < idx_dim_size; ++t) {                    \
-                    ctype* __restrict__ dst = d_row + ip_row[t] * self_inner + t0; \
+                    ctype* TP_RESTRICT dst = d_row + ip_row[t] * self_inner + t0; \
                     for (int64_t j = 0; j < len; ++j) dst[j] = init_v;          \
                 }                                                               \
             }                                                                   \
             for (int64_t t = 0; t < idx_dim_size; ++t) {                        \
                 const int64_t pick = ip_row[t];                                 \
-                ctype* __restrict__ dst = d_row + pick * self_inner + t0;       \
-                const ctype* __restrict__ src_p = vp_row + t * idx_inner + t0;  \
+                ctype* TP_RESTRICT dst = d_row + pick * self_inner + t0;       \
+                const ctype* TP_RESTRICT src_p = vp_row + t * idx_inner + t0;  \
                 if (op == SrReduce::Mean) {                                     \
-                    int64_t* __restrict__ cdst = cp_row + pick * self_inner + t0; \
+                    int64_t* TP_RESTRICT cdst = cp_row + pick * self_inner + t0; \
                     for (int64_t j = 0; j < len; ++j) {                         \
                         dst[j] = dst[j] + src_p[j];                             \
                         cdst[j] += 1;                                           \
@@ -4678,8 +4679,8 @@ Tensor scatter_reduce_backward_src_cpu(const Tensor& grad, const Tensor& self,
                     }
                     if (op == SrReduce::AMax) {
                         for (int64_t t = 0; t < idx_dim_size; ++t) {
-                            T* __restrict__ dst = res_buf.data() + ip_row[t] * self_inner;
-                            const T* __restrict__ src_p = v_row + t * idx_inner;
+                            T* TP_RESTRICT dst = res_buf.data() + ip_row[t] * self_inner;
+                            const T* TP_RESTRICT src_p = v_row + t * idx_inner;
                             for (int64_t j = 0; j < idx_inner; ++j) {
                                 const T cur = dst[j];
                                 const T v = src_p[j];
@@ -4688,8 +4689,8 @@ Tensor scatter_reduce_backward_src_cpu(const Tensor& grad, const Tensor& self,
                         }
                     } else {
                         for (int64_t t = 0; t < idx_dim_size; ++t) {
-                            T* __restrict__ dst = res_buf.data() + ip_row[t] * self_inner;
-                            const T* __restrict__ src_p = v_row + t * idx_inner;
+                            T* TP_RESTRICT dst = res_buf.data() + ip_row[t] * self_inner;
+                            const T* TP_RESTRICT src_p = v_row + t * idx_inner;
                             for (int64_t j = 0; j < idx_inner; ++j) {
                                 const T cur = dst[j];
                                 const T v = src_p[j];
@@ -4703,9 +4704,9 @@ Tensor scatter_reduce_backward_src_cpu(const Tensor& grad, const Tensor& self,
                     }
                     for (int64_t t = 0; t < idx_dim_size; ++t) {
                         const int64_t off = ip_row[t] * self_inner;
-                        const T* __restrict__ res_p = res_buf.data() + off;
-                        int64_t* __restrict__ cnt_p = cnt_buf.data() + off;
-                        const T* __restrict__ src_p = v_row + t * idx_inner;
+                        const T* TP_RESTRICT res_p = res_buf.data() + off;
+                        int64_t* TP_RESTRICT cnt_p = cnt_buf.data() + off;
+                        const T* TP_RESTRICT src_p = v_row + t * idx_inner;
                         for (int64_t j = 0; j < idx_inner; ++j) {
                             if (src_p[j] == res_p[j]) cnt_p[j] += 1;
                         }
@@ -4716,10 +4717,10 @@ Tensor scatter_reduce_backward_src_cpu(const Tensor& grad, const Tensor& self,
                     }
                     for (int64_t t = 0; t < idx_dim_size; ++t) {
                         const int64_t off = ip_row[t] * self_inner;
-                        const T* __restrict__ res_p = res_buf.data() + off;
-                        const T* __restrict__ dist_p = dist_buf.data() + off;
-                        const T* __restrict__ src_p = v_row + t * idx_inner;
-                        T* __restrict__ out_p = o_row + t * idx_inner;
+                        const T* TP_RESTRICT res_p = res_buf.data() + off;
+                        const T* TP_RESTRICT dist_p = dist_buf.data() + off;
+                        const T* TP_RESTRICT src_p = v_row + t * idx_inner;
+                        T* TP_RESTRICT out_p = o_row + t * idx_inner;
                         for (int64_t j = 0; j < idx_inner; ++j) {
                             out_p[j] = (src_p[j] == res_p[j] ? T(1) : T(0)) * dist_p[j];
                         }
