@@ -536,7 +536,7 @@ Tensor sdpa_wide_tiled_launch(const Tensor& q, const Tensor& k,
   // budget, so the launch opts into the larger one the device allows.
   if (smem_bytes > 48 * 1024) {
     TP_WIDE_CUDA_CHECK(cudaFuncSetAttribute(
-        sdpa_wide_flash_kernel<kQTile, kKTile>,
+        reinterpret_cast<const void*>(&sdpa_wide_flash_kernel<kQTile, kKTile>),
         cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
   }
   sdpa_wide_flash_kernel<kQTile, kKTile><<<grid, threads, smem_bytes, stream>>>(

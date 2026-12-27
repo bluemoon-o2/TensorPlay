@@ -2793,7 +2793,8 @@ void launch_sdpa_fp32_tiled_bwd(
       sizeof(float);
   if (smem_bytes > 48 * 1024) {
     TP_CUDA_CHECK(cudaFuncSetAttribute(
-        sdpa_fp32_tiled_bwd_kernel<kBM, kBN, kMaxD, HasSoftcap>,
+        reinterpret_cast<const void*>(
+            &sdpa_fp32_tiled_bwd_kernel<kBM, kBN, kMaxD, HasSoftcap>),
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(smem_bytes)));
   }
