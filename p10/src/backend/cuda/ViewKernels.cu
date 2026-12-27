@@ -12,6 +12,9 @@
 #include <limits>
 
 namespace tensorplay {
+namespace composite {
+std::vector<Tensor> nested_unbind(const Tensor& self, int64_t dim);
+} // namespace composite
 namespace cuda {
 
 namespace {
@@ -1252,6 +1255,9 @@ std::vector<Tensor> chunk_kernel_cuda(const Tensor& self, int64_t chunks, int64_
 }
 
 std::vector<Tensor> unbind_kernel_cuda(const Tensor& self, int64_t dim) {
+    if (self.is_nested()) {
+        return composite::nested_unbind(self, dim);
+    }
     // size() raises the no-dimensions error for 0-d.
     const int64_t ndim = self.dim();
     int64_t d;

@@ -2730,6 +2730,145 @@ struct PureTensorTypeBinder {
     }
 };
 
+// Thin METH_FASTCALL | METH_KEYWORDS shim over the generated Tensor.std /
+// Tensor.var descriptors that translates the legacy `unbiased` keyword
+// argument into `correction` (True -> 1, False -> 0, None -> None) while
+// rejecting calls that supply both `unbiased` and `correction`.
+PyObject* g_generated_std_descr = nullptr;
+PyObject* g_generated_var_descr = nullptr;
+PyObject* g_correction_kw_name = nullptr;
+
+PyObject* call_stat_method_with_unbiased(
+    PyObject* orig_descr, const char* op_name,
+    PyObject* self_obj, PyObject* const* args,
+    Py_ssize_t nargs, PyObject* kwnames) {
+    const Py_ssize_t nkw = (kwnames == nullptr) ? 0 : PyTuple_GET_SIZE(kwnames);
+    Py_ssize_t unbiased_idx = -1;
+    bool has_correction = false;
+    for (Py_ssize_t i = 0; i < nkw; ++i) {
+        PyObject* name = PyTuple_GET_ITEM(kwnames, i);
+        if (PyUnicode_CompareWithASCIIString(name, "unbiased") == 0) {
+            unbiased_idx = i;
+        } else if (PyUnicode_CompareWithASCIIString(name, "correction") == 0) {
+            has_correction = true;
+        }
+    }
+
+    const Py_ssize_t total = nargs + 1 + nkw;
+    PyObject* stack[12];
+    std::vector<PyObject*> heap;
+    PyObject** call_args = stack;
+    if (total > static_cast<Py_ssize_t>(sizeof(stack) / sizeof(stack[0]))) {
+        heap.resize(static_cast<size_t>(total));
+        call_args = heap.data();
+    }
+    call_args[0] = self_obj;
+    for (Py_ssize_t i = 0; i < nargs; ++i) call_args[i + 1] = args[i];
+
+    if (unbiased_idx < 0) {
+        for (Py_ssize_t i = 0; i < nkw; ++i) {
+            call_args[nargs + 1 + i] = args[nargs + i];
+        }
+        return PyObject_Vectorcall(orig_descr, call_args, nargs + 1, kwnames);
+    }
+
+    if (has_correction) {
+        PyErr_Format(PyExc_TypeError,
+                     "%s() cannot specify both 'unbiased' and 'correction'",
+                     op_name);
+        return nullptr;
+    }
+
+    PyObject* unbiased_val = args[nargs + unbiased_idx];
+    PyObject* correction_val = nullptr;
+    bool owns_correction = false;
+    if (unbiased_val == Py_None) {
+        correction_val = Py_None;
+    } else if (PyBool_Check(unbiased_val)) {
+        correction_val = PyLong_FromLongLong(unbiased_val == Py_True ? 1LL : 0LL);
+        if (correction_val == nullptr) return nullptr;
+        owns_correction = true;
+    } else {
+        PyErr_Format(PyExc_TypeError,
+                     "%s(): argument 'unbiased' must be bool, not %.200s",
+                     op_name, Py_TYPE(unbiased_val)->tp_name);
+        return nullptr;
+    }
+
+    PyObject* new_kwnames = PyTuple_New(nkw);
+    if (new_kwnames == nullptr) {
+        if (owns_correction) Py_DECREF(correction_val);
+        return nullptr;
+    }
+    for (Py_ssize_t i = 0; i < nkw; ++i) {
+        PyObject* key = (i == unbiased_idx)
+                            ? g_correction_kw_name
+                            : PyTuple_GET_ITEM(kwnames, i);
+        Py_INCREF(key);
+        PyTuple_SET_ITEM(new_kwnames, i, key);
+        call_args[nargs + 1 + i] =
+            (i == unbiased_idx) ? correction_val : args[nargs + i];
+    }
+
+    PyObject* result =
+        PyObject_Vectorcall(orig_descr, call_args, nargs + 1, new_kwnames);
+    Py_DECREF(new_kwnames);
+    if (owns_correction) Py_DECREF(correction_val);
+    return result;
+}
+
+PyObject* tpx_std_method_compat(PyObject* self_obj, PyObject* const* args,
+                                Py_ssize_t nargs, PyObject* kwnames) {
+    return call_stat_method_with_unbiased(
+        g_generated_std_descr, "std", self_obj, args, nargs, kwnames);
+}
+
+PyObject* tpx_var_method_compat(PyObject* self_obj, PyObject* const* args,
+                                Py_ssize_t nargs, PyObject* kwnames) {
+    return call_stat_method_with_unbiased(
+        g_generated_var_descr, "var", self_obj, args, nargs, kwnames);
+}
+
+int install_std_var_unbiased_compat(PyObject* type_obj) {
+    auto* type = reinterpret_cast<PyTypeObject*>(type_obj);
+    if (g_correction_kw_name == nullptr) {
+        g_correction_kw_name = PyUnicode_InternFromString("correction");
+        if (g_correction_kw_name == nullptr) return -1;
+    }
+    static PyMethodDef std_def = {
+        "std",
+        reinterpret_cast<PyCFunction>(
+            reinterpret_cast<void (*)()>(tpx_std_method_compat)),
+        METH_FASTCALL | METH_KEYWORDS,
+        nullptr,
+    };
+    static PyMethodDef var_def = {
+        "var",
+        reinterpret_cast<PyCFunction>(
+            reinterpret_cast<void (*)()>(tpx_var_method_compat)),
+        METH_FASTCALL | METH_KEYWORDS,
+        nullptr,
+    };
+
+    auto install_one = [&](const char* name, PyMethodDef* def,
+                           PyObject*& saved_descr) -> int {
+        PyObject* orig = PyDict_GetItemString(type->tp_dict, name);
+        if (orig == nullptr) return 0;
+        Py_INCREF(orig);
+        Py_XDECREF(saved_descr);
+        saved_descr = orig;
+        PyObject* descr = PyDescr_NewMethod(type, def);
+        if (descr == nullptr) return -1;
+        int rc = PyObject_SetAttrString(type_obj, name, descr);
+        Py_DECREF(descr);
+        return rc;
+    };
+
+    if (install_one("std", &std_def, g_generated_std_descr) != 0) return -1;
+    if (install_one("var", &var_def, g_generated_var_descr) != 0) return -1;
+    return 0;
+}
+
 }  // namespace
 
 void init_tensor(py::module_& m) {
@@ -4594,6 +4733,9 @@ void init_tensor(py::module_& m) {
     // bound, and must never shadow a hand-written pybind overload (e.g.
     // sum's scalar/list forms).
     if (tensorplay::python_c::register_generated_cpython_methods(tensor.ptr()) != 0) {
+        throw py::error_already_set();
+    }
+    if (install_std_var_unbiased_compat(tensor.ptr()) != 0) {
         throw py::error_already_set();
     }
 

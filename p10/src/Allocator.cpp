@@ -35,6 +35,10 @@
 #include <unistd.h>
 #endif
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 namespace tensorplay {
 
 namespace {
@@ -164,12 +168,35 @@ public:
     }
 };
 
+#if defined(__GLIBC__)
+void tune_glibc_allocator() {
+    // Keep medium temporary tensor buffers (128 KiB .. 64 MiB) in the
+    // reusable process heap instead of cycling mmap/munmap and zero-page
+    // faults on every step, while still trimming large contiguous free tails
+    // and honoring explicit MALLOC_* environment overrides.
+    constexpr int kMmapThresholdBytes = 64 * 1024 * 1024;
+    constexpr int kTrimThresholdBytes = 64 * 1024 * 1024;
+    if (std::getenv("MALLOC_MMAP_THRESHOLD_") == nullptr) {
+        (void)mallopt(M_MMAP_THRESHOLD, kMmapThresholdBytes);
+    }
+    if (std::getenv("MALLOC_TRIM_THRESHOLD_") == nullptr) {
+        (void)mallopt(M_TRIM_THRESHOLD, kTrimThresholdBytes);
+    }
+}
+#endif
+
 // Default CPU allocator delegating directly to the system aligned allocator.
 // Freed blocks are returned immediately so dynamic shapes do not accumulate
 // unbounded resident memory and multi-threaded workloads do not contend on a
 // global free-list mutex.
 class DefaultCPUAllocator final : public Allocator {
 public:
+    DefaultCPUAllocator() {
+#if defined(__GLIBC__)
+        tune_glibc_allocator();
+#endif
+    }
+
     static DefaultCPUAllocator* instance() {
         static DefaultCPUAllocator* inst = new DefaultCPUAllocator();
         return inst;

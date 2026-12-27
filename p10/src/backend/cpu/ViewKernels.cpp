@@ -17,6 +17,9 @@
 #endif
 
 namespace tensorplay {
+namespace composite {
+std::vector<Tensor> nested_unbind(const Tensor& self, int64_t dim);
+} // namespace composite
 namespace cpu {
 
 namespace {
@@ -663,6 +666,9 @@ Tensor reshape_kernel(const Tensor& self, const std::vector<int64_t>& shape) {
 
 
 std::vector<Tensor> unbind_kernel(const Tensor& self, int64_t dim) {
+    if (self.is_nested()) {
+        return composite::nested_unbind(self, dim);
+    }
     // scalar wrapping, then size() raises the no-dimensions error for 0-d.
     const int64_t ndim = self.dim();
     int64_t d;

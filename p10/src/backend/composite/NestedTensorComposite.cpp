@@ -960,6 +960,63 @@ Tensor padded_dense_to_jagged_forward_cpu(
     return values;
 }
 
+// Unbind a strided nested tensor along dimension 0 by slicing one dense view
+// per constituent directly out of the shared backing buffer using the
+// per-constituent sizes, strides, and storage offsets.
+std::vector<Tensor> nested_unbind(const Tensor& self, int64_t dim) {
+    const int64_t ndim = self.dim();
+    int64_t wrapped_dim = dim;
+    if (wrapped_dim < 0) wrapped_dim += ndim;
+    if (wrapped_dim < 0 || wrapped_dim >= ndim) {
+        TP_THROW(IndexError,
+                 "Dimension out of range (expected to be in range of [",
+                 -ndim, ", ", ndim - 1, "], but got ", dim, ")");
+    }
+    if (wrapped_dim != 0) {
+        TP_THROW(RuntimeError,
+                 "NestedTensor can only be unbound along dimension 0, "
+                 "got dimension ", dim, " instead.");
+    }
+
+    const auto st = require_nested_state(self, "unbind");
+    const Tensor sizes(st->nested_sizes);
+    const Tensor strides_t(st->nested_strides);
+    const Tensor offsets_t(st->storage_offsets);
+    const int64_t batch = sizes.size(0);
+    const int64_t rank = sizes.size(1);
+
+    std::vector<Tensor> result;
+    result.reserve(static_cast<size_t>(batch));
+    if (batch == 0) {
+        return result;
+    }
+
+    const size_t base_offset =
+        static_cast<size_t>(self.impl()->storage_offset());
+    Tensor buffer(self.impl()->storage(), {self.impl()->numel()}, {1},
+                  self.dtype(), base_offset);
+    const Device host(DeviceType::CPU);
+    const Tensor sizes_host = sizes.contiguous().to(host);
+    const Tensor strides_host = strides_t.contiguous().to(host);
+    const Tensor offsets_host = offsets_t.contiguous().to(host);
+    const int64_t* sp = sizes_host.data_ptr<int64_t>();
+    const int64_t* stp = strides_host.data_ptr<int64_t>();
+    const int64_t* op = offsets_host.data_ptr<int64_t>();
+
+    for (int64_t i = 0; i < batch; ++i) {
+        std::vector<int64_t> row_shape(static_cast<size_t>(rank));
+        std::vector<int64_t> row_strides(static_cast<size_t>(rank));
+        for (int64_t j = 0; j < rank; ++j) {
+            row_shape[static_cast<size_t>(j)] = sp[i * rank + j];
+            row_strides[static_cast<size_t>(j)] = stp[i * rank + j];
+        }
+        result.push_back(buffer.as_strided(
+            row_shape, row_strides,
+            static_cast<int64_t>(base_offset) + op[i]));
+    }
+    return result;
+}
+
 TENSORPLAY_LIBRARY_IMPL(Composite, NestedTensorKernels) {
     m.impl("_nested_tensor_from_tensor_list", nested_from_tensor_list);
     m.impl("_nested_view_from_buffer", nested_view_from_buffer);
@@ -1013,6 +1070,14 @@ TENSORPLAY_LIBRARY_IMPL(Composite, NestedTensorKernels) {
 TENSORPLAY_LIBRARY_IMPL(CPU, NestedTensorCPUKernels) {
     m.impl("_jagged_to_padded_dense_forward", jagged_to_padded_dense_forward_cpu);
     m.impl("_padded_dense_to_jagged_forward", padded_dense_to_jagged_forward_cpu);
+}
+
+TENSORPLAY_LIBRARY_IMPL(NestedTensorCPU, NestedTensorCPUUnbind) {
+    m.impl("unbind", nested_unbind);
+}
+
+TENSORPLAY_LIBRARY_IMPL(NestedTensorCUDA, NestedTensorCUDAUnbind) {
+    m.impl("unbind", nested_unbind);
 }
 } // namespace composite
 } // namespace tensorplay
