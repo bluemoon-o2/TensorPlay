@@ -269,7 +269,7 @@ def apply_pauli_word(state: tp.Tensor, word: str) -> tp.Tensor:
     for wire, letter in enumerate(word):
         if letter != "I":
             out = apply_gate(
-                out, _PAULI_BUILDERS[letter](c_dtype=state.dtype), wire
+                out, _PAULI_BUILDERS[letter](c_dtype=state.dtype, device=state.device), wire
             )
     return out
 
@@ -312,7 +312,9 @@ def expectation_from_density(density: tp.Tensor, word: str) -> tp.Tensor:
     checked = check_pauli_string(word, side.bit_length() - 1)
     matrix = _PAULI_BUILDERS[checked[0]](c_dtype=density.dtype, device=density.device)
     for letter in checked[1:]:
-        matrix = tp.kron(matrix, _PAULI_BUILDERS[letter](c_dtype=density.dtype))
+        matrix = tp.kron(
+            matrix, _PAULI_BUILDERS[letter](c_dtype=density.dtype, device=density.device)
+        )
     return (matrix.conj() * density).sum(dim=(-2, -1)).real
 
 

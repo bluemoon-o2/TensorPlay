@@ -88,24 +88,25 @@ class _Gate:
 
 def _on_wire(builder: Callable) -> Callable:
     def apply(state, wires, *params):
-        return _g.apply_gate(state, builder(*params).to(device=state.device), wires)
+        mat = builder(*params, device=state.device, c_dtype=state.dtype)
+        return _g.apply_gate(state, mat, wires)
 
     return apply
 
 
 def _build_gate_table() -> dict:
     table = {
-        "i": _Gate("i", 1, 0, _on_wire(lambda: _g.i_matrix()), _g.i_matrix),
-        "x": _Gate("x", 1, 0, _on_wire(lambda: _g.x_matrix()), _g.x_matrix),
-        "y": _Gate("y", 1, 0, _on_wire(lambda: _g.y_matrix()), _g.y_matrix),
-        "z": _Gate("z", 1, 0, _on_wire(lambda: _g.z_matrix()), _g.z_matrix),
-        "h": _Gate("h", 1, 0, _on_wire(lambda: _g.h_matrix()), _g.h_matrix),
-        "sh": _Gate("sh", 1, 0, _on_wire(lambda: _g.sh_matrix()), _g.sh_matrix),
-        "sx": _Gate("sx", 1, 0, _on_wire(lambda: _g.sx_matrix()), _g.sx_matrix),
-        "s": _Gate("s", 1, 0, _on_wire(lambda: _g.s_matrix()), _g.s_matrix),
-        "sdg": _Gate("sdg", 1, 0, _on_wire(lambda: _g.sdg_matrix()), _g.sdg_matrix),
-        "t": _Gate("t", 1, 0, _on_wire(lambda: _g.t_matrix()), _g.t_matrix),
-        "tdg": _Gate("tdg", 1, 0, _on_wire(lambda: _g.tdg_matrix()), _g.tdg_matrix),
+        "i": _Gate("i", 1, 0, _on_wire(_g.i_matrix), _g.i_matrix),
+        "x": _Gate("x", 1, 0, _on_wire(_g.x_matrix), _g.x_matrix),
+        "y": _Gate("y", 1, 0, _on_wire(_g.y_matrix), _g.y_matrix),
+        "z": _Gate("z", 1, 0, _on_wire(_g.z_matrix), _g.z_matrix),
+        "h": _Gate("h", 1, 0, _on_wire(_g.h_matrix), _g.h_matrix),
+        "sh": _Gate("sh", 1, 0, _on_wire(_g.sh_matrix), _g.sh_matrix),
+        "sx": _Gate("sx", 1, 0, _on_wire(_g.sx_matrix), _g.sx_matrix),
+        "s": _Gate("s", 1, 0, _on_wire(_g.s_matrix), _g.s_matrix),
+        "sdg": _Gate("sdg", 1, 0, _on_wire(_g.sdg_matrix), _g.sdg_matrix),
+        "t": _Gate("t", 1, 0, _on_wire(_g.t_matrix), _g.t_matrix),
+        "tdg": _Gate("tdg", 1, 0, _on_wire(_g.tdg_matrix), _g.tdg_matrix),
         "rx": _Gate("rx", 1, 1, _on_wire(_g.rot_x_matrix), _g.rot_x_matrix),
         "ry": _Gate("ry", 1, 1, _on_wire(_g.rot_y_matrix), _g.rot_y_matrix),
         "rz": _Gate("rz", 1, 1, _on_wire(_g.rot_z_matrix), _g.rot_z_matrix),
@@ -413,7 +414,7 @@ class Circuit(tp.nn.Module):
                 continue
             gate = GATE_TABLE[name]
             for value in params:
-                if isinstance(value, tp.Tensor) and value.dim() > 0:
+                if (isinstance(value, tp.Tensor) or _g._native.is_proxy(value)) and value.dim() > 0:
                     if state.shape[0] == 1 and value.shape[0] != 1:
                         state = tp.broadcast_to(
                             state, (value.shape[0], *state.shape[1:])
@@ -459,9 +460,15 @@ class Circuit(tp.nn.Module):
                 continue
             flipped = _INVERSES.get(name, name)
             if flipped in ("rx", "ry", "rz", "p", "cp", "crx", "cry", "crz"):
-                params = tuple(-tp.as_tensor(p) for p in params)
+                params = tuple(
+                    -(p if (isinstance(p, tp.Tensor) or _g._native.is_proxy(p)) else tp.as_tensor(p))
+                    for p in params
+                )
             elif flipped == "u3":
-                theta, phi, lam = (tp.as_tensor(p) for p in params)
+                theta, phi, lam = (
+                    p if (isinstance(p, tp.Tensor) or _g._native.is_proxy(p)) else tp.as_tensor(p)
+                    for p in params
+                )
                 params = (-theta, -lam, -phi)
             out.add(flipped, wires, *params)
         return out

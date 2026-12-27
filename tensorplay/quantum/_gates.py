@@ -190,7 +190,10 @@ def apply_gate(state: tp.Tensor, mat: tp.Tensor, wires) -> tp.Tensor:
     # rather than meeting the matrix's -- a circuit written in single precision
     # should stay in single precision, and one written in double should not be
     # pulled down by a matrix built from a plain number.
-    mat = mat.to(device=state.device, dtype=c_dtype)
+    if mat.device != state.device:
+        mat = mat.to(device=state.device, dtype=c_dtype)
+    elif mat.dtype != c_dtype:
+        mat = mat.to(dtype=c_dtype)
 
     # The matrix spells its index bits in the order the wires were named, while
     # the gather below walks the targeted dimensions in ascending order.  The
@@ -446,7 +449,7 @@ def _angle(value, name: str = "angle") -> tp.Tensor:
     the amplitudes are only as good as the matrix that made them -- one digit
     short of what a double-precision state is asking for.
     """
-    if isinstance(value, tp.Tensor):
+    if isinstance(value, tp.Tensor) or _native.is_proxy(value):
         tensor = value
     else:
         tensor = tp.as_tensor(value, dtype=tp.float64)
@@ -1472,15 +1475,15 @@ def pauli_matrix(word: str, *, device=None, c_dtype=tp.complex64) -> tp.Tensor:
 def _pauli_product(word: str, *, device=None, c_dtype=tp.complex64) -> tp.Tensor:
     """The Kronecker product of a Pauli word's non-identity factors."""
     factors = {
-        "I": i_matrix(c_dtype=c_dtype),
-        "X": x_matrix(c_dtype=c_dtype),
-        "Y": y_matrix(c_dtype=c_dtype),
-        "Z": z_matrix(c_dtype=c_dtype),
+        "I": i_matrix(device=device, c_dtype=c_dtype),
+        "X": x_matrix(device=device, c_dtype=c_dtype),
+        "Y": y_matrix(device=device, c_dtype=c_dtype),
+        "Z": z_matrix(device=device, c_dtype=c_dtype),
     }
     letters = [letter for letter in check_pauli_string(word) if letter != "I"]
     if not letters:
         return tp.ones((1, 1), dtype=c_dtype, device=device)
-    mat = factors[letters[0]].to(device=device)
+    mat = factors[letters[0]]
     for letter in letters[1:]:
         mat = tp.kron(mat, factors[letter])
     return mat

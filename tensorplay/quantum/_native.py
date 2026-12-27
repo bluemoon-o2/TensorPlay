@@ -14,6 +14,7 @@ matrix multiply, permute back), which composes from existing primitives and
 stays differentiable in its parameters.  These paths therefore only take over
 when no gradient is being recorded; otherwise the decomposition runs.
 """
+import sys
 from typing import Optional, Sequence
 
 import tensorplay as tp
@@ -26,7 +27,9 @@ __all__ = [
     "compiled_state_probs",
     "has_marginal_probs",
     "has_pauli_expectation",
+    "has_proxy",
     "has_state_probs",
+    "is_proxy",
     "native_apply_gate",
     "native_marginal_probs",
     "native_pauli_expectation",
@@ -34,6 +37,26 @@ __all__ = [
     "pauli_codes",
     "records_grad",
 ]
+
+
+def is_proxy(value: object) -> bool:
+    """Whether ``value`` is a symbolic tracing Proxy."""
+    proxy_mod = sys.modules.get("tensorplay.graph.proxy")
+    if proxy_mod is None:
+        return False
+    proxy_cls = getattr(proxy_mod, "Proxy", None)
+    return proxy_cls is not None and isinstance(value, proxy_cls)
+
+
+def has_proxy(*values: object) -> bool:
+    """Whether any argument is a symbolic tracing Proxy."""
+    proxy_mod = sys.modules.get("tensorplay.graph.proxy")
+    if proxy_mod is None:
+        return False
+    proxy_cls = getattr(proxy_mod, "Proxy", None)
+    if proxy_cls is None:
+        return False
+    return any(isinstance(item, proxy_cls) for item in values)
 
 # Resolved once: the extension is a build product, so a tree built before these
 # ops existed simply runs the decomposition instead of failing at import.
@@ -93,14 +116,14 @@ def native_apply_gate(
         The new amplitudes in the same layout, or ``None`` when the compiled
         path is unavailable or a gradient is being recorded.
     """
-    if _APPLY_GATE is None or records_grad(state, mat):
+    if _APPLY_GATE is None or has_proxy(state, mat) or records_grad(state, mat):
         return None
     return _APPLY_GATE(_flat(state), mat.contiguous(), [int(wire) for wire in wires])
 
 
 def native_state_probs(state: tp.Tensor) -> Optional[tp.Tensor]:
     """Squares the amplitudes of a flat state, or returns ``None``."""
-    if _STATE_PROBS is None or records_grad(state):
+    if _STATE_PROBS is None or has_proxy(state) or records_grad(state):
         return None
     return compiled_state_probs(state)
 
@@ -122,7 +145,7 @@ def native_marginal_probs(
     The order given is the column order: entry ``i`` reads the ``i``-th listed
     qubit, most significant first.
     """
-    if _MARGINAL_PROBS is None or records_grad(state):
+    if _MARGINAL_PROBS is None or has_proxy(state) or records_grad(state):
         return None
     return compiled_marginal_probs(state, wires)
 
@@ -158,7 +181,7 @@ def native_pauli_expectation(
         codes: one entry per qubit, ``0`` for I, ``1`` for X, ``2`` for Y and
             ``3`` for Z.
     """
-    if _PAULI_EXPECTATION is None or records_grad(state):
+    if _PAULI_EXPECTATION is None or has_proxy(state, codes) or records_grad(state):
         return None
     return compiled_pauli_expectation(state, codes)
 
