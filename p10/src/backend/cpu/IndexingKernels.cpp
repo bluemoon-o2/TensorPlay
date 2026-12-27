@@ -148,6 +148,34 @@ static Tensor prepare_index_cpu(const Tensor& index) {
                                           : index.to(DType::Int64).contiguous();
 }
 
+// True when every dimension strictly after `dim` is broadcast (stride 0 or
+// extent 1), so every inner column along those dimensions shares one index per
+// (outer, dim) coordinate.
+static bool is_broadcast_inner_index(const Tensor& index, int64_t dim) {
+    const int64_t nd = index.dim();
+    if (dim + 1 >= nd || index.numel() == 0) return false;
+    for (int64_t d = dim + 1; d < nd; ++d) {
+        if (index.size(d) > 1 && index.stride(d) != 0) return false;
+    }
+    return true;
+}
+
+// Collapse a broadcast-inner index tensor to contiguous int64 storage of shape
+// [outer * dim_size].  For the common dim==0 contiguous 1-D expanded view
+// (stride(0)==1), returns a zero-copy pointer directly into `index`.
+static const int64_t* prepare_broadcast_inner_index_cpu(
+    const Tensor& index, int64_t dim, Tensor& owner) {
+    if (dim == 0 && index.dtype() == DType::Int64 && index.stride(0) == 1) {
+        return index.data_ptr<int64_t>();
+    }
+    Tensor collapsed = index;
+    for (int64_t d = index.dim() - 1; d > dim; --d) {
+        collapsed = collapsed.select(d, 0);
+    }
+    owner = prepare_index_cpu(collapsed);
+    return owner.data_ptr<int64_t>();
+}
+
 } // anonymous namespace
 
 // ---------------------------------------------------------------------------
@@ -1046,20 +1074,55 @@ Tensor gather_cpu(const Tensor& self, int64_t dim, const Tensor& index) {
                      " (input: ", self.size(i), ", index: ", index.size(i), ")");
         }
     }
-    Tensor idx_c = prepare_index_cpu(index);
     Tensor self_c = self.contiguous();
-    Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(idx_c.shape()), self.dtype(), self.device());
+    Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(index.shape()), self.dtype(), self.device());
     // Decomposition runs over the RESULT (=index) shape; the source read
     // for i != dim, so the two extents may differ).
     int64_t idx_outer = 1;
-    for (int64_t i = 0; i < dim; ++i) idx_outer *= idx_c.size(i);
+    for (int64_t i = 0; i < dim; ++i) idx_outer *= index.size(i);
     int64_t idx_inner = 1;
-    for (int64_t i = dim + 1; i < nd; ++i) idx_inner *= idx_c.size(i);
+    for (int64_t i = dim + 1; i < nd; ++i) idx_inner *= index.size(i);
     int64_t self_inner = 1;
     for (int64_t i = dim + 1; i < nd; ++i) self_inner *= self.size(i);
-    int64_t idx_dim_size = idx_c.size(dim);
-    int64_t n = result.numel();
+    int64_t idx_dim_size = index.size(dim);
     int64_t self_dim_size = self.size(dim);
+
+    if (idx_inner > 1 && is_broadcast_inner_index(index, dim)) {
+        Tensor idx_owner;
+        const int64_t* ip =
+            prepare_broadcast_inner_index_cpu(index, dim, idx_owner);
+        const int64_t total_rows = idx_outer * idx_dim_size;
+        const size_t row_bytes =
+            static_cast<size_t>(idx_inner) * self_c.itemsize();
+        const size_t elem_size = self_c.itemsize();
+        const uint8_t* s_bytes =
+            reinterpret_cast<const uint8_t*>(self_c.data_ptr());
+        uint8_t* d_bytes = reinterpret_cast<uint8_t*>(result.data_ptr());
+        auto copy_range = [&](int64_t begin, int64_t end) {
+            for (int64_t r = begin; r < end; ++r) {
+                const int64_t g = r / idx_dim_size;
+                const int64_t pick = ip[r];
+                if (pick < 0 || pick >= self_dim_size) {
+                    TP_THROW(IndexError, "gather", ": index out of range");
+                }
+                const uint8_t* src_p =
+                    s_bytes + static_cast<size_t>((g * self_dim_size + pick) * self_inner) * elem_size;
+                uint8_t* dst_p =
+                    d_bytes + static_cast<size_t>(r * idx_inner) * elem_size;
+                std::memcpy(dst_p, src_p, row_bytes);
+            }
+        };
+        if (total_rows * idx_inner >= GRAIN_SIZE) {
+            const int64_t row_grain =
+                std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(idx_inner, 1));
+            parallel_for(0, total_rows, row_grain, copy_range);
+        } else {
+            copy_range(0, total_rows);
+        }
+        return result;
+    }
+
+    Tensor idx_c = prepare_index_cpu(index);
 
 // The gather walks the elements of the index shape one at a time: the
 // position inside the shape is kept in step instead of being divided for
@@ -1200,6 +1263,72 @@ static void scatter_lines(T* d, const int64_t* ip, const T* vp,
     });
 }
 
+template <typename T, ScatterMode Mode>
+static void scatter_broadcast_inner(
+    T* d, const int64_t* ip, const T* vp,
+    int64_t idx_outer, int64_t idx_dim_size, int64_t idx_inner,
+    int64_t self_dim_size, int64_t self_inner, const char* op) {
+    if (idx_outer == 0 || idx_dim_size == 0 || idx_inner == 0) return;
+    const int64_t total_work = idx_outer * idx_dim_size * idx_inner;
+    const int64_t total_picks = idx_outer * idx_dim_size;
+    for (int64_t i = 0; i < total_picks; ++i) {
+        const int64_t pick = ip[i];
+        if (pick < 0 || pick >= self_dim_size) {
+            TP_THROW(IndexError, op, ": index out of range");
+        }
+    }
+    if (total_work < 131072) {
+        for (int64_t g = 0; g < idx_outer; ++g) {
+            const int64_t* ip_g = ip + g * idx_dim_size;
+            const T* v_g = vp + g * idx_dim_size * idx_inner;
+            T* d_g = d + g * self_dim_size * self_inner;
+            for (int64_t j = 0; j < idx_dim_size; ++j) {
+                T* __restrict__ dst = d_g + ip_g[j] * self_inner;
+                const T* __restrict__ src = v_g + j * idx_inner;
+                if constexpr (Mode == ScatterMode::Assign) {
+                    std::memcpy(dst, src, static_cast<size_t>(idx_inner) * sizeof(T));
+                } else {
+                    for (int64_t t = 0; t < idx_inner; ++t) {
+                        dst[t] += src[t];
+                    }
+                }
+            }
+        }
+        return;
+    }
+    const int64_t lanes = std::max<int64_t>(1, 64 / static_cast<int64_t>(sizeof(T)));
+    const int64_t max_chunks = std::max<int64_t>(1, idx_inner / lanes);
+    const int64_t nthreads = std::max<int64_t>(1, static_cast<int64_t>(get_num_threads()));
+    const int64_t nchunk_t = std::min<int64_t>(max_chunks, nthreads);
+    const int64_t raw_run = (idx_inner + nchunk_t - 1) / nchunk_t;
+    const int64_t run_t = (nchunk_t > 1)
+        ? (((raw_run + lanes - 1) / lanes) * lanes)
+        : idx_inner;
+    const int64_t actual_chunks = (idx_inner + run_t - 1) / run_t;
+    parallel_for(0, idx_outer * actual_chunks, 1, [&](int64_t begin, int64_t end) {
+        for (int64_t task = begin; task < end; ++task) {
+            const int64_t g = task / actual_chunks;
+            const int64_t t0 = (task - g * actual_chunks) * run_t;
+            const int64_t t1 = std::min(t0 + run_t, idx_inner);
+            const int64_t len = t1 - t0;
+            const int64_t* ip_g = ip + g * idx_dim_size;
+            const T* v_g = vp + g * idx_dim_size * idx_inner;
+            T* d_g = d + g * self_dim_size * self_inner;
+            for (int64_t j = 0; j < idx_dim_size; ++j) {
+                T* __restrict__ dst = d_g + ip_g[j] * self_inner + t0;
+                const T* __restrict__ src = v_g + j * idx_inner + t0;
+                if constexpr (Mode == ScatterMode::Assign) {
+                    std::memcpy(dst, src, static_cast<size_t>(len) * sizeof(T));
+                } else {
+                    for (int64_t t = 0; t < len; ++t) {
+                        dst[t] += src[t];
+                    }
+                }
+            }
+        }
+    });
+}
+
 Tensor scatter_base_cpu(const Tensor& self, int64_t dim, const Tensor& index,
                         const Tensor& src, ScatterMode mode) {
     int64_t nd = self.dim();
@@ -1207,11 +1336,12 @@ Tensor scatter_base_cpu(const Tensor& self, int64_t dim, const Tensor& index,
     if (index.dim() != nd) {
         TP_THROW(IndexError, "Index must have same number of dimensions as output tensor");
     }
-    Tensor idx_c = prepare_index_cpu(index);
-    std::vector<int64_t> idx_shape(static_cast<std::vector<int64_t>>(idx_c.shape()));
+    std::vector<int64_t> idx_shape(static_cast<std::vector<int64_t>>(index.shape()));
     Tensor src_b;
     if (src.numel() == 1) {
         src_b = src.expand(idx_shape).contiguous();
+    } else if (src.sizes() == index.sizes() && src.is_contiguous()) {
+        src_b = src;
     } else {
         std::vector<int64_t> bshape = broadcast_shapes(
             static_cast<std::vector<int64_t>>(src.shape()), idx_shape);
@@ -1224,17 +1354,42 @@ Tensor scatter_base_cpu(const Tensor& self, int64_t dim, const Tensor& index,
         src_b = src_b.to(self.dtype());
     }
     Tensor result = detail::contiguous_clone(self);
-    // Layout of the index tensor: [outer][dim][idx_inner]; the destination
-    // row stride inside `self` is its own inner extent (which may be larger
-    // than the index's when the index is broadcast-thin along trailing dims).
     int64_t idx_outer = 1;
-    for (int64_t i = 0; i < dim; ++i) idx_outer *= idx_c.size(i);
+    for (int64_t i = 0; i < dim; ++i) idx_outer *= index.size(i);
     int64_t idx_inner = 1;
-    for (int64_t i = dim + 1; i < nd; ++i) idx_inner *= idx_c.size(i);
+    for (int64_t i = dim + 1; i < nd; ++i) idx_inner *= index.size(i);
     int64_t self_inner = 1;
     for (int64_t i = dim + 1; i < nd; ++i) self_inner *= self.size(i);
-    int64_t idx_dim_size = idx_c.size(dim);
+    int64_t idx_dim_size = index.size(dim);
     int64_t self_dim_size = self.size(dim);
+
+    if (idx_inner > 1 && is_broadcast_inner_index(index, dim)) {
+        Tensor idx_owner;
+        const int64_t* ip =
+            prepare_broadcast_inner_index_cpu(index, dim, idx_owner);
+#define TP_SCATTER_BI_CASE(ctype, name) \
+    case DType::name: \
+        if (mode == ScatterMode::Assign) { \
+            scatter_broadcast_inner<ctype, ScatterMode::Assign>( \
+                result.data_ptr<ctype>(), ip, src_b.data_ptr<ctype>(), \
+                idx_outer, idx_dim_size, idx_inner, self_dim_size, \
+                self_inner, "scatter"); \
+        } else { \
+            scatter_broadcast_inner<ctype, ScatterMode::Add>( \
+                result.data_ptr<ctype>(), ip, src_b.data_ptr<ctype>(), \
+                idx_outer, idx_dim_size, idx_inner, self_dim_size, \
+                self_inner, "scatter"); \
+        } \
+        break;
+        switch (self.dtype()) {
+            TENSORPLAY_FORALL_SCALAR_TYPES(TP_SCATTER_BI_CASE)
+            default: TP_THROW(TypeError, "scatter: unsupported dtype");
+        }
+#undef TP_SCATTER_BI_CASE
+        return result;
+    }
+
+    Tensor idx_c = prepare_index_cpu(index);
     // One destination element is produced for every index element:
     // out[oo][idx_value][t] <- src[oo][j][t].
 #define TP_SCATTER_CASE(ctype, name) \
@@ -1282,11 +1437,12 @@ static Tensor& scatter_base_inplace_cpu(Tensor& self, int64_t dim, const Tensor&
     if (index.dim() != nd) {
         TP_THROW(IndexError, "Index must have same number of dimensions as output tensor");
     }
-    Tensor idx_c = prepare_index_cpu(index);
-    std::vector<int64_t> idx_shape(static_cast<std::vector<int64_t>>(idx_c.shape()));
+    std::vector<int64_t> idx_shape(static_cast<std::vector<int64_t>>(index.shape()));
     Tensor src_b;
     if (src.numel() == 1) {
         src_b = src.expand(idx_shape).contiguous();
+    } else if (src.sizes() == index.sizes() && src.is_contiguous()) {
+        src_b = src;
     } else {
         std::vector<int64_t> bshape = broadcast_shapes(
             static_cast<std::vector<int64_t>>(src.shape()), idx_shape);
@@ -1307,13 +1463,41 @@ static Tensor& scatter_base_inplace_cpu(Tensor& self, int64_t dim, const Tensor&
     }
     Tensor& result = self;
     int64_t idx_outer = 1;
-    for (int64_t i = 0; i < dim; ++i) idx_outer *= idx_c.size(i);
+    for (int64_t i = 0; i < dim; ++i) idx_outer *= index.size(i);
     int64_t idx_inner = 1;
-    for (int64_t i = dim + 1; i < nd; ++i) idx_inner *= idx_c.size(i);
+    for (int64_t i = dim + 1; i < nd; ++i) idx_inner *= index.size(i);
     int64_t inner = 1;
     for (int64_t i = dim + 1; i < nd; ++i) inner *= self.size(i);
-    int64_t idx_dim_size = idx_c.size(dim);
+    int64_t idx_dim_size = index.size(dim);
     int64_t self_dim_size = self.size(dim);
+
+    if (idx_inner > 1 && is_broadcast_inner_index(index, dim)) {
+        Tensor idx_owner;
+        const int64_t* ip =
+            prepare_broadcast_inner_index_cpu(index, dim, idx_owner);
+#define TP_SCATTER_INPLACE_BI_CASE(ctype, name) \
+    case DType::name: \
+        if (mode == ScatterMode::Assign) { \
+            scatter_broadcast_inner<ctype, ScatterMode::Assign>( \
+                result.data_ptr<ctype>(), ip, src_b.data_ptr<ctype>(), \
+                idx_outer, idx_dim_size, idx_inner, self_dim_size, inner, \
+                "scatter_"); \
+        } else { \
+            scatter_broadcast_inner<ctype, ScatterMode::Add>( \
+                result.data_ptr<ctype>(), ip, src_b.data_ptr<ctype>(), \
+                idx_outer, idx_dim_size, idx_inner, self_dim_size, inner, \
+                "scatter_"); \
+        } \
+        break;
+        switch (self.dtype()) {
+            TENSORPLAY_FORALL_SCALAR_TYPES(TP_SCATTER_INPLACE_BI_CASE)
+            default: TP_THROW(TypeError, "scatter_: unsupported dtype");
+        }
+#undef TP_SCATTER_INPLACE_BI_CASE
+        return result;
+    }
+
+    Tensor idx_c = prepare_index_cpu(index);
 
 #define TP_SCATTER_INPLACE_CASE(ctype, name) \
     case DType::name: \
@@ -1606,11 +1790,77 @@ static void index_add_into(Tensor& dest, const Tensor& self, int64_t dim,
     if (!source_is_scalar && source_c.size(dim) != n_idx) {
         TP_THROW(RuntimeError, "index_add: source size along dim must equal index length");
     }
+    const int64_t total_work = outer * n_idx * inner;
+    // Small workloads finish faster in a single tight serial sweep without
+    // bitmap/histogram heap allocations or thread-pool synchronization.
+    if (total_work < 65536) {
+#define TP_IADD_SERIAL_CASE(ctype, name) \
+    case DType::name: { \
+        ctype* d = dest.data_ptr<ctype>(); \
+        const ctype* sp = source_c.data_ptr<ctype>(); \
+        for (int64_t o = 0; o < outer; ++o) { \
+            ctype* d_o = d + o * row * inner; \
+            const ctype* s_o = sp + o * n_idx * inner; \
+            for (int64_t k = 0; k < n_idx; ++k) { \
+                ctype* __restrict__ dv = d_o + ip[k] * inner; \
+                if (source_is_scalar) { \
+                    const ctype sv0 = sp[0]; \
+                    for (int64_t c = 0; c < inner; ++c) dv[c] += sv0; \
+                } else { \
+                    const ctype* __restrict__ sv = s_o + k * inner; \
+                    for (int64_t c = 0; c < inner; ++c) dv[c] += sv[c]; \
+                } \
+            } \
+        } \
+        break; \
+    }
+        switch (self.dtype()) {
+            TENSORPLAY_FORALL_SCALAR_TYPES(TP_IADD_SERIAL_CASE)
+            default: TP_THROW(TypeError, "index_add: unsupported dtype");
+        }
+#undef TP_IADD_SERIAL_CASE
+        return;
+    }
+    // Wide inner slices with outer==1 split cleanly across cache-line-aligned
+    // inner chunks: every thread walks the index in order with zero false
+    // sharing and no histogram/permutation buffer.
+    if (outer == 1 && inner >= 32 && !source_is_scalar) {
+#define TP_IADD_WIDE_CASE(ctype, name) \
+    case DType::name: { \
+        ctype* d = dest.data_ptr<ctype>(); \
+        const ctype* sp = source_c.data_ptr<ctype>(); \
+        const int64_t lanes = std::max<int64_t>(1, 64 / static_cast<int64_t>(sizeof(ctype))); \
+        const int64_t max_chunks = std::max<int64_t>(1, inner / lanes); \
+        const int64_t nthreads = std::max<int64_t>(1, static_cast<int64_t>(get_num_threads())); \
+        const int64_t nchunk = std::min<int64_t>(max_chunks, nthreads); \
+        const int64_t raw_run = (inner + nchunk - 1) / nchunk; \
+        const int64_t run = (nchunk > 1) ? (((raw_run + lanes - 1) / lanes) * lanes) : inner; \
+        const int64_t actual_chunks = (inner + run - 1) / run; \
+        parallel_for(0, actual_chunks, 1, [&](int64_t tb, int64_t te) { \
+            for (int64_t task = tb; task < te; ++task) { \
+                const int64_t t0 = task * run; \
+                const int64_t len = std::min(t0 + run, inner) - t0; \
+                for (int64_t k = 0; k < n_idx; ++k) { \
+                    ctype* __restrict__ dv = d + ip[k] * inner + t0; \
+                    const ctype* __restrict__ sv = sp + k * inner + t0; \
+                    for (int64_t c = 0; c < len; ++c) dv[c] += sv[c]; \
+                } \
+            } \
+        }); \
+        break; \
+    }
+        switch (self.dtype()) {
+            TENSORPLAY_FORALL_SCALAR_TYPES(TP_IADD_WIDE_CASE)
+            default: TP_THROW(TypeError, "index_add: unsupported dtype");
+        }
+#undef TP_IADD_WIDE_CASE
+        return;
+    }
     // An index that names every destination once lets the adds spread over
     // the pool: the adds of one entry do not touch the destination of
     // another, so each source row is read once and the answer is the same
-    // as the ordered walk.
-    const bool repeats = index_names_a_slot_twice(ip, n_idx, outer * row);
+    // as the ordered walk.  By pigeonhole, n_idx > row guarantees repeats.
+    const bool repeats = (n_idx > row) || index_names_a_slot_twice(ip, n_idx, outer * row);
     // With a repeated index the adds of one destination have to stay in the
     // order of the index, so the entries are handed to the task that owns the
     // destination they name.
@@ -3887,14 +4137,11 @@ Tensor sr_reduce_forward(const Tensor& self, int64_t dim, const Tensor& index,
                  "scatter_reduce: self, index, and src must be on the same device");
     }
     if (index.numel() == 0) return detail::contiguous_clone(self);
-    Tensor idx_c = (index.dtype() == DType::Int64)
-                       ? index.contiguous()
-                       : index.to(DType::Int64).contiguous();
     std::vector<int64_t> idx_shape(
-        static_cast<std::vector<int64_t>>(idx_c.shape()));
+        static_cast<std::vector<int64_t>>(index.shape()));
     Tensor src_b;
     if (src_in.dim() == 0) {
-        if (nd != 1 || idx_c.size(0) != 1) {
+        if (nd != 1 || index.size(0) != 1) {
             TP_THROW(RuntimeError,
                      "src/source shape must match the index shape");
         }
@@ -3905,39 +4152,162 @@ Tensor sr_reduce_forward(const Tensor& self, int64_t dim, const Tensor& index,
                      "src/source must have the same number of dimensions as index");
         }
         for (int64_t i = 0; i < nd; ++i) {
-            if (i != dim && idx_c.size(i) > self.size(i)) {
+            if (i != dim && index.size(i) > self.size(i)) {
                 TP_THROW(RuntimeError,
                          "index shape must not exceed self shape outside the reduced dimension");
             }
-            if (idx_c.size(i) > src_in.size(i)) {
+            if (index.size(i) > src_in.size(i)) {
                 TP_THROW(RuntimeError,
                          "index shape must not exceed source shape");
             }
         }
-        Tensor src_view = src_in;
-        for (int64_t i = 0; i < nd; ++i) {
-            if (src_view.size(i) > idx_shape[static_cast<size_t>(i)]) {
-                src_view = src_view.narrow(
-                    i, 0, idx_shape[static_cast<size_t>(i)]);
+        if (src_in.sizes() == index.sizes() && src_in.is_contiguous()) {
+            src_b = src_in;
+        } else {
+            Tensor src_view = src_in;
+            for (int64_t i = 0; i < nd; ++i) {
+                if (src_view.size(i) > idx_shape[static_cast<size_t>(i)]) {
+                    src_view = src_view.narrow(
+                        i, 0, idx_shape[static_cast<size_t>(i)]);
+                }
             }
+            src_b = src_view.contiguous();
         }
-        src_b = src_view.contiguous();
     }
 
     const int64_t idx_inner = [&] {
         int64_t v = 1;
-        for (int64_t i = dim + 1; i < nd; ++i) v *= idx_c.size(i);
+        for (int64_t i = dim + 1; i < nd; ++i) v *= index.size(i);
         return v;
     }();
-    const int64_t idx_dim_size = idx_c.size(dim);
-    const int64_t total_idx = idx_c.numel();
+    const int64_t idx_dim_size = index.size(dim);
+    const int64_t total_idx = index.numel();
     const int64_t self_dim_size = self.size(dim);
+    const int64_t idx_span = idx_dim_size * idx_inner;
+    const int64_t idx_outer = idx_span > 0 ? total_idx / idx_span : 0;
+    const int64_t self_inner = [&] {
+        int64_t v = 1;
+        for (int64_t i = dim + 1; i < nd; ++i) v *= self.size(i);
+        return v;
+    }();
+
+    if (idx_inner > 1 && is_broadcast_inner_index(index, dim)) {
+        Tensor idx_owner;
+        const int64_t* ip =
+            prepare_broadcast_inner_index_cpu(index, dim, idx_owner);
+        const int64_t total_picks = idx_outer * idx_dim_size;
+        for (int64_t i = 0; i < total_picks; ++i) {
+            const int64_t v = ip[i];
+            if (v < 0 || v >= self_dim_size) {
+                TP_THROW(IndexError, "index ", v,
+                         " is out of bounds for dimension ", dim,
+                         " with size ", self_dim_size);
+            }
+        }
+        Tensor result = detail::contiguous_clone(self);
+        Tensor count;
+        int64_t* cp = nullptr;
+        if (op == SrReduce::Mean) {
+            count = Tensor::full(static_cast<std::vector<int64_t>>(self.shape()),
+                                 include_self ? 1 : 0, DType::Int64,
+                                 self.device());
+            cp = count.data_ptr<int64_t>();
+        }
+#define TP_SR_BI_CASE(ctype, name)                                              \
+    case DType::name: {                                                         \
+        ctype* d = result.data_ptr<ctype>();                                    \
+        const ctype* vp = src_b.data_ptr<ctype>();                              \
+        const ctype init_v = sr_identity<ctype>(op);                            \
+        auto run_chunk = [&](int64_t oo, int64_t t0, int64_t t1) {              \
+            const int64_t* ip_row = ip + oo * idx_dim_size;                     \
+            const ctype* vp_row = vp + oo * idx_span;                           \
+            ctype* d_row = d + oo * self_dim_size * self_inner;                 \
+            int64_t* cp_row =                                                   \
+                cp != nullptr ? cp + oo * self_dim_size * self_inner : nullptr; \
+            const int64_t len = t1 - t0;                                        \
+            if (!include_self) {                                                \
+                for (int64_t t = 0; t < idx_dim_size; ++t) {                    \
+                    ctype* __restrict__ dst = d_row + ip_row[t] * self_inner + t0; \
+                    for (int64_t j = 0; j < len; ++j) dst[j] = init_v;          \
+                }                                                               \
+            }                                                                   \
+            for (int64_t t = 0; t < idx_dim_size; ++t) {                        \
+                const int64_t pick = ip_row[t];                                 \
+                ctype* __restrict__ dst = d_row + pick * self_inner + t0;       \
+                const ctype* __restrict__ src_p = vp_row + t * idx_inner + t0;  \
+                if (op == SrReduce::Mean) {                                     \
+                    int64_t* __restrict__ cdst = cp_row + pick * self_inner + t0; \
+                    for (int64_t j = 0; j < len; ++j) {                         \
+                        dst[j] = dst[j] + src_p[j];                             \
+                        cdst[j] += 1;                                           \
+                    }                                                           \
+                } else if (op == SrReduce::Sum) {                               \
+                    for (int64_t j = 0; j < len; ++j) dst[j] = dst[j] + src_p[j]; \
+                } else if (op == SrReduce::Prod) {                              \
+                    for (int64_t j = 0; j < len; ++j) dst[j] = dst[j] * src_p[j]; \
+                } else if (op == SrReduce::AMin) {                              \
+                    for (int64_t j = 0; j < len; ++j) {                         \
+                        const ctype cur = dst[j];                               \
+                        const ctype v = src_p[j];                               \
+                        dst[j] = (std::isnan(cur) || cur < v) ? cur : v;        \
+                    }                                                           \
+                } else {                                                        \
+                    for (int64_t j = 0; j < len; ++j) {                         \
+                        const ctype cur = dst[j];                               \
+                        const ctype v = src_p[j];                               \
+                        dst[j] = (std::isnan(cur) || cur > v) ? cur : v;        \
+                    }                                                           \
+                }                                                               \
+            }                                                                   \
+        };                                                                      \
+        if (total_idx < 131072) {                                               \
+            for (int64_t oo = 0; oo < idx_outer; ++oo) {                        \
+                run_chunk(oo, 0, idx_inner);                                    \
+            }                                                                   \
+        } else {                                                                \
+            const int64_t lanes =                                               \
+                std::max<int64_t>(1, 64 / static_cast<int64_t>(sizeof(ctype))); \
+            const int64_t max_chunks = std::max<int64_t>(1, idx_inner / lanes); \
+            const int64_t nthreads =                                            \
+                std::max<int64_t>(1, static_cast<int64_t>(get_num_threads()));  \
+            const int64_t nchunk_t = std::min<int64_t>(max_chunks, nthreads);   \
+            const int64_t raw_run = (idx_inner + nchunk_t - 1) / nchunk_t;      \
+            const int64_t run_t = (nchunk_t > 1)                                \
+                ? (((raw_run + lanes - 1) / lanes) * lanes)                     \
+                : idx_inner;                                                    \
+            const int64_t actual_chunks = (idx_inner + run_t - 1) / run_t;      \
+            parallel_for(0, idx_outer * actual_chunks, 1,                       \
+                         [&](int64_t begin, int64_t end) {                      \
+                for (int64_t task = begin; task < end; ++task) {                \
+                    const int64_t oo = task / actual_chunks;                    \
+                    const int64_t t0 = (task - oo * actual_chunks) * run_t;     \
+                    const int64_t t1 = std::min(t0 + run_t, idx_inner);         \
+                    run_chunk(oo, t0, t1);                                      \
+                }                                                               \
+            });                                                                 \
+        }                                                                       \
+        if (op == SrReduce::Mean) {                                             \
+            sr_mean_divide<ctype>(d, cp, result.numel());                       \
+        }                                                                       \
+        break;                                                                  \
+    }
+        switch (self.dtype()) {
+            TENSORPLAY_FORALL_SCALAR_TYPES(TP_SR_BI_CASE)
+            default:
+                TP_THROW(TypeError, "scatter_reduce: unsupported dtype");
+        }
+#undef TP_SR_BI_CASE
+        return result;
+    }
+
+    Tensor idx_c = (index.dtype() == DType::Int64)
+                       ? index.contiguous()
+                       : index.to(DType::Int64).contiguous();
 
     {
         const int64_t* ip0 = idx_c.data_ptr<int64_t>();
         parallel_for(0, total_idx, GRAIN_SIZE, [&](int64_t b, int64_t e) {
             for (int64_t i = b; i < e; ++i) {
-                // ("index -1 is out of bounds for dimension D with size N").
                 const int64_t v = ip0[i];
                 if (v < 0 || v >= self_dim_size) {
                     TP_THROW(IndexError, "index ", v,
@@ -3947,23 +4317,12 @@ Tensor sr_reduce_forward(const Tensor& self, int64_t dim, const Tensor& index,
             }
         });
     }
-    // One result row per outer coordinate: two different outer coordinates
-    // never meet in a slot, and positions along the scatter axis of one row
-    // are folded in their written order, so a task split beside the scatter
-    // axis reproduces the serial fold exactly.
-    const int64_t idx_span = idx_dim_size * idx_inner;
-    const int64_t idx_outer = idx_span > 0 ? total_idx / idx_span : 0;
     const int64_t sr_grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(idx_span, 1));
 
     Tensor result = detail::contiguous_clone(self);
     if (!include_self && total_idx > 0 && result.numel() > 0) {
         // Reset indexed slices to the operation identity. These writes are
         // idempotent, so their flat traversal order does not matter.
-        const int64_t self_inner = [&] {
-            int64_t v = 1;
-            for (int64_t i = dim + 1; i < nd; ++i) v *= self.size(i);
-            return v;
-        }();
 #define TP_SR_INIT_CASE(ctype, name)                                         \
     case DType::name: {                                                      \
         ctype* d = result.data_ptr<ctype>();                                 \
@@ -3998,12 +4357,6 @@ Tensor sr_reduce_forward(const Tensor& self, int64_t dim, const Tensor& index,
                              self.device());
         cp = count.data_ptr<int64_t>();
     }
-
-    const int64_t self_inner = [&] {
-        int64_t v = 1;
-        for (int64_t i = dim + 1; i < nd; ++i) v *= self.size(i);
-        return v;
-    }();
 
     // A scatter along the trailing dimension of a packed block folds one slot
     // per position; the walk then needs no width arithmetic at all.
@@ -4262,6 +4615,126 @@ Tensor scatter_reduce_backward_src_cpu(const Tensor& grad, const Tensor& self,
         return grad.gather(dim, index).div(N.gather(dim, index));
     }
     if (op == SrReduce::AMin || op == SrReduce::AMax) {
+        const int64_t nd = self.dim();
+        const int64_t wdim = wrap_dim(dim, nd);
+        if ((self.dtype() == DType::Float32 || self.dtype() == DType::Float64) &&
+            src.dtype() == self.dtype() && grad.dtype() == self.dtype() &&
+            index.dim() == nd && src.dim() == nd && grad.dim() == nd &&
+            src.sizes() == index.sizes() && grad.sizes() == self.sizes() &&
+            index.numel() > 0 && self.numel() > 0 &&
+            (index.dtype() == DType::Int32 || index.dtype() == DType::Int64) &&
+            is_broadcast_inner_index(index, wdim)) {
+            Tensor idx_owner;
+            const int64_t* ip =
+                prepare_broadcast_inner_index_cpu(index, wdim, idx_owner);
+            Tensor self_c = self.contiguous();
+            Tensor src_c = src.contiguous();
+            Tensor grad_c = grad.contiguous();
+            Tensor out = Tensor::empty(
+                static_cast<std::vector<int64_t>>(src_c.shape()),
+                self.dtype(), self.device());
+            int64_t idx_outer = 1;
+            for (int64_t i = 0; i < wdim; ++i) idx_outer *= index.size(i);
+            int64_t idx_inner = 1;
+            for (int64_t i = wdim + 1; i < nd; ++i) idx_inner *= index.size(i);
+            int64_t self_inner = 1;
+            for (int64_t i = wdim + 1; i < nd; ++i) self_inner *= self.size(i);
+            const int64_t idx_dim_size = index.size(wdim);
+            const int64_t self_dim_size = self.size(wdim);
+            const int64_t idx_span = idx_dim_size * idx_inner;
+            const int64_t self_span = self_dim_size * self_inner;
+            const int64_t total_picks = idx_outer * idx_dim_size;
+            for (int64_t i = 0; i < total_picks; ++i) {
+                if (ip[i] < 0 || ip[i] >= self_dim_size) {
+                    TP_THROW(IndexError, "index ", ip[i],
+                             " is out of bounds for dimension ", wdim,
+                             " with size ", self_dim_size);
+                }
+            }
+
+            auto fused_run = [&](auto tag) {
+                using T = typename decltype(tag)::type;
+                const T* sp0 = self_c.data_ptr<T>();
+                const T* vp0 = src_c.data_ptr<T>();
+                const T* gp0 = grad_c.data_ptr<T>();
+                T* op0 = out.data_ptr<T>();
+                const T init_v = sr_identity<T>(op);
+                std::vector<T> res_buf(static_cast<size_t>(self_span));
+                std::vector<int64_t> cnt_buf(static_cast<size_t>(self_span));
+                std::vector<T> dist_buf(static_cast<size_t>(self_span));
+                for (int64_t oo = 0; oo < idx_outer; ++oo) {
+                    const int64_t* ip_row = ip + oo * idx_dim_size;
+                    const T* s_row = sp0 + oo * self_span;
+                    const T* v_row = vp0 + oo * idx_span;
+                    const T* g_row = gp0 + oo * self_span;
+                    T* o_row = op0 + oo * idx_span;
+                    std::memcpy(res_buf.data(), s_row,
+                                static_cast<size_t>(self_span) * sizeof(T));
+                    if (!include_self) {
+                        for (int64_t t = 0; t < idx_dim_size; ++t) {
+                            T* dst = res_buf.data() + ip_row[t] * self_inner;
+                            for (int64_t j = 0; j < idx_inner; ++j) dst[j] = init_v;
+                        }
+                    }
+                    if (op == SrReduce::AMax) {
+                        for (int64_t t = 0; t < idx_dim_size; ++t) {
+                            T* __restrict__ dst = res_buf.data() + ip_row[t] * self_inner;
+                            const T* __restrict__ src_p = v_row + t * idx_inner;
+                            for (int64_t j = 0; j < idx_inner; ++j) {
+                                const T cur = dst[j];
+                                const T v = src_p[j];
+                                dst[j] = (std::isnan(cur) || cur > v) ? cur : v;
+                            }
+                        }
+                    } else {
+                        for (int64_t t = 0; t < idx_dim_size; ++t) {
+                            T* __restrict__ dst = res_buf.data() + ip_row[t] * self_inner;
+                            const T* __restrict__ src_p = v_row + t * idx_inner;
+                            for (int64_t j = 0; j < idx_inner; ++j) {
+                                const T cur = dst[j];
+                                const T v = src_p[j];
+                                dst[j] = (std::isnan(cur) || cur < v) ? cur : v;
+                            }
+                        }
+                    }
+                    for (int64_t k = 0; k < self_span; ++k) {
+                        cnt_buf[static_cast<size_t>(k)] =
+                            (s_row[k] == res_buf[static_cast<size_t>(k)]) ? 1 : 0;
+                    }
+                    for (int64_t t = 0; t < idx_dim_size; ++t) {
+                        const int64_t off = ip_row[t] * self_inner;
+                        const T* __restrict__ res_p = res_buf.data() + off;
+                        int64_t* __restrict__ cnt_p = cnt_buf.data() + off;
+                        const T* __restrict__ src_p = v_row + t * idx_inner;
+                        for (int64_t j = 0; j < idx_inner; ++j) {
+                            if (src_p[j] == res_p[j]) cnt_p[j] += 1;
+                        }
+                    }
+                    for (int64_t k = 0; k < self_span; ++k) {
+                        dist_buf[static_cast<size_t>(k)] =
+                            g_row[k] / static_cast<T>(cnt_buf[static_cast<size_t>(k)]);
+                    }
+                    for (int64_t t = 0; t < idx_dim_size; ++t) {
+                        const int64_t off = ip_row[t] * self_inner;
+                        const T* __restrict__ res_p = res_buf.data() + off;
+                        const T* __restrict__ dist_p = dist_buf.data() + off;
+                        const T* __restrict__ src_p = v_row + t * idx_inner;
+                        T* __restrict__ out_p = o_row + t * idx_inner;
+                        for (int64_t j = 0; j < idx_inner; ++j) {
+                            out_p[j] = (src_p[j] == res_p[j] ? T(1) : T(0)) * dist_p[j];
+                        }
+                    }
+                }
+            };
+            if (self.dtype() == DType::Float32) {
+                struct TagF32 { using type = float; };
+                fused_run(TagF32{});
+            } else {
+                struct TagF64 { using type = double; };
+                fused_run(TagF64{});
+            }
+            return out;
+        }
         Tensor result = sr_result_for_backward(self, dim, index, src, reduce,
                                                include_self);
         Tensor value = result.gather(dim, index);
