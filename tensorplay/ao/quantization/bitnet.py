@@ -15,6 +15,7 @@ training recipe). This makes ``BitNetLinear`` trainable with any optimizer.
 """
 
 import math
+import sys
 from typing import Optional, Tuple
 
 import tensorplay as tp
@@ -107,6 +108,21 @@ def unpack_ternary(packed: tp.Tensor, columns: int) -> tp.Tensor:
     return codes
 
 
+def _is_tracing_value(tensor: object) -> bool:
+    """Whether ``tensor`` is a symbolic Proxy or active under dispatch tracing."""
+    proxy_mod = sys.modules.get("tensorplay.graph.proxy")
+    if proxy_mod is not None:
+        proxy_cls = getattr(proxy_mod, "Proxy", None)
+        if proxy_cls is not None and isinstance(tensor, proxy_cls):
+            return True
+    dispatch_mod = sys.modules.get("tensorplay.utils._dispatch")
+    if dispatch_mod is not None:
+        active_modes = getattr(dispatch_mod, "_get_current_dispatch_modes", None)
+        if callable(active_modes) and active_modes():
+            return True
+    return False
+
+
 def quantize_int8_rowwise(
     input: tp.Tensor, eps: float = 1e-5
 ) -> Tuple[tp.Tensor, tp.Tensor]:
@@ -116,15 +132,16 @@ def quantize_int8_rowwise(
     ``round(x / scale)`` clamped to [-127, 127]. Returns ``(codes, scales)``
     with ``codes`` int8 and ``scales`` the per-row float32 scale.
     """
-    if input.is_cuda:
+    tracing = _is_tracing_value(input)
+    if input.is_cuda and not tracing:
         # Fused native kernel: one pass computes the row absmax, the scale
         # and the clamped rounded codes.
         codes, scales = _C._quantize_int8_rowwise(input, eps)
         return codes, scales.unsqueeze(-1)
 
     absmax = input.abs().amax(dim=-1, keepdim=True).clamp(min=eps)
-    row_scale = absmax / 127.0
-    if input.numel() >= (1 << 21):
+    row_scale = (absmax / 127.0).float()
+    if not tracing and input.numel() >= (1 << 21):
         # Large matrices: the fused affine-quantization kernel does the
         # round/clamp/cast in one pass and is measurably faster than the
         # eager chain; small shapes keep the eager chain to avoid the
@@ -161,6 +178,9 @@ class _BitNetLinearFunction(Function):
         data = weight._data if isinstance(weight, BitNetTrainingLinearWeight) else weight
         codes, tensor_scale = quantize_bitnet_weight(data, scale, eps)
         ctx.save_for_backward(x_i8, row_scale, codes, tensor_scale)
+        ctx.input_dtype = input.dtype
+        ctx.weight_dtype = data.dtype
+        ctx.bias_dtype = bias.dtype if bias is not None else None
         if x.device.type == 'cuda':
             # Native int8 tensor-core path: no re-packing needed per step.
             out = tp.ops.tp._int_mm(x_i8, codes.t().contiguous())
@@ -173,7 +193,7 @@ class _BitNetLinearFunction(Function):
         out = out * row_scale * tensor_scale
         if bias is not None:
             out = out + bias
-        return out.reshape(*batch_dims, weight.shape[0])
+        return out.to(input.dtype).reshape(*batch_dims, weight.shape[0])
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -182,12 +202,17 @@ class _BitNetLinearFunction(Function):
         grad_output = grad_output.reshape(-1, codes.shape[0])
         grad_input = grad_weight = grad_bias = None
         if ctx.needs_input_grad[0]:
-            grad_input = (grad_output @ codes.to(grad_output.dtype)) * tensor_scale
+            grad_input = (
+                (grad_output @ codes.to(grad_output.dtype))
+                * tensor_scale.to(grad_output.dtype)
+            ).to(ctx.input_dtype)
             grad_input = grad_input.reshape(*batch_dims, codes.shape[1])
         if ctx.needs_input_grad[1]:
-            grad_weight = grad_output.T @ (x_i8 * row_scale)
+            grad_weight = (
+                grad_output.T.float() @ (x_i8.float() * row_scale.float())
+            ).to(ctx.weight_dtype)
         if ctx.needs_input_grad[2]:
-            grad_bias = grad_output.sum(0)
+            grad_bias = grad_output.sum(0).to(ctx.bias_dtype)
         return grad_input, grad_weight, grad_bias, None, None
 
 
@@ -238,7 +263,7 @@ def bitnet_linear_packed(
     out = out * row_scale * scale
     if bias is not None:
         out = out + bias
-    return out.reshape(*batch_dims, packed.shape[0])
+    return out.to(input.dtype).reshape(*batch_dims, packed.shape[0])
 
 
 class BitNetLinear(nn.Module):

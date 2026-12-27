@@ -231,7 +231,9 @@ def _awq_transform(module, config):
             if isinstance(getattr(converted, "weight", None), QuantizedWeightTensor):
                 converted.weight.act_pre_scale = (1.0 / eq_scale).to(module.weight.dtype)
             else:
-                converted.act_pre_scale = (1.0 / eq_scale).to(module.weight.dtype)
+                converted.register_buffer(
+                    "act_pre_scale", (1.0 / eq_scale).to(module.weight.dtype)
+                )
             return converted
         packed, scale_zero = pack_fn(module.weight * eq_scale, groupsize)
         linear = module_class(
@@ -242,7 +244,9 @@ def _awq_transform(module, config):
         )
         linear.weight = packed
         linear.scales_and_zeros = scale_zero
-        linear.act_pre_scale = 1.0 / eq_scale
+        linear.register_buffer(
+            "act_pre_scale", (1.0 / eq_scale).to(module.weight.dtype)
+        )
         if module.bias is not None:
             linear.bias = module.bias
         return linear

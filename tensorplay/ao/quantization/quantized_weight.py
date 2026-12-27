@@ -370,9 +370,25 @@ class QuantizedWeightTensor(nn.Parameter):
         self._logical_dtype = other._logical_dtype
         self._config = dict(other._config)
         self._transposed = other._transposed
+        self._copy_act_pre_scale_from(other)
         if hasattr(other, "_fsdp_sharding"):
             self._fsdp_sharding = dict(other._fsdp_sharding)
         Tensor.data.__set__(self, self._qdata)
+
+    def _copy_act_pre_scale_from(self, other: "QuantizedWeightTensor") -> None:
+        other_pre = getattr(other, "_act_pre_scale", None)
+        self_pre = getattr(self, "_act_pre_scale", None)
+        if other_pre is None:
+            self._act_pre_scale = None
+        elif (
+            self_pre is not None
+            and tuple(self_pre.shape) == tuple(other_pre.shape)
+            and self_pre.dtype == other_pre.dtype
+            and str(self_pre.device) == str(other_pre.device)
+        ):
+            self_pre.copy_(other_pre)
+        else:
+            self._act_pre_scale = other_pre.detach().clone().to(device=self._qdata.device)
 
     def _assign_from_dense(self, dense: Tensor) -> None:
         if tuple(dense.shape) != tuple(self._base_shape):
@@ -906,6 +922,7 @@ class QuantizedWeightTensor(nn.Parameter):
                 self._logical_dtype = other._logical_dtype
                 self._config = dict(other._config)
                 self._transposed = other._transposed
+                self._copy_act_pre_scale_from(other)
                 Tensor.data.__set__(self, self._qdata)
                 return self
             other = other.dequantize()

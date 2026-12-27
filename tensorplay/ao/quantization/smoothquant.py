@@ -135,6 +135,6 @@ def _smoothquant_transform(module, config: SmoothQuantConfig):
             if isinstance(getattr(converted, "weight", None), QuantizedWeightTensor):
                 converted.weight.act_pre_scale = act_pre_scale
             else:
-                converted.act_pre_scale = act_pre_scale
+                converted.register_buffer("act_pre_scale", act_pre_scale)
         return converted
     raise ValueError(f"smoothquant: unknown step {step!r} (expected 'prepare' or 'convert')")
