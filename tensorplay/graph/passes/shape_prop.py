@@ -135,6 +135,28 @@ def _qparams(value: Any) -> dict[str, Any]:
 
 
 class _ShapePropInterpreter(Interpreter):
+    def call_function(
+        self, target: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> Any:
+        if self.fake_mode is not None:
+            handler = getattr(self.fake_mode, "run_call", None)
+            if callable(handler):
+                handled, value = handler("call_function", target, args, kwargs)
+                if handled:
+                    return value
+        return super().call_function(target, args, kwargs)
+
+    def call_method(
+        self, target: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> Any:
+        if self.fake_mode is not None:
+            handler = getattr(self.fake_mode, "run_call", None)
+            if callable(handler):
+                handled, value = handler("call_method", target, args, kwargs)
+                if handled:
+                    return value
+        return super().call_method(target, args, kwargs)
+
     def run_node(self, node: Node) -> Any:
         try:
             value = super().run_node(node)

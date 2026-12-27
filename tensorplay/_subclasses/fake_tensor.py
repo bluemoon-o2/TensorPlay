@@ -221,6 +221,131 @@ class FakeTensorMode:
     def __init__(self, device: Any = None) -> None:
         self.device = device
 
+    @staticmethod
+    def _normalize_device(device: Any) -> Any:
+        if isinstance(device, str):
+            return tp.device(device)
+        return device
+
+    def _meta_device_result(self, result: Any, out_device: Any) -> Any:
+        from tensorplay._higher_order_ops._hop_base import mark_fake_tensor
+
+        target_device = (
+            self._normalize_device(out_device)
+            if out_device is not None
+            else self.device
+        )
+        return mark_fake_tensor(result, target_device)
+
+    def run_call(
+        self,
+        op: str,
+        target: Any,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> tuple[bool, Any]:
+        """Handle device-transfer calls on stand-ins without copying real data.
+
+        Stand-ins live on the meta device while carrying their target device
+        in side-table metadata. Executing a device transfer directly would ask
+        the runtime to move storage out of meta; instead, the conversion runs
+        on meta to preserve shape, dtype, and layout, and the requested device
+        is recorded on the resulting stand-in.
+        """
+
+        from tensorplay._higher_order_ops._hop_base import stand_in_device
+
+        if not args or not isinstance(args[0], tp.Tensor) or args[0].device.type != "meta":
+            return False, None
+
+        inp = args[0]
+        inp_device = stand_in_device(inp)
+        if inp_device is None:
+            inp_device = self.device
+        meta_device = tp.device("meta")
+
+        if op == "call_function":
+            opname = getattr(target, "_opname", None)
+            overload = getattr(target, "_overloadname", None)
+
+            if opname == "to" and overload == "device":
+                if len(args) > 1:
+                    out_device = args[1] if args[1] is not None else inp_device
+                    new_args = (inp, meta_device, *args[2:])
+                    result = target(*new_args, **kwargs)
+                else:
+                    out_device = kwargs.get("device")
+                    if out_device is None:
+                        out_device = inp_device
+                    new_kwargs = dict(kwargs)
+                    new_kwargs["device"] = meta_device
+                    result = target(*args, **new_kwargs)
+                return True, self._meta_device_result(result, out_device)
+
+            if (opname == "to" and overload == "dtype_layout") or (
+                opname == "_to_copy" and overload == "default"
+            ):
+                out_device = kwargs.get("device")
+                if out_device is None:
+                    out_device = inp_device
+                new_kwargs = dict(kwargs)
+                if new_kwargs.get("device") is not None:
+                    new_kwargs["device"] = meta_device
+                if new_kwargs.get("pin_memory"):
+                    new_kwargs["pin_memory"] = False
+                result = target(*args, **new_kwargs)
+                return True, self._meta_device_result(result, out_device)
+
+            if opname == "to" and overload == "other" and len(args) >= 2:
+                other = args[1]
+                if isinstance(other, tp.Tensor):
+                    if other.device.type == "meta":
+                        out_device = stand_in_device(other) or inp_device
+                        other_meta = other
+                    else:
+                        out_device = other.device
+                        other_meta = self.from_tensor(other)
+                    result = target(inp, other_meta, *args[2:], **kwargs)
+                    return True, self._meta_device_result(result, out_device)
+
+        elif op == "call_method":
+            if target == "to":
+                out_device = kwargs.get("device")
+                new_args = list(args)
+                new_kwargs = dict(kwargs)
+                if "device" in new_kwargs and new_kwargs["device"] is not None:
+                    new_kwargs["device"] = meta_device
+                elif len(new_args) > 1:
+                    first = new_args[1]
+                    if isinstance(first, (tp.device, str)):
+                        out_device = first
+                        new_args[1] = meta_device
+                    elif isinstance(first, tp.Tensor):
+                        if first.device.type == "meta":
+                            out_device = stand_in_device(first) or inp_device
+                        else:
+                            out_device = first.device
+                            new_args[1] = self.from_tensor(first)
+                if out_device is None:
+                    out_device = inp_device
+                result = inp.to(*new_args[1:], **new_kwargs)
+                return True, self._meta_device_result(result, out_device)
+
+            if target == "cuda":
+                dev_arg = args[1] if len(args) > 1 else kwargs.get("device")
+                if isinstance(dev_arg, int):
+                    out_device = tp.device(f"cuda:{dev_arg}")
+                elif dev_arg is not None:
+                    out_device = self._normalize_device(dev_arg)
+                else:
+                    out_device = tp.device("cuda")
+                return True, self._meta_device_result(inp.clone(), out_device)
+
+            if target == "cpu":
+                return True, self._meta_device_result(inp.clone(), tp.device("cpu"))
+
+        return False, None
+
     def stand_in(self, value: Any) -> Any:
         """A stand-in for a value the region computed, or for one it was given.
 
@@ -231,9 +356,15 @@ class FakeTensorMode:
         """
 
         if isinstance(value, tp.Tensor) and value.device.type == "meta":
-            from tensorplay._higher_order_ops._hop_base import mark_fake_tensor
+            from tensorplay._higher_order_ops._hop_base import (
+                mark_fake_tensor,
+                stand_in_device,
+            )
 
-            return mark_fake_tensor(value, self.device)
+            existing = stand_in_device(value)
+            return mark_fake_tensor(
+                value, existing if existing is not None else self.device
+            )
         return self.from_tensor(value)
 
     def from_tensor(self, value: Any) -> Any:
@@ -259,4 +390,4 @@ class FakeTensorMode:
             )
         # Recorded as a stand-in, so that what reads it can tell it apart from a
         # value that is really on the meta device and holds nothing to describe.
-        return mark_fake_tensor(stand_in, self.device)
+        return mark_fake_tensor(stand_in, value.device if self.device is None else self.device)

@@ -3709,7 +3709,7 @@ def _compile_region(
             _reject_overlapping_written_inputs(graph_module, backend_inputs)
 
             if graph_module.meta.get("has_graph_breaks") or has_graph_breaks(graph_module):
-                with _compiler_context():
+                with _compiler_context(), _preserve_module_state(model), _preserve_input_values(*backend_inputs):
                     compiled = compile_segmented_graph(
                         graph_module,
                         backend_inputs,
@@ -3748,13 +3748,13 @@ def _compile_region(
                     backend_kwargs,
                 )
 
-                regional_compile_invoke_subgraph(
-                    graph_module,
-                    compiler=compiler_fn,
-                    compiler_kwargs=backend_kwargs,
-                )
+                with _compiler_context(), _preserve_module_state(model), _preserve_input_values(*backend_inputs):
+                    regional_compile_invoke_subgraph(
+                        graph_module,
+                        compiler=compiler_fn,
+                        compiler_kwargs=backend_kwargs,
+                    )
 
-                with _compiler_context():
                     compiled = compiler_fn(graph_module, backend_inputs, **backend_kwargs)
 
     if not callable(compiled):

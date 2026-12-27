@@ -756,6 +756,23 @@ class Proxy:
 
         return self.numel()
 
+    def is_nested(self) -> Any:
+        """Whether this value stands for a nested tensor."""
+
+        sample = self._sample()
+        if sample is not None:
+            flag = getattr(sample, "is_nested", False)
+            return bool(flag() if callable(flag) else flag)
+        hook = getattr(self.tracer, "known_metadata", None)
+        known = None if hook is None else hook(self, "is_nested")
+        if known is not None:
+            return bool(known() if callable(known) else known)
+        val = (getattr(self.node, "meta", None) or {}).get("val")
+        if val is not None:
+            flag = getattr(val, "is_nested", False)
+            return bool(flag() if callable(flag) else flag)
+        return self.tracer.create_proxy("call_method", "is_nested", (self,), {})
+
     @property
     def ndim(self) -> Any:
         return self.dim()
@@ -1110,6 +1127,10 @@ class ParameterProxy(Proxy):
 
     def nelement(self) -> int:
         return int(self.param.nelement())
+
+    def is_nested(self) -> bool:
+        flag = getattr(self.param, "is_nested", False)
+        return bool(flag() if callable(flag) else flag)
 
 
 def _define_operator(name: str, target: Any, reflected: bool = False) -> None:

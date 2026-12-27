@@ -1858,7 +1858,9 @@ class GraphLowering(Interpreter):
                 for a in other_args
             ]
             args, kwargs = unflatten(example, resolved_other)
-            with tp.no_grad():
+            from tensorplay.compiler._core.aot_autograd import _disable_autocast
+
+            with tp.no_grad(), _disable_autocast():
                 raw_result = node.target(*args, **kwargs)
             return self._extract_probe_layout(raw_result)
         except Exception:

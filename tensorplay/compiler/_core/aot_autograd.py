@@ -630,6 +630,55 @@ def _trace_joint(
     )
 
 
+def _is_any_autocast_enabled() -> bool:
+    """Whether autocast is currently active on any supported device."""
+
+    check = getattr(getattr(tensorplay, "_C", None), "is_autocast_enabled", None)
+    if check is None:
+        return False
+    for dev in ("cuda", "cpu"):
+        try:
+            if check(dev):
+                return True
+        except (RuntimeError, ValueError):
+            pass
+    return False
+
+
+@contextlib.contextmanager
+def _disable_autocast() -> Any:
+    """Temporarily disable autocast while compiling or running a traced graph.
+
+    Traced graphs already contain explicit dtype conversion nodes; leaving
+    ambient autocast active would re-apply implicit casting rules on top of
+    those explicit casts.
+    """
+
+    check = getattr(getattr(tensorplay, "_C", None), "is_autocast_enabled", None)
+    amp = getattr(tensorplay, "amp", None)
+    autocast = getattr(amp, "autocast", None) if amp is not None else None
+    if autocast is None:
+        yield
+        return
+    active_devs = []
+    for dev in ("cuda", "cpu"):
+        try:
+            if check is None or check(dev):
+                active_devs.append(dev)
+        except (RuntimeError, ValueError):
+            pass
+    if not active_devs:
+        yield
+        return
+    with contextlib.ExitStack() as stack:
+        for dev in active_devs:
+            try:
+                stack.enter_context(autocast(dev, enabled=False))
+            except (RuntimeError, ValueError):
+                pass
+        yield
+
+
 def _functionalize(gm: GraphModule, example_inputs: Sequence[Any]) -> GraphModule:
     """Mutation-free equivalent of ``gm`` with fresh value metadata.
 
@@ -676,7 +725,7 @@ def _functionalize(gm: GraphModule, example_inputs: Sequence[Any]) -> GraphModul
          if isinstance(value, tensorplay.Tensor)),
         None,
     )
-    with tensorplay.no_grad():
+    with tensorplay.no_grad(), _disable_autocast():
         try:
             ShapeProp(
                 list(example_inputs),
@@ -845,6 +894,7 @@ def aot_function(
     needs_grad = tensorplay.is_grad_enabled() and any(
         _is_tensor(p) and p.requires_grad for p in flat_primals
     )
+    disable_amp = _is_any_autocast_enabled()
 
     if not needs_grad:
         input_updates: list[tuple[int, int]] = []
@@ -880,11 +930,13 @@ def aot_function(
             not input_updates
             and not flat_state_count
             and not has_subclass
+            and not disable_amp
             and out_plan.spec.is_leaf()
         )
         if direct_inference:
             fw_module.meta["aot_inference_leaf"] = True
-        compiled_fw = inference_compiler(fw_module, flat_primals)
+        with _disable_autocast():
+            compiled_fw = inference_compiler(fw_module, flat_primals)
         from .api import _release_recorded_values
 
         _release_recorded_values(fw_module)
@@ -892,7 +944,11 @@ def aot_function(
         def run_inference(*args: Any) -> Any:
             run_args = args if not has_subclass_inputs else input_plan.unwrap_values(args)
             with tensorplay.no_grad():
-                produced = _call(compiled_fw, run_args)
+                if disable_amp:
+                    with _disable_autocast():
+                        produced = _call(compiled_fw, run_args)
+                else:
+                    produced = _call(compiled_fw, run_args)
                 if input_updates:
                     for argument, position in input_updates:
                         run_args[argument].copy_(produced[position])
@@ -905,7 +961,7 @@ def aot_function(
         #: no-grad frame -- is bookkeeping the recording already stands for.
         #: A region whose forward writes back into its inputs is not one of
         #: those: the write is part of the call, so it keeps the full path.
-        if not input_updates and not has_subclass:
+        if not input_updates and not has_subclass and not disable_amp:
             run_inference._tensorplay_region_callable = (  # type: ignore[attr-defined]
                 compiled_fw
             )
@@ -1031,7 +1087,8 @@ def aot_function(
     if joint.meta.get("data_extent_hints"):
         fw_module.meta["data_extent_hints"] = dict(joint.meta["data_extent_hints"])
         bw_module.meta["data_extent_hints"] = dict(joint.meta["data_extent_hints"])
-    compiled_fw = fw_compiler(fw_module, fw_inputs)
+    with tensorplay.no_grad(), _disable_autocast():
+        compiled_fw = fw_compiler(fw_module, fw_inputs)
     # The forward runs below the autograd function below, which attaches the
     # history a replay cannot write.  Saying so lets a replaying wrapper keep
     # its recording while parameters, which demand grad, are handed to it.
@@ -1060,7 +1117,11 @@ def aot_function(
             # A boxed call hands the list itself to the code it runs, which may
             # consume it; the buffers a write goes back into are taken first.
             written = [run_args[argument] for argument, _ in input_updates]
-            outputs = _call(compiled_fw, run_args)
+            if disable_amp:
+                with _disable_autocast():
+                    outputs = _call(compiled_fw, run_args)
+            else:
+                outputs = _call(compiled_fw, run_args)
             if input_updates:
                 for target, (_, position) in zip(written, input_updates):
                     target.copy_(outputs[position])
@@ -1204,7 +1265,7 @@ def aot_function(
                         ),
                         None,
                     )
-                    with tensorplay.no_grad():
+                    with tensorplay.no_grad(), _disable_autocast():
                         try:
                             ShapeProp(
                                 inputs,
@@ -1213,13 +1274,17 @@ def aot_function(
                             )(bw_module)
                         except Exception:  # noqa: BLE001 - concrete fallback
                             ShapeProp(inputs, record_values=False)(bw_module)
-                    compiled_bw_box.append(bw_compiler(bw_module, inputs))
+                        compiled_bw_box.append(bw_compiler(bw_module, inputs))
                     _mark_replays_under_autograd(compiled_bw_box[0])
                     _release_recorded_values(bw_module)
                     run_training._tensorplay_backward_codegen = getattr(
                         compiled_bw_box[0], "_tensorplay_codegen", None
                     )
-                bw_out = _call(compiled_bw_box[0], inputs)
+                if _is_any_autocast_enabled():
+                    with _disable_autocast():
+                        bw_out = _call(compiled_bw_box[0], inputs)
+                else:
+                    bw_out = _call(compiled_bw_box[0], inputs)
                 inputs = None
                 grads = iter(bw_out)
             reached = iter(grad_reached)
@@ -1253,7 +1318,11 @@ def aot_function(
             # alone produces the outputs (and any in-place buffer updates).
             fw_args = [run_args[i] for i in fw_input_order]
             written = [fw_args[argument] for argument, _ in input_updates]
-            outputs = _call(compiled_fw, fw_args)
+            if disable_amp:
+                with _disable_autocast():
+                    outputs = _call(compiled_fw, fw_args)
+            else:
+                outputs = _call(compiled_fw, fw_args)
             if input_updates:
                 for target, (_, position) in zip(written, input_updates):
                     target.copy_(outputs[position])
