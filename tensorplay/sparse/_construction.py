@@ -78,7 +78,12 @@ def sparse_coo_tensor(
             whose reductions are wrong, so leave it ``False`` when unsure.
     """
     if not isinstance(indices, tensorplay.Tensor):
-        indices = tensorplay.as_tensor(indices, dtype=tensorplay.int64, device=device)
+        idx_device = (
+            device
+            if device is not None
+            else (values.device if isinstance(values, tensorplay.Tensor) else None)
+        )
+        indices = tensorplay.as_tensor(indices, dtype=tensorplay.int64, device=idx_device)
     elif device is not None and str(indices.device) != str(tensorplay.device(device)):
         indices = indices.to(device=device)
     if not isinstance(values, tensorplay.Tensor):
@@ -95,6 +100,10 @@ def sparse_coo_tensor(
         raise ValueError("indices must be a 2-D tensor")
     if values.dim() == 0:
         raise ValueError("values must have at least one dimension")
+    if _as_index(indices.shape[1], "indices.shape[1]") != _as_index(values.shape[0], "values.shape[0]"):
+        raise ValueError(
+            "sparse_coo_tensor: indices.size(1) must match values.size(0)"
+        )
     if size is None:
         if _as_index(indices.shape[1], "indices.shape[1]") == 0:
             raise RuntimeError(
@@ -109,10 +118,29 @@ def sparse_coo_tensor(
         size = _normalize_size(size)
     if check_invariants if check_invariants is not None else _is_enabled():
         _validate_coo(indices, values, size)
-    result = _sparse_coo_tensor_native(
-        indices, values, size, is_coalesced=is_coalesced
-    )
-    if requires_grad:
+    if values.device.type in ("cpu", "cuda"):
+        sparse_dim = _as_index(indices.shape[0], "indices.shape[0]")
+        dense_dim = len(size) - sparse_dim
+        if dense_dim < 0:
+            raise ValueError(
+                "sparse_coo_tensor: size length must be at least indices.size(0)"
+            )
+        result = tensorplay._C._sparse_coo_tensor_with_dims_and_tensors(
+            sparse_dim,
+            dense_dim,
+            size,
+            indices,
+            values,
+            dtype=values.dtype,
+            device=values.device,
+            pin_memory=pin_memory,
+            is_coalesced=is_coalesced,
+        )
+    else:
+        result = _sparse_coo_tensor_native(
+            indices, values, size, is_coalesced=is_coalesced
+        )
+    if requires_grad and not result.requires_grad:
         result.requires_grad_(True)
     return result
 

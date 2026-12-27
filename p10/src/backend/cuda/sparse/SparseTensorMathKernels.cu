@@ -2,6 +2,8 @@
 #include "SparseKernels.h"
 #include "CUDARuntime.h"
 #include "Complex.h"
+#include "Dispatcher.h"
+#include "TensorImpl.h"
 
 #include "GPUPrimitives.cuh"
 #include <thrust/iterator/counting_iterator.h>
@@ -512,6 +514,8 @@ Tensor to_dense_sparse_cuda(const Tensor& self) {
         }
         Tensor crow = self._crow_indices().contiguous();
         Tensor col = self._col_indices().contiguous();
+        if (crow.dtype() != DType::Int64) crow = crow.to(DType::Int64);
+        if (col.dtype() != DType::Int64) col = col.to(DType::Int64);
         Tensor values = self._values().contiguous();
         if (values.dim() != 1) {
             TP_THROW(RuntimeError,
@@ -531,6 +535,10 @@ Tensor to_dense_sparse_cuda(const Tensor& self) {
             static_cast<int64_t>(values.itemsize()));
         checkCuda(cudaGetLastError(), "CUDA CSR to_dense kernel");
         return out;
+    }
+
+    if (self.is_sparse_compressed()) {
+        return to_dense_sparse_cuda(compressed_to_csr_cuda(self));
     }
 
     Tensor canonical = self.is_coalesced() ? self : self.coalesce();
@@ -849,6 +857,101 @@ Tensor compressed_to_csr_cuda(const Tensor& self) {
     return Tensor::make_sparse_csr_tensor(
         crow, col, out_values,
         static_cast<std::vector<int64_t>>(self.shape()));
+}
+
+Tensor transpose_sparse_cuda(const Tensor& self, int64_t dim0, int64_t dim1) {
+    TP_CHECK(self.is_sparse(), "transpose(): expected a sparse tensor");
+    const int64_t ndim = self.dim();
+    if (dim0 < 0) dim0 += ndim;
+    if (dim1 < 0) dim1 += ndim;
+    TP_CHECK(dim0 >= 0 && dim0 < ndim && dim1 >= 0 && dim1 < ndim,
+             "transpose(): dimension out of range");
+    if (dim0 == dim1) {
+        return self.clone();
+    }
+
+    auto sizes = static_cast<std::vector<int64_t>>(self.shape());
+    std::swap(sizes[static_cast<size_t>(dim0)], sizes[static_cast<size_t>(dim1)]);
+
+    if (self.is_sparse_compressed()) {
+        const int64_t n_batch_dim = self._crow_indices().dim() - 1;
+        const int64_t dense_dim = self.dense_dim();
+        const int64_t layout = self.unsafeGetTensorImpl()->sparse_layout();
+        const std::array<int64_t, 2> bs = self.sparse_blocksize();
+        const bool d0_batch = dim0 < n_batch_dim;
+        const bool d1_batch = dim1 < n_batch_dim;
+        const bool d0_sparse = dim0 >= n_batch_dim && dim0 < n_batch_dim + 2;
+        const bool d1_sparse = dim1 >= n_batch_dim && dim1 < n_batch_dim + 2;
+        if (d0_sparse && d1_sparse) {
+            int flipped_layout = layout;
+            if (layout == TensorImpl::kSparseCSRLayout) {
+                flipped_layout = TensorImpl::kSparseCSCLayout;
+            } else if (layout == TensorImpl::kSparseCSCLayout) {
+                flipped_layout = TensorImpl::kSparseCSRLayout;
+            } else if (layout == TensorImpl::kSparseBSRLayout) {
+                flipped_layout = TensorImpl::kSparseBSCLayout;
+            } else if (layout == TensorImpl::kSparseBSCLayout) {
+                flipped_layout = TensorImpl::kSparseBSRLayout;
+            }
+            const bool blocked =
+                layout == TensorImpl::kSparseBSRLayout ||
+                layout == TensorImpl::kSparseBSCLayout;
+            std::array<int64_t, 2> new_bs = blocked
+                ? std::array<int64_t, 2>{bs[1], bs[0]}
+                : std::array<int64_t, 2>{0, 0};
+            Tensor new_vals = blocked
+                ? self._values().transpose(-2 - dense_dim, -1 - dense_dim).contiguous()
+                : self._values();
+            return Tensor::make_sparse_compressed_tensor(
+                self._crow_indices(), self._col_indices(), new_vals,
+                sizes, flipped_layout, new_bs);
+        }
+        if (d0_batch && d1_batch) {
+            return Tensor::make_sparse_compressed_tensor(
+                self._crow_indices().transpose(dim0, dim1).contiguous(),
+                self._col_indices().transpose(dim0, dim1).contiguous(),
+                self._values().transpose(dim0, dim1).contiguous(),
+                sizes, layout, bs);
+        }
+        TP_THROW(RuntimeError,
+                 "transpose(): can only transpose dimensions of the same type on sparse compressed tensors");
+    }
+
+    const int64_t sparse_dim = self.sparse_dim();
+    TP_CHECK(dim0 < sparse_dim && dim1 < sparse_dim,
+             "transpose(): transposed dimensions of sparse COO tensor must be sparse");
+    Tensor indices = self._indices().contiguous().clone();
+    Tensor values = self._values().clone();
+    if (self._nnz() > 0) {
+        Tensor row0 = indices.select(0, dim0);
+        Tensor row1 = indices.select(0, dim1);
+        Tensor tmp = row0.clone();
+        row0.copy_(row1);
+        row1.copy_(tmp);
+    }
+    const bool coalesced = self.is_coalesced() && (self._nnz() <= 1);
+    return Tensor::make_sparse_coo_tensor(indices, values, sizes, coalesced);
+}
+
+Tensor t_sparse_cuda(const Tensor& self) {
+    TP_CHECK(self.is_sparse(), "t(): expected a sparse tensor");
+    if (!self.is_sparse_compressed()) {
+        TP_CHECK(self.sparse_dim() <= 2 && self.dense_dim() == 0,
+                 "t(): expects a sparse COO tensor with <= 2 sparse and 0 dense dimensions");
+    } else {
+        TP_CHECK(self.dim() <= 2,
+                 "t(): expects a tensor with <= 2 dimensions");
+    }
+    if (self.dim() < 2) {
+        return self.clone();
+    }
+    return transpose_sparse_cuda(self, 0, 1);
+}
+
+TENSORPLAY_LIBRARY_IMPL(SparseCUDA, SparseTransposeOps) {
+    m.impl("t", t_sparse_cuda);
+    m.impl("transpose", transpose_sparse_cuda);
+    m.impl("transpose.int", transpose_sparse_cuda);
 }
 
 } // namespace cuda

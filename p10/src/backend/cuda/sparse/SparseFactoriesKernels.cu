@@ -2,6 +2,8 @@
 #include "SparseKernels.h"
 #include "CUDARuntime.h"
 #include "Complex.h"
+#include "Dispatcher.h"
+#include "TensorImpl.h"
 
 #include "GPUPrimitives.cuh"
 #include <thrust/iterator/counting_iterator.h>
@@ -305,6 +307,54 @@ Tensor sparse_coo_tensor_cuda(const Tensor& indices, const Tensor& values,
                     values_shape.end());
     return Tensor::make_sparse_coo_tensor(canonical_indices, values, inferred,
                                           is_coalesced);
+}
+
+Tensor _sparse_coo_tensor_with_dims_and_tensors_cuda(
+    int64_t sparse_dim,
+    int64_t dense_dim,
+    const std::vector<int64_t>& size,
+    const Tensor& indices,
+    const Tensor& values,
+    std::optional<DType> dtype,
+    std::optional<int64_t> layout,
+    std::optional<Device> device,
+    std::optional<bool> /*pin_memory*/,
+    std::optional<bool> is_coalesced) {
+    if (sparse_dim < 0 || dense_dim < 0) {
+        TP_THROW(ValueError,
+                 "_sparse_coo_tensor_with_dims_and_tensors: sparse_dim and dense_dim must be non-negative");
+    }
+    if (static_cast<int64_t>(size.size()) != sparse_dim + dense_dim) {
+        TP_THROW(ValueError,
+                 "_sparse_coo_tensor_with_dims_and_tensors: size length must equal sparse_dim + dense_dim");
+    }
+    if (layout.has_value() && *layout != TensorImpl::kSparseCOOLayout) {
+        TP_THROW(ValueError,
+                 "_sparse_coo_tensor_with_dims_and_tensors: layout must be sparse_coo");
+    }
+    Tensor i = indices;
+    Tensor v = values;
+    if (device.has_value()) {
+        if (i.device() != *device) i = i.to(*device);
+        if (v.device() != *device) v = v.to(*device);
+    }
+    if (dtype.has_value() && *dtype != DType::Undefined && v.dtype() != *dtype) {
+        v = v.to(*dtype);
+    }
+    if (i.dim() != 2 || i.size(0) != sparse_dim) {
+        TP_THROW(ValueError,
+                 "_sparse_coo_tensor_with_dims_and_tensors: indices shape does not match sparse_dim");
+    }
+    if (v.dim() != dense_dim + 1 || v.size(0) != i.size(1)) {
+        TP_THROW(ValueError,
+                 "_sparse_coo_tensor_with_dims_and_tensors: values shape does not match dense_dim or nnz");
+    }
+    return Tensor::make_sparse_coo_tensor(i, v, size, is_coalesced.value_or(false));
+}
+
+TENSORPLAY_LIBRARY_IMPL(CUDA, SparseFactoriesConstructOps) {
+    m.impl("_sparse_coo_tensor_with_dims_and_tensors",
+           _sparse_coo_tensor_with_dims_and_tensors_cuda);
 }
 
 } // namespace cuda

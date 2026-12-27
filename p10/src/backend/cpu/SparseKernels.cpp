@@ -1,6 +1,8 @@
 #include "SparseKernels.h"
 #include "cpu/SparseBlasKernels.h"
+#include "Dispatcher.h"
 #include "Parallel.h"
+#include "TensorImpl.h"
 #include "Utils.h"
 
 #include <algorithm>
@@ -891,6 +893,8 @@ Tensor sparse_mm_cpu(const Tensor& self, const Tensor& dense) {
         }
         Tensor crow = self._crow_indices().contiguous();
         Tensor col = self._col_indices().contiguous();
+        if (crow.dtype() != DType::Int64) crow = crow.to(DType::Int64);
+        if (col.dtype() != DType::Int64) col = col.to(DType::Int64);
         Tensor values = self._values().contiguous();
         const int64_t* crow_ptr = crow.data_ptr<int64_t>();
         const int64_t* col_ptr = col.data_ptr<int64_t>();
@@ -909,6 +913,39 @@ Tensor sparse_mm_cpu(const Tensor& self, const Tensor& dense) {
             }
         });
         return out;
+    }
+
+    if (self.is_sparse_csc()) {
+        if (self.sparse_dim() != 2 || self._values().dim() != 1) {
+            TP_THROW(RuntimeError,
+                     "sparse_mm(): hybrid CSC tensors are not supported");
+        }
+        Tensor ccol = self._crow_indices().contiguous();
+        Tensor row = self._col_indices().contiguous();
+        if (ccol.dtype() != DType::Int64) ccol = ccol.to(DType::Int64);
+        if (row.dtype() != DType::Int64) row = row.to(DType::Int64);
+        Tensor values = self._values().contiguous();
+        const int64_t* ccol_ptr = ccol.data_ptr<int64_t>();
+        const int64_t* row_ptr = row.data_ptr<int64_t>();
+        dispatch_dtype(self.dtype(), [&](auto tag) {
+            using scalar_t = typename decltype(tag)::type;
+            const scalar_t* value_ptr = values.data_ptr<scalar_t>();
+            const scalar_t* dense_ptr = dense_contiguous.data_ptr<scalar_t>();
+            scalar_t* out_ptr = out.data_ptr<scalar_t>();
+            for (int64_t c = 0; c < inner; ++c) {
+                const scalar_t* dense_row = dense_ptr + c * cols;
+                for (int64_t t = ccol_ptr[c]; t < ccol_ptr[c + 1]; ++t) {
+                    const scalar_t v = value_ptr[t];
+                    scalar_t* out_row = out_ptr + row_ptr[t] * cols;
+                    for (int64_t j = 0; j < cols; ++j) out_row[j] += v * dense_row[j];
+                }
+            }
+        });
+        return out;
+    }
+
+    if (self.is_sparse_bsr() || self.is_sparse_bsc()) {
+        return sparse_mm_cpu(compressed_to_csr_cpu(self), dense);
     }
 
     Tensor canonical = self.is_coalesced() ? self : self.coalesce();
@@ -2117,10 +2154,220 @@ TENSORPLAY_LIBRARY_IMPL(SparseCPU, SparseNormKernels) {
     m.impl("norm.dim", norm_sparse_dim_cpu);
 }
 
+Tensor _sparse_coo_tensor_with_dims_and_tensors_cpu(
+    int64_t sparse_dim,
+    int64_t dense_dim,
+    const std::vector<int64_t>& size,
+    const Tensor& indices,
+    const Tensor& values,
+    std::optional<DType> dtype,
+    std::optional<int64_t> layout,
+    std::optional<Device> device,
+    std::optional<bool> pin_memory,
+    std::optional<bool> is_coalesced) {
+    if (sparse_dim < 0 || dense_dim < 0) {
+        TP_THROW(ValueError,
+                 "_sparse_coo_tensor_with_dims_and_tensors: sparse_dim and dense_dim must be non-negative");
+    }
+    if (static_cast<int64_t>(size.size()) != sparse_dim + dense_dim) {
+        TP_THROW(ValueError,
+                 "_sparse_coo_tensor_with_dims_and_tensors: size length must equal sparse_dim + dense_dim");
+    }
+    if (layout.has_value() && *layout != TensorImpl::kSparseCOOLayout) {
+        TP_THROW(ValueError,
+                 "_sparse_coo_tensor_with_dims_and_tensors: layout must be sparse_coo");
+    }
+    Tensor i = indices;
+    Tensor v = values;
+    if (device.has_value()) {
+        if (i.device() != *device) i = i.to(*device);
+        if (v.device() != *device) v = v.to(*device);
+    }
+    if (dtype.has_value() && *dtype != DType::Undefined && v.dtype() != *dtype) {
+        v = v.to(*dtype);
+    }
+    if (pin_memory.value_or(false) && i.device().is_cpu()) {
+        i = i.pin_memory();
+        v = v.pin_memory();
+    }
+    if (i.dim() != 2 || i.size(0) != sparse_dim) {
+        TP_THROW(ValueError,
+                 "_sparse_coo_tensor_with_dims_and_tensors: indices shape does not match sparse_dim");
+    }
+    if (v.dim() != dense_dim + 1 || v.size(0) != i.size(1)) {
+        TP_THROW(ValueError,
+                 "_sparse_coo_tensor_with_dims_and_tensors: values shape does not match dense_dim or nnz");
+    }
+    return Tensor::make_sparse_coo_tensor(i, v, size, is_coalesced.value_or(false));
+}
+
+Tensor transpose_sparse_cpu(const Tensor& self, int64_t dim0, int64_t dim1) {
+    TP_CHECK(self.is_sparse(), "transpose(): expected a sparse tensor");
+    const int64_t ndim = self.dim();
+    if (dim0 < 0) dim0 += ndim;
+    if (dim1 < 0) dim1 += ndim;
+    TP_CHECK(dim0 >= 0 && dim0 < ndim && dim1 >= 0 && dim1 < ndim,
+             "transpose(): dimension out of range");
+    if (dim0 == dim1) {
+        return self.clone();
+    }
+
+    auto sizes = static_cast<std::vector<int64_t>>(self.shape());
+    std::swap(sizes[static_cast<size_t>(dim0)], sizes[static_cast<size_t>(dim1)]);
+
+    if (self.is_sparse_compressed()) {
+        const int64_t n_batch_dim = self._crow_indices().dim() - 1;
+        const int64_t dense_dim = self.dense_dim();
+        const int64_t layout = self.unsafeGetTensorImpl()->sparse_layout();
+        const std::array<int64_t, 2> bs = self.sparse_blocksize();
+        const bool d0_batch = dim0 < n_batch_dim;
+        const bool d1_batch = dim1 < n_batch_dim;
+        const bool d0_sparse = dim0 >= n_batch_dim && dim0 < n_batch_dim + 2;
+        const bool d1_sparse = dim1 >= n_batch_dim && dim1 < n_batch_dim + 2;
+        if (d0_sparse && d1_sparse) {
+            int flipped_layout = layout;
+            if (layout == TensorImpl::kSparseCSRLayout) {
+                flipped_layout = TensorImpl::kSparseCSCLayout;
+            } else if (layout == TensorImpl::kSparseCSCLayout) {
+                flipped_layout = TensorImpl::kSparseCSRLayout;
+            } else if (layout == TensorImpl::kSparseBSRLayout) {
+                flipped_layout = TensorImpl::kSparseBSCLayout;
+            } else if (layout == TensorImpl::kSparseBSCLayout) {
+                flipped_layout = TensorImpl::kSparseBSRLayout;
+            }
+            const bool blocked =
+                layout == TensorImpl::kSparseBSRLayout ||
+                layout == TensorImpl::kSparseBSCLayout;
+            std::array<int64_t, 2> new_bs = blocked
+                ? std::array<int64_t, 2>{bs[1], bs[0]}
+                : std::array<int64_t, 2>{0, 0};
+            Tensor new_vals = blocked
+                ? self._values().transpose(-2 - dense_dim, -1 - dense_dim).contiguous()
+                : self._values();
+            return Tensor::make_sparse_compressed_tensor(
+                self._crow_indices(), self._col_indices(), new_vals,
+                sizes, flipped_layout, new_bs);
+        }
+        if (d0_batch && d1_batch) {
+            return Tensor::make_sparse_compressed_tensor(
+                self._crow_indices().transpose(dim0, dim1).contiguous(),
+                self._col_indices().transpose(dim0, dim1).contiguous(),
+                self._values().transpose(dim0, dim1).contiguous(),
+                sizes, layout, bs);
+        }
+        TP_THROW(RuntimeError,
+                 "transpose(): can only transpose dimensions of the same type on sparse compressed tensors");
+    }
+
+    const int64_t sparse_dim = self.sparse_dim();
+    TP_CHECK(dim0 < sparse_dim && dim1 < sparse_dim,
+             "transpose(): transposed dimensions of sparse COO tensor must be sparse");
+    Tensor indices = self._indices().contiguous().clone();
+    Tensor values = self._values().clone();
+    if (self._nnz() > 0) {
+        Tensor row0 = indices.select(0, dim0);
+        Tensor row1 = indices.select(0, dim1);
+        Tensor tmp = row0.clone();
+        row0.copy_(row1);
+        row1.copy_(tmp);
+    }
+    const bool coalesced = self.is_coalesced() && (self._nnz() <= 1);
+    return Tensor::make_sparse_coo_tensor(indices, values, sizes, coalesced);
+}
+
+Tensor t_sparse_cpu(const Tensor& self) {
+    TP_CHECK(self.is_sparse(), "t(): expected a sparse tensor");
+    if (!self.is_sparse_compressed()) {
+        TP_CHECK(self.sparse_dim() <= 2 && self.dense_dim() == 0,
+                 "t(): expects a sparse COO tensor with <= 2 sparse and 0 dense dimensions");
+    } else {
+        TP_CHECK(self.dim() <= 2,
+                 "t(): expects a tensor with <= 2 dimensions");
+    }
+    if (self.dim() < 2) {
+        return self.clone();
+    }
+    return transpose_sparse_cpu(self, 0, 1);
+}
+
+Tensor mm_sparse_cpu(const Tensor& self, const Tensor& other) {
+    if (self.dim() != 2 || other.dim() != 2) {
+        TP_THROW(RuntimeError, "mm(): expected 2-D matrices, got ",
+                 self.dim(), "-D and ", other.dim(), "-D");
+    }
+    if (self.size(1) != other.size(0)) {
+        TP_THROW(RuntimeError, "mm(): mat1 and mat2 shapes cannot be multiplied (",
+                 self.size(0), "x", self.size(1), " and ",
+                 other.size(0), "x", other.size(1), ")");
+    }
+    if (self.dtype() != other.dtype()) {
+        TP_THROW(TypeError, "mm(): expected operands to share one dtype");
+    }
+    if (self.device() != other.device()) {
+        TP_THROW(DeviceMismatchError, "mm(): operands must be on the same device");
+    }
+    if (self.is_sparse() && !other.is_sparse()) {
+        return sparse_mm_cpu(self, other);
+    }
+    if (!self.is_sparse() && other.is_sparse()) {
+        return sparse_mm_cpu(t_sparse_cpu(other), self.transpose(0, 1))
+            .transpose(0, 1)
+            .contiguous();
+    }
+    TP_THROW(NotImplementedError,
+             "mm(): sparse x sparse matmul is not supported via mm on CPU");
+}
+
+Tensor mv_sparse_cpu(const Tensor& self, const Tensor& vec) {
+    if (!self.is_sparse() || vec.is_sparse()) {
+        TP_THROW(RuntimeError,
+                 "mv(): expected sparse 2-D matrix and dense 1-D vector");
+    }
+    if (self.dim() != 2 || vec.dim() != 1) {
+        TP_THROW(RuntimeError, "mv(): expected 2-D matrix and 1-D vector");
+    }
+    if (self.size(1) != vec.size(0)) {
+        TP_THROW(RuntimeError, "mv(): shape mismatch (", self.size(0), "x",
+                 self.size(1), " and ", vec.size(0), ")");
+    }
+    if (self.dtype() != vec.dtype()) {
+        TP_THROW(TypeError, "mv(): operands must share one dtype");
+    }
+    if (self.device() != vec.device()) {
+        TP_THROW(DeviceMismatchError, "mv(): operands must be on the same device");
+    }
+    return sparse_mm_cpu(self, vec.unsqueeze(-1)).squeeze(-1);
+}
+
+Tensor matmul_sparse_cpu(const Tensor& self, const Tensor& other) {
+    if (self.dim() == 2 && other.dim() == 2) {
+        return mm_sparse_cpu(self, other);
+    }
+    if (self.dim() == 2 && other.dim() == 1 && self.is_sparse() && !other.is_sparse()) {
+        return mv_sparse_cpu(self, other);
+    }
+    if (self.dim() == 1 && other.dim() == 2 && !self.is_sparse() && other.is_sparse()) {
+        return mm_sparse_cpu(self.unsqueeze(0), other).squeeze(0);
+    }
+    TP_THROW(NotImplementedError,
+             "matmul(): sparse CPU supports 2-D x 2-D, 2-D x 1-D, and 1-D x 2-D operands");
+}
+
+TENSORPLAY_LIBRARY_IMPL(SparseCPU, SparseMatMulTransposeKernels) {
+    m.impl("mm", mm_sparse_cpu);
+    m.impl("mv", mv_sparse_cpu);
+    m.impl("matmul", matmul_sparse_cpu);
+    m.impl("t", t_sparse_cpu);
+    m.impl("transpose", transpose_sparse_cpu);
+    m.impl("transpose.int", transpose_sparse_cpu);
+}
+
 } // namespace cpu
 } // namespace tensorplay
 
 TENSORPLAY_LIBRARY_IMPL(CPU, SparseValidationKernels) {
     m.impl("_validate_compressed_sparse_indices",
            tensorplay::cpu::validate_compressed_sparse_indices_cpu);
+    m.impl("_sparse_coo_tensor_with_dims_and_tensors",
+           tensorplay::cpu::_sparse_coo_tensor_with_dims_and_tensors_cpu);
 }

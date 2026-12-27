@@ -140,7 +140,6 @@ Tensor sparse_mm_cuda(const Tensor& self, const Tensor& dense) {
         TP_THROW(DeviceMismatchError,
                  "sparse_mm(): operands must be on the same device");
     }
-    Tensor source = to_canonical_csr_cuda(self, "sparse_mm()");
     const int64_t rows = self.size(0);
     const int64_t inner = self.size(1);
     const int64_t cols = dense.size(1);
@@ -148,6 +147,20 @@ Tensor sparse_mm_cuda(const Tensor& self, const Tensor& dense) {
     if (rows == 0 || cols == 0) {
         return out;
     }
+#if TP_HAS_NATIVE_CUSPARSE
+    // A 2-D CSC matrix of shape (rows, inner) stores the exact CSR buffers of
+    // its transpose (inner, rows), so CSC @ dense evaluates directly via a
+    // transposed CSR SpMM without repacking to CSR.
+    if (self.is_sparse_csc() && self.sparse_dim() == 2 &&
+        self._values().dim() == 1 && cusparse_supports_dtype(self.dtype())) {
+        cusparse_csr_spmm(self._crow_indices(), self._col_indices(),
+                          self._values(), inner, rows, self._nnz(),
+                          CUSPARSE_OPERATION_TRANSPOSE, dense, out,
+                          Scalar(1.0), Scalar(0.0));
+        return out;
+    }
+#endif
+    Tensor source = to_canonical_csr_cuda(self, "sparse_mm()");
 #if TP_HAS_NATIVE_CUSPARSE
     if (cusparse_supports_dtype(self.dtype())) {
         cusparse_csr_spmm(source._crow_indices(), source._col_indices(),
