@@ -13,22 +13,47 @@ import tensorplay as tp
 
 @pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
 def test_cuda_manual_seed_all_no_deadlock_after_cpp_init():
-    """Calling manual_seed_all after C++ CUDA init before Python _lazy_init must not deadlock."""
-    code = (
+    """Calling manual_seed_all after CPU backward or C++ CUDA init must not deadlock."""
+    # Case 1: Pure-CPU backward leaves CUDA uninitialized; lazy manual_seed_all
+    # completes cleanly and takes effect once CUDA initializes.
+    code_cpu = (
         "import tensorplay as tp; "
         "tp.nn.Conv2d(3, 8, 3)(tp.randn(2, 3, 16, 16)).sum().backward(); "
+        "assert not tp.cuda._is_cpp_initialized(); "
         "tp.cuda.manual_seed_all(42); "
-        "assert tp.cuda.is_initialized(); "
-        "assert tp.cuda.initial_seed() == 42"
+        "assert not tp.cuda.is_initialized(); "
+        "assert tp.cuda.initial_seed() == 42; "
+        "assert tp.cuda.is_initialized()"
     )
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
+    proc_cpu = subprocess.run(
+        [sys.executable, "-c", code_cpu],
         env=os.environ.copy(),
         capture_output=True,
         text=True,
         timeout=15,
     )
-    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    assert proc_cpu.returncode == 0, f"stderr: {proc_cpu.stderr}"
+
+    # Case 2: C++ CUDA runtime initializes before Python _lazy_init; calling
+    # manual_seed_all must drain without deadlocking on _initialization_lock.
+    code_cpp = (
+        "import tensorplay as tp; "
+        "_ = tp.empty(1, device='cuda'); "
+        "assert tp.cuda._is_cpp_initialized(); "
+        "assert not tp.cuda._initialized; "
+        "tp.cuda.manual_seed_all(42); "
+        "assert tp.cuda.is_initialized(); "
+        "assert tp.cuda._initialized; "
+        "assert tp.cuda.initial_seed() == 42"
+    )
+    proc_cpp = subprocess.run(
+        [sys.executable, "-c", code_cpp],
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc_cpp.returncode == 0, f"stderr: {proc_cpp.stderr}"
 
 
 @pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
