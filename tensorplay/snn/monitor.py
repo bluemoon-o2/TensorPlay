@@ -10,6 +10,8 @@ from typing import List, Optional
 
 from tensorplay import Tensor
 
+from .functional import _is_proxy
+
 __all__ = ["SpikeMonitor"]
 
 
@@ -58,7 +60,7 @@ class SpikeMonitor:
 
     def _hook(self, module, args, output):
         spikes = self._as_spikes(output)
-        if spikes is not None:
+        if spikes is not None and not _is_proxy(spikes):
             self._records.append(spikes.detach())
 
     def __len__(self) -> int:

@@ -215,24 +215,28 @@ def test_p1_39_snn_multistep_compile_and_export(device, model_cls):
     cm = tp.compile(m)
     opt = tp.optim.AdamW(m.parameters(), lr=1e-3)
     opt_ref = tp.optim.AdamW(m_ref.parameters(), lr=1e-3)
+    mon = snn.SpikeMonitor(m.plif if isinstance(m, _MiniSpikingConvNet) else m.lif0)
 
     for step in range(6):
         x = tp.randn(4, 2, 2, 4, 4, device=device)
         y = tp.randint(0, 4, (2,), device=device)
         opt.zero_grad(set_to_none=True)
         opt_ref.zero_grad(set_to_none=True)
+        mon.reset()
 
         logits = cm(x)
         F.cross_entropy(logits, y).backward()
         logits_r = m_ref(x)
         F.cross_entropy(logits_r, y).backward()
 
+        assert 0.0 <= mon.spike_rate() <= 1.0
         assert float((logits - logits_r).abs().max().item()) <= 1e-4
         for p, pr in zip(m.parameters(), m_ref.parameters()):
             assert p.grad is not None and pr.grad is not None
             assert float((p.grad - pr.grad).abs().max().item()) <= 1e-4
         opt.step()
         opt_ref.step()
+    mon.detach()
 
     m.eval()
     xe = tp.randn(4, 2, 2, 4, 4, device=device)
