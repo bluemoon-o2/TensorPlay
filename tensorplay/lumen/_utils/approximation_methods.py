@@ -7,6 +7,7 @@ returning step sizes and alpha coefficients for a given number of steps.
 """
 
 from enum import Enum
+import functools
 from typing import Callable, cast, List, Tuple
 
 import tensorplay as tensorplay
@@ -90,6 +91,16 @@ def riemann_builders(
     return step_sizes, alphas
 
 
+@functools.lru_cache(maxsize=64)
+def _cached_gauss_legendre(n: int) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    import numpy as np
+
+    nodes, weights = np.polynomial.legendre.leggauss(n)
+    step_sizes = tuple(float(v) for v in (0.5 * weights).tolist())
+    alphas = tuple(float(v) for v in (0.5 * (1.0 + nodes)).tolist())
+    return step_sizes, alphas
+
+
 def gauss_legendre_builders() -> (
     Tuple[Callable[[int], List[float]], Callable[[int], List[float]]]
 ):
@@ -115,22 +126,12 @@ def gauss_legendre_builders() -> (
                     of integrand in the range of [0, 1]
     """
 
-    # allow using riemann even without np
-    import numpy as np
-    from numpy.typing import NDArray
-
     def step_sizes(n: int) -> List[float]:
         assert n > 0, "The number of steps has to be larger than zero"
-        # Scaling from 2 to 1
-        return cast(
-            NDArray[np.float64], 0.5 * np.polynomial.legendre.leggauss(n)[1]
-        ).tolist()
+        return list(_cached_gauss_legendre(n)[0])
 
     def alphas(n: int) -> List[float]:
         assert n > 0, "The number of steps has to be larger than zero"
-        # Scaling from [-1, 1] to [0, 1]
-        return cast(
-            NDArray[np.float64], 0.5 * (1 + np.polynomial.legendre.leggauss(n)[0])
-        ).tolist()
+        return list(_cached_gauss_legendre(n)[1])
 
     return step_sizes, alphas

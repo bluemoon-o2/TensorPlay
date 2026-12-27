@@ -323,12 +323,25 @@ class IntegratedGradients(GradientAttribution):
 
         # scale features and compute gradients. (batch size is abbreviated as bsz)
         # scaled_features' dim -> (bsz * #steps x inputs[0].shape[1:], ...)
-        scaled_features_tpl = tuple(
-            tensorplay.cat(
-                [baseline + alpha * (input - baseline) for alpha in alphas], dim=0
-            ).requires_grad_()
-            for input, baseline in zip(inputs, baselines)
-        )
+        alphas_cache: dict = {}
+        step_sizes_cache: dict = {}
+        scaled_features_list = []
+        diffs = []
+        for inp, baseline in zip(inputs, baselines):
+            diff = inp - baseline
+            diffs.append(diff)
+            alpha_dtype = diff.dtype if diff.is_floating_point() else tensorplay.float32
+            cache_key = (inp.device, alpha_dtype)
+            alphas_t = alphas_cache.get(cache_key)
+            if alphas_t is None:
+                alphas_t = tensorplay.tensor(alphas, dtype=alpha_dtype, device=inp.device)
+                alphas_cache[cache_key] = alphas_t
+            alphas_view = alphas_t.view(n_steps, *([1] * inp.dim()))
+            scaled = (baseline + alphas_view * diff.unsqueeze(0)).reshape(
+                n_steps * inp.shape[0], *inp.shape[1:]
+            )
+            scaled_features_list.append(scaled.requires_grad_())
+        scaled_features_tpl = tuple(scaled_features_list)
 
         additional_forward_args = _format_additional_forward_args(
             additional_forward_args
@@ -353,22 +366,21 @@ class IntegratedGradients(GradientAttribution):
             additional_forward_args=input_additional_args,
         )
 
-        # flattening grads so that we can multilpy it with step-size
-        # calling contiguous to avoid `memory whole` problems
-        scaled_grads = [
-            grad.contiguous().view(n_steps, -1)
-            * tensorplay.tensor(step_sizes).float().view(n_steps, 1).to(grad.device)
-            for grad in grads
-        ]
-
-        # aggregates across all steps for each tensor in the input tuple
-        # total_grads has the same dimensionality as inputs
-        total_grads = tuple(
-            _reshape_and_sum(
-                scaled_grad, n_steps, grad.shape[0] // n_steps, grad.shape[1:]
+        # Weight each quadrature step and sum across steps.
+        total_grads_list = []
+        for grad in grads:
+            step_sizes_t = step_sizes_cache.get(grad.device)
+            if step_sizes_t is None:
+                step_sizes_t = tensorplay.tensor(
+                    step_sizes, dtype=tensorplay.float32, device=grad.device
+                )
+                step_sizes_cache[grad.device] = step_sizes_t
+            step_view = step_sizes_t.view(n_steps, *([1] * grad.dim()))
+            bsz = grad.shape[0] // n_steps
+            total_grads_list.append(
+                (grad.reshape(n_steps, bsz, *grad.shape[1:]) * step_view).sum(dim=0)
             )
-            for (scaled_grad, grad) in zip(scaled_grads, grads)
-        )
+        total_grads = tuple(total_grads_list)
 
         # computes attribution for each tensor in input tuple
         # attributions has the same dimensionality as inputs
@@ -376,8 +388,8 @@ class IntegratedGradients(GradientAttribution):
             attributions = total_grads
         else:
             attributions = tuple(
-                total_grad * (input - baseline)
-                for total_grad, input, baseline in zip(total_grads, inputs, baselines)
+                total_grad * diff
+                for total_grad, diff in zip(total_grads, diffs)
             )
         return attributions
 

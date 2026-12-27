@@ -136,9 +136,9 @@ def compute_gradients(
             "Target not provided when necessary, cannot"
             " take gradient with respect to multiple outputs."
         )
-        # unbind(forward_out) is a list of scalar tensor tuples and
-        # contains batch_size * #steps elements
-        grads = tensorplay.autograd.grad(tensorplay.unbind(outputs), inputs)
+        # Summing scalar per-example outputs produces identical gradients to
+        # passing each element separately while launching a single backward root.
+        grads = tensorplay.autograd.grad(outputs.sum(), inputs)
     return grads
 
 
@@ -159,7 +159,7 @@ def _neuron_gradients(
             gradient_tensors.append(
                 tensorplay.autograd.grad(
                     (
-                        tensorplay.unbind(current_out_tensor)
+                        current_out_tensor.sum()
                         if current_out_tensor.numel() > 1
                         else current_out_tensor
                     ),
