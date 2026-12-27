@@ -1154,8 +1154,15 @@ class Float8WeightOnlyQuantizedTrainingLinear(nn.Linear):
         self.fp8_dtype = dtype
 
     def forward(self, input: tp.Tensor) -> tp.Tensor:
+        fp8_dt = _fp8_dtype(self.fp8_dtype)
+        if not tp.is_grad_enabled() or not (
+            input.requires_grad
+            or self.weight.requires_grad
+            or (self.bias is not None and self.bias.requires_grad)
+        ):
+            return _fp8_weight_only_linear(input, self.weight, self.bias, fp8_dt)
         return _Float8WeightOnlyLinear.apply(
-            input, self.weight, self.bias, _fp8_dtype(self.fp8_dtype)
+            input, self.weight, self.bias, fp8_dt
         )
 
 
@@ -1174,12 +1181,30 @@ class Float8MixedPrecisionTrainingLinear(nn.Linear):
         self.use_fast_accum = bool(use_fast_accum)
 
     def forward(self, input: tp.Tensor) -> tp.Tensor:
+        fp8_dt = _fp8_dtype(self.fp8_dtype)
+        use_fast_accum = bool(getattr(self, "use_fast_accum", False))
+        if not tp.is_grad_enabled() or not (
+            input.requires_grad
+            or self.weight.requires_grad
+            or (self.bias is not None and self.bias.requires_grad)
+        ):
+            lead = tuple(input.shape[:-1])
+            flat = input.reshape(-1, input.shape[-1])
+            out_2d, _, _ = _fp8_scaled_mm_2d(
+                flat,
+                self.weight,
+                self.bias,
+                fp8_dt,
+                input.dtype,
+                use_fast_accum=use_fast_accum,
+            )
+            return out_2d.reshape(*lead, self.weight.shape[0])
         return _Float8MixedPrecisionLinear.apply(
             input,
             self.weight,
             self.bias,
-            _fp8_dtype(self.fp8_dtype),
-            bool(getattr(self, "use_fast_accum", False)),
+            fp8_dt,
+            use_fast_accum,
         )
 
 
