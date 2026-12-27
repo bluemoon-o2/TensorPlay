@@ -164,24 +164,31 @@ jobs:
           fi
           echo "skip=$skip" >> "$GITHUB_OUTPUT"
 
-  # A release run owns the runners while it is open: a trunk matrix started
-  # under it would only race the publisher for machine time and cache pool
-  # space, so the whole trunk matrix yields until the release window closes.
+  # A release or nightly run owns the runners while it is active: a trunk
+  # matrix started under it would only race the publisher/nightly for machine
+  # time and cache pool space, so the whole trunk matrix yields until the
+  # window closes.
   release-window:
     runs-on: ubuntu-latest
     outputs:
       open: ${{ steps.gate.outputs.open }}
     steps:
       - id: gate
-        name: Check for an active release run
+        name: Check for an active release or nightly run
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          active="$(gh run list --repo "$GITHUB_REPOSITORY" \
-              --workflow publish --status in_progress --limit 1 \
-              --json databaseId --jq length)"
+          active=0
+          for wf in publish nightly; do
+            n="$(gh run list --repo "$GITHUB_REPOSITORY" \
+                --workflow "$wf" --limit 10 \
+                --json status \
+                --jq '[.[] | select(.status == "in_progress" or .status == "queued" or .status == "waiting" or .status == "requested")] | length')"
+            active=$((active + n))
+          done
+          echo "Active publish/nightly runs: $active"
           echo "open=$([[ "$active" -gt 0 ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
   cpu-build:
