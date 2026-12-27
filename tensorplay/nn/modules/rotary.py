@@ -149,6 +149,16 @@ def _fused_rope_neox_applies(tensor: Tensor, cos: Tensor, sin: Tensor) -> bool:
     table in the operand's own type or in single precision beside a
     reduced-precision operand.
     """
+    compiler = getattr(tensorplay, "compiler", None)
+    if compiler is not None and compiler.is_exporting():
+        return False
+    from tensorplay.graph.proxy import Proxy
+
+    if any(isinstance(v, Proxy) for v in (tensor, cos, sin)):
+        samples = tuple(v._sample() if isinstance(v, Proxy) else v for v in (tensor, cos, sin))
+        if any(s is None for s in samples):
+            return False
+        tensor, cos, sin = samples
     if tensor.device.type != "cuda" or tensor.dim() != 4:
         return False
     if tensor.dtype not in _FUSED_ROPE_DTYPES:
@@ -508,8 +518,8 @@ class RotaryEmbedding(Module):
             )
         else:
             inv_freq = self.inv_freq
-            if inv_freq.device != device:
-                inv_freq = inv_freq.to(device)
+            if inv_freq.device != device or inv_freq.dtype != tensorplay.float32:
+                inv_freq = inv_freq.to(device=device, dtype=tensorplay.float32)
             attn_scale = self.attention_scaling
         positions = tensorplay.arange(max_position, device=device, dtype=tensorplay.float32)
         freqs = tensorplay.outer(positions, inv_freq)
@@ -546,7 +556,16 @@ class RotaryEmbedding(Module):
             ``(cos, sin)`` of shape ``[*position_ids.shape, dim / 2]`` cast to
             ``x``'s dtype.
         """
-        if max_position is not None:
+        from tensorplay.graph.proxy import Proxy
+
+        compiler = getattr(tensorplay, "compiler", None)
+        is_tracing = (
+            (compiler is not None and (compiler.is_exporting() or compiler.is_compiling()))
+            or isinstance(x, Proxy)
+            or isinstance(position_ids, Proxy)
+            or isinstance(self.inv_freq, Proxy)
+        )
+        if max_position is not None and not is_tracing:
             self._update_cache(int(max_position), x.device, x.dtype)
             cos = self._cos_cached[position_ids]
             sin = self._sin_cached[position_ids]
@@ -564,8 +583,8 @@ class RotaryEmbedding(Module):
             )
         else:
             inv_freq = self.inv_freq
-            if inv_freq.device != x.device:
-                inv_freq = inv_freq.to(x.device)
+            if inv_freq.device != x.device or inv_freq.dtype != tensorplay.float32:
+                inv_freq = inv_freq.to(device=x.device, dtype=tensorplay.float32)
             attn_scale = self.attention_scaling
 
         freqs = (
