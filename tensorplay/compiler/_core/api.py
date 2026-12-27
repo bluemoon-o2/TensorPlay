@@ -1454,6 +1454,13 @@ def _constant_entry(value: Any) -> Any:
                 (_constant_entry(item) for item in value), key=repr
             )),
         )
+    if isinstance(value, types.MethodType):
+        return ("bound_method", id(value.__func__), id(value.__self__))
+    if (
+        isinstance(value, types.BuiltinMethodType)
+        and getattr(value, "__self__", None) is not None
+    ):
+        return ("builtin_method", getattr(value, "__name__", None), id(value.__self__))
     if callable(value):
         return ("reference", id(value))
     # Custom Python instances with a mutable __dict__ (configs, state boxes,
@@ -1488,6 +1495,8 @@ def _reusable_by_identity(value: Any) -> bool:
         return False
     if isinstance(value, tuple):
         return _is_immutable_constant(value)
+    if isinstance(value, (types.MethodType, types.BuiltinMethodType)):
+        return False
     if _is_immutable_constant(value) or callable(value):
         return True
     if not isinstance(
@@ -2132,6 +2141,21 @@ def _site_holds(
     # A site that reads nothing contributes no entry, but the slot records
     # that, so the scan can certify it like any other site.
     if value is not values[index]:
+        if (
+            isinstance(value, types.MethodType)
+            and isinstance(values[index], types.MethodType)
+            and value.__func__ is values[index].__func__
+            and value.__self__ is values[index].__self__
+        ):
+            return True
+        if (
+            isinstance(value, types.BuiltinMethodType)
+            and isinstance(values[index], types.BuiltinMethodType)
+            and getattr(value, "__self__", None) is not None
+            and value.__self__ is getattr(values[index], "__self__", None)
+            and getattr(value, "__name__", None) == getattr(values[index], "__name__", None)
+        ):
+            return True
         return False
     if value is _MISSING or reusable_flags[index]:
         return True
@@ -2952,6 +2976,120 @@ def _restore_preserved_tensors(saved: list[tuple[Any, Any, Any, int]]) -> None:
             target.copy_(snapshot)
 
 
+_MODULE_STRUCTURAL_KEYS = frozenset({
+    "_parameters",
+    "_buffers",
+    "_modules",
+    "_backward_hooks",
+    "_backward_pre_hooks",
+    "_forward_hooks",
+    "_forward_pre_hooks",
+    "_forward_hooks_with_kwargs",
+    "_forward_hooks_always_called",
+    "_state_dict_hooks",
+    "_state_dict_pre_hooks",
+    "_load_state_dict_pre_hooks",
+    "_load_state_dict_post_hooks",
+    "_non_persistent_buffers_set",
+})
+
+
+def _contains_trace_proxy(
+    value: Any, *, treat_dead_weakref: bool = False, _depth: int = 0
+) -> bool:
+    """Whether ``value`` is or contains a tracing Proxy (or weakref to one)."""
+
+    if _depth > 4:
+        return False
+    value_type = type(value)
+    if (
+        value_type.__name__ == "Proxy"
+        and value_type.__module__ == "tensorplay.graph.proxy"
+    ):
+        return True
+    if isinstance(value, weakref.ReferenceType):
+        target = value()
+        if target is None:
+            return treat_dead_weakref
+        return _contains_trace_proxy(
+            target, treat_dead_weakref=treat_dead_weakref, _depth=_depth + 1
+        )
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(
+            _contains_trace_proxy(
+                item, treat_dead_weakref=treat_dead_weakref, _depth=_depth + 1
+            )
+            for item in value
+        )
+    if isinstance(value, dict):
+        return any(
+            _contains_trace_proxy(
+                k, treat_dead_weakref=treat_dead_weakref, _depth=_depth + 1
+            )
+            or _contains_trace_proxy(
+                v, treat_dead_weakref=treat_dead_weakref, _depth=_depth + 1
+            )
+            for k, v in value.items()
+        )
+    return False
+
+
+def _snapshot_module_attrs(
+    modules: list[Any],
+) -> list[tuple[Any, dict[str, tuple[Any, list[Any] | None]]]]:
+    """Snapshot non-structural Python attributes on reached modules."""
+
+    snaps: list[tuple[Any, dict[str, tuple[Any, list[Any] | None]]]] = []
+    for module in modules:
+        mod_dict = getattr(module, "__dict__", None)
+        if not isinstance(mod_dict, dict):
+            continue
+        entries: dict[str, tuple[Any, list[Any] | None]] = {}
+        for k, v in mod_dict.items():
+            if k in _MODULE_STRUCTURAL_KEYS:
+                continue
+            entries[k] = (v, list(v) if isinstance(v, list) else None)
+        snaps.append((module, entries))
+    return snaps
+
+
+def _restore_proxy_polluted_attrs(
+    snaps: list[tuple[Any, dict[str, tuple[Any, list[Any] | None]]]]
+) -> None:
+    """Undo module Python attribute writes that stored tracing Proxies.
+
+    Modules that maintain Python-level caches of their parameters (for example
+    RNN ``_flat_weights`` and ``_flat_weight_refs``) can refresh those caches
+    while tracing and inadvertently replace live parameters with ``Proxy``
+    objects.  Restoring any attribute that changed to hold a ``Proxy`` keeps
+    both subsequent eager calls and steady-state cache guards intact.
+    """
+
+    for module, snap in snaps:
+        mod_dict = getattr(module, "__dict__", None)
+        if not isinstance(mod_dict, dict):
+            continue
+        for k, cur in list(mod_dict.items()):
+            if k in _MODULE_STRUCTURAL_KEYS:
+                continue
+            if k not in snap:
+                if _contains_trace_proxy(cur, treat_dead_weakref=True):
+                    mod_dict.pop(k, None)
+                continue
+            orig_val, orig_list = snap[k]
+            if cur is orig_val:
+                if orig_list is not None and isinstance(cur, list):
+                    changed = len(cur) != len(orig_list) or any(
+                        a is not b for a, b in zip(cur, orig_list)
+                    )
+                    if changed and _contains_trace_proxy(
+                        cur, treat_dead_weakref=True
+                    ):
+                        orig_val[:] = orig_list
+            elif _contains_trace_proxy(cur, treat_dead_weakref=True):
+                mod_dict[k] = orig_val
+
+
 @contextlib.contextmanager
 def _preserve_module_state(program: Any) -> Any:
     """Undo the state updates an executing capture makes.
@@ -2960,6 +3098,8 @@ def _preserve_module_state(program: Any) -> Any:
     the parameters and buffers of the modules it reaches (running statistics,
     counters) must not count as a call, so their values are restored
     afterwards without bumping autograd version counters on untouched tensors.
+    Module attributes polluted with tracing proxies during capture are also
+    restored to their pre-capture values.
     """
 
     import tensorplay
@@ -2970,6 +3110,7 @@ def _preserve_module_state(program: Any) -> Any:
         return
     seen: set[int] = set()
     saved: list[tuple[Any, Any, Any, int]] = []
+    attr_snaps = _snapshot_module_attrs(modules)
     with tensorplay.no_grad():
         for module in modules:
             for t in (*module.parameters(), *module.buffers()):
@@ -2983,6 +3124,7 @@ def _preserve_module_state(program: Any) -> Any:
     finally:
         with tensorplay.no_grad():
             _restore_preserved_tensors(saved)
+        _restore_proxy_polluted_attrs(attr_snaps)
 
 
 @contextlib.contextmanager

@@ -3163,6 +3163,21 @@ def get_op_names(op: Any) -> tuple[str, str]:
     return (joined, "")
 
 
+@functools.cache
+def _cached_device_tflops(dtype: Any, is_tf32: bool) -> float:
+    from .analysis.device_info import datasheet_tops
+
+    ds_tops = datasheet_tops(dtype, is_tf32=is_tf32)
+    if ds_tops is not None:
+        return ds_tops
+
+    log.warning(
+        "get_device_tflops: this device is not in the table. "
+        "Returning 0.0; roofline estimates will use memory bandwidth only."
+    )
+    return 0.0
+
+
 def get_device_tflops(dtype: Any) -> float:
     """How much arithmetic this device does in a second, for one type.
 
@@ -3177,25 +3192,9 @@ def get_device_tflops(dtype: Any) -> float:
     that knows the memory side and not the arithmetic side still says which
     of the two a region is bound by, because a region that moves more than
     it computes is bound by memory whichever way round the arithmetic is.
-    The alternative -- refusing, or measuring -- is not available here: the
-    only thing that could measure it is the kernel-writing runtime, and it
-    recognises a set of types that is not the set this project uses.
     """
-    from .analysis.device_info import datasheet_tops
-
-    # Whether single-precision matmul goes to the tensor cores is a setting
-    # rather than a property, and a schedule that ignored it would be
-    # ordering for a machine nobody is running.
-    is_tf32 = tp.backends.cuda.matmul.allow_tf32
-    ds_tops = datasheet_tops(dtype, is_tf32=is_tf32)
-    if ds_tops is not None:
-        return ds_tops
-
-    log.warning(
-        "get_device_tflops: this device is not in the table. "
-        "Returning 0.0; roofline estimates will use memory bandwidth only."
-    )
-    return 0.0
+    is_tf32 = bool(tp.backends.cuda.matmul.allow_tf32)
+    return _cached_device_tflops(dtype, is_tf32)
 
 
 @functools.cache

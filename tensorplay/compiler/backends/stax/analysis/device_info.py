@@ -107,6 +107,61 @@ _device_mapping: dict[str, DeviceInfo] = {
         dram_bw_gbs=2039.0,
         dram_gb=80.0,
     ),
+    # Source: NVIDIA Ampere GA102 GPU Architecture whitepaper (dense throughput;
+    # 82 SMs, 1.695 GHz boost, 384-bit GDDR6X at 19.5 Gbps).
+    "NVIDIA GEFORCE RTX 3090": DeviceInfo(
+        tops={
+            tp.float64: 0.556,
+            tp.float32: 35.58,
+            "tp.tf32": 71.0,
+            tp.bfloat16: 142.0,
+            tp.float16: 142.0,
+            tp.int8: 284.0,
+        },
+        dram_bw_gbs=936.2,
+        dram_gb=24.0,
+    ),
+    # Source: NVIDIA Ampere GA102 whitepaper (84 SMs, 1.86 GHz boost, 21 Gbps GDDR6X).
+    "NVIDIA GEFORCE RTX 3090 TI": DeviceInfo(
+        tops={
+            tp.float64: 0.625,
+            tp.float32: 40.0,
+            "tp.tf32": 80.0,
+            tp.bfloat16: 160.0,
+            tp.float16: 160.0,
+            tp.int8: 320.0,
+        },
+        dram_bw_gbs=1008.0,
+        dram_gb=24.0,
+    ),
+    # Source: NVIDIA Ada Lovelace Architecture whitepaper (128 SMs, 2.52 GHz boost, 24 GB GDDR6X).
+    "NVIDIA GEFORCE RTX 4090": DeviceInfo(
+        tops={
+            tp.float64: 1.29,
+            tp.float32: 82.58,
+            "tp.tf32": 165.2,
+            tp.bfloat16: 330.3,
+            tp.float16: 330.3,
+            tp.float8_e4m3fn: 660.6,
+            tp.float8_e5m2: 660.6,
+            tp.int8: 660.6,
+        },
+        dram_bw_gbs=1008.0,
+        dram_gb=24.0,
+    ),
+    # Source: NVIDIA RTX A6000 datasheet (GA102, 84 SMs, 1.80 GHz boost, 48 GB GDDR6).
+    "NVIDIA RTX A6000": DeviceInfo(
+        tops={
+            tp.float64: 0.605,
+            tp.float32: 38.7,
+            "tp.tf32": 77.4,
+            tp.bfloat16: 154.8,
+            tp.float16: 154.8,
+            tp.int8: 309.7,
+        },
+        dram_bw_gbs=768.0,
+        dram_gb=48.0,
+    ),
     # Source:
     # @lint-ignore https://resources.nvidia.com/en-us-gpu-resources/l4-tensor-datasheet
     "NVIDIA L4": DeviceInfo(
@@ -288,6 +343,9 @@ _device_mapping["AMD INSTINCT MI300X"] = _device_mapping["AMD MI300X"]
 _device_mapping["AMD INSTINCT MI210X"] = _device_mapping["AMD MI210X"]
 _device_mapping["Intel(R) Arc(TM) B580 Graphics"] = _device_mapping["INTEL B580"]
 _device_mapping["Intel(R) Arc(TM) Pro B70 Graphics"] = _device_mapping["INTEL B70"]
+_device_mapping["GEFORCE RTX 3090"] = _device_mapping["NVIDIA GEFORCE RTX 3090"]
+_device_mapping["GEFORCE RTX 3090 TI"] = _device_mapping["NVIDIA GEFORCE RTX 3090 TI"]
+_device_mapping["GEFORCE RTX 4090"] = _device_mapping["NVIDIA GEFORCE RTX 4090"]
 
 # Enforce the upper-case-key invariant so entries cannot silently miss
 # `lookup_device_info` (which upper-cases the query before lookup).
@@ -295,15 +353,25 @@ _device_mapping = {k.upper(): v for k, v in _device_mapping.items()}
 
 
 def lookup_device_info(name: str) -> DeviceInfo | None:
+    """Look up static hardware throughput and bandwidth specs by device name.
+
+    ``name`` is upper-cased before lookup.  If an exact entry is absent, the
+    longest prefix match in ``_device_mapping`` (e.g. matching
+    ``NVIDIA A100-SXM4-80GB`` to ``NVIDIA A100``) is returned.
     """
-    Problem: when diffing profiles between amd and nvidia, we don't have access to the device information
-    of the other one. Also, since the analysis is static, we should be able to do it on another device unrelated
-    to the recorded device. Therefore, _device_mapping statically contains the information for lots of devices.
-    If one is missing, please run DeviceInfo.get_device_info() and add it to _device_mapping.
-      name (str): the device's own name, as the device reports it.
-      Will be upper-cased before lookup.
-    """
-    return _device_mapping.get(name.upper())
+    upper = name.upper().strip()
+    exact = _device_mapping.get(upper)
+    if exact is not None:
+        return exact
+    best_len = 0
+    best_info: DeviceInfo | None = None
+    for key, info in _device_mapping.items():
+        if upper.startswith(key) and len(key) > best_len:
+            next_char = upper[len(key) : len(key) + 1]
+            if not next_char or next_char in (" ", "-", "_", "("):
+                best_len = len(key)
+                best_info = info
+    return best_info
 
 
 def datasheet_tops(
