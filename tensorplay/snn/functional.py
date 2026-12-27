@@ -6,6 +6,8 @@ engine and converts Python scalars into the 0-dim tensors the operators
 expect.
 """
 
+import sys
+
 import tensorplay as tp
 import tensorplay._C as _C
 from tensorplay import Tensor
@@ -26,7 +28,7 @@ __all__ = [
 
 def heaviside(x: Tensor) -> Tensor:
     """Spike step: 1 where ``x >= 0``, 0 elsewhere."""
-    one = tp.tensor(1, dtype=x.dtype, device=x.device)
+    one = x.new_full((), 1) if _is_proxy(x) else tp.tensor(1, dtype=x.dtype, device=x.device)
     return tp.heaviside(x, one)
 
 
@@ -78,10 +80,20 @@ def spike(x: Tensor, surrogate=None) -> Tensor:
     return _SpikeFunction.apply(x, surrogate)
 
 
+def _is_proxy(value) -> bool:
+    proxy_mod = sys.modules.get("tensorplay.graph.proxy")
+    if proxy_mod is None:
+        return False
+    proxy_cls = getattr(proxy_mod, "Proxy", None)
+    return proxy_cls is not None and isinstance(value, proxy_cls)
+
+
 def _as_tensor(value, like, name):
-    if isinstance(value, Tensor):
+    if isinstance(value, Tensor) or _is_proxy(value):
         return value
     if isinstance(value, (int, float)):
+        if _is_proxy(like):
+            return like.new_full((), value)
         return tp.tensor(value, dtype=like.dtype, device=like.device)
     raise TypeError(
         f"{name} must be a Tensor or a number, got {type(value).__name__}"

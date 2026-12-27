@@ -17,7 +17,7 @@ import tensorplay as tp
 from tensorplay import Tensor
 from tensorplay.nn import Linear, Module, Parameter
 
-from .functional import lif_seq, lif_step
+from .functional import _is_proxy, lif_seq, lif_step
 from .surrogate import StraightThroughSurrogate
 
 __all__ = [
@@ -95,7 +95,10 @@ class LIFNode(Module):
 
     def _ensure_state(self, x: Tensor) -> Tensor:
         if self.v is None or self.v.shape != x.shape:
-            self.v = tp.zeros_like(x)
+            zeros = tp.zeros_like(x)
+            if not _is_proxy(zeros):
+                self.v = zeros
+            return zeros
         return self.v
 
     def _forward_single_step(self, x: Tensor) -> Tensor:
@@ -109,7 +112,8 @@ class LIFNode(Module):
             surrogate=self.surrogate,
             detach_reset=self.detach_reset,
         )
-        self.v = v_new
+        if not _is_proxy(v_new):
+            self.v = v_new
         return spike
 
     def _forward_multi_step(self, x: Tensor) -> Tensor:
@@ -132,7 +136,8 @@ class LIFNode(Module):
                 detach_reset=self.detach_reset,
                 return_v_seq=True,
             )
-            self.v = v_final
+            if not _is_proxy(v_final):
+                self.v = v_final
             return spikes, v_seq
         spikes, v_final = lif_seq(
             x,
@@ -143,7 +148,8 @@ class LIFNode(Module):
             surrogate=self.surrogate,
             detach_reset=self.detach_reset,
         )
-        self.v = v_final
+        if not _is_proxy(v_final):
+            self.v = v_final
         return spikes
 
     def forward(self, x: Tensor):
@@ -284,7 +290,10 @@ class ALIFNode(LIFNode):
 
     def _ensure_adaptation(self, x: Tensor) -> Tensor:
         if self.a is None or self.a.shape != x.shape:
-            self.a = tp.zeros_like(x)
+            zeros = tp.zeros_like(x)
+            if not _is_proxy(zeros):
+                self.a = zeros
+            return zeros
         return self.a
 
     def _threshold_tensor(self) -> Tensor:
@@ -304,8 +313,11 @@ class ALIFNode(LIFNode):
             surrogate=self.surrogate,
             detach_reset=self.detach_reset,
         )
-        self.a = a * self.decay_th + v
-        self.v = v_new
+        a_new = a * self.decay_th + v
+        if not _is_proxy(a_new):
+            self.a = a_new
+        if not _is_proxy(v_new):
+            self.v = v_new
         return spike
 
     def _forward_multi_step(self, x: Tensor):
@@ -342,8 +354,10 @@ class ALIFNode(LIFNode):
             v_seq.append(v_new)
             a = a * self.decay_th + v
             v = v_new
-        self.v = v
-        self.a = a
+        if not _is_proxy(v):
+            self.v = v
+        if not _is_proxy(a):
+            self.a = a
         spikes_out = tp.stack(spikes)
         if self.return_v_seq:
             return spikes_out, tp.stack(v_seq)

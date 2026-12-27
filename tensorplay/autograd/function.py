@@ -1,4 +1,5 @@
 import functools
+import sys
 from typing import Any, NamedTuple
 import warnings
 import weakref
@@ -681,6 +682,29 @@ def _make_direct_backward(ctx, cls):
     return backward
 
 
+def _is_proxy(value: Any) -> bool:
+    proxy_mod = sys.modules.get("tensorplay.graph.proxy")
+    if proxy_mod is None:
+        return False
+    proxy_cls = getattr(proxy_mod, "Proxy", None)
+    return proxy_cls is not None and isinstance(value, proxy_cls)
+
+
+def _find_proxy(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    utils_mod = sys.modules.get("tensorplay.graph._utils")
+    if utils_mod is None or getattr(utils_mod, "_TRACE_DEPTH", 0) <= 0:
+        return None
+    iter_proxies = getattr(utils_mod, "_iter_proxies", None)
+    if iter_proxies is None:
+        return None
+    for proxy in iter_proxies(args):
+        return proxy
+    if kwargs:
+        for proxy in iter_proxies(kwargs):
+            return proxy
+    return None
+
+
 def _contains_tensor(data) -> bool:
     if isinstance(data, tensorplay.Tensor):
         return True
@@ -822,7 +846,11 @@ class _Context:
     def save_for_backward(self, *tensors):
         """Save tensors or None for backward after the forward pass completes."""
         for tensor in tensors:
-            if tensor is not None and not isinstance(tensor, tensorplay.Tensor):
+            if (
+                tensor is not None
+                and not isinstance(tensor, tensorplay.Tensor)
+                and not _is_proxy(tensor)
+            ):
                 raise TypeError("save_for_backward only accepts Tensors or None")
         self._to_save_for_backward = tensors
 
@@ -1077,6 +1105,10 @@ class Function(metaclass=FunctionMeta):
         path makes a single pybind crossing that also wires the backward
         entry; otherwise a generic Python fallback runs.
         """
+        proxy = _find_proxy(args, kwargs)
+        if proxy is not None:
+            return proxy.tracer.create_proxy("call_function", cls.apply, args, kwargs)
+
         if _TRANSFORM_CURRENT is not None:
             current = _TRANSFORM_CURRENT()
             if current is not None and int(current[0]) == 0:
