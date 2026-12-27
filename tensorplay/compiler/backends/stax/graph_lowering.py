@@ -1811,7 +1811,7 @@ class GraphLowering(Interpreter):
             else:
                 self.sizevars.check_equals(x, y)
                 output.append(y if len(sympy.expand(y).free_symbols) < len(sympy.expand(x).free_symbols) else x)
-        return tuple(reversed(output))
+        return tuple(output)
 
     def _matmul_symbolic_sizes(self, left, right):
         """The result shape of a product of two values, keeping symbols."""
