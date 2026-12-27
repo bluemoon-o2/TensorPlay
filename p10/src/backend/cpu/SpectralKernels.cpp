@@ -581,7 +581,7 @@ void fill_win_full(std::vector<T>& win_full, const std::optional<Tensor>& window
     // the rectangle is win_length wide.
     const int64_t left = (n_fft - win_length) / 2;
     win_full.assign(n_fft, T(0));
-    if (!window.has_value()) {
+    if (!window.has_value() || !window->defined()) {
         std::fill(win_full.begin() + left, win_full.begin() + left + win_length, T(1));
         return;
     }
@@ -732,6 +732,7 @@ Tensor istft_impl(const Tensor& input, int64_t n_fft, int64_t hop, int64_t win,
              "istft: expected a complex tensor with 2 or 3 dimensions");
     const bool was_2d = isizes.size() == 2;
     const int64_t frames = isizes.back();
+    TP_CHECK(frames > 0, "istft: input frames dimension must be positive");
     const int64_t fft_size = isizes[isizes.size() - 2];
     const int64_t batch = was_2d ? 1 : isizes[0];
     const int64_t expected_len = n_fft + hop * (frames - 1);
@@ -921,6 +922,119 @@ Tensor stft_backward_impl(const Tensor& grad_output, const Tensor& self, int64_t
     return out;
 }
 
+// istft adjoint. grad_output: (batch?, out_len); input: complex spectrum (batch?, freq, frames).
+template <typename T>
+Tensor istft_backward_impl(const Tensor& grad_output, const Tensor& input, int64_t n_fft,
+                           int64_t hop, int64_t win, const std::optional<Tensor>& window,
+                           bool center, bool normalized, bool onesided,
+                           std::optional<int64_t> length) {
+    using C = complex<T>;
+    const auto mode = normalized ? fft_norm_mode::by_root_n : fft_norm_mode::by_n;
+    const std::vector<int64_t> isizes = sizes_of(input);
+    TP_CHECK(isizes.size() == 2 || isizes.size() == 3,
+             "istft_backward: expected a complex input with 2 or 3 dimensions");
+    const bool was_2d = isizes.size() == 2;
+    const int64_t frames = isizes.back();
+    TP_CHECK(frames > 0, "istft_backward: input frames dimension must be positive");
+    const int64_t fft_size = isizes[isizes.size() - 2];
+    const int64_t batch = was_2d ? 1 : isizes[0];
+    const int64_t expected_len = n_fft + hop * (frames - 1);
+    const int64_t bins = n_fft / 2 + 1;
+    if (onesided) {
+        TP_CHECK(fft_size == bins,
+                 "istft_backward: frequency dim must equal n_fft/2+1 when onesided");
+    } else {
+        TP_CHECK(fft_size == n_fft,
+                 "istft_backward: frequency dim must equal n_fft when onesided=False");
+    }
+
+    const int64_t start = center ? n_fft / 2 : 0;
+    int64_t end;
+    if (length.has_value()) end = start + *length;
+    else if (center) end = expected_len - n_fft / 2;
+    else end = expected_len;
+    end = std::min(end, expected_len);
+    TP_CHECK(end > start, "istft_backward: requested output length is too small");
+    const int64_t out_len = end - start;
+
+    TP_CHECK((was_2d && grad_output.dim() == 1 && grad_output.size(0) == out_len) ||
+                 (!was_2d && grad_output.dim() == 2 && grad_output.size(0) == batch &&
+                  grad_output.size(1) == out_len),
+             "istft_backward: grad_output shape does not match istft output shape");
+
+    std::vector<T> win_full;
+    fill_win_full(win_full, window, win, n_fft);
+
+    // Overlap-add window envelope across time.
+    std::vector<T> env(size_t(expected_len), T(0));
+    for (int64_t t = 0; t < frames; ++t) {
+        const int64_t off = t * hop;
+        for (int64_t n = 0; n < n_fft; ++n) {
+            env[off + n] += win_full[n] * win_full[n];
+        }
+    }
+
+    // Scatter grad_output / env into padded overlap-add buffer g_y (batch, expected_len).
+    const Tensor grad_c = grad_output.contiguous();
+    const T* gp = static_cast<const T*>(grad_c.data_ptr());
+    std::vector<T> g_y(size_t(batch) * expected_len, T(0));
+    for (int64_t b = 0; b < batch; ++b) {
+        const T* grow = gp + size_t(b) * out_len;
+        T* yrow = g_y.data() + size_t(b) * expected_len;
+        for (int64_t i = 0; i < out_len; ++i) {
+            const int64_t pos = start + i;
+            TP_CHECK(env[pos] >= T(1e-11),
+                     "istft_backward: window overlap-add envelope collapsed");
+            yrow[pos] = grow[i] / env[pos];
+        }
+    }
+
+    // Frame and apply window: g_tf (batch * frames, n_fft).
+    Tensor g_tf({batch * frames, n_fft}, real_of_complex(input.dtype()));
+    T* tfp = static_cast<T*>(g_tf.data_ptr());
+    for (int64_t b = 0; b < batch; ++b) {
+        const T* yrow = g_y.data() + size_t(b) * expected_len;
+        for (int64_t t = 0; t < frames; ++t) {
+            const T* src = yrow + size_t(t) * hop;
+            T* dst = tfp + (size_t(b) * frames + t) * n_fft;
+            for (int64_t n = 0; n < n_fft; ++n) {
+                dst[n] = src[n] * win_full[n];
+            }
+        }
+    }
+
+    // Forward r2c carrying the inverse transform's normalization factor.
+    Tensor spec({batch * frames, bins}, input.dtype());
+    {
+        auto pshape = pocketfft::shape_t{size_t(batch * frames), size_t(n_fft)};
+        auto sin_ = contig_byte_strides({batch * frames, n_fft}, sizeof(T));
+        auto sout = contig_byte_strides({batch * frames, bins}, sizeof(C));
+        pocketfft::r2c<T>(pshape, sin_, sout, 1, /*forward=*/true,
+                          static_cast<const T*>(g_tf.data_ptr()),
+                          pocketfft_complex_output<T>(spec.data_ptr()),
+                          norm_factor<T>(mode, n_fft), 1);
+    }
+
+    // Apply Hermitian multiplicity (2x for interior bins, 1x for DC and Nyquist
+    // when n_fft is even) and transpose (batch, frames, bins) -> (batch?, fft_size, frames).
+    Tensor grad_in(isizes, input.dtype());
+    grad_in.zero_();
+    const C* sp = static_cast<const C*>(spec.data_ptr());
+    C* dst = static_cast<C*>(grad_in.data_ptr());
+    const int64_t nyquist_bin = (n_fft % 2 == 0) ? (bins - 1) : -1;
+    for (int64_t b = 0; b < batch; ++b) {
+        for (int64_t k = 0; k < bins; ++k) {
+            const T mult = (k == 0 || k == nyquist_bin) ? T(1) : T(2);
+            for (int64_t t = 0; t < frames; ++t) {
+                const C val = sp[(size_t(b) * frames + t) * bins + k];
+                dst[(size_t(b) * fft_size + k) * frames + t] =
+                    C(val.real() * mult, val.imag() * mult);
+            }
+        }
+    }
+    return grad_in;
+}
+
 }  // namespace
 
 Tensor istft_cpu(const Tensor& input, int64_t n_fft, std::optional<int64_t> hop_length,
@@ -938,8 +1052,10 @@ Tensor istft_cpu(const Tensor& input, int64_t n_fft, std::optional<int64_t> hop_
     if (input.dtype() == DType::ComplexFloat)
         return istft_impl<float>(input, n_fft, hop, win, window, center, normalized,
                                  onesided, length);
-    return istft_impl<double>(input, n_fft, hop, win, window, center, normalized,
-                              onesided, length);
+    if (input.dtype() == DType::ComplexDouble)
+        return istft_impl<double>(input, n_fft, hop, win, window, center, normalized,
+                                  onesided, length);
+    TP_THROW(RuntimeError, "istft: unsupported input dtype");
 }
 
 Tensor stft_backward_cpu(const Tensor& grad_output, const Tensor& self, int64_t n_fft,
@@ -947,6 +1063,14 @@ Tensor stft_backward_cpu(const Tensor& grad_output, const Tensor& self, int64_t 
                          const std::optional<Tensor>& window, bool center, const std::string& pad_mode,
                          bool normalized, bool onesided) {
     TP_CHECK(!is_cplx(self.dtype()), "stft_backward: expected real input");
+    TP_CHECK(self.dtype() == DType::Float32 || self.dtype() == DType::Float64,
+             "stft_backward: expected Float32 or Float64 input");
+    TP_CHECK(is_cplx(grad_output.dtype()),
+             "stft_backward: expected complex grad_output");
+    TP_CHECK(grad_output.dtype() == complex_of_real(self.dtype()),
+             "stft_backward: grad_output dtype must match complex dtype of self");
+    TP_CHECK(grad_output.dim() == self.dim() + 1,
+             "stft_backward: expected grad_output rank to equal self.dim() + 1");
     TP_CHECK(!center || pad_mode == "constant" || pad_mode == "reflect",
              "stft_backward: unsupported pad_mode (use constant|reflect)");
     const int64_t hop_r = hop_length.value_or(n_fft >> 2);
@@ -955,8 +1079,37 @@ Tensor stft_backward_cpu(const Tensor& grad_output, const Tensor& self, int64_t 
     if (grad_output.dtype() == DType::ComplexFloat)
         return stft_backward_impl<float>(grad_output, x, n_fft, hop_r, win_r, window,
                                          center, normalized, onesided, pad_mode);
-    return stft_backward_impl<double>(grad_output, x, n_fft, hop_r, win_r, window,
-                                      center, normalized, onesided, pad_mode);
+    if (grad_output.dtype() == DType::ComplexDouble)
+        return stft_backward_impl<double>(grad_output, x, n_fft, hop_r, win_r, window,
+                                          center, normalized, onesided, pad_mode);
+    TP_THROW(RuntimeError, "stft_backward: unsupported grad_output dtype");
+}
+
+Tensor istft_backward_cpu(const Tensor& grad_output, const Tensor& input, int64_t n_fft,
+                          std::optional<int64_t> hop_length, std::optional<int64_t> win_length,
+                          const std::optional<Tensor>& window, bool center, bool normalized,
+                          bool onesided, std::optional<int64_t> length, bool return_complex) {
+    TP_CHECK(is_cplx(input.dtype()),
+             "istft_backward: expected a complex input matching istft");
+    TP_CHECK(!return_complex, "istft_backward: complex output path not supported");
+    const DType expected_grad_dt = real_of_complex(input.dtype());
+    TP_CHECK(!is_cplx(grad_output.dtype()),
+             "istft_backward: expected real grad_output");
+    Tensor g = grad_output.dtype() == expected_grad_dt
+        ? grad_output
+        : grad_output.to(expected_grad_dt);
+    const int64_t hop = hop_length.value_or(n_fft >> 2);
+    const int64_t win = win_length.value_or(n_fft);
+    TP_CHECK(hop > 0 && hop <= win, "istft_backward: expected 0 < hop_length <= win_length");
+    TP_CHECK(win > 0 && win <= n_fft, "istft_backward: expected 0 < win_length <= n_fft");
+
+    if (input.dtype() == DType::ComplexFloat)
+        return istft_backward_impl<float>(g, input, n_fft, hop, win, window, center,
+                                          normalized, onesided, length);
+    if (input.dtype() == DType::ComplexDouble)
+        return istft_backward_impl<double>(g, input, n_fft, hop, win, window, center,
+                                           normalized, onesided, length);
+    TP_THROW(RuntimeError, "istft_backward: unsupported input dtype");
 }
 
 TENSORPLAY_LIBRARY_IMPL(CPU, SpectralKernels) {
@@ -975,6 +1128,7 @@ TENSORPLAY_LIBRARY_IMPL(CPU, SpectralKernels) {
     m.impl("stft", stft_cpu);
     m.impl("istft", istft_cpu);
     m.impl("stft_backward", stft_backward_cpu);
+    m.impl("istft_backward", istft_backward_cpu);
 }
 
 }  // namespace cpu

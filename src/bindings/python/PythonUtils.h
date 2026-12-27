@@ -3,6 +3,7 @@
 #include "Autograd.h"
 #include "Context.h"
 #include "Exception.h"
+#include "LocalDispatchKeySet.h"
 #include "TypePromotion.h"
 #include "TensorNumpy.h"
 #include "numpy_stub.h"
@@ -297,6 +298,30 @@ inline Tensor list_to_tensor(PyObject* list, std::optional<DType> requested_dtyp
     // Determine target device
     Device target_device = device.value_or(globalContext().defaultDevice());
     
+    // Materialize the constant tensor directly below active dispatch modes
+    // (Python/proxy tracing, transforms, autograd, autocast) so raw host
+    // staging and device transfer produce a filled constant rather than
+    // capturing an uninitialized empty allocation in the graph.
+    const DispatchKeySet mode_keys =
+        DispatchKeySet::autograd_keys() |
+        DispatchKeySet::autocast_keys() |
+        DispatchKeySet::vmap_keys() |
+        DispatchKeySet::make(DispatchKey::Python) |
+        DispatchKeySet::make(DispatchKey::PythonDispatcher) |
+        DispatchKeySet::make(DispatchKey::ADInplaceOrView) |
+        DispatchKeySet::make(DispatchKey::DynamicLayerBackMode) |
+        DispatchKeySet::make(DispatchKey::Functionalize) |
+        DispatchKeySet::make(DispatchKey::FuncTorchBatched) |
+        DispatchKeySet::make(DispatchKey::FuncTorchGradWrapper) |
+        DispatchKeySet::make(DispatchKey::VmapMode) |
+        DispatchKeySet::make(DispatchKey::PreDispatch) |
+        DispatchKeySet::make(DispatchKey::DynamicLayerFrontMode);
+    tensorplay::impl::ExcludeDispatchKeyGuard no_dispatch_modes(mode_keys);
+
+    if (target_device.type() == DeviceType::Meta) {
+        return ops::empty(shape, dtype, target_device, /*pin_memory=*/false);
+    }
+
     // Staging buffer: pinned host memory is only available on CUDA builds
     // (the H2D transfer then runs asynchronously and is not pageable-copy
     // bound). Other non-CPU targets (MPS) stage through a plain CPU tensor

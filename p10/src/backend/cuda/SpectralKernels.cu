@@ -1383,8 +1383,10 @@ Tensor stft_backward_cuda_impl(const Tensor& grad_output, const Tensor& self, in
         auto stream = getCurrentCUDAStream().stream();
         R* wp = static_cast<R*>(win_t.data_ptr());
         const int64_t left = (n_fft - win_length) / 2;
-        if (window.has_value()) {
-            Tensor wv = window->contiguous();
+        if (window.has_value() && window->defined()) {
+            Tensor wv = window->dtype() == self.dtype()
+                ? window->contiguous()
+                : window->to(self.dtype()).contiguous();
             CUDA_CHECK(cudaMemcpyAsync(wp + left, wv.data_ptr(),
                                        sizeof(R) * win_length,
                                        cudaMemcpyDeviceToDevice, stream));
@@ -1497,16 +1499,210 @@ Tensor stft_backward_cuda(const Tensor& grad_output, const Tensor& self, int64_t
                           const std::optional<Tensor>& window, bool center,
                           const std::string& pad_mode, bool normalized, bool onesided) {
     TP_CHECK(!is_cplx(self.dtype()), "stft_backward: expected real input");
+    TP_CHECK(self.dtype() == DType::Float32 || self.dtype() == DType::Float64,
+             "stft_backward: expected Float32 or Float64 input");
+    TP_CHECK(is_cplx(grad_output.dtype()),
+             "stft_backward: expected complex grad_output");
+    TP_CHECK(grad_output.dtype() == complex_dtype_of(self.dtype()),
+             "stft_backward: grad_output dtype must match complex dtype of self");
+    TP_CHECK(grad_output.dim() == self.dim() + 1,
+             "stft_backward: expected grad_output rank to equal self.dim() + 1");
     TP_CHECK(!center || pad_mode == "constant" || pad_mode == "reflect",
              "stft_backward: unsupported pad_mode (use constant|reflect)");
     const int64_t hop_r = hop_length.value_or(n_fft >> 2);
     const int64_t win_r = win_length.value_or(n_fft);
     Tensor x = self.contiguous();
-    return self.dtype() == DType::Float64
-        ? stft_backward_cuda_impl<true>(grad_output, x, n_fft, hop_r, win_r, window,
-                                        center, normalized, onesided, pad_mode)
-        : stft_backward_cuda_impl<false>(grad_output, x, n_fft, hop_r, win_r, window,
-                                         center, normalized, onesided, pad_mode);
+    if (grad_output.dtype() == DType::ComplexFloat)
+        return stft_backward_cuda_impl<false>(grad_output, x, n_fft, hop_r, win_r, window,
+                                              center, normalized, onesided, pad_mode);
+    if (grad_output.dtype() == DType::ComplexDouble)
+        return stft_backward_cuda_impl<true>(grad_output, x, n_fft, hop_r, win_r, window,
+                                             center, normalized, onesided, pad_mode);
+    TP_THROW(RuntimeError, "stft_backward: unsupported grad_output dtype");
+}
+
+template <typename T>
+__global__ void istft_env_1d_kernel(int64_t frames, int64_t n_fft, int64_t hop,
+                                    int64_t expected_len, const T* __restrict__ win,
+                                    T* __restrict__ env) {
+    const int64_t p = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (p >= expected_len) return;
+    const int64_t t_lo = (p >= n_fft) ? (p - n_fft + hop) / hop : 0;
+    int64_t t_hi = p / hop;
+    if (t_hi > frames - 1) t_hi = frames - 1;
+    T acc = T(0);
+    for (int64_t t = t_lo; t <= t_hi; ++t) {
+        const T w = win[p - t * hop];
+        acc += w * w;
+    }
+    env[p] = acc;
+}
+
+template <typename T>
+__global__ void istft_bwd_scatter_div_kernel(int64_t batch, int64_t expected_len,
+                                             int64_t start, int64_t out_len,
+                                             const T* __restrict__ grad_out,
+                                             const T* __restrict__ env,
+                                             T* __restrict__ g_y) {
+    const int64_t b = blockIdx.x;
+    const int64_t i = static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+    if (b >= batch || i >= out_len) return;
+    const int64_t pos = start + i;
+    g_y[b * expected_len + pos] = grad_out[b * out_len + i] / env[pos];
+}
+
+template <typename R, typename C>
+__global__ void istft_bwd_hermitian_transpose_kernel(int64_t batch, int64_t fft_size,
+                                                     int64_t frames, int64_t bins,
+                                                     int64_t nyquist_bin,
+                                                     const C* __restrict__ spec,
+                                                     C* __restrict__ grad_in) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= batch * bins * frames) return;
+    const int64_t t = idx % frames;
+    const int64_t bk = idx / frames;
+    const int64_t k = bk % bins;
+    const int64_t b = bk / bins;
+    const R mult = (k == 0 || k == nyquist_bin) ? R(1) : R(2);
+    const C val = spec[(b * frames + t) * bins + k];
+    C scaled;
+    scaled.x = val.x * mult;
+    scaled.y = val.y * mult;
+    grad_in[(b * fft_size + k) * frames + t] = scaled;
+}
+
+template <bool IsDouble>
+Tensor istft_backward_cuda_impl(const Tensor& grad_output, const Tensor& input, int64_t n_fft,
+                                int64_t hop, int64_t win, const std::optional<Tensor>& window,
+                                bool center, bool normalized, bool onesided,
+                                std::optional<int64_t> length) {
+    using R = typename CudaTypes<IsDouble>::R;
+    using C = typename CudaTypes<IsDouble>::C;
+    const std::vector<int64_t> isizes = sizes_of(input);
+    TP_CHECK(isizes.size() == 2 || isizes.size() == 3,
+             "istft_backward: expected a complex input with 2 or 3 dimensions");
+    const bool was_2d = isizes.size() == 2;
+    const int64_t frames = isizes.back();
+    TP_CHECK(frames > 0, "istft_backward: input frames dimension must be positive");
+    const int64_t fft_size = isizes[isizes.size() - 2];
+    const int64_t batch = was_2d ? 1 : isizes[0];
+    const int64_t expected_len = n_fft + hop * (frames - 1);
+    const int64_t bins = n_fft / 2 + 1;
+    if (onesided) {
+        TP_CHECK(fft_size == bins,
+                 "istft_backward: frequency dim must equal n_fft/2+1 when onesided");
+    } else {
+        TP_CHECK(fft_size == n_fft,
+                 "istft_backward: frequency dim must equal n_fft when onesided=False");
+    }
+
+    const int64_t start = center ? n_fft / 2 : 0;
+    int64_t end;
+    if (length.has_value()) end = start + *length;
+    else if (center) end = expected_len - n_fft / 2;
+    else end = expected_len;
+    end = std::min(end, expected_len);
+    TP_CHECK(end > start, "istft_backward: requested output length is too small");
+    const int64_t out_len = end - start;
+
+    TP_CHECK((was_2d && grad_output.dim() == 1 && grad_output.size(0) == out_len) ||
+                 (!was_2d && grad_output.dim() == 2 && grad_output.size(0) == batch &&
+                  grad_output.size(1) == out_len),
+             "istft_backward: grad_output shape does not match istft output shape");
+
+    const DType real_dt = real_dtype_of(input.dtype());
+    auto stream = getCurrentCUDAStream().stream();
+
+    Tensor win_t = Tensor::zeros({n_fft}, real_dt, input.device());
+    {
+        R* wp = static_cast<R*>(win_t.data_ptr());
+        const int64_t left = (n_fft - win) / 2;
+        if (window.has_value() && window->defined()) {
+            Tensor wv = window->dtype() == real_dt
+                ? window->contiguous()
+                : window->to(real_dt).contiguous();
+            TP_CHECK(wv.dim() == 1 && wv.size(0) == win,
+                     "istft_backward: Invalid window shape; window has to be 1D and of length win_length");
+            CUDA_CHECK(cudaMemcpyAsync(wp + left, wv.data_ptr(),
+                                       sizeof(R) * win, cudaMemcpyDeviceToDevice, stream));
+        } else {
+            fill_r_kernel<R><<<(win + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+                wp + left, win, R(1));
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    Tensor env({expected_len}, real_dt, input.device());
+    istft_env_1d_kernel<R><<<(expected_len + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        frames, n_fft, hop, expected_len,
+        static_cast<const R*>(win_t.data_ptr()),
+        static_cast<R*>(env.data_ptr()));
+    CUDA_CHECK(cudaGetLastError());
+
+    const Tensor grad_c = grad_output.contiguous();
+    Tensor g_y = Tensor::zeros({batch, expected_len}, real_dt, input.device());
+    {
+        dim3 grid(static_cast<unsigned>(batch),
+                  static_cast<unsigned>((out_len + kThreads - 1) / kThreads));
+        istft_bwd_scatter_div_kernel<R><<<grid, kThreads, 0, stream>>>(
+            batch, expected_len, start, out_len,
+            static_cast<const R*>(grad_c.data_ptr()),
+            static_cast<const R*>(env.data_ptr()),
+            static_cast<R*>(g_y.data_ptr()));
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    Tensor g_tf({batch * frames, n_fft}, real_dt, input.device());
+    build_frames_kernel<R><<<static_cast<unsigned>(batch * frames), kThreads, 0, stream>>>(
+        batch, expected_len, n_fft, hop, frames, win,
+        static_cast<const R*>(win_t.data_ptr()),
+        static_cast<const R*>(g_y.data_ptr()),
+        static_cast<R*>(g_tf.data_ptr()));
+    CUDA_CHECK(cudaGetLastError());
+
+    const auto mode = normalized ? fft_norm_mode::by_root_n : fft_norm_mode::by_n;
+    Tensor spec = core_r2c_impl<IsDouble>(g_tf, n_fft, mode);
+
+    Tensor grad_in(isizes, input.dtype(), input.device());
+    if (!onesided) {
+        CUDA_CHECK(cudaMemsetAsync(grad_in.data_ptr(), 0,
+                                   sizeof(C) * static_cast<size_t>(grad_in.numel()), stream));
+    }
+    const int64_t nyquist_bin = (n_fft % 2 == 0) ? (bins - 1) : -1;
+    const int64_t total = batch * bins * frames;
+    istft_bwd_hermitian_transpose_kernel<R, C><<<static_cast<unsigned>((total + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+        batch, fft_size, frames, bins, nyquist_bin,
+        reinterpret_cast<const C*>(spec.data_ptr()),
+        reinterpret_cast<C*>(grad_in.data_ptr()));
+    CUDA_CHECK(cudaGetLastError());
+    return grad_in;
+}
+
+Tensor istft_backward_cuda(const Tensor& grad_output, const Tensor& input, int64_t n_fft,
+                           std::optional<int64_t> hop_length, std::optional<int64_t> win_length,
+                           const std::optional<Tensor>& window, bool center, bool normalized,
+                           bool onesided, std::optional<int64_t> length, bool return_complex) {
+    TP_CHECK(is_cplx(input.dtype()),
+             "istft_backward: expected a complex input matching istft");
+    TP_CHECK(!return_complex, "istft_backward: complex output path not supported");
+    const DType expected_grad_dt = real_dtype_of(input.dtype());
+    TP_CHECK(!is_cplx(grad_output.dtype()),
+             "istft_backward: expected real grad_output");
+    Tensor g = grad_output.dtype() == expected_grad_dt
+        ? grad_output
+        : grad_output.to(expected_grad_dt);
+    const int64_t hop = hop_length.value_or(n_fft >> 2);
+    const int64_t win = win_length.value_or(n_fft);
+    TP_CHECK(hop > 0 && hop <= win, "istft_backward: expected 0 < hop_length <= win_length");
+    TP_CHECK(win > 0 && win <= n_fft, "istft_backward: expected 0 < win_length <= n_fft");
+
+    if (input.dtype() == DType::ComplexFloat)
+        return istft_backward_cuda_impl<false>(g, input, n_fft, hop, win, window, center,
+                                               normalized, onesided, length);
+    if (input.dtype() == DType::ComplexDouble)
+        return istft_backward_cuda_impl<true>(g, input, n_fft, hop, win, window, center,
+                                              normalized, onesided, length);
+    TP_THROW(RuntimeError, "istft_backward: unsupported input dtype");
 }
 
 }  // namespace
@@ -1528,6 +1724,7 @@ TENSORPLAY_LIBRARY_IMPL(CUDA, SpectralKernels) {
     m.impl("stft", stft_cuda);
     m.impl("istft", istft_cuda);
     m.impl("stft_backward", stft_backward_cuda);
+    m.impl("istft_backward", istft_backward_cuda);
 }
 
 namespace {

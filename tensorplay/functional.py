@@ -4104,6 +4104,13 @@ def stft_backward(grad_output, input, n_fft, hop_length=None, win_length=None, w
             return _captured
     return _C.stft_backward(grad_output, input, n_fft, hop_length, win_length, window, center, pad_mode, normalized, onesided)
 
+def istft_backward(grad_output, input, n_fft, hop_length=None, win_length=None, window=None, center=True, normalized=False, onesided=True, length=None, return_complex=False):
+    if _graph_state._TRACE_DEPTH:
+        _captured = _capture_call(istft_backward, (grad_output, input, n_fft, hop_length, win_length, window, center, normalized, onesided, length, return_complex), {})
+        if _captured is not None:
+            return _captured
+    return _C.istft_backward(grad_output, input, n_fft, hop_length, win_length, window, center, normalized, onesided, length, return_complex)
+
 def cumsum(input, dim=0, dtype=None, *, out=None):
     if out is not None:
         if _graph_state._TRACE_DEPTH:

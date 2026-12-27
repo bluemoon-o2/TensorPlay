@@ -2963,6 +2963,12 @@
     CPU: stft_backward_cpu
     CUDA: stft_backward_cuda
 
+- func: istft_backward(Tensor grad_output, Tensor input, int n_fft, int? hop_length=None, int? win_length=None, Tensor? window=None, bool center=True, bool normalized=False, bool onesided=True, int? length=None, bool return_complex=False) -> Tensor
+  variants: function
+  dispatch:
+    CPU: istft_backward_cpu
+    CUDA: istft_backward_cuda
+
 # ===========================================================================
 # ===========================================================================
 - func: cumsum(Tensor self, int dim=0, ScalarType? dtype=None) -> Tensor

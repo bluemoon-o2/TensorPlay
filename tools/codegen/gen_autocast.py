@@ -29,7 +29,7 @@ AT_FORALL_LOWER_PRECISION_FP = [
 AT_FORALL_FP32 = [
     'acos', 'asin', 'cosh', 'sinh', 'tan',
     'exp', 'expm1', 'log', 'log10', 'log1p', 'log2', 'rsqrt',
-    'layer_norm', 'nll_loss', 'mse_loss',
+    'layer_norm', 'native_layer_norm', 'nll_loss', 'mse_loss',
     # Additional transcendental, distance, and loss entries.
     'erfinv', 'reciprocal', 'pow.Tensor_Scalar', 'pow.Tensor_Tensor',
     'softplus', 'renorm', 'logsumexp', 'dist', 'pdist',

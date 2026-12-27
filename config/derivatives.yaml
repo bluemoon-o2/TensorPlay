@@ -2004,8 +2004,8 @@
   result: auto_linear
 
 - name: stft(Tensor self, int n_fft, int? hop_length=None, int? win_length=None, Tensor? window=None, bool center=True, str pad_mode="reflect", bool normalized=False, bool onesided=True, bool return_complex=True) -> Tensor
-  self: tensorplay::tpx::ops::stft_backward(grad, self, n_fft, hop_length, win_length, window, center, pad_mode, normalized, onesided)
-  window: stft_window_backward(grad, self, n_fft, hop_length, win_length, window, center, pad_mode, normalized, onesided)
+  self: "return_complex ? tensorplay::tpx::ops::stft_backward(grad, self, n_fft, hop_length, win_length, window, center, pad_mode, normalized, onesided) : tensorplay::tpx::ops::stft_backward(tensorplay::tpx::ops::view_as_complex(grad.contiguous()), self, n_fft, hop_length, win_length, window, center, pad_mode, normalized, onesided)"
+  window: "return_complex ? stft_window_backward(grad, self, n_fft, hop_length, win_length, window, center, pad_mode, normalized, onesided) : stft_window_backward(tensorplay::tpx::ops::view_as_complex(grad.contiguous()), self, n_fft, hop_length, win_length, window, center, pad_mode, normalized, onesided)"
 
 # stft_backward applies the adjoint of the windowed, framed transform and is
 # linear in the incoming gradient, so differentiating it runs the transform;
@@ -2015,6 +2015,19 @@
   grad_output: tensorplay::tpx::ops::stft(grad, n_fft, hop_length, win_length, window, center, pad_mode, normalized, onesided, true)
   window: stft_window_backward(grad_output, grad, n_fft, hop_length, win_length, window, center, pad_mode, normalized, onesided)
   self: non_differentiable
+
+# istft is linear in the input spectrum; its adjoint divides the incoming
+# gradient by the overlap-add window envelope, frames and windows it, applies
+# the forward real-to-complex transform with the inverse scaling, and doubles
+# interior Hermitian frequency bins.
+- name: istft(Tensor input, int n_fft, int? hop_length=None, int? win_length=None, Tensor? window=None, bool center=True, bool normalized=False, bool onesided=True, int? length=None, bool return_complex=False) -> Tensor
+  input: tensorplay::tpx::ops::istft_backward(grad, input, n_fft, hop_length, win_length, window, center, normalized, onesided, length, return_complex)
+  window: non_differentiable
+
+- name: istft_backward(Tensor grad_output, Tensor input, int n_fft, int? hop_length=None, int? win_length=None, Tensor? window=None, bool center=True, bool normalized=False, bool onesided=True, int? length=None, bool return_complex=False) -> Tensor
+  grad_output: tensorplay::tpx::ops::istft(grad, n_fft, hop_length, win_length, window, center, normalized, onesided, length, return_complex)
+  input: non_differentiable
+  window: non_differentiable
 
 - name: flip(Tensor self, int[] dims=[]) -> Tensor
   self: tensorplay::tpx::ops::flip(grad, dims)
@@ -2556,6 +2569,9 @@
 
 - name: norm.dim(Tensor self, int[] dim, float p=2.0, bool keepdim=False) -> Tensor
   self: norm_backward(grad, self, p, result, dim, keepdim)
+
+- name: linalg_vector_norm(Tensor self, Scalar ord=2, int[1]? dim=None, bool keepdim=False, *, ScalarType? dtype=None) -> Tensor
+  self: "dim.has_value() ? norm_backward(grad, self, ord.toDouble(), result, dim.value(), keepdim) : norm_backward(grad, self, ord.toDouble(), result, {}, keepdim)"
 
 - name: prod.dim_IntList(Tensor self, int[] dim, bool keepdim=false, *, ScalarType dtype=Undefined) -> Tensor
   self: prod_backward(grad, self, result, dim, keepdim)

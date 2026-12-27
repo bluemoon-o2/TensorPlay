@@ -758,6 +758,17 @@ Tensor stft_backward_meta(const Tensor& /*grad_output*/, const Tensor& self,
     return empty_meta(shape_of(self), self.dtype(), self.device());
 }
 
+Tensor istft_backward_meta(const Tensor& /*grad_output*/, const Tensor& input,
+                           int64_t /*n_fft*/,
+                           std::optional<int64_t> /*hop_length*/,
+                           std::optional<int64_t> /*win_length*/,
+                           const std::optional<Tensor>& /*window*/,
+                           bool /*center*/, bool /*normalized*/,
+                           bool /*onesided*/, std::optional<int64_t> /*length*/,
+                           bool /*return_complex*/) {
+    return empty_meta(shape_of(input), input.dtype(), input.device());
+}
+
 // ---------------------------------------------------------------------------
 // Foreach multi-tensor family & fused optimizer meta kernels.
 // ---------------------------------------------------------------------------
@@ -1235,6 +1246,7 @@ TENSORPLAY_LIBRARY_IMPL(Meta, MetaMisc) {
     m.impl("stft", stft_meta);
     m.impl("istft", istft_meta);
     m.impl("stft_backward", stft_backward_meta);
+    m.impl("istft_backward", istft_backward_meta);
     m.impl("select_backward", select_backward_meta);
     m.impl("squeeze_backward", squeeze_backward_meta);
     m.impl("_sum_dim_backward", sum_or_mean_dim_backward_meta);

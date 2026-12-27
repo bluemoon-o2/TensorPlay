@@ -1286,8 +1286,16 @@ std::tuple<Tensor, Tensor, Tensor> native_layer_norm_cuda(
         TP_THROW(RuntimeError, "layer_norm: bias shape mismatch with normalized_shape");
 
     Tensor in_contig = input.contiguous();
-    Tensor weight = has_weight ? weight_opt->contiguous() : Tensor();
-    Tensor bias = has_bias ? bias_opt->contiguous() : Tensor();
+    Tensor weight = has_weight
+        ? (weight_opt->dtype() == in_contig.dtype()
+               ? weight_opt->contiguous()
+               : weight_opt->to(in_contig.dtype()).contiguous())
+        : Tensor();
+    Tensor bias = has_bias
+        ? (bias_opt->dtype() == in_contig.dtype()
+               ? bias_opt->contiguous()
+               : bias_opt->to(in_contig.dtype()).contiguous())
+        : Tensor();
 
     auto stats_shape = static_cast<std::vector<int64_t>>(in_contig.shape());
     Tensor out = Tensor::empty(stats_shape, in_contig.dtype(), in_contig.device());
@@ -1372,23 +1380,37 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_cuda(
 
     Tensor grad_out_contig = grad_output.contiguous();
     Tensor in_contig = input.contiguous();
-    Tensor weight = has_weight ? weight_opt->contiguous() : Tensor();
+    const DType weight_dt = has_weight ? weight_opt->dtype() : in_contig.dtype();
+    const DType bias_dt = has_bias ? bias_opt->dtype() : weight_dt;
+    Tensor weight = has_weight
+        ? (weight_opt->dtype() == in_contig.dtype()
+               ? weight_opt->contiguous()
+               : weight_opt->to(in_contig.dtype()).contiguous())
+        : Tensor();
 
     Tensor grad_input = Tensor::empty(static_cast<std::vector<int64_t>>(in_contig.shape()),
                                       in_contig.dtype(), in_contig.device());
     Tensor grad_weight = Tensor();
     Tensor grad_bias = Tensor();
+    if (in_contig.numel() == 0 || M == 0 || N == 0) {
+        if (has_weight) {
+            grad_weight = Tensor::empty(static_cast<std::vector<int64_t>>(weight_opt->shape()),
+                                        weight_dt, weight_opt->device());
+        }
+        if (has_bias) {
+            grad_bias = Tensor::empty(static_cast<std::vector<int64_t>>(bias_opt->shape()),
+                                      bias_dt, bias_opt->device());
+        }
+        return std::make_tuple(grad_input, grad_weight, grad_bias);
+    }
     if (has_weight) {
         grad_weight = Tensor::empty(static_cast<std::vector<int64_t>>(weight.shape()),
-                                    weight.dtype(), weight.device());
+                                    in_contig.dtype(), weight.device());
     }
     if (has_bias) {
-        const Tensor& like = has_weight ? weight : *bias_opt;
-        grad_bias = Tensor::empty(static_cast<std::vector<int64_t>>(like.shape()),
-                                  like.dtype(), like.device());
+        grad_bias = Tensor::empty(static_cast<std::vector<int64_t>>(bias_opt->shape()),
+                                  in_contig.dtype(), bias_opt->device());
     }
-    if (in_contig.numel() == 0 || M == 0 || N == 0)
-        return std::make_tuple(grad_input, grad_weight, grad_bias);
 
     switch (in_contig.dtype()) {
 #define LN_BACKWARD_CASE(ctype, name, acc_t)                                  \
@@ -1416,6 +1438,12 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_cuda(
         if (error != cudaSuccess) {
             TP_THROW(RuntimeError, std::string("layer_norm_backward_cuda: ") + cudaGetErrorString(error));
         }
+    }
+    if (has_weight && weight_dt != in_contig.dtype()) {
+        grad_weight = grad_weight.to(weight_dt);
+    }
+    if (has_bias && bias_dt != in_contig.dtype()) {
+        grad_bias = grad_bias.to(bias_dt);
     }
     return std::make_tuple(grad_input, grad_weight, grad_bias);
 }
@@ -1457,9 +1485,20 @@ std::tuple<Tensor, Tensor, Tensor> native_layer_norm_backward_cuda(
 
     Tensor grad_out_contig = grad_output.contiguous();
     Tensor in_contig = input.contiguous();
-    Tensor weight = has_weight ? weight_opt->contiguous() : Tensor();
-    Tensor mean_c = mean.contiguous();
-    Tensor rstd_c = rstd.contiguous();
+    const DType weight_dt = has_weight ? weight_opt->dtype() : in_contig.dtype();
+    const DType bias_dt = has_bias ? bias_opt->dtype() : weight_dt;
+    const DType stats_dt = layer_norm::ln_stats_dtype(in_contig.dtype());
+    Tensor weight = has_weight
+        ? (weight_opt->dtype() == in_contig.dtype()
+               ? weight_opt->contiguous()
+               : weight_opt->to(in_contig.dtype()).contiguous())
+        : Tensor();
+    Tensor mean_c = mean.dtype() == stats_dt
+        ? mean.contiguous()
+        : mean.to(stats_dt).contiguous();
+    Tensor rstd_c = rstd.dtype() == stats_dt
+        ? rstd.contiguous()
+        : rstd.to(stats_dt).contiguous();
 
     Tensor grad_input = Tensor();
     if (need_dx) {
@@ -1467,20 +1506,27 @@ std::tuple<Tensor, Tensor, Tensor> native_layer_norm_backward_cuda(
                                    in_contig.dtype(), in_contig.device());
     }
     Tensor grad_weight = Tensor();
+    Tensor grad_bias = Tensor();
+    if (M == 0 || N == 0) {
+        if (need_dw) {
+            grad_weight = Tensor::empty(static_cast<std::vector<int64_t>>(weight_opt->shape()),
+                                        weight_dt, weight_opt->device());
+            if (grad_weight.numel() != 0) grad_weight.fill_(0);
+        }
+        if (need_db) {
+            grad_bias = Tensor::empty(static_cast<std::vector<int64_t>>(bias_opt->shape()),
+                                      bias_dt, bias_opt->device());
+            if (grad_bias.numel() != 0) grad_bias.fill_(0);
+        }
+        return std::make_tuple(grad_input, grad_weight, grad_bias);
+    }
     if (need_dw) {
         grad_weight = Tensor::empty(static_cast<std::vector<int64_t>>(weight.shape()),
-                                    weight.dtype(), weight.device());
+                                    in_contig.dtype(), weight.device());
     }
-    Tensor grad_bias = Tensor();
     if (need_db) {
-        const Tensor& like = has_weight ? weight : *bias_opt;
-        grad_bias = Tensor::empty(static_cast<std::vector<int64_t>>(like.shape()),
-                                  like.dtype(), like.device());
-    }
-    if (M == 0 || N == 0) {
-        if (need_dw && grad_weight.numel() != 0) grad_weight.fill_(0);
-        if (need_db && grad_bias.numel() != 0) grad_bias.fill_(0);
-        return std::make_tuple(grad_input, grad_weight, grad_bias);
+        grad_bias = Tensor::empty(static_cast<std::vector<int64_t>>(bias_opt->shape()),
+                                  in_contig.dtype(), bias_opt->device());
     }
 
     switch (in_contig.dtype()) {
@@ -1510,6 +1556,12 @@ std::tuple<Tensor, Tensor, Tensor> native_layer_norm_backward_cuda(
         if (error != cudaSuccess) {
             TP_THROW(RuntimeError, std::string("native_layer_norm_backward: ") + cudaGetErrorString(error));
         }
+    }
+    if (need_dw && weight_dt != in_contig.dtype()) {
+        grad_weight = grad_weight.to(weight_dt);
+    }
+    if (need_db && bias_dt != in_contig.dtype()) {
+        grad_bias = grad_bias.to(bias_dt);
     }
     return std::make_tuple(grad_input, grad_weight, grad_bias);
 }
