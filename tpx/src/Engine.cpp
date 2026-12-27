@@ -10,6 +10,7 @@
 #include "tensorplay/ops/TPXOpsGenerated.h"
 #ifdef USE_CUDA
 #include "CUDARuntime.h"
+#include "backend/cuda/CUDADevice.h"
 #endif
 #include <limits>
 #include <algorithm>
@@ -17,11 +18,6 @@
 #include <optional>
 
 namespace tensorplay {
-#ifdef USE_CUDA
-namespace cuda {
-void setDeviceCached(int device_index);
-}
-#endif
 namespace tpx {
 
 thread_local int g_nested_depth = 0;
@@ -79,6 +75,7 @@ inline bool engine_trace_enabled() {
 
 inline bool current_cuda_stream_is_capturing() {
 #ifdef USE_CUDA
+    if (!tensorplay::cuda::isCudaInitialized()) return false;
     if (tensorplay::cuda::deviceCount() == 0) return false;
 #if defined(USE_ROCM)
     hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
