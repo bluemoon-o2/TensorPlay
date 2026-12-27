@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -109,13 +110,15 @@ struct GemmPlan {
     cublasLtMatrixLayout_t b_desc = nullptr;
     cublasLtMatrixLayout_t c_desc = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
-    // Candidate algorithms from the heuristic query.  The first call runs a
-    // one-time micro-autotune over these and reorders them so index 0 is the
-    // measured winner; later calls reuse it.  `capture_best` records the
-    // fastest zero-workspace candidate (no split-K semaphore in workspace),
-    // which is always safe to capture and replay inside CUDA graphs.
+    // Candidate algorithms from the heuristic query.  Initial executions run
+    // the top capture-safe heuristic candidate directly; once a hot shape
+    // crosses the hit threshold, a one-time micro-autotune reorders index 0 to
+    // the measured winner.  `capture_best` records the fastest zero-workspace
+    // candidate (no split-K semaphore in workspace), which is always safe to
+    // capture and replay inside CUDA graphs.
     std::vector<cublasLtMatmulHeuristicResult_t> candidates;
     int capture_best = -1;
+    uint32_t hits = 0;
     bool autotuned = false;
     // The one-time comparison also times the classic API on the same
     // operands.  Both libraries pick from the same kernel family but rank it
@@ -299,6 +302,27 @@ void* to_scalar_ptr(double v, DType t, int slot) {
     }
 }
 
+// Number of hits on a cached (dtype, M, N, K) plan before running the
+// one-time synchronous micro-autotuner.  Using the top heuristic candidate on
+// cold/dynamic shapes avoids event-timing stalls while still empirically
+// tuning hot static shapes.  Override via TP_CUDA_GEMM_AUTOTUNE_HITS (<= 0
+// disables micro-autotuning and stays on heuristic top-1; 1 tunes on first
+// sight).
+int gemm_autotune_hit_threshold() {
+    static const int threshold = []() {
+        const char* env = std::getenv("TP_CUDA_GEMM_AUTOTUNE_HITS");
+        if (env != nullptr && env[0] != '\0') {
+            char* end = nullptr;
+            const long val = std::strtol(env, &end, 10);
+            if (end != env && *end == '\0') {
+                return static_cast<int>(val);
+            }
+        }
+        return 8;
+    }();
+    return threshold;
+}
+
 bool is_capture_safe_lt_algo(const cublasLtMatmulAlgo_t& algo, size_t ws_bytes) {
     if (ws_bytes != 0) return false;
 #if !defined(USE_ROCM)
@@ -389,7 +413,8 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
                                                          CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                                          &workspace_size, sizeof(workspace_size)));
 
-    // Ask for several candidates; the first execution micro-autotunes them.
+    // Ask for several candidates; hot shapes micro-autotune them lazily once
+    // their hit count crosses the tuning threshold.
     constexpr int kMaxCandidates = 8;
     plan->candidates.resize(kMaxCandidates);
     int returned = 0;
@@ -1040,7 +1065,21 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
                                      other_transposed, a_ptr, b_ptr, result,
                                      alpha_ptr, beta_ptr, beta);
     } else {
-        const bool run_autotune = !plan->autotuned && !tensorplay::cuda::isCapturing();
+        const int autotune_threshold = gemm_autotune_hit_threshold();
+        const bool capturing = tensorplay::cuda::isCapturing();
+        bool run_autotune = false;
+        if (!plan->autotuned) {
+            if (capturing || autotune_threshold <= 0) {
+                // Under CUDA graph capture (or when micro-autotuning is
+                // disabled), pin heuristic candidate 0 so captured and eager
+                // executions use identical algorithms.
+                plan->autotuned = true;
+            } else {
+                ++plan->hits;
+                run_autotune =
+                    plan->hits >= static_cast<uint32_t>(autotune_threshold);
+            }
+        }
 
         // Autotune trials write D in place.  Preserve the caller's C only
         // while those trials run and beta is non-zero, so the real
@@ -1055,17 +1094,10 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
             saved_result = result.clone();
         }
 
-        // One-time micro-autotune: time every heuristic candidate and keep
-        // the measured winner at index 0.  cuBLASLt's top-1 estimate is not
-        // always the fastest kernel for a given arch; this makes the choice
-        // empirical while paying the cost only on the first call per
-        // (shape, dtype) key.
-        //
-        // Skipped while a CUDA graph capture is live: the trials record
-        // events on the capturing stream, which aborts capture.  The plan
-        // is then PINNED to heuristic candidate 0 so captured and eager
-        // executions use bit-identical algorithms (mixing algorithms shows
-        // up as ulp-level divergence between replay and eager recompute).
+        // Deferred one-time micro-autotune for hot shapes: time every
+        // capture-safe heuristic candidate and keep the measured winner at
+        // index 0.  Cold/dynamic shapes use cuBLASLt's top heuristic candidate
+        // immediately without incurring synchronous event-timing overhead.
         if (run_autotune) {
             auto exec_with_algo = [&](const cublasLtMatmulAlgo_t& algo) {
                 return cublasLtMatmul(
@@ -1130,9 +1162,6 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
                     exec_classic, plan->candidates[0].algo, kTrials, stream);
                 plan->use_classic = classic_ms >= 0.0 && classic_ms < best_ms;
             }
-            plan->autotuned = true;
-        } else if (!plan->autotuned) {
-            // First use happened under capture: pin heuristic candidate 0.
             plan->autotuned = true;
         }
 
