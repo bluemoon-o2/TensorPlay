@@ -1,5 +1,7 @@
 #include "SymbolicShapes.h"
 #include "ManualNodes.h"
+#include "GradMode.h"
+#include "ForwardGrad.h"
 #include "LocalDispatchKeySet.h"
 
 namespace tensorplay::tpx {
@@ -22,6 +24,18 @@ Tensor dispatch_shape(const char* name, const Tensor& value,
     const auto handle = Dispatcher::singleton().findHandle(name);
     return DispatchStub<Tensor, const Tensor&, const std::vector<SymInt>&>::call(
         handle, DispatchKey::Python, value, sizes);
+}
+
+bool can_inplace_scatter_backward(const Tensor& grad,
+                                  const std::vector<SymInt>& sizes) {
+    return !symbolic(sizes) &&
+           !tensorplay::impl::python_dispatch_active() &&
+           !(GradMode::is_enabled() && grad.requires_grad()) &&
+           !ForwardADLevel::has_any_level() &&
+           !grad.is_batched() &&
+           !grad.is_sparse() &&
+           !grad.is_nested() &&
+           grad.device().type() != DeviceType::Meta;
 }
 
 } // namespace
@@ -116,16 +130,47 @@ Tensor repeat_backward_symint(Tensor grad, const std::vector<int64_t>& repeats,
 Tensor slice_backward_symint(const Tensor& grad, const std::vector<SymInt>& sizes,
                              int64_t dim, std::optional<int64_t> start,
                              std::optional<int64_t> end, int64_t step) {
+    if (can_inplace_scatter_backward(grad, sizes)) {
+        const auto concrete_sizes = concrete(sizes);
+        const int64_t rank = static_cast<int64_t>(concrete_sizes.size());
+        const int64_t wrapped_dim = dim < 0 ? dim + rank : dim;
+        if (step == 1 && wrapped_dim >= 0 && wrapped_dim < rank) {
+            const int64_t length =
+                concrete_sizes[static_cast<size_t>(wrapped_dim)];
+            int64_t begin = start.value_or(0);
+            int64_t finish = end.value_or(length);
+            if (begin < 0) begin += length;
+            if (finish < 0) finish += length;
+            begin = std::max<int64_t>(0, std::min<int64_t>(begin, length));
+            finish = std::max<int64_t>(0, std::min<int64_t>(finish, length));
+            if (begin == 0 && finish == length) {
+                return grad;
+            }
+        }
+        Tensor out = ops::zeros(concrete_sizes, grad.dtype(), grad.device());
+        out.slice(dim, start, end, step).copy_(grad);
+        return out;
+    }
     return ops::slice_scatter(new_zeros_symint(grad, sizes), grad, dim, start, end, step);
 }
 
 Tensor select_backward_symint(const Tensor& grad, const std::vector<SymInt>& sizes,
                               int64_t dim, int64_t index) {
+    if (can_inplace_scatter_backward(grad, sizes)) {
+        Tensor out = ops::zeros(concrete(sizes), grad.dtype(), grad.device());
+        out.select(dim, index).copy_(grad);
+        return out;
+    }
     return ops::select_scatter(new_zeros_symint(grad, sizes), grad, dim, index);
 }
 
 Tensor diagonal_backward_symint(const Tensor& grad, const std::vector<SymInt>& sizes,
                                 int64_t offset, int64_t dim1, int64_t dim2) {
+    if (can_inplace_scatter_backward(grad, sizes)) {
+        Tensor out = ops::zeros(concrete(sizes), grad.dtype(), grad.device());
+        out.diagonal(offset, dim1, dim2).copy_(grad);
+        return out;
+    }
     return ops::diagonal_scatter(new_zeros_symint(grad, sizes), grad, offset, dim1, dim2);
 }
 

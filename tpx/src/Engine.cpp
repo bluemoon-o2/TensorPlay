@@ -848,17 +848,11 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs)
         }
     }
 
+    // Release saved variables immediately after the node executes and its
+    // outgoing gradients are queued. CUDA storage reuse is protected by the
+    // stream-ordered caching allocator and per-access stream recording.
     if (!task.keep_graph_) {
-#ifdef USE_CUDA
-        if (node_device < 0 && !opt_parent_stream.has_value() &&
-            !task.has_cuda_work_.load(std::memory_order_acquire)) {
-            func->release_variables();
-        } else {
-            task.defer_release(func);
-        }
-#else
         func->release_variables();
-#endif
     }
 
     if (task.task_completed()) {

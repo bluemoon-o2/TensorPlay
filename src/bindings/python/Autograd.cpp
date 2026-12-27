@@ -11,6 +11,7 @@
 #ifdef USE_CUDA
 #include "CUDAGenerator.h"
 #include "CUDARuntime.h"
+#include "backend/cuda/CUDADevice.h"
 #endif
 #include "NodeWrapperCache.h"
 
@@ -428,9 +429,7 @@ std::vector<CheckpointCudaRngState> capture_checkpoint_cuda_rng_states(
     std::vector<CheckpointCudaRngState> states;
 #ifdef USE_CUDA
     if (!enabled) return states;
-    if (tensorplay::cuda::deviceCount() == 0) return states;
     std::set<int> devices;
-    devices.insert(tensorplay::cuda::currentDevice());
     auto collect = [&devices](const Tensor& tensor) {
         if (tensor.defined() && tensor.device().is_cuda() &&
             tensor.device().index() >= 0) {
@@ -439,6 +438,9 @@ std::vector<CheckpointCudaRngState> capture_checkpoint_cuda_rng_states(
     };
     for (const Tensor& tensor : inputs) collect(tensor);
     for (const Tensor& tensor : parameters) collect(tensor);
+    if (devices.empty() || !tensorplay::cuda::isCudaInitialized()) {
+        return states;
+    }
     states.reserve(devices.size());
     for (int device : devices) {
         tensorplay::cuda::CUDAGuard guard(device);
@@ -584,6 +586,7 @@ private:
         std::shared_ptr<void> outer_packed;
         Tensor value;
         bool recomputed = false;
+        bool consumed = false;
     };
 
     struct Operation {
@@ -672,20 +675,13 @@ public:
         }
         const auto token = std::static_pointer_cast<CheckpointSavedToken>(packed);
         const size_t index = token->index;
+        const int64_t gid = tensorplay::tpx::Engine::current_graph_task_id();
 
         bool owner = false;
         for (;;) {
             std::unique_lock<std::mutex> lock(mutex_);
             if (index >= slots_.size()) {
                 throw std::runtime_error("checkpoint saved-value index is invalid");
-            }
-            if (slots_[index].recomputed && slots_[index].value.defined()) {
-                return slots_[index].value;
-            }
-            if (replay_error_) {
-                auto error = replay_error_;
-                lock.unlock();
-                std::rethrow_exception(error);
             }
             if (replaying_) {
                 if (active_replay_frame_ == this) {
@@ -695,14 +691,43 @@ public:
                 replay_cv_.wait(lock, [this] { return !replaying_; });
                 continue;
             }
-            if (replay_started_) {
-                replay_cv_.wait(lock, [this] { return !replaying_; });
-                continue;
+            // Trigger recomputation on the first unpack or whenever a new
+            // backward pass arrives (e.g. a subsequent pass after retain_graph).
+            const bool need_recompute =
+                !replay_started_ ||
+                (gid >= 0 && replay_graph_task_id_ != gid);
+            if (!need_recompute) {
+                if (replay_error_) {
+                    auto error = replay_error_;
+                    lock.unlock();
+                    std::rethrow_exception(error);
+                }
+                if (slots_[index].consumed) {
+                    throw std::runtime_error(
+                        "checkpoint saved value was already unpacked once during "
+                        "this backward pass");
+                }
+                if (slots_[index].recomputed && slots_[index].value.defined()) {
+                    slots_[index].consumed = true;
+                    return std::move(slots_[index].value);
+                }
+                throw std::runtime_error(
+                    "checkpoint replay did not produce the requested saved value");
             }
             replay_started_ = true;
+            replay_graph_task_id_ = gid;
             replaying_ = true;
             phase_ = Phase::Replay;
+            replay_count_ = 0;
             replay_operation_count_ = 0;
+            replay_extra_ = false;
+            stop_requested_ = false;
+            replay_error_ = nullptr;
+            for (auto& slot : slots_) {
+                slot.value = Tensor();
+                slot.recomputed = false;
+                slot.consumed = false;
+            }
             owner = true;
             break;
         }
@@ -731,7 +756,8 @@ public:
             throw std::runtime_error(
                 "checkpoint replay did not produce the requested saved value");
         }
-        return slots_[index].value;
+        slots_[index].consumed = true;
+        return std::move(slots_[index].value);
     }
 
     void finish_forward() {
@@ -1010,9 +1036,13 @@ private:
                 }
                 Tensor replay = saved_inputs_[i].detach();
                 if (saved_inputs_[i].requires_grad()) {
-                    Tensor correction = tensorplay::tpx::ops::sub(
-                        original_inputs_[i], original_inputs_[i].detach());
-                    replay = tensorplay::tpx::ops::add(replay, correction);
+                    if (replay_create_graph_) {
+                        Tensor correction = tensorplay::tpx::ops::sub(
+                            original_inputs_[i], original_inputs_[i].detach());
+                        replay = tensorplay::tpx::ops::add(replay, correction);
+                    } else {
+                        tensorplay::tpx::impl::set_requires_grad(replay, true);
+                    }
                 }
                 replay_inputs.push_back(std::move(replay));
             }
@@ -1083,6 +1113,7 @@ private:
     std::vector<Slot> slots_;
     size_t forward_slot_count_ = 0;
     size_t replay_count_ = 0;
+    int64_t replay_graph_task_id_ = -1;
     bool replay_started_ = false;
     bool replaying_ = false;
     bool replay_extra_ = false;
@@ -1165,13 +1196,7 @@ public:
             const Tensor& saved = saved_inputs_[i];
             Tensor replay = saved.detach();
             if (saved.requires_grad()) {
-                if (create_graph) {
-                    Tensor correction = tensorplay::tpx::ops::sub(
-                        original_inputs_[i], original_inputs_[i].detach());
-                    replay = tensorplay::tpx::ops::add(replay, correction);
-                } else {
-                    tensorplay::tpx::impl::set_requires_grad(replay, true);
-                }
+                tensorplay::tpx::impl::set_requires_grad(replay, true);
             }
             replay_inputs.push_back(std::move(replay));
         }
@@ -1256,43 +1281,23 @@ public:
             return tensorplay::tpx::variable_list(saved_inputs_.size());
         }
 
-        std::vector<Tensor> grad_targets;
-        std::vector<size_t> replay_target_indices;
-        grad_targets.reserve(replay_inputs.size() + grad_parameters_.size());
-        replay_target_indices.reserve(replay_inputs.size());
-        for (size_t i = 0; i < replay_inputs.size(); ++i) {
-            if (!replay_inputs[i].requires_grad()) continue;
-            replay_target_indices.push_back(i);
-            grad_targets.push_back(replay_inputs[i]);
-        }
-        for (const Tensor& parameter : grad_parameters_) {
-            grad_targets.push_back(parameter);
+        // Run backward directly on the replayed outputs so all closed-over
+        // leaf parameters (including those captured by lambdas/closures)
+        // accumulate gradients naturally, then harvest input gradients from
+        // the detached replay leaves.
+        {
+            py::gil_scoped_release release;
+            tensorplay::tpx::backward(
+                backward_outputs, backward_grads,
+                /*retain_graph=*/false, create_graph);
         }
 
-        tensorplay::tpx::variable_list results(
-            saved_inputs_.size() + grad_parameters_.size());
-        if (!grad_targets.empty()) {
-            std::vector<Tensor> captured;
-            {
-                py::gil_scoped_release release;
-                captured = tensorplay::tpx::grad(
-                    backward_outputs, grad_targets, backward_grads,
-                    true, create_graph, true);
-            }
-            for (size_t i = 0; i < replay_target_indices.size(); ++i) {
-                if (i < captured.size()) {
-                    results[replay_target_indices[i]] = captured[i];
-                }
-            }
-            const size_t parameter_offset = replay_target_indices.size();
-            for (size_t i = 0; i < grad_parameters_.size(); ++i) {
-                const size_t captured_index = parameter_offset + i;
-                if (captured_index >= captured.size() ||
-                    !captured[captured_index].defined()) {
-                    continue;
-                }
-                results[saved_inputs_.size() + i] =
-                    captured[captured_index];
+        tensorplay::tpx::variable_list results(saved_inputs_.size());
+        for (size_t i = 0; i < replay_inputs.size(); ++i) {
+            if (!replay_inputs[i].requires_grad()) continue;
+            Tensor g = replay_inputs[i].grad();
+            if (g.defined()) {
+                results[i] = std::move(g);
             }
         }
         return results;
@@ -1304,6 +1309,7 @@ public:
         original_inputs_.clear();
         grad_parameters_.clear();
         cpu_rng_state_ = Tensor();
+        cuda_rng_states_.clear();
         function_.reset();
         args_.reset();
         kwargs_.reset();
@@ -2227,14 +2233,6 @@ void init_autograd(py::module_& m) {
             if (!previous_grad ||
                 (!any_requires_grad && !has_grad_parameters)) {
                 return function(*args, **kwargs);
-            }
-
-            for (const Tensor& parameter : grad_parameters) {
-                auto parameter_edges =
-                    tensorplay::tpx::collect_next_edges(parameter);
-                edges.insert(edges.end(),
-                             std::make_move_iterator(parameter_edges.begin()),
-                             std::make_move_iterator(parameter_edges.end()));
             }
 
             auto contexts = make_checkpoint_contexts(context_fn);
