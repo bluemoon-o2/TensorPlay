@@ -98,10 +98,16 @@ def test_the_border_stays_differentiable():
     source = _t([0.0, 1.0, 3.0, 6.0]).requires_grad_(True)
 
     first = tp.gradient(source, edge_order=2)[0]
-    second = tp.autograd.grad(first.sum(), source, create_graph=True)[0]
+    linear_grad = tp.autograd.grad(first.sum(), source, retain_graph=True)[0]
+    np.testing.assert_allclose(_numpy(linear_grad), [-2.0, 2.0, -2.0, 2.0])
 
-    assert second.grad_fn is not None
-    np.testing.assert_allclose(_numpy(second), [-2.0, 2.0, -2.0, 2.0])
+    # Differentiate a nonlinear function of the second-order border stencil so
+    # the first derivative genuinely depends on ``source`` and carries a live
+    # graph for second-order differentiation.
+    first_grad = tp.autograd.grad((first * first).sum(), source, create_graph=True)[0]
+    assert first_grad.grad_fn is not None
+    second_grad = tp.autograd.grad(first_grad[0], source)[0]
+    np.testing.assert_allclose(_numpy(second_grad), [5.0, -6.0, 1.0, 0.0])
 
 
 # ---- refused forms ---------------------------------------------------------
