@@ -56,9 +56,11 @@ namespace wmma_rocm_detail {
 using f16x16 = _Float16 __attribute__((ext_vector_type(16)));
 using f32x8 = float __attribute__((ext_vector_type(8)));
 
-// CDNA targets have no wave32 WMMA instruction; the mma_sync entry point
-// falls back to the shuffle-evaluated path below on those architectures.
-#if defined(__gfx90a__) || defined(__gfx942__) || defined(__gfx950__)
+// Only RDNA3 (gfx11*) provides the wmma-256b-insts wave32 builtin used below;
+// CDNA (gfx9*) and RDNA4 (gfx12*, which uses 128-bit WMMA fragments) fall back
+// to the warp-shuffle path so the same fragment layout stays valid.
+#if !defined(__gfx1100__) && !defined(__gfx1101__) && !defined(__gfx1102__) && \
+    !defined(__gfx1103__) && !defined(__gfx1150__) && !defined(__gfx1151__)
 #define TP_WMMA_CDNA_FALLBACK 1
 #endif
 

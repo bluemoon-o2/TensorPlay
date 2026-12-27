@@ -356,9 +356,17 @@ static void dlpack_sync_cuda_stream(const Tensor& tensor, std::optional<int64_t>
         tensorplay::cuda::getCurrentCUDAStream(dev_idx).stream();
     cudaStream_t consumer = nullptr;
     if (req == 1) {
+#ifdef USE_ROCM
+        consumer = hipStreamLegacy;
+#else
         consumer = cudaStreamLegacy;
+#endif
     } else if (req == 2) {
+#ifdef USE_ROCM
+        consumer = hipStreamPerThread;
+#else
         consumer = cudaStreamPerThread;
+#endif
     } else if (req > 0) {
         consumer = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(req));
     } else {

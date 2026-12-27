@@ -42,7 +42,7 @@ namespace tensorplay {
 namespace cuda {
 namespace {
 
-#if defined(TP_WARP_SIZE) && TP_WARP_SIZE == 64
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_ROCM)
 constexpr unsigned long long kFp8SubWarpMask = 0xffffffffffffffffull;
 #else
 constexpr unsigned int kFp8SubWarpMask = 0xffffffffu;
