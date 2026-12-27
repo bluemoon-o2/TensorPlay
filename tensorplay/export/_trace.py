@@ -1321,6 +1321,124 @@ def _capture(
     return program
 
 
+def _annotation_mentions_tuple(annotation: Any) -> bool:
+    if annotation is inspect.Parameter.empty or annotation is None:
+        return False
+    if annotation is tuple:
+        return True
+    origin = getattr(annotation, "__origin__", None)
+    if origin is tuple:
+        return True
+    if isinstance(annotation, str):
+        lowered = annotation.strip().lower()
+        return lowered == "tuple" or lowered.startswith("tuple[")
+    return False
+
+
+def _expects_tuple_param(
+    sig: inspect.Signature | None,
+    candidate: tuple[Any, ...],
+    dynamic_shapes: Any,
+) -> bool:
+    if sig is None:
+        return False
+    positional = [
+        p
+        for p in sig.parameters.values()
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    if not positional:
+        return False
+    first = positional[0]
+    if _annotation_mentions_tuple(first.annotation):
+        return True
+    if isinstance(dynamic_shapes, Mapping) and first.name in dynamic_shapes:
+        spec = dynamic_shapes[first.name]
+        if (
+            isinstance(spec, tuple)
+            and len(spec) == len(candidate)
+            and any(isinstance(item, (dict, list, tuple)) for item in spec)
+        ):
+            return True
+    return False
+
+
+def _normalize_export_call_args(
+    model: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+    dynamic_shapes: Any = None,
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """Unpack tuple-wrapped example inputs while preserving unpacked ``*args`` calls.
+
+    Supports ``export(model, x, y, ...)``, ``export(model, (x, y))``, and
+    ``export(model, (x,), {"k": v})`` (or ``kwargs={"k": v}``) without breaking
+    callables whose own signature takes a single tuple argument.
+    """
+    kw = dict(kwargs)
+    target = model.forward if callable(getattr(model, "forward", None)) else model
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        sig = None
+
+    # Support explicit `kwargs={...}` keyword argument when `target` does not
+    # itself declare a `kwargs` parameter.
+    if (
+        "kwargs" in kw
+        and len(kw) == 1
+        and (kw["kwargs"] is None or isinstance(kw["kwargs"], Mapping))
+        and (sig is None or "kwargs" not in sig.parameters)
+    ):
+        nested_kw = kw.pop("kwargs")
+        if nested_kw is not None:
+            kw = dict(nested_kw)
+
+    if not args:
+        return args, kw
+
+    def _can_bind(pos: tuple[Any, ...], kw_map: Mapping[str, Any]) -> bool:
+        if sig is None:
+            return True
+        try:
+            sig.bind(*pos, **kw_map)
+            return True
+        except TypeError:
+            return False
+
+    # Pattern 1: export(model, args_tuple, kwargs_dict)
+    if (
+        len(args) == 2
+        and isinstance(args[0], tuple)
+        and isinstance(args[1], Mapping)
+        and not kw
+    ):
+        cand_args, cand_kw = args[0], dict(args[1])
+        if all(isinstance(k, str) for k in cand_kw) and _can_bind(cand_args, cand_kw):
+            if not _can_bind(args, {}):
+                return cand_args, cand_kw
+            if sig is not None and cand_kw and all(k in sig.parameters for k in cand_kw):
+                return cand_args, cand_kw
+
+    # Pattern 2: export(model, args_tuple, **kwargs)
+    if len(args) == 1 and isinstance(args[0], tuple):
+        candidate = args[0]
+        can_bind_unpacked = _can_bind(candidate, kw)
+        can_bind_packed = _can_bind(args, kw)
+        if can_bind_unpacked and not can_bind_packed:
+            return candidate, kw
+        if can_bind_unpacked and can_bind_packed:
+            if _expects_tuple_param(sig, candidate, dynamic_shapes):
+                return args, kw
+            return candidate, kw
+
+    return args, kw
+
+
 def export(
     model: Callable[..., Any],
     *args: Any,
@@ -1333,7 +1451,10 @@ def export(
 
     Args:
         model: an ``nn.Module`` or plain callable; child modules are inlined.
-        args/kwargs: example inputs binding argument defaults.
+        args/kwargs: example inputs binding argument defaults, either passed
+            directly as positional arguments ``export(model, x, y)`` or packed
+            in an example-args tuple ``export(model, (x, y))`` (optionally
+            followed by a keyword-arguments mapping).
         dynamic_shapes: dimension specification per argument (dict, sequence,
             :class:`ShapesCollection`, or :class:`AdditionalInputs`).
         strict: select the frame-level capture when the program's Python
@@ -1358,7 +1479,10 @@ def export(
                 f"preserve_module_call_signature paths {sorted(unknown)} do not "
                 f"exist on the model; known: {sorted(known)}"
             )
-    program = _capture(model, args, kwargs, dynamic_shapes, strict=strict)
+    norm_args, norm_kwargs = _normalize_export_call_args(
+        model, args, kwargs, dynamic_shapes=dynamic_shapes
+    )
+    program = _capture(model, norm_args, norm_kwargs, dynamic_shapes, strict=strict)
     if preserve_module_call_signature:
         existing = {entry.fqn for entry in program.module_call_graph}
         program.module_call_graph.extend(

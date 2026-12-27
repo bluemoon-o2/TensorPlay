@@ -2736,25 +2736,52 @@ def _rms_norm_impl(
     A training call reads the same kernel through the fused entry, which
     reports the row statistic its backward reads; the composite above answers
     the backends that carry no fused backward."""
+    norm_shape = (
+        list(normalized_shape)
+        if isinstance(normalized_shape, (list, tuple))
+        else [int(normalized_shape)]
+    )
+    eps_val = float(eps) if eps is not None else None
+    compiler = getattr(tensorplay, "compiler", None)
+    if compiler is not None and compiler.is_exporting():
+        return tensorplay._C.rms_norm(input, norm_shape, weight, eps_val)
+
+    from tensorplay.graph.proxy import Proxy
+
+    def _concrete_requires_grad(value) -> bool:
+        if value is None:
+            return False
+        if isinstance(value, Proxy):
+            sample = value._sample()
+            return bool(getattr(sample, "requires_grad", False)) if sample is not None else False
+        return bool(getattr(value, "requires_grad", False))
+
+    def _concrete_device_type(value) -> Optional[str]:
+        if isinstance(value, Proxy):
+            sample = value._sample()
+            dev = getattr(sample, "device", None) if sample is not None else None
+            return getattr(dev, "type", None)
+        dev = getattr(value, "device", None)
+        return getattr(dev, "type", None)
+
     needs_grad = tensorplay.is_grad_enabled() and (
-        input.requires_grad
-        or (weight is not None and getattr(weight, "requires_grad", False))
+        _concrete_requires_grad(input) or _concrete_requires_grad(weight)
     )
     if needs_grad:
-        if input.device.type in _FUSED_RMS_NORM_DEVICES:
+        if _concrete_device_type(input) in _FUSED_RMS_NORM_DEVICES:
             output, _ = tensorplay._C._fused_rms_norm(
                 input,
-                list(normalized_shape) if isinstance(normalized_shape, (list, tuple)) else [int(normalized_shape)],
+                norm_shape,
                 weight,
-                float(eps) if eps is not None else None,
+                eps_val,
             )
             return output
         return _rms_norm_composite(input, normalized_shape, weight, eps)
     return tensorplay._C.rms_norm(
         input,
-        list(normalized_shape) if isinstance(normalized_shape, (list, tuple)) else [int(normalized_shape)],
+        norm_shape,
         weight,
-        float(eps) if eps is not None else None,
+        eps_val,
     )
 
 
