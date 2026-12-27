@@ -318,13 +318,16 @@ def _has_autograd(f: NativeFunction, derivatives: dict[str, OpDerivatives]) -> b
     )
 
 
-def _emit_requires_grad_detection(lines, f, skip=frozenset()):
-    """Whether any input the derivatives cover wants a gradient; arguments
-    in ``skip`` (declared non-differentiable) never make the output require
-    one."""
+def _emit_requires_grad_detection(lines, f, skip=frozenset(), only=None):
+    """Whether any differentiable input wants a gradient; arguments in
+    ``skip`` (declared non-differentiable) or outside ``only`` (when the
+    operator specifies explicit backward formulas) never make the output
+    require one."""
     checks = []
     for a in f.args:
         if a.name in skip:
+            continue
+        if only is not None and a.name not in only:
             continue
         t = a.type
         if t.is_tensor_like and not t.is_list and not t.is_opt:
@@ -1107,8 +1110,17 @@ def generate_tpx_ops_cpp_shards(funcs: list[NativeFunction], *,
         # ---- gradient bookkeeping -----------------------------------------
         if has_ag or _is_list_view:
             _dv_nd = derivatives.get(f.func_name)
-            _emit_requires_grad_detection(
-                lines, f, _dv_nd.non_differentiable_args if _dv_nd is not None else frozenset())
+            _skip = (
+                _dv_nd.non_differentiable_args
+                if _dv_nd is not None
+                else frozenset()
+            )
+            _only = (
+                frozenset(_dv_nd.formulas)
+                if (_dv_nd is not None and _dv_nd.formulas)
+                else None
+            )
+            _emit_requires_grad_detection(lines, f, _skip, _only)
             _emit_leaf_checks(lines, f)
             # In-place ops whose derivative references `self` must evaluate
             # the slope at the PRE-mutation value -- overloaded spellings
@@ -1320,8 +1332,10 @@ def generate_tpx_ops_cpp_shards(funcs: list[NativeFunction], *,
             if any(a.name == 'requires_grad' for a in f.args):
                 lines.append('    tensorplay::tpx::impl::set_requires_grad(result, requires_grad);')
             if has_ag and not _non_diff:
-                lines.append('    if (requires_grad) tensorplay::tpx::impl::set_requires_grad(result, true);')
-                lines.append('    if (requires_grad && result.defined()) {')
+                lines.append(
+                    '    if (requires_grad && result.defined() '
+                    '&& tensorplay::isFloatingOrComplexType(result.dtype())) {')
+                lines.append('        tensorplay::tpx::impl::set_requires_grad(result, true);')
                 lines.append('        tensorplay::tpx::impl::set_grad_fn(result, grad_fn);')
                 lines.append('    }')
             if _defer_fw:

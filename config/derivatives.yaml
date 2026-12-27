@@ -2203,6 +2203,7 @@
 
 - name: expand_as(Tensor self, Tensor other) -> Tensor
   self: sum_to_symint(grad, self.sym_sizes())
+  other: non_differentiable
   result: auto_linear
 
 - name: repeat(Tensor self, int[] repeats) -> Tensor
@@ -2867,6 +2868,9 @@
 - name: _sparse_coo_tensor_with_dims_and_tensors(int sparse_dim, int dense_dim, SymInt[] size, Tensor indices, Tensor values, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=False, bool? is_coalesced=None) -> Tensor
   indices: non_differentiable
   values: sparse_coo_values_backward(grad, result)
+
+- name: _coalesce(Tensor self) -> Tensor
+  self: grad
 
 # ---------------------------------------------------------------------------
 # Jagged / padded dense conversions are mutual adjoints.
