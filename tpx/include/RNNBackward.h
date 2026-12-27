@@ -11,6 +11,9 @@
 #include "SavedVariable.h"
 #include "GradMode.h"
 #include "RNNCpuKernels.h"
+#ifdef USE_CUDA
+#include "RNNCudaKernels.h"
+#endif
 #include "RNNOneDNN.h"
 #include "tensorplay/ops/TPXOpsGenerated.h"
 
@@ -192,7 +195,8 @@ rnn_backward_impl(int kind, const Tensor& grad_y_in, const Tensor& grad_hy_in,
                   const Tensor& grad_cy_in, const Tensor& input,
                   const std::vector<Tensor>& hx,
                   const std::vector<Tensor>& params, bool has_biases,
-                  int64_t num_layers, bool bidirectional, bool batch_first) {
+                  int64_t num_layers, bool bidirectional, bool batch_first,
+                  double dropout_p = 0.0, bool training = false) {
     using namespace rnn_bwd_detail;
     Tensor x0 = batch_first ? ensure_contiguous_op(ops::transpose(input, 0, 1))
                             : ensure_contiguous_op(input);
@@ -240,6 +244,18 @@ rnn_backward_impl(int kind, const Tensor& grad_y_in, const Tensor& grad_hy_in,
                                                input, hx, params, has_biases,
                                                num_layers, bidirectional,
                                                batch_first))
+            return *r;
+    }
+#endif
+
+#ifdef USE_CUDA
+    // CUDA fused cuDNN RNN backward (LSTM / GRU / RNN_TANH / RNN_RELU) when
+    // not recording higher-order graphs and inter-layer dropout is inactive.
+    if (input.device().is_cuda() && !GradMode::is_enabled() &&
+        (dropout_p == 0.0 || !training || num_layers <= 1)) {
+        if (auto r = ::tensorplay::cuda::rnn::cudnn_rnn_backward(
+                kind, grad_y_in, grad_hy_in, grad_cy_in, input, hx, params,
+                has_biases, num_layers, bidirectional, batch_first))
             return *r;
     }
 #endif
@@ -453,7 +469,8 @@ public:
         }
         auto [gx, ghx, gparams] = rnn_backward_impl(
             kind_, grad_y, grad_hy, grad_cy, input, hx, params,
-            has_biases_, num_layers_, bidirectional_, batch_first_);
+            has_biases_, num_layers_, bidirectional_, batch_first_,
+            dropout_p_, training_);
         variable_list grads;
         grads.reserve(1 + hx_.size() + params_.size());
         grads.push_back(std::move(gx));

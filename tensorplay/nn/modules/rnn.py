@@ -193,6 +193,46 @@ def _can_use_native_cpu_lstm(
     return all(_is_eager_tensor(w) for w in flat_weights)
 
 
+def _can_use_native_cuda_rnn(
+    input,
+    hiddens,
+    flat_weights,
+    num_layers: int,
+    dropout_p: float,
+    train: bool,
+    batch_first: bool,
+    has_projections: bool = False,
+) -> bool:
+    """Check whether native CUDA cuDNN-backed sequence RNN kernels are eligible."""
+    if has_projections:
+        return False
+    # Keep active dispatch modes (such as FlopCounterMode) on the decomposed
+    # matmul/linear path so mode hooks observe individual op dispatches.
+    len_modes = getattr(getattr(tp, "_C", None), "_len_dispatch_mode", None)
+    if callable(len_modes) and len_modes() > 0:
+        return False
+    try:
+        from tensorplay.utils._dispatch import is_in_tensorplay_dispatch_mode
+
+        if is_in_tensorplay_dispatch_mode():
+            return False
+    except Exception:
+        pass
+    if dropout_p != 0.0 and train and num_layers > 1:
+        return False
+    if not _is_cuda_tensor(input):
+        return False
+    if input.dtype not in (tp.float32, tp.float16, tp.bfloat16, tp.float64):
+        return False
+    seq_len = input.size(1) if batch_first else input.size(0)
+    batch_size = input.size(0) if batch_first else input.size(1)
+    if seq_len <= 0 or batch_size <= 0:
+        return False
+    if not all(_is_cuda_tensor(h) for h in hiddens):
+        return False
+    return all(w is not None and _is_cuda_tensor(w) for w in flat_weights)
+
+
 def _layer_scan(step_inputs, hidden, params, cell, pre_compute_input):
     w_ih, w_hh, b_ih, b_hh, w_hr = params
     if pre_compute_input:
@@ -699,6 +739,45 @@ def _one_hidden_rnn(cell, input, hx, flat_weights, has_biases, num_layers,
                     dropout_p, train, bidirectional, batch_first):
     input, [hx], flat_weights = _autocast_rnn_tensors(input, [hx], flat_weights)
     _check_attributes(input, flat_weights, [hx])
+    if _can_use_native_cuda_rnn(
+        input, [hx], flat_weights, num_layers, dropout_p, train, batch_first
+    ):
+        if cell is _gru_cell:
+            return tp.gru(
+                input,
+                [hx],
+                list(flat_weights),
+                has_biases,
+                num_layers,
+                float(dropout_p),
+                bool(train),
+                bool(bidirectional),
+                bool(batch_first),
+            )
+        if cell is _rnn_tanh_cell:
+            return tp.rnn_tanh(
+                input,
+                [hx],
+                list(flat_weights),
+                has_biases,
+                num_layers,
+                float(dropout_p),
+                bool(train),
+                bool(bidirectional),
+                bool(batch_first),
+            )
+        if cell is _rnn_relu_cell:
+            return tp.rnn_relu(
+                input,
+                [hx],
+                list(flat_weights),
+                has_biases,
+                num_layers,
+                float(dropout_p),
+                bool(train),
+                bool(bidirectional),
+                bool(batch_first),
+            )
     input = input.transpose(0, 1) if batch_first else input
     params = _gather_params(flat_weights, has_biases)
     pre_compute_input = True
@@ -864,6 +943,15 @@ def _lstm(input, hx, flat_weights, has_biases, num_layers, dropout_p, train,
         train,
         batch_first,
         has_projections,
+    ) or _can_use_native_cuda_rnn(
+        input,
+        hx,
+        flat_weights,
+        num_layers,
+        dropout_p,
+        train,
+        batch_first,
+        has_projections=has_projections,
     ):
         return tp.lstm(
             input,

@@ -4,11 +4,22 @@
 
 #include "RNNCudaKernels.h"
 
+#include "Context.h"
 #include "CUDAContext.h"
 #include "CUDARuntime.h"
+#include "Dispatcher.h"
 #include "Exception.h"
 #include "GradMode.h"
+#include "InferenceMode.h"
+#include "TensorImpl.h"
+#ifdef USE_CUDNN
+#include <cudnn.h>
+#endif
 #include <cuda_runtime.h>
+#include <array>
+#include <cstring>
+#include <deque>
+#include <unordered_map>
 #include <vector>
 #include "tensorplay/ops/TensorRedispatchGenerated.h"
 #include "CudaDispatchHelpers.cuh"
@@ -427,6 +438,989 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> fused_gru_cell_backward(
     return {grad_ig, grad_hg, grad_hx, zero, zero};
 }
 
+// ---------------------------------------------------------------------------
+// cuDNN v8/v9 fused sequence-level RNN forward & backward
+// ---------------------------------------------------------------------------
+#if defined(USE_CUDNN) && !defined(USE_ROCM) && defined(CUDNN_VERSION) && (CUDNN_VERSION >= 8000)
+
+namespace {
+
+struct RnnNoGradGuard {
+    RnnNoGradGuard() : prev_(GradMode::is_enabled()) { GradMode::set_enabled(false); }
+    ~RnnNoGradGuard() { GradMode::set_enabled(prev_); }
+    bool prev_;
+};
+
+int rnn_device_sm_major(int dev_idx) {
+    static std::array<int, 16> cached{};
+    if (dev_idx >= 0 && dev_idx < 16 && cached[static_cast<size_t>(dev_idx)] > 0) {
+        return cached[static_cast<size_t>(dev_idx)];
+    }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev_idx) != cudaSuccess) return 0;
+    if (dev_idx >= 0 && dev_idx < 16) {
+        cached[static_cast<size_t>(dev_idx)] = prop.major;
+    }
+    return prop.major;
+}
+
+bool cudnn_rnn_dtypes(DType dt, int dev_idx, cudnnDataType_t& data_dt,
+                      cudnnDataType_t& math_prec) {
+    switch (dt) {
+        case DType::Float32:
+            data_dt = CUDNN_DATA_FLOAT;
+            math_prec = CUDNN_DATA_FLOAT;
+            return true;
+        case DType::Float16:
+            data_dt = CUDNN_DATA_HALF;
+            math_prec = CUDNN_DATA_FLOAT;
+            return true;
+        case DType::Float64:
+            data_dt = CUDNN_DATA_DOUBLE;
+            math_prec = CUDNN_DATA_DOUBLE;
+            return true;
+#if CUDNN_VERSION >= 91300
+        case DType::BFloat16:
+            if (rnn_device_sm_major(dev_idx) >= 8) {
+                data_dt = CUDNN_DATA_BFLOAT16;
+                math_prec = CUDNN_DATA_FLOAT;
+                return true;
+            }
+            return false;
+#endif
+        default:
+            return false;
+    }
+}
+
+cudnnRNNMode_t cudnn_mode_for_kind(int kind) {
+    switch (kind) {
+        case 0: return CUDNN_LSTM;
+        case 1: return CUDNN_GRU;
+        case 2: return CUDNN_RNN_TANH;
+        case 3: return CUDNN_RNN_RELU;
+        default: return CUDNN_LSTM;
+    }
+}
+
+int cudnn_num_lin_layers(int kind) {
+    if (kind == 0) return 8;
+    if (kind == 1) return 6;
+    return 2;
+}
+
+cudnnRNNAlgo_t cudnn_preferred_algo(int kind, DType dt, int64_t H, int dev_idx) {
+    if (dt != DType::Float64 && rnn_device_sm_major(dev_idx) >= 6) {
+        if ((kind <= 1 && H <= 128) || (kind >= 2 && H <= 256)) {
+            return CUDNN_RNN_ALGO_PERSIST_STATIC_SMALL_H;
+        }
+    }
+    return CUDNN_RNN_ALGO_STANDARD;
+}
+
+struct RnnPlanKey {
+    int dev_idx;
+    int kind;
+    int64_t input_size;
+    int64_t hidden_size;
+    int64_t num_layers;
+    bool bidirectional;
+    int dtype;
+    bool allow_tf32;
+    int algo;
+
+    bool operator==(const RnnPlanKey& o) const {
+        return dev_idx == o.dev_idx && kind == o.kind &&
+               input_size == o.input_size && hidden_size == o.hidden_size &&
+               num_layers == o.num_layers && bidirectional == o.bidirectional &&
+               dtype == o.dtype && allow_tf32 == o.allow_tf32 && algo == o.algo;
+    }
+};
+
+struct RnnPlanKeyHash {
+    size_t operator()(const RnnPlanKey& k) const {
+        size_t h = static_cast<size_t>(k.dev_idx);
+        auto mix = [&](size_t v) {
+            h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        };
+        mix(static_cast<size_t>(k.kind));
+        mix(static_cast<size_t>(k.input_size));
+        mix(static_cast<size_t>(k.hidden_size));
+        mix(static_cast<size_t>(k.num_layers));
+        mix(static_cast<size_t>(k.bidirectional));
+        mix(static_cast<size_t>(k.dtype));
+        mix(static_cast<size_t>(k.allow_tf32));
+        mix(static_cast<size_t>(k.algo));
+        return h;
+    }
+};
+
+struct ParamSlice {
+    size_t offset_bytes = 0;
+    size_t num_bytes = 0;
+};
+
+struct ParamGroupLayout {
+    std::vector<ParamSlice> slices;
+    bool contiguous = false;
+    size_t total_offset = 0;
+    size_t total_bytes = 0;
+};
+
+struct LayerLayout {
+    ParamGroupLayout w_ih;
+    ParamGroupLayout w_hh;
+    ParamGroupLayout b_ih;
+    ParamGroupLayout b_hh;
+};
+
+struct CudnnRnnPlan {
+    cudnnDropoutDescriptor_t drop_desc = nullptr;
+    cudnnRNNDescriptor_t rnn_desc = nullptr;
+    size_t weight_space_size = 0;
+    cudnnDataType_t data_dt = CUDNN_DATA_FLOAT;
+    std::vector<LayerLayout> layers;
+};
+
+void finalize_group(ParamGroupLayout& g) {
+    g.total_bytes = 0;
+    if (g.slices.empty()) {
+        g.contiguous = false;
+        g.total_offset = 0;
+        return;
+    }
+    g.total_offset = g.slices[0].offset_bytes;
+    g.contiguous = true;
+    size_t expected = g.total_offset;
+    for (const auto& s : g.slices) {
+        if (s.offset_bytes != expected) {
+            g.contiguous = false;
+        }
+        expected = s.offset_bytes + s.num_bytes;
+        g.total_bytes += s.num_bytes;
+    }
+}
+
+const CudnnRnnPlan* get_or_build_rnn_plan(
+    cudnnHandle_t handle, const RnnPlanKey& key, const Device& device,
+    DType dt) {
+    // Heap-allocated thread-local map so descriptors are never destroyed after
+    // CUDA driver shutdown at process teardown.
+    static thread_local auto* plans =
+        new std::unordered_map<RnnPlanKey, CudnnRnnPlan, RnnPlanKeyHash>();
+    auto it = plans->find(key);
+    if (it != plans->end()) {
+        return &it->second;
+    }
+    if (plans->size() >= 128) {
+        auto victim = plans->begin();
+        if (victim->second.rnn_desc) cudnnDestroyRNNDescriptor(victim->second.rnn_desc);
+        if (victim->second.drop_desc) cudnnDestroyDropoutDescriptor(victim->second.drop_desc);
+        plans->erase(victim);
+    }
+
+    cudnnDataType_t data_dt{}, math_prec{};
+    if (!cudnn_rnn_dtypes(dt, key.dev_idx, data_dt, math_prec)) {
+        return nullptr;
+    }
+
+    CudnnRnnPlan plan;
+    plan.data_dt = data_dt;
+    auto cleanup = [&]() {
+        if (plan.rnn_desc) cudnnDestroyRNNDescriptor(plan.rnn_desc);
+        if (plan.drop_desc) cudnnDestroyDropoutDescriptor(plan.drop_desc);
+        plan.rnn_desc = nullptr;
+        plan.drop_desc = nullptr;
+    };
+
+    if (cudnnCreateDropoutDescriptor(&plan.drop_desc) != CUDNN_STATUS_SUCCESS ||
+        cudnnSetDropoutDescriptor(plan.drop_desc, handle, 0.0f, nullptr, 0, 0) != CUDNN_STATUS_SUCCESS ||
+        cudnnCreateRNNDescriptor(&plan.rnn_desc) != CUDNN_STATUS_SUCCESS) {
+        cleanup();
+        return nullptr;
+    }
+
+    cudnnMathType_t math_type = CUDNN_DEFAULT_MATH;
+    if (rnn_device_sm_major(key.dev_idx) >= 7) {
+        if (data_dt == CUDNN_DATA_HALF ||
+#if CUDNN_VERSION >= 91300
+            data_dt == CUDNN_DATA_BFLOAT16 ||
+#endif
+            false) {
+            math_type = CUDNN_TENSOR_OP_MATH;
+        } else if (data_dt == CUDNN_DATA_FLOAT && !key.allow_tf32) {
+            math_type = CUDNN_FMA_MATH;
+        }
+    }
+
+    cudnnStatus_t st = cudnnSetRNNDescriptor_v8(
+        plan.rnn_desc,
+        static_cast<cudnnRNNAlgo_t>(key.algo),
+        cudnn_mode_for_kind(key.kind),
+        CUDNN_RNN_DOUBLE_BIAS,
+        key.bidirectional ? CUDNN_BIDIRECTIONAL : CUDNN_UNIDIRECTIONAL,
+        CUDNN_LINEAR_INPUT,
+        data_dt,
+        math_prec,
+        math_type,
+        static_cast<int32_t>(key.input_size),
+        static_cast<int32_t>(key.hidden_size),
+        static_cast<int32_t>(key.hidden_size),
+        static_cast<int32_t>(key.num_layers),
+        plan.drop_desc,
+        CUDNN_RNN_PADDED_IO_ENABLED);
+    if (st != CUDNN_STATUS_SUCCESS) {
+        cleanup();
+        return nullptr;
+    }
+
+    if (cudnnGetRNNWeightSpaceSize(handle, plan.rnn_desc, &plan.weight_space_size) !=
+            CUDNN_STATUS_SUCCESS ||
+        plan.weight_space_size == 0) {
+        cleanup();
+        return nullptr;
+    }
+
+    Tensor probe = Tensor::empty(
+        {static_cast<int64_t>(plan.weight_space_size)}, DType::UInt8, device);
+    const char* base = reinterpret_cast<const char*>(probe.data_ptr());
+    const size_t elem_size = elementSize(dt);
+    const int num_lin = cudnn_num_lin_layers(key.kind);
+    const int half = num_lin / 2;
+    const int64_t total_layers = key.num_layers * (key.bidirectional ? 2 : 1);
+    plan.layers.resize(static_cast<size_t>(total_layers));
+
+    cudnnTensorDescriptor_t m_desc = nullptr;
+    cudnnTensorDescriptor_t b_desc = nullptr;
+    if (cudnnCreateTensorDescriptor(&m_desc) != CUDNN_STATUS_SUCCESS ||
+        cudnnCreateTensorDescriptor(&b_desc) != CUDNN_STATUS_SUCCESS) {
+        if (m_desc) cudnnDestroyTensorDescriptor(m_desc);
+        if (b_desc) cudnnDestroyTensorDescriptor(b_desc);
+        cleanup();
+        return nullptr;
+    }
+
+    auto desc_numel = [](cudnnTensorDescriptor_t td) -> size_t {
+        cudnnDataType_t qdt{};
+        int nb = 0;
+        int dims[5] = {1, 1, 1, 1, 1};
+        int strides[5] = {1, 1, 1, 1, 1};
+        if (cudnnGetTensorNdDescriptor(td, 5, &qdt, &nb, dims, strides) !=
+            CUDNN_STATUS_SUCCESS) {
+            return 0;
+        }
+        size_t total = 1;
+        for (int i = 0; i < nb; ++i) total *= static_cast<size_t>(dims[i]);
+        return total;
+    };
+
+    bool ok = true;
+    for (int64_t pl = 0; pl < total_layers && ok; ++pl) {
+        LayerLayout& ll = plan.layers[static_cast<size_t>(pl)];
+        for (int lid = 0; lid < num_lin && ok; ++lid) {
+            void* m_addr = nullptr;
+            void* b_addr = nullptr;
+            if (cudnnGetRNNWeightParams(
+                    handle, plan.rnn_desc, static_cast<int32_t>(pl),
+                    plan.weight_space_size, probe.data_ptr(), lid,
+                    m_desc, &m_addr, b_desc, &b_addr) != CUDNN_STATUS_SUCCESS) {
+                ok = false;
+                break;
+            }
+            const size_t m_bytes = desc_numel(m_desc) * elem_size;
+            const size_t b_bytes = desc_numel(b_desc) * elem_size;
+            if (!m_addr || m_bytes == 0 || !b_addr || b_bytes == 0) {
+                ok = false;
+                break;
+            }
+            ParamSlice ms{
+                static_cast<size_t>(reinterpret_cast<const char*>(m_addr) - base),
+                m_bytes};
+            ParamSlice bs{
+                static_cast<size_t>(reinterpret_cast<const char*>(b_addr) - base),
+                b_bytes};
+            if (lid < half) {
+                ll.w_ih.slices.push_back(ms);
+                ll.b_ih.slices.push_back(bs);
+            } else {
+                ll.w_hh.slices.push_back(ms);
+                ll.b_hh.slices.push_back(bs);
+            }
+        }
+        finalize_group(ll.w_ih);
+        finalize_group(ll.w_hh);
+        finalize_group(ll.b_ih);
+        finalize_group(ll.b_hh);
+    }
+
+    cudnnDestroyTensorDescriptor(m_desc);
+    cudnnDestroyTensorDescriptor(b_desc);
+    if (!ok) {
+        cleanup();
+        return nullptr;
+    }
+
+    auto [inserted, _] = plans->emplace(key, std::move(plan));
+    return &inserted->second;
+}
+
+struct TensorTag {
+    weak_intrusive_ptr<TensorImpl> weak_impl;
+    const TensorImpl* raw_impl = nullptr;
+    const void* data_ptr = nullptr;
+    uint32_t version = 0;
+
+    static TensorTag from(const Tensor& t) {
+        TensorTag tag;
+        if (t.defined()) {
+            tag.weak_impl = weak_intrusive_ptr<TensorImpl>(t.impl());
+            tag.raw_impl = t.unsafeGetTensorImpl().get();
+            tag.data_ptr = t.data_ptr();
+            tag.version = tag.raw_impl->version();
+        }
+        return tag;
+    }
+
+    bool expired() const {
+        return raw_impl != nullptr && weak_impl.expired();
+    }
+
+    bool matches(const Tensor& t) const {
+        if (!t.defined()) return raw_impl == nullptr;
+        if (raw_impl == nullptr || weak_impl.expired()) return false;
+        const TensorImpl* cur = t.unsafeGetTensorImpl().get();
+        return cur == raw_impl && t.data_ptr() == data_ptr &&
+               cur->version() == version;
+    }
+};
+
+struct PackedWeightEntry {
+    RnnPlanKey key;
+    bool has_biases = false;
+    std::vector<TensorTag> param_tags;
+    Tensor weight_buf;
+};
+
+bool copy_param_into_buf(const Tensor& param_in, const ParamGroupLayout& grp,
+                         uint8_t* dst_base, cudaStream_t stream) {
+    Tensor p = param_in.is_contiguous() ? param_in : param_in.contiguous();
+    const size_t total_bytes =
+        static_cast<size_t>(p.numel()) * static_cast<size_t>(p.itemsize());
+    if (total_bytes != grp.total_bytes) return false;
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(p.data_ptr());
+    if (grp.contiguous) {
+        return cudaMemcpyAsync(dst_base + grp.total_offset, src, total_bytes,
+                               cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+    }
+    size_t src_off = 0;
+    for (const auto& s : grp.slices) {
+        if (cudaMemcpyAsync(dst_base + s.offset_bytes, src + src_off, s.num_bytes,
+                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+            return false;
+        }
+        src_off += s.num_bytes;
+    }
+    return true;
+}
+
+bool copy_param_from_buf(const uint8_t* src_base, const ParamGroupLayout& grp,
+                         Tensor& dst_param, cudaStream_t stream) {
+    const size_t total_bytes =
+        static_cast<size_t>(dst_param.numel()) * static_cast<size_t>(dst_param.itemsize());
+    if (total_bytes != grp.total_bytes) return false;
+    uint8_t* dst = reinterpret_cast<uint8_t*>(dst_param.data_ptr());
+    if (grp.contiguous) {
+        return cudaMemcpyAsync(dst, src_base + grp.total_offset, total_bytes,
+                               cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+    }
+    size_t dst_off = 0;
+    for (const auto& s : grp.slices) {
+        if (cudaMemcpyAsync(dst + dst_off, src_base + s.offset_bytes, s.num_bytes,
+                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+            return false;
+        }
+        dst_off += s.num_bytes;
+    }
+    return true;
+}
+
+std::optional<Tensor> pack_cudnn_weights(
+    const CudnnRnnPlan* plan, const RnnPlanKey& key,
+    const std::vector<Tensor>& params, bool has_biases,
+    const Device& device, cudaStream_t stream) {
+    static thread_local std::deque<PackedWeightEntry> wcache;
+    for (auto it = wcache.rbegin(); it != wcache.rend(); ++it) {
+        if (it->key == key && it->has_biases == has_biases &&
+            it->param_tags.size() == params.size()) {
+            bool all_match = true;
+            for (size_t i = 0; i < params.size(); ++i) {
+                if (!it->param_tags[i].matches(params[i])) {
+                    all_match = false;
+                    break;
+                }
+            }
+            if (all_match) {
+                return it->weight_buf;
+            }
+        }
+    }
+
+    Tensor weight_buf = Tensor::zeros(
+        {static_cast<int64_t>(plan->weight_space_size)}, DType::UInt8, device);
+    uint8_t* base = reinterpret_cast<uint8_t*>(weight_buf.data_ptr());
+    const size_t stride = has_biases ? 4 : 2;
+    if (params.size() != plan->layers.size() * stride) {
+        return std::nullopt;
+    }
+    for (size_t pl = 0; pl < plan->layers.size(); ++pl) {
+        const LayerLayout& ll = plan->layers[pl];
+        const size_t base_i = pl * stride;
+        if (!copy_param_into_buf(params[base_i], ll.w_ih, base, stream) ||
+            !copy_param_into_buf(params[base_i + 1], ll.w_hh, base, stream)) {
+            return std::nullopt;
+        }
+        if (has_biases) {
+            const Tensor& b_ih = params[base_i + 2];
+            const Tensor& b_hh = params[base_i + 3];
+            if (b_ih.defined() && b_ih.numel() > 0 &&
+                !copy_param_into_buf(b_ih, ll.b_ih, base, stream)) {
+                return std::nullopt;
+            }
+            if (b_hh.defined() && b_hh.numel() > 0 &&
+                !copy_param_into_buf(b_hh, ll.b_hh, base, stream)) {
+                return std::nullopt;
+            }
+        }
+    }
+
+    PackedWeightEntry entry;
+    entry.key = key;
+    entry.has_biases = has_biases;
+    entry.param_tags.reserve(params.size());
+    for (const auto& p : params) entry.param_tags.push_back(TensorTag::from(p));
+    entry.weight_buf = weight_buf;
+    for (auto it = wcache.begin(); it != wcache.end();) {
+        bool dead = false;
+        for (const auto& tag : it->param_tags) {
+            if (tag.expired()) {
+                dead = true;
+                break;
+            }
+        }
+        it = dead ? wcache.erase(it) : std::next(it);
+    }
+    if (wcache.size() >= 16) wcache.pop_front();
+    wcache.push_back(std::move(entry));
+    return weight_buf;
+}
+
+struct RnnIoDescs {
+    cudnnRNNDataDescriptor_t x_desc = nullptr;
+    cudnnRNNDataDescriptor_t y_desc = nullptr;
+    cudnnTensorDescriptor_t h_desc = nullptr;
+    cudnnTensorDescriptor_t c_desc = nullptr;
+
+    ~RnnIoDescs() {
+        if (x_desc) cudnnDestroyRNNDataDescriptor(x_desc);
+        if (y_desc) cudnnDestroyRNNDataDescriptor(y_desc);
+        if (h_desc) cudnnDestroyTensorDescriptor(h_desc);
+        if (c_desc) cudnnDestroyTensorDescriptor(c_desc);
+    }
+
+    bool init(cudnnDataType_t dt, int64_t T, int64_t N, int64_t F,
+              int64_t H, int64_t L, int64_t dirs, bool is_lstm) {
+        std::vector<int> seq_lens(static_cast<size_t>(N), static_cast<int>(T));
+        if (cudnnCreateRNNDataDescriptor(&x_desc) != CUDNN_STATUS_SUCCESS ||
+            cudnnCreateRNNDataDescriptor(&y_desc) != CUDNN_STATUS_SUCCESS ||
+            cudnnCreateTensorDescriptor(&h_desc) != CUDNN_STATUS_SUCCESS) {
+            return false;
+        }
+        if (cudnnSetRNNDataDescriptor(
+                x_desc, dt, CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_UNPACKED,
+                static_cast<int>(T), static_cast<int>(N), static_cast<int>(F),
+                seq_lens.data(), nullptr) != CUDNN_STATUS_SUCCESS) {
+            return false;
+        }
+        if (cudnnSetRNNDataDescriptor(
+                y_desc, dt, CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_UNPACKED,
+                static_cast<int>(T), static_cast<int>(N),
+                static_cast<int>(H * dirs), seq_lens.data(), nullptr) !=
+            CUDNN_STATUS_SUCCESS) {
+            return false;
+        }
+        int dims[5] = {static_cast<int>(L * dirs), static_cast<int>(N),
+                       static_cast<int>(H), 1, 1};
+        int strides[5] = {static_cast<int>(N * H), static_cast<int>(H), 1, 1, 1};
+        if (cudnnSetTensorNdDescriptor(h_desc, dt, 5, dims, strides) !=
+            CUDNN_STATUS_SUCCESS) {
+            return false;
+        }
+        if (is_lstm) {
+            if (cudnnCreateTensorDescriptor(&c_desc) != CUDNN_STATUS_SUCCESS ||
+                cudnnSetTensorNdDescriptor(c_desc, dt, 5, dims, strides) !=
+                    CUDNN_STATUS_SUCCESS) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+struct CudnnRnnFwdCacheEntry {
+    RnnPlanKey key;
+    bool has_biases = false;
+    bool batch_first = false;
+    int64_t T = 0;
+    int64_t N = 0;
+    TensorTag input_tag;
+    std::vector<TensorTag> hx_tags;
+    std::vector<TensorTag> param_tags;
+    Tensor y_seq;
+    Tensor weight_buf;
+    Tensor reserve_space;
+};
+
+std::deque<CudnnRnnFwdCacheEntry>& cudnn_rnn_fwd_cache() {
+    static thread_local std::deque<CudnnRnnFwdCacheEntry> cache;
+    return cache;
+}
+
+inline Tensor to_seq_major(const Tensor& t, bool batch_first, int64_t T,
+                           int64_t N, int64_t C) {
+    if (!batch_first) return t.is_contiguous() ? t : t.contiguous();
+    if (T == 1) {
+        Tensor c = t.is_contiguous() ? t : t.contiguous();
+        return c.reshape({1, N, C});
+    }
+    return t.transpose(0, 1).contiguous();
+}
+
+inline Tensor from_seq_major(const Tensor& t_seq, bool batch_first, int64_t T,
+                             int64_t N, int64_t C) {
+    if (!batch_first) return t_seq;
+    if (T == 1) return t_seq.reshape({N, 1, C});
+    return t_seq.transpose(0, 1).contiguous();
+}
+
+} // namespace
+
+std::optional<std::tuple<Tensor, Tensor, Tensor>> cudnn_rnn_forward_impl(
+    int kind, const Tensor& input, const std::vector<Tensor>& hx,
+    const std::vector<Tensor>& params, bool has_biases, int64_t num_layers,
+    bool bidirectional, bool batch_first, double dropout_p, bool training,
+    bool need_reserve) {
+    if (!input.device().is_cuda() || input.dim() != 3) return std::nullopt;
+    if (dropout_p != 0.0 && training && num_layers > 1) return std::nullopt;
+    if (hx.empty() || (kind == 0 && hx.size() != 2)) return std::nullopt;
+    const int64_t T = batch_first ? input.size(1) : input.size(0);
+    const int64_t N = batch_first ? input.size(0) : input.size(1);
+    const int64_t F = input.size(2);
+    const int64_t H = hx[0].size(-1);
+    const int64_t dirs = bidirectional ? 2 : 1;
+    if (T <= 0 || N <= 0 || F <= 0 || H <= 0 || num_layers <= 0) {
+        return std::nullopt;
+    }
+    if (kind == 0 && hx[0].size(-1) != hx[1].size(-1)) return std::nullopt;
+    const DType dt = input.dtype();
+    const Device dev = input.device();
+    const int dev_idx = dev.index();
+    cudnnDataType_t data_dt{}, math_prec{};
+    if (!cudnn_rnn_dtypes(dt, dev_idx, data_dt, math_prec)) return std::nullopt;
+    for (const auto& h : hx) {
+        if (!h.defined() || h.device() != dev || h.dtype() != dt) return std::nullopt;
+    }
+    for (const auto& p : params) {
+        if (!p.defined() || p.device() != dev || p.dtype() != dt) return std::nullopt;
+    }
+
+    CUDAGuard device_guard(dev);
+    RnnNoGradGuard no_grad;
+    cudnnHandle_t handle = CUDAContext::getCudnnHandle();
+    const cudaStream_t stream = getCurrentCUDAStream(dev_idx).stream();
+    const bool allow_tf32 = tensorplay::globalContext().allowTF32CuDNN();
+
+    const cudnnRNNAlgo_t first_algo = cudnn_preferred_algo(kind, dt, H, dev_idx);
+    const cudnnRNNAlgo_t algos[2] = {first_algo, CUDNN_RNN_ALGO_STANDARD};
+    const int num_algos = (first_algo == CUDNN_RNN_ALGO_STANDARD) ? 1 : 2;
+
+    Tensor x_seq = to_seq_major(input, batch_first, T, N, F);
+    Tensor hx_c = hx[0].is_contiguous() ? hx[0] : hx[0].contiguous();
+    Tensor cx_c = (kind == 0)
+        ? (hx[1].is_contiguous() ? hx[1] : hx[1].contiguous())
+        : Tensor();
+
+    RnnIoDescs io;
+    if (!io.init(data_dt, T, N, F, H, num_layers, dirs, kind == 0)) {
+        return std::nullopt;
+    }
+
+    const cudnnForwardMode_t fwd_mode =
+        need_reserve ? CUDNN_FWD_MODE_TRAINING : CUDNN_FWD_MODE_INFERENCE;
+
+    for (int ai = 0; ai < num_algos; ++ai) {
+        RnnPlanKey key{dev_idx, kind, F, H, num_layers, bidirectional,
+                       static_cast<int>(dt), allow_tf32,
+                       static_cast<int>(algos[ai])};
+        const CudnnRnnPlan* plan = get_or_build_rnn_plan(handle, key, dev, dt);
+        if (!plan) continue;
+
+        size_t ws_size = 0;
+        size_t rs_size = 0;
+        if (cudnnGetRNNTempSpaceSizes(
+                handle, plan->rnn_desc, fwd_mode, io.x_desc, &ws_size,
+                need_reserve ? &rs_size : nullptr) != CUDNN_STATUS_SUCCESS) {
+            continue;
+        }
+
+        auto wbuf_opt =
+            pack_cudnn_weights(plan, key, params, has_biases, dev, stream);
+        if (!wbuf_opt.has_value()) continue;
+        Tensor weight_buf = std::move(*wbuf_opt);
+
+        Tensor y_seq = Tensor::empty({T, N, H * dirs}, dt, dev);
+        Tensor hy = Tensor::empty({num_layers * dirs, N, H}, dt, dev);
+        Tensor cy = (kind == 0)
+            ? Tensor::empty({num_layers * dirs, N, H}, dt, dev)
+            : Tensor();
+        Tensor workspace = ws_size > 0
+            ? Tensor::empty({static_cast<int64_t>(ws_size)}, DType::UInt8, dev)
+            : Tensor();
+        Tensor reserve = (need_reserve && rs_size > 0)
+            ? Tensor::empty({static_cast<int64_t>(rs_size)}, DType::UInt8, dev)
+            : Tensor();
+
+        cudnnStatus_t st = cudnnRNNForward(
+            handle,
+            plan->rnn_desc,
+            fwd_mode,
+            nullptr,
+            io.x_desc,
+            x_seq.data_ptr(),
+            io.y_desc,
+            y_seq.data_ptr(),
+            io.h_desc,
+            hx_c.data_ptr(),
+            hy.data_ptr(),
+            kind == 0 ? io.c_desc : nullptr,
+            kind == 0 ? cx_c.data_ptr() : nullptr,
+            kind == 0 ? cy.data_ptr() : nullptr,
+            plan->weight_space_size,
+            weight_buf.data_ptr(),
+            ws_size,
+            ws_size > 0 ? workspace.data_ptr() : nullptr,
+            need_reserve ? rs_size : 0,
+            (need_reserve && rs_size > 0) ? reserve.data_ptr() : nullptr);
+        if (st != CUDNN_STATUS_SUCCESS) {
+            continue;
+        }
+
+        if (need_reserve) {
+            CudnnRnnFwdCacheEntry ce;
+            ce.key = key;
+            ce.has_biases = has_biases;
+            ce.batch_first = batch_first;
+            ce.T = T;
+            ce.N = N;
+            ce.input_tag = TensorTag::from(input);
+            ce.hx_tags.reserve(hx.size());
+            for (const auto& h : hx) ce.hx_tags.push_back(TensorTag::from(h));
+            ce.param_tags.reserve(params.size());
+            for (const auto& p : params) ce.param_tags.push_back(TensorTag::from(p));
+            ce.y_seq = y_seq;
+            ce.weight_buf = weight_buf;
+            ce.reserve_space = reserve;
+            auto& fc = cudnn_rnn_fwd_cache();
+            for (auto it = fc.begin(); it != fc.end();) {
+                if (it->input_tag.expired()) {
+                    it = fc.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (fc.size() >= 64) fc.pop_front();
+            fc.push_back(std::move(ce));
+        }
+
+        Tensor y = from_seq_major(y_seq, batch_first, T, N, H * dirs);
+        return std::make_tuple(std::move(y), std::move(hy), std::move(cy));
+    }
+
+    return std::nullopt;
+}
+
+std::optional<std::tuple<Tensor, std::vector<Tensor>, std::vector<Tensor>>>
+cudnn_rnn_backward(int kind, const Tensor& grad_y, const Tensor& grad_hy,
+                   const Tensor& grad_cy, const Tensor& input,
+                   const std::vector<Tensor>& hx,
+                   const std::vector<Tensor>& params, bool has_biases,
+                   int64_t num_layers, bool bidirectional, bool batch_first) {
+    if (!input.device().is_cuda() || input.dim() != 3) return std::nullopt;
+    if (hx.empty() || (kind == 0 && hx.size() != 2)) return std::nullopt;
+    const int64_t T = batch_first ? input.size(1) : input.size(0);
+    const int64_t N = batch_first ? input.size(0) : input.size(1);
+    const int64_t F = input.size(2);
+    const int64_t H = hx[0].size(-1);
+    const int64_t dirs = bidirectional ? 2 : 1;
+    if (T <= 0 || N <= 0 || F <= 0 || H <= 0 || num_layers <= 0) {
+        return std::nullopt;
+    }
+    if (kind == 0 && hx[0].size(-1) != hx[1].size(-1)) return std::nullopt;
+    const DType dt = input.dtype();
+    const Device dev = input.device();
+    const int dev_idx = dev.index();
+    cudnnDataType_t data_dt{}, math_prec{};
+    if (!cudnn_rnn_dtypes(dt, dev_idx, data_dt, math_prec)) return std::nullopt;
+    for (const auto& h : hx) {
+        if (!h.defined() || h.device() != dev || h.dtype() != dt) return std::nullopt;
+    }
+    for (const auto& p : params) {
+        if (!p.defined() || p.device() != dev || p.dtype() != dt) return std::nullopt;
+    }
+
+    CUDAGuard device_guard(dev);
+    RnnNoGradGuard no_grad;
+    cudnnHandle_t handle = CUDAContext::getCudnnHandle();
+    const cudaStream_t stream = getCurrentCUDAStream(dev_idx).stream();
+    const bool allow_tf32 = tensorplay::globalContext().allowTF32CuDNN();
+
+    Tensor x_seq = to_seq_major(input, batch_first, T, N, F);
+    Tensor dy_seq = to_seq_major(grad_y, batch_first, T, N, H * dirs);
+    Tensor hx_c = hx[0].is_contiguous() ? hx[0] : hx[0].contiguous();
+    Tensor cx_c = (kind == 0)
+        ? (hx[1].is_contiguous() ? hx[1] : hx[1].contiguous())
+        : Tensor();
+    Tensor dhy_c = (grad_hy.defined() && grad_hy.numel() > 0)
+        ? (grad_hy.is_contiguous() ? grad_hy : grad_hy.contiguous())
+        : Tensor();
+    Tensor dcy_c = (kind == 0 && grad_cy.defined() && grad_cy.numel() > 0)
+        ? (grad_cy.is_contiguous() ? grad_cy : grad_cy.contiguous())
+        : Tensor();
+
+    RnnIoDescs io;
+    if (!io.init(data_dt, T, N, F, H, num_layers, dirs, kind == 0)) {
+        return std::nullopt;
+    }
+
+    // Look up cached forward (y_seq, weight_buf, reserve_space) LIFO.
+    Tensor y_seq;
+    Tensor weight_buf;
+    Tensor reserve_space;
+    const CudnnRnnPlan* plan = nullptr;
+    RnnPlanKey matched_key{};
+    {
+        auto& fc = cudnn_rnn_fwd_cache();
+        for (size_t idx = fc.size(); idx-- > 0;) {
+            const auto& e = fc[idx];
+            if (e.key.dev_idx == dev_idx && e.key.kind == kind &&
+                e.key.input_size == F && e.key.hidden_size == H &&
+                e.key.num_layers == num_layers &&
+                e.key.bidirectional == bidirectional &&
+                e.key.dtype == static_cast<int>(dt) &&
+                e.key.allow_tf32 == allow_tf32 &&
+                e.has_biases == has_biases && e.batch_first == batch_first &&
+                e.T == T && e.N == N && e.hx_tags.size() == hx.size() &&
+                e.param_tags.size() == params.size() &&
+                e.input_tag.matches(input)) {
+                bool ok = true;
+                for (size_t i = 0; i < hx.size() && ok; ++i) {
+                    if (!e.hx_tags[i].matches(hx[i])) ok = false;
+                }
+                for (size_t i = 0; i < params.size() && ok; ++i) {
+                    if (!e.param_tags[i].matches(params[i])) ok = false;
+                }
+                if (ok) {
+                    matched_key = e.key;
+                    y_seq = std::move(fc[idx].y_seq);
+                    weight_buf = std::move(fc[idx].weight_buf);
+                    reserve_space = std::move(fc[idx].reserve_space);
+                    fc.erase(fc.begin() + static_cast<ptrdiff_t>(idx));
+                    plan = get_or_build_rnn_plan(handle, matched_key, dev, dt);
+                    break;
+                }
+            }
+        }
+    }
+
+    size_t ws_size = 0;
+    size_t rs_size = 0;
+    if (!plan || !y_seq.defined() || !weight_buf.defined()) {
+        // Cache miss (e.g. retain_graph=True second backward): replay forward
+        // training in cuDNN once to materialize (y_seq, reserve_space).
+        const cudnnRNNAlgo_t first_algo =
+            cudnn_preferred_algo(kind, dt, H, dev_idx);
+        const cudnnRNNAlgo_t algos[2] = {first_algo, CUDNN_RNN_ALGO_STANDARD};
+        const int num_algos = (first_algo == CUDNN_RNN_ALGO_STANDARD) ? 1 : 2;
+        bool replayed = false;
+        for (int ai = 0; ai < num_algos; ++ai) {
+            RnnPlanKey key{dev_idx, kind, F, H, num_layers, bidirectional,
+                           static_cast<int>(dt), allow_tf32,
+                           static_cast<int>(algos[ai])};
+            const CudnnRnnPlan* cand = get_or_build_rnn_plan(handle, key, dev, dt);
+            if (!cand) continue;
+            if (cudnnGetRNNTempSpaceSizes(
+                    handle, cand->rnn_desc, CUDNN_FWD_MODE_TRAINING,
+                    io.x_desc, &ws_size, &rs_size) != CUDNN_STATUS_SUCCESS) {
+                continue;
+            }
+            auto wbuf_opt =
+                pack_cudnn_weights(cand, key, params, has_biases, dev, stream);
+            if (!wbuf_opt.has_value()) continue;
+            Tensor y_tmp = Tensor::empty({T, N, H * dirs}, dt, dev);
+            Tensor hy_tmp = Tensor::empty({num_layers * dirs, N, H}, dt, dev);
+            Tensor cy_tmp = (kind == 0)
+                ? Tensor::empty({num_layers * dirs, N, H}, dt, dev)
+                : Tensor();
+            Tensor ws_tmp = ws_size > 0
+                ? Tensor::empty({static_cast<int64_t>(ws_size)}, DType::UInt8, dev)
+                : Tensor();
+            Tensor rs_tmp = rs_size > 0
+                ? Tensor::empty({static_cast<int64_t>(rs_size)}, DType::UInt8, dev)
+                : Tensor();
+            if (cudnnRNNForward(
+                    handle, cand->rnn_desc, CUDNN_FWD_MODE_TRAINING, nullptr,
+                    io.x_desc, x_seq.data_ptr(), io.y_desc, y_tmp.data_ptr(),
+                    io.h_desc, hx_c.data_ptr(), hy_tmp.data_ptr(),
+                    kind == 0 ? io.c_desc : nullptr,
+                    kind == 0 ? cx_c.data_ptr() : nullptr,
+                    kind == 0 ? cy_tmp.data_ptr() : nullptr,
+                    cand->weight_space_size, wbuf_opt->data_ptr(),
+                    ws_size, ws_size > 0 ? ws_tmp.data_ptr() : nullptr,
+                    rs_size, rs_size > 0 ? rs_tmp.data_ptr() : nullptr) !=
+                CUDNN_STATUS_SUCCESS) {
+                continue;
+            }
+            plan = cand;
+            y_seq = std::move(y_tmp);
+            weight_buf = std::move(*wbuf_opt);
+            reserve_space = std::move(rs_tmp);
+            replayed = true;
+            break;
+        }
+        if (!replayed) return std::nullopt;
+    } else {
+        if (cudnnGetRNNTempSpaceSizes(
+                handle, plan->rnn_desc, CUDNN_FWD_MODE_TRAINING,
+                io.x_desc, &ws_size, &rs_size) != CUDNN_STATUS_SUCCESS) {
+            return std::nullopt;
+        }
+    }
+
+    const size_t actual_rs = reserve_space.defined()
+        ? static_cast<size_t>(reserve_space.numel())
+        : 0;
+    Tensor workspace = ws_size > 0
+        ? Tensor::empty({static_cast<int64_t>(ws_size)}, DType::UInt8, dev)
+        : Tensor();
+    Tensor dx_seq = Tensor::empty({T, N, F}, dt, dev);
+    Tensor dhx = Tensor::empty({num_layers * dirs, N, H}, dt, dev);
+    Tensor dcx = (kind == 0)
+        ? Tensor::empty({num_layers * dirs, N, H}, dt, dev)
+        : Tensor();
+
+    if (cudnnRNNBackwardData_v8(
+            handle,
+            plan->rnn_desc,
+            nullptr,
+            io.y_desc,
+            y_seq.data_ptr(),
+            dy_seq.data_ptr(),
+            io.x_desc,
+            dx_seq.data_ptr(),
+            io.h_desc,
+            hx_c.data_ptr(),
+            dhy_c.defined() ? dhy_c.data_ptr() : nullptr,
+            dhx.data_ptr(),
+            kind == 0 ? io.c_desc : nullptr,
+            kind == 0 ? cx_c.data_ptr() : nullptr,
+            (kind == 0 && dcy_c.defined()) ? dcy_c.data_ptr() : nullptr,
+            kind == 0 ? dcx.data_ptr() : nullptr,
+            plan->weight_space_size,
+            weight_buf.data_ptr(),
+            ws_size,
+            ws_size > 0 ? workspace.data_ptr() : nullptr,
+            actual_rs,
+            actual_rs > 0 ? reserve_space.data_ptr() : nullptr) !=
+        CUDNN_STATUS_SUCCESS) {
+        return std::nullopt;
+    }
+
+    Tensor dweight_buf = Tensor::zeros(
+        {static_cast<int64_t>(plan->weight_space_size)}, DType::UInt8, dev);
+    if (cudnnRNNBackwardWeights_v8(
+            handle,
+            plan->rnn_desc,
+            CUDNN_WGRAD_MODE_ADD,
+            nullptr,
+            io.x_desc,
+            x_seq.data_ptr(),
+            io.h_desc,
+            hx_c.data_ptr(),
+            io.y_desc,
+            y_seq.data_ptr(),
+            plan->weight_space_size,
+            dweight_buf.data_ptr(),
+            ws_size,
+            ws_size > 0 ? workspace.data_ptr() : nullptr,
+            actual_rs,
+            actual_rs > 0 ? reserve_space.data_ptr() : nullptr) !=
+        CUDNN_STATUS_SUCCESS) {
+        return std::nullopt;
+    }
+
+    const uint8_t* dw_base =
+        reinterpret_cast<const uint8_t*>(dweight_buf.data_ptr());
+    const size_t pstride = has_biases ? 4 : 2;
+    if (params.size() != plan->layers.size() * pstride) {
+        return std::nullopt;
+    }
+    std::vector<Tensor> grad_params(params.size());
+    for (size_t pl = 0; pl < plan->layers.size(); ++pl) {
+        const LayerLayout& ll = plan->layers[pl];
+        const size_t base_i = pl * pstride;
+        grad_params[base_i] = Tensor::empty(
+            static_cast<std::vector<int64_t>>(params[base_i].shape()), dt, dev);
+        grad_params[base_i + 1] = Tensor::empty(
+            static_cast<std::vector<int64_t>>(params[base_i + 1].shape()), dt, dev);
+        if (!copy_param_from_buf(dw_base, ll.w_ih, grad_params[base_i], stream) ||
+            !copy_param_from_buf(dw_base, ll.w_hh, grad_params[base_i + 1], stream)) {
+            return std::nullopt;
+        }
+        if (has_biases) {
+            grad_params[base_i + 2] = Tensor::empty(
+                static_cast<std::vector<int64_t>>(params[base_i + 2].shape()), dt, dev);
+            grad_params[base_i + 3] = Tensor::empty(
+                static_cast<std::vector<int64_t>>(params[base_i + 3].shape()), dt, dev);
+            if (!copy_param_from_buf(dw_base, ll.b_ih, grad_params[base_i + 2], stream) ||
+                !copy_param_from_buf(dw_base, ll.b_hh, grad_params[base_i + 3], stream)) {
+                return std::nullopt;
+            }
+        }
+    }
+
+    Tensor grad_input = from_seq_major(dx_seq, batch_first, T, N, F);
+    std::vector<Tensor> hx_grads;
+    hx_grads.push_back(std::move(dhx));
+    if (kind == 0) {
+        hx_grads.push_back(std::move(dcx));
+    }
+    return std::make_tuple(std::move(grad_input), std::move(hx_grads),
+                           std::move(grad_params));
+}
+
+#else
+
+std::optional<std::tuple<Tensor, std::vector<Tensor>, std::vector<Tensor>>>
+cudnn_rnn_backward(int /*kind*/, const Tensor& /*grad_y*/,
+                   const Tensor& /*grad_hy*/, const Tensor& /*grad_cy*/,
+                   const Tensor& /*input*/, const std::vector<Tensor>& /*hx*/,
+                   const std::vector<Tensor>& /*params*/, bool /*has_biases*/,
+                   int64_t /*num_layers*/, bool /*bidirectional*/,
+                   bool /*batch_first*/) {
+    return std::nullopt;
+}
+
+#endif
+
 } // namespace rnn
 
 // ---------------------------------------------------------------------------
@@ -461,6 +1455,26 @@ static std::tuple<Tensor, Tensor, Tensor> rnn_cuda_impl(
     bool bidirectional, bool batch_first,
     double dropout_p, bool training) {
     CUDAGuard device_guard(input.device());
+#if defined(USE_CUDNN) && !defined(USE_ROCM) && defined(CUDNN_VERSION) && (CUDNN_VERSION >= 8000)
+    bool need_reserve = false;
+    if (GradMode::is_enabled() && !InferenceMode::is_enabled() &&
+        !autograd_dispatch_excluded()) {
+        need_reserve = input.requires_grad();
+        for (const auto& h : hx) {
+            if (need_reserve) break;
+            if (h.defined() && h.requires_grad()) need_reserve = true;
+        }
+        for (const auto& p : params) {
+            if (need_reserve) break;
+            if (p.defined() && p.requires_grad()) need_reserve = true;
+        }
+    }
+    if (auto cudnn_res = tensorplay::cuda::rnn::cudnn_rnn_forward_impl(
+            kind, input, hx, params, has_biases, num_layers, bidirectional,
+            batch_first, dropout_p, training, need_reserve)) {
+        return std::move(*cudnn_res);
+    }
+#endif
     RnnForwardNoGrad no_grad_guard;
     using tensorplay::cuda::rnn::fused_gru_cell;
     using tensorplay::cuda::rnn::fused_lstm_cell;
@@ -771,6 +1785,53 @@ TENSORPLAY_LIBRARY_IMPL(CUDA, RnnInterop) {
     m.impl("_thnn_fused_gru_cell_backward", interop__thnn_fused_gru_cell_backward_cuda);
     m.impl("_thnn_fused_lstm_cell", interop__thnn_fused_lstm_cell_cuda);
     m.impl("_thnn_fused_lstm_cell_backward_impl", interop__thnn_fused_lstm_cell_backward_impl_cuda);
+}
+
+namespace {
+
+std::tuple<Tensor, Tensor, Tensor> lstm_meta(
+    const Tensor& input, const std::vector<Tensor>& hx,
+    const std::vector<Tensor>& /*params*/, bool /*has_biases*/,
+    int64_t num_layers, double /*dropout_p*/, bool /*training*/,
+    bool bidirectional, bool batch_first) {
+    const int64_t dirs = bidirectional ? 2 : 1;
+    const int64_t T = batch_first ? input.size(1) : input.size(0);
+    const int64_t N = batch_first ? input.size(0) : input.size(1);
+    const int64_t H = hx[0].size(-1);
+    const int64_t C = hx.size() > 1 ? hx[1].size(-1) : H;
+    std::vector<int64_t> out_shape = batch_first
+        ? std::vector<int64_t>{N, T, H * dirs}
+        : std::vector<int64_t>{T, N, H * dirs};
+    const Device meta(DeviceType::Meta);
+    return {Tensor::empty(out_shape, input.dtype(), meta),
+            Tensor::empty({num_layers * dirs, N, H}, hx[0].dtype(), meta),
+            Tensor::empty({num_layers * dirs, N, C}, hx[0].dtype(), meta)};
+}
+
+std::tuple<Tensor, Tensor> one_hidden_rnn_meta(
+    const Tensor& input, const std::vector<Tensor>& hx,
+    const std::vector<Tensor>& /*params*/, bool /*has_biases*/,
+    int64_t num_layers, double /*dropout_p*/, bool /*training*/,
+    bool bidirectional, bool batch_first) {
+    const int64_t dirs = bidirectional ? 2 : 1;
+    const int64_t T = batch_first ? input.size(1) : input.size(0);
+    const int64_t N = batch_first ? input.size(0) : input.size(1);
+    const int64_t H = hx[0].size(-1);
+    std::vector<int64_t> out_shape = batch_first
+        ? std::vector<int64_t>{N, T, H * dirs}
+        : std::vector<int64_t>{T, N, H * dirs};
+    const Device meta(DeviceType::Meta);
+    return {Tensor::empty(out_shape, input.dtype(), meta),
+            Tensor::empty({num_layers * dirs, N, H}, hx[0].dtype(), meta)};
+}
+
+} // namespace
+
+TENSORPLAY_LIBRARY_IMPL(Meta, RnnSequenceMeta) {
+    m.impl("lstm", lstm_meta);
+    m.impl("gru", one_hidden_rnn_meta);
+    m.impl("rnn_tanh", one_hidden_rnn_meta);
+    m.impl("rnn_relu", one_hidden_rnn_meta);
 }
 
 }  // namespace cuda
