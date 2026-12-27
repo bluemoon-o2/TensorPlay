@@ -380,6 +380,7 @@ class ExportedProgram:
         """Return a copied program after applying registered decompositions.
 
         Entries may be either:
+
         - Graph-level builders mapping a target (callable, method name, or
           string) to ``builder(graph, node) -> Node``.
         - Tensor-level decompositions (such as entries from
