@@ -46,6 +46,9 @@ __all__ = [
 ]
 
 _transform_depth = contextvars.ContextVar("tensorplay_transform_depth", default=0)
+_temp_leaf_scope: contextvars.ContextVar[Optional[set[int]]] = contextvars.ContextVar(
+    "tensorplay_transform_temp_leaf_scope", default=None
+)
 
 
 @contextlib.contextmanager
@@ -56,6 +59,27 @@ def transform_increment_nesting():
         yield _transform_depth.get()
     finally:
         _transform_depth.reset(token)
+
+
+@contextlib.contextmanager
+def _transform_temp_leaf_scope():
+    """Tracks temporary leaf tensors created within one transform invocation.
+
+    An inner transform sees only its own temporary leaves, so an enclosing
+    transform's temporary leaves appear as external autograd leaves and stay
+    connected to the outer graph.  On exit, the inner scope merges its
+    temporary leaves into the enclosing scope so the outer transform recognizes
+    them as internal ephemeral leaves rather than caller-owned parameters.
+    """
+    parent_scope = _temp_leaf_scope.get()
+    local_scope: set[int] = set()
+    token = _temp_leaf_scope.set(local_scope)
+    try:
+        yield local_scope
+    finally:
+        _temp_leaf_scope.reset(token)
+        if parent_scope is not None:
+            parent_scope.update(local_scope)
 
 
 def _wraps_without_transform_attrs(func: Callable) -> Callable:
@@ -281,7 +305,10 @@ def _forward_tangent(value: tensorplay.Tensor):
         return None
 
 
-def _seed_preserving_tangent(physical: tensorplay.Tensor) -> tensorplay.Tensor:
+def _seed_preserving_tangent(
+    physical: tensorplay.Tensor,
+    temp_leaf_ids: Optional[set[int]] = None,
+) -> tensorplay.Tensor:
     """A fresh reverse-mode leaf that keeps the value's forward tangent.
 
     Detaching drops a dual's tangent along with its history, which would make
@@ -292,14 +319,23 @@ def _seed_preserving_tangent(physical: tensorplay.Tensor) -> tensorplay.Tensor:
 
     tangent = _forward_tangent(physical)
     leaf = physical.detach().requires_grad_(True)
+    if temp_leaf_ids is not None:
+        temp_leaf_ids.add(leaf._impl_id)
     if tangent is None:
         return leaf
     from tensorplay.autograd import forward_ad
 
-    return forward_ad.make_dual(leaf, tangent)
+    dual_leaf = forward_ad.make_dual(leaf, tangent)
+    if temp_leaf_ids is not None:
+        temp_leaf_ids.add(dual_leaf._impl_id)
+    return dual_leaf
 
 
-def _create_differentiable(inps, api: str = "transform"):
+def _create_differentiable(
+    inps,
+    api: str = "transform",
+    temp_leaf_ids: Optional[set[int]] = None,
+):
     """Re-seeds every tensor leaf so it can be differentiated against.
 
     A tensor that already requires grad is handed back untouched: it belongs to
@@ -315,7 +351,9 @@ def _create_differentiable(inps, api: str = "transform"):
             if physical.requires_grad:
                 differentiable = physical
             else:
-                differentiable = _seed_preserving_tangent(physical)
+                differentiable = _seed_preserving_tangent(
+                    physical, temp_leaf_ids=temp_leaf_ids
+                )
             return _batch_over_open_layers(differentiable, layers)
         raise ValueError(
             f"{api}: Expected all inputs to be Tensors, got {type(x)} instead"
@@ -381,8 +419,55 @@ def _keeps_graph_for_transform(inps) -> bool:
     return _any_requires_grad(inps) or forward_ad.current_dual_level() >= 0
 
 
-def _undo_create_differentiable(inps, keep_graph: bool):
-    """Detaches results unless an enclosing transform still needs the graph."""
+def _has_outer_grad_dependency(
+    physical: tensorplay.Tensor, temp_leaf_ids: set[int]
+) -> bool:
+    """Return True if ``physical`` depends on any autograd leaf outside ``temp_leaf_ids``."""
+    if not physical.requires_grad:
+        return False
+    if not temp_leaf_ids:
+        return True
+    grad_fn = physical.grad_fn
+    if grad_fn is None:
+        return physical._impl_id not in temp_leaf_ids
+    seen: set[int] = set()
+    stack = [grad_fn]
+    while stack:
+        node = stack.pop()
+        if node is None:
+            continue
+        ptr = node._raw_ptr()
+        if ptr in seen:
+            continue
+        seen.add(ptr)
+        var = node.variable
+        if var is not None:
+            if var._impl_id not in temp_leaf_ids:
+                return True
+            continue
+        for nxt, _ in node.next_functions:
+            if nxt is not None:
+                stack.append(nxt)
+    return False
+
+
+def _undo_create_differentiable(
+    inps,
+    keep_graph: bool,
+    *,
+    temp_leaf_ids: Optional[set[int]] = None,
+    preserve_outer_graph: bool = False,
+):
+    """Detaches results that depend solely on temporary transform leaves.
+
+    When ``keep_graph`` is True (e.g. an active forward-AD dual level), results
+    are returned untouched.  When ``preserve_outer_graph`` is True and
+    ``temp_leaf_ids`` is given, any tensor whose autograd history reaches a
+    leaf outside ``temp_leaf_ids`` (such as closed-over parameters, non-argnums
+    differentiable arguments, or an enclosing transform's inputs) keeps its
+    autograd graph intact; tensors depending only on temporary leaves are
+    detached.
+    """
     if keep_graph:
         return inps
 
@@ -390,6 +475,12 @@ def _undo_create_differentiable(inps, keep_graph: bool):
         if not isinstance(x, tensorplay.Tensor):
             return x
         physical, layers = _unwrap_transform_layers(x)
+        if (
+            preserve_outer_graph
+            and temp_leaf_ids is not None
+            and _has_outer_grad_dependency(physical, temp_leaf_ids)
+        ):
+            return x
         return _rewrap_transform_layers(physical.detach(), layers)
 
     return tree_map(unwrap, inps)
@@ -713,54 +804,70 @@ def _vjp_with_argnums(
     argnums: Optional[argnums_t] = None,
     has_aux: bool = False,
 ):
+    from tensorplay.autograd import forward_ad
+
     aux: Any = None
-    if argnums is None:
-        keep_graph = _keeps_graph_for_transform(primals) or _transform_depth.get() > 1
-    else:
+    outer_grad_enabled = tensorplay.is_grad_enabled()
+    has_dual = forward_ad.current_dual_level() >= 0
+    if argnums is not None:
         argnums = _normalize_argnums(argnums, len(primals))
-        keep_graph = (
-            _keeps_graph_for_transform(_slice_argnums(primals, argnums))
-            or _transform_depth.get() > 1
-        )
 
-    with tensorplay.enable_grad():
-        if argnums is None:
-            diff_primals = _create_differentiable(primals, "vjp(f, *primals)")
-            call_args = diff_primals
-        else:
-            diff_primals = _create_differentiable(
-                _slice_argnums(primals, argnums, as_tuple=False), "vjp(f, *primals)"
-            )
-            call_args = _replace_args(
-                primals, _as_tuple_for_replace(diff_primals, argnums), argnums
-            )
-        primals_out = func(*call_args)
-
-        if has_aux:
-            if not (isinstance(primals_out, tuple) and len(primals_out) == 2):
-                raise RuntimeError(
-                    "vjp(f, *primals): output of function f should be a tuple: "
-                    "(output, aux) if has_aux is True"
+    with _transform_temp_leaf_scope() as temp_leaf_ids:
+        with tensorplay.enable_grad():
+            if argnums is None:
+                diff_primals = _create_differentiable(
+                    primals, "vjp(f, *primals)", temp_leaf_ids=temp_leaf_ids
                 )
-            primals_out, aux = primals_out
-            aux = _undo_create_differentiable(aux, keep_graph)
+                call_args = diff_primals
+            else:
+                diff_primals = _create_differentiable(
+                    _slice_argnums(primals, argnums, as_tuple=False),
+                    "vjp(f, *primals)",
+                    temp_leaf_ids=temp_leaf_ids,
+                )
+                call_args = _replace_args(
+                    primals, _as_tuple_for_replace(diff_primals, argnums), argnums
+                )
+            primals_out = func(*call_args)
 
-        flat_primals_out, primals_out_spec = tree_flatten(primals_out)
-        assert_non_empty_tensor_output(flat_primals_out, "vjp(f, *primals)")
-        flat_diff_primals, primals_spec = tree_flatten(diff_primals)
-        results = _undo_create_differentiable(primals_out, keep_graph)
+            if has_aux:
+                if not (isinstance(primals_out, tuple) and len(primals_out) == 2):
+                    raise RuntimeError(
+                        "vjp(f, *primals): output of function f should be a tuple: "
+                        "(output, aux) if has_aux is True"
+                    )
+                primals_out, aux = primals_out
+                aux = _undo_create_differentiable(
+                    aux,
+                    has_dual,
+                    temp_leaf_ids=temp_leaf_ids,
+                    preserve_outer_graph=outer_grad_enabled,
+                )
 
-        for primal_out in flat_primals_out:
-            if primal_out.is_floating_point() or primal_out.is_complex():
-                continue
-            raise RuntimeError(
-                "vjp(f, ...): All outputs of f must be floating-point or complex "
-                f"Tensors, got Tensor with dtype {primal_out.dtype}"
+            flat_primals_out, primals_out_spec = tree_flatten(primals_out)
+            assert_non_empty_tensor_output(flat_primals_out, "vjp(f, *primals)")
+            flat_diff_primals, primals_spec = tree_flatten(diff_primals)
+            results = _undo_create_differentiable(
+                primals_out,
+                has_dual,
+                temp_leaf_ids=temp_leaf_ids,
+                preserve_outer_graph=outer_grad_enabled,
             )
+
+            for primal_out in flat_primals_out:
+                if primal_out.is_floating_point() or primal_out.is_complex():
+                    continue
+                raise RuntimeError(
+                    "vjp(f, ...): All outputs of f must be floating-point or complex "
+                    f"Tensors, got Tensor with dtype {primal_out.dtype}"
+                )
 
     def wrapper(cotangents, retain_graph: bool = True, create_graph: Optional[bool] = None):
+        wrapper_has_dual = forward_ad.current_dual_level() >= 0
         if create_graph is None:
-            create_graph = tensorplay.is_grad_enabled()
+            effective_create_graph = tensorplay.is_grad_enabled() or wrapper_has_dual
+        else:
+            effective_create_graph = bool(create_graph)
         flat_cotangents, cotangents_spec = tree_flatten(cotangents)
         if primals_out_spec != cotangents_spec:
             raise RuntimeError(
@@ -773,7 +880,13 @@ def _vjp_with_argnums(
             flat_diff_primals,
             flat_cotangents,
             retain_graph=retain_graph,
-            create_graph=create_graph,
+            create_graph=effective_create_graph,
+        )
+        result = _undo_create_differentiable(
+            result,
+            wrapper_has_dual,
+            temp_leaf_ids=temp_leaf_ids,
+            preserve_outer_graph=effective_create_graph,
         )
         return tree_unflatten(result, primals_spec)
 
@@ -894,7 +1007,12 @@ def jacrev(
 
     @_wraps_without_transform_attrs(func)
     def wrapper_fn(*args):
-        with transform_increment_nesting():
+        from tensorplay.autograd import forward_ad
+
+        with transform_increment_nesting(), _transform_temp_leaf_scope():
+            create_graph = (
+                tensorplay.is_grad_enabled() or forward_ad.current_dual_level() >= 0
+            )
             error_if_complex("jacrev", args, is_input=True)
             vjp_out = _vjp_with_argnums(func, *args, argnums=argnums, has_aux=has_aux)
             if has_aux:
@@ -908,11 +1026,10 @@ def jacrev(
 
             primals = _slice_argnums(args, argnums)
             flat_primals, primals_spec = tree_flatten(primals)
-            keep_graph = _keeps_graph_for_transform(flat_primals) or _transform_depth.get() > 1
 
             def cotangent_pass(basis_chunk):
                 basis = tree_unflatten(list(basis_chunk), output_spec)
-                return vjp_fn(basis, retain_graph=True, create_graph=keep_graph)
+                return vjp_fn(basis, retain_graph=True, create_graph=create_graph)
 
             stacked = None
             for basis_chunk in _chunked_standard_basis_for_(
@@ -923,7 +1040,7 @@ def jacrev(
                         [piece.squeeze(0) for piece in basis_chunk], output_spec
                     )
                     chunk_jac = tree_leaves(
-                        vjp_fn(basis, retain_graph=True, create_graph=keep_graph)
+                        vjp_fn(basis, retain_graph=True, create_graph=create_graph)
                     )
                     chunk_jac = [piece.unsqueeze(0) for piece in chunk_jac]
                 else:
@@ -1391,24 +1508,40 @@ def linearize(func: Callable, *primals) -> tuple[Any, Callable]:
         >>> out, jvp_fn = linearize(tensorplay.sin, x)
         >>> tangent_out = jvp_fn(tensorplay.ones(5))
     """
+    from tensorplay.autograd import forward_ad
+
     flat_primals, primals_spec = tree_flatten(primals)
     assert_non_empty_list_of_tensors(flat_primals, "linearize(f, *primals)", "primals")
-    keep_graph = _keeps_graph_for_transform(flat_primals)
+    outer_grad_enabled = tensorplay.is_grad_enabled()
+    has_dual = forward_ad.current_dual_level() >= 0
 
-    with tensorplay.enable_grad():
-        flat_diff_primals = list(
-            _create_differentiable(flat_primals, "linearize(f, *primals)")
+    with transform_increment_nesting(), _transform_temp_leaf_scope() as temp_leaf_ids:
+        with tensorplay.enable_grad():
+            flat_diff_primals = list(
+                _create_differentiable(
+                    flat_primals,
+                    "linearize(f, *primals)",
+                    temp_leaf_ids=temp_leaf_ids,
+                )
+            )
+            primals_out = func(*tree_unflatten(flat_diff_primals, primals_spec))
+            flat_primals_out, primals_out_spec = tree_flatten(primals_out)
+            assert_non_empty_tensor_output(flat_primals_out, "linearize(f, *primals)")
+            placeholders = tuple(
+                tensorplay.zeros_like(out).requires_grad_(True)
+                for out in flat_primals_out
+            )
+            for placeholder in placeholders:
+                temp_leaf_ids.add(placeholder._impl_id)
+            cotangent_map = _autograd_grad(
+                flat_primals_out, flat_diff_primals, placeholders, create_graph=True
+            )
+        output = _undo_create_differentiable(
+            primals_out,
+            has_dual,
+            temp_leaf_ids=temp_leaf_ids,
+            preserve_outer_graph=outer_grad_enabled,
         )
-        primals_out = func(*tree_unflatten(flat_diff_primals, primals_spec))
-        flat_primals_out, primals_out_spec = tree_flatten(primals_out)
-        assert_non_empty_tensor_output(flat_primals_out, "linearize(f, *primals)")
-        placeholders = tuple(
-            tensorplay.zeros_like(out).requires_grad_(True) for out in flat_primals_out
-        )
-        cotangent_map = _autograd_grad(
-            flat_primals_out, flat_diff_primals, placeholders, create_graph=True
-        )
-    output = _undo_create_differentiable(primals_out, keep_graph)
 
     def jvp_fn(*tangents):
         flat_tangents, tangents_spec = tree_flatten(tangents)
@@ -1426,16 +1559,22 @@ def linearize(func: Callable, *primals) -> tuple[Any, Callable]:
                     f"have the same shape as primals. Got shape {tangent.shape} "
                     f"for a primal of shape {primal.shape}"
                 )
+        jvp_has_dual = forward_ad.current_dual_level() >= 0
+        jvp_grad_enabled = tensorplay.is_grad_enabled()
+        need_create_graph = jvp_grad_enabled or jvp_has_dual
         with tensorplay.enable_grad():
             flat_jvp_out = _autograd_grad(
                 cotangent_map,
                 placeholders,
                 flat_tangents,
                 retain_graph=True,
-                create_graph=keep_graph,
+                create_graph=need_create_graph,
             )
         return _undo_create_differentiable(
-            tree_unflatten(list(flat_jvp_out), primals_out_spec), keep_graph
+            tree_unflatten(list(flat_jvp_out), primals_out_spec),
+            jvp_has_dual,
+            temp_leaf_ids=temp_leaf_ids,
+            preserve_outer_graph=jvp_grad_enabled,
         )
 
     return output, jvp_fn
@@ -3390,43 +3529,69 @@ def debug_unwrap(tensor: Any, *, recurse: bool = True) -> Any:
 
 @doesnt_support_saved_tensors_hooks
 def grad_and_value_impl(func: Callable, argnums, has_aux, args, kwargs) -> Callable:
-    with tensorplay.enable_grad():
-        argnums = _normalize_argnums(argnums, len(args))
-        diff_args = _slice_argnums(args, argnums, as_tuple=False)
-        keep_graph = _keeps_graph_for_transform(diff_args)
-        diff_args = _create_differentiable(diff_args, "grad")
-        args = _replace_args(args, _as_tuple_for_replace(diff_args, argnums), argnums)
+    from tensorplay.autograd import forward_ad
 
-        output = func(*args, **kwargs)
-        aux: Any = None
-        if has_aux:
-            if not (isinstance(output, tuple) and len(output) == 2):
+    outer_grad_enabled = tensorplay.is_grad_enabled()
+    has_dual = forward_ad.current_dual_level() >= 0
+    need_create_graph = outer_grad_enabled or has_dual
+    with transform_increment_nesting(), _transform_temp_leaf_scope() as temp_leaf_ids:
+        with tensorplay.enable_grad():
+            argnums = _normalize_argnums(argnums, len(args))
+            diff_args = _slice_argnums(args, argnums, as_tuple=False)
+            diff_args = _create_differentiable(
+                diff_args, "grad", temp_leaf_ids=temp_leaf_ids
+            )
+            args = _replace_args(
+                args, _as_tuple_for_replace(diff_args, argnums), argnums
+            )
+
+            output = func(*args, **kwargs)
+            aux: Any = None
+            if has_aux:
+                if not (isinstance(output, tuple) and len(output) == 2):
+                    raise RuntimeError(
+                        "grad_and_value(f)(*args): output of function f should be a "
+                        "tuple: (output, aux) if has_aux is True"
+                    )
+                output, aux = output
+
+            if not isinstance(output, tensorplay.Tensor):
                 raise RuntimeError(
-                    "grad_and_value(f)(*args): output of function f should be a "
-                    "tuple: (output, aux) if has_aux is True"
+                    "grad_and_value(f)(*args): Expected f(*args) to return a Tensor, "
+                    f"got {type(output)}"
                 )
-            output, aux = output
+            if output.dim() != 0:
+                raise RuntimeError(
+                    "grad_and_value(f)(*args): Expected f(*args) to return a scalar "
+                    f"Tensor, got tensor with {output.dim()} dims. Maybe you wanted "
+                    "to use the vjp or jacrev APIs instead?"
+                )
 
-        if not isinstance(output, tensorplay.Tensor):
-            raise RuntimeError(
-                "grad_and_value(f)(*args): Expected f(*args) to return a Tensor, "
-                f"got {type(output)}"
+            flat_diff_args, spec = tree_flatten(diff_args)
+            flat_grad_input = _autograd_grad(
+                (output,), flat_diff_args, create_graph=need_create_graph
             )
-        if output.dim() != 0:
-            raise RuntimeError(
-                "grad_and_value(f)(*args): Expected f(*args) to return a scalar "
-                f"Tensor, got tensor with {output.dim()} dims. Maybe you wanted "
-                "to use the vjp or jacrev APIs instead?"
+            grad_input = tree_unflatten(list(flat_grad_input), spec)
+
+            grad_input = _undo_create_differentiable(
+                grad_input,
+                has_dual,
+                temp_leaf_ids=temp_leaf_ids,
+                preserve_outer_graph=outer_grad_enabled,
             )
-
-        flat_diff_args, spec = tree_flatten(diff_args)
-        flat_grad_input = _autograd_grad((output,), flat_diff_args, create_graph=True)
-        grad_input = tree_unflatten(list(flat_grad_input), spec)
-
-        grad_input = _undo_create_differentiable(grad_input, keep_graph)
-        output = _undo_create_differentiable(output, keep_graph)
-        if has_aux:
-            aux = _undo_create_differentiable(aux, keep_graph)
+            output = _undo_create_differentiable(
+                output,
+                has_dual,
+                temp_leaf_ids=temp_leaf_ids,
+                preserve_outer_graph=outer_grad_enabled,
+            )
+            if has_aux:
+                aux = _undo_create_differentiable(
+                    aux,
+                    has_dual,
+                    temp_leaf_ids=temp_leaf_ids,
+                    preserve_outer_graph=outer_grad_enabled,
+                )
 
     if has_aux:
         return grad_input, (output, aux)
