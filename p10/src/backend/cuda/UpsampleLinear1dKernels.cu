@@ -38,7 +38,8 @@ __global__ void upsample_linear1d_out_frame(
         for (int64_t c = 0; c < channels; ++c) {
             const scalar_t* iptr = idata + (n * channels + c) * width1;
             const accscalar_t val =
-                w0lambda * iptr[w1] + w1lambda * iptr[w1 + w1p];
+                w0lambda * static_cast<accscalar_t>(iptr[w1]) +
+                w1lambda * static_cast<accscalar_t>(iptr[w1 + w1p]);
             odata[(n * channels + c) * width2 + w2] = static_cast<scalar_t>(val);
         }
     }
@@ -65,9 +66,9 @@ __global__ void upsample_linear1d_backward_out_frame(
     const accscalar_t w1lambda = w1r - static_cast<accscalar_t>(w1);
     const accscalar_t w0lambda = static_cast<accscalar_t>(1) - w1lambda;
 
-    const accscalar_t val = odata[index];
-    atomicAdd(&idata[(n_c)*width1 + w1], static_cast<accscalar_t>(w0lambda * val));
-    atomicAdd(&idata[(n_c)*width1 + w1 + w1p], static_cast<accscalar_t>(w1lambda * val));
+    const accscalar_t val = static_cast<accscalar_t>(odata[index]);
+    atomicAdd(&idata[(n_c)*width1 + w1], static_cast<scalar_t>(w0lambda * val));
+    atomicAdd(&idata[(n_c)*width1 + w1 + w1p], static_cast<scalar_t>(w1lambda * val));
 }
 
 Tensor upsample_linear1d_cuda(const Tensor& self, const std::vector<int64_t>& output_size, bool align_corners, std::optional<double> scales) {

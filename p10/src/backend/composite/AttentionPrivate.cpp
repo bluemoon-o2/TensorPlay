@@ -2,6 +2,7 @@
 // They serve every backend; a backend with a fused kernel of its own registers
 // it under its key and answers first.
 
+#include "AttentionComposite.h"
 #include "AttentionPrivate.h"
 #include "Dispatcher.h"
 
@@ -45,6 +46,16 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> sdpa_fused_overrideable_backward(
            "registers its fused attention backward under");
 }
 
+Tensor sdpa_mask_backward(
+    const Tensor& grad_output, const Tensor& query, const Tensor& key,
+    const Tensor& value, const std::optional<Tensor>& attn_mask,
+    double dropout_p, bool is_causal, std::optional<double> scale,
+    bool enable_gqa, std::optional<double> softcap) {
+  return composite::sdpa_math_mask_backward_composite(
+      grad_output, query, key, value, attn_mask, dropout_p, is_causal, scale,
+      enable_gqa, softcap);
+}
+
 }  // namespace
 
 TENSORPLAY_LIBRARY_IMPL(Composite, AttentionPrivate) {
@@ -67,6 +78,7 @@ TENSORPLAY_LIBRARY_IMPL(Composite, AttentionPrivate) {
          sdpa_fused_overrideable);
   m.impl("_scaled_dot_product_fused_attention_overrideable_backward",
          sdpa_fused_overrideable_backward);
+  m.impl("_scaled_dot_product_attention_mask_backward", sdpa_mask_backward);
 }
 
 }  // namespace attention

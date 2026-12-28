@@ -827,29 +827,24 @@ Tensor conv3d_grad_bias_cuda(const Tensor& grad_output, const Tensor& input, con
                              const std::vector<int64_t>& stride,
                              const std::vector<int64_t>& padding,
                              const std::vector<int64_t>& dilation, int64_t groups) {
-#ifdef USE_CUDNN
-    Tensor grad_output_c = grad_output.is_contiguous() ? grad_output : grad_output.contiguous();
-    cudnnHandle_t handle = CUDAContext::getCudnnHandle();
-    Tensor grad_bias = Tensor::empty({grad_output_c.size(1)}, grad_output_c.dtype(),
-                                     grad_output_c.device());
-
-    TensorDescNd dy_desc;
-    dy_desc.set(grad_output_c);
-    TensorDescNd db_desc;
-    db_desc.set(std::vector<int64_t>{1, grad_bias.size(0), 1, 1, 1}, grad_bias.dtype());
-
-    float alpha = 1.0f, beta = 0.0f;
-    double alpha_d = 1.0, beta_d = 0.0;
-    void* alpha_p = conv_alpha_ptr(grad_output_c.dtype(), alpha, alpha_d);
-    void* beta_p = grad_output_c.dtype() == DType::Float64 ? static_cast<void*>(&beta_d)
-                                                           : static_cast<void*>(&beta);
-    CUDNN_CHECK(cudnnConvolutionBackwardBias(handle, alpha_p, dy_desc,
-                                             grad_output_c.data_ptr(), beta_p, db_desc,
-                                             grad_bias.data_ptr()));
+    (void)input;
+    (void)stride;
+    (void)padding;
+    (void)dilation;
+    (void)groups;
+    // Reduce over batch and spatial dims (N, D, H, W).  Float16/BFloat16
+    // accumulate in FP32 and cast back so all floating dtypes (including
+    // BFloat16, which legacy cuDNN bias backward rejects) work uniformly.
+    const DType result_dtype = weight.defined() ? weight.dtype() : grad_output.dtype();
+    const bool accumulate_fp32 =
+        grad_output.dtype() == DType::BFloat16 || grad_output.dtype() == DType::Float16;
+    Tensor grad_bias = accumulate_fp32
+        ? grad_output.sum(std::vector<int64_t>{0, 2, 3, 4}, false, DType::Float32)
+        : grad_output.sum(std::vector<int64_t>{0, 2, 3, 4});
+    if (grad_bias.dtype() != result_dtype) {
+        grad_bias = grad_bias.to(result_dtype);
+    }
     return grad_bias;
-#else
-    TP_THROW(NotImplementedError, "conv3d_grad_bias_cuda requires cuDNN");
-#endif
 }
 
 TENSORPLAY_LIBRARY_IMPL(CUDA, Conv3dKernels) {

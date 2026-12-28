@@ -2784,6 +2784,9 @@
   dispatch:
     CPU: sdpa_backward_kernel_cpu
 
+- func: _scaled_dot_product_attention_mask_backward(Tensor grad_output, Tensor query, Tensor key, Tensor value, Tensor? attn_mask=None, float dropout_p=0.0, bool is_causal=False, *, float? scale=None, bool enable_gqa=False, float? softcap=None) -> Tensor
+  variants: function
+
 - func: _scaled_dot_product_attention_backward_with_lse(Tensor grad_output, Tensor query, Tensor key, Tensor value, Tensor output, Tensor logsumexp, bool is_causal=false, int impl=0) -> (Tensor grad_query, Tensor grad_key, Tensor grad_value)
   variants: function
   dispatch:

@@ -6,6 +6,7 @@
 #include "Utils.h"
 #include "CUDARuntime.h"
 #include "Complex.h"
+#include "autocast_mode.h"
 #include "tensorplay/ops/TPXOpsGenerated.h"
 
 #include <cuda_runtime.h>
@@ -497,6 +498,9 @@ inline DType distance_output_dtype(DType dtype) {
 }
 
 Tensor euclidean_distance_matmul(const Tensor& x1, const Tensor& x2) {
+    // Preserve input dtype for internal matmul when called under autocast.
+    ::tensorplay::autocast::ExcludeAutocastGuard no_autocast_cuda(DeviceType::CUDA);
+    ::tensorplay::autocast::ExcludeAutocastGuard no_autocast_cpu(DeviceType::CPU);
     Tensor x1_norm = x1.pow(Scalar(2)).sum(
         std::vector<int64_t>{-1}, true);
     Tensor x1_pad = Tensor::ones_like(x1_norm);

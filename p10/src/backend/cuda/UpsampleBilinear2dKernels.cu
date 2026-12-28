@@ -54,11 +54,11 @@ __global__ void upsample_bilinear2d_out_frame(
         for (int64_t c = 0; c < channels; ++c) {
             const scalar_t* iptr = idata + (n * channels + c) * height1 * width1;
             const accscalar_pack_t val = h0lambda *
-                    (w0lambda * iptr[h1 * width1 + w1] +
-                     w1lambda * iptr[h1 * width1 + w1 + w1p]) +
+                    (w0lambda * static_cast<accscalar_t>(iptr[h1 * width1 + w1]) +
+                     w1lambda * static_cast<accscalar_t>(iptr[h1 * width1 + w1 + w1p])) +
                 h1lambda *
-                    (w0lambda * iptr[(h1 + h1p) * width1 + w1] +
-                     w1lambda * iptr[(h1 + h1p) * width1 + w1 + w1p]);
+                    (w0lambda * static_cast<accscalar_t>(iptr[(h1 + h1p) * width1 + w1]) +
+                     w1lambda * static_cast<accscalar_t>(iptr[(h1 + h1p) * width1 + w1 + w1p]));
             odata[(n * channels + c) * height2 * width2 + h2 * width2 + w2] = static_cast<scalar_t>(val);
         }
     }
@@ -93,7 +93,7 @@ __global__ void upsample_bilinear2d_backward_out_frame(
     const accscalar_t w1lambda = w1r - static_cast<accscalar_t>(w1);
     const accscalar_t w0lambda = static_cast<accscalar_t>(1) - w1lambda;
 
-    const accscalar_t val = odata[n_c * height2 * width2 + h2 * width2 + w2];
+    const accscalar_t val = static_cast<accscalar_t>(odata[n_c * height2 * width2 + h2 * width2 + w2]);
     scalar_t* base = idata + n_c * height1 * width1;
     atomicAdd(base + h1 * width1 + w1, static_cast<scalar_t>(h0lambda * w0lambda * val));
     atomicAdd(base + h1 * width1 + w1 + w1p, static_cast<scalar_t>(h0lambda * w1lambda * val));
@@ -263,7 +263,7 @@ __global__ void aa_2d_horizontal_frame(
     const accscalar_t* w = weights + static_cast<size_t>(w2) * max_taps;
     const scalar_t* src = in + h1nc * W1;
     accscalar_t acc = 0;
-    for (int64_t j = 0; j < n; ++j) acc += w[j] * src[lo + j];
+    for (int64_t j = 0; j < n; ++j) acc += w[j] * static_cast<accscalar_t>(src[lo + j]);
     scratch[index] = static_cast<scalar_t>(acc);
 }
 
@@ -283,7 +283,7 @@ __global__ void aa_2d_vertical_frame(
     const accscalar_t* w = weights + static_cast<size_t>(h2) * max_taps;
     accscalar_t acc = 0;
     for (int64_t k = 0; k < n; ++k)
-        acc += w[k] * scratch[(nc * H1 + lo + k) * W2 + w2];
+        acc += w[k] * static_cast<accscalar_t>(scratch[(nc * H1 + lo + k) * W2 + w2]);
     out[index] = static_cast<scalar_t>(acc);
 }
 
@@ -300,8 +300,8 @@ __global__ void aa_2d_backward_frame(
     const int64_t w2 = index % W2;
     const int64_t h2 = (index / W2) % H2;
     const int64_t nc = index / (W2 * H2);
-    const scalar_t g = go[index];
-    if (g == static_cast<scalar_t>(0)) return;
+    const accscalar_t g = static_cast<accscalar_t>(go[index]);
+    if (g == static_cast<accscalar_t>(0)) return;
     const int64_t ylo = begins_h[h2];
     const int64_t yn = taps_h[h2];
     const int64_t xlo = begins_w[w2];
@@ -310,10 +310,10 @@ __global__ void aa_2d_backward_frame(
     const accscalar_t* wx = weights_w + static_cast<size_t>(w2) * max_taps_w;
     scalar_t* base = gi + nc * H1 * W1;
     for (int64_t k = 0; k < yn; ++k) {
-        const scalar_t gy = static_cast<scalar_t>(wy[k]) * g;
+        const accscalar_t gy = wy[k] * g;
         scalar_t* row = base + (ylo + k) * W1;
         for (int64_t j = 0; j < xn; ++j)
-            atomicAdd(row + xlo + j, static_cast<scalar_t>(wx[j]) * gy);
+            atomicAdd(row + xlo + j, static_cast<scalar_t>(wx[j] * gy));
     }
 }
 

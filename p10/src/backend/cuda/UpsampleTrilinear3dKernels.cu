@@ -58,18 +58,18 @@ __global__ void upsample_trilinear3d_out_frame(
             const scalar_t* iptr = idata + (n * channels + c) * depth1 * height1 * width1;
             const accscalar_t val = t0lambda *
                     (h0lambda *
-                         (w0lambda * iptr[(t1 * height1 + h1) * width1 + w1] +
-                          w1lambda * iptr[(t1 * height1 + h1) * width1 + w1 + w1p]) +
+                         (w0lambda * static_cast<accscalar_t>(iptr[(t1 * height1 + h1) * width1 + w1]) +
+                          w1lambda * static_cast<accscalar_t>(iptr[(t1 * height1 + h1) * width1 + w1 + w1p])) +
                      h1lambda *
-                         (w0lambda * iptr[(t1 * height1 + h1 + h1p) * width1 + w1] +
-                          w1lambda * iptr[(t1 * height1 + h1 + h1p) * width1 + w1 + w1p])) +
+                         (w0lambda * static_cast<accscalar_t>(iptr[(t1 * height1 + h1 + h1p) * width1 + w1]) +
+                          w1lambda * static_cast<accscalar_t>(iptr[(t1 * height1 + h1 + h1p) * width1 + w1 + w1p]))) +
                 t1lambda *
                     (h0lambda *
-                         (w0lambda * iptr[((t1 + t1p) * height1 + h1) * width1 + w1] +
-                          w1lambda * iptr[((t1 + t1p) * height1 + h1) * width1 + w1 + w1p]) +
+                         (w0lambda * static_cast<accscalar_t>(iptr[((t1 + t1p) * height1 + h1) * width1 + w1]) +
+                          w1lambda * static_cast<accscalar_t>(iptr[((t1 + t1p) * height1 + h1) * width1 + w1 + w1p])) +
                      h1lambda *
-                         (w0lambda * iptr[((t1 + t1p) * height1 + h1 + h1p) * width1 + w1] +
-                          w1lambda * iptr[((t1 + t1p) * height1 + h1 + h1p) * width1 + w1 + w1p]));
+                         (w0lambda * static_cast<accscalar_t>(iptr[((t1 + t1p) * height1 + h1 + h1p) * width1 + w1]) +
+                          w1lambda * static_cast<accscalar_t>(iptr[((t1 + t1p) * height1 + h1 + h1p) * width1 + w1 + w1p])));
             odata[((n * channels + c) * depth2 + t2) * (height2 * width2) + h2 * width2 + w2] =
                 static_cast<scalar_t>(val);
         }
@@ -112,7 +112,8 @@ __global__ void upsample_trilinear3d_backward_out_frame(
     const accscalar_t w1lambda = w1r - static_cast<accscalar_t>(w1);
     const accscalar_t w0lambda = static_cast<accscalar_t>(1) - w1lambda;
 
-    const accscalar_t val = odata[((n_c)*depth2 + t2) * (height2 * width2) + h2 * width2 + w2];
+    const accscalar_t val = static_cast<accscalar_t>(
+        odata[((n_c)*depth2 + t2) * (height2 * width2) + h2 * width2 + w2]);
     scalar_t* base = idata + n_c * depth1 * height1 * width1;
     for (int dk = 0; dk < 2; ++dk) {
         const accscalar_t dt = dk == 0 ? t0lambda : t1lambda;

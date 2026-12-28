@@ -3814,6 +3814,13 @@ def scaled_dot_product_attention_backward(grad_output, query, key, value, attn_m
             return _captured
     return _C.scaled_dot_product_attention_backward(grad_output, query, key, value, attn_mask, dropout_p, is_causal, scale=scale, enable_gqa=enable_gqa, softcap=softcap)
 
+def _scaled_dot_product_attention_mask_backward(grad_output, query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False, softcap=None):
+    if _graph_state._TRACE_DEPTH:
+        _captured = _capture_call(_scaled_dot_product_attention_mask_backward, (grad_output, query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, softcap), {})
+        if _captured is not None:
+            return _captured
+    return _C._scaled_dot_product_attention_mask_backward(grad_output, query, key, value, attn_mask, dropout_p, is_causal, scale=scale, enable_gqa=enable_gqa, softcap=softcap)
+
 def _scaled_dot_product_attention_backward_with_lse(grad_output, query, key, value, output, logsumexp, is_causal=False, impl=0):
     if _graph_state._TRACE_DEPTH:
         _captured = _capture_call(_scaled_dot_product_attention_backward_with_lse, (grad_output, query, key, value, output, logsumexp, is_causal, impl), {})

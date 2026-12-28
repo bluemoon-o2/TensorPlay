@@ -5,6 +5,7 @@
 #include "Dispatcher.h"
 #include "Exception.h"
 #include "TypePromotion.h"
+#include "autocast_mode.h"
 #include "tensorplay/ops/TPXOpsGenerated.h"
 #include "Autograd.h"
 
@@ -119,6 +120,8 @@ Tensor distance_slope(const Tensor& diff, const Tensor& dist, double p) {
 // and several elementwise passes over it, which is why the op sat ~80x behind.
 Tensor _cdist_backward_native(const Tensor& grad, const Tensor& x1, const Tensor& x2,
                               double p, const Tensor& cdist) {
+    // Preserve x1/x2 dtype for internal matmul when backward runs inside autocast.
+    ::tensorplay::autocast::ExcludeAutocastGuard no_autocast(x1.device().type());
     if (p == 2) {
         const Tensor safe_dist = ops::where(
             ops::eq(cdist, Scalar(0)), ops::ones_like(cdist), cdist);

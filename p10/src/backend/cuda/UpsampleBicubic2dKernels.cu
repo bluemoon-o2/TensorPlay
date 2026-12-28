@@ -52,10 +52,11 @@ __global__ void upsample_bicubic2d_out_frame(
     const int64_t in_y = static_cast<int64_t>(floorf(real_y));
     const accscalar_t t_y = real_y - static_cast<accscalar_t>(in_y);
 
-    auto get_value_bounded = [&](int64_t n, int64_t c, int64_t y, int64_t x) -> scalar_t {
+    auto get_value_bounded = [&](int64_t n, int64_t c, int64_t y, int64_t x) -> accscalar_t {
         const int64_t access_y = max(min(y, input_height - 1), static_cast<int64_t>(0));
         const int64_t access_x = max(min(x, input_width - 1), static_cast<int64_t>(0));
-        return idata[(n * channels + c) * input_height * input_width + access_y * input_width + access_x];
+        return static_cast<accscalar_t>(
+            idata[(n * channels + c) * input_height * input_width + access_y * input_width + access_x]);
     };
 
     for (int64_t n = 0; n < batchsize; n++) {

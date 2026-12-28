@@ -190,7 +190,9 @@ __host__ __device__ inline int64_t nearest_exact_source_index_h(float scale, int
     switch ((t).dtype()) { \
         case DType::Float32: { using scalar_t = float; using accscalar_t = float; __VA_ARGS__; break; } \
         case DType::Float64: { using scalar_t = double; using accscalar_t = double; __VA_ARGS__; break; } \
-        default: TP_THROW(NotImplementedError, "cuda upsample only supports Float32/Float64"); \
+        case DType::Float16: { using scalar_t = Half; using accscalar_t = float; __VA_ARGS__; break; } \
+        case DType::BFloat16: { using scalar_t = BFloat16; using accscalar_t = float; __VA_ARGS__; break; } \
+        default: TP_THROW(NotImplementedError, "cuda upsample does not support this dtype"); \
     }
 
 // Per-dtype dispatch for the nearest-neighbour families.

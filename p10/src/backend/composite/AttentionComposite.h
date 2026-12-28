@@ -7,6 +7,7 @@
 
 #include "Tensor.h"
 #include "Exception.h"
+#include "autocast_mode.h"
 #include "tensorplay/ops/TPXOpsGenerated.h"
 
 #include <algorithm>
@@ -725,6 +726,59 @@ inline std::tuple<Tensor, Tensor, Tensor> sdpa_math_backward_composite(
   }
   return {d_query.to(query.dtype()), d_key.to(key.dtype()),
           d_value.to(value.dtype())};
+}
+
+// Gradient of scaled dot-product attention with respect to an additive
+// floating-point attn_mask.  The mask enters pre-softmax scores verbatim
+// (after optional logit softcap), so its gradient is d_scores reduced back
+// to the mask's broadcast shape via sum_to_size.
+inline Tensor sdpa_math_mask_backward_composite(
+    const Tensor& grad_output, const Tensor& query, const Tensor& key,
+    const Tensor& value, const std::optional<Tensor>& attn_mask,
+    double dropout_p, bool is_causal, const std::optional<double>& scale,
+    bool enable_gqa, std::optional<double> softcap = std::nullopt) {
+  using ops::matmul, ops::mul, ops::transpose, ops::sum, ops::add, ops::sub,
+      ops::sum_to_size;
+  if (!attn_mask.has_value() || !attn_mask->defined() ||
+      !isFloatingType(attn_mask->dtype())) {
+    return Tensor();
+  }
+  check_softcap_dropout(softcap, dropout_p);
+  const Tensor& m = *attn_mask;
+  if (grad_output.numel() == 0 || query.numel() == 0 || key.numel() == 0 ||
+      value.numel() == 0) {
+    return ops::zeros_like(m);
+  }
+  ::tensorplay::autocast::ExcludeAutocastGuard no_autocast(query.device().type());
+
+  auto [k, v] = expand_gqa(query, key, value, enable_gqa);
+  const double s = math_scale_factor(scale, query.size(-1));
+  const bool half_to_float = query.dtype() == DType::Float16 ||
+                             query.dtype() == DType::BFloat16;
+  const DType compute = half_to_float ? DType::Float32 : query.dtype();
+  Tensor q = query.dtype() == compute ? query : tpx::to(query, compute, false, false);
+  Tensor kk = k.dtype() == compute ? k : tpx::to(k, compute, false, false);
+  Tensor vv = v.dtype() == compute ? v : tpx::to(v, compute, false, false);
+  Tensor go = grad_output.dtype() == compute ? grad_output
+                                             : tpx::to(grad_output, compute, false, false);
+
+  Tensor scores = matmul(mul(q, Scalar(s)), transpose(kk, -2, -1));
+  if (softcap_active(softcap)) {
+    scores = apply_softcap(scores, softcap).first;
+  }
+  if (is_causal) {
+    scores = add(scores, causal_additive_mask(scores.size(-2), scores.size(-1),
+                                              scores.dtype(), scores.device()));
+  }
+  scores = add(scores, m.dtype() == compute ? m : tpx::to(m, compute, false, false));
+
+  Tensor probs = safe_softmax_lastdim(scores);
+  Tensor d_probs = matmul(go, transpose(vv, -2, -1));
+  Tensor d_scores = mul(
+      probs, sub(d_probs, sum(mul(d_probs, probs), {-1}, /*keepdim=*/true)));
+  Tensor grad_mask = sum_to_size(d_scores, static_cast<std::vector<int64_t>>(m.shape()));
+  return grad_mask.dtype() == m.dtype() ? grad_mask
+                                        : tpx::to(grad_mask, m.dtype(), false, false);
 }
 
 } // namespace composite

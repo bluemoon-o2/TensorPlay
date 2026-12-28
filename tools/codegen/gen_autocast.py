@@ -32,7 +32,7 @@ AT_FORALL_FP32 = [
     'layer_norm', 'native_layer_norm', 'nll_loss', 'mse_loss',
     # Additional transcendental, distance, and loss entries.
     'erfinv', 'reciprocal', 'pow.Tensor_Scalar', 'pow.Tensor_Tensor',
-    'softplus', 'renorm', 'logsumexp', 'dist', 'pdist',
+    'softplus', 'renorm', 'logsumexp', 'dist', 'pdist', 'cdist', '_cdist_forward',
     'kl_div', 'l1_loss', 'smooth_l1_loss', 'huber_loss',
     'binary_cross_entropy_with_logits', 'poisson_nll_loss',
     'cosine_embedding_loss', 'hinge_embedding_loss',
@@ -75,7 +75,7 @@ CPU_FP32 = [
     'avg_pool3d', 'binary_cross_entropy', 'grid_sampler', 'polar',
     'prod', 'prod.dim_IntList',
     'quantile', 'nanquantile',
-    'stft', 'cdist',
+    'stft', 'cdist', '_cdist_forward',
     'trace', 'view_as_complex',
     'cholesky_inverse', 'cholesky_solve', 'inverse',
     'lu_solve', 'orgqr', 'ormqr', 'pinverse',

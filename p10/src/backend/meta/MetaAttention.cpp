@@ -472,6 +472,22 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel(
             empty_meta(shape_of(value), value.dtype(), value.device())};
 }
 
+Tensor sdpa_mask_backward_kernel(
+    const Tensor& /*grad_output*/, const Tensor& query, const Tensor& key,
+    const Tensor& value, const std::optional<Tensor>& attn_mask,
+    double /*dropout_p*/, bool /*is_causal*/, std::optional<double> /*scale*/,
+    bool enable_gqa, std::optional<double> /*softcap*/) {
+    if (!attn_mask.has_value() || !attn_mask->defined() ||
+        !isFloatingType(attn_mask->dtype())) {
+        return Tensor();
+    }
+    std::vector<int64_t> key_shape;
+    std::vector<int64_t> value_shape;
+    check_attention_shapes(query, key, value, enable_gqa, key_shape, value_shape);
+    return empty_meta(shape_of(*attn_mask), attn_mask->dtype(),
+                      attn_mask->device());
+}
+
 std::tuple<Tensor, Tensor, Tensor> sdpa_backward_with_lse_kernel(
     const Tensor& grad_output, const Tensor& query, const Tensor& key,
     const Tensor& value, const Tensor& output, const Tensor& logsumexp,
@@ -571,6 +587,8 @@ TENSORPLAY_LIBRARY_IMPL(Meta, MetaAttention) {
     m.impl("scaled_dot_product_attention", sdpa_kernel);
     m.impl("_scaled_dot_product_attention_with_lse", sdpa_with_lse_kernel);
     m.impl("scaled_dot_product_attention_backward", sdpa_backward_kernel);
+    m.impl("_scaled_dot_product_attention_mask_backward",
+           sdpa_mask_backward_kernel);
     m.impl("_scaled_dot_product_attention_backward_with_lse",
            sdpa_backward_with_lse_kernel);
     m.impl("_scaled_dot_product_attention_math", sdpa_math_kernel);
