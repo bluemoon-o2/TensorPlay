@@ -1,0 +1,278 @@
+name: Setup Hygon DCU Toolkit
+description: >-
+  Download, checksum-verify, and extract the Hygon DTK toolkit on a GPU-less
+  runner. The tarball is kept in the Actions cache so every build and test lane
+  in a matrix restores it instead of re-downloading from the vendor mirror.
+
+inputs:
+  url:
+    description: DTK tarball URL (single gzip-compressed tar with one top-level directory).
+    required: true
+  md5:
+    description: Expected MD5 checksum of the tarball (empty skips MD5 verification).
+    required: false
+    default: ""
+  sha256:
+    description: Expected SHA-256 checksum of the tarball (empty skips SHA-256 verification).
+    required: false
+    default: ""
+  root:
+    description: Directory the DTK tree is extracted into (DTK_ROOT).
+    required: false
+    default: /opt/dtk
+  cache-key:
+    description: >-
+      Actions cache key for the tarball. Empty disables the cache and downloads
+      the archive in every job.
+    required: false
+    default: ""
+  extract:
+    description: >-
+      Set to "false" to only populate the cache and skip extraction/export
+      (used by the toolkit pre-population job).
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Restore cached DTK tarball
+      id: cache
+      if: ${{ inputs.cache-key != '' }}
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/dtk-toolkit.tar.gz
+        key: ${{ inputs.cache-key }}
+
+    - name: Download DTK tarball
+      if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+      shell: bash
+      env:
+        DTK_URL: ${{ inputs.url }}
+        DTK_ARCHIVE: ${{ runner.temp }}/dtk-toolkit.tar.gz
+      run: |
+        set -euo pipefail
+        mkdir -p "$(dirname "$DTK_ARCHIVE")"
+        rm -f "$DTK_ARCHIVE"
+        # The vendor mirror throttles single connections heavily, so large
+        # toolkits are fetched as parallel byte ranges with per-range retries.
+        # Fall back to one plain request when the mirror does not serve ranges.
+        probe_headers="$(mktemp)"
+        probe_code="$(curl -fsSL -r 0-0 -D "$probe_headers" -o /dev/null \
+          -w '%{http_code}' "$DTK_URL" || true)"
+        total_size="$(grep -i '^content-range:' "$probe_headers" | tail -1 \
+          | sed -E 's#.*/([0-9]+).*#\1#' | tr -d '\r' || true)"
+        rm -f "$probe_headers"
+        if [[ "$probe_code" == "206" && "$total_size" =~ ^[0-9]+$ && "$total_size" -gt 1048576 ]]; then
+          parts_dir="$(mktemp -d)"
+          chunks=64
+          chunk=$(( (total_size + chunks - 1) / chunks ))
+          echo "Downloading DTK (${total_size} bytes) in ${chunks} parallel ranges..."
+          pids=()
+          for i in $(seq 0 $((chunks - 1))); do
+            (
+              start=$(( i * chunk ))
+              end=$(( start + chunk - 1 ))
+              if (( end >= total_size )); then end=$(( total_size - 1 )); fi
+              expected=$(( end - start + 1 ))
+              part="$parts_dir/part.$(printf '%03d' "$i")"
+              for attempt in $(seq 1 30); do
+                rm -f "$part"
+                if curl -fsSL --connect-timeout 30 --speed-time 60 --speed-limit 16384 \
+                     --retry 3 --retry-delay 2 --retry-all-errors \
+                     -r "${start}-${end}" -o "$part" "$DTK_URL" \
+                   && [[ "$(stat -c%s "$part" 2>/dev/null || echo 0)" == "$expected" ]]; then
+                  exit 0
+                fi
+                echo "Retrying DTK range ${i} (attempt ${attempt}/30)..." >&2
+                sleep 2
+              done
+              echo "::error::Failed to download DTK range ${i} (${start}-${end})" >&2
+              exit 1
+            ) &
+            pids+=("$!")
+          done
+          failed=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || failed=1
+          done
+          if (( failed )); then
+            rm -rf "$parts_dir"
+            echo "::error::One or more DTK range downloads failed"
+            exit 1
+          fi
+          : > "$DTK_ARCHIVE"
+          for part in "$parts_dir"/part.*; do
+            cat "$part" >> "$DTK_ARCHIVE"
+            rm -f "$part"
+          done
+          rmdir "$parts_dir"
+          actual_size="$(stat -c%s "$DTK_ARCHIVE")"
+          if [[ "$actual_size" != "$total_size" ]]; then
+            echo "::error::DTK archive size mismatch: got ${actual_size}, expected ${total_size}"
+            exit 1
+          fi
+        else
+          echo "Range download unavailable; downloading DTK in one connection..."
+          curl -fL --retry 10 --retry-delay 5 --retry-all-errors \
+            --connect-timeout 30 --speed-time 120 --speed-limit 1024 \
+            -o "$DTK_ARCHIVE" "$DTK_URL"
+        fi
+        ls -lh "$DTK_ARCHIVE"
+
+    - name: Verify DTK tarball checksum
+      shell: bash
+      env:
+        DTK_ARCHIVE: ${{ runner.temp }}/dtk-toolkit.tar.gz
+        DTK_MD5: ${{ inputs.md5 }}
+        DTK_SHA256: ${{ inputs.sha256 }}
+      run: |
+        set -euo pipefail
+        if [[ -n "$DTK_MD5" ]]; then
+          echo "${DTK_MD5}  ${DTK_ARCHIVE}" | md5sum -c -
+        fi
+        if [[ -n "$DTK_SHA256" ]]; then
+          echo "${DTK_SHA256}  ${DTK_ARCHIVE}" | sha256sum -c -
+        fi
+
+    - name: Save DTK tarball to the Actions cache
+      if: ${{ inputs.cache-key != '' && steps.cache.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ runner.temp }}/dtk-toolkit.tar.gz
+        key: ${{ inputs.cache-key }}
+
+    - name: Extract DTK toolkit
+      if: ${{ inputs.extract == 'true' }}
+      shell: bash
+      env:
+        DTK_ARCHIVE: ${{ runner.temp }}/dtk-toolkit.tar.gz
+        DTK_ROOT: ${{ inputs.root }}
+      run: |
+        set -euo pipefail
+        SUDO=""
+        if [[ "$(id -u)" != "0" ]]; then SUDO=sudo; fi
+        $SUDO rm -rf "$DTK_ROOT"
+        $SUDO mkdir -p "$DTK_ROOT"
+        $SUDO tar -xzf "$DTK_ARCHIVE" --strip-components=1 -C "$DTK_ROOT"
+        rm -f "$DTK_ARCHIVE"
+
+        # Fail here, with the actual layout, instead of deep inside CMake.
+        for required in \
+          include/hip/hip_runtime.h \
+          include/miopen/miopen.h \
+          include/rccl/rccl.h \
+          bin/hipconfig \
+          lib \
+          hip/lib \
+          dcc/gcvm/lib; do
+          if [[ ! -e "$DTK_ROOT/$required" ]]; then
+            echo "::error::DTK archive layout is missing $DTK_ROOT/$required"
+            $SUDO find "$DTK_ROOT" -maxdepth 2 -mindepth 1 | sort | head -80
+            exit 1
+          fi
+        done
+
+        # Replicate the official DTK env.sh environment so CMake, the HIP
+        # compiler, and runtime loaders find every component without the
+        # driver-level /opt/hyhal install that GPU-less CI runners lack.
+        echo "DTK_ROOT=$DTK_ROOT" >> "$GITHUB_ENV"
+        echo "DTKROOT=$DTK_ROOT" >> "$GITHUB_ENV"
+        echo "ROCM_PATH=$DTK_ROOT" >> "$GITHUB_ENV"
+        echo "HIP_PATH=$DTK_ROOT/hip" >> "$GITHUB_ENV"
+        echo "MIOPEN_FIND_MODE=3" >> "$GITHUB_ENV"
+
+        path_dirs=()
+        for dir in \
+          "$DTK_ROOT/bin" \
+          "$DTK_ROOT/llvm/bin" \
+          "$DTK_ROOT/dcc/bin" \
+          "$DTK_ROOT/hip/bin" \
+          "$DTK_ROOT/hip/bin/hipify" \
+          "$DTK_ROOT/opencl/bin" \
+          "$DTK_ROOT/.hyhal/bin" \
+          "$DTK_ROOT/.hyhal/rocm_smi/bin" \
+          "/opt/hyhal/bin"; do
+          if [[ -d "$dir" ]]; then
+            path_dirs+=("$dir")
+            echo "$dir" >> "$GITHUB_PATH"
+          fi
+        done
+
+        lib_dirs=()
+        for dir in \
+          "$DTK_ROOT/lib" \
+          "$DTK_ROOT/lib64" \
+          "/opt/hyhal/lib" \
+          "/opt/hyhal/lib64" \
+          "$DTK_ROOT/dushmem/lib" \
+          "$DTK_ROOT/opencl/lib" \
+          "$DTK_ROOT/dcc/gcvm/lib" \
+          "$DTK_ROOT/hip/lib" \
+          "$DTK_ROOT/llvm/lib" \
+          "$DTK_ROOT/dcc/lib" \
+          "$DTK_ROOT/.hyhal/lib" \
+          "$DTK_ROOT/.hyhal/lib64" \
+          "$DTK_ROOT/.hyhal/rocm_smi/lib"; do
+          if [[ -d "$dir" ]] && [[ ":${LD_LIBRARY_PATH:-}:" != *":$dir:"* ]]; then
+            lib_dirs+=("$dir")
+          fi
+        done
+        if (( ${#lib_dirs[@]} > 0 )); then
+          joined="$(IFS=:; echo "${lib_dirs[*]}")"
+          echo "LD_LIBRARY_PATH=${joined}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+        fi
+
+        library_dirs=()
+        for dir in \
+          "/opt/hyhal/lib" \
+          "$DTK_ROOT/opencl/lib" \
+          "$DTK_ROOT/dushmem/lib" \
+          "$DTK_ROOT/.hyhal/lib" \
+          "$DTK_ROOT/.hyhal/lib64" \
+          "$DTK_ROOT/.hyhal/rocm_smi/lib"; do
+          if [[ -d "$dir" ]]; then
+            library_dirs+=("$dir")
+          fi
+        done
+        if (( ${#library_dirs[@]} > 0 )); then
+          joined="$(IFS=:; echo "${library_dirs[*]}")"
+          echo "LIBRARY_PATH=${joined}${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
+        fi
+
+        include_dirs=()
+        for dir in \
+          "$DTK_ROOT/include" \
+          "/opt/hyhal/include" \
+          "$DTK_ROOT/llvm/include" \
+          "$DTK_ROOT/opencl/include" \
+          "$DTK_ROOT/dcc/gcvm/include" \
+          "$DTK_ROOT/dushmem/include" \
+          "$DTK_ROOT/.hyhal/include" \
+          "$DTK_ROOT/.hyhal/rocm_smi/include"; do
+          if [[ -d "$dir" ]]; then
+            include_dirs+=("$dir")
+          fi
+        done
+        if (( ${#include_dirs[@]} > 0 )); then
+          joined="$(IFS=:; echo "${include_dirs[*]}")"
+          echo "C_INCLUDE_PATH=${joined}${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}" >> "$GITHUB_ENV"
+          echo "CPLUS_INCLUDE_PATH=${joined}${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}" >> "$GITHUB_ENV"
+        fi
+
+        prefix_dirs=("$DTK_ROOT")
+        for dir in \
+          "$DTK_ROOT/lib/cmake" \
+          "$DTK_ROOT/dcc/comgr/lib64/cmake" \
+          "$DTK_ROOT/.hyhal/lib/cmake" \
+          "$DTK_ROOT/.hyhal/rocm_smi" \
+          "/opt/hyhal"; do
+          if [[ -d "$dir" ]]; then
+            prefix_dirs+=("$dir")
+          fi
+        done
+        joined="$(IFS=:; echo "${prefix_dirs[*]}")"
+        echo "CMAKE_PREFIX_PATH=${joined}${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}" >> "$GITHUB_ENV"
+
+        echo "DTK_ROOT=$DTK_ROOT"
+        echo "hipconfig: $("$DTK_ROOT/bin/hipconfig" --version || true)"

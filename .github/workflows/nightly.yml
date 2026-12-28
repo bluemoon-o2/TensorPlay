@@ -1,7 +1,7 @@
 name: nightly
 
 # Nightly preview wheels are built by their own pipeline, separate from the
-# trunk CI gate and the release publisher.  Like PyTorch, it is triggered by
+# trunk CI gate and the release publisher.  It is triggered by
 # a dedicated nightly branch, ciflow/nightly tags, or workflow_dispatch, with
 # a daily schedule filling gaps.  The version follows the
 # X.Y.0.dev<UTC date>[+cuXXX|+cpu] rule computed by
@@ -68,11 +68,29 @@ on:
           Space-separated ROCm variants from .github/config/rocm-variants.json to
           build. Empty builds every variant listed in the rocm platform
           definitions of .github/config/wheel-platforms.json.
+      dcu_variants:
+        required: false
+        type: string
+        default: ""
+        description: >-
+          Space-separated DCU variants from .github/config/dcu-variants.json to
+          build. Empty builds every variant listed in the dcu platform
+          definitions of .github/config/wheel-platforms.json.
+      lanes:
+        required: false
+        type: string
+        default: ""
+        description: >-
+          Optional comma-separated build-name substrings to restrict the
+          matrix (e.g. "dtk2610", "-cpu", "linux-x86_64-cu132-py3_11").
+          Empty runs every lane selected by the platform/variant filters.
 
 permissions: read-all
 
 concurrency:
-  group: nightly
+  # Include the lane filter so complementary dispatches (e.g. -f lanes=dtk2610)
+  # run alongside the scheduled full nightly without cancelling it.
+  group: nightly-${{ inputs.lanes }}
   cancel-in-progress: true
 
 jobs:
@@ -85,6 +103,7 @@ jobs:
       cpu: ${{ steps.skip-published.outputs.cpu }}
       cuda: ${{ steps.skip-published.outputs.cuda }}
       rocm: ${{ steps.skip-published.outputs.rocm }}
+      dcu: ${{ steps.skip-published.outputs.dcu }}
       variants: ${{ steps.read-matrix.outputs.variants }}
     steps:
       - uses: actions/checkout@v7
@@ -97,6 +116,8 @@ jobs:
           CPU_PLATFORMS: ${{ inputs.cpu_platforms }}
           CUDA_VARIANTS: ${{ inputs.cuda_variants }}
           ROCM_VARIANTS: ${{ inputs.rocm_variants }}
+          DCU_VARIANTS: ${{ inputs.dcu_variants }}
+          LANES: ${{ inputs.lanes }}
           NIGHTLY_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
@@ -118,6 +139,10 @@ jobs:
           rocm_list='[]'
           if [[ -n "$ROCM_VARIANTS" ]]; then
             rocm_list="$(printf '%s\n' $ROCM_VARIANTS | jq -R . | jq -s -c .)"
+          fi
+          dcu_list='[]'
+          if [[ -n "$DCU_VARIANTS" ]]; then
+            dcu_list="$(printf '%s\n' $DCU_VARIANTS | jq -R . | jq -s -c .)"
           fi
           cpu_matrix="$(jq -c --argjson cpu_list "$cpu_list" '
             [
@@ -173,18 +198,56 @@ jobs:
                 }
             ]
           ' .github/config/wheel-platforms.json)"
+          dcu_matrix="$(jq -c \
+            --slurpfile variants .github/config/dcu-variants.json \
+            --argjson dcu_list "$dcu_list" '
+            [
+              .dcu_platforms[] as $platform
+              | .python_versions[] as $python
+              | $variants[0][] as $dcu
+              | select(($platform.variants | index($dcu.variant)))
+              | select(($dcu_list | length == 0) or ($dcu.variant | IN($dcu_list[])))
+              | {
+                  platform: $platform.name,
+                  runner: $platform.runner,
+                  python: $python,
+                  variant: $dcu.variant,
+                  toolkit: $dcu.toolkit,
+                  arch: (if ($dcu.arch | type) == "array"
+                         then ($dcu.arch | join(";"))
+                         else $dcu.arch end),
+                  url: $dcu.url,
+                  md5: $dcu.md5,
+                  sha256: $dcu.sha256,
+                  cache_key: $dcu.cache_key,
+                  build_name: ("tensorplay-" + $platform.name + "-" + $dcu.variant + "-py" + ($python | gsub("\\."; "_")) + "-nightly")
+                }
+            ]
+          ' .github/config/wheel-platforms.json)"
           active_variants="$(jq -c \
             --slurpfile variants .github/config/cuda-variants.json \
             --argjson cuda_list "$cuda_list" '
             [$variants[0][] | select(($cuda_list | length == 0) or (.variant | IN($cuda_list[])))]
           ' .github/config/wheel-platforms.json)"
-          if [[ "$(jq 'length' <<< "$cpu_matrix")" == "0" && "$(jq 'length' <<< "$cuda_matrix")" == "0" && "$(jq 'length' <<< "$rocm_matrix")" == "0" ]]; then
-            echo "The platform/variant filters selected no wheels" >&2
+          # Optional comma-separated build-name substring filter; empty keeps
+          # every lane selected by the platform/variant filters above.
+          if [[ -n "$LANES" ]]; then
+            lane_pattern="$(printf '%s' "$LANES" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d; s/[][\.*^$()+?{}|]/\\&/g' | paste -sd'|' -)"
+            if [[ -n "$lane_pattern" ]]; then
+              cpu_matrix="$(jq -c --arg re "$lane_pattern" 'map(select(.build_name | test($re)))' <<< "$cpu_matrix")"
+              cuda_matrix="$(jq -c --arg re "$lane_pattern" 'map(select(.build_name | test($re)))' <<< "$cuda_matrix")"
+              rocm_matrix="$(jq -c --arg re "$lane_pattern" 'map(select(.build_name | test($re)))' <<< "$rocm_matrix")"
+              dcu_matrix="$(jq -c --arg re "$lane_pattern" 'map(select(.build_name | test($re)))' <<< "$dcu_matrix")"
+            fi
+          fi
+          if [[ "$(jq 'length' <<< "$cpu_matrix")" == "0" && "$(jq 'length' <<< "$cuda_matrix")" == "0" && "$(jq 'length' <<< "$rocm_matrix")" == "0" && "$(jq 'length' <<< "$dcu_matrix")" == "0" ]]; then
+            echo "The platform/variant/lane filters selected no wheels" >&2
             exit 1
           fi
           echo "cpu=$cpu_matrix" >> "$GITHUB_OUTPUT"
           echo "cuda=$cuda_matrix" >> "$GITHUB_OUTPUT"
           echo "rocm=$rocm_matrix" >> "$GITHUB_OUTPUT"
+          echo "dcu=$dcu_matrix" >> "$GITHUB_OUTPUT"
           echo "variants=$active_variants" >> "$GITHUB_OUTPUT"
 
       - id: skip-published
@@ -194,6 +257,7 @@ jobs:
           CPU_MATRIX: ${{ steps.read-matrix.outputs.cpu }}
           CUDA_MATRIX: ${{ steps.read-matrix.outputs.cuda }}
           ROCM_MATRIX: ${{ steps.read-matrix.outputs.rocm }}
+          DCU_MATRIX: ${{ steps.read-matrix.outputs.dcu }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -210,6 +274,7 @@ jobs:
             --cpu-matrix "$CPU_MATRIX" \
             --cuda-matrix "$CUDA_MATRIX" \
             --rocm-matrix "$ROCM_MATRIX" \
+            --dcu-matrix "$DCU_MATRIX" \
             --existing "$RUNNER_TEMP/nightly-assets.txt" \
             >> "$GITHUB_OUTPUT"
 
@@ -481,7 +546,7 @@ jobs:
       - prepare
     if: >-
       needs.prepare.outputs.version != ''
-      && contains(needs.define-wheel-matrix.outputs.rocm, 'rocm102-multiarch')
+      && contains(needs.define-wheel-matrix.outputs.rocm, 'rocm102')
     permissions:
       contents: write
       actions: read
@@ -489,9 +554,9 @@ jobs:
       attestations: write
     uses: ./.github/workflows/_prewarm-shards.yml
     with:
-      build_name_prefix: tensorplay-linux-x86_64-rocm102-multiarch-prewarm
+      build_name_prefix: tensorplay-linux-x86_64-rocm102-prewarm
       build_name_suffix: -nightly
-      build_environment_prefix: nightly-linux-x86_64-py3.12-rocm102-multiarch-prewarm
+      build_environment_prefix: nightly-linux-x86_64-py3.12-rocm102-prewarm
       runs_on: ${{ fromJSON(needs.define-wheel-matrix.outputs.rocm)[0].runner }}
       rocm: ${{ fromJSON(needs.define-wheel-matrix.outputs.rocm)[0].variant }}
       rocm_arch: ${{ fromJSON(needs.define-wheel-matrix.outputs.rocm)[0].arch }}
@@ -535,6 +600,114 @@ jobs:
       rocm_arch: ${{ matrix.arch }}
       rocm_image: ${{ matrix.image }}
       test_matrix: '[{"name":"rocm","test_files":""}]'
+      build_version: ${{ needs.prepare.outputs.version }}
+      build_number: ${{ needs.prepare.outputs.build_number }}
+      upload_release: true
+    secrets: inherit
+
+  # Download and checksum-verify the DTK tarball once into the Actions cache so
+  # the 6 prewarm shards and 3 Python wheel lanes restore it instead of pulling
+  # 3.65 GB concurrently from the vendor server.
+  dcu-toolkit:
+    name: dcu-toolkit
+    needs:
+      - define-wheel-matrix
+      - prepare
+    if: >-
+      needs.prepare.outputs.version != ''
+      && needs.define-wheel-matrix.outputs.dcu != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Free disk space on hosted runner
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+          show-progress: false
+      - name: Provision DTK toolkit into the shared cache
+        uses: ./.github/actions/setup-dcu
+        with:
+          url: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].url }}
+          md5: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].md5 }}
+          sha256: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].sha256 }}
+          root: /opt/dtk
+          cache-key: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].cache_key }}
+          extract: "false"
+
+  linux-dcu-prewarm:
+    name: linux-dcu-prewarm
+    needs:
+      - define-wheel-matrix
+      - prepare
+      - dcu-toolkit
+    if: >-
+      needs.prepare.outputs.version != ''
+      && needs.define-wheel-matrix.outputs.dcu != '[]'
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_prewarm-shards.yml
+    with:
+      build_name_prefix: ${{ format('tensorplay-linux-x86_64-{0}-prewarm', fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].variant) }}
+      build_name_suffix: -nightly
+      build_environment_prefix: ${{ format('nightly-linux-x86_64-py3.12-{0}-prewarm', fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].variant) }}
+      runs_on: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].runner }}
+      dcu: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].variant }}
+      dcu_arch: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].arch }}
+      dcu_url: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].url }}
+      dcu_md5: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].md5 }}
+      dcu_sha256: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].sha256 }}
+      dcu_cache_key: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].cache_key }}
+      dcu_root: /opt/dtk
+      build_version: ${{ needs.prepare.outputs.version }}
+      build_number: ${{ needs.prepare.outputs.build_number }}
+      fail_fast: false
+    secrets: inherit
+
+  dcu-build:
+    name: ${{ matrix.build_name }}-build-test
+    needs:
+      - define-wheel-matrix
+      - prepare
+      - create-nightly-release
+      - dcu-toolkit
+      - linux-dcu-prewarm
+    # An unchanged head (schedule guard) yields an empty version; a retry
+    # whose DCU wheels are all on the release yields an empty matrix, which
+    # GitHub rejects as a run failure; skip the job instead.
+    if: >-
+      needs.prepare.outputs.version != ''
+      && needs.define-wheel-matrix.outputs.dcu != '[]'
+      && (needs.linux-dcu-prewarm.result == 'success'
+          || needs.linux-dcu-prewarm.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu) }}
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_binary-build-test.yml
+    with:
+      build_name: ${{ matrix.build_name }}
+      build_environment: ${{ format('nightly-{0}-py{1}-{2}', matrix.platform, matrix.python, matrix.variant) }}
+      runs_on: ${{ matrix.runner }}
+      python_version: ${{ matrix.python }}
+      dcu: ${{ matrix.variant }}
+      dcu_arch: ${{ matrix.arch }}
+      dcu_url: ${{ matrix.url }}
+      dcu_md5: ${{ matrix.md5 }}
+      dcu_sha256: ${{ matrix.sha256 }}
+      dcu_cache_key: ${{ matrix.cache_key }}
+      test_matrix: '[{"name":"dcu","test_files":""}]'
       build_version: ${{ needs.prepare.outputs.version }}
       build_number: ${{ needs.prepare.outputs.build_number }}
       upload_release: true

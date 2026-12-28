@@ -8,7 +8,11 @@ inputs:
     description: CUDA variant tag (e.g. "cu132") or "cpu".
     required: true
   rocm:
-    description: ROCm variant tag (e.g. "rocm102-multiarch") or empty.
+    description: ROCm variant tag (e.g. "rocm102") or empty.
+    required: false
+    default: ""
+  dcu:
+    description: Hygon DCU variant tag (e.g. "dtk2610") or empty.
     required: false
     default: ""
   release-tag-name:
@@ -34,6 +38,7 @@ runs:
         RELEASE_TAG_NAME: ${{ inputs.release-tag-name }}
         CUDA_VARIANT: ${{ inputs.cuda }}
         ROCM_VARIANT: ${{ inputs.rocm }}
+        DCU_VARIANT: ${{ inputs.dcu }}
       run: |
         set -euo pipefail
         if [[ -n "$RELEASE_TAG_NAME" ]]; then
@@ -45,6 +50,8 @@ runs:
         build_version="${build_version/-rc/rc}"
         if [[ "$CUDA_VARIANT" != "cpu" ]]; then
           build_version="${build_version}+${CUDA_VARIANT}"
+        elif [[ -n "$DCU_VARIANT" ]]; then
+          build_version="${build_version}+${DCU_VARIANT}"
         elif [[ -n "$ROCM_VARIANT" ]]; then
           build_version="${build_version}+${ROCM_VARIANT}"
         fi
@@ -59,12 +66,15 @@ runs:
         NIGHTLY_NUM: ${{ inputs.build-number }}
         CUDA_VARIANT: ${{ inputs.cuda }}
         ROCM_VARIANT: ${{ inputs.rocm }}
+        DCU_VARIANT: ${{ inputs.dcu }}
       run: |
         set -euo pipefail
         build_version="$NIGHTLY_BASE"
         case "$CUDA_VARIANT" in
           cpu)
-            if [[ -n "$ROCM_VARIANT" ]]; then
+            if [[ -n "$DCU_VARIANT" ]]; then
+              build_version="${build_version}+${DCU_VARIANT}"
+            elif [[ -n "$ROCM_VARIANT" ]]; then
               build_version="${build_version}+${ROCM_VARIANT}"
             elif [[ "$RUNNER_OS" != "macOS" ]]; then
               build_version="${build_version}+cpu"

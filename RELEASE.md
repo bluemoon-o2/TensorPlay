@@ -17,15 +17,24 @@ through three channels.
   suffix, e.g. `1.0.0a0`, like the main release). Dev builds append
   `+git<sha>` via `tools/generate_tensorplay_version.py`.
 - Variant local labels follow the `binary_populate_env.sh` rule: CUDA
-  wheels get `+cuXXX`, ROCm wheels get `+rocm<variant>` (e.g. `+rocm102-multiarch`),
+  wheels get `+cuXXX`, ROCm wheels get `+rocm<variant>` (e.g. `+rocm102`),
+  Hygon DCU wheels get `+dtk<variant>` (e.g. `+dtk2610`),
   Linux/Windows CPU wheels get `+cpu`, macOS wheels get no suffix.
 - The **ROCm** lane (AMD/HIP, ROCm 10.2) is a default part of the release and
   nightly wheel matrices, exactly like the CUDA lanes. ROCm wheels are built
   in the ROCm build container (`rocm/dev-ubuntu-24.04:10.2.0-full`), keep
   the bare `linux_*` platform tag, and land on the same GitHub Release as the
   CUDA wheels. The download-site rebuild publishes them on a ROCm pip index:
-  `whl/rocm102-multiarch/` for stable and `whl/nightly/rocm102-multiarch/` for
+  `whl/rocm102/` for stable and `whl/nightly/rocm102/` for
   nightly.
+- The **Hygon DCU** lane (`dtk2610`, multi-arch `gfx928;gfx936;gfx938`) is a
+  default part of both the release and nightly wheel matrices (with 6-shard
+  `sccache` prewarm). It builds on GitHub-hosted `ubuntu-24.04` runners using
+  the public DTK 26.10 tarball, keeps the bare `linux_*` platform tag, and
+  lands on the same GitHub Release. These GPU-less lanes validate the wheel
+  with a build plus import smoke test (no hardware tests), and the index
+  publishes them under `whl/dtk2610/` for stable and
+  `whl/nightly/dtk2610/` for nightly.
 - `cz bump` is never used; commitizen only drafts changelogs.
 
 ## Nightly (preview channel)
@@ -48,10 +57,10 @@ nightly builds) belongs to the nightly and publish pipelines.
   same-day republish ships under a distinct, higher version.
 - `define-wheel-matrix` drops every lane whose wheel for the computed version
   is already on the `nightly` release, so a retry only builds the missing
-  wheels; `cpu_platforms` / `cuda_variants` / `rocm_variants` narrow the
-  matrix further.
-- `cpu-build` / `cuda-build` / `rocm-build` build, test and upload to the
-  rolling `nightly` release.
+  wheels; `cpu_platforms` / `cuda_variants` / `rocm_variants` / `dcu_variants`
+  narrow the matrix further.
+- `cpu-build` / `cuda-build` / `rocm-build` / `dcu-build` build, test and
+  upload to the rolling `nightly` release.
 
 The nightly index overwrites `whl/nightly/<variant>/` on `pypi-pages` and
 prunes older assets from the rolling release (prune aborts if no wheel of the

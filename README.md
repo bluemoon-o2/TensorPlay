@@ -98,9 +98,9 @@ pip install tensorplay \
   --index-url https://download.tensorplay.cn/whl/cu132/ \
   --extra-index-url https://pypi.org/simple
 
-# AMD ROCm 10.2 (rocm102-multiarch: gfx90a / gfx942 / gfx950 / gfx1100 / gfx1201)
+# AMD ROCm 10.2 (rocm102: gfx90a / gfx942 / gfx950 / gfx1100 / gfx1201)
 pip install tensorplay \
-  --index-url https://download.tensorplay.cn/whl/rocm102-multiarch/ \
+  --index-url https://download.tensorplay.cn/whl/rocm102/ \
   --extra-index-url https://pypi.org/simple
 
 # Out-of-tree accelerator plugins (PrivateUse1)
@@ -116,12 +116,12 @@ pip install tensorplay-gcu    # Enflame GCU
 <details>
 <summary><strong>Nightly (preview) builds</strong></summary>
 
-Rolling daily builds (`X.Y.0.dev<UTC date>+cu132` / `+cpu` / `+rocm102-multiarch`); only the latest day per variant is kept.
+Rolling daily builds (`X.Y.0.dev<UTC date>+cu132` / `+cpu` / `+rocm102`); only the latest day per variant is kept.
 
 ```bash
 pip install --pre tensorplay --index-url https://download.tensorplay.cn/whl/nightly/cu132/ --extra-index-url https://pypi.org/simple
 pip install --pre tensorplay --index-url https://download.tensorplay.cn/whl/nightly/cpu/ --extra-index-url https://pypi.org/simple
-pip install --pre tensorplay --index-url https://download.tensorplay.cn/whl/nightly/rocm102-multiarch/ --extra-index-url https://pypi.org/simple
+pip install --pre tensorplay --index-url https://download.tensorplay.cn/whl/nightly/rocm102/ --extra-index-url https://pypi.org/simple
 ```
 
 </details>
@@ -260,7 +260,7 @@ For multi-GPU training (`tprun --nproc-per-node=...`), every parallel axis works
 | --- | --- | --- | --- |
 | <img src="docs/images/backends/cpu.svg" height="16" alt="CPU">&nbsp;**CPU** | x86_64 / aarch64 — SIMD, BLAS, oneDNN, MKL | built in | `tp.cpu.is_available()` |
 | <img src="docs/images/backends/nvidia.svg" height="16" alt="NVIDIA">&nbsp;**CUDA** | NVIDIA GPUs — CUDA 13.2, cuBLASLt, CuTe FlashAttn | `USE_CUDA=ON` / `cu132` wheel | `tp.cuda.is_available()` |
-| <img src="docs/images/backends/amd.svg" height="16" alt="AMD">&nbsp;**ROCm / HIP** | AMD GPUs — ROCm 10.2, MIOpen | `USE_ROCM=ON` / `rocm102-multiarch` | build flag / wheel |
+| <img src="docs/images/backends/amd.svg" height="16" alt="AMD">&nbsp;**ROCm / HIP** | AMD GPUs — ROCm 10.2, MIOpen | `USE_ROCM=ON` / `rocm102` | build flag / wheel |
 | <img src="docs/images/backends/metax.png" height="16" alt="MetaX">&nbsp;[**MetaX**](docs/metax.md) | C550 / C500 (曦云) — HPCC, MACA | `USE_METAX=ON` | `tp.cuda.is_available()` |
 | <img src="docs/images/backends/iluvatar.png" height="16" alt="Iluvatar">&nbsp;[**Iluvatar CoreX**](docs/corex.md) | 天垓 / 智铠 — CoreX SDK | `USE_COREX=ON` | build flag |
 | <img src="docs/images/backends/hygon.png" height="16" alt="Hygon DCU">&nbsp;[**Hygon DCU**](docs/dcu.md) | BW1000 / K100-AI — DTK 26.04, MIOpen, RCCL | `USE_DCU=ON` | `tp.dcu.is_available()` |
@@ -392,8 +392,8 @@ pytest test/vulkan/test_vulkan.py -q     # single backend
 ruff check .                             # lint rules in pyproject.toml
 ```
 
-- **CI matrix**: Python 3.11–3.13 across Linux x86_64/aarch64 (Ubuntu 24.04), macOS arm64 (MPS), and Windows x86_64; CUDA **`cu132`** (Linux & Windows) and ROCm **`rocm102-multiarch`** (Linux). See [`.github/workflows/`](.github/workflows/).
-- **Releases**: Single version source in [`version.txt`](version.txt). Push `vMAJOR.MINOR.0` to publish CPU wheels to PyPI and `cu132` / `rocm102-multiarch` wheels to GitHub Releases + PEP 503 indexes. See [RELEASE.md](RELEASE.md).
+- **CI matrix**: Python 3.11–3.13 across Linux x86_64/aarch64 (Ubuntu 24.04), macOS arm64 (MPS), and Windows x86_64; CUDA **`cu132`** (Linux & Windows), ROCm **`rocm102`** (Linux), and Hygon DCU **`dtk2610`** (Linux, `gfx928;gfx936;gfx938`, DTK 26.10 build + import smoke). See [`.github/workflows/`](.github/workflows/).
+- **Releases**: Single version source in [`version.txt`](version.txt). Push `vMAJOR.MINOR.0` to publish CPU wheels to PyPI and `cu132` / `rocm102` / `dtk2610` wheels to GitHub Releases + PEP 503 indexes. See [RELEASE.md](RELEASE.md).
 - **Contribute**: [CONTRIBUTING.md](CONTRIBUTING.md) · [Newcomer Hub](docs/newcomers.md) · [White Paper](docs/whitepaper/main.pdf) · [Blog Series](docs/blogs/00-index.md) · [Discord](https://discord.gg/u6T5e2kGJm) · [Issues](https://github.com/bluemoon-o2/TensorPlay/issues) · `feedback@tensorplay.org`
 - **License**: [Apache 2.0](LICENSE)
 

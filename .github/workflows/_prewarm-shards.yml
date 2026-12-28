@@ -1,7 +1,7 @@
 name: prewarm-shards
 
 # Reusable 6-shard sccache prewarm workflow shared by trunk, nightly, and
-# publish. Fans heavy multi-arch CUDA/ROCm compiles across 6 parallel runners
+# publish. Fans heavy multi-arch CUDA/ROCm/DCU compiles across 6 parallel runners
 # via _binary-build-test.yml (prewarm_only=true) so downstream wheel builds
 # reuse cached objects without hitting the 6-hour GitHub Actions job timeout.
 
@@ -53,6 +53,34 @@ on:
         required: false
         type: string
         default: ""
+      dcu:
+        required: false
+        type: string
+        default: ""
+      dcu_arch:
+        required: false
+        type: string
+        default: ""
+      dcu_url:
+        required: false
+        type: string
+        default: ""
+      dcu_md5:
+        required: false
+        type: string
+        default: ""
+      dcu_sha256:
+        required: false
+        type: string
+        default: ""
+      dcu_cache_key:
+        required: false
+        type: string
+        default: ""
+      dcu_root:
+        required: false
+        type: string
+        default: "/opt/dtk"
       build_version:
         required: false
         type: string
@@ -106,6 +134,13 @@ jobs:
       rocm: ${{ inputs.rocm }}
       rocm_arch: ${{ inputs.rocm_arch }}
       rocm_image: ${{ inputs.rocm_image }}
+      dcu: ${{ inputs.dcu }}
+      dcu_arch: ${{ inputs.dcu_arch }}
+      dcu_url: ${{ inputs.dcu_url }}
+      dcu_md5: ${{ inputs.dcu_md5 }}
+      dcu_sha256: ${{ inputs.dcu_sha256 }}
+      dcu_cache_key: ${{ inputs.dcu_cache_key }}
+      dcu_root: ${{ inputs.dcu_root }}
       build_version: ${{ inputs.build_version }}
       build_number: ${{ inputs.build_number }}
       checkout_ref: ${{ inputs.checkout_ref }}

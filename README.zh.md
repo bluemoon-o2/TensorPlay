@@ -98,9 +98,9 @@ pip install tensorplay \
   --index-url https://download.tensorplay.cn/whl/cu132/ \
   --extra-index-url https://pypi.org/simple
 
-# AMD ROCm 10.2（rocm102-multiarch：gfx90a / gfx942 / gfx950 / gfx1100 / gfx1201）
+# AMD ROCm 10.2（rocm102：gfx90a / gfx942 / gfx950 / gfx1100 / gfx1201）
 pip install tensorplay \
-  --index-url https://download.tensorplay.cn/whl/rocm102-multiarch/ \
+  --index-url https://download.tensorplay.cn/whl/rocm102/ \
   --extra-index-url https://pypi.org/simple
 
 # 树外加速器插件（PrivateUse1）
@@ -116,12 +116,12 @@ pip install tensorplay-gcu    # 燧原 GCU
 <details>
 <summary><strong>Nightly（预览版）构建</strong></summary>
 
-每日滚动构建（`X.Y.0.dev<UTC date>+cu132` / `+cpu` / `+rocm102-multiarch`），每个变体仅保留最新一天。
+每日滚动构建（`X.Y.0.dev<UTC date>+cu132` / `+cpu` / `+rocm102`），每个变体仅保留最新一天。
 
 ```bash
 pip install --pre tensorplay --index-url https://download.tensorplay.cn/whl/nightly/cu132/ --extra-index-url https://pypi.org/simple
 pip install --pre tensorplay --index-url https://download.tensorplay.cn/whl/nightly/cpu/ --extra-index-url https://pypi.org/simple
-pip install --pre tensorplay --index-url https://download.tensorplay.cn/whl/nightly/rocm102-multiarch/ --extra-index-url https://pypi.org/simple
+pip install --pre tensorplay --index-url https://download.tensorplay.cn/whl/nightly/rocm102/ --extra-index-url https://pypi.org/simple
 ```
 
 </details>
@@ -260,7 +260,7 @@ out = generate(model, (tp.arange(8) % model.vocab_size).unsqueeze(0), max_new_to
 | --- | --- | --- | --- |
 | <img src="docs/images/backends/cpu.svg" height="16" alt="CPU">&nbsp;**CPU** | x86_64 / aarch64 — SIMD、BLAS、oneDNN、MKL | 内置 | `tp.cpu.is_available()` |
 | <img src="docs/images/backends/nvidia.svg" height="16" alt="NVIDIA">&nbsp;**CUDA** | NVIDIA GPU — CUDA 13.2、cuBLASLt、CuTe FlashAttn | `USE_CUDA=ON` / `cu132` wheel | `tp.cuda.is_available()` |
-| <img src="docs/images/backends/amd.svg" height="16" alt="AMD">&nbsp;**ROCm / HIP** | AMD GPU — ROCm 10.2、MIOpen | `USE_ROCM=ON` / `rocm102-multiarch` | 构建开关 / wheel |
+| <img src="docs/images/backends/amd.svg" height="16" alt="AMD">&nbsp;**ROCm / HIP** | AMD GPU — ROCm 10.2、MIOpen | `USE_ROCM=ON` / `rocm102` | 构建开关 / wheel |
 | <img src="docs/images/backends/metax.png" height="16" alt="MetaX">&nbsp;[**MetaX（沐曦）**](docs/metax.zh.md) | C550 / C500 — HPCC、MACA | `USE_METAX=ON` | `tp.cuda.is_available()` |
 | <img src="docs/images/backends/iluvatar.png" height="16" alt="Iluvatar">&nbsp;[**天数智芯 CoreX**](docs/corex.md) | 天垓 / 智铠 — CoreX SDK | `USE_COREX=ON` | 构建开关 |
 | <img src="docs/images/backends/hygon.png" height="16" alt="Hygon DCU">&nbsp;[**海光 DCU**](docs/dcu.md) | BW1000 / K100-AI — DTK 26.04、MIOpen、RCCL | `USE_DCU=ON` | `tp.dcu.is_available()` |
@@ -392,8 +392,8 @@ pytest test/vulkan/test_vulkan.py -q     # 单个后端
 ruff check .                             # 代码规范（配置见 pyproject.toml）
 ```
 
-- **CI 矩阵**：Python 3.11–3.13，覆盖 Linux x86_64/aarch64（Ubuntu 24.04）、macOS arm64（含 MPS）、Windows x86_64；CUDA **`cu132`**（Linux & Windows）与 ROCm **`rocm102-multiarch`**（Linux）。详见 [`.github/workflows/`](.github/workflows/)。
-- **发布机制**：[`version.txt`](version.txt) 为唯一版本来源。推送 `v主版本.次版本.0` tag 即自动将 CPU wheel 发布至 PyPI，并将 `cu132` / `rocm102-multiarch` wheel 发布至 GitHub Release 与 PEP 503 索引。详见 [RELEASE.md](RELEASE.md)。
+- **CI 矩阵**：Python 3.11–3.13，覆盖 Linux x86_64/aarch64（Ubuntu 24.04）、macOS arm64（含 MPS）、Windows x86_64；CUDA **`cu132`**（Linux & Windows）、ROCm **`rocm102`**（Linux）与海光 DCU **`dtk2610`**（Linux，`gfx928;gfx936;gfx938`，DTK 26.10 构建 + 导入冒烟）。详见 [`.github/workflows/`](.github/workflows/)。
+- **发布机制**：[`version.txt`](version.txt) 为唯一版本来源。推送 `v主版本.次版本.0` tag 即自动将 CPU wheel 发布至 PyPI，并将 `cu132` / `rocm102` / `dtk2610` wheel 发布至 GitHub Release 与 PEP 503 索引。详见 [RELEASE.md](RELEASE.md)。
 - **参与贡献**：[CONTRIBUTING.md](CONTRIBUTING.md) · [新人指南](docs/newcomers.md) · [白皮书](docs/whitepaper/main.pdf) · [技术博客](docs/blogs/00-index.md) · [Discord](https://discord.gg/u6T5e2kGJm) · [Issues](https://github.com/bluemoon-o2/TensorPlay/issues) · `feedback@tensorplay.org`
 - **许可证**：[Apache 2.0](LICENSE)
 

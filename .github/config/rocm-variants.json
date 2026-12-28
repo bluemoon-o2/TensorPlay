@@ -2,12 +2,6 @@
   {
     "variant": "rocm102",
     "toolkit": "10.2.0",
-    "arch": ["gfx1100"],
-    "image": "rocm/dev-ubuntu-24.04:10.2.0-full"
-  },
-  {
-    "variant": "rocm102-multiarch",
-    "toolkit": "10.2.0",
     "arch": ["gfx90a", "gfx942", "gfx950", "gfx1100", "gfx1201"],
     "image": "rocm/dev-ubuntu-24.04:10.2.0-full"
   }

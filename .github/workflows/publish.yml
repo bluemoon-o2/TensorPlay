@@ -115,6 +115,7 @@ jobs:
       cpu: ${{ steps.read-matrix.outputs.cpu }}
       cuda: ${{ steps.read-matrix.outputs.cuda }}
       rocm: ${{ steps.read-matrix.outputs.rocm }}
+      dcu: ${{ steps.read-matrix.outputs.dcu }}
       release_tag: ${{ steps.read-matrix.outputs.release_tag }}
       stable_tag: ${{ steps.read-matrix.outputs.stable_tag }}
     steps:
@@ -232,6 +233,32 @@ jobs:
                 }
             ]
           ' .github/config/wheel-platforms.json)"
+          # The DCU matrix follows the ROCm one: wheel-platforms.json names
+          # the variants to build and dcu-variants.json carries the DTK
+          # toolkit URL, checksum, cache key and DCU architecture list.
+          dcu_matrix="$(jq -c --slurpfile variants .github/config/dcu-variants.json '
+            [
+              .dcu_platforms[] as $platform
+              | .python_versions[] as $python
+              | $variants[0][] as $dcu
+              | select(($platform.variants | index($dcu.variant)))
+              | {
+                  platform: $platform.name,
+                  runner: $platform.runner,
+                  python: $python,
+                  variant: $dcu.variant,
+                  toolkit: $dcu.toolkit,
+                  arch: (if ($dcu.arch | type) == "array"
+                         then ($dcu.arch | join(";"))
+                         else $dcu.arch end),
+                  url: $dcu.url,
+                  md5: $dcu.md5,
+                  sha256: $dcu.sha256,
+                  cache_key: $dcu.cache_key,
+                  build_name: ("tensorplay-" + $platform.name + "-" + $dcu.variant + "-py" + ($python | gsub("\\."; "_")))
+                }
+            ]
+          ' .github/config/wheel-platforms.json)"
           # A repair dispatch narrows the matrices to build names whose
           # text matches any comma-separated substring; an empty filter
           # keeps every lane.
@@ -241,10 +268,12 @@ jobs:
             cuda_matrix="$(jq -c --arg re "$lane_pattern" 'map(select(.build_name | test($re)))' <<<"$cuda_matrix")"
             cpu_matrix="$(jq -c --arg re "$lane_pattern" 'map(select(.build_name | test($re)))' <<<"$cpu_matrix")"
             rocm_matrix="$(jq -c --arg re "$lane_pattern" 'map(select(.build_name | test($re)))' <<<"$rocm_matrix")"
+            dcu_matrix="$(jq -c --arg re "$lane_pattern" 'map(select(.build_name | test($re)))' <<<"$dcu_matrix")"
           fi
           echo "cuda=$cuda_matrix" >> "$GITHUB_OUTPUT"
           echo "cpu=$cpu_matrix" >> "$GITHUB_OUTPUT"
           echo "rocm=$rocm_matrix" >> "$GITHUB_OUTPUT"
+          echo "dcu=$dcu_matrix" >> "$GITHUB_OUTPUT"
 
   # The release exists before any matrix job uploads its tested wheel. A
   # manual dispatch from a branch simply skips this step and runs CI locally.
@@ -292,6 +321,40 @@ jobs:
               "${release_args[@]}" \
               "${notes_args[@]}"
           fi
+
+  # Download and checksum-verify the DTK tarball once, then save it to the
+  # Actions cache. The DCU wheel and test lanes restore the same archive
+  # instead of each pulling 3.65 GB from the vendor mirror.
+  dcu-toolkit:
+    name: dcu-toolkit
+    if: >-
+      inputs.pypi_only != 'true' && !cancelled()
+      && needs.define-wheel-matrix.outputs.dcu != '[]'
+    needs:
+      - define-wheel-matrix
+      - create-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Free disk space on hosted runner
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.build_ref != '' && inputs.build_ref || (inputs.tag != '' && inputs.tag || github.ref) }}
+          submodules: false
+          show-progress: false
+      - name: Provision DTK toolkit into the shared cache
+        uses: ./.github/actions/setup-dcu
+        with:
+          url: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].url }}
+          md5: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].md5 }}
+          sha256: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].sha256 }}
+          root: /opt/dtk
+          cache-key: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].cache_key }}
+          extract: "false"
 
   # On GitHub-hosted ubuntu-24.04 runners (4 cores / 16 GB), a cold-cache
   # six-architecture cu132 build can approach the six-hour job limit.  Fan the
@@ -446,7 +509,7 @@ jobs:
     name: linux-rocm-prewarm
     if: >-
       inputs.pypi_only != 'true' && !cancelled()
-      && contains(needs.define-wheel-matrix.outputs.rocm, 'rocm102-multiarch')
+      && contains(needs.define-wheel-matrix.outputs.rocm, 'rocm102')
     needs:
       - define-wheel-matrix
       - create-release
@@ -457,8 +520,8 @@ jobs:
       attestations: write
     uses: ./.github/workflows/_prewarm-shards.yml
     with:
-      build_name_prefix: tensorplay-linux-x86_64-rocm102-multiarch-prewarm
-      build_environment_prefix: release-linux-x86_64-py3.12-rocm102-multiarch-prewarm
+      build_name_prefix: tensorplay-linux-x86_64-rocm102-prewarm
+      build_environment_prefix: release-linux-x86_64-py3.12-rocm102-prewarm
       runs_on: ${{ fromJSON(needs.define-wheel-matrix.outputs.rocm)[0].runner }}
       rocm: ${{ fromJSON(needs.define-wheel-matrix.outputs.rocm)[0].variant }}
       rocm_arch: ${{ fromJSON(needs.define-wheel-matrix.outputs.rocm)[0].arch }}
@@ -512,6 +575,85 @@ jobs:
       s3_cache: ${{ inputs.s3_cache }}
     secrets: inherit
 
+  # Fan multi-architecture DCU HIP compiles out over 6 parallel hosted
+  # shards to populate the shared sccache before the three Python wheel
+  # lanes run, avoiding 3x redundant HIP compiles across 3.11/3.12/3.13.
+  linux-dcu-prewarm:
+    name: linux-dcu-prewarm
+    if: >-
+      inputs.pypi_only != 'true' && !cancelled()
+      && needs.define-wheel-matrix.outputs.dcu != '[]'
+    needs:
+      - define-wheel-matrix
+      - create-release
+      - dcu-toolkit
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_prewarm-shards.yml
+    with:
+      build_name_prefix: ${{ format('tensorplay-linux-x86_64-{0}-prewarm', fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].variant) }}
+      build_environment_prefix: ${{ format('release-linux-x86_64-py3.12-{0}-prewarm', fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].variant) }}
+      runs_on: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].runner }}
+      dcu: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].variant }}
+      dcu_arch: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].arch }}
+      dcu_url: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].url }}
+      dcu_md5: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].md5 }}
+      dcu_sha256: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].sha256 }}
+      dcu_cache_key: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu)[0].cache_key }}
+      dcu_root: /opt/dtk
+      checkout_ref: ${{ inputs.build_ref != '' && inputs.build_ref || inputs.tag }}
+      release_tag_name: ${{ inputs.tag }}
+      max_jobs: ${{ inputs.max_jobs }}
+      s3_cache: ${{ inputs.s3_cache }}
+      fail_fast: false
+    secrets: inherit
+
+  dcu-build:
+    name: ${{ matrix.build_name }}-build-test
+    if: >-
+      inputs.pypi_only != 'true' && !cancelled()
+      && needs.define-wheel-matrix.outputs.dcu != '[]'
+      && (needs.linux-dcu-prewarm.result == 'success'
+          || needs.linux-dcu-prewarm.result == 'skipped')
+    needs:
+      - define-wheel-matrix
+      - create-release
+      - dcu-toolkit
+      - linux-dcu-prewarm
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.max_parallel == '' && 20 || fromJSON(inputs.max_parallel) }}
+      matrix:
+        include: ${{ fromJSON(needs.define-wheel-matrix.outputs.dcu) }}
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_binary-build-test.yml
+    with:
+      build_name: ${{ matrix.build_name }}
+      build_environment: ${{ format('release-{0}-py{1}-{2}', matrix.platform, matrix.python, matrix.variant) }}
+      runs_on: ${{ matrix.runner }}
+      python_version: ${{ matrix.python }}
+      dcu: ${{ matrix.variant }}
+      dcu_arch: ${{ matrix.arch }}
+      dcu_url: ${{ matrix.url }}
+      dcu_md5: ${{ matrix.md5 }}
+      dcu_sha256: ${{ matrix.sha256 }}
+      dcu_cache_key: ${{ matrix.cache_key }}
+      test_matrix: '[{"name":"dcu","test_files":""}]'
+      upload_release: ${{ needs.define-wheel-matrix.outputs.release_tag == 'true' }}
+      save_cache: false
+      checkout_ref: ${{ inputs.build_ref != '' && inputs.build_ref || inputs.tag }}
+      release_tag_name: ${{ inputs.tag }}
+      max_jobs: ${{ inputs.max_jobs }}
+      s3_cache: ${{ inputs.s3_cache }}
+    secrets: inherit
+
   pypi-upload:
     # CPU wheels remain on PyPI -- stable releases only, never release
     # candidates. Release assets are downloaded after every CPU build has
@@ -548,7 +690,7 @@ jobs:
           shopt -s nullglob
           for wheel in release-assets/*.whl; do
             case "$wheel" in
-              *+cu*.whl|*+rocm*.whl|*+maca*.whl|*+hpcc*.whl|*+mars*.whl|*+corex*.whl) ;;
+              *+cu*.whl|*+rocm*.whl|*+dtk*.whl|*+dcu*.whl|*+maca*.whl|*+hpcc*.whl|*+mars*.whl|*+corex*.whl) ;;
               *) cp "$wheel" dist/ ;;
             esac
           done

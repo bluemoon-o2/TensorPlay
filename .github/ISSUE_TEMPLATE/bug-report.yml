@@ -30,7 +30,8 @@ body:
       options:
         - PyPI (CPU wheel)
         - CUDA index (cu132)
-        - ROCm index (rocm102-multiarch)
+        - ROCm index (rocm102)
+        - Hygon DCU index (dtk2610)
         - Nightly index (whl/nightly/*)
         - Built from source
     validations:

@@ -22,10 +22,16 @@ this script only translates GPU_ARCH_TYPE=rocm into the USE_ROCM /
 TP_ROCM_ARCH flags the CMake detector consumes and points the BLAS
 probe at the system OpenBLAS the container carries.
 
+The DCU lane runs on a GPU-less hosted runner with the Hygon DTK tree
+extracted by the workflow's setup-dcu action; GPU_ARCH_TYPE=dcu translates
+into USE_DCU / TP_DCU_ARCH / DTK_ROOT for the CMake LoadDCU detector.
+
 Environment variables expected:
-    GPU_ARCH_TYPE - cpu, cuda or rocm
+    GPU_ARCH_TYPE - cpu, cuda, rocm or dcu
     CUDA_PATH     - CUDA toolkit root (CUDA lanes only)
     TP_ROCM_ARCH  - semicolon-separated HIP architecture list (ROCm lanes only)
+    DTK_ROOT      - extracted Hygon DTK root (DCU lanes only)
+    TP_DCU_ARCH   - semicolon-separated DCU architecture list (DCU lanes only)
 """
 
 import argparse
@@ -46,6 +52,11 @@ MKL_ROOT = Path(os.environ.get("TP_MKL_ROOT", "/opt/intel"))
 CPU_BUILD_ENV: dict[str, str] = {
     "USE_CUDA": "0",
 }
+
+
+def _split_env_path(name: str) -> list[str]:
+    value = os.environ.get(name, "")
+    return [entry for entry in value.split(":") if entry]
 
 
 # Compute capabilities each CUDA wheel is built for, keyed by toolkit
@@ -181,6 +192,119 @@ def setup_rocm() -> dict[str, str]:
     }
 
 
+def setup_dcu() -> dict[str, str]:
+    """Wire the Hygon DTK toolchain extracted by setup-dcu."""
+    dcu_root = os.environ.get("DTK_ROOT", "")
+    if not dcu_root or not (Path(dcu_root) / "include" / "hip" / "hip_runtime.h").is_file():
+        sys.exit(
+            f"Hygon DTK toolchain not found under DTK_ROOT={dcu_root!r}; "
+            "provision DTK before the build phase"
+        )
+    dcu_arch = os.environ.get("TP_DCU_ARCH", "").strip()
+    if not dcu_arch:
+        sys.exit("TP_DCU_ARCH is not set for the DCU build")
+    root = Path(dcu_root)
+    path_entries = [
+        str(root / sub)
+        for sub in (
+            "bin",
+            "llvm/bin",
+            "dcc/bin",
+            "hip/bin",
+            "hip/bin/hipify",
+            "opencl/bin",
+            ".hyhal/bin",
+            ".hyhal/rocm_smi/bin",
+        )
+        if (root / sub).is_dir()
+    ]
+    if Path("/opt/hyhal/bin").is_dir():
+        path_entries.append("/opt/hyhal/bin")
+    path_entries.append(os.environ.get("PATH", ""))
+    lib_entries = [
+        str(root / sub)
+        for sub in (
+            "lib",
+            "lib64",
+            "dushmem/lib",
+            "opencl/lib",
+            "dcc/gcvm/lib",
+            "hip/lib",
+            "llvm/lib",
+            "dcc/lib",
+            ".hyhal/lib",
+            ".hyhal/lib64",
+            ".hyhal/rocm_smi/lib",
+        )
+        if (root / sub).is_dir()
+    ]
+    for hyhal_sub in ("lib", "lib64"):
+        if Path(f"/opt/hyhal/{hyhal_sub}").is_dir():
+            lib_entries.append(f"/opt/hyhal/{hyhal_sub}")
+    library_entries = [
+        entry
+        for entry in (
+            "/opt/hyhal/lib",
+            str(root / "opencl/lib"),
+            str(root / "dushmem/lib"),
+            str(root / ".hyhal/lib"),
+            str(root / ".hyhal/lib64"),
+            str(root / ".hyhal/rocm_smi/lib"),
+        )
+        if Path(entry).is_dir()
+    ]
+    include_entries = [
+        entry
+        for entry in (
+            str(root / "include"),
+            "/opt/hyhal/include",
+            str(root / "llvm/include"),
+            str(root / "opencl/include"),
+            str(root / "dcc/gcvm/include"),
+            str(root / "dushmem/include"),
+            str(root / ".hyhal/include"),
+            str(root / ".hyhal/rocm_smi/include"),
+        )
+        if Path(entry).is_dir()
+    ]
+    prefix_entries = [dcu_root]
+    for sub in ("lib/cmake", "dcc/comgr/lib64/cmake", ".hyhal/lib/cmake", ".hyhal/rocm_smi"):
+        if (root / sub).is_dir():
+            prefix_entries.append(str(root / sub))
+    if Path("/opt/hyhal").is_dir():
+        prefix_entries.append("/opt/hyhal")
+    env = {
+        "USE_CUDA": "0",
+        "USE_DCU": "1",
+        "DTK_ROOT": dcu_root,
+        "DTKROOT": dcu_root,
+        "ROCM_PATH": dcu_root,
+        "HIP_PATH": str(root / "hip"),
+        "MIOPEN_FIND_MODE": "3",
+        "TP_DCU_ARCH": dcu_arch,
+        "PATH": ":".join(entry for entry in path_entries if entry),
+        "CMAKE_PREFIX_PATH": ":".join(
+            prefix_entries + _split_env_path("CMAKE_PREFIX_PATH")
+        ),
+    }
+    if lib_entries:
+        env["LD_LIBRARY_PATH"] = ":".join(
+            lib_entries + _split_env_path("LD_LIBRARY_PATH")
+        )
+    if library_entries:
+        env["LIBRARY_PATH"] = ":".join(
+            library_entries + _split_env_path("LIBRARY_PATH")
+        )
+    if include_entries:
+        env["C_INCLUDE_PATH"] = ":".join(
+            include_entries + _split_env_path("C_INCLUDE_PATH")
+        )
+        env["CPLUS_INCLUDE_PATH"] = ":".join(
+            include_entries + _split_env_path("CPLUS_INCLUDE_PATH")
+        )
+    return env
+
+
 def setup_mkl() -> None:
     """Stage the pinned MKL static libs + headers under MKL_ROOT.
 
@@ -263,6 +387,8 @@ def main() -> None:
         env_out.update(setup_cuda())
     elif gpu_arch_type == "rocm":
         env_out.update(setup_rocm())
+    elif gpu_arch_type == "dcu":
+        env_out.update(setup_dcu())
     else:
         env_out.update(CPU_BUILD_ENV)
 

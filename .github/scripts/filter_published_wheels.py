@@ -10,13 +10,13 @@ emits GITHUB_OUTPUT assignments for the filtered matrices.
 Matching is deliberately loose on platform tags (x86_64 instead of the
 full manylinux/local tag) so the skip survives packaging-tag drift; the
 version, local label, and Python tag must match exactly. Labeling rule:
-CUDA/ROCm wheels get +<variant>, CPU wheels get +cpu, macOS wheels carry
+CUDA/ROCm/DCU wheels get +<variant>, CPU wheels get +cpu, macOS wheels carry
 no local label at all.
 
 Usage:
   filter_published_wheels.py --version V --cpu-matrix JSON \
-      --cuda-matrix JSON --rocm-matrix JSON [--existing FILE]
-      # emits cpu=... cuda=... rocm=...
+      --cuda-matrix JSON --rocm-matrix JSON [--dcu-matrix JSON] [--existing FILE]
+      # emits cpu=... cuda=... rocm=... dcu=...
 """
 
 from __future__ import annotations
@@ -69,6 +69,7 @@ def main() -> None:
     parser.add_argument("--cpu-matrix", required=True, help="CPU matrix JSON from the matrix job")
     parser.add_argument("--cuda-matrix", required=True, help="CUDA matrix JSON from the matrix job")
     parser.add_argument("--rocm-matrix", required=True, help="ROCm matrix JSON from the matrix job")
+    parser.add_argument("--dcu-matrix", default="[]", help="DCU matrix JSON from the matrix job")
     parser.add_argument(
         "--existing",
         default="",
@@ -84,12 +85,14 @@ def main() -> None:
     cpu, cpu_skipped = filter_matrix(args.cpu_matrix, args.version, existing)
     cuda, cuda_skipped = filter_matrix(args.cuda_matrix, args.version, existing)
     rocm, rocm_skipped = filter_matrix(args.rocm_matrix, args.version, existing)
-    for entry in cpu_skipped + cuda_skipped + rocm_skipped:
+    dcu, dcu_skipped = filter_matrix(args.dcu_matrix, args.version, existing)
+    for entry in cpu_skipped + cuda_skipped + rocm_skipped + dcu_skipped:
         # Diagnostics go to stderr: stdout is appended to GITHUB_OUTPUT.
         print(f"Skipping {entry['build_name']}: wheel already published for {args.version}", file=sys.stderr)
     print(f"cpu={json.dumps(cpu)}")
     print(f"cuda={json.dumps(cuda)}")
     print(f"rocm={json.dumps(rocm)}")
+    print(f"dcu={json.dumps(dcu)}")
 
 
 if __name__ == "__main__":

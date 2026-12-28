@@ -108,13 +108,14 @@ print("Device:", tp.dcu.get_device_name(0), tp.dcu.gcn_arch())
 ### Requirements
 
 - Hygon DCU (`hy-smi` / `rocminfo` active; `gfx936` BW1000, `gfx928`, or `gfx938`)
-- Hygon DTK ≥ 26.04 (set `DTK_ROOT`, e.g. `/opt/dtk` or `/public/software/compiler/dtk-26.04`)
+- Hygon DTK ≥ 26.04 (26.10 recommended; set `DTK_ROOT`, e.g. `/opt/dtk` or `/public/software/compiler/dtk-26.10`)
 - C++20-capable host GCC (≥ 12.2 recommended; `LoadDCU.cmake` automatically forwards `--gcc-toolchain=<prefix>` from `CMAKE_CXX_COMPILER` or `TP_DCU_GCC_TOOLCHAIN` so DTK Clang picks up modern `libstdc++` headers such as `<bit>`, `<concepts>`, and `<span>`)
+- GNU Fortran runtime `libgfortran5` (`libgfortran.so.5`) present at runtime: DTK's prebuilt `libhipblas`/`libhipsolver` link it, and GitHub-hosted Ubuntu images do not ship it by default
 - CMake ≥ 3.26 and Ninja
 
 ```bash
 # Example environment (adjust module paths to your cluster):
-export DTK_ROOT=/public/software/compiler/dtk-26.04
+export DTK_ROOT=/public/software/compiler/dtk-26.10
 export TP_DCU_ARCH=gfx936                          # auto-detected if omitted
 export TP_DCU_GCC_TOOLCHAIN=/public/software/compiler/gcc-12.2.0
 
@@ -130,29 +131,24 @@ ninja -C build-dcu -j 12 p10
 ninja -C build-dcu -j 12 _C
 ```
 
-> **Build engineering details:** `USE_DCU` is mutually exclusive with `USE_CUDA`, `USE_ROCM`, `USE_METAX`, and `USE_COREX`. `cmake/LoadDCU.cmake` configures `--offload-compress` (keeping `libp10.so` at **241 MB**), `-DTP_WARP_SIZE=64`, compact wave64 `CUDALoops.cuh`, C++20 PCH + `-O1` generated shards, multi-threaded `ld.lld` linking, memory-aware Ninja job pooling (`tp_dcu_device`, controlled via `TP_DCU_JOBS` and `TP_DCU_MB_PER_JOB`), and stat-stamp incremental hipify staging (`tools/amd_build/build_amd.py --incremental`, **0.037 s** warm skip, **1.7 s** incremental CMake reconfigure, **8.58 s** 2-TU compile + `ld.lld` relink, and **>20×** faster HIP kernel compilation). At runtime, `tensorplay` preloads DTK libraries (`libgalaxyhip.so.5`, `libgcvm.so`, `librocblas.so`, `libhipblaslt.so`, `libMIOpen.so`, `librccl.so`) from `$DTK_ROOT/lib` and `$DTK_ROOT/dcc/gcvm/lib`.
+> **Build engineering details:** `USE_DCU` is mutually exclusive with `USE_CUDA`, `USE_ROCM`, `USE_METAX`, and `USE_COREX`. `cmake/LoadDCU.cmake` configures `--offload-compress` (keeping `libp10.so` at **241 MB**), `-DTP_WARP_SIZE=64`, compact wave64 `CUDALoops.cuh`, C++20 PCH + `-O1` generated shards, multi-threaded `ld.lld` linking, memory-aware Ninja job pooling (`tp_dcu_device`, controlled via `TP_DCU_JOBS` and `TP_DCU_MB_PER_JOB`), and stat-stamp incremental hipify staging (`tools/amd_build/build_amd.py --incremental`, **0.037 s** warm skip, **1.7 s** incremental CMake reconfigure, **8.58 s** 2-TU compile + `ld.lld` relink, and **>20×** faster HIP kernel compilation). At runtime, `tensorplay` preloads DTK libraries (`liborigami.so`, `libgalaxyhip.so.5`, `libgcvm.so`, `librocblas.so`, `libhipblaslt.so`, `libhipblas.so`, `libMIOpen.so`, `librccl.so`, and the component libraries they depend on) from `$DTK_ROOT/lib`, `$DTK_ROOT/hip/lib`, `$DTK_ROOT/llvm/lib`, `$DTK_ROOT/dcc/lib`, `$DTK_ROOT/dcc/gcvm/lib`, `$DTK_ROOT/opencl/lib`, `$DTK_ROOT/dushmem/lib`, and `$DTK_ROOT/.hyhal/lib*` so a wheel imports without a driver-level `/opt/hyhal` install or `LD_LIBRARY_PATH`. `libomp.so` is needed by `libhipsolver.so` and is present in `$DTK_ROOT/dcc/lib`; the GNU `libgfortran.so.5` runtime must be installed on the host (e.g. `apt-get install libgfortran5`).
 
 ### Publishing a Wheel
 
-Release variant definitions live in [`.github/config/dcu-variants.json`](../.github/config/dcu-variants.json) (covering single-arch `dtk2604` for `gfx936` and modern multi-arch `dtk2604-multiarch` for `gfx928;gfx936;gfx938`, with zero legacy `gfx906` baggage):
+Release variant definitions live in [`.github/config/dcu-variants.json`](../.github/config/dcu-variants.json) (multi-arch `dtk2610` targeting `gfx928;gfx936;gfx938`, built against the public DTK 26.10 tarball with zero legacy `gfx906` baggage):
 
 ```bash
-# Single-arch BW1000 wheel (+dtk2604, gfx936):
-export TENSORPLAY_BUILD_VERSION=1.6.0+dtk2604
+# Multi-arch modern DCU wheel (+dtk2610):
+export TENSORPLAY_BUILD_VERSION=1.6.0+dtk2610
 export TENSORPLAY_BUILD_NUMBER=1
 export SKBUILD_BUILD_DIR=build-dcu
-export SKBUILD_CMAKE_DEFINE="USE_CUDA=OFF;USE_DCU=ON;TP_DCU_ARCH=gfx936;USE_MPI=OFF"
-python -m build --wheel --no-isolation --outdir dist
-
-# Multi-arch modern DCU wheel (+dtk2604-multiarch, PEP 440 label +dtk2604.multiarch):
-export TENSORPLAY_BUILD_VERSION=1.6.0+dtk2604-multiarch
-export TENSORPLAY_BUILD_NUMBER=1
-export SKBUILD_BUILD_DIR=build-dcu-multiarch
 export SKBUILD_CMAKE_DEFINE="USE_CUDA=OFF;USE_DCU=ON;TP_DCU_ARCH=gfx928\\;gfx936\\;gfx938;USE_MPI=OFF"
 python -m build --wheel --no-isolation --outdir dist
 ```
 
-`tensorplay/version.py` records `tp.version.dcu`, `tp.version.dcu_arch`, and `tp.version.hip` (with `tp.version.cuda = None`). `tools/build_simple_index.py` recognizes `+dtk*`, `+dtk*-multiarch`, `+dcu*`, and `+dcu*-multiarch` (along with PEP 440 dotted local labels such as `+dtk2604.multiarch`) alongside `+cu*`, `+rocm*`, `+hpcc*`, `+maca*`, and `+corex*`.
+`tensorplay/version.py` records `tp.version.dcu`, `tp.version.dcu_arch`, and `tp.version.hip` (with `tp.version.cuda = None`). `tools/build_simple_index.py` recognizes `+dtk*` and `+dcu*` (including optional dotted/hyphenated suffixes) alongside `+cu*`, `+rocm*`, `+hpcc*`, `+maca*`, and `+corex*`.
+
+Both the `publish` and `nightly` workflows build the multi-arch `dtk2610` variant (with 6-shard `sccache` prewarm) for Python 3.11–3.13 on GitHub-hosted `ubuntu-24.04` runners by downloading and checksum-verifying the public DTK 26.10 tarball (see [`.github/actions/setup-dcu/action.yml`](../.github/actions/setup-dcu/action.yml)). These lanes do not have DCU hardware and validate the wheel through build plus import smoke only, publishing to `whl/dtk2610/` (stable) and `whl/nightly/dtk2610/` (nightly).
 
 ### Validating
 

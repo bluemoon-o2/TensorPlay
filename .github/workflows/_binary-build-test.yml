@@ -47,7 +47,7 @@ on:
         type: string
         default: ""
         description: >
-          ROCm variant tag (e.g. "rocm102-multiarch"). Empty means this lane
+          ROCm variant tag (e.g. "rocm102"). Empty means this lane
           is not a ROCm build; a non-empty value activates the HIP toolchain
           path inside the ROCm build container.
       rocm_arch:
@@ -65,6 +65,46 @@ on:
           Docker image for the ROCm build container (e.g.
           "rocm/dev-ubuntu-24.04:10.2.0-full"). Empty means the lane runs
           directly on the runner host.
+      dcu:
+        required: false
+        type: string
+        default: ""
+        description: >
+          Hygon DCU variant tag (e.g. "dtk2610"). Empty means this
+          lane is not a DCU build; a non-empty value activates the DTK
+          toolchain path on a GPU-less runner.
+      dcu_arch:
+        required: false
+        type: string
+        default: ""
+        description: >
+          Semicolon-separated DCU architecture list for the DCU build
+          (e.g. "gfx928;gfx936;gfx938"), forwarded as TP_DCU_ARCH.
+      dcu_url:
+        required: false
+        type: string
+        default: ""
+        description: DTK tarball URL downloaded by the setup-dcu action.
+      dcu_md5:
+        required: false
+        type: string
+        default: ""
+        description: Expected MD5 checksum of the DTK tarball.
+      dcu_sha256:
+        required: false
+        type: string
+        default: ""
+        description: Expected SHA-256 checksum of the DTK tarball.
+      dcu_cache_key:
+        required: false
+        type: string
+        default: ""
+        description: Actions cache key for the DTK tarball.
+      dcu_root:
+        required: false
+        type: string
+        default: "/opt/dtk"
+        description: Extraction directory for the DTK toolchain (DTK_ROOT).
       upload_release:
         required: false
         type: boolean
@@ -389,6 +429,7 @@ jobs:
         with:
           cuda: ${{ inputs.cuda }}
           rocm: ${{ inputs.rocm }}
+          dcu: ${{ inputs.dcu }}
           release-tag-name: ${{ inputs.release_tag_name }}
           build-version: ${{ inputs.build_version }}
           build-number: ${{ inputs.build_number }}
@@ -420,7 +461,7 @@ jobs:
       # unused by CUDA wheel builds; reclaiming them keeps headroom for the
       # CUDA toolkit, 24 GB swapfile and multi-architecture fatbin links.
       - name: Free disk space on hosted Linux CUDA runner
-        if: ${{ runner.os == 'Linux' && inputs.cuda != 'cpu' && runner.environment == 'github-hosted' }}
+        if: ${{ runner.os == 'Linux' && (inputs.cuda != 'cpu' || inputs.dcu != '') && runner.environment == 'github-hosted' }}
         shell: bash
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
@@ -434,14 +475,41 @@ jobs:
           cuda-toolkit: ${{ inputs.cuda_toolkit }}
           export-lib64: "false"
 
+      - name: Setup Hygon DCU toolkit
+        if: ${{ inputs.dcu != '' }}
+        uses: ./.github/actions/setup-dcu
+        with:
+          url: ${{ inputs.dcu_url }}
+          md5: ${{ inputs.dcu_md5 }}
+          sha256: ${{ inputs.dcu_sha256 }}
+          root: ${{ inputs.dcu_root }}
+          cache-key: ${{ inputs.dcu_cache_key }}
+
+      # DTK ships prebuilt math libraries linked against the GNU Fortran
+      # runtime (libgfortran.so.5) that the hosted image does not install.
+      # HIP links those shared objects, so the runtime must exist at both
+      # link/check time and wheel-import smoke time.
+      - name: Install DCU build dependencies
+        if: ${{ inputs.dcu != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SUDO=""
+          if [ "$(id -u)" != "0" ]; then SUDO=sudo; fi
+          $SUDO rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+            /etc/apt/sources.list.d/microsoft-prod.sources
+          $SUDO apt-get update -qq
+          $SUDO apt-get install -y -qq --no-install-recommends \
+            libgfortran5 1>/dev/null
+
       # The hosted Linux runners carry 16 GB of RAM and a 3 GB swap file.
       # Multi-architecture compiles and the remaining reduction TUs still
       # push ptxas hard; the per-dtype aminmax split in p10 lowers the peak,
       # and this swap keeps a second compile job from starving the runner
       # until GitHub drops it ("lost communication with the server").  The
       # temporary disk has room to spare: back the build with real swap.
-      - name: Add swap for the CUDA build
-        if: ${{ runner.os == 'Linux' && inputs.cuda != 'cpu' && runner.environment == 'github-hosted' }}
+      - name: Add swap for the CUDA/DCU build
+        if: ${{ runner.os == 'Linux' && (inputs.cuda != 'cpu' || inputs.dcu != '') && runner.environment == 'github-hosted' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -459,12 +527,13 @@ jobs:
       - name: Build wheel
         shell: bash
         env:
-          GPU_ARCH_TYPE: ${{ inputs.rocm != '' && 'rocm' || (inputs.cuda != 'cpu' && 'cuda' || 'cpu') }}
+          GPU_ARCH_TYPE: ${{ inputs.dcu != '' && 'dcu' || (inputs.rocm != '' && 'rocm' || (inputs.cuda != 'cpu' && 'cuda' || 'cpu')) }}
           SKBUILD_CMAKE_DEFINE: >-
-            ${{ inputs.rocm != '' && 'USE_CUDA=OFF;USE_ROCM=ON' || (inputs.cuda != 'cpu' && 'USE_CUDA=ON' || 'USE_CUDA=OFF') }};USE_MPI=OFF${{ inputs.run_test_suite && inputs.cuda != 'cpu' && ';TP_CUDA_ARCH_LIST=Auto' || '' }}
+            ${{ inputs.dcu != '' && 'USE_CUDA=OFF;USE_DCU=ON' || (inputs.rocm != '' && 'USE_CUDA=OFF;USE_ROCM=ON' || (inputs.cuda != 'cpu' && 'USE_CUDA=ON' || 'USE_CUDA=OFF')) }};USE_MPI=OFF${{ inputs.run_test_suite && inputs.cuda != 'cpu' && ';TP_CUDA_ARCH_LIST=Auto' || '' }}
           TP_CUDA_ARCH_LIST: ${{ inputs.cuda_arch_list }}
           TP_ROCM_ARCH: ${{ inputs.rocm_arch }}
-          MAX_JOBS: ${{ contains(runner.name, 'tensorplay-runner-48c') && (inputs.max_jobs == '' || inputs.max_jobs == '2') && '8' || (inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && (inputs.cuda != 'cpu' && '2' || '3') || ((inputs.cuda != 'cpu' || inputs.rocm != '') && (contains(runner.name, 'tensorplay-runner') && '4' || '2') || ''))) }}
+          TP_DCU_ARCH: ${{ inputs.dcu_arch }}
+          MAX_JOBS: ${{ contains(runner.name, 'tensorplay-runner-48c') && (inputs.max_jobs == '' || inputs.max_jobs == '2') && '8' || (inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && (inputs.cuda != 'cpu' && '2' || '3') || ((inputs.cuda != 'cpu' || inputs.rocm != '' || inputs.dcu != '') && (contains(runner.name, 'tensorplay-runner') && '4' || '2') || ''))) }}
           FLASH_ATTENTION_MAX_JOBS: ${{ inputs.cuda != 'cpu' && (contains(runner.name, 'tensorplay-runner-48c') && '8' || contains(runner.name, 'tensorplay-runner') && '3' || '2') || '' }}
           TP_CUDA_COMPILE_JOBS: ${{ inputs.cuda != 'cpu' && contains(runner.name, 'tensorplay-runner-48c') && '6' || '' }}
           CCACHE_MAXSIZE: 2G
@@ -495,6 +564,9 @@ jobs:
           basedirs=("$GITHUB_WORKSPACE" "$RUNNER_TEMP")
           if [[ -n "${CUDA_PATH:-}" ]]; then
             basedirs+=("$CUDA_PATH")
+          fi
+          if [[ -n "${DTK_ROOT:-}" ]]; then
+            basedirs+=("$DTK_ROOT")
           fi
           if [[ -n "${pythonLocation:-}" ]]; then
             basedirs+=("$pythonLocation")
@@ -541,7 +613,7 @@ jobs:
           echo "lib=$unpacked/tensorplay/lib" >> "$GITHUB_OUTPUT"
 
       - name: Exercise the packaged C++ runtime
-        if: ${{ !inputs.prewarm_only && runner.os == 'Linux' && runner.arch == 'X64' && inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.python_version == '3.12' }}
+        if: ${{ !inputs.prewarm_only && runner.os == 'Linux' && runner.arch == 'X64' && inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '' && inputs.python_version == '3.12' }}
         shell: bash
         env:
           TP_LIBRARY_DIR: ${{ steps.wheel-layout.outputs.lib }}
@@ -649,8 +721,25 @@ jobs:
           cuda-toolkit: ${{ inputs.cuda_toolkit }}
           export-lib64: "true"
 
+      - name: Free disk space for DTK toolkit
+        if: ${{ inputs.dcu != '' && runner.environment == 'github-hosted' }}
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h / /mnt || df -h /
+
+      - name: Setup Hygon DCU toolkit for tests
+        if: ${{ inputs.dcu != '' }}
+        uses: ./.github/actions/setup-dcu
+        with:
+          url: ${{ inputs.dcu_url }}
+          md5: ${{ inputs.dcu_md5 }}
+          sha256: ${{ inputs.dcu_sha256 }}
+          root: ${{ inputs.dcu_root }}
+          cache-key: ${{ inputs.dcu_cache_key }}
+
       - name: Install Linux CPU runtime dependencies
-        if: ${{ inputs.cuda == 'cpu' && inputs.rocm == '' && runner.os == 'Linux' }}
+        if: ${{ inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '' && runner.os == 'Linux' }}
         shell: bash
         run: |
           # Runner images ship a Microsoft apt list whose jammy/prod release
@@ -677,6 +766,19 @@ jobs:
           $SUDO apt-get install -y -qq --no-install-recommends \
             libopenblas0 libgomp1 1>/dev/null
 
+      - name: Install DCU runtime dependencies
+        if: ${{ inputs.dcu != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SUDO=""
+          if [ "$(id -u)" != "0" ]; then SUDO=sudo; fi
+          $SUDO rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+            /etc/apt/sources.list.d/microsoft-prod.sources
+          $SUDO apt-get update -qq
+          $SUDO apt-get install -y -qq --no-install-recommends \
+            libopenblas0 libgomp1 libgfortran5 1>/dev/null
+
       - name: Download built wheel
         uses: actions/download-artifact@v8
         with:
@@ -689,7 +791,7 @@ jobs:
           python -m pip install dist/*.whl numpy PyYAML typing-extensions pytest
 
       - name: Smoke test (CPU import plus tiny op)
-        if: ${{ inputs.cuda == 'cpu' && inputs.rocm == '' }}
+        if: ${{ inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '' }}
         shell: bash
         # Run outside the checkout: the source tree carries the CMake-generated
         # version.py and the _C shared object, so a repo-root import would
@@ -705,7 +807,7 @@ jobs:
           PY
 
       - name: Check CUDA wheel and requested hardware
-        if: ${{ inputs.cuda != 'cpu' && inputs.rocm == '' }}
+        if: ${{ inputs.cuda != 'cpu' && inputs.rocm == '' && inputs.dcu == '' }}
         shell: bash
         working-directory: ${{ runner.temp }}
         env:
@@ -739,8 +841,19 @@ jobs:
           print("ROCm wheel import ok:", getattr(tp, "__version__", "ok"))
           PY
 
+      - name: Smoke test (DCU import only)
+        if: ${{ inputs.dcu != '' }}
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          python - <<'PY'
+          import tensorplay as tp
+          print("DCU wheel import ok:", getattr(tp, "__version__", "ok"))
+          print("DCU toolkit:", getattr(tp.version, "dcu", None), "arch:", getattr(tp.version, "dcu_arch", None))
+          PY
+
       - name: Run regression tests
-        if: ${{ ((inputs.cuda == 'cpu' && inputs.rocm == '') || inputs.run_test_suite) && matrix.test_files != '' }}
+        if: ${{ ((inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '') || inputs.run_test_suite) && matrix.test_files != '' }}
         shell: bash
         env:
           TEST_FILES: ${{ matrix.test_files }}
@@ -792,7 +905,7 @@ jobs:
           PY
 
       - name: Upload test results
-        if: ${{ always() && ((inputs.cuda == 'cpu' && inputs.rocm == '') || inputs.run_test_suite) }}
+        if: ${{ always() && ((inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '') || inputs.run_test_suite) }}
         uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.build_name }}-tests-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -801,7 +914,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Run CPU benchmarks and performance floor
-        if: ${{ inputs.run_cpu_benchmarks && inputs.cuda == 'cpu' && inputs.rocm == '' }}
+        if: ${{ inputs.run_cpu_benchmarks && inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '' }}
         uses: ./.github/actions/run-benchmarks
         with:
           mode: cpu

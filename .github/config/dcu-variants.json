@@ -1,12 +1,11 @@
 [
   {
-    "variant": "dtk2604",
-    "toolkit": "26.04",
-    "arch": ["gfx936"]
-  },
-  {
-    "variant": "dtk2604-multiarch",
-    "toolkit": "26.04",
+    "variant": "dtk2610",
+    "toolkit": "26.10",
+    "url": "https://download.sourcefind.cn:65024/file/1/DTK-26.10/Ubuntu24.04/DTK-26.10-Ubuntu24.04-x86_64.tar.gz",
+    "md5": "adbd7076f1c5d2c1dbe6d61e85c6e5f9",
+    "sha256": "705f667376749f7754df62f49e861186aed7dfd4c6838b59cbf2fb4cfe44e3e6",
+    "cache_key": "dtk-26.10-ubuntu24.04-x86_64",
     "arch": ["gfx928", "gfx936", "gfx938"]
   }
 ]

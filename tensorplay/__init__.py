@@ -367,8 +367,20 @@ elif sys.platform.startswith('linux'):
         def _add_dtk_root(root):
             if not root:
                 return
-            _add(os.path.join(root, 'lib'))
-            _add(os.path.join(root, 'dcc', 'gcvm', 'lib'))
+            for sub in (
+                ('lib',),
+                ('lib64',),
+                ('hip', 'lib'),
+                ('dcc', 'gcvm', 'lib'),
+                ('llvm', 'lib'),
+                ('dcc', 'lib'),
+                ('opencl', 'lib'),
+                ('dushmem', 'lib'),
+                ('.hyhal', 'lib'),
+                ('.hyhal', 'lib64'),
+                ('.hyhal', 'rocm_smi', 'lib'),
+            ):
+                _add(os.path.join(root, *sub))
 
         for env_name in ('DTK_ROOT', 'ROCM_PATH', 'ROCM_HOME', 'HIP_PATH'):
             _add_dtk_root(os.environ.get(env_name))
@@ -381,31 +393,35 @@ elif sys.platform.startswith('linux'):
         for root in sorted(glob.glob('/public/software/compiler/dtk-*'), reverse=True):
             _add_dtk_root(root)
         _add('/opt/hyhal/lib')
+        _add('/opt/hyhal/lib64')
         _add(os.path.join(os.path.dirname(__file__), 'lib'))
         return dirs
 
     def _preload_dcu_deps(err=None):
         dcu_lib_patterns = (
             ('libhsa-runtime64.so.*[0-9]', 'libhsa-runtime64.so'),
+            ('librocm_smi64.so.*[0-9]', 'librocm_smi64.so'),
             ('libgcvm.so.17git', 'libgcvm.so.*', 'libgcvm.so'),
             ('libgalaxyhip.so.5', 'libgalaxyhip.so'),
             ('libamdhip64.so.*[0-9]', 'libamdhip64.so'),
             ('libhiprtc.so.*[0-9]', 'libhiprtc.so'),
+            ('liborigami.so.*[0-9]', 'liborigami.so'),
+            ('libomp.so', 'libomp.so.*'),
             ('librocblas.so.*[0-9]', 'librocblas.so'),
-            ('libhipblaslt.so.*[0-9]', 'libhipblaslt.so'),
+            ('librocsparse.so.*[0-9]', 'librocsparse.so'),
+            ('librocfft.so.*[0-9]', 'librocfft.so'),
+            ('librocrand.so.*[0-9]', 'librocrand.so'),
+            ('librccl.so.*[0-9]', 'librccl.so'),
+            ('librocsolver.so.*[0-9]', 'librocsolver.so'),
             ('libhipblas.so.*[0-9]', 'libhipblas.so'),
-            ('libhipnn.so.*[0-9]', 'libhipnn.so'),
+            ('libhipblaslt.so.*[0-9]', 'libhipblaslt.so'),
+            ('libhipsparse.so.*[0-9]', 'libhipsparse.so'),
+            ('libhipsolver.so.*[0-9]', 'libhipsolver.so'),
+            ('libhipfft.so.*[0-9]', 'libhipfft.so'),
+            ('libhipnn.so',),
             ('libMIOpen-recommend.so.*[0-9]', 'libMIOpen-recommend.so'),
             ('libMIOpen.so.*[0-9]', 'libMIOpen.so'),
-            ('librocfft.so.*[0-9]', 'librocfft.so'),
-            ('libhipfft.so.*[0-9]', 'libhipfft.so'),
-            ('librocsparse.so.*[0-9]', 'librocsparse.so'),
-            ('libhipsparse.so.*[0-9]', 'libhipsparse.so'),
-            ('librocsolver.so.*[0-9]', 'librocsolver.so'),
-            ('libhipsolver.so.*[0-9]', 'libhipsolver.so'),
-            ('librocrand.so.*[0-9]', 'librocrand.so'),
             ('libhiprand.so.*[0-9]', 'libhiprand.so'),
-            ('librccl.so.*[0-9]', 'librccl.so'),
         )
         lib_dirs = _get_dcu_lib_dirs()
         if not lib_dirs:
@@ -415,15 +431,20 @@ elif sys.platform.startswith('linux'):
 
         loaded_any = False
         rtld_global = getattr(ctypes, 'RTLD_GLOBAL', 0)
+        rtld_local = getattr(ctypes, 'RTLD_LOCAL', 0)
         for patterns in dcu_lib_patterns:
             loaded_this = False
+            # libhipsolver needs LLVM libomp, while the host extension uses
+            # GNU libgomp; keep libomp out of the global symbol scope so its
+            # omp_* symbols cannot interpose on libgomp's.
+            mode = rtld_local if patterns[0].startswith('libomp.') else rtld_global
             for pattern in patterns:
                 for d in lib_dirs:
                     candidates = sorted(glob.glob(os.path.join(d, pattern)), key=len)
                     if not candidates:
                         continue
                     try:
-                        ctypes.CDLL(candidates[0], mode=rtld_global)
+                        ctypes.CDLL(candidates[0], mode=mode)
                         loaded_any = True
                         loaded_this = True
                         break

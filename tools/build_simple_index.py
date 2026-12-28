@@ -74,10 +74,11 @@ def _matches_variant(filename: str, variant: str, nightly: bool = False) -> bool
     """Match wheels against an index variant.
 
     Wheel versions carry a PEP 440 local label naming the build variant
-    (for example "+cu128", "+dtk2604", "+dtk2604.multiarch", "+rocm102.multiarch",
-    or "+cpu"). Under PEP 440, hyphens in local labels normalize to dots, so
-    "dtk2604-multiarch" matches "+dtk2604.multiarch". macOS wheels carry no
-    local variant label and are matched only under the "cpu" variant.
+    (for example "+cu132", "+rocm102", "+dtk2610", or "+cpu").
+    Under PEP 440, hyphens in local labels normalize to dots, so legacy
+    hyphenated variants such as "rocm72-multiarch" match "+rocm72.multiarch".
+    macOS wheels carry no local variant label and are matched only under the
+    "cpu" variant.
     """
     del nightly
     version = filename.split("-", 2)[1] if filename.count("-") >= 2 else ""

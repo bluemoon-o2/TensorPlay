@@ -64,6 +64,7 @@ if(NOT _tp_dcu_root)
   endif()
   list(APPEND _tp_dcu_candidates
     "/opt/dtk"
+    "/public/software/compiler/dtk-26.10"
     "/public/software/compiler/dtk-26.04")
   foreach(_cand IN LISTS _tp_dcu_candidates)
     if(EXISTS "${_cand}/include/hip/hip_runtime.h")

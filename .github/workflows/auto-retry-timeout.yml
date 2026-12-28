@@ -1,7 +1,7 @@
 name: auto-retry-timeout
 
 # Automatically retries long-running trunk/nightly/publish runs that hit the
-# 6-hour GitHub Actions job timeout during cold multi-arch CUDA/ROCm builds.
+# 6-hour GitHub Actions job timeout during cold multi-arch CUDA/ROCm/DCU builds.
 # Because sccache persists every compiled object to object storage before the
 # runner stops, re-running failed/cancelled jobs picks up seamlessly without
 # manual intervention.

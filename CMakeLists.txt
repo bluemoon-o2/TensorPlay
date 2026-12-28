@@ -679,7 +679,7 @@ macro(tp_add_third_party DIRECTORY)
 endmacro()
 
 set(_tp_ccache_default OFF)
-if(USE_DCU)
+if(USE_DCU AND NOT "$ENV{TP_S3_CACHE}" STREQUAL "1" AND NOT DEFINED ENV{SCCACHE_BUCKET})
     find_program(_tp_ccache_probe ccache
         HINTS "$ENV{HOME}/tensorplay-work/bin" "/tmp/tp-venv/bin")
     if(_tp_ccache_probe)
@@ -688,7 +688,7 @@ if(USE_DCU)
 endif()
 option(USE_CCACHE "Speed up rebuilds with ccache when found (preserves depfiles on C++/CUDA/HIP hits)" ${_tp_ccache_default})
 option(USE_SCCACHE "Speed up rebuilds with the sccache compiler launcher when found" ON)
-if(USE_DCU AND NOT MSVC)
+if(USE_DCU AND NOT MSVC AND NOT "$ENV{TP_S3_CACHE}" STREQUAL "1" AND NOT DEFINED ENV{SCCACHE_BUCKET})
     set(_tp_pch_default ON)
 else()
     set(_tp_pch_default OFF)
@@ -946,6 +946,13 @@ elseif(USE_METAX AND TP_MACA_CUDA_VERSION)
     set(TP_EFFECTIVE_CUDA_VERSION "${TP_MACA_CUDA_VERSION}")
 endif()
 string(REPLACE ";" "," TP_DCU_ARCH_STR "${TP_DCU_ARCH}")
+# Multi-arch lists contain commas, which cannot be embedded directly in a
+# generator expression (the comma separates its arguments). Resolve the
+# configure-time value once and pass it as a quoted single argument.
+set(TP_DCU_ARCH_ARG "")
+if(USE_DCU)
+    set(TP_DCU_ARCH_ARG "${TP_DCU_ARCH_STR}")
+endif()
 add_custom_target(
     gen_tensorplay_version ALL
     COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
@@ -960,7 +967,7 @@ add_custom_target(
             --metax-arch $<IF:$<BOOL:${USE_METAX}>,${TP_MACA_DEVICE_ARCH},>
             --metax-stack $<IF:$<BOOL:${USE_METAX}>,${TP_MACA_STACK},>
             --dcu-version $<IF:$<BOOL:${TP_DCU_VERSION}>,${TP_DCU_VERSION},>
-            --dcu-arch $<IF:$<BOOL:${USE_DCU}>,${TP_DCU_ARCH_STR},>
+            --dcu-arch "${TP_DCU_ARCH_ARG}"
     BYPRODUCTS ${TP_VERSION_PY}
     COMMENT "Regenerating tensorplay/version.py"
 )
@@ -2288,6 +2295,15 @@ if(NOT WIN32)
         INSTALL_RPATH "${_tp_ext_rpath}"
         BUILD_RPATH "${_tp_ext_rpath}"
     )
+    # DTK's libMIOpen links libhipnn.so, which carries no SONAME; a
+    # DT_RPATH inherited from the extension is what lets that dependency
+    # resolve from the DTK root without LD_LIBRARY_PATH. RUNPATH would only
+    # apply to direct dependencies of each object.
+    if(USE_DCU)
+        foreach(_tp_dcu_target IN ITEMS p10 stax tp_python _C)
+            target_link_options(${_tp_dcu_target} PRIVATE "-Wl,--disable-new-dtags")
+        endforeach()
+    endif()
 endif()
 
 # Installation
