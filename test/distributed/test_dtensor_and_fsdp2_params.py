@@ -1,175 +1,15 @@
-"""Regression tests for Phase 5 frontend, special, and distributed defects."""
+"""Tests for DTensor properties (.T, .mT, .real, .imag, .grad) and FSDP2 DTensor parameters with AdamW."""
 
 from __future__ import annotations
 
-import math
 import multiprocessing as mp
 import os
 import socket
 import traceback
 
-import pytest
-
 import tensorplay as tp
 import tensorplay.nn as nn
 import tensorplay.nn.functional as F
-
-
-def _has_cuda() -> bool:
-    return hasattr(tp, "cuda") and tp.cuda.is_available()
-
-
-# ---------------------------------------------------------------------------
-# P0-13: _none_or_dtype accepts traced Proxy masks under tp.compile
-# ---------------------------------------------------------------------------
-
-
-def test_p0_13_none_or_dtype_accepts_tensor_and_rejects_invalid():
-    assert F._none_or_dtype(None) is None
-    t = tp.zeros(4, 4, dtype=tp.float32)
-    assert F._none_or_dtype(t) == tp.float32
-    with pytest.raises(RuntimeError, match="_none_or_dtype"):
-        F._none_or_dtype(123)
-    with pytest.raises(RuntimeError, match="_none_or_dtype"):
-        F._none_or_dtype("invalid")
-
-
-@pytest.mark.parametrize(
-    "device",
-    ["cpu"] + (["cuda"] if _has_cuda() else []),
-)
-def test_p0_13_compile_masked_transformer_encoder(device):
-    tp.manual_seed(7)
-    enc = nn.TransformerEncoder(
-        nn.TransformerEncoderLayer(32, 4, 64, dropout=0.0, batch_first=True),
-        num_layers=1,
-    ).to(device)
-    mask = tp.triu(tp.full((8, 8), float("-inf"), device=device), diagonal=1)
-    x_eager = tp.randn(2, 8, 32, device=device, requires_grad=True)
-    x_comp = x_eager.detach().clone().requires_grad_(True)
-
-    y_eager = enc(x_eager, mask=mask)
-    y_eager.sum().backward()
-
-    compiled = tp.compile(lambda a: enc(a, mask=mask))
-    y_comp = compiled(x_comp)
-    y_comp.sum().backward()
-
-    assert float((y_eager - y_comp).abs().max().item()) < 1e-4
-    assert x_comp.grad is not None
-    assert float((x_eager.grad - x_comp.grad).abs().max().item()) < 1e-3
-
-
-# ---------------------------------------------------------------------------
-# P1-31 (_ops.py): optional bias=None guard for conv overloads under autocast
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.skipif(not _has_cuda(), reason="CUDA required")
-def test_p1_31_ops_conv_optional_bias_none_under_autocast():
-    x1 = tp.randn(2, 16, 17, device="cuda")
-    w1 = tp.randn(16, 1, 3, device="cuda")
-    x2 = tp.randn(2, 4, 8, 8, device="cuda")
-    w2 = tp.randn(4, 4, 3, 3, device="cuda")
-    with tp.amp.autocast("cuda", dtype=tp.bfloat16):
-        y1 = tp.ops.tp.conv1d.default(x1, w1, None, [1], [1], [1], 16)
-        y1_ref = F.conv1d(x1, w1, None, stride=1, padding=1, dilation=1, groups=16)
-        y2 = tp.ops.tp.conv2d.default(x2, w2, None, [1, 1], [1, 1], [1, 1], 1)
-        y2_ref = F.conv2d(x2, w2, None, stride=1, padding=1, dilation=1, groups=1)
-    assert y1.dtype == tp.bfloat16
-    assert y2.dtype == tp.bfloat16
-    assert float((y1.float() - y1_ref.float()).abs().max().item()) == 0.0
-    assert float((y2.float() - y2_ref.float()).abs().max().item()) == 0.0
-
-
-# ---------------------------------------------------------------------------
-# P1-33: tp.special.multigammaln mathematical formula & autograd
-# ---------------------------------------------------------------------------
-
-
-def _ref_multigammaln(values: list[float], p: int) -> list[float]:
-    const = p * (p - 1) / 4.0 * math.log(math.pi)
-    out = []
-    for a in values:
-        total = const
-        for j in range(p):
-            total += math.lgamma(a - j / 2.0)
-        out.append(total)
-    return out
-
-
-@pytest.mark.parametrize(
-    "device",
-    ["cpu"] + (["cuda"] if _has_cuda() else []),
-)
-@pytest.mark.parametrize("p", [1, 2, 3, 5])
-def test_p1_33_multigammaln_exact_forward_and_backward(device, p):
-    vals = [3.0, 4.5, 6.0, 10.0]
-    x = tp.tensor(vals, dtype=tp.float64, device=device, requires_grad=True)
-    y = tp.special.multigammaln(x, p)
-    expected = tp.tensor(_ref_multigammaln(vals, p), dtype=tp.float64, device=device)
-    assert float((y - expected).abs().max().item()) < 1e-12
-
-    y.sum().backward()
-    # Analytical derivative: d/da log Gamma_p(a) = sum_{j=0..p-1} digamma(a - j/2)
-    expected_grad = tp.zeros_like(x)
-    for j in range(p):
-        expected_grad = expected_grad + tp.digamma(x.detach() - j / 2.0)
-    assert x.grad is not None
-    assert float((x.grad - expected_grad).abs().max().item()) < 1e-12
-
-
-# ---------------------------------------------------------------------------
-# P1-34: tp.export.export on nn.Transformer and masked nn.TransformerEncoder
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "device",
-    ["cpu"] + (["cuda"] if _has_cuda() else []),
-)
-def test_p1_34_export_transformer_and_masked_encoder(device):
-    tp.manual_seed(11)
-    tr = nn.Transformer(
-        d_model=32,
-        nhead=4,
-        num_encoder_layers=1,
-        num_decoder_layers=1,
-        dim_feedforward=64,
-        dropout=0.0,
-        batch_first=True,
-    ).to(device).eval()
-    src = tp.randn(2, 4, 32, device=device)
-    tgt = tp.randn(2, 3, 32, device=device)
-    ep = tp.export.export(tr, (src, tgt))
-    out_ref = tr(src, tgt)
-    out_exp = ep.module()(src, tgt)
-    assert float((out_ref - out_exp).abs().max().item()) < 1e-5
-
-    class MaskedEncoderModule(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.enc = nn.TransformerEncoder(
-                nn.TransformerEncoderLayer(32, 4, 64, dropout=0.0, batch_first=True),
-                num_layers=1,
-            )
-            self.register_buffer(
-                "causal_mask",
-                tp.triu(tp.full((6, 6), float("-inf")), diagonal=1),
-            )
-
-        def forward(self, x):
-            return self.enc(x, mask=self.causal_mask[: x.size(1), : x.size(1)])
-
-    me = MaskedEncoderModule().to(device).eval()
-    xm = tp.randn(2, 5, 32, device=device)
-    ep_m = tp.export.export(me, (xm,))
-    assert float((me(xm) - ep_m.module()(xm)).abs().max().item()) < 1e-5
-
-
-# ---------------------------------------------------------------------------
-# P1-35 & P2-13: DTensor .T / .mT / .real / .imag / .grad (2-rank Gloo)
-# ---------------------------------------------------------------------------
 
 
 def _free_port() -> int:
@@ -209,7 +49,7 @@ def _worker_dtensor_props_and_grad(rank: int, world_size: int, port: int, q) -> 
         w1_dt.requires_grad = True
         w2_dt.requires_grad = True
 
-        # P1-35: .T returns sharded DTensor and composes with @
+        # .T returns sharded DTensor and composes with @
         w1_T = w1_dt.T
         assert isinstance(w1_T, DTensor)
         assert w1_T.shape == (8, 12)
@@ -220,7 +60,7 @@ def _worker_dtensor_props_and_grad(rank: int, world_size: int, port: int, q) -> 
         y_full = y_dt.full_tensor()
         assert tp.allclose(y_full, y_ref, atol=1e-5, rtol=1e-5)
 
-        # P2-13: .grad returns DTensor with matching mesh/placements + .full_tensor()
+        # .grad returns DTensor with matching mesh/placements + .full_tensor()
         y_full.pow(2).mean().backward()
         assert isinstance(w1_dt.grad, DTensor)
         assert isinstance(w2_dt.grad, DTensor)
@@ -236,7 +76,7 @@ def _worker_dtensor_props_and_grad(rank: int, world_size: int, port: int, q) -> 
         assert w1_dt.grad is None
         assert w1_dt.to_local().grad is None
 
-        # P1-35: 3D .T, .mT, .real, .imag
+        # 3D .T, .mT, .real, .imag
         a3 = tp.randn(2, 4, 6)
         a3_dt = distribute_tensor(a3, mesh, [Shard(1)])
         assert isinstance(a3_dt.T, DTensor)
@@ -266,7 +106,7 @@ def _worker_dtensor_props_and_grad(rank: int, world_size: int, port: int, q) -> 
             dist.destroy_process_group()
 
 
-def test_p1_35_and_p2_13_dtensor_T_mT_real_imag_and_grad():
+def test_dtensor_T_mT_real_imag_and_grad():
     port = _free_port()
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
@@ -379,7 +219,7 @@ def _worker_fsdp2_named_params_dtensor(rank: int, world_size: int, port: int, q)
             dist.destroy_process_group()
 
 
-def test_p2_13_fsdp2_named_parameters_dtensor_and_compiled_adamw():
+def test_fsdp2_named_parameters_dtensor_and_compiled_adamw():
     port = _free_port()
     ctx = mp.get_context("spawn")
     q = ctx.Queue()

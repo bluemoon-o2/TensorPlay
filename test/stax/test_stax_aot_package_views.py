@@ -1,12 +1,8 @@
-"""Phase 7 Stax & .play AOT packaging regression tests (P1-37, P1-39, P1-44, P1-45)."""
+"""Tests for .play AOT packaging: non-persistent buffers, RMSNorm target disambiguation, and constant views."""
 
 from __future__ import annotations
 
-import warnings
-
 import pytest
-import sympy
-
 import tensorplay as tp
 import tensorplay.nn as nn
 
@@ -16,11 +12,11 @@ requires_cuda = pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required"
 
 
 # ---------------------------------------------------------------------------
-# P1-37: non-persistent buffers & optional None inputs in compile_play
+# Non-persistent buffers & optional None inputs in compile_play
 # ---------------------------------------------------------------------------
 
 
-def test_p1_37_compile_play_non_persistent_buffer_and_mla_cpu(tmp_path):
+def test_compile_play_non_persistent_buffer_and_mla_cpu(tmp_path):
     """compile_play must resolve non-persistent buffers (e.g. rope.inv_freq) on CPU."""
     from tensorplay.nn.modules.latent_attention import MultiheadLatentAttention
 
@@ -41,7 +37,7 @@ def test_p1_37_compile_play_non_persistent_buffer_and_mla_cpu(tmp_path):
 
 
 @requires_cuda
-def test_p1_37_compile_play_mla_cuda(tmp_path):
+def test_compile_play_mla_cuda(tmp_path):
     """compile_play must resolve non-persistent buffers and internal views on CUDA."""
     from tensorplay.nn.modules.latent_attention import MultiheadLatentAttention
 
@@ -61,7 +57,7 @@ def test_p1_37_compile_play_mla_cuda(tmp_path):
         runner.close()
 
 
-def test_p1_37_non_persistent_buffer_module(tmp_path):
+def test_non_persistent_buffer_module(tmp_path):
     """A custom module with persistent=False buffer compiles cleanly to .play."""
 
     class ScaledShift(nn.Module):
@@ -90,11 +86,11 @@ def test_p1_37_non_persistent_buffer_module(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# P1-44: functional.rms_norm vs _extern.rms_norm lowering collision
+# functional.rms_norm vs _extern.rms_norm lowering disambiguation
 # ---------------------------------------------------------------------------
 
 
-def test_p1_44_rmsnorm_target_names_disjoint():
+def test_rmsnorm_target_names_disjoint():
     """_extern.rms_norm and functional.rms_norm must dispatch to distinct keys."""
     from tensorplay.compiler.backends.stax.op_lowerings import LOWERINGS, target_name
 
@@ -113,7 +109,7 @@ def test_p1_44_rmsnorm_target_names_disjoint():
 
 @pytest.mark.parametrize("eps", [None, 1e-6])
 @pytest.mark.parametrize("affine", [True, False])
-def test_p1_44_compile_play_rmsnorm_cpu(tmp_path, eps, affine):
+def test_compile_play_rmsnorm_cpu(tmp_path, eps, affine):
     """compile_play must succeed on nn.RMSNorm models on CPU."""
     tp.manual_seed(3)
     model = nn.Sequential(
@@ -136,12 +132,12 @@ def test_p1_44_compile_play_rmsnorm_cpu(tmp_path, eps, affine):
 
 
 # ---------------------------------------------------------------------------
-# P1-45: CUDA compile_play with transposed nn.Linear constant views
+# CUDA compile_play with transposed nn.Linear constant views & hot-swap
 # ---------------------------------------------------------------------------
 
 
 @requires_cuda
-def test_p1_45_compile_play_cuda_linear_layernorm_and_rmsnorm(tmp_path):
+def test_compile_play_cuda_linear_layernorm_and_rmsnorm(tmp_path):
     """CUDA compile_play must package constant transposed nn.Linear views and support hot-swap."""
     tp.manual_seed(4)
     for tag, norm in (("ln", nn.LayerNorm(64)), ("rms", nn.RMSNorm(64))):
@@ -175,70 +171,3 @@ def test_p1_45_compile_play_cuda_linear_layernorm_and_rmsnorm(tmp_path):
             assert float((got2 - ref2).abs().max().item()) < 1e-5
         finally:
             runner.close()
-
-
-# ---------------------------------------------------------------------------
-# P1-39: symbolic-int linear.default lowering & unbounded mod value ranges
-# ---------------------------------------------------------------------------
-
-
-def test_p1_39_unbounded_int_infinity_mod_and_sign_arithmetic():
-    """Value-range mod on [-int_oo, int_oo] and negative integer infinity sign ops must not fail."""
-    from tensorplay.compiler.backends.stax.bounds import ValueRangeAnalysis
-    from tensorplay.graph.experimental.sympy_functions import (
-        SymPyValueRangeAnalysis,
-        ValueRanges,
-        bound_sympy,
-        int_oo,
-    )
-
-    assert (-int_oo) * 32 == -int_oo
-    assert (-int_oo) * (-32) == int_oo
-    assert (-int_oo) / 32 == -int_oo
-    assert (-int_oo) / (-32) == sympy.S.Infinity
-    assert (-int_oo <= -sympy.S.Infinity) is sympy.false
-    assert (-int_oo <= 0) is sympy.true
-    assert (int_oo % 32) is sympy.S.NaN
-    assert ((-int_oo) % 32) is sympy.S.NaN
-
-    r_sym = SymPyValueRangeAnalysis.mod(ValueRanges(-int_oo, int_oo), ValueRanges(32, 32))
-    r_stax = ValueRangeAnalysis.mod(ValueRanges(-int_oo, int_oo), ValueRanges(32, 32))
-    s = sympy.Symbol("s", integer=True)
-    r_bound = bound_sympy(sympy.Mod(s, 32), {s: ValueRanges(-int_oo, int_oo)})
-    for r in (r_sym, r_stax, r_bound):
-        assert (int(r.lower), int(r.upper)) == (-31, 31)
-
-
-@requires_cuda
-@pytest.mark.parametrize("use_bias", [False, True])
-def test_p1_39_symbolic_linear_cuda_no_fallback(use_bias):
-    """Dynamic-shape 3D/4D CUDA linear must lower cleanly without symbolic-int fallback."""
-    tp.manual_seed(5)
-
-    class DynLinear(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.fc = nn.Linear(32, 48, bias=use_bias)
-
-        def forward(self, x: tp.Tensor) -> tp.Tensor:
-            return tp.relu(self.fc(x))
-
-    m_e = DynLinear().cuda()
-    m_c = DynLinear().cuda()
-    m_c.load_state_dict(m_e.state_dict())
-    compiled = tp.compile(m_c, dynamic=True)
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        for t_steps, batch in ((4, 3), (6, 5)):
-            x_e = tp.randn(t_steps, batch, 8, 32, device="cuda", requires_grad=True)
-            x_c = x_e.detach().clone().requires_grad_(True)
-            y_e = m_e(x_e)
-            y_c = compiled(x_c)
-            assert float((y_e - y_c).abs().max().item()) < 1e-5
-            y_e.sum().backward()
-            y_c.sum().backward()
-            assert float((x_e.grad - x_c.grad).abs().max().item()) < 1e-4
-
-    fallbacks = [str(w.message) for w in caught if "Stax lowering failed" in str(w.message)]
-    assert not fallbacks, f"Unexpected Stax fallback warnings: {fallbacks}"

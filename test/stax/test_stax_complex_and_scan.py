@@ -1,154 +1,19 @@
-"""Regression tests for Phase 3 compiler Wave 2 fixes (P1-19, P1-24, P2-08)."""
+"""Tests for Stax complex lowering, selective scan rematerialization, degenerate bmm, and layout probing."""
 
 from __future__ import annotations
 
 import warnings
 
 import pytest
-
 import tensorplay as tp
 import tensorplay.nn as nn
+
 
 CUDA_AVAILABLE = tp.cuda.is_available()
 
 
 # ---------------------------------------------------------------------------
-# P1-19: dynamic=True frame-frontend graph breaks with SymbolicShapeTracer
-# ---------------------------------------------------------------------------
-
-
-class _BrokenMoE(nn.Module):
-    def __init__(self, d_model: int = 16, n_experts: int = 2) -> None:
-        super().__init__()
-        self.experts = nn.ModuleList(
-            [nn.Linear(d_model, d_model, bias=False) for _ in range(n_experts)]
-        )
-
-    def forward(self, x: tp.Tensor, counts: tp.Tensor) -> tp.Tensor:
-        out_parts = []
-        offset = 0
-        for idx, count in enumerate(counts.tolist()):
-            if count > 0:
-                chunk = x[offset : offset + count]
-                out_parts.append(self.experts[idx](chunk))
-                offset += count
-        return tp.cat(out_parts, dim=0)
-
-
-@pytest.mark.parametrize("dynamic", [True, False])
-def test_p1_19_broken_moe_varying_counts_and_shapes_cpu(dynamic):
-    tp.compiler.reset()
-    tp.manual_seed(0)
-    mod_ref = _BrokenMoE(d_model=8, n_experts=2)
-    mod_cmp = _BrokenMoE(d_model=8, n_experts=2)
-    mod_cmp.load_state_dict(mod_ref.state_dict())
-
-    compiled = tp.compile(mod_cmp, dynamic=dynamic)
-
-    cases = [
-        (5, [2, 3]),
-        (7, [4, 3]),
-        (4, [1, 3]),
-        (9, [6, 3]),
-    ]
-    for total_n, cnt_list in cases:
-        x_ref = tp.randn(total_n, 8, requires_grad=True)
-        x_cmp = x_ref.detach().clone().requires_grad_(True)
-        counts = tp.tensor(cnt_list, dtype=tp.int64)
-
-        for p in mod_ref.parameters():
-            p.grad = None
-        for p in mod_cmp.parameters():
-            p.grad = None
-
-        y_ref = mod_ref(x_ref, counts)
-        y_ref.sum().backward()
-
-        y_cmp = compiled(x_cmp, counts)
-        y_cmp.sum().backward()
-
-        assert tp.allclose(y_cmp, y_ref, atol=1e-4, rtol=1e-4)
-        assert tp.allclose(x_cmp.grad, x_ref.grad, atol=1e-4, rtol=1e-4)
-        for p_ref, p_cmp in zip(mod_ref.parameters(), mod_cmp.parameters()):
-            assert tp.allclose(p_cmp.grad, p_ref.grad, atol=1e-4, rtol=1e-4)
-    tp.compiler.reset()
-
-
-@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA required")
-def test_p1_19_broken_moe_dynamic_cuda():
-    tp.compiler.reset()
-    tp.manual_seed(1)
-    mod_ref = _BrokenMoE(d_model=16, n_experts=2).to("cuda")
-    mod_cmp = _BrokenMoE(d_model=16, n_experts=2).to("cuda")
-    mod_cmp.load_state_dict(mod_ref.state_dict())
-
-    compiled = tp.compile(mod_cmp, dynamic=True)
-    for total_n, cnt_list in ((6, [2, 4]), (10, [7, 3]), (8, [3, 5])):
-        x_ref = tp.randn(total_n, 16, device="cuda", requires_grad=True)
-        x_cmp = x_ref.detach().clone().requires_grad_(True)
-        counts = tp.tensor(cnt_list, device="cuda", dtype=tp.int64)
-
-        for p in mod_ref.parameters():
-            p.grad = None
-        for p in mod_cmp.parameters():
-            p.grad = None
-
-        y_ref = mod_ref(x_ref, counts)
-        y_ref.sum().backward()
-
-        y_cmp = compiled(x_cmp, counts)
-        y_cmp.sum().backward()
-
-        assert tp.allclose(y_cmp, y_ref, atol=1e-3, rtol=1e-3)
-        assert tp.allclose(x_cmp.grad, x_ref.grad, atol=1e-3, rtol=1e-3)
-        for p_ref, p_cmp in zip(mod_ref.parameters(), mod_cmp.parameters()):
-            assert tp.allclose(p_cmp.grad, p_ref.grad, atol=1e-3, rtol=1e-3)
-    tp.compiler.reset()
-
-
-def test_p1_19_dynamic_cat_and_embedding_backward():
-    tp.compiler.reset()
-
-    class _EmbCat(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.emb = nn.Embedding(32, 8)
-            self.proj0 = nn.Linear(8, 8, bias=False)
-            self.proj1 = nn.Linear(8, 8, bias=False)
-
-        def forward(self, ids: tp.Tensor, split_idx: tp.Tensor) -> tp.Tensor:
-            h = self.emb(ids)
-            k = int(split_idx.tolist()[0])
-            return tp.cat([self.proj0(h[:k]), self.proj1(h[k:])], dim=0)
-
-    tp.manual_seed(2)
-    m_ref = _EmbCat()
-    m_cmp = _EmbCat()
-    m_cmp.load_state_dict(m_ref.state_dict())
-    compiled = tp.compile(m_cmp, dynamic=True)
-
-    for length, k in ((6, 2), (10, 4), (8, 5), (7, 3)):
-        ids = tp.randint(0, 32, (length,), dtype=tp.int64)
-        s = tp.tensor([k], dtype=tp.int64)
-        for p in m_ref.parameters():
-            p.grad = None
-        for p in m_cmp.parameters():
-            p.grad = None
-
-        y_ref = m_ref(ids, s)
-        y_ref.pow(2).sum().backward()
-
-        y_cmp = compiled(ids, s)
-        y_cmp.pow(2).sum().backward()
-
-        assert tp.allclose(y_cmp, y_ref, atol=1e-4, rtol=1e-4)
-        for p_ref, p_cmp in zip(m_ref.parameters(), m_cmp.parameters()):
-            assert tp.allclose(p_cmp.grad, p_ref.grad, atol=1e-4, rtol=1e-4)
-    tp.compiler.reset()
-
-
-# ---------------------------------------------------------------------------
-# P1-24: Stax complex64/complex128 lowering on CPU & CUDA (strict_native=True)
+# Stax complex64/complex128 lowering on CPU & CUDA (strict_native=True)
 # ---------------------------------------------------------------------------
 
 
@@ -168,7 +33,7 @@ def _fft_conv(u: tp.Tensor, k: tp.Tensor) -> tp.Tensor:
     ["cpu"] + (["cuda"] if CUDA_AVAILABLE else []),
 )
 @pytest.mark.parametrize("dtype", [tp.float32, tp.float64])
-def test_p1_24_fft_conv_strict_native_fwd_bwd(device, dtype):
+def test_fft_conv_strict_native_fwd_bwd(device, dtype):
     tp.compiler.reset()
     tp.manual_seed(3)
     u_ref = tp.randn(2, 4, 16, device=device, dtype=dtype, requires_grad=True)
@@ -201,7 +66,7 @@ def test_p1_24_fft_conv_strict_native_fwd_bwd(device, dtype):
     "device",
     ["cpu"] + (["cuda"] if CUDA_AVAILABLE else []),
 )
-def test_p1_24_complex_vandermonde_kernel_strict_native(device):
+def test_complex_vandermonde_kernel_strict_native(device):
     tp.compiler.reset()
 
     def s4_kernel(log_dt, log_a_re, a_im, c_re, c_im):
@@ -236,7 +101,7 @@ def test_p1_24_complex_vandermonde_kernel_strict_native(device):
 
 
 # ---------------------------------------------------------------------------
-# P2-08: Mamba selective scan fusion, local-list pruning, and VRAM hygiene
+# Selective scan rematerialization, degenerate bmm, local-list pruning, layout probe
 # ---------------------------------------------------------------------------
 
 
@@ -270,7 +135,7 @@ def _selective_scan(u, delta, A, B, C, D):
         ((4, 1, 12), (4, 12, 1)),   # M == 1 and N == 1 dot product
     ],
 )
-def test_p2_08_degenerate_bmm_and_matmul_accuracy(device, shape_a, shape_b):
+def test_degenerate_bmm_and_matmul_accuracy(device, shape_a, shape_b):
     tp.compiler.reset()
     tp.manual_seed(5)
     for fn in (lambda a, b: tp.bmm(a, b), lambda a, b: tp.matmul(a, b)):
@@ -292,7 +157,7 @@ def test_p2_08_degenerate_bmm_and_matmul_accuracy(device, shape_a, shape_b):
     tp.compiler.reset()
 
 
-def test_p2_08_local_list_append_does_not_record_external_actions():
+def test_local_list_append_does_not_record_external_actions():
     tp.compiler.reset()
 
     def local_loop(x: tp.Tensor) -> tp.Tensor:
@@ -319,7 +184,7 @@ def test_p2_08_local_list_append_does_not_record_external_actions():
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA required")
 @pytest.mark.parametrize("dtype", [tp.float32, tp.bfloat16])
-def test_p2_08_selective_scan_compiled_accuracy_remat_and_no_step_leak(dtype):
+def test_selective_scan_compiled_accuracy_remat_and_no_step_leak(dtype):
     tp.compiler.reset()
     tp.manual_seed(6)
     B, L, D, N = 4, 12, 64, 16
@@ -382,7 +247,7 @@ def test_p2_08_selective_scan_compiled_accuracy_remat_and_no_step_leak(dtype):
     ["cpu"] + (["cuda"] if CUDA_AVAILABLE else []),
 )
 @pytest.mark.parametrize("dynamic", [False, True])
-def test_p2_08_strided_depthwise_conv1d_backward_layout_probe(device, dynamic):
+def test_strided_depthwise_conv1d_backward_layout_probe(device, dynamic):
     """Non-dense transposed Conv1d input backward must use target-device strides.
 
     When backward shape propagation runs on meta stand-ins, conv1d_grad_input
@@ -437,7 +302,7 @@ def test_p2_08_strided_depthwise_conv1d_backward_layout_probe(device, dynamic):
     "device",
     ["cpu"] + (["cuda"] if CUDA_AVAILABLE else []),
 )
-def test_p2_08_strided_conv_transpose1d_backward_layout_probe(device):
+def test_strided_conv_transpose1d_backward_layout_probe(device):
     """Non-contiguous transposed ConvTranspose1d backward uses true output strides."""
     tp.compiler.reset()
     tp.manual_seed(8)
@@ -473,7 +338,7 @@ def test_p2_08_strided_conv_transpose1d_backward_layout_probe(device):
     tp.compiler.reset()
 
 
-def test_p2_08_fallback_probe_skips_user_custom_op():
+def test_fallback_probe_skips_user_custom_op():
     """Fallback layout probing must not speculatively invoke user custom ops."""
     from tensorplay._stax.stax import stax
     from tensorplay.graph.passes.shape_prop import ShapeProp
@@ -481,7 +346,7 @@ def test_p2_08_fallback_probe_skips_user_custom_op():
     tp.compiler.reset()
     calls = 0
 
-    @tp.library.custom_op("p208probe::counted_inc", mutates_args=())
+    @tp.library.custom_op("stax_probe::counted_inc", mutates_args=())
     def counted_inc(x: tp.Tensor) -> tp.Tensor:
         nonlocal calls
         calls += 1

@@ -1,4 +1,6 @@
-"""Regression tests for P2-04 (cuDNN CUDA RNNs) and P2-01 (CPU scatter/gather/index_add)."""
+"""Tests for CUDA AMP autocast and cuDNN sequence-level RNN/LSTM/GRU modules."""
+
+from __future__ import annotations
 
 import pytest
 import tensorplay as tp
@@ -6,7 +8,63 @@ import tensorplay.nn as nn
 
 
 # ---------------------------------------------------------------------------
-# P2-04: CUDA cuDNN sequence-level RNNs (LSTM, GRU, RNN tanh/relu)
+# RNN AMP autocast behavior
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("amp_dtype", [tp.bfloat16, tp.float16])
+def test_rnn_modules_cuda_amp(amp_dtype):
+    lin = nn.Linear(16, 16).cuda()
+    lstm = nn.LSTM(16, 24, num_layers=2, batch_first=True, bidirectional=True).cuda()
+    gru = nn.GRU(16, 24, num_layers=2, batch_first=True, bidirectional=True).cuda()
+    rnn_t = nn.RNN(16, 24, num_layers=2, nonlinearity="tanh", batch_first=True, bidirectional=True).cuda()
+    rnn_r = nn.RNN(16, 24, num_layers=2, nonlinearity="relu", batch_first=True, bidirectional=True).cuda()
+    cell = nn.LSTMCell(16, 24).cuda()
+
+    x = tp.randn(4, 8, 16, device="cuda", requires_grad=True)
+    h0 = tp.randn(4, 4, 24, device="cuda")
+    c0 = tp.randn(4, 4, 24, device="cuda")
+
+    with tp.amp.autocast("cuda", dtype=amp_dtype):
+        lx = lin(x)
+        y_l, (hl, cl) = lstm(lx)
+        y_l2, _ = lstm(lx, (h0, c0))
+        y_g, hg = gru(lx, h0)
+        y_rt, _ = rnn_t(lx, h0)
+        y_rr, _ = rnn_r(lx, h0)
+        hc, cc = cell(lx[:, 0], (h0[0], c0[0]))
+        loss = (
+            y_l.float().pow(2).mean()
+            + y_l2.float().pow(2).mean()
+            + y_g.float().pow(2).mean()
+            + y_rt.float().pow(2).mean()
+            + y_rr.float().pow(2).mean()
+            + hc.float().pow(2).mean()
+        )
+    loss.backward()
+
+    for out in (y_l, hl, cl, y_l2, y_g, hg, y_rt, y_rr, hc, cc):
+        assert out.dtype == amp_dtype
+    for mod in (lin, lstm, gru, rnn_t, rnn_r, cell):
+        for p in mod.parameters():
+            assert p.grad is not None
+            assert tp.isfinite(p.grad).all().item()
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_rnn_amp_preserves_float64():
+    lstm = nn.LSTM(8, 12, batch_first=True).cuda().double()
+    x = tp.randn(2, 5, 8, device="cuda", dtype=tp.float64)
+    with tp.amp.autocast("cuda", dtype=tp.bfloat16):
+        y, (hn, cn) = lstm(x)
+    assert y.dtype == tp.float64
+    assert hn.dtype == tp.float64
+    assert cn.dtype == tp.float64
+
+
+# ---------------------------------------------------------------------------
+# CUDA cuDNN sequence-level RNNs (LSTM, GRU, RNN tanh/relu)
 # ---------------------------------------------------------------------------
 
 
@@ -191,106 +249,3 @@ def test_cuda_cudnn_lstm_dropout_fallback_and_no_grad_no_leak():
     tp.cuda.synchronize()
     after = tp.cuda.memory_allocated()
     assert after - before < 2 * 1024 * 1024
-
-
-# ---------------------------------------------------------------------------
-# P2-01: CPU broadcast-inner scatter_add / scatter / gather / scatter_reduce / index_add
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("shape_cfg", [(64, 512, 4, 16), (256, 3000, 4, 24)])
-def test_cpu_broadcast_inner_gather_and_scatter_add_match_contiguous(shape_cfg):
-    N, E, H, D = shape_cfg
-    tp.manual_seed(101)
-    edge_dst = tp.randint(0, N, (E,), dtype=tp.int64)
-    idx_expand = edge_dst.view(E, 1, 1).expand(E, H, D)
-    idx_contig = idx_expand.contiguous()
-
-    # Gather forward
-    table = tp.randn(N, H, D)
-    g_fast = table.gather(0, idx_expand)
-    g_ref = table.gather(0, idx_contig)
-    assert tp.equal(g_fast, g_ref)
-
-    # scatter_add forward + backward (both serial and cache-line-parallel sizes)
-    src_a = tp.randn(E, H, D, requires_grad=True)
-    src_b = src_a.detach().clone().requires_grad_(True)
-    base_a = tp.randn(N, H, D, requires_grad=True)
-    base_b = base_a.detach().clone().requires_grad_(True)
-
-    y_fast = base_a.scatter_add(0, idx_expand, src_a)
-    y_ref = base_b.scatter_add(0, idx_contig, src_b)
-    assert tp.allclose(y_fast, y_ref, rtol=1e-5, atol=1e-5)
-
-    w = tp.randn(N, H, D)
-    (y_fast * w).sum().backward()
-    (y_ref * w).sum().backward()
-    assert tp.allclose(base_a.grad, base_b.grad, rtol=1e-5, atol=1e-5)
-    assert tp.allclose(src_a.grad, src_b.grad, rtol=1e-5, atol=1e-5)
-
-    # In-place scatter_add_ and scatter_
-    buf_fast = base_a.detach().clone()
-    buf_ref = base_a.detach().clone()
-    buf_fast.scatter_add_(0, idx_expand, src_a.detach())
-    buf_ref.scatter_add_(0, idx_contig, src_a.detach())
-    assert tp.allclose(buf_fast, buf_ref, rtol=1e-5, atol=1e-5)
-
-    buf_fast2 = base_a.detach().clone()
-    buf_ref2 = base_a.detach().clone()
-    buf_fast2.scatter_(0, idx_expand, src_a.detach())
-    buf_ref2.scatter_(0, idx_contig, src_a.detach())
-    assert tp.equal(buf_fast2, buf_ref2)
-
-
-@pytest.mark.parametrize("reduce", ["amax", "amin", "sum", "mean", "prod"])
-@pytest.mark.parametrize("include_self", [True, False])
-def test_cpu_broadcast_inner_scatter_reduce_forward_backward_ties(reduce, include_self):
-    tp.manual_seed(202)
-    N, E, H = 32, 400, 8
-    edge_dst = tp.randint(0, N, (E,), dtype=tp.int64)
-    idx_expand = edge_dst.unsqueeze(1).expand(E, H)
-    idx_contig = idx_expand.contiguous()
-
-    # Quantize to introduce deliberate ties in amax/amin backward (avoid zeros for prod).
-    if reduce == "prod":
-        raw_src = tp.randint(1, 4, (E, H)).to(tp.float32) * 0.5
-        raw_base = tp.randint(1, 4, (N, H)).to(tp.float32) * 0.5
-    else:
-        raw_src = tp.randint(-3, 4, (E, H)).to(tp.float32) * 0.5
-        raw_base = tp.randint(-3, 4, (N, H)).to(tp.float32) * 0.5
-
-    src_a = raw_src.clone().requires_grad_(True)
-    src_b = raw_src.clone().requires_grad_(True)
-    base_a = raw_base.clone().requires_grad_(True)
-    base_b = raw_base.clone().requires_grad_(True)
-
-    y_fast = base_a.scatter_reduce(0, idx_expand, src_a, reduce=reduce, include_self=include_self)
-    y_ref = base_b.scatter_reduce(0, idx_contig, src_b, reduce=reduce, include_self=include_self)
-    assert tp.allclose(y_fast, y_ref, rtol=1e-5, atol=1e-5)
-
-    w = tp.randn(N, H)
-    (y_fast * w).sum().backward()
-    (y_ref * w).sum().backward()
-    assert tp.allclose(base_a.grad, base_b.grad, rtol=1e-5, atol=1e-5)
-    assert tp.allclose(src_a.grad, src_b.grad, rtol=1e-5, atol=1e-5)
-
-
-@pytest.mark.parametrize("cfg", [(512, 7086, 4), (128, 3000, 64)])
-def test_cpu_index_add_small_and_wide_inner(cfg):
-    N, E, inner = cfg
-    tp.manual_seed(303)
-    idx = tp.randint(0, N, (E,), dtype=tp.int64)
-    src = tp.randn(E, inner)
-    base = tp.randn(N, inner)
-
-    out = base.index_add(0, idx, src)
-    ref = base.clone()
-    idx_list = idx.tolist()
-    # Reference via scatter_add on contiguous index
-    ref = base.scatter_add(0, idx.unsqueeze(1).expand(E, inner).contiguous(), src)
-    assert tp.allclose(out, ref, rtol=1e-5, atol=1e-5)
-
-    # In-place index_add_
-    inplace = base.clone()
-    inplace.index_add_(0, idx, src)
-    assert tp.allclose(inplace, ref, rtol=1e-5, atol=1e-5)

@@ -1,4 +1,4 @@
-"""Phase 9 Stax compiler regression tests (P1-48, P1-51, P1-55)."""
+"""Tests for Stax 0-D indexers, spectral_norm compilation, low-precision amax/amin, and unbacked probing."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import warnings
 
 import pytest
 import sympy
-
 import tensorplay as tp
 import tensorplay.nn as nn
 import tensorplay.nn.functional as F
@@ -26,11 +25,11 @@ def _stax_fallback_warnings(caught: list[warnings.WarningMessage]) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# P1-48: Reduction._device_splits / _fixed_indexer on 0-D / scalar reads
+# Reduction._device_splits / _fixed_indexer on 0-D / scalar reads
 # ---------------------------------------------------------------------------
 
 
-def test_p1_48_fixed_indexer_returns_sympy_expr():
+def test_fixed_indexer_returns_sympy_expr():
     """_fixed_indexer must return a sympy.Expr even for 0-D or size-1 layouts."""
     from tensorplay.compiler.backends.stax.ir import _fixed_indexer
 
@@ -46,7 +45,7 @@ def test_p1_48_fixed_indexer_returns_sympy_expr():
 
 
 @requires_cuda
-def test_p1_48_spectral_norm_conv2d_compile_cuda():
+def test_spectral_norm_conv2d_compile_cuda():
     """spectral_norm(Conv2d) must compile natively in Stax with 0 fallback warnings."""
     tp.manual_seed(0)
     conv_e = nn.utils.parametrizations.spectral_norm(
@@ -75,7 +74,7 @@ def test_p1_48_spectral_norm_conv2d_compile_cuda():
 
 
 @requires_cuda
-def test_p1_48_spectral_norm_linear_compile_cuda():
+def test_spectral_norm_linear_compile_cuda():
     """spectral_norm(Linear) must compile natively in Stax with 0 fallback warnings."""
     tp.manual_seed(1)
     lin_e = nn.utils.parametrizations.spectral_norm(nn.Linear(32, 16)).cuda()
@@ -100,14 +99,14 @@ def test_p1_48_spectral_norm_linear_compile_cuda():
 
 
 # ---------------------------------------------------------------------------
-# P1-51: Narrowing low-precision float casts & amax/amin backward equality
+# Narrowing low-precision float casts & amax/amin backward equality
 # ---------------------------------------------------------------------------
 
 
 @requires_cuda
 @pytest.mark.parametrize("reduce_op", ["amax", "amin"])
 @pytest.mark.parametrize("lowp_dtype", [tp.bfloat16, tp.float16])
-def test_p1_51_cast_amax_amin_lowp_backward_no_nan(reduce_op, lowp_dtype):
+def test_cast_amax_amin_lowp_backward_no_nan(reduce_op, lowp_dtype):
     """Compiled amax/amin after narrowing cast to bf16/fp16 must produce 0 NaNs."""
     op_fn = getattr(tp, reduce_op)
 
@@ -134,7 +133,7 @@ def test_p1_51_cast_amax_amin_lowp_backward_no_nan(reduce_op, lowp_dtype):
 @requires_cuda
 @pytest.mark.parametrize("reduce_op", ["amax", "amin"])
 @pytest.mark.parametrize("lowp_dtype", [tp.bfloat16, tp.float16])
-def test_p1_51_fused_pointwise_amax_amin_lowp_backward_no_nan(reduce_op, lowp_dtype):
+def test_fused_pointwise_amax_amin_lowp_backward_no_nan(reduce_op, lowp_dtype):
     """Compiled amax/amin over fused lowp pointwise ops (e.g. leaky_relu) must produce 0 NaNs."""
     op_fn = getattr(tp, reduce_op)
 
@@ -160,13 +159,13 @@ def test_p1_51_fused_pointwise_amax_amin_lowp_backward_no_nan(reduce_op, lowp_dt
 
 
 # ---------------------------------------------------------------------------
-# P1-55: unbacked.probe_layouts sympy.Integer substitution for fallback ops
+# unbacked.probe_layouts sympy.Integer substitution for fallback ops
 # ---------------------------------------------------------------------------
 
 
 @requires_cuda
 @pytest.mark.parametrize("dtype", [tp.float32, tp.bfloat16])
-def test_p1_55_unbacked_masked_scatter_compile_cuda(dtype):
+def test_unbacked_masked_scatter_compile_cuda(dtype):
     """Fallback ops reading unbacked extents (masked_scatter) must lower natively in Stax."""
 
     def fn(emb: tp.Tensor, mask: tp.Tensor, vis: tp.Tensor, active: tp.Tensor) -> tp.Tensor:

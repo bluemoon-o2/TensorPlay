@@ -1,64 +1,12 @@
-"""Regression tests for RNN AMP (P1-13), sparse COO/coalesce autograd (P1-05),
-and sparse mm/matmul/t dispatch (P1-06).
-"""
+"""Tests for sparse COO/CSR coalesce autograd, sparse mm/matmul/t dispatch, and compilation."""
+
+from __future__ import annotations
 
 import pytest
 import tensorplay as tp
-import tensorplay.nn as nn
 
 
 DEVICES = ["cpu"] + (["cuda"] if tp.cuda.is_available() else [])
-
-
-@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("amp_dtype", [tp.bfloat16, tp.float16])
-def test_rnn_modules_cuda_amp(amp_dtype):
-    lin = nn.Linear(16, 16).cuda()
-    lstm = nn.LSTM(16, 24, num_layers=2, batch_first=True, bidirectional=True).cuda()
-    gru = nn.GRU(16, 24, num_layers=2, batch_first=True, bidirectional=True).cuda()
-    rnn_t = nn.RNN(16, 24, num_layers=2, nonlinearity="tanh", batch_first=True, bidirectional=True).cuda()
-    rnn_r = nn.RNN(16, 24, num_layers=2, nonlinearity="relu", batch_first=True, bidirectional=True).cuda()
-    cell = nn.LSTMCell(16, 24).cuda()
-
-    x = tp.randn(4, 8, 16, device="cuda", requires_grad=True)
-    h0 = tp.randn(4, 4, 24, device="cuda")
-    c0 = tp.randn(4, 4, 24, device="cuda")
-
-    with tp.amp.autocast("cuda", dtype=amp_dtype):
-        lx = lin(x)
-        y_l, (hl, cl) = lstm(lx)
-        y_l2, _ = lstm(lx, (h0, c0))
-        y_g, hg = gru(lx, h0)
-        y_rt, _ = rnn_t(lx, h0)
-        y_rr, _ = rnn_r(lx, h0)
-        hc, cc = cell(lx[:, 0], (h0[0], c0[0]))
-        loss = (
-            y_l.float().pow(2).mean()
-            + y_l2.float().pow(2).mean()
-            + y_g.float().pow(2).mean()
-            + y_rt.float().pow(2).mean()
-            + y_rr.float().pow(2).mean()
-            + hc.float().pow(2).mean()
-        )
-    loss.backward()
-
-    for out in (y_l, hl, cl, y_l2, y_g, hg, y_rt, y_rr, hc, cc):
-        assert out.dtype == amp_dtype
-    for mod in (lin, lstm, gru, rnn_t, rnn_r, cell):
-        for p in mod.parameters():
-            assert p.grad is not None
-            assert tp.isfinite(p.grad).all().item()
-
-
-@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
-def test_rnn_amp_preserves_float64():
-    lstm = nn.LSTM(8, 12, batch_first=True).cuda().double()
-    x = tp.randn(2, 5, 8, device="cuda", dtype=tp.float64)
-    with tp.amp.autocast("cuda", dtype=tp.bfloat16):
-        y, (hn, cn) = lstm(x)
-    assert y.dtype == tp.float64
-    assert hn.dtype == tp.float64
-    assert cn.dtype == tp.float64
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -124,3 +72,24 @@ def test_sparse_mm_matmul_t_forward_backward(device, layout):
         (y_ref * w_out).sum().backward()
         assert x.grad is not None
         assert (x.grad - x_ref.grad).abs().max().item() < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_sparse_coo_mm_returns_dense_and_compiles(device):
+    """tp.sparse.mm(coo, dense) returns a dense tensor and tp.compile handles sparse.mm via break."""
+    dense_adj = tp.tensor([[0.0, 1.0], [1.0, 0.0]], device=device)
+    sp_coo = dense_adj.to_sparse().coalesce()
+    rhs = tp.randn(2, 4, device=device, requires_grad=True)
+    out = tp.sparse.mm(sp_coo, rhs)
+    assert not out.is_sparse
+    assert tp.allclose(out, dense_adj @ rhs, atol=1e-5)
+    (out + tp.ones(4, device=device)).sum().backward()
+    assert rhs.grad is not None
+
+    sp_csr = tp.eye(6, device=device).to_sparse_csr()
+    x = tp.randn(6, 4, device=device, requires_grad=True)
+    w = tp.randn(4, 3, device=device, requires_grad=True)
+    cfn = tp.compile(lambda feat, weight: tp.sparse.mm(sp_csr, feat @ weight).relu().sum())
+    loss = cfn(x, w)
+    loss.backward()
+    assert x.grad is not None and w.grad is not None
