@@ -1104,6 +1104,11 @@ def aot_function(
     fw_input_order = [primal_names.index(p.name) for p in fw_module.graph.placeholders]
     fw_is_identity = fw_input_order == list(range(len(primal_names)))
     all_diff_outs = all(diff_out_mask)
+    diff_out_indices = tuple(i for i, d in enumerate(diff_out_mask) if d)
+    non_diff_out_indices = tuple(i for i, d in enumerate(diff_out_mask) if not d)
+    has_diff_outs = bool(diff_out_indices)
+    split_non_diff = has_diff_outs and bool(non_diff_out_indices)
+    non_diff_stack: list[tuple[Any, ...]] = []
     _TENSOR_CLS = tensorplay.Tensor
 
     _saved_index = {name: i for i, name in enumerate(saved_names)}
@@ -1176,40 +1181,29 @@ def aot_function(
                 ctx.saved_is_tensor = is_t
                 ctx.saved_plain = tuple(v for v, t in zip(saved_vals, is_t) if not t)
             ctx.run_primals = run_primals
-            # Record only the shapes and dtypes of the differentiable outputs.
-            # Holding the output tensors on the context would close a
-            # reference cycle (output -> grad_fn -> ctx -> output) that the
-            # Python collector cannot see through the C++ node, so a compiled
-            # forward called without a following backward would retain every
-            # saved activation forever.  The engine zero-fills a missing
-            # gradient from this metadata instead.
-            ctx._tensor_diff_pairs = tuple(
-                (diff, (out.shape, out.dtype, out.device) if diff else None)
-                for out, diff in zip(user, diff_out_mask)
-                if (type(out) is _TENSOR_CLS or isinstance(out, _TENSOR_CLS))
+            # Return only differentiable tensor outputs through Function.apply
+            # so autograd attachment always uses the single-crossing C++ path;
+            # non-differentiable outputs ride side-channel to run_training.
+            if split_non_diff:
+                diff_user = tuple(user[i] for i in diff_out_indices)
+                non_diff_stack.append(tuple(user[i] for i in non_diff_out_indices))
+                ctx._diff_metas = tuple(
+                    (out.shape, out.dtype, out.device) for out in diff_user
+                )
+                return diff_user
+            ctx._diff_metas = tuple(
+                (out.shape, out.dtype, out.device) for out in user
             )
-            ctx._all_user_tensors = len(ctx._tensor_diff_pairs) == len(user)
-            if not all_diff_outs:
-                non_diff = [
-                    out
-                    for out, diff in zip(user, diff_out_mask)
-                    if not diff and (type(out) is _TENSOR_CLS or isinstance(out, _TENSOR_CLS))
-                ]
-                if non_diff:
-                    ctx.mark_non_differentiable(*non_diff)
             return tuple(user)
 
         @staticmethod
         def backward(ctx, *grad_outputs):
-            if all_diff_outs and ctx._all_user_tensors and None not in grad_outputs:
+            if None not in grad_outputs:
                 diff_grads = grad_outputs
             else:
                 diff_grads = [
                     tensorplay.zeros(meta[0], dtype=meta[1], device=meta[2]) if g is None else g
-                    for g, (diff, meta) in zip(
-                        grad_outputs, ctx._tensor_diff_pairs
-                    )
-                    if diff
+                    for g, meta in zip(grad_outputs, ctx._diff_metas)
                 ]
             recording = tensorplay.is_grad_enabled()
             run_primals = ctx.run_primals
@@ -1318,14 +1312,22 @@ def aot_function(
                     for needed in grad_mask
                 )
             else:
-                if not compiled_bw_box:
+                def _compile_bw_variant(bw_inputs: list[Any]) -> tuple[Any, Any]:
+                    import copy as _copy
+                    from tensorplay.graph import GraphModule
                     from tensorplay.graph.passes.shape_prop import ShapeProp
                     from tensorplay._subclasses import FakeTensorMode
 
+                    bw_copy = GraphModule(
+                        bw_module.root,
+                        _copy.deepcopy(bw_module.graph),
+                        bw_module.signature,
+                    )
+                    bw_copy.meta = dict(bw_module.meta)
                     bw_device = next(
                         (
                             value.device
-                            for value in inputs
+                            for value in bw_inputs
                             if isinstance(value, tensorplay.Tensor)
                         ),
                         None,
@@ -1333,23 +1335,63 @@ def aot_function(
                     with tensorplay.no_grad(), _disable_autocast():
                         try:
                             ShapeProp(
-                                inputs,
+                                bw_inputs,
                                 FakeTensorMode(bw_device),
                                 record_values=False,
-                            )(bw_module)
+                            )(bw_copy)
                         except Exception:  # noqa: BLE001 - concrete fallback
-                            ShapeProp(inputs, record_values=False)(bw_module)
-                        compiled_bw_box.append(bw_compiler(bw_module, inputs))
-                    _mark_replays_under_autograd(compiled_bw_box[0])
-                    _release_recorded_values(bw_module)
-                    run_training._tensorplay_backward_codegen = getattr(
-                        compiled_bw_box[0], "_tensorplay_codegen", None
+                            ShapeProp(bw_inputs, record_values=False)(bw_copy)
+                        compiled_bw = bw_compiler(bw_copy, bw_inputs)
+                    _mark_replays_under_autograd(compiled_bw)
+                    _release_recorded_values(bw_copy)
+                    guard_fn = getattr(compiled_bw, "_tensorplay_input_guard", None)
+                    return guard_fn, compiled_bw
+
+                selected_bw = None
+                for guard_fn, bw_fn in compiled_bw_box:
+                    if guard_fn is None or guard_fn(inputs):
+                        selected_bw = bw_fn
+                        break
+                if selected_bw is None and len(compiled_bw_box) < 8:
+                    try:
+                        guard_fn, bw_fn = _compile_bw_variant(inputs)
+                        compiled_bw_box.append((guard_fn, bw_fn))
+                        selected_bw = bw_fn
+                        if len(compiled_bw_box) == 1:
+                            run_training._tensorplay_backward_codegen = getattr(
+                                bw_fn, "_tensorplay_codegen", None
+                            )
+                    except Exception:  # noqa: BLE001 - eager backward fallback
+                        selected_bw = None
+
+                if selected_bw is not None:
+                    unchecked = getattr(
+                        selected_bw, "_tensorplay_unchecked_boxed_call", None
                     )
-                if _is_any_autocast_enabled():
-                    with _disable_autocast():
-                        bw_out = _call(compiled_bw_box[0], inputs)
+                    try:
+                        if _is_any_autocast_enabled():
+                            with _disable_autocast():
+                                bw_out = (
+                                    unchecked(inputs)
+                                    if unchecked is not None
+                                    else _call(selected_bw, inputs)
+                                )
+                        else:
+                            bw_out = (
+                                unchecked(inputs)
+                                if unchecked is not None
+                                else _call(selected_bw, inputs)
+                            )
+                    except RuntimeError as exc:
+                        if "compiled shape constraints do not hold" not in str(exc):
+                            raise
+                        with tensorplay.no_grad(), _disable_autocast():
+                            bw_out = bw_module(*inputs)
                 else:
-                    bw_out = _call(compiled_bw_box[0], inputs)
+                    with tensorplay.no_grad(), _disable_autocast():
+                        bw_out = bw_module(*inputs)
+                if not isinstance(bw_out, (tuple, list)):
+                    bw_out = (bw_out,)
                 inputs = None
                 if grad_slot_identity:
                     out = tuple(bw_out)
@@ -1367,19 +1409,25 @@ def aot_function(
                 ctx.diff_output_metas = None
             return out
 
-    # A region with non-differentiable tensor outputs attaches its autograd
-    # history through the Python path, which skips the marked outputs.
-    CompiledFunction._tensorplay_python_apply = any(
-        _is_tensor(o) and not o.requires_grad for o in flat_out
-    )
+    # CompiledFunction.forward returns only differentiable tensor outputs so
+    # Function.apply always uses the fast C++ attachment path.
+    CompiledFunction._tensorplay_python_apply = False
 
     def run_training(*args: Any) -> Any:
         run_args = args if not has_subclass_inputs else input_plan.unwrap_values(args)
-        if not tensorplay.is_grad_enabled():
-            # Called under no_grad after a training compile: the forward graph
-            # alone produces the outputs (and any in-place buffer updates).
-            fw_args = [run_args[i] for i in fw_input_order]
-            written = [fw_args[argument] for argument, _ in input_updates]
+        if not tensorplay.is_grad_enabled() or not has_diff_outs:
+            # Called under no_grad (or no output requires grad): run the forward
+            # graph directly without attaching an autograd node.
+            fw_args = (
+                list(run_args)
+                if fw_is_identity
+                else [run_args[i] for i in fw_input_order]
+            )
+            written = (
+                [fw_args[argument] for argument, _ in input_updates]
+                if input_updates
+                else ()
+            )
             if disable_amp:
                 with _disable_autocast():
                     outputs = _call(compiled_fw, fw_args)
@@ -1395,10 +1443,26 @@ def aot_function(
                     f"promised: expected at least {num_fwd}, got {len(outputs)}"
                 )
             return out_plan.reconstruct(list(outputs[:num_fwd]))
-        user = CompiledFunction.apply(*run_args)
-        if not isinstance(user, tuple):
-            user = (user,)
-        return out_plan.reconstruct(list(user))
+        if not split_non_diff:
+            user = CompiledFunction.apply(*run_args)
+            if not isinstance(user, tuple):
+                user = (user,)
+            return out_plan.reconstruct(list(user))
+        depth_before = len(non_diff_stack)
+        try:
+            diff_res = CompiledFunction.apply(*run_args)
+        except BaseException:
+            del non_diff_stack[depth_before:]
+            raise
+        nd_res = non_diff_stack.pop()
+        if not isinstance(diff_res, tuple):
+            diff_res = (diff_res,)
+        full_user: list[Any] = [None] * num_fwd
+        for idx, val in zip(diff_out_indices, diff_res):
+            full_user[idx] = val
+        for idx, val in zip(non_diff_out_indices, nd_res):
+            full_user[idx] = val
+        return out_plan.reconstruct(full_user)
 
     run_training._tensorplay_aot_graphs = (joint, fw_module, bw_module)  # type: ignore[attr-defined]
     #: A training call is a forward followed, one step later, by its backward:

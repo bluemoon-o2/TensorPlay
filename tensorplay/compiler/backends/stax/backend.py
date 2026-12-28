@@ -756,9 +756,7 @@ def _lower_stax_region(
             return result[0]
         return result
 
-    def boxed_call(args):
-        if input_guard is not None and not input_guard(args):
-            raise RuntimeError("compiled shape constraints do not hold for these inputs")
+    def unchecked_boxed_call(args):
         _enter_lowered_graph_scope()
         try:
             result = module_call(args)
@@ -768,7 +766,13 @@ def _lower_stax_region(
             return result[0]
         return result
 
+    def boxed_call(args):
+        if input_guard is not None and not input_guard(args):
+            raise RuntimeError("compiled shape constraints do not hold for these inputs")
+        return unchecked_boxed_call(args)
+
     compiled._tensorplay_boxed_call = boxed_call  # type: ignore[attr-defined]
+    compiled._tensorplay_unchecked_boxed_call = unchecked_boxed_call  # type: ignore[attr-defined]
     compiled._tensorplay_module_call = module_call  # type: ignore[attr-defined]
     if input_guard is not None:
         compiled._tensorplay_input_guard = input_guard

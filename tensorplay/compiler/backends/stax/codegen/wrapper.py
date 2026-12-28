@@ -1988,7 +1988,9 @@ class PythonWrapperCodegen(CodeGen):
                 self.codegen_input_size_and_nan_asserts()
 
     def codegen_input_size_and_nan_asserts(self) -> None:
-        if config.size_asserts:
+        # Dynamic-shape regions validate every input's rank, sizes, strides, and
+        # storage offset via shape_guards before entering the generated wrapper.
+        if config.size_asserts and getattr(V.graph, "shape_env", None) is None:
             self.codegen_input_size_asserts()
         if config.nan_asserts:
             self.codegen_input_nan_asserts()
@@ -3016,7 +3018,7 @@ class PythonWrapperCodegen(CodeGen):
                 continue
             if input_name not in graph_inputs:
                 continue
-            self.bind_input_symbol(sym, input_name, kind, dim, bound_vars)
+            bind_input_expr_symbols(sym, input_name, kind, dim)
 
         for input_name, value in inputs:
             if not isinstance(value, ir.TensorBox):

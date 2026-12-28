@@ -233,9 +233,16 @@ class _OpaqueCall:
     into the tensor value domain without changing the call's arguments.
     """
 
-    def __init__(self, target: Any, *, convert_tensor: bool = False) -> None:
+    def __init__(
+        self,
+        target: Any,
+        *,
+        convert_tensor: bool = False,
+        reuse_capture_output: bool = True,
+    ) -> None:
         self.target = target
         self.convert_tensor = convert_tensor
+        self.reuse_capture_output = reuse_capture_output
         self.__name__ = getattr(target, "__name__", None) or type(target).__name__
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:

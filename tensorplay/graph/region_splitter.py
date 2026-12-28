@@ -57,8 +57,78 @@ def _node_is_pure_get_attr(node: Node) -> bool:
     return node.op == "get_attr"
 
 
-def _classify_break_nodes(graph: Graph) -> tuple[set[Node], list[str]]:
-    """Return ``(break_nodes, reasons)`` for ``graph`` using forward dataflow."""
+_HOISTABLE_PURE_BREAK_FUNCS = frozenset(
+    {
+        operator.getitem,
+        operator.add,
+        operator.sub,
+        operator.mul,
+        operator.floordiv,
+        operator.truediv,
+        operator.mod,
+        operator.neg,
+        operator.pos,
+        operator.lt,
+        operator.le,
+        operator.gt,
+        operator.ge,
+        operator.eq,
+        operator.ne,
+        len,
+        int,
+        float,
+        bool,
+    }
+)
+
+_SCALAR_AUGMENTED_BREAK_FUNCS = frozenset({operator.iadd, operator.isub})
+
+
+def _node_may_mutate(node: Node) -> bool:
+    if node.op not in ("call_function", "call_method"):
+        return False
+    target = node.target
+    if target in _PURE_PYTHON_UNDERSCORE_OPS:
+        return False
+    name = (
+        getattr(target, "_opname", None)
+        or getattr(target, "__name__", None)
+        or (target if isinstance(target, str) else "")
+    )
+    if not isinstance(name, str):
+        return False
+    base = name.split(".", 1)[0]
+    if base == "batch_norm":
+        return True
+    return base.endswith("_") and not base.endswith("__")
+
+
+def _node_is_hoistable_pure_break(
+    node: Node,
+    non_tensor_nodes: set[Node],
+    scalar_nodes: set[Node],
+) -> bool:
+    """Whether ``node`` is a side-effect-free break (scalar index/arithmetic or
+    zero-copy tensor slice) that can be scheduled ahead of independent pure
+    tensor ops so subsequent compute merges into one compiled subgraph.
+    """
+
+    if node.op != "call_function" or node.kwargs:
+        return False
+    target = node.target
+    if target in _HOISTABLE_PURE_BREAK_FUNCS:
+        return True
+    if target in _SCALAR_AUGMENTED_BREAK_FUNCS and len(node.args) == 2:
+        lhs = node.args[0]
+        if isinstance(lhs, (int, float)):
+            return True
+        if isinstance(lhs, Node) and lhs in scalar_nodes:
+            return True
+    return False
+
+
+def _classify_break_nodes(graph: Graph) -> tuple[set[Node], list[str], set[Node]]:
+    """Return ``(break_nodes, reasons, non_tensor_nodes)`` for ``graph``."""
 
     from .frame_frontend import _EffectMarker, _GraphBreakMarker, _OpaqueCall
 
@@ -119,6 +189,15 @@ def _classify_break_nodes(graph: Graph) -> tuple[set[Node], list[str]]:
                 tensorplay.tensor,
             ):
                 is_tensor_out = True
+            elif (
+                node.op == "call_function"
+                and node.target is operator.getitem
+                and len(node.args) == 2
+                and isinstance(node.args[0], Node)
+                and node.args[0] not in non_tensor_nodes
+                and isinstance(node.args[1], slice)
+            ):
+                is_tensor_out = True
             elif "tp_sample_is_tensor" in meta:
                 is_tensor_out = bool(meta["tp_sample_is_tensor"])
             elif "val" in meta and meta["val"] is not None:
@@ -130,20 +209,20 @@ def _classify_break_nodes(graph: Graph) -> tuple[set[Node], list[str]]:
             if not is_tensor_out:
                 non_tensor_nodes.add(node)
 
-    return break_nodes, reasons
+    return break_nodes, reasons, non_tensor_nodes
 
 
 def has_graph_breaks(graph_module: GraphModule) -> bool:
     """Return True if ``graph_module`` contains any real graph break."""
 
-    _break_nodes, reasons = _classify_break_nodes(graph_module.graph)
+    _break_nodes, reasons, _non_tensor = _classify_break_nodes(graph_module.graph)
     return bool(reasons)
 
 
 def graph_break_reasons(graph_module: GraphModule) -> list[str]:
     """Return human-readable reasons for all graph breaks in ``graph_module``."""
 
-    _break_nodes, reasons = _classify_break_nodes(graph_module.graph)
+    _break_nodes, reasons, _non_tensor = _classify_break_nodes(graph_module.graph)
     return reasons
 
 
@@ -192,21 +271,26 @@ def _collect_plan_steps(
     from .frame_frontend import _EffectMarker
 
     graph = graph_module.graph
-    break_nodes, _reasons = _classify_break_nodes(graph)
+    break_nodes, _reasons, non_tensor_nodes = _classify_break_nodes(graph)
     actions = graph_module.meta.get("frame_actions") or []
 
     placeholders: list[Node] = []
     output_node: Node | None = None
     steps: list[_SubgraphPlan | _BreakPlan | _EffectPlan] = []
     pending_pure: list[Node] = []
+    pending_pure_set: set[Node] = set()
+    pending_has_mutation = False
+    scalar_nodes: set[Node] = set()
     get_attr_nodes: dict[Node, Node] = {}
 
     def flush_pure() -> None:
-        nonlocal pending_pure
+        nonlocal pending_pure, pending_pure_set, pending_has_mutation
         # Only emit a subgraph if it contains real compute (not solely get_attr)
         if any(not _node_is_pure_get_attr(n) for n in pending_pure):
             steps.append(_SubgraphPlan(nodes=list(pending_pure)))
         pending_pure = []
+        pending_pure_set = set()
+        pending_has_mutation = False
 
     for node in graph.nodes:
         if node.op == "placeholder":
@@ -217,8 +301,18 @@ def _collect_plan_steps(
             get_attr_nodes[node] = node
             # get_attr nodes are cloned lazily into whichever subgraph/break needs them
         elif node in break_nodes:
-            flush_pure()
-            if node.op == "call_function" and isinstance(node.target, _EffectMarker):
+            deps = _direct_node_inputs(node)
+            is_effect = node.op == "call_function" and isinstance(node.target, _EffectMarker)
+            can_hoist = (
+                bool(pending_pure)
+                and not pending_has_mutation
+                and not is_effect
+                and _node_is_hoistable_pure_break(node, non_tensor_nodes, scalar_nodes)
+                and all(d not in pending_pure_set for d in deps)
+            )
+            if not can_hoist:
+                flush_pure()
+            if is_effect:
                 idx = node.target.action_index
                 action = actions[idx] if 0 <= idx < len(actions) else node.target.action
                 steps.append(
@@ -226,13 +320,22 @@ def _collect_plan_steps(
                         node=node,
                         action_index=idx,
                         action=action,
-                        inputs=_direct_node_inputs(node),
+                        inputs=deps,
                     )
                 )
             else:
-                steps.append(_BreakPlan(node=node, inputs=_direct_node_inputs(node)))
+                steps.append(_BreakPlan(node=node, inputs=deps))
+                if (
+                    node in non_tensor_nodes
+                    and node.op == "call_function"
+                    and node.target in (_HOISTABLE_PURE_BREAK_FUNCS | _SCALAR_AUGMENTED_BREAK_FUNCS)
+                ):
+                    scalar_nodes.add(node)
         else:
             pending_pure.append(node)
+            pending_pure_set.add(node)
+            if not pending_has_mutation and _node_may_mutate(node):
+                pending_has_mutation = True
 
     flush_pure()
     if output_node is None:
@@ -429,35 +532,57 @@ class _CompiledSubgraphStep:
             (v.device for v in seg_args if isinstance(v, tensorplay.Tensor)),
             None,
         )
+        devices = sorted(
+            {
+                v.device.index or 0
+                for v in seg_args
+                if isinstance(v, tensorplay.Tensor) and v.device.type == "cuda"
+            }
+        )
         from .passes.shape_prop import ShapeProp
         from tensorplay._subclasses import FakeTensorMode
+        from tensorplay.compiler._core.api import (
+            _compiler_context,
+            _preserve_input_values,
+            _preserve_module_state,
+        )
 
-        try:
-            with tensorplay.no_grad():
-                ShapeProp(seg_args, FakeTensorMode(advisory_device))(sub_gm)
-        except Exception:
+        # Tracing and lowering execute the subgraph on sample inputs; preserve
+        # module buffers, input tensors, and RNG state so runtime recompilation
+        # never leaks mutations or double-applies in-place updates.
+        with (
+            _compiler_context(),
+            _preserve_module_state(sub_gm.root),
+            _preserve_input_values(*seg_args),
+            tensorplay.random.fork_rng(devices=devices),
+        ):
             try:
                 with tensorplay.no_grad():
-                    ShapeProp(seg_args)(sub_gm)
+                    ShapeProp(seg_args, FakeTensorMode(advisory_device))(sub_gm)
             except Exception:
-                pass
-        adapted = self.adapt_backend_fn(
-            self.compiler_fn,
-            tuple(seg_args),
-            {},
-            sub_gm,
-            kw,
-        )
-        return adapted(sub_gm, seg_args, **kw)
+                try:
+                    with tensorplay.no_grad():
+                        ShapeProp(seg_args)(sub_gm)
+                except Exception:
+                    pass
+            adapted = self.adapt_backend_fn(
+                self.compiler_fn,
+                tuple(seg_args),
+                {},
+                sub_gm,
+                kw,
+            )
+            return adapted(sub_gm, seg_args, **kw)
 
     def run(self, seg_args: list[Any]) -> Any:
         if self.is_dynamic:
-            guard = getattr(self.compiled, "_tensorplay_guard", None)
-            if guard is None or guard(*seg_args):
-                try:
-                    return self.compiled(*seg_args)
-                except AssertionError:
-                    pass
+            try:
+                return self.compiled(*seg_args)
+            except AssertionError:
+                pass
+            except RuntimeError as exc:
+                if "compiled shape constraints do not hold" not in str(exc):
+                    raise
             return self.graph_module(*seg_args)
 
         sig = _seg_input_sig(seg_args)
@@ -530,15 +655,69 @@ _PURE_ALLOC_TARGETS = frozenset(
 )
 
 
-def _has_external_mutation(
+_PURE_PYTHON_UNDERSCORE_OPS = frozenset(
+    {
+        operator.and_,
+        operator.or_,
+        operator.not_,
+        operator.is_,
+        operator.is_not,
+    }
+)
+
+
+def _collect_rollback_attrs(
     graph_module: GraphModule,
     plan_steps: list[Any],
-) -> bool:
-    """Return True if aborting execution mid-graph could leave observable mutations."""
+) -> tuple[str, ...] | None:
+    """Return dotted attribute names of restorable module buffers mutated by
+    ``graph_module``, or ``None`` if any non-restorable external side effect
+    exists (Python effects, input-tensor mutations, or large/grad tensors).
+
+    When all external mutations target small non-differentiable module buffers
+    (e.g., running statistics or routing load-balancing biases), aborting
+    mid-graph on an inline gate mismatch can restore those buffers to their
+    pre-call values before re-dispatching, avoiding a redundant full-graph
+    guard replay on every steady-state call.
+    """
 
     for step in plan_steps:
         if isinstance(step, _EffectPlan):
-            return True
+            return None
+
+    rollback: list[str] = []
+    seen: set[str] = set()
+
+    def _record_target(dst: Any) -> bool:
+        if (
+            not isinstance(dst, Node)
+            or dst.op != "get_attr"
+            or not isinstance(dst.target, str)
+        ):
+            return False
+        if dst.target not in seen:
+            try:
+                val = _fetch_attr(graph_module.root, dst.target)
+            except Exception:
+                return False
+            is_sparse = getattr(val, "is_sparse", False)
+            if callable(is_sparse):
+                is_sparse = is_sparse()
+            is_nested = getattr(val, "is_nested", False)
+            if callable(is_nested):
+                is_nested = is_nested()
+            if (
+                not isinstance(val, tensorplay.Tensor)
+                or val.requires_grad
+                or bool(is_sparse)
+                or bool(is_nested)
+                or val.numel() > 1_048_576
+            ):
+                return False
+            seen.add(dst.target)
+            rollback.append(dst.target)
+        return True
+
     for node in graph_module.graph.nodes:
         if node.op not in ("call_function", "call_method"):
             continue
@@ -555,22 +734,39 @@ def _has_external_mutation(
             training = node.args[5] if len(node.args) > 5 else node.kwargs.get("training", False)
             rm = node.args[3] if len(node.args) > 3 else node.kwargs.get("running_mean", None)
             rv = node.args[4] if len(node.args) > 4 else node.kwargs.get("running_var", None)
-            if training is not False and (rm is not None or rv is not None):
-                return True
+            if training is not False:
+                if rm is not None and not _record_target(rm):
+                    return None
+                if rv is not None and not _record_target(rv):
+                    return None
+            continue
         if base_name.endswith("_") and not base_name.endswith("__"):
+            if target in _PURE_PYTHON_UNDERSCORE_OPS:
+                continue
             if not node.args or not isinstance(node.args[0], Node):
-                return True
+                return None
             dst = node.args[0]
-            if dst.op != "call_function":
-                return True
-            dst_name = (
-                getattr(dst.target, "_opname", None)
-                or getattr(dst.target, "__name__", None)
-                or ""
-            )
-            if str(dst_name).split(".", 1)[0] not in _PURE_ALLOC_TARGETS:
-                return True
-    return False
+            if dst.op == "call_function":
+                dst_name = (
+                    getattr(dst.target, "_opname", None)
+                    or getattr(dst.target, "__name__", None)
+                    or ""
+                )
+                if str(dst_name).split(".", 1)[0] in _PURE_ALLOC_TARGETS:
+                    continue
+            if not _record_target(dst):
+                return None
+    return tuple(rollback)
+
+
+def _has_external_mutation(
+    graph_module: GraphModule,
+    plan_steps: list[Any],
+) -> bool:
+    """Return True if aborting execution mid-graph could leave observable mutations."""
+
+    attrs = _collect_rollback_attrs(graph_module, plan_steps)
+    return attrs is None or bool(attrs)
 
 
 class _CompiledBreakStep:
@@ -612,19 +808,34 @@ class _CompiledBreakStep:
         self.args_template = args_template
         self.kwargs_template = kwargs_template
         self.no_kwargs = not kwargs_template
-        # Pre-resolve flat arg tuples so common break steps avoid recursive
-        # template traversal and repeated dotted Module.__getattr__ walks.
-        if (
-            isinstance(args_template, tuple)
-            and all(
-                not isinstance(x, (tuple, list, dict, slice))
-                for x in args_template
+        # Pre-resolve flat arg tuples (including flat slice objects) so common
+        # break steps avoid recursive template traversal and dotted Module walks.
+        def _flatten_item(x: Any) -> Any:
+            if isinstance(x, _AttrRef):
+                return _make_fast_attr(root, x.target)
+            if isinstance(x, slice) and not any(
+                isinstance(p, (tuple, list, dict, slice))
+                for p in (x.start, x.stop, x.step)
+            ):
+                return _SliceRef(
+                    _make_fast_attr(root, x.start.target) if isinstance(x.start, _AttrRef) else x.start,
+                    _make_fast_attr(root, x.stop.target) if isinstance(x.stop, _AttrRef) else x.stop,
+                    _make_fast_attr(root, x.step.target) if isinstance(x.step, _AttrRef) else x.step,
+                )
+            return x
+
+        if isinstance(args_template, tuple) and all(
+            not isinstance(x, (tuple, list, dict))
+            and (
+                not isinstance(x, slice)
+                or not any(
+                    isinstance(p, (tuple, list, dict, slice))
+                    for p in (x.start, x.stop, x.step)
+                )
             )
+            for x in args_template
         ):
-            self.flat_args = tuple(
-                _make_fast_attr(root, x.target) if isinstance(x, _AttrRef) else x
-                for x in args_template
-            )
+            self.flat_args = tuple(_flatten_item(x) for x in args_template)
         else:
             self.flat_args = None
         self.bound_module = (
@@ -672,6 +883,15 @@ class _FastAttrRef:
     def __init__(self, owner: Any, attr: str) -> None:
         self.owner = owner
         self.attr = attr
+
+
+class _SliceRef:
+    __slots__ = ("start", "stop", "step")
+
+    def __init__(self, start: Any, stop: Any, step: Any) -> None:
+        self.start = start
+        self.stop = stop
+        self.step = step
 
 
 def _make_fast_attr(root: Any, target: str) -> Any:
@@ -769,6 +989,17 @@ def _eval_inline_expr(tmpl: Any, slots: list[Any], root: Any) -> Any:
     return tmpl
 
 
+def _resolve_flat_item(item: Any, slots: list[Any], root: Any) -> Any:
+    t = type(item)
+    if t is _SlotRef:
+        return slots[item.slot]
+    if t is _FastAttrRef:
+        return getattr(item.owner, item.attr)
+    if t is _AttrRef:
+        return _fetch_attr(root, item.target)
+    return item
+
+
 def _resolve_flat_args(flat_args: tuple[Any, ...], slots: list[Any], root: Any) -> list[Any]:
     out: list[Any] = []
     for item in flat_args:
@@ -777,6 +1008,14 @@ def _resolve_flat_args(flat_args: tuple[Any, ...], slots: list[Any], root: Any) 
             out.append(slots[item.slot])
         elif t is _FastAttrRef:
             out.append(getattr(item.owner, item.attr))
+        elif t is _SliceRef:
+            out.append(
+                slice(
+                    _resolve_flat_item(item.start, slots, root),
+                    _resolve_flat_item(item.stop, slots, root),
+                    _resolve_flat_item(item.step, slots, root),
+                )
+            )
         elif t is _AttrRef:
             out.append(_fetch_attr(root, item.target))
         else:
@@ -867,6 +1106,7 @@ class SegmentedGraphRunner:
         break_reasons: list[str],
         inline_gates: dict[int, tuple[tuple[Any, ...], ...]] | None = None,
         inline_gate_verified: bool = False,
+        rollback_attrs: tuple[str, ...] = (),
     ) -> None:
         self._signature = signature
         self._placeholder_names = placeholder_names
@@ -886,6 +1126,11 @@ class SegmentedGraphRunner:
         self._tensorplay_segmented = True
         self._inline_gates = inline_gates or {}
         self._inline_gate_verified = inline_gate_verified
+        self._rollback_refs = (
+            tuple(_make_fast_attr(root, target) for target in rollback_attrs)
+            if (inline_gate_verified and rollback_attrs)
+            else ()
+        )
 
     def _check_inline_gates(
         self,
@@ -937,83 +1182,106 @@ class SegmentedGraphRunner:
 
         root = self._root
         has_inline_gates = bool(self._inline_gates)
-        if has_inline_gates and -1 in self._inline_gates:
-            self._check_inline_gates(-1, slots, root)
+        rollback_snaps: list[tuple[Any, Any, int]] | None = None
+        if has_inline_gates and self._rollback_refs:
+            with tensorplay.no_grad():
+                rollback_snaps = []
+                for ref in self._rollback_refs:
+                    buf = (
+                        getattr(ref.owner, ref.attr)
+                        if isinstance(ref, _FastAttrRef)
+                        else _fetch_attr(root, ref.target)
+                    )
+                    if isinstance(buf, tensorplay.Tensor):
+                        rollback_snaps.append(
+                            (buf, buf.detach().clone(), getattr(buf, "_version", -1))
+                        )
 
-        for step_idx, step in enumerate(self._steps):
-            if isinstance(step, _CompiledSubgraphStep):
-                seg_args = [slots[i] for i in step.in_slots]
-                res = step.run(seg_args)
-                if step.single_out:
-                    slots[step.out_slots[0]] = res
-                else:
-                    for idx, s in enumerate(step.out_slots):
-                        slots[s] = res[idx]
-                if has_inline_gates and step_idx in self._inline_gates:
-                    self._check_inline_gates(step_idx, slots, root)
-                for fs in step.free_slots:
-                    slots[fs] = None
-            elif isinstance(step, _CompiledBreakStep):
-                if not step.is_noop:
-                    if first and step.has_first_call_output:
-                        val = step.first_call_output
-                        step.first_call_output = None
-                        step.has_first_call_output = False
+        try:
+            if has_inline_gates and -1 in self._inline_gates:
+                self._check_inline_gates(-1, slots, root)
+
+            for step_idx, step in enumerate(self._steps):
+                if isinstance(step, _CompiledSubgraphStep):
+                    seg_args = [slots[i] for i in step.in_slots]
+                    res = step.run(seg_args)
+                    if step.single_out:
+                        slots[step.out_slots[0]] = res
                     else:
-                        if step.flat_args is not None:
-                            b_args = _resolve_flat_args(step.flat_args, slots, root)
+                        for idx, s in enumerate(step.out_slots):
+                            slots[s] = res[idx]
+                    if has_inline_gates and step_idx in self._inline_gates:
+                        self._check_inline_gates(step_idx, slots, root)
+                    for fs in step.free_slots:
+                        slots[fs] = None
+                elif isinstance(step, _CompiledBreakStep):
+                    if not step.is_noop:
+                        if first and step.has_first_call_output:
+                            val = step.first_call_output
+                            step.first_call_output = None
+                            step.has_first_call_output = False
                         else:
-                            b_args = _resolve_template(step.args_template, slots, root)
-                        if step.no_kwargs:
-                            if step.op == "call_function":
-                                val = step.target(*b_args)
-                            elif step.op == "call_method":
-                                val = getattr(b_args[0], step.target)(*b_args[1:])
-                            elif step.op == "call_module":
-                                mod = (
-                                    getattr(step.bound_module.owner, step.bound_module.attr)
-                                    if isinstance(step.bound_module, _FastAttrRef)
-                                    else _fetch_attr(root, step.target)
-                                )
-                                val = mod(*b_args)
+                            if step.flat_args is not None:
+                                b_args = _resolve_flat_args(step.flat_args, slots, root)
                             else:
-                                val = None
-                        else:
-                            b_kwargs = _resolve_template(step.kwargs_template, slots, root)
-                            if step.op == "call_function":
-                                val = step.target(*b_args, **b_kwargs)
-                            elif step.op == "call_method":
-                                val = getattr(b_args[0], step.target)(*b_args[1:], **b_kwargs)
-                            elif step.op == "call_module":
-                                mod = (
-                                    getattr(step.bound_module.owner, step.bound_module.attr)
-                                    if isinstance(step.bound_module, _FastAttrRef)
-                                    else _fetch_attr(root, step.target)
-                                )
-                                val = mod(*b_args, **b_kwargs)
+                                b_args = _resolve_template(step.args_template, slots, root)
+                            if step.no_kwargs:
+                                if step.op == "call_function":
+                                    val = step.target(*b_args)
+                                elif step.op == "call_method":
+                                    val = getattr(b_args[0], step.target)(*b_args[1:])
+                                elif step.op == "call_module":
+                                    mod = (
+                                        getattr(step.bound_module.owner, step.bound_module.attr)
+                                        if isinstance(step.bound_module, _FastAttrRef)
+                                        else _fetch_attr(root, step.target)
+                                    )
+                                    val = mod(*b_args)
+                                else:
+                                    val = None
                             else:
-                                val = None
-                    if step.out_slot >= 0:
-                        slots[step.out_slot] = val
-                if has_inline_gates and step_idx in self._inline_gates:
-                    self._check_inline_gates(step_idx, slots, root)
-                for fs in step.free_slots:
-                    slots[fs] = None
-            else:
-                # _CompiledEffectStep
-                action = step.action
-                if not (first and action.executed):
-                    a_args = _resolve_action_spec_slots(
-                        action.args_spec, slots, step.node_to_slot
-                    )
-                    a_kwargs = _resolve_action_spec_slots(
-                        action.kwargs_spec, slots, step.node_to_slot
-                    )
-                    action.target(*a_args, **a_kwargs)
-                if has_inline_gates and step_idx in self._inline_gates:
-                    self._check_inline_gates(step_idx, slots, root)
-                for fs in step.free_slots:
-                    slots[fs] = None
+                                b_kwargs = _resolve_template(step.kwargs_template, slots, root)
+                                if step.op == "call_function":
+                                    val = step.target(*b_args, **b_kwargs)
+                                elif step.op == "call_method":
+                                    val = getattr(b_args[0], step.target)(*b_args[1:], **b_kwargs)
+                                elif step.op == "call_module":
+                                    mod = (
+                                        getattr(step.bound_module.owner, step.bound_module.attr)
+                                        if isinstance(step.bound_module, _FastAttrRef)
+                                        else _fetch_attr(root, step.target)
+                                    )
+                                    val = mod(*b_args, **b_kwargs)
+                                else:
+                                    val = None
+                        if step.out_slot >= 0:
+                            slots[step.out_slot] = val
+                    if has_inline_gates and step_idx in self._inline_gates:
+                        self._check_inline_gates(step_idx, slots, root)
+                    for fs in step.free_slots:
+                        slots[fs] = None
+                else:
+                    # _CompiledEffectStep
+                    action = step.action
+                    if not (first and action.executed):
+                        a_args = _resolve_action_spec_slots(
+                            action.args_spec, slots, step.node_to_slot
+                        )
+                        a_kwargs = _resolve_action_spec_slots(
+                            action.kwargs_spec, slots, step.node_to_slot
+                        )
+                        action.target(*a_args, **a_kwargs)
+                    if has_inline_gates and step_idx in self._inline_gates:
+                        self._check_inline_gates(step_idx, slots, root)
+                    for fs in step.free_slots:
+                        slots[fs] = None
+        except _InlineGateMismatch:
+            if rollback_snaps:
+                with tensorplay.no_grad():
+                    for buf, snap, orig_ver in rollback_snaps:
+                        if getattr(buf, "_version", None) != orig_ver:
+                            buf.copy_(snap)
+            raise
 
         return _resolve_template(self._output_template, slots, root)
 
@@ -1085,7 +1353,12 @@ def compile_segmented_graph(
     inline_gates_list: dict[int, list[tuple[Any, ...]]] = {}
     inline_gate_verified = False
     guard_replay = graph_module.meta.get("guard_replay")
-    if guard_replay is not None and not _has_external_mutation(graph_module, plan_steps):
+    rollback_attrs = (
+        _collect_rollback_attrs(graph_module, plan_steps)
+        if guard_replay is not None
+        else None
+    )
+    if guard_replay is not None and rollback_attrs is not None:
         mini_graph = guard_replay.get("graph")
         gates = guard_replay.get("gates") or ()
         expected_vals = guard_replay.get("values") or ()
@@ -1190,24 +1463,44 @@ def compile_segmented_graph(
                 (v.device for v in sub_inputs if isinstance(v, tensorplay.Tensor)),
                 None,
             )
-            try:
-                with tensorplay.no_grad():
-                    ShapeProp(sub_inputs, FakeTensorMode(advisory_device))(sub_gm)
-            except Exception:
+            sub_devices = sorted(
+                {
+                    v.device.index or 0
+                    for v in sub_inputs
+                    if isinstance(v, tensorplay.Tensor) and v.device.type == "cuda"
+                }
+            )
+            from tensorplay.compiler._core.api import (
+                _preserve_input_values,
+                _preserve_module_state,
+            )
+
+            # Isolate compilation-time tracing from the single eager sample
+            # evaluation below so in-place buffer updates advance once per
+            # segment and downstream segment signatures match real execution.
+            with (
+                _preserve_module_state(sub_gm.root),
+                _preserve_input_values(*sub_inputs),
+                tensorplay.random.fork_rng(devices=sub_devices),
+            ):
                 try:
                     with tensorplay.no_grad():
-                        ShapeProp(sub_inputs)(sub_gm)
+                        ShapeProp(sub_inputs, FakeTensorMode(advisory_device))(sub_gm)
                 except Exception:
-                    pass
+                    try:
+                        with tensorplay.no_grad():
+                            ShapeProp(sub_inputs)(sub_gm)
+                    except Exception:
+                        pass
 
-            adapted = adapt_backend_fn(
-                compiler_fn,
-                tuple(sub_inputs),
-                {},
-                sub_gm,
-                backend_kwargs,
-            )
-            sub_compiled = adapted(sub_gm, sub_inputs, **backend_kwargs)
+                adapted = adapt_backend_fn(
+                    compiler_fn,
+                    tuple(sub_inputs),
+                    {},
+                    sub_gm,
+                    backend_kwargs,
+                )
+                sub_compiled = adapted(sub_gm, sub_inputs, **backend_kwargs)
 
             # Produce live sample outputs (preserving requires_grad!) for downstream segments
             sub_out = sub_gm(*sub_inputs)
@@ -1243,6 +1536,7 @@ def compile_segmented_graph(
                 if (
                     step.node.op == "call_function"
                     and isinstance(step.node.target, _OpaqueCall)
+                    and getattr(step.node.target, "reuse_capture_output", True)
                     and step.node.name in captured_samples
                 ):
                     # Reuse the exact sample produced during capture so opaque
@@ -1298,6 +1592,7 @@ def compile_segmented_graph(
         break_reasons=reasons,
         inline_gates={k: tuple(v) for k, v in inline_gates_list.items()},
         inline_gate_verified=inline_gate_verified,
+        rollback_attrs=rollback_attrs or (),
     )
 
 

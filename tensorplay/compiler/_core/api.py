@@ -1302,6 +1302,15 @@ def compile(
             ):
                 best_inline_fn = compiled_fn
                 best_inline_data = data_component
+            from tensorplay.graph.region_splitter import _InlineGateMismatch
+
+            try:
+                return compiled_fn(*args, **kwargs)
+            except _InlineGateMismatch:
+                # Compiled numeric rounding disagreed with eager gate evaluation
+                # on a discrete branch boundary; buffers were rolled back, so
+                # run the original program directly for this call.
+                return model(*args, **kwargs)
         return compiled_fn(*args, **kwargs)
 
     from tensorplay._C import _stax as _stax_native

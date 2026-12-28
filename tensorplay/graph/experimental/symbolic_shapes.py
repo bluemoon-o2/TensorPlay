@@ -1271,7 +1271,20 @@ class ShapeEnv:
                         hint=int(value),
                     )
                 )
-        offset = int(storage_offset) if not isinstance(storage_offset, SymNode) else storage_offset
+        if isinstance(storage_offset, SymNode):
+            offset = storage_offset
+        elif int(storage_offset) != 0 and not self.assume_static_by_default():
+            offset = self.create_symintnode(
+                self.create_symbol(
+                    int(storage_offset),
+                    _Source(f"{_source_name(source)}.storage_offset", 0),
+                    DimDynamic.DYNAMIC,
+                    do_not_specialize_zero_one=True,
+                ),
+                hint=int(storage_offset),
+            )
+        else:
+            offset = int(storage_offset)
         return tuple(symbolic_sizes), tuple(symbolic_strides), offset
 
     def create_symbolic_sizes_strides_storage_offset(
@@ -1404,6 +1417,21 @@ class ShapeEnv:
             if result.is_number or result.is_Boolean:
                 return _primitive(result)
             return None
+
+        if isinstance(result, sympy.core.relational.Relational):
+            try:
+                diff = safe_expand(result.lhs - result.rhs)
+                if diff == 0:
+                    if isinstance(result, (sympy.Equality, sympy.Le, sympy.Ge)):
+                        return True
+                    if isinstance(result, (sympy.Unequality, sympy.Lt, sympy.Gt)):
+                        return False
+                elif diff.is_number:
+                    settled = result.func(diff, sympy.S.Zero)
+                    if settled in (sympy.S.true, sympy.S.false, True, False):
+                        return bool(settled)
+            except Exception:
+                pass
 
         # The bounds are those the caller supplied, and where it supplied none
         # the ones this region already has.

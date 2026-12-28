@@ -195,23 +195,42 @@ def build_input_guard(graph):
         if not hasattr(value, "get_size"):
             continue
         sizes, strides = value.get_size(), value.get_stride()
-        layouts.append((index, sizes, strides))
-        checks.relation(readings.rank(index), str(len(sizes)))
-        for kind, expressions in (("size", sizes), ("stride", strides)):
-            for dim, expr in enumerate(expressions):
-                if isinstance(expr, sympy.Symbol) and expr not in bindings:
-                    bindings[expr] = (
-                        readings.size_at(index, dim)
-                        if kind == "size"
-                        else readings.stride_at(index, dim)
-                    )
+        all_static_sizes = all(
+            isinstance(e, (int, sympy.Integer)) for e in sizes
+        )
+        all_static_strides = all(
+            isinstance(e, (int, sympy.Integer)) for e in strides
+        )
+        if all_static_sizes and all_static_strides:
+            size_tup = tuple(int(e) for e in sizes)
+            stride_tup = tuple(int(e) for e in strides)
+            checks.add(f"{readings.sizes(index)} == {size_tup!r}")
+            checks.add(f"{readings.strides(index)} == {stride_tup!r}")
+        else:
+            layouts.append((index, sizes, strides))
+            checks.relation(readings.rank(index), str(len(sizes)))
+            for kind, expressions in (("size", sizes), ("stride", strides)):
+                for dim, expr in enumerate(expressions):
+                    if isinstance(expr, sympy.Symbol) and expr not in bindings:
+                        bindings[expr] = (
+                            readings.size_at(index, dim)
+                            if kind == "size"
+                            else readings.stride_at(index, dim)
+                        )
         offset = graph.graph_input_storage_offsets[name]
-        checks.relation(f"args[{index}].storage_offset()", printer.doprint(offset))
+        if isinstance(offset, sympy.Symbol) and offset not in bindings:
+            bindings[offset] = f"args[{index}].storage_offset()"
+        else:
+            checks.relation(f"args[{index}].storage_offset()", printer.doprint(offset))
+
+    used_symbols: set[sympy.Symbol] = set()
 
     def rendered(expr):
-        missing = sympy.sympify(expr).free_symbols - bindings.keys()
+        syms = sympy.sympify(expr).free_symbols
+        missing = syms - bindings.keys()
         if missing:
             raise NotImplementedError(f"shape constraint has unbound symbols: {missing}")
+        used_symbols.update(syms)
         return printer.doprint(expr)
 
     for index, sizes, strides in layouts:
@@ -246,7 +265,11 @@ def build_input_guard(graph):
                 # is checked where that length is bound, not on the inputs.
                 continue
             checks.add(f"({rendered(assertion.expr)})")
-    assignments = [f"    {symbol} = {source}" for symbol, source in bindings.items()]
+    assignments = [
+        f"    {symbol} = {source}"
+        for symbol, source in bindings.items()
+        if symbol in used_symbols
+    ]
     check, source = _guard_function(readings, assignments, checks)
     capture_guard = build_capture_guard(graph.module)
 

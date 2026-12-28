@@ -233,6 +233,158 @@ def _can_use_native_cuda_rnn(
     return all(w is not None and _is_cuda_tensor(w) for w in flat_weights)
 
 
+class _NativeRNNBreak:
+    """Callable wrapper for sequence-level native RNN execution across graph breaks."""
+
+    __slots__ = (
+        "fn",
+        "num_hiddens",
+        "has_biases",
+        "num_layers",
+        "dropout_p",
+        "train",
+        "bidirectional",
+        "batch_first",
+        "__name__",
+    )
+
+    def __init__(
+        self,
+        fn,
+        num_hiddens: int,
+        has_biases: bool,
+        num_layers: int,
+        dropout_p: float,
+        train: bool,
+        bidirectional: bool,
+        batch_first: bool,
+    ) -> None:
+        self.fn = fn
+        self.num_hiddens = num_hiddens
+        self.has_biases = bool(has_biases)
+        self.num_layers = int(num_layers)
+        self.dropout_p = float(dropout_p)
+        self.train = bool(train)
+        self.bidirectional = bool(bidirectional)
+        self.batch_first = bool(batch_first)
+        self.__name__ = f"native_{getattr(fn, '__name__', 'rnn')}"
+
+    def __call__(self, input, *tensors):
+        hiddens = list(tensors[: self.num_hiddens])
+        weights = list(tensors[self.num_hiddens :])
+        return self.fn(
+            input,
+            hiddens,
+            weights,
+            self.has_biases,
+            self.num_layers,
+            self.dropout_p,
+            self.train,
+            self.bidirectional,
+            self.batch_first,
+        )
+
+    def __repr__(self) -> str:
+        return f"_NativeRNNBreak({self.__name__})"
+
+
+def _maybe_trace_native_rnn(
+    op_fn,
+    input,
+    hiddens,
+    flat_weights,
+    has_biases: bool,
+    num_layers: int,
+    dropout_p: float,
+    train: bool,
+    bidirectional: bool,
+    batch_first: bool,
+    *,
+    has_projections: bool = False,
+    allow_cpu_lstm: bool = False,
+    num_outputs: int = 2,
+):
+    """Emit a fused native RNN graph-break node when tracing under compilation."""
+    from tensorplay.graph.proxy import Proxy
+
+    all_tensors = (input, *hiddens, *flat_weights)
+    tracer = None
+    for value in all_tensors:
+        if isinstance(value, Proxy):
+            tracer = value.tracer
+            break
+    if tracer is None:
+        return None
+
+    compiler = getattr(tp, "compiler", None)
+    if compiler is not None and compiler.is_exporting():
+        return None
+    from tensorplay.graph.frame_frontend import _OpaqueCall, _fullgraph_mode
+
+    if _fullgraph_mode.get():
+        return None
+
+    def _sample(value):
+        return value._sample() if isinstance(value, Proxy) else value
+
+    s_input = _sample(input)
+    s_hiddens = [_sample(h) for h in hiddens]
+    s_weights = [_sample(w) for w in flat_weights]
+    if (
+        s_input is None
+        or any(h is None for h in s_hiddens)
+        or any(w is None for w in s_weights)
+    ):
+        return None
+
+    eligible = _can_use_native_cuda_rnn(
+        s_input,
+        s_hiddens,
+        s_weights,
+        num_layers,
+        dropout_p,
+        train,
+        batch_first,
+        has_projections=has_projections,
+    )
+    if not eligible and allow_cpu_lstm:
+        eligible = _can_use_native_cpu_lstm(
+            s_input,
+            s_hiddens,
+            s_weights,
+            has_biases,
+            num_layers,
+            dropout_p,
+            train,
+            batch_first,
+            has_projections,
+        )
+    if not eligible:
+        return None
+
+    break_fn = _NativeRNNBreak(
+        op_fn,
+        len(hiddens),
+        has_biases,
+        num_layers,
+        dropout_p,
+        train,
+        bidirectional,
+        batch_first,
+    )
+    res_proxy = tracer.create_proxy(
+        "call_function",
+        _OpaqueCall(break_fn, reuse_capture_output=False),
+        all_tensors,
+        {},
+    )
+    outputs = tuple(res_proxy[i] for i in range(num_outputs))
+    for out in outputs:
+        if isinstance(out, Proxy):
+            out.node.meta["tp_sample_is_tensor"] = True
+    return outputs
+
+
 def _layer_scan(step_inputs, hidden, params, cell, pre_compute_input):
     w_ih, w_hh, b_ih, b_hh, w_hr = params
     if pre_compute_input:
@@ -739,6 +891,31 @@ def _one_hidden_rnn(cell, input, hx, flat_weights, has_biases, num_layers,
                     dropout_p, train, bidirectional, batch_first):
     input, [hx], flat_weights = _autocast_rnn_tensors(input, [hx], flat_weights)
     _check_attributes(input, flat_weights, [hx])
+    native_op = (
+        tp._C.gru
+        if cell is _gru_cell
+        else (
+            tp._C.rnn_tanh
+            if cell is _rnn_tanh_cell
+            else (tp._C.rnn_relu if cell is _rnn_relu_cell else None)
+        )
+    )
+    if native_op is not None:
+        traced = _maybe_trace_native_rnn(
+            native_op,
+            input,
+            [hx],
+            flat_weights,
+            has_biases,
+            num_layers,
+            dropout_p,
+            train,
+            bidirectional,
+            batch_first,
+            num_outputs=2,
+        )
+        if traced is not None:
+            return traced
     if _can_use_native_cuda_rnn(
         input, [hx], flat_weights, num_layers, dropout_p, train, batch_first
     ):
@@ -933,6 +1110,23 @@ def _lstm(input, hx, flat_weights, has_biases, num_layers, dropout_p, train,
     _check_attributes(input, flat_weights, hx)
     # if cells are of different size, that means projections are used
     has_projections = hx[0].size(2) != hx[1].size(2)
+    traced = _maybe_trace_native_rnn(
+        tp._C.lstm,
+        input,
+        [hx[0], hx[1]],
+        flat_weights,
+        has_biases,
+        num_layers,
+        dropout_p,
+        train,
+        bidirectional,
+        batch_first,
+        has_projections=has_projections,
+        allow_cpu_lstm=True,
+        num_outputs=3,
+    )
+    if traced is not None:
+        return traced
     if _can_use_native_cpu_lstm(
         input,
         hx,

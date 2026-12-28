@@ -33,7 +33,11 @@ from .utils import ValueWithLineMap
 #: the key below cannot see.  A key that misses such a change would hand back
 #: an artifact built by the old rules, so the version is the escape hatch:
 #: raise it, and every stored entry becomes unreadable at once.
-SCHEMA_VERSION = "9"
+SCHEMA_VERSION = "11"
+
+#: Sentinel used to serialize undefined tensors without losing their undefined
+#: state across pickle round-trips.
+_UNDEFINED_TENSOR_MARKER = ("__tp_undefined_tensor__",)
 
 #: How deep a nested argument is rendered before the walk stops.  Captured
 #: arguments are shallow: nodes, scalars, and short sequences of both.
@@ -413,9 +417,19 @@ def lookup(key: str | None) -> RegionArtifact | None:
             for part in qualname.split("."):
                 value = getattr(value, part)
             classes[name] = value
+        raw_constants = payload["constants"]
+        restored_constants: dict[str, Any] = {}
+        tp_mod = None
+        for k, v in raw_constants.items():
+            if v == _UNDEFINED_TENSOR_MARKER:
+                if tp_mod is None:
+                    import tensorplay as tp_mod
+                restored_constants[k] = tp_mod.Tensor()
+            else:
+                restored_constants[k] = v
         return RegionArtifact(
             wrapper_code=_wrapper_from_payload(payload["wrapper"]),
-            constants=payload["constants"],
+            constants=restored_constants,
             opaque_value_type_classes=classes,
             single_output=bool(payload["single_output"]),
             guard_sources=payload.get("guard_sources"),
@@ -460,10 +474,17 @@ def publish(
             if not module_name or not qualname:
                 return
             classes[name] = (module_name, qualname)
+        serialized_constants: dict[str, Any] = {}
+        for k, v in constants.items():
+            defined = getattr(v, "defined", None)
+            if callable(defined) and not defined():
+                serialized_constants[k] = _UNDEFINED_TENSOR_MARKER
+            else:
+                serialized_constants[k] = v
         payload = {
             "schema": SCHEMA_VERSION,
             "wrapper": _wrapper_payload(wrapper_code),
-            "constants": dict(constants),
+            "constants": serialized_constants,
             "opaque_classes": classes,
             "single_output": bool(single_output),
             "guard_sources": guard_sources,
