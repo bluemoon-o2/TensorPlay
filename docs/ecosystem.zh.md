@@ -9,7 +9,7 @@
 </p>
 
 > **轻装上阵，直抵前沿。**
-> 面向下一代 AI 的开放全栈。从底层引擎到训练、强化学习、推理与 MegaHub，一套架构贯通 11 类算力硬件。
+> 面向下一代 AI 的开放全栈。从底层引擎到训练、强化学习、推理与 MegaHub，一套架构贯通 12 类算力硬件。
 
 TensorPlay 不只是一个库，而是一个开源生态的核心。每个项目负责栈中的一层，并且每一层都复用同一套张量运行时、dispatcher 和 kernel，而不是各自再实现一个引擎。
 
@@ -34,7 +34,7 @@ TensorPlay 不只是一个库，而是一个开源生态的核心。每个项目
 | **RL 后训练** | `megaRL` | 异步控制面、token 级策略版本、陈旧度预算、增量权重同步、GRPO / PPO / DAPO / DPO 与蒸馏、agentic 与扩散语言模型 RL |
 | **Hub 与序列化** | `megatensors`、`.mega` | Hub 仓库客户端、分片流式加载、签名产物、`.mega` checkpoint |
 | **可观测性** | `tensorplay-observability`、`tensorplay.profiler` | Prometheus 指标、OTLP 链路、JSON/人类可读日志、训练 tracker；CPU/GPU 轨迹、显存 profiling、Chrome trace 导出 |
-| **设备后端** | `tensorplay-npu` / `mlu` / `musa` / `gcu` | 基于 `PrivateUse1` 槽位的树外加速插件；MetaX 与天数智芯 CoreX 另有树内后端 |
+| **设备后端** | `tensorplay-npu` / `mlu` / `musa` / `gcu` | 基于 `PrivateUse1` 槽位的树外加速插件；MetaX、天数智芯 CoreX 与海光 DCU 另有树内后端 |
 
 ## 一套栈，三种负载
 
@@ -48,7 +48,7 @@ flowchart TB
     mr["megaRL — RL 后训练"]
     obs["tensorplay-observability"]
     core["TensorPlay — p10 · tpx · stax · nn"]
-    dev["CUDA · ROCm · MPS · Vulkan · MetaX · CoreX · MLU · NPU · MUSA · GCU"]
+    dev["CUDA · ROCm · MPS · Vulkan · MetaX · CoreX · DCU · MLU · NPU · MUSA · GCU"]
 
     hub --> mt
     mt -->|权重| ml
@@ -66,7 +66,7 @@ flowchart TB
 
 - **共享语义。** megaTrain 训练出的模型交给 MegaInfer 推理时，走的是同一批 kernel 和同一套张量布局规则；数值差异来自模型或训练配方，而不是来自第二个引擎。
 - **组合而非重复。** megaRL 把 MegaInfer 声明为 rollout 后端、把 megaTrain 声明为更新步；它新增的是调度、版本与权重传输，而不是第三个训练循环。
-- **硬件是一层，不是一份 fork。** 所有项目通过同一个 dispatcher 面向十一家后端；加速卡以安装包的形式接入，而不是把框架整体 fork 一份。
+- **硬件是一层，不是一份 fork。** 所有项目通过同一个 dispatcher 面向十二类硬件后端；加速卡以安装包的形式接入，而不是把框架整体 fork 一份。
 
 ## 从哪里开始
 

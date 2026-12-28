@@ -9,7 +9,7 @@
 </p>
 
 > **Travel light. Reach the frontier.**
-> An open full stack for the next era of AI. From core compute to training, RL, inference, and MegaHub — unified across 11 hardware families.
+> An open full stack for the next era of AI. From core compute to training, RL, inference, and MegaHub — unified across 12 hardware families.
 
 TensorPlay is the core of an open-source ecosystem rather than a single library. Each project owns one layer of the stack, and every layer reuses the same tensor runtime, dispatcher and kernels instead of shipping its own engine.
 
@@ -34,7 +34,7 @@ This page describes the self-hostable layers of that stack and the open-source p
 | **RL post-training** | `megaRL` | asynchronous control plane, token-level policy versioning, staleness budget, delta weight sync, GRPO / PPO / DAPO / DPO and distillation, agentic and diffusion-LM RL |
 | **Hub & serialization** | `megatensors`, `.mega` | hub repository client, streaming shard loading, signed artifacts, `.mega` checkpoints |
 | **Observability** | `tensorplay-observability`, `tensorplay.profiler` | Prometheus metrics, OTLP traces, JSON/human logs, training trackers; CPU/GPU traces, memory profiling, Chrome trace export |
-| **Device backends** | `tensorplay-npu` / `mlu` / `musa` / `gcu` | out-of-tree accelerator plugins built on the `PrivateUse1` slot; MetaX and Iluvatar CoreX additionally ship in-tree |
+| **Device backends** | `tensorplay-npu` / `mlu` / `musa` / `gcu` | out-of-tree accelerator plugins built on the `PrivateUse1` slot; MetaX, Iluvatar CoreX, and Hygon DCU additionally ship in-tree |
 
 ## One stack, three workloads
 
@@ -48,7 +48,7 @@ flowchart TB
     mr["megaRL — RL post-training"]
     obs["tensorplay-observability"]
     core["TensorPlay — p10 · tpx · stax · nn"]
-    dev["CUDA · ROCm · MPS · Vulkan · MetaX · CoreX · MLU · NPU · MUSA · GCU"]
+    dev["CUDA · ROCm · MPS · Vulkan · MetaX · CoreX · DCU · MLU · NPU · MUSA · GCU"]
 
     hub --> mt
     mt -->|weights| ml
@@ -66,7 +66,7 @@ Three consequences shape the ecosystem:
 
 - **Shared semantics.** A model trained by megaTrain and served by MegaInfer runs through the same kernels and the same tensor layout rules, so numeric differences come from the model or the recipe, not from a second engine.
 - **Composition instead of duplication.** megaRL declares MegaInfer as its rollout backend and megaTrain as its update step; it adds scheduling, versioning and weight transport rather than a third training loop.
-- **Hardware is a layer, not a fork.** All projects target the same eleven backend families through one dispatcher; accelerator plugins are installed as packages, not vendored forks.
+- **Hardware is a layer, not a fork.** All projects target the same twelve backend families through one dispatcher; accelerator plugins are installed as packages, not vendored forks.
 
 ## Find your entry point
 
