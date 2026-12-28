@@ -53,10 +53,20 @@
 </p>
 </div>
 
-<div align="center">
-    <video src="https://github.com/user-attachments/assets/e4ba112d-62a3-4639-aa7f-2e2b050a9b4d" controls preload="metadata" width="100%" style="max-width: 960px; display: block; margin: 0 auto; border-radius: 8px;"></video>
-    <p><sub><a href="https://www.bilibili.com/video/BV1JcaD64E8H">Watch the full film on Bilibili</a></sub></p>
-</div>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/images/architecture/tp-fullstack-en-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/images/architecture/tp-fullstack-en-light.png">
+    <img src="./docs/images/architecture/tp-fullstack-en-light.png" alt="TensorPlay Full-Stack Architecture" width="100%">
+  </picture>
+</p>
+
+<details align="center">
+  <summary><strong>Watch the TensorPlay launch film</strong></summary>
+  <br>
+  <video src="https://github.com/user-attachments/assets/e4ba112d-62a3-4639-aa7f-2e2b050a9b4d" controls preload="metadata" width="100%" style="max-width: 960px; display: block; margin: 0 auto; border-radius: 8px;"></video>
+  <p><sub><a href="https://www.bilibili.com/video/BV1JcaD64E8H">Watch the full film on Bilibili</a></sub></p>
+</details>
 
 ---
 
@@ -72,14 +82,6 @@ TensorPlay combines a C++20 tensor core (`P10`), lock-free autograd (`TPX`), a w
 | **Compiler (`Stax Gen-3`)** | **32-target** registry, fork-free multi-DSL (Triton / TileLang / CuTeDSL / TLE / Edge C++20), **persistent megakernels**, white-box `StageCheckpoint`, 3-tier SASS/HPCC LLIR static analysis | Single-DSL lowering and opaque compilation pipelines |
 | **Cloud → Edge** | Single-launch decode megakernels (Dense, 14-op GQA, Paged-KV W4A16, Sparse MoE) + **zero-Python C11 `.play v2`** (`AVX2` / `NEON` / `RVV Q4_0`) | Separate server and edge export runtimes |
 | **KV Serving & Hardware** | Built-in `VMMPagedCache` / `VMMPrefixCache` (zero-copy radix prefix sharing, page-level CoW, CUDA Graph safe `suspend`/`resume`); **Multiple backends** | External KV managers; single-vendor optimization focus |
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/images/architecture/tp-fullstack-en-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="./docs/images/architecture/tp-fullstack-en-light.png">
-    <img src="./docs/images/architecture/tp-fullstack-en-light.png" alt="TensorPlay Full-Stack Architecture" width="100%">
-  </picture>
-</p>
 
 <p align="center">
   <picture>

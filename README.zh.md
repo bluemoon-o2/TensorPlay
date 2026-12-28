@@ -53,10 +53,20 @@
 </p>
 </div>
 
-<div align="center">
-    <video src="https://github.com/user-attachments/assets/e4ba112d-62a3-4639-aa7f-2e2b050a9b4d" controls preload="metadata" width="100%" style="max-width: 960px; display: block; margin: 0 auto; border-radius: 8px;"></video>
-    <p><sub><a href="https://www.bilibili.com/video/BV1JcaD64E8H">前往 Bilibili 观看完整宣传片</a></sub></p>
-</div>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/images/architecture/tp-fullstack-zh-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/images/architecture/tp-fullstack-zh-light.png">
+    <img src="./docs/images/architecture/tp-fullstack-zh-light.png" alt="TensorPlay 全栈全景架构" width="100%">
+  </picture>
+</p>
+
+<details align="center">
+  <summary><strong>观看 TensorPlay 宣传片</strong></summary>
+  <br>
+  <video src="https://github.com/user-attachments/assets/e4ba112d-62a3-4639-aa7f-2e2b050a9b4d" controls preload="metadata" width="100%" style="max-width: 960px; display: block; margin: 0 auto; border-radius: 8px;"></video>
+  <p><sub><a href="https://www.bilibili.com/video/BV1JcaD64E8H">前往 Bilibili 观看完整宣传片</a></sub></p>
+</details>
 
 ---
 
@@ -72,14 +82,6 @@ TensorPlay 在单一开源代码库内集成 C++20 张量核（`P10`）、无锁
 | **编译器（`Stax Gen-3`）** | **32 目标**注册表、无分叉多 DSL 协商（Triton / TileLang / CuTeDSL / TLE / Edge C++20）、**持久巨核**、白盒 `StageCheckpoint`、3 层 SASS/HPCC LLIR 静态分析 | 单一 DSL 降级、编译流程黑盒化 |
 | **云 → 端部署** | 单次启动解码巨核（Dense、14 算子 GQA、Paged-KV W4A16、稀疏 MoE）+ **零 Python C11 `.play v2`**（`AVX2` / `NEON` / `RVV Q4_0`） | 云端推理引擎与端侧导出运行时割裂 |
 | **KV 服务与硬件** | 内置 `VMMPagedCache` / `VMMPrefixCache`（零拷贝 radix 前缀共享、页级写时复制、不破坏 CUDA Graph 的 `suspend`/`resume`）；**多种硬件后端** | 依赖外部 KV 管理器；围绕单一厂商生态优化 |
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/images/architecture/tp-fullstack-zh-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="./docs/images/architecture/tp-fullstack-zh-light.png">
-    <img src="./docs/images/architecture/tp-fullstack-zh-light.png" alt="TensorPlay 全栈全景架构" width="100%">
-  </picture>
-</p>
 
 <p align="center">
   <picture>
