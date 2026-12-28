@@ -4323,7 +4323,7 @@ def lower_batch_norm_backward(
         parts = _unflatten_index(r, rest)
         return [parts[0], c, *parts[1:]]
 
-    def per_channel(value, reduction_type="sum"):
+    def per_channel_box(value, reduction_type="sum"):
         box = Reduction.create(
             device=device,
             dst_dtype=acc,
@@ -4334,7 +4334,7 @@ def lower_batch_norm_backward(
             reduction_type=reduction_type,
         )
         box.realize()
-        return box.make_loader()
+        return box
 
     if training:
         mean, m2, _weight = ir.WelfordReduction.create(
@@ -4377,10 +4377,12 @@ def lower_batch_norm_backward(
     def x_hat(index, c):
         return ops.mul(ops.sub(ops.to_dtype(x_l(index), acc), centre(c)), rstd(c))
 
-    sum_g = per_channel(lambda c, r: ops.to_dtype(g_l(full(c, r)), acc))
-    sum_gx = per_channel(
+    sum_g_box = per_channel_box(lambda c, r: ops.to_dtype(g_l(full(c, r)), acc))
+    sum_gx_box = per_channel_box(
         lambda c, r: ops.mul(ops.to_dtype(g_l(full(c, r)), acc), x_hat(full(c, r), c))
     )
+    sum_g = sum_g_box.make_loader()
+    sum_gx = sum_gx_box.make_loader()
 
     def scale(c):
         if w_l is None:
@@ -4400,17 +4402,232 @@ def lower_batch_norm_backward(
 
     gi = Pointwise.create(device=device, dtype=in_dtype, inner_fn=grad_input, ranges=size)
     param_dtype = weight.get_dtype() if _given(weight) else acc
-    gw = Pointwise.create(
-        device=device, dtype=param_dtype,
-        inner_fn=lambda index: ops.to_dtype(sum_gx(index), param_dtype),
-        ranges=[channels],
-    )
-    gb = Pointwise.create(
-        device=device, dtype=param_dtype,
-        inner_fn=lambda index: ops.to_dtype(sum_g(index), param_dtype),
-        ranges=[channels],
-    )
+    if param_dtype == acc:
+        gw = sum_gx_box
+        gb = sum_g_box
+    else:
+        gw = Pointwise.create(
+            device=device, dtype=param_dtype,
+            inner_fn=lambda index: ops.to_dtype(sum_gx(index), param_dtype),
+            ranges=[channels],
+        )
+        gb = Pointwise.create(
+            device=device, dtype=param_dtype,
+            inner_fn=lambda index: ops.to_dtype(sum_g(index), param_dtype),
+            ranges=[channels],
+        )
     return gi, gw, gb
+
+
+def batch_norm_training_with_stats(
+    x, weight, bias, running_mean, running_var, momentum, eps
+):
+    """Training batch norm returning ``(out, save_mean, save_rstd)`` for backward reuse."""
+
+    out = tp.ops.tp.batch_norm.default(
+        x, weight, bias, running_mean, running_var, True, momentum, eps
+    )
+    dims = [0, *range(2, x.ndim)]
+    acc = tp.float32 if x.dtype in (tp.float16, tp.bfloat16) else x.dtype
+    xf = x.to(acc)
+    mean = xf.mean(dim=dims)
+    var = xf.var(dim=dims, unbiased=False)
+    rstd = tp.rsqrt(var + float(eps))
+    return out, mean, rstd
+
+
+def batch_norm_backward_with_stats(grad_out, x, weight, save_mean, save_rstd, eps):
+    """Training batch norm backward reusing saved ``(save_mean, save_rstd)``."""
+
+    return tp.ops.tp.batch_norm_backward.default(
+        grad_out, x, weight, None, None, True, eps
+    )
+
+
+def _lower_batch_norm_training_with_stats(
+    x, weight, bias, running_mean, running_var, momentum, eps
+):
+    """Lower training batch norm returning ``(out, mean, rstd)`` from one Welford pass."""
+
+    size = _static_ints(x.get_size())
+    has_running = _given(running_mean) and _given(running_var)
+    if size is None or len(size) < 2 or 0 in size:
+        raise RuntimeError("batch_norm_training_with_stats requires static non-empty shape")
+    device = x.get_device()
+    in_dtype = x.get_dtype()
+    acc = _accumulation_dtype(in_dtype)
+    channels = size[1]
+    rest = [size[0], *size[2:]]
+    count = prod(rest)
+    x_l = x.make_loader()
+    w_l = weight.make_loader() if _given(weight) else None
+    b_l = bias.make_loader() if _given(bias) else None
+
+    def full(c, r):
+        parts = _unflatten_index(r, rest)
+        return [parts[0], c, *parts[1:]]
+
+    mean, m2, _count = ir.WelfordReduction.create(
+        device=device,
+        dtype=acc,
+        inner_fns=(
+            lambda index, rindex: ops.to_dtype(x_l(full(index[0], rindex[0])), acc),
+        ),
+        ranges=[channels],
+        reduction_ranges=[count],
+        reduction_type="welford_reduce",
+    )
+    mean.realize()
+    m2.realize()
+    mean_l = mean.make_loader()
+    m2_l = m2.make_loader()
+
+    rstd = Pointwise.create(
+        device=device,
+        dtype=acc,
+        inner_fn=lambda index: ops.rsqrt(
+            ops.add(
+                ops.truediv(m2_l(index), ops.constant(float(count), acc)),
+                ops.constant(float(eps), acc),
+            )
+        ),
+        ranges=[channels],
+    )
+    rstd.realize()
+    rstd_l = rstd.make_loader()
+
+    def fn(index):
+        c = [index[1]]
+        v = ops.mul(ops.sub(ops.to_dtype(x_l(index), acc), mean_l(c)), rstd_l(c))
+        if w_l is not None:
+            v = ops.mul(v, ops.to_dtype(w_l(c), acc))
+        if b_l is not None:
+            v = ops.add(v, ops.to_dtype(b_l(c), acc))
+        return ops.to_dtype(v, in_dtype)
+
+    out = Pointwise.create(device=device, dtype=in_dtype, inner_fn=fn, ranges=list(size))
+    if has_running:
+        keep = 1.0 - float(momentum)
+        rm_l = running_mean.make_loader()
+        rv_l = running_var.make_loader()
+        stat_dtype = running_mean.get_dtype()
+
+        def moved(old_l, batch):
+            def body(index):
+                old = ops.to_dtype(old_l(index), acc)
+                value = ops.add(
+                    ops.mul(old, ops.constant(keep, acc)),
+                    ops.mul(batch(index), ops.constant(float(momentum), acc)),
+                )
+                return ops.to_dtype(value, stat_dtype)
+
+            return Pointwise.create(
+                device=device, dtype=stat_dtype, inner_fn=body, ranges=[channels]
+            )
+
+        new_mean = moved(rm_l, mean_l)
+        new_var = moved(
+            rv_l,
+            lambda index: ops.truediv(m2_l(index), ops.constant(float(count - 1), acc)),
+        )
+        LOWERINGS["copy_.default"](running_mean, new_mean)
+        LOWERINGS["copy_.default"](running_var, new_var)
+    return out, mean, rstd
+
+
+def _lower_batch_norm_backward_with_stats(
+    grad_out, x, weight, save_mean, save_rstd, eps
+):
+    """Lower training batch norm backward reusing saved ``(mean, rstd)`` without Welford."""
+
+    size = _static_ints(x.get_size())
+    if size is None or len(size) < 2 or 0 in size:
+        return _fallback_batch_norm_backward(
+            grad_out, x, weight, None, None, True, eps
+        )
+    device = x.get_device()
+    in_dtype = x.get_dtype()
+    acc = _accumulation_dtype(in_dtype)
+    channels = size[1]
+    rest = [size[0], *size[2:]]
+    count = prod(rest)
+    inv_count = 1.0 / float(count)
+    g_l = grad_out.make_loader()
+    x_l = x.make_loader()
+    w_l = weight.make_loader() if _given(weight) else None
+    mean_l = save_mean.make_loader()
+    rstd_l = save_rstd.make_loader()
+
+    def full(c, r):
+        parts = _unflatten_index(r, rest)
+        return [parts[0], c, *parts[1:]]
+
+    sum_g_box = Reduction.create(
+        device=device,
+        dst_dtype=acc,
+        src_dtype=acc,
+        inner_fn=lambda index, rindex: ops.to_dtype(g_l(full(index[0], rindex[0])), acc),
+        ranges=[channels],
+        reduction_ranges=[count],
+        reduction_type="sum",
+    )
+    dot_p_box = Reduction.create(
+        device=device,
+        dst_dtype=acc,
+        src_dtype=acc,
+        inner_fn=lambda index, rindex: ops.mul(
+            ops.to_dtype(g_l(full(index[0], rindex[0])), acc),
+            ops.sub(
+                ops.to_dtype(x_l(full(index[0], rindex[0])), acc),
+                ops.to_dtype(mean_l([index[0]]), acc),
+            ),
+        ),
+        ranges=[channels],
+        reduction_ranges=[count],
+        reduction_type="sum",
+    )
+    sum_g_box.realize()
+    dot_p_box.realize()
+    sum_g_l = sum_g_box.make_loader()
+    dot_p_l = dot_p_box.make_loader()
+
+    def grad_input(index):
+        c = [index[1]]
+        g = ops.to_dtype(g_l(index), acc)
+        xm = ops.sub(ops.to_dtype(x_l(index), acc), ops.to_dtype(mean_l(c), acc))
+        rs = ops.to_dtype(rstd_l(c), acc)
+        inv_m = ops.constant(inv_count, acc)
+        grad_mean = ops.mul(sum_g_l(c), inv_m)
+        proj_scale = ops.mul(ops.mul(dot_p_l(c), inv_m), ops.mul(rs, rs))
+        grad_scale = ops.mul(ops.to_dtype(w_l(c), acc), rs) if w_l is not None else rs
+        val = ops.mul(ops.sub(ops.sub(g, ops.mul(xm, proj_scale)), grad_mean), grad_scale)
+        return ops.to_dtype(val, in_dtype)
+
+    gi = Pointwise.create(device=device, dtype=in_dtype, inner_fn=grad_input, ranges=size)
+    param_dtype = weight.get_dtype() if _given(weight) else acc
+    gw = Pointwise.create(
+        device=device,
+        dtype=param_dtype,
+        inner_fn=lambda index: ops.to_dtype(
+            ops.mul(dot_p_l(index), ops.to_dtype(rstd_l(index), acc)),
+            param_dtype,
+        ),
+        ranges=[channels],
+    )
+    if param_dtype == acc:
+        gb = sum_g_box
+    else:
+        gb = Pointwise.create(
+            device=device,
+            dtype=param_dtype,
+            inner_fn=lambda index: ops.to_dtype(sum_g_l(index), param_dtype),
+            ranges=[channels],
+        )
+    return gi, gw, gb
+
+
+LOWERINGS["batch_norm_training_with_stats"] = _lower_batch_norm_training_with_stats
+LOWERINGS["batch_norm_backward_with_stats"] = _lower_batch_norm_backward_with_stats
 
 
 def _adaptive_avg_pool_windows(x, h, w, oh, ow, lead):
@@ -9987,6 +10204,8 @@ for _name, _warn in (
     ("upsample_bicubic2d_backward", False),
     ("upsample_trilinear3d_backward", False),
     ("grid_sampler_2d_backward", False),
+    ("grid_sampler_3d", False),
+    ("grid_sampler_3d_backward", False),
     ("_pdist_backward", False),
     ("max_pool2d_with_indices_backward", False),
     ("max_pool3d_with_indices_backward", False),

@@ -25,6 +25,7 @@ is wrapped by AOTAutograd on its own live tensor boundary.
 from __future__ import annotations
 
 import inspect
+import operator
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -501,6 +502,77 @@ class _CompiledSubgraphStep:
         return self.graph_module(*seg_args)
 
 
+class _InlineGateMismatch(Exception):
+    """Raised when an inline control-flow gate disagrees with the specialization."""
+
+
+_PURE_ALLOC_TARGETS = frozenset(
+    {
+        "zeros",
+        "zeros_like",
+        "ones",
+        "ones_like",
+        "empty",
+        "empty_like",
+        "empty_strided",
+        "full",
+        "full_like",
+        "new_zeros",
+        "new_empty",
+        "new_ones",
+        "new_full",
+        "clone",
+        "cat",
+        "stack",
+        "arange",
+        "linspace",
+    }
+)
+
+
+def _has_external_mutation(
+    graph_module: GraphModule,
+    plan_steps: list[Any],
+) -> bool:
+    """Return True if aborting execution mid-graph could leave observable mutations."""
+
+    for step in plan_steps:
+        if isinstance(step, _EffectPlan):
+            return True
+    for node in graph_module.graph.nodes:
+        if node.op not in ("call_function", "call_method"):
+            continue
+        target = node.target
+        name = (
+            getattr(target, "_opname", None)
+            or getattr(target, "__name__", None)
+            or (target if isinstance(target, str) else "")
+        )
+        if not isinstance(name, str):
+            continue
+        base_name = name.split(".", 1)[0]
+        if base_name == "batch_norm":
+            training = node.args[5] if len(node.args) > 5 else node.kwargs.get("training", False)
+            rm = node.args[3] if len(node.args) > 3 else node.kwargs.get("running_mean", None)
+            rv = node.args[4] if len(node.args) > 4 else node.kwargs.get("running_var", None)
+            if training is not False and (rm is not None or rv is not None):
+                return True
+        if base_name.endswith("_") and not base_name.endswith("__"):
+            if not node.args or not isinstance(node.args[0], Node):
+                return True
+            dst = node.args[0]
+            if dst.op != "call_function":
+                return True
+            dst_name = (
+                getattr(dst.target, "_opname", None)
+                or getattr(dst.target, "__name__", None)
+                or ""
+            )
+            if str(dst_name).split(".", 1)[0] not in _PURE_ALLOC_TARGETS:
+                return True
+    return False
+
+
 class _CompiledBreakStep:
     __slots__ = (
         "node",
@@ -510,6 +582,9 @@ class _CompiledBreakStep:
         "target",
         "args_template",
         "kwargs_template",
+        "flat_args",
+        "no_kwargs",
+        "bound_module",
         "out_slot",
         "free_slots",
         "has_first_call_output",
@@ -536,6 +611,27 @@ class _CompiledBreakStep:
         self.target = node.target
         self.args_template = args_template
         self.kwargs_template = kwargs_template
+        self.no_kwargs = not kwargs_template
+        # Pre-resolve flat arg tuples so common break steps avoid recursive
+        # template traversal and repeated dotted Module.__getattr__ walks.
+        if (
+            isinstance(args_template, tuple)
+            and all(
+                not isinstance(x, (tuple, list, dict, slice))
+                for x in args_template
+            )
+        ):
+            self.flat_args = tuple(
+                _make_fast_attr(root, x.target) if isinstance(x, _AttrRef) else x
+                for x in args_template
+            )
+        else:
+            self.flat_args = None
+        self.bound_module = (
+            _make_fast_attr(root, node.target)
+            if node.op == "call_module" and isinstance(node.target, str)
+            else None
+        )
         self.out_slot = out_slot
         self.free_slots = free_slots
         self.has_first_call_output = has_first_call_output
@@ -568,6 +664,124 @@ class _AttrRef:
 
     def __init__(self, target: str) -> None:
         self.target = target
+
+
+class _FastAttrRef:
+    __slots__ = ("owner", "attr")
+
+    def __init__(self, owner: Any, attr: str) -> None:
+        self.owner = owner
+        self.attr = attr
+
+
+def _make_fast_attr(root: Any, target: str) -> Any:
+    parts = target.split(".")
+    owner = root
+    for part in parts[:-1]:
+        try:
+            owner = getattr(owner, part)
+        except Exception:
+            return _AttrRef(target)
+    return _FastAttrRef(owner, parts[-1])
+
+
+class _MiniCallExpr:
+    __slots__ = ("op", "target", "args_tmpl", "kwargs_tmpl")
+
+    def __init__(self, op: str, target: Any, args_tmpl: Any, kwargs_tmpl: Any) -> None:
+        self.op = op
+        self.target = target
+        self.args_tmpl = args_tmpl
+        self.kwargs_tmpl = kwargs_tmpl
+
+
+_PURE_INLINE_GATE_FUNCS = frozenset(
+    {
+        len,
+        int,
+        float,
+        bool,
+        abs,
+        min,
+        max,
+        getattr,
+        operator.add,
+        operator.sub,
+        operator.mul,
+        operator.floordiv,
+        operator.truediv,
+        operator.mod,
+        operator.neg,
+        operator.pos,
+        operator.eq,
+        operator.ne,
+        operator.lt,
+        operator.le,
+        operator.gt,
+        operator.ge,
+        operator.not_,
+        operator.and_,
+        operator.or_,
+        operator.getitem,
+    }
+)
+
+
+def _is_pure_inline_gate_op(node: Node) -> bool:
+    if node.op == "call_function":
+        if node.target in _PURE_INLINE_GATE_FUNCS:
+            return True
+        name = getattr(node.target, "_opname", None) or getattr(node.target, "__name__", "")
+        return str(name).split(".", 1)[0] in ("sym_size", "sym_stride", "sym_numel")
+    if node.op == "call_method":
+        return node.target in ("size", "dim", "numel", "stride")
+    return False
+
+
+def _eval_inline_expr(tmpl: Any, slots: list[Any], root: Any) -> Any:
+    t = type(tmpl)
+    if t is _SlotRef:
+        return slots[tmpl.slot]
+    if t is _MiniCallExpr:
+        g_args = _eval_inline_expr(tmpl.args_tmpl, slots, root)
+        if tmpl.kwargs_tmpl:
+            g_kwargs = _eval_inline_expr(tmpl.kwargs_tmpl, slots, root)
+            if tmpl.op == "call_function":
+                return tmpl.target(*g_args, **g_kwargs)
+            return getattr(g_args[0], tmpl.target)(*g_args[1:], **g_kwargs)
+        if tmpl.op == "call_function":
+            return tmpl.target(*g_args)
+        return getattr(g_args[0], tmpl.target)(*g_args[1:])
+    if t is _AttrRef:
+        return _fetch_attr(root, tmpl.target)
+    if t is tuple:
+        return tuple(_eval_inline_expr(x, slots, root) for x in tmpl)
+    if t is list:
+        return [_eval_inline_expr(x, slots, root) for x in tmpl]
+    if t is dict:
+        return {k: _eval_inline_expr(v, slots, root) for k, v in tmpl.items()}
+    if t is slice:
+        return slice(
+            _eval_inline_expr(tmpl.start, slots, root),
+            _eval_inline_expr(tmpl.stop, slots, root),
+            _eval_inline_expr(tmpl.step, slots, root),
+        )
+    return tmpl
+
+
+def _resolve_flat_args(flat_args: tuple[Any, ...], slots: list[Any], root: Any) -> list[Any]:
+    out: list[Any] = []
+    for item in flat_args:
+        t = type(item)
+        if t is _SlotRef:
+            out.append(slots[item.slot])
+        elif t is _FastAttrRef:
+            out.append(getattr(item.owner, item.attr))
+        elif t is _AttrRef:
+            out.append(_fetch_attr(root, item.target))
+        else:
+            out.append(item)
+    return out
 
 
 def _templatize(arg: Any, node_to_slot: dict[Node, int]) -> Any:
@@ -651,6 +865,8 @@ class SegmentedGraphRunner:
         output_template: Any,
         root: Any,
         break_reasons: list[str],
+        inline_gates: dict[int, tuple[tuple[Any, ...], ...]] | None = None,
+        inline_gate_verified: bool = False,
     ) -> None:
         self._signature = signature
         self._placeholder_names = placeholder_names
@@ -668,6 +884,41 @@ class SegmentedGraphRunner:
             1 for s in steps if isinstance(s, _CompiledBreakStep)
         )
         self._tensorplay_segmented = True
+        self._inline_gates = inline_gates or {}
+        self._inline_gate_verified = inline_gate_verified
+
+    def _check_inline_gates(
+        self,
+        step_idx: int,
+        slots: list[Any],
+        root: Any,
+    ) -> None:
+        checks = self._inline_gates.get(step_idx)
+        if not checks:
+            return
+        from .tracer import gate_outcome
+
+        for op, target, args_tmpl, kwargs_tmpl, kind, expected in checks:
+            if op is None:
+                val = slots[target]
+            elif op == "call_function":
+                g_args = _eval_inline_expr(args_tmpl, slots, root)
+                if kwargs_tmpl:
+                    g_kwargs = _eval_inline_expr(kwargs_tmpl, slots, root)
+                    val = target(*g_args, **g_kwargs)
+                else:
+                    val = target(*g_args)
+            elif op == "call_method":
+                g_args = _eval_inline_expr(args_tmpl, slots, root)
+                if kwargs_tmpl:
+                    g_kwargs = _eval_inline_expr(kwargs_tmpl, slots, root)
+                    val = getattr(g_args[0], target)(*g_args[1:], **g_kwargs)
+                else:
+                    val = getattr(g_args[0], target)(*g_args[1:])
+            else:
+                raise _InlineGateMismatch()
+            if gate_outcome(kind, val) != expected:
+                raise _InlineGateMismatch()
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         slots: list[Any] = [None] * self._num_slots
@@ -685,7 +936,11 @@ class SegmentedGraphRunner:
             self._first_call = False
 
         root = self._root
-        for step in self._steps:
+        has_inline_gates = bool(self._inline_gates)
+        if has_inline_gates and -1 in self._inline_gates:
+            self._check_inline_gates(-1, slots, root)
+
+        for step_idx, step in enumerate(self._steps):
             if isinstance(step, _CompiledSubgraphStep):
                 seg_args = [slots[i] for i in step.in_slots]
                 res = step.run(seg_args)
@@ -694,6 +949,8 @@ class SegmentedGraphRunner:
                 else:
                     for idx, s in enumerate(step.out_slots):
                         slots[s] = res[idx]
+                if has_inline_gates and step_idx in self._inline_gates:
+                    self._check_inline_gates(step_idx, slots, root)
                 for fs in step.free_slots:
                     slots[fs] = None
             elif isinstance(step, _CompiledBreakStep):
@@ -703,18 +960,43 @@ class SegmentedGraphRunner:
                         step.first_call_output = None
                         step.has_first_call_output = False
                     else:
-                        b_args = _resolve_template(step.args_template, slots, root)
-                        b_kwargs = _resolve_template(step.kwargs_template, slots, root)
-                        if step.op == "call_function":
-                            val = step.target(*b_args, **b_kwargs)
-                        elif step.op == "call_method":
-                            val = getattr(b_args[0], step.target)(*b_args[1:], **b_kwargs)
-                        elif step.op == "call_module":
-                            val = _fetch_attr(root, step.target)(*b_args, **b_kwargs)
+                        if step.flat_args is not None:
+                            b_args = _resolve_flat_args(step.flat_args, slots, root)
                         else:
-                            val = None
+                            b_args = _resolve_template(step.args_template, slots, root)
+                        if step.no_kwargs:
+                            if step.op == "call_function":
+                                val = step.target(*b_args)
+                            elif step.op == "call_method":
+                                val = getattr(b_args[0], step.target)(*b_args[1:])
+                            elif step.op == "call_module":
+                                mod = (
+                                    getattr(step.bound_module.owner, step.bound_module.attr)
+                                    if isinstance(step.bound_module, _FastAttrRef)
+                                    else _fetch_attr(root, step.target)
+                                )
+                                val = mod(*b_args)
+                            else:
+                                val = None
+                        else:
+                            b_kwargs = _resolve_template(step.kwargs_template, slots, root)
+                            if step.op == "call_function":
+                                val = step.target(*b_args, **b_kwargs)
+                            elif step.op == "call_method":
+                                val = getattr(b_args[0], step.target)(*b_args[1:], **b_kwargs)
+                            elif step.op == "call_module":
+                                mod = (
+                                    getattr(step.bound_module.owner, step.bound_module.attr)
+                                    if isinstance(step.bound_module, _FastAttrRef)
+                                    else _fetch_attr(root, step.target)
+                                )
+                                val = mod(*b_args, **b_kwargs)
+                            else:
+                                val = None
                     if step.out_slot >= 0:
                         slots[step.out_slot] = val
+                if has_inline_gates and step_idx in self._inline_gates:
+                    self._check_inline_gates(step_idx, slots, root)
                 for fs in step.free_slots:
                     slots[fs] = None
             else:
@@ -728,6 +1010,8 @@ class SegmentedGraphRunner:
                         action.kwargs_spec, slots, step.node_to_slot
                     )
                     action.target(*a_args, **a_kwargs)
+                if has_inline_gates and step_idx in self._inline_gates:
+                    self._check_inline_gates(step_idx, slots, root)
                 for fs in step.free_slots:
                     slots[fs] = None
 
@@ -777,6 +1061,16 @@ def compile_segmented_graph(
             if step_idx > last_use.get(slot, -1):
                 last_use[slot] = step_idx
 
+    # Map each slot to the step index that defines it (-1 for placeholders).
+    slot_def_step: dict[int, int] = {node_to_slot[ph]: -1 for ph in placeholders}
+    for idx, step in enumerate(plan_steps):
+        if isinstance(step, _SubgraphPlan):
+            for out_n in step.outputs:
+                slot_def_step.setdefault(node_to_slot[out_n], idx)
+        elif isinstance(step, _BreakPlan):
+            if step.node in node_to_slot:
+                slot_def_step.setdefault(node_to_slot[step.node], idx)
+
     for idx, step in enumerate(plan_steps):
         if isinstance(step, (_SubgraphPlan, _BreakPlan, _EffectPlan)):
             for dep in step.inputs:
@@ -784,6 +1078,94 @@ def compile_segmented_graph(
     output_sentinel = len(plan_steps)
     for dep in _direct_node_inputs(output_node):
         mark_use(dep, output_sentinel)
+
+    # Attempt to attach control-flow guard checks inline at the step where each
+    # gate's inputs are already computed, avoiding a full duplicate replay of
+    # the model before execution when the graph has no external mutations.
+    inline_gates_list: dict[int, list[tuple[Any, ...]]] = {}
+    inline_gate_verified = False
+    guard_replay = graph_module.meta.get("guard_replay")
+    if guard_replay is not None and not _has_external_mutation(graph_module, plan_steps):
+        mini_graph = guard_replay.get("graph")
+        gates = guard_replay.get("gates") or ()
+        expected_vals = guard_replay.get("values") or ()
+        symbolic_gates = set(guard_replay.get("symbolic") or ())
+        if mini_graph is not None and len(gates) == len(expected_vals):
+            mini_by_name = {n.name: n for n in mini_graph.nodes}
+            gm_by_name = {n.name: n for n in graph_module.graph.nodes}
+            all_attached = True
+            pending_uses: list[tuple[Node, int]] = []
+            for (g_name, kind), expected in zip(gates, expected_vals):
+                if kind in ("int", "float", "index") and g_name in symbolic_gates:
+                    continue
+                gm_node = gm_by_name.get(g_name)
+                if gm_node is not None and gm_node in node_to_slot:
+                    slot = node_to_slot[gm_node]
+                    def_idx = slot_def_step.get(slot, -1)
+                    inline_gates_list.setdefault(def_idx, []).append(
+                        (None, slot, None, None, kind, expected)
+                    )
+                    pending_uses.append((gm_node, def_idx))
+                    continue
+                mini_node = mini_by_name.get(g_name)
+                if (
+                    mini_node is None
+                    or mini_node.op not in ("call_function", "call_method")
+                ):
+                    all_attached = False
+                    break
+                dep_nodes: list[Node] = []
+                dep_ok = True
+
+                def _map_mini_arg(arg: Any, depth: int = 0) -> Any:
+                    nonlocal dep_ok
+                    if not dep_ok or depth > 8:
+                        dep_ok = False
+                        return arg
+                    if isinstance(arg, Node):
+                        orig_n = gm_by_name.get(arg.name)
+                        if orig_n is not None and orig_n in node_to_slot:
+                            dep_nodes.append(orig_n)
+                            return _SlotRef(node_to_slot[orig_n])
+                        sub_mini = mini_by_name.get(arg.name)
+                        if sub_mini is not None and _is_pure_inline_gate_op(sub_mini):
+                            sub_a = _map_mini_arg(sub_mini.args, depth + 1)
+                            sub_k = _map_mini_arg(sub_mini.kwargs, depth + 1)
+                            if dep_ok:
+                                return _MiniCallExpr(sub_mini.op, sub_mini.target, sub_a, sub_k)
+                        dep_ok = False
+                        return arg
+                    if isinstance(arg, tuple):
+                        return tuple(_map_mini_arg(x, depth) for x in arg)
+                    if isinstance(arg, list):
+                        return [_map_mini_arg(x, depth) for x in arg]
+                    if isinstance(arg, dict):
+                        return {k: _map_mini_arg(v, depth) for k, v in arg.items()}
+                    if isinstance(arg, slice):
+                        return slice(
+                            _map_mini_arg(arg.start, depth),
+                            _map_mini_arg(arg.stop, depth),
+                            _map_mini_arg(arg.step, depth),
+                        )
+                    return arg
+
+                args_tmpl = _map_mini_arg(mini_node.args)
+                kwargs_tmpl = _map_mini_arg(mini_node.kwargs)
+                if not dep_ok or not dep_nodes:
+                    all_attached = False
+                    break
+                check_idx = max(slot_def_step.get(node_to_slot[d], -1) for d in dep_nodes)
+                inline_gates_list.setdefault(check_idx, []).append(
+                    (mini_node.op, mini_node.target, args_tmpl, kwargs_tmpl, kind, expected)
+                )
+                for d in dep_nodes:
+                    pending_uses.append((d, check_idx))
+            if all_attached and inline_gates_list:
+                inline_gate_verified = True
+                for dep_n, u_idx in pending_uses:
+                    mark_use(dep_n, u_idx)
+            else:
+                inline_gates_list.clear()
 
     # Walk plan steps on live example values to compile every pure subgraph
     captured_samples = graph_module.meta.pop("_capture_node_samples", None) or {}
@@ -914,11 +1296,14 @@ def compile_segmented_graph(
         output_template=output_template,
         root=graph_module.root,
         break_reasons=reasons,
+        inline_gates={k: tuple(v) for k, v in inline_gates_list.items()},
+        inline_gate_verified=inline_gate_verified,
     )
 
 
 __all__ = [
     "SegmentedGraphRunner",
+    "_InlineGateMismatch",
     "compile_segmented_graph",
     "graph_break_reasons",
     "has_graph_breaks",

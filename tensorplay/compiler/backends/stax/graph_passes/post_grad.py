@@ -1183,20 +1183,14 @@ def canonicalize_linear_to_mm(graph: Graph) -> bool:
         x_val = x_node.meta.get("val")
         w_val = w_node.meta.get("val")
         out_val = node.meta.get("val")
-        x_shape = _static_positive_shape(x_val)
         w_shape = _static_positive_shape(w_val)
-        out_shape = _static_positive_shape(out_val)
-        if x_shape is None or w_shape is None or out_shape is None:
-            continue
-        if len(x_shape) < 2 or len(w_shape) != 2 or x_shape[-1] != w_shape[1]:
+        if x_val is None or out_val is None or w_shape is None or len(w_shape) != 2:
             continue
         if (
             x_val.dtype not in supported_dtypes
             or w_val.dtype != x_val.dtype
             or out_val.dtype != x_val.dtype
         ):
-            continue
-        if len(x_shape) >= 3 and not _is_contiguous_val(x_val, x_shape):
             continue
         if bias_node is not None:
             b_val = bias_node.meta.get("val")
@@ -1208,6 +1202,42 @@ def canonicalize_linear_to_mm(graph: Graph) -> bool:
                 or b_val.dtype != x_val.dtype
             ):
                 continue
+
+        x_shape = _static_positive_shape(x_val)
+        out_shape = _static_positive_shape(out_val)
+        if x_shape is None or out_shape is None:
+            # Handle 2D symbolic-batch linear(x: [s0, K], w: [N, K]) without reshape.
+            if (
+                len(x_val.shape) == 2
+                and len(out_val.shape) == 2
+                and statically_known_true(sym_eq(x_val.shape[1], w_shape[1]))
+                and statically_known_true(sym_eq(out_val.shape[1], w_shape[0]))
+            ):
+                k = w_shape[1]
+                n = w_shape[0]
+                try:
+                    w_stride = tuple(int(s) for s in w_val.stride())
+                except Exception:
+                    w_stride = _contiguous_strides_tuple(w_shape)
+                wt_stride = (w_stride[1], w_stride[0])
+                with graph.inserting_before(node):
+                    w_t = graph.call_function(tp_ops.transpose.default, (w_node, 0, 1))
+                    w_t.meta["val"] = _meta_with_shape(w_val, (k, n), stride=wt_stride)
+                    if bias_node is None:
+                        mm_node = graph.call_function(tp_ops.mm.default, (x_node, w_t))
+                    else:
+                        mm_node = graph.call_function(
+                            tp_ops.addmm.default, (bias_node, x_node, w_t)
+                        )
+                    mm_node.meta.update(node.meta)
+                node.replace_all_uses_with(mm_node)
+                graph.erase_node(node)
+                changed = True
+            continue
+        if len(x_shape) < 2 or x_shape[-1] != w_shape[1]:
+            continue
+        if len(x_shape) >= 3 and not _is_contiguous_val(x_val, x_shape):
+            continue
 
         rows = 1
         for d in x_shape[:-1]:
@@ -1299,16 +1329,30 @@ def canonicalize_matmul_to_mm(graph: Graph) -> bool:
         lhs_val = lhs.meta.get("val")
         rhs_val = rhs.meta.get("val")
         out_val = node.meta.get("val")
-        lhs_shape = _static_positive_shape(lhs_val)
-        rhs_shape = _static_positive_shape(rhs_val)
-        out_shape = _static_positive_shape(out_val)
-        if lhs_shape is None or rhs_shape is None or out_shape is None:
+        if lhs_val is None or rhs_val is None or out_val is None:
             continue
         if (
             lhs_val.dtype not in supported_dtypes
             or rhs_val.dtype != lhs_val.dtype
             or out_val.dtype != lhs_val.dtype
         ):
+            continue
+        lhs_shape = _static_positive_shape(lhs_val)
+        rhs_shape = _static_positive_shape(rhs_val)
+        out_shape = _static_positive_shape(out_val)
+        if lhs_shape is None or rhs_shape is None or out_shape is None:
+            # 2D matmul is always identical to mm even with symbolic extents.
+            if (
+                len(lhs_val.shape) == 2
+                and len(rhs_val.shape) == 2
+                and len(out_val.shape) == 2
+            ):
+                with graph.inserting_before(node):
+                    mm_node = graph.call_function(tp_ops.mm.default, (lhs, rhs))
+                    mm_node.meta.update(node.meta)
+                node.replace_all_uses_with(mm_node)
+                graph.erase_node(node)
+                changed = True
             continue
         if len(rhs_shape) == 2:
             if len(lhs_shape) == 2:
@@ -1411,36 +1455,71 @@ def canonicalize_matmul_to_mm(graph: Graph) -> bool:
 
 
 def fuse_nd_addmm(graph: Graph) -> bool:
-    """Fuse ``add(inp, reshape(mm(a, b), shape))`` into ``reshape(addmm(inp_2d, a, b), shape)``.
+    """Fuse ``add(inp, reshape(mm(a, b), shape))`` (and scaled variants) into ``addmm``.
 
     Runs after ``fuse_residual_rms_norm`` so residual+RMSNorm still claims its
     single-pass kernel, while remaining residual projections (e.g. FFN down
-    projection ``x + ff @ w_d``) and SwiGLU backward accumulations
-    (``d_up @ w_u.T + d_gate @ w_g.T``) fold the addition into cuBLAS's GEMM
-    epilogue with zero extra HBM pass.
+    projection ``x + ff @ w_d``), scaled adapter sums (``base + lora * scale``),
+    and SwiGLU backward accumulations fold the addition and scalar scaling into
+    cuBLAS's GEMM epilogue with zero extra HBM pass.
     """
 
     if _region_input_device != "cuda":
         return False
+    import math as _math
+
     supported_dtypes = {tp.float16, tp.bfloat16, tp.float32, tp.float64}
     changed = False
 
-    def _unwrap_single_mm_reshape(cand: Node) -> tuple[Node, Node] | None:
+    def _unwrap_scalar_mul(cand: Node) -> tuple[Node, float, Node | None]:
         if (
             cand.op == "call_function"
-            and cand.target in (tp_ops.reshape.default, tp_ops.view.default)
-            and len(cand.args) >= 2
+            and cand.target in (tp_ops.mul.Scalar, tp_ops.mul.Tensor)
+            and len(cand.args) == 2
+            and not cand.kwargs
             and len(cand.users) == 1
-            and isinstance(cand.args[0], Node)
         ):
-            inner = cand.args[0]
+            a0, a1 = cand.args
+            if (
+                isinstance(a0, Node)
+                and isinstance(a1, (int, float))
+                and not isinstance(a1, bool)
+                and _math.isfinite(float(a1))
+            ):
+                return a0, float(a1), cand
+            if (
+                isinstance(a1, Node)
+                and isinstance(a0, (int, float))
+                and not isinstance(a0, bool)
+                and _math.isfinite(float(a0))
+            ):
+                return a1, float(a0), cand
+        return cand, 1.0, None
+
+    def _unwrap_single_mm(cand: Node) -> tuple[Node | None, Node, float, Node | None] | None:
+        base, alpha, mul_node = _unwrap_scalar_mul(cand)
+        if (
+            base.op == "call_function"
+            and base.target is tp_ops.mm.default
+            and len(base.args) == 2
+            and len(base.users) == 1
+        ):
+            return None, base, alpha, mul_node
+        if (
+            base.op == "call_function"
+            and base.target in (tp_ops.reshape.default, tp_ops.view.default)
+            and len(base.args) >= 2
+            and len(base.users) == 1
+            and isinstance(base.args[0], Node)
+        ):
+            inner = base.args[0]
             if (
                 inner.op == "call_function"
                 and inner.target is tp_ops.mm.default
                 and len(inner.args) == 2
                 and len(inner.users) == 1
             ):
-                return cand, inner
+                return base, inner, alpha, mul_node
         return None
 
     for add_node in list(graph.nodes):
@@ -1457,24 +1536,35 @@ def fuse_nd_addmm(graph: Graph) -> bool:
             continue
         out_val = add_node.meta.get("val")
         out_shape = _static_positive_shape(out_val)
-        if out_shape is None or len(out_shape) < 3:
+        if out_shape is None or len(out_shape) < 2:
             continue
         if out_val.dtype not in supported_dtypes:
             continue
 
         # Prefer fusing the later-produced mm into addmm so both operands
         # already dominate add_node without any reordering.
-        pair = _unwrap_single_mm_reshape(rhs)
-        other = lhs
+        pair = _unwrap_single_mm(rhs)
+        other_raw = lhs
         if pair is None:
-            pair = _unwrap_single_mm_reshape(lhs)
-            other = rhs
+            pair = _unwrap_single_mm(lhs)
+            other_raw = rhs
         if pair is None:
             continue
-        reshape_node, mm_node = pair
+        reshape_node, mm_node, alpha_val, alpha_mul_node = pair
+        other, beta_val, beta_mul_node = _unwrap_scalar_mul(other_raw)
+
+        # For 2D shapes, only handle cases with scalar scaling here (plain 2D
+        # add(inp, mm) is already handled by earlier pattern tables).
+        if len(out_shape) == 2 and alpha_mul_node is None and beta_mul_node is None:
+            continue
+
         if get_mutation_region_id(graph, mm_node) != get_mutation_region_id(
             graph, add_node
         ):
+            continue
+        if beta_mul_node is not None and get_mutation_region_id(
+            graph, other
+        ) != get_mutation_region_id(graph, add_node):
             continue
         other_val = other.meta.get("val")
         other_shape = _static_positive_shape(other_val)
@@ -1498,7 +1588,9 @@ def fuse_nd_addmm(graph: Graph) -> bool:
 
         # Reuse an existing 2D source if ``other`` is itself a reshape from [rows, cols].
         reuse_2d = None
-        if (
+        if len(out_shape) == 2:
+            reuse_2d = other
+        elif (
             other.op == "call_function"
             and other.target in (tp_ops.reshape.default, tp_ops.view.default)
             and len(other.args) >= 2
@@ -1512,6 +1604,12 @@ def fuse_nd_addmm(graph: Graph) -> bool:
             ):
                 reuse_2d = other.args[0]
 
+        addmm_kwargs: dict[str, Any] = {}
+        if beta_val != 1.0:
+            addmm_kwargs["beta"] = beta_val
+        if alpha_val != 1.0:
+            addmm_kwargs["alpha"] = alpha_val
+
         with graph.inserting_before(add_node):
             if reuse_2d is not None:
                 inp_2d = reuse_2d
@@ -1521,19 +1619,28 @@ def fuse_nd_addmm(graph: Graph) -> bool:
                 )
                 inp_2d.meta["val"] = _meta_with_shape(other_val, (rows, cols))
             addmm_node = graph.call_function(
-                tp_ops.addmm.default, (inp_2d, mat1, mat2)
+                tp_ops.addmm.default, (inp_2d, mat1, mat2), addmm_kwargs
             )
-            addmm_node.meta["val"] = _meta_with_shape(out_val, (rows, cols))
-            out_nd = graph.call_function(
-                tp_ops.reshape.default, (addmm_node, list(out_shape))
-            )
-            out_nd.meta.update(add_node.meta)
+            if len(out_shape) == 2:
+                addmm_node.meta.update(add_node.meta)
+                out_nd = addmm_node
+            else:
+                addmm_node.meta["val"] = _meta_with_shape(out_val, (rows, cols))
+                out_nd = graph.call_function(
+                    tp_ops.reshape.default, (addmm_node, list(out_shape))
+                )
+                out_nd.meta.update(add_node.meta)
 
         add_node.replace_all_uses_with(out_nd)
         graph.erase_node(add_node)
-        graph.erase_node(reshape_node)
+        if alpha_mul_node is not None:
+            graph.erase_node(alpha_mul_node)
+        if beta_mul_node is not None:
+            graph.erase_node(beta_mul_node)
+        if reshape_node is not None:
+            graph.erase_node(reshape_node)
         graph.erase_node(mm_node)
-        if reuse_2d is not None and not other.users:
+        if reuse_2d is not None and reuse_2d is not other and not other.users:
             graph.erase_node(other)
         changed = True
     return changed
@@ -2172,6 +2279,140 @@ _POST_GRAD_CSE_SKIP = frozenset({
 })
 
 
+def canonicalize_fill_to_full(graph: Graph) -> bool:
+    """Rewrite static ``fill.Scalar(x, v)`` into ``full(shape, v, dtype=..., device=...)``.
+
+    ``fill.Scalar`` ignores ``x``'s contents and only reads its metadata; rewriting
+    to ``full`` lets dead ``empty`` allocations be eliminated and allows post-grad
+    CSE to deduplicate repeated constant fills (such as scalar constants).
+    """
+
+    changed = False
+    for node in list(graph.nodes):
+        if (
+            node.op != "call_function"
+            or node.target is not tp_ops.fill.Scalar
+            or len(node.args) < 2
+            or node.kwargs
+        ):
+            continue
+        val = node.meta.get("val")
+        if val is None or not hasattr(val, "shape"):
+            continue
+        try:
+            shape = [int(s) for s in val.shape]
+        except Exception:
+            continue
+        if any(s < 0 for s in shape):
+            continue
+        fill_val = node.args[1]
+        if not isinstance(fill_val, (int, float, bool)):
+            continue
+        src_node = node.args[0]
+        dev = getattr(val, "device", None)
+        if dev is None or str(getattr(dev, "type", dev)) == "meta":
+            dev = tp.device(_region_input_device) if _region_input_device else None
+        if dev is None:
+            continue
+        with graph.inserting_before(node):
+            full_node = graph.call_function(
+                tp_ops.full.default,
+                (shape, fill_val),
+                {"dtype": val.dtype, "device": dev},
+            )
+            full_node.meta.update(node.meta)
+        node.replace_all_uses_with(full_node)
+        graph.erase_node(node)
+        if (
+            isinstance(src_node, Node)
+            and src_node.op == "call_function"
+            and src_node.target in (tp_ops.empty.default, tp_ops.empty_strided.default)
+            and not src_node.users
+        ):
+            graph.erase_node(src_node)
+        changed = True
+    return changed
+
+
+def cse_constant_full(graph: Graph) -> bool:
+    """Deduplicate pure non-mutated ``full.default`` constant nodes in a graph."""
+
+    import math
+    import struct
+
+    output_node = next(iter(reversed(graph.nodes)), None)
+    output_nodes: set[Node] = set()
+    output_storages: set[Any] = set()
+    if output_node is not None and output_node.op == "output":
+        out_arg = output_node.args[0] if output_node.args else ()
+        outs = out_arg if isinstance(out_arg, (tuple, list)) else (out_arg,)
+        for out in outs:
+            if isinstance(out, Node):
+                output_nodes.add(out)
+                st = get_node_storage(out)
+                if st is not None:
+                    output_storages.add(st)
+
+    seen: dict[Any, Node] = {}
+    changed = False
+    for node in list(graph.nodes):
+        if (
+            node.op != "call_function"
+            or node.target is not tp_ops.full.default
+            or node in output_nodes
+        ):
+            continue
+        st = get_node_storage(node)
+        if st is not None and st in output_storages:
+            continue
+        val = node.meta.get("val")
+        if val is None or not hasattr(val, "shape"):
+            continue
+        try:
+            shape = tuple(int(s) for s in val.shape)
+        except Exception:
+            continue
+        fill_val = node.args[1] if len(node.args) > 1 else None
+        if isinstance(fill_val, bool):
+            val_key: Any = ("bool", fill_val)
+        elif isinstance(fill_val, int):
+            val_key = ("int", fill_val)
+        elif type(fill_val) is float:
+            if math.isnan(fill_val):
+                continue
+            val_key = ("float", struct.pack(">d", fill_val))
+        else:
+            continue
+        mutated = any(
+            u.op == "call_function"
+            and u.args
+            and u.args[0] is node
+            and (
+                str(getattr(u.target, "_opname", None) or getattr(u.target, "__name__", "")).endswith("_")
+                or str(getattr(u.target, "_opname", None) or getattr(u.target, "__name__", "")).startswith("copy_")
+            )
+            for u in node.users
+        )
+        if mutated:
+            continue
+        dev = getattr(val, "device", None)
+        key = (
+            shape,
+            val_key,
+            val.dtype,
+            str(dev) if dev is not None else None,
+            bool(node.meta.get("partitioner_tag") == "is_backward"),
+        )
+        prev = seen.get(key)
+        if prev is None:
+            seen[key] = node
+        else:
+            node.replace_all_uses_with(prev)
+            graph.erase_node(node)
+            changed = True
+    return changed
+
+
 def _post_grad_cse(graph: Graph) -> bool:
     """Eliminate duplicate pure ops introduced by post-grad canonicalizations."""
 
@@ -2246,6 +2487,22 @@ def _post_grad_cse(graph: Graph) -> bool:
         if not ok_k:
             continue
         region = get_mutation_region_id(graph, node)
+        if node.target is tp_ops.full.default:
+            # Pure constant-fill tensors with no in-place mutations are invariant
+            # across mutation regions, allowing identical scalar/constant fills
+            # to deduplicate across in-place ops such as BatchNorm stat updates.
+            mutated = any(
+                u.op == "call_function"
+                and u.args
+                and u.args[0] is node
+                and (
+                    str(getattr(u.target, "_opname", None) or getattr(u.target, "__name__", "")).endswith("_")
+                    or str(getattr(u.target, "_opname", None) or getattr(u.target, "__name__", "")).startswith("copy_")
+                )
+                for u in node.users
+            )
+            if not mutated:
+                region = -1
         key = (node.op, node.target, ka, kk, region)
         prev = seen.get(key)
         if prev is not None:
@@ -2338,7 +2595,10 @@ def post_grad_passes(gm, is_inference: bool, input_device=None) -> None:
         # One name for one shape change: readers behind the fusions and the
         # serialized form both want reshape, not view.
         view_to_reshape(graph)
-        # Deduplicate pure reshape/view/cast ops exposed by canonicalization.
+        # Canonicalize fill.Scalar(empty, v) -> full(shape, v) before CSE so
+        # dead empty allocs vanish and identical constant fills deduplicate.
+        canonicalize_fill_to_full(graph)
+        # Deduplicate pure reshape/view/cast/full ops exposed by canonicalization.
         _post_grad_cse(graph)
         # The rewrites a program asks for by name are registered on first use,
         # so a program that asks for none pays nothing for them.

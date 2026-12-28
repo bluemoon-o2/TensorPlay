@@ -374,6 +374,8 @@ class _Analysis:
         if packet == "bincount":
             if isinstance(val, (list, tuple)) or not _is_tensor(val):
                 raise _Failure("bincount without a traced tensor result")
+            if _proven_bincount_static_length(node) is not None:
+                return False
             symbol = self.mint(node, 0, int(val.shape[0]))
             self.shapes[node] = (symbol,)
             return True
@@ -887,6 +889,116 @@ class _ProbeInt:
         self.symbol = symbol
 
 
+_VALUE_PRESERVING_OPS = frozenset(
+    {
+        "reshape",
+        "view",
+        "_unsafe_view",
+        "flatten",
+        "squeeze",
+        "unsqueeze",
+        "transpose",
+        "permute",
+        "t",
+        "contiguous",
+        "expand",
+        "slice",
+        "select",
+        "narrow",
+        "clone",
+        "detach",
+        "alias",
+        "to",
+        "_to_copy",
+    }
+)
+
+
+def _static_int_dim(shape: Any, dim: int) -> int | None:
+    try:
+        rank = len(shape)
+        axis = dim + rank if dim < 0 else dim
+        if axis < 0 or axis >= rank:
+            return None
+        val = int(shape[axis])
+        return val if val >= 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _proven_nonneg_index_bound(node: Any, depth: int = 0) -> int | None:
+    """Return a static upper bound ``D`` when every element of ``node`` is in ``[0, D)``."""
+
+    if depth > 16 or not hasattr(node, "op") or node.op != "call_function":
+        return None
+    pkt = _packet(node.target)
+    if pkt in _VALUE_PRESERVING_OPS and node.args:
+        src = node.args[0]
+        if hasattr(src, "op"):
+            return _proven_nonneg_index_bound(src, depth + 1)
+        return None
+    if pkt == "getitem" and len(node.args) >= 2 and node.args[1] == 1:
+        prod = node.args[0]
+        if hasattr(prod, "op") and prod.op == "call_function":
+            prod_pkt = _packet(prod.target)
+            if prod_pkt == "topk" and prod.args:
+                src_val = _val(prod.args[0])
+                dim = prod.args[2] if len(prod.args) > 2 else prod.kwargs.get("dim", -1)
+                if _is_tensor(src_val) and isinstance(dim, int):
+                    return _static_int_dim(src_val.shape, dim)
+            if prod_pkt == "sort" and prod.args:
+                src_val = _val(prod.args[0])
+                dim = prod.args[1] if len(prod.args) > 1 else prod.kwargs.get("dim", -1)
+                if _is_tensor(src_val) and isinstance(dim, int):
+                    return _static_int_dim(src_val.shape, dim)
+        return None
+    if pkt in ("argsort", "argmax", "argmin") and node.args:
+        src_val = _val(node.args[0])
+        dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", -1)
+        if _is_tensor(src_val) and isinstance(dim, int):
+            return _static_int_dim(src_val.shape, dim)
+    if pkt == "clamp":
+        lo = node.args[1] if len(node.args) > 1 else node.kwargs.get("min", None)
+        hi = node.args[2] if len(node.args) > 2 else node.kwargs.get("max", None)
+        if (
+            isinstance(lo, int)
+            and not isinstance(lo, bool)
+            and lo >= 0
+            and isinstance(hi, int)
+            and not isinstance(hi, bool)
+            and hi >= lo
+        ):
+            return hi + 1
+    return None
+
+
+def _proven_bincount_static_length(node: Any) -> int | None:
+    """Return static output length ``M`` when ``bincount(x, minlength=M)`` cannot exceed ``M``."""
+
+    if not node.args:
+        return None
+    minlength = (
+        node.args[2]
+        if len(node.args) > 2
+        else node.kwargs.get("minlength", 0)
+    )
+    if not isinstance(minlength, int) or isinstance(minlength, bool) or minlength <= 0:
+        return None
+    val = _val(node)
+    if not _is_tensor(val) or len(val.shape) != 1:
+        return None
+    try:
+        traced_len = int(val.shape[0])
+    except Exception:  # noqa: BLE001
+        return None
+    if traced_len != minlength:
+        return None
+    bound = _proven_nonneg_index_bound(node.args[0])
+    if bound is not None and bound <= minlength:
+        return minlength
+    return None
+
+
 def _has_producers(gm: Any) -> bool:
     for node in gm.graph.nodes:
         if node.op != "call_function":
@@ -901,6 +1013,8 @@ def _has_producers(gm: Any) -> bool:
                 for i in node.args[1] or ()
             ):
                 return True
+        if packet == "bincount" and _proven_bincount_static_length(node) is not None:
+            continue
         if packet in _OTHER_DATA_DEPENDENT:
             return True
     return False

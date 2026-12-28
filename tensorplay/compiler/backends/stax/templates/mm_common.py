@@ -366,12 +366,13 @@ def use_native_matmul(mat1, mat2) -> bool:
         return False
     if len(left) < 2 or len(right) < 2:
         return False
-    m, k = _extent_of(left[-2]), _extent_of(left[-1])
-    k2, n = _extent_of(right[-2]), _extent_of(right[-1])
+    dims = (left[-2], left[-1], right[-2], right[-1])
+    if any(not isinstance(d, (int, sympy.Integer)) for d in dims):
+        return False
+    m, k, k2, n = (int(d) for d in dims)
     if k != k2:
         return False
-    # A very small product is dominated by the launch rather than by the
-    # arithmetic, and the framework's own does not pay for a grid either.
+    # A zero-sized product has nothing to tile, so leave it to the runtime op.
     return m * n * k <= 0
 
 

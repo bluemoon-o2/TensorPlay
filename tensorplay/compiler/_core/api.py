@@ -773,12 +773,24 @@ def compile(
 
         dispatcher.tpx_set_fast(_fast, nargs)
 
+    best_inline_fn: Any = None
+    best_inline_data: Any = None
+    spec_hits: dict[int, int] = {}
+
     @functools.wraps(model)
     def optimized(*args: Any, **kwargs: Any) -> Any:
+        return _optimized_dispatch(args, kwargs, False)
+
+    def _optimized_dispatch(
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        force_full_gate_eval: bool,
+    ) -> Any:
         nonlocal last_quick_key, last_compiled_fn
         nonlocal guard_param_names, gate_evaluator
         nonlocal last_call_fp, last_quick_parts, last_module_state
         nonlocal last_grad_state
+        nonlocal best_inline_fn, best_inline_data
         nonlocal last_certificate_plan, last_certificate_epoch
         nonlocal compile_attempts, specialization_dynamic, dynamic_generalized
         if _capture_disabled.get():
@@ -843,19 +855,34 @@ def compile(
                     dispatcher.tpx_fingerprint_store(*args)
             else:
                 dispatcher.tpx_fingerprint_clear()
+        can_inline_gates = (
+            not force_full_gate_eval
+            and gate_evaluator is not None
+            and cache_enabled
+            and bool(cache)
+            and best_inline_fn is not None
+            and best_inline_data is not None
+            and getattr(best_inline_fn, "_inline_gate_verified", False)
+        )
+        inline_gate_bypass = False
         matched = level == 2
         parts_from_memo = False
         if last_quick_parts is not None and (level == 2 or level == 1):
             input_signature, shape_component, memo_data = last_quick_parts
             if level == 1 and gate_evaluator is not None:
-                # Only what the tensors hold can differ now.
-                data_component = gate_evaluator(args, kwargs)
-                last_quick_parts = (
-                    input_signature,
-                    shape_component,
-                    data_component,
-                )
-                last_call_fp = None
+                if can_inline_gates:
+                    data_component = best_inline_data
+                    parts_from_memo = (best_inline_fn is last_compiled_fn)
+                    inline_gate_bypass = True
+                else:
+                    # Only what the tensors hold can differ now.
+                    data_component = gate_evaluator(args, kwargs)
+                    last_quick_parts = (
+                        input_signature,
+                        shape_component,
+                        data_component,
+                    )
+                    last_call_fp = None
             else:
                 data_component = memo_data
                 parts_from_memo = True
@@ -871,7 +898,11 @@ def compile(
             shape_component = _guard_component(
                 args, kwargs, _quick_value_signature
             )
-            data_component = gate_evaluator(args, kwargs) if gate_evaluator else ()
+            if can_inline_gates:
+                data_component = best_inline_data
+                inline_gate_bypass = True
+            else:
+                data_component = gate_evaluator(args, kwargs) if gate_evaluator else ()
             last_quick_parts = (
                 input_signature,
                 shape_component,
@@ -970,6 +1001,23 @@ def compile(
                     compiled_spec_sigs.clear()
                 store_compiled = cache_enabled
                 if compiled_fn is None:
+                    if inline_gate_bypass and gate_evaluator is not None:
+                        data_component = gate_evaluator(args, kwargs)
+                        inline_gate_bypass = False
+                        last_quick_parts = (
+                            input_signature,
+                            shape_component,
+                            data_component,
+                        )
+                        key = (
+                            _input_signature(args, kwargs, dynamic=specialization_dynamic),
+                            _guard_component(args, kwargs, _value_signature),
+                            data_component,
+                            grad_state,
+                            module_state,
+                        )
+                        compiled_fn = cache.get(key) if cache_enabled else None
+                if compiled_fn is None:
                     variant_count = len(cache) + sum(
                         max(0, len(variants) - 1) for variants in backend_variants.values()
                     )
@@ -1064,6 +1112,9 @@ def compile(
                         last_compiled_fn = None
                         last_call_fp = None
                         last_quick_parts = None
+                        best_inline_fn = None
+                        best_inline_data = None
+                        spec_hits.clear()
                         input_signature = _quick_input_signature(
                             args, kwargs, dynamic=specialization_dynamic
                         )
@@ -1135,8 +1186,18 @@ def compile(
                         last_compiled_fn = None
                         last_call_fp = None
                         last_quick_parts = None
+                        best_inline_fn = None
+                        best_inline_data = None
+                        spec_hits.clear()
                         if gate_evaluator is not None:
                             data_component = gate_evaluator(args, kwargs)
+                        last_quick_parts = (
+                            _quick_input_signature(
+                                args, kwargs, dynamic=specialization_dynamic
+                            ),
+                            _guard_component(args, kwargs, _quick_value_signature),
+                            data_component,
+                        )
                     key = (
                         _input_signature(args, kwargs, dynamic=specialization_dynamic),
                         _guard_component(args, kwargs, _value_signature),
@@ -1213,6 +1274,34 @@ def compile(
                     frame_dispatcher.add_entry(c_guard, compiled_fn)
                     dispatcher.tpx_set_fast(frame_dispatcher, len(args))
                 return result
+        if inline_gate_bypass:
+            from tensorplay.graph.region_splitter import _InlineGateMismatch
+
+            try:
+                res = compiled_fn(*args, **kwargs)
+            except _InlineGateMismatch:
+                last_call_fp = None
+                return _optimized_dispatch(args, kwargs, True)
+            fn_id = id(compiled_fn)
+            hits = spec_hits.get(fn_id, 0) + 1
+            spec_hits[fn_id] = hits
+            if (
+                best_inline_fn is None
+                or hits >= spec_hits.get(id(best_inline_fn), 0)
+            ):
+                best_inline_fn = compiled_fn
+                best_inline_data = data_component
+            return res
+        if gate_evaluator is not None and getattr(compiled_fn, "_inline_gate_verified", False):
+            fn_id = id(compiled_fn)
+            hits = spec_hits.get(fn_id, 0) + 1
+            spec_hits[fn_id] = hits
+            if (
+                best_inline_fn is None
+                or hits >= spec_hits.get(id(best_inline_fn), 0)
+            ):
+                best_inline_fn = compiled_fn
+                best_inline_data = data_component
         return compiled_fn(*args, **kwargs)
 
     from tensorplay._C import _stax as _stax_native
@@ -4040,7 +4129,9 @@ def _make_gate_evaluator(replay: dict[str, Any], target: Any) -> Callable[..., t
             }
         else:
             feeds_src = dict(zip(replay["placeholders"], args_))
-        values = mini._interpret(**feeds_src)
+        values = None
+        with tensorplay.no_grad():
+            values = mini._interpret(**feeds_src)
         outputs = values if isinstance(values, tuple) else (values,)
         # graph.gate() nodes stay symbolic inside the captured graph, so
         # their concrete values never fragment reuse; plain int()/float()

@@ -348,7 +348,7 @@ def get_user_visible_output_strides(g) -> dict:
         output_node_args = output_node.args
 
     for idx, node in enumerate(output_node_args):
-        if idx in output_node.meta["user_visible_output_idxs"]:
+        if hasattr(node, "op") and idx in output_node.meta["user_visible_output_idxs"]:
             ret[node] = output_node.meta["original_output_strides"][idx]
     return ret
 
@@ -3070,7 +3070,7 @@ class GraphLowering(Interpreter):
         if name == "getitem" and args and isinstance(args[0], (list, tuple)):
             # Indexing a result tuple is answered here rather than called out
             # to: a value that is already computed is addressed, not recomputed.
-            return args[0][args[1]]
+            return self._mark_reuse(node, args[0][args[1]])
         if (
             name == "getitem"
             and len(args) == 2
@@ -3159,6 +3159,16 @@ class GraphLowering(Interpreter):
             result = (result,)
 
         for value in result:
+            if isinstance(value, tp.SymInt):
+                maybe = value.maybe_as_int()
+                if maybe is not None:
+                    value = sympy.Integer(maybe)
+                elif hasattr(value, "node") and hasattr(value.node, "expr"):
+                    value = value.node.expr
+                elif hasattr(value, "expr"):
+                    value = value.expr
+                else:
+                    value = sympy.sympify(str(value))
             # What an output is allowed to be.  A value is somewhere memory
             # can be given, something already known without computing it, or a
             # shape; anything else is a node type this walk cannot account

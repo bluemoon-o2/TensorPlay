@@ -1536,6 +1536,124 @@ def fuse_cross_entropy_joint(
     return count
 
 
+def fuse_batch_norm_stats_joint(
+    graph: tp.graph.Graph,
+    input_device: tp.device | None = None,
+) -> int:
+    """Share forward BatchNorm ``(mean, rstd)`` stats with ``batch_norm_backward``.
+
+    Runs on the joint graph before min-cut partitioning so training BatchNorm
+    runs one Welford reduction in forward and saves only two 1D ``[C]`` stat
+    vectors across the cut instead of re-running Welford over full activations
+    in backward.
+    """
+
+    from ..op_lowerings import (
+        batch_norm_backward_with_stats,
+        batch_norm_training_with_stats,
+    )
+
+    nodes_list = list(graph.nodes)
+    order = {n: i for i, n in enumerate(nodes_list)}
+
+    # Collect training batch_norm_backward nodes indexed by (x_node, weight_node).
+    bwd_by_key: dict[tuple[Node, Any], list[Node]] = {}
+    for n in nodes_list:
+        if (
+            n.op == "call_function"
+            and n.target is tp_ops.batch_norm_backward.default
+            and len(n.args) >= 7
+            and n.args[5] is True
+            and isinstance(n.args[1], Node)
+        ):
+            bwd_by_key.setdefault((n.args[1], n.args[2]), []).append(n)
+
+    if not bwd_by_key:
+        return 0
+
+    def _has_inplace_user(n: Node) -> bool:
+        for u in n.users:
+            if u.op != "call_function":
+                continue
+            name = getattr(u.target, "_opname", None) or getattr(u.target, "__name__", "")
+            if str(name).endswith("_") or str(name).startswith("copy_"):
+                if u.args and u.args[0] is n:
+                    return True
+        return False
+
+    count = 0
+    used_bwd: set[Node] = set()
+    for bn_node in nodes_list:
+        if (
+            bn_node.op != "call_function"
+            or bn_node.target is not tp_ops.batch_norm.default
+            or len(bn_node.args) < 8
+        ):
+            continue
+        x_node, w_node, b_node, rm_node, rv_node, training, momentum, eps = bn_node.args[:8]
+        if training is not True or not isinstance(x_node, Node):
+            continue
+        cands = [
+            b for b in bwd_by_key.get((x_node, w_node), ())
+            if b not in used_bwd
+            and order[b] > order[bn_node]
+            and float(b.args[6]) == float(eps)
+        ]
+        if not cands:
+            continue
+        x_val = x_node.meta.get("val")
+        bn_val = bn_node.meta.get("val")
+        if x_val is None or bn_val is None or not hasattr(x_val, "shape"):
+            continue
+        try:
+            shape = tuple(int(s) for s in x_val.shape)
+        except Exception:
+            continue
+        if len(shape) < 2 or any(s <= 0 for s in shape):
+            continue
+        has_running = rm_node is not None and rv_node is not None
+        batch_count = math.prod([shape[0], *shape[2:]])
+        if has_running and (momentum is None or batch_count <= 1):
+            continue
+        if _has_inplace_user(x_node):
+            continue
+
+        channels = shape[1]
+        acc_dtype = tp.float32 if x_val.dtype in (tp.float16, tp.bfloat16) else x_val.dtype
+        stat_meta = _make_tensor_meta(x_val, (channels,), acc_dtype)
+
+        with graph.inserting_before(bn_node):
+            bn_stats = graph.call_function(
+                batch_norm_training_with_stats,
+                (x_node, w_node, b_node, rm_node, rv_node, momentum, eps),
+            )
+            bn_stats.meta["val"] = (bn_val, stat_meta, stat_meta)
+            out_get = graph.call_function(operator.getitem, (bn_stats, 0))
+            out_get.meta.update(bn_node.meta)
+            mean_get = graph.call_function(operator.getitem, (bn_stats, 1))
+            mean_get.meta["val"] = stat_meta
+            rstd_get = graph.call_function(operator.getitem, (bn_stats, 2))
+            rstd_get.meta["val"] = stat_meta
+
+        bn_node.replace_all_uses_with(out_get)
+        graph.erase_node(bn_node)
+
+        for bwd_node in cands:
+            used_bwd.add(bwd_node)
+            with graph.inserting_before(bwd_node):
+                bwd_new = graph.call_function(
+                    batch_norm_backward_with_stats,
+                    (bwd_node.args[0], x_node, w_node, mean_get, rstd_get, eps),
+                )
+                bwd_new.meta.update(bwd_node.meta)
+                bwd_new.meta["is_backward"] = True
+            bwd_node.replace_all_uses_with(bwd_new)
+            graph.erase_node(bwd_node)
+        count += 1
+
+    return count
+
+
 def joint_graph_passes(
     graph: GraphModule,
     input_device: tp.device | None = None,
@@ -1563,9 +1681,15 @@ def joint_graph_passes(
         )
         count += 1
 
-    from .post_grad import remove_noop_ops
+    from .post_grad import canonicalize_fill_to_full, cse_constant_full, remove_noop_ops
 
     GraphTransformObserver(graph, "remove_noop_ops").apply_graph_pass(remove_noop_ops)
+    count += GraphTransformObserver(
+        graph, "canonicalize_fill_to_full"
+    ).apply_graph_pass(canonicalize_fill_to_full)
+    count += GraphTransformObserver(
+        graph, "cse_constant_full"
+    ).apply_graph_pass(cse_constant_full)
     count += GraphTransformObserver(
         graph, "lower_permute_backward_to_permute"
     ).apply_graph_pass(lower_permute_backward_to_permute)
@@ -1576,6 +1700,11 @@ def joint_graph_passes(
         graph, "fuse_cross_entropy_joint"
     ).apply_graph_pass(
         functools.partial(fuse_cross_entropy_joint, input_device=input_device)
+    )
+    count += GraphTransformObserver(
+        graph, "fuse_batch_norm_stats_joint"
+    ).apply_graph_pass(
+        functools.partial(fuse_batch_norm_stats_joint, input_device=input_device)
     )
     count += GraphTransformObserver(
         graph, "decompose_fp32_sdpa_joint"

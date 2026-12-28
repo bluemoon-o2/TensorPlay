@@ -31,11 +31,11 @@ from tensorplay.graph.experimental.sympy_functions import (
     Min,
     ModularIndexing,
     ValueRanges,
+    Where,
 )
 from tensorplay.primitives.common import dtype_to_type, is_integer_dtype
 
 from .codegen.index_expr import Expr as IndexExpr
-from .codegen.index_expr import Where
 
 from .loops import V
 from .ops_handler import DefaultHandler

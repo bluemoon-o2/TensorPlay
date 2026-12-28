@@ -513,7 +513,7 @@ def _trace_forward(
         with mode_type(tracer, decompositions):
             out = fn(*trace_args)
     flat_out, out_plan = flatten_output(out)
-    tracer.graph.output(tuple(tracer.map_value(v) for v in flat_out))
+    tracer.graph.output(tuple(tracer.map_operands(v) for v in flat_out))
     tracer.graph.eliminate_dead_code()
     tracer._tracked.clear()
     return GraphModule(tracer.root, tracer.graph), out_plan, flat_out
@@ -587,7 +587,7 @@ def _trace_joint(
             # the very value it was given (a cast to the type it already has)
             # makes the backward's node the one that value stands for, and a
             # forward result read after that would name a backward node.
-            fwd_values = [tracer.map_value(v) for v in flat_out]
+            fwd_values = [tracer.map_operands(v) for v in flat_out]
             user_count = len(flat_out) - max(0, int(extra_output_count))
             diff_outputs = [
                 o for o in flat_out[:user_count]
@@ -1183,12 +1183,12 @@ def aot_function(
             # forward called without a following backward would retain every
             # saved activation forever.  The engine zero-fills a missing
             # gradient from this metadata instead.
-            ctx.diff_output_metas = tuple(
-                None
-                if not (diff and (type(out) is _TENSOR_CLS or isinstance(out, _TENSOR_CLS)))
-                else (out.shape, out.dtype, out.device)
+            ctx._tensor_diff_pairs = tuple(
+                (diff, (out.shape, out.dtype, out.device) if diff else None)
                 for out, diff in zip(user, diff_out_mask)
+                if (type(out) is _TENSOR_CLS or isinstance(out, _TENSOR_CLS))
             )
+            ctx._all_user_tensors = len(ctx._tensor_diff_pairs) == len(user)
             if not all_diff_outs:
                 non_diff = [
                     out
@@ -1201,13 +1201,13 @@ def aot_function(
 
         @staticmethod
         def backward(ctx, *grad_outputs):
-            if all_diff_outs and None not in grad_outputs:
+            if all_diff_outs and ctx._all_user_tensors and None not in grad_outputs:
                 diff_grads = grad_outputs
             else:
                 diff_grads = [
                     tensorplay.zeros(meta[0], dtype=meta[1], device=meta[2]) if g is None else g
-                    for g, diff, meta in zip(
-                        grad_outputs, diff_out_mask, ctx.diff_output_metas
+                    for g, (diff, meta) in zip(
+                        grad_outputs, ctx._tensor_diff_pairs
                     )
                     if diff
                 ]
