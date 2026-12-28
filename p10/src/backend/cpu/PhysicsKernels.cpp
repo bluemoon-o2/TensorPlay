@@ -18,6 +18,9 @@
 #include <optional>
 #include <tuple>
 #include <vector>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 namespace tensorplay {
 namespace cpu {
@@ -98,6 +101,77 @@ inline int64_t load_index(const void* data, DType dtype, int64_t idx) {
   TP_THROW(TypeError, "target index tensor must be int32 or int64");
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+inline bool physics_avx2_ok() {
+  static const bool ok =
+      __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  return ok;
+}
+
+__attribute__((target("avx2,fma")))
+void physics_fmadd_row_f32_avx2(float* __restrict__ dst,
+                                const float* __restrict__ src,
+                                float scale, int64_t D) {
+  const __m256 vs = _mm256_set1_ps(scale);
+  int64_t d = 0;
+  for (; d + 16 <= D; d += 16) {
+    _mm256_storeu_ps(
+        dst + d,
+        _mm256_fmadd_ps(vs, _mm256_loadu_ps(src + d), _mm256_loadu_ps(dst + d)));
+    _mm256_storeu_ps(
+        dst + d + 8,
+        _mm256_fmadd_ps(vs, _mm256_loadu_ps(src + d + 8),
+                        _mm256_loadu_ps(dst + d + 8)));
+  }
+  for (; d + 8 <= D; d += 8) {
+    _mm256_storeu_ps(
+        dst + d,
+        _mm256_fmadd_ps(vs, _mm256_loadu_ps(src + d), _mm256_loadu_ps(dst + d)));
+  }
+  for (; d < D; ++d) {
+    dst[d] += scale * src[d];
+  }
+}
+
+__attribute__((target("avx2,fma")))
+float physics_bwd_row_f32_avx2(float* __restrict__ gf_row,
+                               const float* __restrict__ f_row,
+                               const float* __restrict__ gn_row,
+                               float wm, int64_t D) {
+  const __m256 vw = _mm256_set1_ps(wm);
+  __m256 vdot0 = _mm256_setzero_ps();
+  __m256 vdot1 = _mm256_setzero_ps();
+  int64_t d = 0;
+  for (; d + 16 <= D; d += 16) {
+    const __m256 vg0 = _mm256_loadu_ps(gn_row + d);
+    const __m256 vg1 = _mm256_loadu_ps(gn_row + d + 8);
+    _mm256_storeu_ps(gf_row + d,
+                     _mm256_fmadd_ps(vw, vg0, _mm256_loadu_ps(gf_row + d)));
+    _mm256_storeu_ps(gf_row + d + 8,
+                     _mm256_fmadd_ps(vw, vg1, _mm256_loadu_ps(gf_row + d + 8)));
+    vdot0 = _mm256_fmadd_ps(_mm256_loadu_ps(f_row + d), vg0, vdot0);
+    vdot1 = _mm256_fmadd_ps(_mm256_loadu_ps(f_row + d + 8), vg1, vdot1);
+  }
+  vdot0 = _mm256_add_ps(vdot0, vdot1);
+  for (; d + 8 <= D; d += 8) {
+    const __m256 vg = _mm256_loadu_ps(gn_row + d);
+    _mm256_storeu_ps(gf_row + d,
+                     _mm256_fmadd_ps(vw, vg, _mm256_loadu_ps(gf_row + d)));
+    vdot0 = _mm256_fmadd_ps(_mm256_loadu_ps(f_row + d), vg, vdot0);
+  }
+  alignas(32) float buf[8];
+  _mm256_store_ps(buf, vdot0);
+  float dot = buf[0] + buf[1] + buf[2] + buf[3] +
+              buf[4] + buf[5] + buf[6] + buf[7];
+  for (; d < D; ++d) {
+    const float g = gn_row[d];
+    gf_row[d] += wm * g;
+    dot += f_row[d] * g;
+  }
+  return dot;
+}
+#endif
+
 }  // namespace
 
 std::tuple<Tensor, Tensor> physics_slice_aggregate_cpu(
@@ -143,6 +217,63 @@ std::tuple<Tensor, Tensor> physics_slice_aggregate_cpu(
   void* den_ptr = den.data_ptr();
 
   const int64_t BH = B * H;
+  if (f_dt == DType::Float32 && l_dt == DType::Float32 &&
+      out_dtype == DType::Float32 &&
+      (!mask_c.has_value() || m_dt == DType::Float32)) {
+    const float* f_f32 = static_cast<const float*>(feat_ptr);
+    const float* l_f32 = static_cast<const float*>(logit_ptr);
+    const float* m_f32 = static_cast<const float*>(mask_ptr);
+    float* num_f32 = static_cast<float*>(num_ptr);
+    float* den_f32 = static_cast<float*>(den_ptr);
+    const float inv_t = static_cast<float>(inv_temp);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool use_avx2 = physics_avx2_ok() && D >= 8;
+#else
+    const bool use_avx2 = false;
+#endif
+    parallel::internal::invoke_parallel(0, BH, 1, [&](int64_t begin, int64_t end) {
+      std::vector<float> weights(static_cast<size_t>(M));
+      for (int64_t bh = begin; bh < end; ++bh) {
+        const int64_t b = bh / H;
+        float* num_bh = num_f32 + bh * M * D;
+        float* den_bh = den_f32 + bh * M;
+        for (int64_t n = 0; n < N; ++n) {
+          const float pm = m_f32 ? m_f32[b * N + n] : 1.0f;
+          if (pm == 0.0f) continue;
+          const float* l_row = l_f32 + (bh * N + n) * M;
+          float peak = -std::numeric_limits<float>::infinity();
+          for (int64_t m = 0; m < M; ++m) {
+            const float v = l_row[m] * inv_t;
+            if (v > peak) peak = v;
+          }
+          float sum_exp = 0.0f;
+          for (int64_t m = 0; m < M; ++m) {
+            const float e = std::exp(l_row[m] * inv_t - peak);
+            weights[static_cast<size_t>(m)] = e;
+            sum_exp += e;
+          }
+          const float inv_sum = pm / std::max(sum_exp, 1e-20f);
+          const float* f_row = f_f32 + (bh * N + n) * D;
+          for (int64_t m = 0; m < M; ++m) {
+            const float w = weights[static_cast<size_t>(m)] * inv_sum;
+            den_bh[m] += w;
+            float* num_row = num_bh + m * D;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (use_avx2) {
+              physics_fmadd_row_f32_avx2(num_row, f_row, w, D);
+              continue;
+            }
+#endif
+            for (int64_t d = 0; d < D; ++d) {
+              num_row[d] += w * f_row[d];
+            }
+          }
+        }
+      }
+    });
+    return std::make_tuple(num, den);
+  }
+
   parallel::internal::invoke_parallel(0, BH, 1, [&](int64_t begin, int64_t end) {
     std::vector<double> weights(static_cast<size_t>(M));
     std::vector<double> acc_num(static_cast<size_t>(M * D));
@@ -234,6 +365,86 @@ std::tuple<Tensor, Tensor> physics_slice_aggregate_backward_cpu(
   const DType m_dt = mask_c.has_value() ? mask_c->dtype() : DType::Float32;
 
   const int64_t BH = B * H;
+  if (gn_dt == DType::Float32 && gd_dt == DType::Float32 &&
+      f_dt == DType::Float32 && l_dt == DType::Float32 &&
+      (!mask_c.has_value() || m_dt == DType::Float32)) {
+    const float* gn_f32 = static_cast<const float*>(gn_ptr);
+    const float* gd_f32 = static_cast<const float*>(gd_ptr);
+    const float* f_f32 = static_cast<const float*>(f_ptr);
+    const float* l_f32 = static_cast<const float*>(l_ptr);
+    const float* m_f32 = static_cast<const float*>(m_ptr);
+    float* gf_f32 = static_cast<float*>(gf_ptr);
+    float* gl_f32 = static_cast<float*>(gl_ptr);
+    const float inv_t = static_cast<float>(inv_temp);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool use_avx2 = physics_avx2_ok() && D >= 8;
+#else
+    const bool use_avx2 = false;
+#endif
+    parallel::internal::invoke_parallel(0, BH, 1, [&](int64_t begin, int64_t end) {
+      std::vector<float> probs(static_cast<size_t>(M));
+      std::vector<float> gp(static_cast<size_t>(M));
+      for (int64_t bh = begin; bh < end; ++bh) {
+        const int64_t b = bh / H;
+        const float* gn_bh = gn_f32 + bh * M * D;
+        const float* gd_bh = gd_f32 + bh * M;
+        for (int64_t n = 0; n < N; ++n) {
+          const float pm = m_f32 ? m_f32[b * N + n] : 1.0f;
+          if (pm == 0.0f) continue;
+          const float* l_row = l_f32 + (bh * N + n) * M;
+          const float* f_row = f_f32 + (bh * N + n) * D;
+          float* gf_row = gf_f32 + (bh * N + n) * D;
+          float* gl_row = gl_f32 + (bh * N + n) * M;
+
+          float peak = -std::numeric_limits<float>::infinity();
+          for (int64_t m = 0; m < M; ++m) {
+            const float v = l_row[m] * inv_t;
+            if (v > peak) peak = v;
+          }
+          float sum_exp = 0.0f;
+          for (int64_t m = 0; m < M; ++m) {
+            const float e = std::exp(l_row[m] * inv_t - peak);
+            probs[static_cast<size_t>(m)] = e;
+            sum_exp += e;
+          }
+          const float inv_sum = 1.0f / std::max(sum_exp, 1e-20f);
+          for (int64_t m = 0; m < M; ++m) {
+            probs[static_cast<size_t>(m)] *= inv_sum;
+          }
+
+          float dot_gp = 0.0f;
+          for (int64_t m = 0; m < M; ++m) {
+            const float p = probs[static_cast<size_t>(m)];
+            const float wm = p * pm;
+            const float* gn_row = gn_bh + m * D;
+            float dot = 0.0f;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (use_avx2) {
+              dot = physics_bwd_row_f32_avx2(gf_row, f_row, gn_row, wm, D);
+            } else
+#endif
+            {
+              for (int64_t d = 0; d < D; ++d) {
+                const float g = gn_row[d];
+                gf_row[d] += wm * g;
+                dot += f_row[d] * g;
+              }
+            }
+            const float g_pm = (gd_bh[m] + dot) * pm;
+            gp[static_cast<size_t>(m)] = g_pm;
+            dot_gp += p * g_pm;
+          }
+          for (int64_t m = 0; m < M; ++m) {
+            gl_row[m] =
+                probs[static_cast<size_t>(m)] *
+                (gp[static_cast<size_t>(m)] - dot_gp) * inv_t;
+          }
+        }
+      }
+    });
+    return std::make_tuple(g_feat, g_logits);
+  }
+
   parallel::internal::invoke_parallel(0, BH, 1, [&](int64_t begin, int64_t end) {
     std::vector<double> probs(static_cast<size_t>(M));
     std::vector<double> gp(static_cast<size_t>(M));

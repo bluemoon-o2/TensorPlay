@@ -170,11 +170,15 @@ def physics_deslice(
         if (fp32_weights and slice_logits.dtype in (tp.float16, tp.bfloat16))
         else slice_logits
     )
-    weights = tp.softmax(logits_work * inv_temp, dim=-1)
+    scaled_logits = logits_work if inv_temp == 1.0 else logits_work * inv_temp
+    weights = tp.softmax(scaled_logits, dim=-1)
     if point_mask is not None:
-        pm = point_mask.to(device=weights.device, dtype=weights.dtype).unsqueeze(1).unsqueeze(-1)
-        weights = weights * pm
-    return tp.matmul(weights.to(orig_dtype), slice_tokens)
+        pm = point_mask
+        if pm.device != weights.device or pm.dtype != weights.dtype:
+            pm = pm.to(device=weights.device, dtype=weights.dtype)
+        weights = weights * pm.unsqueeze(1).unsqueeze(-1)
+    weights_out = weights if weights.dtype == orig_dtype else weights.to(orig_dtype)
+    return tp.matmul(weights_out, slice_tokens)
 
 
 def physics_attention(
@@ -203,28 +207,67 @@ def physics_attention(
     """
     from tensorplay.nn import functional as F
 
-    slice_tokens, _ = physics_slice_aggregate(
-        features,
-        slice_logits,
-        temperature=temperature,
-        eps=eps,
-        point_mask=point_mask,
-        fp32_reduce=fp32_reduce,
-        domain_group=domain_group,
-    )
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be positive, got {temperature}")
+
+    if fp32_reduce and _native_slice_eligible(features, slice_logits):
+        slice_tokens, _ = physics_slice_aggregate(
+            features,
+            slice_logits,
+            temperature=temperature,
+            eps=eps,
+            point_mask=point_mask,
+            fp32_reduce=fp32_reduce,
+            domain_group=domain_group,
+        )
+        q = F.linear(slice_tokens, q_weight, q_bias)
+        k = F.linear(slice_tokens, k_weight, k_bias)
+        v = F.linear(slice_tokens, v_weight, v_bias)
+        attended = F.scaled_dot_product_attention(
+            q, k, v, is_causal=False, dropout_p=dropout_p
+        )
+        return physics_deslice(
+            attended,
+            slice_logits,
+            temperature=temperature,
+            point_mask=point_mask,
+            fp32_weights=fp32_reduce,
+        )
+
+    # When slice weights are materialized (e.g. graph capture or non-native path),
+    # compute softmax(slice_logits / temperature) * point_mask once and reuse it
+    # for both slice aggregation and deslicing.
+    orig_dtype = features.dtype
+    inv_temp = 1.0 / float(temperature)
+    promote = fp32_reduce and orig_dtype in (tp.float16, tp.bfloat16)
+    logits_work = slice_logits.float() if (promote and slice_logits.dtype != tp.float32) else slice_logits
+    feat_work = features.float() if (promote and features.dtype != tp.float32) else features
+    scaled_logits = logits_work if inv_temp == 1.0 else logits_work * inv_temp
+    weights = tp.softmax(scaled_logits, dim=-1)
+    if point_mask is not None:
+        pm = point_mask
+        if pm.device != weights.device or pm.dtype != weights.dtype:
+            pm = pm.to(device=weights.device, dtype=weights.dtype)
+        weights = weights * pm.unsqueeze(1).unsqueeze(-1)
+    slice_num = tp.matmul(weights.transpose(-2, -1), feat_work)
+    slice_den = weights.sum(dim=-2, keepdim=False).unsqueeze(-1)
+    if domain_group is not None:
+        from tensorplay.nn.parallel.domain_parallel import domain_parallel_reduce_slices
+
+        slice_num, slice_den = domain_parallel_reduce_slices(
+            slice_num, slice_den, group=domain_group, fp32_reduce=fp32_reduce
+        )
+    slice_tokens = slice_num / (slice_den + float(eps))
+    if slice_tokens.dtype != orig_dtype:
+        slice_tokens = slice_tokens.to(orig_dtype)
     q = F.linear(slice_tokens, q_weight, q_bias)
     k = F.linear(slice_tokens, k_weight, k_bias)
     v = F.linear(slice_tokens, v_weight, v_bias)
     attended = F.scaled_dot_product_attention(
         q, k, v, is_causal=False, dropout_p=dropout_p
     )
-    return physics_deslice(
-        attended,
-        slice_logits,
-        temperature=temperature,
-        point_mask=point_mask,
-        fp32_weights=fp32_reduce,
-    )
+    weights_out = weights if weights.dtype == orig_dtype else weights.to(orig_dtype)
+    return tp.matmul(weights_out, attended)
 
 
 def _pairwise_sq_dist(q_chunk: tp.Tensor, support: tp.Tensor) -> tp.Tensor:
