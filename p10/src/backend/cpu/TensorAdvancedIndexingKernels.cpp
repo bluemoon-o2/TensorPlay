@@ -176,6 +176,75 @@ Tensor index_cpu(const Tensor& self,
         }
     }
 
+    // Fast path for a single 1-D integer index along dim 0 on a contiguous tensor.
+    if (self.dim() >= 1 && self.is_contiguous() && self.numel() > 0 &&
+        indices.size() >= 1 && indices[0].has_value() && indices[0]->defined()) {
+        bool only_dim0 = true;
+        for (size_t i = 1; i < indices.size(); ++i) {
+            if (indices[i].has_value() && indices[i]->defined()) {
+                only_dim0 = false;
+                break;
+            }
+        }
+        const Tensor& idx = *indices[0];
+        if (only_dim0 && idx.dim() == 1 &&
+            (idx.dtype() == DType::Int64 || idx.dtype() == DType::Int32)) {
+            const int64_t n_idx = idx.size(0);
+            std::vector<int64_t> out_shape =
+                static_cast<std::vector<int64_t>>(self.shape());
+            out_shape[0] = n_idx;
+            Tensor out = Tensor::empty(out_shape, self.dtype(), self.device());
+            if (n_idx == 0) return out;
+            const int64_t dim_size = self.size(0);
+            const int64_t idx_stride = idx.stride(0);
+            std::vector<int64_t> norm_idx(static_cast<size_t>(n_idx));
+            if (idx.dtype() == DType::Int64) {
+                const int64_t* ip = idx.data_ptr<int64_t>();
+                for (int64_t k = 0; k < n_idx; ++k) {
+                    int64_t v = ip[k * idx_stride];
+                    if (v < 0) v += dim_size;
+                    TP_CHECK_INDEX(v >= 0 && v < dim_size,
+                                   "index ", ip[k * idx_stride],
+                                   " is out of bounds for dimension 0 with size ",
+                                   dim_size);
+                    norm_idx[static_cast<size_t>(k)] = v;
+                }
+            } else {
+                const int32_t* ip = idx.data_ptr<int32_t>();
+                for (int64_t k = 0; k < n_idx; ++k) {
+                    int64_t v = static_cast<int64_t>(ip[k * idx_stride]);
+                    if (v < 0) v += dim_size;
+                    TP_CHECK_INDEX(v >= 0 && v < dim_size,
+                                   "index ", ip[k * idx_stride],
+                                   " is out of bounds for dimension 0 with size ",
+                                   dim_size);
+                    norm_idx[static_cast<size_t>(k)] = v;
+                }
+            }
+            const int64_t inner = (self.dim() == 1) ? 1 : self.stride(0);
+            const size_t row_bytes = static_cast<size_t>(inner) * self.itemsize();
+            const char* src = static_cast<const char*>(self.data_ptr());
+            char* dst = static_cast<char*>(out.data_ptr());
+            const int64_t* nip = norm_idx.data();
+            auto copy_rows = [&](int64_t begin, int64_t end) {
+                for (int64_t k = begin; k < end; ++k) {
+                    std::memcpy(dst + static_cast<size_t>(k) * row_bytes,
+                                src + static_cast<size_t>(nip[k]) * row_bytes,
+                                row_bytes);
+                }
+            };
+            const int64_t total_bytes = n_idx * static_cast<int64_t>(row_bytes);
+            if (total_bytes >= 262144 && n_idx >= 64) {
+                const int64_t grain = std::max<int64_t>(
+                    1, 32768 / std::max<int64_t>(1, static_cast<int64_t>(row_bytes)));
+                parallel::parallel_for(0, n_idx, grain, copy_rows);
+            } else {
+                copy_rows(0, n_idx);
+            }
+            return out;
+        }
+    }
+
     indexing::native::AdvancedIndex info(self, indices);
     Tensor output;
     TensorIteratorConfig config;
@@ -203,6 +272,214 @@ Tensor index_cpu(const Tensor& self,
     return iter.output();
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma")))
+void add_row_f32_avx2(float* __restrict__ dst, const float* __restrict__ src,
+                      int64_t len) {
+    int64_t c = 0;
+    for (; c + 16 <= len; c += 16) {
+        _mm256_storeu_ps(
+            dst + c, _mm256_add_ps(_mm256_loadu_ps(dst + c), _mm256_loadu_ps(src + c)));
+        _mm256_storeu_ps(
+            dst + c + 8,
+            _mm256_add_ps(_mm256_loadu_ps(dst + c + 8), _mm256_loadu_ps(src + c + 8)));
+    }
+    for (; c + 8 <= len; c += 8) {
+        _mm256_storeu_ps(
+            dst + c, _mm256_add_ps(_mm256_loadu_ps(dst + c), _mm256_loadu_ps(src + c)));
+    }
+    for (; c < len; ++c) dst[c] += src[c];
+}
+
+inline bool idx_avx2_ok() {
+    static const bool ok =
+        __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    return ok;
+}
+#endif
+
+inline bool is_single_dim0_int_index(
+    const std::vector<std::optional<Tensor>>& indices) {
+    if (indices.empty() || !indices[0].has_value() || !indices[0]->defined()) {
+        return false;
+    }
+    for (size_t i = 1; i < indices.size(); ++i) {
+        if (indices[i].has_value() && indices[i]->defined()) return false;
+    }
+    const Tensor& idx = *indices[0];
+    return idx.dim() == 1 &&
+           (idx.dtype() == DType::Int64 || idx.dtype() == DType::Int32);
+}
+
+inline std::vector<int64_t> normalize_dim0_indices(
+    const Tensor& idx, int64_t dim_size) {
+    const int64_t n = idx.size(0);
+    const int64_t stride = idx.stride(0);
+    std::vector<int64_t> out(static_cast<size_t>(n));
+    if (idx.dtype() == DType::Int64) {
+        const int64_t* p = idx.data_ptr<int64_t>();
+        for (int64_t k = 0; k < n; ++k) {
+            int64_t v = p[k * stride];
+            if (v < 0) v += dim_size;
+            TP_CHECK_INDEX(v >= 0 && v < dim_size,
+                           "index ", p[k * stride],
+                           " is out of bounds for dimension 0 with size ",
+                           dim_size);
+            out[static_cast<size_t>(k)] = v;
+        }
+    } else {
+        const int32_t* p = idx.data_ptr<int32_t>();
+        for (int64_t k = 0; k < n; ++k) {
+            int64_t v = static_cast<int64_t>(p[k * stride]);
+            if (v < 0) v += dim_size;
+            TP_CHECK_INDEX(v >= 0 && v < dim_size,
+                           "index ", p[k * stride],
+                           " is out of bounds for dimension 0 with size ",
+                           dim_size);
+            out[static_cast<size_t>(k)] = v;
+        }
+    }
+    return out;
+}
+
+inline bool trailing_dims_contiguous(const Tensor& t) {
+    const int64_t nd = t.dim();
+    if (nd <= 1) return true;
+    int64_t expected = 1;
+    for (int64_t d = nd - 1; d >= 1; --d) {
+        if (t.size(d) != 1 && t.stride(d) != expected) return false;
+        expected *= t.size(d);
+    }
+    return true;
+}
+
+// Fast path for 1-D integer indexing along dim 0 with accumulate=true
+// (e.g. backward of self[idx]). Handles strided outer rows in `value`
+// without copying and partitions wide inner slices across threads with
+// zero atomics and deterministic summation order.
+bool try_index_put_dim0_1d_accumulate(
+    Tensor& self, const std::vector<std::optional<Tensor>>& indices,
+    const Tensor& value) {
+    if (!is_single_dim0_int_index(indices)) return false;
+    const int64_t nd = self.dim();
+    if (nd < 1 || !self.is_contiguous()) return false;
+    const Tensor& idx = *indices[0];
+    const int64_t n_idx = idx.size(0);
+    if (value.dtype() != self.dtype() || value.dim() != nd ||
+        value.size(0) != n_idx) {
+        return false;
+    }
+    for (int64_t d = 1; d < nd; ++d) {
+        if (value.size(d) != self.size(d)) return false;
+    }
+    if (!trailing_dims_contiguous(value) || value.stride(0) < 0) return false;
+    if (n_idx == 0 || self.numel() == 0) return true;
+
+    const std::vector<int64_t> norm_idx =
+        normalize_dim0_indices(idx, self.size(0));
+    const int64_t inner = (nd == 1) ? 1 : self.stride(0);
+    const int64_t val_row_stride = value.stride(0);
+    const int64_t total_work = n_idx * inner;
+
+    if (self.dtype() == DType::Float32) {
+        float* dst = self.data_ptr<float>();
+        const float* src = value.data_ptr<float>();
+        const int64_t* ip = norm_idx.data();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        const bool use_avx2 = idx_avx2_ok() && inner >= 8;
+#else
+        const bool use_avx2 = false;
+#endif
+        const int64_t nthreads =
+            std::max<int64_t>(1, static_cast<int64_t>(parallel::get_num_threads()));
+        if (inner >= 32 && total_work >= 65536 && nthreads > 1) {
+            constexpr int64_t kLanes = 16;  // 64-byte cache line
+            const int64_t max_chunks = std::max<int64_t>(1, inner / kLanes);
+            const int64_t nchunk = std::min<int64_t>(max_chunks, nthreads);
+            const int64_t raw_run = (inner + nchunk - 1) / nchunk;
+            const int64_t run =
+                (nchunk > 1) ? (((raw_run + kLanes - 1) / kLanes) * kLanes) : inner;
+            const int64_t actual_chunks = (inner + run - 1) / run;
+            parallel::parallel_for(0, actual_chunks, 1, [&](int64_t tb, int64_t te) {
+                for (int64_t task = tb; task < te; ++task) {
+                    const int64_t t0 = task * run;
+                    const int64_t len = std::min(t0 + run, inner) - t0;
+                    for (int64_t k = 0; k < n_idx; ++k) {
+                        float* dv = dst + ip[k] * inner + t0;
+                        const float* sv = src + k * val_row_stride + t0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                        if (use_avx2 && len >= 8) {
+                            add_row_f32_avx2(dv, sv, len);
+                            continue;
+                        }
+#endif
+                        for (int64_t c = 0; c < len; ++c) dv[c] += sv[c];
+                    }
+                }
+            });
+        } else {
+            for (int64_t k = 0; k < n_idx; ++k) {
+                float* dv = dst + ip[k] * inner;
+                const float* sv = src + k * val_row_stride;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (use_avx2) {
+                    add_row_f32_avx2(dv, sv, inner);
+                    continue;
+                }
+#endif
+                for (int64_t c = 0; c < inner; ++c) dv[c] += sv[c];
+            }
+        }
+        return true;
+    }
+
+    auto run_generic = [&]<typename T>() {
+        T* dst = self.data_ptr<T>();
+        const T* src = value.data_ptr<T>();
+        const int64_t* ip = norm_idx.data();
+        const int64_t nthreads =
+            std::max<int64_t>(1, static_cast<int64_t>(parallel::get_num_threads()));
+        if (inner >= 32 && total_work >= 65536 && nthreads > 1) {
+            const int64_t lanes =
+                std::max<int64_t>(1, 64 / static_cast<int64_t>(sizeof(T)));
+            const int64_t max_chunks = std::max<int64_t>(1, inner / lanes);
+            const int64_t nchunk = std::min<int64_t>(max_chunks, nthreads);
+            const int64_t raw_run = (inner + nchunk - 1) / nchunk;
+            const int64_t run =
+                (nchunk > 1) ? (((raw_run + lanes - 1) / lanes) * lanes) : inner;
+            const int64_t actual_chunks = (inner + run - 1) / run;
+            parallel::parallel_for(0, actual_chunks, 1, [&](int64_t tb, int64_t te) {
+                for (int64_t task = tb; task < te; ++task) {
+                    const int64_t t0 = task * run;
+                    const int64_t len = std::min(t0 + run, inner) - t0;
+                    for (int64_t k = 0; k < n_idx; ++k) {
+                        T* dv = dst + ip[k] * inner + t0;
+                        const T* sv = src + k * val_row_stride + t0;
+                        for (int64_t c = 0; c < len; ++c) dv[c] += sv[c];
+                    }
+                }
+            });
+        } else {
+            for (int64_t k = 0; k < n_idx; ++k) {
+                T* dv = dst + ip[k] * inner;
+                const T* sv = src + k * val_row_stride;
+                for (int64_t c = 0; c < inner; ++c) dv[c] += sv[c];
+            }
+        }
+    };
+
+    switch (self.dtype()) {
+        case DType::Float64: run_generic.operator()<double>(); return true;
+        case DType::Float16: run_generic.operator()<Half>(); return true;
+        case DType::BFloat16: run_generic.operator()<BFloat16>(); return true;
+        case DType::Int64: run_generic.operator()<int64_t>(); return true;
+        case DType::Int32: run_generic.operator()<int32_t>(); return true;
+        case DType::Int16: run_generic.operator()<int16_t>(); return true;
+        case DType::Int8: run_generic.operator()<int8_t>(); return true;
+        case DType::UInt8: run_generic.operator()<uint8_t>(); return true;
+        default: return false;
+    }
+}
 
 }  // namespace
 
@@ -298,6 +575,9 @@ Tensor& index_put_impl_cpu(Tensor& self,
         if (index.has_value() && index->defined()) {
             assert_no_index_overlap(self, *index);
         }
+    }
+    if (accumulate && try_index_put_dim0_1d_accumulate(self, indices, value)) {
+        return self;
     }
     indexing::native::AdvancedIndex info(self, indices);
     TP_CHECK(value.dtype() == self.dtype(),

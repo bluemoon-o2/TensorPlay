@@ -1022,6 +1022,93 @@ Tensor group_norm_cpu(const Tensor& input, int64_t num_groups,
 // terms are computed in the same pass that accumulates the dgamma/dbeta
 // partials, and grad_input is applied in a second streaming pass.  Parallel
 // over rows with per-thread dgamma/dbeta buffers reduced at the end.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+template <bool HasWeight, bool HasGW, bool HasGB>
+__attribute__((target("avx2,fma")))
+static void ln_bwd_stats_and_params_f32_avx2(
+        const float* __restrict__ dy, const float* __restrict__ x,
+        const float* __restrict__ w, int64_t n, float mean, float inv_std,
+        float* __restrict__ gw, float* __restrict__ gb,
+        float* s_dy_out, float* s_dy_xhat_out) {
+    const __m256 vmean = _mm256_set1_ps(mean);
+    const __m256 vinv = _mm256_set1_ps(inv_std);
+    __m256 vs_dy = _mm256_setzero_ps();
+    __m256 vs_xh = _mm256_setzero_ps();
+    int64_t j = 0;
+    for (; j + 8 <= n; j += 8) {
+        const __m256 vdy = _mm256_loadu_ps(dy + j);
+        const __m256 vx = _mm256_loadu_ps(x + j);
+        const __m256 vxh = _mm256_mul_ps(_mm256_sub_ps(vx, vmean), vinv);
+        if constexpr (HasGW) {
+            const __m256 vgw = _mm256_loadu_ps(gw + j);
+            _mm256_storeu_ps(gw + j, _mm256_fmadd_ps(vdy, vxh, vgw));
+        }
+        if constexpr (HasGB) {
+            const __m256 vgb = _mm256_loadu_ps(gb + j);
+            _mm256_storeu_ps(gb + j, _mm256_add_ps(vgb, vdy));
+        }
+        const __m256 vde = HasWeight
+            ? _mm256_mul_ps(vdy, _mm256_loadu_ps(w + j))
+            : vdy;
+        vs_dy = _mm256_add_ps(vs_dy, vde);
+        vs_xh = _mm256_fmadd_ps(vde, vxh, vs_xh);
+    }
+    alignas(32) float b_dy[8], b_xh[8];
+    _mm256_store_ps(b_dy, vs_dy);
+    _mm256_store_ps(b_xh, vs_xh);
+    float s_dy = b_dy[0] + b_dy[1] + b_dy[2] + b_dy[3] +
+                 b_dy[4] + b_dy[5] + b_dy[6] + b_dy[7];
+    float s_xh = b_xh[0] + b_xh[1] + b_xh[2] + b_xh[3] +
+                 b_xh[4] + b_xh[5] + b_xh[6] + b_xh[7];
+    for (; j < n; ++j) {
+        const float d = dy[j];
+        const float xh = (x[j] - mean) * inv_std;
+        if constexpr (HasGW) gw[j] += d * xh;
+        if constexpr (HasGB) gb[j] += d;
+        const float de = HasWeight ? d * w[j] : d;
+        s_dy += de;
+        s_xh += de * xh;
+    }
+    *s_dy_out = s_dy;
+    *s_dy_xhat_out = s_xh;
+}
+
+static inline void ln_bwd_stats_and_params_f32(
+        const float* dy, const float* x, const float* w, int64_t n,
+        float mean, float inv_std, float* gw, float* gb,
+        float* s_dy_out, float* s_dy_xhat_out) {
+    if (w) {
+        if (gw && gb) {
+            ln_bwd_stats_and_params_f32_avx2<true, true, true>(
+                dy, x, w, n, mean, inv_std, gw, gb, s_dy_out, s_dy_xhat_out);
+        } else if (gw) {
+            ln_bwd_stats_and_params_f32_avx2<true, true, false>(
+                dy, x, w, n, mean, inv_std, gw, gb, s_dy_out, s_dy_xhat_out);
+        } else if (gb) {
+            ln_bwd_stats_and_params_f32_avx2<true, false, true>(
+                dy, x, w, n, mean, inv_std, gw, gb, s_dy_out, s_dy_xhat_out);
+        } else {
+            ln_bwd_stats_and_params_f32_avx2<true, false, false>(
+                dy, x, w, n, mean, inv_std, gw, gb, s_dy_out, s_dy_xhat_out);
+        }
+    } else {
+        if (gw && gb) {
+            ln_bwd_stats_and_params_f32_avx2<false, true, true>(
+                dy, x, w, n, mean, inv_std, gw, gb, s_dy_out, s_dy_xhat_out);
+        } else if (gw) {
+            ln_bwd_stats_and_params_f32_avx2<false, true, false>(
+                dy, x, w, n, mean, inv_std, gw, gb, s_dy_out, s_dy_xhat_out);
+        } else if (gb) {
+            ln_bwd_stats_and_params_f32_avx2<false, false, true>(
+                dy, x, w, n, mean, inv_std, gw, gb, s_dy_out, s_dy_xhat_out);
+        } else {
+            ln_bwd_stats_and_params_f32_avx2<false, false, false>(
+                dy, x, w, n, mean, inv_std, gw, gb, s_dy_out, s_dy_xhat_out);
+        }
+    }
+}
+#endif
+
 template <typename T>
 static std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_cpu_typed(
         const Tensor& grad_output, const Tensor& input,
@@ -1074,20 +1161,34 @@ static std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_cpu_typed(
     T* gb_ptr = (grad_bias.defined()) ? grad_bias.data_ptr<T>() : nullptr;
     const T* w_ptr = (weight_opt.has_value() && weight_opt->defined()) ? weight_opt->data_ptr<T>() : nullptr;
 
-    // Per-thread dgamma/dbeta partials (T storage for float/double).
+    // Pad per-thread dgamma/dbeta partials to cache-line multiples to avoid
+    // false sharing across threads when inner_size is small.
     const int th = tensorplay::parallel::get_num_threads();
+    const size_t pad_align = std::max<size_t>(1, 64 / sizeof(T));
+    const size_t partial_stride =
+        ((static_cast<size_t>(inner_size) + pad_align - 1) / pad_align) * pad_align;
     std::vector<T> gw_buf, gb_buf;
-    if (gw_ptr) gw_buf.assign(static_cast<size_t>(th) * inner_size, T(0));
-    if (gb_ptr) gb_buf.assign(static_cast<size_t>(th) * inner_size, T(0));
+    if (gw_ptr) gw_buf.assign(static_cast<size_t>(th) * partial_stride, T(0));
+    if (gb_ptr) gb_buf.assign(static_cast<size_t>(th) * partial_stride, T(0));
 
     const T Teps = static_cast<T>(eps);
     const bool is_f32 = std::is_same_v<T, float>;
-    const int64_t row_grain = std::max<int64_t>(
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool use_fused_avx2 = is_f32 && inner_size >= 8 && norm_row::avx2_ok();
+#else
+    const bool use_fused_avx2 = false;
+#endif
+    const int64_t total_elems = outer_size * inner_size;
+    int64_t row_grain = std::max<int64_t>(
         1, tensorplay::parallel::GRAIN_SIZE / std::max<int64_t>(inner_size, 1));
+    if (th > 1 && total_elems >= 32768) {
+        row_grain = std::max<int64_t>(1, outer_size / (static_cast<int64_t>(th) * 4));
+    }
 
     tensorplay::parallel::parallel_for(0, outer_size, row_grain, [&](int64_t rb, int64_t re) {
-        T* gw_row = gw_ptr ? gw_buf.data() + static_cast<size_t>(tensorplay::parallel::get_thread_num()) * inner_size : nullptr;
-        T* gb_row = gb_ptr ? gb_buf.data() + static_cast<size_t>(tensorplay::parallel::get_thread_num()) * inner_size : nullptr;
+        const size_t tid = static_cast<size_t>(tensorplay::parallel::get_thread_num());
+        T* gw_row = gw_ptr ? gw_buf.data() + tid * partial_stride : nullptr;
+        T* gb_row = gb_ptr ? gb_buf.data() + tid * partial_stride : nullptr;
 
         for (int64_t i = rb; i < re; ++i) {
             int64_t offset = i * inner_size;
@@ -1101,8 +1202,6 @@ static std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_cpu_typed(
             } else {
 #if defined(__x86_64__)
             if (is_f32) {
-                // The branch runs only for T == float; reinterpret the row
-                // pointers so the generic instantiation still compiles.
                 norm_row::stats_f32(reinterpret_cast<const float*>(in_ptr + offset), inner_size, static_cast<float>(eps),
                                     reinterpret_cast<float*>(&mean),
                                     reinterpret_cast<float*>(&inv_std));
@@ -1124,33 +1223,21 @@ static std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_cpu_typed(
             (void)Teps;
 
             // 2. Row reductions: s_dy = sum(dy*w), s_dy_xhat = sum(dy*w*x_hat)
-            //    while accumulating the dgamma/dbeta partials for this row.
+            //    fused with per-thread dgamma/dbeta accumulation.
             T s_dy = T(0);
             T s_dy_x_hat = T(0);
-#if defined(__x86_64__)
-            if (is_f32 && inner_size >= 16) {
-                if (w_ptr) {
-                    norm_row::ln_bwd_stats_f32<true>(
-                        reinterpret_cast<const float*>(grad_out_ptr + offset),
-                        reinterpret_cast<const float*>(in_ptr + offset),
-                        reinterpret_cast<const float*>(w_ptr), inner_size,
-                        reinterpret_cast<const float&>(mean), reinterpret_cast<const float&>(inv_std),
-                        reinterpret_cast<float*>(&s_dy), reinterpret_cast<float*>(&s_dy_x_hat));
-                } else {
-                    norm_row::ln_bwd_stats_f32<false>(
-                        reinterpret_cast<const float*>(grad_out_ptr + offset),
-                        reinterpret_cast<const float*>(in_ptr + offset), reinterpret_cast<const float*>(w_ptr), inner_size,
-                        reinterpret_cast<const float&>(mean), reinterpret_cast<const float&>(inv_std),
-                        reinterpret_cast<float*>(&s_dy), reinterpret_cast<float*>(&s_dy_x_hat));
-                }
-                if (gw_row || gb_row) {
-                    for (int64_t j = 0; j < inner_size; ++j) {
-                        const T dy = grad_out_ptr[offset + j];
-                        const T x_hat = (in_ptr[offset + j] - mean) * inv_std;
-                        if (gw_row) gw_row[j] += dy * x_hat;
-                        if (gb_row) gb_row[j] += dy;
-                    }
-                }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (use_fused_avx2) {
+                ln_bwd_stats_and_params_f32(
+                    reinterpret_cast<const float*>(grad_out_ptr + offset),
+                    reinterpret_cast<const float*>(in_ptr + offset),
+                    reinterpret_cast<const float*>(w_ptr), inner_size,
+                    reinterpret_cast<const float&>(mean),
+                    reinterpret_cast<const float&>(inv_std),
+                    reinterpret_cast<float*>(gw_row),
+                    reinterpret_cast<float*>(gb_row),
+                    reinterpret_cast<float*>(&s_dy),
+                    reinterpret_cast<float*>(&s_dy_x_hat));
             } else
 #endif
             {
@@ -1216,26 +1303,31 @@ static std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_cpu_typed(
         }
     });
 
-    // Reduce per-thread partials.
-    const int64_t grain = std::max<int64_t>(1, inner_size / (th * 4));
-    if (gw_ptr) {
+    // Reduce per-thread partials; avoid thread-pool barrier overhead on small widths.
+    auto reduce_partial = [&](T* dst, const std::vector<T>& buf) {
+        if (inner_size * static_cast<int64_t>(th) < 32768) {
+            for (int64_t j = 0; j < inner_size; ++j) {
+                T acc = buf[static_cast<size_t>(j)];
+                for (int t = 1; t < th; ++t) {
+                    acc += buf[static_cast<size_t>(t) * partial_stride + static_cast<size_t>(j)];
+                }
+                dst[j] = acc;
+            }
+            return;
+        }
+        const int64_t grain = std::max<int64_t>(1, inner_size / (th * 4));
         tensorplay::parallel::parallel_for(0, inner_size, grain, [&](int64_t b, int64_t e) {
             for (int64_t j = b; j < e; ++j) {
-                T acc = T(0);
-                for (int64_t t = 0; t < th; ++t) acc += gw_buf[t * inner_size + j];
-                gw_ptr[j] = acc;
+                T acc = buf[static_cast<size_t>(j)];
+                for (int t = 1; t < th; ++t) {
+                    acc += buf[static_cast<size_t>(t) * partial_stride + static_cast<size_t>(j)];
+                }
+                dst[j] = acc;
             }
         });
-    }
-    if (gb_ptr) {
-        tensorplay::parallel::parallel_for(0, inner_size, grain, [&](int64_t b, int64_t e) {
-            for (int64_t j = b; j < e; ++j) {
-                T acc = T(0);
-                for (int64_t t = 0; t < th; ++t) acc += gb_buf[t * inner_size + j];
-                gb_ptr[j] = acc;
-            }
-        });
-    }
+    };
+    if (gw_ptr) reduce_partial(gw_ptr, gw_buf);
+    if (gb_ptr) reduce_partial(gb_ptr, gb_buf);
 
     return std::make_tuple(grad_input, grad_weight, grad_bias);
 }
@@ -1609,9 +1701,9 @@ std::tuple<Tensor, Tensor> fused_rms_norm_cpu(
 //
 // one walk collects the sum the second walk subtracts, and the weight
 // gradient falls out of the same products without another pass over the rows.
-template <typename T, typename Acc, bool HasWeight>
+template <typename T, typename WeightT, typename Acc, bool HasWeight>
 void rms_norm_backward_one_row(
-    const T* grad, const T* input, const T* weight, T* grad_input,
+    const T* grad, const T* input, const WeightT* weight, T* grad_input,
     Acc inv, Acc f_cols, int64_t cols, Acc* partial_row) {
     Acc projection = Acc(0);
     for (int64_t j = 0; j < cols; ++j) {
@@ -1632,9 +1724,9 @@ void rms_norm_backward_one_row(
     }
 }
 
-template <typename T, typename Acc>
+template <typename T, typename WeightT, typename Acc>
 void rms_norm_backward_rows(
-    const T* grad_output, const T* input, const Acc* rstd, const T* weight,
+    const T* grad_output, const T* input, const Acc* rstd, const WeightT* weight,
     int64_t rows, int64_t cols, T* grad_input, std::vector<Acc>& partial) {
     const bool want_weight = !partial.empty();
     const Acc f_cols = static_cast<Acc>(cols);
@@ -1650,11 +1742,11 @@ void rms_norm_backward_rows(
             const Acc inv = rstd[i];
             T* row_out = grad_input ? grad_input + offset : nullptr;
             if (weight) {
-                rms_norm_backward_one_row<T, Acc, true>(
+                rms_norm_backward_one_row<T, WeightT, Acc, true>(
                     grad_output + offset, input + offset, weight, row_out,
                     inv, f_cols, cols, partial_row);
             } else {
-                rms_norm_backward_one_row<T, Acc, false>(
+                rms_norm_backward_one_row<T, WeightT, Acc, false>(
                     grad_output + offset, input + offset, nullptr, row_out,
                     inv, f_cols, cols, partial_row);
             }
@@ -1694,19 +1786,29 @@ std::tuple<Tensor, Tensor> rms_norm_backward_cpu_typed(
 
     const bool want_input = output_mask.empty() || output_mask[0];
     const bool want_weight = output_mask.size() > 1 && output_mask[1] && has_w;
+    const DType weight_dtype = has_w ? weight_opt->dtype() : input.dtype();
+    const std::vector<int64_t> weight_shape = has_w
+        ? static_cast<std::vector<int64_t>>(weight_opt->shape())
+        : std::vector<int64_t>{inner_size};
     Tensor grad_input = want_input ? Tensor::empty_like(input) : Tensor();
-    Tensor grad_weight = want_weight
-        ? Tensor::empty({inner_size}, input.dtype(), input.device())
-        : Tensor();
-    if (outer_size == 0 || inner_size == 0) return {grad_input, grad_weight};
+    if (outer_size == 0 || inner_size == 0) {
+        Tensor grad_weight = want_weight
+            ? Tensor::zeros(weight_shape, weight_dtype, input.device())
+            : Tensor();
+        return {grad_input, grad_weight};
+    }
 
     // The row walk reads packed rows, so a view is read from a packed copy.
     const Tensor grad_c = grad_output.contiguous();
     const Tensor input_c = input.contiguous();
-    const Tensor weight_c = has_w ? weight_opt->contiguous() : Tensor();
+    Tensor weight_c = has_w ? weight_opt->contiguous() : Tensor();
     const Tensor rstd_c = rstd.contiguous();
     const DType acc_dtype =
         std::is_same<Acc, double>::value ? DType::Float64 : DType::Float32;
+    const bool mixed_weight = has_w && weight_c.dtype() != input.dtype();
+    if (mixed_weight && weight_c.dtype() != acc_dtype) {
+        weight_c = weight_c.to(acc_dtype).contiguous();
+    }
     // The forward may have saved the statistic in another float precision.
     const Tensor rstd_acc = rstd_c.dtype() == acc_dtype
         ? rstd_c
@@ -1718,27 +1820,61 @@ std::tuple<Tensor, Tensor> rms_norm_backward_cpu_typed(
         partial.assign(static_cast<size_t>(threads) * static_cast<size_t>(inner_size),
                        Acc(0));
     }
-    rms_norm_backward_rows<T, Acc>(
-        static_cast<const T*>(grad_c.data_ptr()),
-        static_cast<const T*>(input_c.data_ptr()),
-        static_cast<const Acc*>(rstd_acc.data_ptr()),
-        has_w ? static_cast<const T*>(weight_c.data_ptr()) : nullptr,
-        outer_size, inner_size,
-        want_input ? static_cast<T*>(grad_input.data_ptr()) : nullptr,
-        partial);
+    if (mixed_weight) {
+        rms_norm_backward_rows<T, Acc, Acc>(
+            static_cast<const T*>(grad_c.data_ptr()),
+            static_cast<const T*>(input_c.data_ptr()),
+            static_cast<const Acc*>(rstd_acc.data_ptr()),
+            static_cast<const Acc*>(weight_c.data_ptr()),
+            outer_size, inner_size,
+            want_input ? static_cast<T*>(grad_input.data_ptr()) : nullptr,
+            partial);
+    } else {
+        rms_norm_backward_rows<T, T, Acc>(
+            static_cast<const T*>(grad_c.data_ptr()),
+            static_cast<const T*>(input_c.data_ptr()),
+            static_cast<const Acc*>(rstd_acc.data_ptr()),
+            has_w ? static_cast<const T*>(weight_c.data_ptr()) : nullptr,
+            outer_size, inner_size,
+            want_input ? static_cast<T*>(grad_input.data_ptr()) : nullptr,
+            partial);
+    }
 
+    Tensor grad_weight;
     if (want_weight) {
-        T* dw = static_cast<T*>(grad_weight.data_ptr());
-        const int64_t grain = std::max<int64_t>(1, inner_size / (threads * 4));
-        tensorplay::parallel::parallel_for(0, inner_size, grain, [&](int64_t b, int64_t e) {
-            for (int64_t j = b; j < e; ++j) {
-                Acc acc = Acc(0);
-                for (int64_t t = 0; t < threads; ++t)
-                    acc += partial[static_cast<size_t>(t) * static_cast<size_t>(inner_size) +
-                                   static_cast<size_t>(j)];
-                dw[j] = static_cast<T>(acc);
+        auto write_dw = [&]<typename OutT>(Tensor& out_t) {
+            OutT* dw = static_cast<OutT*>(out_t.data_ptr());
+            if (inner_size * threads < 32768) {
+                for (int64_t j = 0; j < inner_size; ++j) {
+                    Acc acc = Acc(0);
+                    for (int64_t t = 0; t < threads; ++t)
+                        acc += partial[static_cast<size_t>(t) * static_cast<size_t>(inner_size) +
+                                       static_cast<size_t>(j)];
+                    dw[j] = static_cast<OutT>(acc);
+                }
+                return;
             }
-        });
+            const int64_t grain = std::max<int64_t>(1, inner_size / (threads * 4));
+            tensorplay::parallel::parallel_for(0, inner_size, grain, [&](int64_t b, int64_t e) {
+                for (int64_t j = b; j < e; ++j) {
+                    Acc acc = Acc(0);
+                    for (int64_t t = 0; t < threads; ++t)
+                        acc += partial[static_cast<size_t>(t) * static_cast<size_t>(inner_size) +
+                                       static_cast<size_t>(j)];
+                    dw[j] = static_cast<OutT>(acc);
+                }
+            });
+        };
+        if (weight_dtype == input.dtype()) {
+            grad_weight = Tensor::empty(weight_shape, input.dtype(), input.device());
+            write_dw.template operator()<T>(grad_weight);
+        } else {
+            Tensor gw_acc = Tensor::empty(weight_shape, acc_dtype, input.device());
+            write_dw.template operator()<Acc>(gw_acc);
+            grad_weight = (weight_dtype == acc_dtype)
+                ? gw_acc
+                : gw_acc.to(weight_dtype);
+        }
     }
     return {grad_input, grad_weight};
 }

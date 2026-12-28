@@ -143,15 +143,16 @@ bool rms_can_vectorize(const T* pointer, int alignment) {
     return reinterpret_cast<uintptr_t>(pointer) % alignment == 0;
 }
 
-template <typename T, typename Acc>
+template <typename T, typename WeightT, typename Acc>
 __global__ void rms_vectorized_forward_kernel(
         int64_t normalized_size,
         Acc eps,
         const T* __restrict__ input,
-        const T* __restrict__ weight,
+        const WeightT* __restrict__ weight,
         T* __restrict__ output,
         Acc* __restrict__ rstd) {
     using Vec = RmsAlignedVec<T, 4>;
+    using WVec = RmsAlignedVec<WeightT, 4>;
     __shared__ Acc shared[kRmsThreadsY];
     const int linear = threadIdx.x + threadIdx.y * blockDim.x;
     const int threads = blockDim.x * blockDim.y;
@@ -159,6 +160,9 @@ __global__ void rms_vectorized_forward_kernel(
     const int64_t vectors = normalized_size / 4;
     const Vec* input_vec = reinterpret_cast<const Vec*>(
         input + row * normalized_size);
+    const WVec* weight_vec = weight == nullptr
+        ? nullptr
+        : reinterpret_cast<const WVec*>(weight);
     Vec* output_vec = reinterpret_cast<Vec*>(
         output + row * normalized_size);
     Acc sum = Acc(0);
@@ -176,15 +180,14 @@ __global__ void rms_vectorized_forward_kernel(
     if (linear == 0) rstd[row] = inverse;
     for (int64_t i = linear; i < vectors; i += threads) {
         const Vec values = input_vec[i];
+        WVec wvalues;
+        if (weight_vec != nullptr) wvalues = weight_vec[i];
         Vec result;
-        const Vec* weight_vec = weight == nullptr
-            ? nullptr
-            : reinterpret_cast<const Vec*>(weight);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const Acc gamma = weight_vec == nullptr
                 ? Acc(1)
-                : static_cast<Acc>(weight_vec[i].val[k]);
+                : static_cast<Acc>(wvalues.val[k]);
             result.val[k] = static_cast<T>(
                 static_cast<Acc>(values.val[k]) * inverse * gamma);
         }
@@ -218,11 +221,11 @@ __global__ void rms_rowwise_moments_kernel(
     }
 }
 
-template <typename T, typename Acc>
+template <typename T, typename WeightT, typename Acc>
 __global__ void rms_rowwise_forward_kernel(
         int64_t normalized_size,
         const T* __restrict__ input,
-        const T* __restrict__ weight,
+        const WeightT* __restrict__ weight,
         const Acc* __restrict__ rstd,
         T* __restrict__ output) {
     const int linear = threadIdx.x + threadIdx.y * blockDim.x;
@@ -236,6 +239,44 @@ __global__ void rms_rowwise_forward_kernel(
             : static_cast<Acc>(weight[i]);
         output_row[i] = static_cast<T>(
             static_cast<Acc>(input_row[i]) * rstd[row] * gamma);
+    }
+}
+
+template <typename T, typename WeightT, typename Acc>
+void launch_rms_forward_with_weight(
+        int64_t rows,
+        int64_t normalized_size,
+        Acc eps,
+        const T* input_ptr,
+        const WeightT* weight_ptr,
+        T* output_ptr,
+        Acc* rstd_ptr,
+        cudaStream_t stream) {
+    const dim3 threads(kRmsThreadsX, kRmsThreadsY);
+    const int alignment = static_cast<int>(sizeof(T) * 4);
+    const int weight_alignment = static_cast<int>(sizeof(WeightT) * 4);
+    const bool vectorized =
+        !std::is_same<T, double>::value &&
+        !std::is_same<WeightT, double>::value &&
+        normalized_size % 4 == 0 &&
+        rms_can_vectorize(input_ptr, alignment) &&
+        rms_can_vectorize(output_ptr, alignment) &&
+        (weight_ptr == nullptr ||
+         rms_can_vectorize(weight_ptr, weight_alignment));
+    if (vectorized) {
+        rms_vectorized_forward_kernel<T, WeightT, Acc>
+            <<<static_cast<unsigned int>(rows), threads, 0, stream>>>(
+                normalized_size, eps, input_ptr, weight_ptr,
+                output_ptr, rstd_ptr);
+    } else {
+        const size_t shared_bytes =
+            sizeof(RmsWelfordData<Acc>) * kRmsThreadsY;
+        rms_rowwise_moments_kernel<T, Acc>
+            <<<static_cast<unsigned int>(rows), threads, shared_bytes, stream>>>(
+                normalized_size, eps, input_ptr, rstd_ptr);
+        rms_rowwise_forward_kernel<T, WeightT, Acc>
+            <<<static_cast<unsigned int>(rows), threads, 0, stream>>>(
+                normalized_size, input_ptr, weight_ptr, rstd_ptr, output_ptr);
     }
 }
 
@@ -284,36 +325,34 @@ std::tuple<Tensor, Tensor> rms_norm_forward_dtype(
         return {output, rstd};
     }
 
+    const bool mixed_weight =
+        has_weight && weight.dtype() != input_contig.dtype();
+    if (mixed_weight && weight.dtype() != acc_dtype) {
+        weight = weight.to(acc_dtype).contiguous();
+    }
+
     const Acc eps = static_cast<Acc>(eps_opt.value_or(
         std::is_same<Acc, double>::value
             ? std::numeric_limits<double>::epsilon()
             : std::numeric_limits<float>::epsilon()));
     const auto stream = getCurrentCUDAStream().stream();
-    const dim3 threads(kRmsThreadsX, kRmsThreadsY);
-    const int alignment = static_cast<int>(sizeof(T) * 4);
-    const bool vectorized =
-        !std::is_same<T, double>::value && normalized_size % 4 == 0 &&
-        rms_can_vectorize(input_contig.data_ptr<T>(), alignment) &&
-        rms_can_vectorize(output.data_ptr<T>(), alignment) &&
-        (!has_weight || rms_can_vectorize(weight.data_ptr<T>(), alignment));
-    if (vectorized) {
-        rms_vectorized_forward_kernel<T, Acc>
-            <<<static_cast<unsigned int>(rows), threads, 0, stream>>>(
-                normalized_size, eps, input_contig.data_ptr<T>(),
+    if constexpr (!std::is_same<T, Acc>::value) {
+        if (mixed_weight) {
+            launch_rms_forward_with_weight<T, Acc, Acc>(
+                rows, normalized_size, eps, input_contig.data_ptr<T>(),
+                weight.data_ptr<Acc>(), output.data_ptr<T>(),
+                rstd.data_ptr<Acc>(), stream);
+        } else {
+            launch_rms_forward_with_weight<T, T, Acc>(
+                rows, normalized_size, eps, input_contig.data_ptr<T>(),
                 has_weight ? weight.data_ptr<T>() : nullptr,
-                output.data_ptr<T>(), rstd.data_ptr<Acc>());
+                output.data_ptr<T>(), rstd.data_ptr<Acc>(), stream);
+        }
     } else {
-        const size_t shared_bytes =
-            sizeof(RmsWelfordData<Acc>) * kRmsThreadsY;
-        rms_rowwise_moments_kernel<T, Acc>
-            <<<static_cast<unsigned int>(rows), threads, shared_bytes, stream>>>(
-                normalized_size, eps, input_contig.data_ptr<T>(),
-                rstd.data_ptr<Acc>());
-        rms_rowwise_forward_kernel<T, Acc>
-            <<<static_cast<unsigned int>(rows), threads, 0, stream>>>(
-                normalized_size, input_contig.data_ptr<T>(),
-                has_weight ? weight.data_ptr<T>() : nullptr,
-                rstd.data_ptr<Acc>(), output.data_ptr<T>());
+        launch_rms_forward_with_weight<T, T, Acc>(
+            rows, normalized_size, eps, input_contig.data_ptr<T>(),
+            has_weight ? weight.data_ptr<T>() : nullptr,
+            output.data_ptr<T>(), rstd.data_ptr<Acc>(), stream);
     }
     check_normalization_cuda_launch("rms_norm_cuda");
 
@@ -329,13 +368,13 @@ std::tuple<Tensor, Tensor> rms_norm_forward_dtype(
     return {output, rstd};
 }
 
-template <typename T, typename Acc>
+template <typename T, typename WeightT, typename Acc>
 __global__ void rms_grad_input_kernel(
         int64_t normalized_size,
         const T* __restrict__ grad_output,
         const T* __restrict__ input,
         const Acc* __restrict__ rstd,
-        const T* __restrict__ weight,
+        const WeightT* __restrict__ weight,
         T* __restrict__ grad_input) {
     __shared__ Acc shared[kRmsThreadsY];
     const int linear = threadIdx.x + threadIdx.y * blockDim.x;
@@ -380,15 +419,16 @@ __global__ void rms_grad_input_kernel(
     }
 }
 
-template <typename T, typename Acc>
+template <typename T, typename WeightT, typename Acc>
 __global__ void rms_grad_input_vectorized_kernel(
         int64_t normalized_size,
         const T* __restrict__ grad_output,
         const T* __restrict__ input,
         const Acc* __restrict__ rstd,
-        const T* __restrict__ weight,
+        const WeightT* __restrict__ weight,
         T* __restrict__ grad_input) {
     using Vec = RmsAlignedVec<T, 4>;
+    using WVec = RmsAlignedVec<WeightT, 4>;
     __shared__ Acc shared[kRmsThreadsY];
     const int linear = threadIdx.x + threadIdx.y * blockDim.x;
     const int threads = blockDim.x * blockDim.y;
@@ -398,9 +438,9 @@ __global__ void rms_grad_input_vectorized_kernel(
         grad_output + row * normalized_size);
     const Vec* input_vec = reinterpret_cast<const Vec*>(
         input + row * normalized_size);
-    const Vec* weight_vec = weight == nullptr
+    const WVec* weight_vec = weight == nullptr
         ? nullptr
-        : reinterpret_cast<const Vec*>(weight);
+        : reinterpret_cast<const WVec*>(weight);
     Vec* grad_input_vec = reinterpret_cast<Vec*>(
         grad_input + row * normalized_size);
     const Acc inverse = rstd[row];
@@ -409,12 +449,14 @@ __global__ void rms_grad_input_vectorized_kernel(
     for (int64_t i = linear; i < vectors; i += threads) {
         const Vec grad_values = grad_vec[i];
         const Vec input_values = input_vec[i];
+        WVec wvalues;
+        if (weight_vec != nullptr) wvalues = weight_vec[i];
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const Acc grad = static_cast<Acc>(grad_values.val[k]);
             const Acc gamma = weight_vec == nullptr
                 ? Acc(1)
-                : static_cast<Acc>(weight_vec[i].val[k]);
+                : static_cast<Acc>(wvalues.val[k]);
             const Acc value = static_cast<Acc>(input_values.val[k]);
             sum += grad * gamma * value * inverse;
         }
@@ -424,18 +466,56 @@ __global__ void rms_grad_input_vectorized_kernel(
     for (int64_t i = linear; i < vectors; i += threads) {
         const Vec grad_values = grad_vec[i];
         const Vec input_values = input_vec[i];
+        WVec wvalues;
+        if (weight_vec != nullptr) wvalues = weight_vec[i];
         Vec result;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const Acc grad = static_cast<Acc>(grad_values.val[k]);
             const Acc gamma = weight_vec == nullptr
                 ? Acc(1)
-                : static_cast<Acc>(weight_vec[i].val[k]);
+                : static_cast<Acc>(wvalues.val[k]);
             const Acc value = static_cast<Acc>(input_values.val[k]);
             result.val[k] = static_cast<T>(
                 (f_h * grad * gamma - value * inverse * sum) * scale);
         }
         grad_input_vec[i] = result;
+    }
+}
+
+template <typename T, typename WeightT, typename Acc>
+void launch_rms_grad_input_with_weight(
+        int64_t rows,
+        int64_t normalized_size,
+        const T* grad_output_ptr,
+        const T* input_ptr,
+        const Acc* rstd_ptr,
+        const WeightT* weight_ptr,
+        T* grad_input_ptr,
+        cudaStream_t stream) {
+    const dim3 threads(kRmsThreadsX, kRmsThreadsY);
+    const int alignment = static_cast<int>(sizeof(T) * 4);
+    const int weight_alignment = static_cast<int>(sizeof(WeightT) * 4);
+    const bool vectorized =
+        !std::is_same<T, double>::value &&
+        !std::is_same<WeightT, double>::value &&
+        normalized_size % 4 == 0 &&
+        rms_can_vectorize(grad_output_ptr, alignment) &&
+        rms_can_vectorize(input_ptr, alignment) &&
+        rms_can_vectorize(grad_input_ptr, alignment) &&
+        (weight_ptr == nullptr ||
+         rms_can_vectorize(weight_ptr, weight_alignment));
+    if (vectorized) {
+        rms_grad_input_vectorized_kernel<T, WeightT, Acc>
+            <<<static_cast<unsigned int>(rows), threads, 0, stream>>>(
+                normalized_size, grad_output_ptr, input_ptr, rstd_ptr,
+                weight_ptr, grad_input_ptr);
+    } else {
+        rms_grad_input_kernel<T, WeightT, Acc>
+            <<<static_cast<unsigned int>(rows), threads,
+               kRmsThreadsY * sizeof(Acc), stream>>>(
+                normalized_size, grad_output_ptr, input_ptr, rstd_ptr,
+                weight_ptr, grad_input_ptr);
     }
 }
 
@@ -481,15 +561,15 @@ __device__ __forceinline__ void rms_gamma_helper(
     }
 }
 
-template <typename T, typename Acc, int BlockX, int BlockY,
-          int RowsPerBlock, bool Aligned>
+template <typename T, typename GradWeightT, typename Acc, int BlockX,
+          int BlockY, int RowsPerBlock, bool Aligned>
 __global__ void rms_gamma_kernel(
         int64_t rows,
         int64_t normalized_size,
         const T* __restrict__ grad_output,
         const T* __restrict__ input,
         const Acc* __restrict__ rstd,
-        T* __restrict__ grad_weight) {
+        GradWeightT* __restrict__ grad_weight) {
     extern __shared__ unsigned char shared_bytes[];
     Acc* shared = reinterpret_cast<Acc*>(shared_bytes);
     const int64_t thread_x =
@@ -505,7 +585,7 @@ __global__ void rms_gamma_kernel(
     if constexpr (BlockY == 1) {
         if (Aligned || thread_x < normalized_size) {
             grad_weight[static_cast<int64_t>(blockIdx.y) * normalized_size +
-                        thread_x] = static_cast<T>(sum);
+                        thread_x] = static_cast<GradWeightT>(sum);
         }
     } else {
         const int padded_x = BlockX + 1;
@@ -525,13 +605,14 @@ __global__ void rms_gamma_kernel(
             const int64_t output_x =
                 static_cast<int64_t>(blockIdx.x) * BlockX + x;
             if (threadIdx.x == 0 && (Aligned || output_x < normalized_size)) {
-                grad_weight[output_x] = static_cast<T>(value);
+                grad_weight[output_x] = static_cast<GradWeightT>(value);
             }
         }
     }
 }
 
-template <typename T, typename Acc, int BlockY, int RowsPerBlock>
+template <typename T, typename GradWeightT, typename Acc, int BlockY,
+          int RowsPerBlock>
 void launch_rms_gamma_kernel(
         const T* grad_output,
         const T* input,
@@ -550,20 +631,20 @@ void launch_rms_gamma_kernel(
     const size_t shared_bytes =
         BlockY == 1 ? 0 : (block_x + 1) * BlockY * sizeof(Acc);
     if (aligned) {
-        rms_gamma_kernel<T, Acc, block_x, BlockY, RowsPerBlock, true>
+        rms_gamma_kernel<T, GradWeightT, Acc, block_x, BlockY, RowsPerBlock, true>
             <<<blocks, threads, shared_bytes, stream>>>(
                 rows, normalized_size, grad_output, input, rstd,
-                grad_weight.data_ptr<T>());
+                grad_weight.data_ptr<GradWeightT>());
     } else {
-        rms_gamma_kernel<T, Acc, block_x, BlockY, RowsPerBlock, false>
+        rms_gamma_kernel<T, GradWeightT, Acc, block_x, BlockY, RowsPerBlock, false>
             <<<blocks, threads, shared_bytes, stream>>>(
                 rows, normalized_size, grad_output, input, rstd,
-                grad_weight.data_ptr<T>());
+                grad_weight.data_ptr<GradWeightT>());
     }
     check_normalization_cuda_launch("fused_rms_norm_backward gamma");
 }
 
-template <typename T, typename Acc>
+template <typename T, typename GradWeightT, typename Acc>
 void launch_rms_gamma(
         const T* grad_output,
         const T* input,
@@ -594,36 +675,38 @@ void launch_rms_gamma(
         const bool aligned = rows % rows_per_block == 0 &&
             normalized_size % kRmsWarpSize == 0;
         if (aligned) {
-            rms_gamma_kernel<T, Acc, kRmsWarpSize, block_y, rows_per_block, true>
+            rms_gamma_kernel<T, GradWeightT, Acc, kRmsWarpSize, block_y,
+                             rows_per_block, true>
                 <<<dim3(block_x_count, block_y_count), dim3(kRmsWarpSize, 1),
                    0, stream>>>(
                     rows, normalized_size, grad_output, input, rstd,
-                    partials.data_ptr<T>());
+                    partials.data_ptr<GradWeightT>());
         } else {
-            rms_gamma_kernel<T, Acc, kRmsWarpSize, block_y, rows_per_block, false>
+            rms_gamma_kernel<T, GradWeightT, Acc, kRmsWarpSize, block_y,
+                             rows_per_block, false>
                 <<<dim3(block_x_count, block_y_count), dim3(kRmsWarpSize, 1),
                    0, stream>>>(
                     rows, normalized_size, grad_output, input, rstd,
-                    partials.data_ptr<T>());
+                    partials.data_ptr<GradWeightT>());
         }
         check_normalization_cuda_launch("fused_rms_norm_backward gamma partials");
         grad_weight = partials.sum(0);
         return;
     }
     if (rows < 64) {
-        launch_rms_gamma_kernel<T, Acc, 1, 8>(
+        launch_rms_gamma_kernel<T, GradWeightT, Acc, 1, 8>(
             grad_output, input, rstd, rows, normalized_size, grad_weight,
             stream);
     } else if (rows < 128) {
-        launch_rms_gamma_kernel<T, Acc, 8, 64>(
+        launch_rms_gamma_kernel<T, GradWeightT, Acc, 8, 64>(
             grad_output, input, rstd, rows, normalized_size, grad_weight,
             stream);
     } else if (rows < 256) {
-        launch_rms_gamma_kernel<T, Acc, 16, 128>(
+        launch_rms_gamma_kernel<T, GradWeightT, Acc, 16, 128>(
             grad_output, input, rstd, rows, normalized_size, grad_weight,
             stream);
     } else {
-        launch_rms_gamma_kernel<T, Acc, 32, 256>(
+        launch_rms_gamma_kernel<T, GradWeightT, Acc, 32, 256>(
             grad_output, input, rstd, rows, normalized_size, grad_weight,
             stream);
     }
@@ -675,6 +758,10 @@ std::tuple<Tensor, Tensor> rms_norm_backward_dtype(
     Tensor grad_output_contig = grad_output.contiguous();
     Tensor input_contig = input.contiguous();
     Tensor weight = has_weight ? weight_opt->contiguous() : Tensor();
+    const DType weight_dtype = has_weight ? weight.dtype() : input.dtype();
+    const std::vector<int64_t> weight_shape = has_weight
+        ? static_cast<std::vector<int64_t>>(weight_opt->shape())
+        : std::vector<int64_t>{normalized_size};
     Tensor rstd_flat = rstd.contiguous().reshape({rows});
     const DType acc_dtype = std::is_same<Acc, double>::value
         ? DType::Float64
@@ -684,51 +771,83 @@ std::tuple<Tensor, Tensor> rms_norm_backward_dtype(
                  "fused_rms_norm_backward: saved rstd dtype mismatch");
     }
     const bool need_grad_input = output_mask.empty() || output_mask[0];
-    const bool need_grad_weight = output_mask.size() > 1 && output_mask[1];
+    const bool need_grad_weight =
+        output_mask.size() > 1 && output_mask[1] && has_weight;
     Tensor grad_input = need_grad_input
         ? Tensor::empty_like(input_contig)
         : Tensor();
-    Tensor grad_weight = need_grad_weight && has_weight
-        ? Tensor::empty({normalized_size}, input.dtype(), input.device())
-        : Tensor();
     if (rows == 0 || normalized_size == 0) {
-        if (need_grad_weight && !has_weight) grad_weight = Tensor();
+        Tensor grad_weight = need_grad_weight
+            ? Tensor::zeros(weight_shape, weight_dtype, input.device())
+            : Tensor();
         return {grad_input, grad_weight};
     }
 
+    const bool mixed_weight =
+        has_weight && weight_dtype != input_contig.dtype();
+    if (mixed_weight && weight.dtype() != acc_dtype) {
+        weight = weight.to(acc_dtype).contiguous();
+    }
+
     const auto stream = getCurrentCUDAStream().stream();
-    const dim3 threads(kRmsThreadsX, kRmsThreadsY);
     if (grad_input.defined()) {
-        const int alignment = static_cast<int>(sizeof(T) * 4);
-        const bool vectorized =
-            !std::is_same<T, double>::value && normalized_size % 4 == 0 &&
-            rms_can_vectorize(grad_output_contig.data_ptr<T>(), alignment) &&
-            rms_can_vectorize(input_contig.data_ptr<T>(), alignment) &&
-            rms_can_vectorize(grad_input.data_ptr<T>(), alignment) &&
-            (!has_weight || rms_can_vectorize(weight.data_ptr<T>(), alignment));
-        if (vectorized) {
-            rms_grad_input_vectorized_kernel<T, Acc>
-                <<<static_cast<unsigned int>(rows), threads, 0, stream>>>(
-                    normalized_size, grad_output_contig.data_ptr<T>(),
+        if constexpr (!std::is_same<T, Acc>::value) {
+            if (mixed_weight) {
+                launch_rms_grad_input_with_weight<T, Acc, Acc>(
+                    rows, normalized_size, grad_output_contig.data_ptr<T>(),
+                    input_contig.data_ptr<T>(), rstd_flat.data_ptr<Acc>(),
+                    weight.data_ptr<Acc>(), grad_input.data_ptr<T>(), stream);
+            } else {
+                launch_rms_grad_input_with_weight<T, T, Acc>(
+                    rows, normalized_size, grad_output_contig.data_ptr<T>(),
                     input_contig.data_ptr<T>(), rstd_flat.data_ptr<Acc>(),
                     has_weight ? weight.data_ptr<T>() : nullptr,
-                    grad_input.data_ptr<T>());
+                    grad_input.data_ptr<T>(), stream);
+            }
         } else {
-            rms_grad_input_kernel<T, Acc>
-                <<<static_cast<unsigned int>(rows), threads,
-                   kRmsThreadsY * sizeof(Acc), stream>>>(
-                    normalized_size, grad_output_contig.data_ptr<T>(),
-                    input_contig.data_ptr<T>(), rstd_flat.data_ptr<Acc>(),
-                    has_weight ? weight.data_ptr<T>() : nullptr,
-                    grad_input.data_ptr<T>());
+            launch_rms_grad_input_with_weight<T, T, Acc>(
+                rows, normalized_size, grad_output_contig.data_ptr<T>(),
+                input_contig.data_ptr<T>(), rstd_flat.data_ptr<Acc>(),
+                has_weight ? weight.data_ptr<T>() : nullptr,
+                grad_input.data_ptr<T>(), stream);
         }
         check_normalization_cuda_launch("fused_rms_norm_backward input");
     }
-    if (grad_weight.defined()) {
-        launch_rms_gamma<T, Acc>(
-            grad_output_contig.data_ptr<T>(), input_contig.data_ptr<T>(),
-            rstd_flat.data_ptr<Acc>(), rows, normalized_size, grad_weight,
-            stream);
+    Tensor grad_weight;
+    if (need_grad_weight) {
+        if constexpr (!std::is_same<T, Acc>::value) {
+            if (mixed_weight) {
+                Tensor gw_acc = Tensor::empty(
+                    {normalized_size}, acc_dtype, input.device());
+                launch_rms_gamma<T, Acc, Acc>(
+                    grad_output_contig.data_ptr<T>(),
+                    input_contig.data_ptr<T>(), rstd_flat.data_ptr<Acc>(),
+                    rows, normalized_size, gw_acc, stream);
+                grad_weight = (weight_dtype == acc_dtype)
+                    ? gw_acc
+                    : gw_acc.to(weight_dtype);
+            } else {
+                grad_weight = Tensor::empty(
+                    {normalized_size}, input.dtype(), input.device());
+                launch_rms_gamma<T, T, Acc>(
+                    grad_output_contig.data_ptr<T>(),
+                    input_contig.data_ptr<T>(), rstd_flat.data_ptr<Acc>(),
+                    rows, normalized_size, grad_weight, stream);
+            }
+        } else {
+            Tensor gw_acc = Tensor::empty(
+                {normalized_size}, acc_dtype, input.device());
+            launch_rms_gamma<T, T, Acc>(
+                grad_output_contig.data_ptr<T>(),
+                input_contig.data_ptr<T>(), rstd_flat.data_ptr<Acc>(),
+                rows, normalized_size, gw_acc, stream);
+            grad_weight = (weight_dtype == acc_dtype)
+                ? gw_acc
+                : gw_acc.to(weight_dtype);
+        }
+        if (weight_shape.size() != 1) {
+            grad_weight = grad_weight.reshape(weight_shape);
+        }
     }
     return {grad_input, grad_weight};
 }

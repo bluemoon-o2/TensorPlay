@@ -2397,14 +2397,67 @@ inline bool fp32_tiled_sdp_allowed(const Context& ctx) {
          (ctx.userEnabledFlashSDP() && !ctx.userEnabledMathSDP());
 }
 
-template <int kWarps, int kBM, int kBN, int kMaxD, bool HasSoftcap>
+struct Fp32MaskDesc {
+  int mode = 0;  // 0: none, 1: bool, 2: float32
+  const void* ptr = nullptr;
+  int64_t bs = 0, hs = 0, rs = 0, cs = 0;
+};
+
+inline bool resolve_fp32_tiled_mask(
+    const std::optional<Tensor>& attn_mask,
+    int64_t B, int64_t Hq, int64_t Tq, int64_t Tk,
+    const Device& device, Fp32MaskDesc& desc) {
+  desc = Fp32MaskDesc{};
+  if (!attn_mask.has_value() || !attn_mask->defined()) {
+    return true;
+  }
+  const Tensor& m = *attn_mask;
+  if (m.device() != device || m.numel() == 0) return false;
+  if (m.dtype() == DType::Bool) {
+    desc.mode = 1;
+  } else if (m.dtype() == DType::Float32) {
+    desc.mode = 2;
+  } else {
+    return false;
+  }
+  const int64_t nd = m.dim();
+  if (nd < 1 || nd > 4) return false;
+  const int64_t target[4] = {B, Hq, Tq, Tk};
+  int64_t strides[4] = {0, 0, 0, 0};
+  for (int64_t d = 0; d < 4; ++d) {
+    const int64_t md = d - (4 - nd);
+    if (md < 0) {
+      strides[d] = 0;
+    } else {
+      const int64_t sz = m.size(md);
+      if (sz == 1) {
+        strides[d] = 0;
+      } else if (sz == target[d]) {
+        strides[d] = m.stride(md);
+      } else {
+        return false;
+      }
+    }
+  }
+  desc.ptr = m.data_ptr();
+  desc.bs = strides[0];
+  desc.hs = strides[1];
+  desc.rs = strides[2];
+  desc.cs = strides[3];
+  return true;
+}
+
+template <int kWarps, int kBM, int kBN, int kMaxD, bool HasSoftcap,
+          int MaskMode = 0>
 __global__ __launch_bounds__(kWarps * 32) void sdpa_fp32_tiled_fwd_kernel(
     const float* __restrict__ q_ptr, const float* __restrict__ k_ptr,
     const float* __restrict__ v_ptr, float* __restrict__ out_ptr,
     float* __restrict__ lse_ptr, int64_t B, int64_t Hq, int64_t Hkv,
     int64_t Tq, int64_t Tk, int64_t D, int64_t q_bs, int64_t q_hs,
     int64_t q_rs, int64_t k_bs, int64_t k_hs, int64_t k_rs, int64_t v_bs,
-    int64_t v_hs, int64_t v_rs, float scale, float softcap, bool is_causal) {
+    int64_t v_hs, int64_t v_rs, float scale, float softcap, bool is_causal,
+    const void* __restrict__ mask_ptr, int64_t m_bs, int64_t m_hs,
+    int64_t m_rs, int64_t m_cs) {
   static_assert(kBM % (kWarps * 4) == 0 && kBN % 8 == 0 && kMaxD % 8 == 0,
                 "Forward tile dimensions must match warp register layout");
   constexpr int kThreads = kWarps * 32;
@@ -2413,6 +2466,7 @@ __global__ __launch_bounds__(kWarps * 32) void sdpa_fp32_tiled_fwd_kernel(
   constexpr int kCN = kBN / 8;
   constexpr int kCD = kMaxD / 8;
   constexpr int kD_pad = kMaxD + 1;
+  static_assert(kRM * kCN <= 32, "Forward mask bitmask must fit in uint32_t");
 #if defined(USE_ROCM)
   constexpr unsigned long long kFullMask = 0xffffffffffffffffull;
 #else
@@ -2461,11 +2515,32 @@ __global__ __launch_bounds__(kWarps * 32) void sdpa_fp32_tiled_fwd_kernel(
     }
   }
 
-  const int64_t max_k = is_causal ? min(Tk, q0 + kBM) : Tk;
+  const int64_t max_k = (MaskMode == 0 && is_causal) ? min(Tk, q0 + kBM) : Tk;
   const int d_lim = static_cast<int>(D);
 
 #pragma unroll 1
   for (int64_t k0 = 0; k0 < max_k; k0 += kBN) {
+    uint32_t keep_bits = 0u;
+    if constexpr (MaskMode == 1) {
+      const bool* m_head =
+          static_cast<const bool*>(mask_ptr) + b * m_bs + hq * m_hs;
+#pragma unroll
+      for (int r = 0; r < kRM; ++r) {
+        const int64_t qg = q0 + warp * kWM + r_lane + r * 4;
+        if (qg < Tq) {
+          const bool* m_row = m_head + qg * m_rs;
+#pragma unroll
+          for (int c = 0; c < kCN; ++c) {
+            const int64_t kg = k0 + c_lane + c * 8;
+            if (kg < Tk && m_row[kg * m_cs]) {
+              keep_bits |= (1u << (r * kCN + c));
+            }
+          }
+        }
+      }
+      if (!__syncthreads_or(keep_bits != 0u)) continue;
+    }
+
     for (int idx = tid; idx < kBN * kMaxD; idx += kThreads) {
       const int n = idx / kMaxD;
       const int d = idx - n * kMaxD;
@@ -2507,22 +2582,49 @@ __global__ __launch_bounds__(kWarps * 32) void sdpa_fp32_tiled_fwd_kernel(
     }
 
     const bool full_tile =
-        (k0 + kBN <= Tk) && (!is_causal || (k0 + kBN - 1 <= q0));
+        (MaskMode == 0) && (k0 + kBN <= Tk) &&
+        (!is_causal || (k0 + kBN - 1 <= q0));
+    const float* fm_head = (MaskMode == 2)
+        ? (static_cast<const float*>(mask_ptr) + b * m_bs + hq * m_hs)
+        : nullptr;
 #pragma unroll
     for (int r = 0; r < kRM; ++r) {
       const int64_t qg = q0 + warp * kWM + r_lane + r * 4;
+      const float* fm_row =
+          (MaskMode == 2 && qg < Tq) ? (fm_head + qg * m_rs) : nullptr;
       float m_loc = -INFINITY;
 #pragma unroll
       for (int c = 0; c < kCN; ++c) {
         const int64_t kg = k0 + c_lane + c * 8;
         float sc;
-        if (full_tile || (kg < Tk && (!is_causal || kg <= qg))) {
-          sc = s_reg[r][c] * scale;
-          if constexpr (HasSoftcap) {
-            sc = softcap * tanhf(sc / softcap);
+        if constexpr (MaskMode == 1) {
+          if (((keep_bits >> (r * kCN + c)) & 1u) != 0u) {
+            sc = s_reg[r][c] * scale;
+            if constexpr (HasSoftcap) {
+              sc = softcap * tanhf(sc / softcap);
+            }
+          } else {
+            sc = -INFINITY;
+          }
+        } else if constexpr (MaskMode == 2) {
+          if (qg < Tq && kg < Tk) {
+            sc = s_reg[r][c] * scale;
+            if constexpr (HasSoftcap) {
+              sc = softcap * tanhf(sc / softcap);
+            }
+            sc += fm_row[kg * m_cs];
+          } else {
+            sc = -INFINITY;
           }
         } else {
-          sc = -INFINITY;
+          if (full_tile || (kg < Tk && (!is_causal || kg <= qg))) {
+            sc = s_reg[r][c] * scale;
+            if constexpr (HasSoftcap) {
+              sc = softcap * tanhf(sc / softcap);
+            }
+          } else {
+            sc = -INFINITY;
+          }
         }
         s_reg[r][c] = sc;
         m_loc = max(m_loc, sc);
@@ -2600,31 +2702,62 @@ __global__ __launch_bounds__(kWarps * 32) void sdpa_fp32_tiled_fwd_kernel(
   }
 }
 
-template <int kWarps, int kBM, int kBN, int kMaxD, bool HasSoftcap>
+template <int kWarps, int kBM, int kBN, int kMaxD, bool HasSoftcap,
+          int MaskMode = 0>
 void launch_sdpa_fp32_tiled_fwd(
     const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out,
     float* lse_ptr, int64_t B, int64_t Hq, int64_t Hkv, int64_t Tq,
     int64_t Tk, int64_t D, float scale, float softcap, bool is_causal,
-    cudaStream_t stream) {
+    const Fp32MaskDesc& mask, cudaStream_t stream) {
   const size_t smem_bytes =
       static_cast<size_t>(kBM + 2 * kBN) * (kMaxD + 1) * sizeof(float);
   dim3 grid(static_cast<unsigned>(B * Hq),
             static_cast<unsigned>((Tq + kBM - 1) / kBM));
-  sdpa_fp32_tiled_fwd_kernel<kWarps, kBM, kBN, kMaxD, HasSoftcap>
+  sdpa_fp32_tiled_fwd_kernel<kWarps, kBM, kBN, kMaxD, HasSoftcap, MaskMode>
       <<<grid, kWarps * 32, smem_bytes, stream>>>(
           q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(),
           out.data_ptr<float>(), lse_ptr, B, Hq, Hkv, Tq, Tk, D,
           q.stride(0), q.stride(1), q.stride(2),
           k.stride(0), k.stride(1), k.stride(2),
           v.stride(0), v.stride(1), v.stride(2),
-          scale, softcap, is_causal);
+          scale, softcap, is_causal,
+          mask.ptr, mask.bs, mask.hs, mask.rs, mask.cs);
   TP_CUDA_CHECK(cudaGetLastError());
+}
+
+template <int MaskMode>
+void dispatch_sdpa_fp32_tiled_fwd_nomaskcap(
+    const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out,
+    float* lse_ptr, int64_t B, int64_t Hq, int64_t Hkv, int64_t Tq,
+    int64_t Tk, int64_t D, float s, bool is_causal,
+    const Fp32MaskDesc& mask, cudaStream_t stream) {
+#if !defined(USE_DCU)
+  if (D <= 32) {
+    launch_sdpa_fp32_tiled_fwd<2, 32, 32, 32, false, MaskMode>(
+        q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, 0.f, is_causal,
+        mask, stream);
+  } else
+#endif
+  if (D <= 64) {
+    launch_sdpa_fp32_tiled_fwd<4, 32, 32, 64, false, MaskMode>(
+        q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, 0.f, is_causal,
+        mask, stream);
+  } else if (D <= 128) {
+    launch_sdpa_fp32_tiled_fwd<4, 32, 16, 128, false, MaskMode>(
+        q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, 0.f, is_causal,
+        mask, stream);
+  } else {
+    launch_sdpa_fp32_tiled_fwd<4, 16, 8, 256, false, MaskMode>(
+        q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, 0.f, is_causal,
+        mask, stream);
+  }
 }
 
 std::tuple<Tensor, Tensor> sdpa_fp32_tiled_forward_cuda(
     const Tensor& query, const Tensor& key, const Tensor& value,
     bool is_causal, std::optional<double> scale, bool enable_gqa,
-    std::optional<double> softcap, bool compute_lse) {
+    std::optional<double> softcap, bool compute_lse,
+    const Fp32MaskDesc& mask = Fp32MaskDesc{}) {
   auto feature_contiguous = [](const Tensor& t) {
     return t.stride(3) == 1 ? t : t.contiguous();
   };
@@ -2651,45 +2784,34 @@ std::tuple<Tensor, Tensor> sdpa_fp32_tiled_forward_cuda(
   if (has_softcap) {
 #if !defined(USE_DCU)
     if (D <= 32) {
-      launch_sdpa_fp32_tiled_fwd<2, 32, 32, 32, true>(
+      launch_sdpa_fp32_tiled_fwd<2, 32, 32, 32, true, 0>(
           q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, cap, is_causal,
-          stream);
+          mask, stream);
     } else
 #endif
     if (D <= 64) {
-      launch_sdpa_fp32_tiled_fwd<4, 32, 32, 64, true>(
+      launch_sdpa_fp32_tiled_fwd<4, 32, 32, 64, true, 0>(
           q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, cap, is_causal,
-          stream);
+          mask, stream);
     } else if (D <= 128) {
-      launch_sdpa_fp32_tiled_fwd<4, 32, 16, 128, true>(
+      launch_sdpa_fp32_tiled_fwd<4, 32, 16, 128, true, 0>(
           q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, cap, is_causal,
-          stream);
+          mask, stream);
     } else {
-      launch_sdpa_fp32_tiled_fwd<4, 16, 8, 256, true>(
+      launch_sdpa_fp32_tiled_fwd<4, 16, 8, 256, true, 0>(
           q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, cap, is_causal,
-          stream);
+          mask, stream);
     }
+  } else if (mask.mode == 1) {
+    dispatch_sdpa_fp32_tiled_fwd_nomaskcap<1>(
+        q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, false, mask, stream);
+  } else if (mask.mode == 2) {
+    dispatch_sdpa_fp32_tiled_fwd_nomaskcap<2>(
+        q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, false, mask, stream);
   } else {
-#if !defined(USE_DCU)
-    if (D <= 32) {
-      launch_sdpa_fp32_tiled_fwd<2, 32, 32, 32, false>(
-          q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, 0.f, is_causal,
-          stream);
-    } else
-#endif
-    if (D <= 64) {
-      launch_sdpa_fp32_tiled_fwd<4, 32, 32, 64, false>(
-          q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, 0.f, is_causal,
-          stream);
-    } else if (D <= 128) {
-      launch_sdpa_fp32_tiled_fwd<4, 32, 16, 128, false>(
-          q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, 0.f, is_causal,
-          stream);
-    } else {
-      launch_sdpa_fp32_tiled_fwd<4, 16, 8, 256, false>(
-          q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, 0.f, is_causal,
-          stream);
-    }
+    dispatch_sdpa_fp32_tiled_fwd_nomaskcap<0>(
+        q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, is_causal, mask,
+        stream);
   }
   return {out, lse};
 }
@@ -2718,7 +2840,7 @@ __global__ void sdpa_fp32_bwd_delta_strided_kernel(
   if (lane == 0) delta_ptr[r] = acc;
 }
 
-template <int kBM, int kBN, int kMaxD, bool HasSoftcap>
+template <int kBM, int kBN, int kMaxD, bool HasSoftcap, int MaskMode = 0>
 __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
     const float* __restrict__ q_ptr, const float* __restrict__ k_ptr,
     const float* __restrict__ v_ptr, const float* __restrict__ do_ptr,
@@ -2728,7 +2850,8 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
     int64_t Tk, int64_t D, int64_t q_bs, int64_t q_hs, int64_t q_rs,
     int64_t k_bs, int64_t k_hs, int64_t k_rs, int64_t v_bs, int64_t v_hs,
     int64_t v_rs, int64_t do_bs, int64_t do_hs, int64_t do_rs, float scale,
-    float softcap, bool is_causal) {
+    float softcap, bool is_causal, const void* __restrict__ mask_ptr,
+    int64_t m_bs, int64_t m_hs, int64_t m_rs, int64_t m_cs) {
   static_assert(kBM % 16 == 0 && kBN % 16 == 0 && kMaxD % 16 == 0,
                 "Tile dimensions must be multiples of 16");
   constexpr int kTM = kBM / 16;
@@ -2736,6 +2859,7 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
   constexpr int kTD = kMaxD / 16;
   constexpr int kD_pad = kMaxD + 1;
   constexpr int kBN_pad = kBN + 1;
+  static_assert(kTM * kTN <= 32, "Backward mask bitmask must fit in uint32_t");
 
   extern __shared__ float smem[];
   float* sK = smem;
@@ -2787,9 +2911,30 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
     }
   }
 
-  const int64_t q_start = is_causal ? (k0 / kBM) * kBM : 0;
+  const int64_t q_start = (MaskMode == 0 && is_causal) ? (k0 / kBM) * kBM : 0;
 #pragma unroll 1
   for (int64_t q0 = q_start; q0 < Tq; q0 += kBM) {
+    uint32_t keep_bits = 0u;
+    if constexpr (MaskMode == 1) {
+      const bool* m_head =
+          static_cast<const bool*>(mask_ptr) + b * m_bs + hq * m_hs;
+#pragma unroll
+      for (int r = 0; r < kTM; ++r) {
+        const int64_t qg = q0 + ty + r * 16;
+        if (qg < Tq) {
+          const bool* m_row = m_head + qg * m_rs;
+#pragma unroll
+          for (int c = 0; c < kTN; ++c) {
+            const int64_t kg = k0 + tx + c * 16;
+            if (kg < Tk && m_row[kg * m_cs]) {
+              keep_bits |= (1u << (r * kTN + c));
+            }
+          }
+        }
+      }
+      if (!__syncthreads_or(keep_bits != 0u)) continue;
+    }
+
     for (int idx = tid; idx < kBM * kMaxD; idx += 256) {
       const int m = idx / kMaxD;
       const int d = idx - m * kMaxD;
@@ -2811,8 +2956,12 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
     const int d_lim = static_cast<int>(D);
     const int m_lim = (q0 + kBM <= Tq) ? kBM : static_cast<int>(Tq - q0);
     const int n_lim = (k0 + kBN <= Tk) ? kBN : static_cast<int>(Tk - k0);
-    const bool full_tile = (q0 + kBM <= Tq) && (k0 + kBN <= Tk) &&
+    const bool full_tile = (MaskMode == 0) && (q0 + kBM <= Tq) &&
+                           (k0 + kBN <= Tk) &&
                            (!is_causal || (k0 + kBN - 1 <= q0));
+    const float* fm_head = (MaskMode == 2)
+        ? (static_cast<const float*>(mask_ptr) + b * m_bs + hq * m_hs)
+        : nullptr;
     {
       float p_reg[kTM][kTN];
 #pragma unroll
@@ -2840,20 +2989,45 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
         const int m = ty + r * 16;
         const int64_t qg = q0 + m;
         const float lse_m = sLse[m];
+        const float* fm_row =
+            (MaskMode == 2 && qg < Tq) ? (fm_head + qg * m_rs) : nullptr;
 #pragma unroll
         for (int c = 0; c < kTN; ++c) {
           const int n = tx + c * 16;
           const int64_t kg = k0 + n;
           float p = 0.f;
           float cd = 1.f;
-          if (full_tile || (qg < Tq && kg < Tk && (!is_causal || kg <= qg))) {
-            float sc = p_reg[r][c] * scale;
-            if constexpr (HasSoftcap) {
-              const float th = tanhf(sc / softcap);
-              sc = softcap * th;
-              cd = 1.f - th * th;
+          if constexpr (MaskMode == 1) {
+            if (((keep_bits >> (r * kTN + c)) & 1u) != 0u) {
+              float sc = p_reg[r][c] * scale;
+              if constexpr (HasSoftcap) {
+                const float th = tanhf(sc / softcap);
+                sc = softcap * th;
+                cd = 1.f - th * th;
+              }
+              p = (isfinite(sc) && isfinite(lse_m)) ? expf(sc - lse_m) : 0.f;
             }
-            p = isfinite(lse_m) ? expf(sc - lse_m) : 0.f;
+          } else if constexpr (MaskMode == 2) {
+            if (qg < Tq && kg < Tk) {
+              float sc = p_reg[r][c] * scale;
+              if constexpr (HasSoftcap) {
+                const float th = tanhf(sc / softcap);
+                sc = softcap * th;
+                cd = 1.f - th * th;
+              }
+              sc += fm_row[kg * m_cs];
+              p = (isfinite(sc) && isfinite(lse_m)) ? expf(sc - lse_m) : 0.f;
+            }
+          } else {
+            if (full_tile || (qg < Tq && kg < Tk && (!is_causal || kg <= qg))) {
+              float sc = p_reg[r][c] * scale;
+              if constexpr (HasSoftcap) {
+                const float th = tanhf(sc / softcap);
+                sc = softcap * th;
+                cd = 1.f - th * th;
+              }
+              p = isfinite(lse_m) ? expf(sc - lse_m) : 0.f;
+            }
           }
           if constexpr (HasSoftcap) cap_deriv[r][c] = cd;
           sP[m * kBN_pad + n] = p;
@@ -2952,7 +3126,8 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
     }
 
     const bool plain_dq_store =
-        (gridDim.x == 1) || (is_causal && k0 == 0 && q0 + kBM <= kBN);
+        (gridDim.x == 1) ||
+        (MaskMode == 0 && is_causal && k0 == 0 && q0 + kBM <= kBN);
 #pragma unroll
     for (int r = 0; r < kTM; ++r) {
       const int64_t qg = q0 + ty + r * 16;
@@ -2994,12 +3169,13 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
   }
 }
 
-template <int kBM, int kBN, int kMaxD, bool HasSoftcap>
+template <int kBM, int kBN, int kMaxD, bool HasSoftcap, int MaskMode = 0>
 void launch_sdpa_fp32_tiled_bwd(
     const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& go,
     const Tensor& lse, const Tensor& delta, Tensor& dQ, Tensor& dK, Tensor& dV,
     int64_t B, int64_t Hq, int64_t Hkv, int64_t Tq, int64_t Tk, int64_t D,
-    float scale, float softcap, bool is_causal, cudaStream_t stream) {
+    float scale, float softcap, bool is_causal, const Fp32MaskDesc& mask,
+    cudaStream_t stream) {
   const size_t smem_bytes =
       (static_cast<size_t>(2 * kBN + 2 * kBM) * (kMaxD + 1) +
        static_cast<size_t>(kBM) * (kBN + 1) +
@@ -3008,13 +3184,13 @@ void launch_sdpa_fp32_tiled_bwd(
   if (smem_bytes > 48 * 1024) {
     TP_CUDA_CHECK(cudaFuncSetAttribute(
         reinterpret_cast<const void*>(
-            &sdpa_fp32_tiled_bwd_kernel<kBM, kBN, kMaxD, HasSoftcap>),
+            &sdpa_fp32_tiled_bwd_kernel<kBM, kBN, kMaxD, HasSoftcap, MaskMode>),
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(smem_bytes)));
   }
   dim3 grid(static_cast<unsigned>((Tk + kBN - 1) / kBN),
             static_cast<unsigned>(Hq), static_cast<unsigned>(B));
-  sdpa_fp32_tiled_bwd_kernel<kBM, kBN, kMaxD, HasSoftcap>
+  sdpa_fp32_tiled_bwd_kernel<kBM, kBN, kMaxD, HasSoftcap, MaskMode>
       <<<grid, 256, smem_bytes, stream>>>(
           q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(),
           go.data_ptr<float>(), lse.data_ptr<float>(), delta.data_ptr<float>(),
@@ -3022,14 +3198,49 @@ void launch_sdpa_fp32_tiled_bwd(
           Hq, Hkv, Tq, Tk, D, q.stride(0), q.stride(1), q.stride(2),
           k.stride(0), k.stride(1), k.stride(2), v.stride(0), v.stride(1),
           v.stride(2), go.stride(0), go.stride(1), go.stride(2), scale,
-          softcap, is_causal);
+          softcap, is_causal, mask.ptr, mask.bs, mask.hs, mask.rs, mask.cs);
   TP_CUDA_CHECK(cudaGetLastError());
 }
+
+#if !defined(USE_DCU)
+template <int MaskMode>
+void dispatch_sdpa_fp32_tiled_bwd_nomaskcap(
+    const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& go,
+    const Tensor& lse, const Tensor& delta, Tensor& dQ, Tensor& dK, Tensor& dV,
+    int64_t B, int64_t Hq, int64_t Hkv, int64_t Tq, int64_t Tk, int64_t D,
+    float s, bool is_causal, int max_smem, const Fp32MaskDesc& mask,
+    cudaStream_t stream) {
+  if (D <= 32) {
+    launch_sdpa_fp32_tiled_bwd<32, 64, 32, false, MaskMode>(
+        q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
+        is_causal, mask, stream);
+  } else if (D <= 64) {
+    if (max_smem >= 84 * 1024) {
+      launch_sdpa_fp32_tiled_bwd<64, 64, 64, false, MaskMode>(
+          q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
+          is_causal, mask, stream);
+    } else {
+      launch_sdpa_fp32_tiled_bwd<32, 32, 64, false, MaskMode>(
+          q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
+          is_causal, mask, stream);
+    }
+  } else if (D <= 128) {
+    launch_sdpa_fp32_tiled_bwd<32, 32, 128, false, MaskMode>(
+        q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
+        is_causal, mask, stream);
+  } else {
+    launch_sdpa_fp32_tiled_bwd<16, 16, 256, false, MaskMode>(
+        q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
+        is_causal, mask, stream);
+  }
+}
+#endif
 
 std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
     const Tensor& grad_output, const Tensor& query, const Tensor& key,
     const Tensor& value, const Tensor& output, const Tensor& logsumexp,
-    bool is_causal, double scale, double softcap) {
+    bool is_causal, double scale, double softcap,
+    const Fp32MaskDesc& mask = Fp32MaskDesc{}) {
   const int64_t B = query.size(0), Hq = query.size(1), Tq = query.size(2),
                 D = query.size(3);
   const int64_t Hkv = key.size(1), Tk = key.size(2);
@@ -3047,6 +3258,7 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
       &max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin,
       getCurrentCUDAStream().device_index()));
   const bool has_softcap = softcap > 0.0;
+  if (has_softcap && mask.mode != 0) return std::nullopt;
 #if defined(USE_DCU)
   // DCU 64 KB LDS fits only D <= 64 tiled FP32 backward.
   if (D > 64) return std::nullopt;
@@ -3076,7 +3288,7 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
 #endif
   const int64_t group = Hq / Hkv;
   Tensor delta = Tensor::empty({B, Hq, Tq}, DType::Float32, query.device());
-  Tensor dQ = (Tk <= chosen_kBN)
+  Tensor dQ = (Tk <= chosen_kBN && mask.mode == 0)
       ? Tensor::empty({B, Hq, Tq, D}, DType::Float32, query.device())
       : Tensor::zeros({B, Hq, Tq, D}, DType::Float32, query.device());
   Tensor dK = (group == 1)
@@ -3105,57 +3317,53 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
   // schedules to keep device IR compact.
   if (D > 64) return std::nullopt;
   if (has_softcap) {
-    launch_sdpa_fp32_tiled_bwd<32, 32, 64, true>(
+    launch_sdpa_fp32_tiled_bwd<32, 32, 64, true, 0>(
         q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, cap,
-        is_causal, stream);
-  } else {
-    launch_sdpa_fp32_tiled_bwd<32, 32, 64, false>(
+        is_causal, mask, stream);
+  } else if (mask.mode == 1) {
+    launch_sdpa_fp32_tiled_bwd<32, 32, 64, false, 1>(
         q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
-        is_causal, stream);
+        false, mask, stream);
+  } else if (mask.mode == 2) {
+    launch_sdpa_fp32_tiled_bwd<32, 32, 64, false, 2>(
+        q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
+        false, mask, stream);
+  } else {
+    launch_sdpa_fp32_tiled_bwd<32, 32, 64, false, 0>(
+        q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
+        is_causal, mask, stream);
   }
 #else
   if (has_softcap) {
     if (D <= 32) {
-      launch_sdpa_fp32_tiled_bwd<32, 32, 32, true>(
+      launch_sdpa_fp32_tiled_bwd<32, 32, 32, true, 0>(
           q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, cap,
-          is_causal, stream);
+          is_causal, mask, stream);
     } else if (D <= 64) {
-      launch_sdpa_fp32_tiled_bwd<32, 32, 64, true>(
+      launch_sdpa_fp32_tiled_bwd<32, 32, 64, true, 0>(
           q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, cap,
-          is_causal, stream);
+          is_causal, mask, stream);
     } else if (D <= 128) {
-      launch_sdpa_fp32_tiled_bwd<32, 32, 128, true>(
+      launch_sdpa_fp32_tiled_bwd<32, 32, 128, true, 0>(
           q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, cap,
-          is_causal, stream);
+          is_causal, mask, stream);
     } else {
-      launch_sdpa_fp32_tiled_bwd<16, 16, 256, true>(
+      launch_sdpa_fp32_tiled_bwd<16, 16, 256, true, 0>(
           q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, cap,
-          is_causal, stream);
+          is_causal, mask, stream);
     }
+  } else if (mask.mode == 1) {
+    dispatch_sdpa_fp32_tiled_bwd_nomaskcap<1>(
+        q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, false,
+        max_smem, mask, stream);
+  } else if (mask.mode == 2) {
+    dispatch_sdpa_fp32_tiled_bwd_nomaskcap<2>(
+        q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, false,
+        max_smem, mask, stream);
   } else {
-    if (D <= 32) {
-      launch_sdpa_fp32_tiled_bwd<32, 64, 32, false>(
-          q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
-          is_causal, stream);
-    } else if (D <= 64) {
-      if (max_smem >= 84 * 1024) {
-        launch_sdpa_fp32_tiled_bwd<64, 64, 64, false>(
-            q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
-            is_causal, stream);
-      } else {
-        launch_sdpa_fp32_tiled_bwd<32, 32, 64, false>(
-            q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
-            is_causal, stream);
-      }
-    } else if (D <= 128) {
-      launch_sdpa_fp32_tiled_bwd<32, 32, 128, false>(
-          q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
-          is_causal, stream);
-    } else {
-      launch_sdpa_fp32_tiled_bwd<16, 16, 256, false>(
-          q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
-          is_causal, stream);
-    }
+    dispatch_sdpa_fp32_tiled_bwd_nomaskcap<0>(
+        q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s,
+        is_causal, max_smem, mask, stream);
   }
 #endif
   return std::make_tuple(std::move(dQ), std::move(dK), std::move(dV));
@@ -3164,7 +3372,8 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
 std::optional<std::tuple<Tensor, Tensor, Tensor>>
 try_sdpa_fp32_tiled_backward_cuda(
     const Tensor& grad_output, const Tensor& query, const Tensor& key,
-    const Tensor& value, bool is_causal, std::optional<double> scale,
+    const Tensor& value, const std::optional<Tensor>& attn_mask,
+    bool is_causal, std::optional<double> scale,
     bool enable_gqa, std::optional<double> softcap) {
   if (query.dtype() != DType::Float32 || key.dtype() != DType::Float32 ||
       value.dtype() != DType::Float32 || grad_output.dtype() != DType::Float32) {
@@ -3194,11 +3403,19 @@ try_sdpa_fp32_tiled_backward_cuda(
       grad_output.device() != query.device()) {
     return std::nullopt;
   }
+  Fp32MaskDesc mask_desc;
+  if (!resolve_fp32_tiled_mask(attn_mask, B, Hq, Tq, Tk, query.device(),
+                               mask_desc)) {
+    return std::nullopt;
+  }
+  if (mask_desc.mode != 0 && (is_causal || composite::softcap_active(softcap))) {
+    return std::nullopt;
+  }
 
   Tensor out, lse;
   bool used_cute_fwd = false;
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
-  if (D == 64 || D == 128) {
+  if (mask_desc.mode == 0 && (D == 64 || D == 128)) {
     int major = 0;
     TP_CUDA_CHECK(cudaDeviceGetAttribute(
         &major, cudaDevAttrComputeCapabilityMajor,
@@ -3219,13 +3436,13 @@ try_sdpa_fp32_tiled_backward_cuda(
   if (!used_cute_fwd) {
     std::tie(out, lse) = sdpa_fp32_tiled_forward_cuda(
         query, key, value, is_causal, scale, enable_gqa, softcap,
-        /*compute_lse=*/true);
+        /*compute_lse=*/true, mask_desc);
   }
   const double s =
       scale.has_value() ? *scale : 1.0 / std::sqrt(static_cast<double>(D));
   const double cap = composite::softcap_active(softcap) ? *softcap : 0.0;
   return sdpa_fp32_tiled_backward_cuda(
-      grad_output, query, key, value, out, lse, is_causal, s, cap);
+      grad_output, query, key, value, out, lse, is_causal, s, cap, mask_desc);
 }
 
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
@@ -3244,11 +3461,12 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cuda(
     TP_THROW(RuntimeError, "sdpa backward: q/k/v/grad_output must be 4D");
   }
   composite::check_softcap_dropout(softcap, dropout_p);
-  if (!attn_mask.has_value() && dropout_p == 0.0 &&
-      query.dtype() == DType::Float32 &&
-      fp32_tiled_sdp_allowed(globalContext())) {
+  if (dropout_p == 0.0 && query.dtype() == DType::Float32 &&
+      fp32_tiled_sdp_allowed(globalContext()) &&
+      !(is_causal && attn_mask.has_value() && attn_mask->defined())) {
     auto tiled = try_sdpa_fp32_tiled_backward_cuda(
-        grad_output, query, key, value, is_causal, scale, enable_gqa, softcap);
+        grad_output, query, key, value, attn_mask, is_causal, scale,
+        enable_gqa, softcap);
     if (tiled.has_value()) return *tiled;
   }
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
@@ -4278,8 +4496,9 @@ Tensor sdpa_kernel_cuda(const Tensor& query, const Tensor& key,
     } else if (backend == SDPBackend::efficient_attention &&
                ctx.userEnabledMemEfficientSDP()) {
       const DType dt = query.dtype();
+      const bool has_mask = attn_mask.has_value() && attn_mask->defined();
       const bool valid_4d =
-          !attn_mask.has_value() && dropout_p == 0.0 &&
+          dropout_p == 0.0 &&
           query.dim() == 4 && key.dim() == 4 && value.dim() == 4 &&
           key.dtype() == dt && value.dtype() == dt &&
           key.size(0) == query.size(0) && value.size(0) == query.size(0) &&
@@ -4294,10 +4513,11 @@ Tensor sdpa_kernel_cuda(const Tensor& query, const Tensor& key,
         if (heads_ok) {
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
           const bool cute_supported =
-              (dt == DType::Float32 && (D == 64 || D == 128)) ||
-              ((dt == DType::Float16 || dt == DType::BFloat16) &&
-               (D == 32 || D == 64 || D == 96 || D == 128 || D == 192 ||
-                D == 256));
+              !has_mask &&
+              ((dt == DType::Float32 && (D == 64 || D == 128)) ||
+               ((dt == DType::Float16 || dt == DType::BFloat16) &&
+                (D == 32 || D == 64 || D == 96 || D == 128 || D == 192 ||
+                 D == 256)));
           if (cute_supported) {
             int major = 0;
             TP_CUDA_CHECK(cudaDeviceGetAttribute(
@@ -4314,17 +4534,25 @@ Tensor sdpa_kernel_cuda(const Tensor& query, const Tensor& key,
           }
 #endif
 #if defined(USE_DCU)
-          if (!composite::softcap_active(softcap) &&
+          if (!has_mask && !composite::softcap_active(softcap) &&
               dcu_sdpa::dcu_flash2_can_serve(query, key, value, enable_gqa)) {
             return dcu_sdpa::sdpa_dcu_flash2_forward(
                 query, key, value, is_causal, scale, enable_gqa,
                 /*lse_out=*/nullptr);
           }
 #endif
-          if (dt == DType::Float32 && D <= 256) {
-            return std::get<0>(sdpa_fp32_tiled_forward_cuda(
-                query, key, value, is_causal, scale, enable_gqa, softcap,
-                /*compute_lse=*/false));
+          if (dt == DType::Float32 && D <= 256 && !(is_causal && has_mask)) {
+            Fp32MaskDesc mask_desc;
+            const bool mask_ok =
+                (!has_mask || !composite::softcap_active(softcap)) &&
+                resolve_fp32_tiled_mask(attn_mask, query.size(0), hq,
+                                        query.size(2), key.size(2),
+                                        query.device(), mask_desc);
+            if (mask_ok) {
+              return std::get<0>(sdpa_fp32_tiled_forward_cuda(
+                  query, key, value, is_causal, scale, enable_gqa, softcap,
+                  /*compute_lse=*/false, mask_desc));
+            }
           }
         }
       }
