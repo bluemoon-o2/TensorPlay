@@ -4,7 +4,9 @@ name: wheel-index
 # releases. The site lives in bluemoon-o2/tensorplay-index; its
 # refresh-manifest workflow re-reads every non-draft release and republishes
 # the PEP 503 index. This workflow keeps one piece of release hygiene local:
-# the rolling nightly release retains only the newest calendar day of wheels.
+# the rolling nightly release retains the newest 3 calendar days per
+# (variant, python/platform) group, giving downstream CI a rollback window
+# without letting faster CPU lanes delete still-building accelerator wheels.
 #
 # The trigger listens on workflow_run rather than release events because
 # every release write here uses the default GITHUB_TOKEN, and GitHub suppresses
@@ -71,7 +73,8 @@ jobs:
           fi
           python .github/scripts/prune_superseded_wheels.py \
             --repo "$GITHUB_REPOSITORY" \
-            --release nightly
+            --release nightly \
+            --keep-days 3
 
       - name: Find wheels missing from the live index
         shell: bash

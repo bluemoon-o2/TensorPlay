@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Keep only the newest calendar day of wheels on a rolling release.
+"""Retain the newest N calendar days of wheels per (variant, python/platform tag).
 
-A rolling nightly release can contain a partial set of wheel tags while
-the matrix is still running. The release therefore retains every wheel
-from the newest calendar day, regardless of which platform or Python tag
-has finished. Within that day, the highest same-tag build is retained.
+A rolling nightly matrix finishes at different times across platforms and
+accelerator lanes. Pruning globally by the newest calendar day deletes still-
+current GPU/ROCm/DCU wheels as soon as a faster CPU lane finishes, and running
+retention inside individual matrix jobs introduces concurrent DELETE races.
 
-Version ordering uses `sort -V`, which orders same-day .postN republishes.
+Run this script solely from the serialized `wheel-index` workflow. Each
+(variant, rest) group independently retains its newest `--keep-days` distinct
+calendar days (default: 3, giving downstream CI a rollback window while staying
+well below GitHub's 1,000-asset release limit). Within each retained day, only
+the highest same-day build is kept (ordered by `sort -V` for .postN republishes).
 
 Usage:
-  prune_superseded_wheels.py --repo OWNER/REPO --release TAG
+  prune_superseded_wheels.py --repo OWNER/REPO --release TAG [--keep-days N]
 """
 
 from __future__ import annotations
@@ -71,7 +75,10 @@ def sort_versions(versions: list[str]) -> list[str]:
     return result.stdout.splitlines()
 
 
-def prune(repo: str, release: str) -> None:
+def prune(repo: str, release: str, keep_days: int = 3) -> None:
+    if keep_days < 1:
+        raise ValueError(f"keep_days must be >= 1, got {keep_days}")
+
     listing = gh(
         "api",
         f"repos/{repo}/releases/tags/{release}",
@@ -91,22 +98,40 @@ def prune(repo: str, release: str) -> None:
         wheels.append(wheel)
 
     if wheels:
-        newest_day = max(wheel.day for wheel in wheels)
-        print(f"retaining nightly wheel day {newest_day}")
         groups: dict[tuple[str, str], list[WheelAsset]] = {}
         for wheel in wheels:
-            if wheel.day != newest_day:
-                delete_asset(repo, wheel, asset_ids, f"superseded by day {newest_day}")
-                continue
             groups.setdefault((wheel.variant, wheel.rest), []).append(wheel)
 
         for (variant, rest), members in sorted(groups.items()):
-            if len(members) == 1:
-                continue
-            newest = sort_versions([member.version for member in members])[-1]
+            label = f"+{variant}-{rest}" if variant else rest
+            days_desc = sorted({member.day for member in members}, reverse=True)
+            retained_days = set(days_desc[:keep_days])
+            print(f"retaining {label} days {sorted(retained_days, reverse=True)}")
+
+            by_day: dict[str, list[WheelAsset]] = {}
             for wheel in members:
-                if wheel.version != newest:
-                    delete_asset(repo, wheel, asset_ids, f"superseded by {newest} for +{variant}-{rest}")
+                if wheel.day not in retained_days:
+                    delete_asset(
+                        repo,
+                        wheel,
+                        asset_ids,
+                        f"outside newest {keep_days} days for {label}",
+                    )
+                    continue
+                by_day.setdefault(wheel.day, []).append(wheel)
+
+            for day, day_members in sorted(by_day.items(), reverse=True):
+                if len(day_members) == 1:
+                    continue
+                newest = sort_versions([member.version for member in day_members])[-1]
+                for wheel in day_members:
+                    if wheel.version != newest:
+                        delete_asset(
+                            repo,
+                            wheel,
+                            asset_ids,
+                            f"superseded by {newest} for {label} ({day})",
+                        )
     for _asset_id, name in unparsed:
         print(f"left untouched (not a wheel name): {name}", file=sys.stderr)
 
@@ -149,8 +174,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="OWNER/REPO of the release")
     parser.add_argument("--release", required=True, help="release tag, e.g. nightly")
+    parser.add_argument(
+        "--keep-days",
+        type=int,
+        default=3,
+        help="distinct calendar days to retain per (variant, python/platform) group",
+    )
     args = parser.parse_args()
-    prune(args.repo, args.release)
+    prune(args.repo, args.release, keep_days=args.keep_days)
 
 
 if __name__ == "__main__":

@@ -434,16 +434,13 @@ jobs:
           build-version: ${{ inputs.build_version }}
           build-number: ${{ inputs.build_number }}
 
-      # ROCm lanes run in a container that mounts the host tool cache at
-      # /__t, but the cached interpreter's pip script keeps its host
-      # /opt/hostedtoolcache shebang, so the pip-cache probe cannot spawn
-      # it there. Skip the pip cache in the container; later steps call
-      # pip through a venv or `python -m pip`, which resolve correctly.
+      # Skip actions/setup-python's per-Python pip cache: it captures large
+      # platform wheels (e.g. MKL / CUDA runtime) per patch version, duplicates
+      # them across 3.11-3.13, and risks evicting the multi-GB CUDA/DTK caches
+      # under the 10 GiB repository limit.
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ inputs.python_version }}
-          cache: ${{ inputs.rocm == '' && 'pip' || '' }}
-          cache-dependency-path: requirements-build.txt
 
       # Self-hosted runners share one tool cache, so several lanes point at
       # the SAME interpreter; letting each job pip-install into it would
@@ -695,16 +692,13 @@ jobs:
           submodules: false
           show-progress: false
 
-      # ROCm lanes run in a container that mounts the host tool cache at
-      # /__t, but the cached interpreter's pip script keeps its host
-      # /opt/hostedtoolcache shebang, so the pip-cache probe cannot spawn
-      # it there. Skip the pip cache in the container; later steps call
-      # pip through a venv or `python -m pip`, which resolve correctly.
+      # Skip actions/setup-python's per-Python pip cache: it captures large
+      # platform wheels (e.g. MKL / CUDA runtime) per patch version, duplicates
+      # them across 3.11-3.13, and risks evicting the multi-GB CUDA/DTK caches
+      # under the 10 GiB repository limit.
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ inputs.python_version }}
-          cache: ${{ inputs.rocm == '' && 'pip' || '' }}
-          cache-dependency-path: requirements-build.txt
 
       - name: Create per-job test venv
         if: ${{ runner.os == 'Linux' }}
@@ -1008,12 +1002,6 @@ jobs:
           gh release upload "$release" dist/*.whl dist/*.sigstore.json \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
-          # The rolling channel keeps only the newest calendar day of wheels,
-          # with one same-day build per wheel tag. Without the prune,
-          # superseded wheels linger and consumers globbing a wheel pattern
-          # get several mutually exclusive versions at once.
-          if [[ "$release" == "nightly" ]]; then
-            python .github/scripts/prune_superseded_wheels.py \
-              --repo "$GITHUB_REPOSITORY" \
-              --release nightly
-          fi
+          # Matrix lanes only upload. Retention pruning runs solely in the
+          # serialized `wheel-index` workflow after upstream runs complete so
+          # faster lanes never race or delete still-current accelerator wheels.
