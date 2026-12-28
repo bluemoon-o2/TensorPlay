@@ -118,6 +118,11 @@ struct GemmPlan {
     // capture and replay inside CUDA graphs.
     std::vector<cublasLtMatmulHeuristicResult_t> candidates;
     int capture_best = -1;
+    // True when cuBLASLt's top-ranked heuristic candidate required split-K or
+    // workspace scratch and was demoted for graph-capture safety.  For plain
+    // (no-bias) GEMMs, classic cublasGemmEx uses cuBLAS's own capture-safe
+    // workspace and runs the full-speed split-K schedule.
+    bool heuristic_top_needs_workspace = false;
     uint32_t hits = 0;
     bool autotuned = false;
     // The one-time comparison also times the classic API on the same
@@ -431,6 +436,11 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
         return plan;
     }
     plan->candidates.resize(returned);
+    if (!plan->candidates.empty() &&
+        !is_capture_safe_lt_algo(plan->candidates[0].algo,
+                                 plan->candidates[0].workspaceSize)) {
+        plan->heuristic_top_needs_workspace = true;
+    }
     for (size_t i = 0; i < plan->candidates.size(); ++i) {
         const auto& candidate = plan->candidates[i];
         plan->workspace_size = std::max(plan->workspace_size, candidate.workspaceSize);
@@ -1070,6 +1080,32 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
     }
 
     const bool tunable_on = tunable::TuningContext::get().isEnabled();
+    // When cuBLASLt's top heuristic candidate wanted split-K / workspace (and
+    // was therefore demoted to a slower non-split-K fallback for capture
+    // safety), route plain no-bias GEMMs through classic cublasGemmEx so both
+    // eager and CUDA-graph capture run cuBLAS's capture-safe split-K schedule.
+    if (!has_bias && pinned_blas != BlasBackend::Cublaslt && !tunable_on &&
+        plan->heuristic_top_needs_workspace) {
+        if (accum != nullptr) {
+            result.copy_(*accum);
+        }
+        beta_ptr = to_scalar_ptr(beta, dtype, 1);
+        CUBLAS_CHECK(cublasGemmEx(
+            CUDAContext::getCublasHandle(),
+            other_transposed ? CUBLAS_OP_T : CUBLAS_OP_N,
+            self_kept_transposed ? CUBLAS_OP_T : CUBLAS_OP_N,
+            static_cast<int>(N), static_cast<int>(M), static_cast<int>(K),
+            alpha_ptr,
+            a_ptr, to_cublas_type(dtype),
+            static_cast<int>(other_transposed ? K : N),
+            b_ptr, to_cublas_type(dtype),
+            static_cast<int>(self_kept_transposed ? M : K),
+            beta_ptr,
+            result.data_ptr(), to_cublas_type(dtype), static_cast<int>(N),
+            to_compute_type(dtype),
+            half_dtype ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT));
+        return;
+    }
     // The tuning-context winner, when it selected a concrete algorithm;
     // null means the plan's top heuristic candidate runs.
     const cublasLtMatmulAlgo_t* chosen_algo = nullptr;
