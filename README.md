@@ -111,7 +111,7 @@ pip install tensorplay-gcu    # Enflame GCU
 ```
 
 > [!NOTE]
-> Prebuilt wheels cover **Python 3.11–3.13**; Python **3.14–3.15** build from source. The `cu132` wheels carry compressed native SASS for SM `7.5`, `8.0`, `8.6`, `9.0`, `10.0`, and `12.0` (nightly also embeds `12.0` PTX). Active wheel matrices live in [`.github/config/cuda-variants.json`](.github/config/cuda-variants.json) and [`.github/config/rocm-variants.json`](.github/config/rocm-variants.json).
+> Prebuilt wheels cover **Python 3.11–3.13**; Python **3.14–3.15** build from source. The `cu132` wheels carry compressed native SASS for SM `7.5`, `8.0`, `8.6`, `9.0`, `10.0`, and `12.0` (nightly also embeds `12.0` PTX). Active wheel matrices live in [`.github/config/cuda-variants.json`](.github/config/cuda-variants.json), [`.github/config/rocm-variants.json`](.github/config/rocm-variants.json), and [`.github/config/dcu-variants.json`](.github/config/dcu-variants.json).
 
 <details>
 <summary><strong>Nightly (preview) builds</strong></summary>

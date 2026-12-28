@@ -111,7 +111,7 @@ pip install tensorplay-gcu    # 燧原 GCU
 ```
 
 > [!NOTE]
-> 预编译 wheel 覆盖 **Python 3.11–3.13**；Python **3.14–3.15** 请源码构建。`cu132` wheel 内置压缩后的 SM `7.5`、`8.0`、`8.6`、`9.0`、`10.0`、`12.0` 原生 SASS（nightly 额外嵌入 `12.0` PTX）。当前生效的构建矩阵见 [`.github/config/cuda-variants.json`](.github/config/cuda-variants.json) 与 [`.github/config/rocm-variants.json`](.github/config/rocm-variants.json)。
+> 预编译 wheel 覆盖 **Python 3.11–3.13**；Python **3.14–3.15** 请源码构建。`cu132` wheel 内置压缩后的 SM `7.5`、`8.0`、`8.6`、`9.0`、`10.0`、`12.0` 原生 SASS（nightly 额外嵌入 `12.0` PTX）。当前生效的构建矩阵见 [`.github/config/cuda-variants.json`](.github/config/cuda-variants.json)、[`.github/config/rocm-variants.json`](.github/config/rocm-variants.json) 与 [`.github/config/dcu-variants.json`](.github/config/dcu-variants.json)。
 
 <details>
 <summary><strong>Nightly（预览版）构建</strong></summary>

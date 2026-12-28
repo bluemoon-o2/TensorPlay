@@ -74,8 +74,10 @@ def _matches_variant(filename: str, variant: str, nightly: bool = False) -> bool
     """Match wheels against an index variant.
 
     Wheel versions carry a PEP 440 local label naming the build variant
-    (for example "+cu128", "+dtk2604", "+rocm72", or "+cpu"). macOS wheels
-    carry no local variant label and are matched only under the "cpu" variant.
+    (for example "+cu128", "+dtk2604", "+dtk2604.multiarch", "+rocm102.multiarch",
+    or "+cpu"). Under PEP 440, hyphens in local labels normalize to dots, so
+    "dtk2604-multiarch" matches "+dtk2604.multiarch". macOS wheels carry no
+    local variant label and are matched only under the "cpu" variant.
     """
     del nightly
     version = filename.split("-", 2)[1] if filename.count("-") >= 2 else ""
@@ -85,7 +87,9 @@ def _matches_variant(filename: str, variant: str, nightly: bool = False) -> bool
             return True
         platform_tag = filename.rsplit("-", 1)[-1].removesuffix(".whl").lower()
         return local_label == "" and "macosx" in platform_tag
-    return local_label == variant
+    normalized_local = local_label.lower().replace("-", ".").replace("_", ".")
+    normalized_variant = variant.lower().replace("-", ".").replace("_", ".")
+    return normalized_local == normalized_variant
 
 
 def _release_wheels(
@@ -264,7 +268,7 @@ def main() -> None:
         variant
         for variant in variants
         if not re.fullmatch(
-            r"(?:cu|rocm|maca|hpcc|mars|corex|dtk|dcu)[0-9]+(?:\.[a-z0-9]+)*|cpu",
+            r"(?:cu|rocm|maca|hpcc|mars|corex|dtk|dcu)[0-9]+(?:[.-][a-z0-9]+)*|cpu",
             variant,
         )
     ]

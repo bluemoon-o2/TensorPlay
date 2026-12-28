@@ -126,15 +126,25 @@ ninja -C build-dcu -j 12 _C
 
 ### Publishing a Wheel
 
+Release variant definitions live in [`.github/config/dcu-variants.json`](../.github/config/dcu-variants.json) (covering single-arch `dtk2604` for `gfx936` and modern multi-arch `dtk2604-multiarch` for `gfx928;gfx936;gfx938`, with zero legacy `gfx906` baggage):
+
 ```bash
+# Single-arch BW1000 wheel (+dtk2604, gfx936):
 export TENSORPLAY_BUILD_VERSION=1.6.0+dtk2604
 export TENSORPLAY_BUILD_NUMBER=1
 export SKBUILD_BUILD_DIR=build-dcu
-export SKBUILD_CMAKE_DEFINE="USE_CUDA=OFF;USE_DCU=ON;USE_MPI=OFF"
+export SKBUILD_CMAKE_DEFINE="USE_CUDA=OFF;USE_DCU=ON;TP_DCU_ARCH=gfx936;USE_MPI=OFF"
+python -m build --wheel --no-isolation --outdir dist
+
+# Multi-arch modern DCU wheel (+dtk2604-multiarch, PEP 440 label +dtk2604.multiarch):
+export TENSORPLAY_BUILD_VERSION=1.6.0+dtk2604-multiarch
+export TENSORPLAY_BUILD_NUMBER=1
+export SKBUILD_BUILD_DIR=build-dcu-multiarch
+export SKBUILD_CMAKE_DEFINE="USE_CUDA=OFF;USE_DCU=ON;TP_DCU_ARCH=gfx928\\;gfx936\\;gfx938;USE_MPI=OFF"
 python -m build --wheel --no-isolation --outdir dist
 ```
 
-`tensorplay/version.py` records `tp.version.dcu`, `tp.version.dcu_arch`, and `tp.version.hip` (with `tp.version.cuda = None`). `tools/build_simple_index.py` recognizes `+dtk*` and `+dcu*` local wheel labels alongside `+cu*`, `+rocm*`, `+hpcc*`, `+maca*`, and `+corex*`.
+`tensorplay/version.py` records `tp.version.dcu`, `tp.version.dcu_arch`, and `tp.version.hip` (with `tp.version.cuda = None`). `tools/build_simple_index.py` recognizes `+dtk*`, `+dtk*-multiarch`, `+dcu*`, and `+dcu*-multiarch` (along with PEP 440 dotted local labels such as `+dtk2604.multiarch`) alongside `+cu*`, `+rocm*`, `+hpcc*`, `+maca*`, and `+corex*`.
 
 ### Validating
 

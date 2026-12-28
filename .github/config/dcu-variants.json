@@ -1,0 +1,12 @@
+[
+  {
+    "variant": "dtk2604",
+    "toolkit": "26.04",
+    "arch": ["gfx936"]
+  },
+  {
+    "variant": "dtk2604-multiarch",
+    "toolkit": "26.04",
+    "arch": ["gfx928", "gfx936", "gfx938"]
+  }
+]
