@@ -215,6 +215,22 @@ def test_lse_attention_differentiates_twice_end_to_end(is_causal):
     assert gradgradcheck(fn, (q, k, v), eps=1e-4, atol=1e-3, rtol=1e-2)
 
 
+@CUDA
+@pytest.mark.parametrize("is_causal", [False, True])
+def test_lse_grouped_attention_differentiates_twice_end_to_end(is_causal):
+    device = "cuda"
+    q = leaf_f32(1, 4, 4, 4, device=device, seed=42)
+    k = leaf_f32(1, 2, 4, 4, device=device, seed=43)
+    v = leaf_f32(1, 2, 4, 4, device=device, seed=44)
+
+    def fn(query, key, value):
+        return F.scaled_dot_product_attention(
+            query, key, value, is_causal=is_causal, enable_gqa=True
+        )
+
+    assert gradgradcheck(fn, (q, k, v), eps=2e-4, atol=2e-3, rtol=2e-2)
+
+
 def test_dropout_backward_does_not_differentiate():
     grad = leaf(1, 1, 3, 2, device="cpu", seed=33)
     q = leaf(1, 1, 3, 2, device="cpu", seed=34)

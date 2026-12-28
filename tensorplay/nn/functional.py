@@ -3998,22 +3998,45 @@ def _grouped_scaled_dot_product_attention(query, key, value, is_causal, softcap=
     # kernel without first repeating the key and value up to the query head
     # count -- that repetition is two full copies of the context between the
     # caller and the kernel, and the kernel does not need them.
-    # On MetaX GPUs, the fused FlashAttention v2 _with_lse kernel natively
-    # supports GQA forward and backward, saving the logsumexp during forward
-    # so backward avoids recomputing the forward pass.
+    # Routing through _scaled_dot_product_attention_with_lse preserves the row
+    # log-sum-exp from forward so backward avoids recomputing the forward pass.
     if (
-        _is_metax_cuda_device(query.device)
-        and (softcap is None or softcap <= 0.0)
-        and 0 < query.size(-1) <= 256
-        and (query.size(-1) % 8) == 0
+        (softcap is None or softcap <= 0.0)
+        and query.dim() == 4
+        and key.dim() == 4
+        and value.dim() == 4
+        and key.size(0) == query.size(0) == value.size(0)
+        and key.size(1) == value.size(1) > 0
+        and query.size(1) % key.size(1) == 0
         and key.size(2) == value.size(2)
-        and _fused_attention_element_type(query, key, value) in (
-            tensorplay.bfloat16, tensorplay.float16
-        )
+        and key.size(-1) == query.size(-1) == value.size(-1)
     ):
-        output, _ = _C._scaled_dot_product_attention_with_lse(
-            query, key, value, is_causal=is_causal)
-        return output
+        dt = _fused_attention_element_type(query, key, value)
+        head_dim = query.size(-1)
+        if _is_metax_cuda_device(query.device):
+            if (
+                0 < head_dim <= 256
+                and (head_dim % 8) == 0
+                and dt in (tensorplay.bfloat16, tensorplay.float16)
+            ):
+                output, _ = _C._scaled_dot_product_attention_with_lse(
+                    query, key, value, is_causal=is_causal)
+                return output
+        elif query.device.type == "cuda":
+            if (
+                (
+                    dt == tensorplay.float32
+                    and 0 < head_dim <= 256
+                    and not tensorplay.compiler.is_compiling()
+                )
+                or (
+                    dt in (tensorplay.bfloat16, tensorplay.float16)
+                    and head_dim in (32, 64, 96, 128, 192, 256)
+                )
+            ):
+                output, _ = _C._scaled_dot_product_attention_with_lse(
+                    query, key, value, is_causal=is_causal)
+                return output
     return _C.scaled_dot_product_attention(
         query, key, value, None, 0.0, is_causal, scale=None, enable_gqa=True,
         softcap=softcap)

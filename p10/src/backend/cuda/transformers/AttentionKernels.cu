@@ -2357,103 +2357,226 @@ inline bool fp32_tiled_sdp_allowed(const Context& ctx) {
          (ctx.userEnabledFlashSDP() && !ctx.userEnabledMathSDP());
 }
 
-__global__ void sdpa_fp32_tiled_fwd_kernel(
+template <int kWarps, int kBM, int kBN, int kMaxD, bool HasSoftcap>
+__global__ __launch_bounds__(kWarps * 32) void sdpa_fp32_tiled_fwd_kernel(
     const float* __restrict__ q_ptr, const float* __restrict__ k_ptr,
     const float* __restrict__ v_ptr, float* __restrict__ out_ptr,
     float* __restrict__ lse_ptr, int64_t B, int64_t Hq, int64_t Hkv,
     int64_t Tq, int64_t Tk, int64_t D, int64_t q_bs, int64_t q_hs,
     int64_t q_rs, int64_t k_bs, int64_t k_hs, int64_t k_rs, int64_t v_bs,
     int64_t v_hs, int64_t v_rs, float scale, float softcap, bool is_causal) {
-  constexpr int kWarps = 4;
-  constexpr int kKTile = 64;
-  constexpr unsigned long long full_mask = 0xffffffffffffffffull;
+  static_assert(kBM % (kWarps * 4) == 0 && kBN % 8 == 0 && kMaxD % 8 == 0,
+                "Forward tile dimensions must match warp register layout");
+  constexpr int kThreads = kWarps * 32;
+  constexpr int kWM = kBM / kWarps;
+  constexpr int kRM = kWM / 4;
+  constexpr int kCN = kBN / 8;
+  constexpr int kCD = kMaxD / 8;
+  constexpr int kD_pad = kMaxD + 1;
+#if defined(USE_ROCM)
+  constexpr unsigned long long kFullMask = 0xffffffffffffffffull;
+#else
+  constexpr unsigned kFullMask = 0xffffffffu;
+#endif
 
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
+  extern __shared__ float smem[];
+  float* sQ = smem;
+  float* sK = sQ + kBM * kD_pad;
+  float* sV = sK + kBN * kD_pad;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int r_lane = lane >> 3;
+  const int c_lane = lane & 7;
+
   const int64_t bh = static_cast<int64_t>(blockIdx.x);
   const int64_t b = bh / Hq;
-  const int64_t hq = bh % Hq;
+  const int64_t hq = bh - b * Hq;
   const int64_t hkv = hq / (Hq / Hkv);
-  const int64_t qg = static_cast<int64_t>(blockIdx.y) * kWarps + warp;
-  if (qg >= Tq) return;
+  const int64_t q0 = static_cast<int64_t>(blockIdx.y) * kBM;
 
-  const float* q_row = q_ptr + b * q_bs + hq * q_hs + qg * q_rs;
+  const float* q_head = q_ptr + b * q_bs + hq * q_hs;
   const float* k_head = k_ptr + b * k_bs + hkv * k_hs;
   const float* v_head = v_ptr + b * v_bs + hkv * v_hs;
-  float* out_row = out_ptr + (bh * Tq + qg) * D;
+  float* out_head = out_ptr + bh * Tq * D;
 
-  __shared__ float probs[kWarps][kKTile];
-  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-  float row_max = -INFINITY;
-  float row_sum = 0.f;
+  for (int idx = tid; idx < kBM * kMaxD; idx += kThreads) {
+    const int m = idx / kMaxD;
+    const int d = idx - m * kMaxD;
+    const int64_t qg = q0 + m;
+    sQ[m * kD_pad + d] = (qg < Tq && d < D) ? q_head[qg * q_rs + d] : 0.f;
+  }
 
-  const int64_t last_k = (is_causal && (qg + 1) < Tk) ? (qg + 1) : Tk;
-  for (int64_t k0 = 0; k0 < last_k; k0 += kKTile) {
-    for (int kk = 0; kk < kKTile; ++kk) {
-      const int64_t kg = k0 + kk;
-      if (kg < last_k) {
-        const float* k_row = k_head + kg * k_rs;
-        float dot = 0.f;
-        for (int64_t d = lane; d < D; d += 32) {
-          dot = fmaf(q_row[d], k_row[d], dot);
-        }
-        dot = warpReduceSum(dot);
-        if (lane == 0) {
-          float sc = dot * scale;
-          if (softcap > 0.f) sc = softcap * tanhf(sc / softcap);
-          probs[warp][kk] = sc;
-        }
-      } else if (lane == 0) {
-        probs[warp][kk] = -INFINITY;
+  float acc_O[kRM][kCD];
+  float row_max[kRM];
+  float row_sum[kRM];
+#pragma unroll
+  for (int r = 0; r < kRM; ++r) {
+    row_max[r] = -INFINITY;
+    row_sum[r] = 0.f;
+#pragma unroll
+    for (int cd = 0; cd < kCD; ++cd) {
+      acc_O[r][cd] = 0.f;
+    }
+  }
+
+  const int64_t max_k = is_causal ? min(Tk, q0 + kBM) : Tk;
+  const int d_lim = static_cast<int>(D);
+
+  for (int64_t k0 = 0; k0 < max_k; k0 += kBN) {
+    for (int idx = tid; idx < kBN * kMaxD; idx += kThreads) {
+      const int n = idx / kMaxD;
+      const int d = idx - n * kMaxD;
+      const int64_t kg = k0 + n;
+      const bool valid = (kg < Tk) && (d < D);
+      sK[n * kD_pad + d] = valid ? k_head[kg * k_rs + d] : 0.f;
+      sV[n * kD_pad + d] = valid ? v_head[kg * v_rs + d] : 0.f;
+    }
+    __syncthreads();
+
+    float s_reg[kRM][kCN];
+#pragma unroll
+    for (int r = 0; r < kRM; ++r) {
+#pragma unroll
+      for (int c = 0; c < kCN; ++c) {
+        s_reg[r][c] = 0.f;
       }
     }
-    __syncwarp(full_mask);
 
-    float tile_max = -INFINITY;
-    for (int kk = lane; kk < kKTile; kk += 32) {
-      tile_max = max(tile_max, probs[warp][kk]);
-    }
-    tile_max = __shfl_sync(full_mask, warpReduceMax(tile_max), 0);
-    const float new_max = max(row_max, tile_max);
-    const float alpha = isfinite(row_max) ? expf(row_max - new_max) : 0.f;
-
-    float tile_sum = 0.f;
-    for (int kk = lane; kk < kKTile; kk += 32) {
-      const float sc = probs[warp][kk];
-      const float p = isfinite(sc) ? expf(sc - new_max) : 0.f;
-      probs[warp][kk] = p;
-      tile_sum += p;
-    }
-    tile_sum = __shfl_sync(full_mask, warpReduceSum(tile_sum), 0);
-    row_sum = row_sum * alpha + tile_sum;
-    row_max = new_max;
-    __syncwarp(full_mask);
-
-    const int64_t rem_k = last_k - k0;
-    const int kk_lim = rem_k < kKTile ? static_cast<int>(rem_k) : kKTile;
+    for (int d = 0; d < d_lim; ++d) {
+      float qv[kRM];
+      float kv[kCN];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const int64_t d = lane + static_cast<int64_t>(j) * 32;
-      if (d >= D) break;
-      float val = acc[j] * alpha;
-      for (int kk = 0; kk < kk_lim; ++kk) {
-        val = fmaf(probs[warp][kk], v_head[(k0 + kk) * v_rs + d], val);
+      for (int r = 0; r < kRM; ++r) {
+        qv[r] = sQ[(warp * kWM + r_lane + r * 4) * kD_pad + d];
       }
-      acc[j] = val;
+#pragma unroll
+      for (int c = 0; c < kCN; ++c) {
+        kv[c] = sK[(c_lane + c * 8) * kD_pad + d];
+      }
+#pragma unroll
+      for (int r = 0; r < kRM; ++r) {
+#pragma unroll
+        for (int c = 0; c < kCN; ++c) {
+          s_reg[r][c] = fmaf(qv[r], kv[c], s_reg[r][c]);
+        }
+      }
     }
-    __syncwarp(full_mask);
+
+    const bool full_tile =
+        (k0 + kBN <= Tk) && (!is_causal || (k0 + kBN - 1 <= q0));
+#pragma unroll
+    for (int r = 0; r < kRM; ++r) {
+      const int64_t qg = q0 + warp * kWM + r_lane + r * 4;
+      float m_loc = -INFINITY;
+#pragma unroll
+      for (int c = 0; c < kCN; ++c) {
+        const int64_t kg = k0 + c_lane + c * 8;
+        float sc;
+        if (full_tile || (kg < Tk && (!is_causal || kg <= qg))) {
+          sc = s_reg[r][c] * scale;
+          if constexpr (HasSoftcap) {
+            sc = softcap * tanhf(sc / softcap);
+          }
+        } else {
+          sc = -INFINITY;
+        }
+        s_reg[r][c] = sc;
+        m_loc = max(m_loc, sc);
+      }
+      m_loc = max(m_loc, __shfl_xor_sync(kFullMask, m_loc, 4, 32));
+      m_loc = max(m_loc, __shfl_xor_sync(kFullMask, m_loc, 2, 32));
+      m_loc = max(m_loc, __shfl_xor_sync(kFullMask, m_loc, 1, 32));
+
+      const float new_max = max(row_max[r], m_loc);
+      const float alpha =
+          isfinite(row_max[r]) ? expf(row_max[r] - new_max) : 0.f;
+      float l_loc = 0.f;
+#pragma unroll
+      for (int c = 0; c < kCN; ++c) {
+        const float sc = s_reg[r][c];
+        const float p = isfinite(sc) ? expf(sc - new_max) : 0.f;
+        s_reg[r][c] = p;
+        l_loc += p;
+      }
+      l_loc += __shfl_xor_sync(kFullMask, l_loc, 4, 32);
+      l_loc += __shfl_xor_sync(kFullMask, l_loc, 2, 32);
+      l_loc += __shfl_xor_sync(kFullMask, l_loc, 1, 32);
+
+      row_sum[r] = row_sum[r] * alpha + l_loc;
+      row_max[r] = new_max;
+#pragma unroll
+      for (int cd = 0; cd < kCD; ++cd) {
+        acc_O[r][cd] *= alpha;
+      }
+    }
+
+    const int kk_lim =
+        static_cast<int>(min(static_cast<int64_t>(kBN), Tk - k0));
+#pragma unroll
+    for (int c = 0; c < kCN; ++c) {
+#pragma unroll
+      for (int src = 0; src < 8; ++src) {
+        const int kk = src + c * 8;
+        if (kk >= kk_lim) break;
+        float vv[kCD];
+#pragma unroll
+        for (int cd = 0; cd < kCD; ++cd) {
+          vv[cd] = sV[kk * kD_pad + (c_lane + cd * 8)];
+        }
+        const int src_lane = (r_lane << 3) | src;
+#pragma unroll
+        for (int r = 0; r < kRM; ++r) {
+          const float pv = __shfl_sync(kFullMask, s_reg[r][c], src_lane, 32);
+#pragma unroll
+          for (int cd = 0; cd < kCD; ++cd) {
+            acc_O[r][cd] = fmaf(pv, vv[cd], acc_O[r][cd]);
+          }
+        }
+      }
+    }
+    __syncthreads();
   }
 
-  const float inv = row_sum > 0.f ? (1.f / row_sum) : 0.f;
 #pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    const int64_t d = lane + static_cast<int64_t>(j) * 32;
-    if (d < D) out_row[d] = acc[j] * inv;
+  for (int r = 0; r < kRM; ++r) {
+    const int64_t qg = q0 + warp * kWM + r_lane + r * 4;
+    if (qg < Tq) {
+      const float inv = row_sum[r] > 0.f ? (1.f / row_sum[r]) : 0.f;
+      float* out_row = out_head + qg * D;
+#pragma unroll
+      for (int cd = 0; cd < kCD; ++cd) {
+        const int d = c_lane + cd * 8;
+        if (d < D) out_row[d] = acc_O[r][cd] * inv;
+      }
+      if (c_lane == 0 && lse_ptr != nullptr) {
+        lse_ptr[bh * Tq + qg] =
+            row_sum[r] > 0.f ? (row_max[r] + logf(row_sum[r])) : -INFINITY;
+      }
+    }
   }
-  if (lane == 0 && lse_ptr != nullptr) {
-    lse_ptr[bh * Tq + qg] =
-        row_sum > 0.f ? (row_max + logf(row_sum)) : -INFINITY;
-  }
+}
+
+template <int kWarps, int kBM, int kBN, int kMaxD, bool HasSoftcap>
+void launch_sdpa_fp32_tiled_fwd(
+    const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out,
+    float* lse_ptr, int64_t B, int64_t Hq, int64_t Hkv, int64_t Tq,
+    int64_t Tk, int64_t D, float scale, float softcap, bool is_causal,
+    cudaStream_t stream) {
+  const size_t smem_bytes =
+      static_cast<size_t>(kBM + 2 * kBN) * (kMaxD + 1) * sizeof(float);
+  dim3 grid(static_cast<unsigned>(B * Hq),
+            static_cast<unsigned>((Tq + kBM - 1) / kBM));
+  sdpa_fp32_tiled_fwd_kernel<kWarps, kBM, kBN, kMaxD, HasSoftcap>
+      <<<grid, kWarps * 32, smem_bytes, stream>>>(
+          q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(),
+          out.data_ptr<float>(), lse_ptr, B, Hq, Hkv, Tq, Tk, D,
+          q.stride(0), q.stride(1), q.stride(2),
+          k.stride(0), k.stride(1), k.stride(2),
+          v.stride(0), v.stride(1), v.stride(2),
+          scale, softcap, is_causal);
+  TP_CUDA_CHECK(cudaGetLastError());
 }
 
 std::tuple<Tensor, Tensor> sdpa_fp32_tiled_forward_cuda(
@@ -2478,20 +2601,48 @@ std::tuple<Tensor, Tensor> sdpa_fp32_tiled_forward_cuda(
   }
   const float s = static_cast<float>(
       scale.has_value() ? *scale : 1.0 / std::sqrt(static_cast<double>(D)));
-  const float cap = composite::softcap_active(softcap)
-      ? static_cast<float>(*softcap)
-      : 0.f;
-  constexpr int kWarps = 4;
-  dim3 grid(static_cast<unsigned>(B * Hq),
-            static_cast<unsigned>((Tq + kWarps - 1) / kWarps));
-  sdpa_fp32_tiled_fwd_kernel<<<grid, kWarps * 32, 0,
-                               getCurrentCUDAStream().stream()>>>(
-      q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(),
-      out.data_ptr<float>(), compute_lse ? lse.data_ptr<float>() : nullptr,
-      B, Hq, Hkv, Tq, Tk, D, q.stride(0), q.stride(1), q.stride(2),
-      k.stride(0), k.stride(1), k.stride(2), v.stride(0), v.stride(1),
-      v.stride(2), s, cap, is_causal);
-  TP_CUDA_CHECK(cudaGetLastError());
+  const bool has_softcap = composite::softcap_active(softcap);
+  const float cap = has_softcap ? static_cast<float>(*softcap) : 0.f;
+  float* lse_ptr = compute_lse ? lse.data_ptr<float>() : nullptr;
+  cudaStream_t stream = getCurrentCUDAStream().stream();
+
+  if (has_softcap) {
+    if (D <= 32) {
+      launch_sdpa_fp32_tiled_fwd<2, 32, 32, 32, true>(
+          q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, cap, is_causal,
+          stream);
+    } else if (D <= 64) {
+      launch_sdpa_fp32_tiled_fwd<4, 32, 32, 64, true>(
+          q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, cap, is_causal,
+          stream);
+    } else if (D <= 128) {
+      launch_sdpa_fp32_tiled_fwd<4, 32, 16, 128, true>(
+          q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, cap, is_causal,
+          stream);
+    } else {
+      launch_sdpa_fp32_tiled_fwd<4, 16, 8, 256, true>(
+          q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, cap, is_causal,
+          stream);
+    }
+  } else {
+    if (D <= 32) {
+      launch_sdpa_fp32_tiled_fwd<2, 32, 32, 32, false>(
+          q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, 0.f, is_causal,
+          stream);
+    } else if (D <= 64) {
+      launch_sdpa_fp32_tiled_fwd<4, 32, 32, 64, false>(
+          q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, 0.f, is_causal,
+          stream);
+    } else if (D <= 128) {
+      launch_sdpa_fp32_tiled_fwd<4, 32, 16, 128, false>(
+          q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, 0.f, is_causal,
+          stream);
+    } else {
+      launch_sdpa_fp32_tiled_fwd<4, 16, 8, 256, false>(
+          q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, 0.f, is_causal,
+          stream);
+    }
+  }
   return {out, lse};
 }
 
@@ -2606,57 +2757,63 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
     __syncthreads();
 
     // 1. S = Q @ K^T * scale, P = exp(S - lse) (zero on masked/padded cells).
-    float p_reg[kTM][kTN];
-#pragma unroll
-    for (int r = 0; r < kTM; ++r)
-#pragma unroll
-      for (int c = 0; c < kTN; ++c) p_reg[r][c] = 0.f;
-
-    for (int d = 0; d < D; ++d) {
-      float qv[kTM];
-      float kv[kTN];
-#pragma unroll
-      for (int r = 0; r < kTM; ++r) qv[r] = sQ[(ty + r * 16) * kD_pad + d];
-#pragma unroll
-      for (int c = 0; c < kTN; ++c) kv[c] = sK[(tx + c * 16) * kD_pad + d];
+    float cap_deriv[HasSoftcap ? kTM : 1][HasSoftcap ? kTN : 1];
+    (void)cap_deriv;
+    const int d_lim = static_cast<int>(D);
+    const int m_lim = (q0 + kBM <= Tq) ? kBM : static_cast<int>(Tq - q0);
+    const int n_lim = (k0 + kBN <= Tk) ? kBN : static_cast<int>(Tk - k0);
+    const bool full_tile = (q0 + kBM <= Tq) && (k0 + kBN <= Tk) &&
+                           (!is_causal || (k0 + kBN - 1 <= q0));
+    {
+      float p_reg[kTM][kTN];
 #pragma unroll
       for (int r = 0; r < kTM; ++r)
 #pragma unroll
-        for (int c = 0; c < kTN; ++c)
-          p_reg[r][c] = fmaf(qv[r], kv[c], p_reg[r][c]);
-    }
+        for (int c = 0; c < kTN; ++c) p_reg[r][c] = 0.f;
 
-    float cap_deriv[HasSoftcap ? kTM : 1][HasSoftcap ? kTN : 1];
-    (void)cap_deriv;
+      for (int d = 0; d < d_lim; ++d) {
+        float qv[kTM];
+        float kv[kTN];
 #pragma unroll
-    for (int r = 0; r < kTM; ++r) {
-      const int m = ty + r * 16;
-      const int64_t qg = q0 + m;
-      const float lse_m = sLse[m];
+        for (int r = 0; r < kTM; ++r) qv[r] = sQ[(ty + r * 16) * kD_pad + d];
 #pragma unroll
-      for (int c = 0; c < kTN; ++c) {
-        const int n = tx + c * 16;
-        const int64_t kg = k0 + n;
-        float p = 0.f;
-        float cd = 1.f;
-        if (qg < Tq && kg < Tk && (!is_causal || kg <= qg)) {
-          float sc = p_reg[r][c] * scale;
-          if constexpr (HasSoftcap) {
-            const float th = tanhf(sc / softcap);
-            sc = softcap * th;
-            cd = 1.f - th * th;
+        for (int c = 0; c < kTN; ++c) kv[c] = sK[(tx + c * 16) * kD_pad + d];
+#pragma unroll
+        for (int r = 0; r < kTM; ++r)
+#pragma unroll
+          for (int c = 0; c < kTN; ++c)
+            p_reg[r][c] = fmaf(qv[r], kv[c], p_reg[r][c]);
+      }
+
+#pragma unroll
+      for (int r = 0; r < kTM; ++r) {
+        const int m = ty + r * 16;
+        const int64_t qg = q0 + m;
+        const float lse_m = sLse[m];
+#pragma unroll
+        for (int c = 0; c < kTN; ++c) {
+          const int n = tx + c * 16;
+          const int64_t kg = k0 + n;
+          float p = 0.f;
+          float cd = 1.f;
+          if (full_tile || (qg < Tq && kg < Tk && (!is_causal || kg <= qg))) {
+            float sc = p_reg[r][c] * scale;
+            if constexpr (HasSoftcap) {
+              const float th = tanhf(sc / softcap);
+              sc = softcap * th;
+              cd = 1.f - th * th;
+            }
+            p = isfinite(lse_m) ? expf(sc - lse_m) : 0.f;
           }
-          p = isfinite(lse_m) ? expf(sc - lse_m) : 0.f;
+          if constexpr (HasSoftcap) cap_deriv[r][c] = cd;
+          sP[m * kBN_pad + n] = p;
         }
-        p_reg[r][c] = p;
-        if constexpr (HasSoftcap) cap_deriv[r][c] = cd;
-        sP[m * kBN_pad + n] = p;
       }
     }
     __syncthreads();
 
     // 2. dV += P^T @ dO.
-    for (int m = 0; m < kBM; ++m) {
+    for (int m = 0; m < m_lim; ++m) {
       float pv[kTN];
       float dov[kTD];
 #pragma unroll
@@ -2677,7 +2834,7 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
 #pragma unroll
       for (int c = 0; c < kTN; ++c) dp_reg[r][c] = 0.f;
 
-    for (int d = 0; d < D; ++d) {
+    for (int d = 0; d < d_lim; ++d) {
       float dov[kTM];
       float vv[kTN];
 #pragma unroll
@@ -2699,7 +2856,7 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
 #pragma unroll
       for (int c = 0; c < kTN; ++c) {
         const int n = tx + c * 16;
-        const float p = p_reg[r][c];
+        const float p = sP[m * kBN_pad + n];
         float ds = (p == 0.f) ? 0.f : (p * (dp_reg[r][c] - delta_m) * scale);
         if constexpr (HasSoftcap) ds *= cap_deriv[r][c];
         sP[m * kBN_pad + n] = ds;
@@ -2708,7 +2865,7 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
     __syncthreads();
 
     // 4. dK += dS^T @ Q.
-    for (int m = 0; m < kBM; ++m) {
+    for (int m = 0; m < m_lim; ++m) {
       float dsv[kTN];
       float qv[kTD];
 #pragma unroll
@@ -2729,7 +2886,7 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
 #pragma unroll
       for (int c = 0; c < kTD; ++c) dq_reg[r][c] = 0.f;
 
-    for (int n = 0; n < kBN; ++n) {
+    for (int n = 0; n < n_lim; ++n) {
       float dsv[kTM];
       float kv[kTD];
 #pragma unroll
@@ -2743,6 +2900,8 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
           dq_reg[r][c] = fmaf(dsv[r], kv[c], dq_reg[r][c]);
     }
 
+    const bool plain_dq_store =
+        (gridDim.x == 1) || (is_causal && k0 == 0 && q0 + kBM <= kBN);
 #pragma unroll
     for (int r = 0; r < kTM; ++r) {
       const int64_t qg = q0 + ty + r * 16;
@@ -2751,7 +2910,11 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
         for (int c = 0; c < kTD; ++c) {
           const int d = tx + c * 16;
           if (d < D) {
-            atomicAdd(&dq_base[qg * D + d], dq_reg[r][c]);
+            if (plain_dq_store) {
+              dq_base[qg * D + d] = dq_reg[r][c];
+            } else {
+              atomicAdd(&dq_base[qg * D + d], dq_reg[r][c]);
+            }
           }
         }
       }
@@ -2846,9 +3009,16 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
   const Tensor go = feature_contiguous(grad_output);
   const Tensor lse = logsumexp.is_contiguous() ? logsumexp : logsumexp.contiguous();
 
+  const int64_t chosen_kBN = has_softcap
+                                 ? (D <= 128 ? 32 : 16)
+                                 : (D <= 32 ? 64
+                                    : (D <= 64 ? (max_smem >= 84 * 1024 ? 64 : 32)
+                                       : (D <= 128 ? 32 : 16)));
   const int64_t group = Hq / Hkv;
   Tensor delta = Tensor::empty({B, Hq, Tq}, DType::Float32, query.device());
-  Tensor dQ = Tensor::zeros({B, Hq, Tq, D}, DType::Float32, query.device());
+  Tensor dQ = (Tk <= chosen_kBN)
+      ? Tensor::empty({B, Hq, Tq, D}, DType::Float32, query.device())
+      : Tensor::zeros({B, Hq, Tq, D}, DType::Float32, query.device());
   Tensor dK = (group == 1)
       ? Tensor::empty({B, Hkv, Tk, D}, DType::Float32, query.device())
       : Tensor::zeros({B, Hkv, Tk, D}, DType::Float32, query.device());
@@ -2870,7 +3040,11 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
   const float s = static_cast<float>(scale);
   const float cap = has_softcap ? static_cast<float>(softcap) : 0.f;
   if (has_softcap) {
-    if (D <= 64) {
+    if (D <= 32) {
+      launch_sdpa_fp32_tiled_bwd<32, 32, 32, true>(
+          q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, cap,
+          is_causal, stream);
+    } else if (D <= 64) {
       launch_sdpa_fp32_tiled_bwd<32, 32, 64, true>(
           q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, cap,
           is_causal, stream);
@@ -2884,7 +3058,11 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
           is_causal, stream);
     }
   } else {
-    if (D <= 64) {
+    if (D <= 32) {
+      launch_sdpa_fp32_tiled_bwd<32, 64, 32, false>(
+          q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
+          is_causal, stream);
+    } else if (D <= 64) {
       if (max_smem >= 84 * 1024) {
         launch_sdpa_fp32_tiled_bwd<64, 64, 64, false>(
             q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
@@ -3365,7 +3543,8 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cuda_with_lse(
           &major, cudaDevAttrComputeCapabilityMajor,
           getCurrentCUDAStream().device_index()));
       if (major >= 8 && query_c.size(2) > 0 && key_c.size(2) > 0 &&
-          query_c.size(0) == key_c.size(0) && query_c.size(1) == key_c.size(1) &&
+          query_c.size(0) == key_c.size(0) &&
+          key_c.size(1) > 0 && query_c.size(1) % key_c.size(1) == 0 &&
           key_c.shape() == value_c.shape() && query_c.shape() == output_c.shape() &&
           query_c.shape() == grad_output_c.shape()) {
         const double s = composite::attention::resolve_scale(
@@ -3384,7 +3563,8 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cuda_with_lse(
       query_c.dim() == 4 && key_c.dim() == 4 && value_c.dim() == 4 &&
       output_c.dim() == 4 && grad_output_c.dim() == 4 &&
       query_c.size(0) == key_c.size(0) && key_c.size(0) == value_c.size(0) &&
-      query_c.size(1) == key_c.size(1) && key_c.size(1) == value_c.size(1) &&
+      key_c.size(1) > 0 && query_c.size(1) % key_c.size(1) == 0 &&
+      key_c.size(1) == value_c.size(1) &&
       key_c.size(2) == value_c.size(2) &&
       query_c.size(3) == key_c.size(3) && key_c.size(3) == value_c.size(3) &&
       query_c.shape() == output_c.shape() &&
@@ -3409,10 +3589,12 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cuda_with_lse(
     return sdpa_backward_from_lse(grad_output_c, query_c, key_c, value_c,
                                   output_c, logsumexp, is_causal);
   }
+  const bool gqa = query_c.dim() == 4 && key_c.dim() == 4 &&
+                   query_c.size(1) != key_c.size(1);
   return sdpa_backward_kernel_cuda(
       grad_output_c, query_c, key_c, value_c, /*attn_mask=*/std::nullopt,
       /*dropout_p=*/0.0, is_causal, /*scale=*/std::nullopt,
-      /*enable_gqa=*/false, /*softcap=*/std::nullopt);
+      /*enable_gqa=*/gqa, /*softcap=*/std::nullopt);
 }
 
 // ---------------------------------------------------------------------------
@@ -4094,17 +4276,20 @@ std::tuple<Tensor, Tensor> sdpa_kernel_cuda_with_lse(
   }
   if (impl == 0 && query.dtype() == DType::Float32 &&
       !fp32_tiled_sdp_allowed(globalContext())) {
+    const bool gqa = query.dim() == 4 && key.dim() == 4 &&
+                     query.size(1) != key.size(1);
     return composite::sdpa_math_composite(
         query, key, value, /*attn_mask=*/std::nullopt, /*dropout_p=*/0.0,
         is_causal, /*dropout_mask=*/std::nullopt, /*scale=*/std::nullopt,
-        /*enable_gqa=*/false, /*softcap=*/std::nullopt);
+        /*enable_gqa=*/gqa, /*softcap=*/std::nullopt);
   }
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
   if (impl == 0 && query.dim() == 4 && key.dim() == 4 && value.dim() == 4 &&
       query.size(3) == 32 &&
       (query.dtype() == DType::Float16 || query.dtype() == DType::BFloat16) &&
       query.dtype() == key.dtype() && query.dtype() == value.dtype() &&
-      query.size(0) == key.size(0) && query.size(1) == key.size(1) &&
+      query.size(0) == key.size(0) &&
+      key.size(1) > 0 && query.size(1) % key.size(1) == 0 &&
       query.size(2) == key.size(2) && query.size(3) == key.size(3) &&
       static_cast<std::vector<int64_t>>(key.shape()) ==
           static_cast<std::vector<int64_t>>(value.shape())) {
@@ -4119,19 +4304,15 @@ std::tuple<Tensor, Tensor> sdpa_kernel_cuda_with_lse(
       Tensor q = feature_contiguous(query);
       Tensor k = feature_contiguous(key);
       Tensor v = feature_contiguous(value);
-      const int64_t B = q.size(0);
-      const int64_t H = q.size(1);
-      const int64_t T = q.size(2);
       const int64_t D = q.size(3);
-      // One head count and one token count, and the head width's own
-      // normaliser: this entry point names none of the three.
       const double s = 1.0 / std::sqrt(static_cast<double>(D));
       Tensor lse;
       SdpaFusedLaunch launch;
       launch.lse_out = &lse;
       launch.window_right = is_causal ? 0 : -1;
+      launch.causal_diagonal_top_left = true;
       return sdpa_fused_forward_cuda(q, k, v, launch, s,
-                                     /*enable_gqa=*/false);
+                                     /*enable_gqa=*/q.size(1) != k.size(1));
     }
   }
 #endif
@@ -4141,7 +4322,8 @@ std::tuple<Tensor, Tensor> sdpa_kernel_cuda_with_lse(
   // statistics out of its kernel.
   if (impl == 0 && query.dim() == 4 && key.dim() == 4 && value.dim() == 4 &&
       query.size(2) != key.size(2) && query.size(0) == key.size(0) &&
-      query.size(1) == key.size(1) && key.size(1) == value.size(1) &&
+      key.size(1) > 0 && query.size(1) % key.size(1) == 0 &&
+      key.size(1) == value.size(1) &&
       query.size(3) == key.size(3) && key.size(3) == value.size(3) &&
       key.size(2) == value.size(2) &&
       query.dtype() == key.dtype() && key.dtype() == value.dtype()) {
@@ -4164,11 +4346,12 @@ std::tuple<Tensor, Tensor> sdpa_kernel_cuda_with_lse(
         SdpaFusedLaunch launch;
         launch.lse_out = &lse;
         launch.window_right = is_causal ? 0 : -1;
+        launch.causal_diagonal_top_left = true;
         return sdpa_fused_forward_cuda(q, k, v, launch, s,
-                                       /*enable_gqa=*/false);
+                                       /*enable_gqa=*/q.size(1) != k.size(1));
       }
 #endif
-    } else if (dtype == DType::Float32 &&
+    } else if (dtype == DType::Float32 && query.size(1) == key.size(1) &&
                (query.size(3) == 64 || query.size(3) == 128)) {
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
       int major = 0;
@@ -4206,16 +4389,22 @@ std::tuple<Tensor, Tensor> sdpa_kernel_cuda_with_lse(
   // The fused schedule writes each row's log-sum-exp as it goes.  A
   // same-length call it serves hands that back, so the backward reads the
   // probabilities off it instead of normalizing every score row again.
+  const bool is_reduced =
+      query.dtype() == DType::Float16 || query.dtype() == DType::BFloat16;
   const bool flash_head =
       query.dim() == 4 &&
       ((query.dtype() == DType::Float32 &&
         (query.size(3) == 64 || query.size(3) == 128)) ||
-       ((query.dtype() == DType::Float16 || query.dtype() == DType::BFloat16) &&
+       (is_reduced &&
         (query.size(3) == 64 || query.size(3) == 96 || query.size(3) == 128 ||
          query.size(3) == 192 || query.size(3) == 256)));
   if (impl == 0 && flash_head && key.dim() == 4 && value.dim() == 4 &&
       query.dtype() == key.dtype() && key.dtype() == value.dtype() &&
-      query.shape() == key.shape() && key.shape() == value.shape()) {
+      query.size(0) == key.size(0) &&
+      query.size(2) == key.size(2) && query.size(3) == key.size(3) &&
+      key.shape() == value.shape() &&
+      (is_reduced ? (key.size(1) > 0 && query.size(1) % key.size(1) == 0)
+                  : (query.size(1) == key.size(1)))) {
     int major = 0;
     TP_CUDA_CHECK(cudaDeviceGetAttribute(
         &major, cudaDevAttrComputeCapabilityMajor,
@@ -4228,11 +4417,12 @@ std::tuple<Tensor, Tensor> sdpa_kernel_cuda_with_lse(
       SdpaFusedLaunch launch;
       launch.lse_out = &lse;
       launch.window_right = is_causal ? 0 : -1;
+      launch.causal_diagonal_top_left = true;
       return sdpa_fused_forward_cuda(
           feature_contiguous(query), feature_contiguous(key),
           feature_contiguous(value), launch,
           1.0 / std::sqrt(static_cast<double>(query.size(3))),
-          /*enable_gqa=*/false);
+          /*enable_gqa=*/query.size(1) != key.size(1));
     }
   }
 #endif
@@ -4240,15 +4430,23 @@ std::tuple<Tensor, Tensor> sdpa_kernel_cuda_with_lse(
       query.dtype() == DType::Float32 && key.dtype() == DType::Float32 &&
       value.dtype() == DType::Float32 &&
       query.size(0) == key.size(0) && key.size(0) == value.size(0) &&
-      query.size(1) == key.size(1) && key.size(1) == value.size(1) &&
+      key.size(1) > 0 && query.size(1) % key.size(1) == 0 &&
+      key.size(1) == value.size(1) &&
       key.size(2) == value.size(2) &&
       query.size(3) == key.size(3) && key.size(3) == value.size(3) &&
-      query.size(3) > 0 && query.size(3) <= 256 &&
-      (query.size(2) >= 256 || key.size(2) >= 256)) {
+      query.size(3) > 0 && query.size(3) <= 256) {
     return sdpa_fp32_tiled_forward_cuda(
         query, key, value, is_causal, /*scale=*/std::nullopt,
-        /*enable_gqa=*/false, /*softcap=*/std::nullopt,
+        /*enable_gqa=*/query.size(1) != key.size(1), /*softcap=*/std::nullopt,
         /*compute_lse=*/true);
+  }
+  if (query.dim() == 4 && key.dim() == 4 && query.size(1) != key.size(1)) {
+    Tensor output = sdpa_kernel_cuda(
+        query, key, value, /*attn_mask=*/std::nullopt, /*dropout_p=*/0.0,
+        is_causal, /*scale=*/std::nullopt, /*enable_gqa=*/true,
+        /*softcap=*/std::nullopt);
+    Tensor lse = Tensor::empty({0}, DType::Float32, query.device());
+    return {output, lse};
   }
   Tensor output = sdpa_kernel_cuda_plain(query, key, value, is_causal, impl);
   Tensor lse = Tensor::empty({0}, DType::Float32, query.device());

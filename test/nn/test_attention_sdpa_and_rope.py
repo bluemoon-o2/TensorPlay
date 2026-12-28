@@ -520,3 +520,75 @@ def test_sdpa_attn_mask_double_backward(device):
         return F.scaled_dot_product_attention(query, key, value, attn_mask=bias)
 
     assert gradgradcheck(fn, (q, k, v, b), atol=1e-5, rtol=1e-4)
+
+
+@CUDA
+@pytest.mark.parametrize("S", [17, 64, 128])
+@pytest.mark.parametrize("Hq,Hkv", [(4, 4), (8, 4)])
+@pytest.mark.parametrize("is_causal", [False, True])
+def test_fp32_sdpa_d32_tiled_gqa_fwd_bwd(S, Hq, Hkv, is_causal):
+    tp.manual_seed(500 + S + Hq + int(is_causal))
+    B, D = 2, 32
+    enable_gqa = Hq != Hkv
+    # Sequence-major [B, S, H, D].transpose(1, 2) inputs matching Transformer projections.
+    q0 = (tp.randn(B, S, Hq, D, device="cuda") * 0.25).transpose(1, 2)
+    k0 = (tp.randn(B, S, Hkv, D, device="cuda") * 0.25).transpose(1, 2)
+    v0 = (tp.randn(B, S, Hkv, D, device="cuda") * 0.25).transpose(1, 2)
+    go = tp.randn(B, Hq, S, D, device="cuda") * 0.25
+
+    q1 = q0.clone().detach().requires_grad_(True)
+    k1 = k0.clone().detach().requires_grad_(True)
+    v1 = v0.clone().detach().requires_grad_(True)
+    o1 = F.scaled_dot_product_attention(
+        q1, k1, v1, is_causal=is_causal, enable_gqa=enable_gqa
+    )
+    o1.backward(go)
+
+    q2 = q0.clone().detach().requires_grad_(True)
+    k2 = k0.clone().detach().requires_grad_(True)
+    v2 = v0.clone().detach().requires_grad_(True)
+    o2 = _math_sdpa_backend_ref(
+        q2, k2, v2, is_causal=is_causal, enable_gqa=enable_gqa
+    )
+    o2.backward(go)
+
+    assert float((o1 - o2).abs().max().item()) < 1e-4
+    assert float((q1.grad - q2.grad).abs().max().item()) < 1e-4
+    assert float((k1.grad - k2.grad).abs().max().item()) < 1e-4
+    assert float((v1.grad - v2.grad).abs().max().item()) < 1e-4
+
+
+@CUDA
+@pytest.mark.parametrize("dtype,head_dim,tol", [
+    (tp.float32, 32, 1e-3),
+    (tp.bfloat16, 32, 5e-2),
+    (tp.bfloat16, 64, 5e-2),
+])
+def test_compiled_sdpa_gqa_fwd_bwd_cuda(dtype, head_dim, tol):
+    tp.manual_seed(600 + head_dim)
+    B, S, Hq, Hkv = 2, 64, 8, 4
+    q0 = (tp.randn(B, S, Hq, head_dim, device="cuda", dtype=dtype) * 0.2).transpose(1, 2)
+    k0 = (tp.randn(B, S, Hkv, head_dim, device="cuda", dtype=dtype) * 0.2).transpose(1, 2)
+    v0 = (tp.randn(B, S, Hkv, head_dim, device="cuda", dtype=dtype) * 0.2).transpose(1, 2)
+    go = tp.randn(B, Hq, S, head_dim, device="cuda", dtype=dtype) * 0.2
+
+    def fn(q, k, v):
+        return F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+
+    qe = q0.clone().detach().requires_grad_(True)
+    ke = k0.clone().detach().requires_grad_(True)
+    ve = v0.clone().detach().requires_grad_(True)
+    oe = fn(qe, ke, ve)
+    oe.backward(go)
+
+    qc = q0.clone().detach().requires_grad_(True)
+    kc = k0.clone().detach().requires_grad_(True)
+    vc = v0.clone().detach().requires_grad_(True)
+    oc = tp.compile(fn)(qc, kc, vc)
+    oc.backward(go)
+
+    assert oc.stride() == oe.stride(), f"stride mismatch: eager={oe.stride()} compiled={oc.stride()}"
+    assert float((oe - oc).abs().max().item()) < tol
+    assert float((qe.grad - qc.grad).abs().max().item()) < tol
+    assert float((ke.grad - kc.grad).abs().max().item()) < tol
+    assert float((ve.grad - vc.grad).abs().max().item()) < tol

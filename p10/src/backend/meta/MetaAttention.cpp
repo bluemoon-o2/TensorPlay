@@ -229,8 +229,14 @@ inline bool sdpa_with_lse_uses_seq_major_out(const Tensor& query,
         !meta_fp32_tiled_sdp_allowed(globalContext())) {
         return false;
     }
+    const bool is_reduced = dt == DType::Float16 || dt == DType::BFloat16;
+    const bool heads_ok = is_reduced
+                              ? (key.size(1) > 0 && query.size(1) % key.size(1) == 0 &&
+                                 key.size(1) == value.size(1))
+                              : (query.size(1) == key.size(1) &&
+                                 key.size(1) == value.size(1));
     if (query.size(0) != key.size(0) || key.size(0) != value.size(0) ||
-        query.size(1) != key.size(1) || key.size(1) != value.size(1) ||
+        !heads_ok ||
         key.size(2) != value.size(2) || query.size(3) != key.size(3) ||
         key.size(3) != value.size(3)) {
         return false;
@@ -501,7 +507,8 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_with_lse_kernel(
         query.dim() == 4 && key.dim() == 4 && value.dim() == 4 &&
         output.dim() == 4 && grad_output.dim() == 4 &&
         query.numel() > 0 && key.numel() > 0 &&
-        query.size(0) == key.size(0) && query.size(1) == key.size(1) &&
+        query.size(0) == key.size(0) &&
+        key.size(1) > 0 && query.size(1) % key.size(1) == 0 &&
         shape_of(key) == shape_of(value) &&
         shape_of(query) == shape_of(output) &&
         shape_of(query) == shape_of(grad_output) &&

@@ -281,7 +281,7 @@ inline LseAdjoints sdpa_lse_double_backward(
     const Tensor& grad_output, const Tensor& query, const Tensor& key,
     const Tensor& value, const Tensor& output, const Tensor& logsumexp,
     bool is_causal, const Tensor& adj_query, const Tensor& adj_key,
-    const Tensor& adj_value) {
+    const Tensor& adj_value, bool fold_lse = false) {
     using ops::add, ops::arange, ops::exp, ops::ge, ops::matmul, ops::mul,
         ops::reshape, ops::sub, ops::sum, ops::transpose, ops::view,
         ops::where, ops::zeros_like;
@@ -327,7 +327,13 @@ inline LseAdjoints sdpa_lse_double_backward(
     Tensor d_probs_adj = mul(probs, score_adj);
     Tensor probs_adj = add(matmul(go, transpose(ggv, -2, -1)),
                            mul(score_adj, sub(d_probs, delta)));
-    Tensor scores_adj = mul(probs_adj, probs);
+    // When logsumexp is not differentiated as an independent input (end-to-end
+    // double backward where output carries grad_fn and logsumexp does not),
+    // fold d(lse)/dS = P into scores_adj so d(dq,dk,dv)/dlse * dlse/d(q,k) is
+    // preserved.
+    Tensor scores_adj = fold_lse
+                            ? softmax_backward_transposed(probs_adj, probs)
+                            : mul(probs_adj, probs);
 
     LseAdjoints out;
     out.grad_output = sub(add(matmul(probs, ggv), matmul(d_probs_adj, v)),
@@ -339,7 +345,9 @@ inline LseAdjoints sdpa_lse_double_backward(
                        Scalar(s));
     out.grad_value = matmul(transpose(d_probs_adj, -2, -1), go);
     out.grad_out = mul(go, mul(share, Scalar(-1)));
-    out.grad_lse = mul(sum(mul(probs_adj, probs), {-1}, false), Scalar(-1));
+    if (!fold_lse) {
+        out.grad_lse = mul(sum(mul(probs_adj, probs), {-1}, false), Scalar(-1));
+    }
     out.grad_output = to(std::move(out.grad_output), grad_output.dtype());
     out.grad_query = to(std::move(out.grad_query), origin);
     out.grad_key = to(std::move(out.grad_key), key.dtype());
@@ -537,24 +545,32 @@ struct ScaledDotProductAttentionBackwardWithLseBackward : public Node {
             return grads;
         }
         if (impl_ == 0 &&
+            (should_compute_output(4) || should_compute_output(5)) &&
             sdpa_bwd_detail::lse_serves(go, q, k, v, o, lse)) {
+            const auto& edges = next_edges();
+            const bool lse_dropped =
+                !should_compute_output(5) ||
+                (edges.size() > 5 && edges[5].function &&
+                 edges[5].input_nr >= edges[5].function->num_inputs());
             const sdpa_bwd_detail::LseAdjoints r =
                 sdpa_bwd_detail::sdpa_lse_double_backward(
                     go, q, k, v, o, lse, is_causal_, adj_query, adj_key,
-                    adj_value);
+                    adj_value, /*fold_lse=*/lse_dropped);
             if (should_compute_output(0)) grads[0] = r.grad_output;
             if (should_compute_output(1)) grads[1] = r.grad_query;
             if (should_compute_output(2)) grads[2] = r.grad_key;
             if (should_compute_output(3)) grads[3] = r.grad_value;
             if (should_compute_output(4)) grads[4] = r.grad_out;
-            if (should_compute_output(5)) grads[5] = r.grad_lse;
+            if (!lse_dropped) grads[5] = r.grad_lse;
             return grads;
         }
         // The composed math the op fell back to reads neither the saved
         // output nor the constant.
+        const bool enable_gqa =
+            q.dim() == 4 && k.dim() == 4 && q.size(1) != k.size(1);
         const sdpa_bwd_detail::MathAdjoints r =
             sdpa_bwd_detail::sdpa_math_double_backward(
-                go, q, k, v, std::nullopt, is_causal_, std::nullopt, false,
+                go, q, k, v, std::nullopt, is_causal_, std::nullopt, enable_gqa,
                 adj_query, adj_key, adj_value);
         if (should_compute_output(0)) grads[0] = r.grad_output;
         if (should_compute_output(1)) grads[1] = r.grad_query;
