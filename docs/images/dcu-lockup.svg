@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 380 88" role="img" aria-label="Hygon DCU">
+  <g transform="translate(12, 7) scale(0.34)">
+    <path fill="#AF1F24" d="M 84 2 Q 89 -1 89 5 L 89 39 Q 89 44 84 47 L 42 73 Q 36 77 36 84 L 36 172 Q 36 178 30 175 L 12 163 Q 0 155 0 140 L 0 74 Q 0 55 16 45 Z"/>
+    <path fill="#AF1F24" d="M 113 216 Q 108 219 108 213 L 108 179 Q 108 174 113 171 L 155 145 Q 161 141 161 134 L 161 46 Q 161 40 167 43 L 185 55 Q 197 63 197 78 L 197 144 Q 197 163 181 173 Z"/>
+    <path fill="#AF1F24" d="M 64 71 Q 64 66 69 69 L 128 108 Q 133 111 133 117 L 133 146 Q 133 151 128 148 L 69 109 Q 64 106 64 100 Z"/>
+  </g>
+  <text x="96" y="51" font-family="'Inter', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="38" font-weight="800" letter-spacing="2.2" fill="#111827">HYGON</text>
+  <rect x="256" y="23" width="2" height="29" rx="1" fill="#CBD5E1"/>
+  <text x="272" y="51" font-family="'Inter', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="38" font-weight="800" letter-spacing="1.8" fill="#AF1F24">DCU</text>
+  <text x="98" y="75" font-family="'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'Inter', sans-serif" font-size="13" font-weight="500" letter-spacing="1.2" fill="#475569">海光深度计算单元 · DTK-HIP WAVE64</text>
+</svg>

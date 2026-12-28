@@ -8,7 +8,7 @@
 
 <div align="center">
 <h3><samp>Travel light. Reach the frontier.</samp></h3>
-<p><samp>Open full-stack AI infrastructure — core compute, lock-free autograd, Gen-3 whole-program compiler, cloud-to-edge deployment, and KV serving — unified across 12 hardware families.</samp></p>
+<p><samp>Open full-stack AI infrastructure — core compute, lock-free autograd, Gen-3 whole-program compiler, cloud-to-edge deployment, and KV serving — unified across multiple hardware families.</samp></p>
 
 <p>
     <a href="https://www.tensorplay.cn/"><strong>Website</strong></a> ·
@@ -62,7 +62,7 @@
 
 ## Why TensorPlay
 
-TensorPlay combines a C++20 tensor core (`P10`), lock-free autograd (`TPX`), a whole-program multi-DSL compiler (`Stax Gen-3`), zero-Python `.play v2` edge binaries, and built-in VMM KV caching in one open codebase across 12 hardware families.
+TensorPlay combines a C++20 tensor core (`P10`), lock-free autograd (`TPX`), a whole-program multi-DSL compiler (`Stax Gen-3`), zero-Python `.play v2` edge binaries, and built-in VMM KV caching in one open codebase across multiple hardware families.
 
 | Dimension | TensorPlay | Conventional Stacks |
 | --- | --- | --- |
@@ -71,7 +71,7 @@ TensorPlay combines a C++20 tensor core (`P10`), lock-free autograd (`TPX`), a w
 | **Frontend & IR** | Native C++20 `GraphCore` IR, PEP 523 `eval_frame`, `PyDict_Watch` **34 ns** guards, zero-frame dispatch, cross-break Autograd | Pure-Python graph tracing, slower cold compile & guard evaluation |
 | **Compiler (`Stax Gen-3`)** | **32-target** registry, fork-free multi-DSL (Triton / TileLang / CuTeDSL / TLE / Edge C++20), **persistent megakernels**, white-box `StageCheckpoint`, 3-tier SASS/HPCC LLIR static analysis | Single-DSL lowering and opaque compilation pipelines |
 | **Cloud → Edge** | Single-launch decode megakernels (Dense, 14-op GQA, Paged-KV W4A16, Sparse MoE) + **zero-Python C11 `.play v2`** (`AVX2` / `NEON` / `RVV Q4_0`) | Separate server and edge export runtimes |
-| **KV Serving & Hardware** | Built-in `VMMPagedCache` / `VMMPrefixCache` (zero-copy radix prefix sharing, page-level CoW, CUDA Graph safe `suspend`/`resume`); **12 backends** | External KV managers; single-vendor optimization focus |
+| **KV Serving & Hardware** | Built-in `VMMPagedCache` / `VMMPrefixCache` (zero-copy radix prefix sharing, page-level CoW, CUDA Graph safe `suspend`/`resume`); **Multiple backends** | External KV managers; single-vendor optimization focus |
 
 ```mermaid
 flowchart TB
@@ -254,16 +254,16 @@ Composable mixers (`MultiheadLatentAttention`, `GatedDeltaNet`, `KimiDeltaAttent
 
 For multi-GPU training (`tprun --nproc-per-node=...`), every parallel axis works directly on plain `nn.Module`: **`DistributedDataParallel`**, **`fully_shard` (FSDP2 / HSDP + DCP)**, **`apply_tensor_parallel`** (`Column`/`Row`/`QKV`/sequence-parallel/vocab-parallel), **`context_parallel_attention` / `RingAttention` / Ulysses CP**, **`ZeroRedundancyOptimizer`**, and **`pipeline()` (`Schedule1F1B` / `ZeroBubble` / `ScheduleDualPipeV`)**. See [**docs/source/distributed.md**](docs/source/distributed.md) and [tutorials](https://www.tensorplay.cn/guide/tutorials).
 
-## Supported Backends (12 Hardware Families)
+## Supported Backends
 
 | Backend | Hardware & Runtime | Enable / Package | Check |
 | --- | --- | --- | --- |
 | <img src="docs/images/backends/cpu.svg" height="16" alt="CPU">&nbsp;**CPU** | x86_64 / aarch64 — SIMD, BLAS, oneDNN, MKL | built in | `tp.cpu.is_available()` |
 | <img src="docs/images/backends/nvidia.svg" height="16" alt="NVIDIA">&nbsp;**CUDA** | NVIDIA GPUs — CUDA 13.2, cuBLASLt, CuTe FlashAttn | `USE_CUDA=ON` / `cu132` wheel | `tp.cuda.is_available()` |
 | <img src="docs/images/backends/amd.svg" height="16" alt="AMD">&nbsp;**ROCm / HIP** | AMD GPUs — ROCm 10.2, MIOpen | `USE_ROCM=ON` / `rocm102-multiarch` | build flag / wheel |
-| <img src="docs/images/backends/metax.png" height="16" alt="MetaX">&nbsp;[**MetaX**](docs/metax.md) | C550 / C500 (曦云) — HPCC 3.8.2 (`htcc`) & MACA 3.3.0 | `USE_METAX=ON` | `tp.cuda.is_available()` |
-| <img src="docs/images/backends/iluvatar.png" height="16" alt="Iluvatar">&nbsp;[**Iluvatar CoreX**](docs/corex.md) | 天垓 / 智铠 — CoreX SDK (`clang++`) | `USE_COREX=ON` | build flag |
-| [**Hygon DCU**](docs/dcu.md) | BW1000 (`gfx936`) / `gfx928` / `gfx938` — DTK 26.04 HIP Wave64, `du_mma` FA2, RCCL 2.22.3 | `USE_DCU=ON` | `tp.dcu.is_available()` |
+| <img src="docs/images/backends/metax.png" height="16" alt="MetaX">&nbsp;[**MetaX**](docs/metax.md) | C550 / C500 (曦云) — HPCC, MACA | `USE_METAX=ON` | `tp.cuda.is_available()` |
+| <img src="docs/images/backends/iluvatar.png" height="16" alt="Iluvatar">&nbsp;[**Iluvatar CoreX**](docs/corex.md) | 天垓 / 智铠 — CoreX SDK | `USE_COREX=ON` | build flag |
+| <img src="docs/images/backends/hygon.png" height="16" alt="Hygon DCU">&nbsp;[**Hygon DCU**](docs/dcu.md) | BW1000 / K100-AI — DTK 26.04, MIOpen, RCCL | `USE_DCU=ON` | `tp.dcu.is_available()` |
 | <img src="docs/images/backends/vulkan.svg" height="16" alt="Vulkan">&nbsp;**Vulkan** | Any Vulkan 1.0+ GPU | `USE_VULKAN=ON` | `tp.is_vulkan_available()` |
 | <img src="docs/images/backends/apple-mps.svg" height="16" alt="Apple">&nbsp;**MPS** | Apple Silicon / Metal GPUs | `USE_MPS=ON` (default on macOS) | `tp.mps.is_available()` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/backends/cambricon-mlu-dark.png"><img src="docs/images/backends/cambricon-mlu.png" height="16" alt="Cambricon"></picture>&nbsp;**Cambricon MLU** | CNRT / CNNL, host fallback | [`tensorplay-mlu`](https://github.com/ohtensorplay/tensorplay-mlu) | `device="mlu"` |
@@ -369,11 +369,11 @@ Built-in domain suites — no extra runtimes to wire up:
 
 ## The Mega Ecosystem
 
-TensorPlay is the core runtime foundation; the **Mega Ecosystem** (`megaTrain`, `MegaInfer`, `megaRL`, `MegaHub`, `megatensors`) builds directly on top of it so training, RL, and serving share one set of operator semantics across 12 hardware families.
+TensorPlay is the core runtime foundation; the **Mega Ecosystem** (`megaTrain`, `MegaInfer`, `megaRL`, `MegaHub`, `megatensors`) builds directly on top of it so training, RL, and serving share one set of operator semantics across multiple hardware families.
 
 | Layer | Project | Responsibility |
 | --- | --- | --- |
-| **Tensor & kernel core** | **TensorPlay** (this repo) | Runtime, dispatcher, kernels, TPX autograd, Stax compiler, 12 backends |
+| **Tensor & kernel core** | **TensorPlay** (this repo) | Runtime, dispatcher, kernels, TPX autograd, Stax compiler, multiple backends |
 | **Training** | **[megaTrain](https://github.com/ohtensorplay/megatrain)** | Optimizers, FSDP / compile / AMP, packing, checkpoint & RNG restore, CE/KL objectives |
 | **Inference & serving** | **[MegaInfer](https://github.com/ohtensorplay/megainfer)** | Continuous batching, paged/prefix KV, quantized KV, multi-LoRA, OpenAI/Anthropic APIs |
 | **RL post-training** | **[megaRL](https://github.com/ohtensorplay/megarl)** | Async control plane, policy versioning, delta weight sync, GRPO / PPO / DPO, agentic RL |

@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/dcu-lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="images/dcu-lockup.svg">
+    <img src="images/dcu-lockup.svg" alt="Hygon DCU 海光" width="380">
+  </picture>
+</p>
+
 <h1 align="center">Hygon DCU (DTK-HIP Wave64) Full-Stack Backend</h1>
 
 <div align="center">
@@ -216,4 +224,4 @@ Measured live on a single **Hygon BW1000 (`gfx936`, 80 CUs, 64 GiB HBM, wave64, 
 
 Apache License 2.0, as the rest of the repository.
 
-*Hygon and DCU are trademarks of Hygon Information Technology Co., Ltd. This project is not affiliated with or endorsed by Hygon Information Technology.*
+*Hygon and DCU are trademarks of Hygon Information Technology Co., Ltd. This project is not affiliated with or endorsed by Hygon Information Technology. The emblem and lockup above are used to identify the supported hardware.*

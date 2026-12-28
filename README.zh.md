@@ -8,7 +8,7 @@
 
 <div align="center">
 <h3><samp>轻装上阵，直抵前沿。</samp></h3>
-<p><samp>面向 12 个硬件后端家族的开放 AI 核心框架：统一张量计算、无锁自动微分、第三代全程序编译器、云到端部署与 VMM KV 服务。</samp></p>
+<p><samp>面向多种硬件后端家族的开放 AI 核心框架：统一张量计算、无锁自动微分、第三代全程序编译器、云到端部署与 VMM KV 服务。</samp></p>
 
 <p>
     <a href="https://www.tensorplay.cn/"><strong>官网</strong></a> ·
@@ -62,7 +62,7 @@
 
 ## 为什么选择 TensorPlay
 
-TensorPlay 在单一开源代码库内集成 C++20 张量核（`P10`）、无锁自动微分（`TPX`）、全程序多 DSL 编译器（`Stax Gen-3`）、零 Python C11 边缘容器（`.play v2`）与 VMM KV 缓存，支持 12 个硬件后端家族，并作为上层 **Mega 生态**（`megaTrain` / `MegaInfer` / `megaRL` / `MegaHub`）的统一算子与运行时底座。
+TensorPlay 在单一开源代码库内集成 C++20 张量核（`P10`）、无锁自动微分（`TPX`）、全程序多 DSL 编译器（`Stax Gen-3`）、零 Python C11 边缘容器（`.play v2`）与 VMM KV 缓存，支持多种硬件后端家族，并作为上层 **Mega 生态**（`megaTrain` / `MegaInfer` / `megaRL` / `MegaHub`）的统一算子与运行时底座。
 
 | 维度 | TensorPlay | 传统框架栈 |
 | --- | --- | --- |
@@ -71,7 +71,7 @@ TensorPlay 在单一开源代码库内集成 C++20 张量核（`P10`）、无锁
 | **前端与 IR** | 原生 C++20 `GraphCore` IR、PEP 523 `eval_frame`、`PyDict_Watch` **34 ns** 守卫、零帧分发、跨断点 Autograd | 纯 Python 构图追踪，冷编译与守卫开销偏高 |
 | **编译器（`Stax Gen-3`）** | **32 目标**注册表、无分叉多 DSL 协商（Triton / TileLang / CuTeDSL / TLE / Edge C++20）、**持久巨核**、白盒 `StageCheckpoint`、3 层 SASS/HPCC LLIR 静态分析 | 单一 DSL 降级、编译流程黑盒化 |
 | **云 → 端部署** | 单次启动解码巨核（Dense、14 算子 GQA、Paged-KV W4A16、稀疏 MoE）+ **零 Python C11 `.play v2`**（`AVX2` / `NEON` / `RVV Q4_0`） | 云端推理引擎与端侧导出运行时割裂 |
-| **KV 服务与硬件** | 内置 `VMMPagedCache` / `VMMPrefixCache`（零拷贝 radix 前缀共享、页级写时复制、不破坏 CUDA Graph 的 `suspend`/`resume`）；**12 家族后端** | 依赖外部 KV 管理器；围绕单一厂商生态优化 |
+| **KV 服务与硬件** | 内置 `VMMPagedCache` / `VMMPrefixCache`（零拷贝 radix 前缀共享、页级写时复制、不破坏 CUDA Graph 的 `suspend`/`resume`）；**多种硬件后端** | 依赖外部 KV 管理器；围绕单一厂商生态优化 |
 
 ```mermaid
 flowchart TB
@@ -254,16 +254,16 @@ out = generate(model, (tp.arange(8) % model.vocab_size).unsqueeze(0), max_new_to
 
 多卡并行（`tprun --nproc-per-node=...`）直接作用于原生 `nn.Module`：**`DistributedDataParallel`**、**`fully_shard`（FSDP2 / HSDP + DCP）**、**`apply_tensor_parallel`**（`Column`/`Row`/`QKV`/序列并行/词表并行）、**`context_parallel_attention` / `RingAttention` / Ulysses CP**、**`ZeroRedundancyOptimizer`**，以及 **`pipeline()`（`Schedule1F1B` / `ZeroBubble` / `ScheduleDualPipeV`）**。详见 [**docs/source/distributed.md**](docs/source/distributed.md) 与 [教程](https://www.tensorplay.cn/guide/tutorials)。
 
-## 支持的后端（12 个硬件家族）
+## 支持的后端
 
 | 后端 | 目标硬件与运行时 | 启用方式 / 包名 | 可用性检查 |
 | --- | --- | --- | --- |
 | <img src="docs/images/backends/cpu.svg" height="16" alt="CPU">&nbsp;**CPU** | x86_64 / aarch64 — SIMD、BLAS、oneDNN、MKL | 内置 | `tp.cpu.is_available()` |
 | <img src="docs/images/backends/nvidia.svg" height="16" alt="NVIDIA">&nbsp;**CUDA** | NVIDIA GPU — CUDA 13.2、cuBLASLt、CuTe FlashAttn | `USE_CUDA=ON` / `cu132` wheel | `tp.cuda.is_available()` |
 | <img src="docs/images/backends/amd.svg" height="16" alt="AMD">&nbsp;**ROCm / HIP** | AMD GPU — ROCm 10.2、MIOpen | `USE_ROCM=ON` / `rocm102-multiarch` | 构建开关 / wheel |
-| <img src="docs/images/backends/metax.png" height="16" alt="MetaX">&nbsp;[**MetaX（沐曦）**](docs/metax.zh.md) | C550 / C500 — HPCC 3.8.2 (`htcc`) & MACA 3.3.0 | `USE_METAX=ON` | `tp.cuda.is_available()` |
-| <img src="docs/images/backends/iluvatar.png" height="16" alt="Iluvatar">&nbsp;[**天数智芯 CoreX**](docs/corex.md) | 天垓 / 智铠 — CoreX SDK (`clang++`) | `USE_COREX=ON` | 构建开关 |
-| [**海光 DCU**](docs/dcu.md) | BW1000 (`gfx936`) / `gfx928` / `gfx938` — DTK 26.04 HIP Wave64、`du_mma` FA2、RCCL 2.22.3 | `USE_DCU=ON` | `tp.dcu.is_available()` |
+| <img src="docs/images/backends/metax.png" height="16" alt="MetaX">&nbsp;[**MetaX（沐曦）**](docs/metax.zh.md) | C550 / C500 — HPCC、MACA | `USE_METAX=ON` | `tp.cuda.is_available()` |
+| <img src="docs/images/backends/iluvatar.png" height="16" alt="Iluvatar">&nbsp;[**天数智芯 CoreX**](docs/corex.md) | 天垓 / 智铠 — CoreX SDK | `USE_COREX=ON` | 构建开关 |
+| <img src="docs/images/backends/hygon.png" height="16" alt="Hygon DCU">&nbsp;[**海光 DCU**](docs/dcu.md) | BW1000 / K100-AI — DTK 26.04、MIOpen、RCCL | `USE_DCU=ON` | `tp.dcu.is_available()` |
 | <img src="docs/images/backends/vulkan.svg" height="16" alt="Vulkan">&nbsp;**Vulkan** | 任意 Vulkan 1.0+ GPU | `USE_VULKAN=ON` | `tp.is_vulkan_available()` |
 | <img src="docs/images/backends/apple-mps.svg" height="16" alt="Apple">&nbsp;**MPS** | Apple Silicon / Metal GPU | `USE_MPS=ON`（macOS 默认开启） | `tp.mps.is_available()` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/backends/cambricon-mlu-dark.png"><img src="docs/images/backends/cambricon-mlu.png" height="16" alt="Cambricon"></picture>&nbsp;**寒武纪 MLU** | CNRT / CNNL，算子缺省回退宿主 | [`tensorplay-mlu`](https://github.com/ohtensorplay/tensorplay-mlu) | `device="mlu"` |
@@ -369,11 +369,11 @@ out = generate(model, (tp.arange(8) % model.vocab_size).unsqueeze(0), max_new_to
 
 ## Mega 生态
 
-TensorPlay 是底层的核心运行时；**Mega 生态**（`megaTrain`、`MegaInfer`、`megaRL`、`MegaHub`、`megatensors`）构建在其之上，各项目不自建张量引擎，而是直接复用同一套运行时、分发器与算子内核，使训练、RL 与推理在 12 个硬件家族上保持一致的算子语义。
+TensorPlay 是底层的核心运行时；**Mega 生态**（`megaTrain`、`MegaInfer`、`megaRL`、`MegaHub`、`megatensors`）构建在其之上，各项目不自建张量引擎，而是直接复用同一套运行时、分发器与算子内核，使训练、RL 与推理在多种硬件家族上保持一致的算子语义。
 
 | 层级 | 项目 | 职责 |
 | --- | --- | --- |
-| **张量与内核核心** | **TensorPlay**（本仓库） | 运行时、分发器、内核、TPX 自动微分、Stax 编译器、12 后端 |
+| **张量与内核核心** | **TensorPlay**（本仓库） | 运行时、分发器、内核、TPX 自动微分、Stax 编译器、多种后端 |
 | **训练引擎** | **[megaTrain](https://github.com/ohtensorplay/megatrain)** | 优化器、FSDP / compile / AMP、token packing、检查点与 RNG 恢复、CE/KL 目标 |
 | **推理与服务** | **[MegaInfer](https://github.com/ohtensorplay/megainfer)** | 连续批处理、分页与前缀 KV、量化 KV、多 LoRA、OpenAI/Anthropic 兼容接口 |
 | **RL 后训练** | **[megaRL](https://github.com/ohtensorplay/megarl)** | 异步控制面、策略版本控制、增量权重同步、GRPO / PPO / DPO、智能体 RL |
