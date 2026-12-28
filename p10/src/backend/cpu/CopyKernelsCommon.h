@@ -278,7 +278,10 @@ void parallel_strided_copy(self_t* dst, const std::vector<int64_t>& dst_strides_
         }
     }
 
-    if (m >= 2 && c_dstr[m - 1] == 1 && c_sstr[m - 1] != 1) {
+    // Only swap an inner unit-stride destination dim when the source dim is
+    // non-unit AND non-broadcast; a broadcast inner dim (c_sstr == 0) with
+    // unit destination stride fills contiguously via broadcast store.
+    if (m >= 2 && c_dstr[m - 1] == 1 && c_sstr[m - 1] != 1 && c_sstr[m - 1] != 0) {
         for (int j = m - 2; j >= 0; --j) {
             if (c_sstr[j] == 1) {
                 std::swap(c_sizes[j], c_sizes[m - 1]);
@@ -289,9 +292,31 @@ void parallel_strided_copy(self_t* dst, const std::vector<int64_t>& dst_strides_
         }
     }
 
-    const int64_t inner_len = c_sizes[m - 1];
-    const int64_t d_is = c_dstr[m - 1];
-    const int64_t s_is = c_sstr[m - 1];
+    // Coalesce adjacent dimensions whose strides form a single regular step
+    // on both source and destination (e.g. 4D slice or broadcast -> 2D loop).
+    int cm = 0;
+    for (int i = 0; i < m; ++i) {
+        if (cm > 0 &&
+            c_dstr[cm - 1] == c_sizes[i] * c_dstr[i] &&
+            c_sstr[cm - 1] == c_sizes[i] * c_sstr[i]) {
+            c_sizes[cm - 1] *= c_sizes[i];
+            c_dstr[cm - 1] = c_dstr[i];
+            c_sstr[cm - 1] = c_sstr[i];
+        } else {
+            c_sizes[cm] = c_sizes[i];
+            c_dstr[cm] = c_dstr[i];
+            c_sstr[cm] = c_sstr[i];
+            ++cm;
+        }
+    }
+    c_sizes.resize(cm);
+    c_dstr.resize(cm);
+    c_sstr.resize(cm);
+
+    const int64_t inner_len = c_sizes[cm - 1];
+    const int64_t d_is = c_dstr[cm - 1];
+    const int64_t s_is = c_sstr[cm - 1];
+    constexpr int64_t kCopyGrain = 8192;
 
     auto copy_range = [&](int64_t dst_off, int64_t src_off, int64_t len) {
         if (d_is == 1 && s_is == 1) {
@@ -301,32 +326,59 @@ void parallel_strided_copy(self_t* dst, const std::vector<int64_t>& dst_strides_
             } else {
                 cast_contiguous(dst + dst_off, src + src_off, len);
             }
+        } else if (d_is == 1 && s_is == 0) {
+            const self_t val = copy_cast<self_t>(src[src_off]);
+            std::fill_n(dst + dst_off, len, val);
         } else {
             for (int64_t i = 0; i < len; ++i)
                 dst[dst_off + i * d_is] = copy_cast<self_t>(src[src_off + i * s_is]);
         }
     };
 
-    if (m == 1) {
-        parallel::parallel_for(0, inner_len, parallel::GRAIN_SIZE,
+    if (cm == 1) {
+        parallel::parallel_for(0, inner_len, kCopyGrain,
                                [&](int64_t b, int64_t e) {
                                    copy_range(b * d_is, b * s_is, e - b);
                                });
         return;
     }
 
-    const int od = m - 1;
+    const int od = cm - 1;
     const int64_t outer =
         std::accumulate(c_sizes.begin(), c_sizes.begin() + od, int64_t{1},
                         std::multiplies<int64_t>{});
     const int64_t grain =
-        std::max<int64_t>(1, parallel::GRAIN_SIZE / std::max<int64_t>(inner_len, 1));
+        std::max<int64_t>(1, kCopyGrain / std::max<int64_t>(inner_len, 1));
+
+    if (od == 1) {
+        const int64_t od0 = c_dstr[0];
+        const int64_t os0 = c_sstr[0];
+        parallel::parallel_for(0, outer, grain, [&](int64_t b, int64_t e) {
+            int64_t d_off = b * od0;
+            int64_t s_off = b * os0;
+            for (int64_t o = b; o < e; ++o) {
+                copy_range(d_off, s_off, inner_len);
+                d_off += od0;
+                s_off += os0;
+            }
+        });
+        return;
+    }
+
     std::vector<int64_t> outer_sizes(c_sizes.begin(), c_sizes.end() - 1);
     std::vector<int64_t> outer_dstr(c_dstr.begin(), c_dstr.end() - 1);
     std::vector<int64_t> outer_sstr(c_sstr.begin(), c_sstr.end() - 1);
 
-    parallel::parallel_for(0, outer, grain, [&]([[maybe_unused]] int64_t b, int64_t e) {
-        std::vector<int64_t> idx(od, 0);
+    parallel::parallel_for(0, outer, grain, [&](int64_t b, int64_t e) {
+        int64_t idx_buf[16];
+        std::vector<int64_t> idx_heap;
+        int64_t* idx = idx_buf;
+        if (od > 16) {
+            idx_heap.assign(od, 0);
+            idx = idx_heap.data();
+        } else {
+            for (int i = 0; i < od; ++i) idx[i] = 0;
+        }
         int64_t d_off = 0, s_off = 0;
         int64_t rest = b;
         for (int i = od - 1; i >= 0; --i) {

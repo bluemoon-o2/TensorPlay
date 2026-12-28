@@ -505,11 +505,250 @@ struct LogitScalar {
 // Arithmetic
 // ===========================================================================
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+static inline bool ops_cpu_has_avx2f() {
+    static const bool ok = __builtin_cpu_supports("avx2") != 0 &&
+                           __builtin_cpu_supports("fma") != 0;
+    return ok;
+}
+
+__attribute__((target("avx2,fma")))
+static void rsub_scalar_f32_avx2(const float* src, float* dst, int64_t n,
+                                 float other, float alpha) {
+    const __m256 vo = _mm256_set1_ps(other);
+    int64_t i = 0;
+    if (alpha == 1.0f) {
+        for (; i + 32 <= n; i += 32) {
+            _mm256_storeu_ps(dst + i, _mm256_sub_ps(vo, _mm256_loadu_ps(src + i)));
+            _mm256_storeu_ps(dst + i + 8, _mm256_sub_ps(vo, _mm256_loadu_ps(src + i + 8)));
+            _mm256_storeu_ps(dst + i + 16, _mm256_sub_ps(vo, _mm256_loadu_ps(src + i + 16)));
+            _mm256_storeu_ps(dst + i + 24, _mm256_sub_ps(vo, _mm256_loadu_ps(src + i + 24)));
+        }
+        for (; i + 8 <= n; i += 8)
+            _mm256_storeu_ps(dst + i, _mm256_sub_ps(vo, _mm256_loadu_ps(src + i)));
+        for (; i < n; ++i) dst[i] = other - src[i];
+    } else {
+        const __m256 va = _mm256_set1_ps(alpha);
+        for (; i + 32 <= n; i += 32) {
+            _mm256_storeu_ps(dst + i, _mm256_fnmadd_ps(va, _mm256_loadu_ps(src + i), vo));
+            _mm256_storeu_ps(dst + i + 8, _mm256_fnmadd_ps(va, _mm256_loadu_ps(src + i + 8), vo));
+            _mm256_storeu_ps(dst + i + 16, _mm256_fnmadd_ps(va, _mm256_loadu_ps(src + i + 16), vo));
+            _mm256_storeu_ps(dst + i + 24, _mm256_fnmadd_ps(va, _mm256_loadu_ps(src + i + 24), vo));
+        }
+        for (; i + 8 <= n; i += 8)
+            _mm256_storeu_ps(dst + i, _mm256_fnmadd_ps(va, _mm256_loadu_ps(src + i), vo));
+        for (; i < n; ++i) dst[i] = other - alpha * src[i];
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static void rsub_scalar_f32_avx2_2d(const char* a_ptr, char* r_ptr,
+                                    int64_t size0, int64_t size1,
+                                    int64_t os0, int64_t os1,
+                                    float other, float alpha) {
+    const __m256 vo = _mm256_set1_ps(other);
+    if (alpha == 1.0f) {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float* src = reinterpret_cast<const float*>(a_ptr);
+            float* dst = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(dst + i, _mm256_sub_ps(vo, _mm256_loadu_ps(src + i)));
+                _mm256_storeu_ps(dst + i + 8, _mm256_sub_ps(vo, _mm256_loadu_ps(src + i + 8)));
+                _mm256_storeu_ps(dst + i + 16, _mm256_sub_ps(vo, _mm256_loadu_ps(src + i + 16)));
+                _mm256_storeu_ps(dst + i + 24, _mm256_sub_ps(vo, _mm256_loadu_ps(src + i + 24)));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(dst + i, _mm256_sub_ps(vo, _mm256_loadu_ps(src + i)));
+            for (; i < size0; ++i) dst[i] = other - src[i];
+            r_ptr += os0; a_ptr += os1;
+        }
+    } else {
+        const __m256 va = _mm256_set1_ps(alpha);
+        for (int64_t j = 0; j < size1; ++j) {
+            const float* src = reinterpret_cast<const float*>(a_ptr);
+            float* dst = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(dst + i, _mm256_fnmadd_ps(va, _mm256_loadu_ps(src + i), vo));
+                _mm256_storeu_ps(dst + i + 8, _mm256_fnmadd_ps(va, _mm256_loadu_ps(src + i + 8), vo));
+                _mm256_storeu_ps(dst + i + 16, _mm256_fnmadd_ps(va, _mm256_loadu_ps(src + i + 16), vo));
+                _mm256_storeu_ps(dst + i + 24, _mm256_fnmadd_ps(va, _mm256_loadu_ps(src + i + 24), vo));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(dst + i, _mm256_fnmadd_ps(va, _mm256_loadu_ps(src + i), vo));
+            for (; i < size0; ++i) dst[i] = other - alpha * src[i];
+            r_ptr += os0; a_ptr += os1;
+        }
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static void rsub_scalar_f64_avx2(const double* src, double* dst, int64_t n,
+                                 double other, double alpha) {
+    const __m256d vo = _mm256_set1_pd(other);
+    int64_t i = 0;
+    if (alpha == 1.0) {
+        for (; i + 16 <= n; i += 16) {
+            _mm256_storeu_pd(dst + i, _mm256_sub_pd(vo, _mm256_loadu_pd(src + i)));
+            _mm256_storeu_pd(dst + i + 4, _mm256_sub_pd(vo, _mm256_loadu_pd(src + i + 4)));
+            _mm256_storeu_pd(dst + i + 8, _mm256_sub_pd(vo, _mm256_loadu_pd(src + i + 8)));
+            _mm256_storeu_pd(dst + i + 12, _mm256_sub_pd(vo, _mm256_loadu_pd(src + i + 12)));
+        }
+        for (; i + 4 <= n; i += 4)
+            _mm256_storeu_pd(dst + i, _mm256_sub_pd(vo, _mm256_loadu_pd(src + i)));
+        for (; i < n; ++i) dst[i] = other - src[i];
+    } else {
+        const __m256d va = _mm256_set1_pd(alpha);
+        for (; i + 16 <= n; i += 16) {
+            _mm256_storeu_pd(dst + i, _mm256_fnmadd_pd(va, _mm256_loadu_pd(src + i), vo));
+            _mm256_storeu_pd(dst + i + 4, _mm256_fnmadd_pd(va, _mm256_loadu_pd(src + i + 4), vo));
+            _mm256_storeu_pd(dst + i + 8, _mm256_fnmadd_pd(va, _mm256_loadu_pd(src + i + 8), vo));
+            _mm256_storeu_pd(dst + i + 12, _mm256_fnmadd_pd(va, _mm256_loadu_pd(src + i + 12), vo));
+        }
+        for (; i + 4 <= n; i += 4)
+            _mm256_storeu_pd(dst + i, _mm256_fnmadd_pd(va, _mm256_loadu_pd(src + i), vo));
+        for (; i < n; ++i) dst[i] = other - alpha * src[i];
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static void sigmoid_bwd_f32_avx2(const float* gp, const float* op, float* dp,
+                                 int64_t n) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m256 o0 = _mm256_loadu_ps(op + i);
+        const __m256 o1 = _mm256_loadu_ps(op + i + 8);
+        const __m256 o2 = _mm256_loadu_ps(op + i + 16);
+        const __m256 o3 = _mm256_loadu_ps(op + i + 24);
+        _mm256_storeu_ps(dp + i, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(gp + i), o0), _mm256_sub_ps(one, o0)));
+        _mm256_storeu_ps(dp + i + 8, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(gp + i + 8), o1), _mm256_sub_ps(one, o1)));
+        _mm256_storeu_ps(dp + i + 16, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(gp + i + 16), o2), _mm256_sub_ps(one, o2)));
+        _mm256_storeu_ps(dp + i + 24, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(gp + i + 24), o3), _mm256_sub_ps(one, o3)));
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 o0 = _mm256_loadu_ps(op + i);
+        _mm256_storeu_ps(dp + i, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(gp + i), o0), _mm256_sub_ps(one, o0)));
+    }
+    for (; i < n; ++i) dp[i] = gp[i] * op[i] * (1.0f - op[i]);
+}
+
+__attribute__((target("avx2,fma")))
+static void sigmoid_bwd_f64_avx2(const double* gp, const double* op, double* dp,
+                                 int64_t n) {
+    const __m256d one = _mm256_set1_pd(1.0);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256d o0 = _mm256_loadu_pd(op + i);
+        const __m256d o1 = _mm256_loadu_pd(op + i + 4);
+        const __m256d o2 = _mm256_loadu_pd(op + i + 8);
+        const __m256d o3 = _mm256_loadu_pd(op + i + 12);
+        _mm256_storeu_pd(dp + i, _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(gp + i), o0), _mm256_sub_pd(one, o0)));
+        _mm256_storeu_pd(dp + i + 4, _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(gp + i + 4), o1), _mm256_sub_pd(one, o1)));
+        _mm256_storeu_pd(dp + i + 8, _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(gp + i + 8), o2), _mm256_sub_pd(one, o2)));
+        _mm256_storeu_pd(dp + i + 12, _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(gp + i + 12), o3), _mm256_sub_pd(one, o3)));
+    }
+    for (; i + 4 <= n; i += 4) {
+        const __m256d o0 = _mm256_loadu_pd(op + i);
+        _mm256_storeu_pd(dp + i, _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(gp + i), o0), _mm256_sub_pd(one, o0)));
+    }
+    for (; i < n; ++i) dp[i] = gp[i] * op[i] * (1.0 - op[i]);
+}
+
+__attribute__((target("avx2,fma")))
+static void tanh_bwd_f32_avx2(const float* gp, const float* op, float* dp,
+                              int64_t n) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m256 o0 = _mm256_loadu_ps(op + i);
+        const __m256 o1 = _mm256_loadu_ps(op + i + 8);
+        const __m256 o2 = _mm256_loadu_ps(op + i + 16);
+        const __m256 o3 = _mm256_loadu_ps(op + i + 24);
+        _mm256_storeu_ps(dp + i, _mm256_mul_ps(_mm256_loadu_ps(gp + i), _mm256_fnmadd_ps(o0, o0, one)));
+        _mm256_storeu_ps(dp + i + 8, _mm256_mul_ps(_mm256_loadu_ps(gp + i + 8), _mm256_fnmadd_ps(o1, o1, one)));
+        _mm256_storeu_ps(dp + i + 16, _mm256_mul_ps(_mm256_loadu_ps(gp + i + 16), _mm256_fnmadd_ps(o2, o2, one)));
+        _mm256_storeu_ps(dp + i + 24, _mm256_mul_ps(_mm256_loadu_ps(gp + i + 24), _mm256_fnmadd_ps(o3, o3, one)));
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 o0 = _mm256_loadu_ps(op + i);
+        _mm256_storeu_ps(dp + i, _mm256_mul_ps(_mm256_loadu_ps(gp + i), _mm256_fnmadd_ps(o0, o0, one)));
+    }
+    for (; i < n; ++i) dp[i] = gp[i] * (1.0f - op[i] * op[i]);
+}
+#endif
+
+constexpr int64_t kOpsArithGrain = 8192;
+
 Tensor rsub_scalar_cpu(const Tensor& self, const Scalar& other, const Scalar& alpha) {
     // Reversed subtraction: other - alpha * self, under weak scalar promotion.
     // alpha scales the subtrahend, which is self here, not other.
     DType dt = scalar_promote(self.dtype(), other);
-    Tensor sc = self.to(dt).contiguous();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (ops_cpu_has_avx2f() && self.dtype() == dt &&
+        !other.isComplex() && !alpha.isComplex() &&
+        (dt == DType::Float32 || dt == DType::Float64)) {
+        Tensor out = Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()), dt, self.device());
+        const int64_t n = self.numel();
+        if (n == 0) return out;
+        if (dt == DType::Float32) {
+            const float ov = other.to<float>();
+            const float av = alpha.to<float>();
+            if (self.is_contiguous()) {
+                const float* sp = self.data_ptr<float>();
+                float* dp = out.data_ptr<float>();
+                parallel_for(0, n, kOpsArithGrain, [&](int64_t b, int64_t e) {
+                    rsub_scalar_f32_avx2(sp + b, dp + b, e - b, ov, av);
+                });
+            } else {
+                TensorIterator iter = TensorIteratorConfig()
+                    .add_borrowed_output(out)
+                    .add_borrowed_const_input(self)
+                    .resize_outputs(false)
+                    .set_check_mem_overlap(false)
+                    .build();
+                iter.for_each([ov, av](char** data, const int64_t* strides,
+                                       int64_t size0, int64_t size1) {
+                    char* r_ptr = data[0];
+                    const char* a_ptr = data[1];
+                    const int64_t is0 = strides[0], is1 = strides[1];
+                    const int64_t os0 = strides[2], os1 = strides[3];
+                    if (is0 == 4 && is1 == 4) {
+                        rsub_scalar_f32_avx2_2d(a_ptr, r_ptr, size0, size1, os0, os1, ov, av);
+                    } else if (is0 == 4 && is1 == 0) {
+                        for (int64_t j = 0; j < size1; ++j) {
+                            const float val = ov - av * (*reinterpret_cast<const float*>(a_ptr));
+                            std::fill_n(reinterpret_cast<float*>(r_ptr), size0, val);
+                            r_ptr += os0; a_ptr += os1;
+                        }
+                    } else {
+                        for (int64_t j = 0; j < size1; ++j) {
+                            for (int64_t i = 0; i < size0; ++i) {
+                                *reinterpret_cast<float*>(r_ptr + i * is0) =
+                                    ov - av * (*reinterpret_cast<const float*>(a_ptr + i * is1));
+                            }
+                            r_ptr += os0; a_ptr += os1;
+                        }
+                    }
+                }, kOpsArithGrain);
+            }
+            return out;
+        } else {
+            const double ov = other.toDouble();
+            const double av = alpha.toDouble();
+            if (self.is_contiguous()) {
+                const double* sp = self.data_ptr<double>();
+                double* dp = out.data_ptr<double>();
+                parallel_for(0, n, kOpsArithGrain, [&](int64_t b, int64_t e) {
+                    rsub_scalar_f64_avx2(sp + b, dp + b, e - b, ov, av);
+                });
+                return out;
+            }
+        }
+    }
+#endif
+    Tensor sc = (self.dtype() == dt ? self : self.to(dt)).contiguous();
     Tensor out = Tensor::empty(static_cast<std::vector<int64_t>>(sc.shape()), dt, self.device());
     double o = other.toDouble(), al = alpha.toDouble();
     int64_t n = sc.numel();
@@ -518,7 +757,7 @@ Tensor rsub_scalar_cpu(const Tensor& self, const Scalar& other, const Scalar& al
         const ctype* sp = sc.data_ptr<ctype>(); \
         ctype* dp = out.data_ptr<ctype>(); \
         ctype ov = static_cast<ctype>(o), av = static_cast<ctype>(al); \
-        parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) { \
+        parallel_for(0, n, kOpsArithGrain, [&](int64_t b, int64_t e) { \
             for (int64_t i = b; i < e; ++i) dp[i] = static_cast<ctype>(ov - av * sp[i]); \
         }); \
         break; \
@@ -2296,6 +2535,35 @@ struct LogitGradPair {
 };
 
 Tensor sigmoid_backward_cpu(const Tensor& grad_output, const Tensor& output) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (ops_cpu_has_avx2f() && grad_output.device() == output.device() &&
+        grad_output.dtype() == output.dtype() &&
+        (grad_output.dtype() == DType::Float32 || grad_output.dtype() == DType::Float64) &&
+        grad_output.is_contiguous() && output.is_contiguous() &&
+        grad_output.shape() == output.shape()) {
+        Tensor out = Tensor::empty(
+            static_cast<std::vector<int64_t>>(grad_output.shape()),
+            grad_output.dtype(), grad_output.device());
+        const int64_t n = out.numel();
+        if (n == 0) return out;
+        if (grad_output.dtype() == DType::Float32) {
+            const float* gp = grad_output.data_ptr<float>();
+            const float* op = output.data_ptr<float>();
+            float* dp = out.data_ptr<float>();
+            parallel_for(0, n, kOpsArithGrain, [&](int64_t b, int64_t e) {
+                sigmoid_bwd_f32_avx2(gp + b, op + b, dp + b, e - b);
+            });
+        } else {
+            const double* gp = grad_output.data_ptr<double>();
+            const double* op = output.data_ptr<double>();
+            double* dp = out.data_ptr<double>();
+            parallel_for(0, n, kOpsArithGrain, [&](int64_t b, int64_t e) {
+                sigmoid_bwd_f64_avx2(gp + b, op + b, dp + b, e - b);
+            });
+        }
+        return out;
+    }
+#endif
     return binary_same_kernel(grad_output, output, SigmoidGradPair{}, "sigmoid_backward");
 }
 Tensor& sigmoid_backward_out_cpu(const Tensor& grad_output, const Tensor& output,
@@ -2304,6 +2572,25 @@ Tensor& sigmoid_backward_out_cpu(const Tensor& grad_output, const Tensor& output
                                   SigmoidGradPair{});
 }
 Tensor tanh_backward_cpu(const Tensor& grad_output, const Tensor& output) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (ops_cpu_has_avx2f() && grad_output.device() == output.device() &&
+        grad_output.dtype() == DType::Float32 && output.dtype() == DType::Float32 &&
+        grad_output.is_contiguous() && output.is_contiguous() &&
+        grad_output.shape() == output.shape()) {
+        Tensor out = Tensor::empty(
+            static_cast<std::vector<int64_t>>(grad_output.shape()),
+            DType::Float32, grad_output.device());
+        const int64_t n = out.numel();
+        if (n == 0) return out;
+        const float* gp = grad_output.data_ptr<float>();
+        const float* op = output.data_ptr<float>();
+        float* dp = out.data_ptr<float>();
+        parallel_for(0, n, kOpsArithGrain, [&](int64_t b, int64_t e) {
+            tanh_bwd_f32_avx2(gp + b, op + b, dp + b, e - b);
+        });
+        return out;
+    }
+#endif
     return binary_same_kernel(grad_output, output, TanhGradPair{}, "tanh_backward");
 }
 Tensor& tanh_backward_out_cpu(const Tensor& grad_output, const Tensor& output,

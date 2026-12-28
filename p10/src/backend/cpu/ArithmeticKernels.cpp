@@ -1009,14 +1009,14 @@ static void binary_f64_vec_scalar_a(int code, double a, const double* b, double*
     else binary_f64_avx256_scalar_a(code, a, b, y, n, alpha);
 }
 
+constexpr int64_t kArithGrain = 8192;
+
 // TensorIterator's native CPU kernels parallelize contiguous scalar and
-// wrapped-scalar operations at the same grain size as ordinary pointwise
-// kernels.  Keep the target-specific loop above single-purpose, but add the
-// same scheduling around it so a large optimizer tensor does not silently
-// become a one-thread AVX-512 loop.
+// wrapped-scalar operations at a finer elementwise grain so mid-sized tensors
+// utilize all worker threads while small tensors remain serial.
 inline void scalar_f32_contiguous(int code, const float* a, float* y,
                                    int64_t n, float scalar) {
-    parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+    parallel_for(0, n, kArithGrain, [&](int64_t begin, int64_t end) {
         if (cpu_has_avx512())
             scalar_f32_avx512(code, a + begin, y + begin, end - begin, scalar);
         else
@@ -1026,7 +1026,7 @@ inline void scalar_f32_contiguous(int code, const float* a, float* y,
 
 inline void scalar_f64_contiguous(int code, const double* a, double* y,
                                    int64_t n, double scalar) {
-    parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+    parallel_for(0, n, kArithGrain, [&](int64_t begin, int64_t end) {
         if (cpu_has_avx512())
             scalar_f64_avx512(code, a + begin, y + begin, end - begin, scalar);
         else
@@ -1036,7 +1036,7 @@ inline void scalar_f64_contiguous(int code, const double* a, double* y,
 
 inline void binary_f32_contiguous(int code, const float* a, const float* b,
                                    float* y, int64_t n, float alpha) {
-    parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+    parallel_for(0, n, kArithGrain, [&](int64_t begin, int64_t end) {
         if (cpu_has_avx512())
             binary_f32_avx512(code, a + begin, b + begin, y + begin,
                               end - begin, alpha);
@@ -1048,7 +1048,7 @@ inline void binary_f32_contiguous(int code, const float* a, const float* b,
 
 inline void binary_f64_contiguous(int code, const double* a, const double* b,
                                    double* y, int64_t n, double alpha) {
-    parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+    parallel_for(0, n, kArithGrain, [&](int64_t begin, int64_t end) {
         if (cpu_has_avx512())
             binary_f64_avx512(code, a + begin, b + begin, y + begin,
                               end - begin, alpha);
@@ -1056,6 +1056,641 @@ inline void binary_f64_contiguous(int code, const double* a, const double* b,
             binary_f64_avx256(code, a + begin, b + begin, y + begin,
                               end - begin, alpha);
     });
+}
+
+// 2D strided/broadcast SIMD loops for TensorIterator::for_each(loop2d_t).
+// Hoisting the outer row loop inside the target-attributed functions removes
+// per-row indirect callback and ISA dispatch overhead on strided and broadcast
+// views.
+__attribute__((target("avx2,fma")))
+void binary_f32_avx256_2d(int code, const char* a_ptr, const char* b_ptr,
+                          char* r_ptr, int64_t size0, int64_t size1,
+                          int64_t os0, int64_t os1, int64_t os2, float alpha) {
+    const __m256 va = _mm256_set1_ps(alpha);
+    if (code == BIN_MUL) {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float* a = reinterpret_cast<const float*>(a_ptr);
+            const float* b = reinterpret_cast<const float*>(b_ptr);
+            float* y = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(y + i, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+                _mm256_storeu_ps(y + i + 8, _mm256_mul_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)));
+                _mm256_storeu_ps(y + i + 16, _mm256_mul_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16)));
+                _mm256_storeu_ps(y + i + 24, _mm256_mul_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24)));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(y + i, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+            for (; i < size0; ++i) y[i] = a[i] * b[i];
+            r_ptr += os0; a_ptr += os1; b_ptr += os2;
+        }
+    } else if (code == BIN_DIV) {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float* a = reinterpret_cast<const float*>(a_ptr);
+            const float* b = reinterpret_cast<const float*>(b_ptr);
+            float* y = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(y + i, _mm256_div_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+                _mm256_storeu_ps(y + i + 8, _mm256_div_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)));
+                _mm256_storeu_ps(y + i + 16, _mm256_div_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16)));
+                _mm256_storeu_ps(y + i + 24, _mm256_div_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24)));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(y + i, _mm256_div_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+            for (; i < size0; ++i) y[i] = a[i] / b[i];
+            r_ptr += os0; a_ptr += os1; b_ptr += os2;
+        }
+    } else if (alpha == 1.0f) {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float* a = reinterpret_cast<const float*>(a_ptr);
+            const float* b = reinterpret_cast<const float*>(b_ptr);
+            float* y = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(y + i, _mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+                _mm256_storeu_ps(y + i + 8, _mm256_add_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)));
+                _mm256_storeu_ps(y + i + 16, _mm256_add_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16)));
+                _mm256_storeu_ps(y + i + 24, _mm256_add_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24)));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(y + i, _mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+            for (; i < size0; ++i) y[i] = a[i] + b[i];
+            r_ptr += os0; a_ptr += os1; b_ptr += os2;
+        }
+    } else if (alpha == -1.0f) {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float* a = reinterpret_cast<const float*>(a_ptr);
+            const float* b = reinterpret_cast<const float*>(b_ptr);
+            float* y = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(y + i, _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+                _mm256_storeu_ps(y + i + 8, _mm256_sub_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)));
+                _mm256_storeu_ps(y + i + 16, _mm256_sub_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16)));
+                _mm256_storeu_ps(y + i + 24, _mm256_sub_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24)));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(y + i, _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+            for (; i < size0; ++i) y[i] = a[i] - b[i];
+            r_ptr += os0; a_ptr += os1; b_ptr += os2;
+        }
+    } else {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float* a = reinterpret_cast<const float*>(a_ptr);
+            const float* b = reinterpret_cast<const float*>(b_ptr);
+            float* y = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(y + i, _mm256_fmadd_ps(va, _mm256_loadu_ps(b + i), _mm256_loadu_ps(a + i)));
+                _mm256_storeu_ps(y + i + 8, _mm256_fmadd_ps(va, _mm256_loadu_ps(b + i + 8), _mm256_loadu_ps(a + i + 8)));
+                _mm256_storeu_ps(y + i + 16, _mm256_fmadd_ps(va, _mm256_loadu_ps(b + i + 16), _mm256_loadu_ps(a + i + 16)));
+                _mm256_storeu_ps(y + i + 24, _mm256_fmadd_ps(va, _mm256_loadu_ps(b + i + 24), _mm256_loadu_ps(a + i + 24)));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(y + i, _mm256_fmadd_ps(va, _mm256_loadu_ps(b + i), _mm256_loadu_ps(a + i)));
+            for (; i < size0; ++i) y[i] = a[i] + alpha * b[i];
+            r_ptr += os0; a_ptr += os1; b_ptr += os2;
+        }
+    }
+}
+
+__attribute__((target("avx2,fma")))
+void binary_f32_avx256_scalar_b_2d(int code, const char* a_ptr, const char* b_ptr,
+                                   char* r_ptr, int64_t size0, int64_t size1,
+                                   int64_t os0, int64_t os1, int64_t os2, float alpha) {
+    if (code == BIN_MUL) {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float* a = reinterpret_cast<const float*>(a_ptr);
+            const float bv = *reinterpret_cast<const float*>(b_ptr);
+            const __m256 vb = _mm256_set1_ps(bv);
+            float* y = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(y + i, _mm256_mul_ps(_mm256_loadu_ps(a + i), vb));
+                _mm256_storeu_ps(y + i + 8, _mm256_mul_ps(_mm256_loadu_ps(a + i + 8), vb));
+                _mm256_storeu_ps(y + i + 16, _mm256_mul_ps(_mm256_loadu_ps(a + i + 16), vb));
+                _mm256_storeu_ps(y + i + 24, _mm256_mul_ps(_mm256_loadu_ps(a + i + 24), vb));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(y + i, _mm256_mul_ps(_mm256_loadu_ps(a + i), vb));
+            for (; i < size0; ++i) y[i] = a[i] * bv;
+            r_ptr += os0; a_ptr += os1; b_ptr += os2;
+        }
+    } else if (code == BIN_DIV) {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float* a = reinterpret_cast<const float*>(a_ptr);
+            const float bv = *reinterpret_cast<const float*>(b_ptr);
+            const __m256 vb = _mm256_set1_ps(bv);
+            float* y = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(y + i, _mm256_div_ps(_mm256_loadu_ps(a + i), vb));
+                _mm256_storeu_ps(y + i + 8, _mm256_div_ps(_mm256_loadu_ps(a + i + 8), vb));
+                _mm256_storeu_ps(y + i + 16, _mm256_div_ps(_mm256_loadu_ps(a + i + 16), vb));
+                _mm256_storeu_ps(y + i + 24, _mm256_div_ps(_mm256_loadu_ps(a + i + 24), vb));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(y + i, _mm256_div_ps(_mm256_loadu_ps(a + i), vb));
+            for (; i < size0; ++i) y[i] = a[i] / bv;
+            r_ptr += os0; a_ptr += os1; b_ptr += os2;
+        }
+    } else {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float* a = reinterpret_cast<const float*>(a_ptr);
+            const float bv = alpha * (*reinterpret_cast<const float*>(b_ptr));
+            const __m256 vb = _mm256_set1_ps(bv);
+            float* y = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(y + i, _mm256_add_ps(_mm256_loadu_ps(a + i), vb));
+                _mm256_storeu_ps(y + i + 8, _mm256_add_ps(_mm256_loadu_ps(a + i + 8), vb));
+                _mm256_storeu_ps(y + i + 16, _mm256_add_ps(_mm256_loadu_ps(a + i + 16), vb));
+                _mm256_storeu_ps(y + i + 24, _mm256_add_ps(_mm256_loadu_ps(a + i + 24), vb));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(y + i, _mm256_add_ps(_mm256_loadu_ps(a + i), vb));
+            for (; i < size0; ++i) y[i] = a[i] + bv;
+            r_ptr += os0; a_ptr += os1; b_ptr += os2;
+        }
+    }
+}
+
+__attribute__((target("avx2,fma")))
+void binary_f32_avx256_scalar_a_2d(int code, const char* a_ptr, const char* b_ptr,
+                                   char* r_ptr, int64_t size0, int64_t size1,
+                                   int64_t os0, int64_t os1, int64_t os2, float alpha) {
+    const __m256 valpha = _mm256_set1_ps(alpha);
+    if (code == BIN_MUL) {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float av = *reinterpret_cast<const float*>(a_ptr);
+            const __m256 va = _mm256_set1_ps(av);
+            const float* b = reinterpret_cast<const float*>(b_ptr);
+            float* y = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(y + i, _mm256_mul_ps(va, _mm256_loadu_ps(b + i)));
+                _mm256_storeu_ps(y + i + 8, _mm256_mul_ps(va, _mm256_loadu_ps(b + i + 8)));
+                _mm256_storeu_ps(y + i + 16, _mm256_mul_ps(va, _mm256_loadu_ps(b + i + 16)));
+                _mm256_storeu_ps(y + i + 24, _mm256_mul_ps(va, _mm256_loadu_ps(b + i + 24)));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(y + i, _mm256_mul_ps(va, _mm256_loadu_ps(b + i)));
+            for (; i < size0; ++i) y[i] = av * b[i];
+            r_ptr += os0; a_ptr += os1; b_ptr += os2;
+        }
+    } else if (code == BIN_DIV) {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float av = *reinterpret_cast<const float*>(a_ptr);
+            const __m256 va = _mm256_set1_ps(av);
+            const float* b = reinterpret_cast<const float*>(b_ptr);
+            float* y = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(y + i, _mm256_div_ps(va, _mm256_loadu_ps(b + i)));
+                _mm256_storeu_ps(y + i + 8, _mm256_div_ps(va, _mm256_loadu_ps(b + i + 8)));
+                _mm256_storeu_ps(y + i + 16, _mm256_div_ps(va, _mm256_loadu_ps(b + i + 16)));
+                _mm256_storeu_ps(y + i + 24, _mm256_div_ps(va, _mm256_loadu_ps(b + i + 24)));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(y + i, _mm256_div_ps(va, _mm256_loadu_ps(b + i)));
+            for (; i < size0; ++i) y[i] = av / b[i];
+            r_ptr += os0; a_ptr += os1; b_ptr += os2;
+        }
+    } else if (alpha == 1.0f) {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float av = *reinterpret_cast<const float*>(a_ptr);
+            const __m256 va = _mm256_set1_ps(av);
+            const float* b = reinterpret_cast<const float*>(b_ptr);
+            float* y = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(y + i, _mm256_add_ps(va, _mm256_loadu_ps(b + i)));
+                _mm256_storeu_ps(y + i + 8, _mm256_add_ps(va, _mm256_loadu_ps(b + i + 8)));
+                _mm256_storeu_ps(y + i + 16, _mm256_add_ps(va, _mm256_loadu_ps(b + i + 16)));
+                _mm256_storeu_ps(y + i + 24, _mm256_add_ps(va, _mm256_loadu_ps(b + i + 24)));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(y + i, _mm256_add_ps(va, _mm256_loadu_ps(b + i)));
+            for (; i < size0; ++i) y[i] = av + b[i];
+            r_ptr += os0; a_ptr += os1; b_ptr += os2;
+        }
+    } else if (alpha == -1.0f) {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float av = *reinterpret_cast<const float*>(a_ptr);
+            const __m256 va = _mm256_set1_ps(av);
+            const float* b = reinterpret_cast<const float*>(b_ptr);
+            float* y = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(y + i, _mm256_sub_ps(va, _mm256_loadu_ps(b + i)));
+                _mm256_storeu_ps(y + i + 8, _mm256_sub_ps(va, _mm256_loadu_ps(b + i + 8)));
+                _mm256_storeu_ps(y + i + 16, _mm256_sub_ps(va, _mm256_loadu_ps(b + i + 16)));
+                _mm256_storeu_ps(y + i + 24, _mm256_sub_ps(va, _mm256_loadu_ps(b + i + 24)));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(y + i, _mm256_sub_ps(va, _mm256_loadu_ps(b + i)));
+            for (; i < size0; ++i) y[i] = av - b[i];
+            r_ptr += os0; a_ptr += os1; b_ptr += os2;
+        }
+    } else {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float av = *reinterpret_cast<const float*>(a_ptr);
+            const __m256 va = _mm256_set1_ps(av);
+            const float* b = reinterpret_cast<const float*>(b_ptr);
+            float* y = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(y + i, _mm256_fmadd_ps(valpha, _mm256_loadu_ps(b + i), va));
+                _mm256_storeu_ps(y + i + 8, _mm256_fmadd_ps(valpha, _mm256_loadu_ps(b + i + 8), va));
+                _mm256_storeu_ps(y + i + 16, _mm256_fmadd_ps(valpha, _mm256_loadu_ps(b + i + 16), va));
+                _mm256_storeu_ps(y + i + 24, _mm256_fmadd_ps(valpha, _mm256_loadu_ps(b + i + 24), va));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(y + i, _mm256_fmadd_ps(valpha, _mm256_loadu_ps(b + i), va));
+            for (; i < size0; ++i) y[i] = av + alpha * b[i];
+            r_ptr += os0; a_ptr += os1; b_ptr += os2;
+        }
+    }
+}
+
+__attribute__((target("avx2,fma")))
+void scalar_f32_avx256_2d(int code, const char* a_ptr, char* r_ptr,
+                          int64_t size0, int64_t size1,
+                          int64_t os0, int64_t os1, float scalar) {
+    const __m256 vs = _mm256_set1_ps(scalar);
+    if (code == BIN_ADD) {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float* a = reinterpret_cast<const float*>(a_ptr);
+            float* y = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(y + i, _mm256_add_ps(_mm256_loadu_ps(a + i), vs));
+                _mm256_storeu_ps(y + i + 8, _mm256_add_ps(_mm256_loadu_ps(a + i + 8), vs));
+                _mm256_storeu_ps(y + i + 16, _mm256_add_ps(_mm256_loadu_ps(a + i + 16), vs));
+                _mm256_storeu_ps(y + i + 24, _mm256_add_ps(_mm256_loadu_ps(a + i + 24), vs));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(y + i, _mm256_add_ps(_mm256_loadu_ps(a + i), vs));
+            for (; i < size0; ++i) y[i] = a[i] + scalar;
+            r_ptr += os0; a_ptr += os1;
+        }
+    } else if (code == BIN_MUL) {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float* a = reinterpret_cast<const float*>(a_ptr);
+            float* y = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(y + i, _mm256_mul_ps(_mm256_loadu_ps(a + i), vs));
+                _mm256_storeu_ps(y + i + 8, _mm256_mul_ps(_mm256_loadu_ps(a + i + 8), vs));
+                _mm256_storeu_ps(y + i + 16, _mm256_mul_ps(_mm256_loadu_ps(a + i + 16), vs));
+                _mm256_storeu_ps(y + i + 24, _mm256_mul_ps(_mm256_loadu_ps(a + i + 24), vs));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(y + i, _mm256_mul_ps(_mm256_loadu_ps(a + i), vs));
+            for (; i < size0; ++i) y[i] = a[i] * scalar;
+            r_ptr += os0; a_ptr += os1;
+        }
+    } else {
+        for (int64_t j = 0; j < size1; ++j) {
+            const float* a = reinterpret_cast<const float*>(a_ptr);
+            float* y = reinterpret_cast<float*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 32 <= size0; i += 32) {
+                _mm256_storeu_ps(y + i, _mm256_div_ps(_mm256_loadu_ps(a + i), vs));
+                _mm256_storeu_ps(y + i + 8, _mm256_div_ps(_mm256_loadu_ps(a + i + 8), vs));
+                _mm256_storeu_ps(y + i + 16, _mm256_div_ps(_mm256_loadu_ps(a + i + 16), vs));
+                _mm256_storeu_ps(y + i + 24, _mm256_div_ps(_mm256_loadu_ps(a + i + 24), vs));
+            }
+            for (; i + 8 <= size0; i += 8)
+                _mm256_storeu_ps(y + i, _mm256_div_ps(_mm256_loadu_ps(a + i), vs));
+            for (; i < size0; ++i) y[i] = a[i] / scalar;
+            r_ptr += os0; a_ptr += os1;
+        }
+    }
+}
+
+__attribute__((target("avx2,fma")))
+void scalar_f64_avx256_2d(int code, const char* a_ptr, char* r_ptr,
+                          int64_t size0, int64_t size1,
+                          int64_t os0, int64_t os1, double scalar) {
+    const __m256d vs = _mm256_set1_pd(scalar);
+    if (code == BIN_ADD) {
+        for (int64_t j = 0; j < size1; ++j) {
+            const double* a = reinterpret_cast<const double*>(a_ptr);
+            double* y = reinterpret_cast<double*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 16 <= size0; i += 16) {
+                _mm256_storeu_pd(y + i, _mm256_add_pd(_mm256_loadu_pd(a + i), vs));
+                _mm256_storeu_pd(y + i + 4, _mm256_add_pd(_mm256_loadu_pd(a + i + 4), vs));
+                _mm256_storeu_pd(y + i + 8, _mm256_add_pd(_mm256_loadu_pd(a + i + 8), vs));
+                _mm256_storeu_pd(y + i + 12, _mm256_add_pd(_mm256_loadu_pd(a + i + 12), vs));
+            }
+            for (; i + 4 <= size0; i += 4)
+                _mm256_storeu_pd(y + i, _mm256_add_pd(_mm256_loadu_pd(a + i), vs));
+            for (; i < size0; ++i) y[i] = a[i] + scalar;
+            r_ptr += os0; a_ptr += os1;
+        }
+    } else if (code == BIN_MUL) {
+        for (int64_t j = 0; j < size1; ++j) {
+            const double* a = reinterpret_cast<const double*>(a_ptr);
+            double* y = reinterpret_cast<double*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 16 <= size0; i += 16) {
+                _mm256_storeu_pd(y + i, _mm256_mul_pd(_mm256_loadu_pd(a + i), vs));
+                _mm256_storeu_pd(y + i + 4, _mm256_mul_pd(_mm256_loadu_pd(a + i + 4), vs));
+                _mm256_storeu_pd(y + i + 8, _mm256_mul_pd(_mm256_loadu_pd(a + i + 8), vs));
+                _mm256_storeu_pd(y + i + 12, _mm256_mul_pd(_mm256_loadu_pd(a + i + 12), vs));
+            }
+            for (; i + 4 <= size0; i += 4)
+                _mm256_storeu_pd(y + i, _mm256_mul_pd(_mm256_loadu_pd(a + i), vs));
+            for (; i < size0; ++i) y[i] = a[i] * scalar;
+            r_ptr += os0; a_ptr += os1;
+        }
+    } else {
+        for (int64_t j = 0; j < size1; ++j) {
+            const double* a = reinterpret_cast<const double*>(a_ptr);
+            double* y = reinterpret_cast<double*>(r_ptr);
+            int64_t i = 0;
+            for (; i + 16 <= size0; i += 16) {
+                _mm256_storeu_pd(y + i, _mm256_div_pd(_mm256_loadu_pd(a + i), vs));
+                _mm256_storeu_pd(y + i + 4, _mm256_div_pd(_mm256_loadu_pd(a + i + 4), vs));
+                _mm256_storeu_pd(y + i + 8, _mm256_div_pd(_mm256_loadu_pd(a + i + 8), vs));
+                _mm256_storeu_pd(y + i + 12, _mm256_div_pd(_mm256_loadu_pd(a + i + 12), vs));
+            }
+            for (; i + 4 <= size0; i += 4)
+                _mm256_storeu_pd(y + i, _mm256_div_pd(_mm256_loadu_pd(a + i), vs));
+            for (; i < size0; ++i) y[i] = a[i] / scalar;
+            r_ptr += os0; a_ptr += os1;
+        }
+    }
+}
+
+static void binary_f32_ti_2d(TensorIterator& iter, int code, float alpha) {
+    const bool use_avx512 = cpu_has_avx512();
+    iter.for_each(
+        [code, alpha, use_avx512](char** data, const int64_t* strides,
+                                  int64_t size0, int64_t size1) {
+            char* r_ptr = data[0];
+            const char* a_ptr = data[1];
+            const char* b_ptr = data[2];
+            const int64_t is0 = strides[0], is1 = strides[1], is2 = strides[2];
+            const int64_t os0 = strides[3], os1 = strides[4], os2 = strides[5];
+            if (is0 == 4 && is1 == 4 && is2 == 4) {
+                if (use_avx512) {
+                    for (int64_t j = 0; j < size1; ++j) {
+                        binary_f32_avx512(code,
+                                          reinterpret_cast<const float*>(a_ptr),
+                                          reinterpret_cast<const float*>(b_ptr),
+                                          reinterpret_cast<float*>(r_ptr),
+                                          size0, alpha);
+                        r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                    }
+                } else {
+                    binary_f32_avx256_2d(code, a_ptr, b_ptr, r_ptr, size0, size1,
+                                         os0, os1, os2, alpha);
+                }
+            } else if (is0 == 4 && is1 == 4 && is2 == 0) {
+                if (use_avx512) {
+                    for (int64_t j = 0; j < size1; ++j) {
+                        binary_f32_avx512_scalar_b(
+                            code, reinterpret_cast<const float*>(a_ptr),
+                            *reinterpret_cast<const float*>(b_ptr),
+                            reinterpret_cast<float*>(r_ptr), size0, alpha);
+                        r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                    }
+                } else {
+                    binary_f32_avx256_scalar_b_2d(code, a_ptr, b_ptr, r_ptr,
+                                                  size0, size1, os0, os1, os2,
+                                                  alpha);
+                }
+            } else if (is0 == 4 && is1 == 0 && is2 == 4) {
+                if (use_avx512) {
+                    for (int64_t j = 0; j < size1; ++j) {
+                        binary_f32_avx512_scalar_a(
+                            code, *reinterpret_cast<const float*>(a_ptr),
+                            reinterpret_cast<const float*>(b_ptr),
+                            reinterpret_cast<float*>(r_ptr), size0, alpha);
+                        r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                    }
+                } else {
+                    binary_f32_avx256_scalar_a_2d(code, a_ptr, b_ptr, r_ptr,
+                                                  size0, size1, os0, os1, os2,
+                                                  alpha);
+                }
+            } else if (is0 == 4 && is1 == 0 && is2 == 0) {
+                for (int64_t j = 0; j < size1; ++j) {
+                    const float va = *reinterpret_cast<const float*>(a_ptr);
+                    const float vb = *reinterpret_cast<const float*>(b_ptr);
+                    const float val = code == BIN_MUL ? va * vb
+                                    : code == BIN_DIV ? va / vb
+                                    : va + alpha * vb;
+                    std::fill_n(reinterpret_cast<float*>(r_ptr), size0, val);
+                    r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                }
+            } else {
+                for (int64_t j = 0; j < size1; ++j) {
+                    for (int64_t i = 0; i < size0; ++i) {
+                        const float av = *reinterpret_cast<const float*>(a_ptr + i * is1);
+                        const float bv = *reinterpret_cast<const float*>(b_ptr + i * is2);
+                        *reinterpret_cast<float*>(r_ptr + i * is0) =
+                            code == BIN_MUL ? av * bv
+                          : code == BIN_DIV ? av / bv
+                          : av + alpha * bv;
+                    }
+                    r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                }
+            }
+        },
+        kArithGrain);
+}
+
+static void binary_f64_ti_2d(TensorIterator& iter, int code, double alpha) {
+    const bool use_avx512 = cpu_has_avx512();
+    iter.for_each(
+        [code, alpha, use_avx512](char** data, const int64_t* strides,
+                                  int64_t size0, int64_t size1) {
+            char* r_ptr = data[0];
+            const char* a_ptr = data[1];
+            const char* b_ptr = data[2];
+            const int64_t is0 = strides[0], is1 = strides[1], is2 = strides[2];
+            const int64_t os0 = strides[3], os1 = strides[4], os2 = strides[5];
+            if (is0 == 8 && is1 == 8 && is2 == 8) {
+                if (use_avx512) {
+                    for (int64_t j = 0; j < size1; ++j) {
+                        binary_f64_avx512(code,
+                                          reinterpret_cast<const double*>(a_ptr),
+                                          reinterpret_cast<const double*>(b_ptr),
+                                          reinterpret_cast<double*>(r_ptr),
+                                          size0, alpha);
+                        r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                    }
+                } else {
+                    for (int64_t j = 0; j < size1; ++j) {
+                        binary_f64_avx256(code,
+                                          reinterpret_cast<const double*>(a_ptr),
+                                          reinterpret_cast<const double*>(b_ptr),
+                                          reinterpret_cast<double*>(r_ptr),
+                                          size0, alpha);
+                        r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                    }
+                }
+            } else if (is0 == 8 && is1 == 8 && is2 == 0) {
+                for (int64_t j = 0; j < size1; ++j) {
+                    binary_f64_vec_scalar_b(
+                        code, reinterpret_cast<const double*>(a_ptr),
+                        *reinterpret_cast<const double*>(b_ptr),
+                        reinterpret_cast<double*>(r_ptr), size0, alpha);
+                    r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                }
+            } else if (is0 == 8 && is1 == 0 && is2 == 8) {
+                for (int64_t j = 0; j < size1; ++j) {
+                    binary_f64_vec_scalar_a(
+                        code, *reinterpret_cast<const double*>(a_ptr),
+                        reinterpret_cast<const double*>(b_ptr),
+                        reinterpret_cast<double*>(r_ptr), size0, alpha);
+                    r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                }
+            } else if (is0 == 8 && is1 == 0 && is2 == 0) {
+                for (int64_t j = 0; j < size1; ++j) {
+                    const double va = *reinterpret_cast<const double*>(a_ptr);
+                    const double vb = *reinterpret_cast<const double*>(b_ptr);
+                    const double val = code == BIN_MUL ? va * vb
+                                     : code == BIN_DIV ? va / vb
+                                     : va + alpha * vb;
+                    std::fill_n(reinterpret_cast<double*>(r_ptr), size0, val);
+                    r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                }
+            } else {
+                for (int64_t j = 0; j < size1; ++j) {
+                    for (int64_t i = 0; i < size0; ++i) {
+                        const double av = *reinterpret_cast<const double*>(a_ptr + i * is1);
+                        const double bv = *reinterpret_cast<const double*>(b_ptr + i * is2);
+                        *reinterpret_cast<double*>(r_ptr + i * is0) =
+                            code == BIN_MUL ? av * bv
+                          : code == BIN_DIV ? av / bv
+                          : av + alpha * bv;
+                    }
+                    r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                }
+            }
+        },
+        kArithGrain);
+}
+
+static bool has_zero_stride_on_non_unit_dim(const Tensor& t) {
+    for (int64_t d = 0; d < t.dim(); ++d) {
+        if (t.size(d) > 1 && t.stride(d) == 0) return true;
+    }
+    return false;
+}
+
+static void scalar_f32_strided(int code, Tensor& dst, const Tensor& src, float scalar) {
+    if (dst.numel() == 0) return;
+    TensorIterator iter = TensorIteratorConfig()
+        .add_borrowed_output(dst)
+        .add_borrowed_const_input(src)
+        .resize_outputs(false)
+        .set_check_mem_overlap(false)
+        .build();
+    const bool use_avx512 = cpu_has_avx512();
+    iter.for_each(
+        [code, scalar, use_avx512](char** data, const int64_t* strides,
+                                   int64_t size0, int64_t size1) {
+            char* r_ptr = data[0];
+            const char* a_ptr = data[1];
+            const int64_t is0 = strides[0], is1 = strides[1];
+            const int64_t os0 = strides[2], os1 = strides[3];
+            if (is0 == 4 && is1 == 4) {
+                if (use_avx512) {
+                    for (int64_t j = 0; j < size1; ++j) {
+                        scalar_f32_avx512(code,
+                                          reinterpret_cast<const float*>(a_ptr),
+                                          reinterpret_cast<float*>(r_ptr),
+                                          size0, scalar);
+                        r_ptr += os0; a_ptr += os1;
+                    }
+                } else {
+                    scalar_f32_avx256_2d(code, a_ptr, r_ptr, size0, size1,
+                                         os0, os1, scalar);
+                }
+            } else if (is0 == 4 && is1 == 0) {
+                for (int64_t j = 0; j < size1; ++j) {
+                    const float av = *reinterpret_cast<const float*>(a_ptr);
+                    const float val = code == BIN_ADD ? av + scalar
+                                    : code == BIN_MUL ? av * scalar
+                                    : av / scalar;
+                    std::fill_n(reinterpret_cast<float*>(r_ptr), size0, val);
+                    r_ptr += os0; a_ptr += os1;
+                }
+            } else {
+                for (int64_t j = 0; j < size1; ++j) {
+                    for (int64_t i = 0; i < size0; ++i) {
+                        const float av = *reinterpret_cast<const float*>(a_ptr + i * is1);
+                        *reinterpret_cast<float*>(r_ptr + i * is0) =
+                            code == BIN_ADD ? av + scalar
+                          : code == BIN_MUL ? av * scalar
+                          : av / scalar;
+                    }
+                    r_ptr += os0; a_ptr += os1;
+                }
+            }
+        },
+        kArithGrain);
+}
+
+static void scalar_f64_strided(int code, Tensor& dst, const Tensor& src, double scalar) {
+    if (dst.numel() == 0) return;
+    TensorIterator iter = TensorIteratorConfig()
+        .add_borrowed_output(dst)
+        .add_borrowed_const_input(src)
+        .resize_outputs(false)
+        .set_check_mem_overlap(false)
+        .build();
+    const bool use_avx512 = cpu_has_avx512();
+    iter.for_each(
+        [code, scalar, use_avx512](char** data, const int64_t* strides,
+                                   int64_t size0, int64_t size1) {
+            char* r_ptr = data[0];
+            const char* a_ptr = data[1];
+            const int64_t is0 = strides[0], is1 = strides[1];
+            const int64_t os0 = strides[2], os1 = strides[3];
+            if (is0 == 8 && is1 == 8) {
+                if (use_avx512) {
+                    for (int64_t j = 0; j < size1; ++j) {
+                        scalar_f64_avx512(code,
+                                          reinterpret_cast<const double*>(a_ptr),
+                                          reinterpret_cast<double*>(r_ptr),
+                                          size0, scalar);
+                        r_ptr += os0; a_ptr += os1;
+                    }
+                } else {
+                    scalar_f64_avx256_2d(code, a_ptr, r_ptr, size0, size1,
+                                         os0, os1, scalar);
+                }
+            } else if (is0 == 8 && is1 == 0) {
+                for (int64_t j = 0; j < size1; ++j) {
+                    const double av = *reinterpret_cast<const double*>(a_ptr);
+                    const double val = code == BIN_ADD ? av + scalar
+                                     : code == BIN_MUL ? av * scalar
+                                     : av / scalar;
+                    std::fill_n(reinterpret_cast<double*>(r_ptr), size0, val);
+                    r_ptr += os0; a_ptr += os1;
+                }
+            } else {
+                for (int64_t j = 0; j < size1; ++j) {
+                    for (int64_t i = 0; i < size0; ++i) {
+                        const double av = *reinterpret_cast<const double*>(a_ptr + i * is1);
+                        *reinterpret_cast<double*>(r_ptr + i * is0) =
+                            code == BIN_ADD ? av + scalar
+                          : code == BIN_MUL ? av * scalar
+                          : av / scalar;
+                    }
+                    r_ptr += os0; a_ptr += os1;
+                }
+            }
+        },
+        kArithGrain);
 }
 
 // Muon keeps parameters in FP32 but its Newton-Schulz update in BF16.  The
@@ -1681,23 +2316,49 @@ Tensor binary_op_kernel_impl(const Tensor& self, const Tensor& other, Op op, Mkl
                     a_has_inner ? other_casted.numel() : self_casted.numel();
                 if (prefix_match && outer > 0 && inner > 1 &&
                     bcast_numel == outer && outer * inner == result.numel()) {
-                    const int64_t row_grain = std::max<int64_t>(1, GRAIN_SIZE / inner);
+                    const int64_t row_grain = std::max<int64_t>(1, kArithGrain / inner);
                     if (result_dtype == DType::Float32) {
                         float* rp = result.data_ptr<float>();
                         const float* ap = self_casted.data_ptr<float>();
                         const float* bp = other_casted.data_ptr<float>();
                         if (a_has_inner) {
                             parallel_for(0, outer, row_grain, [&](int64_t bg, int64_t ed) {
-                                for (int64_t o = bg; o < ed; ++o) {
-                                    binary_f32_vec_scalar_b(vec_code, ap + o * inner, bp[o],
-                                                            rp + o * inner, inner, 1.0f);
+                                if (cpu_has_avx512()) {
+                                    for (int64_t o = bg; o < ed; ++o) {
+                                        binary_f32_avx512_scalar_b(vec_code, ap + o * inner, bp[o],
+                                                                   rp + o * inner, inner, 1.0f);
+                                    }
+                                } else {
+                                    binary_f32_avx256_scalar_b_2d(
+                                        vec_code,
+                                        reinterpret_cast<const char*>(ap + bg * inner),
+                                        reinterpret_cast<const char*>(bp + bg),
+                                        reinterpret_cast<char*>(rp + bg * inner),
+                                        inner, ed - bg,
+                                        inner * static_cast<int64_t>(sizeof(float)),
+                                        inner * static_cast<int64_t>(sizeof(float)),
+                                        static_cast<int64_t>(sizeof(float)),
+                                        1.0f);
                                 }
                             });
                         } else {
                             parallel_for(0, outer, row_grain, [&](int64_t bg, int64_t ed) {
-                                for (int64_t o = bg; o < ed; ++o) {
-                                    binary_f32_vec_scalar_a(vec_code, ap[o], bp + o * inner,
-                                                            rp + o * inner, inner, 1.0f);
+                                if (cpu_has_avx512()) {
+                                    for (int64_t o = bg; o < ed; ++o) {
+                                        binary_f32_avx512_scalar_a(vec_code, ap[o], bp + o * inner,
+                                                                   rp + o * inner, inner, 1.0f);
+                                    }
+                                } else {
+                                    binary_f32_avx256_scalar_a_2d(
+                                        vec_code,
+                                        reinterpret_cast<const char*>(ap + bg),
+                                        reinterpret_cast<const char*>(bp + bg * inner),
+                                        reinterpret_cast<char*>(rp + bg * inner),
+                                        inner, ed - bg,
+                                        inner * static_cast<int64_t>(sizeof(float)),
+                                        static_cast<int64_t>(sizeof(float)),
+                                        inner * static_cast<int64_t>(sizeof(float)),
+                                        1.0f);
                                 }
                             });
                         }
@@ -1725,59 +2386,12 @@ Tensor binary_op_kernel_impl(const Tensor& self, const Tensor& other, Op op, Mkl
                 }
             }
 
-            const bool is_f32 = (result_dtype == DType::Float32);
             TensorIterator iter = TensorIterator::binary_op(result, self_casted, other_casted);
-            iter.for_each([&](char** data, const int64_t* strides, int64_t n) {
-                if (is_f32) {
-                    float* r = reinterpret_cast<float*>(data[0]);
-                    const float* a = reinterpret_cast<const float*>(data[1]);
-                    const float* b = reinterpret_cast<const float*>(data[2]);
-                    if (strides[0] == 4 && strides[1] == 4 && strides[2] == 4) {
-                        binary_f32_vec(vec_code, a, b, r, n, 1.0f);
-                    } else if (strides[0] == 4 && strides[1] == 4 && strides[2] == 0) {
-                        binary_f32_vec_scalar_b(vec_code, a, *b, r, n, 1.0f);
-                    } else if (strides[0] == 4 && strides[1] == 0 && strides[2] == 4) {
-                        binary_f32_vec_scalar_a(vec_code, *a, b, r, n, 1.0f);
-                    } else if (strides[0] == 4 && strides[1] == 0 && strides[2] == 0) {
-                        const float va = *a, vb = *b;
-                        for (int64_t i = 0; i < n; ++i)
-                            r[i] = vec_code == BIN_MUL ? va * vb
-                                 : vec_code == BIN_DIV ? va / vb : va + vb;
-                    } else {
-                        for (int64_t i = 0; i < n; ++i) {
-                            const float av = *reinterpret_cast<const float*>(data[1] + i * strides[1]);
-                            const float bv = *reinterpret_cast<const float*>(data[2] + i * strides[2]);
-                            *reinterpret_cast<float*>(data[0] + i * strides[0]) =
-                                vec_code == BIN_MUL ? av * bv
-                              : vec_code == BIN_DIV ? av / bv : av + bv;
-                        }
-                    }
-                } else {
-                    double* r = reinterpret_cast<double*>(data[0]);
-                    const double* a = reinterpret_cast<const double*>(data[1]);
-                    const double* b = reinterpret_cast<const double*>(data[2]);
-                    if (strides[0] == 8 && strides[1] == 8 && strides[2] == 8) {
-                        binary_f64_vec(vec_code, a, b, r, n, 1.0);
-                    } else if (strides[0] == 8 && strides[1] == 8 && strides[2] == 0) {
-                        binary_f64_vec_scalar_b(vec_code, a, *b, r, n, 1.0);
-                    } else if (strides[0] == 8 && strides[1] == 0 && strides[2] == 8) {
-                        binary_f64_vec_scalar_a(vec_code, *a, b, r, n, 1.0);
-                    } else if (strides[0] == 8 && strides[1] == 0 && strides[2] == 0) {
-                        const double va = *a, vb = *b;
-                        for (int64_t i = 0; i < n; ++i)
-                            r[i] = vec_code == BIN_MUL ? va * vb
-                                 : vec_code == BIN_DIV ? va / vb : va + vb;
-                    } else {
-                        for (int64_t i = 0; i < n; ++i) {
-                            const double av = *reinterpret_cast<const double*>(data[1] + i * strides[1]);
-                            const double bv = *reinterpret_cast<const double*>(data[2] + i * strides[2]);
-                            *reinterpret_cast<double*>(data[0] + i * strides[0]) =
-                                vec_code == BIN_MUL ? av * bv
-                              : vec_code == BIN_DIV ? av / bv : av + bv;
-                        }
-                    }
-                }
-            });
+            if (result_dtype == DType::Float32) {
+                binary_f32_ti_2d(iter, vec_code, 1.0f);
+            } else {
+                binary_f64_ti_2d(iter, vec_code, 1.0);
+            }
             return result;
         }
 #endif
@@ -2711,78 +3325,11 @@ Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
         TensorIterator iter = TensorIterator::binary_op(result, self_casted, other_casted);
 
 #if defined(__x86_64__)
-        // contiguous dim into each run (broadcast operands included), so runs
-        // whose strides all equal the element size vectorize exactly like the
-        // same-shape path.  This is the bias-add pattern ((N,G)+(G,)) that
-        // the RNN cells hit at every timestep; the scalar run loop below was
         if (result_dtype == DType::Float32 && cpu_has_avx2f()) {
-            const float alpha_val = alpha.to<float>();
-            iter.for_each([&](char** data, const int64_t* strides, int64_t n) {
-                if (strides[0] == 4 && strides[1] == 4 && strides[2] == 4) {
-                    binary_f32_vec(BIN_ADD,
-                                      reinterpret_cast<const float*>(data[1]),
-                                      reinterpret_cast<const float*>(data[2]),
-                                      reinterpret_cast<float*>(data[0]),
-                                      n, alpha_val);
-                } else if (strides[0] == 4 && strides[1] == 4 && strides[2] == 0) {
-                    binary_f32_vec_scalar_b(BIN_ADD,
-                                               reinterpret_cast<const float*>(data[1]),
-                                               *reinterpret_cast<const float*>(data[2]),
-                                               reinterpret_cast<float*>(data[0]),
-                                               n, alpha_val);
-                } else if (strides[0] == 4 && strides[1] == 0 && strides[2] == 4) {
-                    binary_f32_vec_scalar_a(BIN_ADD,
-                                               *reinterpret_cast<const float*>(data[1]),
-                                               reinterpret_cast<const float*>(data[2]),
-                                               reinterpret_cast<float*>(data[0]),
-                                               n, alpha_val);
-                } else if (strides[0] == 4 && strides[1] == 0 && strides[2] == 0) {
-                    const float val = *reinterpret_cast<const float*>(data[1]) +
-                                      alpha_val * (*reinterpret_cast<const float*>(data[2]));
-                    std::fill_n(reinterpret_cast<float*>(data[0]), n, val);
-                } else {
-                    for (int64_t i = 0; i < n; ++i)
-                        *reinterpret_cast<float*>(data[0] + i * strides[0]) =
-                            *reinterpret_cast<const float*>(data[1] + i * strides[1]) +
-                            alpha_val *
-                            *reinterpret_cast<const float*>(data[2] + i * strides[2]);
-                }
-            });
+            binary_f32_ti_2d(iter, BIN_ADD, alpha.to<float>());
             optimized = true;
-        }
-
-        // Broadcast float64 add: same-shape dense runs took the AVX-512 path
-        // above, so what reaches the iterator here is exactly the
-        // broadcast/strided residue.
-        if (!optimized && result_dtype == DType::Float64 && cpu_has_avx2f()) {
-            const double alpha_val = alpha.toDouble();
-            iter.for_each([&](char** data, const int64_t* strides, int64_t n) {
-                if (strides[0] == 8 && strides[1] == 8 && strides[2] == 8) {
-                    binary_f64_vec(BIN_ADD,
-                                      reinterpret_cast<const double*>(data[1]),
-                                      reinterpret_cast<const double*>(data[2]),
-                                      reinterpret_cast<double*>(data[0]),
-                                      n, alpha_val);
-                } else if (strides[0] == 8 && strides[1] == 8 && strides[2] == 0) {
-                    binary_f64_vec_scalar_b(BIN_ADD,
-                                               reinterpret_cast<const double*>(data[1]),
-                                               *reinterpret_cast<const double*>(data[2]),
-                                               reinterpret_cast<double*>(data[0]),
-                                               n, alpha_val);
-                } else if (strides[0] == 8 && strides[1] == 0 && strides[2] == 8) {
-                    binary_f64_vec_scalar_a(BIN_ADD,
-                                               *reinterpret_cast<const double*>(data[1]),
-                                               reinterpret_cast<const double*>(data[2]),
-                                               reinterpret_cast<double*>(data[0]),
-                                               n, alpha_val);
-                } else {
-                    for (int64_t i = 0; i < n; ++i)
-                        *reinterpret_cast<double*>(data[0] + i * strides[0]) =
-                            *reinterpret_cast<const double*>(data[1] + i * strides[1]) +
-                            alpha_val *
-                            *reinterpret_cast<const double*>(data[2] + i * strides[2]);
-                }
-            });
+        } else if (result_dtype == DType::Float64 && cpu_has_avx2f()) {
+            binary_f64_ti_2d(iter, BIN_ADD, alpha.toDouble());
             optimized = true;
         }
 #endif
@@ -3896,6 +4443,18 @@ Tensor& add_inplace_kernel(Tensor& self, const Tensor& other, const Scalar& alph
     
     if (!optimized) {
         Tensor other_c = (other.dtype() == self.dtype()) ? other : other.to(self.dtype());
+#if defined(__x86_64__)
+        if (!alpha.isComplex() && cpu_has_avx2f() &&
+            (self.dtype() == DType::Float32 || self.dtype() == DType::Float64)) {
+            TensorIterator iter = TensorIterator::binary_op(self, self, other_c);
+            if (self.dtype() == DType::Float32) {
+                binary_f32_ti_2d(iter, BIN_ADD, alpha.to<float>());
+            } else {
+                binary_f64_ti_2d(iter, BIN_ADD, alpha.toDouble());
+            }
+            return self;
+        }
+#endif
         { auto op = [alpha](auto x, auto y) {
             using T = std::decay_t<decltype(x)>;
             if constexpr (std::is_floating_point_v<T> || is_complex_type_v<T>) return x + alpha.to<T>() * y;
@@ -4028,29 +4587,31 @@ Tensor& mul_inplace_kernel(Tensor& self, const Tensor& other) {
     bool optimized = false;
     if (self.dtype() == DType::Float32 && other.dtype() == DType::Float32 &&
         self.is_contiguous() && other.is_contiguous() && self.shape() == other.shape()) {
-        int64_t n = self.numel();
-        float* s_ptr = self.data_ptr<float>();
-        const float* o_ptr = other.data_ptr<float>();
-#if defined(__AVX512F__)
-        parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
-            int64_t i = begin;
-            for (; i + 16 <= end; i += 16)
-                _mm512_storeu_ps(s_ptr + i, _mm512_mul_ps(_mm512_loadu_ps(s_ptr + i),
-                                                          _mm512_loadu_ps(o_ptr + i)));
-            for (; i < end; ++i) s_ptr[i] *= o_ptr[i];
-        });
-#elif defined(__AVX2__)
-        parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
-            int64_t i = begin;
-            for (; i + 8 <= end; i += 8)
-                _mm256_storeu_ps(s_ptr + i, _mm256_mul_ps(_mm256_loadu_ps(s_ptr + i),
-                                                          _mm256_loadu_ps(o_ptr + i)));
-            for (; i < end; ++i) s_ptr[i] *= o_ptr[i];
-        });
-#else
-        for (int64_t i = 0; i < n; ++i) s_ptr[i] *= o_ptr[i];
+#if defined(__x86_64__)
+        if (cpu_has_avx512() || cpu_has_avx2f()) {
+            binary_f32_contiguous(BIN_MUL, self.data_ptr<float>(),
+                                  other.data_ptr<float>(),
+                                  self.data_ptr<float>(), self.numel(), 1.0f);
+            optimized = true;
+        }
 #endif
-        optimized = true;
+        if (!optimized) {
+            int64_t n = self.numel();
+            float* s_ptr = self.data_ptr<float>();
+            const float* o_ptr = other.data_ptr<float>();
+            for (int64_t i = 0; i < n; ++i) s_ptr[i] *= o_ptr[i];
+            optimized = true;
+        }
+    } else if (self.dtype() == DType::Float64 && other.dtype() == DType::Float64 &&
+               self.is_contiguous() && other.is_contiguous() && self.shape() == other.shape()) {
+#if defined(__x86_64__)
+        if (cpu_has_avx512() || cpu_has_avx2f()) {
+            binary_f64_contiguous(BIN_MUL, self.data_ptr<double>(),
+                                  other.data_ptr<double>(),
+                                  self.data_ptr<double>(), self.numel(), 1.0);
+            optimized = true;
+        }
+#endif
     }
 
 #if defined(__x86_64__)
@@ -4063,6 +4624,18 @@ Tensor& mul_inplace_kernel(Tensor& self, const Tensor& other) {
 
     if (!optimized) {
         Tensor other_c = (other.dtype() == self.dtype()) ? other : other.to(self.dtype());
+#if defined(__x86_64__)
+        if (cpu_has_avx2f() &&
+            (self.dtype() == DType::Float32 || self.dtype() == DType::Float64)) {
+            TensorIterator iter = TensorIterator::binary_op(self, self, other_c);
+            if (self.dtype() == DType::Float32) {
+                binary_f32_ti_2d(iter, BIN_MUL, 1.0f);
+            } else {
+                binary_f64_ti_2d(iter, BIN_MUL, 1.0);
+            }
+            return self;
+        }
+#endif
         { auto op = [](auto x, auto y) { return x * y; };
             ti_apply_arith(self, self, other_c, op);
         }
@@ -4238,6 +4811,18 @@ Tensor& div_inplace_kernel(Tensor& self, const Tensor& other) {
 
     if (!optimized) {
         Tensor other_c = (other.dtype() == self.dtype()) ? other : other.to(self.dtype());
+#if defined(__x86_64__)
+        if (cpu_has_avx2f() &&
+            (self.dtype() == DType::Float32 || self.dtype() == DType::Float64)) {
+            TensorIterator iter = TensorIterator::binary_op(self, self, other_c);
+            if (self.dtype() == DType::Float32) {
+                binary_f32_ti_2d(iter, BIN_DIV, 1.0f);
+            } else {
+                binary_f64_ti_2d(iter, BIN_DIV, 1.0);
+            }
+            return self;
+        }
+#endif
         { auto op = [](auto x, auto y) {
             using T = std::decay_t<decltype(x)>;
             if constexpr (std::is_same_v<T, bool>) return static_cast<bool>(static_cast<int>(x) / static_cast<int>(y));
@@ -4326,28 +4911,38 @@ Tensor add_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& 
 #if defined(__x86_64__)
     // Native add.Scalar lowers a wrapped scalar to the same vectorized
     // TensorIterator loop as add.Tensor.  Keep the scalar product in the
-    // tensor dtype before entering the AVX-512 loop so promotion and rounding
+    // tensor dtype before entering the SIMD loop so promotion and rounding
     // agree with the generic path.
     if (self.dtype() == DType::Float32 && result_dtype == DType::Float32 &&
-        !other.isComplex() && !alpha.isComplex() && self.is_contiguous() &&
+        !other.isComplex() && !alpha.isComplex() &&
         (cpu_has_avx512() || cpu_has_avx2f())) {
-        Tensor result = Tensor::empty(
-            static_cast<std::vector<int64_t>>(self.shape()), DType::Float32,
-            self.device());
         const float scalar = alpha.to<float>() * other.to<float>();
-        scalar_f32_contiguous(BIN_ADD, self.data_ptr<float>(),
-                              result.data_ptr<float>(), self.numel(), scalar);
+        if (self.is_contiguous()) {
+            Tensor result = Tensor::empty(
+                static_cast<std::vector<int64_t>>(self.shape()), DType::Float32,
+                self.device());
+            scalar_f32_contiguous(BIN_ADD, self.data_ptr<float>(),
+                                  result.data_ptr<float>(), self.numel(), scalar);
+            return result;
+        }
+        Tensor result = empty_scalar_result(self, DType::Float32);
+        scalar_f32_strided(BIN_ADD, result, self, scalar);
         return result;
     }
     if (self.dtype() == DType::Float64 && result_dtype == DType::Float64 &&
-        !other.isComplex() && !alpha.isComplex() && self.is_contiguous() &&
+        !other.isComplex() && !alpha.isComplex() &&
         (cpu_has_avx512() || cpu_has_avx2f())) {
-        Tensor result = Tensor::empty(
-            static_cast<std::vector<int64_t>>(self.shape()), DType::Float64,
-            self.device());
         const double scalar = alpha.to<double>() * other.to<double>();
-        scalar_f64_contiguous(BIN_ADD, self.data_ptr<double>(),
-                              result.data_ptr<double>(), self.numel(), scalar);
+        if (self.is_contiguous()) {
+            Tensor result = Tensor::empty(
+                static_cast<std::vector<int64_t>>(self.shape()), DType::Float64,
+                self.device());
+            scalar_f64_contiguous(BIN_ADD, self.data_ptr<double>(),
+                                  result.data_ptr<double>(), self.numel(), scalar);
+            return result;
+        }
+        Tensor result = empty_scalar_result(self, DType::Float64);
+        scalar_f64_strided(BIN_ADD, result, self, scalar);
         return result;
     }
     // Reduced storages fold the scaled scalar in float32 and round once on
@@ -4417,29 +5012,39 @@ Tensor sub_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& 
 #endif
 
 #if defined(__x86_64__)
-    // x - alpha*other folds into one scalar term, so the contiguous float
-    // surface takes the same vectorized loop as add.Scalar with the negated
-    // product instead of the recursive elementwise functor.
+    // x - alpha*other folds into one scalar term, so float surfaces take the
+    // same vectorized loop as add.Scalar with the negated product instead of
+    // the recursive elementwise functor.
     if (self.dtype() == DType::Float32 && result_dtype == DType::Float32 &&
-        !other.isComplex() && !alpha.isComplex() && self.is_contiguous() &&
+        !other.isComplex() && !alpha.isComplex() &&
         (cpu_has_avx512() || cpu_has_avx2f())) {
-        Tensor result = Tensor::empty(
-            static_cast<std::vector<int64_t>>(self.shape()), DType::Float32,
-            self.device());
         const float scalar = alpha.to<float>() * other.to<float>();
-        scalar_f32_contiguous(BIN_ADD, self.data_ptr<float>(),
-                              result.data_ptr<float>(), self.numel(), -scalar);
+        if (self.is_contiguous()) {
+            Tensor result = Tensor::empty(
+                static_cast<std::vector<int64_t>>(self.shape()), DType::Float32,
+                self.device());
+            scalar_f32_contiguous(BIN_ADD, self.data_ptr<float>(),
+                                  result.data_ptr<float>(), self.numel(), -scalar);
+            return result;
+        }
+        Tensor result = empty_scalar_result(self, DType::Float32);
+        scalar_f32_strided(BIN_ADD, result, self, -scalar);
         return result;
     }
     if (self.dtype() == DType::Float64 && result_dtype == DType::Float64 &&
-        !other.isComplex() && !alpha.isComplex() && self.is_contiguous() &&
+        !other.isComplex() && !alpha.isComplex() &&
         (cpu_has_avx512() || cpu_has_avx2f())) {
-        Tensor result = Tensor::empty(
-            static_cast<std::vector<int64_t>>(self.shape()), DType::Float64,
-            self.device());
         const double scalar = alpha.to<double>() * other.to<double>();
-        scalar_f64_contiguous(BIN_ADD, self.data_ptr<double>(),
-                              result.data_ptr<double>(), self.numel(), -scalar);
+        if (self.is_contiguous()) {
+            Tensor result = Tensor::empty(
+                static_cast<std::vector<int64_t>>(self.shape()), DType::Float64,
+                self.device());
+            scalar_f64_contiguous(BIN_ADD, self.data_ptr<double>(),
+                                  result.data_ptr<double>(), self.numel(), -scalar);
+            return result;
+        }
+        Tensor result = empty_scalar_result(self, DType::Float64);
+        scalar_f64_strided(BIN_ADD, result, self, -scalar);
         return result;
     }
     // The negated fold enters the same add loop: subtracting a product is the
@@ -4508,23 +5113,33 @@ Tensor mul_scalar_kernel(const Tensor& self, const Scalar& other) {
 
 #if defined(__x86_64__)
     if (self.dtype() == DType::Float32 && result_dtype == DType::Float32 &&
-        !other.isComplex() && self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
-        Tensor result = Tensor::empty(
-            static_cast<std::vector<int64_t>>(self.shape()), DType::Float32,
-            self.device());
-        scalar_f32_contiguous(BIN_MUL, self.data_ptr<float>(),
-                              result.data_ptr<float>(), self.numel(),
-                              other.to<float>());
+        !other.isComplex() && (cpu_has_avx512() || cpu_has_avx2f())) {
+        if (self.is_contiguous()) {
+            Tensor result = Tensor::empty(
+                static_cast<std::vector<int64_t>>(self.shape()), DType::Float32,
+                self.device());
+            scalar_f32_contiguous(BIN_MUL, self.data_ptr<float>(),
+                                  result.data_ptr<float>(), self.numel(),
+                                  other.to<float>());
+            return result;
+        }
+        Tensor result = empty_scalar_result(self, DType::Float32);
+        scalar_f32_strided(BIN_MUL, result, self, other.to<float>());
         return result;
     }
     if (self.dtype() == DType::Float64 && result_dtype == DType::Float64 &&
-        !other.isComplex() && self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
-        Tensor result = Tensor::empty(
-            static_cast<std::vector<int64_t>>(self.shape()), DType::Float64,
-            self.device());
-        scalar_f64_contiguous(BIN_MUL, self.data_ptr<double>(),
-                              result.data_ptr<double>(), self.numel(),
-                              other.to<double>());
+        !other.isComplex() && (cpu_has_avx512() || cpu_has_avx2f())) {
+        if (self.is_contiguous()) {
+            Tensor result = Tensor::empty(
+                static_cast<std::vector<int64_t>>(self.shape()), DType::Float64,
+                self.device());
+            scalar_f64_contiguous(BIN_MUL, self.data_ptr<double>(),
+                                  result.data_ptr<double>(), self.numel(),
+                                  other.to<double>());
+            return result;
+        }
+        Tensor result = empty_scalar_result(self, DType::Float64);
+        scalar_f64_strided(BIN_MUL, result, self, other.to<double>());
         return result;
     }
     if (self.dtype() == DType::ComplexFloat && result_dtype == DType::ComplexFloat &&
@@ -4624,23 +5239,33 @@ Tensor div_scalar_kernel(const Tensor& self, const Scalar& other) {
 
 #if defined(__x86_64__)
     if (self.dtype() == DType::Float32 && result_dtype == DType::Float32 &&
-        !other.isComplex() && self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
-        Tensor result = Tensor::empty(
-            static_cast<std::vector<int64_t>>(self.shape()), DType::Float32,
-            self.device());
-        scalar_f32_contiguous(BIN_DIV, self.data_ptr<float>(),
-                              result.data_ptr<float>(), self.numel(),
-                              other.to<float>());
+        !other.isComplex() && (cpu_has_avx512() || cpu_has_avx2f())) {
+        if (self.is_contiguous()) {
+            Tensor result = Tensor::empty(
+                static_cast<std::vector<int64_t>>(self.shape()), DType::Float32,
+                self.device());
+            scalar_f32_contiguous(BIN_DIV, self.data_ptr<float>(),
+                                  result.data_ptr<float>(), self.numel(),
+                                  other.to<float>());
+            return result;
+        }
+        Tensor result = empty_scalar_result(self, DType::Float32);
+        scalar_f32_strided(BIN_DIV, result, self, other.to<float>());
         return result;
     }
     if (self.dtype() == DType::Float64 && result_dtype == DType::Float64 &&
-        !other.isComplex() && self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
-        Tensor result = Tensor::empty(
-            static_cast<std::vector<int64_t>>(self.shape()), DType::Float64,
-            self.device());
-        scalar_f64_contiguous(BIN_DIV, self.data_ptr<double>(),
-                              result.data_ptr<double>(), self.numel(),
-                              other.to<double>());
+        !other.isComplex() && (cpu_has_avx512() || cpu_has_avx2f())) {
+        if (self.is_contiguous()) {
+            Tensor result = Tensor::empty(
+                static_cast<std::vector<int64_t>>(self.shape()), DType::Float64,
+                self.device());
+            scalar_f64_contiguous(BIN_DIV, self.data_ptr<double>(),
+                                  result.data_ptr<double>(), self.numel(),
+                                  other.to<double>());
+            return result;
+        }
+        Tensor result = empty_scalar_result(self, DType::Float64);
+        scalar_f64_strided(BIN_DIV, result, self, other.to<double>());
         return result;
     }
     if (self.dtype() == DType::ComplexFloat && result_dtype == DType::ComplexFloat &&
@@ -4730,18 +5355,28 @@ Tensor& add_scalar_inplace_kernel(Tensor& self, const Scalar& other, const Scala
 
 #if defined(__x86_64__)
     if ((self.dtype() == DType::Float32 || self.dtype() == DType::Float64) &&
-        !other.isComplex() && !alpha.isComplex() && self.is_contiguous() &&
+        !other.isComplex() && !alpha.isComplex() &&
         (cpu_has_avx512() || cpu_has_avx2f())) {
-        if (self.dtype() == DType::Float32) {
-            const float scalar = alpha.to<float>() * other.to<float>();
-            scalar_f32_contiguous(BIN_ADD, self.data_ptr<float>(),
-                                  self.data_ptr<float>(), self.numel(), scalar);
-        } else {
-            const double scalar = alpha.to<double>() * other.to<double>();
-            scalar_f64_contiguous(BIN_ADD, self.data_ptr<double>(),
-                                  self.data_ptr<double>(), self.numel(), scalar);
+        if (self.is_contiguous()) {
+            if (self.dtype() == DType::Float32) {
+                const float scalar = alpha.to<float>() * other.to<float>();
+                scalar_f32_contiguous(BIN_ADD, self.data_ptr<float>(),
+                                      self.data_ptr<float>(), self.numel(), scalar);
+            } else {
+                const double scalar = alpha.to<double>() * other.to<double>();
+                scalar_f64_contiguous(BIN_ADD, self.data_ptr<double>(),
+                                      self.data_ptr<double>(), self.numel(), scalar);
+            }
+            return self;
         }
-        return self;
+        if (!has_zero_stride_on_non_unit_dim(self)) {
+            if (self.dtype() == DType::Float32) {
+                scalar_f32_strided(BIN_ADD, self, self, alpha.to<float>() * other.to<float>());
+            } else {
+                scalar_f64_strided(BIN_ADD, self, self, alpha.to<double>() * other.to<double>());
+            }
+            return self;
+        }
     }
     if (narrow_scalar_pair(self, self.dtype()) && !other.isComplex() &&
         !alpha.isComplex()) {
@@ -4790,18 +5425,28 @@ Tensor& sub_scalar_inplace_kernel(Tensor& self, const Scalar& other, const Scala
 
 #if defined(__x86_64__)
     if ((self.dtype() == DType::Float32 || self.dtype() == DType::Float64) &&
-        !other.isComplex() && !alpha.isComplex() && self.is_contiguous() &&
+        !other.isComplex() && !alpha.isComplex() &&
         (cpu_has_avx512() || cpu_has_avx2f())) {
-        if (self.dtype() == DType::Float32) {
-            const float scalar = alpha.to<float>() * other.to<float>();
-            scalar_f32_contiguous(BIN_ADD, self.data_ptr<float>(),
-                                  self.data_ptr<float>(), self.numel(), -scalar);
-        } else {
-            const double scalar = alpha.to<double>() * other.to<double>();
-            scalar_f64_contiguous(BIN_ADD, self.data_ptr<double>(),
-                                  self.data_ptr<double>(), self.numel(), -scalar);
+        if (self.is_contiguous()) {
+            if (self.dtype() == DType::Float32) {
+                const float scalar = alpha.to<float>() * other.to<float>();
+                scalar_f32_contiguous(BIN_ADD, self.data_ptr<float>(),
+                                      self.data_ptr<float>(), self.numel(), -scalar);
+            } else {
+                const double scalar = alpha.to<double>() * other.to<double>();
+                scalar_f64_contiguous(BIN_ADD, self.data_ptr<double>(),
+                                      self.data_ptr<double>(), self.numel(), -scalar);
+            }
+            return self;
         }
-        return self;
+        if (!has_zero_stride_on_non_unit_dim(self)) {
+            if (self.dtype() == DType::Float32) {
+                scalar_f32_strided(BIN_ADD, self, self, -(alpha.to<float>() * other.to<float>()));
+            } else {
+                scalar_f64_strided(BIN_ADD, self, self, -(alpha.to<double>() * other.to<double>()));
+            }
+            return self;
+        }
     }
     if (narrow_scalar_pair(self, self.dtype()) && !other.isComplex() &&
         !alpha.isComplex()) {
@@ -4850,18 +5495,30 @@ Tensor& mul_scalar_inplace_kernel(Tensor& self, const Scalar& other) {
 
 #if defined(__x86_64__)
     if (self.dtype() == DType::Float32 && !other.isComplex() &&
-        self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
-        scalar_f32_contiguous(BIN_MUL, self.data_ptr<float>(),
-                              self.data_ptr<float>(), self.numel(),
-                              other.to<float>());
-        return self;
+        (cpu_has_avx512() || cpu_has_avx2f())) {
+        if (self.is_contiguous()) {
+            scalar_f32_contiguous(BIN_MUL, self.data_ptr<float>(),
+                                  self.data_ptr<float>(), self.numel(),
+                                  other.to<float>());
+            return self;
+        }
+        if (!has_zero_stride_on_non_unit_dim(self)) {
+            scalar_f32_strided(BIN_MUL, self, self, other.to<float>());
+            return self;
+        }
     }
     if (self.dtype() == DType::Float64 && !other.isComplex() &&
-        self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
-        scalar_f64_contiguous(BIN_MUL, self.data_ptr<double>(),
-                              self.data_ptr<double>(), self.numel(),
-                              other.to<double>());
-        return self;
+        (cpu_has_avx512() || cpu_has_avx2f())) {
+        if (self.is_contiguous()) {
+            scalar_f64_contiguous(BIN_MUL, self.data_ptr<double>(),
+                                  self.data_ptr<double>(), self.numel(),
+                                  other.to<double>());
+            return self;
+        }
+        if (!has_zero_stride_on_non_unit_dim(self)) {
+            scalar_f64_strided(BIN_MUL, self, self, other.to<double>());
+            return self;
+        }
     }
     if (self.dtype() == DType::ComplexFloat && !other.isComplex() &&
         self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
@@ -4922,18 +5579,30 @@ Tensor& div_scalar_inplace_kernel(Tensor& self, const Scalar& other) {
 
 #if defined(__x86_64__)
     if (self.dtype() == DType::Float32 && !other.isComplex() &&
-        self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
-        scalar_f32_contiguous(BIN_DIV, self.data_ptr<float>(),
-                              self.data_ptr<float>(), self.numel(),
-                              other.to<float>());
-        return self;
+        (cpu_has_avx512() || cpu_has_avx2f())) {
+        if (self.is_contiguous()) {
+            scalar_f32_contiguous(BIN_DIV, self.data_ptr<float>(),
+                                  self.data_ptr<float>(), self.numel(),
+                                  other.to<float>());
+            return self;
+        }
+        if (!has_zero_stride_on_non_unit_dim(self)) {
+            scalar_f32_strided(BIN_DIV, self, self, other.to<float>());
+            return self;
+        }
     }
     if (self.dtype() == DType::Float64 && !other.isComplex() &&
-        self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
-        scalar_f64_contiguous(BIN_DIV, self.data_ptr<double>(),
-                              self.data_ptr<double>(), self.numel(),
-                              other.to<double>());
-        return self;
+        (cpu_has_avx512() || cpu_has_avx2f())) {
+        if (self.is_contiguous()) {
+            scalar_f64_contiguous(BIN_DIV, self.data_ptr<double>(),
+                                  self.data_ptr<double>(), self.numel(),
+                                  other.to<double>());
+            return self;
+        }
+        if (!has_zero_stride_on_non_unit_dim(self)) {
+            scalar_f64_strided(BIN_DIV, self, self, other.to<double>());
+            return self;
+        }
     }
     if (self.dtype() == DType::ComplexFloat && !other.isComplex() &&
         self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
