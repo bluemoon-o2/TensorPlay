@@ -73,19 +73,21 @@ TensorPlay 在单一开源代码库内集成 C++20 张量核（`P10`）、无锁
 | **云 → 端部署** | 单次启动解码巨核（Dense、14 算子 GQA、Paged-KV W4A16、稀疏 MoE）+ **零 Python C11 `.play v2`**（`AVX2` / `NEON` / `RVV Q4_0`） | 云端推理引擎与端侧导出运行时割裂 |
 | **KV 服务与硬件** | 内置 `VMMPagedCache` / `VMMPrefixCache`（零拷贝 radix 前缀共享、页级写时复制、不破坏 CUDA Graph 的 `suspend`/`resume`）；**多种硬件后端** | 依赖外部 KV 管理器；围绕单一厂商生态优化 |
 
-```mermaid
-flowchart TB
-    py["Python API — tensorplay / nn / optim / ao / distributed"] --> ag["TPX — 无锁显式 DAG 自动微分 & Compiled Autograd"]
-    py --> stax["GraphCore / PEP 523 / Stax Gen-3 — 持久巨核 · TileLang · CuTeDSL · TLE · Edge C++20 (.play v2)"]
-    py --> disp["P10 — 128-bit 无锁分发器 & C11 Stable ABI v1.0"]
-    ag --> disp
-    stax --> disp
-    disp --> cpu["CPU (SIMD / BLAS / oneDNN)"]
-    disp --> cuda["CUDA 13.2 (cuBLASLt / CuTe FlashAttn / VMM)"]
-    disp --> rocm["ROCm 10.2 / MetaX / CoreX / 海光 DCU"]
-    disp --> mobile["MPS (Metal) / Vulkan 1.0"]
-    disp --> plugins["树外 PrivateUse1 插件 (MLU / NPU / MUSA / GCU)"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/images/architecture/tp-fullstack-zh-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/images/architecture/tp-fullstack-zh-light.png">
+    <img src="./docs/images/architecture/tp-fullstack-zh-light.png" alt="TensorPlay 全栈全景架构" width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/images/architecture/tp-pipeline-zh-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/images/architecture/tp-pipeline-zh-light.png">
+    <img src="./docs/images/architecture/tp-pipeline-zh-light.png" alt="TensorPlay 双路径编译与执行流水线" width="100%">
+  </picture>
+</p>
 
 ## 安装
 
@@ -274,6 +276,14 @@ out = generate(model, (tp.arange(8) % model.vocab_size).unsqueeze(0), max_new_to
 树内 GPU 后端（`USE_CUDA`、`USE_ROCM`、`USE_METAX`、`USE_COREX`、`USE_DCU`）单次构建互斥。树外插件通过 `PrivateUse1` 槽位与版本化 C11 Stable ABI 接入，见 [新增设备后端指南](docs/source/notes/backends.md)。
 
 ## 基准测试
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/images/architecture/tp-benchmarks-zh-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/images/architecture/tp-benchmarks-zh-light.png">
+    <img src="./docs/images/architecture/tp-benchmarks-zh-light.png" alt="TensorPlay 实测效率对比" width="100%">
+  </picture>
+</p>
 
 [`benchmark/`](benchmark/) 中所有对照均从相同初始权重、确定性数据顺序与一致的批大小/优化器配置出发。**严格数值门禁**：logits 与梯度必须先通过 `allclose` / BF16 ULP 容差且 Top-1 预测完全一致，才会报告耗时；所有脚本均支持 `--json-out` 导出可复现报告。
 

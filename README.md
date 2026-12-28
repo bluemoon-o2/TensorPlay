@@ -73,19 +73,21 @@ TensorPlay combines a C++20 tensor core (`P10`), lock-free autograd (`TPX`), a w
 | **Cloud → Edge** | Single-launch decode megakernels (Dense, 14-op GQA, Paged-KV W4A16, Sparse MoE) + **zero-Python C11 `.play v2`** (`AVX2` / `NEON` / `RVV Q4_0`) | Separate server and edge export runtimes |
 | **KV Serving & Hardware** | Built-in `VMMPagedCache` / `VMMPrefixCache` (zero-copy radix prefix sharing, page-level CoW, CUDA Graph safe `suspend`/`resume`); **Multiple backends** | External KV managers; single-vendor optimization focus |
 
-```mermaid
-flowchart TB
-    py["Python API — tensorplay / nn / optim / ao / distributed"] --> ag["TPX — lock-free explicit-DAG autograd & Compiled Autograd"]
-    py --> stax["GraphCore / PEP 523 / Stax Gen-3 — Megakernels · TileLang · CuTeDSL · TLE · Edge C++20 (.play v2)"]
-    py --> disp["P10 — 128-bit lock-free dispatcher & C11 Stable ABI v1.0"]
-    ag --> disp
-    stax --> disp
-    disp --> cpu["CPU (SIMD / BLAS / oneDNN)"]
-    disp --> cuda["CUDA 13.2 (cuBLASLt / CuTe FlashAttn / VMM)"]
-    disp --> rocm["ROCm 10.2 / MetaX / CoreX / Hygon DCU"]
-    disp --> mobile["MPS (Metal) / Vulkan 1.0"]
-    disp --> plugins["Out-of-tree PrivateUse1 (MLU / NPU / MUSA / GCU)"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/images/architecture/tp-fullstack-en-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/images/architecture/tp-fullstack-en-light.png">
+    <img src="./docs/images/architecture/tp-fullstack-en-light.png" alt="TensorPlay Full-Stack Architecture" width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/images/architecture/tp-pipeline-en-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/images/architecture/tp-pipeline-en-light.png">
+    <img src="./docs/images/architecture/tp-pipeline-en-light.png" alt="TensorPlay Dual-Path Compilation and Execution Pipeline" width="100%">
+  </picture>
+</p>
 
 ## Installation
 
@@ -274,6 +276,14 @@ For multi-GPU training (`tprun --nproc-per-node=...`), every parallel axis works
 In-tree GPU backends (`USE_CUDA`, `USE_ROCM`, `USE_METAX`, `USE_COREX`, `USE_DCU`) are mutually exclusive per build. Out-of-tree plugins link against the versioned C11 Stable ABI over the `PrivateUse1` slot — see [adding a device backend](docs/source/notes/backends.md).
 
 ## Benchmarks
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/images/architecture/tp-benchmarks-en-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/images/architecture/tp-benchmarks-en-light.png">
+    <img src="./docs/images/architecture/tp-benchmarks-en-light.png" alt="TensorPlay Verified Efficiency Gains" width="100%">
+  </picture>
+</p>
 
 Every benchmark in [`benchmark/`](benchmark/) runs both runtimes from identical initial weights, deterministic data order, and matched batch/optimizer settings. **Strict correctness gate:** logits and gradients must match within `allclose` / BF16 ULP tolerance and Top-1 predictions must match before any timing is reported. Every script supports `--json-out` for reproducible reports.
 
