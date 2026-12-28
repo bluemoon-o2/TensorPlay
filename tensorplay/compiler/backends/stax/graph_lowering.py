@@ -452,7 +452,8 @@ _LAYOUT_KEEPING_FALLBACKS = frozenset({"group_norm", "group_norm_backward"})
 
 # Framework calls that must not be executed speculatively while probing output
 # strides (random draws advance generator state, collectives synchronize across
-# ranks, and host/control calls carry side effects).
+# ranks, host/control calls carry side effects, and index/pivot-driven kernels
+# read uninitialized empty device buffers out of bounds).
 _UNPROBEABLE_FALLBACK_OPS = frozenset({
     "rand", "rand_like", "randn", "randn_like", "randint", "randint_like",
     "randperm", "bernoulli", "dropout", "native_dropout", "_fused_dropout",
@@ -465,6 +466,10 @@ _UNPROBEABLE_FALLBACK_OPS = frozenset({
     "print", "record_stream", "item", "_local_scalar_dense",
     "_assert_scalar", "_assert_tensor_metadata", "_assert_async",
     "_enter_autocast", "_exit_autocast", "_set_grad_enabled", "control_deps",
+    "linalg_lu_solve", "lu_solve", "lu_unpack", "linalg_ldl_solve",
+    "embedding_bag", "_embedding_bag", "_embedding_bag_forward_only",
+    "segment_reduce", "_segment_reduce_backward",
+    "ctc_loss", "_ctc_loss", "_ctc_loss_backward",
 })
 
 
