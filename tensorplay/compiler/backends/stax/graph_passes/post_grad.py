@@ -2279,22 +2279,82 @@ _POST_GRAD_CSE_SKIP = frozenset({
 })
 
 
-def canonicalize_fill_to_full(graph: Graph) -> bool:
-    """Rewrite static ``fill.Scalar(x, v)`` into ``full(shape, v, dtype=..., device=...)``.
+_INPLACE_NORM_NAMES = frozenset(
+    {
+        "batch_norm",
+        "batch_norm_training_with_stats",
+        "native_batch_norm",
+        "_native_batch_norm_legit",
+        "instance_norm",
+    }
+)
 
-    ``fill.Scalar`` ignores ``x``'s contents and only reads its metadata; rewriting
-    to ``full`` lets dead ``empty`` allocations be eliminated and allows post-grad
-    CSE to deduplicate repeated constant fills (such as scalar constants).
+
+def _has_mutating_user(node: Node, _depth: int = 0) -> bool:
+    if _depth > 4:
+        return True
+    from ..pattern_matcher import is_mutation_op
+
+    for u in node.users:
+        if u.op == "output":
+            continue
+        if u.op != "call_function":
+            return True
+        if is_mutation_op(u):
+            return True
+        op_name = str(
+            getattr(u.target, "_opname", None) or getattr(u.target, "__name__", "")
+        ).split(".", 1)[0]
+        if (
+            op_name.endswith("_")
+            or op_name.startswith("copy_")
+            or op_name in _INPLACE_NORM_NAMES
+        ):
+            return True
+        if op_name in (
+            "view",
+            "reshape",
+            "slice",
+            "select",
+            "as_strided",
+            "transpose",
+            "permute",
+            "squeeze",
+            "unsqueeze",
+            "expand",
+            "detach",
+            "alias",
+        ) and _has_mutating_user(u, _depth + 1):
+            return True
+    return False
+
+
+def canonicalize_fill_to_full(graph: Graph) -> bool:
+    """Rewrite static ``fill.Scalar(x, v)``, ``zeros_like(x)``, and ``ones_like(x)`` into ``full``.
+
+    These ops ignore ``x``'s contents and only read its metadata; rewriting
+    to ``full`` lets dead ``empty`` allocations be eliminated and allows CSE
+    to deduplicate repeated constant tensors (such as scalar constants and
+    read-only zero-initialized buffers).
     """
 
     changed = False
     for node in list(graph.nodes):
-        if (
-            node.op != "call_function"
-            or node.target is not tp_ops.fill.Scalar
-            or len(node.args) < 2
-            or node.kwargs
-        ):
+        if node.op != "call_function":
+            continue
+        if node.target is tp_ops.fill.Scalar:
+            if len(node.args) < 2 or node.kwargs:
+                continue
+            fill_val = node.args[1]
+            if not isinstance(fill_val, (int, float, bool)):
+                continue
+            is_like = False
+        elif node.target in (tp_ops.zeros_like.default, tp_ops.ones_like.default):
+            if len(node.args) < 1 or _has_mutating_user(node):
+                continue
+            fill_val = 0 if node.target is tp_ops.zeros_like.default else 1
+            is_like = True
+        else:
             continue
         val = node.meta.get("val")
         if val is None or not hasattr(val, "shape"):
@@ -2305,8 +2365,7 @@ def canonicalize_fill_to_full(graph: Graph) -> bool:
             continue
         if any(s < 0 for s in shape):
             continue
-        fill_val = node.args[1]
-        if not isinstance(fill_val, (int, float, bool)):
+        if is_like and not _is_contiguous_val(val, tuple(shape)):
             continue
         src_node = node.args[0]
         dev = getattr(val, "device", None)
@@ -2383,17 +2442,7 @@ def cse_constant_full(graph: Graph) -> bool:
             val_key = ("float", struct.pack(">d", fill_val))
         else:
             continue
-        mutated = any(
-            u.op == "call_function"
-            and u.args
-            and u.args[0] is node
-            and (
-                str(getattr(u.target, "_opname", None) or getattr(u.target, "__name__", "")).endswith("_")
-                or str(getattr(u.target, "_opname", None) or getattr(u.target, "__name__", "")).startswith("copy_")
-            )
-            for u in node.users
-        )
-        if mutated:
+        if _has_mutating_user(node):
             continue
         dev = getattr(val, "device", None)
         key = (
@@ -2491,17 +2540,7 @@ def _post_grad_cse(graph: Graph) -> bool:
             # Pure constant-fill tensors with no in-place mutations are invariant
             # across mutation regions, allowing identical scalar/constant fills
             # to deduplicate across in-place ops such as BatchNorm stat updates.
-            mutated = any(
-                u.op == "call_function"
-                and u.args
-                and u.args[0] is node
-                and (
-                    str(getattr(u.target, "_opname", None) or getattr(u.target, "__name__", "")).endswith("_")
-                    or str(getattr(u.target, "_opname", None) or getattr(u.target, "__name__", "")).startswith("copy_")
-                )
-                for u in node.users
-            )
-            if not mutated:
+            if not _has_mutating_user(node):
                 region = -1
         key = (node.op, node.target, ka, kk, region)
         prev = seen.get(key)

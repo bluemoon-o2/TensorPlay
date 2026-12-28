@@ -2991,6 +2991,7 @@ def _adapt_backend_to_region(
         partition_fn=getattr(
             compiler_fn, "partition_fn", min_cut_rematerialization_partition
         ),
+        pre_grad_fn=getattr(compiler_fn, "pre_grad_fn", None),
         decompositions={
             **(backend_decompositions() if backend_decompositions is not None else {}),
             **get_decompositions(_NORM_DECOMPOSITION_OPS),

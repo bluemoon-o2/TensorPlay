@@ -1490,6 +1490,7 @@ def aot_module_simplified(
     decompositions: Mapping[Any, Callable[..., Any]] | None = None,
     keep_inference_input_mutations: bool = False,
     dynamic_shapes: bool = False,
+    pre_grad_fn: Callable[[GraphModule], GraphModule] | None = None,
     **_: Any,
 ) -> Callable[..., Any]:
     """Compile a module whose parameters and buffers become graph inputs.
@@ -1499,6 +1500,9 @@ def aot_module_simplified(
     nodes resolved against its root, so its state is the tensors those nodes
     name; they are substituted on the root for each call.
     """
+
+    if pre_grad_fn is not None and isinstance(module, GraphModule):
+        module = pre_grad_fn(module)
 
     names, read_state, substitute = _state_access(module)
     from .api import _release_recorded_values

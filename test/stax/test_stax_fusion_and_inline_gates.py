@@ -250,3 +250,98 @@ def test_inline_gate_verification_and_mismatch_fallback(device):
     x4 = tp.randn(4, 8, device=device, requires_grad=True)
     y4 = compiled(x4, ids_both)
     assert tp.allclose(y4, routed(x4.detach(), ids_both), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_fuse_stacked_conv_batches_time_steps(device):
+    tp.manual_seed(7)
+    conv = nn.Conv2d(3, 8, kernel_size=3, stride=1, padding=1).to(device)
+    conv_ref = copy.deepcopy(conv)
+
+    def fn(x, layer):
+        return tp.stack([layer(x[t]) for t in range(4)], dim=0)
+
+    x = tp.randn(4, 5, 3, 8, 8, device=device, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_(True)
+
+    seen = []
+
+    def record(graph):
+        seen.append([node.target for node in graph.nodes])
+
+    with config.patch(post_grad_custom_post_pass=record):
+        compiled = tp.compile(lambda t: fn(t, conv), strict_native=True)
+        out = compiled(x)
+
+    want = fn(x_ref, conv_ref)
+    grad = tp.randn_like(out)
+    got_g = tp.autograd.grad(out, (x, conv.weight, conv.bias), grad)
+    ref_g = tp.autograd.grad(want, (x_ref, conv_ref.weight, conv_ref.bias), grad)
+
+    # All 4 time-step convs must collapse into 1 batched convolution in forward.
+    fwd_convs = sum(
+        1 for t in seen[0] if "conv" in str(t)
+    )
+    assert fwd_convs == 1
+    assert tp.allclose(out, want, atol=1e-4, rtol=1e-4)
+    for g, r in zip(got_g, ref_g):
+        assert tp.allclose(g, r, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_fuse_stacked_conv_respects_partial_slices_and_distinct_weights(device):
+    tp.manual_seed(8)
+    conv_a = nn.Conv2d(3, 4, kernel_size=3, padding=1).to(device)
+    conv_b = nn.Conv2d(3, 4, kernel_size=3, padding=1).to(device)
+    x = tp.randn(4, 2, 3, 6, 6, device=device, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_(True)
+
+    # Partial slice (only 3 of 4 along dim 0) must not over-read dim 0.
+    def partial_fn(t):
+        return tp.stack([conv_a(t[i]) for i in range(3)], dim=0)
+
+    out_p = tp.compile(partial_fn, strict_native=True)(x)
+    want_p = partial_fn(x_ref)
+    assert out_p.shape == want_p.shape == (3, 2, 4, 6, 6)
+    assert tp.allclose(out_p, want_p, atol=1e-4, rtol=1e-4)
+
+    # Distinct conv weights across slices must not be merged.
+    def distinct_fn(t):
+        return tp.stack([conv_a(t[0]), conv_b(t[1])], dim=0)
+
+    out_d = tp.compile(distinct_fn, strict_native=True)(x[:2])
+    want_d = distinct_fn(x_ref[:2])
+    assert tp.allclose(out_d, want_d, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_zeros_like_canonicalizes_and_deduplicates_without_breaking_mutations(device):
+    tp.manual_seed(9)
+    x = tp.randn(4, 8, device=device)
+
+    def readonly_fn(t):
+        z1 = tp.zeros_like(t)
+        z2 = tp.zeros_like(t + 1.0)
+        return (t + z1) + (t * 2.0 + z2)
+
+    seen = []
+
+    def record(graph):
+        seen.append([node.target for node in graph.nodes])
+
+    with config.patch(post_grad_custom_post_pass=record):
+        out = tp.compile(readonly_fn, strict_native=True)(x)
+    assert tp.allclose(out, readonly_fn(x), atol=1e-5, rtol=1e-5)
+    assert seen[0].count(tp.ops.tp.full.default) <= 1
+
+    # Mutated zeros_like buffers must stay distinct.
+    def mutated_fn(t):
+        a = tp.zeros_like(t)
+        b = tp.zeros_like(t)
+        a.add_(1.0)
+        b.add_(2.0)
+        return a + b * 10.0
+
+    out_m = tp.compile(mutated_fn, strict_native=True)(x)
+    assert tp.allclose(out_m, mutated_fn(x), atol=1e-5, rtol=1e-5)
+

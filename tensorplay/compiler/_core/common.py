@@ -40,6 +40,7 @@ _AOT_KWARGS = frozenset(
         "decompositions",
         "keep_inference_input_mutations",
         "dynamic_shapes",
+        "pre_grad_fn",
     }
 )
 

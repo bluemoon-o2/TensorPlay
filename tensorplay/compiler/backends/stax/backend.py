@@ -269,6 +269,15 @@ def _partition_with_joint_passes(
 stax.partition_fn = _partition_with_joint_passes
 
 
+def _pre_grad_passes(graph_module):
+    from .graph_passes.pre_grad import pre_grad_passes
+
+    return pre_grad_passes(graph_module)
+
+
+stax.pre_grad_fn = _pre_grad_passes
+
+
 def _publish_codegen(compiled, tag: str, *, backward: bool) -> None:
     """Report on the artifact itself which route produced it.
 
