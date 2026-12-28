@@ -83,9 +83,16 @@ class CudaGemmTemplateConfigHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
     group_m: int = 8
 
     def _get_template_configs_impl(self, kernel_inputs, op_name):
+        import tensorplay as tp
+
         rows, cols, inner = kernel_inputs.mnk_symbolic()
+        elem_bytes = dtype_size(kernel_inputs.dtype(0))
+        is_dcu = bool(
+            getattr(tp.version, "dcu", None)
+            or getattr(tp.version, "dcu_arch", None)
+        )
         for config in CHOICES.get_mm_configs(kernel_inputs.device_type)(
-            rows, cols, inner, dtype_size=dtype_size(kernel_inputs.dtype(0))
+            rows, cols, inner, dtype_size=elem_bytes
         ):
             # What the body is told rather than asked: the type the sum is
             # accumulated in, which is wider than the operands on purpose, and
@@ -94,7 +101,7 @@ class CudaGemmTemplateConfigHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
             # here, where the call is known, rather than in the body, which
             # would then have to be able to answer a question about the call.
             allow_tf32 = _matmul_allow_tf32()
-            yield {
+            entry = {
                 **config.as_kwargs(),
                 "ACC_TYPE": "tl.float32",
                 "ALLOW_TF32": allow_tf32,
@@ -107,6 +114,11 @@ class CudaGemmTemplateConfigHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
                 "USE_FAST_ACCUM": True,
                 "GROUP_M": self.group_m,
             }
+            if is_dcu:
+                # Target Hygon DCU 16x16 HCU MMAC matrix cores cleanly.
+                entry["matrix_instr_nonkdim"] = 16
+                entry["kpack"] = 2 if elem_bytes == 2 else 1
+            yield entry
 
 
 @register_template_heuristic(GEMM_PERSISTENT.uid, "cuda")

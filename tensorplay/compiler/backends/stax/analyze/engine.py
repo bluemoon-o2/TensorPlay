@@ -10,6 +10,7 @@ from ..target_registry import TargetSpec, detect_active_target
 from .cubin_rules import (
     analyze_cubin_file,
     evaluate_cubin_programs,
+    parse_amdgcn_text,
     parse_llir_text,
     parse_ptx_text,
 )
@@ -67,26 +68,46 @@ def analyze_compiled_triton_kernel(
             num_warps=num_warps,
             subject_meta={"source": "ptx"},
         )
-    elif (isinstance(asm.get("llir"), str) and asm["llir"]) or any(
-        isinstance(asm.get(k), (bytes, bytearray)) and asm[k]
-        for k in ("hcfatbin", "mcfatbin", "hsaco")
+    elif (
+        (isinstance(asm.get("llir"), str) and asm["llir"])
+        or (isinstance(asm.get("amdgcn"), str) and asm["amdgcn"])
+        or any(
+            isinstance(asm.get(k), (bytes, bytearray)) and asm[k]
+            for k in ("hcfatbin", "mcfatbin", "hsaco")
+        )
     ):
         llir_text = asm.get("llir") if isinstance(asm.get("llir"), str) else ""
-        rec = parse_llir_text(llir_text, default_symbol=sym)
-        rec["registers"] = meta.get("n_regs")
-        rec["shared_memory_bytes"] = int(meta.get("shared", 0) or 0)
+        amdgcn_text = asm.get("amdgcn") if isinstance(asm.get("amdgcn"), str) else ""
+        if amdgcn_text:
+            rec = parse_amdgcn_text(amdgcn_text, default_symbol=sym)
+            if llir_text:
+                llir_rec = parse_llir_text(llir_text, default_symbol=sym)
+                for k in ("ld_global_128", "ld_global_64", "ld_global_32_or_less", "bar_sync_count"):
+                    if rec.get(k, 0) == 0 and llir_rec.get(k, 0) > 0:
+                        rec[k] = llir_rec[k]
+        else:
+            rec = parse_llir_text(llir_text, default_symbol=sym)
+        if meta.get("n_regs") is not None:
+            rec["registers"] = meta.get("n_regs")
+        if meta.get("shared"):
+            rec["shared_memory_bytes"] = int(meta.get("shared", 0) or 0)
         spills = int(meta.get("n_spills", 0) or 0)
         if spills > 0:
             rec["stack_frame_bytes"] = max(int(rec.get("stack_frame_bytes", 0)), spills * 4)
         bin_kind = next(
             (k for k in ("hcfatbin", "mcfatbin", "hsaco") if asm.get(k)),
-            "llir",
+            "amdgcn" if amdgcn_text else "llir",
         )
+        src_parts = [bin_kind]
+        if amdgcn_text and bin_kind != "amdgcn":
+            src_parts.append("amdgcn")
+        if llir_text and bin_kind != "llir":
+            src_parts.append("llir")
         docs["cubin"] = evaluate_cubin_programs(
             [rec],
             target=resolved_target,
             num_warps=num_warps,
-            subject_meta={"source": f"{bin_kind}+llir" if llir_text else bin_kind},
+            subject_meta={"source": "+".join(src_parts)},
         )
     return docs
 
@@ -111,6 +132,21 @@ def analyze_cache_directory(
         if "__grp__" in cubin_path.name:
             continue
         cubin_docs.append(analyze_cubin_file(cubin_path, target=resolved_target))
+
+    for amdgcn_path in sorted(root.rglob("*.amdgcn")):
+        if "__grp__" in amdgcn_path.name:
+            continue
+        rec = parse_amdgcn_text(
+            amdgcn_path.read_text(encoding="utf-8", errors="ignore"),
+            default_symbol=amdgcn_path.stem,
+        )
+        cubin_docs.append(
+            evaluate_cubin_programs(
+                [rec],
+                target=resolved_target,
+                subject_meta={"source": "amdgcn", "path": str(amdgcn_path)},
+            )
+        )
 
     return {"ttgir": ttgir_docs, "cubin": cubin_docs}
 

@@ -747,7 +747,14 @@ class ReductionHeuristic(CodegenConfigHeuristics):
 # ------------------------------------------------------------------
 
 
-@register_codegen_heuristic("reduction", "hip", register=tp.version.hip is not None)
+@register_codegen_heuristic(
+    "reduction",
+    "hip",
+    register=(
+        tp.version.hip is not None
+        or getattr(tp.version, "dcu", None) is not None
+    ),
+)
 class ROCmReductionHeuristic(ReductionHeuristic):
     """Reduction configs for ROCm/HIP devices."""
 

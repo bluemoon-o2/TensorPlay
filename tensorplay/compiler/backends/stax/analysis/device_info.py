@@ -337,7 +337,24 @@ _device_mapping: dict[str, DeviceInfo] = {
         dram_bw_gbs=1228.8,
         dram_gb=48,
     ),
+    # Hygon BW1000 DCU (gfx936, 80 CUs, wave64, 64 GB HBM, verified live).
+    "HYGON BW1000": DeviceInfo(
+        tops={
+            tp.float64: 27.3,
+            tp.float32: 54.5,
+            "tp.tf32": 167.0,
+            tp.bfloat16: 334.0,
+            tp.float16: 327.0,
+            tp.float8_e4m3fn: 334.0,
+            tp.float8_e5m2: 334.0,
+            tp.int8: 668.0,
+        },
+        dram_bw_gbs=1400.0,
+        dram_gb=64.0,
+    ),
 }
+_device_mapping["BW"] = _device_mapping["HYGON BW1000"]
+_device_mapping["DCU BW1000"] = _device_mapping["HYGON BW1000"]
 _device_mapping["AMD INSTINCT MI350X"] = _device_mapping["AMD MI350X"]
 _device_mapping["AMD INSTINCT MI300X"] = _device_mapping["AMD MI300X"]
 _device_mapping["AMD INSTINCT MI210X"] = _device_mapping["AMD MI210X"]

@@ -306,6 +306,29 @@ class _TileConfigHeuristic(TemplateConfigHeuristics):
     def _filter_configs(self, configs: list) -> list:
         """Whatever this device rules out before anything is fitted."""
 
+        if getattr(tp.version, "dcu", None) or getattr(
+            tp.version, "dcu_arch", None
+        ):
+            # Hygon DCU wave64 (64 KB LDS, 16x16 HCU MMAC): cap pipelining to
+            # 1-2 stages and keep warp counts <= 8 to preserve CU wave residency.
+            adjusted = []
+            for c in configs:
+                stages = min(max(1, c.num_stages), 2)
+                warps = min(max(2, c.num_warps), 8)
+                if stages != c.num_stages or warps != c.num_warps:
+                    adjusted.append(
+                        type(c)(
+                            c.block_m,
+                            c.block_n,
+                            c.block_k,
+                            stages,
+                            warps,
+                            hint_override=c.hint_override,
+                        )
+                    )
+                else:
+                    adjusted.append(c)
+            return adjusted
         return configs
 
     def _finalize(self, configs: Sequence[BaseConfig]) -> Iterator[TritonConfig]:
@@ -462,6 +485,26 @@ class _TileConfigHeuristic(TemplateConfigHeuristics):
         """
 
         omni_attn_fwd_configs: list[OmniAttentionConfig] = []
+
+        if getattr(tp.version, "dcu", None) or getattr(
+            tp.version, "dcu_arch", None
+        ):
+            if config.max_autotune:
+                omni_attn_fwd_configs += [
+                    OmniAttentionConfig(64, 64, 1, 4),
+                    OmniAttentionConfig(64, 64, 2, 4),
+                    OmniAttentionConfig(128, 64, 1, 4),
+                    OmniAttentionConfig(128, 64, 2, 4),
+                    OmniAttentionConfig(64, 64, 1, 8),
+                ]
+            default_config = (
+                OmniAttentionConfig(64, 64, 2, 4)
+                if head_dim <= 128
+                else OmniAttentionConfig(64, 32, 1, 4)
+            )
+            if default_config not in omni_attn_fwd_configs:
+                omni_attn_fwd_configs.append(default_config)
+            return omni_attn_fwd_configs
 
         if getattr(tp.version, "corex", None) or getattr(
             tp.version, "corex_arch", None

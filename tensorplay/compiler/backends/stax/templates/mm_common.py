@@ -505,6 +505,8 @@ def descriptor_form(
 
     import triton.language as tl
 
+    if tp.version.hip is not None or getattr(tp.version, "dcu", None) is not None:
+        return None
     if not (hasattr(tl, "make_tensor_descriptor")
             or hasattr(tl, "_experimental_make_tensor_descriptor")):
         return None
@@ -739,6 +741,8 @@ def use_triton_tma_template(
     addressed by one however large it is.
     """
 
+    if tp.version.hip is not None or getattr(tp.version, "dcu", None) is not None:
+        return False
     major, _ = device_capability()
     if major < 9:
         return False

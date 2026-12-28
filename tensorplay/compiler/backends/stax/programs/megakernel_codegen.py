@@ -368,8 +368,24 @@ if triton_compat.triton is not None:
             mask=mask_m[:, None] & mask_n[None, :],
         )
 
-    @triton.autotune(
-        configs=[
+    def _swiglu_autotune_configs() -> list[Any]:
+        is_dcu = bool(
+            getattr(tp.version, "dcu", None)
+            or getattr(tp.version, "dcu_arch", None)
+        )
+        if is_dcu or getattr(tp.version, "hip", None) is not None:
+            # 64 KB LDS wave64 targets (Hygon DCU / ROCm) cap pipelining at 1-2 stages;
+            # on Hygon DCU also select 16x16 HCU MMAC matrix tiles.
+            extra = {"matrix_instr_nonkdim": 16, "kpack": 2} if is_dcu else {}
+            return [
+                triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 32, "GROUP_M": 8, **extra}, num_warps=4, num_stages=2),
+                triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8, **extra}, num_warps=4, num_stages=2),
+                triton.Config({"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 32, "GROUP_M": 8, **extra}, num_warps=4, num_stages=2),
+                triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64, "GROUP_M": 8, **extra}, num_warps=4, num_stages=1),
+                triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8, **extra}, num_warps=8, num_stages=1),
+                triton.Config({"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 32, "GROUP_M": 8, **extra}, num_warps=4, num_stages=2),
+            ]
+        return [
             triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_warps=4, num_stages=3),
             triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, num_warps=4, num_stages=3),
             triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64, "GROUP_M": 8}, num_warps=4, num_stages=3),
@@ -377,7 +393,10 @@ if triton_compat.triton is not None:
             triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_warps=8, num_stages=3),
             triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 32, "GROUP_M": 8}, num_warps=4, num_stages=4),
             triton.Config({"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 32, "GROUP_M": 8}, num_warps=4, num_stages=3),
-        ],
+        ]
+
+    @triton.autotune(
+        configs=_swiglu_autotune_configs(),
         key=["M", "H", "I"],
     )
     @triton.jit
@@ -513,6 +532,16 @@ def _select_safe_resident_ctas(
     )
 
 
+def _ensure_triton_stream_bound() -> None:
+    """Ensure Triton's active driver exposes TensorPlay's raw stream/device hooks."""
+    bind_fn = getattr(getattr(tp, "cuda", None), "_bind_triton_stream", None)
+    if callable(bind_fn):
+        try:
+            bind_fn()
+        except Exception:
+            pass
+
+
 def _admit_and_launch_persistent_kernel(
     runner: Any,
     kernel: Any,
@@ -530,6 +559,7 @@ def _admit_and_launch_persistent_kernel(
     highest deadlock-free multi-wave grid before launching.  Subsequent calls
     execute directly with zero extra overhead.
     """
+    _ensure_triton_stream_bound()
     if not getattr(runner, "_residency_admitted", False):
         try:
             ck_probe = kernel.warmup(
@@ -828,12 +858,22 @@ def fused_swiglu_gemm(
     block_k: int | None = None,
     group_m: int = 8,
     num_warps: int = 4,
-    num_stages: int = 3,
+    num_stages: int | None = None,
     autotune: bool = True,
 ) -> tp.Tensor:
     """Compute ``SiLU(x @ W_gate^T) * (x @ W_up^T)`` in one fused GEMM-epilogue kernel."""
     if triton_compat.triton is None:
         raise RuntimeError("Triton is required for fused_swiglu_gemm")
+    _ensure_triton_stream_bound()
+    is_hip_or_dcu = bool(
+        getattr(tp.version, "hip", None)
+        or getattr(tp.version, "dcu", None)
+        or getattr(tp.version, "dcu_arch", None)
+    )
+    if num_stages is None:
+        num_stages = 2 if is_hip_or_dcu else 3
+    elif is_hip_or_dcu:
+        num_stages = min(max(1, int(num_stages)), 2)
     m, h = int(x.shape[0]), int(x.shape[1])
     two_i, h_w = int(w_gu.shape[0]), int(w_gu.shape[1])
     if h != h_w or two_i % 2 != 0:

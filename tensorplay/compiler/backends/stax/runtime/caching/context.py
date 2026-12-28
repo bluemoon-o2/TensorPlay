@@ -189,6 +189,8 @@ class _CompileContext(_Context):
             "HPCC" / "MACA" for MetaX, "COREX" for CoreX, "HIP" for ROCm,
             "CUDA" for NVIDIA CUDA, or None otherwise.
         """
+        if getattr(tp.version, "dcu", None) or getattr(tp.version, "dcu_arch", None):
+            return "DCU"
         metax_stack = getattr(tp.version, "metax_stack", None)
         if metax_stack or getattr(tp.version, "metax", None):
             return str(metax_stack or "metax").upper()
@@ -206,6 +208,7 @@ class _CompileContext(_Context):
             runtime is detected.
         """
         return {
+            "DCU": getattr(tp.version, "dcu", None) or tp.version.hip,
             "HPCC": getattr(tp.version, "metax", None) or tp.version.cuda,
             "MACA": getattr(tp.version, "metax", None) or tp.version.cuda,
             "METAX": getattr(tp.version, "metax", None) or tp.version.cuda,

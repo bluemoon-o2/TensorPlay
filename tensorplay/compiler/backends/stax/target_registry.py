@@ -763,7 +763,7 @@ def _builtin_target_specs() -> dict[str, TargetSpec]:
             sdk_env_vars=("NEUWARE_HOME",),
             driver_libs=("libcnrt.so", "libcnnl.so"),
         ),
-        # --- Hygon HCU (DCU, HIP-compatible) ---
+        # --- Hygon HCU (DCU, HIP-compatible, modern wave64 family) ---
         TargetSpec(
             topology=DeviceTopology(
                 profile_id="hcu-dcu-gfx928",
@@ -786,11 +786,73 @@ def _builtin_target_specs() -> dict[str, TargetSpec]:
                 smem_alloc=True,
                 smem_local_ptr=True,
                 explicit_layout=True,
+                cooperative_grid=True,
                 device_remote_comm=True,
                 raw_inline_dialect=True,
             ),
             sdk_env_vars=("DTK_ROOT", "ROCM_PATH"),
-            driver_libs=("libgalaxyhip.so", "libamdhip64.so"),
+            driver_libs=("libgalaxyhip.so.5", "libgalaxyhip.so", "libamdhip64.so"),
+        ),
+        TargetSpec(
+            topology=DeviceTopology(
+                profile_id="hcu-bw1000",
+                target_name="hcu-gfx936",
+                vendor="hygon",
+                backend_kind="hip",
+                arch="gfx936",
+                warp_size=64,
+                binary_ext="hsaco",
+                sm_count=80,
+                l2_cache_bytes=8 * 1024 * 1024,
+                shared_memory_per_sm_bytes=64 * 1024,
+                max_warps_per_sm=40,
+                max_threads_per_sm=1024,
+                max_blocks_per_sm=16,
+                registers_per_sm=196608,
+                dram_bandwidth_gbps=1400.0,
+                clock_mhz=1500.0,
+            ),
+            capabilities=BackendCapabilitySpec(
+                smem_alloc=True,
+                smem_local_ptr=True,
+                explicit_layout=True,
+                cooperative_grid=True,
+                device_remote_comm=True,
+                raw_inline_dialect=True,
+            ),
+            sdk_env_vars=("DTK_ROOT", "ROCM_PATH"),
+            driver_libs=("libgalaxyhip.so.5", "libgalaxyhip.so", "libamdhip64.so"),
+            notes="Hygon BW1000 DCU (DTK-HIP wave64, 80 CUs, 64 GB HBM).",
+        ),
+        TargetSpec(
+            topology=DeviceTopology(
+                profile_id="hcu-dcu-gfx938",
+                target_name="hcu-gfx938",
+                vendor="hygon",
+                backend_kind="hip",
+                arch="gfx938",
+                warp_size=64,
+                binary_ext="hsaco",
+                sm_count=80,
+                l2_cache_bytes=16 * 1024 * 1024,
+                shared_memory_per_sm_bytes=64 * 1024,
+                max_warps_per_sm=40,
+                max_threads_per_sm=1024,
+                max_blocks_per_sm=16,
+                dram_bandwidth_gbps=1600.0,
+                clock_mhz=1600.0,
+            ),
+            capabilities=BackendCapabilitySpec(
+                smem_alloc=True,
+                smem_local_ptr=True,
+                explicit_layout=True,
+                cooperative_grid=True,
+                device_remote_comm=True,
+                raw_inline_dialect=True,
+            ),
+            sdk_env_vars=("DTK_ROOT", "ROCM_PATH"),
+            driver_libs=("libgalaxyhip.so.5", "libgalaxyhip.so", "libamdhip64.so"),
+            notes="Hygon next-generation DCU (DTK-HIP wave64, native FP8 MMAC).",
         ),
         # --- Kunlunxin XPU ---
         TargetSpec(
@@ -1208,7 +1270,7 @@ def detect_active_target(
             ),
         )
 
-    if norm in ("cuda", "hip", "maca", "hpcc", "corex"):
+    if norm in ("cuda", "hip", "dcu", "hcu", "maca", "hpcc", "corex"):
         if not tp.cuda.is_available():
             return _TARGET_REGISTRY["cpu-x86_64"]
         idx = tp.cuda.current_device() if device_idx is None else int(device_idx)
@@ -1226,11 +1288,36 @@ def detect_active_target(
         major = int(getattr(props, "major", 0))
         minor = int(getattr(props, "minor", 0))
 
-        hip_ver = getattr(getattr(tp, "version", None), "hip", None)
+        version_mod = getattr(tp, "version", None)
+        hip_ver = getattr(version_mod, "hip", None)
+        dcu_ver = getattr(version_mod, "dcu", None)
+        dcu_arch = getattr(version_mod, "dcu_arch", None)
         dev_lower = dev_name.lower()
-        if hip_ver:
-            gcn = str(getattr(props, "gcnArchName", "gfx1100")).split(":", 1)[0]
-            base = _TARGET_REGISTRY.get(f"amd-{gcn}", _TARGET_REGISTRY["amd-gfx1100"])
+        gcn = str(getattr(props, "gcnArchName", "") or "").split(":", 1)[0].lower()
+        is_hygon_arch = gcn in ("gfx928", "gfx936", "gfx938")
+        is_hygon_name = bool(
+            re.search(r"\b(bw\d*|hygon|dcu|hcu)\b", dev_lower)
+            or "hygon" in dev_lower
+            or "dcu" in dev_lower
+        )
+        if (
+            dcu_ver
+            or dcu_arch
+            or is_hygon_arch
+            or is_hygon_name
+            or norm in ("dcu", "hcu")
+        ):
+            resolved_arch = (
+                gcn
+                or str(dcu_arch or "gfx936").split(":", 1)[0].lower()
+            )
+            base = _TARGET_REGISTRY.get(
+                f"hcu-{resolved_arch}",
+                _TARGET_REGISTRY["hcu-gfx936"],
+            )
+        elif hip_ver:
+            amd_gcn = gcn or "gfx1100"
+            base = _TARGET_REGISTRY.get(f"amd-{amd_gcn}", _TARGET_REGISTRY["amd-gfx1100"])
         elif (
             os.environ.get("HPCC_PATH")
             or os.environ.get("MACA_PATH")

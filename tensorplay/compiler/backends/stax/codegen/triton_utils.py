@@ -46,6 +46,13 @@ def should_unwrap_unspec_arg(name: str):
     return False
 
 
+def _is_dcu() -> bool:
+    return bool(
+        getattr(tp.version, "dcu", None)
+        or getattr(tp.version, "dcu_arch", None)
+    )
+
+
 def use_uint8_triton_storage_for_cuda_float8_e4m3fn(
     dtype: tp.dtype,
     arg_name: str | None = None,
@@ -54,7 +61,7 @@ def use_uint8_triton_storage_for_cuda_float8_e4m3fn(
 ) -> bool:
     # Triton rejects fp8e4nv pointer types before sm89, but eager CUDA can
     # still dequantize float8_e4m3fn values by treating storage as raw bytes.
-    if dtype != tp.float8_e4m3fn or tp.version.hip is not None:
+    if dtype != tp.float8_e4m3fn or tp.version.hip is not None or _is_dcu():
         return False
     if arg_name is not None and not arg_name.startswith("in_ptr"):
         return False
@@ -498,11 +505,11 @@ def config_of(
         if extra_divisible:
             divisible_by_16 = divisible_by_16 + extra_divisible
 
-    # On AMD/HIP, tag tensor args whose storage fits in 2GB so Triton
-    # can use 32-bit pointer offsets and emit buffer load/store ops.
+    # On AMD/HIP and Hygon DCU (HCU), tag tensor args whose storage fits in 2GB
+    # so Triton can use 32-bit pointer offsets and emit buffer load/store ops.
     if pointer_range_override is not None:
         pointer_range_32 = pointer_range_override
-    elif tp.version.hip is not None:
+    elif tp.version.hip is not None or _is_dcu():
         pointer_range_32 = tuple(
             i
             for i, arg in zip(indices, args)

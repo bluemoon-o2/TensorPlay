@@ -6263,6 +6263,8 @@ def needs_fallback_due_to_atomic_add_limitations(dtype: Any) -> bool:
     """
 
     if dtype == tp.bfloat16 and tp.cuda.is_available():
+        if tp.version.hip is not None or getattr(tp.version, "dcu", None) is not None:
+            return True
         return tp.cuda.get_device_capability() < (9, 0)
     return dtype in (tp.int64, tp.bool)
 

@@ -1838,6 +1838,8 @@ XPU_KERNEL_FORMAT = (
 GPU_KERNEL_BIN_EXTS = {
     "cuda": ".cubin",
     "hip": ".hsaco",
+    "dcu": ".hsaco",
+    "hcu": ".hsaco",
     "xpu": f".{XPU_KERNEL_FORMAT}",
     "maca": ".mcfatbin",
     "hpcc": ".hcfatbin",

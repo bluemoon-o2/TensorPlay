@@ -254,10 +254,15 @@ def parse_ptx_text(text: str, *, default_symbol: str = "kernel") -> dict[str, An
 
 
 _HTC_LDG_RE = re.compile(r"@llvm\.htc\.ldg(?:\.[a-z0-9_]+)*\.([a-z0-9]+)\b", re.IGNORECASE)
+_AMDGCN_BUFFER_LOAD_RE = re.compile(
+    r"@llvm\.amdgcn\.(?:raw|struct)\.buffer\.load(?:\.[a-z0-9_]+)*\.([a-z0-9]+)\b",
+    re.IGNORECASE,
+)
 _LLVM_LOAD_RE = re.compile(
     r"\bload\s+(?:volatile\s+)?(?:<(\d+)\s*x\s*([a-z0-9]+)>|([a-z0-9]+))\s*,\s*ptr\s+addrspace\((\d+)\)",
     re.IGNORECASE,
 )
+_GFX_RE = re.compile(r"\bgfx([0-9a-z]+)\b", re.IGNORECASE)
 
 
 def _llvm_type_bits(type_tok: str) -> int:
@@ -296,7 +301,7 @@ def parse_llir_text(text: str, *, default_symbol: str = "kernel") -> dict[str, A
             continue
         if "=" in s or s.startswith(("call ", "store ", "br ", "ret ", "atomicrmw ")):
             instruction_count += 1
-        htc_m = _HTC_LDG_RE.search(s)
+        htc_m = _HTC_LDG_RE.search(s) or _AMDGCN_BUFFER_LOAD_RE.search(s)
         if htc_m:
             bits = _llvm_type_bits(htc_m.group(1))
             if bits >= 128:
@@ -345,9 +350,73 @@ def parse_llir_text(text: str, *, default_symbol: str = "kernel") -> dict[str, A
     }
 
 
+def parse_amdgcn_text(text: str, *, default_symbol: str = "kernel") -> dict[str, Any]:
+    """Parse vector loads, barriers, registers, and spills from AMDGCN/HCU assembly."""
+    sym_m = re.search(r"^\s*\.globl\s+([\w.$]+)", text, re.MULTILINE)
+    sym = sym_m.group(1) if sym_m else default_symbol
+    vgpr_m = re.search(r"\.vgpr_count:\s*(\d+)", text)
+    smem_m = re.search(r"\.group_segment_fixed_size:\s*(\d+)", text)
+    priv_m = re.search(r"\.private_segment_fixed_size:\s*(\d+)", text)
+
+    ld_128 = 0
+    ld_64 = 0
+    ld_32 = 0
+    local_loads = 0
+    local_stores = 0
+    bar_sync = 0
+    instruction_count = 0
+
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith((";", ".", "//")) or s.endswith(":"):
+            continue
+        instruction_count += 1
+        low = s.lower()
+        if low.startswith(("buffer_load_dwordx4", "global_load_dwordx4", "flat_load_dwordx4")):
+            ld_128 += 1
+        elif low.startswith(("buffer_load_dwordx2", "global_load_dwordx2", "flat_load_dwordx2")):
+            ld_64 += 1
+        elif low.startswith(("buffer_load_", "global_load_", "flat_load_")):
+            ld_32 += 1
+        elif low.startswith("scratch_load_"):
+            local_loads += 1
+        elif low.startswith("scratch_store_"):
+            local_stores += 1
+        if low.startswith("s_barrier"):
+            bar_sync += 1
+
+    return {
+        "symbol": sym,
+        "registers": int(vgpr_m.group(1)) if vgpr_m else None,
+        "stack_frame_bytes": int(priv_m.group(1)) if priv_m else 0,
+        "shared_memory_bytes": int(smem_m.group(1)) if smem_m else 0,
+        "instruction_count": instruction_count,
+        "ld_global_128": ld_128,
+        "ld_global_64": ld_64,
+        "ld_global_32_or_less": ld_32,
+        "local_loads": local_loads,
+        "local_stores": local_stores,
+        "tma_bulk_loads": 0,
+        "bar_sync_count": bar_sync,
+        "mbarrier_count": 0,
+        "pdl_wait_count": 0,
+        "pdl_launch_dependents_count": 0,
+        "pdl_release_position": "none",
+    }
+
+
 def _resolve_target_for_arch(arch_hint: str | None, fallback: TargetSpec) -> TargetSpec:
     if not arch_hint:
         return fallback
+    gfx_m = _GFX_RE.search(arch_hint)
+    if gfx_m:
+        gfx = f"gfx{gfx_m.group(1).lower()}"
+        if gfx in ("gfx928", "gfx936", "gfx938"):
+            return get_target_spec(f"hcu-{gfx}")
+        try:
+            return get_target_spec(f"amd-{gfx}")
+        except KeyError:
+            return fallback
     m = _SM_RE.search(arch_hint)
     if not m:
         return fallback

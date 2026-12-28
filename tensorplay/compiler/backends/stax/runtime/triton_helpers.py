@@ -84,10 +84,28 @@ def _is_backend_active(name, backend):
     if backend.driver.is_active():
         return True
     if name == "nvidia":
-        return tp.cuda.is_available() and tp.version.hip is None
-    if name == "amd":
-        return tp.cuda.is_available() and tp.version.hip is not None
+        return (
+            tp.cuda.is_available()
+            and tp.version.hip is None
+            and getattr(tp.version, "dcu", None) is None
+        )
+    if name in ("amd", "hcu"):
+        return tp.cuda.is_available() and (
+            tp.version.hip is not None
+            or getattr(tp.version, "dcu", None) is not None
+        )
     return False
+
+
+def _ensure_triton_stream_bound() -> None:
+    """Bind TensorPlay's raw stream/device accessors onto Triton's active driver."""
+
+    bind_fn = getattr(getattr(tp, "cuda", None), "_bind_triton_stream", None)
+    if callable(bind_fn):
+        try:
+            bind_fn()
+        except Exception:
+            pass
 
 
 def set_driver_to_gpu():
@@ -110,15 +128,21 @@ def set_driver_to_gpu():
     for name, backend in triton.backends.backends.items():
         if name == "cpu" or not _is_backend_active(name, backend):
             continue
-        # The active driver may be a lazy proxy, in which case the object it
-        # stands for is what tells whether it is already this backend's.
+        # The active driver may be a lazy proxy; initialize it before checking
+        # so we do not discard a bound driver with a fresh raw instance.
         active = driver.active
-        if isinstance(active, backend.driver) or (
-            hasattr(active, "_obj")
-            and isinstance(active._obj, backend.driver)
-        ):
+        inner = getattr(active, "_obj", None)
+        if inner is None and hasattr(active, "_init_obj"):
+            try:
+                active._init_obj()
+                inner = getattr(active, "_obj", None)
+            except Exception:
+                inner = None
+        if isinstance(active, backend.driver) or isinstance(inner, backend.driver):
+            _ensure_triton_stream_bound()
             return
         driver.set_active(backend.driver())
+        _ensure_triton_stream_bound()
         return
     raise RuntimeError("could not find an active device backend")
 

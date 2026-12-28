@@ -112,10 +112,19 @@ class CudaInterface(DeviceInterface):
         # something it has to take apart first.  Where the two numbers are not
         # the answer at all -- a device named by what it is built for rather than
         # by numbers -- the name is the answer.
-        if not tp.version.hip:
+        if not tp.version.hip and not getattr(tp.version, "dcu", None):
             major, minor = tp.cuda.get_device_capability(device)
             return major * 10 + minor
-        return tp.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
+        props = tp.cuda.get_device_properties(device)
+        gcn_arch = (
+            getattr(props, "gcnArchName", "")
+            or getattr(tp.version, "dcu_arch", "")
+            or ""
+        )
+        if gcn_arch:
+            return gcn_arch.split(":", 1)[0]
+        major, minor = tp.cuda.get_device_capability(device)
+        return f"gfx{major}{minor}0"
 
     @staticmethod
     def synchronize(device: Any = None) -> None:
@@ -331,12 +340,13 @@ class GenericAcceleratorInterface(DeviceInterface):
 INTERFACES: dict[str, type[DeviceInterface]] = {
     "cuda": CudaInterface,
     "hip": CudaInterface,
+    "dcu": CudaInterface,
     "xpu": XpuInterface,
     "mtia": MtiaInterface,
     "cpu": CpuInterface,
 }
 
-_CUDA_SURFACE_ALIASES = frozenset({"hip", "maca", "hpcc", "corex", "hcu"})
+_CUDA_SURFACE_ALIASES = frozenset({"hip", "dcu", "hcu", "maca", "hpcc", "corex"})
 
 
 def register_device_interface(

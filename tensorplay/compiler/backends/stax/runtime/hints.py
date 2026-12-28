@@ -84,7 +84,7 @@ class DeviceProperties(typing.NamedTuple):
             return self.warp_size
         if self.type in ("cuda", "hip"):
             raise RuntimeError(f"{self.type} device properties must report warp_size")
-        return 64 if self.type in ("maca", "hpcc") else 32
+        return 64 if self.type in ("maca", "hpcc", "dcu", "hcu") else 32
 
     @classmethod
     @functools.cache
@@ -95,7 +95,10 @@ class DeviceProperties(typing.NamedTuple):
 
         device_type = device.type
 
-        if tensorplay.version.hip and device_type == "cuda":
+        if (
+            tensorplay.version.hip
+            or getattr(tensorplay.version, "dcu", None)
+        ) and device_type in ("cuda", "dcu", "hcu"):
             device_type = "hip"
 
         device_interface = get_interface_for_device(device)
@@ -137,7 +140,12 @@ class DeviceProperties(typing.NamedTuple):
             warp_size=getattr(
                 props,
                 "warp_size",
-                (32 if device_type not in ("maca", "hpcc") else 64)
+                (
+                    64
+                    if device_type in ("maca", "hpcc", "dcu", "hcu")
+                    or getattr(tensorplay.version, "dcu", None)
+                    else 32
+                )
                 if device_type != "cpu"
                 else None,
             ),

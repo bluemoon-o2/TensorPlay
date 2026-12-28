@@ -148,9 +148,16 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
 # ----------------------------------------------------------------------
 
 
-@register_codegen_heuristic("pointwise", "hip", register=tp.version.hip is not None)
+@register_codegen_heuristic(
+    "pointwise",
+    "hip",
+    register=(
+        tp.version.hip is not None
+        or getattr(tp.version, "dcu", None) is not None
+    ),
+)
 class ROCmPointwiseHeuristic(PointwiseHeuristic):
-    """Pointwise configs for ROCm/HIP devices.
+    """Pointwise configs for ROCm/HIP and Hygon DCU (wave64) devices.
 
     Inherits _configs_3d from PointwiseHeuristic (same configs).
     """
@@ -178,6 +185,30 @@ class ROCmPointwiseHeuristic(PointwiseHeuristic):
                     ),
                 ]
             )
+            if getattr(tp.version, "dcu", None) or getattr(
+                tp.version, "dcu_arch", None
+            ):
+                # Hygon DCU wave64 (4 SIMDs/CU): include 2-wave (128-thread) and
+                # 4-wave (256-thread) wide-tile candidates for 128-bit vector loads.
+                x_wide = min(max(2048, bs), size_hints["x"])
+                configs.extend(
+                    [
+                        triton_config_fn(
+                            size_hints,
+                            min(1024, size_hints["x"]),
+                            num_warps=2,
+                            num_stages=1,
+                            waves_per_eu=2,
+                        ),
+                        triton_config_fn(
+                            size_hints,
+                            x_wide,
+                            num_warps=4,
+                            num_stages=1,
+                            waves_per_eu=2,
+                        ),
+                    ]
+                )
             if tp_meta.get("atomic_add_found"):
                 configs.append(
                     triton_config_fn(

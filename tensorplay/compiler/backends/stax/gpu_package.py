@@ -103,8 +103,15 @@ def _metax_home() -> str | None:
     return None
 
 
+def _is_dcu_build() -> bool:
+    return bool(
+        getattr(tp.version, "dcu", None)
+        or getattr(tp.version, "dcu_arch", None)
+    )
+
+
 def _gpu_warp_size() -> int:
-    if _is_corex_build() or _is_metax_build():
+    if _is_corex_build() or _is_metax_build() or _is_dcu_build():
         return 64
     try:
         if tp.cuda.is_available():

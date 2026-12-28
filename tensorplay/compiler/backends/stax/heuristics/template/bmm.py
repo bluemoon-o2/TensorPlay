@@ -37,14 +37,20 @@ class _BatchedProductConfigs(TemplateConfigHeuristics):
     group_m = 8
 
     def _get_template_configs_impl(self, kernel_inputs, op_name):
+        import tensorplay as tp
         from ...codegen.triton_gemm import _matmul_allow_tf32
 
         rows, cols, inner = kernel_inputs.mnk_symbolic()
         device_type = kernel_inputs.device_type
+        elem_bytes = dtype_size(kernel_inputs.dtype(0))
+        is_dcu = bool(
+            getattr(tp.version, "dcu", None)
+            or getattr(tp.version, "dcu_arch", None)
+        )
         for config in CHOICES.get_mm_configs(device_type)(
-            rows, cols, inner, dtype_size=dtype_size(kernel_inputs.dtype(0))
+            rows, cols, inner, dtype_size=elem_bytes
         ):
-            yield {
+            entry = {
                 "choice": "triton",
                 "GROUP_M": self.group_m,
                 # The sum is kept wider than the operands: a batch of many
@@ -55,6 +61,10 @@ class _BatchedProductConfigs(TemplateConfigHeuristics):
                 "EVEN_K": int(inner) % int(config.kwargs["BLOCK_K"]) == 0,
                 **config.as_kwargs(),
             }
+            if is_dcu:
+                entry["matrix_instr_nonkdim"] = 16
+                entry["kpack"] = 2 if elem_bytes == 2 else 1
+            yield entry
 
     def get_extra_kwargs(self, kernel_inputs, op_name):
         """The precision the whole call runs at, which is not a choice.

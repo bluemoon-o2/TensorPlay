@@ -699,7 +699,7 @@ def _should_enable_triton_debug_asserts(tp_meta) -> bool:
 
     if not tp_meta.get("assert_indirect_indexing", True):
         return False
-    if not tp_meta.get("is_hip", False):
+    if not tp_meta.get("is_hip", False) and not _is_dcu_build():
         return True
     return get_triton_version() >= (3, 7)
 
@@ -1188,9 +1188,14 @@ def _could_dynamic_scale_rblock(
         and not tp_meta.get("persistent_reduction")
         and heuristic_type == HeuristicType.REDUCTION
         and (size_hints is not None or _combo_has_reduction_subkernel(tp_meta))
-        and device_prop.type in ["cuda", "hip", "hpcc", "maca"]
+        and device_prop.type in ["cuda", "hip", "dcu", "hcu", "hpcc", "maca"]
         and bool(device_prop.major)
-        and (device_prop.major >= 8 or tp.version.hip or _is_metax_build())
+        and (
+            device_prop.major >= 8
+            or tp.version.hip
+            or _is_dcu_build()
+            or _is_metax_build()
+        )
         and device_prop.regs_per_multiprocessor is not None
         and device_prop.warp_size is not None
     )
@@ -1296,9 +1301,7 @@ def _resolve_load_device(device: int | None, device_type: str) -> int | None:
     from .benchmarking import get_interface_for_device
 
     return get_interface_for_device(
-        device_type.replace("hip", "cuda")
-        .replace("maca", "cuda")
-        .replace("hpcc", "cuda")
+        _cuda_surface_device_type(device_type)
     ).current_device()
 
 
@@ -2186,7 +2189,7 @@ class CachingAutotuner(KernelInterface):
             and launcher.n_spills
             > self.tp_meta.get(
                 "spill_threshold",
-                32 if (tp.version.hip or _is_metax_build()) else 16,
+                32 if (tp.version.hip or _is_dcu_build() or _is_metax_build()) else 16,
             )
         ):
             log.debug(
@@ -2255,9 +2258,7 @@ class CachingAutotuner(KernelInterface):
         # program names, so the stack name is translated back to it.
         result = benchmarker.benchmark(
             fn=kernel_call,
-            device=self.device_props.type.replace("hip", "cuda")
-            .replace("maca", "cuda")
-            .replace("hpcc", "cuda"),
+            device=_cuda_surface_device_type(self.device_props.type),
             **benchmark_kwargs,
         )
         # The timing reports an unreachable time in exactly one case: a
@@ -2753,9 +2754,7 @@ class CachingAutotuner(KernelInterface):
         from .benchmarking import get_interface_for_device
 
         return get_interface_for_device(
-            self.device_props.type.replace("hip", "cuda")
-            .replace("maca", "cuda")
-            .replace("hpcc", "cuda")
+            _cuda_surface_device_type(self.device_props.type)
         )
 
     def _interpret_args_grid(
@@ -2895,7 +2894,7 @@ class CachingAutotuner(KernelInterface):
         # -- which lists the arguments that are not constants -- cannot be
         # used to tell them apart, because a constant is not listed there.
         cfg_kwargs = {**cfg.kwargs}
-        if self.device_props.type == "hip":
+        if self.device_props.type in ("hip", "dcu", "hcu"):
             kernel_arg_names = set(compile_meta["signature"])
             backend_options = {
                 key: value
@@ -2997,7 +2996,10 @@ class CachingAutotuner(KernelInterface):
         }
         if "enable_fp_fusion" in compile_meta:
             options["enable_fp_fusion"] = compile_meta["enable_fp_fusion"]
-        if HAS_WARP_SPEC:
+        is_dcu = _is_dcu_target(
+            self.device_props.type, compile_meta.get("cc")
+        )
+        if HAS_WARP_SPEC and self.device_props.type == "cuda" and not is_dcu:
             options.update(
                 {
                     "num_consumer_groups": compile_meta.get("num_consumer_groups", 0),
@@ -3006,7 +3008,7 @@ class CachingAutotuner(KernelInterface):
                     ),
                 }
             )
-        if self.device_props.type == "cuda":
+        if self.device_props.type == "cuda" and not is_dcu:
             options.update(
                 {
                     "launch_cooperative_grid": compile_meta.get(
@@ -3030,7 +3032,36 @@ class CachingAutotuner(KernelInterface):
             for k in tlx_only_cuda_options():
                 if v := getattr(cfg, k, None):
                     options[k] = v
+        elif self.device_props.type in ("hip", "dcu", "hcu") or is_dcu:
+            if compile_meta.get("launch_cooperative_grid", False):
+                options["launch_cooperative_grid"] = True
+            for hip_opt in ("matrix_instr_nonkdim", "waves_per_eu", "kpack"):
+                if (
+                    hip_opt in compile_meta
+                    and compile_meta[hip_opt] is not None
+                ):
+                    options[hip_opt] = compile_meta[hip_opt]
         options.update(compile_meta.get("backend_options", {}))
+
+        if is_dcu:
+            # Wave64 Hygon DCU (hcu backend, 64 KB LDS, 1024 max threads/CTA)
+            # caps software pipelining at 2 stages and warps/CTA at 16, and
+            # omits NVIDIA-only warp32 / PDL scheduling knobs.
+            options["num_stages"] = _sanitize_dcu_num_stages(
+                options.get("num_stages", 1)
+            )
+            options["num_warps"] = _sanitize_dcu_num_warps(
+                options.get("num_warps", 4),
+                warp_size=self.device_props.warp_size_or_default,
+            )
+            for nvidia_only in (
+                "launch_pdl",
+                "num_consumer_groups",
+                "num_buffers_warp_spec",
+                "enable_reflect_ftz",
+                "use_sme",
+            ):
+                options.pop(nvidia_only, None)
 
         if self.device_props.type == "xpu" and XPU_KERNEL_FORMAT == "zebin":
             options["generate_native_code"] = True
@@ -3065,10 +3096,21 @@ class CachingAutotuner(KernelInterface):
             ),
         )
 
+        target_backend = (
+            "hip"
+            if compile_meta["device_type"] in ("hip", "dcu", "hcu")
+            or _is_dcu_target(compile_meta["device_type"], compile_meta.get("cc"))
+            else compile_meta["device_type"]
+        )
+        target_warp_size = (
+            64
+            if _is_dcu_target(compile_meta["device_type"], compile_meta.get("cc"))
+            else self.device_props.warp_size_or_default
+        )
         target = GPUTarget(
-            compile_meta["device_type"],
+            target_backend,
             compile_meta["cc"],
-            self.device_props.warp_size_or_default,
+            target_warp_size,
         )
         options = self._create_compile_options(cfg, compile_meta)
         compile_kwargs = {"target": target, "options": options}
@@ -3176,7 +3218,13 @@ class StaticTritonCompileResult(CompileResult[_T]):
             return None
 
         def check_can_launch():
-            if triton_meta.get("device_type") not in ("cuda", "xpu", "hip"):
+            if triton_meta.get("device_type") not in (
+                "cuda",
+                "xpu",
+                "hip",
+                "dcu",
+                "hcu",
+            ):
                 raise CannotStaticallyLaunchKernel("not a device that loads a binary")
 
             if triton_meta.get("device_type") == "xpu" and XPU_KERNEL_FORMAT == "spv":
@@ -3247,7 +3295,9 @@ class StaticTritonCompileResult(CompileResult[_T]):
         """
 
         device_type = (
-            "hip" if tp.version.hip else self.compile_meta.get("device_type", "cuda")
+            "hip"
+            if (tp.version.hip or _is_dcu_build())
+            else self.compile_meta.get("device_type", "cuda")
         )
         binary_ext = GPU_KERNEL_BIN_EXTS.get(device_type, "cubin")
         cubin_location = os.path.join(
@@ -3938,6 +3988,10 @@ def check_max_block(cfg: dict[str, int]):
                 )
 
 
+_DCU_ARCHES = frozenset({"gfx928", "gfx936", "gfx938"})
+_CUDA_SURFACE_DEVICE_TYPES = frozenset({"hip", "dcu", "hcu", "maca", "hpcc"})
+
+
 def _is_metax_build() -> bool:
     return bool(
         getattr(tp.version, "metax", None)
@@ -3946,9 +4000,44 @@ def _is_metax_build() -> bool:
     )
 
 
+def _is_dcu_build() -> bool:
+    return bool(
+        getattr(tp.version, "dcu", None)
+        or getattr(tp.version, "dcu_arch", None)
+    )
+
+
+def _is_dcu_target(device_type: Any, cc: Any = None) -> bool:
+    if _is_dcu_build():
+        return True
+    if isinstance(device_type, str) and device_type.lower() in ("dcu", "hcu"):
+        return True
+    if isinstance(cc, str) and cc.split(":", 1)[0].lower() in _DCU_ARCHES:
+        return True
+    return False
+
+
+def _cuda_surface_device_type(device_type: str) -> str:
+    return "cuda" if device_type in _CUDA_SURFACE_DEVICE_TYPES else device_type
+
+
+def _sanitize_dcu_num_warps(num_warps: int, warp_size: int = 64) -> int:
+    # Wave64 Hygon DCU caps workgroups at 1024 threads (16 warps at wave64).
+    max_warps = max(1, 1024 // max(1, int(warp_size)))
+    clamped = min(max(1, int(num_warps)), max_warps)
+    nw = next_power_of_2(clamped)
+    return min(nw, max_warps)
+
+
+def _sanitize_dcu_num_stages(num_stages: int) -> int:
+    # 64 KB LDS wave64 HCU pipelines cleanly with 1 or 2 stages.
+    return min(max(1, int(num_stages)), 2)
+
+
 def _default_warp_size() -> int:
     if (
         tp.version.hip
+        or _is_dcu_build()
         or getattr(tp.version, "corex", None)
         or getattr(tp.version, "corex_arch", None)
         or _is_metax_build()
@@ -3967,13 +4056,16 @@ def _num_warps(
 ):
     if warp_size is None:
         warp_size = _default_warp_size()
-    # Only ROCm/HIP halves warp counts for 64-lane waves; CoreX keeps the full warp budget.
-    if warp_size == 64 and tp.version.hip:
+    # Only ROCm/HIP and Hygon DCU halve warp counts for 64-lane waves; CoreX keeps the full warp budget.
+    if warp_size == 64 and (tp.version.hip or _is_dcu_build()):
         max_num_warps = (max_num_warps + 1) // 2
         min_num_warps = (min_num_warps + 1) // 2
     if register_intensive:
         max_num_warps //= 2
-    return next_power_of_2(min(max(num_warps, min_num_warps), max_num_warps))
+    result = next_power_of_2(min(max(num_warps, min_num_warps), max_num_warps))
+    if warp_size == 64 and _is_dcu_build():
+        return _sanitize_dcu_num_warps(result, warp_size=warp_size)
+    return result
 
 
 def _check_max_grid_x(size_hints, x, num_warps, *, warp_size: int | None = None):
@@ -3985,7 +4077,7 @@ def _check_max_grid_x(size_hints, x, num_warps, *, warp_size: int | None = None)
     is_corex_build = bool(
         getattr(tp.version, "corex", None) or getattr(tp.version, "corex_arch", None)
     )
-    if tp.version.hip or is_corex_build or _is_metax_build():
+    if tp.version.hip or _is_dcu_build() or is_corex_build or _is_metax_build():
         while (
             num_blocks * num_warps * warp_size > max_grid_x
             and x < size_hints["x"]
@@ -4045,17 +4137,28 @@ def triton_config(
     ):
         z *= 2
 
+    requested_num_warps = num_warps
     if num_warps is None:
         num_warps = _num_warps(
             conditional_product(x, y, z) // num_elements_per_warp,
             min_num_warps=1,
             warp_size=warp_size,
         )
-    if conditional_product(x, y, z) >= 128 and tp.version.hip is None:
-        # On 64-lane MetaX hardware, 2 warps already span 128 lanes, so avoid
-        # over-allocating 4 warps (256 lanes) for 128-element tiles.
-        min_floor = 2 if (warp_size == 64 and _is_metax_build()) else 4
-        num_warps = max(num_warps, min_floor)
+    if conditional_product(x, y, z) >= 128:
+        if tp.version.hip is None and not _is_dcu_build():
+            # On 64-lane MetaX hardware, 2 warps already span 128 lanes, so avoid
+            # over-allocating 4 warps (256 lanes) for 128-element tiles.
+            min_floor = 2 if (warp_size == 64 and _is_metax_build()) else 4
+            num_warps = max(num_warps, min_floor)
+        elif requested_num_warps is None and warp_size == 64 and _is_dcu_build():
+            # On 64-lane Hygon DCU (4 SIMDs/CU, 1024 max threads/CTA), keep at
+            # least 2 warps (128 threads) for tiles >= 256 elements so multi-SIMD
+            # CUs stay utilized without oversubscribing warps.
+            if conditional_product(x, y, z) >= 256:
+                num_warps = max(num_warps, 2)
+    if _is_dcu_build():
+        num_warps = _sanitize_dcu_num_warps(num_warps, warp_size=warp_size)
+        num_stages = _sanitize_dcu_num_stages(num_stages)
 
     block_size = max(
         conditional_product(x, y, z), min_elem_per_thread * warp_size * num_warps
@@ -4077,7 +4180,7 @@ def triton_config(
         znumel=size_hints.get("z"),
     )
     result = Config(cfg, num_warps=num_warps, num_stages=num_stages)
-    if tp.version.hip:
+    if tp.version.hip or _is_dcu_build():
         if matrix_instr is not None:
             result.kwargs["matrix_instr_nonkdim"] = matrix_instr
         if waves_per_eu is not None:
@@ -4165,6 +4268,9 @@ def make_matmul_triton_config(sizes: dict[str, int], num_warps: int, num_stages:
     }
     config = {key: value for key, value in config.items() if value is not None}
     _check_native_matmul_block_numel(config)
+    if _is_dcu_build():
+        num_warps = _sanitize_dcu_num_warps(min(num_warps, 8), warp_size=64)
+        num_stages = _sanitize_dcu_num_stages(num_stages)
     return Config(config, num_warps=num_warps, num_stages=num_stages)
 
 
@@ -4301,13 +4407,16 @@ def triton_config_reduction(
     cfg = _get_config({"x": x, **rnumels})
     check_max_block(cfg)
     check_config(cfg, xnumel=size_hints["x"])
+    if _is_dcu_build():
+        num_warps = _sanitize_dcu_num_warps(num_warps, warp_size=warp_size)
+        num_stages = _sanitize_dcu_num_stages(num_stages)
     result = TpConfig(
         cfg,
         num_warps=num_warps,
         num_stages=num_stages,
         dynamic_scale_rblock=dynamic_scale_rblock,
     )
-    if tp.version.hip and waves_per_eu is not None:
+    if (tp.version.hip or _is_dcu_build()) and waves_per_eu is not None:
         result.kwargs["waves_per_eu"] = waves_per_eu
     return result
 
@@ -4352,8 +4461,11 @@ def triton_config_tiled_reduction(
     )
     check_config(cfg, xnumel=size_hints["x"], ynumel=size_hints["y"])
     check_max_block(cfg)
+    if _is_dcu_build():
+        num_warps = _sanitize_dcu_num_warps(num_warps, warp_size=warp_size)
+        num_stages = _sanitize_dcu_num_stages(num_stages)
     result = Config(cfg, num_warps=num_warps, num_stages=num_stages)
-    if tp.version.hip and waves_per_eu is not None:
+    if (tp.version.hip or _is_dcu_build()) and waves_per_eu is not None:
         result.kwargs["waves_per_eu"] = waves_per_eu
     return result
 

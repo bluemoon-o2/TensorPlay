@@ -843,7 +843,7 @@ def try_elevate_megakernel(
                 block_n_gu=4,
                 block_n_dn=block_n_dn,
                 block_k=256,
-                num_warps=4,
+                num_warps=None,
                 waves_per_sm=4,
             )
             decode1_runner[0] = r
@@ -863,7 +863,7 @@ def try_elevate_megakernel(
                 block_n_gu=32,
                 block_n_dn=32,
                 block_k=64,
-                num_warps=4,
+                num_warps=None,
                 waves_per_sm=2,
             )
             batched_runner[0] = r
