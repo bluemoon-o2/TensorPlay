@@ -9,7 +9,7 @@
 </p>
 
 > **Travel light. Reach the frontier.**
-> An open full stack for the next era of AI. From core compute to training, RL, inference, and MegaHub — unified across 12 hardware families.
+> An open full stack for the next era of AI. From core compute to training, RL, inference, and MegaHub — unified across multiple hardware families.
 
 TensorPlay is the core of an open-source ecosystem rather than a single library. Each project owns one layer of the stack, and every layer reuses the same tensor runtime, dispatcher and kernels instead of shipping its own engine.
 
@@ -66,7 +66,7 @@ Three consequences shape the ecosystem:
 
 - **Shared semantics.** A model trained by megaTrain and served by MegaInfer runs through the same kernels and the same tensor layout rules, so numeric differences come from the model or the recipe, not from a second engine.
 - **Composition instead of duplication.** megaRL declares MegaInfer as its rollout backend and megaTrain as its update step; it adds scheduling, versioning and weight transport rather than a third training loop.
-- **Hardware is a layer, not a fork.** All projects target the same twelve backend families through one dispatcher; accelerator plugins are installed as packages, not vendored forks.
+- **Hardware is a layer, not a fork.** All projects target multiple backend families through one dispatcher; accelerator plugins are installed as packages, not vendored forks.
 
 ## Find your entry point
 

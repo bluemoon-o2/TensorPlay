@@ -104,7 +104,7 @@ P10 采用单字侵入式引用计数，将强引用计数（32 位）、弱引�
     24--40 & 自动微分层 & 17 & 与 17 类后端正交映射，拦截前向调用并向 TPX 挂接反向求导节点。 \\
     20--23 & Python 与拦截器 & 4 & 承载量化权重子类、计算图追踪、机制可解释采集与算子监控钩子。 \\
     17--19 & 延迟视图层 & 3 & 延迟共轭、延迟取反与只读视图的按需物化，避免提前整块拷贝。 \\
-    0--16 & 底层硬件后端 & 17 & CPU、CUDA、ROCm、MetaX、CoreX、Vulkan、MPS、Meta 及 3 个树外私有槽位。 \\
+    0--16 & 底层硬件后端 & 17 & CPU、CUDA、ROCm、MetaX、CoreX、Hygon DCU、Vulkan、MPS、Meta 及 3 个树外私有槽位。 \\
     \bottomrule
   \end{tabularx}
 \end{table}

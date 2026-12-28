@@ -351,7 +351,7 @@
     \node[anchor=north west, text=tpcyan, font=\scriptsize\sffamily\bfseries] at (11.50, 0.15) {03 $\cdot$ HETEROGENEOUS SCALE};
     \node[anchor=north west, text=white, font=\normalsize\sffamily\bfseries] at (11.50, -0.42) {多元算力与云端同源};
     \node[anchor=north west, text=white!68!tpnavy, font=\footnotesize\sffamily, text width=4.9cm, align=left]
-      at (11.50, -1.12) {一份代码横跨 11 类硬件家族，从数据中心多卡集群平滑延伸至零依赖端侧设备。};
+      at (11.50, -1.12) {一份代码横跨多种硬件家族，从数据中心多卡集群平滑延伸至零依赖端侧设备。};
 
     \draw[white!22!tpnavy, line width=0.5pt] (0, -3.05) -- (16.4, -3.05);
   \end{scope}
@@ -391,7 +391,7 @@
 
 当前大规模 AI 系统的训练、推理、强化学习后训练与端侧部署普遍分散在多套独立软件栈中，各自维护张量内核、显存分配器与模型实现。随着模型架构向混合线性注意力、细粒度稀疏专家路由与超大外置词法嵌入演进，这种拼装格局带来三项日益突出的系统税：跨引擎数值漂移削弱强化学习收敛稳定性，新架构上线受制于多处手工重写而产生数周适配延迟，多元异构芯片的接入则被宿主编译期 ABI 牢牢捆绑。
 
-本文系统阐述开源深度学习核心框架 \textbf{TensorPlay}（约 163 万行代码）及其上层生产应用集群 \textbf{Mega 生态}（涵盖 megaTrain、MegaInfer、megaRL、MegaHub 与可观测性组件）的全栈体系结构。设计围绕三条主线展开：在最底层，通过紧凑的 C++20 对象模型、128 位无锁正交分发器、纯 C11 稳定二进制接口（Stable ABI v1.0）以及无全局锁显式图自动微分引擎，为全部上层引擎提供单一算子与数值底座；在编译与部署层，依托 32 目标 Stax Gen-3 全程序编译器、编译后实测寄存器准入的持久协作巨核以及零 Python 的 \texttt{.play v2} 容器，将同一份模型代码安全下推至云端 GPU、国产异构加速器与端侧芯片共 11 类硬件家族；在生产应用层，megaTrain、MegaInfer 与 megaRL 共享配置优先的单一模型契约与驱动级虚拟内存地址模型，消除了训练、采样与服务之间的格式转换与进程冷启动气泡。
+本文系统阐述开源深度学习核心框架 \textbf{TensorPlay}（约 163 万行代码）及其上层生产应用集群 \textbf{Mega 生态}（涵盖 megaTrain、MegaInfer、megaRL、MegaHub 与可观测性组件）的全栈体系结构。设计围绕三条主线展开：在最底层，通过紧凑的 C++20 对象模型、128 位无锁正交分发器、纯 C11 稳定二进制接口（Stable ABI v1.0）以及无全局锁显式图自动微分引擎，为全部上层引擎提供单一算子与数值底座；在编译与部署层，依托 32 目标 Stax Gen-3 全程序编译器、编译后实测寄存器准入的持久协作巨核以及零 Python 的 \texttt{.play v2} 容器，将同一份模型代码安全下推至云端 GPU、国产异构加速器与端侧芯片等多种硬件家族；在生产应用层，megaTrain、MegaInfer 与 megaRL 共享配置优先的单一模型契约与驱动级虚拟内存地址模型，消除了训练、采样与服务之间的格式转换与进程冷启动气泡。
 
 跨平台真机实测验证了这一统一架构的工程收益：原生编译前端与 Stax Gen-3 持久协作巨核在国产沐曦 MetaX C550 与 NVIDIA RTX 3090 上将小批解码与稀疏 MoE 提速 \textbf{9.56$\times$--24.63$\times$}；megaTrain 在双卡 RTX 5090 混合 MoE 训练中实现 \textbf{5.39$\times$--17.30$\times$} 加速；MegaInfer 凭借零模型文件 Day-0 编译将 60 GB \texttt{Qwen4-35B-A3B-FP8} 冷启动压低至 \textbf{12.89 s}（较 vLLM 0.35 快 \textbf{26.59$\times$}），并在 MetaX C550 全批大小上持续领先；megaRL 依托异步控制面与 AdamW 权重逆推增量同步，在双卡 RTX 5090 GRPO 训练中较官方 veRL 0.10.0 提速 \textbf{4.77$\times$--6.55$\times$}。本文在呈现上述结果的同时，亦在第 8 章完整披露了预填充性能、低比特多层校准及硬件验证覆盖等方面的当前边界。
 
@@ -407,7 +407,7 @@
   {\small\sffamily\bfseries\color{tpnavy} 读者导引与全书结构}\\[6pt]
   \begin{tabularx}{\linewidth}{@{}p{3.4cm}p{2.3cm}X@{}}
     \textbf{框架与内核研究者} & 第 1--2、4 章 & 深入 P10 紧凑对象模型、128 位无锁分发、C11 稳定 ABI、TPX 显式图自动微分与 VMM 虚拟内存 KV 服务。 \\[4pt]
-    \textbf{编译器与部署工程师} & 第 3、8 章 & 精读 GraphCore 原生前端、Stax Gen-3 持久协作巨核、白盒检查点、\texttt{.play v2} 零拷贝端侧运行时及 11 类硬件后端。 \\[4pt]
+    \textbf{编译器与部署工程师} & 第 3、8 章 & 精读 GraphCore 原生前端、Stax Gen-3 持久协作巨核、白盒检查点、\texttt{.play v2} 零拷贝端侧运行时及多种硬件后端。 \\[4pt]
     \textbf{训练 / 推理 / RL 架构师} & 第 5--8 章 & 聚焦 megaTrain 声明式并行与融合原语、MegaInfer Day-0 编译与内存回收、megaRL 异步增量同步及客观工程边界。 \\[4pt]
     \textbf{源码复现与贡献者} & 附录 A--B & 一站式源码路径导航、构建与调优环境变量、自定义算子范例、基准复现命令及缩略语速查。 \\
   \end{tabularx}

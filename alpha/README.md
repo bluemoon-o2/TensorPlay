@@ -23,7 +23,7 @@
 
 TensorPlay 是一个全栈深度学习框架：公开的 Python API、显式构图的反向引擎、C++ 内核、JIT 编译器，以及语言模型、脉冲网络与量子模拟等域栈，共用同一套张量运行时与 dispatcher。
 
-同一套 API 覆盖十一家后端——CPU、CUDA、ROCm、Vulkan、MPS、MetaX、Iluvatar CoreX，以及以插件接入的 Cambricon MLU、Ascend NPU、MUSA 与 Enflame GCU。
+同一套 API 覆盖多种后端——包括 CPU、CUDA、ROCm、Vulkan、MPS、MetaX、Iluvatar CoreX、Hygon DCU，以及以插件接入的 Cambricon MLU、Ascend NPU、MUSA 与 Enflame GCU。
 
 TP 301 不训练 API 熟练度；它要求学生把 Tensor 存储、VJP、拓扑序、卷积与模块系统重新实现一遍，结课时能判断一个设计付出的代价，并把自己的算子接进生产栈。
 

@@ -15,7 +15,7 @@
 
 \textbf{第一，统一算子与数值底座。} TensorPlay 主框架（主干版本 \texttt{v1.5.0a0}，全仓库约 163 万行代码）提供从底层张量内存、异构计算内核、自动微分到全程序图编译的完整核心能力；生长在其底座之上的 Mega 生态（megaTrain、MegaInfer、megaRL、MegaHub 与可观测性组件）全部直接运行在同一套 P10 算子库与 TPX 自动微分引擎之上。上层引擎只表达各自的并行拓扑、连续批调度与异步控制面逻辑，使预训练、后训练与在线推理共享一致的数值语义。
 
-\textbf{第二，稳定二进制边界与全栈硬件分层。} 硬件扩展不应侵入核心框架实现。TensorPlay 在运行时最底层采用 128 位无锁正交分发器承载 85 个正交分发维度，并对树外加速器插件暴露纯 C11 风格的稳定二进制接口（Stable ABI v1.0，84 个导出符号），严格隔离 C++ 标准库内存布局、运行时类型信息与跨界异常。在编译层，Stax Gen-3 维护覆盖 32 个硬件目标的统一架构描述与 5 种内核领域语言的自动能力协商机制，使同一份上层模型定义能够跨 11 个硬件后端家族（7 个树内后端与 4 个树外插件）直接编译执行。
+\textbf{第二，稳定二进制边界与全栈硬件分层。} 硬件扩展不应侵入核心框架实现。TensorPlay 在运行时最底层采用 128 位无锁正交分发器承载 85 个正交分发维度，并对树外加速器插件暴露纯 C11 风格的稳定二进制接口（Stable ABI v1.0，84 个导出符号），严格隔离 C++ 标准库内存布局、运行时类型信息与跨界异常。在编译层，Stax Gen-3 维护覆盖 32 个硬件目标的统一架构描述与 5 种内核领域语言的自动能力协商机制，使同一份上层模型定义能够跨多种硬件后端家族（树内核心后端与树外插件）直接编译执行。
 
 \textbf{第三，白盒可验证与云端同源交付。} 当现代图编译器将十余个算子融合成单个持久核函数时，黑盒自动调优会拉长冷启动时间并制造难以归因的线上回归。TensorPlay 将白盒诊断内建为编译与运行基础设施：Stax Gen-3 在六个编译阶段均提供可停机、可对比差异、可覆写策略的检查点，离线结合三层静态二进制分析器与 SHA-256 优化证据锁固化最优配方；在交付出口，则提供零 Python 的 C11 可执行模型容器 \texttt{.play v2} 与原生 TensorRT 混合引擎，打通云端研究与边缘部署。
 
@@ -27,7 +27,7 @@
 \begin{figure}[htbp]
   \centering
   \includegraphics[width=0.95\textwidth]{figures/mega-ecosystem-zh.pdf}
-  \caption{TensorPlay 核心框架（四层单向依赖底座）与 Mega 生态（训练、推理、强化学习与开放社区）的全栈分层架构。核心框架与上层生产引擎共享同一套底层算子与数值底座，并通过纯 C11 稳定二进制接口跨 11 类硬件家族运行。}
+  \caption{TensorPlay 核心框架（四层单向依赖底座）与 Mega 生态（训练、推理、强化学习与开放社区）的全栈分层架构。核心框架与上层生产引擎共享同一套底层算子与数值底座，并通过纯 C11 稳定二进制接口跨多种硬件家族运行。}
   \label{fig:mega-ecosystem-flow}
 \end{figure}
 
@@ -76,4 +76,4 @@
   \end{tabularx}
 \end{table}
 
-后续七章将自底向上逐层展开这一体系：第~\ref{sec:core-runtime} 章深入 TensorPlay 核引擎的内存布局、128 位分发、C11 稳定接口与 TPX 自动微分；第~\ref{sec:compiler-deploy} 章剖析 GraphCore 前端、Stax Gen-3 持久协作巨核与云边端部署；第~\ref{sec:llm-vmm-quant} 章聚焦现代大模型原语、VMM 虚拟内存 KV 服务与全链路低比特量化；第~\ref{sec:megatrain} 至第~\ref{sec:megarl} 章依次解析 megaTrain、MegaInfer 与 megaRL 三大生产引擎的设计权衡与真机实证；第~\ref{sec:hetero-bench} 章汇总 11 类异构硬件、前沿领域库、跨平台全景基准、工程治理及当前客观边界。
+后续七章将自底向上逐层展开这一体系：第~\ref{sec:core-runtime} 章深入 TensorPlay 核引擎的内存布局、128 位分发、C11 稳定接口与 TPX 自动微分；第~\ref{sec:compiler-deploy} 章剖析 GraphCore 前端、Stax Gen-3 持久协作巨核与云边端部署；第~\ref{sec:llm-vmm-quant} 章聚焦现代大模型原语、VMM 虚拟内存 KV 服务与全链路低比特量化；第~\ref{sec:megatrain} 至第~\ref{sec:megarl} 章依次解析 megaTrain、MegaInfer 与 megaRL 三大生产引擎的设计权衡与真机实证；第~\ref{sec:hetero-bench} 章汇总多种异构硬件、前沿领域库、跨平台全景基准、工程治理及当前客观边界。

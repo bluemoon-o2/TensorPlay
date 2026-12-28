@@ -53,7 +53,7 @@ TensorRT 与 4 硬件插件 & \texttt{tensorplay-\{tensorrt,mlu,npu,musa,gcu\}/}
 \toprule
 环境变量 & 典型取值 & 核心作用 \\
 \midrule
-\texttt{USE\_CUDA / USE\_ROCM / USE\_METAX / USE\_COREX} & \texttt{ON} / \texttt{OFF} & 四选一树内 GPU 后端（\texttt{USE\_VULKAN/MPS} 可独立共存） \\
+\texttt{USE\_CUDA / USE\_ROCM / USE\_METAX / USE\_COREX / USE\_DCU} & \texttt{ON} / \texttt{OFF} & 五选一树内 GPU 后端（\texttt{USE\_VULKAN/MPS} 可独立共存） \\
 \texttt{TP\_CUDA\_ARCH\_LIST} & \texttt{"7.5;8.0;8.6;9.0;10.0;12.0"} & 指定编译目标 SM 架构（默认自动探测本机显卡） \\
 \texttt{TP\_MACA\_OFFLOAD\_COMPRESS} & \texttt{ON} & 启用 MetaX 设备码压缩（核心动态库缩小 10$\times$ 至 223.5 MB） \\
 \texttt{TP\_CUDA\_ALLOC\_CONF} & \texttt{expandable\_segments:True,...} & 配置 CUDA 分配器后端、VMM 扩展段、切分与回收阈值 \\

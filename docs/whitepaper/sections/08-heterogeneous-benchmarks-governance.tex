@@ -4,12 +4,12 @@
 \section{异构算力、领域生态、全栈实测与工程治理}
 \label{sec:hetero-bench}
 
-AI 基础设施的长期生命力既取决于单卡峰值指标，也取决于其跨异构芯片的演进能力、跨学科科研生态的承载广度、可复现的自动化质量防线，以及对自身技术边界的坦诚认知。本章首先综述 TensorPlay 与 Mega 生态的 11 类硬件后端、五大科学计算领域库、可观测性证据锁与 MegaHub 社区基础设施，随后集中呈现跨平台全栈基准全景、供应链治理体系与客观局限。
+AI 基础设施的长期生命力既取决于单卡峰值指标，也取决于其跨异构芯片的演进能力、跨学科科研生态的承载广度、可复现的自动化质量防线，以及对自身技术边界的坦诚认知。本章首先综述 TensorPlay 与 Mega 生态的多种硬件后端、五大科学计算领域库、可观测性证据锁与 MegaHub 社区基础设施，随后集中呈现跨平台全栈基准全景、供应链治理体系与客观局限。
 
-\subsection{11 类异构硬件后端：7 个树内核心与 4 个 C11 ABI 插件}
+\subsection{多种异构硬件后端：树内核心与 C11 ABI 插件}
 \label{subsec:hetero-backends}
 
-TensorPlay 以“树内核心后端 + 树外独立插件”的双轨策略覆盖多元化算力格局~\cite{tp2026}。主仓库树内原生维护 \textbf{7 个核心后端家族}：CPU 后端自动向量化分发至 AVX-512/AVX2、ARM64 NEON/SVE 与 RISC-V 向量指令集并深度集成 MKL 与 oneDNN；NVIDIA CUDA 后端同步至 CUDA 13.2（SM 7.5--12.0）~\cite{cuda2026}；AMD ROCm 后端基于 ROCm 10.2 多架构管线覆盖 \texttt{gfx90a} 至 \texttt{gfx1201}，共享 64 线程束不变几何优化；国产沐曦 MetaX 后端对接 HPCC/MACA 驱动，在单卡 C550 上录得 \textbf{270.8 TFLOPS} FP16 与 \textbf{193.9 TFLOPS} FP8 按块算力、MarsLink \textbf{43.91 GB/s} 跨卡带宽，并将核心动态库压缩 10$\times$ 至 \textbf{223.5 MB}；国产天数智芯 CoreX 后端通过 Clang CUDA 适配并自动拆解 64 位原子归约；Vulkan 1.0 后端内置 \textbf{302 个 GLSL 计算着色器}（2.57 万行）覆盖 \textbf{576 个算子}；Apple MPS 后端由 \textbf{38 个桥接模块与 24 个 Metal 着色器}覆盖 \textbf{282 个算子}并在 \texttt{macos-26} 持续集成中强制守护性能底线。
+TensorPlay 以“树内核心后端 + 树外独立插件”的双轨策略覆盖多元化算力格局~\cite{tp2026}。主仓库树内原生维护 \textbf{多个核心后端家族}：CPU 后端自动向量化分发至 AVX-512/AVX2、ARM64 NEON/SVE 与 RISC-V 向量指令集并深度集成 MKL 与 oneDNN；NVIDIA CUDA 后端同步至 CUDA 13.2（SM 7.5--12.0）~\cite{cuda2026}；AMD ROCm 后端基于 ROCm 10.2 多架构管线覆盖 \texttt{gfx90a} 至 \texttt{gfx1201}，共享 64 线程束不变几何优化；国产沐曦 MetaX 后端对接 HPCC/MACA 驱动，在单卡 C550 上录得 \textbf{270.8 TFLOPS} FP16 与 \textbf{193.9 TFLOPS} FP8 按块算力、MarsLink \textbf{43.91 GB/s} 跨卡带宽，并将核心动态库压缩 10$\times$ 至 \textbf{223.5 MB}；国产天数智芯 CoreX 后端通过 Clang CUDA 适配并自动拆解 64 位原子归约；国产海光 DCU 后端（\texttt{USE\_DCU=ON}）走原生 DTK-HIP Wave64 构建通道覆盖 \texttt{BW1000}（\texttt{gfx936}）、\texttt{gfx928} 与 \texttt{gfx938}，提供零拷贝 \texttt{"dcu"} / \texttt{"cuda"} 双接口、\texttt{du\_mma} 原生 FlashAttention-2（因果 SDPA 提速 \textbf{7.74$\times$--9.78$\times$}）、FP8 \texttt{\_scaled\_mm}（\textbf{257.2 TFLOPS}）、BF16 GEMM（\textbf{335.26 TFLOPS}）、\texttt{libp10.so} 压缩至 \textbf{241 MB} 并集成 RCCL 2.22.3（BW1000 真机验证 \textbf{126/126} 项全绿）；Vulkan 1.0 后端内置 \textbf{302 个 GLSL 计算着色器}（2.57 万行）覆盖 \textbf{576 个算子}；Apple MPS 后端由 \textbf{38 个桥接模块与 24 个 Metal 着色器}覆盖 \textbf{282 个算子}并在 \texttt{macos-26} 持续集成中强制守护性能底线。
 
 树外，四类国产算力平台依托 128 位私有槽位与纯 C11 Stable ABI v1.0 独立维护构建，汇总见表~\ref{tab:plugin-matrix}。
 
@@ -172,4 +172,4 @@ TensorPlay 以“树内核心后端 + 树外独立插件”的双轨策略覆盖
   \end{tabularx}
 \end{table}
 
-回顾全书，TensorPlay 与 Mega 生态走出了一条克制而清晰的系统路线：向下以紧凑对象模型、128 位无锁分发、纯 C11 稳定接口与 Stax Gen-3 全程序编译夯实跨 11 类硬件的统一底座；向上让训练、推理、强化学习与开放社区共享同一套算子与模型契约。随着上述边界的逐项收敛，这套轻盈、开放且全链路白盒可验证的基础设施，将持续降低研究者探索前沿架构与团队跨多元算力规模化落地的综合成本。
+回顾全书，TensorPlay 与 Mega 生态走出了一条克制而清晰的系统路线：向下以紧凑对象模型、128 位无锁分发、纯 C11 稳定接口与 Stax Gen-3 全程序编译夯实跨多种硬件的统一底座；向上让训练、推理、强化学习与开放社区共享同一套算子与模型契约。随着上述边界的逐项收敛，这套轻盈、开放且全链路白盒可验证的基础设施，将持续降低研究者探索前沿架构与团队跨多元算力规模化落地的综合成本。

@@ -457,7 +457,7 @@ def render_arch_figure(theme_name: str) -> str:
             parts.append(f'<line x1="{ax}" y1="{cy}" x2="{ax}" y2="{cy + 14}" stroke="{t["tp_cyan"]}" stroke-width="1.8"/>')
             parts.append(f'<polygon points="{ax-4},{cy+9} {ax+4},{cy+9} {ax},{cy+15}" fill="{t["tp_cyan"]}"/>')
 
-    parts.append(txt(28, H - 10, "In-tree USE_METAX=ON backend · Compiled via htcc/mxcc through tools/cu-bridge · Same tensorplay.cuda API across 11 hardware families", size=10, fill=t["muted"]))
+    parts.append(txt(28, H - 10, "In-tree USE_METAX=ON backend · Compiled via htcc/mxcc through tools/cu-bridge · Same tensorplay.cuda API across multiple hardware families", size=10, fill=t["muted"]))
     parts.append("</svg>")
     return "\n".join(parts)
 

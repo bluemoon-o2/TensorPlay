@@ -88,7 +88,7 @@
 \subsection{Stax Gen-3：32 目标注册表与单发射持久协作巨核}
 \label{subsec:comp-stax-megakernel}
 
-面对 11 类异构算力后端，为每款芯片复制独立编译器代码树会导致优化规则迅速漂移。TensorPlay 第三代全程序编译器 \textbf{Stax Gen-3} 通过数据驱动的 \textbf{32 目标硬件注册表}消除分叉：注册表精确建模 7 款 NVIDIA GPU、4 款 AMD GPU、15 款国产加速器与 6 类边缘 CPU/DSP/MCU 的计算单元数、共享内存上限、线程束宽度（32 或 64）、解析占用率模型与 16 项能力标志位。在代码生成出口，编译器按优先级在五种内核领域语言间自动协商（TLE 100 $\to$ CuTeDSL 85 $\to$ TileLang 70 $\to$ Triton 60 $\to$ 边缘 C++20 微核 50），免去按芯片硬编码分支；运行时支持生成原生 CUDA C++ 包装器（额外提速 \textbf{1.05$\times$--1.12$\times$}）与 CUDA Graph 树，并借助无界符号整数（Unbacked SymInt）支持数据依赖动态形状（动态 MoE 编译训练单步 \textbf{3.293 ms}，提速 \textbf{1.50$\times$}）。
+面对多种异构算力后端，为每款芯片复制独立编译器代码树会导致优化规则迅速漂移。TensorPlay 第三代全程序编译器 \textbf{Stax Gen-3} 通过数据驱动的 \textbf{32 目标硬件注册表}消除分叉：注册表精确建模 7 款 NVIDIA GPU、4 款 AMD GPU、15 款国产加速器与 6 类边缘 CPU/DSP/MCU 的计算单元数、共享内存上限、线程束宽度（32 或 64）、解析占用率模型与 16 项能力标志位。在代码生成出口，编译器按优先级在五种内核领域语言间自动协商（TLE 100 $\to$ CuTeDSL 85 $\to$ TileLang 70 $\to$ Triton 60 $\to$ 边缘 C++20 微核 50），免去按芯片硬编码分支；运行时支持生成原生 CUDA C++ 包装器（额外提速 \textbf{1.05$\times$--1.12$\times$}）与 CUDA Graph 树，并借助无界符号整数（Unbacked SymInt）支持数据依赖动态形状（动态 MoE 编译训练单步 \textbf{3.293 ms}，提速 \textbf{1.50$\times$}）。
 
 针对小批解码与细粒度稀疏 MoE 的 HBM 往返墙，Stax Gen-3 将整层乃至多层连续算子链提升为单次发射的\textbf{持久协作巨核（Persistent Cooperative Megakernel）}，其时空执行对比见图~\ref{fig:megakernel-timeline}。
 

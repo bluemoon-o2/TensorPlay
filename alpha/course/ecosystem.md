@@ -18,7 +18,7 @@ TensorPlay 的生态是一套分层：同一套张量运行时、dispatcher 与 
 - **模型与训练**：`nn`、`optim`、`data`、`distributed`、`profiler`。
 - **领域栈**：LLM 构件、`snn`、`quantum`、`audio`、`metrics`、`lumen`。
 - **上层系统**：`megaTrain` 训练、`MegaLM` 推理与服务、`megaRL` 后训练、`megatensors` 与 `.mega` 序列化。
-- **设备后端**：CPU、CUDA、ROCm、Vulkan、MPS、MetaX、Iluvatar CoreX 在树内；Cambricon MLU、Ascend NPU、MUSA、Enflame GCU 以 `PrivateUse1` 插件接入。十一家后端共用一套 API。
+- **设备后端**：CPU、CUDA、ROCm、Vulkan、MPS、MetaX、Iluvatar CoreX、Hygon DCU 在树内；Cambricon MLU、Ascend NPU、MUSA、Enflame GCU 以 `PrivateUse1` 插件接入。多种后端共用一套 API。
 
 这套分层的关键约束是“硬件是一层，不是一份 fork”。任何新加速卡都应通过插件接入，而不是复制整个框架。课程、文档与贡献流程都要围绕这条约束设计。生产仓库统一以 Apache 2.0 发布。
 
@@ -45,7 +45,7 @@ MUSA 学院这类厂商课程值得借鉴的是组织方式，不是单一硬件
 
 ![生态飞轮](assets/figures/ecosystem-loop.png)
 
-*图：Learn → Use → Contribute → Maintain。每一环都落在同一套核心与十一家后端上；完成维护的人再教下一期。图：课程绘制。*
+*图：Learn → Use → Contribute → Maintain。每一环都落在同一套核心与多种后端上；完成维护的人再教下一期。图：课程绘制。*
 
 - **Learn**：TP 301 的 12 讲、4 个实验与总测试。学生从空文件写出 `Tensor`、`Operator`、反向引擎、卷积与模块系统。
 - **Use**：官方教程、API 文档、示例与 benchmark。课程毕业生应能读懂 `tensorplay/`、`p10/`、`tpx/` 的对应实现。
