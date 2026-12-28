@@ -18,7 +18,7 @@ from .model import NativeFunction, Type
 AT_FORALL_LOWER_PRECISION_FP = [
     'mm', 'matmul', 'addmm', 'bmm', 'baddbmm', 'linear',
     'conv1d', 'conv2d', 'conv3d',
-    'conv_transpose2d', 'conv_transpose3d',
+    'conv_transpose1d', 'conv_transpose2d', 'conv_transpose3d',
     'einsum', 'mv', 'scaled_dot_product_attention',
     '_scaled_dot_product_attention_with_lse',
     # Additional matrix and activation entries.

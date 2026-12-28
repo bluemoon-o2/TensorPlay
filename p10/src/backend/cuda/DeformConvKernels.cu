@@ -41,17 +41,23 @@ __device__ inline T deform_bilinear_sample_cuda(
     x_low = static_cast<int64_t>(floor(x));
     *v1 = *v2 = *v3 = *v4 = CT(0);
     ly = lx = hy = hx = CT(0);
-    if (y <= CT(-1) || CT(height) <= y || x <= CT(-1) || CT(width) <= x) {
+    if (!(y > CT(-1) && y < CT(height) && x > CT(-1) && x < CT(width))) {
         return T(0);
     }
+    const int64_t y_high = y_low + 1;
+    const int64_t x_high = x_low + 1;
     ly = y - y_low;
     lx = x - x_low;
     hy = CT(1) - ly;
     hx = CT(1) - lx;
-    *v1 = (y_low >= 0 && x_low >= 0) ? static_cast<CT>(data[y_low * width + x_low]) : CT(0);
-    *v2 = (y_low >= 0 && x_low + 1 <= width - 1) ? static_cast<CT>(data[y_low * width + x_low + 1]) : CT(0);
-    *v3 = (y_low + 1 <= height - 1 && x_low >= 0) ? static_cast<CT>(data[(y_low + 1) * width + x_low]) : CT(0);
-    *v4 = (y_low + 1 <= height - 1 && x_low + 1 <= width - 1) ? static_cast<CT>(data[(y_low + 1) * width + x_low + 1]) : CT(0);
+    *v1 = (y_low >= 0 && y_low < height && x_low >= 0 && x_low < width)
+        ? static_cast<CT>(data[y_low * width + x_low]) : CT(0);
+    *v2 = (y_low >= 0 && y_low < height && x_high >= 0 && x_high < width)
+        ? static_cast<CT>(data[y_low * width + x_high]) : CT(0);
+    *v3 = (y_high >= 0 && y_high < height && x_low >= 0 && x_low < width)
+        ? static_cast<CT>(data[y_high * width + x_low]) : CT(0);
+    *v4 = (y_high >= 0 && y_high < height && x_high >= 0 && x_high < width)
+        ? static_cast<CT>(data[y_high * width + x_high]) : CT(0);
     return T(hy * hx * (*v1) + hy * lx * (*v2) + ly * hx * (*v3) + ly * lx * (*v4));
 }
 
@@ -156,6 +162,12 @@ __global__ void deform_conv2d_backward_kernel(
         storage_t* g_in_n = grad_input + n * C * H * W;
         storage_t* g_off_n = grad_offset + n * 2 * offset_groups * kh * kw * out_h * out_w;
         storage_t* g_mask_n = grad_mask + n * offset_groups * kh * kw * out_h * out_w;
+        if (need_bias) {
+            gpuAtomicAdd(&grad_bias[oc], static_cast<storage_t>(g));
+        }
+        if (!(need_input || need_weight || need_offset || (need_mask && use_mask))) {
+            continue;
+        }
         for (int64_t i = 0; i < kh; ++i) {
             for (int64_t j = 0; j < kw; ++j) {
                 const int64_t k = i * kw + j;
@@ -168,11 +180,16 @@ __global__ void deform_conv2d_backward_kernel(
                         off_n[(2 * g_o * kh * kw + 2 * k + 1) * out_h * out_w + oy * out_w + ox]);
                     const acc_t y = static_cast<acc_t>(oy) * stride_h - pad_h + i * dil_h + off_h;
                     const acc_t x = static_cast<acc_t>(ox) * stride_w - pad_w + j * dil_w + off_w;
+                    if (!(y > acc_t(-1) && y < acc_t(H) && x > acc_t(-1) && x < acc_t(W))) {
+                        continue;
+                    }
                     int64_t y_low, x_low;
                     acc_t ly, lx, hy, hx, v1, v2, v3, v4;
                     const acc_t sample = static_cast<acc_t>(deform_bilinear_sample_cuda(
                         in_n + in_c * H * W, H, W, y, x,
                         y_low, x_low, ly, lx, hy, hx, &v1, &v2, &v3, &v4));
+                    const int64_t y_high = y_low + 1;
+                    const int64_t x_high = x_low + 1;
                     acc_t mval = acc_t(1);
                     if (use_mask) {
                         mval = static_cast<acc_t>(
@@ -183,25 +200,22 @@ __global__ void deform_conv2d_backward_kernel(
                         gpuAtomicAdd(&grad_weight[(oc * in_per_group + ic) * kh * kw + k],
                                      static_cast<storage_t>(g * sample * mval));
                     }
-                    if (need_bias && i == 0 && j == 0 && ic == 0) {
-                        gpuAtomicAdd(&grad_bias[oc], static_cast<storage_t>(g));
-                    }
                     const acc_t contrib = g * w_val * mval;
                     if (need_input) {
-                        if (y_low >= 0 && x_low >= 0) {
+                        if (y_low >= 0 && y_low < H && x_low >= 0 && x_low < W) {
                             gpuAtomicAdd(&g_in_n[in_c * H * W + y_low * W + x_low],
                                          static_cast<storage_t>(contrib * hy * hx));
                         }
-                        if (y_low >= 0 && x_low + 1 <= W - 1) {
-                            gpuAtomicAdd(&g_in_n[in_c * H * W + y_low * W + x_low + 1],
+                        if (y_low >= 0 && y_low < H && x_high >= 0 && x_high < W) {
+                            gpuAtomicAdd(&g_in_n[in_c * H * W + y_low * W + x_high],
                                          static_cast<storage_t>(contrib * hy * lx));
                         }
-                        if (y_low + 1 <= H - 1 && x_low >= 0) {
-                            gpuAtomicAdd(&g_in_n[in_c * H * W + (y_low + 1) * W + x_low],
+                        if (y_high >= 0 && y_high < H && x_low >= 0 && x_low < W) {
+                            gpuAtomicAdd(&g_in_n[in_c * H * W + y_high * W + x_low],
                                          static_cast<storage_t>(contrib * ly * hx));
                         }
-                        if (y_low + 1 <= H - 1 && x_low + 1 <= W - 1) {
-                            gpuAtomicAdd(&g_in_n[in_c * H * W + (y_low + 1) * W + x_low + 1],
+                        if (y_high >= 0 && y_high < H && x_high >= 0 && x_high < W) {
+                            gpuAtomicAdd(&g_in_n[in_c * H * W + y_high * W + x_high],
                                          static_cast<storage_t>(contrib * ly * lx));
                         }
                     }
