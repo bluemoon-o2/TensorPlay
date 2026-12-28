@@ -1638,9 +1638,10 @@ Tensor binary_op_kernel_impl(const Tensor& self, const Tensor& other, Op op, Mkl
                 for (int64_t d = nd - 1; d >= 1; --d) {
                     const int64_t sa = self_casted.size(d);
                     const int64_t sb = other_casted.size(d);
-                    if (sa == sb) {
-                        if (a_has_inner || b_has_inner) break;
+                    if (sa == 1 && sb == 1) {
                         split = d;
+                    } else if (sa == sb) {
+                        break;
                     } else if (sb == 1 && !b_has_inner) {
                         a_has_inner = true;
                         split = d;
@@ -1666,7 +1667,10 @@ Tensor binary_op_kernel_impl(const Tensor& self, const Tensor& other, Op op, Mkl
                         inner *= out_shape[static_cast<size_t>(d)];
                     }
                 }
-                if (prefix_match && outer > 0 && inner > 1) {
+                const int64_t bcast_numel =
+                    a_has_inner ? other_casted.numel() : self_casted.numel();
+                if (prefix_match && outer > 0 && inner > 1 &&
+                    bcast_numel == outer && outer * inner == result.numel()) {
                     const int64_t row_grain = std::max<int64_t>(1, GRAIN_SIZE / inner);
                     if (result_dtype == DType::Float32) {
                         float* rp = result.data_ptr<float>();

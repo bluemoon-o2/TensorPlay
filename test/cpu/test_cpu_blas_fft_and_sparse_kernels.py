@@ -195,3 +195,35 @@ def test_cpu_sdpa_forward_backward_matches_math(is_causal, hq, hkv):
     np.testing.assert_allclose(q1.grad.numpy(), q2.grad.numpy(), rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(k1.grad.numpy(), k2.grad.numpy(), rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(v1.grad.numpy(), v2.grad.numpy(), rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", [tp.float32, tp.float64])
+def test_middle_dim_broadcast_binary_ops_cpu(dtype):
+    rng = np.random.default_rng(41)
+    np_dt = np.float32 if dtype == tp.float32 else np.float64
+    a_np = rng.standard_normal((2, 4, 16, 8)).astype(np_dt)
+    b_np = rng.standard_normal((2, 1, 16, 8)).astype(np_dt)
+    a = tp.from_numpy(a_np.copy())
+    b = tp.from_numpy(b_np.copy())
+    tol = 1e-6 if dtype == tp.float32 else 1e-12
+    np.testing.assert_allclose((a * b).numpy(), a_np * b_np, rtol=tol, atol=tol)
+    np.testing.assert_allclose((b * a).numpy(), b_np * a_np, rtol=tol, atol=tol)
+    np.testing.assert_allclose((a + b).numpy(), a_np + b_np, rtol=tol, atol=tol)
+    np.testing.assert_allclose((b + a).numpy(), b_np + a_np, rtol=tol, atol=tol)
+    np.testing.assert_allclose((a - b).numpy(), a_np - b_np, rtol=tol, atol=tol)
+    np.testing.assert_allclose((a / (b.abs() + 0.5)).numpy(), a_np / (np.abs(b_np) + 0.5), rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("np_dt", [np.complex64, np.complex128])
+def test_middle_dim_broadcast_complex_mul_cpu(np_dt):
+    rng = np.random.default_rng(42)
+    real_dt = np.float32 if np_dt == np.complex64 else np.float64
+    a_np = (rng.standard_normal((2, 4, 16, 8)).astype(real_dt)
+            + 1j * rng.standard_normal((2, 4, 16, 8)).astype(real_dt)).astype(np_dt)
+    b_np = (rng.standard_normal((2, 1, 16, 8)).astype(real_dt)
+            + 1j * rng.standard_normal((2, 1, 16, 8)).astype(real_dt)).astype(np_dt)
+    a = tp.from_numpy(a_np.copy())
+    b = tp.from_numpy(b_np.copy())
+    tol = 1e-5 if np_dt == np.complex64 else 1e-12
+    np.testing.assert_allclose((a * b).numpy(), a_np * b_np, rtol=tol, atol=tol)
+    np.testing.assert_allclose((b * a).numpy(), b_np * a_np, rtol=tol, atol=tol)
