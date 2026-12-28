@@ -7528,6 +7528,17 @@ class Scheduler:
                     group_grouping[group].append(node)
             for node_grouping in group_grouping.values():
                 check_all_pairs(node_grouping)
+        else:
+            small_pw_groups = collections.defaultdict(list)
+            for node in nodes:
+                if (
+                    not self.unfusable_node(node)
+                    and _is_small_cuda_pointwise_horizontal_node(node)
+                ):
+                    small_pw_groups[node.group].append(node)
+            for node_grouping in small_pw_groups.values():
+                if len(node_grouping) > 1:
+                    check_all_pairs(node_grouping)
 
         possible_fusions = self.get_possible_fusions_with_highest_priority(
             possible_fusions
@@ -11357,3 +11368,88 @@ class BaseScheduling:
             V.graph.wrapper_code.write_provenance_debug_handle(
                 kernel_name, debug_handle
             )
+
+
+_MAX_SMALL_CUDA_HORIZONTAL_FUSION_SIZE = 12
+
+
+def _is_small_cuda_pointwise_horizontal_node(node: BaseSchedulerNode) -> bool:
+    """Whether ``node`` is a small launch-bound CUDA pointwise op eligible for
+    same-shape horizontal batching (such as AMP fp32<->bf16 parameter/grad casts).
+    """
+
+    if not isinstance(node, (SchedulerNode, FusedSchedulerNode)):
+        return False
+    if (
+        node.is_reduction()
+        or node.is_template()
+        or node.is_foreach()
+        or node.has_aliasing_or_mutation()
+    ):
+        return False
+    group = getattr(node, "group", None)
+    if not group or not isinstance(group, tuple) or len(group) < 2:
+        return False
+    device = group[0]
+    if getattr(device, "type", None) != "cuda":
+        return False
+    ranges = group[1]
+    if not isinstance(ranges, (tuple, list)) or not ranges:
+        return False
+    try:
+        numel = 1
+        for dim in ranges:
+            numel *= int(dim)
+    except Exception:
+        return False
+    if numel <= 0 or numel > 262144:
+        return False
+    max_group = min(_MAX_SMALL_CUDA_HORIZONTAL_FUSION_SIZE, config.max_fusion_size)
+    subnodes = node.get_nodes()
+    if len(subnodes) >= max_group:
+        return False
+    for sub in subnodes:
+        if sub.is_reduction() or sub.is_template() or sub.has_aliasing_or_mutation():
+            return False
+        if len(sub.read_writes.reads) > 2 or len(sub.read_writes.writes) != 1:
+            return False
+    return True
+
+
+def _all_reads_are_graph_inputs(node: BaseSchedulerNode) -> bool:
+    graph_inputs = V.graph.graph_inputs
+    constants = V.graph.constants
+    return all(
+        dep.name in graph_inputs or dep.name in constants
+        for dep in node.read_writes.reads
+    )
+
+
+def can_fuse_small_pointwise_horizontal(
+    scheduler: "Scheduler",
+    node1: BaseSchedulerNode,
+    node2: BaseSchedulerNode,
+) -> bool:
+    """Allow horizontal fusion of independent small CUDA pointwise ops sharing
+    identical loop dimensions (for example AMP parameter and gradient casts)
+    to eliminate launch-latency bottlenecks under CUDA graphs.
+    """
+
+    if not (
+        _is_small_cuda_pointwise_horizontal_node(node1)
+        and _is_small_cuda_pointwise_horizontal_node(node2)
+    ):
+        return False
+    if node1.group != node2.group:
+        return False
+    if (
+        node1.get_operation_names() & node2.ancestors
+        or node2.get_operation_names() & node1.ancestors
+    ):
+        return False
+    max_group = min(_MAX_SMALL_CUDA_HORIZONTAL_FUSION_SIZE, config.max_fusion_size)
+    if len(node1.get_nodes()) + len(node2.get_nodes()) > max_group:
+        return False
+    if _all_reads_are_graph_inputs(node1) and _all_reads_are_graph_inputs(node2):
+        return True
+    return not scheduler.are_long_distant_nodes(node1, node2)

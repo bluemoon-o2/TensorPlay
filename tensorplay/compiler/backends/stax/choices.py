@@ -43,7 +43,14 @@ def can_fuse(scheduler, node1, node2, shared_data_score: int) -> bool:
     it?
     """
 
-    if shared_data_score == 0 and (
+    from .scheduler import can_fuse_small_pointwise_horizontal
+
+    small_pw_horizontal = (
+        shared_data_score == 0
+        and can_fuse_small_pointwise_horizontal(scheduler, node1, node2)
+    )
+
+    if shared_data_score == 0 and not small_pw_horizontal and (
         not config.aggressive_fusion or node1.is_reduction() or node2.is_reduction()
     ):
         # Nothing is shared, so there is nothing to save.  Where a value is
@@ -66,7 +73,9 @@ def can_fuse(scheduler, node1, node2, shared_data_score: int) -> bool:
         _why(node1, node2)("exceeds max fusion")
         return False
 
-    if scheduler.can_fusion_increase_peak_memory(node1, node2):
+    if not small_pw_horizontal and scheduler.can_fusion_increase_peak_memory(
+        node1, node2
+    ):
         _why(node1, node2)("Fusion will increase peak memory")
         return False
 
@@ -108,13 +117,15 @@ def can_fuse_horizontal(
     fit in what a program may hold is worse than two that each fit.
     """
 
-    from .scheduler import MixOrderReduction
+    from .scheduler import MixOrderReduction, can_fuse_small_pointwise_horizontal
 
     if MixOrderReduction.can_fuse(node1, node2):
         # The two share every element of the value, so neither what they share
         # nor how far apart they are says anything.
         return True
     if shared_data_score < config.score_fusion_memory_threshold:
+        if can_fuse_small_pointwise_horizontal(scheduler, node1, node2):
+            return True
         _why(node1, node2)("score_fusion_memory_threshold")
         return False
     if scheduler.are_long_distant_nodes(node1, node2):

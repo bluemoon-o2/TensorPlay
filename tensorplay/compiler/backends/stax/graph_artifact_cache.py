@@ -33,7 +33,7 @@ from .utils import ValueWithLineMap
 #: the key below cannot see.  A key that misses such a change would hand back
 #: an artifact built by the old rules, so the version is the escape hatch:
 #: raise it, and every stored entry becomes unreadable at once.
-SCHEMA_VERSION = "14"
+SCHEMA_VERSION = "15"
 
 #: Sentinel used to serialize undefined tensors without losing their undefined
 #: state across pickle round-trips.

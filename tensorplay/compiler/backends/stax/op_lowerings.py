@@ -10486,10 +10486,10 @@ def _rms_norm_lowering(op):
 
     def lower(x, normalized_shape, weight, eps):
         row = _rms_norm_row(x, normalized_shape, weight, eps)
-        # Small head/channel widths (e.g. QK-Norm dim <= 64) fuse better with
-        # surrounding transpose/cast/matmul epilogues in Triton than an extern
-        # row kernel call.
-        if row is not None and row[1] >= 128:
+        # Narrow widths (e.g. QK-Norm dim <= 64 and small hidden dims < 256)
+        # fuse better with surrounding transpose/cast/AdaLN chains in Triton
+        # than an extern row kernel call.
+        if row is not None and row[1] >= 256:
             return _row_kernel("rms_norm", x, weight, eps)
         if eps is None or isinstance(eps, (int, float)):
             res = _lower_pointwise_rms_norm_fwd(x, normalized_shape, weight, eps)

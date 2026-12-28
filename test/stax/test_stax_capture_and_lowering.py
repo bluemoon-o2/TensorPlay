@@ -162,10 +162,9 @@ def test_group_norm_bf16_autocast_matches_eager_fp32_output_and_grads():
 
 
 @requires_cuda
-@pytest.mark.parametrize("with_weight", [False, True])
-def test_narrow_and_unweighted_rms_norm_lowering_matches_eager(with_weight):
+@pytest.mark.parametrize("with_weight,dim", [(False, 192), (True, 32), (True, 192)])
+def test_narrow_and_unweighted_rms_norm_lowering_matches_eager(with_weight, dim):
     tp.manual_seed(13)
-    dim = 32 if with_weight else 192
     eager = nn.RMSNorm(dim, eps=1e-6, elementwise_affine=with_weight).cuda()
     compiled_mod = nn.RMSNorm(dim, eps=1e-6, elementwise_affine=with_weight).cuda()
     if with_weight:
@@ -182,6 +181,44 @@ def test_narrow_and_unweighted_rms_norm_lowering_matches_eager(with_weight):
     assert (xe.grad.float() - xc.grad.float()).abs().max().item() < 2e-2
     if with_weight:
         assert (eager.weight.grad.float() - compiled_mod.weight.grad.float()).abs().max().item() < 5e-2
+
+
+@requires_cuda
+def test_small_cuda_pointwise_horizontal_fusion_batches_independent_casts(monkeypatch):
+    tp.manual_seed(19)
+    from tensorplay.compiler.backends.stax import graph_artifact_cache, metrics
+
+    monkeypatch.setattr(graph_artifact_cache, "lookup", lambda _key: None)
+
+    def cast_many(x0, x1, x2, x3, x4, x5, x6, x7):
+        return (
+            x0.to(tp.bfloat16),
+            x1.to(tp.bfloat16),
+            x2.to(tp.bfloat16),
+            x3.to(tp.bfloat16),
+            x4.to(tp.bfloat16),
+            x5.to(tp.bfloat16),
+            x6.to(tp.bfloat16),
+            x7.to(tp.bfloat16),
+        )
+
+    inputs = tuple(tp.randn(192, 192, device="cuda", dtype=tp.float32) for _ in range(8))
+    eager_out = cast_many(*inputs)
+
+    metrics.reset()
+    compiled = tp.compile(cast_many, mode="default")
+    compiled_out = compiled(*inputs)
+
+    for eo, co in zip(eager_out, compiled_out):
+        assert co.dtype == tp.bfloat16
+        assert (eo - co).abs().max().item() == 0.0
+
+    # All 8 independent same-shape small casts should horizontally fuse into
+    # a single Triton kernel rather than 8 separate launches.
+    assert metrics.generated_kernel_count == 1, (
+        f"expected 8 independent small casts to fuse into 1 kernel, "
+        f"got {metrics.generated_kernel_count}"
+    )
 
 
 @requires_cuda
