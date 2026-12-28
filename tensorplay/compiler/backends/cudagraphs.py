@@ -1499,6 +1499,7 @@ class CudagraphCompiledCallable:
         CudagraphsBackend._callables.add(self)
         from .cudagraph_trees import current_step_epoch
 
+        self._step_epoch_fn = current_step_epoch
         self._step_epoch: int = current_step_epoch()
         self._step_count: int = 0
         self._key = f"artifact-{id(self):x}"
@@ -1859,9 +1860,7 @@ class CudagraphCompiledCallable:
     def _replay(
         self, args: Tuple[Any, ...], *, key: Optional[str] = None, retry: bool = True
     ) -> Any:
-        from .cudagraph_trees import current_step_epoch
-
-        epoch = current_step_epoch()
+        epoch = self._step_epoch_fn()
         if self._step_epoch != epoch:
             self.mark_step_begin(epoch)
         if self._alias_outputs and self._output_aliases_live():

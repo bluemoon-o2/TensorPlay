@@ -2601,6 +2601,89 @@ def _post_grad_cse(graph: Graph) -> bool:
     return changed
 
 
+def _is_zero_init_buffer(node: Node) -> bool:
+    if node.op != "call_function":
+        return False
+    tgt = node.target
+    if tgt in (tp_ops.zeros.default, tp_ops.zeros_like.default, tp_ops.new_zeros.default):
+        return True
+    if tgt is tp_ops.full.default and len(node.args) > 1 and node.args[1] == 0:
+        return True
+    if tgt is tp_ops.clone.default and node.args and isinstance(node.args[0], Node):
+        return _is_zero_init_buffer(node.args[0])
+    return False
+
+
+def _single_accum_index_put_user(buf: Node, add_node: Node) -> Node | None:
+    if len(buf.users) != 2 or add_node not in buf.users:
+        return None
+    other = next((u for u in buf.users if u is not add_node), None)
+    if other is None or other.op != "call_function" or other.users:
+        return None
+    tgt = other.target
+    if tgt is tp_ops._index_put_impl_.default:
+        if len(other.args) >= 4 and other.args[0] is buf and other.args[3] is True:
+            return other
+    elif tgt is tp_ops.index_put_.default:
+        acc = other.args[3] if len(other.args) >= 4 else other.kwargs.get("accumulate", False)
+        if len(other.args) >= 3 and other.args[0] is buf and acc is True:
+            return other
+    return None
+
+
+def fuse_paired_index_put_accumulate(graph: Graph) -> bool:
+    """Fold ``add(index_put_(zeros1, i1, v1, acc=True), index_put_(zeros2, i2, v2, acc=True))``
+    into two sequential accumulations onto ``zeros1``, eliminating the second
+    zero-fill kernel, buffer allocation, and final elementwise add.
+    """
+
+    changed = False
+    while True:
+        pos = {n: i for i, n in enumerate(graph.nodes)}
+        round_changed = False
+        for node in list(graph.nodes):
+            if node.op != "call_function" or node.target is not tp_ops.add.Tensor:
+                continue
+            alpha = node.kwargs.get("alpha", 1)
+            if alpha != 1 or len(node.args) < 2:
+                continue
+            lhs, rhs = node.args[0], node.args[1]
+            if (
+                not isinstance(lhs, Node)
+                or not isinstance(rhs, Node)
+                or lhs is rhs
+                or not same_meta(lhs, rhs)
+                or not _is_zero_init_buffer(lhs)
+                or not _is_zero_init_buffer(rhs)
+            ):
+                continue
+            m1 = _single_accum_index_put_user(lhs, node)
+            m2 = _single_accum_index_put_user(rhs, node)
+            if m1 is None or m2 is None:
+                continue
+            p_add = pos[node]
+            if pos[m1] >= p_add or pos[m2] >= p_add:
+                continue
+            # Keep the buffer whose mutation runs earlier so it dominates the
+            # second mutation without reordering any value inputs.
+            if pos[m1] > pos[m2]:
+                lhs, rhs = rhs, lhs
+                m1, m2 = m2, m1
+            if pos[lhs] >= pos[m2]:
+                continue
+            m2.args = (lhs,) + m2.args[1:]
+            node.replace_all_uses_with(lhs)
+            graph.erase_node(node)
+            if not rhs.users:
+                graph.erase_node(rhs)
+            round_changed = True
+            changed = True
+            break
+        if not round_changed:
+            break
+    return changed
+
+
 def post_grad_passes(gm, is_inference: bool, input_device=None) -> None:
     """Rewrite a graph whose operations are settled and functional.
 
@@ -2687,6 +2770,8 @@ def post_grad_passes(gm, is_inference: bool, input_device=None) -> None:
         canonicalize_fill_to_full(graph)
         # Deduplicate pure reshape/view/cast/full ops exposed by canonicalization.
         _post_grad_cse(graph)
+        # Fuse paired zero-buffer scatter-add backward accumulations.
+        fuse_paired_index_put_accumulate(graph)
         # The rewrites a program asks for by name are registered on first use,
         # so a program that asks for none pays nothing for them.
         requested = config.post_grad_fusion_options

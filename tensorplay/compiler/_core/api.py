@@ -2984,6 +2984,65 @@ def _adapt_backend_to_region(
         tensorplay.ops.tp.native_group_norm,
         tensorplay.ops.tp.native_group_norm_backward,
     )
+    norm_decomps = dict(get_decompositions(_NORM_DECOMPOSITION_OPS))
+    _base_gn = norm_decomps.get(tensorplay.ops.tp.native_group_norm.default)
+    if _base_gn is not None:
+        def _autocast_native_group_norm(input, weight, bias, N, C, HxW, group, eps):
+            # Under CUDA mixed-precision autocast, native_group_norm reads
+            # reduced-precision activations with fp32 parameters and computes
+            # and returns fp32 output.
+            if (
+                input.device.type == "cuda"
+                and input.dtype in (tensorplay.float16, tensorplay.bfloat16)
+                and (
+                    (weight is not None and weight.dtype == tensorplay.float32)
+                    or (bias is not None and bias.dtype == tensorplay.float32)
+                    or (
+                        hasattr(tensorplay._C, "is_autocast_enabled")
+                        and tensorplay._C.is_autocast_enabled("cuda")
+                    )
+                )
+            ):
+                input_f = input.to(tensorplay.float32)
+                weight_f = weight.to(tensorplay.float32) if weight is not None and weight.dtype != tensorplay.float32 else weight
+                bias_f = bias.to(tensorplay.float32) if bias is not None and bias.dtype != tensorplay.float32 else bias
+                return _base_gn(input_f, weight_f, bias_f, N, C, HxW, group, eps)
+            return _base_gn(input, weight, bias, N, C, HxW, group, eps)
+
+        norm_decomps[tensorplay.ops.tp.native_group_norm.default] = _autocast_native_group_norm
+
+    _base_gn_bwd = norm_decomps.get(tensorplay.ops.tp.native_group_norm_backward.default)
+    if _base_gn_bwd is not None:
+        def _autocast_native_group_norm_backward(
+            grad_out, input, mean, rstd, weight, N, C, HxW, group, output_mask
+        ):
+            if (
+                input.device.type == "cuda"
+                and input.dtype in (tensorplay.float16, tensorplay.bfloat16)
+                and grad_out.dtype == tensorplay.float32
+            ):
+                d_in, d_w, d_b = _base_gn_bwd(
+                    grad_out,
+                    input.to(tensorplay.float32),
+                    mean,
+                    rstd,
+                    weight,
+                    N,
+                    C,
+                    HxW,
+                    group,
+                    output_mask,
+                )
+                if d_in is not None and d_in.dtype != input.dtype:
+                    d_in = d_in.to(input.dtype)
+                return d_in, d_w, d_b
+            return _base_gn_bwd(
+                grad_out, input, mean, rstd, weight, N, C, HxW, group, output_mask
+            )
+
+        norm_decomps[tensorplay.ops.tp.native_group_norm_backward.default] = (
+            _autocast_native_group_norm_backward
+        )
 
     # A backend that lowers operator graphs says which operations it would
     # rather see as their parts; the trace writes those in their parts.
@@ -3003,7 +3062,7 @@ def _adapt_backend_to_region(
         pre_grad_fn=getattr(compiler_fn, "pre_grad_fn", None),
         decompositions={
             **(backend_decompositions() if backend_decompositions is not None else {}),
-            **get_decompositions(_NORM_DECOMPOSITION_OPS),
+            **norm_decomps,
             **exact_narrowing_rules(),
         },
     )

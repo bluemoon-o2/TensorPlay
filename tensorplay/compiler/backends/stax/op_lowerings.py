@@ -10317,14 +10317,184 @@ def _rms_norm_row(x, normalized_shape, weight, eps):
     return row
 
 
+def _lower_pointwise_rms_norm_fwd(x, normalized_shape, weight, eps):
+    shape = (
+        list(normalized_shape)
+        if isinstance(normalized_shape, (list, tuple))
+        else [normalized_shape]
+    )
+    size = [sympy.sympify(extent) for extent in x.get_size()]
+    if (
+        not shape
+        or len(shape) > len(size)
+        or any(
+            isinstance(extent, (int, sympy.Integer)) and int(extent) == 0
+            for extent in size
+        )
+    ):
+        return None
+    inner = size[-len(shape) :]
+    if any(
+        not (isinstance(extent, (int, sympy.Integer)) and int(extent) > 0)
+        for extent in inner
+    ):
+        return None
+    view = _RowView(size, len(shape))
+    device = x.get_device()
+    in_dtype = x.get_dtype()
+    acc = _accumulation_dtype(in_dtype)
+    eps_val = float(tp.finfo(acc).eps) if eps is None else float(eps)
+    x_l = x.make_loader()
+
+    def sq_element(row, col):
+        val = ops.to_dtype(x_l(view.full(row, col)), acc)
+        return ops.mul(val, val)
+
+    sq_sum = _reduce_rows(device, acc, view.rows, view.cols, sq_element, "sum")
+    sq_sum_l = sq_sum.make_loader()
+    rstd_flat = Pointwise.create(
+        device=device,
+        dtype=acc,
+        inner_fn=lambda index: ops.rsqrt(
+            ops.add(
+                ops.truediv(sq_sum_l(index), ops.constant(float(view.cols), acc)),
+                ops.constant(eps_val, acc),
+            )
+        ),
+        ranges=[view.rows],
+    )
+    rstd_flat.realize()
+    rstd_l = rstd_flat.make_loader()
+    w_l = weight.make_loader() if _given(weight) else None
+
+    def out_fn(index):
+        row = [view.row_of(index)]
+        v = ops.mul(ops.to_dtype(x_l(index), acc), rstd_l(row))
+        if w_l is not None:
+            v = ops.mul(v, ops.to_dtype(w_l(list(index[view.axis :])), acc))
+        return ops.to_dtype(v, in_dtype)
+
+    out = Pointwise.create(
+        device=device, dtype=in_dtype, inner_fn=out_fn, ranges=size
+    )
+    rstd_shape = list(size[: view.axis]) + [1] * len(shape)
+    rstd_out = reshape(rstd_flat, rstd_shape)
+    return (out, rstd_out)
+
+
+def _lower_pointwise_rms_norm_bwd(grad_out, x, normalized_shape, rstd, weight, output_mask):
+    if not (isinstance(output_mask, (list, tuple)) and len(output_mask) == 2):
+        return None
+    need_dx = bool(output_mask[0])
+    need_dw = bool(output_mask[1]) and _given(weight)
+    if not need_dx and not need_dw:
+        return None
+    shape = (
+        list(normalized_shape)
+        if isinstance(normalized_shape, (list, tuple))
+        else [normalized_shape]
+    )
+    size = [sympy.sympify(extent) for extent in x.get_size()]
+    if (
+        not shape
+        or len(shape) > len(size)
+        or any(
+            isinstance(extent, (int, sympy.Integer)) and int(extent) == 0
+            for extent in size
+        )
+    ):
+        return None
+    inner = size[-len(shape) :]
+    if any(
+        not (isinstance(extent, (int, sympy.Integer)) and int(extent) > 0)
+        for extent in inner
+    ):
+        return None
+    view = _RowView(size, len(shape))
+    device = x.get_device()
+    in_dtype = x.get_dtype()
+    acc = _accumulation_dtype(in_dtype)
+    x_l = x.make_loader()
+    dy_l = grad_out.make_loader()
+    rstd_flat = reshape(rstd, [view.rows])
+    rstd_l = rstd_flat.make_loader()
+    w_l = weight.make_loader() if _given(weight) else None
+
+    dx = None
+    if need_dx:
+        def dot_element(row, col):
+            idx = view.full(row, col)
+            dyv = ops.to_dtype(dy_l(idx), acc)
+            if w_l is not None:
+                dyv = ops.mul(dyv, ops.to_dtype(w_l(list(idx[view.axis :])), acc))
+            return ops.mul(dyv, ops.to_dtype(x_l(idx), acc))
+
+        dot_sum = _reduce_rows(device, acc, view.rows, view.cols, dot_element, "sum")
+        dot_l = dot_sum.make_loader()
+        inv_cols_val = 1.0 / float(view.cols)
+
+        def dx_fn(index):
+            row = [view.row_of(index)]
+            xv = ops.to_dtype(x_l(index), acc)
+            dyv = ops.to_dtype(dy_l(index), acc)
+            if w_l is not None:
+                dyv = ops.mul(dyv, ops.to_dtype(w_l(list(index[view.axis :])), acc))
+            rv = ops.to_dtype(rstd_l(row), acc)
+            mean_dot = ops.mul(dot_l(row), ops.constant(inv_cols_val, acc))
+            corr = ops.mul(xv, ops.mul(ops.mul(rv, rv), mean_dot))
+            return ops.to_dtype(ops.mul(rv, ops.sub(dyv, corr)), in_dtype)
+
+        dx = Pointwise.create(
+            device=device, dtype=in_dtype, inner_fn=dx_fn, ranges=size
+        )
+
+    dw = None
+    if need_dw:
+        w_dtype = weight.get_dtype()
+        outer_dims = list(range(view.axis))
+        if outer_dims:
+            def dw_elem(index):
+                row = [view.row_of(index)]
+                return ops.mul(
+                    ops.mul(ops.to_dtype(dy_l(index), acc), ops.to_dtype(x_l(index), acc)),
+                    ops.to_dtype(rstd_l(row), acc),
+                )
+
+            dw_prod = Pointwise.create(
+                device=device, dtype=acc, inner_fn=dw_elem, ranges=size
+            )
+            dw_acc = lower_sum(dw_prod, outer_dims, keepdim=False)
+        else:
+            def dw_elem_no_outer(index):
+                return ops.mul(
+                    ops.mul(ops.to_dtype(dy_l(index), acc), ops.to_dtype(x_l(index), acc)),
+                    ops.to_dtype(rstd_l([0]), acc),
+                )
+
+            dw_acc = Pointwise.create(
+                device=device, dtype=acc, inner_fn=dw_elem_no_outer, ranges=size
+            )
+        dw = to_dtype(dw_acc, w_dtype) if acc != w_dtype else dw_acc
+
+    return (dx, dw)
+
+
 def _rms_norm_lowering(op):
     """A normalisation over the trailing axes, answered a row at a time."""
 
     fallback = fallback_handler(op, add_to_fallback_set=False)
 
     def lower(x, normalized_shape, weight, eps):
-        if _rms_norm_row(x, normalized_shape, weight, eps) is not None:
+        row = _rms_norm_row(x, normalized_shape, weight, eps)
+        # Small head/channel widths (e.g. QK-Norm dim <= 64) fuse better with
+        # surrounding transpose/cast/matmul epilogues in Triton than an extern
+        # row kernel call.
+        if row is not None and row[1] >= 128:
             return _row_kernel("rms_norm", x, weight, eps)
+        if eps is None or isinstance(eps, (int, float)):
+            res = _lower_pointwise_rms_norm_fwd(x, normalized_shape, weight, eps)
+            if res is not None:
+                return res
         return fallback(x, normalized_shape, weight, eps)
 
     return lower
@@ -10336,22 +10506,36 @@ LOWERINGS["_fused_rms_norm.default"] = _rms_norm_lowering(
 
 
 def _rms_norm_backward_lowering(op):
-    """Route fused RMSNorm backward to the single-pass CuTeDSL row kernel."""
+    """Route fused RMSNorm backward to CuTeDSL for wide rows or Triton for narrow/unweighted."""
 
     fallback = fallback_handler(op, add_to_fallback_set=False)
 
     def lower(grad_out, x, normalized_shape, rstd, weight, output_mask):
+        row = (
+            _rms_norm_row(x, normalized_shape, weight, 0.0)
+            if weight is not None
+            else None
+        )
+        # CuTeDSL rms_norm_backward launches two kernels (partial + column_sum)
+        # and copies non-contiguous grad_out/rstd; keep it for wide rows (>= 256)
+        # and lower narrower/unweighted rows directly in Triton so they fuse
+        # with transpose/cast/AdaLN chains.
         if (
-            weight is not None
+            row is not None
+            and row[1] >= 256
             and isinstance(output_mask, (list, tuple))
             and len(output_mask) == 2
             and bool(output_mask[0])
             and bool(output_mask[1])
             and grad_out.get_dtype() == x.get_dtype()
             and rstd.get_dtype() == tp.float32
-            and _rms_norm_row(x, normalized_shape, weight, 0.0) is not None
         ):
             return _row_kernel("rms_norm_backward", grad_out, x, weight, rstd)
+        res = _lower_pointwise_rms_norm_bwd(
+            grad_out, x, normalized_shape, rstd, weight, output_mask
+        )
+        if res is not None:
+            return res
         return fallback(grad_out, x, normalized_shape, rstd, weight, output_mask)
 
     return lower
@@ -11683,6 +11867,44 @@ def lower_constant_pad_nd(x, pad, value=0):
     return Pointwise.create(device=x.get_device(), dtype=x.get_dtype(), inner_fn=fn, ranges=output_size)
 
 
+@register("constant_pad_nd_backward.default")
+def lower_constant_pad_nd_backward(grad_output, pad):
+    """Gradient of ``constant_pad_nd``: slice off non-negative pads zero-copy."""
+
+    if len(pad) % 2:
+        raise RuntimeError("Length of pad must be even")
+    if all(p == 0 for p in pad):
+        return grad_output
+    if all(p >= 0 for p in pad):
+        sizes = list(grad_output.get_size())
+        ndim = len(sizes)
+        out = grad_output
+        num_pairs = len(pad) // 2
+        for k in range(num_pairs):
+            low = pad[2 * k]
+            high = pad[2 * k + 1]
+            if low == 0 and high == 0:
+                continue
+            dim = ndim - 1 - k
+            end = sympy.expand(sizes[dim] - high)
+            out = slice_(out, dim, low, end)
+        return out
+    return lower_constant_pad_nd(grad_output, [-p for p in pad], 0)
+
+
+@register("conv3d_grad_bias.default")
+def lower_conv3d_grad_bias(
+    grad_output, input, weight, stride, padding, dilation, groups
+):
+    """Bias gradient of 3D convolution is the reduction over batch and spatial axes."""
+
+    in_dtype = grad_output.get_dtype()
+    acc = _accumulation_dtype(in_dtype)
+    src = to_dtype(grad_output, acc) if acc != in_dtype else grad_output
+    reduced = lower_sum(src, [0, 2, 3, 4], keepdim=False)
+    return to_dtype(reduced, in_dtype) if acc != in_dtype else reduced
+
+
 _fallback_remap_pad = {
     name: fallback_handler(getattr(tp.ops.tp, name).default, add_to_fallback_set=False)
     for name in ("reflection_pad_nd", "replication_pad_nd", "circular_pad_nd")
@@ -11741,6 +11963,44 @@ def lower_remap_pad_nd(x, pad, **kwargs):
         return loader(shifted)
 
     return Pointwise.create(device=x.get_device(), dtype=x.get_dtype(), inner_fn=fn, ranges=output_size)
+
+
+@register("constant_pad_nd_backward.default")
+def lower_constant_pad_nd_backward(grad_output, pad):
+    """Gradient of ``constant_pad_nd``: slice off non-negative pads zero-copy."""
+
+    if len(pad) % 2:
+        raise RuntimeError("Length of pad must be even")
+    if all(p == 0 for p in pad):
+        return grad_output
+    if all(p >= 0 for p in pad):
+        sizes = list(grad_output.get_size())
+        ndim = len(sizes)
+        out = grad_output
+        num_pairs = len(pad) // 2
+        for k in range(num_pairs):
+            low = pad[2 * k]
+            high = pad[2 * k + 1]
+            if low == 0 and high == 0:
+                continue
+            dim = ndim - 1 - k
+            end = sympy.expand(sizes[dim] - high)
+            out = slice_(out, dim, low, end)
+        return out
+    return lower_constant_pad_nd(grad_output, [-p for p in pad], 0)
+
+
+@register("conv3d_grad_bias.default")
+def lower_conv3d_grad_bias(
+    grad_output, input, weight, stride, padding, dilation, groups
+):
+    """Bias gradient of 3D convolution is the reduction over batch and spatial axes."""
+
+    in_dtype = grad_output.get_dtype()
+    acc = _accumulation_dtype(in_dtype)
+    src = to_dtype(grad_output, acc) if acc != in_dtype else grad_output
+    reduced = lower_sum(src, [0, 2, 3, 4], keepdim=False)
+    return to_dtype(reduced, in_dtype) if acc != in_dtype else reduced
 
 
 @register("embedding.default")

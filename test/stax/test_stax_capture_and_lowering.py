@@ -137,3 +137,78 @@ def test_saved_contiguous_output_preserves_strides_for_backward_view(mode):
         eager.named_parameters(), compiled_mod.named_parameters()
     ):
         assert tp.allclose(pc.grad, pe.grad, atol=1e-4, rtol=1e-4)
+
+
+@requires_cuda
+def test_group_norm_bf16_autocast_matches_eager_fp32_output_and_grads():
+    tp.manual_seed(11)
+    eager = nn.GroupNorm(8, 32).cuda()
+    compiled_mod = nn.GroupNorm(8, 32).cuda()
+    compiled_mod.load_state_dict(eager.state_dict())
+    compiled = tp.compile(compiled_mod, mode="reduce-overhead")
+
+    xe = tp.randn(2, 32, 4, 8, 8, device="cuda", dtype=tp.bfloat16, requires_grad=True)
+    xc = xe.detach().clone().requires_grad_(True)
+    with tp.amp.autocast("cuda", dtype=tp.bfloat16):
+        ye = eager(xe)
+        yc = compiled(xc)
+    assert yc.dtype == ye.dtype == tp.float32
+    assert (ye - yc).abs().max().item() < 1e-4
+    ye.pow(2).mean().backward()
+    yc.pow(2).mean().backward()
+    assert (xe.grad.float() - xc.grad.float()).abs().max().item() < 5e-3
+    assert (eager.weight.grad - compiled_mod.weight.grad).abs().max().item() < 5e-3
+    assert (eager.bias.grad - compiled_mod.bias.grad).abs().max().item() < 5e-3
+
+
+@requires_cuda
+@pytest.mark.parametrize("with_weight", [False, True])
+def test_narrow_and_unweighted_rms_norm_lowering_matches_eager(with_weight):
+    tp.manual_seed(13)
+    dim = 32 if with_weight else 192
+    eager = nn.RMSNorm(dim, eps=1e-6, elementwise_affine=with_weight).cuda()
+    compiled_mod = nn.RMSNorm(dim, eps=1e-6, elementwise_affine=with_weight).cuda()
+    if with_weight:
+        compiled_mod.load_state_dict(eager.state_dict())
+    compiled = tp.compile(compiled_mod, mode="reduce-overhead")
+
+    xe = tp.randn(4, 16, 6, dim, device="cuda", dtype=tp.bfloat16, requires_grad=True)
+    xc = xe.detach().clone().requires_grad_(True)
+    ye = eager(xe)
+    yc = compiled(xc)
+    assert (ye.float() - yc.float()).abs().max().item() < 2e-2
+    ye.float().pow(2).mean().backward()
+    yc.float().pow(2).mean().backward()
+    assert (xe.grad.float() - xc.grad.float()).abs().max().item() < 2e-2
+    if with_weight:
+        assert (eager.weight.grad.float() - compiled_mod.weight.grad.float()).abs().max().item() < 5e-2
+
+
+@requires_cuda
+def test_padded_conv3d_backward_lowering_matches_eager():
+    tp.manual_seed(17)
+
+    class _CausalConv3dBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv3d(4, 8, kernel_size=3, bias=True)
+
+        def forward(self, x):
+            return self.conv(tp.nn.functional.pad(x, (1, 1, 1, 1, 2, 0)))
+
+    eager = _CausalConv3dBlock().cuda()
+    compiled_mod = _CausalConv3dBlock().cuda()
+    compiled_mod.load_state_dict(eager.state_dict())
+    compiled = tp.compile(compiled_mod, mode="reduce-overhead")
+
+    xe = tp.randn(2, 4, 4, 8, 8, device="cuda", requires_grad=True)
+    xc = xe.detach().clone().requires_grad_(True)
+    ye = eager(xe)
+    yc = compiled(xc)
+    assert (ye - yc).abs().max().item() < 1e-4
+    ye.pow(2).mean().backward()
+    yc.pow(2).mean().backward()
+    assert (xe.grad - xc.grad).abs().max().item() < 1e-4
+    assert (eager.conv.bias.grad - compiled_mod.conv.bias.grad).abs().max().item() < 1e-4
+    assert (eager.conv.weight.grad - compiled_mod.conv.weight.grad).abs().max().item() < 1e-4
+

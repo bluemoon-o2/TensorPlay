@@ -188,6 +188,9 @@ class GraphNode:
         "staged_static",
         "stage_fn",
         "all_tensor_inputs",
+        "binding_settled",
+        "bound_pos_tuple",
+        "bound_ptr_tuple",
     )
 
     def __init__(
@@ -237,6 +240,9 @@ class GraphNode:
             (position, _input_ptr(static_inputs[position]))
             for position in sorted(bound_positions)
         )
+        self.bound_pos_tuple = tuple(p for p, _ in self.bound_checks)
+        self.bound_ptr_tuple = tuple(r for _, r in self.bound_checks)
+        self.binding_settled = False
         self.staged_positions = tuple(
             position for position in tensor_positions
             if position not in bound_positions
@@ -640,6 +646,7 @@ class CUDAGraphTreeManager:
             # nothing left to learn; otherwise the usual path below binds the
             # rest of them.
             if not node.staged_positions:
+                node.binding_settled = True
                 return node, ptrs
             changed: set[int] = set()
         else:
@@ -653,6 +660,7 @@ class CUDAGraphTreeManager:
             # The common training step moves exactly the arguments that are
             # already staged (a new gradient), so the binding stays as it is.
             if changed == node.staged_set:
+                node.binding_settled = True
                 return node, ptrs
         # A layout that cannot be staged stays bound; a moved one of those
         # keeps the existing drift answer rather than re-recording forever.
@@ -723,25 +731,49 @@ class CUDAGraphTreeManager:
                     f"node {key!r} recorded for {node.signature}, replay args "
                     f"are {signature}"
                 )
-        ptrs = tuple(
-            _input_ptr(args[position]) for position in node.tensor_positions
-        )
-        node, ptrs = self._learn_input_binding(node, args, ptrs)
-        if node.bound_checks:
-            # A bound argument is read where the recording found it, so it
-            # must still be there; every other argument is copied below.  The
-            # recording's side of the comparison is fixed, and the caller's
-            # addresses were collected above for the binding check already.
-            all_tensors = node.all_tensor_inputs
-            for position, recorded in node.bound_checks:
-                actual = ptrs[position] if all_tensors else _input_ptr(args[position])
-                if actual != recorded:
-                    raise CudaGraphInputDrift(
-                        f"node {key!r} input at position {position} lives at "
-                        f"{actual!r}, but the recording reads it at "
-                        f"{recorded!r}",
-                        (position,),
-                    )
+        if node.binding_settled or not self._bind_stable or node.fn is None:
+            if node.bound_checks:
+                for position, recorded in node.bound_checks:
+                    actual = _input_ptr(args[position])
+                    if actual != recorded:
+                        # A previously bound tensor moved: un-settle and fall
+                        # back to learning / drift handling.
+                        node.binding_settled = False
+                        ptrs = tuple(
+                            _input_ptr(args[pos]) for pos in node.tensor_positions
+                        )
+                        node, ptrs = self._learn_input_binding(node, args, ptrs)
+                        all_tensors = node.all_tensor_inputs
+                        for bpos, brec in node.bound_checks:
+                            bact = ptrs[bpos] if all_tensors else _input_ptr(args[bpos])
+                            if bact != brec:
+                                raise CudaGraphInputDrift(
+                                    f"node {key!r} input at position {bpos} lives at "
+                                    f"{bact!r}, but the recording reads it at "
+                                    f"{brec!r}",
+                                    (bpos,),
+                                )
+                        break
+        else:
+            ptrs = tuple(
+                _input_ptr(args[position]) for position in node.tensor_positions
+            )
+            node, ptrs = self._learn_input_binding(node, args, ptrs)
+            if node.bound_checks:
+                # A bound argument is read where the recording found it, so it
+                # must still be there; every other argument is copied below.  The
+                # recording's side of the comparison is fixed, and the caller's
+                # addresses were collected above for the binding check already.
+                all_tensors = node.all_tensor_inputs
+                for position, recorded in node.bound_checks:
+                    actual = ptrs[position] if all_tensors else _input_ptr(args[position])
+                    if actual != recorded:
+                        raise CudaGraphInputDrift(
+                            f"node {key!r} input at position {position} lives at "
+                            f"{actual!r}, but the recording reads it at "
+                            f"{recorded!r}",
+                            (position,),
+                        )
         staged_positions = node.staged_positions
         stage = node.stage_fn
         if stage is not None:
