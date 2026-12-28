@@ -11,6 +11,7 @@
 #include <array>
 #include <string>
 #include <tuple>
+#include <vector>
 
 namespace tensorplay {
 namespace cpu {
@@ -165,20 +166,58 @@ Tensor crow = self._crow_indices().contiguous();
                                                  : grad_out.contiguous();
     Tensor other_c = other.is_contiguous() ? other : other.contiguous();
 
-    // CSC bookkeeping (row indices plus column pointers/permutation) is only
-    // needed by the sum/mean grad_other path.
+    // Linear-time O(M + N + nnz) CSR-to-CSC transpose via 2-pass counting sort.
+    // Because CSR rows are visited in ascending order 0..M-1, entries written
+    // into each column bucket are automatically ordered by ascending row index.
     Tensor row;
     Tensor ccol;
     Tensor permute;
-    if (op == 0 || op == 1) {
-        const bool out_int32 = crow.dtype() == DType::Int32;
-        Tensor coo_indices = Tensor::_convert_indices_from_csr_to_coo(
-            crow, col, out_int32, /*transpose=*/false);
-        row = coo_indices.select(0, 0);
-        Tensor index = col.mul(self.size(0)).add_(row);
-        permute = index.argsort();
-        ccol = Tensor::_convert_indices_from_coo_to_csr(
-            col.index_select(0, permute), self.size(1), out_int32);
+    if ((op == 0 || op == 1) && (mask[0] || mask[1])) {
+        const DType idx_dtype = col.dtype();
+        if (crow.dtype() != idx_dtype) crow = crow.to(idx_dtype);
+        const int64_t M = self.size(0);
+        const int64_t N = self.size(1);
+        const int64_t nnz = col.numel();
+        row = Tensor::empty({nnz}, idx_dtype, col.device());
+        if (mask[1]) {
+            ccol = Tensor::zeros({N + 1}, idx_dtype, col.device());
+            permute = Tensor::empty({nnz}, idx_dtype, col.device());
+        }
+        auto build_csc = [&](auto tag) {
+            using index_t = typename decltype(tag)::type;
+            const index_t* crow_p = crow.data_ptr<index_t>();
+            const index_t* col_p = col.data_ptr<index_t>();
+            index_t* row_p = row.data_ptr<index_t>();
+            for (int64_t r = 0; r < M; ++r) {
+                const int64_t start = static_cast<int64_t>(crow_p[r]);
+                const int64_t end = static_cast<int64_t>(crow_p[r + 1]);
+                for (int64_t k = start; k < end; ++k) {
+                    row_p[k] = static_cast<index_t>(r);
+                }
+            }
+            if (mask[1]) {
+                index_t* ccol_p = ccol.data_ptr<index_t>();
+                index_t* perm_p = permute.data_ptr<index_t>();
+                for (int64_t k = 0; k < nnz; ++k) {
+                    ccol_p[static_cast<int64_t>(col_p[k]) + 1] += 1;
+                }
+                for (int64_t c = 0; c < N; ++c) {
+                    ccol_p[c + 1] += ccol_p[c];
+                }
+                std::vector<index_t> cursor(ccol_p, ccol_p + N);
+                for (int64_t k = 0; k < nnz; ++k) {
+                    const int64_t c = static_cast<int64_t>(col_p[k]);
+                    perm_p[cursor[static_cast<size_t>(c)]++] = static_cast<index_t>(k);
+                }
+            }
+        };
+        struct Int32Tag { using type = int32_t; };
+        struct Int64Tag { using type = int64_t; };
+        if (idx_dtype == DType::Int32) {
+            build_csc(Int32Tag{});
+        } else {
+            build_csc(Int64Tag{});
+        }
     }
 
     Tensor grad_self;

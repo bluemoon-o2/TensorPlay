@@ -3378,12 +3378,13 @@ void run_f32(VOp op, VParams prm, const float* src, float* dst, int64_t b, int64
     }
 #ifdef USE_MKL
     if (Vml32Entry fn = vml32_entry(op)) {
-        MKL_Set_Num_Threads_Local(1);
+        const int prev_mkl_threads = MKL_Set_Num_Threads_Local(1);
         constexpr int64_t kSpan = int64_t(1) << 24;
         for (int64_t i = b; i < e; i += kSpan) {
             const int64_t m = (e - i) < kSpan ? (e - i) : kSpan;
             fn(static_cast<int>(m), src + i, dst + i, kVmlMode);
         }
+        MKL_Set_Num_Threads_Local(prev_mkl_threads);
         return;
     }
 #endif
@@ -3420,8 +3421,9 @@ void run_f64(VOp op, VParams prm, const double* src, double* dst, int64_t b, int
 #ifdef USE_MKL
     if (Vml64Entry fn = vml64_entry(op)) {
         // Every worker owns a slice of the walk, so the library must not spread
-        // that slice over threads of its own.
-        MKL_Set_Num_Threads_Local(1);
+        // that slice over threads of its own; restore the caller's setting on
+        // return so subsequent BLAS calls keep their configured thread count.
+        const int prev_mkl_threads = MKL_Set_Num_Threads_Local(1);
         // The entry points index with a 32-bit count; the cap keeps a slice
         // from ever wrapping one.
         constexpr int64_t kSpan = int64_t(1) << 24;
@@ -3429,6 +3431,7 @@ void run_f64(VOp op, VParams prm, const double* src, double* dst, int64_t b, int
             const int64_t m = (e - i) < kSpan ? (e - i) : kSpan;
             fn(static_cast<int>(m), src + i, dst + i, kVmlMode);
         }
+        MKL_Set_Num_Threads_Local(prev_mkl_threads);
         return;
     }
 #endif

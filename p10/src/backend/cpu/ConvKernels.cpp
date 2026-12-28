@@ -3296,7 +3296,11 @@ static Tensor conv2d_cpu_impl(const Tensor& input_arg, const Tensor& weight_arg,
         #endif
         {
             #ifdef USE_MKL
-            mkl_set_num_threads_local(1);
+            struct MklLocalGuard {
+                int prev;
+                explicit MklLocalGuard(int n) : prev(mkl_set_num_threads_local(n)) {}
+                ~MklLocalGuard() { mkl_set_num_threads_local(prev); }
+            } mkl_guard(1);
             #endif
 
             // Optimization: Avoid zero-initialization using unique_ptr + new[]
@@ -3573,7 +3577,11 @@ Tensor conv3d_cpu(const Tensor& input_arg, const Tensor& weight_arg, const Tenso
         #endif
         {
             #ifdef USE_MKL
-            mkl_set_num_threads_local(1);
+            struct MklLocalGuard {
+                int prev;
+                explicit MklLocalGuard(int n) : prev(mkl_set_num_threads_local(n)) {}
+                ~MklLocalGuard() { mkl_set_num_threads_local(prev); }
+            } mkl_guard(1);
             #endif
 
             // Optimization: 1x1x1 Conv check

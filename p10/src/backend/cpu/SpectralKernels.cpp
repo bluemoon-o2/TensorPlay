@@ -151,10 +151,13 @@ Tensor core_c2c(const Tensor& contig, int64_t dim, int64_t out_len,
     auto sout = contig_byte_strides(out_sizes, sizeof(C));
     pocketfft::shape_t axes{size_t(dim)};
     const T fct = norm_factor<T>(mode, out_len);
+    const size_t nthr = src.numel() >= 32768
+        ? static_cast<size_t>(tensorplay::parallel::get_num_threads())
+        : size_t(1);
     pocketfft::c2c<T>(pshape, sin_, sout, axes, forward,
                       pocketfft_complex_input<T>(src.data_ptr()),
                       pocketfft_complex_output<T>(out.data_ptr()), fct,
-                      tensorplay::parallel::get_num_threads());
+                      nthr);
     return out;
 }
 
@@ -173,11 +176,14 @@ Tensor core_r2c(const Tensor& contig, int64_t dim, fft_norm_mode mode, bool ones
     auto sout = contig_byte_strides(out_sizes, sizeof(C));
     pocketfft::shape_t axes{size_t(dim)};
     const T fct = norm_factor<T>(mode, N);
+    const size_t nthr = contig.numel() >= 32768
+        ? static_cast<size_t>(tensorplay::parallel::get_num_threads())
+        : size_t(1);
     if (onesided) {
         pocketfft::r2c<T>(pshape, sin_, sout, size_t(dim), /*forward=*/true,
                           static_cast<const T*>(contig.data_ptr()),
                           pocketfft_complex_output<T>(out.data_ptr()), fct,
-                          tensorplay::parallel::get_num_threads());
+                          nthr);
     } else {
         // twosided real transform: promote to complex and run c2c
         std::vector<int64_t> csizes = sizes;
@@ -189,7 +195,7 @@ Tensor core_r2c(const Tensor& contig, int64_t dim, fft_norm_mode mode, bool ones
         pocketfft::c2c<T>(pshape, sin_, contig_byte_strides(out_sizes, sizeof(C)),
                           axes, true, pocketfft_complex_input<T>(csrc.data_ptr()),
                           pocketfft_complex_output<T>(out.data_ptr()), fct,
-                          tensorplay::parallel::get_num_threads());
+                          nthr);
     }
     return out;
 }
@@ -213,10 +219,13 @@ Tensor core_c2r(const Tensor& contig, int64_t dim, int64_t out_len, fft_norm_mod
     auto sout = contig_byte_strides(out_sizes, sizeof(T));
     pocketfft::shape_t axes{size_t(dim)};
     const T fct = norm_factor<T>(mode, out_len);
+    const size_t nthr = out.numel() >= 32768
+        ? static_cast<size_t>(tensorplay::parallel::get_num_threads())
+        : size_t(1);
     pocketfft::c2r<T>(pshape_out, sin_, sout, size_t(dim), /*forward=*/false,
                       pocketfft_complex_input<T>(src.data_ptr()),
                       static_cast<T*>(out.data_ptr()), fct,
-                      tensorplay::parallel::get_num_threads());
+                      nthr);
     return out;
 }
 
@@ -350,7 +359,11 @@ Tensor c2c_backward_core(const Tensor& grad, int64_t input_len, int64_t dim,
                          const std::string& norm, bool forward_was) {
     Tensor g = grad.contiguous();
     const auto mode = norm_from_string(norm, forward_was);
+#if defined(USE_MKL)
+    Tensor t = _fft_c2c_cpu(g, {dim}, static_cast<int64_t>(mode), /*forward=*/!forward_was);
+#else
     Tensor t = core_c2c<T>(g, dim, g.size(dim), mode, /*forward=*/!forward_was);
+#endif
     return resize_input_dim(t, dim, input_len);
 }
 }  // namespace
@@ -392,8 +405,28 @@ Tensor rfft_backward_core(const Tensor& grad, int64_t signal_len, int64_t input_
     full_sizes[dim] = signal_len;
     Tensor full = Tensor::zeros(full_sizes, g.dtype(), g.device());
     full.narrow(dim, 0, bins).copy_(g.narrow(dim, 0, bins));
+#if defined(USE_MKL)
+    Tensor t = _fft_c2c_cpu(full, {dim}, static_cast<int64_t>(mode), /*forward=*/false);
+#else
     Tensor t = core_c2c<T>(full, dim, signal_len, mode, /*forward=*/false);
-    // The forward zero-padded or truncated the input to signal_len first.
+#endif
+    // Extract the real part directly into the target input_len support when
+    // truncating or matching, avoiding an extra full-sized real allocation.
+    if (input_len <= signal_len && dim == t.dim() - 1 && t.is_contiguous()) {
+        using C = complex<T>;
+        std::vector<int64_t> out_sizes = sizes_of(t);
+        out_sizes[dim] = input_len;
+        Tensor out(out_sizes, real_of_complex(t.dtype()));
+        const int64_t outer = t.numel() / signal_len;
+        const C* src = static_cast<const C*>(t.data_ptr());
+        T* dst = static_cast<T*>(out.data_ptr());
+        for (int64_t o = 0; o < outer; ++o) {
+            const C* sp = src + o * signal_len;
+            T* dp = dst + o * input_len;
+            for (int64_t j = 0; j < input_len; ++j) dp[j] = sp[j].real();
+        }
+        return out;
+    }
     return resize_input_dim(extract_real_part<T>(t), dim, input_len);
 }
 }  // namespace
@@ -417,13 +450,29 @@ template <typename T>
 Tensor irfft_backward_core(const Tensor& grad, int64_t freq_bins, int64_t dim,
                            fft_norm_mode mode) {
     Tensor g = grad.contiguous();
+#if defined(USE_MKL)
+    Tensor t = _fft_r2c_cpu(g, {dim}, static_cast<int64_t>(mode), /*onesided=*/true);
+#else
     Tensor t = core_r2c<T>(g, dim, mode, /*onesided=*/true);
+#endif
     const int64_t got_bins = sizes_of(t)[dim];
     const int64_t double_length = g.size(dim) - got_bins;
     if (double_length > 0) {
         // bins 1 .. N - onesided_length receive their conjugate counterpart twice.
-        Tensor scaled = t.slice(dim, 1, 1 + double_length).mul(Scalar(2.0));
-        t.slice(dim, 1, 1 + double_length).copy_(scaled);
+        if (t.is_contiguous() && dim == t.dim() - 1) {
+            using C = complex<T>;
+            C* ptr = static_cast<C*>(t.data_ptr());
+            const int64_t outer = t.numel() / got_bins;
+            for (int64_t o = 0; o < outer; ++o) {
+                C* row = ptr + o * got_bins;
+                for (int64_t j = 1; j <= double_length; ++j) {
+                    row[j] = C(row[j].real() * T(2), row[j].imag() * T(2));
+                }
+            }
+        } else {
+            Tensor scaled = t.slice(dim, 1, 1 + double_length).mul(Scalar(2.0));
+            t.slice(dim, 1, 1 + double_length).copy_(scaled);
+        }
     }
     // The forward zero-padded or truncated the bins to N / 2 + 1 first.
     return resize_input_dim(t, dim, freq_bins);

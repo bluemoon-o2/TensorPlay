@@ -5905,6 +5905,61 @@ Tensor sum_dim_kernel_impl(const Tensor& self, const std::vector<int64_t>& dims,
     } else if (out_dtype == DType::ComplexHalf || out_dtype == DType::BComplex32) {
         acc_dtype = DType::ComplexFloat;
     }
+
+    // Complex sum is component-wise independent: (a+bi)+(c+di)=(a+c)+(b+d)i.
+    // Reinterpret [d_0, ..., d_{r-1}] complex as [d_0, ..., d_{r-1}, 2] real
+    // so every dim reduction reuses the AVX2-vectorized real sum kernels.
+    if ((self.dtype() == DType::ComplexFloat ||
+         self.dtype() == DType::ComplexDouble) &&
+        out_dtype == self.dtype() && !self.is_conj() &&
+        self.dim() >= 1 && self.numel() > 0) {
+        const int64_t nd = self.dim();
+        std::vector<int64_t> norm_dims;
+        norm_dims.reserve(dims.size());
+        bool dims_ok = true;
+        for (int64_t d : dims) {
+            int64_t r = d < 0 ? d + nd : d;
+            if (r < 0 || r >= nd) { dims_ok = false; break; }
+            norm_dims.push_back(r);
+        }
+        const auto c_strides = self.strides();
+        const size_t c_offset = self.unsafeGetTensorImpl()->storage_offset();
+        bool stride_ok = dims_ok &&
+            c_offset <= (std::numeric_limits<size_t>::max() / 2);
+        std::vector<int64_t> r_sizes = static_cast<std::vector<int64_t>>(self.shape());
+        std::vector<int64_t> r_strides;
+        r_strides.reserve(static_cast<size_t>(nd + 1));
+        for (int64_t s : c_strides) {
+            if (s > std::numeric_limits<int64_t>::max() / 2 ||
+                s < std::numeric_limits<int64_t>::min() / 2) {
+                stride_ok = false;
+                break;
+            }
+            r_strides.push_back(s * 2);
+        }
+        if (stride_ok) {
+            r_sizes.push_back(2);
+            r_strides.push_back(1);
+            const DType real_dt = self.dtype() == DType::ComplexFloat
+                ? DType::Float32 : DType::Float64;
+            Tensor real_in(self.unsafeGetTensorImpl()->storage(),
+                           r_sizes, r_strides, real_dt, c_offset * 2);
+            Tensor real_out = sum_dim_kernel_impl(real_in, norm_dims, keepdim, real_dt);
+            if (!real_out.is_contiguous() || (real_out.storage_offset() & 1) != 0) {
+                real_out = real_out.contiguous();
+            }
+            std::vector<int64_t> c_out_strides(out_shape.size(), 1);
+            int64_t acc_s = 1;
+            for (int64_t i = static_cast<int64_t>(out_shape.size()) - 1; i >= 0; --i) {
+                c_out_strides[static_cast<size_t>(i)] = acc_s;
+                acc_s *= out_shape[static_cast<size_t>(i)];
+            }
+            return Tensor(real_out.unsafeGetTensorImpl()->storage(),
+                          out_shape, c_out_strides, out_dtype,
+                          real_out.unsafeGetTensorImpl()->storage_offset() / 2);
+        }
+    }
+
     if (acc_dtype == DType::Float32 || acc_dtype == DType::Float64) {
         Tensor input = self;
         if (self.dtype() != out_dtype) {

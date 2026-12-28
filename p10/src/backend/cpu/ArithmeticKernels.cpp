@@ -1625,6 +1625,92 @@ Tensor binary_op_kernel_impl(const Tensor& self, const Tensor& other, Op op, Mkl
         // a scalar.  Everything else keeps the generic iterator loop below.
         if (vec_code >= 0 && cpu_has_avx2f() &&
             (result_dtype == DType::Float32 || result_dtype == DType::Float64)) {
+            // Fast path for contiguous inner-broadcast: (outer, inner) op (outer, 1)
+            // or (outer, 1) op (outer, inner). Avoids per-row TensorIterator callback
+            // overhead on narrow inner broadcast patterns (e.g. [E, H, D] * [E, H, 1]).
+            if (self_casted.is_contiguous() && other_casted.is_contiguous() &&
+                result.is_contiguous() && self_casted.dim() == other_casted.dim() &&
+                self_casted.dim() >= 2 && result.numel() > 0) {
+                const int64_t nd = self_casted.dim();
+                int64_t split = nd;
+                bool a_has_inner = false, b_has_inner = false;
+                // Find trailing block where one operand is all-1s and the other matches out_shape
+                for (int64_t d = nd - 1; d >= 1; --d) {
+                    const int64_t sa = self_casted.size(d);
+                    const int64_t sb = other_casted.size(d);
+                    if (sa == sb) {
+                        if (a_has_inner || b_has_inner) break;
+                        split = d;
+                    } else if (sb == 1 && !b_has_inner) {
+                        a_has_inner = true;
+                        split = d;
+                    } else if (sa == 1 && !a_has_inner) {
+                        b_has_inner = true;
+                        split = d;
+                    } else {
+                        a_has_inner = b_has_inner = false;
+                        break;
+                    }
+                }
+                bool prefix_match = (a_has_inner != b_has_inner);
+                int64_t outer = 1, inner = 1;
+                if (prefix_match) {
+                    for (int64_t d = 0; d < split; ++d) {
+                        if (self_casted.size(d) != other_casted.size(d)) {
+                            prefix_match = false;
+                            break;
+                        }
+                        outer *= self_casted.size(d);
+                    }
+                    for (int64_t d = split; d < nd; ++d) {
+                        inner *= out_shape[static_cast<size_t>(d)];
+                    }
+                }
+                if (prefix_match && outer > 0 && inner > 1) {
+                    const int64_t row_grain = std::max<int64_t>(1, GRAIN_SIZE / inner);
+                    if (result_dtype == DType::Float32) {
+                        float* rp = result.data_ptr<float>();
+                        const float* ap = self_casted.data_ptr<float>();
+                        const float* bp = other_casted.data_ptr<float>();
+                        if (a_has_inner) {
+                            parallel_for(0, outer, row_grain, [&](int64_t bg, int64_t ed) {
+                                for (int64_t o = bg; o < ed; ++o) {
+                                    binary_f32_vec_scalar_b(vec_code, ap + o * inner, bp[o],
+                                                            rp + o * inner, inner, 1.0f);
+                                }
+                            });
+                        } else {
+                            parallel_for(0, outer, row_grain, [&](int64_t bg, int64_t ed) {
+                                for (int64_t o = bg; o < ed; ++o) {
+                                    binary_f32_vec_scalar_a(vec_code, ap[o], bp + o * inner,
+                                                            rp + o * inner, inner, 1.0f);
+                                }
+                            });
+                        }
+                    } else {
+                        double* rp = result.data_ptr<double>();
+                        const double* ap = self_casted.data_ptr<double>();
+                        const double* bp = other_casted.data_ptr<double>();
+                        if (a_has_inner) {
+                            parallel_for(0, outer, row_grain, [&](int64_t bg, int64_t ed) {
+                                for (int64_t o = bg; o < ed; ++o) {
+                                    binary_f64_vec_scalar_b(vec_code, ap + o * inner, bp[o],
+                                                            rp + o * inner, inner, 1.0);
+                                }
+                            });
+                        } else {
+                            parallel_for(0, outer, row_grain, [&](int64_t bg, int64_t ed) {
+                                for (int64_t o = bg; o < ed; ++o) {
+                                    binary_f64_vec_scalar_a(vec_code, ap[o], bp + o * inner,
+                                                            rp + o * inner, inner, 1.0);
+                                }
+                            });
+                        }
+                    }
+                    return result;
+                }
+            }
+
             const bool is_f32 = (result_dtype == DType::Float32);
             TensorIterator iter = TensorIterator::binary_op(result, self_casted, other_casted);
             iter.for_each([&](char** data, const int64_t* strides, int64_t n) {
@@ -2955,21 +3041,107 @@ Tensor mul_kernel(const Tensor& self, const Tensor& other) {
     }
 #endif
 
-    // AVX2 complex fast path (cpu/VecComplex.h): contiguous same-shape mul.
+    // AVX2 complex fast path (cpu/VecComplex.h): contiguous same-shape mul,
+    // plus contiguous inner-broadcast (outer, inner) * (outer, 1) and
+    // outer-broadcast (B, inner) * (1, inner).
     if ((self.dtype() == DType::ComplexFloat ||
          self.dtype() == DType::ComplexDouble) &&
-        other.dtype() == self.dtype() && self.shape() == other.shape() &&
-        self.numel() >= 4096) {
-        auto self_contig = self.expect_contiguous();
-        auto other_contig = other.expect_contiguous();
-        Tensor out = Tensor::empty(
-            static_cast<std::vector<int64_t>>(self.shape()), self.dtype(),
-            self.device());
-        if (veccomplex::try_binary(self_contig->data_ptr(),
-                                   other_contig->data_ptr(), out.data_ptr(),
-                                   self.numel(), self.dtype(),
-                                   veccomplex::Op::Mul)) {
-            return out;
+        other.dtype() == self.dtype()) {
+        if (self.shape() == other.shape() && self.numel() >= 4096) {
+            auto self_contig = self.expect_contiguous();
+            auto other_contig = other.expect_contiguous();
+            Tensor out = Tensor::empty(
+                static_cast<std::vector<int64_t>>(self.shape()), self.dtype(),
+                self.device());
+            if (veccomplex::try_binary(self_contig->data_ptr(),
+                                       other_contig->data_ptr(), out.data_ptr(),
+                                       self.numel(), self.dtype(),
+                                       veccomplex::Op::Mul)) {
+                return out;
+            }
+        } else if (self.is_contiguous() && other.is_contiguous() &&
+                   self.dim() == other.dim() && self.dim() >= 2 &&
+                   self.numel() > 0 && other.numel() > 0) {
+            const int64_t nd = self.dim();
+            // Outer-broadcast: (B, ...) * (1, ...) or (1, ...) * (B, ...)
+            bool outer_bcast = true;
+            for (int64_t d = 1; d < nd; ++d) {
+                if (self.size(d) != other.size(d)) { outer_bcast = false; break; }
+            }
+            if (outer_bcast && ((self.size(0) == 1 && other.size(0) > 1) ||
+                                (other.size(0) == 1 && self.size(0) > 1))) {
+                const bool a_is_bcast = (self.size(0) == 1);
+                const Tensor& big = a_is_bcast ? other : self;
+                const Tensor& sml = a_is_bcast ? self : other;
+                const int64_t B = big.size(0);
+                const int64_t inner = sml.numel();
+                Tensor out = Tensor::empty(static_cast<std::vector<int64_t>>(big.shape()),
+                                           self.dtype(), self.device());
+                const size_t esz = self.dtype() == DType::ComplexFloat
+                    ? sizeof(complex<float>) : sizeof(complex<double>);
+                const char* bp = static_cast<const char*>(big.data_ptr());
+                const char* sp = static_cast<const char*>(sml.data_ptr());
+                char* op_ptr = static_cast<char*>(out.data_ptr());
+                bool ok = true;
+                for (int64_t bi = 0; bi < B; ++bi) {
+                    if (!veccomplex::try_binary(bp + bi * inner * esz, sp,
+                                                op_ptr + bi * inner * esz,
+                                                inner, self.dtype(),
+                                                veccomplex::Op::Mul)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) return out;
+            }
+            // Inner-broadcast: (..., L) * (..., 1) or (..., 1) * (..., L)
+            bool inner_bcast = true;
+            for (int64_t d = 0; d < nd - 1; ++d) {
+                if (self.size(d) != other.size(d)) { inner_bcast = false; break; }
+            }
+            if (inner_bcast && ((self.size(nd - 1) == 1 && other.size(nd - 1) > 1) ||
+                                (other.size(nd - 1) == 1 && self.size(nd - 1) > 1))) {
+                const bool a_is_bcast = (self.size(nd - 1) == 1);
+                const Tensor& big = a_is_bcast ? other : self;
+                const Tensor& sml = a_is_bcast ? self : other;
+                const int64_t inner = big.size(nd - 1);
+                const int64_t outer = sml.numel();
+                Tensor out = Tensor::empty(static_cast<std::vector<int64_t>>(big.shape()),
+                                           self.dtype(), self.device());
+                const int64_t row_grain = std::max<int64_t>(1, GRAIN_SIZE / inner);
+                if (self.dtype() == DType::ComplexFloat) {
+                    const complex<float>* ap = big.data_ptr<complex<float>>();
+                    const complex<float>* sp = sml.data_ptr<complex<float>>();
+                    complex<float>* rp = out.data_ptr<complex<float>>();
+                    parallel_for(0, outer, row_grain, [&](int64_t bg, int64_t ed) {
+                        for (int64_t o = bg; o < ed; ++o) {
+                            const float br = sp[o].real(), bi = sp[o].imag();
+                            const complex<float>* row = ap + o * inner;
+                            complex<float>* dst = rp + o * inner;
+                            for (int64_t j = 0; j < inner; ++j) {
+                                const float ar = row[j].real(), ai = row[j].imag();
+                                dst[j] = complex<float>(ar * br - ai * bi, ar * bi + ai * br);
+                            }
+                        }
+                    });
+                } else {
+                    const complex<double>* ap = big.data_ptr<complex<double>>();
+                    const complex<double>* sp = sml.data_ptr<complex<double>>();
+                    complex<double>* rp = out.data_ptr<complex<double>>();
+                    parallel_for(0, outer, row_grain, [&](int64_t bg, int64_t ed) {
+                        for (int64_t o = bg; o < ed; ++o) {
+                            const double br = sp[o].real(), bi = sp[o].imag();
+                            const complex<double>* row = ap + o * inner;
+                            complex<double>* dst = rp + o * inner;
+                            for (int64_t j = 0; j < inner; ++j) {
+                                const double ar = row[j].real(), ai = row[j].imag();
+                                dst[j] = complex<double>(ar * br - ai * bi, ar * bi + ai * br);
+                            }
+                        }
+                    });
+                }
+                return out;
+            }
         }
     }
 

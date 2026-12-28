@@ -131,11 +131,63 @@ void vexp_f64(const double* x, double* y, int64_t n) {
 // that expresses it.  Going through it rather than keeping a second copy of
 // the same arithmetic here is what keeps the two from disagreeing about what
 // the mask and the scale mean.
+std::tuple<Tensor, Tensor> sdpa_flash_cpu_kernel(
+    const Tensor& query, const Tensor& key, const Tensor& value,
+    double dropout_p, bool is_causal, const std::optional<Tensor>& attn_mask,
+    std::optional<double> scale, std::optional<double> softcap);
+
+std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_recompute_cpu(
+    const Tensor& grad_out, const Tensor& query, const Tensor& key,
+    const Tensor& value, bool is_causal, std::optional<double> scale,
+    std::optional<double> softcap);
+
+namespace {
+inline bool can_use_cpu_flash_sdpa(const Tensor& query, const Tensor& key,
+                                   const Tensor& value,
+                                   const std::optional<Tensor>& attn_mask,
+                                   double dropout_p, std::optional<double> scale,
+                                   bool enable_gqa) {
+  if (dropout_p != 0.0) return false;
+  if (attn_mask.has_value() && attn_mask->defined() && attn_mask->numel() > 0) {
+    return false;
+  }
+  if (scale.has_value() && *scale < 0.0) return false;
+  if (query.dim() != 4 || key.dim() != 4 || value.dim() != 4) return false;
+  const DType dt = query.dtype();
+  if (dt != DType::Float32 && dt != DType::Float64 &&
+      dt != DType::Float16 && dt != DType::BFloat16) {
+    return false;
+  }
+  if (key.dtype() != dt || value.dtype() != dt) return false;
+  if (query.size(0) != key.size(0) || key.size(0) != value.size(0)) return false;
+  if (key.size(1) != value.size(1) || key.size(2) != value.size(2)) return false;
+  if (query.size(3) != key.size(3) || key.size(3) != value.size(3) ||
+      query.size(3) <= 0) {
+    return false;
+  }
+  const int64_t Hq = query.size(1), Hkv = key.size(1);
+  if (Hq != Hkv && !(enable_gqa && Hkv > 0 && Hq % Hkv == 0)) return false;
+  if (query.size(2) * key.size(2) > static_cast<int64_t>(INT32_MAX) ||
+      key.size(2) * query.size(3) > static_cast<int64_t>(INT32_MAX) ||
+      query.size(2) * query.size(3) > static_cast<int64_t>(INT32_MAX)) {
+    return false;
+  }
+  return true;
+}
+} // namespace
+
 Tensor sdpa_kernel_cpu(const Tensor& query, const Tensor& key,
                        const Tensor& value,
                        const std::optional<Tensor>& attn_mask, double dropout_p,
                        bool is_causal, std::optional<double> scale,
                        bool enable_gqa, std::optional<double> softcap) {
+  if (can_use_cpu_flash_sdpa(query, key, value, attn_mask, dropout_p, scale,
+                             enable_gqa)) {
+    auto [output, lse] = sdpa_flash_cpu_kernel(
+        query, key, value, dropout_p, is_causal, attn_mask, scale, softcap);
+    (void)lse;
+    return output;
+  }
   auto [output, logsumexp] = composite::sdpa_math_composite(
       query, key, value, attn_mask, dropout_p, is_causal,
       /*dropout_mask=*/std::nullopt, scale, enable_gqa, softcap);
@@ -143,11 +195,6 @@ Tensor sdpa_kernel_cpu(const Tensor& query, const Tensor& key,
   return output;
 }
 
-// The gradient of the attention above, asked for in the same terms it was
-// computed in.  Delegating to the composite that expresses it means a masked,
-// dropped, scaled or grouped call is differentiated by the same arithmetic
-// that produced it, rather than by a second path that knows only the plain
-// case.
 std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cpu(
     const Tensor& grad_output, const Tensor& query, const Tensor& key,
     const Tensor& value, const std::optional<Tensor>& attn_mask, double dropout_p,
@@ -156,6 +203,20 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cpu(
   if (query.dim() != 4 || key.dim() != 4 || value.dim() != 4 ||
       grad_output.dim() != 4) {
     TP_THROW(RuntimeError, "sdpa backward: q/k/v/grad_output must be 4D");
+  }
+  if (can_use_cpu_flash_sdpa(query, key, value, attn_mask, dropout_p, scale,
+                             enable_gqa) &&
+      !(GradMode::is_enabled() &&
+        (grad_output.requires_grad() || query.requires_grad() ||
+         key.requires_grad() || value.requires_grad())) &&
+      grad_output.dtype() == query.dtype() &&
+      grad_output.size(0) == query.size(0) &&
+      grad_output.size(1) == query.size(1) &&
+      grad_output.size(2) == query.size(2) &&
+      grad_output.size(3) == query.size(3) &&
+      key.size(2) <= 512) {
+    return sdpa_flash_backward_recompute_cpu(
+        grad_output, query, key, value, is_causal, scale, softcap);
   }
   return composite::sdpa_math_backward_composite(
       grad_output, query, key, value, attn_mask, dropout_p, is_causal, scale,
@@ -665,6 +726,14 @@ inline int64_t flash_q_split(int64_t q_len) {
   return q_len >= 768 ? 256 : (q_len >= 192 ? 64 : 32);
 }
 
+#ifdef USE_MKL
+struct FlashMklSingleThreadGuard {
+  int prev;
+  explicit FlashMklSingleThreadGuard() : prev(mkl_set_num_threads_local(1)) {}
+  ~FlashMklSingleThreadGuard() { mkl_set_num_threads_local(prev); }
+};
+#endif
+
 // Row-major C[m, n] = alpha * op(A)[m, k] @ op(B)[k, n] + beta * C.
 template <typename A>
 inline void flash_gemm(bool trans_a, bool trans_b, int64_t m, int64_t n,
@@ -788,6 +857,9 @@ void flash_forward(const A* q, const A* k, const A* v, const FlashMask& mask,
   std::vector<A> scratch(static_cast<size_t>(threads) * per_thread);
 
   parallel::parallel_for(0, B * H * q_slices, 1, [&](int64_t begin, int64_t end) {
+#ifdef USE_MKL
+    FlashMklSingleThreadGuard mkl_guard;
+#endif
     A* qk = scratch.data() +
             static_cast<size_t>(parallel::get_thread_num()) * per_thread;
     A* qk_max = qk + q_split * kv_split;
@@ -899,6 +971,9 @@ void flash_backward(const A* q, const A* k, const A* v, const A* go,
   std::vector<A> scratch(static_cast<size_t>(threads) * per_thread);
 
   parallel::parallel_for(0, B * Hkv, 1, [&](int64_t begin, int64_t end) {
+#ifdef USE_MKL
+    FlashMklSingleThreadGuard mkl_guard;
+#endif
     A* attn = scratch.data() +
               static_cast<size_t>(parallel::get_thread_num()) * per_thread;
     A* gattn = attn + tile;
@@ -1042,7 +1117,162 @@ inline bool flash_is_empty(const FlashDims& d) {
          d.D == 0;
 }
 
+template <typename A>
+void flash_backward_single_kv(const A* q, const A* k, const A* v, const A* go,
+                              A* dq, A* dk, A* dv, const FlashDims& dims,
+                              A scale, bool is_causal,
+                              std::optional<double> softcap) {
+  const bool has_softcap = softcap.has_value() && *softcap > 0.0;
+  const A cap = has_softcap ? static_cast<A>(*softcap) : A(0);
+  const int64_t B = dims.B, H = dims.H, Hkv = dims.Hkv;
+  const int64_t Tq = dims.Tq, Skv = dims.Skv, D = dims.D;
+  const int64_t q_split = std::min(flash_q_split(Tq), Tq);
+  const int64_t repeat = H / Hkv;
+  const A neg_inf = -std::numeric_limits<A>::infinity();
+
+  const size_t tile = static_cast<size_t>(q_split) * static_cast<size_t>(Skv);
+  const size_t per_thread = (has_softcap ? 3 : 2) * tile;
+  const int threads = std::max(1, parallel::get_num_threads());
+  std::vector<A> scratch(static_cast<size_t>(threads) * per_thread);
+
+  parallel::parallel_for(0, B * Hkv, 1, [&](int64_t begin, int64_t end) {
+#ifdef USE_MKL
+    FlashMklSingleThreadGuard mkl_guard;
+#endif
+    A* attn = scratch.data() +
+              static_cast<size_t>(parallel::get_thread_num()) * per_thread;
+    A* gattn = attn + tile;
+    A* dcap = has_softcap ? gattn + tile : nullptr;
+    for (int64_t idx = begin; idx < end; ++idx) {
+      const int64_t b = idx / Hkv, hkv = idx % Hkv;
+      const A* kp = k + idx * Skv * D;
+      const A* vp = v + idx * Skv * D;
+      A* dkp = dk + idx * Skv * D;
+      A* dvp = dv + idx * Skv * D;
+      for (int64_t rep = 0; rep < repeat; ++rep) {
+        const int64_t h = hkv * repeat + rep;
+        const int64_t bh = b * H + h;
+        for (int64_t m = 0; m < Tq; m += q_split) {
+          const int64_t qb = std::min(q_split, Tq - m);
+          const A* qp = q + (bh * Tq + m) * D;
+          const A* gp = go + (bh * Tq + m) * D;
+          A* dqp = dq + (bh * Tq + m) * D;
+          const int64_t kvb = is_causal ? std::min(m + qb, Skv) : Skv;
+          if (kvb <= 0) continue;
+          // attn <- Q K^T
+          flash_gemm<A>(false, true, qb, kvb, D,
+                        has_softcap ? A(1) : scale, qp, D, kp, D, A(0),
+                        attn, kvb);
+          for (int64_t row = 0; row < qb; ++row) {
+            A* r = attn + row * kvb;
+            A* dr = has_softcap ? dcap + row * kvb : nullptr;
+            if (has_softcap) {
+              for (int64_t c = 0; c < kvb; ++c) {
+                const A t = std::tanh(r[c] * (scale / cap));
+                dr[c] = A(1) - t * t;
+                r[c] = cap * t;
+              }
+            }
+            const int64_t valid = is_causal
+                ? std::min<int64_t>(std::max<int64_t>(m + row + 1, 0), kvb)
+                : kvb;
+            if (valid <= 0) {
+              std::fill(r, r + kvb, A(0));
+              continue;
+            }
+            A mx = neg_inf;
+            for (int64_t c = 0; c < valid; ++c) mx = r[c] > mx ? r[c] : mx;
+            if (mx == neg_inf) {
+              std::fill(r, r + kvb, A(0));
+              continue;
+            }
+            for (int64_t c = 0; c < valid; ++c) r[c] -= mx;
+            flash_vexp(r, valid);
+            A sum = A(0);
+            for (int64_t c = 0; c < valid; ++c) sum += r[c];
+            const A inv = sum == A(0) ? A(0) : (A(1) / sum);
+            for (int64_t c = 0; c < valid; ++c) r[c] *= inv;
+            for (int64_t c = valid; c < kvb; ++c) r[c] = A(0);
+          }
+          // dV <- dV + P^T dO
+          flash_gemm<A>(true, false, kvb, D, qb, A(1), attn, kvb, gp, D,
+                        A(1), dvp, D);
+          // gattn <- dO V^T
+          flash_gemm<A>(false, true, qb, kvb, D, A(1), gp, D, vp, D,
+                        A(0), gattn, kvb);
+          // rowsum(P * dP) == rowsum(O * dO) identically without needing saved O/LSE
+          for (int64_t row = 0; row < qb; ++row) {
+            const A* ar = attn + row * kvb;
+            A* gr = gattn + row * kvb;
+            A ds = A(0);
+            for (int64_t c = 0; c < kvb; ++c) ds += ar[c] * gr[c];
+            if (has_softcap) {
+              const A* dr = dcap + row * kvb;
+              for (int64_t c = 0; c < kvb; ++c) {
+                gr[c] = ar[c] * (gr[c] - ds) * dr[c];
+              }
+            } else {
+              for (int64_t c = 0; c < kvb; ++c) gr[c] = ar[c] * (gr[c] - ds);
+            }
+          }
+          // dQ <- dQ + scale * gattn K
+          flash_gemm<A>(false, false, qb, D, kvb, scale, gattn, kvb, kp, D,
+                        A(1), dqp, D);
+          // dK <- dK + scale * gattn^T Q
+          flash_gemm<A>(true, false, kvb, D, qb, scale, gattn, kvb, qp, D,
+                        A(1), dkp, D);
+        }
+      }
+    }
+  });
+}
+
 } // namespace
+
+std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_recompute_cpu(
+    const Tensor& grad_out, const Tensor& query, const Tensor& key,
+    const Tensor& value, bool is_causal, std::optional<double> scale,
+    std::optional<double> softcap) {
+  static const char* who = "sdpa cpu flash backward";
+  composite::check_softcap_dropout(softcap, 0.0);
+  const FlashDims dims = flash_check_shapes(query, key, value, 0.0, who);
+  const DType origin_dtype = query.dtype();
+  const DType acc_dtype = origin_dtype == DType::Float64 ? DType::Float64
+                                                         : DType::Float32;
+  Tensor d_q = Tensor::zeros({dims.B, dims.H, dims.Tq, dims.D}, acc_dtype,
+                             query.device());
+  Tensor d_k = Tensor::zeros({dims.B, dims.Hkv, dims.Skv, dims.D}, acc_dtype,
+                             query.device());
+  Tensor d_v = Tensor::zeros({dims.B, dims.Hkv, dims.Skv, dims.D}, acc_dtype,
+                             query.device());
+  if (!flash_is_empty(dims)) {
+    Tensor q = query.dtype() == acc_dtype ? query.contiguous() : query.to(acc_dtype).contiguous();
+    Tensor k = key.dtype() == acc_dtype ? key.contiguous() : key.to(acc_dtype).contiguous();
+    Tensor v = value.dtype() == acc_dtype ? value.contiguous() : value.to(acc_dtype).contiguous();
+    Tensor go = grad_out.dtype() == acc_dtype ? grad_out.contiguous() : grad_out.to(acc_dtype).contiguous();
+    const double scale_val =
+        scale.has_value() ? *scale
+                          : 1.0 / std::sqrt(static_cast<double>(dims.D));
+    if (acc_dtype == DType::Float64) {
+      flash_backward_single_kv<double>(
+          q.data_ptr<double>(), k.data_ptr<double>(), v.data_ptr<double>(),
+          go.data_ptr<double>(), d_q.data_ptr<double>(), d_k.data_ptr<double>(),
+          d_v.data_ptr<double>(), dims, scale_val, is_causal, softcap);
+    } else {
+      flash_backward_single_kv<float>(
+          q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(),
+          go.data_ptr<float>(), d_q.data_ptr<float>(), d_k.data_ptr<float>(),
+          d_v.data_ptr<float>(), dims, static_cast<float>(scale_val),
+          is_causal, softcap);
+    }
+  }
+  if (acc_dtype != origin_dtype) {
+    d_q = d_q.to(origin_dtype);
+    d_k = d_k.to(origin_dtype);
+    d_v = d_v.to(origin_dtype);
+  }
+  return {std::move(d_q), std::move(d_k), std::move(d_v)};
+}
 
 // Fused kernel for the `_scaled_dot_product_flash_attention_for_cpu`
 // dispatcher contract: 4D [B, H, Tq, D] query against [B, Hkv, Skv, D]

@@ -654,29 +654,25 @@ static void mm_blas_f32(const Tensor& self_p, const Tensor& mat2_p,
     int64_t lda = 0;
     int64_t ldb = 0;
 
-    // A stride of {1, size(0)} is a column-major store of the same table,
-    // which the kernel reads as a transpose instead of a copy.
-    auto is_transposed = [](const Tensor& t) {
-        return t.stride(0) == 1 && t.stride(1) == t.size(0);
-    };
-
+    // Accept any non-overlapping row-major or col-major strided matrix view
+    // directly in CBLAS without materializing a contiguous copy.
     Tensor a_input = self_p;
-    if (self_p.is_contiguous()) {
-        lda = K;
-    } else if (is_transposed(self_p)) {
+    if (self_p.stride(1) == 1 && self_p.stride(0) >= std::max<int64_t>(1, K)) {
+        lda = self_p.stride(0);
+    } else if (self_p.stride(0) == 1 && self_p.stride(1) >= std::max<int64_t>(1, M)) {
         transA = true;
-        lda = M;
+        lda = self_p.stride(1);
     } else {
         a_input = detail::contiguous_clone(self_p);
         lda = K;
     }
 
     Tensor b_input = mat2_p;
-    if (mat2_p.is_contiguous()) {
-        ldb = N;
-    } else if (is_transposed(mat2_p)) {
+    if (mat2_p.stride(1) == 1 && mat2_p.stride(0) >= std::max<int64_t>(1, N)) {
+        ldb = mat2_p.stride(0);
+    } else if (mat2_p.stride(0) == 1 && mat2_p.stride(1) >= std::max<int64_t>(1, K)) {
         transB = true;
-        ldb = K;
+        ldb = mat2_p.stride(1);
     } else {
         b_input = detail::contiguous_clone(mat2_p);
         ldb = N;
@@ -709,7 +705,7 @@ static void mm_blas_f32(const Tensor& self_p, const Tensor& mat2_p,
 #endif
 }
 
-#ifdef USE_ONEDNN
+#if defined(USE_ONEDNN) && !defined(USE_MKL)
 namespace {
 
 // A float product has two routes: the blocked kernel of the convolution
@@ -797,7 +793,7 @@ FloatRoute choose_float_route(const Tensor& self_p, const Tensor& mat2_p,
 }
 
 } // anonymous namespace
-#endif // USE_ONEDNN
+#endif // USE_ONEDNN && !USE_MKL
 
 // Core GEMM writing into a caller-owned contiguous {M,N} result.  Shared by
 // mm_kernel (fresh alloc) and the batched-matmul loops (output slice views)
@@ -846,13 +842,15 @@ static void mm_into_impl(const Tensor& self_p, const Tensor& mat2_p,
         return;
     }
 
-    // Small GEMMs go straight to the (ISA-tuned via MKL_DEBUG_CPU_LIST) BLAS
-    // call: oneDNN's pd-cache lookup + JIT launch + threaded-runner sync cost
-    // more than the GEMM itself below ~8k MACs (Zen4: 2.8us vs 7.7us), and
-    // still runs ~2x over MKL sgemm through the 32^3-64^3 band, while at
-    // >=96^3 oneDNN wins again.  The crossover is shape/system dependent, so
-    // the threshold is an env knob (TP_MM_ONEDNN_MIN_MACS) with a measured
-    // default.
+    #ifdef USE_ONEDNN
+    // Low-precision products always take the blocked kernel (native bf16/f16
+    // kernels with f32 accumulate); the scalar gemm_strided fallback is never
+    // competitive. When MKL is linked, FP32 goes straight to cblas_sgemm to
+    // avoid per-shape JIT compilation and runtime route-probing overhead.
+    const bool mm_low_precision = self_p.dtype() != DType::Float32;
+#ifdef USE_MKL
+    bool take_blocked = mm_low_precision;
+#else
     static const int64_t onednn_min_macs = [] {
         if (const char* e = std::getenv("TP_MM_ONEDNN_MIN_MACS")) {
             char* end = nullptr;
@@ -861,14 +859,6 @@ static void mm_into_impl(const Tensor& self_p, const Tensor& mat2_p,
         }
         return static_cast<int64_t>(524288);
     }();
-    #ifdef USE_ONEDNN
-    // Low-precision products always take the blocked kernel (native bf16/f16
-    // kernels with f32 accumulate); the scalar gemm_strided fallback is never
-    // competitive.  A float product takes it above the set-up cost, and then
-    // only while the shape has not been measured onto the array library.
-    const bool mm_low_precision = self_p.dtype() != DType::Float32;
-    // Decode is dominated by M=1 (and occasionally N=1) skinny products, whose
-    // partition the blocked kernel handles worse than the array library.
     const bool skinny_fp32 = self_p.dtype() == DType::Float32 && (M == 1 || N == 1);
     bool take_blocked =
         mm_low_precision || (!skinny_fp32 && (M * K * N) >= onednn_min_macs);
@@ -879,6 +869,7 @@ static void mm_into_impl(const Tensor& self_p, const Tensor& mat2_p,
                             result.stride(0), get_num_threads()}) ==
                        FloatRoute::kBlocked;
     }
+#endif
     if (take_blocked && mm_onednn(self_p, mat2_p, result)) {
         return;
     }
@@ -1070,9 +1061,11 @@ Tensor addmm_kernel(const Tensor& input, const Tensor& mat1, const Tensor& mat2,
 
 #ifdef USE_ONEDNN
     {
+        const bool low_precision = mat1.dtype() != DType::Float32;
+#ifdef USE_MKL
+        const bool try_onednn_addmm = low_precision;
+#else
         const int64_t macs = M * N * mat1.size(1);
-        // Same routing policy as mm_into_impl: oneDNN owns low-precision and
-        // fat FP32 shapes; small FP32 goes to the already-linked BLAS call.
         static const int64_t onednn_min_macs = [] {
             if (const char* e = std::getenv("TP_MM_ONEDNN_MIN_MACS")) {
                 char* end = nullptr;
@@ -1082,9 +1075,10 @@ Tensor addmm_kernel(const Tensor& input, const Tensor& mat1, const Tensor& mat2,
             }
             return static_cast<int64_t>(524288);
         }();
-        const bool low_precision = mat1.dtype() != DType::Float32;
         const bool skinny_f32 = !low_precision && (M == 1 || N == 1);
-        if (low_precision || (!skinny_f32 && macs >= onednn_min_macs)) {
+        const bool try_onednn_addmm = low_precision || (!skinny_f32 && macs >= onednn_min_macs);
+#endif
+        if (try_onednn_addmm) {
         if (low_precision) {
                 // Muon's Newton-Schulz update uses both alpha and beta.  Let
                 // oneDNN fuse the linear alpha post-op and the beta sum into
@@ -1114,25 +1108,22 @@ Tensor addmm_kernel(const Tensor& input, const Tensor& mat1, const Tensor& mat2,
         bool transB = false;
         int64_t lda = 0;
         int64_t ldb = 0;
-        auto is_transposed = [](const Tensor& t) {
-            return t.stride(0) == 1 && t.stride(1) == t.size(0);
-        };
         Tensor a_input = mat1;
-        if (mat1.is_contiguous()) {
-            lda = mat1.size(1);
-        } else if (is_transposed(mat1)) {
+        if (mat1.stride(1) == 1 && mat1.stride(0) >= std::max<int64_t>(1, K)) {
+            lda = mat1.stride(0);
+        } else if (mat1.stride(0) == 1 && mat1.stride(1) >= std::max<int64_t>(1, M)) {
             transA = true;
-            lda = M;
+            lda = mat1.stride(1);
         } else {
             a_input = detail::contiguous_clone(mat1);
-            lda = mat1.size(1);
+            lda = K;
         }
         Tensor b_input = mat2;
-        if (mat2.is_contiguous()) {
-            ldb = N;
-        } else if (is_transposed(mat2)) {
+        if (mat2.stride(1) == 1 && mat2.stride(0) >= std::max<int64_t>(1, N)) {
+            ldb = mat2.stride(0);
+        } else if (mat2.stride(0) == 1 && mat2.stride(1) >= std::max<int64_t>(1, K)) {
             transB = true;
-            ldb = mat1.size(1);
+            ldb = mat2.stride(1);
         } else {
             b_input = detail::contiguous_clone(mat2);
             ldb = N;
@@ -1167,25 +1158,22 @@ Tensor addmm_kernel(const Tensor& input, const Tensor& mat1, const Tensor& mat2,
         bool transB = false;
         int64_t lda = 0;
         int64_t ldb = 0;
-        auto is_transposed = [](const Tensor& t) {
-            return t.stride(0) == 1 && t.stride(1) == t.size(0);
-        };
         Tensor a_input = mat1;
-        if (mat1.is_contiguous()) {
-            lda = mat1.size(1);
-        } else if (is_transposed(mat1)) {
+        if (mat1.stride(1) == 1 && mat1.stride(0) >= std::max<int64_t>(1, K)) {
+            lda = mat1.stride(0);
+        } else if (mat1.stride(0) == 1 && mat1.stride(1) >= std::max<int64_t>(1, M)) {
             transA = true;
-            lda = M;
+            lda = mat1.stride(1);
         } else {
             a_input = detail::contiguous_clone(mat1);
-            lda = mat1.size(1);
+            lda = K;
         }
         Tensor b_input = mat2;
-        if (mat2.is_contiguous()) {
-            ldb = N;
-        } else if (is_transposed(mat2)) {
+        if (mat2.stride(1) == 1 && mat2.stride(0) >= std::max<int64_t>(1, N)) {
+            ldb = mat2.stride(0);
+        } else if (mat2.stride(0) == 1 && mat2.stride(1) >= std::max<int64_t>(1, K)) {
             transB = true;
-            ldb = mat1.size(1);
+            ldb = mat2.stride(1);
         } else {
             b_input = detail::contiguous_clone(mat2);
             ldb = N;
@@ -1291,6 +1279,151 @@ Tensor matmul_batched_2d(
 
     if (K == 0) {
         return result.fill_(Scalar(0));
+    }
+
+    // Fast path for FP32/FP64 batched matmul using flat batch stride math:
+    // avoids per-slice Tensor::select/vector allocations and avoids oneDNN JIT
+    // setup on tiny matrices (e.g. 2x3/3x3 batched projections) or broadcast batches.
+    if (self.dtype() == DType::Float32 || self.dtype() == DType::Float64) {
+        const int64_t nb = static_cast<int64_t>(batch_shape.size());
+        const int64_t self_pad = nb - static_cast<int64_t>(self_batch_shape.size());
+        const int64_t other_pad = nb - static_cast<int64_t>(other_batch_shape.size());
+        const auto s_strides = self.strides();
+        const auto o_strides = other.strides();
+        std::vector<int64_t> sb_strides(static_cast<size_t>(nb), 0);
+        std::vector<int64_t> ob_strides(static_cast<size_t>(nb), 0);
+        for (int64_t d = 0; d < nb; ++d) {
+            if (d >= self_pad && self_batch_shape[static_cast<size_t>(d - self_pad)] != 1) {
+                sb_strides[static_cast<size_t>(d)] = s_strides[static_cast<size_t>(d - self_pad)];
+            }
+            if (d >= other_pad && other_batch_shape[static_cast<size_t>(d - other_pad)] != 1) {
+                ob_strides[static_cast<size_t>(d)] = o_strides[static_cast<size_t>(d - other_pad)];
+            }
+        }
+        const int64_t sa0 = s_strides[static_cast<size_t>(self.dim() - 2)];
+        const int64_t sa1 = s_strides[static_cast<size_t>(self.dim() - 1)];
+        const int64_t sb0 = o_strides[static_cast<size_t>(other.dim() - 2)];
+        const int64_t sb1 = o_strides[static_cast<size_t>(other.dim() - 1)];
+        const int64_t sc_batch = M * N;
+
+        // Direct register-friendly kernel for tiny matrices (e.g. 2x2, 2x3, 3x3, 4x4):
+        // avoids BLAS/oneDNN call overhead completely.
+        if (M <= 8 && N <= 8 && K <= 8) {
+            auto run_tiny = [&](auto tag) {
+                using T = typename decltype(tag)::type;
+                const T* a_base = self.data_ptr<T>();
+                const T* b_base = other.data_ptr<T>();
+                T* c_base = result.data_ptr<T>();
+                auto exec_slice = [&](int64_t linear) {
+                    int64_t rem = linear;
+                    int64_t a_off = 0, b_off = 0;
+                    for (int64_t d = nb - 1; d >= 0; --d) {
+                        const int64_t sz = batch_shape[static_cast<size_t>(d)];
+                        const int64_t idx = rem % sz;
+                        rem /= sz;
+                        a_off += idx * sb_strides[static_cast<size_t>(d)];
+                        b_off += idx * ob_strides[static_cast<size_t>(d)];
+                    }
+                    const T* ap = a_base + a_off;
+                    const T* bp = b_base + b_off;
+                    T* cp = c_base + linear * sc_batch;
+                    for (int64_t i = 0; i < M; ++i) {
+                        for (int64_t j = 0; j < N; ++j) {
+                            T acc = T(0);
+                            for (int64_t k = 0; k < K; ++k) {
+                                acc += ap[i * sa0 + k * sa1] * bp[k * sb0 + j * sb1];
+                            }
+                            cp[i * N + j] = acc;
+                        }
+                    }
+                };
+                if (batch_size * M * N * K >= 32768) {
+                    parallel::parallel_for(0, batch_size, std::max<int64_t>(1, 4096 / std::max<int64_t>(1, M * N * K)),
+                        [&](int64_t begin, int64_t end) {
+                            for (int64_t linear = begin; linear < end; ++linear) exec_slice(linear);
+                        });
+                } else {
+                    for (int64_t linear = 0; linear < batch_size; ++linear) exec_slice(linear);
+                }
+            };
+            struct F32Tag { using type = float; };
+            struct F64Tag { using type = double; };
+            if (self.dtype() == DType::Float32) run_tiny(F32Tag{});
+            else run_tiny(F64Tag{});
+            return result;
+        }
+
+#ifdef USE_MKL
+        const bool a_blas_ok =
+            (sa1 == 1 && sa0 >= std::max<int64_t>(1, K)) ||
+            (sa0 == 1 && sa1 >= std::max<int64_t>(1, M));
+        const bool b_blas_ok =
+            (sb1 == 1 && sb0 >= std::max<int64_t>(1, N)) ||
+            (sb0 == 1 && sb1 >= std::max<int64_t>(1, K));
+        const auto mkl_fits = [](int64_t v) {
+            return v >= static_cast<int64_t>(std::numeric_limits<MKL_INT>::min()) &&
+                   v <= static_cast<int64_t>(std::numeric_limits<MKL_INT>::max());
+        };
+        if (a_blas_ok && b_blas_ok &&
+            mkl_fits(batch_size) && mkl_fits(M) && mkl_fits(N) && mkl_fits(K)) {
+            const bool transA = !(sa1 == 1 && sa0 >= std::max<int64_t>(1, K));
+            const bool transB = !(sb1 == 1 && sb0 >= std::max<int64_t>(1, N));
+            const int64_t lda = transA ? sa1 : sa0;
+            const int64_t ldb = transB ? sb1 : sb0;
+            if (mkl_fits(lda) && mkl_fits(ldb)) {
+                auto run_mkl_batch = [&](auto tag) {
+                    using T = typename decltype(tag)::type;
+                    const T* a_base = self.data_ptr<T>();
+                    const T* b_base = other.data_ptr<T>();
+                    T* c_base = result.data_ptr<T>();
+                    std::vector<const T*> a_ptrs(static_cast<size_t>(batch_size));
+                    std::vector<const T*> b_ptrs(static_cast<size_t>(batch_size));
+                    std::vector<T*> c_ptrs(static_cast<size_t>(batch_size));
+                    for (int64_t linear = 0; linear < batch_size; ++linear) {
+                        int64_t rem = linear;
+                        int64_t a_off = 0, b_off = 0;
+                        for (int64_t d = nb - 1; d >= 0; --d) {
+                            const int64_t sz = batch_shape[static_cast<size_t>(d)];
+                            const int64_t idx = rem % sz;
+                            rem /= sz;
+                            a_off += idx * sb_strides[static_cast<size_t>(d)];
+                            b_off += idx * ob_strides[static_cast<size_t>(d)];
+                        }
+                        a_ptrs[static_cast<size_t>(linear)] = a_base + a_off;
+                        b_ptrs[static_cast<size_t>(linear)] = b_base + b_off;
+                        c_ptrs[static_cast<size_t>(linear)] = c_base + linear * sc_batch;
+                    }
+                    const CBLAS_TRANSPOSE TA = transA ? CblasTrans : CblasNoTrans;
+                    const CBLAS_TRANSPOSE TB = transB ? CblasTrans : CblasNoTrans;
+                    const MKL_INT m_mkl = static_cast<MKL_INT>(M);
+                    const MKL_INT n_mkl = static_cast<MKL_INT>(N);
+                    const MKL_INT k_mkl = static_cast<MKL_INT>(K);
+                    const MKL_INT lda_mkl = static_cast<MKL_INT>(lda);
+                    const MKL_INT ldb_mkl = static_cast<MKL_INT>(ldb);
+                    const MKL_INT ldc_mkl = static_cast<MKL_INT>(N);
+                    const T alpha_t = T(1), beta_t = T(0);
+                    const MKL_INT group_count = 1;
+                    const MKL_INT group_size = static_cast<MKL_INT>(batch_size);
+                    if constexpr (std::is_same_v<T, float>) {
+                        cblas_sgemm_batch(CblasRowMajor, &TA, &TB, &m_mkl, &n_mkl, &k_mkl,
+                                          &alpha_t, a_ptrs.data(), &lda_mkl,
+                                          b_ptrs.data(), &ldb_mkl, &beta_t,
+                                          c_ptrs.data(), &ldc_mkl, group_count, &group_size);
+                    } else {
+                        cblas_dgemm_batch(CblasRowMajor, &TA, &TB, &m_mkl, &n_mkl, &k_mkl,
+                                          &alpha_t, a_ptrs.data(), &lda_mkl,
+                                          b_ptrs.data(), &ldb_mkl, &beta_t,
+                                          c_ptrs.data(), &ldc_mkl, group_count, &group_size);
+                    }
+                };
+                struct F32Tag { using type = float; };
+                struct F64Tag { using type = double; };
+                if (self.dtype() == DType::Float32) run_mkl_batch(F32Tag{});
+                else run_mkl_batch(F64Tag{});
+                return result;
+            }
+        }
+#endif
     }
 
     // Preserve the oneDNN N-D fast path when neither operand needs an
@@ -1435,6 +1568,25 @@ Tensor matmul_kernel(const Tensor& self, const Tensor& other) {
         Tensor result = matmul_batched_2d(
             self_p, other_p.unsqueeze(-1), self_batch_shape, {});
         return result.squeeze(-1);
+    }
+
+    // Fold (..., M, K) @ (K, N) into a single 2D mm when the leading dims
+    // of self are collapsible into one contiguous row axis, avoiding a loop
+    // of per-batch GEMMs (common in LinearBackward for 3D+ activations).
+    if (dim1 >= 3 && dim2 == 2 && self_p.is_contiguous()) {
+        const int64_t K = self_shape.back();
+        const int64_t N = other_shape[1];
+        const int64_t M_total = K > 0 ? (self_p.numel() / K) : 0;
+        Tensor self_2d = self_p.as_strided({M_total, K}, {K, 1});
+        Tensor out_2d = mm_kernel(self_2d, other_p);
+        std::vector<int64_t> out_shape(self_shape.begin(), self_shape.end() - 1);
+        out_shape.push_back(N);
+        std::vector<int64_t> out_strides(out_shape.size(), 1);
+        for (int64_t d = static_cast<int64_t>(out_shape.size()) - 2; d >= 0; --d) {
+            out_strides[static_cast<size_t>(d)] =
+                out_strides[static_cast<size_t>(d + 1)] * out_shape[static_cast<size_t>(d + 1)];
+        }
+        return out_2d.as_strided(out_shape, out_strides);
     }
 
     std::vector<int64_t> self_batch_shape(self_shape.begin(), self_shape.end() - 2);
