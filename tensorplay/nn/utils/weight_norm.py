@@ -12,7 +12,9 @@ parameters, so the optimizer updates them directly.
 from typing import Any, TypeVar
 
 import tensorplay as tp
+from tensorplay import _C
 from tensorplay.functional import _weight_norm, norm_except_dim
+import tensorplay.graph._utils as _graph_state
 from tensorplay.nn.parameter import Parameter, UninitializedParameter
 
 __all__ = ["WeightNorm", "weight_norm", "remove_weight_norm"]
@@ -29,10 +31,19 @@ class WeightNorm:
             dim = -1
         self.name = name
         self.dim = dim
+        self._v_name = name + "_v"
+        self._g_name = name + "_g"
 
     def compute_weight(self, module) -> Any:
-        v = getattr(module, self.name + "_v")
-        g = getattr(module, self.name + "_g")
+        params = module._parameters
+        v = params.get(self._v_name)
+        g = params.get(self._g_name)
+        if v is None:
+            v = getattr(module, self._v_name)
+        if g is None:
+            g = getattr(module, self._g_name)
+        if not _graph_state._TRACE_DEPTH:
+            return _C._weight_norm(v, g, self.dim)
         return _weight_norm(v, g, self.dim)
 
     @staticmethod
@@ -59,10 +70,10 @@ class WeightNorm:
         # lives as a plain attribute so it is never handed to the optimizer.
         del module._parameters[name]
         module.register_parameter(
-            name + "_g",
+            fn._g_name,
             Parameter(norm_except_dim(weight, 2, dim).detach().clone()),
         )
-        module.register_parameter(name + "_v", Parameter(weight.detach().clone()))
+        module.register_parameter(fn._v_name, Parameter(weight.detach().clone()))
         setattr(module, name, fn.compute_weight(module))
         module.register_forward_pre_hook(fn)
         return fn
@@ -70,12 +81,24 @@ class WeightNorm:
     def remove(self, module) -> None:
         weight = self.compute_weight(module)
         delattr(module, self.name)
-        del module._parameters[self.name + "_g"]
-        del module._parameters[self.name + "_v"]
+        del module._parameters[self._g_name]
+        del module._parameters[self._v_name]
         module.register_parameter(self.name, Parameter(weight.detach()))
 
     def __call__(self, module, inputs) -> None:
-        setattr(module, self.name, self.compute_weight(module))
+        w = self.compute_weight(module)
+        name = self.name
+        mdict = module.__dict__
+        if (
+            not _graph_state._TRACE_DEPTH
+            and name in mdict
+            and name not in module._parameters
+            and name not in module._buffers
+            and name not in module._modules
+        ):
+            mdict[name] = w
+        else:
+            setattr(module, name, w)
 
 
 def weight_norm(module: _Module, name: str = "weight", dim: int = 0) -> _Module:

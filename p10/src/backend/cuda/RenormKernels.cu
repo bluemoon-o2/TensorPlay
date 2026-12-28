@@ -1,6 +1,8 @@
 #include "ReduceKernels.cuh"
 #include "CUDALoops.cuh"
 #include "OutWrite.h"
+#include "Half.h"
+#include "BFloat16.h"
 
 namespace tensorplay {
 namespace cuda {
@@ -176,11 +178,390 @@ Tensor renorm_cuda(const Tensor& self, const Scalar& p, int64_t dim,
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// Fused CUDA weight normalization forward & backward kernels
+// ---------------------------------------------------------------------------
+
+constexpr int kWeightNormBlock = 256;
+constexpr int kWeightNormTileW = 16;
+constexpr int kWeightNormTileH = 64;
+
+template <typename acc_t>
+__device__ __forceinline__ acc_t wn_sqrt(acc_t x) {
+    if constexpr (std::is_same_v<acc_t, double>) {
+        return ::sqrt(x);
+    } else {
+        return ::sqrtf(x);
+    }
+}
+
+template <typename acc_t>
+__device__ __forceinline__ void wn_reduce_block_into_lanes(
+        acc_t* smem, acc_t val, int lanes) {
+    const int tid = threadIdx.x + threadIdx.y * blockDim.x;
+    const int block_size = blockDim.x * blockDim.y;
+    if (block_size >= 64) {
+        smem[tid] = val;
+        __syncthreads();
+    }
+    for (int step = (block_size >> 1); step >= 64; step >>= 1) {
+        if (tid < step) {
+            smem[tid] += smem[tid + step];
+        }
+        __syncthreads();
+    }
+    if (tid < 32) {
+        acc_t acc = (block_size >= 64) ? (smem[tid] + smem[tid + 32]) : val;
+        for (int offset = 16; offset >= lanes; offset >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, offset);
+        }
+        if (tid < lanes) {
+            smem[tid] = acc;
+        }
+    }
+    __syncthreads();
+}
+
+template <typename scalar_t, typename acc_t>
+__global__ void weight_norm_fwd_first_dim_kernel(
+        scalar_t* __restrict__ w,
+        acc_t* __restrict__ norms,
+        const scalar_t* __restrict__ v,
+        const scalar_t* __restrict__ g,
+        const int64_t num_rows,
+        const int64_t row_size) {
+    extern __shared__ char smem_raw[];
+    acc_t* smem = reinterpret_cast<acc_t*>(smem_raw);
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+
+    for (int64_t row = blockIdx.x; row < num_rows; row += gridDim.x) {
+        const int64_t base = row * row_size;
+        acc_t sum = acc_t(0);
+        for (int64_t i = tid; i < row_size; i += stride) {
+            const acc_t val = static_cast<acc_t>(v[base + i]);
+            sum += val * val;
+        }
+        wn_reduce_block_into_lanes(smem, sum, 1);
+        const acc_t norm_val = wn_sqrt(smem[0]);
+        if (tid == 0) {
+            norms[row] = norm_val;
+        }
+        const acc_t scale = static_cast<acc_t>(g[row]) / norm_val;
+        for (int64_t i = tid; i < row_size; i += stride) {
+            w[base + i] = static_cast<scalar_t>(static_cast<acc_t>(v[base + i]) * scale);
+        }
+        __syncthreads();
+    }
+}
+
+template <typename scalar_t, typename acc_t>
+__global__ void weight_norm_fwd_last_dim_kernel(
+        scalar_t* __restrict__ w,
+        acc_t* __restrict__ norms,
+        const scalar_t* __restrict__ v,
+        const scalar_t* __restrict__ g,
+        const int64_t fast_dim_size,
+        const int64_t slower_dims_size) {
+    const int64_t fast_idx = static_cast<int64_t>(threadIdx.x) +
+                             static_cast<int64_t>(blockIdx.x) * blockDim.x;
+    extern __shared__ char smem_raw[];
+    acc_t* alloc = reinterpret_cast<acc_t*>(smem_raw);
+    acc_t* smem = alloc;
+    acc_t* scales = alloc + blockDim.x * blockDim.y;
+
+    acc_t sum = acc_t(0);
+    if (fast_idx < fast_dim_size) {
+        for (int64_t r = threadIdx.y; r < slower_dims_size; r += blockDim.y) {
+            const acc_t val = static_cast<acc_t>(v[r * fast_dim_size + fast_idx]);
+            sum += val * val;
+        }
+    }
+    wn_reduce_block_into_lanes(smem, sum, blockDim.x);
+
+    if (threadIdx.y == 0) {
+        if (fast_idx < fast_dim_size) {
+            const acc_t norm_val = wn_sqrt(smem[threadIdx.x]);
+            norms[fast_idx] = norm_val;
+            scales[threadIdx.x] = static_cast<acc_t>(g[fast_idx]) / norm_val;
+        } else {
+            scales[threadIdx.x] = acc_t(0);
+        }
+    }
+    __syncthreads();
+
+    if (fast_idx < fast_dim_size) {
+        const acc_t scale = scales[threadIdx.x];
+        for (int64_t r = threadIdx.y; r < slower_dims_size; r += blockDim.y) {
+            const int64_t idx = r * fast_dim_size + fast_idx;
+            w[idx] = static_cast<scalar_t>(static_cast<acc_t>(v[idx]) * scale);
+        }
+    }
+}
+
+template <typename scalar_t, typename acc_t>
+__global__ void weight_norm_bwd_first_dim_kernel(
+        scalar_t* __restrict__ grad_v,
+        scalar_t* __restrict__ grad_g,
+        const scalar_t* __restrict__ grad_w,
+        const scalar_t* __restrict__ saved_v,
+        const scalar_t* __restrict__ saved_g,
+        const acc_t* __restrict__ saved_norms,
+        const int64_t num_rows,
+        const int64_t row_size) {
+    extern __shared__ char smem_raw[];
+    acc_t* smem = reinterpret_cast<acc_t*>(smem_raw);
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+
+    for (int64_t row = blockIdx.x; row < num_rows; row += gridDim.x) {
+        const int64_t base = row * row_size;
+        acc_t dot = acc_t(0);
+        for (int64_t i = tid; i < row_size; i += stride) {
+            dot += static_cast<acc_t>(grad_w[base + i]) *
+                   static_cast<acc_t>(saved_v[base + i]);
+        }
+        wn_reduce_block_into_lanes(smem, dot, 1);
+        const acc_t total_dot = smem[0];
+        const acc_t rnorm = acc_t(1) / saved_norms[row];
+        const acc_t rnorm3 = rnorm * rnorm * rnorm;
+        if (tid == 0) {
+            grad_g[row] = static_cast<scalar_t>(total_dot * rnorm);
+        }
+        const acc_t g_val = static_cast<acc_t>(saved_g[row]);
+        const acc_t c1 = g_val * rnorm;
+        const acc_t c2 = g_val * rnorm3 * total_dot;
+        for (int64_t i = tid; i < row_size; i += stride) {
+            const acc_t gv = c1 * static_cast<acc_t>(grad_w[base + i]) -
+                             c2 * static_cast<acc_t>(saved_v[base + i]);
+            grad_v[base + i] = static_cast<scalar_t>(gv);
+        }
+        __syncthreads();
+    }
+}
+
+template <typename scalar_t, typename acc_t>
+__global__ void weight_norm_bwd_last_dim_kernel(
+        scalar_t* __restrict__ grad_v,
+        scalar_t* __restrict__ grad_g,
+        const scalar_t* __restrict__ grad_w,
+        const scalar_t* __restrict__ saved_v,
+        const scalar_t* __restrict__ saved_g,
+        const acc_t* __restrict__ saved_norms,
+        const int64_t fast_dim_size,
+        const int64_t slower_dims_size) {
+    const int64_t fast_idx = static_cast<int64_t>(threadIdx.x) +
+                             static_cast<int64_t>(blockIdx.x) * blockDim.x;
+    extern __shared__ char smem_raw[];
+    acc_t* smem = reinterpret_cast<acc_t*>(smem_raw);
+
+    acc_t dot = acc_t(0);
+    if (fast_idx < fast_dim_size) {
+        for (int64_t r = threadIdx.y; r < slower_dims_size; r += blockDim.y) {
+            const int64_t idx = r * fast_dim_size + fast_idx;
+            dot += static_cast<acc_t>(grad_w[idx]) * static_cast<acc_t>(saved_v[idx]);
+        }
+    }
+    wn_reduce_block_into_lanes(smem, dot, blockDim.x);
+
+    if (fast_idx < fast_dim_size) {
+        const acc_t total_dot = smem[threadIdx.x];
+        const acc_t rnorm = acc_t(1) / saved_norms[fast_idx];
+        const acc_t rnorm3 = rnorm * rnorm * rnorm;
+        if (threadIdx.y == 0) {
+            grad_g[fast_idx] = static_cast<scalar_t>(total_dot * rnorm);
+        }
+        const acc_t g_val = static_cast<acc_t>(saved_g[fast_idx]);
+        const acc_t c1 = g_val * rnorm;
+        const acc_t c2 = g_val * rnorm3 * total_dot;
+        for (int64_t r = threadIdx.y; r < slower_dims_size; r += blockDim.y) {
+            const int64_t idx = r * fast_dim_size + fast_idx;
+            const acc_t gv = c1 * static_cast<acc_t>(grad_w[idx]) -
+                             c2 * static_cast<acc_t>(saved_v[idx]);
+            grad_v[idx] = static_cast<scalar_t>(gv);
+        }
+    }
+}
+
+inline bool is_fused_wn_cuda_dtype(DType dt) {
+    return dt == DType::Float32 || dt == DType::Float64 ||
+           dt == DType::Float16 || dt == DType::BFloat16;
+}
+
+inline DType wn_cuda_acc_dtype(DType dt) {
+    return (dt == DType::Float16 || dt == DType::BFloat16) ? DType::Float32 : dt;
+}
+
+std::tuple<Tensor, Tensor> weight_norm_interface_cuda(
+        const Tensor& v_in, const Tensor& g_in, int64_t dim) {
+    TP_CHECK(v_in.device() == g_in.device(),
+             "weight_norm: expected the direction and the magnitude to share a device");
+    const int64_t ndim = v_in.dim();
+    const DType dt = v_in.dtype();
+    if (!is_fused_wn_cuda_dtype(dt) || g_in.dtype() != dt ||
+        (dim != 0 && dim != ndim - 1) ||
+        g_in.numel() != v_in.size(dim)) {
+        // Middle dim or non-standard dtype: compute via composite ops.
+        const int64_t axis = dim % ndim + (dim % ndim < 0 ? ndim : 0);
+        std::vector<int64_t> reduced;
+        for (int64_t d = 0; d < ndim; ++d) {
+            if (d != axis) reduced.push_back(d);
+        }
+        const DType acc_dt = wn_cuda_acc_dtype(dt);
+        const Tensor v_acc = (dt == acc_dt) ? v_in : ops::to(v_in, acc_dt);
+        const Tensor norm_acc = ops::norm(v_acc, reduced, 2.0, true);
+        const Tensor norm_div = (norm_acc.dtype() == g_in.dtype())
+            ? norm_acc : ops::to(norm_acc, g_in.dtype());
+        std::vector<int64_t> bcast(static_cast<size_t>(ndim), 1);
+        bcast[static_cast<size_t>(axis)] = g_in.numel();
+        const Tensor scale = ops::div(ops::reshape(g_in, bcast), norm_div);
+        const Tensor norm_out = ops::reshape(
+            norm_acc, static_cast<std::vector<int64_t>>(g_in.shape()));
+        return {ops::mul(v_in, scale), norm_out};
+    }
+
+    CUDAGuard device_guard(v_in.device());
+    const Tensor v = v_in.is_contiguous() ? v_in : v_in.contiguous();
+    const Tensor g = g_in.is_contiguous() ? g_in : g_in.contiguous();
+    const DType acc_dt = wn_cuda_acc_dtype(dt);
+    Tensor w = Tensor::empty(static_cast<std::vector<int64_t>>(v.shape()), dt, v.device());
+    Tensor norms = Tensor::empty(static_cast<std::vector<int64_t>>(g.shape()), acc_dt, g.device());
+    if (v.numel() == 0) {
+        return {w, norms};
+    }
+
+    cudaStream_t stream = getCurrentCUDAStream(v.device().index()).stream();
+    const bool first_dim = (dim == 0);
+    auto launch = [&](auto scalar_tag, auto acc_tag) {
+        using scalar_t = decltype(scalar_tag);
+        using acc_t = decltype(acc_tag);
+        if (first_dim) {
+            const int64_t num_rows = v.size(0);
+            const int64_t row_size = v.numel() / num_rows;
+            const unsigned grid = static_cast<unsigned>(
+                std::min<int64_t>(num_rows, 65535));
+            weight_norm_fwd_first_dim_kernel<scalar_t, acc_t>
+                <<<grid, kWeightNormBlock, kWeightNormBlock * sizeof(acc_t), stream>>>(
+                    w.data_ptr<scalar_t>(), norms.data_ptr<acc_t>(),
+                    v.data_ptr<scalar_t>(), g.data_ptr<scalar_t>(),
+                    num_rows, row_size);
+        } else {
+            const int64_t fast_dim = v.size(ndim - 1);
+            const int64_t slower_dims = v.numel() / fast_dim;
+            const unsigned grid = static_cast<unsigned>(
+                (fast_dim + kWeightNormTileW - 1) / kWeightNormTileW);
+            const size_t smem_bytes =
+                (kWeightNormTileW * kWeightNormTileH + kWeightNormTileW) * sizeof(acc_t);
+            weight_norm_fwd_last_dim_kernel<scalar_t, acc_t>
+                <<<grid, dim3(kWeightNormTileW, kWeightNormTileH), smem_bytes, stream>>>(
+                    w.data_ptr<scalar_t>(), norms.data_ptr<acc_t>(),
+                    v.data_ptr<scalar_t>(), g.data_ptr<scalar_t>(),
+                    fast_dim, slower_dims);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    };
+    switch (dt) {
+        case DType::Float32: launch(float{}, float{}); break;
+        case DType::Float64: launch(double{}, double{}); break;
+        case DType::Float16: launch(Half{}, float{}); break;
+        case DType::BFloat16: launch(BFloat16{}, float{}); break;
+        default: break;
+    }
+    return {w, norms};
+}
+
+std::tuple<Tensor, Tensor> weight_norm_interface_backward_cuda(
+        const Tensor& grad_w_in, const Tensor& saved_v_in,
+        const Tensor& saved_g_in, const Tensor& saved_norms_in, int64_t dim) {
+    const int64_t ndim = saved_v_in.dim();
+    const DType dt = saved_v_in.dtype();
+    const DType acc_dt = wn_cuda_acc_dtype(dt);
+    if (!is_fused_wn_cuda_dtype(dt) || grad_w_in.dtype() != dt ||
+        saved_g_in.dtype() != dt || saved_norms_in.dtype() != acc_dt ||
+        (dim != 0 && dim != ndim - 1) ||
+        saved_g_in.numel() != saved_v_in.size(dim) ||
+        saved_norms_in.numel() != saved_v_in.size(dim)) {
+        const int64_t axis = dim % ndim + (dim % ndim < 0 ? ndim : 0);
+        std::vector<int64_t> reduced;
+        for (int64_t d = 0; d < ndim; ++d) {
+            if (d != axis) reduced.push_back(d);
+        }
+        std::vector<int64_t> bcast(static_cast<size_t>(ndim), 1);
+        bcast[static_cast<size_t>(axis)] = saved_g_in.numel();
+        const Tensor norm_c = (saved_norms_in.dtype() == saved_g_in.dtype())
+            ? saved_norms_in : ops::to(saved_norms_in, saved_g_in.dtype());
+        const Tensor norm = ops::reshape(norm_c, bcast);
+        const Tensor g = ops::reshape(saved_g_in, bcast);
+        const Tensor vhat = ops::div(saved_v_in, norm);
+        const Tensor proj = ops::sum(ops::mul(grad_w_in, vhat), reduced, true);
+        Tensor grad_v = ops::mul(ops::div(g, norm),
+                                 ops::sub(grad_w_in, ops::mul(vhat, proj)));
+        Tensor grad_g = ops::reshape(
+            proj, static_cast<std::vector<int64_t>>(saved_g_in.shape()));
+        return {grad_v, grad_g};
+    }
+
+    CUDAGuard device_guard(saved_v_in.device());
+    const Tensor grad_w = grad_w_in.is_contiguous() ? grad_w_in : grad_w_in.contiguous();
+    const Tensor saved_v = saved_v_in.is_contiguous() ? saved_v_in : saved_v_in.contiguous();
+    const Tensor saved_g = saved_g_in.is_contiguous() ? saved_g_in : saved_g_in.contiguous();
+    const Tensor saved_norms = saved_norms_in.is_contiguous() ? saved_norms_in : saved_norms_in.contiguous();
+
+    Tensor grad_v = Tensor::empty(static_cast<std::vector<int64_t>>(saved_v.shape()), dt, saved_v.device());
+    Tensor grad_g = Tensor::empty(static_cast<std::vector<int64_t>>(saved_g.shape()), dt, saved_g.device());
+    if (saved_v.numel() == 0) {
+        return {grad_v, grad_g};
+    }
+
+    cudaStream_t stream = getCurrentCUDAStream(saved_v.device().index()).stream();
+    const bool first_dim = (dim == 0);
+    auto launch = [&](auto scalar_tag, auto acc_tag) {
+        using scalar_t = decltype(scalar_tag);
+        using acc_t = decltype(acc_tag);
+        if (first_dim) {
+            const int64_t num_rows = saved_v.size(0);
+            const int64_t row_size = saved_v.numel() / num_rows;
+            const unsigned grid = static_cast<unsigned>(
+                std::min<int64_t>(num_rows, 65535));
+            weight_norm_bwd_first_dim_kernel<scalar_t, acc_t>
+                <<<grid, kWeightNormBlock, kWeightNormBlock * sizeof(acc_t), stream>>>(
+                    grad_v.data_ptr<scalar_t>(), grad_g.data_ptr<scalar_t>(),
+                    grad_w.data_ptr<scalar_t>(), saved_v.data_ptr<scalar_t>(),
+                    saved_g.data_ptr<scalar_t>(), saved_norms.data_ptr<acc_t>(),
+                    num_rows, row_size);
+        } else {
+            const int64_t fast_dim = saved_v.size(ndim - 1);
+            const int64_t slower_dims = saved_v.numel() / fast_dim;
+            const unsigned grid = static_cast<unsigned>(
+                (fast_dim + kWeightNormTileW - 1) / kWeightNormTileW);
+            const size_t smem_bytes =
+                kWeightNormTileW * kWeightNormTileH * sizeof(acc_t);
+            weight_norm_bwd_last_dim_kernel<scalar_t, acc_t>
+                <<<grid, dim3(kWeightNormTileW, kWeightNormTileH), smem_bytes, stream>>>(
+                    grad_v.data_ptr<scalar_t>(), grad_g.data_ptr<scalar_t>(),
+                    grad_w.data_ptr<scalar_t>(), saved_v.data_ptr<scalar_t>(),
+                    saved_g.data_ptr<scalar_t>(), saved_norms.data_ptr<acc_t>(),
+                    fast_dim, slower_dims);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    };
+    switch (dt) {
+        case DType::Float32: launch(float{}, float{}); break;
+        case DType::Float64: launch(double{}, double{}); break;
+        case DType::Float16: launch(Half{}, float{}); break;
+        case DType::BFloat16: launch(BFloat16{}, float{}); break;
+        default: break;
+    }
+    return {grad_v, grad_g};
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(CUDA, RenormKernels) {
     m.impl("renorm", renorm_cuda);
     m.impl("renorm.out", renorm_out_cuda);
+    m.impl("_weight_norm_interface", weight_norm_interface_cuda);
+    m.impl("_weight_norm_interface_backward", weight_norm_interface_backward_cuda);
 }
 
 } // namespace cuda

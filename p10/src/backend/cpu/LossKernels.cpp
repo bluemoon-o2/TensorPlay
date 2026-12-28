@@ -1351,74 +1351,96 @@ std::tuple<Tensor, Tensor> ctc_loss_impl(const Tensor& log_probs,
     const int64_t* tgt = targets.data_ptr<int64_t>();
 
     for (int64_t b = 0; b < N; ++b) {
-        int64_t il = input_lengths[b];
-        int64_t tl = target_lengths[b];
-        if (il < 0 || il > T)
+        if (input_lengths[b] < 0 || input_lengths[b] > T)
             TP_THROW(RuntimeError, "_ctc_loss: input_lengths out of range");
-        if (tl < 0 || tl > S)
+        if (target_lengths[b] < 0 || target_lengths[b] > S)
             TP_THROW(RuntimeError, "_ctc_loss: target_lengths out of range");
-        const int64_t* tb = tgt + b * S;
-        scalar_t* lab = lap + b * T * M;
+    }
 
-        if (il == 0) {
-            scalar_t log_likelihood = (tl == 0) ? static_cast<scalar_t>(0) : neginf;
-            nllp[b] = static_cast<scalar_t>(-log_likelihood);
-            for (int64_t t = 0; t < T; ++t)
-                for (int64_t s = 0; s < M; ++s) lab[t * M + s] = neginf;
-            continue;
-        }
+    parallel::parallel_for(0, N, 1, [&](int64_t b_begin, int64_t b_end) {
+        for (int64_t b = b_begin; b < b_end; ++b) {
+            int64_t il = input_lengths[b];
+            int64_t tl = target_lengths[b];
+            const int64_t* tb = tgt + b * S;
+            scalar_t* lab = lap + b * T * M;
 
-        // first row of eq (6): everything starts from -inf
-        for (int64_t s = 0; s < M; ++s) lab[s] = neginf;
-        const scalar_t* lp0 = lpp + (0 * N + b) * C;
-        lab[0] = lp0[blank];
-        if (tl > 0)
-            lab[1] = lp0[ctc_target_prime(tb, 1, 1, blank)];
+            if (il == 0) {
+                scalar_t log_likelihood = (tl == 0) ? static_cast<scalar_t>(0) : neginf;
+                nllp[b] = static_cast<scalar_t>(-log_likelihood);
+                std::fill_n(lab, static_cast<size_t>(T * M), neginf);
+                continue;
+            }
 
-        // alpha recursion, eqs (6)/(7)
-        for (int64_t t = 1; t < il; ++t) {
-            const scalar_t* lpt = lpp + (t * N + b) * C;
-            const scalar_t* prev = lab + (t - 1) * M;
-            scalar_t* cur = lab + t * M;
-            for (int64_t s = 0; s < M; ++s) cur[s] = neginf;
-            for (int64_t s = 0; s <= 2 * tl && s < M; ++s) {
-                const int64_t current_target_prime =
-                    ctc_target_prime(tb, 1, s, blank);
-                scalar_t la1 = prev[s];
-                scalar_t lamax = la1;
-                scalar_t la2 = neginf, la3 = neginf;
-                if (s > 0) {
-                    la2 = prev[s - 1];
-                    if (la2 > lamax) lamax = la2;
+            // first row of eq (6): everything starts from -inf
+            std::fill_n(lab, static_cast<size_t>(M), neginf);
+            const scalar_t* lp0 = lpp + (0 * N + b) * C;
+            lab[0] = lp0[blank];
+            if (tl > 0)
+                lab[1] = lp0[ctc_target_prime(tb, 1, 1, blank)];
+
+            // alpha recursion, eqs (6)/(7)
+            for (int64_t t = 1; t < il; ++t) {
+                const scalar_t* lpt = lpp + (t * N + b) * C;
+                const scalar_t* prev = lab + (t - 1) * M;
+                scalar_t* cur = lab + t * M;
+                std::fill_n(cur, static_cast<size_t>(M), neginf);
+                const int64_t s_end = std::min<int64_t>(2 * tl, M - 1);
+                for (int64_t s = 0; s <= s_end; ++s) {
+                    const int64_t current_target_prime =
+                        ctc_target_prime(tb, 1, s, blank);
+                    scalar_t la1 = prev[s];
+                    scalar_t lamax = la1;
+                    scalar_t la2 = neginf, la3 = neginf;
+                    if (s > 0) {
+                        la2 = prev[s - 1];
+                        if (la2 > lamax) lamax = la2;
+                    }
+                    if (s > 1 && ctc_target_prime(tb, 1, s - 2, blank) !=
+                                     current_target_prime) {
+                        la3 = prev[s - 2];
+                        if (la3 > lamax) lamax = la3;
+                    }
+                    if (lamax == neginf) {
+                        cur[s] = neginf + lpt[current_target_prime];
+                    } else {
+                        scalar_t sum = (la1 == lamax)
+                            ? static_cast<scalar_t>(1)
+                            : (la1 == neginf ? static_cast<scalar_t>(0)
+                                             : std::exp(la1 - lamax));
+                        if (la2 != neginf) {
+                            sum += (la2 == lamax) ? static_cast<scalar_t>(1)
+                                                  : std::exp(la2 - lamax);
+                        }
+                        if (la3 != neginf) {
+                            sum += (la3 == lamax) ? static_cast<scalar_t>(1)
+                                                  : std::exp(la3 - lamax);
+                        }
+                        scalar_t lse = (sum == static_cast<scalar_t>(1))
+                            ? lamax
+                            : (std::log(sum) + lamax);
+                        cur[s] = lse + lpt[current_target_prime];
+                    }
                 }
-                if (s > 1 && ctc_target_prime(tb, 1, s - 2, blank) !=
-                                 ctc_target_prime(tb, 1, s, blank)) {
-                    la3 = prev[s - 2];
-                    if (la3 > lamax) lamax = la3;
-                }
-                if (lamax == neginf) lamax = 0;  // cannot do neginf - neginf
-                cur[s] = std::log(std::exp(la1 - lamax) + std::exp(la2 - lamax) +
-                                  std::exp(la3 - lamax)) +
-                         lamax + lpt[current_target_prime];
+            }
+            // deterministic -inf for frames beyond each sample's input length
+            if (il < T) {
+                std::fill_n(lab + il * M, static_cast<size_t>((T - il) * M), neginf);
+            }
+
+            // likelihood: sum of the last two alphas, eq (8)
+            if (tl == 0) {
+                nllp[b] = -lab[(il - 1) * M];
+            } else {
+                scalar_t l1 = lab[(il - 1) * M + tl * 2];
+                scalar_t l2 = lab[(il - 1) * M + tl * 2 - 1];
+                scalar_t m = std::max(l1, l2);
+                m = (m == neginf) ? static_cast<scalar_t>(0) : m;
+                scalar_t log_likelihood =
+                    std::log(std::exp(l1 - m) + std::exp(l2 - m)) + m;
+                nllp[b] = -log_likelihood;
             }
         }
-        // deterministic -inf for frames beyond each sample's input length
-        for (int64_t t = il; t < T; ++t)
-            for (int64_t s = 0; s < M; ++s) lab[t * M + s] = neginf;
-
-        // likelihood: sum of the last two alphas, eq (8)
-        if (tl == 0) {
-            nllp[b] = -lab[(il - 1) * M];
-        } else {
-            scalar_t l1 = lab[(il - 1) * M + tl * 2];
-            scalar_t l2 = lab[(il - 1) * M + tl * 2 - 1];
-            scalar_t m = std::max(l1, l2);
-            m = (m == neginf) ? static_cast<scalar_t>(0) : m;
-            scalar_t log_likelihood =
-                std::log(std::exp(l1 - m) + std::exp(l2 - m)) + m;
-            nllp[b] = -log_likelihood;
-        }
-    }
+    });
     return std::make_tuple(neg_log_likelihood, log_alpha);
 }
 
@@ -1443,107 +1465,131 @@ Tensor ctc_loss_backward_impl(const Tensor& grad_out, const Tensor& log_probs,
 
     // eq (16) collection detects untouched entries via that sentinel.
     Tensor grad = Tensor::empty_like(log_probs);
-    scalar_t* gp_init = grad.data_ptr<scalar_t>();
-    std::fill_n(gp_init, static_cast<size_t>(T * N * C), neginf);
     const scalar_t* lpp = log_probs.data_ptr<scalar_t>();
     const scalar_t* lap = log_alpha.data_ptr<scalar_t>();
     const scalar_t* nllp = neg_log_likelihood.data_ptr<scalar_t>();
     const int64_t* tgt = targets.data_ptr<int64_t>();
     const scalar_t* gop = grad_out.data_ptr<scalar_t>();
     scalar_t* gp = grad.data_ptr<scalar_t>();
-    std::vector<scalar_t> beta(M);
+    const bool scalar_grad = (grad_out.numel() == 1);
 
-    for (int64_t b = 0; b < N; ++b) {
-        if (zero_infinity && nllp[b] == std::numeric_limits<scalar_t>::infinity()) {
-            // zeroed loss: zero this batch item's (strided) grad column
-            for (int64_t t = 0; t < T; ++t)
-                for (int64_t c = 0; c < C; ++c) gp[(t * N + b) * C + c] = static_cast<scalar_t>(0);
-            continue;
-        }
-        int64_t il = input_lengths[b];
-        int64_t tl = target_lengths[b];
-        const int64_t* tb = tgt + b * S;
-        const scalar_t* lpb = lpp + b * C;          // frame stride N*C
-        const scalar_t* lab = lap + b * T * M;
-        scalar_t* gb = gp + b * C;
+    parallel::parallel_for(0, N, 1, [&](int64_t b_begin, int64_t b_end) {
+        std::vector<scalar_t> beta(M);
+        for (int64_t b = b_begin; b < b_end; ++b) {
+            scalar_t* gb = gp + b * C;
+            if (zero_infinity && nllp[b] == std::numeric_limits<scalar_t>::infinity()) {
+                for (int64_t t = 0; t < T; ++t)
+                    std::fill_n(gb + (t * N) * C, static_cast<size_t>(C), static_cast<scalar_t>(0));
+                continue;
+            }
+            int64_t il = input_lengths[b];
+            int64_t tl = target_lengths[b];
+            const int64_t* tb = tgt + b * S;
+            const scalar_t* lpb = lpp + b * C;          // frame stride N*C
+            const scalar_t* lab = lap + b * T * M;
 
-        if (il > 0) {
-            // beta initialization at t = input_length - 1
-            for (int64_t s = 0; s < M; ++s) beta[s] = neginf;
-            const scalar_t* lp_last = lpb + ((il - 1) * N) * C;
-            scalar_t* g_last = gb + (il - 1) * N * C;
-            const scalar_t* la_last = lab + (il - 1) * M;
-            beta[2 * tl] = lp_last[blank];
-            g_last[blank] = la_last[2 * tl] + beta[2 * tl];
-            if (tl > 0) {
-                int64_t prime = ctc_target_prime(tb, 1, 2 * tl - 1, blank);
-                beta[2 * tl - 1] = lp_last[prime];
-                // first two states are a blank and a non-blank: no log+ needed
-                g_last[prime] = la_last[2 * tl - 1] + beta[2 * tl - 1];
+            // Initialize active frames to -inf right before use (L1-cache warm)
+            for (int64_t t = 0; t < il; ++t) {
+                std::fill_n(gb + (t * N) * C, static_cast<size_t>(C), neginf);
             }
 
-            // eq (10)/(11) recursion plus eq (16) collection.
-            // beta is a rolling single-row buffer: ascending s keeps
-            // beta[s+1]/beta[s+2] holding the previous-row (t+1) values
-            // until after they are consumed at step s.
-            for (int64_t t = il - 2; t >= 0; --t) {
-                const scalar_t* lpt = lpb + (t * N) * C;
-                const scalar_t* lan = lab + ((t + 1) * M);
-                const scalar_t* lat = lab + (t * M);
-                scalar_t* gt = gb + (t * N) * C;
-                for (int64_t s = 0; s <= 2 * tl; ++s) {
-                    const int64_t current_target_prime =
-                        ctc_target_prime(tb, 1, s, blank);
-                    scalar_t lb1 = beta[s];
-                    scalar_t lbmax = lb1;
-                    scalar_t lb2 = neginf, lb3 = neginf;
-                    if (s < 2 * tl) {
-                        lb2 = beta[s + 1];
-                        if (lb2 > lbmax) lbmax = lb2;
-                    }
-                    if (s < 2 * tl - 1 &&
-                        ctc_target_prime(tb, 1, s + 2, blank) != current_target_prime) {
-                        lb3 = beta[s + 2];
-                        if (lb3 > lbmax) lbmax = lb3;
-                    }
-                    if (lbmax == neginf) lbmax = 0;
-                    beta[s] = std::log(std::exp(lb1 - lbmax) + std::exp(lb2 - lbmax) +
-                                       std::exp(lb3 - lbmax)) +
-                              lbmax + lpt[current_target_prime];
-                    // collected[b, t, target'[s]] "log+=" alpha + beta
-                    scalar_t log_alpha_beta = lat[s] + beta[s];
-                    scalar_t& lcab = gt[current_target_prime];
-                    if (lcab == neginf) {
-                        lcab = log_alpha_beta;
-                    } else {
-                        scalar_t mx = std::max(lcab, log_alpha_beta);
-                        lcab = std::log(std::exp(lcab - mx) +
-                                        std::exp(log_alpha_beta - mx)) + mx;
+            if (il > 0) {
+                // beta initialization at t = input_length - 1
+                std::fill_n(beta.data(), static_cast<size_t>(M), neginf);
+                const scalar_t* lp_last = lpb + ((il - 1) * N) * C;
+                scalar_t* g_last = gb + (il - 1) * N * C;
+                const scalar_t* la_last = lab + (il - 1) * M;
+                beta[2 * tl] = lp_last[blank];
+                g_last[blank] = la_last[2 * tl] + beta[2 * tl];
+                if (tl > 0) {
+                    int64_t prime = ctc_target_prime(tb, 1, 2 * tl - 1, blank);
+                    beta[2 * tl - 1] = lp_last[prime];
+                    // first two states are a blank and a non-blank: no log+ needed
+                    g_last[prime] = la_last[2 * tl - 1] + beta[2 * tl - 1];
+                }
+
+                // eq (10)/(11) recursion plus eq (16) collection.
+                // beta is a rolling single-row buffer: ascending s keeps
+                // beta[s+1]/beta[s+2] holding the previous-row (t+1) values
+                // until after they are consumed at step s.
+                for (int64_t t = il - 2; t >= 0; --t) {
+                    const scalar_t* lpt = lpb + (t * N) * C;
+                    const scalar_t* lat = lab + (t * M);
+                    scalar_t* gt = gb + (t * N) * C;
+                    for (int64_t s = 0; s <= 2 * tl; ++s) {
+                        const int64_t current_target_prime =
+                            ctc_target_prime(tb, 1, s, blank);
+                        scalar_t lb1 = beta[s];
+                        scalar_t lbmax = lb1;
+                        scalar_t lb2 = neginf, lb3 = neginf;
+                        if (s < 2 * tl) {
+                            lb2 = beta[s + 1];
+                            if (lb2 > lbmax) lbmax = lb2;
+                        }
+                        if (s < 2 * tl - 1 &&
+                            ctc_target_prime(tb, 1, s + 2, blank) != current_target_prime) {
+                            lb3 = beta[s + 2];
+                            if (lb3 > lbmax) lbmax = lb3;
+                        }
+                        if (lbmax == neginf) {
+                            beta[s] = neginf + lpt[current_target_prime];
+                        } else {
+                            scalar_t sum = (lb1 == lbmax)
+                                ? static_cast<scalar_t>(1)
+                                : (lb1 == neginf ? static_cast<scalar_t>(0)
+                                                 : std::exp(lb1 - lbmax));
+                            if (lb2 != neginf) {
+                                sum += (lb2 == lbmax) ? static_cast<scalar_t>(1)
+                                                      : std::exp(lb2 - lbmax);
+                            }
+                            if (lb3 != neginf) {
+                                sum += (lb3 == lbmax) ? static_cast<scalar_t>(1)
+                                                      : std::exp(lb3 - lbmax);
+                            }
+                            scalar_t lse = (sum == static_cast<scalar_t>(1))
+                                ? lbmax
+                                : (std::log(sum) + lbmax);
+                            beta[s] = lse + lpt[current_target_prime];
+                        }
+                        // collected[b, t, target'[s]] "log+=" alpha + beta
+                        scalar_t log_alpha_beta = lat[s] + beta[s];
+                        if (log_alpha_beta == neginf) continue;
+                        scalar_t& lcab = gt[current_target_prime];
+                        if (lcab == neginf) {
+                            lcab = log_alpha_beta;
+                        } else {
+                            scalar_t mx = std::max(lcab, log_alpha_beta);
+                            lcab = std::log(std::exp(lcab - mx) +
+                                            std::exp(log_alpha_beta - mx)) + mx;
+                        }
                     }
                 }
             }
-        }
 
-        // wrap up with the remaining items of eq (16); note the dense softmax
-        // training-time log_softmax, so unused labels receive exp(lp) * gr.
-        // A reduced loss hands over one scalar while a caller that separates
-        // each sequence hands over one entry per sequence.  Indexing the
-        // scalar by b walked past its storage, which is where the access
-        // violation showed up once the batch grew.
-        scalar_t gr = grad_out.numel() == 1 ? gop[0] : gop[b];
-        for (int64_t t = 0; t < il; ++t) {
-            const scalar_t* lpt = lpb + (t * N) * C;
-            scalar_t* gt = gb + (t * N) * C;
-            for (int64_t c = 0; c < C; ++c) {
-                scalar_t res = gt[c];
-                scalar_t lpv = lpt[c];
-                gt[c] = (std::exp(lpv) - std::exp(res + nllp[b] - lpv)) * gr;
+            // wrap up with the remaining items of eq (16); note the dense softmax
+            // training-time log_softmax, so unused labels receive exp(lp) * gr.
+            const scalar_t gr = scalar_grad ? gop[0] : gop[b];
+            const scalar_t nll_b = nllp[b];
+            const bool nll_finite = std::isfinite(nll_b);
+            for (int64_t t = 0; t < il; ++t) {
+                const scalar_t* lpt = lpb + (t * N) * C;
+                scalar_t* gt = gb + (t * N) * C;
+                for (int64_t c = 0; c < C; ++c) {
+                    scalar_t res = gt[c];
+                    scalar_t lpv = lpt[c];
+                    if (res == neginf && nll_finite && lpv != neginf) {
+                        gt[c] = std::exp(lpv) * gr;
+                    } else {
+                        gt[c] = (std::exp(lpv) - std::exp(res + nll_b - lpv)) * gr;
+                    }
+                }
+            }
+            // zero the remainder (frames beyond input_length)
+            for (int64_t t = il; t < T; ++t) {
+                std::fill_n(gb + (t * N) * C, static_cast<size_t>(C), static_cast<scalar_t>(0));
             }
         }
-        // zero the remainder (frames beyond input_length)
-        for (int64_t t = il; t < T; ++t)
-            for (int64_t c = 0; c < C; ++c) gb[(t * N) * C + c] = static_cast<scalar_t>(0);
-    }
+    });
     return grad;
 }
 

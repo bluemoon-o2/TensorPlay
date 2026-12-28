@@ -13,6 +13,8 @@
 #include "Exception.h"
 #include "Parallel.h"
 #include "GradMode.h"
+#include "InferenceMode.h"
+#include "TensorImpl.h"
 #include "RNNCpuKernels.h"
 #include "RNNOneDNN.h"
 #include "OneDNNContext.h"
@@ -21,6 +23,7 @@
 #include <vector>
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <unordered_map>
@@ -101,6 +104,69 @@ inline memory::desc bias_view_md(int64_t H) {
                         {4 * H, 4 * H, H, 1});
 }
 
+struct OneDnnTensorTag {
+    weak_intrusive_ptr<TensorImpl> weak_impl;
+    const TensorImpl* raw_impl = nullptr;
+    const void* data_ptr = nullptr;
+    uint32_t version = 0;
+
+    static OneDnnTensorTag from(const Tensor& t) {
+        OneDnnTensorTag tag;
+        if (t.defined()) {
+            tag.weak_impl = weak_intrusive_ptr<TensorImpl>(t.impl());
+            tag.raw_impl = t.unsafeGetTensorImpl().get();
+            tag.data_ptr = t.data_ptr();
+            tag.version = tag.raw_impl->version();
+        }
+        return tag;
+    }
+
+    bool expired() const {
+        return raw_impl != nullptr && weak_impl.expired();
+    }
+
+    bool matches(const Tensor& t) const {
+        if (!t.defined()) return raw_impl == nullptr;
+        if (raw_impl == nullptr || weak_impl.expired()) return false;
+        const TensorImpl* cur = t.unsafeGetTensorImpl().get();
+        return cur == raw_impl && t.data_ptr() == data_ptr &&
+               cur->version() == version;
+    }
+};
+
+struct DirFwd {
+    Tensor src_layer;    // (T,N,F) layer input
+    Tensor dst_layer;    // (T,N,H)
+    Tensor dst_iter;     // (N,H)
+    Tensor dst_iter_c;   // (N,H)
+    memory workspace;    // opaque oneDNN workspace
+};
+
+struct OneDnnLstmFwdCacheEntry {
+    int64_t T = 0, N = 0, F0 = 0, H = 0, L = 0, dirs = 0;
+    bool has_biases = false;
+    bool batch_first = false;
+    OneDnnTensorTag input_tag;
+    std::vector<OneDnnTensorTag> hx_tags;
+    std::vector<OneDnnTensorTag> param_tags;
+    std::vector<std::vector<DirFwd>> fwd;
+};
+
+inline std::mutex& onednn_lstm_fwd_cache_mutex() {
+    static auto* mu = new std::mutex();
+    return *mu;
+}
+
+inline std::deque<OneDnnLstmFwdCacheEntry>& onednn_lstm_fwd_cache() {
+    static auto* cache = new std::deque<OneDnnLstmFwdCacheEntry>();
+    return *cache;
+}
+
+inline std::mutex& onednn_lstm_prim_mutex() {
+    static auto* mu = new std::mutex();
+    return *mu;
+}
+
 struct PrimEntry {
     std::unique_ptr<dnnl::lstm_forward::primitive_desc> pd;
     std::shared_ptr<dnnl::lstm_forward> prim;
@@ -111,6 +177,7 @@ static std::unordered_map<std::vector<int64_t>, PrimEntry, VecKeyHash>* g_lstm_c
 const dnnl::lstm_forward& cached_lstm_prim(
         dnnl::engine& eng, int64_t T, int64_t N, int64_t F, int64_t H,
         bool reverse, bool has_bias, const PrimEntry** out_entry) {
+    std::lock_guard<std::mutex> lk(onednn_lstm_prim_mutex());
     if (!g_lstm_cache)
         g_lstm_cache = new std::unordered_map<std::vector<int64_t>, PrimEntry,
                                               VecKeyHash>();
@@ -183,6 +250,7 @@ static std::unordered_map<std::vector<int64_t>, BwdEntry, VecKeyHash>* g_lstm_bw
 const BwdEntry& cached_lstm_bwd(
         dnnl::engine& eng, int64_t T, int64_t N, int64_t F, int64_t H,
         bool reverse, bool has_bias) {
+    std::lock_guard<std::mutex> lk(onednn_lstm_prim_mutex());
     if (!g_lstm_bwd_cache)
         g_lstm_bwd_cache = new std::unordered_map<std::vector<int64_t>, BwdEntry,
                                                   VecKeyHash>();
@@ -260,7 +328,7 @@ inline Tensor make_lstm_bias(const std::vector<Tensor>& params, int64_t pbase,
 static std::optional<std::tuple<Tensor, Tensor, Tensor>> onednn_lstm_forward(
         const Tensor& input, const std::vector<Tensor>& hx,
         const std::vector<Tensor>& params, bool has_biases, int64_t num_layers,
-        bool bidirectional, bool batch_first) {
+        bool bidirectional, bool batch_first, bool need_workspace) {
     using namespace onednn_lstm_detail;
     if (!input.device().is_cpu() || input.dtype() != DType::Float32) return std::nullopt;
     if (!OneDNNContext::is_available() || !OneDNNContext::is_enabled())
@@ -269,11 +337,11 @@ static std::optional<std::tuple<Tensor, Tensor, Tensor>> onednn_lstm_forward(
 
     Tensor x = batch_first ? input.transpose(0, 1).contiguous()
                            : input.contiguous();
-    const int64_t T = x.size(0), N = x.size(1);
+    const int64_t T = x.size(0), N = x.size(1), F0 = x.size(2);
     const int64_t L = num_layers;
     const int64_t dirs = bidirectional ? 2 : 1;
     const int64_t H = hx[0].size(-1);
-    if (T == 0 || N == 0 || H == 0 || x.size(2) == 0) return std::nullopt;
+    if (T == 0 || N == 0 || H == 0 || F0 == 0) return std::nullopt;
     if (params.size() < static_cast<size_t>(L * dirs * (has_biases ? 4 : 2)))
         return std::nullopt;
 
@@ -286,6 +354,11 @@ static std::optional<std::tuple<Tensor, Tensor, Tensor>> onednn_lstm_forward(
         Tensor cstate = hx[1].contiguous();
         if (cstate.data_ptr() == hstate.data_ptr()) cstate = cstate.clone();
         std::vector<Tensor> hn_rows(L * dirs), cn_rows(L * dirs);
+        std::vector<std::vector<DirFwd>> fwd_saved;
+        if (need_workspace) {
+            fwd_saved.resize(static_cast<size_t>(L),
+                             std::vector<DirFwd>(static_cast<size_t>(dirs)));
+        }
 
         for (int64_t layer = 0; layer < L; ++layer) {
             std::vector<Tensor> dir_outs(dirs);
@@ -298,11 +371,6 @@ static std::optional<std::tuple<Tensor, Tensor, Tensor>> onednn_lstm_forward(
                 Tensor bias = make_lstm_bias(params, pbase, has_biases, H, input.device());
 
                 const bool reverse = (dir == 1);
-                const PrimEntry* entry = nullptr;
-                const auto& prim = cached_lstm_prim(eng, T, N, F, H, reverse,
-                                                    has_biases, &entry);
-                const auto& pd = *entry->pd;
-
                 Tensor hx_l = hstate.select(0, si).contiguous();
                 Tensor cx_l = cstate.select(0, si).contiguous();
 
@@ -310,13 +378,6 @@ static std::optional<std::tuple<Tensor, Tensor, Tensor>> onednn_lstm_forward(
                 auto src_iter_md  = memory::desc({1, 1, N, H}, dt, memory::format_tag::ldnc);
                 auto dst_layer_md = memory::desc({T, N, H}, dt, memory::format_tag::tnc);
                 auto dst_iter_md  = memory::desc({1, 1, N, H}, dt, memory::format_tag::ldnc);
-
-                memory w_layer_mem = prepare_weight(eng, stream, w_ih,
-                    w_layer_view_md(F, H), pd.weights_layer_desc());
-                memory w_iter_mem = prepare_weight(eng, stream, w_hh,
-                    w_iter_view_md(H), pd.weights_iter_desc());
-                memory bias_mem = prepare_weight(eng, stream, bias,
-                    bias_view_md(H), pd.bias_desc());
 
                 Tensor out = Tensor::empty({T, N, H}, DType::Float32, input.device());
                 Tensor hy = Tensor::empty({N, H}, DType::Float32, input.device());
@@ -329,19 +390,64 @@ static std::optional<std::tuple<Tensor, Tensor, Tensor>> onednn_lstm_forward(
                 memory dst_iter_mem(dst_iter_md, eng, hy.data_ptr());
                 memory dst_iter_c_mem(dst_iter_md, eng, cy.data_ptr());
 
-                std::unordered_map<int, memory> args = {
-                    {DNNL_ARG_SRC_LAYER, src_layer_mem},
-                    {DNNL_ARG_SRC_ITER, src_iter_mem},
-                    {DNNL_ARG_SRC_ITER_C, src_iter_c_mem},
-                    {DNNL_ARG_WEIGHTS_LAYER, w_layer_mem},
-                    {DNNL_ARG_WEIGHTS_ITER, w_iter_mem},
-                    {DNNL_ARG_BIAS, bias_mem},
-                    {DNNL_ARG_DST_LAYER, dst_layer_mem},
-                    {DNNL_ARG_DST_ITER, dst_iter_mem},
-                    {DNNL_ARG_DST_ITER_C, dst_iter_c_mem},
-                };
-                prim.execute(stream, args);
-                stream.wait();
+                if (need_workspace) {
+                    const BwdEntry& bentry = cached_lstm_bwd(eng, T, N, F, H,
+                                                             reverse, has_biases);
+                    const auto& fpd = *bentry.fwd_pd;
+                    memory w_layer_mem = prepare_weight(eng, stream, w_ih,
+                        w_layer_view_md(F, H), fpd.weights_layer_desc());
+                    memory w_iter_mem = prepare_weight(eng, stream, w_hh,
+                        w_iter_view_md(H), fpd.weights_iter_desc());
+                    memory bias_mem = prepare_weight(eng, stream, bias,
+                        bias_view_md(H), fpd.bias_desc());
+
+                    DirFwd& df = fwd_saved[static_cast<size_t>(layer)][static_cast<size_t>(dir)];
+                    df.src_layer = x;
+                    df.dst_layer = out;
+                    df.dst_iter = hy;
+                    df.dst_iter_c = cy;
+                    df.workspace = memory(fpd.workspace_desc(), eng);
+
+                    std::unordered_map<int, memory> args = {
+                        {DNNL_ARG_SRC_LAYER, src_layer_mem},
+                        {DNNL_ARG_SRC_ITER, src_iter_mem},
+                        {DNNL_ARG_SRC_ITER_C, src_iter_c_mem},
+                        {DNNL_ARG_WEIGHTS_LAYER, w_layer_mem},
+                        {DNNL_ARG_WEIGHTS_ITER, w_iter_mem},
+                        {DNNL_ARG_BIAS, bias_mem},
+                        {DNNL_ARG_DST_LAYER, dst_layer_mem},
+                        {DNNL_ARG_DST_ITER, dst_iter_mem},
+                        {DNNL_ARG_DST_ITER_C, dst_iter_c_mem},
+                        {DNNL_ARG_WORKSPACE, df.workspace},
+                    };
+                    bentry.fwd_prim->execute(stream, args);
+                    stream.wait();
+                } else {
+                    const PrimEntry* entry = nullptr;
+                    const auto& prim = cached_lstm_prim(eng, T, N, F, H, reverse,
+                                                        has_biases, &entry);
+                    const auto& pd = *entry->pd;
+                    memory w_layer_mem = prepare_weight(eng, stream, w_ih,
+                        w_layer_view_md(F, H), pd.weights_layer_desc());
+                    memory w_iter_mem = prepare_weight(eng, stream, w_hh,
+                        w_iter_view_md(H), pd.weights_iter_desc());
+                    memory bias_mem = prepare_weight(eng, stream, bias,
+                        bias_view_md(H), pd.bias_desc());
+
+                    std::unordered_map<int, memory> args = {
+                        {DNNL_ARG_SRC_LAYER, src_layer_mem},
+                        {DNNL_ARG_SRC_ITER, src_iter_mem},
+                        {DNNL_ARG_SRC_ITER_C, src_iter_c_mem},
+                        {DNNL_ARG_WEIGHTS_LAYER, w_layer_mem},
+                        {DNNL_ARG_WEIGHTS_ITER, w_iter_mem},
+                        {DNNL_ARG_BIAS, bias_mem},
+                        {DNNL_ARG_DST_LAYER, dst_layer_mem},
+                        {DNNL_ARG_DST_ITER, dst_iter_mem},
+                        {DNNL_ARG_DST_ITER_C, dst_iter_c_mem},
+                    };
+                    prim.execute(stream, args);
+                    stream.wait();
+                }
 
                 dir_outs[dir] = out;
                 hn_rows[si] = hy;
@@ -350,6 +456,38 @@ static std::optional<std::tuple<Tensor, Tensor, Tensor>> onednn_lstm_forward(
             x = dirs == 1 ? dir_outs[0]
                           : cat_kernel({dir_outs[0], dir_outs[1]}, 2).contiguous();
         }
+
+        if (need_workspace) {
+            OneDnnLstmFwdCacheEntry ce;
+            ce.T = T; ce.N = N; ce.F0 = F0; ce.H = H; ce.L = L; ce.dirs = dirs;
+            ce.has_biases = has_biases;
+            ce.batch_first = batch_first;
+            ce.input_tag = OneDnnTensorTag::from(input);
+            ce.hx_tags.reserve(hx.size());
+            for (const auto& h : hx) ce.hx_tags.push_back(OneDnnTensorTag::from(h));
+            ce.param_tags.reserve(params.size());
+            for (const auto& p : params) ce.param_tags.push_back(OneDnnTensorTag::from(p));
+            ce.fwd = std::move(fwd_saved);
+            std::vector<OneDnnLstmFwdCacheEntry> evicted;
+            {
+                std::lock_guard<std::mutex> lock(onednn_lstm_fwd_cache_mutex());
+                auto& fc = onednn_lstm_fwd_cache();
+                for (auto it = fc.begin(); it != fc.end();) {
+                    if (it->input_tag.expired()) {
+                        evicted.push_back(std::move(*it));
+                        it = fc.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (fc.size() >= 32) {
+                    evicted.push_back(std::move(fc.front()));
+                    fc.pop_front();
+                }
+                fc.push_back(std::move(ce));
+            }
+        }
+
         Tensor y = batch_first ? x.transpose(0, 1).contiguous() : x;
         Tensor hn_out = stack_kernel(hn_rows, 0);
         Tensor cn_out = stack_kernel(cn_rows, 0);
@@ -406,81 +544,107 @@ onednn_lstm_backward(const Tensor& grad_y_in, const Tensor& grad_hy_in,
         Tensor cstate = hx[1].contiguous();
         if (cstate.data_ptr() == hstate.data_ptr()) cstate = cstate.clone();
 
-        // --- Phase 1: re-run forward_training to capture per-layer inputs,
-        // forward outputs and workspaces. ---
-        struct DirFwd {
-            Tensor src_layer;    // (T,N,F) layer input
-            Tensor dst_layer;    // (T,N,H)
-            Tensor dst_iter;     // (N,H)
-            Tensor dst_iter_c;   // (N,H)
-            memory workspace;    // opaque oneDNN workspace
-        };
-        std::vector<std::vector<DirFwd>> fwd(L, std::vector<DirFwd>(dirs));
-
-        Tensor xcur = x;
-        for (int64_t layer = 0; layer < L; ++layer) {
-            std::vector<Tensor> dir_outs(dirs);
-            for (int64_t dir = 0; dir < dirs; ++dir) {
-                const int64_t si = layer * dirs + dir;
-                const int64_t pbase = si * (2 + (has_biases ? 2 : 0));
-                const Tensor w_ih = params[pbase].contiguous();
-                const Tensor w_hh = params[pbase + 1].contiguous();
-                const int64_t F = xcur.size(2);
-                Tensor bias = make_lstm_bias(params, pbase, has_biases, H, input.device());
-                const bool reverse = (dir == 1);
-
-                const BwdEntry& entry = cached_lstm_bwd(eng, T, N, F, H,
-                                                        reverse, has_biases);
-                const auto& fpd = *entry.fwd_pd;
-
-                Tensor hx_l = hstate.select(0, si).contiguous();
-                Tensor cx_l = cstate.select(0, si).contiguous();
-
-                auto src_layer_md = memory::desc({T, N, F}, dt, memory::format_tag::tnc);
-                auto src_iter_md  = memory::desc({1, 1, N, H}, dt, memory::format_tag::ldnc);
-                auto dst_layer_md = memory::desc({T, N, H}, dt, memory::format_tag::tnc);
-                auto dst_iter_md  = memory::desc({1, 1, N, H}, dt, memory::format_tag::ldnc);
-
-                memory w_layer_mem = prepare_weight(eng, stream, w_ih,
-                    w_layer_view_md(F, H), fpd.weights_layer_desc());
-                memory w_iter_mem = prepare_weight(eng, stream, w_hh,
-                    w_iter_view_md(H), fpd.weights_iter_desc());
-                memory bias_mem = prepare_weight(eng, stream, bias,
-                    bias_view_md(H), fpd.bias_desc());
-
-                DirFwd& df = fwd[layer][dir];
-                df.src_layer = xcur;
-                df.dst_layer = Tensor::empty({T, N, H}, DType::Float32, input.device());
-                df.dst_iter = Tensor::empty({N, H}, DType::Float32, input.device());
-                df.dst_iter_c = Tensor::empty({N, H}, DType::Float32, input.device());
-                df.workspace = memory(fpd.workspace_desc(), eng);
-
-                memory src_layer_mem(src_layer_md, eng, xcur.data_ptr());
-                memory src_iter_mem(src_iter_md, eng, hx_l.data_ptr());
-                memory src_iter_c_mem(src_iter_md, eng, cx_l.data_ptr());
-                memory dst_layer_mem(dst_layer_md, eng, df.dst_layer.data_ptr());
-                memory dst_iter_mem(dst_iter_md, eng, df.dst_iter.data_ptr());
-                memory dst_iter_c_mem(dst_iter_md, eng, df.dst_iter_c.data_ptr());
-
-                std::unordered_map<int, memory> args = {
-                    {DNNL_ARG_SRC_LAYER, src_layer_mem},
-                    {DNNL_ARG_SRC_ITER, src_iter_mem},
-                    {DNNL_ARG_SRC_ITER_C, src_iter_c_mem},
-                    {DNNL_ARG_WEIGHTS_LAYER, w_layer_mem},
-                    {DNNL_ARG_WEIGHTS_ITER, w_iter_mem},
-                    {DNNL_ARG_BIAS, bias_mem},
-                    {DNNL_ARG_DST_LAYER, dst_layer_mem},
-                    {DNNL_ARG_DST_ITER, dst_iter_mem},
-                    {DNNL_ARG_DST_ITER_C, dst_iter_c_mem},
-                    {DNNL_ARG_WORKSPACE, df.workspace},
-                };
-                entry.fwd_prim->execute(stream, args);
-                stream.wait();
-
-                dir_outs[dir] = df.dst_layer;
+        // --- Phase 1: pop cached forward_training outputs/workspaces (LIFO),
+        // falling back to forward replay only on cache miss (e.g. retain_graph). ---
+        const int64_t F0 = x.size(2);
+        std::vector<std::vector<DirFwd>> fwd;
+        bool cache_hit = false;
+        {
+            std::lock_guard<std::mutex> lock(onednn_lstm_fwd_cache_mutex());
+            auto& fc = onednn_lstm_fwd_cache();
+            for (size_t idx = fc.size(); idx-- > 0;) {
+                const auto& e = fc[idx];
+                if (e.T == T && e.N == N && e.F0 == F0 && e.H == H &&
+                    e.L == L && e.dirs == dirs && e.has_biases == has_biases &&
+                    e.batch_first == batch_first &&
+                    e.hx_tags.size() == hx.size() &&
+                    e.param_tags.size() == params.size() &&
+                    e.input_tag.matches(input)) {
+                    bool ok = true;
+                    for (size_t i = 0; i < hx.size() && ok; ++i) {
+                        if (!e.hx_tags[i].matches(hx[i])) ok = false;
+                    }
+                    for (size_t i = 0; i < params.size() && ok; ++i) {
+                        if (!e.param_tags[i].matches(params[i])) ok = false;
+                    }
+                    if (ok) {
+                        fwd = std::move(fc[idx].fwd);
+                        fc.erase(fc.begin() + static_cast<ptrdiff_t>(idx));
+                        cache_hit = true;
+                        break;
+                    }
+                }
             }
-            xcur = dirs == 1 ? dir_outs[0]
-                             : cat_kernel({dir_outs[0], dir_outs[1]}, 2).contiguous();
+        }
+
+        if (!cache_hit) {
+            fwd.resize(static_cast<size_t>(L),
+                       std::vector<DirFwd>(static_cast<size_t>(dirs)));
+            Tensor xcur = x;
+            for (int64_t layer = 0; layer < L; ++layer) {
+                std::vector<Tensor> dir_outs(dirs);
+                for (int64_t dir = 0; dir < dirs; ++dir) {
+                    const int64_t si = layer * dirs + dir;
+                    const int64_t pbase = si * (2 + (has_biases ? 2 : 0));
+                    const Tensor w_ih = params[pbase].contiguous();
+                    const Tensor w_hh = params[pbase + 1].contiguous();
+                    const int64_t F = xcur.size(2);
+                    Tensor bias = make_lstm_bias(params, pbase, has_biases, H, input.device());
+                    const bool reverse = (dir == 1);
+
+                    const BwdEntry& entry = cached_lstm_bwd(eng, T, N, F, H,
+                                                            reverse, has_biases);
+                    const auto& fpd = *entry.fwd_pd;
+
+                    Tensor hx_l = hstate.select(0, si).contiguous();
+                    Tensor cx_l = cstate.select(0, si).contiguous();
+
+                    auto src_layer_md = memory::desc({T, N, F}, dt, memory::format_tag::tnc);
+                    auto src_iter_md  = memory::desc({1, 1, N, H}, dt, memory::format_tag::ldnc);
+                    auto dst_layer_md = memory::desc({T, N, H}, dt, memory::format_tag::tnc);
+                    auto dst_iter_md  = memory::desc({1, 1, N, H}, dt, memory::format_tag::ldnc);
+
+                    memory w_layer_mem = prepare_weight(eng, stream, w_ih,
+                        w_layer_view_md(F, H), fpd.weights_layer_desc());
+                    memory w_iter_mem = prepare_weight(eng, stream, w_hh,
+                        w_iter_view_md(H), fpd.weights_iter_desc());
+                    memory bias_mem = prepare_weight(eng, stream, bias,
+                        bias_view_md(H), fpd.bias_desc());
+
+                    DirFwd& df = fwd[layer][dir];
+                    df.src_layer = xcur;
+                    df.dst_layer = Tensor::empty({T, N, H}, DType::Float32, input.device());
+                    df.dst_iter = Tensor::empty({N, H}, DType::Float32, input.device());
+                    df.dst_iter_c = Tensor::empty({N, H}, DType::Float32, input.device());
+                    df.workspace = memory(fpd.workspace_desc(), eng);
+
+                    memory src_layer_mem(src_layer_md, eng, xcur.data_ptr());
+                    memory src_iter_mem(src_iter_md, eng, hx_l.data_ptr());
+                    memory src_iter_c_mem(src_iter_md, eng, cx_l.data_ptr());
+                    memory dst_layer_mem(dst_layer_md, eng, df.dst_layer.data_ptr());
+                    memory dst_iter_mem(dst_iter_md, eng, df.dst_iter.data_ptr());
+                    memory dst_iter_c_mem(dst_iter_md, eng, df.dst_iter_c.data_ptr());
+
+                    std::unordered_map<int, memory> args = {
+                        {DNNL_ARG_SRC_LAYER, src_layer_mem},
+                        {DNNL_ARG_SRC_ITER, src_iter_mem},
+                        {DNNL_ARG_SRC_ITER_C, src_iter_c_mem},
+                        {DNNL_ARG_WEIGHTS_LAYER, w_layer_mem},
+                        {DNNL_ARG_WEIGHTS_ITER, w_iter_mem},
+                        {DNNL_ARG_BIAS, bias_mem},
+                        {DNNL_ARG_DST_LAYER, dst_layer_mem},
+                        {DNNL_ARG_DST_ITER, dst_iter_mem},
+                        {DNNL_ARG_DST_ITER_C, dst_iter_c_mem},
+                        {DNNL_ARG_WORKSPACE, df.workspace},
+                    };
+                    entry.fwd_prim->execute(stream, args);
+                    stream.wait();
+
+                    dir_outs[dir] = df.dst_layer;
+                }
+                xcur = dirs == 1 ? dir_outs[0]
+                                 : cat_kernel({dir_outs[0], dir_outs[1]}, 2).contiguous();
+            }
         }
 
         // --- Phase 2: fused backward, top layer down. ---
@@ -490,8 +654,7 @@ onednn_lstm_backward(const Tensor& grad_y_in, const Tensor& grad_hy_in,
         Tensor grad_cur = grad_y;
         for (int64_t layer = L - 1; layer >= 0; --layer) {
             const int64_t F = fwd[layer][0].src_layer.size(2);
-            Tensor grad_layer_input = Tensor::zeros({T, N, F}, DType::Float32,
-                                                    input.device());
+            Tensor grad_layer_input;
             for (int64_t dir = dirs - 1; dir >= 0; --dir) {
                 const int64_t si = layer * dirs + dir;
                 const int64_t pbase = si * (2 + (has_biases ? 2 : 0));
@@ -603,7 +766,11 @@ onednn_lstm_backward(const Tensor& grad_y_in, const Tensor& grad_hy_in,
                     grad_params[pbase + 3] = db.clone();
                 }
 
-                grad_layer_input = grad_layer_input.add(diff_src_layer);
+                if (!grad_layer_input.defined()) {
+                    grad_layer_input = std::move(diff_src_layer);
+                } else {
+                    grad_layer_input = grad_layer_input.add(diff_src_layer);
+                }
                 grad_hx_list[si] = diff_src_iter;
                 grad_cx_list[si] = diff_src_iter_c;
             }
@@ -635,6 +802,19 @@ static std::tuple<Tensor, Tensor, Tensor> rnn_impl(
     const std::vector<Tensor>& params, bool has_biases, int64_t num_layers,
     bool bidirectional, bool batch_first,
     double dropout_p, bool training) {
+    bool need_workspace = false;
+    if (GradMode::is_enabled() && !InferenceMode::is_enabled() &&
+        !autograd_dispatch_excluded()) {
+        need_workspace = input.requires_grad();
+        for (const auto& h : hx) {
+            if (need_workspace) break;
+            if (h.defined() && h.requires_grad()) need_workspace = true;
+        }
+        for (const auto& p : params) {
+            if (need_workspace) break;
+            if (p.defined() && p.requires_grad()) need_workspace = true;
+        }
+    }
     RnnForwardNoGrad no_grad_guard;
     // (FullLayer::operator() runs one sequence-wide linear_ih GEMM, then
     // the element kernels widen to fp32 internally (opmath semantics).
@@ -652,7 +832,8 @@ static std::tuple<Tensor, Tensor, Tensor> rnn_impl(
     // falls back to the decomposed loop below when unavailable.
     if (kind == 0 && !(dropout_p != 0 && training && num_layers > 1)) {
         if (auto r = onednn_lstm_forward(input, hx, params, has_biases,
-                                         num_layers, bidirectional, batch_first))
+                                         num_layers, bidirectional, batch_first,
+                                         need_workspace))
             return *r;
     }
 #endif

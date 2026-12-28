@@ -2083,6 +2083,16 @@ struct StdMeanBackward : public Node {
     }
 };
 
+inline std::tuple<Tensor, Tensor> weight_norm_interface_backward_dispatch(
+        const Tensor& grad, const Tensor& v, const Tensor& g,
+        const Tensor& norms, int64_t dim) {
+    const Tensor gc = grad.is_contiguous() ? grad : ops::contiguous(grad);
+    if (GradMode::is_enabled()) {
+        return ops::_weight_norm_differentiable_backward(gc, v, g, norms, dim);
+    }
+    return ops::_weight_norm_interface_backward(gc, v, g, norms, dim);
+}
+
 }
 }
 

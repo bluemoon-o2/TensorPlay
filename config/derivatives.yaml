@@ -2917,3 +2917,10 @@
 # tangent attachment itself happens in the native kernel.
 - name: _make_dual(Tensor(a) primal, Tensor tangent, int level) -> Tensor(a)
   primal: grad
+
+# Fused weight normalization: save the per-slice L2 norms from forward and
+# route to the differentiable backward when building a higher-order graph.
+- name: _weight_norm_interface(Tensor v, Tensor g, int dim=0) -> (Tensor, Tensor)
+  output_differentiability: [True, False]
+  v: std::get<0>(weight_norm_interface_backward_dispatch(grad, v, g, ret1, dim))
+  g: std::get<1>(weight_norm_interface_backward_dispatch(grad, v, g, ret1, dim))

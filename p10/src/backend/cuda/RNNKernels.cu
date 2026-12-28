@@ -19,6 +19,7 @@
 #include <array>
 #include <cstring>
 #include <deque>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 #include "tensorplay/ops/TensorRedispatchGenerated.h"
@@ -802,8 +803,10 @@ struct PackedWeightEntry {
 };
 
 bool copy_param_into_buf(const Tensor& param_in, const ParamGroupLayout& grp,
-                         uint8_t* dst_base, cudaStream_t stream) {
-    Tensor p = param_in.is_contiguous() ? param_in : param_in.contiguous();
+                         uint8_t* dst_base, cudaStream_t stream,
+                         DType compute_dt) {
+    Tensor p = (param_in.dtype() == compute_dt) ? param_in : param_in.to(compute_dt);
+    if (!p.is_contiguous()) p = p.contiguous();
     const size_t total_bytes =
         static_cast<size_t>(p.numel()) * static_cast<size_t>(p.itemsize());
     if (total_bytes != grp.total_bytes) return false;
@@ -847,20 +850,26 @@ bool copy_param_from_buf(const uint8_t* src_base, const ParamGroupLayout& grp,
 std::optional<Tensor> pack_cudnn_weights(
     const CudnnRnnPlan* plan, const RnnPlanKey& key,
     const std::vector<Tensor>& params, bool has_biases,
-    const Device& device, cudaStream_t stream) {
-    static thread_local std::deque<PackedWeightEntry> wcache;
-    for (auto it = wcache.rbegin(); it != wcache.rend(); ++it) {
-        if (it->key == key && it->has_biases == has_biases &&
-            it->param_tags.size() == params.size()) {
-            bool all_match = true;
-            for (size_t i = 0; i < params.size(); ++i) {
-                if (!it->param_tags[i].matches(params[i])) {
-                    all_match = false;
-                    break;
+    const Device& device, cudaStream_t stream, DType compute_dt) {
+    // Heap-allocated process-wide cache so forward and autograd worker threads
+    // share packed weight buffers and teardown never races CUDA driver unload.
+    static auto* wcache_mu = new std::mutex();
+    static auto* wcache = new std::deque<PackedWeightEntry>();
+    {
+        std::lock_guard<std::mutex> lock(*wcache_mu);
+        for (auto it = wcache->rbegin(); it != wcache->rend(); ++it) {
+            if (it->key == key && it->has_biases == has_biases &&
+                it->param_tags.size() == params.size()) {
+                bool all_match = true;
+                for (size_t i = 0; i < params.size(); ++i) {
+                    if (!it->param_tags[i].matches(params[i])) {
+                        all_match = false;
+                        break;
+                    }
                 }
-            }
-            if (all_match) {
-                return it->weight_buf;
+                if (all_match) {
+                    return it->weight_buf;
+                }
             }
         }
     }
@@ -875,19 +884,19 @@ std::optional<Tensor> pack_cudnn_weights(
     for (size_t pl = 0; pl < plan->layers.size(); ++pl) {
         const LayerLayout& ll = plan->layers[pl];
         const size_t base_i = pl * stride;
-        if (!copy_param_into_buf(params[base_i], ll.w_ih, base, stream) ||
-            !copy_param_into_buf(params[base_i + 1], ll.w_hh, base, stream)) {
+        if (!copy_param_into_buf(params[base_i], ll.w_ih, base, stream, compute_dt) ||
+            !copy_param_into_buf(params[base_i + 1], ll.w_hh, base, stream, compute_dt)) {
             return std::nullopt;
         }
         if (has_biases) {
             const Tensor& b_ih = params[base_i + 2];
             const Tensor& b_hh = params[base_i + 3];
             if (b_ih.defined() && b_ih.numel() > 0 &&
-                !copy_param_into_buf(b_ih, ll.b_ih, base, stream)) {
+                !copy_param_into_buf(b_ih, ll.b_ih, base, stream, compute_dt)) {
                 return std::nullopt;
             }
             if (b_hh.defined() && b_hh.numel() > 0 &&
-                !copy_param_into_buf(b_hh, ll.b_hh, base, stream)) {
+                !copy_param_into_buf(b_hh, ll.b_hh, base, stream, compute_dt)) {
                 return std::nullopt;
             }
         }
@@ -899,18 +908,30 @@ std::optional<Tensor> pack_cudnn_weights(
     entry.param_tags.reserve(params.size());
     for (const auto& p : params) entry.param_tags.push_back(TensorTag::from(p));
     entry.weight_buf = weight_buf;
-    for (auto it = wcache.begin(); it != wcache.end();) {
-        bool dead = false;
-        for (const auto& tag : it->param_tags) {
-            if (tag.expired()) {
-                dead = true;
-                break;
+    std::vector<PackedWeightEntry> evicted;
+    {
+        std::lock_guard<std::mutex> lock(*wcache_mu);
+        for (auto it = wcache->begin(); it != wcache->end();) {
+            bool dead = false;
+            for (const auto& tag : it->param_tags) {
+                if (tag.expired()) {
+                    dead = true;
+                    break;
+                }
+            }
+            if (dead) {
+                evicted.push_back(std::move(*it));
+                it = wcache->erase(it);
+            } else {
+                ++it;
             }
         }
-        it = dead ? wcache.erase(it) : std::next(it);
+        if (wcache->size() >= 16) {
+            evicted.push_back(std::move(wcache->front()));
+            wcache->pop_front();
+        }
+        wcache->push_back(std::move(entry));
     }
-    if (wcache.size() >= 16) wcache.pop_front();
-    wcache.push_back(std::move(entry));
     return weight_buf;
 }
 
@@ -980,9 +1001,16 @@ struct CudnnRnnFwdCacheEntry {
     Tensor reserve_space;
 };
 
+std::mutex& cudnn_rnn_fwd_cache_mutex() {
+    static auto* mu = new std::mutex();
+    return *mu;
+}
+
 std::deque<CudnnRnnFwdCacheEntry>& cudnn_rnn_fwd_cache() {
-    static thread_local std::deque<CudnnRnnFwdCacheEntry> cache;
-    return cache;
+    // Shared across forward and autograd device worker threads so backward
+    // reuses forward reserve space instead of replaying cuDNN forward.
+    static auto* cache = new std::deque<CudnnRnnFwdCacheEntry>();
+    return *cache;
 }
 
 inline Tensor to_seq_major(const Tensor& t, bool batch_first, int64_t T,
@@ -1024,8 +1052,16 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> cudnn_rnn_forward_impl(
     const DType dt = input.dtype();
     const Device dev = input.device();
     const int dev_idx = dev.index();
+    // Promote small-H BFloat16 RNNs to Float32 inside cuDNN so cuDNN executes
+    // its fused persistent small-H kernel instead of launching per-timestep
+    // micro-kernels; outputs and gradients are cast back to BFloat16.
+    const bool promote_bf16_to_f32 =
+        (dt == DType::BFloat16) &&
+        (cudnn_preferred_algo(kind, DType::Float32, H, dev_idx) ==
+         CUDNN_RNN_ALGO_PERSIST_STATIC_SMALL_H);
+    const DType compute_dt = promote_bf16_to_f32 ? DType::Float32 : dt;
     cudnnDataType_t data_dt{}, math_prec{};
-    if (!cudnn_rnn_dtypes(dt, dev_idx, data_dt, math_prec)) return std::nullopt;
+    if (!cudnn_rnn_dtypes(compute_dt, dev_idx, data_dt, math_prec)) return std::nullopt;
     for (const auto& h : hx) {
         if (!h.defined() || h.device() != dev || h.dtype() != dt) return std::nullopt;
     }
@@ -1039,7 +1075,7 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> cudnn_rnn_forward_impl(
     const cudaStream_t stream = getCurrentCUDAStream(dev_idx).stream();
     const bool allow_tf32 = tensorplay::globalContext().allowTF32CuDNN();
 
-    const cudnnRNNAlgo_t first_algo = cudnn_preferred_algo(kind, dt, H, dev_idx);
+    const cudnnRNNAlgo_t first_algo = cudnn_preferred_algo(kind, compute_dt, H, dev_idx);
     const cudnnRNNAlgo_t algos[2] = {first_algo, CUDNN_RNN_ALGO_STANDARD};
     const int num_algos = (first_algo == CUDNN_RNN_ALGO_STANDARD) ? 1 : 2;
 
@@ -1048,6 +1084,11 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> cudnn_rnn_forward_impl(
     Tensor cx_c = (kind == 0)
         ? (hx[1].is_contiguous() ? hx[1] : hx[1].contiguous())
         : Tensor();
+    if (compute_dt != dt) {
+        x_seq = x_seq.to(compute_dt);
+        hx_c = hx_c.to(compute_dt);
+        if (cx_c.defined()) cx_c = cx_c.to(compute_dt);
+    }
 
     RnnIoDescs io;
     if (!io.init(data_dt, T, N, F, H, num_layers, dirs, kind == 0)) {
@@ -1059,9 +1100,9 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> cudnn_rnn_forward_impl(
 
     for (int ai = 0; ai < num_algos; ++ai) {
         RnnPlanKey key{dev_idx, kind, F, H, num_layers, bidirectional,
-                       static_cast<int>(dt), allow_tf32,
+                       static_cast<int>(compute_dt), allow_tf32,
                        static_cast<int>(algos[ai])};
-        const CudnnRnnPlan* plan = get_or_build_rnn_plan(handle, key, dev, dt);
+        const CudnnRnnPlan* plan = get_or_build_rnn_plan(handle, key, dev, compute_dt);
         if (!plan) continue;
 
         size_t ws_size = 0;
@@ -1073,14 +1114,14 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> cudnn_rnn_forward_impl(
         }
 
         auto wbuf_opt =
-            pack_cudnn_weights(plan, key, params, has_biases, dev, stream);
+            pack_cudnn_weights(plan, key, params, has_biases, dev, stream, compute_dt);
         if (!wbuf_opt.has_value()) continue;
         Tensor weight_buf = std::move(*wbuf_opt);
 
-        Tensor y_seq = Tensor::empty({T, N, H * dirs}, dt, dev);
-        Tensor hy = Tensor::empty({num_layers * dirs, N, H}, dt, dev);
+        Tensor y_seq = Tensor::empty({T, N, H * dirs}, compute_dt, dev);
+        Tensor hy = Tensor::empty({num_layers * dirs, N, H}, compute_dt, dev);
         Tensor cy = (kind == 0)
-            ? Tensor::empty({num_layers * dirs, N, H}, dt, dev)
+            ? Tensor::empty({num_layers * dirs, N, H}, compute_dt, dev)
             : Tensor();
         Tensor workspace = ws_size > 0
             ? Tensor::empty({static_cast<int64_t>(ws_size)}, DType::UInt8, dev)
@@ -1129,19 +1170,32 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> cudnn_rnn_forward_impl(
             ce.y_seq = y_seq;
             ce.weight_buf = weight_buf;
             ce.reserve_space = reserve;
-            auto& fc = cudnn_rnn_fwd_cache();
-            for (auto it = fc.begin(); it != fc.end();) {
-                if (it->input_tag.expired()) {
-                    it = fc.erase(it);
-                } else {
-                    ++it;
+            std::vector<CudnnRnnFwdCacheEntry> evicted;
+            {
+                std::lock_guard<std::mutex> lock(cudnn_rnn_fwd_cache_mutex());
+                auto& fc = cudnn_rnn_fwd_cache();
+                for (auto it = fc.begin(); it != fc.end();) {
+                    if (it->input_tag.expired()) {
+                        evicted.push_back(std::move(*it));
+                        it = fc.erase(it);
+                    } else {
+                        ++it;
+                    }
                 }
+                if (fc.size() >= 64) {
+                    evicted.push_back(std::move(fc.front()));
+                    fc.pop_front();
+                }
+                fc.push_back(std::move(ce));
             }
-            if (fc.size() >= 64) fc.pop_front();
-            fc.push_back(std::move(ce));
         }
 
-        Tensor y = from_seq_major(y_seq, batch_first, T, N, H * dirs);
+        Tensor y_out = (compute_dt == dt) ? y_seq : y_seq.to(dt);
+        Tensor y = from_seq_major(y_out, batch_first, T, N, H * dirs);
+        if (compute_dt != dt) {
+            hy = hy.to(dt);
+            if (cy.defined()) cy = cy.to(dt);
+        }
         return std::make_tuple(std::move(y), std::move(hy), std::move(cy));
     }
 
@@ -1168,8 +1222,13 @@ cudnn_rnn_backward(int kind, const Tensor& grad_y, const Tensor& grad_hy,
     const DType dt = input.dtype();
     const Device dev = input.device();
     const int dev_idx = dev.index();
+    const bool promote_bf16_to_f32 =
+        (dt == DType::BFloat16) &&
+        (cudnn_preferred_algo(kind, DType::Float32, H, dev_idx) ==
+         CUDNN_RNN_ALGO_PERSIST_STATIC_SMALL_H);
+    const DType compute_dt = promote_bf16_to_f32 ? DType::Float32 : dt;
     cudnnDataType_t data_dt{}, math_prec{};
-    if (!cudnn_rnn_dtypes(dt, dev_idx, data_dt, math_prec)) return std::nullopt;
+    if (!cudnn_rnn_dtypes(compute_dt, dev_idx, data_dt, math_prec)) return std::nullopt;
     for (const auto& h : hx) {
         if (!h.defined() || h.device() != dev || h.dtype() != dt) return std::nullopt;
     }
@@ -1195,6 +1254,14 @@ cudnn_rnn_backward(int kind, const Tensor& grad_y, const Tensor& grad_hy,
     Tensor dcy_c = (kind == 0 && grad_cy.defined() && grad_cy.numel() > 0)
         ? (grad_cy.is_contiguous() ? grad_cy : grad_cy.contiguous())
         : Tensor();
+    if (compute_dt != dt) {
+        x_seq = x_seq.to(compute_dt);
+        dy_seq = dy_seq.to(compute_dt);
+        hx_c = hx_c.to(compute_dt);
+        if (cx_c.defined()) cx_c = cx_c.to(compute_dt);
+        if (dhy_c.defined()) dhy_c = dhy_c.to(compute_dt);
+        if (dcy_c.defined()) dcy_c = dcy_c.to(compute_dt);
+    }
 
     RnnIoDescs io;
     if (!io.init(data_dt, T, N, F, H, num_layers, dirs, kind == 0)) {
@@ -1207,7 +1274,9 @@ cudnn_rnn_backward(int kind, const Tensor& grad_y, const Tensor& grad_hy,
     Tensor reserve_space;
     const CudnnRnnPlan* plan = nullptr;
     RnnPlanKey matched_key{};
+    bool cache_hit = false;
     {
+        std::lock_guard<std::mutex> lock(cudnn_rnn_fwd_cache_mutex());
         auto& fc = cudnn_rnn_fwd_cache();
         for (size_t idx = fc.size(); idx-- > 0;) {
             const auto& e = fc[idx];
@@ -1215,7 +1284,7 @@ cudnn_rnn_backward(int kind, const Tensor& grad_y, const Tensor& grad_hy,
                 e.key.input_size == F && e.key.hidden_size == H &&
                 e.key.num_layers == num_layers &&
                 e.key.bidirectional == bidirectional &&
-                e.key.dtype == static_cast<int>(dt) &&
+                e.key.dtype == static_cast<int>(compute_dt) &&
                 e.key.allow_tf32 == allow_tf32 &&
                 e.has_biases == has_biases && e.batch_first == batch_first &&
                 e.T == T && e.N == N && e.hx_tags.size() == hx.size() &&
@@ -1234,11 +1303,14 @@ cudnn_rnn_backward(int kind, const Tensor& grad_y, const Tensor& grad_hy,
                     weight_buf = std::move(fc[idx].weight_buf);
                     reserve_space = std::move(fc[idx].reserve_space);
                     fc.erase(fc.begin() + static_cast<ptrdiff_t>(idx));
-                    plan = get_or_build_rnn_plan(handle, matched_key, dev, dt);
+                    cache_hit = true;
                     break;
                 }
             }
         }
+    }
+    if (cache_hit) {
+        plan = get_or_build_rnn_plan(handle, matched_key, dev, compute_dt);
     }
 
     size_t ws_size = 0;
@@ -1247,15 +1319,15 @@ cudnn_rnn_backward(int kind, const Tensor& grad_y, const Tensor& grad_hy,
         // Cache miss (e.g. retain_graph=True second backward): replay forward
         // training in cuDNN once to materialize (y_seq, reserve_space).
         const cudnnRNNAlgo_t first_algo =
-            cudnn_preferred_algo(kind, dt, H, dev_idx);
+            cudnn_preferred_algo(kind, compute_dt, H, dev_idx);
         const cudnnRNNAlgo_t algos[2] = {first_algo, CUDNN_RNN_ALGO_STANDARD};
         const int num_algos = (first_algo == CUDNN_RNN_ALGO_STANDARD) ? 1 : 2;
         bool replayed = false;
         for (int ai = 0; ai < num_algos; ++ai) {
             RnnPlanKey key{dev_idx, kind, F, H, num_layers, bidirectional,
-                           static_cast<int>(dt), allow_tf32,
+                           static_cast<int>(compute_dt), allow_tf32,
                            static_cast<int>(algos[ai])};
-            const CudnnRnnPlan* cand = get_or_build_rnn_plan(handle, key, dev, dt);
+            const CudnnRnnPlan* cand = get_or_build_rnn_plan(handle, key, dev, compute_dt);
             if (!cand) continue;
             if (cudnnGetRNNTempSpaceSizes(
                     handle, cand->rnn_desc, CUDNN_FWD_MODE_TRAINING,
@@ -1263,12 +1335,12 @@ cudnn_rnn_backward(int kind, const Tensor& grad_y, const Tensor& grad_hy,
                 continue;
             }
             auto wbuf_opt =
-                pack_cudnn_weights(cand, key, params, has_biases, dev, stream);
+                pack_cudnn_weights(cand, key, params, has_biases, dev, stream, compute_dt);
             if (!wbuf_opt.has_value()) continue;
-            Tensor y_tmp = Tensor::empty({T, N, H * dirs}, dt, dev);
-            Tensor hy_tmp = Tensor::empty({num_layers * dirs, N, H}, dt, dev);
+            Tensor y_tmp = Tensor::empty({T, N, H * dirs}, compute_dt, dev);
+            Tensor hy_tmp = Tensor::empty({num_layers * dirs, N, H}, compute_dt, dev);
             Tensor cy_tmp = (kind == 0)
-                ? Tensor::empty({num_layers * dirs, N, H}, dt, dev)
+                ? Tensor::empty({num_layers * dirs, N, H}, compute_dt, dev)
                 : Tensor();
             Tensor ws_tmp = ws_size > 0
                 ? Tensor::empty({static_cast<int64_t>(ws_size)}, DType::UInt8, dev)
@@ -1311,10 +1383,10 @@ cudnn_rnn_backward(int kind, const Tensor& grad_y, const Tensor& grad_hy,
     Tensor workspace = ws_size > 0
         ? Tensor::empty({static_cast<int64_t>(ws_size)}, DType::UInt8, dev)
         : Tensor();
-    Tensor dx_seq = Tensor::empty({T, N, F}, dt, dev);
-    Tensor dhx = Tensor::empty({num_layers * dirs, N, H}, dt, dev);
+    Tensor dx_seq = Tensor::empty({T, N, F}, compute_dt, dev);
+    Tensor dhx = Tensor::empty({num_layers * dirs, N, H}, compute_dt, dev);
     Tensor dcx = (kind == 0)
-        ? Tensor::empty({num_layers * dirs, N, H}, dt, dev)
+        ? Tensor::empty({num_layers * dirs, N, H}, compute_dt, dev)
         : Tensor();
 
     if (cudnnRNNBackwardData_v8(
@@ -1378,23 +1450,31 @@ cudnn_rnn_backward(int kind, const Tensor& grad_y, const Tensor& grad_hy,
         const LayerLayout& ll = plan->layers[pl];
         const size_t base_i = pl * pstride;
         grad_params[base_i] = Tensor::empty(
-            static_cast<std::vector<int64_t>>(params[base_i].shape()), dt, dev);
+            static_cast<std::vector<int64_t>>(params[base_i].shape()), compute_dt, dev);
         grad_params[base_i + 1] = Tensor::empty(
-            static_cast<std::vector<int64_t>>(params[base_i + 1].shape()), dt, dev);
+            static_cast<std::vector<int64_t>>(params[base_i + 1].shape()), compute_dt, dev);
         if (!copy_param_from_buf(dw_base, ll.w_ih, grad_params[base_i], stream) ||
             !copy_param_from_buf(dw_base, ll.w_hh, grad_params[base_i + 1], stream)) {
             return std::nullopt;
         }
         if (has_biases) {
             grad_params[base_i + 2] = Tensor::empty(
-                static_cast<std::vector<int64_t>>(params[base_i + 2].shape()), dt, dev);
+                static_cast<std::vector<int64_t>>(params[base_i + 2].shape()), compute_dt, dev);
             grad_params[base_i + 3] = Tensor::empty(
-                static_cast<std::vector<int64_t>>(params[base_i + 3].shape()), dt, dev);
+                static_cast<std::vector<int64_t>>(params[base_i + 3].shape()), compute_dt, dev);
             if (!copy_param_from_buf(dw_base, ll.b_ih, grad_params[base_i + 2], stream) ||
                 !copy_param_from_buf(dw_base, ll.b_hh, grad_params[base_i + 3], stream)) {
                 return std::nullopt;
             }
         }
+    }
+    if (compute_dt != dt) {
+        for (auto& gp : grad_params) {
+            if (gp.defined()) gp = gp.to(dt);
+        }
+        dx_seq = dx_seq.to(dt);
+        dhx = dhx.to(dt);
+        if (dcx.defined()) dcx = dcx.to(dt);
     }
 
     Tensor grad_input = from_seq_major(dx_seq, batch_first, T, N, F);

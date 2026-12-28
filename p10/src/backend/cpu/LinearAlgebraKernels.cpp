@@ -932,6 +932,135 @@ static void mm_into_impl(const Tensor& self_p, const Tensor& mat2_p,
         return;
 #endif
     }
+
+#if defined(USE_MKL) || defined(USE_BLAS)
+    if ((self_p.dtype() == DType::ComplexFloat && mat2_p.dtype() == DType::ComplexFloat) ||
+        (self_p.dtype() == DType::ComplexDouble && mat2_p.dtype() == DType::ComplexDouble)) {
+        const bool is_c64 = (self_p.dtype() == DType::ComplexFloat);
+        auto prepare_complex_2d = [&](const Tensor& t, int64_t rows, int64_t cols,
+                                      Tensor& holder, const void*& ptr_out,
+                                      CBLAS_TRANSPOSE& op_out, int64_t& ld_out) {
+            const bool is_conj = t.is_conj();
+            const bool is_neg = t.unsafeGetTensorImpl()->storage().is_negated();
+            if (!is_conj) {
+                if (t.stride(1) == 1 && t.stride(0) >= std::max<int64_t>(1, cols)) {
+                    holder = t;
+                    ptr_out = is_neg ? holder.data_ptr()
+                                     : holder.unsafeGetTensorImpl()->raw_data_ptr();
+                    op_out = CblasNoTrans;
+                    ld_out = t.stride(0);
+                    return;
+                }
+                if (t.stride(0) == 1 && t.stride(1) >= std::max<int64_t>(1, rows)) {
+                    holder = t;
+                    ptr_out = is_neg ? holder.data_ptr()
+                                     : holder.unsafeGetTensorImpl()->raw_data_ptr();
+                    op_out = CblasTrans;
+                    ld_out = t.stride(1);
+                    return;
+                }
+                holder = detail::contiguous_clone(t);
+                ptr_out = holder.data_ptr();
+                op_out = CblasNoTrans;
+                ld_out = cols;
+                return;
+            }
+            // Conjugated operand: use CblasConjTrans directly on raw bytes when
+            // transposed (zero-copy for adjoint views), else pack+conjugate in
+            // one pass without materializing the entire underlying storage.
+            if (!is_neg && t.stride(0) == 1 && t.stride(1) >= std::max<int64_t>(1, rows)) {
+                holder = t;
+                ptr_out = holder.unsafeGetTensorImpl()->raw_data_ptr();
+                op_out = CblasConjTrans;
+                ld_out = t.stride(1);
+                return;
+            }
+            Tensor packed = Tensor::empty({rows, cols}, t.dtype(), t.device());
+            const int64_t s0 = t.stride(0);
+            const int64_t s1 = t.stride(1);
+            if (is_c64) {
+                const auto* src = is_neg
+                    ? t.data_ptr<complex<float>>()
+                    : static_cast<const complex<float>*>(t.unsafeGetTensorImpl()->raw_data_ptr());
+                auto* dst = packed.data_ptr<complex<float>>();
+                const bool apply_conj = !is_neg;  // data_ptr() already resolved conj if is_neg
+                for (int64_t r = 0; r < rows; ++r) {
+                    const auto* src_row = src + r * s0;
+                    auto* dst_row = dst + r * cols;
+                    for (int64_t c = 0; c < cols; ++c) {
+                        const auto v = src_row[c * s1];
+                        dst_row[c] = apply_conj ? complex<float>(v.real(), -v.imag()) : v;
+                    }
+                }
+            } else {
+                const auto* src = is_neg
+                    ? t.data_ptr<complex<double>>()
+                    : static_cast<const complex<double>*>(t.unsafeGetTensorImpl()->raw_data_ptr());
+                auto* dst = packed.data_ptr<complex<double>>();
+                const bool apply_conj = !is_neg;
+                for (int64_t r = 0; r < rows; ++r) {
+                    const auto* src_row = src + r * s0;
+                    auto* dst_row = dst + r * cols;
+                    for (int64_t c = 0; c < cols; ++c) {
+                        const auto v = src_row[c * s1];
+                        dst_row[c] = apply_conj ? complex<double>(v.real(), -v.imag()) : v;
+                    }
+                }
+            }
+            holder = std::move(packed);
+            ptr_out = holder.data_ptr();
+            op_out = CblasNoTrans;
+            ld_out = cols;
+        };
+
+        Tensor a_holder, b_holder;
+        const void* a_ptr = nullptr;
+        const void* b_ptr = nullptr;
+        CBLAS_TRANSPOSE TA = CblasNoTrans;
+        CBLAS_TRANSPOSE TB = CblasNoTrans;
+        int64_t lda = 0, ldb = 0;
+        prepare_complex_2d(self_p, M, K, a_holder, a_ptr, TA, lda);
+        prepare_complex_2d(mat2_p, K, N, b_holder, b_ptr, TB, ldb);
+
+        const int64_t ldc = (result.stride(1) == 1 && result.stride(0) >= std::max<int64_t>(1, N))
+                                ? result.stride(0)
+                                : N;
+        Tensor c_buf = (result.stride(1) == 1 && result.stride(0) >= std::max<int64_t>(1, N))
+                           ? result
+                           : Tensor::empty({M, N}, self_p.dtype(), result.device());
+        if (is_c64) {
+            static_assert(sizeof(complex<float>) == 2 * sizeof(float), "complex<float> layout");
+            const complex<float> alpha_c(1.0f, 0.0f);
+            const complex<float> beta_c(0.0f, 0.0f);
+#ifdef USE_MKL
+            cblas_cgemm(CblasRowMajor, TA, TB, M, N, K,
+                        &alpha_c, a_ptr, lda, b_ptr, ldb,
+                        &beta_c, c_buf.data_ptr<complex<float>>(), ldc);
+#else
+            cblas_cgemm(CblasRowMajor, TA, TB, (int)M, (int)N, (int)K,
+                        &alpha_c, a_ptr, (int)lda, b_ptr, (int)ldb,
+                        &beta_c, c_buf.data_ptr<complex<float>>(), (int)ldc);
+#endif
+        } else {
+            static_assert(sizeof(complex<double>) == 2 * sizeof(double), "complex<double> layout");
+            const complex<double> alpha_z(1.0, 0.0);
+            const complex<double> beta_z(0.0, 0.0);
+#ifdef USE_MKL
+            cblas_zgemm(CblasRowMajor, TA, TB, M, N, K,
+                        &alpha_z, a_ptr, lda, b_ptr, ldb,
+                        &beta_z, c_buf.data_ptr<complex<double>>(), ldc);
+#else
+            cblas_zgemm(CblasRowMajor, TA, TB, (int)M, (int)N, (int)K,
+                        &alpha_z, a_ptr, (int)lda, b_ptr, (int)ldb,
+                        &beta_z, c_buf.data_ptr<complex<double>>(), (int)ldc);
+#endif
+        }
+        if (c_buf.data_ptr() != result.data_ptr()) {
+            result.copy_(c_buf);
+        }
+        return;
+    }
+#endif
     gemm_strided_dispatch(self_p, mat2_p, result, M, N, K);
 }
 
@@ -1277,14 +1406,18 @@ Tensor matmul_batched_2d(
         batch_size *= size;
     }
 
+    if (M == 0 || N == 0) {
+        return result;
+    }
     if (K == 0) {
         return result.fill_(Scalar(0));
     }
 
-    // Fast path for FP32/FP64 batched matmul using flat batch stride math:
-    // avoids per-slice Tensor::select/vector allocations and avoids oneDNN JIT
-    // setup on tiny matrices (e.g. 2x3/3x3 batched projections) or broadcast batches.
-    if (self.dtype() == DType::Float32 || self.dtype() == DType::Float64) {
+    // Fast path for FP32/FP64/Complex64/Complex128 batched matmul using flat
+    // batch stride math: avoids per-slice Tensor::select/vector allocations and
+    // dispatches directly to MKL batched GEMM (sgemm/dgemm/cgemm/zgemm_batch).
+    if (self.dtype() == DType::Float32 || self.dtype() == DType::Float64 ||
+        self.dtype() == DType::ComplexFloat || self.dtype() == DType::ComplexDouble) {
         const int64_t nb = static_cast<int64_t>(batch_shape.size());
         const int64_t self_pad = nb - static_cast<int64_t>(self_batch_shape.size());
         const int64_t other_pad = nb - static_cast<int64_t>(other_batch_shape.size());
@@ -1306,9 +1439,10 @@ Tensor matmul_batched_2d(
         const int64_t sb1 = o_strides[static_cast<size_t>(other.dim() - 1)];
         const int64_t sc_batch = M * N;
 
-        // Direct register-friendly kernel for tiny matrices (e.g. 2x2, 2x3, 3x3, 4x4):
+        // Direct register-friendly kernel for tiny real matrices (e.g. 2x2, 3x3, 4x4):
         // avoids BLAS/oneDNN call overhead completely.
-        if (M <= 8 && N <= 8 && K <= 8) {
+        if ((self.dtype() == DType::Float32 || self.dtype() == DType::Float64) &&
+            M <= 8 && N <= 8 && K <= 8) {
             auto run_tiny = [&](auto tag) {
                 using T = typename decltype(tag)::type;
                 const T* a_base = self.data_ptr<T>();
@@ -1354,56 +1488,194 @@ Tensor matmul_batched_2d(
         }
 
 #ifdef USE_MKL
-        const bool a_blas_ok =
-            (sa1 == 1 && sa0 >= std::max<int64_t>(1, K)) ||
-            (sa0 == 1 && sa1 >= std::max<int64_t>(1, M));
-        const bool b_blas_ok =
-            (sb1 == 1 && sb0 >= std::max<int64_t>(1, N)) ||
-            (sb0 == 1 && sb1 >= std::max<int64_t>(1, K));
         const auto mkl_fits = [](int64_t v) {
             return v >= static_cast<int64_t>(std::numeric_limits<MKL_INT>::min()) &&
                    v <= static_cast<int64_t>(std::numeric_limits<MKL_INT>::max());
         };
-        if (a_blas_ok && b_blas_ok &&
-            mkl_fits(batch_size) && mkl_fits(M) && mkl_fits(N) && mkl_fits(K)) {
-            const bool transA = !(sa1 == 1 && sa0 >= std::max<int64_t>(1, K));
-            const bool transB = !(sb1 == 1 && sb0 >= std::max<int64_t>(1, N));
-            const int64_t lda = transA ? sa1 : sa0;
-            const int64_t ldb = transB ? sb1 : sb0;
-            if (mkl_fits(lda) && mkl_fits(ldb)) {
-                auto run_mkl_batch = [&](auto tag) {
-                    using T = typename decltype(tag)::type;
-                    const T* a_base = self.data_ptr<T>();
-                    const T* b_base = other.data_ptr<T>();
-                    T* c_base = result.data_ptr<T>();
+        if (mkl_fits(batch_size) && mkl_fits(M) && mkl_fits(N) && mkl_fits(K)) {
+            auto run_mkl_batch = [&](auto tag) {
+                using T = typename decltype(tag)::type;
+                constexpr bool is_cplx =
+                    std::is_same_v<T, complex<float>> || std::is_same_v<T, complex<double>>;
+
+                // Pack a non-BLAS-strided or unconjugatable batched operand ONCE
+                // over its own (unbroadcast) batch shape, applying conjugation
+                // inline without materializing the entire underlying storage.
+                auto pack_operand = [&](const Tensor& src,
+                                        const std::vector<int64_t>& src_bshape,
+                                        int64_t rows, int64_t cols) -> Tensor {
+                    std::vector<int64_t> out_shape = src_bshape;
+                    out_shape.push_back(rows);
+                    out_shape.push_back(cols);
+                    Tensor packed = Tensor::empty(out_shape, src.dtype(), src.device());
+                    int64_t src_bcount = 1;
+                    for (int64_t sz : src_bshape) src_bcount *= sz;
+                    if (src_bcount == 0 || rows == 0 || cols == 0) return packed;
+
+                    const auto strides = src.strides();
+                    const int64_t src_nb = static_cast<int64_t>(src_bshape.size());
+                    const int64_t sr = strides[static_cast<size_t>(src.dim() - 2)];
+                    const int64_t sc = strides[static_cast<size_t>(src.dim() - 1)];
+                    const bool is_neg = src.unsafeGetTensorImpl()->storage().is_negated();
+                    const bool apply_conj = is_cplx && src.is_conj() && !is_neg;
+                    const T* src_base = is_neg
+                        ? src.data_ptr<T>()
+                        : static_cast<const T*>(src.unsafeGetTensorImpl()->raw_data_ptr());
+                    T* dst_base = packed.data_ptr<T>();
+                    const int64_t plane = rows * cols;
+                    const int64_t total = src_bcount * plane;
+
+                    auto copy_slice = [&](int64_t bidx) {
+                        int64_t src_off = 0;
+                        if (src_nb == 1) {
+                            src_off = bidx * strides[0];
+                        } else if (src_nb > 1) {
+                            int64_t rem = bidx;
+                            for (int64_t d = src_nb - 1; d >= 0; --d) {
+                                const int64_t sz = src_bshape[static_cast<size_t>(d)];
+                                const int64_t idx = rem % sz;
+                                rem /= sz;
+                                src_off += idx * strides[static_cast<size_t>(d)];
+                            }
+                        }
+                        const T* sp = src_base + src_off;
+                        T* dp = dst_base + bidx * plane;
+                        for (int64_t r = 0; r < rows; ++r) {
+                            const T* srow = sp + r * sr;
+                            T* drow = dp + r * cols;
+                            if constexpr (is_cplx) {
+                                if (apply_conj) {
+                                    for (int64_t c = 0; c < cols; ++c) {
+                                        const T v = srow[c * sc];
+                                        drow[c] = T(v.real(), -v.imag());
+                                    }
+                                    continue;
+                                }
+                            }
+                            for (int64_t c = 0; c < cols; ++c) {
+                                drow[c] = srow[c * sc];
+                            }
+                        }
+                    };
+
+                    if (total >= 8192 && src_bcount > 1) {
+                        const int64_t grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, plane));
+                        parallel::parallel_for(0, src_bcount, grain,
+                            [&](int64_t begin, int64_t end) {
+                                for (int64_t bi = begin; bi < end; ++bi) copy_slice(bi);
+                            });
+                    } else {
+                        for (int64_t bi = 0; bi < src_bcount; ++bi) copy_slice(bi);
+                    }
+                    return packed;
+                };
+
+                auto prepare_operand = [&](const Tensor& src,
+                                           const std::vector<int64_t>& src_bshape,
+                                           int64_t pad,
+                                           int64_t rows, int64_t cols,
+                                           int64_t s_r, int64_t s_c,
+                                           std::vector<int64_t>& b_strides_out,
+                                           Tensor& holder_out,
+                                           const T*& base_out,
+                                           CBLAS_TRANSPOSE& op_out,
+                                           int64_t& ld_out) -> bool {
+                    const bool is_neg = src.unsafeGetTensorImpl()->storage().is_negated();
+                    const bool is_conj = is_cplx && src.is_conj();
+                    bool direct = false;
+                    if (!is_conj) {
+                        if (s_c == 1 && s_r >= std::max<int64_t>(1, cols) && mkl_fits(s_r)) {
+                            op_out = CblasNoTrans;
+                            ld_out = s_r;
+                            direct = true;
+                        } else if (s_r == 1 && s_c >= std::max<int64_t>(1, rows) && mkl_fits(s_c)) {
+                            op_out = CblasTrans;
+                            ld_out = s_c;
+                            direct = true;
+                        }
+                    } else if (!is_neg && s_r == 1 && s_c >= std::max<int64_t>(1, rows) && mkl_fits(s_c)) {
+                        op_out = CblasConjTrans;
+                        ld_out = s_c;
+                        direct = true;
+                    }
+                    if (direct) {
+                        holder_out = src;
+                        base_out = is_neg
+                            ? holder_out.data_ptr<T>()
+                            : static_cast<const T*>(holder_out.unsafeGetTensorImpl()->raw_data_ptr());
+                        return true;
+                    }
+                    holder_out = pack_operand(src, src_bshape, rows, cols);
+                    base_out = holder_out.data_ptr<T>();
+                    op_out = CblasNoTrans;
+                    ld_out = cols;
+                    const auto p_strides = holder_out.strides();
+                    b_strides_out.assign(static_cast<size_t>(nb), 0);
+                    for (int64_t d = 0; d < nb; ++d) {
+                        if (d >= pad && src_bshape[static_cast<size_t>(d - pad)] != 1) {
+                            b_strides_out[static_cast<size_t>(d)] =
+                                p_strides[static_cast<size_t>(d - pad)];
+                        }
+                    }
+                    return mkl_fits(ld_out);
+                };
+
+                Tensor a_holder, b_holder;
+                const T* a_base = nullptr;
+                const T* b_base = nullptr;
+                CBLAS_TRANSPOSE TA = CblasNoTrans;
+                CBLAS_TRANSPOSE TB = CblasNoTrans;
+                int64_t lda = 0, ldb = 0;
+                if (!prepare_operand(self, self_batch_shape, self_pad, M, K, sa0, sa1,
+                                     sb_strides, a_holder, a_base, TA, lda) ||
+                    !prepare_operand(other, other_batch_shape, other_pad, K, N, sb0, sb1,
+                                     ob_strides, b_holder, b_base, TB, ldb)) {
+                    return false;
+                }
+
+                T* c_base = result.data_ptr<T>();
+                const MKL_INT m_mkl = static_cast<MKL_INT>(M);
+                const MKL_INT n_mkl = static_cast<MKL_INT>(N);
+                const MKL_INT k_mkl = static_cast<MKL_INT>(K);
+                const MKL_INT lda_mkl = static_cast<MKL_INT>(lda);
+                const MKL_INT ldb_mkl = static_cast<MKL_INT>(ldb);
+                const MKL_INT ldc_mkl = static_cast<MKL_INT>(N);
+                const MKL_INT group_count = 1;
+                const MKL_INT group_size = static_cast<MKL_INT>(batch_size);
+
+                auto fill_ptrs = [&](auto& a_ptrs, auto& b_ptrs, auto& c_ptrs) {
+                    if (nb == 1) {
+                        const int64_t s_a = sb_strides[0];
+                        const int64_t s_b = ob_strides[0];
+                        for (int64_t linear = 0; linear < batch_size; ++linear) {
+                            a_ptrs[static_cast<size_t>(linear)] = a_base + linear * s_a;
+                            b_ptrs[static_cast<size_t>(linear)] = b_base + linear * s_b;
+                            c_ptrs[static_cast<size_t>(linear)] = c_base + linear * sc_batch;
+                        }
+                    } else {
+                        for (int64_t linear = 0; linear < batch_size; ++linear) {
+                            int64_t rem = linear;
+                            int64_t a_off = 0, b_off = 0;
+                            for (int64_t d = nb - 1; d >= 0; --d) {
+                                const int64_t sz = batch_shape[static_cast<size_t>(d)];
+                                const int64_t idx = rem % sz;
+                                rem /= sz;
+                                a_off += idx * sb_strides[static_cast<size_t>(d)];
+                                b_off += idx * ob_strides[static_cast<size_t>(d)];
+                            }
+                            a_ptrs[static_cast<size_t>(linear)] = a_base + a_off;
+                            b_ptrs[static_cast<size_t>(linear)] = b_base + b_off;
+                            c_ptrs[static_cast<size_t>(linear)] = c_base + linear * sc_batch;
+                        }
+                    }
+                };
+
+                if constexpr (!is_cplx) {
                     std::vector<const T*> a_ptrs(static_cast<size_t>(batch_size));
                     std::vector<const T*> b_ptrs(static_cast<size_t>(batch_size));
                     std::vector<T*> c_ptrs(static_cast<size_t>(batch_size));
-                    for (int64_t linear = 0; linear < batch_size; ++linear) {
-                        int64_t rem = linear;
-                        int64_t a_off = 0, b_off = 0;
-                        for (int64_t d = nb - 1; d >= 0; --d) {
-                            const int64_t sz = batch_shape[static_cast<size_t>(d)];
-                            const int64_t idx = rem % sz;
-                            rem /= sz;
-                            a_off += idx * sb_strides[static_cast<size_t>(d)];
-                            b_off += idx * ob_strides[static_cast<size_t>(d)];
-                        }
-                        a_ptrs[static_cast<size_t>(linear)] = a_base + a_off;
-                        b_ptrs[static_cast<size_t>(linear)] = b_base + b_off;
-                        c_ptrs[static_cast<size_t>(linear)] = c_base + linear * sc_batch;
-                    }
-                    const CBLAS_TRANSPOSE TA = transA ? CblasTrans : CblasNoTrans;
-                    const CBLAS_TRANSPOSE TB = transB ? CblasTrans : CblasNoTrans;
-                    const MKL_INT m_mkl = static_cast<MKL_INT>(M);
-                    const MKL_INT n_mkl = static_cast<MKL_INT>(N);
-                    const MKL_INT k_mkl = static_cast<MKL_INT>(K);
-                    const MKL_INT lda_mkl = static_cast<MKL_INT>(lda);
-                    const MKL_INT ldb_mkl = static_cast<MKL_INT>(ldb);
-                    const MKL_INT ldc_mkl = static_cast<MKL_INT>(N);
+                    fill_ptrs(a_ptrs, b_ptrs, c_ptrs);
                     const T alpha_t = T(1), beta_t = T(0);
-                    const MKL_INT group_count = 1;
-                    const MKL_INT group_size = static_cast<MKL_INT>(batch_size);
                     if constexpr (std::is_same_v<T, float>) {
                         cblas_sgemm_batch(CblasRowMajor, &TA, &TB, &m_mkl, &n_mkl, &k_mkl,
                                           &alpha_t, a_ptrs.data(), &lda_mkl,
@@ -1415,13 +1687,37 @@ Tensor matmul_batched_2d(
                                           b_ptrs.data(), &ldb_mkl, &beta_t,
                                           c_ptrs.data(), &ldc_mkl, group_count, &group_size);
                     }
-                };
-                struct F32Tag { using type = float; };
-                struct F64Tag { using type = double; };
-                if (self.dtype() == DType::Float32) run_mkl_batch(F32Tag{});
-                else run_mkl_batch(F64Tag{});
-                return result;
-            }
+                } else {
+                    std::vector<const void*> a_ptrs(static_cast<size_t>(batch_size));
+                    std::vector<const void*> b_ptrs(static_cast<size_t>(batch_size));
+                    std::vector<void*> c_ptrs(static_cast<size_t>(batch_size));
+                    fill_ptrs(a_ptrs, b_ptrs, c_ptrs);
+                    if constexpr (std::is_same_v<T, complex<float>>) {
+                        const complex<float> alpha_c(1.0f, 0.0f), beta_c(0.0f, 0.0f);
+                        cblas_cgemm_batch(CblasRowMajor, &TA, &TB, &m_mkl, &n_mkl, &k_mkl,
+                                          &alpha_c, a_ptrs.data(), &lda_mkl,
+                                          b_ptrs.data(), &ldb_mkl, &beta_c,
+                                          c_ptrs.data(), &ldc_mkl, group_count, &group_size);
+                    } else {
+                        const complex<double> alpha_z(1.0, 0.0), beta_z(0.0, 0.0);
+                        cblas_zgemm_batch(CblasRowMajor, &TA, &TB, &m_mkl, &n_mkl, &k_mkl,
+                                          &alpha_z, a_ptrs.data(), &lda_mkl,
+                                          b_ptrs.data(), &ldb_mkl, &beta_z,
+                                          c_ptrs.data(), &ldc_mkl, group_count, &group_size);
+                    }
+                }
+                return true;
+            };
+            struct F32Tag { using type = float; };
+            struct F64Tag { using type = double; };
+            struct C64Tag { using type = complex<float>; };
+            struct C128Tag { using type = complex<double>; };
+            bool done = false;
+            if (self.dtype() == DType::Float32) done = run_mkl_batch(F32Tag{});
+            else if (self.dtype() == DType::Float64) done = run_mkl_batch(F64Tag{});
+            else if (self.dtype() == DType::ComplexFloat) done = run_mkl_batch(C64Tag{});
+            else done = run_mkl_batch(C128Tag{});
+            if (done) return result;
         }
 #endif
     }
@@ -1857,15 +2153,20 @@ Tensor bmm_kernel(const Tensor& self, const Tensor& batch2) {
     // -- keep the array library's batched call.  A fat stack is one primitive
     // for the blocked engine, which spreads the whole batch across the thread
     // pool instead of paying call setup slice by slice in sequence.
-    if ((self.dtype() == DType::Float32 || self.dtype() == DType::Float64) &&
+    if ((self.dtype() == DType::Float32 || self.dtype() == DType::Float64 ||
+         self.dtype() == DType::ComplexFloat || self.dtype() == DType::ComplexDouble) &&
         (M == 1 || N == 1 || K == 1) &&
         batch_items_contiguous_or_transposed(self) &&
         batch_items_contiguous_or_transposed(batch2)) {
         Tensor result = Tensor::empty({B, M, N}, self.dtype(), self.device());
         if (self.dtype() == DType::Float32) {
             bgemm_batch<float>(self, batch2, result, 1.0, 0.0);
-        } else {
+        } else if (self.dtype() == DType::Float64) {
             bgemm_batch<double>(self, batch2, result, 1.0, 0.0);
+        } else if (self.dtype() == DType::ComplexFloat) {
+            bgemm_batch<complex<float>>(self, batch2, result, 1.0, 0.0);
+        } else {
+            bgemm_batch<complex<double>>(self, batch2, result, 1.0, 0.0);
         }
         return result;
     }
@@ -1922,14 +2223,6 @@ void bgemm_batch(const Tensor& batch1, const Tensor& batch2, Tensor& result,
         mkl_int_fits(B) && mkl_int_fits(M) && mkl_int_fits(N) &&
         mkl_int_fits(K) && mkl_int_fits(lda) && mkl_int_fits(ldb) &&
         mkl_int_fits(sr[1])) {
-        std::vector<const T*> a_ptrs(static_cast<size_t>(B));
-        std::vector<const T*> b_ptrs(static_cast<size_t>(B));
-        std::vector<T*> c_ptrs(static_cast<size_t>(B));
-        for (int64_t bi = 0; bi < B; ++bi) {
-            a_ptrs[static_cast<size_t>(bi)] = A + bi * s1[0];
-            b_ptrs[static_cast<size_t>(bi)] = Bp + bi * s2[0];
-            c_ptrs[static_cast<size_t>(bi)] = C + bi * sr[0];
-        }
         const CBLAS_TRANSPOSE TA = trans_a ? CblasTrans : CblasNoTrans;
         const CBLAS_TRANSPOSE TB = trans_b ? CblasTrans : CblasNoTrans;
         const MKL_INT m = static_cast<MKL_INT>(M);
@@ -1940,16 +2233,46 @@ void bgemm_batch(const Tensor& batch1, const Tensor& batch2, Tensor& result,
         const MKL_INT ldc_mkl = static_cast<MKL_INT>(sr[1]);
         const MKL_INT group_count = 1;
         const MKL_INT group_size = static_cast<MKL_INT>(B);
-        if constexpr (std::is_same_v<T, float>) {
-            cblas_sgemm_batch(
-                CblasRowMajor, &TA, &TB, &m, &n, &k, &alpha_t,
-                a_ptrs.data(), &lda_mkl, b_ptrs.data(), &ldb_mkl,
-                &beta_t, c_ptrs.data(), &ldc_mkl, group_count, &group_size);
+        if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>) {
+            std::vector<const T*> a_ptrs(static_cast<size_t>(B));
+            std::vector<const T*> b_ptrs(static_cast<size_t>(B));
+            std::vector<T*> c_ptrs(static_cast<size_t>(B));
+            for (int64_t bi = 0; bi < B; ++bi) {
+                a_ptrs[static_cast<size_t>(bi)] = A + bi * s1[0];
+                b_ptrs[static_cast<size_t>(bi)] = Bp + bi * s2[0];
+                c_ptrs[static_cast<size_t>(bi)] = C + bi * sr[0];
+            }
+            if constexpr (std::is_same_v<T, float>) {
+                cblas_sgemm_batch(
+                    CblasRowMajor, &TA, &TB, &m, &n, &k, &alpha_t,
+                    a_ptrs.data(), &lda_mkl, b_ptrs.data(), &ldb_mkl,
+                    &beta_t, c_ptrs.data(), &ldc_mkl, group_count, &group_size);
+            } else {
+                cblas_dgemm_batch(
+                    CblasRowMajor, &TA, &TB, &m, &n, &k, &alpha_t,
+                    a_ptrs.data(), &lda_mkl, b_ptrs.data(), &ldb_mkl,
+                    &beta_t, c_ptrs.data(), &ldc_mkl, group_count, &group_size);
+            }
         } else {
-            cblas_dgemm_batch(
-                CblasRowMajor, &TA, &TB, &m, &n, &k, &alpha_t,
-                a_ptrs.data(), &lda_mkl, b_ptrs.data(), &ldb_mkl,
-                &beta_t, c_ptrs.data(), &ldc_mkl, group_count, &group_size);
+            std::vector<const void*> a_ptrs(static_cast<size_t>(B));
+            std::vector<const void*> b_ptrs(static_cast<size_t>(B));
+            std::vector<void*> c_ptrs(static_cast<size_t>(B));
+            for (int64_t bi = 0; bi < B; ++bi) {
+                a_ptrs[static_cast<size_t>(bi)] = A + bi * s1[0];
+                b_ptrs[static_cast<size_t>(bi)] = Bp + bi * s2[0];
+                c_ptrs[static_cast<size_t>(bi)] = C + bi * sr[0];
+            }
+            if constexpr (std::is_same_v<T, complex<float>>) {
+                cblas_cgemm_batch(
+                    CblasRowMajor, &TA, &TB, &m, &n, &k, &alpha_t,
+                    a_ptrs.data(), &lda_mkl, b_ptrs.data(), &ldb_mkl,
+                    &beta_t, c_ptrs.data(), &ldc_mkl, group_count, &group_size);
+            } else {
+                cblas_zgemm_batch(
+                    CblasRowMajor, &TA, &TB, &m, &n, &k, &alpha_t,
+                    a_ptrs.data(), &lda_mkl, b_ptrs.data(), &ldb_mkl,
+                    &beta_t, c_ptrs.data(), &ldc_mkl, group_count, &group_size);
+            }
         }
         return;
     }
@@ -1968,10 +2291,18 @@ void bgemm_batch(const Tensor& batch1, const Tensor& batch2, Tensor& result,
             cblas_sgemm(CblasRowMajor, TA, TB, (int)M, (int)N, (int)K,
                         alpha_t, A + a_off, (int)lda, Bp + b_off, (int)ldb,
                         beta_i, C + bi * sr[0], (int)ldc);
-        } else {
+        } else if constexpr (std::is_same_v<T, double>) {
             cblas_dgemm(CblasRowMajor, TA, TB, (int)M, (int)N, (int)K,
                         alpha_t, A + a_off, (int)lda, Bp + b_off, (int)ldb,
                         beta_i, C + bi * sr[0], (int)ldc);
+        } else if constexpr (std::is_same_v<T, complex<float>>) {
+            cblas_cgemm(CblasRowMajor, TA, TB, (int)M, (int)N, (int)K,
+                        &alpha_t, A + a_off, (int)lda, Bp + b_off, (int)ldb,
+                        &beta_i, C + bi * sr[0], (int)ldc);
+        } else {
+            cblas_zgemm(CblasRowMajor, TA, TB, (int)M, (int)N, (int)K,
+                        &alpha_t, A + a_off, (int)lda, Bp + b_off, (int)ldb,
+                        &beta_i, C + bi * sr[0], (int)ldc);
         }
 #else
         (void)alpha_t; (void)beta_t;

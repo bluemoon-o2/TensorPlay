@@ -3157,6 +3157,199 @@ static void apply_fused_relu_inplace(Tensor& out) {
     });
 }
 
+// Direct SIMD-vectorized CPU depthwise Conv2d forward/backward kernels for
+// Float32 contiguous NCHW (groups == C_in == C_out > 1). Each (n, c) plane is
+// independent, avoiding oneDNN layout reorders, im2col staging buffers, and
+// single-threaded small-weight reductions.
+static void depthwise_conv2d_forward_f32(
+        const float* in_ptr, const float* w_ptr, const float* bias_ptr,
+        float* out_ptr, int64_t N, int64_t C, int64_t H_in, int64_t W_in,
+        int64_t kH, int64_t kW, int64_t H_out, int64_t W_out,
+        int64_t sH, int64_t sW, int64_t pH_top, int64_t pW_left,
+        int64_t dH, int64_t dW, bool fused_relu) {
+    const int64_t in_plane = H_in * W_in;
+    const int64_t out_plane = H_out * W_out;
+    const int64_t k_plane = kH * kW;
+    const bool unit_w = (sW == 1 && dW == 1);
+    parallel_for(0, N * C, 1, [&](int64_t begin, int64_t end) {
+        for (int64_t nc = begin; nc < end; ++nc) {
+            const int64_t c = nc % C;
+            const float* in_nc = in_ptr + nc * in_plane;
+            const float* w_c = w_ptr + c * k_plane;
+            float* out_nc = out_ptr + nc * out_plane;
+            const float bval = bias_ptr ? bias_ptr[c] : 0.0f;
+            if (bval == 0.0f) {
+                std::memset(out_nc, 0, static_cast<size_t>(out_plane) * sizeof(float));
+            } else {
+                std::fill(out_nc, out_nc + out_plane, bval);
+            }
+            for (int64_t oh = 0; oh < H_out; ++oh) {
+                float* out_row = out_nc + oh * W_out;
+                const int64_t ih_base = oh * sH - pH_top;
+                for (int64_t kh = 0; kh < kH; ++kh) {
+                    const int64_t ih = ih_base + kh * dH;
+                    if (ih < 0 || ih >= H_in) continue;
+                    const float* in_row = in_nc + ih * W_in;
+                    const float* w_row = w_c + kh * kW;
+                    if (unit_w) {
+                        for (int64_t kw = 0; kw < kW; ++kw) {
+                            const float wv = w_row[kw];
+                            const int64_t iw_off = kw - pW_left;
+                            const int64_t ow_start = std::max<int64_t>(0, -iw_off);
+                            const int64_t ow_end = std::min<int64_t>(W_out, W_in - iw_off);
+                            const float* src = in_row + iw_off;
+                            #if defined(_OPENMP) && !(defined(_MSC_VER) && !defined(__clang__))
+                            #pragma omp simd
+                            #endif
+                            for (int64_t ow = ow_start; ow < ow_end; ++ow) {
+                                out_row[ow] += wv * src[ow];
+                            }
+                        }
+                    } else {
+                        for (int64_t kw = 0; kw < kW; ++kw) {
+                            const float wv = w_row[kw];
+                            const int64_t iw_base = kw * dW - pW_left;
+                            for (int64_t ow = 0; ow < W_out; ++ow) {
+                                const int64_t iw = ow * sW + iw_base;
+                                if (iw >= 0 && iw < W_in) {
+                                    out_row[ow] += wv * in_row[iw];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (fused_relu) {
+                #if defined(_OPENMP) && !(defined(_MSC_VER) && !defined(__clang__))
+                #pragma omp simd
+                #endif
+                for (int64_t i = 0; i < out_plane; ++i) {
+                    out_nc[i] = std::max(0.0f, out_nc[i]);
+                }
+            }
+        }
+    });
+}
+
+static void depthwise_conv2d_grad_input_f32(
+        const float* go_ptr, const float* w_ptr, float* gi_ptr,
+        int64_t N, int64_t C, int64_t H_in, int64_t W_in,
+        int64_t kH, int64_t kW, int64_t H_out, int64_t W_out,
+        int64_t sH, int64_t sW, int64_t pH, int64_t pW,
+        int64_t dH, int64_t dW) {
+    const int64_t in_plane = H_in * W_in;
+    const int64_t out_plane = H_out * W_out;
+    const int64_t k_plane = kH * kW;
+    const bool unit_w = (sW == 1 && dW == 1);
+    parallel_for(0, N * C, 1, [&](int64_t begin, int64_t end) {
+        for (int64_t nc = begin; nc < end; ++nc) {
+            const int64_t c = nc % C;
+            const float* go_nc = go_ptr + nc * out_plane;
+            const float* w_c = w_ptr + c * k_plane;
+            float* gi_nc = gi_ptr + nc * in_plane;
+            std::memset(gi_nc, 0, static_cast<size_t>(in_plane) * sizeof(float));
+            for (int64_t oh = 0; oh < H_out; ++oh) {
+                const float* go_row = go_nc + oh * W_out;
+                const int64_t ih_base = oh * sH - pH;
+                for (int64_t kh = 0; kh < kH; ++kh) {
+                    const int64_t ih = ih_base + kh * dH;
+                    if (ih < 0 || ih >= H_in) continue;
+                    float* gi_row = gi_nc + ih * W_in;
+                    const float* w_row = w_c + kh * kW;
+                    if (unit_w) {
+                        for (int64_t kw = 0; kw < kW; ++kw) {
+                            const float wv = w_row[kw];
+                            const int64_t iw_off = kw - pW;
+                            const int64_t ow_start = std::max<int64_t>(0, -iw_off);
+                            const int64_t ow_end = std::min<int64_t>(W_out, W_in - iw_off);
+                            float* dst = gi_row + iw_off;
+                            #if defined(_OPENMP) && !(defined(_MSC_VER) && !defined(__clang__))
+                            #pragma omp simd
+                            #endif
+                            for (int64_t ow = ow_start; ow < ow_end; ++ow) {
+                                dst[ow] += wv * go_row[ow];
+                            }
+                        }
+                    } else {
+                        for (int64_t kw = 0; kw < kW; ++kw) {
+                            const float wv = w_row[kw];
+                            const int64_t iw_base = kw * dW - pW;
+                            for (int64_t ow = 0; ow < W_out; ++ow) {
+                                const int64_t iw = ow * sW + iw_base;
+                                if (iw >= 0 && iw < W_in) {
+                                    gi_row[iw] += wv * go_row[ow];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+static void depthwise_conv2d_grad_weight_f32(
+        const float* go_ptr, const float* in_ptr, float* gw_ptr,
+        int64_t N, int64_t C, int64_t H_in, int64_t W_in,
+        int64_t kH, int64_t kW, int64_t H_out, int64_t W_out,
+        int64_t sH, int64_t sW, int64_t pH, int64_t pW,
+        int64_t dH, int64_t dW) {
+    const int64_t in_plane = H_in * W_in;
+    const int64_t out_plane = H_out * W_out;
+    const int64_t k_plane = kH * kW;
+    const bool unit_w = (sW == 1 && dW == 1);
+    parallel_for(0, C, 1, [&](int64_t begin, int64_t end) {
+        std::vector<float> gw_local(static_cast<size_t>(k_plane));
+        for (int64_t c = begin; c < end; ++c) {
+            std::fill(gw_local.begin(), gw_local.end(), 0.0f);
+            for (int64_t n = 0; n < N; ++n) {
+                const float* go_nc = go_ptr + (n * C + c) * out_plane;
+                const float* in_nc = in_ptr + (n * C + c) * in_plane;
+                for (int64_t oh = 0; oh < H_out; ++oh) {
+                    const float* go_row = go_nc + oh * W_out;
+                    const int64_t ih_base = oh * sH - pH;
+                    for (int64_t kh = 0; kh < kH; ++kh) {
+                        const int64_t ih = ih_base + kh * dH;
+                        if (ih < 0 || ih >= H_in) continue;
+                        const float* in_row = in_nc + ih * W_in;
+                        float* gw_row = gw_local.data() + kh * kW;
+                        if (unit_w) {
+                            for (int64_t kw = 0; kw < kW; ++kw) {
+                                const int64_t iw_off = kw - pW;
+                                const int64_t ow_start = std::max<int64_t>(0, -iw_off);
+                                const int64_t ow_end = std::min<int64_t>(W_out, W_in - iw_off);
+                                const float* src = in_row + iw_off;
+                                float acc = 0.0f;
+                                #if defined(_OPENMP) && !(defined(_MSC_VER) && !defined(__clang__))
+                                #pragma omp simd reduction(+:acc)
+                                #endif
+                                for (int64_t ow = ow_start; ow < ow_end; ++ow) {
+                                    acc += go_row[ow] * src[ow];
+                                }
+                                gw_row[kw] += acc;
+                            }
+                        } else {
+                            for (int64_t kw = 0; kw < kW; ++kw) {
+                                const int64_t iw_base = kw * dW - pW;
+                                float acc = 0.0f;
+                                for (int64_t ow = 0; ow < W_out; ++ow) {
+                                    const int64_t iw = ow * sW + iw_base;
+                                    if (iw >= 0 && iw < W_in) {
+                                        acc += go_row[ow] * in_row[iw];
+                                    }
+                                }
+                                gw_row[kw] += acc;
+                            }
+                        }
+                    }
+                }
+            }
+            std::memcpy(gw_ptr + c * k_plane, gw_local.data(),
+                        static_cast<size_t>(k_plane) * sizeof(float));
+        }
+    });
+}
+
 static Tensor conv2d_cpu_impl(const Tensor& input_arg, const Tensor& weight_arg, const Tensor& bias_arg, const std::vector<int64_t>& stride_arg, const std::vector<int64_t>& padding_arg, const std::vector<int64_t>& dilation_arg, int64_t groups, bool fused_relu) {
     const bool use_cl = conv2d_use_channels_last(input_arg, weight_arg);
     Tensor input = contiguous_in(input_arg, use_cl);
@@ -3219,6 +3412,19 @@ static Tensor conv2d_cpu_impl(const Tensor& input_arg, const Tensor& weight_arg,
     }
 
     const std::vector<int64_t> out_sizes{N, C_out, H_out, W_out};
+    // Direct SIMD depthwise fast path for contiguous NCHW Float32.
+    if (!use_cl && !input.unsafeGetTensorImpl()->has_onednn_md() &&
+        input.dtype() == DType::Float32 && groups > 1 &&
+        groups == C_in && C_out == C_in) {
+        Tensor out_dw = Tensor::empty(out_sizes, input.dtype(), input.device());
+        const float* b_ptr = (bias.defined() && bias.numel() > 0) ? bias.data_ptr<float>() : nullptr;
+        depthwise_conv2d_forward_f32(
+            input.data_ptr<float>(), weight.data_ptr<float>(), b_ptr,
+            out_dw.data_ptr<float>(), N, C_in, H_in, W_in,
+            kH, kW, H_out, W_out, sH, sW, pH_top, pW_left, dH, dW, fused_relu);
+        return out_dw;
+    }
+
     // The accelerated paths honor a channels-last request; the buffer only
     // stays in that layout when such a path actually claims the call.
     Tensor out = use_cl ? empty_channels_last(out_sizes, input.dtype(), input.device())
@@ -4618,6 +4824,17 @@ Tensor conv2d_grad_input_cpu(const Tensor& grad_output, const Tensor& input, con
          return grad_input;
     }
 
+    if (!use_cl && !input.unsafeGetTensorImpl()->has_onednn_md() &&
+        input.dtype() == DType::Float32 && groups > 1 &&
+        groups == C_in && C_out == C_in) {
+        Tensor weight_c = weight.is_contiguous() ? weight : weight.contiguous();
+        depthwise_conv2d_grad_input_f32(
+            grad_output_contig.data_ptr<float>(), weight_c.data_ptr<float>(),
+            grad_input.data_ptr<float>(), N, C_in, H_in, W_in,
+            kH, kW, H_out, W_out, sH, sW, pH, pW, dH, dW);
+        return grad_input;
+    }
+
     #ifdef USE_ONEDNN
     if (conv2d_grad_input_onednn(grad_output_contig, input, weight, stride, pH, pH, pW, pW, dilation, groups, grad_input)) {
         return grad_input;
@@ -4777,6 +4994,17 @@ static Tensor conv2d_grad_weight_cpu_impl(const Tensor& grad_output, const Tenso
          return grad_weight;
     }
 
+    if (!use_cl && !input_contig.unsafeGetTensorImpl()->has_onednn_md() &&
+        input_contig.dtype() == DType::Float32 && groups > 1 &&
+        groups == C_in && C_out == C_in &&
+        extra_output_h == 0 && extra_output_w == 0) {
+        depthwise_conv2d_grad_weight_f32(
+            grad_output_contig.data_ptr<float>(), input_contig.data_ptr<float>(),
+            grad_weight.data_ptr<float>(), N, C_in, H_in, W_in,
+            kH, kW, H_out, W_out, sH, sW, pH, pW, dH, dW);
+        return grad_weight;
+    }
+
     #ifdef USE_ONEDNN
     if (conv2d_grad_weight_onednn(grad_output_contig, input_contig, weight, stride, pH, pH, pW, pW, dilation, groups, grad_weight)) {
         return grad_weight;
@@ -4900,26 +5128,72 @@ Tensor conv2d_grad_bias_cpu(const Tensor& grad_output, const Tensor& input, cons
     int64_t W_out = grad_output.size(3);
     
     Tensor grad_bias = Tensor::zeros({C_out}, grad_output.dtype(), grad_output.device());
-    
-    Tensor grad_output_contig = grad_output.contiguous();
-    
-    if (grad_output_contig.dtype() == DType::Float32) {
+    if (grad_output.dtype() == DType::Float32) {
         float* gb_ptr = grad_bias.data_ptr<float>();
-        const float* go_ptr = grad_output_contig.data_ptr<float>();
-        
-        parallel_for(0, C_out, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
-        for (int64_t c = begin; c < end; ++c) {
-            double sum = 0.0;
-            for (int64_t n = 0; n < N; ++n) {
-                // Offset: n * (C * H * W) + c * (H * W)
-                int64_t offset = (n * C_out + c) * H_out * W_out;
-                const float* ptr = go_ptr + offset;
-                for (int64_t i = 0; i < H_out * W_out; ++i) {
-                    sum += ptr[i];
+        const int64_t spatial = H_out * W_out;
+        if (grad_output.is_contiguous(MemoryFormat::ChannelsLast) && !grad_output.is_contiguous()) {
+            // Channels-last NHWC: accumulate contiguous channel vectors directly
+            // without materializing an NCHW transpose copy.
+            const float* go_ptr = grad_output.data_ptr<float>();
+            const int64_t pixels = N * spatial;
+            const int64_t grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, C_out));
+            if (pixels <= grain || parallel::get_num_threads() <= 1) {
+                std::vector<double> acc(static_cast<size_t>(C_out), 0.0);
+                for (int64_t p = 0; p < pixels; ++p) {
+                    const float* row = go_ptr + p * C_out;
+                    for (int64_t c = 0; c < C_out; ++c) {
+                        acc[static_cast<size_t>(c)] += static_cast<double>(row[c]);
+                    }
+                }
+                for (int64_t c = 0; c < C_out; ++c) gb_ptr[c] = static_cast<float>(acc[static_cast<size_t>(c)]);
+            } else {
+                const int64_t nthreads = parallel::get_num_threads();
+                const int64_t chunks = std::min<int64_t>(nthreads, (pixels + grain - 1) / grain);
+                std::vector<std::vector<double>> partials(
+                    static_cast<size_t>(chunks), std::vector<double>(static_cast<size_t>(C_out), 0.0));
+                const int64_t chunk_sz = (pixels + chunks - 1) / chunks;
+                parallel_for(0, chunks, 1, [&](int64_t b, int64_t e) {
+                    for (int64_t cid = b; cid < e; ++cid) {
+                        const int64_t p0 = cid * chunk_sz;
+                        const int64_t p1 = std::min<int64_t>(pixels, p0 + chunk_sz);
+                        double* acc = partials[static_cast<size_t>(cid)].data();
+                        for (int64_t p = p0; p < p1; ++p) {
+                            const float* row = go_ptr + p * C_out;
+                            for (int64_t c = 0; c < C_out; ++c) {
+                                acc[c] += static_cast<double>(row[c]);
+                            }
+                        }
+                    }
+                });
+                for (int64_t c = 0; c < C_out; ++c) {
+                    double total = 0.0;
+                    for (int64_t cid = 0; cid < chunks; ++cid) {
+                        total += partials[static_cast<size_t>(cid)][static_cast<size_t>(c)];
+                    }
+                    gb_ptr[c] = static_cast<float>(total);
                 }
             }
-            gb_ptr[c] = (float)sum;
+            return grad_bias;
         }
+        Tensor grad_output_contig = grad_output.contiguous();
+        const float* go_ptr = grad_output_contig.data_ptr<float>();
+        const int64_t c_grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, N * spatial));
+        parallel_for(0, C_out, c_grain, [&](int64_t begin, int64_t end) {
+            for (int64_t c = begin; c < end; ++c) {
+                double sum = 0.0;
+                for (int64_t n = 0; n < N; ++n) {
+                    const float* ptr = go_ptr + (n * C_out + c) * spatial;
+                    float local_sum = 0.0f;
+                    #if defined(_OPENMP) && !(defined(_MSC_VER) && !defined(__clang__))
+                    #pragma omp simd reduction(+:local_sum)
+                    #endif
+                    for (int64_t i = 0; i < spatial; ++i) {
+                        local_sum += ptr[i];
+                    }
+                    sum += static_cast<double>(local_sum);
+                }
+                gb_ptr[c] = static_cast<float>(sum);
+            }
         });
     } else {
          TP_THROW(NotImplementedError, "conv2d_grad_bias only supports Float32");
