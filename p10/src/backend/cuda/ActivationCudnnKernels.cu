@@ -63,8 +63,42 @@ Tensor cudnn_activation(const Tensor& self_in, cudnnActivationMode_t mode, doubl
 }
 
 Tensor silu_kernel_cuda_native(const Tensor& self) {
-    Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()), self.dtype(), self.device());
+    Tensor result = empty_like_in_input_order_cuda(self, self.dtype());
     if (self.numel() == 0) return result;
+    if (packed_pointwise_destination(self, result)) {
+        switch (self.dtype()) {
+            case DType::Float32:
+                launch_packed_unary(self, result,
+                    [] __host__ __device__ (float value) -> float {
+                        return value / (1.0f + ::expf(-value));
+                    });
+                return result;
+            case DType::Float64:
+                launch_packed_unary(self, result,
+                    [] __host__ __device__ (double value) -> double {
+                        return value / (1.0 + ::exp(-value));
+                    });
+                return result;
+            case DType::Float16:
+                launch_packed_unary(self, result,
+                    [] __host__ __device__ (Half value) -> Half {
+                        const float value_acc = static_cast<float>(value);
+                        return static_cast<Half>(
+                            value_acc / (1.0f + ::expf(-value_acc)));
+                    });
+                return result;
+            case DType::BFloat16:
+                launch_packed_unary(self, result,
+                    [] __host__ __device__ (BFloat16 value) -> BFloat16 {
+                        const float value_acc = static_cast<float>(value);
+                        return static_cast<BFloat16>(
+                            value_acc / (1.0f + ::expf(-value_acc)));
+                    });
+                return result;
+            default:
+                break;
+        }
+    }
     TensorIterator iter = TensorIteratorConfig()
         .check_all_same_dtype(true)
         .add_output(result)
@@ -209,8 +243,7 @@ Tensor native_activation_dispatch(const Tensor& self, bool is_sigmoid) {
         checkCuda(cudaGetLastError(), "native activation complex kernel");
         return result;
     }
-    Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),
-                                  self.dtype(), self.device());
+    Tensor result = empty_like_in_input_order_cuda(self, self.dtype());
     if (self.numel() == 0) return result;
     // A packed operand and a destination carrying the same extent need no
     // iteration space; the driver indexes the two buffers directly.

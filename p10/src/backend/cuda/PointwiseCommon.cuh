@@ -1,4 +1,6 @@
 #include "Tensor.h"
+#include "MemoryFormat.h"
+#include "SizesAndStrides.h"
 #include "OutWrite.h"
 #include "Dispatcher.h"
 #include "CUDARuntime.h"
@@ -120,9 +122,27 @@ void unary_op_kernel_into(const Tensor& self, const Tensor& result, Functor func
     #undef OP_CASE
 }
 
+// Preserve channels-last and non-overlapping dense permuted layouts on CUDA
+// unary outputs so downstream ops stay in the input's storage order.
+inline Tensor empty_like_in_input_order_cuda(const Tensor& self, DType dt) {
+    const auto sizes = static_cast<std::vector<int64_t>>(self.shape());
+    Tensor result = Tensor::empty(sizes, dt, self.device());
+    if (self.dim() == 4 && self.is_contiguous(MemoryFormat::ChannelsLast)) {
+        result = result.as_strided(sizes, get_channels_last_strides(sizes), 0);
+    } else if (self.dim() == 5 && self.is_contiguous(MemoryFormat::ChannelsLast3d)) {
+        result = result.as_strided(sizes, get_channels_last_strides(sizes), 0);
+    } else if (!self.is_contiguous() && self.dim() > 1) {
+        const std::vector<int64_t> strides = self.strides();
+        if (SizesAndStrides::is_non_overlapping_and_dense(sizes, strides)) {
+            result = result.as_strided(sizes, strides, 0);
+        }
+    }
+    return result;
+}
+
 template<typename Functor>
 Tensor unary_op_kernel_v2(const Tensor& self, Functor functor) {
-    Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()), self.dtype(), self.device());
+    Tensor result = empty_like_in_input_order_cuda(self, self.dtype());
     unary_op_kernel_into(self, result, functor);
     return result;
 }
@@ -158,8 +178,7 @@ Tensor complex_math_kernel_cuda(const Tensor& self, F f) {
     const DType dt = self.dtype();
     TP_CHECK(isComplexType(dt),
              "complex_math_kernel_cuda: expected a complex dtype");
-    Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),
-                                  dt, self.device());
+    Tensor result = empty_like_in_input_order_cuda(self, dt);
     if (result.numel() == 0) return result;
     switch (dt) {
         case DType::ComplexHalf:
@@ -304,7 +323,7 @@ template<typename Functor>
 Tensor unary_float_op_kernel_v2(const Tensor& self, Functor functor) {
     DType out_dtype = self.dtype();
     if (isIntegralType(out_dtype)) out_dtype = DType::Float32;
-    Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()), out_dtype, self.device());
+    Tensor result = empty_like_in_input_order_cuda(self, out_dtype);
     unary_float_op_kernel_into(self, result, functor);
     return result;
 }

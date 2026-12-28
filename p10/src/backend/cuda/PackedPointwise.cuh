@@ -14,9 +14,11 @@
 #include "Tensor.h"
 #include "OutWrite.h"
 #include "CUDALoops.cuh"
+#include "SizesAndStrides.h"
 
 #include <array>
 #include <limits>
+#include <vector>
 
 namespace tensorplay {
 namespace cuda {
@@ -27,12 +29,17 @@ namespace cuda {
 // itself; what it may not do is read and write one window at two widths.
 inline bool packed_pointwise_destination(const Tensor& in, const Tensor& out) {
     if (!in.defined() || !out.defined()) return false;
-    if (!in.is_contiguous() || !out.is_contiguous()) return false;
     if (in.numel() != out.numel() || in.sizes() != out.sizes()) return false;
     if (in.numel() <= 0 ||
         in.numel() > std::numeric_limits<int32_t>::max()) {
         return false;
     }
+    const bool same_packed_layout =
+        (in.is_contiguous() && out.is_contiguous()) ||
+        (in.strides() == out.strides() &&
+         SizesAndStrides::is_non_overlapping_and_dense(
+             static_cast<std::vector<int64_t>>(in.shape()), in.strides()));
+    if (!same_packed_layout) return false;
     return read_while_write_is_safe(in, out);
 }
 
@@ -41,10 +48,13 @@ inline bool packed_pointwise_destination(const Tensor& first,
                                          const Tensor& second,
                                          const Tensor& out) {
     if (!packed_pointwise_destination(first, out)) return false;
-    if (!second.is_contiguous() || second.numel() != out.numel() ||
-        second.sizes() != out.sizes()) {
+    if (second.numel() != out.numel() || second.sizes() != out.sizes()) {
         return false;
     }
+    const bool second_matches =
+        (second.is_contiguous() && out.is_contiguous()) ||
+        (second.strides() == out.strides());
+    if (!second_matches) return false;
     return read_while_write_is_safe(second, out);
 }
 
