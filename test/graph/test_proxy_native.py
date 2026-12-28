@@ -196,3 +196,28 @@ def test_a_copied_stand_in_records_into_its_own_graph():
     copied + 1
     assert len(graph.nodes) == before
     assert copied.node.graph is not graph
+
+
+def test_sampled_proxy_hasattr_rejects_missing_tensor_attributes():
+    graph, proxy = _stand_in()
+    proxy.tracer._samples[proxy.node.name] = tp.zeros((2, 4), dtype=tp.int64)
+    assert hasattr(proxy, "shape")
+    assert hasattr(proxy, "view")
+    assert hasattr(proxy, "T")
+    assert not hasattr(proxy, "input_ids")
+    assert not hasattr(proxy, "nonexistent_field")
+    with pytest.raises(AttributeError):
+        _ = proxy.input_ids
+
+
+def test_compile_duck_typed_hasattr_on_tensor_input():
+    def fn(x):
+        if hasattr(x, "input_ids"):
+            x = x.input_ids
+        rows, cols = x.shape
+        return x + (rows + cols)
+
+    x = tp.arange(8, dtype=tp.int64).reshape(2, 4)
+    compiled = tp.compile(fn, mode="default")
+    out = compiled(x)
+    assert tp.equal(out, x + 6)

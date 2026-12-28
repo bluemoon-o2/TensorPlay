@@ -508,8 +508,130 @@ def _index_items(value: Any) -> Iterable[Any]:
         yield value
 
 
+_STATIC_INDEX_VALUE_OPS = frozenset(
+    {
+        "reshape",
+        "view",
+        "_unsafe_view",
+        "flatten",
+        "squeeze",
+        "unsqueeze",
+        "transpose",
+        "permute",
+        "t",
+        "contiguous",
+        "expand",
+        "slice",
+        "select",
+        "narrow",
+        "clone",
+        "detach",
+        "alias",
+        "to",
+        "_to_copy",
+        "index_select",
+        "gather",
+        "take",
+    }
+)
+
+
+def _node_sample_shape(node: Any, node_samples: Optional[dict[str, Any]]) -> Any:
+    if node_samples is not None:
+        sample = node_samples.get(getattr(node, "name", None))
+        shape = getattr(sample, "shape", None)
+        if shape is not None:
+            return shape() if callable(shape) else shape
+    meta = getattr(node, "meta", None) or {}
+    val = meta.get("val")
+    shape = getattr(val, "shape", None)
+    if shape is not None:
+        return shape() if callable(shape) else shape
+    return None
+
+
+def _static_dim_extent(shape: Any, dim: int) -> Optional[int]:
+    if shape is None:
+        return None
+    try:
+        rank = len(shape)
+        axis = dim + rank if dim < 0 else dim
+        if axis < 0 or axis >= rank:
+            return None
+        size = int(shape[axis])
+        return size if size >= 0 else None
+    except Exception:
+        return None
+
+
+def _proven_index_upper_bound(
+    node: Any,
+    node_samples: Optional[dict[str, Any]],
+    depth: int = 0,
+) -> Optional[int]:
+    if depth > 16 or not hasattr(node, "op") or node.op not in ("call_function", "call_method"):
+        return None
+    pkt = str(getattr(node.target, "__name__", node.target)).split(".")[0]
+    if pkt in _STATIC_INDEX_VALUE_OPS and node.args:
+        src = node.args[0]
+        if hasattr(src, "op"):
+            return _proven_index_upper_bound(src, node_samples, depth + 1)
+        return None
+    if pkt == "getitem" and len(node.args) >= 2 and node.args[1] == 1:
+        prod = node.args[0]
+        if hasattr(prod, "op") and prod.op in ("call_function", "call_method"):
+            prod_pkt = str(getattr(prod.target, "__name__", prod.target)).split(".")[0]
+            if prod_pkt == "topk" and prod.args:
+                shape = _node_sample_shape(prod.args[0], node_samples)
+                dim = prod.args[2] if len(prod.args) > 2 else prod.kwargs.get("dim", -1)
+                if isinstance(dim, int) and not isinstance(dim, bool):
+                    return _static_dim_extent(shape, dim)
+            if prod_pkt == "sort" and prod.args:
+                shape = _node_sample_shape(prod.args[0], node_samples)
+                dim = prod.args[1] if len(prod.args) > 1 else prod.kwargs.get("dim", -1)
+                if isinstance(dim, int) and not isinstance(dim, bool):
+                    return _static_dim_extent(shape, dim)
+        return None
+    if pkt in ("argsort", "argmax", "argmin") and node.args:
+        shape = _node_sample_shape(node.args[0], node_samples)
+        dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", -1)
+        if isinstance(dim, int) and not isinstance(dim, bool):
+            return _static_dim_extent(shape, dim)
+    if pkt == "clamp":
+        lo = node.args[1] if len(node.args) > 1 else node.kwargs.get("min", None)
+        hi = node.args[2] if len(node.args) > 2 else node.kwargs.get("max", None)
+        if (
+            isinstance(lo, int)
+            and not isinstance(lo, bool)
+            and lo >= 0
+            and isinstance(hi, int)
+            and not isinstance(hi, bool)
+            and hi >= lo
+        ):
+            return hi + 1
+    return None
+
+
+def _is_static_repeat_interleave_call(
+    target: Any, args: Any, kwargs: Optional[dict[str, Any]]
+) -> bool:
+    full_name = str(getattr(target, "__name__", target))
+    if full_name.endswith(".self_int") or getattr(target, "_overloadname", None) == "self_int":
+        return True
+    kw = kwargs or {}
+    output_size = kw.get("output_size", args[3] if len(args) >= 4 else None)
+    if isinstance(output_size, int) and not isinstance(output_size, bool):
+        return True
+    repeats = kw.get("repeats", args[1] if len(args) >= 2 else None)
+    return isinstance(repeats, int) and not isinstance(repeats, bool)
+
+
 def extent_follows_data(
-    target: Any, args: Any = (), dtype_of: Optional[Callable[[Any], Any]] = None
+    target: Any,
+    args: Any = (),
+    dtype_of: Optional[Callable[[Any], Any]] = None,
+    kwargs: Optional[dict[str, Any]] = None,
+    node_samples: Optional[dict[str, Any]] = None,
 ) -> bool:
     """Whether the length of this call's result is decided by the data it reads.
 
@@ -520,6 +642,21 @@ def extent_follows_data(
     """
 
     name = str(getattr(target, "__name__", target)).split(".")[0]
+    if name == "repeat_interleave":
+        return not _is_static_repeat_interleave_call(target, args, kwargs)
+    if name == "bincount":
+        kw = kwargs or {}
+        minlength = args[2] if len(args) > 2 else kw.get("minlength", 0)
+        if (
+            isinstance(minlength, int)
+            and not isinstance(minlength, bool)
+            and minlength > 0
+            and args
+        ):
+            bound = _proven_index_upper_bound(args[0], node_samples)
+            if bound is not None and bound <= minlength:
+                return False
+        return True
     if name in DATA_DEPENDENT_EXTENT_TARGETS:
         return True
     if dtype_of is None or not args or len(args) < 2:

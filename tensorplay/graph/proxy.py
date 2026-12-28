@@ -812,6 +812,42 @@ class Proxy:
         )
 
     def __getattr__(self, name: str) -> Callable[..., "Proxy"]:
+        if not isinstance(self, Attribute) or object.__getattribute__(self, "_node") is not None:
+            sample = self._sample()
+            if sample is None and isinstance(self, ParameterProxy):
+                sample = self.param
+            if sample is not None:
+                try:
+                    inspect.getattr_static(sample, name)
+                except AttributeError:
+                    if getattr(type(sample), "__getattr__", None) is None or not hasattr(
+                        sample, name
+                    ):
+                        raise AttributeError(
+                            f"'{type(sample).__name__}' object has no attribute {name!r}"
+                        ) from None
+            else:
+                val = (getattr(self.node, "meta", None) or {}).get("val")
+                if val is not None:
+                    if type(val).__name__ == "_RecordedTensorMetadata":
+                        import tensorplay as _tp
+
+                        try:
+                            inspect.getattr_static(_tp.Tensor, name)
+                        except AttributeError:
+                            raise AttributeError(
+                                f"'Tensor' object has no attribute {name!r}"
+                            ) from None
+                    elif _is_tp_tensor(val):
+                        try:
+                            inspect.getattr_static(val, name)
+                        except AttributeError:
+                            if getattr(type(val), "__getattr__", None) is None or not hasattr(
+                                val, name
+                            ):
+                                raise AttributeError(
+                                    f"'{type(val).__name__}' object has no attribute {name!r}"
+                                ) from None
         return Attribute(self, name)
 
     def __call__(self, *args: Any, **kwargs: Any) -> "Proxy":

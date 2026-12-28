@@ -383,6 +383,8 @@ class _Analysis:
                       "unique_dim_consecutive", "unique_consecutive"):
             return self._produce_unique(node, packet, val)
         if packet == "repeat_interleave":
+            if _is_static_repeat_interleave(node):
+                return False
             return self._produce_repeat_interleave(node, val)
         if packet in ("index", "_unsafe_index"):
             indices = node.args[1] if len(node.args) > 1 else []
@@ -910,8 +912,30 @@ _VALUE_PRESERVING_OPS = frozenset(
         "alias",
         "to",
         "_to_copy",
+        "index_select",
+        "gather",
+        "take",
     }
 )
+
+
+def _is_static_repeat_interleave(node: Any) -> bool:
+    """Return True when ``repeat_interleave`` has a static output shape."""
+
+    target = node.target
+    if getattr(target, "_overloadname", None) == "self_int" or str(
+        getattr(target, "__name__", target)
+    ).endswith(".self_int"):
+        return True
+    output_size = (
+        node.args[3] if len(node.args) >= 4 else node.kwargs.get("output_size", None)
+    )
+    if isinstance(output_size, int) and not isinstance(output_size, bool):
+        return True
+    repeats = (
+        node.args[1] if len(node.args) >= 2 else node.kwargs.get("repeats", None)
+    )
+    return isinstance(repeats, int) and not isinstance(repeats, bool)
 
 
 def _static_int_dim(shape: Any, dim: int) -> int | None:
@@ -929,7 +953,7 @@ def _static_int_dim(shape: Any, dim: int) -> int | None:
 def _proven_nonneg_index_bound(node: Any, depth: int = 0) -> int | None:
     """Return a static upper bound ``D`` when every element of ``node`` is in ``[0, D)``."""
 
-    if depth > 16 or not hasattr(node, "op") or node.op != "call_function":
+    if depth > 16 or not hasattr(node, "op") or node.op not in ("call_function", "call_method"):
         return None
     pkt = _packet(node.target)
     if pkt in _VALUE_PRESERVING_OPS and node.args:
@@ -939,7 +963,7 @@ def _proven_nonneg_index_bound(node: Any, depth: int = 0) -> int | None:
         return None
     if pkt == "getitem" and len(node.args) >= 2 and node.args[1] == 1:
         prod = node.args[0]
-        if hasattr(prod, "op") and prod.op == "call_function":
+        if hasattr(prod, "op") and prod.op in ("call_function", "call_method"):
             prod_pkt = _packet(prod.target)
             if prod_pkt == "topk" and prod.args:
                 src_val = _val(prod.args[0])
@@ -1014,6 +1038,8 @@ def _has_producers(gm: Any) -> bool:
             ):
                 return True
         if packet == "bincount" and _proven_bincount_static_length(node) is not None:
+            continue
+        if packet == "repeat_interleave" and _is_static_repeat_interleave(node):
             continue
         if packet in _OTHER_DATA_DEPENDENT:
             return True

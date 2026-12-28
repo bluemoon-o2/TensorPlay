@@ -511,7 +511,13 @@ class Tracer:
             # operator that needs a real value to trace its body with -- the
             # start of a scan, say -- can then be given one.
             self._execute_node(proxy.node)
-        if extent_follows_data(target, proxy.node.args, self._node_dtype):
+        if extent_follows_data(
+            target,
+            proxy.node.args,
+            self._node_dtype,
+            proxy.node.kwargs,
+            self._node_samples,
+        ):
             # What the sample says about the length of this result is a fact
             # about the data that produced it, not about the region.
             self.dynamic_extent_nodes.add(proxy.node.name)
