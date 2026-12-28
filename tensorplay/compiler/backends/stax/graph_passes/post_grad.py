@@ -1558,10 +1558,16 @@ def fuse_nd_addmm(graph: Graph) -> bool:
         if len(out_shape) == 2 and alpha_mul_node is None and beta_mul_node is None:
             continue
 
-        # On GPU, when every non-output consumer of the add is pointwise, keep
-        # the add unfused from the GEMM so it fuses into the downstream
-        # pointwise kernel (and preserves saved low-precision rounding).
-        if is_gpu(_match_device_type(out_val)):
+        # When a low-precision (BF16/FP16) add is both emitted as a graph output
+        # (saved for backward) and consumed by pointwise forward ops on GPU, keep
+        # it unfused from the GEMM so saved-tensor low-precision rounding applies
+        # and the add fuses into the downstream pointwise kernel.
+        if (
+            config.emulate_precision_casts_on_saved_tensors
+            and out_val.dtype in (tp.bfloat16, tp.float16)
+            and is_gpu(_match_device_type(out_val))
+            and any(u.op == "output" for u in add_node.users)
+        ):
             non_out_users = [u for u in add_node.users if u.op != "output"]
             if non_out_users and all(is_pointwise_use(u) for u in non_out_users):
                 continue
