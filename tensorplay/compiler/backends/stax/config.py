@@ -1470,6 +1470,13 @@ emulate_precision_casts: bool = (
     os.environ.get("TP_EMULATE_PRECISION_CASTS", "0") == "1"
 )
 
+#: Round low-precision pointwise results that are both emitted as graph outputs
+#: (such as tensors saved for backward) and consumed by subsequent operations in
+#: the same graph, so forward and backward observe identical precision.
+emulate_precision_casts_on_saved_tensors: bool = (
+    os.environ.get("TP_EMULATE_PRECISION_CASTS_ON_SAVED_TENSORS", "1") == "1"
+)
+
 #: Ignore every cache and compile afresh, which is what a measurement needs:
 #: a number read out of a cache is the number that was measured then.
 

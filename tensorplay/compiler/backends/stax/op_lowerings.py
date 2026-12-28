@@ -1423,6 +1423,25 @@ def _broadcast_loader(x, size):
     return reindexed
 
 
+def _has_saved_lowp_output_use(node: Any) -> bool:
+    """True when ``node`` is both emitted as a graph output and consumed further."""
+    if node is None:
+        return False
+    users = getattr(node, "users", None)
+    if not users:
+        return False
+    has_output_user = False
+    has_non_output_user = False
+    for user in users:
+        if getattr(user, "op", None) == "output":
+            has_output_user = True
+        else:
+            has_non_output_user = True
+        if has_output_user and has_non_output_user:
+            return True
+    return False
+
+
 def pointwise(fn, *inputs, val=None, out_dtype=None):
     # What the result is like is read from the inputs first: the first input's
     # extents and the device they live on say what the operation runs over,
@@ -1454,15 +1473,33 @@ def pointwise(fn, *inputs, val=None, out_dtype=None):
         else as_value_node(x, dtype, device).make_loader()
         for x in inputs
     ]
+    result_dtype = dtype if out_dtype is None else out_dtype
+    current_node = getattr(V, "current_node", None)
+    if current_node is None and V.graph is not None:
+        current_node = getattr(V.graph, "current_node", None)
+    round_saved_lowp = (
+        result_dtype in (tp.bfloat16, tp.float16)
+        and (
+            config.emulate_precision_casts
+            or (
+                config.emulate_precision_casts_on_saved_tensors
+                and _has_saved_lowp_output_use(current_node)
+            )
+        )
+    )
 
     def inner(index):
-        return fn(*[load(index) for load in loaders])
+        out = fn(*[load(index) for load in loaders])
+        if round_saved_lowp:
+            downcast = ops.to_dtype(out, result_dtype, use_compute_types=False)
+            return ops.to_dtype(downcast, result_dtype)
+        return out
 
     # A number among the inputs is read in the inputs' type; the result may be
     # of another type altogether, as a comparison's is.
     return Pointwise.create(
         device=device,
-        dtype=dtype if out_dtype is None else out_dtype,
+        dtype=result_dtype,
         inner_fn=inner,
         ranges=size,
     )

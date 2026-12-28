@@ -869,7 +869,7 @@ def _choose_saved_values(
     read_by_backward = {a for a in bwd_out_args if isinstance(a, Node) and not is_bw(a)}
 
     def materialized_in_backward(node: Node) -> bool:
-        if _is_view(node):
+        if _is_layout_reader(node):
             return False
         pending = [node]
         seen = {node}
@@ -880,9 +880,9 @@ def _choose_saved_values(
                     continue
                 if user in required_fw:
                     # Forward readers do not materialize the value in the
-                    # backward, but a forward view can be the path through
-                    # which a backward op reaches it.
-                    if _is_view(user) and user not in seen:
+                    # backward, but a forward view or reshape can be the path
+                    # through which a backward op reaches it.
+                    if _is_layout_reader(user) and user not in seen:
                         seen.add(user)
                         pending.append(user)
                     continue

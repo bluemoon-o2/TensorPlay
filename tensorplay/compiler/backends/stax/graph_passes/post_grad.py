@@ -1558,6 +1558,14 @@ def fuse_nd_addmm(graph: Graph) -> bool:
         if len(out_shape) == 2 and alpha_mul_node is None and beta_mul_node is None:
             continue
 
+        # On GPU, when every non-output consumer of the add is pointwise, keep
+        # the add unfused from the GEMM so it fuses into the downstream
+        # pointwise kernel (and preserves saved low-precision rounding).
+        if is_gpu(_match_device_type(out_val)):
+            non_out_users = [u for u in add_node.users if u.op != "output"]
+            if non_out_users and all(is_pointwise_use(u) for u in non_out_users):
+                continue
+
         if get_mutation_region_id(graph, mm_node) != get_mutation_region_id(
             graph, add_node
         ):

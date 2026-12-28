@@ -185,3 +185,85 @@ def test_cuda_additive_masked_sdpa_joint_decomposition_accuracy(dtype, mode):
     assert tp.allclose(q_c.grad.float(), q_e.grad.float(), atol=atol, rtol=rtol)
     assert tp.allclose(k_c.grad.float(), k_e.grad.float(), atol=atol, rtol=rtol)
     assert tp.allclose(v_c.grad.float(), v_e.grad.float(), atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA required")
+def test_saved_low_precision_output_matches_eager_rounding():
+    """Low-precision pointwise outputs saved alongside forward consumers round to storage dtype."""
+    tp.manual_seed(11)
+    a = tp.randn(8, 32, 128, device="cuda", dtype=tp.bfloat16)
+    b = tp.randn(8, 32, 128, device="cuda", dtype=tp.bfloat16)
+    s = tp.randn(128, device="cuda", dtype=tp.float32)
+
+    def fn(x, y, scale):
+        ab = x + y
+        return ab, scale * ab
+
+    ab_e, out_e = fn(a, b, s)
+    ab_c, out_c = tp.compile(fn, mode="default")(a, b, s)
+    assert tp.equal(ab_c, ab_e)
+    assert (out_c - out_e).abs().max().item() == 0.0
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA required")
+def test_scaled_mm_add_before_pointwise_consumer_preserves_bf16_precision():
+    """Scaled matmul add followed by a pointwise multiply stays fused with the pointwise epilogue."""
+    tp.manual_seed(13)
+    x = tp.randn(4, 16, 32, device="cuda", dtype=tp.bfloat16)
+    w_base = tp.randn(64, 32, device="cuda", dtype=tp.bfloat16)
+    w_a = tp.randn(8, 32, device="cuda", dtype=tp.bfloat16)
+    w_b = tp.randn(64, 8, device="cuda", dtype=tp.bfloat16)
+    scale = tp.randn(64, device="cuda", dtype=tp.float32, requires_grad=True)
+
+    def fn(inp, wb, wa, w_out, sc):
+        base = F.linear(inp, wb)
+        delta = F.linear(F.linear(inp, wa), w_out) * 2.0
+        return sc * (base + delta)
+
+    scale_e = scale.detach().clone().requires_grad_(True)
+    y_e = fn(x, w_base, w_a, w_b, scale_e)
+    y_e.sum().backward()
+
+    scale_c = scale.detach().clone().requires_grad_(True)
+    y_c = tp.compile(fn, mode="default")(x, w_base, w_a, w_b, scale_c)
+    y_c.sum().backward()
+
+    assert tp.allclose(y_c, y_e, atol=1e-5, rtol=1e-5)
+    assert tp.allclose(scale_c.grad, scale_e.grad, atol=1e-4, rtol=1e-4)
+
+
+def test_min_cut_partitioner_saves_value_reshaped_for_backward_mm():
+    """Forward values reshaped into a backward matmul are saved rather than recomputed."""
+    from tensorplay.compiler._core.aot import partition_min_cut
+    from tensorplay.graph import Graph, GraphModule
+
+    g = Graph()
+    x = g.placeholder("x")
+    base = g.placeholder("base")
+    scale = g.placeholder("scale")
+    tangent = g.placeholder("tangent")
+
+    x.meta["val"] = tp.empty((4, 16), dtype=tp.float32)
+    base.meta["val"] = tp.empty((8, 4, 4), dtype=tp.float32)
+    scale.meta["val"] = tp.empty((8, 4, 1), dtype=tp.float32)
+    tangent.meta["val"] = tp.empty((4, 8), dtype=tp.float32)
+    tangent.meta["is_backward"] = True
+
+    scaled = g.call_function(tp.ops.tp.mul.Tensor, (base, scale))
+    scaled.meta["val"] = tp.empty((8, 4, 4), dtype=tp.float32)
+    weight = g.call_function(tp.ops.tp.reshape.default, (scaled, [8, 16]))
+    weight.meta["val"] = tp.empty((8, 16), dtype=tp.float32)
+    w_t = g.call_function(tp.ops.tp.transpose.default, (weight, 0, 1))
+    w_t.meta["val"] = tp.empty((16, 8), dtype=tp.float32)
+    out = g.call_function(tp.ops.tp.mm.default, (x, w_t))
+    out.meta["val"] = tp.empty((4, 8), dtype=tp.float32)
+
+    dx = g.call_function(tp.ops.tp.mm.default, (tangent, weight))
+    dx.meta["val"] = tp.empty((4, 16), dtype=tp.float32)
+    dx.meta["is_backward"] = True
+    g.output((out, dx))
+
+    _, bw_gm, *_ = partition_min_cut(GraphModule({}, g), num_fwd_outputs=1)
+    bw_targets = [n.target for n in bw_gm.graph.nodes if n.op == "call_function"]
+    assert tp.ops.tp.mul.Tensor not in bw_targets
+
