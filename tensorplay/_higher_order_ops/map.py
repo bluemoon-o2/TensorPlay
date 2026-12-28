@@ -51,6 +51,108 @@ def _is_capture_value(value: Any) -> bool:
     return isinstance(value, (Proxy, Node))
 
 
+def _is_tracer_proxy(value: Any) -> bool:
+    from tensorplay.graph.proxy import Proxy
+
+    return isinstance(value, Proxy)
+
+
+def _capture_map_with_tracer(
+    f: Callable[..., Any],
+    xs: tuple[Any, ...],
+    pos_args: tuple[Any, ...],
+    xs_spec: Any,
+    args_spec: Any,
+) -> Any:
+    import operator
+    from tensorplay._higher_order_ops.cond import (
+        _PauseTracerCapture,
+        _lift_proxy_closures,
+        _resolve_proxy_sample,
+    )
+    from tensorplay.graph.experimental._dispatch_trace import dispatch_make_graph
+
+    pytree = tensorplay.utils._pytree
+    tracer = next(
+        (item.tracer for item in (*xs, *pos_args) if _is_tracer_proxy(item)),
+        None,
+    )
+    assert tracer is not None
+
+    real_xs = tuple(_resolve_proxy_sample(tracer, item) for item in xs)
+    real_pos = tuple(_resolve_proxy_sample(tracer, item) for item in pos_args)
+
+    if all(isinstance(x, Tensor) for x in real_xs):
+        shapes = [tuple(x.shape) for x in real_xs]
+        leading_dim_size = shapes[0][0]
+        if leading_dim_size == 0:
+            raise RuntimeError("Leading dimensions of mapped xs cannot be 0.")
+        if any(cur_shape[0] != leading_dim_size for cur_shape in shapes):
+            raise RuntimeError(
+                f"Leading dimensions of mapped xs must be consistent. Got shapes {shapes}."
+            )
+
+    sample_xs = tuple(
+        first_slice_copy(v) if isinstance(v, Tensor) else v for v in real_xs
+    )
+    (lifted_f,), extra_proxies, extra_samples = _lift_proxy_closures([f], tracer)
+    num_xs = len(xs)
+    num_pos = len(pos_args)
+
+    def wrapped_fn(*all_args: Any) -> Any:
+        xs_tree = pytree.tree_unflatten(all_args[:num_xs], xs_spec)
+        args_tree = pytree.tree_unflatten(
+            all_args[num_xs : num_xs + num_pos], args_spec
+        )
+        extras = all_args[num_xs + num_pos :]
+        return lifted_f(xs_tree, *args_tree, *extras)
+
+    with _PauseTracerCapture(tracer), tensorplay.no_grad():
+        body_graph = dispatch_make_graph(wrapped_fn)(
+            *sample_xs, *real_pos, *extra_samples
+        )
+
+    closed_over = lift_closed_over_tensors([body_graph], tracer)
+    all_pos_args = (*pos_args, *extra_proxies, *closed_over)
+    out_proxy = tracer.create_proxy(
+        "call_function",
+        map_impl,
+        (body_graph, tuple(xs), all_pos_args),
+        {},
+    )
+    out_sample = _resolve_proxy_sample(tracer, out_proxy)
+    if out_sample is None:
+        real_all_pos = tuple(
+            _resolve_proxy_sample(tracer, item) for item in all_pos_args
+        )
+        with _PauseTracerCapture(tracer), tensorplay.no_grad():
+            out_sample = map_dense(body_graph, real_xs, real_all_pos)
+        tracer._node_samples[out_proxy.node.name] = out_sample
+
+    def _unpack_proxy_output(proxy: Any, sample: Any) -> Any:
+        if isinstance(sample, (tuple, list)):
+            items = []
+            for idx, sub in enumerate(sample):
+                sub_proxy = tracer.create_proxy(
+                    "call_function", operator.getitem, (proxy, idx), {}
+                )
+                tracer._node_samples[sub_proxy.node.name] = sub
+                items.append(_unpack_proxy_output(sub_proxy, sub))
+            return tuple(items) if isinstance(sample, tuple) else items
+        if isinstance(sample, dict):
+            out_dict = {}
+            for key, sub in sample.items():
+                sub_proxy = tracer.create_proxy(
+                    "call_function", operator.getitem, (proxy, key), {}
+                )
+                tracer._node_samples[sub_proxy.node.name] = sub
+                out_dict[key] = _unpack_proxy_output(sub_proxy, sub)
+            return out_dict
+        return proxy
+
+    return _unpack_proxy_output(out_proxy, out_sample)
+
+
 def _any_requires_grad(values: Any) -> bool:
     return any(isinstance(t, Tensor) and t.requires_grad for t in values)
 
@@ -125,6 +227,14 @@ def map(
         raise RuntimeError(f"Mapped xs can only consist of tensors. Got xs {flat_xs}.")
     if not flat_xs:
         raise RuntimeError("map() requires at least one mapped tensor in xs.")
+
+    has_proxy_leaves = any(
+        _is_tracer_proxy(leaf) for leaf in (*flat_xs, *flat_args)
+    )
+    if get_proxy_mode() is None and has_proxy_leaves:
+        return _capture_map_with_tracer(
+            f, tuple(flat_xs), tuple(flat_args), xs_spec, args_spec
+        )
 
     shapes = [tuple(x.shape) for x in flat_xs]
     leading_dim_size = shapes[0][0]

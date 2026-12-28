@@ -945,6 +945,10 @@ def conv_transpose2d(input, weight, bias=None, stride=1, padding=0, output_paddi
     return _C.conv_transpose2d(input, weight, bias, stride, padding, output_padding, groups, dilation)
 
 def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
+    if _capturing():
+        captured = _capture_call(conv_transpose3d, (input, weight, bias, stride, padding, output_padding, groups, dilation), {})
+        if captured is not None:
+            return captured
     stride = _triple(stride)
     padding = _triple(padding)
     output_padding = _triple(output_padding)
@@ -954,6 +958,10 @@ def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_paddi
     return _C.conv_transpose3d(input, weight, bias, stride, padding, output_padding, groups, dilation)
 
 def conv_transpose1d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
+    if _capturing():
+        captured = _capture_call(conv_transpose1d, (input, weight, bias, stride, padding, output_padding, groups, dilation), {})
+        if captured is not None:
+            return captured
     stride = _single(stride)
     padding = _single(padding)
     output_padding = _single(output_padding)
@@ -994,9 +1002,7 @@ def conv_tbc(input, weight, bias=None, pad=0):
             f"Input dim 2 (input channels) is not == dim 1 in the weight tensor")
     x = input.permute(1, 2, 0)              # (B, C_in, T)
     w = weight.permute(2, 1, 0)             # (C_out, C_in, k)
-    if bias is None:
-        bias = Tensor()
-    out = _C.conv1d(x, w.contiguous(), bias, (1,), (pad,), (1,), 1)
+    out = conv1d(x, w.contiguous(), bias, (1,), (pad,), (1,), 1)
     return out.permute(2, 0, 1)             # (T, B, C_out)
 
 

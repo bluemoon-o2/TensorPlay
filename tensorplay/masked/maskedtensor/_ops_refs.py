@@ -328,7 +328,7 @@ def _local_scalar_dense(func, *args, **kwargs):
 
 @register_dispatch_func([tp.detach, tp.clone])
 def _apply_fn_on_data(func, *args, **kwargs):
-    return MaskedTensor(func(_get_data(args[0])), _maybe_get_mask(args[0]))
+    return MaskedTensor._from_values(func(_get_data(args[0])), _maybe_get_mask(args[0]))
 
 
 @register_dispatch_func([tp.to])
@@ -337,7 +337,7 @@ def _to_copy(func, *args, **kwargs):
     cloned_kwargs = kwargs.copy()
     cloned_kwargs["dtype"] = tp.bool
     new_mask = func(_maybe_get_mask(args[0]), *args[1:], **cloned_kwargs)
-    return MaskedTensor(new_data, new_mask)
+    return MaskedTensor._from_values(new_data, new_mask)
 
 
 @register_dispatch_func([tp.softmax, tp.nn.functional.softmax])

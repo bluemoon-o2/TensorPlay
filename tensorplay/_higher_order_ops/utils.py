@@ -713,11 +713,19 @@ def _from_fun(t: Any) -> Any:
     return t
 
 
+def _is_capture_value(value: Any) -> bool:
+    """Whether ``value`` is a symbolic argument of an active graph capture."""
+    from tensorplay.graph.node import Node
+    from tensorplay.graph.proxy import Proxy
+
+    return isinstance(value, (Proxy, Node))
+
+
 def _unstack_pytree(xs: Any) -> list[Any]:
     """Split a pytree whose leaves share a leading dim into per-index pytrees."""
     pytree = _pytree_api()
     flat_xs, inspec = pytree.tree_flatten(xs)
-    if not all(isinstance(x, Tensor) for x in flat_xs):
+    if not all(isinstance(x, Tensor) or _is_capture_value(x) for x in flat_xs):
         raise RuntimeError(f"Leaves of xs must be Tensor {flat_xs}")
 
     if not all(x.shape[0] == flat_xs[0].shape[0] for x in flat_xs):
@@ -725,6 +733,13 @@ def _unstack_pytree(xs: Any) -> list[Any]:
             "Leaves of xs must have same leading dimension size "
             f"{[x.shape for x in flat_xs]}"
         )
+
+    if any(_is_capture_value(x) for x in flat_xs):
+        leading = int(flat_xs[0].shape[0])
+        return [
+            pytree.tree_unflatten([x.select(0, idx) for x in flat_xs], inspec)
+            for idx in range(leading)
+        ]
 
     return [pytree.tree_unflatten(tuple, inspec) for tuple in zip(*flat_xs)]
 
@@ -741,7 +756,7 @@ def _stack_pytree(pytrees: Sequence[Any]) -> Any:
         raise AssertionError("out_spec cannot be None")
     stacked_out = []
     for leaves in zip(*flat_out):
-        if all(isinstance(leaf, Tensor) for leaf in leaves):
+        if all(isinstance(leaf, Tensor) or _is_capture_value(leaf) for leaf in leaves):
             stacked_out.append(tensorplay.stack(list(leaves)))
         elif all(leaf is None for leaf in leaves):
             # A backward body can return None where the forward input did

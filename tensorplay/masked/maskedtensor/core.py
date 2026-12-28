@@ -98,7 +98,7 @@ def _wrap_result(result_data, result_mask):
     if isinstance(result_data, tuple):
         return tuple(_wrap_result(r, m) for (r, m) in zip(result_data, result_mask))
     if tp.is_tensor(result_data):
-        return MaskedTensor(result_data, result_mask)
+        return MaskedTensor._from_values(result_data, result_mask)
     # Expect result_data and result_mask to be Tensors only
     return NotImplemented
 
@@ -201,7 +201,10 @@ class MaskedTensor:
                 data = _sparse_csr_where(mask, data, tp.tensor(0))
 
         # Have to pick awkward names to not conflict with existing fields such as data
-        self._masked_data = data.clone()
+        if self._requires_grad:
+            self._masked_data = data.detach().clone().requires_grad_(True)
+        else:
+            self._masked_data = data.clone()
         self._masked_mask = mask.clone()
 
     def _validate_members(self):
@@ -245,19 +248,16 @@ class MaskedTensor:
 
     @staticmethod
     def _from_values(data, mask):
-        """Differentiable constructor for MaskedTensor"""
-
-        class Constructor(tp.autograd.Function):
-            @staticmethod
-            def forward(ctx, data, mask):
-                return MaskedTensor(data, mask)
-
-            @staticmethod
-            def backward(ctx, grad_output):
-                return grad_output, None
-
-        result = Constructor.apply(data, mask)
-        return result
+        """Differentiable constructor for MaskedTensor."""
+        if is_masked_tensor(data) or not tp.is_tensor(data):
+            raise TypeError("data must be a Tensor")
+        if is_masked_tensor(mask) or not tp.is_tensor(mask):
+            raise TypeError("mask must be a Tensor")
+        obj = MaskedTensor.__new__(MaskedTensor)
+        obj._requires_grad = False
+        obj._preprocess_data(data, mask)
+        obj._validate_members()
+        return obj
 
     def _set_data_mask(self, data, mask):
         self._masked_data = data
@@ -294,6 +294,57 @@ class MaskedTensor:
     @property
     def requires_grad(self):
         return self._masked_data.requires_grad
+
+    def requires_grad_(self, requires_grad: bool = True):
+        self._requires_grad = requires_grad
+        self._masked_data.requires_grad_(requires_grad)
+        return self
+
+    @property
+    def grad(self):
+        data_grad = self._masked_data.grad
+        if data_grad is None:
+            return None
+        return MaskedTensor._from_values(data_grad, self._masked_mask)
+
+    @grad.setter
+    def grad(self, value):
+        if value is None:
+            self._masked_data.grad = None
+        elif is_masked_tensor(value):
+            self._masked_data.grad = value._masked_data
+        else:
+            self._masked_data.grad = value
+
+    def backward(
+        self,
+        gradient=None,
+        retain_graph=None,
+        create_graph=False,
+        inputs=None,
+    ):
+        if is_masked_tensor(gradient):
+            if not _masks_match(self, gradient):
+                raise ValueError("gradient mask must match tensor mask.")
+            gradient = gradient._masked_data
+        if inputs is not None:
+            inputs = [
+                inp._masked_data if is_masked_tensor(inp) else inp
+                for inp in inputs
+            ]
+        if gradient is None:
+            self._masked_data.backward(
+                retain_graph=retain_graph,
+                create_graph=create_graph,
+                inputs=inputs,
+            )
+        else:
+            self._masked_data.backward(
+                gradient,
+                retain_graph=retain_graph,
+                create_graph=create_graph,
+                inputs=inputs,
+            )
 
     def is_floating_point(self):
         return self._masked_data.is_floating_point()
@@ -352,18 +403,7 @@ class MaskedTensor:
         return self.get_data().masked_fill(~self.get_mask(), value)
 
     def get_data(self):
-        class GetData(tp.autograd.Function):
-            @staticmethod
-            def forward(ctx, self):
-                return self._masked_data.detach()
-
-            @staticmethod
-            def backward(ctx, grad_output):
-                if is_masked_tensor(grad_output):
-                    return grad_output
-                return MaskedTensor(grad_output, self.get_mask())
-
-        return GetData.apply(self)
+        return self._masked_data
 
     def get_mask(self):
         return self._masked_mask

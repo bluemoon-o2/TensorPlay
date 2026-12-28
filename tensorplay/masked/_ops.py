@@ -1039,33 +1039,8 @@ def _combine_input_and_mask(op, input: MaskedTensor | Tensor, mask, *args) -> Te
                 f"_combine_input_and_mask expected masked operation (got {type(op).__name__} object)"
             )
 
-    class Combine(tp.autograd.Function):
-        @staticmethod
-        def forward(ctx, input, mask):
-            """Return input with masked-out elements eliminated for the given operations."""
-            ctx.save_for_backward(mask)
-
-            if mask is not None:
-                try:
-                    ctx.mark_non_differentiable(mask)
-                except RuntimeError:
-                    # The mask is a boolean leaf tensor in this codebase, so
-                    # flagging it on the context is best-effort.
-                    pass
-
-            return helper(input, mask)
-
-        @staticmethod
-        def backward(ctx, grad_output):
-            (mask,) = ctx.saved_tensors
-            grad_data = (
-                grad_output.get_data() if is_masked_tensor(grad_output) else grad_output
-            )
-            result = as_masked_tensor(grad_data, mask)
-            return result, None
-
     return (
-        Combine.apply(input.get_data(), input.get_mask())  # type: ignore[union-attr]
+        helper(input.get_data(), input.get_mask())  # type: ignore[union-attr]
         if is_masked_tensor(input)
         else helper(input, mask)
     )
@@ -1419,17 +1394,18 @@ elements, have ``nan`` values.
             f"a floating point or complex dtype. Got: {dtype}"
         )
     if input.layout == tp.strided:
+        dim_ = _canonical_dim(dim, input.ndim)
         if mask is None:
             count = sum(
                 tp.ones(input.shape, dtype=tp.int64, device=input.device),
-                dim,
+                dim_,
                 keepdim=keepdim,
             )
-            total = sum(input, dim, keepdim=keepdim, dtype=dtype)
+            total = sum(input, dim_, keepdim=keepdim, dtype=dtype)
         else:
             inmask = _input_mask(input, mask=mask)
-            count = inmask.sum(dim=dim, keepdim=bool(keepdim))
-            total = sum(input, dim, keepdim=keepdim, dtype=dtype, mask=inmask)
+            count = inmask.sum(dim=dim_, keepdim=bool(keepdim))
+            total = sum(input, dim_, keepdim=keepdim, dtype=dtype, mask=inmask)
         return total / count
     elif input.layout == tp.sparse_csr:
         mask_input = _combine_input_and_mask(mean, input, mask)
@@ -1645,27 +1621,28 @@ def _std_var(
     if not (compute_dtype.is_floating_point or compute_dtype.is_complex):
         compute_dtype = tp.float32
     if input.layout == tp.strided:
+        dim_ = _canonical_dim(dim, input.ndim)
         if mask is None:
             count = sum(
                 tp.ones(input.shape, dtype=tp.int64, device=input.device),
-                dim,
+                dim_,
                 keepdim=True,
             )
-            sample_total = sum(input, dim, keepdim=True, dtype=dtype)
+            sample_total = sum(input, dim_, keepdim=True, dtype=dtype)
         else:
             inmask = _input_mask(input, mask=mask)
-            count = inmask.sum(dim=dim, keepdim=True)
-            sample_total = sum(input, dim, keepdim=True, dtype=dtype, mask=inmask)
+            count = inmask.sum(dim=dim_, keepdim=True)
+            sample_total = sum(input, dim_, keepdim=True, dtype=dtype, mask=inmask)
         # Plain (unmasked) elementwise arithmetic is used here; the masked
         # variants of these elementwise operations are not available.
         sample_mean = tp.divide(sample_total, count)
         x = input - sample_mean
         if mask is None:
-            total = sum(x * x.conj(), dim, keepdim=keepdim, dtype=compute_dtype)
+            total = sum(x * x.conj(), dim_, keepdim=keepdim, dtype=compute_dtype)
         else:
             total = sum(
                 x * x.conj(),
-                dim,
+                dim_,
                 keepdim=keepdim,
                 dtype=compute_dtype,
                 mask=inmask,  # type: ignore[possibly-undefined]
