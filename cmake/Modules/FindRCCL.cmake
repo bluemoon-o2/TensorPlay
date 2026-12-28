@@ -1,9 +1,11 @@
-find_package(rccl CONFIG QUIET)
+if(NOT USE_DCU)
+    find_package(rccl CONFIG QUIET)
 
-if(TARGET roc::rccl)
-    set(RCCL_FOUND TRUE)
-    set(RCCL_INCLUDE_DIRS "${rccl_INCLUDE_DIRS}")
-    set(RCCL_LIBRARIES roc::rccl)
+    if(TARGET roc::rccl)
+        set(RCCL_FOUND TRUE)
+        set(RCCL_INCLUDE_DIRS "${rccl_INCLUDE_DIRS}")
+        set(RCCL_LIBRARIES roc::rccl)
+    endif()
 endif()
 
 if(NOT RCCL_FOUND)
@@ -12,8 +14,12 @@ if(NOT RCCL_FOUND)
     HINTS
         ${RCCL_ROOT}
         $ENV{RCCL_ROOT}
+        ${TP_DCU_ROOT}
+        ${DTK_ROOT}
+        $ENV{DTK_ROOT}
         ${ROCM_PATH}
         $ENV{ROCM_PATH}
+        /opt/dtk
         /opt/rocm
         PATH_SUFFIXES include)
 
@@ -22,23 +28,35 @@ if(NOT RCCL_FOUND)
     HINTS
         ${RCCL_ROOT}
         $ENV{RCCL_ROOT}
+        ${TP_DCU_ROOT}
+        ${DTK_ROOT}
+        $ENV{DTK_ROOT}
         ${ROCM_PATH}
         $ENV{ROCM_PATH}
+        /opt/dtk
         /opt/rocm
         PATH_SUFFIXES lib lib64)
 
+    set(RCCL_VERSION_CODE "")
     if(RCCL_INCLUDE_DIR AND EXISTS "${RCCL_INCLUDE_DIR}/rccl/rccl.h")
         file(STRINGS "${RCCL_INCLUDE_DIR}/rccl/rccl.h" RCCL_VERSION_LINE
              REGEX "^[ \t]*#define[ \t]+NCCL_VERSION_CODE[ \t]+[0-9]+.*$" LIMIT_COUNT 1)
-        string(REGEX REPLACE ".*NCCL_VERSION_CODE[ \t]+([0-9]+).*" "\\1"
-               RCCL_VERSION_CODE "${RCCL_VERSION_LINE}")
+        if(RCCL_VERSION_LINE)
+            string(REGEX REPLACE ".*NCCL_VERSION_CODE[ \t]+([0-9]+).*" "\\1"
+                   RCCL_VERSION_CODE "${RCCL_VERSION_LINE}")
+        endif()
         unset(RCCL_VERSION_LINE)
     endif()
 
     include(FindPackageHandleStandardArgs)
-    find_package_handle_standard_args(
-        RCCL REQUIRED_VARS RCCL_LIBRARY RCCL_INCLUDE_DIR
-        VERSION_VAR RCCL_VERSION_CODE)
+    if(RCCL_VERSION_CODE)
+        find_package_handle_standard_args(
+            RCCL REQUIRED_VARS RCCL_LIBRARY RCCL_INCLUDE_DIR
+            VERSION_VAR RCCL_VERSION_CODE)
+    else()
+        find_package_handle_standard_args(
+            RCCL REQUIRED_VARS RCCL_LIBRARY RCCL_INCLUDE_DIR)
+    endif()
 
     if(RCCL_FOUND)
         set(RCCL_INCLUDE_DIRS "${RCCL_INCLUDE_DIR}")
@@ -48,11 +66,13 @@ endif()
 
 if(RCCL_FOUND AND NOT TARGET tp::rccl)
     add_library(tp::rccl INTERFACE IMPORTED)
-    target_include_directories(tp::rccl INTERFACE "${RCCL_INCLUDE_DIRS}")
+    if(RCCL_INCLUDE_DIRS)
+        target_include_directories(tp::rccl INTERFACE "${RCCL_INCLUDE_DIRS}")
+    endif()
     target_link_libraries(tp::rccl INTERFACE "${RCCL_LIBRARIES}")
 endif()
 
-if(RCCL_FOUND AND RCCL_INCLUDE_DIRS AND
+if(RCCL_FOUND AND NOT USE_DCU AND RCCL_INCLUDE_DIRS AND
    EXISTS "${RCCL_INCLUDE_DIRS}/rccl/rccl.h")
     file(STRINGS "${RCCL_INCLUDE_DIRS}/rccl/rccl.h" RCCL_GATHER_SCATTER
          REGEX "^[ \t]*#define[ \t]+RCCL_GATHER_SCATTER[ \t]+1")

@@ -74,17 +74,18 @@ def _matches_variant(filename: str, variant: str, nightly: bool = False) -> bool
     """Match wheels against an index variant.
 
     Wheel versions carry a PEP 440 local label naming the build variant
-    ("+cu124", "+cpu"). Wheels without any local label are legacy cu124
-    builds on the stable channel. The release process appends a variant
-    label only on non-Darwin platforms, so macOS nightlies have none.
+    (for example "+cu128", "+dtk2604", "+rocm72", or "+cpu"). macOS wheels
+    carry no local variant label and are matched only under the "cpu" variant.
     """
+    del nightly
     version = filename.split("-", 2)[1] if filename.count("-") >= 2 else ""
     local_label = version.partition("+")[2]
     if variant == "cpu":
-        return local_label in ("", "cpu")
-    if local_label == variant:
-        return True
-    return variant == "cu124" and local_label == "" and not nightly
+        if local_label == "cpu":
+            return True
+        platform_tag = filename.rsplit("-", 1)[-1].removesuffix(".whl").lower()
+        return local_label == "" and "macosx" in platform_tag
+    return local_label == variant
 
 
 def _release_wheels(
@@ -263,7 +264,7 @@ def main() -> None:
         variant
         for variant in variants
         if not re.fullmatch(
-            r"(?:cu|rocm|maca|hpcc|mars|corex)[0-9]+(?:\.[a-z0-9]+)*|cpu",
+            r"(?:cu|rocm|maca|hpcc|mars|corex|dtk|dcu)[0-9]+(?:\.[a-z0-9]+)*|cpu",
             variant,
         )
     ]

@@ -284,6 +284,7 @@ int64_t dot_avx2(const X* x, const int8_t* w, int64_t K) {
     return sum + dot_scalar(x + k, w + k, K - k);
 }
 
+#if !defined(TP_NO_AVXVNNI_ASM)
 template<class X, int Rows>
 __attribute__((target("avx2,avxvnni")))
 void block_vnni(const X* x, const int8_t* w, int64_t K, int64_t padded_K,
@@ -320,6 +321,7 @@ void block_vnni(const X* x, const int8_t* w, int64_t K, int64_t padded_K,
         totals[r][c] += static_cast<int64_t>(value) * w[c * padded_K + k];
     }
 }
+#endif  // !defined(TP_NO_AVXVNNI_ASM)
 
 template<class X>
 void linear_vnni(const X* x, const int8_t* w, const int64_t* offsets,
@@ -360,7 +362,9 @@ void linear_vnni(const X* x, const int8_t* w, const int64_t* offsets,
                         w+n*g.padded_K,&totals[0][0],g.K,g.padded_K,rows,columns);
                     for (int r=0;r<rows;++r) for (int c=0;c<columns;++c)
                         store(row+r,n+c,totals[r][c],sums[r]);
-                } else if (rows == 2) {
+                }
+#if !defined(TP_NO_AVXVNNI_ASM)
+                else if (rows == 2) {
                     int64_t totals[2][4];
                     block_vnni<X,2>(x + row * g.K, w + n * g.padded_K, g.K, g.padded_K, columns, totals);
                     for (int r = 0; r < 2; ++r) for (int c = 0; c < columns; ++c) store(row + r, n + c, totals[r][c], sums[r]);
@@ -371,6 +375,7 @@ void linear_vnni(const X* x, const int8_t* w, const int64_t* offsets,
                         for (int c = 0; c < columns; ++c) store(row + r, n + c, totals[0][c], sums[r]);
                     }
                 }
+#endif
             }
         }
     });
@@ -439,7 +444,11 @@ void run(const Tensor& input, const Tensor& packed, const Tensor& offsets,
     if (!saturating && linear_integer_product(xp, packed, col, sc, wz, bp, g, out, xs, xz, ys, yz, relu, output_float)) return;
 #endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(TP_NO_AVXVNNI_ASM)
+    constexpr bool vnni = false;
+#else
     static const bool vnni = __builtin_cpu_supports("avxvnni");
+#endif
     if (g.linear && (vnni || saturating)) {
         linear_vnni(xp, wp, col, sc, wz, bp, g, out, xs, xz, ys, yz, relu, output_float,saturating);
         return;

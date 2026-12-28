@@ -244,7 +244,7 @@ set(P10_SOURCES
     # Generated
     ${GEN_CPP}
 )
-if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
+if(USE_CUDA OR USE_ROCM OR USE_DCU OR USE_METAX OR USE_COREX)
     set(TP_CUDA_BACKEND_SOURCES
         src/backend/cuda/CUDAAllocator.cpp
         src/backend/cuda/VMMArena.cpp
@@ -696,16 +696,15 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/Spectral2DKernels.cu
         src/backend/cuda/InplaceCompletionKernels.cu
     )
-    if(USE_ROCM)
+    if(USE_ROCM OR USE_DCU)
         # The wide-tiled fused schedule walks its operands with the
         # asynchronous shared/global copy instruction and derives the shared
         # window address from a generic-address conversion intrinsic, neither
-        # of which the AMD toolchain has; the schedule that draws them from is
-        # compiled out on this lane and the caller falls back (see
-        # AttentionKernels.cu).  The one-file-per-leaf fused schedule is the
-        # same story: it is written against the tensor-core kernels of one
-        # architecture generation and has no counterpart here, and nothing on
-        # this lane reaches it.
+        # of which the HIP/DTK toolchains have; the schedule is compiled out
+        # on this lane and the caller routes to the backend-native or fallback
+        # path (see AttentionKernels.cu).  The one-file-per-leaf fused schedule
+        # targets NVIDIA sm_80+ tensor-core primitives and has no counterpart
+        # here.
         list(REMOVE_ITEM TP_CUDA_BACKEND_SOURCES
             src/backend/cuda/transformers/WideTiledAttention.cu
             src/backend/cuda/transformers/FlashFwdDispatch.cpp
@@ -717,7 +716,23 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         endforeach()
         # Compile the hipify-staged translations instead of the originals.
         tp_map_sources(TP_CUDA_BACKEND_SOURCES ${TP_CUDA_BACKEND_SOURCES})
-        list(APPEND P10_SOURCES ${TP_CUDA_BACKEND_SOURCES})
+        if(USE_DCU)
+            # Split HIP device (.hip) TUs into a dedicated p10_dcu OBJECT target
+            # bound to the tp_dcu_device pool so pure C++ TUs in p10 compile
+            # unthrottled with C++20 STL precompiled headers and link via ld.lld.
+            set(TP_DCU_DEVICE_SOURCES "")
+            set(TP_DCU_HOST_SOURCES "")
+            foreach(_tp_src IN LISTS TP_CUDA_BACKEND_SOURCES)
+                if(_tp_src MATCHES "\\.hip$")
+                    list(APPEND TP_DCU_DEVICE_SOURCES "${_tp_src}")
+                else()
+                    list(APPEND TP_DCU_HOST_SOURCES "${_tp_src}")
+                endif()
+            endforeach()
+            list(APPEND P10_SOURCES ${TP_DCU_HOST_SOURCES})
+        else()
+            list(APPEND P10_SOURCES ${TP_CUDA_BACKEND_SOURCES})
+        endif()
         list(APPEND P10_SOURCES
             "${TP_HIP_STAGING}/p10/src/backend/hip/NCCLContext.cpp")
         # The staged tree also carries translated copies of every shared
@@ -887,7 +902,7 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
     else()
         list(APPEND TP_CUDA_BACKEND_SOURCES src/backend/cuda/NCCLContext.cpp)
         # Keep the one-file-per-leaf fused attention schedule in its own
-        # object target, the same split PyTorch uses for flash_attention.
+        # object target to bound compiler memory usage independently.
         # The leaves are the heaviest compiler-memory consumers (a single
         # sm80-schedule TU peaks around 4 GiB), so the target gets a
         # dedicated Ninja job pool while every other TU can still use the
@@ -1195,7 +1210,8 @@ function(tp_add_cpu_kernel_isa_tier TIER)
             COMPILE_DEFINITIONS "${_defs}"
             COMPILE_OPTIONS "${ARGN}"
             OBJECT_DEPENDS "${IMPL}"
-            SKIP_UNITY_BUILD_INCLUSION ON)
+            SKIP_UNITY_BUILD_INCLUSION ON
+            SKIP_PRECOMPILE_HEADERS ON)
         set_property(GLOBAL APPEND PROPERTY TP_P10_ISA_TIER_SOURCES "${_wrapper}")
     endforeach()
 endfunction()
@@ -1679,6 +1695,32 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i386|i686")
     if(TP_CXX_AVX512_FOUND AND NOT MSVC)
         target_compile_definitions(p10 PUBLIC HAVE_AVX512_CPU_DEFINITION)
     endif()
+    # Probe whether the host assembler supports newer target-attributed ISA
+    # extensions (AVX512-BF16 requires binutils >= 2.33, AVX-VNNI >= 2.36);
+    # older enterprise Linux assemblers otherwise reject the emitted mnemonics.
+    if(NOT MSVC)
+        include(CheckCXXSourceCompiles)
+        check_cxx_source_compiles("
+            #include <immintrin.h>
+            __attribute__((target(\"avx512f,avx512bw,avx512bf16\")))
+            __m256i _tp_probe_bf16(__m512 x) { return (__m256i)_mm512_cvtneps_pbh(x); }
+            int main() { return 0; }
+        " TP_CXX_AVX512BF16_ASM_FOUND)
+        if(NOT TP_CXX_AVX512BF16_ASM_FOUND)
+            target_compile_definitions(p10 PRIVATE TP_NO_AVX512BF16_ASM)
+            message(STATUS "Host assembler lacks AVX512-BF16 support; disabling target-attributed AVX512-BF16 CPU paths.")
+        endif()
+        check_cxx_source_compiles("
+            #include <immintrin.h>
+            __attribute__((target(\"avx2,avxvnni\")))
+            __m256i _tp_probe_vnni(__m256i a, __m256i b, __m256i c) { return _mm256_dpbusd_epi32(a, b, c); }
+            int main() { return 0; }
+        " TP_CXX_AVXVNNI_ASM_FOUND)
+        if(NOT TP_CXX_AVXVNNI_ASM_FOUND)
+            target_compile_definitions(p10 PRIVATE TP_NO_AVXVNNI_ASM)
+            message(STATUS "Host assembler lacks AVX-VNNI support; disabling target-attributed AVX-VNNI CPU paths.")
+        endif()
+    endif()
 elseif(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(powerpc|ppc)64" AND TP_CXX_VSX_FOUND)
     target_compile_definitions(p10 PUBLIC HAVE_VSX_CPU_DEFINITION)
 elseif(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "s390x|S390" AND TP_CXX_ZVECTOR_FOUND)
@@ -1709,9 +1751,22 @@ if(USE_CUDA)
 endif()
 # Exclude generated files from UNITY_BUILD as they might cause conflicts or be too large
 set_source_files_properties(${GEN_CPP} ${GEN_TPX_OPS_CPP} PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+if(USE_DCU AND NOT MSVC)
+    # Generated operator and autograd dispatch shards are thin forwarding tables
+    # (~90s each at -O3); compile them at -O1 and skip PCH (different -O level).
+    set_source_files_properties(${GEN_CPP} ${GEN_TPX_OPS_CPP} PROPERTIES
+        COMPILE_OPTIONS "-O1"
+        SKIP_PRECOMPILE_HEADERS ON)
+endif()
 if(CMAKE_GENERATOR MATCHES "Ninja")
     set_property(TARGET p10 PROPERTY JOB_POOL_LINK link)
-    if(USE_CUDA)
+    if(USE_DCU)
+        # Device .hip TUs live in p10_dcu (bound to tp_dcu_device), keeping
+        # pure C++ TUs in p10 unthrottled across all CPU cores.
+        if(NOT TP_DCU_DEVICE_SOURCES)
+            set_property(TARGET p10 PROPERTY JOB_POOL_COMPILE tp_dcu_device)
+        endif()
+    elseif(USE_CUDA)
         # Only bind p10 itself to cuda_compile when device TUs still live
         # directly in p10 (ROCm/MetaX/CoreX); standard CUDA builds place .cu
         # files in p10_cuda / p10_cuda_flash so pure C++ TUs run unthrottled.
@@ -1729,7 +1784,7 @@ target_include_directories(p10 PUBLIC
     $<INSTALL_INTERFACE:include>
     ${GEN_BASE_DIR}
 )
-if(USE_ROCM)
+if(USE_ROCM OR USE_DCU)
     # Staged headers (translated CUDA-spelling names) must win over the
     # originals for every TU in this target, hence BEFORE on the prefix.
     target_include_directories(p10 BEFORE PUBLIC
@@ -1842,14 +1897,25 @@ if(USE_CUDA)
          target_compile_definitions(p10 PRIVATE USE_CUDNN TP_HAS_CUDNN_FRONTEND)
     endif()
 endif()
-if(USE_ROCM)
-    target_include_directories(p10 SYSTEM PRIVATE ${RCCL_INCLUDE_DIRS})
-    target_link_libraries(p10 PRIVATE tp::rccl)
+if(USE_ROCM OR USE_DCU)
+    if(USE_RCCL)
+        target_include_directories(p10 SYSTEM PRIVATE ${RCCL_INCLUDE_DIRS})
+        target_link_libraries(p10 PRIVATE tp::rccl)
+        target_compile_definitions(p10 PRIVATE USE_RCCL)
+    endif()
     target_link_libraries(p10 PRIVATE ${TP_HIP_LIBRARIES})
     # The staged tree keeps the CUDA-spelling guard names, so the target
     # carries both defines: existing #ifdef USE_CUDA blocks activate and
     # route to the HIP-backed implementations.
-    target_compile_definitions(p10 PRIVATE USE_CUDA USE_ROCM USE_RCCL)
+    target_compile_definitions(p10 PRIVATE USE_CUDA USE_ROCM)
+    if(USE_DCU)
+        target_compile_definitions(p10 PUBLIC USE_DCU)
+        target_compile_definitions(p10 PRIVATE TP_WARP_SIZE=64 HIPBLAS_V2)
+        if(TP_DCU_GCC_TOOLCHAIN)
+            target_link_options(p10 PRIVATE
+                $<$<LINK_LANGUAGE:HIP>:--gcc-toolchain=${TP_DCU_GCC_TOOLCHAIN}>)
+        endif()
+    endif()
     if(USE_CUDNN)
         # The staged compatibility header re-creates the descriptor-style
         # DNN surface on top of MIOpen; this define activates the guarded
@@ -1923,25 +1989,28 @@ set_source_files_properties(
     PROPERTIES
         COMPILE_OPTIONS "${_TP_FFT_COMPILE_OPTIONS}"
         COMPILE_DEFINITIONS "POCKETFFT_CACHE_SIZE=16"
+        SKIP_PRECOMPILE_HEADERS ON
 )
 
 # Special-function loops call libm per element.  Dropping the errno side
 # effects lets the compiler keep those calls from serializing the hot loop.
 set_source_files_properties(
     src/backend/cpu/SpecialKernels.cpp
-    PROPERTIES COMPILE_OPTIONS "-fno-math-errno;-fno-trapping-math"
+    PROPERTIES
+        COMPILE_OPTIONS "-fno-math-errno;-fno-trapping-math"
+        SKIP_PRECOMPILE_HEADERS ON
 )
 
 # The fused-attention leaves are split into their own object target so Ninja
 # can bound their peak compiler-memory usage with a dedicated job pool while
-# the remaining CUDA and C++ translation units keep full parallelism.  This
-# mirrors PyTorch's flash_attention object library and FLASH_ATTENTION_MAX_JOBS
-# pool, but keeps the complete CUDA architecture catalog for every leaf.
+# the remaining CUDA and C++ translation units keep full parallelism.  The
+# pool concurrency is controlled by FLASH_ATTENTION_MAX_JOBS while preserving
+# the complete CUDA architecture catalog for every leaf.
 # Separate standard CUDA .cu translation units into an OBJECT library on
 # non-MSVC platforms so Ninja applies the bounded cuda_compile pool only to
 # nvcc invocations while the 300+ pure C++ sources in p10 compile across all
 # CPU cores without throttling.
-if(USE_CUDA AND NOT MSVC AND NOT USE_ROCM AND NOT USE_METAX AND NOT USE_COREX AND TP_CUDA_DEVICE_SOURCES)
+if(USE_CUDA AND NOT MSVC AND NOT USE_ROCM AND NOT USE_DCU AND NOT USE_METAX AND NOT USE_COREX AND TP_CUDA_DEVICE_SOURCES)
     add_library(p10_cuda OBJECT ${TP_CUDA_DEVICE_SOURCES})
     add_dependencies(p10_cuda generate_code)
     get_target_property(_tp_p10_cuda_includes p10 INCLUDE_DIRECTORIES)
@@ -1967,8 +2036,44 @@ if(USE_CUDA AND NOT MSVC AND NOT USE_ROCM AND NOT USE_METAX AND NOT USE_COREX AN
     target_sources(p10 PRIVATE $<TARGET_OBJECTS:p10_cuda>)
 endif()
 
+if(USE_DCU AND NOT MSVC AND TP_DCU_DEVICE_SOURCES)
+    option(TP_DCU_HIP_O2_COLD
+        "Compile non-hot DCU HIP kernels at -O2 while keeping hot compute kernels at -O3" ON)
+    if(TP_DCU_HIP_O2_COLD)
+        foreach(_tp_src IN LISTS TP_DCU_DEVICE_SOURCES)
+            if(NOT _tp_src MATCHES "(Attention|Fp8|Softmax|Norm|Reduce|Reduction|Gemm|Conv|Blas|MatMul|Copy|BinaryAdd|BinaryMul|LinearAlgebra)")
+                set_source_files_properties("${_tp_src}" PROPERTIES
+                    COMPILE_OPTIONS "-O2")
+            endif()
+        endforeach()
+    endif()
+    add_library(p10_dcu OBJECT ${TP_DCU_DEVICE_SOURCES})
+    add_dependencies(p10_dcu generate_code)
+    get_target_property(_tp_p10_dcu_includes p10 INCLUDE_DIRECTORIES)
+    get_target_property(_tp_p10_dcu_defs p10 COMPILE_DEFINITIONS)
+    get_target_property(_tp_p10_dcu_opts p10 COMPILE_OPTIONS)
+    if(_tp_p10_dcu_includes)
+        target_include_directories(p10_dcu PRIVATE ${_tp_p10_dcu_includes})
+    endif()
+    if(TP_HIP_INCLUDE_DIRS)
+        target_include_directories(p10_dcu SYSTEM PRIVATE ${TP_HIP_INCLUDE_DIRS})
+    endif()
+    if(_tp_p10_dcu_defs)
+        target_compile_definitions(p10_dcu PRIVATE ${_tp_p10_dcu_defs})
+    endif()
+    target_compile_definitions(p10_dcu PRIVATE p10_EXPORTS)
+    if(_tp_p10_dcu_opts)
+        target_compile_options(p10_dcu PRIVATE ${_tp_p10_dcu_opts})
+    endif()
+    set_target_properties(p10_dcu PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+        set_property(TARGET p10_dcu PROPERTY JOB_POOL_COMPILE tp_dcu_device)
+    endif()
+    target_sources(p10 PRIVATE $<TARGET_OBJECTS:p10_dcu>)
+endif()
+
 # Optional C++20 STL precompiled header for pure-C++ p10 sources (safe because
-# device .cu files live in p10_cuda / p10_cuda_flash).
+# device TUs live in p10_cuda / p10_cuda_flash / p10_dcu).
 if(TP_USE_PCH AND NOT MSVC AND NOT USE_ROCM AND NOT USE_METAX AND NOT USE_COREX)
     target_precompile_headers(p10 PRIVATE
         <algorithm>
@@ -1977,17 +2082,19 @@ if(TP_USE_PCH AND NOT MSVC AND NOT USE_ROCM AND NOT USE_METAX AND NOT USE_COREX)
         <cstddef>
         <cstdint>
         <cstring>
+        <functional>
         <memory>
         <optional>
         <stdexcept>
         <string>
         <tuple>
+        <type_traits>
         <utility>
         <vector>
     )
 endif()
 
-if(USE_CUDA AND NOT USE_ROCM AND NOT USE_METAX AND NOT USE_COREX AND TP_CUDA_FLASH_SOURCES)
+if(USE_CUDA AND NOT USE_ROCM AND NOT USE_DCU AND NOT USE_METAX AND NOT USE_COREX AND TP_CUDA_FLASH_SOURCES)
     add_library(p10_cuda_flash OBJECT ${TP_CUDA_FLASH_SOURCES})
     add_dependencies(p10_cuda_flash generate_code)
     # Copy p10's fully-populated compile interface rather than referring

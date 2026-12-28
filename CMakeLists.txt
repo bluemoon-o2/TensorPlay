@@ -15,6 +15,7 @@ list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake/Modules)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 if(APPLE)
     set(CMAKE_MACOSX_RPATH ON)
@@ -24,26 +25,37 @@ if(NOT WIN32)
     set(CMAKE_BUILD_WITH_INSTALL_RPATH FALSE)
 endif()
 
-# Auto-detect CUDA: default to ON only when an nvcc is available so that a
-# plain `pip install .` on a CPU-only machine still builds successfully.
+# Auto-detect CUDA: default to ON only when an nvcc is available and no other
+# GPU backend was explicitly requested so that a plain `pip install .` on a
+# CPU-only machine still builds successfully.
 if(NOT DEFINED USE_CUDA)
-    find_program(NVCC_CANDIDATE nvcc)
-    if(NVCC_CANDIDATE)
-        set(USE_CUDA ON)
-    else()
+    if(USE_ROCM OR USE_DCU OR USE_METAX OR USE_COREX)
         set(USE_CUDA OFF)
+    else()
+        find_program(NVCC_CANDIDATE nvcc)
+        if(NVCC_CANDIDATE)
+            set(USE_CUDA ON)
+        else()
+            set(USE_CUDA OFF)
+        endif()
     endif()
 endif()
 option(USE_CUDA "Enable CUDA support" ${USE_CUDA})
 option(USE_METAX "Enable MetaX GPU (MACA) support" OFF)
 option(USE_COREX "Enable 天数智芯 Iluvatar (CoreX) support" OFF)
+option(USE_DCU "Enable Hygon DCU (DTK/HIP) support" OFF)
 if(USE_METAX AND USE_CUDA)
     message(FATAL_ERROR
         "USE_CUDA and USE_METAX are mutually exclusive; pick one GPU backend per build.")
 endif()
-if(USE_COREX AND (USE_CUDA OR USE_ROCM OR USE_METAX))
+if(USE_COREX AND (USE_CUDA OR USE_ROCM OR USE_METAX OR USE_DCU))
     message(FATAL_ERROR
-        "USE_COREX is mutually exclusive with USE_CUDA, USE_ROCM and USE_METAX; "
+        "USE_COREX is mutually exclusive with USE_CUDA, USE_ROCM, USE_METAX and USE_DCU; "
+        "pick one GPU backend per build.")
+endif()
+if(USE_DCU AND (USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX))
+    message(FATAL_ERROR
+        "USE_DCU is mutually exclusive with USE_CUDA, USE_ROCM, USE_METAX and USE_COREX; "
         "pick one GPU backend per build.")
 endif()
 if(USE_METAX OR USE_COREX)
@@ -65,18 +77,32 @@ if((NOT DEFINED CMAKE_CUDA_HOST_COMPILER OR NOT CMAKE_CUDA_HOST_COMPILER) AND
         "Host compiler used by the CUDA compiler")
 endif()
 
-# AMD GPU support via the HIP toolchain.  Mutually exclusive with CUDA: the
-# HIP backend registers the same device and dispatch slots, so one build can
-# serve only one of the two runtimes.
+# AMD GPU support via the HIP toolchain.  Mutually exclusive with other GPU
+# backends: all GPU backends register the same device and dispatch slots, so
+# one build can serve only one runtime.
 option(USE_ROCM "Enable AMD GPU (HIP) support" OFF)
-if(USE_ROCM AND USE_CUDA)
-    message(FATAL_ERROR "USE_CUDA and USE_ROCM are mutually exclusive; pick one GPU backend per build.")
+if(USE_ROCM AND (USE_CUDA OR USE_METAX OR USE_COREX OR USE_DCU))
+    message(FATAL_ERROR
+        "USE_ROCM is mutually exclusive with USE_CUDA, USE_METAX, USE_COREX and USE_DCU; "
+        "pick one GPU backend per build.")
 endif()
 
 if(USE_ROCM)
     include(cmake/LoadHIP.cmake)
     if(NOT TP_FOUND_HIP)
         message(FATAL_ERROR "USE_ROCM requested but no usable HIP toolchain was found.")
+    endif()
+endif()
+
+# Hygon DCU support via the DTK/HIP toolchain.  Uses the same hipified
+# backend substrate as ROCm while configuring DTK paths, GCC toolchain
+# forwarding, wave64 defaults, and compressed device images natively.
+if(USE_DCU)
+    include(cmake/LoadDCU.cmake)
+    if(NOT TP_FOUND_DCU)
+        message(FATAL_ERROR
+            "USE_DCU requested but no usable Hygon DTK toolchain was found. "
+            "Set DTK_ROOT to the DTK installation root.")
     endif()
 endif()
 
@@ -105,10 +131,14 @@ if(USE_COREX)
     endif()
 endif()
 
-if(USE_ROCM)
+if(USE_ROCM OR USE_DCU)
     # Stage the CUDA-backed sources into the build tree and translate them
     # to HIP (API-name rewrite + file renames; see tools/amd_build).
     set(TP_HIP_STAGING "${CMAKE_BINARY_DIR}/hipified")
+    set(_tp_hipify_extra_args "")
+    if(USE_DCU)
+        list(APPEND _tp_hipify_extra_args "--incremental")
+    endif()
     execute_process(
         COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
                 ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/amd_build/build_amd.py
@@ -117,6 +147,7 @@ if(USE_ROCM)
                 --subdir src/bindings/python
                 --ignore tests
                 --ignore benchmark
+                ${_tp_hipify_extra_args}
         RESULT_VARIABLE TP_HIPIFY_RESULT)
     if(NOT TP_HIPIFY_RESULT EQUAL 0)
         message(FATAL_ERROR "GPU source staging failed with ${TP_HIPIFY_RESULT}")
@@ -217,11 +248,9 @@ if(USE_CUDA)
         endif()
         string(REPLACE ";" " " NVCC_FLASH_ARCH_FLAGS_EXTRA "${TP_CUDA_FLASH_ARCH_FLAGS}")
         message(STATUS "Added FlashAttention CUDA NVCC flags for: ${NVCC_FLASH_ARCH_FLAGS_EXTRA}")
-        # Compress the embedded device images.  This is the same policy the
-        # PyTorch binary wheels use: compress every fatbin image, and on
-        # CUDA 13+ ask for the size-oriented codec.  It shrinks both the
-        # installed library and the wheel, which matters much more once a
-        # wheel carries more than one GPU architecture.
+        # Compress every embedded fatbin image, and on CUDA 13+ select the
+        # size-oriented codec by default.  This shrinks both the installed
+        # library and multi-architecture wheels substantially.
         option(TP_CUDA_FAST_FATBIN
             "Use speed-oriented fatbin compression for faster local CUDA builds" OFF)
         string(APPEND CMAKE_CUDA_FLAGS " -Xfatbin -compress-all")
@@ -232,11 +261,10 @@ if(USE_CUDA)
                 string(APPEND CMAKE_CUDA_FLAGS " -compress-mode=size")
             endif()
         endif()
-        # Compile gencode targets in parallel (matching PyTorch's nvcc
-        # `--threads 2`).  Two architecture compiles per translation unit
-        # keep all four cores of the hosted 4-core/16 GB runners busy while
-        # four concurrent frontend/ptxas processes stay well inside 16 GB;
-        # the Ninja job pool caps how many translation units run at once.
+        # Compile gencode targets in parallel (`--threads 2` for multi-arch).
+        # Two architecture compiles per translation unit keep four-core 16 GB
+        # runners busy while four concurrent frontend/ptxas processes stay
+        # well inside 16 GB; the Ninja job pool caps concurrent TUs.
         if(NOT DEFINED TP_CUDA_NVCC_THREADS AND DEFINED ENV{TP_CUDA_NVCC_THREADS})
             set(TP_CUDA_NVCC_THREADS "$ENV{TP_CUDA_NVCC_THREADS}")
         endif()
@@ -327,6 +355,8 @@ elseif(USE_COREX)
     # rule in cmake/LoadCOREX.cmake; the host sources use the same headers.
     string(APPEND CMAKE_CXX_FLAGS " -DUSE_CUDA")
     message(STATUS "GPU backend: CoreX (${TP_COREX_PATH})")
+elseif(USE_DCU)
+    message(STATUS "GPU backend: Hygon DCU DTK ${TP_DCU_VERSION} (${TP_DCU_ROOT}, arch=${TP_DCU_ARCH})")
 else()
     message(STATUS "CUDA support disabled by user or not found.")
 endif()
@@ -374,6 +404,13 @@ if(USE_ROCM)
         message(STATUS "AMD backend: DNN support enabled via MIOpen (${TP_ROCM_PATH}/lib/libMIOpen.so)")
     else()
         message(STATUS "MIOpen not found; AMD backend will be built without DNN support.")
+    endif()
+elseif(USE_DCU)
+    if(TP_DCU_HAS_MIOPEN)
+        set(USE_CUDNN ON)
+        message(STATUS "DCU backend: DNN support enabled via MIOpen (${TP_DCU_LIBRARY_DIR}/libMIOpen.so)")
+    else()
+        message(STATUS "MIOpen not found; DCU backend will be built without DNN support.")
     endif()
 endif()
 if(USE_CUDA)
@@ -641,16 +678,36 @@ macro(tp_add_third_party DIRECTORY)
     set(CMAKE_CXX_FLAGS "${_TP_CXX_FLAGS_SAVED}")
 endmacro()
 
-option(USE_CCACHE "Speed up rebuilds with ccache when found (preserves depfiles on C++/CUDA hits)" OFF)
+set(_tp_ccache_default OFF)
+if(USE_DCU)
+    find_program(_tp_ccache_probe ccache
+        HINTS "$ENV{HOME}/tensorplay-work/bin" "/tmp/tp-venv/bin")
+    if(_tp_ccache_probe)
+        set(_tp_ccache_default ON)
+    endif()
+endif()
+option(USE_CCACHE "Speed up rebuilds with ccache when found (preserves depfiles on C++/CUDA/HIP hits)" ${_tp_ccache_default})
 option(USE_SCCACHE "Speed up rebuilds with the sccache compiler launcher when found" ON)
-option(TP_USE_PCH "Use STL precompiled headers for pure-C++ p10 translation units" OFF)
+if(USE_DCU AND NOT MSVC)
+    set(_tp_pch_default ON)
+else()
+    set(_tp_pch_default OFF)
+endif()
+option(TP_USE_PCH "Use STL precompiled headers for pure-C++ p10 translation units" ${_tp_pch_default})
 set(_tp_launcher_configured FALSE)
 if(USE_CCACHE)
-    find_program(CCACHE_EXECUTABLE ccache)
+    find_program(CCACHE_EXECUTABLE ccache
+        HINTS "$ENV{HOME}/tensorplay-work/bin" "/tmp/tp-venv/bin")
     if(CCACHE_EXECUTABLE)
+        if(USE_DCU)
+            set(_tp_ccache_cmd
+                "${CMAKE_COMMAND};-E;env;CCACHE_COMPILERCHECK=content;CCACHE_SLOPPINESS=pch_defines,time_macros;${CCACHE_EXECUTABLE}")
+        else()
+            set(_tp_ccache_cmd "${CCACHE_EXECUTABLE}")
+        endif()
         foreach(_LANG C CXX CUDA HIP)
             set(CMAKE_${_LANG}_COMPILER_LAUNCHER
-                "${CCACHE_EXECUTABLE}"
+                "${_tp_ccache_cmd}"
                 CACHE STRING "${_LANG} compiler launcher" FORCE)
         endforeach()
         if(USE_CUDA)
@@ -658,7 +715,7 @@ if(USE_CCACHE)
             set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_LIBRARIES 0)
             set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_OBJECTS 0)
         endif()
-        if(USE_ROCM)
+        if(USE_ROCM OR USE_DCU)
             set(CMAKE_HIP_USE_RESPONSE_FILE_FOR_INCLUDES 0)
             set(CMAKE_HIP_USE_RESPONSE_FILE_FOR_LIBRARIES 0)
             set(CMAKE_HIP_USE_RESPONSE_FILE_FOR_OBJECTS 0)
@@ -682,7 +739,7 @@ if(NOT _tp_launcher_configured AND USE_SCCACHE)
             set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_LIBRARIES 0)
             set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_OBJECTS 0)
         endif()
-        if(USE_ROCM)
+        if(USE_ROCM OR USE_DCU)
             set(CMAKE_HIP_USE_RESPONSE_FILE_FOR_INCLUDES 0)
             set(CMAKE_HIP_USE_RESPONSE_FILE_FOR_LIBRARIES 0)
             set(CMAKE_HIP_USE_RESPONSE_FILE_FOR_OBJECTS 0)
@@ -704,22 +761,49 @@ endif()
 option(TP_USE_FAST_LINKER "Use a fast linker (mold/lld/gold) when available" ${_tp_fast_linker_default})
 if(TP_USE_FAST_LINKER AND NOT WIN32 AND NOT APPLE AND NOT USE_METAX AND NOT USE_COREX)
     include(CheckLinkerFlag)
+    set(_tp_lld_hints "")
+    if(USE_DCU AND TP_DCU_ROOT)
+        list(APPEND _tp_lld_hints "${TP_DCU_ROOT}/llvm/bin" "${TP_DCU_ROOT}/dcc/bin")
+    endif()
     find_program(TP_MOLD_EXECUTABLE mold)
-    find_program(TP_LLD_EXECUTABLE ld.lld)
+    find_program(TP_LLD_EXECUTABLE ld.lld HINTS ${_tp_lld_hints})
     find_program(TP_GOLD_EXECUTABLE ld.gold)
     set(_tp_selected_linker "")
     if(TP_MOLD_EXECUTABLE)
         check_linker_flag(CXX "-fuse-ld=mold" TP_HAVE_MOLD_FLAG)
         if(TP_HAVE_MOLD_FLAG)
             add_link_options($<$<LINK_LANGUAGE:CXX>:-fuse-ld=mold>)
+            if(USE_ROCM OR USE_DCU)
+                add_link_options($<$<LINK_LANGUAGE:HIP>:-fuse-ld=mold>)
+            endif()
             set(_tp_selected_linker "mold (${TP_MOLD_EXECUTABLE})")
         endif()
     endif()
     if(NOT _tp_selected_linker AND TP_LLD_EXECUTABLE)
-        check_linker_flag(CXX "-fuse-ld=lld" TP_HAVE_LLD_FLAG)
-        if(TP_HAVE_LLD_FLAG)
-            add_link_options($<$<LINK_LANGUAGE:CXX>:-fuse-ld=lld>)
-            set(_tp_selected_linker "lld (${TP_LLD_EXECUTABLE})")
+        get_filename_component(_tp_lld_dir "${TP_LLD_EXECUTABLE}" DIRECTORY)
+        check_linker_flag(CXX "-B${_tp_lld_dir};-fuse-ld=lld;-Wl,--threads=0" TP_HAVE_LLD_THREADS_FLAG)
+        if(TP_HAVE_LLD_THREADS_FLAG)
+            add_link_options(
+                $<$<LINK_LANGUAGE:CXX>:-B${_tp_lld_dir}>
+                $<$<LINK_LANGUAGE:CXX>:-fuse-ld=lld>
+                $<$<LINK_LANGUAGE:CXX>:-Wl,--threads=0>)
+            if(USE_ROCM OR USE_DCU)
+                add_link_options(
+                    $<$<LINK_LANGUAGE:HIP>:-fuse-ld=lld>
+                    $<$<LINK_LANGUAGE:HIP>:-Wl,--threads=0>)
+            endif()
+            set(_tp_selected_linker "lld (${TP_LLD_EXECUTABLE}, --threads=0)")
+        else()
+            check_linker_flag(CXX "-B${_tp_lld_dir};-fuse-ld=lld" TP_HAVE_LLD_FLAG)
+            if(TP_HAVE_LLD_FLAG)
+                add_link_options(
+                    $<$<LINK_LANGUAGE:CXX>:-B${_tp_lld_dir}>
+                    $<$<LINK_LANGUAGE:CXX>:-fuse-ld=lld>)
+                if(USE_ROCM OR USE_DCU)
+                    add_link_options($<$<LINK_LANGUAGE:HIP>:-fuse-ld=lld>)
+                endif()
+                set(_tp_selected_linker "lld (${TP_LLD_EXECUTABLE})")
+            endif()
         endif()
     endif()
     if(NOT _tp_selected_linker AND TP_GOLD_EXECUTABLE)
@@ -771,8 +855,8 @@ if(CMAKE_GENERATOR MATCHES "Ninja")
             "TP_CUDA_COMPILE_JOBS must be a positive integer, got '${TP_CUDA_COMPILE_JOBS}'")
     endif()
     # The fused attention leaves are the largest CUDA translation units
-    # (several GB of peak compiler memory each).  Give them their own pool,
-    # matching PyTorch's FLASH_ATTENTION_MAX_JOBS, so the rest of the build
+    # (several GB of peak compiler memory each).  Give them their own pool
+    # (overridable via FLASH_ATTENTION_MAX_JOBS), so the rest of the build
     # is not throttled to two jobs while the heavy leaves cannot run
     # unboundedly on a 16 GB hosted runner.
     if(NOT DEFINED TP_FLASH_ATTENTION_COMPILE_JOBS AND DEFINED ENV{FLASH_ATTENTION_MAX_JOBS}
@@ -861,6 +945,7 @@ if(USE_COREX AND TP_COREX_CUDA_VERSION)
 elseif(USE_METAX AND TP_MACA_CUDA_VERSION)
     set(TP_EFFECTIVE_CUDA_VERSION "${TP_MACA_CUDA_VERSION}")
 endif()
+string(REPLACE ";" "," TP_DCU_ARCH_STR "${TP_DCU_ARCH}")
 add_custom_target(
     gen_tensorplay_version ALL
     COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
@@ -874,6 +959,8 @@ add_custom_target(
             --metax-version $<IF:$<BOOL:${TP_MACA_VERSION}>,${TP_MACA_VERSION},>
             --metax-arch $<IF:$<BOOL:${USE_METAX}>,${TP_MACA_DEVICE_ARCH},>
             --metax-stack $<IF:$<BOOL:${USE_METAX}>,${TP_MACA_STACK},>
+            --dcu-version $<IF:$<BOOL:${TP_DCU_VERSION}>,${TP_DCU_VERSION},>
+            --dcu-arch $<IF:$<BOOL:${USE_DCU}>,${TP_DCU_ARCH_STR},>
     BYPRODUCTS ${TP_VERSION_PY}
     COMMENT "Regenerating tensorplay/version.py"
 )
@@ -1201,13 +1288,29 @@ endif()
 option(USE_MKLDNN "Enable oneDNN for deep learning primitives" ON)
 option(USE_NATIVE_ARCH "Let dependencies tune for the build host (-march=native / HostOpts)" OFF)
 option(USE_NCCL "Use NCCL for tensorplay.distributed" ON)
-option(USE_RCCL "Use RCCL for tensorplay.distributed" OFF)
+if(USE_ROCM OR USE_DCU)
+    set(_tp_rccl_default ON)
+else()
+    set(_tp_rccl_default OFF)
+endif()
+option(USE_RCCL "Use RCCL for tensorplay.distributed" ${_tp_rccl_default})
 if(USE_ROCM)
     set(USE_RCCL ON CACHE BOOL "Use RCCL for tensorplay.distributed" FORCE)
     set(USE_NCCL OFF CACHE BOOL "Use NCCL for tensorplay.distributed" FORCE)
     find_package(RCCL REQUIRED)
+elseif(USE_DCU)
+    set(USE_NCCL OFF CACHE BOOL "Use NCCL for tensorplay.distributed" FORCE)
+    if(USE_RCCL)
+        find_package(RCCL QUIET)
+        if(RCCL_FOUND)
+            message(STATUS "DCU backend: RCCL enabled (${RCCL_LIBRARIES})")
+        else()
+            set(USE_RCCL OFF CACHE BOOL "Use RCCL for tensorplay.distributed" FORCE)
+            message(STATUS "DCU backend: librccl.so not found; building without RCCL.")
+        endif()
+    endif()
 elseif(USE_RCCL)
-    message(FATAL_ERROR "USE_RCCL requires USE_ROCM=ON.")
+    message(FATAL_ERROR "USE_RCCL requires USE_ROCM=ON or USE_DCU=ON.")
 endif()
 # Compatibility alias for the historical knob name.
 if(DEFINED USE_ONEDNN AND NOT DEFINED USE_MKLDNN)
@@ -1415,6 +1518,17 @@ elseif(USE_COREX)
     else()
         set(TP_CUDNN_INFO "cuDNN disabled")
     endif()
+elseif(USE_DCU)
+    if(TP_DCU_VERSION)
+        set(TP_CUDA_INFO "Hygon DCU DTK ${TP_DCU_VERSION} (HIP ${TP_HIP_VERSION}, arch=${TP_DCU_ARCH_STR})")
+    else()
+        set(TP_CUDA_INFO "Hygon DCU (HIP ${TP_HIP_VERSION}, arch=${TP_DCU_ARCH_STR})")
+    endif()
+    if(USE_CUDNN)
+        set(TP_CUDNN_INFO "MIOpen enabled")
+    else()
+        set(TP_CUDNN_INFO "MIOpen disabled")
+    endif()
 else()
     set(TP_CUDA_INFO "CUDA disabled")
     set(TP_CUDNN_INFO "cuDNN disabled")
@@ -1500,6 +1614,7 @@ list(APPEND TP_BUILD_SETTINGS_LIST "TENSORPLAY_VERSION=${TENSORPLAY_VERSION}")
 list(APPEND TP_BUILD_SETTINGS_LIST "USE_CUDA=${TP_USE_CUDA_VAL}")
 list(APPEND TP_BUILD_SETTINGS_LIST "USE_CUDNN=${TP_USE_CUDNN_VAL}")
 list(APPEND TP_BUILD_SETTINGS_LIST "USE_CUSPARSELT=OFF")
+list(APPEND TP_BUILD_SETTINGS_LIST "USE_DCU=${USE_DCU}")
 list(APPEND TP_BUILD_SETTINGS_LIST "USE_GFLAGS=OFF")
 list(APPEND TP_BUILD_SETTINGS_LIST "USE_GLOG=OFF")
 list(APPEND TP_BUILD_SETTINGS_LIST "USE_GLOO=ON")
@@ -1582,6 +1697,15 @@ set_source_files_properties(
     ${GEN_CPYTHON_CPPS} ${GEN_PYTHON_DISPATCH_CPP}
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
+if(USE_DCU AND NOT MSVC)
+    # Generated Python/C++ dispatch shards are thin arg-parsing and forwarding
+    # glue; compiling them at -O1 cuts cold CXX build time substantially with
+    # no impact on GPU kernel throughput.
+    set_source_files_properties(
+        ${GEN_CPYTHON_CPPS} ${GEN_PYTHON_DISPATCH_CPP}
+        PROPERTIES COMPILE_OPTIONS "-O1"
+    )
+endif()
 
 option(BUILD_SHARED_LIBS "Build shared libraries" ON)
 # statically linked into the single Python extension (_C.pyd).  This avoids
@@ -1595,6 +1719,14 @@ endif()
 add_subdirectory(p10)
 # Add tpx
 add_subdirectory(tpx)
+if(TP_USE_PCH AND NOT MSVC)
+    # tpx/src/Engine.cpp uses explicit -mavx2 -mfma flags; exclude it from p10's
+    # baseline PCH so GCC does not warn about option mismatch.
+    set_source_files_properties(
+        "${CMAKE_CURRENT_SOURCE_DIR}/tpx/src/Engine.cpp"
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON
+    )
+endif()
 
 # Add stax (Optional)
 add_subdirectory(stax)
@@ -1766,6 +1898,9 @@ if(TP_USE_GLOO)
     list(APPEND TP_DISTRIBUTED_LINK gloo)
     list(APPEND TP_DISTRIBUTED_DEFINES USE_P10D_GLOO)
 endif()
+if(USE_DCU)
+    list(APPEND TP_DISTRIBUTED_DEFINES USE_DCU)
+endif()
 add_library(tp_distributed STATIC ${TP_DISTRIBUTED_SOURCES})
 target_include_directories(tp_distributed
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/distributed"
@@ -1881,7 +2016,7 @@ if(TP_USE_TENSORPIPE)
         src/distributed/rpc/tensorpipe_backend.cpp
         src/distributed/rpc/tensorpipe_utils.cpp)
 endif()
-if(USE_ROCM)
+if(USE_ROCM OR USE_DCU)
     # Swap every binding TU over to its hipify-staged copy where one exists
     # (raw CUDA runtime calls in the bindings need the HIP translation too).
     tp_map_sources(TP_C_SOURCES ${TP_C_SOURCES})
@@ -2061,7 +2196,7 @@ target_include_directories(_C PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/p10/include
 )
 
-if(USE_ROCM)
+if(USE_ROCM OR USE_DCU)
     # Staged headers must win over the repo originals, hence BEFORE.
     # The CUDA backend root is mirrored for the same reason as on the
     # p10 target: a binding TU naming one of its headers by bare name
@@ -2069,23 +2204,31 @@ if(USE_ROCM)
     target_include_directories(_C BEFORE PRIVATE
         ${TP_HIP_STAGING}/p10/include
         ${TP_HIP_STAGING}/src
+        ${TP_HIP_STAGING}/src/bindings/python
         ${TP_HIP_STAGING}/p10/src/backend/cuda
     )
     target_include_directories(_C PRIVATE ${TP_HIP_INCLUDE_DIRS})
     target_link_libraries(_C PRIVATE ${TP_HIP_LIBRARIES})
     target_compile_options(_C PRIVATE ${TP_HIP_CXX_FLAGS})
-    # Only the translated binding TUs activate the GPU paths; the rest of
-    # the module (and every vendored third-party TU it absorbs in the unity
-    # build) keeps CPU semantics, matching a plain CPU configuration.
+    if(USE_DCU)
+        target_compile_definitions(_C PRIVATE USE_DCU TP_WARP_SIZE=64)
+    endif()
+    # Activate GPU binding paths on translated TUs; keep RCCL and DNN guards
+    # matching the enabled libraries.
+    set(_tp_c_staged_opts "-DUSE_CUDA")
+    if(USE_CUDNN)
+        list(APPEND _tp_c_staged_opts "-DUSE_CUDNN")
+    endif()
+    if(USE_RCCL)
+        list(APPEND _tp_c_staged_opts "-DUSE_RCCL")
+    endif()
+    if(USE_DCU)
+        list(APPEND _tp_c_staged_opts "-DUSE_DCU" "-DTP_WARP_SIZE=64")
+    endif()
     foreach(_src IN LISTS TP_C_SOURCES)
         if(_src MATCHES "^${TP_HIP_STAGING}")
-            if(USE_CUDNN)
-                set_source_files_properties(${_src} PROPERTIES
-                    COMPILE_OPTIONS "-DUSE_CUDA;-DUSE_CUDNN;-DUSE_RCCL")
-            else()
-                set_source_files_properties(${_src} PROPERTIES
-                    COMPILE_OPTIONS "-DUSE_CUDA;-DUSE_RCCL")
-            endif()
+            set_source_files_properties(${_src} PROPERTIES
+                COMPILE_OPTIONS "${_tp_c_staged_opts}")
         endif()
     endforeach()
 endif()
@@ -2127,17 +2270,23 @@ if(NOT WIN32)
     else()
         set(_tp_rpath_origin "$ORIGIN")
     endif()
+    set(_tp_lib_rpath "${_tp_rpath_origin}")
+    set(_tp_ext_rpath "${_tp_rpath_origin}/../lib")
+    if(USE_DCU AND TP_DCU_LIBRARY_DIR)
+        list(APPEND _tp_lib_rpath "${TP_DCU_LIBRARY_DIR}")
+        list(APPEND _tp_ext_rpath "${TP_DCU_LIBRARY_DIR}")
+    endif()
     set_target_properties(p10 stax PROPERTIES
-        INSTALL_RPATH "${_tp_rpath_origin}"
-        BUILD_RPATH "${_tp_rpath_origin}"
+        INSTALL_RPATH "${_tp_lib_rpath}"
+        BUILD_RPATH "${_tp_lib_rpath}"
     )
     set_target_properties(tp_python PROPERTIES
-        INSTALL_RPATH "${_tp_rpath_origin}"
-        BUILD_RPATH "${_tp_rpath_origin}"
+        INSTALL_RPATH "${_tp_lib_rpath}"
+        BUILD_RPATH "${_tp_lib_rpath}"
     )
     set_target_properties(_C PROPERTIES
-        INSTALL_RPATH "${_tp_rpath_origin}/../lib"
-        BUILD_RPATH "${_tp_rpath_origin}/../lib"
+        INSTALL_RPATH "${_tp_ext_rpath}"
+        BUILD_RPATH "${_tp_ext_rpath}"
     )
 endif()
 

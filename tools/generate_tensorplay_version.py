@@ -200,6 +200,10 @@ if __name__ == "__main__":
                         nargs='?', const='', default=None)
     parser.add_argument("--metax-stack", "--metax_stack", type=str,
                         nargs='?', const='', default=None)
+    parser.add_argument("--dcu-version", "--dcu_version", type=str,
+                        nargs='?', const='', default=None)
+    parser.add_argument("--dcu-arch", "--dcu_arch", type=str,
+                        nargs='?', const='', default=None)
 
     args = parser.parse_args()
 
@@ -213,6 +217,8 @@ if __name__ == "__main__":
     args.metax_version = None if args.metax_version == "" else args.metax_version
     args.metax_arch = None if args.metax_arch == "" else args.metax_arch
     args.metax_stack = None if args.metax_stack == "" else args.metax_stack
+    args.dcu_version = None if args.dcu_version == "" else args.dcu_version
+    args.dcu_arch = None if args.dcu_arch == "" else args.dcu_arch
 
     tensorplay_root = Path(__file__).parent.parent
     version_path = tensorplay_root / "tensorplay" / "version.py"
@@ -240,7 +246,7 @@ if __name__ == "__main__":
         f.write(
             "__all__ = ['__version__', 'debug', 'cuda', 'git_version', "
             "'hip', 'rocm', 'xpu', 'corex', 'corex_arch', "
-            "'metax', 'metax_arch', 'metax_stack']\n"
+            "'metax', 'metax_arch', 'metax_stack', 'dcu', 'dcu_arch']\n"
         )
         f.write(f"__version__ = '{version}'\n")
         # NB: This is not 100% accurate, because you could have built the
@@ -260,3 +266,5 @@ if __name__ == "__main__":
         f.write(f"metax: Optional[str] = {repr(args.metax_version)}\n")
         f.write(f"metax_arch: Optional[str] = {repr(args.metax_arch)}\n")
         f.write(f"metax_stack: Optional[str] = {repr(args.metax_stack)}\n")
+        f.write(f"dcu: Optional[str] = {repr(args.dcu_version)}\n")
+        f.write(f"dcu_arch: Optional[str] = {repr(args.dcu_arch)}\n")

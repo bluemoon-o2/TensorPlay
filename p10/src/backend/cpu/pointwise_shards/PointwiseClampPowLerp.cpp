@@ -1041,9 +1041,13 @@ inline bool pointwise_cpu_has_avx512() {
 }
 
 inline bool pointwise_cpu_has_avx512_bf16() {
+#if defined(TP_NO_AVX512BF16_ASM)
+    return false;
+#else
     static const bool ok = pointwise_cpu_has_avx512() &&
                            __builtin_cpu_supports("avx512bf16") != 0;
     return ok;
+#endif
 }
 
 inline bool pointwise_cpu_has_avx2() {
@@ -1096,6 +1100,7 @@ void lerp_f64_avx512(const double* self, const double* end, double* result,
     }
 }
 
+#if !defined(TP_NO_AVX512BF16_ASM)
 __attribute__((target("avx512f,avx512bf16,fma")))
 void lerp_bf16_avx512(const uint16_t* self, const uint16_t* end,
                       uint16_t* result, int64_t n, float weight) {
@@ -1124,6 +1129,7 @@ void lerp_bf16_avx512(const uint16_t* self, const uint16_t* end,
             lerp_scalar_value(s, e, weight));
     }
 }
+#endif  // !defined(TP_NO_AVX512BF16_ASM)
 
 __attribute__((target("avx2,fma")))
 void lerp_f32_avx2(const float* self, const float* end, float* result,
@@ -1663,6 +1669,7 @@ void lerp_scalar_contiguous(const T* self, const T* end, T* result,
             return;
         }
     } else if constexpr (std::is_same_v<T, BFloat16>) {
+#if !defined(TP_NO_AVX512BF16_ASM)
         if (pointwise_cpu_has_avx512_bf16()) {
             const auto* s = reinterpret_cast<const uint16_t*>(self);
             const auto* e = reinterpret_cast<const uint16_t*>(end);
@@ -1674,6 +1681,7 @@ void lerp_scalar_contiguous(const T* self, const T* end, T* result,
             });
             return;
         }
+#endif
     }
 #endif
     parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t finish) {

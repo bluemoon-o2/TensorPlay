@@ -1092,12 +1092,17 @@ inline void f32_bf16_add_inplace_contiguous(float* dst,
 }
 
 inline bool cpu_has_avx512_bf16() {
+#if defined(TP_NO_AVX512BF16_ASM)
+    return false;
+#else
     static const bool ok = __builtin_cpu_supports("avx512f") != 0 &&
                            __builtin_cpu_supports("avx512bw") != 0 &&
                            __builtin_cpu_supports("avx512bf16") != 0;
     return ok;
+#endif
 }
 
+#if !defined(TP_NO_AVX512BF16_ASM)
 // BF16 arithmetic is performed in float32 and rounded once on store, just as
 // target-attributed routine: the rest of p10 remains safe to load on hosts
 // without AVX-512 BF16, while Zen4-class hosts get the native 16-lane path.
@@ -1168,6 +1173,7 @@ void bf16_scalar_avx512(int code, const uint16_t* a, uint16_t* y,
         y[i] = detail::float_to_bfloat16_bits(out);
     }
 }
+#endif  // !defined(TP_NO_AVX512BF16_ASM)
 
 // --- reduced-precision binary loops ----------------------------------------
 // A half or bfloat16 elementwise chain needs the same three memory streams as
@@ -1266,6 +1272,7 @@ inline void bf16_binary_contiguous(int code, const BFloat16* a,
     const auto* ap = reinterpret_cast<const uint16_t*>(a);
     const auto* bp = reinterpret_cast<const uint16_t*>(b);
     auto* yp = reinterpret_cast<uint16_t*>(y);
+#if !defined(TP_NO_AVX512BF16_ASM)
     if (cpu_has_avx512_bf16()) {
         parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
             bf16_binary_avx512(code, ap + begin, bp + begin, yp + begin,
@@ -1273,6 +1280,7 @@ inline void bf16_binary_contiguous(int code, const BFloat16* a,
         });
         return;
     }
+#endif
     if (cpu_has_avx2f()) {
         parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
             binary_bf16_avx256(code, ap + begin, bp + begin, yp + begin,
@@ -1295,6 +1303,7 @@ inline void bf16_scalar_contiguous(int code, const BFloat16* a, BFloat16* y,
                                    int64_t n, float scalar) {
     const auto* ap = reinterpret_cast<const uint16_t*>(a);
     auto* yp = reinterpret_cast<uint16_t*>(y);
+#if !defined(TP_NO_AVX512BF16_ASM)
     if (cpu_has_avx512_bf16()) {
         parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
             bf16_scalar_avx512(code, ap + begin, yp + begin, end - begin,
@@ -1302,6 +1311,7 @@ inline void bf16_scalar_contiguous(int code, const BFloat16* a, BFloat16* y,
         });
         return;
     }
+#endif
     if (cpu_has_avx2f()) {
         parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
             scalar_bf16_avx256(code, ap + begin, yp + begin, end - begin,
