@@ -7562,6 +7562,22 @@ class TritonOverrides(OpOverrides):
         ):
             return f"{x}.to(tl.float32).to({out_dtype})"
 
+        # Preserve rounding when narrowing into low-precision float formats
+        # whose compute type is widened to float32.
+        if (
+            use_compute_types
+            and dtype in (tp.bfloat16, tp.float16)
+            and src_dtype is not None
+            and src_dtype != dtype
+            and (
+                (src_dtype.is_floating_point and src_dtype.itemsize >= dtype.itemsize)
+                or is_integer_dtype(src_dtype)
+            )
+        ):
+            store_dtype = triton_store_type(dtype)
+            if store_dtype != out_dtype:
+                return f"{x}.to({store_dtype}).to({out_dtype})"
+
         return f"{x}.to({out_dtype})"
 
     @staticmethod

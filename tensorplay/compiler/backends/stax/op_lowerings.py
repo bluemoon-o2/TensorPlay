@@ -1639,6 +1639,30 @@ def _comparison(_op: str):
     fn = ops_wrapper(_op)
 
     def lower(x, y):
+        if _op in ("eq", "ne"):
+            x_dt = x.get_dtype() if hasattr(x, "get_dtype") else None
+            y_dt = y.get_dtype() if hasattr(y, "get_dtype") else None
+            lowp = (tp.bfloat16, tp.float16)
+            if (x_dt in lowp or y_dt in lowp) and (
+                x_dt is None or y_dt is None or x_dt == y_dt
+            ):
+                cmp_dt = x_dt if x_dt in lowp else y_dt
+
+                # Exact equality on low-precision floats must compare values
+                # rounded to their storage precision rather than mixed
+                # widened/stored representations.
+                def _cmp(a, b):
+                    a = ops.to_dtype(
+                        ops.to_dtype(a, cmp_dt, use_compute_types=False),
+                        cmp_dt,
+                    )
+                    b = ops.to_dtype(
+                        ops.to_dtype(b, cmp_dt, use_compute_types=False),
+                        cmp_dt,
+                    )
+                    return fn(a, b)
+
+                return pointwise(_cmp, x, y, out_dtype=tp.bool)
         return pointwise(fn, x, y, out_dtype=tp.bool)
 
     return lower

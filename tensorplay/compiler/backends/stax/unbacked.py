@@ -732,9 +732,9 @@ def _meta_operand(node: Any, assignment: dict) -> Any:
 
     def concrete(expr: Any) -> int:
         expr = sympy.sympify(expr)
-        if expr.free_symbols:
+        if isinstance(expr, sympy.Basic) and expr.free_symbols:
             expr = expr.xreplace(assignment)
-        if expr.free_symbols:
+        if isinstance(expr, sympy.Basic) and expr.free_symbols:
             expr = sympy.sympify(sizevars.optimization_hint(expr, fallback=8192))
         return int(expr)
 
@@ -779,7 +779,7 @@ def probe_layouts(
         return None
 
     def run(values: Sequence[int]):
-        assignment = dict(zip(symbols, values))
+        assignment = {s: sympy.Integer(v) for s, v in zip(symbols, values)}
         metas = [_meta_operand(t, assignment) for t in tensor_args]
         args, kwargs = unflatten(metas, list(other_args))
         with tp.no_grad():

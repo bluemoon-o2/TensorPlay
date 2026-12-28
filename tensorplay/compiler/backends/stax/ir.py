@@ -3346,13 +3346,16 @@ class PermuteView(BaseView):
         return reindex
 
 
-def _fixed_indexer(size: Sequence, stride: Sequence, offset=0):
+def _fixed_indexer(size: Sequence, stride: Sequence, offset=sympy.S.Zero):
     """A closure holding the arithmetic that reads one element of a layout.
 
     The arithmetic is built once and then applied to an index per access, so a
     kernel that reads many elements of the same buffer pays for the address
     computation once rather than once per element.
     """
+
+    if isinstance(offset, int):
+        offset = sympy.Integer(offset)
 
     def indexer(index: Sequence):
         if not (stride is not None and len(index) == len(stride)):
@@ -5105,13 +5108,18 @@ class Reduction(Loops):
             full, partial = [], []
             changed = False
             for md in sorted(read_writes.reads, key=lambda d: d.name):
-                free = md.index.free_symbols
+                index = getattr(md, "index", None)
+                free = (
+                    index.free_symbols
+                    if isinstance(index, sympy.Basic)
+                    else set()
+                )
                 is_full = all(v in free for v in range_vars)
                 is_partial = not is_full and any(v in free for v in reduction_vars)
                 if is_full:
-                    full.append(md.index)
+                    full.append(index)
                 elif is_partial:
-                    partial.append(md.index)
+                    partial.append(index)
                 if (is_full or is_partial) and md.name in V.graph.name_to_buffer:
                     buf = V.graph.name_to_buffer[md.name]
                     before = getattr(buf.layout, "stride", None)
