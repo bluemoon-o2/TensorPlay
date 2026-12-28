@@ -1069,10 +1069,13 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
         const bool capturing = tensorplay::cuda::isCapturing();
         bool run_autotune = false;
         if (!plan->autotuned) {
-            if (capturing || autotune_threshold <= 0) {
-                // Under CUDA graph capture (or when micro-autotuning is
-                // disabled), pin heuristic candidate 0 so captured and eager
-                // executions use identical algorithms.
+            constexpr double kMinAutotuneMacs = 33554432.0;  // 32M MACs
+            const double macs =
+                static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
+            if (capturing || autotune_threshold <= 0 || macs < kMinAutotuneMacs) {
+                // Under CUDA graph capture, when micro-autotuning is disabled,
+                // or for small launch-bound GEMMs where synchronous event-timing
+                // trials dwarf kernel runtime, pin heuristic candidate 0 directly.
                 plan->autotuned = true;
             } else {
                 ++plan->hits;
