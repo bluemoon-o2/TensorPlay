@@ -46,8 +46,8 @@ def published(name: str, version: str, entry: dict) -> bool:
         prefix = f"tensorplay-{version}-{py}-"
     else:
         # Wheel names carry the PEP 440-normalized local label, which
-        # spells separators as dots: rocm72-multiarch ships as
-        # +rocm72.multiarch.
+        # spells separators as dots (for example a hyphenated label
+        # "foo-bar" ships as "+foo.bar").
         label = variant.lower().replace("-", ".").replace("_", ".")
         prefix = f"tensorplay-{version}+{label}-{py}-"
     return name.startswith(prefix) and all(token in name for token in tokens)

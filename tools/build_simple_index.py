@@ -75,8 +75,8 @@ def _matches_variant(filename: str, variant: str, nightly: bool = False) -> bool
 
     Wheel versions carry a PEP 440 local label naming the build variant
     (for example "+cu132", "+rocm102", "+dtk2610", or "+cpu").
-    Under PEP 440, hyphens in local labels normalize to dots, so legacy
-    hyphenated variants such as "rocm72-multiarch" match "+rocm72.multiarch".
+    Under PEP 440, hyphens in local labels normalize to dots, so any
+    hyphenated variant label matches its dotted wheel local label.
     macOS wheels carry no local variant label and are matched only under the
     "cpu" variant.
     """
