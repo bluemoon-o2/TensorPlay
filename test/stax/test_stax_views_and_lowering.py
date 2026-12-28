@@ -454,3 +454,115 @@ def test_list_index_exact_values_compile_cuda():
         y_c = cf(x)
         assert tuple(y_c.shape) == (2, 4, 2)
         assert float((y_e - y_c).abs().max().item()) == 0.0
+
+
+@requires_cuda
+def test_proxy_setitem_no_side_effect_replay_cuda():
+    """Tensor slice assignment on a traced tensor stays inside the graph without action replay."""
+    from tensorplay.graph.tracer import Tracer
+
+    def fn(x):
+        idx = tp.zeros((x.shape[0], 4), dtype=tp.int64, device=x.device)
+        for i in range(4):
+            idx[:, i] = (x.detach()[:, i] > 0).to(tp.int64)
+        return tp.gather(x, 1, idx).sum()
+
+    x = tp.randn(3, 4, device="cuda", requires_grad=True)
+    ref = fn(x)
+    ref.backward()
+    ref_grad = x.grad.detach().clone()
+
+    compiled = tp.compile(fn)
+    for _ in range(2):
+        xc = x.detach().clone().requires_grad_(True)
+        yc = compiled(xc)
+        yc.backward()
+
+    calls = [0]
+    orig_create = Tracer.create_proxy
+
+    def _count(self, *a, **kw):
+        calls[0] += 1
+        return orig_create(self, *a, **kw)
+
+    Tracer.create_proxy = _count
+    try:
+        xc = x.detach().clone().requires_grad_(True)
+        yc = compiled(xc)
+        yc.backward()
+    finally:
+        Tracer.create_proxy = orig_create
+
+    assert calls[0] == 0
+    assert float((yc - ref).abs().item()) < 1e-5
+    assert float((xc.grad - ref_grad).abs().max().item()) < 1e-5
+
+
+@requires_cuda
+def test_joint_cse_meta_storage_deduplicates_casts_cuda():
+    """Joint CSE distinguishes distinct meta tensors of equal size and deduplicates casts."""
+    from tensorplay.compiler._core import aot
+
+    counts = []
+    orig_cse = aot._cse_joint_graph
+
+    def _spy(joint, user_outputs, bwd_out_args):
+        n0 = len(list(joint.nodes))
+        orig_cse(joint, user_outputs, bwd_out_args)
+        n1 = len(list(joint.nodes))
+        counts.append((n0, n1))
+
+    class MultiProj(nn.Module):
+        def __init__(self, d=64):
+            super().__init__()
+            self.norm = nn.RMSNorm(d)
+            self.q = nn.Linear(d, d, bias=False)
+            self.k = nn.Linear(d, d, bias=False)
+            self.v = nn.Linear(d, d, bias=False)
+
+        def forward(self, x):
+            h = self.norm(x)
+            return self.q(h) + self.k(h) + self.v(h)
+
+    m = MultiProj().cuda()
+    x = tp.randn(2, 16, 64, device="cuda", requires_grad=True)
+    aot._cse_joint_graph = _spy
+    try:
+        cm = tp.compile(m)
+        with tp.amp.autocast("cuda", dtype=tp.bfloat16):
+            y = cm(x)
+        y.sum().backward()
+    finally:
+        aot._cse_joint_graph = orig_cse
+
+    assert counts and counts[0][1] < counts[0][0]
+
+
+@requires_cuda
+def test_fill_scalar_and_5d_matmul_lower_natively_cuda():
+    """Out-of-place fill.Scalar and 4D/5D batched matmul lower natively via Stax."""
+
+    def fn(q, k, v):
+        s = tp.ops.tp.fill.Scalar(tp.empty((), device=q.device, dtype=q.dtype), 0.25)
+        attn = tp.matmul(q, k.transpose(-2, -1))
+        return tp.matmul(attn, v) * s
+
+    q = tp.randn(2, 3, 4, 8, 12, device="cuda", requires_grad=True)
+    k = tp.randn(2, 3, 4, 8, 12, device="cuda", requires_grad=True)
+    v = tp.randn(2, 3, 4, 8, 12, device="cuda", requires_grad=True)
+
+    ref = fn(q, k, v)
+    ref.sum().backward()
+    gq, gk, gv = q.grad.clone(), k.grad.clone(), v.grad.clone()
+
+    qc = q.detach().clone().requires_grad_(True)
+    kc = k.detach().clone().requires_grad_(True)
+    vc = v.detach().clone().requires_grad_(True)
+    cm = tp.compile(fn)
+    out = cm(qc, kc, vc)
+    out.sum().backward()
+
+    assert float((out - ref).abs().max().item()) < 1e-4
+    assert float((qc.grad - gq).abs().max().item()) < 1e-4
+    assert float((kc.grad - gk).abs().max().item()) < 1e-4
+    assert float((vc.grad - gv).abs().max().item()) < 1e-4

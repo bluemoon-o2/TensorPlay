@@ -1231,13 +1231,19 @@ def _value_storage_tag(val: Any) -> Any:
     if val is None:
         return None
     storage_id = getattr(val, "_storage_id", None)
-    if storage_id is not None:
+    if storage_id:
         return ("sid", storage_id)
     untyped = getattr(val, "untyped_storage", None)
     if callable(untyped):
         try:
             st = untyped()
-            return ("ptr", st.data_ptr(), st.nbytes())
+            cdata = getattr(st, "_cdata", None)
+            if cdata is not None:
+                return ("cdata", cdata)
+            ptr = st.data_ptr()
+            if ptr:
+                return ("ptr", ptr, st.nbytes())
+            return None
         except Exception:
             return None
     return None

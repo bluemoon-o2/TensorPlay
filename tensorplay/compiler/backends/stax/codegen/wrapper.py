@@ -1701,6 +1701,7 @@ class PythonWrapperCodegen(CodeGen):
                 framework_ops = tp.ops.stax
                 _empty_strided = tp._C.empty_strided
                 _as_strided = tp._C.as_strided
+                _assert_meta = getattr(tp._C, "_assert_tensor_metadata", assert_size_stride)
                 _device_cpu = tp.device("cpu")
                 _device_cuda = tp.device("cuda")
                 def empty_strided_cpu(size, stride, dtype, _es=_empty_strided, _dev=_device_cpu):
@@ -2034,7 +2035,7 @@ class PythonWrapperCodegen(CodeGen):
         an ahead-of-time runtime env guard).
         """
         if dtype is None:
-            code.writeline(f"assert_size_stride({name}, {size}, {stride}, {op_name!r})")
+            code.writeline(f"_assert_meta({name}, {size}, {stride})")
         else:
             self.add_import_once(
                 "from tensorplay.compiler.backends.stax.runtime.runtime_utils import assert_tensor_metadata"
@@ -2085,12 +2086,8 @@ class PythonWrapperCodegen(CodeGen):
     def _codegen_assert_size_stride_grouped(
         self, code: IndentedBuffer, asserts: list[tuple[str, str, str]], op_name: str
     ) -> None:
-        names = ", ".join(name for name, _, _ in asserts)
-        sizes = ", ".join(size for _, size, _ in asserts)
-        strides = ", ".join(stride for _, _, stride in asserts)
-        code.writeline(
-            f"assert_size_stride_grouped(({names}), ({sizes}), ({strides}), {op_name!r})"
-        )
+        for name, size, stride in asserts:
+            code.writeline(f"_assert_meta({name}, {size}, {stride})")
 
     def register_alignment_check_inputs(self) -> None:
         """Populate pending alignment copies for non-mutated inputs.
@@ -3191,7 +3188,17 @@ class PythonWrapperCodegen(CodeGen):
             s = self.codegen_python_shape_tuple(tgt_size)
             st = self.codegen_python_shape_tuple(tgt_stride)
             off = self.codegen_sizevar(tgt_offset)
-            expr = f"reinterpret_tensor({name}, {s}, {st}, {off})"
+            if (
+                off == "0"
+                and name not in V.graph.graph_inputs
+                and isinstance(data, ir.Buffer)
+                and not isinstance(data, (ir.InputBuffer, ir.MultiOutput))
+                and type(data.get_layout()) in (ir.FixedLayout, ir.FlexibleLayout)
+                and data.get_layout().offset == 0
+            ):
+                expr = f"_as_strided({name}, {s}, {st}, 0)"
+            else:
+                expr = f"reinterpret_tensor({name}, {s}, {st}, {off})"
             if cast_dtype is not None and cast_dtype != base_dtype:
                 return f"operator_set.view.dtype({expr}, {cast_dtype})"
             return expr

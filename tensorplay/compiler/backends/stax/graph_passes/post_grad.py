@@ -1248,12 +1248,39 @@ def canonicalize_linear_to_mm(graph: Graph) -> bool:
     return changed
 
 
-def canonicalize_matmul_to_mm(graph: Graph) -> bool:
-    """Lower static 2D×2D and contiguous N-D×2D ``matmul`` into ``mm``.
+def _batch_dims_collapsible_stride(
+    shape: tuple[int, ...], stride: tuple[int, ...]
+) -> tuple[int, int, int] | None:
+    """Return 3D strides ``(batch_stride, s_row, s_col)`` if leading batch dims collapse without copy."""
 
-    Exposes ``extern_kernels.mm`` (avoiding Python fallback dispatch) and
-    unlocks ``addmm`` epilogue fusion for residual projections and backward
-    gradient accumulations.
+    b_rank = len(shape) - 2
+    if b_rank <= 0:
+        return None
+    if b_rank == 1:
+        return (stride[0], stride[-2], stride[-1])
+    inner_stride = None
+    expected = None
+    for i in range(b_rank - 1, -1, -1):
+        dim = shape[i]
+        st = stride[i]
+        if dim == 1:
+            continue
+        if inner_stride is None:
+            inner_stride = st
+            expected = dim * st
+        else:
+            if st != expected:
+                return None
+            expected = dim * st
+    return (0 if inner_stride is None else inner_stride, stride[-2], stride[-1])
+
+
+def canonicalize_matmul_to_mm(graph: Graph) -> bool:
+    """Lower static ``matmul`` into ``mm`` (2D / N-D×2D) or ``bmm`` (3D+×3D+).
+
+    Exposes ``extern_kernels.mm`` / ``extern_kernels.bmm`` directly (avoiding
+    Python fallback dispatch) and unlocks ``addmm`` epilogue fusion for
+    residual projections and backward gradient accumulations.
     """
 
     supported_dtypes = {tp.float16, tp.bfloat16, tp.float32, tp.float64}
@@ -1283,34 +1310,101 @@ def canonicalize_matmul_to_mm(graph: Graph) -> bool:
             or out_val.dtype != lhs_val.dtype
         ):
             continue
-        if len(rhs_shape) != 2:
+        if len(rhs_shape) == 2:
+            if len(lhs_shape) == 2:
+                with graph.inserting_before(node):
+                    mm_node = graph.call_function(tp_ops.mm.default, (lhs, rhs))
+                    mm_node.meta.update(node.meta)
+                node.replace_all_uses_with(mm_node)
+                graph.erase_node(node)
+                changed = True
+                continue
+            if len(lhs_shape) >= 3 and _is_contiguous_val(lhs_val, lhs_shape):
+                rows = 1
+                for d in lhs_shape[:-1]:
+                    rows *= d
+                k = lhs_shape[-1]
+                n = rhs_shape[1]
+                with graph.inserting_before(node):
+                    lhs_2d = graph.call_function(
+                        tp_ops.reshape.default, (lhs, [rows, k])
+                    )
+                    lhs_2d.meta["val"] = _meta_with_shape(lhs_val, (rows, k))
+                    mm_node = graph.call_function(tp_ops.mm.default, (lhs_2d, rhs))
+                    mm_node.meta["val"] = _meta_with_shape(out_val, (rows, n))
+                    out_nd = graph.call_function(
+                        tp_ops.reshape.default, (mm_node, list(out_shape))
+                    )
+                    out_nd.meta.update(node.meta)
+                node.replace_all_uses_with(out_nd)
+                graph.erase_node(node)
+                changed = True
+                continue
             continue
-        if len(lhs_shape) == 2:
-            with graph.inserting_before(node):
-                mm_node = graph.call_function(tp_ops.mm.default, (lhs, rhs))
-                mm_node.meta.update(node.meta)
-            node.replace_all_uses_with(mm_node)
-            graph.erase_node(node)
-            changed = True
-            continue
-        if len(lhs_shape) >= 3 and _is_contiguous_val(lhs_val, lhs_shape):
-            rows = 1
-            for d in lhs_shape[:-1]:
-                rows *= d
-            k = lhs_shape[-1]
-            n = rhs_shape[1]
-            with graph.inserting_before(node):
-                lhs_2d = graph.call_function(
-                    tp_ops.reshape.default, (lhs, [rows, k])
+        if (
+            _region_input_device == "cuda"
+            and len(lhs_shape) >= 3
+            and len(rhs_shape) >= 3
+            and len(out_shape) >= 3
+            and lhs_shape[-1] == rhs_shape[-2]
+            and out_shape[-2] == lhs_shape[-2]
+            and out_shape[-1] == rhs_shape[-1]
+        ):
+            batch_shape = out_shape[:-2]
+            batch = 1
+            for d in batch_shape:
+                batch *= d
+            m, k = lhs_shape[-2], lhs_shape[-1]
+            n = rhs_shape[-1]
+
+            def _prep_bmm_operand(op_node: Node, op_val: Any, op_shape: tuple[int, ...], r_dim: int, c_dim: int) -> Node:
+                cur = op_node
+                cur_shape = op_shape
+                try:
+                    cur_stride = tuple(int(s) for s in op_val.stride())
+                except Exception:
+                    cur_stride = _contiguous_strides_tuple(op_shape)
+                if cur_shape[:-2] != batch_shape:
+                    pad = len(batch_shape) - (len(cur_shape) - 2)
+                    b_stride = (0,) * pad + tuple(
+                        0 if s_dim == 1 and b_dim != 1 else st
+                        for s_dim, b_dim, st in zip(
+                            cur_shape[:-2], batch_shape[pad:], cur_stride[:-2]
+                        )
+                    )
+                    exp_shape = batch_shape + (r_dim, c_dim)
+                    exp_stride = b_stride + cur_stride[-2:]
+                    cur = graph.call_function(
+                        tp_ops.expand.default, (cur, list(exp_shape))
+                    )
+                    cur.meta["val"] = _meta_with_shape(op_val, exp_shape, stride=exp_stride)
+                    cur_shape = exp_shape
+                    cur_stride = exp_stride
+                if len(cur_shape) == 3:
+                    return cur
+                collapsed_stride = _batch_dims_collapsible_stride(cur_shape, cur_stride)
+                cur = graph.call_function(
+                    tp_ops.reshape.default, (cur, [batch, r_dim, c_dim])
                 )
-                lhs_2d.meta["val"] = _meta_with_shape(lhs_val, (rows, k))
-                mm_node = graph.call_function(tp_ops.mm.default, (lhs_2d, rhs))
-                mm_node.meta["val"] = _meta_with_shape(out_val, (rows, n))
-                out_nd = graph.call_function(
-                    tp_ops.reshape.default, (mm_node, list(out_shape))
+                cur.meta["val"] = _meta_with_shape(
+                    op_val, (batch, r_dim, c_dim), stride=collapsed_stride
                 )
-                out_nd.meta.update(node.meta)
-            node.replace_all_uses_with(out_nd)
+                return cur
+
+            with graph.inserting_before(node):
+                lhs_3d = _prep_bmm_operand(lhs, lhs_val, lhs_shape, m, k)
+                rhs_3d = _prep_bmm_operand(rhs, rhs_val, rhs_shape, k, n)
+                bmm_node = graph.call_function(tp_ops.bmm.default, (lhs_3d, rhs_3d))
+                if len(out_shape) == 3:
+                    bmm_node.meta.update(node.meta)
+                    replacement = bmm_node
+                else:
+                    bmm_node.meta["val"] = _meta_with_shape(out_val, (batch, m, n))
+                    replacement = graph.call_function(
+                        tp_ops.reshape.default, (bmm_node, list(out_shape))
+                    )
+                    replacement.meta.update(node.meta)
+            node.replace_all_uses_with(replacement)
             graph.erase_node(node)
             changed = True
     return changed

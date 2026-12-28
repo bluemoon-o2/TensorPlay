@@ -11775,6 +11775,11 @@ def _lower_expand_as(x: Any, y: Any) -> Any:
     return lower_expand(x, y.get_size())
 
 
+@register("fill.Scalar", "fill.Tensor")
+def _lower_fill(x: Any, value: Any) -> Any:
+    return _full(value, x.get_device(), x.get_dtype(), list(x.get_size()))
+
+
 @register("fill_.Scalar", "fill_.Tensor")
 def _lower_fill_(x: Any, value: Any) -> Any:
     return mutate_to(x, _full(value, x.get_device(), x.get_dtype(), list(x.get_size())))

@@ -1102,21 +1102,55 @@ def aot_function(
     fw_codegen = getattr(compiled_fw, "_tensorplay_codegen", None)
 
     fw_input_order = [primal_names.index(p.name) for p in fw_module.graph.placeholders]
+    fw_is_identity = fw_input_order == list(range(len(primal_names)))
+    all_diff_outs = all(diff_out_mask)
+    _TENSOR_CLS = tensorplay.Tensor
 
-    def bw_example_inputs(saved, grad_outputs, run_primals):
-        return _bind_backward_inputs(
-            bw_module, input_kinds, input_keys, saved, grad_outputs, run_primals, primal_names
-        )
+    _saved_index = {name: i for i, name in enumerate(saved_names)}
+    _primal_index = {name: i for i, name in enumerate(primal_names)}
+    _bw_plan_list: list[tuple[int, Any]] = []
+    _t_pos = 0
+    for _p, _kind, _key in zip(bw_module.graph.placeholders, input_kinds, input_keys):
+        if _kind == "tangent":
+            _bw_plan_list.append((0, _t_pos))
+            _t_pos += 1
+        elif _kind == "saved":
+            _bw_plan_list.append((1, _saved_index[_key]))
+        elif _key in _primal_index:
+            _bw_plan_list.append((2, _primal_index[_key]))
+        else:
+            _bw_plan_list.append((3, bw_module._get_attr(_key)))
+    bw_plan = tuple(_bw_plan_list)
+
+    _reached_it = iter(grad_reached)
+    _grad_slot_list: list[int] = []
+    _bw_out_idx = 0
+    for _needed in grad_mask:
+        if _needed and next(_reached_it):
+            _grad_slot_list.append(_bw_out_idx)
+            _bw_out_idx += 1
+        else:
+            _grad_slot_list.append(-1)
+    grad_slot_map = tuple(_grad_slot_list)
+    grad_slot_identity = _grad_slot_list == list(range(len(grad_mask)))
 
     from tensorplay.autograd import Function
 
     class CompiledFunction(Function):
         @staticmethod
         def forward(ctx, *run_primals):
-            run_args = [run_primals[i] for i in fw_input_order]
+            run_args = (
+                list(run_primals)
+                if fw_is_identity
+                else [run_primals[i] for i in fw_input_order]
+            )
             # A boxed call hands the list itself to the code it runs, which may
             # consume it; the buffers a write goes back into are taken first.
-            written = [run_args[argument] for argument, _ in input_updates]
+            written = (
+                [run_args[argument] for argument, _ in input_updates]
+                if input_updates
+                else ()
+            )
             if disable_amp:
                 with _disable_autocast():
                     outputs = _call(compiled_fw, run_args)
@@ -1127,17 +1161,20 @@ def aot_function(
                     target.copy_(outputs[position])
                 outputs = outputs[: len(outputs) - len(input_updates)]
             user = outputs[:num_fwd]
-            saved = list(zip(saved_names, outputs[num_fwd:]))
+            saved_vals = outputs[num_fwd:]
             # Saved through the context, so the engine releases them when it
             # releases the graph.  A list hung on the context is invisible to
             # it: the values outlive every backward pass, and a step's saved
             # activations are most of a region's memory.
-            held = [value for _, value in saved if _is_tensor(value)]
-            ctx.save_for_backward(*held)
-            ctx.saved_is_tensor = tuple(_is_tensor(value) for _, value in saved)
-            ctx.saved_plain = tuple(
-                value for _, value in saved if not _is_tensor(value)
-            )
+            if all(type(v) is _TENSOR_CLS for v in saved_vals):
+                ctx.save_for_backward(*saved_vals)
+                ctx._all_saved_tensors = True
+            else:
+                ctx._all_saved_tensors = False
+                is_t = tuple(isinstance(v, _TENSOR_CLS) for v in saved_vals)
+                ctx.save_for_backward(*(v for v, t in zip(saved_vals, is_t) if t))
+                ctx.saved_is_tensor = is_t
+                ctx.saved_plain = tuple(v for v, t in zip(saved_vals, is_t) if not t)
             ctx.run_primals = run_primals
             # Record only the shapes and dtypes of the differentiable outputs.
             # Holding the output tensors on the context would close a
@@ -1146,40 +1183,63 @@ def aot_function(
             # forward called without a following backward would retain every
             # saved activation forever.  The engine zero-fills a missing
             # gradient from this metadata instead.
-            ctx.diff_output_metas = [
-                None if not (diff and _is_tensor(out)) else (
-                    out.shape, out.dtype, out.device
-                )
+            ctx.diff_output_metas = tuple(
+                None
+                if not (diff and (type(out) is _TENSOR_CLS or isinstance(out, _TENSOR_CLS)))
+                else (out.shape, out.dtype, out.device)
                 for out, diff in zip(user, diff_out_mask)
-            ]
-            non_diff = [
-                out for out, diff in zip(user, diff_out_mask) if _is_tensor(out) and not diff
-            ]
-            if non_diff:
-                ctx.mark_non_differentiable(*non_diff)
+            )
+            if not all_diff_outs:
+                non_diff = [
+                    out
+                    for out, diff in zip(user, diff_out_mask)
+                    if not diff and (type(out) is _TENSOR_CLS or isinstance(out, _TENSOR_CLS))
+                ]
+                if non_diff:
+                    ctx.mark_non_differentiable(*non_diff)
             return tuple(user)
 
         @staticmethod
         def backward(ctx, *grad_outputs):
-            diff_grads = [
-                tensorplay.zeros(meta[0], dtype=meta[1], device=meta[2]) if g is None else g
-                for g, diff, meta in zip(
-                    grad_outputs, diff_out_mask, ctx.diff_output_metas
-                )
-                if diff
-            ]
+            if all_diff_outs and None not in grad_outputs:
+                diff_grads = grad_outputs
+            else:
+                diff_grads = [
+                    tensorplay.zeros(meta[0], dtype=meta[1], device=meta[2]) if g is None else g
+                    for g, diff, meta in zip(
+                        grad_outputs, diff_out_mask, ctx.diff_output_metas
+                    )
+                    if diff
+                ]
             recording = tensorplay.is_grad_enabled()
-            primals_for_grad = ctx.run_primals if recording else ()
+            run_primals = ctx.run_primals
+            primals_for_grad = run_primals if recording else ()
             keep_graph = tensorplay._C._autograd._get_current_graph_task_keep_graph()
             inputs = None
             if not recording:
-                named = list(zip(tangent_names, diff_grads))
-                inputs = bw_example_inputs(
-                    _restore_saved(ctx, saved_names), named, ctx.run_primals
-                )
+                if ctx._all_saved_tensors:
+                    saved_vals = ctx.saved_tensors
+                else:
+                    held = iter(ctx.saved_tensors)
+                    plain = iter(ctx.saved_plain)
+                    saved_vals = [
+                        next(held) if is_t else next(plain)
+                        for is_t in ctx.saved_is_tensor
+                    ]
+                inputs = [
+                    diff_grads[idx]
+                    if src == 0
+                    else (
+                        saved_vals[idx]
+                        if src == 1
+                        else (run_primals[idx] if src == 2 else idx)
+                    )
+                    for src, idx in bw_plan
+                ]
             ctx.maybe_clear_saved_tensors()
             if not keep_graph:
-                ctx.saved_plain = ()
+                if not ctx._all_saved_tensors:
+                    ctx.saved_plain = ()
                 ctx.run_primals = None
             if recording:
                 # A higher-order pass needs the first gradients to carry a
@@ -1252,6 +1312,11 @@ def aot_function(
                         for index in reached_positions
                     ]
                 )
+                reached = iter(grad_reached)
+                out = tuple(
+                    next(grads) if (needed and next(reached)) else None
+                    for needed in grad_mask
+                )
             else:
                 if not compiled_bw_box:
                     from tensorplay.graph.passes.shape_prop import ShapeProp
@@ -1286,15 +1351,12 @@ def aot_function(
                 else:
                     bw_out = _call(compiled_bw_box[0], inputs)
                 inputs = None
-                grads = iter(bw_out)
-            reached = iter(grad_reached)
-            out = []
-            for needed in grad_mask:
-                if needed and next(reached):
-                    out.append(next(grads))
+                if grad_slot_identity:
+                    out = tuple(bw_out)
                 else:
-                    out.append(None)
-            out = tuple(out)
+                    out = tuple(
+                        None if idx < 0 else bw_out[idx] for idx in grad_slot_map
+                    )
             # What this pass kept for itself is its own bookkeeping, and the
             # forward's outputs are its largest entry: they are read only to
             # decide which incoming gradients matter, which is now decided.

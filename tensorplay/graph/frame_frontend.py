@@ -790,6 +790,13 @@ class _FrameRuntime:
 
     def call(self, target: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         if self._is_side_effect_call(target):
+            if (
+                target is operator.setitem
+                and args
+                and isinstance(args[0], Proxy)
+                and args[0].tracer is self.tracer
+            ):
+                return operator.setitem(*args, **kwargs)
             return self._record_action(target, args, kwargs)
 
         transformed_target = None
@@ -834,6 +841,9 @@ class _FrameRuntime:
         self._record_action(builtins.delattr, (obj, name), {})
 
     def setitem(self, obj: Any, key: Any, value: Any) -> None:
+        if isinstance(obj, Proxy) and obj.tracer is self.tracer:
+            operator.setitem(obj, key, value)
+            return
         self._record_action(operator.setitem, (obj, key, value), {})
 
     def delitem(self, obj: Any, key: Any) -> None:
