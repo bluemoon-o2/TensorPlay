@@ -59,6 +59,7 @@ struct CudaDeviceProperties {
     int memory_clock_rate;
     int clock_rate;
     size_t L2_cache_size;
+    std::string gcnArchName;
 };
 
 // The runtime query behind these figures costs more than a kernel launch, and
@@ -88,10 +89,30 @@ static const CudaDeviceProperties& cached_device_properties(int device) {
         p.warp_size = prop.warpSize;
         p.max_threads_per_multi_processor = prop.maxThreadsPerMultiProcessor;
         p.max_threads_per_block = prop.maxThreadsPerBlock;
-        p.regs_per_multiprocessor = prop.regsPerMultiprocessor;
+        p.regs_per_multiprocessor = [](const auto& x) -> int {
+            if constexpr (requires { x.regsPerMultiprocessor; }) {
+                return static_cast<int>(x.regsPerMultiprocessor);
+            } else {
+                return static_cast<int>(x.regsPerBlock);
+            }
+        }(prop);
         p.shared_memory_per_block = prop.sharedMemPerBlock;
-        p.shared_memory_per_block_optin = prop.sharedMemPerBlockOptin;
-        p.shared_memory_per_multiprocessor = prop.sharedMemPerMultiprocessor;
+        p.shared_memory_per_block_optin = [](const auto& x) -> int {
+            if constexpr (requires { x.sharedMemPerBlockOptin; }) {
+                return static_cast<int>(x.sharedMemPerBlockOptin);
+            } else {
+                return static_cast<int>(x.sharedMemPerBlock);
+            }
+        }(prop);
+        p.shared_memory_per_multiprocessor = [](const auto& x) -> int {
+            if constexpr (requires { x.sharedMemPerMultiprocessor; }) {
+                return static_cast<int>(x.sharedMemPerMultiprocessor);
+            } else if constexpr (requires { x.maxSharedMemoryPerMultiProcessor; }) {
+                return static_cast<int>(x.maxSharedMemoryPerMultiProcessor);
+            } else {
+                return static_cast<int>(x.sharedMemPerBlock);
+            }
+        }(prop);
         p.memory_bus_width = prop.memoryBusWidth;
         // Clock fields moved out of cudaDeviceProp in CUDA 12; read them
         // through the device attribute interface instead.
@@ -102,6 +123,11 @@ static const CudaDeviceProperties& cached_device_properties(int device) {
         p.memory_clock_rate = memory_clock_khz * 1000;
         p.clock_rate = clock_khz * 1000;
         p.L2_cache_size = prop.l2CacheSize;
+#if defined(USE_ROCM) || defined(USE_DCU)
+        p.gcnArchName = prop.gcnArchName;
+#else
+        p.gcnArchName = "";
+#endif
         slot = std::move(p);
     }
     return *slot;
@@ -348,8 +374,9 @@ void init_device(py::module_& m) {
         .def_readonly("memory_clock_rate", &CudaDeviceProperties::memory_clock_rate)
         .def_readonly("clock_rate", &CudaDeviceProperties::clock_rate)
         .def_readonly("L2_cache_size", &CudaDeviceProperties::L2_cache_size)
+        .def_readonly("gcnArchName", &CudaDeviceProperties::gcnArchName)
         .def("__repr__", [](const CudaDeviceProperties& p) {
-            return "_CudaDeviceProperties(name='" + p.name + "', major=" + std::to_string(p.major) + ", minor=" + std::to_string(p.minor) + ", total_memory=" + std::to_string(p.total_memory) + ", multi_processor_count=" + std::to_string(p.multi_processor_count) + ", warp_size=" + std::to_string(p.warp_size) + ", regs_per_multiprocessor=" + std::to_string(p.regs_per_multiprocessor) + ", shared_memory_per_block_optin=" + std::to_string(p.shared_memory_per_block_optin) + ", L2_cache_size=" + std::to_string(p.L2_cache_size) + ")";
+            return "_CudaDeviceProperties(name='" + p.name + "', major=" + std::to_string(p.major) + ", minor=" + std::to_string(p.minor) + ", total_memory=" + std::to_string(p.total_memory) + ", multi_processor_count=" + std::to_string(p.multi_processor_count) + ", warp_size=" + std::to_string(p.warp_size) + ", regs_per_multiprocessor=" + std::to_string(p.regs_per_multiprocessor) + ", shared_memory_per_block_optin=" + std::to_string(p.shared_memory_per_block_optin) + ", L2_cache_size=" + std::to_string(p.L2_cache_size) + (p.gcnArchName.empty() ? "" : ", gcnArchName='" + p.gcnArchName + "'") + ")";
         });
 
     py::class_<tensorplay::cuda::CUDAEvent>(cuda, "_CudaEvent")

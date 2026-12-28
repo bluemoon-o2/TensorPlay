@@ -19,6 +19,9 @@
 #else
 #include <mma.h>
 #endif
+#if defined(USE_DCU)
+#include "SdpaDcu.cuh"
+#endif
 #include <optional>
 #include <vector>
 
@@ -78,7 +81,11 @@ static bool tp_is_cdna_device() {
             const char* arch = prop.gcnArchName;
             is_cdna = (strncmp(arch, "gfx90a", 6) == 0) ||
                       (strncmp(arch, "gfx942", 6) == 0) ||
-                      (strncmp(arch, "gfx950", 6) == 0);
+                      (strncmp(arch, "gfx950", 6) == 0) ||
+                      (strncmp(arch, "gfx926", 6) == 0) ||
+                      (strncmp(arch, "gfx928", 6) == 0) ||
+                      (strncmp(arch, "gfx936", 6) == 0) ||
+                      (strncmp(arch, "gfx938", 6) == 0);
         }
         cached_device = device;
     }
@@ -191,14 +198,30 @@ namespace {
   } while (0)
 
 template <typename T>
+__device__ inline T subwarp32ReduceMax(T val) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1)
+    val = max(val, __shfl_down_sync(0xffffffffffffffffull, val, offset, 32));
+  return val;
+}
+
+template <typename T>
+__device__ inline T subwarp32ReduceSum(T val) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1)
+    val += __shfl_down_sync(0xffffffffffffffffull, val, offset, 32);
+  return val;
+}
+
+template <typename T>
 __device__ inline T blockReduceMax(T val, T* smem) {
   int lane = threadIdx.x & 31;
   int wid = threadIdx.x >> 5;
-  val = warpReduceMax(val);
+  val = subwarp32ReduceMax(val);
   if (lane == 0) smem[wid] = val;
   __syncthreads();
   val = (threadIdx.x < (blockDim.x >> 5)) ? smem[lane] : static_cast<T>(-INFINITY);
-  if (wid == 0) val = warpReduceMax(val);
+  if (wid == 0) val = subwarp32ReduceMax(val);
   if (threadIdx.x == 0) smem[0] = val;
   __syncthreads();
   return smem[0];
@@ -208,11 +231,11 @@ template <typename T>
 __device__ inline T blockReduceSum(T val, T* smem) {
   int lane = threadIdx.x & 31;
   int wid = threadIdx.x >> 5;
-  val = warpReduceSum(val);
+  val = subwarp32ReduceSum(val);
   if (lane == 0) smem[wid] = val;
   __syncthreads();
   val = (threadIdx.x < (blockDim.x >> 5)) ? smem[lane] : static_cast<T>(0);
-  if (wid == 0) val = warpReduceSum(val);
+  if (wid == 0) val = subwarp32ReduceSum(val);
   if (threadIdx.x == 0) smem[0] = val;
   __syncthreads();
   return smem[0];
@@ -358,7 +381,7 @@ __global__ void sdpa_fused_short_kernel(
     const int lane = tid & 31;
     float mx = -INFINITY;
     for (int j = lane; j < T; j += 32) mx = max(mx, s_s[row * tstride + j]);
-    mx = __shfl_sync(0xffffffffffffffffull, warpReduceMax(mx), 0);
+    mx = __shfl_sync(0xffffffffffffffffull, subwarp32ReduceMax(mx), 0, 32);
     float sum = 0.f;
     for (int j = lane; j < T; j += 32) {
       const float score = s_s[row * tstride + j];
@@ -366,7 +389,7 @@ __global__ void sdpa_fused_short_kernel(
       s_s[row * tstride + j] = p;
       sum += p;
     }
-    sum = __shfl_sync(0xffffffffffffffffull, warpReduceSum(sum), 0);
+    sum = __shfl_sync(0xffffffffffffffffull, subwarp32ReduceSum(sum), 0, 32);
     const float inv = (sum > 0.f) ? (1.f / sum) : 0.f;
     for (int j = lane; j < T; j += 32) s_s[row * tstride + j] *= inv;
     if (lane == 0 && lse_out != nullptr) lse_out[bh * T + row] = mx + logf(sum);
@@ -634,7 +657,7 @@ __global__ void sdpa_warp_flash_kernel(
         for (int64_t d = lane; d < D; d += warp_threads)
           dot += to_float(q_row[d]) * to_float(k_row[d]);
         for (int offset = 16; offset > 0; offset >>= 1)
-          dot += __shfl_down_sync(full_mask, dot, offset);
+          dot += __shfl_down_sync(full_mask, dot, offset, 32);
         if (lane == 0) probabilities[warp][kk] = dot * scale;
       } else if (lane == 0) {
         probabilities[warp][kk] = -INFINITY;
@@ -661,7 +684,7 @@ __global__ void sdpa_warp_flash_kernel(
     }
     __syncwarp(full_mask);
 
-    const float alpha = __shfl_sync(full_mask, alpha_lane, 0);
+    const float alpha = __shfl_sync(full_mask, alpha_lane, 0, 32);
     for (int j = 0; j < 4; ++j) {
       const int64_t d = lane + static_cast<int64_t>(j) * warp_threads;
       if (d >= D) continue;
@@ -677,7 +700,7 @@ __global__ void sdpa_warp_flash_kernel(
     __syncwarp(full_mask);
   }
 
-  const float normalizer = __shfl_sync(full_mask, row_sum, 0);
+  const float normalizer = __shfl_sync(full_mask, row_sum, 0, 32);
   if (normalizer > 0.f) {
     for (int j = 0; j < 4; ++j) {
       const int64_t d = lane + static_cast<int64_t>(j) * warp_threads;
@@ -715,6 +738,12 @@ __global__ void sdpa_wmma_flash_half_kernel(
     tensorplay::Half* __restrict__ out,
     int64_t B, int64_t H, int64_t T, int64_t D, float scale,
     bool is_causal) {
+#if defined(USE_DCU)
+  // DCU targets use the native wave64 du_mma FlashAttention-2 path; omit the
+  // dead wave32 WMMA fallback body to avoid unrolling 3K+ shuffle ops.
+  (void)q; (void)k; (void)v; (void)out; (void)B; (void)H; (void)T; (void)D;
+  (void)scale; (void)is_causal;
+#else
   using namespace nvcuda;
   constexpr int q_tile = 16;
   constexpr int k_tile = 64;
@@ -868,6 +897,7 @@ __global__ void sdpa_wmma_flash_half_kernel(
           __float2half(acc_s[qr][d] / row_sum[qr]));
     }
   }
+#endif
 }
 
 // Q/K/V tiles on chip while the online softmax advances through the keys.
@@ -894,6 +924,10 @@ __global__ void sdpa_wmma_flash_half_4warp_kernel(
     tensorplay::Half* __restrict__ out,
     int64_t B, int64_t H, int64_t T, int64_t D, float scale,
     bool is_causal) {
+#if defined(USE_DCU)
+  (void)q; (void)k; (void)v; (void)out; (void)B; (void)H; (void)T; (void)D;
+  (void)scale; (void)is_causal;
+#else
   using namespace nvcuda;
   constexpr int q_tile = 64;
   constexpr int k_tile = 64;
@@ -1132,6 +1166,7 @@ __global__ void sdpa_wmma_flash_half_4warp_kernel(
       }
     }
   }
+#endif
 }
 
 #if defined(USE_ROCM)
@@ -1412,6 +1447,10 @@ __global__ __launch_bounds__(256, 2) void sdpa_wmma_flash_half_aligned_kernel(
     tensorplay::Half* __restrict__ out,
     int64_t B, int64_t H, int64_t T, int64_t D, float scale,
     bool is_causal) {
+#if defined(USE_DCU)
+  (void)q; (void)k; (void)v; (void)out; (void)B; (void)H; (void)T; (void)D;
+  (void)scale; (void)is_causal;
+#else
   using namespace nvcuda;
   constexpr int q_tile = 64;
   constexpr int k_tile = 64;
@@ -1623,6 +1662,7 @@ __global__ __launch_bounds__(256, 2) void sdpa_wmma_flash_half_aligned_kernel(
     tp_wmma_store_norm(accum3, 48, d0, lane, smem.row_sum, out_half,
                        bh_base, q0, D);
   }
+#endif
 }
 #endif  // WMMA kernels require compute capability 7.0 or newer.
 
@@ -2174,7 +2214,7 @@ __global__ void sdpa_backward_delta_from_output_kernel(
   const float* o_row = out + r * D;
   float local = 0.f;
   for (int64_t d = lane; d < D; d += 32) local += go_row[d] * o_row[d];
-  local = warpReduceSum(local);
+  local = subwarp32ReduceSum(local);
   if (lane == 0) delta[r] = local;
 }
 
@@ -2424,6 +2464,7 @@ __global__ __launch_bounds__(kWarps * 32) void sdpa_fp32_tiled_fwd_kernel(
   const int64_t max_k = is_causal ? min(Tk, q0 + kBM) : Tk;
   const int d_lim = static_cast<int>(D);
 
+#pragma unroll 1
   for (int64_t k0 = 0; k0 < max_k; k0 += kBN) {
     for (int idx = tid; idx < kBN * kMaxD; idx += kThreads) {
       const int n = idx / kMaxD;
@@ -2444,6 +2485,7 @@ __global__ __launch_bounds__(kWarps * 32) void sdpa_fp32_tiled_fwd_kernel(
       }
     }
 
+#pragma unroll 1
     for (int d = 0; d < d_lim; ++d) {
       float qv[kRM];
       float kv[kCN];
@@ -2607,11 +2649,14 @@ std::tuple<Tensor, Tensor> sdpa_fp32_tiled_forward_cuda(
   cudaStream_t stream = getCurrentCUDAStream().stream();
 
   if (has_softcap) {
+#if !defined(USE_DCU)
     if (D <= 32) {
       launch_sdpa_fp32_tiled_fwd<2, 32, 32, 32, true>(
           q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, cap, is_causal,
           stream);
-    } else if (D <= 64) {
+    } else
+#endif
+    if (D <= 64) {
       launch_sdpa_fp32_tiled_fwd<4, 32, 32, 64, true>(
           q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, cap, is_causal,
           stream);
@@ -2625,11 +2670,14 @@ std::tuple<Tensor, Tensor> sdpa_fp32_tiled_forward_cuda(
           stream);
     }
   } else {
+#if !defined(USE_DCU)
     if (D <= 32) {
       launch_sdpa_fp32_tiled_fwd<2, 32, 32, 32, false>(
           q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, 0.f, is_causal,
           stream);
-    } else if (D <= 64) {
+    } else
+#endif
+    if (D <= 64) {
       launch_sdpa_fp32_tiled_fwd<4, 32, 32, 64, false>(
           q, k, v, out, lse_ptr, B, Hq, Hkv, Tq, Tk, D, s, 0.f, is_causal,
           stream);
@@ -2666,7 +2714,7 @@ __global__ void sdpa_fp32_bwd_delta_strided_kernel(
   for (int64_t d = lane; d < D; d += 32) {
     acc = fmaf(do_row[d], o_row[d], acc);
   }
-  acc = warpReduceSum(acc);
+  acc = subwarp32ReduceSum(acc);
   if (lane == 0) delta_ptr[r] = acc;
 }
 
@@ -2740,6 +2788,7 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
   }
 
   const int64_t q_start = is_causal ? (k0 / kBM) * kBM : 0;
+#pragma unroll 1
   for (int64_t q0 = q_start; q0 < Tq; q0 += kBM) {
     for (int idx = tid; idx < kBM * kMaxD; idx += 256) {
       const int m = idx / kMaxD;
@@ -2771,6 +2820,7 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
 #pragma unroll
         for (int c = 0; c < kTN; ++c) p_reg[r][c] = 0.f;
 
+#pragma unroll 1
       for (int d = 0; d < d_lim; ++d) {
         float qv[kTM];
         float kv[kTN];
@@ -2813,6 +2863,7 @@ __global__ __launch_bounds__(256) void sdpa_fp32_tiled_bwd_kernel(
     __syncthreads();
 
     // 2. dV += P^T @ dO.
+#pragma unroll 1
     for (int m = 0; m < m_lim; ++m) {
       float pv[kTN];
       float dov[kTD];
@@ -2996,8 +3047,13 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
       &max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin,
       getCurrentCUDAStream().device_index()));
   const bool has_softcap = softcap > 0.0;
+#if defined(USE_DCU)
+  // DCU 64 KB LDS fits only D <= 64 tiled FP32 backward.
+  if (D > 64) return std::nullopt;
+#else
   if (D > 64 && D <= 128 && max_smem < 72 * 1024) return std::nullopt;
   if (D > 128 && max_smem < 68 * 1024) return std::nullopt;
+#endif
 
   auto feature_contiguous = [](const Tensor& t) {
     return t.stride(3) == 1 ? t : t.contiguous();
@@ -3009,11 +3065,15 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
   const Tensor go = feature_contiguous(grad_output);
   const Tensor lse = logsumexp.is_contiguous() ? logsumexp : logsumexp.contiguous();
 
+#if defined(USE_DCU)
+  const int64_t chosen_kBN = 32;
+#else
   const int64_t chosen_kBN = has_softcap
                                  ? (D <= 128 ? 32 : 16)
                                  : (D <= 32 ? 64
                                     : (D <= 64 ? (max_smem >= 84 * 1024 ? 64 : 32)
                                        : (D <= 128 ? 32 : 16)));
+#endif
   const int64_t group = Hq / Hkv;
   Tensor delta = Tensor::empty({B, Hq, Tq}, DType::Float32, query.device());
   Tensor dQ = (Tk <= chosen_kBN)
@@ -3039,6 +3099,21 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
 
   const float s = static_cast<float>(scale);
   const float cap = has_softcap ? static_cast<float>(softcap) : 0.f;
+#if defined(USE_DCU)
+  // DCU 64 KB LDS fits only D <= 64 tiled FP32 backward (D > 64 already
+  // returns std::nullopt above); instantiate only the reachable D <= 64
+  // schedules to keep device IR compact.
+  if (D > 64) return std::nullopt;
+  if (has_softcap) {
+    launch_sdpa_fp32_tiled_bwd<32, 32, 64, true>(
+        q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, cap,
+        is_causal, stream);
+  } else {
+    launch_sdpa_fp32_tiled_bwd<32, 32, 64, false>(
+        q, k, v, go, lse, delta, dQ, dK, dV, B, Hq, Hkv, Tq, Tk, D, s, 0.f,
+        is_causal, stream);
+  }
+#else
   if (has_softcap) {
     if (D <= 32) {
       launch_sdpa_fp32_tiled_bwd<32, 32, 32, true>(
@@ -3082,6 +3157,7 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
           is_causal, stream);
     }
   }
+#endif
   return std::make_tuple(std::move(dQ), std::move(dK), std::move(dV));
 }
 
@@ -3633,6 +3709,14 @@ Tensor sdpa_kernel_cuda_plain(const Tensor& query, const Tensor& key,
   if (dtype != DType::Float32 && dtype != DType::Float16 && dtype != DType::BFloat16) {
     TP_THROW(NotImplementedError, "sdpa: only float32/float16/bfloat16 supported");
   }
+#if defined(USE_DCU)
+  if (impl == 0 && dcu_sdpa::dcu_flash2_can_serve(query, key, value,
+                                                  /*enable_gqa=*/false)) {
+    return dcu_sdpa::sdpa_dcu_flash2_forward(
+        query, key, value, is_causal, /*scale_opt=*/std::nullopt,
+        /*enable_gqa=*/false, /*lse_out=*/nullptr);
+  }
+#endif
   float scale = 1.f / sqrtf((float)D);
 
   constexpr int kThreads = 256;
@@ -4166,6 +4250,13 @@ Tensor sdpa_kernel_cuda(const Tensor& query, const Tensor& key,
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
           return sdpa_fused_extended_cuda(query, key, value, is_causal, scale,
                                           enable_gqa);
+#elif defined(USE_DCU)
+          if (dcu_sdpa::dcu_flash2_can_serve(query, key, value, enable_gqa)) {
+            return dcu_sdpa::sdpa_dcu_flash2_forward(
+                query, key, value, is_causal, scale, enable_gqa,
+                /*lse_out=*/nullptr);
+          }
+          break;
 #else
           break;
 #endif
@@ -4220,6 +4311,14 @@ Tensor sdpa_kernel_cuda(const Tensor& query, const Tensor& key,
               return std::get<0>(sdpa_fused_forward_cuda(
                   query, key, value, launch, scale, enable_gqa));
             }
+          }
+#endif
+#if defined(USE_DCU)
+          if (!composite::softcap_active(softcap) &&
+              dcu_sdpa::dcu_flash2_can_serve(query, key, value, enable_gqa)) {
+            return dcu_sdpa::sdpa_dcu_flash2_forward(
+                query, key, value, is_causal, scale, enable_gqa,
+                /*lse_out=*/nullptr);
           }
 #endif
           if (dt == DType::Float32 && D <= 256) {
@@ -4423,6 +4522,17 @@ std::tuple<Tensor, Tensor> sdpa_kernel_cuda_with_lse(
           feature_contiguous(value), launch,
           1.0 / std::sqrt(static_cast<double>(query.size(3))),
           /*enable_gqa=*/query.size(1) != key.size(1));
+    }
+  }
+#endif
+#if defined(USE_DCU)
+  if (impl == 0 && query.dim() == 4 && key.dim() == 4 && value.dim() == 4) {
+    const bool gqa = query.size(1) != key.size(1);
+    if (dcu_sdpa::dcu_flash2_can_serve(query, key, value, gqa)) {
+      Tensor lse;
+      Tensor output = dcu_sdpa::sdpa_dcu_flash2_forward(
+          query, key, value, is_causal, /*scale_opt=*/std::nullopt, gqa, &lse);
+      return {output, lse};
     }
   }
 #endif

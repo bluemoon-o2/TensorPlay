@@ -391,7 +391,7 @@ __global__ void index_put_segmented_kernel(int64_t num_indices,
     using acc_t = typename PutAccumulate<scalar_t>::type;
     // Raw aligned storage avoids HIP clang rejecting __shared__ arrays of
     // non-trivially default-constructible types such as complex<T>.
-    __shared__ alignas(acc_t) unsigned char partial_raw[kBlock * sizeof(acc_t)];
+    alignas(acc_t) __shared__ unsigned char partial_raw[kBlock * sizeof(acc_t)];
     acc_t* partial = reinterpret_cast<acc_t*>(partial_raw);
     const int64_t total_slots = elements_before * indexed_numel * slice_size;
     const int64_t tid = threadIdx.x;

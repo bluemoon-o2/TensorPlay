@@ -32,6 +32,18 @@
 #include <utility>
 #include <vector>
 
+#if defined(USE_DCU)
+#define TP_CUDA_ALLOC_VMM_HIP 1
+#define TP_CUDA_ALLOC_HAS_VMM 1
+#elif !defined(USE_ROCM) && !defined(USE_COREX)
+#define TP_CUDA_ALLOC_HAS_VMM 1
+#endif
+
+#if defined(USE_DCU) || \
+    (!defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020))
+#define TP_CUDA_ALLOC_HAS_ASYNC 1
+#endif
+
 namespace tensorplay {
 namespace cuda {
 namespace {
@@ -114,16 +126,16 @@ public:
                 backend_specified = true;
                 if (val == "native") {
                     new_async = false;
-                } else if (val == "cudaMallocAsync"
+                } else if (val == "cuda" "MallocAsync"
 #if defined(USE_ROCM)
                            || val == "hipMallocAsync"
 #endif
                 ) {
-#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+#if defined(TP_CUDA_ALLOC_HAS_ASYNC)
                     new_async = true;
 #else
                     TP_THROW(RuntimeError,
-                             "backend:cudaMallocAsync requires CUDA Runtime >= 11.2");
+                             "backend:cudaMallocAsync requires CUDA Runtime >= 11.2 or HIP memory pools");
 #endif
                 } else {
                     TP_THROW(ValueError,
@@ -232,9 +244,32 @@ private:
     std::atomic<double> initial_memory_fraction_{1.0};
 };
 
-// Lazy CUDA Driver VMM entry-point table for expandable segments.
+// Lazy Driver/HIP VMM entry-point table for expandable segments.
 struct VmmDriverApi {
-#if !defined(USE_ROCM) && !defined(USE_COREX)
+#if defined(TP_CUDA_ALLOC_VMM_HIP)
+    static const VmmDriverApi& get() {
+        static VmmDriverApi api;
+        return api;
+    }
+
+    bool supportedOnDevice(int device) const {
+        int supported = 0;
+        if (::hipDeviceGetAttribute(
+                &supported, hipDeviceAttributeVirtualMemoryManagementSupported,
+                device) != hipSuccess) {
+            return false;
+        }
+        return supported != 0;
+    }
+
+    void checkDriver(hipError_t res, const char* op) const {
+        if (res == hipSuccess) return;
+        const char* msg = ::hipGetErrorString(res);
+        TP_THROW(RuntimeError,
+                 std::string("HIP VMM error in ") + op + ": " +
+                     (msg ? msg : std::to_string(static_cast<int>(res))));
+    }
+#elif defined(TP_CUDA_ALLOC_HAS_VMM)
     using MemAddressReserveFn = CUresult (*)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long);
     using MemAddressFreeFn = CUresult (*)(CUdeviceptr, size_t);
     using MemCreateFn = CUresult (*)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long);
@@ -318,7 +353,189 @@ public:
         size_t size = 0;
     };
 
-#if !defined(USE_ROCM) && !defined(USE_COREX)
+#if defined(TP_CUDA_ALLOC_VMM_HIP)
+    ExpandableSegment(int device, cudaStream_t stream, size_t target_chunk_size)
+        : device_(device), stream_(stream) {
+        const auto& api = VmmDriverApi::get();
+        cudaDeviceProp prop{};
+        checkCuda(cudaGetDeviceProperties(&prop, device_), "cudaGetDeviceProperties");
+
+        hipMemAllocationProp alloc_prop{};
+        alloc_prop.type = hipMemAllocationTypePinned;
+        alloc_prop.location.type = hipMemLocationTypeDevice;
+        alloc_prop.location.id = device_;
+
+        size_t granularity = 0;
+        if (::hipMemGetAllocationGranularity(
+                &granularity, &alloc_prop,
+                hipMemAllocationGranularityRecommended) != hipSuccess ||
+            granularity == 0) {
+            api.checkDriver(
+                ::hipMemGetAllocationGranularity(
+                    &granularity, &alloc_prop,
+                    hipMemAllocationGranularityMinimum),
+                "hipMemGetAllocationGranularity");
+        }
+        granularity = std::max<size_t>(granularity, 1);
+        chunk_size_ = ((target_chunk_size + granularity - 1) / granularity) * granularity;
+
+        const size_t full_reserve = prop.totalGlobalMem + prop.totalGlobalMem / 8;
+        max_chunks_ = std::max<size_t>(1, (full_reserve + chunk_size_ - 1) / chunk_size_);
+        va_size_ = max_chunks_ * chunk_size_;
+
+        api.checkDriver(
+            ::hipMemAddressReserve(&base_ptr_, va_size_, 0ULL, nullptr, 0ULL),
+            "hipMemAddressReserve");
+        handles_.resize(max_chunks_);
+    }
+
+    ~ExpandableSegment() {
+        if (!base_ptr_) return;
+        for (size_t i = 0; i < handles_.size(); ++i) {
+            if (handles_[i].has_value()) {
+                (void)::hipMemUnmap(offsetPtr(i * chunk_size_), chunk_size_);
+                (void)::hipMemRelease(*handles_[i]);
+                handles_[i] = std::nullopt;
+            }
+        }
+        (void)::hipMemAddressFree(base_ptr_, va_size_);
+        base_ptr_ = nullptr;
+    }
+
+    ExpandableSegment(const ExpandableSegment&) = delete;
+    ExpandableSegment& operator=(const ExpandableSegment&) = delete;
+
+    void* base_ptr() const noexcept { return base_ptr_; }
+    uintptr_t base_addr() const noexcept { return reinterpret_cast<uintptr_t>(base_ptr_); }
+    size_t va_size() const noexcept { return va_size_; }
+    size_t chunk_size() const noexcept { return chunk_size_; }
+    size_t mapped_size() const noexcept { return mapped_size_; }
+    cudaStream_t stream() const noexcept { return stream_; }
+
+    size_t alignedMapSize(uintptr_t addr, size_t size) const noexcept {
+        if (size == 0 || addr < base_addr()) return 0;
+        const size_t begin = (addr - base_addr()) / chunk_size_;
+        const size_t end =
+            std::min(max_chunks_, ((addr + size - base_addr()) + chunk_size_ - 1) / chunk_size_);
+        return end > begin ? (end - begin) * chunk_size_ : 0;
+    }
+
+    MappedRange map(uintptr_t addr, size_t size) {
+        const auto& api = VmmDriverApi::get();
+        const size_t begin = (addr - base_addr()) / chunk_size_;
+        const size_t end =
+            std::min(max_chunks_, ((addr + size - base_addr()) + chunk_size_ - 1) / chunk_size_);
+        if (begin >= end) return MappedRange{addr, 0};
+
+        hipMemAllocationProp prop{};
+        prop.type = hipMemAllocationTypePinned;
+        prop.location.type = hipMemLocationTypeDevice;
+        prop.location.id = device_;
+
+        std::vector<size_t> created;
+        created.reserve(end - begin);
+        for (size_t i = begin; i < end; ++i) {
+            if (handles_[i].has_value()) continue;
+            hipMemGenericAllocationHandle_t handle{};
+            hipError_t status = ::hipMemCreate(&handle, chunk_size_, &prop, 0ULL);
+            if (status != hipSuccess) {
+                for (size_t idx : created) {
+                    if (handles_[idx].has_value()) {
+                        (void)::hipMemRelease(*handles_[idx]);
+                        handles_[idx] = std::nullopt;
+                    }
+                }
+                if (status == hipErrorMemoryAllocation) {
+                    return MappedRange{addr, 0};
+                }
+                api.checkDriver(status, "hipMemCreate");
+            }
+            handles_[i] = handle;
+            created.push_back(i);
+        }
+
+        std::vector<size_t> mapped_indices;
+        mapped_indices.reserve(created.size());
+        for (size_t idx : created) {
+            hipError_t status = ::hipMemMap(
+                offsetPtr(idx * chunk_size_), chunk_size_, 0, *handles_[idx], 0ULL);
+            if (status != hipSuccess) {
+                for (size_t j : mapped_indices) {
+                    (void)::hipMemUnmap(offsetPtr(j * chunk_size_), chunk_size_);
+                }
+                for (size_t j : created) {
+                    if (handles_[j].has_value()) {
+                        (void)::hipMemRelease(*handles_[j]);
+                        handles_[j] = std::nullopt;
+                    }
+                }
+                api.checkDriver(status, "hipMemMap");
+            }
+            mapped_indices.push_back(idx);
+        }
+
+        if (!created.empty()) {
+            hipMemAccessDesc access{};
+            access.location.type = hipMemLocationTypeDevice;
+            access.location.id = device_;
+            access.flags = hipMemAccessFlagsProtReadWrite;
+            api.checkDriver(
+                ::hipMemSetAccess(
+                    offsetPtr(begin * chunk_size_),
+                    (end - begin) * chunk_size_, &access, 1),
+                "hipMemSetAccess");
+        }
+
+        const size_t newly_mapped = created.size() * chunk_size_;
+        mapped_size_ += newly_mapped;
+        return MappedRange{base_addr() + begin * chunk_size_, (end - begin) * chunk_size_};
+    }
+
+    MappedRange unmapInterior(uintptr_t addr, size_t size,
+                              bool already_synced = false) {
+        const auto& api = VmmDriverApi::get();
+        if (size < chunk_size_ || addr < base_addr()) return MappedRange{addr, 0};
+        const size_t begin =
+            ((addr - base_addr()) + chunk_size_ - 1) / chunk_size_;
+        const size_t end = (addr + size - base_addr()) / chunk_size_;
+        if (begin >= end || end > max_chunks_) return MappedRange{addr, 0};
+
+        // Synchronize the owning stream before unmapping physical pages so
+        // in-flight kernels on this stream cannot fault.
+        if (!already_synced) {
+            CUDAGuard guard(device_);
+            checkCuda(cudaStreamSynchronize(stream_), "cudaStreamSynchronize (unmap)");
+        }
+
+        size_t unmapped_chunks = 0;
+        for (size_t i = begin; i < end; ++i) {
+            if (!handles_[i].has_value()) continue;
+            api.checkDriver(
+                ::hipMemUnmap(offsetPtr(i * chunk_size_), chunk_size_),
+                "hipMemUnmap");
+            api.checkDriver(::hipMemRelease(*handles_[i]), "hipMemRelease");
+            handles_[i] = std::nullopt;
+            ++unmapped_chunks;
+        }
+        const size_t unmapped_bytes = unmapped_chunks * chunk_size_;
+        mapped_size_ -= std::min(mapped_size_, unmapped_bytes);
+        return MappedRange{base_addr() + begin * chunk_size_, unmapped_bytes};
+    }
+
+private:
+    void* offsetPtr(size_t offset) const noexcept {
+        return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(base_ptr_) + offset);
+    }
+
+    int device_ = -1;
+    cudaStream_t stream_ = nullptr;
+    size_t chunk_size_ = 0;
+    size_t max_chunks_ = 0;
+    size_t va_size_ = 0;
+    size_t mapped_size_ = 0;
+    void* base_ptr_ = nullptr;
+    std::vector<std::optional<hipMemGenericAllocationHandle_t>> handles_;
+#elif defined(TP_CUDA_ALLOC_HAS_VMM)
     ExpandableSegment(int device, cudaStream_t stream, size_t target_chunk_size)
         : device_(device), stream_(stream) {
         const auto& api = VmmDriverApi::get();
@@ -3119,7 +3336,7 @@ public:
     }
 
     void* allocate(size_t nbytes, int device, cudaStream_t stream) {
-#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+#if defined(TP_CUDA_ALLOC_HAS_ASYNC)
         CUDAGuard guard(device);
         std::lock_guard<std::mutex> lock(mutex_);
         ensureDevicesLocked();
@@ -3218,7 +3435,7 @@ public:
     }
 
     void freeRaw(void* ptr) noexcept {
-#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+#if defined(TP_CUDA_ALLOC_HAS_ASYNC)
         if (!ptr) return;
         try {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -3238,7 +3455,7 @@ public:
     }
 
     void record(void* ptr, const CUDAStream& stream) {
-#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+#if defined(TP_CUDA_ALLOC_HAS_ASYNC)
         if (!ptr) return;
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = ptr_info_.find(ptr);
@@ -3261,7 +3478,7 @@ public:
     }
 
     void emptyCache() {
-#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+#if defined(TP_CUDA_ALLOC_HAS_ASYNC)
         std::lock_guard<std::mutex> lock(mutex_);
         for (size_t dev = 0; dev < devices_.size(); ++dev) {
             if (!devices_[dev].initialized) continue;
@@ -3276,7 +3493,7 @@ public:
     }
 
     void setMemoryFraction(double fraction, int device) {
-#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+#if defined(TP_CUDA_ALLOC_HAS_ASYNC)
         TP_CHECK(fraction >= 0.0 && fraction <= 1.0,
                  "Invalid memory fraction: expected value in [0.0, 1.0]");
         device = device < 0 ? currentDevice() : device;
@@ -3297,7 +3514,7 @@ public:
     }
 
     double getMemoryFraction(int device) {
-#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+#if defined(TP_CUDA_ALLOC_HAS_ASYNC)
         device = device < 0 ? currentDevice() : device;
         std::lock_guard<std::mutex> lock(mutex_);
         ensureDevicesLocked();
@@ -3332,7 +3549,7 @@ public:
     }
 
     void endGraphCapture(uint64_t /*pool_id*/) {
-#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+#if defined(TP_CUDA_ALLOC_HAS_ASYNC)
         std::lock_guard<std::mutex> lock(mutex_);
         if (!capture_underway_) return;
         for (const auto& fs : capture_free_streams_) {
@@ -3363,7 +3580,7 @@ public:
     AsyncPoolQuery queryStats(int device) {
         device = device < 0 ? currentDevice() : device;
         AsyncPoolQuery q;
-#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+#if defined(TP_CUDA_ALLOC_HAS_ASYNC)
         std::lock_guard<std::mutex> lock(mutex_);
         if (device < 0 || static_cast<size_t>(device) >= devices_.size() ||
             !devices_[static_cast<size_t>(device)].initialized) {
@@ -3388,6 +3605,7 @@ public:
                       mempool, cudaMemPoolAttrUsedMemHigh, &q.used_peak),
                   "cudaMemPoolAttrUsedMemHigh");
 
+#if !defined(USE_ROCM)
         auto get_graph_attr = [device](cudaGraphMemAttributeType attr) -> uint64_t {
             uint64_t value = 0;
             cudaError_t err = cudaDeviceGetGraphMemAttribute(device, attr, &value);
@@ -3402,6 +3620,7 @@ public:
         q.reserved_peak += get_graph_attr(cudaGraphMemAttrReservedMemHigh);
         q.used_current += get_graph_attr(cudaGraphMemAttrUsedMemCurrent);
         q.used_peak += get_graph_attr(cudaGraphMemAttrUsedMemHigh);
+#endif
 
         q.alloc_count = dev.alloc_count;
         q.free_count = dev.free_count;
@@ -3422,7 +3641,7 @@ public:
     size_t maxReserved(int device) { return static_cast<size_t>(queryStats(device).reserved_peak); }
 
     void resetPeaks(int device) {
-#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+#if defined(TP_CUDA_ALLOC_HAS_ASYNC)
         device = device < 0 ? currentDevice() : device;
         std::lock_guard<std::mutex> lock(mutex_);
         if (device < 0 || static_cast<size_t>(device) >= devices_.size() ||
@@ -3440,6 +3659,7 @@ public:
         checkCuda(cudaMemPoolSetAttribute(
                       mempool, cudaMemPoolAttrUsedMemHigh, &zero),
                   "reset cudaMemPoolAttrUsedMemHigh");
+#if !defined(USE_ROCM)
         auto reset_graph_high = [device](cudaGraphMemAttributeType attr) {
             uint64_t z = 0;
             cudaError_t err = cudaDeviceSetGraphMemAttribute(device, attr, &z);
@@ -3451,6 +3671,7 @@ public:
         };
         reset_graph_high(cudaGraphMemAttrReservedMemHigh);
         reset_graph_high(cudaGraphMemAttrUsedMemHigh);
+#endif
         auto& dev = devices_[static_cast<size_t>(device)];
         dev.peak_used_bytes = dev.used_bytes;
 #else
@@ -3641,7 +3862,7 @@ private:
     }
 
     void lazyInitDeviceLocked(int device) {
-#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+#if defined(TP_CUDA_ALLOC_HAS_ASYNC)
         auto& dev = devices_[static_cast<size_t>(device)];
         if (dev.initialized) return;
         CUDAGuard guard(device);
@@ -3661,15 +3882,20 @@ private:
                       mempool, cudaMemPoolAttrReleaseThreshold, &threshold),
                   "cudaMemPoolAttrReleaseThreshold");
         int enable = 1;
-        checkCuda(cudaMemPoolSetAttribute(
-                      mempool, cudaMemPoolReuseFollowEventDependencies, &enable),
-                  "cudaMemPoolReuseFollowEventDependencies");
-        checkCuda(cudaMemPoolSetAttribute(
-                      mempool, cudaMemPoolReuseAllowOpportunistic, &enable),
-                  "cudaMemPoolReuseAllowOpportunistic");
-        checkCuda(cudaMemPoolSetAttribute(
-                      mempool, cudaMemPoolReuseAllowInternalDependencies, &enable),
-                  "cudaMemPoolReuseAllowInternalDependencies");
+        auto set_reuse_hint = [mempool, &enable](cudaMemPoolAttr attr, const char* op) {
+            cudaError_t err = cudaMemPoolSetAttribute(mempool, attr, &enable);
+            if (err == cudaErrorNotSupported) {
+                (void)cudaGetLastError();
+                return;
+            }
+            checkCuda(err, op);
+        };
+        set_reuse_hint(cudaMemPoolReuseFollowEventDependencies,
+                       "cudaMemPoolReuseFollowEventDependencies");
+        set_reuse_hint(cudaMemPoolReuseAllowOpportunistic,
+                       "cudaMemPoolReuseAllowOpportunistic");
+        set_reuse_hint(cudaMemPoolReuseAllowInternalDependencies,
+                       "cudaMemPoolReuseAllowInternalDependencies");
 
         CUDAStream unify = getStreamFromPool(0, device);
         dev.unifying_stream = {unify.stream(), device};
@@ -3690,7 +3916,7 @@ private:
     }
 
     void freeImplLocked(std::unordered_map<void*, PtrUsage>::iterator it) {
-#if !defined(USE_ROCM) && !defined(USE_COREX) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+#if defined(TP_CUDA_ALLOC_HAS_ASYNC)
         void* ptr = it->first;
         const auto creation = it->second.creation_stream;
         const size_t size = it->second.size;

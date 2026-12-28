@@ -7,6 +7,9 @@
 
 #include <cuda.h>
 #include <cuda_runtime_api.h>
+#if (defined(USE_DCU) || defined(USE_ROCM)) && !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 
 namespace tensorplay {
 namespace cuda {
@@ -15,7 +18,44 @@ namespace driver {
 template <typename Fn>
 Fn resolve_symbol(const char* name) {
     void* symbol = nullptr;
-#if defined(USE_ROCM)
+#if (defined(USE_DCU) || defined(USE_ROCM)) && !defined(_WIN32)
+    // Resolve runtime/driver symbols through the process loader and HIP shared
+    // library directly (DTK-26.04 HIP 6.3 does not expose hipGetDriverEntryPoint).
+#ifdef RTLD_DEFAULT
+    symbol = dlsym(RTLD_DEFAULT, name);
+#else
+    static void* main_handle = dlopen(nullptr, RTLD_LAZY | RTLD_LOCAL);
+    if (main_handle != nullptr) {
+        symbol = dlsym(main_handle, name);
+    }
+#endif
+    if (symbol == nullptr) {
+        static void* hip_lib_handle = []() -> void* {
+            const char* libs[] = {
+                "libgalaxyhip.so.5",
+                "libgalaxyhip.so",
+                "libamdhip64.so",
+            };
+            for (const char* lib : libs) {
+                if (void* h = dlopen(lib, RTLD_LAZY | RTLD_NOLOAD)) {
+                    return h;
+                }
+            }
+            for (const char* lib : libs) {
+                if (void* h = dlopen(lib, RTLD_LAZY | RTLD_LOCAL)) {
+                    return h;
+                }
+            }
+            return nullptr;
+        }();
+        if (hip_lib_handle != nullptr) {
+            symbol = dlsym(hip_lib_handle, name);
+        }
+    }
+    if (symbol != nullptr) {
+        return reinterpret_cast<Fn>(symbol);
+    }
+#elif defined(USE_ROCM)
     // The AMD runtime exposes a single unversioned query: it looks the
     // requested API base name up in the loaded runtime library, which is
     // the exact counterpart of the two CUDA queries below (there is no

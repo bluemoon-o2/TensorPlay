@@ -213,7 +213,11 @@ __device__ __forceinline__ void wn_reduce_block_into_lanes(
     if (tid < 32) {
         acc_t acc = (block_size >= 64) ? (smem[tid] + smem[tid + 32]) : val;
         for (int offset = 16; offset >= lanes; offset >>= 1) {
+#if defined(USE_ROCM) || defined(USE_DCU)
+            acc += __shfl_down(acc, offset, 32);
+#else
             acc += __shfl_down_sync(0xffffffffu, acc, offset);
+#endif
         }
         if (tid < lanes) {
             smem[tid] = acc;

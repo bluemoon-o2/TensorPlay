@@ -78,13 +78,19 @@ __device__ __forceinline__ void half_gemv_block_sum_batch(
     constexpr int kNumWaves = kHalfGemvThreads / HW_WAVE;
     const int lane = static_cast<int>(threadIdx.x) & (HW_WAVE - 1);
     const int wid = static_cast<int>(threadIdx.x) / HW_WAVE;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM) && !defined(USE_DCU)
     constexpr unsigned long long kMask =
         HW_WAVE == 64 ? 0xffffffffffffffffull : 0xffffffffull;
+#endif
 #pragma unroll
     for (int offset = HW_WAVE / 2; offset > 0; offset /= 2) {
 #pragma unroll
         for (int b = 0; b < kHalfGemvMaxBatch; ++b) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_ROCM) || defined(USE_DCU)
+            if (b < batch) acc[b] += __shfl_xor(acc[b], offset, HW_WAVE);
+#else
             if (b < batch) acc[b] += __shfl_xor_sync(kMask, acc[b], offset, HW_WAVE);
+#endif
         }
     }
     if (lane == 0) {
@@ -104,7 +110,11 @@ __device__ __forceinline__ void half_gemv_block_sum_batch(
                               : 0.f;
 #pragma unroll
             for (int offset = HW_WAVE / 2; offset > 0; offset /= 2) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_ROCM) || defined(USE_DCU)
+                value += __shfl_xor(value, offset, HW_WAVE);
+#else
                 value += __shfl_xor_sync(kMask, value, offset, HW_WAVE);
+#endif
             }
             if (lane == 0) scratch[b] = value;
         }

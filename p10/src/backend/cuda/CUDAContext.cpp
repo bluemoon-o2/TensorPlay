@@ -91,9 +91,9 @@ DeviceHandles& handlesForCurrentDevice() {
 
     auto* created = new DeviceHandles();
     checkCusolver(cusolverDnCreate(&created->cusolver_dn), "cusolverDnCreate");
-#if defined(USE_METAX) || defined(USE_COREX)
-    // The compatibility sparse entry points may report this device as
-    // unsupported, so sparse handles are created on demand by their accessors.
+#if defined(USE_METAX) || defined(USE_COREX) || defined(USE_DCU)
+    // Sparse solver and sparse BLAS handles are created on demand by their
+    // accessors so core dense workloads do not depend on sparse init.
 #else
     checkCusolver(cusolverSpCreate(&created->cusolver_sp), "cusolverSpCreate");
     checkCusparse(cusparseCreate(&created->cusparse), "cusparseCreate");
@@ -146,7 +146,7 @@ cusolverDnHandle_t CUDAContext::getCusolverDnHandle() {
 
 cusolverSpHandle_t CUDAContext::getCusolverSpHandle() {
     auto& handles = handlesForCurrentDevice();
-#if defined(USE_METAX) || defined(USE_COREX)
+#if defined(USE_METAX) || defined(USE_COREX) || defined(USE_DCU)
     if (handles.cusolver_sp == nullptr) {
         checkCusolver(cusolverSpCreate(&handles.cusolver_sp), "cusolverSpCreate");
     }
@@ -158,7 +158,7 @@ cusolverSpHandle_t CUDAContext::getCusolverSpHandle() {
 
 cusparseHandle_t CUDAContext::getCusparseHandle() {
     auto& handles = handlesForCurrentDevice();
-#if defined(USE_METAX) || defined(USE_COREX)
+#if defined(USE_METAX) || defined(USE_COREX) || defined(USE_DCU)
     if (handles.cusparse == nullptr) {
         checkCusparse(cusparseCreate(&handles.cusparse), "cusparseCreate");
     }

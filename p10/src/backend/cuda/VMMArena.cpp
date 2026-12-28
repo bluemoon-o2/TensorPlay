@@ -15,10 +15,11 @@
 #include "Storage.h"
 #include "backend/cuda/DriverApi.h"
 
-#ifndef USE_ROCM
-#ifndef USE_COREX
+#if defined(USE_DCU)
 #define TP_VMM_ARENA_DRIVER 1
-#endif
+#define TP_VMM_ARENA_HIP 1
+#elif !defined(USE_ROCM) && !defined(USE_COREX)
+#define TP_VMM_ARENA_DRIVER 1
 #endif
 
 namespace tensorplay {
@@ -37,7 +38,99 @@ uint64_t roundUp(uint64_t value, uint64_t alignment) {
 }
 
 struct VmmDriver {
-#if !defined(USE_ROCM) && !defined(USE_COREX)
+#if defined(TP_VMM_ARENA_HIP)
+    using VmmAddress = void*;
+    using VmmHandle = hipMemGenericAllocationHandle_t;
+    using VmmAllocProp = hipMemAllocationProp;
+    using VmmAccessDesc = hipMemAccessDesc;
+    using VmmStatus = hipError_t;
+
+    bool loaded_ = true;
+
+    static VmmAddress offsetAddress(VmmAddress base, uint64_t offset) {
+        return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(base) + offset);
+    }
+
+    static uint64_t addressToU64(VmmAddress base) {
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base));
+    }
+
+    static bool isSuccess(VmmStatus status) { return status == hipSuccess; }
+
+    static bool isOom(VmmStatus status) {
+        return status == hipErrorMemoryAllocation;
+    }
+
+    static VmmAllocProp makeAllocProp(int device) {
+        hipMemAllocationProp prop{};
+        prop.type = hipMemAllocationTypePinned;
+        prop.location.type = hipMemLocationTypeDevice;
+        prop.location.id = device;
+        return prop;
+    }
+
+    static VmmAccessDesc makeAccessDesc(int device) {
+        hipMemAccessDesc access{};
+        access.location.type = hipMemLocationTypeDevice;
+        access.location.id = device;
+        access.flags = hipMemAccessFlagsProtReadWrite;
+        return access;
+    }
+
+    VmmStatus queryVmmSupported(int* supported, int device) const {
+        return ::hipDeviceGetAttribute(
+            supported, hipDeviceAttributeVirtualMemoryManagementSupported, device);
+    }
+
+    VmmStatus getGranularity(size_t* granularity,
+                             const VmmAllocProp* prop) const {
+        return ::hipMemGetAllocationGranularity(
+            granularity, prop, hipMemAllocationGranularityMinimum);
+    }
+
+    VmmStatus reserve(VmmAddress* base, size_t bytes, size_t alignment) const {
+        return ::hipMemAddressReserve(base, bytes, alignment, nullptr, 0ULL);
+    }
+
+    VmmStatus freeAddress(VmmAddress base, size_t bytes) const {
+        return ::hipMemAddressFree(base, bytes);
+    }
+
+    VmmStatus create(VmmHandle* handle, size_t bytes,
+                     const VmmAllocProp* prop) const {
+        return ::hipMemCreate(handle, bytes, prop, 0ULL);
+    }
+
+    VmmStatus release(VmmHandle handle) const {
+        return ::hipMemRelease(handle);
+    }
+
+    VmmStatus map(VmmAddress address, size_t bytes, VmmHandle handle) const {
+        return ::hipMemMap(address, bytes, 0, handle, 0ULL);
+    }
+
+    VmmStatus unmap(VmmAddress address, size_t bytes) const {
+        return ::hipMemUnmap(address, bytes);
+    }
+
+    VmmStatus setAccess(VmmAddress address, size_t bytes,
+                        const VmmAccessDesc* access) const {
+        return ::hipMemSetAccess(address, bytes, access, 1);
+    }
+
+    void check(VmmStatus res, const char* op) const {
+        if (res == hipSuccess) return;
+        const char* msg = ::hipGetErrorString(res);
+        TP_THROW(RuntimeError, "HIP VMM error in ", op, ": ",
+                 msg ? msg : std::to_string(static_cast<int>(res)));
+    }
+#elif !defined(USE_ROCM) && !defined(USE_COREX)
+    using VmmAddress = CUdeviceptr;
+    using VmmHandle = CUmemGenericAllocationHandle;
+    using VmmAllocProp = CUmemAllocationProp;
+    using VmmAccessDesc = CUmemAccessDesc;
+    using VmmStatus = CUresult;
+
     using MemAddressReserveFn = CUresult (*)(CUdeviceptr*, size_t, size_t,
                                              CUdeviceptr, unsigned long long);
     using MemAddressFreeFn = CUresult (*)(CUdeviceptr, size_t);
@@ -95,6 +188,76 @@ struct VmmDriver {
                   cuDeviceGet_;
     }
 
+    static VmmAddress offsetAddress(VmmAddress base, uint64_t offset) {
+        return base + offset;
+    }
+
+    static uint64_t addressToU64(VmmAddress base) {
+        return static_cast<uint64_t>(base);
+    }
+
+    static bool isSuccess(VmmStatus status) { return status == CUDA_SUCCESS; }
+
+    static bool isOom(VmmStatus status) {
+        return status == CUDA_ERROR_OUT_OF_MEMORY;
+    }
+
+    static VmmAllocProp makeAllocProp(int device) {
+        CUmemAllocationProp prop{};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = device;
+        return prop;
+    }
+
+    static VmmAccessDesc makeAccessDesc(int device) {
+        CUmemAccessDesc access{};
+        access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        access.location.id = device;
+        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        return access;
+    }
+
+    VmmStatus queryVmmSupported(int* supported, int device) const {
+        return cuDeviceGetAttribute_(
+            supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+            device);
+    }
+
+    VmmStatus getGranularity(size_t* granularity,
+                             const VmmAllocProp* prop) const {
+        return cuMemGetAllocationGranularity_(
+            granularity, prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+    }
+
+    VmmStatus reserve(VmmAddress* base, size_t bytes, size_t alignment) const {
+        return cuMemAddressReserve_(base, bytes, alignment, 0, 0ULL);
+    }
+
+    VmmStatus freeAddress(VmmAddress base, size_t bytes) const {
+        return cuMemAddressFree_(base, bytes);
+    }
+
+    VmmStatus create(VmmHandle* handle, size_t bytes,
+                     const VmmAllocProp* prop) const {
+        return cuMemCreate_(handle, bytes, prop, 0ULL);
+    }
+
+    VmmStatus release(VmmHandle handle) const { return cuMemRelease_(handle); }
+
+    VmmStatus map(VmmAddress address, size_t bytes, VmmHandle handle) const {
+        return cuMemMap_(address, bytes, 0, handle, 0ULL);
+    }
+
+    VmmStatus unmap(VmmAddress address, size_t bytes) const {
+        return cuMemUnmap_(address, bytes);
+    }
+
+    VmmStatus setAccess(VmmAddress address, size_t bytes,
+                        const VmmAccessDesc* access) const {
+        return cuMemSetAccess_(address, bytes, access, 1);
+    }
+
     void check(CUresult res, const char* op) const {
         if (res == CUDA_SUCCESS) return;
         const char* msg = nullptr;
@@ -130,7 +293,7 @@ struct CudaDeviceGuard {
 };
 
 struct Chunk {
-    std::optional<CUmemGenericAllocationHandle> handle;
+    std::optional<VmmDriver::VmmHandle> handle;
 };
 
 struct Region {
@@ -145,8 +308,8 @@ struct VMMArena::Impl {
     uint64_t chunk_size = 0;
     uint64_t reserved_bytes = 0;
     uint64_t used_bytes = 0;
-    CUdeviceptr base_ptr = 0;
-    CUmemAllocationProp alloc_prop{};
+    VmmDriver::VmmAddress base_ptr{};
+    VmmDriver::VmmAllocProp alloc_prop{};
     mutable std::mutex mutex;
     std::map<uint64_t, Region> regions;  // offset -> region
     std::unordered_map<std::string, uint64_t> by_name;
@@ -161,11 +324,8 @@ struct VMMArena::Impl {
         }
         CudaDeviceGuard guard(device, "VMMArena construction");
         int supported = 0;
-        api.check(api.cuDeviceGetAttribute_(
-                      &supported,
-                      CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
-                      device),
-                  "cuDeviceGetAttribute(VMM)");
+        api.check(api.queryVmmSupported(&supported, device),
+                  "queryVmmSupported");
         if (!supported) {
             TP_THROW(RuntimeError,
                      "CUDA device ", device,
@@ -177,14 +337,10 @@ struct VMMArena::Impl {
             TP_THROW(RuntimeError, "cudaGetDeviceProperties failed: ",
                      cudaGetErrorString(err));
         }
-        alloc_prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-        alloc_prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        alloc_prop.location.id = device;
+        alloc_prop = VmmDriver::makeAllocProp(device);
         size_t granularity = kAlignment;
-        api.check(api.cuMemGetAllocationGranularity_(
-                      &granularity, &alloc_prop,
-                      CU_MEM_ALLOC_GRANULARITY_MINIMUM),
-                  "cuMemGetAllocationGranularity");
+        api.check(api.getGranularity(&granularity, &alloc_prop),
+                  "getAllocationGranularity");
         chunk_size = std::max<uint64_t>(granularity, 4096);
         const uint64_t max_bytes = roundUp(
             request_bytes == 0
@@ -195,9 +351,10 @@ struct VMMArena::Impl {
             TP_THROW(ValueError, "VMMArena reserve size must be positive");
         }
         reserved_bytes = max_bytes;
-        CUresult status =
-            api.cuMemAddressReserve_(&base_ptr, reserved_bytes, 0, 0, 0ULL);
-        api.check(status, "cuMemAddressReserve");
+        const size_t align =
+            (chunk_size & (chunk_size - 1)) == 0 ? static_cast<size_t>(chunk_size) : 0;
+        VmmDriver::VmmStatus status = api.reserve(&base_ptr, reserved_bytes, align);
+        api.check(status, "memAddressReserve");
     }
 
     ~Impl() {
@@ -210,15 +367,17 @@ struct VMMArena::Impl {
             for (auto& [offset, region] : regions) {
                 for (size_t i = 0; i < region.chunks.size(); ++i) {
                     if (region.chunks[i].handle.has_value()) {
-                        (void)api.cuMemUnmap_(
-                            base_ptr + offset + i * chunk_size, chunk_size);
-                        (void)api.cuMemRelease_(*region.chunks[i].handle);
+                        (void)api.unmap(
+                            VmmDriver::offsetAddress(
+                                base_ptr, offset + i * chunk_size),
+                            chunk_size);
+                        (void)api.release(*region.chunks[i].handle);
                         region.chunks[i].handle = std::nullopt;
                     }
                 }
             }
-            (void)api.cuMemAddressFree_(base_ptr, reserved_bytes);
-            base_ptr = 0;
+            (void)api.freeAddress(base_ptr, reserved_bytes);
+            base_ptr = VmmDriver::VmmAddress{};
             if (previous >= 0 && previous != device) {
                 (void)cudaSetDevice(previous);
             }
@@ -288,7 +447,7 @@ VMMArena::VMMArena(int device, uint64_t reserve_bytes)
 VMMArena::~VMMArena() = default;
 
 int VMMArena::device() const { return impl_->device; }
-uint64_t VMMArena::base() const { return static_cast<uint64_t>(impl_->base_ptr); }
+uint64_t VMMArena::base() const { return VmmDriver::addressToU64(impl_->base_ptr); }
 uint64_t VMMArena::reserved_bytes() const { return impl_->reserved_bytes; }
 uint64_t VMMArena::used_bytes() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -321,7 +480,7 @@ VMMRegionInfo VMMArena::add_region(const std::string& name, uint64_t bytes,
     entry.info.name = name;
     entry.info.device = impl_->device;
     entry.info.base =
-        static_cast<uint64_t>(impl_->base_ptr) + start;
+        VmmDriver::addressToU64(impl_->base_ptr) + start;
     entry.info.size = rounded;
     entry.info.chunk_size = chunk;
     entry.info.total_chunks = rounded / chunk;
@@ -360,19 +519,19 @@ VMMRegionInfo VMMArena::map_region(const std::string& name, uint64_t offset,
     created.reserve(end - begin);
     for (size_t i = begin; i < end; ++i) {
         if (entry.chunks[i].handle.has_value()) continue;
-        CUmemGenericAllocationHandle handle = 0;
-        CUresult status = api.cuMemCreate_(&handle, impl_->chunk_size,
-                                           &impl_->alloc_prop, 0ULL);
-        if (status != CUDA_SUCCESS) {
+        VmmDriver::VmmHandle handle{};
+        VmmDriver::VmmStatus status = api.create(&handle, impl_->chunk_size,
+                                                 &impl_->alloc_prop);
+        if (!VmmDriver::isSuccess(status)) {
             for (size_t index : created) {
-                (void)api.cuMemRelease_(*entry.chunks[index].handle);
+                (void)api.release(*entry.chunks[index].handle);
                 entry.chunks[index].handle = std::nullopt;
             }
-            if (status == CUDA_ERROR_OUT_OF_MEMORY) {
+            if (VmmDriver::isOom(status)) {
                 TP_THROW(RuntimeError, "CUDA out of memory mapping VMM region '",
                          name, "' (", (end - begin) * impl_->chunk_size, " bytes)");
             }
-            api.check(status, "cuMemCreate");
+            api.check(status, "memCreate");
         }
         entry.chunks[i].handle = handle;
         created.push_back(i);
@@ -380,37 +539,36 @@ VMMRegionInfo VMMArena::map_region(const std::string& name, uint64_t offset,
     std::vector<size_t> mapped;
     mapped.reserve(created.size());
     for (size_t index : created) {
-        const CUdeviceptr address =
-            impl_->base_ptr + region_offset + index * impl_->chunk_size;
-        CUresult status =
-            api.cuMemMap_(address, impl_->chunk_size, 0,
-                          *entry.chunks[index].handle, 0ULL);
-        if (status != CUDA_SUCCESS) {
+        const VmmDriver::VmmAddress address = VmmDriver::offsetAddress(
+            impl_->base_ptr, region_offset + index * impl_->chunk_size);
+        VmmDriver::VmmStatus status =
+            api.map(address, impl_->chunk_size, *entry.chunks[index].handle);
+        if (!VmmDriver::isSuccess(status)) {
             for (size_t j : mapped) {
-                (void)api.cuMemUnmap_(
-                    impl_->base_ptr + region_offset + j * impl_->chunk_size,
+                (void)api.unmap(
+                    VmmDriver::offsetAddress(
+                        impl_->base_ptr, region_offset + j * impl_->chunk_size),
                     impl_->chunk_size);
             }
             for (size_t j : created) {
                 if (entry.chunks[j].handle.has_value()) {
-                    (void)api.cuMemRelease_(*entry.chunks[j].handle);
+                    (void)api.release(*entry.chunks[j].handle);
                     entry.chunks[j].handle = std::nullopt;
                 }
             }
-            api.check(status, "cuMemMap");
+            api.check(status, "memMap");
         }
         mapped.push_back(index);
     }
     if (!created.empty()) {
-        CUmemAccessDesc access{};
-        access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        access.location.id = impl_->device;
-        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        api.check(api.cuMemSetAccess_(
-                      impl_->base_ptr + region_offset +
-                          begin * impl_->chunk_size,
-                      (end - begin) * impl_->chunk_size, &access, 1),
-                  "cuMemSetAccess");
+        VmmDriver::VmmAccessDesc access =
+            VmmDriver::makeAccessDesc(impl_->device);
+        api.check(api.setAccess(
+                      VmmDriver::offsetAddress(
+                          impl_->base_ptr,
+                          region_offset + begin * impl_->chunk_size),
+                      (end - begin) * impl_->chunk_size, &access),
+                  "memSetAccess");
     }
     return impl_->infoLocked(entry);
 }
@@ -438,10 +596,10 @@ VMMRegionInfo VMMArena::unmap_region(const std::string& name, uint64_t offset,
     }
     for (size_t i = begin; i < end; ++i) {
         if (!entry.chunks[i].handle.has_value()) continue;
-        const CUdeviceptr address =
-            impl_->base_ptr + region_offset + i * impl_->chunk_size;
-        api.check(api.cuMemUnmap_(address, impl_->chunk_size), "cuMemUnmap");
-        api.check(api.cuMemRelease_(*entry.chunks[i].handle), "cuMemRelease");
+        const VmmDriver::VmmAddress address = VmmDriver::offsetAddress(
+            impl_->base_ptr, region_offset + i * impl_->chunk_size);
+        api.check(api.unmap(address, impl_->chunk_size), "memUnmap");
+        api.check(api.release(*entry.chunks[i].handle), "memRelease");
         entry.chunks[i].handle = std::nullopt;
     }
     return impl_->infoLocked(entry);
@@ -484,10 +642,10 @@ void VMMArena::unmap_all() {
                 const auto& api = vmmDriver();
                 const uint64_t index =
                     static_cast<uint64_t>(&chunk - entry.chunks.data());
-                const CUdeviceptr address =
-                    impl_->base_ptr + offset + index * impl_->chunk_size;
-                (void)api.cuMemUnmap_(address, impl_->chunk_size);
-                (void)api.cuMemRelease_(*chunk.handle);
+                const VmmDriver::VmmAddress address = VmmDriver::offsetAddress(
+                    impl_->base_ptr, offset + index * impl_->chunk_size);
+                (void)api.unmap(address, impl_->chunk_size);
+                (void)api.release(*chunk.handle);
                 chunk.handle = std::nullopt;
             }
         }

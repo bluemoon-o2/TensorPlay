@@ -15,6 +15,7 @@ __lazy_modules__ = {
     "tensorplay.backends",
     "tensorplay.compiler",
     "tensorplay.compiler._core",
+    "tensorplay.dcu",
     "tensorplay.nn",
     "tensorplay.optim",
     "tensorplay.profiler",
@@ -179,6 +180,10 @@ elif sys.platform.startswith('linux'):
         from .version import hip as _tp_hip_toolkit
     except ImportError:
         _tp_hip_toolkit = None
+    try:
+        from .version import dcu as _tp_dcu_toolkit
+    except ImportError:
+        _tp_dcu_toolkit = None
     _tp_cuda_wheel_dir = _tp_cuda_toolkit.split('.', 1)[0] if _tp_cuda_toolkit else None
 
     def _get_cuda_dep_paths(path, lib_folder, lib_name):
@@ -350,6 +355,100 @@ elif sys.platform.startswith('linux'):
                 raise err
         return loaded_any
 
+    def _get_dcu_lib_dirs():
+        dirs = []
+        seen = set()
+
+        def _add(d):
+            if d and d not in seen and os.path.isdir(d):
+                seen.add(d)
+                dirs.append(d)
+
+        def _add_dtk_root(root):
+            if not root:
+                return
+            _add(os.path.join(root, 'lib'))
+            _add(os.path.join(root, 'dcc', 'gcvm', 'lib'))
+
+        for env_name in ('DTK_ROOT', 'ROCM_PATH', 'ROCM_HOME', 'HIP_PATH'):
+            _add_dtk_root(os.environ.get(env_name))
+        if _tp_dcu_toolkit:
+            _add_dtk_root(f'/opt/dtk-{_tp_dcu_toolkit}')
+            _add_dtk_root(f'/public/software/compiler/dtk-{_tp_dcu_toolkit}')
+        _add_dtk_root('/opt/dtk')
+        for root in sorted(glob.glob('/opt/dtk-*'), reverse=True):
+            _add_dtk_root(root)
+        for root in sorted(glob.glob('/public/software/compiler/dtk-*'), reverse=True):
+            _add_dtk_root(root)
+        _add('/opt/hyhal/lib')
+        _add(os.path.join(os.path.dirname(__file__), 'lib'))
+        return dirs
+
+    def _preload_dcu_deps(err=None):
+        dcu_lib_patterns = (
+            ('libhsa-runtime64.so.*[0-9]', 'libhsa-runtime64.so'),
+            ('libgcvm.so.17git', 'libgcvm.so.*', 'libgcvm.so'),
+            ('libgalaxyhip.so.5', 'libgalaxyhip.so'),
+            ('libamdhip64.so.*[0-9]', 'libamdhip64.so'),
+            ('libhiprtc.so.*[0-9]', 'libhiprtc.so'),
+            ('librocblas.so.*[0-9]', 'librocblas.so'),
+            ('libhipblaslt.so.*[0-9]', 'libhipblaslt.so'),
+            ('libhipblas.so.*[0-9]', 'libhipblas.so'),
+            ('libhipnn.so.*[0-9]', 'libhipnn.so'),
+            ('libMIOpen-recommend.so.*[0-9]', 'libMIOpen-recommend.so'),
+            ('libMIOpen.so.*[0-9]', 'libMIOpen.so'),
+            ('librocfft.so.*[0-9]', 'librocfft.so'),
+            ('libhipfft.so.*[0-9]', 'libhipfft.so'),
+            ('librocsparse.so.*[0-9]', 'librocsparse.so'),
+            ('libhipsparse.so.*[0-9]', 'libhipsparse.so'),
+            ('librocsolver.so.*[0-9]', 'librocsolver.so'),
+            ('libhipsolver.so.*[0-9]', 'libhipsolver.so'),
+            ('librocrand.so.*[0-9]', 'librocrand.so'),
+            ('libhiprand.so.*[0-9]', 'libhiprand.so'),
+            ('librccl.so.*[0-9]', 'librccl.so'),
+        )
+        lib_dirs = _get_dcu_lib_dirs()
+        if not lib_dirs:
+            if err is not None:
+                raise err
+            return False
+
+        loaded_any = False
+        rtld_global = getattr(ctypes, 'RTLD_GLOBAL', 0)
+        for patterns in dcu_lib_patterns:
+            loaded_this = False
+            for pattern in patterns:
+                for d in lib_dirs:
+                    candidates = sorted(glob.glob(os.path.join(d, pattern)), key=len)
+                    if not candidates:
+                        continue
+                    try:
+                        ctypes.CDLL(candidates[0], mode=rtld_global)
+                        loaded_any = True
+                        loaded_this = True
+                        break
+                    except OSError:
+                        continue
+                if loaded_this:
+                    break
+
+        if err is not None:
+            message = str(err)
+            missing = message.split(':', 1)[0].strip()
+            if '.so' in missing:
+                for d in lib_dirs:
+                    cand = os.path.join(d, missing)
+                    if os.path.exists(cand):
+                        try:
+                            ctypes.CDLL(cand, mode=rtld_global)
+                            loaded_any = True
+                            break
+                        except OSError:
+                            continue
+            if not loaded_any:
+                raise err
+        return loaded_any
+
 # -------------------------------------------------------------------------
 # Core Imports
 # -------------------------------------------------------------------------
@@ -357,7 +456,14 @@ elif sys.platform.startswith('linux'):
 # extension's DT_NEEDED entries are resolved.  A build with no toolkit version
 # in its metadata is a CPU-only build and skips this entirely.
 if sys.platform.startswith('linux'):
-    if _tp_hip_toolkit is not None:
+    if _tp_dcu_toolkit is not None or (
+        _tp_hip_toolkit is not None and os.environ.get('DTK_ROOT')
+    ):
+        try:
+            _preload_dcu_deps()
+        except Exception:
+            pass
+    elif _tp_hip_toolkit is not None:
         try:
             _preload_rocm_deps()
         except Exception:
@@ -373,10 +479,18 @@ try:
 except (ImportError, OSError) as _load_error:
     if sys.platform.startswith('linux'):
         _msg = str(_load_error)
+        _is_dcu_err = (
+            _tp_dcu_toolkit is not None
+            or builtins.any(k in _msg for k in ('libgalaxyhip', 'libgcvm', 'libhipnn'))
+            or (bool(os.environ.get('DTK_ROOT')) and _tp_cuda_wheel_dir is None)
+        )
         _is_rocm_err = _tp_hip_toolkit is not None or builtins.any(
             k in _msg for k in ('libamdhip64', 'libhip', 'libroc', 'libMIOpen', 'librccl', 'libhsa-runtime64')
         )
-        if _is_rocm_err and '_preload_rocm_deps' in globals():
+        if _is_dcu_err and '_preload_dcu_deps' in globals():
+            _preload_dcu_deps(_load_error)
+            from . import _C as _C
+        elif _is_rocm_err and '_preload_rocm_deps' in globals():
             _preload_rocm_deps(_load_error)
             from . import _C as _C
         elif '_preload_cuda_deps' in globals():
@@ -886,6 +1000,7 @@ __all__.extend([
     "amp",
     "cpu",
     "cuda",
+    "dcu",
     "mps",
     "vulkan",
     "autocast",
@@ -1712,6 +1827,7 @@ if TYPE_CHECKING:
     # such as auto-completion for tools like pylance, even when these modules are not explicitly
     # imported in user code.
     from tensorplay import (
+        dcu as dcu,
         export as export,
         func as func,
         onnx as onnx,
@@ -1723,6 +1839,7 @@ else:
         "accelerator",
         "audio",
         "cpu",
+        "dcu",
         "export",
         "func",
         "distributions",

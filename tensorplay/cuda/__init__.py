@@ -54,9 +54,9 @@ def _bind_triton_stream() -> None:
     ``get_current_device``/``set_current_device``.  When those were installed
     by a different host framework they keep reporting that framework's
     thread-local state, so launches ignore this runtime's device and stream
-    selection and escape CUDA Graph capture.  Rebinding the three queries to
-    this runtime's raw stream and device functions makes it the single source
-    of truth, including across GPUs.
+    selection and escape CUDA/HIP Graph capture.  Rebinding the three queries
+    to this runtime's raw stream and device functions makes it the single
+    source of truth across CUDA, ROCm, and Hygon DCU (Triton ``hcu`` driver).
     """
 
     if "triton" not in sys.modules:
@@ -70,9 +70,34 @@ def _bind_triton_stream() -> None:
         active = triton_driver.active
     except Exception:  # pragma: no cover - Triton is optional
         return
-    if getattr(active, "_tensorplay_raw_stream", False):
+    if active is None:
         return
-    active.get_current_stream = tensorplay._C._cuda_getCurrentRawStream
+
+    # Triton's default driver is wrapped in a LazyProxy whose underlying
+    # backend driver lives at ``_obj`` (initially None).  Initialize the
+    # proxy before binding so both the proxy and the concrete driver object
+    # (e.g. ``triton.backends.hcu.driver.HIPDriver``) receive the bindings.
+    init_fn = getattr(active, "_initialize_obj", None)
+    if callable(init_fn) and getattr(active, "_obj", None) is None:
+        try:
+            init_fn()
+        except Exception:  # pragma: no cover - optional backend init
+            pass
+
+    inner = getattr(active, "_obj", None)
+    if getattr(active, "_tensorplay_raw_stream", False) and (
+        inner is None or getattr(inner, "_tensorplay_raw_stream", False)
+    ):
+        return
+
+    def _get_current_stream(device: object = None) -> int:
+        if device is None:
+            idx = tensorplay.cuda.current_device()
+        elif isinstance(device, int):
+            idx = device
+        else:
+            idx = _get_device_index(device, optional=True)
+        return int(tensorplay._C._cuda_getCurrentRawStream(idx))
 
     # The device accessors live later in this module; resolve them at call
     # time so binding also works when Triton was imported first.
@@ -82,9 +107,13 @@ def _bind_triton_stream() -> None:
     def _set_current_device(device: object) -> None:
         tensorplay.cuda.set_device(device)
 
-    active.get_current_device = _current_device
-    active.set_current_device = _set_current_device
-    active._tensorplay_raw_stream = True
+    for target in (inner, active):
+        if target is None or getattr(target, "_tensorplay_raw_stream", False):
+            continue
+        target.get_current_stream = _get_current_stream
+        target.get_current_device = _current_device
+        target.set_current_device = _set_current_device
+        target._tensorplay_raw_stream = True
 
 
 if "triton" in sys.modules:
@@ -104,8 +133,16 @@ class version:
 
 
 try:
-    _ver_int = _lcuda.get_version()
-    version.cuda = f"{_ver_int // 1000}.{(_ver_int % 1000) // 10}"
+    import tensorplay.version as _tp_version
+
+    if getattr(_tp_version, "hip", None):
+        version.hip = _tp_version.hip
+        version.cuda = None
+    else:
+        _ver_int = _lcuda.get_version()
+        version.cuda = (
+            f"{_ver_int // 1000}.{(_ver_int % 1000) // 10}" if _ver_int else None
+        )
 except Exception:
     version.cuda = None
 
@@ -199,6 +236,15 @@ def _is_corex() -> bool:
     return bool(
         getattr(tensorplay.version, "corex", None)
         or getattr(tensorplay.version, "corex_arch", None)
+    )
+
+
+def _is_dcu() -> bool:
+    import tensorplay.version
+
+    return bool(
+        getattr(tensorplay.version, "dcu", None)
+        or getattr(tensorplay.version, "dcu_arch", None)
     )
 
 
@@ -576,6 +622,7 @@ def set_device(device: Any) -> None:
     if device >= 0:
         _lazy_init()
         _lcuda.set_device(device)
+        _bind_triton_stream()
 
 
 def get_device_name(device: Any = None) -> str:
@@ -735,6 +782,7 @@ def set_stream(stream: Stream):
     """
     if stream is None:
         return
+    _bind_triton_stream()
     _lcuda.set_stream(stream._stream)
 
 
@@ -916,7 +964,7 @@ def device_count() -> int:
         return 0
     if _cached_device_count is not None:
         return _cached_device_count
-    if _initialized or hasattr(_tls, "is_initializing"):
+    if _initialized or hasattr(_tls, "is_initializing") or _is_dcu() or version.hip is not None:
         r = _lcuda.device_count()
     else:
         nvml_count = _device_count_nvml()

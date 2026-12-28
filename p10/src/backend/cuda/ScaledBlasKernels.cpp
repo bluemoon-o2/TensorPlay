@@ -574,6 +574,16 @@ bool can_use_native_cublaslt_fp8(
     }
     (void)use_fast_accum;
     return true;
+#elif defined(USE_DCU)
+    // Probe hipBLASLt FP8 heuristically for TensorWise scaling (caches
+    // count == 0 on gfx936 and activates automatically on gfx938+/future DTK
+    // when hardware FP8 algos are returned). RowWise and 128-block scaling
+    // route directly through the wave64 dequant + matrix-core path.
+    (void)use_fast_accum;
+    (void)out_dtype;
+    (void)has_scale_result;
+    return mode_a == ScalingMode::TensorWise &&
+           mode_b == ScalingMode::TensorWise;
 #else
     (void)out_dtype;
     (void)has_scale_result;
@@ -831,7 +841,7 @@ bool try_native_cublaslt_fp8(
     const void* dummy_c_ptr = mata.data_ptr();
     cudaStream_t stream = getCurrentCUDAStream().stream();
 
-#if defined(TP_METAX_IS_HPCC)
+#if defined(TP_METAX_IS_HPCC) || defined(USE_DCU)
     const cublasStatus_t exec_status = cublasLtMatmul(
         handle,
         compute_desc.get(),

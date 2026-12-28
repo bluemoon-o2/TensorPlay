@@ -15,6 +15,9 @@
 #include <cuda_runtime.h>
 #ifdef USE_CUDNN
 #include <cudnn.h>
+#ifndef CUDNN_BN_MIN_EPSILON
+#define CUDNN_BN_MIN_EPSILON 1e-5
+#endif
 #endif
 
 #include <algorithm>

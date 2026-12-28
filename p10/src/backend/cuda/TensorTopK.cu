@@ -468,11 +468,20 @@ int topk_multiblock_items_per_thread(uint32_t rows, uint32_t cols) {
   // admits 32 blocks per multiprocessor, and the register bound below is what
   // actually limits occupancy for this kernel.
   constexpr int resident_block_limit = 32;
+#elif defined(USE_ROCM) || defined(USE_DCU)
+  const int resident_block_limit =
+      std::max(1, properties.maxThreadsPerMultiProcessor /
+                      topk_multiblock_threads);
 #else
   const int resident_block_limit = properties.maxBlocksPerMultiProcessor;
 #endif
+#if defined(USE_ROCM) || defined(USE_DCU)
+  const int regs_per_mp = properties.regsPerBlock;
+#else
+  const int regs_per_mp = properties.regsPerMultiprocessor;
+#endif
   const int blocks_per_mp = std::min(
-      properties.regsPerMultiprocessor / registers_per_block,
+      regs_per_mp / registers_per_block,
       resident_block_limit);
   const uint64_t denominator = static_cast<uint64_t>(
       properties.multiProcessorCount) * std::max(blocks_per_mp, 1) *

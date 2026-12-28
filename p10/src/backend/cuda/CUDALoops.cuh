@@ -872,6 +872,41 @@ inline void launch_vectorized_kernel(int64_t N, const func_t& f,
     // left to devices that feed wider transactions.
     int vec_size =
         std::min(memory::can_vectorize_up_to<func_t>(data), max_vec_size<func_t>());
+#if defined(USE_DCU)
+    // Compact wave64 dispatch: keep the widest 16-byte vectorized kernel for
+    // aligned allocations and fall back directly to unrolled_elementwise_kernel
+    // for unaligned pointers, avoiding redundant vec2/vec4 instantiations per dtype.
+    constexpr int kMaxVec = max_vec_size<func_t>();
+    if constexpr (kMaxVec >= 2) {
+        if (vec_size >= kMaxVec) {
+            vectorized_elementwise_kernel<kMaxVec, func_t, array_t>
+                <<<static_cast<unsigned>(grid), kLoopNumThreads, 0, stream>>>(
+                    static_cast<int>(N), f, data, streaming);
+            loop_launch_check("vectorized_elementwise_kernel");
+            return;
+        }
+    }
+    {
+        constexpr int input_arity =
+            tensorplay::function_traits<func_t>::arity;
+        auto input_calc = TrivialOffsetCalculator<input_arity>();
+        auto output_calc = TrivialOffsetCalculator<1>();
+        auto loader = memory::LoadWithoutCast();
+        auto storer = memory::StoreWithoutCast();
+        int64_t grid_unrolled = (N + kLoopBlockWorkSize - 1) /
+                                kLoopBlockWorkSize;
+        unrolled_elementwise_kernel<kLoopThreadWorkSize, func_t, array_t,
+                                    decltype(input_calc),
+                                    decltype(output_calc),
+                                    memory::LoadWithoutCast,
+                                    memory::StoreWithoutCast>
+            <<<static_cast<unsigned>(grid_unrolled), kLoopNumThreads, 0,
+               stream>>>(static_cast<int>(N), f, data, input_calc,
+                         output_calc, loader, storer);
+        loop_launch_check("unrolled_elementwise_kernel");
+        return;
+    }
+#else
     if constexpr (max_vec_size<func_t>() == 8) {
         if (vec_size == 8) {
             vectorized_elementwise_kernel<8, func_t, array_t>
@@ -920,6 +955,7 @@ inline void launch_vectorized_kernel(int64_t N, const func_t& f,
         return;
     }
     TP_CHECK(false, "Unexpected vectorization size");
+#endif
 }
 
 template <int elems_per_thread, typename func_t, typename array_t,
@@ -1124,7 +1160,7 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
         return;
     }
     auto offset_calc = make_offset_calculator<traits::arity + 1>(iter);
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) || defined(USE_DCU)
     constexpr int unroll_factor = sizeof(arg0_t) >= 4 ? 2 : 4;
     launch_legacy_kernel<128, unroll_factor>(
         numel, [=] __device__(int idx) {
@@ -1320,6 +1356,22 @@ void gpu_kernel_impl(TensorIteratorBase& iter, const func_t& f) {
 
     int64_t numel = iter.numel();
 
+#if defined(USE_DCU)
+    // Unified compact dynamic-cast kernel for both contiguous and strided
+    // mixed-dtype iterations (avoids 6x broadcast + manual-unroll IR blowup).
+    std::array<ScalarType, ntensors> dtypes;
+    for (int i = 0; i < ntensors; i++) {
+        dtypes[i] = iter.dtype(i);
+    }
+    auto offset_calc = make_offset_calculator<traits::arity + 1>(iter);
+    launch_legacy_kernel<128, 4>(numel, [=] __device__(int idx) {
+        auto offsets = offset_calc.get(idx);
+        void* out = data[0] + offsets[0];
+        arg0_t result = invoke(f, &data[1], &offsets[1], &dtypes[1], 1);
+        tensorplay::cast_and_store<arg0_t>(dtypes[0], out, result);
+    });
+#else
+
     bool contiguous = iter.is_contiguous();
 
     if (contiguous) {
@@ -1439,6 +1491,7 @@ void gpu_kernel_impl(TensorIteratorBase& iter, const func_t& f) {
             });
 #endif
     }
+#endif  // defined(USE_DCU)
 }
 
 // -----------------------------------------------------------------------

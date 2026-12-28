@@ -25,9 +25,11 @@
 // collector reports unavailable and gpu_trace sessions simply record no GPU
 // rows, matching the CUDA-side contract.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <dlfcn.h>
@@ -126,14 +128,58 @@ uint64_t steady_now_ns() {
         std::chrono::steady_clock::now().time_since_epoch().count());
 }
 
+bool is_printable_ascii(unsigned char c) {
+    return c >= 0x20u && c <= 0x7eu;
+}
+
+bool contains_icase(const char* haystack, const char* needle) {
+    if (haystack == nullptr || needle == nullptr || needle[0] == '\0') {
+        return false;
+    }
+    const size_t nlen = std::strlen(needle);
+    for (const char* p = haystack; *p != '\0'; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i] != '\0') {
+            unsigned char a = static_cast<unsigned char>(p[i]);
+            unsigned char b = static_cast<unsigned char>(needle[i]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+            if (a != b) break;
+            ++i;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+bool is_valid_ascii_symbol(const char* s, size_t max_len = 4096) {
+    if (s == nullptr) return false;
+    size_t len = 0;
+    while (len < max_len) {
+        const unsigned char c = static_cast<unsigned char>(s[len]);
+        if (c == '\0') return len > 0;
+        if (!is_printable_ascii(c)) return false;
+        ++len;
+    }
+    return false;
+}
+
 const char* intern_name_locked(const char* name, size_t len) {
     if (name == nullptr || len == 0) return "unknown";
-    std::string key(name, len);
+    std::string key;
+    key.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(name[i]);
+        if (c == '\0') break;
+        key.push_back(is_printable_ascii(c) ? static_cast<char>(c) : '?');
+    }
+    if (key.empty()) return "unknown";
     auto it = g_name_index->find(key);
     if (it != g_name_index->end()) return it->second;
+    std::string lookup = key;
     g_name_arena->push_back(std::move(key));
     const char* stored = g_name_arena->back().c_str();
-    (*g_name_index)[std::string(name, len)] = stored;
+    (*g_name_index)[std::move(lookup)] = stored;
     return stored;
 }
 
@@ -167,17 +213,20 @@ std::string demangle_symbol(const char* symbol) {
     return std::string(symbol);
 }
 
-const char* hip_ops_name(uint32_t kind, const char* symbol) {
-    if (symbol != nullptr && symbol[0] != '\0') {
+const char* hip_ops_name(uint32_t op, uint32_t kind, const char* symbol) {
+    if (symbol != nullptr && is_valid_ascii_symbol(symbol)) {
         const std::string demangled = demangle_symbol(symbol);
         return intern_name_locked(demangled.data(), demangled.size());
     }
-    // Device-side activities without a kernel symbol: copies and barriers.
+    // Device-side activities without a kernel symbol: copies, barriers, or
+    // tracer records carrying structured payload instead of a C string.
     if (g_fns != nullptr && g_fns->OpString != nullptr) {
-        if (const char* name = g_fns->OpString(kDomainHipOps, 0, kind)) {
-            if (name[0] != '\0') {
-                return intern_name_locked(name, std::strlen(name));
-            }
+        const char* name = g_fns->OpString(kDomainHipOps, 0, kind);
+        if ((name == nullptr || name[0] == '\0') && op != 0) {
+            name = g_fns->OpString(kDomainHipOps, op, kind);
+        }
+        if (name != nullptr && name[0] != '\0') {
+            return intern_name_locked(name, std::strlen(name));
         }
     }
     return "gpu_op";
@@ -252,10 +301,39 @@ void parse_buffer_locked(const char* begin, const char* end) {
             const int32_t device =
                 static_cast<int32_t>(union_a & 0xffffffffu);
             const int64_t queue = static_cast<int64_t>(union_b);
+            uint64_t payload = 0;
+            std::memcpy(&payload, r + 56, 8);
+            const char* op_str = nullptr;
+            if (g_fns != nullptr && g_fns->OpString != nullptr) {
+                op_str = g_fns->OpString(kDomainHipOps, 0, kind);
+                if ((op_str == nullptr || op_str[0] == '\0') && op != 0) {
+                    op_str = g_fns->OpString(kDomainHipOps, op, kind);
+                }
+            }
+            const bool is_mem_or_sync =
+                contains_icase(op_str, "copy") ||
+                contains_icase(op_str, "mem") ||
+                contains_icase(op_str, "fill") ||
+                contains_icase(op_str, "barrier") ||
+                contains_icase(op_str, "marker") ||
+                contains_icase(op_str, "sync") ||
+                contains_icase(op_str, "event");
+            const bool is_kernel_candidate =
+                !is_mem_or_sync &&
+                (kind == 0 ||
+                 contains_icase(op_str, "kernel") ||
+                 contains_icase(op_str, "dispatch") ||
+                 contains_icase(op_str, "launch"));
             const char* symbol = nullptr;
-            std::memcpy(&symbol, r + 56, 8);
+            if (is_kernel_candidate &&
+                payload >= 0x400000ULL && payload < 0x0000800000000000ULL) {
+                const char* candidate = reinterpret_cast<const char*>(payload);
+                if (is_valid_ascii_symbol(candidate)) {
+                    symbol = candidate;
+                }
+            }
             GpuActivity a;
-            a.name = hip_ops_name(kind, symbol);
+            a.name = hip_ops_name(op, kind, symbol);
             a.start_ns = begin_ns + static_cast<uint64_t>(g_time_offset_ns);
             a.end_ns = end_ns + static_cast<uint64_t>(g_time_offset_ns);
             if (a.end_ns < a.start_ns) a.end_ns = a.start_ns;
@@ -265,8 +343,8 @@ void parse_buffer_locked(const char* begin, const char* end) {
             a.cbid = kind;
             a.device = device;
             a.stream = queue;
-            a.kind = 'k';
-            a.bytes = 0;
+            a.kind = is_mem_or_sync ? 'm' : 'k';
+            a.bytes = is_mem_or_sync ? payload : 0;
             a.copy_kind = 0;
             a.value = 0;
             g_acts->push_back(a);
@@ -305,17 +383,53 @@ void buffer_completed(const char* begin, const char* end, void* /*arg*/) {
     if (g_fns != nullptr) parse_buffer_locked(begin, end);
 }
 
+std::vector<std::string> tracer_candidates() {
+    std::vector<std::string> candidates;
+    const char* dtk_root = std::getenv("DTK_ROOT");
+#if defined(USE_DCU)
+    candidates.emplace_back("libroctracer64.so");
+    candidates.emplace_back("libgalaxyhip.so.5");
+    candidates.emplace_back("libgalaxyhip.so");
+    if (dtk_root != nullptr && dtk_root[0] != '\0') {
+        candidates.emplace_back(std::string(dtk_root) + "/lib/libroctracer64.so");
+        candidates.emplace_back(std::string(dtk_root) + "/lib/libgalaxyhip.so.5");
+    }
+    candidates.emplace_back("libroctracer64.so.4");
+#else
+    candidates.emplace_back("libroctracer64.so.4");
+    candidates.emplace_back("libroctracer64.so");
+    candidates.emplace_back("libgalaxyhip.so.5");
+    candidates.emplace_back("libgalaxyhip.so");
+    if (dtk_root != nullptr && dtk_root[0] != '\0') {
+        candidates.emplace_back(std::string(dtk_root) + "/lib/libroctracer64.so");
+        candidates.emplace_back(std::string(dtk_root) + "/lib/libgalaxyhip.so.5");
+    }
+#endif
+    return candidates;
+}
+
 bool load_fns_locked() {
     if (g_fns != nullptr) return true;
-    const char* candidates[] = {"libroctracer64.so.4", "libroctracer64.so"};
+    const auto candidates = tracer_candidates();
     if (g_tracer_lib == nullptr) {
-        for (const char* soname : candidates) {
-            g_tracer_lib = dlopen(soname, RTLD_LAZY | RTLD_LOCAL);
-            if (g_tracer_lib != nullptr) break;
+        std::string last_dlerr;
+        for (const auto& soname : candidates) {
+            void* handle = dlopen(soname.c_str(), RTLD_LAZY | RTLD_LOCAL);
+            if (handle == nullptr) {
+                const char* err = dlerror();
+                if (err != nullptr) last_dlerr = err;
+                continue;
+            }
+            if (dlsym(handle, "roctracer_open_pool_expl") != nullptr) {
+                g_tracer_lib = handle;
+                break;
+            }
+            dlclose(handle);
         }
         if (g_tracer_lib == nullptr) {
-            g_last_error = std::string("dlopen libroctracer64 failed: ") +
-                           dlerror();
+            g_last_error = std::string("dlopen libroctracer64/libgalaxyhip failed: ") +
+                           (last_dlerr.empty() ? "no candidate exports roctracer symbols"
+                                               : last_dlerr);
             return false;
         }
     }
@@ -362,17 +476,22 @@ TENSORPLAY_API std::atomic<bool> g_ext_corr_mode{false};
 TENSORPLAY_API bool cupti_available() {
     std::lock_guard<std::mutex> lock(g_tracer_mutex);
     if (g_fns != nullptr) return true;
-    const char* candidates[] = {"libroctracer64.so.4", "libroctracer64.so"};
-    for (const char* soname : candidates) {
-        void* lib = dlopen(soname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+    const auto candidates = tracer_candidates();
+    for (const auto& soname : candidates) {
+        void* lib = dlopen(soname.c_str(), RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
         if (lib != nullptr) {
+            const bool has_tracer =
+                dlsym(lib, "roctracer_open_pool_expl") != nullptr;
             dlclose(lib);
-            return true;
+            if (has_tracer) return true;
         }
     }
+#if defined(USE_DCU)
+    if (load_fns_locked()) return true;
+#endif
     if (g_last_error.empty()) {
         g_last_error =
-            "libroctracer64 not found (tried .so.4/.so)";
+            "libroctracer64/libgalaxyhip tracer not found";
     }
     return false;
 }

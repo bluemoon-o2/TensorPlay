@@ -32,6 +32,9 @@ DeviceType in_tree_device_type(const std::string& name, bool* found) {
     *found = true;
     if (name == "cpu") return DeviceType::CPU;
     if (name == "cuda") return DeviceType::CUDA;
+#if defined(USE_DCU)
+    if (name == "dcu") return DeviceType::CUDA;
+#endif
     if (name == "vulkan" || name == "vk") return DeviceType::Vulkan;
     if (name == "meta") return DeviceType::Meta;
     if (name == "mps") return DeviceType::MPS;

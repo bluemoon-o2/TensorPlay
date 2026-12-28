@@ -925,7 +925,13 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
     // API), so plain-precision GEMMs route through the classic API there
     // as well; bias fusion stays on Lt because the classic API has no
     // epilogue.
-#if defined(USE_ROCM)
+#if defined(USE_DCU)
+    // On Hygon DCU (DTK hipBLAS/rocBLAS + hipnn), the classic hipblasGemmEx
+    // surface dispatches directly to tuned matrix-core kernels across all
+    // shapes (including rectangular MLP/decoder GEMMs and HIP Graph capture),
+    // whereas hipBLASLt's heuristic can select 10-20x slower fallback tiles.
+    const bool prefer_classic_precision = true;
+#elif defined(USE_ROCM)
     const bool prefer_classic_precision =
         (dtype == DType::Float32 || dtype == DType::Float64);
 #else
@@ -974,9 +980,16 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
         half_dtype && !half_short_batch &&
         (static_cast<int64_t>(M) * N <= 4096 ||
          static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K) < 262144.0);
-    if (!has_bias &&
-        (pinned_blas == BlasBackend::Cublas || prefer_classic_precision ||
-         (pinned_blas != BlasBackend::Cublaslt && tiny_half_gemm))) {
+    const bool use_classic_direct =
+        (pinned_blas == BlasBackend::Cublas) ||
+        (prefer_classic_precision && pinned_blas != BlasBackend::Cublaslt) ||
+        (pinned_blas != BlasBackend::Cublaslt && tiny_half_gemm);
+#if defined(USE_DCU)
+    const bool classic_handles_call = use_classic_direct;
+#else
+    const bool classic_handles_call = !has_bias && use_classic_direct;
+#endif
+    if (classic_handles_call) {
         // Same reason: the classic API accumulates into what it writes.
         if (accum != nullptr) {
             result.copy_(*accum);
@@ -1005,6 +1018,9 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
             compute_type,
             half_dtype ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT);
         CUBLAS_CHECK(status);
+        if (has_bias) {
+            result.add_(*bias);
+        }
         return;
     }
 
@@ -1176,10 +1192,8 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
     // Restore the caller's beta for the real execution.
     beta_ptr = to_scalar_ptr(beta, dtype, 1);
 
-    // The measured classic winner owns the product from here on.  When a
-    // separate accum buffer is provided (addmm with beta != 0), keep Lt if
-    // candidates exist so C_ptr feeds directly without an extra buffer copy.
-    if (plan->use_classic && (accum == nullptr || plan->candidates.empty())) {
+    // The measured classic winner owns the product from here on.
+    if (plan->use_classic) {
         if (accum != nullptr) {
             result.copy_(*accum);
         }
@@ -1197,6 +1211,9 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
             result.data_ptr(), to_cublas_type(dtype), static_cast<int>(N),
             to_compute_type(dtype),
             half_dtype ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT));
+        if (has_bias) {
+            result.add_(*bias);
+        }
         return;
     }
 
