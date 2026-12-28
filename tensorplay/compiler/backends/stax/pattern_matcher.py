@@ -361,6 +361,20 @@ class Match:
                 ]
             )
 
+        materialized_recorded_meta = False
+
+        def _materialize_recorded_meta(it: Any) -> Any:
+            nonlocal materialized_recorded_meta
+            if type(it).__name__ == "_RecordedTensorMetadata":
+                materialized_recorded_meta = True
+                return tp.empty_strided(
+                    it.size(),
+                    it.stride(),
+                    dtype=it.dtype,
+                    device=it.device,
+                )
+            return it
+
         with context:
             if trace_fn is None:
                 trace_fn = functools.partial(
@@ -389,13 +403,19 @@ class Match:
                     record, (match_args, match_kwargs), (fake_args, fake_kwargs)
                 )
                 # map args to their FakeTensor val in eager_input_vals
-                example_vals = map_arg(args, lambda arg: node_to_val[arg])
+                example_vals = map_aggregate(
+                    map_arg(args, lambda arg: node_to_val[arg]),
+                    _materialize_recorded_meta,
+                )
 
                 # first graph
                 graph_with_eager_vals = trace_fn(replacement_fn, example_vals)
 
                 # second graph
-                example_vals = map_arg(args, lambda arg: arg.meta["val"])
+                example_vals = map_aggregate(
+                    map_arg(args, lambda arg: arg.meta["val"]),
+                    _materialize_recorded_meta,
+                )
                 replacement = trace_fn(graph_with_eager_vals, example_vals)
 
                 # propagate metadata from first graph to second
@@ -416,11 +436,14 @@ class Match:
                         ]
 
             else:
-                example_vals = map_arg(
-                    args,
-                    lambda arg: arg.meta["val"]
-                    if "val" in arg.meta
-                    else arg.meta["example_value"],
+                example_vals = map_aggregate(
+                    map_arg(
+                        args,
+                        lambda arg: arg.meta["val"]
+                        if "val" in arg.meta
+                        else arg.meta["example_value"],
+                    ),
+                    _materialize_recorded_meta,
                 )
                 fake_mode = detect_fake_mode(example_vals)
                 if fake_mode is not None:
@@ -434,6 +457,10 @@ class Match:
                         example_vals, _convert_to_fake_mode
                     )
                 replacement = trace_fn(replacement_fn, example_vals)
+            if materialized_recorded_meta:
+                from ..._core.api import _release_recorded_values_of
+
+                _release_recorded_values_of(replacement.graph.nodes)
             if len(self.nodes) == 1:
                 for n in replacement.graph.nodes:
                     _transfer_meta(

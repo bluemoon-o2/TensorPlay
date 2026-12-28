@@ -11878,7 +11878,7 @@ def lower_constant_pad_nd_backward(grad_output, pad):
     if all(p >= 0 for p in pad):
         sizes = list(grad_output.get_size())
         ndim = len(sizes)
-        out = grad_output
+        out = _as_box(grad_output)
         num_pairs = len(pad) // 2
         for k in range(num_pairs):
             low = pad[2 * k]
@@ -11963,44 +11963,6 @@ def lower_remap_pad_nd(x, pad, **kwargs):
         return loader(shifted)
 
     return Pointwise.create(device=x.get_device(), dtype=x.get_dtype(), inner_fn=fn, ranges=output_size)
-
-
-@register("constant_pad_nd_backward.default")
-def lower_constant_pad_nd_backward(grad_output, pad):
-    """Gradient of ``constant_pad_nd``: slice off non-negative pads zero-copy."""
-
-    if len(pad) % 2:
-        raise RuntimeError("Length of pad must be even")
-    if all(p == 0 for p in pad):
-        return grad_output
-    if all(p >= 0 for p in pad):
-        sizes = list(grad_output.get_size())
-        ndim = len(sizes)
-        out = grad_output
-        num_pairs = len(pad) // 2
-        for k in range(num_pairs):
-            low = pad[2 * k]
-            high = pad[2 * k + 1]
-            if low == 0 and high == 0:
-                continue
-            dim = ndim - 1 - k
-            end = sympy.expand(sizes[dim] - high)
-            out = slice_(out, dim, low, end)
-        return out
-    return lower_constant_pad_nd(grad_output, [-p for p in pad], 0)
-
-
-@register("conv3d_grad_bias.default")
-def lower_conv3d_grad_bias(
-    grad_output, input, weight, stride, padding, dilation, groups
-):
-    """Bias gradient of 3D convolution is the reduction over batch and spatial axes."""
-
-    in_dtype = grad_output.get_dtype()
-    acc = _accumulation_dtype(in_dtype)
-    src = to_dtype(grad_output, acc) if acc != in_dtype else grad_output
-    reduced = lower_sum(src, [0, 2, 3, 4], keepdim=False)
-    return to_dtype(reduced, in_dtype) if acc != in_dtype else reduced
 
 
 @register("embedding.default")

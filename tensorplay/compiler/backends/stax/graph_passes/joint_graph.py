@@ -298,6 +298,8 @@ def remove_redundant_views(gm: GraphModule):
             op="call_function", target=tp_ops.view.dtype
         ):
             src = node.args[0]
+            if not isinstance(src, Node):
+                continue
             to_type = node.args[1]
             existing_views = views.get(src)
             is_needed = True
@@ -477,6 +479,8 @@ class UniformValueConstantFolder(ConstantFolder):
 
         # handle before view ops because this changes value
         if node.target is tp_ops.view.dtype:
+            if not isinstance(node.args[0], Node):
+                return self.unknown_value
             (input_tensor, output_dtype), kwargs = self.fetch_args_kwargs_from_env(node)
             # view.dtype with different element sizes changes element count
             # (e.g., complex64 [1+0j] viewed as float32 becomes [1.0, 0.0]),
@@ -491,7 +495,7 @@ class UniformValueConstantFolder(ConstantFolder):
             or node.target.overloadpacket in self.indexing_op_packets
         ):
             if not isinstance(node.args[0], Node):
-                raise AssertionError(f"expected graph.Node, got {type(node.args[0])}")
+                return self.unknown_value
             return self.env[node.args[0]]
 
         # we don't want to return unknown value for symints so that we can
@@ -506,6 +510,9 @@ class UniformValueConstantFolder(ConstantFolder):
             "pointwise" in node.target.tags
             or node.target is tp_ops.scalar_tensor.default
         ):
+            raw_inputs = pytree.arg_tree_leaves(*node.args, **node.kwargs)
+            if any(isinstance(inp, tp.Tensor) for inp in raw_inputs):
+                return self.unknown_value
             args, kwargs = self.fetch_args_kwargs_from_env(node)
             flattened_inputs = pytree.arg_tree_leaves(*args, **kwargs)
 
@@ -939,29 +946,51 @@ def _parse_sdpa_call(node: Node, is_backward: bool):
     )
 
 
+def _is_broadcastable_mask_shape(
+    mask_shape: tuple[int, ...], target: tuple[int, int, int, int]
+) -> bool:
+    if not (1 <= len(mask_shape) <= 4):
+        return False
+    offset = 4 - len(mask_shape)
+    for i, dim in enumerate(mask_shape):
+        if dim != 1 and dim != target[offset + i]:
+            return False
+    return True
+
+
 def decompose_fp32_sdpa_joint(
     graph: tp.graph.Graph,
     input_device: tp.device | None = None,
 ) -> int:
-    """Decompose short/medium-sequence CUDA FP32 SDPA (fwd + bwd) into ``bmm`` + fused softmax.
+    """Decompose bounded CUDA SDPA (fwd + bwd) into ``bmm`` + fused softmax.
 
-    FP16/BF16 attention stays on native fused Flash attention, while FP32 SDPA
-    backward otherwise recomputes the full attention pass via a slower fallback
-    path.  Decomposing FP32 SDPA on bounded score matrices (``Lq * Lk <= 512**2``
-    and score buffer ``<= 32 MiB``) lowers ``bmm`` directly to cuBLAS and fuses
-    scaling + causal masking + softmax in Triton/CuTeDSL.
+    Unmasked FP16/BF16 attention stays on native fused Flash attention.
+    FP32 SDPA (unmasked or additive-mask) and masked FP16/BF16 SDPA (where
+    the native backward otherwise recomputes forward via unfused math ops)
+    are lowered on bounded score matrices (``Lq * Lk <= 512**2`` and score
+    buffer ``<= 32 MiB``) to ``bmm`` + fused Triton/CuTeDSL softmax, reusing
+    saved probabilities directly in backward.
     """
 
     dev_type = str(getattr(input_device, "type", input_device or ""))
     if dev_type != "cuda":
         return 0
 
+    mask_bwd_target = getattr(
+        getattr(tp_ops, "_scaled_dot_product_attention_mask_backward", None),
+        "default",
+        None,
+    )
+    mask_bwd_masks: set[Node] = set()
     bwd_by_key: dict[tuple[Any, ...], list[Node]] = {}
     for node in graph.nodes:
-        if (
-            node.op == "call_function"
-            and node.target is tp_ops.scaled_dot_product_attention_backward.default
-        ):
+        if node.op != "call_function":
+            continue
+        if mask_bwd_target is not None and node.target is mask_bwd_target:
+            if len(node.args) >= 5 and isinstance(node.args[4], Node):
+                mask_bwd_masks.add(node.args[4])
+            continue
+        if node.target is tp_ops.scaled_dot_product_attention_backward.default:
             parsed = _parse_sdpa_call(node, is_backward=True)
             if parsed is None:
                 continue
@@ -987,7 +1016,9 @@ def decompose_fp32_sdpa_joint(
             or not isinstance(v, Node)
         ):
             continue
-        if attn_mask is not None or softcap is not None:
+        if softcap is not None:
+            continue
+        if is_causal and attn_mask is not None:
             continue
         try:
             if float(dropout_p or 0.0) != 0.0:
@@ -1003,11 +1034,15 @@ def decompose_fp32_sdpa_joint(
             or k_val is None
             or v_val is None
             or out_val is None
-            or q_val.dtype != tp.float32
-            or k_val.dtype != tp.float32
-            or v_val.dtype != tp.float32
-            or out_val.dtype != tp.float32
+            or q_val.dtype not in (tp.float32, tp.bfloat16, tp.float16)
+            or k_val.dtype != q_val.dtype
+            or v_val.dtype != q_val.dtype
+            or out_val.dtype != q_val.dtype
         ):
+            continue
+        compute_dtype = q_val.dtype
+        # Unmasked FP16/BF16 stays on native fused Flash attention.
+        if compute_dtype != tp.float32 and attn_mask is None:
             continue
         try:
             q_shape = tuple(int(s) for s in q_val.shape)
@@ -1031,6 +1066,25 @@ def decompose_fp32_sdpa_joint(
             continue
         if is_causal and Lq != Lk:
             continue
+        mask_dtype = None
+        if attn_mask is not None:
+            if not isinstance(attn_mask, Node):
+                continue
+            mask_val = attn_mask.meta.get("val")
+            if (
+                mask_val is None
+                or getattr(mask_val, "requires_grad", False)
+                or attn_mask in mask_bwd_masks
+                or mask_val.dtype not in (tp.float32, tp.bfloat16, tp.float16)
+            ):
+                continue
+            try:
+                mask_shape = tuple(int(s) for s in mask_val.shape)
+            except Exception:
+                continue
+            if not _is_broadcastable_mask_shape(mask_shape, (B, Hq, Lq, Lk)):
+                continue
+            mask_dtype = mask_val.dtype
         # Keep score matrix bounded so long sequences remain on memory-efficient SDPA.
         if Lq * Lk > 512 * 512 or B * Hq * Lq * Lk * 4 > 32 * 1024 * 1024:
             continue
@@ -1040,7 +1094,7 @@ def decompose_fp32_sdpa_joint(
         dev = _value_device(q_val)
 
         # Match paired backward node (if training joint graph).
-        key = (q, k, v, None, 0.0, is_causal, scale, enable_gqa, None)
+        key = (q, k, v, attn_mask, 0.0, is_causal, scale, enable_gqa, None)
         cand_bwds = bwd_by_key.get(key)
         bwd_node = None
         if cand_bwds:
@@ -1055,7 +1109,15 @@ def decompose_fp32_sdpa_joint(
                 # Unexpected consumer pattern on backward tuple; skip this pair.
                 continue
 
-        def _emit(target, args=(), kwargs=None, *, shape, dtype=tp.float32, is_bw=False):
+        def _emit(
+            target,
+            args=(),
+            kwargs=None,
+            *,
+            shape,
+            dtype=compute_dtype,
+            is_bw=False,
+        ):
             n = graph.call_function(target, args, kwargs or {})
             n.meta["val"] = _make_tensor_meta(q_val, shape, dtype=dtype)
             if is_bw:
@@ -1081,7 +1143,26 @@ def decompose_fp32_sdpa_joint(
 
             k3_t = _emit(tp_ops.transpose.default, (k3, 1, 2), shape=(bh, D, Lk))
             raw_scores = _emit(tp_ops.bmm.default, (q3, k3_t), shape=(bh, Lq, Lk))
-            scores = _emit(tp_ops.mul.Scalar, (raw_scores, scale_val), shape=(bh, Lq, Lk))
+            if compute_dtype != tp.float32:
+                scores_f32 = _emit(
+                    tp_ops.to.dtype,
+                    (raw_scores, tp.float32, False, False, None),
+                    shape=(bh, Lq, Lk),
+                    dtype=tp.float32,
+                )
+                scores = _emit(
+                    tp_ops.mul.Scalar,
+                    (scores_f32, scale_val),
+                    shape=(bh, Lq, Lk),
+                    dtype=tp.float32,
+                )
+            else:
+                scores = _emit(
+                    tp_ops.mul.Scalar,
+                    (raw_scores, scale_val),
+                    shape=(bh, Lq, Lk),
+                    dtype=tp.float32,
+                )
             if is_causal:
                 row_1d = _emit(
                     tp_ops.arange.start_step,
@@ -1104,8 +1185,50 @@ def decompose_fp32_sdpa_joint(
                     tp_ops.where.ScalarSelf,
                     (causal_mask, float("-inf"), scores),
                     shape=(bh, Lq, Lk),
+                    dtype=tp.float32,
                 )
-            probs = _emit(tp_ops._softmax.default, (scores, -1, False), shape=(bh, Lq, Lk))
+            if attn_mask is not None:
+                mask_f32 = attn_mask
+                if mask_dtype != tp.float32:
+                    mask_f32 = _emit(
+                        tp_ops.to.dtype,
+                        (attn_mask, tp.float32, False, False, None),
+                        shape=mask_shape,
+                        dtype=tp.float32,
+                    )
+                scores_4d = _emit(
+                    tp_ops.reshape.default,
+                    (scores, [B, Hq, Lq, Lk]),
+                    shape=(B, Hq, Lq, Lk),
+                    dtype=tp.float32,
+                )
+                masked_4d = _emit(
+                    tp_ops.add.Tensor,
+                    (scores_4d, mask_f32),
+                    shape=(B, Hq, Lq, Lk),
+                    dtype=tp.float32,
+                )
+                scores = _emit(
+                    tp_ops.reshape.default,
+                    (masked_4d, [bh, Lq, Lk]),
+                    shape=(bh, Lq, Lk),
+                    dtype=tp.float32,
+                )
+            probs_f32 = _emit(
+                tp_ops._softmax.default,
+                (scores, -1, False),
+                shape=(bh, Lq, Lk),
+                dtype=tp.float32,
+            )
+            if compute_dtype != tp.float32:
+                probs = _emit(
+                    tp_ops.to.dtype,
+                    (probs_f32, compute_dtype, False, False, None),
+                    shape=(bh, Lq, Lk),
+                    dtype=compute_dtype,
+                )
+            else:
+                probs = probs_f32
             out3 = _emit(tp_ops.bmm.default, (probs, v3), shape=(bh, Lq, Dv))
             out4 = _emit(tp_ops.reshape.default, (out3, [B, Hq, Lq, Dv]), shape=(B, Hq, Lq, Dv))
 
@@ -1126,20 +1249,25 @@ def decompose_fp32_sdpa_joint(
                 d_v3 = _emit(tp_ops.bmm.default, (probs_t, g3), shape=(bh, Lk, Dv), is_bw=True)
                 d_scores_raw = _emit(
                     tp_ops._softmax_backward_data.default,
-                    (d_probs, probs, -1, tp.float32),
+                    (d_probs, probs, -1, compute_dtype),
                     shape=(bh, Lq, Lk),
+                    dtype=compute_dtype,
                     is_bw=True,
                 )
-                d_q3_raw = _emit(
-                    tp_ops.bmm.default, (d_scores_raw, k3), shape=(bh, Lq, D), is_bw=True
+                d_scores = _emit(
+                    tp_ops.mul.Scalar,
+                    (d_scores_raw, scale_val),
+                    shape=(bh, Lq, Lk),
+                    dtype=compute_dtype,
+                    is_bw=True,
                 )
                 d_q3 = _emit(
-                    tp_ops.mul.Scalar, (d_q3_raw, scale_val), shape=(bh, Lq, D), is_bw=True
+                    tp_ops.bmm.default, (d_scores, k3), shape=(bh, Lq, D), is_bw=True
                 )
                 d_scores_t = _emit(
-                    tp_ops.transpose.default, (d_scores_raw, 1, 2), shape=(bh, Lk, Lq), is_bw=True
+                    tp_ops.transpose.default, (d_scores, 1, 2), shape=(bh, Lk, Lq), is_bw=True
                 )
-                d_k3_raw = _emit(
+                d_k3 = _emit(
                     tp_ops.bmm.default, (d_scores_t, q3), shape=(bh, Lk, D), is_bw=True
                 )
                 d_q = _emit(
@@ -1148,15 +1276,12 @@ def decompose_fp32_sdpa_joint(
                 if rep > 1:
                     d_k5 = _emit(
                         tp_ops.reshape.default,
-                        (d_k3_raw, [B, Hkv, rep, Lk, D]),
+                        (d_k3, [B, Hkv, rep, Lk, D]),
                         shape=(B, Hkv, rep, Lk, D),
                         is_bw=True,
                     )
-                    d_k_raw = _emit(
-                        tp_ops.sum.dim_IntList, (d_k5, [2], False), shape=(B, Hkv, Lk, D), is_bw=True
-                    )
                     d_k = _emit(
-                        tp_ops.mul.Scalar, (d_k_raw, scale_val), shape=(B, Hkv, Lk, D), is_bw=True
+                        tp_ops.sum.dim_IntList, (d_k5, [2], False), shape=(B, Hkv, Lk, D), is_bw=True
                     )
                     d_v5 = _emit(
                         tp_ops.reshape.default,
@@ -1168,9 +1293,6 @@ def decompose_fp32_sdpa_joint(
                         tp_ops.sum.dim_IntList, (d_v5, [2], False), shape=(B, Hkv, Lk, Dv), is_bw=True
                     )
                 else:
-                    d_k3 = _emit(
-                        tp_ops.mul.Scalar, (d_k3_raw, scale_val), shape=(bh, Lk, D), is_bw=True
-                    )
                     d_k = _emit(
                         tp_ops.reshape.default,
                         (d_k3, [B, Hkv, Lk, D]),
@@ -2138,6 +2260,8 @@ def definitely_equal(
 def pointless_view(match: Match, arg, size):
     """Remove no-op view"""
     node = match.output_node()
+    if not isinstance(node.args[0], Node):
+        return
     arg_size = list(node.args[0].meta["val"].shape)  # type: ignore[union-attr]
     if definitely_equal(arg_size, size):
         node.replace_all_uses_with(node.args[0])  # type: ignore[arg-type]
