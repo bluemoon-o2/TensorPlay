@@ -1193,6 +1193,236 @@ def decompose_fp32_sdpa_joint(
     return count
 
 
+def _strip_detach(node: Any) -> Any:
+    while (
+        isinstance(node, Node)
+        and node.op == "call_function"
+        and node.target is tp_ops.detach.default
+        and node.args
+    ):
+        node = node.args[0]
+    return node
+
+
+def reuse_slogdet_lu_in_backward(graph: tp.graph.Graph) -> int:
+    """Reuse the LU factors from forward ``_linalg_slogdet(A)`` in ``linalg_solve(A.mT, B)``.
+
+    ``_linalg_slogdet(A)`` already computes ``(sign, logabsdet, LU, pivots)``
+    where ``(LU, pivots)`` is the LU factorization of ``A.mT``.  Reusing those
+    factors via ``linalg_lu_solve(LU, pivots, B, left=True, adjoint=False)``
+    eliminates a redundant LU factorization in the backward pass while keeping
+    identical numerical results for real floating-point matrices.
+    """
+
+    slogdet_by_input: dict[Node, tuple[Node, int]] = {}
+    node_order: dict[Node, int] = {}
+    for idx, node in enumerate(graph.nodes):
+        node_order[node] = idx
+        if (
+            node.op == "call_function"
+            and node.target is tp_ops._linalg_slogdet.default
+            and not node.meta.get("is_backward")
+            and len(node.args) >= 1
+            and isinstance(node.args[0], Node)
+        ):
+            val = node.meta.get("val")
+            in_val = node.args[0].meta.get("val")
+            if (
+                isinstance(val, tuple)
+                and len(val) == 4
+                and in_val is not None
+                and getattr(in_val, "dtype", None) in (tp.float32, tp.float64)
+            ):
+                base_in = _strip_detach(node.args[0])
+                if isinstance(base_in, Node) and base_in not in slogdet_by_input:
+                    slogdet_by_input[base_in] = (node, idx)
+
+    if not slogdet_by_input:
+        return 0
+
+    count = 0
+    for solve_node in list(graph.nodes):
+        if (
+            solve_node.op != "call_function"
+            or solve_node.target is not tp_ops.linalg_solve.default
+            or len(solve_node.args) < 2
+        ):
+            continue
+        left = solve_node.kwargs.get("left", True)
+        if len(solve_node.args) >= 3:
+            left = solve_node.args[2]
+        if left is not True:
+            continue
+        lhs = solve_node.args[0]
+        rhs = solve_node.args[1]
+        if (
+            not isinstance(lhs, Node)
+            or not isinstance(rhs, Node)
+            or lhs.op != "call_function"
+            or lhs.target is not tp_ops.transpose.default
+            or len(lhs.args) < 3
+        ):
+            continue
+        raw_a, d0, d1 = lhs.args[0], lhs.args[1], lhs.args[2]
+        if not isinstance(raw_a, Node) or not isinstance(d0, int) or not isinstance(d1, int):
+            continue
+        base_a = _strip_detach(raw_a)
+        match = slogdet_by_input.get(base_a) if isinstance(base_a, Node) else None
+        if match is None:
+            continue
+        slogdet_node, slogdet_idx = match
+        if slogdet_idx >= node_order.get(solve_node, -1):
+            continue
+        a_val = base_a.meta.get("val")
+        solve_val = solve_node.meta.get("val")
+        slogdet_val = slogdet_node.meta.get("val")
+        if a_val is None or solve_val is None or not isinstance(slogdet_val, tuple):
+            continue
+        try:
+            ndim = len(a_val.shape)
+        except Exception:
+            continue
+        if ndim < 2:
+            continue
+        if {d0 % ndim, d1 % ndim} != {ndim - 2, ndim - 1}:
+            continue
+
+        lu_node = None
+        pivots_node = None
+        for user in slogdet_node.users:
+            if user.op == "call_function" and user.target is operator.getitem and len(user.args) >= 2:
+                if user.args[1] == 2 and lu_node is None:
+                    lu_node = user
+                elif user.args[1] == 3 and pivots_node is None:
+                    pivots_node = user
+
+        with graph.inserting_after(slogdet_node):
+            if pivots_node is None:
+                pivots_node = graph.call_function(operator.getitem, (slogdet_node, 3))
+                pivots_node.meta["val"] = slogdet_val[3]
+            if lu_node is None:
+                lu_node = graph.call_function(operator.getitem, (slogdet_node, 2))
+                lu_node.meta["val"] = slogdet_val[2]
+
+        with graph.inserting_before(solve_node):
+            lu_solve = graph.call_function(
+                tp_ops.linalg_lu_solve.default,
+                (lu_node, pivots_node, rhs),
+                {"left": True, "adjoint": False},
+            )
+            lu_solve.meta["val"] = solve_val
+            if solve_node.meta.get("is_backward"):
+                lu_solve.meta["is_backward"] = True
+
+        solve_node.replace_all_uses_with(lu_solve)
+        graph.erase_node(solve_node)
+        if not lhs.users:
+            graph.erase_node(lhs)
+        count += 1
+    return count
+
+
+def decompose_euclidean_cdist_backward(graph: tp.graph.Graph) -> int:
+    """Decompose Euclidean (``p == 2``) ``_cdist_backward`` into pointwise + matmul ops.
+
+    For ``d_ij = ||x1_i - x2_j||_2``, the gradient with respect to ``x1`` is
+    ``x1 * sum_j(ratio_ij) - ratio @ x2`` where ``ratio_ij = 0`` if
+    ``d_ij == 0`` else ``grad_ij / d_ij``.  Lowering this into standard ops
+    lets the compiler fuse the ratio computation with upstream pointwise nodes
+    and dispatch the contraction to cuBLAS/MKL.
+    """
+
+    real_fp_dtypes = {tp.float16, tp.bfloat16, tp.float32, tp.float64}
+    count = 0
+    for node in list(graph.nodes):
+        if (
+            node.op != "call_function"
+            or node.target is not tp_ops._cdist_backward.default
+            or len(node.args) < 5
+        ):
+            continue
+        grad, x1, x2, p, cdist_out = node.args[:5]
+        if (
+            not isinstance(grad, Node)
+            or not isinstance(x1, Node)
+            or not isinstance(x2, Node)
+            or not isinstance(cdist_out, Node)
+            or not isinstance(p, (int, float))
+            or float(p) != 2.0
+        ):
+            continue
+        g_val = grad.meta.get("val")
+        x1_val = x1.meta.get("val")
+        x2_val = x2.meta.get("val")
+        c_val = cdist_out.meta.get("val")
+        if g_val is None or x1_val is None or x2_val is None or c_val is None:
+            continue
+        dt = getattr(x1_val, "dtype", None)
+        if (
+            dt not in real_fp_dtypes
+            or getattr(g_val, "dtype", None) != dt
+            or getattr(x2_val, "dtype", None) != dt
+            or getattr(c_val, "dtype", None) != dt
+        ):
+            continue
+        try:
+            g_shape = tuple(int(s) for s in g_val.shape)
+            x1_shape = tuple(int(s) for s in x1_val.shape)
+            x2_shape = tuple(int(s) for s in x2_val.shape)
+            c_shape = tuple(int(s) for s in c_val.shape)
+        except Exception:
+            continue
+        ndim = len(x1_shape)
+        if (
+            ndim < 2
+            or len(x2_shape) != ndim
+            or len(g_shape) != ndim
+            or len(c_shape) != ndim
+            or x1_shape[:-2] != x2_shape[:-2]
+            or g_shape != c_shape
+            or g_shape[:-2] != x1_shape[:-2]
+            or g_shape[-2] != x1_shape[-2]
+            or g_shape[-1] != x2_shape[-2]
+            or x1_shape[-1] != x2_shape[-1]
+        ):
+            continue
+
+        is_bw = bool(node.meta.get("is_backward"))
+        row_sum_shape = (*g_shape[:-1], 1)
+
+        def _emit(target, args=(), kwargs=None, *, shape, dtype=dt):
+            n = graph.call_function(target, args, kwargs or {})
+            n.meta["val"] = _make_tensor_meta(x1_val, shape, dtype=dtype)
+            if is_bw:
+                n.meta["is_backward"] = True
+            return n
+
+        with graph.inserting_before(node):
+            zero_mask = _emit(
+                tp_ops.eq.Scalar, (cdist_out, 0.0), shape=c_shape, dtype=tp.bool
+            )
+            quot = _emit(tp_ops.div.Tensor, (grad, cdist_out), shape=g_shape)
+            ratio = _emit(
+                tp_ops.where.ScalarSelf, (zero_mask, 0.0, quot), shape=g_shape
+            )
+            row_sum = _emit(
+                tp_ops.sum.dim_IntList, (ratio, [-1], True), shape=row_sum_shape
+            )
+            scaled_x1 = _emit(tp_ops.mul.Tensor, (x1, row_sum), shape=x1_shape)
+            if ndim == 2:
+                proj = _emit(tp_ops.mm.default, (ratio, x2), shape=x1_shape)
+            elif ndim == 3:
+                proj = _emit(tp_ops.bmm.default, (ratio, x2), shape=x1_shape)
+            else:
+                proj = _emit(tp_ops.matmul.default, (ratio, x2), shape=x1_shape)
+            out = _emit(tp_ops.sub.Tensor, (scaled_x1, proj), shape=x1_shape)
+
+        node.replace_all_uses_with(out)
+        graph.erase_node(node)
+        count += 1
+    return count
+
+
 def fuse_cross_entropy_joint(
     graph: tp.graph.Graph,
     input_device: tp.device | None = None,
@@ -1711,6 +1941,12 @@ def joint_graph_passes(
     ).apply_graph_pass(
         functools.partial(decompose_fp32_sdpa_joint, input_device=input_device)
     )
+    count += GraphTransformObserver(
+        graph, "reuse_slogdet_lu_in_backward"
+    ).apply_graph_pass(reuse_slogdet_lu_in_backward)
+    count += GraphTransformObserver(
+        graph, "decompose_euclidean_cdist_backward"
+    ).apply_graph_pass(decompose_euclidean_cdist_backward)
 
     if config.joint_graph_constant_folding:
         GraphTransformObserver(graph, "constant_fold_uniform_value").apply_gm_pass(
