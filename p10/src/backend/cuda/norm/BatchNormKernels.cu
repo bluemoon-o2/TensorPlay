@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -65,7 +66,7 @@ struct RememberedStatistics {
     }
 };
 
-constexpr size_t kStatisticsSlots = 32;
+constexpr size_t kStatisticsSlots = 256;
 
 // One instance per program: the extended routine and the dense routine of
 // this file are emitted separately, so the storage lives behind an inline
@@ -206,8 +207,9 @@ void check_batch_norm_input(const Tensor& input) {
     if (input.dim() < 2 || input.dim() > 5) {
         TP_THROW(RuntimeError, "batch_norm CUDA supports 2D through 5D inputs");
     }
-    if (input.dtype() != DType::Float32) {
-        TP_THROW(NotImplementedError, "batch_norm CUDA currently supports Float32 only");
+    if (input.dtype() != DType::Float32 && input.dtype() != DType::Float16) {
+        TP_THROW(NotImplementedError,
+                 "batch_norm cuDNN CUDA supports Float32 and Float16 inputs");
     }
 }
 
@@ -1680,24 +1682,49 @@ namespace {
 
 bool float32_or_absent(const std::optional<Tensor>& value) {
     return !value.has_value() || !value->defined() ||
-           value->dtype() == DType::Float32;
+           (value->dtype() == DType::Float32 && value->is_contiguous());
 }
 
-// The cuDNN routines serve a float32 operand with float32 parameters.  Half
-// and bfloat16 activations (mixed precision keeps the parameters in float32),
-// double operands and the evaluation-mode gradient go through the native
-// kernels, which accumulate in the wider type.
+// The cuDNN forward routines serve float32 and float16 operands with float32
+// parameters (cuDNN spatial batch norm fuses stats + affine transform in a
+// single pass).  Backward keeps cuDNN for float32 and uses the native mixed-
+// precision kernels for float16/bfloat16, which read the remembered float32
+// (mean, invstd) directly without recomputing batch statistics.
 bool cudnn_serves(const Tensor& input, const std::optional<Tensor>& weight,
                   const std::optional<Tensor>& bias,
                   const std::optional<Tensor>& running_mean,
-                  const std::optional<Tensor>& running_var) {
+                  const std::optional<Tensor>& running_var,
+                  bool training,
+                  double eps,
+                  bool allow_fp16 = false) {
 #ifdef USE_CUDNN
-    return input.dtype() == DType::Float32 && input.dim() >= 2 &&
-           input.dim() <= 5 && float32_or_absent(weight) &&
-           float32_or_absent(bias) && float32_or_absent(running_mean) &&
-           float32_or_absent(running_var);
+    const bool is_fp16 = input.dtype() == DType::Float16;
+    const bool dtype_ok =
+        input.dtype() == DType::Float32 || (allow_fp16 && is_fp16);
+    if (!dtype_ok || input.dim() < 2 || input.dim() > 5 ||
+        input.numel() <= 0 ||
+        input.numel() >= std::numeric_limits<int32_t>::max() ||
+        eps < CUDNN_BN_MIN_EPSILON ||
+        !float32_or_absent(weight) || !float32_or_absent(bias) ||
+        !float32_or_absent(running_mean) || !float32_or_absent(running_var)) {
+        return false;
+    }
+    if (is_fp16) {
+        const bool has_running = defined(running_mean) && defined(running_var);
+        const bool no_running = !defined(running_mean) && !defined(running_var);
+        const bool running_ok = has_running || (no_running && training);
+        const bool batch_ok =
+            training ? (input.size(0) <= 880801) : (input.size(0) <= 65535);
+        const bool cl_ok =
+            !is_channel_last_4d(input) || (input.size(1) % 4 == 0);
+        if (input.dim() < 3 || !running_ok || !batch_ok || !cl_ok) {
+            return false;
+        }
+    }
+    return true;
 #else
     (void)input; (void)weight; (void)bias; (void)running_mean; (void)running_var;
+    (void)training; (void)eps; (void)allow_fp16;
     return false;
 #endif
 }
@@ -1735,7 +1762,8 @@ Tensor batch_norm_cuda(
     double momentum,
     double eps) {
 #ifdef USE_CUDNN
-    if (cudnn_serves(input, weight, bias, running_mean, running_var)) {
+    if (cudnn_serves(input, weight, bias, running_mean, running_var, training,
+                     eps, /*allow_fp16=*/true)) {
         return batch_norm_cudnn(input, weight, bias, running_mean, running_var,
                                 training, momentum, eps);
     }
@@ -1772,7 +1800,8 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_cuda(
     // cuDNN's backward differentiates through batch statistics, so it only
     // answers for training mode.
     if (training && grad_output.dtype() == DType::Float32 &&
-        cudnn_serves(input, weight, std::nullopt, running_mean, running_var)) {
+        cudnn_serves(input, weight, std::nullopt, running_mean, running_var,
+                     training, eps, /*allow_fp16=*/false)) {
         return batch_norm_backward_cudnn(grad_output, input, weight, running_mean,
                                          running_var, training, eps);
     }

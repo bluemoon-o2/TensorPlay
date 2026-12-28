@@ -254,6 +254,53 @@ def test_batch_norm_mixed_bf16_fwd_bwd_cuda():
 
 
 @pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA unavailable")
+def test_batch_norm_mixed_fp16_cudnn_fwd_native_bwd_cuda():
+    tp.manual_seed(12)
+    tp.cuda.manual_seed_all(12)
+    x = tp.randn(8, 32, 14, 14, device="cuda", dtype=tp.float16, requires_grad=True)
+    bn = tp.nn.BatchNorm2d(32).cuda()
+    go = tp.randn(8, 32, 14, 14, device="cuda", dtype=tp.float16)
+
+    xf = x.detach().float().requires_grad_(True)
+    wf = bn.weight.detach().float().requires_grad_(True)
+    bf = bn.bias.detach().float().requires_grad_(True)
+    mean_ref = xf.mean(dim=(0, 2, 3), keepdim=True)
+    var_ref = ((xf - mean_ref) ** 2).mean(dim=(0, 2, 3), keepdim=True)
+    yf = (xf - mean_ref) / tp.sqrt(var_ref + bn.eps) * wf.view(1, -1, 1, 1) + bf.view(1, -1, 1, 1)
+    (yf * go.float()).sum().backward()
+
+    y = bn(x)
+    (y * go).sum().backward()
+    assert y.dtype == tp.float16
+    assert x.grad.dtype == tp.float16
+    assert tp.allclose(y.float(), yf, rtol=1e-2, atol=2e-2)
+    assert tp.allclose(x.grad.float(), xf.grad, rtol=1e-2, atol=5e-2)
+    assert tp.allclose(bn.weight.grad.float(), wf.grad, rtol=1e-2, atol=5e-2)
+    assert tp.allclose(bn.bias.grad.float(), bf.grad, rtol=1e-2, atol=5e-2)
+
+    bn.eval()
+    with tp.no_grad():
+        y_eval = bn(x)
+    assert y_eval.dtype == tp.float16
+    assert bool(tp.isfinite(y_eval).all().item())
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA unavailable")
+def test_batch_norm_deep_60_layer_chain_cuda():
+    tp.manual_seed(13)
+    tp.cuda.manual_seed_all(13)
+    layers = tp.nn.ModuleList([tp.nn.BatchNorm2d(16).cuda() for _ in range(60)])
+    x = tp.randn(4, 16, 8, 8, device="cuda", dtype=tp.float32, requires_grad=True)
+    h = x
+    for bn in layers:
+        h = bn(h)
+    h.sum().backward()
+    assert x.grad is not None and bool(tp.isfinite(x.grad).all().item())
+    for bn in layers:
+        assert bn.weight.grad is not None and bool(tp.isfinite(bn.weight.grad).all().item())
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA unavailable")
 @pytest.mark.parametrize("n", [32, 128, 1024, 4096, 6000])
 @pytest.mark.parametrize("descending", [False, True])
 def test_cuda_1d_argsort_stable_and_sort(n, descending):
