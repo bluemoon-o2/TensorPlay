@@ -1355,16 +1355,8 @@ class GraphLowering(Interpreter):
 
         self.fallback_ops.append(kernel_name)
 
-    def written_storages(self) -> set:
-        """The memory this region's operations write into, by storage.
-
-        A region whose every operation makes a new value writes nothing; one
-        that updates an input in place, or writes into a copy it made, names
-        that memory here.  Asked once and kept: the graph does not change
-        while it is lowered.
-        """
-
-        cached = getattr(self, "_written_storages", None)
+    def _collect_written(self) -> tuple[set, set]:
+        cached = getattr(self, "_written_cache", None)
         if cached is not None:
             return cached
         from tensorplay.graph import Node
@@ -1373,9 +1365,27 @@ class GraphLowering(Interpreter):
 
         from tensorplay.library import CustomOpDef as _CustomOpDef, OpOverload as _OpOverload
 
-        written: set = set()
+        written_storages: set = set()
+        written_nodes: set = set()
+
+        def _record(item) -> None:
+            if isinstance(item, Node):
+                written_nodes.add(item)
+                storage = get_node_storage(item)
+                if storage is not None:
+                    written_storages.add(storage)
+
         for node in self.module.graph.nodes:
-            if node.op != "call_function":
+            if node.op not in ("call_function", "call_method"):
+                continue
+            out_kw = node.kwargs.get("out")
+            if out_kw is not None:
+                for item in out_kw if isinstance(out_kw, (list, tuple)) else (out_kw,):
+                    _record(item)
+            if node.op == "call_method":
+                mname = str(node.target)
+                if mname.endswith("_") and not mname.startswith("__") and node.args:
+                    _record(node.args[0])
                 continue
             _lib_op = (
                 node.target.op_def
@@ -1403,38 +1413,51 @@ class GraphLowering(Interpreter):
                     _val = _bound_nodes.get(_mname)
                     for item in _val if isinstance(_val, (list, tuple)) else (_val,):
                         if isinstance(item, Node):
-                            storage = get_node_storage(item)
-                            if storage is not None:
-                                written.add(storage)
-                                _matched = True
+                            _record(item)
+                            _matched = True
                 if not _matched:
                     for item in node.args:
                         if isinstance(item, Node):
-                            storage = get_node_storage(item)
-                            if storage is not None:
-                                written.add(storage)
-                                break
+                            _record(item)
+                            break
                 continue
             schema = getattr(node.target, "_schema", None)
             arguments = getattr(schema, "arguments", None)
-            if not arguments or not getattr(schema, "is_mutable", False):
+            if arguments and getattr(schema, "is_mutable", False):
+                for position, argument in enumerate(arguments):
+                    alias = getattr(argument, "alias_info", None)
+                    if alias is None or not getattr(alias, "is_write", False):
+                        continue
+                    value = (
+                        node.args[position]
+                        if position < len(node.args)
+                        else node.kwargs.get(argument.name)
+                    )
+                    for item in value if isinstance(value, (list, tuple)) else (value,):
+                        _record(item)
                 continue
-            for position, argument in enumerate(arguments):
-                alias = getattr(argument, "alias_info", None)
-                if alias is None or not getattr(alias, "is_write", False):
-                    continue
-                value = (
-                    node.args[position]
-                    if position < len(node.args)
-                    else node.kwargs.get(argument.name)
-                )
-                for item in value if isinstance(value, (list, tuple)) else (value,):
-                    if isinstance(item, Node):
-                        storage = get_node_storage(item)
-                        if storage is not None:
-                            written.add(storage)
-        self._written_storages = written
-        return written
+            op_name = str(
+                getattr(node.target, "_opname", None)
+                or getattr(node.target, "__name__", "")
+            ).split(".", 1)[0]
+            if (
+                op_name.endswith("_")
+                and not op_name.startswith("__")
+                and node.args
+            ):
+                _record(node.args[0])
+        self._written_cache = (written_storages, written_nodes)
+        return self._written_cache
+
+    def written_storages(self) -> set:
+        """The memory this region's operations write into, by storage."""
+
+        return self._collect_written()[0]
+
+    def written_nodes(self) -> set:
+        """Graph nodes directly written in place within this region."""
+
+        return self._collect_written()[1]
 
     def mark_buffer_mutated(self, name: str) -> None:
         """Record that a buffer's contents are overwritten, and let its readers finish.
@@ -3163,7 +3186,12 @@ class GraphLowering(Interpreter):
             # A subgraph may hand back a single value without wrapping it.
             result = (result,)
 
-        for value in result:
+        fx_node_args = self.current_node.args[0] if self.current_node is not None else ()
+        if not isinstance(fx_node_args, (tuple, list)):
+            fx_node_args = (fx_node_args,)
+        has_fx_nodes = len(fx_node_args) == len(result)
+
+        for idx, value in enumerate(result):
             if isinstance(value, tp.SymInt):
                 maybe = value.maybe_as_int()
                 if maybe is not None:
@@ -3188,12 +3216,83 @@ class GraphLowering(Interpreter):
                 # nothing, and named by nothing.
                 self.graph_outputs.append(ir.NoneAsConstantBuffer())
                 continue
-            self.graph_outputs.append(
-                self.realize_input(value, allow_shared=True)
-            )
+            realized = self.realize_input(value, allow_shared=True)
+            if has_fx_nodes and isinstance(realized, (Buffer, ir.BaseView)):
+                fx_node = fx_node_args[idx]
+                meta_val = fx_node.meta.get("val") if hasattr(fx_node, "meta") else None
+                if _is_tensor(meta_val):
+                    realized = self._align_output_strides(realized, meta_val)
+            self.graph_outputs.append(realized)
         self._separate_aliased_outputs()
         self.single_output = len(self.graph_outputs) == 1
         self.finalize()
+
+    def _align_output_strides(self, realized, meta_val):
+        """Preserve dense output strides recorded in graph metadata.
+
+        A region output may be consumed by downstream ``view()`` or backward
+        code expecting the traced stride layout (for example a ``contiguous``
+        output saved for backward).  Freezing flexible layouts to the recorded
+        strides here prevents ``finalize()`` from rewriting them into a
+        transposed or padded layout incompatible with ``view()``.
+        """
+
+        try:
+            raw_strides = meta_val.stride()
+        except Exception:
+            return realized
+        if not raw_strides or len(raw_strides) != len(realized.get_size()):
+            return realized
+        meta_strides = []
+        for s in raw_strides:
+            if isinstance(s, tp.SymInt):
+                maybe = s.maybe_as_int()
+                if maybe is not None:
+                    meta_strides.append(int(maybe))
+                elif hasattr(s, "node") and hasattr(s.node, "expr"):
+                    meta_strides.append(s.node.expr)
+                else:
+                    return realized
+            elif isinstance(s, (int, sympy.Expr)):
+                meta_strides.append(s)
+            else:
+                return realized
+        # Skip outputs carrying unbacked symbolic strides or broadcasted
+        # zero-stride dimensions, which cannot be enforced as owning strides.
+        if any(
+            getattr(s, "free_symbols", None)
+            and any(str(sym).startswith(("u", "i")) for sym in s.free_symbols)
+            for s in meta_strides
+        ):
+            return realized
+        if any(self.sizevars.statically_known_equals(s, 0) for s in meta_strides):
+            return realized
+        is_view_val = False
+        try:
+            is_view_val = bool(meta_val._is_view())
+        except Exception:
+            pass
+        has_symbolic_size = any(
+            isinstance(dim, sympy.Expr) and bool(dim.free_symbols)
+            for dim in realized.get_size()
+        )
+        is_view_out = is_view_val or isinstance(realized, ir.BaseView)
+        try:
+            if is_view_out or has_symbolic_size:
+                aligned = IrExternKernel.require_stride_order(
+                    realized,
+                    ir.get_stride_order(meta_strides, self.sizevars.shape_env),
+                    allow_padding=False,
+                )
+            else:
+                aligned = IrExternKernel.require_exact_strides(
+                    realized, meta_strides, allow_padding=False
+                )
+        except NotImplementedError:
+            return realized
+        if isinstance(aligned, TensorBox):
+            return self.realize_input(aligned, allow_shared=True)
+        return aligned
 
     @staticmethod
     def _traced_storage(node):

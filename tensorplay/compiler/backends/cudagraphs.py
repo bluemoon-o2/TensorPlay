@@ -376,22 +376,47 @@ def _pin_triton_driver_stream(handle: int) -> list:
     return [restore]
 
 
+def _pin_tvm_ffi_stream(device_index: int, handle: int) -> list:
+    """Route TVM-FFI kernel launches (CuTeDSL / TileLang) onto ``handle``."""
+    try:
+        import tvm_ffi
+
+        ctx = tvm_ffi.use_raw_stream(
+            tvm_ffi.device(f"cuda:{device_index}"), handle
+        )
+        ctx.__enter__()
+    except Exception:  # noqa: BLE001 - optional FFI runtime
+        return []
+
+    def restore():
+        ctx.__exit__(None, None, None)
+
+    return [restore]
+
+
 def _pin_launch_stream_to_capture():
     """Route generated-kernel launches onto the capture stream.
 
-    During a capture window the driver-level stream query still reports the
-    legacy default stream, so kernels launched through it stay outside the
-    window and the recorded graph ends up empty.  Returns a restorer, or
-    None when there is no CUDA runtime to pin (stand-in natives, CPU-only
-    builds).
+    During a capture window external launcher layers (Triton, fastlaunch,
+    TVM-FFI / CuTeDSL) still query their own default stream unless pinned,
+    so kernels launched through them stay outside the capture window and the
+    recorded graph omits them.  Returns a restorer, or None when there is no
+    CUDA runtime to pin (stand-in natives, CPU-only builds).
     """
     try:
         import tensorplay
 
-        handle = tensorplay.cuda.current_stream().cuda_stream
+        cur_stream = tensorplay.cuda.current_stream()
+        handle = cur_stream.cuda_stream
+        dev_idx = getattr(cur_stream, "device_index", None)
+        if dev_idx is None:
+            dev_idx = getattr(getattr(cur_stream, "device", None), "index", None)
+        if dev_idx is None:
+            dev_idx = int(tensorplay.cuda.current_device())
     except Exception:  # noqa: BLE001 - no CUDA runtime: nothing to pin
         return None
     restore = _pin_triton_driver_stream(handle)
+    restore.extend(_pin_tvm_ffi_stream(int(dev_idx), handle))
     fastlaunch = None
     previous = None
     try:
@@ -404,7 +429,7 @@ def _pin_launch_stream_to_capture():
     def undo():
         if fastlaunch is not None:
             fastlaunch.set_capture_stream(previous)
-        for step in restore:
+        for step in reversed(restore):
             step()
 
     return undo
@@ -602,16 +627,16 @@ class CudaGraphManager:
                 if has_real_cuda:
                     capture_stream.wait_stream(tensorplay.cuda.current_stream())
                 with tensorplay.cuda.stream(capture_stream):
-                    warmup_output = fn(*warmup_args)
-                    warmup_structure: Tuple = _output_structure(warmup_output)
-                    del warmup_output
-                    if has_real_cuda:
-                        capture_stream.synchronize()
-                        tensorplay.cuda.empty_cache()
-                    self.capturing = key
-                    graph.capture_begin(0, "global", capture_stream._stream)
                     restore_stream = _pin_launch_stream_to_capture()
                     try:
+                        warmup_output = fn(*warmup_args)
+                        warmup_structure: Tuple = _output_structure(warmup_output)
+                        del warmup_output
+                        if has_real_cuda:
+                            capture_stream.synchronize()
+                            tensorplay.cuda.empty_cache()
+                        self.capturing = key
+                        graph.capture_begin(0, "global", capture_stream._stream)
                         try:
                             outputs = fn(*static_inputs)
                         except BaseException:
@@ -628,10 +653,10 @@ class CudaGraphManager:
                             except Exception:
                                 pass
                             raise
+                        graph.capture_end()
                     finally:
                         if restore_stream is not None:
                             restore_stream()
-                    graph.capture_end()
         finally:
             self.capturing = None
         out_list = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]

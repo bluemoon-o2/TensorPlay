@@ -546,20 +546,20 @@ class CUDAGraphTreeManager:
                 if has_real_cuda:
                     capture_stream.wait_stream(tensorplay.cuda.current_stream())
                 with tensorplay.cuda.stream(capture_stream):
-                    if not is_replace:
-                        warmup_output = fn(*static_inputs)
-                        structure = _output_structure(warmup_output)
-                        del warmup_output
-                    if has_real_cuda:
-                        # Flush unused normal-allocator blocks from warmup or
-                        # torn-down staged inputs before allocating into the
-                        # graph-private pool so segments are not stranded.
-                        capture_stream.synchronize()
-                        tensorplay.cuda.empty_cache()
-                    self.capturing = key
-                    graph.capture_begin(self._pool(), "global", capture_stream._stream)
                     restore_stream = _pin_launch_stream_to_capture()
                     try:
+                        if not is_replace:
+                            warmup_output = fn(*static_inputs)
+                            structure = _output_structure(warmup_output)
+                            del warmup_output
+                        if has_real_cuda:
+                            # Flush unused normal-allocator blocks from warmup or
+                            # torn-down staged inputs before allocating into the
+                            # graph-private pool so segments are not stranded.
+                            capture_stream.synchronize()
+                            tensorplay.cuda.empty_cache()
+                        self.capturing = key
+                        graph.capture_begin(self._pool(), "global", capture_stream._stream)
                         try:
                             outputs = fn(*static_inputs)
                         except BaseException:
@@ -570,10 +570,10 @@ class CUDAGraphTreeManager:
                             except Exception:
                                 pass
                             raise
+                        graph.capture_end()
                     finally:
                         if restore_stream is not None:
                             restore_stream()
-                    graph.capture_end()
                 if is_replace:
                     structure = _output_structure(outputs)
         finally:

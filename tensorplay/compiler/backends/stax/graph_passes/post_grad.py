@@ -2290,8 +2290,62 @@ _INPLACE_NORM_NAMES = frozenset(
 )
 
 
+_VIEW_PROPAGATION_OPS = frozenset(
+    {
+        "view",
+        "reshape",
+        "_unsafe_view",
+        "slice",
+        "select",
+        "narrow",
+        "as_strided",
+        "transpose",
+        "permute",
+        "t",
+        "movedim",
+        "moveaxis",
+        "swapaxes",
+        "swapdims",
+        "squeeze",
+        "unsqueeze",
+        "unflatten",
+        "flatten",
+        "expand",
+        "diagonal",
+        "detach",
+        "alias",
+        "chunk",
+        "split",
+        "split_with_sizes",
+        "tensor_split",
+        "unbind",
+        "getitem",
+    }
+)
+
+
+def _node_mutated_by_schema(user: Node, target_node: Node) -> bool:
+    schema = getattr(user.target, "_schema", None)
+    arguments = getattr(schema, "arguments", None)
+    if not arguments or not getattr(schema, "is_mutable", False):
+        return False
+    for position, argument in enumerate(arguments):
+        alias = getattr(argument, "alias_info", None)
+        if alias is None or not getattr(alias, "is_write", False):
+            continue
+        val = (
+            user.args[position]
+            if position < len(user.args)
+            else user.kwargs.get(argument.name)
+        )
+        items = val if isinstance(val, (list, tuple)) else (val,)
+        if target_node in items:
+            return True
+    return False
+
+
 def _has_mutating_user(node: Node, _depth: int = 0) -> bool:
-    if _depth > 4:
+    if _depth > 6:
         return True
     from ..pattern_matcher import is_mutation_op
 
@@ -2300,7 +2354,12 @@ def _has_mutating_user(node: Node, _depth: int = 0) -> bool:
             continue
         if u.op != "call_function":
             return True
-        if is_mutation_op(u):
+        if is_mutation_op(u) or _node_mutated_by_schema(u, node):
+            return True
+        if u.kwargs.get("out") is node:
+            return True
+        tags = getattr(u.target, "tags", None)
+        if tags and "maybe_aliasing_or_mutating" in tags:
             return True
         op_name = str(
             getattr(u.target, "_opname", None) or getattr(u.target, "__name__", "")
@@ -2311,20 +2370,7 @@ def _has_mutating_user(node: Node, _depth: int = 0) -> bool:
             or op_name in _INPLACE_NORM_NAMES
         ):
             return True
-        if op_name in (
-            "view",
-            "reshape",
-            "slice",
-            "select",
-            "as_strided",
-            "transpose",
-            "permute",
-            "squeeze",
-            "unsqueeze",
-            "expand",
-            "detach",
-            "alias",
-        ) and _has_mutating_user(u, _depth + 1):
+        if op_name in _VIEW_PROPAGATION_OPS and _has_mutating_user(u, _depth + 1):
             return True
     return False
 
@@ -2519,6 +2565,8 @@ def _post_grad_cse(graph: Graph) -> bool:
         if node.op in ("placeholder", "get_attr", "output") or node in output_nodes:
             continue
         if node.is_impure():
+            continue
+        if _has_mutating_user(node):
             continue
         name = getattr(node.target, "_opname", None) or getattr(node.target, "__name__", None)
         if name in _POST_GRAD_CSE_SKIP:

@@ -1,0 +1,139 @@
+import pytest
+
+import tensorplay as tp
+import tensorplay.nn as nn
+
+
+requires_cuda = pytest.mark.skipif(
+    not tp.cuda.is_available(), reason="cuda not available"
+)
+
+
+class _ResidualRmsNormBlock(nn.Module):
+    def __init__(self, dim: int = 192) -> None:
+        super().__init__()
+        self.norm1 = nn.RMSNorm(dim, eps=1e-6)
+        self.proj1 = nn.Linear(dim, dim, bias=False)
+        self.norm2 = nn.RMSNorm(dim, eps=1e-6)
+        self.proj2 = nn.Linear(dim, dim, bias=False)
+
+    def forward(self, x):
+        h = x + self.proj1(self.norm1(x))
+        y = h + self.proj2(self.norm2(h))
+        return tp.softmax(y, dim=-1)
+
+
+@requires_cuda
+@pytest.mark.parametrize("trees", [False, True])
+def test_reduce_overhead_captures_cutedsl_kernels_on_side_stream(trees):
+    from tensorplay.compiler.backends.stax import config as stax_config
+
+    prev = stax_config.triton.cudagraph_trees
+    stax_config.triton.cudagraph_trees = trees
+    try:
+        tp.manual_seed(7)
+        eager = _ResidualRmsNormBlock(192).cuda()
+        compiled_mod = _ResidualRmsNormBlock(192).cuda()
+        compiled_mod.load_state_dict(eager.state_dict())
+        compiled = tp.compile(compiled_mod, mode="reduce-overhead")
+
+        for step in range(3):
+            xe = tp.randn(8, 32, 192, device="cuda", requires_grad=True)
+            xc = xe.detach().clone().requires_grad_(True)
+            eager.zero_grad(set_to_none=True)
+            compiled_mod.zero_grad(set_to_none=True)
+
+            ye = eager(xe)
+            yc = compiled(xc)
+            assert not tp.isnan(yc).any().item(), f"step {step} forward NaN"
+            assert (ye - yc).abs().max().item() < 1e-5, f"step {step} forward mismatch"
+
+            ye.sum().backward()
+            yc.sum().backward()
+            assert not tp.isnan(xc.grad).any().item(), f"step {step} input grad NaN"
+            assert (xe.grad - xc.grad).abs().max().item() < 1e-4
+            for (name, pe), (_, pc) in zip(
+                eager.named_parameters(), compiled_mod.named_parameters()
+            ):
+                assert pc.grad is not None, name
+                assert (pe.grad - pc.grad).abs().max().item() < 1e-4, name
+    finally:
+        stax_config.triton.cudagraph_trees = prev
+
+
+@requires_cuda
+@pytest.mark.parametrize("mode", ["default", "reduce-overhead"])
+def test_repeated_index_backward_does_not_alias_mutated_zero_buffers(mode):
+    tp.manual_seed(0)
+    src = tp.randint(0, 256, (1600,), device="cuda", dtype=tp.int64)
+    dst = tp.randint(0, 256, (1600,), device="cuda", dtype=tp.int64)
+
+    def fn(p, s, d):
+        return ((p[s] - p[d]) ** 2).sum()
+
+    pe = tp.randn(256, 3, device="cuda", requires_grad=True)
+    pc = pe.detach().clone().requires_grad_(True)
+
+    fn(pe, src, dst).backward()
+    compiled = tp.compile(fn, mode=mode)
+    compiled(pc, src, dst).backward()
+
+    assert tp.allclose(pc.grad, pe.grad, atol=1e-4, rtol=1e-4)
+
+
+@requires_cuda
+def test_post_grad_cse_preserves_distinct_mutated_full_buffers():
+    tp.manual_seed(1)
+    idx1 = tp.randint(0, 64, (200,), device="cuda", dtype=tp.int64)
+    idx2 = tp.randint(0, 64, (200,), device="cuda", dtype=tp.int64)
+    v1 = tp.randn(200, 4, device="cuda")
+    v2 = tp.randn(200, 4, device="cuda")
+
+    def fn(a, b, i1, i2):
+        z1 = tp.zeros(64, 4, device=a.device, dtype=a.dtype)
+        z2 = tp.zeros(64, 4, device=a.device, dtype=a.dtype)
+        z1.index_add_(0, i1, a)
+        z2.index_add_(0, i2, b)
+        return z1 * 3.0 + z2
+
+    eager = fn(v1, v2, idx1, idx2)
+    compiled = tp.compile(fn, mode="default")(v1, v2, idx1, idx2)
+    assert tp.allclose(compiled, eager, atol=1e-5, rtol=1e-5)
+
+
+class _SplitSliceLinear(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.l1 = nn.Linear(192, 192, bias=False)
+        self.l2 = nn.Linear(192, 128, bias=False)
+
+    def forward(self, x):
+        o = x.transpose(1, 2).contiguous().view(16, 65, -1)
+        return self.l1(o[:, :48, :]), self.l2(o[:, 48:, :])
+
+
+@requires_cuda
+@pytest.mark.parametrize("mode", ["default", "reduce-overhead"])
+def test_saved_contiguous_output_preserves_strides_for_backward_view(mode):
+    tp.manual_seed(3)
+    eager = _SplitSliceLinear().cuda()
+    compiled_mod = _SplitSliceLinear().cuda()
+    compiled_mod.load_state_dict(eager.state_dict())
+    compiled = tp.compile(compiled_mod, mode=mode)
+
+    xe = tp.randn(16, 4, 65, 48, device="cuda", requires_grad=True)
+    xc = xe.detach().clone().requires_grad_(True)
+
+    o1e, o2e = eager(xe)
+    (o1e.sum() + o2e.sum()).backward()
+
+    o1c, o2c = compiled(xc)
+    (o1c.sum() + o2c.sum()).backward()
+
+    assert tp.allclose(o1c, o1e, atol=1e-5, rtol=1e-5)
+    assert tp.allclose(o2c, o2e, atol=1e-5, rtol=1e-5)
+    assert tp.allclose(xc.grad, xe.grad, atol=1e-4, rtol=1e-4)
+    for (_, pe), (_, pc) in zip(
+        eager.named_parameters(), compiled_mod.named_parameters()
+    ):
+        assert tp.allclose(pc.grad, pe.grad, atol=1e-4, rtol=1e-4)

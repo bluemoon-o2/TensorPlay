@@ -2390,18 +2390,27 @@ def _copy_meets_a_write() -> bool:
     its own, holding the value as it stood.
     """
 
-    written = V.graph.written_storages()
-    if not written:
-        return False
-    from .graph_utils import get_node_storage
-
     node = V.graph.current_node
     if node is None:
         return True
     source = node.args[0] if node.args else None
+    written_nodes = V.graph.written_nodes()
     for value in (source, node):
-        if isinstance(value, Node) and get_node_storage(value) in written:
+        if isinstance(value, Node) and value in written_nodes:
             return True
+    written = V.graph.written_storages()
+    if written:
+        from .graph_utils import get_node_storage
+
+        for value in (source, node):
+            if isinstance(value, Node) and get_node_storage(value) in written:
+                return True
+    from .graph_passes.post_grad import _has_mutating_user
+
+    if _has_mutating_user(node):
+        return True
+    if isinstance(source, Node) and _has_mutating_user(source):
+        return True
     return False
 
 
@@ -2472,6 +2481,12 @@ def _shared_copy(x, dtype):
     it names.  The value is named by its storage when the ask reads the
     storage in order, and by the node itself otherwise.
     """
+
+    # Never share a copy buffer when the source or the copy itself is mutated
+    # in place (for example two scatter-add backward accumulations cloning a
+    # shared zeros buffer).
+    if _copy_meets_a_write():
+        return to_dtype(x, dtype, copy=True)
 
     node = _underlying(x)
     # Only a window that reads row-major storage in order may name the copy
