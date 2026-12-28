@@ -47,6 +47,53 @@ def _no_grad(func):
     return _no_grad_wrapper
 
 
+def _compute_total_norm_from_grouped(
+    grouped,
+    first_device,
+    norm_type: float,
+    error_if_nonfinite: bool,
+    foreach: Optional[bool],
+) -> tuple[Tensor, list[tuple]]:
+    norms: list[Tensor] = []
+    use_foreach_by_group: list[tuple] = []
+    for (device, _), ([device_tensors], _) in grouped.items():
+        if (foreach is None and _has_foreach_support(device_tensors, device)) or (
+            foreach and _device_has_foreach_support(device)
+        ):
+            norms.extend(tp._foreach_norm(device_tensors, norm_type))
+            use_foreach_by_group.append((device, device_tensors, True))
+        elif foreach:
+            raise RuntimeError(
+                f"foreach=True was passed, but can't use the foreach API on "
+                f"{device.type} tensors"
+            )
+        else:
+            norms.extend(
+                [tp.linalg.vector_norm(g, norm_type) for g in device_tensors]
+            )
+            use_foreach_by_group.append((device, device_tensors, False))
+
+    if len(grouped) == 1:
+        stacked = tp.stack(norms)
+    else:
+        stacked = tp.stack([
+            norm if norm.device == first_device else norm.to(first_device)
+            for norm in norms
+        ])
+    total_norm = tp.linalg.vector_norm(stacked, norm_type)
+
+    if error_if_nonfinite and bool(
+        tp.logical_or(tp.isnan(total_norm), tp.isinf(total_norm)).item()
+    ):
+        raise RuntimeError(
+            f"The total norm of order {norm_type} for gradients from "
+            "`parameters` is non-finite, so it cannot be clipped. To disable "
+            "this error and scale the gradients by the non-finite norm anyway, "
+            "set `error_if_nonfinite=False`"
+        )
+    return total_norm, use_foreach_by_group
+
+
 @_no_grad
 def get_total_norm(
     tensors: _TensorOrTensors,
@@ -69,42 +116,9 @@ def get_total_norm(
 
     first_device = tensors[0].device
     grouped = _group_tensors_by_device_and_dtype([tensors])
-
-    norms: list[Tensor] = []
-    for (device, _), ([device_tensors], _) in grouped.items():
-        if (foreach is None and _has_foreach_support(device_tensors, device)) or (
-            foreach and _device_has_foreach_support(device)
-        ):
-            norms.extend(tp._foreach_norm(device_tensors, norm_type))
-        elif foreach:
-            raise RuntimeError(
-                f"foreach=True was passed, but can't use the foreach API on "
-                f"{device.type} tensors"
-            )
-        else:
-            norms.extend(
-                [tp.linalg.vector_norm(g, norm_type) for g in device_tensors]
-            )
-
-    # Grouping already places every norm on its own device; the move below
-    # only fires in the multi-device case, keeping the single-device step
-    # free of per-tensor cross-device dispatches.
-    total_norm = tp.linalg.vector_norm(
-        tp.stack([
-            norm if norm.device == first_device else norm.to(first_device)
-            for norm in norms
-        ]), norm_type
+    total_norm, _ = _compute_total_norm_from_grouped(
+        grouped, first_device, norm_type, error_if_nonfinite, foreach
     )
-
-    if error_if_nonfinite and bool(
-        tp.logical_or(tp.isnan(total_norm), tp.isinf(total_norm)).item()
-    ):
-        raise RuntimeError(
-            f"The total norm of order {norm_type} for gradients from "
-            "`parameters` is non-finite, so it cannot be clipped. To disable "
-            "this error and scale the gradients by the non-finite norm anyway, "
-            "set `error_if_nonfinite=False`"
-        )
     return total_norm
 
 
@@ -130,24 +144,26 @@ def clip_grads_with_norm_(
     max_norm = float(max_norm)
     clip_coef = max_norm / (total_norm + 1e-6)
     clip_coef_clamped = tp.clamp(clip_coef, max=1.0)
+    coef_device = clip_coef_clamped.device
     grouped_grads = _group_tensors_by_device_and_dtype([grads])
 
     for (device, _), ([device_grads], _) in grouped_grads.items():
+        coef = clip_coef_clamped if coef_device == device else clip_coef_clamped.to(device)
         if (foreach is None and _has_foreach_support(device_grads, device)) or (
             foreach and _device_has_foreach_support(device)
         ):
-            tp._foreach_mul_(device_grads, clip_coef_clamped.to(device))
+            tp._foreach_mul_(device_grads, coef)
         elif foreach:
             raise RuntimeError(
                 f"foreach=True was passed, but can't use the foreach API on "
                 f"{device.type} tensors"
             )
         else:
-            coef = clip_coef_clamped.to(device)
             for g in device_grads:
                 g.mul_(coef)
 
 
+@_no_grad
 def clip_grad_norm_(
     parameters: _TensorOrTensors,
     max_norm: float,
@@ -162,8 +178,24 @@ def clip_grad_norm_(
     """
     parameters = _as_list(parameters, "parameters", warn_empty=True)
     grads = [p.grad for p in parameters if p.grad is not None]
-    total_norm = get_total_norm(grads, norm_type, error_if_nonfinite, foreach)
-    clip_grads_with_norm_(parameters, max_norm, total_norm, foreach)
+    if not grads:
+        return tp.tensor(0.0)
+    norm_type = float(norm_type)
+    first_device = grads[0].device
+    grouped = _group_tensors_by_device_and_dtype([grads])
+    total_norm, groups_info = _compute_total_norm_from_grouped(
+        grouped, first_device, norm_type, error_if_nonfinite, foreach
+    )
+    max_norm = float(max_norm)
+    clip_coef_clamped = tp.clamp(max_norm / (total_norm + 1e-6), max=1.0)
+    coef_device = clip_coef_clamped.device
+    for device, device_grads, use_foreach in groups_info:
+        coef = clip_coef_clamped if coef_device == device else clip_coef_clamped.to(device)
+        if use_foreach:
+            tp._foreach_mul_(device_grads, coef)
+        else:
+            for g in device_grads:
+                g.mul_(coef)
     return total_norm
 
 

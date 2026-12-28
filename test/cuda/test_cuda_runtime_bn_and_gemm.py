@@ -227,3 +227,76 @@ def test_batch_norm_backward_correctness_and_retain_graph(dtype, rtol, atol):
     assert tp.allclose(x.grad.float(), gx1.float(), rtol=1e-3, atol=1e-3)
     assert tp.allclose(w.grad.float(), gw1.float(), rtol=1e-3, atol=1e-3)
     assert tp.allclose(b.grad.float(), gb1.float(), rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA unavailable")
+def test_batch_norm_mixed_bf16_fwd_bwd_cuda():
+    tp.manual_seed(11)
+    tp.cuda.manual_seed_all(11)
+    x = tp.randn(8, 32, 14, 14, device="cuda", dtype=tp.bfloat16, requires_grad=True)
+    bn = tp.nn.BatchNorm2d(32).cuda()
+    go = tp.randn(8, 32, 14, 14, device="cuda", dtype=tp.bfloat16)
+
+    xf = x.detach().float().requires_grad_(True)
+    wf = bn.weight.detach().float().requires_grad_(True)
+    bf = bn.bias.detach().float().requires_grad_(True)
+    mean_ref = xf.mean(dim=(0, 2, 3), keepdim=True)
+    var_ref = ((xf - mean_ref) ** 2).mean(dim=(0, 2, 3), keepdim=True)
+    yf = (xf - mean_ref) / tp.sqrt(var_ref + bn.eps) * wf.view(1, -1, 1, 1) + bf.view(1, -1, 1, 1)
+    (yf * go.float()).sum().backward()
+
+    y = bn(x)
+    (y * go).sum().backward()
+    assert tp.allclose(y.float(), yf, rtol=2e-2, atol=5e-2)
+    assert tp.allclose(x.grad.float(), xf.grad, rtol=2e-2, atol=0.25)
+    assert tp.allclose(bn.weight.grad.float(), wf.grad, rtol=2e-2, atol=0.25)
+    assert tp.allclose(bn.bias.grad.float(), bf.grad, rtol=2e-2, atol=0.25)
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("n", [32, 128, 1024, 4096, 6000])
+@pytest.mark.parametrize("descending", [False, True])
+def test_cuda_1d_argsort_stable_and_sort(n, descending):
+    tp.manual_seed(200 + n)
+    # Small cardinality forces many duplicate keys to verify stability.
+    x = tp.randint(0, 8, (n,), device="cuda", dtype=tp.int64)
+    perm = tp.argsort(x, dim=0, descending=descending, stable=True)
+    vals, idxs = tp.sort(x, dim=0, descending=descending)
+    x_cpu = x.cpu().tolist()
+    perm_cpu = perm.cpu().tolist()
+    vals_cpu = vals.cpu().tolist()
+    idxs_cpu = idxs.cpu().tolist()
+    expected = sorted(range(n), key=lambda i: (-x_cpu[i] if descending else x_cpu[i], i))
+    assert perm_cpu == expected
+    assert idxs_cpu == expected
+    assert vals_cpu == [x_cpu[i] for i in expected]
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("ord_val", [1.0, 2.0, float("inf")])
+def test_cuda_foreach_norm_and_clip_grad_norm(ord_val):
+    tp.manual_seed(300)
+    # 150 tensors spanning both single-chunk (<=65536) and multi-chunk (>65536).
+    params = (
+        [tp.randn(512, 256, device="cuda", requires_grad=True) for _ in range(20)]
+        + [tp.randn(128, 128, device="cuda", requires_grad=True) for _ in range(130)]
+    )
+    for p in params:
+        p.grad = tp.randn_like(p)
+    grads_ref = [p.grad.clone() for p in params]
+
+    norms = tp._foreach_norm([p.grad for p in params], ord_val)
+    assert len(norms) == len(params)
+    for got, ref in zip(norms, grads_ref):
+        expected = tp.linalg.vector_norm(ref, ord_val)
+        assert tp.allclose(got, expected, rtol=1e-4, atol=1e-4)
+
+    total_got = tp.nn.utils.clip_grad_norm_(params, max_norm=1.5, norm_type=ord_val)
+    total_ref = tp.linalg.vector_norm(
+        tp.stack([tp.linalg.vector_norm(g, ord_val) for g in grads_ref]),
+        ord_val,
+    )
+    assert tp.allclose(total_got, total_ref, rtol=1e-4, atol=1e-4)
+    scale = min(1.5 / (float(total_ref.item()) + 1e-6), 1.0)
+    for p, g_ref in zip(params, grads_ref):
+        assert tp.allclose(p.grad, g_ref * scale, rtol=1e-4, atol=1e-4)

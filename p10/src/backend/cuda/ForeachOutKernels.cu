@@ -114,7 +114,7 @@ std::vector<Tensor> foreach_mm_cuda(const std::vector<Tensor>& self,
 
 namespace {
 
-constexpr int kNormMaxTensors = 128;
+constexpr int kNormMaxTensors = 200;
 constexpr int kNormThreads = 256;
 constexpr int64_t kNormChunkSize = 65536;
 constexpr int64_t kNormMaxGridY = 65535;
@@ -126,8 +126,8 @@ __host__ __device__ inline int64_t foreach_norm_chunk_count(int64_t numel) {
 template <typename T, typename M>
 struct ForeachNormMetadata {
     const T* inputs[kNormMaxTensors]{};
-    T* outputs[kNormMaxTensors]{};
     int64_t numels[kNormMaxTensors]{};
+    T* outputs_base = nullptr;
     M* partials = nullptr;
     int32_t tensor_count = 0;
     int32_t max_chunks = 0;
@@ -209,8 +209,18 @@ __global__ void foreach_norm_partial_kernel(
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        metadata.partials[static_cast<int64_t>(tensor) * metadata.max_chunks + chunk] =
-            values[0];
+        if (metadata.max_chunks == 1) {
+            M result = values[0];
+            if constexpr (Kind == NormKind::L2) {
+                result = std::is_same_v<M, float>
+                    ? static_cast<M>(sqrtf(static_cast<float>(result)))
+                    : static_cast<M>(::sqrt(static_cast<double>(result)));
+            }
+            metadata.outputs_base[tensor] = static_cast<T>(result);
+        } else {
+            metadata.partials[static_cast<int64_t>(tensor) * metadata.max_chunks + chunk] =
+                values[0];
+        }
     }
 }
 
@@ -254,18 +264,19 @@ __global__ void foreach_norm_finalize_kernel(
                 ? static_cast<M>(sqrtf(static_cast<float>(result)))
                 : static_cast<M>(::sqrt(static_cast<double>(result)));
         }
-        metadata.outputs[tensor][0] = static_cast<T>(result);
+        metadata.outputs_base[tensor] = static_cast<T>(result);
     }
 }
 
 template <NormKind Kind, typename T, typename M>
 void launch_foreach_norm(const std::vector<Tensor>& self,
-                         std::vector<Tensor>& out) {
+                         Tensor& flat_out) {
     const int64_t tensor_count = static_cast<int64_t>(self.size());
     const DType partial_dtype = self[0].dtype() == DType::Float64
         ? DType::Float64 : DType::Float32;
     OptionalCUDAGuard device_guard(self[0].device());
     const auto stream = getCurrentCUDAStream().stream();
+    T* flat_out_ptr = flat_out.data_ptr<T>();
 
     for (int64_t base = 0; base < tensor_count; base += kNormMaxTensors) {
         const int32_t count = static_cast<int32_t>(
@@ -277,16 +288,19 @@ void launch_foreach_norm(const std::vector<Tensor>& self,
             max_chunks = std::max<int32_t>(max_chunks, static_cast<int32_t>(chunks));
         }
 
-        Tensor partials = Tensor::empty(
-            {static_cast<int64_t>(count) * max_chunks}, partial_dtype,
-            self[base].device());
+        Tensor partials;
         ForeachNormMetadata<T, M> metadata{};
-        metadata.partials = partials.data_ptr<M>();
+        if (max_chunks > 1) {
+            partials = Tensor::empty(
+                {static_cast<int64_t>(count) * max_chunks}, partial_dtype,
+                self[base].device());
+            metadata.partials = partials.data_ptr<M>();
+        }
+        metadata.outputs_base = flat_out_ptr + base;
         metadata.tensor_count = count;
         metadata.max_chunks = max_chunks;
         for (int32_t i = 0; i < count; ++i) {
             metadata.inputs[i] = self[base + i].data_ptr<T>();
-            metadata.outputs[i] = out[base + i].data_ptr<T>();
             metadata.numels[i] = self[base + i].numel();
         }
 
@@ -294,9 +308,11 @@ void launch_foreach_norm(const std::vector<Tensor>& self,
             dim3(static_cast<unsigned>(count), static_cast<unsigned>(max_chunks)),
             kNormThreads, 0, stream>>>(metadata);
         checkCuda(cudaGetLastError(), "foreach norm partial kernel launch");
-        foreach_norm_finalize_kernel<Kind, T, M><<<
-            static_cast<unsigned>(count), kNormThreads, 0, stream>>>(metadata);
-        checkCuda(cudaGetLastError(), "foreach norm finalize kernel launch");
+        if (max_chunks > 1) {
+            foreach_norm_finalize_kernel<Kind, T, M><<<
+                static_cast<unsigned>(count), kNormThreads, 0, stream>>>(metadata);
+            checkCuda(cudaGetLastError(), "foreach norm finalize kernel launch");
+        }
     }
 }
 
@@ -333,18 +349,20 @@ std::vector<Tensor> foreach_norm_cuda(const std::vector<Tensor>& self,
         }
     }
     if (fast_mta) {
-        for (const auto& value : self) {
-            out.push_back(Tensor::empty({}, value.dtype(), value.device()));
-        }
+        const int64_t n = static_cast<int64_t>(self.size());
+        Tensor flat_out = Tensor::empty({n}, self[0].dtype(), self[0].device());
         foreach_mta::dispatch_dtype(self[0].dtype(), [&]<typename T, typename M>() {
             if (is_l1) {
-                launch_foreach_norm<NormKind::L1, T, M>(self, out);
+                launch_foreach_norm<NormKind::L1, T, M>(self, flat_out);
             } else if (is_l2) {
-                launch_foreach_norm<NormKind::L2, T, M>(self, out);
+                launch_foreach_norm<NormKind::L2, T, M>(self, flat_out);
             } else {
-                launch_foreach_norm<NormKind::LInf, T, M>(self, out);
+                launch_foreach_norm<NormKind::LInf, T, M>(self, flat_out);
             }
         });
+        for (int64_t i = 0; i < n; ++i) {
+            out.push_back(flat_out.select(0, i));
+        }
         return out;
     }
     for (const auto& value : self) {

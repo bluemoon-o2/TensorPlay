@@ -1163,13 +1163,13 @@ std::tuple<Tensor, Tensor> sort_cuda(const Tensor& self, int64_t dim, bool desce
     }
     auto stream = getCurrentCUDAStream().stream();
     if (self_c.numel() <= std::numeric_limits<int>::max() &&
-        d_size >= 2 && d_size <= 4096 && slices > 1) {
+        d_size >= 2 && d_size <= 4096 && slices >= 1) {
         sort_block_radix_entry(self_c, values, indices,
                                slices, d_size, inner, descending);
         CUDA_CHECK(cudaGetLastError());
         return {values, indices};
     }
-    if (self_c.numel() <= std::numeric_limits<int>::max() && slices > 1 &&
+    if (self_c.numel() <= std::numeric_limits<int>::max() && slices >= 1 &&
         d_size > 4096 && d_size <= 8192 &&
         sort_block_radix_direct_entry(self_c, values, indices, slices, d_size,
                                       inner, descending)) {
@@ -1220,7 +1220,7 @@ Tensor sort_values_only_cuda(const Tensor& self, int64_t dim) {
              "sort: input is too large for the radix sort");
     // One block per slice orders a short run without a segment table: the
     // keys only cross the block, so nothing is materialised but the values.
-    if (d_size >= 2 && d_size <= 4096 && slices > 1) {
+    if (d_size >= 2 && d_size <= 4096 && slices >= 1) {
         sort_block_radix_keys_entry(self_c, values, slices, d_size, inner);
         CUDA_CHECK(cudaGetLastError());
         return values;

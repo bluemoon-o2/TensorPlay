@@ -1110,6 +1110,78 @@ void batch_norm_update_running(const Tensor& save_mean, const Tensor& save_var,
     check_bn_launch("batch_norm_update_stats");
 }
 
+template <typename scalar_t, typename accscalar_t>
+__global__ void bn_update_stats_invstd_kernel(
+        int64_t n,
+        const accscalar_t* __restrict__ save_mean,
+        const accscalar_t* __restrict__ save_var,
+        scalar_t* __restrict__ running_mean,
+        scalar_t* __restrict__ running_var,
+        accscalar_t* __restrict__ save_invstd,
+        const accscalar_t bessel,
+        const accscalar_t momentum,
+        const accscalar_t eps_acc) {
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const accscalar_t mean = save_mean[idx];
+    const accscalar_t var = save_var[idx];
+    const accscalar_t unbiased_var = var * bessel;
+    if (running_mean != nullptr) {
+        running_mean[idx] = static_cast<scalar_t>(
+            mean * momentum +
+            (static_cast<accscalar_t>(1) - momentum) *
+                static_cast<accscalar_t>(running_mean[idx]));
+    }
+    if (running_var != nullptr) {
+        running_var[idx] = static_cast<scalar_t>(
+            unbiased_var * momentum +
+            (static_cast<accscalar_t>(1) - momentum) *
+                static_cast<accscalar_t>(running_var[idx]));
+    }
+    save_invstd[idx] = BnInvStd()(var, static_cast<double>(eps_acc));
+}
+
+std::tuple<Tensor, Tensor> batch_norm_update_stats_invstd_cuda(
+        const Tensor& input, const std::optional<Tensor>& running_mean,
+        const std::optional<Tensor>& running_var, double momentum, double eps) {
+    const int64_t channels = input.size(1);
+    TP_CHECK(input.numel() != 0,
+             "input tensor must have at least one element");
+    const bool running_defined =
+        running_mean.has_value() && running_mean->defined();
+    TP_CHECK(running_defined == (running_var.has_value() && running_var->defined()),
+             "running_mean and running_var must both be defined or both undefined");
+    if (!running_defined) {
+        return batch_norm_stats_cuda(input, eps);
+    }
+    const DType acc_dtype = accumulate_dtype(input.dtype());
+    Tensor save_mean = Tensor::empty({channels}, acc_dtype, input.device());
+    Tensor save_var = Tensor::empty({channels}, acc_dtype, input.device());
+    batch_norm_mean_var(input, save_mean, save_var);
+    const int64_t n = input.numel() / save_mean.numel();
+    const int threads = 256;
+    const int blocks =
+        static_cast<int>(bn_ceil_div(channels, static_cast<int64_t>(threads)));
+    cudaStream_t stream = getCurrentCUDAStream().stream();
+    TP_BN_DISPATCH_FLOATING(running_mean->dtype(), "batch_norm_update_stats", {
+        const accscalar_t bessel = static_cast<accscalar_t>(
+            static_cast<double>(n) / static_cast<double>(n - 1));
+        const accscalar_t mom = static_cast<accscalar_t>(momentum);
+        const accscalar_t eps_acc = static_cast<accscalar_t>(eps);
+        bn_update_stats_invstd_kernel<scalar_t, accscalar_t>
+            <<<blocks, threads, 0, stream>>>(
+                channels, save_mean.data_ptr<accscalar_t>(),
+                save_var.data_ptr<accscalar_t>(),
+                running_mean->data_ptr<scalar_t>(),
+                running_var->data_ptr<scalar_t>(),
+                save_var.data_ptr<accscalar_t>(),
+                bessel, mom, eps_acc);
+    });
+    check_bn_launch("batch_norm_update_stats");
+    return std::make_tuple(save_mean, save_var);
+}
+
 std::tuple<Tensor, Tensor> batch_norm_update_stats_cuda(
         const Tensor& input, const std::optional<Tensor>& running_mean,
         const std::optional<Tensor>& running_var, double momentum) {
@@ -1510,6 +1582,98 @@ Tensor batch_norm_backward_elemt_cuda(
     return grad_input;
 }
 
+template <typename input_scalar_t, typename stat_scalar_t,
+          typename stat_accscalar_t, typename index_t>
+void launch_backward_elemt_scalar(const Tensor& grad_output, const Tensor& input,
+                                  const Tensor& mean, const Tensor& invstd,
+                                  const std::optional<Tensor>& weight,
+                                  const Tensor& sum_dy, const Tensor& sum_dy_xmu,
+                                  int64_t per_channel, Tensor& grad_input) {
+    const Tensor input_reshaped = merge_features(input);
+    const Tensor grad_reshaped = merge_features(grad_output);
+    const std::vector<int64_t> out_shape = {input_reshaped.size(0),
+                                            input_reshaped.size(1),
+                                            input_reshaped.size(2)};
+    grad_input = Tensor::empty(out_shape, input.dtype(), input.device());
+    auto in_acc = bn_acc3<input_scalar_t, index_t>(input_reshaped);
+    auto go_acc = bn_acc3<input_scalar_t, index_t>(grad_reshaped);
+    auto gi_acc = bn_acc3<input_scalar_t, index_t>(grad_input);
+    auto mean_acc = bn_acc_or_dummy<stat_accscalar_t, index_t>(
+        std::make_optional(mean));
+    auto invstd_acc = bn_acc_or_dummy<stat_accscalar_t, index_t>(
+        std::make_optional(invstd));
+    auto weight_acc = bn_acc_or_dummy<stat_scalar_t, index_t>(weight);
+    auto sum_dy_acc = bn_acc_or_dummy<stat_accscalar_t, index_t>(
+        std::make_optional(sum_dy));
+    auto sum_dy_xmu_acc = bn_acc_or_dummy<stat_accscalar_t, index_t>(
+        std::make_optional(sum_dy_xmu));
+    cudaStream_t stream = getCurrentCUDAStream().stream();
+
+    const int tf = pointwise_threads_x(in_acc.size(2));
+    const int tb = pointwise_threads_y(tf);
+    const dim3 blocks =
+        pointwise_blocks(in_acc.size(1), in_acc.size(0), tb);
+    const dim3 threads(static_cast<unsigned int>(tf),
+                       static_cast<unsigned int>(tb));
+    const stat_accscalar_t norm_fct =
+        static_cast<stat_accscalar_t>(1) /
+        static_cast<stat_accscalar_t>(per_channel);
+    bn_backward_elemt_kernel<input_scalar_t, stat_scalar_t, stat_accscalar_t,
+                             index_t>
+        <<<blocks, threads, 0, stream>>>(
+            in_acc, go_acc, mean_acc, invstd_acc, weight_acc, sum_dy_acc,
+            sum_dy_xmu_acc, gi_acc, norm_fct);
+    check_bn_launch("batch_norm_backward_elemt");
+    grad_input = grad_input.view(input.shape());
+}
+
+Tensor batch_norm_backward_elemt_scalar_cuda(
+        const Tensor& grad_output, const Tensor& input, const Tensor& mean,
+        const Tensor& invstd, const std::optional<Tensor>& weight,
+        const Tensor& sum_dy, const Tensor& sum_dy_xmu, int64_t per_channel) {
+    if (choose_layout(input, grad_output) != Layout::Contiguous) {
+        Tensor count = Tensor::full({1}, Scalar(per_channel), DType::Int32,
+                                    input.device());
+        return batch_norm_backward_elemt_cuda(
+            grad_output, input, mean, invstd, weight, sum_dy, sum_dy_xmu, count);
+    }
+    TP_CHECK(mean.dtype() == invstd.dtype(),
+             "mean and invstd need to have the same data types");
+    const bool mixed = is_mixed_type(input, weight) ||
+                       is_mixed_type(grad_output, weight);
+    const bool use_32bit =
+        input.numel() <= static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+    Tensor grad_input;
+    TP_BN_DISPATCH_FLOATING(input.dtype(), "batch_norm_backward_elemt", {
+        if (mixed) {
+            if (use_32bit) {
+                launch_backward_elemt_scalar<scalar_t, accscalar_t, accscalar_t,
+                                             int32_t>(
+                    grad_output, input, mean, invstd, weight, sum_dy,
+                    sum_dy_xmu, per_channel, grad_input);
+            } else {
+                launch_backward_elemt_scalar<scalar_t, accscalar_t, accscalar_t,
+                                             int64_t>(
+                    grad_output, input, mean, invstd, weight, sum_dy,
+                    sum_dy_xmu, per_channel, grad_input);
+            }
+        } else {
+            if (use_32bit) {
+                launch_backward_elemt_scalar<scalar_t, scalar_t, accscalar_t,
+                                             int32_t>(
+                    grad_output, input, mean, invstd, weight, sum_dy,
+                    sum_dy_xmu, per_channel, grad_input);
+            } else {
+                launch_backward_elemt_scalar<scalar_t, scalar_t, accscalar_t,
+                                             int64_t>(
+                    grad_output, input, mean, invstd, weight, sum_dy,
+                    sum_dy_xmu, per_channel, grad_input);
+            }
+        }
+    });
+    return grad_input;
+}
+
 }  // namespace batch_norm
 
 namespace {
@@ -1581,11 +1745,10 @@ Tensor batch_norm_cuda(
     Tensor mean;
     Tensor invstd;
     if (training) {
-        // Batch statistics, folded into the running buffers in place.
-        Tensor var;
-        std::tie(mean, var) = batch_norm::batch_norm_update_stats_cuda(
-            x, running_mean, running_var, momentum);
-        invstd = ops::rsqrt(var + Scalar(eps));
+        // Batch statistics, folded into the running buffers and converted to
+        // inverse standard deviation in one pass.
+        std::tie(mean, invstd) = batch_norm::batch_norm_update_stats_invstd_cuda(
+            x, running_mean, running_var, momentum, eps);
         // The backward asks for the same pair, so leave it keyed on the
         // operand it belongs to when a backward pass may follow.
         if (batch_norm_needs_grad(input, weight, bias)) {
@@ -1641,9 +1804,8 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_cuda(
     Tensor grad_input;
     if (training) {
         const int64_t per_channel = x.numel() / x.size(1);
-        Tensor count = Tensor::full({1}, Scalar(per_channel), DType::Int32, x.device());
-        grad_input = batch_norm::batch_norm_backward_elemt_cuda(
-            dy, x, mean, invstd, weight, sum_dy, sum_dy_xmu, count);
+        grad_input = batch_norm::batch_norm_backward_elemt_scalar_cuda(
+            dy, x, mean, invstd, weight, sum_dy, sum_dy_xmu, per_channel);
     } else {
         // With frozen statistics the normalization is an affine map per
         // channel and its input gradient is dy * weight * invstd.
