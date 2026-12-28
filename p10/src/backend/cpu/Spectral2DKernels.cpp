@@ -176,9 +176,12 @@ Tensor materialize_complex(const Tensor& input) {
     Tensor output(sizes_of(source), complex_dtype(source.dtype()), source.device());
     const T* source_ptr = static_cast<const T*>(source.data_ptr());
     C* output_ptr = static_cast<C*>(output.data_ptr());
-    for (int64_t i = 0; i < source.numel(); ++i) {
-        output_ptr[i] = C(source_ptr[i], T(0));
-    }
+    const int64_t n = source.numel();
+    parallel::parallel_for(0, n, parallel::GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+        for (int64_t i = begin; i < end; ++i) {
+            output_ptr[i] = C(source_ptr[i], T(0));
+        }
+    });
     return output;
 }
 
@@ -189,9 +192,12 @@ Tensor extract_real(const Tensor& input) {
     Tensor output(sizes_of(source), real_dtype(source.dtype()), source.device());
     const C* source_ptr = static_cast<const C*>(source.data_ptr());
     T* output_ptr = static_cast<T*>(output.data_ptr());
-    for (int64_t i = 0; i < source.numel(); ++i) {
-        output_ptr[i] = source_ptr[i].real();
-    }
+    const int64_t n = source.numel();
+    parallel::parallel_for(0, n, parallel::GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+        for (int64_t i = begin; i < end; ++i) {
+            output_ptr[i] = source_ptr[i].real();
+        }
+    });
     return output;
 }
 
@@ -362,13 +368,18 @@ Tensor fft2_c2c_backward_impl(const Tensor& grad, const Tensor& self,
     TP_CHECK(is_complex(grad.dtype()), "FFT2 backward expects a complex gradient");
     auto [moved, inverse] = move_fft_dims_last(grad.contiguous(),
                                                args.first_dim, args.last_dim);
+    const FFTNorm norm_mode = norm_from_string(norm, forward_was);
+#if defined(USE_MKL)
+    const std::vector<int64_t> dims{moved.dim() - 2, moved.dim() - 1};
+    Tensor transformed = _fft_c2c_cpu(moved, dims, static_cast<int64_t>(norm_mode), !forward_was);
+#else
     const pocketfft::shape_t axes{
         static_cast<size_t>(moved.dim() - 2),
         static_cast<size_t>(moved.dim() - 1)};
     const int64_t transform_size = moved.size(-2) * moved.size(-1);
-    Tensor transformed = c2c_plane<T>(moved, !forward_was,
-                                      norm_from_string(norm, forward_was),
+    Tensor transformed = c2c_plane<T>(moved, !forward_was, norm_mode,
                                       transform_size, axes);
+#endif
     Tensor output = finish_fft_layout(std::move(transformed), inverse);
     output = resize_fft_support(output, args.first_dim, args.last_dim,
                                 self.size(args.first_dim), self.size(args.last_dim));
@@ -381,14 +392,46 @@ Tensor fft2_rfft_backward_impl(const Tensor& grad, const Tensor& self,
     TP_CHECK(is_complex(grad.dtype()), "RFFT2 backward expects a complex gradient");
     auto [moved, inverse] = move_fft_dims_last(grad.contiguous(),
                                                args.first_dim, args.last_dim);
+    const FFTNorm norm_mode = norm_from_string(norm, true);
+#if defined(USE_MKL)
+    // Adjoint of real-to-complex RFFT2 on a one-sided spectrum g[..., H, W/2+1]:
+    // Re(IFFT2(zero_pad(g))) == IRFFT2(g_scaled, s=(H, W)) where interior
+    // last-axis frequency bins 0 < k < (W + 1) / 2 are scaled by 0.5 (DC and
+    // even-W Nyquist bins keep weight 1, and _fft_c2r_cpu drops their imag part
+    // after the leading C2C pass, matching Re(...) exactly even for non-Hermitian g).
+    const int64_t half_w = args.last_size / 2 + 1;
+    Tensor half = resize_fft_plane(moved, args.first_size, half_w);
+    Tensor scaled(sizes_of(half), half.dtype(), half.device());
+    using C = complex<T>;
+    const C* src_data = static_cast<const C*>(half.data_ptr());
+    C* dst_data = static_cast<C*>(scaled.data_ptr());
+    const int64_t interior_end = (args.last_size + 1) / 2;
+    const int64_t rows = half.numel() / half_w;
+    const int64_t row_grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, half_w));
+    parallel::parallel_for(0, rows, row_grain, [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+            const C* srow = src_data + r * half_w;
+            C* drow = dst_data + r * half_w;
+            drow[0] = srow[0];
+            for (int64_t c = 1; c < interior_end; ++c) {
+                drow[c] = C(srow[c].real() * T(0.5), srow[c].imag() * T(0.5));
+            }
+            for (int64_t c = interior_end; c < half_w; ++c) {
+                drow[c] = srow[c];
+            }
+        }
+    });
+    const std::vector<int64_t> dims{scaled.dim() - 2, scaled.dim() - 1};
+    Tensor output = _fft_c2r_cpu(scaled, dims, static_cast<int64_t>(norm_mode), args.last_size);
+#else
     Tensor full = resize_fft_plane(moved, args.first_size, args.last_size);
     const pocketfft::shape_t axes{
         static_cast<size_t>(full.dim() - 2),
         static_cast<size_t>(full.dim() - 1)};
-    Tensor transformed = c2c_plane<T>(full, false,
-                                      norm_from_string(norm, true),
+    Tensor transformed = c2c_plane<T>(full, false, norm_mode,
                                       args.first_size * args.last_size, axes);
     Tensor output = extract_real<T>(transformed);
+#endif
     output = finish_fft_layout(std::move(output), inverse);
     return resize_fft_support(output, args.first_dim, args.last_dim,
                               self.size(args.first_dim), self.size(args.last_dim));
@@ -407,11 +450,23 @@ Tensor fft2_irfft_backward_impl(const Tensor& grad, const Tensor& self,
     using C = complex<T>;
     C* data = static_cast<C*>(resized.data_ptr());
     const int64_t width = resized.size(-1);
-    const int64_t interior_end = (args.last_size + 1) / 2;
+    const int64_t interior_end = std::min<int64_t>(width, (args.last_size + 1) / 2);
     const int64_t count = resized.numel();
-    for (int64_t index = 0; index < count; ++index) {
-        const int64_t column = index % width;
-        if (column > 0 && column < interior_end) data[index] *= T(2);
+    if (width > 1 && interior_end > 1 && count > 0) {
+        const int64_t rows = count / width;
+        const int64_t row_grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, width));
+        parallel::parallel_for(0, rows, row_grain, [&](int64_t r0, int64_t r1) {
+            for (int64_t r = r0; r < r1; ++r) {
+                T* row_f = reinterpret_cast<T*>(data + r * width);
+                const int64_t end_f = interior_end * 2;
+                #if defined(_OPENMP) && !(defined(_MSC_VER) && !defined(__clang__))
+                #pragma omp simd
+                #endif
+                for (int64_t i = 2; i < end_f; ++i) {
+                    row_f[i] *= T(2);
+                }
+            }
+        });
     }
     return finish_fft_layout(std::move(resized), inverse);
 }

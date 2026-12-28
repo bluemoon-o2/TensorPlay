@@ -95,3 +95,59 @@ def test_cpu_complex_adjoint_and_conjugated_matmul(np_dt, tol):
     out2_c = tp.mm(a2.conj(), b2.transpose(0, 1))
     ref2_c = np.conj(a_np[0]) @ b_np[0].T
     assert np.max(np.abs(out2_c.numpy() - ref2_c)) < tol
+
+
+@pytest.mark.parametrize("H,W", [(32, 32), (16, 15), (7, 9)])
+@pytest.mark.parametrize("norm", ["backward", "ortho", "forward"])
+@pytest.mark.parametrize("np_dt,tol", [(np.float32, 1e-4), (np.float64, 1e-11)])
+def test_cpu_rfft2_irfft2_backward_exact_adjoints(H, W, norm, np_dt, tol):
+    rng = np.random.default_rng(404)
+    cplx_dt = np.complex64 if np_dt is np.float32 else np.complex128
+    x_np = rng.standard_normal((2, 4, H, W)).astype(np_dt)
+    g_spec_np = (rng.standard_normal((2, 4, H, W // 2 + 1)).astype(np_dt) +
+                 1j * rng.standard_normal((2, 4, H, W // 2 + 1)).astype(np_dt)).astype(cplx_dt)
+
+    # Verify rfft2 backward satisfies <rfft2(x), g_spec>_R == <x, grad_x>_R
+    x = tp.from_numpy(x_np.copy()).requires_grad_(True)
+    y = tp.fft.rfft2(x, norm=norm)
+    g_spec = tp.from_numpy(g_spec_np.copy())
+    loss = (y.real * g_spec.real + y.imag * g_spec.imag).sum()
+    loss.backward()
+    grad_x = x.grad.numpy()
+    lhs = float(np.sum(y.detach().numpy().real * g_spec_np.real +
+                       y.detach().numpy().imag * g_spec_np.imag))
+    rhs = float(np.sum(x_np * grad_x))
+    assert abs(lhs - rhs) <= tol * max(1.0, abs(lhs))
+
+    # Verify irfft2 backward satisfies <irfft2(z), g_real>_R == <z, grad_z>_R
+    g_real_np = rng.standard_normal((2, 4, H, W)).astype(np_dt)
+    z = tp.from_numpy(g_spec_np.copy()).requires_grad_(True)
+    w = tp.fft.irfft2(z, s=(H, W), norm=norm)
+    g_real = tp.from_numpy(g_real_np.copy())
+    (w * g_real).sum().backward()
+    grad_z = z.grad.numpy()
+    lhs_i = float(np.sum(w.detach().numpy() * g_real_np))
+    rhs_i = float(np.sum(g_spec_np.real * grad_z.real + g_spec_np.imag * grad_z.imag))
+    assert abs(lhs_i - rhs_i) <= tol * max(1.0, abs(lhs_i))
+
+
+@pytest.mark.parametrize("np_dt,tol", [(np.complex64, 1e-5), (np.complex128, 1e-12)])
+def test_cpu_complex_vectorized_arithmetic(np_dt, tol):
+    rng = np.random.default_rng(505)
+    real_dt = np.float32 if np_dt is np.complex64 else np.float64
+    a_np = (rng.standard_normal((32, 32, 8, 8)).astype(real_dt) +
+            1j * rng.standard_normal((32, 32, 8, 8)).astype(real_dt)).astype(np_dt)
+    b_np = (rng.standard_normal((32, 32, 8, 8)).astype(real_dt) +
+            1j * rng.standard_normal((32, 32, 8, 8)).astype(real_dt)).astype(np_dt)
+
+    a = tp.from_numpy(a_np.copy())
+    b = tp.from_numpy(b_np.copy())
+    assert np.max(np.abs((a * 0.75).numpy() - (a_np * 0.75))) < tol
+    assert np.max(np.abs((a / 2.5).numpy() - (a_np / 2.5))) < tol
+    assert np.max(np.abs(tp.add(a, b, alpha=0.25).numpy() - (a_np + 0.25 * b_np))) < tol
+
+    a.mul_(0.9)
+    a.add_(b, alpha=0.1)
+    a.div_(1.25)
+    ref = (a_np * 0.9 + 0.1 * b_np) / 1.25
+    assert np.max(np.abs(a.numpy() - ref)) < tol

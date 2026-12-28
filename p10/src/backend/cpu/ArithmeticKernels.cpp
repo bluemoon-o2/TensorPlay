@@ -2175,6 +2175,31 @@ Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
         return result;
     }
 
+    if (plain_layout && (cpu_has_avx512() || cpu_has_avx2f()) &&
+        (self.dtype() == DType::ComplexFloat || self.dtype() == DType::ComplexDouble) &&
+        other.dtype() == self.dtype() && self.shape() == other.shape() &&
+        self.is_contiguous() && other.is_contiguous() && !alpha.isComplex()) {
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(self.shape()), self.dtype(),
+            self.device());
+        if (self.dtype() == DType::ComplexFloat) {
+            binary_f32_contiguous(
+                BIN_ADD,
+                reinterpret_cast<const float*>(self.data_ptr<complex<float>>()),
+                reinterpret_cast<const float*>(other.data_ptr<complex<float>>()),
+                reinterpret_cast<float*>(result.data_ptr<complex<float>>()),
+                self.numel() * 2, alpha.to<float>());
+        } else {
+            binary_f64_contiguous(
+                BIN_ADD,
+                reinterpret_cast<const double*>(self.data_ptr<complex<double>>()),
+                reinterpret_cast<const double*>(other.data_ptr<complex<double>>()),
+                reinterpret_cast<double*>(result.data_ptr<complex<double>>()),
+                self.numel() * 2, alpha.to<double>());
+        }
+        return result;
+    }
+
     // Operands that share one dense layout stream flat in storage order:
     // allocate the result with the same strides so a permuted pair (e.g.
     // two transposes) runs one unit-stride pass instead of gathering a
@@ -3520,6 +3545,33 @@ Tensor& add_inplace_kernel(Tensor& self, const Tensor& other, const Scalar& alph
                               self.numel(), alpha.to<float>());
         return self;
     }
+    if (self.dtype() == DType::Float64 && other.dtype() == DType::Float64 &&
+        self.is_contiguous() && other.is_contiguous() &&
+        self.shape() == other.shape() && !alpha.isComplex() &&
+        (cpu_has_avx512() || cpu_has_avx2f())) {
+        binary_f64_contiguous(BIN_ADD, self.data_ptr<double>(),
+                              other.data_ptr<double>(), self.data_ptr<double>(),
+                              self.numel(), alpha.to<double>());
+        return self;
+    }
+    if (self.dtype() == DType::ComplexFloat && other.dtype() == DType::ComplexFloat &&
+        self.is_contiguous() && other.is_contiguous() &&
+        self.shape() == other.shape() && !alpha.isComplex() &&
+        (cpu_has_avx512() || cpu_has_avx2f())) {
+        auto* sp = reinterpret_cast<float*>(self.data_ptr<complex<float>>());
+        const auto* op = reinterpret_cast<const float*>(other.data_ptr<complex<float>>());
+        binary_f32_contiguous(BIN_ADD, sp, op, sp, self.numel() * 2, alpha.to<float>());
+        return self;
+    }
+    if (self.dtype() == DType::ComplexDouble && other.dtype() == DType::ComplexDouble &&
+        self.is_contiguous() && other.is_contiguous() &&
+        self.shape() == other.shape() && !alpha.isComplex() &&
+        (cpu_has_avx512() || cpu_has_avx2f())) {
+        auto* sp = reinterpret_cast<double*>(self.data_ptr<complex<double>>());
+        const auto* op = reinterpret_cast<const double*>(other.data_ptr<complex<double>>());
+        binary_f64_contiguous(BIN_ADD, sp, op, sp, self.numel() * 2, alpha.to<double>());
+        return self;
+    }
 #endif
 
     #ifdef USE_ONEDNN
@@ -4465,6 +4517,30 @@ Tensor mul_scalar_kernel(const Tensor& self, const Scalar& other) {
                               other.to<double>());
         return result;
     }
+    if (self.dtype() == DType::ComplexFloat && result_dtype == DType::ComplexFloat &&
+        !other.isComplex() && self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(self.shape()), DType::ComplexFloat,
+            self.device());
+        scalar_f32_contiguous(
+            BIN_MUL,
+            reinterpret_cast<const float*>(self.data_ptr<complex<float>>()),
+            reinterpret_cast<float*>(result.data_ptr<complex<float>>()),
+            self.numel() * 2, other.to<float>());
+        return result;
+    }
+    if (self.dtype() == DType::ComplexDouble && result_dtype == DType::ComplexDouble &&
+        !other.isComplex() && self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(self.shape()), DType::ComplexDouble,
+            self.device());
+        scalar_f64_contiguous(
+            BIN_MUL,
+            reinterpret_cast<const double*>(self.data_ptr<complex<double>>()),
+            reinterpret_cast<double*>(result.data_ptr<complex<double>>()),
+            self.numel() * 2, other.to<double>());
+        return result;
+    }
 #endif
 
 #if defined(__x86_64__)
@@ -4555,6 +4631,30 @@ Tensor div_scalar_kernel(const Tensor& self, const Scalar& other) {
         scalar_f64_contiguous(BIN_DIV, self.data_ptr<double>(),
                               result.data_ptr<double>(), self.numel(),
                               other.to<double>());
+        return result;
+    }
+    if (self.dtype() == DType::ComplexFloat && result_dtype == DType::ComplexFloat &&
+        !other.isComplex() && self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(self.shape()), DType::ComplexFloat,
+            self.device());
+        scalar_f32_contiguous(
+            BIN_DIV,
+            reinterpret_cast<const float*>(self.data_ptr<complex<float>>()),
+            reinterpret_cast<float*>(result.data_ptr<complex<float>>()),
+            self.numel() * 2, other.to<float>());
+        return result;
+    }
+    if (self.dtype() == DType::ComplexDouble && result_dtype == DType::ComplexDouble &&
+        !other.isComplex() && self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(self.shape()), DType::ComplexDouble,
+            self.device());
+        scalar_f64_contiguous(
+            BIN_DIV,
+            reinterpret_cast<const double*>(self.data_ptr<complex<double>>()),
+            reinterpret_cast<double*>(result.data_ptr<complex<double>>()),
+            self.numel() * 2, other.to<double>());
         return result;
     }
 #endif
@@ -4753,6 +4853,18 @@ Tensor& mul_scalar_inplace_kernel(Tensor& self, const Scalar& other) {
                               other.to<double>());
         return self;
     }
+    if (self.dtype() == DType::ComplexFloat && !other.isComplex() &&
+        self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
+        auto* sp = reinterpret_cast<float*>(self.data_ptr<complex<float>>());
+        scalar_f32_contiguous(BIN_MUL, sp, sp, self.numel() * 2, other.to<float>());
+        return self;
+    }
+    if (self.dtype() == DType::ComplexDouble && !other.isComplex() &&
+        self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
+        auto* sp = reinterpret_cast<double*>(self.data_ptr<complex<double>>());
+        scalar_f64_contiguous(BIN_MUL, sp, sp, self.numel() * 2, other.to<double>());
+        return self;
+    }
 #endif
 
 #if defined(__x86_64__)
@@ -4811,6 +4923,18 @@ Tensor& div_scalar_inplace_kernel(Tensor& self, const Scalar& other) {
         scalar_f64_contiguous(BIN_DIV, self.data_ptr<double>(),
                               self.data_ptr<double>(), self.numel(),
                               other.to<double>());
+        return self;
+    }
+    if (self.dtype() == DType::ComplexFloat && !other.isComplex() &&
+        self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
+        auto* sp = reinterpret_cast<float*>(self.data_ptr<complex<float>>());
+        scalar_f32_contiguous(BIN_DIV, sp, sp, self.numel() * 2, other.to<float>());
+        return self;
+    }
+    if (self.dtype() == DType::ComplexDouble && !other.isComplex() &&
+        self.is_contiguous() && (cpu_has_avx512() || cpu_has_avx2f())) {
+        auto* sp = reinterpret_cast<double*>(self.data_ptr<complex<double>>());
+        scalar_f64_contiguous(BIN_DIV, sp, sp, self.numel() * 2, other.to<double>());
         return self;
     }
 #endif
