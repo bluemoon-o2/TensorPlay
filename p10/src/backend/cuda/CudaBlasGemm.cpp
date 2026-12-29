@@ -553,7 +553,7 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
     // fallback if top-1 wants split-K workspace); hot shapes that reach
     // micro-autotuning lazily fetch the full candidate set.
     constexpr int kMaxCandidates = 8;
-    constexpr double kMinAutotuneMacs = 268435456.0;  // 256M MACs
+    constexpr double kMinAutotuneMacs = 2147483648.0;  // 2G MACs
     const double macs =
         static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
     const int req_candidates =
@@ -1276,7 +1276,7 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
         const bool capturing = tensorplay::cuda::isCapturing();
         bool run_autotune = false;
         if (!plan->autotuned) {
-            constexpr double kMinAutotuneMacs = 268435456.0;  // 256M MACs
+            constexpr double kMinAutotuneMacs = 2147483648.0;  // 2G MACs
             const double macs =
                 static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
             if (capturing || autotune_threshold <= 0 || macs < kMinAutotuneMacs) {

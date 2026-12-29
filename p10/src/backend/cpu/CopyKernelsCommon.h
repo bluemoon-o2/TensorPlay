@@ -13,6 +13,7 @@
 #include "cpu/vec/intrinsics.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -609,11 +610,165 @@ inline void narrow_f64_to_f32_simd(const double* src, float* dst, int64_t len) {
     }
     for (; i < len; ++i) dst[i] = static_cast<float>(src[i]);
 }
+__attribute__((target("avx2,ssse3")))
+inline void f32_to_fp8e4m3fn_avx2(const float* src, uint8_t* dst, int64_t n) {
+    const __m256i sign_mask = _mm256_set1_epi32(static_cast<int>(0x80000000u));
+    const __m256i abs_mask = _mm256_set1_epi32(0x7fffffff);
+    const __m256i fp8_max_m1 = _mm256_set1_epi32(static_cast<int>((UINT32_C(1087) << 20) - 1));
+    const __m256i fp32_inf = _mm256_set1_epi32(0x7f800000);
+    const __m256i denorm_thresh = _mm256_set1_epi32(static_cast<int>(UINT32_C(121) << 23));
+    const __m256i denorm_mask = _mm256_set1_epi32(static_cast<int>(UINT32_C(141) << 23));
+    const __m256i norm_bias =
+        _mm256_set1_epi32(static_cast<int>(((UINT32_C(7) - UINT32_C(127)) << 23) + UINT32_C(0x7ffff)));
+    const __m256i one = _mm256_set1_epi32(1);
+    const __m256i c_7e = _mm256_set1_epi32(0x7e);
+    const __m256i c_7f = _mm256_set1_epi32(0x7f);
+    const __m128i pack_bytes = _mm_set_epi8(
+        -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, 12, 8, 4, 0);
+
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256i bits = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+        const __m256i sign = _mm256_and_si256(bits, sign_mask);
+        const __m256i f_bits = _mm256_and_si256(bits, abs_mask);
+
+        // Normal path: round-to-nearest-even and saturate 0x7f -> 0x7e.
+        const __m256i mant_odd = _mm256_and_si256(_mm256_srli_epi32(f_bits, 20), one);
+        const __m256i rounded = _mm256_add_epi32(_mm256_add_epi32(f_bits, norm_bias), mant_odd);
+        __m256i res = _mm256_srli_epi32(rounded, 20);
+        res = _mm256_blendv_epi8(res, c_7e, _mm256_cmpeq_epi32(res, c_7f));
+
+        // Subnormal path (f_bits < 121 << 23).
+        const __m256i is_denorm = _mm256_cmpgt_epi32(denorm_thresh, f_bits);
+        if (_mm256_movemask_epi8(is_denorm) != 0) {
+            const __m256 sum = _mm256_add_ps(_mm256_castsi256_ps(f_bits),
+                                             _mm256_castsi256_ps(denorm_mask));
+            const __m256i denorm_res = _mm256_sub_epi32(_mm256_castps_si256(sum), denorm_mask);
+            res = _mm256_blendv_epi8(res, denorm_res, is_denorm);
+        }
+
+        // Overflow / Inf / NaN path (f_bits >= 1087 << 20).
+        const __m256i is_ovf = _mm256_cmpgt_epi32(f_bits, fp8_max_m1);
+        if (_mm256_movemask_epi8(is_ovf) != 0) {
+            const __m256i is_nan = _mm256_cmpgt_epi32(f_bits, fp32_inf);
+            const __m256i ovf_res = _mm256_blendv_epi8(c_7e, c_7f, is_nan);
+            res = _mm256_blendv_epi8(res, ovf_res, is_ovf);
+        }
+
+        res = _mm256_or_si256(res, _mm256_srli_epi32(sign, 24));
+        const __m128i lo = _mm_shuffle_epi8(_mm256_castsi256_si128(res), pack_bytes);
+        const __m128i hi = _mm_shuffle_epi8(_mm256_extracti128_si256(res, 1), pack_bytes);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + i),
+                         _mm_unpacklo_epi32(lo, hi));
+    }
+    for (; i < n; ++i) {
+        dst[i] = fp8e4m3fn_from_fp32_value(src[i]);
+    }
+}
+
+__attribute__((target("avx2,ssse3")))
+inline void f32_to_fp8e5m2_avx2(const float* src, uint8_t* dst, int64_t n) {
+    const __m256i sign_mask = _mm256_set1_epi32(static_cast<int>(0x80000000u));
+    const __m256i abs_mask = _mm256_set1_epi32(0x7fffffff);
+    const __m256i fp8_max_m1 = _mm256_set1_epi32(static_cast<int>((UINT32_C(143) << 23) - 1));
+    const __m256i fp32_inf = _mm256_set1_epi32(0x7f800000);
+    const __m256i denorm_thresh = _mm256_set1_epi32(static_cast<int>(UINT32_C(113) << 23));
+    const __m256i denorm_mask = _mm256_set1_epi32(static_cast<int>(UINT32_C(134) << 23));
+    const __m256i norm_bias =
+        _mm256_set1_epi32(static_cast<int>(((UINT32_C(15) - UINT32_C(127)) << 23) + UINT32_C(0xfffff)));
+    const __m256i one = _mm256_set1_epi32(1);
+    const __m256i c_7c = _mm256_set1_epi32(0x7c);
+    const __m256i c_7f = _mm256_set1_epi32(0x7f);
+    const __m128i pack_bytes = _mm_set_epi8(
+        -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, 12, 8, 4, 0);
+
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256i bits = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+        const __m256i sign = _mm256_and_si256(bits, sign_mask);
+        const __m256i f_bits = _mm256_and_si256(bits, abs_mask);
+
+        // Normal path: round-to-nearest-even.
+        const __m256i mant_odd = _mm256_and_si256(_mm256_srli_epi32(f_bits, 21), one);
+        const __m256i rounded = _mm256_add_epi32(_mm256_add_epi32(f_bits, norm_bias), mant_odd);
+        __m256i res = _mm256_srli_epi32(rounded, 21);
+
+        // Subnormal path (f_bits < 113 << 23).
+        const __m256i is_denorm = _mm256_cmpgt_epi32(denorm_thresh, f_bits);
+        if (_mm256_movemask_epi8(is_denorm) != 0) {
+            const __m256 sum = _mm256_add_ps(_mm256_castsi256_ps(f_bits),
+                                             _mm256_castsi256_ps(denorm_mask));
+            const __m256i denorm_res = _mm256_sub_epi32(_mm256_castps_si256(sum), denorm_mask);
+            res = _mm256_blendv_epi8(res, denorm_res, is_denorm);
+        }
+
+        // Overflow / Inf / NaN path (f_bits >= 143 << 23).
+        const __m256i is_ovf = _mm256_cmpgt_epi32(f_bits, fp8_max_m1);
+        if (_mm256_movemask_epi8(is_ovf) != 0) {
+            const __m256i is_nan = _mm256_cmpgt_epi32(f_bits, fp32_inf);
+            const __m256i ovf_res = _mm256_blendv_epi8(c_7c, c_7f, is_nan);
+            res = _mm256_blendv_epi8(res, ovf_res, is_ovf);
+        }
+
+        res = _mm256_or_si256(res, _mm256_srli_epi32(sign, 24));
+        const __m128i lo = _mm_shuffle_epi8(_mm256_castsi256_si128(res), pack_bytes);
+        const __m128i hi = _mm_shuffle_epi8(_mm256_extracti128_si256(res, 1), pack_bytes);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + i),
+                         _mm_unpacklo_epi32(lo, hi));
+    }
+    for (; i < n; ++i) {
+        dst[i] = fp8e5m2_from_fp32_value(src[i]);
+    }
+}
+
 #endif // __x86_64__
+
+template <typename Fp8T>
+inline const float* fp8_to_f32_lut() {
+    static const std::array<float, 256> lut = []() {
+        std::array<float, 256> t{};
+        for (int i = 0; i < 256; ++i) {
+            t[static_cast<size_t>(i)] =
+                static_cast<float>(Fp8T::from_bits(static_cast<uint8_t>(i)));
+        }
+        return t;
+    }();
+    return lut.data();
+}
 
 template <typename dst_t, typename src_t>
 void cast_contiguous(dst_t* dst, const src_t* src, int64_t len) {
+    if constexpr (std::is_same_v<dst_t, float> &&
+                  (std::is_same_v<src_t, Float8_e4m3fn> ||
+                   std::is_same_v<src_t, Float8_e5m2> ||
+                   std::is_same_v<src_t, Float8_e4m3fnuz> ||
+                   std::is_same_v<src_t, Float8_e5m2fnuz>)) {
+        const float* lut = fp8_to_f32_lut<src_t>();
+        const auto* bytes = reinterpret_cast<const uint8_t*>(src);
+        int64_t i = 0;
+        for (; i + 4 <= len; i += 4) {
+            dst[i + 0] = lut[bytes[i + 0]];
+            dst[i + 1] = lut[bytes[i + 1]];
+            dst[i + 2] = lut[bytes[i + 2]];
+            dst[i + 3] = lut[bytes[i + 3]];
+        }
+        for (; i < len; ++i) dst[i] = lut[bytes[i]];
+        return;
+    }
 #if defined(__x86_64__)
+    if constexpr (std::is_same_v<dst_t, Float8_e4m3fn> && std::is_same_v<src_t, float>) {
+        if (__builtin_cpu_supports("avx2")) {
+            f32_to_fp8e4m3fn_avx2(src, &dst->x, len);
+            return;
+        }
+    } else if constexpr (std::is_same_v<dst_t, Float8_e5m2> && std::is_same_v<src_t, float>) {
+        if (__builtin_cpu_supports("avx2")) {
+            f32_to_fp8e5m2_avx2(src, &dst->x, len);
+            return;
+        }
+    }
     if constexpr (std::is_same_v<dst_t, Half> && std::is_same_v<src_t, float>) {
         if (cpu_has_f16c()) { f32_to_f16_simd(src, &dst->x, len); return; }
     } else if constexpr (std::is_same_v<dst_t, float> && std::is_same_v<src_t, Half>) {

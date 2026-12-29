@@ -3,11 +3,30 @@
 #include "Dispatcher.h"
 #include "DType.h"
 #include "Exception.h"
+#include "Float8_e4m3fn.h"
+#include "Float8_e4m3fnuz.h"
+#include "Float8_e5m2.h"
+#include "Float8_e5m2fnuz.h"
+#include "Parallel.h"
 #include "Tensor.h"
 
+#include <array>
+#include <climits>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <vector>
+
+#ifdef USE_MKL
+#include <mkl.h>
+#elif defined(USE_BLAS)
+#if defined(__APPLE__)
+#include <Accelerate/Accelerate.h>
+#else
+#include <cblas.h>
+#endif
+#endif
 
 namespace tensorplay {
 namespace cpu {
@@ -95,6 +114,91 @@ void check_scaled_mm_cpu_args(
         "_scaled_mm: all tensors must reside on CPU");
 }
 
+template <typename Fp8T>
+const float* build_fp8_lut() {
+    static const std::array<float, 256> lut = []() {
+        std::array<float, 256> t{};
+        for (int i = 0; i < 256; ++i) {
+            t[static_cast<size_t>(i)] =
+                static_cast<float>(Fp8T::from_bits(static_cast<uint8_t>(i)));
+        }
+        return t;
+    }();
+    return lut.data();
+}
+
+const float* fp8_lut_for_dtype(DType dt) {
+    switch (dt) {
+        case DType::Float8_e4m3fn:
+            return build_fp8_lut<Float8_e4m3fn>();
+        case DType::Float8_e5m2:
+            return build_fp8_lut<Float8_e5m2>();
+        case DType::Float8_e4m3fnuz:
+            return build_fp8_lut<Float8_e4m3fnuz>();
+        case DType::Float8_e5m2fnuz:
+            return build_fp8_lut<Float8_e5m2fnuz>();
+        default:
+            return nullptr;
+    }
+}
+
+inline void dequant_fp8_linear(const uint8_t* src, float* dst, int64_t n,
+                               const float* lut) {
+    auto run_range = [&](int64_t begin, int64_t end) {
+        int64_t i = begin;
+        for (; i + 4 <= end; i += 4) {
+            dst[i + 0] = lut[src[i + 0]];
+            dst[i + 1] = lut[src[i + 1]];
+            dst[i + 2] = lut[src[i + 2]];
+            dst[i + 3] = lut[src[i + 3]];
+        }
+        for (; i < end; ++i) {
+            dst[i] = lut[src[i]];
+        }
+    };
+    if (n >= 65536) {
+        parallel::parallel_for(0, n, 16384, run_range);
+    } else {
+        run_range(0, n);
+    }
+}
+
+// Dequantizes a 2-D float8 matrix into `buf` without transposing column-major
+// views; sets `out_trans` and `out_ld` for row-major BLAS consumption.
+void dequant_fp8_2d(const Tensor& mat, std::vector<float>& buf,
+                    bool& out_trans, int& out_ld) {
+    const int64_t R = mat.size(0);
+    const int64_t C = mat.size(1);
+    const int64_t total = R * C;
+    const int64_t s0 = mat.stride(0);
+    const int64_t s1 = mat.stride(1);
+    const float* lut = fp8_lut_for_dtype(mat.dtype());
+    const auto* src = reinterpret_cast<const uint8_t*>(mat.data_ptr());
+    buf.resize(static_cast<size_t>(total));
+    float* dst = buf.data();
+
+    if (s1 == 1 && (s0 == C || R == 1)) {
+        dequant_fp8_linear(src, dst, total, lut);
+        out_trans = false;
+        out_ld = static_cast<int>(C);
+    } else if (s0 == 1 && (s1 == R || C == 1)) {
+        // Storage is contiguous (C, R) row-major, i.e., transpose of (R, C).
+        dequant_fp8_linear(src, dst, total, lut);
+        out_trans = true;
+        out_ld = static_cast<int>(R);
+    } else {
+        for (int64_t r = 0; r < R; ++r) {
+            const uint8_t* row_src = src + r * s0;
+            float* row_dst = dst + r * C;
+            for (int64_t c = 0; c < C; ++c) {
+                row_dst[c] = lut[row_src[c * s1]];
+            }
+        }
+        out_trans = false;
+        out_ld = static_cast<int>(C);
+    }
+}
+
 }  // namespace
 
 Tensor& _scaled_mm_out_cpu(
@@ -125,6 +229,113 @@ Tensor& _scaled_mm_out_cpu(
         }
         return out;
     }
+
+#if defined(USE_MKL) || defined(USE_BLAS)
+    if (fp8_lut_for_dtype(self.dtype()) != nullptr &&
+        fp8_lut_for_dtype(mat2.dtype()) != nullptr &&
+        M <= INT_MAX && N <= INT_MAX && K <= INT_MAX) {
+        static thread_local std::vector<float> buf_a;
+        static thread_local std::vector<float> buf_b;
+        static thread_local std::vector<float> buf_c;
+
+        bool trans_a = false;
+        bool trans_b = false;
+        int ld_a = 0;
+        int ld_b = 0;
+        dequant_fp8_2d(self, buf_a, trans_a, ld_a);
+        dequant_fp8_2d(mat2, buf_b, trans_b, ld_b);
+
+        float alpha = 1.0f;
+        if (mode == ScalingMode::TensorWise) {
+            const float sa = scale_a.item<float>();
+            const float sb = scale_b.item<float>();
+            const float prod = sa * sb;
+            if (std::isfinite(prod) &&
+                (prod != 0.0f || sa == 0.0f || sb == 0.0f)) {
+                alpha = prod;
+            } else {
+                for (float& v : buf_a) v *= sa;
+                for (float& v : buf_b) v *= sb;
+            }
+        }
+
+        const bool direct_out =
+            (out.dtype() == DType::Float32 && out.is_contiguous());
+        float* c_ptr = nullptr;
+        if (direct_out) {
+            c_ptr = out.data_ptr<float>();
+        } else {
+            buf_c.resize(static_cast<size_t>(M * N));
+            c_ptr = buf_c.data();
+        }
+
+        cblas_sgemm(
+            CblasRowMajor,
+            trans_a ? CblasTrans : CblasNoTrans,
+            trans_b ? CblasTrans : CblasNoTrans,
+            static_cast<int>(M),
+            static_cast<int>(N),
+            static_cast<int>(K),
+            alpha,
+            buf_a.data(),
+            ld_a,
+            buf_b.data(),
+            ld_b,
+            0.0f,
+            c_ptr,
+            static_cast<int>(N));
+
+        if (mode == ScalingMode::RowWise) {
+            Tensor sa_c = scale_a.is_contiguous() ? scale_a : scale_a.contiguous();
+            Tensor sb_c = scale_b.is_contiguous() ? scale_b : scale_b.contiguous();
+            const float* sa_p = sa_c.data_ptr<float>();
+            const float* sb_p = sb_c.data_ptr<float>();
+            auto scale_rows = [&](int64_t r_begin, int64_t r_end) {
+                for (int64_t i = r_begin; i < r_end; ++i) {
+                    const float sai = sa_p[i];
+                    float* row = c_ptr + i * N;
+                    for (int64_t j = 0; j < N; ++j) {
+                        row[j] *= sai * sb_p[j];
+                    }
+                }
+            };
+            if (M * N >= 65536) {
+                parallel::parallel_for(0, M, std::max<int64_t>(1, 16384 / N), scale_rows);
+            } else {
+                scale_rows(0, M);
+            }
+        }
+
+        if (bias.has_value()) {
+            Tensor b_f = (bias->dtype() == DType::Float32 && bias->is_contiguous())
+                             ? *bias
+                             : bias->to(DType::Float32).contiguous();
+            const float* bp = b_f.data_ptr<float>();
+            for (int64_t i = 0; i < M; ++i) {
+                float* row = c_ptr + i * N;
+                for (int64_t j = 0; j < N; ++j) {
+                    row[j] += bp[j];
+                }
+            }
+        }
+
+        if (isFloat8Type(out.dtype()) && scale_result.has_value()) {
+            const float sr = scale_result->item<float>();
+            const int64_t total = M * N;
+            for (int64_t i = 0; i < total; ++i) {
+                c_ptr[i] *= sr;
+            }
+        }
+
+        if (!direct_out) {
+            Tensor acc = Tensor::empty({M, N}, DType::Float32, out.device());
+            std::memcpy(acc.data_ptr<float>(), c_ptr,
+                        static_cast<size_t>(M * N) * sizeof(float));
+            out.copy_(acc);
+        }
+        return out;
+    }
+#endif
 
     Tensor fp32_a = self.contiguous().to(DType::Float32);
     Tensor fp32_b = mat2.contiguous().to(DType::Float32);
@@ -159,7 +370,10 @@ Tensor _scaled_mm_cpu(
     std::optional<DType> out_dtype,
     bool use_fast_accum) {
     const DType resolved_out_dtype = out_dtype.value_or(self.dtype());
-    Tensor out = Tensor::empty({0}, resolved_out_dtype, self.device());
+    Tensor out = (self.dim() == 2 && mat2.dim() == 2)
+                     ? Tensor::empty({self.size(0), mat2.size(1)},
+                                     resolved_out_dtype, self.device())
+                     : Tensor::empty({0}, resolved_out_dtype, self.device());
     return _scaled_mm_out_cpu(
         self, mat2, scale_a, scale_b, bias, scale_result, out_dtype,
         use_fast_accum, out);

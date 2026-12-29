@@ -1924,11 +1924,10 @@ std::tuple<Tensor, Tensor> sdpa_fused_forward_cuda(
   // put the heads second for it.  Writing either result in the batched order
   // would leave the kernel reading a row at one stride and writing it at
   // another, which fills the buffer with plausible numbers in the wrong slots.
-  // Preserve sequence-major layout (B, Tq, Hq, D).transpose(1, 2) when query
-  // arrived in that layout (standard Transformer QKV projection), so the
-  // downstream attn.transpose(1, 2).contiguous().view(B, S, D) is zero-copy.
-  const bool seq_major_out =
-      !packed && Tq > 1 && q4.stride(1) == D && q4.stride(2) >= Hq * D;
+  // Use sequence-major layout (B, Tq, Hq, D).transpose(1, 2) for 4-D batched
+  // runs with Tq > 1 so downstream attn.transpose(1, 2).reshape(B, Tq, Hq * D)
+  // is zero-copy even when query arrived head-major (e.g., from RoPE cat).
+  const bool seq_major_out = !packed && Tq > 1;
   Tensor out = seq_major_out
       ? Tensor::empty({B, Tq, Hq, D}, q.dtype(), q.device()).transpose(1, 2)
       : Tensor::empty(
@@ -3549,6 +3548,72 @@ struct FlashBwdPackedLayout {
   int64_t max_k;
 };
 
+template <typename T>
+__global__ void gqa_fold_dk_dv_vec4_kernel(
+    const T* __restrict__ dk_in,
+    const T* __restrict__ dv_in,
+    T* __restrict__ dk_out,
+    T* __restrict__ dv_out,
+    int64_t B,
+    int64_t Hkv,
+    int64_t group,
+    int64_t lk,
+    int64_t d,
+    int64_t dk_out_b_stride,
+    int64_t dk_out_h_stride,
+    int64_t dk_out_t_stride,
+    int64_t dv_out_b_stride,
+    int64_t dv_out_h_stride,
+    int64_t dv_out_t_stride) {
+  const int64_t d4 = d >> 2;
+  const int64_t total4 = B * Hkv * lk * d4;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total4) return;
+
+  const int64_t j4 = idx % d4;
+  int64_t rem = idx / d4;
+  const int64_t t = rem % lk;
+  rem /= lk;
+  const int64_t hkv = rem % Hkv;
+  const int64_t b = rem / Hkv;
+
+  const int64_t j = j4 << 2;
+  const int64_t in_head_stride = lk * d;
+  const int64_t in_base = ((b * Hkv + hkv) * group * lk + t) * d + j;
+
+  float k0 = 0.f, k1 = 0.f, k2 = 0.f, k3 = 0.f;
+  float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
+  for (int64_t g = 0; g < group; ++g) {
+    const int64_t off = in_base + g * in_head_stride;
+    const uint2 kpack = *reinterpret_cast<const uint2*>(dk_in + off);
+    const uint2 vpack = *reinterpret_cast<const uint2*>(dv_in + off);
+    const T* kp = reinterpret_cast<const T*>(&kpack);
+    const T* vp = reinterpret_cast<const T*>(&vpack);
+    k0 += to_float<T>(kp[0]);
+    k1 += to_float<T>(kp[1]);
+    k2 += to_float<T>(kp[2]);
+    k3 += to_float<T>(kp[3]);
+    v0 += to_float<T>(vp[0]);
+    v1 += to_float<T>(vp[1]);
+    v2 += to_float<T>(vp[2]);
+    v3 += to_float<T>(vp[3]);
+  }
+
+  T ko[4] = {from_float<T>(k0), from_float<T>(k1),
+             from_float<T>(k2), from_float<T>(k3)};
+  T vo[4] = {from_float<T>(v0), from_float<T>(v1),
+             from_float<T>(v2), from_float<T>(v3)};
+  const int64_t k_out_off =
+      b * dk_out_b_stride + hkv * dk_out_h_stride + t * dk_out_t_stride + j;
+  const int64_t v_out_off =
+      b * dv_out_b_stride + hkv * dv_out_h_stride + t * dv_out_t_stride + j;
+  *reinterpret_cast<uint2*>(dk_out + k_out_off) =
+      *reinterpret_cast<const uint2*>(ko);
+  *reinterpret_cast<uint2*>(dv_out + v_out_off) =
+      *reinterpret_cast<const uint2*>(vo);
+}
+
 std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute(
     const Tensor& grad_output, const Tensor& query, const Tensor& key,
     const Tensor& value, const Tensor& output, const Tensor& logsumexp,
@@ -3787,6 +3852,44 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_flash_backward_cute(
           tpx::ops::view(d_k, {total_k, Hkv, group, d}), {2}, false);
       d_v_out = tpx::ops::sum(
           tpx::ops::view(d_v, {total_k, Hkv, group, d}), {2}, false);
+    } else if ((d & 3) == 0 && d_k.is_contiguous() && d_v.is_contiguous() &&
+               (query.dtype() == DType::Float16 ||
+                query.dtype() == DType::BFloat16)) {
+      const bool k_out_seq_major =
+          lk > 1 && k.stride(1) == d && k.stride(2) >= Hkv * d;
+      const bool v_out_seq_major =
+          lk > 1 && v.stride(1) == d && v.stride(2) >= Hkv * d;
+      d_k_out = k_out_seq_major
+          ? Tensor::empty({B, lk, Hkv, d}, query.dtype(), query.device()).transpose(1, 2)
+          : Tensor::empty({B, Hkv, lk, d}, query.dtype(), query.device());
+      d_v_out = v_out_seq_major
+          ? Tensor::empty({B, lk, Hkv, d}, query.dtype(), query.device()).transpose(1, 2)
+          : Tensor::empty({B, Hkv, lk, d}, query.dtype(), query.device());
+      const int64_t total4 = B * Hkv * lk * (d >> 2);
+      if (total4 > 0) {
+        constexpr int kThreads = 256;
+        const int blocks = static_cast<int>((total4 + kThreads - 1) / kThreads);
+        if (query.dtype() == DType::BFloat16) {
+          gqa_fold_dk_dv_vec4_kernel<tensorplay::BFloat16><<<blocks, kThreads, 0, stream>>>(
+              d_k.data_ptr<tensorplay::BFloat16>(),
+              d_v.data_ptr<tensorplay::BFloat16>(),
+              d_k_out.data_ptr<tensorplay::BFloat16>(),
+              d_v_out.data_ptr<tensorplay::BFloat16>(),
+              B, Hkv, group, lk, d,
+              d_k_out.stride(0), d_k_out.stride(1), d_k_out.stride(2),
+              d_v_out.stride(0), d_v_out.stride(1), d_v_out.stride(2));
+        } else {
+          gqa_fold_dk_dv_vec4_kernel<tensorplay::Half><<<blocks, kThreads, 0, stream>>>(
+              d_k.data_ptr<tensorplay::Half>(),
+              d_v.data_ptr<tensorplay::Half>(),
+              d_k_out.data_ptr<tensorplay::Half>(),
+              d_v_out.data_ptr<tensorplay::Half>(),
+              B, Hkv, group, lk, d,
+              d_k_out.stride(0), d_k_out.stride(1), d_k_out.stride(2),
+              d_v_out.stride(0), d_v_out.stride(1), d_v_out.stride(2));
+        }
+        TP_CUDA_CHECK(cudaGetLastError());
+      }
     } else {
       d_k_out = composite::attention::fold_heads(d_k, Hkv);
       d_v_out = composite::attention::fold_heads(d_v, Hkv);

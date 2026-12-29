@@ -1492,11 +1492,87 @@ Tensor select_backward_kernel_cuda(const Tensor& grad_output, const Tensor& self
     return grad_input;
 }
 
+namespace {
+
+template <typename ElemT>
+__global__ void slice_backward_lastdim_kernel(
+    const ElemT* __restrict__ grad_out,
+    ElemT* __restrict__ out,
+    int64_t rows,
+    int64_t out_cols,
+    int64_t start,
+    int64_t end) {
+    const int64_t total = rows * out_cols;
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int64_t r = idx / out_cols;
+    const int64_t c = idx - r * out_cols;
+    const int64_t slice_len = end - start;
+    if (c >= start && c < end) {
+        out[idx] = grad_out[r * slice_len + (c - start)];
+    } else {
+        out[idx] = ElemT{0};
+    }
+}
+
+}  // namespace
+
 Tensor slice_backward_kernel_cuda(const Tensor& grad_output, const Tensor& self,
                                   int64_t dim, std::optional<int64_t> start,
                                   std::optional<int64_t> end, int64_t step) {
     if (self.is_sparse()) {
         TP_THROW(RuntimeError, "slice(): gradient w.r.t. sparse COO tensors is not supported");
+    }
+    const int64_t ndim = self.dim();
+    int64_t norm_dim = dim < 0 ? dim + ndim : dim;
+    if (step == 1 && ndim > 0 && norm_dim == ndim - 1 &&
+        grad_output.is_contiguous() && grad_output.device() == self.device()) {
+        const int64_t dim_size = self.size(norm_dim);
+        int64_t s = start.value_or(0);
+        int64_t e = end.value_or(dim_size);
+        if (s < 0) s += dim_size;
+        if (e < 0) e += dim_size;
+        if (s < 0) s = 0;
+        if (s > dim_size) s = dim_size;
+        if (e < s) e = s;
+        if (e > dim_size) e = dim_size;
+
+        const size_t esz = grad_output.itemsize();
+        const int64_t total = self.numel();
+        const int64_t rows = dim_size > 0 ? total / dim_size : 0;
+        if (total > 0 && rows * (e - s) == grad_output.numel() &&
+            (esz == 1 || esz == 2 || esz == 4 || esz == 8)) {
+            Tensor out = Tensor::empty(
+                static_cast<std::vector<int64_t>>(self.shape()),
+                grad_output.dtype(), grad_output.device());
+            constexpr int kThreads = 256;
+            const int blocks = static_cast<int>((total + kThreads - 1) / kThreads);
+            const auto stream = getCurrentCUDAStream().stream();
+            if (esz == 2) {
+                slice_backward_lastdim_kernel<uint16_t><<<blocks, kThreads, 0, stream>>>(
+                    reinterpret_cast<const uint16_t*>(grad_output.data_ptr()),
+                    reinterpret_cast<uint16_t*>(out.data_ptr()),
+                    rows, dim_size, s, e);
+            } else if (esz == 4) {
+                slice_backward_lastdim_kernel<uint32_t><<<blocks, kThreads, 0, stream>>>(
+                    reinterpret_cast<const uint32_t*>(grad_output.data_ptr()),
+                    reinterpret_cast<uint32_t*>(out.data_ptr()),
+                    rows, dim_size, s, e);
+            } else if (esz == 8) {
+                slice_backward_lastdim_kernel<uint64_t><<<blocks, kThreads, 0, stream>>>(
+                    reinterpret_cast<const uint64_t*>(grad_output.data_ptr()),
+                    reinterpret_cast<uint64_t*>(out.data_ptr()),
+                    rows, dim_size, s, e);
+            } else {
+                slice_backward_lastdim_kernel<uint8_t><<<blocks, kThreads, 0, stream>>>(
+                    reinterpret_cast<const uint8_t*>(grad_output.data_ptr()),
+                    reinterpret_cast<uint8_t*>(out.data_ptr()),
+                    rows, dim_size, s, e);
+            }
+            checkCuda(cudaGetLastError(), "slice_backward: lastdim");
+            return out;
+        }
     }
     Tensor out(self.shape(), grad_output.dtype(), grad_output.device());
     out.zero_();

@@ -65,6 +65,17 @@ struct PtrEntry {
 };
 thread_local std::unordered_map<const void*, PtrEntry> t_ptr_cached_casts;
 
+struct ActivationMruEntry {
+    const TensorImpl* key = nullptr;
+    weak_intrusive_ptr<TensorImpl> source;
+    Tensor casted;
+    uint32_t version = 0;
+    DType to_type = DType::Undefined;
+    DeviceType device_type = DeviceType::CPU;
+    bool grad_enabled = false;
+};
+thread_local ActivationMruEntry t_activation_mru;
+
 constexpr size_t kCacheSoftLimit = 4096;
 
 void prune_expired(std::unordered_map<TensorImpl*, CacheEntry>& cache) {
@@ -121,6 +132,7 @@ void set_autocast_cache_enabled(bool enabled) {
 void clear_cache() {
     t_cached_casts.clear();
     t_ptr_cached_casts.clear();
+    t_activation_mru = ActivationMruEntry{};
 }
 
 Tensor cache_lookup(const TensorImpl* key) {
@@ -175,6 +187,34 @@ void cache_store_ptr(const void* key, const Tensor& probe, const Tensor& casted)
     cache.insert_or_assign(
         key, PtrEntry{casted, probe.unsafeGetTensorImpl()->version(),
                       static_cast<std::vector<int64_t>>(probe.shape())});
+}
+
+Tensor cache_lookup_activation(const TensorImpl* key, DType to_type,
+                               DeviceType device_type, bool grad_enabled) {
+    if (t_activation_mru.key == nullptr || t_activation_mru.key != key) {
+        return Tensor();
+    }
+    if (t_activation_mru.source.expired() ||
+        t_activation_mru.version != key->version() ||
+        t_activation_mru.to_type != to_type ||
+        t_activation_mru.device_type != device_type ||
+        t_activation_mru.grad_enabled != grad_enabled) {
+        t_activation_mru = ActivationMruEntry{};
+        return Tensor();
+    }
+    return t_activation_mru.casted;
+}
+
+void cache_store_activation(TensorImpl* key, const Tensor& source,
+                            DType to_type, DeviceType device_type,
+                            bool grad_enabled, const Tensor& casted) {
+    t_activation_mru.key = key;
+    t_activation_mru.source = weak_intrusive_ptr<TensorImpl>(source.impl());
+    t_activation_mru.casted = casted;
+    t_activation_mru.version = source.unsafeGetTensorImpl()->version();
+    t_activation_mru.to_type = to_type;
+    t_activation_mru.device_type = device_type;
+    t_activation_mru.grad_enabled = grad_enabled;
 }
 
 } // namespace autocast

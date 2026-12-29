@@ -159,5 +159,16 @@ P10_API Tensor cache_lookup_ptr(const void* key, const Tensor& probe);
 P10_API void cache_store_ptr(const void* key, const Tensor& probe,
                              const Tensor& casted);
 
+// Single-slot thread-local MRU cache for non-leaf activations reused across
+// adjacent autocast consumers (e.g. Q/K/V or gate/up projections on the same
+// normalized tensor).  Holding at most one entry keeps peak memory bounded
+// under activation checkpointing and is cleared on autocast exit.
+P10_API Tensor cache_lookup_activation(const TensorImpl* key, DType to_type,
+                                       DeviceType device_type,
+                                       bool grad_enabled);
+P10_API void cache_store_activation(TensorImpl* key, const Tensor& source,
+                                    DType to_type, DeviceType device_type,
+                                    bool grad_enabled, const Tensor& casted);
+
 } // namespace autocast
 } // namespace tensorplay

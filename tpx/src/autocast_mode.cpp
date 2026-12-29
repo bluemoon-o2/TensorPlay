@@ -62,6 +62,24 @@ Tensor cached_cast(DType to_type, const Tensor& arg, DeviceType device_type) {
             Tensor casted_arg = tpx::to(arg, to_type);
             cache_store(arg.unsafeGetTensorImpl().get(), arg, casted_arg);
             return casted_arg;
+        } else if (device_type == DeviceType::CUDA &&
+                   to_type == get_lower_precision_fp_from_device_type(device_type) &&
+                   arg.dtype() == DType::Float32 &&
+                   arg.device().is_cuda() &&
+                   !arg.is_sparse() &&
+                   is_autocast_cache_enabled()) {
+            const bool grad_active =
+                tpx::GradMode::is_enabled() && !tpx::InferenceMode::is_enabled();
+            Tensor hit = cache_lookup_activation(
+                arg.unsafeGetTensorImpl().get(), to_type, device_type, grad_active);
+            if (hit.defined()) {
+                return hit;
+            }
+            Tensor casted_arg = tpx::to(arg, to_type);
+            cache_store_activation(
+                arg.unsafeGetTensorImpl().get(), arg, to_type, device_type,
+                grad_active, casted_arg);
+            return casted_arg;
         } else {
             return tpx::to(arg, to_type);
         }
