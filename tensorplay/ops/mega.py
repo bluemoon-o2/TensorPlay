@@ -117,6 +117,11 @@ __all__ = [
 # Maps op_name -> {backend_name: (priority, fn)}
 _REGISTRY: dict[str, dict[str, tuple[int, Callable[..., Any]]]] = {}
 _REGISTRY_LOCK = threading.RLock()
+# Fast lookup cache: (op_name, normalized_backend) -> resolved callable.
+# Cleared whenever register_mega_op or unregister_mega_op mutates _REGISTRY.
+_DISPATCH_CACHE: dict[tuple[str, str], Callable[..., Any]] = {}
+_CUDA_VENDOR_PROBE: tuple[bool, bool] | None = None
+_NF4_CODEBOOK_CACHE: dict[tuple[str, Any], Tensor] = {}
 
 
 def _normalize_backend(backend: Any) -> str:
@@ -148,24 +153,30 @@ def _privateuse1_name() -> str:
     return ""
 
 
-def _is_metax_cuda_active() -> bool:
+def _probe_cuda_vendor() -> tuple[bool, bool]:
+    global _CUDA_VENDOR_PROBE
+    cached = _CUDA_VENDOR_PROBE
+    if cached is not None:
+        return cached
     if not tp.cuda.is_available():
-        return False
+        _CUDA_VENDOR_PROBE = (False, False)
+        return _CUDA_VENDOR_PROBE
     try:
         name = str(tp.cuda.get_device_name(0)).lower()
-        return any(tok in name for tok in ("metax", "mx", "c500", "c550", "mars"))
+        is_metax = any(tok in name for tok in ("metax", "mx", "c500", "c550", "mars"))
+        is_corex = any(tok in name for tok in ("iluvatar", "corex", "bi-v", "mr-v", "tianshu"))
+        _CUDA_VENDOR_PROBE = (is_metax, is_corex)
     except Exception:
-        return False
+        _CUDA_VENDOR_PROBE = (False, False)
+    return _CUDA_VENDOR_PROBE
+
+
+def _is_metax_cuda_active() -> bool:
+    return _probe_cuda_vendor()[0]
 
 
 def _is_corex_cuda_active() -> bool:
-    if not tp.cuda.is_available():
-        return False
-    try:
-        name = str(tp.cuda.get_device_name(0)).lower()
-        return any(tok in name for tok in ("iluvatar", "corex", "bi-v", "mr-v", "tianshu"))
-    except Exception:
-        return False
+    return _probe_cuda_vendor()[1]
 
 
 def detect_backend(device: Any = None, *, tensor: Any = None) -> str:
@@ -255,6 +266,7 @@ def register_mega_op(
                 if priority < existing[0]:
                     return impl
             bucket[backend_key] = (int(priority), impl)
+            _DISPATCH_CACHE.clear()
         return impl
 
     if fn is None:
@@ -274,6 +286,7 @@ def unregister_mega_op(op_name: str, backend: str) -> bool:
         if bucket is None or backend_key not in bucket:
             return False
         del bucket[backend_key]
+        _DISPATCH_CACHE.clear()
         return True
 
 
@@ -284,8 +297,22 @@ def resolve_mega_op(
     tensor: Any = None,
 ) -> Callable[..., Any]:
     """Resolve the active callable for ``op_name`` on ``backend`` or ``tensor``."""
+    # Lock-free hot path for tensor-driven dispatch on canonical backends.
+    if backend is None and tensor is not None:
+        dev = getattr(tensor, "device", None)
+        if dev is not None:
+            dev_type = dev.type
+            if dev_type != "privateuseone":
+                cached = _DISPATCH_CACHE.get((op_name, dev_type))
+                if cached is not None:
+                    return cached
+
     op_key = op_name.strip()
     resolved_backend = detect_backend(backend, tensor=tensor)
+    cache_key = (op_key, resolved_backend)
+    cached = _DISPATCH_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     candidates = _candidate_backends_for(resolved_backend)
     with _REGISTRY_LOCK:
         bucket = _REGISTRY.get(op_key)
@@ -294,6 +321,7 @@ def resolve_mega_op(
         for cand in candidates:
             entry = bucket.get(cand)
             if entry is not None:
+                _DISPATCH_CACHE[cache_key] = entry[1]
                 return entry[1]
     raise LookupError(
         f"No implementation registered for mega op {op_key!r} "
@@ -370,6 +398,8 @@ def _default_paged_attention(
     attn_scale = (1.0 / math.sqrt(head_dim)) if scale is None else float(scale)
 
     # Fast native varlen/paged CUDA route when shapes & options fit.
+    win_l, win_r = int(window_size[0]), int(window_size[1])
+    eff_window = (win_l, 0) if causal else (win_l, win_r)
     if (
         q4.device.type == "cuda"
         and softcap == 0.0
@@ -390,7 +420,7 @@ def _default_paged_attention(
                 q_len,
                 int(block_table.shape[1]) * block_size,
                 scale=attn_scale,
-                window_size=window_size,
+                window_size=eff_window,
                 enable_gqa=(num_heads != num_kv_heads),
                 seqused_k=seqused_k.to(tp.int32),
                 block_table=block_table.to(tp.int32),
@@ -403,9 +433,11 @@ def _default_paged_attention(
     # Portable block-gather reference path (CPU, MPS, Vulkan, PrivateUse1).
     flat_k = key_cache.reshape(-1, num_kv_heads, head_dim)
     flat_v = value_cache.reshape(-1, num_kv_heads, v_dim)
-    seq_lens = [int(seqused_k[b].item()) for b in range(batch)]
+    seq_lens = [int(v) for v in seqused_k.tolist()]
     outputs: list[Tensor] = []
-    repeat_factor = num_heads // num_kv_heads if num_heads % num_kv_heads == 0 else 1
+    use_gqa = num_heads != num_kv_heads and (num_heads % num_kv_heads == 0)
+    offsets = tp.arange(block_size, device=q4.device, dtype=tp.int64)
+    fast_sdpa = softcap == 0.0 and window_size == (-1, -1) and (not causal or q_len == 1)
 
     for b in range(batch):
         kv_len = seq_lens[b]
@@ -414,20 +446,20 @@ def _default_paged_attention(
             continue
         n_blocks = (kv_len + block_size - 1) // block_size
         blocks = block_table[b, :n_blocks].long()
-        offsets = tp.arange(block_size, device=q4.device, dtype=tp.int64)
         slots = (blocks.unsqueeze(1) * block_size + offsets.unsqueeze(0)).reshape(-1)[:kv_len]
         kb = flat_k[slots].transpose(0, 1).unsqueeze(0)  # [1, H_kv, kv_len, D]
         vb = flat_v[slots].transpose(0, 1).unsqueeze(0)  # [1, H_kv, kv_len, V]
-        if repeat_factor > 1:
-            kb = kb.repeat_interleave(repeat_factor, dim=1)
-            vb = vb.repeat_interleave(repeat_factor, dim=1)
         qb = q4[b : b + 1]  # [1, H, Q, D]
 
-        if softcap == 0.0 and window_size == (-1, -1) and (not causal or q_len == 1):
+        if fast_sdpa:
             ob = F.scaled_dot_product_attention(
-                qb, kb, vb, scale=attn_scale, is_causal=False
+                qb, kb, vb, scale=attn_scale, is_causal=False, enable_gqa=use_gqa
             )
         else:
+            if use_gqa:
+                rep = num_heads // num_kv_heads
+                kb = kb.repeat_interleave(rep, dim=1)
+                vb = vb.repeat_interleave(rep, dim=1)
             scores = tp.matmul(qb.float(), kb.float().transpose(-2, -1)) * attn_scale
             if softcap > 0.0:
                 scores = tp.tanh(scores / softcap) * softcap
@@ -436,7 +468,6 @@ def _default_paged_attention(
             mask = tp.zeros((q_len, kv_len), dtype=tp.bool, device=q4.device)
             if causal:
                 mask = mask | (k_pos > q_pos)
-            win_l, win_r = window_size
             if win_l >= 0:
                 mask = mask | ((q_pos - k_pos) > win_l)
             if win_r >= 0:
@@ -445,7 +476,7 @@ def _default_paged_attention(
                 scores = scores.masked_fill(mask.unsqueeze(0).unsqueeze(0), float("-inf"))
             probs = F.softmax(scores, dim=-1).to(vb.dtype)
             ob = tp.matmul(probs, vb)
-        outputs.append(ob.to(q4.dtype))
+        outputs.append(ob if ob.dtype == q4.dtype else ob.to(q4.dtype))
 
     result = tp.cat(outputs, dim=0)
     return result.squeeze(2) if squeeze_q else result
@@ -469,7 +500,10 @@ def _default_varlen_flash_attn(
     return_aux: Any = None,
 ) -> Any:
     """Variable-length packed attention with native CUDA and portable fallback."""
-    if query.device.type == "cuda" and (causal or window_size != (-1, -1)):
+    win_l, win_r = int(window_size[0]), int(window_size[1])
+    # In varlen_attn, causal masking is encoded by right window == 0.
+    eff_window = (win_l, 0) if causal else (win_l, win_r)
+    if query.device.type == "cuda":
         try:
             from tensorplay.nn.attention.varlen import varlen_attn
 
@@ -483,7 +517,7 @@ def _default_varlen_flash_attn(
                 max_seqlen_k,
                 return_aux=return_aux,
                 scale=scale,
-                window_size=window_size,
+                window_size=eff_window,
                 enable_gqa=enable_gqa,
                 seqused_k=seqused_k,
                 block_table=block_table,
@@ -492,33 +526,56 @@ def _default_varlen_flash_attn(
             pass
 
     # Portable per-sequence SDPA path for packed [total_tokens, H, D] inputs.
-    batch = int(cu_seqlens_q.shape[0]) - 1
-    cu_q_list = [int(cu_seqlens_q[i].item()) for i in range(batch + 1)]
-    cu_k_src = cu_seqlens_k if cu_seqlens_k is not None else cu_seqlens_q
-    cu_k_list = [int(cu_k_src[i].item()) for i in range(batch + 1)]
+    cu_q_list = [int(v) for v in cu_seqlens_q.tolist()]
+    batch = len(cu_q_list) - 1
+    if cu_seqlens_k is not None:
+        cu_k_list = [int(v) for v in cu_seqlens_k.tolist()]
+    else:
+        cu_k_list = cu_q_list
+    seq_k_list = [int(v) for v in seqused_k.tolist()] if seqused_k is not None else None
     num_heads = int(query.shape[1])
     num_kv_heads = int(key.shape[1])
-    repeat_factor = num_heads // num_kv_heads if num_heads != num_kv_heads else 1
+    use_gqa = num_heads != num_kv_heads and (num_heads % num_kv_heads == 0)
     head_dim = int(query.shape[2])
     attn_scale = (1.0 / math.sqrt(head_dim)) if scale is None else float(scale)
+    has_window = win_l >= 0 or (not causal and win_r >= 0)
 
     parts: list[Tensor] = []
     for b in range(batch):
         qs, qe = cu_q_list[b], cu_q_list[b + 1]
         ks, ke = cu_k_list[b], cu_k_list[b + 1]
-        if seqused_k is not None:
-            ke = ks + int(seqused_k[b].item())
-        if qe <= qs:
+        if seq_k_list is not None:
+            ke = ks + seq_k_list[b]
+        q_len = qe - qs
+        k_len = ke - ks
+        if q_len <= 0:
             continue
         qb = query[qs:qe].transpose(0, 1).unsqueeze(0)
         kb = key[ks:ke].transpose(0, 1).unsqueeze(0)
         vb = value[ks:ke].transpose(0, 1).unsqueeze(0)
-        if repeat_factor > 1:
-            kb = kb.repeat_interleave(repeat_factor, dim=1)
-            vb = vb.repeat_interleave(repeat_factor, dim=1)
-        ob = F.scaled_dot_product_attention(
-            qb, kb, vb, scale=attn_scale, is_causal=causal and (qe - qs == ke - ks)
-        )
+        if not has_window and (not causal or q_len == k_len):
+            ob = F.scaled_dot_product_attention(
+                qb, kb, vb, scale=attn_scale, is_causal=causal, enable_gqa=use_gqa
+            )
+        else:
+            if use_gqa:
+                rep = num_heads // num_kv_heads
+                kb = kb.repeat_interleave(rep, dim=1)
+                vb = vb.repeat_interleave(rep, dim=1)
+            scores = tp.matmul(qb.float(), kb.float().transpose(-2, -1)) * attn_scale
+            q_pos = tp.arange(k_len - q_len, k_len, device=query.device).unsqueeze(1)
+            k_pos = tp.arange(k_len, device=query.device).unsqueeze(0)
+            mask = tp.zeros((q_len, k_len), dtype=tp.bool, device=query.device)
+            if causal:
+                mask = mask | (k_pos > q_pos)
+            if win_l >= 0:
+                mask = mask | ((q_pos - k_pos) > win_l)
+            if win_r >= 0:
+                mask = mask | ((k_pos - q_pos) > win_r)
+            if bool(mask.any().item()):
+                scores = scores.masked_fill(mask.unsqueeze(0).unsqueeze(0), float("-inf"))
+            probs = F.softmax(scores, dim=-1).to(vb.dtype)
+            ob = tp.matmul(probs, vb).to(query.dtype)
         parts.append(ob.squeeze(0).transpose(0, 1))
     if not parts:
         return tp.zeros_like(query)
@@ -576,6 +633,69 @@ def _apply_rotary_portable(
     return tp.cat((x1 * c_half - x2 * s_half, x2 * c_half + x1 * s_half), dim=-1)
 
 
+_NATIVE_ROPE_DTYPES = (tp.float32, tp.float64, tp.float16, tp.bfloat16)
+
+
+def _prepare_neox_cos_sin(
+    query: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    position_offset: int,
+) -> tuple[Tensor, Tensor] | None:
+    """Prepare ``[B, S, D//2]`` tables for native ``_fused_rope_neox``."""
+    if query.dim() != 4 or query.dtype not in _NATIVE_ROPE_DTYPES:
+        return None
+    if query.device.type not in ("cuda", "cpu"):
+        return None
+    batch, _heads, seq_len, head_dim = query.shape
+    if head_dim == 0 or (head_dim & 1) != 0:
+        return None
+    half = head_dim // 2
+    if cos.device != query.device or sin.device != query.device:
+        return None
+    if cos.dtype != sin.dtype or cos.dtype not in _NATIVE_ROPE_DTYPES:
+        return None
+    if cos.dtype != query.dtype and not (
+        query.dtype in (tp.float16, tp.bfloat16) and cos.dtype == tp.float32
+    ):
+        return None
+
+    c, s = cos, sin
+    if c.dim() == 4 and c.shape[1] == 1:
+        c = c.squeeze(1)
+        s = s.squeeze(1)
+    if c.dim() == 2:
+        if c.shape[0] < position_offset + seq_len:
+            return None
+        c = c[position_offset : position_offset + seq_len]
+        s = s[position_offset : position_offset + seq_len]
+        if c.shape[-1] == head_dim:
+            c = c[:, :half]
+            s = s[:, :half]
+        elif c.shape[-1] != half:
+            return None
+        c = c.unsqueeze(0).expand(batch, seq_len, half)
+        s = s.unsqueeze(0).expand(batch, seq_len, half)
+        return c, s
+    if c.dim() == 3:
+        if c.shape[1] < position_offset + seq_len:
+            return None
+        c = c[:, position_offset : position_offset + seq_len]
+        s = s[:, position_offset : position_offset + seq_len]
+        if c.shape[-1] == head_dim:
+            c = c[..., :half]
+            s = s[..., :half]
+        elif c.shape[-1] != half:
+            return None
+        if c.shape[0] == 1 and batch > 1:
+            c = c.expand(batch, seq_len, half)
+            s = s.expand(batch, seq_len, half)
+        elif c.shape[0] != batch:
+            return None
+        return c, s
+    return None
+
+
 def _default_fused_rope(
     query: Tensor,
     key: Tensor,
@@ -585,15 +705,42 @@ def _default_fused_rope(
     position_offset: int = 0,
     interleaved: bool = False,
 ) -> tuple[Tensor, Tensor]:
-    if not interleaved:
+    if interleaved:
+        # Native tp.fused_rope rotates interleaved (even, odd) coordinate pairs.
         try:
             return tp.fused_rope(query, key, cos, sin, position_offset)
         except Exception:
             pass
+    else:
+        # Native _fused_rope_neox rotates split-half (first half, second half)
+        # coordinates on CUDA and CPU.
+        if (
+            query.dim() == 4
+            and key.dim() == 4
+            and query.shape[0] == key.shape[0]
+            and query.shape[2] == key.shape[2]
+            and query.shape[3] == key.shape[3]
+            and query.dtype == key.dtype
+            and query.device == key.device
+        ):
+            prepared = _prepare_neox_cos_sin(query, cos, sin, position_offset)
+            if prepared is not None:
+                c3, s3 = prepared
+                try:
+                    return (
+                        tp._C._fused_rope_neox(query, c3, s3),
+                        tp._C._fused_rope_neox(key, c3, s3),
+                    )
+                except Exception:
+                    pass
     if position_offset != 0 and cos.dim() >= 2:
         seq_len = int(query.shape[2]) if query.dim() == 4 else int(query.shape[1])
-        cos = cos[position_offset : position_offset + seq_len]
-        sin = sin[position_offset : position_offset + seq_len]
+        if cos.dim() == 2:
+            cos = cos[position_offset : position_offset + seq_len]
+            sin = sin[position_offset : position_offset + seq_len]
+        elif cos.dim() == 3:
+            cos = cos[:, position_offset : position_offset + seq_len]
+            sin = sin[:, position_offset : position_offset + seq_len]
     return (
         _apply_rotary_portable(query, cos, sin, interleaved=interleaved),
         _apply_rotary_portable(key, cos, sin, interleaved=interleaved),
@@ -673,6 +820,22 @@ def _default_w4a16_mm(
     return out
 
 
+def _expand_fp8_scale_portable(mat: Tensor, scale: Tensor) -> Tensor:
+    s = scale if scale.dtype == tp.float32 else scale.to(tp.float32)
+    if s.numel() == 1:
+        return s
+    if s.dim() == 2 and mat.dim() == 2:
+        d0, d1 = int(mat.shape[0]), int(mat.shape[1])
+        s0, s1 = int(s.shape[0]), int(s.shape[1])
+        if s0 not in (1, d0):
+            blk0 = (d0 + s0 - 1) // s0
+            s = s.repeat_interleave(blk0, dim=0)[:d0]
+        if s1 not in (1, d1):
+            blk1 = (d1 + s1 - 1) // s1
+            s = s.repeat_interleave(blk1, dim=1)[:, :d1]
+    return s
+
+
 def _default_fp8_mm(
     x: Tensor,
     weight: Tensor,
@@ -697,12 +860,14 @@ def _default_fp8_mm(
             )
         except Exception:
             pass
-    a = x.to(tp.float32) * scale_a.to(tp.float32)
-    b = weight.to(tp.float32) * scale_b.to(tp.float32)
+    sa = _expand_fp8_scale_portable(x, scale_a)
+    sb = _expand_fp8_scale_portable(weight, scale_b)
+    a = x.to(tp.float32) * sa
+    b = weight.to(tp.float32) * sb
     out = tp.matmul(a, b)
     if bias is not None:
         out = out + bias.to(tp.float32)
-    return out.to(target_dtype)
+    return out if out.dtype == target_dtype else out.to(target_dtype)
 
 
 def _default_fused_ce(
@@ -717,27 +882,29 @@ def _default_fused_ce(
     label_smoothing: float = 0.0,
 ) -> Tensor:
     if linear_weight is not None:
-        try:
-            return F.linear_cross_entropy(
-                input_or_logits,
-                linear_weight,
-                target,
-                linear_bias=linear_bias,
-                weight=weight,
-                reduction=reduction,
-                ignore_index=ignore_index,
-                label_smoothing=label_smoothing,
-            )
-        except Exception:
-            logits = F.linear(input_or_logits, linear_weight, linear_bias)
-            return F.cross_entropy(
-                logits,
-                target,
-                weight=weight,
-                ignore_index=ignore_index,
-                reduction=reduction,
-                label_smoothing=label_smoothing,
-            )
+        if input_or_logits.device.type != "cpu":
+            try:
+                return F.linear_cross_entropy(
+                    input_or_logits,
+                    linear_weight,
+                    target,
+                    linear_bias=linear_bias,
+                    weight=weight,
+                    reduction=reduction,
+                    ignore_index=ignore_index,
+                    label_smoothing=label_smoothing,
+                )
+            except Exception:
+                pass
+        logits = F.linear(input_or_logits, linear_weight, linear_bias)
+        return F.cross_entropy(
+            logits,
+            target,
+            weight=weight,
+            ignore_index=ignore_index,
+            reduction=reduction,
+            label_smoothing=label_smoothing,
+        )
     return F.cross_entropy(
         input_or_logits,
         target,
@@ -770,7 +937,15 @@ def _default_fused_adamw(
         return
     max_list = max_exp_avg_sqs if max_exp_avg_sqs is not None else []
     if params[0].device.type == "cuda":
+        # Device-resident state_steps are incremented by the caller before
+        # invoking _fused_adamw_; host-resident steps are incremented inside
+        # the CUDA host-step kernel itself.
+        host_cuda_steps = bool(state_steps) and state_steps[0].device.type == "cpu"
+        incremented = False
         try:
+            if not host_cuda_steps:
+                tp._foreach_add_(state_steps, 1)
+                incremented = True
             tp._fused_adamw_(
                 params,
                 grads,
@@ -788,9 +963,12 @@ def _default_fused_adamw(
                 grad_scale,
                 found_inf,
             )
+            if incremented and found_inf is not None:
+                tp._foreach_sub_(state_steps, [found_inf] * len(state_steps))
             return
         except Exception:
-            pass
+            if incremented:
+                tp._foreach_sub_(state_steps, 1)
 
     if found_inf is not None and bool(found_inf.item() != 0):
         return
@@ -967,7 +1145,14 @@ def _default_dequantize_nf4(
 
     packed = state["packed"].reshape(rows, n_blocks, block // 2)
     codes = tp.stack(((packed >> 4), (packed & 15)), dim=-1).reshape(rows, n_blocks, block).long()
-    cb = codebook if codebook is not None else tp.tensor(NF4_CODEBOOK, dtype=work_dtype, device=device)
+    if codebook is not None:
+        cb = codebook
+    else:
+        cb_key = (str(device), work_dtype)
+        cb = _NF4_CODEBOOK_CACHE.get(cb_key)
+        if cb is None:
+            cb = tp.tensor(NF4_CODEBOOK, dtype=work_dtype, device=device)
+            _NF4_CODEBOOK_CACHE[cb_key] = cb
     values = F.embedding(codes, cb.unsqueeze(-1)).squeeze(-1)
     dense = (values * absmax.unsqueeze(-1)).reshape(rows, columns)
     return dense if dtype is None or dense.dtype == dtype else dense.to(dtype)
