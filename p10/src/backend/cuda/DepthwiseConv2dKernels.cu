@@ -67,10 +67,9 @@ template <> struct DepthwiseMath<tensorplay::Half> { using type = float; };
 template <> struct DepthwiseMath<tensorplay::BFloat16> { using type = float; };
 
 constexpr int kDepthwiseThreads = 256;
-constexpr int kDepthwiseWarpSize = 32;
+constexpr int kDepthwiseWarpSize = TP_WARP_SIZE;
 // Lanes of the hardware wave the block covers: the 256-thread block fills
-// whole waves on either width, so the sync mask names every lane and the
-// 32-thread reduction rows keep their own width.
+// whole waves on either width (wave32 on CUDA, wave64 on DCU/ROCm).
 constexpr unsigned long long kDepthwiseWaveMask = 0xffffffffffffffffull;
 // The filter gradient keeps one accumulator per tap in registers, so callers
 // with a wider filter fall back to the general grouped path.
@@ -97,14 +96,16 @@ bool depthwise_channels_last_4d(const Tensor& t) {
 // registers.  A window that leaves the input takes the guarded route, where
 // each site tests its own taps; a group whose sites are strided or dilated
 // also takes it, as the covered positions are then not contiguous.
-template <int KS, int VEC, typename T, typename M>
+// KH and KW may be specialized independently (e.g. KH=1, KW=4 for depthwise
+// 1-D causal convolutions lowered through conv2d).
+template <int KH, int KW, int VEC, typename T, typename M>
 __global__ void depthwise_conv2d_forward_kernel(
     int W, int H, int OW, int OH, int channels, int multiplier, int R, int S,
     int sh, int sw, int ph, int pw, int dh, int dw,
     const T* __restrict__ input, const T* __restrict__ weight,
     const T* __restrict__ bias, T* __restrict__ output) {
-    const int kh = (KS != 0) ? KS : R;
-    const int kw = (KS != 0) ? KS : S;
+    const int kh = (KH != 0) ? KH : R;
+    const int kw = (KW != 0) ? KW : S;
     const int taps = kh * kw;
     const int out_channel = blockIdx.y;
     const int in_channel = out_channel / multiplier;
@@ -145,38 +146,51 @@ __global__ void depthwise_conv2d_forward_kernel(
             if (hi < 0 || hi >= H) continue;
             const T* xrow = x + hi * W;
             const int base = ow0 - pw;
-            if (KS != 0 && unit_step && base >= 0 &&
-                base + VEC + (KS - 2) < W) {
-                M xv[VEC + KS];
+            if constexpr (KW != 0) {
+                if (unit_step && base >= 0 && base + VEC + (KW - 2) < W) {
+                    M xv[VEC + KW];
 #pragma unroll
-                for (int t = 0; t < VEC + KS - 1; ++t) {
-                    xv[t] = static_cast<M>(xrow[base + t]);
-                }
-#pragma unroll
-                for (int j = 0; j < VEC; ++j) {
-#pragma unroll
-                    for (int s = 0; s < KS; ++s) {
-                        acc[j] += wreg[r * KS + s] * xv[j + s];
+                    for (int t = 0; t < VEC + KW - 1; ++t) {
+                        xv[t] = static_cast<M>(xrow[base + t]);
                     }
-                }
-            } else if (KS != 0 && unit_step) {
-                // The group's window runs past one or both ends of the row,
-                // which is the common case when the plane is as wide as the
-                // filter.  Reading the whole window once with the outside
-                // positions taken as zero still visits each row element a
-                // fixed number of times; the per-site route below would read
-                // every tap of every site from memory instead.
-                M xv[VEC + KS];
 #pragma unroll
-                for (int t = 0; t < VEC + KS - 1; ++t) {
-                    const int i = base + t;
-                    xv[t] = (i >= 0 && i < W) ? static_cast<M>(xrow[i]) : M(0);
-                }
+                    for (int j = 0; j < VEC; ++j) {
 #pragma unroll
-                for (int j = 0; j < VEC; ++j) {
+                        for (int s = 0; s < KW; ++s) {
+                            acc[j] += wreg[r * KW + s] * xv[j + s];
+                        }
+                    }
+                } else if (unit_step) {
+                    // The group's window runs past one or both ends of the row,
+                    // which is the common case when the plane is as wide as the
+                    // filter.  Reading the whole window once with the outside
+                    // positions taken as zero still visits each row element a
+                    // fixed number of times; the per-site route below would read
+                    // every tap of every site from memory instead.
+                    M xv[VEC + KW];
 #pragma unroll
-                    for (int s = 0; s < KS; ++s) {
-                        acc[j] += wreg[r * KS + s] * xv[j + s];
+                    for (int t = 0; t < VEC + KW - 1; ++t) {
+                        const int i = base + t;
+                        xv[t] = (i >= 0 && i < W) ? static_cast<M>(xrow[i]) : M(0);
+                    }
+#pragma unroll
+                    for (int j = 0; j < VEC; ++j) {
+#pragma unroll
+                        for (int s = 0; s < KW; ++s) {
+                            acc[j] += wreg[r * KW + s] * xv[j + s];
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < VEC; ++j) {
+                        const int ow = ow0 + j;
+                        if (ow >= OW) continue;
+#pragma unroll
+                        for (int s = 0; s < KW; ++s) {
+                            const int wi = (ow * sw + s * dw) - pw;
+                            if (wi < 0 || wi >= W) continue;
+                            acc[j] += wreg[r * KW + s] * static_cast<M>(xrow[wi]);
+                        }
                     }
                 }
             } else {
@@ -184,7 +198,6 @@ __global__ void depthwise_conv2d_forward_kernel(
                 for (int j = 0; j < VEC; ++j) {
                     const int ow = ow0 + j;
                     if (ow >= OW) continue;
-#pragma unroll
                     for (int s = 0; s < kw; ++s) {
                         const int wi = (ow * sw + s * dw) - pw;
                         if (wi < 0 || wi >= W) continue;
@@ -201,19 +214,68 @@ __global__ void depthwise_conv2d_forward_kernel(
     }
 }
 
+// Tiny-spatial depthwise forward (e.g. autoregressive decode conv1d with
+// OH=1, OW=1..8 across thousands of channels).  Maps one thread per output
+// element across (N, K, OH, OW) so every lane of a wave64/warp32 stays busy
+// instead of launching one block per channel with nearly all lanes idle.
+template <int KH, int KW, typename T, typename M>
+__global__ void depthwise_conv2d_forward_small_spatial_kernel(
+    int N, int W, int H, int OW, int OH, int channels, int multiplier,
+    int R, int S, int sh, int sw, int ph, int pw, int dh, int dw,
+    const T* __restrict__ input, const T* __restrict__ weight,
+    const T* __restrict__ bias, T* __restrict__ output) {
+    const int kh = (KH != 0) ? KH : R;
+    const int kw = (KW != 0) ? KW : S;
+    const int taps = kh * kw;
+    const int in_plane = H * W;
+    const int out_plane = OH * OW;
+    const int out_channels = channels * multiplier;
+    const int64_t total = static_cast<int64_t>(N) * out_channels * out_plane;
+
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const int p = static_cast<int>(idx % out_plane);
+        const int64_t nc = idx / out_plane;
+        const int out_channel = static_cast<int>(nc % out_channels);
+        const int n = static_cast<int>(nc / out_channels);
+        const int in_channel = out_channel / multiplier;
+        const int oh = p / OW;
+        const int ow = p - oh * OW;
+
+        const T* x = input +
+            (static_cast<int64_t>(n) * channels + in_channel) * in_plane;
+        const T* w = weight + static_cast<int64_t>(out_channel) * taps;
+        M acc = bias ? static_cast<M>(bias[out_channel]) : M(0);
+#pragma unroll
+        for (int r = 0; r < kh; ++r) {
+            const int hi = oh * sh + r * dh - ph;
+            if (hi < 0 || hi >= H) continue;
+            const T* xrow = x + hi * W;
+#pragma unroll
+            for (int s = 0; s < kw; ++s) {
+                const int wi = ow * sw + s * dw - pw;
+                if (wi < 0 || wi >= W) continue;
+                acc += static_cast<M>(w[r * kw + s]) * static_cast<M>(xrow[wi]);
+            }
+        }
+        output[idx] = static_cast<T>(acc);
+    }
+}
+
 // One thread per input site.  A site accumulates every filter tap whose
 // placement lands on it: the tap row r reads output row
 // (h + pad - r * dilation) / stride, and only when that quotient is exact.
 // The grid walks one batch item per y index, and x covers that item's sites
 // in the order the result is stored (channel innermost or outermost).
-template <int KS, int STRIDE, bool CHANNEL_MAJOR, typename T, typename M>
+template <int KH, int KW, int STRIDE, bool CHANNEL_MAJOR, typename T, typename M>
 __global__ void depthwise_conv2d_grad_input_kernel(
     int W, int H, int OW, int OH, int R, int S, int channels, int multiplier,
     int sh, int sw, int ph, int pw, int dh, int dw,
     const T* __restrict__ grad_output, const T* __restrict__ weight,
     T* __restrict__ grad_input) {
-    const int kh = (KS != 0) ? KS : R;
-    const int kw = (KS != 0) ? KS : S;
+    const int kh = (KH != 0) ? KH : R;
+    const int kw = (KW != 0) ? KW : S;
     const int stride_h = (STRIDE != 0) ? STRIDE : sh;
     const int stride_w = (STRIDE != 0) ? STRIDE : sw;
 
@@ -281,14 +343,14 @@ __global__ void depthwise_conv2d_grad_input_kernel(
 // of once per tap, and the accumulators are reduced over the block at the
 // end.  The tap count is a template parameter so the accumulators stay in
 // registers.
-template <int KS, typename T, typename M>
+template <int KH, int KW, typename T, typename M>
 __global__ void depthwise_conv2d_grad_weight_kernel(
     int batch, int channels, int multiplier, int H, int W, int OH, int OW,
     int R, int S, int sh, int sw, int ph, int pw, int dh, int dw,
     const T* __restrict__ grad_output, const T* __restrict__ input,
     T* __restrict__ grad_weight) {
-    const int kh = (KS != 0) ? KS : R;
-    const int kw = (KS != 0) ? KS : S;
+    const int kh = (KH != 0) ? KH : R;
+    const int kw = (KW != 0) ? KW : S;
     const int taps = kh * kw;
     const int out_channel = blockIdx.x;
     const int in_channel = out_channel / multiplier;
@@ -338,7 +400,7 @@ __global__ void depthwise_conv2d_grad_weight_kernel(
         }
     }
 
-    __shared__ M warp_sums[8 * kMaxDepthwiseTaps];
+    __shared__ M warp_sums[(kDepthwiseThreads / kDepthwiseWarpSize) * kMaxDepthwiseTaps];
     if (lane == 0) {
 #pragma unroll
         for (int t = 0; t < taps; ++t) {
@@ -346,12 +408,12 @@ __global__ void depthwise_conv2d_grad_weight_kernel(
         }
     }
     __syncthreads();
-    if (threadIdx.x < taps) {
+    for (int t = threadIdx.x; t < taps; t += blockDim.x) {
         M total = M(0);
         for (int w = 0; w < warps; ++w) {
-            total += warp_sums[w * taps + threadIdx.x];
+            total += warp_sums[w * taps + t];
         }
-        grad_weight[tap_base + threadIdx.x] = static_cast<T>(total);
+        grad_weight[tap_base + t] = static_cast<T>(total);
     }
 }
 
@@ -441,22 +503,80 @@ Tensor conv2d_depthwise_forward_cuda(
                           bias.dtype() == input.dtype() &&
                           bias.is_contiguous();
 
+    // Tiny spatial planes (e.g. decode-step 1D causal conv with OH=1, OW<=8)
+    // fill full waves across channels instead of launching one nearly-empty
+    // block per channel.
+    if (OH * OW <= 8) {
+        const int64_t total = N * K * OH * OW;
+        const int blocks = depthwise_blocks(total, kDepthwiseThreads);
+        auto launch_small = [&](auto kh_ic, auto kw_ic) {
+            constexpr int KH = decltype(kh_ic)::value;
+            constexpr int KW = decltype(kw_ic)::value;
+            switch (input.dtype()) {
+                case DType::Float32:
+                    depthwise_conv2d_forward_small_spatial_kernel<KH, KW, float, float>
+                        <<<blocks, kDepthwiseThreads, 0, stream>>>(
+                            static_cast<int>(N), w_extent, h_extent, ow, oh,
+                            channels, mult, rr, ss, sh, sw, ph, pw, dh, dw,
+                            input.data_ptr<float>(), weight.data_ptr<float>(),
+                            has_bias ? bias.data_ptr<float>() : nullptr,
+                            output.data_ptr<float>());
+                    break;
+                case DType::Float16:
+                    depthwise_conv2d_forward_small_spatial_kernel<KH, KW, tensorplay::Half, float>
+                        <<<blocks, kDepthwiseThreads, 0, stream>>>(
+                            static_cast<int>(N), w_extent, h_extent, ow, oh,
+                            channels, mult, rr, ss, sh, sw, ph, pw, dh, dw,
+                            input.data_ptr<tensorplay::Half>(),
+                            weight.data_ptr<tensorplay::Half>(),
+                            has_bias ? bias.data_ptr<tensorplay::Half>() : nullptr,
+                            output.data_ptr<tensorplay::Half>());
+                    break;
+                case DType::BFloat16:
+                    depthwise_conv2d_forward_small_spatial_kernel<KH, KW, tensorplay::BFloat16, float>
+                        <<<blocks, kDepthwiseThreads, 0, stream>>>(
+                            static_cast<int>(N), w_extent, h_extent, ow, oh,
+                            channels, mult, rr, ss, sh, sw, ph, pw, dh, dw,
+                            input.data_ptr<tensorplay::BFloat16>(),
+                            weight.data_ptr<tensorplay::BFloat16>(),
+                            has_bias ? bias.data_ptr<tensorplay::BFloat16>() : nullptr,
+                            output.data_ptr<tensorplay::BFloat16>());
+                    break;
+                default:
+                    TP_THROW(NotImplementedError, "depthwise conv2d forward");
+            }
+        };
+        if (rr == 1 && ss == 4) {
+            launch_small(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{});
+        } else if (rr == 3 && ss == 3) {
+            launch_small(std::integral_constant<int, 3>{}, std::integral_constant<int, 3>{});
+        } else {
+            launch_small(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+        }
+        return output;
+    }
+
+    const bool is_specialized =
+        (rr == 7 && ss == 7) || (rr == 5 && ss == 5) ||
+        (rr == 3 && ss == 3) || (rr == 1 && ss == 1) ||
+        (rr == 1 && (ss == 3 || ss == 4 || ss == 5 || ss == 7));
     // Columns per thread: a group spans one row of the input, so the widest
-    // group that still gives every channel a full warp of groups wins.  Small
+    // group that still gives every channel a full wave of groups wins.  Small
     // planes keep a narrower group and a smaller block instead.
-    const int vec = ow >= 14 ? 7 : (ow >= 4 ? 4 : 2);
+    const int vec = is_specialized ? (ow >= 14 ? 7 : (ow >= 4 ? 4 : 2)) : 1;
     const int group_count = oh * ((ow + vec - 1) / vec);
     const int threads = group_count >= 256 ? 256
-                        : (group_count >= 128 ? 128 : 32);
+                        : (group_count >= 128 ? 128 : kDepthwiseWarpSize);
     const dim3 grid(static_cast<unsigned>((group_count + threads - 1) / threads),
                     static_cast<unsigned>(K), static_cast<unsigned>(N));
 
-    auto launch = [&](auto taps, auto vec_ic) {
-        constexpr int KS = decltype(taps)::value;
+    auto launch = [&](auto kh_ic, auto kw_ic, auto vec_ic) {
+        constexpr int KH = decltype(kh_ic)::value;
+        constexpr int KW = decltype(kw_ic)::value;
         constexpr int VEC = decltype(vec_ic)::value;
         switch (input.dtype()) {
             case DType::Float32:
-                depthwise_conv2d_forward_kernel<KS, VEC, float, float>
+                depthwise_conv2d_forward_kernel<KH, KW, VEC, float, float>
                     <<<grid, threads, 0, stream>>>(
                         w_extent, h_extent, ow, oh, channels, mult, rr, ss,
                         sh, sw, ph, pw, dh, dw, input.data_ptr<float>(),
@@ -465,7 +585,7 @@ Tensor conv2d_depthwise_forward_cuda(
                         output.data_ptr<float>());
                 break;
             case DType::Float16:
-                depthwise_conv2d_forward_kernel<KS, VEC, tensorplay::Half, float>
+                depthwise_conv2d_forward_kernel<KH, KW, VEC, tensorplay::Half, float>
                     <<<grid, threads, 0, stream>>>(
                         w_extent, h_extent, ow, oh, channels, mult, rr, ss,
                         sh, sw, ph, pw, dh, dw, input.data_ptr<tensorplay::Half>(),
@@ -474,7 +594,7 @@ Tensor conv2d_depthwise_forward_cuda(
                         output.data_ptr<tensorplay::Half>());
                 break;
             case DType::BFloat16:
-                depthwise_conv2d_forward_kernel<KS, VEC, tensorplay::BFloat16,
+                depthwise_conv2d_forward_kernel<KH, KW, VEC, tensorplay::BFloat16,
                                                 float>
                     <<<grid, threads, 0, stream>>>(
                         w_extent, h_extent, ow, oh, channels, mult, rr, ss,
@@ -493,27 +613,40 @@ Tensor conv2d_depthwise_forward_cuda(
     // The tap count is a template parameter: the tap loop unrolls and the
     // accumulators stay in registers.  Filter sizes the models do not use
     // read it at run time instead.
-    auto pick_vec = [&](auto taps) {
-        constexpr int KS = decltype(taps)::value;
+    auto pick_vec = [&](auto kh_ic, auto kw_ic) {
+        constexpr int KH = decltype(kh_ic)::value;
+        constexpr int KW = decltype(kw_ic)::value;
         if (vec == 7) {
-            launch(std::integral_constant<int, KS>{}, std::integral_constant<int, 7>{});
+            launch(std::integral_constant<int, KH>{}, std::integral_constant<int, KW>{},
+                   std::integral_constant<int, 7>{});
         } else if (vec == 4) {
-            launch(std::integral_constant<int, KS>{}, std::integral_constant<int, 4>{});
+            launch(std::integral_constant<int, KH>{}, std::integral_constant<int, KW>{},
+                   std::integral_constant<int, 4>{});
         } else {
-            launch(std::integral_constant<int, KS>{}, std::integral_constant<int, 2>{});
+            launch(std::integral_constant<int, KH>{}, std::integral_constant<int, KW>{},
+                   std::integral_constant<int, 2>{});
         }
     };
 
     if (rr == 7 && ss == 7) {
-        pick_vec(std::integral_constant<int, 7>{});
+        pick_vec(std::integral_constant<int, 7>{}, std::integral_constant<int, 7>{});
     } else if (rr == 5 && ss == 5) {
-        pick_vec(std::integral_constant<int, 5>{});
+        pick_vec(std::integral_constant<int, 5>{}, std::integral_constant<int, 5>{});
     } else if (rr == 3 && ss == 3) {
-        pick_vec(std::integral_constant<int, 3>{});
+        pick_vec(std::integral_constant<int, 3>{}, std::integral_constant<int, 3>{});
     } else if (rr == 1 && ss == 1) {
-        pick_vec(std::integral_constant<int, 1>{});
+        pick_vec(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
+    } else if (rr == 1 && ss == 4) {
+        pick_vec(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{});
+    } else if (rr == 1 && ss == 3) {
+        pick_vec(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{});
+    } else if (rr == 1 && ss == 5) {
+        pick_vec(std::integral_constant<int, 1>{}, std::integral_constant<int, 5>{});
+    } else if (rr == 1 && ss == 7) {
+        pick_vec(std::integral_constant<int, 1>{}, std::integral_constant<int, 7>{});
     } else {
-        launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
+        launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{},
+               std::integral_constant<int, 1>{});
     }
     return output;
 }
@@ -580,13 +713,14 @@ Tensor conv2d_depthwise_grad_input_cuda(
 
     // The tap count and the stride are template parameters: the tap loop
     // unrolls, and a unit stride drops the divisibility test on every tap.
-    auto launch = [&](auto taps, auto step) {
-        constexpr int KS = decltype(taps)::value;
+    auto launch = [&](auto kh_ic, auto kw_ic, auto step) {
+        constexpr int KH = decltype(kh_ic)::value;
+        constexpr int KW = decltype(kw_ic)::value;
         constexpr int ST = decltype(step)::value;
         if (channel_major) {
             switch (input.dtype()) {
                 case DType::Float32:
-                    depthwise_conv2d_grad_input_kernel<KS, ST, true, float, float>
+                    depthwise_conv2d_grad_input_kernel<KH, KW, ST, true, float, float>
                         <<<grid, kDepthwiseThreads, 0, stream>>>(
                             w_extent, h_extent, ow, oh, rr, ss, channels, mult,
                             sh, sw, ph, pw, dh, dw, dy.data_ptr<float>(),
@@ -594,7 +728,7 @@ Tensor conv2d_depthwise_grad_input_cuda(
                             grad_input.data_ptr<float>());
                     break;
                 case DType::Float16:
-                    depthwise_conv2d_grad_input_kernel<KS, ST, true,
+                    depthwise_conv2d_grad_input_kernel<KH, KW, ST, true,
                                                        tensorplay::Half, float>
                         <<<grid, kDepthwiseThreads, 0, stream>>>(
                             w_extent, h_extent, ow, oh, rr, ss, channels, mult,
@@ -604,7 +738,7 @@ Tensor conv2d_depthwise_grad_input_cuda(
                             grad_input.data_ptr<tensorplay::Half>());
                     break;
                 case DType::BFloat16:
-                    depthwise_conv2d_grad_input_kernel<KS, ST, true,
+                    depthwise_conv2d_grad_input_kernel<KH, KW, ST, true,
                                                        tensorplay::BFloat16, float>
                         <<<grid, kDepthwiseThreads, 0, stream>>>(
                             w_extent, h_extent, ow, oh, rr, ss, channels, mult,
@@ -619,7 +753,7 @@ Tensor conv2d_depthwise_grad_input_cuda(
         } else {
             switch (input.dtype()) {
                 case DType::Float32:
-                    depthwise_conv2d_grad_input_kernel<KS, ST, false, float, float>
+                    depthwise_conv2d_grad_input_kernel<KH, KW, ST, false, float, float>
                         <<<grid, kDepthwiseThreads, 0, stream>>>(
                             w_extent, h_extent, ow, oh, rr, ss, channels, mult,
                             sh, sw, ph, pw, dh, dw, dy.data_ptr<float>(),
@@ -627,7 +761,7 @@ Tensor conv2d_depthwise_grad_input_cuda(
                             grad_input.data_ptr<float>());
                     break;
                 case DType::Float16:
-                    depthwise_conv2d_grad_input_kernel<KS, ST, false,
+                    depthwise_conv2d_grad_input_kernel<KH, KW, ST, false,
                                                        tensorplay::Half, float>
                         <<<grid, kDepthwiseThreads, 0, stream>>>(
                             w_extent, h_extent, ow, oh, rr, ss, channels, mult,
@@ -637,7 +771,7 @@ Tensor conv2d_depthwise_grad_input_cuda(
                             grad_input.data_ptr<tensorplay::Half>());
                     break;
                 case DType::BFloat16:
-                    depthwise_conv2d_grad_input_kernel<KS, ST, false,
+                    depthwise_conv2d_grad_input_kernel<KH, KW, ST, false,
                                                        tensorplay::BFloat16, float>
                         <<<grid, kDepthwiseThreads, 0, stream>>>(
                             w_extent, h_extent, ow, oh, rr, ss, channels, mult,
@@ -653,13 +787,20 @@ Tensor conv2d_depthwise_grad_input_cuda(
     };
 
     if (rr == 7 && ss == 7 && sh == 1 && sw == 1) {
-        launch(std::integral_constant<int, 7>{}, std::integral_constant<int, 1>{});
+        launch(std::integral_constant<int, 7>{}, std::integral_constant<int, 7>{},
+               std::integral_constant<int, 1>{});
     } else if (rr == 3 && ss == 3 && sh == 1 && sw == 1) {
-        launch(std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{});
+        launch(std::integral_constant<int, 3>{}, std::integral_constant<int, 3>{},
+               std::integral_constant<int, 1>{});
+    } else if (rr == 1 && ss == 4 && sh == 1 && sw == 1) {
+        launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{},
+               std::integral_constant<int, 1>{});
     } else if (sh == 1 && sw == 1) {
-        launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
+        launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{},
+               std::integral_constant<int, 1>{});
     } else {
-        launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+        launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{},
+               std::integral_constant<int, 0>{});
     }
     return grad_input;
 }
@@ -702,11 +843,12 @@ Tensor conv2d_depthwise_grad_weight_cuda(
     const int batch = static_cast<int>(N);
     const int rr = static_cast<int>(R), ss = static_cast<int>(S);
 
-    auto launch = [&](auto taps) {
-        constexpr int KS = decltype(taps)::value;
+    auto launch = [&](auto kh_ic, auto kw_ic) {
+        constexpr int KH = decltype(kh_ic)::value;
+        constexpr int KW = decltype(kw_ic)::value;
         switch (weight.dtype()) {
             case DType::Float32:
-                depthwise_conv2d_grad_weight_kernel<KS, float, float>
+                depthwise_conv2d_grad_weight_kernel<KH, KW, float, float>
                     <<<grid, threads, 0, stream>>>(
                         batch, channels, mult, h_extent, w_extent, oh, ow,
                         rr, ss, sh, sw, ph, pw, dh, dw,
@@ -714,7 +856,7 @@ Tensor conv2d_depthwise_grad_weight_cuda(
                         grad_weight.data_ptr<float>());
                 break;
             case DType::Float16:
-                depthwise_conv2d_grad_weight_kernel<KS, tensorplay::Half, float>
+                depthwise_conv2d_grad_weight_kernel<KH, KW, tensorplay::Half, float>
                     <<<grid, threads, 0, stream>>>(
                         batch, channels, mult, h_extent, w_extent, oh, ow,
                         rr, ss, sh, sw, ph, pw, dh, dw,
@@ -723,7 +865,7 @@ Tensor conv2d_depthwise_grad_weight_cuda(
                         grad_weight.data_ptr<tensorplay::Half>());
                 break;
             case DType::BFloat16:
-                depthwise_conv2d_grad_weight_kernel<KS, tensorplay::BFloat16,
+                depthwise_conv2d_grad_weight_kernel<KH, KW, tensorplay::BFloat16,
                                                     float>
                     <<<grid, threads, 0, stream>>>(
                         batch, channels, mult, h_extent, w_extent, oh, ow,
@@ -738,15 +880,17 @@ Tensor conv2d_depthwise_grad_weight_cuda(
     };
 
     if (rr == 7 && ss == 7) {
-        launch(std::integral_constant<int, 7>{});
+        launch(std::integral_constant<int, 7>{}, std::integral_constant<int, 7>{});
     } else if (rr == 5 && ss == 5) {
-        launch(std::integral_constant<int, 5>{});
+        launch(std::integral_constant<int, 5>{}, std::integral_constant<int, 5>{});
     } else if (rr == 3 && ss == 3) {
-        launch(std::integral_constant<int, 3>{});
+        launch(std::integral_constant<int, 3>{}, std::integral_constant<int, 3>{});
     } else if (rr == 1 && ss == 1) {
-        launch(std::integral_constant<int, 1>{});
+        launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
+    } else if (rr == 1 && ss == 4) {
+        launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{});
     } else {
-        launch(std::integral_constant<int, 0>{});
+        launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
     }
     return grad_weight;
 }

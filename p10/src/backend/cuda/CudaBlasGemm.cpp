@@ -1578,6 +1578,7 @@ void gemm_strided_batched_3d_window(const Tensor& self_3d, const Tensor& other_3
             static_cast<int>(batch_size)));
         return;
     }
+    const cudaDataType_t out_cuda_type = to_cublas_type(result_3d.dtype());
     CUBLAS_CHECK(cublasGemmStridedBatchedEx(
         CUDAContext::getCublasHandle(),
         trans_first, trans_second,
@@ -1586,7 +1587,7 @@ void gemm_strided_batched_3d_window(const Tensor& self_3d, const Tensor& other_3
         other_3d.data_ptr(), cuda_type, static_cast<int>(ld_other), stride_b,
         self_3d.data_ptr(), cuda_type, static_cast<int>(ld_self), stride_a,
         beta_ptr,
-        result_3d.data_ptr(), cuda_type, static_cast<int>(N), stride_c,
+        result_3d.data_ptr(), out_cuda_type, static_cast<int>(N), stride_c,
         static_cast<int>(batch_size), compute_type, algorithm));
 }
 

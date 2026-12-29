@@ -93,9 +93,10 @@ __global__ void scan_kernel(int64_t n_slices, int64_t d_size, int64_t inner,
 }
 
 template <typename T, typename Op, typename IndexT>
-__global__ void scan_outer_kernel(IndexT n_outer, IndexT d_size, IndexT inner,
-                                  const T* __restrict__ in,
-                                  T* __restrict__ out, T init_val, Op op) {
+__global__ void __launch_bounds__(512)
+scan_outer_kernel(IndexT n_outer, IndexT d_size, IndexT inner,
+                  const T* __restrict__ in,
+                  T* __restrict__ out, T init_val, Op op) {
     const IndexT outer_stride = static_cast<IndexT>(gridDim.x);
     const IndexT inner_stride = static_cast<IndexT>(gridDim.y) *
         static_cast<IndexT>(blockDim.x);
@@ -130,8 +131,9 @@ __device__ __forceinline__ AccT scan_combine(const Op& op, AccT lhs, AccT rhs) {
 }
 
 template <typename T, typename Op, int kThreadsX, int kThreadsY>
-__global__ void scan_short_rows_kernel(int64_t n_rows, int64_t d_size,
-                                        const T* in, T* out, T init_val, Op op) {
+__global__ void __launch_bounds__(kThreadsX * kThreadsY)
+scan_short_rows_kernel(int64_t n_rows, int64_t d_size,
+                       const T* in, T* out, T init_val, Op op) {
     static_assert(kThreadsX * kThreadsY == 512);
     using AccT = scan_accum_t<T>;
     alignas(sizeof(double)) extern __shared__ unsigned char raw[];
@@ -596,8 +598,9 @@ constexpr int scan_deterministic_block_threads() {
 }
 
 template <int BLOCK_THREADS, int ITEMS_PER_THREAD, bool nonzero, typename T>
-__global__ void scan_calc_block_sums(const T* d_in, T* agg, int64_t nelem,
-                                     int iters_per_cta) {
+__global__ void __launch_bounds__(BLOCK_THREADS)
+scan_calc_block_sums(const T* d_in, T* agg, int64_t nelem,
+                     int iters_per_cta) {
     using BlockLoad = cub::BlockLoad<
         T, BLOCK_THREADS, ITEMS_PER_THREAD, cub::BLOCK_LOAD_STRIPED>;
     using BlockReduce = cub::BlockReduce<T, BLOCK_THREADS>;
@@ -637,8 +640,9 @@ __global__ void scan_calc_block_sums(const T* d_in, T* agg, int64_t nelem,
 }
 
 template <int BLOCK_THREADS, int ITEMS_PER_THREAD, typename T>
-__global__ void scan_final_kernel(const T* d_in, T* d_out, T* agg,
-                                  int64_t nelem, int iters_per_cta) {
+__global__ void __launch_bounds__(BLOCK_THREADS)
+scan_final_kernel(const T* d_in, T* d_out, T* agg,
+                  int64_t nelem, int iters_per_cta) {
 const int64_t offset = static_cast<int64_t>(BLOCK_THREADS) *
         ITEMS_PER_THREAD * iters_per_cta * blockIdx.x;
     int64_t remaining = nelem - offset;
@@ -791,12 +795,12 @@ __global__ void scan_row_kernel(int64_t n_rows, int64_t d_size,
 
             AccT thread_prefix = local_total;
             for (unsigned offset = 1; offset < 32; offset <<= 1) {
-                const AccT other = __shfl_up_sync(mask, thread_prefix, offset);
+                const AccT other = __shfl_up_sync(mask, thread_prefix, offset, 32);
                 if (lane >= offset) {
                     thread_prefix = scan_combine<T>(op, other, thread_prefix);
                 }
             }
-            const AccT prior_thread_prefix = __shfl_up_sync(mask, thread_prefix, 1);
+            const AccT prior_thread_prefix = __shfl_up_sync(mask, thread_prefix, 1, 32);
             AccT before = lane == 0u ? identity : prior_thread_prefix;
             before = scan_combine<T>(op, carry, before);
 
@@ -810,16 +814,17 @@ __global__ void scan_row_kernel(int64_t n_rows, int64_t d_size,
                 }
             }
 
-            const AccT tile_total = __shfl_sync(mask, thread_prefix, 31);
+            const AccT tile_total = __shfl_sync(mask, thread_prefix, 31, 32);
             carry = scan_combine<T>(op, carry, tile_total);
         }
     }
 }
 
 template <typename T, typename Op, int kBlockThreads>
-__global__ void scan_single_row_block_kernel(int64_t n_rows, int64_t d_size,
-                                              const T* in, T* out,
-                                              T init_val, Op op) {
+__global__ void __launch_bounds__(kBlockThreads)
+scan_single_row_block_kernel(int64_t n_rows, int64_t d_size,
+                             const T* in, T* out,
+                             T init_val, Op op) {
     using AccT = scan_accum_t<T>;
     constexpr int kItemsPerThread = 2;
     alignas(sizeof(double)) extern __shared__ unsigned char raw[];
@@ -931,9 +936,10 @@ constexpr bool scan_shuffle_carries_v =
     std::is_arithmetic_v<AccT> && sizeof(AccT) <= 8;
 
 template <typename T, typename Op, int kBlockThreads, int kItemsPerThread>
-__global__ void scan_register_block_kernel(int64_t n_rows, int64_t d_size,
-                                            const T* in, T* out,
-                                            T init_val, Op op) {
+__global__ void __launch_bounds__(kBlockThreads)
+scan_register_block_kernel(int64_t n_rows, int64_t d_size,
+                           const T* in, T* out,
+                           T init_val, Op op) {
     using AccT = scan_accum_t<T>;
     if constexpr (!scan_shuffle_carries_v<AccT>) {
         scan_register_block_raking<T, Op, kBlockThreads, kItemsPerThread>(
@@ -989,10 +995,10 @@ __global__ void scan_register_block_kernel(int64_t n_rows, int64_t d_size,
                 AccT scanned = local_total;
                 #pragma unroll
                 for (int offset = 1; offset < 32; offset <<= 1) {
-                    const AccT other = __shfl_up_sync(kFullMask, scanned, offset);
+                    const AccT other = __shfl_up_sync(kFullMask, scanned, offset, 32);
                     if (lane >= offset) scanned = scan_combine<T>(op, other, scanned);
                 }
-                const AccT shifted = __shfl_up_sync(kFullMask, scanned, 1);
+                const AccT shifted = __shfl_up_sync(kFullMask, scanned, 1, 32);
                 const AccT within_warp = lane == 0 ? identity : shifted;
                 if (lane == 31) warp_totals[warp] = scanned;
                 __syncthreads();
@@ -1000,7 +1006,7 @@ __global__ void scan_register_block_kernel(int64_t n_rows, int64_t d_size,
                     AccT warp_scan = lane < kWarps ? warp_totals[lane] : identity;
                     #pragma unroll
                     for (int offset = 1; offset < 32; offset <<= 1) {
-                        const AccT other = __shfl_up_sync(kFullMask, warp_scan, offset);
+                        const AccT other = __shfl_up_sync(kFullMask, warp_scan, offset, 32);
                         if (lane >= offset) warp_scan = scan_combine<T>(op, other, warp_scan);
                     }
                     if (lane < kWarps) warp_totals[lane] = warp_scan;
@@ -1128,10 +1134,10 @@ struct ScanPacketTile {
         AccT scanned = local_total;
         #pragma unroll
         for (int offset = 1; offset < 32; offset <<= 1) {
-            const AccT other = __shfl_up_sync(kFullMask, scanned, offset);
+            const AccT other = __shfl_up_sync(kFullMask, scanned, offset, 32);
             if (lane >= offset) scanned = scan_combine<T>(op, other, scanned);
         }
-        const AccT shifted = __shfl_up_sync(kFullMask, scanned, 1);
+        const AccT shifted = __shfl_up_sync(kFullMask, scanned, 1, 32);
         const AccT within_warp = lane == 0 ? identity : shifted;
         if (lane == 31) warp_totals[warp] = scanned;
         __syncthreads();
@@ -1139,7 +1145,7 @@ struct ScanPacketTile {
             AccT warp_scan = lane < kWarps ? warp_totals[lane] : identity;
             #pragma unroll
             for (int offset = 1; offset < 32; offset <<= 1) {
-                const AccT other = __shfl_up_sync(kFullMask, warp_scan, offset);
+                const AccT other = __shfl_up_sync(kFullMask, warp_scan, offset, 32);
                 if (lane >= offset) warp_scan = scan_combine<T>(op, other, warp_scan);
             }
             if (lane < kWarps) warp_totals[lane] = warp_scan;

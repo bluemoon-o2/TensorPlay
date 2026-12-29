@@ -443,6 +443,7 @@ if(USE_CUDA OR USE_ROCM OR USE_DCU OR USE_METAX OR USE_COREX)
         src/backend/cuda/transformers/AttentionKernels.cu
         src/backend/cuda/transformers/AttentionGemmKernels.cu
         src/backend/cuda/transformers/AttentionRopeKernels.cu
+        src/backend/cuda/transformers/GatedDeltaKernels.cu
         src/backend/cuda/transformers/WideTiledAttention.cu
         # One file per leaf of the fused attention schedule.  They are listed
         # individually rather than globbed so that a leaf added to the

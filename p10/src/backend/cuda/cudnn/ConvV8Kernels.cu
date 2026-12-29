@@ -49,7 +49,8 @@ bool conv_bwd_filter_row_major() {
 // Gradient-bias reduction kernels for the float64 fallback path
 // ---------------------------------------------------------------------------
 template <typename InputT, typename AccT, typename OutputT>
-__global__ void conv2d_grad_bias_reduce_kernel(
+__global__ void __launch_bounds__(512)
+conv2d_grad_bias_reduce_kernel(
     const InputT* __restrict__ grad_output, int64_t batch, int64_t channels,
     int64_t spatial, OutputT* __restrict__ grad_bias) {
     const int64_t channel = static_cast<int64_t>(blockIdx.x);
@@ -85,7 +86,8 @@ __global__ void conv2d_grad_bias_reduce_kernel(
 }
 
 template <typename OutputT>
-__global__ void conv2d_grad_bias_vec_half_kernel(
+__global__ void __launch_bounds__(512)
+conv2d_grad_bias_vec_half_kernel(
     const Half* __restrict__ grad_output, int64_t batch, int64_t channels,
     int64_t spatial, OutputT* __restrict__ grad_bias) {
     const int64_t channel = static_cast<int64_t>(blockIdx.x);
@@ -131,7 +133,8 @@ __global__ void conv2d_grad_bias_vec_half_kernel(
 }
 
 template <typename OutputT>
-__global__ void conv2d_grad_bias_half2_kernel(
+__global__ void __launch_bounds__(512)
+conv2d_grad_bias_half2_kernel(
     const Half* __restrict__ grad_output, int64_t batch, int64_t channels,
     int64_t spatial, OutputT* __restrict__ grad_bias) {
     const int64_t channel = static_cast<int64_t>(blockIdx.x);
@@ -173,7 +176,8 @@ __global__ void conv2d_grad_bias_half2_kernel(
 }
 
 template <typename InputT, typename AccT, typename OutputT>
-__global__ void conv2d_grad_bias_strided_kernel(
+__global__ void __launch_bounds__(512)
+conv2d_grad_bias_strided_kernel(
     const InputT* __restrict__ grad_output, int64_t batch, int64_t channels,
     int64_t height, int64_t width, int64_t stride_n, int64_t stride_c,
     int64_t stride_h, int64_t stride_w, OutputT* __restrict__ grad_bias) {
@@ -288,28 +292,17 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
         return out;
     }
 #endif
-#ifdef USE_CUDNN
-#if defined(TP_HAS_CUDNN_FRONTEND)
-    auto stride = expand_param_if_needed(stride_arg, 2, 1);
-    auto padding = expand_param_if_needed(padding_arg, 2, 0);
-    auto dilation = expand_param_if_needed(dilation_arg, 2, 1);
-
-    const int64_t N = input.size(0), C = input.size(1), H = input.size(2), W = input.size(3);
-    const int64_t K = weight.size(0), R = weight.size(2), S = weight.size(3);
-    const int64_t OH = (H + 2 * padding[0] - dilation[0] * (R - 1) - 1) / stride[0] + 1;
-    const int64_t OW = (W + 2 * padding[1] - dilation[1] * (S - 1) - 1) / stride[1] + 1;
-
-    if (fused_relu && bias.defined() &&
-        (input.dtype() == DType::Float32 || input.dtype() == DType::Float64)) {
-        return conv2d_relu_cudnn(
-            input, weight, bias, stride, padding, dilation, groups);
-    }
-
     // A depthwise call is one group per channel, and the grouped engines walk
-    // those groups one filter tap at a time.  The channels are independent, so
-    // the call is read here with the whole filter held at once.
+    // those groups one filter tap at a time (or fall through to MIOpen's
+    // find/immediate path on ROCm/DCU).  The channels are independent, so run
+    // the native depthwise kernel on every GPU backend regardless of whether
+    // the cuDNN v8 frontend is compiled in.
     if (!fused_relu &&
         conv2d_depthwise_forward_eligible(input, weight, groups)) {
+        auto stride = expand_param_if_needed(stride_arg, 2, 1);
+        auto padding = expand_param_if_needed(padding_arg, 2, 0);
+        auto dilation = expand_param_if_needed(dilation_arg, 2, 1);
+        const int64_t K = weight.size(0);
         Tensor out = conv2d_depthwise_forward_cuda(
             input, weight, stride, padding, dilation, groups, bias, out_provided);
         // A bias the kernel could not start the accumulator with is added
@@ -329,6 +322,22 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
             }
         }
         return out;
+    }
+#ifdef USE_CUDNN
+#if defined(TP_HAS_CUDNN_FRONTEND)
+    auto stride = expand_param_if_needed(stride_arg, 2, 1);
+    auto padding = expand_param_if_needed(padding_arg, 2, 0);
+    auto dilation = expand_param_if_needed(dilation_arg, 2, 1);
+
+    const int64_t N = input.size(0), C = input.size(1), H = input.size(2), W = input.size(3);
+    const int64_t K = weight.size(0), R = weight.size(2), S = weight.size(3);
+    const int64_t OH = (H + 2 * padding[0] - dilation[0] * (R - 1) - 1) / stride[0] + 1;
+    const int64_t OW = (W + 2 * padding[1] - dilation[1] * (S - 1) - 1) / stride[1] + 1;
+
+    if (fused_relu && bias.defined() &&
+        (input.dtype() == DType::Float32 || input.dtype() == DType::Float64)) {
+        return conv2d_relu_cudnn(
+            input, weight, bias, stride, padding, dilation, groups);
     }
 
     cudnnDataType_t dtype;
@@ -1727,6 +1736,11 @@ bool conv2d_into_cuda(const Tensor& input, const Tensor& weight, const Tensor& b
                       const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
                       const std::vector<int64_t>& dilation, int64_t groups, Tensor& out) {
     const Tensor weight_packed = conv_filter_packed(weight);
+    if (conv2d_depthwise_forward_eligible(input, weight_packed, groups)) {
+        Tensor result = conv2d_cuda_impl(input, weight_packed, bias, stride, padding, dilation,
+                                         groups, false, out);
+        return result.data_ptr() == out.data_ptr();
+    }
 #if defined(USE_CUDNN) && defined(TP_HAS_CUDNN_FRONTEND)
     // The channel-major reduced-precision order produces a layout of its own,
     // so an outside buffer does not fit there and the caller copies instead.

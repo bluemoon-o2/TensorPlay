@@ -81,10 +81,10 @@ __device__ inline RmsWelfordData<Acc> rms_welford_warp_reduce(
 #pragma unroll
     for (int offset = kRmsWarpSize / 2; offset > 0; offset >>= 1) {
         RmsWelfordData<Acc> other;
-        other.mean = __shfl_down_sync(0xffffffffffffffffull, value.mean, offset);
-        other.m2 = __shfl_down_sync(0xffffffffffffffffull, value.m2, offset);
-        other.n = __shfl_down_sync(0xffffffffffffffffull, value.n, offset);
-        other.nf = __shfl_down_sync(0xffffffffffffffffull, value.nf, offset);
+        other.mean = __shfl_down_sync(0xffffffffffffffffull, value.mean, offset, kRmsWarpSize);
+        other.m2 = __shfl_down_sync(0xffffffffffffffffull, value.m2, offset, kRmsWarpSize);
+        other.n = __shfl_down_sync(0xffffffffffffffffull, value.n, offset, kRmsWarpSize);
+        other.nf = __shfl_down_sync(0xffffffffffffffffull, value.nf, offset, kRmsWarpSize);
         value = rms_welford_combine(value, other);
     }
     return value;
@@ -111,7 +111,7 @@ template <typename Acc>
 __device__ inline Acc rms_sum_warp_reduce(Acc value) {
 #pragma unroll
     for (int offset = kRmsWarpSize / 2; offset > 0; offset >>= 1) {
-        value += __shfl_down_sync(0xffffffffffffffffull, value, offset);
+        value += __shfl_down_sync(0xffffffffffffffffull, value, offset, kRmsWarpSize);
     }
     return value;
 }
@@ -556,14 +556,15 @@ __device__ __forceinline__ void rms_gamma_helper(
     }
 #pragma unroll
     for (int k = 0; k < rows_per_thread; ++k) {
-        const Acc row_rstd = __shfl_sync(0xffffffffffffffffull, warp_rstd, k);
+        const Acc row_rstd = __shfl_sync(0xffffffffffffffffull, warp_rstd, k, kRmsWarpSize);
         sum += grad_regs[k] * input_regs[k] * row_rstd;
     }
 }
 
 template <typename T, typename GradWeightT, typename Acc, int BlockX,
           int BlockY, int RowsPerBlock, bool Aligned>
-__global__ void rms_gamma_kernel(
+__global__ void __launch_bounds__(BlockX * BlockY)
+rms_gamma_kernel(
         int64_t rows,
         int64_t normalized_size,
         const T* __restrict__ grad_output,
@@ -600,7 +601,7 @@ __global__ void rms_gamma_kernel(
             if (lane < BlockY) value = shared[lane * padded_x + x];
 #pragma unroll
             for (int delta = BlockY / 2; delta > 0; delta >>= 1) {
-                value += __shfl_xor_sync(0xffffffffffffffffull, value, delta);
+                value += __shfl_xor_sync(0xffffffffffffffffull, value, delta, kRmsWarpSize);
             }
             const int64_t output_x =
                 static_cast<int64_t>(blockIdx.x) * BlockX + x;

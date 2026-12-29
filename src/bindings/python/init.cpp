@@ -22,6 +22,7 @@
 #include "CudaTunable.h"
 #include "CUDNNAttention.h"
 #include "CUDARuntime.h"
+#include "GatedDeltaKernels.h"
 #include <cuda_runtime.h>
 // CUDA 13 dropped the standalone profiler header while keeping the entry
 // points in the runtime: declare the two documented signatures here.
@@ -2147,6 +2148,46 @@ PYBIND11_MODULE(_C, m) {
     m.def("_swap_tensor_impl", [](py::object first, py::object second) {
         tensorplay::python_c::tpx_py_swap_tensor_impl(first.ptr(), second.ptr());
     }, "first"_a, "second"_a);
+
+#ifdef USE_CUDA
+    m.def("_gdn_chunk_decay_fwd", [](const Tensor& g) {
+        py::gil_scoped_release release;
+        return tensorplay::cuda::gdn_chunk_decay_fwd_cuda(g);
+    }, "g"_a);
+    m.def("_gdn_chunk_decay_bwd", [](const Tensor& grad_decay, const Tensor& decay, const Tensor& g) {
+        py::gil_scoped_release release;
+        return tensorplay::cuda::gdn_chunk_decay_bwd_cuda(grad_decay, decay, g);
+    }, "grad_decay"_a, "decay"_a, "g"_a);
+    m.def("_gdn_unit_lower_tri_inv_fwd", [](const Tensor& strict_lower) {
+        py::gil_scoped_release release;
+        return tensorplay::cuda::gdn_unit_lower_tri_inv_fwd_cuda(strict_lower);
+    }, "strict_lower"_a);
+    m.def("_gdn_unit_lower_tri_inv_bwd", [](const Tensor& grad_inv, const Tensor& inv) {
+        py::gil_scoped_release release;
+        return tensorplay::cuda::gdn_unit_lower_tri_inv_bwd_cuda(grad_inv, inv);
+    }, "grad_inv"_a, "inv"_a);
+    m.def("_gdn_chunk_scan_fwd", [](const Tensor& value, const Tensor& k_cumdecay,
+                                    const Tensor& q_scaled, const Tensor& attn_all,
+                                    const Tensor& last_exp, const Tensor& k_decay_t,
+                                    const Tensor& initial_state) {
+        py::gil_scoped_release release;
+        return tensorplay::cuda::gdn_chunk_scan_fwd_cuda(
+            value, k_cumdecay, q_scaled, attn_all, last_exp, k_decay_t, initial_state);
+    }, "value"_a, "k_cumdecay"_a, "q_scaled"_a, "attn_all"_a,
+       "last_exp"_a, "k_decay_t"_a, "initial_state"_a);
+    m.def("_gdn_chunk_scan_bwd", [](const Tensor& grad_out,
+                                    const std::optional<Tensor>& grad_final_state,
+                                    const Tensor& k_cumdecay, const Tensor& q_scaled,
+                                    const Tensor& attn_all, const Tensor& last_exp,
+                                    const Tensor& k_decay_t, const Tensor& states_hist,
+                                    const Tensor& v_new_all) {
+        py::gil_scoped_release release;
+        return tensorplay::cuda::gdn_chunk_scan_bwd_cuda(
+            grad_out, grad_final_state, k_cumdecay, q_scaled, attn_all,
+            last_exp, k_decay_t, states_hist, v_new_all);
+    }, "grad_out"_a, "grad_final_state"_a, "k_cumdecay"_a, "q_scaled"_a,
+       "attn_all"_a, "last_exp"_a, "k_decay_t"_a, "states_hist"_a, "v_new_all"_a);
+#endif
 
     // METH_FASTCALL function layer goes in LAST, after every pybind11
     // binding above: it only fills names nothing else bound and must never

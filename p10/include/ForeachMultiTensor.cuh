@@ -204,7 +204,8 @@ static_assert(sizeof(TensorListMetadata<1>) <= 32764,
 #endif
 
 template <int Depth, int OutputIndex, typename T, typename M, typename Op>
-__global__ void multi_tensor_kernel(TensorListMetadata<Depth> metadata, Op op) {
+__global__ __launch_bounds__(kBlockSize) void multi_tensor_kernel(
+        TensorListMetadata<Depth> metadata, Op op) {
     const int32_t block_index = static_cast<int32_t>(blockIdx.x);
     const int32_t tensor_index =
         static_cast<int32_t>(metadata.block_to_tensor[block_index]);
@@ -274,7 +275,7 @@ __global__ void multi_tensor_kernel(TensorListMetadata<Depth> metadata, Op op) {
 }
 
 template <int Depth, int OutputIndex, typename T, typename M, typename Op>
-__global__ void multi_tensor_scalar_list_kernel(
+__global__ __launch_bounds__(kBlockSize) void multi_tensor_scalar_list_kernel(
         TensorListMetadata<Depth> metadata, Op op) {
     const int32_t block_index = static_cast<int32_t>(blockIdx.x);
     const int32_t tensor_index =
@@ -347,7 +348,7 @@ __global__ void multi_tensor_scalar_list_kernel(
 }
 
 template <int Depth, int OutputIndex, typename T, typename M, typename Op>
-__global__ void multi_tensor_indexed_kernel(
+__global__ __launch_bounds__(kBlockSize) void multi_tensor_indexed_kernel(
         TensorListMetadata<Depth> metadata, Op op) {
     const int32_t block_index = static_cast<int32_t>(blockIdx.x);
     const int32_t tensor_index =

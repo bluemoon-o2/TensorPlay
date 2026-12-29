@@ -95,7 +95,7 @@ __device__ __forceinline__ uint2 load_elem4(const ElemT* ptr, bool aligned8) {
 }
 
 template <typename ElemT, int kHeadDim>
-__global__ __launch_bounds__(256, 3) void sdpa_dcu_flash2_fwd_kernel(
+__global__ __launch_bounds__(256, kHeadDim <= 128 ? 3 : 1) void sdpa_dcu_flash2_fwd_kernel(
     const ElemT* __restrict__ q_base,
     const ElemT* __restrict__ k_base,
     const ElemT* __restrict__ v_base,
@@ -118,13 +118,13 @@ __global__ __launch_bounds__(256, 3) void sdpa_dcu_flash2_fwd_kernel(
     bool is_causal) {
 #if defined(__gfx926__) || defined(__gfx928__) || defined(__gfx936__) || \
     defined(__gfx938__)
-  static_assert(kHeadDim == 64 || kHeadDim == 128,
-                "DCU FlashAttention-2 supports head dims 64 and 128");
+  static_assert(kHeadDim == 64 || kHeadDim == 128 || kHeadDim == 256,
+                "DCU FlashAttention-2 supports head dims 64, 128, and 256");
   constexpr int kWarpSize = 64;
   constexpr int kWarps = 4;
   constexpr int kThreads = kWarps * kWarpSize;
   constexpr int kBr = 64;
-  constexpr int kBc = 64;
+  constexpr int kBc = (kHeadDim <= 128) ? 64 : 32;
   constexpr int kDBlocks = kHeadDim / 16;
   constexpr int kNBlocks = kBc / 16;
   constexpr int kStride = kHeadDim + 4;  // +8 bytes/row -> 0-way LDS bank conflicts
@@ -227,10 +227,11 @@ __global__ __launch_bounds__(256, 3) void sdpa_dcu_flash2_fwd_kernel(
     }
     __syncthreads();
 
-    // Wave-uniform causal skip: if every row in this wave is strictly before
-    // this K tile, skip all MMA/softmax math while still participating in LDS
-    // loads and block barriers.
-    const bool wave_active = (!is_causal) || (k0 < q_wave_base + 16);
+    // Wave-uniform skip: if every row in this wave is past Tq (e.g. decode
+    // Tq=1) or strictly before this causal K tile, skip all MMA/softmax math
+    // while still participating in cooperative LDS loads and block barriers.
+    const bool wave_active =
+        (q_wave_base < Tq) && ((!is_causal) || (k0 < q_wave_base + 16));
 
     du::dumma::DUFragment<du::dumma::accumulator, 16, 16, 16, float> s_acc[kNBlocks];
     if (wave_active) {
@@ -447,7 +448,7 @@ inline bool dcu_flash2_can_serve(
   const int64_t D = query.size(3);
   const int64_t Hkv = key.size(1);
   const int64_t Tk = key.size(2);
-  if (D != 64 && D != 128) return false;
+  if (D != 64 && D != 128 && D != 256) return false;
   if (B <= 0 || Hq <= 0 || Hkv <= 0 || Tq <= 0 || Tk <= 0) return false;
   if (key.size(0) != B || value.size(0) != B || value.size(1) != Hkv ||
       value.size(2) != Tk || key.size(3) != D || value.size(3) != D) {
@@ -527,16 +528,22 @@ inline Tensor sdpa_dcu_flash2_forward(
     if (D == 64) {
       launch_dcu_flash2_typed<__half, 64>(
           q, k, v, out, lse_ptr, is_causal, scale, stream);
-    } else {
+    } else if (D == 128) {
       launch_dcu_flash2_typed<__half, 128>(
+          q, k, v, out, lse_ptr, is_causal, scale, stream);
+    } else {
+      launch_dcu_flash2_typed<__half, 256>(
           q, k, v, out, lse_ptr, is_causal, scale, stream);
     }
   } else {
     if (D == 64) {
       launch_dcu_flash2_typed<__nv_bfloat16, 64>(
           q, k, v, out, lse_ptr, is_causal, scale, stream);
-    } else {
+    } else if (D == 128) {
       launch_dcu_flash2_typed<__nv_bfloat16, 128>(
+          q, k, v, out, lse_ptr, is_causal, scale, stream);
+    } else {
+      launch_dcu_flash2_typed<__nv_bfloat16, 256>(
           q, k, v, out, lse_ptr, is_causal, scale, stream);
     }
   }

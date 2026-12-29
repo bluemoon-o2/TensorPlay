@@ -697,9 +697,16 @@ __device__ __forceinline__ T softmax_fast_exp(T x) {
 
 template <typename scalar_t, typename compute_t, int PACKS, bool LOG_MODE,
           typename out_t>
+#if defined(USE_ROCM) || defined(USE_DCU)
+__global__ void __launch_bounds__(PACKS <= 2 ? 256 : 512)
+softmax_reg_packed_kernel(out_t* __restrict__ out,
+                          const scalar_t* __restrict__ in,
+                          int classes, int packets) {
+#else
 __global__ void softmax_reg_packed_kernel(out_t* __restrict__ out,
                                           const scalar_t* __restrict__ in,
                                           int classes, int packets) {
+#endif
   constexpr int kPack = 16 / static_cast<int>(sizeof(scalar_t));
   constexpr int kWave = TP_WARP_SIZE;
   __shared__ compute_t reduce_scratch[kWave];
@@ -823,9 +830,16 @@ __global__ void softmax_reg_packed_kernel(out_t* __restrict__ out,
 
 template <typename scalar_t, typename compute_t, int REG, bool LOG_MODE,
           typename out_t>
+#if defined(USE_ROCM) || defined(USE_DCU)
+__global__ void __launch_bounds__(512)
+softmax_reg_scalar_kernel(out_t* __restrict__ out,
+                          const scalar_t* __restrict__ in,
+                          int classes) {
+#else
 __global__ void softmax_reg_scalar_kernel(out_t* __restrict__ out,
                                           const scalar_t* __restrict__ in,
                                           int classes) {
+#endif
   constexpr int kWave = TP_WARP_SIZE;
   __shared__ compute_t reduce_max[kWave];
   __shared__ compute_t reduce_sum[kWave];
@@ -1158,9 +1172,16 @@ bool try_split_softmax(const Tensor& self, Tensor& result, int64_t softmax_size,
 // body and a scalar tail; both edges fold into the same online pair and are
 // written back scalar.
 template <typename scalar_t, typename compute_t, bool LOG_MODE, typename out_t>
+#if defined(USE_ROCM) || defined(USE_DCU)
+__global__ void __launch_bounds__(512)
+softmax_wide_kernel(out_t* __restrict__ out,
+                    const scalar_t* __restrict__ in,
+                    int classes) {
+#else
 __global__ void softmax_wide_kernel(out_t* __restrict__ out,
                                     const scalar_t* __restrict__ in,
                                     int classes) {
+#endif
   constexpr int kPack = 16 / static_cast<int>(sizeof(scalar_t));
   // Elements folded per combine step: fewer combines spend less on the
   // rescaling exponentials, which dominates once exp runs on the double
@@ -1931,9 +1952,10 @@ __global__ void softmax_backward_data_kernel(
 // written once.  The strided streaming kernel instead re-reads both operands
 // for its write pass, costing two extra passes over the row.
 template <typename scalar_t, typename compute_t, int REG, bool LOG_MODE>
-__global__ void softmax_bwd_reg_kernel(scalar_t* grad_in,
-                                       const scalar_t* grad,
-                                       const scalar_t* out, int classes) {
+__global__ void __launch_bounds__(512)
+softmax_bwd_reg_kernel(scalar_t* grad_in,
+                       const scalar_t* grad,
+                       const scalar_t* out, int classes) {
   constexpr int kWave = TP_WARP_SIZE;
   __shared__ compute_t reduce[kWave];
   const int tid = static_cast<int>(threadIdx.x);
@@ -2000,10 +2022,18 @@ bool try_softmax_bwd_reg(scalar_t* grad_in, const scalar_t* grad,
 // alignment phase; a mismatched row keeps the same two-pass shape with scalar
 // accesses.
 template <typename scalar_t, typename compute_t, bool LOG_MODE>
+#if defined(USE_ROCM) || defined(USE_DCU)
+__global__ void __launch_bounds__(512)
+softmax_bwd_wide_kernel(scalar_t* __restrict__ grad_in,
+                        const scalar_t* __restrict__ grad,
+                        const scalar_t* __restrict__ out,
+                        int classes) {
+#else
 __global__ void softmax_bwd_wide_kernel(scalar_t* __restrict__ grad_in,
                                         const scalar_t* __restrict__ grad,
                                         const scalar_t* __restrict__ out,
                                         int classes) {
+#endif
   constexpr int kPack = 16 / static_cast<int>(sizeof(scalar_t));
   constexpr int kChunkPackets = 16 / kPack < 1 ? 1 : 16 / kPack;
   constexpr int kWave = TP_WARP_SIZE;

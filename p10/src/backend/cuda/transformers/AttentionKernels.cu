@@ -2383,6 +2383,334 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_from_lse(
 }
 
 // ---------------------------------------------------------------------------
+// Block-tiled BF16/FP16 Tensor-Core LSE backward with native GQA folding.
+//
+// Targets Hygon DCU (gfx936) and non-CuTe-Flash GPUs across all head widths
+// (including Qwen3.8-27B's D=256, 24Q/4KV GQA) with O(T) workspace (~48 MB
+// regardless of sequence length), 2x causal tile skip, zero KV head expansion,
+// and FP32 accumulation of scores, probabilities, and dQ/dK/dV.
+// ---------------------------------------------------------------------------
+template <typename T>
+__global__ void __launch_bounds__(256)
+sdpa_bwd_delta_typed_kernel(const T* __restrict__ grad_out,
+                            const T* __restrict__ out,
+                            float* __restrict__ delta,
+                            int64_t num_rows,
+                            int64_t D) {
+  constexpr int kRowsPerBlock = 4;
+  constexpr int kLanesPerRow = 64;
+  const int row_in_blk = static_cast<int>(threadIdx.x) / kLanesPerRow;
+  const int lane = static_cast<int>(threadIdx.x) & (kLanesPerRow - 1);
+  const int64_t r = static_cast<int64_t>(blockIdx.x) * kRowsPerBlock + row_in_blk;
+  __shared__ float smem[kRowsPerBlock][kLanesPerRow];
+  float local = 0.0f;
+  if (r < num_rows) {
+    const T* go_row = grad_out + r * D;
+    const T* o_row = out + r * D;
+    for (int64_t d = lane; d < D; d += kLanesPerRow) {
+      local = fmaf(static_cast<float>(go_row[d]), static_cast<float>(o_row[d]),
+                   local);
+    }
+  }
+  smem[row_in_blk][lane] = local;
+  __syncthreads();
+  for (int off = kLanesPerRow / 2; off > 0; off >>= 1) {
+    if (lane < off) {
+      smem[row_in_blk][lane] += smem[row_in_blk][lane + off];
+    }
+    __syncthreads();
+  }
+  if (lane == 0 && r < num_rows) {
+    delta[r] = smem[row_in_blk][0];
+  }
+}
+
+template <typename T>
+__global__ void __launch_bounds__(256)
+sdpa_bwd_pack_q_do_tile_kernel(const T* __restrict__ q_full,
+                               const T* __restrict__ do_full,
+                               T* __restrict__ q_tile,
+                               T* __restrict__ do_tile,
+                               int64_t BHq,
+                               int64_t Tq,
+                               int64_t q0,
+                               int64_t q_len,
+                               int64_t D) {
+  const int64_t total = BHq * q_len * D;
+  const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total; idx += stride) {
+    const int64_t d = idx % D;
+    const int64_t rem = idx / D;
+    const int64_t qi = rem % q_len;
+    const int64_t bhq = rem / q_len;
+    const int64_t src_idx = (bhq * Tq + (q0 + qi)) * D + d;
+    q_tile[idx] = q_full[src_idx];
+    do_tile[idx] = do_full[src_idx];
+  }
+}
+
+template <typename T>
+__global__ void __launch_bounds__(256)
+sdpa_bwd_unpack_dq_tile_kernel(const float* __restrict__ dq_tile,
+                               T* __restrict__ dq_full,
+                               int64_t BHq,
+                               int64_t Tq,
+                               int64_t q0,
+                               int64_t q_len,
+                               int64_t D) {
+  const int64_t total = BHq * q_len * D;
+  const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total; idx += stride) {
+    const int64_t d = idx % D;
+    const int64_t rem = idx / D;
+    const int64_t qi = rem % q_len;
+    const int64_t bhq = rem / q_len;
+    const int64_t dst_idx = (bhq * Tq + (q0 + qi)) * D + d;
+    dq_full[dst_idx] = static_cast<T>(dq_tile[idx]);
+  }
+}
+
+template <typename T>
+__global__ void __launch_bounds__(256)
+sdpa_bwd_tile_probs_dscore_kernel(const float* __restrict__ s_tile,
+                                  const float* __restrict__ dp_tile,
+                                  const float* __restrict__ lse,
+                                  const float* __restrict__ delta,
+                                  T* __restrict__ p_out,
+                                  T* __restrict__ ds_out,
+                                  int64_t BHq,
+                                  int64_t Tq,
+                                  int64_t q0,
+                                  int64_t q_len,
+                                  int64_t k0,
+                                  int64_t k_len,
+                                  float scale,
+                                  bool is_causal) {
+  const int64_t total = BHq * q_len * k_len;
+  const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total; idx += stride) {
+    const int64_t ki = idx % k_len;
+    const int64_t row = idx / k_len;
+    const int64_t qi = row % q_len;
+    const int64_t bhq = row / q_len;
+    const int64_t q_pos = q0 + qi;
+    const int64_t k_pos = k0 + ki;
+    if (is_causal && k_pos > q_pos) {
+      p_out[idx] = static_cast<T>(0.0f);
+      ds_out[idx] = static_cast<T>(0.0f);
+      continue;
+    }
+    const int64_t stat_idx = bhq * Tq + q_pos;
+    const float lse_v = lse[stat_idx];
+    if (!isfinite(lse_v)) {
+      p_out[idx] = static_cast<T>(0.0f);
+      ds_out[idx] = static_cast<T>(0.0f);
+      continue;
+    }
+    const float p = expf(s_tile[idx] - lse_v);
+    const float ds = p * (dp_tile[idx] - delta[stat_idx]) * scale;
+    p_out[idx] = static_cast<T>(p);
+    ds_out[idx] = static_cast<T>(ds);
+  }
+}
+
+std::tuple<Tensor, Tensor, Tensor> sdpa_backward_tiled_lse_gqa(
+    const Tensor& grad_output,
+    const Tensor& query,
+    const Tensor& key,
+    const Tensor& value,
+    const Tensor& output,
+    const Tensor& logsumexp,
+    bool is_causal,
+    float scale) {
+  OptionalCUDAGuard device_guard(query.device());
+  const DType dtype = query.dtype();
+  const int64_t B = query.size(0);
+  const int64_t Hq = query.size(1);
+  const int64_t Tq = query.size(2);
+  const int64_t D = query.size(3);
+  const int64_t Hkv = key.size(1);
+  const int64_t Tk = key.size(2);
+  const int64_t G = Hq / Hkv;
+  const int64_t BHq = B * Hq;
+  const int64_t BHkv = B * Hkv;
+  const Device dev = query.device();
+  const cudaStream_t stream = getCurrentCUDAStream().stream();
+
+  Tensor q_c = query.is_contiguous() ? query : query.contiguous();
+  Tensor k_c = (key.is_contiguous() ? key : key.contiguous()).reshape({BHkv, Tk, D});
+  Tensor v_c = (value.is_contiguous() ? value : value.contiguous()).reshape({BHkv, Tk, D});
+  Tensor go_c = grad_output.is_contiguous() ? grad_output : grad_output.contiguous();
+  Tensor o_c = output.is_contiguous() ? output : output.contiguous();
+  Tensor lse_c = logsumexp.is_contiguous() ? logsumexp : logsumexp.contiguous();
+
+  // 1. delta[bhq, tq] = sum_d (dO * O) directly from BF16/FP16 inputs.
+  const int64_t query_rows = BHq * Tq;
+  Tensor delta = Tensor::empty({query_rows}, DType::Float32, dev);
+  if (query_rows > 0) {
+    const unsigned delta_blocks =
+        static_cast<unsigned>((query_rows + 3) / 4);
+    if (dtype == DType::BFloat16) {
+      sdpa_bwd_delta_typed_kernel<tensorplay::BFloat16>
+          <<<delta_blocks, 256, 0, stream>>>(
+              go_c.data_ptr<tensorplay::BFloat16>(),
+              o_c.data_ptr<tensorplay::BFloat16>(),
+              delta.data_ptr<float>(), query_rows, D);
+    } else {
+      sdpa_bwd_delta_typed_kernel<tensorplay::Half>
+          <<<delta_blocks, 256, 0, stream>>>(
+              go_c.data_ptr<tensorplay::Half>(),
+              o_c.data_ptr<tensorplay::Half>(),
+              delta.data_ptr<float>(), query_rows, D);
+    }
+    TP_CUDA_CHECK(cudaGetLastError());
+  }
+
+  Tensor dq_out = Tensor::empty({B, Hq, Tq, D}, dtype, dev);
+  Tensor dk_f32 = Tensor::zeros({BHkv, Tk, D}, DType::Float32, dev);
+  Tensor dv_f32 = Tensor::zeros({BHkv, Tk, D}, DType::Float32, dev);
+
+  constexpr int64_t kBq = 256;
+  constexpr int64_t kBk = 512;
+  const int64_t max_q = std::min<int64_t>(kBq, Tq);
+  const int64_t max_k = std::min<int64_t>(kBk, Tk);
+
+  // Allocate reusable O(T)-independent tile scratch buffers once.
+  Tensor q_tile_buf = Tensor::empty({BHkv * G * max_q * D}, dtype, dev);
+  Tensor do_tile_buf = Tensor::empty({BHkv * G * max_q * D}, dtype, dev);
+  Tensor dq_tile_buf = Tensor::empty({BHkv * G * max_q * D}, DType::Float32, dev);
+  Tensor s_tile_buf = Tensor::empty({BHkv * G * max_q * max_k}, DType::Float32, dev);
+  Tensor dp_tile_buf = Tensor::empty({BHkv * G * max_q * max_k}, DType::Float32, dev);
+  Tensor p_tile_buf = Tensor::empty({BHkv * G * max_q * max_k}, dtype, dev);
+  Tensor ds_tile_buf = Tensor::empty({BHkv * G * max_q * max_k}, dtype, dev);
+
+  const long long stride_kv = static_cast<long long>(Tk) * D;
+
+  for (int64_t q0 = 0; q0 < Tq; q0 += kBq) {
+    const int64_t q_len = std::min<int64_t>(kBq, Tq - q0);
+    const int64_t M_q = G * q_len;
+    const int64_t q_elems = BHq * q_len * D;
+    const unsigned q_blocks = static_cast<unsigned>(
+        std::min<int64_t>((q_elems + 255) / 256, 65535));
+
+    Tensor q_tile = q_tile_buf.slice(0, 0, q_elems).reshape({BHkv, M_q, D});
+    Tensor do_tile = do_tile_buf.slice(0, 0, q_elems).reshape({BHkv, M_q, D});
+    Tensor dq_tile = dq_tile_buf.slice(0, 0, q_elems).reshape({BHkv, M_q, D});
+
+    if (dtype == DType::BFloat16) {
+      sdpa_bwd_pack_q_do_tile_kernel<tensorplay::BFloat16>
+          <<<q_blocks, 256, 0, stream>>>(
+              q_c.data_ptr<tensorplay::BFloat16>(),
+              go_c.data_ptr<tensorplay::BFloat16>(),
+              q_tile.data_ptr<tensorplay::BFloat16>(),
+              do_tile.data_ptr<tensorplay::BFloat16>(),
+              BHq, Tq, q0, q_len, D);
+    } else {
+      sdpa_bwd_pack_q_do_tile_kernel<tensorplay::Half>
+          <<<q_blocks, 256, 0, stream>>>(
+              q_c.data_ptr<tensorplay::Half>(),
+              go_c.data_ptr<tensorplay::Half>(),
+              q_tile.data_ptr<tensorplay::Half>(),
+              do_tile.data_ptr<tensorplay::Half>(),
+              BHq, Tq, q0, q_len, D);
+    }
+
+    const int64_t k_limit = is_causal ? std::min<int64_t>(Tk, q0 + q_len) : Tk;
+    const long long stride_q = static_cast<long long>(M_q) * D;
+
+    if (k_limit <= 0) {
+      dq_tile.zero_();
+    }
+    for (int64_t k0 = 0; k0 < k_limit; k0 += kBk) {
+      const int64_t k_len = std::min<int64_t>(kBk, k_limit - k0);
+      const int64_t score_elems = BHq * q_len * k_len;
+      const long long stride_s = static_cast<long long>(M_q) * k_len;
+
+      Tensor s_tile = s_tile_buf.slice(0, 0, score_elems).reshape({BHkv, M_q, k_len});
+      Tensor dp_tile = dp_tile_buf.slice(0, 0, score_elems).reshape({BHkv, M_q, k_len});
+      Tensor p_tile = p_tile_buf.slice(0, 0, score_elems).reshape({BHkv, M_q, k_len});
+      Tensor ds_tile = ds_tile_buf.slice(0, 0, score_elems).reshape({BHkv, M_q, k_len});
+
+      Tensor k_slice = k_c.select(1, k0);
+      Tensor v_slice = v_c.select(1, k0);
+      Tensor dk_slice = dk_f32.select(1, k0);
+      Tensor dv_slice = dv_f32.select(1, k0);
+
+      // S_tile (FP32) = scale * Q_tile (low) @ K_slice (low)^T
+      gemm_strided_batched_3d_window(
+          q_tile, k_slice, s_tile, BHkv, M_q, k_len, D,
+          stride_q, stride_kv, stride_s, D, D,
+          /*transpose_a=*/false, /*transpose_b=*/true, scale, 0.0);
+      // dP_tile (FP32) = dO_tile (low) @ V_slice (low)^T
+      gemm_strided_batched_3d_window(
+          do_tile, v_slice, dp_tile, BHkv, M_q, k_len, D,
+          stride_q, stride_kv, stride_s, D, D,
+          /*transpose_a=*/false, /*transpose_b=*/true, 1.0, 0.0);
+
+      // Compute P_tile (low) and dS_tile (low) from S_tile, dP_tile, lse, delta.
+      const unsigned s_blocks = static_cast<unsigned>(
+          std::min<int64_t>((score_elems + 255) / 256, 65535));
+      if (dtype == DType::BFloat16) {
+        sdpa_bwd_tile_probs_dscore_kernel<tensorplay::BFloat16>
+            <<<s_blocks, 256, 0, stream>>>(
+                s_tile.data_ptr<float>(), dp_tile.data_ptr<float>(),
+                lse_c.data_ptr<float>(), delta.data_ptr<float>(),
+                p_tile.data_ptr<tensorplay::BFloat16>(),
+                ds_tile.data_ptr<tensorplay::BFloat16>(),
+                BHq, Tq, q0, q_len, k0, k_len, scale, is_causal);
+      } else {
+        sdpa_bwd_tile_probs_dscore_kernel<tensorplay::Half>
+            <<<s_blocks, 256, 0, stream>>>(
+                s_tile.data_ptr<float>(), dp_tile.data_ptr<float>(),
+                lse_c.data_ptr<float>(), delta.data_ptr<float>(),
+                p_tile.data_ptr<tensorplay::Half>(),
+                ds_tile.data_ptr<tensorplay::Half>(),
+                BHq, Tq, q0, q_len, k0, k_len, scale, is_causal);
+      }
+
+      // dV_slice (FP32) += P_tile (low)^T @ dO_tile (low)  (folds all G heads!)
+      gemm_strided_batched_3d_window(
+          p_tile, do_tile, dv_slice, BHkv, k_len, D, M_q,
+          stride_s, stride_q, stride_kv, k_len, D,
+          /*transpose_a=*/true, /*transpose_b=*/false, 1.0, 1.0);
+      // dK_slice (FP32) += dS_tile (low)^T @ Q_tile (low)  (folds all G heads!)
+      gemm_strided_batched_3d_window(
+          ds_tile, q_tile, dk_slice, BHkv, k_len, D, M_q,
+          stride_s, stride_q, stride_kv, k_len, D,
+          /*transpose_a=*/true, /*transpose_b=*/false, 1.0, 1.0);
+      // dQ_tile (FP32) += dS_tile (low) @ K_slice (low)
+      gemm_strided_batched_3d_window(
+          ds_tile, k_slice, dq_tile, BHkv, M_q, D, k_len,
+          stride_s, stride_kv, stride_q, k_len, D,
+          /*transpose_a=*/false, /*transpose_b=*/false, 1.0,
+          k0 == 0 ? 0.0 : 1.0);
+    }
+
+    if (dtype == DType::BFloat16) {
+      sdpa_bwd_unpack_dq_tile_kernel<tensorplay::BFloat16>
+          <<<q_blocks, 256, 0, stream>>>(
+              dq_tile.data_ptr<float>(),
+              dq_out.data_ptr<tensorplay::BFloat16>(),
+              BHq, Tq, q0, q_len, D);
+    } else {
+      sdpa_bwd_unpack_dq_tile_kernel<tensorplay::Half>
+          <<<q_blocks, 256, 0, stream>>>(
+              dq_tile.data_ptr<float>(),
+              dq_out.data_ptr<tensorplay::Half>(),
+              BHq, Tq, q0, q_len, D);
+    }
+  }
+  TP_CUDA_CHECK(cudaGetLastError());
+
+  Tensor dk_out = dk_f32.reshape({B, Hkv, Tk, D}).to(dtype);
+  Tensor dv_out = dv_f32.reshape({B, Hkv, Tk, D}).to(dtype);
+  return {dq_out, dk_out, dv_out};
+}
+
+// ---------------------------------------------------------------------------
 // O(S) memory-efficient tiled FP32 attention forward & backward.
 //
 // Avoids materializing O(S^2) score/probability buffers for float32 attention
@@ -3480,6 +3808,26 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cuda(
         grad_output, query, key, value, is_causal, scale, enable_gqa, softcap);
     if (fused.has_value()) return *fused;
   }
+#elif defined(USE_DCU)
+  // On Hygon DCU (gfx936), recompute output + LSE via native du_mma Flash2
+  // forward (O(T) memory) and run block-tiled BF16/FP16 Tensor-Core GQA
+  // backward instead of O(T^2) FP32 sdpa_math_backward_composite.
+  if (!attn_mask.has_value() && dropout_p == 0.0 &&
+      !composite::softcap_active(softcap) &&
+      dcu_sdpa::dcu_flash2_can_serve(query, key, value, enable_gqa) &&
+      grad_output.shape() == query.shape()) {
+    Tensor go_c = grad_output.dtype() == query.dtype()
+                      ? grad_output
+                      : grad_output.to(query.dtype());
+    Tensor lse;
+    Tensor out = dcu_sdpa::sdpa_dcu_flash2_forward(
+        query, key, value, is_causal, scale, enable_gqa, &lse);
+    const float sc = scale.has_value()
+                         ? static_cast<float>(*scale)
+                         : (1.0f / std::sqrt(static_cast<float>(query.size(3))));
+    return sdpa_backward_tiled_lse_gqa(go_c, query, key, value, out, lse,
+                                       is_causal, sc);
+  }
 #endif
   if (attn_mask.has_value() || dropout_p != 0.0 || scale.has_value() ||
       enable_gqa || composite::softcap_active(softcap)) {
@@ -3975,14 +4323,29 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cuda_with_lse(
         is_causal, s, /*softcap=*/0.0);
     if (tiled.has_value()) return *tiled;
   }
+  if (impl == 0 && query_c.dim() == 4 && key_c.dim() == 4 && value_c.dim() == 4 &&
+      output_c.dim() == 4 && grad_output_c.dim() == 4 &&
+      query_c.size(0) == key_c.size(0) && key_c.size(0) == value_c.size(0) &&
+      key_c.size(1) > 0 && query_c.size(1) % key_c.size(1) == 0 &&
+      key_c.size(1) == value_c.size(1) &&
+      key_c.size(2) == value_c.size(2) &&
+      query_c.size(3) == key_c.size(3) && key_c.size(3) == value_c.size(3) &&
+      query_c.shape() == output_c.shape() &&
+      query_c.shape() == grad_output_c.shape() && query_c.size(3) > 0 &&
+      logsumexp.dtype() == DType::Float32 && logsumexp.is_contiguous() &&
+      logsumexp.numel() == query_c.size(0) * query_c.size(1) * query_c.size(2) &&
+      (compute_dtype == DType::Float16 || compute_dtype == DType::BFloat16)) {
+    const float sc = 1.0f / std::sqrt(static_cast<float>(query_c.size(3)));
+    return sdpa_backward_tiled_lse_gqa(grad_output_c, query_c, key_c, value_c,
+                                       output_c, logsumexp, is_causal, sc);
+  }
   if (impl == 0 && query_c.dim() == 4 && output_c.dim() == 4 &&
       query_c.shape() == key_c.shape() && key_c.shape() == value_c.shape() &&
       query_c.shape() == output_c.shape() &&
       query_c.shape() == grad_output_c.shape() && query_c.size(3) > 0 &&
       logsumexp.dtype() == DType::Float32 && logsumexp.is_contiguous() &&
       logsumexp.numel() == query_c.size(0) * query_c.size(1) * query_c.size(2) &&
-      (compute_dtype == DType::Float32 || compute_dtype == DType::Float16 ||
-       compute_dtype == DType::BFloat16)) {
+      compute_dtype == DType::Float32) {
     return sdpa_backward_from_lse(grad_output_c, query_c, key_c, value_c,
                                   output_c, logsumexp, is_causal);
   }

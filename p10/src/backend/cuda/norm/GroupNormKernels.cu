@@ -783,7 +783,8 @@ __global__ void group_norm_dx_fused_mixed_impl(
 
 // dgamma/dbeta from the per-channel sums; dY and X are not re-read.
 template <typename ACC>
-__global__ void group_norm_gamma_beta_sums_impl(int64_t N, int64_t C,
+__global__ void __launch_bounds__(512)
+group_norm_gamma_beta_sums_impl(int64_t N, int64_t C,
                                                 int64_t num_groups, int64_t cpg,
                                                 const ACC* __restrict__ mean,
                                                 const ACC* __restrict__ rstd,

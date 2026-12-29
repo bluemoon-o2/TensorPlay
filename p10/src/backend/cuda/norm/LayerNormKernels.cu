@@ -590,7 +590,8 @@ __global__ void layer_norm_bwd_fused_kernel(
 // deterministic.  When gridDim.y > 1 (very tall, narrow inputs) each y slice
 // lands in a partials row and a follow-up kernel folds them.
 template <typename T, typename ACC, int BDY>
-__global__ void layer_norm_grad_cols_kernel(
+__global__ void __launch_bounds__(32 * BDY)
+layer_norm_grad_cols_kernel(
     int64_t M, int64_t N,
     const T* __restrict__ dY,
     const T* __restrict__ X,
@@ -622,8 +623,8 @@ __global__ void layer_norm_grad_cols_kernel(
         __syncwarp();
 #pragma unroll
         for (int i = 0; i < ROWS_PER_THREAD; ++i) {
-            const ACC mn = __shfl_sync(0xffffffffffffffffull, warp_mean, i);
-            const ACC rd = __shfl_sync(0xffffffffffffffffull, warp_rstd, i);
+            const ACC mn = __shfl_sync(0xffffffffffffffffull, warp_mean, i, 32);
+            const ACC rd = __shfl_sync(0xffffffffffffffffull, warp_rstd, i, 32);
             const int64_t r = m0 + ty * ROWS_PER_THREAD + i;
             if (r < M && col_ok) {
                 const ACC dy = static_cast<ACC>(dY[r * N + col]);
@@ -650,8 +651,8 @@ __global__ void layer_norm_grad_cols_kernel(
             }
 #pragma unroll
             for (int delta = BDY / 2; delta > 0; delta >>= 1) {
-                rdg += __shfl_xor_sync(0xffffffffffffffffull, rdg, delta);
-                rdb += __shfl_xor_sync(0xffffffffffffffffull, rdb, delta);
+                rdg += __shfl_xor_sync(0xffffffffffffffffull, rdg, delta, 32);
+                rdb += __shfl_xor_sync(0xffffffffffffffffull, rdb, delta, 32);
             }
             const int64_t out_col =
                 static_cast<int64_t>(blockIdx.x) * 32 + i;

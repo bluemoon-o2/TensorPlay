@@ -462,154 +462,6 @@ inline miopenStatus_t cudnnFindConvolutionBackwardFilterAlgorithmEx(
 // which works for every dtype) and retry once.
 namespace tp_miopen_compat {
 
-template <class Find, class Exec>
-inline miopenStatus_t exec_with_invoker_register(Find find, Exec exec) {
-    miopenStatus_t s = exec();
-    if (s == miopenStatusSuccess) return s;
-    miopenConvAlgoPerf_t found;
-    int got = 0;
-    miopenStatus_t fs = find(&found, &got);
-    if (fs != miopenStatusSuccess || got == 0) return s;
-    return exec();
-}
-
-template <class Solution, class Immediate>
-inline miopenStatus_t exec_with_fallback(Solution solution, Immediate immediate) {
-    miopenStatus_t s = solution();
-    if (s == miopenStatusSuccess) return s;
-    return immediate();
-}
-
-}  // namespace tp_miopen_compat
-
-inline miopenStatus_t cudnnConvolutionForward(
-    miopenHandle_t handle, const void* alpha, cudnnTensorDescriptor_t xDesc,
-    const void* x, cudnnFilterDescriptor_t wDesc, const void* w,
-    cudnnConvolutionDescriptor_t convDesc, cudnnConvolutionFwdAlgo_t algo,
-    void* workSpace, size_t workSpaceSize, const void* beta,
-    cudnnTensorDescriptor_t yDesc, void* y) {
-    // The classic call runs first; on failure the immediate route takes over.
-    (void)algo;
-    miopenStatus_t s = miopenConvolutionForward(
-        handle, alpha, xDesc, x, wDesc, w, convDesc,
-        static_cast<miopenConvFwdAlgorithm_t>(algo), beta, yDesc, y, workSpace,
-        workSpaceSize);
-    if (s == miopenStatusSuccess) return s;
-    // The library registers the kernel invoker for a problem only during the
-    // measured search, so the classic execute stays unavailable until one find
-    // pass has run.  Do the (non-exhaustive) search with this call's own
-    // buffers and retry the classic execute before falling back to the
-    // immediate route.
-    {
-        miopenConvAlgoPerf_t perf;
-        int found = 0;
-        if (miopenFindConvolutionForwardAlgorithm(
-                handle, xDesc, x, wDesc, w, convDesc, yDesc, y, 1, &found,
-                &perf, workSpace, workSpaceSize, false) == miopenStatusSuccess &&
-            found > 0) {
-            s = miopenConvolutionForward(
-                handle, alpha, xDesc, x, wDesc, w, convDesc,
-                static_cast<miopenConvFwdAlgorithm_t>(algo), beta, yDesc, y,
-                workSpace, workSpaceSize);
-            if (s == miopenStatusSuccess) return s;
-        }
-    }
-    miopenConvSolution_t solution;
-    size_t count = 0;
-    s = miopenConvolutionForwardGetSolution(handle, wDesc, xDesc, convDesc,
-                                            yDesc, 1, &count, &solution);
-    if (s != miopenStatusSuccess || count == 0) return s;
-    return miopenConvolutionForwardImmediate(handle, wDesc, w, xDesc, x,
-                                             convDesc, yDesc, y, workSpace,
-                                             workSpaceSize,
-                                             solution.solution_id);
-}
-
-inline miopenStatus_t cudnnConvolutionBackwardData(
-    miopenHandle_t handle, const void* alpha, cudnnFilterDescriptor_t wDesc,
-    const void* w, cudnnTensorDescriptor_t dyDesc, const void* dy,
-    cudnnConvolutionDescriptor_t convDesc, cudnnConvolutionBwdDataAlgo_t algo,
-    void* workSpace, size_t workSpaceSize, const void* beta,
-    cudnnTensorDescriptor_t dxDesc, void* dx) {
-    (void)algo;
-    miopenStatus_t s = miopenConvolutionBackwardData(
-        handle, alpha, dyDesc, dy, wDesc, w, convDesc,
-        static_cast<miopenConvBwdDataAlgorithm_t>(algo), beta, dxDesc, dx,
-        workSpace, workSpaceSize);
-    if (s == miopenStatusSuccess) return s;
-    {
-        miopenConvAlgoPerf_t perf;
-        int found = 0;
-        if (miopenFindConvolutionBackwardDataAlgorithm(
-                handle, dyDesc, dy, wDesc, w, convDesc, dxDesc, dx, 1, &found,
-                &perf, workSpace, workSpaceSize,
-                false) == miopenStatusSuccess &&
-            found > 0) {
-            s = miopenConvolutionBackwardData(
-                handle, alpha, dyDesc, dy, wDesc, w, convDesc,
-                static_cast<miopenConvBwdDataAlgorithm_t>(algo), beta, dxDesc,
-                dx, workSpace, workSpaceSize);
-            if (s == miopenStatusSuccess) return s;
-        }
-    }
-    miopenConvSolution_t solution;
-    size_t count = 0;
-    s = miopenConvolutionBackwardDataGetSolution(handle, dyDesc, wDesc,
-                                                 convDesc, dxDesc, 1, &count,
-                                                 &solution);
-    if (s != miopenStatusSuccess || count == 0) return s;
-    return miopenConvolutionBackwardDataImmediate(handle, dyDesc, dy, wDesc, w,
-                                                  convDesc, dxDesc, dx,
-                                                  workSpace, workSpaceSize,
-                                                  solution.solution_id);
-}
-
-inline miopenStatus_t cudnnConvolutionBackwardFilter(
-    miopenHandle_t handle, const void* alpha, cudnnTensorDescriptor_t xDesc,
-    const void* x, cudnnTensorDescriptor_t dyDesc, const void* dy,
-    cudnnConvolutionDescriptor_t convDesc,
-    cudnnConvolutionBwdFilterAlgo_t algo, void* workSpace,
-    size_t workSpaceSize, const void* beta, cudnnFilterDescriptor_t dwDesc,
-    void* dw) {
-    (void)algo;
-    miopenStatus_t s = miopenConvolutionBackwardWeights(
-        handle, alpha, dyDesc, dy, xDesc, x, convDesc,
-        static_cast<miopenConvBwdWeightsAlgorithm_t>(algo), beta, dwDesc, dw,
-        workSpace, workSpaceSize);
-    if (s == miopenStatusSuccess) return s;
-    {
-        miopenConvAlgoPerf_t perf;
-        int found = 0;
-        if (miopenFindConvolutionBackwardWeightsAlgorithm(
-                handle, dyDesc, dy, xDesc, x, convDesc, dwDesc, dw, 1, &found,
-                &perf, workSpace, workSpaceSize,
-                false) == miopenStatusSuccess &&
-            found > 0) {
-            s = miopenConvolutionBackwardWeights(
-                handle, alpha, dyDesc, dy, xDesc, x, convDesc,
-                static_cast<miopenConvBwdWeightsAlgorithm_t>(algo), beta,
-                dwDesc, dw, workSpace, workSpaceSize);
-            if (s == miopenStatusSuccess) return s;
-        }
-    }
-    miopenConvSolution_t solution;
-    size_t count = 0;
-    s = miopenConvolutionBackwardWeightsGetSolution(handle, dyDesc, xDesc,
-                                                    convDesc, dwDesc, 1, &count,
-                                                    &solution);
-    if (s != miopenStatusSuccess || count == 0) return s;
-    return miopenConvolutionBackwardWeightsImmediate(handle, dyDesc, dy, xDesc,
-                                                     x, convDesc, dwDesc, dw,
-                                                     workSpace, workSpaceSize,
-                                                     solution.solution_id);
-}
-
-#define cudnnConvolutionBackwardBias miopenConvolutionBackwardBias
-
-// Host-side scalar storage matching a descriptor's compute type; the all-zero
-// bit pattern reads as 0.0 in both float and double.
-namespace tp_miopen_compat {
-
 inline const void* scalar_zero() {
     static const double zero = 0.0;
     return &zero;
@@ -638,7 +490,195 @@ inline const void* scalar_one(miopenDataType_t dt) {
                               : static_cast<const void*>(&one_f);
 }
 
+inline bool is_alpha_one_beta_zero(cudnnTensorDescriptor_t desc,
+                                   const void* alpha, const void* beta) {
+    if (!alpha || !beta) return false;
+    if (descriptor_dtype(desc) == miopenDouble) {
+        return *static_cast<const double*>(alpha) == 1.0 &&
+               *static_cast<const double*>(beta) == 0.0;
+    }
+    return *static_cast<const float*>(alpha) == 1.0f &&
+           *static_cast<const float*>(beta) == 0.0f;
+}
+
+template <class Find, class Exec>
+inline miopenStatus_t exec_with_invoker_register(Find find, Exec exec) {
+    miopenStatus_t s = exec();
+    if (s == miopenStatusSuccess) return s;
+    miopenConvAlgoPerf_t found;
+    int got = 0;
+    miopenStatus_t fs = find(&found, &got);
+    if (fs != miopenStatusSuccess || got == 0) return s;
+    return exec();
+}
+
+template <class Solution, class Immediate>
+inline miopenStatus_t exec_with_fallback(Solution solution, Immediate immediate) {
+    miopenStatus_t s = solution();
+    if (s == miopenStatusSuccess) return s;
+    return immediate();
+}
+
 }  // namespace tp_miopen_compat
+
+// Immediate-mode execution pairs directly with the solution-database query
+// used by cudnnGetConvolution*Algorithm_v7 and never triggers MIOpen's
+// "No invoker was registered. Was find executed?" stderr diagnostic or repeated
+// find passes when alpha == 1 && beta == 0.  Falls back to classic find+exec
+// (using the discovered perf algorithm) only when scaling differs or immediate
+// mode declines the configuration.
+inline miopenStatus_t cudnnConvolutionForward(
+    miopenHandle_t handle, const void* alpha, cudnnTensorDescriptor_t xDesc,
+    const void* x, cudnnFilterDescriptor_t wDesc, const void* w,
+    cudnnConvolutionDescriptor_t convDesc, cudnnConvolutionFwdAlgo_t algo,
+    void* workSpace, size_t workSpaceSize, const void* beta,
+    cudnnTensorDescriptor_t yDesc, void* y) {
+    if (tp_miopen_compat::is_alpha_one_beta_zero(yDesc, alpha, beta)) {
+        miopenConvSolution_t solution;
+        size_t count = 0;
+        if (miopenConvolutionForwardGetSolution(handle, wDesc, xDesc, convDesc,
+                                                yDesc, 1, &count, &solution) ==
+                miopenStatusSuccess &&
+            count > 0 && solution.workspace_size <= workSpaceSize) {
+            miopenStatus_t imm = miopenConvolutionForwardImmediate(
+                handle, wDesc, w, xDesc, x, convDesc, yDesc, y, workSpace,
+                workSpaceSize, solution.solution_id);
+            if (imm == miopenStatusSuccess) return imm;
+        }
+    }
+    miopenStatus_t s = miopenConvolutionForward(
+        handle, alpha, xDesc, x, wDesc, w, convDesc,
+        static_cast<miopenConvFwdAlgorithm_t>(algo), beta, yDesc, y, workSpace,
+        workSpaceSize);
+    if (s == miopenStatusSuccess) return s;
+    {
+        miopenConvAlgoPerf_t perf;
+        int found = 0;
+        if (miopenFindConvolutionForwardAlgorithm(
+                handle, xDesc, x, wDesc, w, convDesc, yDesc, y, 1, &found,
+                &perf, workSpace, workSpaceSize, false) == miopenStatusSuccess &&
+            found > 0) {
+            s = miopenConvolutionForward(
+                handle, alpha, xDesc, x, wDesc, w, convDesc, perf.fwd_algo,
+                beta, yDesc, y, workSpace, workSpaceSize);
+            if (s == miopenStatusSuccess) return s;
+        }
+    }
+    miopenConvSolution_t solution;
+    size_t count = 0;
+    s = miopenConvolutionForwardGetSolution(handle, wDesc, xDesc, convDesc,
+                                            yDesc, 1, &count, &solution);
+    if (s != miopenStatusSuccess || count == 0) return s;
+    return miopenConvolutionForwardImmediate(handle, wDesc, w, xDesc, x,
+                                             convDesc, yDesc, y, workSpace,
+                                             workSpaceSize,
+                                             solution.solution_id);
+}
+
+inline miopenStatus_t cudnnConvolutionBackwardData(
+    miopenHandle_t handle, const void* alpha, cudnnFilterDescriptor_t wDesc,
+    const void* w, cudnnTensorDescriptor_t dyDesc, const void* dy,
+    cudnnConvolutionDescriptor_t convDesc, cudnnConvolutionBwdDataAlgo_t algo,
+    void* workSpace, size_t workSpaceSize, const void* beta,
+    cudnnTensorDescriptor_t dxDesc, void* dx) {
+    if (tp_miopen_compat::is_alpha_one_beta_zero(dxDesc, alpha, beta)) {
+        miopenConvSolution_t solution;
+        size_t count = 0;
+        if (miopenConvolutionBackwardDataGetSolution(
+                handle, dyDesc, wDesc, convDesc, dxDesc, 1, &count,
+                &solution) == miopenStatusSuccess &&
+            count > 0 && solution.workspace_size <= workSpaceSize) {
+            miopenStatus_t imm = miopenConvolutionBackwardDataImmediate(
+                handle, dyDesc, dy, wDesc, w, convDesc, dxDesc, dx, workSpace,
+                workSpaceSize, solution.solution_id);
+            if (imm == miopenStatusSuccess) return imm;
+        }
+    }
+    miopenStatus_t s = miopenConvolutionBackwardData(
+        handle, alpha, dyDesc, dy, wDesc, w, convDesc,
+        static_cast<miopenConvBwdDataAlgorithm_t>(algo), beta, dxDesc, dx,
+        workSpace, workSpaceSize);
+    if (s == miopenStatusSuccess) return s;
+    {
+        miopenConvAlgoPerf_t perf;
+        int found = 0;
+        if (miopenFindConvolutionBackwardDataAlgorithm(
+                handle, dyDesc, dy, wDesc, w, convDesc, dxDesc, dx, 1, &found,
+                &perf, workSpace, workSpaceSize,
+                false) == miopenStatusSuccess &&
+            found > 0) {
+            s = miopenConvolutionBackwardData(
+                handle, alpha, dyDesc, dy, wDesc, w, convDesc,
+                perf.bwd_data_algo, beta, dxDesc, dx, workSpace,
+                workSpaceSize);
+            if (s == miopenStatusSuccess) return s;
+        }
+    }
+    miopenConvSolution_t solution;
+    size_t count = 0;
+    s = miopenConvolutionBackwardDataGetSolution(handle, dyDesc, wDesc,
+                                                 convDesc, dxDesc, 1, &count,
+                                                 &solution);
+    if (s != miopenStatusSuccess || count == 0) return s;
+    return miopenConvolutionBackwardDataImmediate(handle, dyDesc, dy, wDesc, w,
+                                                  convDesc, dxDesc, dx,
+                                                  workSpace, workSpaceSize,
+                                                  solution.solution_id);
+}
+
+inline miopenStatus_t cudnnConvolutionBackwardFilter(
+    miopenHandle_t handle, const void* alpha, cudnnTensorDescriptor_t xDesc,
+    const void* x, cudnnTensorDescriptor_t dyDesc, const void* dy,
+    cudnnConvolutionDescriptor_t convDesc,
+    cudnnConvolutionBwdFilterAlgo_t algo, void* workSpace,
+    size_t workSpaceSize, const void* beta, cudnnFilterDescriptor_t dwDesc,
+    void* dw) {
+    if (tp_miopen_compat::is_alpha_one_beta_zero(dwDesc, alpha, beta)) {
+        miopenConvSolution_t solution;
+        size_t count = 0;
+        if (miopenConvolutionBackwardWeightsGetSolution(
+                handle, dyDesc, xDesc, convDesc, dwDesc, 1, &count,
+                &solution) == miopenStatusSuccess &&
+            count > 0 && solution.workspace_size <= workSpaceSize) {
+            miopenStatus_t imm = miopenConvolutionBackwardWeightsImmediate(
+                handle, dyDesc, dy, xDesc, x, convDesc, dwDesc, dw, workSpace,
+                workSpaceSize, solution.solution_id);
+            if (imm == miopenStatusSuccess) return imm;
+        }
+    }
+    miopenStatus_t s = miopenConvolutionBackwardWeights(
+        handle, alpha, dyDesc, dy, xDesc, x, convDesc,
+        static_cast<miopenConvBwdWeightsAlgorithm_t>(algo), beta, dwDesc, dw,
+        workSpace, workSpaceSize);
+    if (s == miopenStatusSuccess) return s;
+    {
+        miopenConvAlgoPerf_t perf;
+        int found = 0;
+        if (miopenFindConvolutionBackwardWeightsAlgorithm(
+                handle, dyDesc, dy, xDesc, x, convDesc, dwDesc, dw, 1, &found,
+                &perf, workSpace, workSpaceSize,
+                false) == miopenStatusSuccess &&
+            found > 0) {
+            s = miopenConvolutionBackwardWeights(
+                handle, alpha, dyDesc, dy, xDesc, x, convDesc,
+                perf.bwd_weights_algo, beta, dwDesc, dw, workSpace,
+                workSpaceSize);
+            if (s == miopenStatusSuccess) return s;
+        }
+    }
+    miopenConvSolution_t solution;
+    size_t count = 0;
+    s = miopenConvolutionBackwardWeightsGetSolution(handle, dyDesc, xDesc,
+                                                    convDesc, dwDesc, 1, &count,
+                                                    &solution);
+    if (s != miopenStatusSuccess || count == 0) return s;
+    return miopenConvolutionBackwardWeightsImmediate(handle, dyDesc, dy, xDesc,
+                                                     x, convDesc, dwDesc, dw,
+                                                     workSpace, workSpaceSize,
+                                                     solution.solution_id);
+}
+
+#define cudnnConvolutionBackwardBias miopenConvolutionBackwardBias
 
 // y = alpha*bias + beta*y expressed through the elementwise tensor op.  A
 // must share C's shape and only B may broadcast, so y sits in the A slot with
@@ -676,38 +716,9 @@ inline miopenStatus_t cudnnConvolutionBiasActivationForward(
     (void)zDesc;
     (void)z;
     const void* zero = tp_miopen_compat::scalar_zero();
-    s = miopenConvolutionForward(handle, alpha1, xDesc, x, wDesc, w, convDesc,
-                                 algo, zero, yDesc, y, workSpace,
-                                 workSpaceSize);
-    if (s == miopenStatusSuccess) {
-        // fall through to the bias+activation tail below
-    } else {
-        // Same invoker-registration requirement as the plain forward: run the
-        // measured search once, then retry both entry points.
-        miopenConvAlgoPerf_t perf;
-        int found = 0;
-        miopenFindConvolutionForwardAlgorithm(
-            handle, xDesc, x, wDesc, w, convDesc, yDesc, y, 1, &found, &perf,
-            workSpace, workSpaceSize, false);
-        s = miopenConvolutionForward(handle, alpha1, xDesc, x, wDesc, w,
-                                     convDesc, algo, zero, yDesc, y,
-                                     workSpace, workSpaceSize);
-        if (s != miopenStatusSuccess) {
-            miopenConvSolution_t solution;
-            size_t count = 0;
-            if (miopenConvolutionForwardGetSolution(handle, wDesc, xDesc,
-                                                    convDesc, yDesc, 1, &count,
-                                                    &solution) !=
-                        miopenStatusSuccess ||
-                count == 0) {
-                return s;
-            }
-            s = miopenConvolutionForwardImmediate(
-                handle, wDesc, w, xDesc, x, convDesc, yDesc, y, workSpace,
-                workSpaceSize, solution.solution_id);
-            if (s != miopenStatusSuccess) return s;
-        }
-    }
+    s = cudnnConvolutionForward(handle, alpha1, xDesc, x, wDesc, w, convDesc,
+                                algo, workSpace, workSpaceSize, zero, yDesc, y);
+    if (s != miopenStatusSuccess) return s;
     miopenDataType_t dt = tp_miopen_compat::descriptor_dtype(yDesc);
     const void* one = tp_miopen_compat::scalar_one(dt);
     s = miopenOpTensor(handle, miopenTensorOpAdd, zero, yDesc, y, one, biasDesc,
