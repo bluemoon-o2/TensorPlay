@@ -107,7 +107,6 @@ class Kinetics(VisionDataset):
         _video_min_dimension: int = 0,
         _audio_samples: int = 0,
         _audio_channels: int = 0,
-        _legacy: bool = False,
         output_format: str = "TCHW",
     ) -> None:
 
@@ -117,17 +116,8 @@ class Kinetics(VisionDataset):
         self.num_download_workers = num_download_workers
 
         self.root = root
-        self._legacy = _legacy
-
-        if _legacy:
-            self.split_folder = root
-            self.split = "unknown"
-            output_format = "THWC"
-            if download:
-                raise ValueError("Cannot download the videos using legacy_structure.")
-        else:
-            self.split_folder = path.join(root, split)
-            self.split = verify_str_arg(split, arg="split", valid_values=["train", "val", "test"])
+        self.split_folder = path.join(root, split)
+        self.split = verify_str_arg(split, arg="split", valid_values=["train", "val", "test"])
 
         if download:
             self.download_and_process_videos()

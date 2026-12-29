@@ -371,9 +371,7 @@ class Benchmarker:
             if benchmark_fn is not None:
                 return benchmark_fn(self, _callable, warmup=warmup, rep=rep, **kwargs)
 
-            # Backward-compatible default:
-            # - CPU  -> CPU benchmark path
-            # - else -> GPU benchmark path (legacy behavior retained for non-CPU)
+            # Default dispatch: CPU -> benchmark_cpu, accelerator -> benchmark_gpu.
             if inferred_device == tp.device("cpu"):
                 return self.benchmark_cpu(_callable, warmup=warmup, rep=rep, **kwargs)
             return self.benchmark_gpu(_callable, warmup=warmup, rep=rep, **kwargs)

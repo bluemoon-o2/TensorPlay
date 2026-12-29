@@ -150,7 +150,7 @@ def to_tensor(pic: Union[PILImage, np.ndarray]) -> Tensor:
             pic = pic[:, :, None]
 
         img = tensorplay.from_numpy(pic.transpose((2, 0, 1))).contiguous()
-        # backward compatibility
+        # Scale uint8 images from [0, 255] to [0.0, 1.0].
         if img.dtype == tensorplay.uint8:
             return img.to(dtype=default_float_dtype).div(255)
         else:
@@ -427,11 +427,7 @@ def resize(
               images are still antialiased on bilinear or bicubic modes, because
               PIL doesn't support no antialias.
             - ``None``: equivalent to ``False`` for tensors and ``True`` for
-              PIL images. This value exists for legacy reasons and you probably
-              don't want to use it unless you really know what you are doing.
-
-            The default value changed from ``None`` to ``True`` in
-            v0.17, for the PIL and Tensor backends to be consistent.
+              PIL images.
 
     Returns:
         PIL Image or Tensor: Resized image.
@@ -629,11 +625,7 @@ def resized_crop(
               images are still antialiased on bilinear or bicubic modes, because
               PIL doesn't support no antialias.
             - ``None``: equivalent to ``False`` for tensors and ``True`` for
-              PIL images. This value exists for legacy reasons and you probably
-              don't want to use it unless you really know what you are doing.
-
-            The default value changed from ``None`` to ``True`` in
-            v0.17, for the PIL and Tensor backends to be consistent.
+              PIL images.
     Returns:
         PIL Image or Tensor: Cropped image.
     """
@@ -1535,13 +1527,8 @@ def elastic_transform(
     """
     if not tensorplay.compiler.is_compiling():
         _log_api_usage_once(elastic_transform)
-    # Backward compatibility with integer value
-    if isinstance(interpolation, int):
-        warnings.warn(
-            "Argument interpolation should be of type InterpolationMode instead of int. "
-            "Please, use InterpolationMode enum."
-        )
-        interpolation = _interpolation_modes_from_int(interpolation)
+    if not isinstance(interpolation, InterpolationMode):
+        raise TypeError("Argument interpolation should be an InterpolationMode enum")
 
     if not isinstance(displacement, tensorplay.Tensor):
         raise TypeError("Argument displacement should be a Tensor")

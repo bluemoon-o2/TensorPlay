@@ -289,8 +289,7 @@ def gen_attr_descriptor_import() -> str:
 
     import triton.compiler.compiler
 
-    # Note: this works because triton.compiler.compiler imports AttrsDescriptor from triton.backends.compiler
-    # When support for the legacy AttrsDescriptor is removed then this import path should be changed.
+    # Import AttrsDescriptor if exposed by the installed Triton compiler module.
     if hasattr(triton.compiler.compiler, "AttrsDescriptor"):
         return "from triton.compiler.compiler import AttrsDescriptor"
     else:

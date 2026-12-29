@@ -45,8 +45,6 @@ class MNIST(VisionDataset):
         ("t10k-labels-idx1-ubyte.gz", "ec29112dd5afa0611ce80d1b7f02629c"),
     ]
 
-    training_file = "training.pt"
-    test_file = "test.pt"
     classes = [
         "0 - zero",
         "1 - one",
@@ -71,10 +69,6 @@ class MNIST(VisionDataset):
         super().__init__(root, transform=transform, target_transform=target_transform)
         self.train = train  # training set or test set
 
-        if self._check_legacy_exist():
-            self.data, self.targets = self._load_legacy_data()
-            return
-
         if download:
             self.download()
 
@@ -82,21 +76,6 @@ class MNIST(VisionDataset):
             raise RuntimeError("Dataset not found. You can use download=True to download it")
 
         self.data, self.targets = self._load_data()
-
-    def _check_legacy_exist(self):
-        processed_folder_exists = os.path.exists(self.processed_folder)
-        if not processed_folder_exists:
-            return False
-
-        return all(
-            check_integrity(os.path.join(self.processed_folder, file)) for file in (self.training_file, self.test_file)
-        )
-
-    def _load_legacy_data(self):
-        # This is for BC only. We no longer cache the data in a custom binary, but simply read from the raw data
-        # directly.
-        data_file = self.training_file if self.train else self.test_file
-        return tensorplay.load(os.path.join(self.processed_folder, data_file), weights_only=True)
 
     def _load_data(self):
         image_file = f"{'train' if self.train else 't10k'}-images-idx3-ubyte"
@@ -135,10 +114,6 @@ class MNIST(VisionDataset):
     @property
     def raw_folder(self) -> str:
         return os.path.join(self.root, self.__class__.__name__, "raw")
-
-    @property
-    def processed_folder(self) -> str:
-        return os.path.join(self.root, self.__class__.__name__, "processed")
 
     @property
     def class_to_idx(self) -> dict[str, int]:
@@ -273,18 +248,8 @@ class EMNIST(MNIST):
 
     def __init__(self, root: Union[str, Path], split: str, **kwargs: Any) -> None:
         self.split = verify_str_arg(split, "split", self.splits)
-        self.training_file = self._training_file(split)
-        self.test_file = self._test_file(split)
         super().__init__(root, **kwargs)
         self.classes = self.classes_split_dict[self.split]
-
-    @staticmethod
-    def _training_file(split) -> str:
-        return f"training_{split}.pt"
-
-    @staticmethod
-    def _test_file(split) -> str:
-        return f"test_{split}.pt"
 
     @property
     def _file_prefix(self) -> str:
@@ -403,9 +368,6 @@ class QMNIST(MNIST):
             what = "train" if train else "test"
         self.what = verify_str_arg(what, "what", tuple(self.subsets.keys()))
         self.compat = compat
-        self.data_file = what + ".pt"
-        self.training_file = self.data_file
-        self.test_file = self.data_file
         super().__init__(root, train, **kwargs)
 
     @property

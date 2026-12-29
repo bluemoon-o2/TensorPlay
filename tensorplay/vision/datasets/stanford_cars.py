@@ -28,8 +28,6 @@ class StanfordCars(VisionDataset):
             and returns a transformed version. E.g, ``transforms.RandomCrop``
         target_transform (callable, optional): A function/transform that takes in the
             target and transforms it.
-        download (bool, optional): This parameter exists for backward compatibility but it does not
-            download the dataset, since the original URL is not available anymore.
         loader (callable, optional): A function to load an image given its path.
             By default, it uses PIL as its image loader, but users could also pass in
             ``tensorplay.vision.io.decode_image`` for decoding image data into tensors directly.
@@ -41,7 +39,6 @@ class StanfordCars(VisionDataset):
         split: str = "train",
         transform: Optional[Callable] = None,
         target_transform: Optional[Callable] = None,
-        download: bool = False,
         loader: Callable[[str], Any] = default_loader,
     ) -> None:
 
@@ -62,9 +59,6 @@ class StanfordCars(VisionDataset):
         else:
             self._annotations_mat_path = self._base_folder / "cars_test_annos_withlabels.mat"
             self._images_base_path = self._base_folder / "cars_test"
-
-        if download:
-            self.download()
 
         if not self._check_exists():
             raise RuntimeError("Dataset not found.")
@@ -100,6 +94,3 @@ class StanfordCars(VisionDataset):
             return False
 
         return self._annotations_mat_path.exists() and self._images_base_path.is_dir()
-
-    def download(self):
-        raise ValueError("The original URL is broken so the StanfordCars dataset cannot be downloaded anymore.")

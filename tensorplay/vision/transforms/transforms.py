@@ -321,11 +321,7 @@ class Resize(tensorplay.nn.Module):
               images are still antialiased on bilinear or bicubic modes, because
               PIL doesn't support no antialias.
             - ``None``: equivalent to ``False`` for tensors and ``True`` for
-              PIL images. This value exists for legacy reasons and you probably
-              don't want to use it unless you really know what you are doing.
-
-            The default value changed from ``None`` to ``True`` in
-            v0.17, for the PIL and Tensor backends to be consistent.
+              PIL images.
     """
 
     def __init__(self, size, interpolation=InterpolationMode.BILINEAR, max_size=None, antialias=True):
@@ -879,11 +875,7 @@ class RandomResizedCrop(tensorplay.nn.Module):
               images are still antialiased on bilinear or bicubic modes, because
               PIL doesn't support no antialias.
             - ``None``: equivalent to ``False`` for tensors and ``True`` for
-              PIL images. This value exists for legacy reasons and you probably
-              don't want to use it unless you really know what you are doing.
-
-            The default value changed from ``None`` to ``True`` in
-            v0.17, for the PIL and Tensor backends to be consistent.
+              PIL images.
     """
 
     def __init__(

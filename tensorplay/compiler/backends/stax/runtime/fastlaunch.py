@@ -92,7 +92,7 @@ def set_capture_stream(handle: Optional[int]) -> Optional[int]:
     Generated launchers resolve the raw launch stream through this module on
     every call (fast and slow paths alike).  During a CUDA capture window the
     native runtime runs on its capture side stream while the driver-level
-    query below still reports the legacy default stream, so kernels would be
+    query below still reports the default stream, so kernels would be
     launched outside the window and the recorded graph would stay empty.
     Returns the previous override for restoration.
     """

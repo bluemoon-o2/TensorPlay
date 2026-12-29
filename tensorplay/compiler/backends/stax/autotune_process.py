@@ -482,8 +482,7 @@ class TritonBenchmarkRequest(BenchmarkRequest):
             workspace_index = extra_args.index(WORKSPACE_ARG_PLACEHOLDER)
             extra_args[workspace_index] = workspace_tensor
 
-        # Newer version of triton add warmup argument to JITFunction.run.
-        # This code handles backward-compatibility.
+        # Pass warmup=False when Triton's JITFunction.run accepts it.
         warmup_arg = {}
         import inspect
 
