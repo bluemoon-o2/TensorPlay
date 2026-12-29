@@ -1181,9 +1181,9 @@ int tpx_py_probe_match(PyObject* const* args, Py_ssize_t nargs,
                        unsigned long long required_kw_mask) {
     // Whether a call serves this candidate and, when it does, how many of the
     // candidate's positional parameters it fills.  A return of -1 means the
-    // call is not this candidate's to serve; 0 means it is but a supplied
-    // parameter has the wrong kind; otherwise the return is the count of
-    // filled positional slots.
+    // call is not this candidate's to serve (wrong arity, unknown keyword,
+    // missing required keyword-only arg, or wrong argument kind); otherwise
+    // the return is the count of filled positional slots.
     //
     // Overload resolution picks a candidate on the shape of a call -- how many
     // arguments there are and what kind each is -- and that shape is settled
@@ -1213,7 +1213,7 @@ int tpx_py_probe_match(PyObject* const* args, Py_ssize_t nargs,
         // A required keyword-only parameter cannot be delivered positionally.
         if (required_kw_mask != 0) return -1;
         for (Py_ssize_t i = 0; i < nargs; ++i) {
-            if (!matches_kind(args[i], kinds[i])) return 0;
+            if (!matches_kind(args[i], kinds[i])) return -1;
         }
         return static_cast<int>(nargs);
     }
@@ -1236,13 +1236,13 @@ int tpx_py_probe_match(PyObject* const* args, Py_ssize_t nargs,
         if (slot < 64) delivered_kw_mask |= 1ull << slot;
         if (slot < arity) {
             PyObject* value = args[nargs + i];
-            if (!matches_kind(value, kinds[slot])) return 0;
+            if (!matches_kind(value, kinds[slot])) return -1;
             ++supplied;
         }
     }
     if ((delivered_kw_mask & required_kw_mask) != required_kw_mask) return -1;
     for (Py_ssize_t i = 0; i < nargs; ++i) {
-        if (!matches_kind(args[i], kinds[i])) return 0;
+        if (!matches_kind(args[i], kinds[i])) return -1;
     }
     return supplied;
 }

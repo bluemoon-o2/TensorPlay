@@ -149,3 +149,19 @@ def test_cpu_logsumexp_causal_inf_and_nan():
     assert math.isnan(out[3].item())
     assert math.isnan(out[4].item())
 
+
+def test_tensor_method_optional_overload_dispatch():
+    # Exercises overloaded 0-min-arity Tensor methods (clamp / sum / mean)
+    # with scalar, tensor, positional, and keyword arguments.
+    x = tp.tensor([-2.0, -0.5, 0.5, 3.0], dtype=tp.float32)
+    assert tp.allclose(x.clamp(min=0.0), tp.tensor([0.0, 0.0, 0.5, 3.0]))
+    assert tp.allclose(x.clamp(max=1.0), tp.tensor([-2.0, -0.5, 0.5, 1.0]))
+    assert tp.allclose(x.clamp(-1.0, 2.0), tp.tensor([-1.0, -0.5, 0.5, 2.0]))
+    lo = tp.tensor([-1.0, -1.0, 0.0, 0.0], dtype=tp.float32)
+    hi = tp.tensor([1.0, 1.0, 1.0, 2.0], dtype=tp.float32)
+    assert tp.allclose(x.clamp(min=lo), tp.tensor([-1.0, -0.5, 0.5, 3.0]))
+    assert tp.allclose(x.clamp(lo, hi), tp.tensor([-1.0, -0.5, 0.5, 2.0]))
+    assert abs(x.sum().item() - 1.0) < 1e-6
+    assert abs(x.reshape(2, 2).sum(dim=-1, keepdim=True)[0, 0].item() - (-2.5)) < 1e-6
+
+
