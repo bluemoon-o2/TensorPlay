@@ -1872,6 +1872,7 @@ else:
         "metrics",
         "monitor",
         "nested",
+        "serve",
         "onnx",
         "package",
         "quantum",
