@@ -43,16 +43,17 @@ class BackendRegistration:
 _BACKENDS: dict[str, BackendRegistration] = {}
 _BACKENDS_LOCK = threading.RLock()
 
-# Default backend ordering per accelerator family when backend="auto".
+# Default backend ordering per accelerator family (all 12 backends) when backend="auto".
 _DEFAULT_DEVICE_ORDER: dict[str, tuple[str, ...]] = {
     "cuda": ("tensorrt", "stax", "eager"),
     "metax": ("stax", "eager"),
+    "corex": ("stax", "eager"),
     "rocm": ("stax", "eager"),
     "dcu": ("stax", "eager"),
     "npu": ("npu", "stax", "eager"),
     "musa": ("musa", "stax", "eager"),
-    "mlu": ("magicmind", "eager"),
-    "gcu": ("gcu", "eager"),
+    "mlu": ("magicmind", "mlu", "stax", "eager"),
+    "gcu": ("gcu", "stax", "eager"),
     "mps": ("stax", "eager"),
     "vulkan": ("stax", "eager"),
     "cpu": ("stax", "eager"),
@@ -198,8 +199,24 @@ def _compile_stax(module: Any, *, dynamic: bool = False, options: dict[str, Any]
     return tp.compile(module, backend="stax", dynamic=dynamic, options=opts or None)
 
 
+_ALL_STAX_DEVICE_TYPES: tuple[str, ...] = (
+    "cuda",
+    "metax",
+    "corex",
+    "rocm",
+    "dcu",
+    "cpu",
+    "mps",
+    "vulkan",
+    "npu",
+    "musa",
+    "mlu",
+    "gcu",
+)
+
+
 def _stax_available(dev_type: str) -> bool:
-    if dev_type not in ("cuda", "metax", "rocm", "dcu", "cpu", "mps", "vulkan", "npu", "musa"):
+    if dev_type not in _ALL_STAX_DEVICE_TYPES:
         return False
     try:
         from tensorplay.compiler.backends import stax as _stax_mod
@@ -290,7 +307,7 @@ register_serve_backend(
     compile_fn=_compile_stax,
     is_available_fn=_stax_available,
     priority=20,
-    device_types=("cuda", "metax", "rocm", "dcu", "cpu", "mps", "vulkan", "npu", "musa"),
+    device_types=_ALL_STAX_DEVICE_TYPES,
     supports_graph_capture=True,
 )
 register_serve_backend(

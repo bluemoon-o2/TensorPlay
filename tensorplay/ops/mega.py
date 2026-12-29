@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Canonical Layer 0 accelerator primitive registry for the Mega ecosystem.
 
-Every hardware backend (CUDA, MetaX, ROCm, DCU, Ascend NPU, MUSA, MLU, GCU,
-MPS, Vulkan, CPU) registers its native fused implementations once here via
+Every hardware backend (CUDA, ROCm, MetaX, CoreX, DCU, Vulkan, MPS, CPU,
+plus out-of-tree Ascend NPU, MUSA, MLU, and GCU plugins — 12 backends total)
+registers its native fused implementations once here via
 :func:`register_mega_op`. Upper-layer runtimes (inference, training, RL, and
 compiled graph serving) invoke these canonical entry points rather than
 hardcoding vendor kernels or Triton imports.
@@ -18,6 +19,36 @@ from typing import Any, Callable
 import tensorplay as tp
 import tensorplay.nn.functional as F
 from tensorplay import Tensor
+
+CANONICAL_BACKENDS: tuple[str, ...] = (
+    "cpu",
+    "cuda",
+    "rocm",
+    "metax",
+    "corex",
+    "dcu",
+    "vulkan",
+    "mps",
+    "mlu",
+    "npu",
+    "musa",
+    "gcu",
+)
+
+_BACKEND_ALIASES: dict[str, str] = {
+    "iluvatar": "corex",
+    "ix": "corex",
+    "bi": "corex",
+    "maca": "metax",
+    "mx": "metax",
+    "ascend": "npu",
+    "cann": "npu",
+    "cambricon": "mlu",
+    "enflame": "gcu",
+    "tops": "gcu",
+    "hip": "rocm",
+    "hygon": "dcu",
+}
 
 CANONICAL_MEGA_OPS: tuple[str, ...] = (
     "paged_attention",
@@ -56,6 +87,7 @@ NF4_CODEBOOK: tuple[float, ...] = (
 )
 
 __all__ = [
+    "CANONICAL_BACKENDS",
     "CANONICAL_MEGA_OPS",
     "NF4_CODEBOOK",
     "register_mega_op",
@@ -99,8 +131,8 @@ def _normalize_backend(backend: Any) -> str:
     if name == "privateuseone":
         custom = _privateuse1_name()
         if custom:
-            return custom
-    return name
+            name = custom
+    return _BACKEND_ALIASES.get(name, name)
 
 
 def _privateuse1_name() -> str:
@@ -122,6 +154,16 @@ def _is_metax_cuda_active() -> bool:
     try:
         name = str(tp.cuda.get_device_name(0)).lower()
         return any(tok in name for tok in ("metax", "mx", "c500", "c550", "mars"))
+    except Exception:
+        return False
+
+
+def _is_corex_cuda_active() -> bool:
+    if not tp.cuda.is_available():
+        return False
+    try:
+        name = str(tp.cuda.get_device_name(0)).lower()
+        return any(tok in name for tok in ("iluvatar", "corex", "bi-v", "mr-v", "tianshu"))
     except Exception:
         return False
 
@@ -154,11 +196,16 @@ def _candidate_backends_for(resolved: str) -> tuple[str, ...]:
     candidates: list[str] = []
     if resolved:
         candidates.append(resolved)
-    if resolved == "cuda" and _is_metax_cuda_active():
-        # Allow MetaX-specific overrides registered under "metax" to win on
-        # MetaX CUDA-ABI hardware before falling back to generic "cuda".
-        candidates.insert(0, "metax")
-    elif resolved == "metax":
+    if resolved == "cuda":
+        if _is_metax_cuda_active():
+            # Allow MetaX-specific overrides registered under "metax" to win on
+            # MetaX CUDA-ABI hardware before falling back to generic "cuda".
+            candidates.insert(0, "metax")
+        elif _is_corex_cuda_active():
+            # Allow CoreX-specific overrides registered under "corex" to win on
+            # Iluvatar CoreX CUDA-ABI hardware before falling back to generic "cuda".
+            candidates.insert(0, "corex")
+    elif resolved in ("metax", "corex"):
         candidates.append("cuda")
     custom = _privateuse1_name()
     if resolved and custom and resolved == custom:

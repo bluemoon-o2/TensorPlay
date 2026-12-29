@@ -25,6 +25,7 @@ from tensorplay.nn.cache import (
     unregister_vmm_backend,
 )
 from tensorplay.ops.mega import (
+    CANONICAL_BACKENDS,
     CANONICAL_MEGA_OPS,
     deform_conv2d,
     dequantize_nf4,
@@ -312,3 +313,59 @@ def test_slab_paged_cache_cow_suspend_resume_and_factory():
         assert is_vmm_available("fakevmm") is True
     finally:
         assert unregister_vmm_backend("fakevmm") is True
+
+
+def test_all_twelve_backends_mega_ops_and_serve_auto():
+    from tensorplay.serve import resolve_serve_backend
+
+    expected_12 = {
+        "cpu",
+        "cuda",
+        "rocm",
+        "metax",
+        "corex",
+        "dcu",
+        "vulkan",
+        "mps",
+        "mlu",
+        "npu",
+        "musa",
+        "gcu",
+    }
+    assert len(CANONICAL_BACKENDS) == 12
+    assert set(CANONICAL_BACKENDS) == expected_12
+
+    # Verify alias normalization for CoreX and other accelerator names.
+    assert detect_backend("corex") == "corex"
+    assert detect_backend("corex:0") == "corex"
+    assert detect_backend("iluvatar") == "corex"
+    assert detect_backend("ix") == "corex"
+    assert detect_backend("maca") == "metax"
+    assert detect_backend("ascend") == "npu"
+    assert detect_backend("cambricon") == "mlu"
+    assert detect_backend("enflame") == "gcu"
+
+    # Every one of the 12 backends supports mega op registration, dispatch, and
+    # GraphRuntime backend="auto" resolution cleanly.
+    x = tp.ones(2, 4)
+    for idx, backend in enumerate(CANONICAL_BACKENDS):
+        scale = float(idx + 2)
+        seen: list[str] = []
+
+        def _impl(inp, weight=None, eps=1e-6, *, normalized_shape=None, _b=backend, _s=scale):
+            del weight, eps, normalized_shape
+            seen.append(_b)
+            return inp * _s
+
+        register_mega_op("rms_norm", backend, _impl, priority=100)
+        try:
+            assert has_mega_op("rms_norm", backend)
+            assert resolve_mega_op("rms_norm", backend=backend) is _impl
+            out = rms_norm(x, backend=backend)
+            assert seen == [backend]
+            assert tp.allclose(out, tp.full((2, 4), scale))
+        finally:
+            assert unregister_mega_op("rms_norm", backend) is True
+
+        reg = resolve_serve_backend("auto", device=backend)
+        assert reg.name in ("tensorrt", "npu", "musa", "magicmind", "mlu", "gcu", "stax", "eager")

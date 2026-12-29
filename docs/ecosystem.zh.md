@@ -13,7 +13,7 @@
 
 TensorPlay 是整个无环、跨硬件 AI 生态的 **Layer 0 底座**。上层运行时不再各自复制张量引擎、重写硬件核或互相循环依赖，而是统一落在同一套张量运行时、分发器、自动微分、编译器与标准加速原语之上。
 
-本文介绍这套栈中可自行部署的分层与对应开源仓库（完整工程契约、多芯片接入与防臃肿门禁详见 [**新一代架构工程手册**](./architecture-nextgen.zh.md)）。托管服务见 [tensorplay.cn](https://www.tensorplay.cn/zh-CN/)、[MegaHub](https://mega.tensorplay.cn/) 与 [download.tensorplay.cn](https://download.tensorplay.cn/)。
+本文介绍这套栈中可自行部署的分层与对应开源仓库。托管服务见 [tensorplay.cn](https://www.tensorplay.cn/zh-CN/)、[MegaHub](https://mega.tensorplay.cn/) 与 [download.tensorplay.cn](https://download.tensorplay.cn/)。
 
 ## 四层无环架构（严格 3 个 Mega 产品仓）
 
@@ -71,7 +71,7 @@ flowchart TB
 | **Mega 产品仓 3 — RL 编排** | **[megaRL](https://github.com/ohtensorplay/megarl)**（`src/megarl/`、`recipes/`） | 精简 `OrchestrationRuntime`（异步策略版本控制、陈旧度准入、统一 `WeightDeltaStream` `MGWS` v1、`UnifiedRuntimeLifecycle`，复用 `megaTrain.StepExecutor` 与 `megaInfer/rust/control-plane`，零第三方张量库依赖）；可选隔离包 `recipes/`（`megarl-recipes`：10 篇 `dllm` RL 算法 + `rl_envs`） |
 | **中心与序列化** | **[MegaHub](https://mega.tensorplay.cn/)** · **[megatensors](https://github.com/ohtensorplay/megatensors)** | 开源模型/数据集/Space 中心、`.mega` 检查点、`mega://` 流式分片、Hub v2 TOML 清单 |
 | **编译后端插件** | **[tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt)** | `tp.compile(..., backend="tensorrt")`，完整覆盖 CNN/ConvNeXt/MobileNet/Swin/UNet/ViT 单引擎降级、FP8/NVFP4、`refit()` 与 TRT+Stax 混合切分 |
-| **设备后端插件** | **[tensorplay-npu](https://github.com/ohtensorplay/tensorplay-npu)** · **[tensorplay-musa](https://github.com/ohtensorplay/tensorplay-musa)** · **[tensorplay-mlu](https://github.com/ohtensorplay/tensorplay-mlu)** · **[tensorplay-gcu](https://github.com/ohtensorplay/tensorplay-gcu)** | 基于 `PrivateUse1` 槽位的树外插件，统一注册 `tensorplay.ops.mega` 原语、`ACLGraph`/`MUSAGraph`、VMM 探测与 `GraphRuntime` 后端；MetaX、天数智芯 CoreX 与海光 DCU 另提供树内后端 |
+| **设备后端插件（共 12 后端：8 树内 + 4 树外）** | **[tensorplay-npu](https://github.com/ohtensorplay/tensorplay-npu)** · **[tensorplay-musa](https://github.com/ohtensorplay/tensorplay-musa)** · **[tensorplay-mlu](https://github.com/ohtensorplay/tensorplay-mlu)** · **[tensorplay-gcu](https://github.com/ohtensorplay/tensorplay-gcu)** | 4 个基于 `PrivateUse1` 槽位的树外插件，统一注册 `tensorplay.ops.mega` 原语、`ACLGraph`/`MUSAGraph`/`GCUGraph`、VMM 探测与 `GraphRuntime` 后端；另含 8 个树内后端（`cpu`、`cuda`、`rocm`、`metax` 沐曦、`corex` 天数智芯、`dcu` 海光、`vulkan`、`mps`） |
 
 ## 从哪里开始
 
