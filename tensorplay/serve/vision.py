@@ -21,10 +21,179 @@ from tensorplay import Tensor
 from .runtime import GraphRuntime, GraphRuntimeConfig
 
 __all__ = [
+    "VisionPreprocessConfig",
+    "GpuVisionPreprocessor",
     "VisionTowerSpec",
     "Conv3dVisionTower",
     "VisionTowerRunner",
 ]
+
+_IMAGENET_MEAN = (0.485, 0.456, 0.406)
+_IMAGENET_STD = (0.229, 0.224, 0.225)
+
+
+@dataclass(frozen=True)
+class VisionPreprocessConfig:
+    """Configuration for :class:`GpuVisionPreprocessor`."""
+
+    resize_size: int | tuple[int, int] | None = (224, 224)
+    crop_size: int | tuple[int, int] | None = None
+    interpolation: str = "bilinear"  # "bilinear" | "bicubic" | "nearest"
+    mean: tuple[float, ...] = _IMAGENET_MEAN
+    std: tuple[float, ...] = _IMAGENET_STD
+    rescale_uint8: bool = True
+    input_layout: str = "auto"  # "auto" | "nchw" | "nhwc"
+    patch_size: int | None = None
+    temporal_patch_size: int = 1
+    dtype: Any = None
+    device: Any = None
+
+
+class GpuVisionPreprocessor(nn.Module):
+    """Pure GPU/accelerator vision preprocessing eliminating CPU PIL bottlenecks.
+
+    Accepts 3-D ``[H, W, C]``/``[C, H, W]``, 4-D ``[B, H, W, C]``/``[B, C, H, W]``,
+    or 5-D video ``[B, T, H, W, C]``/``[B, C, T, H, W]`` tensors (``uint8`` or
+    floating-point), moves them to the target accelerator if needed, and runs
+    resize, center-crop, channel normalization, and optional patchification
+    purely with tensor ops on device.
+    """
+
+    def __init__(self, config: VisionPreprocessConfig | None = None) -> None:
+        super().__init__()
+        self.config = config if config is not None else VisionPreprocessConfig()
+        if self.config.interpolation not in ("bilinear", "bicubic", "nearest"):
+            raise ValueError(
+                f"Unsupported interpolation mode {self.config.interpolation!r}; "
+                "expected 'bilinear', 'bicubic', or 'nearest'"
+            )
+        mean_t = tp.tensor(self.config.mean, dtype=tp.float32).view(1, -1, 1, 1)
+        std_t = tp.tensor(self.config.std, dtype=tp.float32).view(1, -1, 1, 1)
+        self.register_buffer("_mean", mean_t)
+        self.register_buffer("_std", std_t)
+        if self.config.device is not None:
+            self.to(device=self.config.device)
+
+    def _to_nchw(self, x: Tensor) -> tuple[Tensor, bool, int]:
+        """Convert 3-D/4-D/5-D input to 4-D ``[N, C, H, W]``; returns ``(t4, is_video, T)``."""
+        layout = self.config.input_layout.lower()
+        c_expected = int(self._mean.shape[1])
+
+        if x.dim() == 3:
+            if layout == "nhwc" or (layout == "auto" and int(x.shape[-1]) == c_expected and int(x.shape[0]) != c_expected):
+                x = x.permute(2, 0, 1).unsqueeze(0)
+            else:
+                x = x.unsqueeze(0)
+            return x, False, 1
+
+        if x.dim() == 4:
+            if layout == "nhwc" or (layout == "auto" and int(x.shape[-1]) == c_expected and int(x.shape[1]) != c_expected):
+                x = x.permute(0, 3, 1, 2)
+            return x, False, 1
+
+        if x.dim() == 5:
+            # Video: [B, T, H, W, C] or [B, C, T, H, W]
+            if layout == "nhwc" or (layout == "auto" and int(x.shape[-1]) == c_expected and int(x.shape[1]) != c_expected):
+                b, t_len, h, w, c = x.shape
+                x4 = x.permute(0, 1, 4, 2, 3).reshape(b * t_len, c, h, w)
+            else:
+                b, c, t_len, h, w = x.shape
+                x4 = x.permute(0, 2, 1, 3, 4).reshape(b * t_len, c, h, w)
+            return x4, True, int(t_len)
+
+        raise ValueError(
+            f"GpuVisionPreprocessor expects 3-D, 4-D, or 5-D tensor, got shape {tuple(x.shape)}"
+        )
+
+    def _compute_resize_hw(self, h: int, w: int) -> tuple[int, int]:
+        spec = self.config.resize_size
+        assert spec is not None
+        if isinstance(spec, int):
+            if h <= w:
+                new_h = spec
+                new_w = max(1, int(round(w * (spec / float(h)))))
+            else:
+                new_w = spec
+                new_h = max(1, int(round(h * (spec / float(w)))))
+            return new_h, new_w
+        return int(spec[0]), int(spec[1])
+
+    def _center_crop(self, x: Tensor) -> Tensor:
+        crop = self.config.crop_size
+        if crop is None:
+            return x
+        ch, cw = (crop, crop) if isinstance(crop, int) else (int(crop[0]), int(crop[1]))
+        h, w = int(x.shape[2]), int(x.shape[3])
+        if ch > h or cw > w:
+            raise ValueError(f"crop_size {(ch, cw)} exceeds resized spatial dims {(h, w)}")
+        top = (h - ch) // 2
+        left = (w - cw) // 2
+        return x[:, :, top : top + ch, left : left + cw]
+
+    def _patchify(self, x: Tensor, is_video: bool) -> Tensor:
+        p = self.config.patch_size
+        if p is None:
+            return x
+        if is_video:
+            # x: [B, C, T, H, W] -> [B, T'*H'*W', C*tp*p*p]
+            b, c, t_len, h, w = x.shape
+            tp_sz = int(self.config.temporal_patch_size)
+            if t_len % tp_sz != 0 or h % p != 0 or w % p != 0:
+                raise ValueError(
+                    f"Video dims {(t_len, h, w)} not divisible by patch {(tp_sz, p, p)}"
+                )
+            t_p, h_p, w_p = t_len // tp_sz, h // p, w // p
+            return (
+                x.reshape(b, c, t_p, tp_sz, h_p, p, w_p, p)
+                .permute(0, 2, 4, 6, 1, 3, 5, 7)
+                .reshape(b, t_p * h_p * w_p, c * tp_sz * p * p)
+            )
+        # x: [B, C, H, W] -> [B, H'*W', C*p*p]
+        b, c, h, w = x.shape
+        if h % p != 0 or w % p != 0:
+            raise ValueError(f"Image dims {(h, w)} not divisible by patch_size {p}")
+        h_p, w_p = h // p, w // p
+        return (
+            x.reshape(b, c, h_p, p, w_p, p)
+            .permute(0, 2, 4, 1, 3, 5)
+            .reshape(b, h_p * w_p, c * p * p)
+        )
+
+    def forward(self, images: Tensor) -> Tensor:
+        target_dev = self.config.device if self.config.device is not None else self._mean.device
+        x = images
+        if str(x.device) != str(target_dev):
+            x = x.to(device=target_dev, non_blocking=(x.device.type == "cpu"))
+
+        x4, is_video, t_len = self._to_nchw(x)
+        was_uint8 = x4.dtype == tp.uint8
+        x4 = x4.to(tp.float32)
+        if was_uint8 and self.config.rescale_uint8:
+            x4 = x4 * (1.0 / 255.0)
+
+        if self.config.resize_size is not None:
+            nh, nw = self._compute_resize_hw(int(x4.shape[2]), int(x4.shape[3]))
+            if int(x4.shape[2]) != nh or int(x4.shape[3]) != nw:
+                interp_kwargs: dict[str, Any] = {"size": (nh, nw), "mode": self.config.interpolation}
+                if self.config.interpolation in ("bilinear", "bicubic"):
+                    interp_kwargs["align_corners"] = False
+                x4 = F.interpolate(x4, **interp_kwargs)
+
+        x4 = self._center_crop(x4)
+        mean = self._mean.to(device=x4.device, dtype=tp.float32)
+        std = self._std.to(device=x4.device, dtype=tp.float32)
+        x4 = (x4 - mean) / std
+
+        out_dtype = self.config.dtype
+        if out_dtype is not None and x4.dtype != out_dtype:
+            x4 = x4.to(out_dtype)
+
+        if is_video:
+            n_tot, c, h, w = x4.shape
+            b = n_tot // t_len
+            out = x4.reshape(b, t_len, c, h, w).permute(0, 2, 1, 3, 4).contiguous()
+            return self._patchify(out, is_video=True)
+        return self._patchify(x4.contiguous(), is_video=False)
 
 
 @dataclass(frozen=True)

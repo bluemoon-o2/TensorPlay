@@ -26,9 +26,17 @@ Key capabilities:
   captured accelerator graphs so co-located RL or multimodal workers reclaim
   device memory cleanly.
 - **Dynamic-resolution VLM vision & 5-D `Conv3d` ViT**:
-  :class:`Conv3dVisionTower` and :class:`VisionTowerRunner` natively execute
-  4-D images, heterogeneous multi-resolution image batches (`encode_dynamic`),
-  and 5-D spatiotemporal `[B, C, T, H, W]` patch-tube ViTs.
+  :class:`GpuVisionPreprocessor` runs pure GPU/accelerator tensor resize,
+  center-crop, channel normalization, and optional patchification (eliminating
+  CPU PIL bottlenecks); :class:`Conv3dVisionTower` and
+  :class:`VisionTowerRunner` natively execute 4-D images, heterogeneous
+  multi-resolution image batches (`encode_dynamic`), and 5-D spatiotemporal
+  `[B, C, T, H, W]` patch-tube ViTs.
+- **Multi-model DAG ensembles (`GraphEnsemble`)**:
+  composes preprocessing, encoders, and downstream heads into a validated
+  acyclic DAG (`GraphEnsemble.sequential` or arbitrary branching/merging
+  `EnsembleNode` graphs) with zero-copy device tensor handoff and unified
+  `sleep()`/`wake()` propagation.
 - **Unified export hooks**: `runtime.export(path, example_inputs, fmt="auto")`
   emits `.play` v2, TensorRT `.engine`, or `.onnx` artifacts.
 

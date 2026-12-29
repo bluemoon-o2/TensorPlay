@@ -10,6 +10,7 @@ from .backends import (
     unregister_serve_backend,
 )
 from .batcher import BatchRequest, DynamicBatcher
+from .ensemble import EnsembleNode, EnsembleStats, GraphEnsemble
 from .export import (
     export_artifact,
     export_onnx,
@@ -23,6 +24,8 @@ from .runtime import (
 )
 from .vision import (
     Conv3dVisionTower,
+    GpuVisionPreprocessor,
+    VisionPreprocessConfig,
     VisionTowerRunner,
     VisionTowerSpec,
 )
@@ -32,9 +35,14 @@ __all__ = [
     "BatchRequest",
     "Conv3dVisionTower",
     "DynamicBatcher",
+    "EnsembleNode",
+    "EnsembleStats",
+    "GpuVisionPreprocessor",
+    "GraphEnsemble",
     "GraphExecutionStats",
     "GraphRuntime",
     "GraphRuntimeConfig",
+    "VisionPreprocessConfig",
     "VisionTowerRunner",
     "VisionTowerSpec",
     "export_artifact",
