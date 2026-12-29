@@ -9,105 +9,86 @@
 </p>
 
 > **Travel light. Reach the frontier.**
-> An open full stack for the next era of AI. From core compute to training, RL, inference, and MegaHub — unified across multiple hardware families.
+> One compiled tensor and memory substrate, physics-split minimal runtimes, and declarative data-first models — from datacenter accelerators to zero-Python edge binaries.
 
-TensorPlay is the core of an open-source ecosystem rather than a single library. Each project owns one layer of the stack, and every layer reuses the same tensor runtime, dispatcher and kernels instead of shipping its own engine.
+TensorPlay is the Layer 0 core of an acyclic, multi-accelerator AI ecosystem. Every upper layer reuses the same tensor runtime, dispatcher, autograd engine, compiler, and canonical accelerator primitives instead of shipping duplicate engines or hardcoding vendor kernels.
 
-This page describes the self-hostable layers of that stack and the open-source project that fills each one. Hosted ecosystem services live at [tensorplay.cn](https://www.tensorplay.cn/), [MegaHub](https://mega.tensorplay.cn/), and [download.tensorplay.cn](https://download.tensorplay.cn/).
+This page describes the self-hostable layers of the stack and the open-source repository owning each layer. Hosted services live at [tensorplay.cn](https://www.tensorplay.cn/), [MegaHub](https://mega.tensorplay.cn/), and [download.tensorplay.cn](https://download.tensorplay.cn/).
 
-## Layers at a glance
-
-| Layer | Components | Responsibility |
-| --- | --- | --- |
-| **Tensor & kernel core** | TensorPlay (`p10`, `tensorplay`) | tensor storage and layout, dispatcher, CPU/CUDA/ROCm kernels, device abstraction |
-| **Autograd** | `tpx` | explicit computation-graph construction and backward execution, decoupled from the core |
-| **Graph compiler** | `stax`, `tp.compile` | static graph capture, operator fusion, native lowering of custom ops |
-| **Export & packaging** | `tensorplay.export`, `tensorplay.onnx`, `tensorplay.package` | graph export, ONNX interchange, self-contained Python model archives |
-| **Compiler backends** | `tensorplay-tensorrt` | TensorRT lowering through `tp.compile(..., backend="tensorrt")` |
-| **Model optimization** | `tensorplay.ao` | post-training and quantization-aware quantization, native quantized modules, pruning |
-| **Custom operators** | `tensorplay.library` | op registration with fake/meta and autograd formulas; bring-your-own Triton kernels |
-| **Distributed** | `tensorplay.distributed`, `tprun` | FSDP, tensor and pipeline parallel, device mesh, elastic launch, RPC, distributed checkpoint |
-| **Model & data API** | `tensorplay.nn`, `tensorplay.optim`, `tensorplay.utils.data` | modules, containers, losses, optimizers and schedulers, `Dataset` / `DataLoader`; LLM blocks, attention variants, KV caches, autoregressive generation |
-| **Domain stacks** | `tensorplay.audio`, `tensorplay.metrics`, `tensorplay.lumen`, `tensorplay.snn`, `tensorplay.quantum` | audio I/O and transforms, stateful and functional metrics, interpretability, spiking neural networks, quantum circuit simulation |
-| **Training core** | `megaTrain` | optimizers, FSDP / compile / AMP, gradient accumulation and clipping, token-budget packing, checkpoint and RNG restore, generic CE/KL objectives |
-| **Inference & serving** | `MegaInfer` | continuous batching, paged and prefix KV cache, quantized KV, multi-LoRA, CUDA Graph, OpenAI/Anthropic-compatible APIs, multimodal input, structured output |
-| **RL post-training** | `megaRL` | asynchronous control plane, token-level policy versioning, staleness budget, delta weight sync, GRPO / PPO / DAPO / DPO and distillation, agentic and diffusion-LM RL |
-| **Hub & serialization** | `megatensors`, `.mega` | hub repository client, streaming shard loading, signed artifacts, `.mega` checkpoints |
-| **Observability** | `tensorplay-observability`, `tensorplay.profiler` | Prometheus metrics, OTLP traces, JSON/human logs, training trackers; CPU/GPU traces, memory profiling, Chrome trace export |
-| **Device backends** | `tensorplay-npu` / `mlu` / `musa` / `gcu` | out-of-tree accelerator plugins built on the `PrivateUse1` slot; MetaX, Iluvatar CoreX, and Hygon DCU additionally ship in-tree |
-
-## One stack, three workloads
-
-The training, inference and post-training layers are separate projects, but not separate stacks: they all land on the same TensorPlay operators and the same autograd engine.
+## Four-Layer Acyclic Architecture
 
 ```mermaid
 flowchart TB
-    hub["megatensors · .mega checkpoints"]
-    mt["megaTrain — training core"]
-    ml["MegaInfer — inference & serving"]
-    mr["megaRL — RL post-training"]
-    obs["tensorplay-observability"]
-    core["TensorPlay — p10 · tpx · stax · nn"]
-    dev["CUDA · ROCm · MPS · Vulkan · MetaX · CoreX · DCU · MLU · NPU · MUSA · GCU"]
+    L3["Layer 3 · megaRecipe\nExternal recipes & labs (dLLM 10 papers, RL envs, Diffusion/Embodied/Physics/CUA)"]
+    L2["Layer 2 · megaModel\nmega_spec (pure stdlib IR) + mega_models (pure nn.Module packs)"]
 
-    hub --> mt
-    mt -->|weights| ml
-    ml <-->|rollouts / weight updates| mr
-    mt -->|update step| mr
-    ml --> core
-    mt --> core
-    mr --> core
-    ml --> obs
-    mr --> obs
-    core --> dev
+    subgraph L1["Layer 1 · Physics-Split Minimal Runtimes"]
+      GR["GraphRuntime (tensorplay.serve)\nStateless/spatial CNN · Swin · ViT · 5D Conv3d VLM · DiT"]
+      TR["MegaInfer (TokenRuntime)\nStateful LLM · MoE · GDN · Cont. Batch · Radix KV"]
+      TN["megaTrain (TrainRuntime)\nStepExecutor · ParallelPlan · DCP · Vision & LLM"]
+      RL["megaRL (OrchestrationRuntime)\nAsync RL · WeightDeltaStream · UnifiedRuntimeLifecycle"]
+    end
+
+    subgraph P05["Plane 0.5 · Shared Control Plane & Observability"]
+      CP["megaControlPlane (Rust)\nprotocol · gateway (/v1/vision/infer, /v1/graph/*) · radix · router"]
+      OBS["tensorplay-observability\nPrometheus · OTLP · EvidenceLedger · tp_observability.search"]
+    end
+
+    L0["Layer 0 · TensorPlay Core\np10 · tpx · Stax Gen-3 (dynamic=True, B>=1) · ops.mega (13 ops) · accelerator.Graph · VMM/Slab KV · .play v2 C11 · Hub v2 Vision"]
+    HW["Hardware & Compiler Plugins\nCUDA · ROCm · MetaX · CoreX · DCU · MPS · Vulkan · tensorplay-tensorrt · NPU · MUSA · MLU · GCU"]
+
+    L3 --> L2
+    L3 --> L1
+    L1 --> L2
+    RL --> TR
+    RL --> TN
+    TR --> GR
+    L1 --> P05
+    L2 --> L0
+    L1 --> L0
+    L0 --> HW
 ```
 
-Three consequences shape the ecosystem:
+### Architectural Invariants
 
-- **Shared semantics.** A model trained by megaTrain and served by MegaInfer runs through the same kernels and the same tensor layout rules, so numeric differences come from the model or the recipe, not from a second engine.
-- **Composition instead of duplication.** megaRL declares MegaInfer as its rollout backend and megaTrain as its update step; it adds scheduling, versioning and weight transport rather than a third training loop.
-- **Hardware is a layer, not a fork.** All projects target multiple backend families through one dispatcher; accelerator plugins are installed as packages, not vendored forks.
+1. **Acyclic DAG dependencies.** Models (`megaModel`) depend only on Layer 0 (`tensorplay`) and pure-stdlib `mega_spec` schemas — never on training, inference, or RL runtimes. Runtimes never cross-import each other's internals.
+2. **Split by execution physics, not by modality silos.**
+   - **Stateful sequence physics** (ragged continuous batching, persistent paged/radix KV and linear-RNN states, multi-LoRA, speculative decoding) lives in **`MegaInfer`** (`TokenRuntime`).
+   - **Stateless and bounded-step spatial graph physics** (CNN, ConvNeXt, Swin, standalone ViT, 5-D Conv3d VLM vision towers, diffusion steps, VLA/physics heads) lives in **`tensorplay.serve.GraphRuntime`**, which `MegaInfer` embeds in-process for zero-copy VLM vision encoding and which mounts onto the shared Rust gateway for standalone HTTP serving.
+3. **Hardware adaptation is confined to Layer 0.** All 13 canonical accelerator primitives (`tensorplay.ops.mega`), capture/replay graphs (`tp.accelerator.Graph()`), VMM/slab KV storage (`VMMPagedCache` / `SlabPagedCache`), and `Stax` / `GraphRuntime` backend plugins register once against Layer 0 — eliminating vendor lock-in in upper runtimes.
+4. **Data-first declarations, zero legacy baggage.** Pretrained weights (`tensorplay.vision` Hub v2 TOML manifests), model architectures (`mega_spec`), distributed placements (`ParallelPlan`), and optimization trials (`tp_observability.search`) are declarative data, while external interoperability remains bidirectional across Hugging Face `safetensors` / `config.json` / `tokenizer.json`, OpenAI / Anthropic HTTP APIs, TensorRT `.engine`, ONNX, and `.play v2`.
 
-## Find your entry point
+## Layers at a Glance
+
+| Layer | Repository / Module | Responsibility |
+| --- | --- | --- |
+| **Layer 0 — Core & Compiler** | **[TensorPlay](https://github.com/bluemoon-o2/TensorPlay)** (`p10`, `tpx`, `stax`, `ops.mega`, `accelerator`, `distributed`, `export.play`, `vision`, `serve`) | C++20 tensor runtime & 128-bit dispatcher, C11 Stable ABI v1.0, `tpx` DAG autograd, **Stax Gen-3** (`dynamic=True` symbolic shapes, `B>=1` multi-backend lowering, persistent megakernels, `.play v2` zero-Python C11 edge runtime), 13 canonical `tensorplay.ops.mega` primitives, unified `tp.accelerator.Graph()`, `VMMPagedCache` + non-CUDA `SlabPagedCache`, in-process `tensorplay.serve.GraphRuntime`, Hub v2 TOML `tensorplay.vision` (139 artifacts), `DeviceMesh`/`DTensor`/FSDP2/TP/CP/PP/`DCP` |
+| **Plane 0.5 — Control Plane** | **[megaControlPlane](https://github.com/ohtensorplay/megacontrolplane)** | Shared Rust workspace (`mega-cp-protocol`, `mega-cp-observability`, `mega-cp-radix`, `mega-cp-router`, `mega-cp-gateway`) providing Axum HTTP/SSE gateway, SHA-256 Bearer auth, authoritative Radix prefix cache, MGLM/MGRL framing, and `/v1/vision/infer` + `/v1/graph/*` endpoints |
+| **Plane 0.5 — Observability** | **[tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)** | Cross-language (Python + Rust) Prometheus metrics, OTLP traces, structured logging, SHA-256 `EvidenceLedger`, and unified `tp_observability.search` (`EvidenceSearch`) |
+| **Layer 1 — Graph Runtime** | **`tensorplay.serve`** (in-tree Layer 0 library) | Lean in-process `GraphRuntime` (`backend="auto"` across TensorRT / Stax / NPU / MUSA / MagicMind / eager), LRU multi-shape buckets, `DynamicBatcher`, `sleep()`/`wake()` weight offload, 5-D `Conv3dVisionTower` & `VisionTowerRunner`, `.play v2` / `.engine` / ONNX export |
+| **Layer 1 — Token Runtime** | **[MegaInfer](https://github.com/ohtensorplay/megainfer)** | Slim stateful LLM / MoE / GDN / VLM serving runtime: continuous batching, paged/prefix/quantized KV, multi-LoRA, speculative decoding, OpenAI/Anthropic APIs via `megaControlPlane`, embedded `GraphRuntime` vision towers, Stax compiled prefill/decode subgraphs |
+| **Layer 1 — Train Runtime** | **[megaTrain](https://github.com/ohtensorplay/megatrain)** | Canonical `StepExecutor`, declarative composable `ParallelPlan` (`DeviceMesh` + `DTensor` + FSDP2/TP/CP/PP 1F1B/EP), core `DCP` + bidirectional HF `safetensors`, `BaseTrainer.for_vision` (CNN/Swin/ViT) and LLM/VLM/MoE training |
+| **Layer 1 — RL Orchestration** | **[megaRL](https://github.com/ohtensorplay/megarl)** | Async policy versioning, staleness admission, unified `WeightDeltaStream` (`MGWS` v1), `UnifiedRuntimeLifecycle` (`sleep`/`wake` across token & graph runtimes), reusing `megaTrain.StepExecutor` and `megaControlPlane` with zero third-party tensor-library dependencies |
+| **Layer 2 — Models & Specs** | **[megaModel](https://github.com/ohtensorplay/megamodel)** (`mega-model`) | Pure-stdlib `mega_spec` data contracts + pure TensorPlay `mega_models` (`llm`, `vision`, `diffusion`, `embodied`, `physics`, `cua`) with zero runtime imports |
+| **Layer 3 — Recipes & Labs** | **[megaRecipe](https://github.com/ohtensorplay/megarecipe)** (`mega-recipe`) | External domain workflows and research recipes (`diffusion`, `embodied`, `physics`, `cua`, 10 `dllm` RL algorithms, `rl_envs`) decoupled from core runtimes |
+| **Hub & Serialization** | **[MegaHub](https://mega.tensorplay.cn/)** · **[megatensors](https://github.com/ohtensorplay/megatensors)** | Open model/dataset/Space hub, `.mega` checkpoints, `mega://` streaming shards, Hub v2 TOML manifests |
+| **Compiler Plugin** | **[tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt)** | `tp.compile(..., backend="tensorrt")` with full CNN/ConvNeXt/MobileNet/Swin/UNet/ViT single-engine lowering, FP8/NVFP4, `refit()`, and hybrid TRT+Stax partitioning |
+| **Device Plugins** | **[tensorplay-npu](https://github.com/ohtensorplay/tensorplay-npu)** · **[tensorplay-musa](https://github.com/ohtensorplay/tensorplay-musa)** · **[tensorplay-mlu](https://github.com/ohtensorplay/tensorplay-mlu)** · **[tensorplay-gcu](https://github.com/ohtensorplay/tensorplay-gcu)** | Out-of-tree `PrivateUse1` plugins registering native `tensorplay.ops.mega` kernels, `ACLGraph`/`MUSAGraph`, VMM probes, and `GraphRuntime` backends; MetaX, Iluvatar CoreX, and Hygon DCU ship in-tree |
+
+## Find Your Entry Point
 
 | If you want to… | Start with |
 | --- | --- |
-| Build a model from modules, losses and optimizers | `tensorplay.nn`, `tensorplay.optim` |
-| Load data in batches | `tensorplay.utils.data` |
-| Take gradients through an explicit graph | `tpx`, or `.backward()` on any tensor |
-| Compile a graph and fuse operators | `tp.compile` / Stax |
-| Export a graph to ONNX or a self-contained archive | `tensorplay.export`, `tensorplay.onnx`, `tensorplay.package` |
-| Run multi-process or multi-GPU training | `tensorplay.distributed` + `tprun` |
-| Quantize or prune a model | `tensorplay.ao` |
-| Register a custom operator or Triton kernel | `tensorplay.library` |
-| Profile a step or a kernel | `tensorplay.profiler` |
-| Load or publish checkpoints | `tensorplay.hub.load` / `megatensors` |
-| Evaluate predictions | `tensorplay.metrics` |
-| Process audio | `tensorplay.audio` |
-| Explain a model's prediction | `tensorplay.lumen` |
-| Run a training or fine-tuning loop | megaTrain |
-| Serve an LLM behind an API | MegaInfer |
-| Run RL post-training | megaRL |
-| Add a new accelerator | a `PrivateUse1` device plugin |
-
-## Scope and known gaps
-
-This map describes responsibilities, not completeness. A few roles are still missing on purpose or on the roadmap:
-
-- **No separate vision or text package.** Image and text preprocessing goes through `tensorplay.nn`, `tensorplay.utils.data` and `tensorplay.metrics` rather than dedicated packages.
-- **No edge/mobile runtime.** Deployment goes through graph export, ONNX and the TensorRT backend.
-- **Distributed training breadth.** FSDP, tensor parallel, pipeline parallel, device mesh, elastic launch and RPC primitives exist, but full multi-dimensional parallel training is still being built in megaTrain.
-
-## Repositories
-
-- **[TensorPlay](https://github.com/bluemoon-o2/TensorPlay)** — core runtime, autograd, compiler, `nn`, optimizers, data loading and domain stacks.
-- **[megaTrain](https://github.com/ohtensorplay/megatrain)** — general training core.
-- **[MegaInfer](https://github.com/ohtensorplay/megainfer)** — LLM inference and serving engine.
-- **[megaRL](https://github.com/ohtensorplay/megarl)** — RL post-training infrastructure.
-- **[MegaHub](https://mega.tensorplay.cn/)** — open model, dataset, and Space hub for the ecosystem.
-- **[megatensors](https://github.com/ohtensorplay/megatensors)** — hub SDK and `.mega` serialization.
-- **[tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)** — metrics, traces, logs and training trackers.
-- **[tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt)** — TensorRT compiler backend.
-- **[tensorplay-mlu](https://github.com/ohtensorplay/tensorplay-mlu)** · **[tensorplay-npu](https://github.com/ohtensorplay/tensorplay-npu)** · **[tensorplay-musa](https://github.com/ohtensorplay/tensorplay-musa)** · **[tensorplay-gcu](https://github.com/ohtensorplay/tensorplay-gcu)** — out-of-tree device backends.
+| Build models from modules, losses, and optimizers | `tensorplay.nn`, `tensorplay.optim` |
+| Compile dynamic or static graphs cloud-to-edge | `tp.compile(..., backend="stax")` · `.play v2` (`tensorplay.export.play`) |
+| Serve CNN, ConvNeXt, Swin, ViT, or 5-D Conv3d VLM towers | `tensorplay.serve.GraphRuntime` · `tensorplay.vision.serve_model` |
+| Serve LLMs / MoE / VLMs behind OpenAI/Anthropic APIs | `MegaInfer` + `megaControlPlane` |
+| Train LLMs, VLMs, or CNN/Swin/ViT with composable parallelism | `megaTrain` (`StepExecutor`, `ParallelPlan`, `BaseTrainer.for_vision`) |
+| Run async RL post-training (GRPO / PPO / DPO / agentic) | `megaRL` (`WeightDeltaStream`, `UnifiedRuntimeLifecycle`) |
+| Reuse model architectures or schemas without pulling runtimes | `megaModel` (`mega_spec`, `mega_models`) |
+| Explore dLLM RL papers, Diffusion, Embodied, Physics, or CUA | `megaRecipe` (`mega_recipes`) |
+| Lower CNN/Swin/ViT/Transformer graphs to TensorRT | `tensorplay-tensorrt` (`backend="tensorrt"`) |
+| Track metrics, traces, and evidence-locked tuning | `tensorplay-observability` (`tp_observability.search`) |
+| Integrate a new accelerator chip once for all runtimes | `PrivateUse1` plugin + `tensorplay.ops.mega` + `tp.accelerator.register_graph_backend` + `tp.serve.register_serve_backend` |
 
 All projects are released under the Apache License 2.0.

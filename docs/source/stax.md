@@ -158,14 +158,21 @@ active `TargetSpec` and installed providers:
 
 ---
 
-## Dynamic Shapes
+## Dynamic Shapes, Batched Lowering & Multi-Backend Convergence
 
 Use `tensorplay.compile(fn, backend="stax", dynamic=True)` to keep input
-extents symbolic. Shape reads through `shape`, `size()` and `numel()` remain
-expressions; generated CPU and CUDA kernels bind their extents and inferred
-strides from the tensors supplied on each call. Pointwise operations,
-reductions, reshapes and basic indexing reuse an artifact across compatible
-sizes, while slices preserve symbolic lengths, strides and offsets.
+extents symbolic across sequence lengths and spatial vision dimensions
+(`Conv2d`, `ViT`, `Swin`, biased vision MLPs, and dense MLPs) with **zero
+recompilation** across shape variations. Shape reads through `shape`, `size()`
+and `numel()` remain symbolic expressions; generated CPU and GPU kernels bind
+their extents and inferred strides directly from the supplied tensors while
+sharing a bounded workspace arena.
+
+In addition to `B=1` single-launch persistent decode megakernels, Stax Gen-3
+lowers **`B >= 1` batched subgraphs** and integrates cleanly with
+`tensorplay.ops.mega` (Layer 0 canonical primitives), `TargetSpec` multi-backend
+routing (CUDA, MetaX, ROCm, DCU, NPU, MUSA, CPU), and
+`tensorplay.serve.GraphRuntime` for stateless spatial and VLM vision serving.
 
 ```python
 import tensorplay as tp

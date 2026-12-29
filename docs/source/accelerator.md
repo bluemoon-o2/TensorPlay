@@ -41,6 +41,12 @@ print(dev)                      # e.g. 'cuda:0', or None on a CPU-only machine
     tensorplay.accelerator.reset_accumulated_memory_stats
     tensorplay.accelerator.reset_peak_memory_stats
     tensorplay.accelerator.Graph
+    tensorplay.accelerator.graph
+    tensorplay.accelerator.graph_pool_handle
+    tensorplay.accelerator.is_current_stream_capturing
+    tensorplay.accelerator.is_graph_supported
+    tensorplay.accelerator.register_graph_backend
+    tensorplay.accelerator.unregister_graph_backend
 ```
 
 ## Submodules

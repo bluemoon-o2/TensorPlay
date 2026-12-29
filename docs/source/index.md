@@ -5,7 +5,7 @@
 TensorPlay documentation
 ===================================
 
-TensorPlay is a next-generation, full-stack deep learning framework for CPUs, GPUs, and accelerators — combining a lock-free 128-bit dispatcher and C11 Stable ABI (`p10`), an explicit lock-free DAG autograd engine (`tpx`), a native C++20 `GraphCore` IR & PEP 523 frame evaluation frontend (`tensorplay.graph`, `tp.compiler.eval_frame`, `PyDict_Watch` 34 ns guards, and multi-subgraph `tp.compiler.graph_break()`), the **Stax** compiler (`tp.compile` with Triton / CuTeDSL fusion, `max-autotune`, CUDA Graph Trees, dynamic & unbacked shapes, and native CUDA C++ wrapper codegen), VMM paged & prefix KV serving (`VMMPagedCache` / `VMMPrefixCache`), and native LLM, SNN, quantum, and interpretability (`lumen`) stacks.
+TensorPlay is a next-generation, full-stack deep learning framework for CPUs, GPUs, and accelerators — combining a lock-free 128-bit dispatcher and C11 Stable ABI (`p10`), an explicit lock-free DAG autograd engine (`tpx`), a native C++20 `GraphCore` IR & PEP 523 frame evaluation frontend (`tensorplay.graph`, `tp.compiler.eval_frame`, `PyDict_Watch` 34 ns guards, and multi-subgraph `tp.compiler.graph_break()`), the **Stax Gen-3** compiler (`tp.compile` with multi-DSL lowering, `dynamic=True` symbolic shapes, `B>=1` batched subgraphs, CUDA Graph Trees, and zero-Python `.play v2` C11 edge archives), Layer 0 canonical primitives (`tensorplay.ops.mega`), unified `tp.accelerator.Graph()`, VMM & portable slab KV serving (`VMMPagedCache` / `VMMPrefixCache` / `SlabPagedCache`), an in-process compiled `GraphRuntime` (`tensorplay.serve`), Hub v2 TOML `tensorplay.vision`, and native LLM, SNN, quantum, and interpretability (`lumen`) stacks.
 
 Features described in this documentation are classified by release status:
 
@@ -90,6 +90,7 @@ environment-variables
 notes/index
 _stax
 stax
+serve
 vision
 audio
 viz

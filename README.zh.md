@@ -81,7 +81,7 @@ TensorPlay 在单一开源代码库内集成 C++20 张量核（`P10`）、无锁
 | **前端与 IR** | 原生 C++20 `GraphCore` IR、PEP 523 `eval_frame`、`PyDict_Watch` **34 ns** 守卫、零帧分发、跨断点 Autograd | 纯 Python 构图追踪，冷编译与守卫开销偏高 |
 | **编译器（`Stax Gen-3`）** | **32 目标**注册表、无分叉多 DSL 协商（Triton / TileLang / CuTeDSL / TLE / Edge C++20）、**持久巨核**、白盒 `StageCheckpoint`、3 层 SASS/HPCC LLIR 静态分析 | 单一 DSL 降级、编译流程黑盒化 |
 | **云 → 端部署** | 单次启动解码巨核（Dense、14 算子 GQA、Paged-KV W4A16、稀疏 MoE）+ **零 Python C11 `.play v2`**（`AVX2` / `NEON` / `RVV Q4_0`） | 云端推理引擎与端侧导出运行时割裂 |
-| **KV 服务与硬件** | 内置 `VMMPagedCache` / `VMMPrefixCache`（零拷贝 radix 前缀共享、页级写时复制、不破坏 CUDA Graph 的 `suspend`/`resume`）；**多种硬件后端** | 依赖外部 KV 管理器；围绕单一厂商生态优化 |
+| **KV 服务与硬件** | 内置 `VMMPagedCache` / `VMMPrefixCache` + 非 CUDA `SlabPagedCache`（`create_paged_cache`）、统一 `tp.accelerator.Graph()`、13 个标准 `tensorplay.ops.mega` 原语；**多种硬件后端** | 依赖外部 KV 管理器；围绕单一厂商生态优化 |
 
 <p align="center">
   <picture>
@@ -254,7 +254,7 @@ model = TinyLM()
 out = generate(model, (tp.arange(8) % model.vocab_size).unsqueeze(0), max_new_tokens=16, top_k=50)
 ```
 
-同一 `TransformerBlock` 可直接切换 `MultiheadLatentAttention`、`GatedDeltaNet`、`KimiDeltaAttention`、`CompressedSparseAttention`、`flex_attention` 与 KV 缓存（`StaticCache`、`SlidingWindowCache`、`PagedCache`、`QuantizedCache`、`LinearStateCache`、**`VMMPagedCache`**、**`VMMPrefixCache`**）。
+同一 `TransformerBlock` 可直接切换 `MultiheadLatentAttention`、`GatedDeltaNet`、`KimiDeltaAttention`、`CompressedSparseAttention`、`flex_attention` 与 KV 缓存（`StaticCache`、`SlidingWindowCache`、`PagedCache`、**`SlabPagedCache`**、`QuantizedCache`、`LinearStateCache`、**`VMMPagedCache`**、**`VMMPrefixCache`**；`create_paged_cache(..., prefer_vmm=True)` 按硬件自动选择 VMM 或可移植 Slab 池）。
 
 多卡并行（`tprun --nproc-per-node=...`）直接作用于原生 `nn.Module`：**`DistributedDataParallel`**、**`fully_shard`（FSDP2 / HSDP + DCP）**、**`apply_tensor_parallel`**（`Column`/`Row`/`QKV`/序列并行/词表并行）、**`context_parallel_attention` / `RingAttention` / Ulysses CP**、**`ZeroRedundancyOptimizer`**，以及 **`pipeline()`（`Schedule1F1B` / `ZeroBubble` / `ScheduleDualPipeV`）**。详见 [**docs/source/distributed.md**](docs/source/distributed.md) 与 [教程](https://www.tensorplay.cn/guide/tutorials)。
 
@@ -369,7 +369,7 @@ out = generate(model, (tp.arange(8) % model.vocab_size).unsqueeze(0), max_new_to
 | **`p10`** | C++20 核心引擎：128-bit 无锁分发器、C11/C++17 Stable ABI v1.0、VMM arena 分配器、`cuBLASLt` 自动调优 GEMM、原生 `_grouped_mm` / `_scaled_grouped_mm`、CUTLASS SM86 2:4 稀疏 GEMM、322 条 `vmap` 规则、原生 CuTe FlashAttention（GQA/Varlen/Paged/ALiBi/softcap/零拷贝 `dQKV`）、cuSOLVER 复数线代、NCCL FP8/复数 |
 | **`tpx`** | 独立自动微分引擎：显式 DAG、无锁单生产者/节点并行反向、即时释放激活、Compiled Autograd、302 算子嵌套前向 AD、`Function.jvp` / `Function.vmap` |
 | **`graph & stax`** | 原生 C++20 `GraphCore` IR、PEP 523 `eval_frame`、`PyDict_Watch` 守卫、32 目标多 DSL 编译器、持久巨核、`StageCheckpoint`、3 层静态分析、`SharedScratchArena`、PDL `ProgramDAG`、零 Python C11 `.play v2`、`tp-opt` |
-| **`nn / optim / library`** | 现代 LLM 模块、`Module`、`DataLoader`、优化器（`AdamW`、`Lion`、`Muon`、`Adafactor`、`AdamWScheduleFree`、`LBFGS`）、可组合自定义算子（含 fake/meta/autograd 与跨平台 `cpp_extension`） |
+| **`nn / ops.mega / serve`** | 现代 LLM 模块、`Module`、`DataLoader`、优化器（`AdamW`、`Lion`、`Muon`、`Adafactor`、`AdamWScheduleFree`、`LBFGS`）、13 个 Layer 0 `tensorplay.ops.mega` 原语、统一 `tp.accelerator.Graph()`、进程内 `tensorplay.serve.GraphRuntime`（CNN/Swin/ViT/5-D Conv3d VLM）、Hub v2 TOML `tensorplay.vision`、自定义算子与跨平台 `cpp_extension` |
 
 内置领域栈，无需拼装第三方运行时：
 
@@ -381,18 +381,19 @@ out = generate(model, (tp.arange(8) % model.vocab_size).unsqueeze(0), max_new_to
 
 ## Mega 生态
 
-TensorPlay 是底层的核心运行时；**Mega 生态**（`megaTrain`、`MegaInfer`、`megaRL`、`MegaHub`、`megatensors`）构建在其之上，各项目不自建张量引擎，而是直接复用同一套运行时、分发器与算子内核，使训练、RL 与推理在多种硬件家族上保持一致的算子语义。
+TensorPlay 是底层的 **Layer 0 核心底座**；**Mega 生态**按执行物理与职责拆分为四层无环架构，在多种硬件家族上共享一套张量语义、控制面与声明式模型契约：
 
 | 层级 | 项目 | 职责 |
 | --- | --- | --- |
-| **张量与内核核心** | **TensorPlay**（本仓库） | 运行时、分发器、内核、TPX 自动微分、Stax 编译器、多种后端 |
-| **训练引擎** | **[megaTrain](https://github.com/ohtensorplay/megatrain)** | 优化器、FSDP / compile / AMP、token packing、检查点与 RNG 恢复、CE/KL 目标 |
-| **推理与服务** | **[MegaInfer](https://github.com/ohtensorplay/megainfer)** | 连续批处理、分页与前缀 KV、量化 KV、多 LoRA、OpenAI/Anthropic 兼容接口 |
-| **RL 后训练** | **[megaRL](https://github.com/ohtensorplay/megarl)** | 异步控制面、策略版本控制、增量权重同步、GRPO / PPO / DPO、智能体 RL |
+| **Layer 0 — 核心与编译图运行时** | **TensorPlay**（本仓库） | `p10`、`tpx`、**Stax Gen-3**（`dynamic=True`、`B>=1`）、13 个 `tensorplay.ops.mega` 原语、`tp.accelerator.Graph()`、`VMMPagedCache`/`SlabPagedCache`、进程内 `tensorplay.serve.GraphRuntime`、Hub v2 TOML `tensorplay.vision`、`.play v2` 零 Python C11 边缘运行时 |
+| **Plane 0.5 — 控制面与可观测性** | **[megaControlPlane](https://github.com/ohtensorplay/megacontrolplane)** · **[tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)** | 共享 Rust Axum 网关（`/v1/vision/infer`、`/v1/graph/*`）、Radix 前缀缓存、MGLM/MGRL 帧协议、Prometheus/OTLP、SHA-256 `EvidenceLedger`、统一 `tp_observability.search` |
+| **Layer 1 — 序列推理运行时** | **[MegaInfer](https://github.com/ohtensorplay/megainfer)** | 精简有状态 LLM / MoE / GDN / VLM 推理：连续批处理、分页/前缀/量化 KV、多 LoRA、OpenAI/Anthropic 接口、进程内嵌入 `GraphRuntime` 视觉塔 |
+| **Layer 1 — 训练运行时** | **[megaTrain](https://github.com/ohtensorplay/megatrain)** | 唯一 `StepExecutor`、可组合 `ParallelPlan`（`DeviceMesh`/FSDP2/TP/CP/PP 1F1B/EP）、核心 `DCP` + HF `safetensors`、`BaseTrainer.for_vision`（CNN/Swin/ViT）与大模型训练 |
+| **Layer 1 — RL 编排运行时** | **[megaRL](https://github.com/ohtensorplay/megarl)** | 异步策略版本控制、陈旧度准入、统一 `WeightDeltaStream`（`MGWS` v1）、`UnifiedRuntimeLifecycle`，直接复用 `megaTrain.StepExecutor` 与 `megaControlPlane` |
+| **Layer 2 — 模型与契约** | **[megaModel](https://github.com/ohtensorplay/megamodel)**（`mega-model`） | 纯标准库 `mega_spec` 数据契约 + 解耦的 `mega_models`（`llm`、`vision`、`diffusion`、`embodied`、`physics`、`cua`），零运行时依赖 |
+| **Layer 3 — 配方与实验** | **[megaRecipe](https://github.com/ohtensorplay/megarecipe)**（`mega-recipe`） | 外置领域配方与基准（`diffusion`、`embodied`、`physics`、`cua`、10 篇 `dllm` RL 算法、`rl_envs`） |
 | **模型中心与格式** | **[MegaHub](https://mega.tensorplay.cn/)** · **[megatensors](https://github.com/ohtensorplay/megatensors)** | 开源模型与 Space 中心、`.mega` 检查点、`mega://` 流式分片、签名制品 |
-| **可观测性** | **[tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)** | Prometheus、OTLP 链路追踪、日志、证据锁，跨 Mega 栈共享 |
-| **编译器插件** | **[tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt)** | 通过 `tp.compile(backend="tensorrt")` 接入 TensorRT |
-| **设备插件** | **[tensorplay-mlu](https://github.com/ohtensorplay/tensorplay-mlu)** · **[tensorplay-npu](https://github.com/ohtensorplay/tensorplay-npu)** · **[tensorplay-musa](https://github.com/ohtensorplay/tensorplay-musa)** · **[tensorplay-gcu](https://github.com/ohtensorplay/tensorplay-gcu)** | 基于 `PrivateUse1` 槽位的树外硬件后端 |
+| **编译与设备插件** | **[tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt)** · **[tensorplay-npu](https://github.com/ohtensorplay/tensorplay-npu)** · **[tensorplay-musa](https://github.com/ohtensorplay/tensorplay-musa)** · **[tensorplay-mlu](https://github.com/ohtensorplay/tensorplay-mlu)** · **[tensorplay-gcu](https://github.com/ohtensorplay/tensorplay-gcu)** | 完整 CNN/Swin/ViT/UNet TensorRT 下沉 + 基于 `PrivateUse1` 的树外设备后端，统一注册 Layer 0 `ops.mega`、`ACLGraph`/`MUSAGraph`、VMM 探测与 `GraphRuntime` |
 
 完整生态地图：[**docs/ecosystem.zh.md**](docs/ecosystem.zh.md)（[English](docs/ecosystem.md)）。
 

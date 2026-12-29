@@ -85,10 +85,13 @@ modern decoder-only and mixture-of-experts architectures:
   and `"llama3"`).
 - **Attention Mixers & KV Caches**: `GroupedQueryAttention`,
   `MultiheadLatentAttention`, `TransformerBlock`, `DynamicCache`,
-  `StaticCache`, `SlidingWindowCache`, `PagedCache`, `QuantizedCache`,
+  `StaticCache`, `SlidingWindowCache`, `PagedCache`, `SlabPagedCache`
+  (portable non-CUDA paged slab fallback with CoW `fork_row`/`share_prefix`
+  and `suspend`/`resume` host offload), `QuantizedCache`,
   `VMMPagedCache` (supporting FP16/BF16 as well as FP8 `float8_e4m3fn` /
   `float8_e5m2` KV pools with scalar, 1-D per-KV-head, or 4-D `k_scale` /
-  `v_scale`), and `VMMPrefixCache` (see `tensorplay.nn.cache`).
+  `v_scale`), `VMMPrefixCache`, and `create_paged_cache(..., prefer_vmm=True)`
+  plus `is_vmm_available` / `register_vmm_backend` (see `tensorplay.nn.cache`).
 - **Accelerated Recurrent, Normalization & Loss Layers**: `RNN`, `LSTM`, and
   `GRU` use oneDNN / pre-projected GEMM fast paths on CPU (including
   `bias=False` and `float64` `LSTM` backward) and native CUDA `tp.lstm` /

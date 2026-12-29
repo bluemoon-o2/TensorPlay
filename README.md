@@ -81,7 +81,7 @@ TensorPlay combines a C++20 tensor core (`P10`), lock-free autograd (`TPX`), a w
 | **Frontend & IR** | Native C++20 `GraphCore` IR, PEP 523 `eval_frame`, `PyDict_Watch` **34 ns** guards, zero-frame dispatch, cross-break Autograd | Pure-Python graph tracing, slower cold compile & guard evaluation |
 | **Compiler (`Stax Gen-3`)** | **32-target** registry, fork-free multi-DSL (Triton / TileLang / CuTeDSL / TLE / Edge C++20), **persistent megakernels**, white-box `StageCheckpoint`, 3-tier SASS/HPCC LLIR static analysis | Single-DSL lowering and opaque compilation pipelines |
 | **Cloud → Edge** | Single-launch decode megakernels (Dense, 14-op GQA, Paged-KV W4A16, Sparse MoE) + **zero-Python C11 `.play v2`** (`AVX2` / `NEON` / `RVV Q4_0`) | Separate server and edge export runtimes |
-| **KV Serving & Hardware** | Built-in `VMMPagedCache` / `VMMPrefixCache` (zero-copy radix prefix sharing, page-level CoW, CUDA Graph safe `suspend`/`resume`); **Multiple backends** | External KV managers; single-vendor optimization focus |
+| **KV Serving & Hardware** | Built-in `VMMPagedCache` / `VMMPrefixCache` + non-CUDA `SlabPagedCache` (`create_paged_cache`), unified `tp.accelerator.Graph()`, 13 canonical `tensorplay.ops.mega` primitives; **Multiple backends** | External KV managers; single-vendor optimization focus |
 
 <p align="center">
   <picture>
@@ -254,7 +254,7 @@ model = TinyLM()
 out = generate(model, (tp.arange(8) % model.vocab_size).unsqueeze(0), max_new_tokens=16, top_k=50)
 ```
 
-Composable mixers (`MultiheadLatentAttention`, `GatedDeltaNet`, `KimiDeltaAttention`, `CompressedSparseAttention`, `flex_attention`) and swappable KV caches (`StaticCache`, `SlidingWindowCache`, `PagedCache`, `QuantizedCache`, `LinearStateCache`, **`VMMPagedCache`**, **`VMMPrefixCache`**) plug into the same `TransformerBlock`.
+Composable mixers (`MultiheadLatentAttention`, `GatedDeltaNet`, `KimiDeltaAttention`, `CompressedSparseAttention`, `flex_attention`) and swappable KV caches (`StaticCache`, `SlidingWindowCache`, `PagedCache`, **`SlabPagedCache`**, `QuantizedCache`, `LinearStateCache`, **`VMMPagedCache`**, **`VMMPrefixCache`**) plug into the same `TransformerBlock` (with `create_paged_cache(..., prefer_vmm=True)` selecting VMM or portable slab automatically across accelerators).
 
 For multi-GPU training (`tprun --nproc-per-node=...`), every parallel axis works directly on plain `nn.Module`: **`DistributedDataParallel`**, **`fully_shard` (FSDP2 / HSDP + DCP)**, **`apply_tensor_parallel`** (`Column`/`Row`/`QKV`/sequence-parallel/vocab-parallel), **`context_parallel_attention` / `RingAttention` / Ulysses CP**, **`ZeroRedundancyOptimizer`**, and **`pipeline()` (`Schedule1F1B` / `ZeroBubble` / `ScheduleDualPipeV`)**. See [**docs/source/distributed.md**](docs/source/distributed.md) and [tutorials](https://www.tensorplay.cn/guide/tutorials).
 
@@ -369,7 +369,7 @@ From the [TensorPlay & Mega White Paper](docs/whitepaper/main.pdf) (13 chapters 
 | **`p10`** | C++20 core: 128-bit lock-free dispatcher, C11/C++17 Stable ABI v1.0, VMM arena allocator, `cuBLASLt` autotuned GEMM, native `_grouped_mm` / `_scaled_grouped_mm`, CUTLASS SM86 2:4 sparse GEMM, 322 `vmap` rules, native CuTe FlashAttention (GQA/Varlen/Paged/ALiBi/softcap/zero-copy `dQKV`), cuSOLVER complex linalg, NCCL FP8/Complex |
 | **`tpx`** | Decoupled autograd: explicit DAG, lock-free single-producer / parallel backward, instant activation release, Compiled Autograd, 302-op nested Forward AD, `Function.jvp` / `Function.vmap` |
 | **`graph & stax`** | Native C++20 `GraphCore` IR, PEP 523 `eval_frame`, `PyDict_Watch` guards, 32-target multi-DSL compiler, persistent megakernels, `StageCheckpoint`, 3-tier static analyzer, `SharedScratchArena`, PDL `ProgramDAG`, zero-Python C11 `.play v2`, `tp-opt` |
-| **`nn / optim / library`** | Modern LLM blocks, `Module`, `DataLoader`, optimizers (`AdamW`, `Lion`, `Muon`, `Adafactor`, `AdamWScheduleFree`, `LBFGS`), custom ops with fake/meta/autograd & cross-platform `cpp_extension` |
+| **`nn / ops.mega / serve`** | Modern LLM blocks, `Module`, `DataLoader`, optimizers (`AdamW`, `Lion`, `Muon`, `Adafactor`, `AdamWScheduleFree`, `LBFGS`), 13 canonical Layer 0 `tensorplay.ops.mega` primitives, unified `tp.accelerator.Graph()`, in-process `tensorplay.serve.GraphRuntime` (CNN/Swin/ViT/5-D Conv3d VLM), Hub v2 TOML `tensorplay.vision`, custom ops & cross-platform `cpp_extension` |
 
 Built-in domain suites — no extra runtimes to wire up:
 
@@ -381,18 +381,19 @@ Built-in domain suites — no extra runtimes to wire up:
 
 ## The Mega Ecosystem
 
-TensorPlay is the core runtime foundation; the **Mega Ecosystem** (`megaTrain`, `MegaInfer`, `megaRL`, `MegaHub`, `megatensors`) builds directly on top of it so training, RL, and serving share one set of operator semantics across multiple hardware families.
+TensorPlay is the Layer 0 core substrate; the **Mega Ecosystem** is organized as an acyclic 4-layer stack separating execution physics, shared control plane, declarative models, and external recipes across all supported hardware families:
 
 | Layer | Project | Responsibility |
 | --- | --- | --- |
-| **Tensor & kernel core** | **TensorPlay** (this repo) | Runtime, dispatcher, kernels, TPX autograd, Stax compiler, multiple backends |
-| **Training** | **[megaTrain](https://github.com/ohtensorplay/megatrain)** | Optimizers, FSDP / compile / AMP, packing, checkpoint & RNG restore, CE/KL objectives |
-| **Inference & serving** | **[MegaInfer](https://github.com/ohtensorplay/megainfer)** | Continuous batching, paged/prefix KV, quantized KV, multi-LoRA, OpenAI/Anthropic APIs |
-| **RL post-training** | **[megaRL](https://github.com/ohtensorplay/megarl)** | Async control plane, policy versioning, delta weight sync, GRPO / PPO / DPO, agentic RL |
-| **Hub & format** | **[MegaHub](https://mega.tensorplay.cn/)** · **[megatensors](https://github.com/ohtensorplay/megatensors)** | Open model & Space hub, `.mega` checkpoints, `mega://` streaming shards, signed artifacts |
-| **Observability** | **[tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)** | Prometheus, OTLP traces, logs, evidence locks shared across Mega stack |
-| **Compiler plugin** | **[tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt)** | TensorRT lowering via `tp.compile(backend="tensorrt")` |
-| **Device plugins** | **[tensorplay-mlu](https://github.com/ohtensorplay/tensorplay-mlu)** · **[tensorplay-npu](https://github.com/ohtensorplay/tensorplay-npu)** · **[tensorplay-musa](https://github.com/ohtensorplay/tensorplay-musa)** · **[tensorplay-gcu](https://github.com/ohtensorplay/tensorplay-gcu)** | Out-of-tree `PrivateUse1` backends |
+| **Layer 0 — Core & Graph Runtime** | **TensorPlay** (this repo) | `p10`, `tpx`, **Stax Gen-3** (`dynamic=True`, `B>=1`), 13 `tensorplay.ops.mega` primitives, `tp.accelerator.Graph()`, `VMMPagedCache`/`SlabPagedCache`, in-process `tensorplay.serve.GraphRuntime`, Hub v2 TOML `tensorplay.vision`, `.play v2` C11 edge runtime |
+| **Plane 0.5 — Control & Observability** | **[megaControlPlane](https://github.com/ohtensorplay/megacontrolplane)** · **[tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)** | Shared Rust Axum gateway (`/v1/vision/infer`, `/v1/graph/*`), Radix prefix cache, MGLM/MGRL framing, Prometheus/OTLP, SHA-256 `EvidenceLedger`, unified `tp_observability.search` |
+| **Layer 1 — Token Runtime** | **[MegaInfer](https://github.com/ohtensorplay/megainfer)** | Slim stateful LLM / MoE / GDN / VLM serving: continuous batching, paged/prefix/quantized KV, multi-LoRA, OpenAI/Anthropic APIs, embedded `GraphRuntime` vision towers |
+| **Layer 1 — Train Runtime** | **[megaTrain](https://github.com/ohtensorplay/megatrain)** | Canonical `StepExecutor`, composable `ParallelPlan` (`DeviceMesh`/FSDP2/TP/CP/PP 1F1B/EP), core `DCP` + HF `safetensors`, `BaseTrainer.for_vision` (CNN/Swin/ViT) & LLM/VLM training |
+| **Layer 1 — RL Orchestration** | **[megaRL](https://github.com/ohtensorplay/megarl)** | Async policy versioning, staleness admission, unified `WeightDeltaStream` (`MGWS` v1), `UnifiedRuntimeLifecycle`, reusing `megaTrain.StepExecutor` & `megaControlPlane` |
+| **Layer 2 — Models & Specs** | **[megaModel](https://github.com/ohtensorplay/megamodel)** (`mega-model`) | Pure-stdlib `mega_spec` contracts + decoupled `mega_models` (`llm`, `vision`, `diffusion`, `embodied`, `physics`, `cua`) with zero runtime dependencies |
+| **Layer 3 — Recipes & Labs** | **[megaRecipe](https://github.com/ohtensorplay/megarecipe)** (`mega-recipe`) | External recipes & benchmarks (`diffusion`, `embodied`, `physics`, `cua`, 10 `dllm` RL algorithms, `rl_envs`) |
+| **Hub & Format** | **[MegaHub](https://mega.tensorplay.cn/)** · **[megatensors](https://github.com/ohtensorplay/megatensors)** | Open model & Space hub, `.mega` checkpoints, `mega://` streaming shards, signed artifacts |
+| **Compiler & Device Plugins** | **[tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt)** · **[tensorplay-npu](https://github.com/ohtensorplay/tensorplay-npu)** · **[tensorplay-musa](https://github.com/ohtensorplay/tensorplay-musa)** · **[tensorplay-mlu](https://github.com/ohtensorplay/tensorplay-mlu)** · **[tensorplay-gcu](https://github.com/ohtensorplay/tensorplay-gcu)** | Full CNN/Swin/ViT/UNet TensorRT lowering + out-of-tree `PrivateUse1` backends registering Layer 0 `ops.mega`, `ACLGraph`/`MUSAGraph`, VMM probes, and `GraphRuntime` |
 
 Full ecosystem map: [**docs/ecosystem.md**](docs/ecosystem.md) ([中文](docs/ecosystem.zh.md)).
 
