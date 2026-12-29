@@ -34,7 +34,8 @@ where it applies.
 
 from __future__ import annotations
 
-from typing import NamedTuple
+import threading
+from typing import Any, Callable, NamedTuple
 
 import tensorplay
 from tensorplay import Tensor
@@ -49,10 +50,15 @@ __all__ = [
     "StaticCache",
     "SlidingWindowCache",
     "PagedCache",
+    "SlabPagedCache",
     "VMMPagedCache",
     "VMMPrefixCache",
     "QuantizedCache",
     "LinearStateCache",
+    "is_vmm_available",
+    "register_vmm_backend",
+    "unregister_vmm_backend",
+    "create_paged_cache",
 ]
 
 
@@ -453,3 +459,538 @@ class LinearStateCache:
     def reset(self) -> None:
         self.conv_states.clear()
         self.recurrent_states.clear()
+
+
+# ---------------------------------------------------------------------------
+# Optional VMM capability probe & portable non-CUDA slab paged cache fallback
+# ---------------------------------------------------------------------------
+
+_VMM_BACKENDS: dict[str, tuple[Callable[[Any], bool], Callable[..., Any] | None]] = {}
+_VMM_LOCK = threading.RLock()
+
+
+def _normalize_cache_device(device: Any) -> tuple[str, tensorplay.device]:
+    if device is None:
+        acc = tensorplay.accelerator.current_accelerator(check_available=True)
+        if acc is not None:
+            dev = tensorplay.device(acc.type, tensorplay.accelerator.current_device_index())
+            return dev.type, dev
+        if tensorplay.cuda.is_available():
+            dev = tensorplay.device("cuda", tensorplay.cuda.current_device())
+            return "cuda", dev
+        dev = tensorplay.device("cpu")
+        return "cpu", dev
+    if isinstance(device, int):
+        if tensorplay.cuda.is_available():
+            dev = tensorplay.device("cuda", device)
+            return "cuda", dev
+        dev = tensorplay.device("cpu")
+        return "cpu", dev
+    dev = device if isinstance(device, tensorplay.device) else tensorplay.device(str(device))
+    return dev.type.lower(), dev
+
+
+def register_vmm_backend(
+    backend: str,
+    probe_fn: Callable[[Any], bool],
+    cache_factory: Callable[..., Cache] | None = None,
+) -> None:
+    """Register an optional VMM capability probe (and optional cache factory)
+    for a non-CUDA accelerator backend."""
+    key = str(backend).strip().lower()
+    if not key:
+        raise ValueError("backend must be a non-empty string")
+    if not callable(probe_fn):
+        raise TypeError("probe_fn must be callable")
+    with _VMM_LOCK:
+        _VMM_BACKENDS[key] = (probe_fn, cache_factory)
+
+
+def unregister_vmm_backend(backend: str) -> bool:
+    """Remove a previously registered VMM backend hook."""
+    key = str(backend).strip().lower()
+    with _VMM_LOCK:
+        return _VMM_BACKENDS.pop(key, None) is not None
+
+
+def is_vmm_available(device: Any = None) -> bool:
+    """Return ``True`` if virtual-memory paged caching is available on ``device``.
+
+    Never throws on CPU, MPS, Vulkan, or out-of-tree PrivateUse1 backends.
+    """
+    if isinstance(device, str):
+        raw_key = device.strip().lower().split(":", 1)[0]
+        with _VMM_LOCK:
+            direct = _VMM_BACKENDS.get(raw_key)
+        if direct is not None:
+            try:
+                return bool(direct[0](device))
+            except Exception:
+                return False
+    try:
+        backend_type, dev = _normalize_cache_device(device)
+    except Exception:
+        return False
+    if backend_type == "cpu":
+        return False
+    with _VMM_LOCK:
+        entry = _VMM_BACKENDS.get(backend_type)
+    if entry is not None:
+        try:
+            return bool(entry[0](dev))
+        except Exception:
+            return False
+    if backend_type == "cuda":
+        if not tensorplay.cuda.is_available():
+            return False
+        try:
+            idx = dev.index if dev.index is not None and dev.index >= 0 else tensorplay.cuda.current_device()
+            probe = tensorplay.cuda.VMMArena(idx, 4)
+            chunk = probe.chunk_size
+            del probe
+            return int(chunk) > 0
+        except Exception:
+            return False
+    return False
+
+
+class _SlabLayerState:
+    __slots__ = (
+        "k_pool",
+        "v_pool",
+        "table",
+        "seqused",
+        "free_pages",
+        "pages_per_row",
+        "seq_lens",
+        "page_refs",
+        "allocated",
+        "host_snapshot",
+    )
+
+    def __init__(
+        self,
+        k_pool: Tensor | None,
+        v_pool: Tensor | None,
+        table: Tensor,
+        seqused: Tensor,
+        batch: int,
+        num_pages: int,
+    ) -> None:
+        self.k_pool = k_pool
+        self.v_pool = v_pool
+        self.table = table
+        self.seqused = seqused
+        self.free_pages = list(range(num_pages - 1, -1, -1))
+        self.pages_per_row: list[list[int]] = [[] for _ in range(batch)]
+        self.seq_lens = [0] * batch
+        self.page_refs: dict[int, int] = {}
+        self.allocated: set[int] = set()
+        self.host_snapshot: tuple[list[int], Tensor, Tensor] | None = None
+
+
+class SlabPagedCache(Cache):
+    """Portable slab-backed paged KV cache for CPU and non-CUDA accelerators.
+
+    Provides the same lifecycle contract as :class:`VMMPagedCache` — block
+    tables, page reference counting with copy-on-write ``fork_row`` /
+    ``share_prefix``, and ``suspend()`` / ``resume()`` host offloading —
+    without requiring CUDA virtual memory mapping.
+    """
+
+    def __init__(
+        self,
+        block_size: int = 128,
+        num_pages: int = 128,
+        *,
+        batch_size: int,
+        num_kv_heads: int,
+        head_dim: int,
+        dtype: Any = tensorplay.float16,
+        num_layers: int = 1,
+        device: Any = None,
+        max_blocks_per_row: int | None = None,
+    ) -> None:
+        if block_size <= 0:
+            raise ValueError(f"block_size must be positive, got {block_size}")
+        if num_pages <= 0:
+            raise ValueError(f"num_pages must be positive, got {num_pages}")
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}")
+        if num_kv_heads <= 0:
+            raise ValueError(f"num_kv_heads must be positive, got {num_kv_heads}")
+        if head_dim <= 0:
+            raise ValueError(f"head_dim must be positive, got {head_dim}")
+        if num_layers <= 0:
+            raise ValueError(f"num_layers must be positive, got {num_layers}")
+        if not isinstance(dtype, tensorplay.dtype):
+            dtype = getattr(tensorplay, str(dtype))
+        self.block_size = int(block_size)
+        self.num_pages = int(num_pages)
+        self.batch_size = int(batch_size)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
+        self.dtype = dtype
+        self.num_layers = int(num_layers)
+        self.max_blocks_per_row = int(num_pages if max_blocks_per_row is None else max_blocks_per_row)
+        _, dev = _normalize_cache_device(device)
+        self._device_obj = dev
+        self._device = str(dev)
+        self._itemsize = int(tensorplay.empty((), dtype=dtype).element_size())
+        self._page_bytes = self.block_size * self.num_kv_heads * self.head_dim * self._itemsize
+        self._layers: dict[int, _SlabLayerState] = {}
+        self._suspended = False
+
+    @property
+    def page_bytes(self) -> int:
+        return self._page_bytes
+
+    @property
+    def device(self) -> tensorplay.device:
+        return self._device_obj
+
+    @property
+    def is_suspended(self) -> bool:
+        return self._suspended
+
+    @property
+    def mapped_bytes(self) -> int:
+        if self._suspended:
+            return 0
+        return sum(
+            2 * len(state.allocated) * self._page_bytes
+            for state in self._layers.values()
+        )
+
+    def _ensure_layer(self, layer_idx: int) -> _SlabLayerState:
+        if self._suspended:
+            raise RuntimeError("SlabPagedCache is suspended; call resume() before accessing pages")
+        if layer_idx < 0 or layer_idx >= self.num_layers:
+            raise IndexError(f"layer_idx {layer_idx} out of range [0, {self.num_layers})")
+        state = self._layers.get(layer_idx)
+        if state is not None:
+            return state
+        k_pool = tensorplay.zeros(
+            self.num_pages,
+            self.block_size,
+            self.num_kv_heads,
+            self.head_dim,
+            dtype=self.dtype,
+            device=self._device_obj,
+        )
+        v_pool = tensorplay.zeros(
+            self.num_pages,
+            self.block_size,
+            self.num_kv_heads,
+            self.head_dim,
+            dtype=self.dtype,
+            device=self._device_obj,
+        )
+        table = tensorplay.zeros(
+            self.batch_size, self.max_blocks_per_row, dtype=tensorplay.int32, device=self._device_obj
+        )
+        seqused = tensorplay.zeros(self.batch_size, dtype=tensorplay.int32, device=self._device_obj)
+        state = _SlabLayerState(k_pool, v_pool, table, seqused, self.batch_size, self.num_pages)
+        self._layers[layer_idx] = state
+        return state
+
+    def _alloc_page(self, state: _SlabLayerState) -> int:
+        if not state.free_pages:
+            raise RuntimeError(f"SlabPagedCache out of pages (capacity={self.num_pages})")
+        pid = state.free_pages.pop()
+        state.allocated.add(pid)
+        state.page_refs[pid] = 1
+        return pid
+
+    def _decref_page(self, state: _SlabLayerState, pid: int) -> None:
+        refs = state.page_refs.get(pid, 0) - 1
+        if refs <= 0:
+            state.page_refs.pop(pid, None)
+            state.allocated.discard(pid)
+            state.free_pages.append(pid)
+        else:
+            state.page_refs[pid] = refs
+
+    def _sync_row_meta(self, state: _SlabLayerState, row: int) -> None:
+        pages = state.pages_per_row[row]
+        if pages:
+            state.table[row, : len(pages)] = tensorplay.tensor(
+                pages, dtype=tensorplay.int32, device=self._device_obj
+            )
+        state.seqused[row] = state.seq_lens[row]
+
+    def key_pool(self, layer_idx: int = 0) -> Tensor:
+        state = self._ensure_layer(layer_idx)
+        assert state.k_pool is not None
+        return state.k_pool
+
+    def value_pool(self, layer_idx: int = 0) -> Tensor:
+        state = self._ensure_layer(layer_idx)
+        assert state.v_pool is not None
+        return state.v_pool
+
+    def block_table(self, layer_idx: int = 0) -> Tensor:
+        return self._ensure_layer(layer_idx).table
+
+    def seqused_k(self, layer_idx: int = 0) -> Tensor:
+        return self._ensure_layer(layer_idx).seqused
+
+    def append(
+        self,
+        key: Tensor,
+        value: Tensor,
+        layer_idx: int = 0,
+        *,
+        rows: list[int] | None = None,
+    ) -> None:
+        """Append ``key``/``value`` ``[B_sub, H_kv, S, D]`` into paged slabs."""
+        state = self._ensure_layer(layer_idx)
+        assert state.k_pool is not None and state.v_pool is not None
+        b_sub, _, seq, _ = key.shape
+        target_rows = list(range(b_sub)) if rows is None else list(rows)
+        if len(target_rows) != b_sub:
+            raise ValueError(f"rows length {len(target_rows)} != batch {b_sub}")
+
+        k_bshd = key.transpose(1, 2).to(dtype=self.dtype, device=self._device_obj)
+        v_bshd = value.transpose(1, 2).to(dtype=self.dtype, device=self._device_obj)
+        for i, row in enumerate(target_rows):
+            cur = state.seq_lens[row]
+            written = 0
+            while written < seq:
+                pos = cur + written
+                block_idx = pos // self.block_size
+                offset = pos % self.block_size
+                chunk = min(self.block_size - offset, seq - written)
+                if block_idx == len(state.pages_per_row[row]):
+                    if len(state.pages_per_row[row]) >= self.max_blocks_per_row:
+                        raise RuntimeError(
+                            f"SlabPagedCache row {row} exceeded max_blocks_per_row {self.max_blocks_per_row}"
+                        )
+                    pid = self._alloc_page(state)
+                    state.pages_per_row[row].append(pid)
+                else:
+                    pid = state.pages_per_row[row][block_idx]
+                    # Copy-on-write when mutating a shared partial page.
+                    if state.page_refs.get(pid, 1) > 1:
+                        new_pid = self._alloc_page(state)
+                        state.k_pool[new_pid].copy_(state.k_pool[pid])
+                        state.v_pool[new_pid].copy_(state.v_pool[pid])
+                        self._decref_page(state, pid)
+                        state.pages_per_row[row][block_idx] = new_pid
+                        pid = new_pid
+                state.k_pool[pid, offset : offset + chunk].copy_(k_bshd[i, written : written + chunk])
+                state.v_pool[pid, offset : offset + chunk].copy_(v_bshd[i, written : written + chunk])
+                written += chunk
+            state.seq_lens[row] = cur + seq
+            self._sync_row_meta(state, row)
+
+    def update(self, key: Tensor, value: Tensor, layer_idx: int = 0) -> tuple[Tensor, Tensor]:
+        """Append ``key``/``value`` and return contiguous ``[B, H_kv, S_total, D]`` views."""
+        self.append(key, value, layer_idx=layer_idx)
+        state = self._ensure_layer(layer_idx)
+        assert state.k_pool is not None and state.v_pool is not None
+        b_sub = int(key.shape[0])
+        max_len = max(state.seq_lens[:b_sub]) if b_sub > 0 else 0
+        k_rows: list[Tensor] = []
+        v_rows: list[Tensor] = []
+        for row in range(b_sub):
+            n_tok = state.seq_lens[row]
+            pages = state.pages_per_row[row]
+            if not pages or n_tok == 0:
+                k_rows.append(
+                    tensorplay.zeros(1, self.num_kv_heads, max_len, self.head_dim, dtype=self.dtype, device=self._device_obj)
+                )
+                v_rows.append(
+                    tensorplay.zeros(1, self.num_kv_heads, max_len, self.head_dim, dtype=self.dtype, device=self._device_obj)
+                )
+                continue
+            p_idx = tensorplay.tensor(pages, dtype=tensorplay.int64, device=self._device_obj)
+            k_flat = state.k_pool[p_idx].reshape(-1, self.num_kv_heads, self.head_dim)[:n_tok]
+            v_flat = state.v_pool[p_idx].reshape(-1, self.num_kv_heads, self.head_dim)[:n_tok]
+            k_rows.append(k_flat.transpose(0, 1).unsqueeze(0))
+            v_rows.append(v_flat.transpose(0, 1).unsqueeze(0))
+        return tensorplay.cat(k_rows, dim=0), tensorplay.cat(v_rows, dim=0)
+
+    def fork_row(self, src_row: int, dst_row: int, layer_idx: int | None = None) -> None:
+        """Share all pages of ``src_row`` into ``dst_row`` with copy-on-write."""
+        target_layers = list(self._layers.keys()) if layer_idx is None else [layer_idx]
+        for lidx in target_layers:
+            state = self._ensure_layer(lidx)
+            for pid in state.pages_per_row[dst_row]:
+                self._decref_page(state, pid)
+            src_pages = list(state.pages_per_row[src_row])
+            for pid in src_pages:
+                state.page_refs[pid] = state.page_refs.get(pid, 0) + 1
+            state.pages_per_row[dst_row] = src_pages
+            state.seq_lens[dst_row] = state.seq_lens[src_row]
+            self._sync_row_meta(state, dst_row)
+
+    def share_prefix(
+        self, src_row: int, dst_row: int, prefix_tokens: int, layer_idx: int | None = None
+    ) -> None:
+        """Share ``prefix_tokens`` leading tokens from ``src_row`` to ``dst_row``."""
+        n_blocks = (prefix_tokens + self.block_size - 1) // self.block_size
+        target_layers = list(self._layers.keys()) if layer_idx is None else [layer_idx]
+        for lidx in target_layers:
+            state = self._ensure_layer(lidx)
+            if prefix_tokens > state.seq_lens[src_row]:
+                raise ValueError(
+                    f"prefix_tokens {prefix_tokens} exceeds source row length {state.seq_lens[src_row]}"
+                )
+            for pid in state.pages_per_row[dst_row]:
+                self._decref_page(state, pid)
+            shared = list(state.pages_per_row[src_row][:n_blocks])
+            for pid in shared:
+                state.page_refs[pid] = state.page_refs.get(pid, 0) + 1
+            state.pages_per_row[dst_row] = shared
+            state.seq_lens[dst_row] = prefix_tokens
+            self._sync_row_meta(state, dst_row)
+
+    def free_row(self, row: int, layer_idx: int | None = None) -> None:
+        """Release all pages owned by ``row``."""
+        target_layers = list(self._layers.keys()) if layer_idx is None else [layer_idx]
+        for lidx in target_layers:
+            state = self._layers.get(lidx)
+            if state is None:
+                continue
+            for pid in state.pages_per_row[row]:
+                self._decref_page(state, pid)
+            state.pages_per_row[row] = []
+            state.seq_lens[row] = 0
+            state.seqused[row] = 0
+
+    def suspend(self) -> int:
+        """Snapshot live pages to host memory and free device slab pools.
+
+        Returns the number of device bytes released.
+        """
+        if self._suspended:
+            return 0
+        freed = 0
+        for state in self._layers.values():
+            live_pages = sorted(state.allocated)
+            if live_pages and state.k_pool is not None and state.v_pool is not None:
+                idx = tensorplay.tensor(live_pages, dtype=tensorplay.int64, device=self._device_obj)
+                k_snap = state.k_pool[idx].to("cpu").clone()
+                v_snap = state.v_pool[idx].to("cpu").clone()
+                state.host_snapshot = (live_pages, k_snap, v_snap)
+            else:
+                state.host_snapshot = ([], tensorplay.empty(0, dtype=self.dtype), tensorplay.empty(0, dtype=self.dtype))
+            if state.k_pool is not None:
+                freed += state.k_pool.numel() * state.k_pool.element_size()
+            if state.v_pool is not None:
+                freed += state.v_pool.numel() * state.v_pool.element_size()
+            state.k_pool = None
+            state.v_pool = None
+        self._suspended = True
+        if self._device_obj.type != "cpu":
+            try:
+                tensorplay.accelerator.empty_cache()
+            except Exception:
+                pass
+        return freed
+
+    def resume(self) -> None:
+        """Reallocate device slab pools and restore live pages from host."""
+        if not self._suspended:
+            return
+        for state in self._layers.values():
+            k_pool = tensorplay.zeros(
+                self.num_pages,
+                self.block_size,
+                self.num_kv_heads,
+                self.head_dim,
+                dtype=self.dtype,
+                device=self._device_obj,
+            )
+            v_pool = tensorplay.zeros(
+                self.num_pages,
+                self.block_size,
+                self.num_kv_heads,
+                self.head_dim,
+                dtype=self.dtype,
+                device=self._device_obj,
+            )
+            if state.host_snapshot is not None:
+                live_pages, k_snap, v_snap = state.host_snapshot
+                if live_pages:
+                    idx = tensorplay.tensor(live_pages, dtype=tensorplay.int64, device=self._device_obj)
+                    k_pool[idx] = k_snap.to(device=self._device_obj)
+                    v_pool[idx] = v_snap.to(device=self._device_obj)
+                state.host_snapshot = None
+            state.k_pool = k_pool
+            state.v_pool = v_pool
+        self._suspended = False
+
+    def get_seq_length(self, layer_idx: int = 0, row: int = 0) -> int:
+        state = self._layers.get(layer_idx)
+        if state is None:
+            return 0
+        return state.seq_lens[row]
+
+    def reset(self) -> None:
+        self._layers.clear()
+        self._suspended = False
+
+
+def create_paged_cache(
+    block_size: int = 128,
+    num_pages: int = 128,
+    *,
+    batch_size: int,
+    num_kv_heads: int,
+    head_dim: int,
+    dtype: Any = tensorplay.float16,
+    num_layers: int = 1,
+    device: Any = None,
+    max_blocks_per_row: int | None = None,
+    reserve_bytes: int = 0,
+    prefer_vmm: bool = True,
+) -> Cache:
+    """Create the optimal paged KV cache for ``device``.
+
+    Uses :class:`VMMPagedCache` (or a registered backend VMM cache factory)
+    when ``prefer_vmm=True`` and :func:`is_vmm_available` succeeds, falling
+    back cleanly to :class:`SlabPagedCache` on CPU and non-VMM accelerators.
+    """
+    backend_type, dev = _normalize_cache_device(device)
+    if prefer_vmm and is_vmm_available(dev):
+        with _VMM_LOCK:
+            entry = _VMM_BACKENDS.get(backend_type)
+        if entry is not None and entry[1] is not None:
+            return entry[1](
+                block_size=block_size,
+                num_pages=num_pages,
+                batch_size=batch_size,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                dtype=dtype,
+                num_layers=num_layers,
+                device=dev,
+                max_blocks_per_row=max_blocks_per_row,
+                reserve_bytes=reserve_bytes,
+            )
+        if backend_type == "cuda":
+            return VMMPagedCache(
+                block_size=block_size,
+                num_pages=num_pages,
+                batch_size=batch_size,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                dtype=dtype,
+                num_layers=num_layers,
+                device=dev,
+                max_blocks_per_row=max_blocks_per_row,
+                reserve_bytes=reserve_bytes,
+            )
+    return SlabPagedCache(
+        block_size=block_size,
+        num_pages=num_pages,
+        batch_size=batch_size,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        dtype=dtype,
+        num_layers=num_layers,
+        device=dev,
+        max_blocks_per_row=max_blocks_per_row,
+    )

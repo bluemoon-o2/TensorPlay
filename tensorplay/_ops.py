@@ -415,7 +415,12 @@ class _Ops(types.ModuleType):
 
     __file__ = "_ops.py"
 
-    def __getattr__(self, name: str) -> _OpNamespace:
+    def __getattr__(self, name: str) -> Any:
+        if name == "mega":
+            from tensorplay.ops import mega as _mega
+
+            setattr(self, "mega", _mega)
+            return _mega
         if name.startswith("_") and name != '_quantized':
             raise AttributeError(name)
         namespace = _OpNamespace(name)

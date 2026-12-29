@@ -20,7 +20,15 @@ from ._utils import (
     _require_accelerator,
     _resolve_device,
 )
-from .graphs import Graph
+from .graphs import (
+    Graph,
+    graph,
+    graph_pool_handle,
+    is_current_stream_capturing,
+    is_graph_supported,
+    register_graph_backend,
+    unregister_graph_backend,
+)
 from .memory import (
     empty_cache,
     empty_host_cache,
@@ -41,6 +49,12 @@ _FALLBACK_BACKENDS = ("cuda", "mps", "vulkan")
 
 __all__ = [
     "Graph",
+    "graph",
+    "graph_pool_handle",
+    "is_current_stream_capturing",
+    "is_graph_supported",
+    "register_graph_backend",
+    "unregister_graph_backend",
     "current_accelerator",
     "current_device_index",
     "get_device_capability",
