@@ -61,7 +61,23 @@ def pip_install(*args: str) -> None:
     if uv:
         retry([uv, "pip", "install", "--python", sys.executable, *args])
         return
-    retry([sys.executable, "-m", "pip", "install", *args])
+    retry([sys.executable, "-m", "pip", "install", "--timeout", "120", "--retries", "5", *args])
+
+
+def download_file(url: str, dest: Path, delays: tuple[int, ...] = (2, 5, 10, 20)) -> None:
+    """Download *url* to *dest* with per-request timeout and retry backoff."""
+    last_exc: Exception | None = None
+    for delay in (0, *delays):
+        if delay:
+            time.sleep(delay)
+        try:
+            with urllib.request.urlopen(url, timeout=60) as resp, dest.open("wb") as out:
+                shutil.copyfileobj(resp, out)
+            return
+        except Exception as exc:
+            last_exc = exc
+            dest.unlink(missing_ok=True)
+    sys.exit(f"Failed to download {url}: {last_exc}")
 
 
 def toolkit_major() -> str:
@@ -161,7 +177,7 @@ def main() -> None:
                 "https://github.com/mozilla/sccache/releases/download/"
                 f"v{version}/sccache-v{version}-{sccache_arch}.tar.gz"
             )
-            urllib.request.urlretrieve(url, tarball)
+            download_file(url, tarball)
             with tarfile.open(tarball) as archive:
                 archive.extractall(workdir)
             payload = (

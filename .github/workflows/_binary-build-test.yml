@@ -315,6 +315,9 @@ jobs:
       BUILD_ENVIRONMENT: ${{ inputs.build_environment }}
       SHA1: ${{ github.event.pull_request.head.sha || github.sha }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
+      PIP_DEFAULT_TIMEOUT: "120"
+      PIP_RETRIES: "5"
+      UV_HTTP_TIMEOUT: "120"
     steps:
       # Self-hosted machines keep a bare git cache under the runner home and a
       # global insteadOf rewrites every
@@ -436,11 +439,23 @@ jobs:
 
       # Skip actions/setup-python's per-Python pip cache: it captures large
       # platform wheels (e.g. MKL / CUDA runtime) per patch version, duplicates
-      # them across 3.11-3.13, and risks evicting the multi-GB CUDA/DTK caches
-      # under the 10 GiB repository limit.
+      # them across 3.11-3.13 (~950 MB), and risks evicting the multi-GB
+      # CUDA/DTK caches under the 10 GiB repository limit. Linux x86_64 MKL
+      # wheels are cached separately below under a single Python-version-neutral
+      # key (~204 MB) shared across all lanes.
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ inputs.python_version }}
+
+      # MKL static libs + headers are py2.py3 manylinux x86_64 wheels (~204 MB
+      # total), identical across Python 3.11-3.13 and across CPU/CUDA/DCU lanes.
+      # Self-hosted runners persist /opt/intel on disk and skip the Actions cache.
+      - name: Cache Linux x86_64 MKL wheels
+        if: ${{ runner.os == 'Linux' && runner.arch == 'X64' && inputs.rocm == '' && runner.environment == 'github-hosted' }}
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/mkl-wheels
+          key: mkl-linux-x86_64-2024.2.0
 
       # Self-hosted runners share one tool cache, so several lanes point at
       # the SAME interpreter; letting each job pip-install into it would
@@ -530,6 +545,7 @@ jobs:
           TP_CUDA_ARCH_LIST: ${{ inputs.cuda_arch_list }}
           TP_ROCM_ARCH: ${{ inputs.rocm_arch }}
           TP_DCU_ARCH: ${{ inputs.dcu_arch }}
+          TP_MKL_WHEEL_DIR: ${{ runner.os == 'Linux' && runner.arch == 'X64' && inputs.rocm == '' && runner.environment == 'github-hosted' && format('{0}/mkl-wheels', runner.temp) || '' }}
           MAX_JOBS: ${{ contains(runner.name, 'tensorplay-runner-48c') && (inputs.max_jobs == '' || inputs.max_jobs == '2') && '8' || (inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && (inputs.cuda != 'cpu' && '2' || '3') || ((inputs.cuda != 'cpu' || inputs.rocm != '' || inputs.dcu != '') && (contains(runner.name, 'tensorplay-runner') && '4' || '2') || ''))) }}
           FLASH_ATTENTION_MAX_JOBS: ${{ inputs.cuda != 'cpu' && (contains(runner.name, 'tensorplay-runner-48c') && '8' || contains(runner.name, 'tensorplay-runner') && '3' || '2') || '' }}
           TP_CUDA_COMPILE_JOBS: ${{ inputs.cuda != 'cpu' && contains(runner.name, 'tensorplay-runner-48c') && '6' || '' }}
@@ -685,6 +701,9 @@ jobs:
       BUILD_ENVIRONMENT: ${{ inputs.build_environment }}
       SHA1: ${{ github.event.pull_request.head.sha || github.sha }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
+      PIP_DEFAULT_TIMEOUT: "120"
+      PIP_RETRIES: "5"
+      UV_HTTP_TIMEOUT: "120"
     steps:
       - uses: actions/checkout@v7
         with:

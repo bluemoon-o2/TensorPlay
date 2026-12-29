@@ -35,6 +35,7 @@ Environment variables expected:
 """
 
 import argparse
+import hashlib
 import os
 import platform
 import shutil
@@ -42,11 +43,30 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
+import zipfile
+import zlib
 from pathlib import Path
 
 
 MKL_VERSION = "2024.2.0"
 MKL_ROOT = Path(os.environ.get("TP_MKL_ROOT", "/opt/intel"))
+MKL_WHEEL_DIR_ENV = "TP_MKL_WHEEL_DIR"
+MKL_DOWNLOAD_TIMEOUT = "120"
+MKL_PIP_RETRIES = "5"
+MKL_RETRY_DELAYS: tuple[int, ...] = (5, 10, 20, 40)
+
+# Expected SHA-256 digests for the pinned Linux x86_64 MKL wheels. Checked
+# when the downloaded or cached filename matches so truncated cache entries
+# are rejected and re-fetched automatically.
+MKL_WHEEL_SHA256: dict[str, str] = {
+    "mkl_static-2024.2.0-py2.py3-none-manylinux1_x86_64.whl": (
+        "8c2a6c6a144c5619f1df75fd550b32730f3e0632b55a15a42a95516e142ccf47"
+    ),
+    "mkl_include-2024.2.0-py2.py3-none-manylinux1_x86_64.whl": (
+        "63ed16ece64d9420e9fe1d5e1b55e0680632b61ad1c0e5f207b17f85233fcc09"
+    ),
+}
 
 
 CPU_BUILD_ENV: dict[str, str] = {
@@ -305,52 +325,180 @@ def setup_dcu() -> dict[str, str]:
     return env
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _verify_mkl_wheel(wheel_path: Path, expected_prefix: str) -> bool:
+    """Return True if *wheel_path* is intact and contains *expected_prefix*."""
+    if not wheel_path.is_file():
+        return False
+    expected_sha256 = MKL_WHEEL_SHA256.get(wheel_path.name)
+    if expected_sha256 is not None:
+        actual_sha256 = _sha256_file(wheel_path)
+        if actual_sha256 != expected_sha256:
+            print(
+                f"MKL wheel checksum mismatch for {wheel_path.name}: "
+                f"got {actual_sha256}, expected {expected_sha256}",
+                file=sys.stderr,
+            )
+            return False
+    try:
+        with zipfile.ZipFile(wheel_path) as zf:
+            return any(
+                name.startswith(expected_prefix) and not name.endswith("/")
+                for name in zf.namelist()
+            )
+    except (zipfile.BadZipFile, OSError, EOFError, zlib.error) as exc:
+        print(f"MKL wheel {wheel_path.name} is unreadable: {exc}", file=sys.stderr)
+        return False
+
+
+def _download_mkl_wheel(
+    pkg_name: str, dist_prefix: str, expected_data_prefix: str, dest_dir: Path
+) -> Path:
+    """Download a single MKL wheel with retries and atomic placement."""
+    pkg_spec = f"{pkg_name}=={MKL_VERSION}"
+    wheel_glob = f"{dist_prefix}-{MKL_VERSION}-*.whl"
+    last_err = ""
+    for attempt, delay in enumerate((0, *MKL_RETRY_DELAYS), start=1):
+        if delay:
+            print(
+                f"Retrying download of {pkg_spec} "
+                f"(attempt {attempt}/{len(MKL_RETRY_DELAYS) + 1}) in {delay}s...",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+        with tempfile.TemporaryDirectory(dir=dest_dir) as tmp:
+            tmp_dir = Path(tmp)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "download",
+                    "--quiet",
+                    "--no-deps",
+                    "--only-binary",
+                    ":all:",
+                    "--timeout",
+                    MKL_DOWNLOAD_TIMEOUT,
+                    "--retries",
+                    MKL_PIP_RETRIES,
+                    "-d",
+                    str(tmp_dir),
+                    pkg_spec,
+                ]
+            )
+            if result.returncode != 0:
+                last_err = f"pip download exited with status {result.returncode}"
+                continue
+            matches = sorted(tmp_dir.glob(wheel_glob))
+            if not matches:
+                last_err = f"no wheel matching {wheel_glob} downloaded"
+                continue
+            candidate = matches[0]
+            if not _verify_mkl_wheel(candidate, expected_data_prefix):
+                last_err = f"downloaded wheel {candidate.name} failed verification"
+                continue
+            target = dest_dir / candidate.name
+            tmp_target = dest_dir / f".{candidate.name}.{os.getpid()}.tmp"
+            shutil.move(str(candidate), str(tmp_target))
+            os.replace(tmp_target, target)
+            return target
+    sys.exit(f"Failed to download {pkg_spec} after {len(MKL_RETRY_DELAYS) + 1} attempts: {last_err}")
+
+
+def _extract_wheel_data_subtree(wheel_path: Path, data_prefix: str, dest_dir: Path) -> None:
+    """Extract files under *data_prefix* from *wheel_path* into *dest_dir*."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_root = dest_dir.resolve()
+    extracted = 0
+    with zipfile.ZipFile(wheel_path) as zf:
+        for info in zf.infolist():
+            if not info.filename.startswith(data_prefix) or info.is_dir():
+                continue
+            rel_path = info.filename[len(data_prefix):]
+            if not rel_path or rel_path.startswith("/") or ".." in Path(rel_path).parts:
+                sys.exit(f"Unsafe path in MKL wheel {wheel_path.name}: {info.filename!r}")
+            out_path = (dest_dir / rel_path).resolve()
+            if not out_path.is_relative_to(dest_root):
+                sys.exit(f"Path escapes destination in MKL wheel {wheel_path.name}: {info.filename!r}")
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, out_path.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            unix_mode = (info.external_attr >> 16) & 0o777
+            if unix_mode:
+                os.chmod(out_path, unix_mode)
+            extracted += 1
+    if extracted == 0:
+        sys.exit(f"Unexpected MKL wheel layout: {data_prefix} missing in {wheel_path.name}")
+
+
 def setup_mkl() -> None:
     """Stage the pinned MKL static libs + headers under MKL_ROOT.
 
     The mkl wheels unpack into a wheel-layout data tree; the lib/ and
     include/ subtrees are re-hosted under the MKLROOT prefix so the
     module-mode find_package(MKL) can assemble the link line from them.
-    Idempotent: an existing staged tree is left untouched. Writing under
-    /opt needs root, so the copy runs through sudo (passwordless on CI).
+    Idempotent: an existing staged tree is left untouched. When
+    TP_MKL_WHEEL_DIR is set, downloaded wheels are reused from and persisted
+    to that directory so CI can cache them once across Python versions and
+    lanes. Writing under /opt needs root, so the copy runs through sudo
+    (passwordless on CI).
     """
-    if (MKL_ROOT / "lib").is_dir():
+    if (MKL_ROOT / "lib").is_dir() and (MKL_ROOT / "include").is_dir():
         return
     if MKL_ROOT.exists() and not MKL_ROOT.is_dir():
         # A stale non-directory (e.g. a dangling symlink left behind by
         # earlier provisioning) would defeat the staging below.
         MKL_ROOT.unlink()
+
+    cache_dir_env = os.environ.get(MKL_WHEEL_DIR_ENV, "").strip()
+    specs = (
+        ("mkl-static", "mkl_static", "lib"),
+        ("mkl-include", "mkl_include", "include"),
+    )
+
     with tempfile.TemporaryDirectory() as tmp:
-        workdir = Path(tmp)
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--quiet", "wheel"], check=True
-        )
-        for pkg in (f"mkl-static=={MKL_VERSION}", f"mkl-include=={MKL_VERSION}"):
-            subprocess.run(
-                [sys.executable, "-m", "pip", "download", "--quiet",
-                 "-d", str(workdir), pkg],
-                check=True,
-            )
-        wheels = list(workdir.glob("*.whl"))
-        if not wheels:
-            sys.exit(f"No MKL wheels downloaded to {workdir}")
-        for wheel in wheels:
-            subprocess.run(
-                [sys.executable, "-m", "wheel", "unpack", str(wheel)],
-                cwd=workdir,
-                check=True,
-            )
-        pairs = []
-        static_dir = workdir / f"mkl_static-{MKL_VERSION}"
-        include_dir = workdir / f"mkl_include-{MKL_VERSION}"
-        for src_root, sub in ((static_dir, "lib"), (include_dir, "include")):
-            src = src_root / f"{src_root.name}.data" / "data" / sub
-            if not src.is_dir():
-                sys.exit(f"Unexpected MKL wheel layout: {src} missing")
-            pairs.append((src, MKL_ROOT / sub))
+        stage_dir = Path(tmp)
+        wheel_dir = Path(cache_dir_env) if cache_dir_env else stage_dir / "wheels"
+        wheel_dir.mkdir(parents=True, exist_ok=True)
+
+        pairs: list[tuple[Path, Path]] = []
+        for pkg_name, dist_prefix, sub in specs:
+            data_prefix = f"{dist_prefix}-{MKL_VERSION}.data/data/{sub}/"
+            wheel_glob = f"{dist_prefix}-{MKL_VERSION}-*.whl"
+            wheel_path: Path | None = None
+            for candidate in sorted(wheel_dir.glob(wheel_glob)):
+                if _verify_mkl_wheel(candidate, data_prefix):
+                    wheel_path = candidate
+                    print(f"Using cached MKL wheel: {wheel_path}")
+                    break
+                candidate.unlink(missing_ok=True)
+            if wheel_path is None:
+                wheel_path = _download_mkl_wheel(
+                    pkg_name, dist_prefix, data_prefix, wheel_dir
+                )
+            sub_stage = stage_dir / sub
+            try:
+                _extract_wheel_data_subtree(wheel_path, data_prefix, sub_stage)
+            except (zipfile.BadZipFile, OSError, EOFError, zlib.error):
+                wheel_path.unlink(missing_ok=True)
+                shutil.rmtree(sub_stage, ignore_errors=True)
+                wheel_path = _download_mkl_wheel(
+                    pkg_name, dist_prefix, data_prefix, wheel_dir
+                )
+                _extract_wheel_data_subtree(wheel_path, data_prefix, sub_stage)
+            pairs.append((sub_stage, MKL_ROOT / sub))
+
         try:
             MKL_ROOT.mkdir(parents=True, exist_ok=True)
-            prefix = []
+            prefix: list[str] = []
         except PermissionError:
             # hosted images stage /opt as root; passwordless sudo there
             prefix = ["sudo"]

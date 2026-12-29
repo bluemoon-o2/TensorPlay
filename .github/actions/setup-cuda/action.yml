@@ -74,11 +74,19 @@ runs:
             ;;
         esac
         install_pkg() {
-          if command -v uv >/dev/null 2>&1; then
-            uv pip install --python "$(command -v python)" -q "$@"
-          else
-            python -m pip install -q "$@"
-          fi
+          local attempt
+          for attempt in 1 2 3 4 5; do
+            if command -v uv >/dev/null 2>&1; then
+              UV_HTTP_TIMEOUT=120 uv pip install --python "$(command -v python)" -q "$@" && return 0
+            else
+              python -m pip install --timeout 120 --retries 5 -q "$@" && return 0
+            fi
+            if (( attempt < 5 )); then
+              echo "Package install failed for $* (attempt ${attempt}/5); retrying..." >&2
+              sleep "$((attempt * 5))"
+            fi
+          done
+          return 1
         }
         install_pkg "$cudnn_pkg"
         runtime_root="$(python -c 'import nvidia.cudnn; print(list(nvidia.cudnn.__path__)[0])')"
