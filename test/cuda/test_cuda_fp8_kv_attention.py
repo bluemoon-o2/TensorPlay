@@ -29,7 +29,7 @@ pytestmark = pytest.mark.skipif(
 
 WIDTH = 128
 GROUP = 4
-LENGTHS = (1, 7, 63, 64, 65, 200, 511, 1000, 4096)
+LENGTHS = (1, 7, 63, 64, 65, 128, 200, 511, 512, 513, 1000, 4096)
 TORCH_DTYPE = {"e4m3": torch.float8_e4m3fn}
 
 
