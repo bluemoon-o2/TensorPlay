@@ -1162,6 +1162,41 @@ def generate_tpx_ops_cpp_shards(funcs: list[NativeFunction], *,
             _emit_edges(lines, f, into='__tp_inplace_edges')
             lines.append('    }')
 
+        # Compute ops that only save inputs (never the output) and never return
+        # an input alias can build their backward node and run saved-tensor
+        # pack hooks before dispatching the forward kernel.  During activation
+        # checkpoint recomputation with early_stop=True, this stops before
+        # launching the final GEMM/conv kernel and allocating its output.
+        _PRE_REDISPATCH_GRAD_OPS = frozenset({
+            'linear', 'mm', 'bmm', 'addmm', 'matmul',
+            'conv1d', 'conv2d', 'conv3d',
+            'conv_transpose1d', 'conv_transpose2d', 'conv_transpose3d',
+        })
+        _self_pre = f.self_arg()
+        _is_inplace_pre = (f.base_name.endswith('_') and _self_pre is not None
+                           and _self_pre.name != 'requires_grad')
+        _dv_pre_grad = derivatives.get(f.func_name)
+        _hoist_pre_grad = (
+            has_ag
+            and _dv_pre_grad is not None
+            and not _dv_pre_grad.non_differentiable_output
+            and not _is_inplace_pre
+            and not f.returns_view_of_input
+            and f.cpp_return_kind == 'value'
+            and cpp_return_type(f) == 'Tensor'
+            and f.base_name in _PRE_REDISPATCH_GRAD_OPS
+            and not _dv_pre_grad.used_output_names
+            and all(m != 'result' for m, _ in _dv_pre_grad.members)
+        )
+        if _hoist_pre_grad:
+            ctor_args = _node_ctor_args(_dv_pre_grad, f, 'core_result', hoisted=_hoist_inplace)
+            lines.append('    std::shared_ptr<Node> grad_fn;')
+            lines.append('    if (requires_grad) {')
+            lines.append(
+                f'        grad_fn = std::make_shared<{_dv_pre_grad.node_name}>({", ".join(ctor_args)});')
+            _emit_edges(lines, f)
+            lines.append('    }')
+
         # ---- forward AD before the kernel ---------------------------------
         _emit_fw_pre_core(lines, f, *_fw)
 
@@ -1264,7 +1299,7 @@ def generate_tpx_ops_cpp_shards(funcs: list[NativeFunction], *,
             lines.extend(_fw_lines)
 
         # ---- backward node --------------------------------------------------
-        if has_ag and not _non_diff:
+        if has_ag and not _non_diff and not _hoist_pre_grad:
             lines.append('    std::shared_ptr<Node> grad_fn;')
             lines.append('    if (requires_grad) {')
             if f.func_name == 'relu_':
