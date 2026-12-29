@@ -1969,6 +1969,50 @@ class GraphLowering(Interpreter):
             del sizes[-1]
         return tuple(sizes)
 
+    def _is_statically_contiguous(self, arg) -> bool:
+        """Whether ``arg`` is statically known to have dense row-major strides."""
+
+        if not isinstance(arg, IRNode):
+            return False
+        try:
+            sizes = tuple(arg.get_size())
+            strides = tuple(arg.get_stride())
+        except (AttributeError, NotImplementedError):
+            return False
+        expected = contiguous_strides(sizes)
+        if len(strides) != len(expected):
+            return False
+        for sz, st, exp in zip(sizes, strides, expected):
+            if self.sizevars.statically_known_equals(sz, 1):
+                continue
+            if not self.sizevars.statically_known_equals(st, exp):
+                return False
+        return True
+
+    @staticmethod
+    def _is_cuda_reduced_precision_sdpa_operand(arg) -> bool:
+        """Whether ``arg`` is a CUDA float16/bfloat16 tensor whose fused SDPA
+        kernel may emit sequence-major or fused-QKV strides."""
+
+        if not isinstance(arg, IRNode):
+            return False
+        try:
+            dev = arg.get_device()
+            dtype = arg.get_dtype()
+        except (AttributeError, NotImplementedError):
+            return False
+        return (
+            dev is not None
+            and getattr(dev, "type", None) == "cuda"
+            and dtype in (tp.float16, tp.bfloat16)
+        )
+
+    @staticmethod
+    def _has_symbolic_dims(sizes) -> bool:
+        return any(
+            isinstance(s, sympy.Basic) and bool(s.free_symbols) for s in sizes
+        )
+
     def _fallback_symbolic_layout(self, node, realized_args, realized_kwargs=None):
         """Symbolic layouts for a call whose result layout is known by rule.
 
@@ -2129,9 +2173,7 @@ class GraphLowering(Interpreter):
         ):
             outputs = val if isinstance(val, (list, tuple)) else (val,)
             tensor_outputs = [v for v in outputs if _is_tensor(v)]
-            if len(tensor_outputs) != 2 or not all(
-                v.is_contiguous() for v in tensor_outputs
-            ):
+            if len(tensor_outputs) != 2:
                 return None
             if len(realized_args) < 3 or not all(
                 isinstance(arg, IRNode) for arg in realized_args[:3]
@@ -2147,12 +2189,24 @@ class GraphLowering(Interpreter):
                 lse_sizes
             ) != len(tensor_outputs[1].shape):
                 return None
+            # Reduced-precision CUDA attention may emit sequence-major output
+            # strides even for contiguous queries; probe static shapes directly.
+            if (
+                name == "_scaled_dot_product_attention_with_lse.default"
+                and self._is_cuda_reduced_precision_sdpa_operand(realized_args[0])
+                and not self._has_symbolic_dims((*out_sizes, *lse_sizes))
+            ):
+                return None
+            if not all(v.is_contiguous() for v in tensor_outputs):
+                return None
+            if not self._is_statically_contiguous(realized_args[0]):
+                return None
             return [
                 (out_sizes, contiguous_strides(out_sizes)),
                 (lse_sizes, contiguous_strides(lse_sizes)),
             ]
         if name == "scaled_dot_product_attention.default":
-            if not _is_tensor(val) or not val.is_contiguous():
+            if not _is_tensor(val):
                 return None
             if len(realized_args) < 3 or not all(
                 isinstance(arg, IRNode) for arg in realized_args[:3]
@@ -2165,6 +2219,15 @@ class GraphLowering(Interpreter):
             out_sizes = (*q_sizes[:-1], v_sizes[-1])
             if len(out_sizes) != len(val.shape):
                 return None
+            if (
+                self._is_cuda_reduced_precision_sdpa_operand(realized_args[0])
+                and not self._has_symbolic_dims(out_sizes)
+            ):
+                return None
+            if not val.is_contiguous():
+                return None
+            if not self._is_statically_contiguous(realized_args[0]):
+                return None
             return [(out_sizes, contiguous_strides(out_sizes))]
         if name in (
             "_scaled_dot_product_attention_backward_with_lse.default",
@@ -2172,9 +2235,7 @@ class GraphLowering(Interpreter):
         ):
             outputs = val if isinstance(val, (list, tuple)) else (val,)
             tensor_outputs = [v for v in outputs if _is_tensor(v)]
-            if len(tensor_outputs) != 3 or not all(
-                v.is_contiguous() for v in tensor_outputs
-            ):
+            if len(tensor_outputs) != 3:
                 return None
             if len(realized_args) < 4 or not all(
                 isinstance(arg, IRNode) for arg in realized_args[1:4]
@@ -2183,6 +2244,19 @@ class GraphLowering(Interpreter):
             q_sizes = tuple(realized_args[1].get_size())
             k_sizes = tuple(realized_args[2].get_size())
             v_sizes = tuple(realized_args[3].get_size())
+            # Fused attention backward may emit sequence-major or fused-QKV
+            # strides on dQ/dK/dV; probe static reduced-precision CUDA calls.
+            if (
+                self._is_cuda_reduced_precision_sdpa_operand(realized_args[1])
+                and not self._has_symbolic_dims((*q_sizes, *k_sizes, *v_sizes))
+            ):
+                return None
+            if not all(v.is_contiguous() for v in tensor_outputs):
+                return None
+            if not all(
+                self._is_statically_contiguous(arg) for arg in realized_args[1:4]
+            ):
+                return None
             layouts = [
                 (q_sizes, contiguous_strides(q_sizes)),
                 (k_sizes, contiguous_strides(k_sizes)),
@@ -2351,19 +2425,6 @@ class GraphLowering(Interpreter):
         the receiver leads the inputs and the name is all there is to call by.
         """
 
-        symbolic_layout = self._fallback_symbolic_layout(
-            node, realized_args, kwargs
-        )
-        from . import unbacked as _unbacked
-        from .op_lowerings import refuse_sized_from_sample
-
-        extra_bindings: dict = {}
-        if symbolic_layout is None:
-            produced = _unbacked.producer_layouts(node, realized_args, kwargs)
-            if produced is not None:
-                symbolic_layout, extra_bindings = produced
-        if symbolic_layout is None:
-            refuse_sized_from_sample(node)
         args = list(realized_args)
         call_method = node.op == "call_method"
         if call_method:
@@ -2383,6 +2444,30 @@ class GraphLowering(Interpreter):
         is_tensor = [isinstance(a, IRNode) for a in flat]
         tensor_args = [a for a in flat if isinstance(a, IRNode)]
         other_args = [a for a in flat if not isinstance(a, IRNode)]
+        # Freeze operand layouts before calculating or probing output strides so
+        # later layout decisions cannot diverge from the fallback's result layout.
+        freeze_targets = (
+            [receiver, *tensor_args]
+            if call_method and isinstance(receiver, IRNode)
+            else tensor_args
+        )
+        for x in freeze_targets:
+            if ir.is_storage_and_layout(x):
+                ir.as_storage_and_layout(x, freeze=True)
+
+        symbolic_layout = self._fallback_symbolic_layout(
+            node, realized_args, realized_kwargs
+        )
+        from . import unbacked as _unbacked
+        from .op_lowerings import refuse_sized_from_sample
+
+        extra_bindings: dict = {}
+        if symbolic_layout is None:
+            produced = _unbacked.producer_layouts(node, realized_args, kwargs)
+            if produced is not None:
+                symbolic_layout, extra_bindings = produced
+        if symbolic_layout is None:
+            refuse_sized_from_sample(node)
         if (
             symbolic_layout is None
             and call_method

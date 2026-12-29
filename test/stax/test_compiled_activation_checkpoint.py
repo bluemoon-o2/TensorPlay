@@ -149,3 +149,167 @@ def test_extern_rms_norm_rstd_shape_and_storage_compact() -> None:
     assert tuple(rstd_ext.stride()) == tuple(rstd_ref.stride())
     assert rstd_ext.untyped_storage().nbytes() == rstd_ext.numel() * 4
     assert float((y_ext - y_ref).abs().max().item()) < 1e-5
+
+
+def _apply_rotary(x: tp.Tensor, cos: tp.Tensor, sin: tp.Tensor) -> tp.Tensor:
+    half = x.shape[-1] // 2
+    x1 = x[..., :half]
+    x2 = x[..., half:]
+    return tp.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+
+
+class _RotaryGQABlock(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, n_kv_heads: int, d_ff: int) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.head_dim = d_model // n_heads
+        kv_dim = n_kv_heads * self.head_dim
+
+        self.norm1 = nn.RMSNorm(d_model, eps=1e-6)
+        self.q_proj = nn.Linear(d_model, d_model, bias=False)
+        self.k_proj = nn.Linear(d_model, kv_dim, bias=False)
+        self.v_proj = nn.Linear(d_model, kv_dim, bias=False)
+        self.o_proj = nn.Linear(d_model, d_model, bias=False)
+        self.norm2 = nn.RMSNorm(d_model, eps=1e-6)
+        self.gate_proj = nn.Linear(d_model, d_ff, bias=False)
+        self.up_proj = nn.Linear(d_model, d_ff, bias=False)
+        self.down_proj = nn.Linear(d_ff, d_model, bias=False)
+
+    def forward(self, x: tp.Tensor, cos: tp.Tensor, sin: tp.Tensor) -> tp.Tensor:
+        bsz, seq_len, dim = x.shape
+        h = self.norm1(x)
+        q = self.q_proj(h).reshape(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(h).reshape(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(h).reshape(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        c = cos[:, :, :seq_len, :].to(dtype=q.dtype)
+        s = sin[:, :, :seq_len, :].to(dtype=q.dtype)
+        q = _apply_rotary(q, c, s)
+        k = _apply_rotary(k, c, s)
+        attn = tp.nn.functional.scaled_dot_product_attention(
+            q, k, v, is_causal=True, enable_gqa=True
+        )
+        x = x + self.o_proj(attn.transpose(1, 2).reshape(bsz, seq_len, dim))
+        h2 = self.norm2(x)
+        return x + self.down_proj(tp.nn.functional.silu(self.gate_proj(h2)) * self.up_proj(h2))
+
+
+class _RotaryGQALM(nn.Module):
+    def __init__(
+        self,
+        *,
+        vocab_size: int = 128,
+        d_model: int = 256,
+        n_heads: int = 4,
+        n_kv_heads: int = 2,
+        d_ff: int = 512,
+        n_layers: int = 2,
+        max_len: int = 256,
+        use_checkpoint: bool = True,
+    ) -> None:
+        super().__init__()
+        self.use_checkpoint = use_checkpoint
+        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.blocks = nn.ModuleList(
+            [_RotaryGQABlock(d_model, n_heads, n_kv_heads, d_ff) for _ in range(n_layers)]
+        )
+        self.final_norm = nn.RMSNorm(d_model, eps=1e-6)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        head_dim = d_model // n_heads
+        inv_freq = 1.0 / (10000.0 ** (tp.arange(0, head_dim, 2, dtype=tp.float32) / float(head_dim)))
+        pos = tp.arange(max_len, dtype=tp.float32)
+        freqs = pos.unsqueeze(-1) * inv_freq.unsqueeze(0)
+        self.register_buffer("rope_cos", freqs.cos().unsqueeze(0).unsqueeze(0))
+        self.register_buffer("rope_sin", freqs.sin().unsqueeze(0).unsqueeze(0))
+
+    def forward(self, input_ids: tp.Tensor) -> tp.Tensor:
+        x = self.tok_emb(input_ids)
+        for blk in self.blocks:
+            if self.training and self.use_checkpoint:
+                x = checkpoint(blk, x, self.rope_cos, self.rope_sin, use_reentrant=False)
+            else:
+                x = blk(x, self.rope_cos, self.rope_sin)
+        return self.lm_head(self.final_norm(x))
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("use_checkpoint", [True, False])
+@pytest.mark.parametrize("mode", ["default", "reduce-overhead"])
+def test_compiled_checkpoint_bf16_rope_gqa_sdpa_matches_eager(
+    use_checkpoint: bool, mode: str
+) -> None:
+    """BF16 autocast RoPE + GQA SDPA + checkpoint(use_reentrant=False) matches eager."""
+    tp.manual_seed(23)
+    vocab_size = 128
+    seq_len = 128
+    ref_model = _RotaryGQALM(
+        vocab_size=vocab_size,
+        d_model=256,
+        n_heads=4,
+        n_kv_heads=2,
+        d_ff=512,
+        n_layers=2,
+        max_len=256,
+        use_checkpoint=use_checkpoint,
+    ).to("cuda")
+    init_state = {k: v.detach().clone() for k, v in ref_model.state_dict().items()}
+    cmp_model = _RotaryGQALM(
+        vocab_size=vocab_size,
+        d_model=256,
+        n_heads=4,
+        n_kv_heads=2,
+        d_ff=512,
+        n_layers=2,
+        max_len=256,
+        use_checkpoint=use_checkpoint,
+    ).to("cuda")
+    cmp_model.load_state_dict(init_state)
+
+    compiled = tp.compile(cmp_model, mode=mode)
+    for step in range(2):
+        ids = tp.randint(0, vocab_size, (1, seq_len), device="cuda", dtype=tp.int64)
+        tgt = tp.randint(0, vocab_size, (1, seq_len), device="cuda", dtype=tp.int64)
+
+        ref_model.zero_grad(set_to_none=True)
+        with tp.amp.autocast("cuda", dtype=tp.bfloat16, enabled=True):
+            out_ref = ref_model(ids)
+            loss_ref = tp.nn.functional.cross_entropy(
+                out_ref.float().reshape(-1, vocab_size), tgt.reshape(-1)
+            )
+        loss_ref.backward()
+
+        cmp_model.zero_grad(set_to_none=True)
+        with tp.amp.autocast("cuda", dtype=tp.bfloat16, enabled=True):
+            out_cmp = compiled(ids)
+            loss_cmp = tp.nn.functional.cross_entropy(
+                out_cmp.float().reshape(-1, vocab_size), tgt.reshape(-1)
+            )
+        loss_cmp.backward()
+
+        o_ref = out_ref.detach().float().reshape(-1)
+        o_cmp = out_cmp.detach().float().reshape(-1)
+        out_cos = float(
+            tp.nn.functional.cosine_similarity(o_ref.unsqueeze(0), o_cmp.unsqueeze(0)).item()
+        )
+        out_max_abs = float((o_ref - o_cmp).abs().max().item())
+        assert out_cos > 0.999, (
+            f"step={step} ckpt={use_checkpoint} mode={mode}: out_cos={out_cos:.6f}, "
+            f"out_max_abs={out_max_abs:.4f}"
+        )
+        assert out_max_abs < 0.08, (
+            f"step={step} ckpt={use_checkpoint} mode={mode}: out_max_abs={out_max_abs:.4f}"
+        )
+
+        for (name, p_ref), (_, p_cmp) in zip(
+            ref_model.named_parameters(), cmp_model.named_parameters()
+        ):
+            assert p_ref.grad is not None and p_cmp.grad is not None, name
+            g_ref = p_ref.grad.detach().float().reshape(-1)
+            g_cmp = p_cmp.grad.detach().float().reshape(-1)
+            g_cos = float(
+                tp.nn.functional.cosine_similarity(g_ref.unsqueeze(0), g_cmp.unsqueeze(0)).item()
+            )
+            assert g_cos > 0.999, (
+                f"step={step} ckpt={use_checkpoint} mode={mode} param={name}: "
+                f"grad_cos={g_cos:.6f}"
+            )

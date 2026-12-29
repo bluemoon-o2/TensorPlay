@@ -844,12 +844,15 @@ def _must_save(node: Node) -> bool:
 
 
 def _cleanup_recompute_tags(joint: Graph) -> None:
-    """Keep boundary tensors between consecutive checkpointed blocks.
+    """Keep boundary tensors leaving a checkpointed region.
 
-    Without pinning the output of block ``k`` that feeds block ``k + 1`` as
-    saved, recomputing block ``k + 1`` in the backward pass would cascade
-    through block ``k`` as well.
+    Without pinning the output of block ``k`` that feeds block ``k + 1`` or a
+    non-checkpointed forward consumer, recomputing the consumer's backward
+    would cascade into block ``k`` (or force recomputing its tail and break
+    downstream fused backward ops).
     """
+
+    import operator
 
     from tensorplay.utils.checkpoint import CheckpointPolicy
 
@@ -861,13 +864,26 @@ def _cleanup_recompute_tags(joint: Graph) -> None:
         node_ac = node.meta.get("ac_graph_id")
         if node_ac is None:
             continue
-        crosses_to_next_block = any(
-            _must_recompute(user)
-            and user.meta.get("ac_graph_id") is not None
-            and user.meta["ac_graph_id"] > node_ac
+        crosses_boundary = any(
+            not user.meta.get("is_backward")
+            and user.op != "output"
+            and not (
+                user.op == "call_function"
+                and user.target is operator.getitem
+                and user.args
+                and user.args[0] is node
+            )
+            and (
+                (
+                    _must_recompute(user)
+                    and user.meta.get("ac_graph_id") is not None
+                    and user.meta["ac_graph_id"] > node_ac
+                )
+                or user.meta.get("ac_graph_id") is None
+            )
             for user in node.users
         )
-        if not crosses_to_next_block:
+        if not crosses_boundary:
             continue
         target = node
         visited: set[Node] = set()
