@@ -13,7 +13,7 @@
 
 TensorPlay 是整个无环、跨硬件 AI 生态的 **Layer 0 底座**。上层运行时不再各自复制张量引擎、重写硬件核或互相循环依赖，而是统一落在同一套张量运行时、分发器、自动微分、编译器与标准加速原语之上。
 
-本文介绍这套栈中可自行部署的分层与对应开源仓库。托管服务见 [tensorplay.cn](https://www.tensorplay.cn/zh-CN/)、[MegaHub](https://mega.tensorplay.cn/) 与 [download.tensorplay.cn](https://download.tensorplay.cn/)。
+本文介绍这套栈中可自行部署的分层与对应开源仓库（完整工程契约、多芯片接入与防臃肿门禁详见 [**新一代架构工程手册**](./architecture-nextgen.zh.md)）。托管服务见 [tensorplay.cn](https://www.tensorplay.cn/zh-CN/)、[MegaHub](https://mega.tensorplay.cn/) 与 [download.tensorplay.cn](https://download.tensorplay.cn/)。
 
 ## 四层无环架构
 

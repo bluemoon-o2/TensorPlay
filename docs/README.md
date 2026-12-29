@@ -1,6 +1,9 @@
 # TensorPlay docs
 
-This directory hosts the Sphinx documentation system.
+This directory hosts the Sphinx documentation system and ecosystem architecture guides:
+
+- [`ecosystem.md`](./ecosystem.md) / [`ecosystem.zh.md`](./ecosystem.zh.md) — 4-layer acyclic Mega ecosystem overview
+- [`architecture-nextgen.zh.md`](./architecture-nextgen.zh.md) — Next-Gen 11-repo engineering architecture handbook (Layer 0 contracts, execution-physics split, multi-chip $O(M)$ onboarding, CI gates)
 
 ```
 docs/
