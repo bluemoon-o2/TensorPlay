@@ -589,6 +589,105 @@ Tensor fused_rope_neox_backward_meta(const Tensor& grad_out,
                                      const Tensor& cos, const Tensor& sin) {
     return fused_rope_neox_meta(grad_out, cos, sin);
 }
+
+Tensor gdn_chunk_decay_meta(const Tensor& g) {
+    TP_CHECK(g.dim() >= 1, "_gdn_chunk_decay: expected tensor with dim >= 1");
+    auto out_shape = shape_of(g);
+    out_shape.push_back(g.size(-1));
+    return empty_meta(out_shape, g.dtype(), g.device());
+}
+
+Tensor gdn_chunk_decay_backward_meta(const Tensor& /*grad_decay*/,
+                                     const Tensor& /*decay*/,
+                                     const Tensor& g) {
+    TP_CHECK(g.dim() >= 1,
+             "_gdn_chunk_decay_backward: expected tensor with dim >= 1");
+    return empty_meta(shape_of(g), g.dtype(), g.device());
+}
+
+Tensor gdn_unit_lower_tri_inv_meta(const Tensor& strict_lower) {
+    TP_CHECK(strict_lower.dim() >= 2 &&
+                 strict_lower.size(-1) == strict_lower.size(-2),
+             "_gdn_unit_lower_tri_inv: expected square matrix in last two dims");
+    return empty_meta(shape_of(strict_lower), strict_lower.dtype(),
+                      strict_lower.device());
+}
+
+Tensor gdn_unit_lower_tri_inv_backward_meta(const Tensor& /*grad_inv*/,
+                                            const Tensor& inv) {
+    TP_CHECK(inv.dim() >= 2 && inv.size(-1) == inv.size(-2),
+             "_gdn_unit_lower_tri_inv_backward: expected square matrix in last two dims");
+    return empty_meta(shape_of(inv), inv.dtype(), inv.device());
+}
+
+std::tuple<Tensor, Tensor, Tensor, Tensor> gdn_chunk_scan_meta(
+    const Tensor& value,
+    const Tensor& k_cumdecay,
+    const Tensor& q_scaled,
+    const Tensor& attn_all,
+    const Tensor& last_exp,
+    const Tensor& k_decay_t,
+    const Tensor& initial_state) {
+    check_all_meta(value, k_cumdecay);
+    check_all_meta(value, q_scaled);
+    check_all_meta(value, attn_all);
+    check_all_meta(value, last_exp);
+    check_all_meta(value, k_decay_t);
+    check_all_meta(value, initial_state);
+    TP_CHECK(value.dim() == 4 && k_cumdecay.dim() == 4,
+             "_gdn_chunk_scan: expected 4D value and k_cumdecay tensors");
+    const int64_t bh = value.size(0);
+    const int64_t nc = value.size(1);
+    const int64_t c = value.size(2);
+    const int64_t dv = value.size(3);
+    const int64_t dk = k_cumdecay.size(3);
+    const DType mat_dtype = value.dtype();
+    const Device dev = value.device();
+    return {
+        empty_meta({bh, nc, c, dv}, mat_dtype, dev),
+        empty_meta({bh, dk, dv}, DType::Float32, dev),
+        empty_meta({nc + 1, bh, dk, dv}, DType::Float32, dev),
+        empty_meta({bh, nc, c, dv}, mat_dtype, dev),
+    };
+}
+
+std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor>
+gdn_chunk_scan_backward_meta(
+    const Tensor& grad_out,
+    const std::optional<Tensor>& grad_final_state,
+    const Tensor& k_cumdecay,
+    const Tensor& q_scaled,
+    const Tensor& attn_all,
+    const Tensor& last_exp,
+    const Tensor& k_decay_t,
+    const Tensor& states_hist,
+    const Tensor& v_new_all) {
+    check_all_meta(grad_out, k_cumdecay);
+    check_all_meta(grad_out, q_scaled);
+    check_all_meta(grad_out, attn_all);
+    check_all_meta(grad_out, last_exp);
+    check_all_meta(grad_out, k_decay_t);
+    check_all_meta(grad_out, states_hist);
+    check_all_meta(grad_out, v_new_all);
+    if (grad_final_state.has_value() && grad_final_state->defined()) {
+        check_all_meta(grad_out, *grad_final_state);
+    }
+    TP_CHECK(grad_out.dim() == 4 && k_cumdecay.dim() == 4,
+             "_gdn_chunk_scan_backward: expected 4D grad_out and k_cumdecay tensors");
+    const int64_t bh = grad_out.size(0);
+    const int64_t dv = grad_out.size(3);
+    const int64_t dk = k_cumdecay.size(3);
+    const Device dev = grad_out.device();
+    return {
+        empty_meta(shape_of(grad_out), grad_out.dtype(), dev),
+        empty_meta(shape_of(k_cumdecay), k_cumdecay.dtype(), dev),
+        empty_meta(shape_of(q_scaled), q_scaled.dtype(), dev),
+        empty_meta(shape_of(attn_all), attn_all.dtype(), dev),
+        empty_meta(shape_of(last_exp), last_exp.dtype(), dev),
+        empty_meta(shape_of(k_decay_t), k_decay_t.dtype(), dev),
+        empty_meta({bh, dk, dv}, DType::Float32, dev),
+    };
+}
 } // anonymous namespace
 TENSORPLAY_LIBRARY_IMPL(Meta, MetaAttention) {
     m.impl("scaled_dot_product_attention", sdpa_kernel);
@@ -604,6 +703,13 @@ TENSORPLAY_LIBRARY_IMPL(Meta, MetaAttention) {
     m.impl("fused_rope", fused_rope_meta);
     m.impl("_fused_rope_neox", fused_rope_neox_meta);
     m.impl("_fused_rope_neox_backward", fused_rope_neox_backward_meta);
+    m.impl("_gdn_chunk_decay", gdn_chunk_decay_meta);
+    m.impl("_gdn_chunk_decay_backward", gdn_chunk_decay_backward_meta);
+    m.impl("_gdn_unit_lower_tri_inv", gdn_unit_lower_tri_inv_meta);
+    m.impl("_gdn_unit_lower_tri_inv_backward",
+           gdn_unit_lower_tri_inv_backward_meta);
+    m.impl("_gdn_chunk_scan", gdn_chunk_scan_meta);
+    m.impl("_gdn_chunk_scan_backward", gdn_chunk_scan_backward_meta);
 }
 
 } // namespace meta

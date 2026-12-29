@@ -217,44 +217,14 @@ MM_PLUS_MM = MmPlusMmTemplate.from_file(
 #: by whatever name this project's operations are registered under.
 framework = tp.ops.tp
 
-#: A product added to a product, as one call.  A choice of its own because
-#: it is one call to the framework and not two: a caller who asked for
-#: the sum of two products did not ask to have them summed afterwards, and
-#: a kernel for it can keep the second product in registers.
-#: The sum of two products, as the framework does it.  The operation is
-#: defined here rather than reached for because it is a pair of ordinary
-#: products added together, which is a shape the framework has no single call
-#: for: a tuned kernel that walks both in one pass is measured against this.
-@tp.library.custom_op(
-    "stax::_mm_plus_mm", mutates_args=(), schema="(a, b, c, d) -> Tensor"
-)
-def _mm_plus_mm(a, b, c, d):
-    return tp.mm(a, b) + tp.mm(c, d)
-
-
-@_mm_plus_mm.register_fake
-def _(a, b, c, d):
-    return tp.make_tensor_with_sizes(
-        a.shape[:-1] + b.shape[-1:], dtype=a.dtype, device=a.device
-    )
-
-
-@tp.library.custom_op(
-    "stax::_mm_plus_mm_out",
-    mutates_args=(),
-    schema="(a, b, c, d, out) -> ()",
-)
-def _mm_plus_mm_out(a, b, c, d, out):
-    return tp.mm(a, b, out=out) + tp.mm(c, d, out=out)
-
-
-@_mm_plus_mm_out.register_fake
-def _(a, b, c, d, out):
-    return None
-
-
+#: A product added to a product, as one native framework call.  A choice of its
+#: own because it is one call to the framework and not two: a tuned kernel that
+#: walks both products in one pass is measured against this native op.
 framework_mm_plus_mm = ExternKernelChoice(
-    tp.ops.stax._mm_plus_mm, "mm_plus_mm"
+    tp.ops.tp._mm_plus_mm,
+    "tensorplay::tp::_mm_plus_mm",
+    name="_mm_plus_mm",
+    op_overload=tp.ops.tp._mm_plus_mm.out,
 )
 
 MM_PLUS_MM_TEMPLATES = (

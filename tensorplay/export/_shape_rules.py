@@ -1416,6 +1416,84 @@ def _fused_rms_norm(
     return [input.extents, rstd]
 
 
+@rule("_gdn_chunk_decay")
+def _gdn_chunk_decay(env: Sizes, g: Shaped) -> Any:
+    return (*g.extents, g.extents[-1])
+
+
+@rule("_gdn_chunk_decay_backward")
+def _gdn_chunk_decay_backward(
+    env: Sizes, grad_decay: Shaped, decay: Shaped, g: Shaped
+) -> Any:
+    return g.extents
+
+
+@rule("_gdn_unit_lower_tri_inv")
+def _gdn_unit_lower_tri_inv(env: Sizes, strict_lower: Shaped) -> Any:
+    return strict_lower.extents
+
+
+@rule("_gdn_unit_lower_tri_inv_backward")
+def _gdn_unit_lower_tri_inv_backward(
+    env: Sizes, grad_inv: Shaped, inv: Shaped
+) -> Any:
+    return inv.extents
+
+
+@rule("_gdn_chunk_scan")
+def _gdn_chunk_scan(
+    env: Sizes,
+    value: Shaped,
+    k_cumdecay: Shaped,
+    q_scaled: Shaped,
+    attn_all: Shaped,
+    last_exp: Shaped,
+    k_decay_t: Shaped,
+    initial_state: Shaped,
+) -> Any:
+    bh, nc, c, dv = value.extents
+    dk = k_cumdecay.extents[-1]
+    return [
+        (bh, nc, c, dv),
+        (bh, dk, dv),
+        (nc + 1, bh, dk, dv),
+        (bh, nc, c, dv),
+    ]
+
+
+@rule("_gdn_chunk_scan_backward")
+def _gdn_chunk_scan_backward(
+    env: Sizes,
+    grad_out: Shaped,
+    grad_final_state: Any,
+    k_cumdecay: Shaped,
+    q_scaled: Shaped,
+    attn_all: Shaped,
+    last_exp: Shaped,
+    k_decay_t: Shaped,
+    states_hist: Shaped,
+    v_new_all: Shaped,
+) -> Any:
+    bh, _nc, _c, dv = grad_out.extents
+    dk = k_cumdecay.extents[-1]
+    return [
+        grad_out.extents,
+        k_cumdecay.extents,
+        q_scaled.extents,
+        attn_all.extents,
+        last_exp.extents,
+        k_decay_t.extents,
+        (bh, dk, dv),
+    ]
+
+
+@rule("_mm_plus_mm")
+def _mm_plus_mm(
+    env: Sizes, mat1: Shaped, mat2: Shaped, mat3: Shaped, mat4: Shaped
+) -> Any:
+    return (mat1.extents[0], mat2.extents[1])
+
+
 @rule("native_layer_norm")
 def _native_layer_norm(
     env: Sizes, input: Shaped, normalized_shape: Any, *args: Any, **kwargs: Any

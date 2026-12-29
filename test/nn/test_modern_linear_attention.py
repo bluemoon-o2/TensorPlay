@@ -1,20 +1,10 @@
-"""Tests for gated delta rule mixers (head-scalar and per-channel decay)."""
+"""Tests for Layer 0 gated delta rule functional and native primitives."""
 
 import unittest
 
 import tensorplay as tp
-from tensorplay.nn.cache import LinearStateCache
-from tensorplay.nn.modules.gated_delta import (
-    GatedDeltaNet,
-    chunk_gated_delta_rule,
-    recurrent_gated_delta_rule,
-)
-from tensorplay.nn.modules.kimi_delta import (
-    KimiDeltaAttention,
-    chunk_kimi_delta_rule,
-    recurrent_kimi_delta_rule,
-)
-from tensorplay.nn.modules.gated_delta import l2norm
+import tensorplay.nn.functional as F
+from tensorplay.nn._gdn_functional import l2norm
 
 
 def _manual_delta_rule(q, k, v, g, beta, l2norm_qk=False):
@@ -60,11 +50,11 @@ class TestGatedDeltaRule(unittest.TestCase):
     def test_chunk_matches_recurrent(self):
         q, k, v, g, beta = self._inputs()
         for chunk_size in (64, 16, 8):  # single chunk, padded, multi-chunk
-            out_c, state_c = chunk_gated_delta_rule(
+            out_c, state_c = F.chunk_gated_delta_rule(
                 q, k, v, g, beta, chunk_size=chunk_size,
                 output_final_state=True, use_qk_l2norm_in_kernel=True,
             )
-            out_r, state_r = recurrent_gated_delta_rule(
+            out_r, state_r = F.recurrent_gated_delta_rule(
                 q, k, v, g, beta, output_final_state=True, use_qk_l2norm_in_kernel=True,
             )
             self.assertLess((out_c - out_r).abs().max().item(), 1e-5)
@@ -72,7 +62,7 @@ class TestGatedDeltaRule(unittest.TestCase):
 
     def test_matches_manual_loop(self):
         q, k, v, g, beta = self._inputs(seed=1, T=7)
-        out_c, state_c = chunk_gated_delta_rule(
+        out_c, state_c = F.chunk_gated_delta_rule(
             q, k, v, g, beta, chunk_size=4, output_final_state=True,
         )
         out_m, state_m = _manual_delta_rule(q, k, v, g, beta)
@@ -81,7 +71,7 @@ class TestGatedDeltaRule(unittest.TestCase):
 
     def test_recurrent_matches_manual_with_l2norm(self):
         q, k, v, g, beta = self._inputs(seed=2, T=5)
-        out_r, _ = recurrent_gated_delta_rule(
+        out_r, _ = F.recurrent_gated_delta_rule(
             q, k, v, g, beta, output_final_state=True, use_qk_l2norm_in_kernel=True,
         )
         out_m, _ = _manual_delta_rule(q, k, v, g, beta, l2norm_qk=True)
@@ -92,19 +82,30 @@ class TestGatedDeltaRule(unittest.TestCase):
         pass over the concatenated sequence."""
         q, k, v, g, beta = self._inputs(seed=3, T=12)
         half = 6
-        _, state = chunk_gated_delta_rule(
+        _, state = F.chunk_gated_delta_rule(
             q[:, :half], k[:, :half], v[:, :half], g[:, :half], beta[:, :half],
             chunk_size=4, output_final_state=True,
         )
-        tail_out, tail_state = chunk_gated_delta_rule(
+        tail_out, tail_state = F.chunk_gated_delta_rule(
             q[:, half:], k[:, half:], v[:, half:], g[:, half:], beta[:, half:],
             chunk_size=4, initial_state=state, output_final_state=True,
         )
-        full_out, full_state = chunk_gated_delta_rule(
+        full_out, full_state = F.chunk_gated_delta_rule(
             q, k, v, g, beta, chunk_size=4, output_final_state=True,
         )
         self.assertLess((tail_out - full_out[:, half:]).abs().max().item(), 1e-4)
         self.assertLess((tail_state - full_state).abs().max().item(), 1e-4)
+
+    def test_ops_mega_gated_delta_rule(self):
+        q, k, v, g, beta = self._inputs(seed=4, T=10)
+        out_m, st_m = tp.ops.mega.gated_delta_rule(
+            q, k, v, g, beta, chunk_size=4, output_final_state=True
+        )
+        out_f, st_f = F.chunk_gated_delta_rule(
+            q, k, v, g, beta, chunk_size=4, output_final_state=True
+        )
+        self.assertLess((out_m - out_f).abs().max().item(), 1e-6)
+        self.assertLess((st_m - st_f).abs().max().item(), 1e-6)
 
 
 class TestKimiDeltaRule(unittest.TestCase):
@@ -120,11 +121,11 @@ class TestKimiDeltaRule(unittest.TestCase):
     def test_chunk_matches_recurrent(self):
         q, k, v, g, beta = self._inputs()
         for chunk_size in (64, 16, 8):
-            out_c, state_c = chunk_kimi_delta_rule(
+            out_c, state_c = F.chunk_kimi_delta_rule(
                 q, k, v, g, beta, chunk_size=chunk_size,
                 output_final_state=True, use_qk_l2norm_in_kernel=True,
             )
-            out_r, state_r = recurrent_kimi_delta_rule(
+            out_r, state_r = F.recurrent_kimi_delta_rule(
                 q, k, v, g, beta, output_final_state=True, use_qk_l2norm_in_kernel=True,
             )
             self.assertLess((out_c - out_r).abs().max().item(), 1e-5)
@@ -132,7 +133,7 @@ class TestKimiDeltaRule(unittest.TestCase):
 
     def test_matches_manual_loop(self):
         q, k, v, g, beta = self._inputs(seed=1, T=7)
-        out_c, state_c = chunk_kimi_delta_rule(
+        out_c, state_c = F.chunk_kimi_delta_rule(
             q, k, v, g, beta, chunk_size=4, output_final_state=True,
         )
         out_m, state_m = _manual_delta_rule(q, k, v, g, beta)
@@ -140,76 +141,87 @@ class TestKimiDeltaRule(unittest.TestCase):
         self.assertLess((state_c - state_m).abs().max().item(), 1e-4)
 
 
-class TestGatedDeltaNet(unittest.TestCase):
-    def _module(self, seed=0, **kwargs):
-        tp.manual_seed(seed)
-        defaults = dict(hidden_size=32, num_v_heads=4, num_k_heads=2, head_k_dim=16, head_v_dim=8)
-        defaults.update(kwargs)
-        mod = GatedDeltaNet(**defaults)
-        mod.eval()
-        return mod
+class TestNativeGdnAndMmPlusMmMeta(unittest.TestCase):
+    def test_gdn_meta_shapes_and_dtypes(self):
+        g = tp.empty((2, 4, 3, 16), dtype=tp.float32, device="meta")
+        decay = tp.ops.tp._gdn_chunk_decay(g)
+        self.assertEqual(decay.shape, tp.Size((2, 4, 3, 16, 16)))
+        self.assertEqual(decay.dtype, tp.float32)
 
-    def test_output_shape_and_head_replication(self):
-        mod = self._module()
-        self.assertEqual(mod(tp.randn(2, 10, 32)).shape, tp.Size((2, 10, 32)))
+        grad_g = tp.ops.tp._gdn_chunk_decay_backward(decay, decay, g)
+        self.assertEqual(grad_g.shape, g.shape)
 
-    def test_invalid_head_config(self):
-        with self.assertRaises(ValueError):
-            GatedDeltaNet(hidden_size=32, num_v_heads=4, num_k_heads=3, head_k_dim=8)
+        inv = tp.ops.tp._gdn_unit_lower_tri_inv(decay)
+        self.assertEqual(inv.shape, decay.shape)
+        grad_l = tp.ops.tp._gdn_unit_lower_tri_inv_backward(inv, inv)
+        self.assertEqual(grad_l.shape, decay.shape)
 
-    def test_cache_prefill_decode(self):
-        mod = self._module(seed=1)
-        x = tp.randn(2, 13, 32)
-        with tp.no_grad():
-            full = mod(x)
-            cache = LinearStateCache()
-            prefix = mod(x[:, :-1, :], past_key_values=cache)
-            step = mod(x[:, -1:, :], past_key_values=cache)
-        self.assertLess((prefix - full[:, :-1]).abs().max().item(), 1e-5)
-        self.assertLess((step.squeeze(1) - full[:, -1]).abs().max().item(), 1e-5)
-        # Recurrent matrix and the conv window are both stored.
-        self.assertEqual(cache.recurrent_states[0].shape, tp.Size((2, 4, 16, 8)))
-        self.assertEqual(cache.conv_states[0].shape[-1], mod.conv_kernel_size - 1)
+        bh, nc, c, dk, dv = 8, 3, 16, 12, 10
+        val = tp.empty((bh, nc, c, dv), dtype=tp.bfloat16, device="meta")
+        kc = tp.empty((bh, nc, c, dk), dtype=tp.bfloat16, device="meta")
+        qs = tp.empty((bh, nc, c, dk), dtype=tp.bfloat16, device="meta")
+        att = tp.empty((bh, nc, c, c), dtype=tp.bfloat16, device="meta")
+        le = tp.empty((bh, nc), dtype=tp.float32, device="meta")
+        kd = tp.empty((bh, nc, dk, c), dtype=tp.bfloat16, device="meta")
+        st0 = tp.empty((bh, dk, dv), dtype=tp.float32, device="meta")
 
-    def test_state_stored_in_float32(self):
-        mod = self._module(seed=2)
-        cache = LinearStateCache()
-        with tp.no_grad():
-            mod(tp.randn(1, 5, 32), past_key_values=cache)
-        self.assertEqual(cache.recurrent_states[0].dtype, tp.float32)
+        out, final_st, hist, v_new = tp.ops.tp._gdn_chunk_scan(
+            val, kc, qs, att, le, kd, st0
+        )
+        self.assertEqual(out.shape, tp.Size((bh, nc, c, dv)))
+        self.assertEqual(out.dtype, tp.bfloat16)
+        self.assertEqual(final_st.shape, tp.Size((bh, dk, dv)))
+        self.assertEqual(final_st.dtype, tp.float32)
+        self.assertEqual(hist.shape, tp.Size((nc + 1, bh, dk, dv)))
+        self.assertEqual(hist.dtype, tp.float32)
+        self.assertEqual(v_new.shape, tp.Size((bh, nc, c, dv)))
+        self.assertEqual(v_new.dtype, tp.bfloat16)
 
+        grads = tp.ops.tp._gdn_chunk_scan_backward(
+            out, final_st, kc, qs, att, le, kd, hist, v_new
+        )
+        self.assertEqual(len(grads), 7)
+        self.assertEqual(grads[0].shape, val.shape)
+        self.assertEqual(grads[1].shape, kc.shape)
+        self.assertEqual(grads[2].shape, qs.shape)
+        self.assertEqual(grads[3].shape, att.shape)
+        self.assertEqual(grads[4].shape, le.shape)
+        self.assertEqual(grads[5].shape, kd.shape)
+        self.assertEqual(grads[6].shape, st0.shape)
+        self.assertEqual(grads[6].dtype, tp.float32)
 
-class TestKimiDeltaAttention(unittest.TestCase):
-    def _module(self, seed=0, **kwargs):
-        tp.manual_seed(seed)
-        defaults = dict(hidden_size=36, num_heads=3, head_dim=12)
-        defaults.update(kwargs)
-        mod = KimiDeltaAttention(**defaults)
-        mod.eval()
-        return mod
+    def test_native_mm_plus_mm_cpu_and_meta(self):
+        tp.manual_seed(0)
+        a = tp.randn(4, 6, requires_grad=True)
+        b = tp.randn(6, 5, requires_grad=True)
+        c = tp.randn(4, 3, requires_grad=True)
+        d = tp.randn(3, 5, requires_grad=True)
 
-    def test_output_shape(self):
-        mod = self._module()
-        self.assertEqual(mod(tp.randn(2, 10, 36)).shape, tp.Size((2, 10, 36)))
+        y = tp.ops.tp._mm_plus_mm(a, b, c, d)
+        ref = tp.mm(a, b) + tp.mm(c, d)
+        self.assertTrue(tp.allclose(y, ref, atol=1e-5, rtol=1e-5))
 
-    def test_cache_prefill_decode(self):
-        mod = self._module(seed=1)
-        x = tp.randn(2, 13, 36)
-        with tp.no_grad():
-            full = mod(x)
-            cache = LinearStateCache()
-            prefix = mod(x[:, :-1, :], past_key_values=cache)
-            step = mod(x[:, -1:, :], past_key_values=cache)
-        self.assertLess((prefix - full[:, :-1]).abs().max().item(), 1e-5)
-        self.assertLess((step.squeeze(1) - full[:, -1]).abs().max().item(), 1e-5)
-        self.assertEqual(cache.recurrent_states[0].shape, tp.Size((2, 3, 12, 12)))
+        out = tp.empty(4, 5)
+        tp.ops.tp._mm_plus_mm.out(a.detach(), b.detach(), c.detach(), d.detach(), out=out)
+        self.assertTrue(tp.allclose(out, ref.detach(), atol=1e-5, rtol=1e-5))
 
-    def test_state_stored_in_float32(self):
-        mod = self._module(seed=2)
-        cache = LinearStateCache()
-        with tp.no_grad():
-            mod(tp.randn(1, 5, 36), past_key_values=cache)
-        self.assertEqual(cache.recurrent_states[0].dtype, tp.float32)
+        y.pow(2).sum().backward()
+        ga, gb, gc, gd = a.grad.clone(), b.grad.clone(), c.grad.clone(), d.grad.clone()
+        for t in (a, b, c, d):
+            t.grad = None
+        (tp.mm(a, b) + tp.mm(c, d)).pow(2).sum().backward()
+        self.assertTrue(tp.allclose(ga, a.grad, atol=1e-5, rtol=1e-5))
+        self.assertTrue(tp.allclose(gb, b.grad, atol=1e-5, rtol=1e-5))
+        self.assertTrue(tp.allclose(gc, c.grad, atol=1e-5, rtol=1e-5))
+        self.assertTrue(tp.allclose(gd, d.grad, atol=1e-5, rtol=1e-5))
+
+        am = tp.empty((4, 6), device="meta")
+        bm = tp.empty((6, 5), device="meta")
+        cm = tp.empty((4, 3), device="meta")
+        dm = tp.empty((3, 5), device="meta")
+        ym = tp.ops.tp._mm_plus_mm(am, bm, cm, dm)
+        self.assertEqual(ym.shape, tp.Size((4, 5)))
+        self.assertEqual(ym.dtype, tp.float32)
 
 
 if __name__ == "__main__":

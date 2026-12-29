@@ -9,7 +9,9 @@
 #include "BFloat16.h"
 #include "CUDARuntime.h"
 #include "CudaGemm.h"
+#include "Dispatcher.h"
 #include "Exception.h"
+#include "GradMode.h"
 #include "Half.h"
 
 #include <cuda_runtime.h>
@@ -33,6 +35,17 @@ namespace {
   } while (0)
 
 constexpr int kGdnMaxChunk = 64;
+
+// Disable autograd recording inside low-level CUDA kernels so internal
+// contiguous/copy/view operations never attach stray backward nodes to
+// kernel outputs or saved intermediates.
+struct GdnNoGradGuard {
+  bool prev;
+  GdnNoGradGuard() : prev(GradMode::is_enabled()) {
+    GradMode::set_enabled(false);
+  }
+  ~GdnNoGradGuard() { GradMode::set_enabled(prev); }
+};
 
 // ---------------------------------------------------------------------------
 // 1. Fused chunk decay matrix: decay[n, i, j] = (j <= i) ? exp(min(g[i]-g[j], 0)) : 0
@@ -299,6 +312,7 @@ inline void launch_cast_two_f32_to_low(const Tensor& src1_f32,
 }  // namespace
 
 Tensor gdn_chunk_decay_fwd_cuda(const Tensor& g) {
+  GdnNoGradGuard no_grad;
   TP_CHECK(g.device().is_cuda() && g.dtype() == DType::Float32 && g.dim() >= 1,
            "gdn_chunk_decay_fwd_cuda: expected CUDA float32 tensor with dim >= 1");
   const int64_t C = g.size(-1);
@@ -324,6 +338,7 @@ Tensor gdn_chunk_decay_fwd_cuda(const Tensor& g) {
 Tensor gdn_chunk_decay_bwd_cuda(const Tensor& grad_decay,
                                 const Tensor& decay,
                                 const Tensor& g) {
+  GdnNoGradGuard no_grad;
   TP_CHECK(g.device().is_cuda() && g.dtype() == DType::Float32,
            "gdn_chunk_decay_bwd_cuda: expected CUDA float32 tensors");
   const int64_t C = g.size(-1);
@@ -349,6 +364,7 @@ Tensor gdn_chunk_decay_bwd_cuda(const Tensor& grad_decay,
 }
 
 Tensor gdn_unit_lower_tri_inv_fwd_cuda(const Tensor& strict_lower) {
+  GdnNoGradGuard no_grad;
   TP_CHECK(strict_lower.device().is_cuda() && strict_lower.dtype() == DType::Float32 &&
                strict_lower.dim() >= 2,
            "gdn_unit_lower_tri_inv_fwd_cuda: expected CUDA float32 tensor with dim >= 2");
@@ -373,6 +389,7 @@ Tensor gdn_unit_lower_tri_inv_fwd_cuda(const Tensor& strict_lower) {
 
 Tensor gdn_unit_lower_tri_inv_bwd_cuda(const Tensor& grad_inv,
                                        const Tensor& inv) {
+  GdnNoGradGuard no_grad;
   TP_CHECK(inv.device().is_cuda() && inv.dtype() == DType::Float32 && inv.dim() >= 2,
            "gdn_unit_lower_tri_inv_bwd_cuda: expected CUDA float32 tensor with dim >= 2");
   const int64_t C = inv.size(-1);
@@ -417,6 +434,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> gdn_chunk_scan_fwd_cuda(
     const Tensor& last_exp,
     const Tensor& k_decay_t,
     const Tensor& initial_state) {
+  GdnNoGradGuard no_grad;
   const DType mat_dtype = value.dtype();
   TP_CHECK(value.device().is_cuda() &&
                (mat_dtype == DType::Float32 || mat_dtype == DType::BFloat16 ||
@@ -456,7 +474,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> gdn_chunk_scan_fwd_cuda(
       Tensor::empty({NC + 1, BH, Dk, Dv}, DType::Float32, val_c.device());
   states_hist.select(0, 0).copy_(st0_c);
 
-  Tensor v_new_all = val_c.clone();
+  Tensor v_new_all = Tensor::empty({BH, NC, C, Dv}, mat_dtype, val_c.device());
+  v_new_all.copy_(val_c);
   Tensor out = Tensor::empty({BH, NC, C, Dv}, mat_dtype, val_c.device());
 
   const bool low_prec = (mat_dtype != DType::Float32);
@@ -536,6 +555,7 @@ gdn_chunk_scan_bwd_cuda(
     const Tensor& k_decay_t,
     const Tensor& states_hist,
     const Tensor& v_new_all) {
+  GdnNoGradGuard no_grad;
   const DType mat_dtype = grad_out.dtype();
   TP_CHECK(grad_out.device().is_cuda() &&
                (mat_dtype == DType::Float32 || mat_dtype == DType::BFloat16 ||
@@ -578,7 +598,8 @@ gdn_chunk_scan_bwd_cuda(
     Tensor gfs = grad_final_state->dtype() == DType::Float32
                      ? *grad_final_state
                      : grad_final_state->to(DType::Float32);
-    d_state = gfs.clone().contiguous();
+    d_state = Tensor::empty({BH, Dk, Dv}, DType::Float32, go_c.device());
+    d_state.copy_(gfs);
   } else {
     d_state = Tensor::zeros({BH, Dk, Dv}, DType::Float32, go_c.device());
   }
@@ -677,6 +698,15 @@ gdn_chunk_scan_bwd_cuda(
 
   // grad_value == grad_v_new (no extra copy!)
   return {grad_v_new, grad_kc, grad_qs, grad_attn, grad_le, grad_kd, d_state};
+}
+
+TENSORPLAY_LIBRARY_IMPL(CUDA, GatedDeltaKernels) {
+  m.impl("_gdn_chunk_decay", gdn_chunk_decay_fwd_cuda);
+  m.impl("_gdn_chunk_decay_backward", gdn_chunk_decay_bwd_cuda);
+  m.impl("_gdn_unit_lower_tri_inv", gdn_unit_lower_tri_inv_fwd_cuda);
+  m.impl("_gdn_unit_lower_tri_inv_backward", gdn_unit_lower_tri_inv_bwd_cuda);
+  m.impl("_gdn_chunk_scan", gdn_chunk_scan_fwd_cuda);
+  m.impl("_gdn_chunk_scan_backward", gdn_chunk_scan_bwd_cuda);
 }
 
 }  // namespace cuda

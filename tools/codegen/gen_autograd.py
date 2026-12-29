@@ -750,6 +750,15 @@ MANUAL_DERIVATIVES: dict[str, dict] = {
     # The node keeps the input's geometry, not the input.
     "as_strided": {"saved": ["self", "size", "stride", "storage_offset"],
                    "node": "AsStridedBackward"},
+    # Inter-chunk gated delta scan: outputs 0 (out) and 1 (final_state) are
+    # differentiable while outputs 2 (states_hist) and 3 (v_new_all) are saved
+    # intermediates for the fused backward kernel.
+    "_gdn_chunk_scan": {
+        "saved": ["k_cumdecay", "q_scaled", "attn_all", "last_exp", "k_decay_t"],
+        "saved_outputs": ["states_hist", "v_new_all"],
+        "output_differentiability": [True, True, False, False],
+        "node": "GdnChunkScanBackward",
+    },
 }
 
 # Ops whose backward node is provided hand-written elsewhere; skip emitting a

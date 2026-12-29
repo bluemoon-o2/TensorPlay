@@ -323,8 +323,23 @@ Tensor inner_backward_other_native(const Tensor& grad_output,
         shape);
 }
 
+// Sum of two matrix products: mat1 @ mat2 + mat3 @ mat4.
+Tensor mm_plus_mm_native(const Tensor& mat1, const Tensor& mat2,
+                         const Tensor& mat3, const Tensor& mat4) {
+    return ops::add(ops::mm(mat1, mat2), ops::mm(mat3, mat4));
+}
+
+Tensor& mm_plus_mm_out_native(const Tensor& mat1, const Tensor& mat2,
+                              const Tensor& mat3, const Tensor& mat4,
+                              Tensor& out) {
+    const Tensor total = ops::add(ops::mm(mat1, mat2), ops::mm(mat3, mat4));
+    return adopt_out(out, total);
+}
+
 TENSORPLAY_LIBRARY_IMPL(Composite, LinearAlgebraComposite) {
     m.impl("chain_matmul", chain_matmul_native);
+    m.impl("_mm_plus_mm", mm_plus_mm_native);
+    m.impl("_mm_plus_mm.out", mm_plus_mm_out_native);
     m.impl("vdot", vdot_native);
     m.impl("inner_backward_self", inner_backward_self_native);
     m.impl("inner_backward_other", inner_backward_other_native);

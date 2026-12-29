@@ -11266,6 +11266,48 @@ def _fused_rms_norm_backward(grad_out, input, normalized_shape, rstd, weight, ou
         normalized_shape = [normalized_shape]
     return _C._fused_rms_norm_backward(grad_out, input, normalized_shape, rstd, weight, output_mask)
 
+def _gdn_chunk_decay(g):
+    if _graph_state._TRACE_DEPTH:
+        _captured = _capture_call(_gdn_chunk_decay, (g,), {})
+        if _captured is not None:
+            return _captured
+    return _C._gdn_chunk_decay(g)
+
+def _gdn_chunk_decay_backward(grad_decay, decay, g):
+    if _graph_state._TRACE_DEPTH:
+        _captured = _capture_call(_gdn_chunk_decay_backward, (grad_decay, decay, g), {})
+        if _captured is not None:
+            return _captured
+    return _C._gdn_chunk_decay_backward(grad_decay, decay, g)
+
+def _gdn_unit_lower_tri_inv(strict_lower):
+    if _graph_state._TRACE_DEPTH:
+        _captured = _capture_call(_gdn_unit_lower_tri_inv, (strict_lower,), {})
+        if _captured is not None:
+            return _captured
+    return _C._gdn_unit_lower_tri_inv(strict_lower)
+
+def _gdn_unit_lower_tri_inv_backward(grad_inv, inv):
+    if _graph_state._TRACE_DEPTH:
+        _captured = _capture_call(_gdn_unit_lower_tri_inv_backward, (grad_inv, inv), {})
+        if _captured is not None:
+            return _captured
+    return _C._gdn_unit_lower_tri_inv_backward(grad_inv, inv)
+
+def _gdn_chunk_scan(value, k_cumdecay, q_scaled, attn_all, last_exp, k_decay_t, initial_state):
+    if _graph_state._TRACE_DEPTH:
+        _captured = _capture_call(_gdn_chunk_scan, (value, k_cumdecay, q_scaled, attn_all, last_exp, k_decay_t, initial_state), {})
+        if _captured is not None:
+            return _captured
+    return _C._gdn_chunk_scan(value, k_cumdecay, q_scaled, attn_all, last_exp, k_decay_t, initial_state)
+
+def _gdn_chunk_scan_backward(grad_out, grad_final_state, k_cumdecay, q_scaled, attn_all, last_exp, k_decay_t, states_hist, v_new_all):
+    if _graph_state._TRACE_DEPTH:
+        _captured = _capture_call(_gdn_chunk_scan_backward, (grad_out, grad_final_state, k_cumdecay, q_scaled, attn_all, last_exp, k_decay_t, states_hist, v_new_all), {})
+        if _captured is not None:
+            return _captured
+    return _C._gdn_chunk_scan_backward(grad_out, grad_final_state, k_cumdecay, q_scaled, attn_all, last_exp, k_decay_t, states_hist, v_new_all)
+
 def linear_backward(input, grad_output, weight, output_mask, *, out=None):
     if out is not None:
         if _graph_state._TRACE_DEPTH:
@@ -11857,6 +11899,19 @@ def _int_mm(input, mat2, *, out=None):
         if _captured is not None:
             return _captured
     return _C._int_mm(self=input, mat2=mat2)
+
+def _mm_plus_mm(mat1, mat2, mat3, mat4, *, out=None):
+    if out is not None:
+        if _graph_state._TRACE_DEPTH:
+            _captured = _capture_call(_mm_plus_mm, (mat1, mat2, mat3, mat4), {'out': out})
+            if _captured is not None:
+                return _captured
+        return _C._mm_plus_mm(mat1=mat1, mat2=mat2, mat3=mat3, mat4=mat4, out=out)
+    if _graph_state._TRACE_DEPTH:
+        _captured = _capture_call(_mm_plus_mm, (mat1, mat2, mat3, mat4), {})
+        if _captured is not None:
+            return _captured
+    return _C._mm_plus_mm(mat1=mat1, mat2=mat2, mat3=mat3, mat4=mat4)
 
 def _convert_weight_to_int4pack(input, innerKTiles):
     if _graph_state._TRACE_DEPTH:

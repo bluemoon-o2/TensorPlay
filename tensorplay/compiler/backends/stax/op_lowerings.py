@@ -8387,6 +8387,13 @@ def _register_attention_fallbacks() -> None:
         "_flash_attention_backward",
         "_efficient_attention_forward",
         "_efficient_attention_backward",
+        # Fused gated delta rule chunked primitives and their backwards.
+        "_gdn_chunk_decay",
+        "_gdn_chunk_decay_backward",
+        "_gdn_unit_lower_tri_inv",
+        "_gdn_unit_lower_tri_inv_backward",
+        "_gdn_chunk_scan",
+        "_gdn_chunk_scan_backward",
     ):
         packet = getattr(tp_ops, name, None)
         if packet is None:

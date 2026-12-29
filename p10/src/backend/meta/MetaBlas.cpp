@@ -839,6 +839,33 @@ Tensor& int_mm_out_kernel(const Tensor& self, const Tensor& mat2, Tensor& out) {
     return out;
 }
 
+Tensor mm_plus_mm_kernel(const Tensor& mat1, const Tensor& mat2,
+                         const Tensor& mat3, const Tensor& mat4) {
+    check_all_meta(mat1, mat2);
+    check_all_meta(mat3, mat4);
+    check_all_meta(mat1, mat3);
+    const Tensor first = mm_kernel(mat1, mat2);
+    const Tensor second = mm_kernel(mat3, mat4);
+    if (shape_of(first) != shape_of(second)) {
+        TP_THROW(RuntimeError,
+                 "_mm_plus_mm: product shapes must match, got (",
+                 first.size(0), "x", first.size(1), ") and (",
+                 second.size(0), "x", second.size(1), ")");
+    }
+    const DType out_dtype = promoteTypes(first.dtype(), second.dtype());
+    return empty_meta(shape_of(first), out_dtype, mat1.device());
+}
+
+Tensor& mm_plus_mm_out_kernel(const Tensor& mat1, const Tensor& mat2,
+                              const Tensor& mat3, const Tensor& mat4,
+                              Tensor& out) {
+    const Tensor spec = mm_plus_mm_kernel(mat1, mat2, mat3, mat4);
+    if (shape_of(out) != shape_of(spec)) {
+        out.resize_(shape_of(spec));
+    }
+    return out;
+}
+
 Tensor int8_mm_rescale_kernel(const Tensor& out, const Tensor& row_scale,
                               const Tensor& col_scale) {
     check_all_meta(out, row_scale);
@@ -877,6 +904,8 @@ TENSORPLAY_LIBRARY_IMPL(Meta, MetaBlas) {
     m.impl("_scaled_grouped_mm", _scaled_grouped_mm_meta);
     m.impl("_int_mm", int_mm_kernel);
     m.impl("_int_mm.out", int_mm_out_kernel);
+    m.impl("_mm_plus_mm", mm_plus_mm_kernel);
+    m.impl("_mm_plus_mm.out", mm_plus_mm_out_kernel);
     m.impl("_int8_mm_rescale", int8_mm_rescale_kernel);
     m.impl("_int8_mm_rescale_epilogue", int8_mm_rescale_epilogue_kernel);
     m.impl("reshape", reshape_kernel);

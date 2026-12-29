@@ -5933,3 +5933,10 @@ from tensorplay.nn._physics_ops import (  # noqa: E402
     physics_slice_aggregate,
     radius_search,
 )
+from tensorplay.nn._gdn_functional import (  # noqa: E402
+    chunk_gated_delta_rule,
+    chunk_gated_delta_rule_fast,
+    chunk_kimi_delta_rule,
+    recurrent_gated_delta_rule,
+    recurrent_kimi_delta_rule,
+)

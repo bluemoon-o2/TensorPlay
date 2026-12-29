@@ -2531,6 +2531,90 @@ class GraphLowering(Interpreter):
             ):
                 return None
             return layouts
+        if name == "_gdn_chunk_decay.default":
+            if not _is_tensor(val) or not val.is_contiguous():
+                return None
+            if len(realized_args) < 1 or not isinstance(realized_args[0], IRNode):
+                return None
+            g_sizes = tuple(realized_args[0].get_size())
+            out_sizes = (*g_sizes, g_sizes[-1])
+            return [(out_sizes, contiguous_strides(out_sizes))]
+        if name == "_gdn_chunk_decay_backward.default":
+            if not _is_tensor(val) or not val.is_contiguous():
+                return None
+            if len(realized_args) < 3 or not isinstance(realized_args[2], IRNode):
+                return None
+            g_sizes = tuple(realized_args[2].get_size())
+            return [(g_sizes, contiguous_strides(g_sizes))]
+        if name == "_gdn_unit_lower_tri_inv.default":
+            if not _is_tensor(val) or not val.is_contiguous():
+                return None
+            if len(realized_args) < 1 or not isinstance(realized_args[0], IRNode):
+                return None
+            s_sizes = tuple(realized_args[0].get_size())
+            return [(s_sizes, contiguous_strides(s_sizes))]
+        if name == "_gdn_unit_lower_tri_inv_backward.default":
+            if not _is_tensor(val) or not val.is_contiguous():
+                return None
+            if len(realized_args) < 2 or not isinstance(realized_args[1], IRNode):
+                return None
+            s_sizes = tuple(realized_args[1].get_size())
+            return [(s_sizes, contiguous_strides(s_sizes))]
+        if name == "_gdn_chunk_scan.default":
+            outputs = val if isinstance(val, (list, tuple)) else (val,)
+            tensor_outputs = [v for v in outputs if _is_tensor(v)]
+            if len(tensor_outputs) != 4 or not all(
+                v.is_contiguous() for v in tensor_outputs
+            ):
+                return None
+            if (
+                len(realized_args) < 2
+                or not isinstance(realized_args[0], IRNode)
+                or not isinstance(realized_args[1], IRNode)
+            ):
+                return None
+            val_sizes = tuple(realized_args[0].get_size())
+            kc_sizes = tuple(realized_args[1].get_size())
+            if len(val_sizes) != 4 or len(kc_sizes) != 4:
+                return None
+            bh, nc, c, dv = val_sizes
+            dk = kc_sizes[3]
+            return [
+                ((bh, nc, c, dv), contiguous_strides((bh, nc, c, dv))),
+                ((bh, dk, dv), contiguous_strides((bh, dk, dv))),
+                ((nc + 1, bh, dk, dv), contiguous_strides((nc + 1, bh, dk, dv))),
+                ((bh, nc, c, dv), contiguous_strides((bh, nc, c, dv))),
+            ]
+        if name == "_gdn_chunk_scan_backward.default":
+            outputs = val if isinstance(val, (list, tuple)) else (val,)
+            tensor_outputs = [v for v in outputs if _is_tensor(v)]
+            if len(tensor_outputs) != 7 or not all(
+                v.is_contiguous() for v in tensor_outputs
+            ):
+                return None
+            if len(realized_args) < 7 or any(
+                not isinstance(realized_args[idx], IRNode)
+                for idx in (0, 2, 3, 4, 5, 6)
+            ):
+                return None
+            go_sizes = tuple(realized_args[0].get_size())
+            kc_sizes = tuple(realized_args[2].get_size())
+            qs_sizes = tuple(realized_args[3].get_size())
+            att_sizes = tuple(realized_args[4].get_size())
+            le_sizes = tuple(realized_args[5].get_size())
+            kd_sizes = tuple(realized_args[6].get_size())
+            if len(go_sizes) != 4 or len(kc_sizes) != 4:
+                return None
+            st_sizes = (go_sizes[0], kc_sizes[3], go_sizes[3])
+            return [
+                (go_sizes, contiguous_strides(go_sizes)),
+                (kc_sizes, contiguous_strides(kc_sizes)),
+                (qs_sizes, contiguous_strides(qs_sizes)),
+                (att_sizes, contiguous_strides(att_sizes)),
+                (le_sizes, contiguous_strides(le_sizes)),
+                (kd_sizes, contiguous_strides(kd_sizes)),
+                (st_sizes, contiguous_strides(st_sizes)),
+            ]
         if name in (
             "_weight_int4pack_mm.default",
             "_weight_int4pack_mm_for_cpu.default",

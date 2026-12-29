@@ -773,6 +773,22 @@
   input: std::get<0>(_fused_rms_norm_backward(grad, input, normalized_shape, ret1, weight, grad_input_mask))
   weight: std::get<1>(_fused_rms_norm_backward(grad, input, normalized_shape, ret1, weight, grad_input_mask))
 
+# Chunked gated delta rule kernels: decay matrix and unit lower-triangular
+# inverse differentiate via their dedicated backward kernels.  The inter-chunk
+# scan carries two differentiable outputs (out and final_state) and uses
+# GdnChunkScanBackward in ManualNodes.h.
+- name: _gdn_chunk_decay(Tensor g) -> Tensor
+  g: _gdn_chunk_decay_backward(grad, result, g)
+
+- name: _gdn_unit_lower_tri_inv(Tensor strict_lower) -> Tensor
+  strict_lower: _gdn_unit_lower_tri_inv_backward(grad, result)
+
+- name: _mm_plus_mm(Tensor mat1, Tensor mat2, Tensor mat3, Tensor mat4) -> Tensor
+  mat1: mm(grad, mat2.t())
+  mat2: mm(mat1.t(), grad)
+  mat3: mm(grad, mat4.t())
+  mat4: mm(mat3.t(), grad)
+
 # The half-split rotation is orthogonal, so its transpose is the rotation
 # with the sine turned around: the backward is the same kernel over the same
 # table, and the backward of that is the forward again.  The backward reads

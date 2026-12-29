@@ -2093,6 +2093,93 @@ inline std::tuple<Tensor, Tensor> weight_norm_interface_backward_dispatch(
     return ops::_weight_norm_interface_backward(gc, v, g, norms, dim);
 }
 
+// Inter-chunk gated delta scan backward: outputs 0 (out) and 1 (final_state)
+// are differentiable, while outputs 2 (states_hist) and 3 (v_new_all) are
+// saved intermediates consumed by _gdn_chunk_scan_backward.
+struct GdnChunkScanBackward : public Node {
+    SavedVariable k_cumdecay_;
+    SavedVariable q_scaled_;
+    SavedVariable attn_all_;
+    SavedVariable last_exp_;
+    SavedVariable k_decay_t_;
+    SavedVariable states_hist_;
+    SavedVariable v_new_all_;
+
+    GdnChunkScanBackward(Tensor k_cumdecay, Tensor q_scaled, Tensor attn_all,
+                         Tensor last_exp, Tensor k_decay_t,
+                         Tensor states_hist, Tensor v_new_all)
+        : k_cumdecay_(std::move(k_cumdecay)),
+          q_scaled_(std::move(q_scaled)),
+          attn_all_(std::move(attn_all)),
+          last_exp_(std::move(last_exp)),
+          k_decay_t_(std::move(k_decay_t)),
+          states_hist_(states_hist, true),
+          v_new_all_(v_new_all, true) {}
+
+    size_t num_inputs() const override { return 2; }
+
+    variable_list apply(variable_list&& inputs) override {
+        const Tensor raw_grad_out = inputs.size() > 0 ? inputs[0] : Tensor();
+        const Tensor raw_grad_final = inputs.size() > 1 ? inputs[1] : Tensor();
+        if (!raw_grad_out.defined() && !raw_grad_final.defined()) {
+            return {Tensor(), Tensor(), Tensor(), Tensor(),
+                    Tensor(), Tensor(), Tensor()};
+        }
+        const Tensor k_cumdecay = k_cumdecay_.unpack();
+        const Tensor q_scaled = q_scaled_.unpack();
+        const Tensor attn_all = attn_all_.unpack();
+        const Tensor last_exp = last_exp_.unpack();
+        const Tensor k_decay_t = k_decay_t_.unpack();
+        const Tensor states_hist = states_hist_.unpack_output(shared_from_this(), 2);
+        const Tensor v_new_all = v_new_all_.unpack_output(shared_from_this(), 3);
+        if (!k_cumdecay.defined() || !q_scaled.defined() || !attn_all.defined() ||
+            !last_exp.defined() || !k_decay_t.defined() ||
+            !states_hist.defined() || !v_new_all.defined()) {
+            return {Tensor(), Tensor(), Tensor(), Tensor(),
+                    Tensor(), Tensor(), Tensor()};
+        }
+        const Tensor grad_out = raw_grad_out.defined()
+            ? raw_grad_out
+            : ops::zeros_like(v_new_all);
+        const std::optional<Tensor> grad_final_state =
+            raw_grad_final.defined() ? std::optional<Tensor>(raw_grad_final)
+                                     : std::nullopt;
+        auto [g_val, g_kc, g_qs, g_attn, g_le, g_kd, g_st0] =
+            ops::_gdn_chunk_scan_backward(
+                grad_out, grad_final_state, k_cumdecay, q_scaled,
+                attn_all, last_exp, k_decay_t, states_hist, v_new_all);
+        return {
+            should_compute_output(0) ? g_val : Tensor(),
+            should_compute_output(1) ? g_kc : Tensor(),
+            should_compute_output(2) ? g_qs : Tensor(),
+            should_compute_output(3) ? g_attn : Tensor(),
+            should_compute_output(4) ? g_le : Tensor(),
+            should_compute_output(5) ? g_kd : Tensor(),
+            should_compute_output(6) ? g_st0 : Tensor(),
+        };
+    }
+
+    void collect_saved_tensors(std::vector<Tensor>& out) const override {
+        for (const SavedVariable* sv : {&k_cumdecay_, &q_scaled_, &attn_all_,
+                                        &last_exp_, &k_decay_t_,
+                                        &states_hist_, &v_new_all_}) {
+            Tensor t = sv->unpack();
+            if (t.defined()) out.push_back(std::move(t));
+        }
+    }
+
+    void release_variables() override {
+        Node::release_variables();
+        k_cumdecay_.reset_data();
+        q_scaled_.reset_data();
+        attn_all_.reset_data();
+        last_exp_.reset_data();
+        k_decay_t_.reset_data();
+        states_hist_.reset_data();
+        v_new_all_.reset_data();
+    }
+};
+
 }
 }
 

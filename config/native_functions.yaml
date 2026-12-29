@@ -7686,6 +7686,18 @@
   variants: function
 - func: _fused_rms_norm_backward(Tensor grad_out, Tensor input, int[] normalized_shape, Tensor rstd, Tensor? weight, bool[2] output_mask) -> (Tensor, Tensor)
   variants: function
+- func: _gdn_chunk_decay(Tensor g) -> Tensor
+  variants: function
+- func: _gdn_chunk_decay_backward(Tensor grad_decay, Tensor decay, Tensor g) -> Tensor
+  variants: function
+- func: _gdn_unit_lower_tri_inv(Tensor strict_lower) -> Tensor
+  variants: function
+- func: _gdn_unit_lower_tri_inv_backward(Tensor grad_inv, Tensor inv) -> Tensor
+  variants: function
+- func: _gdn_chunk_scan(Tensor value, Tensor k_cumdecay, Tensor q_scaled, Tensor attn_all, Tensor last_exp, Tensor k_decay_t, Tensor initial_state) -> (Tensor out, Tensor final_state, Tensor states_hist, Tensor v_new_all)
+  variants: function
+- func: _gdn_chunk_scan_backward(Tensor grad_out, Tensor? grad_final_state, Tensor k_cumdecay, Tensor q_scaled, Tensor attn_all, Tensor last_exp, Tensor k_decay_t, Tensor states_hist, Tensor v_new_all) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)
+  variants: function
 - func: nan_to_num.out(Tensor self, float? nan=None, float? posinf=None, float? neginf=None, *, Tensor(a!) out) -> Tensor(a!)
   variants: function
   tags: pointwise
@@ -7990,6 +8002,10 @@
 - func: _int_mm(Tensor self, Tensor mat2) -> Tensor
   variants: function
 - func: _int_mm.out(Tensor self, Tensor mat2, *, Tensor(a!) out) -> Tensor(a!)
+  variants: function
+- func: _mm_plus_mm(Tensor mat1, Tensor mat2, Tensor mat3, Tensor mat4) -> Tensor
+  variants: function
+- func: _mm_plus_mm.out(Tensor mat1, Tensor mat2, Tensor mat3, Tensor mat4, *, Tensor(a!) out) -> Tensor(a!)
   variants: function
 - func: _convert_weight_to_int4pack(Tensor self, int innerKTiles) -> Tensor
   variants: function

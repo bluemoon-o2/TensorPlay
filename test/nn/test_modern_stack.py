@@ -11,7 +11,7 @@ from tensorplay.nn.modules.compressed_attention import (
     _WindowCompressor,
 )
 from tensorplay.nn.modules.causal_encoder_decoder import CrossAttention, CausalEncoderDecoder
-from tensorplay.nn.modules.gated_delta import GatedDeltaNet
+from tensorplay.nn.modules.latent_attention import MultiheadLatentAttention
 from tensorplay.nn.modules.modern_block import SwiGLUMLP, TransformerBlock
 from tensorplay.nn.modules.rotary import RotaryEmbedding, apply_rotary_emb
 from tensorplay.nn.parameter import Parameter
@@ -163,9 +163,12 @@ class TestModernBlocks(unittest.TestCase):
         x = tp.randn(2, 6, 24)
         self.assertEqual(block(x).shape, tp.Size((2, 6, 24)))
 
-    def test_block_accepts_linear_mixer(self):
+    def test_block_accepts_latent_mixer(self):
         tp.manual_seed(2)
-        mixer = GatedDeltaNet(hidden_size=24, num_v_heads=4, num_k_heads=2, head_k_dim=12)
+        mixer = MultiheadLatentAttention(
+            embed_dim=24, num_heads=4, q_lora_rank=12, kv_lora_rank=12,
+            qk_nope_head_dim=4, qk_rope_head_dim=4, v_head_dim=6,
+        )
         block = TransformerBlock(24, mixer)
         block.eval()
         out = block(tp.randn(2, 6, 24))
@@ -190,13 +193,13 @@ class TestCausalEncoderDecoder(unittest.TestCase):
         grads = [p.grad for p in ced.parameters() if p.grad is not None]
         self.assertGreater(len(grads), 0)
 
-    def test_custom_linear_mixers(self):
+    def test_custom_mixers(self):
         tp.manual_seed(1)
 
         def mixer_factory(hidden_size, layer_idx):
-            return GatedDeltaNet(
-                hidden_size=hidden_size, num_v_heads=4, num_k_heads=2,
-                head_k_dim=16, layer_idx=layer_idx,
+            return nn.GroupedQueryAttention(
+                embed_dim=hidden_size, num_heads=4, num_kv_heads=2,
+                layer_idx=layer_idx,
             )
 
         ced = CausalEncoderDecoder(32, num_heads=4, mixer_factory=mixer_factory)

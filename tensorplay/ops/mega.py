@@ -112,6 +112,7 @@ __all__ = [
     "pinned_host_alloc",
     "quantize_nf4",
     "dequantize_nf4",
+    "gated_delta_rule",
 ]
 
 # Maps op_name -> {backend_name: (priority, fn)}
@@ -1158,6 +1159,31 @@ def _default_dequantize_nf4(
     return dense if dtype is None or dense.dtype == dtype else dense.to(dtype)
 
 
+def _default_gated_delta_rule(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    g: Tensor,
+    beta: Tensor,
+    *,
+    chunk_size: int = 64,
+    initial_state: Tensor | None = None,
+    output_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+) -> tuple[Tensor, Tensor | None]:
+    return F.chunk_gated_delta_rule(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        chunk_size=chunk_size,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    )
+
+
 # Register Layer 0 portable defaults.
 for _op_name, _impl in (
     ("paged_attention", _default_paged_attention),
@@ -1173,6 +1199,7 @@ for _op_name, _impl in (
     ("deform_conv2d", _default_deform_conv2d),
     ("pinned_host_alloc", _default_pinned_host_alloc),
     ("dequantize_nf4", _default_dequantize_nf4),
+    ("gated_delta_rule", _default_gated_delta_rule),
 ):
     register_mega_op(_op_name, "default", _impl, priority=-100)
 
@@ -1457,3 +1484,30 @@ def dequantize_nf4(
     anchor = state.get("packed") if isinstance(state, dict) else None
     fn = resolve_mega_op("dequantize_nf4", backend=backend, tensor=anchor)
     return fn(state, dtype=dtype, codebook=codebook)
+
+
+def gated_delta_rule(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    g: Tensor,
+    beta: Tensor,
+    *,
+    chunk_size: int = 64,
+    initial_state: Tensor | None = None,
+    output_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+    backend: Any = None,
+) -> tuple[Tensor, Tensor | None]:
+    fn = resolve_mega_op("gated_delta_rule", backend=backend, tensor=query)
+    return fn(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        chunk_size=chunk_size,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    )
