@@ -2131,6 +2131,7 @@ def fuse_add_rms_norm_backward(graph: Graph) -> bool:
             or res_shape != x_shape
             or w_shape != norm_shape
             or len(norm_shape) != 1
+            or norm_shape[0] < 256
             or x_shape[-1] != norm_shape[0]
             or not _is_contiguous_val(x_val, x_shape)
             or not _is_contiguous_val(res_val, res_shape)
@@ -3146,9 +3147,12 @@ def post_grad_passes(
             patterns.apply(graph)
         # Collapse residual add + RMSNorm (fwd), downstream output casts, and
         # RMSNorm bwd + residual grad add into single-pass CuTeDSL kernels on CUDA.
-        fuse_residual_rms_norm(graph)
-        fuse_rms_norm_output_cast(graph)
-        fuse_add_rms_norm_backward(graph)
+        # Under dynamic shapes (mode="default", no CUDAGraph), Triton fuses
+        # RMSNorm directly with residual adds and casts without extern overhead.
+        if not dynamic_shapes:
+            fuse_residual_rms_norm(graph)
+            fuse_rms_norm_output_cast(graph)
+            fuse_add_rms_norm_backward(graph)
         fuse_sdpa_backward_qkv_cat(graph)
         if is_inference:
             from .joint_graph import (

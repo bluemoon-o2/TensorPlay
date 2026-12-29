@@ -525,6 +525,22 @@ def trace_decompositions() -> dict:
             )
             grad_out = grad_output.to(comp_dtype)
             idx = indices.to(tp.int64)
+            if (
+                not isinstance(num_weights, tp.SymInt)
+                and int(num_weights) > 0
+                and int(num_weights) <= 1024
+                and not scale_grad_by_freq
+                and grad_out.dim() == idx.dim() + 1
+            ):
+                nw = int(num_weights)
+                idx_flat = idx.reshape(-1)
+                grad_flat = grad_out.reshape(-1, grad_out.shape[-1])
+                rows = tp.arange(nw, device=idx.device, dtype=tp.int64).unsqueeze(1)
+                one_hot_mask = rows == idx_flat.unsqueeze(0)
+                if 0 <= int(padding_idx) < nw:
+                    one_hot_mask = one_hot_mask & (rows != int(padding_idx))
+                one_hot = one_hot_mask.to(comp_dtype)
+                return tp.mm(one_hot, grad_flat).to(result_dtype)
             valid = (idx >= 0) & (idx < num_weights)
             if scale_grad_by_freq:
                 counts = idx.new_zeros((num_weights,))

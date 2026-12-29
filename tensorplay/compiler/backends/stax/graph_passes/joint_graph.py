@@ -958,6 +958,151 @@ def _is_broadcastable_mask_shape(
     return True
 
 
+def _upgrade_dynamic_fp32_sdpa_to_lse(
+    graph: tp.graph.Graph,
+    input_device: tp.device | None = None,
+) -> int:
+    """Route dynamic CUDA FP32 unmasked SDPA (fwd + bwd) to the fused LSE kernels.
+
+    When dynamic shapes bypass static math-SDPA decomposition, upgrading
+    unmasked FP32 ``scaled_dot_product_attention`` + its paired backward to
+    ``_scaled_dot_product_attention_with_lse`` / ``_backward_with_lse`` avoids
+    recomputing the forward pass in backward while remaining fully shape-polymorphic.
+    """
+
+    dev_type = str(getattr(input_device, "type", input_device or ""))
+    if dev_type != "cuda":
+        return 0
+    if bool(getattr(tp.version, "maca", None)) or bool(getattr(tp.version, "dcu", None)):
+        return 0
+
+    lse_fwd_op = getattr(
+        getattr(tp_ops, "_scaled_dot_product_attention_with_lse", None),
+        "default",
+        None,
+    )
+    lse_bwd_op = getattr(
+        getattr(tp_ops, "_scaled_dot_product_attention_backward_with_lse", None),
+        "default",
+        None,
+    )
+    if lse_fwd_op is None or lse_bwd_op is None:
+        return 0
+
+    bwd_by_key: dict[tuple[Any, ...], list[Node]] = {}
+    for node in graph.nodes:
+        if (
+            node.op != "call_function"
+            or node.target is not tp_ops.scaled_dot_product_attention_backward.default
+        ):
+            continue
+        parsed = _parse_sdpa_call(node, is_backward=True)
+        if parsed is None:
+            continue
+        _, qb, kb, vb, maskb, dpb, causalb, scaleb, gqab, softcapb = parsed
+        key = (qb, kb, vb, maskb, float(dpb or 0.0), causalb, scaleb, gqab, softcapb)
+        bwd_by_key.setdefault(key, []).append(node)
+
+    count = 0
+    for fwd_node in list(graph.nodes):
+        if (
+            fwd_node.op != "call_function"
+            or fwd_node.target is not tp_ops.scaled_dot_product_attention.default
+            or fwd_node.meta.get("is_backward")
+        ):
+            continue
+        parsed = _parse_sdpa_call(fwd_node, is_backward=False)
+        if parsed is None:
+            continue
+        _, q, k, v, attn_mask, dropout_p, is_causal, scale, enable_gqa, softcap = parsed
+        if (
+            not isinstance(q, Node)
+            or not isinstance(k, Node)
+            or not isinstance(v, Node)
+            or attn_mask is not None
+            or scale is not None
+            or softcap is not None
+        ):
+            continue
+        try:
+            if float(dropout_p or 0.0) != 0.0:
+                continue
+        except (TypeError, ValueError):
+            continue
+        q_val = q.meta.get("val")
+        k_val = k.meta.get("val")
+        v_val = v.meta.get("val")
+        out_val = fwd_node.meta.get("val")
+        if (
+            q_val is None
+            or k_val is None
+            or v_val is None
+            or out_val is None
+            or q_val.dtype != tp.float32
+            or k_val.dtype != tp.float32
+            or v_val.dtype != tp.float32
+            or out_val.dtype != tp.float32
+        ):
+            continue
+        try:
+            q_shape = tuple(int(s) for s in q_val.shape)
+            k_shape = tuple(int(s) for s in k_val.shape)
+            v_shape = tuple(int(s) for s in v_val.shape)
+            out_shape = tuple(int(s) for s in out_val.shape)
+        except Exception:
+            continue
+        if len(q_shape) != 4 or len(k_shape) != 4 or len(v_shape) != 4 or len(out_shape) != 4:
+            continue
+        B, Hq, Lq, D = q_shape
+        Bk, Hkv, Lk, Dk = k_shape
+        Bv, Hkv2, Lv, Dv = v_shape
+        if (
+            B <= 0 or Hq <= 0 or Lq <= 0 or D <= 0 or D > 256
+            or Bk != B or Bv != B or Hkv != Hkv2 or Dk != D or Dv != D
+            or Lk != Lq or Lv != Lq
+            or out_shape != (B, Hq, Lq, D)
+        ):
+            continue
+        if Hq != Hkv and not (enable_gqa and Hkv > 0 and Hq % Hkv == 0):
+            continue
+
+        key = (q, k, v, None, 0.0, is_causal, None, enable_gqa, None)
+        cand_bwds = bwd_by_key.get(key)
+        bwd_node = cand_bwds.pop(0) if cand_bwds else None
+        if bwd_node is None:
+            continue
+        grad_out = bwd_node.args[0] if bwd_node.args else None
+        if not isinstance(grad_out, Node):
+            continue
+
+        lse_meta = _make_tensor_meta(q_val, (B, Hq, Lq), dtype=tp.float32)
+        with graph.inserting_before(fwd_node):
+            lse_call = graph.call_function(lse_fwd_op, (q, k, v, bool(is_causal), 0))
+            lse_call.meta["val"] = (out_val, lse_meta)
+            if "recompute" in fwd_node.meta:
+                lse_call.meta["recompute"] = fwd_node.meta["recompute"]
+            out_get = graph.call_function(operator.getitem, (lse_call, 0))
+            out_get.meta.update(fwd_node.meta)
+            lse_get = graph.call_function(operator.getitem, (lse_call, 1))
+            lse_get.meta["val"] = lse_meta
+            if "recompute" in fwd_node.meta:
+                lse_get.meta["recompute"] = fwd_node.meta["recompute"]
+
+        with graph.inserting_before(bwd_node):
+            bwd_call = graph.call_function(
+                lse_bwd_op,
+                (grad_out, q, k, v, out_get, lse_get, bool(is_causal), 0),
+            )
+            bwd_call.meta.update(bwd_node.meta)
+
+        fwd_node.replace_all_uses_with(out_get)
+        bwd_node.replace_all_uses_with(bwd_call)
+        graph.erase_node(bwd_node)
+        graph.erase_node(fwd_node)
+        count += 1
+    return count
+
+
 def decompose_fp32_sdpa_joint(
     graph: tp.graph.Graph,
     input_device: tp.device | None = None,
@@ -975,13 +1120,14 @@ def decompose_fp32_sdpa_joint(
     dev_type = str(getattr(input_device, "type", input_device or ""))
     if dev_type != "cuda":
         return 0
-    # Decomposing into explicit [B*H, L, D] reshapes freezes batch/seq extents.
+    # Decomposing into explicit [B*H, L, D] reshapes freezes batch/seq extents;
+    # upgrade dynamic FP32 unmasked SDPA pairs to the fused LSE kernels instead.
     if any(
         n.op == "call_function"
         and getattr(n.target, "_opname", None) == "sym_size"
         for n in graph.nodes
     ):
-        return 0
+        return _upgrade_dynamic_fp32_sdpa_to_lse(graph, input_device)
 
     mask_bwd_target = getattr(
         getattr(tp_ops, "_scaled_dot_product_attention_mask_backward", None),

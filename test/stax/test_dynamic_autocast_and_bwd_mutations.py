@@ -443,3 +443,61 @@ def test_cutedsl_rmsnorm_bwd_tall_narrow_matches_eager() -> None:
     assert float((dw - w_e.grad).abs().max().item()) < 2e-3
     assert float((dx_add - (x_e.grad + dres)).abs().max().item()) < 2e-4
     assert float((dw_add - w_e.grad).abs().max().item()) < 2e-3
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_dynamic_fp32_gqa_sdpa_upgrades_to_lse_and_matches_eager() -> None:
+    """Dynamic CUDA FP32 GQA SDPA compiles without recompilation and matches eager."""
+
+    class _GQAAttn(nn.Module):
+        def forward(self, q: tp.Tensor, k: tp.Tensor, v: tp.Tensor) -> tp.Tensor:
+            return tp.nn.functional.scaled_dot_product_attention(
+                q, k, v, is_causal=True, enable_gqa=True
+            )
+
+    tp.manual_seed(53)
+    mod = _GQAAttn().to("cuda")
+    compiled = tp.compile(mod, dynamic=True)
+    for bsz, seq in ((2, 48), (4, 96), (3, 64), (4, 128)):
+        q = tp.randn(bsz, 6, seq, 32, device="cuda", requires_grad=True)
+        k = tp.randn(bsz, 2, seq, 32, device="cuda", requires_grad=True)
+        v = tp.randn(bsz, 2, seq, 32, device="cuda", requires_grad=True)
+        go = tp.randn(bsz, 6, seq, 32, device="cuda")
+
+        qe = q.detach().clone().requires_grad_(True)
+        ke = k.detach().clone().requires_grad_(True)
+        ve = v.detach().clone().requires_grad_(True)
+        ye = mod(qe, ke, ve)
+        ye.backward(go)
+
+        yc = compiled(q, k, v)
+        yc.backward(go)
+        assert float((ye - yc).abs().max().item()) < 1e-5
+        assert float((qe.grad - q.grad).abs().max().item()) < 1e-5
+        assert float((ke.grad - k.grad).abs().max().item()) < 1e-5
+        assert float((ve.grad - v.grad).abs().max().item()) < 1e-5
+    assert len(compiled._tensorplay_cache) == 1
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("padding_idx", [None, 0])
+def test_dynamic_embedding_dense_backward_onehot_matches_eager(padding_idx) -> None:
+    """Dynamic-shape small-vocab embedding backward matches eager with and without padding_idx."""
+    tp.manual_seed(59)
+    eager = nn.Embedding(256, 64, padding_idx=padding_idx).to("cuda")
+    comp_mod = nn.Embedding(256, 64, padding_idx=padding_idx).to("cuda")
+    comp_mod.load_state_dict({k: v.detach().clone() for k, v in eager.state_dict().items()})
+    compiled = tp.compile(comp_mod, dynamic=True)
+
+    for bsz, seq in ((2, 32), (4, 64), (3, 48)):
+        idx = tp.randint(0, 256, (bsz, seq), device="cuda", dtype=tp.int64)
+        go = tp.randn(bsz, seq, 64, device="cuda")
+        eager.zero_grad(set_to_none=True)
+        comp_mod.zero_grad(set_to_none=True)
+        ye = eager(idx)
+        ye.backward(go)
+        yc = compiled(idx)
+        yc.backward(go)
+        assert float((ye - yc).abs().max().item()) < 1e-6
+        assert float((eager.weight.grad - comp_mod.weight.grad).abs().max().item()) < 1e-4
+    assert len(compiled._tensorplay_cache) == 1
