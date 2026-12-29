@@ -234,6 +234,21 @@ class IntraopThreadPool {
 
   size_t size() const { return threads_.size(); }
 
+  template <typename MakeTask>
+  void run_batch(size_t first_id, size_t count, MakeTask&& make_task) {
+    if (count == 0) {
+      return;
+    }
+    {
+      std::unique_lock<std::mutex> lk(mutex_);
+      for (size_t i = 0; i < count; ++i) {
+        tasks_.push(make_task(first_id + i));
+      }
+    }
+    pending_.fetch_add(count, std::memory_order_release);
+    condition_.notify_all();
+  }
+
   void run(std::function<void()> func) {
     {
       std::unique_lock<std::mutex> lk(mutex_);
@@ -344,19 +359,24 @@ struct ParallelRegionGuard {
   }
 };
 
-// TP_PARALLEL_BACKEND=native forces the in-house pool even in OpenMP builds.
-// Back-to-back small regions (RNN cell loops) measured ~600us cheaper per
-// region transition on Zen4 with the native pool: libgomp's post-barrier
-// spin taxes the serial op that follows each region.
+std::atomic<bool> g_prefer_native_pool{false};
+
+// TP_PARALLEL_BACKEND=native (or an active multi-rank CPU process group)
+// routes parallel_for to the in-house pool even in OpenMP builds, avoiding
+// libgomp's post-barrier busy-spin starving peer ranks or serial follow-on ops.
 bool native_pool_forced() {
-  static const bool forced = [] {
+  static const bool env_forced = [] {
       const char* e = std::getenv("TP_PARALLEL_BACKEND");
       return e && std::strcmp(e, "native") == 0;
   }();
-  return forced;
+  return env_forced || g_prefer_native_pool.load(std::memory_order_relaxed);
 }
 
 } // namespace
+
+void set_prefer_native_pool(bool enable) {
+  g_prefer_native_pool.store(enable, std::memory_order_relaxed);
+}
 
 void init_num_threads() {
   int nthreads = num_intraop_threads.load();
@@ -666,7 +686,7 @@ void invoke_parallel_impl(
     std::condition_variable cv;
   } state;
 
-  auto task = [&state, f, begin, chunk_size, end](size_t task_id) {
+  auto run_task = [&state, &f, begin, chunk_size, end](size_t task_id) {
     int64_t local_begin = begin + static_cast<int64_t>(task_id) * chunk_size;
     if (local_begin < end) {
       int64_t local_end = std::min(end, chunk_size + local_begin);
@@ -679,27 +699,32 @@ void invoke_parallel_impl(
         }
       }
     }
-    {
-      std::unique_lock<std::mutex> lk(state.mutex);
-      if (--state.remaining == 0) {
-        state.cv.notify_one();
-      }
+    if (state.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      std::lock_guard<std::mutex> lk(state.mutex);
+      state.cv.notify_one();
     }
   };
 
-  state.remaining = num_tasks;
-  for (size_t i = 1; i < num_tasks; ++i) {
-    get_intraop_pool().run(std::bind(task, i));
+  state.remaining.store(num_tasks, std::memory_order_relaxed);
+  if (num_tasks > 1) {
+    get_intraop_pool().run_batch(1, num_tasks - 1, [&run_task](size_t id) {
+      return [&run_task, id]() { run_task(id); };
+    });
   }
   // Run the first task on the calling thread directly.
-  task(0);
+  run_task(0);
 
-  // Wait for all tasks to finish.
-  {
+  // Brief spin before parking on the condvar for fast sub-10us regions.
+  for (int spin = 0;
+       spin < 128 && state.remaining.load(std::memory_order_acquire) != 0;
+       ++spin) {
+    cpu_relax();
+  }
+  if (state.remaining.load(std::memory_order_acquire) != 0) {
     std::unique_lock<std::mutex> lk(state.mutex);
-    if (state.remaining != 0) {
-      state.cv.wait(lk);
-    }
+    state.cv.wait(lk, [&state] {
+      return state.remaining.load(std::memory_order_acquire) == 0;
+    });
   }
   if (state.eptr) {
     std::rethrow_exception(state.eptr);
@@ -786,4 +811,8 @@ void tp_parallel_for_c(
       static_cast<int64_t>(end),
       static_cast<int64_t>(grain),
       [body, ctx](int64_t b, int64_t e) { body(ctx, b, e); });
+}
+
+extern "C" P10_API void tp_parallel_set_prefer_native(int enable) {
+  tensorplay::parallel::set_prefer_native_pool(enable != 0);
 }

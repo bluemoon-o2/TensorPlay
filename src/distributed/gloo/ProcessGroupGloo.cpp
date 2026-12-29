@@ -24,6 +24,7 @@
 #include <Half.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <cstdlib>
 #include <limits>
@@ -44,6 +45,8 @@
 #include <ifaddrs.h>
 #endif
 
+
+extern "C" void tp_parallel_set_prefer_native(int enable);
 
 namespace tensorplay {
 namespace distributed {
@@ -924,6 +927,10 @@ ProcessGroupGloo::createDefaultDevice(bool lazyInit) {
 // Lifecycle
 // ---------------------------------------------------------------------------
 
+namespace {
+std::atomic<int> g_active_multirank_gloo{0};
+} // namespace
+
 ProcessGroupGloo::ProcessGroupGloo(
     std::shared_ptr<Store> store,
     int rank,
@@ -957,6 +964,13 @@ ProcessGroupGloo::ProcessGroupGloo(
   }
   connectContexts(rank_, size_, store_);
   initialized_ = true;
+  if (size_ > 1 &&
+      g_active_multirank_gloo.fetch_add(1, std::memory_order_acq_rel) == 0) {
+    // Route CPU parallel_for to the low-spin native pool while multi-rank
+    // Gloo collectives are active so OpenMP worker spin does not starve
+    // peer ranks or Gloo's transport thread.
+    tp_parallel_set_prefer_native(1);
+  }
 
   workInProgress_.resize(options_.threads);
   threads_.resize(options_.threads);
@@ -973,6 +987,10 @@ ProcessGroupGloo::~ProcessGroupGloo() {
   workProduceCV_.notify_all();
   for (auto& thread : threads_) {
     thread.join();
+  }
+  if (initialized_ && size_ > 1 &&
+      g_active_multirank_gloo.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    tp_parallel_set_prefer_native(0);
   }
 }
 
