@@ -280,6 +280,29 @@ def unsupported_output_tensor(t: tp.Tensor, node=None):
     if not is_triton_fp8_dtype_supported(t.dtype, eff_dev):
         if _is_pure_fp8_metadata_view(node):
             return False
+        from tensorplay._ops import OpOverload
+        from .codegen.triton_utils import (
+            use_uint8_triton_storage_for_cuda_float8_e4m3fn,
+        )
+
+        if (
+            node is not None
+            and use_uint8_triton_storage_for_cuda_float8_e4m3fn(
+                t.dtype, device=eff_dev
+            )
+            and isinstance(node.target, OpOverload)
+            and (
+                node.target
+                in (
+                    tp_ops.view.dtype,
+                    tp_ops.cat.default,
+                    tp_ops.clone.default,
+                    _CONVERT_ELEMENT_TYPE,
+                )
+                or is_view(node.target)
+            )
+        ):
+            return False
         return True
     return eff_dev is not None and eff_dev.type == "cpu" and config.disable_cpp_codegen
 
@@ -330,8 +353,6 @@ def fallback_node_due_to_unsupported_type(node, allow_cpu_inputs=True):
             ):
                 if _is_pure_fp8_metadata_view(node):
                     continue
-                if is_output:
-                    return True
                 from .codegen.triton_utils import (
                     use_uint8_triton_storage_for_cuda_float8_e4m3fn,
                 )
@@ -342,18 +363,27 @@ def fallback_node_due_to_unsupported_type(node, allow_cpu_inputs=True):
                     return True
                 from tensorplay._ops import OpOverload
 
+                if is_output:
+                    allowed_targets = (
+                        tp_ops.view.dtype,
+                        tp_ops.cat.default,
+                        tp_ops.clone.default,
+                        _CONVERT_ELEMENT_TYPE,
+                    )
+                else:
+                    allowed_targets = (
+                        tp_ops.view.dtype,
+                        tp_ops.cat.default,
+                        tp_ops.clone.default,
+                        tp_ops._scaled_mm.default,
+                        tp_ops._scaled_mm_v2.default,
+                        _CONVERT_ELEMENT_TYPE,
+                    )
+
                 if not (
                     isinstance(node.target, OpOverload)
                     and (
-                        node.target
-                        in (
-                            tp_ops.view.dtype,
-                            tp_ops.cat.default,
-                            tp_ops.clone.default,
-                            tp_ops._scaled_mm.default,
-                            tp_ops._scaled_mm_v2.default,
-                            _CONVERT_ELEMENT_TYPE,
-                        )
+                        node.target in allowed_targets
                         or is_view(node.target)
                     )
                 ):

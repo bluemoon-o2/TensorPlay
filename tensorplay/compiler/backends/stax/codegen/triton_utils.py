@@ -59,11 +59,9 @@ def use_uint8_triton_storage_for_cuda_float8_e4m3fn(
     *,
     device: tp.device | None = None,
 ) -> bool:
-    # Triton rejects fp8e4nv pointer types before sm89, but eager CUDA can
-    # still dequantize float8_e4m3fn values by treating storage as raw bytes.
+    # Triton rejects fp8e4nv pointer types before sm89; treat storage as raw
+    # uint8 bytes and use software conversion helpers for both reads and writes.
     if dtype != tp.float8_e4m3fn or tp.version.hip is not None or _is_dcu():
-        return False
-    if arg_name is not None and not arg_name.startswith("in_ptr"):
         return False
 
     if device is None:

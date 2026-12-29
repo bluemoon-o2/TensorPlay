@@ -372,3 +372,74 @@ def test_fp8_scaled_mm_compile_saves_fp8_and_matches_eager() -> None:
         assert float((eager.w.grad - comp_mod.w.grad).abs().max().item()) < 5e-3
         assert float((eager.amax_x - comp_mod.amax_x).abs().max().item()) < 1e-5
         assert float((eager.amax_dy - comp_mod.amax_dy).abs().max().item()) < 1e-5
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_fp8_e4m3fn_triton_quantize_bit_exact() -> None:
+    """Compiled FP8 E4M3FN conversion matches eager bit-for-bit on special and random values."""
+    tp.manual_seed(43)
+    specials = tp.tensor(
+        [
+            0.0,
+            -0.0,
+            1e-6,
+            1.953125e-3,
+            1.5e-2,
+            0.015625,
+            0.125,
+            1.0,
+            -1.0,
+            1.0625,
+            1.1875,
+            448.0,
+            -448.0,
+            449.0,
+            500.0,
+            -1e10,
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+        ],
+        device="cuda",
+        dtype=tp.float32,
+    )
+    rand = tp.randn(16384, device="cuda", dtype=tp.float32) * 100.0
+    subn = tp.randn(8192, device="cuda", dtype=tp.float32) * 0.02
+    x = tp.cat([specials, rand, subn])
+
+    eager_q = x.to(tp.float8_e4m3fn)
+    comp_q = tp.compile(lambda t: t.to(tp.float8_e4m3fn))(x)
+    assert int((eager_q.view(tp.uint8) != comp_q.view(tp.uint8)).sum().item()) == 0
+
+    eager_bf16 = eager_q.to(tp.bfloat16)
+    comp_bf16 = tp.compile(lambda t: t.to(tp.float8_e4m3fn).to(tp.bfloat16))(x)
+    finite = ~tp.isnan(eager_bf16)
+    assert float((eager_bf16[finite] - comp_bf16[finite]).abs().max().item()) == 0.0
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_cutedsl_rmsnorm_bwd_tall_narrow_matches_eager() -> None:
+    """Tall narrow RMSNorm/AddRMSNorm backward matches eager FP32 reference."""
+    from tensorplay.compiler.backends.stax.codegen.cutedsl.kernels.rmsnorm import (
+        add_rmsnorm_bwd,
+        rmsnorm_bwd,
+    )
+
+    tp.manual_seed(47)
+    x = tp.randn(4096, 256, device="cuda", dtype=tp.float32)
+    w = tp.randn(256, device="cuda", dtype=tp.float32)
+    dout = tp.randn(4096, 256, device="cuda", dtype=tp.float32)
+    dres = tp.randn(4096, 256, device="cuda", dtype=tp.float32)
+
+    rstd = tp.rsqrt((x * x).mean(dim=-1) + 1e-6)
+    x_e = x.detach().clone().requires_grad_(True)
+    w_e = w.detach().clone().requires_grad_(True)
+    y_e = x_e * tp.rsqrt((x_e * x_e).mean(dim=-1, keepdim=True) + 1e-6) * w_e
+    (y_e * dout).sum().backward()
+
+    dx, dw = rmsnorm_bwd(x, w, dout, rstd)
+    dx_add, dw_add = add_rmsnorm_bwd(x, w, dout, dres, rstd)
+    assert float((dx - x_e.grad).abs().max().item()) < 2e-4
+    assert float((dw - w_e.grad).abs().max().item()) < 2e-3
+    assert float((dx_add - (x_e.grad + dres)).abs().max().item()) < 2e-4
+    assert float((dw_add - w_e.grad).abs().max().item()) < 2e-3

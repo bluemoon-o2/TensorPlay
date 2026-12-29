@@ -755,6 +755,20 @@ def add_rmsnorm_fwd(
     return res, out, rstd
 
 
+def _bwd_blocks(m: int, n: int, dtype, sm: int) -> int:
+    """Choose persistent backward CTA count to saturate SM occupancy on tall narrow shapes."""
+    if m <= sm:
+        return m
+    # Narrow rows (e.g. n=256 fp32 -> 64 threads = 2 warps/CTA) under-occupy SMs
+    # with only 1 CTA/SM; launch up to 4 CTAs/SM when there are enough rows.
+    width = 16 if dtype in (tp.float16, tp.bfloat16) else 32
+    est_threads = min(512, threads_for_row(n, width, budget=RESIDENT_BUDGET))
+    ctas_per_sm = min(4, max(1, 256 // max(32, est_threads)))
+    if ctas_per_sm > 1 and m >= sm * ctas_per_sm * 4:
+        return sm * ctas_per_sm
+    return sm
+
+
 def rmsnorm_bwd(
     x: tp.Tensor, weight: tp.Tensor, dout: tp.Tensor, rstd: tp.Tensor,
     threads: int | None = None, blocks: int | None = None,
@@ -765,7 +779,7 @@ def rmsnorm_bwd(
     dtype = x.dtype
     w_dtype = weight.dtype
     sm = _sm_count if _sm_count is not None else _multiprocessors()
-    eff_blocks = (m if m < sm else sm) if blocks is None else blocks
+    eff_blocks = _bwd_blocks(m, n, dtype, sm) if blocks is None else blocks
     dev = x.device
     dx = _empty_strided((m, n), (n, 1), dtype=dtype, device=dev)
     dw_partial = _empty_strided((eff_blocks, n), (n, 1), dtype=tp.float32, device=dev)
@@ -817,7 +831,7 @@ def add_rmsnorm_bwd(
     dtype = x.dtype
     w_dtype = weight.dtype
     sm = _sm_count if _sm_count is not None else _multiprocessors()
-    eff_blocks = (m if m < sm else sm) if blocks is None else blocks
+    eff_blocks = _bwd_blocks(m, n, dtype, sm) if blocks is None else blocks
     dev = x.device
     dx = _empty_strided((m, n), (n, 1), dtype=dtype, device=dev)
     dw_partial = _empty_strided((eff_blocks, n), (n, 1), dtype=tp.float32, device=dev)

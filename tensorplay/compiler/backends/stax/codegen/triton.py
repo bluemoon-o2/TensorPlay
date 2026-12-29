@@ -5497,6 +5497,8 @@ def triton_store_type(dtype) -> str:
 
     if dtype == tp.bool:
         dtype = tp.int8
+    elif use_uint8_triton_storage_for_cuda_float8_e4m3fn(dtype):
+        dtype = tp.uint8
     return triton_type(dtype)
 
     def _check_buffer_alignment(self, name: str, var: str, dtype: tp.dtype) -> bool:
@@ -7533,11 +7535,20 @@ class TritonOverrides(OpOverrides):
                 V.kernel.min_elem_per_thread,
             )
 
+        if (
+            src_dtype == dtype
+            and use_uint8_triton_storage_for_cuda_float8_e4m3fn(dtype)
+        ):
+            return f"{x}"
+
         if src_dtype is not None and use_uint8_triton_storage_for_cuda_float8_e4m3fn(
             src_dtype
         ):
             x = f"triton_helpers.fp8e4m3fn_to_float32({x})"
             src_dtype = tp.float32
+
+        if use_uint8_triton_storage_for_cuda_float8_e4m3fn(dtype):
+            return f"triton_helpers.float32_to_fp8e4m3fn({x})"
 
         if dtype == tp.bool:
             return f"({x} != 0)"

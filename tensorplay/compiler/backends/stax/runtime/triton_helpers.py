@@ -259,6 +259,35 @@ def fp8e4m3fn_to_float32(x):
 
 
 @_triton_jit
+def float32_to_fp8e4m3fn(x):
+    x_f32 = x.to(tl.float32)
+    f_bits = x_f32.to(tl.uint32, bitcast=True)
+    sign = f_bits & 0x80000000
+    abs_bits = f_bits ^ sign
+
+    # Saturate finite overflows to 0x7E (+/-448.0); preserve NaN as 0x7F.
+    sat_res = tl.where(abs_bits > 0x7F800000, 0x7F, 0x7E)
+
+    # Subnormals: abs_bits < (121 << 23) == 0x3C800000; bias by 2^14 (141 << 23).
+    abs_f32 = abs_bits.to(tl.float32, bitcast=True)
+    denorm_f32 = abs_f32 + 16384.0
+    sub_res = denorm_f32.to(tl.uint32, bitcast=True) - 0x46800000
+
+    # Normal round-to-nearest-even: ((7 - 127) << 23) + 0x7FFFF == 0xC407FFFF (mod 2^32).
+    mantissa_odd = (abs_bits >> 20) & 1
+    rounded = abs_bits + 0xC407FFFF + mantissa_odd
+    norm_raw = rounded >> 20
+    norm_res = tl.where(norm_raw == 0x7F, 0x7E, norm_raw)
+
+    mag = tl.where(
+        abs_bits >= 0x43F00000,
+        sat_res,
+        tl.where(abs_bits < 0x3C800000, sub_res, norm_res),
+    )
+    return (mag | (sign >> 24)).to(tl.uint8)
+
+
+@_triton_jit
 def div_floor_integer(a, b):
     quot = a // b
     remainder = a % b

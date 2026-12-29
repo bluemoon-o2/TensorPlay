@@ -1734,9 +1734,16 @@ def decompose_fp8_scaled_mm_pre_hopper(graph: Graph) -> bool:
         if b_src_val is None:
             b_src_val = b_val
 
+        # Every finite FP8 E4M3FN (3-bit mantissa) and E5M2 (2-bit mantissa)
+        # value is exactly representable in BF16 (7-bit mantissa, 8-bit exp).
+        # When the target output is BF16, dequantizing directly to BF16 uses
+        # BF16 tensor cores (with FP32 accumulation) and halves operand memory
+        # bandwidth while preserving lossless operand values.
+        gemm_dtype = tp.bfloat16 if out_val.dtype == tp.bfloat16 else tp.float32
+
         with graph.inserting_before(node):
             # If an operand is a 2D transpose of a contiguous FP8 tensor,
-            # dequantize the base tensor first and transpose the FP32 view so
+            # dequantize the base tensor first and transpose the view so
             # the Triton dequant kernel performs coalesced row-major writes.
             if (
                 _is_2d_transpose_node(a_src)
@@ -1745,16 +1752,16 @@ def decompose_fp8_scaled_mm_pre_hopper(graph: Graph) -> bool:
                 and a_src.args[0].meta.get("val") is not None
             ):
                 a_base = a_src.args[0]
-                a_base_f = graph.call_function(convert_op, (a_base, tp.float32))
+                a_base_f = graph.call_function(convert_op, (a_base, gemm_dtype))
                 a_base_f.meta["val"] = _meta_with_dtype(
-                    a_base.meta["val"], tp.float32
+                    a_base.meta["val"], gemm_dtype
                 )
                 a_f = graph.call_function(tp_ops.t.default, (a_base_f,))
-                a_f.meta["val"] = _meta_with_dtype(a_src_val, tp.float32)
+                a_f.meta["val"] = _meta_with_dtype(a_src_val, gemm_dtype)
                 a_dead = [*a_dead, a_src]
             else:
-                a_f = graph.call_function(convert_op, (a_src, tp.float32))
-                a_f.meta["val"] = _meta_with_dtype(a_src_val, tp.float32)
+                a_f = graph.call_function(convert_op, (a_src, gemm_dtype))
+                a_f.meta["val"] = _meta_with_dtype(a_src_val, gemm_dtype)
 
             if (
                 _is_2d_transpose_node(b_src)
@@ -1763,19 +1770,24 @@ def decompose_fp8_scaled_mm_pre_hopper(graph: Graph) -> bool:
                 and b_src.args[0].meta.get("val") is not None
             ):
                 b_base = b_src.args[0]
-                b_base_f = graph.call_function(convert_op, (b_base, tp.float32))
+                b_base_f = graph.call_function(convert_op, (b_base, gemm_dtype))
                 b_base_f.meta["val"] = _meta_with_dtype(
-                    b_base.meta["val"], tp.float32
+                    b_base.meta["val"], gemm_dtype
                 )
                 b_f = graph.call_function(tp_ops.t.default, (b_base_f,))
-                b_f.meta["val"] = _meta_with_dtype(b_src_val, tp.float32)
+                b_f.meta["val"] = _meta_with_dtype(b_src_val, gemm_dtype)
                 b_dead = [*b_dead, b_src]
             else:
-                b_f = graph.call_function(convert_op, (b_src, tp.float32))
-                b_f.meta["val"] = _meta_with_dtype(b_src_val, tp.float32)
+                b_f = graph.call_function(convert_op, (b_src, gemm_dtype))
+                b_f.meta["val"] = _meta_with_dtype(b_src_val, gemm_dtype)
 
             mm_node = graph.call_function(tp_ops.mm.default, (a_f, b_f))
-            mm_node.meta["val"] = _meta_with_dtype(out_val, tp.float32)
+            mm_node.meta["val"] = _meta_with_dtype(out_val, gemm_dtype)
+
+            mm_f32 = mm_node
+            if gemm_dtype != tp.float32:
+                mm_f32 = graph.call_function(convert_op, (mm_node, tp.float32))
+                mm_f32.meta["val"] = _meta_with_dtype(out_val, tp.float32)
 
             sa_node = scale_a
             if len(getattr(sa_val, "shape", ())) != 0:
@@ -1788,7 +1800,7 @@ def decompose_fp8_scaled_mm_pre_hopper(graph: Graph) -> bool:
             scale_prod = graph.call_function(tp_ops.mul.Tensor, (sa_node, sb_node))
             scale_prod.meta["val"] = _meta_with_dtype(sa_val, tp.float32, ())
 
-            scaled = graph.call_function(tp_ops.mul.Tensor, (mm_node, scale_prod))
+            scaled = graph.call_function(tp_ops.mul.Tensor, (mm_f32, scale_prod))
             scaled.meta["val"] = _meta_with_dtype(out_val, tp.float32)
 
             if bias is not None:
