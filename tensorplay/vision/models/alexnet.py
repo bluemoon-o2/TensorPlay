@@ -54,7 +54,7 @@ class AlexNet(nn.Module):
 
 class AlexNet_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/alexnet-owt-7be5be79.pth",
+        url="vision://alexnet-owt-7be5be79",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             "num_params": 61100840,

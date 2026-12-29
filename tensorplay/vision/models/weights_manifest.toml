@@ -1,0 +1,842 @@
+# Copyright 2026 TensorPlay Authors
+# SPDX-License-Identifier: Apache-2.0
+# Declarative Hub v2 TOML manifest for tensorplay.vision pretrained weights.
+# Override manifest path with TENSORPLAY_VISION_MANIFEST or mirror base URI with TENSORPLAY_VISION_MIRROR.
+
+schema_version = 2
+default_mirror = "https://download.tensorplay.cn/models/vision"
+env_mirror_var = "TENSORPLAY_VISION_MIRROR"
+
+[artifacts."alexnet-owt-7be5be79"]
+filename = "alexnet-owt-7be5be79.safetensors"
+sha256_prefix = "7be5be79"
+format = "safetensors"
+model_family = "alexnet"
+
+[artifacts."convnext_base-6075fbad"]
+filename = "convnext_base-6075fbad.safetensors"
+sha256_prefix = "6075fbad"
+format = "safetensors"
+model_family = "convnext"
+
+[artifacts."convnext_large-ea097f82"]
+filename = "convnext_large-ea097f82.safetensors"
+sha256_prefix = "ea097f82"
+format = "safetensors"
+model_family = "convnext"
+
+[artifacts."convnext_small-0c510722"]
+filename = "convnext_small-0c510722.safetensors"
+sha256_prefix = "0c510722"
+format = "safetensors"
+model_family = "convnext"
+
+[artifacts."convnext_tiny-983f1562"]
+filename = "convnext_tiny-983f1562.safetensors"
+sha256_prefix = "983f1562"
+format = "safetensors"
+model_family = "convnext"
+
+[artifacts."deeplabv3_mobilenet_v3_large-fc3c493d"]
+filename = "deeplabv3_mobilenet_v3_large-fc3c493d.safetensors"
+sha256_prefix = "fc3c493d"
+format = "safetensors"
+model_family = "segmentation.deeplabv3"
+
+[artifacts."deeplabv3_resnet101_coco-586e9e4e"]
+filename = "deeplabv3_resnet101_coco-586e9e4e.safetensors"
+sha256_prefix = "586e9e4e"
+format = "safetensors"
+model_family = "segmentation.deeplabv3"
+
+[artifacts."deeplabv3_resnet50_coco-cd0a2569"]
+filename = "deeplabv3_resnet50_coco-cd0a2569.safetensors"
+sha256_prefix = "cd0a2569"
+format = "safetensors"
+model_family = "segmentation.deeplabv3"
+
+[artifacts."densenet121-a639ec97"]
+filename = "densenet121-a639ec97.safetensors"
+sha256_prefix = "a639ec97"
+format = "safetensors"
+model_family = "densenet"
+
+[artifacts."densenet161-8d451a50"]
+filename = "densenet161-8d451a50.safetensors"
+sha256_prefix = "8d451a50"
+format = "safetensors"
+model_family = "densenet"
+
+[artifacts."densenet169-b2777c0a"]
+filename = "densenet169-b2777c0a.safetensors"
+sha256_prefix = "b2777c0a"
+format = "safetensors"
+model_family = "densenet"
+
+[artifacts."densenet201-c1103571"]
+filename = "densenet201-c1103571.safetensors"
+sha256_prefix = "c1103571"
+format = "safetensors"
+model_family = "densenet"
+
+[artifacts."efficientnet_b0_rwightman-7f5810bc"]
+filename = "efficientnet_b0_rwightman-7f5810bc.safetensors"
+sha256_prefix = "7f5810bc"
+format = "safetensors"
+model_family = "efficientnet"
+
+[artifacts."efficientnet_b1-c27df63c"]
+filename = "efficientnet_b1-c27df63c.safetensors"
+sha256_prefix = "c27df63c"
+format = "safetensors"
+model_family = "efficientnet"
+
+[artifacts."efficientnet_b1_rwightman-bac287d4"]
+filename = "efficientnet_b1_rwightman-bac287d4.safetensors"
+sha256_prefix = "bac287d4"
+format = "safetensors"
+model_family = "efficientnet"
+
+[artifacts."efficientnet_b2_rwightman-c35c1473"]
+filename = "efficientnet_b2_rwightman-c35c1473.safetensors"
+sha256_prefix = "c35c1473"
+format = "safetensors"
+model_family = "efficientnet"
+
+[artifacts."efficientnet_b3_rwightman-b3899882"]
+filename = "efficientnet_b3_rwightman-b3899882.safetensors"
+sha256_prefix = "b3899882"
+format = "safetensors"
+model_family = "efficientnet"
+
+[artifacts."efficientnet_b4_rwightman-23ab8bcd"]
+filename = "efficientnet_b4_rwightman-23ab8bcd.safetensors"
+sha256_prefix = "23ab8bcd"
+format = "safetensors"
+model_family = "efficientnet"
+
+[artifacts."efficientnet_b5_lukemelas-1a07897c"]
+filename = "efficientnet_b5_lukemelas-1a07897c.safetensors"
+sha256_prefix = "1a07897c"
+format = "safetensors"
+model_family = "efficientnet"
+
+[artifacts."efficientnet_b6_lukemelas-24a108a5"]
+filename = "efficientnet_b6_lukemelas-24a108a5.safetensors"
+sha256_prefix = "24a108a5"
+format = "safetensors"
+model_family = "efficientnet"
+
+[artifacts."efficientnet_b7_lukemelas-c5b4e57e"]
+filename = "efficientnet_b7_lukemelas-c5b4e57e.safetensors"
+sha256_prefix = "c5b4e57e"
+format = "safetensors"
+model_family = "efficientnet"
+
+[artifacts."efficientnet_v2_l-59c71312"]
+filename = "efficientnet_v2_l-59c71312.safetensors"
+sha256_prefix = "59c71312"
+format = "safetensors"
+model_family = "efficientnet"
+
+[artifacts."efficientnet_v2_m-dc08266a"]
+filename = "efficientnet_v2_m-dc08266a.safetensors"
+sha256_prefix = "dc08266a"
+format = "safetensors"
+model_family = "efficientnet"
+
+[artifacts."efficientnet_v2_s-dd5fe13b"]
+filename = "efficientnet_v2_s-dd5fe13b.safetensors"
+sha256_prefix = "dd5fe13b"
+format = "safetensors"
+model_family = "efficientnet"
+
+[artifacts."fcn_resnet101_coco-7ecb50ca"]
+filename = "fcn_resnet101_coco-7ecb50ca.safetensors"
+sha256_prefix = "7ecb50ca"
+format = "safetensors"
+model_family = "segmentation.fcn"
+
+[artifacts."fcn_resnet50_coco-1167a1af"]
+filename = "fcn_resnet50_coco-1167a1af.safetensors"
+sha256_prefix = "1167a1af"
+format = "safetensors"
+model_family = "segmentation.fcn"
+
+[artifacts."googlenet-1378be20"]
+filename = "googlenet-1378be20.safetensors"
+sha256_prefix = "1378be20"
+format = "safetensors"
+model_family = "googlenet"
+
+[artifacts."inception_v3_google-0cc3c7bd"]
+filename = "inception_v3_google-0cc3c7bd.safetensors"
+sha256_prefix = "0cc3c7bd"
+format = "safetensors"
+model_family = "inception"
+
+[artifacts."lraspp_mobilenet_v3_large-d234d4ea"]
+filename = "lraspp_mobilenet_v3_large-d234d4ea.safetensors"
+sha256_prefix = "d234d4ea"
+format = "safetensors"
+model_family = "segmentation.lraspp"
+
+[artifacts."maxvit_t-bc5ab103"]
+filename = "maxvit_t-bc5ab103.safetensors"
+sha256_prefix = "bc5ab103"
+format = "safetensors"
+model_family = "maxvit"
+
+[artifacts."mc3_18-a90a0ba3"]
+filename = "mc3_18-a90a0ba3.safetensors"
+sha256_prefix = "a90a0ba3"
+format = "safetensors"
+model_family = "video.resnet"
+
+[artifacts."mnasnet0.5_top1_67.823-3ffadce67e"]
+filename = "mnasnet0.5_top1_67.823-3ffadce67e.safetensors"
+sha256_prefix = "3ffadce67e"
+format = "safetensors"
+model_family = "mnasnet"
+
+[artifacts."mnasnet0_75-7090bc5f"]
+filename = "mnasnet0_75-7090bc5f.safetensors"
+sha256_prefix = "7090bc5f"
+format = "safetensors"
+model_family = "mnasnet"
+
+[artifacts."mnasnet1.0_top1_73.512-f206786ef8"]
+filename = "mnasnet1.0_top1_73.512-f206786ef8.safetensors"
+sha256_prefix = "f206786ef8"
+format = "safetensors"
+model_family = "mnasnet"
+
+[artifacts."mnasnet1_3-a4c69d6f"]
+filename = "mnasnet1_3-a4c69d6f.safetensors"
+sha256_prefix = "a4c69d6f"
+format = "safetensors"
+model_family = "mnasnet"
+
+[artifacts."mobilenet_v2-7ebf99e0"]
+filename = "mobilenet_v2-7ebf99e0.safetensors"
+sha256_prefix = "7ebf99e0"
+format = "safetensors"
+model_family = "mobilenetv2"
+
+[artifacts."mobilenet_v2-b0353104"]
+filename = "mobilenet_v2-b0353104.safetensors"
+sha256_prefix = "b0353104"
+format = "safetensors"
+model_family = "mobilenetv2"
+
+[artifacts."mobilenet_v3_large-5c1a4163"]
+filename = "mobilenet_v3_large-5c1a4163.safetensors"
+sha256_prefix = "5c1a4163"
+format = "safetensors"
+model_family = "mobilenetv3"
+
+[artifacts."mobilenet_v3_large-8738ca79"]
+filename = "mobilenet_v3_large-8738ca79.safetensors"
+sha256_prefix = "8738ca79"
+format = "safetensors"
+model_family = "mobilenetv3"
+
+[artifacts."mobilenet_v3_small-047dcff4"]
+filename = "mobilenet_v3_small-047dcff4.safetensors"
+sha256_prefix = "047dcff4"
+format = "safetensors"
+model_family = "mobilenetv3"
+
+[artifacts."mvit_v1_b-dbeb1030"]
+filename = "mvit_v1_b-dbeb1030.safetensors"
+sha256_prefix = "dbeb1030"
+format = "safetensors"
+model_family = "video.mvit"
+
+[artifacts."mvit_v2_s-ae3be167"]
+filename = "mvit_v2_s-ae3be167.safetensors"
+sha256_prefix = "ae3be167"
+format = "safetensors"
+model_family = "video.mvit"
+
+[artifacts."r2plus1d_18-91a641e6"]
+filename = "r2plus1d_18-91a641e6.safetensors"
+sha256_prefix = "91a641e6"
+format = "safetensors"
+model_family = "video.resnet"
+
+[artifacts."r3d_18-b3b3357e"]
+filename = "r3d_18-b3b3357e.safetensors"
+sha256_prefix = "b3b3357e"
+format = "safetensors"
+model_family = "video.resnet"
+
+[artifacts."raft_large_C_T_SKHT_K_V1-4a6a5039"]
+filename = "raft_large_C_T_SKHT_K_V1-4a6a5039.safetensors"
+sha256_prefix = "4a6a5039"
+format = "safetensors"
+model_family = "optical_flow.raft"
+
+[artifacts."raft_large_C_T_SKHT_K_V2-b5c70766"]
+filename = "raft_large_C_T_SKHT_K_V2-b5c70766.safetensors"
+sha256_prefix = "b5c70766"
+format = "safetensors"
+model_family = "optical_flow.raft"
+
+[artifacts."raft_large_C_T_SKHT_V1-0b8c9e55"]
+filename = "raft_large_C_T_SKHT_V1-0b8c9e55.safetensors"
+sha256_prefix = "0b8c9e55"
+format = "safetensors"
+model_family = "optical_flow.raft"
+
+[artifacts."raft_large_C_T_SKHT_V2-ff5fadd5"]
+filename = "raft_large_C_T_SKHT_V2-ff5fadd5.safetensors"
+sha256_prefix = "ff5fadd5"
+format = "safetensors"
+model_family = "optical_flow.raft"
+
+[artifacts."raft_large_C_T_V1-22a6c225"]
+filename = "raft_large_C_T_V1-22a6c225.safetensors"
+sha256_prefix = "22a6c225"
+format = "safetensors"
+model_family = "optical_flow.raft"
+
+[artifacts."raft_large_C_T_V2-1bb1363a"]
+filename = "raft_large_C_T_V2-1bb1363a.safetensors"
+sha256_prefix = "1bb1363a"
+format = "safetensors"
+model_family = "optical_flow.raft"
+
+[artifacts."raft_small_C_T_V1-ad48884c"]
+filename = "raft_small_C_T_V1-ad48884c.safetensors"
+sha256_prefix = "ad48884c"
+format = "safetensors"
+model_family = "optical_flow.raft"
+
+[artifacts."raft_small_C_T_V2-01064c6d"]
+filename = "raft_small_C_T_V2-01064c6d.safetensors"
+sha256_prefix = "01064c6d"
+format = "safetensors"
+model_family = "optical_flow.raft"
+
+[artifacts."regnet_x_16gf-2007eb11"]
+filename = "regnet_x_16gf-2007eb11.safetensors"
+sha256_prefix = "2007eb11"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_x_16gf-ba3796d7"]
+filename = "regnet_x_16gf-ba3796d7.safetensors"
+sha256_prefix = "ba3796d7"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_x_1_6gf-a12f2b72"]
+filename = "regnet_x_1_6gf-a12f2b72.safetensors"
+sha256_prefix = "a12f2b72"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_x_1_6gf-e3633e7f"]
+filename = "regnet_x_1_6gf-e3633e7f.safetensors"
+sha256_prefix = "e3633e7f"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_x_32gf-6eb8fdc6"]
+filename = "regnet_x_32gf-6eb8fdc6.safetensors"
+sha256_prefix = "6eb8fdc6"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_x_32gf-9d47f8d0"]
+filename = "regnet_x_32gf-9d47f8d0.safetensors"
+sha256_prefix = "9d47f8d0"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_x_3_2gf-7071aa85"]
+filename = "regnet_x_3_2gf-7071aa85.safetensors"
+sha256_prefix = "7071aa85"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_x_3_2gf-f342aeae"]
+filename = "regnet_x_3_2gf-f342aeae.safetensors"
+sha256_prefix = "f342aeae"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_x_400mf-62229a5f"]
+filename = "regnet_x_400mf-62229a5f.safetensors"
+sha256_prefix = "62229a5f"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_x_400mf-adf1edd5"]
+filename = "regnet_x_400mf-adf1edd5.safetensors"
+sha256_prefix = "adf1edd5"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_x_800mf-94a99ebd"]
+filename = "regnet_x_800mf-94a99ebd.safetensors"
+sha256_prefix = "94a99ebd"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_x_800mf-ad17e45c"]
+filename = "regnet_x_800mf-ad17e45c.safetensors"
+sha256_prefix = "ad17e45c"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_x_8gf-03ceed89"]
+filename = "regnet_x_8gf-03ceed89.safetensors"
+sha256_prefix = "03ceed89"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_x_8gf-2b70d774"]
+filename = "regnet_x_8gf-2b70d774.safetensors"
+sha256_prefix = "2b70d774"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_128gf_lc_swag-cbe8ce12"]
+filename = "regnet_y_128gf_lc_swag-cbe8ce12.safetensors"
+sha256_prefix = "cbe8ce12"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_128gf_swag-c8ce3e52"]
+filename = "regnet_y_128gf_swag-c8ce3e52.safetensors"
+sha256_prefix = "c8ce3e52"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_16gf-3e4a00f9"]
+filename = "regnet_y_16gf-3e4a00f9.safetensors"
+sha256_prefix = "3e4a00f9"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_16gf-9e6ed7dd"]
+filename = "regnet_y_16gf-9e6ed7dd.safetensors"
+sha256_prefix = "9e6ed7dd"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_16gf_lc_swag-f3ec0043"]
+filename = "regnet_y_16gf_lc_swag-f3ec0043.safetensors"
+sha256_prefix = "f3ec0043"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_16gf_swag-43afe44d"]
+filename = "regnet_y_16gf_swag-43afe44d.safetensors"
+sha256_prefix = "43afe44d"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_1_6gf-0d7bc02a"]
+filename = "regnet_y_1_6gf-0d7bc02a.safetensors"
+sha256_prefix = "0d7bc02a"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_1_6gf-b11a554e"]
+filename = "regnet_y_1_6gf-b11a554e.safetensors"
+sha256_prefix = "b11a554e"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_32gf-4dee3f7a"]
+filename = "regnet_y_32gf-4dee3f7a.safetensors"
+sha256_prefix = "4dee3f7a"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_32gf-8db6d4b5"]
+filename = "regnet_y_32gf-8db6d4b5.safetensors"
+sha256_prefix = "8db6d4b5"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_32gf_lc_swag-e1583746"]
+filename = "regnet_y_32gf_lc_swag-e1583746.safetensors"
+sha256_prefix = "e1583746"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_32gf_swag-04fdfa75"]
+filename = "regnet_y_32gf_swag-04fdfa75.safetensors"
+sha256_prefix = "04fdfa75"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_3_2gf-9180c971"]
+filename = "regnet_y_3_2gf-9180c971.safetensors"
+sha256_prefix = "9180c971"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_3_2gf-b5a9779c"]
+filename = "regnet_y_3_2gf-b5a9779c.safetensors"
+sha256_prefix = "b5a9779c"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_400mf-c65dace8"]
+filename = "regnet_y_400mf-c65dace8.safetensors"
+sha256_prefix = "c65dace8"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_400mf-e6988f5f"]
+filename = "regnet_y_400mf-e6988f5f.safetensors"
+sha256_prefix = "e6988f5f"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_800mf-1b27b58c"]
+filename = "regnet_y_800mf-1b27b58c.safetensors"
+sha256_prefix = "1b27b58c"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_800mf-58fc7688"]
+filename = "regnet_y_800mf-58fc7688.safetensors"
+sha256_prefix = "58fc7688"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_8gf-d0d0e4a8"]
+filename = "regnet_y_8gf-d0d0e4a8.safetensors"
+sha256_prefix = "d0d0e4a8"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."regnet_y_8gf-dc2b1b54"]
+filename = "regnet_y_8gf-dc2b1b54.safetensors"
+sha256_prefix = "dc2b1b54"
+format = "safetensors"
+model_family = "regnet"
+
+[artifacts."resnet101-63fe2227"]
+filename = "resnet101-63fe2227.safetensors"
+sha256_prefix = "63fe2227"
+format = "safetensors"
+model_family = "resnet"
+
+[artifacts."resnet101-cd907fc2"]
+filename = "resnet101-cd907fc2.safetensors"
+sha256_prefix = "cd907fc2"
+format = "safetensors"
+model_family = "resnet"
+
+[artifacts."resnet152-394f9c45"]
+filename = "resnet152-394f9c45.safetensors"
+sha256_prefix = "394f9c45"
+format = "safetensors"
+model_family = "resnet"
+
+[artifacts."resnet152-f82ba261"]
+filename = "resnet152-f82ba261.safetensors"
+sha256_prefix = "f82ba261"
+format = "safetensors"
+model_family = "resnet"
+
+[artifacts."resnet18-f37072fd"]
+filename = "resnet18-f37072fd.safetensors"
+sha256_prefix = "f37072fd"
+format = "safetensors"
+model_family = "resnet"
+
+[artifacts."resnet34-b627a593"]
+filename = "resnet34-b627a593.safetensors"
+sha256_prefix = "b627a593"
+format = "safetensors"
+model_family = "resnet"
+
+[artifacts."resnet50-0676ba61"]
+filename = "resnet50-0676ba61.safetensors"
+sha256_prefix = "0676ba61"
+format = "safetensors"
+model_family = "resnet"
+
+[artifacts."resnet50-11ad3fa6"]
+filename = "resnet50-11ad3fa6.safetensors"
+sha256_prefix = "11ad3fa6"
+format = "safetensors"
+model_family = "resnet"
+
+[artifacts."resnext101_32x8d-110c445d"]
+filename = "resnext101_32x8d-110c445d.safetensors"
+sha256_prefix = "110c445d"
+format = "safetensors"
+model_family = "resnet"
+
+[artifacts."resnext101_32x8d-8ba56ff5"]
+filename = "resnext101_32x8d-8ba56ff5.safetensors"
+sha256_prefix = "8ba56ff5"
+format = "safetensors"
+model_family = "resnet"
+
+[artifacts."resnext101_64x4d-173b62eb"]
+filename = "resnext101_64x4d-173b62eb.safetensors"
+sha256_prefix = "173b62eb"
+format = "safetensors"
+model_family = "resnet"
+
+[artifacts."resnext50_32x4d-1a0047aa"]
+filename = "resnext50_32x4d-1a0047aa.safetensors"
+sha256_prefix = "1a0047aa"
+format = "safetensors"
+model_family = "resnet"
+
+[artifacts."resnext50_32x4d-7cdf4587"]
+filename = "resnext50_32x4d-7cdf4587.safetensors"
+sha256_prefix = "7cdf4587"
+format = "safetensors"
+model_family = "resnet"
+
+[artifacts."s3d-d76dad2f"]
+filename = "s3d-d76dad2f.safetensors"
+sha256_prefix = "d76dad2f"
+format = "safetensors"
+model_family = "video.s3d"
+
+[artifacts."shufflenetv2_x0.5-f707e7126e"]
+filename = "shufflenetv2_x0.5-f707e7126e.safetensors"
+sha256_prefix = "f707e7126e"
+format = "safetensors"
+model_family = "shufflenetv2"
+
+[artifacts."shufflenetv2_x1-5666bf0f80"]
+filename = "shufflenetv2_x1-5666bf0f80.safetensors"
+sha256_prefix = "5666bf0f80"
+format = "safetensors"
+model_family = "shufflenetv2"
+
+[artifacts."shufflenetv2_x1_5-3c479a10"]
+filename = "shufflenetv2_x1_5-3c479a10.safetensors"
+sha256_prefix = "3c479a10"
+format = "safetensors"
+model_family = "shufflenetv2"
+
+[artifacts."shufflenetv2_x2_0-8be3c8ee"]
+filename = "shufflenetv2_x2_0-8be3c8ee.safetensors"
+sha256_prefix = "8be3c8ee"
+format = "safetensors"
+model_family = "shufflenetv2"
+
+[artifacts."squeezenet1_0-b66bff10"]
+filename = "squeezenet1_0-b66bff10.safetensors"
+sha256_prefix = "b66bff10"
+format = "safetensors"
+model_family = "squeezenet"
+
+[artifacts."squeezenet1_1-b8a52dc0"]
+filename = "squeezenet1_1-b8a52dc0.safetensors"
+sha256_prefix = "b8a52dc0"
+format = "safetensors"
+model_family = "squeezenet"
+
+[artifacts."swin3d_b_1k-24f7c7c6"]
+filename = "swin3d_b_1k-24f7c7c6.safetensors"
+sha256_prefix = "24f7c7c6"
+format = "safetensors"
+model_family = "video.swin_transformer"
+
+[artifacts."swin3d_b_22k-7c6ae6fa"]
+filename = "swin3d_b_22k-7c6ae6fa.safetensors"
+sha256_prefix = "7c6ae6fa"
+format = "safetensors"
+model_family = "video.swin_transformer"
+
+[artifacts."swin3d_s-da41c237"]
+filename = "swin3d_s-da41c237.safetensors"
+sha256_prefix = "da41c237"
+format = "safetensors"
+model_family = "video.swin_transformer"
+
+[artifacts."swin3d_t-7615ae03"]
+filename = "swin3d_t-7615ae03.safetensors"
+sha256_prefix = "7615ae03"
+format = "safetensors"
+model_family = "video.swin_transformer"
+
+[artifacts."swin_b-68c6b09e"]
+filename = "swin_b-68c6b09e.safetensors"
+sha256_prefix = "68c6b09e"
+format = "safetensors"
+model_family = "swin_transformer"
+
+[artifacts."swin_s-5e29d889"]
+filename = "swin_s-5e29d889.safetensors"
+sha256_prefix = "5e29d889"
+format = "safetensors"
+model_family = "swin_transformer"
+
+[artifacts."swin_t-704ceda3"]
+filename = "swin_t-704ceda3.safetensors"
+sha256_prefix = "704ceda3"
+format = "safetensors"
+model_family = "swin_transformer"
+
+[artifacts."swin_v2_b-781e5279"]
+filename = "swin_v2_b-781e5279.safetensors"
+sha256_prefix = "781e5279"
+format = "safetensors"
+model_family = "swin_transformer"
+
+[artifacts."swin_v2_s-637d8ceb"]
+filename = "swin_v2_s-637d8ceb.safetensors"
+sha256_prefix = "637d8ceb"
+format = "safetensors"
+model_family = "swin_transformer"
+
+[artifacts."swin_v2_t-b137f0e2"]
+filename = "swin_v2_t-b137f0e2.safetensors"
+sha256_prefix = "b137f0e2"
+format = "safetensors"
+model_family = "swin_transformer"
+
+[artifacts."vgg11-8a719046"]
+filename = "vgg11-8a719046.safetensors"
+sha256_prefix = "8a719046"
+format = "safetensors"
+model_family = "vgg"
+
+[artifacts."vgg11_bn-6002323d"]
+filename = "vgg11_bn-6002323d.safetensors"
+sha256_prefix = "6002323d"
+format = "safetensors"
+model_family = "vgg"
+
+[artifacts."vgg13-19584684"]
+filename = "vgg13-19584684.safetensors"
+sha256_prefix = "19584684"
+format = "safetensors"
+model_family = "vgg"
+
+[artifacts."vgg13_bn-abd245e5"]
+filename = "vgg13_bn-abd245e5.safetensors"
+sha256_prefix = "abd245e5"
+format = "safetensors"
+model_family = "vgg"
+
+[artifacts."vgg16-397923af"]
+filename = "vgg16-397923af.safetensors"
+sha256_prefix = "397923af"
+format = "safetensors"
+model_family = "vgg"
+
+[artifacts."vgg16_bn-6c64b313"]
+filename = "vgg16_bn-6c64b313.safetensors"
+sha256_prefix = "6c64b313"
+format = "safetensors"
+model_family = "vgg"
+
+[artifacts."vgg16_features-amdegroot-88682ab5"]
+filename = "vgg16_features-amdegroot-88682ab5.safetensors"
+sha256_prefix = "88682ab5"
+format = "safetensors"
+model_family = "vgg"
+
+[artifacts."vgg19-dcbb9e9d"]
+filename = "vgg19-dcbb9e9d.safetensors"
+sha256_prefix = "dcbb9e9d"
+format = "safetensors"
+model_family = "vgg"
+
+[artifacts."vgg19_bn-c79401a0"]
+filename = "vgg19_bn-c79401a0.safetensors"
+sha256_prefix = "c79401a0"
+format = "safetensors"
+model_family = "vgg"
+
+[artifacts."vit_b_16-c867db91"]
+filename = "vit_b_16-c867db91.safetensors"
+sha256_prefix = "c867db91"
+format = "safetensors"
+model_family = "vision_transformer"
+
+[artifacts."vit_b_16_lc_swag-4e70ced5"]
+filename = "vit_b_16_lc_swag-4e70ced5.safetensors"
+sha256_prefix = "4e70ced5"
+format = "safetensors"
+model_family = "vision_transformer"
+
+[artifacts."vit_b_16_swag-9ac1b537"]
+filename = "vit_b_16_swag-9ac1b537.safetensors"
+sha256_prefix = "9ac1b537"
+format = "safetensors"
+model_family = "vision_transformer"
+
+[artifacts."vit_b_32-d86f8d99"]
+filename = "vit_b_32-d86f8d99.safetensors"
+sha256_prefix = "d86f8d99"
+format = "safetensors"
+model_family = "vision_transformer"
+
+[artifacts."vit_h_14_lc_swag-c1eb923e"]
+filename = "vit_h_14_lc_swag-c1eb923e.safetensors"
+sha256_prefix = "c1eb923e"
+format = "safetensors"
+model_family = "vision_transformer"
+
+[artifacts."vit_h_14_swag-80465313"]
+filename = "vit_h_14_swag-80465313.safetensors"
+sha256_prefix = "80465313"
+format = "safetensors"
+model_family = "vision_transformer"
+
+[artifacts."vit_l_16-852ce7e3"]
+filename = "vit_l_16-852ce7e3.safetensors"
+sha256_prefix = "852ce7e3"
+format = "safetensors"
+model_family = "vision_transformer"
+
+[artifacts."vit_l_16_lc_swag-4d563306"]
+filename = "vit_l_16_lc_swag-4d563306.safetensors"
+sha256_prefix = "4d563306"
+format = "safetensors"
+model_family = "vision_transformer"
+
+[artifacts."vit_l_16_swag-4f3808c9"]
+filename = "vit_l_16_swag-4f3808c9.safetensors"
+sha256_prefix = "4f3808c9"
+format = "safetensors"
+model_family = "vision_transformer"
+
+[artifacts."vit_l_32-c7638314"]
+filename = "vit_l_32-c7638314.safetensors"
+sha256_prefix = "c7638314"
+format = "safetensors"
+model_family = "vision_transformer"
+
+[artifacts."wide_resnet101_2-32ee1156"]
+filename = "wide_resnet101_2-32ee1156.safetensors"
+sha256_prefix = "32ee1156"
+format = "safetensors"
+model_family = "resnet"
+
+[artifacts."wide_resnet101_2-d733dc28"]
+filename = "wide_resnet101_2-d733dc28.safetensors"
+sha256_prefix = "d733dc28"
+format = "safetensors"
+model_family = "resnet"
+
+[artifacts."wide_resnet50_2-95faca4d"]
+filename = "wide_resnet50_2-95faca4d.safetensors"
+sha256_prefix = "95faca4d"
+format = "safetensors"
+model_family = "resnet"
+
+[artifacts."wide_resnet50_2-9ba9bcbe"]
+filename = "wide_resnet50_2-9ba9bcbe.safetensors"
+sha256_prefix = "9ba9bcbe"
+format = "safetensors"
+model_family = "resnet"

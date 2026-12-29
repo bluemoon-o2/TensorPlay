@@ -122,7 +122,7 @@ _COMMON_META = {
 
 class SqueezeNet1_0_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/squeezenet1_0-b66bff10.pth",
+        url="vision://squeezenet1_0-b66bff10",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -143,7 +143,7 @@ class SqueezeNet1_0_Weights(WeightsEnum):
 
 class SqueezeNet1_1_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/squeezenet1_1-b8a52dc0.pth",
+        url="vision://squeezenet1_1-b8a52dc0",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,

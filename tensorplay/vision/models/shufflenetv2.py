@@ -190,7 +190,7 @@ _COMMON_META = {
 
 class ShuffleNet_V2_X0_5_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/shufflenetv2_x0.5-f707e7126e.pth",
+        url="vision://shufflenetv2_x0.5-f707e7126e",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -211,7 +211,7 @@ class ShuffleNet_V2_X0_5_Weights(WeightsEnum):
 
 class ShuffleNet_V2_X1_0_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/shufflenetv2_x1-5666bf0f80.pth",
+        url="vision://shufflenetv2_x1-5666bf0f80",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -232,7 +232,7 @@ class ShuffleNet_V2_X1_0_Weights(WeightsEnum):
 
 class ShuffleNet_V2_X1_5_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/shufflenetv2_x1_5-3c479a10.pth",
+        url="vision://shufflenetv2_x1_5-3c479a10",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -256,7 +256,7 @@ class ShuffleNet_V2_X1_5_Weights(WeightsEnum):
 
 class ShuffleNet_V2_X2_0_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/shufflenetv2_x2_0-8be3c8ee.pth",
+        url="vision://shufflenetv2_x2_0-8be3c8ee",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,

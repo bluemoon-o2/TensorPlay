@@ -296,7 +296,7 @@ _COMMON_META = {
 
 class MobileNet_V3_Large_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/mobilenet_v3_large-8738ca79.pth",
+        url="vision://mobilenet_v3_large-8738ca79",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -313,7 +313,7 @@ class MobileNet_V3_Large_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/mobilenet_v3_large-5c1a4163.pth",
+        url="vision://mobilenet_v3_large-5c1a4163",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -338,7 +338,7 @@ class MobileNet_V3_Large_Weights(WeightsEnum):
 
 class MobileNet_V3_Small_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/mobilenet_v3_small-047dcff4.pth",
+        url="vision://mobilenet_v3_small-047dcff4",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,

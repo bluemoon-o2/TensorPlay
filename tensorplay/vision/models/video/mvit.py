@@ -583,7 +583,7 @@ def _mvit(
 
 class MViT_V1_B_Weights(WeightsEnum):
     KINETICS400_V1 = Weights(
-        url="https://download.pytorch.org/models/mvit_v1_b-dbeb1030.pth",
+        url="vision://mvit_v1_b-dbeb1030",
         transforms=partial(
             VideoClassification,
             crop_size=(224, 224),
@@ -615,7 +615,7 @@ class MViT_V1_B_Weights(WeightsEnum):
 
 class MViT_V2_S_Weights(WeightsEnum):
     KINETICS400_V1 = Weights(
-        url="https://download.pytorch.org/models/mvit_v2_s-ae3be167.pth",
+        url="vision://mvit_v2_s-ae3be167",
         transforms=partial(
             VideoClassification,
             crop_size=(224, 224),

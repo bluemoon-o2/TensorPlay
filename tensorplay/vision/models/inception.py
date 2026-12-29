@@ -397,7 +397,7 @@ class BasicConv2d(nn.Module):
 
 class Inception_V3_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/inception_v3_google-0cc3c7bd.pth",
+        url="vision://inception_v3_google-0cc3c7bd",
         transforms=partial(ImageClassification, crop_size=299, resize_size=342),
         meta={
             "num_params": 27161264,

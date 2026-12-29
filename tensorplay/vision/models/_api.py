@@ -7,12 +7,20 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import partial
 from inspect import signature
+from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable, get_args, Optional, TypeVar, Union
 
+import tensorplay
 from tensorplay import nn
 
 from .._internally_replaced_utils import load_state_dict_from_url
+from ._manifest import (
+    VISION_URI_SCHEME,
+    VisionWeightArtifact,
+    get_weight_artifact,
+    resolve_weight_uri,
+)
 
 
 __all__ = ["WeightsEnum", "Weights", "get_model", "get_model_builder", "get_model_weights", "get_weight", "list_models"]
@@ -38,6 +46,16 @@ class Weights:
     url: str
     transforms: Callable
     meta: dict[str, Any]
+
+    @property
+    def artifact_id(self) -> str | None:
+        if self.url.startswith(VISION_URI_SCHEME):
+            return self.url[len(VISION_URI_SCHEME) :]
+        return None
+
+    @property
+    def resolved_url(self) -> str:
+        return resolve_weight_uri(self.url)
 
     def __eq__(self, other: Any) -> bool:
         # We need this custom implementation for correct deep-copy and deserialization behavior.
@@ -87,14 +105,28 @@ class WeightsEnum(Enum):
         return obj
 
     def get_state_dict(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        return load_state_dict_from_url(self.url, *args, **kwargs)
+        resolved = self.url
+        if resolved.startswith("file://"):
+            local_path = Path(resolved[len("file://") :])
+            return tensorplay.load(str(local_path), weights_only=kwargs.get("weights_only", True))
+        return load_state_dict_from_url(resolved, *args, **kwargs)
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}.{self._name_}"
 
     @property
-    def url(self):
+    def url(self) -> str:
+        return resolve_weight_uri(self.value.url)
+
+    @property
+    def artifact_uri(self) -> str:
         return self.value.url
+
+    @property
+    def artifact(self) -> VisionWeightArtifact | None:
+        if self.value.url.startswith(VISION_URI_SCHEME):
+            return get_weight_artifact(self.value.url)
+        return None
 
     @property
     def transforms(self):

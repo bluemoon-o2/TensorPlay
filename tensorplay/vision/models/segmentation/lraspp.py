@@ -89,7 +89,7 @@ def _lraspp_mobilenetv3(backbone: MobileNetV3, num_classes: int) -> LRASPP:
 
 class LRASPP_MobileNet_V3_Large_Weights(WeightsEnum):
     COCO_WITH_VOC_LABELS_V1 = Weights(
-        url="https://download.pytorch.org/models/lraspp_mobilenet_v3_large-d234d4ea.pth",
+        url="vision://lraspp_mobilenet_v3_large-d234d4ea",
         transforms=partial(SemanticSegmentation, resize_size=520),
         meta={
             "num_params": 3221538,
@@ -118,7 +118,7 @@ def lraspp_mobilenet_v3_large(
     weights: Optional[LRASPP_MobileNet_V3_Large_Weights] = None,
     progress: bool = True,
     num_classes: Optional[int] = None,
-    weights_backbone: Optional[MobileNet_V3_Large_Weights] = MobileNet_V3_Large_Weights.IMAGENET1K_V1,
+    weights_backbone: Optional[MobileNet_V3_Large_Weights] = None,
     **kwargs: Any,
 ) -> LRASPP:
     """Lite R-ASPP Network model with a MobileNetV3-Large backbone from

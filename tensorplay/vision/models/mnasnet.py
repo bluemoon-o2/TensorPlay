@@ -219,7 +219,7 @@ _COMMON_META = {
 
 class MNASNet0_5_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/mnasnet0.5_top1_67.823-3ffadce67e.pth",
+        url="vision://mnasnet0.5_top1_67.823-3ffadce67e",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -240,7 +240,7 @@ class MNASNet0_5_Weights(WeightsEnum):
 
 class MNASNet0_75_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/mnasnet0_75-7090bc5f.pth",
+        url="vision://mnasnet0_75-7090bc5f",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -264,7 +264,7 @@ class MNASNet0_75_Weights(WeightsEnum):
 
 class MNASNet1_0_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/mnasnet1.0_top1_73.512-f206786ef8.pth",
+        url="vision://mnasnet1.0_top1_73.512-f206786ef8",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -285,7 +285,7 @@ class MNASNet1_0_Weights(WeightsEnum):
 
 class MNASNet1_3_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/mnasnet1_3-a4c69d6f.pth",
+        url="vision://mnasnet1_3-a4c69d6f",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,

@@ -349,7 +349,7 @@ _COMMON_SWAG_META = {
 
 class ViT_B_16_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/vit_b_16-c867db91.pth",
+        url="vision://vit_b_16-c867db91",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -370,7 +370,7 @@ class ViT_B_16_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_SWAG_E2E_V1 = Weights(
-        url="https://download.pytorch.org/models/vit_b_16_swag-9ac1b537.pth",
+        url="vision://vit_b_16_swag-9ac1b537",
         transforms=partial(
             ImageClassification,
             crop_size=384,
@@ -396,7 +396,7 @@ class ViT_B_16_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_SWAG_LINEAR_V1 = Weights(
-        url="https://download.pytorch.org/models/vit_b_16_lc_swag-4e70ced5.pth",
+        url="vision://vit_b_16_lc_swag-4e70ced5",
         transforms=partial(
             ImageClassification,
             crop_size=224,
@@ -426,7 +426,7 @@ class ViT_B_16_Weights(WeightsEnum):
 
 class ViT_B_32_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/vit_b_32-d86f8d99.pth",
+        url="vision://vit_b_32-d86f8d99",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -451,7 +451,7 @@ class ViT_B_32_Weights(WeightsEnum):
 
 class ViT_L_16_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/vit_l_16-852ce7e3.pth",
+        url="vision://vit_l_16-852ce7e3",
         transforms=partial(ImageClassification, crop_size=224, resize_size=242),
         meta={
             **_COMMON_META,
@@ -473,7 +473,7 @@ class ViT_L_16_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_SWAG_E2E_V1 = Weights(
-        url="https://download.pytorch.org/models/vit_l_16_swag-4f3808c9.pth",
+        url="vision://vit_l_16_swag-4f3808c9",
         transforms=partial(
             ImageClassification,
             crop_size=512,
@@ -499,7 +499,7 @@ class ViT_L_16_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_SWAG_LINEAR_V1 = Weights(
-        url="https://download.pytorch.org/models/vit_l_16_lc_swag-4d563306.pth",
+        url="vision://vit_l_16_lc_swag-4d563306",
         transforms=partial(
             ImageClassification,
             crop_size=224,
@@ -529,7 +529,7 @@ class ViT_L_16_Weights(WeightsEnum):
 
 class ViT_L_32_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/vit_l_32-c7638314.pth",
+        url="vision://vit_l_32-c7638314",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -554,7 +554,7 @@ class ViT_L_32_Weights(WeightsEnum):
 
 class ViT_H_14_Weights(WeightsEnum):
     IMAGENET1K_SWAG_E2E_V1 = Weights(
-        url="https://download.pytorch.org/models/vit_h_14_swag-80465313.pth",
+        url="vision://vit_h_14_swag-80465313",
         transforms=partial(
             ImageClassification,
             crop_size=518,
@@ -580,7 +580,7 @@ class ViT_H_14_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_SWAG_LINEAR_V1 = Weights(
-        url="https://download.pytorch.org/models/vit_h_14_lc_swag-c1eb923e.pth",
+        url="vision://vit_h_14_lc_swag-c1eb923e",
         transforms=partial(
             ImageClassification,
             crop_size=224,

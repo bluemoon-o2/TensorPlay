@@ -186,3 +186,37 @@ def test_graph_runtime_export_play_and_onnx():
         assert saved_play.exists()
         assert saved_play.stat().st_size > 0
     rt.close()
+
+
+def test_graph_runtime_cuda_accelerator_graph_and_sleep_wake():
+    if not tp.cuda.is_available():
+        return
+    tower = Conv3dVisionTower(
+        in_channels=3,
+        hidden_size=32,
+        patch_size=8,
+        temporal_patch_size=2,
+        num_heads=4,
+        depth=1,
+        spatial_merge_size=2,
+        out_dim=48,
+    )
+    runner = VisionTowerRunner(
+        tower,
+        config=GraphRuntimeConfig(
+            backend="eager",
+            device="cuda",
+            use_accelerator_graph=True,
+        ),
+    )
+    vid = tp.randn(1, 3, 4, 32, 32, device="cuda")
+    y1 = runner.encode(vid)
+    y2 = runner.encode(vid)
+    assert tp.allclose(y1, y2, atol=1e-5)
+    assert runner.runtime.stats.graph_replays >= 1
+
+    assert runner.sleep(offload_weights=True) > 0
+    runner.wake()
+    y3 = runner.encode(vid)
+    assert tp.allclose(y1, y3, atol=1e-5)
+    runner.close()

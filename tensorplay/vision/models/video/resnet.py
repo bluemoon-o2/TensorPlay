@@ -314,7 +314,7 @@ _COMMON_META = {
 
 class R3D_18_Weights(WeightsEnum):
     KINETICS400_V1 = Weights(
-        url="https://download.pytorch.org/models/r3d_18-b3b3357e.pth",
+        url="vision://r3d_18-b3b3357e",
         transforms=partial(VideoClassification, crop_size=(112, 112), resize_size=(128, 171)),
         meta={
             **_COMMON_META,
@@ -334,7 +334,7 @@ class R3D_18_Weights(WeightsEnum):
 
 class MC3_18_Weights(WeightsEnum):
     KINETICS400_V1 = Weights(
-        url="https://download.pytorch.org/models/mc3_18-a90a0ba3.pth",
+        url="vision://mc3_18-a90a0ba3",
         transforms=partial(VideoClassification, crop_size=(112, 112), resize_size=(128, 171)),
         meta={
             **_COMMON_META,
@@ -354,7 +354,7 @@ class MC3_18_Weights(WeightsEnum):
 
 class R2Plus1D_18_Weights(WeightsEnum):
     KINETICS400_V1 = Weights(
-        url="https://download.pytorch.org/models/r2plus1d_18-91a641e6.pth",
+        url="vision://r2plus1d_18-91a641e6",
         transforms=partial(VideoClassification, crop_size=(112, 112), resize_size=(128, 171)),
         meta={
             **_COMMON_META,

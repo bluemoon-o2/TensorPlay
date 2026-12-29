@@ -772,7 +772,7 @@ def _maxvit(
 class MaxVit_T_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
         # URL empty until official release
-        url="https://download.pytorch.org/models/maxvit_t-bc5ab103.pth",
+        url="vision://maxvit_t-bc5ab103",
         transforms=partial(
             ImageClassification, crop_size=224, resize_size=224, interpolation=InterpolationMode.BICUBIC
         ),

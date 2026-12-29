@@ -540,7 +540,7 @@ class Raft_Large_Weights(WeightsEnum):
     """
 
     C_T_V1 = Weights(
-        url="https://download.pytorch.org/models/raft_large_C_T_V1-22a6c225.pth",
+        url="vision://raft_large_C_T_V1-22a6c225",
         transforms=OpticalFlow,
         meta={
             **_COMMON_META,
@@ -558,7 +558,7 @@ class Raft_Large_Weights(WeightsEnum):
     )
 
     C_T_V2 = Weights(
-        url="https://download.pytorch.org/models/raft_large_C_T_V2-1bb1363a.pth",
+        url="vision://raft_large_C_T_V2-1bb1363a",
         transforms=OpticalFlow,
         meta={
             **_COMMON_META,
@@ -576,7 +576,7 @@ class Raft_Large_Weights(WeightsEnum):
     )
 
     C_T_SKHT_V1 = Weights(
-        url="https://download.pytorch.org/models/raft_large_C_T_SKHT_V1-0b8c9e55.pth",
+        url="vision://raft_large_C_T_SKHT_V1-0b8c9e55",
         transforms=OpticalFlow,
         meta={
             **_COMMON_META,
@@ -597,7 +597,7 @@ class Raft_Large_Weights(WeightsEnum):
     )
 
     C_T_SKHT_V2 = Weights(
-        url="https://download.pytorch.org/models/raft_large_C_T_SKHT_V2-ff5fadd5.pth",
+        url="vision://raft_large_C_T_SKHT_V2-ff5fadd5",
         transforms=OpticalFlow,
         meta={
             **_COMMON_META,
@@ -619,7 +619,7 @@ class Raft_Large_Weights(WeightsEnum):
     )
 
     C_T_SKHT_K_V1 = Weights(
-        url="https://download.pytorch.org/models/raft_large_C_T_SKHT_K_V1-4a6a5039.pth",
+        url="vision://raft_large_C_T_SKHT_K_V1-4a6a5039",
         transforms=OpticalFlow,
         meta={
             **_COMMON_META,
@@ -639,7 +639,7 @@ class Raft_Large_Weights(WeightsEnum):
     )
 
     C_T_SKHT_K_V2 = Weights(
-        url="https://download.pytorch.org/models/raft_large_C_T_SKHT_K_V2-b5c70766.pth",
+        url="vision://raft_large_C_T_SKHT_K_V2-b5c70766",
         transforms=OpticalFlow,
         meta={
             **_COMMON_META,
@@ -676,7 +676,7 @@ class Raft_Small_Weights(WeightsEnum):
     """
 
     C_T_V1 = Weights(
-        url="https://download.pytorch.org/models/raft_small_C_T_V1-ad48884c.pth",
+        url="vision://raft_small_C_T_V1-ad48884c",
         transforms=OpticalFlow,
         meta={
             **_COMMON_META,
@@ -693,7 +693,7 @@ class Raft_Small_Weights(WeightsEnum):
         },
     )
     C_T_V2 = Weights(
-        url="https://download.pytorch.org/models/raft_small_C_T_V2-01064c6d.pth",
+        url="vision://raft_small_C_T_V2-01064c6d",
         transforms=OpticalFlow,
         meta={
             **_COMMON_META,

@@ -264,7 +264,7 @@ class BasicConv2d(nn.Module):
 
 class GoogLeNet_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/googlenet-1378be20.pth",
+        url="vision://googlenet-1378be20",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             "num_params": 6624904,

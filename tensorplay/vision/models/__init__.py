@@ -35,3 +35,13 @@ from ._api import (
     Weights,
     WeightsEnum,
 )
+from ._manifest import (
+    VISION_URI_SCHEME,
+    VisionWeightArtifact,
+    clear_manifest_cache,
+    get_weight_artifact,
+    list_weight_artifacts,
+    load_vision_manifest,
+    resolve_weight_uri,
+)
+from ._serve import serve_model, serve_vision_tower

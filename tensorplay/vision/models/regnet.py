@@ -416,7 +416,7 @@ _COMMON_SWAG_META = {
 
 class RegNet_Y_400MF_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_400mf-c65dace8.pth",
+        url="vision://regnet_y_400mf-c65dace8",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -433,7 +433,7 @@ class RegNet_Y_400MF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_400mf-e6988f5f.pth",
+        url="vision://regnet_y_400mf-e6988f5f",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -458,7 +458,7 @@ class RegNet_Y_400MF_Weights(WeightsEnum):
 
 class RegNet_Y_800MF_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_800mf-1b27b58c.pth",
+        url="vision://regnet_y_800mf-1b27b58c",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -475,7 +475,7 @@ class RegNet_Y_800MF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_800mf-58fc7688.pth",
+        url="vision://regnet_y_800mf-58fc7688",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -500,7 +500,7 @@ class RegNet_Y_800MF_Weights(WeightsEnum):
 
 class RegNet_Y_1_6GF_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_1_6gf-b11a554e.pth",
+        url="vision://regnet_y_1_6gf-b11a554e",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -517,7 +517,7 @@ class RegNet_Y_1_6GF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_1_6gf-0d7bc02a.pth",
+        url="vision://regnet_y_1_6gf-0d7bc02a",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -542,7 +542,7 @@ class RegNet_Y_1_6GF_Weights(WeightsEnum):
 
 class RegNet_Y_3_2GF_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_3_2gf-b5a9779c.pth",
+        url="vision://regnet_y_3_2gf-b5a9779c",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -559,7 +559,7 @@ class RegNet_Y_3_2GF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_3_2gf-9180c971.pth",
+        url="vision://regnet_y_3_2gf-9180c971",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -584,7 +584,7 @@ class RegNet_Y_3_2GF_Weights(WeightsEnum):
 
 class RegNet_Y_8GF_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_8gf-d0d0e4a8.pth",
+        url="vision://regnet_y_8gf-d0d0e4a8",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -601,7 +601,7 @@ class RegNet_Y_8GF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_8gf-dc2b1b54.pth",
+        url="vision://regnet_y_8gf-dc2b1b54",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -626,7 +626,7 @@ class RegNet_Y_8GF_Weights(WeightsEnum):
 
 class RegNet_Y_16GF_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_16gf-9e6ed7dd.pth",
+        url="vision://regnet_y_16gf-9e6ed7dd",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -643,7 +643,7 @@ class RegNet_Y_16GF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_16gf-3e4a00f9.pth",
+        url="vision://regnet_y_16gf-3e4a00f9",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -664,7 +664,7 @@ class RegNet_Y_16GF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_SWAG_E2E_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_16gf_swag-43afe44d.pth",
+        url="vision://regnet_y_16gf_swag-43afe44d",
         transforms=partial(
             ImageClassification, crop_size=384, resize_size=384, interpolation=InterpolationMode.BICUBIC
         ),
@@ -686,7 +686,7 @@ class RegNet_Y_16GF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_SWAG_LINEAR_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_16gf_lc_swag-f3ec0043.pth",
+        url="vision://regnet_y_16gf_lc_swag-f3ec0043",
         transforms=partial(
             ImageClassification, crop_size=224, resize_size=224, interpolation=InterpolationMode.BICUBIC
         ),
@@ -712,7 +712,7 @@ class RegNet_Y_16GF_Weights(WeightsEnum):
 
 class RegNet_Y_32GF_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_32gf-4dee3f7a.pth",
+        url="vision://regnet_y_32gf-4dee3f7a",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -729,7 +729,7 @@ class RegNet_Y_32GF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_32gf-8db6d4b5.pth",
+        url="vision://regnet_y_32gf-8db6d4b5",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -750,7 +750,7 @@ class RegNet_Y_32GF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_SWAG_E2E_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_32gf_swag-04fdfa75.pth",
+        url="vision://regnet_y_32gf_swag-04fdfa75",
         transforms=partial(
             ImageClassification, crop_size=384, resize_size=384, interpolation=InterpolationMode.BICUBIC
         ),
@@ -772,7 +772,7 @@ class RegNet_Y_32GF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_SWAG_LINEAR_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_32gf_lc_swag-e1583746.pth",
+        url="vision://regnet_y_32gf_lc_swag-e1583746",
         transforms=partial(
             ImageClassification, crop_size=224, resize_size=224, interpolation=InterpolationMode.BICUBIC
         ),
@@ -798,7 +798,7 @@ class RegNet_Y_32GF_Weights(WeightsEnum):
 
 class RegNet_Y_128GF_Weights(WeightsEnum):
     IMAGENET1K_SWAG_E2E_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_128gf_swag-c8ce3e52.pth",
+        url="vision://regnet_y_128gf_swag-c8ce3e52",
         transforms=partial(
             ImageClassification, crop_size=384, resize_size=384, interpolation=InterpolationMode.BICUBIC
         ),
@@ -820,7 +820,7 @@ class RegNet_Y_128GF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_SWAG_LINEAR_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_y_128gf_lc_swag-cbe8ce12.pth",
+        url="vision://regnet_y_128gf_lc_swag-cbe8ce12",
         transforms=partial(
             ImageClassification, crop_size=224, resize_size=224, interpolation=InterpolationMode.BICUBIC
         ),
@@ -846,7 +846,7 @@ class RegNet_Y_128GF_Weights(WeightsEnum):
 
 class RegNet_X_400MF_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_x_400mf-adf1edd5.pth",
+        url="vision://regnet_x_400mf-adf1edd5",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -863,7 +863,7 @@ class RegNet_X_400MF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/regnet_x_400mf-62229a5f.pth",
+        url="vision://regnet_x_400mf-62229a5f",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -888,7 +888,7 @@ class RegNet_X_400MF_Weights(WeightsEnum):
 
 class RegNet_X_800MF_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_x_800mf-ad17e45c.pth",
+        url="vision://regnet_x_800mf-ad17e45c",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -905,7 +905,7 @@ class RegNet_X_800MF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/regnet_x_800mf-94a99ebd.pth",
+        url="vision://regnet_x_800mf-94a99ebd",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -930,7 +930,7 @@ class RegNet_X_800MF_Weights(WeightsEnum):
 
 class RegNet_X_1_6GF_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_x_1_6gf-e3633e7f.pth",
+        url="vision://regnet_x_1_6gf-e3633e7f",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -947,7 +947,7 @@ class RegNet_X_1_6GF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/regnet_x_1_6gf-a12f2b72.pth",
+        url="vision://regnet_x_1_6gf-a12f2b72",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -972,7 +972,7 @@ class RegNet_X_1_6GF_Weights(WeightsEnum):
 
 class RegNet_X_3_2GF_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_x_3_2gf-f342aeae.pth",
+        url="vision://regnet_x_3_2gf-f342aeae",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -989,7 +989,7 @@ class RegNet_X_3_2GF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/regnet_x_3_2gf-7071aa85.pth",
+        url="vision://regnet_x_3_2gf-7071aa85",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -1014,7 +1014,7 @@ class RegNet_X_3_2GF_Weights(WeightsEnum):
 
 class RegNet_X_8GF_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_x_8gf-03ceed89.pth",
+        url="vision://regnet_x_8gf-03ceed89",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -1031,7 +1031,7 @@ class RegNet_X_8GF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/regnet_x_8gf-2b70d774.pth",
+        url="vision://regnet_x_8gf-2b70d774",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -1056,7 +1056,7 @@ class RegNet_X_8GF_Weights(WeightsEnum):
 
 class RegNet_X_16GF_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_x_16gf-2007eb11.pth",
+        url="vision://regnet_x_16gf-2007eb11",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -1073,7 +1073,7 @@ class RegNet_X_16GF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/regnet_x_16gf-ba3796d7.pth",
+        url="vision://regnet_x_16gf-ba3796d7",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -1098,7 +1098,7 @@ class RegNet_X_16GF_Weights(WeightsEnum):
 
 class RegNet_X_32GF_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/regnet_x_32gf-9d47f8d0.pth",
+        url="vision://regnet_x_32gf-9d47f8d0",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -1115,7 +1115,7 @@ class RegNet_X_32GF_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/regnet_x_32gf-6eb8fdc6.pth",
+        url="vision://regnet_x_32gf-6eb8fdc6",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,

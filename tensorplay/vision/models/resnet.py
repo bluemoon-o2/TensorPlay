@@ -308,7 +308,7 @@ _COMMON_META = {
 
 class ResNet18_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/resnet18-f37072fd.pth",
+        url="vision://resnet18-f37072fd",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -329,7 +329,7 @@ class ResNet18_Weights(WeightsEnum):
 
 class ResNet34_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/resnet34-b627a593.pth",
+        url="vision://resnet34-b627a593",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -350,7 +350,7 @@ class ResNet34_Weights(WeightsEnum):
 
 class ResNet50_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/resnet50-0676ba61.pth",
+        url="vision://resnet50-0676ba61",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -367,7 +367,7 @@ class ResNet50_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/resnet50-11ad3fa6.pth",
+        url="vision://resnet50-11ad3fa6",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -391,7 +391,7 @@ class ResNet50_Weights(WeightsEnum):
 
 class ResNet101_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/resnet101-63fe2227.pth",
+        url="vision://resnet101-63fe2227",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -408,7 +408,7 @@ class ResNet101_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/resnet101-cd907fc2.pth",
+        url="vision://resnet101-cd907fc2",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -432,7 +432,7 @@ class ResNet101_Weights(WeightsEnum):
 
 class ResNet152_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/resnet152-394f9c45.pth",
+        url="vision://resnet152-394f9c45",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -449,7 +449,7 @@ class ResNet152_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/resnet152-f82ba261.pth",
+        url="vision://resnet152-f82ba261",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -473,7 +473,7 @@ class ResNet152_Weights(WeightsEnum):
 
 class ResNeXt50_32X4D_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/resnext50_32x4d-7cdf4587.pth",
+        url="vision://resnext50_32x4d-7cdf4587",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -490,7 +490,7 @@ class ResNeXt50_32X4D_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/resnext50_32x4d-1a0047aa.pth",
+        url="vision://resnext50_32x4d-1a0047aa",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -514,7 +514,7 @@ class ResNeXt50_32X4D_Weights(WeightsEnum):
 
 class ResNeXt101_32X8D_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/resnext101_32x8d-8ba56ff5.pth",
+        url="vision://resnext101_32x8d-8ba56ff5",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -531,7 +531,7 @@ class ResNeXt101_32X8D_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/resnext101_32x8d-110c445d.pth",
+        url="vision://resnext101_32x8d-110c445d",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -555,7 +555,7 @@ class ResNeXt101_32X8D_Weights(WeightsEnum):
 
 class ResNeXt101_64X4D_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/resnext101_64x4d-173b62eb.pth",
+        url="vision://resnext101_64x4d-173b62eb",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -579,7 +579,7 @@ class ResNeXt101_64X4D_Weights(WeightsEnum):
 
 class Wide_ResNet50_2_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/wide_resnet50_2-95faca4d.pth",
+        url="vision://wide_resnet50_2-95faca4d",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -596,7 +596,7 @@ class Wide_ResNet50_2_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/wide_resnet50_2-9ba9bcbe.pth",
+        url="vision://wide_resnet50_2-9ba9bcbe",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,
@@ -620,7 +620,7 @@ class Wide_ResNet50_2_Weights(WeightsEnum):
 
 class Wide_ResNet101_2_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/wide_resnet101_2-32ee1156.pth",
+        url="vision://wide_resnet101_2-32ee1156",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -637,7 +637,7 @@ class Wide_ResNet101_2_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/wide_resnet101_2-d733dc28.pth",
+        url="vision://wide_resnet101_2-d733dc28",
         transforms=partial(ImageClassification, crop_size=224, resize_size=232),
         meta={
             **_COMMON_META,

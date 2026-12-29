@@ -55,7 +55,7 @@ _COMMON_META = {
 
 class FCN_ResNet50_Weights(WeightsEnum):
     COCO_WITH_VOC_LABELS_V1 = Weights(
-        url="https://download.pytorch.org/models/fcn_resnet50_coco-1167a1af.pth",
+        url="vision://fcn_resnet50_coco-1167a1af",
         transforms=partial(SemanticSegmentation, resize_size=520),
         meta={
             **_COMMON_META,
@@ -75,7 +75,7 @@ class FCN_ResNet50_Weights(WeightsEnum):
 
 class FCN_ResNet101_Weights(WeightsEnum):
     COCO_WITH_VOC_LABELS_V1 = Weights(
-        url="https://download.pytorch.org/models/fcn_resnet101_coco-7ecb50ca.pth",
+        url="vision://fcn_resnet101_coco-7ecb50ca",
         transforms=partial(SemanticSegmentation, resize_size=520),
         meta={
             **_COMMON_META,
@@ -115,7 +115,7 @@ def fcn_resnet50(
     progress: bool = True,
     num_classes: Optional[int] = None,
     aux_loss: Optional[bool] = None,
-    weights_backbone: Optional[ResNet50_Weights] = ResNet50_Weights.IMAGENET1K_V1,
+    weights_backbone: Optional[ResNet50_Weights] = None,
     **kwargs: Any,
 ) -> FCN:
     """Fully-Convolutional Network model with a ResNet-50 backbone from
@@ -163,7 +163,7 @@ def fcn_resnet101(
     progress: bool = True,
     num_classes: Optional[int] = None,
     aux_loss: Optional[bool] = None,
-    weights_backbone: Optional[ResNet101_Weights] = ResNet101_Weights.IMAGENET1K_V1,
+    weights_backbone: Optional[ResNet101_Weights] = None,
     **kwargs: Any,
 ) -> FCN:
     """Fully-Convolutional Network model with a ResNet-101 backbone from

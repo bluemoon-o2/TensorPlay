@@ -115,7 +115,7 @@ _COMMON_META = {
 
 class VGG11_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/vgg11-8a719046.pth",
+        url="vision://vgg11-8a719046",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -135,7 +135,7 @@ class VGG11_Weights(WeightsEnum):
 
 class VGG11_BN_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/vgg11_bn-6002323d.pth",
+        url="vision://vgg11_bn-6002323d",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -155,7 +155,7 @@ class VGG11_BN_Weights(WeightsEnum):
 
 class VGG13_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/vgg13-19584684.pth",
+        url="vision://vgg13-19584684",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -175,7 +175,7 @@ class VGG13_Weights(WeightsEnum):
 
 class VGG13_BN_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/vgg13_bn-abd245e5.pth",
+        url="vision://vgg13_bn-abd245e5",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -195,7 +195,7 @@ class VGG13_BN_Weights(WeightsEnum):
 
 class VGG16_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/vgg16-397923af.pth",
+        url="vision://vgg16-397923af",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -211,7 +211,7 @@ class VGG16_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_FEATURES = Weights(
-        url="https://download.pytorch.org/models/vgg16_features-amdegroot-88682ab5.pth",
+        url="vision://vgg16_features-amdegroot-88682ab5",
         transforms=partial(
             ImageClassification,
             crop_size=224,
@@ -243,7 +243,7 @@ class VGG16_Weights(WeightsEnum):
 
 class VGG16_BN_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/vgg16_bn-6c64b313.pth",
+        url="vision://vgg16_bn-6c64b313",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -263,7 +263,7 @@ class VGG16_BN_Weights(WeightsEnum):
 
 class VGG19_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/vgg19-dcbb9e9d.pth",
+        url="vision://vgg19-dcbb9e9d",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -283,7 +283,7 @@ class VGG19_Weights(WeightsEnum):
 
 class VGG19_BN_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/vgg19_bn-c79401a0.pth",
+        url="vision://vgg19_bn-c79401a0",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,

@@ -437,7 +437,7 @@ _COMMON_META_V2 = {
 
 class EfficientNet_B0_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/efficientnet_b0_rwightman-7f5810bc.pth",
+        url="vision://efficientnet_b0_rwightman-7f5810bc",
         transforms=partial(
             ImageClassification, crop_size=224, resize_size=256, interpolation=InterpolationMode.BICUBIC
         ),
@@ -460,7 +460,7 @@ class EfficientNet_B0_Weights(WeightsEnum):
 
 class EfficientNet_B1_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/efficientnet_b1_rwightman-bac287d4.pth",
+        url="vision://efficientnet_b1_rwightman-bac287d4",
         transforms=partial(
             ImageClassification, crop_size=240, resize_size=256, interpolation=InterpolationMode.BICUBIC
         ),
@@ -479,7 +479,7 @@ class EfficientNet_B1_Weights(WeightsEnum):
         },
     )
     IMAGENET1K_V2 = Weights(
-        url="https://download.pytorch.org/models/efficientnet_b1-c27df63c.pth",
+        url="vision://efficientnet_b1-c27df63c",
         transforms=partial(
             ImageClassification, crop_size=240, resize_size=255, interpolation=InterpolationMode.BILINEAR
         ),
@@ -506,7 +506,7 @@ class EfficientNet_B1_Weights(WeightsEnum):
 
 class EfficientNet_B2_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/efficientnet_b2_rwightman-c35c1473.pth",
+        url="vision://efficientnet_b2_rwightman-c35c1473",
         transforms=partial(
             ImageClassification, crop_size=288, resize_size=288, interpolation=InterpolationMode.BICUBIC
         ),
@@ -529,7 +529,7 @@ class EfficientNet_B2_Weights(WeightsEnum):
 
 class EfficientNet_B3_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/efficientnet_b3_rwightman-b3899882.pth",
+        url="vision://efficientnet_b3_rwightman-b3899882",
         transforms=partial(
             ImageClassification, crop_size=300, resize_size=320, interpolation=InterpolationMode.BICUBIC
         ),
@@ -552,7 +552,7 @@ class EfficientNet_B3_Weights(WeightsEnum):
 
 class EfficientNet_B4_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/efficientnet_b4_rwightman-23ab8bcd.pth",
+        url="vision://efficientnet_b4_rwightman-23ab8bcd",
         transforms=partial(
             ImageClassification, crop_size=380, resize_size=384, interpolation=InterpolationMode.BICUBIC
         ),
@@ -575,7 +575,7 @@ class EfficientNet_B4_Weights(WeightsEnum):
 
 class EfficientNet_B5_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/efficientnet_b5_lukemelas-1a07897c.pth",
+        url="vision://efficientnet_b5_lukemelas-1a07897c",
         transforms=partial(
             ImageClassification, crop_size=456, resize_size=456, interpolation=InterpolationMode.BICUBIC
         ),
@@ -598,7 +598,7 @@ class EfficientNet_B5_Weights(WeightsEnum):
 
 class EfficientNet_B6_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/efficientnet_b6_lukemelas-24a108a5.pth",
+        url="vision://efficientnet_b6_lukemelas-24a108a5",
         transforms=partial(
             ImageClassification, crop_size=528, resize_size=528, interpolation=InterpolationMode.BICUBIC
         ),
@@ -621,7 +621,7 @@ class EfficientNet_B6_Weights(WeightsEnum):
 
 class EfficientNet_B7_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/efficientnet_b7_lukemelas-c5b4e57e.pth",
+        url="vision://efficientnet_b7_lukemelas-c5b4e57e",
         transforms=partial(
             ImageClassification, crop_size=600, resize_size=600, interpolation=InterpolationMode.BICUBIC
         ),
@@ -644,7 +644,7 @@ class EfficientNet_B7_Weights(WeightsEnum):
 
 class EfficientNet_V2_S_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/efficientnet_v2_s-dd5fe13b.pth",
+        url="vision://efficientnet_v2_s-dd5fe13b",
         transforms=partial(
             ImageClassification,
             crop_size=384,
@@ -674,7 +674,7 @@ class EfficientNet_V2_S_Weights(WeightsEnum):
 
 class EfficientNet_V2_M_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/efficientnet_v2_m-dc08266a.pth",
+        url="vision://efficientnet_v2_m-dc08266a",
         transforms=partial(
             ImageClassification,
             crop_size=480,
@@ -705,7 +705,7 @@ class EfficientNet_V2_M_Weights(WeightsEnum):
 class EfficientNet_V2_L_Weights(WeightsEnum):
     # This variant uses the published EfficientNetV2 configuration.
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/efficientnet_v2_l-59c71312.pth",
+        url="vision://efficientnet_v2_l-59c71312",
         transforms=partial(
             ImageClassification,
             crop_size=480,

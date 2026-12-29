@@ -262,7 +262,7 @@ _COMMON_META = {
 
 class DenseNet121_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/densenet121-a639ec97.pth",
+        url="vision://densenet121-a639ec97",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -282,7 +282,7 @@ class DenseNet121_Weights(WeightsEnum):
 
 class DenseNet161_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/densenet161-8d451a50.pth",
+        url="vision://densenet161-8d451a50",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -302,7 +302,7 @@ class DenseNet161_Weights(WeightsEnum):
 
 class DenseNet169_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/densenet169-b2777c0a.pth",
+        url="vision://densenet169-b2777c0a",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,
@@ -322,7 +322,7 @@ class DenseNet169_Weights(WeightsEnum):
 
 class DenseNet201_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/densenet201-c1103571.pth",
+        url="vision://densenet201-c1103571",
         transforms=partial(ImageClassification, crop_size=224),
         meta={
             **_COMMON_META,

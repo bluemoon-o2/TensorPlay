@@ -815,7 +815,7 @@ _COMMON_META = {
 
 class Swin_T_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/swin_t-704ceda3.pth",
+        url="vision://swin_t-704ceda3",
         transforms=partial(
             ImageClassification, crop_size=224, resize_size=232, interpolation=InterpolationMode.BICUBIC
         ),
@@ -839,7 +839,7 @@ class Swin_T_Weights(WeightsEnum):
 
 class Swin_S_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/swin_s-5e29d889.pth",
+        url="vision://swin_s-5e29d889",
         transforms=partial(
             ImageClassification, crop_size=224, resize_size=246, interpolation=InterpolationMode.BICUBIC
         ),
@@ -863,7 +863,7 @@ class Swin_S_Weights(WeightsEnum):
 
 class Swin_B_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/swin_b-68c6b09e.pth",
+        url="vision://swin_b-68c6b09e",
         transforms=partial(
             ImageClassification, crop_size=224, resize_size=238, interpolation=InterpolationMode.BICUBIC
         ),
@@ -887,7 +887,7 @@ class Swin_B_Weights(WeightsEnum):
 
 class Swin_V2_T_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/swin_v2_t-b137f0e2.pth",
+        url="vision://swin_v2_t-b137f0e2",
         transforms=partial(
             ImageClassification, crop_size=256, resize_size=260, interpolation=InterpolationMode.BICUBIC
         ),
@@ -911,7 +911,7 @@ class Swin_V2_T_Weights(WeightsEnum):
 
 class Swin_V2_S_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/swin_v2_s-637d8ceb.pth",
+        url="vision://swin_v2_s-637d8ceb",
         transforms=partial(
             ImageClassification, crop_size=256, resize_size=260, interpolation=InterpolationMode.BICUBIC
         ),
@@ -935,7 +935,7 @@ class Swin_V2_S_Weights(WeightsEnum):
 
 class Swin_V2_B_Weights(WeightsEnum):
     IMAGENET1K_V1 = Weights(
-        url="https://download.pytorch.org/models/swin_v2_b-781e5279.pth",
+        url="vision://swin_v2_b-781e5279",
         transforms=partial(
             ImageClassification, crop_size=256, resize_size=272, interpolation=InterpolationMode.BICUBIC
         ),

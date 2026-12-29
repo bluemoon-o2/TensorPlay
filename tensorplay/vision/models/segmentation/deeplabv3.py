@@ -121,7 +121,7 @@ _COMMON_META = {
 
 class DeepLabV3_ResNet50_Weights(WeightsEnum):
     COCO_WITH_VOC_LABELS_V1 = Weights(
-        url="https://download.pytorch.org/models/deeplabv3_resnet50_coco-cd0a2569.pth",
+        url="vision://deeplabv3_resnet50_coco-cd0a2569",
         transforms=partial(SemanticSegmentation, resize_size=520),
         meta={
             **_COMMON_META,
@@ -141,7 +141,7 @@ class DeepLabV3_ResNet50_Weights(WeightsEnum):
 
 class DeepLabV3_ResNet101_Weights(WeightsEnum):
     COCO_WITH_VOC_LABELS_V1 = Weights(
-        url="https://download.pytorch.org/models/deeplabv3_resnet101_coco-586e9e4e.pth",
+        url="vision://deeplabv3_resnet101_coco-586e9e4e",
         transforms=partial(SemanticSegmentation, resize_size=520),
         meta={
             **_COMMON_META,
@@ -161,7 +161,7 @@ class DeepLabV3_ResNet101_Weights(WeightsEnum):
 
 class DeepLabV3_MobileNet_V3_Large_Weights(WeightsEnum):
     COCO_WITH_VOC_LABELS_V1 = Weights(
-        url="https://download.pytorch.org/models/deeplabv3_mobilenet_v3_large-fc3c493d.pth",
+        url="vision://deeplabv3_mobilenet_v3_large-fc3c493d",
         transforms=partial(SemanticSegmentation, resize_size=520),
         meta={
             **_COMMON_META,
@@ -278,7 +278,7 @@ def deeplabv3_resnet50(
     progress: bool = True,
     num_classes: Optional[int] = None,
     aux_loss: Optional[bool] = None,
-    weights_backbone: Optional[ResNet50_Weights] = ResNet50_Weights.IMAGENET1K_V1,
+    weights_backbone: Optional[ResNet50_Weights] = None,
     **kwargs: Any,
 ) -> DeepLabV3:
     """DeepLabV3 model with a ResNet-50 backbone from
@@ -316,7 +316,7 @@ def deeplabv3_resnet101(
     progress: bool = True,
     num_classes: Optional[int] = None,
     aux_loss: Optional[bool] = None,
-    weights_backbone: Optional[ResNet101_Weights] = ResNet101_Weights.IMAGENET1K_V1,
+    weights_backbone: Optional[ResNet101_Weights] = None,
     **kwargs: Any,
 ) -> DeepLabV3:
     """DeepLabV3 model with a ResNet-101 backbone from
@@ -354,7 +354,7 @@ def deeplabv3_mobilenet_v3_large(
     progress: bool = True,
     num_classes: Optional[int] = None,
     aux_loss: Optional[bool] = None,
-    weights_backbone: Optional[MobileNet_V3_Large_Weights] = MobileNet_V3_Large_Weights.IMAGENET1K_V1,
+    weights_backbone: Optional[MobileNet_V3_Large_Weights] = None,
     **kwargs: Any,
 ) -> DeepLabV3:
     """DeepLabV3 model with a MobileNetV3-Large backbone from

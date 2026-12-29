@@ -483,7 +483,7 @@ _COMMON_META = {
 
 class Swin3D_T_Weights(WeightsEnum):
     KINETICS400_V1 = Weights(
-        url="https://download.pytorch.org/models/swin3d_t-7615ae03.pth",
+        url="vision://swin3d_t-7615ae03",
         transforms=partial(
             VideoClassification,
             crop_size=(224, 224),
@@ -514,7 +514,7 @@ class Swin3D_T_Weights(WeightsEnum):
 
 class Swin3D_S_Weights(WeightsEnum):
     KINETICS400_V1 = Weights(
-        url="https://download.pytorch.org/models/swin3d_s-da41c237.pth",
+        url="vision://swin3d_s-da41c237",
         transforms=partial(
             VideoClassification,
             crop_size=(224, 224),
@@ -545,7 +545,7 @@ class Swin3D_S_Weights(WeightsEnum):
 
 class Swin3D_B_Weights(WeightsEnum):
     KINETICS400_V1 = Weights(
-        url="https://download.pytorch.org/models/swin3d_b_1k-24f7c7c6.pth",
+        url="vision://swin3d_b_1k-24f7c7c6",
         transforms=partial(
             VideoClassification,
             crop_size=(224, 224),
@@ -572,7 +572,7 @@ class Swin3D_B_Weights(WeightsEnum):
         },
     )
     KINETICS400_IMAGENET22K_V1 = Weights(
-        url="https://download.pytorch.org/models/swin3d_b_22k-7c6ae6fa.pth",
+        url="vision://swin3d_b_22k-7c6ae6fa",
         transforms=partial(
             VideoClassification,
             crop_size=(224, 224),
