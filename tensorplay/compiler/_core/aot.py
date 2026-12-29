@@ -535,11 +535,19 @@ def partition_default(
     joint = joint_gm.graph
     fwd_nodes: List[Node] = []
     bwd_nodes: List[Node] = []
+    bwd_set: set[Node] = set()
     for node in joint.nodes:
         if node.op == "output":
             continue
-        if node.meta.get("is_backward"):
+        is_bwd = bool(node.meta.get("is_backward"))
+        if not is_bwd and _write_destination(node) is not None and any(
+            inp in bwd_set for inp in node.all_input_nodes
+        ):
+            is_bwd = True
+            node.meta["is_backward"] = True
+        if is_bwd:
             bwd_nodes.append(node)
+            bwd_set.add(node)
         else:
             fwd_nodes.append(node)
 
@@ -1368,11 +1376,19 @@ def partition_min_cut(
 
     fwd_nodes: List[Node] = []
     bwd_nodes: List[Node] = []
+    bwd_set: set[Node] = set()
     for node in joint.nodes:
         if node.op == "output":
             continue
-        if node.meta.get("is_backward"):
+        is_bwd = bool(node.meta.get("is_backward"))
+        if not is_bwd and _write_destination(node) is not None and any(
+            inp in bwd_set for inp in node.all_input_nodes
+        ):
+            is_bwd = True
+            node.meta["is_backward"] = True
+        if is_bwd:
             bwd_nodes.append(node)
+            bwd_set.add(node)
         else:
             fwd_nodes.append(node)
 

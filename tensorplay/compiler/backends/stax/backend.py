@@ -374,7 +374,7 @@ def _lower_stax_region(
             break
     from .graph_passes.post_grad import post_grad_passes
 
-    post_grad_passes(graph_module, not training, input_device)
+    post_grad_passes(graph_module, not training, input_device, dynamic_shapes=dynamic_shapes)
 
     if (
         bind_static_call and not training and not dynamic_shapes

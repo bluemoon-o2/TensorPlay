@@ -138,6 +138,31 @@ def _warn_complex_not_supported():
 
 # There are some types (CPU) which we accept as input but not as
 # output.
+def _effective_device(t: Any):
+    from tensorplay._higher_order_ops._hop_base import value_device
+
+    try:
+        dev = value_device(t)
+    except Exception:
+        dev = getattr(t, "fake_device", None) or getattr(t, "device", None)
+    if dev is not None and getattr(dev, "type", None) == "meta":
+        graph = getattr(V, "graph", None)
+        if graph is not None:
+            for cand in (
+                getattr(graph, "current_device", None),
+                *(getattr(graph, "devices", ()) or ()),
+            ):
+                if cand is not None and getattr(cand, "type", None) != "meta":
+                    return cand
+            if "cuda" in (getattr(graph, "device_types", None) or ()):
+                return tp.device("cuda")
+            for inp in (getattr(graph, "graph_inputs", None) or {}).values():
+                inp_dev = getattr(inp, "get_device", lambda: None)()
+                if inp_dev is not None and getattr(inp_dev, "type", None) != "meta":
+                    return inp_dev
+    return dev
+
+
 def unsupported_input_tensor(t: tp.Tensor, node=None):
     "Do not support reading or writing to this tensor"
     if t.is_complex():
@@ -151,13 +176,14 @@ def unsupported_input_tensor(t: tp.Tensor, node=None):
     if t.is_sparse:
         return True
 
-    if not is_triton_fp8_dtype_supported(t.dtype, t.device):
+    eff_dev = _effective_device(t)
+    if not is_triton_fp8_dtype_supported(t.dtype, eff_dev):
         from .codegen.triton_utils import (
             use_uint8_triton_storage_for_cuda_float8_e4m3fn,
         )
 
         if not use_uint8_triton_storage_for_cuda_float8_e4m3fn(
-            t.dtype, device=t.device
+            t.dtype, device=eff_dev
         ):
             return True
 
@@ -165,8 +191,10 @@ def unsupported_input_tensor(t: tp.Tensor, node=None):
         # movement, and dequant (convert out of fp8)
         if not node:
             return True
+        from tensorplay._ops import OpOverload
+
         return not (
-            isinstance(node.target, tp.ops.OpOverload)
+            isinstance(node.target, OpOverload)
             and node.target
             in (
                 tp_ops.view.dtype,
@@ -176,7 +204,7 @@ def unsupported_input_tensor(t: tp.Tensor, node=None):
                 tp_ops._scaled_mm_v2.default,
                 _CONVERT_ELEMENT_TYPE,
             )
-            or (isinstance(node.target, tp.ops.OpOverload) and is_view(node.target))
+            or (isinstance(node.target, OpOverload) and is_view(node.target))
         )
 
     if t.dtype == tp.float8_e8m0fnu:
@@ -185,7 +213,9 @@ def unsupported_input_tensor(t: tp.Tensor, node=None):
 
         # Allow bitcasts, views, memory movement, and supported conversions,
         # but not arithmetic.
-        if not isinstance(node.target, tp.ops.OpOverload):
+        from tensorplay._ops import OpOverload
+
+        if not isinstance(node.target, OpOverload):
             return True
         if node.target in (
             tp_ops.view.dtype,
@@ -214,9 +244,10 @@ def unsupported_output_tensor(t: tp.Tensor, node=None):
         return False
     if unsupported_input_tensor(t, node):
         return True
-    if not is_triton_fp8_dtype_supported(t.dtype, t.device):
+    eff_dev = _effective_device(t)
+    if not is_triton_fp8_dtype_supported(t.dtype, eff_dev):
         return True
-    return t.is_cpu and config.disable_cpp_codegen
+    return eff_dev is not None and eff_dev.type == "cpu" and config.disable_cpp_codegen
 
 
 def fallback_node_due_to_unsupported_type(node, allow_cpu_inputs=True):
@@ -257,6 +288,40 @@ def fallback_node_due_to_unsupported_type(node, allow_cpu_inputs=True):
                 return True
             if bool(getattr(meta, "is_sparse", False)):
                 return True
+            device = _effective_device(meta)
+            if (
+                dtype is not None
+                and device is not None
+                and not is_triton_fp8_dtype_supported(dtype, device)
+            ):
+                if is_output:
+                    return True
+                from .codegen.triton_utils import (
+                    use_uint8_triton_storage_for_cuda_float8_e4m3fn,
+                )
+
+                if not use_uint8_triton_storage_for_cuda_float8_e4m3fn(
+                    dtype, device=device
+                ):
+                    return True
+                from tensorplay._ops import OpOverload
+
+                if not (
+                    isinstance(node.target, OpOverload)
+                    and (
+                        node.target
+                        in (
+                            tp_ops.view.dtype,
+                            tp_ops.cat.default,
+                            tp_ops.clone.default,
+                            tp_ops._scaled_mm.default,
+                            tp_ops._scaled_mm_v2.default,
+                            _CONVERT_ELEMENT_TYPE,
+                        )
+                        or is_view(node.target)
+                    )
+                ):
+                    return True
 
         return False
 
@@ -451,45 +516,6 @@ def _record_symbolic_input_source(tensor, dim, expr, kind) -> None:
         return
 
     V.graph.symbolic_input_sources.setdefault(expr, (name, kind, int(dim)))
-
-
-def unsupported_input_tensor(t, node=None) -> bool:
-    """Whether a value cannot be read or written by a generated kernel.
-
-    A complex value has two parts per element that no kernel here addresses,
-    a meta value has no memory, and a sparse one has its elements somewhere
-    other than its positions.
-    """
-
-    # A stand-in is a value described rather than carried: it holds nothing
-    # itself, but what it describes is an ordinary value in memory, so a
-    # kernel can read and write it.  A value really on the meta device, which
-    # holds nothing and describes nothing, cannot be.
-    if t.is_meta and is_fake_tensor(t):
-        return bool(t.is_complex() or t.is_sparse)
-
-    return bool(t.is_complex() or t.is_meta or t.is_sparse)
-
-
-def unsupported_output_tensor(t, node=None) -> bool:
-    """Whether a value cannot be written by a generated kernel.
-
-    Reinterpreting the bits of a complex value as another type writes nothing
-    of the complex value itself, so that one is allowed.
-    """
-
-    if (
-        node is not None
-        and t.is_complex()
-        and target_name(node.target) == "view.dtype"
-    ):
-        return False
-    if unsupported_input_tensor(t, node):
-        return True
-    from tensorplay._higher_order_ops._hop_base import value_device
-
-    dev = value_device(t)
-    return dev.type == "cpu" and config.disable_cpp_codegen
 
 
 def _traced_value_dtype(value):
@@ -12398,8 +12424,10 @@ LOWERINGS["_jagged_to_padded_dense_forward.default"] = _fallback_jagged_to_padde
 LOWERINGS["_padded_dense_to_jagged_forward.default"] = _fallback_padded_dense_to_jagged
 
 _fallback_weight_int4pack = fallback_handler(tp_ops._weight_int4pack_mm_for_cpu.default)
+_fallback_weight_int4pack_cuda = fallback_handler(tp_ops._weight_int4pack_mm.default)
 _fallback_weight_int8pack = fallback_handler(tp_ops._weight_int8pack_mm.default)
 LOWERINGS["_weight_int4pack_mm_for_cpu.default"] = _fallback_weight_int4pack
+LOWERINGS["_weight_int4pack_mm.default"] = _fallback_weight_int4pack_cuda
 LOWERINGS["_weight_int8pack_mm.default"] = _fallback_weight_int8pack
 
 

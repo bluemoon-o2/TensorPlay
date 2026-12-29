@@ -975,6 +975,13 @@ def decompose_fp32_sdpa_joint(
     dev_type = str(getattr(input_device, "type", input_device or ""))
     if dev_type != "cuda":
         return 0
+    # Decomposing into explicit [B*H, L, D] reshapes freezes batch/seq extents.
+    if any(
+        n.op == "call_function"
+        and getattr(n.target, "_opname", None) == "sym_size"
+        for n in graph.nodes
+    ):
+        return 0
 
     mask_bwd_target = getattr(
         getattr(tp_ops, "_scaled_dot_product_attention_mask_backward", None),

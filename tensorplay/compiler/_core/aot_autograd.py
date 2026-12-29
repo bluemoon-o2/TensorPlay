@@ -508,8 +508,10 @@ def _trace_forward(
     if dynamic_shapes:
         tracer.mark_static_prefix(trace_primals, static_prefix)
         _mark_static_input_nodes(primal_nodes, static_prefix)
+    from tensorplay.graph.experimental.proxy_tensor import disable_autocast_cache
+
     trace_args = _reconstruct_trace_args(input_plan, trace_primals)
-    with tensorplay.random.fork_rng(devices=_trace_devices(flat_primals)):
+    with tensorplay.random.fork_rng(devices=_trace_devices(flat_primals)), disable_autocast_cache():
         with mode_type(tracer, decompositions):
             out = fn(*trace_args)
     flat_out, out_plan = flatten_output(out)
@@ -578,7 +580,9 @@ def _trace_joint(
         bwd_seed, bwd_base_offset = as_state((bwd_seed, bwd_base_offset))
         PhiloxStateTracker.record_state(fwd_seed, fwd_base_offset, "forward")
         PhiloxStateTracker.record_state(bwd_seed, bwd_base_offset, "backward")
-    with tensorplay.random.fork_rng(devices=_trace_devices(flat_primals)):
+    from tensorplay.graph.experimental.proxy_tensor import disable_autocast_cache
+
+    with tensorplay.random.fork_rng(devices=_trace_devices(flat_primals)), disable_autocast_cache():
         with mode_type(tracer, decompositions):
             with tensorplay.enable_grad():
                 out = fn(*trace_args)
@@ -1076,8 +1080,10 @@ def aot_function(
     # running twice at capture time, and the write then happens exactly once
     # per call, in the caller's own buffers.
     input_updates: list[tuple[int, int]] = []
+    bw_input_updates: list[tuple[int, int]] = []
     if not keep_inference_input_mutations:
         fw_module, input_updates = _detach_input_updates(fw_module)
+        bw_module, bw_input_updates = _detach_input_updates(bw_module)
     # The forward returns the program's results followed by what it keeps for
     # the backward; only the first are read by the caller.  The backward's
     # results go to the engine, which lays each gradient out for its leaf.
@@ -1364,6 +1370,11 @@ def aot_function(
                     except Exception:  # noqa: BLE001 - eager backward fallback
                         selected_bw = None
 
+                bw_written = (
+                    [inputs[argument] for argument, _ in bw_input_updates]
+                    if bw_input_updates
+                    else ()
+                )
                 if selected_bw is not None:
                     unchecked = getattr(
                         selected_bw, "_tensorplay_unchecked_boxed_call", None
@@ -1392,6 +1403,10 @@ def aot_function(
                         bw_out = bw_module(*inputs)
                 if not isinstance(bw_out, (tuple, list)):
                     bw_out = (bw_out,)
+                if bw_input_updates:
+                    for target, (_, position) in zip(bw_written, bw_input_updates):
+                        target.copy_(bw_out[position])
+                    bw_out = bw_out[: len(bw_out) - len(bw_input_updates)]
                 inputs = None
                 if grad_slot_identity:
                     out = tuple(bw_out)

@@ -3640,23 +3640,25 @@ def _trace_region(
 ) -> GraphModule:
     """Run one capture pass with the selected frontend."""
 
+    from tensorplay.graph.experimental.proxy_tensor import disable_autocast_cache
     from tensorplay.graph.frame_frontend import _active_graph_tracer
 
     tracer_token = _active_graph_tracer.set(tracer)
     try:
-        if frame_runtime is None:
+        with disable_autocast_cache():
+            if frame_runtime is None:
+                with tracer.proxy_mode:
+                    return tracer.trace(model, sample_inputs=samples)
             with tracer.proxy_mode:
-                return tracer.trace(model, sample_inputs=samples)
-        with tracer.proxy_mode:
-            with frame_runtime.active(model) as target:
-                graph_module = tracer.trace(target, sample_inputs=samples)
-        frame_runtime.finalize_graph(graph_module)
-        # The transformed callable is a freshly built function object.  The graph
-        # module's root stays the caller's model so attributes and serialization
-        # refer to the object the caller holds.
-        if graph_module.root is not model:
-            graph_module.root = model
-        return graph_module
+                with frame_runtime.active(model) as target:
+                    graph_module = tracer.trace(target, sample_inputs=samples)
+            frame_runtime.finalize_graph(graph_module)
+            # The transformed callable is a freshly built function object.  The graph
+            # module's root stays the caller's model so attributes and serialization
+            # refer to the object the caller holds.
+            if graph_module.root is not model:
+                graph_module.root = model
+            return graph_module
     finally:
         _active_graph_tracer.reset(tracer_token)
 
@@ -3838,8 +3840,9 @@ def _compile_region(
     # at runtime start from where the caller left the generator, not from
     # where the compiler's own sample pass stopped.
     import tensorplay
+    from tensorplay.graph.experimental.proxy_tensor import disable_autocast_cache
 
-    with _preserve_input_values(example_inputs, example_kwargs):
+    with _preserve_input_values(example_inputs, example_kwargs), disable_autocast_cache():
         with tensorplay.random.fork_rng(devices=devices):
             # Backend failures are compiler failures, not graph breaks.  In
             # particular, a Stax lowering error must not silently turn a requested

@@ -125,7 +125,16 @@ class _PathResolver:
         return os.path.getsize(final)
 
 
-def _gen_file_name(index: int, highest: int) -> str:
+def _gen_file_name(
+    index: int, highest: int, shard_index: int | None = None
+) -> str:
+    if shard_index is not None:
+        if highest > 1:
+            return (
+                f"model-rank{shard_index:05d}-{index:05d}-of-{highest:05d}"
+                f"{_SUFFIX}"
+            )
+        return f"model-rank{shard_index:05d}{_SUFFIX}"
     if highest > 1:
         return f"model-{index:05d}-of-{highest:05d}{_SUFFIX}"
     return f"model{_SUFFIX}"
@@ -169,11 +178,52 @@ class MegaStorageWriter(FileSystemWriter):
         self._written_names.clear()
         self._committed = False
 
+    def prepare_local_plan(self, plan: SavePlan) -> SavePlan:
+        if not isinstance(plan, SavePlan):
+            raise TypeError("plan must be a SavePlan")
+        if not self.resolver.remote:
+            Path(self.path).mkdir(parents=True, exist_ok=True)
+        if not self._use_collectives:
+            import tensorplay.distributed as dist
+
+            if dist.is_initialized() and dist.get_world_size() > 1:
+                plan = replace(plan, storage_data={"shard_index": self._rank})
+        return plan
+
+    def prepare_global_plan(self, plans: list[SavePlan]) -> list[SavePlan]:
+        if not isinstance(plans, list) or not all(
+            isinstance(plan, SavePlan) for plan in plans
+        ):
+            raise TypeError("plans must be a list of SavePlan objects")
+        if len(plans) <= 1:
+            return plans
+        return [
+            replace(
+                plan,
+                storage_data=(
+                    plan.storage_data
+                    if isinstance(plan.storage_data, dict)
+                    and "shard_index" in plan.storage_data
+                    else {"shard_index": rank_index}
+                ),
+            )
+            for rank_index, plan in enumerate(plans)
+        ]
+
     def write_data(
         self, plan: SavePlan, planner: SavePlanner
     ) -> Future[list[WriteResult]]:
         if not isinstance(plan, SavePlan):
             raise TypeError("plan must be a SavePlan")
+        if not plan.items:
+            future: Future[list[WriteResult]] = Future()
+            future.set_result([])
+            return future
+        shard_index: int | None = None
+        if isinstance(plan.storage_data, dict):
+            raw_shard = plan.storage_data.get("shard_index")
+            if raw_shard is not None:
+                shard_index = int(raw_shard)
         mapping = self.fqn_to_index_mapping
         buckets: dict[int, dict[str, Any]] = {}
         items_by_bucket: dict[int, list[Any]] = {}
@@ -193,7 +243,7 @@ class MegaStorageWriter(FileSystemWriter):
         highest = max(buckets, default=1)
         results: list[WriteResult] = []
         for index in sorted(buckets):
-            fname = _gen_file_name(index, highest)
+            fname = _gen_file_name(index, highest, shard_index)
             size = self.resolver.write_shard(fname, buckets[index])
             self._written_names.add(fname)
             for item in items_by_bucket[index]:
@@ -214,16 +264,24 @@ class MegaStorageWriter(FileSystemWriter):
     def finish(
         self, metadata: Metadata, results: list[list[WriteResult]]
     ) -> None:
+        storage_data: dict[MetadataIndex, _MegaStorageInfo] = {}
+        weight_map: dict[str, str] = {}
+        file_sizes: dict[str, int] = {}
+        for rank_results in results:
+            for result in rank_results:
+                storage_data[result.index] = result.storage_data
+                if isinstance(result.storage_data, _MegaStorageInfo):
+                    rel_path = result.storage_data.relative_path
+                    weight_map[result.index.fqn] = rel_path
+                    file_sizes.setdefault(rel_path, int(result.size_in_bytes))
+        total_size = sum(file_sizes.values())
+        self.weight_map = weight_map
+        self.total_size = total_size
         index_doc = {
-            "metadata": {"total_size": self.total_size},
-            "weight_map": self.weight_map,
+            "metadata": {"total_size": total_size},
+            "weight_map": weight_map,
         }
         self.resolver.put_bytes(_META_FN, json.dumps(index_doc, indent=2).encode())
-        storage_data: dict[MetadataIndex, _MegaStorageInfo] = {}
-        for rank_results in results:
-            storage_data.update(
-                {result.index: result.storage_data for result in rank_results}
-            )
         metadata.storage_data = storage_data
         metadata.storage_meta = metadata.storage_meta or StorageMeta()
         if metadata.storage_meta.checkpoint_id is None:

@@ -2123,6 +2123,212 @@ class GraphLowering(Interpreter):
                 return None
             sizes = (input_sizes[0], out_features)
             return [(sizes, contiguous_strides(sizes))]
+        if name in (
+            "_scaled_dot_product_attention_with_lse.default",
+            "_scaled_dot_product_flash_attention_for_cpu.default",
+        ):
+            outputs = val if isinstance(val, (list, tuple)) else (val,)
+            tensor_outputs = [v for v in outputs if _is_tensor(v)]
+            if len(tensor_outputs) != 2 or not all(
+                v.is_contiguous() for v in tensor_outputs
+            ):
+                return None
+            if len(realized_args) < 3 or not all(
+                isinstance(arg, IRNode) for arg in realized_args[:3]
+            ):
+                return None
+            q_sizes = tuple(realized_args[0].get_size())
+            v_sizes = tuple(realized_args[2].get_size())
+            if len(q_sizes) < 3 or len(v_sizes) < 3:
+                return None
+            out_sizes = (*q_sizes[:-1], v_sizes[-1])
+            lse_sizes = q_sizes[:-1]
+            if len(out_sizes) != len(tensor_outputs[0].shape) or len(
+                lse_sizes
+            ) != len(tensor_outputs[1].shape):
+                return None
+            return [
+                (out_sizes, contiguous_strides(out_sizes)),
+                (lse_sizes, contiguous_strides(lse_sizes)),
+            ]
+        if name == "scaled_dot_product_attention.default":
+            if not _is_tensor(val) or not val.is_contiguous():
+                return None
+            if len(realized_args) < 3 or not all(
+                isinstance(arg, IRNode) for arg in realized_args[:3]
+            ):
+                return None
+            q_sizes = tuple(realized_args[0].get_size())
+            v_sizes = tuple(realized_args[2].get_size())
+            if len(q_sizes) < 3 or len(v_sizes) < 3:
+                return None
+            out_sizes = (*q_sizes[:-1], v_sizes[-1])
+            if len(out_sizes) != len(val.shape):
+                return None
+            return [(out_sizes, contiguous_strides(out_sizes))]
+        if name in (
+            "_scaled_dot_product_attention_backward_with_lse.default",
+            "scaled_dot_product_attention_backward.default",
+        ):
+            outputs = val if isinstance(val, (list, tuple)) else (val,)
+            tensor_outputs = [v for v in outputs if _is_tensor(v)]
+            if len(tensor_outputs) != 3 or not all(
+                v.is_contiguous() for v in tensor_outputs
+            ):
+                return None
+            if len(realized_args) < 4 or not all(
+                isinstance(arg, IRNode) for arg in realized_args[1:4]
+            ):
+                return None
+            q_sizes = tuple(realized_args[1].get_size())
+            k_sizes = tuple(realized_args[2].get_size())
+            v_sizes = tuple(realized_args[3].get_size())
+            layouts = [
+                (q_sizes, contiguous_strides(q_sizes)),
+                (k_sizes, contiguous_strides(k_sizes)),
+                (v_sizes, contiguous_strides(v_sizes)),
+            ]
+            if any(
+                len(sz) != len(tv.shape)
+                for (sz, _), tv in zip(layouts, tensor_outputs)
+            ):
+                return None
+            return layouts
+        if name == "_extern.rms_norm":
+            outputs = val if isinstance(val, (list, tuple)) else (val,)
+            tensor_outputs = [v for v in outputs if _is_tensor(v)]
+            if len(tensor_outputs) != 2 or not all(
+                v.is_contiguous() for v in tensor_outputs
+            ):
+                return None
+            if not realized_args or not isinstance(realized_args[0], IRNode):
+                return None
+            x_sizes = tuple(realized_args[0].get_size())
+            if not x_sizes:
+                return None
+            rows = sympy.S.One
+            for extent in x_sizes[:-1]:
+                rows = rows * extent
+            rstd_sizes = (rows,) + (1,) * (len(x_sizes) - 1)
+            if len(x_sizes) != len(tensor_outputs[0].shape) or len(
+                rstd_sizes
+            ) != len(tensor_outputs[1].shape):
+                return None
+            return [
+                (x_sizes, contiguous_strides(x_sizes)),
+                (rstd_sizes, contiguous_strides(rstd_sizes)),
+            ]
+        if name == "_extern.add_rms_norm":
+            outputs = val if isinstance(val, (list, tuple)) else (val,)
+            tensor_outputs = [v for v in outputs if _is_tensor(v)]
+            if len(tensor_outputs) != 3 or not all(
+                v.is_contiguous() for v in tensor_outputs
+            ):
+                return None
+            if not realized_args or not isinstance(realized_args[0], IRNode):
+                return None
+            a_sizes = tuple(realized_args[0].get_size())
+            if not a_sizes:
+                return None
+            rstd_sizes = (*a_sizes[:-1], 1)
+            if (
+                len(a_sizes) != len(tensor_outputs[0].shape)
+                or len(a_sizes) != len(tensor_outputs[1].shape)
+                or len(rstd_sizes) != len(tensor_outputs[2].shape)
+            ):
+                return None
+            a_strides = contiguous_strides(a_sizes)
+            return [
+                (a_sizes, a_strides),
+                (a_sizes, a_strides),
+                (rstd_sizes, contiguous_strides(rstd_sizes)),
+            ]
+        if name in ("_extern.rms_norm_backward", "_extern.add_rms_norm_backward"):
+            outputs = val if isinstance(val, (list, tuple)) else (val,)
+            tensor_outputs = [v for v in outputs if _is_tensor(v)]
+            if len(tensor_outputs) != 2 or not all(
+                v.is_contiguous() for v in tensor_outputs
+            ):
+                return None
+            x_idx = 1 if name == "_extern.rms_norm_backward" else 2
+            w_idx = 2 if name == "_extern.rms_norm_backward" else 3
+            if (
+                len(realized_args) <= w_idx
+                or not isinstance(realized_args[x_idx], IRNode)
+                or not isinstance(realized_args[w_idx], IRNode)
+            ):
+                return None
+            x_sizes = tuple(realized_args[x_idx].get_size())
+            w_sizes = tuple(realized_args[w_idx].get_size())
+            if len(x_sizes) != len(tensor_outputs[0].shape) or len(
+                w_sizes
+            ) != len(tensor_outputs[1].shape):
+                return None
+            return [
+                (x_sizes, contiguous_strides(x_sizes)),
+                (w_sizes, contiguous_strides(w_sizes)),
+            ]
+        if name == "_fused_rms_norm.default":
+            outputs = val if isinstance(val, (list, tuple)) else (val,)
+            tensor_outputs = [v for v in outputs if _is_tensor(v)]
+            if len(tensor_outputs) != 2 or not all(
+                v.is_contiguous() for v in tensor_outputs
+            ):
+                return None
+            if len(realized_args) < 2 or not isinstance(realized_args[0], IRNode):
+                return None
+            x_sizes = tuple(realized_args[0].get_size())
+            norm_shape = realized_args[1]
+            k = len(norm_shape) if isinstance(norm_shape, (list, tuple)) else 1
+            rstd_sizes = (*x_sizes[:-k], *(1,) * k) if k > 0 else x_sizes
+            if len(x_sizes) != len(tensor_outputs[0].shape) or len(
+                rstd_sizes
+            ) != len(tensor_outputs[1].shape):
+                return None
+            return [
+                (x_sizes, contiguous_strides(x_sizes)),
+                (rstd_sizes, contiguous_strides(rstd_sizes)),
+            ]
+        if name == "_fused_rms_norm_backward.default":
+            outputs = val if isinstance(val, (list, tuple)) else (val,)
+            tensor_outputs = [v for v in outputs if _is_tensor(v)]
+            if not tensor_outputs or not all(
+                v.is_contiguous() for v in tensor_outputs
+            ):
+                return None
+            if len(realized_args) < 5 or not isinstance(realized_args[1], IRNode):
+                return None
+            x_sizes = tuple(realized_args[1].get_size())
+            w_node = realized_args[4]
+            layouts = [(x_sizes, contiguous_strides(x_sizes))]
+            if len(tensor_outputs) >= 2 and isinstance(w_node, IRNode):
+                w_sizes = tuple(w_node.get_size())
+                layouts.append((w_sizes, contiguous_strides(w_sizes)))
+            if len(layouts) != len(tensor_outputs):
+                return None
+            if any(
+                len(sz) != len(tv.shape) for (sz, _), tv in zip(layouts, tensor_outputs)
+            ):
+                return None
+            return layouts
+        if name in (
+            "_weight_int4pack_mm.default",
+            "_weight_int4pack_mm_for_cpu.default",
+        ):
+            if not _is_tensor(val) or not val.is_contiguous():
+                return None
+            if (
+                len(realized_args) < 4
+                or not isinstance(realized_args[0], IRNode)
+                or not isinstance(realized_args[3], IRNode)
+            ):
+                return None
+            x_sizes = tuple(realized_args[0].get_size())
+            scales_sizes = tuple(realized_args[3].get_size())
+            if len(x_sizes) != 2 or len(scales_sizes) < 2 or len(val.shape) != 2:
+                return None
+            out_sizes = (x_sizes[0], scales_sizes[1])
+            return [(out_sizes, contiguous_strides(out_sizes))]
         return None
 
     @staticmethod

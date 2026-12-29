@@ -429,3 +429,77 @@ def test_two_mapped_buckets_collapse_onto_one_shard(tmp_path):
     restored = {"weight": tp.zeros(2, 3), "bias": tp.zeros(2)}
     with pytest.raises(CheckpointException):
         load_checkpoint(tmp_path, restored)
+
+
+# --- multi-rank sharding and index merge -----------------------------------
+
+
+def test_shard_index_produces_rank_scoped_file_names():
+    assert mega_storage._gen_file_name(1, 1, shard_index=0) == "model-rank00000.mega"
+    assert mega_storage._gen_file_name(1, 1, shard_index=3) == "model-rank00003.mega"
+    assert (
+        mega_storage._gen_file_name(2, 4, shard_index=1)
+        == "model-rank00001-00002-of-00004.mega"
+    )
+
+
+def _multi_rank_mega_worker(rank: int, world_size: int, port: int, ckpt_dir: str) -> None:
+    import tensorplay.distributed as dist
+    from tensorplay.distributed.device_mesh import init_device_mesh
+    from tensorplay.distributed.tensor import DTensor, Shard
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group("gloo", rank=rank, world_size=world_size)
+    try:
+        mesh = init_device_mesh("cpu", (world_size,))
+        full = tp.arange(16, dtype=tp.float32).reshape(4, 4)
+        local = full[rank * 2 : (rank + 1) * 2].clone()
+        sharded = DTensor.from_local(local, mesh, [Shard(0)])
+        rank_key = f"rank_{rank}_bias"
+        state = {"weight": sharded, rank_key: tp.tensor([float(rank + 1), float(rank + 2)])}
+        save(state, storage_writer=MegaStorageWriter(ckpt_dir))
+        dist.barrier()
+
+        loaded_sharded = DTensor.from_local(tp.zeros_like(local), mesh, [Shard(0)])
+        loaded = {"weight": loaded_sharded, rank_key: tp.zeros(2)}
+        load(loaded, storage_reader=MegaStorageReader(ckpt_dir))
+        assert (loaded["weight"].to_local() - local).abs().max().item() == 0.0
+        assert (loaded[rank_key] - state[rank_key]).abs().max().item() == 0.0
+    finally:
+        dist.destroy_process_group()
+
+
+def test_multi_rank_mega_storage_roundtrip_and_index_merge(tmp_path):
+    import multiprocessing as mp
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    ckpt_dir = tmp_path / "dist_mega"
+    ctx = mp.get_context("spawn")
+    procs = [
+        ctx.Process(
+            target=_multi_rank_mega_worker,
+            args=(rank, 2, port, str(ckpt_dir)),
+        )
+        for rank in range(2)
+    ]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(timeout=60)
+    assert [proc.exitcode for proc in procs] == [0, 0]
+
+    assert (ckpt_dir / "model-rank00000.mega").is_file()
+    assert (ckpt_dir / "model-rank00001.mega").is_file()
+    index = json.loads((ckpt_dir / "model.mega.index.json").read_text())
+    assert index["weight_map"]["rank_0_bias"] == "model-rank00000.mega"
+    assert index["weight_map"]["rank_1_bias"] == "model-rank00001.mega"
+    assert "weight" in index["weight_map"]
+    expected_total = (ckpt_dir / "model-rank00000.mega").stat().st_size + (
+        ckpt_dir / "model-rank00001.mega"
+    ).stat().st_size
+    assert index["metadata"]["total_size"] == expected_total

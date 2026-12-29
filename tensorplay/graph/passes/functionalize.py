@@ -141,6 +141,7 @@ class _Functionalizer:
         self.inputs: list[Node] = []
         self.list_views: set[Node] = set()
         self.processing: Node | None = None
+        self.last_write_is_backward: dict[Node, bool] = {}
 
     # -- value access -------------------------------------------------------
 
@@ -221,6 +222,9 @@ class _Functionalizer:
             i -= 1
         self.base_value[base] = child
         self.version[base] += 1
+        self.last_write_is_backward[base] = bool(
+            self.processing is not None and self.processing.meta.get("is_backward")
+        )
 
     def inverse(self, step: _Step, parent: Any, child: Any) -> Any:
         ops = _ops()
@@ -534,7 +538,12 @@ class _Functionalizer:
         ops = _ops()
         for old in self.inputs:
             if self.version.get(old, 0) and _is_tensor(old.meta.get("val")):
-                self.emit(ops.copy_.default, (self.env[old], self.base_value[old]))
+                src = self.base_value[old]
+                copy_node = self.emit(ops.copy_.default, (self.env[old], src))
+                if self.last_write_is_backward.get(old) or (
+                    isinstance(src, Node) and src.meta.get("is_backward")
+                ):
+                    copy_node.meta["is_backward"] = True
         self.graph.output(outputs)
 
 

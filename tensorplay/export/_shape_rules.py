@@ -156,7 +156,13 @@ def operation(kind: str, target: Any) -> str | None:
     if not module.startswith(_OWN_MODULES) and not qualname.startswith(
         ("Tensor.", "TensorBase.")
     ):
-        return None
+        if not module:
+            import tensorplay as tp
+
+            if getattr(tp._C, name, None) is not target:
+                return None
+        else:
+            return None
     if module.startswith("tensorplay.nn.functional") and f"nn.{name}" in _RULES:
         return f"nn.{name}"
     return name
@@ -1400,9 +1406,52 @@ def _glu(env: Sizes, input: Shaped, dim: Any = -1) -> Any:
 # -- attention ----------------------------------------------------------------------
 
 
+@rule("_fused_rms_norm")
+def _fused_rms_norm(
+    env: Sizes, input: Shaped, normalized_shape: Any, *args: Any, **kwargs: Any
+) -> Any:
+    dims = normalized_shape if isinstance(normalized_shape, (tuple, list)) else (normalized_shape,)
+    k = len(dims)
+    rstd = (*input.extents[:-k], *(1,) * k) if k > 0 else input.extents
+    return [input.extents, rstd]
+
+
+@rule("native_layer_norm")
+def _native_layer_norm(
+    env: Sizes, input: Shaped, normalized_shape: Any, *args: Any, **kwargs: Any
+) -> Any:
+    dims = normalized_shape if isinstance(normalized_shape, (tuple, list)) else (normalized_shape,)
+    k = len(dims)
+    stat = (*input.extents[:-k], *(1,) * k) if k > 0 else input.extents
+    return [input.extents, stat, stat]
+
+
+@rule("native_group_norm")
+def _native_group_norm(
+    env: Sizes,
+    input: Shaped,
+    weight: Any = None,
+    bias: Any = None,
+    N: Any = None,
+    C: Any = None,
+    HxW: Any = None,
+    group: Any = None,
+    eps: Any = 1e-5,
+) -> Any:
+    stat = (input.extents[0], _extent(group))
+    return [input.extents, stat, stat]
+
+
 @rule("nn.scaled_dot_product_attention", "scaled_dot_product_attention")
 def _attention(env: Sizes, query: Shaped, key: Shaped, value: Shaped, *args: Any, **kwargs: Any) -> Any:
     return (*query.extents[:-1], value.extents[-1])
+
+
+@rule("_scaled_dot_product_attention_with_lse", "_scaled_dot_product_flash_attention_for_cpu")
+def _attention_with_lse(
+    env: Sizes, query: Shaped, key: Shaped, value: Shaped, *args: Any, **kwargs: Any
+) -> Any:
+    return [(*query.extents[:-1], value.extents[-1]), query.extents[:-1]]
 
 
 _ATTENTION_OPTIONS = (

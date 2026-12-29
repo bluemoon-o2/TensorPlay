@@ -1135,8 +1135,9 @@ def tuned_scaled_mm(
         bias_real = realize_inputs(bias)
         input_nodes = [mat_a, mat_b, scale_a_real, scale_b_real, bias_real]
     kernel_inputs = MMKernelInputs(
-        [mat_a, mat_b, scale_a_real, scale_b_real, bias] if bias else
-        [mat_a, mat_b, scale_a_real, scale_b_real],
+        input_nodes,
+        mat1_idx=0,
+        mat2_idx=1,
         out_dtype=out_dtype,
     )
 

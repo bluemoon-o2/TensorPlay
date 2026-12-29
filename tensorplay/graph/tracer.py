@@ -369,7 +369,11 @@ class Tracer:
                 except ImportError:
                     value = _run()
                 else:
-                    with no_grad():
+                    from tensorplay.graph.experimental.proxy_tensor import (
+                        disable_autocast_cache,
+                    )
+
+                    with no_grad(), disable_autocast_cache():
                         value = _run()
             finally:
                 _utils._executing_sample.reset(sample_token)

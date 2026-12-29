@@ -2698,7 +2698,9 @@ def fuse_paired_index_put_accumulate(graph: Graph) -> bool:
     return changed
 
 
-def post_grad_passes(gm, is_inference: bool, input_device=None) -> None:
+def post_grad_passes(
+    gm, is_inference: bool, input_device=None, *, dynamic_shapes: bool = False
+) -> None:
     """Rewrite a graph whose operations are settled and functional.
 
     Run once on the forward graph and once on the backward graph.  Every step
@@ -2756,8 +2758,10 @@ def post_grad_passes(gm, is_inference: bool, input_device=None) -> None:
         remove_assert_ops(graph)
         # Canonicalize 2D and contiguous N-D×2D matmuls/linears to mm/addmm so
         # downstream addmm epilogue fusions and direct extern_kernels.mm fire.
-        canonicalize_linear_to_mm(graph)
-        canonicalize_matmul_to_mm(graph)
+        # Under dynamic shapes these passes must not bake static sample reshapes.
+        if not dynamic_shapes:
+            canonicalize_linear_to_mm(graph)
+            canonicalize_matmul_to_mm(graph)
         # The product's add is pointwise; the fusion wants to see it as one.
         for patterns in pass_patterns:
             patterns.apply(graph)
@@ -2775,7 +2779,8 @@ def post_grad_passes(gm, is_inference: bool, input_device=None) -> None:
             fuse_cross_entropy_joint(graph, _region_input_device)
             decompose_fp32_sdpa_joint(graph, _region_input_device)
         # Fold remaining 3D+ residual/gradient adds into cuBLAS addmm epilogue.
-        fuse_nd_addmm(graph)
+        if not dynamic_shapes:
+            fuse_nd_addmm(graph)
         # One name for one shape change: readers behind the fusions and the
         # serialized form both want reshape, not view.
         view_to_reshape(graph)

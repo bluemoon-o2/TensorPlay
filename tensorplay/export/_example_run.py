@@ -318,6 +318,7 @@ class ExampleRun:
 
     def _execute(self, node: Node, args: Any, kwargs: Any) -> Any:
         from ..graph import _utils
+        from ..graph.experimental.proxy_tensor import disable_autocast_cache
 
         try:
             from ..autograd.grad_mode import no_grad
@@ -325,7 +326,7 @@ class ExampleRun:
             no_grad = contextlib.nullcontext
         token = _utils._executing_sample.set(True)
         try:
-            with no_grad():
+            with no_grad(), disable_autocast_cache():
                 if node.op == "call_function":
                     return node.target(*args, **kwargs)
                 return getattr(args[0], node.target)(*args[1:], **kwargs)
