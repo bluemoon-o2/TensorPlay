@@ -3,6 +3,7 @@
 """Unit tests for CPU depthwise Conv2d SIMD fast path and strided CPU SDPA."""
 
 import math
+import numpy as np
 import pytest
 import tensorplay as tp
 import tensorplay.nn.functional as F
@@ -163,5 +164,45 @@ def test_tensor_method_optional_overload_dispatch():
     assert tp.allclose(x.clamp(lo, hi), tp.tensor([-1.0, -0.5, 0.5, 2.0]))
     assert abs(x.sum().item() - 1.0) < 1e-6
     assert abs(x.reshape(2, 2).sum(dim=-1, keepdim=True)[0, 0].item() - (-2.5)) < 1e-6
+
+
+def test_cpu_exp_f32_avx2_and_special_values():
+    xs = tp.linspace(-20.0, 20.0, 4099, dtype=tp.float32)
+    got = tp.exp(xs)
+    ref = np.exp(xs.numpy())
+    np.testing.assert_allclose(got.numpy(), ref, rtol=1e-6, atol=1e-6)
+
+    special = tp.tensor(
+        [-float("inf"), -120.0, -95.0, -87.34, -0.0, 0.0, 1.0, 88.37, 100.0, float("inf"), float("nan")],
+        dtype=tp.float32,
+    )
+    out = tp.exp(special)
+    vals = out.numpy()
+    assert vals[0] == 0.0 and vals[1] == 0.0
+    assert abs(vals[2] - math.exp(-95.0)) <= 1e-44
+    assert abs(vals[4] - 1.0) < 1e-6 and abs(vals[5] - 1.0) < 1e-6
+    assert math.isinf(vals[8]) and vals[8] > 0
+    assert math.isinf(vals[9]) and vals[9] > 0
+    assert math.isnan(vals[10])
+
+
+def test_cpu_batch_parallel_matmul_and_bmm_transposed():
+    tp.manual_seed(7)
+    q = tp.randn(2, 4, 128, 32, dtype=tp.float32)
+    k = tp.randn(2, 4, 128, 32, dtype=tp.float32)
+    v = tp.randn(2, 4, 128, 32, dtype=tp.float32)
+    s = tp.matmul(q, k.transpose(-2, -1))
+    s_ref = np.matmul(q.numpy(), np.swapaxes(k.numpy(), -2, -1))
+    np.testing.assert_allclose(s.numpy(), s_ref, rtol=1e-4, atol=1e-4)
+
+    o = tp.matmul(s, v)
+    o_ref = np.matmul(s_ref, v.numpy())
+    np.testing.assert_allclose(o.numpy(), o_ref, rtol=1e-4, atol=1e-4)
+
+    b1 = q.reshape(8, 128, 32)
+    b2 = k.reshape(8, 128, 32).transpose(-2, -1)
+    bo = tp.bmm(b1, b2)
+    np.testing.assert_allclose(bo.numpy(), s_ref.reshape(8, 128, 128), rtol=1e-4, atol=1e-4)
+
 
 

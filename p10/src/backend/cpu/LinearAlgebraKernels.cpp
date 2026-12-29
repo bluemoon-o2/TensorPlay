@@ -85,30 +85,10 @@ static MklAmdKernelWorkaround g_mkl_amd_workaround;
 
 #ifdef USE_MKL
 namespace {
-// For small batched GEMMs (<= 4 Mi MACs total), MKL's multi-threaded batch
-// path wakes a full OpenMP team whose barrier spin and narrow-output false
-// sharing can add >300 us and starve peer ranks on multi-process CPU runs.
-// Pinning MKL locally to 1 thread avoids the spin stall while leaving larger
-// batched GEMMs fully multi-threaded.
-struct SmallBatchMklGuard {
+struct MklLocalOneThreadGuard {
     int prev = 0;
-    bool active = false;
-    SmallBatchMklGuard(int64_t batch_size, int64_t M, int64_t N, int64_t K) {
-        constexpr double kMaxSingleThreadBatchMacs = 4194304.0;
-        const double total_macs = static_cast<double>(batch_size) *
-                                  static_cast<double>(M) *
-                                  static_cast<double>(N) *
-                                  static_cast<double>(K);
-        if (total_macs <= kMaxSingleThreadBatchMacs) {
-            prev = mkl_set_num_threads_local(1);
-            active = true;
-        }
-    }
-    ~SmallBatchMklGuard() {
-        if (active) {
-            mkl_set_num_threads_local(prev);
-        }
-    }
+    MklLocalOneThreadGuard() : prev(mkl_set_num_threads_local(1)) {}
+    ~MklLocalOneThreadGuard() { mkl_set_num_threads_local(prev); }
 };
 }  // namespace
 #endif
@@ -1700,7 +1680,61 @@ Tensor matmul_batched_2d(
                     }
                 };
 
-                SmallBatchMklGuard mkl_guard(batch_size, M, N, K);
+                // Parallelize across batch slices with single-threaded MKL per
+                // worker for moderate batched GEMMs (e.g. attention Q@K^T and
+                // P@V): avoids MKL's narrow-output intra-slice contention while
+                // scaling cleanly with OMP_NUM_THREADS and eliminating vector
+                // pointer-table heap allocations.
+                const double slice_macs = static_cast<double>(M) *
+                                          static_cast<double>(N) *
+                                          static_cast<double>(K);
+                const int64_t nthreads = parallel::get_num_threads();
+                if (batch_size >= 4 && slice_macs <= 1048576.0 &&
+                    nthreads > 1 && !parallel::in_parallel_region()) {
+                    const int64_t grain = std::max<int64_t>(1, batch_size / nthreads);
+                    parallel::parallel_for(0, batch_size, grain, [&](int64_t begin, int64_t end) {
+                        MklLocalOneThreadGuard guard;
+                        for (int64_t linear = begin; linear < end; ++linear) {
+                            int64_t a_off = 0, b_off = 0;
+                            if (nb == 1) {
+                                a_off = linear * sb_strides[0];
+                                b_off = linear * ob_strides[0];
+                            } else {
+                                int64_t rem = linear;
+                                for (int64_t d = nb - 1; d >= 0; --d) {
+                                    const int64_t sz = batch_shape[static_cast<size_t>(d)];
+                                    const int64_t idx = rem % sz;
+                                    rem /= sz;
+                                    a_off += idx * sb_strides[static_cast<size_t>(d)];
+                                    b_off += idx * ob_strides[static_cast<size_t>(d)];
+                                }
+                            }
+                            const T* a_slice = a_base + a_off;
+                            const T* b_slice = b_base + b_off;
+                            T* c_slice = c_base + linear * sc_batch;
+                            if constexpr (std::is_same_v<T, float>) {
+                                cblas_sgemm(CblasRowMajor, TA, TB, m_mkl, n_mkl, k_mkl,
+                                            1.0f, a_slice, lda_mkl, b_slice, ldb_mkl,
+                                            0.0f, c_slice, ldc_mkl);
+                            } else if constexpr (std::is_same_v<T, double>) {
+                                cblas_dgemm(CblasRowMajor, TA, TB, m_mkl, n_mkl, k_mkl,
+                                            1.0, a_slice, lda_mkl, b_slice, ldb_mkl,
+                                            0.0, c_slice, ldc_mkl);
+                            } else if constexpr (std::is_same_v<T, complex<float>>) {
+                                const complex<float> alpha_c(1.0f, 0.0f), beta_c(0.0f, 0.0f);
+                                cblas_cgemm(CblasRowMajor, TA, TB, m_mkl, n_mkl, k_mkl,
+                                            &alpha_c, a_slice, lda_mkl, b_slice, ldb_mkl,
+                                            &beta_c, c_slice, ldc_mkl);
+                            } else {
+                                const complex<double> alpha_z(1.0, 0.0), beta_z(0.0, 0.0);
+                                cblas_zgemm(CblasRowMajor, TA, TB, m_mkl, n_mkl, k_mkl,
+                                            &alpha_z, a_slice, lda_mkl, b_slice, ldb_mkl,
+                                            &beta_z, c_slice, ldc_mkl);
+                            }
+                        }
+                    });
+                    return true;
+                }
                 if constexpr (!is_cplx) {
                     std::vector<const T*> a_ptrs(static_cast<size_t>(batch_size));
                     std::vector<const T*> b_ptrs(static_cast<size_t>(batch_size));
@@ -2264,7 +2298,40 @@ void bgemm_batch(const Tensor& batch1, const Tensor& batch2, Tensor& result,
         const MKL_INT ldc_mkl = static_cast<MKL_INT>(sr[1]);
         const MKL_INT group_count = 1;
         const MKL_INT group_size = static_cast<MKL_INT>(B);
-        SmallBatchMklGuard mkl_guard(B, M, N, K);
+        const double slice_macs = static_cast<double>(M) *
+                                  static_cast<double>(N) *
+                                  static_cast<double>(K);
+        const int64_t nthreads = parallel::get_num_threads();
+        if (B >= 4 && slice_macs <= 1048576.0 &&
+            nthreads > 1 && !parallel::in_parallel_region()) {
+            const int64_t grain = std::max<int64_t>(1, B / nthreads);
+            parallel::parallel_for(0, B, grain, [&](int64_t begin, int64_t end) {
+                MklLocalOneThreadGuard guard;
+                for (int64_t bi = begin; bi < end; ++bi) {
+                    const T* a_slice = A + bi * s1[0];
+                    const T* b_slice = Bp + bi * s2[0];
+                    T* c_slice = C + bi * sr[0];
+                    if constexpr (std::is_same_v<T, float>) {
+                        cblas_sgemm(CblasRowMajor, TA, TB, m, n, k, alpha_t,
+                                    a_slice, lda_mkl, b_slice, ldb_mkl,
+                                    beta_t, c_slice, ldc_mkl);
+                    } else if constexpr (std::is_same_v<T, double>) {
+                        cblas_dgemm(CblasRowMajor, TA, TB, m, n, k, alpha_t,
+                                    a_slice, lda_mkl, b_slice, ldb_mkl,
+                                    beta_t, c_slice, ldc_mkl);
+                    } else if constexpr (std::is_same_v<T, complex<float>>) {
+                        cblas_cgemm(CblasRowMajor, TA, TB, m, n, k, &alpha_t,
+                                    a_slice, lda_mkl, b_slice, ldb_mkl,
+                                    &beta_t, c_slice, ldc_mkl);
+                    } else {
+                        cblas_zgemm(CblasRowMajor, TA, TB, m, n, k, &alpha_t,
+                                    a_slice, lda_mkl, b_slice, ldb_mkl,
+                                    &beta_t, c_slice, ldc_mkl);
+                    }
+                }
+            });
+            return;
+        }
         if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>) {
             std::vector<const T*> a_ptrs(static_cast<size_t>(B));
             std::vector<const T*> b_ptrs(static_cast<size_t>(B));
