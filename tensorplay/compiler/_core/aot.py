@@ -809,6 +809,22 @@ def _nbytes(val: Any) -> int:
     return int(numel()) * int(getattr(dtype, "itemsize", 4) or 4)
 
 
+_FP8_DTYPE_NAMES = frozenset({
+    "float8_e4m3fn",
+    "float8_e5m2",
+    "float8_e4m3fnuz",
+    "float8_e5m2fnuz",
+    "float8_e8m0fnu",
+})
+
+
+def _is_fp8_dtype(dtype: Any) -> bool:
+    if dtype is None:
+        return False
+    name = getattr(dtype, "name", None) or str(dtype)
+    return name.split(".")[-1] in _FP8_DTYPE_NAMES
+
+
 def _is_tensor_val(val: Any) -> bool:
     return hasattr(val, "shape") and hasattr(val, "dtype") and callable(
         getattr(val, "numel", None)
@@ -945,12 +961,10 @@ def _choose_saved_values(
                     continue
                 if not _can_fuse(cur, user):
                     return True
-                # A view or reshape only re-reads the same memory, so it can
-                # lead to the backward kernel that reads the value without
-                # materializing anything of its own.  Other operations fuse
-                # into the loop of their readers and do not need the value
-                # stored.
-                if _is_layout_reader(user) and user not in seen:
+                # A view, reshape, or contiguous copy only re-reads or re-packs
+                # the same values, so it can lead to a backward kernel that
+                # needs the tensor materialized.
+                if (_is_layout_reader(user) or _op_name(user) == "contiguous") and user not in seen:
                     seen.add(user)
                     pending.append(user)
         return False
@@ -1029,6 +1043,13 @@ def _choose_saved_values(
             return None
         if not _is_recomputable(node):
             return "not a cheap operation"
+        out_val = node.meta.get("val")
+        if (
+            _is_tensor_val(out_val)
+            and _is_fp8_dtype(out_val.dtype)
+            and _op_name(node) in ("to", "_to_copy", "convert_element_type")
+        ):
+            return "narrowing fp8 quantize"
         if materialized_in_backward(node) and not _ancestors_already_saved_for_backward(node):
             return "in memory in the backward anyway"
         inputs = sum(_nbytes(a.meta.get("val")) for a in node.args if isinstance(a, Node))
@@ -1359,7 +1380,7 @@ def _cse_joint_graph(
             if storage_tag is not None and storage_tag in output_storages:
                 continue
             free_syms = getattr(val, "free_symbols", None)
-            if free_syms:
+            if free_syms and any(str(s).startswith("u") for s in free_syms):
                 continue
         ok_args, args_key = _cse_normalize_arg(node.args)
         if not ok_args:

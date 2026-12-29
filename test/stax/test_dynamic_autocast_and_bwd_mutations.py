@@ -242,3 +242,133 @@ def test_nvfp4_and_fp8kv_compile_without_graph_breaks() -> None:
         out2 = compiled(x)
     assert float((out - eager).abs().max().item()) < 1e-3
     assert float((out2 - eager).abs().max().item()) < 1e-3
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_silu_bf16_compiled_matches_eager() -> None:
+    """Compiled BF16 silu uses float32 opmath and rounds back to BF16 identically to eager."""
+    tp.manual_seed(31)
+    x = tp.randn(16, 128, device="cuda", dtype=tp.bfloat16) * 2.5
+    eager = tp.nn.functional.silu(x).float()
+    compiled = tp.compile(lambda t: tp.nn.functional.silu(t).float())(x)
+    assert float((compiled - eager).abs().max().item()) == 0.0
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_dynamic_add_matmul_and_shared_backward_symbols() -> None:
+    """Dynamic backward reuses forward symbols and fuses 3D+2D add+matmul into addmm."""
+
+    class _TwoBranchBlock(nn.Module):
+        def __init__(self, dim: int = 64, hidden: int = 128) -> None:
+            super().__init__()
+            self.gate = nn.Linear(dim, hidden, bias=False)
+            self.up = nn.Linear(dim, hidden, bias=False)
+            self.down = nn.Linear(hidden, dim, bias=False)
+
+        def forward(self, x: tp.Tensor) -> tp.Tensor:
+            b, t, d = x.shape
+            h = x.reshape(b, t, 2, d // 2).transpose(1, 2).transpose(1, 2).reshape(b, t, d)
+            return x + self.down(tp.nn.functional.silu(self.gate(h)) * self.up(h))
+
+    tp.manual_seed(37)
+    eager = _TwoBranchBlock().to("cuda")
+    comp_mod = _TwoBranchBlock().to("cuda")
+    comp_mod.load_state_dict({k: v.detach().clone() for k, v in eager.state_dict().items()})
+    compiled = tp.compile(comp_mod, dynamic=True)
+
+    for bsz, seq in ((4, 32), (2, 48), (3, 24), (5, 40)):
+        xe = tp.randn(bsz, seq, 64, device="cuda", requires_grad=True)
+        xc = xe.detach().clone().requires_grad_(True)
+        eager.zero_grad(set_to_none=True)
+        comp_mod.zero_grad(set_to_none=True)
+        ye = eager(xe)
+        (ye * ye).sum().backward()
+        yc = compiled(xc)
+        (yc * yc).sum().backward()
+        assert float((ye - yc).abs().max().item()) < 1e-4
+        assert float((xe.grad - xc.grad).abs().max().item()) < 1e-4
+        for (_, pe), (_, pc) in zip(eager.named_parameters(), comp_mod.named_parameters()):
+            assert pc.grad is not None
+            assert float((pe.grad - pc.grad).abs().max().item()) < 1e-4
+    assert len(compiled._tensorplay_cache) == 1
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_fp8_scaled_mm_compile_saves_fp8_and_matches_eager() -> None:
+    """Custom FP8 autograd linear compiles cleanly under reduce-overhead and matches eager."""
+
+    class _FP8LinearFn(tp.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, w, sx, sw, sdy, amax_x, amax_dy):
+            in_shape = tuple(x.shape)
+            x2 = x.reshape(-1, in_shape[-1]).float()
+            wf = w.float()
+            amax_x.copy_(x2.detach().abs().amax().reshape(1))
+            xf8 = (x2 * (1.0 / sx)).clamp(-448.0, 448.0).to(tp.float8_e4m3fn)
+            wf8 = (wf * (1.0 / sw)).clamp(-448.0, 448.0).to(tp.float8_e4m3fn)
+            out = tp._scaled_mm(
+                xf8, wf8.t(), scale_a=sx.squeeze(0), scale_b=sw.squeeze(0), out_dtype=x.dtype
+            )
+            ctx.save_for_backward(xf8, wf8, sx, sw, sdy, amax_dy)
+            ctx.in_shape = in_shape
+            ctx.x_dtype = x.dtype
+            ctx.w_dtype = w.dtype
+            return out.reshape(*in_shape[:-1], w.shape[0])
+
+        @staticmethod
+        def backward(ctx, dy):
+            xf8, wf8, sx, sw, sdy, amax_dy = ctx.saved_tensors
+            dy2 = dy.reshape(-1, dy.shape[-1]).float()
+            amax_dy.copy_(dy2.detach().abs().amax().reshape(1))
+            dyf8 = (dy2 * (1.0 / sdy)).clamp(-57344.0, 57344.0).to(tp.float8_e5m2)
+            dx = tp._scaled_mm(
+                dyf8,
+                wf8.t().contiguous().t(),
+                scale_a=sdy.squeeze(0),
+                scale_b=sw.squeeze(0),
+                out_dtype=ctx.x_dtype,
+            )
+            dw = tp._scaled_mm(
+                dyf8.t().contiguous(),
+                xf8.t().contiguous().t(),
+                scale_a=sdy.squeeze(0),
+                scale_b=sx.squeeze(0),
+                out_dtype=ctx.w_dtype,
+            )
+            return dx.reshape(ctx.in_shape), dw, None, None, None, None, None
+
+    class _FP8Mod(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(tp.randn(64, 64) * 0.05)
+            self.register_buffer("sx", tp.full((1,), 2.0 / 448.0))
+            self.register_buffer("sw", tp.full((1,), 0.5 / 448.0))
+            self.register_buffer("sdy", tp.full((1,), 0.5 / 57344.0))
+            self.register_buffer("amax_x", tp.ones(1))
+            self.register_buffer("amax_dy", tp.ones(1))
+
+        def forward(self, x: tp.Tensor) -> tp.Tensor:
+            return _FP8LinearFn.apply(
+                x, self.w, self.sx, self.sw, self.sdy, self.amax_x, self.amax_dy
+            )
+
+    tp.manual_seed(41)
+    eager = _FP8Mod().to("cuda")
+    comp_mod = _FP8Mod().to("cuda")
+    comp_mod.load_state_dict({k: v.detach().clone() for k, v in eager.state_dict().items()})
+    compiled = tp.compile(comp_mod, mode="reduce-overhead")
+
+    for step in range(4):
+        xe = (tp.randn(2, 16, 64, device="cuda") * (1.0 + 0.1 * step)).requires_grad_(True)
+        xc = xe.detach().clone().requires_grad_(True)
+        eager.zero_grad(set_to_none=True)
+        comp_mod.zero_grad(set_to_none=True)
+        ye = eager(xe)
+        (ye * ye).sum().backward()
+        yc = compiled(xc)
+        (yc * yc).sum().backward()
+        assert float((ye - yc).abs().max().item()) < 5e-3
+        assert float((xe.grad - xc.grad).abs().max().item()) < 5e-3
+        assert float((eager.w.grad - comp_mod.w.grad).abs().max().item()) < 5e-3
+        assert float((eager.amax_x - comp_mod.amax_x).abs().max().item()) < 1e-5
+        assert float((eager.amax_dy - comp_mod.amax_dy).abs().max().item()) < 1e-5

@@ -180,6 +180,8 @@ _PURE_FP8_METADATA_VIEWS = frozenset({
 def _is_pure_fp8_metadata_view(node) -> bool:
     if node is None:
         return False
+    if node.op == "call_method" and isinstance(node.target, str):
+        return node.target in _PURE_FP8_METADATA_VIEWS
     from tensorplay._ops import OpOverload
 
     if not isinstance(node.target, OpOverload):
@@ -326,6 +328,8 @@ def fallback_node_due_to_unsupported_type(node, allow_cpu_inputs=True):
                 and device is not None
                 and not is_triton_fp8_dtype_supported(dtype, device)
             ):
+                if _is_pure_fp8_metadata_view(node):
+                    continue
                 if is_output:
                     return True
                 from .codegen.triton_utils import (
@@ -2462,8 +2466,21 @@ def lower_clamp(x, min=None, max=None):
 
 @register("silu.default", "silu", "swish.default", "swish")
 def lower_silu(x, inplace=False):
-    # silu(x) = x * sigmoid(x)
-    return pointwise(lambda v: ops.mul(v, ops.sigmoid(v)), x)
+    # Compute in fp32 for narrow floating dtypes and cast back to the input
+    # dtype so fused consumers observe the exact low-precision silu result.
+    orig_dtype = x.get_dtype()
+    if orig_dtype in (tp.float16, tp.bfloat16):
+        def fn_lowp(v):
+            vf = ops.to_dtype(v, tp.float32)
+            one = ops.constant(1.0, tp.float32)
+            res = ops.truediv(vf, ops.add(one, ops.exp(ops.neg(vf))))
+            return ops.to_dtype(res, orig_dtype, src_dtype=tp.float32)
+
+        return pointwise(fn_lowp, x, out_dtype=orig_dtype)
+    return pointwise(
+        lambda v: ops.truediv(v, ops.add(ops.constant(1.0, orig_dtype), ops.exp(ops.neg(v)))),
+        x,
+    )
 
 
 @register("silu_backward.default")

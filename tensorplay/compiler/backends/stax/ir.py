@@ -6767,6 +6767,93 @@ class ExternKernel(InputsKernel):
         return name
 
     @classmethod
+    def _structural_view_copy_key(cls, x: "IRNode", *, layout_key):
+        """Canonical cache key for a pure reshape chain over an affine buffer or
+        unrealized pointwise view.
+
+        Multiple reshapes over the same non-contiguous view of a realized,
+        unmutated buffer or shared unrealized pointwise node (for example
+        ``transpose(buf, 1, 2).reshape(M, K)`` and
+        ``transpose(buf, 1, 2).reshape(B, T, K)``) read identical bytes in
+        logical row-major order, so they can share one contiguous copy via a
+        zero-cost ``ReinterpretView``.
+
+        Returns ``(key, anchor)`` or ``None``.
+        """
+
+        cur = x
+        while isinstance(cur, MutableBox):
+            cur = cur.data
+        peeled_view = False
+        while type(cur) is View:
+            peeled_view = True
+            cur = cur.data
+            while isinstance(cur, MutableBox):
+                cur = cur.data
+        if not peeled_view and not isinstance(cur, BaseView):
+            return None
+
+        # Walk the inner view chain, tracking the innermost StorageBox if the
+        # root is still an unrealized Pointwise/Reduction/Scan/Sort node.
+        views = []
+        node = cur
+        storage_box = None
+        while isinstance(node, (BaseView, MutableBox)):
+            if isinstance(node, BaseView):
+                views.append(node)
+            if isinstance(node, StorageBox):
+                storage_box = node
+            node = node.data
+        views.reverse()
+        if any(isinstance(v, DtypeView) for v in views):
+            return None
+
+        anchor = None
+        if isinstance(node, Buffer):
+            root_name = node.get_name()
+            if not root_name:
+                return None
+            if root_name in getattr(V.graph, "mutated_buffers", ()) or root_name in getattr(
+                V.graph, "mutated_inputs", ()
+            ):
+                return None
+            root_layout = node.get_layout()
+            base_size = root_layout.size
+            base_stride = root_layout.stride
+            base_offset = root_layout.offset
+            root_id: Any = ("buf", root_name)
+        elif (
+            storage_box is not None
+            and isinstance(node, (Pointwise, Reduction, Scan, Sort))
+            and not IRNode.is_realized_node(node)
+        ):
+            base_size = list(node.get_size())
+            base_stride = list(FlexibleLayout.contiguous_strides(base_size))
+            base_offset = 0
+            root_id = ("sbox", id(storage_box))
+            anchor = storage_box
+        else:
+            return None
+
+        resolved = cls._resolve_view_layout(views, base_size, base_stride, base_offset)
+        if resolved is None:
+            return None
+        r_size, r_stride, r_offset = resolved
+        norm_size = tuple(str(sympy.expand(s)) for s in r_size)
+        norm_stride = tuple(str(sympy.expand(st)) for st in r_stride)
+        norm_offset = str(sympy.expand(r_offset))
+        key = (
+            "structural_view",
+            root_id,
+            norm_size,
+            norm_stride,
+            norm_offset,
+            x.get_dtype(),
+            layout_key,
+        )
+        return key, anchor
+
+    @classmethod
     def _shared_layout_copy(cls, x: "IRNode", *, layout_key) -> "TensorBox":
         """A copy made once per (value, arrangement) instead of once per ask.
 
@@ -6774,14 +6861,60 @@ class ExternKernel(InputsKernel):
         callers asking for the same value under the same arrangement can read
         one result.  The value is named by its storage when the ask reads
         row-major storage in order -- such a window holds the storage's bytes
-        under another shape -- and by its own node otherwise, since a view is
-        named by its base and two views of one base need not read it alike.
-        A caller that writes what it is given must go through copy_input.
+        under another shape -- by a structural view descriptor when it is a
+        reshape chain over an affine view of an unmutated buffer or shared
+        pointwise producer, and by its own node otherwise.  A caller that
+        writes what it is given must go through copy_input.
         """
 
         node = x
         while isinstance(node, MutableBox):
             node = node.data
+        cache = getattr(V.graph, "_shared_layout_copy_cache", None)
+        if cache is None:
+            cache = {}
+            V.graph._shared_layout_copy_cache = cache
+
+        struct_res = cls._structural_view_copy_key(x, layout_key=layout_key)
+        if struct_res is not None:
+            struct_key, struct_anchor = struct_res
+            target_size = list(x.get_size())
+            hit = cache.get(struct_key)
+            if hit is not None and hit[0] is struct_anchor:
+                cached_out = hit[1]
+                cached_size = list(cached_out.get_size())
+                if len(cached_size) == len(target_size) and all(
+                    V.graph.sizevars.statically_known_equals(a, b)
+                    for a, b in zip(cached_size, target_size)
+                ):
+                    return cached_out
+                if V.graph.sizevars.statically_known_equals(
+                    sympy_product(cached_size), sympy_product(target_size)
+                ):
+                    buf = cached_out
+                    while isinstance(buf, MutableBox):
+                        buf = buf.data
+                    if isinstance(buf, Buffer):
+                        return ReinterpretView(
+                            data=buf,
+                            layout=FixedLayout(
+                                device=cached_out.get_device_or_error(),
+                                dtype=cached_out.get_dtype(),
+                                size=target_size,
+                                stride=list(
+                                    FlexibleLayout.contiguous_strides(target_size)
+                                ),
+                                offset=0,
+                                is_pinned=buf.get_layout().is_pinned,
+                            ),
+                        )
+            out = cls.copy_input(x)
+            # Freeze to contiguous strides so subsequent reshapes sharing this
+            # buffer via ReinterpretView always observe row-major layout.
+            out.freeze_layout()
+            cache[struct_key] = (struct_anchor, out)
+            return out
+
         name = _flat_window_base_name(x)
         # A value named by its own node is named by that node's identity.
         # The entry keeps the node, both so the identity cannot be handed to
@@ -6795,10 +6928,6 @@ class ExternKernel(InputsKernel):
             shape = tuple(int(s) for s in x.get_size())
         except (TypeError, ValueError):
             shape = tuple(str(s) for s in x.get_size())
-        cache = getattr(V.graph, "_shared_layout_copy_cache", None)
-        if cache is None:
-            cache = {}
-            V.graph._shared_layout_copy_cache = cache
         key = (name, shape, layout_key)
         hit = cache.get(key)
         if hit is not None and hit[0] is anchor:

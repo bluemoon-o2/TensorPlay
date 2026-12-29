@@ -33,7 +33,7 @@ from .utils import ValueWithLineMap
 #: the key below cannot see.  A key that misses such a change would hand back
 #: an artifact built by the old rules, so the version is the escape hatch:
 #: raise it, and every stored entry becomes unreadable at once.
-SCHEMA_VERSION = "15"
+SCHEMA_VERSION = "17"
 
 #: Sentinel used to serialize undefined tensors without losing their undefined
 #: state across pickle round-trips.
@@ -331,6 +331,7 @@ class RegionArtifact:
     opaque_value_type_classes: dict[str, Any]
     single_output: bool
     guard_sources: dict[str, Any] | None = None
+    fw_sym_summary: dict[str, Any] | None = None
 
 
 def _wrapper_payload(wrapper_code: object) -> dict:
@@ -433,6 +434,7 @@ def lookup(key: str | None) -> RegionArtifact | None:
             opaque_value_type_classes=classes,
             single_output=bool(payload["single_output"]),
             guard_sources=payload.get("guard_sources"),
+            fw_sym_summary=payload.get("fw_sym_summary"),
         )
     except Exception:
         if os.environ.get("TP_STAX_CACHE_DEBUG"):
@@ -450,6 +452,7 @@ def publish(
     single_output: bool,
     torchbind_constants: dict[str, Any] | None = None,
     guard_sources: dict[str, Any] | None = None,
+    fw_sym_summary: dict[str, Any] | None = None,
 ) -> None:
     """Store the artifact this region just finished, under its own key.
 
@@ -488,6 +491,7 @@ def publish(
             "opaque_classes": classes,
             "single_output": bool(single_output),
             "guard_sources": guard_sources,
+            "fw_sym_summary": fw_sym_summary,
         }
         # The pickling is done before the directory is touched, so a value
         # that cannot be written leaves no entry behind.

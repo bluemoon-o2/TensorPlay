@@ -1454,6 +1454,368 @@ def canonicalize_matmul_to_mm(graph: Graph) -> bool:
     return changed
 
 
+def _is_valid_nd_add_matmul_lowering(match: Match) -> bool:
+    """Whether ``add(inp, matmul(lhs, rhs))`` can lower directly to ``addmm``.
+
+    Handles symbolic leading dimensions without baking static reshape sizes:
+    the lowering reads each operand's symbolic extents at IR time and flattens
+    via ``sympy_product``.
+    """
+
+    if _region_input_device != "cuda":
+        return False
+    out_node = match.output_node()
+    if out_node.kwargs.get("alpha", 1) != 1:
+        return False
+    # Leave residual + RMSNorm untouched so fuse_residual_rms_norm claims it.
+    if any(
+        u.op == "call_function" and u.target is tp_ops._fused_rms_norm.default
+        for u in out_node.users
+    ):
+        return False
+    inp = match.kwargs["inp"]
+    mat1, mat2 = match.args
+    if not (isinstance(inp, Node) and isinstance(mat1, Node) and isinstance(mat2, Node)):
+        return False
+    out_val = out_node.meta.get("val")
+    inp_val = inp.meta.get("val")
+    m1_val = mat1.meta.get("val")
+    m2_val = mat2.meta.get("val")
+    if out_val is None or inp_val is None or m1_val is None or m2_val is None:
+        return False
+    supported_dtypes = {tp.float16, tp.bfloat16, tp.float32, tp.float64}
+    if (
+        out_val.dtype not in supported_dtypes
+        or inp_val.dtype != out_val.dtype
+        or m1_val.dtype != out_val.dtype
+        or m2_val.dtype != out_val.dtype
+    ):
+        return False
+    if (
+        config.emulate_precision_casts_on_saved_tensors
+        and out_val.dtype in (tp.bfloat16, tp.float16)
+        and any(u.op == "output" for u in out_node.users)
+    ):
+        non_out_users = [u for u in out_node.users if u.op != "output"]
+        if non_out_users and all(is_pointwise_use(u) for u in non_out_users):
+            return False
+    m1_shape = tuple(getattr(m1_val, "shape", ()))
+    m2_shape = tuple(getattr(m2_val, "shape", ()))
+    inp_shape = tuple(getattr(inp_val, "shape", ()))
+    out_shape = tuple(getattr(out_val, "shape", ()))
+    if len(m1_shape) < 3 or len(m2_shape) != 2 or len(inp_shape) != len(out_shape):
+        return False
+    if not statically_known_true(sym_eq(inp_shape, out_shape)):
+        return False
+    if not statically_known_true(sym_eq(out_shape, (*m1_shape[:-1], m2_shape[1]))):
+        return False
+    mm_node = next(
+        (n for n in match.nodes if n.target is tp_ops.matmul.default), None
+    )
+    if mm_node is None or len(mm_node.users) != 1:
+        return False
+    if get_mutation_region_id(match.graph, mm_node) != get_mutation_region_id(
+        match.graph, out_node
+    ):
+        return False
+    return True
+
+
+@register_lowering_pattern(
+    CallFunction(
+        tp_ops.add.Tensor,
+        CallFunction(tp_ops.matmul.default, Arg(), Arg()),
+        KeywordArg("inp"),
+    ),
+    extra_check=_is_valid_nd_add_matmul_lowering,
+    pass_number=2,
+)
+@register_lowering_pattern(
+    CallFunction(
+        tp_ops.add.Tensor,
+        KeywordArg("inp"),
+        CallFunction(tp_ops.matmul.default, Arg(), Arg()),
+    ),
+    extra_check=_is_valid_nd_add_matmul_lowering,
+    pass_number=2,
+)
+def fuse_nd_add_matmul(match, mat1, mat2, *, inp):
+    from ..op_lowerings import _as_box, view as lower_view
+    from ..templates.mm import tuned_addmm
+    from ..utils import sympy_product
+
+    a_box = _as_box(mat1)
+    b_box = _as_box(mat2)
+    inp_box = _as_box(inp)
+    size1 = list(a_box.get_size())
+    size2 = list(b_box.get_size())
+    rows = sympy_product(size1[:-1])
+    k = size1[-1]
+    n = size2[1]
+    a_2d = lower_view(a_box, [rows, k])
+    inp_2d = lower_view(inp_box, [rows, n])
+    out_2d = tuned_addmm(inp_2d, a_2d, b_box)
+    return lower_view(out_2d, [*size1[:-1], n])
+
+
+fuse_nd_add_matmul._tp_cache_key = "fuse_nd_add_matmul_v1"
+
+
+def _is_layout_only_copy(node: Node) -> bool:
+    if node.op == "call_method" and node.target == "contiguous":
+        return True
+    if node.op == "call_function" and node.target in (
+        tp_ops.clone.default,
+        tp_ops.contiguous.default,
+    ):
+        return True
+    if node.op == "call_function" and node.target is tp_ops._to_copy.default:
+        if node.kwargs.get("dtype") is not None or node.kwargs.get("device") is not None:
+            return False
+        return True
+    return False
+
+
+def _is_2d_transpose_node(node: Node) -> bool:
+    if node.op == "call_method" and node.target == "t":
+        return True
+    if node.op == "call_function" and node.target is tp_ops.t.default:
+        return True
+    if (
+        node.op == "call_function"
+        and node.target is tp_ops.transpose.default
+        and len(node.args) >= 3
+        and {node.args[1], node.args[2]} == {0, 1}
+    ):
+        return True
+    return False
+
+
+def _unwrap_fp8_layout_copy(node: Node) -> tuple[Node, list[Node]]:
+    """Strip redundant layout-only FP8 copies that have identical values.
+
+    On pre-Hopper GPUs where ``_scaled_mm`` lowers through FP32 dequant +
+    cuBLAS ``mm``, layout repack chains like ``x.t().contiguous().t()`` and
+    ``x.contiguous()`` have identical element values to ``x`` and can be
+    eliminated before dequantization.
+    """
+
+    removed: list[Node] = []
+    cur = node
+    while True:
+        if _is_layout_only_copy(cur) and cur.args and isinstance(cur.args[0], Node):
+            removed.append(cur)
+            cur = cur.args[0]
+            continue
+        if (
+            _is_2d_transpose_node(cur)
+            and cur.args
+            and isinstance(cur.args[0], Node)
+            and _is_layout_only_copy(cur.args[0])
+            and cur.args[0].args
+            and isinstance(cur.args[0].args[0], Node)
+            and _is_2d_transpose_node(cur.args[0].args[0])
+            and cur.args[0].args[0].args
+            and isinstance(cur.args[0].args[0].args[0], Node)
+        ):
+            copy_n = cur.args[0]
+            inner_t = copy_n.args[0]
+            removed.extend((cur, copy_n, inner_t))
+            cur = inner_t.args[0]
+            continue
+        break
+    return cur, removed
+
+
+def decompose_fp8_scaled_mm_pre_hopper(graph: Graph) -> bool:
+    """Lower per-tensor FP8 ``_scaled_mm`` to Triton dequant + cuBLAS ``mm`` on SM < 8.9.
+
+    On GPUs without native FP8 tensor cores (compute capability < 8.9), the
+    eager ``_scaled_mm`` kernel allocates intermediate FP32 tensors and runs
+    multiple sequential scale/convert kernels per call.  Lowering to
+    ``((a.float() @ b.float()) * (scale_a * scale_b) [+ bias]).to(out_dtype)``
+    eliminates redundant FP8 ``contiguous()`` repacks, deduplicates shared
+    dequantizations via CSE, and fuses the scalar scale epilogue with
+    downstream ops.
+    """
+
+    if _region_input_device != "cuda":
+        return False
+    if not tp.cuda.is_available():
+        return False
+    try:
+        if tp.cuda.get_device_capability() >= (8, 9):
+            return False
+    except Exception:
+        return False
+
+    fp8_dtypes = {tp.float8_e4m3fn, tp.float8_e5m2}
+    out_dtypes = {tp.float32, tp.bfloat16, tp.float16}
+    changed = False
+
+    def _meta_with_dtype(val: Any, dtype: Any, shape: tuple[int, ...] | None = None):
+        sh = tuple(val.shape) if shape is None else tuple(shape)
+        if type(val).__name__ == "_RecordedTensorMetadata":
+            out = type(val).__new__(type(val))
+            out.shape = sh
+            out.dtype = dtype
+            out.device = val.device
+            out.requires_grad = val.requires_grad
+            out._stride = _contiguous_strides_tuple(sh)
+            out._defined = True
+            out._storage_id = None
+            out._storage_offset = 0
+            return out
+        from tensorplay._higher_order_ops._hop_base import (
+            is_fake_tensor,
+            mark_fake_tensor,
+            stand_in_device,
+        )
+
+        out = tp.empty(sh, dtype=dtype, device="meta")
+        if is_fake_tensor(val):
+            target_dev = stand_in_device(val)
+        else:
+            dev = getattr(val, "device", None)
+            if dev is None or getattr(dev, "type", None) == "meta":
+                target_dev = tp.device(_region_input_device or "cuda")
+            else:
+                target_dev = dev
+        mark_fake_tensor(out, target_dev)
+        return out
+
+    convert_op = tp_ops.to.dtype
+
+    for node in list(graph.nodes):
+        if (
+            node.op != "call_function"
+            or node.target is not tp_ops._scaled_mm.default
+            or len(node.args) < 4
+        ):
+            continue
+        mat_a, mat_b, scale_a, scale_b = node.args[:4]
+        bias = node.args[4] if len(node.args) > 4 else node.kwargs.get("bias")
+        scale_result = (
+            node.args[5] if len(node.args) > 5 else node.kwargs.get("scale_result")
+        )
+        if scale_result is not None:
+            continue
+        if not all(isinstance(x, Node) for x in (mat_a, mat_b, scale_a, scale_b)):
+            continue
+        if bias is not None and not isinstance(bias, Node):
+            continue
+        a_val = mat_a.meta.get("val")
+        b_val = mat_b.meta.get("val")
+        sa_val = scale_a.meta.get("val")
+        sb_val = scale_b.meta.get("val")
+        out_val = node.meta.get("val")
+        if any(v is None for v in (a_val, b_val, sa_val, sb_val, out_val)):
+            continue
+        if (
+            a_val.dtype not in fp8_dtypes
+            or b_val.dtype not in fp8_dtypes
+            or sa_val.dtype != tp.float32
+            or sb_val.dtype != tp.float32
+            or out_val.dtype not in out_dtypes
+        ):
+            continue
+        try:
+            if int(sa_val.numel()) != 1 or int(sb_val.numel()) != 1:
+                continue
+        except Exception:
+            continue
+
+        a_src, a_dead = _unwrap_fp8_layout_copy(mat_a)
+        b_src, b_dead = _unwrap_fp8_layout_copy(mat_b)
+        a_src_val = a_src.meta.get("val")
+        if a_src_val is None:
+            a_src_val = a_val
+        b_src_val = b_src.meta.get("val")
+        if b_src_val is None:
+            b_src_val = b_val
+
+        with graph.inserting_before(node):
+            # If an operand is a 2D transpose of a contiguous FP8 tensor,
+            # dequantize the base tensor first and transpose the FP32 view so
+            # the Triton dequant kernel performs coalesced row-major writes.
+            if (
+                _is_2d_transpose_node(a_src)
+                and a_src.args
+                and isinstance(a_src.args[0], Node)
+                and a_src.args[0].meta.get("val") is not None
+            ):
+                a_base = a_src.args[0]
+                a_base_f = graph.call_function(convert_op, (a_base, tp.float32))
+                a_base_f.meta["val"] = _meta_with_dtype(
+                    a_base.meta["val"], tp.float32
+                )
+                a_f = graph.call_function(tp_ops.t.default, (a_base_f,))
+                a_f.meta["val"] = _meta_with_dtype(a_src_val, tp.float32)
+                a_dead = [*a_dead, a_src]
+            else:
+                a_f = graph.call_function(convert_op, (a_src, tp.float32))
+                a_f.meta["val"] = _meta_with_dtype(a_src_val, tp.float32)
+
+            if (
+                _is_2d_transpose_node(b_src)
+                and b_src.args
+                and isinstance(b_src.args[0], Node)
+                and b_src.args[0].meta.get("val") is not None
+            ):
+                b_base = b_src.args[0]
+                b_base_f = graph.call_function(convert_op, (b_base, tp.float32))
+                b_base_f.meta["val"] = _meta_with_dtype(
+                    b_base.meta["val"], tp.float32
+                )
+                b_f = graph.call_function(tp_ops.t.default, (b_base_f,))
+                b_f.meta["val"] = _meta_with_dtype(b_src_val, tp.float32)
+                b_dead = [*b_dead, b_src]
+            else:
+                b_f = graph.call_function(convert_op, (b_src, tp.float32))
+                b_f.meta["val"] = _meta_with_dtype(b_src_val, tp.float32)
+
+            mm_node = graph.call_function(tp_ops.mm.default, (a_f, b_f))
+            mm_node.meta["val"] = _meta_with_dtype(out_val, tp.float32)
+
+            sa_node = scale_a
+            if len(getattr(sa_val, "shape", ())) != 0:
+                sa_node = graph.call_function(tp_ops.reshape.default, (scale_a, []))
+                sa_node.meta["val"] = _meta_with_dtype(sa_val, tp.float32, ())
+            sb_node = scale_b
+            if len(getattr(sb_val, "shape", ())) != 0:
+                sb_node = graph.call_function(tp_ops.reshape.default, (scale_b, []))
+                sb_node.meta["val"] = _meta_with_dtype(sb_val, tp.float32, ())
+            scale_prod = graph.call_function(tp_ops.mul.Tensor, (sa_node, sb_node))
+            scale_prod.meta["val"] = _meta_with_dtype(sa_val, tp.float32, ())
+
+            scaled = graph.call_function(tp_ops.mul.Tensor, (mm_node, scale_prod))
+            scaled.meta["val"] = _meta_with_dtype(out_val, tp.float32)
+
+            if bias is not None:
+                b_bias = bias
+                bias_val = bias.meta.get("val")
+                if bias_val is not None and bias_val.dtype != tp.float32:
+                    b_bias = graph.call_function(convert_op, (bias, tp.float32))
+                    b_bias.meta["val"] = _meta_with_dtype(bias_val, tp.float32)
+                scaled = graph.call_function(tp_ops.add.Tensor, (scaled, b_bias))
+                scaled.meta["val"] = _meta_with_dtype(out_val, tp.float32)
+
+            if out_val.dtype != tp.float32:
+                res = graph.call_function(convert_op, (scaled, out_val.dtype))
+                res.meta.update(node.meta)
+            else:
+                scaled.meta.update(node.meta)
+                res = scaled
+
+        node.replace_all_uses_with(res)
+        graph.erase_node(node)
+        for dead in (*a_dead, *b_dead):
+            if dead in graph.nodes and not dead.users:
+                graph.erase_node(dead)
+        changed = True
+    return changed
+
+
 def fuse_nd_addmm(graph: Graph) -> bool:
     """Fuse ``add(inp, reshape(mm(a, b), shape))`` (and scaled variants) into ``addmm``.
 
@@ -2589,7 +2951,8 @@ def _post_grad_cse(graph: Graph) -> bool:
         if st is not None and st in output_storages:
             continue
         val = node.meta.get("val")
-        if val is not None and getattr(val, "free_symbols", None):
+        free_syms = getattr(val, "free_symbols", None) if val is not None else None
+        if free_syms and any(str(s).startswith("u") for s in free_syms):
             continue
         ok_a, ka = _norm(node.args)
         if not ok_a:
@@ -2756,6 +3119,10 @@ def post_grad_passes(
         # must not stand between a producer and the rewrites that want to
         # move it.
         remove_assert_ops(graph)
+        # On pre-Hopper CUDA GPUs without native FP8 tensor cores, lower
+        # per-tensor _scaled_mm to Triton dequant + cuBLAS mm before CSE and
+        # pattern passes so layout repacks drop and epilogues fuse.
+        decompose_fp8_scaled_mm_pre_hopper(graph)
         # Canonicalize 2D and contiguous N-D×2D matmuls/linears to mm/addmm so
         # downstream addmm epilogue fusions and direct extern_kernels.mm fire.
         # Under dynamic shapes these passes must not bake static sample reshapes.

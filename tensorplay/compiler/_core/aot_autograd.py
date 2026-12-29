@@ -1176,6 +1176,29 @@ def aot_function(
             _bw_plan_list.append((3, bw_module._get_attr(_key)))
     bw_plan = tuple(_bw_plan_list)
 
+    fw_sym_summary = getattr(compiled_fw, "_tensorplay_fw_sym_summary", None)
+    if isinstance(fw_sym_summary, dict):
+        fw_out_specs = fw_sym_summary.get("outputs") or ()
+        fw_in_specs = fw_sym_summary.get("inputs") or ()
+        primal_to_fw_in = {p_idx: pos for pos, p_idx in enumerate(fw_input_order)}
+        bw_module.meta["aot_fw_sym_hints"] = dict(fw_sym_summary.get("hints") or {})
+        for _p, (_kind, _idx) in zip(bw_module.graph.placeholders, _bw_plan_list):
+            spec = None
+            if _kind == 0 and _idx < len(diff_out_indices):
+                out_pos = diff_out_indices[_idx]
+                if out_pos < len(fw_out_specs):
+                    spec = fw_out_specs[out_pos]
+            elif _kind == 1:
+                out_pos = num_fwd + _idx
+                if out_pos < len(fw_out_specs):
+                    spec = fw_out_specs[out_pos]
+            elif _kind == 2:
+                fw_pos = primal_to_fw_in.get(_idx)
+                if fw_pos is not None and fw_pos < len(fw_in_specs):
+                    spec = fw_in_specs[fw_pos]
+            if spec is not None:
+                _p.meta["aot_sym_spec"] = spec
+
     _reached_it = iter(grad_reached)
     _grad_slot_list: list[int] = []
     _bw_out_idx = 0

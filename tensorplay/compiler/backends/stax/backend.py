@@ -278,6 +278,51 @@ def _pre_grad_passes(graph_module):
 stax.pre_grad_fn = _pre_grad_passes
 
 
+def _extract_fw_sym_summary(graph) -> dict[str, Any] | None:
+    """Capture symbolic input/output specs of a dynamic forward graph.
+
+    Allows the paired backward lowering to reuse the forward's exact symbol
+    structure (keeping static hidden dimensions constant and sharing batch/seq
+    symbols across saved activations instead of allocating fresh per-tensor
+    symbols).
+    """
+    if graph is None or getattr(graph, "shape_env", None) is None:
+        return None
+    import sympy
+
+    hints: dict[str, int] = {}
+    for sym, val in getattr(graph.shape_env, "var_to_val", {}).items():
+        try:
+            hints[str(sym)] = int(val)
+        except Exception:
+            continue
+
+    def _encode_expr(expr):
+        e = sympy.sympify(expr)
+        if e.is_Integer:
+            return int(e)
+        return str(sympy.expand(e))
+
+    def _encode_node(val):
+        if isinstance(val, (int, sympy.Expr)):
+            return ("scalar", _encode_expr(val))
+        if type(val).__name__ == "ShapeAsConstantBuffer":
+            return ("scalar", _encode_expr(val.expr))
+        if hasattr(val, "get_size"):
+            try:
+                return ("tensor", tuple(_encode_expr(s) for s in val.get_size()))
+            except Exception:
+                return None
+        return None
+
+    out_specs = [_encode_node(o) for o in getattr(graph, "graph_outputs", ())]
+    in_specs = [
+        _encode_node(graph.graph_inputs.get(name))
+        for name in getattr(graph, "graph_input_names", ())
+    ]
+    return {"hints": hints, "outputs": out_specs, "inputs": in_specs}
+
+
 def _publish_codegen(compiled, tag: str, *, backward: bool) -> None:
     """Report on the artifact itself which route produced it.
 
@@ -526,6 +571,8 @@ def _lower_stax_region(
 
                     input_guard = build_input_guard(graph)
                     graph.artifact_guard_sources = guard_payload(input_guard)
+                    if not is_backward:
+                        graph.artifact_fw_sym_summary = _extract_fw_sym_summary(graph)
                 compiled_module = graph.compile_to_module()
                 if ckpt_session is not None:
                     src_text = None
@@ -591,6 +638,8 @@ def _lower_stax_region(
 
                         input_guard = build_input_guard(py_graph)
                         py_graph.artifact_guard_sources = guard_payload(input_guard)
+                        if not is_backward:
+                            py_graph.artifact_fw_sym_summary = _extract_fw_sym_summary(py_graph)
                     compiled_module = py_graph.compile_to_module()
             except Exception:
                 compiled_module = None
@@ -649,6 +698,11 @@ def _lower_stax_region(
     finally:
         single_output_from_graph = (
             bool(getattr(graph, "single_output", False))
+            if graph is not None
+            else None
+        )
+        fw_sym_summary_from_graph = (
+            getattr(graph, "artifact_fw_sym_summary", None)
             if graph is not None
             else None
         )
@@ -774,6 +828,13 @@ def _lower_stax_region(
     compiled._tensorplay_boxed_call = boxed_call  # type: ignore[attr-defined]
     compiled._tensorplay_unchecked_boxed_call = unchecked_boxed_call  # type: ignore[attr-defined]
     compiled._tensorplay_module_call = module_call  # type: ignore[attr-defined]
+    fw_sym_summary = (
+        fw_sym_summary_from_graph
+        if fw_sym_summary_from_graph is not None
+        else getattr(artifact, "fw_sym_summary", None)
+    )
+    if fw_sym_summary is not None:
+        compiled._tensorplay_fw_sym_summary = fw_sym_summary  # type: ignore[attr-defined]
     if input_guard is not None:
         compiled._tensorplay_input_guard = input_guard
         compiled._tensorplay_guard = lambda *args, **kwargs: input_guard(ordered_inputs(args, kwargs))

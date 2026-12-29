@@ -3027,7 +3027,13 @@ class GraphLowering(Interpreter):
         name = self.qualify_name(target)
 
         if not _is_tensor(example):
-            if self.shape_env is not None and self.current_node.meta.get("symbolic_scalar"):
+            if self.shape_env is not None and self.is_backward:
+                resolved_scalar = self._resolve_backward_symbolic_scalar(example, name)
+                if resolved_scalar is not None:
+                    example = resolved_scalar
+                elif self.current_node.meta.get("symbolic_scalar"):
+                    example = self.shape_env.create_symbol(int(example), name)
+            elif self.shape_env is not None and self.current_node.meta.get("symbolic_scalar"):
                 example = self.shape_env.create_symbol(int(example), name)
             scalar_text = self.current_node.meta.get("data_extent_scalar")
             if scalar_text is not None:
@@ -3047,7 +3053,15 @@ class GraphLowering(Interpreter):
             sizes, strides = self.static_sizes_strides(example)
             offset = sympy.Integer(example.storage_offset())
         else:
-            sizes, strides, offset = self.symbolic_sizes_strides_storage_offset(example, name)
+            bw_resolved = (
+                self._resolve_backward_symbolic_tensor(example, name)
+                if self.is_backward
+                else None
+            )
+            if bw_resolved is not None:
+                sizes, strides, offset = bw_resolved
+            else:
+                sizes, strides, offset = self.symbolic_sizes_strides_storage_offset(example, name)
         extents = getattr(self.current_node, "meta", {}).get("data_extents")
         if extents:
             sizes, strides = self._data_extent_layout(example, sizes, strides, extents)
@@ -3072,6 +3086,137 @@ class GraphLowering(Interpreter):
             for dim, expr in enumerate(expressions):
                 _record_symbolic_input_source(tensor, dim, expr, kind)
         return tensor
+
+    def _resolve_backward_symbolic_scalar(self, example, name):
+        """Reuse forward symbol bindings for backward scalar placeholders."""
+        spec = getattr(self.current_node, "meta", {}).get("aot_sym_spec")
+        fw_hints = getattr(self.module, "meta", {}).get("aot_fw_sym_hints")
+        if not (isinstance(spec, tuple) and len(spec) == 2 and spec[0] == "scalar") or fw_hints is None:
+            return None
+        if not isinstance(example, int) or isinstance(example, bool):
+            return None
+        expr_spec = spec[1]
+        sym_nodes = getattr(self, "_bw_fw_sym_nodes", None)
+        if sym_nodes is None:
+            sym_nodes = self._bw_fw_sym_nodes = {}
+        if isinstance(expr_spec, int):
+            return sympy.Integer(expr_spec) if expr_spec == int(example) else None
+        if not isinstance(expr_spec, str):
+            return None
+        if expr_spec in fw_hints:
+            existing = sym_nodes.get(expr_spec)
+            if existing is not None:
+                return existing.expr if int(existing.hint) == int(example) else None
+            sym = self.shape_env.create_symbol(int(example), name)
+            sym_nodes[expr_spec] = self.shape_env.create_symintnode(sym, hint=int(example))
+            return sym
+        try:
+            parsed = sympy.sympify(expr_spec)
+            free = parsed.free_symbols
+            if free and all(str(s) in sym_nodes for s in free):
+                subs_expr = {s: sym_nodes[str(s)].expr for s in free}
+                subs_val = {s: int(sym_nodes[str(s)].hint) for s in free}
+                if int(parsed.subs(subs_val)) == int(example):
+                    return sympy.expand(parsed.subs(subs_expr))
+        except Exception:
+            return None
+        return None
+
+    def _resolve_backward_symbolic_tensor(self, example, name):
+        """Reuse forward symbol bindings and static dims for backward tensor inputs."""
+        spec = getattr(self.current_node, "meta", {}).get("aot_sym_spec")
+        fw_hints = getattr(self.module, "meta", {}).get("aot_fw_sym_hints")
+        if not (isinstance(spec, tuple) and len(spec) == 2 and spec[0] == "tensor") or fw_hints is None:
+            return None
+        dim_specs = spec[1]
+        ex_sizes = tuple(int(s) for s in example.size())
+        ex_strides = tuple(int(s) for s in example.stride())
+        if len(dim_specs) != len(ex_sizes):
+            return None
+
+        from tensorplay.graph.experimental.sym_node import SymNode
+        from tensorplay.graph.experimental.symbolic_shapes import (
+            DimDynamic,
+            StatelessSymbolicContext,
+        )
+
+        sym_nodes = getattr(self, "_bw_fw_sym_nodes", None)
+        if sym_nodes is None:
+            sym_nodes = self._bw_fw_sym_nodes = {}
+
+        custom_sizes: list[Any] = []
+        dim_dynamics: list[DimDynamic] = []
+        new_sym_bindings: list[tuple[int, str]] = []
+        pending_names: dict[str, int] = {}
+
+        for idx, (dim_spec, concrete) in enumerate(zip(dim_specs, ex_sizes)):
+            if isinstance(dim_spec, int):
+                if dim_spec != concrete:
+                    return None
+                custom_sizes.append(concrete)
+                dim_dynamics.append(DimDynamic.STATIC)
+            elif isinstance(dim_spec, str) and dim_spec in fw_hints:
+                existing = sym_nodes.get(dim_spec)
+                if existing is not None:
+                    if int(existing.hint) != concrete:
+                        return None
+                    custom_sizes.append(existing)
+                    dim_dynamics.append(DimDynamic.STATIC)
+                elif dim_spec in pending_names:
+                    # Same symbol twice on one placeholder: let first bind it,
+                    # fall back if repeated within a single tensor.
+                    return None
+                else:
+                    pending_names[dim_spec] = idx
+                    new_sym_bindings.append((idx, dim_spec))
+                    custom_sizes.append(concrete)
+                    dim_dynamics.append(DimDynamic.DYNAMIC)
+            elif isinstance(dim_spec, str):
+                try:
+                    parsed = sympy.sympify(dim_spec)
+                    free = parsed.free_symbols
+                    if not free or not all(str(s) in sym_nodes for s in free):
+                        return None
+                    subs_expr = {s: sym_nodes[str(s)].expr for s in free}
+                    subs_val = {s: int(sym_nodes[str(s)].hint) for s in free}
+                    if int(parsed.subs(subs_val)) != concrete:
+                        return None
+                    bound_expr = sympy.expand(parsed.subs(subs_expr))
+                    custom_sizes.append(
+                        self.shape_env.create_symintnode(bound_expr, hint=concrete)
+                    )
+                    dim_dynamics.append(DimDynamic.STATIC)
+                except Exception:
+                    return None
+            else:
+                return None
+
+        ctx = StatelessSymbolicContext(
+            dynamic_sizes=dim_dynamics,
+            dynamic_strides=[DimDynamic.INFER_STRIDE] * len(custom_sizes),
+        )
+        raw_sizes, raw_strides, raw_offset = (
+            self.shape_env._create_symbolic_sizes_strides_storage_offset(
+                tuple(custom_sizes),
+                ex_strides,
+                int(example.storage_offset()),
+                name,
+                ctx,
+            )
+        )
+        for idx, sym_name in new_sym_bindings:
+            sym_val = raw_sizes[idx]
+            if isinstance(sym_val, SymNode):
+                sym_nodes[sym_name] = sym_val
+
+        def _expr(value):
+            return value.expr if isinstance(value, SymNode) else sympy.sympify(value)
+
+        return (
+            [_expr(v) for v in raw_sizes],
+            [_expr(v) for v in raw_strides],
+            _expr(raw_offset),
+        )
 
     def _data_extent_expr(self, text: str):
         """A data-decided extent recorded on an input, in this region's symbols.
@@ -3757,6 +3902,7 @@ class GraphLowering(Interpreter):
             self.single_output,
             self.torchbind_constants,
             guard_sources=self.artifact_guard_sources,
+            fw_sym_summary=getattr(self, "artifact_fw_sym_summary", None),
         )
         return module
 
