@@ -75,68 +75,184 @@ static Tensor deform_conv2d_cpu_impl(
     const int64_t ker_w = dil_w * (kw - 1) + 1;
     const int64_t out_h = (H + 2 * pad_h - ker_h) / stride_h + 1;
     const int64_t out_w = (W + 2 * pad_w - ker_w) / stride_w + 1;
+    const int64_t out_hw = out_h * out_w;
+    const int64_t in_hw = H * W;
     const int64_t in_per_group = C / groups;
     const int64_t out_per_group = OC / groups;
     const int64_t c_per_off = C / offset_groups;
+    const int64_t k_hw = kh * kw;
+    const int64_t col_rows_per_group = in_per_group * k_hw;
+    const int64_t total_col_rows = C * k_hw;
 
     Tensor output = Tensor::empty({N, OC, out_h, out_w}, input.dtype(), input.device());
     if (output.numel() == 0) return output;
 
+    const DType acc_dtype = std::is_same_v<acc_t, double> ? DType::Float64 : DType::Float32;
+    Tensor col = Tensor::empty({N, total_col_rows, out_hw}, acc_dtype, input.device());
+
     const storage_t* in_ptr = input.data_ptr<storage_t>();
-    const storage_t* w_ptr = weight.data_ptr<storage_t>();
     const storage_t* off_ptr = offset.data_ptr<storage_t>();
     const storage_t* mask_ptr = use_mask ? mask.data_ptr<storage_t>() : nullptr;
-    const storage_t* bias_ptr = bias.has_value() ? bias->data_ptr<storage_t>() : nullptr;
-    storage_t* out_ptr = output.data_ptr<storage_t>();
-    const int64_t noff = offset_groups * kh * kw;
+    acc_t* col_ptr = col.data_ptr<acc_t>();
+    const int64_t noff = offset_groups * k_hw;
 
-    parallel_for(0, N, 1, [&](int64_t begin, int64_t end) {
-        for (int64_t n = begin; n < end; ++n) {
-            const storage_t* in_n = in_ptr + n * C * H * W;
-            const storage_t* off_n = off_ptr + n * 2 * noff * out_h * out_w;
-            const storage_t* mask_n = use_mask ? mask_ptr + n * noff * out_h * out_w : nullptr;
-            storage_t* out_n = out_ptr + n * OC * out_h * out_w;
-            for (int64_t oc = 0; oc < OC; ++oc) {
-                const int64_t g_w = oc / out_per_group;
-                const storage_t* w_oc = w_ptr + oc * in_per_group * kh * kw;
-                const acc_t bias_val = bias_ptr ? static_cast<acc_t>(bias_ptr[oc]) : acc_t(0);
-                storage_t* out_c = out_n + oc * out_h * out_w;
-                for (int64_t oy = 0; oy < out_h; ++oy) {
-                    for (int64_t ox = 0; ox < out_w; ++ox) {
-                        acc_t val = 0;
-                        for (int64_t i = 0; i < kh; ++i) {
-                            for (int64_t j = 0; j < kw; ++j) {
-                                const int64_t k = i * kw + j;
-                                for (int64_t ic = 0; ic < in_per_group; ++ic) {
-                                    const int64_t in_c = g_w * in_per_group + ic;
-                                    const int64_t g_o = in_c / c_per_off;
-                                    const storage_t* off_h_ch = off_n + (2 * g_o * kh * kw + 2 * k) * out_h * out_w;
-                                    const storage_t* off_w_ch = off_n + (2 * g_o * kh * kw + 2 * k + 1) * out_h * out_w;
-                                    const acc_t off_h = static_cast<acc_t>(off_h_ch[oy * out_w + ox]);
-                                    const acc_t off_w = static_cast<acc_t>(off_w_ch[oy * out_w + ox]);
-                                    const acc_t y = static_cast<acc_t>(oy) * stride_h - pad_h + i * dil_h + off_h;
-                                    const acc_t x = static_cast<acc_t>(ox) * stride_w - pad_w + j * dil_w + off_w;
-                                    int64_t y_low, x_low;
-                                    acc_t ly, lx, hy, hx;
-                                    acc_t v1, v2, v3, v4;
-                                    const acc_t sample = deform_bilinear_sample(
-                                        in_n + in_c * H * W, H, W, y, x,
-                                        y_low, x_low, ly, lx, hy, hx, &v1, &v2, &v3, &v4);
-                                    acc_t s = sample;
-                                    if (use_mask) {
-                                        const storage_t* mask_ch = mask_n + (g_o * kh * kw + k) * out_h * out_w;
-                                        s *= static_cast<acc_t>(mask_ch[oy * out_w + ox]);
-                                    }
-                                    val += static_cast<acc_t>(w_oc[(ic * kh + i) * kw + j]) * s;
-                                }
-                            }
+    // Deformable im2col: compute bilinear coordinates and weights once per
+    // (batch, offset_group, tap, spatial position) and reuse across every
+    // channel in the offset group, then contract with weights via BLAS GEMM.
+    const int64_t total_tasks = N * offset_groups * k_hw;
+    const int64_t work_per_task = std::max<int64_t>(1, c_per_off * out_hw);
+    const int64_t grain = std::max<int64_t>(1, parallel::GRAIN_SIZE / work_per_task);
+    parallel_for(0, total_tasks, grain, [&](int64_t begin, int64_t end) {
+        for (int64_t task = begin; task < end; ++task) {
+            const int64_t k = task % k_hw;
+            const int64_t tmp = task / k_hw;
+            const int64_t g_o = tmp % offset_groups;
+            const int64_t n = tmp / offset_groups;
+            const int64_t i = k / kw;
+            const int64_t j = k - i * kw;
+
+            const storage_t* in_n = in_ptr + n * C * in_hw;
+            const storage_t* off_n = off_ptr + n * 2 * noff * out_hw;
+            const storage_t* off_h_ch = off_n + (2 * g_o * k_hw + 2 * k) * out_hw;
+            const storage_t* off_w_ch = off_n + (2 * g_o * k_hw + 2 * k + 1) * out_hw;
+            const storage_t* mask_ch = use_mask
+                ? (mask_ptr + (n * noff + g_o * k_hw + k) * out_hw)
+                : nullptr;
+            acc_t* col_n = col_ptr + n * total_col_rows * out_hw;
+            const int64_t c_start = g_o * c_per_off;
+            const int64_t col_row_stride = k_hw * out_hw;
+            acc_t* col_base = col_n + (c_start * k_hw + k) * out_hw;
+
+            for (int64_t oy = 0; oy < out_h; ++oy) {
+                const acc_t base_y = static_cast<acc_t>(oy * stride_h - pad_h + i * dil_h);
+                const int64_t row_off = oy * out_w;
+                for (int64_t ox = 0; ox < out_w; ++ox) {
+                    const int64_t p = row_off + ox;
+                    const acc_t y = base_y + static_cast<acc_t>(off_h_ch[p]);
+                    const acc_t x = static_cast<acc_t>(ox * stride_w - pad_w + j * dil_w)
+                                  + static_cast<acc_t>(off_w_ch[p]);
+                    if (!(y > acc_t(-1) && y < acc_t(H) && x > acc_t(-1) && x < acc_t(W))) {
+                        acc_t* dst = col_base + p;
+                        for (int64_t c = 0; c < c_per_off; ++c) {
+                            dst[c * col_row_stride] = acc_t(0);
                         }
-                        out_c[oy * out_w + ox] = static_cast<storage_t>(val + bias_val);
+                        continue;
+                    }
+                    const int64_t y_low = static_cast<int64_t>(std::floor(y));
+                    const int64_t x_low = static_cast<int64_t>(std::floor(x));
+                    const int64_t y_high = y_low + 1;
+                    const int64_t x_high = x_low + 1;
+                    const acc_t ly = y - static_cast<acc_t>(y_low);
+                    const acc_t lx = x - static_cast<acc_t>(x_low);
+                    const acc_t hy = acc_t(1) - ly;
+                    const acc_t hx = acc_t(1) - lx;
+                    const acc_t m = use_mask ? static_cast<acc_t>(mask_ch[p]) : acc_t(1);
+                    const acc_t w1 = (hy * hx) * m;
+                    const acc_t w2 = (hy * lx) * m;
+                    const acc_t w3 = (ly * hx) * m;
+                    const acc_t w4 = (ly * lx) * m;
+
+                    acc_t* dst = col_base + p;
+                    if (y_low >= 0 && y_high < H && x_low >= 0 && x_high < W) {
+                        const int64_t idx1 = y_low * W + x_low;
+                        const int64_t idx2 = idx1 + 1;
+                        const int64_t idx3 = y_high * W + x_low;
+                        const int64_t idx4 = idx3 + 1;
+                        const storage_t* in_c = in_n + c_start * in_hw;
+                        for (int64_t c = 0; c < c_per_off; ++c) {
+                            const acc_t v =
+                                w1 * static_cast<acc_t>(in_c[idx1]) +
+                                w2 * static_cast<acc_t>(in_c[idx2]) +
+                                w3 * static_cast<acc_t>(in_c[idx3]) +
+                                w4 * static_cast<acc_t>(in_c[idx4]);
+                            dst[c * col_row_stride] = v;
+                            in_c += in_hw;
+                        }
+                    } else {
+                        const bool in_y0 = (y_low >= 0 && y_low < H);
+                        const bool in_y1 = (y_high >= 0 && y_high < H);
+                        const bool in_x0 = (x_low >= 0 && x_low < W);
+                        const bool in_x1 = (x_high >= 0 && x_high < W);
+                        const acc_t mw1 = (in_y0 && in_x0) ? w1 : acc_t(0);
+                        const acc_t mw2 = (in_y0 && in_x1) ? w2 : acc_t(0);
+                        const acc_t mw3 = (in_y1 && in_x0) ? w3 : acc_t(0);
+                        const acc_t mw4 = (in_y1 && in_x1) ? w4 : acc_t(0);
+                        const int64_t cy0 = in_y0 ? y_low : 0;
+                        const int64_t cy1 = in_y1 ? y_high : 0;
+                        const int64_t cx0 = in_x0 ? x_low : 0;
+                        const int64_t cx1 = in_x1 ? x_high : 0;
+                        const int64_t idx1 = cy0 * W + cx0;
+                        const int64_t idx2 = cy0 * W + cx1;
+                        const int64_t idx3 = cy1 * W + cx0;
+                        const int64_t idx4 = cy1 * W + cx1;
+                        const storage_t* in_c = in_n + c_start * in_hw;
+                        for (int64_t c = 0; c < c_per_off; ++c) {
+                            const acc_t v =
+                                mw1 * static_cast<acc_t>(in_c[idx1]) +
+                                mw2 * static_cast<acc_t>(in_c[idx2]) +
+                                mw3 * static_cast<acc_t>(in_c[idx3]) +
+                                mw4 * static_cast<acc_t>(in_c[idx4]);
+                            dst[c * col_row_stride] = v;
+                            in_c += in_hw;
+                        }
                     }
                 }
             }
         }
     });
+
+    Tensor w_acc = (weight.dtype() == acc_dtype) ? weight : weight.to(acc_dtype);
+    const storage_t* bias_ptr = bias.has_value() ? bias->data_ptr<storage_t>() : nullptr;
+    storage_t* out_ptr = output.data_ptr<storage_t>();
+
+    if (groups == 1) {
+        Tensor w_2d = w_acc.reshape({OC, total_col_rows});
+        for (int64_t n = 0; n < N; ++n) {
+            Tensor col_n = col.select(0, n);
+            Tensor prod = w_2d.mm(col_n);
+            const acc_t* p_ptr = prod.data_ptr<acc_t>();
+            storage_t* out_n = out_ptr + n * OC * out_hw;
+            if (bias_ptr != nullptr) {
+                for (int64_t oc = 0; oc < OC; ++oc) {
+                    const acc_t b_val = static_cast<acc_t>(bias_ptr[oc]);
+                    const acc_t* src_row = p_ptr + oc * out_hw;
+                    storage_t* dst_row = out_n + oc * out_hw;
+                    for (int64_t p = 0; p < out_hw; ++p) {
+                        dst_row[p] = static_cast<storage_t>(src_row[p] + b_val);
+                    }
+                }
+            } else if constexpr (std::is_same_v<storage_t, acc_t>) {
+                std::copy_n(p_ptr, OC * out_hw, out_n);
+            } else {
+                const int64_t count = OC * out_hw;
+                for (int64_t p = 0; p < count; ++p) {
+                    out_n[p] = static_cast<storage_t>(p_ptr[p]);
+                }
+            }
+        }
+    } else {
+        Tensor w_3d = w_acc.reshape({groups, out_per_group, col_rows_per_group});
+        for (int64_t n = 0; n < N; ++n) {
+            Tensor col_n = col.select(0, n);
+            storage_t* out_n = out_ptr + n * OC * out_hw;
+            for (int64_t g = 0; g < groups; ++g) {
+                Tensor w_g = w_3d.select(0, g);
+                Tensor col_g = col_n.narrow(0, g * col_rows_per_group, col_rows_per_group);
+                Tensor prod = w_g.mm(col_g);
+                const acc_t* p_ptr = prod.data_ptr<acc_t>();
+                const int64_t oc_base = g * out_per_group;
+                storage_t* out_g = out_n + oc_base * out_hw;
+                for (int64_t oc = 0; oc < out_per_group; ++oc) {
+                    const acc_t b_val = bias_ptr ? static_cast<acc_t>(bias_ptr[oc_base + oc]) : acc_t(0);
+                    const acc_t* src_row = p_ptr + oc * out_hw;
+                    storage_t* dst_row = out_g + oc * out_hw;
+                    for (int64_t p = 0; p < out_hw; ++p) {
+                        dst_row[p] = static_cast<storage_t>(src_row[p] + b_val);
+                    }
+                }
+            }
+        }
+    }
     return output;
 }
 

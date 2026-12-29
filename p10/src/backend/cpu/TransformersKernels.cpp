@@ -590,27 +590,31 @@ void rope_loop(const T* input, T* output, const C* cos, const C* sin,
                int64_t pairs, int64_t tokens, int64_t half_dim,
                int64_t table_rows, int64_t position_offset,
                bool negate_sin) {
+  if (pairs == 0 || half_dim == 0) return;
+  const int64_t total_rows = pairs / half_dim;
+  const int64_t head_dim = 2 * half_dim;
+  const int64_t row_grain = std::max<int64_t>(1, parallel::GRAIN_SIZE / head_dim);
   using Acc = std::conditional_t<std::is_same_v<T, double>, double, float>;
-  parallel::parallel_for(0, pairs, parallel::GRAIN_SIZE,
+  parallel::parallel_for(0, total_rows, row_grain,
                          [&](int64_t begin, int64_t end) {
-    for (int64_t pair = begin; pair < end; ++pair) {
-      const int64_t row = pair / half_dim;
-      const int64_t pair_in_row = pair - row * half_dim;
+    for (int64_t row = begin; row < end; ++row) {
       const int64_t token = row % tokens;
-      const int64_t table_row = table_rows == 1
-                                    ? 0
-                                    : position_offset + token;
-      const int64_t input_offset = row * (2 * half_dim) + 2 * pair_in_row;
-      const int64_t table_offset = table_row * half_dim + pair_in_row;
-      const Acc x0 = static_cast<Acc>(input[input_offset]);
-      const Acc x1 = static_cast<Acc>(input[input_offset + 1]);
-      const Acc c = static_cast<Acc>(cos[table_offset]);
-      const Acc raw_sin = static_cast<Acc>(sin[table_offset]);
-      // The rotation is orthogonal, so its transpose is the same rotation
-      // with the sine reversed.
-      const Acc s = negate_sin ? -raw_sin : raw_sin;
-      output[input_offset] = static_cast<T>(x0 * c - x1 * s);
-      output[input_offset + 1] = static_cast<T>(x0 * s + x1 * c);
+      const int64_t table_row = table_rows == 1 ? 0 : position_offset + token;
+      const T* in_row = input + row * head_dim;
+      T* out_row = output + row * head_dim;
+      const C* cos_row = cos + table_row * half_dim;
+      const C* sin_row = sin + table_row * half_dim;
+      for (int64_t j = 0; j < half_dim; ++j) {
+        const Acc x0 = static_cast<Acc>(in_row[2 * j]);
+        const Acc x1 = static_cast<Acc>(in_row[2 * j + 1]);
+        const Acc c = static_cast<Acc>(cos_row[j]);
+        const Acc raw_sin = static_cast<Acc>(sin_row[j]);
+        // The rotation is orthogonal, so its transpose is the same rotation
+        // with the sine reversed.
+        const Acc s = negate_sin ? -raw_sin : raw_sin;
+        out_row[2 * j] = static_cast<T>(x0 * c - x1 * s);
+        out_row[2 * j + 1] = static_cast<T>(x0 * s + x1 * c);
+      }
     }
   });
 }
@@ -649,41 +653,187 @@ std::tuple<Tensor, Tensor> rope_pair_typed(
       static_cast<std::vector<int64_t>>(key_c.shape()), key_c.dtype(),
       key_c.device());
 
-  const int64_t query_pairs = query_c.numel() / 2;
-  const int64_t key_pairs = key_c.numel() / 2;
+  const int64_t half_dim = table.half_dim;
+  const int64_t head_dim = 2 * half_dim;
+  const T* q_in = query_c.data_ptr<T>();
+  T* q_out = query_out.data_ptr<T>();
+  const T* k_in = key_c.data_ptr<T>();
+  T* k_out = key_out.data_ptr<T>();
+  const C* cos_ptr = cos_c.data_ptr<C>();
+  const C* sin_ptr = sin_c.data_ptr<C>();
+
+  const int64_t q_rows = head_dim > 0 ? (query_c.numel() / head_dim) : 0;
+  const int64_t k_rows = head_dim > 0 ? (key_c.numel() / head_dim) : 0;
+  const int64_t total_rows = q_rows + k_rows;
+  const int64_t row_grain = std::max<int64_t>(1, parallel::GRAIN_SIZE / std::max<int64_t>(1, head_dim));
   using Acc = std::conditional_t<std::is_same_v<T, double>, double, float>;
   parallel::parallel_for(
-      0, query_pairs + key_pairs, parallel::GRAIN_SIZE,
+      0, total_rows, row_grain,
       [&](int64_t begin, int64_t end) {
-        for (int64_t pair = begin; pair < end; ++pair) {
-          const T* input = query_c.data_ptr<T>();
-          T* output = query_out.data_ptr<T>();
-          int64_t local_pair = pair;
-          int64_t tokens = query_tokens;
-          if (pair >= query_pairs) {
-            local_pair -= query_pairs;
-            input = key_c.data_ptr<T>();
-            output = key_out.data_ptr<T>();
-            tokens = key_tokens;
-          }
-          const int64_t row = local_pair / table.half_dim;
-          const int64_t pair_in_row = local_pair - row * table.half_dim;
+        for (int64_t idx = begin; idx < end; ++idx) {
+          const bool is_key = idx >= q_rows;
+          const int64_t row = is_key ? (idx - q_rows) : idx;
+          const int64_t tokens = is_key ? key_tokens : query_tokens;
+          const T* in_row = (is_key ? k_in : q_in) + row * head_dim;
+          T* out_row = (is_key ? k_out : q_out) + row * head_dim;
           const int64_t token = row % tokens;
-          const int64_t table_row = table.rows == 1
-                                        ? 0
-                                        : position_offset + token;
-          const int64_t input_offset =
-              row * (2 * table.half_dim) + 2 * pair_in_row;
-          const int64_t table_offset = table_row * table.half_dim + pair_in_row;
-          const Acc x0 = static_cast<Acc>(input[input_offset]);
-          const Acc x1 = static_cast<Acc>(input[input_offset + 1]);
-          const Acc c = static_cast<Acc>(cos_c.data_ptr<C>()[table_offset]);
-          const Acc s = static_cast<Acc>(sin_c.data_ptr<C>()[table_offset]);
-          output[input_offset] = static_cast<T>(x0 * c - x1 * s);
-          output[input_offset + 1] = static_cast<T>(x0 * s + x1 * c);
+          const int64_t table_row = table.rows == 1 ? 0 : position_offset + token;
+          const C* cos_row = cos_ptr + table_row * half_dim;
+          const C* sin_row = sin_ptr + table_row * half_dim;
+          for (int64_t j = 0; j < half_dim; ++j) {
+            const Acc x0 = static_cast<Acc>(in_row[2 * j]);
+            const Acc x1 = static_cast<Acc>(in_row[2 * j + 1]);
+            const Acc c = static_cast<Acc>(cos_row[j]);
+            const Acc s = static_cast<Acc>(sin_row[j]);
+            out_row[2 * j] = static_cast<T>(x0 * c - x1 * s);
+            out_row[2 * j + 1] = static_cast<T>(x0 * s + x1 * c);
+          }
         }
       });
   return std::make_tuple(query_out, key_out);
+}
+
+template <typename T, typename C>
+void rope_neox_cpu_typed(const Tensor& input, Tensor& output, const Tensor& cos,
+                         const Tensor& sin, bool negate_sin) {
+  const int64_t B = input.size(0);
+  const int64_t H = input.size(1);
+  const int64_t tokens = input.size(2);
+  const int64_t D = input.size(3);
+  const int64_t half_dim = D / 2;
+  const int64_t in_b_stride = input.stride(0);
+  const int64_t in_h_stride = input.stride(1);
+  const int64_t in_t_stride = input.stride(2);
+  const int64_t out_b_stride = output.stride(0);
+  const int64_t out_h_stride = output.stride(1);
+  const int64_t out_t_stride = output.stride(2);
+  const int64_t c_b_stride = cos.stride(0);
+  const int64_t c_t_stride = cos.stride(1);
+  const int64_t s_b_stride = sin.stride(0);
+  const int64_t s_t_stride = sin.stride(1);
+
+  const T* in_ptr = input.data_ptr<T>();
+  T* out_ptr = output.data_ptr<T>();
+  const C* cos_ptr = cos.data_ptr<C>();
+  const C* sin_ptr = sin.data_ptr<C>();
+
+  const int64_t total_rows = B * H * tokens;
+  const int64_t row_grain = std::max<int64_t>(1, parallel::GRAIN_SIZE / std::max<int64_t>(1, D));
+  using Acc = std::conditional_t<std::is_same_v<T, double>, double, float>;
+
+  parallel::parallel_for(0, total_rows, row_grain, [&](int64_t begin, int64_t end) {
+    for (int64_t row = begin; row < end; ++row) {
+      const int64_t t = row % tokens;
+      const int64_t bh = row / tokens;
+      const int64_t h = bh % H;
+      const int64_t b = bh / H;
+      const T* x_hi_in = in_ptr + b * in_b_stride + h * in_h_stride + t * in_t_stride;
+      const T* x_lo_in = x_hi_in + half_dim;
+      T* y_hi_out = out_ptr + b * out_b_stride + h * out_h_stride + t * out_t_stride;
+      T* y_lo_out = y_hi_out + half_dim;
+      const C* c_row = cos_ptr + b * c_b_stride + t * c_t_stride;
+      const C* s_row = sin_ptr + b * s_b_stride + t * s_t_stride;
+      if (!negate_sin) {
+        for (int64_t j = 0; j < half_dim; ++j) {
+          const Acc x0 = static_cast<Acc>(x_hi_in[j]);
+          const Acc x1 = static_cast<Acc>(x_lo_in[j]);
+          const Acc c = static_cast<Acc>(c_row[j]);
+          const Acc s = static_cast<Acc>(s_row[j]);
+          y_hi_out[j] = static_cast<T>(x0 * c - x1 * s);
+          y_lo_out[j] = static_cast<T>(x1 * c + x0 * s);
+        }
+      } else {
+        for (int64_t j = 0; j < half_dim; ++j) {
+          const Acc x0 = static_cast<Acc>(x_hi_in[j]);
+          const Acc x1 = static_cast<Acc>(x_lo_in[j]);
+          const Acc c = static_cast<Acc>(c_row[j]);
+          const Acc s = -static_cast<Acc>(s_row[j]);
+          y_hi_out[j] = static_cast<T>(x0 * c - x1 * s);
+          y_lo_out[j] = static_cast<T>(x1 * c + x0 * s);
+        }
+      }
+    }
+  });
+}
+
+Tensor rope_neox_cpu_impl(const Tensor& input, const Tensor& cos,
+                          const Tensor& sin, bool negate_sin) {
+  if (input.dim() != 4) {
+    TP_THROW(RuntimeError,
+             "fused_rope_neox: input must be 4D [batch, heads, tokens, width]");
+  }
+  if (!rope_float_dtype(input.dtype())) {
+    TP_THROW(NotImplementedError,
+             "fused_rope_neox: only float32/float64/float16/bfloat16 are "
+             "supported");
+  }
+  const int64_t B = input.size(0), H = input.size(1);
+  const int64_t tokens = input.size(2), D = input.size(3);
+  if ((D & 1) != 0) {
+    TP_THROW(RuntimeError, "fused_rope_neox: the head width must be even");
+  }
+  const int64_t half_dim = D / 2;
+  if (cos.dim() != 3 || sin.dim() != 3 || cos.size(0) != B ||
+      sin.size(0) != B || cos.size(1) != tokens || sin.size(1) != tokens ||
+      cos.size(2) != half_dim || sin.size(2) != half_dim) {
+    TP_THROW(RuntimeError,
+             "fused_rope_neox: cos and sin must be [batch, tokens, width/2]");
+  }
+  if (cos.dtype() != sin.dtype() || !rope_float_dtype(cos.dtype())) {
+    TP_THROW(RuntimeError,
+             "fused_rope_neox: cos and sin must have the same floating dtype");
+  }
+  if (input.device() != cos.device() || input.device() != sin.device()) {
+    TP_THROW(DeviceMismatchError,
+             "fused_rope_neox: input and cos/sin must be on the same device");
+  }
+  Tensor input_c = input.stride(3) == 1 ? input : input.contiguous();
+  Tensor cos_c = cos.stride(2) == 1 ? cos : cos.contiguous();
+  Tensor sin_c = sin.stride(2) == 1 ? sin : sin.contiguous();
+  Tensor output = Tensor::empty({B, H, tokens, D}, input.dtype(),
+                                input.device());
+  if (output.numel() == 0) {
+    return output;
+  }
+  switch (input.dtype()) {
+    case DType::Float32:
+      if (cos.dtype() == DType::Float32) {
+        rope_neox_cpu_typed<float, float>(input_c, output, cos_c, sin_c, negate_sin);
+      } else if (cos.dtype() == DType::Float64) {
+        rope_neox_cpu_typed<float, double>(input_c, output, cos_c, sin_c, negate_sin);
+      } else {
+        TP_THROW(RuntimeError, "fused_rope_neox: unsupported table dtype");
+      }
+      break;
+    case DType::Float64:
+      if (cos.dtype() == DType::Float64) {
+        rope_neox_cpu_typed<double, double>(input_c, output, cos_c, sin_c, negate_sin);
+      } else {
+        TP_THROW(RuntimeError, "fused_rope_neox: unsupported table dtype");
+      }
+      break;
+    case DType::Float16:
+      if (cos.dtype() == DType::Float16) {
+        rope_neox_cpu_typed<Half, Half>(input_c, output, cos_c, sin_c, negate_sin);
+      } else if (cos.dtype() == DType::Float32) {
+        rope_neox_cpu_typed<Half, float>(input_c, output, cos_c, sin_c, negate_sin);
+      } else {
+        TP_THROW(RuntimeError, "fused_rope_neox: unsupported table dtype");
+      }
+      break;
+    case DType::BFloat16:
+      if (cos.dtype() == DType::BFloat16) {
+        rope_neox_cpu_typed<BFloat16, BFloat16>(input_c, output, cos_c, sin_c, negate_sin);
+      } else if (cos.dtype() == DType::Float32) {
+        rope_neox_cpu_typed<BFloat16, float>(input_c, output, cos_c, sin_c, negate_sin);
+      } else {
+        TP_THROW(RuntimeError, "fused_rope_neox: unsupported table dtype");
+      }
+      break;
+    default:
+      TP_THROW(NotImplementedError, "fused_rope_neox: unsupported dtype");
+  }
+  return output;
 }
 
 template <typename T>
@@ -820,6 +970,17 @@ std::tuple<Tensor, Tensor> fused_rope_cpu(
     default:
       TP_THROW(NotImplementedError, "fused_rope: unsupported input dtype");
   }
+}
+
+Tensor fused_rope_neox_cpu(const Tensor& input, const Tensor& cos,
+                           const Tensor& sin) {
+  return rope_neox_cpu_impl(input, cos, sin, /*negate_sin=*/false);
+}
+
+Tensor fused_rope_neox_backward_cpu(const Tensor& grad_out, const Tensor& input,
+                                    const Tensor& cos, const Tensor& sin) {
+  (void)input;
+  return rope_neox_cpu_impl(grad_out, cos, sin, /*negate_sin=*/true);
 }
 // ---------------------------------------------------------------------------
 // Private SDPA backends (dispatcher contracts declared in the operator
@@ -1692,6 +1853,8 @@ TENSORPLAY_LIBRARY_IMPL(CPU, TransformersKernels) {
   m.impl("rotary_embedding", rotary_embedding_cpu);
   m.impl("rotary_embedding_backward", rotary_embedding_backward_cpu);
   m.impl("fused_rope", fused_rope_cpu);
+  m.impl("_fused_rope_neox", fused_rope_neox_cpu);
+  m.impl("_fused_rope_neox_backward", fused_rope_neox_backward_cpu);
 }
 
 } // namespace cpu
