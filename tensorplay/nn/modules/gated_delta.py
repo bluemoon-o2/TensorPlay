@@ -58,57 +58,88 @@ def _has_cuda_gdn_ops() -> bool:
     )
 
 
-class _GdnChunkDecayFn(tensorplay.autograd.Function):
-    @staticmethod
-    def forward(ctx, g: Tensor) -> Tensor:
-        decay = tensorplay._C._gdn_chunk_decay_fwd(g)
-        ctx.save_for_backward(decay, g)
-        return decay
+_GDN_CUDA_OPS: Optional[tuple] = None
 
-    @staticmethod
-    def backward(ctx, grad_decay: Tensor) -> Tensor:
-        decay, g = ctx.saved_tensors
+
+def _get_cuda_gdn_ops():
+    """Lazily register and return native CUDA GDN custom ops.
+
+    Deferred past module import so ``tensorplay.library`` is fully initialized
+    before registering custom operators.
+    """
+    global _GDN_CUDA_OPS
+    if _GDN_CUDA_OPS is not None:
+        return _GDN_CUDA_OPS
+
+    library = tensorplay.library
+
+    @library.custom_op("gdn::_chunk_decay_bwd", mutates_args=())
+    def _gdn_chunk_decay_bwd_op(grad_decay: Tensor, decay: Tensor, g: Tensor) -> Tensor:
         return tensorplay._C._gdn_chunk_decay_bwd(grad_decay, decay, g)
 
+    @_gdn_chunk_decay_bwd_op.register_fake
+    def _(grad_decay: Tensor, decay: Tensor, g: Tensor) -> Tensor:
+        return tensorplay.empty_like(g)
 
-class _GdnUnitLowerTriInvFn(tensorplay.autograd.Function):
-    @staticmethod
-    def forward(ctx, strict_lower: Tensor) -> Tensor:
-        inv = tensorplay._C._gdn_unit_lower_tri_inv_fwd(strict_lower)
-        ctx.save_for_backward(inv)
-        return inv
+    @library.custom_op("gdn::_chunk_decay_fwd", mutates_args=())
+    def _gdn_chunk_decay_fwd_op(g: Tensor) -> Tensor:
+        return tensorplay._C._gdn_chunk_decay_fwd(g)
 
-    @staticmethod
-    def backward(ctx, grad_inv: Tensor) -> Tensor:
-        (inv,) = ctx.saved_tensors
+    @_gdn_chunk_decay_fwd_op.register_fake
+    def _(g: Tensor) -> Tensor:
+        return tensorplay.empty((*g.shape, g.shape[-1]), dtype=g.dtype, device=g.device)
+
+    def _decay_setup(ctx, inputs, output):
+        (g,) = inputs
+        ctx.save_for_backward(output, g)
+
+    def _decay_bwd(ctx, grad_decay):
+        if grad_decay is None:
+            return (None,)
+        decay, g = ctx.saved_tensors
+        return (_gdn_chunk_decay_bwd_op(grad_decay, decay, g),)
+
+    _gdn_chunk_decay_fwd_op.register_autograd(_decay_bwd, setup_context=_decay_setup)
+
+    @library.custom_op("gdn::_unit_lower_tri_inv_bwd", mutates_args=())
+    def _gdn_unit_lower_tri_inv_bwd_op(grad_inv: Tensor, inv: Tensor) -> Tensor:
         return tensorplay._C._gdn_unit_lower_tri_inv_bwd(grad_inv, inv)
 
+    @_gdn_unit_lower_tri_inv_bwd_op.register_fake
+    def _(grad_inv: Tensor, inv: Tensor) -> Tensor:
+        return tensorplay.empty_like(inv)
 
-class _GdnChunkScanFn(tensorplay.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        value: Tensor,
+    @library.custom_op("gdn::_unit_lower_tri_inv_fwd", mutates_args=())
+    def _gdn_unit_lower_tri_inv_fwd_op(strict_lower: Tensor) -> Tensor:
+        return tensorplay._C._gdn_unit_lower_tri_inv_fwd(strict_lower)
+
+    @_gdn_unit_lower_tri_inv_fwd_op.register_fake
+    def _(strict_lower: Tensor) -> Tensor:
+        return tensorplay.empty_like(strict_lower)
+
+    def _inv_setup(ctx, inputs, output):
+        ctx.save_for_backward(output)
+
+    def _inv_bwd(ctx, grad_inv):
+        if grad_inv is None:
+            return (None,)
+        (inv,) = ctx.saved_tensors
+        return (_gdn_unit_lower_tri_inv_bwd_op(grad_inv, inv),)
+
+    _gdn_unit_lower_tri_inv_fwd_op.register_autograd(_inv_bwd, setup_context=_inv_setup)
+
+    @library.custom_op("gdn::_chunk_scan_bwd", mutates_args=())
+    def _gdn_chunk_scan_bwd_op(
+        grad_out: Tensor,
+        grad_final_state: Optional[Tensor],
         k_cumdecay: Tensor,
         q_scaled: Tensor,
         attn_all: Tensor,
         last_exp: Tensor,
         k_decay_t: Tensor,
-        initial_state: Tensor,
-    ) -> tuple[Tensor, Tensor]:
-        out, final_state, states_hist, v_new_all = tensorplay._C._gdn_chunk_scan_fwd(
-            value, k_cumdecay, q_scaled, attn_all, last_exp, k_decay_t, initial_state
-        )
-        ctx.save_for_backward(
-            k_cumdecay, q_scaled, attn_all, last_exp, k_decay_t, states_hist, v_new_all
-        )
-        return out, final_state
-
-    @staticmethod
-    def backward(ctx, grad_out: Tensor, grad_final_state: Optional[Tensor]):
-        k_cumdecay, q_scaled, attn_all, last_exp, k_decay_t, states_hist, v_new_all = (
-            ctx.saved_tensors
-        )
+        states_hist: Tensor,
+        v_new_all: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         return tensorplay._C._gdn_chunk_scan_bwd(
             grad_out,
             grad_final_state,
@@ -120,6 +151,123 @@ class _GdnChunkScanFn(tensorplay.autograd.Function):
             states_hist,
             v_new_all,
         )
+
+    @_gdn_chunk_scan_bwd_op.register_fake
+    def _(
+        grad_out: Tensor,
+        grad_final_state: Optional[Tensor],
+        k_cumdecay: Tensor,
+        q_scaled: Tensor,
+        attn_all: Tensor,
+        last_exp: Tensor,
+        k_decay_t: Tensor,
+        states_hist: Tensor,
+        v_new_all: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        bh, _chunks, _c, dv = grad_out.shape
+        dk = k_cumdecay.shape[-1]
+        return (
+            tensorplay.empty_like(grad_out),
+            tensorplay.empty_like(k_cumdecay),
+            tensorplay.empty_like(q_scaled),
+            tensorplay.empty_like(attn_all),
+            tensorplay.empty_like(last_exp),
+            tensorplay.empty_like(k_decay_t),
+            tensorplay.empty((bh, dk, dv), dtype=tensorplay.float32, device=grad_out.device),
+        )
+
+    @library.custom_op("gdn::_chunk_scan_fwd", mutates_args=())
+    def _gdn_chunk_scan_fwd_op(
+        value: Tensor,
+        k_cumdecay: Tensor,
+        q_scaled: Tensor,
+        attn_all: Tensor,
+        last_exp: Tensor,
+        k_decay_t: Tensor,
+        initial_state: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        return tensorplay._C._gdn_chunk_scan_fwd(
+            value, k_cumdecay, q_scaled, attn_all, last_exp, k_decay_t, initial_state
+        )
+
+    @_gdn_chunk_scan_fwd_op.register_fake
+    def _(
+        value: Tensor,
+        k_cumdecay: Tensor,
+        q_scaled: Tensor,
+        attn_all: Tensor,
+        last_exp: Tensor,
+        k_decay_t: Tensor,
+        initial_state: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        bh, chunks, c, dv = value.shape
+        dk = k_cumdecay.shape[-1]
+        return (
+            tensorplay.empty((bh, chunks, c, dv), dtype=value.dtype, device=value.device),
+            tensorplay.empty((bh, dk, dv), dtype=tensorplay.float32, device=value.device),
+            tensorplay.empty((chunks + 1, bh, dk, dv), dtype=tensorplay.float32, device=value.device),
+            tensorplay.empty((bh, chunks, c, dv), dtype=value.dtype, device=value.device),
+        )
+
+    def _scan_setup(ctx, inputs, output):
+        _, k_cumdecay, q_scaled, attn_all, last_exp, k_decay_t, _ = inputs
+        _, _, states_hist, v_new_all = output
+        ctx.save_for_backward(
+            k_cumdecay, q_scaled, attn_all, last_exp, k_decay_t, states_hist, v_new_all
+        )
+
+    def _scan_bwd(ctx, grad_out, grad_final_state, _grad_states_hist, _grad_v_new_all):
+        k_cumdecay, q_scaled, attn_all, last_exp, k_decay_t, states_hist, v_new_all = (
+            ctx.saved_tensors
+        )
+        if grad_out is None:
+            grad_out = tensorplay.zeros_like(v_new_all)
+        return _gdn_chunk_scan_bwd_op(
+            grad_out,
+            grad_final_state,
+            k_cumdecay,
+            q_scaled,
+            attn_all,
+            last_exp,
+            k_decay_t,
+            states_hist,
+            v_new_all,
+        )
+
+    _gdn_chunk_scan_fwd_op.register_autograd(_scan_bwd, setup_context=_scan_setup)
+
+    _GDN_CUDA_OPS = (
+        _gdn_chunk_decay_fwd_op,
+        _gdn_unit_lower_tri_inv_fwd_op,
+        _gdn_chunk_scan_fwd_op,
+    )
+    return _GDN_CUDA_OPS
+
+
+def _gdn_chunk_decay(g: Tensor) -> Tensor:
+    decay_op, _, _ = _get_cuda_gdn_ops()
+    return decay_op(g)
+
+
+def _gdn_unit_lower_tri_inv(strict_lower: Tensor) -> Tensor:
+    _, inv_op, _ = _get_cuda_gdn_ops()
+    return inv_op(strict_lower)
+
+
+def _gdn_chunk_scan(
+    value: Tensor,
+    k_cumdecay: Tensor,
+    q_scaled: Tensor,
+    attn_all: Tensor,
+    last_exp: Tensor,
+    k_decay_t: Tensor,
+    initial_state: Tensor,
+) -> tuple[Tensor, Tensor]:
+    _, _, scan_op = _get_cuda_gdn_ops()
+    out, final_state, _, _ = scan_op(
+        value, k_cumdecay, q_scaled, attn_all, last_exp, k_decay_t, initial_state
+    )
+    return out, final_state
 
 
 def _invert_unit_lower_triangular_py(strict_lower: Tensor) -> Tensor:
@@ -161,7 +309,7 @@ def _lower_recurrence(lower: Tensor) -> Tensor:
         and neg_lower.shape[-1] <= 64
         and _has_cuda_gdn_ops()
     ):
-        return _GdnUnitLowerTriInvFn.apply(neg_lower)
+        return _gdn_unit_lower_tri_inv(neg_lower)
     return _invert_unit_lower_triangular_py(neg_lower)
 
 
@@ -232,10 +380,10 @@ def chunk_gated_delta_rule_fast(
     g_cum = g.float().reshape(batch, heads, chunks, chunk_size).cumsum(dim=-1)
 
     if use_native:
-        decay = _GdnChunkDecayFn.apply(g_cum)
+        decay = _gdn_chunk_decay(g_cum)
         kk_f32 = (k_beta @ k_m.transpose(-1, -2)).float()
         inner = -(kk_f32 * decay).tril(diagonal=-1)
-        inverse = _GdnUnitLowerTriInvFn.apply(inner)
+        inverse = _gdn_unit_lower_tri_inv(inner)
     else:
         decay = (g_cum.unsqueeze(-1) - g_cum.unsqueeze(-2)).tril().clamp(max=0.0).exp().tril()
         inner = -(k_beta @ k_m.transpose(-1, -2) * decay).tril(diagonal=-1)
@@ -264,7 +412,7 @@ def chunk_gated_delta_rule_fast(
 
     if use_native:
         bh = batch * heads
-        out_4d, final_state_3d = _GdnChunkScanFn.apply(
+        out_4d, final_state_3d = _gdn_chunk_scan(
             value.reshape(bh, chunks, chunk_size, value_dim),
             k_cumdecay.reshape(bh, chunks, chunk_size, key_dim),
             q_scaled.reshape(bh, chunks, chunk_size, key_dim),

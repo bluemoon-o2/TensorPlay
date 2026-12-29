@@ -248,6 +248,33 @@ def _placeholders(tracer: DispatchTracer, values: Sequence[Any], prefix: str, *,
     return nodes
 
 
+def _storage_layout_key(tensor: Any) -> tuple[Any, ...] | None:
+    """Identity key for matching a detached alias back to a live tracked tensor."""
+
+    if (
+        not _is_tensor(tensor)
+        or getattr(tensor, "is_meta", False)
+        or tensor.layout != tensorplay.strided
+    ):
+        return None
+    try:
+        if tensor.numel() == 0:
+            return None
+        ptr = int(tensor.data_ptr())
+    except RuntimeError:
+        return None
+    if ptr == 0:
+        return None
+    return (
+        ptr,
+        tuple(str(s) for s in tensor.shape),
+        tuple(str(s) for s in tensor.stride()),
+        str(tensor.storage_offset()),
+        tensor.dtype,
+        str(tensor.device),
+    )
+
+
 class _TaggingTracer(DispatchTracer):
     """Tags every node recorded while ``backward`` is set."""
 
@@ -260,6 +287,37 @@ class _TaggingTracer(DispatchTracer):
         self.native_shape_values = {}
         self.static_autograd_metadata = False
         self.static_tensors: set[int] = set()
+        # Maps live forward tensors by (data_ptr, layout) so a cycle-breaking
+        # detached TensorImpl saved by a custom op's save_for_backward(output)
+        # resolves back to its forward producer node during backward tracing
+        # instead of being frozen as a trace-time constant.
+        self._fwd_storage_index: dict[tuple[Any, ...], tuple[Any, Any]] = {}
+
+    def track(self, tensor, node):
+        super().track(tensor, node)
+        if not self.backward:
+            key = _storage_layout_key(tensor)
+            if key is not None:
+                self._fwd_storage_index[key] = (tensor, node)
+
+    def _producer(self, tensor):
+        node = super()._producer(tensor)
+        if node is not None:
+            return node
+        if self.backward:
+            key = _storage_layout_key(tensor)
+            if key is not None:
+                hit = self._fwd_storage_index.get(key)
+                if hit is not None:
+                    _ref_tensor, node = hit
+                    ref = (
+                        tensor
+                        if self.record_values
+                        else tensorplay._C._WeakTensorRef(tensor)
+                    )
+                    self._tracked[tensor._impl_id] = (ref, node)
+                    return node
+        return None
 
     def mark_static_prefix(self, values, count):
         for value in list(values)[: max(0, int(count))]:
@@ -677,22 +735,68 @@ def _trace_joint(
     )
 
 
+_C_IS_AUTOCAST_ENABLED = getattr(getattr(tensorplay, "_C", None), "is_autocast_enabled", None)
+_C_SET_AUTOCAST_ENABLED = getattr(getattr(tensorplay, "_C", None), "set_autocast_enabled", None)
+
+
 def _is_any_autocast_enabled() -> bool:
     """Whether autocast is currently active on any supported device."""
 
-    check = getattr(getattr(tensorplay, "_C", None), "is_autocast_enabled", None)
+    check = _C_IS_AUTOCAST_ENABLED
     if check is None:
         return False
-    for dev in ("cuda", "cpu"):
-        try:
-            if check(dev):
-                return True
-        except (RuntimeError, ValueError):
-            pass
+    try:
+        if check("cuda"):
+            return True
+    except (RuntimeError, ValueError):
+        pass
+    try:
+        if check("cpu"):
+            return True
+    except (RuntimeError, ValueError):
+        pass
     return False
 
 
-@contextlib.contextmanager
+class _DisableAutocastContext:
+    """Low-overhead context manager that suspends active CUDA/CPU autocast."""
+
+    __slots__ = ("_prev_cuda", "_prev_cpu")
+
+    def __init__(self) -> None:
+        self._prev_cuda = False
+        self._prev_cpu = False
+
+    def __enter__(self) -> None:
+        check = _C_IS_AUTOCAST_ENABLED
+        setter = _C_SET_AUTOCAST_ENABLED
+        if check is None or setter is None:
+            return
+        try:
+            if check("cuda"):
+                setter("cuda", False)
+                self._prev_cuda = True
+        except (RuntimeError, ValueError):
+            pass
+        try:
+            if check("cpu"):
+                setter("cpu", False)
+                self._prev_cpu = True
+        except (RuntimeError, ValueError):
+            pass
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        setter = _C_SET_AUTOCAST_ENABLED
+        if setter is not None:
+            if self._prev_cuda:
+                setter("cuda", True)
+                self._prev_cuda = False
+            if self._prev_cpu:
+                setter("cpu", True)
+                self._prev_cpu = False
+        return False
+
+
 def _disable_autocast() -> Any:
     """Temporarily disable autocast while compiling or running a traced graph.
 
@@ -701,29 +805,7 @@ def _disable_autocast() -> Any:
     those explicit casts.
     """
 
-    check = getattr(getattr(tensorplay, "_C", None), "is_autocast_enabled", None)
-    amp = getattr(tensorplay, "amp", None)
-    autocast = getattr(amp, "autocast", None) if amp is not None else None
-    if autocast is None:
-        yield
-        return
-    active_devs = []
-    for dev in ("cuda", "cpu"):
-        try:
-            if check is None or check(dev):
-                active_devs.append(dev)
-        except (RuntimeError, ValueError):
-            pass
-    if not active_devs:
-        yield
-        return
-    with contextlib.ExitStack() as stack:
-        for dev in active_devs:
-            try:
-                stack.enter_context(autocast(dev, enabled=False))
-            except (RuntimeError, ValueError):
-                pass
-        yield
+    return _DisableAutocastContext()
 
 
 def _functionalize(gm: GraphModule, example_inputs: Sequence[Any]) -> GraphModule:
