@@ -301,6 +301,8 @@ jobs:
     # ROCm lanes run inside the ROCm toolchain container; an empty
     # rocm_image leaves the lane on the runner host (CPU/CUDA).
     container: ${{ inputs.rocm_image }}
+    outputs:
+      test_wheelhouse: ${{ steps.test-wheelhouse.outputs.ready }}
     permissions:
       contents: read
       actions: read
@@ -681,6 +683,30 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+      # Multi-shard test matrices (13-19 parallel jobs per lane) otherwise
+      # download the exact same PyPI dependencies (including ~150 MB triton on
+      # Linux x86_64) in every shard. Download once here into a 1-day artifact
+      # (zero Actions Cache quota usage) so downstream shards install offline.
+      - name: Prepare shared test dependency wheelhouse
+        id: test-wheelhouse
+        if: ${{ !inputs.prewarm_only }}
+        shell: bash
+        env:
+          TEST_MATRIX: ${{ inputs.test_matrix }}
+        run: |
+          python .github/scripts/install_test_deps.py download \
+            --wheel-dir dist \
+            --out-dir test-wheelhouse
+
+      - name: Upload shared test dependency wheelhouse
+        if: ${{ !inputs.prewarm_only && steps.test-wheelhouse.outputs.ready == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: tensorplay-test-deps-${{ inputs.build_environment }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-wheelhouse
+          if-no-files-found: error
+          retention-days: 1
+
   test:
     name: ${{ inputs.build_name }}-test-${{ matrix.name }}
     needs: build
@@ -726,8 +752,14 @@ jobs:
           python -m venv "$RUNNER_TEMP/test-venv"
           echo "$RUNNER_TEMP/test-venv/bin" >> "$GITHUB_PATH"
 
+      # Linux CUDA binary wheels declare all required nvidia-* runtime wheels in
+      # package metadata and preload them via tensorplay/__init__.py, so a
+      # GPU-less Linux import smoke test does not need the 4.1 GB CUDA toolkit
+      # or duplicate cuDNN/NCCL installs (and skipping setup-cuda verifies the
+      # bare-host pip install experience). Windows CUDA and GPU acceptance runs
+      # still provision the full toolkit.
       - name: Setup CUDA toolkit and runtime for tests
-        if: ${{ inputs.cuda != 'cpu' }}
+        if: ${{ inputs.cuda != 'cpu' && (runner.os != 'Linux' || inputs.run_test_suite) }}
         uses: ./.github/actions/setup-cuda
         with:
           cuda: ${{ inputs.cuda }}
@@ -798,10 +830,19 @@ jobs:
           name: tensorplay-wheel-${{ inputs.build_environment }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist
 
+      - name: Download shared test dependency wheelhouse
+        if: ${{ needs.build.outputs.test_wheelhouse == 'true' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: tensorplay-test-deps-${{ inputs.build_environment }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-wheelhouse
+
       - name: Install built wheel
         shell: bash
         run: |
-          python -m pip install dist/*.whl numpy PyYAML typing-extensions pytest
+          python .github/scripts/install_test_deps.py install \
+            --wheel-dir dist \
+            --wheelhouse test-wheelhouse
 
       - name: Smoke test (CPU import plus tiny op)
         if: ${{ inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '' }}
