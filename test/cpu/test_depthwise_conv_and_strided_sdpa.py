@@ -1,0 +1,119 @@
+# Copyright 2026 TensorPlay Authors
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for CPU depthwise Conv2d SIMD fast path and strided CPU SDPA."""
+
+import math
+import pytest
+import tensorplay as tp
+import tensorplay.nn.functional as F
+
+
+def _reference_depthwise_conv2d(x, w, b, stride=(1, 1), padding=(0, 0), dilation=(1, 1)):
+    """Float64 reference depthwise 2D convolution."""
+    return F.conv2d(
+        x.double(),
+        w.double(),
+        b.double() if b is not None else None,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        groups=x.shape[1],
+    ).float()
+
+
+@pytest.mark.parametrize(
+    "shape,k,stride,padding,dilation,with_bias",
+    [
+        ((4, 128, 8, 8), 7, (1, 1), (3, 3), (1, 1), True),
+        ((2, 16, 7, 7), 3, (1, 1), (1, 1), (1, 1), False),
+        ((2, 8, 9, 15), 5, (1, 1), (2, 2), (1, 1), True),
+        ((1, 8, 16, 17), 7, (2, 1), (3, 3), (1, 1), True),
+        ((2, 12, 10, 24), 3, (1, 1), (2, 1), (2, 1), True),
+        ((1, 4, 5, 3), 3, (1, 1), (1, 1), (1, 1), False),
+        ((2, 8, 12, 33), 5, (1, 1), (0, 2), (1, 1), True),
+    ],
+)
+def test_cpu_depthwise_conv2d_numerical_accuracy(
+    shape, k, stride, padding, dilation, with_bias
+):
+    tp.manual_seed(17)
+    n, c, h, w = shape
+    x = tp.randn(n, c, h, w, dtype=tp.float32)
+    weight = tp.randn(c, 1, k, k, dtype=tp.float32)
+    bias = tp.randn(c, dtype=tp.float32) if with_bias else None
+
+    out = F.conv2d(
+        x,
+        weight,
+        bias,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        groups=c,
+    )
+    ref = _reference_depthwise_conv2d(
+        x, weight, bias, stride=stride, padding=padding, dilation=dilation
+    )
+    assert out.shape == ref.shape
+    max_diff = (out - ref).abs().max().item()
+    assert max_diff < 1e-4, f"max_diff={max_diff} for shape={shape} k={k}"
+
+
+@pytest.mark.parametrize("is_causal", [False, True])
+@pytest.mark.parametrize("use_mask", [False, True])
+def test_cpu_sdpa_strided_qkv_matches_contiguous(is_causal, use_mask):
+    if is_causal and use_mask:
+        pytest.skip("causal and explicit mask are mutually exclusive")
+    tp.manual_seed(23)
+    B, N, H, D = 4, 64, 4, 32
+    qkv = tp.randn(B, N, 3, H, D, dtype=tp.float32).permute(2, 0, 3, 1, 4)
+    q_s, k_s, v_s = qkv[0], qkv[1], qkv[2]
+    assert not q_s.is_contiguous()
+    assert q_s.stride(-1) == 1
+
+    mask = tp.randn(1, 1, N, N, dtype=tp.float32) * 0.1 if use_mask else None
+    out_strided = F.scaled_dot_product_attention(
+        q_s, k_s, v_s, attn_mask=mask, is_causal=is_causal
+    )
+    out_contig = F.scaled_dot_product_attention(
+        q_s.contiguous(),
+        k_s.contiguous(),
+        v_s.contiguous(),
+        attn_mask=mask,
+        is_causal=is_causal,
+    )
+    max_diff = (out_strided - out_contig).abs().max().item()
+    assert max_diff < 1e-5, f"max_diff={max_diff}"
+
+    # Verify against explicit math reference
+    scale = 1.0 / math.sqrt(float(D))
+    scores = tp.matmul(q_s.contiguous(), k_s.contiguous().transpose(-2, -1)) * scale
+    if is_causal:
+        cmask = tp.triu(tp.ones((N, N), dtype=tp.bool), diagonal=1)
+        scores = scores.masked_fill(cmask, float("-inf"))
+    if mask is not None:
+        scores = scores + mask
+    probs = F.softmax(scores, dim=-1)
+    ref = tp.matmul(probs, v_s.contiguous())
+    assert (out_strided - ref).abs().max().item() < 1e-5
+
+
+def test_cpu_sdpa_multi_block_and_gqa_strided():
+    tp.manual_seed(31)
+    B, T, H, Hkv, D = 2, 600, 4, 2, 32
+    q_buf = tp.randn(B, T, H, D, dtype=tp.float32).transpose(1, 2)
+    k_buf = tp.randn(B, T, Hkv, D, dtype=tp.float32).transpose(1, 2)
+    v_buf = tp.randn(B, T, Hkv, D, dtype=tp.float32).transpose(1, 2)
+    assert not q_buf.is_contiguous()
+
+    out = F.scaled_dot_product_attention(
+        q_buf, k_buf, v_buf, is_causal=True, enable_gqa=True
+    )
+    ref = F.scaled_dot_product_attention(
+        q_buf.contiguous(),
+        k_buf.contiguous(),
+        v_buf.contiguous(),
+        is_causal=True,
+        enable_gqa=True,
+    )
+    assert (out - ref).abs().max().item() < 1e-5

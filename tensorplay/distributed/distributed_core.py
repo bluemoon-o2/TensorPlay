@@ -504,6 +504,10 @@ class ProcessGroup:
 
     def _retain_p2p_work(self, work):
         if work is not None:
+            if len(self._pending_p2p_works) >= 64:
+                self._pending_p2p_works = [
+                    w for w in self._pending_p2p_works if not w.is_completed()
+                ]
             self._pending_p2p_works.append(work)
         return work
 
@@ -748,6 +752,9 @@ def _default_gloo_device():
 
 
 def _ensure_gloo_comm(pg: ProcessGroup) -> object:
+    gloo_pg = pg.gloo_pg
+    if gloo_pg is not None:
+        return gloo_pg
     with pg._lock:
         if pg.gloo_pg is not None:
             return pg.gloo_pg
@@ -1957,6 +1964,14 @@ def send(
     _, normalized_group_dst = _canonicalize_group_rank(pg, dst, group_dst)
     if pg.rank() == normalized_group_dst:
         raise ValueError("synchronous send cannot target the current rank")
+    if pg.backend == Backend.GLOO:
+        gloo_pg = pg.gloo_pg
+        if gloo_pg is None:
+            gloo_pg = _ensure_gloo_comm(pg)
+        if hasattr(gloo_pg, "send_sync"):
+            buf, _ = _contiguous_view(_collective_view(tensor))
+            gloo_pg.send_sync(buf, normalized_group_dst, tag)
+            return
     work = isend(
         tensor,
         group=pg,
@@ -1980,6 +1995,29 @@ def recv(
         _warn_not_in_group("recv")
         return -1
     pg = _resolve_group(group)
+    if pg.backend == Backend.GLOO:
+        gloo_pg = pg.gloo_pg
+        if gloo_pg is None:
+            gloo_pg = _ensure_gloo_comm(pg)
+        if src is None and group_src is None:
+            if hasattr(gloo_pg, "recv_anysource_sync"):
+                buf, restore = _contiguous_view(_collective_view(tensor))
+                source_group_rank = gloo_pg.recv_anysource_sync(buf, tag)
+                if restore is not None:
+                    restore()
+                if source_group_rank < 0:
+                    return -1
+                return pg.global_rank(source_group_rank)
+        else:
+            if hasattr(gloo_pg, "recv_sync"):
+                _, resolved_group_src = _canonicalize_group_rank(pg, src, group_src)
+                buf, restore = _contiguous_view(_collective_view(tensor))
+                gloo_pg.recv_sync(buf, resolved_group_src, tag)
+                if restore is not None:
+                    restore()
+                if src is not None:
+                    return src
+                return pg.global_rank(resolved_group_src)
     work = irecv(tensor, src=src, group=pg, tag=tag, group_src=group_src)
     if work is None:
         return -1
@@ -1997,6 +2035,13 @@ def recv(
 def barrier(group=None, async_op: bool = False, device_ids: Optional[List[int]] = None):
     pg = _resolve_group(group)
     if pg.backend != Backend.NCCL:
+        if not async_op and pg.backend == Backend.GLOO:
+            gloo_pg = pg.gloo_pg
+            if gloo_pg is None:
+                gloo_pg = _ensure_gloo_comm(pg)
+            if hasattr(gloo_pg, "barrier_sync"):
+                gloo_pg.barrier_sync(_cpu_timeout_ms(pg))
+                return None
         work = _cpu_pg(pg).barrier(_cpu_timeout_ms(pg))
         return _cpu_finish(work, async_op=async_op)
     comm = _ensure_comm(pg, default_pg_timeout.total_seconds())

@@ -420,17 +420,21 @@ class ProcessGroupGloo {
       std::vector<Tensor>& tensors,
       int dstRank,
       int tag);
+  void sendSync(const Tensor& tensor, int dstRank, int tag);
   std::shared_ptr<GlooWork> recv(
       std::vector<Tensor>& tensors,
       int srcRank,
       int tag);
+  int recvSync(Tensor& tensor, int srcRank, int tag);
   std::shared_ptr<GlooWork> recvAnysource(
       std::vector<Tensor>& tensors,
       int tag);
+  int recvAnysourceSync(Tensor& tensor, int tag);
   std::shared_ptr<GlooWork> barrier(std::chrono::milliseconds timeout);
   std::shared_ptr<GlooWork> barrier(const BarrierOptions& options) {
     return barrier(options.timeout);
   }
+  void barrierSync(std::chrono::milliseconds timeout);
   void monitoredBarrier(std::chrono::milliseconds timeout, bool waitAllRanks);
 
   uint64_t getSequenceNumberForGroup() const {

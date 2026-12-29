@@ -2874,6 +2874,28 @@ std::shared_ptr<GlooWork> ProcessGroupGloo::send(
       tensor, std::move(buf), seq_, "send");
 }
 
+void ProcessGroupGloo::sendSync(const Tensor& tensor, int dstRank, int tag) {
+  assertRootRank(dstRank, size_, "ProcessGroupGloo::send");
+  if (!tensor.defined()) {
+    invalidArgument("ProcessGroupGloo::send: tensor must be defined");
+  }
+  if (!tensor.device().is_cpu()) {
+    invalidArgument("ProcessGroupGloo::send: only CPU tensors are supported");
+  }
+  if (!tensor.is_contiguous()) {
+    invalidArgument("ProcessGroupGloo::send: input tensor has to be contiguous");
+  }
+  auto utag = checkTag(tag, "ProcessGroupGloo::send");
+  void* ptr = tensor.data_ptr();
+  auto size = checkedByteSize(tensor, "ProcessGroupGloo::send");
+
+  auto context = getContext(utag);
+  auto buf = context->createUnboundBuffer(ptr, size);
+  buf->send(dstRank, utag);
+  ++seq_;
+  buf->waitSend();
+}
+
 std::shared_ptr<GlooWork> ProcessGroupGloo::recv(
     std::vector<Tensor>& tensors,
     int srcRank,
@@ -2889,6 +2911,30 @@ std::shared_ptr<GlooWork> ProcessGroupGloo::recv(
   buf->recv(srcRank, utag);
   ++seq_;
   return std::make_shared<GlooRecvWork>(tensor, std::move(buf), seq_, "recv");
+}
+
+int ProcessGroupGloo::recvSync(Tensor& tensor, int srcRank, int tag) {
+  assertRootRank(srcRank, size_, "ProcessGroupGloo::recv");
+  if (!tensor.defined()) {
+    invalidArgument("ProcessGroupGloo::recv: tensor must be defined");
+  }
+  if (!tensor.device().is_cpu()) {
+    invalidArgument("ProcessGroupGloo::recv: only CPU tensors are supported");
+  }
+  if (!tensor.is_contiguous()) {
+    invalidArgument("ProcessGroupGloo::recv: input tensor has to be contiguous");
+  }
+  auto utag = checkTag(tag, "ProcessGroupGloo::recv");
+  void* ptr = tensor.data_ptr();
+  auto size = checkedByteSize(tensor, "ProcessGroupGloo::recv");
+
+  auto context = getContext(utag);
+  auto buf = context->createUnboundBuffer(ptr, size);
+  buf->recv(srcRank, utag);
+  ++seq_;
+  int receivedRank = -1;
+  buf->waitRecv(&receivedRank);
+  return receivedRank;
 }
 
 std::shared_ptr<GlooWork> ProcessGroupGloo::recvAnysource(
@@ -2912,6 +2958,36 @@ std::shared_ptr<GlooWork> ProcessGroupGloo::recvAnysource(
       tensor, std::move(buf), seq_, "recvAnysource");
 }
 
+int ProcessGroupGloo::recvAnysourceSync(Tensor& tensor, int tag) {
+  if (!tensor.defined()) {
+    invalidArgument("ProcessGroupGloo::recvAnysource: tensor must be defined");
+  }
+  if (!tensor.device().is_cpu()) {
+    invalidArgument(
+        "ProcessGroupGloo::recvAnysource: only CPU tensors are supported");
+  }
+  if (!tensor.is_contiguous()) {
+    invalidArgument(
+        "ProcessGroupGloo::recvAnysource: input tensor has to be contiguous");
+  }
+  auto utag = checkTag(tag, "ProcessGroupGloo::recvAnysource");
+  void* ptr = tensor.data_ptr();
+  auto size = checkedByteSize(tensor, "ProcessGroupGloo::recvAnysource");
+
+  auto context = getContext(utag);
+  auto buf = context->createUnboundBuffer(ptr, size);
+  std::vector<int> srcRanks;
+  srcRanks.reserve(size_);
+  for (int i = 0; i < size_; ++i) {
+    srcRanks.push_back(i);
+  }
+  buf->recv(srcRanks, utag);
+  ++seq_;
+  int receivedRank = -1;
+  buf->waitRecv(&receivedRank);
+  return receivedRank;
+}
+
 std::shared_ptr<GlooWork> ProcessGroupGloo::barrier(
     std::chrono::milliseconds timeout) {
   std::vector<std::weak_ptr<GlooAsyncWork>> priorWork;
@@ -2927,6 +3003,47 @@ std::shared_ptr<GlooWork> ProcessGroupGloo::barrier(
       std::move(context), std::move(priorWork), tag, seq_, timeout);
   enqueue(work);
   return work;
+}
+
+void ProcessGroupGloo::barrierSync(std::chrono::milliseconds timeout) {
+  std::vector<std::weak_ptr<GlooAsyncWork>> priorWork;
+  {
+    std::unique_lock<std::mutex> lock(workMutex_);
+    bool hasPending = !workQueue_.empty();
+    if (!hasPending) {
+      for (const auto& w : workInProgress_) {
+        if (w) {
+          hasPending = true;
+          break;
+        }
+      }
+    }
+    if (hasPending) {
+      priorWork.reserve(workInProgress_.size() + workQueue_.size());
+      for (const auto& w : workInProgress_) {
+        if (w) priorWork.emplace_back(w);
+      }
+      for (const auto& w : workQueue_) {
+        if (w) priorWork.emplace_back(w);
+      }
+    }
+  }
+  for (auto& weakWork : priorWork) {
+    if (auto work = weakWork.lock()) {
+      work->wait();
+    }
+  }
+  auto tag = nextTag();
+  auto context = getContext(tag);
+  ++seq_;
+  if (size_ <= 1) {
+    return;
+  }
+  gloo::BarrierOptions opts(context);
+  opts.setTag(tag);
+  opts.setTimeout(
+      timeout == kUnsetTimeout ? context->getTimeout() : timeout);
+  gloo::barrier(opts);
 }
 
 void ProcessGroupGloo::monitoredBarrier(

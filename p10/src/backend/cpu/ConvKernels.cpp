@@ -36,6 +36,11 @@
 #include <omp.h>
 #endif
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define TP_CONV_CPU_X86_AVX2 1
+#endif
+
 #ifdef USE_ONEDNN
 struct ConvKey {
     int64_t n, ic, ih, iw;
@@ -3157,6 +3162,147 @@ static void apply_fused_relu_inplace(Tensor& out) {
     });
 }
 
+#if defined(TP_CONV_CPU_X86_AVX2)
+static inline bool depthwise_has_avx2_fma() {
+    static const bool supported =
+        __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    return supported;
+}
+
+__attribute__((target("avx2,fma"), noinline))
+static void depthwise_conv2d_forward_f32_avx2_range(
+        const float* __restrict__ in_ptr, const float* __restrict__ w_ptr,
+        const float* __restrict__ bias_ptr, float* __restrict__ out_ptr,
+        int64_t begin, int64_t end,
+        int64_t C, int64_t H_in, int64_t W_in,
+        int64_t kH, int64_t kW, int64_t H_out, int64_t W_out,
+        int64_t sH, int64_t pH_top, int64_t pW_left, int64_t dH,
+        int64_t W_pad, bool fused_relu) {
+    const int64_t in_plane = H_in * W_in;
+    const int64_t out_plane = H_out * W_out;
+    const int64_t k_plane = kH * kW;
+    const int64_t pad_plane_elems = H_in * W_pad;
+    constexpr int64_t kStackCap = 4096;
+
+    alignas(32) float stack_pad[kStackCap];
+    thread_local std::vector<float> heap_pad;
+    float* pad_plane = stack_pad;
+    if (pad_plane_elems > kStackCap) {
+        if (static_cast<int64_t>(heap_pad.size()) < pad_plane_elems) {
+            heap_pad.resize(static_cast<size_t>(pad_plane_elems));
+        }
+        pad_plane = heap_pad.data();
+    }
+    const __m256 vzero = _mm256_setzero_ps();
+    const int64_t tail_start = pW_left + W_in;
+    const size_t left_bytes = static_cast<size_t>(pW_left) * sizeof(float);
+    const size_t row_bytes = static_cast<size_t>(W_in) * sizeof(float);
+    const size_t right_bytes = static_cast<size_t>(W_pad - tail_start) * sizeof(float);
+
+    for (int64_t nc = begin; nc < end; ++nc) {
+        const int64_t c = nc % C;
+        const float* in_nc = in_ptr + nc * in_plane;
+        const float* w_c = w_ptr + c * k_plane;
+        float* out_nc = out_ptr + nc * out_plane;
+        const float bval = bias_ptr ? bias_ptr[c] : 0.0f;
+        const __m256 vbias = _mm256_set1_ps(bval);
+
+        for (int64_t ih = 0; ih < H_in; ++ih) {
+            float* prow = pad_plane + ih * W_pad;
+            if (left_bytes > 0) std::memset(prow, 0, left_bytes);
+            std::memcpy(prow + pW_left, in_nc + ih * W_in, row_bytes);
+            if (right_bytes > 0) std::memset(prow + tail_start, 0, right_bytes);
+        }
+
+        for (int64_t oh = 0; oh < H_out; ++oh) {
+            float* out_row = out_nc + oh * W_out;
+            const int64_t ih_base = oh * sH - pH_top;
+            int64_t ow = 0;
+            for (; ow + 16 <= W_out; ow += 16) {
+                __m256 acc0 = vbias;
+                __m256 acc1 = vbias;
+                for (int64_t kh = 0; kh < kH; ++kh) {
+                    const int64_t ih = ih_base + kh * dH;
+                    if (ih < 0 || ih >= H_in) continue;
+                    const float* prow = pad_plane + ih * W_pad + ow;
+                    const float* w_row = w_c + kh * kW;
+                    for (int64_t kw = 0; kw < kW; ++kw) {
+                        const __m256 wv = _mm256_set1_ps(w_row[kw]);
+                        acc0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(prow + kw), acc0);
+                        acc1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(prow + kw + 8), acc1);
+                    }
+                }
+                if (fused_relu) {
+                    acc0 = _mm256_max_ps(acc0, vzero);
+                    acc1 = _mm256_max_ps(acc1, vzero);
+                }
+                _mm256_storeu_ps(out_row + ow, acc0);
+                _mm256_storeu_ps(out_row + ow + 8, acc1);
+            }
+            for (; ow + 8 <= W_out; ow += 8) {
+                __m256 acc0 = vbias;
+                for (int64_t kh = 0; kh < kH; ++kh) {
+                    const int64_t ih = ih_base + kh * dH;
+                    if (ih < 0 || ih >= H_in) continue;
+                    const float* prow = pad_plane + ih * W_pad + ow;
+                    const float* w_row = w_c + kh * kW;
+                    for (int64_t kw = 0; kw < kW; ++kw) {
+                        const __m256 wv = _mm256_set1_ps(w_row[kw]);
+                        acc0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(prow + kw), acc0);
+                    }
+                }
+                if (fused_relu) {
+                    acc0 = _mm256_max_ps(acc0, vzero);
+                }
+                _mm256_storeu_ps(out_row + ow, acc0);
+            }
+            if (ow < W_out) {
+                __m256 acc0 = vbias;
+                for (int64_t kh = 0; kh < kH; ++kh) {
+                    const int64_t ih = ih_base + kh * dH;
+                    if (ih < 0 || ih >= H_in) continue;
+                    const float* prow = pad_plane + ih * W_pad + ow;
+                    const float* w_row = w_c + kh * kW;
+                    for (int64_t kw = 0; kw < kW; ++kw) {
+                        const __m256 wv = _mm256_set1_ps(w_row[kw]);
+                        acc0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(prow + kw), acc0);
+                    }
+                }
+                if (fused_relu) {
+                    acc0 = _mm256_max_ps(acc0, vzero);
+                }
+                alignas(32) float tmp[8];
+                _mm256_store_ps(tmp, acc0);
+                const int64_t rem = W_out - ow;
+                for (int64_t r = 0; r < rem; ++r) {
+                    out_row[ow + r] = tmp[r];
+                }
+            }
+        }
+    }
+}
+
+static void depthwise_conv2d_forward_f32_avx2(
+        const float* in_ptr, const float* w_ptr,
+        const float* bias_ptr, float* out_ptr,
+        int64_t N, int64_t C, int64_t H_in, int64_t W_in,
+        int64_t kH, int64_t kW, int64_t H_out, int64_t W_out,
+        int64_t sH, int64_t pH_top, int64_t pW_left, int64_t dH,
+        bool fused_relu) {
+    const int64_t w_pad_raw = std::max<int64_t>(pW_left + W_in, (W_out - 1) + kW);
+    const int64_t W_pad = ((w_pad_raw + 7) & ~int64_t(7)) + 8;
+    const int64_t total_macs = N * C * H_out * W_out * kH * kW;
+    const int64_t grain = total_macs < 32768 ? (N * C) : 1;
+
+    parallel_for(0, N * C, grain, [&](int64_t begin, int64_t end) {
+        depthwise_conv2d_forward_f32_avx2_range(
+            in_ptr, w_ptr, bias_ptr, out_ptr, begin, end,
+            C, H_in, W_in, kH, kW, H_out, W_out,
+            sH, pH_top, pW_left, dH, W_pad, fused_relu);
+    });
+}
+#endif
+
 // Direct SIMD-vectorized CPU depthwise Conv2d forward/backward kernels for
 // Float32 contiguous NCHW (groups == C_in == C_out > 1). Each (n, c) plane is
 // independent, avoiding oneDNN layout reorders, im2col staging buffers, and
@@ -3167,6 +3313,19 @@ static void depthwise_conv2d_forward_f32(
         int64_t kH, int64_t kW, int64_t H_out, int64_t W_out,
         int64_t sH, int64_t sW, int64_t pH_top, int64_t pW_left,
         int64_t dH, int64_t dW, bool fused_relu) {
+#if defined(TP_CONV_CPU_X86_AVX2)
+    if (sW == 1 && dW == 1 && pW_left >= 0 && H_in > 0 && W_in > 0 &&
+        H_out > 0 && W_out > 0 && depthwise_has_avx2_fma()) {
+        const int64_t w_pad_raw = std::max<int64_t>(pW_left + W_in, (W_out - 1) + kW);
+        const int64_t W_pad = ((w_pad_raw + 7) & ~int64_t(7)) + 8;
+        if (H_in * W_pad <= 131072) {
+            depthwise_conv2d_forward_f32_avx2(
+                in_ptr, w_ptr, bias_ptr, out_ptr, N, C, H_in, W_in,
+                kH, kW, H_out, W_out, sH, pH_top, pW_left, dH, fused_relu);
+            return;
+        }
+    }
+#endif
     const int64_t in_plane = H_in * W_in;
     const int64_t out_plane = H_out * W_out;
     const int64_t k_plane = kH * kW;

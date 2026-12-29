@@ -749,11 +749,25 @@ void bindGloo(py::module_& dist) {
           },
           py::arg("tensors"), py::arg("dst"), py::arg("tag"))
       .def(
+          "send_sync",
+          [](ProcessGroupGloo& pg, const Tensor& tensor, int dst, int tag) {
+            py::gil_scoped_release release;
+            pg.sendSync(tensor, dst, tag);
+          },
+          py::arg("tensor"), py::arg("dst"), py::arg("tag"))
+      .def(
           "recv",
           [](ProcessGroupGloo& pg, std::vector<Tensor>& tensors, int src, int tag) {
             return pg.recv(tensors, src, tag);
           },
           py::arg("tensors"), py::arg("src"), py::arg("tag"))
+      .def(
+          "recv_sync",
+          [](ProcessGroupGloo& pg, Tensor& tensor, int src, int tag) {
+            py::gil_scoped_release release;
+            return pg.recvSync(tensor, src, tag);
+          },
+          py::arg("tensor"), py::arg("src"), py::arg("tag"))
       .def(
           "recv_anysource",
           [](ProcessGroupGloo& pg, std::vector<Tensor>& tensors, int tag) {
@@ -761,9 +775,23 @@ void bindGloo(py::module_& dist) {
           },
           py::arg("tensors"), py::arg("tag"))
       .def(
+          "recv_anysource_sync",
+          [](ProcessGroupGloo& pg, Tensor& tensor, int tag) {
+            py::gil_scoped_release release;
+            return pg.recvAnysourceSync(tensor, tag);
+          },
+          py::arg("tensor"), py::arg("tag"))
+      .def(
           "barrier",
           [](ProcessGroupGloo& pg, int64_t timeout_ms) {
             return pg.barrier(toTimeout(timeout_ms));
+          },
+          py::arg("timeout_ms") = -1)
+      .def(
+          "barrier_sync",
+          [](ProcessGroupGloo& pg, int64_t timeout_ms) {
+            py::gil_scoped_release release;
+            pg.barrierSync(toTimeout(timeout_ms));
           },
           py::arg("timeout_ms") = -1)
       .def(
