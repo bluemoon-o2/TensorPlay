@@ -225,7 +225,14 @@ int64_t ceil_div(int64_t a, int64_t b) {
     return (a + b - 1) / b;
 }
 
-std::pair<ScalingMode, ScalingMode> resolve_scaling_modes(
+struct ResolvedScaling {
+    ScalingMode mode_a;
+    ScalingMode mode_b;
+    int block_k = 128;
+    int block_mn = 128;
+};
+
+ResolvedScaling resolve_scaling_modes(
     const Tensor& mat1,
     const Tensor& mat2,
     const Tensor& scale_a,
@@ -236,7 +243,7 @@ std::pair<ScalingMode, ScalingMode> resolve_scaling_modes(
         scale_a.dtype(), " and ", scale_b.dtype());
 
     if (scale_a.numel() == 1 && scale_b.numel() == 1) {
-        return {ScalingMode::TensorWise, ScalingMode::TensorWise};
+        return {ScalingMode::TensorWise, ScalingMode::TensorWise, 128, 128};
     }
 
     const int64_t M = mat1.size(0);
@@ -250,34 +257,37 @@ std::pair<ScalingMode, ScalingMode> resolve_scaling_modes(
         scale_b.dim() == 2 && scale_b.size(0) == 1 && scale_b.size(1) == N &&
         scale_b.stride(1) == 1;
     if (a_rowwise && b_rowwise) {
-        return {ScalingMode::RowWise, ScalingMode::RowWise};
+        return {ScalingMode::RowWise, ScalingMode::RowWise, 128, 128};
     }
 
-    const int64_t k_blocks = ceil_div(K, 128);
-    const int64_t m_blocks = ceil_div(M, 128);
-    const int64_t n_blocks = ceil_div(N, 128);
+    if (scale_a.dim() == 2 && scale_b.dim() == 2) {
+        for (int blk : {128, 64, 32, 16, 256}) {
+            const int64_t k_blocks = ceil_div(K, blk);
+            const int64_t m_blocks = ceil_div(M, blk);
+            const int64_t n_blocks = ceil_div(N, blk);
 
-    const bool a_blk_1x128 =
-        scale_a.dim() == 2 && scale_a.size(0) == M &&
-        scale_a.size(1) == k_blocks;
-    const bool b_blk_1x128 =
-        scale_b.dim() == 2 && scale_b.size(0) == k_blocks &&
-        scale_b.size(1) == N;
-    const bool a_blk_128x128 =
-        scale_a.dim() == 2 && scale_a.size(0) == m_blocks &&
-        scale_a.size(1) == k_blocks;
-    const bool b_blk_128x128 =
-        scale_b.dim() == 2 && scale_b.size(0) == k_blocks &&
-        scale_b.size(1) == n_blocks;
+            const bool a_blk_1x =
+                scale_a.size(0) == M && scale_a.size(1) == k_blocks;
+            const bool b_blk_1x =
+                scale_b.size(0) == k_blocks && scale_b.size(1) == N;
+            const bool a_blk_2d =
+                scale_a.size(0) == m_blocks && scale_a.size(1) == k_blocks;
+            const bool b_blk_2d =
+                scale_b.size(0) == k_blocks && scale_b.size(1) == n_blocks;
 
-    if (a_blk_128x128 && b_blk_1x128) {
-        return {ScalingMode::BlockWise128x128, ScalingMode::BlockWise1x128};
-    }
-    if (a_blk_1x128 && b_blk_128x128) {
-        return {ScalingMode::BlockWise1x128, ScalingMode::BlockWise128x128};
-    }
-    if (a_blk_1x128 && b_blk_1x128) {
-        return {ScalingMode::BlockWise1x128, ScalingMode::BlockWise1x128};
+            if (a_blk_2d && b_blk_1x) {
+                return {ScalingMode::BlockWise128x128,
+                        ScalingMode::BlockWise1x128, blk, blk};
+            }
+            if (a_blk_1x && b_blk_2d) {
+                return {ScalingMode::BlockWise1x128,
+                        ScalingMode::BlockWise128x128, blk, blk};
+            }
+            if (a_blk_1x && b_blk_1x) {
+                return {ScalingMode::BlockWise1x128,
+                        ScalingMode::BlockWise1x128, blk, blk};
+            }
+        }
     }
 
     TP_THROW(
@@ -893,7 +903,9 @@ Tensor apply_scale_emulated(
     const Tensor& fp32_mat,
     const Tensor& scale,
     ScalingMode mode,
-    bool is_lhs) {
+    bool is_lhs,
+    int block_k,
+    int block_mn) {
     if (mode == ScalingMode::TensorWise) {
         return fp32_mat.mul(scale.reshape({}));
     }
@@ -904,22 +916,24 @@ Tensor apply_scale_emulated(
     const int64_t d0 = fp32_mat.size(0);
     const int64_t d1 = fp32_mat.size(1);
     const Device dev = fp32_mat.device();
-    auto make_block_idx = [&](int64_t len) {
+    auto make_block_idx = [&](int64_t len, int blk) {
         return Tensor::arange(0, len, 1, DType::Int64, dev)
-            .floor_divide(Scalar(int64_t{128}));
+            .floor_divide(Scalar(static_cast<int64_t>(blk)));
     };
 
     if (mode == ScalingMode::BlockWise128x128) {
-        Tensor expanded = scale.index_select(0, make_block_idx(d0))
-                              .index_select(1, make_block_idx(d1));
+        const int blk0 = is_lhs ? block_mn : block_k;
+        const int blk1 = is_lhs ? block_k : block_mn;
+        Tensor expanded = scale.index_select(0, make_block_idx(d0, blk0))
+                              .index_select(1, make_block_idx(d1, blk1));
         return fp32_mat.mul(expanded);
     }
 
-    // BlockWise1x128: blocked along K (axis 1 for lhs, axis 0 for rhs).
+    // BlockWise1xB: blocked along K (axis 1 for lhs, axis 0 for rhs).
     const int64_t blocked_axis = is_lhs ? 1 : 0;
     const int64_t blocked_len = is_lhs ? d1 : d0;
     Tensor expanded =
-        scale.index_select(blocked_axis, make_block_idx(blocked_len));
+        scale.index_select(blocked_axis, make_block_idx(blocked_len, block_k));
     return fp32_mat.mul(expanded);
 }
 
@@ -944,6 +958,8 @@ void run_emulated_cuda_scaled_mm(
     const Tensor& scale_b,
     ScalingMode mode_a,
     ScalingMode mode_b,
+    int block_k,
+    int block_mn,
     const std::optional<Tensor>& bias,
     const std::optional<Tensor>& scale_result,
     Tensor& out) {
@@ -952,14 +968,16 @@ void run_emulated_cuda_scaled_mm(
                 mat1, mat2, scale_a, scale_b,
                 to_emulated_scale_mode(mode_a),
                 to_emulated_scale_mode(mode_b),
-                bias, scale_result, out)) {
+                bias, scale_result, out, block_k, block_mn)) {
             return;
         }
     }
     Tensor fp32_a = apply_scale_emulated(
-        mat1.contiguous().to(DType::Float32), scale_a, mode_a, /*is_lhs=*/true);
+        mat1.contiguous().to(DType::Float32), scale_a, mode_a,
+        /*is_lhs=*/true, block_k, block_mn);
     Tensor fp32_b = apply_scale_emulated(
-        mat2.contiguous().to(DType::Float32), scale_b, mode_b, /*is_lhs=*/false);
+        mat2.contiguous().to(DType::Float32), scale_b, mode_b,
+        /*is_lhs=*/false, block_k, block_mn);
 
     Tensor acc = fp32_a.mm(fp32_b);
     if (bias.has_value()) {
@@ -985,8 +1003,12 @@ Tensor& _scaled_mm_out_cuda(
     Tensor& out) {
     check_scaled_mm_cuda_args(
         self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, out);
-    const auto [mode_a, mode_b] =
+    const ResolvedScaling resolved =
         resolve_scaling_modes(self, mat2, scale_a, scale_b);
+    const ScalingMode mode_a = resolved.mode_a;
+    const ScalingMode mode_b = resolved.mode_b;
+    const int block_k = resolved.block_k;
+    const int block_mn = resolved.block_mn;
 
     const int64_t M = self.size(0);
     const int64_t K = self.size(1);
@@ -1016,7 +1038,13 @@ Tensor& _scaled_mm_out_cuda(
     }();
     const int device = self.device().index();
     const DeviceComputeCapability cc = current_device_cc(device);
-    if (can_use_native_cublaslt_fp8(
+    const bool is_blockwise =
+        mode_a == ScalingMode::BlockWise1x128 ||
+        mode_a == ScalingMode::BlockWise128x128 ||
+        mode_b == ScalingMode::BlockWise1x128 ||
+        mode_b == ScalingMode::BlockWise128x128;
+    const bool native_block_ok = !is_blockwise || (block_k == 128 && block_mn == 128);
+    if (native_block_ok && can_use_native_cublaslt_fp8(
             cc, self, mat2, mode_a, mode_b, use_fast_accum,
             out.dtype(), scale_result.has_value())) {
         if (try_native_cublaslt_fp8(
@@ -1041,7 +1069,8 @@ Tensor& _scaled_mm_out_cuda(
                      static_cast<int>(mode_b), static_cast<int>(out.dtype()));
     }
     run_emulated_cuda_scaled_mm(
-        self, mat2, scale_a, scale_b, mode_a, mode_b, bias, scale_result, out);
+        self, mat2, scale_a, scale_b, mode_a, mode_b, block_k, block_mn,
+        bias, scale_result, out);
     return out;
 }
 

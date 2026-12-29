@@ -1194,6 +1194,8 @@ __device__ __forceinline__ float load_fp8_row_scale(
     int scale_mode,
     bool scale_transposed,
     int64_t scale_stride0,
+    int shift_r,
+    int shift_c,
     int64_t r,
     int64_t c) {
     if (scale_mode == 0) {
@@ -1203,28 +1205,31 @@ __device__ __forceinline__ float load_fp8_row_scale(
         return __ldg(scales + r);
     }
     if (scale_mode == 2) {
-        // BlockWise1x128: [M, k_blocks] for lhs, [k_blocks, N] for transposed rhs.
+        // BlockWise1xB: [M, k_blocks] for lhs, [k_blocks, N] for transposed rhs.
         if (scale_transposed) {
-            return __ldg(scales + (c >> 7) * scale_stride0 + r);
+            return __ldg(scales + (c >> shift_c) * scale_stride0 + r);
         }
-        return __ldg(scales + r * scale_stride0 + (c >> 7));
+        return __ldg(scales + r * scale_stride0 + (c >> shift_c));
     }
-    // BlockWise128x128: [m_blocks, k_blocks] for lhs, [k_blocks, n_blocks] for transposed rhs.
+    // BlockWiseBxB: [m_blocks, k_blocks] for lhs, [k_blocks, n_blocks] for transposed rhs.
     if (scale_transposed) {
-        return __ldg(scales + (c >> 7) * scale_stride0 + (r >> 7));
+        return __ldg(scales + (c >> shift_c) * scale_stride0 + (r >> shift_r));
     }
-    return __ldg(scales + (r >> 7) * scale_stride0 + (c >> 7));
+    return __ldg(scales + (r >> shift_r) * scale_stride0 + (c >> shift_c));
 }
 
 // Vectorized 16-element FP8 -> BF16/FP16 scaled dequantization kernel.
-// Because 128 is a multiple of 16, every 16-element vector pack along `cols`
-// shares a single scale factor for TensorWise, RowWise, 1x128, and 128x128.
+// Because every supported block size is a multiple of 16, each 16-element
+// vector pack along `cols` shares a single scale factor for TensorWise,
+// RowWise, 1xB, and BxB scaling.
 template <typename HalfT, Fp8Fmt kFmt>
 __global__ void fp8_dequant_vec16_kernel(const uint8_t* __restrict__ src,
                                          const float* __restrict__ scales,
                                          int scale_mode,
                                          bool scale_transposed,
                                          int64_t scale_stride0,
+                                         int shift_r,
+                                         int shift_c,
                                          int64_t rows,
                                          int64_t cols,
                                          HalfT* __restrict__ dst) {
@@ -1242,7 +1247,8 @@ __global__ void fp8_dequant_vec16_kernel(const uint8_t* __restrict__ src,
         const int64_t r = idx / c_packs;
         const int64_t c = (idx - r * c_packs) << 4;
         const float sc = load_fp8_row_scale(
-            scales, scale_mode, scale_transposed, scale_stride0, r, c);
+            scales, scale_mode, scale_transposed, scale_stride0,
+            shift_r, shift_c, r, c);
         const uint4 raw = src_v[idx];
         const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
         uint32_t out_w[8];
@@ -1269,6 +1275,8 @@ __global__ void fp8_dequant_scalar_kernel(const uint8_t* __restrict__ src,
                                           int scale_mode,
                                           bool scale_transposed,
                                           int64_t scale_stride0,
+                                          int shift_r,
+                                          int shift_c,
                                           int64_t rows,
                                           int64_t cols,
                                           HalfT* __restrict__ dst) {
@@ -1283,7 +1291,8 @@ __global__ void fp8_dequant_scalar_kernel(const uint8_t* __restrict__ src,
         const int64_t r = i / cols;
         const int64_t c = i - r * cols;
         const float sc = load_fp8_row_scale(
-            scales, scale_mode, scale_transposed, scale_stride0, r, c);
+            scales, scale_mode, scale_transposed, scale_stride0,
+            shift_r, shift_c, r, c);
         dst[i] = fp8FloatToHalf<HalfT>(lut[src[i]] * sc);
     }
 }
@@ -1295,6 +1304,8 @@ __global__ void fp8_dequant_colscale_vec16_kernel(
     const float* __restrict__ scales,
     int scale_mode,
     int64_t scale_stride0,
+    int shift_r,
+    int shift_c,
     int64_t rows,
     int64_t cols,
     HalfT* __restrict__ dst) {
@@ -1317,7 +1328,7 @@ __global__ void fp8_dequant_colscale_vec16_kernel(
         if (scale_mode == 0 || scale_mode == 3) {
             const float sc = (scale_mode == 0)
                 ? __ldg(scales)
-                : __ldg(scales + (r >> 7) * scale_stride0 + (c >> 7));
+                : __ldg(scales + (r >> shift_r) * scale_stride0 + (c >> shift_c));
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
                 const uint32_t qw = words[g];
@@ -1333,7 +1344,7 @@ __global__ void fp8_dequant_colscale_vec16_kernel(
         } else {
             const float* sc_row = (scale_mode == 1)
                 ? (scales + c)
-                : (scales + (r >> 7) * scale_stride0 + c);
+                : (scales + (r >> shift_r) * scale_stride0 + c);
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
                 const uint32_t qw = words[g];
@@ -1362,6 +1373,8 @@ __global__ void fp8_dequant_colscale_kernel(const uint8_t* __restrict__ src,
                                             const float* __restrict__ scales,
                                             int scale_mode,
                                             int64_t scale_stride0,
+                                            int shift_r,
+                                            int shift_c,
                                             int64_t rows,
                                             int64_t cols,
                                             HalfT* __restrict__ dst) {
@@ -1381,11 +1394,11 @@ __global__ void fp8_dequant_colscale_kernel(const uint8_t* __restrict__ src,
         } else if (scale_mode == 1) {
             sc = __ldg(scales + c);
         } else if (scale_mode == 2) {
-            // BlockWise1x128: [k_blocks, N]
-            sc = __ldg(scales + (r >> 7) * scale_stride0 + c);
+            // BlockWise1xB: [k_blocks, N]
+            sc = __ldg(scales + (r >> shift_r) * scale_stride0 + c);
         } else {
-            // BlockWise128x128: [k_blocks, n_blocks]
-            sc = __ldg(scales + (r >> 7) * scale_stride0 + (c >> 7));
+            // BlockWiseBxB: [k_blocks, n_blocks]
+            sc = __ldg(scales + (r >> shift_r) * scale_stride0 + (c >> shift_c));
         }
         dst[i] = fp8FloatToHalf<HalfT>(lut[src[i]] * sc);
     }
@@ -1418,8 +1431,9 @@ __global__ void add_bias_rows_kernel(HalfT* __restrict__ out,
 template <typename HalfT, Fp8Fmt kFmt>
 void launchFp8DequantRowFmt(const uint8_t* src, const float* scales,
                             int scale_mode, bool scale_transposed,
-                            int64_t scale_stride0, int64_t rows, int64_t cols,
-                            HalfT* dst, cudaStream_t stream) {
+                            int64_t scale_stride0, int shift_r, int shift_c,
+                            int64_t rows, int64_t cols, HalfT* dst,
+                            cudaStream_t stream) {
     const bool vec16 = (cols % 16 == 0) &&
                        ((reinterpret_cast<uintptr_t>(src) & 15u) == 0) &&
                        ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0);
@@ -1429,14 +1443,14 @@ void launchFp8DequantRowFmt(const uint8_t* src, const float* scales,
         fp8_dequant_vec16_kernel<HalfT, kFmt>
             <<<static_cast<unsigned>(blocks > 65535 ? 65535 : blocks), 256, 0,
                stream>>>(src, scales, scale_mode, scale_transposed,
-                         scale_stride0, rows, cols, dst);
+                         scale_stride0, shift_r, shift_c, rows, cols, dst);
     } else {
         const int64_t total = rows * cols;
         const int64_t blocks = (total + 255) / 256;
         fp8_dequant_scalar_kernel<HalfT, kFmt>
             <<<static_cast<unsigned>(blocks > 65535 ? 65535 : blocks), 256, 0,
                stream>>>(src, scales, scale_mode, scale_transposed,
-                         scale_stride0, rows, cols, dst);
+                         scale_stride0, shift_r, shift_c, rows, cols, dst);
     }
 }
 
@@ -1444,35 +1458,36 @@ template <typename HalfT>
 void launchFp8DequantRowByFmt(Fp8Fmt fmt, const uint8_t* src,
                               const float* scales, int scale_mode,
                               bool scale_transposed, int64_t scale_stride0,
-                              int64_t rows, int64_t cols, HalfT* dst,
-                              cudaStream_t stream) {
+                              int shift_r, int shift_c, int64_t rows,
+                              int64_t cols, HalfT* dst, cudaStream_t stream) {
     switch (fmt) {
         case Fp8Fmt::E4M3FN:
             launchFp8DequantRowFmt<HalfT, Fp8Fmt::E4M3FN>(
-                src, scales, scale_mode, scale_transposed, scale_stride0, rows,
-                cols, dst, stream);
+                src, scales, scale_mode, scale_transposed, scale_stride0,
+                shift_r, shift_c, rows, cols, dst, stream);
             break;
         case Fp8Fmt::E5M2:
             launchFp8DequantRowFmt<HalfT, Fp8Fmt::E5M2>(
-                src, scales, scale_mode, scale_transposed, scale_stride0, rows,
-                cols, dst, stream);
+                src, scales, scale_mode, scale_transposed, scale_stride0,
+                shift_r, shift_c, rows, cols, dst, stream);
             break;
         case Fp8Fmt::E4M3FNUZ:
             launchFp8DequantRowFmt<HalfT, Fp8Fmt::E4M3FNUZ>(
-                src, scales, scale_mode, scale_transposed, scale_stride0, rows,
-                cols, dst, stream);
+                src, scales, scale_mode, scale_transposed, scale_stride0,
+                shift_r, shift_c, rows, cols, dst, stream);
             break;
         case Fp8Fmt::E5M2FNUZ:
             launchFp8DequantRowFmt<HalfT, Fp8Fmt::E5M2FNUZ>(
-                src, scales, scale_mode, scale_transposed, scale_stride0, rows,
-                cols, dst, stream);
+                src, scales, scale_mode, scale_transposed, scale_stride0,
+                shift_r, shift_c, rows, cols, dst, stream);
             break;
     }
 }
 
 template <typename HalfT, Fp8Fmt kFmt>
 void launchFp8DequantColFmt(const uint8_t* src, const float* scales,
-                            int scale_mode, int64_t scale_stride0, int64_t rows,
+                            int scale_mode, int64_t scale_stride0,
+                            int shift_r, int shift_c, int64_t rows,
                             int64_t cols, HalfT* dst, cudaStream_t stream) {
     const bool vec16 = (cols % 16 == 0) &&
                        ((reinterpret_cast<uintptr_t>(src) & 15u) == 0) &&
@@ -1482,43 +1497,44 @@ void launchFp8DequantColFmt(const uint8_t* src, const float* scales,
         const int64_t blocks = (total + 255) / 256;
         fp8_dequant_colscale_vec16_kernel<HalfT, kFmt>
             <<<static_cast<unsigned>(blocks > 65535 ? 65535 : blocks), 256, 0,
-               stream>>>(src, scales, scale_mode, scale_stride0, rows, cols,
-                         dst);
+               stream>>>(src, scales, scale_mode, scale_stride0,
+                         shift_r, shift_c, rows, cols, dst);
     } else {
         const int64_t total = rows * cols;
         const int64_t blocks = (total + 255) / 256;
         fp8_dequant_colscale_kernel<HalfT, kFmt>
             <<<static_cast<unsigned>(blocks > 65535 ? 65535 : blocks), 256, 0,
-               stream>>>(src, scales, scale_mode, scale_stride0, rows, cols,
-                         dst);
+               stream>>>(src, scales, scale_mode, scale_stride0,
+                         shift_r, shift_c, rows, cols, dst);
     }
 }
 
 template <typename HalfT>
 void launchFp8DequantColByFmt(Fp8Fmt fmt, const uint8_t* src,
                               const float* scales, int scale_mode,
-                              int64_t scale_stride0, int64_t rows, int64_t cols,
-                              HalfT* dst, cudaStream_t stream) {
+                              int64_t scale_stride0, int shift_r, int shift_c,
+                              int64_t rows, int64_t cols, HalfT* dst,
+                              cudaStream_t stream) {
     switch (fmt) {
         case Fp8Fmt::E4M3FN:
             launchFp8DequantColFmt<HalfT, Fp8Fmt::E4M3FN>(
-                src, scales, scale_mode, scale_stride0, rows, cols, dst,
-                stream);
+                src, scales, scale_mode, scale_stride0, shift_r, shift_c,
+                rows, cols, dst, stream);
             break;
         case Fp8Fmt::E5M2:
             launchFp8DequantColFmt<HalfT, Fp8Fmt::E5M2>(
-                src, scales, scale_mode, scale_stride0, rows, cols, dst,
-                stream);
+                src, scales, scale_mode, scale_stride0, shift_r, shift_c,
+                rows, cols, dst, stream);
             break;
         case Fp8Fmt::E4M3FNUZ:
             launchFp8DequantColFmt<HalfT, Fp8Fmt::E4M3FNUZ>(
-                src, scales, scale_mode, scale_stride0, rows, cols, dst,
-                stream);
+                src, scales, scale_mode, scale_stride0, shift_r, shift_c,
+                rows, cols, dst, stream);
             break;
         case Fp8Fmt::E5M2FNUZ:
             launchFp8DequantColFmt<HalfT, Fp8Fmt::E5M2FNUZ>(
-                src, scales, scale_mode, scale_stride0, rows, cols, dst,
-                stream);
+                src, scales, scale_mode, scale_stride0, shift_r, shift_c,
+                rows, cols, dst, stream);
             break;
     }
 }
@@ -1529,8 +1545,19 @@ void launchFp8DequantRow(const uint8_t* src, const float* scales,
                          int64_t scale_stride0, int64_t rows, int64_t cols,
                          HalfT* dst, cudaStream_t stream) {
     launchFp8DequantRowFmt<HalfT, kE5M2 ? Fp8Fmt::E5M2 : Fp8Fmt::E4M3FN>(
-        src, scales, scale_mode, scale_transposed, scale_stride0, rows, cols,
-        dst, stream);
+        src, scales, scale_mode, scale_transposed, scale_stride0, 7, 7,
+        rows, cols, dst, stream);
+}
+
+inline int fp8_pow2_shift(int block_size) {
+    if (block_size < 16 || (block_size & (block_size - 1)) != 0) {
+        return -1;
+    }
+    int s = 0;
+    while ((1 << s) < block_size) {
+        ++s;
+    }
+    return s;
 }
 
 }  // namespace
@@ -1541,7 +1568,9 @@ bool try_fp8_emulated_half_mm(const Tensor& mat1, const Tensor& mat2,
                               Fp8EmulatedScaleMode mode_b,
                               const std::optional<Tensor>& bias,
                               const std::optional<Tensor>& scale_result,
-                              Tensor& out) {
+                              Tensor& out,
+                              int block_size_k,
+                              int block_size_mn) {
     if (scale_result.has_value()) return false;
     const DType out_dtype = out.dtype();
     if (out_dtype != DType::BFloat16 && out_dtype != DType::Float16) return false;
@@ -1552,6 +1581,10 @@ bool try_fp8_emulated_half_mm(const Tensor& mat1, const Tensor& mat2,
     if (!a_fmt_opt.has_value() || !b_fmt_opt.has_value())
         return false;
 
+    const int shift_k = fp8_pow2_shift(block_size_k);
+    const int shift_mn = fp8_pow2_shift(block_size_mn);
+    if (shift_k < 0 || shift_mn < 0) return false;
+
     const int64_t M = mat1.size(0);
     const int64_t K = mat1.size(1);
     const int64_t N = mat2.size(1);
@@ -1559,8 +1592,8 @@ bool try_fp8_emulated_half_mm(const Tensor& mat1, const Tensor& mat2,
 
     const int sa_mode = static_cast<int>(mode_a);
     const int sb_mode = static_cast<int>(mode_b);
-    const int64_t k_blocks = (K + 127) / 128;
-    const int64_t n_blocks = (N + 127) / 128;
+    const int64_t k_blocks = (K + block_size_k - 1) / block_size_k;
+    const int64_t n_blocks = (N + block_size_mn - 1) / block_size_mn;
     const int64_t sa_stride0 =
         (mode_a == Fp8EmulatedScaleMode::BlockWise1x128 ||
          mode_a == Fp8EmulatedScaleMode::BlockWise128x128)
@@ -1599,19 +1632,20 @@ bool try_fp8_emulated_half_mm(const Tensor& mat1, const Tensor& mat2,
         launchFp8DequantRowByFmt<HalfT>(
             a_fmt, static_cast<const uint8_t*>(a_c.data_ptr()),
             static_cast<const float*>(sa_c.data_ptr()), sa_mode, false,
-            sa_stride0, M, K, reinterpret_cast<HalfT*>(a_half.data_ptr()),
-            stream);
+            sa_stride0, shift_mn, shift_k, M, K,
+            reinterpret_cast<HalfT*>(a_half.data_ptr()), stream);
         if (mat2_transposed) {
             launchFp8DequantRowByFmt<HalfT>(
                 b_fmt, static_cast<const uint8_t*>(b_src.data_ptr()),
                 static_cast<const float*>(sb_c.data_ptr()), sb_mode, true,
-                sb_stride0, N, K, reinterpret_cast<HalfT*>(b_half.data_ptr()),
-                stream);
+                sb_stride0, shift_mn, shift_k, N, K,
+                reinterpret_cast<HalfT*>(b_half.data_ptr()), stream);
         } else {
             launchFp8DequantColByFmt<HalfT>(
                 b_fmt, static_cast<const uint8_t*>(b_src.data_ptr()),
                 static_cast<const float*>(sb_c.data_ptr()), sb_mode, sb_stride0,
-                K, N, reinterpret_cast<HalfT*>(b_half.data_ptr()), stream);
+                shift_k, shift_mn, K, N,
+                reinterpret_cast<HalfT*>(b_half.data_ptr()), stream);
         }
 
 #if defined(USE_DCU)

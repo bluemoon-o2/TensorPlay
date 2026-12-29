@@ -40,8 +40,8 @@ enum class Fp8EmulatedScaleMode : int {
 };
 
 // Fast BF16/FP16 Tensor Core emulated _scaled_mm for GPUs without native FP8
-// tensor cores when TensorWise, RowWise, or 128-block scaling is used and
-// output is BF16/FP16.
+// tensor cores when TensorWise, RowWise, or power-of-2 block scaling is used
+// and output is BF16/FP16.
 bool try_fp8_emulated_half_mm(const Tensor& mat1,
                               const Tensor& mat2,
                               const Tensor& scale_a,
@@ -50,7 +50,9 @@ bool try_fp8_emulated_half_mm(const Tensor& mat1,
                               Fp8EmulatedScaleMode mode_b,
                               const std::optional<Tensor>& bias,
                               const std::optional<Tensor>& scale_result,
-                              Tensor& out);
+                              Tensor& out,
+                              int block_size_k = 128,
+                              int block_size_mn = 128);
 
 }  // namespace cuda
 }  // namespace tensorplay
