@@ -275,7 +275,22 @@ def _match_silu_mul_pair(mul_node: Any, inter: int) -> tuple[Any, Any] | None:
 
 
 def _match_rmsnorm(node: Any, placeholder_index: dict[Any, int]) -> tuple[Any, int, float] | None:
-    """Match ``(x.float() * rsqrt((x.float()^2).mean(-1, keepdim=True) + eps)).to(bf16) * rms_w``."""
+    """Match native ``rms_norm`` or ``(x.float() * rsqrt((x.float()^2).mean(-1, keepdim=True) + eps)).to(bf16) * rms_w``."""
+    if _is_op(node, "rms_norm.default", "rms_norm") and len(node.args) >= 2:
+        raw_x = node.args[0]
+        # Handle both (x, normalized_shape, weight, eps) and (x, weight, eps)
+        w_node = None
+        eps_val = 1e-6
+        if len(node.args) >= 3 and node.args[2] in placeholder_index:
+            w_node = node.args[2]
+            if len(node.args) >= 4 and isinstance(node.args[3], (int, float)):
+                eps_val = float(node.args[3])
+        elif node.args[1] in placeholder_index:
+            w_node = node.args[1]
+            if len(node.args) >= 3 and isinstance(node.args[2], (int, float)):
+                eps_val = float(node.args[2])
+        if raw_x in placeholder_index and w_node is not None:
+            return raw_x, placeholder_index[w_node], eps_val
     if not _is_op(node, "mul.Tensor", "mul") or len(node.args) != 2:
         return None
     a, b = node.args

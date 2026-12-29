@@ -15,6 +15,7 @@ activation launches.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from typing import Any
 
 import tensorplay as tp
@@ -880,16 +881,19 @@ def fused_swiglu_gemm(
     block_n: int | None = None,
     block_k: int | None = None,
     group_m: int = 8,
-    num_warps: int = 4,
+    num_warps: int | None = None,
     num_stages: int | None = None,
-    autotune: bool = True,
+    autotune: bool | None = None,
+    target: TargetSpec | None = None,
 ) -> tp.Tensor:
     """Compute ``SiLU(x @ W_gate^T + b_g) * (x @ W_up^T + b_u)`` in one fused GEMM-epilogue kernel.
 
-    Supports 2D ``[M, H]`` and higher-rank ``[..., H]`` activations, optional
-    gate/up bias, both ``bfloat16`` and ``float16`` on Triton-capable CUDA
-    targets, and portable ``tensorplay.ops.mega.swiglu`` dispatch on other
-    backends/dtypes.
+    Uses the compile-time analytical tile selector (``select_analytical_tile_config``)
+    by default to eliminate cold 0.8-3.4s Triton autotune stalls while matching
+    tuned throughput; pass ``autotune=True`` (or set ``TP_STAX_SWIGLU_AUTOTUNE=1``)
+    to opt into runtime autotuning. Supports 2D/3D activations, optional bias,
+    ``bfloat16``/``float16`` on Triton targets, and Layer 0 ``tensorplay.ops.mega.swiglu``
+    dispatch on non-CUDA targets.
     """
     if x.ndim < 2:
         raise ValueError(f"fused_swiglu_gemm expects rank >= 2 input, got {tuple(x.shape)}")
@@ -924,16 +928,6 @@ def fused_swiglu_gemm(
         return res
 
     _ensure_triton_stream_bound()
-    is_hip_or_dcu = bool(
-        getattr(tp.version, "hip", None)
-        or getattr(tp.version, "dcu", None)
-        or getattr(tp.version, "dcu_arch", None)
-    )
-    if num_stages is None:
-        num_stages = 2 if is_hip_or_dcu else 3
-    elif is_hip_or_dcu:
-        num_stages = min(max(1, int(num_stages)), 2)
-
     x_2d = x if x.ndim == 2 else x.reshape(-1, h)
     if x_2d.stride(1) != 1 and x_2d.stride(0) != 1:
         x_2d = x_2d.contiguous()
@@ -948,7 +942,12 @@ def fused_swiglu_gemm(
 
     has_bias = bias is not None
     bias_arg = bias.contiguous() if has_bias else x_2d
-    if autotune and block_m is None and block_n is None and block_k is None:
+    use_autotune = (
+        (os.environ.get("TP_STAX_SWIGLU_AUTOTUNE") == "1")
+        if autotune is None
+        else bool(autotune)
+    )
+    if use_autotune and block_m is None and block_n is None and block_k is None:
         grid = lambda meta: (triton.cdiv(m, meta["BLOCK_M"]) * triton.cdiv(inter, meta["BLOCK_N"]),)
         _fused_swiglu_gemm_autotuned[grid](
             x_2d,
@@ -968,9 +967,29 @@ def fused_swiglu_gemm(
             HAS_BIAS=has_bias,
         )
     else:
-        bm = 64 if block_m is None else int(block_m)
-        bn = 64 if block_n is None else int(block_n)
-        bk = 32 if block_k is None else int(block_k)
+        from ..kernel_providers.dsl_kernels import (
+            TileKernelSpec,
+            select_analytical_tile_config,
+        )
+
+        cfg = select_analytical_tile_config(
+            TileKernelSpec(
+                op_name="swiglu_gemm",
+                m=m,
+                n=inter,
+                k=h,
+                dtype=str(x.dtype),
+                has_bias=has_bias,
+                target=target,
+                device_type=x.device.type,
+            )
+        )
+        bm = cfg.block_m if block_m is None else int(block_m)
+        bn = cfg.block_n if block_n is None else int(block_n)
+        bk = cfg.block_k if block_k is None else int(block_k)
+        nw = cfg.num_warps if num_warps is None else int(num_warps)
+        ns = cfg.num_stages if num_stages is None else int(num_stages)
+        gm = cfg.group_m if group_m == 8 else int(group_m)
         grid = (triton.cdiv(m, bm) * triton.cdiv(inter, bn),)
         _fused_swiglu_gemm_kernel[grid](
             x_2d,
@@ -989,11 +1008,11 @@ def fused_swiglu_gemm(
             BLOCK_M=bm,
             BLOCK_N=bn,
             BLOCK_K=bk,
-            GROUP_M=group_m,
+            GROUP_M=gm,
             EVEN_K=(h % bk) == 0,
             HAS_BIAS=has_bias,
-            num_warps=num_warps,
-            num_stages=num_stages,
+            num_warps=nw,
+            num_stages=ns,
         )
     return dst
 
