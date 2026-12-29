@@ -123,6 +123,7 @@ struct GemmPlan {
     // (no-bias) GEMMs, classic cublasGemmEx uses cuBLAS's own capture-safe
     // workspace and runs the full-speed split-K schedule.
     bool heuristic_top_needs_workspace = false;
+    bool full_candidates_loaded = false;
     uint32_t hits = 0;
     bool autotuned = false;
     // The one-time comparison also times the classic API on the same
@@ -209,6 +210,82 @@ std::unordered_map<GemmKey, std::shared_ptr<GemmPlan>, GemmKeyHash>& plan_cache(
     static auto* cache = new std::unordered_map<GemmKey, std::shared_ptr<GemmPlan>, GemmKeyHash>();
     return *cache;
 }
+
+#if !defined(USE_ROCM)
+// Coarse bucket key for reusing validated cuBLASLt algorithms across nearby
+// dynamic shapes (e.g. varying token counts M or K) without repeating a
+// multi-candidate heuristic search on every unseen dimension.
+struct AlgoBucketKey {
+    DType dtype;
+    int64_t m_bucket;
+    int64_t n_bucket;
+    int64_t k_bucket;
+    uint8_t align_mask;
+    int device;
+    bool has_bias;
+    bool other_transposed;
+    bool self_transposed;
+    bool tf32;
+    bool fp16acc;
+
+    bool operator==(const AlgoBucketKey& o) const {
+        return dtype == o.dtype && m_bucket == o.m_bucket &&
+               n_bucket == o.n_bucket && k_bucket == o.k_bucket &&
+               align_mask == o.align_mask && device == o.device &&
+               has_bias == o.has_bias &&
+               other_transposed == o.other_transposed &&
+               self_transposed == o.self_transposed && tf32 == o.tf32 &&
+               fp16acc == o.fp16acc;
+    }
+};
+
+struct AlgoBucketKeyHash {
+    size_t operator()(const AlgoBucketKey& k) const {
+        size_t h = std::hash<int64_t>()(k.m_bucket);
+        h ^= std::hash<int64_t>()(k.n_bucket) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<int64_t>()(k.k_bucket) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<uint8_t>()(k.align_mask) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<int>()(static_cast<int>(k.dtype)) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<int>()(k.device) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<bool>()(k.has_bias) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<bool>()(k.other_transposed) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<bool>()(k.self_transposed) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<bool>()(k.tf32) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<bool>()(k.fp16acc) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct AlgoBucketEntry {
+    cublasLtMatmulAlgo_t algo{};
+    bool heuristic_top_needs_workspace = false;
+    bool use_classic = false;
+};
+
+int64_t gemm_dim_bucket(int64_t dim) {
+    if (dim <= 16) return dim;
+    if (dim <= 128) return ((dim + 31) / 32) * 32;
+    if (dim <= 512) return ((dim + 127) / 128) * 128;
+    if (dim <= 2048) return ((dim + 255) / 256) * 256;
+    int64_t p = 2048;
+    while (p < dim && p < (int64_t{1} << 60)) {
+        p <<= 1;
+    }
+    return p;
+}
+
+uint8_t gemm_align_bits(int64_t dim) {
+    if ((dim & 7) == 0) return 3;
+    if ((dim & 3) == 0) return 2;
+    if ((dim & 1) == 0) return 1;
+    return 0;
+}
+
+std::unordered_map<AlgoBucketKey, AlgoBucketEntry, AlgoBucketKeyHash>& algo_bucket_cache() {
+    static auto* cache = new std::unordered_map<AlgoBucketKey, AlgoBucketEntry, AlgoBucketKeyHash>();
+    return *cache;
+}
+#endif
 
 cudaDataType_t to_cublas_type(DType t) {
     switch (t) {
@@ -418,24 +495,93 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
                                                          CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                                          &workspace_size, sizeof(workspace_size)));
 
-    // Ask for several candidates; hot shapes micro-autotune them lazily once
-    // their hit count crosses the tuning threshold.
+    // Fast path for dynamic shapes: reuse a validated cuBLASLt algorithm from
+    // the coarse dimension/alignment bucket cache via a single lightweight
+    // cublasLtMatmulAlgoCheck instead of running a full heuristic search.
+    const bool tunable_on = tunable::TuningContext::get().isEnabled();
+#if !defined(USE_ROCM)
+    const AlgoBucketKey bucket_key{
+        dtype,
+        gemm_dim_bucket(M),
+        gemm_dim_bucket(N),
+        gemm_dim_bucket(K),
+        static_cast<uint8_t>(
+            gemm_align_bits(M) |
+            (gemm_align_bits(N) << 2) |
+            (gemm_align_bits(K) << 4)),
+        device,
+        has_bias,
+        other_transposed,
+        self_transposed,
+        tf32,
+        fp16acc};
+    if (!tunable_on) {
+        auto& bcache = algo_bucket_cache();
+        auto bit = bcache.find(bucket_key);
+        if (bit != bcache.end()) {
+            const AlgoBucketEntry& entry = bit->second;
+            if (entry.use_classic) {
+                plan->use_classic = true;
+                plan->autotuned = true;
+                plan->full_candidates_loaded = true;
+                cache.emplace(key, plan);
+                return plan;
+            }
+            cublasLtMatmulHeuristicResult_t checked{};
+            if (cublasLtMatmulAlgoCheck(
+                    CUDAContext::getCublasLtHandle(), plan->matmul_desc,
+                    plan->a_desc, plan->b_desc, plan->c_desc, plan->c_desc,
+                    &entry.algo, &checked) == CUBLAS_STATUS_SUCCESS &&
+                checked.state == CUBLAS_STATUS_SUCCESS &&
+                checked.workspaceSize <= plan->workspace_limit &&
+                is_capture_safe_lt_algo(entry.algo, checked.workspaceSize)) {
+                checked.algo = entry.algo;
+                plan->candidates.push_back(checked);
+                plan->capture_best = 0;
+                plan->workspace_size = checked.workspaceSize;
+                plan->heuristic_top_needs_workspace =
+                    entry.heuristic_top_needs_workspace;
+                plan->full_candidates_loaded = false;
+                cache.emplace(key, plan);
+                return plan;
+            }
+        }
+    }
+#endif
+
+    // Ask for only 2 candidates on small cold shapes (top-1 plus a capture-safe
+    // fallback if top-1 wants split-K workspace); hot shapes that reach
+    // micro-autotuning lazily fetch the full candidate set.
     constexpr int kMaxCandidates = 8;
-    plan->candidates.resize(kMaxCandidates);
+    constexpr double kMinAutotuneMacs = 33554432.0;  // 32M MACs
+    const double macs =
+        static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
+    const int req_candidates =
+        (!tunable_on && macs < kMinAutotuneMacs) ? 2 : kMaxCandidates;
+    plan->candidates.resize(req_candidates);
     int returned = 0;
     const cublasStatus_t heur_status = cublasLtMatmulAlgoGetHeuristic(
         CUDAContext::getCublasLtHandle(), plan->matmul_desc, plan->a_desc, plan->b_desc, plan->c_desc, plan->c_desc,
-        plan->pref, kMaxCandidates, plan->candidates.data(), &returned);
+        plan->pref, req_candidates, plan->candidates.data(), &returned);
     if (heur_status != CUBLAS_STATUS_SUCCESS || returned == 0) {
         // Some shape/dtype/epilogue combinations have no cuBLASLt heuristic;
         // mark the plan to fall back to the classic cuBLAS path cleanly.
         plan->candidates.clear();
         plan->use_classic = true;
         plan->autotuned = true;
+        plan->full_candidates_loaded = true;
+#if !defined(USE_ROCM)
+        if (!tunable_on) {
+            AlgoBucketEntry entry;
+            entry.use_classic = true;
+            algo_bucket_cache().emplace(bucket_key, entry);
+        }
+#endif
         cache.emplace(key, plan);
         return plan;
     }
     plan->candidates.resize(returned);
+    plan->full_candidates_loaded = (req_candidates == kMaxCandidates);
     if (!plan->candidates.empty() &&
         !is_capture_safe_lt_algo(plan->candidates[0].algo,
                                  plan->candidates[0].workspaceSize)) {
@@ -453,6 +599,15 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
         std::swap(plan->candidates[0], plan->candidates[static_cast<size_t>(plan->capture_best)]);
         plan->capture_best = 0;
     }
+#if !defined(USE_ROCM)
+    if (!tunable_on && plan->capture_best == 0 && !plan->candidates.empty()) {
+        AlgoBucketEntry entry;
+        entry.algo = plan->candidates[0].algo;
+        entry.heuristic_top_needs_workspace = plan->heuristic_top_needs_workspace;
+        entry.use_classic = false;
+        algo_bucket_cache()[bucket_key] = entry;
+    }
+#endif
 
     cache.emplace(key, plan);
     return plan;
@@ -1154,6 +1309,25 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
         // index 0.  Cold/dynamic shapes use cuBLASLt's top heuristic candidate
         // immediately without incurring synchronous event-timing overhead.
         if (run_autotune) {
+            if (!plan->full_candidates_loaded) {
+                constexpr int kMaxCandidates = 8;
+                std::vector<cublasLtMatmulHeuristicResult_t> full_cands(kMaxCandidates);
+                int returned = 0;
+                if (cublasLtMatmulAlgoGetHeuristic(
+                        CUDAContext::getCublasLtHandle(), plan->matmul_desc,
+                        plan->a_desc, plan->b_desc, plan->c_desc, plan->c_desc,
+                        plan->pref, kMaxCandidates, full_cands.data(),
+                        &returned) == CUBLAS_STATUS_SUCCESS &&
+                    returned > 0) {
+                    full_cands.resize(static_cast<size_t>(returned));
+                    for (const auto& candidate : full_cands) {
+                        plan->workspace_size =
+                            std::max(plan->workspace_size, candidate.workspaceSize);
+                    }
+                    plan->candidates = std::move(full_cands);
+                }
+                plan->full_candidates_loaded = true;
+            }
             auto exec_with_algo = [&](const cublasLtMatmulAlgo_t& algo) {
                 return cublasLtMatmul(
                     CUDAContext::getCublasLtHandle(), plan->matmul_desc, alpha_ptr,

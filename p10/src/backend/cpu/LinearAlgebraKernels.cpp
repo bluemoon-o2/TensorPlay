@@ -83,6 +83,36 @@ static MklAmdKernelWorkaround g_mkl_amd_workaround;
 #endif
 #endif
 
+#ifdef USE_MKL
+namespace {
+// For small batched GEMMs (<= 4 Mi MACs total), MKL's multi-threaded batch
+// path wakes a full OpenMP team whose barrier spin and narrow-output false
+// sharing can add >300 us and starve peer ranks on multi-process CPU runs.
+// Pinning MKL locally to 1 thread avoids the spin stall while leaving larger
+// batched GEMMs fully multi-threaded.
+struct SmallBatchMklGuard {
+    int prev = 0;
+    bool active = false;
+    SmallBatchMklGuard(int64_t batch_size, int64_t M, int64_t N, int64_t K) {
+        constexpr double kMaxSingleThreadBatchMacs = 4194304.0;
+        const double total_macs = static_cast<double>(batch_size) *
+                                  static_cast<double>(M) *
+                                  static_cast<double>(N) *
+                                  static_cast<double>(K);
+        if (total_macs <= kMaxSingleThreadBatchMacs) {
+            prev = mkl_set_num_threads_local(1);
+            active = true;
+        }
+    }
+    ~SmallBatchMklGuard() {
+        if (active) {
+            mkl_set_num_threads_local(prev);
+        }
+    }
+};
+}  // namespace
+#endif
+
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -1670,6 +1700,7 @@ Tensor matmul_batched_2d(
                     }
                 };
 
+                SmallBatchMklGuard mkl_guard(batch_size, M, N, K);
                 if constexpr (!is_cplx) {
                     std::vector<const T*> a_ptrs(static_cast<size_t>(batch_size));
                     std::vector<const T*> b_ptrs(static_cast<size_t>(batch_size));
@@ -2233,6 +2264,7 @@ void bgemm_batch(const Tensor& batch1, const Tensor& batch2, Tensor& result,
         const MKL_INT ldc_mkl = static_cast<MKL_INT>(sr[1]);
         const MKL_INT group_count = 1;
         const MKL_INT group_size = static_cast<MKL_INT>(B);
+        SmallBatchMklGuard mkl_guard(B, M, N, K);
         if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>) {
             std::vector<const T*> a_ptrs(static_cast<size_t>(B));
             std::vector<const T*> b_ptrs(static_cast<size_t>(B));

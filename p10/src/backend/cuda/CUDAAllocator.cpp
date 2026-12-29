@@ -50,10 +50,10 @@ namespace {
 
 constexpr size_t kSmallAllocation = 1024 * 1024;
 constexpr size_t kSmallRound = 512;
-// Keep large requests reasonably granular as well.  Without segment
-// splitting, a coarse 2 MiB quantum leaves avoidable internal slack for the
-// many differently-sized temporary tensors in decoder layers.
 constexpr size_t kLargeRound = 512 * 1024;
+constexpr size_t kSmallSlabBytes = 2 * 1024 * 1024;
+constexpr size_t kMinLargeSlabRequest = 10 * 1024 * 1024;
+constexpr size_t kLargeSlabBytes = 20 * 1024 * 1024;
 constexpr size_t kMinMaxSplitSize = 20 * 1024 * 1024;
 constexpr size_t kEventPoolMaxPerDevice = 512;
 constexpr size_t kSmallExpandableChunk = 2 * 1024 * 1024;
@@ -1137,13 +1137,30 @@ public:
             checkCuda(cudaErrorMemoryAllocation, message.str().c_str());
         }
 
+        // Allocate coarse slabs (2 MiB for small pool, 20 MiB for medium
+        // large-pool requests) and split off the requested block into the
+        // cache so dynamic-shape workloads avoid repeated cudaMalloc syscalls.
+        size_t alloc_size = rounded;
+        if (pool_target == 0) {
+            if (small_req) {
+                alloc_size = std::max(rounded, kSmallSlabBytes);
+            } else if (rounded < kMinLargeSlabRequest) {
+                const size_t max_split = AllocatorConfig::instance().max_split_size();
+                if (max_split == std::numeric_limits<size_t>::max() ||
+                    kLargeSlabBytes < max_split) {
+                    alloc_size = kLargeSlabBytes;
+                }
+            }
+        }
+
         // Check per-process memory fraction cap before calling cudaMalloc.
-        auto exceedsFractionCap = [&](size_t& cap_out, size_t& reserved_out) -> bool {
+        auto exceedsFractionCap = [&](size_t bytes_to_alloc, size_t& cap_out,
+                                      size_t& reserved_out) -> bool {
             std::lock_guard<std::mutex> lock(dev.mutex);
             if (!dev.allowed_memory_maximum.has_value()) return false;
             cap_out = *dev.allowed_memory_maximum;
             reserved_out = static_cast<size_t>(dev.stats.reserved_bytes[kStatAll].current);
-            return reserved_out + rounded > cap_out;
+            return reserved_out + bytes_to_alloc > cap_out;
         };
 
         // Raw cudaMalloc is a "potentially unsafe" API: while a Global-mode
@@ -1166,7 +1183,12 @@ public:
         size_t cap_bytes = 0;
         size_t reserved_before_cap = 0;
 
-        if (exceedsFractionCap(cap_bytes, reserved_before_cap)) {
+        if (alloc_size > rounded &&
+            exceedsFractionCap(alloc_size, cap_bytes, reserved_before_cap)) {
+            alloc_size = rounded;
+        }
+
+        if (exceedsFractionCap(alloc_size, cap_bytes, reserved_before_cap)) {
             {
                 std::lock_guard<std::mutex> lock(dev.mutex);
                 dev.stats.num_alloc_retries++;
@@ -1183,7 +1205,7 @@ public:
                     return block;
                 }
             }
-            if (exceedsFractionCap(cap_bytes, reserved_before_cap) &&
+            if (exceedsFractionCap(alloc_size, cap_bytes, reserved_before_cap) &&
                 pool_target == 0 &&
                 reclaimUseOnOomPools(dev, device)) {
                 std::lock_guard<std::mutex> lock(dev.mutex);
@@ -1193,14 +1215,19 @@ public:
                     return block;
                 }
             }
-            if (exceedsFractionCap(cap_bytes, reserved_before_cap)) {
+            if (exceedsFractionCap(alloc_size, cap_bytes, reserved_before_cap)) {
                 capped = true;
                 error = cudaErrorMemoryAllocation;
             }
         }
 
         if (!capped) {
-            error = cudaMalloc(&ptr, rounded);
+            error = cudaMalloc(&ptr, alloc_size);
+            if (error == cudaErrorMemoryAllocation && alloc_size > rounded) {
+                (void)cudaGetLastError();
+                alloc_size = rounded;
+                error = cudaMalloc(&ptr, alloc_size);
+            }
             if (error == cudaErrorMemoryAllocation) {
                 (void)cudaGetLastError();
                 {
@@ -1217,11 +1244,11 @@ public:
                         return block;
                     }
                 }
-                error = cudaMalloc(&ptr, rounded);
+                error = cudaMalloc(&ptr, alloc_size);
                 if (error == cudaErrorMemoryAllocation && pool_target == 0) {
                     (void)cudaGetLastError();
                     if (reclaimUseOnOomPools(dev, device)) {
-                        error = cudaMalloc(&ptr, rounded);
+                        error = cudaMalloc(&ptr, alloc_size);
                     }
                 }
             }
@@ -1264,7 +1291,7 @@ public:
             std::lock_guard<std::mutex> lock(dev.mutex);
             auto segment = std::make_unique<Segment>();
             segment->ptr = ptr;
-            segment->size = rounded;
+            segment->size = alloc_size;
             segment->device = device;
             segment->is_small = small_req;
             segment->stream = reinterpret_cast<int64_t>(allocation_stream);
@@ -1273,7 +1300,7 @@ public:
             dev.segments[ptr] = std::move(segment);
 
             memhist::record_segment_alloc(
-                ptr, rounded, device,
+                ptr, alloc_size, device,
                 reinterpret_cast<int64_t>(allocation_stream), pool_target, 0);
 
             auto block = std::make_shared<Block>();
@@ -1290,9 +1317,20 @@ public:
             const StatPool pool_idx = small_req ? kStatSmall : kStatLarge;
             dev.stats.segment[kStatAll].increase(1);
             dev.stats.segment[pool_idx].increase(1);
-            dev.stats.reserved_bytes[kStatAll].increase(rounded);
-            dev.stats.reserved_bytes[pool_idx].increase(rounded);
+            dev.stats.reserved_bytes[kStatAll].increase(alloc_size);
+            dev.stats.reserved_bytes[pool_idx].increase(alloc_size);
             dev.stats.num_device_alloc++;
+            if (alloc_size > rounded) {
+                auto remainder = std::make_shared<Block>();
+                remainder->ptr = static_cast<char*>(ptr) + rounded;
+                remainder->size = alloc_size - rounded;
+                remainder->device = device;
+                remainder->segment = segment_ptr;
+                remainder->offset = rounded;
+                remainder->allocation_stream = allocation_stream;
+                segment_ptr->block_count++;
+                insertCachedLocked(dev, remainder);
+            }
             activateLocked(dev, block, allocation_stream, nbytes);
             return block;
         }
