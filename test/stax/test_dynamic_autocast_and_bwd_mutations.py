@@ -145,3 +145,100 @@ def test_aot_backward_buffer_mutation(device: str):
             assert (eager.w.grad - comp_mod.w.grad).abs().max().item() < 1e-4
             assert (eager.buf_x - comp_mod.buf_x).abs().max().item() < 1e-5
             assert (eager.buf_dy - comp_mod.buf_dy).abs().max().item() < 1e-5
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_cudagraph_stages_drifting_input_with_detached_buffer_mutations() -> None:
+    """reduce-overhead CUDAGraph stays live when inputs drift and buffers mutate."""
+    from tensorplay.compiler.backends.cudagraphs import CudagraphsBackend
+
+    tp.manual_seed(21)
+    net = _BufferMutatingModule().to("cuda")
+    compiled = tp.compile(net, mode="reduce-overhead")
+    before = set(CudagraphsBackend._callables)
+
+    for step in range(6):
+        x = tp.randn(2, 8, 32, device="cuda", requires_grad=True)
+        y = compiled(x)
+        (y * y).sum().backward()
+        net.zero_grad(set_to_none=True)
+
+    new_callables = [c for c in CudagraphsBackend._callables if c not in before]
+    assert new_callables, "expected reduce-overhead to create CUDAGraph callables"
+    assert all(c._state == "live" for c in new_callables), (
+        f"expected live CUDAGraph state, got {[c._state for c in new_callables]}"
+    )
+    assert all(c._drifts == 0 for c in new_callables)
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_dynamic_matmul_lowers_to_mm_without_recompilation() -> None:
+    """Linear backward matmul under dynamic=True lowers cleanly across varying (B, T)."""
+
+    class _LinearNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = nn.Linear(32, 48, bias=False)
+            self.fc2 = nn.Linear(48, 16, bias=False)
+
+        def forward(self, x: tp.Tensor) -> tp.Tensor:
+            return self.fc2(tp.nn.functional.silu(self.fc1(x)))
+
+    tp.manual_seed(23)
+    eager = _LinearNet().to("cuda")
+    comp_mod = _LinearNet().to("cuda")
+    comp_mod.load_state_dict({k: v.detach().clone() for k, v in eager.state_dict().items()})
+    compiled = tp.compile(comp_mod, dynamic=True)
+
+    for bsz, seq in ((2, 16), (3, 24), (1, 40), (4, 12)):
+        xe = tp.randn(bsz, seq, 32, device="cuda", requires_grad=True)
+        xc = xe.detach().clone().requires_grad_(True)
+        eager.zero_grad(set_to_none=True)
+        comp_mod.zero_grad(set_to_none=True)
+        ye = eager(xe)
+        ye.sum().backward()
+        yc = compiled(xc)
+        yc.sum().backward()
+        assert float((ye - yc).abs().max().item()) < 1e-4
+        assert float((xe.grad - xc.grad).abs().max().item()) < 1e-4
+        assert float((eager.fc1.weight.grad - comp_mod.fc1.weight.grad).abs().max().item()) < 1e-4
+        assert float((eager.fc2.weight.grad - comp_mod.fc2.weight.grad).abs().max().item()) < 1e-4
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_nvfp4_and_fp8kv_compile_without_graph_breaks() -> None:
+    """nvfp4.gemv and fp8kv.attention trace as pure leaf ops with zero graph breaks."""
+    from tensorplay import fp8kv, nvfp4
+
+    class _QuantLeafMod(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            w = tp.randn(512, 512, device="cuda", dtype=tp.float32) * 0.02
+            packed, scales, gscale = nvfp4.pack_weight(w)
+            self.register_buffer("packed", packed)
+            self.register_buffer("scales", scales)
+            self.register_buffer("gscale", gscale)
+            k = tp.randn(2, 1, 16, 128, device="cuda", dtype=tp.float32) * 0.1
+            v = tp.randn(2, 1, 16, 128, device="cuda", dtype=tp.float32) * 0.1
+            kq, ks = fp8kv.quantize(k)
+            vq, vs = fp8kv.quantize(v)
+            self.register_buffer("kq", kq)
+            self.register_buffer("ks", ks)
+            self.register_buffer("vq", vq)
+            self.register_buffer("vs", vs)
+
+        def forward(self, x: tp.Tensor) -> tp.Tensor:
+            q = nvfp4.gemv(x, self.packed, self.scales, self.gscale).view(2, 4, 1, 128)
+            attn = fp8kv.attention(q, self.kq, self.vq, self.ks, self.vs, scale=128.0 ** -0.5)
+            return attn.view(2, 512)
+
+    tp.manual_seed(29)
+    mod = _QuantLeafMod().eval()
+    x = tp.randn(2, 512, device="cuda", dtype=tp.bfloat16)
+    with tp.no_grad():
+        eager = mod(x)
+        compiled = tp.compile(mod, fullgraph=True, mode="reduce-overhead")
+        out = compiled(x)
+        out2 = compiled(x)
+    assert float((out - eager).abs().max().item()) < 1e-3
+    assert float((out2 - eager).abs().max().item()) < 1e-3

@@ -147,8 +147,9 @@ def _classify_break_nodes(graph: Graph) -> tuple[set[Node], list[str], set[Node]
             is_break = True
             reason = node.target.reason or "explicit graph_break()"
         elif node.op == "call_function" and isinstance(node.target, _OpaqueCall):
-            is_break = True
-            reason = f"opaque call {node.target!r}"
+            if not getattr(node.target, "is_pure_leaf", False):
+                is_break = True
+                reason = f"opaque call {node.target!r}"
         elif node.op == "call_function" and isinstance(node.target, _EffectMarker):
             is_break = True
             reason = None  # side-effect marker only triggers split if real breaks exist

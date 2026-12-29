@@ -1355,6 +1355,41 @@ class CppVecOverrides(CppOverrides):
 
     @staticmethod
     def erf(x):
+        if getattr(x, "dtype", None) == tp.float32 and isinstance(
+            V.kernel, CppVecKernel
+        ):
+            code = BracesBuffer()
+            code.writeline("[&]()")
+            with code.indent():
+                code.writeline("#if defined(__AVX2__) && defined(__FMA__)")
+                code.writeline(
+                    f"if constexpr (std::is_same_v<std::decay_t<decltype({x})>, "
+                    "tensorplay::vec::Vectorized<float>>) {"
+                )
+                with code.indent():
+                    code.writeline(f"const __m256 _z = static_cast<__m256>({x});")
+                    code.writeline(
+                        "const __m256 _abs_z = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _z);"
+                    )
+                    code.writeline(
+                        "if (_mm256_movemask_ps(_mm256_cmp_ps(_abs_z, _mm256_set1_ps(1.5f), _CMP_LE_OQ)) == 0xff) {"
+                    )
+                    with code.indent():
+                        code.writeline("const __m256 _q = _mm256_mul_ps(_z, _z);")
+                        code.writeline("__m256 _p = _mm256_set1_ps(0.0000473397310f);")
+                        code.writeline("_p = _mm256_fmadd_ps(_p, _q, _mm256_set1_ps(-0.000664962729f));")
+                        code.writeline("_p = _mm256_fmadd_ps(_p, _q, _mm256_set1_ps(0.00495391422f));")
+                        code.writeline("_p = _mm256_fmadd_ps(_p, _q, _mm256_set1_ps(-0.0266572969f));")
+                        code.writeline("_p = _mm256_fmadd_ps(_p, _q, _mm256_set1_ps(0.112756411f));")
+                        code.writeline("_p = _mm256_fmadd_ps(_p, _q, _mm256_set1_ps(-0.376113147f));")
+                        code.writeline("_p = _mm256_fmadd_ps(_p, _q, _mm256_set1_ps(1.12837863f));")
+                        code.writeline("return tensorplay::vec::Vectorized<float>(_mm256_mul_ps(_z, _p));")
+                    code.writeline("}")
+                code.writeline("}")
+                code.writeline("#endif")
+                code.writeline(f"return ({x}).erf();")
+            code.writeline("()")
+            return code
         return f"{x}.erf()"
 
     @staticmethod

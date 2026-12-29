@@ -279,8 +279,12 @@ def cpp_wrapper_build_options() -> "CppOptions":
     include_dirs = [include_dir, generated_include_dir, generated_ops_dir]
     if python_include:
         include_dirs.append(python_include)
+    from .cpu_vec_isa import pick_vec_isa
+
+    isa = pick_vec_isa()
     return CppOptions(
         compiler=compiler,
+        definitions=isa.definitions(),
         include_dirs=include_dirs,
         cflags=[
             "-std=c++20",
@@ -289,6 +293,7 @@ def cpp_wrapper_build_options() -> "CppOptions":
             "-shared",
             "-pthread",
             "-fopenmp",
+            *isa.build_arch_flags(),
         ],
         library_dirs=[lib_dir],
         libraries=["p10", "gomp"],

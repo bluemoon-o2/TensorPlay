@@ -312,6 +312,14 @@ class _TaggingTracer(DispatchTracer):
         if self.backward:
             for recorded in list(self.graph.nodes)[before:]:
                 recorded.meta["is_backward"] = True
+        else:
+            from tensorplay.utils.checkpoint import CheckpointPolicy, _current_ac_graph_id
+
+            ac_id = _current_ac_graph_id()
+            if ac_id is not None:
+                for recorded in list(self.graph.nodes)[before:]:
+                    recorded.meta["recompute"] = CheckpointPolicy.MUST_RECOMPUTE
+                    recorded.meta["ac_graph_id"] = ac_id
         return node
 
 
@@ -412,6 +420,36 @@ def _native_replay_entry(
         )
     except Exception:  # noqa: BLE001 - the entry is an accelerator
         return None
+
+
+def _apply_input_updates(
+    targets: Sequence[Any],
+    outputs: Sequence[Any],
+    updates: Sequence[tuple[int, int]],
+) -> None:
+    """Copy detached input updates back into caller buffers in one batch when possible."""
+
+    if len(updates) >= 2:
+        srcs = [outputs[pos] for _, pos in updates]
+        first = targets[0]
+        if (
+            _is_tensor(first)
+            and first.device.type == "cuda"
+            and all(
+                _is_tensor(t)
+                and _is_tensor(s)
+                and t.device == first.device
+                and s.device == first.device
+                and t.dtype == first.dtype
+                and s.dtype == first.dtype
+                and t.shape == s.shape
+                for t, s in zip(targets, srcs)
+            )
+        ):
+            tensorplay._foreach_copy_(list(targets), srcs)
+            return
+    for target, (_, position) in zip(targets, updates):
+        target.copy_(outputs[position])
 
 
 def _detach_input_updates(
@@ -581,11 +619,16 @@ def _trace_joint(
         PhiloxStateTracker.record_state(fwd_seed, fwd_base_offset, "forward")
         PhiloxStateTracker.record_state(bwd_seed, bwd_base_offset, "backward")
     from tensorplay.graph.experimental.proxy_tensor import disable_autocast_cache
+    from tensorplay.utils.checkpoint import _reset_ac_stack
 
     with tensorplay.random.fork_rng(devices=_trace_devices(flat_primals)), disable_autocast_cache():
         with mode_type(tracer, decompositions):
-            with tensorplay.enable_grad():
-                out = fn(*trace_args)
+            _reset_ac_stack()
+            try:
+                with tensorplay.enable_grad():
+                    out = fn(*trace_args)
+            finally:
+                _reset_ac_stack()
             flat_out, out_plan = flatten_output(out)
             # Settled before the backward runs: an operation that hands back
             # the very value it was given (a cast to the type it already has)
@@ -1168,8 +1211,7 @@ def aot_function(
             else:
                 outputs = _call(compiled_fw, run_args)
             if input_updates:
-                for target, (_, position) in zip(written, input_updates):
-                    target.copy_(outputs[position])
+                _apply_input_updates(written, outputs, input_updates)
                 outputs = outputs[: len(outputs) - len(input_updates)]
             user = outputs[:num_fwd]
             saved_vals = outputs[num_fwd:]
@@ -1404,8 +1446,7 @@ def aot_function(
                 if not isinstance(bw_out, (tuple, list)):
                     bw_out = (bw_out,)
                 if bw_input_updates:
-                    for target, (_, position) in zip(bw_written, bw_input_updates):
-                        target.copy_(bw_out[position])
+                    _apply_input_updates(bw_written, bw_out, bw_input_updates)
                     bw_out = bw_out[: len(bw_out) - len(bw_input_updates)]
                 inputs = None
                 if grad_slot_identity:
@@ -1449,8 +1490,7 @@ def aot_function(
             else:
                 outputs = _call(compiled_fw, fw_args)
             if input_updates:
-                for target, (_, position) in zip(written, input_updates):
-                    target.copy_(outputs[position])
+                _apply_input_updates(written, outputs, input_updates)
                 outputs = outputs[: len(outputs) - len(input_updates)]
             if len(outputs) < num_fwd:
                 raise AssertionError(

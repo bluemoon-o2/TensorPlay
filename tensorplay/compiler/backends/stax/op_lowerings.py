@@ -163,6 +163,30 @@ def _effective_device(t: Any):
     return dev
 
 
+_PURE_FP8_METADATA_VIEWS = frozenset({
+    "t",
+    "transpose",
+    "permute",
+    "view",
+    "as_strided",
+    "unsqueeze",
+    "squeeze",
+    "slice",
+    "select",
+    "expand",
+})
+
+
+def _is_pure_fp8_metadata_view(node) -> bool:
+    if node is None:
+        return False
+    from tensorplay._ops import OpOverload
+
+    if not isinstance(node.target, OpOverload):
+        return False
+    return node.target._opname in _PURE_FP8_METADATA_VIEWS
+
+
 def unsupported_input_tensor(t: tp.Tensor, node=None):
     "Do not support reading or writing to this tensor"
     if t.is_complex():
@@ -178,6 +202,13 @@ def unsupported_input_tensor(t: tp.Tensor, node=None):
 
     eff_dev = _effective_device(t)
     if not is_triton_fp8_dtype_supported(t.dtype, eff_dev):
+        # Pure metadata views (t, transpose, view, permute, etc.) never launch
+        # Triton kernels and stay zero-cost even when the target GPU lacks
+        # native Triton FP8 instructions.
+        if _is_pure_fp8_metadata_view(node):
+            return False
+
+        from tensorplay._ops import OpOverload
         from .codegen.triton_utils import (
             use_uint8_triton_storage_for_cuda_float8_e4m3fn,
         )
@@ -191,7 +222,6 @@ def unsupported_input_tensor(t: tp.Tensor, node=None):
         # movement, and dequant (convert out of fp8)
         if not node:
             return True
-        from tensorplay._ops import OpOverload
 
         return not (
             isinstance(node.target, OpOverload)
@@ -246,6 +276,8 @@ def unsupported_output_tensor(t: tp.Tensor, node=None):
         return True
     eff_dev = _effective_device(t)
     if not is_triton_fp8_dtype_supported(t.dtype, eff_dev):
+        if _is_pure_fp8_metadata_view(node):
+            return False
         return True
     return eff_dev is not None and eff_dev.type == "cpu" and config.disable_cpp_codegen
 
@@ -5536,6 +5568,8 @@ def lower_linear(x, weight, bias=None):
         if bias is None:
             return product
         return pointwise(lambda p, b: ops.add(p, b), product, _as_box(bias))
+    if x_dev is not None and x_dev.type == "cpu":
+        x = ir.ExternKernel.require_contiguous(x)
     if bias is None:
         return fallback_handler(tp_ops.linear.default, add_to_fallback_set=False)(
             x, weight, None

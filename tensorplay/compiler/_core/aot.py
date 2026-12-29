@@ -815,6 +815,55 @@ def _is_tensor_val(val: Any) -> bool:
     )
 
 
+def _must_recompute(node: Node) -> bool:
+    from tensorplay.utils.checkpoint import CheckpointPolicy
+
+    return node.meta.get("recompute") == CheckpointPolicy.MUST_RECOMPUTE
+
+
+def _must_save(node: Node) -> bool:
+    from tensorplay.utils.checkpoint import CheckpointPolicy
+
+    return node.meta.get("recompute") == CheckpointPolicy.MUST_SAVE
+
+
+def _cleanup_recompute_tags(joint: Graph) -> None:
+    """Keep boundary tensors between consecutive checkpointed blocks.
+
+    Without pinning the output of block ``k`` that feeds block ``k + 1`` as
+    saved, recomputing block ``k + 1`` in the backward pass would cascade
+    through block ``k`` as well.
+    """
+
+    from tensorplay.utils.checkpoint import CheckpointPolicy
+
+    for node in joint.nodes:
+        if node.op == "output" or node.meta.get("is_backward"):
+            continue
+        if not _must_recompute(node):
+            continue
+        node_ac = node.meta.get("ac_graph_id")
+        if node_ac is None:
+            continue
+        crosses_to_next_block = any(
+            _must_recompute(user)
+            and user.meta.get("ac_graph_id") is not None
+            and user.meta["ac_graph_id"] > node_ac
+            for user in node.users
+        )
+        if not crosses_to_next_block:
+            continue
+        target = node
+        visited: set[Node] = set()
+        while _is_layout_reader(target) and target not in visited:
+            visited.add(target)
+            inps = [a for a in target.all_input_nodes if not a.meta.get("is_backward")]
+            if not inps:
+                break
+            target = inps[0]
+        target.meta["recompute"] = CheckpointPolicy.MUST_SAVE
+
+
 def _choose_saved_values(
     joint: Graph,
     user_outputs: Sequence[Any],
@@ -1012,14 +1061,16 @@ def _choose_saved_values(
         capacity.setdefault(u, {})[v] = c
 
     def ban(node: Node) -> None:
-        if _is_layout_reader(node) or is_leaf(node) or is_bw(node):
+        if _is_layout_reader(node) or is_leaf(node) or is_bw(node) or _must_recompute(node):
             return
         banned.add(node)
         edge(source, f"{node.name}_in", _INF)
 
     flow_nodes = [n for n in nodes if not is_bw(n) and not is_leaf(n)]
     for node in flow_nodes:
-        if node in required_fw and ban_reason(node):
+        if _must_recompute(node):
+            edge(f"{node.name}_in", sink, _INF)
+        elif node in required_fw and (_must_save(node) or ban_reason(node)):
             ban(node)
         edge(f"{node.name}_in", f"{node.name}_out", weight(node))
         if node in read_by_backward:
@@ -1323,6 +1374,7 @@ def _cse_joint_graph(
             kwargs_key,
             bool(node.meta.get("is_backward")),
             node in bwd_deps,
+            node.meta.get("ac_graph_id"),
             mutation_epoch,
         )
         prev = seen.get(key)
@@ -1391,6 +1443,8 @@ def partition_min_cut(
             bwd_set.add(node)
         else:
             fwd_nodes.append(node)
+
+    _cleanup_recompute_tags(joint)
 
     saved_set = _choose_saved_values(
         joint, user_outputs, bwd_out_args, heuristics=ban_fusible_chains
@@ -1530,10 +1584,9 @@ def partition_min_cut(
         bw_map[node] = clone
         return clone
 
-    # Everything the backward computes -- its own operations and the forward
-    # ones it computes again -- is copied in the order the joint graph holds
-    # it, so each copy finds its operands already made and a long run of
-    # recomputed operations is not walked by recursion.
+    # Emit placeholders in joint order first so input ordering is preserved,
+    # then schedule recomputed forward ops just-in-time before the backward
+    # node that consumes them so checkpointed blocks do not overlap in memory.
     wanted: set = set()
     stack = [*bwd_nodes, *(a for a in bwd_out_args if isinstance(a, Node))]
     while stack:
@@ -1541,12 +1594,41 @@ def partition_min_cut(
         if n in wanted:
             continue
         wanted.add(n)
-        if n.op in _LEAF_OPS or n in saved_set:
+        if n.op in _LEAF_OPS or n in saved_set or n.op == "placeholder":
             continue
         stack.extend(n.all_input_nodes)
+
+    joint_pos = {n: idx for idx, n in enumerate(joint.nodes)}
     for node in joint.nodes:
-        if node in wanted:
+        if node in wanted and (
+            node.op in _LEAF_OPS or node in saved_set or node.op == "placeholder"
+        ):
             ensure(node)
+
+    def _emit_with_deps(root: Node) -> None:
+        if root in bw_map:
+            return
+        deps: set[Node] = set()
+        pending = [root]
+        while pending:
+            cur = pending.pop()
+            if cur in bw_map or cur in deps:
+                continue
+            deps.add(cur)
+            if cur.op in _LEAF_OPS or cur in saved_set or cur.op == "placeholder":
+                continue
+            for inp in cur.all_input_nodes:
+                if inp not in bw_map and inp not in deps:
+                    pending.append(inp)
+        for dep in sorted(deps, key=lambda n: joint_pos.get(n, 0)):
+            ensure(dep)
+
+    for node in bwd_nodes:
+        if node in wanted:
+            _emit_with_deps(node)
+    for out_a in bwd_out_args:
+        if isinstance(out_a, Node) and out_a in wanted:
+            _emit_with_deps(out_a)
     # An input that does not take a gradient has none, and the joint graph
     # says so by having nothing there.  There is no node to carry, so it is
     # not carried: the backward graph produces what it does produce, and the

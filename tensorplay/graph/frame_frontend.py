@@ -239,10 +239,12 @@ class _OpaqueCall:
         *,
         convert_tensor: bool = False,
         reuse_capture_output: bool = True,
+        is_pure_leaf: bool = False,
     ) -> None:
         self.target = target
         self.convert_tensor = convert_tensor
         self.reuse_capture_output = reuse_capture_output
+        self.is_pure_leaf = is_pure_leaf
         self.__name__ = getattr(target, "__name__", None) or type(target).__name__
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -269,6 +271,25 @@ class _OpaqueCall:
 
     def __repr__(self) -> str:
         return f"OpaqueCall({self.target!r})"
+
+
+def _is_traceable_tensor_leaf(target: Any) -> bool:
+    """Return True for pure tensorplay leaf kernels safe to keep inside a compiled graph."""
+
+    mod = getattr(target, "__module__", "") or ""
+    name = getattr(target, "__name__", "") or ""
+    if mod == "tensorplay.nvfp4" and name == "gemv":
+        return True
+    if mod == "tensorplay.fp8kv" and name == "attention":
+        return True
+    c_mod = getattr(tensorplay, "_C", None)
+    if c_mod is not None and name in (
+        "_nvfp4_gemv",
+        "_fp8_kv_attention",
+        "_weight_int4pack_mm",
+    ):
+        return getattr(c_mod, name, None) is target
+    return False
 
 
 def _is_proxy(value: Any) -> bool:
@@ -1085,12 +1106,18 @@ class _FrameRuntime:
         tracer = self.tracer
         if _capture_disabled.get():
             raise RuntimeError("cannot record a fallback call while capture is off")
-        if _fullgraph_mode.get():
+        pure_leaf = _is_traceable_tensor_leaf(target) and isinstance(
+            sample_output, tensorplay.Tensor
+        )
+        if not pure_leaf and _fullgraph_mode.get():
             raise GraphCaptureError(
                 f"graph break on opaque callable {target!r} under fullgraph=True"
             )
-        self._used_opaque = True
-        graph_target = _OpaqueCall(target, convert_tensor=convert_tensor)
+        if not pure_leaf:
+            self._used_opaque = True
+        graph_target = _OpaqueCall(
+            target, convert_tensor=convert_tensor, is_pure_leaf=pure_leaf
+        )
         graph_args = tracer.create_arg(args)
         graph_kwargs = tracer.create_arg(kwargs)
         node = tracer.graph.create_node(
@@ -1101,8 +1128,9 @@ class _FrameRuntime:
             name=getattr(target, "__name__", None) or type(target).__name__,
         )
         _apply_preserved_node_meta(node)
-        node.meta["side_effect"] = True
-        node.meta["is_impure"] = True
+        if not pure_leaf:
+            node.meta["side_effect"] = True
+            node.meta["is_impure"] = True
         node.meta["tp_sample_is_tensor"] = isinstance(sample_output, tensorplay.Tensor)
         proxy = Proxy(node, tracer)
         tracer._node_samples[node.name] = sample_output

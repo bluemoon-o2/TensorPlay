@@ -751,14 +751,14 @@ _DISPATCH_UNARY_TEMPLATE = (
 )
 
 _DISPATCH_LINEAR_TEMPLATE = (
-    "OUT::tp_fast_linear_out({0}, {1}, {2}, {out0})"
+    "BUF::tp_fast_linear_buf(arg0, arg1, arg2, out0)"
 )
 
 #: The same call without the optional argument: what goes in its place is
 #: written as one of the literals, so the form is the same shape of call with a
 #: different argument where the absent one would be.
 _DISPATCH_LINEAR_NO_BIAS_TEMPLATE = (
-    "OUT::tp_fast_linear_out({0}, {1}, {s0}, {out0})"
+    "BUF::tp_fast_linear_buf(arg0, arg1, nullptr, out0)"
 )
 
 _CONVOLUTION_DISPATCH = (
@@ -768,7 +768,7 @@ _CONVOLUTION_DISPATCH = (
     "const std::vector<int64_t>&, const std::vector<int64_t>&, "
     "const std::vector<int64_t>&, bool, const std::vector<int64_t>&, "
     "int64_t>::call("
-    'tensorplay::Dispatcher::singleton().findHandle("convolution"), '
+    'TP_CACHED_HANDLE("convolution"), '
     "tp_dispatch_key({0}), "
 )
 
@@ -1629,6 +1629,23 @@ def _build_extern_shim_impl(
         + [f"TpTensorBuffer* out{i}" for i in range(n_outputs)]
     )
     lines = []
+    if template.startswith("BUF::"):
+        lines.append(f"{template[5:]};")
+        body = "\n        ".join(lines)
+        return f"""
+extern "C" int64_t {shim_name}({params}) {{
+    try {{
+        {body}
+        return 0;
+    }} catch (const std::exception& e) {{
+        fprintf(stderr, "%s failed: %s\\n", "{shim_name}", e.what());
+        return 1;
+    }} catch (...) {{
+        fprintf(stderr, "%s failed: unknown error\\n", "{shim_name}");
+        return 1;
+    }}
+}}
+"""
     for i in range(n_tensors):
         lines.append(
             f"tensorplay::Tensor t{i} = tp_buffer_to_tensor(*arg{i});"
@@ -1855,6 +1872,7 @@ class CppWrapperCodegen(PythonWrapperCodegen):
 
     def write_header(self) -> None:
         self.header.splice('#include "tensorplay/GeneratedCode.h"')
+        self.header.splice('#include "Parallel.h"')
         self.header.splice('#include "Tensor.h"')
         self.header.splice("#include <cstring>")
         self.header.splice("#include <cstdio>")
@@ -1917,28 +1935,310 @@ class CppWrapperCodegen(PythonWrapperCodegen):
                 return _h; \
             }())
 
+            #if defined(__AVX2__) && defined(__FMA__)
+            static inline void tp_pack_8x8_ps(
+                const float* __restrict__ src, int64_t lds,
+                float* __restrict__ dst, int64_t ldd) {
+                __m256 r0 = _mm256_loadu_ps(src + 0 * lds);
+                __m256 r1 = _mm256_loadu_ps(src + 1 * lds);
+                __m256 r2 = _mm256_loadu_ps(src + 2 * lds);
+                __m256 r3 = _mm256_loadu_ps(src + 3 * lds);
+                __m256 r4 = _mm256_loadu_ps(src + 4 * lds);
+                __m256 r5 = _mm256_loadu_ps(src + 5 * lds);
+                __m256 r6 = _mm256_loadu_ps(src + 6 * lds);
+                __m256 r7 = _mm256_loadu_ps(src + 7 * lds);
+                __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+                __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+                __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+                __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+                __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+                __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+                __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+                __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+                __m256 s0 = _mm256_shuffle_ps(t0, t2, 0x44);
+                __m256 s1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+                __m256 s2 = _mm256_shuffle_ps(t1, t3, 0x44);
+                __m256 s3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+                __m256 s4 = _mm256_shuffle_ps(t4, t6, 0x44);
+                __m256 s5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+                __m256 s6 = _mm256_shuffle_ps(t5, t7, 0x44);
+                __m256 s7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+                _mm256_store_ps(dst + 0 * ldd, _mm256_permute2f128_ps(s0, s4, 0x20));
+                _mm256_store_ps(dst + 1 * ldd, _mm256_permute2f128_ps(s1, s5, 0x20));
+                _mm256_store_ps(dst + 2 * ldd, _mm256_permute2f128_ps(s2, s6, 0x20));
+                _mm256_store_ps(dst + 3 * ldd, _mm256_permute2f128_ps(s3, s7, 0x20));
+                _mm256_store_ps(dst + 4 * ldd, _mm256_permute2f128_ps(s0, s4, 0x31));
+                _mm256_store_ps(dst + 5 * ldd, _mm256_permute2f128_ps(s1, s5, 0x31));
+                _mm256_store_ps(dst + 6 * ldd, _mm256_permute2f128_ps(s2, s6, 0x31));
+                _mm256_store_ps(dst + 7 * ldd, _mm256_permute2f128_ps(s3, s7, 0x31));
+            }
+
+            static inline void tp_fast_linear_f32_avx2(
+                const float* __restrict__ a,
+                const float* __restrict__ w,
+                const float* __restrict__ b,
+                float* __restrict__ out,
+                int64_t m,
+                int64_t n,
+                int64_t k) {
+                constexpr int64_t kKBlk = 256;
+                const int64_t n_panels = (n + 15) / 16;
+                const int max_t = std::max(1, tensorplay::parallel::get_num_threads());
+                const int n_threads = static_cast<int>(std::min<int64_t>(max_t, n_panels));
+                const bool use_omp = (m * n * k >= 65536) && (n_threads > 1);
+                #pragma omp parallel for schedule(static) num_threads(n_threads) if(use_omp)
+                for (int64_t np = 0; np < n_panels; ++np) {
+                    const int64_t j0 = np * 16;
+                    const int64_t j_rem = (j0 + 16 <= n) ? 16 : (n - j0);
+                    alignas(32) float bp[kKBlk * 16];
+                    for (int64_t p0 = 0; p0 < k; p0 += kKBlk) {
+                        const int64_t p_len = (p0 + kKBlk <= k) ? kKBlk : (k - p0);
+                        const bool first_k = (p0 == 0);
+                        if (j_rem == 16) {
+                            int64_t p = 0;
+                            for (; p + 8 <= p_len; p += 8) {
+                                tp_pack_8x8_ps(w + (j0 + 0) * k + (p0 + p), k, bp + p * 16 + 0, 16);
+                                tp_pack_8x8_ps(w + (j0 + 8) * k + (p0 + p), k, bp + p * 16 + 8, 16);
+                            }
+                            for (; p < p_len; ++p) {
+                                float* dp = bp + p * 16;
+                                for (int64_t jj = 0; jj < 16; ++jj) {
+                                    dp[jj] = w[(j0 + jj) * k + (p0 + p)];
+                                }
+                            }
+                        } else {
+                            for (int64_t p = 0; p < p_len; ++p) {
+                                float* dp = bp + p * 16;
+                                int64_t jj = 0;
+                                for (; jj < j_rem; ++jj) {
+                                    dp[jj] = w[(j0 + jj) * k + (p0 + p)];
+                                }
+                                for (; jj < 16; ++jj) {
+                                    dp[jj] = 0.0f;
+                                }
+                            }
+                        }
+                        __m256 vb_init0 = _mm256_setzero_ps();
+                        __m256 vb_init1 = _mm256_setzero_ps();
+                        if (first_k && b != nullptr) {
+                            if (j_rem == 16) {
+                                vb_init0 = _mm256_loadu_ps(b + j0);
+                                vb_init1 = _mm256_loadu_ps(b + j0 + 8);
+                            } else {
+                                alignas(32) float btmp[16] = {0};
+                                for (int64_t jj = 0; jj < j_rem; ++jj) btmp[jj] = b[j0 + jj];
+                                vb_init0 = _mm256_load_ps(btmp);
+                                vb_init1 = _mm256_load_ps(btmp + 8);
+                            }
+                        }
+                        int64_t i = 0;
+                        if (j_rem == 16) {
+                            for (; i + 6 <= m; i += 6) {
+                                const float* __restrict__ a0 = a + i * k + p0;
+                                const float* __restrict__ a3 = a0 + 3 * k;
+                                const int64_t k2 = 2 * k;
+                                __m256 c00, c01, c10, c11, c20, c21, c30, c31, c40, c41, c50, c51;
+                                if (first_k) {
+                                    c00 = c10 = c20 = c30 = c40 = c50 = vb_init0;
+                                    c01 = c11 = c21 = c31 = c41 = c51 = vb_init1;
+                                } else {
+                                    float* __restrict__ o0 = out + i * n + j0;
+                                    c00 = _mm256_loadu_ps(o0 + 0 * n); c01 = _mm256_loadu_ps(o0 + 0 * n + 8);
+                                    c10 = _mm256_loadu_ps(o0 + 1 * n); c11 = _mm256_loadu_ps(o0 + 1 * n + 8);
+                                    c20 = _mm256_loadu_ps(o0 + 2 * n); c21 = _mm256_loadu_ps(o0 + 2 * n + 8);
+                                    c30 = _mm256_loadu_ps(o0 + 3 * n); c31 = _mm256_loadu_ps(o0 + 3 * n + 8);
+                                    c40 = _mm256_loadu_ps(o0 + 4 * n); c41 = _mm256_loadu_ps(o0 + 4 * n + 8);
+                                    c50 = _mm256_loadu_ps(o0 + 5 * n); c51 = _mm256_loadu_ps(o0 + 5 * n + 8);
+                                }
+                                const float* __restrict__ bptr = bp;
+                                int64_t p = 0;
+                                #define TP_GEMM_6X16_STEP(u) do { \
+                                    __m256 b0 = _mm256_load_ps(bptr + (u) * 16); \
+                                    __m256 b1 = _mm256_load_ps(bptr + (u) * 16 + 8); \
+                                    __m256 va = _mm256_broadcast_ss(a0 + p + (u)); \
+                                    c00 = _mm256_fmadd_ps(va, b0, c00); c01 = _mm256_fmadd_ps(va, b1, c01); \
+                                    va = _mm256_broadcast_ss(a0 + k + p + (u)); \
+                                    c10 = _mm256_fmadd_ps(va, b0, c10); c11 = _mm256_fmadd_ps(va, b1, c11); \
+                                    va = _mm256_broadcast_ss(a0 + k2 + p + (u)); \
+                                    c20 = _mm256_fmadd_ps(va, b0, c20); c21 = _mm256_fmadd_ps(va, b1, c21); \
+                                    va = _mm256_broadcast_ss(a3 + p + (u)); \
+                                    c30 = _mm256_fmadd_ps(va, b0, c30); c31 = _mm256_fmadd_ps(va, b1, c31); \
+                                    va = _mm256_broadcast_ss(a3 + k + p + (u)); \
+                                    c40 = _mm256_fmadd_ps(va, b0, c40); c41 = _mm256_fmadd_ps(va, b1, c41); \
+                                    va = _mm256_broadcast_ss(a3 + k2 + p + (u)); \
+                                    c50 = _mm256_fmadd_ps(va, b0, c50); c51 = _mm256_fmadd_ps(va, b1, c51); \
+                                } while (0)
+                                for (; p + 4 <= p_len; p += 4, bptr += 64) {
+                                    TP_GEMM_6X16_STEP(0);
+                                    TP_GEMM_6X16_STEP(1);
+                                    TP_GEMM_6X16_STEP(2);
+                                    TP_GEMM_6X16_STEP(3);
+                                }
+                                for (; p < p_len; ++p, bptr += 16) {
+                                    TP_GEMM_6X16_STEP(0);
+                                }
+                                #undef TP_GEMM_6X16_STEP
+                                float* __restrict__ o0 = out + i * n + j0;
+                                _mm256_storeu_ps(o0 + 0 * n, c00); _mm256_storeu_ps(o0 + 0 * n + 8, c01);
+                                _mm256_storeu_ps(o0 + 1 * n, c10); _mm256_storeu_ps(o0 + 1 * n + 8, c11);
+                                _mm256_storeu_ps(o0 + 2 * n, c20); _mm256_storeu_ps(o0 + 2 * n + 8, c21);
+                                _mm256_storeu_ps(o0 + 3 * n, c30); _mm256_storeu_ps(o0 + 3 * n + 8, c31);
+                                _mm256_storeu_ps(o0 + 4 * n, c40); _mm256_storeu_ps(o0 + 4 * n + 8, c41);
+                                _mm256_storeu_ps(o0 + 5 * n, c50); _mm256_storeu_ps(o0 + 5 * n + 8, c51);
+                            }
+                            for (; i < m; ++i) {
+                                const float* __restrict__ ai = a + i * k + p0;
+                                float* __restrict__ oi = out + i * n + j0;
+                                __m256 c0 = first_k ? vb_init0 : _mm256_loadu_ps(oi);
+                                __m256 c1 = first_k ? vb_init1 : _mm256_loadu_ps(oi + 8);
+                                const float* __restrict__ bptr = bp;
+                                for (int64_t p = 0; p < p_len; ++p, bptr += 16) {
+                                    __m256 va = _mm256_broadcast_ss(ai + p);
+                                    c0 = _mm256_fmadd_ps(va, _mm256_load_ps(bptr), c0);
+                                    c1 = _mm256_fmadd_ps(va, _mm256_load_ps(bptr + 8), c1);
+                                }
+                                _mm256_storeu_ps(oi, c0);
+                                _mm256_storeu_ps(oi + 8, c1);
+                            }
+                        } else {
+                            for (; i < m; ++i) {
+                                const float* __restrict__ ai = a + i * k + p0;
+                                float* __restrict__ oi = out + i * n + j0;
+                                alignas(32) float otmp[16];
+                                __m256 c0, c1;
+                                if (first_k) {
+                                    c0 = vb_init0;
+                                    c1 = vb_init1;
+                                } else {
+                                    for (int64_t jj = 0; jj < j_rem; ++jj) otmp[jj] = oi[jj];
+                                    for (int64_t jj = j_rem; jj < 16; ++jj) otmp[jj] = 0.0f;
+                                    c0 = _mm256_load_ps(otmp);
+                                    c1 = _mm256_load_ps(otmp + 8);
+                                }
+                                const float* __restrict__ bptr = bp;
+                                for (int64_t p = 0; p < p_len; ++p, bptr += 16) {
+                                    __m256 va = _mm256_broadcast_ss(ai + p);
+                                    c0 = _mm256_fmadd_ps(va, _mm256_load_ps(bptr), c0);
+                                    c1 = _mm256_fmadd_ps(va, _mm256_load_ps(bptr + 8), c1);
+                                }
+                                _mm256_store_ps(otmp, c0);
+                                _mm256_store_ps(otmp + 8, c1);
+                                for (int64_t jj = 0; jj < j_rem; ++jj) oi[jj] = otmp[jj];
+                            }
+                        }
+                    }
+                }
+            }
+            #endif
+
             static inline void tp_fast_linear_out(
                 const tensorplay::Tensor& x,
                 const tensorplay::Tensor& w,
                 const std::optional<tensorplay::Tensor>& bias,
                 tensorplay::Tensor& out) {
-                if (x.dim() == 2 && w.dim() == 2) {
+                if (w.dim() == 2 && x.dim() >= 2 &&
+                    (x.dim() == 2 || (out.is_contiguous() && x.numel() > 0 && x.size(-1) > 0 && w.size(0) > 0))) {
+                    #if defined(__AVX2__) && defined(__FMA__)
+                    if (x.device().type() == tensorplay::DeviceType::CPU &&
+                        x.dtype() == tensorplay::DType::Float32 &&
+                        w.dtype() == tensorplay::DType::Float32 &&
+                        out.dtype() == tensorplay::DType::Float32 &&
+                        w.is_contiguous() && out.is_contiguous() &&
+                        (!bias.has_value() || (bias->dtype() == tensorplay::DType::Float32 && bias->is_contiguous()))) {
+                        const int64_t k = x.size(-1);
+                        const int64_t n = w.size(0);
+                        const int64_t m = (k > 0) ? (x.numel() / k) : 0;
+                        if (m > 0 && n > 0 && k > 0 && m * n * k <= 64LL * 1024 * 1024) {
+                            tensorplay::Tensor x_c = x.is_contiguous() ? x : x.contiguous();
+                            const float* b_ptr = bias.has_value() ? bias->data_ptr<float>() : nullptr;
+                            tp_fast_linear_f32_avx2(
+                                x_c.data_ptr<float>(), w.data_ptr<float>(), b_ptr,
+                                out.data_ptr<float>(), m, n, k);
+                            return;
+                        }
+                    }
+                    #endif
                     auto wt = w.t();
+                    tensorplay::Tensor x_holder;
+                    const tensorplay::Tensor* x2d_ptr = &x;
+                    tensorplay::Tensor out2d = out;
+                    if (x.dim() > 2) {
+                        const int64_t k = x.size(-1);
+                        const int64_t m = x.numel() / k;
+                        x_holder = x.is_contiguous()
+                            ? x.view({m, k})
+                            : x.contiguous().view({m, k});
+                        x2d_ptr = &x_holder;
+                        out2d = out.view({m, w.size(0)});
+                    }
                     if (!bias.has_value()) {
                         static const auto h_mm = tensorplay::Dispatcher::singleton().findHandle("mm.out");
                         tensorplay::DispatchStub<tensorplay::Tensor&, const tensorplay::Tensor&, const tensorplay::Tensor&, tensorplay::Tensor&>::call(
-                            h_mm, tp_dispatch_key(x), x, wt, out);
+                            h_mm, tp_dispatch_key(x), *x2d_ptr, wt, out2d);
                         return;
                     }
                     static const auto h_addmm = tensorplay::Dispatcher::singleton().findHandle("addmm.out");
                     tensorplay::DispatchStub<tensorplay::Tensor&, const tensorplay::Tensor&, const tensorplay::Tensor&, const tensorplay::Tensor&, const tensorplay::Scalar&, const tensorplay::Scalar&, tensorplay::Tensor&>::call(
-                        h_addmm, tp_dispatch_key(x), *bias, x, wt, tensorplay::Scalar(1), tensorplay::Scalar(1), out);
+                        h_addmm, tp_dispatch_key(x), *bias, *x2d_ptr, wt, tensorplay::Scalar(1), tensorplay::Scalar(1), out2d);
                     return;
                 }
                 static const auto h_lin = tensorplay::Dispatcher::singleton().findHandle("linear");
                 auto res = tensorplay::DispatchStub<tensorplay::Tensor, const tensorplay::Tensor&, const tensorplay::Tensor&, const std::optional<tensorplay::Tensor>&>::call(
                     h_lin, tp_dispatch_key(x), x, w, bias);
                 out.copy_(res);
+            }
+
+            static tensorplay::Tensor tp_buffer_to_tensor(const TpTensorBuffer& buf);
+
+            static inline bool tp_buf_is_contiguous(const TpTensorBuffer& buf) {
+                int64_t expected = 1;
+                for (int64_t d = buf.dim - 1; d >= 0; --d) {
+                    const int64_t sz = buf.sizes[d];
+                    if (sz == 0) return true;
+                    if (sz != 1 && buf.strides[d] != expected) return false;
+                    expected *= sz;
+                }
+                return true;
+            }
+
+            static inline void tp_fast_linear_buf(
+                const TpTensorBuffer* x_buf,
+                const TpTensorBuffer* w_buf,
+                const TpTensorBuffer* b_buf,
+                TpTensorBuffer* out_buf) {
+                #if defined(__AVX2__) && defined(__FMA__)
+                constexpr int32_t kCpuDev = static_cast<int32_t>(tensorplay::DeviceType::CPU);
+                constexpr int32_t kF32 = static_cast<int32_t>(tensorplay::DType::Float32);
+                if (x_buf->device_type == kCpuDev &&
+                    x_buf->dtype == kF32 && w_buf->dtype == kF32 && out_buf->dtype == kF32 &&
+                    w_buf->dim == 2 && x_buf->dim >= 2 &&
+                    (b_buf == nullptr || (b_buf->dtype == kF32 && tp_buf_is_contiguous(*b_buf))) &&
+                    tp_buf_is_contiguous(*x_buf) && tp_buf_is_contiguous(*w_buf) &&
+                    tp_buf_is_contiguous(*out_buf)) {
+                    const int64_t k = x_buf->sizes[x_buf->dim - 1];
+                    const int64_t n = w_buf->sizes[0];
+                    int64_t m = 1;
+                    for (int64_t d = 0; d < x_buf->dim - 1; ++d) m *= x_buf->sizes[d];
+                    if (m > 0 && n > 0 && k > 0 && m * n * k <= 64LL * 1024 * 1024) {
+                        const float* b_ptr = b_buf != nullptr
+                            ? static_cast<const float*>(b_buf->data)
+                            : nullptr;
+                        tp_fast_linear_f32_avx2(
+                            static_cast<const float*>(x_buf->data),
+                            static_cast<const float*>(w_buf->data),
+                            b_ptr,
+                            static_cast<float*>(out_buf->data),
+                            m, n, k);
+                        return;
+                    }
+                }
+                #endif
+                tensorplay::Tensor tx = tp_buffer_to_tensor(*x_buf);
+                tensorplay::Tensor tw = tp_buffer_to_tensor(*w_buf);
+                std::optional<tensorplay::Tensor> tb = std::nullopt;
+                if (b_buf != nullptr) tb = tp_buffer_to_tensor(*b_buf);
+                tensorplay::Tensor tout = tp_buffer_to_tensor(*out_buf);
+                tp_fast_linear_out(tx, tw, tb, tout);
             }
 
             static tensorplay::Tensor tp_buffer_to_tensor(const TpTensorBuffer& buf) {

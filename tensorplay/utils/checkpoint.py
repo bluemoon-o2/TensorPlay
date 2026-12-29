@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import functools
+import contextvars
+import itertools
 import warnings
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -289,6 +291,31 @@ class _AutocastCheckpointWrapper:
             return self._fn(*args, **kwargs)
 
 
+_AC_STACK: contextvars.ContextVar[tuple[int, ...]] = contextvars.ContextVar(
+    "_tp_ac_stack", default=()
+)
+_AC_COUNTER = itertools.count(1)
+
+
+def _current_ac_graph_id() -> int | None:
+    stack = _AC_STACK.get()
+    return stack[-1] if stack else None
+
+
+def _ac_region_enter(ac_id: int) -> None:
+    _AC_STACK.set(_AC_STACK.get() + (int(ac_id),))
+
+
+def _ac_region_exit(ac_id: int) -> None:
+    stack = _AC_STACK.get()
+    if stack and stack[-1] == int(ac_id):
+        _AC_STACK.set(stack[:-1])
+
+
+def _reset_ac_stack() -> None:
+    _AC_STACK.set(())
+
+
 def checkpoint(
     function: Callable[..., Any] | None = None,
     *args: Any,
@@ -329,6 +356,34 @@ def checkpoint(
         early_stop = _checkpoint_early_stop
     if _checkpoint_debug_enabled is not None:
         debug = _checkpoint_debug_enabled
+
+    if context_fn is None and _native_autograd.is_grad_enabled():
+        from tensorplay.graph.frame_frontend import _active_graph_tracer
+
+        graph_tracer = _active_graph_tracer.get()
+        if graph_tracer is not None and hasattr(graph_tracer, "graph"):
+            ac_id = next(_AC_COUNTER)
+            enter_node = graph_tracer.graph.create_node(
+                "call_function", _ac_region_enter, (ac_id,)
+            )
+            enter_node.meta["side_effect"] = True
+            try:
+                return function(*args, **kwargs)
+            finally:
+                exit_node = graph_tracer.graph.create_node(
+                    "call_function", _ac_region_exit, (ac_id,)
+                )
+                exit_node.meta["side_effect"] = True
+
+        from tensorplay.graph.experimental._dispatch_trace import active_dispatch_tracer
+
+        if active_dispatch_tracer() is not None:
+            ac_id = next(_AC_COUNTER)
+            _ac_region_enter(ac_id)
+            try:
+                return function(*args, **kwargs)
+            finally:
+                _ac_region_exit(ac_id)
 
     autocast_states = _capture_autocast_states()
     wrapped_fn: Callable[..., Any] = (

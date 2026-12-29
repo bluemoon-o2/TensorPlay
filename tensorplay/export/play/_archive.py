@@ -1226,12 +1226,13 @@ class PlayRunner:
         return self._ep
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        if self._native is not None:
-            if kwargs:
-                if "sizevars" in kwargs and len(kwargs) == 1:
-                    return self._native(*args, sizevars=kwargs["sizevars"])
-                return self._native(*args, *kwargs.values())
-            return self._native(*args)
+        native = self._native
+        if native is not None:
+            if not kwargs:
+                return native.run(args)
+            if "sizevars" in kwargs and len(kwargs) == 1:
+                return native.run(args, sizevars=kwargs["sizevars"])
+            return native(*args, *kwargs.values())
         if self._ep is not None:
             with tp.no_grad():
                 return self._ep(*args, **kwargs)

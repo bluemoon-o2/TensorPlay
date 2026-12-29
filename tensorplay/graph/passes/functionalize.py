@@ -184,8 +184,13 @@ class _Functionalizer:
         )
         # Nodes emitted while rewriting a node belong to the same phase
         # (joint graphs tag their backward half).
-        if self.processing is not None and self.processing.meta.get("is_backward"):
-            node.meta["is_backward"] = True
+        if self.processing is not None:
+            if self.processing.meta.get("is_backward"):
+                node.meta["is_backward"] = True
+            if "recompute" in self.processing.meta:
+                node.meta["recompute"] = self.processing.meta["recompute"]
+            if "ac_graph_id" in self.processing.meta:
+                node.meta["ac_graph_id"] = self.processing.meta["ac_graph_id"]
         return node
 
     def apply_step(self, step: _Step, value: Any) -> Any:

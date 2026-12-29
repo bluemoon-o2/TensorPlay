@@ -1047,6 +1047,32 @@ def lower_matmul_default(mat1, mat2):
     folded = _flattened_batched_matmul(mat1, mat2)
     if folded is not None:
         return folded
+    dev1 = mat1.get_device() if hasattr(mat1, "get_device") else None
+    size1 = mat1.get_size() if hasattr(mat1, "get_size") else ()
+    size2 = mat2.get_size() if hasattr(mat2, "get_size") else ()
+    dtype1 = mat1.get_dtype() if hasattr(mat1, "get_dtype") else None
+    dtype2 = mat2.get_dtype() if hasattr(mat2, "get_dtype") else None
+    if (
+        dev1 is not None
+        and dev1.type == "cuda"
+        and len(size1) >= 2
+        and len(size2) == 2
+        and dtype1 in (tp.float16, tp.bfloat16, tp.float32, tp.float64)
+        and dtype1 == dtype2
+    ):
+        from ..op_lowerings import _as_box, view
+        from ..utils import sympy_product
+
+        a_box = _as_box(mat1)
+        b_box = _as_box(mat2)
+        if len(size1) == 2:
+            return tuned_mm(a_box, b_box)
+        rows = sympy_product(size1[:-1])
+        k = size1[-1]
+        n = size2[1]
+        a_2d = view(a_box, [rows, k])
+        product = tuned_mm(a_2d, b_box)
+        return view(product, [*size1[:-1], n])
     return _fallback_matmul_default(mat1, mat2)
 
 

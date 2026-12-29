@@ -1753,7 +1753,11 @@ class CudagraphCompiledCallable:
 
         if self._mutates_inputs:
             return self._manager.capture(
-                key, self._compiled, *args, warmup_on_copies=True
+                key,
+                self._compiled,
+                *args,
+                warmup_on_copies=True,
+                staged=self._staged,
             )
         # The tree manager copies every argument onto a recording's own
         # inputs already, so a promoted position needs no special handling
@@ -1936,8 +1940,33 @@ class CudagraphCompiledCallable:
         manager's wholesale staging is the better shape.
         """
 
-        if self._mutates_inputs or not positions:
+        if not positions:
             return None
+        if self._mutates_inputs:
+            if self._ignores_versions or any(int(p) in self._mutated for p in positions):
+                return None
+        # A bulk one-time address shift (for example, when an upstream forward
+        # graph settles onto its steady-state replay buffers) should rebind the
+        # recording once before permanently staging every drifted argument.
+        if (
+            len(positions) > 4
+            and not self._staged
+            and self._promotions == 0
+            and not self._mutates_inputs
+            or (
+                len(positions) > 4
+                and not self._staged
+                and self._promotions == 0
+                and self._mutates_inputs
+                and not self._ignores_versions
+            )
+        ):
+            self._promotions += 1
+            self._layout_memo = None
+            self._layout_key_cache = None
+            self._layout_holders = None
+            self._manager.clear(self._key)
+            return self._capture(args)
         staged = self._staged | frozenset(int(p) for p in positions)
         if staged == self._staged:
             # Already recording these from private buffers: the recording

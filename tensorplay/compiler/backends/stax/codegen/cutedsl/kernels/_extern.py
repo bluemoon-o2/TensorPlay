@@ -79,7 +79,7 @@ def rms_norm(x, weight, eps, out_dtype=None):
     """The normalised value and the per-row scale it was normalised by."""
 
     rows, n = _matrix(x)
-    rstd_shape = _row_shape(rows, len(x.shape))
+    rstd_shape = tuple(x.shape[:-1]) + (1,)
     if standing_in(x):
         out = tp.empty_like(x, dtype=out_dtype) if out_dtype is not None else tp.empty_like(x)
         rstd = tp.empty(rstd_shape, dtype=tp.float32, device=x.device)

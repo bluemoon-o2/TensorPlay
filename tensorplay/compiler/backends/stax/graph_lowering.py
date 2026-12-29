@@ -2206,10 +2206,7 @@ class GraphLowering(Interpreter):
             x_sizes = tuple(realized_args[0].get_size())
             if not x_sizes:
                 return None
-            rows = sympy.S.One
-            for extent in x_sizes[:-1]:
-                rows = rows * extent
-            rstd_sizes = (rows,) + (1,) * (len(x_sizes) - 1)
+            rstd_sizes = (*x_sizes[:-1], 1)
             if len(x_sizes) != len(tensor_outputs[0].shape) or len(
                 rstd_sizes
             ) != len(tensor_outputs[1].shape):

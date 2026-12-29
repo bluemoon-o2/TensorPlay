@@ -2682,6 +2682,23 @@ class AOTIModule:
                 self._constant_ptrs[position] = address
         if constants:
             self._set_constants(self._constant_ptrs)
+        self._has_sizevars = bool(self.spec.sizevar_names)
+        self._static_sizevar_array = (ctypes.c_long * 1)(0)
+        self._input_ptrs = (ctypes.c_void_p * max(1, len(self.spec.inputs)))()
+        self._output_ptrs = (ctypes.c_void_p * max(1, len(self.spec.outputs)))()
+        self._static_input_checks = tuple(
+            (slot.name, tuple(int(s) for s in slot.shape), _normalize_device_type(slot.device))
+            for slot in self.spec.inputs
+        )
+        self._static_output_specs = tuple(
+            (
+                tuple(int(s) for s in slot.shape),
+                tuple(int(s) for s in slot.stride),
+                tp.dtype(slot.dtype_code),
+                self._slot_device(slot),
+            )
+            for slot in self.spec.outputs
+        )
 
     # -- description --------------------------------------------------------
 
@@ -2800,6 +2817,23 @@ class AOTIModule:
             )
         if constants:
             self._set_constants(self._constant_ptrs)
+        self._has_sizevars = bool(self.spec.sizevar_names)
+        self._static_sizevar_array = (ctypes.c_long * 1)(0)
+        self._input_ptrs = (ctypes.c_void_p * max(1, len(self.spec.inputs)))()
+        self._output_ptrs = (ctypes.c_void_p * max(1, len(self.spec.outputs)))()
+        self._static_input_checks = tuple(
+            (slot.name, tuple(int(s) for s in slot.shape), _normalize_device_type(slot.device))
+            for slot in self.spec.inputs
+        )
+        self._static_output_specs = tuple(
+            (
+                tuple(int(s) for s in slot.shape),
+                tuple(int(s) for s in slot.stride),
+                tp.dtype(slot.dtype_code),
+                self._slot_device(slot),
+            )
+            for slot in self.spec.outputs
+        )
 
     def __repr__(self) -> str:
         return (
@@ -2810,7 +2844,7 @@ class AOTIModule:
     # -- calling ------------------------------------------------------------
 
     def __call__(self, *args: Any, sizevars: Optional[dict[str, int]] = None) -> Any:
-        return self.run(list(args), sizevars=sizevars)
+        return self.run(args, sizevars=sizevars)
 
     def _resolve_dynamic_sizevars(
         self,
@@ -2892,6 +2926,76 @@ class AOTIModule:
         across calls); otherwise buffers of the recorded (or dynamically
         evaluated) shapes are made for each call.
         """
+
+        if not self._has_sizevars and sizevars is None:
+            checks = self._static_input_checks
+            if len(inputs) != len(checks):
+                raise TypeError(
+                    f"package expects {len(checks)} inputs, got {len(inputs)}"
+                )
+            in_ptrs = self._input_ptrs
+            for idx, (value, (slot_name, exp_shape, exp_dev)) in enumerate(
+                zip(inputs, checks)
+            ):
+                if not isinstance(value, tp.Tensor):
+                    raise TypeError(
+                        f"package input {slot_name!r} needs a tensor, "
+                        f"got {type(value).__name__}"
+                    )
+                if value.device.type != exp_dev:
+                    raise TypeError(
+                        f"package input {slot_name!r} lives on {value.device.type}, "
+                        f"expected {exp_dev}"
+                    )
+                if tuple(value.shape) != exp_shape:
+                    raise TypeError(
+                        f"package input {slot_name!r} was recorded as "
+                        f"{exp_shape}, got {tuple(value.shape)}"
+                    )
+                in_ptrs[idx] = value.data_ptr()
+
+            out_ptrs = self._output_ptrs
+            if outputs is None:
+                out_specs = self._static_output_specs
+                if len(out_specs) == 1:
+                    oshape, ostride, odtype, odev = out_specs[0]
+                    out_t = tp.empty_strided(oshape, ostride, dtype=odtype, device=odev)
+                    out_ptrs[0] = out_t.data_ptr()
+                    if self._uses_cuda and self._entry_on_stream is not None:
+                        raw_stream = tp._C._cuda_getCurrentRawStream(self._device_index)
+                        status = self._entry_on_stream(
+                            in_ptrs, out_ptrs, self._static_sizevar_array, ctypes.c_void_p(raw_stream)
+                        )
+                    else:
+                        status = self._entry(in_ptrs, out_ptrs, self._static_sizevar_array)
+                    if status != 0:
+                        raise PackageError(f"the package entry returned {status}")
+                    return out_t
+                allocated = [
+                    tp.empty_strided(oshape, ostride, dtype=odtype, device=odev)
+                    for oshape, ostride, odtype, odev in out_specs
+                ]
+            else:
+                allocated = list(outputs)
+                if len(allocated) != len(self._static_output_specs):
+                    raise TypeError(
+                        f"package expects {len(self._static_output_specs)} output buffers, "
+                        f"got {len(allocated)}"
+                    )
+            for idx, value in enumerate(allocated):
+                out_ptrs[idx] = value.data_ptr()
+            if self._uses_cuda and self._entry_on_stream is not None:
+                raw_stream = tp._C._cuda_getCurrentRawStream(self._device_index)
+                status = self._entry_on_stream(
+                    in_ptrs, out_ptrs, self._static_sizevar_array, ctypes.c_void_p(raw_stream)
+                )
+            else:
+                status = self._entry(in_ptrs, out_ptrs, self._static_sizevar_array)
+            if status != 0:
+                raise PackageError(f"the package entry returned {status}")
+            if len(allocated) == 1:
+                return allocated[0]
+            return tuple(allocated)
 
         expected = self.spec.inputs
         if len(inputs) != len(expected):
