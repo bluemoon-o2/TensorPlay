@@ -381,17 +381,15 @@ out = generate(model, (tp.arange(8) % model.vocab_size).unsqueeze(0), max_new_to
 
 ## Mega 生态
 
-TensorPlay 是底层的 **Layer 0 核心底座**；**Mega 生态**按执行物理与职责拆分为四层无环架构，在多种硬件家族上共享一套张量语义、控制面与声明式模型契约：
+TensorPlay 是底层的 **Layer 0 核心底座**；**Mega 生态**严格收敛在**三个 Mega 产品仓**（`megaTrain`、`MegaInfer`、`megaRL`）内，以独立包边界实现四层无环隔离并在多种硬件家族上共享一套语义：
 
 | 层级 | 项目 | 职责 |
 | --- | --- | --- |
 | **Layer 0 — 核心与编译图运行时** | **TensorPlay**（本仓库） | `p10`、`tpx`、**Stax Gen-3**（`dynamic=True`、`B>=1`）、13 个 `tensorplay.ops.mega` 原语、`tp.accelerator.Graph()`、`VMMPagedCache`/`SlabPagedCache`、进程内 `tensorplay.serve.GraphRuntime`、Hub v2 TOML `tensorplay.vision`、`.play v2` 零 Python C11 边缘运行时 |
-| **Plane 0.5 — 控制面与可观测性** | **[megaControlPlane](https://github.com/ohtensorplay/megacontrolplane)** · **[tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)** | 共享 Rust Axum 网关（`/v1/vision/infer`、`/v1/graph/*`）、Radix 前缀缓存、MGLM/MGRL 帧协议、Prometheus/OTLP、SHA-256 `EvidenceLedger`、统一 `tp_observability.search` |
-| **Layer 1 — 序列推理运行时** | **[MegaInfer](https://github.com/ohtensorplay/megainfer)** | 精简有状态 LLM / MoE / GDN / VLM 推理：连续批处理、分页/前缀/量化 KV、多 LoRA、OpenAI/Anthropic 接口、进程内嵌入 `GraphRuntime` 视觉塔 |
-| **Layer 1 — 训练运行时** | **[megaTrain](https://github.com/ohtensorplay/megatrain)** | 唯一 `StepExecutor`、可组合 `ParallelPlan`（`DeviceMesh`/FSDP2/TP/CP/PP 1F1B/EP）、核心 `DCP` + HF `safetensors`、`BaseTrainer.for_vision`（CNN/Swin/ViT）与大模型训练 |
-| **Layer 1 — RL 编排运行时** | **[megaRL](https://github.com/ohtensorplay/megarl)** | 异步策略版本控制、陈旧度准入、统一 `WeightDeltaStream`（`MGWS` v1）、`UnifiedRuntimeLifecycle`，直接复用 `megaTrain.StepExecutor` 与 `megaControlPlane` |
-| **Layer 2 — 模型与契约** | **[megaModel](https://github.com/ohtensorplay/megamodel)**（`mega-model`） | 纯标准库 `mega_spec` 数据契约 + 解耦的 `mega_models`（`llm`、`vision`、`diffusion`、`embodied`、`physics`、`cua`），零运行时依赖 |
-| **Layer 3 — 配方与实验** | **[megaRecipe](https://github.com/ohtensorplay/megarecipe)**（`mega-recipe`） | 外置领域配方与基准（`diffusion`、`embodied`、`physics`、`cua`、10 篇 `dllm` RL 算法、`rl_envs`） |
+| **Plane 0.5 — 可观测性** | **[tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)** | Prometheus/OTLP 链路追踪、结构化日志、SHA-256 `EvidenceLedger`、统一 `tp_observability.search` |
+| **Mega 产品仓 1 — 推理与共享控制面** | **[MegaInfer](https://github.com/ohtensorplay/megainfer)** | 精简有状态 `TokenRuntime`（`src/megainfer/`：连续批处理、分页/前缀/量化 KV、多 LoRA、进程内嵌入 `GraphRuntime` 视觉塔）、共享 Rust `rust/control-plane/`（`/v1/vision/infer`、`/v1/graph/*`、Radix 缓存）、可选隔离 `recipes/`（`megainfer-recipes`：diffusion/embodied/physics/cua） |
+| **Mega 产品仓 2 — 训练与独立模型包** | **[megaTrain](https://github.com/ohtensorplay/megatrain)** | 精简 `TrainRuntime`（`src/megatrain/`：唯一 `StepExecutor`、可组合 `ParallelPlan` + 1F1B `pipeline`、核心 `DCP` + HF `safetensors`、`BaseTrainer.for_vision`）、独立隔离 Layer 2 子包 `packages/mega-model/`（`mega_spec` + `mega_models`，零运行时依赖）、可选 `recipes/` |
+| **Mega 产品仓 3 — RL 编排** | **[megaRL](https://github.com/ohtensorplay/megarl)** | 精简 `OrchestrationRuntime`（`src/megarl/`：异步策略版本控制、陈旧度准入、统一 `WeightDeltaStream` `MGWS` v1、`UnifiedRuntimeLifecycle`，复用 `megaTrain.StepExecutor` 与 `megaInfer/rust/control-plane`）、可选隔离 `recipes/`（`megarl-recipes`：10 篇 `dllm` 算法 + `rl_envs`） |
 | **模型中心与格式** | **[MegaHub](https://mega.tensorplay.cn/)** · **[megatensors](https://github.com/ohtensorplay/megatensors)** | 开源模型与 Space 中心、`.mega` 检查点、`mega://` 流式分片、签名制品 |
 | **编译与设备插件** | **[tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt)** · **[tensorplay-npu](https://github.com/ohtensorplay/tensorplay-npu)** · **[tensorplay-musa](https://github.com/ohtensorplay/tensorplay-musa)** · **[tensorplay-mlu](https://github.com/ohtensorplay/tensorplay-mlu)** · **[tensorplay-gcu](https://github.com/ohtensorplay/tensorplay-gcu)** | 完整 CNN/Swin/ViT/UNet TensorRT 下沉 + 基于 `PrivateUse1` 的树外设备后端，统一注册 Layer 0 `ops.mega`、`ACLGraph`/`MUSAGraph`、VMM 探测与 `GraphRuntime` |
 
