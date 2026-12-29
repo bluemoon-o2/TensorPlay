@@ -501,3 +501,86 @@ def test_dynamic_embedding_dense_backward_onehot_matches_eager(padding_idx) -> N
         assert float((ye - yc).abs().max().item()) < 1e-6
         assert float((eager.weight.grad - comp_mod.weight.grad).abs().max().item()) < 1e-4
     assert len(compiled._tensorplay_cache) == 1
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("use_bf16", [False, True])
+def test_dynamic_qkv_projection_sdpa_zero_recompilation(use_bf16: bool) -> None:
+    """Dynamic-shape sequence-major QKV -> SDPA -> O keeps one compiled entry and matches eager."""
+
+    class _ProjAttn(nn.Module):
+        def __init__(self, d_model: int = 256, n_heads: int = 4, n_kv_heads: int = 2) -> None:
+            super().__init__()
+            self.n_heads = n_heads
+            self.n_kv_heads = n_kv_heads
+            self.head_dim = d_model // n_heads
+            kv_dim = n_kv_heads * self.head_dim
+            self.qkv = nn.Linear(d_model, d_model + 2 * kv_dim, bias=False)
+            self.o_proj = nn.Linear(d_model, d_model, bias=False)
+            self.d_model = d_model
+            self.kv_dim = kv_dim
+
+        def forward(self, x: tp.Tensor) -> tp.Tensor:
+            bsz, seq, _ = x.shape
+            qkv = self.qkv(x)
+            q = qkv[..., : self.d_model].reshape(bsz, seq, self.n_heads, self.head_dim).transpose(1, 2)
+            k = (
+                qkv[..., self.d_model : self.d_model + self.kv_dim]
+                .reshape(bsz, seq, self.n_kv_heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            v = (
+                qkv[..., self.d_model + self.kv_dim :]
+                .reshape(bsz, seq, self.n_kv_heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            attn = tp.nn.functional.scaled_dot_product_attention(
+                q, k, v, is_causal=True, enable_gqa=True
+            )
+            return self.o_proj(attn.transpose(1, 2).reshape(bsz, seq, self.d_model))
+
+    tp.manual_seed(61)
+    eager = _ProjAttn().to("cuda")
+    comp_mod = _ProjAttn().to("cuda")
+    comp_mod.load_state_dict({k: v.detach().clone() for k, v in eager.state_dict().items()})
+    compiled = tp.compile(comp_mod, dynamic=True)
+
+    for bsz, seq in ((2, 48), (4, 96), (3, 64), (4, 128)):
+        xe = tp.randn(bsz, seq, 256, device="cuda", requires_grad=True)
+        xc = xe.detach().clone().requires_grad_(True)
+        go = tp.randn(bsz, seq, 256, device="cuda")
+
+        eager.zero_grad(set_to_none=True)
+        comp_mod.zero_grad(set_to_none=True)
+        with tp.amp.autocast("cuda", dtype=tp.bfloat16, enabled=use_bf16):
+            ye = eager(xe)
+            yc = compiled(xc)
+        ye.float().backward(go)
+        yc.float().backward(go)
+
+        y_cos = float(
+            tp.nn.functional.cosine_similarity(
+                ye.detach().float().reshape(1, -1),
+                yc.detach().float().reshape(1, -1),
+            ).item()
+        )
+        assert y_cos > 0.999, f"use_bf16={use_bf16} shape={(bsz, seq)} y_cos={y_cos}"
+        if not use_bf16:
+            assert float((ye - yc).abs().max().item()) < 2e-4
+        for (name, pe), (_, pc) in zip(eager.named_parameters(), comp_mod.named_parameters()):
+            g_cos = float(
+                tp.nn.functional.cosine_similarity(
+                    pe.grad.detach().float().reshape(1, -1),
+                    pc.grad.detach().float().reshape(1, -1),
+                ).item()
+            )
+            assert g_cos > 0.999, f"use_bf16={use_bf16} shape={(bsz, seq)} {name} g_cos={g_cos}"
+        xg_cos = float(
+            tp.nn.functional.cosine_similarity(
+                xe.grad.detach().float().reshape(1, -1),
+                xc.grad.detach().float().reshape(1, -1),
+            ).item()
+        )
+        assert xg_cos > 0.999, f"use_bf16={use_bf16} shape={(bsz, seq)} x_grad cos={xg_cos}"
+
+    assert len(compiled._tensorplay_cache) == 1

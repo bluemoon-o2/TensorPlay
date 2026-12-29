@@ -2013,7 +2013,79 @@ class GraphLowering(Interpreter):
             isinstance(s, sympy.Basic) and bool(s.free_symbols) for s in sizes
         )
 
-    def _fallback_symbolic_layout(self, node, realized_args, realized_kwargs=None):
+    @staticmethod
+    def _match_sdpa_symbolic_strides(sym_sizes, concrete_shape, concrete_stride):
+        """Infer symbolic SDPA output strides from a concrete hint layout."""
+
+        if (
+            len(sym_sizes) != len(concrete_shape)
+            or len(concrete_shape) != len(concrete_stride)
+        ):
+            return None
+
+        def _matches(expected_concrete) -> bool:
+            for sz, st, exp in zip(concrete_shape, concrete_stride, expected_concrete):
+                if int(sz) == 1:
+                    continue
+                if int(st) != int(exp):
+                    return False
+            return True
+
+        c_shape = tuple(int(s) for s in concrete_shape)
+        if _matches(contiguous_strides(c_shape)):
+            return contiguous_strides(sym_sizes)
+        if len(sym_sizes) == 4:
+            _, ch, ct, cd = c_shape
+            _, sh, st, sd = sym_sizes
+            # Sequence-major layout: (B, T, H, D).transpose(1, 2)
+            if _matches((ct * ch * cd, cd, ch * cd, 1)):
+                return (st * sh * sd, sd, sh * sd, sympy.S.One)
+            # Fused QKV slice layout: (B, T, 3, H, D).select(2, i).transpose(1, 2)
+            if _matches((3 * ct * ch * cd, cd, 3 * ch * cd, 1)):
+                return (3 * st * sh * sd, sd, 3 * sh * sd, sympy.S.One)
+        return None
+
+    def _infer_sdpa_symbolic_layouts(
+        self, sym_shapes, tensor_outputs, probed_result
+    ):
+        """Build symbolic ``(sizes, strides)`` tuples for SDPA outputs using
+        probed concrete strides when available (falling back to traced values)."""
+
+        if len(sym_shapes) == 1:
+            probed_items = (probed_result,)
+        elif isinstance(probed_result, (tuple, list)):
+            probed_items = tuple(probed_result)
+        else:
+            probed_items = ()
+        layouts = []
+        for idx, (sym_sizes, tv) in enumerate(zip(sym_shapes, tensor_outputs)):
+            if len(sym_sizes) != len(tv.shape):
+                return None
+            c_shape = tuple(int(s) for s in tv.shape)
+            c_stride = tuple(int(s) for s in tv.stride())
+            if idx < len(probed_items) and probed_items[idx] is not None:
+                p_entry = probed_items[idx]
+                if (
+                    isinstance(p_entry, tuple)
+                    and len(p_entry) == 3
+                    and isinstance(p_entry[0], tuple)
+                    and not isinstance(p_entry[1], tuple)
+                    and isinstance(p_entry[2], tuple)
+                    and len(p_entry[0]) == len(sym_sizes)
+                ):
+                    c_shape = tuple(int(s) for s in p_entry[0])
+                    c_stride = tuple(int(s) for s in p_entry[2])
+            sym_strides = self._match_sdpa_symbolic_strides(
+                sym_sizes, c_shape, c_stride
+            )
+            if sym_strides is None:
+                return None
+            layouts.append((sym_sizes, sym_strides))
+        return layouts
+
+    def _fallback_symbolic_layout(
+        self, node, realized_args, realized_kwargs=None, probe_fn=None
+    ):
         """Symbolic layouts for a call whose result layout is known by rule.
 
         A call handed to the framework has no lowering to compute its result
@@ -2189,22 +2261,26 @@ class GraphLowering(Interpreter):
                 lse_sizes
             ) != len(tensor_outputs[1].shape):
                 return None
-            # Reduced-precision CUDA attention may emit sequence-major output
-            # strides even for contiguous queries; probe static shapes directly.
-            if (
-                name == "_scaled_dot_product_attention_with_lse.default"
-                and self._is_cuda_reduced_precision_sdpa_operand(realized_args[0])
-                and not self._has_symbolic_dims((*out_sizes, *lse_sizes))
-            ):
+            is_symbolic = self._has_symbolic_dims((*out_sizes, *lse_sizes))
+            needs_probe = (
+                (
+                    name == "_scaled_dot_product_attention_with_lse.default"
+                    and self._is_cuda_reduced_precision_sdpa_operand(realized_args[0])
+                )
+                or not all(v.is_contiguous() for v in tensor_outputs)
+                or not self._is_statically_contiguous(realized_args[0])
+            )
+            if not needs_probe:
+                return [
+                    (out_sizes, contiguous_strides(out_sizes)),
+                    (lse_sizes, contiguous_strides(lse_sizes)),
+                ]
+            if not is_symbolic:
                 return None
-            if not all(v.is_contiguous() for v in tensor_outputs):
-                return None
-            if not self._is_statically_contiguous(realized_args[0]):
-                return None
-            return [
-                (out_sizes, contiguous_strides(out_sizes)),
-                (lse_sizes, contiguous_strides(lse_sizes)),
-            ]
+            probed = probe_fn() if probe_fn is not None else None
+            return self._infer_sdpa_symbolic_layouts(
+                (out_sizes, lse_sizes), tensor_outputs, probed
+            )
         if name == "scaled_dot_product_attention.default":
             if not _is_tensor(val):
                 return None
@@ -2219,16 +2295,20 @@ class GraphLowering(Interpreter):
             out_sizes = (*q_sizes[:-1], v_sizes[-1])
             if len(out_sizes) != len(val.shape):
                 return None
-            if (
+            is_symbolic = self._has_symbolic_dims(out_sizes)
+            needs_probe = (
                 self._is_cuda_reduced_precision_sdpa_operand(realized_args[0])
-                and not self._has_symbolic_dims(out_sizes)
-            ):
+                or not val.is_contiguous()
+                or not self._is_statically_contiguous(realized_args[0])
+            )
+            if not needs_probe:
+                return [(out_sizes, contiguous_strides(out_sizes))]
+            if not is_symbolic:
                 return None
-            if not val.is_contiguous():
-                return None
-            if not self._is_statically_contiguous(realized_args[0]):
-                return None
-            return [(out_sizes, contiguous_strides(out_sizes))]
+            probed = probe_fn() if probe_fn is not None else None
+            return self._infer_sdpa_symbolic_layouts(
+                (out_sizes,), (val,), probed
+            )
         if name in (
             "_scaled_dot_product_attention_backward_with_lse.default",
             "scaled_dot_product_attention_backward.default",
@@ -2244,30 +2324,32 @@ class GraphLowering(Interpreter):
             q_sizes = tuple(realized_args[1].get_size())
             k_sizes = tuple(realized_args[2].get_size())
             v_sizes = tuple(realized_args[3].get_size())
-            # Fused attention backward may emit sequence-major or fused-QKV
-            # strides on dQ/dK/dV; probe static reduced-precision CUDA calls.
-            if (
+            is_symbolic = self._has_symbolic_dims((*q_sizes, *k_sizes, *v_sizes))
+            needs_probe = (
                 self._is_cuda_reduced_precision_sdpa_operand(realized_args[1])
-                and not self._has_symbolic_dims((*q_sizes, *k_sizes, *v_sizes))
-            ):
+                or not all(v.is_contiguous() for v in tensor_outputs)
+                or not all(
+                    self._is_statically_contiguous(arg) for arg in realized_args[1:4]
+                )
+            )
+            if not needs_probe:
+                layouts = [
+                    (q_sizes, contiguous_strides(q_sizes)),
+                    (k_sizes, contiguous_strides(k_sizes)),
+                    (v_sizes, contiguous_strides(v_sizes)),
+                ]
+                if any(
+                    len(sz) != len(tv.shape)
+                    for (sz, _), tv in zip(layouts, tensor_outputs)
+                ):
+                    return None
+                return layouts
+            if not is_symbolic:
                 return None
-            if not all(v.is_contiguous() for v in tensor_outputs):
-                return None
-            if not all(
-                self._is_statically_contiguous(arg) for arg in realized_args[1:4]
-            ):
-                return None
-            layouts = [
-                (q_sizes, contiguous_strides(q_sizes)),
-                (k_sizes, contiguous_strides(k_sizes)),
-                (v_sizes, contiguous_strides(v_sizes)),
-            ]
-            if any(
-                len(sz) != len(tv.shape)
-                for (sz, _), tv in zip(layouts, tensor_outputs)
-            ):
-                return None
-            return layouts
+            probed = probe_fn() if probe_fn is not None else None
+            return self._infer_sdpa_symbolic_layouts(
+                (q_sizes, k_sizes, v_sizes), tensor_outputs, probed
+            )
         if name == "_extern.rms_norm":
             outputs = val if isinstance(val, (list, tuple)) else (val,)
             tensor_outputs = [v for v in outputs if _is_tensor(v)]
@@ -2455,8 +2537,26 @@ class GraphLowering(Interpreter):
             if ir.is_storage_and_layout(x):
                 ir.as_storage_and_layout(x, freeze=True)
 
+        def unflatten(new_tensor_args, new_non_tensor_args):
+            """Put the arguments back the way the call was written."""
+
+            rebuilt = []
+            from_tensors = iter(new_tensor_args)
+            from_others = iter(new_non_tensor_args)
+            for flag in is_tensor:
+                rebuilt.append(next(from_tensors) if flag else next(from_others))
+            bound = pytree.tree_unflatten(rebuilt, spec)
+            if call_method:
+                return [receiver, *bound["args"]], bound["kwargs"]
+            return bound["args"], bound["kwargs"]
+
         symbolic_layout = self._fallback_symbolic_layout(
-            node, realized_args, realized_kwargs
+            node,
+            realized_args,
+            realized_kwargs,
+            probe_fn=lambda: self._probe_fallback_result(
+                node, tensor_args, other_args, unflatten
+            ),
         )
         from . import unbacked as _unbacked
         from .op_lowerings import refuse_sized_from_sample
@@ -2532,19 +2632,6 @@ class GraphLowering(Interpreter):
             ):
                 if symbol in self.shape_env.backed_var_to_val:
                     self.shape_env.guarding_hint_or_throw(symbol)
-
-        def unflatten(new_tensor_args, new_non_tensor_args):
-            """Put the arguments back the way the call was written."""
-
-            rebuilt = []
-            from_tensors = iter(new_tensor_args)
-            from_others = iter(new_non_tensor_args)
-            for flag in is_tensor:
-                rebuilt.append(next(from_tensors) if flag else next(from_others))
-            bound = pytree.tree_unflatten(rebuilt, spec)
-            if call_method:
-                return [receiver, *bound["args"]], bound["kwargs"]
-            return bound["args"], bound["kwargs"]
 
         val = node.meta.get("val")
         outputs = val if isinstance(val, (list, tuple)) else (val,)
