@@ -244,8 +244,8 @@ class IntraopThreadPool {
       for (size_t i = 0; i < count; ++i) {
         tasks_.push(make_task(first_id + i));
       }
+      pending_.fetch_add(count, std::memory_order_release);
     }
-    pending_.fetch_add(count, std::memory_order_release);
     condition_.notify_all();
   }
 
@@ -253,11 +253,11 @@ class IntraopThreadPool {
     {
       std::unique_lock<std::mutex> lk(mutex_);
       tasks_.push(std::move(func));
+      pending_.fetch_add(1, std::memory_order_release);
     }
-    // Publish after the push (release), then wake.  Spinning workers poll
+    // Wake one worker after releasing the queue lock.  Spinning workers poll
     // pending_ lock-free and only fall through to the condvar when idle for
     // longer than the spin budget.
-    pending_.fetch_add(1, std::memory_order_release);
     condition_.notify_one();
   }
 
@@ -678,11 +678,27 @@ void invoke_parallel_impl(
   int64_t chunk_size = std::max(grain_size, (numiter + num_threads - 1) / num_threads);
   const size_t num_tasks = static_cast<size_t>((numiter + chunk_size - 1) / chunk_size);
 
+  // Three-state completion handshake so the calling thread can return on the
+  // lock-free spin path without destroying `state` while the final worker is
+  // still locking `state.mutex` or notifying `state.cv`:
+  //   kActive   (0): caller has not committed to sleeping on `cv`.
+  //   kSleeping (1): caller holds/waits on `mutex` until `notified == true`.
+  //   kDone     (2): final worker has finished all tasks and transitioned state.
+  // Once `waiter_state.exchange(kDone)` returns `kActive`, the final worker
+  // never accesses `state` again.  If it returns `kSleeping`, the caller
+  // cannot exit `cv.wait` until the worker sets `notified`, calls
+  // `cv.notify_one()`, and releases `mutex`.
+  constexpr int kActive = 0;
+  constexpr int kSleeping = 1;
+  constexpr int kDone = 2;
+
   struct State {
     std::atomic_flag err_flag = ATOMIC_FLAG_INIT;
     std::exception_ptr eptr;
     std::mutex mutex;
     std::atomic<size_t> remaining{0};
+    std::atomic<int> waiter_state{kActive};
+    bool notified{false};
     std::condition_variable cv;
   } state;
 
@@ -700,8 +716,11 @@ void invoke_parallel_impl(
       }
     }
     if (state.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-      std::lock_guard<std::mutex> lk(state.mutex);
-      state.cv.notify_one();
+      if (state.waiter_state.exchange(kDone, std::memory_order_acq_rel) == kSleeping) {
+        std::lock_guard<std::mutex> lk(state.mutex);
+        state.notified = true;
+        state.cv.notify_one();
+      }
     }
   };
 
@@ -716,15 +735,20 @@ void invoke_parallel_impl(
 
   // Brief spin before parking on the condvar for fast sub-10us regions.
   for (int spin = 0;
-       spin < 128 && state.remaining.load(std::memory_order_acquire) != 0;
+       spin < 128 && state.waiter_state.load(std::memory_order_acquire) != kDone;
        ++spin) {
     cpu_relax();
   }
-  if (state.remaining.load(std::memory_order_acquire) != 0) {
+  if (state.waiter_state.load(std::memory_order_acquire) != kDone) {
     std::unique_lock<std::mutex> lk(state.mutex);
-    state.cv.wait(lk, [&state] {
-      return state.remaining.load(std::memory_order_acquire) == 0;
-    });
+    int expected = kActive;
+    if (state.waiter_state.compare_exchange_strong(
+            expected,
+            kSleeping,
+            std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+      state.cv.wait(lk, [&state] { return state.notified; });
+    }
   }
   if (state.eptr) {
     std::rethrow_exception(state.eptr);
