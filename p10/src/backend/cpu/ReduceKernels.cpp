@@ -254,12 +254,45 @@ std::tuple<Tensor, Tensor> aminmax_dim_cpu(const Tensor& self, int64_t dim,
 }
 
 #if defined(TP_REDUCE_CPU_X86_AVX2)
-inline bool reduce_has_avx2() {
-    static const bool supported = __builtin_cpu_supports("avx2");
+inline bool reduce_has_avx2_fma() {
+    static const bool supported =
+        __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
     return supported;
 }
 
-__attribute__((target("avx2"), noinline))
+__attribute__((target("avx2,fma"), always_inline))
+static inline __m256 fast_exp_nonpos_f32_avx2(__m256 x) {
+    // Degree-5 minimax exp(x) for x <= 0: x = n * ln(2) + r, |r| <= ln(2)/2.
+    const __m256 c1 = _mm256_set1_ps(0.999999701f);
+    const __m256 c2 = _mm256_set1_ps(0.499991506f);
+    const __m256 c3 = _mm256_set1_ps(0.166676521f);
+    const __m256 c4 = _mm256_set1_ps(0.0418978221f);
+    const __m256 c5 = _mm256_set1_ps(0.00828929059f);
+    const __m256 log2e = _mm256_castsi256_ps(_mm256_set1_epi32(0x3fb8aa3b));
+    const __m256 ln2 = _mm256_castsi256_ps(_mm256_set1_epi32(0x3f317218));
+    const __m256 ln_min = _mm256_castsi256_ps(_mm256_set1_epi32(0xc2aeac50));
+    const __m256 half = _mm256_set1_ps(0.5f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 two = _mm256_set1_ps(2.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256i bias = _mm256_set1_epi32(127);
+
+    const __m256 underflow = _mm256_cmp_ps(x, ln_min, _CMP_LT_OS);
+    const __m256 xc = _mm256_max_ps(x, ln_min);
+    const __m256 fx = _mm256_floor_ps(_mm256_fmadd_ps(xc, log2e, half));
+    const __m256 r = _mm256_fnmadd_ps(fx, ln2, xc);
+    __m256 poly = _mm256_fmadd_ps(r, c5, c4);
+    poly = _mm256_fmadd_ps(r, poly, c3);
+    poly = _mm256_fmadd_ps(r, poly, c2);
+    poly = _mm256_fmadd_ps(r, poly, c1);
+    poly = _mm256_fmadd_ps(r, poly, one);
+    const __m256i exp_i = _mm256_slli_epi32(
+        _mm256_add_epi32(_mm256_cvtps_epi32(_mm256_sub_ps(fx, one)), bias), 23);
+    const __m256 scale = _mm256_blendv_ps(_mm256_castsi256_ps(exp_i), zero, underflow);
+    return _mm256_mul_ps(_mm256_mul_ps(poly, scale), two);
+}
+
+__attribute__((target("avx2,fma"), noinline))
 void logsumexp_lastdim_f32_avx2_range(
         const float* __restrict__ src, float* __restrict__ dst,
         int64_t begin, int64_t end, int64_t D) {
@@ -267,9 +300,19 @@ void logsumexp_lastdim_f32_avx2_range(
     const float qnan = std::numeric_limits<float>::quiet_NaN();
     for (int64_t r = begin; r < end; ++r) {
         const float* row = src + r * D;
-        __m256 vmax = _mm256_set1_ps(neg_inf);
+        __m256 vmax0 = _mm256_set1_ps(neg_inf);
+        __m256 vmax1 = vmax0;
         __m256 vnan = _mm256_setzero_ps();
         int64_t j = 0;
+        for (; j + 16 <= D; j += 16) {
+            const __m256 v0 = _mm256_loadu_ps(row + j);
+            const __m256 v1 = _mm256_loadu_ps(row + j + 8);
+            vnan = _mm256_or_ps(vnan, _mm256_cmp_ps(v0, v0, _CMP_UNORD_Q));
+            vnan = _mm256_or_ps(vnan, _mm256_cmp_ps(v1, v1, _CMP_UNORD_Q));
+            vmax0 = _mm256_max_ps(vmax0, v0);
+            vmax1 = _mm256_max_ps(vmax1, v1);
+        }
+        __m256 vmax = _mm256_max_ps(vmax0, vmax1);
         for (; j + 8 <= D; j += 8) {
             const __m256 v = _mm256_loadu_ps(row + j);
             vnan = _mm256_or_ps(vnan, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
@@ -296,11 +339,19 @@ void logsumexp_lastdim_f32_avx2_range(
             continue;
         }
         const __m256 vmx = _mm256_set1_ps(mx);
-        __m256 vsum = _mm256_setzero_ps();
+        __m256 vsum0 = _mm256_setzero_ps();
+        __m256 vsum1 = _mm256_setzero_ps();
         j = 0;
+        for (; j + 16 <= D; j += 16) {
+            const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(row + j), vmx);
+            const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(row + j + 8), vmx);
+            vsum0 = _mm256_add_ps(vsum0, fast_exp_nonpos_f32_avx2(d0));
+            vsum1 = _mm256_add_ps(vsum1, fast_exp_nonpos_f32_avx2(d1));
+        }
+        __m256 vsum = _mm256_add_ps(vsum0, vsum1);
         for (; j + 8 <= D; j += 8) {
-            const __m256 v = _mm256_sub_ps(_mm256_loadu_ps(row + j), vmx);
-            vsum = _mm256_add_ps(vsum, tensorplay::tpsleef::exp(v));
+            const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(row + j), vmx);
+            vsum = _mm256_add_ps(vsum, fast_exp_nonpos_f32_avx2(d));
         }
         __m128 sh = _mm256_extractf128_ps(vsum, 1);
         __m128 sl = _mm256_castps256_ps128(vsum);
@@ -346,7 +397,7 @@ Tensor logsumexp_cpu(const Tensor& self, const std::vector<int64_t>& dim, bool k
 #if defined(TP_REDUCE_CPU_X86_AVX2)
     if (self.dtype() == DType::Float32 && dims.size() == 1 &&
         dims[0] == nd - 1 && self.is_contiguous() && self.numel() > 0 &&
-        reduce_has_avx2()) {
+        reduce_has_avx2_fma()) {
         const int64_t D = self.size(nd - 1);
         const int64_t outer = self.numel() / D;
         std::vector<int64_t> out_shape;

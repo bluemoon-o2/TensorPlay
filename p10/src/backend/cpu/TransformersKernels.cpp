@@ -98,7 +98,44 @@ int vexp_isa_level() {
 #endif
 
 #if defined(TP_SDPA_SLEEF)
-__attribute__((target("avx2"), noinline))
+inline bool flash_has_avx2_fma() {
+  static const bool supported =
+      __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  return supported;
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+static inline __m256 flash_fast_exp_nonpos_f32_avx2(__m256 x) {
+  const __m256 c1 = _mm256_set1_ps(0.999999701f);
+  const __m256 c2 = _mm256_set1_ps(0.499991506f);
+  const __m256 c3 = _mm256_set1_ps(0.166676521f);
+  const __m256 c4 = _mm256_set1_ps(0.0418978221f);
+  const __m256 c5 = _mm256_set1_ps(0.00828929059f);
+  const __m256 log2e = _mm256_castsi256_ps(_mm256_set1_epi32(0x3fb8aa3b));
+  const __m256 ln2 = _mm256_castsi256_ps(_mm256_set1_epi32(0x3f317218));
+  const __m256 ln_min = _mm256_castsi256_ps(_mm256_set1_epi32(0xc2aeac50));
+  const __m256 half = _mm256_set1_ps(0.5f);
+  const __m256 one = _mm256_set1_ps(1.0f);
+  const __m256 two = _mm256_set1_ps(2.0f);
+  const __m256 zero = _mm256_setzero_ps();
+  const __m256i bias = _mm256_set1_epi32(127);
+
+  const __m256 underflow = _mm256_cmp_ps(x, ln_min, _CMP_LT_OS);
+  const __m256 xc = _mm256_max_ps(x, ln_min);
+  const __m256 fx = _mm256_floor_ps(_mm256_fmadd_ps(xc, log2e, half));
+  const __m256 r = _mm256_fnmadd_ps(fx, ln2, xc);
+  __m256 poly = _mm256_fmadd_ps(r, c5, c4);
+  poly = _mm256_fmadd_ps(r, poly, c3);
+  poly = _mm256_fmadd_ps(r, poly, c2);
+  poly = _mm256_fmadd_ps(r, poly, c1);
+  poly = _mm256_fmadd_ps(r, poly, one);
+  const __m256i exp_i = _mm256_slli_epi32(
+      _mm256_add_epi32(_mm256_cvtps_epi32(_mm256_sub_ps(fx, one)), bias), 23);
+  const __m256 scale = _mm256_blendv_ps(_mm256_castsi256_ps(exp_i), zero, underflow);
+  return _mm256_mul_ps(_mm256_mul_ps(poly, scale), two);
+}
+
+__attribute__((target("avx2,fma"), noinline))
 void flash_softmax_tile_f32_avx2(float* __restrict__ qk, int64_t qb, int64_t kvb,
                                  int64_t m, int64_t Skv,
                                  const float* __restrict__ mp, bool is_causal,
@@ -114,20 +151,34 @@ void flash_softmax_tile_f32_avx2(float* __restrict__ qk, int64_t qb, int64_t kvb
       if (lp != nullptr) lp[row] = 0.0f;
       continue;
     }
-    __m256 vmax = _mm256_set1_ps(neg_inf);
+    __m256 vmax0 = _mm256_set1_ps(neg_inf);
+    __m256 vmax1 = vmax0;
     int64_t c = 0;
     if (mp != nullptr) {
       const float* mr = mp + (m + row) * Skv;
+      for (; c + 16 <= valid; c += 16) {
+        const __m256 v0 = _mm256_add_ps(_mm256_loadu_ps(r + c), _mm256_loadu_ps(mr + c));
+        const __m256 v1 = _mm256_add_ps(_mm256_loadu_ps(r + c + 8), _mm256_loadu_ps(mr + c + 8));
+        _mm256_storeu_ps(r + c, v0);
+        _mm256_storeu_ps(r + c + 8, v1);
+        vmax0 = _mm256_max_ps(vmax0, v0);
+        vmax1 = _mm256_max_ps(vmax1, v1);
+      }
       for (; c + 8 <= valid; c += 8) {
         const __m256 v = _mm256_add_ps(_mm256_loadu_ps(r + c), _mm256_loadu_ps(mr + c));
         _mm256_storeu_ps(r + c, v);
-        vmax = _mm256_max_ps(vmax, v);
+        vmax0 = _mm256_max_ps(vmax0, v);
       }
     } else {
+      for (; c + 16 <= valid; c += 16) {
+        vmax0 = _mm256_max_ps(vmax0, _mm256_loadu_ps(r + c));
+        vmax1 = _mm256_max_ps(vmax1, _mm256_loadu_ps(r + c + 8));
+      }
       for (; c + 8 <= valid; c += 8) {
-        vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(r + c));
+        vmax0 = _mm256_max_ps(vmax0, _mm256_loadu_ps(r + c));
       }
     }
+    const __m256 vmax = _mm256_max_ps(vmax0, vmax1);
     __m128 hi = _mm256_extractf128_ps(vmax, 1);
     __m128 lo = _mm256_castps256_ps128(vmax);
     __m128 m4 = _mm_max_ps(lo, hi);
@@ -152,10 +203,20 @@ void flash_softmax_tile_f32_avx2(float* __restrict__ qk, int64_t qb, int64_t kvb
       continue;
     }
     const __m256 vmx = _mm256_set1_ps(mx);
-    __m256 vsum = _mm256_setzero_ps();
+    __m256 vsum0 = _mm256_setzero_ps();
+    __m256 vsum1 = _mm256_setzero_ps();
     c = 0;
+    for (; c + 16 <= valid; c += 16) {
+      const __m256 e0 = flash_fast_exp_nonpos_f32_avx2(_mm256_sub_ps(_mm256_loadu_ps(r + c), vmx));
+      const __m256 e1 = flash_fast_exp_nonpos_f32_avx2(_mm256_sub_ps(_mm256_loadu_ps(r + c + 8), vmx));
+      _mm256_storeu_ps(r + c, e0);
+      _mm256_storeu_ps(r + c + 8, e1);
+      vsum0 = _mm256_add_ps(vsum0, e0);
+      vsum1 = _mm256_add_ps(vsum1, e1);
+    }
+    __m256 vsum = _mm256_add_ps(vsum0, vsum1);
     for (; c + 8 <= valid; c += 8) {
-      const __m256 e = tensorplay::tpsleef::exp(_mm256_sub_ps(_mm256_loadu_ps(r + c), vmx));
+      const __m256 e = flash_fast_exp_nonpos_f32_avx2(_mm256_sub_ps(_mm256_loadu_ps(r + c), vmx));
       _mm256_storeu_ps(r + c, e);
       vsum = _mm256_add_ps(vsum, e);
     }
@@ -173,6 +234,10 @@ void flash_softmax_tile_f32_avx2(float* __restrict__ qk, int64_t qb, int64_t kvb
     const float inv = (sum == 0.0f) ? 0.0f : (1.0f / sum);
     const __m256 vinv = _mm256_set1_ps(inv);
     c = 0;
+    for (; c + 16 <= valid; c += 16) {
+      _mm256_storeu_ps(r + c, _mm256_mul_ps(_mm256_loadu_ps(r + c), vinv));
+      _mm256_storeu_ps(r + c + 8, _mm256_mul_ps(_mm256_loadu_ps(r + c + 8), vinv));
+    }
     for (; c + 8 <= valid; c += 8) {
       _mm256_storeu_ps(r + c, _mm256_mul_ps(_mm256_loadu_ps(r + c), vinv));
     }
@@ -1035,7 +1100,7 @@ void flash_forward(const FlashStridedTensor<A>& qv,
                       A(0), qk, kvb);
 #if defined(TP_SDPA_SLEEF)
         if constexpr (std::is_same_v<A, float>) {
-          if (!has_softcap && vexp_isa_level() >= 1) {
+          if (!has_softcap && flash_has_avx2_fma()) {
             flash_softmax_tile_f32_avx2(qk, qb, kvb, m, Skv, mp, is_causal, lp);
             flash_gemm<A>(false, false, qb, D, kvb, A(1), qk, kvb, vp, vv.st,
                           A(0), op, D);
