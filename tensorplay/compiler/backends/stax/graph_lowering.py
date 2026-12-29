@@ -2160,7 +2160,7 @@ class GraphLowering(Interpreter):
             if len(sizes) != len(val.shape):
                 return None
             return [(sizes, contiguous_strides(sizes))]
-        if name == "pad":
+        if name in ("pad", "pad.default"):
             if not _is_tensor(val) or not val.is_contiguous():
                 return None
             if len(realized_args) < 2 or not isinstance(realized_args[0], IRNode):
@@ -2281,7 +2281,74 @@ class GraphLowering(Interpreter):
             return self._infer_sdpa_symbolic_layouts(
                 (out_sizes, lse_sizes), tensor_outputs, probed
             )
-        if name == "scaled_dot_product_attention.default":
+        if name in ("roll", "roll.default"):
+            if not _is_tensor(val) or not val.is_contiguous():
+                return None
+            if not realized_args or not isinstance(realized_args[0], IRNode):
+                return None
+            sizes = tuple(realized_args[0].get_size())
+            if len(sizes) != len(val.shape):
+                return None
+            return [(sizes, contiguous_strides(sizes))]
+        if name in (
+            "native_layer_norm.default",
+            "native_layer_norm",
+            "layer_norm.default",
+            "layer_norm",
+            "rms_norm.default",
+            "rms_norm",
+        ):
+            if not realized_args or not isinstance(realized_args[0], IRNode):
+                return None
+            input_sizes = tuple(realized_args[0].get_size())
+            outputs = val if isinstance(val, (list, tuple)) else (val,)
+            tensor_outputs = [v for v in outputs if _is_tensor(v)]
+            if not tensor_outputs:
+                return None
+            if len(tensor_outputs) == 1:
+                if len(input_sizes) != len(tensor_outputs[0].shape):
+                    return None
+                return [(input_sizes, contiguous_strides(input_sizes))]
+            norm_shape = realized_args[1] if len(realized_args) > 1 else None
+            if isinstance(norm_shape, (list, tuple)) and len(norm_shape) <= len(input_sizes):
+                k = len(norm_shape)
+                stats_sizes = (*input_sizes[:-k], *(sympy.S.One for _ in range(k)))
+                if len(tensor_outputs) == 3 and len(input_sizes) == len(tensor_outputs[0].shape):
+                    return [
+                        (input_sizes, contiguous_strides(input_sizes)),
+                        (stats_sizes, contiguous_strides(stats_sizes)),
+                        (stats_sizes, contiguous_strides(stats_sizes)),
+                    ]
+            return None
+        if name in (
+            "native_group_norm.default",
+            "native_group_norm",
+            "group_norm.default",
+            "group_norm",
+        ):
+            if not realized_args or not isinstance(realized_args[0], IRNode):
+                return None
+            input_sizes = tuple(realized_args[0].get_size())
+            outputs = val if isinstance(val, (list, tuple)) else (val,)
+            tensor_outputs = [v for v in outputs if _is_tensor(v)]
+            if not tensor_outputs or len(input_sizes) < 2:
+                return None
+            if len(tensor_outputs) == 1 and len(input_sizes) == len(tensor_outputs[0].shape):
+                return [(input_sizes, contiguous_strides(input_sizes))]
+            if len(tensor_outputs) == 3 and len(input_sizes) == len(tensor_outputs[0].shape):
+                num_groups = tensor_outputs[1].shape[1] if len(tensor_outputs[1].shape) >= 2 else None
+                if num_groups is not None:
+                    stats_sizes = (input_sizes[0], sympy.Integer(int(num_groups)))
+                    return [
+                        (input_sizes, contiguous_strides(input_sizes)),
+                        (stats_sizes, contiguous_strides(stats_sizes)),
+                        (stats_sizes, contiguous_strides(stats_sizes)),
+                    ]
+            return None
+        if name in (
+            "scaled_dot_product_attention.default",
+            "scaled_dot_product_attention",
+        ):
             if not _is_tensor(val):
                 return None
             if len(realized_args) < 3 or not all(

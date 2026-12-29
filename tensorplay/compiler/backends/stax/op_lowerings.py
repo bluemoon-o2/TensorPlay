@@ -3845,12 +3845,19 @@ def lower_native_layer_norm(x, normalized_shape, weight, bias, eps):
         )
     ):
         return _fallback_layer_norm(x, normalized_shape, weight, bias, eps)
-    inner = size[-len(normalized_shape) :]
-    if any(
-        not (isinstance(extent, (int, sympy.Integer)) and int(extent) > 0)
-        for extent in inner
-    ):
-        return _fallback_layer_norm(x, normalized_shape, weight, bias, eps)
+    inner_raw = size[-len(normalized_shape) :]
+    inner_resolved: list[sympy.Integer] = []
+    for extent, norm_dim in zip(inner_raw, normalized_shape):
+        if isinstance(norm_dim, (int, sympy.Integer)) and int(norm_dim) > 0:
+            norm_int = int(norm_dim)
+            if not (isinstance(extent, (int, sympy.Integer)) and int(extent) == norm_int):
+                V.graph.sizevars.check_equals(extent, norm_int)
+            inner_resolved.append(sympy.Integer(norm_int))
+        elif isinstance(extent, (int, sympy.Integer)) and int(extent) > 0:
+            inner_resolved.append(sympy.Integer(int(extent)))
+        else:
+            return _fallback_layer_norm(x, normalized_shape, weight, bias, eps)
+    size = size[: -len(normalized_shape)] + inner_resolved
     view = _RowView(size, len(normalized_shape))
     device = x.get_device()
     in_dtype = x.get_dtype()

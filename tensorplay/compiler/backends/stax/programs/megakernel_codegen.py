@@ -296,6 +296,7 @@ if triton_compat.triton is not None:
     def _fused_swiglu_gemm_kernel(
         x_ptr,
         w_gu_ptr,
+        bias_ptr,
         out_ptr,
         M,
         H: tl.constexpr,
@@ -311,6 +312,7 @@ if triton_compat.triton is not None:
         BLOCK_K: tl.constexpr,
         GROUP_M: tl.constexpr,
         EVEN_K: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
     ):
         """Register-fused Gate/Up GEMM + SiLU*Up epilogue for prefill batches."""
         pid = tl.program_id(0)
@@ -361,10 +363,16 @@ if triton_compat.triton is not None:
             wg_ptrs += BLOCK_K * stride_wk
             wu_ptrs += BLOCK_K * stride_wk
 
+        if HAS_BIAS:
+            bg = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+            bu = tl.load(bias_ptr + offs_n + I, mask=mask_n, other=0.0).to(tl.float32)
+            acc_g = acc_g + bg[None, :]
+            acc_u = acc_u + bu[None, :]
+
         out = (acc_g * tl.sigmoid(acc_g)) * acc_u
         tl.store(
             out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
-            out.to(tl.bfloat16),
+            out.to(out_ptr.dtype.element_ty),
             mask=mask_m[:, None] & mask_n[None, :],
         )
 
@@ -397,14 +405,16 @@ if triton_compat.triton is not None:
 
     @triton.autotune(
         configs=_swiglu_autotune_configs(),
-        key=["M", "H", "I"],
+        key=["M_BUCKET", "H", "I", "HAS_BIAS"],
     )
     @triton.jit
     def _fused_swiglu_gemm_autotuned(
         x_ptr,
         w_gu_ptr,
+        bias_ptr,
         out_ptr,
         M,
+        M_BUCKET,
         H: tl.constexpr,
         I: tl.constexpr,
         stride_xm,
@@ -413,6 +423,7 @@ if triton_compat.triton is not None:
         stride_wk,
         stride_om,
         stride_on,
+        HAS_BIAS: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
@@ -466,10 +477,16 @@ if triton_compat.triton is not None:
             wg_ptrs += BLOCK_K * stride_wk
             wu_ptrs += BLOCK_K * stride_wk
 
+        if HAS_BIAS:
+            bg = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+            bu = tl.load(bias_ptr + offs_n + I, mask=mask_n, other=0.0).to(tl.float32)
+            acc_g = acc_g + bg[None, :]
+            acc_u = acc_u + bu[None, :]
+
         out = (acc_g * tl.sigmoid(acc_g)) * acc_u
         tl.store(
             out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
-            out.to(tl.bfloat16),
+            out.to(out_ptr.dtype.element_ty),
             mask=mask_m[:, None] & mask_n[None, :],
         )
 
@@ -848,10 +865,16 @@ class PersistentMultiLayerMLP:
         return dst
 
 
+def _swiglu_m_bucket(m: int) -> int:
+    """Map token count ``m`` to a coarse autotune tier for zero-retune dynamic shapes."""
+    return 128 if m <= 128 else 1024
+
+
 def fused_swiglu_gemm(
     x: tp.Tensor,
     w_gu: tp.Tensor,
     *,
+    bias: tp.Tensor | None = None,
     out: tp.Tensor | None = None,
     block_m: int | None = None,
     block_n: int | None = None,
@@ -861,9 +884,45 @@ def fused_swiglu_gemm(
     num_stages: int | None = None,
     autotune: bool = True,
 ) -> tp.Tensor:
-    """Compute ``SiLU(x @ W_gate^T) * (x @ W_up^T)`` in one fused GEMM-epilogue kernel."""
-    if triton_compat.triton is None:
-        raise RuntimeError("Triton is required for fused_swiglu_gemm")
+    """Compute ``SiLU(x @ W_gate^T + b_g) * (x @ W_up^T + b_u)`` in one fused GEMM-epilogue kernel.
+
+    Supports 2D ``[M, H]`` and higher-rank ``[..., H]`` activations, optional
+    gate/up bias, both ``bfloat16`` and ``float16`` on Triton-capable CUDA
+    targets, and portable ``tensorplay.ops.mega.swiglu`` dispatch on other
+    backends/dtypes.
+    """
+    if x.ndim < 2:
+        raise ValueError(f"fused_swiglu_gemm expects rank >= 2 input, got {tuple(x.shape)}")
+    leading = tuple(int(d) for d in x.shape[:-1])
+    h = int(x.shape[-1])
+    two_i, h_w = int(w_gu.shape[0]), int(w_gu.shape[1])
+    if h != h_w or two_i % 2 != 0:
+        raise ValueError(f"shape mismatch: x={tuple(x.shape)} w_gu={tuple(w_gu.shape)}")
+    inter = two_i // 2
+    if bias is not None and (bias.ndim != 1 or int(bias.shape[0]) != two_i):
+        raise ValueError(f"bias mismatch: expected ({two_i},), got {tuple(bias.shape)}")
+
+    if (
+        triton_compat.triton is None
+        or x.device.type != "cuda"
+        or x.dtype not in (tp.bfloat16, tp.float16)
+        or w_gu.dtype != x.dtype
+    ):
+        import tensorplay.nn.functional as F
+
+        gu = F.linear(x, w_gu, bias)
+        mega_ops = getattr(getattr(tp, "ops", None), "mega", None)
+        if mega_ops is not None and hasattr(mega_ops, "swiglu"):
+            res = mega_ops.swiglu(gu)
+        else:
+            gate = gu[..., :inter]
+            up = gu[..., inter:]
+            res = (gate * gate.sigmoid()) * up
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
     _ensure_triton_stream_bound()
     is_hip_or_dcu = bool(
         getattr(tp.version, "hip", None)
@@ -874,27 +933,39 @@ def fused_swiglu_gemm(
         num_stages = 2 if is_hip_or_dcu else 3
     elif is_hip_or_dcu:
         num_stages = min(max(1, int(num_stages)), 2)
-    m, h = int(x.shape[0]), int(x.shape[1])
-    two_i, h_w = int(w_gu.shape[0]), int(w_gu.shape[1])
-    if h != h_w or two_i % 2 != 0:
-        raise ValueError(f"shape mismatch: x={tuple(x.shape)} w_gu={tuple(w_gu.shape)}")
-    inter = two_i // 2
-    dst = out if out is not None else tp.empty((m, inter), dtype=tp.bfloat16, device=x.device)
+
+    x_2d = x if x.ndim == 2 else x.reshape(-1, h)
+    if x_2d.stride(1) != 1 and x_2d.stride(0) != 1:
+        x_2d = x_2d.contiguous()
+    m = int(x_2d.shape[0])
+    out_shape = (*leading, inter)
+    if out is not None:
+        dst = out
+        dst_2d = out if out.ndim == 2 else out.reshape(m, inter)
+    else:
+        dst = tp.empty(out_shape, dtype=x.dtype, device=x.device)
+        dst_2d = dst if dst.ndim == 2 else dst.reshape(m, inter)
+
+    has_bias = bias is not None
+    bias_arg = bias.contiguous() if has_bias else x_2d
     if autotune and block_m is None and block_n is None and block_k is None:
         grid = lambda meta: (triton.cdiv(m, meta["BLOCK_M"]) * triton.cdiv(inter, meta["BLOCK_N"]),)
         _fused_swiglu_gemm_autotuned[grid](
-            x,
+            x_2d,
             w_gu,
-            dst,
+            bias_arg,
+            dst_2d,
             m,
+            _swiglu_m_bucket(m),
             H=h,
             I=inter,
-            stride_xm=x.stride(0),
-            stride_xk=x.stride(1),
+            stride_xm=x_2d.stride(0),
+            stride_xk=x_2d.stride(1),
             stride_wn=w_gu.stride(0),
             stride_wk=w_gu.stride(1),
-            stride_om=dst.stride(0),
-            stride_on=dst.stride(1),
+            stride_om=dst_2d.stride(0),
+            stride_on=dst_2d.stride(1),
+            HAS_BIAS=has_bias,
         )
     else:
         bm = 64 if block_m is None else int(block_m)
@@ -902,23 +973,25 @@ def fused_swiglu_gemm(
         bk = 32 if block_k is None else int(block_k)
         grid = (triton.cdiv(m, bm) * triton.cdiv(inter, bn),)
         _fused_swiglu_gemm_kernel[grid](
-            x,
+            x_2d,
             w_gu,
-            dst,
+            bias_arg,
+            dst_2d,
             m,
             H=h,
             I=inter,
-            stride_xm=x.stride(0),
-            stride_xk=x.stride(1),
+            stride_xm=x_2d.stride(0),
+            stride_xk=x_2d.stride(1),
             stride_wn=w_gu.stride(0),
             stride_wk=w_gu.stride(1),
-            stride_om=dst.stride(0),
-            stride_on=dst.stride(1),
+            stride_om=dst_2d.stride(0),
+            stride_on=dst_2d.stride(1),
             BLOCK_M=bm,
             BLOCK_N=bn,
             BLOCK_K=bk,
             GROUP_M=group_m,
             EVEN_K=(h % bk) == 0,
+            HAS_BIAS=has_bias,
             num_warps=num_warps,
             num_stages=num_stages,
         )

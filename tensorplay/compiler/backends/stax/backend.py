@@ -7,6 +7,7 @@ surface for the code generators and the tests.
 """
 from __future__ import annotations
 
+import gc
 import inspect
 import os
 import sys
@@ -456,6 +457,15 @@ def _lower_stax_region(
     artifact = _lookup_artifact(cache_key)
     if dynamic_shapes and artifact is not None and artifact.guard_sources is None:
         artifact = None
+    elif dynamic_shapes and artifact is not None:
+        from .shape_guards import guard_from_payload
+
+        try:
+            cached_guard = guard_from_payload(artifact.guard_sources)
+            if cached_guard is not None and not cached_guard(list(example_inputs)):
+                artifact = None
+        except Exception:
+            artifact = None
     from .checkpoint import CheckpointSession as _CkptSess
 
     if _CkptSess.current() is not None:
@@ -503,11 +513,13 @@ def _lower_stax_region(
             compiled_module = None
 
     graph = None
+    lowered_fresh = False
     if compiled_module is None:
+        lowered_fresh = True
         graph = GraphLowering(
             graph_module,
             example_inputs,
-            shape_env=ShapeEnv(duck_shape=not is_backward) if dynamic_shapes else None,
+            shape_env=ShapeEnv(duck_shape=False) if dynamic_shapes else None,
             cpp_wrapper=use_cuda_codegen,
             aot_mode=training,
             extern_node_serializer=None,
@@ -607,7 +619,7 @@ def _lower_stax_region(
                 py_graph = GraphLowering(
                     graph_module,
                     example_inputs,
-                    shape_env=ShapeEnv(duck_shape=not is_backward) if dynamic_shapes else None,
+                    shape_env=ShapeEnv(duck_shape=False) if dynamic_shapes else None,
                     cpp_wrapper=False,
                     aot_mode=training,
                     extern_node_serializer=None,
@@ -753,17 +765,18 @@ def _lower_stax_region(
     # A call that hands every captured argument by position, in the order
     # the placeholders stand, needs no binding: that is how the autograd
     # wrapper and every compiled caller call a region.
-    placeholder_names = [
-        node.target if isinstance(node.target, str) else node.name
+    placeholder_specs = tuple(
+        (node.target if isinstance(node.target, str) else node.name, node.name)
         for node in graph_module.graph.placeholders
-    ]
+    )
+    placeholder_names = [param_name for param_name, _ in placeholder_specs]
     positional = signature is not None and [
         name for name, parameter in signature.parameters.items()
         if parameter.kind in (
             inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD
         )
     ] == placeholder_names and len(signature.parameters) == len(placeholder_names)
-    num_placeholders = len(placeholder_names)
+    num_placeholders = len(placeholder_specs)
 
     def ordered_inputs(args, kwargs):
         if signature is None or (
@@ -774,14 +787,11 @@ def _lower_stax_region(
             bound = signature.bind_partial(*args, **kwargs)
             bound.apply_defaults()
             ordered = []
-            for node in graph_module.graph.placeholders:
-                parameter_name = (
-                    node.target if isinstance(node.target, str) else node.name
-                )
+            for parameter_name, node_name in placeholder_specs:
                 if parameter_name in bound.arguments:
                     ordered.append(bound.arguments[parameter_name])
-                elif node.name in bound.arguments:
-                    ordered.append(bound.arguments[node.name])
+                elif node_name in bound.arguments:
+                    ordered.append(bound.arguments[node_name])
                 else:
                     raise TypeError(
                         f"compiled region is missing a value for "
@@ -842,6 +852,10 @@ def _lower_stax_region(
     # the module behind it -- a caller asking which route produced its callable
     # would otherwise be told nothing, since the module is not what it holds.
     _publish_codegen(compiled, _codegen_tag(on_triton_device), backward=training)
+    if lowered_fresh and on_triton_device:
+        # Break cyclic Node/IR references created during lowering immediately so
+        # example weights and probe activations do not linger in device memory.
+        gc.collect()
     return compiled
 
 

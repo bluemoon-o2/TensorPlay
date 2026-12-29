@@ -33,7 +33,7 @@ from .utils import ValueWithLineMap
 #: the key below cannot see.  A key that misses such a change would hand back
 #: an artifact built by the old rules, so the version is the escape hatch:
 #: raise it, and every stored entry becomes unreadable at once.
-SCHEMA_VERSION = "19"
+SCHEMA_VERSION = "20"
 
 #: Sentinel used to serialize undefined tensors without losing their undefined
 #: state across pickle round-trips.
@@ -83,7 +83,7 @@ def _node_digest(node: object) -> dict:
     }
 
 
-def _tensor_spec(tensor: object) -> list:
+def _tensor_spec(tensor: object, *, dynamic: bool = False) -> list:
     offset = 0
     try:
         offset = int(tensor.storage_offset())
@@ -96,13 +96,27 @@ def _tensor_spec(tensor: object) -> list:
         is_neg = bool(tensor.is_neg()) if hasattr(tensor, "is_neg") else False
     except Exception:
         pass
+    shape = list(tensor.shape)
+    stride = list(tensor.stride())
+    req_grad = bool(getattr(tensor, "requires_grad", False))
+    if dynamic and not req_grad:
+        # Normalize non-parameter activation extents >= 2 to a single symbolic
+        # bucket so cached dynamic artifacts reuse across sequence/spatial
+        # sizes; backend lookup still validates the stored input guard.
+        is_contig = False
+        try:
+            is_contig = bool(tensor.is_contiguous())
+        except Exception:
+            is_contig = False
+        shape = [d if d < 2 else -1 for d in shape]
+        stride = ["contiguous"] if is_contig else [s if s < 2 else -1 for s in stride]
     return [
-        list(tensor.shape),
+        shape,
         str(tensor.dtype),
-        list(tensor.stride()),
+        stride,
         f"{tensor.device.type}{tensor.device.index or 0}",
         offset,
-        bool(getattr(tensor, "requires_grad", False)),
+        req_grad,
         is_conj,
         is_neg,
     ]
@@ -125,7 +139,7 @@ def _scalar_digest(value: object) -> dict:
     return {"kind": "scalar", "type": type(value).__name__, "text": text}
 
 
-def _input_digest(value: object, depth: int = 0) -> object:
+def _input_digest(value: object, depth: int = 0, *, dynamic: bool = False) -> object:
     """A stable, JSON-able stand-in for one example input.
 
     Every input takes part in the key, not only the tensors: a scalar is
@@ -139,14 +153,18 @@ def _input_digest(value: object, depth: int = 0) -> object:
     if depth >= _MAX_ARG_DEPTH:
         return {"kind": "opaque", "type": type(value).__name__, "text": repr(value)}
     if hasattr(value, "shape") and hasattr(value, "stride"):
-        return {"kind": "tensor", "spec": _tensor_spec(value)}
+        return {"kind": "tensor", "spec": _tensor_spec(value, dynamic=dynamic)}
     if isinstance(value, (list, tuple)):
-        return {"kind": "seq", "items": [_input_digest(v, depth + 1) for v in value]}
+        return {
+            "kind": "seq",
+            "items": [_input_digest(v, depth + 1, dynamic=dynamic) for v in value],
+        }
     if isinstance(value, dict):
         return {
             "kind": "map",
             "items": sorted(
-                (repr(k), _input_digest(v, depth + 1)) for k, v in value.items()
+                (repr(k), _input_digest(v, depth + 1, dynamic=dynamic))
+                for k, v in value.items()
             ),
         }
     if isinstance(value, (bool, int, float, complex, str, bytes)) or value is None:
@@ -298,7 +316,7 @@ def region_key(
     components = {
         "schema": SCHEMA_VERSION,
         "graph": [_node_digest(node) for node in graph_module.graph.nodes],
-        "inputs": [_input_digest(value) for value in example_inputs],
+        "inputs": [_input_digest(value, dynamic=dynamic) for value in example_inputs],
         "state": state,
         "flags": {
             "is_inference": is_inference,
