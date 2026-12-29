@@ -2889,7 +2889,8 @@ void ProcessGroupGloo::sendSync(const Tensor& tensor, int dstRank, int tag) {
   void* ptr = tensor.data_ptr();
   auto size = checkedByteSize(tensor, "ProcessGroupGloo::send");
 
-  auto context = getContext(utag);
+  checkInitialized();
+  auto& context = contexts_[utag % contexts_.size()];
   auto buf = context->createUnboundBuffer(ptr, size);
   buf->send(dstRank, utag);
   ++seq_;
@@ -2928,7 +2929,8 @@ int ProcessGroupGloo::recvSync(Tensor& tensor, int srcRank, int tag) {
   void* ptr = tensor.data_ptr();
   auto size = checkedByteSize(tensor, "ProcessGroupGloo::recv");
 
-  auto context = getContext(utag);
+  checkInitialized();
+  auto& context = contexts_[utag % contexts_.size()];
   auto buf = context->createUnboundBuffer(ptr, size);
   buf->recv(srcRank, utag);
   ++seq_;

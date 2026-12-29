@@ -117,3 +117,35 @@ def test_cpu_sdpa_multi_block_and_gqa_strided():
         enable_gqa=True,
     )
     assert (out - ref).abs().max().item() < 1e-5
+
+
+@pytest.mark.parametrize("shape", [(2, 4, 128, 128), (3, 17), (5, 8), (1, 1), (13,)])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_cpu_logsumexp_lastdim_numerical_and_edge_cases(shape, keepdim):
+    tp.manual_seed(41)
+    x = tp.randn(*shape, dtype=tp.float32) * 5.0
+    out = tp.logsumexp(x, dim=-1, keepdim=keepdim)
+    ref = tp.logsumexp(x.double(), dim=-1, keepdim=keepdim).float()
+    assert out.shape == ref.shape
+    assert (out - ref).abs().max().item() < 1e-4
+
+
+def test_cpu_logsumexp_causal_inf_and_nan():
+    # Causal upper-triangular -inf pattern + all -inf + +inf + NaN rows
+    x = tp.tensor(
+        [
+            [1.0, -float("inf"), -float("inf"), -float("inf"), -float("inf"), -float("inf"), -float("inf"), -float("inf"), -float("inf")],
+            [-float("inf")] * 9,
+            [0.0, 1.0, float("inf"), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+            [0.0, float("nan"), 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+            [float("inf"), float("nan"), -float("inf"), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=tp.float32,
+    )
+    out = tp.logsumexp(x, dim=-1)
+    assert abs(out[0].item() - 1.0) < 1e-5
+    assert math.isinf(out[1].item()) and out[1].item() < 0
+    assert math.isinf(out[2].item()) and out[2].item() > 0
+    assert math.isnan(out[3].item())
+    assert math.isnan(out[4].item())
+

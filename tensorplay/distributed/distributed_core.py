@@ -1956,6 +1956,26 @@ def send(
     tag: int = 0,
     group_dst: Optional[int] = None,
 ):
+    if (
+        group is None
+        and group_dst is None
+        and dst is not None
+        and isinstance(tensor, tp.Tensor)
+    ):
+        pg = _world_group
+        if (
+            pg is not None
+            and pg.backend == Backend.GLOO
+            and pg.gloo_pg is not None
+            and not tensor.is_sparse
+            and not tensor.is_complex()
+            and tensor.is_contiguous()
+            and pg.rank() != dst
+        ):
+            send_sync = getattr(pg.gloo_pg, "send_sync", None)
+            if send_sync is not None:
+                send_sync(tensor, dst, tag)
+                return
     _check_p2p_tensor(tensor)
     if _rank_not_in_group(group):
         _warn_not_in_group("send")
@@ -1990,6 +2010,25 @@ def recv(
     group_src: Optional[int] = None,
 ):
     """Receives a tensor synchronously; returns the sender rank."""
+    if (
+        group is None
+        and group_src is None
+        and src is not None
+        and isinstance(tensor, tp.Tensor)
+    ):
+        pg = _world_group
+        if (
+            pg is not None
+            and pg.backend == Backend.GLOO
+            and pg.gloo_pg is not None
+            and not tensor.is_sparse
+            and not tensor.is_complex()
+            and tensor.is_contiguous()
+        ):
+            recv_sync = getattr(pg.gloo_pg, "recv_sync", None)
+            if recv_sync is not None:
+                recv_sync(tensor, src, tag)
+                return src
     _check_p2p_tensor(tensor)
     if _rank_not_in_group(group):
         _warn_not_in_group("recv")
@@ -2033,6 +2072,13 @@ def recv(
 
 
 def barrier(group=None, async_op: bool = False, device_ids: Optional[List[int]] = None):
+    if group is None and not async_op:
+        pg = _world_group
+        if pg is not None and pg.backend == Backend.GLOO and pg.gloo_pg is not None:
+            barrier_sync = getattr(pg.gloo_pg, "barrier_sync", None)
+            if barrier_sync is not None:
+                barrier_sync(_cpu_timeout_ms(pg))
+                return None
     pg = _resolve_group(group)
     if pg.backend != Backend.NCCL:
         if not async_op and pg.backend == Backend.GLOO:

@@ -24,6 +24,12 @@
 #include <vector>
 #include "OutWrite.h"
 #include "cpu/vec/vec.h"
+#include "cpu/vec/SleefShims.h"
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define TP_REDUCE_CPU_X86_AVX2 1
+#endif
 
 namespace tensorplay {
 namespace cpu {
@@ -247,6 +253,69 @@ std::tuple<Tensor, Tensor> aminmax_dim_cpu(const Tensor& self, int64_t dim,
     return aminmax_cpu(self, {dim}, keepdim);
 }
 
+#if defined(TP_REDUCE_CPU_X86_AVX2)
+inline bool reduce_has_avx2() {
+    static const bool supported = __builtin_cpu_supports("avx2");
+    return supported;
+}
+
+__attribute__((target("avx2"), noinline))
+void logsumexp_lastdim_f32_avx2_range(
+        const float* __restrict__ src, float* __restrict__ dst,
+        int64_t begin, int64_t end, int64_t D) {
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    for (int64_t r = begin; r < end; ++r) {
+        const float* row = src + r * D;
+        __m256 vmax = _mm256_set1_ps(neg_inf);
+        __m256 vnan = _mm256_setzero_ps();
+        int64_t j = 0;
+        for (; j + 8 <= D; j += 8) {
+            const __m256 v = _mm256_loadu_ps(row + j);
+            vnan = _mm256_or_ps(vnan, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+            vmax = _mm256_max_ps(vmax, v);
+        }
+        bool has_nan = (_mm256_movemask_ps(vnan) != 0);
+        __m128 hi = _mm256_extractf128_ps(vmax, 1);
+        __m128 lo = _mm256_castps256_ps128(vmax);
+        __m128 m4 = _mm_max_ps(lo, hi);
+        __m128 m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        __m128 m1 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1));
+        float mx = _mm_cvtss_f32(m1);
+        for (; j < D; ++j) {
+            const float v = row[j];
+            if (std::isnan(v)) has_nan = true;
+            else if (v > mx) mx = v;
+        }
+        if (has_nan) {
+            dst[r] = qnan;
+            continue;
+        }
+        if (std::isinf(mx)) {
+            dst[r] = mx;
+            continue;
+        }
+        const __m256 vmx = _mm256_set1_ps(mx);
+        __m256 vsum = _mm256_setzero_ps();
+        j = 0;
+        for (; j + 8 <= D; j += 8) {
+            const __m256 v = _mm256_sub_ps(_mm256_loadu_ps(row + j), vmx);
+            vsum = _mm256_add_ps(vsum, tensorplay::tpsleef::exp(v));
+        }
+        __m128 sh = _mm256_extractf128_ps(vsum, 1);
+        __m128 sl = _mm256_castps256_ps128(vsum);
+        __m128 s4 = _mm_add_ps(sl, sh);
+        __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+        float sum = _mm_cvtss_f32(s1);
+        for (; j < D; ++j) {
+            sum += std::exp(row[j] - mx);
+        }
+        dst[r] = mx + std::log(sum);
+    }
+}
+#endif
+
 // Every listed dimension is reduced in one pass; an empty list reduces them
 // all.  Integer and boolean inputs answer in the default floating type.
 Tensor logsumexp_cpu(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim) {
@@ -274,6 +343,26 @@ Tensor logsumexp_cpu(const Tensor& self, const std::vector<int64_t>& dim, bool k
     if (dims.empty()) {
         for (int64_t i = 0; i < nd; ++i) dims.push_back(i);
     }
+#if defined(TP_REDUCE_CPU_X86_AVX2)
+    if (self.dtype() == DType::Float32 && dims.size() == 1 &&
+        dims[0] == nd - 1 && self.is_contiguous() && self.numel() > 0 &&
+        reduce_has_avx2()) {
+        const int64_t D = self.size(nd - 1);
+        const int64_t outer = self.numel() / D;
+        std::vector<int64_t> out_shape;
+        out_shape.reserve(static_cast<size_t>(nd));
+        for (int64_t i = 0; i < nd - 1; ++i) out_shape.push_back(self.size(i));
+        if (keepdim) out_shape.push_back(1);
+        Tensor out = Tensor::empty(out_shape, DType::Float32, self.device());
+        const float* src_ptr = self.data_ptr<float>();
+        float* dst_ptr = out.data_ptr<float>();
+        const int64_t grain = std::max<int64_t>(1, 8192 / std::max<int64_t>(1, D));
+        parallel_for(0, outer, grain, [&](int64_t begin, int64_t end) {
+            logsumexp_lastdim_f32_avx2_range(src_ptr, dst_ptr, begin, end, D);
+        });
+        return out;
+    }
+#endif
     // The answer is built the way the reference runtime builds it: the
     // maximum over the reduced axes, the exponentials of the difference to
     // it, their sum, and the logarithm of that sum.  Every step is one of

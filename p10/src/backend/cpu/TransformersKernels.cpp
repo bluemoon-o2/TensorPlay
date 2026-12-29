@@ -97,6 +97,96 @@ int vexp_isa_level() {
 }
 #endif
 
+#if defined(TP_SDPA_SLEEF)
+__attribute__((target("avx2"), noinline))
+void flash_softmax_tile_f32_avx2(float* __restrict__ qk, int64_t qb, int64_t kvb,
+                                 int64_t m, int64_t Skv,
+                                 const float* __restrict__ mp, bool is_causal,
+                                 float* __restrict__ lp) {
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  for (int64_t row = 0; row < qb; ++row) {
+    float* r = qk + row * kvb;
+    const int64_t valid =
+        is_causal ? std::min<int64_t>(std::max<int64_t>(m + row + 1, 0), kvb)
+                  : kvb;
+    if (valid <= 0) {
+      std::memset(r, 0, static_cast<size_t>(kvb) * sizeof(float));
+      if (lp != nullptr) lp[row] = 0.0f;
+      continue;
+    }
+    __m256 vmax = _mm256_set1_ps(neg_inf);
+    int64_t c = 0;
+    if (mp != nullptr) {
+      const float* mr = mp + (m + row) * Skv;
+      for (; c + 8 <= valid; c += 8) {
+        const __m256 v = _mm256_add_ps(_mm256_loadu_ps(r + c), _mm256_loadu_ps(mr + c));
+        _mm256_storeu_ps(r + c, v);
+        vmax = _mm256_max_ps(vmax, v);
+      }
+    } else {
+      for (; c + 8 <= valid; c += 8) {
+        vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(r + c));
+      }
+    }
+    __m128 hi = _mm256_extractf128_ps(vmax, 1);
+    __m128 lo = _mm256_castps256_ps128(vmax);
+    __m128 m4 = _mm_max_ps(lo, hi);
+    __m128 m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    __m128 m1 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1));
+    float mx = _mm_cvtss_f32(m1);
+    if (mp != nullptr) {
+      const float* mr = mp + (m + row) * Skv;
+      for (; c < valid; ++c) {
+        const float v = r[c] + mr[c];
+        r[c] = v;
+        if (v > mx) mx = v;
+      }
+    } else {
+      for (; c < valid; ++c) {
+        if (r[c] > mx) mx = r[c];
+      }
+    }
+    if (mx == neg_inf) {
+      std::memset(r, 0, static_cast<size_t>(kvb) * sizeof(float));
+      if (lp != nullptr) lp[row] = 0.0f;
+      continue;
+    }
+    const __m256 vmx = _mm256_set1_ps(mx);
+    __m256 vsum = _mm256_setzero_ps();
+    c = 0;
+    for (; c + 8 <= valid; c += 8) {
+      const __m256 e = tensorplay::tpsleef::exp(_mm256_sub_ps(_mm256_loadu_ps(r + c), vmx));
+      _mm256_storeu_ps(r + c, e);
+      vsum = _mm256_add_ps(vsum, e);
+    }
+    __m128 sh = _mm256_extractf128_ps(vsum, 1);
+    __m128 sl = _mm256_castps256_ps128(vsum);
+    __m128 s4 = _mm_add_ps(sl, sh);
+    __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    float sum = _mm_cvtss_f32(s1);
+    for (; c < valid; ++c) {
+      const float e = std::exp(r[c] - mx);
+      r[c] = e;
+      sum += e;
+    }
+    const float inv = (sum == 0.0f) ? 0.0f : (1.0f / sum);
+    const __m256 vinv = _mm256_set1_ps(inv);
+    c = 0;
+    for (; c + 8 <= valid; c += 8) {
+      _mm256_storeu_ps(r + c, _mm256_mul_ps(_mm256_loadu_ps(r + c), vinv));
+    }
+    for (; c < valid; ++c) r[c] *= inv;
+    if (valid < kvb) {
+      std::memset(r + valid, 0, static_cast<size_t>(kvb - valid) * sizeof(float));
+    }
+    if (lp != nullptr) {
+      lp[row] = mx + std::log(sum == 0.0f ? 1.0f : sum);
+    }
+  }
+}
+#endif
+
 void vexp_f32(const float* x, float* y, int64_t n) {
   int64_t i = 0;
 #if defined(TP_SDPA_SLEEF)
@@ -943,6 +1033,16 @@ void flash_forward(const FlashStridedTensor<A>& qv,
         const int64_t kvb = num_keys;
         flash_gemm<A>(false, true, qb, kvb, D, qk_alpha, qp, qv.st, kp, kv.st,
                       A(0), qk, kvb);
+#if defined(TP_SDPA_SLEEF)
+        if constexpr (std::is_same_v<A, float>) {
+          if (!has_softcap && vexp_isa_level() >= 1) {
+            flash_softmax_tile_f32_avx2(qk, qb, kvb, m, Skv, mp, is_causal, lp);
+            flash_gemm<A>(false, false, qb, D, kvb, A(1), qk, kvb, vp, vv.st,
+                          A(0), op, D);
+            continue;
+          }
+        }
+#endif
         for (int64_t row = 0; row < qb; ++row) {
           A* r = qk + row * kvb;
           if (has_softcap) {
