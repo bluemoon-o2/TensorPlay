@@ -34,6 +34,7 @@
     <!-- tp-stats:tests-badge:end -->
     <a href="https://github.com/bluemoon-o2/TensorPlay/stargazers"><img src="https://img.shields.io/github/stars/bluemoon-o2/TensorPlay?style=flat-square&color=23347A&labelColor=11B5D1&logo=github&logoColor=white" alt="GitHub Stars"></a>
     <a href="https://discord.gg/u6T5e2kGJm"><img src="https://img.shields.io/discord/1467167983616000062?style=flat-square&color=23347A&labelColor=11B5D1&label=Discord&logo=discord&logoColor=white" alt="Discord"></a>
+    <a href="https://deepwiki.com/bluemoon-o2/TensorPlay"><img src="https://img.shields.io/badge/DeepWiki-ask-23347A?style=flat-square&labelColor=11B5D1" alt="Ask DeepWiki"></a>
 </p>
 
 <p>
@@ -406,6 +407,7 @@ ruff check .                             # lint rules in pyproject.toml
 - **CI matrix**: Python 3.11–3.13 across Linux x86_64/aarch64 (Ubuntu 24.04), macOS arm64 (MPS), and Windows x86_64; CUDA **`cu132`** (Linux & Windows), ROCm **`rocm102`** (Linux), and Hygon DCU **`dtk2610`** (Linux, `gfx928;gfx936;gfx938`, DTK 26.10 build + import smoke). See [`.github/workflows/`](.github/workflows/).
 - **Releases**: Single version source in [`version.txt`](version.txt). Push `vMAJOR.MINOR.0` to publish CPU wheels to PyPI and `cu132` / `rocm102` / `dtk2610` wheels to GitHub Releases + PEP 503 indexes. See [RELEASE.md](RELEASE.md).
 - **Contribute**: [CONTRIBUTING.md](CONTRIBUTING.md) · [Newcomer Hub](docs/newcomers.md) · [White Paper](docs/whitepaper/main.pdf) · [Blog Series](docs/blogs/00-index.md) · [Discord](https://discord.gg/u6T5e2kGJm) · [Issues](https://github.com/bluemoon-o2/TensorPlay/issues) · `feedback@tensorplay.org`
+- **AI Docs**: [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/bluemoon-o2/TensorPlay) — auto-indexed codebase Q&A and architecture walkthroughs
 - **License**: [Apache 2.0](LICENSE)
 
 <a href="https://github.com/bluemoon-o2/TensorPlay/graphs/contributors">

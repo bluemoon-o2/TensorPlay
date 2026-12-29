@@ -34,6 +34,7 @@
     <!-- tp-stats:tests-badge:end -->
     <a href="https://github.com/bluemoon-o2/TensorPlay/stargazers"><img src="https://img.shields.io/github/stars/bluemoon-o2/TensorPlay?style=flat-square&color=23347A&labelColor=11B5D1&logo=github&logoColor=white" alt="GitHub Stars"></a>
     <a href="https://discord.gg/u6T5e2kGJm"><img src="https://img.shields.io/discord/1467167983616000062?style=flat-square&color=23347A&labelColor=11B5D1&label=Discord&logo=discord&logoColor=white" alt="Discord"></a>
+    <a href="https://deepwiki.com/bluemoon-o2/TensorPlay"><img src="https://img.shields.io/badge/DeepWiki-ask-23347A?style=flat-square&labelColor=11B5D1" alt="Ask DeepWiki"></a>
 </p>
 
 <p>
@@ -406,6 +407,7 @@ ruff check .                             # 代码规范（配置见 pyproject.to
 - **CI 矩阵**：Python 3.11–3.13，覆盖 Linux x86_64/aarch64（Ubuntu 24.04）、macOS arm64（含 MPS）、Windows x86_64；CUDA **`cu132`**（Linux & Windows）、ROCm **`rocm102`**（Linux）与海光 DCU **`dtk2610`**（Linux，`gfx928;gfx936;gfx938`，DTK 26.10 构建 + 导入冒烟）。详见 [`.github/workflows/`](.github/workflows/)。
 - **发布机制**：[`version.txt`](version.txt) 为唯一版本来源。推送 `v主版本.次版本.0` tag 即自动将 CPU wheel 发布至 PyPI，并将 `cu132` / `rocm102` / `dtk2610` wheel 发布至 GitHub Release 与 PEP 503 索引。详见 [RELEASE.md](RELEASE.md)。
 - **参与贡献**：[CONTRIBUTING.md](CONTRIBUTING.md) · [新人指南](docs/newcomers.md) · [白皮书](docs/whitepaper/main.pdf) · [技术博客](docs/blogs/00-index.md) · [Discord](https://discord.gg/u6T5e2kGJm) · [Issues](https://github.com/bluemoon-o2/TensorPlay/issues) · `feedback@tensorplay.org`
+- **AI 文档**：[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/bluemoon-o2/TensorPlay) — 自动索引的代码库问答与架构导览
 - **许可证**：[Apache 2.0](LICENSE)
 
 <a href="https://github.com/bluemoon-o2/TensorPlay/graphs/contributors">
