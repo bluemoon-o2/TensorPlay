@@ -109,7 +109,7 @@ class BERTScore(Metric):
         baseline_path: A path to the user's own local csv/tsv file with the baseline scale.
         baseline_url: A url path to the user's own  csv/tsv file with the baseline scale.
         truncation: An indication of whether the input sequences should be truncated to the ``max_length``.
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Example:
         >>> from pprint import pprint

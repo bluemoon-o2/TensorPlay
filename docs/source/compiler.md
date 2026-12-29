@@ -200,3 +200,12 @@ without double-backward lowering, run the function eagerly without compilation.
     tensorplay.compiler.unregister_backend
     tensorplay.compiler.unused
 ```
+
+## See Also
+
+- {doc}`stax` — Stax Gen-3 multi-DSL lowering, persistent cooperative megakernels, and `dynamic=True` benchmarks
+- {doc}`graph` — native C++20 `GraphCore` IR, `GuardEvaluator`, and `region_splitter` multi-subgraph partitioning
+- {doc}`export` — standalone `ExportedProgram` capture and `.play v2` C11 AOT archives
+- {doc}`serve` — in-process compiled `GraphRuntime` for stateless/spatial serving
+- {doc}`_stax` — private backend registration table and third-party compiler entry points
+

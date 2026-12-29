@@ -33,7 +33,23 @@ def export_play(
     dynamic_shapes: Any = None,
     **kwargs: Any,
 ) -> Path:
-    """Compile and package ``module`` into a ``.play`` v2 archive."""
+    """Compile and package ``module`` into a ``.play`` v2 archive.
+
+    Attempts ahead-of-time compilation via ``tensorplay.export.play.compile_play``
+    first and falls back to saving an :class:`~tensorplay.export.ExportedProgram`
+    archive via ``save_play`` if native AOT codegen is unavailable.
+
+    Args:
+        module (Any): Module or callable to export.
+        example_inputs (Any): Example input tensor or sequence of inputs.
+        output_path (str | Path): Destination ``.play`` file path.
+        dynamic_shapes (Any, optional): Optional dynamic shape specification
+            forwarded to export/compilation.
+        **kwargs: Additional keyword arguments forwarded to ``compile_play``.
+
+    Returns:
+        Path: Destination path of the written ``.play`` archive.
+    """
     from tensorplay.export.play import compile_play, save_play
 
     dest = Path(output_path)
@@ -63,7 +79,26 @@ def export_tensorrt_engine(
     refit: bool = False,
     **options: Any,
 ) -> Path:
-    """Compile ``module`` via ``tensorplay-tensorrt`` and save an AOT ``.engine``."""
+    """Compile ``module`` via ``tensorplay-tensorrt`` and save an AOT ``.engine`` file.
+
+    Args:
+        module (Any): Module or callable to compile.
+        example_inputs (Any): Example input tensor or sequence of inputs used
+            to trigger compilation.
+        output_path (str | Path): Destination TensorRT engine file path.
+        precision (str, optional): Target TensorRT precision (e.g. ``"fp16"``,
+            ``"fp32"``). Defaults to ``"fp16"``.
+        refit (bool, optional): Whether to build a refittable TensorRT engine.
+            Defaults to ``False``.
+        **options: Additional backend compiler options.
+
+    Returns:
+        Path: Destination path of the saved TensorRT engine.
+
+    Raises:
+        RuntimeError: If ``tensorplay-tensorrt`` is not installed or the
+            compiled callable does not expose a ``save()`` hook.
+    """
     try:
         import tensorplay_tensorrt  # noqa: F401
     except ImportError as exc:
@@ -101,7 +136,22 @@ def export_onnx(
     dynamic_axes: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> Path:
-    """Export ``module`` to an ONNX file via ``tensorplay.onnx.export``."""
+    """Export ``module`` to an ONNX file via ``tensorplay.onnx.export``.
+
+    Args:
+        module (Any): Module or callable to export.
+        example_inputs (Any): Example input tensor or sequence of inputs.
+        output_path (str | Path): Destination ``.onnx`` file path.
+        opset_version (int, optional): Target ONNX opset version. Defaults to
+            ``18``.
+        dynamic_axes (dict[str, Any] | None, optional): Optional dynamic axes
+            mapping forwarded to ``tensorplay.onnx.export``.
+        **kwargs: Additional keyword arguments forwarded to
+            ``tensorplay.onnx.export``.
+
+    Returns:
+        Path: Destination path of the written ``.onnx`` file.
+    """
     dest = Path(output_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     args = _as_tuple(example_inputs)
@@ -124,7 +174,25 @@ def export_artifact(
     fmt: str = "auto",
     **kwargs: Any,
 ) -> Path:
-    """Dispatch artifact export by ``fmt`` (``"play"`` | ``"engine"`` | ``"onnx"``) or suffix."""
+    """Dispatch artifact export by ``fmt`` or output file suffix.
+
+    Args:
+        module (Any): Module or callable to export.
+        example_inputs (Any): Example input tensor or sequence of inputs.
+        output_path (str | Path): Destination artifact path.
+        fmt (str, optional): Target format: ``"auto"`` (infer from ``.play``,
+            ``.engine``/``.trt``/``.plan``, or ``.onnx`` suffix), ``"play"``,
+            ``"engine"`` (or ``"trt"``/``"tensorrt"``), or ``"onnx"``.
+        **kwargs: Additional keyword arguments forwarded to the selected
+            exporter.
+
+    Returns:
+        Path: Destination path of the written artifact.
+
+    Raises:
+        ValueError: If ``fmt="auto"`` cannot infer a format from the file
+            suffix, or if ``fmt`` is unsupported.
+    """
     dest = Path(output_path)
     chosen = fmt.strip().lower()
     if chosen == "auto":

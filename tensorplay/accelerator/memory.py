@@ -108,7 +108,15 @@ def _call_memory_fn(
 
 
 def empty_cache() -> None:
-    """Release unoccupied cached device memory held by the allocator."""
+    """Release unoccupied cached device memory held by the active allocator.
+
+    This does not free memory occupied by live tensors and is a no-op when no
+    accelerator backend is active.
+
+    Example::
+
+        >>> tensorplay.accelerator.empty_cache()
+    """
     if not _has_accelerator():
         return
     fn = _resolve_backend_fn("empty_cache")
@@ -117,7 +125,10 @@ def empty_cache() -> None:
 
 
 def empty_host_cache() -> None:
-    """Release unoccupied cached host memory."""
+    """Release unoccupied cached pinned host memory held by the runtime.
+
+    This is a no-op when no accelerator backend is active.
+    """
     acc = _current_accelerator()
     if acc is None:
         return
@@ -145,7 +156,25 @@ def empty_host_cache() -> None:
 
 
 def get_memory_info(device: Any = None) -> tuple[int, int]:
-    """Free and total device memory in bytes for the given device."""
+    """Return ``(free_bytes, total_bytes)`` of device memory for ``device``.
+
+    Args:
+        device (int | str | tensorplay.device | None, optional): Target device,
+            device string (e.g. ``"cuda:0"``), integer index, or ``None`` for
+            the currently selected device.
+
+    Returns:
+        tuple[int, int]: A ``(free, total)`` pair of memory sizes in bytes.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+        NotImplementedError: If the active backend does not expose memory
+            capacity queries.
+
+    Example::
+
+        >>> free_b, total_b = tensorplay.accelerator.get_memory_info()
+    """
     acc = _require_accelerator()
     index = _resolve_device(device, optional=True)
     if _native_matches_current():
@@ -192,39 +221,121 @@ def get_memory_info(device: Any = None) -> tuple[int, int]:
 
 
 def memory_stats(device: Any = None) -> dict[str, Any]:
-    """Allocator statistics for the given device."""
+    """Return a dictionary of detailed allocator statistics for ``device``.
+
+    Args:
+        device (int | str | tensorplay.device | None, optional): Target device
+            or ``None`` for the currently selected device.
+
+    Returns:
+        dict[str, Any]: Backend-specific snapshot of current, peak, and
+        accumulated memory allocator metrics.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+        NotImplementedError: If the active backend does not implement
+            ``memory_stats``.
+    """
     return dict(_call_memory_fn("memory_stats", device, required=True))
 
 
 def memory_allocated(device: Any = None) -> int:
-    """Bytes currently occupied by live tensors on the given device."""
+    """Return the number of bytes currently occupied by live tensors on ``device``.
+
+    Args:
+        device (int | str | tensorplay.device | None, optional): Target device
+            or ``None`` for the currently selected device.
+
+    Returns:
+        int: Currently allocated tensor memory in bytes.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+        NotImplementedError: If the active backend does not implement
+            ``memory_allocated``.
+    """
     return int(_call_memory_fn("memory_allocated", device, required=True))
 
 
 def max_memory_allocated(device: Any = None) -> int:
-    """Peak bytes occupied by live tensors on the given device."""
+    """Return the peak bytes occupied by live tensors on ``device`` since the last reset.
+
+    Args:
+        device (int | str | tensorplay.device | None, optional): Target device
+            or ``None`` for the currently selected device.
+
+    Returns:
+        int: Peak allocated tensor memory in bytes.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+        NotImplementedError: If the active backend does not implement
+            ``max_memory_allocated``.
+    """
     return int(_call_memory_fn("max_memory_allocated", device, required=True))
 
 
 def memory_reserved(device: Any = None) -> int:
-    """Bytes currently managed by the allocator on the given device."""
+    """Return the total bytes currently reserved by the caching allocator on ``device``.
+
+    Args:
+        device (int | str | tensorplay.device | None, optional): Target device
+            or ``None`` for the currently selected device.
+
+    Returns:
+        int: Reserved allocator pool size in bytes.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+        NotImplementedError: If the active backend does not implement
+            ``memory_reserved``.
+    """
     return int(_call_memory_fn("memory_reserved", device, required=True))
 
 
 def max_memory_reserved(device: Any = None) -> int:
-    """Peak bytes managed by the allocator on the given device."""
+    """Return the peak bytes reserved by the caching allocator on ``device``.
+
+    Args:
+        device (int | str | tensorplay.device | None, optional): Target device
+            or ``None`` for the currently selected device.
+
+    Returns:
+        int: Peak reserved allocator pool size in bytes.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+        NotImplementedError: If the active backend does not implement
+            ``max_memory_reserved``.
+    """
     return int(_call_memory_fn("max_memory_reserved", device, required=True))
 
 
 def reset_accumulated_memory_stats(device: Any = None) -> None:
-    """Reset historical accumulation counters on the given device."""
+    """Reset historical cumulative allocation counters reported by :func:`memory_stats`.
+
+    This is a no-op when no accelerator backend is active or the backend does
+    not track accumulated counters.
+
+    Args:
+        device (int | str | tensorplay.device | None, optional): Target device
+            or ``None`` for the currently selected device.
+    """
     if not _has_accelerator():
         return
     _call_memory_fn("reset_accumulated_memory_stats", device, required=False)
 
 
 def reset_peak_memory_stats(device: Any = None) -> None:
-    """Reset peak counters on the given device."""
+    """Reset peak memory counters reported by :func:`max_memory_allocated` and :func:`max_memory_reserved`.
+
+    This is a no-op when no accelerator backend is active or the backend does
+    not track peak counters.
+
+    Args:
+        device (int | str | tensorplay.device | None, optional): Target device
+            or ``None`` for the currently selected device.
+    """
     if not _has_accelerator():
         return
     _call_memory_fn("reset_peak_memory_stats", device, required=False)

@@ -1,3 +1,5 @@
+"""IR node representation and argument-mapping utilities for :mod:`tensorplay.graph`."""
+
 from __future__ import annotations
 
 import builtins
@@ -624,6 +626,7 @@ class Node(_NodeBase):
             return self.graph.nodes[index - 1] if index else None
 
     def prepend(self, node: Node) -> None:
+        """Move ``node`` so it appears immediately before ``self`` in the graph."""
         if self.graph is None or node.graph is not self.graph:
             raise GraphCaptureError("nodes must belong to the same graph")
         if node is self:
@@ -638,6 +641,7 @@ class Node(_NodeBase):
         graph._sync_nodes(graph.nodes, old)
 
     def append(self, node: Node) -> None:
+        """Move ``node`` so it appears immediately after ``self`` in the graph."""
         if self.graph is None or node.graph is not self.graph:
             raise GraphCaptureError("nodes must belong to the same graph")
         if node is self:
@@ -652,11 +656,13 @@ class Node(_NodeBase):
         graph._sync_nodes(graph.nodes, old)
 
     def update_arg(self, index: int, value: Any) -> None:
+        """Replace positional argument ``index`` with ``value`` and update use-def edges."""
         args = list(self.args)
         args[index] = value
         self.args = tuple(args)
 
     def insert_arg(self, index: int, value: Any) -> None:
+        """Insert ``value`` at positional argument ``index`` and update use-def edges."""
         if not 0 <= index <= len(self.args):
             raise IndexError(f"argument index out of range: {index}")
         args = list(self.args)
@@ -664,12 +670,14 @@ class Node(_NodeBase):
         self.args = tuple(args)
 
     def update_kwarg(self, key: str, value: Any) -> None:
+        """Set keyword argument ``key`` to ``value`` and update use-def edges."""
         kwargs = dict(self.kwargs)
         kwargs[key] = value
         self.kwargs = kwargs
 
     @property
     def stack_trace(self) -> str | None:
+        """str | None: Captured Python source traceback string for this node, if recorded."""
         return self.meta.get("stack_trace")
 
     @stack_trace.setter
@@ -680,6 +688,7 @@ class Node(_NodeBase):
             self.meta["stack_trace"] = value
 
     def replace_input_with(self, old: Node, new: Node) -> None:
+        """Replace every occurrence of input node ``old`` in ``self`` with ``new``."""
         if old is new:
             return
         if self.graph is None or old.graph is not self.graph or new.graph is not self.graph:
@@ -705,6 +714,23 @@ class Node(_NodeBase):
         *,
         propagate_meta: bool = False,
     ) -> _ReplacementResult:
+        """Redirect downstream users of ``self`` to consume ``replace_with`` instead.
+
+        Args:
+            replace_with (Node): Replacement node in the same graph.
+            delete_user_cb (Callable[[Node], bool] | None, optional): Optional
+                predicate filtering which users are rewritten.
+            propagate_meta (bool, optional): If ``True``, copy ``self.meta``
+                onto ``replace_with`` (requires ``replace_with.meta`` to be
+                empty). Defaults to ``False``.
+
+        Returns:
+            list[Node]: List of user nodes whose inputs were rewritten.
+
+        Raises:
+            GraphCaptureError: If ``replace_with`` is ``self`` or belongs to a
+                different graph.
+        """
         if replace_with is self:
             raise GraphCaptureError("cannot replace uses of a node with itself")
         if self.graph is None or replace_with.graph is not self.graph:

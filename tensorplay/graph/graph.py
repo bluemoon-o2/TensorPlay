@@ -1,3 +1,5 @@
+"""Core computation-graph IR (:class:`Graph`), codegen, and dead-code elimination."""
+
 from __future__ import annotations
 
 import builtins
@@ -1490,6 +1492,30 @@ class Graph:
         *,
         return_type: Any | None = None,
     ) -> Node:
+        """Create and insert a new :class:`Node` at the current insertion point.
+
+        Args:
+            op (str): Operation kind — one of ``"placeholder"``, ``"get_attr"``,
+                ``"call_function"``, ``"call_method"``, ``"call_module"``, or
+                ``"output"``.
+            target (Any): Callable, attribute path, method name, or submodule
+                target associated with ``op``.
+            args (tuple[Any, ...] | None, optional): Positional arguments for
+                the node.
+            kwargs (dict[str, Any] | None, optional): Keyword arguments for the
+                node.
+            name (str | None, optional): Preferred unique node name; sanitized
+                and deduplicated automatically.
+            type_expr (Any | None, optional): Optional return type annotation.
+            return_type (Any | None, optional): Keyword override for
+                ``type_expr``.
+
+        Returns:
+            Node: The newly inserted graph node.
+
+        Raises:
+            GraphCaptureError: If ``op`` is not a recognized graph opcode.
+        """
         if op not in _legal_ops:
             raise GraphCaptureError(f"unsupported graph operation kind: {op!r}")
         if args is None:
@@ -1548,6 +1574,21 @@ class Graph:
         *,
         default: Any = inspect.Signature.empty,
     ) -> Node:
+        """Insert a ``"placeholder"`` node representing a graph input argument.
+
+        Args:
+            name (str): Parameter name for the generated ``forward`` signature.
+            type_expr (Any, optional): Optional type annotation for the input.
+            default_value (Any, optional): Default value if the input is
+                optional.
+            default (Any, optional): Keyword alias for ``default_value``.
+
+        Returns:
+            Node: Created placeholder node.
+
+        Raises:
+            TypeError: If both ``default_value`` and ``default`` are supplied.
+        """
         if default is not inspect.Signature.empty:
             if default_value is not inspect.Signature.empty:
                 raise TypeError("placeholder received two default values")
@@ -1565,6 +1606,7 @@ class Graph:
         *,
         name: str | None = None,
     ) -> Node:
+        """Insert a ``"get_attr"`` node fetching a parameter, buffer, or attribute by dotted path."""
         return self.create_node("get_attr", qualified_name, name=name, type_expr=type_expr)
 
     def call_module(
@@ -1576,6 +1618,7 @@ class Graph:
         *,
         name: str | None = None,
     ) -> Node:
+        """Insert a ``"call_module"`` node invoking the submodule at ``module_name``."""
         return self.create_node("call_module", module_name, args, kwargs, name, type_expr)
 
     def call_method(
@@ -1587,6 +1630,7 @@ class Graph:
         *,
         name: str | None = None,
     ) -> Node:
+        """Insert a ``"call_method"`` node invoking ``method_name`` on ``args[0]``."""
         return self.create_node("call_method", method_name, args, kwargs, name, type_expr)
 
     def call_function(
@@ -1597,9 +1641,11 @@ class Graph:
         type_expr: Any = None,
         name: str | None = None,
     ) -> Node:
+        """Insert a ``"call_function"`` node invoking ``the_function``."""
         return self.create_node("call_function", the_function, args, kwargs, name, type_expr)
 
     def output(self, result: Any, type_expr: Any = None) -> Node:
+        """Set the single ``"output"`` node of the graph, replacing any previous output."""
         for old_output in list(self.outputs):
             self._remove_node(old_output)
         return self.create_node("output", "output", (result,), {}, "output", type_expr)
@@ -1611,6 +1657,17 @@ class Graph:
         target: Any | None = None,
         sort: bool = True,
     ) -> list[Node]:
+        """Query nodes matching ``op`` and/or ``target`` using the indexed lookup table.
+
+        Args:
+            op (str | None, optional): Filter by opcode (e.g. ``"call_function"``).
+            target (Any | None, optional): Filter by exact or equal target.
+            sort (bool, optional): If ``True``, return matches in topological
+                graph order. Defaults to ``True``.
+
+        Returns:
+            list[Node]: Matching nodes.
+        """
         if op is None:
             result = [
                 node
@@ -1673,6 +1730,7 @@ class Graph:
         node: Node,
         arg_transform: Callable[[Node], Any] = lambda value: value,
     ) -> Node:
+        """Clone ``node`` into this graph, rewriting referenced input nodes with ``arg_transform``."""
         args = map_arg(node.args, arg_transform)
         kwargs = map_arg(node.kwargs, arg_transform)
         if not isinstance(args, tuple) or not isinstance(kwargs, dict):
@@ -1684,6 +1742,14 @@ class Graph:
         return result
 
     def erase_node(self, to_erase: Node) -> None:
+        """Remove ``to_erase`` from this graph in O(1) time.
+
+        Args:
+            to_erase (Node): Node belonging to this graph to delete.
+
+        Raises:
+            GraphCaptureError: If ``to_erase`` belongs to a different graph.
+        """
         if to_erase.graph is not self:
             raise GraphCaptureError("attempting to remove a node from the wrong graph")
         if to_erase._erased:
@@ -1693,6 +1759,7 @@ class Graph:
         self._remove_node(to_erase)
 
     def inserting_before(self, node: Node | None = None) -> _InsertPoint:
+        """Context manager setting the insertion point immediately before ``node`` (or at the start if ``None``)."""
         if node is None:
             if _cgraph is not None:
                 return _InsertPoint(self, lambda value: self._nodes.insert_before_node(None, value))
@@ -1716,6 +1783,7 @@ class Graph:
         return _InsertPoint(self, insert)
 
     def inserting_after(self, node: Node | None = None) -> _InsertPoint:
+        """Context manager setting the insertion point immediately after ``node`` (or at the end if ``None``)."""
         if node is None:
             return _InsertPoint(self, self._append_node)
         if node.graph is not self:
@@ -2148,6 +2216,18 @@ class Graph:
         return self._codegen._gen_python_code(self.nodes, root_module, ns, **kwargs)
 
     def python_code(self, root_module: str | None = None, **kwargs: Any) -> PythonCode | str:
+        """Generate executable Python source code for this graph.
+
+        Args:
+            root_module (str | None, optional): Receiver variable name (e.g.
+                ``"self"``). When ``None``, returns only the source string;
+                otherwise returns a :class:`PythonCode` bundle with globals.
+            **kwargs: Additional options forwarded to the active :class:`CodeGen`.
+
+        Returns:
+            PythonCode | str: Generated Python source string or
+            :class:`PythonCode` object.
+        """
         code = self._python_code("self" if root_module is None else root_module, **kwargs)
         return code.src if root_module is None else code
 
@@ -2165,6 +2245,12 @@ class Graph:
         return dead_code_elimination(self, is_impure_node)
 
     def lint(self) -> None:
+        """Verify graph structural invariants (ownership, topological order, and single output).
+
+        Raises:
+            GraphCaptureError: If any node references a foreign or later node
+                or if more than one output node is present.
+        """
         if _cgraph is not None and isinstance(self._nodes, _cgraph._CNodeList):
             _cgraph.lint(self._nodes, self)
             return
@@ -2215,6 +2301,19 @@ class Graph:
         rankdir: str = "TB",
         show_shapes: bool = True,
     ) -> str:
+        """Serialize the graph to Graphviz DOT notation.
+
+        Args:
+            graph_name (str, optional): DOT digraph name. Defaults to
+                ``"TensorPlayGraph"``.
+            rankdir (str, optional): Graphviz layout direction (e.g. ``"TB"``
+                or ``"LR"``). Defaults to ``"TB"``.
+            show_shapes (bool, optional): Include tensor shape tooltips when
+                metadata is present. Defaults to ``True``.
+
+        Returns:
+            str: Graphviz DOT source text.
+        """
         styles = {
             "placeholder": ("ellipse", "#aec7e8"),
             "get_attr": ("diamond", "#ffbb78"),
@@ -2255,6 +2354,21 @@ class Graph:
         return "\n".join(lines)
 
     def draw(self, filename: str, format: str | None = None, *, rankdir: str = "TB") -> str:
+        """Render the graph via Graphviz ``dot`` to an image file.
+
+        Args:
+            filename (str): Output image path (e.g. ``"model.png"``).
+            format (str | None, optional): Explicit Graphviz format override;
+                inferred from ``filename`` suffix or ``"png"`` by default.
+            rankdir (str, optional): Graphviz layout direction. Defaults to
+                ``"TB"``.
+
+        Returns:
+            str: Path to the rendered image file.
+
+        Raises:
+            RuntimeError: If the ``dot`` executable is not available on ``PATH``.
+        """
         import shutil
         import subprocess
         from pathlib import Path
@@ -2283,6 +2397,7 @@ class Graph:
         return "\n".join(lines)
 
     def print_tabular(self) -> str:
+        """Print and return an aligned tabular summary of all nodes in the graph."""
         rows = [("opcode", "name", "target", "args", "kwargs")]
         rows.extend(
             (
@@ -2306,6 +2421,17 @@ class Graph:
 def dead_code_elimination(
     graph: Graph, is_impure_node: Callable[[Node], bool] | None = None
 ) -> int:
+    """Remove unreachable pure nodes from ``graph`` in place.
+
+    Args:
+        graph (Graph): Graph to prune.
+        is_impure_node (Callable[[Node], bool] | None, optional): Optional
+            predicate marking additional nodes as side-effectful so they (and
+            their transitive inputs) are preserved.
+
+    Returns:
+        int: Number of dead nodes erased.
+    """
     if _cgraph is not None and isinstance(graph._nodes, _cgraph._CNodeList):
         removed = _cgraph.dce(
             graph._nodes,

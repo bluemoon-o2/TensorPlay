@@ -77,7 +77,31 @@ def register_serve_backend(
     supports_refit: bool = False,
     supports_graph_capture: bool = False,
 ) -> BackendRegistration:
-    """Register a compilation backend for :class:`GraphRuntime`."""
+    """Register a compilation backend for :class:`GraphRuntime`.
+
+    Args:
+        name (str): Case-insensitive backend identifier (e.g. ``"tensorrt"``).
+        compile_fn (Callable[..., Any]): Adapter callable with signature
+            ``compile_fn(module, *, dynamic=False, options=None)``.
+        is_available_fn (Callable[[str], bool]): Predicate accepting a
+            normalized device type string (e.g. ``"cuda"``) and returning
+            whether the backend can run on that device.
+        priority (int, optional): Tie-breaking priority used during
+            ``backend="auto"`` negotiation (higher wins). Defaults to ``0``.
+        device_types (tuple[str, ...], optional): Restrict backend eligibility
+            to these normalized device types; empty tuple means any device.
+        supports_refit (bool, optional): Whether compiled artifacts support
+            in-place weight refitting without invalidating buckets.
+        supports_graph_capture (bool, optional): Whether compiled callables can
+            be safely captured inside :class:`tensorplay.accelerator.Graph`.
+
+    Returns:
+        BackendRegistration: The stored registration descriptor.
+
+    Raises:
+        ValueError: If ``name`` is empty after stripping whitespace.
+        TypeError: If ``compile_fn`` or ``is_available_fn`` is not callable.
+    """
     key = str(name).strip().lower()
     if not key:
         raise ValueError("backend name must be non-empty")
@@ -100,14 +124,30 @@ def register_serve_backend(
 
 
 def unregister_serve_backend(name: str) -> bool:
-    """Unregister a previously registered serve backend."""
+    """Unregister a previously registered serve backend.
+
+    Args:
+        name (str): Case-insensitive backend name to remove.
+
+    Returns:
+        bool: ``True`` if a backend was removed, ``False`` if ``name`` was not
+        registered.
+    """
     key = str(name).strip().lower()
     with _BACKENDS_LOCK:
         return _BACKENDS.pop(key, None) is not None
 
 
 def list_serve_backends(device: Any = None) -> tuple[str, ...]:
-    """Return sorted registered backend names (filtered by availability if ``device`` given)."""
+    """Return sorted names of registered :class:`GraphRuntime` backends.
+
+    Args:
+        device (Any, optional): If provided, filter the list to backends
+            compatible with and currently available on ``device``.
+
+    Returns:
+        tuple[str, ...]: Alphabetically sorted backend names.
+    """
     with _BACKENDS_LOCK:
         entries = list(_BACKENDS.values())
     if device is None:
@@ -131,7 +171,28 @@ def resolve_serve_backend(
     device: Any = None,
     preference: tuple[str, ...] | None = None,
 ) -> BackendRegistration:
-    """Resolve the active :class:`BackendRegistration` for ``backend`` and ``device``."""
+    """Resolve the active :class:`BackendRegistration` for ``backend`` and ``device``.
+
+    When ``backend="auto"``, tries ``preference`` first, then the built-in
+    per-device ordering (excluding ``"eager"``), then remaining registered
+    backends by descending priority, falling back to ``"eager"`` last.
+
+    Args:
+        backend (str, optional): Explicit backend name or ``"auto"``. Defaults
+            to ``"auto"``.
+        device (Any, optional): Target device used to determine backend
+            availability.
+        preference (tuple[str, ...] | None, optional): Optional ordered backend
+            names preferred ahead of the default per-device order.
+
+    Returns:
+        BackendRegistration: Selected backend descriptor.
+
+    Raises:
+        KeyError: If an explicit non-``"auto"`` backend name is unknown.
+        RuntimeError: If an explicit backend is registered but unavailable on
+            ``device``.
+    """
     dev_type = detect_backend(device)
     requested = str(backend).strip().lower()
     with _BACKENDS_LOCK:

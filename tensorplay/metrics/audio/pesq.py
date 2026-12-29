@@ -55,7 +55,7 @@ class PerceptualEvaluationSpeechQuality(Metric):
         keep_same_device: whether to move the pesq value to the device of preds
         n_processes: integer specifying the number of processes to run in parallel for the metric calculation.
             Only applies to batches of data and if ``multiprocessing`` package is installed.
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Raises:
         ModuleNotFoundError:
@@ -147,7 +147,7 @@ class PerceptualEvaluationSpeechQuality(Metric):
             :scale: 75
 
             >>> # Example plotting a single value
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.audio import PerceptualEvaluationSpeechQuality
             >>> metric = PerceptualEvaluationSpeechQuality(8000, 'nb')
             >>> metric.update(tensorplay.rand(8000), tensorplay.rand(8000))
@@ -157,7 +157,7 @@ class PerceptualEvaluationSpeechQuality(Metric):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.audio import PerceptualEvaluationSpeechQuality
             >>> metric = PerceptualEvaluationSpeechQuality(8000, 'nb')
             >>> values = [ ]

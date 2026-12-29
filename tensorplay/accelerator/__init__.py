@@ -123,11 +123,26 @@ def _takes_zero_args(fn: Any) -> bool:
 
 
 def current_accelerator(check_available: bool = False):
-    """The accelerator device selected at build time, if any.
+    """Return the active accelerator device type, if one is configured.
 
-    Returns ``None`` on a host-only build. With ``check_available``
-    set, a runtime availability probe is also required before the
-    device is reported.
+    Queries the native runtime first and falls back to probing registered
+    accelerator device modules (CUDA, MPS, Vulkan, and PrivateUse1 backends).
+
+    Args:
+        check_available (bool, optional): If ``True``, also verify at runtime
+            that at least one accelerator device is visible via
+            :func:`is_available`. Defaults to ``False``.
+
+    Returns:
+        tensorplay.device | None: The active accelerator device (without a
+        specific index), or ``None`` on a host-only build or when
+        ``check_available=True`` and no device is available.
+
+    Example::
+
+        >>> acc = tensorplay.accelerator.current_accelerator(check_available=True)
+        >>> if acc is not None:
+        ...     x = tensorplay.empty(4, device=acc)
     """
     acc = _native_accelerator()
     if acc is None:
@@ -148,7 +163,16 @@ def current_accelerator(check_available: bool = False):
 
 
 def device_count() -> int:
-    """Number of devices for the current accelerator, or zero without one."""
+    """Return the number of visible devices for the current accelerator.
+
+    Returns:
+        int: Number of accelerator devices available to the process, or ``0``
+        when no accelerator backend is active.
+
+    Example::
+
+        >>> n = tensorplay.accelerator.device_count()
+    """
     if current_accelerator() is None:
         return 0
     dev_mod = _device_module_for_accelerator()
@@ -159,7 +183,17 @@ def device_count() -> int:
 
 
 def is_available() -> bool:
-    """Whether an accelerator was built and at least one device is visible."""
+    """Return whether an accelerator backend is active with at least one visible device.
+
+    Returns:
+        bool: ``True`` if :func:`current_accelerator` resolves to a backend and
+        that backend reports at least one usable device, otherwise ``False``.
+
+    Example::
+
+        >>> if tensorplay.accelerator.is_available():
+        ...     dev = tensorplay.accelerator.current_accelerator()
+    """
     if current_accelerator() is None:
         return False
     dev_mod = _device_module_for_accelerator()
@@ -168,7 +202,16 @@ def is_available() -> bool:
 
 
 def current_device_index() -> int:
-    """Index of the currently selected accelerator device."""
+    """Return the integer index of the currently selected accelerator device.
+
+    Returns:
+        int: Zero-based device index for the active accelerator backend.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+        NotImplementedError: If a multi-device backend does not expose
+            ``current_device``.
+    """
     if _native_matches_current():
         mod = _native()
         probe = getattr(mod, "_accelerator_getDeviceIndex", None) if mod is not None else None
@@ -187,7 +230,22 @@ def current_device_index() -> int:
 
 
 def set_device_index(device) -> None:
-    """Select the accelerator device by index; negative indices are no-ops."""
+    """Select the active device index for the current accelerator.
+
+    Args:
+        device (int | str | tensorplay.device): Target device index or device
+            specification. Negative integer indices are treated as no-ops.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+        NotImplementedError: If a multi-device backend does not implement
+            ``set_device``.
+
+    Example::
+
+        >>> if tensorplay.accelerator.device_count() > 1:
+        ...     tensorplay.accelerator.set_device_index(1)
+    """
     index = device if isinstance(device, int) else _resolve_device(
         device, optional=False
     )
@@ -248,10 +306,20 @@ def _cached_native_capability(acc_type: str, index: int) -> dict[str, Any]:
 
 
 def get_device_capability(device=None) -> dict[str, Any]:
-    """Capability map for an accelerator device.
+    """Return the capability dictionary for an accelerator device.
 
-    The map carries a ``supported_dtypes`` set listing the data types
-    that can be allocated on the device.
+    Args:
+        device (int | str | tensorplay.device | None, optional): Target device,
+            device string (e.g. ``"cuda:0"``), integer index, or ``None`` for
+            the currently selected device.
+
+    Returns:
+        dict[str, Any]: Capability metadata for the device. Always contains a
+        ``"supported_dtypes"`` entry mapping to the set of
+        :class:`tensorplay.dtype` values supported on the device.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
     """
     acc = _require_accelerator()
     index = _resolve_device(device, optional=True)
@@ -270,7 +338,19 @@ def get_device_capability(device=None) -> dict[str, Any]:
 
 
 def current_stream(device=None):
-    """The currently selected stream for an accelerator device."""
+    """Return the currently selected execution stream for an accelerator device.
+
+    Args:
+        device (int | str | tensorplay.device | None, optional): Target device
+            or ``None`` for the currently selected device.
+
+    Returns:
+        Any: Backend stream object currently active on ``device``.
+
+    Raises:
+        RuntimeError: If no accelerator is available or the active backend does
+            not expose a stream API.
+    """
     index = _resolve_device(device, optional=True)
     entry = _stream_entry("current_stream")
     if _takes_zero_args(entry):
@@ -282,7 +362,15 @@ def current_stream(device=None):
 
 
 def set_stream(stream) -> None:
-    """Select the current stream for the accelerator device."""
+    """Select the current execution stream for the active accelerator device.
+
+    Args:
+        stream: Backend stream object compatible with the active accelerator.
+
+    Raises:
+        RuntimeError: If no accelerator is available or the active backend does
+            not expose a stream API.
+    """
     _stream_entry("set_stream")(stream)
 
 
@@ -301,7 +389,15 @@ def _stream_entry(name: str):
 
 
 def synchronize(device=None) -> None:
-    """Wait for all work on an accelerator device to complete."""
+    """Block until all queued work on an accelerator device has completed.
+
+    This is a no-op when no accelerator backend is active or the active backend
+    does not require explicit synchronization.
+
+    Args:
+        device (int | str | tensorplay.device | None, optional): Target device,
+            integer index, or ``None`` for the currently selected device.
+    """
     if current_accelerator() is None:
         return
     index = _resolve_device(device, optional=True)
@@ -329,7 +425,21 @@ def synchronize(device=None) -> None:
 
 
 class device_index:
-    """Temporarily select an accelerator device index."""
+    """Context manager that temporarily selects an accelerator device index.
+
+    On entry, switches the active device to ``device`` and records the previous
+    index; on exit, restores the prior device index. Passing ``None`` makes the
+    context manager a no-op.
+
+    Args:
+        device (int | str | tensorplay.device | None): Target device or index
+            to activate within the ``with`` block, or ``None`` for a no-op.
+
+    Example::
+
+        >>> with tensorplay.accelerator.device_index(0):
+        ...     x = tensorplay.ones(4, device=tensorplay.accelerator.current_accelerator())
+    """
 
     def __init__(self, device) -> None:
         self.idx = None if device is None else _resolve_device(device, optional=True)

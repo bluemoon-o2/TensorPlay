@@ -277,14 +277,13 @@ def create_feature_extractor(
 ) -> Any:
     """Build a module returning intermediate graph nodes of ``model``.
 
-    This is the counterpart of
     Use :func:`get_graph_node_names` to discover selectable names, then pass
     either an iterable of names or a ``{name: new_output_name}`` mapping::
 
         extractor = create_feature_extractor(
             model, return_nodes={"layer1.0.relu": "feat1", "avgpool": "pooled"}
         )
-        features = extractor(images)
+        feat1, pooled = extractor(images)
 
     The returned module keeps two pruned graphs (one for train mode, one for
     eval mode) and switches between them through ``.train()`` / ``.eval()``.
@@ -300,6 +299,11 @@ def create_feature_extractor(
         suppress_warning: silence dead-code and train/eval mismatch warnings.
         tracer_kwargs: keyword arguments forwarded to :class:`NodePathTracer`
             (e.g. ``concrete_args``).
+
+    Returns:
+        nn.Module: Pruned module whose ``forward`` returns the selected tensor
+        directly when one node is requested, or a ``tuple`` of tensors in
+        ``return_nodes`` order when multiple nodes are requested.
     """
 
     from tensorplay import nn as _nn

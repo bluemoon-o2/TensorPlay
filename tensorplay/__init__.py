@@ -1409,7 +1409,8 @@ def set_float32_matmul_precision(precision: str) -> None:
           using that datatype internally is available. Otherwise float32
           matrix multiplications are computed as if the precision is "high".
 
-    .. [Henry2019] http://arxiv.org/abs/1904.06376
+    See `Henry et al. (2019) <https://arxiv.org/abs/1904.06376>`_ for background
+    on the bfloat16 decomposition approach.
 
     .. note::
 

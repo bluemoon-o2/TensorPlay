@@ -54,7 +54,7 @@ class RetrievalMRR(RetrievalMetric):
             - ``'max'``: max value is returned
             - ``'min'``: min value is returned
 
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Raises:
         ValueError:
@@ -124,7 +124,7 @@ class RetrievalMRR(RetrievalMetric):
         .. plot::
             :scale: 75
 
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.retrieval import RetrievalMRR
             >>> # Example plotting a single value
             >>> metric = RetrievalMRR()
@@ -134,7 +134,7 @@ class RetrievalMRR(RetrievalMetric):
         .. plot::
             :scale: 75
 
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.retrieval import RetrievalMRR
             >>> # Example plotting multiple values
             >>> metric = RetrievalMRR()

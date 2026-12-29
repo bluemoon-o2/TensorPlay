@@ -43,7 +43,7 @@ class TheilsU(Metric):
         num_classes: Integer specifying the number of classes
         nan_strategy: Indication of whether to replace or drop ``NaN`` values
         nan_replace_value: Value to replace ``NaN``s when ``nan_strategy = 'replace'``
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Example::
 
@@ -108,7 +108,7 @@ class TheilsU(Metric):
             :scale: 75
 
             >>> # Example plotting a single value
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.nominal import TheilsU
             >>> metric = TheilsU(num_classes=10)
             >>> metric.update(tensorplay.randint(10, (10,)), tensorplay.randint(10, (10,)))
@@ -118,7 +118,7 @@ class TheilsU(Metric):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.nominal import TheilsU
             >>> metric = TheilsU(num_classes=10)
             >>> values = [ ]

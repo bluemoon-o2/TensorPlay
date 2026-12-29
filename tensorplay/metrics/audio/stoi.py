@@ -45,7 +45,7 @@ class ShortTimeObjectiveIntelligibility(Metric):
     Args:
         fs: sampling frequency (Hz)
         extended: whether to use the extended STOI described in `STOI ref3`_.
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Raises:
         ModuleNotFoundError:

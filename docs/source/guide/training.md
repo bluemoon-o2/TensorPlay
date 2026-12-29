@@ -255,6 +255,7 @@ print(f"accuracy: {correct / len(features):.2f}")
 
 - The [optim API reference](../optim.md) lists every optimizer and its options.
 - The [data documentation](../data.md) covers datasets, loaders, and sampling in depth.
-- Once you can train a model, the natural next steps are saving the best weights
-  ([models](models.md)), automatic mixed precision ([amp](../amp.md)), and running on a GPU
-  ([cuda](../cuda.md)).
+- Once you can train a model, the natural next steps are saving checkpoints
+  ([saveload](saveload.md)), automatic mixed precision ([amp](../amp.md)),
+  device-agnostic accelerators ([accelerator](../accelerator.md) / [cuda](../cuda.md)),
+  and accelerating training or inference with `tp.compile` ([compiler](../compiler.md) / [stax](../stax.md)).

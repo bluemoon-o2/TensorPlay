@@ -160,6 +160,26 @@ class GpuVisionPreprocessor(nn.Module):
         )
 
     def forward(self, images: Tensor) -> Tensor:
+        """Run device-side layout conversion, resize, center-crop, normalization, and optional patchification.
+
+        Args:
+            images (Tensor): Input image or video tensor of rank 3
+                (``[H, W, C]`` / ``[C, H, W]``), rank 4
+                (``[B, H, W, C]`` / ``[B, C, H, W]``), or rank 5
+                (``[B, T, H, W, C]`` / ``[B, C, T, H, W]``), in ``uint8`` or
+                floating-point dtype.
+
+        Returns:
+            Tensor: Preprocessed contiguous tensor in ``[B, C, H, W]`` or
+            ``[B, C, T, H, W]`` layout, or flattened patch tokens
+            ``[B, N_patches, patch_dim]`` when ``config.patch_size`` is set.
+
+        Raises:
+            ValueError: If input rank is not 3, 4, or 5, if ``crop_size``
+                exceeds the resized spatial dimensions, or if spatial/temporal
+                dimensions are not divisible by ``patch_size`` /
+                ``temporal_patch_size``.
+        """
         target_dev = self.config.device if self.config.device is not None else self._mean.device
         x = images
         if str(x.device) != str(target_dev):
@@ -285,6 +305,22 @@ class Conv3dVisionTower(nn.Module):
         return x
 
     def forward(self, pixel_values: Tensor, grid_thw: Tensor | None = None) -> Tensor:
+        """Encode 4-D images or 5-D video tensors into vision tokens.
+
+        Args:
+            pixel_values (Tensor): Input tensor of shape ``[B, C, H, W]`` or
+                ``[B, C, T, H, W]``. 4-D inputs are lifted along the temporal
+                axis to match ``temporal_patch_size``.
+            grid_thw (Tensor | None, optional): Optional ``(T, H, W)`` grid
+                metadata accepted for VLM interface compatibility.
+
+        Returns:
+            Tensor: Encoded visual token embeddings of shape
+            ``[B, N_tokens, out_dim]``.
+
+        Raises:
+            ValueError: If ``pixel_values`` is neither 4-D nor 5-D.
+        """
         del grid_thw
         x5 = self._pad_temporal(pixel_values)
         feat = self.patch_embed(x5)  # [B, D, T', H', W']
@@ -364,14 +400,26 @@ class VisionTowerRunner:
 
     @property
     def backend_name(self) -> str:
+        """str: Resolved compiler backend name of the underlying :class:`GraphRuntime`."""
         return self.runtime.backend_name
 
     @property
     def is_sleeping(self) -> bool:
+        """bool: Whether the underlying :class:`GraphRuntime` is currently asleep."""
         return self.runtime.is_sleeping
 
     def encode(self, pixel_values: Tensor, *extra_args: Any, **kwargs: Any) -> Tensor:
-        """Encode 4-D image, 5-D Conv3d video, or patchified inputs."""
+        """Encode 4-D image, 5-D Conv3d video, or patchified inputs.
+
+        Args:
+            pixel_values (Tensor): Input image/video tensor or patch sequence.
+            *extra_args: Additional positional arguments forwarded to the tower.
+            **kwargs: Additional keyword arguments forwarded to the tower.
+
+        Returns:
+            Tensor: Encoded vision features (projected if ``projector`` was
+            provided).
+        """
         return self.runtime.infer(pixel_values, *extra_args, **kwargs)
 
     def encode_dynamic(
@@ -380,7 +428,21 @@ class VisionTowerRunner:
         *,
         grid_thw: list[Tensor | None] | None = None,
     ) -> list[Tensor]:
-        """Encode a list of images/videos with heterogeneous spatial resolutions."""
+        """Encode a list of images or videos with heterogeneous spatial resolutions.
+
+        Each resolution is automatically dispatched through :class:`GraphRuntime`'s
+        shape-bucket cache.
+
+        Args:
+            images (list[Tensor]): Sequence of input tensors of potentially
+                differing spatial/temporal shapes.
+            grid_thw (list[Tensor | None] | None, optional): Per-item
+                ``(T, H, W)`` metadata list aligned with ``images``.
+
+        Returns:
+            list[Tensor]: Encoded vision feature tensor for each entry in
+            ``images``.
+        """
         outputs: list[Tensor] = []
         for idx, img in enumerate(images):
             thw = grid_thw[idx] if grid_thw is not None and idx < len(grid_thw) else None
@@ -391,15 +453,38 @@ class VisionTowerRunner:
         return outputs
 
     def sleep(self, *, offload_weights: bool = True) -> int:
+        """Delegate :meth:`GraphRuntime.sleep` to release graphs and offload weights.
+
+        Args:
+            offload_weights (bool, optional): Whether to offload tower and
+                projector weights to pinned host memory. Defaults to ``True``.
+
+        Returns:
+            int: Total device bytes offloaded.
+        """
         return self.runtime.sleep(offload_weights=offload_weights)
 
     def wake(self) -> None:
+        """Delegate :meth:`GraphRuntime.wake` to restore offloaded weights onto device."""
         self.runtime.wake()
 
     def export(self, output_path: Any, example_inputs: Any, *, fmt: str = "auto", **kwargs: Any):
+        """Export the vision tower (and optional projector) via :meth:`GraphRuntime.export`.
+
+        Args:
+            output_path (str | Path): Destination artifact path.
+            example_inputs (Any): Example input tensor or tuple of inputs.
+            fmt (str, optional): Target format (``"auto"``, ``"play"``,
+                ``"engine"``, or ``"onnx"``).
+            **kwargs: Extra options forwarded to :meth:`GraphRuntime.export`.
+
+        Returns:
+            Path: Destination path of the written artifact.
+        """
         return self.runtime.export(output_path, example_inputs, fmt=fmt, **kwargs)
 
     def close(self) -> None:
+        """Release resources held by the underlying :class:`GraphRuntime`."""
         self.runtime.close()
 
 

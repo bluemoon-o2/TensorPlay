@@ -38,7 +38,7 @@ class WordInfoLost(Metric):
     - ``wil`` (:class:`~tensorplay.Tensor`): A tensor with the Word Information Lost score
 
     Args:
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Examples:
         >>> from tensorplay.metrics.text import WordInfoLost

@@ -37,7 +37,7 @@ def _compute_fid(mu1: Tensor, sigma1: Tensor, mu2: Tensor, sigma2: Tensor) -> Te
 
 
 class FrechetInceptionDistance(Metric):
-    """Calculate the Frechet inception distance (FID).
+    r"""Calculate the Frechet inception distance (FID).
 
     FID assesses the quality of generated images by comparing the statistics of
     Inception v3 features computed on real and generated image sets:

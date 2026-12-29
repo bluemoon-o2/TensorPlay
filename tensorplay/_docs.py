@@ -9035,7 +9035,7 @@ Returns a tensor with the same shape as Tensor :attr:`input` filled with
 random integers generated uniformly between :attr:`low` (inclusive) and
 :attr:`high` (exclusive).
 
-.. note:
+.. note::
     With the global dtype default (``tensorplay.float32``), this function returns
     a tensor with dtype ``tensorplay.int64``.
 
@@ -10284,7 +10284,7 @@ add_docstr(
     r"""sparse_bsr_tensor(crow_indices, col_indices, values, size=None, """
     r"""*, dtype=None, device=None, pin_memory=False, requires_grad=False, check_invariants=None) -> Tensor
 
-Constructs a :ref:`sparse tensor in BSR (Block Compressed Sparse Row))
+Constructs a :ref:`sparse tensor in BSR (Block Compressed Sparse Row)
 <sparse-bsr-docs>` with specified 2-dimensional blocks at the given
 :attr:`crow_indices` and :attr:`col_indices`. Sparse matrix
 multiplication operations in BSR format are typically faster than that
@@ -10353,7 +10353,7 @@ add_docstr(
     r"""*, dtype=None, device=None, pin_memory=False, requires_grad=False, check_invariants=None) -> Tensor
 
 Constructs a :ref:`sparse tensor in BSC (Block Compressed Sparse
-Column)) <sparse-bsc-docs>` with specified 2-dimensional blocks at the
+Column) <sparse-bsc-docs>` with specified 2-dimensional blocks at the
 given :attr:`ccol_indices` and :attr:`row_indices`. Sparse matrix
 multiplication operations in BSC format are typically faster than that
 for sparse tensors in COO format. Make you have a look at :ref:`the
@@ -10453,7 +10453,7 @@ Keyword args:
     {pin_memory}
     {requires_grad}
     {check_invariants}
-    is_coalesced (bool, optional): When``True``, the caller is
+    is_coalesced (bool, optional): When ``True``, the caller is
         responsible for providing tensor indices that correspond to a
         coalesced tensor.  If the :attr:`check_invariants` flag is
         False, no error will be raised if the prerequisites are not
@@ -10461,7 +10461,7 @@ Keyword args:
         coalescion please use :meth:`coalesce` on the resulting
         Tensor.
         Default: None: except for trivial cases (e.g. nnz < 2) the
-        resulting Tensor has is_coalesced set to ``False```.
+        resulting Tensor has is_coalesced set to ``False``.
 
 Example::
 

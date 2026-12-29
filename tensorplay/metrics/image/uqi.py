@@ -37,13 +37,13 @@ class UniversalImageQualityIndex(Metric):
             - ``'sum'``: takes the sum
             - ``'none'`` or ``None``: no reduction will be applied
 
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Return:
         Tensor with UniversalImageQualityIndex score
 
     Example:
-        >>> import torch
+        >>> import tensorplay
         >>> from tensorplay.metrics.image import UniversalImageQualityIndex
         >>> preds = tensorplay.rand([16, 1, 16, 16])
         >>> target = preds * 0.75
@@ -131,7 +131,7 @@ class UniversalImageQualityIndex(Metric):
             :scale: 75
 
             >>> # Example plotting a single value
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.image import UniversalImageQualityIndex
             >>> preds = tensorplay.rand([16, 1, 16, 16])
             >>> target = preds * 0.75
@@ -143,7 +143,7 @@ class UniversalImageQualityIndex(Metric):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.image import UniversalImageQualityIndex
             >>> preds = tensorplay.rand([16, 1, 16, 16])
             >>> target = preds * 0.75

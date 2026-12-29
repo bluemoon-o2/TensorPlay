@@ -107,6 +107,7 @@ class Dim:
 
     @property
     def name(self) -> str:
+        """str: Symbolic identifier of this dynamic dimension."""
         return self.__name__
 
     def _derive(self, scale: int, offset: int) -> "_DerivedDim":
@@ -169,6 +170,7 @@ class _StaticDim(Dim):
 
     @property
     def name(self) -> str:
+        """str: Symbolic identifier of this dynamic dimension."""
         return self.__name__
 
     @property
@@ -198,6 +200,7 @@ class _DerivedDim(Dim):
 
     @property
     def name(self) -> str:
+        """str: Symbolic identifier of this dynamic dimension."""
         return self.__name__
 
     def _evaluate(self, value: int) -> int:
@@ -292,6 +295,7 @@ class Constraint:
 
     @property
     def serializable_spec(self) -> dict[str, Any]:
+        """dict[str, Any]: JSON-serializable representation of this dimension constraint."""
         spec = {"source": self.source, "dim": self.dim, "min": self.min, "max": self.max}
         if self.name is not None:
             spec["name"] = self.name
@@ -353,6 +357,22 @@ class ShapesCollection:
     def dynamic_shapes(
         self, model: Any, args: tuple[Any, ...], kwargs: Mapping[str, Any] | None = None
     ) -> Any:
+        """Materialize a ``dynamic_shapes`` tree aligned with ``model(*args, **kwargs)``.
+
+        Args:
+            model (Any): Target module or callable whose signature defines the
+                argument structure.
+            args (tuple[Any, ...]): Positional example inputs.
+            kwargs (Mapping[str, Any] | None, optional): Keyword example inputs.
+
+        Returns:
+            Any: Nested structure matching the bound model inputs with assigned
+            per-tensor dynamic shape dictionaries in place.
+
+        Raises:
+            ValueError: If any tensor previously registered in this collection
+                does not appear in ``args`` or ``kwargs``.
+        """
         seen: set[int] = set()
 
         def find(value: Any) -> Any:
@@ -401,6 +421,17 @@ class AdditionalInputs:
         self._examples: list[tuple[tuple[Any, ...], dict[str, Any] | None]] = []
 
     def add(self, args: tuple[Any, ...], kwargs: Mapping[str, Any] | None = None) -> None:
+        """Record an additional representative ``(args, kwargs)`` input sample.
+
+        Args:
+            args (tuple[Any, ...]): Positional input tuple.
+            kwargs (Mapping[str, Any] | None, optional): Optional keyword input
+                dictionary.
+
+        Raises:
+            TypeError: If ``args`` is not a ``tuple`` or ``kwargs`` is neither
+                ``dict`` nor ``None``.
+        """
         if type(args) is not tuple:
             raise TypeError("representative args must be a tuple")
         if kwargs is not None and type(kwargs) is not dict:
@@ -410,6 +441,25 @@ class AdditionalInputs:
     def dynamic_shapes(
         self, model: Any, args: tuple[Any, ...], kwargs: Mapping[str, Any] | None = None
     ) -> Any:
+        """Infer a ``dynamic_shapes`` specification by diffing all recorded input shapes.
+
+        Dimensions that vary across the primary ``(args, kwargs)`` and added
+        samples are marked with ``Dim.DYNAMIC``; constant dimensions remain
+        ``None``.
+
+        Args:
+            model (Any): Target module or callable.
+            args (tuple[Any, ...]): Primary example positional inputs.
+            kwargs (Mapping[str, Any] | None, optional): Primary example
+                keyword inputs.
+
+        Returns:
+            Any: Inferred ``dynamic_shapes`` structure matching ``model`` inputs.
+
+        Raises:
+            ValueError: If recorded examples have incompatible container
+                structures or mismatched static non-integer values.
+        """
         snapshots = [
             _shape_snapshot(_combine_args(model, current_args, current_kwargs))
             for current_args, current_kwargs in [(args, kwargs), *self._examples]
@@ -433,6 +483,12 @@ class AdditionalInputs:
         return merge(snapshots)
 
     def verify(self, program: Any) -> None:
+        """Execute every recorded input sample against ``program.module()`` to verify compatibility.
+
+        Args:
+            program (ExportedProgram): Exported program to validate against all
+                added input samples.
+        """
         module = program.module()
         for args, kwargs in self._examples:
             module(*args, **(kwargs or {}))

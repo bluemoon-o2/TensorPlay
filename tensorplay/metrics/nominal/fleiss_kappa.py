@@ -38,7 +38,7 @@ class FleissKappa(Metric):
 
     Args:
         mode: Whether `ratings` will be provided as counts or probabilities.
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Example:
         >>> # Ratings are provided as counts
@@ -102,7 +102,7 @@ class FleissKappa(Metric):
             :scale: 75
 
             >>> # Example plotting a single value
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.nominal import FleissKappa
             >>> metric = FleissKappa(mode="probs")
             >>> metric.update(tensorplay.randn(100, 5, 10).softmax(dim=1))
@@ -112,7 +112,7 @@ class FleissKappa(Metric):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.nominal import FleissKappa
             >>> metric = FleissKappa(mode="probs")
             >>> values = [ ]

@@ -71,7 +71,7 @@ class RetrievalMetric(Metric, ABC):
             - ``'max'``: max value is returned
             - ``'min'``: min value is returned
 
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Raises:
         ValueError:

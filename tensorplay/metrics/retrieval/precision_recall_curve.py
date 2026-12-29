@@ -99,7 +99,7 @@ class RetrievalPrecisionRecallCurve(Metric):
             - ``'min'``: min value is returned
 
         kwargs:
-            Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+            Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Raises:
         ValueError:
@@ -264,7 +264,7 @@ class RetrievalPrecisionRecallCurve(Metric):
         .. plot::
             :scale: 75
 
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.retrieval import RetrievalPrecisionRecallCurve
             >>> # Example plotting a single value
             >>> metric = RetrievalPrecisionRecallCurve()
@@ -320,7 +320,7 @@ class RetrievalRecallAtFixedPrecision(RetrievalPrecisionRecallCurve):
         ignore_index:
             Ignore predictions where the target is equal to this number.
         kwargs:
-            Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+            Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Raises:
         ValueError:
@@ -394,7 +394,7 @@ class RetrievalRecallAtFixedPrecision(RetrievalPrecisionRecallCurve):
         .. plot::
             :scale: 75
 
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.retrieval import RetrievalRecallAtFixedPrecision
             >>> # Example plotting a single value
             >>> metric = RetrievalRecallAtFixedPrecision(min_precision=0.5)
@@ -404,7 +404,7 @@ class RetrievalRecallAtFixedPrecision(RetrievalPrecisionRecallCurve):
         .. plot::
             :scale: 75
 
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.retrieval import RetrievalRecallAtFixedPrecision
             >>> # Example plotting multiple values
             >>> metric = RetrievalRecallAtFixedPrecision(min_precision=0.5)

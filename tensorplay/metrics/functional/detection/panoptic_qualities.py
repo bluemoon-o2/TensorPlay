@@ -32,17 +32,17 @@ def panoptic_quality(
     true positives, false positives and false negatives. This metric is inspired by the PQ implementation of
     panopticapi, a standard implementation for the PQ metric for object detection.
 
-    .. note:
+    .. note::
         Points in the target tensor that do not map to a known category ID are automatically ignored in the metric
         computation.
 
     Args:
         preds:
-            torch tensor with panoptic detection of shape [height, width, 2] containing the pair
+            TensorPlay tensor with panoptic detection of shape [height, width, 2] containing the pair
             (category_id, instance_id) for each pixel of the image. If the category_id refer to a stuff, the
             instance_id is ignored.
         target:
-            torch tensor with ground truth of shape [height, width, 2] containing the pair (category_id, instance_id)
+            TensorPlay tensor with ground truth of shape [height, width, 2] containing the pair (category_id, instance_id)
             for each pixel of the image. If the category_id refer to a stuff, the instance_id is ignored.
         things:
             Set of ``category_id`` for countable things.
@@ -177,17 +177,17 @@ def modified_panoptic_quality(
     where :math:`IOU_c` is the sum of the intersection over union of all matching segments for a given class, and
     :math:`|S_c|` is the overall number of segments in the ground truth for that class.
 
-    .. note:
+    .. note::
         Points in the target tensor that do not map to a known category ID are automatically ignored in the metric
         computation.
 
     Args:
         preds:
-            torch tensor with panoptic detection of shape [height, width, 2] containing the pair
+            TensorPlay tensor with panoptic detection of shape [height, width, 2] containing the pair
             (category_id, instance_id) for each pixel of the image. If the category_id refer to a stuff, the
             instance_id is ignored.
         target:
-            torch tensor with ground truth of shape [height, width, 2] containing the pair (category_id, instance_id)
+            TensorPlay tensor with ground truth of shape [height, width, 2] containing the pair (category_id, instance_id)
             for each pixel of the image. If the category_id refer to a stuff, the instance_id is ignored.
         things:
             Set of ``category_id`` for countable things.

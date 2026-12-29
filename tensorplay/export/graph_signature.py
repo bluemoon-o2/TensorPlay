@@ -31,31 +31,69 @@ __all__ = [
 
 @dataclasses.dataclass
 class TensorArgument:
+    """Signature entry representing a tensor graph node.
+
+    Attributes:
+        name (str): Graph node name corresponding to the tensor argument.
+    """
+
     name: str
 
 
 @dataclasses.dataclass
 class TokenArgument:
+    """Signature entry representing an effect-ordering token node.
+
+    Attributes:
+        name (str): Graph node name for the side-effect dependency token.
+    """
+
     name: str
 
 
 @dataclasses.dataclass
 class SymIntArgument:
+    """Signature entry representing a symbolic integer graph argument.
+
+    Attributes:
+        name (str): Graph node name of the symbolic integer input or output.
+    """
+
     name: str
 
 
 @dataclasses.dataclass
 class SymFloatArgument:
+    """Signature entry representing a symbolic floating-point graph argument.
+
+    Attributes:
+        name (str): Graph node name of the symbolic float input or output.
+    """
+
     name: str
 
 
 @dataclasses.dataclass
 class SymBoolArgument:
+    """Signature entry representing a symbolic boolean graph argument.
+
+    Attributes:
+        name (str): Graph node name of the symbolic boolean input or output.
+    """
+
     name: str
 
 
 @dataclasses.dataclass
 class CustomObjArgument:
+    """Signature entry representing a lifted custom Python/C++ object.
+
+    Attributes:
+        name (str): Graph node name bound to the custom object.
+        class_fqn (str): Fully qualified class or constant identifier.
+        fake_val (Any): Optional fake/meta object used during tracing.
+    """
+
     name: str
     class_fqn: str
     fake_val: Any = None
@@ -63,6 +101,13 @@ class CustomObjArgument:
 
 @dataclasses.dataclass
 class ConstantArgument:
+    """Signature entry representing a compile-time scalar or ``None`` constant.
+
+    Attributes:
+        name (str): Graph node name (empty string for inline constants).
+        value (int | float | bool | str | None): Captured constant value.
+    """
+
     name: str
     value: int | float | bool | str | None
 
@@ -79,6 +124,8 @@ ArgumentSpec = (
 
 
 class InputKind(Enum):
+    """Classification of a placeholder input in an :class:`ExportGraphSignature`."""
+
     USER_INPUT = auto()
     PARAMETER = auto()
     BUFFER = auto()
@@ -88,6 +135,8 @@ class InputKind(Enum):
 
 
 class OutputKind(Enum):
+    """Classification of a graph output entry in an :class:`ExportGraphSignature`."""
+
     USER_OUTPUT = auto()
     LOSS_OUTPUT = auto()
     BUFFER_MUTATION = auto()
@@ -111,6 +160,20 @@ _ARGUMENT_TYPES = (
 
 @dataclasses.dataclass
 class InputSpec:
+    """Specification for a single input placeholder in an exported graph.
+
+    Attributes:
+        kind (InputKind): Semantic role of the input (user input, parameter,
+            buffer, constant tensor, custom object, or token).
+        arg (ArgumentSpec): Typed argument descriptor identifying the graph
+            node or constant.
+        target (str | None): Fully qualified attribute name on the original
+            module for lifted state inputs, or ``None`` for user inputs.
+        persistent (bool | None): Whether a ``BUFFER`` input is part of the
+            module's persistent ``state_dict`` (required when
+            ``kind is InputKind.BUFFER``).
+    """
+
     kind: InputKind
     arg: ArgumentSpec
     target: str | None = None
@@ -132,6 +195,17 @@ class InputSpec:
 
 @dataclasses.dataclass
 class OutputSpec:
+    """Specification for a single output entry in an exported graph.
+
+    Attributes:
+        kind (OutputKind): Semantic role of the output (user output, loss,
+            mutation write-back, gradient, or effect token).
+        arg (ArgumentSpec): Typed argument descriptor identifying the output
+            node or constant.
+        target (str | None): Fully qualified state or input name updated by
+            mutations or gradients, or ``None`` for ordinary user outputs.
+    """
+
     kind: OutputKind
     arg: ArgumentSpec
     target: str | None = None
@@ -149,6 +223,16 @@ class OutputSpec:
 
 @dataclasses.dataclass
 class ExportBackwardSignature:
+    """Mapping of backward-pass gradient outputs back to parameters and inputs.
+
+    Attributes:
+        gradients_to_parameters (dict[str, str]): Output node name to parameter
+            FQN mapping.
+        gradients_to_user_inputs (dict[str, str]): Output node name to user
+            input name mapping.
+        loss_output (str): Graph node name of the scalar loss output.
+    """
+
     gradients_to_parameters: dict[str, str]
     gradients_to_user_inputs: dict[str, str]
     loss_output: str
@@ -167,6 +251,7 @@ class ExportGraphSignature:
 
     @property
     def parameters(self) -> Collection[str]:
+        """Collection[str]: Fully qualified names of all lifted module parameters."""
         return tuple(
             spec.target
             for spec in self.input_specs
@@ -175,6 +260,7 @@ class ExportGraphSignature:
 
     @property
     def buffers(self) -> Collection[str]:
+        """Collection[str]: Fully qualified names of all lifted module buffers."""
         return tuple(
             spec.target
             for spec in self.input_specs
@@ -183,6 +269,7 @@ class ExportGraphSignature:
 
     @property
     def non_persistent_buffers(self) -> Collection[str]:
+        """Collection[str]: FQNs of lifted buffers marked ``persistent=False``."""
         return tuple(
             spec.target
             for spec in self.input_specs
@@ -193,6 +280,7 @@ class ExportGraphSignature:
 
     @property
     def lifted_tensor_constants(self) -> Collection[str]:
+        """Collection[str]: Target names of lifted non-parameter, non-buffer constant tensors."""
         return tuple(
             spec.target
             for spec in self.input_specs
@@ -201,6 +289,7 @@ class ExportGraphSignature:
 
     @property
     def lifted_custom_objs(self) -> Collection[str]:
+        """Collection[str]: Target names of lifted custom Python/C++ objects."""
         return tuple(
             spec.target
             for spec in self.input_specs
@@ -211,14 +300,17 @@ class ExportGraphSignature:
     # input-spec table; callers may prefer the shorter names
     @property
     def constants(self) -> Collection[str]:
+        """Collection[str]: Alias for :attr:`lifted_tensor_constants`."""
         return self.lifted_tensor_constants
 
     @property
     def tensor_constants(self) -> Collection[str]:
+        """Collection[str]: Alias for :attr:`lifted_tensor_constants`."""
         return self.lifted_tensor_constants
 
     @property
     def custom_objs(self) -> Collection[str]:
+        """Collection[str]: Alias for :attr:`lifted_custom_objs`."""
         return self.lifted_custom_objs
 
     def is_param(self, name: str) -> bool:
@@ -266,6 +358,7 @@ class ExportGraphSignature:
 
     @property
     def user_inputs(self) -> Collection[Any]:
+        """Collection[Any]: Placeholder names (or constant values) of user-supplied inputs."""
         values: list[Any] = []
         for spec in self.input_specs:
             if spec.kind is not InputKind.USER_INPUT:
@@ -278,6 +371,7 @@ class ExportGraphSignature:
 
     @property
     def user_outputs(self) -> Collection[Any]:
+        """Collection[Any]: Output node names (or constant values) returned to callers."""
         values: list[Any] = []
         for spec in self.output_specs:
             if spec.kind not in (OutputKind.USER_OUTPUT, OutputKind.LOSS_OUTPUT):
@@ -290,6 +384,7 @@ class ExportGraphSignature:
 
     @property
     def inputs_to_parameters(self) -> Mapping[str, str]:
+        """Mapping[str, str]: Map from graph placeholder name to parameter FQN."""
         return {
             spec.arg.name: spec.target
             for spec in self.input_specs
@@ -300,6 +395,7 @@ class ExportGraphSignature:
 
     @property
     def inputs_to_buffers(self) -> Mapping[str, str]:
+        """Mapping[str, str]: Map from graph placeholder name to buffer FQN."""
         return {
             spec.arg.name: spec.target
             for spec in self.input_specs
@@ -310,6 +406,7 @@ class ExportGraphSignature:
 
     @property
     def inputs_to_lifted_tensor_constants(self) -> Mapping[str, str]:
+        """Mapping[str, str]: Map from graph placeholder name to lifted tensor constant name."""
         return {
             spec.arg.name: spec.target
             for spec in self.input_specs
@@ -320,6 +417,7 @@ class ExportGraphSignature:
 
     @property
     def buffers_to_mutate(self) -> Mapping[str, str]:
+        """Mapping[str, str]: Map from output node name to mutated buffer FQN."""
         return {
             spec.arg.name: spec.target
             for spec in self.output_specs
@@ -330,6 +428,7 @@ class ExportGraphSignature:
 
     @property
     def parameters_to_mutate(self) -> Mapping[str, str]:
+        """Mapping[str, str]: Map from output node name to mutated parameter FQN."""
         return {
             spec.arg.name: spec.target
             for spec in self.output_specs
@@ -340,6 +439,7 @@ class ExportGraphSignature:
 
     @property
     def user_inputs_to_mutate(self) -> Mapping[str, str]:
+        """Mapping[str, str]: Map from output node name to mutated user input name."""
         return {
             spec.arg.name: spec.target
             for spec in self.output_specs
@@ -350,6 +450,7 @@ class ExportGraphSignature:
 
     @property
     def backward_signature(self) -> ExportBackwardSignature | None:
+        """ExportBackwardSignature | None: Loss and gradient mapping if a loss output is present."""
         loss_output: str | None = None
         gradients_to_parameters: dict[str, str] = {}
         gradients_to_user_inputs: dict[str, str] = {}
@@ -374,6 +475,7 @@ class ExportGraphSignature:
 
     @property
     def input_tokens(self) -> Collection[str]:
+        """Collection[str]: Names of effect-ordering token inputs."""
         return tuple(
             spec.arg.name
             for spec in self.input_specs
@@ -382,6 +484,7 @@ class ExportGraphSignature:
 
     @property
     def output_tokens(self) -> Collection[str]:
+        """Collection[str]: Names of effect-ordering token outputs."""
         return tuple(
             spec.arg.name
             for spec in self.output_specs
@@ -451,6 +554,7 @@ class GraphSignature:
     user_inputs: tuple[str, ...]
 
     def to_export_signature(self) -> ExportGraphSignature:
+        """Convert this compact signature into a full :class:`ExportGraphSignature`."""
         inputs: list[InputSpec] = [
             InputSpec(InputKind.PARAMETER, TensorArgument(name), name)
             for name in self.parameters

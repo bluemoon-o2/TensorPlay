@@ -51,7 +51,7 @@ class PearsonsContingencyCoefficient(Metric):
         num_classes: Integer specifying the number of classes
         nan_strategy: Indication of whether to replace or drop ``NaN`` values
         nan_replace_value: Value to replace ``NaN``s when ``nan_strategy = 'replace'``
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Raises:
         ValueError:
@@ -124,7 +124,7 @@ class PearsonsContingencyCoefficient(Metric):
             :scale: 75
 
             >>> # Example plotting a single value
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.nominal import PearsonsContingencyCoefficient
             >>> metric = PearsonsContingencyCoefficient(num_classes=5)
             >>> metric.update(tensorplay.randint(0, 4, (100,)), tensorplay.randint(0, 4, (100,)))
@@ -134,7 +134,7 @@ class PearsonsContingencyCoefficient(Metric):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.nominal import PearsonsContingencyCoefficient
             >>> metric = PearsonsContingencyCoefficient(num_classes=5)
             >>> values = [ ]

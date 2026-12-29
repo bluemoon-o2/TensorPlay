@@ -48,7 +48,7 @@ class MultitaskWrapper(WrapperMetric):
             If `postfix` is not a string
 
     Example (with a single metric per class):
-         >>> import torch
+         >>> import tensorplay
          >>> from tensorplay.metrics.wrappers import MultitaskWrapper
          >>> from tensorplay.metrics.regression import MeanSquaredError
          >>> from tensorplay.metrics.classification import BinaryAccuracy
@@ -70,7 +70,7 @@ class MultitaskWrapper(WrapperMetric):
          {'Classification': tensor(0.3333), 'Regression': tensor(0.8333)}
 
     Example (with several metrics per task):
-         >>> import torch
+         >>> import tensorplay
          >>> from tensorplay.metrics import MetricCollection
          >>> from tensorplay.metrics.wrappers import MultitaskWrapper
          >>> from tensorplay.metrics.regression import MeanSquaredError, MeanAbsoluteError
@@ -94,7 +94,7 @@ class MultitaskWrapper(WrapperMetric):
           'Regression': {'MeanSquaredError': tensor(0.8333), 'MeanAbsoluteError': tensor(0.6667)}}
 
     Example (with a prefix and postfix):
-        >>> import torch
+        >>> import tensorplay
         >>> from tensorplay.metrics.wrappers import MultitaskWrapper
         >>> from tensorplay.metrics.regression import MeanSquaredError
         >>> from tensorplay.metrics.classification import BinaryAccuracy
@@ -292,7 +292,7 @@ class MultitaskWrapper(WrapperMetric):
             :scale: 75
 
             >>> # Example plotting a single value
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.wrappers import MultitaskWrapper
             >>> from tensorplay.metrics.regression import MeanSquaredError
             >>> from tensorplay.metrics.classification import BinaryAccuracy
@@ -317,7 +317,7 @@ class MultitaskWrapper(WrapperMetric):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.wrappers import MultitaskWrapper
             >>> from tensorplay.metrics.regression import MeanSquaredError
             >>> from tensorplay.metrics.classification import BinaryAccuracy

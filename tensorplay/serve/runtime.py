@@ -35,7 +35,38 @@ __all__ = [
 
 @dataclass
 class GraphRuntimeConfig:
-    """Configuration for :class:`GraphRuntime`."""
+    """Configuration for :class:`GraphRuntime`.
+
+    Attributes:
+        backend (str): Compiler backend name or ``"auto"`` for device-priority
+            negotiation (e.g. ``"tensorrt"``, ``"stax"``, ``"npu"``,
+            ``"musa"``, ``"magicmind"``, ``"gcu"``, or ``"eager"``).
+        backend_preference (tuple[str, ...] | None): Optional ordered override
+            checked ahead of the default per-device backend priority when
+            ``backend="auto"``.
+        device (Any): Target device to move an ``nn.Module`` onto at startup,
+            or ``None`` to infer from module parameters/buffers.
+        dtype (Any): Optional target dtype to cast module weights onto.
+        use_accelerator_graph (bool): If ``True``, capture and replay a
+            device-agnostic :class:`tensorplay.accelerator.Graph` per shape
+            bucket on supported non-CPU accelerators.
+        max_cached_buckets (int): Maximum number of compiled shape buckets kept
+            in the LRU cache before evicting the least-recently-used entry.
+        dynamic (bool): Whether to pass ``dynamic=True`` to the backend
+            compiler.
+        fallback_to_eager (bool): If ``True``, fall back transparently to the
+            original eager callable when compilation or compiled execution
+            raises an exception.
+        compile_options (dict[str, Any]): Extra backend-specific compiler
+            options forwarded to ``compile_fn``.
+        max_batch_size (int): Maximum coalesced batch size for the lazy
+            :class:`DynamicBatcher` returned by :meth:`GraphRuntime.batcher`.
+        max_wait_ms (float): Maximum coalescing window in milliseconds for
+            :class:`DynamicBatcher`.
+        auto_wake (bool): If ``True``, calling :meth:`GraphRuntime.infer` while
+            sleeping automatically invokes :meth:`GraphRuntime.wake` instead of
+            raising ``RuntimeError``.
+    """
 
     backend: str = "auto"
     backend_preference: tuple[str, ...] | None = None
@@ -53,7 +84,23 @@ class GraphRuntimeConfig:
 
 @dataclass
 class GraphExecutionStats:
-    """Runtime execution and cache counters."""
+    """Runtime execution, cache, and lifecycle counters for :class:`GraphRuntime`.
+
+    Attributes:
+        backend (str): Resolved primary backend name.
+        bucket_hits (int): Number of invocations served from an existing shape
+            bucket.
+        bucket_misses (int): Number of shape-bucket compilations triggered.
+        bucket_evictions (int): Number of LRU shape buckets evicted.
+        executions (int): Total completed :meth:`GraphRuntime.infer` calls.
+        graph_replays (int): Executions served via captured accelerator graph
+            replay.
+        sleep_count (int): Number of :meth:`GraphRuntime.sleep` transitions.
+        wake_count (int): Number of :meth:`GraphRuntime.wake` transitions.
+        active_buckets (int): Number of shape buckets currently resident in
+            cache.
+        is_sleeping (bool): Whether the runtime is currently asleep.
+    """
 
     backend: str
     bucket_hits: int = 0
@@ -187,18 +234,22 @@ class GraphRuntime:
 
     @property
     def backend_name(self) -> str:
+        """str: Name of the resolved serving compiler backend."""
         return self._backend_reg.name
 
     @property
     def device(self) -> Any:
+        """tensorplay.device: Target device inferred or configured for this runtime."""
         return self._device
 
     @property
     def is_sleeping(self) -> bool:
+        """bool: Whether the runtime is currently in the sleeping state."""
         return self._sleeping
 
     @property
     def stats(self) -> GraphExecutionStats:
+        """GraphExecutionStats: Thread-safe snapshot of execution and cache counters."""
         with self._lock:
             self._stats.active_buckets = len(self._buckets)
             self._stats.is_sleeping = self._sleeping
@@ -210,7 +261,15 @@ class GraphRuntime:
         on_sleep: Callable[["GraphRuntime"], None] | None = None,
         on_wake: Callable[["GraphRuntime"], None] | None = None,
     ) -> None:
-        """Register callbacks invoked during :meth:`sleep` and :meth:`wake`."""
+        """Register lifecycle callbacks invoked during :meth:`sleep` and :meth:`wake`.
+
+        Args:
+            on_sleep (Callable[[GraphRuntime], None] | None, optional): Hook
+                called with ``self`` after :meth:`sleep` releases graphs and
+                offloads weights.
+            on_wake (Callable[[GraphRuntime], None] | None, optional): Hook
+                called with ``self`` after :meth:`wake` restores weights.
+        """
         with self._lock:
             if on_sleep is not None:
                 self._sleep_hooks.append(on_sleep)
@@ -285,11 +344,37 @@ class GraphRuntime:
         return bucket
 
     def warmup(self, *args: Any, **kwargs: Any) -> Any:
-        """Pre-compile and cache a shape bucket ahead of live serving."""
+        """Pre-compile and cache a shape bucket ahead of live serving.
+
+        Args:
+            *args: Example positional inputs for the shape bucket to warm up.
+            **kwargs: Example keyword inputs for the shape bucket to warm up.
+
+        Returns:
+            Any: Output produced by running the compiled module on the warmup
+            inputs.
+        """
         return self.infer(*args, **kwargs)
 
     def infer(self, *args: Any, **kwargs: Any) -> Any:
-        """Execute ``module`` on ``(*args, **kwargs)`` under ``inference_mode``."""
+        """Execute the wrapped module under ``tensorplay.inference_mode()``.
+
+        Compiles and caches a shape bucket on first sight of an input
+        shape/dtype/device signature, replaying a captured accelerator graph
+        when enabled and supported.
+
+        Args:
+            *args: Positional inputs forwarded to the wrapped module.
+            **kwargs: Keyword inputs forwarded to the wrapped module.
+
+        Returns:
+            Any: Module output (cloned from static graph buffers when replaying
+            a captured accelerator graph).
+
+        Raises:
+            RuntimeError: If the runtime is sleeping and
+                ``config.auto_wake`` is ``False``.
+        """
         if self._sleeping:
             if self.config.auto_wake:
                 self.wake()
@@ -324,7 +409,14 @@ class GraphRuntime:
         return self.infer(*args, **kwargs)
 
     def refit(self, state_dict: dict[str, Tensor], *, strict: bool = False) -> None:
-        """Update model weights in-place and refresh or invalidate compiled buckets."""
+        """Update model weights in-place and refresh or invalidate compiled buckets.
+
+        Args:
+            state_dict (dict[str, Tensor]): Mapping of parameter/buffer names
+                to updated weight tensors.
+            strict (bool, optional): Forwarded to ``module.load_state_dict``.
+                Defaults to ``False``.
+        """
         with self._lock:
             if isinstance(self.module, nn.Module):
                 self.module.load_state_dict(state_dict, strict=strict)
@@ -340,9 +432,20 @@ class GraphRuntime:
     update_weights = refit
 
     def sleep(self, *, offload_weights: bool = True) -> int:
-        """Release graph captures and optionally offload weights to host memory.
+        """Release captured graphs and optionally offload weights to pinned host memory.
 
-        Returns the number of device bytes offloaded.
+        Clears all cached compiled buckets, empties the device caching
+        allocator on non-CPU accelerators, and invokes registered ``on_sleep``
+        hooks. Calling ``sleep()`` when already sleeping is a no-op returning
+        ``0``.
+
+        Args:
+            offload_weights (bool, optional): If ``True``, copy module
+                parameters and buffers into page-locked CPU buffers and replace
+                device storage with empty placeholders. Defaults to ``True``.
+
+        Returns:
+            int: Total number of device bytes offloaded to host memory.
         """
         with self._lock:
             if self._sleeping:
@@ -384,7 +487,11 @@ class GraphRuntime:
         return offloaded_bytes
 
     def wake(self) -> None:
-        """Restore offloaded weights back onto the target device."""
+        """Restore offloaded weights back onto their original target device.
+
+        Invokes registered ``on_wake`` hooks after weights are restored.
+        Calling ``wake()`` when not sleeping is a no-op.
+        """
         with self._lock:
             if not self._sleeping:
                 return
@@ -418,7 +525,16 @@ class GraphRuntime:
             return self._batcher
 
     def submit(self, tensor: Tensor):
-        """Submit a single request tensor to the dynamic batcher."""
+        """Submit a single request tensor to the attached :class:`DynamicBatcher`.
+
+        Args:
+            tensor (Tensor): Input tensor with a leading batch dimension
+                (``ndim >= 1``).
+
+        Returns:
+            concurrent.futures.Future: Future resolved with the split output
+            corresponding to ``tensor``.
+        """
         return self.batcher().submit(tensor)
 
     def export(
@@ -429,12 +545,28 @@ class GraphRuntime:
         fmt: str = "auto",
         **kwargs: Any,
     ) -> Path:
-        """Export the wrapped module to ``.play`` v2, TensorRT ``.engine``, or ``.onnx``."""
+        """Export the wrapped module to ``.play`` v2, TensorRT ``.engine``, or ``.onnx``.
+
+        Automatically wakes the runtime first if it is currently sleeping.
+
+        Args:
+            output_path (str | Path): Destination artifact file path.
+            example_inputs (Any): Example input tensor or tuple/list of input
+                tensors used for tracing/compilation.
+            fmt (str, optional): Target format: ``"auto"`` (inferred from file
+                extension), ``"play"``, ``"engine"``, or ``"onnx"``.
+            **kwargs: Additional keyword arguments forwarded to the underlying
+                exporter.
+
+        Returns:
+            Path: Destination path of the written artifact.
+        """
         if self._sleeping:
             self.wake()
         return export_artifact(self.module, example_inputs, output_path, fmt=fmt, **kwargs)
 
     def close(self) -> None:
+        """Stop any attached :class:`DynamicBatcher` and release all cached buckets and graphs."""
         with self._lock:
             batcher = self._batcher
             self._batcher = None

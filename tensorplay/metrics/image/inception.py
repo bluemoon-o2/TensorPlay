@@ -16,7 +16,7 @@ __all__ = ["InceptionScore"]
 
 
 class InceptionScore(Metric):
-    """Calculate the Inception Score (IS).
+    r"""Calculate the Inception Score (IS).
 
     IS assesses how realistic generated images are by measuring the KL
     divergence between the conditional label distribution :math:`p(y|x)` and

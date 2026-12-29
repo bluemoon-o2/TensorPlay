@@ -1,24 +1,32 @@
 name: docs
 
 # Documentation CI. Sphinx autodoc imports tensorplay._C, so the docs build
-# needs a compiled wheel — but never the source tree: PRs and main-branch
-# pushes install the ready-made nightly CPU wheel, and a published release
-# installs its own wheel from the release assets. Renders are published by
-# pushing the rendered output to bluemoon-o2/TensorPlay-website (push = deploy;
-# requires the WEBSITE_DEPLOY_TOKEN secret with push access to that repo).
+# installs a prebuilt CPU wheel for compiled binary extensions (_C/*.so,
+# lib/*.so, version.py):
+# - PRs and main-branch pushes install the rolling nightly CPU wheel and then
+#   overlay the checked-out pure-Python tensorplay/ sources on top of it so
+#   new Python APIs and docstrings render immediately without waiting for the
+#   next nightly build.
+# - Published releases install their own tag's CPU wheel directly.
 #
-# Versioned docs: a v* release additionally freezes its render under
-# content/docs-html/<tag>/ via generate-docs.mjs --version, which the site's
-# version selector reads.
+# Rendered HTML is archived into docs-html.tar.gz before upload-artifact@v7 to
+# avoid case-insensitive path collisions (e.g. tensorplay.accelerator.Graph.html
+# vs tensorplay.accelerator.graph.html) and to speed up artifact transfer.
+# Publishes push rendered output to bluemoon-o2/TensorPlay-website (push =
+# deploy; requires WEBSITE_DEPLOY_TOKEN).
 
 on:
   pull_request:
     paths:
       - "docs/**"
+      - "tensorplay/_docs.py"
+      - ".github/workflows/docs.yml"
   push:
     branches: [main]
     paths:
       - "docs/**"
+      - "tensorplay/_docs.py"
+      - ".github/workflows/docs.yml"
   release:
     types: [published]
   workflow_dispatch:
@@ -44,11 +52,12 @@ jobs:
     # version and is skipped — trunk pushes already publish latest docs.
     if: ${{ github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     env:
       PIP_DEFAULT_TIMEOUT: "120"
       PIP_RETRIES: "5"
       UV_HTTP_TIMEOUT: "120"
+      DOCS_GITHUB_REF: ${{ inputs.tag || github.event.release.tag_name || github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -60,13 +69,17 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: docs/requirements.txt
+
       - name: Install TensorPlay wheel (nightly)
         if: ${{ inputs.tag == '' && github.event.release.tag_name == '' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip
           # Download from the rolling nightly release instead of the wheel
           # index: the index site only lists published release assets, and
           # the nightly index is not guaranteed to be in sync yet.
@@ -75,10 +88,13 @@ jobs:
             --pattern 'tensorplay-*+cpu-cp312-cp312-*x86_64.whl' \
             --dir dist-docs
           # Same-day republishes can leave more than one build for a wheel
-          # tag; asking pip to install all of them at once fails on the
-          # version conflict, so pick the highest version.
-          python -m pip install "$(printf '%s\n' dist-docs/*.whl | sort -V | tail -n 1)" \
+          # tag; pick the highest version.
+          uv pip install --system "$(printf '%s\n' dist-docs/*.whl | sort -V | tail -n 1)" \
             numpy PyYAML typing-extensions onnx
+
+      - name: Overlay checked-out pure-Python sources onto nightly wheel
+        if: ${{ inputs.tag == '' && github.event.release.tag_name == '' }}
+        run: python docs/tools/overlay_python_sources.py
 
       - name: Install TensorPlay wheel (release)
         if: ${{ inputs.tag != '' || github.event.release.tag_name != '' }}
@@ -87,7 +103,6 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip
           # publish.yml uploads wheels after creating the release, so the
           # CPU wheel may land a few minutes after the published event.
           for attempt in 1 2 3 4 5 6 7 8 9 10; do
@@ -104,19 +119,39 @@ jobs:
             echo "Wheel not uploaded yet (attempt $attempt); retrying in 60s"
             sleep 60
           done
-          python -m pip install dist-docs/*.whl numpy PyYAML typing-extensions onnx
+          uv pip install --system dist-docs/*.whl numpy PyYAML typing-extensions onnx
 
       - name: Install docs requirements
-        run: python -m pip install -r docs/requirements.txt
+        run: uv pip install --system -r docs/requirements.txt
+
+      - name: Run docs hygiene check (pre-build)
+        run: python docs/tools/check_docs_hygiene.py
+
+      - name: Run CPU docs snippet doctests
+        run: python docs/tools/run_doctests.py
 
       - name: Build HTML docs
         run: make -C docs html
 
-      - name: Upload HTML artifact
+      - name: Verify built HTML output
+        run: python docs/tools/check_docs_hygiene.py --html-only --html-dir docs/build/html
+
+      - name: Check documentation links
+        run: |
+          set -euo pipefail
+          sphinx-build -b linkcheck -d docs/build/doctrees docs/source docs/build/linkcheck || true
+          python docs/tools/check_linkcheck_report.py docs/build/linkcheck/output.json
+
+      - name: Archive HTML docs
+        # Archive into a tarball so upload-artifact@v7 never rejects case-insensitive
+        # filename collisions (e.g. tensorplay.accelerator.Graph.html vs graph.html).
+        run: tar -czf docs-html.tar.gz -C docs/build/html .
+
+      - name: Upload HTML archive artifact
         uses: actions/upload-artifact@v7
         with:
           name: docs-html
-          path: docs/build/html
+          path: docs-html.tar.gz
           if-no-files-found: error
           retention-days: 3
 
@@ -130,11 +165,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Download HTML artifact
+      - name: Download HTML archive artifact
         uses: actions/download-artifact@v8
         with:
           name: docs-html
-          path: docs-html
+          path: docs-html-archive
+
+      - name: Extract HTML archive
+        run: |
+          set -euo pipefail
+          mkdir -p docs-html
+          tar -xzf docs-html-archive/docs-html.tar.gz -C docs-html
 
       - name: Checkout website repository
         uses: actions/checkout@v7

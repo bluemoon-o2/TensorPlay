@@ -149,7 +149,10 @@ start_epoch = checkpoint['epoch'] + 1
 
 ## Where to go next
 
-- The [checkpoint page](../checkpoint.md) covers resuming training, distributed checkpoints,
-  and the full serialization API.
-- The [serialization note](../notes/serialization.md) explains the file format and the rules
-  around what can be loaded.
+- The [checkpoint page](../checkpoint.md) covers activation checkpointing, and
+  [distributed.checkpoint](../distributed.checkpoint.md) covers sharded multi-GPU checkpoints.
+- The [serialization note](../notes/serialization.md) explains the `.mega` file format and the
+  rules around what can be loaded.
+- Ready to deploy without training code? Package a standalone graph into a zero-pickle
+  `.play v2` archive with [tensorplay.export](../export.md) or serve it in-process with
+  [tensorplay.serve](../serve.md).

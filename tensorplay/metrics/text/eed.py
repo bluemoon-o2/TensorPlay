@@ -34,7 +34,7 @@ class ExtendedEditDistance(Metric):
         rho: coverage cost, penalty for repetition of characters
         deletion: penalty for deletion of character
         insertion: penalty for insertion or substitution of character
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Example:
         >>> from tensorplay.metrics.text import ExtendedEditDistance

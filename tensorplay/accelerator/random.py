@@ -70,13 +70,34 @@ def _with_device(device: Any, fn):
 
 
 def get_rng_state(device: Any = None):
-    """Generator state of the given accelerator device."""
+    """Return the random-number generator state of an accelerator device.
+
+    Args:
+        device (int | str | tensorplay.device | None, optional): Target device,
+            device string, integer index, or ``None`` for the current device.
+
+    Returns:
+        tensorplay.Tensor: Byte tensor encoding the backend RNG state.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+        NotImplementedError: If the active backend does not support RNG state
+            snapshots.
+    """
     fn = _require_rng_fn("get_rng_state")
     return _with_device(device, fn)
 
 
 def get_rng_state_all() -> list:
-    """Generator states of every accelerator device."""
+    """Return the random-number generator states of all visible accelerator devices.
+
+    Returns:
+        list[tensorplay.Tensor]: One RNG state tensor per accelerator device in
+        index order.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+    """
     _require_accelerator()
     fn = _resolve_rng_fn("get_rng_state_all")
     if fn is not None:
@@ -87,7 +108,19 @@ def get_rng_state_all() -> list:
 
 
 def set_rng_state(new_state, device: Any = None) -> None:
-    """Set the generator state of the given accelerator device."""
+    """Restore the random-number generator state of an accelerator device.
+
+    Args:
+        new_state (tensorplay.Tensor): State tensor previously returned by
+            :func:`get_rng_state`.
+        device (int | str | tensorplay.device | None, optional): Target device,
+            integer index, or ``None`` for the current device.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+        NotImplementedError: If the active backend does not support
+            ``set_rng_state``.
+    """
     fn = _require_rng_fn("set_rng_state")
     index = _resolve_device(device, optional=True)
     if index < 0:
@@ -100,7 +133,16 @@ def set_rng_state(new_state, device: Any = None) -> None:
 
 
 def set_rng_state_all(new_states: Iterable) -> None:
-    """Set the generator states of every accelerator device."""
+    """Restore the random-number generator states of all accelerator devices.
+
+    Args:
+        new_states (Iterable[tensorplay.Tensor]): Sequence of RNG state tensors
+            with one entry per visible device, matching :func:`device_count`.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+        ValueError: If ``len(new_states)`` does not match the device count.
+    """
     _require_accelerator()
     fn = _resolve_rng_fn("set_rng_state_all")
     if fn is not None:
@@ -119,12 +161,32 @@ def set_rng_state_all(new_states: Iterable) -> None:
 
 
 def manual_seed(seed: int) -> None:
-    """Seed the generator of the current accelerator device."""
+    """Set the random seed for the currently selected accelerator device.
+
+    Args:
+        seed (int): Desired deterministic seed value.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+        NotImplementedError: If the active backend does not implement
+            ``manual_seed``.
+
+    Example::
+
+        >>> tensorplay.accelerator.random.manual_seed(42)
+    """
     _require_rng_fn("manual_seed")(int(seed))
 
 
 def manual_seed_all(seed: int) -> None:
-    """Seed the generators of every accelerator device."""
+    """Set the random seed for every visible accelerator device.
+
+    Args:
+        seed (int): Desired deterministic seed value applied to all devices.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+    """
     _require_accelerator()
     fn = _resolve_rng_fn("manual_seed_all")
     if fn is not None:
@@ -141,12 +203,21 @@ def manual_seed_all(seed: int) -> None:
 
 
 def seed() -> None:
-    """Reseed the generator of the current accelerator device."""
+    """Reseed the random-number generator of the current accelerator device non-deterministically.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+        NotImplementedError: If the active backend does not implement ``seed``.
+    """
     _require_rng_fn("seed")()
 
 
 def seed_all() -> None:
-    """Reseed the generators of every accelerator device."""
+    """Reseed the random-number generators of all accelerator devices non-deterministically.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+    """
     _require_accelerator()
     fn = _resolve_rng_fn("seed_all")
     if fn is not None:
@@ -163,6 +234,19 @@ def seed_all() -> None:
 
 
 def initial_seed(device: Any = None) -> int:
-    """Initial seed of the generator for the given accelerator device."""
+    """Return the initial random seed of the generator for ``device``.
+
+    Args:
+        device (int | str | tensorplay.device | None, optional): Target device,
+            integer index, or ``None`` for the current device.
+
+    Returns:
+        int: Current initial seed integer for the generator on ``device``.
+
+    Raises:
+        RuntimeError: If no accelerator backend is available.
+        NotImplementedError: If the active backend does not implement
+            ``initial_seed``.
+    """
     fn = _require_rng_fn("initial_seed")
     return int(_with_device(device, fn))

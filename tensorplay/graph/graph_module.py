@@ -1,3 +1,5 @@
+"""Executable ``nn.Module`` container (:class:`GraphModule`) backed by a :class:`Graph`."""
+
 from __future__ import annotations
 
 import copy
@@ -1499,6 +1501,14 @@ class GraphModule:
         return self._interpret(*args, **kwargs)
 
     def recompile(self) -> Callable[..., Any]:
+        """Regenerate and bind ``forward`` Python code from :attr:`graph`.
+
+        Call this after mutating :attr:`graph` (inserting, rewriting, or
+        erasing nodes) so subsequent calls execute the updated IR.
+
+        Returns:
+            Callable[..., Any]: Newly compiled bound ``forward`` method.
+        """
         python_code = self.graph.python_code(root_module="self")
         if not hasattr(python_code, "src"):
             raise GraphCaptureError("graph code generation did not return PythonCode")

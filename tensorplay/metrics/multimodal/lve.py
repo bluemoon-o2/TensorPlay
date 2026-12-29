@@ -43,7 +43,7 @@ class LipVertexError(Metric):
         mouth_map: List of vertex indices corresponding to the mouth region
         validate_args: bool indicating if input arguments and tensors should be validated for correctness.
             Set to ``False`` for faster computations.
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Raises:
         ValueError:
@@ -52,7 +52,7 @@ class LipVertexError(Metric):
             If ``mouth_map`` is empty or contains invalid indices
 
     Example:
-        >>> import torch
+        >>> import tensorplay
         >>> from tensorplay.metrics.functional.multimodal import lip_vertex_error
         >>> vertices_pred = tensorplay.randn(10, 100, 3, generator=tensorplay.manual_seed(42))
         >>> vertices_gt = tensorplay.randn(10, 100, 3, generator=tensorplay.manual_seed(43))
@@ -151,7 +151,7 @@ class LipVertexError(Metric):
             :scale: 75
 
             >>> # Example plotting a single value
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.multimodal.lve import LipVertexError
             >>> metric = LipVertexError(mouth_map=[0, 1, 2, 3, 4])
             >>> vertices_pred = tensorplay.randn(10, 100, 3, generator=tensorplay.manual_seed(42))
@@ -163,7 +163,7 @@ class LipVertexError(Metric):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.multimodal.lve import LipVertexError
             >>> metric = LipVertexError(mouth_map=[0, 1, 2, 3, 4])
             >>> values = []

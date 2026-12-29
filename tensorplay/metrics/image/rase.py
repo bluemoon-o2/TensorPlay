@@ -27,7 +27,7 @@ class RelativeAverageSpectralError(Metric):
 
     Args:
         window_size: Sliding window used for rmse calculation
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Return:
         Relative Average Spectral Error (RASE)
@@ -99,7 +99,7 @@ class RelativeAverageSpectralError(Metric):
             :scale: 75
 
             >>> # Example plotting a single value
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.image import RelativeAverageSpectralError
             >>> metric = RelativeAverageSpectralError()
             >>> metric.update(tensorplay.rand(4, 3, 16, 16), tensorplay.rand(4, 3, 16, 16))

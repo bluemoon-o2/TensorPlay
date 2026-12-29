@@ -1,3 +1,5 @@
+"""Symbolic tracer (:class:`Tracer`) for capturing Python callables into :class:`GraphModule`."""
+
 from __future__ import annotations
 
 import inspect
@@ -612,6 +614,17 @@ class Tracer:
     def trace(
         self, root: Any, sample_inputs: Optional[Dict[str, Any]] = None
     ) -> "GraphModule":
+        """Trace ``root`` and return a compiled :class:`GraphModule`.
+
+        Args:
+            root (nn.Module | Callable[..., Any]): Module or callable to trace.
+            sample_inputs (dict[str, Any] | None, optional): Optional sample
+                argument values keyed by parameter name for shape/value-aware
+                tracing.
+
+        Returns:
+            GraphModule: Captured module wrapping the traced :class:`Graph`.
+        """
         # Retracing a deferred module reads its signature and graph, so settle
         # the executor first instead of tracing the deferred placeholder.
         _LazyGraphModule.force_recompile(root)

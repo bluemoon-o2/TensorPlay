@@ -175,7 +175,22 @@ class GraphEnsemble:
         input_name: str = "input",
         name: str = "sequential_ensemble",
     ) -> "GraphEnsemble":
-        """Build a linear multi-stage ensemble from ``[(name, stage), ...]``."""
+        """Build a linear multi-stage ensemble from ``[(stage_name, stage), ...]``.
+
+        Args:
+            stages (Sequence[tuple[str, Any]]): Ordered ``(name, stage)`` pairs
+                where each stage consumes the previous stage's output.
+            input_name (str, optional): External input key fed into the first
+                stage. Defaults to ``"input"``.
+            name (str, optional): Ensemble identifier. Defaults to
+                ``"sequential_ensemble"``.
+
+        Returns:
+            GraphEnsemble: Configured linear ensemble.
+
+        Raises:
+            ValueError: If ``stages`` is empty.
+        """
         if not stages:
             raise ValueError("sequential() requires at least one (name, stage) pair")
         nodes: list[EnsembleNode] = []
@@ -194,22 +209,27 @@ class GraphEnsemble:
 
     @property
     def execution_order(self) -> tuple[str, ...]:
+        """tuple[str, ...]: Topologically sorted stage names executed on :meth:`infer`."""
         return tuple(n.name for n in self._order)
 
     @property
     def input_keys(self) -> tuple[str, ...]:
+        """tuple[str, ...]: External input key names required by the ensemble."""
         return self._external_inputs
 
     @property
     def output_keys(self) -> tuple[str, ...]:
+        """tuple[str, ...]: Output key names produced by the ensemble."""
         return self._output_keys
 
     @property
     def is_sleeping(self) -> bool:
+        """bool: Whether the ensemble and its managed stages are currently asleep."""
         return self._sleeping
 
     @property
     def stats(self) -> EnsembleStats:
+        """EnsembleStats: Thread-safe snapshot of execution counts and per-stage latencies."""
         with self._lock:
             return EnsembleStats(
                 name=self._stats.name,
@@ -226,7 +246,29 @@ class GraphEnsemble:
         *,
         return_dict: bool = False,
     ) -> Any:
-        """Run the DAG in topological order with zero-copy tensor handoff."""
+        """Execute all stages in topological order under ``tensorplay.inference_mode()``.
+
+        Args:
+            inputs (Mapping[str, Any] | Any): Mapping from :attr:`input_keys` to
+                input values, or a single value when the ensemble has exactly
+                one external input key.
+            return_dict (bool, optional): If ``True``, always return a dict
+                keyed by :attr:`output_keys`, even for single-output ensembles.
+                Defaults to ``False``.
+
+        Returns:
+            Any: Single output value when ``len(output_keys) == 1`` and
+            ``return_dict=False``; otherwise a ``dict[str, Any]`` mapping each
+            key in :attr:`output_keys` to its result.
+
+        Raises:
+            RuntimeError: If the ensemble is currently sleeping.
+            TypeError: If a non-mapping input is supplied for a multi-input
+                ensemble.
+            KeyError: If any required key in :attr:`input_keys` is missing.
+            ValueError: If a multi-output stage returns a mismatched number of
+                outputs.
+        """
         if self._sleeping:
             raise RuntimeError(
                 f"GraphEnsemble '{self.name}' is sleeping; call wake() before infer()"
@@ -276,7 +318,16 @@ class GraphEnsemble:
         return self.infer(inputs, return_dict=return_dict)
 
     def sleep(self, *, offload_weights: bool = True) -> int:
-        """Propagate ``sleep()`` across all managed runtime stages."""
+        """Propagate :meth:`GraphRuntime.sleep` across all unique managed stages.
+
+        Args:
+            offload_weights (bool, optional): Forwarded to each stage's
+                ``sleep()`` hook. Defaults to ``True``.
+
+        Returns:
+            int: Total device bytes offloaded across all managed stages (``0``
+            if already sleeping).
+        """
         with self._lock:
             if self._sleeping:
                 return 0
@@ -297,7 +348,7 @@ class GraphEnsemble:
             return total_freed
 
     def wake(self) -> None:
-        """Propagate ``wake()`` across all managed runtime stages."""
+        """Propagate :meth:`GraphRuntime.wake` across all unique managed stages."""
         with self._lock:
             if not self._sleeping:
                 return
@@ -314,6 +365,7 @@ class GraphEnsemble:
             self._stats.wake_count += 1
 
     def close(self) -> None:
+        """Propagate ``close()`` to every unique stage in the ensemble."""
         seen: set[int] = set()
         for node in self._order:
             stage = node.stage

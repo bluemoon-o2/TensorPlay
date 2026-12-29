@@ -59,7 +59,7 @@ class BootStrapper(WrapperMetric):
             will be given by :math:`n\sim Poisson(\lambda=1)`, which approximates the true bootstrap distribution
             when the number of samples is large. If ``'multinomial'`` is chosen, we will apply true bootstrapping
             at the batch level to approximate bootstrapping over the hole dataset.
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Example::
         >>> from pprint import pprint
@@ -184,7 +184,7 @@ class BootStrapper(WrapperMetric):
             :scale: 75
 
             >>> # Example plotting a single value
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.wrappers import BootStrapper
             >>> from tensorplay.metrics.regression import MeanSquaredError
             >>> metric = BootStrapper(MeanSquaredError(), num_bootstraps=20)
@@ -195,7 +195,7 @@ class BootStrapper(WrapperMetric):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.wrappers import BootStrapper
             >>> from tensorplay.metrics.regression import MeanSquaredError
             >>> metric = BootStrapper(MeanSquaredError(), num_bootstraps=20)

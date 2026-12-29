@@ -50,7 +50,7 @@ def non_intrusive_speech_quality_assessment(preds: Tensor, fs: int) -> Tensor:
             If the input is too long, causing the number of mel spectrogram windows to exceed the maximum allowed
 
     Example:
-        >>> import torch
+        >>> import tensorplay
         >>> from tensorplay.metrics.functional.audio.nisqa import non_intrusive_speech_quality_assessment
         >>> _ = tensorplay.manual_seed(42)
         >>> preds = tensorplay.randn(16000)

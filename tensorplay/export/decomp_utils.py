@@ -37,6 +37,7 @@ class CustomDecompTable(dict[Any, Callable[..., Any]]):
         super().__setitem__(key, value)
 
     def update(self, other: Mapping[Any, Callable[..., Any]] | Iterable[tuple[Any, Callable[..., Any]]] = (), **kwargs: Any) -> None:
+        """Insert or overwrite multiple validated decomposition entries."""
         items = other.items() if hasattr(other, "items") else other
         for key, value in items:
             self[key] = value
@@ -44,6 +45,7 @@ class CustomDecompTable(dict[Any, Callable[..., Any]]):
             self[key] = value
 
     def register(self, target: Any, replacement: Callable[..., Any]) -> Callable[..., Any]:
+        """Register ``replacement`` as the decomposition for ``target`` and return it."""
         self[target] = replacement
         return replacement
 
@@ -57,10 +59,12 @@ class CustomDecompTable(dict[Any, Callable[..., Any]]):
             raise KeyError(f"no decomposition registered for {target!r}") from exc
 
     def pop(self, *args: Any, **kwargs: Any) -> Any:
+        """Remove and return the decomposition for a target, marking it preserved."""
         self._removed.add(args[0])
         return super().pop(*args, **kwargs)
 
     def get(self, key: Any, default: Any = None) -> Any:
+        """Look up the effective decomposition for ``key``, falling back to defaults."""
         if key in self._removed:
             return default
         entry = dict.get(self, key)
@@ -84,12 +88,15 @@ class CustomDecompTable(dict[Any, Callable[..., Any]]):
         return sum(1 for _ in iter(self))
 
     def keys(self):
+        """Return a view of all active (non-removed) target keys."""
         return {key: None for key in iter(self)}.keys()
 
     def items(self):
+        """Return a list of ``(target, replacement)`` pairs for all active entries."""
         return [(key, self[key]) for key in iter(self)]
 
     def values(self):
+        """Return a list of active replacement callables."""
         return [self[key] for key in iter(self)]
 
     def materialize(self) -> dict[Any, Callable[..., Any]]:
@@ -104,6 +111,7 @@ class CustomDecompTable(dict[Any, Callable[..., Any]]):
         return merged
 
     def copy(self) -> "CustomDecompTable":
+        """Return an independent shallow copy preserving custom overrides and removals."""
         clone = type(self)(defaults=False)
         clone._defaults = dict(self._defaults)
         clone._removed = set(self._removed)

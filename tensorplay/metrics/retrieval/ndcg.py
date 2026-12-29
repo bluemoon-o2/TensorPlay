@@ -55,7 +55,7 @@ class RetrievalNormalizedDCG(RetrievalMetric):
             - ``'max'``: max value is returned
             - ``'min'``: min value is returned
 
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Raises:
         ValueError:
@@ -126,7 +126,7 @@ class RetrievalNormalizedDCG(RetrievalMetric):
         .. plot::
             :scale: 75
 
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.retrieval import RetrievalNormalizedDCG
             >>> # Example plotting a single value
             >>> metric = RetrievalNormalizedDCG()
@@ -136,7 +136,7 @@ class RetrievalNormalizedDCG(RetrievalMetric):
         .. plot::
             :scale: 75
 
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.retrieval import RetrievalNormalizedDCG
             >>> # Example plotting multiple values
             >>> metric = RetrievalNormalizedDCG()

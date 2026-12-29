@@ -32,7 +32,7 @@ class Perplexity(Metric):
         ignore_index: Integer specifying a target class to ignore.
             If given, this class index does not contribute to the returned score.
         kwargs:
-            Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+            Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Examples:
         >>> from tensorplay import rand, randint
@@ -95,7 +95,7 @@ class Perplexity(Metric):
             :scale: 75
 
             >>> # Example plotting a single value
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.text import Perplexity
             >>> metric = Perplexity()
             >>> metric.update(tensorplay.rand(2, 8, 5), tensorplay.randint(5, (2, 8)))
@@ -105,7 +105,7 @@ class Perplexity(Metric):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.text import Perplexity
             >>> metric = Perplexity()
             >>> values = [ ]

@@ -47,17 +47,17 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
+    dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
         Default: None that is equivalent to ``tuple(range(input.ndim))``.
 
 Keyword args:
-        keepdim (bool, optional): whether the output tensor has
+    keepdim (bool, optional): whether the output tensor has
         :attr:`dim` retained or not. Default: False.
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -116,17 +116,17 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
+    dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
         Default: None that is equivalent to ``tuple(range(input.ndim))``.
 
 Keyword args:
-        keepdim (bool, optional): whether the output tensor has
+    keepdim (bool, optional): whether the output tensor has
         :attr:`dim` retained or not. Default: False.
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -176,14 +176,14 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        dim (int): the dimension along which cumulative_sum is computed.
+    dim (int): the dimension along which cumulative_sum is computed.
 
 Keyword args:
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -234,14 +234,14 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        dim (int): the dimension along which cumulative_prod is computed.
+    dim (int): the dimension along which cumulative_prod is computed.
 
 Keyword args:
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -303,17 +303,17 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
+    dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
         Default: None that is equivalent to ``tuple(range(input.ndim))``.
 
 Keyword args:
-        keepdim (bool, optional): whether the output tensor has
+    keepdim (bool, optional): whether the output tensor has
         :attr:`dim` retained or not. Default: False.
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -374,17 +374,17 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
+    dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
         Default: None that is equivalent to ``tuple(range(input.ndim))``.
 
 Keyword args:
-        keepdim (bool, optional): whether the output tensor has
+    keepdim (bool, optional): whether the output tensor has
         :attr:`dim` retained or not. Default: False.
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -442,16 +442,16 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        dim (int): the dimension along which argmax is computed.
+    dim (int): the dimension along which argmax is computed.
 
 Keyword args:
-        keepdim (bool, optional): whether the output tensor has
+    keepdim (bool, optional): whether the output tensor has
         :attr:`dim` retained or not. Default: False.
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -508,16 +508,16 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        dim (int): the dimension along which argmin is computed.
+    dim (int): the dimension along which argmin is computed.
 
 Keyword args:
-        keepdim (bool, optional): whether the output tensor has
+    keepdim (bool, optional): whether the output tensor has
         :attr:`dim` retained or not. Default: False.
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -580,17 +580,17 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
+    dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
         Default: None that is equivalent to ``tuple(range(input.ndim))``.
 
 Keyword args:
-        keepdim (bool, optional): whether the output tensor has
+    keepdim (bool, optional): whether the output tensor has
         :attr:`dim` retained or not. Default: False.
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -651,16 +651,16 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        dim (int): the dimension along which median is computed.
+    dim (int): the dimension along which median is computed.
 
 Keyword args:
-        keepdim (bool, optional): whether the output tensor has
+    keepdim (bool, optional): whether the output tensor has
         :attr:`dim` retained or not. Default: False.
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -720,19 +720,19 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        ord (int, float, optional): the order of vector norm. Default: 2.
+    ord (int, float, optional): the order of vector norm. Default: 2.
         See :func:`tensorplay.linalg.norm` for a list of supported norms.
-        dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
+    dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
         Default: None that is equivalent to ``tuple(range(input.ndim))``.
 
 Keyword args:
-        keepdim (bool, optional): whether the output tensor has
+    keepdim (bool, optional): whether the output tensor has
         :attr:`dim` retained or not. Default: False.
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -790,19 +790,19 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
+    dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
         Default: None that is equivalent to ``tuple(range(input.ndim))``.
-        unbiased (bool): when True, use Bessel's correction, otherwise, compute
+    unbiased (bool): when True, use Bessel's correction, otherwise, compute
         the uncorrected sample variance.
 
 Keyword args:
-        keepdim (bool, optional): whether the output tensor has
+    keepdim (bool, optional): whether the output tensor has
         :attr:`dim` retained or not. Default: False.
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -859,19 +859,19 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
+    dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
         Default: None that is equivalent to ``tuple(range(input.ndim))``.
-        unbiased (bool): when True, use Bessel's correction, otherwise, compute
+    unbiased (bool): when True, use Bessel's correction, otherwise, compute
         the uncorrected sample variance.
 
 Keyword args:
-        keepdim (bool, optional): whether the output tensor has
+    keepdim (bool, optional): whether the output tensor has
         :attr:`dim` retained or not. Default: False.
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -929,17 +929,17 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
+    dim (int or tuple of ints, optional): the dimension or dimensions to reduce.
         Default: None that is equivalent to ``tuple(range(input.ndim))``.
 
 Keyword args:
-        keepdim (bool, optional): whether the output tensor has
+    keepdim (bool, optional): whether the output tensor has
         :attr:`dim` retained or not. Default: False.
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -989,14 +989,14 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        dim (int): the dimension along which softmax is computed.
+    dim (int): the dimension along which softmax is computed.
 
 Keyword args:
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -1047,14 +1047,14 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        dim (int): the dimension along which log_softmax is computed.
+    dim (int): the dimension along which log_softmax is computed.
 
 Keyword args:
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -1105,14 +1105,14 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        dim (int): the dimension along which softmin is computed.
+    dim (int): the dimension along which softmin is computed.
 
 Keyword args:
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.
@@ -1163,17 +1163,17 @@ tensor must not be greater than of the :attr:`input` tensor.
 
 Args:
     input (Tensor): the input tensor
-        ord (int, float): the order of vector norm. Default: 2.
+    ord (int, float): the order of vector norm. Default: 2.
         See :func:`tensorplay.linalg.norm` for a list of supported norms.
-        dim (int): the dimension along which normalize is computed.
+    dim (int): the dimension along which normalize is computed.
 
 Keyword args:
-        eps (float, optional): small value to avoid division by zero. Default: 1e-12.
-        dtype (:class:`tensorplay.dtype`, optional): the desired data type
+    eps (float, optional): small value to avoid division by zero. Default: 1e-12.
+    dtype (:class:`tensorplay.dtype`, optional): the desired data type
         of returned tensor.  If specified, the input tensor is
         casted to :attr:`dtype` before the operation is
         performed. Default: None.
-        mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
+    mask (:class:`tensorplay.Tensor`, optional): the boolean tensor
         containing the binary mask of validity of input tensor
         elements.
         Default: None that is equivalent to ``tensorplay.ones(input.shape, dtype=tensorplay.bool)``.

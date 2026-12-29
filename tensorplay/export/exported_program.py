@@ -29,6 +29,19 @@ __all__ = [
 
 @dataclasses.dataclass
 class ModuleCallSignature:
+    """Calling convention recorded for a module in an exported call graph.
+
+    Attributes:
+        inputs (list[ArgumentSpec]): Flattened input argument descriptors.
+        outputs (list[ArgumentSpec]): Flattened output argument descriptors.
+        in_spec (TreeSpec | None): PyTree specification for reconstructing
+            structured ``forward`` arguments.
+        out_spec (TreeSpec | None): PyTree specification for reconstructing the
+            structured return value.
+        forward_arg_names (list[str] | None): Parameter names of the original
+            ``forward`` signature, if captured.
+    """
+
     inputs: list[ArgumentSpec]
     outputs: list[ArgumentSpec]
     in_spec: TreeSpec | None = None
@@ -36,6 +49,12 @@ class ModuleCallSignature:
     forward_arg_names: list[str] | None = None
 
     def replace_all_uses_with(self, original_node: Any, new_node: Any) -> None:
+        """Rename references to ``original_node`` with ``new_node`` across inputs and outputs.
+
+        Args:
+            original_node (Node | str): Original node or node name to replace.
+            new_node (Node | str): Replacement node or node name.
+        """
         old_name = getattr(original_node, "name", original_node)
         new_name = getattr(new_node, "name", new_node)
         for argument in (*self.inputs, *self.outputs):
@@ -45,6 +64,14 @@ class ModuleCallSignature:
 
 @dataclasses.dataclass
 class ModuleCallEntry:
+    """One entry in :attr:`ExportedProgram.module_call_graph`.
+
+    Attributes:
+        fqn (str): Fully qualified submodule path (``""`` for the root module).
+        signature (ModuleCallSignature | None): Recorded call signature for the
+            submodule, if preserved.
+    """
+
     fqn: str
     signature: ModuleCallSignature | None = None
 
@@ -70,6 +97,7 @@ class EqualityConstraint:
 
     @property
     def dim_pairs(self) -> tuple[tuple[str, int], ...]:
+        """tuple[tuple[str, int], ...]: Alias for :attr:`sites`."""
         return self.sites
 
     def __repr__(self) -> str:
@@ -203,6 +231,15 @@ class Verifier:
     dialect = "STABLE"
 
     def check(self, program: "ExportedProgram") -> None:
+        """Validate structural and signature invariants on ``program``.
+
+        Args:
+            program (ExportedProgram): Exported program instance to verify.
+
+        Raises:
+            GraphCaptureError: If placeholders, lifted state specs, or graph
+                structure violate the verifier's invariants.
+        """
         graph = program.graph
         signature = program.graph_signature
         placeholders = {node.name for node in graph.placeholders}
@@ -307,6 +344,7 @@ class ExportedProgram:
 
     @property
     def graph(self):
+        """tensorplay.graph.Graph: Underlying IR graph of :attr:`graph_module`."""
         return self.graph_module.graph
 
     @property
@@ -316,11 +354,13 @@ class ExportedProgram:
 
     @property
     def call_spec(self) -> _CallSpec:
+        """_CallSpec: Input and output PyTree specifications for user calls."""
         meta = getattr(self.graph_module, "meta", {})
         return _CallSpec(meta.get("in_spec"), meta.get("out_spec"))
 
     @property
     def constants(self) -> dict[str, Any]:
+        """dict[str, Any]: Shallow copy of lifted non-parameter, non-buffer constants."""
         constants = getattr(self.graph_module, "meta", {}).get("constants", {})
         return dict(constants)
 
@@ -365,6 +405,12 @@ class ExportedProgram:
         return self._user_output(self.graph_module(**call_kwargs))
 
     def validate(self) -> None:
+        """Lint the graph and run the configured :class:`Verifier` checks.
+
+        Raises:
+            GraphCaptureError: If the graph does not have a single output node
+                or fails verifier invariants.
+        """
         self.graph.lint()
         if len(self.graph.outputs) != 1:
             raise GraphCaptureError("exported graph must have exactly one output")
@@ -479,6 +525,7 @@ class ExportedProgram:
             yield param
 
     def named_parameters(self) -> Iterator[tuple[str, Any]]:
+        """Yield ``(name, parameter)`` pairs from the captured root module."""
         method = getattr(self.graph_module.root, "named_parameters", None)
         if callable(method):
             yield from method()
@@ -490,6 +537,7 @@ class ExportedProgram:
             yield buf
 
     def named_buffers(self) -> Iterator[tuple[str, Any]]:
+        """Yield ``(name, buffer)`` pairs from the captured root module."""
         method = getattr(self.graph_module.root, "named_buffers", None)
         if callable(method):
             yield from method()
@@ -672,6 +720,13 @@ class ExportedProgram:
         return deserialize(artifact, state_dict, constants, example_inputs)
 
     def print_readable(self) -> str:
+        """Format the generated graph code and signature summary as a readable string.
+
+        Returns:
+            str: Multi-line human-readable representation of the exported
+            program, including its generated Python forward, user inputs,
+            parameters, buffers, and dynamic shapes.
+        """
         signature = self.graph_signature
         lines = [self.graph.python_code(), ""]
         lines.append(f"user_inputs            = {list(signature.user_inputs)}")

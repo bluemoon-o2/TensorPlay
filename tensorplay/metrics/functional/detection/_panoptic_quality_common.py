@@ -148,7 +148,7 @@ def _isin(arr: Tensor, values: list) -> Tensor:
     """Check if all values of an arr are in another array. Implementation of tensorplay.isin to support pre 0.10 version.
 
     Args:
-        arr: the torch tensor to check for availabilities
+        arr: the TensorPlay tensor to check for availabilities
         values: the values to search the tensor for.
 
     Returns:

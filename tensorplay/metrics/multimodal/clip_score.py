@@ -117,7 +117,7 @@ class CLIPScore(Metric):
             strings and list of images and that the model should have a `get_image_features` and `get_text_features`
             methods.
 
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Raises:
         ModuleNotFoundError:
@@ -228,7 +228,7 @@ class CLIPScore(Metric):
             :scale: 75
 
             >>> # Example plotting a single value
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.multimodal.clip_score import CLIPScore
             >>> metric = CLIPScore(model_name_or_path="openai/clip-vit-base-patch16")
             >>> metric.update(tensorplay.randint(255, (3, 224, 224)), "a photo of a cat")
@@ -238,7 +238,7 @@ class CLIPScore(Metric):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.multimodal.clip_score import CLIPScore
             >>> metric = CLIPScore(model_name_or_path="openai/clip-vit-base-patch16")
             >>> values = [ ]

@@ -98,7 +98,7 @@ class CLIPImageQualityAssessment(Metric):
             be one of two things: either a string or a tuple of strings. If a string is provided, it must be one of the
             available prompts (see above). If tuple is provided, it must be of length 2 and the first string must be a
             positive prompt and the second string must be a negative prompt.
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     .. hint::
         If using the default `clip_iqa` model, the package `piq` must be installed. Either install with
@@ -226,7 +226,7 @@ class CLIPImageQualityAssessment(Metric):
             :scale: 75
 
             >>> # Example plotting a single value
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.multimodal.clip_iqa import CLIPImageQualityAssessment
             >>> metric = CLIPImageQualityAssessment()
             >>> metric.update(tensorplay.rand(1, 3, 224, 224))
@@ -236,7 +236,7 @@ class CLIPImageQualityAssessment(Metric):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.multimodal.clip_iqa import CLIPImageQualityAssessment
             >>> metric = CLIPImageQualityAssessment()
             >>> values = [ ]

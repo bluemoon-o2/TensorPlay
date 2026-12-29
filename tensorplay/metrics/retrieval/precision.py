@@ -55,7 +55,7 @@ class RetrievalPrecision(RetrievalMetric):
             - ``'max'``: max value is returned
             - ``'min'``: min value is returned
 
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Raises:
         ValueError:
@@ -131,7 +131,7 @@ class RetrievalPrecision(RetrievalMetric):
         .. plot::
             :scale: 75
 
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.retrieval import RetrievalPrecision
             >>> # Example plotting a single value
             >>> metric = RetrievalPrecision()
@@ -141,7 +141,7 @@ class RetrievalPrecision(RetrievalMetric):
         .. plot::
             :scale: 75
 
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.retrieval import RetrievalPrecision
             >>> # Example plotting multiple values
             >>> metric = RetrievalPrecision()

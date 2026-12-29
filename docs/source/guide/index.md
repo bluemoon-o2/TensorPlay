@@ -1,8 +1,9 @@
 # Getting Started
 
-This guide is the fastest path from "I just installed TensorPlay" to "I trained a model."
-It is organized as a small series of lessons, each short enough to read and run in one sitting.
-Every example is copy-paste runnable against an installed TensorPlay.
+This guide is the fastest path from a fresh TensorPlay install to training,
+compiling, exporting, and serving real models. Each tutorial lesson is short
+enough to read and run in one sitting, and every snippet is copy-paste
+runnable against an installed TensorPlay.
 
 ```{toctree}
 :maxdepth: 1
@@ -17,43 +18,51 @@ saveload
 lumen
 ```
 
-## The path
+## Learning path
 
-Follow the pages in order. Each one builds on the previous.
+Follow the stages in order, or jump straight to the capability you need:
 
-1. [Tensors](tensors.md) — create, inspect, index, and do math with tensors.
-2. [Datasets and DataLoaders](datasets.md) — organize data and stream it in batches.
-3. [Transforms](transforms.md) — preprocess and augment data before it reaches a model.
-4. [Models](models.md) — build a neural network with `nn.Module`.
-5. [Autograd](autograd.md) — make tensors learnable and get gradients automatically.
-6. [Training](training.md) — the loss + optimizer + loop that makes the model learn.
-7. [Save and Load](saveload.md) — keep the trained weights and checkpoints.
+| Stage | Focus | Where to go |
+| --- | --- | --- |
+| **1. Zero-to-First-Success** | Install verification, tensor creation, indexing, broadcasting, datasets, and transforms | [Install & smoke test](#install-and-check-it-works) → [Tensors](tensors.md) → [Datasets & DataLoaders](datasets.md) → [Transforms](transforms.md) |
+| **2. Models, Autograd & Training** | Build `nn.Module` architectures, inspect gradients, run training loops, checkpoint `.mega` weights, and probe internals | [Models](models.md) → [Autograd](autograd.md) → [Training](training.md) → [Save & Load](saveload.md) → [Interpretability with lumen](lumen.md) |
+| **3. Compilation (`tp.compile` & Stax Gen-3)** | Accelerate models with PEP 523 frame evaluation, multi-subgraph graph breaks, dynamic shapes, and cooperative megakernels | {doc}`../compiler` → {doc}`../stax` → {doc}`../graph` |
+| **4. Export & In-Process Serving** | Capture standalone `ExportedProgram`s, package zero-pickle `.play v2` archives, and serve compiled graphs with `GraphRuntime` | {doc}`../export` → {doc}`../serve` → {doc}`../vision` |
+| **5. Multi-Accelerator & Distributed Scale** | Write device-agnostic code with `tp.accelerator`, scale across GPUs with DDP/FSDP/DTensor, or port a `PrivateUse1` backend | {doc}`../accelerator` → {doc}`../cuda` → {doc}`../distributed` → {doc}`../notes/backends` |
 
-After those seven lessons you can train, evaluate, and persist a real model.
+## Core lessons in order
 
-## What TensorPlay is
+1. [Tensors](tensors.md) — create, inspect, index, reshape, and run vectorized math.
+2. [Datasets and DataLoaders](datasets.md) — structure datasets, samplers, collation, and batched loading.
+3. [Transforms](transforms.md) — preprocess and augment inputs with `tensorplay.vision.transforms`.
+4. [Models](models.md) — compose parameterized neural networks with `tensorplay.nn.Module`.
+5. [Autograd](autograd.md) — track computation graphs, compute gradients, and disable tracking for inference.
+6. [Training](training.md) — wire model, loss, optimizer, learning-rate schedule, and evaluation together.
+7. [Save and Load](saveload.md) — persist `state_dict` weights and training checkpoints in `.mega` files.
+8. [Interpretability with lumen](lumen.md) — run feature attribution, TCAV, logit lens, sparse autoencoders, and feature circuits natively.
 
-TensorPlay is a tensor library for deep learning. It gives you three things you will use on
-every line of code:
+## What TensorPlay gives you
 
-- **Tensors** — multi-dimensional arrays that carry a device, a data type, and support
-  efficient vectorized math (`tensorplay.Tensor`).
-- **Automatic differentiation** — every operation records itself into a graph, so for any
-  scalar loss you can call `loss.backward()` and get the gradient of that loss with respect
-  to every tensor that was involved (`tensorplay.autograd`).
-- **A neural-network toolkit** — layers and models expressed as `tensorplay.nn.Module`,
-  optimizers such as `SGD` and `Adam` (`tensorplay.optim`), vision transforms
-  (`tensorplay.vision.transforms`), and data helpers such as `DataLoader` and
-  `TensorDataset` (`tensorplay.utils.data`).
+TensorPlay is a full-stack tensor library and compiler for deep learning:
 
-A defining design choice: the engine is explicit and readable. The graph that `backward()`
-walks is real code you can step through, which makes TensorPlay a good place to *learn* how
-the machinery works, not just to use it.
+- **Tensors & device-agnostic execution** — multi-dimensional arrays carrying a
+  device and dtype (`tensorplay.Tensor`), backed by a unified accelerator
+  surface (`tensorplay.accelerator`) across CPU, CUDA, ROCm, MetaX, CoreX,
+  MPS, Vulkan, and `PrivateUse1` plugins.
+- **Explicit, readable automatic differentiation** — every differentiable op
+  records into an explicit DAG so calling `loss.backward()` populates `.grad`
+  tensors (`tensorplay.autograd`) with first- and higher-order derivatives.
+- **Neural networks, compilation & deployment** — `tensorplay.nn.Module`,
+  optimizers (`tensorplay.optim`), data utilities (`tensorplay.utils.data`),
+  `tp.compile` / Stax Gen-3 (`tensorplay.compiler`, `tensorplay.stax`),
+  zero-pickle `.play v2` export (`tensorplay.export`), and in-process compiled
+  serving (`tensorplay.serve`).
 
 ## Install and check it works
 
-You can install the latest release, or build from source. See the [README](https://github.com/bluemoon-o2/TensorPlay/blob/main/README.md)
-for the full install options including GPU variants. Once installed, run this smoke test:
+Install the latest release or build from source — see the
+[README](https://github.com/bluemoon-o2/TensorPlay/blob/main/README.md) for
+platform and GPU build options. Once installed, run this smoke test:
 
 ```python
 import tensorplay as tp
@@ -62,15 +71,19 @@ x = tp.tensor([1.0, 2.0, 3.0], requires_grad=True)
 y = (x * x).sum()
 y.backward()
 print(x.grad)  # tensor([2., 4., 6.])
+
+# Optional: check for an active accelerator without hardcoding a vendor
+dev = tp.accelerator.current_accelerator(check_available=True)
+print("active accelerator:", dev)  # e.g. device(type='cuda') or None on CPU-only builds
 ```
 
-If that prints `2 4 6` as a gradient, your installation is working.
+If `x.grad` prints `tensor([2., 4., 6.])`, your installation is working.
 
 ## Where to go next
 
-- **API reference** — every function and class, grouped by area. Start at
-  [tensorplay](../tensorplay.md) for the core tensor API, then [nn](../nn.md) for layers and
-  losses, and [optim](../optim.md) for optimizers.
-- **Deep-dive notes** — the [notes](../notes/index.md) section explains the concepts behind
-  the code: how autograd builds its graph, broadcasting rules, serialization, randomness,
-  and more.
+- **API Reference** — start at {doc}`../tensorplay` for the core tensor API,
+  {doc}`../nn` for layers and losses, {doc}`../optim` for optimizers,
+  {doc}`../compiler` for `tp.compile`, and {doc}`../serve` for `GraphRuntime`.
+- **Developer Notes** — read {doc}`../notes/index` for architectural deep dives
+  into autograd mechanics, broadcasting rules, numerical accuracy,
+  reproducibility, `.mega` serialization, and extending TensorPlay.

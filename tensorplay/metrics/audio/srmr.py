@@ -152,7 +152,7 @@ class SpeechReverberationModulationEnergyRatio(Metric):
             :scale: 75
 
             >>> # Example plotting a single value
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.audio import SpeechReverberationModulationEnergyRatio
             >>> metric = SpeechReverberationModulationEnergyRatio(8000)
             >>> metric.update(tensorplay.rand(8000))
@@ -162,7 +162,7 @@ class SpeechReverberationModulationEnergyRatio(Metric):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.audio import SpeechReverberationModulationEnergyRatio
             >>> metric = SpeechReverberationModulationEnergyRatio(8000)
             >>> values = [ ]

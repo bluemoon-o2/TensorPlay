@@ -137,7 +137,9 @@ REGISTER_PRIVATEUSE1_HOOKS(&hooks);
 A named backend with hooks becomes the process's accelerator, ahead of any
 in-tree one. `tp.accelerator.current_accelerator()`, `device_count()`,
 `set_device_index()`, `device_index(...)` and `synchronize()` then answer
-for it.
+for it. Backends that support capture/replay graphs can also register with
+`tp.accelerator.register_graph_backend(...)`; see
+[tensorplay.accelerator](../accelerator.md).
 
 ## Profiling
 

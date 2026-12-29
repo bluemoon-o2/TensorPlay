@@ -80,6 +80,12 @@ class DynamicBatcher:
         self.requests_served = 0
 
     def start(self) -> "DynamicBatcher":
+        """Start the background batch-coalescing worker thread if not already running.
+
+        Returns:
+            DynamicBatcher: ``self`` for convenient chaining or context-manager
+            use.
+        """
         with self._cond:
             if self._running:
                 return self
@@ -91,6 +97,12 @@ class DynamicBatcher:
         return self
 
     def stop(self, *, wait: bool = True) -> None:
+        """Signal the background batcher worker thread to stop.
+
+        Args:
+            wait (bool, optional): If ``True``, join the worker thread (up to
+                5 seconds) until queued work drains. Defaults to ``True``.
+        """
         with self._cond:
             self._running = False
             self._cond.notify_all()
@@ -106,7 +118,21 @@ class DynamicBatcher:
         self.stop(wait=True)
 
     def submit(self, tensor: Tensor) -> concurrent.futures.Future[Any]:
-        """Enqueue ``tensor`` (shape ``[B_i, ...]``) and return a result future."""
+        """Enqueue a request tensor for asynchronous coalesced execution.
+
+        Lazily starts the worker thread on first submission.
+
+        Args:
+            tensor (Tensor): Input tensor with leading batch dimension
+                (shape ``[B_i, ...]``, ``ndim >= 1``).
+
+        Returns:
+            concurrent.futures.Future[Any]: Future resolved with the caller's
+            slice of the batched ``run_fn`` output.
+
+        Raises:
+            ValueError: If ``tensor`` is 0-D (lacks a batch dimension).
+        """
         sig = _shape_signature(tensor)
         fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
         req = BatchRequest(
@@ -124,7 +150,22 @@ class DynamicBatcher:
         return fut
 
     def run_batch(self, tensors: Sequence[Tensor]) -> list[Any]:
-        """Synchronously coalesce and execute a list of tensors."""
+        """Synchronously coalesce and execute a sequence of request tensors.
+
+        Groups tensors with matching trailing shape, dtype, and device into
+        chunks up to ``max_batch_size``, invokes ``run_fn`` once per chunk, and
+        returns per-request outputs in the original input order.
+
+        Args:
+            tensors (Sequence[Tensor]): Sequence of tensors with leading batch
+                dimensions (``ndim >= 1``).
+
+        Returns:
+            list[Any]: Outputs corresponding 1-to-1 with ``tensors``.
+
+        Raises:
+            ValueError: If any tensor in ``tensors`` is 0-D.
+        """
         if not tensors:
             return []
         # Group by shape signature while preserving input order.

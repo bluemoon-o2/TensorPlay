@@ -151,7 +151,7 @@ class DeepNoiseSuppressionMeanOpinionScore(Metric):
             :scale: 75
 
             >>> # Example plotting a single value
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.audio import DeepNoiseSuppressionMeanOpinionScore
             >>> metric = DeepNoiseSuppressionMeanOpinionScore(8000, False)
             >>> metric.update(tensorplay.rand(8000))
@@ -161,7 +161,7 @@ class DeepNoiseSuppressionMeanOpinionScore(Metric):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.audio import DeepNoiseSuppressionMeanOpinionScore
             >>> metric = DeepNoiseSuppressionMeanOpinionScore(8000, False)
             >>> values = [ ]

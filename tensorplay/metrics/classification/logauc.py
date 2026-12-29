@@ -66,7 +66,7 @@ class BinaryLogAUC(BinaryROC):
             Specifies a target value that is ignored and does not contribute to the metric calculation
         validate_args: bool indicating if input arguments and tensors should be validated for correctness.
             Set to ``False`` for faster computations.
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Example:
         >>> from tensorplay import tensor
@@ -124,7 +124,7 @@ class BinaryLogAUC(BinaryROC):
             :scale: 75
 
             >>> # Example plotting a single
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.classification import BinaryLogAUC
             >>> metric = BinaryLogAUC()
             >>> metric.update(tensorplay.rand(20,), tensorplay.randint(2, (20,)))
@@ -134,7 +134,7 @@ class BinaryLogAUC(BinaryROC):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.classification import BinaryLogAUC
             >>> metric = BinaryLogAUC()
             >>> values = [ ]
@@ -199,7 +199,7 @@ class MulticlassLogAUC(MulticlassROC):
 
         validate_args: bool indicating if input arguments and tensors should be validated for correctness.
             Set to ``False`` for faster computations.
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Example:
         >>> from tensorplay import tensor
@@ -274,7 +274,7 @@ class MulticlassLogAUC(MulticlassROC):
             :scale: 75
 
             >>> # Example plotting a single
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.classification import MulticlassLogAUC
             >>> metric = MulticlassLogAUC(num_classes=3)
             >>> metric.update(tensorplay.randn(20, 3), tensorplay.randint(3,(20,)))
@@ -284,7 +284,7 @@ class MulticlassLogAUC(MulticlassROC):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.classification import MulticlassLogAUC
             >>> metric = MulticlassLogAUC(num_classes=3)
             >>> values = [ ]
@@ -347,7 +347,7 @@ class MultilabelLogAUC(MultilabelROC):
 
         validate_args: bool indicating if input arguments and tensors should be validated for correctness.
             Set to ``False`` for faster computations.
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Example:
         >>> from tensorplay import tensor
@@ -424,7 +424,7 @@ class MultilabelLogAUC(MultilabelROC):
             :scale: 75
 
             >>> # Example plotting a single
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.classification import MultilabelLogAUC
             >>> metric = MultilabelLogAUC(num_labels=3)
             >>> metric.update(tensorplay.rand(20,3), tensorplay.randint(2, (20,3)))
@@ -434,7 +434,7 @@ class MultilabelLogAUC(MultilabelROC):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.classification import MultilabelLogAUC
             >>> metric = MultilabelLogAUC(num_labels=3)
             >>> values = [ ]

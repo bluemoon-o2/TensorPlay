@@ -42,7 +42,7 @@ def lip_vertex_error(
             If ``mouth_map`` is empty or contains invalid indices
 
     Example:
-        >>> import torch
+        >>> import tensorplay
         >>> from tensorplay.metrics.functional.multimodal import lip_vertex_error
         >>> vertices_pred = tensorplay.randn(10, 100, 3, generator=tensorplay.manual_seed(42))
         >>> vertices_gt = tensorplay.randn(10, 100, 3, generator=tensorplay.manual_seed(43))

@@ -66,7 +66,7 @@ class SQuAD(Metric):
         and Exact match score (key: "exact_match") for the batch.
 
     Args:
-        kwargs: Additional keyword arguments, see :ref:`Metric kwargs` for more info.
+        kwargs: Additional keyword arguments, passed through to :class:`~tensorplay.metrics.Metric`.
 
     Example:
         >>> from tensorplay.metrics.text import SQuAD

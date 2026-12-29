@@ -47,7 +47,7 @@ class NonIntrusiveSpeechQualityAssessment(Metric):
             If ``librosa`` or ``requests`` are not installed
 
     Example:
-        >>> import torch
+        >>> import tensorplay
         >>> from tensorplay.metrics.audio import NonIntrusiveSpeechQualityAssessment
         >>> _ = tensorplay.manual_seed(42)
         >>> preds = tensorplay.randn(16000)
@@ -119,7 +119,7 @@ class NonIntrusiveSpeechQualityAssessment(Metric):
             :scale: 75
 
             >>> # Example plotting a single value
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.audio import NonIntrusiveSpeechQualityAssessment
             >>> metric = NonIntrusiveSpeechQualityAssessment(16000)
             >>> metric.update(tensorplay.randn(16000))
@@ -129,7 +129,7 @@ class NonIntrusiveSpeechQualityAssessment(Metric):
             :scale: 75
 
             >>> # Example plotting multiple values
-            >>> import torch
+            >>> import tensorplay
             >>> from tensorplay.metrics.audio import NonIntrusiveSpeechQualityAssessment
             >>> metric = NonIntrusiveSpeechQualityAssessment(16000)
             >>> values = []
