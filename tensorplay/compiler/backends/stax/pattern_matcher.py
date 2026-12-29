@@ -445,12 +445,12 @@ class Match:
                     ),
                     _materialize_recorded_meta,
                 )
-                fake_mode = detect_fake_mode(example_vals)
-                if fake_mode is not None:
+                detected_fake_mode = detect_fake_mode(example_vals)
+                if detected_fake_mode is not None:
 
                     def _convert_to_fake_mode(it):
-                        if is_fake_tensor(it) and fake_mode is not None:
-                            return fake_mode.from_tensor(it)
+                        if is_fake_tensor(it) and detected_fake_mode is not None:
+                            return detected_fake_mode.from_tensor(it)
                         return it
 
                     example_vals = map_aggregate(
@@ -3014,9 +3014,22 @@ def fwd_only(
     # proxy modes and the node metadata are put back around the trace rather than left
     # to whatever the caller happened to have set.
     # TODO - look into using aot autograd, asserting no mutating ops here
+    detected_fake_mode = detect_fake_mode(args)
+    has_fake = detected_fake_mode is not None or any(
+        isinstance(x, tp.Tensor) and is_fake_tensor(x)
+        for x in pytree.tree_leaves(args)
+    )
+    if has_fake:
+        reenter_fake = FakeTensorMode()
+        if getattr(detected_fake_mode, "shape_env", None) is not None:
+            reenter_fake.shape_env = detected_fake_mode.shape_env
+        fake_ctx: Any = reenter_fake
+    else:
+        fake_ctx = contextlib.nullcontext()
     with (
         disable_proxy_modes_tracing(),
         preserve_node_meta(),
+        fake_ctx,
     ):
         gm = make_graph(fn, get_decomp_fn(), tracing_mode="real")(*args)
 

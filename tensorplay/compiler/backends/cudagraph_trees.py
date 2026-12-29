@@ -191,6 +191,7 @@ class GraphNode:
         "binding_settled",
         "bound_pos_tuple",
         "bound_ptr_tuple",
+        "pool_handle",
     )
 
     def __init__(
@@ -256,6 +257,7 @@ class GraphNode:
         # order, so a replay can read the address it already collected by
         # position instead of asking the tensor again.
         self.all_tensor_inputs = len(tensor_positions) == len(static_inputs)
+        self.pool_handle: Optional[int] = None
 
     def path(self) -> tuple[tuple, ...]:
         """The signatures from the root down to this node."""
@@ -375,12 +377,32 @@ class CUDAGraphTreeManager:
         return self._capture_stream
 
     def _pool(self) -> int:
-        """The one pool every recording of this manager captures into."""
+        """Default pool handle for this manager."""
 
         if self._pool_handle is None:
             handle = getattr(self.native, "graph_pool_handle", None)
             self._pool_handle = int(handle()) if handle is not None else 0
         return self._pool_handle
+
+    def _node_pool(self, prev_pool: Optional[int] = None) -> int:
+        """Allocator pool handle for one recorded graph node.
+
+        When every output is copied out on replay (``self._copy_outputs is
+        None``), nodes can safely share the manager's single pool. When live
+        outputs remain in pool storage across interleaved calls (e.g. saved
+        forward activations with ``copy_outputs=()``), temporary intermediates
+        freed during one capture could otherwise be handed out as another live
+        node's static outputs and overwritten on replay; giving each distinct
+        node its own pool handle (reused on in-place replacement) keeps live
+        outputs isolated.
+        """
+
+        if self._copy_outputs is None:
+            return self._pool()
+        if prev_pool is not None:
+            return prev_pool
+        handle = getattr(self.native, "graph_pool_handle", None)
+        return int(handle()) if handle is not None else 0
 
     def _next_tick(self) -> int:
         self._tick += 1
@@ -411,6 +433,7 @@ class CUDAGraphTreeManager:
         children: dict[Any, GraphNode] = {}
         prev_layout_bound: frozenset[int] = frozenset()
         prev_structure: tuple = ("unsupported",)
+        prev_pool: Optional[int] = None
         if existing is not None:
             if existing.signature != signature:
                 raise CudaGraphError(
@@ -432,6 +455,7 @@ class CUDAGraphTreeManager:
             children = dict(existing.children)
             prev_layout_bound = existing.layout_bound
             prev_structure = existing.warmup_structure
+            prev_pool = existing.pool_handle
             self._nodes.pop(key, None)
             if self._last is existing:
                 self._last = None
@@ -508,6 +532,7 @@ class CUDAGraphTreeManager:
         tensor_positions = tuple(
             index for index, arg in enumerate(sample_args) if _looks_tensor(arg)
         )
+        node_pool = self._node_pool(prev_pool)
         graph = self._new_graph()
         structure: tuple = prev_structure if is_replace else ("unsupported",)
         try:
@@ -523,7 +548,7 @@ class CUDAGraphTreeManager:
                     structure = _output_structure(warmup_output)
                     del warmup_output
                 self.capturing = key
-                graph.capture_begin(self._pool())
+                graph.capture_begin(node_pool)
                 restore_stream = _pin_launch_stream_to_capture()
                 try:
                     try:
@@ -565,7 +590,7 @@ class CUDAGraphTreeManager:
                             capture_stream.synchronize()
                             tensorplay.cuda.empty_cache()
                         self.capturing = key
-                        graph.capture_begin(self._pool(), "global", capture_stream._stream)
+                        graph.capture_begin(node_pool, "global", capture_stream._stream)
                         try:
                             outputs = fn(*static_inputs)
                         except BaseException:
@@ -599,6 +624,7 @@ class CUDAGraphTreeManager:
             layout_bound=frozenset(layout_bound),
             fn=fn,
         )
+        node.pool_handle = node_pool
         node.children = children
         for child in children.values():
             child.parent = node

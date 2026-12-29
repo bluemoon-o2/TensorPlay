@@ -673,7 +673,7 @@ def compile(
     #: The entry the native certificate was last installed on, the places it
     #: names, and the ambient mode it was taken under.  Held so the install
     #: (a pass over every site) only happens when one of them moved.
-    bound_certificate: tuple[Any, ...] | None = None
+    bound_certificates: dict[int, tuple[Any, Any, bool]] = {}
 
     def _guard_component(
         args_: tuple[Any, ...],
@@ -713,7 +713,6 @@ def compile(
         artifact captured under a different mode or module hierarchy.
         """
 
-        nonlocal bound_certificate
         bound_grad_state = _grad_state_component()
 
         def _declare_metadata_reuse() -> None:
@@ -740,24 +739,28 @@ def compile(
                 # anyway would replay a recording whose state may have moved,
                 # so the caller keeps the path that reads that state itself.
                 dispatcher.tpx_set_fast(None, nargs)
-                bound_certificate = None
+                bound_certificates.clear()
                 return
             # The certificate attaches to the bound entry, so the entry is
             # bound first; a slow call re-enters here and rebinds.
             dispatcher.tpx_set_fast(fast, nargs)
             _declare_metadata_reuse()
             grad_enabled = bound_grad_state[0]
+            cert_key = id(fast)
+            cert = bound_certificates.get(cert_key)
             if (
-                bound_certificate is None
-                or bound_certificate[0] is not fast
-                or bound_certificate[1] is not plan
-                or bound_certificate[2] != grad_enabled
+                cert is None
+                or cert[0] is not fast
+                or cert[1] is not plan
+                or cert[2] != grad_enabled
             ):
                 # Installing the certificate is a pass over every site it
                 # names, so it is only redone when the entry, the places or
                 # the mode it certifies are no longer the bound ones.
                 dispatcher.tpx_set_state_plan(plan, grad_enabled)
-                bound_certificate = (fast, plan, grad_enabled)
+                if len(bound_certificates) >= 32:
+                    bound_certificates.clear()
+                bound_certificates[cert_key] = (fast, plan, grad_enabled)
             return
 
         dispatcher.tpx_set_fast(fast, nargs)
@@ -3104,7 +3107,19 @@ def _tensor_values_equal(current: Any, snapshot: Any) -> bool | None:
     return None
 
 
-def _snapshot_preserved_tensor(tensor: Any) -> tuple[Any, Any, Any, int] | None:
+def _safe_tensor_version(tensor: Any) -> int | None:
+    """Return a tensor's version counter, or ``None`` for inference tensors."""
+
+    is_inf = getattr(tensor, "is_inference", None)
+    if callable(is_inf) and is_inf():
+        return None
+    try:
+        return int(tensor._version)
+    except (RuntimeError, AttributeError):
+        return None
+
+
+def _snapshot_preserved_tensor(tensor: Any) -> tuple[Any, Any, Any, int | None] | None:
     """Capture a dense strided tensor's value and version before capture."""
 
     import tensorplay
@@ -3124,10 +3139,10 @@ def _snapshot_preserved_tensor(tensor: Any) -> tuple[Any, Any, Any, int] | None:
         cloned = target.clone()
     except (NotImplementedError, RuntimeError):
         return None
-    return (tensor, target, cloned, int(tensor._version))
+    return (tensor, target, cloned, _safe_tensor_version(tensor))
 
 
-def _restore_preserved_tensors(saved: list[tuple[Any, Any, Any, int]]) -> None:
+def _restore_preserved_tensors(saved: list[tuple[Any, Any, Any, int | None]]) -> None:
     """Restore only tensors that were actually mutated during capture.
 
     Avoiding unnecessary ``copy_`` calls prevents bumping autograd ``_version``
@@ -3138,9 +3153,11 @@ def _restore_preserved_tensors(saved: list[tuple[Any, Any, Any, int]]) -> None:
     for original, target, snapshot, before_version in saved:
         if tuple(target.shape) != tuple(snapshot.shape):
             continue
-        if int(original._version) != before_version:
-            target.copy_(snapshot)
-            continue
+        if before_version is not None:
+            after_version = _safe_tensor_version(original)
+            if after_version is not None and after_version != before_version:
+                target.copy_(snapshot)
+                continue
         equal = _tensor_values_equal(target, snapshot)
         if equal is False:
             target.copy_(snapshot)

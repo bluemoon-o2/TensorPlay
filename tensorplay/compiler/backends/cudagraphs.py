@@ -118,6 +118,18 @@ def _clone_if_tensor(value: Any) -> Any:
     return value.clone() if _looks_tensor(value) else value
 
 
+def _safe_tensor_version(value: Any) -> Any:
+    """Return a tensor's version counter, or ``None`` if untracked."""
+
+    is_inf = getattr(value, "is_inference", None)
+    if callable(is_inf) and is_inf():
+        return None
+    try:
+        return getattr(value, "_version", None)
+    except RuntimeError:
+        return None
+
+
 def _clone_output_values(values: Sequence[Any]) -> list[Any]:
     """Fresh tensors holding the values of one recorded run's results.
 
@@ -1667,7 +1679,7 @@ class CudagraphCompiledCallable:
                 return self._all_tensor_args
             mutated = self._mutated
             versions = tuple(
-                None if index in mutated else getattr(value, "_version", None)
+                None if index in mutated else _safe_tensor_version(value)
                 for index, value in enumerate(args)
             )
             if memo[1] == versions:
@@ -1684,7 +1696,7 @@ class CudagraphCompiledCallable:
             versions = None
         else:
             versions = tuple(
-                None if index in mutated else getattr(value, "_version", None)
+                None if index in mutated else _safe_tensor_version(value)
                 for index, value in enumerate(args)
             )
         self._layout_memo = (ids, versions)
@@ -1720,7 +1732,7 @@ class CudagraphCompiledCallable:
         # tensors, and whether any of them carries a version counter.  The memo
         # that reads both is only consulted for these very arguments.
         self._all_tensor_args = all(_looks_tensor(value) for value in args)
-        self._versioned_args = any(hasattr(value, "_version") for value in args)
+        self._versioned_args = any(_safe_tensor_version(value) is not None for value in args)
         # Remembered for the C trampoline, which replays without passing
         # through ``__call__`` again: it needs the same autograd guard.
         self._needs_eager_when_grad = (

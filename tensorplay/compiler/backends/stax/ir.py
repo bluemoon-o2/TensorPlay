@@ -6854,7 +6854,9 @@ class ExternKernel(InputsKernel):
         return key, anchor
 
     @classmethod
-    def _shared_layout_copy(cls, x: "IRNode", *, layout_key) -> "TensorBox":
+    def _shared_layout_copy(
+        cls, x: "IRNode", *, layout_key, freeze_contiguous: bool = True
+    ) -> "TensorBox":
         """A copy made once per (value, arrangement) instead of once per ask.
 
         The conversions that arrange a value for a caller only read it, so
@@ -6879,6 +6881,14 @@ class ExternKernel(InputsKernel):
         if struct_res is not None:
             struct_key, struct_anchor = struct_res
             target_size = list(x.get_size())
+            if not freeze_contiguous:
+                # Non-contiguous stride requests (such as NHWC or explicit
+                # exact strides) freeze the copy to a caller-chosen layout
+                # afterwards, so only identical shapes may share one buffer.
+                struct_key = (
+                    struct_key,
+                    tuple(str(s) for s in target_size),
+                )
             hit = cache.get(struct_key)
             if hit is not None and hit[0] is struct_anchor:
                 cached_out = hit[1]
@@ -6888,7 +6898,7 @@ class ExternKernel(InputsKernel):
                     for a, b in zip(cached_size, target_size)
                 ):
                     return cached_out
-                if V.graph.sizevars.statically_known_equals(
+                if freeze_contiguous and V.graph.sizevars.statically_known_equals(
                     sympy_product(cached_size), sympy_product(target_size)
                 ):
                     buf = cached_out
@@ -6909,9 +6919,10 @@ class ExternKernel(InputsKernel):
                             ),
                         )
             out = cls.copy_input(x)
-            # Freeze to contiguous strides so subsequent reshapes sharing this
-            # buffer via ReinterpretView always observe row-major layout.
-            out.freeze_layout()
+            if freeze_contiguous:
+                # Freeze to contiguous strides so subsequent reshapes sharing
+                # this buffer via ReinterpretView always observe row-major layout.
+                out.freeze_layout()
             cache[struct_key] = (struct_anchor, out)
             return out
 
@@ -7603,6 +7614,7 @@ class ExternKernel(InputsKernel):
                 bool(allow_padding),
                 tuple(expanded_dims) if expanded_dims is not None else None,
             ),
+            freeze_contiguous=False,
         )
         if isinstance(x, TensorBox) and isinstance(x.data, ExpandView):
             x = TensorBox(x.data.create_with_same_size(x.data.get_size()))
@@ -7620,16 +7632,33 @@ class ExternKernel(InputsKernel):
 
         # A copy an earlier caller asked for under the same arrangement is
         # handed out again, and that caller already fixed its strides.
-        if not expanded_dims and is_storage_and_layout(x):
+        if is_storage_and_layout(x):
             layout = x.get_layout()
-            if isinstance(layout, FixedLayout) and (
-                (order is not None and layout.is_stride_ordered(order))
-                or (
-                    exact_strides is not None
-                    and significant_strides_equal(exact_strides, layout.stride, x.get_size())
+            if isinstance(layout, FixedLayout):
+                padded_req = (
+                    list(Layout._pad_strides(exact_strides, x.get_size(), x.get_dtype()))
+                    if (allow_padding and exact_strides is not None)
+                    else None
                 )
-            ):
-                return x
+                if (
+                    (order is not None and layout.is_stride_ordered(order))
+                    or (
+                        exact_strides is not None
+                        and significant_strides_equal(
+                            exact_strides, layout.stride, x.get_size()
+                        )
+                    )
+                    or (
+                        padded_req is not None
+                        and significant_strides_equal(
+                            padded_req, layout.stride, x.get_size()
+                        )
+                    )
+                ):
+                    return x
+                # A cached buffer whose fixed layout does not match cannot be
+                # refrozen in place; fall back to a fresh flexible copy.
+                x = cls.copy_input(x)
 
         # What is copied is a value laid out the way the caller assumed, which
         # is what arranging the strides comes down to.
