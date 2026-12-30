@@ -33,7 +33,7 @@ try:
     import tilelang.language as T  # type: ignore[import-not-found]
 
     HAS_TILELANG = True
-except Exception:
+except (ImportError, OSError):
     tilelang = None
     T = None
     HAS_TILELANG = False
@@ -44,7 +44,7 @@ try:
     import cutlass.cute.runtime as cute_rt  # type: ignore[import-not-found]
 
     HAS_CUTEDSL = True
-except Exception:
+except (ImportError, OSError):
     cutlass = None
     cute = None
     cute_rt = None
@@ -326,7 +326,7 @@ def select_analytical_tile_config(spec: TileKernelSpec) -> TileConfig:
     if target is None:
         try:
             target = detect_active_target(spec.device_type)
-        except Exception:
+        except (KeyError, ValueError, RuntimeError, AttributeError):
             target = detect_active_target("cpu")
 
     topo = target.topology
@@ -336,6 +336,10 @@ def select_analytical_tile_config(spec: TileKernelSpec) -> TileConfig:
     m, n, k = max(1, int(spec.m)), max(1, int(spec.n)), max(1, int(spec.k))
 
     # 64-lane / 64 KB LDS targets (Hygon DCU / AMD ROCm) cap pipeline stages <= 2.
+    is_mps = backend_kind in ("mps", "metal") or str(spec.device_type).lower() in (
+        "mps",
+        "metal",
+    )
     is_hip_or_dcu = (
         backend_kind in ("rocm", "dcu")
         or int(topo.warp_size) == 64
@@ -345,7 +349,17 @@ def select_analytical_tile_config(spec: TileKernelSpec) -> TileConfig:
             or getattr(tp.version, "dcu_arch", None)
         )
     )
-    if is_hip_or_dcu:
+    if is_mps:
+        # Apple Silicon: 32-lane SIMD group, 32 KB threadgroup memory cap.
+        # M5 (Apple10 / Metal 4 MPP) prefers 64x64x32 on prefill; M1-M4 use 32x32x32.
+        is_apple10 = str(topo.arch).lower() == "apple10"
+        if m <= 16:
+            bm, bn, bk, nw, ns = 16, 64, 32, 4, 1
+        elif is_apple10 and m >= 64 and n >= 64:
+            bm, bn, bk, nw, ns = 64, 64, 32, 4, 2
+        else:
+            bm, bn, bk, nw, ns = 32, 32, 32, 4, 2
+    elif is_hip_or_dcu:
         bm = 32 if m <= 64 else 64
         bn = 64 if (n <= 2048 or m <= 256) else 128
         bk = 32
@@ -504,7 +518,7 @@ class MegaOpTileProvider(TileProvider):
 
     name = "mega_op"
     priority = 10
-    supported_ops = ("swiglu_gemm", "bf16_gemm", "silu_and_mul")
+    supported_ops = ("swiglu_gemm", "bf16_gemm", "silu_and_mul", "rms_norm")
 
     def is_available(self, spec: TileKernelSpec) -> bool:
         return spec.op_name in self.supported_ops
@@ -515,32 +529,38 @@ class MegaOpTileProvider(TileProvider):
         out = kwargs.get("out")
         if spec.op_name == "swiglu_gemm":
             x, w_gu = args[0], args[1]
-            bias = kwargs.get("bias")
-            gu = F.linear(x, w_gu, bias)
-            mega_ops = getattr(getattr(tp, "ops", None), "mega", None)
-            if mega_ops is not None and hasattr(mega_ops, "swiglu"):
-                res = mega_ops.swiglu(gu)
-            else:
-                inter = int(gu.shape[-1]) // 2
-                g, u = gu[..., :inter], gu[..., inter:]
-                res = (g * g.sigmoid()) * u
+            gu = F.linear(x, w_gu, kwargs.get("bias"))
+            res = tp.ops.mega.swiglu(gu)
             if out is not None:
                 out.copy_(res)
                 return out
             return res
         if spec.op_name == "bf16_gemm":
-            res = F.linear(args[0], args[1])
+            bias = kwargs.get("bias")
+            if (
+                out is not None
+                and bias is None
+                and args[0].dim() == 2
+                and args[1].dim() == 2
+            ):
+                return tp.matmul(args[0], args[1].transpose(0, 1), out=out)
+            res = F.linear(args[0], args[1], bias)
             if out is not None:
                 out.copy_(res)
                 return out
             return res
         if spec.op_name == "silu_and_mul":
             gate, up = args[0], args[1]
-            mega_ops = getattr(getattr(tp, "ops", None), "mega", None)
-            if mega_ops is not None and hasattr(mega_ops, "swiglu"):
-                res = mega_ops.swiglu(gate, up)
-            else:
-                res = (gate * gate.sigmoid()) * up
+            res = tp.ops.mega.swiglu(gate, up)
+            if out is not None:
+                out.copy_(res)
+                return out
+            return res
+        if spec.op_name == "rms_norm":
+            x = args[0]
+            weight = args[1] if len(args) > 1 else kwargs.get("weight")
+            eps = float(kwargs.get("eps", 1e-6))
+            res = tp.ops.mega.rms_norm(x, weight=weight, eps=eps)
             if out is not None:
                 out.copy_(res)
                 return out

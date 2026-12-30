@@ -1233,6 +1233,173 @@ def _builtin_target_specs() -> dict[str, TargetSpec]:
             capabilities=BackendCapabilitySpec(static_cpp_microkernel=True),
             notes="Bare-metal embedded RISC-V MCU.",
         ),
+        # --- Apple Silicon (Metal 3.2 / Metal 4.0 Unified Memory GPUs) ---
+        TargetSpec(
+            topology=DeviceTopology(
+                profile_id="apple-m1",
+                target_name="apple-m1",
+                vendor="apple",
+                backend_kind="mps",
+                arch="apple7",
+                warp_size=32,
+                binary_ext="metallib",
+                sm_count=8,
+                l2_cache_bytes=12 * 1024 * 1024,
+                shared_memory_per_sm_bytes=32 * 1024,
+                max_warps_per_sm=32,
+                max_threads_per_sm=1024,
+                max_blocks_per_sm=16,
+                registers_per_sm=65536,
+                dram_bandwidth_gbps=68.25,
+                clock_mhz=1278.0,
+                tensor_core_mac_per_sm_cycle=256,
+            ),
+            capabilities=BackendCapabilitySpec(
+                smem_alloc=True,
+                explicit_layout=True,
+            ),
+            sdk_env_vars=("DEVELOPER_DIR",),
+            notes="Apple M1 (Apple7, Metal 3.2, simdgroup_matrix, unified memory).",
+        ),
+        TargetSpec(
+            topology=DeviceTopology(
+                profile_id="apple-m2",
+                target_name="apple-m2",
+                vendor="apple",
+                backend_kind="mps",
+                arch="apple8",
+                warp_size=32,
+                binary_ext="metallib",
+                sm_count=10,
+                l2_cache_bytes=16 * 1024 * 1024,
+                shared_memory_per_sm_bytes=32 * 1024,
+                max_warps_per_sm=32,
+                max_threads_per_sm=1024,
+                max_blocks_per_sm=16,
+                registers_per_sm=65536,
+                dram_bandwidth_gbps=100.0,
+                clock_mhz=1398.0,
+                tensor_core_mac_per_sm_cycle=256,
+            ),
+            capabilities=BackendCapabilitySpec(
+                smem_alloc=True,
+                explicit_layout=True,
+            ),
+            sdk_env_vars=("DEVELOPER_DIR",),
+            notes="Apple M2 (Apple8, Metal 3.2, simdgroup_matrix, unified memory).",
+        ),
+        TargetSpec(
+            topology=DeviceTopology(
+                profile_id="apple-m3",
+                target_name="apple-m3",
+                vendor="apple",
+                backend_kind="mps",
+                arch="apple9",
+                warp_size=32,
+                binary_ext="metallib",
+                sm_count=10,
+                l2_cache_bytes=16 * 1024 * 1024,
+                shared_memory_per_sm_bytes=32 * 1024,
+                max_warps_per_sm=32,
+                max_threads_per_sm=1024,
+                max_blocks_per_sm=16,
+                registers_per_sm=65536,
+                dram_bandwidth_gbps=100.0,
+                clock_mhz=1398.0,
+                tensor_core_mac_per_sm_cycle=512,
+            ),
+            capabilities=BackendCapabilitySpec(
+                smem_alloc=True,
+                explicit_layout=True,
+            ),
+            sdk_env_vars=("DEVELOPER_DIR",),
+            notes="Apple M3 (Apple9, Metal 3.2, dynamic caching, unified memory).",
+        ),
+        TargetSpec(
+            topology=DeviceTopology(
+                profile_id="apple-m4",
+                target_name="apple-m4",
+                vendor="apple",
+                backend_kind="mps",
+                arch="apple9",
+                warp_size=32,
+                binary_ext="metallib",
+                sm_count=10,
+                l2_cache_bytes=24 * 1024 * 1024,
+                shared_memory_per_sm_bytes=32 * 1024,
+                max_warps_per_sm=32,
+                max_threads_per_sm=1024,
+                max_blocks_per_sm=16,
+                registers_per_sm=65536,
+                dram_bandwidth_gbps=120.0,
+                clock_mhz=1470.0,
+                tensor_core_mac_per_sm_cycle=512,
+            ),
+            capabilities=BackendCapabilitySpec(
+                smem_alloc=True,
+                explicit_layout=True,
+            ),
+            sdk_env_vars=("DEVELOPER_DIR",),
+            notes="Apple M4 (Apple9, Metal 3.2, dynamic caching, unified memory).",
+        ),
+        TargetSpec(
+            topology=DeviceTopology(
+                profile_id="apple-m5",
+                target_name="apple-m5",
+                vendor="apple",
+                backend_kind="mps",
+                arch="apple10",
+                warp_size=32,
+                binary_ext="metallib",
+                sm_count=32,
+                l2_cache_bytes=48 * 1024 * 1024,
+                shared_memory_per_sm_bytes=32 * 1024,
+                max_warps_per_sm=32,
+                max_threads_per_sm=1024,
+                max_blocks_per_sm=16,
+                registers_per_sm=65536,
+                dram_bandwidth_gbps=546.0,
+                clock_mhz=1550.0,
+                tensor_core_mac_per_sm_cycle=1024,
+            ),
+            capabilities=BackendCapabilitySpec(
+                smem_alloc=True,
+                async_pipe=True,
+                async_mma=True,
+                explicit_layout=True,
+            ),
+            sdk_env_vars=("DEVELOPER_DIR",),
+            notes="Apple M5 (Apple10, Metal 4.0, per-core GPU Neural Accelerators / MPP).",
+        ),
+        TargetSpec(
+            topology=DeviceTopology(
+                profile_id="apple-m6",
+                target_name="apple-m6",
+                vendor="apple",
+                backend_kind="mps",
+                arch="apple11",
+                warp_size=32,
+                binary_ext="metallib",
+                sm_count=40,
+                l2_cache_bytes=64 * 1024 * 1024,
+                shared_memory_per_sm_bytes=32 * 1024,
+                max_warps_per_sm=32,
+                max_threads_per_sm=1024,
+                max_blocks_per_sm=16,
+                registers_per_sm=65536,
+                dram_bandwidth_gbps=640.0,
+                clock_mhz=1650.0,
+                tensor_core_mac_per_sm_cycle=1536,
+            ),
+            capabilities=BackendCapabilitySpec(
+                smem_alloc=True,
+                async_pipe=True,
+                async_mma=True,
+                explicit_layout=True,
+            ),
+            sdk_env_vars=("DEVELOPER_DIR",),
+            notes="Apple M6 (Apple11, Metal 4+, next-gen GPU Neural Accelerators / MPP).",
+        ),
     ]
     return {spec.name: spec for spec in specs}
 
@@ -1303,6 +1470,55 @@ def _match_nvidia_preset(major: int, minor: int, name: str) -> TargetSpec:
     return base
 
 
+def _match_apple_preset(name: str, core_count: int) -> TargetSpec:
+    norm = name.lower()
+    gen_match = re.search(r"\bm(\d+)\b", norm)
+    gen = int(gen_match.group(1)) if gen_match else None
+    if gen is not None:
+        if gen >= 6:
+            base = _TARGET_REGISTRY["apple-m6"]
+        elif gen == 5:
+            base = _TARGET_REGISTRY["apple-m5"]
+        elif gen == 4:
+            base = _TARGET_REGISTRY["apple-m4"]
+        elif gen == 3:
+            base = _TARGET_REGISTRY["apple-m3"]
+        elif gen == 2:
+            base = _TARGET_REGISTRY["apple-m2"]
+        else:
+            base = _TARGET_REGISTRY["apple-m1"]
+    else:
+        # Unknown or future Apple Silicon GPU: map cleanly to latest Metal 4+ target.
+        base = _TARGET_REGISTRY["apple-m6"] if core_count >= 36 else _TARGET_REGISTRY["apple-m5"]
+
+    topo = base.topology
+    bw = topo.dram_bandwidth_gbps
+    is_legacy_gen = gen in (1, 2)
+    if "ultra" in norm:
+        bw = max(bw, 800.0 if (gen is None or gen <= 5) else 1024.0)
+    elif "max" in norm:
+        if is_legacy_gen:
+            bw = max(bw, 400.0)
+        elif gen is not None and gen >= 6:
+            bw = max(bw, 640.0)
+        else:
+            bw = max(bw, 546.0)
+    elif "pro" in norm:
+        bw = max(bw, 200.0 if is_legacy_gen else 273.0)
+
+    cores = core_count if core_count > 0 else topo.sm_count
+    target_tag = f"apple-m{gen}" if (gen is not None and gen > 6) else topo.target_name
+    return replace(
+        base,
+        topology=replace(
+            topo,
+            profile_id=f"auto-{target_tag}-{cores}gpu",
+            sm_count=cores,
+            dram_bandwidth_gbps=bw,
+        ),
+    )
+
+
 def detect_active_target(
     device_type: str | None = None,
     device_idx: int | None = None,
@@ -1311,9 +1527,24 @@ def detect_active_target(
     import tensorplay as tp
 
     if device_type is None:
-        device_type = "cuda" if tp.cuda.is_available() else "cpu"
+        if tp.cuda.is_available():
+            device_type = "cuda"
+        elif hasattr(tp, "mps") and tp.mps.is_available():
+            device_type = "mps"
+        else:
+            device_type = "cpu"
 
     norm = device_type.lower()
+    if norm in ("mps", "metal"):
+        if hasattr(tp, "mps") and tp.mps.is_available():
+            try:
+                props = tp.mps.get_device_properties()
+                dev_name = str(props.get("name", ""))
+                cores = int(props.get("core_count", 0))
+                return _match_apple_preset(dev_name, cores)
+            except Exception:
+                pass
+        return _TARGET_REGISTRY["apple-m5"]
     if norm in ("cpu", "x86_64"):
         import platform
 

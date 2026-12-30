@@ -948,14 +948,16 @@ def lower_omni_attention(
             mask_mod_other_buffers,
         )
     if device_type == "mps":
-        # Also a shader rather than tiles, and this compiler has none for that
-        # device yet.  Said here rather than falling through to the tiled path,
-        # because falling through would produce a kernel that device cannot run
-        # -- an answer that is wrong rather than one that is missing.
-        raise NotImplementedError(
-            "attention on mps needs a shader rather than tiles, and this "
-            "compiler has none for that device yet. The tiled path below runs "
-            "on a device that has blocks."
+        return lower_omni_attention_mps(
+            query,
+            key,
+            value,
+            subgraph,
+            block_mask,
+            scale,
+            kernel_options,
+            score_mod_other_buffers,
+            mask_mod_other_buffers,
         )
 
     check_embedding_is_wide_enough(query, value)
@@ -1081,6 +1083,286 @@ def lower_omni_attention(
         mask_mod_other_buffers,
         mask_parts,
     )
+
+
+def _is_exact_causal_mask_graph(mask_gm: Any) -> bool:
+    """Return True iff ``mask_gm`` is strictly the causal predicate ``q_idx >= kv_idx``.
+
+    Matches only exact FX node graphs (``q_idx >= kv_idx``, ``kv_idx <= q_idx``,
+    or negated strict inequalities ``~(q_idx < kv_idx)`` / ``~(kv_idx > q_idx)``)
+    over the 4 canonical placeholders ``(b, h, q_idx, kv_idx)``. Sliding-window,
+    shifted-causal, document, and block masks are rejected so they can never be
+    miscompiled as standard causal attention.
+    """
+    import operator
+
+    graph = getattr(mask_gm, "graph", None)
+    if graph is None:
+        return False
+    nodes = list(graph.nodes)
+    placeholders = [n for n in nodes if n.op == "placeholder"]
+    outputs = [n for n in nodes if n.op == "output"]
+    if len(placeholders) != 4 or len(outputs) != 1:
+        return False
+    q_idx = placeholders[2]
+    kv_idx = placeholders[3]
+    out_val = outputs[0].args[0]
+    if isinstance(out_val, (tuple, list)):
+        if len(out_val) != 1:
+            return False
+        out_val = out_val[0]
+    compute = [n for n in nodes if n.op not in ("placeholder", "output")]
+    if not compute or out_val not in compute:
+        return False
+
+    tp_ops = getattr(getattr(tp, "ops", None), "tp", None)
+    ge_targets: set[Any] = {operator.ge, tp.ge, getattr(tp, "greater_equal", None)}
+    le_targets: set[Any] = {operator.le, tp.le, getattr(tp, "less_equal", None)}
+    lt_targets: set[Any] = {operator.lt, tp.lt, getattr(tp, "less", None)}
+    gt_targets: set[Any] = {operator.gt, tp.gt, getattr(tp, "greater", None)}
+    not_targets: set[Any] = {
+        operator.invert,
+        operator.not_,
+        getattr(tp, "logical_not", None),
+        getattr(tp, "bitwise_not", None),
+    }
+    if tp_ops is not None:
+        for op_name, bucket in (
+            ("ge", ge_targets),
+            ("le", le_targets),
+            ("lt", lt_targets),
+            ("gt", gt_targets),
+            ("logical_not", not_targets),
+            ("bitwise_not", not_targets),
+        ):
+            pkt = getattr(tp_ops, op_name, None)
+            if pkt is not None:
+                bucket.add(pkt)
+                for ov in ("Tensor", "default"):
+                    ov_fn = getattr(pkt, ov, None)
+                    if ov_fn is not None:
+                        bucket.add(ov_fn)
+    for bucket in (ge_targets, le_targets, lt_targets, gt_targets, not_targets):
+        bucket.discard(None)
+
+    if len(compute) == 1:
+        node = compute[0]
+        if (
+            node.op != "call_function"
+            or node is not out_val
+            or node.kwargs
+            or len(node.args) != 2
+        ):
+            return False
+        lhs, rhs = node.args
+        return (node.target in ge_targets and lhs is q_idx and rhs is kv_idx) or (
+            node.target in le_targets and lhs is kv_idx and rhs is q_idx
+        )
+
+    if len(compute) == 2:
+        cmp_node, neg_node = compute[0], compute[1]
+        if (
+            cmp_node.op == "call_function"
+            and neg_node.op == "call_function"
+            and neg_node is out_val
+            and not cmp_node.kwargs
+            and not neg_node.kwargs
+            and neg_node.target in not_targets
+            and neg_node.args == (cmp_node,)
+            and len(cmp_node.args) == 2
+        ):
+            lhs, rhs = cmp_node.args
+            return (
+                cmp_node.target in lt_targets and lhs is q_idx and rhs is kv_idx
+            ) or (cmp_node.target in gt_targets and lhs is kv_idx and rhs is q_idx)
+    return False
+
+
+def _resolve_mps_omni_causal(
+    subgraph: Any,
+    mask_graph: Any,
+    score_mod_other_buffers: Any,
+    mask_mod_other_buffers: Any,
+) -> bool:
+    """Validate that MPS lowering supports this score/mask pair and return ``is_causal``."""
+    from .omni_flash_attention import is_trivial_mask_graph, is_trivial_score_graph
+
+    score_gm = getattr(subgraph, "graph_module", subgraph)
+    mask_gm = getattr(mask_graph, "graph_module", mask_graph)
+    trivial_score = (
+        (
+            subgraph is None
+            or (hasattr(score_gm, "graph") and is_trivial_score_graph(score_gm))
+        )
+        and len(score_mod_other_buffers) == 0
+    )
+    trivial_mask = (
+        (
+            mask_graph is None
+            or (hasattr(mask_gm, "graph") and is_trivial_mask_graph(mask_gm))
+        )
+        and len(mask_mod_other_buffers) == 0
+    )
+
+    if not trivial_score:
+        raise NotImplementedError(
+            "Custom non-trivial score_mod on MPS is not yet lowered to a fused "
+            "Metal shader; trivial and exact causal attention are supported."
+        )
+    if trivial_mask:
+        return False
+    if len(mask_mod_other_buffers) == 0 and _is_exact_causal_mask_graph(mask_gm):
+        return True
+    raise NotImplementedError(
+        "Custom non-causal mask_mod on MPS is not yet lowered to a fused Metal "
+        "shader; trivial and exact causal (q_idx >= kv_idx) masks are supported."
+    )
+
+
+def lower_omni_attention_mps(
+    query: Any,
+    key: Any,
+    value: Any,
+    subgraph: Any,
+    block_mask: Any,
+    scale: float,
+    kernel_options: Any,
+    score_mod_other_buffers: Any,
+    mask_mod_other_buffers: Any,
+) -> Any:
+    """Lower ``omni_attention`` onto Apple Silicon MPS native Metal FlashAttention.
+
+    Routes trivial and exact causal (including GQA) attention directly to native
+    Metal ``_scaled_dot_product_attention_with_lse``, returning real ``(out,
+    logsumexp, max_scores)`` (with ``logsumexp`` in base-2 log space matching
+    the ``omni_attention`` contract, never uninitialized storage).
+    """
+    from ..ir import FallbackKernel, TensorBox
+    from ..op_lowerings import full as lower_full, lower_mul
+    from .omni_flash_attention import maybe_realize
+
+    if isinstance(kernel_options, dict) and kernel_options.get("OUTPUT_MAX", False):
+        raise NotImplementedError(
+            "OUTPUT_MAX is not supported by MPS native FlashAttention lowering"
+        )
+
+    mask_parts = unpack_block_mask(block_mask)
+    is_causal = _resolve_mps_omni_causal(
+        subgraph,
+        mask_parts["mask_graph"],
+        score_mod_other_buffers,
+        mask_mod_other_buffers,
+    )
+
+    query, key, value = maybe_realize([query, key, value])
+    bq, hq, seq_len_q, qk_dim = query.get_size()
+    qk_dim_int = V.graph.sizevars.guard_int(qk_dim)
+    default_scale = 1.0 / math.sqrt(float(qk_dim_int))
+    scale_ratio = float(scale) / default_scale
+    if abs(scale_ratio - 1.0) > 1e-7:
+        q_in = lower_mul(query, scale_ratio)
+        (q_in,) = maybe_realize([q_in])
+    else:
+        q_in = query
+
+    sdpa_lse_op = tp.ops.tp._scaled_dot_product_attention_with_lse.default
+    out_raw, lse_raw = FallbackKernel.create(
+        sdpa_lse_op,
+        q_in,
+        key,
+        value,
+        is_causal,
+        0,
+    )
+    out = out_raw if isinstance(out_raw, TensorBox) else TensorBox.create(out_raw)
+    lse_nat = lse_raw if isinstance(lse_raw, TensorBox) else TensorBox.create(lse_raw)
+    # Native Metal _scaled_dot_product_attention_with_lse returns natural log;
+    # omni_attention HOP exposes logsumexp in log2 units.
+    logsumexp = lower_mul(lse_nat, 1.0 / math.log(2))
+    max_scores = lower_full(
+        [bq, hq, seq_len_q],
+        0.0,
+        dtype=tp.float32,
+        device=query.get_device(),
+    )
+    return (out, logsumexp, max_scores)
+
+
+def lower_omni_attention_backward_mps(
+    query: Any,
+    key: Any,
+    value: Any,
+    out: Any,
+    logsumexp: Any,
+    grad_out: Any,
+    grad_logsumexp: Any,
+    fw_graph: Any,
+    joint_graph: Any,
+    block_mask: Any,
+    scale: float,
+    kernel_options: Any,
+    score_mod_other_buffers: Any,
+    mask_mod_other_buffers: Any,
+) -> Any:
+    """Lower ``omni_attention_backward`` onto native Metal FlashAttention backward."""
+    del joint_graph, kernel_options
+    from ..ir import FallbackKernel, TensorBox
+    from ..op_lowerings import lower_mul, lower_sum
+    from .omni_flash_attention import maybe_realize
+
+    if grad_logsumexp is not None:
+        raise NotImplementedError(
+            "MPS omni_attention_backward does not support non-None grad_logsumexp"
+        )
+
+    mask_parts = unpack_block_mask(block_mask)
+    is_causal = _resolve_mps_omni_causal(
+        fw_graph,
+        mask_parts["mask_graph"],
+        score_mod_other_buffers,
+        mask_mod_other_buffers,
+    )
+
+    query, key, value, out, logsumexp, grad_out = maybe_realize(
+        [query, key, value, out, logsumexp, grad_out]
+    )
+    bq, _hq, _seq_len_q, qk_dim = query.get_size()
+    bkv = key.get_size()[0]
+    qk_dim_int = V.graph.sizevars.guard_int(qk_dim)
+    default_scale = 1.0 / math.sqrt(float(qk_dim_int))
+    scale_ratio = float(scale) / default_scale
+
+    # Convert logsumexp from base-2 log back to natural log for native Metal backward.
+    lse_nat = lower_mul(logsumexp, math.log(2))
+    if abs(scale_ratio - 1.0) > 1e-7:
+        q_in = lower_mul(query, scale_ratio)
+        q_in, lse_nat = maybe_realize([q_in, lse_nat])
+    else:
+        q_in = query
+        (lse_nat,) = maybe_realize([lse_nat])
+
+    bwd_op = tp.ops.tp._scaled_dot_product_attention_backward_with_lse.default
+    dq_raw, dk_raw, dv_raw = FallbackKernel.create(
+        bwd_op,
+        grad_out,
+        q_in,
+        key,
+        value,
+        out,
+        lse_nat,
+        is_causal,
+        0,
+    )
+    dq = dq_raw if isinstance(dq_raw, TensorBox) else TensorBox.create(dq_raw)
+    dk = dk_raw if isinstance(dk_raw, TensorBox) else TensorBox.create(dk_raw)
+    dv = dv_raw if isinstance(dv_raw, TensorBox) else TensorBox.create(dv_raw)
+    if abs(scale_ratio - 1.0) > 1e-7:
+        dq = lower_mul(dq, scale_ratio)
+
+    if not V.graph.sizevars.evaluate_expr(sympy.Eq(bq, bkv)):
+        dk = lower_sum(dk, dim=0, keepdim=True)
+        dv = lower_sum(dv, dim=0, keepdim=True)
+    return (dq, dk, dv, ())
 
 
 def _ensure_joint_graph_module(
@@ -1463,7 +1745,25 @@ def lower_omni_attention_backward(*args: Any, **kwargs: Any) -> Any:
         mask_mod_other_buffers,
     ) = args
 
-    if query.get_device().type in ("mps", "cpu"):
+    if query.get_device().type == "mps":
+        return lower_omni_attention_backward_mps(
+            query,
+            key,
+            value,
+            out,
+            logsumexp,
+            grad_out,
+            grad_logsumexp,
+            fw_graph,
+            joint_graph,
+            block_mask,
+            scale,
+            kernel_options,
+            score_mod_other_buffers,
+            mask_mod_other_buffers,
+        )
+
+    if query.get_device().type == "cpu":
         raise NotImplementedError(
             f"The backward pass on {query.get_device().type} is not written yet. "
             "A program that only needs the forward pass should not be asking "

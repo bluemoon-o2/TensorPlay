@@ -9854,6 +9854,11 @@ class Scheduler:
         V.graph.add_device_info(device)
 
         device_scheduling = get_scheduling_for_device(device.type)
+        if device_scheduling is None and device.type == "mps":
+            from .codegen.metal import register_metal_backend
+
+            register_metal_backend()
+            device_scheduling = get_scheduling_for_device(device.type)
         if device_scheduling is None:
             raise RuntimeError(f"Unsupported device type: {device.type}")
 

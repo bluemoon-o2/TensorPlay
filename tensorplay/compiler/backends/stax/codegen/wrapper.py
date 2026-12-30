@@ -1704,11 +1704,14 @@ class PythonWrapperCodegen(CodeGen):
                 _assert_meta = getattr(tp._C, "_assert_tensor_metadata", assert_size_stride)
                 _device_cpu = tp.device("cpu")
                 _device_cuda = tp.device("cuda")
+                _device_mps = tp.device("mps")
                 def empty_strided_cpu(size, stride, dtype, _es=_empty_strided, _dev=_device_cpu):
                     return _es(size, stride, dtype=dtype, device=_dev)
                 def empty_strided_cpu_pinned(size, stride, dtype, _es=_empty_strided, _dev=_device_cpu):
                     return _es(size, stride, dtype=dtype, device=_dev, pin_memory=True)
                 def empty_strided_cuda(size, stride, dtype, _es=_empty_strided, _dev=_device_cuda):
+                    return _es(size, stride, dtype=dtype, device=_dev)
+                def empty_strided_mps(size, stride, dtype, _es=_empty_strided, _dev=_device_mps):
                     return _es(size, stride, dtype=dtype, device=_dev)
                 empty_strided_xpu = lambda *args, **kwargs: tp.empty_strided(*args, device="xpu", **kwargs)
                 empty_strided_mtia = lambda *args, **kwargs: tp.empty_strided(*args, device="mtia", **kwargs)
@@ -1792,6 +1795,7 @@ class PythonWrapperCodegen(CodeGen):
                 generate_example_value = AlgorithmSelectorCache.generate_example_value
                 empty_strided_cuda = lambda *args, **kwargs: tp.empty_strided(*args, device="cuda", **kwargs)
                 empty_strided_xpu = lambda *args, **kwargs: tp.empty_strided(*args, device="xpu", **kwargs)
+                empty_strided_mps = lambda *args, **kwargs: tp.empty_strided(*args, device="mps", **kwargs)
             """
         )
 
@@ -4211,8 +4215,19 @@ class PythonWrapperCodegen(CodeGen):
             if device.type == "cpu":
                 self.writeline(self.wrap_kernel_call(kernel_name, call_args))
             elif device.type == "mps":
-                # TODO: Fix me, MPS does not expose streams now
-                self.writeline(self.wrap_kernel_call(kernel_name, call_args))
+                # Wire the active MPS stream id so Metal kernel launches run on
+                # the caller's stream context (default stream 0 or pooled stream).
+                if current_stream_idx is not None and current_stream_idx != DEFAULT_STREAM_IDX:
+                    self.writeline(
+                        "mps_stream_id = tp.mps.current_stream().stream_id"
+                    )
+                    self.writeline(
+                        self.wrap_kernel_call(
+                            kernel_name, [*call_args, "mps_stream_id"]
+                        )
+                    )
+                else:
+                    self.writeline(self.wrap_kernel_call(kernel_name, call_args))
             else:
                 raise RuntimeError(f"device {device.type} nyi")
             return
@@ -4545,7 +4560,7 @@ class PythonWrapperCodegen(CodeGen):
                 f"{codegen_stride_tuple}, "
                 f"{dtype})"
             )
-        elif device.type in ("cpu", "cuda", "xpu", "mtia"):
+        elif device.type in ("cpu", "cuda", "xpu", "mtia", "mps"):
             # optimized path for faster allocations, saving ~2us versus the stuff below
             out = (
                 f"{name} = empty_strided_{device.type}("
@@ -5442,3 +5457,8 @@ class SubgraphPythonWrapperCodegen(PythonWrapperCodegen):
     def generate_and_run_autotune_block(self):
         # Only execute auto-tuning block in the main graph
         pass
+
+
+from .metal import register_metal_backend as _register_metal_backend
+
+_register_metal_backend(PythonWrapperCodegen)
