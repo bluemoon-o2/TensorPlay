@@ -226,8 +226,14 @@ def _parse_device(spec: str):
         return tp.Device(tp.DeviceType.CPU)
     if ":" in spec:
         kind, index = spec.split(":", 1)
-        return tp.Device(getattr(tp.DeviceType, kind.upper()), int(index))
-    return tp.Device(getattr(tp.DeviceType, spec.upper()))
+        dt = getattr(tp.DeviceType, kind.upper(), None)
+        if dt is not None:
+            return tp.Device(dt, int(index))
+        return tp.device(f"{kind}:{int(index)}")
+    dt = getattr(tp.DeviceType, spec.upper(), None)
+    if dt is not None:
+        return tp.Device(dt)
+    return tp.device(spec)
 
 
 def _move_to(tensor, target):

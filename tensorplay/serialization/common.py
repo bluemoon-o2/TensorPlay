@@ -13,6 +13,7 @@ import tensorplay as tp
 
 
 _CUDA_SPEC = re.compile(r"^cuda(?::([0-9]+))?$")
+_NPU_SPEC = re.compile(r"^(?:npu|privateuse1)(?::([0-9]+))?$")
 _MEGA_MAGIC = b"MEGA"
 _MAX_SAFE_HEADER = 256 * 1024 * 1024
 
@@ -59,9 +60,33 @@ def _validate_device_spec(spec: Any) -> str:
                 )
         return f"cuda:{index}"
 
+    npu_match = _NPU_SPEC.fullmatch(spec)
+    if npu_match is not None:
+        npu_mod = getattr(tp, "npu", None)
+        avail = (
+            bool(npu_mod.is_available())
+            if npu_mod is not None and hasattr(npu_mod, "is_available")
+            else bool(getattr(tp._C, "_privateuse1_is_available", lambda: False)())
+        )
+        if not avail:
+            raise RuntimeError(
+                f"Attempting to deserialize onto {spec} but TensorPlay NPU "
+                "support is not available; use map_location='cpu'."
+            )
+        index = int(npu_match.group(1) or 0)
+        device_count = getattr(npu_mod, "device_count", None) if npu_mod is not None else None
+        if callable(device_count):
+            count = int(device_count())
+            if index >= count:
+                raise RuntimeError(
+                    f"Attempting to deserialize onto npu:{index}, but only "
+                    f"{count} NPU device(s) are available."
+                )
+        return f"npu:{index}"
+
     raise RuntimeError(
         f"TensorPlay serialization does not support device {spec!r}; "
-        "supported targets are 'cpu' and 'cuda[:index]'."
+        "supported targets are 'cpu', 'cuda[:index]', and 'npu[:index]'."
     )
 
 
@@ -112,8 +137,10 @@ def _parse_device(spec: Any):
     spec = _validate_device_spec(spec)
     if spec == "cpu":
         return tp.Device(tp.DeviceType.CPU)
-    _, index = spec.split(":", 1)
-    return tp.Device(tp.DeviceType.CUDA, int(index))
+    kind, index = spec.split(":", 1)
+    if kind == "cuda":
+        return tp.Device(tp.DeviceType.CUDA, int(index))
+    return tp.device(f"{kind}:{int(index)}")
 
 
 def _move_to(tensor, target):
