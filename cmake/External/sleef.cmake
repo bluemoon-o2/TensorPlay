@@ -15,7 +15,16 @@
 # time.  Configure therefore refuses to proceed instead of degrading.
 
 option(USE_SLEEF "Build the vendored SLEEF vector math library" ON)
-option(USE_SYSTEM_SLEEF "Link a system-provided libsleef instead of the vendored one" OFF)
+set(_tp_system_sleef_default OFF)
+if(APPLE)
+    foreach(_tp_sleef_hint IN ITEMS "${SLEEF_ROOT}" "$ENV{SLEEF_ROOT}" "$ENV{HOME}/.local/sleef")
+        if(_tp_sleef_hint AND EXISTS "${_tp_sleef_hint}/lib/libsleef.a")
+            set(_tp_system_sleef_default ON)
+            break()
+        endif()
+    endforeach()
+endif()
+option(USE_SYSTEM_SLEEF "Link a system-provided libsleef instead of the vendored one" ${_tp_system_sleef_default})
 
 if(NOT USE_SLEEF)
     message(FATAL_ERROR
@@ -25,13 +34,23 @@ if(NOT USE_SLEEF)
 endif()
 
 if(USE_SYSTEM_SLEEF)
-    find_library(SLEEF_LIBRARY NAMES sleef)
+    find_library(SLEEF_LIBRARY NAMES sleef
+        HINTS "${SLEEF_ROOT}" "$ENV{SLEEF_ROOT}" "$ENV{HOME}/.local/sleef" "$ENV{HOME}/.local"
+        PATH_SUFFIXES lib lib64)
     if(NOT SLEEF_LIBRARY)
         message(FATAL_ERROR "USE_SYSTEM_SLEEF=ON but libsleef was not found")
     endif()
     message(STATUS "Found system SLEEF: ${SLEEF_LIBRARY}")
     add_library(sleef UNKNOWN IMPORTED)
     set_target_properties(sleef PROPERTIES IMPORTED_LOCATION "${SLEEF_LIBRARY}")
+    get_filename_component(_tp_sleef_lib_dir "${SLEEF_LIBRARY}" DIRECTORY)
+    find_library(TLFLOAT_LIBRARY NAMES tlfloat
+        HINTS "${_tp_sleef_lib_dir}" "${SLEEF_ROOT}" "$ENV{SLEEF_ROOT}" "$ENV{HOME}/.local/sleef" "$ENV{HOME}/.local"
+        PATH_SUFFIXES lib lib64)
+    if(TLFLOAT_LIBRARY)
+        set_target_properties(sleef PROPERTIES INTERFACE_LINK_LIBRARIES "${TLFLOAT_LIBRARY}")
+        message(STATUS "Found system TLFloat for SLEEF: ${TLFLOAT_LIBRARY}")
+    endif()
     return()
 endif()
 

@@ -959,6 +959,7 @@ if(USE_MPS)
         src/backend/mps/MPSStream.mm
         src/backend/mps/MPSEvent.mm
         src/backend/mps/MPSCapture.mm
+        src/backend/mps/MPSGraphCapture.mm
         src/backend/mps/MPSShaderCompiler.mm
         src/backend/mps/MPSRuntime.mm
         src/backend/mps/OperationUtils.mm
@@ -971,6 +972,8 @@ if(USE_MPS)
         src/backend/mps/ReductionKernels.mm
         src/backend/mps/ShapeKernels.mm
         src/backend/mps/BlasKernels.mm
+        src/backend/mps/FFTKernels.mm
+        src/backend/mps/LinalgKernels.mm
         src/backend/mps/MiscKernels.mm
         src/backend/mps/ViewKernels.mm
         src/backend/mps/PoolingKernels.mm
@@ -989,75 +992,366 @@ if(USE_MPS)
         src/backend/mps/EmbeddingKernels.mm
         src/backend/mps/EmbeddingBagKernels.mm
         src/backend/mps/FusedOptimizerKernels.mm
+        src/backend/mps/ForeachKernels.mm
         src/backend/mps/ShapeExpandKernels.mm
         src/backend/mps/TopKSamplingKernels.mm
         src/backend/mps/AttentionKernels.mm
     )
-    list(APPEND P10_SOURCES ${TP_MPS_BACKEND_SOURCES})
+    # Objective-C++ MPS sources are built in a dedicated p10_mps OBJECT target
+    # below so pure-C++ p10 TUs keep a clean C++20 PCH while p10_mps gets its
+    # own Metal/MPSGraph Objective-C++ PCH (and optional unity build).
 
-    # Compile the Metal shader sources (.metal) into a single .metallib and
-    # embed it as a C++ byte array header (mps/Quantized_metallib.h) that
-    # MetalShaderLibrary loads at runtime.  Only macOS has the Metal toolchain.
+    # Compile the Metal shader sources (.metal) in parallel into dual-standard
+    # sidecar libraries placed beside libp10.dylib so .metal-only edits rebuild
+    # in <2s without recompiling C++ or relinking libp10:
+    #   - `mps_shaders.metallib`: ALL `.metal` shaders compiled at base Metal
+    #     3.2 (deployment target 15.0) so M1-M4 / macOS 15 always have every
+    #     base kernel without ever touching Metal 4.0 AIR.
+    #   - `mps_shaders_m4.metallib` (when TP_MPS_HAS_METAL4=ON): the 4
+    #     cooperative/MPP shaders (`CooperativeOps`, `FusedOptimizer`,
+    #     `PrefillAttention`, `Quantized`) compiled at `-std=metal4.0`
+    #     (deployment target 26.0) and loaded as an overlay only when live
+    #     runtime `supportsMetal4()` is true.
+    # When Xcode's offline `xcrun metal` / `xcrun metallib` toolchain is not
+    # installed (CommandLineTools-only macOS hosts), automatically stage a
+    # flattened runtime shader source bundle (`mps_shaders_src/`) beside
+    # libp10.dylib that MetalShaderLibrary compiles via Metal's runtime
+    # compiler (with macOS AIR caching + persistent MTL4Archive PSO caching).
+    # Opt-in TP_MPS_EMBED_METALLIB=ON preserves the legacy embedded byte-array
+    # header mode when the offline Metal toolchain is present.
     if(APPLE)
+        option(TP_MPS_EMBED_METALLIB
+            "Embed compiled Metal shaders as a C++ byte array in libp10 instead of loading sidecar mps_shaders.metallib"
+            OFF)
+        option(TP_MPS_UNITY_BUILD
+            "Enable Unity build for p10_mps Objective-C++ translation units"
+            OFF)
+        set(TP_MPS_METAL_DEPLOYMENT_TARGET "15.0" CACHE STRING
+            "macOS deployment target used for base Metal 3.2 offline shader compilation")
+        set(TP_MPS_METAL4_DEPLOYMENT_TARGET "26.0" CACHE STRING
+            "macOS deployment target used for Metal 4.0 overlay offline shader compilation")
         set(MPS_SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/mps/kernels)
         set(MPS_SHADER_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
-        # Cooperative-tensor shaders (M5+) need Metal 4.0; older toolchains
-        # compile the cooperative file with 3.1 so its guarded kernels are
-        # excluded.  Probe the toolchain once and keep every other shader on
-        # metal3.1 so existing kernels build unchanged on older SDKs.
-        set(MPS_COOP_METAL_STD metal3.1)
+        set(MPS_AIR_DIR ${CMAKE_CURRENT_BINARY_DIR}/mps_air)
+        file(MAKE_DIRECTORY "${MPS_AIR_DIR}")
+        set(MPS_COOP_METAL_STEMS
+            CooperativeOps
+            FusedOptimizer
+            PrefillAttention
+            Quantized)
+
+        # Probe whether Xcode's offline `xcrun metal` and `xcrun metallib`
+        # tools exist, and probe Metal language standards once per build dir.
         if(NOT CMAKE_CROSSCOMPILING)
-            set(_mps_metal_probe ${CMAKE_CURRENT_BINARY_DIR}/metal_probe.metal)
-            set(_mps_metal_probe_air ${CMAKE_CURRENT_BINARY_DIR}/metal_probe.air)
-            file(WRITE ${_mps_metal_probe} "kernel void metal_std_probe() {}\n")
-            execute_process(
-                COMMAND xcrun metal -std=metal4.0 -c ${_mps_metal_probe}
-                        -o ${_mps_metal_probe_air}
-                RESULT_VARIABLE _mps_metal4_result
-                OUTPUT_QUIET ERROR_QUIET)
-            if(_mps_metal4_result EQUAL 0)
-                set(MPS_COOP_METAL_STD metal4.0)
-                message(STATUS "MPS cooperative-tensor shaders enabled (metal4.0)")
+            if(NOT DEFINED TP_MPS_HAS_METAL_TOOLCHAIN)
+                execute_process(
+                    COMMAND xcrun --find metal
+                    RESULT_VARIABLE _mps_find_metal_res
+                    OUTPUT_QUIET ERROR_QUIET)
+                execute_process(
+                    COMMAND xcrun --find metallib
+                    RESULT_VARIABLE _mps_find_metallib_res
+                    OUTPUT_QUIET ERROR_QUIET)
+                if(_mps_find_metal_res EQUAL 0 AND _mps_find_metallib_res EQUAL 0)
+                    set(TP_MPS_HAS_METAL_TOOLCHAIN TRUE CACHE BOOL "Offline xcrun metal/metallib toolchain available")
+                else()
+                    set(TP_MPS_HAS_METAL_TOOLCHAIN FALSE CACHE BOOL "Offline xcrun metal/metallib toolchain available")
+                endif()
+            endif()
+
+            if(TP_MPS_HAS_METAL_TOOLCHAIN)
+                set(_mps_metal_probe ${CMAKE_CURRENT_BINARY_DIR}/metal_probe.metal)
+                set(_mps_metal_probe_air ${CMAKE_CURRENT_BINARY_DIR}/metal_probe.air)
+                if(NOT DEFINED TP_MPS_HAS_METAL4)
+                    file(WRITE ${_mps_metal_probe} "kernel void metal_std_probe() {}\n")
+                    execute_process(
+                        COMMAND ${CMAKE_COMMAND} -E env
+                                MACOSX_DEPLOYMENT_TARGET=${TP_MPS_METAL4_DEPLOYMENT_TARGET}
+                                xcrun metal -std=metal4.0 -c ${_mps_metal_probe}
+                                -o ${_mps_metal_probe_air}
+                        RESULT_VARIABLE _mps_metal4_result
+                        OUTPUT_QUIET ERROR_QUIET)
+                    if(_mps_metal4_result EQUAL 0)
+                        set(TP_MPS_HAS_METAL4 TRUE CACHE BOOL "Metal toolchain supports -std=metal4.0")
+                    else()
+                        set(TP_MPS_HAS_METAL4 FALSE CACHE BOOL "Metal toolchain supports -std=metal4.0")
+                    endif()
+                endif()
+                if(NOT DEFINED TP_MPS_HAS_METAL32)
+                    file(WRITE ${_mps_metal_probe} "kernel void metal_std_probe() {}\n")
+                    execute_process(
+                        COMMAND ${CMAKE_COMMAND} -E env
+                                MACOSX_DEPLOYMENT_TARGET=${TP_MPS_METAL_DEPLOYMENT_TARGET}
+                                xcrun metal -std=metal3.2 -c ${_mps_metal_probe}
+                                -o ${_mps_metal_probe_air}
+                        RESULT_VARIABLE _mps_metal32_result
+                        OUTPUT_QUIET ERROR_QUIET)
+                    if(_mps_metal32_result EQUAL 0)
+                        set(TP_MPS_HAS_METAL32 TRUE CACHE BOOL "Metal toolchain supports -std=metal3.2")
+                    else()
+                        set(TP_MPS_HAS_METAL32 FALSE CACHE BOOL "Metal toolchain supports -std=metal3.2")
+                    endif()
+                endif()
+                if(NOT DEFINED TP_MPS_METAL_HAS_DEPFILE)
+                    file(WRITE ${_mps_metal_probe} "kernel void metal_std_probe() {}\n")
+                    set(_mps_metal_probe_d ${CMAKE_CURRENT_BINARY_DIR}/metal_probe.air.d)
+                    execute_process(
+                        COMMAND xcrun metal -std=metal3.1 -MMD -MF ${_mps_metal_probe_d}
+                                -c ${_mps_metal_probe} -o ${_mps_metal_probe_air}
+                        RESULT_VARIABLE _mps_depfile_result
+                        OUTPUT_QUIET ERROR_QUIET)
+                    if(_mps_depfile_result EQUAL 0 AND EXISTS "${_mps_metal_probe_d}")
+                        set(TP_MPS_METAL_HAS_DEPFILE TRUE CACHE BOOL "xcrun metal supports -MMD -MF depfiles")
+                    else()
+                        set(TP_MPS_METAL_HAS_DEPFILE FALSE CACHE BOOL "xcrun metal supports -MMD -MF depfiles")
+                    endif()
+                endif()
+            else()
+                # Runtime-compiled shader bundle path: probe Metal SDK headers
+                # for MTLLanguageVersion4_0 / MTLLanguageVersion3_2 support.
+                set(_mps_sdk_path "${CMAKE_OSX_SYSROOT}")
+                if(NOT _mps_sdk_path OR NOT EXISTS "${_mps_sdk_path}/System/Library/Frameworks/Metal.framework/Headers/MTLLibrary.h")
+                    execute_process(
+                        COMMAND xcrun --show-sdk-path
+                        OUTPUT_VARIABLE _mps_sdk_path
+                        OUTPUT_STRIP_TRAILING_WHITESPACE
+                        ERROR_QUIET)
+                endif()
+                set(_mps_mtl_lib_hdr "${_mps_sdk_path}/System/Library/Frameworks/Metal.framework/Headers/MTLLibrary.h")
+                set(_mps_mtl_lib_txt "")
+                if(EXISTS "${_mps_mtl_lib_hdr}")
+                    file(READ "${_mps_mtl_lib_hdr}" _mps_mtl_lib_txt)
+                endif()
+                if(NOT DEFINED TP_MPS_HAS_METAL4)
+                    if(_mps_mtl_lib_txt MATCHES "MTLLanguageVersion4_0")
+                        set(TP_MPS_HAS_METAL4 TRUE CACHE BOOL "Metal SDK supports MTLLanguageVersion4_0")
+                    else()
+                        set(TP_MPS_HAS_METAL4 FALSE CACHE BOOL "Metal SDK supports MTLLanguageVersion4_0")
+                    endif()
+                endif()
+                if(NOT DEFINED TP_MPS_HAS_METAL32)
+                    if(_mps_mtl_lib_txt MATCHES "MTLLanguageVersion3_2")
+                        set(TP_MPS_HAS_METAL32 TRUE CACHE BOOL "Metal SDK supports MTLLanguageVersion3_2")
+                    else()
+                        set(TP_MPS_HAS_METAL32 FALSE CACHE BOOL "Metal SDK supports MTLLanguageVersion3_2")
+                    endif()
+                endif()
             endif()
         endif()
+
+        if(TP_MPS_HAS_METAL32)
+            set(_mps_base_metal_std_default metal3.2)
+        else()
+            set(_mps_base_metal_std_default metal3.1)
+        endif()
+        set(TP_MPS_METAL_STD "${_mps_base_metal_std_default}" CACHE STRING
+            "Metal language standard for base MPS compute shaders (e.g. metal3.2, metal4.0)")
+        if(TP_MPS_HAS_METAL4)
+            set(MPS_COOP_METAL_STD metal4.0)
+        else()
+            set(MPS_COOP_METAL_STD ${TP_MPS_METAL_STD})
+        endif()
+
         file(GLOB MPS_METAL_SOURCES CONFIGURE_DEPENDS
              "${MPS_SHADER_DIR}/*.metal")
-        set(MPS_AIR_OBJECTS "")
-        foreach(metal_src ${MPS_METAL_SOURCES})
-            get_filename_component(metal_stem ${metal_src} NAME_WE)
-            set(air_obj ${CMAKE_CURRENT_BINARY_DIR}/${metal_stem}.air)
-            set(_metal_std metal3.1)
-            if(metal_stem STREQUAL "CooperativeOps")
-                set(_metal_std ${MPS_COOP_METAL_STD})
+        file(GLOB MPS_METAL_HEADERS CONFIGURE_DEPENDS
+             "${MPS_SHADER_DIR}/*.h")
+
+        if(NOT DEFINED TP_PACKAGE_DIR)
+            set(TP_PACKAGE_DIR "${CMAKE_SOURCE_DIR}/tensorplay")
+        endif()
+
+        if(TP_MPS_HAS_METAL_TOOLCHAIN)
+            set(_mps_base_env_prefix "")
+            if(TP_MPS_METAL_STD STREQUAL "metal3.2")
+                set(_mps_base_env_prefix
+                    ${CMAKE_COMMAND} -E env
+                    MACOSX_DEPLOYMENT_TARGET=${TP_MPS_METAL_DEPLOYMENT_TARGET})
+            elseif(TP_MPS_METAL_STD MATCHES "^metal4\\.")
+                set(_mps_base_env_prefix
+                    ${CMAKE_COMMAND} -E env
+                    MACOSX_DEPLOYMENT_TARGET=${TP_MPS_METAL4_DEPLOYMENT_TARGET})
             endif()
+
+            if(TP_MPS_HAS_METAL4 AND NOT TP_MPS_METAL_STD MATCHES "^metal4\\.")
+                message(STATUS "MPS Metal shaders (offline dual-standard): base=${TP_MPS_METAL_STD} (mps_shaders.metallib), overlay=${MPS_COOP_METAL_STD} (mps_shaders_m4.metallib)")
+            else()
+                message(STATUS "MPS Metal shaders (offline): base=${TP_MPS_METAL_STD} (mps_shaders.metallib)")
+            endif()
+
+            set(MPS_AIR_OBJECTS "")
+            set(_mps_use_depfile FALSE)
+            if(TP_MPS_METAL_HAS_DEPFILE AND CMAKE_GENERATOR MATCHES "Ninja")
+                set(_mps_use_depfile TRUE)
+                if(POLICY CMP0116)
+                    # Ninja transforms depfile paths relative to CMAKE_CURRENT_BINARY_DIR.
+                    cmake_policy(SET CMP0116 NEW)
+                endif()
+            endif()
+            # Compile ALL Metal shaders at the base standard (${TP_MPS_METAL_STD})
+            # into mps_shaders.metallib so M1-M4 / macOS 15 always have every
+            # base kernel (including Metal 3.2 paths of the 4 cooperative files).
+            foreach(metal_src ${MPS_METAL_SOURCES})
+                get_filename_component(metal_stem ${metal_src} NAME_WE)
+                set(air_obj "${MPS_AIR_DIR}/${metal_stem}.air")
+                if(_mps_use_depfile)
+                    set(air_dep "${MPS_AIR_DIR}/${metal_stem}.air.d")
+                    set(air_obj_rel "mps_air/${metal_stem}.air")
+                    add_custom_command(
+                        OUTPUT "${air_obj}"
+                        COMMAND ${_mps_base_env_prefix} xcrun metal -std=${TP_MPS_METAL_STD} -O2
+                                -MMD -MF "${air_dep}" -MT "${air_obj_rel}"
+                                -c "${metal_src}"
+                                -I "${MPS_SHADER_DIR}"
+                                -o "${air_obj_rel}"
+                        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+                        DEPENDS "${metal_src}"
+                        DEPFILE "${air_dep}"
+                        COMMENT "Compiling Metal shader ${metal_stem}.metal (${TP_MPS_METAL_STD})"
+                        VERBATIM)
+                else()
+                    add_custom_command(
+                        OUTPUT "${air_obj}"
+                        COMMAND ${_mps_base_env_prefix} xcrun metal -std=${TP_MPS_METAL_STD} -O2
+                                -c "${metal_src}"
+                                -I "${MPS_SHADER_DIR}"
+                                -o "${air_obj}"
+                        DEPENDS "${metal_src}" ${MPS_METAL_HEADERS}
+                        COMMENT "Compiling Metal shader ${metal_stem}.metal (${TP_MPS_METAL_STD})"
+                        VERBATIM)
+                endif()
+                list(APPEND MPS_AIR_OBJECTS "${air_obj}")
+            endforeach()
+
+            set(MPS_METALLIB "${TP_PACKAGE_DIR}/lib/mps_shaders.metallib")
             add_custom_command(
-                OUTPUT ${air_obj}
-                COMMAND xcrun metal -std=${_metal_std} -c ${metal_src}
-                        -I ${MPS_SHADER_DIR}
-                        -o ${air_obj}
-                DEPENDS ${metal_src}
-                COMMENT "Compiling Metal shader ${metal_stem}.metal (${_metal_std})"
+                OUTPUT "${MPS_METALLIB}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${TP_PACKAGE_DIR}/lib"
+                COMMAND ${_mps_base_env_prefix} xcrun metallib -o "${MPS_METALLIB}" ${MPS_AIR_OBJECTS}
+                DEPENDS ${MPS_AIR_OBJECTS}
+                COMMENT "Linking Metal shader library (mps_shaders.metallib, ${TP_MPS_METAL_STD})"
                 VERBATIM)
-            list(APPEND MPS_AIR_OBJECTS ${air_obj})
-        endforeach()
-        set(MPS_METALLIB ${CMAKE_CURRENT_BINARY_DIR}/mps_shaders.metallib)
-        add_custom_command(
-            OUTPUT ${MPS_METALLIB}
-            COMMAND xcrun metallib -o ${MPS_METALLIB} ${MPS_AIR_OBJECTS}
-            DEPENDS ${MPS_AIR_OBJECTS}
-            COMMENT "Linking Metal shader library"
-            VERBATIM)
-        set(MPS_SHADER_HDR ${MPS_SHADER_GEN_DIR}/mps/Quantized_metallib.h)
-        add_custom_command(
-            OUTPUT ${MPS_SHADER_HDR}
-            COMMAND ${Python_EXECUTABLE}
-                    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/write_metallib_headers.py
-                    ${MPS_METALLIB} ${MPS_SHADER_HDR}
-            DEPENDS ${MPS_METALLIB}
-                    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/write_metallib_headers.py
-            COMMENT "Generating metallib wrapper header"
-            VERBATIM)
-        add_custom_target(mps_shaders DEPENDS ${MPS_SHADER_HDR})
+            install(FILES "${MPS_METALLIB}" DESTINATION tensorplay/lib)
+
+            set(_mps_shader_targets "${MPS_METALLIB}")
+
+            # When Metal 4.0 offline compilation is available, additionally build
+            # a separate mps_shaders_m4.metallib overlay containing the 4
+            # cooperative/MPP shaders compiled at -std=metal4.0 (target 26.0).
+            if(TP_MPS_HAS_METAL4 AND NOT TP_MPS_METAL_STD MATCHES "^metal4\\.")
+                set(MPS_AIR_M4_DIR ${CMAKE_CURRENT_BINARY_DIR}/mps_air_m4)
+                file(MAKE_DIRECTORY "${MPS_AIR_M4_DIR}")
+                set(MPS_AIR_M4_OBJECTS "")
+                foreach(metal_src ${MPS_METAL_SOURCES})
+                    get_filename_component(metal_stem ${metal_src} NAME_WE)
+                    if(metal_stem IN_LIST MPS_COOP_METAL_STEMS)
+                        set(air_m4_obj "${MPS_AIR_M4_DIR}/${metal_stem}.air")
+                        if(_mps_use_depfile)
+                            set(air_m4_dep "${MPS_AIR_M4_DIR}/${metal_stem}.air.d")
+                            set(air_m4_obj_rel "mps_air_m4/${metal_stem}.air")
+                            add_custom_command(
+                                OUTPUT "${air_m4_obj}"
+                                COMMAND ${CMAKE_COMMAND} -E env
+                                        MACOSX_DEPLOYMENT_TARGET=${TP_MPS_METAL4_DEPLOYMENT_TARGET}
+                                        xcrun metal -std=${MPS_COOP_METAL_STD} -O2
+                                        -MMD -MF "${air_m4_dep}" -MT "${air_m4_obj_rel}"
+                                        -c "${metal_src}"
+                                        -I "${MPS_SHADER_DIR}"
+                                        -o "${air_m4_obj_rel}"
+                                WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+                                DEPENDS "${metal_src}"
+                                DEPFILE "${air_m4_dep}"
+                                COMMENT "Compiling Metal 4 overlay shader ${metal_stem}.metal (${MPS_COOP_METAL_STD})"
+                                VERBATIM)
+                        else()
+                            add_custom_command(
+                                OUTPUT "${air_m4_obj}"
+                                COMMAND ${CMAKE_COMMAND} -E env
+                                        MACOSX_DEPLOYMENT_TARGET=${TP_MPS_METAL4_DEPLOYMENT_TARGET}
+                                        xcrun metal -std=${MPS_COOP_METAL_STD} -O2
+                                        -c "${metal_src}"
+                                        -I "${MPS_SHADER_DIR}"
+                                        -o "${air_m4_obj}"
+                                DEPENDS "${metal_src}" ${MPS_METAL_HEADERS}
+                                COMMENT "Compiling Metal 4 overlay shader ${metal_stem}.metal (${MPS_COOP_METAL_STD})"
+                                VERBATIM)
+                        endif()
+                        list(APPEND MPS_AIR_M4_OBJECTS "${air_m4_obj}")
+                    endif()
+                endforeach()
+
+                if(MPS_AIR_M4_OBJECTS)
+                    set(MPS_METALLIB_M4 "${TP_PACKAGE_DIR}/lib/mps_shaders_m4.metallib")
+                    add_custom_command(
+                        OUTPUT "${MPS_METALLIB_M4}"
+                        COMMAND ${CMAKE_COMMAND} -E make_directory "${TP_PACKAGE_DIR}/lib"
+                        COMMAND ${CMAKE_COMMAND} -E env
+                                MACOSX_DEPLOYMENT_TARGET=${TP_MPS_METAL4_DEPLOYMENT_TARGET}
+                                xcrun metallib -o "${MPS_METALLIB_M4}" ${MPS_AIR_M4_OBJECTS}
+                        DEPENDS ${MPS_AIR_M4_OBJECTS}
+                        COMMENT "Linking Metal 4 overlay shader library (mps_shaders_m4.metallib, ${MPS_COOP_METAL_STD})"
+                        VERBATIM)
+                    install(FILES "${MPS_METALLIB_M4}" DESTINATION tensorplay/lib)
+                    list(APPEND _mps_shader_targets "${MPS_METALLIB_M4}")
+                endif()
+            endif()
+
+            if(TP_MPS_EMBED_METALLIB)
+                set(MPS_SHADER_HDR ${MPS_SHADER_GEN_DIR}/mps/Quantized_metallib.h)
+                add_custom_command(
+                    OUTPUT ${MPS_SHADER_HDR}
+                    COMMAND ${CMAKE_COMMAND} -E make_directory "${MPS_SHADER_GEN_DIR}/mps"
+                    COMMAND ${Python_EXECUTABLE}
+                            ${CMAKE_CURRENT_SOURCE_DIR}/../tools/write_metallib_headers.py
+                            "${MPS_METALLIB}" "${MPS_SHADER_HDR}"
+                    DEPENDS "${MPS_METALLIB}"
+                            ${CMAKE_CURRENT_SOURCE_DIR}/../tools/write_metallib_headers.py
+                    COMMENT "Generating embedded metallib header"
+                    VERBATIM)
+                list(APPEND _mps_shader_targets "${MPS_SHADER_HDR}")
+                if(DEFINED MPS_METALLIB_M4)
+                    set(MPS_SHADER_M4_HDR ${MPS_SHADER_GEN_DIR}/mps/Metal4_metallib.h)
+                    add_custom_command(
+                        OUTPUT ${MPS_SHADER_M4_HDR}
+                        COMMAND ${CMAKE_COMMAND} -E make_directory "${MPS_SHADER_GEN_DIR}/mps"
+                        COMMAND ${Python_EXECUTABLE} -c
+                                "import pathlib, sys; data = pathlib.Path(sys.argv[1]).read_bytes(); lines = ['#pragma once', 'namespace tensorplay {', 'namespace mps {', 'static const unsigned char kMetal4Metallib[] = {'] + ['  ' + ', '.join(f'0x{b:02x}' for b in data[i:i+16]) + ',' for i in range(0, len(data), 16)] + ['};', 'static const unsigned long kMetal4MetallibSize = sizeof(kMetal4Metallib);', '} // namespace mps', '} // namespace tensorplay', '']; pathlib.Path(sys.argv[2]).write_text('\\n'.join(lines), encoding='utf-8')"
+                                "${MPS_METALLIB_M4}" "${MPS_SHADER_M4_HDR}"
+                        DEPENDS "${MPS_METALLIB_M4}"
+                        COMMENT "Generating embedded Metal 4 overlay metallib header"
+                        VERBATIM)
+                    list(APPEND _mps_shader_targets "${MPS_SHADER_M4_HDR}")
+                endif()
+            endif()
+            add_custom_target(mps_shaders ALL DEPENDS ${_mps_shader_targets})
+        else()
+            if(TP_MPS_HAS_METAL4)
+                message(STATUS "MPS Metal shaders (runtime bundle): base=${TP_MPS_METAL_STD}, cooperative=${MPS_COOP_METAL_STD}")
+            else()
+                message(STATUS "MPS Metal shaders (runtime bundle): base=${TP_MPS_METAL_STD}")
+            endif()
+            if(TP_MPS_EMBED_METALLIB)
+                message(WARNING "TP_MPS_EMBED_METALLIB=ON requires offline xcrun metal/metallib; falling back to runtime shader source bundle (mps_shaders_src/)")
+                set(TP_MPS_EMBED_METALLIB OFF)
+            endif()
+            message(STATUS "MPS offline metal/metallib not found; staging runtime shader source bundle (mps_shaders_src/)")
+            set(MPS_SHADER_BUNDLE_DIR "${TP_PACKAGE_DIR}/lib/mps_shaders_src")
+            set(MPS_SHADER_MANIFEST "${MPS_SHADER_BUNDLE_DIR}/manifest.txt")
+            set(_mps_stage_script "${CMAKE_CURRENT_SOURCE_DIR}/../tools/stage_mps_shaders.py")
+            add_custom_command(
+                OUTPUT "${MPS_SHADER_MANIFEST}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${MPS_SHADER_BUNDLE_DIR}"
+                COMMAND ${Python_EXECUTABLE} "${_mps_stage_script}"
+                        --src-dir "${MPS_SHADER_DIR}"
+                        --out-dir "${MPS_SHADER_BUNDLE_DIR}"
+                        --base-std "${TP_MPS_METAL_STD}"
+                        --coop-std "${MPS_COOP_METAL_STD}"
+                DEPENDS ${MPS_METAL_SOURCES} ${MPS_METAL_HEADERS} "${_mps_stage_script}"
+                COMMENT "Staging Metal shader source bundle (mps_shaders_src)"
+                VERBATIM)
+            install(DIRECTORY "${MPS_SHADER_BUNDLE_DIR}" DESTINATION tensorplay/lib)
+            add_custom_target(mps_shaders ALL DEPENDS "${MPS_SHADER_MANIFEST}")
+        endif()
     endif()
 endif()
 if(USE_VULKAN)
@@ -1653,9 +1947,12 @@ if(USE_COREX)
         target_compile_definitions(p10 PRIVATE USE_NCCL)
     endif()
 endif()
-if(APPLE AND USE_MPS)
-    add_dependencies(p10 mps_shaders)
+if(APPLE AND USE_MPS AND TP_MPS_EMBED_METALLIB)
     target_include_directories(p10 PRIVATE ${MPS_SHADER_GEN_DIR})
+    target_compile_definitions(p10 PRIVATE TP_MPS_EMBED_METALLIB)
+    if(DEFINED MPS_METALLIB_M4)
+        target_compile_definitions(p10 PRIVATE TP_MPS_EMBED_METALLIB_M4)
+    endif()
 endif()
 # The ISA-tier copies join last, after the sources other directories add to
 # p10 (tpx); see Note [Linking ISA-tier kernel copies].
@@ -1752,7 +2049,7 @@ if(USE_CUDA)
 endif()
 # Exclude generated files from UNITY_BUILD as they might cause conflicts or be too large
 set_source_files_properties(${GEN_CPP} ${GEN_TPX_OPS_CPP} PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
-if(USE_DCU AND NOT MSVC)
+if((USE_DCU OR TP_FAST_CODEGEN_OPT OR TP_MACOS_FAST_DEV) AND NOT MSVC)
     # Generated operator and autograd dispatch shards are thin forwarding tables
     # (~90s each at -O3); compile them at -O1 and skip PCH (different -O level).
     set_source_files_properties(${GEN_CPP} ${GEN_TPX_OPS_CPP} PROPERTIES
@@ -2073,8 +2370,46 @@ if(USE_DCU AND NOT MSVC AND TP_DCU_DEVICE_SOURCES)
     target_sources(p10 PRIVATE $<TARGET_OBJECTS:p10_dcu>)
 endif()
 
+if(APPLE AND USE_MPS AND TP_MPS_BACKEND_SOURCES)
+    # Build Objective-C++ MPS sources in a dedicated OBJECT library so pure-C++
+    # p10 sources and ObjC++ MPS sources each get clean, non-overlapping PCHs
+    # and developers can compile-check MPS TUs via `ninja p10_mps`.
+    add_library(p10_mps OBJECT ${TP_MPS_BACKEND_SOURCES})
+    add_dependencies(p10_mps generate_code)
+    if(TP_MPS_EMBED_METALLIB)
+        add_dependencies(p10_mps mps_shaders)
+    endif()
+    get_target_property(_tp_p10_mps_includes p10 INCLUDE_DIRECTORIES)
+    get_target_property(_tp_p10_mps_defs p10 COMPILE_DEFINITIONS)
+    get_target_property(_tp_p10_mps_opts p10 COMPILE_OPTIONS)
+    if(_tp_p10_mps_includes)
+        target_include_directories(p10_mps PRIVATE ${_tp_p10_mps_includes})
+    endif()
+    if(_tp_p10_mps_defs)
+        target_compile_definitions(p10_mps PRIVATE ${_tp_p10_mps_defs})
+    endif()
+    target_compile_definitions(p10_mps PRIVATE p10_EXPORTS)
+    if(_tp_p10_mps_opts)
+        target_compile_options(p10_mps PRIVATE ${_tp_p10_mps_opts})
+    endif()
+    set_target_properties(p10_mps PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(TP_MPS_UNITY_BUILD)
+        set_target_properties(p10_mps PROPERTIES
+            UNITY_BUILD ON
+            UNITY_BUILD_BATCH_SIZE 8)
+    endif()
+    if(TP_USE_PCH)
+        # ProfilerMps.mm is pure C++ and does not need Metal/MPSGraph headers.
+        set_source_files_properties(src/ProfilerMps.mm PROPERTIES
+            SKIP_PRECOMPILE_HEADERS ON)
+        target_precompile_headers(p10_mps PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/mps/MPSPch.h")
+    endif()
+    target_sources(p10 PRIVATE $<TARGET_OBJECTS:p10_mps>)
+endif()
+
 # Optional C++20 STL precompiled header for pure-C++ p10 sources (safe because
-# device TUs live in p10_cuda / p10_cuda_flash / p10_dcu).
+# device/ObjC++ TUs live in p10_cuda / p10_cuda_flash / p10_dcu / p10_mps).
 if(TP_USE_PCH AND NOT MSVC AND NOT USE_ROCM AND NOT USE_METAX AND NOT USE_COREX)
     target_precompile_headers(p10 PRIVATE
         <algorithm>

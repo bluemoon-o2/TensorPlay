@@ -1,0 +1,87 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "macos-mps-dev",
+      "displayName": "macOS Apple Silicon MPS Fast Dev",
+      "description": "Fast incremental Apple Silicon (arm64) MPS build with Ninja, ccache, ObjC++/C++ PCH, Accelerate BLAS, sidecar metallib, and -O1 generated dispatch shards.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "TP_MACOS_FAST_DEV": "ON",
+        "TP_FAST_CODEGEN_OPT": "ON",
+        "TP_USE_PCH": "ON",
+        "TP_MPS_EMBED_METALLIB": "OFF",
+        "USE_MPS": "ON",
+        "USE_CUDA": "OFF",
+        "USE_ROCM": "OFF",
+        "USE_VULKAN": "OFF",
+        "USE_MKLDNN": "OFF",
+        "USE_NNPACK": "OFF",
+        "USE_TP_DISTRIBUTED": "ON",
+        "TP_USE_TB": "ON",
+        "TP_USE_GLOO": "OFF",
+        "TP_USE_MPI": "OFF",
+        "TP_USE_TENSORPIPE": "OFF",
+        "BLAS_PROVIDER": "Accelerate",
+        "USE_CCACHE": "ON",
+        "USE_SCCACHE": "OFF",
+        "BUILD_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "macos-mps-release",
+      "displayName": "macOS Apple Silicon MPS Release",
+      "description": "Full-optimization Apple Silicon (arm64) MPS build for release wheels and benchmarking.",
+      "inherits": "macos-mps-dev",
+      "cacheVariables": {
+        "TP_MACOS_FAST_DEV": "OFF",
+        "TP_FAST_CODEGEN_OPT": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "macos-mps-dev",
+      "displayName": "Build _C + p10 + mps_shaders",
+      "configurePreset": "macos-mps-dev",
+      "targets": ["_C"]
+    },
+    {
+      "name": "macos-mps-shaders",
+      "displayName": "Rebuild Metal shaders only (<2s, zero C++ relink)",
+      "configurePreset": "macos-mps-dev",
+      "targets": ["mps_shaders"]
+    },
+    {
+      "name": "macos-mps-kernels",
+      "displayName": "Rebuild libp10 + mps_shaders (skip _C/stubs)",
+      "configurePreset": "macos-mps-dev",
+      "targets": ["p10", "mps_shaders"]
+    },
+    {
+      "name": "macos-mps-objcxx",
+      "displayName": "Compile-check MPS .mm sources only",
+      "configurePreset": "macos-mps-dev",
+      "targets": ["p10_mps"]
+    },
+    {
+      "name": "macos-mps-release",
+      "displayName": "Build Release _C + p10 + mps_shaders",
+      "configurePreset": "macos-mps-release",
+      "targets": ["_C"]
+    }
+  ]
+}

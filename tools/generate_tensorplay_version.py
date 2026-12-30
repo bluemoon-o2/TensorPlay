@@ -241,30 +241,27 @@ if __name__ == "__main__":
         else:
             version = tag_to_version(tagged_version)
 
-    with open(version_path, "w") as f:
-        f.write("from typing import Optional\n\n")
-        f.write(
-            "__all__ = ['__version__', 'debug', 'cuda', 'git_version', "
-            "'hip', 'rocm', 'xpu', 'corex', 'corex_arch', "
-            "'metax', 'metax_arch', 'metax_stack', 'dcu', 'dcu_arch']\n"
-        )
-        f.write(f"__version__ = '{version}'\n")
-        # NB: This is not 100% accurate, because you could have built the
-        # library code with DEBUG, but csrc without DEBUG (in which case
-        # this would claim to be a release build when it's not.)
-        f.write(f"debug = {repr(bool(args.is_debug))}\n")
-        f.write(f"cuda: Optional[str] = {repr(args.cuda_version)}\n")
-        f.write(f"git_version = {repr(sha)}\n")
-        # Accelerator toolkit versions are only populated by the build lane
-        # that links them; every other field stays None so callers can probe
-        # uniformly and treat None as absent.
-        f.write(f"hip: Optional[str] = {repr(args.hip_version)}\n")
-        f.write(f"rocm: Optional[str] = {repr(args.rocm_version)}\n")
-        f.write("xpu: Optional[str] = None\n")
-        f.write(f"corex: Optional[str] = {repr(args.corex_version)}\n")
-        f.write(f"corex_arch: Optional[str] = {repr(args.corex_arch)}\n")
-        f.write(f"metax: Optional[str] = {repr(args.metax_version)}\n")
-        f.write(f"metax_arch: Optional[str] = {repr(args.metax_arch)}\n")
-        f.write(f"metax_stack: Optional[str] = {repr(args.metax_stack)}\n")
-        f.write(f"dcu: Optional[str] = {repr(args.dcu_version)}\n")
-        f.write(f"dcu_arch: Optional[str] = {repr(args.dcu_arch)}\n")
+    content = "".join([
+        "from typing import Optional\n\n",
+        "__all__ = ['__version__', 'debug', 'cuda', 'git_version', "
+        "'hip', 'rocm', 'xpu', 'corex', 'corex_arch', "
+        "'metax', 'metax_arch', 'metax_stack', 'dcu', 'dcu_arch']\n",
+        f"__version__ = '{version}'\n",
+        f"debug = {repr(bool(args.is_debug))}\n",
+        f"cuda: Optional[str] = {repr(args.cuda_version)}\n",
+        f"git_version = {repr(sha)}\n",
+        f"hip: Optional[str] = {repr(args.hip_version)}\n",
+        f"rocm: Optional[str] = {repr(args.rocm_version)}\n",
+        "xpu: Optional[str] = None\n",
+        f"corex: Optional[str] = {repr(args.corex_version)}\n",
+        f"corex_arch: Optional[str] = {repr(args.corex_arch)}\n",
+        f"metax: Optional[str] = {repr(args.metax_version)}\n",
+        f"metax_arch: Optional[str] = {repr(args.metax_arch)}\n",
+        f"metax_stack: Optional[str] = {repr(args.metax_stack)}\n",
+        f"dcu: Optional[str] = {repr(args.dcu_version)}\n",
+        f"dcu_arch: Optional[str] = {repr(args.dcu_arch)}\n",
+    ])
+    # Only rewrite when content actually changed so incremental builds do not
+    # bump tensorplay/version.py's mtime unnecessarily.
+    if not version_path.exists() or version_path.read_text() != content:
+        version_path.write_text(content)

@@ -52,6 +52,16 @@ else()
     # existence check CMake runs for target_sources at the owning scope.
     target_sources(p10 PRIVATE ${TPX_SOURCES})
     add_dependencies(p10 generate_code)
+    if((USE_DCU OR TP_FAST_CODEGEN_OPT OR TP_MACOS_FAST_DEV) AND NOT MSVC)
+        set_source_files_properties(
+            ${GEN_TPX_OPS_CPP}
+            ${GEN_TPX_AUTOGRAD_REG_CPP}
+            ${GEN_AUTOCAST_CPP}
+            TARGET_DIRECTORY p10
+            PROPERTIES
+                COMPILE_OPTIONS "-O1"
+                SKIP_PRECOMPILE_HEADERS ON)
+    endif()
 endif()
 
 # Engine.cpp instantiates cpu::veccomplex AVX2 inline helpers (VecComplex.h);

@@ -1,10 +1,12 @@
 name: mps_acceptance
 
 # MPS backend acceptance: builds the macOS arm64 wheel and runs the full MPS
-# test suite (test/mps/test_mps.py) on a Metal-capable runner.  The lane is
+# test suites (core, graph cache, LLM, next-gen, operator coverage, profiler +
+# ProcessGroupTB distributed, and macOS CI packaging) on a Metal-capable runner
+# (macos-26 by default for Metal 4 + ProcessGroupTB coverage; macos-15 selectable
+# via workflow_dispatch for backward-compatibility smoke).  The lane is
 # path-filtered on PRs so only changes that can affect the MPS backend pay for
 # a macOS wheel build; manual dispatches always run the full acceptance.
-# Main-branch pushes already run the same suite in trunk.yml's "mps" shard.
 
 on:
   pull_request:
@@ -14,13 +16,28 @@ on:
       - "p10/src/ProfilerMps.mm"
       - "p10/src/ProfilerGpu.cpp"
       - "p10/src/ProfilerCuptiStub.cpp"
+      - "src/distributed/tb/**"
+      - "tensorplay/mps/**"
       - "tensorplay/profiler/**"
-      - "test/mps/test_mps.py"
+      - "test/mps/**"
+      - "tools/stage_mps_shaders.py"
       - "p10/CMakeLists.txt"
+      - ".github/ci/macos/**"
       - ".github/workflows/mps-acceptance.yml"
       - ".github/workflows/_binary-build-test.yml"
   workflow_dispatch:
     inputs:
+      runs_on:
+        description: >-
+          macOS runner image used for the build and MPS acceptance run
+          (macos-26 tests Metal 4 + ProcessGroupTB; macos-15 exercises
+          macOS 15 backward-compatibility smoke).
+        required: false
+        type: choice
+        options:
+          - macos-26
+          - macos-15
+        default: macos-26
       pytest_extra_args:
         description: >-
           Extra pytest arguments for the MPS test run (e.g.
@@ -47,9 +64,9 @@ jobs:
     with:
       build_name: tensorplay-macos-arm64-py3_12-cpu
       build_environment: mps-acceptance-macos-arm64-py3_12
-      runs_on: macos-15
+      runs_on: ${{ inputs.runs_on || 'macos-26' }}
       python_version: "3.12"
-      test_matrix: '[{"name":"mps","test_files":"test/mps/test_mps.py test/mps/test_mps_graph_cache.py test/mps/test_mps_llm.py"}]'
-      pytest_extra_args: ${{ inputs.pytest_extra_args || '' }}
+      test_matrix: '[{"name":"mps","test_files":"test/mps/test_mps.py test/mps/test_mps_graph_cache.py test/mps/test_mps_llm.py test/mps/test_mps_nextgen.py test/mps/test_mps_op_coverage.py test/mps/test_mps_prof_dist.py test/mps/test_macos_ci_packaging.py"}]'
+      pytest_extra_args: ${{ inputs.pytest_extra_args != '' && format('--rootdir . {0}', inputs.pytest_extra_args) || '--rootdir .' }}
       upload_release: false
     secrets: inherit

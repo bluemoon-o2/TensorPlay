@@ -4,14 +4,16 @@ find_package(Threads REQUIRED)
 
 add_subdirectory(../p10/tests p10_tests)
 
-add_executable(test_process_group_gloo
-    cpp/distributed/test_process_group_gloo.cpp)
-target_compile_definitions(test_process_group_gloo
-    PRIVATE TENSORPLAY_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(test_process_group_gloo
-    PRIVATE tp_distributed pybind11::embed GTest::gtest Threads::Threads
-            tpx stax)
-add_test(NAME test_process_group_gloo COMMAND test_process_group_gloo)
+if(TARGET tp_distributed)
+    add_executable(test_process_group_gloo
+        cpp/distributed/test_process_group_gloo.cpp)
+    target_compile_definitions(test_process_group_gloo
+        PRIVATE TENSORPLAY_ROOT="${CMAKE_SOURCE_DIR}")
+    target_link_libraries(test_process_group_gloo
+        PRIVATE tp_distributed pybind11::embed GTest::gtest Threads::Threads
+                tpx stax)
+    add_test(NAME test_process_group_gloo COMMAND test_process_group_gloo)
+endif()
 
 add_subdirectory(cpp/vulkan)
 

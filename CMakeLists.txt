@@ -19,7 +19,19 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 if(APPLE)
     set(CMAKE_MACOSX_RPATH ON)
+    if("${CMAKE_OSX_ARCHITECTURES}" STREQUAL "" AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+        set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "Target macOS architecture" FORCE)
+    endif()
+    include(CheckLinkerFlag)
+    check_linker_flag(CXX "-Wl,-no_warn_duplicate_libraries" TP_HAVE_APPLE_NO_WARN_DUP_LIBS)
+    if(TP_HAVE_APPLE_NO_WARN_DUP_LIBS)
+        add_link_options(-Wl,-no_warn_duplicate_libraries)
+    endif()
 endif()
+option(TP_MACOS_FAST_DEV
+    "Enable fast incremental macOS Apple Silicon MPS developer build defaults" OFF)
+option(TP_FAST_CODEGEN_OPT
+    "Compile generated dispatch/binding shards at -O1 to cut cold build time" OFF)
 if(NOT WIN32)
     set(CMAKE_SKIP_BUILD_RPATH FALSE)
     set(CMAKE_BUILD_WITH_INSTALL_RPATH FALSE)
@@ -647,6 +659,25 @@ else()
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
         string(APPEND CMAKE_CXX_FLAGS " -fPIC")
     endif()
+    if(APPLE AND TP_MACOS_FAST_DEV)
+        # Applied via add_compile_options so -O2 follows CMAKE_CXX_FLAGS_RELEASE
+        # (-O3) uniformly across pure-C++ TUs (preserving PCH consistency) while
+        # per-source -O1 on generated forwarding shards still takes precedence
+        # and OBJCXX MPS kernels stay at -O3.
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-O2>)
+    endif()
+    if(APPLE AND USE_MPS)
+        string(APPEND CMAKE_OBJCXX_FLAGS
+            " -std=c++20 -Wall -Wextra"
+            " -Wno-unused-parameter"
+            " -Wno-missing-field-initializers"
+            " -Wno-unknown-pragmas"
+            " -Wno-deprecated-declarations"
+            " -Wno-objc-property-no-attribute")
+        if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+            string(APPEND CMAKE_OBJCXX_FLAGS " -O3")
+        endif()
+    endif()
 endif()
 
 option(WERROR "Treat compiler warnings as errors" OFF)
@@ -679,33 +710,37 @@ macro(tp_add_third_party DIRECTORY)
 endmacro()
 
 set(_tp_ccache_default OFF)
-if(USE_DCU AND NOT "$ENV{TP_S3_CACHE}" STREQUAL "1" AND NOT DEFINED ENV{SCCACHE_BUCKET})
-    find_program(_tp_ccache_probe ccache
-        HINTS "$ENV{HOME}/tensorplay-work/bin" "/tmp/tp-venv/bin")
+set(_tp_ccache_hints
+    "$ENV{HOME}/.local/bin"
+    "$ENV{HOME}/tensorplay-work/bin"
+    "/tmp/tp-venv/bin"
+    "/opt/homebrew/bin"
+    "/usr/local/bin")
+if((USE_DCU OR APPLE) AND NOT "$ENV{TP_S3_CACHE}" STREQUAL "1" AND NOT DEFINED ENV{SCCACHE_BUCKET})
+    find_program(_tp_ccache_probe ccache HINTS ${_tp_ccache_hints})
     if(_tp_ccache_probe)
         set(_tp_ccache_default ON)
     endif()
 endif()
-option(USE_CCACHE "Speed up rebuilds with ccache when found (preserves depfiles on C++/CUDA/HIP hits)" ${_tp_ccache_default})
+option(USE_CCACHE "Speed up rebuilds with ccache when found (preserves depfiles on C++/OBJCXX/CUDA/HIP hits)" ${_tp_ccache_default})
 option(USE_SCCACHE "Speed up rebuilds with the sccache compiler launcher when found" ON)
-if(USE_DCU AND NOT MSVC AND NOT "$ENV{TP_S3_CACHE}" STREQUAL "1" AND NOT DEFINED ENV{SCCACHE_BUCKET})
+if((USE_DCU OR APPLE) AND NOT MSVC AND NOT "$ENV{TP_S3_CACHE}" STREQUAL "1" AND NOT DEFINED ENV{SCCACHE_BUCKET})
     set(_tp_pch_default ON)
 else()
     set(_tp_pch_default OFF)
 endif()
-option(TP_USE_PCH "Use STL precompiled headers for pure-C++ p10 translation units" ${_tp_pch_default})
+option(TP_USE_PCH "Use precompiled headers for pure-C++ p10 and ObjC++ p10_mps translation units" ${_tp_pch_default})
 set(_tp_launcher_configured FALSE)
 if(USE_CCACHE)
-    find_program(CCACHE_EXECUTABLE ccache
-        HINTS "$ENV{HOME}/tensorplay-work/bin" "/tmp/tp-venv/bin")
+    find_program(CCACHE_EXECUTABLE ccache HINTS ${_tp_ccache_hints})
     if(CCACHE_EXECUTABLE)
-        if(USE_DCU)
+        if(USE_DCU OR APPLE OR TP_USE_PCH)
             set(_tp_ccache_cmd
-                "${CMAKE_COMMAND};-E;env;CCACHE_COMPILERCHECK=content;CCACHE_SLOPPINESS=pch_defines,time_macros;${CCACHE_EXECUTABLE}")
+                "${CMAKE_COMMAND};-E;env;CCACHE_COMPILERCHECK=content;CCACHE_PCH_EXTSUM=true;CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime;${CCACHE_EXECUTABLE}")
         else()
             set(_tp_ccache_cmd "${CCACHE_EXECUTABLE}")
         endif()
-        foreach(_LANG C CXX CUDA HIP)
+        foreach(_LANG C CXX OBJCXX CUDA HIP)
             set(CMAKE_${_LANG}_COMPILER_LAUNCHER
                 "${_tp_ccache_cmd}"
                 CACHE STRING "${_LANG} compiler launcher" FORCE)
@@ -729,7 +764,7 @@ endif()
 if(NOT _tp_launcher_configured AND USE_SCCACHE)
     find_program(SCCACHE_EXECUTABLE sccache)
     if(SCCACHE_EXECUTABLE)
-        foreach(_LANG C CXX CUDA HIP)
+        foreach(_LANG C CXX OBJCXX CUDA HIP)
             set(CMAKE_${_LANG}_COMPILER_LAUNCHER
                 "${SCCACHE_EXECUTABLE}"
                 CACHE STRING "${_LANG} compiler launcher")
@@ -988,6 +1023,28 @@ list(APPEND CMAKE_PREFIX_PATH "${PYBIND11_CMAKE_DIR}")
 find_package(pybind11 CONFIG REQUIRED)
 
 # --- Compute Backend Selection ---
+set(_tp_omp_lib_dir "")
+if(APPLE AND NOT OpenMP_CXX_FOUND)
+    set(_tp_omp_candidates "")
+    if(DEFINED OMP_PREFIX AND NOT "${OMP_PREFIX}" STREQUAL "")
+        list(APPEND _tp_omp_candidates "${OMP_PREFIX}")
+    elseif(DEFINED ENV{OMP_PREFIX} AND NOT "$ENV{OMP_PREFIX}" STREQUAL "")
+        list(APPEND _tp_omp_candidates "$ENV{OMP_PREFIX}")
+    endif()
+    list(APPEND _tp_omp_candidates
+        "$ENV{HOME}/.local/llvm-openmp"
+        "/opt/llvm-openmp")
+    foreach(_tp_omp_dir IN LISTS _tp_omp_candidates)
+        if(EXISTS "${_tp_omp_dir}/include/omp.h" AND EXISTS "${_tp_omp_dir}/lib/libomp.dylib")
+            set(OpenMP_CXX_FLAGS "-Xpreprocessor -fopenmp -I${_tp_omp_dir}/include" CACHE STRING "" FORCE)
+            set(OpenMP_CXX_LIB_NAMES "omp" CACHE STRING "" FORCE)
+            set(OpenMP_omp_LIBRARY "${_tp_omp_dir}/lib/libomp.dylib" CACHE FILEPATH "" FORCE)
+            set(_tp_omp_lib_dir "${_tp_omp_dir}/lib")
+            message(STATUS "Using macOS OpenMP prefix: ${_tp_omp_dir}")
+            break()
+        endif()
+    endforeach()
+endif()
 find_package(OpenMP)
 if(OpenMP_CXX_FOUND)
     message(STATUS "Found OpenMP")
@@ -1042,19 +1099,23 @@ option(USE_BLAS "Enable BLAS linear algebra acceleration" ON)
 # configure step; an explicit USE_VULKAN=ON keeps the hard errors so a
 # forced build surfaces what is actually missing.
 if(NOT DEFINED USE_VULKAN)
-    find_library(TP_VULKAN_PROBE_LIB NAMES vulkan libvulkan.so.1)
-    find_path(TP_VULKAN_PROBE_INCLUDE vulkan/vulkan.h
-        HINTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers"
-              "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include")
-    find_program(TP_VULKAN_PROBE_GLSLANG glslangValidator
-        PATHS "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin"
-        NO_DEFAULT_PATH)
-    if(TP_VULKAN_PROBE_LIB AND TP_VULKAN_PROBE_INCLUDE AND TP_VULKAN_PROBE_GLSLANG)
-        set(USE_VULKAN ON)
-    else()
+    if(APPLE)
         set(USE_VULKAN OFF)
-        if(TP_VULKAN_PROBE_LIB)
-            message(STATUS "Vulkan loader found but the headers or the GLSL compiler are missing; building without Vulkan support.")
+    else()
+        find_library(TP_VULKAN_PROBE_LIB NAMES vulkan libvulkan.so.1)
+        find_path(TP_VULKAN_PROBE_INCLUDE vulkan/vulkan.h
+            HINTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include")
+        find_program(TP_VULKAN_PROBE_GLSLANG glslangValidator
+            PATHS "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin"
+            NO_DEFAULT_PATH)
+        if(TP_VULKAN_PROBE_LIB AND TP_VULKAN_PROBE_INCLUDE AND TP_VULKAN_PROBE_GLSLANG)
+            set(USE_VULKAN ON)
+        else()
+            set(USE_VULKAN OFF)
+            if(TP_VULKAN_PROBE_LIB)
+                message(STATUS "Vulkan loader found but the headers or the GLSL compiler are missing; building without Vulkan support.")
+            endif()
         endif()
     endif()
 endif()
@@ -1073,12 +1134,26 @@ set(BLAS_COMPILE_DEFS "")
 set(BLAS_COMPILE_OPTIONS "")
 
 if(USE_BLAS)
-    # Default MKL; when it is absent the detector falls through to OpenBLAS
-    # (system, then the vendored copy below) so wheels never ship the
-    set(BLAS_PROVIDER "MKL" CACHE STRING "BLAS provider (MKL/OpenBLAS)")
-    set_property(CACHE BLAS_PROVIDER PROPERTY STRINGS "MKL" "OpenBLAS")
+    # Default Accelerate on Apple Silicon (zero third-party build time, native
+    # AMX BLAS); default MKL elsewhere with OpenBLAS fallback.
+    if(APPLE)
+        set(_tp_blas_provider_default "Accelerate")
+    else()
+        set(_tp_blas_provider_default "MKL")
+    endif()
+    set(BLAS_PROVIDER "${_tp_blas_provider_default}" CACHE STRING "BLAS provider (Accelerate/MKL/OpenBLAS)")
+    set_property(CACHE BLAS_PROVIDER PROPERTY STRINGS "Accelerate" "MKL" "OpenBLAS")
 
-    if(BLAS_PROVIDER STREQUAL "MKL")
+    if(APPLE AND BLAS_PROVIDER STREQUAL "Accelerate")
+        find_library(ACCELERATE_FRAMEWORK Accelerate)
+        if(ACCELERATE_FRAMEWORK)
+            list(APPEND COMPUTE_LIBS "${ACCELERATE_FRAMEWORK}")
+            set(BLAS_FOUND TRUE)
+            list(APPEND BLAS_COMPILE_DEFS "USE_BLAS" "USE_ACCELERATE")
+        endif()
+    endif()
+
+    if(NOT BLAS_FOUND AND BLAS_PROVIDER STREQUAL "MKL")
         if(NOT MKL_LINK)
             set(MKL_LINK "static")
         endif()
@@ -1292,7 +1367,12 @@ endif()
 # vendored source tree at third_party/oneDNN built as a static library with
 # the OMP CPU runtime (default), the graph API on Linux, and portable codegen
 # unless MKLDNN_USE_NATIVE_ARCH is set.
-option(USE_MKLDNN "Enable oneDNN for deep learning primitives" ON)
+if(APPLE)
+    set(_tp_mkldnn_default OFF)
+else()
+    set(_tp_mkldnn_default ON)
+endif()
+option(USE_MKLDNN "Enable oneDNN for deep learning primitives" ${_tp_mkldnn_default})
 option(USE_NATIVE_ARCH "Let dependencies tune for the build host (-march=native / HostOpts)" OFF)
 option(USE_NCCL "Use NCCL for tensorplay.distributed" ON)
 if(USE_ROCM OR USE_DCU)
@@ -1351,7 +1431,12 @@ if(USE_MKLDNN)
 endif()
 
 # --- NNPACK Integration ---
-option(USE_NNPACK "Use NNPACK" ON)
+if(APPLE)
+    set(_tp_nnpack_default OFF)
+else()
+    set(_tp_nnpack_default ON)
+endif()
+option(USE_NNPACK "Use NNPACK" ${_tp_nnpack_default})
 
 # ---[ NNPACK
 if(USE_NNPACK)
@@ -1490,6 +1575,9 @@ if(BLAS_PROVIDER STREQUAL "MKL" AND BLAS_FOUND)
 elseif(BLAS_PROVIDER STREQUAL "OpenBLAS" AND BLAS_FOUND)
     set(TP_MKL_INFO "OpenBLAS ${OpenBLAS_VERSION}")
     set(TP_LAPACK_INFO "LAPACK is enabled (via OpenBLAS)")
+elseif("USE_ACCELERATE" IN_LIST BLAS_COMPILE_DEFS AND BLAS_FOUND)
+    set(TP_MKL_INFO "Apple Accelerate")
+    set(TP_LAPACK_INFO "LAPACK is enabled (via Accelerate)")
 else()
     set(TP_MKL_INFO "N/A")
     set(TP_LAPACK_INFO "LAPACK is disabled")
@@ -1565,7 +1653,9 @@ tp_bool_to_onoff(USE_NNPACK)
 # Build Settings String
 set(TP_BUILD_SETTINGS_LIST)
 
-if(BLAS_PROVIDER STREQUAL "MKL")
+if("USE_ACCELERATE" IN_LIST BLAS_COMPILE_DEFS)
+    set(BLAS_INFO_VAL "accelerate")
+elseif(BLAS_PROVIDER STREQUAL "MKL")
     set(BLAS_INFO_VAL "mkl")
 else()
     set(BLAS_INFO_VAL "${BLAS_PROVIDER}")
@@ -1704,7 +1794,7 @@ set_source_files_properties(
     ${GEN_CPYTHON_CPPS} ${GEN_PYTHON_DISPATCH_CPP}
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
-if(USE_DCU AND NOT MSVC)
+if((USE_DCU OR TP_FAST_CODEGEN_OPT OR TP_MACOS_FAST_DEV) AND NOT MSVC)
     # Generated Python/C++ dispatch shards are thin arg-parsing and forwarding
     # glue; compiling them at -O1 cuts cold CXX build time substantially with
     # no impact on GPU kernel throughput.
@@ -1759,11 +1849,12 @@ if(NOT WIN32)
 endif()
 
 # ---------------------------------------------------------------------------
-# Distributed transports.  Non-Linux, non-Windows platforms default to the
-# CPU extension without distributed bindings; Windows uses the gloo transport
+# Distributed transports.  Linux builds enable gloo + MPI + tensorpipe + TB;
+# Apple builds enable the lightweight native Store + Thunderbolt 5 RDMA/TCP
+# ProcessGroupTB (zero gloo/MPI/tensorpipe dependencies); Windows uses gloo
 # when the build environment provides libuv, while RPC remains unavailable.
 # ---------------------------------------------------------------------------
-if(NOT LINUX AND NOT WIN32)
+if(NOT LINUX AND NOT WIN32 AND NOT APPLE)
     set(USE_TP_DISTRIBUTED OFF CACHE BOOL "Use distributed")
 else()
     set(USE_TP_DISTRIBUTED ON CACHE BOOL "Use distributed")
@@ -1785,15 +1876,17 @@ if(WIN32 AND USE_TP_DISTRIBUTED)
             "Windows distributed bindings disabled because libuv was not found")
     endif()
 endif()
-cmake_dependent_option(TP_USE_GLOO "Use the gloo process-group transport" ON
-    "USE_TP_DISTRIBUTED" OFF)
-# The tensorpipe sources use POSIX-only interfaces (ssize_t and the fd
-# sharing socket API) and do not compile under MSVC; Windows keeps the
-# gloo transport only.
-cmake_dependent_option(TP_USE_TENSORPIPE "Use the tensorpipe RPC transport" ON
+cmake_dependent_option(TP_USE_TB "Use the native Thunderbolt 5 RDMA / POSIX TCP process group" ON
     "USE_TP_DISTRIBUTED AND NOT WIN32" OFF)
+cmake_dependent_option(TP_USE_GLOO "Use the gloo process-group transport" ON
+    "USE_TP_DISTRIBUTED AND NOT APPLE" OFF)
+# The tensorpipe sources use POSIX-only interfaces (ssize_t and the fd
+# sharing socket API) and do not compile under MSVC; Windows and Apple omit
+# tensorpipe RPC.
+cmake_dependent_option(TP_USE_TENSORPIPE "Use the tensorpipe RPC transport" ON
+    "USE_TP_DISTRIBUTED AND NOT WIN32 AND NOT APPLE" OFF)
 cmake_dependent_option(TP_USE_MPI "Enable the MPI process group backend" ON
-    "USE_TP_DISTRIBUTED" OFF)
+    "USE_TP_DISTRIBUTED AND NOT APPLE" OFF)
 
 if(USE_METAX AND TP_USE_TENSORPIPE)
     # tensorpipe probes for a CUDA toolkit of its own and has no MACA
@@ -1888,10 +1981,10 @@ if(TARGET tensorpipe_cuda)
 endif()
 endif()
 
-# Process-group library.  Gloo sources join only when the transport was
-# built; the store layer and MPI backend stay available otherwise.
+# Process-group library: built when distributed support is enabled. On Apple
+# builds only Store + ProcessGroupTB are compiled (zero gloo/MPI/tensorpipe).
+if(USE_TP_DISTRIBUTED)
 set(TP_DISTRIBUTED_SOURCES
-    src/distributed/mpi/ProcessGroupMPI.cpp
     src/distributed/store/FileStore.cpp
     src/distributed/store/HashStore.cpp
     src/distributed/store/PrefixStore.cpp
@@ -1900,21 +1993,33 @@ set(TP_DISTRIBUTED_SOURCES
 )
 set(TP_DISTRIBUTED_LINK p10 pybind11::pybind11)
 set(TP_DISTRIBUTED_DEFINES)
+set(TP_DISTRIBUTED_INCLUDES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/distributed"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/distributed/autograd"
+    "${CMAKE_CURRENT_SOURCE_DIR}/p10/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tpx/include"
+)
+if(TP_USE_TB)
+    list(APPEND TP_DISTRIBUTED_SOURCES src/distributed/tb/ProcessGroupTB.cpp)
+    list(APPEND TP_DISTRIBUTED_DEFINES TP_USE_TB)
+    if(USE_MPS)
+        list(APPEND TP_DISTRIBUTED_DEFINES USE_MPS)
+    endif()
+endif()
 if(TP_USE_GLOO)
     list(APPEND TP_DISTRIBUTED_SOURCES src/distributed/gloo/ProcessGroupGloo.cpp)
     list(APPEND TP_DISTRIBUTED_LINK gloo)
     list(APPEND TP_DISTRIBUTED_DEFINES USE_P10D_GLOO)
+    list(APPEND TP_DISTRIBUTED_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/gloo")
+endif()
+if(TP_USE_MPI)
+    list(APPEND TP_DISTRIBUTED_SOURCES src/distributed/mpi/ProcessGroupMPI.cpp)
 endif()
 if(USE_DCU)
     list(APPEND TP_DISTRIBUTED_DEFINES USE_DCU)
 endif()
 add_library(tp_distributed STATIC ${TP_DISTRIBUTED_SOURCES})
-target_include_directories(tp_distributed
-    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/distributed"
-           "${CMAKE_CURRENT_SOURCE_DIR}/src/distributed/autograd"
-           "${CMAKE_CURRENT_SOURCE_DIR}/p10/include"
-           "${CMAKE_CURRENT_SOURCE_DIR}/tpx/include"
-           "${CMAKE_CURRENT_SOURCE_DIR}/third_party/gloo")
+target_include_directories(tp_distributed PUBLIC ${TP_DISTRIBUTED_INCLUDES})
 target_link_libraries(tp_distributed PUBLIC ${TP_DISTRIBUTED_LINK})
 target_compile_definitions(tp_distributed PUBLIC ${TP_DISTRIBUTED_DEFINES})
 
@@ -1927,6 +2032,7 @@ if(TP_USE_MPI)
     else()
         message(STATUS "MPI runtime not found; the MPI backend stays disabled")
     endif()
+endif()
 endif()
 
 # Python Bindings
@@ -2040,6 +2146,11 @@ endif()
 if(UNIX AND NOT APPLE)
     target_compile_options(_C PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(_C PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL)
+elseif(APPLE AND NOT TP_MACOS_FAST_DEV)
+    target_link_options(_C PRIVATE -Wl,-dead_strip)
+endif()
+if(APPLE AND USE_MPS AND TARGET mps_shaders)
+    add_dependencies(_C mps_shaders)
 endif()
 set_target_properties(_C PROPERTIES UNITY_BUILD ON)
 if(CMAKE_GENERATOR MATCHES "Ninja")
@@ -2069,9 +2180,12 @@ target_include_directories(_C PRIVATE "${TP_NUMPY_INCLUDE}")
 # Transport selection follows the dependent options above; the fallback
 # branch keeps the wheel buildable where a transport is unavailable.
 if(TARGET tp_python)
-    target_link_libraries(_C PRIVATE p10 tpx stax tp_python tp_distributed)
+    target_link_libraries(_C PRIVATE p10 tpx stax tp_python)
 else()
-    target_link_libraries(_C PRIVATE p10 tpx stax tp_distributed)
+    target_link_libraries(_C PRIVATE p10 tpx stax)
+endif()
+if(TARGET tp_distributed)
+    target_link_libraries(_C PRIVATE tp_distributed)
 endif()
 if(TP_USE_TENSORPIPE)
     target_link_libraries(_C PRIVATE tensorpipe)
@@ -2282,6 +2396,10 @@ if(NOT WIN32)
     if(USE_DCU AND TP_DCU_LIBRARY_DIR)
         list(APPEND _tp_lib_rpath "${TP_DCU_LIBRARY_DIR}")
         list(APPEND _tp_ext_rpath "${TP_DCU_LIBRARY_DIR}")
+    endif()
+    if(APPLE AND _tp_omp_lib_dir)
+        list(APPEND _tp_lib_rpath "${_tp_omp_lib_dir}")
+        list(APPEND _tp_ext_rpath "${_tp_omp_lib_dir}")
     endif()
     set_target_properties(p10 stax PROPERTIES
         INSTALL_RPATH "${_tp_lib_rpath}"

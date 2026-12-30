@@ -8,49 +8,70 @@ caller (build.sh) can source them into the wheel build subprocess.
 Without that handoff the exports made here die with this process.
 
 Environment variables written (to --env-out):
-    OMP_PREFIX - if /opt/llvm-openmp exists it is exported so the build
-                 links the conda-forge libomp (supports older macOS than
-                 the Homebrew build). See install_libomp.sh.
-    MACOSX_DEPLOYMENT_TARGET - the runner's macOS major release unless the
-                 environment already pins one, so the wheel stays installable
-                 on the image that built it.
-    (plus the static macOS build flags in MACOS_BUILD_ENV)
+    OMP_PREFIX - if ~/.local/llvm-openmp or /opt/llvm-openmp exists it is
+                 exported so the build links the conda-forge libomp (supports
+                 older macOS than the Homebrew build). See install_libomp.sh.
+    MACOSX_DEPLOYMENT_TARGET - defaults to 15.0 unless the environment already
+                 pins one, so a single macosx_15_0_arm64 wheel built on
+                 macos-26 installs and runs across macOS 15, 26, and 27 on
+                 M1-M6 Macs while activating Metal 4 / MPP / TB5 RDMA at
+                 runtime on macOS 26+.
+    (plus the static macOS build flags in MACOS_BUILD_ENV, including
+     USE_TP_DISTRIBUTED=1 for the native ProcessGroupTB backend)
 """
 
 import argparse
 import os
-import platform
+import shutil
 from pathlib import Path
 
 
-# macOS arm64 build flags. oneDNN is off on Apple silicon.  The deployment
-# target is not pinned here: a fixed release produces a wheel whose platform
-# tag is newer than the runner image of any lane that builds on an older
-# image, and that image then refuses to install the wheel.
+DEFAULT_DEPLOYMENT_TARGET = "15.0"
+
+# macOS Apple Silicon (arm64) build flags. Accelerate provides native AMX BLAS;
+# oneDNN and NNPACK stay off on Apple Silicon. USE_TP_DISTRIBUTED=1 compiles
+# the native ProcessGroupTB (Thunderbolt 5 RDMA via runtime dlopen + POSIX TCP)
+# backend with zero Gloo/MPI/TensorPipe dependencies.
 MACOS_BUILD_ENV: dict[str, str] = {
     "TENSORPLAY_BINARY_BUILD": "1",
+    "CMAKE_OSX_ARCHITECTURES": "arm64",
     "USE_CUDA": "0",
-    "USE_TP_DISTRIBUTED": "0",
+    "USE_MPS": "1",
+    "USE_TP_DISTRIBUTED": "1",
     "USE_MKLDNN": "OFF",
+    "USE_NNPACK": "OFF",
+    "BLAS_PROVIDER": "Accelerate",
+    "TP_USE_PCH": "ON",
 }
 
 
 def deployment_target() -> str:
-    """Lowest macOS the wheel may run on: the runner's own major release.
+    """Lowest macOS release the wheel may run on (default: 15.0).
 
     An explicit ``MACOSX_DEPLOYMENT_TARGET`` in the environment wins; the
-    default keeps the wheel installable on the image that produced it.
+    default emits ``macosx_15_0_arm64`` wheels that run across macOS 15-27 on
+    all Apple Silicon generations (M1-M6).
     """
-    override = os.environ.get("MACOSX_DEPLOYMENT_TARGET")
+    override = os.environ.get("MACOSX_DEPLOYMENT_TARGET", "").strip()
     if override:
         return override
-    release = platform.mac_ver()[0]
-    if not release:
-        return "26.0"
-    return f"{release.split('.')[0]}.0"
+    return DEFAULT_DEPLOYMENT_TARGET
 
 
-OMP_PREFIX = Path("/opt/llvm-openmp")
+def find_omp_prefix() -> Path | None:
+    candidates: list[Path] = []
+    if env_prefix := os.environ.get("OMP_PREFIX"):
+        candidates.append(Path(env_prefix))
+    candidates.extend([
+        Path.home() / ".local" / "llvm-openmp",
+        Path("/opt/llvm-openmp"),
+    ])
+    for candidate in candidates:
+        if (candidate / "include" / "omp.h").is_file() and (
+            candidate / "lib" / "libomp.dylib"
+        ).is_file():
+            return candidate
+    return None
 
 
 def shell_export_lines(env: dict[str, str]) -> list[str]:
@@ -73,11 +94,24 @@ def main() -> None:
 
     env_out = dict(MACOS_BUILD_ENV)
     env_out["MACOSX_DEPLOYMENT_TARGET"] = deployment_target()
-    # Prefer the conda-forge libomp staged at /opt/llvm-openmp; otherwise
-    # the build falls back to the Homebrew libomp installed by
-    # build_install_deps.py.
-    if OMP_PREFIX.is_dir():
-        env_out["OMP_PREFIX"] = str(OMP_PREFIX)
+    if distributed_override := os.environ.get("USE_TP_DISTRIBUTED", "").strip():
+        env_out["USE_TP_DISTRIBUTED"] = distributed_override
+    # Prefer user-space or staged libomp; when absent the native std::thread
+    # pool in p10/src/Parallel.cpp handles CPU parallelism without OpenMP.
+    if omp_prefix := find_omp_prefix():
+        env_out["OMP_PREFIX"] = str(omp_prefix)
+
+    # Prefer ccache for local/snapshot builds (preserves depfiles and caches
+    # ObjC++ .mm TUs); keep sccache only when an S3 cache bucket is configured.
+    use_s3 = os.environ.get("TP_S3_CACHE") == "1" or bool(
+        os.environ.get("SCCACHE_BUCKET")
+    )
+    if not use_s3 and (
+        shutil.which("ccache")
+        or (Path.home() / ".local" / "bin" / "ccache").is_file()
+    ):
+        env_out["USE_CCACHE"] = "ON"
+        env_out["USE_SCCACHE"] = "OFF"
 
     if args.env_out is not None:
         args.env_out.write_text("\n".join(shell_export_lines(env_out)) + "\n")
