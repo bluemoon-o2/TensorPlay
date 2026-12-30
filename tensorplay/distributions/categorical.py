@@ -1,13 +1,24 @@
 # mypy: allow-untyped-defs
 
 import tensorplay
+import tensorplay.nn.functional as F
 from tensorplay import nan, Tensor
 from tensorplay.distributions import constraints
-from tensorplay.distributions.distribution import Distribution
+from tensorplay.distributions.distribution import (
+    Distribution,
+    _is_tracing_or_compiling,
+)
 from tensorplay.distributions.utils import lazy_property, logits_to_probs, probs_to_logits
 
 
 __all__ = ["Categorical"]
+
+_MPS_CATEGORICAL_SAMPLE = getattr(
+    tensorplay._C, "_mps_categorical_sample", None
+)
+_MIN_REAL_BY_DTYPE: dict = {}
+_INT_INTERVAL_CACHE: dict[int, constraints.Constraint] = {}
+_EMPTY_SIZE = tensorplay.Size()
 
 
 class Categorical(Distribution):
@@ -75,12 +86,14 @@ class Categorical(Distribution):
                 raise ValueError("`logits` parameter must be at least one-dimensional.")
             # Normalize
             # pyrefly: ignore [read-only]
-            self.logits = logits - logits.logsumexp(dim=-1, keepdim=True)
+            if logits.is_floating_point():
+                self.logits = F.log_softmax(logits, dim=-1)
+            else:
+                self.logits = logits - logits.logsumexp(dim=-1, keepdim=True)
         self._param = self.probs if probs is not None else self.logits
-        self._num_events = self._param.size()[-1]
-        batch_shape = (
-            self._param.size()[:-1] if self._param.ndimension() > 1 else tensorplay.Size()
-        )
+        param_shape = self._param.shape
+        self._num_events = param_shape[-1]
+        batch_shape = param_shape[:-1] if len(param_shape) > 1 else _EMPTY_SIZE
         # pyrefly: ignore [bad-argument-type]
         super().__init__(batch_shape, validate_args=validate_args)
 
@@ -105,7 +118,14 @@ class Categorical(Distribution):
     @constraints.dependent_property(is_discrete=True, event_dim=0)
     # pyrefly: ignore [bad-override]
     def support(self):
-        return constraints.integer_interval(0, self._num_events - 1)
+        k = self._num_events
+        if k <= 4096:
+            cached = _INT_INTERVAL_CACHE.get(k)
+            if cached is None:
+                cached = constraints.integer_interval(0, k - 1)
+                _INT_INTERVAL_CACHE[k] = cached
+            return cached
+        return constraints.integer_interval(0, k - 1)
 
     @lazy_property
     def logits(self) -> Tensor:
@@ -141,23 +161,51 @@ class Categorical(Distribution):
             device=self.probs.device,
         )
 
-    def sample(self, sample_shape=tensorplay.Size()):
-        if not isinstance(sample_shape, tensorplay.Size):
-            sample_shape = tensorplay.Size(sample_shape)
+    def sample(self, sample_shape=_EMPTY_SIZE):
+        if sample_shape == _EMPTY_SIZE:
+            num_samples = 1
+            out_shape = self._batch_shape
+        else:
+            if not isinstance(sample_shape, tensorplay.Size):
+                sample_shape = tensorplay.Size(sample_shape)
+            num_samples = sample_shape.numel()
+            out_shape = self._extended_shape(sample_shape)
+        if (
+            _MPS_CATEGORICAL_SAMPLE is not None
+            and self._param.device.type == "mps"
+            and self._param.is_floating_point()
+            and 1 <= self._num_events <= 4096
+            and not _is_tracing_or_compiling(self._param)
+        ):
+            if "probs" in self.__dict__:
+                param_2d = self.probs.reshape(-1, self._num_events)
+                samples_2d = _MPS_CATEGORICAL_SAMPLE(param_2d, num_samples, False)
+            else:
+                param_2d = self.logits.reshape(-1, self._num_events)
+                samples_2d = _MPS_CATEGORICAL_SAMPLE(param_2d, num_samples, True)
+            return samples_2d.reshape(out_shape)
         probs_2d = self.probs.reshape(-1, self._num_events)
-        samples_2d = tensorplay.multinomial(probs_2d, sample_shape.numel(), True).T
-        return samples_2d.reshape(self._extended_shape(sample_shape))
+        samples_2d = tensorplay.multinomial(probs_2d, num_samples, True).T
+        return samples_2d.reshape(out_shape)
 
     def log_prob(self, value):
         if self._validate_args:
             self._validate_sample(value)
-        value = value.long().unsqueeze(-1)
+        if value.dtype != tensorplay.int64:
+            value = value.long()
+        if value.shape == self._batch_shape:
+            return self.logits.gather(-1, value.unsqueeze(-1)).squeeze(-1)
+        value = value.unsqueeze(-1)
         value, log_pmf = tensorplay.broadcast_tensors(value, self.logits)
         value = value[..., :1]
         return log_pmf.gather(-1, value).squeeze(-1)
 
     def entropy(self):
-        min_real = tensorplay.finfo(self.logits.dtype).min
+        dt = self.logits.dtype
+        min_real = _MIN_REAL_BY_DTYPE.get(dt)
+        if min_real is None:
+            min_real = tensorplay.finfo(dt).min
+            _MIN_REAL_BY_DTYPE[dt] = min_real
         logits = tensorplay.clamp(self.logits, min=min_real)
         p_log_p = logits * self.probs
         return -p_log_p.sum(-1)

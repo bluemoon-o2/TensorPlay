@@ -22,6 +22,7 @@
 #include "CudaTunable.h"
 #include "CUDNNAttention.h"
 #include "CUDARuntime.h"
+#include "GatedDeltaKernels.h"
 #include <cuda_runtime.h>
 // CUDA 13 dropped the standalone profiler header while keeping the entry
 // points in the runtime: declare the two documented signatures here.
@@ -35,6 +36,7 @@ cudaError_t cudaProfilerStop(void);
 #endif
 #endif
 #ifdef USE_MPS
+#include "GatedDeltaKernels.h"
 #include "backend/mps/MPSDevice.h"
 #endif
 #include <cstdlib>
@@ -146,6 +148,291 @@ namespace cuda {
 P10_API int64_t getCudnnRuntimeVersion();
 }  // namespace cuda
 }  // namespace tensorplay
+#endif
+
+#ifdef USE_MPS
+namespace tensorplay {
+namespace mps {
+P10_API std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor>
+mps_lstm_fwd(
+    const Tensor& input, const Tensor& h0, const Tensor& c0,
+    const std::vector<Tensor>& params, bool has_biases, int64_t num_layers,
+    bool bidirectional, bool batch_first, bool save_for_bwd);
+
+P10_API std::tuple<Tensor, Tensor, Tensor, std::vector<Tensor>>
+mps_lstm_bwd(
+    const std::optional<Tensor>& grad_output_opt,
+    const std::optional<Tensor>& grad_hn_opt,
+    const std::optional<Tensor>& grad_cn_opt,
+    const Tensor& input, const Tensor& h0, const Tensor& c0,
+    const Tensor& h_all_save, const Tensor& c_all_save,
+    const Tensor& ws_all_save, const Tensor& layer_inputs_save,
+    const std::vector<Tensor>& params, bool has_biases, int64_t num_layers,
+    bool bidirectional, bool batch_first, bool need_grad_input);
+
+P10_API std::optional<Tensor> clip_grad_norm_mps(
+    const std::vector<Tensor>& grads, double max_norm, double norm_type);
+
+P10_API std::optional<Tensor> total_norm_mps(
+    const std::vector<Tensor>& tensors, double norm_type);
+
+P10_API int mps_validate_all(
+    const Tensor& self, int mode, double lo_f, double hi_f, int64_t lo_i,
+    int64_t hi_i);
+
+P10_API Tensor mps_categorical_sample(
+    const Tensor& param_2d, int64_t num_samples, bool from_logits);
+
+P10_API Tensor mps_fused_ce_fwd_infer(
+    const Tensor& logits, const Tensor& target, int64_t ignore_index,
+    int64_t reduction);
+
+P10_API std::tuple<Tensor, Tensor, Tensor, Tensor> mps_fused_ce_fwd_train(
+    const Tensor& logits, const Tensor& target, int64_t ignore_index,
+    int64_t reduction);
+
+P10_API Tensor mps_fused_ce_bwd_out(
+    const Tensor& logits, const Tensor& target, const Tensor& maxes,
+    const Tensor& sums, const Tensor& grad_out, const Tensor& inv_valid,
+    int64_t ignore_index, bool scalar_grad);
+
+P10_API Tensor mps_rms_norm_infer(
+    const Tensor& input, const std::optional<Tensor>& weight, double eps);
+
+P10_API Tensor mps_rms_norm_infer_ptr(
+    const Tensor& input, const Tensor* weight_ptr, double eps);
+}  // namespace mps
+namespace tpx {
+TENSORPLAY_API Tensor mps_fused_ce_autograd(
+    const Tensor& logits, const Tensor& target, int64_t ignore_index,
+    int64_t reduction);
+}  // namespace tpx
+}  // namespace tensorplay
+
+namespace {
+
+PyObject* mps_rms_norm_infer_fastcall(PyObject*, PyObject* const* args,
+                                      Py_ssize_t nargs, PyObject* kwnames) {
+    PyObject* input_obj = nullptr;
+    PyObject* weight_obj = Py_None;
+    PyObject* eps_obj = nullptr;
+
+    if (kwnames == nullptr && nargs == 3) {
+        input_obj = args[0];
+        weight_obj = args[1];
+        eps_obj = args[2];
+    } else {
+        if (nargs > 3) {
+            PyErr_SetString(
+                PyExc_TypeError,
+                "_mps_rms_norm_infer() takes at most 3 positional arguments");
+            return nullptr;
+        }
+        bool has_in = false, has_w = false, has_eps = false;
+        if (nargs >= 1) { input_obj = args[0]; has_in = true; }
+        if (nargs >= 2) { weight_obj = args[1]; has_w = true; }
+        if (nargs >= 3) { eps_obj = args[2]; has_eps = true; }
+        if (kwnames != nullptr) {
+            const Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+            for (Py_ssize_t i = 0; i < nkw; ++i) {
+                const char* key = PyUnicode_AsUTF8(PyTuple_GET_ITEM(kwnames, i));
+                if (key == nullptr) return nullptr;
+                PyObject* val = args[nargs + i];
+                if (std::strcmp(key, "input") == 0) {
+                    if (has_in) {
+                        PyErr_SetString(PyExc_TypeError,
+                                        "_mps_rms_norm_infer() got multiple values for argument 'input'");
+                        return nullptr;
+                    }
+                    input_obj = val;
+                    has_in = true;
+                } else if (std::strcmp(key, "weight") == 0) {
+                    if (has_w) {
+                        PyErr_SetString(PyExc_TypeError,
+                                        "_mps_rms_norm_infer() got multiple values for argument 'weight'");
+                        return nullptr;
+                    }
+                    weight_obj = val;
+                    has_w = true;
+                } else if (std::strcmp(key, "eps") == 0) {
+                    if (has_eps) {
+                        PyErr_SetString(PyExc_TypeError,
+                                        "_mps_rms_norm_infer() got multiple values for argument 'eps'");
+                        return nullptr;
+                    }
+                    eps_obj = val;
+                    has_eps = true;
+                } else {
+                    PyErr_Format(PyExc_TypeError,
+                                 "_mps_rms_norm_infer() got an unexpected keyword argument '%s'",
+                                 key);
+                    return nullptr;
+                }
+            }
+        }
+        if (!has_in) {
+            PyErr_SetString(PyExc_TypeError,
+                            "_mps_rms_norm_infer() missing required argument: 'input'");
+            return nullptr;
+        }
+    }
+
+    Tensor* in_ptr = tensorplay::python_c::tpx_py_tensor_ptr(input_obj);
+    if (in_ptr == nullptr) {
+        PyErr_SetString(PyExc_TypeError,
+                        "_mps_rms_norm_infer(): 'input' must be a Tensor");
+        return nullptr;
+    }
+    const Tensor* w_ptr = nullptr;
+    if (weight_obj != Py_None) {
+        w_ptr = tensorplay::python_c::tpx_py_tensor_ptr(weight_obj);
+        if (w_ptr == nullptr) {
+            PyErr_SetString(PyExc_TypeError,
+                            "_mps_rms_norm_infer(): 'weight' must be a Tensor or None");
+            return nullptr;
+        }
+    }
+    double eps = 1e-6;
+    if (eps_obj != nullptr) {
+        if (PyFloat_CheckExact(eps_obj)) {
+            eps = PyFloat_AS_DOUBLE(eps_obj);
+        } else {
+            eps = PyFloat_AsDouble(eps_obj);
+            if (eps == -1.0 && PyErr_Occurred()) {
+                return nullptr;
+            }
+        }
+    }
+
+    try {
+        Tensor res;
+        if (in_ptr->numel() > 65536) {
+            tensorplay::python_c::tpx_py_GilRelease gil;
+            res = tensorplay::mps::mps_rms_norm_infer_ptr(*in_ptr, w_ptr, eps);
+        } else {
+            res = tensorplay::mps::mps_rms_norm_infer_ptr(*in_ptr, w_ptr, eps);
+        }
+        return tensorplay::python_c::tpx_py_wrap(std::move(res));
+    } catch (const std::exception& e) {
+        tensorplay::python_c::tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+PyObject* mps_fused_ce_fastcall(PyObject*, PyObject* const* args,
+                                Py_ssize_t nargs, PyObject* kwnames) {
+    PyObject* logits_obj = nullptr;
+    PyObject* target_obj = nullptr;
+    PyObject* ignore_obj = nullptr;
+    PyObject* red_obj = nullptr;
+
+    if (kwnames == nullptr && nargs == 4) {
+        logits_obj = args[0];
+        target_obj = args[1];
+        ignore_obj = args[2];
+        red_obj = args[3];
+    } else {
+        if (nargs > 4) {
+            PyErr_SetString(
+                PyExc_TypeError,
+                "_mps_fused_ce() takes at most 4 positional arguments");
+            return nullptr;
+        }
+        bool has_l = false, has_t = false, has_ig = false, has_r = false;
+        if (nargs >= 1) { logits_obj = args[0]; has_l = true; }
+        if (nargs >= 2) { target_obj = args[1]; has_t = true; }
+        if (nargs >= 3) { ignore_obj = args[2]; has_ig = true; }
+        if (nargs >= 4) { red_obj = args[3]; has_r = true; }
+        if (kwnames != nullptr) {
+            const Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+            for (Py_ssize_t i = 0; i < nkw; ++i) {
+                const char* key = PyUnicode_AsUTF8(PyTuple_GET_ITEM(kwnames, i));
+                if (key == nullptr) return nullptr;
+                PyObject* val = args[nargs + i];
+                if (std::strcmp(key, "logits") == 0) {
+                    if (has_l) {
+                        PyErr_SetString(PyExc_TypeError,
+                                        "_mps_fused_ce() got multiple values for argument 'logits'");
+                        return nullptr;
+                    }
+                    logits_obj = val;
+                    has_l = true;
+                } else if (std::strcmp(key, "target") == 0) {
+                    if (has_t) {
+                        PyErr_SetString(PyExc_TypeError,
+                                        "_mps_fused_ce() got multiple values for argument 'target'");
+                        return nullptr;
+                    }
+                    target_obj = val;
+                    has_t = true;
+                } else if (std::strcmp(key, "ignore_index") == 0) {
+                    if (has_ig) {
+                        PyErr_SetString(PyExc_TypeError,
+                                        "_mps_fused_ce() got multiple values for argument 'ignore_index'");
+                        return nullptr;
+                    }
+                    ignore_obj = val;
+                    has_ig = true;
+                } else if (std::strcmp(key, "reduction") == 0) {
+                    if (has_r) {
+                        PyErr_SetString(PyExc_TypeError,
+                                        "_mps_fused_ce() got multiple values for argument 'reduction'");
+                        return nullptr;
+                    }
+                    red_obj = val;
+                    has_r = true;
+                } else {
+                    PyErr_Format(PyExc_TypeError,
+                                 "_mps_fused_ce() got an unexpected keyword argument '%s'",
+                                 key);
+                    return nullptr;
+                }
+            }
+        }
+        if (!has_l || !has_t) {
+            PyErr_SetString(PyExc_TypeError,
+                            "_mps_fused_ce() missing required positional arguments");
+            return nullptr;
+        }
+    }
+
+    Tensor* l_ptr = tensorplay::python_c::tpx_py_tensor_ptr(logits_obj);
+    Tensor* t_ptr = tensorplay::python_c::tpx_py_tensor_ptr(target_obj);
+    if (l_ptr == nullptr || t_ptr == nullptr) {
+        PyErr_SetString(PyExc_TypeError,
+                        "_mps_fused_ce(): 'logits' and 'target' must be Tensors");
+        return nullptr;
+    }
+    int64_t ignore_index = -100;
+    if (ignore_obj != nullptr) {
+        ignore_index = static_cast<int64_t>(PyLong_AsLongLong(ignore_obj));
+        if (ignore_index == -1 && PyErr_Occurred()) {
+            return nullptr;
+        }
+    }
+    int64_t reduction = 1;
+    if (red_obj != nullptr) {
+        reduction = static_cast<int64_t>(PyLong_AsLongLong(red_obj));
+        if (reduction == -1 && PyErr_Occurred()) {
+            return nullptr;
+        }
+    }
+
+    try {
+        Tensor res;
+        {
+            tensorplay::python_c::tpx_py_GilRelease gil;
+            res = tensorplay::tpx::mps_fused_ce_autograd(
+                *l_ptr, *t_ptr, ignore_index, reduction);
+        }
+        return tensorplay::python_c::tpx_py_wrap(std::move(res));
+    } catch (const std::exception& e) {
+        tensorplay::python_c::tpx_py_set_error(e);
+        return nullptr;
+    }
+}
+
+}  // namespace
 #endif
 
 namespace {
@@ -2147,6 +2434,329 @@ PYBIND11_MODULE(_C, m) {
     m.def("_swap_tensor_impl", [](py::object first, py::object second) {
         tensorplay::python_c::tpx_py_swap_tensor_impl(first.ptr(), second.ptr());
     }, "first"_a, "second"_a);
+
+#if defined(USE_CUDA) || defined(USE_MPS)
+    m.def("_gdn_conv1d_silu_step",
+          [](Tensor& conv_state, const Tensor& x, const Tensor& weight,
+             const std::optional<Tensor>& bias,
+             const std::optional<Tensor>& active_mask) {
+              py::gil_scoped_release release;
+#ifdef USE_MPS
+              if (conv_state.device().is_mps()) {
+                  return tensorplay::mps::gdn_conv1d_silu_step_mps(
+                      conv_state, x, weight, bias, active_mask);
+              }
+#endif
+#ifdef USE_CUDA
+              return tensorplay::cuda::gdn_conv1d_silu_step_cuda(
+                  conv_state, x, weight, bias, active_mask);
+#else
+              TP_THROW(RuntimeError,
+                       "_gdn_conv1d_silu_step: unsupported device ",
+                       conv_state.device().toString());
+#endif
+          },
+          "conv_state"_a, "x"_a, "weight"_a,
+          py::arg("bias") = std::nullopt,
+          py::arg("active_mask") = std::nullopt);
+    m.def("_gdn_decode_step",
+          [](const Tensor& q, const Tensor& k, const Tensor& v,
+             const Tensor& a, const Tensor& b, const Tensor& A_log,
+             const Tensor& dt_bias, Tensor& state, const Tensor& norm_weight,
+             const Tensor& z, const std::optional<Tensor>& active_mask,
+             double scale, double eps, bool output_gate_sigmoid) {
+              py::gil_scoped_release release;
+#ifdef USE_MPS
+              if (state.device().is_mps()) {
+                  return tensorplay::mps::gdn_decode_step_mps(
+                      q, k, v, a, b, A_log, dt_bias, state, norm_weight, z,
+                      active_mask, scale, eps, output_gate_sigmoid);
+              }
+#endif
+#ifdef USE_CUDA
+              return tensorplay::cuda::gdn_decode_step_cuda(
+                  q, k, v, a, b, A_log, dt_bias, state, norm_weight, z,
+                  active_mask, scale, eps, output_gate_sigmoid);
+#else
+              TP_THROW(RuntimeError,
+                       "_gdn_decode_step: unsupported device ",
+                       state.device().toString());
+#endif
+          },
+          "q"_a, "k"_a, "v"_a, "a"_a, "b"_a, "A_log"_a, "dt_bias"_a,
+          "state"_a, "norm_weight"_a, "z"_a,
+          py::arg("active_mask") = std::nullopt,
+          py::arg("scale") = 1.0,
+          py::arg("eps") = 1e-6,
+          py::arg("output_gate_sigmoid") = false);
+#ifdef USE_CUDA
+    m.def("_sdpa_decode_gqa",
+          [](const Tensor& query, const Tensor& key, const Tensor& value,
+             const std::optional<Tensor>& attn_mask,
+             std::optional<double> scale) {
+              py::gil_scoped_release release;
+              return tensorplay::cuda::sdpa_decode_gqa_cuda(
+                  query, key, value, attn_mask, scale);
+          },
+          "query"_a, "key"_a, "value"_a,
+          py::arg("attn_mask") = std::nullopt,
+          py::arg("scale") = std::nullopt);
+#endif
+    m.def("_kv_cache_update",
+          [](Tensor& k_cache, Tensor& v_cache, const Tensor& k_new,
+             const Tensor& v_new, const Tensor& cache_pos) {
+              py::gil_scoped_release release;
+#ifdef USE_MPS
+              if (k_cache.device().is_mps()) {
+                  tensorplay::mps::kv_cache_update_mps(
+                      k_cache, v_cache, k_new, v_new, cache_pos);
+                  return;
+              }
+#endif
+#ifdef USE_CUDA
+              tensorplay::cuda::kv_cache_update_cuda(
+                  k_cache, v_cache, k_new, v_new, cache_pos);
+#else
+              TP_THROW(RuntimeError,
+                       "_kv_cache_update: unsupported device ",
+                       k_cache.device().toString());
+#endif
+          },
+          "k_cache"_a, "v_cache"_a, "k_new"_a, "v_new"_a, "cache_pos"_a);
+#endif
+#ifdef USE_MPS
+    m.def("_fused_rope_neox_qk",
+          [](const Tensor& query, const Tensor& key, const Tensor& cos,
+             const Tensor& sin, bool negate_sin) {
+              py::gil_scoped_release release;
+              return tensorplay::mps::fused_rope_neox_qk_mps(
+                  query, key, cos, sin, negate_sin);
+          },
+          "query"_a, "key"_a, "cos"_a, "sin"_a,
+          py::arg("negate_sin") = false);
+
+    m.def("_mps_lstm_fwd",
+          [](const Tensor& input, const Tensor& h0, const Tensor& c0,
+             const py::sequence& params_seq, bool has_biases,
+             int64_t num_layers, bool bidirectional, bool batch_first,
+             bool save_for_bwd) {
+              std::vector<Tensor> params =
+                  tensorplay::python_c::tpx_py_tensorlist(params_seq.ptr());
+              std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor> res;
+              {
+                  py::gil_scoped_release release;
+                  res = tensorplay::mps::mps_lstm_fwd(
+                      input, h0, c0, params, has_biases, num_layers,
+                      bidirectional, batch_first, save_for_bwd);
+              }
+              using tensorplay::python_c::tpx_py_wrap;
+              return py::make_tuple(
+                  py::reinterpret_steal<py::object>(tpx_py_wrap(std::move(std::get<0>(res)))),
+                  py::reinterpret_steal<py::object>(tpx_py_wrap(std::move(std::get<1>(res)))),
+                  py::reinterpret_steal<py::object>(tpx_py_wrap(std::move(std::get<2>(res)))),
+                  py::reinterpret_steal<py::object>(tpx_py_wrap(std::move(std::get<3>(res)))),
+                  py::reinterpret_steal<py::object>(tpx_py_wrap(std::move(std::get<4>(res)))),
+                  py::reinterpret_steal<py::object>(tpx_py_wrap(std::move(std::get<5>(res)))),
+                  py::reinterpret_steal<py::object>(tpx_py_wrap(std::move(std::get<6>(res)))));
+          },
+          "input"_a, "h0"_a, "c0"_a, "params"_a, "has_biases"_a,
+          "num_layers"_a, "bidirectional"_a, "batch_first"_a,
+          "save_for_bwd"_a);
+
+    m.def("_mps_lstm_bwd",
+          [](const std::optional<Tensor>& grad_output,
+             const std::optional<Tensor>& grad_hn,
+             const std::optional<Tensor>& grad_cn,
+             const Tensor& input, const Tensor& h0, const Tensor& c0,
+             const Tensor& h_all, const Tensor& c_all, const Tensor& ws_all,
+             const Tensor& layer_inputs, const py::sequence& params_seq,
+             bool has_biases, int64_t num_layers, bool bidirectional,
+             bool batch_first, bool need_grad_input) {
+              std::vector<Tensor> params =
+                  tensorplay::python_c::tpx_py_tensorlist(params_seq.ptr());
+              std::tuple<Tensor, Tensor, Tensor, std::vector<Tensor>> res;
+              {
+                  py::gil_scoped_release release;
+                  res = tensorplay::mps::mps_lstm_bwd(
+                      grad_output, grad_hn, grad_cn, input, h0, c0, h_all,
+                      c_all, ws_all, layer_inputs, params, has_biases,
+                      num_layers, bidirectional, batch_first, need_grad_input);
+              }
+              using tensorplay::python_c::tpx_py_wrap;
+              auto& gps = std::get<3>(res);
+              py::list gp_list(gps.size());
+              for (size_t i = 0; i < gps.size(); ++i) {
+                  gp_list[i] = py::reinterpret_steal<py::object>(
+                      tpx_py_wrap(std::move(gps[i])));
+              }
+              return py::make_tuple(
+                  py::reinterpret_steal<py::object>(tpx_py_wrap(std::move(std::get<0>(res)))),
+                  py::reinterpret_steal<py::object>(tpx_py_wrap(std::move(std::get<1>(res)))),
+                  py::reinterpret_steal<py::object>(tpx_py_wrap(std::move(std::get<2>(res)))),
+                  std::move(gp_list));
+          },
+          "grad_output"_a, "grad_hn"_a, "grad_cn"_a, "input"_a, "h0"_a,
+          "c0"_a, "h_all"_a, "c_all"_a, "ws_all"_a, "layer_inputs"_a,
+          "params"_a, "has_biases"_a, "num_layers"_a, "bidirectional"_a,
+          "batch_first"_a, "need_grad_input"_a);
+
+    m.def("_mps_clip_grad_norm_",
+          [](const py::sequence& grads_seq, double max_norm,
+             double norm_type) -> py::object {
+              const size_t n = static_cast<size_t>(py::len(grads_seq));
+              if (n == 0) {
+                  return py::none();
+              }
+              std::vector<Tensor> grads;
+              grads.reserve(n);
+              for (size_t i = 0; i < n; ++i) {
+                  const py::handle item = grads_seq[i];
+                  if (item.is_none() ||
+                      !tensorplay::python_c::tpx_py_is_tensor(item.ptr())) {
+                      return py::none();
+                  }
+                  grads.push_back(
+                      tensorplay::python_c::tpx_py_tensor_cref(item.ptr()));
+              }
+              std::optional<Tensor> res;
+              {
+                  py::gil_scoped_release release;
+                  res = tensorplay::mps::clip_grad_norm_mps(
+                      grads, max_norm, norm_type);
+              }
+              if (!res.has_value()) {
+                  return py::none();
+              }
+              return py::reinterpret_steal<py::object>(
+                  tensorplay::python_c::tpx_py_wrap(std::move(*res)));
+          },
+          "grads"_a, "max_norm"_a, "norm_type"_a = 2.0);
+
+    m.def("_mps_total_norm",
+          [](const py::sequence& tensors_seq, double norm_type) -> py::object {
+              const size_t n = static_cast<size_t>(py::len(tensors_seq));
+              if (n == 0) {
+                  return py::none();
+              }
+              std::vector<Tensor> tensors;
+              tensors.reserve(n);
+              for (size_t i = 0; i < n; ++i) {
+                  const py::handle item = tensors_seq[i];
+                  if (item.is_none() ||
+                      !tensorplay::python_c::tpx_py_is_tensor(item.ptr())) {
+                      return py::none();
+                  }
+                  tensors.push_back(
+                      tensorplay::python_c::tpx_py_tensor_cref(item.ptr()));
+              }
+              std::optional<Tensor> res;
+              {
+                  py::gil_scoped_release release;
+                  res = tensorplay::mps::total_norm_mps(tensors, norm_type);
+              }
+              if (!res.has_value()) {
+                  return py::none();
+              }
+              return py::reinterpret_steal<py::object>(
+                  tensorplay::python_c::tpx_py_wrap(std::move(*res)));
+          },
+          "tensors"_a, "norm_type"_a = 2.0);
+
+    m.def("_mps_validate_all",
+          [](const Tensor& self, int mode, double lo_f, double hi_f,
+             int64_t lo_i, int64_t hi_i) {
+              py::gil_scoped_release release;
+              return tensorplay::mps::mps_validate_all(
+                  self, mode, lo_f, hi_f, lo_i, hi_i);
+          },
+          "self"_a, "mode"_a, "lo_f"_a = 0.0, "hi_f"_a = 0.0,
+          "lo_i"_a = int64_t{0}, "hi_i"_a = int64_t{0});
+
+    m.def("_mps_categorical_sample",
+          [](const Tensor& param_2d, int64_t num_samples, bool from_logits) {
+              Tensor res;
+              {
+                  py::gil_scoped_release release;
+                  res = tensorplay::mps::mps_categorical_sample(
+                      param_2d, num_samples, from_logits);
+              }
+              return py::reinterpret_steal<py::object>(
+                  tensorplay::python_c::tpx_py_wrap(std::move(res)));
+          },
+          "param_2d"_a, "num_samples"_a, "from_logits"_a = false);
+
+    m.def("_mps_fused_ce_fwd_infer",
+          [](const Tensor& logits, const Tensor& target, int64_t ignore_index,
+             int64_t reduction) {
+              Tensor res;
+              {
+                  py::gil_scoped_release release;
+                  res = tensorplay::mps::mps_fused_ce_fwd_infer(
+                      logits, target, ignore_index, reduction);
+              }
+              return py::reinterpret_steal<py::object>(
+                  tensorplay::python_c::tpx_py_wrap(std::move(res)));
+          },
+          "logits"_a, "target"_a, "ignore_index"_a = int64_t{-100},
+          "reduction"_a = int64_t{1});
+
+    m.def("_mps_fused_ce_fwd_train",
+          [](const Tensor& logits, const Tensor& target, int64_t ignore_index,
+             int64_t reduction) {
+              std::tuple<Tensor, Tensor, Tensor, Tensor> res;
+              {
+                  py::gil_scoped_release release;
+                  res = tensorplay::mps::mps_fused_ce_fwd_train(
+                      logits, target, ignore_index, reduction);
+              }
+              using tensorplay::python_c::tpx_py_wrap;
+              return py::make_tuple(
+                  py::reinterpret_steal<py::object>(
+                      tpx_py_wrap(std::move(std::get<0>(res)))),
+                  py::reinterpret_steal<py::object>(
+                      tpx_py_wrap(std::move(std::get<1>(res)))),
+                  py::reinterpret_steal<py::object>(
+                      tpx_py_wrap(std::move(std::get<2>(res)))),
+                  py::reinterpret_steal<py::object>(
+                      tpx_py_wrap(std::move(std::get<3>(res)))));
+          },
+          "logits"_a, "target"_a, "ignore_index"_a = int64_t{-100},
+          "reduction"_a = int64_t{1});
+
+    m.def("_mps_fused_ce_bwd_out",
+          [](const Tensor& logits, const Tensor& target, const Tensor& maxes,
+             const Tensor& sums, const Tensor& grad_out,
+             const Tensor& inv_valid, int64_t ignore_index, bool scalar_grad) {
+              Tensor res;
+              {
+                  py::gil_scoped_release release;
+                  res = tensorplay::mps::mps_fused_ce_bwd_out(
+                      logits, target, maxes, sums, grad_out, inv_valid,
+                      ignore_index, scalar_grad);
+              }
+              return py::reinterpret_steal<py::object>(
+                  tensorplay::python_c::tpx_py_wrap(std::move(res)));
+          },
+          "logits"_a, "target"_a, "maxes"_a, "sums"_a, "grad_out"_a,
+          "inv_valid"_a, "ignore_index"_a = int64_t{-100},
+          "scalar_grad"_a = true);
+
+    {
+        static PyMethodDef mps_fused_ce_def = {
+            "_mps_fused_ce", (PyCFunction)(void*)mps_fused_ce_fastcall,
+            METH_FASTCALL | METH_KEYWORDS, nullptr};
+        static PyMethodDef mps_rms_norm_infer_def = {
+            "_mps_rms_norm_infer",
+            (PyCFunction)(void*)mps_rms_norm_infer_fastcall,
+            METH_FASTCALL | METH_KEYWORDS, nullptr};
+        static PyObject* mps_fc_mod =
+            PyUnicode_InternFromString("tensorplay._C");
+        m.add_object("_mps_fused_ce", py::reinterpret_steal<py::object>(
+            PyCFunction_NewEx(&mps_fused_ce_def, nullptr, mps_fc_mod)));
+        m.add_object("_mps_rms_norm_infer", py::reinterpret_steal<py::object>(
+            PyCFunction_NewEx(&mps_rms_norm_infer_def, nullptr, mps_fc_mod)));
+    }
+#endif
 
     // METH_FASTCALL function layer goes in LAST, after every pybind11
     // binding above: it only fills names nothing else bound and must never

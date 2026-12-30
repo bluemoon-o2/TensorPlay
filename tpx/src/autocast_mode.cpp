@@ -62,10 +62,11 @@ Tensor cached_cast(DType to_type, const Tensor& arg, DeviceType device_type) {
             Tensor casted_arg = tpx::to(arg, to_type);
             cache_store(arg.unsafeGetTensorImpl().get(), arg, casted_arg);
             return casted_arg;
-        } else if (device_type == DeviceType::CUDA &&
+        } else if ((device_type == DeviceType::CUDA ||
+                    device_type == DeviceType::MPS) &&
                    to_type == get_lower_precision_fp_from_device_type(device_type) &&
                    arg.dtype() == DType::Float32 &&
-                   arg.device().is_cuda() &&
+                   arg.device().type() == device_type &&
                    !arg.is_sparse() &&
                    is_autocast_cache_enabled()) {
             const bool grad_active =

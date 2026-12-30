@@ -46,6 +46,7 @@ _ACTIVATIONS = {
 _CUDA_GROUPED_MM_DTYPES = frozenset(
     (tp.float16, tp.bfloat16, tp.float32, tp.float64)
 )
+_MPS_GROUPED_MM_DTYPES = frozenset((tp.float16, tp.bfloat16, tp.float32))
 _CPU_GROUPED_MM_DTYPES = frozenset((tp.float32, tp.float64))
 
 
@@ -72,6 +73,8 @@ def _supports_native_grouped_mm(x: Tensor, weight: Tensor) -> bool:
         return False
     if x.device.type == "cuda":
         return x.dtype in _CUDA_GROUPED_MM_DTYPES
+    if x.device.type == "mps":
+        return x.dtype in _MPS_GROUPED_MM_DTYPES
     if x.device.type == "cpu":
         return x.dtype in _CPU_GROUPED_MM_DTYPES
     return False
@@ -105,6 +108,15 @@ def _grouped_linear_fallback(x: Tensor, weight: Tensor, offs: Tensor) -> Tensor:
 
 def _grouped_linear(x: Tensor, weight: Tensor, offs: Tensor) -> Tensor:
     """Apply packed expert weights ``[E, out, in]`` to expert-grouped rows ``[M, in]``."""
+    if (
+        x.device.type == "mps"
+        and weight.device.type == "mps"
+        and x.dtype in _MPS_GROUPED_MM_DTYPES
+        and weight.dtype in _MPS_GROUPED_MM_DTYPES
+    ):
+        from tensorplay.mps.mega_ops import mps_grouped_linear
+
+        return mps_grouped_linear(x, weight, offs)
     if _supports_native_grouped_mm(x, weight):
         return F.grouped_mm(x, weight.transpose(1, 2), offs)
     return _grouped_linear_fallback(x, weight, offs)
@@ -159,6 +171,18 @@ def permute_tokens(
         offs = tp.zeros((num_experts,), dtype=tp.int32, device=tokens.device)
         return empty_tokens, empty_map, offs
 
+    if (
+        tokens.device.type == "mps"
+        and expert_indices.device.type == "mps"
+        and tokens.dtype in _MPS_GROUPED_MM_DTYPES
+        and num_experts <= 256
+    ):
+        from tensorplay.mps.mega_ops import mps_moe_permute
+
+        fused = mps_moe_permute(tokens, expert_indices, num_experts)
+        if fused is not None:
+            return fused
+
     flat_experts = indices_2d.reshape(-1).to(tp.int64)
     row_id_map = tp.argsort(flat_experts, stable=True)
     token_indices = row_id_map // top_k
@@ -196,6 +220,23 @@ def unpermute_tokens(
             f"permuted_tokens must be 2D, got shape {tuple(permuted_tokens.shape)}"
         )
     hidden_size = permuted_tokens.shape[1]
+
+    if (
+        permuted_tokens.device.type == "mps"
+        and row_id_map.device.type == "mps"
+        and permuted_tokens.dtype in _MPS_GROUPED_MM_DTYPES
+        and (router_weights is None or router_weights.device.type == "mps")
+    ):
+        from tensorplay.mps.mega_ops import mps_moe_unpermute
+
+        fused = mps_moe_unpermute(
+            permuted_tokens,
+            row_id_map,
+            router_weights,
+            num_tokens=num_tokens,
+        )
+        if fused is not None:
+            return fused
 
     if router_weights is not None:
         top_k = router_weights.shape[-1]
@@ -336,6 +377,39 @@ class TopKRouter(Module):
         num_tokens = x_2d.shape[0]
 
         logits = self._compute_logits(x_2d)
+
+        if (
+            num_tokens > 0
+            and self.capacity_factor is None
+            and self.num_experts <= 256
+            and self.top_k <= 16
+            and logits.device.type == "mps"
+            and logits.dtype in _MPS_GROUPED_MM_DTYPES
+        ):
+            from tensorplay.mps.mega_ops import mps_moe_router_topk
+
+            fused = mps_moe_router_topk(
+                logits,
+                self.top_k,
+                self.num_experts,
+                norm_topk_prob=self.norm_topk_prob,
+                eps=self.eps,
+                norm_mode=1,
+                aux_loss_coef=self.aux_loss_coef,
+                z_loss_coef=self.z_loss_coef,
+                out_dtype=hidden_states.dtype,
+                leading_shape=tuple(leading_shape),
+                need_aux=True,
+            )
+            if fused is not None:
+                weights, indices, aux_loss, z_loss = fused
+                return RouterOutput(
+                    weights=weights,
+                    indices=indices,
+                    aux_loss=aux_loss,
+                    z_loss=z_loss,
+                )
+
         logits_fp32 = logits.float()
         router_probs = F.softmax(logits_fp32, dim=-1)
 
@@ -633,7 +707,14 @@ class MoELayer(Module):
             assert self.w_gate is not None
             gate = _grouped_linear(permuted, self.w_gate, offs)
             up = _grouped_linear(permuted, self.w_up, offs)
-            expert_hidden = F.silu(gate) * up
+            if (
+                gate.device.type == "mps"
+                and gate.dtype in _MPS_GROUPED_MM_DTYPES
+                and gate.dtype == up.dtype
+            ):
+                expert_hidden = tp.fused_swiglu(gate, up)
+            else:
+                expert_hidden = F.silu(gate) * up
         else:
             expert_hidden = self._act_fn(_grouped_linear(permuted, self.w_up, offs))
 

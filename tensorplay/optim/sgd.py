@@ -3,7 +3,7 @@ from typing import cast
 import tensorplay as tp
 from tensorplay import Tensor
 
-from ._utils import scalar_value, unwrap_dtensor_arg
+from ._utils import dtensor_type, scalar_value, unwrap_dtensor_arg
 from .optimizer import (
     DeviceDict,
     Optimizer,
@@ -84,6 +84,8 @@ class SGD(Optimizer):
         saw_momentum_buffer = False
         saw_missing_momentum_buffer = False
         state = self.state
+        DTensor = dtensor_type()
+        need_unwrap = DTensor is not None
         for p in group_params:
             grad = p.grad
             if grad is None:
@@ -92,8 +94,12 @@ class SGD(Optimizer):
                 _device_dtype_check_for_fused(p)
                 self._need_device_dtype_check_for_fused = False
                 need_fused_check = False
-            params.append(unwrap_dtensor_arg(p))
-            grads.append(unwrap_dtensor_arg(grad))
+            if need_unwrap:
+                params.append(unwrap_dtensor_arg(p))
+                grads.append(unwrap_dtensor_arg(grad))
+            else:
+                params.append(p)
+                grads.append(grad)
             if grad.is_sparse:
                 has_sparse_grad = True
                 native_cuda_group = False
@@ -103,13 +109,19 @@ class SGD(Optimizer):
             # the fused shortcut for f32/f64, and let low-precision groups use
             # the native foreach sequence below.  Explicit fused=True still
             # reaches _fused_sgd through its ordinary fused branch.
-            if len(params) == 1 and (
-                p.device.type != "cuda" or p.dtype not in (tp.float32, tp.float64)
+            if len(params) == 1 and not (
+                (p.device.type == "cuda" and p.dtype in (tp.float32, tp.float64))
+                or (
+                    p.device.type == "mps"
+                    and p.dtype in (tp.float32, tp.float16, tp.bfloat16)
+                )
             ):
                 native_cuda_group = False
             if has_momentum:
                 buffer = state[p].get("momentum_buffer")
-                momentum_buffer_list.append(unwrap_dtensor_arg(buffer))
+                momentum_buffer_list.append(
+                    unwrap_dtensor_arg(buffer) if need_unwrap else buffer
+                )
                 saw_momentum_buffer |= buffer is not None
                 saw_missing_momentum_buffer |= buffer is None
         momentum_buffer_state = (
@@ -535,28 +547,43 @@ def _fused_sgd(
         native_cuda_group
         and grad_scale is None
         and found_inf is None
-        and params[0].device.type == "cuda"
+        and params[0].device.type in ("cuda", "mps")
         and params[0].is_floating_point()
         and (no_momentum_buffer or momentum_buffer_state == 1)
     ):
-        try:
-            tp._fused_sgd_(
-                params,
-                grads,
-                [] if no_momentum_buffer else momentum_buffer_list,
-                weight_decay=weight_decay,
-                momentum=momentum,
-                lr=lr,
-                dampening=dampening,
-                nesterov=nesterov,
-                maximize=maximize,
-                is_first_step=False,
-                grad_scale=None,
-                found_inf=None,
-            )
-            return
-        except NotImplementedError:
-            pass
+        mps_fast_ok = True
+        if params[0].device.type == "mps":
+            ref_dt = params[0].dtype
+            if ref_dt not in (tp.float32, tp.float16, tp.bfloat16):
+                mps_fast_ok = False
+            else:
+                check_lists = (
+                    [params, grads]
+                    if no_momentum_buffer
+                    else [params, grads, momentum_buffer_list]
+                )
+                mps_fast_ok = tp._C._foreach_fast_path_ready(
+                    check_lists, [], False
+                )
+        if mps_fast_ok:
+            try:
+                tp._fused_sgd_(
+                    params,
+                    grads,
+                    [] if no_momentum_buffer else momentum_buffer_list,
+                    weight_decay=weight_decay,
+                    momentum=momentum,
+                    lr=lr,
+                    dampening=dampening,
+                    nesterov=nesterov,
+                    maximize=maximize,
+                    is_first_step=False,
+                    grad_scale=None,
+                    found_inf=None,
+                )
+                return
+            except NotImplementedError:
+                pass
 
     grad_scale_dict: DeviceDict = (
         {grad_scale.device: grad_scale} if grad_scale is not None else {}
@@ -639,8 +666,8 @@ def sgd(
         d_p_list = [unwrap_dtensor_arg(g) for g in d_p_list]
         local_buffers = [unwrap_dtensor_arg(b) for b in momentum_buffer_list]
     if foreach is None and fused is None:
-        # The group initializer already established the common CUDA native
-        # on every step; the native helper still validates the complete list.
+        # The group initializer already established the common CUDA/MPS native
+        # group; validate MPS homogeneous layout before routing to fused SGD.
         if (
             native_cuda_group
             and params
@@ -648,6 +675,52 @@ def sgd(
             and params[0].is_floating_point()
         ):
             fused, foreach = False, True
+        elif (
+            not has_dtensor
+            and not tp.compiler.is_compiling()
+            and not tp.is_grad_enabled()
+            and not has_sparse_grad
+            and grad_scale is None
+            and found_inf is None
+            and momentum_buffer_state != 2
+            and not isinstance(lr, tp.Tensor)
+            and not isinstance(weight_decay, tp.Tensor)
+            and params
+            and params[0].device.type == "mps"
+            and params[0].dtype in (tp.float32, tp.float16, tp.bfloat16)
+        ):
+            no_mom_or_first = (
+                momentum == 0
+                or momentum_buffer_state == 0
+                or (momentum_buffer_state is None and all(b is None for b in local_buffers))
+            )
+            check_lists = (
+                [params, d_p_list]
+                if no_mom_or_first
+                else [params, d_p_list, local_buffers]
+            )
+            if tp._C._foreach_fast_path_ready(check_lists, [], False):
+                if momentum != 0 and no_mom_or_first:
+                    for i, g in enumerate(d_p_list):
+                        local_buffers[i] = tp.empty_like(g)
+                tp._fused_sgd_(
+                    params,
+                    d_p_list,
+                    [] if momentum == 0 else local_buffers,
+                    weight_decay=weight_decay,
+                    momentum=momentum,
+                    lr=lr,
+                    dampening=dampening,
+                    nesterov=nesterov,
+                    maximize=maximize,
+                    is_first_step=(momentum != 0 and no_mom_or_first),
+                    grad_scale=None,
+                    found_inf=None,
+                )
+                return
+            fused, foreach = _default_to_fused_or_foreach(
+                params, differentiable=False, use_fused=False
+            )
         else:
             fused, foreach = _default_to_fused_or_foreach(
                 params, differentiable=False, use_fused=False

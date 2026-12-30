@@ -65,7 +65,7 @@ def is_autocast_available(device_type: str) -> bool:
     Return a bool indicating if autocast is available on :attr:`device_type`.
 
     Args:
-        device_type(str):  Device type to use. Possible values are: 'cuda', 'cpu'.
+        device_type(str):  Device type to use. Possible values are: 'cuda', 'mps', 'cpu'.
             The type is the same as the `type` attribute of a :class:`tensorplay.device`.
             Thus, you may obtain the device type of a tensor using `Tensor.device.type`.
     """
@@ -158,13 +158,13 @@ class autocast:
     must be invoked in that thread.
 
     Args:
-        device_type(str, required):  Device type to use. Possible values are: 'cuda' and 'cpu'.
+        device_type(str, required):  Device type to use. Possible values are: 'cuda', 'mps', and 'cpu'.
                                      The type is the same as the `type` attribute of a :class:`tensorplay.device`.
                                      Thus, you may obtain the device type of a tensor using `Tensor.device.type`.
         enabled(bool, optional):  Whether autocasting should be enabled in the region.
             Default: ``True``
         dtype(tensorplay.dtype, optional):  Data type for ops run in autocast. It uses the default value
-            (``tensorplay.float16`` for CUDA and ``tensorplay.bfloat16`` for CPU), given by
+            (``tensorplay.float16`` for CUDA/MPS and ``tensorplay.bfloat16`` for CPU), given by
             :func:`~tensorplay.get_autocast_dtype`, if :attr:`dtype` is ``None``.
             Default: ``None``
         cache_enabled(bool, optional):  Whether the weight cache inside autocast should be enabled.

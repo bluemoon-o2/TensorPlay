@@ -18,6 +18,24 @@
 
 #include <set>
 
+#ifdef USE_MPS
+namespace tensorplay {
+namespace mps {
+P10_API Tensor mps_fused_ce_fwd_infer(
+    const Tensor& logits, const Tensor& target, int64_t ignore_index,
+    int64_t reduction);
+P10_API std::tuple<Tensor, Tensor, Tensor> mps_fused_ce_fwd_train_lse(
+    const Tensor& logits, const Tensor& target, int64_t ignore_index,
+    int64_t reduction);
+P10_API Tensor mps_fused_ce_bwd_out_ex(
+    const Tensor& logits, const Tensor& target, const Tensor& maxes,
+    const Tensor& sums, const Tensor& grad_out, const Tensor& inv_valid,
+    int64_t ignore_index, bool scalar_grad, bool implicit_unit_grad,
+    bool lse_mode);
+}  // namespace mps
+}  // namespace tensorplay
+#endif
+
 namespace tensorplay {
 namespace tpx {
 
@@ -584,15 +602,61 @@ std::shared_ptr<Node> get_or_create_grad_accumulator(const Tensor& t,
     return acc;
 }
 
+bool is_sole_tensor_owner(const tensorplay::Tensor& t) noexcept {
+    const auto& impl_ptr = t.unsafeGetTensorImpl();
+    if (!impl_ptr) return true;
+    const uint32_t rc = impl_ptr.use_count();
+    if (rc <= 1) return true;
+    // A tensor that crossed into Python (e.g. returned from a custom
+    // Function.backward) retains a preserved wrapper with one strong ref to
+    // TensorImpl while TensorImpl holds +1 on the wrapper.  When strong == 2
+    // and the wrapper's refcount is 1, no external Python or C++ reference
+    // exists, so the engine handle is the sole logical owner.
+    if (rc == 2 &&
+        impl_ptr->has_pyobject_preserved(std::memory_order_acquire)) {
+        void* pyobj = impl_ptr->pyobj_slot();
+        const auto& hooks = tensorplay::get_pyobject_hooks();
+        if (pyobj != nullptr && hooks.refcnt != nullptr &&
+            hooks.refcnt(pyobj) == 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_sole_storage_owner(const tensorplay::TensorImpl* impl) noexcept {
+    if (impl == nullptr || !impl->has_storage()) return true;
+    const auto& st = impl->storage();
+    if (st.is_shared()) return false;
+    const uint32_t rc = st.use_count();
+    if (rc <= 1) return true;
+    if (rc == 2) {
+        const auto* st_impl = st.unsafeGetStorageImpl().get();
+        if (st_impl != nullptr &&
+            st_impl->has_pyobject_preserved(std::memory_order_acquire) &&
+            st_impl->pyobject_refcnt() == 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 void AutogradMeta::accum_grad(const tensorplay::Tensor& grad) {
-    std::lock_guard<std::mutex> lock(mutex_);
     const bool grad_mode = GradMode::is_enabled();
     const bool incoming_sparse = grad.is_sparse();
     const bool incoming_compressed = grad.is_sparse_compressed();
     const bool incoming_nested =
         grad.unsafeGetTensorImpl() && grad.unsafeGetTensorImpl()->is_nested();
+
+    // Check sole ownership before acquiring mutex_ so querying a preserved
+    // wrapper's refcount never acquires the GIL under AutogradMeta::mutex_.
+    const bool sole_tensor = !grad_mode && is_sole_tensor_owner(grad);
+    const bool sole_dense =
+        sole_tensor && is_sole_storage_owner(grad.unsafeGetTensorImpl().get());
+
+    std::lock_guard<std::mutex> lock(mutex_);
 
     if (!grad_.defined()) {
         // The first gradient is kept as-is only when the caller's handle is
@@ -601,21 +665,18 @@ void AutogradMeta::accum_grad(const tensorplay::Tensor& grad) {
         // or a leaf and a buffered interior node) is deep-copied, so later
         // in-place updates of this slot or of the other holder stay private.
         if (incoming_nested) {
-            if (!grad_mode && grad.impl().use_count() <= 1) {
+            if (sole_tensor) {
                 grad_ = grad;
             } else {
                 grad_ = grad.to(grad.dtype(), /*non_blocking=*/false, /*copy=*/true);
             }
         } else if (incoming_sparse) {
-            if (!grad_mode && !incoming_compressed && grad.impl().use_count() <= 1) {
+            if (sole_tensor && !incoming_compressed) {
                 grad_ = grad;
             } else {
                 grad_ = grad_mode ? ops::clone(grad) : grad.clone();
             }
-        } else if (!grad_mode &&
-                   grad.impl().use_count() <= 1 &&
-                   (!grad.unsafeGetTensorImpl()->has_storage() ||
-                    grad.unsafeGetTensorImpl()->storage().use_count() <= 1)) {
+        } else if (sole_dense) {
             grad_ = grad;
         } else {
             grad_ = grad_mode ? ops::clone(grad) : grad.clone();
@@ -918,11 +979,156 @@ bool is_view_of_leaf(const Tensor& t) {
 }
 } // namespace impl
 
+#ifdef USE_MPS
+namespace {
+
+struct MpsFusedCEBackward : public Node {
+    SavedVariable logits_saved_;
+    Tensor target_;
+    Tensor neg_lse_l2e_;
+    Tensor inv_valid_;
+    int64_t ignore_index_;
+    bool scalar_grad_;
+    bool implicit_unit_grad_ = false;
+
+    MpsFusedCEBackward(const Tensor& logits, Tensor target, Tensor neg_lse_l2e,
+                       Tensor inv_valid, int64_t ignore_index,
+                       bool scalar_grad)
+        : logits_saved_(logits),
+          target_(std::move(target)),
+          neg_lse_l2e_(std::move(neg_lse_l2e)),
+          inv_valid_(std::move(inv_valid)),
+          ignore_index_(ignore_index),
+          scalar_grad_(scalar_grad) {
+        set_materialize_grads(false);
+    }
+
+    std::string name() const override { return "MpsFusedCEBackward"; }
+
+    size_t num_inputs() const override { return 1; }
+
+    void collect_saved_tensors(std::vector<Tensor>& out) const override {
+        Tensor l = logits_saved_.unpack();
+        if (l.defined()) out.push_back(std::move(l));
+        if (target_.defined()) out.push_back(target_);
+        if (neg_lse_l2e_.defined()) out.push_back(neg_lse_l2e_);
+        if (inv_valid_.defined()) out.push_back(inv_valid_);
+    }
+
+    void release_variables() override {
+        logits_saved_.reset_data();
+        target_ = Tensor();
+        neg_lse_l2e_ = Tensor();
+        inv_valid_ = Tensor();
+    }
+
+    variable_list apply(variable_list&& inputs) override {
+        const bool has_grad = !inputs.empty() && inputs[0].defined();
+        const bool use_unit = implicit_unit_grad_ && !has_grad && scalar_grad_;
+        implicit_unit_grad_ = false;
+        if (!has_grad && !use_unit) {
+            return {Tensor()};
+        }
+        if (!should_compute_output(0)) {
+            return {Tensor()};
+        }
+        Tensor logits = logits_saved_.unpack();
+        Tensor grad_out = has_grad ? inputs[0] : Tensor();
+        Tensor dlogits = tensorplay::mps::mps_fused_ce_bwd_out_ex(
+            logits, target_, neg_lse_l2e_, Tensor(), grad_out, inv_valid_,
+            ignore_index_, scalar_grad_, use_unit, /*lse_mode=*/true);
+        return {std::move(dlogits)};
+    }
+};
+
+}  // namespace
+
+TENSORPLAY_API Tensor mps_fused_ce_autograd(
+    const Tensor& logits, const Tensor& target, int64_t ignore_index,
+    int64_t reduction) {
+    const bool needs_grad =
+        GradMode::is_enabled() && !InferenceMode::is_enabled() &&
+        logits.requires_grad() && !autograd_dispatch_excluded();
+    if (!needs_grad) {
+        return tensorplay::mps::mps_fused_ce_fwd_infer(
+            logits, target, ignore_index, reduction);
+    }
+    auto [loss_out, neg_lse_l2e, inv_valid] =
+        tensorplay::mps::mps_fused_ce_fwd_train_lse(
+            logits, target, ignore_index, reduction);
+    auto grad_fn = std::make_shared<MpsFusedCEBackward>(
+        logits, target, std::move(neg_lse_l2e), std::move(inv_valid),
+        ignore_index, reduction != 0);
+    grad_fn->add_next_edge_list(collect_next_edges(logits));
+    impl::set_requires_grad(loss_out, true);
+    impl::set_grad_fn(loss_out, std::move(grad_fn));
+    return loss_out;
+}
+#endif
+
 void backward(const std::vector<Tensor>& tensors, const std::vector<Tensor>& gradients, bool retain_graph, bool create_graph,
               const std::vector<Tensor>& inputs) {
     if (!gradients.empty() && tensors.size() != gradients.size()) {
         TP_THROW(RuntimeError, "Mismatch in tensors and gradients size");
     }
+
+#ifdef USE_MPS
+    if (tensors.size() == 1 && !retain_graph && !create_graph &&
+        inputs.empty() && (gradients.empty() || !gradients[0].defined()) &&
+        !AnomalyMode::is_enabled() && !Engine::has_compiled_autograd_hook() &&
+        !tensorplay::impl::python_dispatch_active()) {
+        const auto& root_tensor = tensors[0];
+        if (root_tensor.requires_grad() && root_tensor.numel() == 1) {
+            auto root_fn = impl::grad_fn(root_tensor);
+            auto* root_meta = impl::get_autograd_meta(root_tensor);
+            const bool root_plain =
+                (root_meta == nullptr) ||
+                (!root_meta->retains_grad() && root_meta->hooks().empty());
+            if (root_fn && root_plain && !root_fn->has_extra_state()) {
+                if (auto* ce = dynamic_cast<MpsFusedCEBackward*>(root_fn.get())) {
+                    if (ce->scalar_grad_ && ce->next_edges().size() == 1) {
+                        const auto& edge0 = ce->next_edges()[0];
+                        if (auto* acc = dynamic_cast<AccumulateGrad*>(
+                                edge0.function.get())) {
+                            auto* leaf_meta = impl::get_autograd_meta(acc->value_);
+                            if (!acc->has_extra_state() &&
+                                leaf_meta != nullptr &&
+                                leaf_meta->hooks().empty() &&
+                                leaf_meta->post_acc_grad_hooks().empty() &&
+                                acc->value_.requires_grad() &&
+                                acc->value_.device().is_mps() &&
+                                !acc->value_.is_sparse() &&
+                                !(acc->value_.impl() &&
+                                  acc->value_.impl()->is_nested()) &&
+                                acc->value_.dim() == 2) {
+                                const bool prev_grad = GradMode::is_enabled();
+                                struct LocalNoGradRestore {
+                                    bool prev;
+                                    ~LocalNoGradRestore() {
+                                        GradMode::set_enabled(prev);
+                                    }
+                                } restore{prev_grad};
+                                GradMode::set_enabled(false);
+                                Tensor logits = ce->logits_saved_.unpack();
+                                Tensor dlogits =
+                                    tensorplay::mps::mps_fused_ce_bwd_out_ex(
+                                        logits, ce->target_, ce->neg_lse_l2e_,
+                                        Tensor(), Tensor(), ce->inv_valid_,
+                                        ce->ignore_index_,
+                                        /*scalar_grad=*/true,
+                                        /*implicit_unit_grad=*/true,
+                                        /*lse_mode=*/true);
+                                ce->release_variables();
+                                leaf_meta->accum_grad(dlogits);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
 
     std::vector<Edge> roots;
     std::vector<Tensor> root_grads;
@@ -935,6 +1141,8 @@ void backward(const std::vector<Tensor>& tensors, const std::vector<Tensor>& gra
             TP_THROW(RuntimeError, "Tensor does not require grad and does not have a grad_fn");
         }
 
+        auto fn = impl::grad_fn(tensor);
+
         // Prepare gradient
         Tensor grad;
         if (i < gradients.size() && gradients[i].defined()) {
@@ -943,16 +1151,32 @@ void backward(const std::vector<Tensor>& tensors, const std::vector<Tensor>& gra
             if (tensor.numel() != 1) {
                 TP_THROW(RuntimeError, "grad can be implicitly created only for scalar outputs");
             }
-            // Create scalar tensor on the same device and fill with 1.0.
-            // The ones_like factory is used (rather than an empty tensor plus
-            // an asynchronous fill_) so the value is visible to the engine's
-            // kernels on the current stream as soon as the root is consumed.
-            grad = Tensor::ones_like(tensor);
+            bool skipped_unit_grad = false;
+#ifdef USE_MPS
+            if (tensors.size() == 1 && !retain_graph && !create_graph &&
+                inputs.empty() && fn && !fn->has_extra_state() &&
+                !Engine::has_compiled_autograd_hook() &&
+                !tensorplay::impl::python_dispatch_active()) {
+                if (auto* ce = dynamic_cast<MpsFusedCEBackward*>(fn.get())) {
+                    if (ce->scalar_grad_) {
+                        ce->implicit_unit_grad_ = true;
+                        skipped_unit_grad = true;
+                    }
+                }
+            }
+#endif
+            if (!skipped_unit_grad) {
+                // Create scalar tensor on the same device and fill with 1.0.
+                // The ones_like factory is used (rather than an empty tensor plus
+                // an asynchronous fill_) so the value is visible to the engine's
+                // kernels on the current stream as soon as the root is consumed.
+                grad = Tensor::ones_like(tensor);
+            }
         }
         root_grads.push_back(grad);
 
         // Prepare root
-        if (auto fn = impl::grad_fn(tensor)) {
+        if (fn) {
             roots.emplace_back(fn, impl::output_nr(tensor));
         } else if (tensor.requires_grad()) {
             // Leaf node

@@ -89,9 +89,15 @@ _differentiable_doc = r"""differentiable (bool, optional): whether autograd shou
             (default: False)"""
 
 
+_PROFILER_IS_ACTIVE = getattr(
+    getattr(tp, "_C", None), "_profiler_is_active", None
+)
+
+
 def _record_function(name):
     """Use TensorPlay's profiler record function when the backend exposes it."""
-
+    if _PROFILER_IS_ACTIVE is not None and not _PROFILER_IS_ACTIVE():
+        return nullcontext()
     profiler = getattr(tp, "profiler", None)
     if profiler is None:
         profiler = getattr(getattr(tp, "_C", None), "profiler", None)
@@ -131,6 +137,8 @@ def _disable_capture(func):
 
     @functools.wraps(func)
     def disabled(*args, **kwargs):
+        if not tp.compiler.is_compiling():
+            return func(*args, **kwargs)
         with tp.compiler.disable_capture():
             return func(*args, **kwargs)
 
@@ -209,7 +217,9 @@ def _default_to_fused_or_foreach(params, differentiable, use_fused=False):
 
 
 def _device_dtype_check_for_fused(param, cuda_unsupported=False):
-    supported = _get_fused_kernels_supported_devices()
+    supported = list(_get_fused_kernels_supported_devices())
+    if "mps" not in supported:
+        supported.append("mps")
     if cuda_unsupported and "cuda" in supported:
         supported.remove("cuda")
     if param.device.type not in supported or not param.is_floating_point():
@@ -463,6 +473,10 @@ class Optimizer:
             self.defaults.get("foreach", False)
             or self.defaults.get("fused", False)
         )
+        foreach_unset = (
+            self.defaults.get("foreach", None) is None
+            and not self.defaults.get("differentiable", False)
+        )
         grouped_grads = {}
         for group in self.param_groups:
             for p in group['params']:
@@ -472,15 +486,20 @@ class Optimizer:
                         grad.detach_()
                     else:
                         grad.requires_grad_(False)
-                    if foreach and not grad.is_sparse:
+                    if (
+                        not grad.is_sparse
+                        and (
+                            foreach
+                            or (foreach_unset and grad.device.type == "mps")
+                        )
+                    ):
                         grouped_grads.setdefault(
                             (grad.device, grad.dtype), []
                         ).append(grad)
                     else:
                         grad.zero_()
-        if foreach:
-            for grads in grouped_grads.values():
-                tp._foreach_zero_(grads)
+        for grads in grouped_grads.values():
+            tp._foreach_zero_(grads)
 
     def step(self, closure=None):
         raise NotImplementedError
@@ -665,6 +684,14 @@ class Optimizer:
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
             self = cast(Optimizer, args[0])
+            if (
+                not _global_optimizer_pre_hooks
+                and not _global_optimizer_post_hooks
+                and not self._optimizer_step_pre_hooks
+                and not self._optimizer_step_post_hooks
+                and (_PROFILER_IS_ACTIVE is None or not _PROFILER_IS_ACTIVE())
+            ):
+                return func(*args, **kwargs)
             profile_name = f"Optimizer.step#{self.__class__.__name__}.step"
             with _record_function(profile_name):
                 for pre_hook in chain(

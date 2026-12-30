@@ -10,19 +10,197 @@ from tensorplay.distributions._types import _size
 
 __all__ = ["Distribution"]
 
+_MPS_VALIDATE_ALL = getattr(tensorplay._C, "_mps_validate_all", None)
+_COMPILER = getattr(tensorplay, "compiler", None)
+_PROXY_CLS = None
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+_INDEP_CLS = constraints._IndependentConstraint
+_REAL_CLS = constraints._Real
+_BOOL_CLS = constraints._Boolean
+_INT_INTERVAL_CLS = constraints._IntegerInterval
+_GT_CLS = constraints._GreaterThan
+_GE_CLS = constraints._GreaterThanEq
+_LT_CLS = constraints._LessThan
+_INTERVAL_CLS = constraints._Interval
+_HALF_OPEN_CLS = constraints._HalfOpenInterval
+_INT_LT_CLS = constraints._IntegerLessThan
+_INT_GT_CLS = constraints._IntegerGreaterThan
+
+
+def _is_proxy(value) -> bool:
+    if type(value) is Tensor:
+        return False
+    global _PROXY_CLS
+    if _PROXY_CLS is None:
+        from tensorplay.graph.proxy import Proxy
+
+        _PROXY_CLS = Proxy
+    return isinstance(value, _PROXY_CLS)
+
 
 def _is_tracing_or_compiling(value=None) -> bool:
     """Return True when executing under compiler/export graph capture or on a Proxy."""
-    compiler = getattr(tensorplay, "compiler", None)
+    compiler = _COMPILER
     if compiler is not None:
         if compiler.is_compiling() or compiler.is_exporting():
             return True
     if value is not None:
-        from tensorplay.graph.proxy import Proxy
-
-        if isinstance(value, Proxy):
-            return True
+        return _is_proxy(value)
     return False
+
+
+def _to_exact_int64(bound) -> int | None:
+    if isinstance(bound, bool):
+        return int(bound)
+    if isinstance(bound, int):
+        return bound if _INT64_MIN <= bound <= _INT64_MAX else None
+    if isinstance(bound, float) and bound.is_integer():
+        iv = int(bound)
+        if float(iv) == bound and _INT64_MIN <= iv <= _INT64_MAX:
+            return iv
+    return None
+
+
+def _validate_constraint_all(constraint, value) -> bool | None:
+    """Single-dispatch MPS validation for common constraints.
+
+    Returns True/False when handled directly on MPS, or None to fall back
+    to `constraint.check(value)` + `_is_all_true`.
+    """
+    if (
+        _MPS_VALIDATE_ALL is None
+        or not isinstance(value, Tensor)
+        or value.device.type != "mps"
+    ):
+        return None
+
+    c = constraint
+    min_dim = 0
+    while type(c) is _INDEP_CLS or isinstance(c, _INDEP_CLS):
+        min_dim += c.reinterpreted_batch_ndims
+        c = c.base_constraint
+    if min_dim > 0 and value.dim() < c.event_dim + min_dim:
+        expected = c.event_dim + min_dim
+        raise ValueError(
+            f"Expected value.dim() >= {expected} but got {value.dim()}"
+        )
+
+    is_fp = value.is_floating_point()
+    mode = -1
+    lo_f = 0.0
+    hi_f = 0.0
+    lo_i = 0
+    hi_i = 0
+    cls = type(c)
+
+    if cls is _REAL_CLS or isinstance(c, _REAL_CLS):
+        mode = 0
+    elif cls is _INT_INTERVAL_CLS or isinstance(c, _INT_INTERVAL_CLS):
+        lo, hi = c.lower_bound, c.upper_bound
+        if not (isinstance(lo, (int, float)) and isinstance(hi, (int, float))):
+            return None
+        if is_fp:
+            lo_f, hi_f = float(lo), float(hi)
+        else:
+            li, hi_v = _to_exact_int64(lo), _to_exact_int64(hi)
+            if li is None or hi_v is None:
+                return None
+            lo_i, hi_i = li, hi_v
+        mode = 5
+    elif cls is _GT_CLS or isinstance(c, _GT_CLS):
+        lo = c.lower_bound
+        if not isinstance(lo, (int, float)):
+            return None
+        if is_fp:
+            lo_f = float(lo)
+        else:
+            li = _to_exact_int64(lo)
+            if li is None:
+                return None
+            lo_i = li
+        mode = 1
+    elif cls is _BOOL_CLS or isinstance(c, _BOOL_CLS):
+        mode = 6
+    elif cls is _GE_CLS or isinstance(c, _GE_CLS):
+        lo = c.lower_bound
+        if not isinstance(lo, (int, float)):
+            return None
+        if is_fp:
+            lo_f = float(lo)
+        else:
+            li = _to_exact_int64(lo)
+            if li is None:
+                return None
+            lo_i = li
+        mode = 2
+    elif cls is _LT_CLS or isinstance(c, _LT_CLS):
+        hi = c.upper_bound
+        if not isinstance(hi, (int, float)):
+            return None
+        if is_fp:
+            hi_f = float(hi)
+        else:
+            hi_v = _to_exact_int64(hi)
+            if hi_v is None:
+                return None
+            hi_i = hi_v
+        mode = 3
+    elif cls is _INTERVAL_CLS or isinstance(c, _INTERVAL_CLS):
+        lo, hi = c.lower_bound, c.upper_bound
+        if not (isinstance(lo, (int, float)) and isinstance(hi, (int, float))):
+            return None
+        if is_fp:
+            lo_f, hi_f = float(lo), float(hi)
+        else:
+            li, hi_v = _to_exact_int64(lo), _to_exact_int64(hi)
+            if li is None or hi_v is None:
+                return None
+            lo_i, hi_i = li, hi_v
+        mode = 4
+    elif cls is _HALF_OPEN_CLS or isinstance(c, _HALF_OPEN_CLS):
+        lo, hi = c.lower_bound, c.upper_bound
+        if not (isinstance(lo, (int, float)) and isinstance(hi, (int, float))):
+            return None
+        if is_fp:
+            lo_f, hi_f = float(lo), float(hi)
+        else:
+            li, hi_v = _to_exact_int64(lo), _to_exact_int64(hi)
+            if li is None or hi_v is None:
+                return None
+            lo_i, hi_i = li, hi_v
+        mode = 8
+    elif cls is _INT_LT_CLS or isinstance(c, _INT_LT_CLS):
+        hi = c.upper_bound
+        if not isinstance(hi, (int, float)):
+            return None
+        if is_fp:
+            hi_f = float(hi)
+        else:
+            hi_v = _to_exact_int64(hi)
+            if hi_v is None:
+                return None
+            hi_i = hi_v
+        mode = 9
+    elif cls is _INT_GT_CLS or isinstance(c, _INT_GT_CLS):
+        lo = c.lower_bound
+        if not isinstance(lo, (int, float)):
+            return None
+        if is_fp:
+            lo_f = float(lo)
+        else:
+            li = _to_exact_int64(lo)
+            if li is None:
+                return None
+            lo_i = li
+        mode = 10
+    else:
+        return None
+
+    res = _MPS_VALIDATE_ALL(value, mode, lo_f, hi_f, lo_i, hi_i)
+    if res < 0:
+        return None
+    return res != 0
 
 
 class Distribution:
@@ -85,10 +263,13 @@ class Distribution:
                 ):
                     continue  # skip checking lazily-constructed args
                 value = getattr(self, param)
-                if _is_tracing_or_compiling(value):
+                if _is_proxy(value):
                     continue
-                valid = constraint.check(value)
-                if not _is_all_true(valid):
+                ok = _validate_constraint_all(constraint, value)
+                if ok is None:
+                    valid = constraint.check(value)
+                    ok = _is_all_true(valid)
+                if not ok:
                     raise ValueError(
                         f"Expected parameter {param} "
                         f"({type(value).__name__} of shape {tuple(value.shape)}) "
@@ -300,19 +481,20 @@ class Distribution:
         if not isinstance(value, tensorplay.Tensor):
             raise ValueError("The value argument to log_prob must be a Tensor")
 
-        event_dim_start = len(value.size()) - len(self._event_shape)
-        if value.size()[event_dim_start:] != self._event_shape:
-            raise ValueError(
-                f"The right-most size of value must match event_shape: {value.size()} vs {self._event_shape}."
-            )
-
         actual_shape = value.size()
-        expected_shape = self._batch_shape + self._event_shape
-        for i, j in zip(reversed(actual_shape), reversed(expected_shape)):
-            if i != 1 and j != 1 and i != j:
+        if self._event_shape or actual_shape != self._batch_shape:
+            event_dim_start = len(actual_shape) - len(self._event_shape)
+            if actual_shape[event_dim_start:] != self._event_shape:
                 raise ValueError(
-                    f"Value is not broadcastable with batch_shape+event_shape: {actual_shape} vs {expected_shape}."
+                    f"The right-most size of value must match event_shape: {actual_shape} vs {self._event_shape}."
                 )
+
+            expected_shape = self._batch_shape + self._event_shape
+            for i, j in zip(reversed(actual_shape), reversed(expected_shape)):
+                if i != 1 and j != 1 and i != j:
+                    raise ValueError(
+                        f"Value is not broadcastable with batch_shape+event_shape: {actual_shape} vs {expected_shape}."
+                    )
         try:
             support = self.support
         except NotImplementedError:
@@ -325,8 +507,11 @@ class Distribution:
             return
         if support is None:
             raise AssertionError("support is unexpectedly None")
-        valid = support.check(value)
-        if not _is_all_true(valid):
+        ok = _validate_constraint_all(support, value)
+        if ok is None:
+            valid = support.check(value)
+            ok = _is_all_true(valid)
+        if not ok:
             raise ValueError(
                 "Expected value argument "
                 f"({type(value).__name__} of shape {tuple(value.shape)}) "

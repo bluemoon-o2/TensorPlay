@@ -130,11 +130,45 @@ _CPU_POLICIES: dict[str, set[str]] = {
     'promote': set(CPU_PROMOTE),
 }
 
+# MPS policy lists: lower compute-heavy GEMM/conv/attention ops to the active
+# autocast dtype (bfloat16 or float16) while keeping normalization, softmax,
+# loss, transcendental, and 3D transposed-conv ops in fp32.
+MPS_LOWER_PRECISION_FP = [
+    op for op in AT_FORALL_LOWER_PRECISION_FP if op != 'conv_transpose3d'
+] + [
+    'convolution',
+    'conv1d.padding', 'conv2d.padding', 'conv3d.padding',
+    'conv_transpose2d.input',
+    'grouped_mm', '_grouped_mm',
+    'lstm_cell',
+]
+
+MPS_FP32 = list(AT_FORALL_FP32) + [
+    'batch_norm', 'native_batch_norm',
+    'group_norm', 'native_group_norm',
+    'nll_loss2d', 'cross_entropy_loss',
+    'pow.Scalar',
+    'conv_transpose3d', 'conv_transpose3d.input',
+    'cosine_similarity',
+]
+
+MPS_FP32_SET_OPT_DTYPE = list(AT_FORALL_FP32_SET_OPT_DTYPE) + [
+    'softmax.int', 'log_softmax.int', 'prod.dim_int',
+]
+
+_MPS_POLICIES: dict[str, set[str]] = {
+    'lower_precision_fp': set(MPS_LOWER_PRECISION_FP),
+    'fp32': set(MPS_FP32) | set(NORM_APPEND_DTYPE),
+    'fp32_set_opt_dtype': set(MPS_FP32_SET_OPT_DTYPE),
+    'promote': set(AT_FORALL_PROMOTE),
+}
+
 # The out-of-tree accelerator slot runs the CUDA policy: its lower-precision
 # dtype is float16 unless the backend's user picks another.
 _DEVICE_POLICIES = {
     'CPU': _CPU_POLICIES,
     'CUDA': _CUDA_POLICIES,
+    'MPS': _MPS_POLICIES,
     'PrivateUse1': _CUDA_POLICIES,
 }
 
@@ -280,6 +314,7 @@ def generate_autocast_registration(funcs: list[NativeFunction]) -> str:
     for device_key, lib_key, lib_name in (
         ('CPU', 'AutocastCPU', 'AutocastKernelsCPU'),
         ('CUDA', 'AutocastCUDA', 'AutocastKernelsCUDA'),
+        ('MPS', 'AutocastMPS', 'AutocastKernelsMPS'),
         ('PrivateUse1', 'AutocastPrivateUse1', 'AutocastKernelsPrivateUse1'),
     ):
         lines.append(f'TENSORPLAY_LIBRARY_IMPL({lib_key}, {lib_name}) {{')

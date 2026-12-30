@@ -12,6 +12,13 @@ from tensorplay.utils._foreach_utils import (
     _has_foreach_support,
 )
 
+_MPS_CLIP_GRAD_NORM_FN = getattr(
+    getattr(tp, "_C", None), "_mps_clip_grad_norm_", None
+)
+_MPS_TOTAL_NORM_FN = getattr(
+    getattr(tp, "_C", None), "_mps_total_norm", None
+)
+
 __all__ = [
     "clip_grad_norm_",
     "clip_grad_value_",
@@ -115,6 +122,24 @@ def get_total_norm(
         return tp.tensor(0.0)
 
     first_device = tensors[0].device
+    if (
+        first_device.type == "mps"
+        and foreach is None
+        and _MPS_TOTAL_NORM_FN is not None
+        and not tp.compiler.is_compiling()
+    ):
+        total_norm = _MPS_TOTAL_NORM_FN(tensors, norm_type)
+        if total_norm is not None:
+            if error_if_nonfinite and bool(
+                tp.logical_or(tp.isnan(total_norm), tp.isinf(total_norm)).item()
+            ):
+                raise RuntimeError(
+                    f"The total norm of order {norm_type} for gradients from "
+                    "`parameters` is non-finite, so it cannot be clipped. To disable "
+                    "this error and scale the gradients by the non-finite norm anyway, "
+                    "set `error_if_nonfinite=False`"
+                )
+            return total_norm
     grouped = _group_tensors_by_device_and_dtype([tensors])
     total_norm, _ = _compute_total_norm_from_grouped(
         grouped, first_device, norm_type, error_if_nonfinite, foreach
@@ -151,6 +176,10 @@ def clip_grads_with_norm_(
         coef = clip_coef_clamped if coef_device == device else clip_coef_clamped.to(device)
         if (foreach is None and _has_foreach_support(device_grads, device)) or (
             foreach and _device_has_foreach_support(device)
+        ) or (
+            foreach is None
+            and device.type == "mps"
+            and not tp.compiler.is_compiling()
         ):
             tp._foreach_mul_(device_grads, coef)
         elif foreach:
@@ -181,17 +210,45 @@ def clip_grad_norm_(
     if not grads:
         return tp.tensor(0.0)
     norm_type = float(norm_type)
+    max_norm = float(max_norm)
     first_device = grads[0].device
+    if (
+        first_device.type == "mps"
+        and foreach is None
+        and not tp.compiler.is_compiling()
+    ):
+        if not error_if_nonfinite and _MPS_CLIP_GRAD_NORM_FN is not None:
+            total_norm = _MPS_CLIP_GRAD_NORM_FN(grads, max_norm, norm_type)
+            if total_norm is not None:
+                return total_norm
+        elif error_if_nonfinite and _MPS_TOTAL_NORM_FN is not None:
+            total_norm = _MPS_TOTAL_NORM_FN(grads, norm_type)
+            if total_norm is not None:
+                if bool(
+                    tp.logical_or(tp.isnan(total_norm), tp.isinf(total_norm)).item()
+                ):
+                    raise RuntimeError(
+                        f"The total norm of order {norm_type} for gradients from "
+                        "`parameters` is non-finite, so it cannot be clipped. To disable "
+                        "this error and scale the gradients by the non-finite norm anyway, "
+                        "set `error_if_nonfinite=False`"
+                    )
+                clip_coef_clamped = tp.clamp(max_norm / (total_norm + 1e-6), max=1.0)
+                tp._foreach_mul_(grads, clip_coef_clamped)
+                return total_norm
     grouped = _group_tensors_by_device_and_dtype([grads])
     total_norm, groups_info = _compute_total_norm_from_grouped(
         grouped, first_device, norm_type, error_if_nonfinite, foreach
     )
-    max_norm = float(max_norm)
     clip_coef_clamped = tp.clamp(max_norm / (total_norm + 1e-6), max=1.0)
     coef_device = clip_coef_clamped.device
     for device, device_grads, use_foreach in groups_info:
         coef = clip_coef_clamped if coef_device == device else clip_coef_clamped.to(device)
-        if use_foreach:
+        if use_foreach or (
+            foreach is None
+            and device.type == "mps"
+            and not tp.compiler.is_compiling()
+        ):
             tp._foreach_mul_(device_grads, coef)
         else:
             for g in device_grads:

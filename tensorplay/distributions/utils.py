@@ -10,6 +10,7 @@ from tensorplay.distributions._types import _dtype, _Number, Device, Number
 
 
 euler_constant: Final[float] = 0.57721566490153286060  # Euler Mascheroni Constant
+_MPS_VALIDATE_ALL = getattr(tensorplay._C, "_mps_validate_all", None)
 
 __all__ = [
     "broadcast_all",
@@ -41,6 +42,13 @@ def broadcast_all(*values: Tensor | Number) -> tuple[Tensor, ...]:
         ValueError: if any of the values is not a `Number` instance,
             a `.*Tensor` instance, or an instance implementing __tensorplay_function__
     """
+    if (
+        len(values) == 2
+        and type(values[0]) is Tensor
+        and type(values[1]) is Tensor
+        and values[0].shape == values[1].shape
+    ):
+        return values  # type: ignore[return-value]
     if not all(is_tensor_like(v) or isinstance(v, _Number) for v in values):
         raise ValueError(
             "Input arguments must all be instances of Number, "
@@ -229,4 +237,12 @@ def _get_tracing_state():
 
 def _is_all_true(t):
     """Fast-path validity check used by argument validation."""
+    if (
+        _MPS_VALIDATE_ALL is not None
+        and type(t) is Tensor
+        and t.device.type == "mps"
+    ):
+        res = _MPS_VALIDATE_ALL(t, 7, 0.0, 0.0, 0, 0)
+        if res >= 0:
+            return res != 0
     return bool(t.all().item())

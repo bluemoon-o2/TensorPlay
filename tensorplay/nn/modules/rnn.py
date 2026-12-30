@@ -141,6 +141,237 @@ def _is_cuda_tensor(tensor) -> bool:
     )
 
 
+def _is_mps_tensor(tensor) -> bool:
+    return (
+        _is_eager_tensor(tensor)
+        and getattr(tensor, "device", None) is not None
+        and tensor.device.type == "mps"
+    )
+
+
+_EMPTY_MPS_LSTM_SENTINELS: dict[tuple, Tensor] = {}
+
+
+def _get_empty_mps_sentinel(dtype, device) -> Tensor:
+    key = (dtype, str(device))
+    t = _EMPTY_MPS_LSTM_SENTINELS.get(key)
+    if t is None:
+        t = tp.empty((0,), dtype=dtype, device=device)
+        _EMPTY_MPS_LSTM_SENTINELS[key] = t
+    return t
+
+
+class _FusedLstmGatesMPS(tp.autograd.Function):
+    @staticmethod
+    def forward(ctx, gates: Tensor, cx: Tensor):
+        empty_h = _get_empty_mps_sentinel(gates.dtype, gates.device)
+        hy, cy, ws = tp._C._thnn_fused_lstm_cell(gates, empty_h, cx, None, None)
+        ctx.save_for_backward(cx, cy, ws)
+        return hy, cy
+
+    @staticmethod
+    def backward(ctx, grad_hy, grad_cy):
+        cx, cy, ws = ctx.saved_tensors
+        d_gates, d_cx, _ = tp._C._thnn_fused_lstm_cell_backward_impl(
+            grad_hy, grad_cy, cx, cy, ws, False
+        )
+        return d_gates, d_cx
+
+
+_LEN_DISPATCH_MODE = getattr(getattr(tp, "_C", None), "_len_dispatch_mode", None)
+_MPS_LSTM_FWD_FN = getattr(getattr(tp, "_C", None), "_mps_lstm_fwd", None)
+_MPS_LSTM_BWD_FN = getattr(getattr(tp, "_C", None), "_mps_lstm_bwd", None)
+
+
+class _MPSLstmFunction(tp.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        input: Tensor,
+        h0: Tensor,
+        c0: Tensor,
+        has_biases: bool,
+        num_layers: int,
+        bidirectional: bool,
+        batch_first: bool,
+        *flat_weights: Tensor,
+    ):
+        output, hn, cn, h_all, c_all, ws_all, layer_inputs = _MPS_LSTM_FWD_FN(
+            input,
+            h0,
+            c0,
+            flat_weights,
+            has_biases,
+            num_layers,
+            bidirectional,
+            batch_first,
+            True,
+        )
+        ctx.has_biases = has_biases
+        ctx.num_layers = num_layers
+        ctx.bidirectional = bidirectional
+        ctx.batch_first = batch_first
+        ctx.save_for_backward(
+            input, h0, c0, h_all, c_all, ws_all, layer_inputs, *flat_weights
+        )
+        return output, hn, cn
+
+    @staticmethod
+    def backward(ctx, grad_output, grad_hn, grad_cn):
+        saved = ctx.saved_tensors
+        input, h0, c0, h_all, c_all, ws_all, layer_inputs = saved[:7]
+        flat_weights = saved[7:]
+        needs = ctx.needs_input_grad
+        grad_input, grad_h0, grad_c0, grad_params = _MPS_LSTM_BWD_FN(
+            grad_output,
+            grad_hn,
+            grad_cn,
+            input,
+            h0,
+            c0,
+            h_all,
+            c_all,
+            ws_all,
+            layer_inputs,
+            flat_weights,
+            ctx.has_biases,
+            ctx.num_layers,
+            ctx.bidirectional,
+            ctx.batch_first,
+            bool(needs[0]),
+        )
+        return (
+            grad_input if needs[0] else None,
+            grad_h0 if needs[1] else None,
+            grad_c0 if needs[2] else None,
+            None,
+            None,
+            None,
+            None,
+            *(gp if needs[7 + i] else None for i, gp in enumerate(grad_params)),
+        )
+
+
+def _can_use_native_mps_lstm(
+    input,
+    hx,
+    flat_weights,
+    num_layers: int,
+    batch_first: bool,
+    has_projections: bool,
+) -> bool:
+    """Check whether native C++ sequence-level MPS LSTM is eligible."""
+    if _MPS_LSTM_FWD_FN is None or has_projections or not _is_mps_tensor(input):
+        return False
+    if input.dtype not in (tp.float32, tp.float16, tp.bfloat16):
+        return False
+    if input.dim() != 3:
+        return False
+    seq_len = input.size(1) if batch_first else input.size(0)
+    batch_size = input.size(0) if batch_first else input.size(1)
+    if seq_len <= 0 or batch_size <= 0 or num_layers <= 0:
+        return False
+    if _LEN_DISPATCH_MODE is not None and _LEN_DISPATCH_MODE() > 0:
+        return False
+    if not _is_mps_tensor(hx[0]) or not _is_mps_tensor(hx[1]):
+        return False
+    return all(w is not None and _is_mps_tensor(w) for w in flat_weights)
+
+
+def _run_native_mps_lstm(
+    input,
+    hx,
+    flat_weights,
+    has_biases: bool,
+    num_layers: int,
+    dropout_p: float,
+    train: bool,
+    bidirectional: bool,
+    batch_first: bool,
+):
+    h0, c0 = hx
+    grad_on = tp.is_grad_enabled()
+    use_dropout = dropout_p != 0.0 and train and num_layers > 1
+    if not use_dropout:
+        if grad_on:
+            return _MPSLstmFunction.apply(
+                input,
+                h0,
+                c0,
+                bool(has_biases),
+                int(num_layers),
+                bool(bidirectional),
+                bool(batch_first),
+                *flat_weights,
+            )
+        output, hn, cn, _, _, _, _ = _MPS_LSTM_FWD_FN(
+            input,
+            h0,
+            c0,
+            flat_weights,
+            bool(has_biases),
+            int(num_layers),
+            bool(bidirectional),
+            bool(batch_first),
+            False,
+        )
+        return output, hn, cn
+
+    # Multi-layer training with dropout: execute each layer via the C++ MPS
+    # sequence kernel and apply autograd-tracked dropout between layers.
+    dirs = 2 if bidirectional else 1
+    stride = (4 if has_biases else 2) * dirs
+    layer_in = input
+    hns = []
+    cns = []
+    for layer in range(num_layers):
+        l_h0 = h0.narrow(0, layer * dirs, dirs)
+        l_c0 = c0.narrow(0, layer * dirs, dirs)
+        l_weights = flat_weights[layer * stride : (layer + 1) * stride]
+        if grad_on:
+            layer_out, l_hn, l_cn = _MPSLstmFunction.apply(
+                layer_in,
+                l_h0,
+                l_c0,
+                bool(has_biases),
+                1,
+                bool(bidirectional),
+                bool(batch_first),
+                *l_weights,
+            )
+        else:
+            layer_out, l_hn, l_cn, _, _, _, _ = _MPS_LSTM_FWD_FN(
+                layer_in,
+                l_h0,
+                l_c0,
+                l_weights,
+                bool(has_biases),
+                1,
+                bool(bidirectional),
+                bool(batch_first),
+                False,
+            )
+        hns.append(l_hn)
+        cns.append(l_cn)
+        layer_in = (
+            F.dropout(layer_out, dropout_p, True)
+            if layer < num_layers - 1
+            else layer_out
+        )
+    return layer_in, tp.cat(hns, 0), tp.cat(cns, 0)
+
+
+def _can_use_mps_fused_lstm_gates(tensor) -> bool:
+    if not _is_mps_tensor(tensor):
+        return False
+    if tensor.dtype not in (tp.float32, tp.float16, tp.bfloat16):
+        return False
+    len_modes = getattr(getattr(tp, "_C", None), "_len_dispatch_mode", None)
+    if callable(len_modes) and len_modes() > 0:
+        return False
+    return True
+
+
 def _combine_biases(b_ih, b_hh):
     if b_ih is not None and b_hh is not None:
         return b_ih + b_hh
@@ -159,6 +390,8 @@ def _can_use_native_cpu_lstm(
     has_projections: bool,
 ) -> bool:
     """Check whether the native fused CPU LSTM kernel is exact and eligible."""
+    if not _is_eager_tensor(input) or input.device.type != "cpu":
+        return False
     if has_projections or not has_biases:
         return False
     if _any_autocast_enabled():
@@ -204,6 +437,8 @@ def _can_use_native_cuda_rnn(
     has_projections: bool = False,
 ) -> bool:
     """Check whether native CUDA cuDNN-backed sequence RNN kernels are eligible."""
+    if not _is_cuda_tensor(input):
+        return False
     if has_projections:
         return False
     # Keep active dispatch modes (such as FlopCounterMode) on the decomposed
@@ -305,6 +540,12 @@ def _maybe_trace_native_rnn(
     num_outputs: int = 2,
 ):
     """Emit a fused native RNN graph-break node when tracing under compilation."""
+    if (
+        _is_eager_tensor(input)
+        and all(_is_eager_tensor(h) for h in hiddens)
+        and all(w is None or _is_eager_tensor(w) for w in flat_weights)
+    ):
+        return None
     from tensorplay.graph.proxy import Proxy
 
     all_tensors = (input, *hiddens, *flat_weights)
@@ -388,14 +629,35 @@ def _maybe_trace_native_rnn(
 def _layer_scan(step_inputs, hidden, params, cell, pre_compute_input):
     w_ih, w_hh, b_ih, b_hh, w_hr = params
     if pre_compute_input:
-        use_addmm = bool(step_inputs) and _is_cuda_tensor(step_inputs[0])
+        first_inp = step_inputs[0] if step_inputs else None
+        use_addmm = first_inp is not None and (
+            _is_cuda_tensor(first_inp) or _is_mps_tensor(first_inp)
+        )
         w_hh_t = w_hh.t() if use_addmm else None
         if cell is _lstm_cell:
             hx, cx = hidden
             H = cx.size(1)
             w_hr_t = w_hr.t() if w_hr is not None else None
             step_outputs = []
-            if use_addmm:
+            if first_inp is not None and _can_use_mps_fused_lstm_gates(first_inp):
+                grad_on = tp.is_grad_enabled()
+                empty_h = (
+                    None
+                    if grad_on
+                    else _get_empty_mps_sentinel(first_inp.dtype, first_inp.device)
+                )
+                for inp in step_inputs:
+                    gates = tp.addmm(inp, hx, w_hh_t)
+                    if grad_on:
+                        hx, cx = _FusedLstmGatesMPS.apply(gates, cx)
+                    else:
+                        hx, cx, _ = tp._C._thnn_fused_lstm_cell(
+                            gates, empty_h, cx, None, None
+                        )
+                    if w_hr_t is not None:
+                        hx = hx.matmul(w_hr_t)
+                    step_outputs.append(hx)
+            elif use_addmm:
                 for inp in step_inputs:
                     gates = tp.addmm(inp, hx, w_hh_t)
                     if_gates = gates.narrow(1, 0, 2 * H).sigmoid()
@@ -549,9 +811,12 @@ def _full_layer(input, input_hidden, params, cell, pre_compute_input=True):
     # batched GEMM on both CPU and GPU to avoid T small matmul launches.
     if pre_compute_input:
         proj_bias = _precompute_bias(params, cell)
-        input_w = F.linear(input, params[0], proj_bias)
-        # select views keep the autograd graph intact on every backend.
-        step_inputs = [input_w.select(0, i) for i in range(input_w.size(0))]
+        if input.size(0) == 1:
+            step_inputs = [F.linear(input.select(0, 0), params[0], proj_bias)]
+        else:
+            input_w = F.linear(input, params[0], proj_bias)
+            # select views keep the autograd graph intact on every backend.
+            step_inputs = [input_w.select(0, i) for i in range(input_w.size(0))]
         step_outputs, final_hidden = _layer_scan(
             step_inputs, input_hidden, params, cell, True
         )
@@ -562,6 +827,8 @@ def _full_layer(input, input_hidden, params, cell, pre_compute_input=True):
         )
     if not step_outputs:
         raise RuntimeError("Expected sequence length to be larger than 0 in RNN")
+    if len(step_outputs) == 1:
+        return step_outputs[0].unsqueeze(0), final_hidden
     return tp.stack(step_outputs, 0), final_hidden
 
 
@@ -639,7 +906,9 @@ def _packed_layer(
         data = F.linear(data, params[0], _precompute_bias(params, cell))
         pre_compute_input = True
 
-    use_addmm = pre_compute_input and _is_cuda_tensor(data)
+    use_addmm = pre_compute_input and (
+        _is_cuda_tensor(data) or _is_mps_tensor(data)
+    )
     w_hh_t = params[1].t() if use_addmm else None
     w_hr_t = params[4].t() if (pre_compute_input and params[4] is not None) else None
 
@@ -701,7 +970,9 @@ def _reversed_packed_layer(
         data = F.linear(data, params[0], _precompute_bias(params, cell))
         pre_compute_input = True
 
-    use_addmm = pre_compute_input and _is_cuda_tensor(data)
+    use_addmm = pre_compute_input and (
+        _is_cuda_tensor(data) or _is_mps_tensor(data)
+    )
     w_hh_t = params[1].t() if use_addmm else None
     w_hr_t = params[4].t() if (pre_compute_input and params[4] is not None) else None
 
@@ -1127,6 +1398,25 @@ def _lstm(input, hx, flat_weights, has_biases, num_layers, dropout_p, train,
     )
     if traced is not None:
         return traced
+    if _can_use_native_mps_lstm(
+        input,
+        hx,
+        flat_weights,
+        num_layers,
+        batch_first,
+        has_projections,
+    ):
+        return _run_native_mps_lstm(
+            input,
+            hx,
+            flat_weights,
+            has_biases,
+            num_layers,
+            float(dropout_p),
+            bool(train),
+            bool(bidirectional),
+            bool(batch_first),
+        )
     if _can_use_native_cpu_lstm(
         input,
         hx,
@@ -1188,9 +1478,27 @@ def _lstm_packed(data, batch_sizes, hx, flat_weights, has_biases, num_layers,
     return output.data, hy, cy
 
 
-def _any_autocast_enabled() -> bool:
+def _any_autocast_enabled(device_type: str | None = None) -> bool:
     # enabled per device type.
-    return tp.is_autocast_enabled("cpu") or tp.is_autocast_enabled("cuda")
+    if device_type is not None:
+        try:
+            if tp.is_autocast_enabled(device_type):
+                return True
+        except Exception:
+            pass
+    if (
+        tp.is_autocast_enabled("cpu")
+        or tp.is_autocast_enabled("cuda")
+        or tp.is_autocast_enabled("mps")
+    ):
+        return True
+    try:
+        acc = tp.accelerator.current_accelerator()
+        if acc is not None and tp.is_autocast_enabled(acc.type):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 class RNNBase(Module):
@@ -1418,7 +1726,7 @@ class RNNBase(Module):
     def check_input(self, input: Tensor, batch_sizes) -> None:
         if (
             input.dtype != self._flat_weights[0].dtype
-            and not _any_autocast_enabled()
+            and not _any_autocast_enabled(getattr(getattr(input, "device", None), "type", None))
         ):
             raise ValueError(
                 f"RNN input dtype ({input.dtype}) does not match weight dtype ({self._flat_weights[0].dtype}). "

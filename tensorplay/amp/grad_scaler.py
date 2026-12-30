@@ -123,7 +123,7 @@ class GradScaler:
       ``growth_factor``.
 
     Args:
-        device (str, optional, default="cuda"): Device type to use. Possible values are: 'cuda' and 'cpu'.
+        device (str, optional, default="cuda"): Device type to use. Possible values are: 'cuda', 'mps', and 'cpu'.
             The type is the same as the `type` attribute of a :class:`tensorplay.device`.
             Thus, you may obtain the device type of a tensor using `Tensor.device.type`.
         init_scale (float, optional, default=2.**16):  Initial scale factor.
@@ -356,7 +356,7 @@ class GradScaler:
         # FP32 division can be imprecise for certain compile options, so we carry out the reciprocal in FP64.
         if self._scale is None:
             raise AssertionError("_scale is None in unscale_")
-        use_fp32_recip = self._scale.device.type == "vulkan" or bool(
+        use_fp32_recip = self._scale.device.type in ("vulkan", "mps") or bool(
             getattr(tensorplay.version, "corex", None)
             or getattr(tensorplay.version, "corex_arch", None)
         )

@@ -364,6 +364,8 @@ class _IntegerInterval(Constraint):
         super().__init__()
 
     def check(self, value):
+        if not value.is_floating_point():
+            return (self.lower_bound <= value) & (value <= self.upper_bound)
         return (
             (value % 1 == 0) & (self.lower_bound <= value) & (value <= self.upper_bound)
         )
@@ -388,6 +390,8 @@ class _IntegerLessThan(Constraint):
         super().__init__()
 
     def check(self, value):
+        if not value.is_floating_point():
+            return value <= self.upper_bound
         return (value % 1 == 0) & (value <= self.upper_bound)
 
     def __repr__(self):
@@ -408,6 +412,8 @@ class _IntegerGreaterThan(Constraint):
         super().__init__()
 
     def check(self, value):
+        if not value.is_floating_point():
+            return value >= self.lower_bound
         return (value % 1 == 0) & (value >= self.lower_bound)
 
     def __repr__(self):

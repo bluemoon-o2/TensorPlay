@@ -14,6 +14,7 @@ from .optimizer import (
 )
 from ._utils import (
     capturable_supported,
+    dtensor_type,
     ensure_state_step,
     scalar_value,
     unwrap_dtensor_arg,
@@ -96,19 +97,33 @@ class Adam(Optimizer):
             self, group, params_with_grad, grads, exp_avgs, exp_avg_sqs,
             max_exp_avg_sqs, state_steps):
         has_complex = False
+        DTensor = dtensor_type()
+        need_unwrap = DTensor is not None
+        amsgrad = group["amsgrad"]
+        differentiable = group["differentiable"]
+        foreach_tensor_lr_err = (
+            group["foreach"]
+            and isinstance(group["lr"], tp.Tensor)
+            and not group["capturable"]
+        )
+        state_dict = self.state
         for p in group["params"]:
             grad = p.grad
             if grad is None:
                 continue
             has_complex |= p.is_complex()
-            params_with_grad.append(unwrap_dtensor_arg(p))
             if grad.is_sparse:
                 raise RuntimeError(
                     "Adam does not support sparse gradients, please consider SparseAdam instead"
                 )
-            grads.append(unwrap_dtensor_arg(grad))
+            if need_unwrap:
+                params_with_grad.append(unwrap_dtensor_arg(p))
+                grads.append(unwrap_dtensor_arg(grad))
+            else:
+                params_with_grad.append(p)
+                grads.append(grad)
 
-            state = self.state[p]
+            state = state_dict[p]
             if len(state) == 0:
                 from tensorplay.graph._utils import suspend_capture
 
@@ -126,23 +141,25 @@ class Adam(Optimizer):
                     )
                     state["exp_avg"] = _new_moments(p, _moments_dtype(p, group))
                     state["exp_avg_sq"] = _new_moments(p, state["exp_avg"].dtype)
-                    if group["amsgrad"]:
+                    if amsgrad:
                         state["max_exp_avg_sq"] = _new_moments(
                             p, state["exp_avg"].dtype)
 
-            exp_avgs.append(unwrap_dtensor_arg(state["exp_avg"]))
-            exp_avg_sqs.append(unwrap_dtensor_arg(state["exp_avg_sq"]))
-            if group["amsgrad"]:
-                max_exp_avg_sqs.append(unwrap_dtensor_arg(state["max_exp_avg_sq"]))
-            if group["differentiable"] and state["step"].requires_grad:
+            if need_unwrap:
+                exp_avgs.append(unwrap_dtensor_arg(state["exp_avg"]))
+                exp_avg_sqs.append(unwrap_dtensor_arg(state["exp_avg_sq"]))
+                if amsgrad:
+                    max_exp_avg_sqs.append(unwrap_dtensor_arg(state["max_exp_avg_sq"]))
+            else:
+                exp_avgs.append(state["exp_avg"])
+                exp_avg_sqs.append(state["exp_avg_sq"])
+                if amsgrad:
+                    max_exp_avg_sqs.append(state["max_exp_avg_sq"])
+            if differentiable and state["step"].requires_grad:
                 raise RuntimeError(
                     "`requires_grad` is not supported for `step` in differentiable mode"
                 )
-            if (
-                group["foreach"]
-                and isinstance(group["lr"], tp.Tensor)
-                and not group["capturable"]
-            ):
+            if foreach_tensor_lr_err:
                 raise RuntimeError(
                     "lr as a Tensor is not supported for capturable=False and foreach=True"
                 )
@@ -221,14 +238,18 @@ def _adam_fused_layout_ready(
         return False
     first_device = params[0].device
     first_dtype = params[0].dtype
-    if first_dtype not in (tp.float32, tp.float64):
-        # The exact low-precision path is only valid for the ordinary
-        # non-capturable host-step foreach sequence.  Device-step/capturable
-        # callers retain the existing fused or composed dispatch.
-        if step_device != "cpu" or first_dtype not in (tp.float16, tp.bfloat16):
+    if first_device.type == "mps":
+        if first_dtype not in (tp.float32, tp.float16, tp.bfloat16):
             return False
-    if first_device.type not in ("cpu", "cuda"):
-        return False
+    else:
+        if first_dtype not in (tp.float32, tp.float64):
+            # The exact low-precision path is only valid for the ordinary
+            # non-capturable host-step foreach sequence.  Device-step/capturable
+            # callers retain the existing fused or composed dispatch.
+            if step_device != "cpu" or first_dtype not in (tp.float16, tp.bfloat16):
+                return False
+        if first_device.type not in ("cpu", "cuda"):
+            return False
     if len(exp_avgs) != len(params) or len(exp_avg_sqs) != len(params):
         return False
     if len(state_steps) != len(params):
@@ -268,7 +289,7 @@ def _moments_dtype(param, group):
            (group["lr"], group["weight_decay"], group["eps"],
             *group["betas"])):
         return param.dtype
-    if param.device.type in ("cpu", "cuda"):
+    if param.device.type in ("cpu", "cuda", "mps"):
         return param.dtype
     return tp.float32
 
@@ -725,13 +746,13 @@ def _fused_adam(
             if device is not None
             else (device_params[0].device if device_params else None)
         )
-        host_cuda_steps = (
+        host_device_steps = (
             eff_device is not None
-            and eff_device.type == "cuda"
+            and eff_device.type in ("cuda", "mps")
             and device_state_steps
             and device_state_steps[0].device.type == "cpu"
         )
-        if not host_cuda_steps:
+        if not host_device_steps:
             tp._foreach_add_(device_state_steps, 1)
         fn = tp._fused_adamw_ if decoupled_weight_decay else tp._fused_adam_
         fn(
@@ -752,10 +773,19 @@ def _fused_adam(
             found_inf=device_found_inf,
         )
         if device_found_inf is not None:
-            tp._foreach_sub_(
-                device_state_steps,
-                [device_found_inf] * len(device_state_steps),
-            )
+            if eff_device is not None and eff_device.type == "mps":
+                for step_t in device_state_steps:
+                    fi = (
+                        device_found_inf
+                        if step_t.device == device_found_inf.device
+                        else device_found_inf.to(step_t.device)
+                    )
+                    step_t.sub_(fi)
+            else:
+                tp._foreach_sub_(
+                    device_state_steps,
+                    [device_found_inf] * len(device_state_steps),
+                )
 
 
 @_disable_capture_if_unsupported(single_tensor_fn=_single_tensor_adam)
@@ -766,36 +796,72 @@ def adam(
         decoupled_weight_decay=False, *, amsgrad, beta1, beta2, lr,
         weight_decay, eps, maximize):
     """Functional API that performs the Adam algorithm computation."""
-    params = [unwrap_dtensor_arg(p) for p in params]
-    grads = [unwrap_dtensor_arg(g) for g in grads]
-    exp_avgs = [unwrap_dtensor_arg(m) for m in exp_avgs]
-    exp_avg_sqs = [unwrap_dtensor_arg(v) for v in exp_avg_sqs]
-    max_exp_avg_sqs = [unwrap_dtensor_arg(mv) for mv in max_exp_avg_sqs]
-    # TensorPlay has a native CPU fused body with the same state/update
-    # contract; select it only for the ordinary homogeneous eager layout so
-    # the public default avoids one Python/native dispatch per parameter.
+    DTensor = dtensor_type()
+    if DTensor is not None and any(
+        isinstance(p, DTensor)
+        or (callable(getattr(p, "_sample", None)) and isinstance(p._sample(), DTensor))
+        for p in params
+    ):
+        params = [unwrap_dtensor_arg(p) for p in params]
+        grads = [unwrap_dtensor_arg(g) for g in grads]
+        exp_avgs = [unwrap_dtensor_arg(m) for m in exp_avgs]
+        exp_avg_sqs = [unwrap_dtensor_arg(v) for v in exp_avg_sqs]
+        max_exp_avg_sqs = [unwrap_dtensor_arg(mv) for mv in max_exp_avg_sqs]
+    # TensorPlay has native CPU and MPS fused multi-tensor bodies with the same
+    # state/update contract; select them for the ordinary homogeneous eager
+    # layout so the public default avoids per-parameter dispatch loops and
+    # redundant device/dtype regrouping.
     default_dispatch = fused is None and foreach is None
     if default_dispatch:
-        cpu_native_ready = (
+        if (
             not capturable
             and not differentiable
             and grad_scale is None
             and found_inf is None
             and not has_complex
             and bool(params)
-            and params[0].device.type == "cpu"
+            and params[0].device.type in ("cpu", "mps")
             and not isinstance(lr, tp.Tensor)
             and not isinstance(beta1, tp.Tensor)
             and not isinstance(beta2, tp.Tensor)
             and not isinstance(weight_decay, tp.Tensor)
             and not isinstance(eps, tp.Tensor)
-            and _adam_fused_layout_ready(
+        ):
+            dev_type = params[0].device.type
+            host_steps_ok = _adam_fused_layout_ready(
                 params, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs,
                 state_steps, amsgrad, "cpu",
             )
-        )
-        if cpu_native_ready:
-            fused, foreach = True, False
+            dev_steps_ok = (
+                not host_steps_ok
+                and dev_type == "mps"
+                and _adam_fused_layout_ready(
+                    params, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs,
+                    state_steps, amsgrad, "device",
+                )
+            )
+            if host_steps_ok or dev_steps_ok:
+                if dev_steps_ok or dev_type == "cpu":
+                    tp._foreach_add_(state_steps, 1)
+                fn = tp._fused_adamw_ if decoupled_weight_decay else tp._fused_adam_
+                fn(
+                    params,
+                    grads,
+                    exp_avgs,
+                    exp_avg_sqs,
+                    max_exp_avg_sqs,
+                    state_steps,
+                    amsgrad=amsgrad,
+                    lr=lr,
+                    beta1=beta1,
+                    beta2=beta2,
+                    weight_decay=weight_decay,
+                    eps=eps,
+                    maximize=maximize,
+                    grad_scale=None,
+                    found_inf=None,
+                )
+                return
     if fused is None and foreach is None:
         _, foreach = _default_to_fused_or_foreach(
             params, differentiable, use_fused=False

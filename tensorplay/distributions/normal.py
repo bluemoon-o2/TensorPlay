@@ -11,6 +11,10 @@ from tensorplay.distributions._types import _Number, _size
 
 __all__ = ["Normal"]
 
+_LOG_SQRT_2PI = math.log(math.sqrt(2 * math.pi))
+_HALF_LOG_2PI_PLUS_HALF = 0.5 + 0.5 * math.log(2 * math.pi)
+_SQRT_2 = math.sqrt(2.0)
+
 
 class Normal(ExponentialFamily):
     r"""
@@ -58,11 +62,19 @@ class Normal(ExponentialFamily):
         scale: Tensor | float,
         validate_args: bool | None = None,
     ) -> None:
-        self.loc, self.scale = broadcast_all(loc, scale)
-        if isinstance(loc, _Number) and isinstance(scale, _Number):
-            batch_shape = tensorplay.Size()
+        if (
+            type(loc) is Tensor
+            and type(scale) is Tensor
+            and loc.shape == scale.shape
+        ):
+            self.loc, self.scale = loc, scale
+            batch_shape = loc.size()
         else:
-            batch_shape = self.loc.size()
+            self.loc, self.scale = broadcast_all(loc, scale)
+            if isinstance(loc, _Number) and isinstance(scale, _Number):
+                batch_shape = tensorplay.Size()
+            else:
+                batch_shape = self.loc.size()
         super().__init__(batch_shape, validate_args=validate_args)
 
     def expand(self, batch_shape, _instance=None):
@@ -88,30 +100,31 @@ class Normal(ExponentialFamily):
         if self._validate_args:
             self._validate_sample(value)
         # compute the variance
-        var = self.scale**2
+        var = self.scale * self.scale
         log_scale = (
             math.log(self.scale)
             if isinstance(self.scale, _Number)
             else self.scale.log()
         )
+        diff = value - self.loc
         return (
-            -((value - self.loc) ** 2) / (2 * var)
+            -(diff * diff) / (2 * var)
             - log_scale
-            - math.log(math.sqrt(2 * math.pi))
+            - _LOG_SQRT_2PI
         )
 
     def cdf(self, value):
         if self._validate_args:
             self._validate_sample(value)
         return 0.5 * (
-            1 + tensorplay.erf((value - self.loc) * self.scale.reciprocal() / math.sqrt(2))
+            1 + tensorplay.erf((value - self.loc) * self.scale.reciprocal() / _SQRT_2)
         )
 
     def icdf(self, value):
-        return self.loc + self.scale * tensorplay.erfinv(2 * value - 1) * math.sqrt(2)
+        return self.loc + self.scale * tensorplay.erfinv(2 * value - 1) * _SQRT_2
 
     def entropy(self):
-        return 0.5 + 0.5 * math.log(2 * math.pi) + tensorplay.log(self.scale)
+        return _HALF_LOG_2PI_PLUS_HALF + tensorplay.log(self.scale)
 
     @property
     def _natural_params(self) -> tuple[Tensor, Tensor]:
