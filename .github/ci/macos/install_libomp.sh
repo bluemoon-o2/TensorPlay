@@ -2,8 +2,8 @@
 # Stage the conda-forge arm64 libomp into OMP_PREFIX (defaults to
 # ~/.local/llvm-openmp so zero sudo and zero Homebrew are needed).
 # libiomp5.dylib is dropped so the loader cannot pick a duplicate runtime, and
-# the remaining libomp.dylib is re-signed with an ad-hoc identity after its
-# install name is rewritten.
+# the remaining libomp.dylib gets an @rpath install name so CMake bundles it
+# into tensorplay/lib/ with no hard-coded build-machine path.
 retry () {
     $* || (sleep 1 && $*) || (sleep 2 && $*) || (sleep 4 && $*) || (sleep 8 && $*)
 }
@@ -38,6 +38,6 @@ pushd "${OMP_PREFIX}" >/dev/null
   fi
   rm -f "pkg-llvm-openmp-${llvm_openmp_version}.tar.zst" "info-llvm-openmp-${llvm_openmp_version}.tar.zst"
   rm -f lib/libiomp5.dylib
-  install_name_tool -id "${OMP_PREFIX}/lib/libomp.dylib" lib/libomp.dylib
+  install_name_tool -id "@rpath/libomp.dylib" lib/libomp.dylib
   codesign -f -s - lib/libomp.dylib
 popd >/dev/null

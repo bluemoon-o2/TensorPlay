@@ -176,6 +176,23 @@ class TestDualStandardMetallibAndPackaging:
         assert '"USE_TP_DISTRIBUTED AND NOT WIN32 AND NOT APPLE"' in root_cmake
         assert "src/distributed/tb/ProcessGroupTB.cpp" in root_cmake
 
+    def test_macos_libomp_is_bundled_with_rpath(self) -> None:
+        repo = _require_repo_root()
+        install_script = (repo / ".github" / "ci" / "macos" / "install_libomp.sh").read_text(
+            encoding="utf-8"
+        )
+        assert 'install_name_tool -id "@rpath/libomp.dylib" lib/libomp.dylib' in install_script
+        assert 'install_name_tool -id "${OMP_PREFIX}/lib/libomp.dylib"' not in install_script
+
+        root_cmake = (repo / "CMakeLists.txt").read_text(encoding="utf-8")
+        assert 'RENAME libomp.dylib' in root_cmake
+        assert 'set(_tp_lib_build_rpath "${_tp_lib_rpath}")' in root_cmake
+        assert 'set(_tp_ext_build_rpath "${_tp_ext_rpath}")' in root_cmake
+        assert 'INSTALL_RPATH "${_tp_lib_rpath}"' in root_cmake
+        assert 'INSTALL_RPATH "${_tp_ext_rpath}"' in root_cmake
+        assert 'list(APPEND _tp_lib_rpath "${_tp_omp_lib_dir}")' not in root_cmake
+        assert 'list(APPEND _tp_ext_rpath "${_tp_omp_lib_dir}")' not in root_cmake
+
     def test_p10_cmake_dual_standard_metallib_and_runtime_bundle(self) -> None:
         repo = _require_repo_root()
         p10_cmake = (repo / "p10" / "CMakeLists.txt").read_text(encoding="utf-8")

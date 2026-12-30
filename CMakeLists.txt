@@ -2398,21 +2398,25 @@ if(NOT WIN32)
         list(APPEND _tp_lib_rpath "${TP_DCU_LIBRARY_DIR}")
         list(APPEND _tp_ext_rpath "${TP_DCU_LIBRARY_DIR}")
     endif()
+    # Keep INSTALL_RPATH relocatable; libomp.dylib is bundled into tensorplay/lib
+    # on macOS, so only BUILD_RPATH retains the staged build-host prefix.
+    set(_tp_lib_build_rpath "${_tp_lib_rpath}")
+    set(_tp_ext_build_rpath "${_tp_ext_rpath}")
     if(APPLE AND _tp_omp_lib_dir)
-        list(APPEND _tp_lib_rpath "${_tp_omp_lib_dir}")
-        list(APPEND _tp_ext_rpath "${_tp_omp_lib_dir}")
+        list(APPEND _tp_lib_build_rpath "${_tp_omp_lib_dir}")
+        list(APPEND _tp_ext_build_rpath "${_tp_omp_lib_dir}")
     endif()
     set_target_properties(p10 stax PROPERTIES
         INSTALL_RPATH "${_tp_lib_rpath}"
-        BUILD_RPATH "${_tp_lib_rpath}"
+        BUILD_RPATH "${_tp_lib_build_rpath}"
     )
     set_target_properties(tp_python PROPERTIES
         INSTALL_RPATH "${_tp_lib_rpath}"
-        BUILD_RPATH "${_tp_lib_rpath}"
+        BUILD_RPATH "${_tp_lib_build_rpath}"
     )
     set_target_properties(_C PROPERTIES
         INSTALL_RPATH "${_tp_ext_rpath}"
-        BUILD_RPATH "${_tp_ext_rpath}"
+        BUILD_RPATH "${_tp_ext_build_rpath}"
     )
     # DTK's libMIOpen links libhipnn.so, which carries no SONAME; a
     # DT_RPATH inherited from the extension is what lets that dependency
@@ -2464,6 +2468,46 @@ if(WIN32 AND TP_USE_GLOO AND TP_LIBUV_LIBRARY)
             break()
         endif()
     endforeach()
+endif()
+
+if(APPLE AND OpenMP_CXX_FOUND AND OpenMP_omp_LIBRARY AND EXISTS "${OpenMP_omp_LIBRARY}")
+    get_filename_component(_tp_omp_realpath "${OpenMP_omp_LIBRARY}" REALPATH)
+    install(FILES "${_tp_omp_realpath}" DESTINATION tensorplay/lib RENAME libomp.dylib)
+    configure_file("${_tp_omp_realpath}" "${TP_LIB_DIR}/libomp.dylib" COPYONLY)
+    message(STATUS "Bundling macOS OpenMP runtime: ${_tp_omp_realpath}")
+    set(_tp_omp_refs "${OpenMP_omp_LIBRARY}")
+    if(NOT "${_tp_omp_realpath}" STREQUAL "${OpenMP_omp_LIBRARY}")
+        list(APPEND _tp_omp_refs "${_tp_omp_realpath}")
+    endif()
+    install(CODE "
+        set(_tp_omp_installed \"\${CMAKE_INSTALL_PREFIX}/tensorplay/lib/libomp.dylib\")
+        if(EXISTS \"\${_tp_omp_installed}\")
+            execute_process(COMMAND install_name_tool -id \"@rpath/libomp.dylib\" \"\${_tp_omp_installed}\")
+            execute_process(COMMAND codesign -f -s - \"\${_tp_omp_installed}\")
+        endif()
+        file(GLOB _tp_apple_bins
+            \"\${CMAKE_INSTALL_PREFIX}/tensorplay/lib/*.dylib\"
+            \"\${CMAKE_INSTALL_PREFIX}/tensorplay/_C/*.so\")
+        foreach(_bin IN LISTS _tp_apple_bins)
+            if(NOT IS_SYMLINK \"\${_bin}\" AND NOT \"\${_bin}\" STREQUAL \"\${_tp_omp_installed}\")
+                execute_process(
+                    COMMAND otool -L \"\${_bin}\"
+                    OUTPUT_VARIABLE _tp_otool_out
+                    ERROR_QUIET)
+                set(_tp_changed FALSE)
+                foreach(_ref IN ITEMS ${_tp_omp_refs})
+                    string(FIND \"\${_tp_otool_out}\" \"\${_ref}\" _tp_idx)
+                    if(_tp_idx GREATER_EQUAL 0)
+                        execute_process(COMMAND install_name_tool -change \"\${_ref}\" \"@rpath/libomp.dylib\" \"\${_bin}\")
+                        set(_tp_changed TRUE)
+                    endif()
+                endforeach()
+                if(_tp_changed)
+                    execute_process(COMMAND codesign -f -s - \"\${_bin}\")
+                endif()
+            endif()
+        endforeach()
+    ")
 endif()
 
 # version.py is generated at build time (gitignored, so scikit-build-core's
