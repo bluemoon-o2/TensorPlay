@@ -1082,6 +1082,15 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
         if captured is not None:
             return captured
     normalized_shape = _single(normalized_shape)
+    if (
+        not (
+            input.requires_grad
+            or (weight is not None and weight.requires_grad)
+            or (bias is not None and bias.requires_grad)
+        )
+        or not tensorplay.is_grad_enabled()
+    ):
+        return _C.layer_norm(input, normalized_shape, weight, bias, eps)
     return _C.native_layer_norm(input, normalized_shape, weight, bias, eps)[0]
 
 def group_norm(input, num_groups, weight=None, bias=None, eps=1e-5):
@@ -2138,6 +2147,13 @@ def max_pool1d(
     s = k if stride is None else _single(stride)[0]
     p = _single(padding)[0]
     d = _single(dilation)[0]
+    if input.requires_grad and tensorplay.is_grad_enabled():
+        unbatched = input.dim() == 2
+        x = input.unsqueeze(0) if unbatched else input
+        out = max_pool2d_with_indices(
+            x.unsqueeze(2), (1, k), (1, s), (0, p), (1, d), ceil_mode
+        )[0].squeeze(2)
+        return out.squeeze(0) if unbatched else out
     return _C.max_pool1d(input, [k], [s], [p], [d], ceil_mode)
 
 
@@ -4188,6 +4204,61 @@ def scaled_dot_product_attention(
     if softcap_active and dropout_p > 0.0:
         raise RuntimeError("Softcapping does not support dropout for now")
 
+    # Fast path for single-token inference/decode (Tq == 1) with or without
+    # attn_mask and with native GQA KV reuse (CUDA + Hygon DCU). Preserves
+    # non-contiguous static KV cache views with zero copy.
+    if (
+        dropout_p == 0.0
+        and backend is None
+        and not softcap_active
+        and not is_causal
+        and _C._get_flash_sdp_enabled()
+        and not _sdpa_attention._is_sdp_priority_order_active()
+        and not has_tensorplay_function((query, key, value, attn_mask))
+        and query.device.type == "cuda"
+        and query.dim() == 4
+        and key.dim() == 4
+        and value.dim() == 4
+        and query.size(2) == 1
+        and key.size(2) > 0
+        and key.size(2) == value.size(2)
+        and query.size(0) == key.size(0) == value.size(0)
+        and key.size(1) == value.size(1)
+        and query.size(3) == key.size(3) == value.size(3)
+        and 0 < query.size(3) <= 256
+        and query.dtype == key.dtype == value.dtype
+        and query.dtype in (tensorplay.bfloat16, tensorplay.float16, tensorplay.float32)
+        and not (query.requires_grad or key.requires_grad or value.requires_grad)
+        and (
+            (enable_gqa and key.size(1) > 0 and query.size(1) % key.size(1) == 0)
+            or query.size(1) == key.size(1)
+        )
+        and hasattr(_C, "_sdpa_decode_gqa")
+    ):
+        _mask_ok = attn_mask is None or (
+            isinstance(attn_mask, Tensor)
+            and attn_mask.device == query.device
+            and attn_mask.dim() == 4
+            and attn_mask.size(2) == 1
+            and attn_mask.size(3) == key.size(2)
+            and attn_mask.size(0) in (1, query.size(0))
+            and attn_mask.size(1) in (1, query.size(1))
+            and attn_mask.dtype in (
+                tensorplay.bool,
+                tensorplay.float32,
+                tensorplay.bfloat16,
+                tensorplay.float16,
+            )
+        )
+        if _mask_ok:
+            return _C._sdpa_decode_gqa(
+                query,
+                key,
+                value,
+                attn_mask,
+                None if scale is None else float(scale),
+            )
+
     # Fast path for the default hot loop when flash attention is enabled and
     # remains highest priority (no sdpa_kernel override prioritizing another backend).
     if (
@@ -4347,6 +4418,35 @@ def scaled_dot_product_attention(
     # derivative is registered for that entry point, so the result would come
     # back detached and the caller's backward pass would have nothing to
     # differentiate.
+    if dropout_p > 0.0:
+        # Differentiable math attention with exact dropout-mask gradient flow
+        # across all backends (CPU, CUDA, NPU) without host fallbacks.
+        orig_dtype = query.dtype
+        q, k, v = query, key, value
+        if enable_gqa and q.dim() == 4 and k.size(1) != q.size(1):
+            rep = q.size(1) // k.size(1)
+            k = k.repeat_interleave(rep, dim=1)
+            v = v.repeat_interleave(rep, dim=1)
+        scale_factor = (
+            1.0 / math.sqrt(q.size(-1)) if scale is None else float(scale)
+        )
+        scores = tensorplay.matmul(q, k.transpose(-2, -1)) * scale_factor
+        if is_causal:
+            L, S = q.size(-2), k.size(-2)
+            causal_mask = tensorplay.ones(
+                (L, S), dtype=tensorplay.bool, device=q.device
+            ).tril(diagonal=0)
+            scores = scores.masked_fill(~causal_mask, float("-inf"))
+        if attn_mask is not None:
+            if attn_mask.dtype == tensorplay.bool:
+                scores = scores.masked_fill(~attn_mask, float("-inf"))
+            else:
+                scores = scores + attn_mask.to(dtype=scores.dtype)
+        attn_weights = softmax(scores, dim=-1)
+        attn_weights = dropout(attn_weights, p=dropout_p, training=True)
+        out = tensorplay.matmul(attn_weights, v)
+        return out.to(orig_dtype) if out.dtype != orig_dtype else out
+
     return tensorplay.scaled_dot_product_attention(
         query, key, value, attn_mask=attn_mask,
         dropout_p=dropout_p, is_causal=is_causal, scale=scale,
@@ -5386,6 +5486,10 @@ def max_pool3d(
         return max_pool3d_with_indices(
             input, kernel_size, stride=stride, padding=padding,
             dilation=dilation, ceil_mode=ceil_mode)
+    if input.requires_grad and tensorplay.is_grad_enabled():
+        return max_pool3d_with_indices(
+            input, kernel_size, stride=stride, padding=padding,
+            dilation=dilation, ceil_mode=ceil_mode)[0]
     kd, kh, kw = _triple(kernel_size)
     sd, sh, sw = _triple(stride) if stride is not None else (kd, kh, kw)
     pd_, ph, pw = _triple(padding)
@@ -5937,6 +6041,108 @@ from tensorplay.nn._gdn_functional import (  # noqa: E402
     chunk_gated_delta_rule,
     chunk_gated_delta_rule_fast,
     chunk_kimi_delta_rule,
+    gdn_conv1d_silu_step,
+    gdn_decode_step,
     recurrent_gated_delta_rule,
     recurrent_kimi_delta_rule,
 )
+
+
+def kv_cache_update(
+    k_cache: Tensor,
+    v_cache: Tensor,
+    k_new: Tensor,
+    v_new: Tensor,
+    cache_pos: Tensor | int,
+) -> None:
+    """In-place zero-allocation KV-cache slice write (CUDAGraph/HIPGraph/MPSGraph safe).
+
+    Writes ``k_new``/``v_new`` (``[B, Hkv, T_new, D]``) into pre-allocated
+    ``k_cache``/``v_cache`` (``[B, Hkv, MaxT, D]``) at ``cache_pos`` (either a
+    device ``int64`` scalar / ``[B]`` tensor for graph-safe decode, or a Python
+    ``int``).
+    """
+    if (
+        isinstance(cache_pos, Tensor)
+        and k_cache.device.type in ("cuda", "mps")
+        and k_cache.stride(3) == 1
+        and v_cache.stride(3) == 1
+    ):
+        if hasattr(_C, "_kv_cache_update"):
+            _C._kv_cache_update(k_cache, v_cache, k_new, v_new, cache_pos)
+            return
+        if k_cache.device.type == "mps":
+            mps_c = getattr(_C, "_mps", None)
+            has_fn = getattr(mps_c, "has_shader_function", None) if mps_c is not None else None
+            launch_fn = getattr(mps_c, "launch_compiled_shader", None) if mps_c is not None else None
+            dt_map = {
+                tensorplay.float32: "float",
+                tensorplay.float16: "half",
+                tensorplay.bfloat16: "bfloat",
+            }
+            dt_str = dt_map.get(k_cache.dtype)
+            kname = f"kv_cache_update_{dt_str}" if dt_str else ""
+            if (
+                callable(has_fn)
+                and callable(launch_fn)
+                and kname
+                and has_fn(kname)
+                and k_cache.is_contiguous()
+                and v_cache.is_contiguous()
+            ):
+                import struct
+
+                bsz, hkv, t_new, dim = (int(v) for v in k_new.shape)
+                max_t = int(k_cache.size(2))
+                total = bsz * hkv * t_new * dim
+                if total > 0:
+                    kn_c = k_new if k_new.is_contiguous() else k_new.contiguous()
+                    vn_c = v_new if v_new.is_contiguous() else v_new.contiguous()
+                    cp_c = (
+                        cache_pos
+                        if (cache_pos.dtype == tensorplay.int64 and cache_pos.is_contiguous())
+                        else cache_pos.to(tensorplay.int64).contiguous()
+                    )
+                    per_batch = 1 if (int(cp_c.numel()) == bsz and bsz > 1) else 0
+                    params = struct.pack(
+                        "<6I6Q",
+                        bsz,
+                        hkv,
+                        t_new,
+                        max_t,
+                        dim,
+                        per_batch,
+                        int(k_cache.stride(0)),
+                        int(k_cache.stride(1)),
+                        int(k_cache.stride(2)),
+                        int(v_cache.stride(0)),
+                        int(v_cache.stride(1)),
+                        int(v_cache.stride(2)),
+                    )
+                    launch_fn(
+                        kname,
+                        [k_cache, v_cache, kn_c, vn_c, cp_c],
+                        [params],
+                        (total, 1, 1),
+                        (0, 0, 0),
+                        False,
+                        -1,
+                    )
+                return
+    if isinstance(cache_pos, Tensor):
+        pos_list = cache_pos.reshape(-1).tolist()
+        t_new = int(k_new.size(2))
+        if len(pos_list) == 1:
+            p = int(pos_list[0])
+            k_cache[:, :, p : p + t_new, :].copy_(k_new)
+            v_cache[:, :, p : p + t_new, :].copy_(v_new)
+        else:
+            for b, p in enumerate(pos_list):
+                pi = int(p)
+                k_cache[b, :, pi : pi + t_new, :].copy_(k_new[b])
+                v_cache[b, :, pi : pi + t_new, :].copy_(v_new[b])
+        return
+    p = int(cache_pos)
+    t_new = int(k_new.size(2))
+    k_cache[:, :, p : p + t_new, :].copy_(k_new)
+    v_cache[:, :, p : p + t_new, :].copy_(v_new)
