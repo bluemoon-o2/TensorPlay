@@ -488,3 +488,184 @@ REGISTER_EMBEDDING_BAG_OP(half, int);
 REGISTER_EMBEDDING_BAG_OP(half, long);
 REGISTER_EMBEDDING_BAG_OP(bfloat, int);
 REGISTER_EMBEDDING_BAG_OP(bfloat, long);
+
+// ---------------------------------------------------------------------------
+// Native GPU segment_reduce forward & backward (disjoint segments per row).
+// Mode codes: 0 = max/amax, 1 = mean, 2 = min/amin, 3 = sum, 4 = prod.
+// ---------------------------------------------------------------------------
+
+struct SegmentReduceParams {
+  ulong outer_size;
+  ulong segment_count;
+  ulong inner_size;
+  ulong data_axis_size;
+  ulong offsets_row_stride;  // segment_count + 1
+  float initial_val;
+  uint has_initial;
+  uint mode;
+};
+
+template <typename T, typename OffT>
+kernel void segment_reduce_fwd(
+    const device T* data [[buffer(0)]],
+    const device OffT* offsets [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    constant SegmentReduceParams& p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]) {
+  const ulong total_out = p.outer_size * p.segment_count * p.inner_size;
+  const ulong idx = static_cast<ulong>(tid);
+  if (idx >= total_out) {
+    return;
+  }
+  const ulong inner_idx = idx % p.inner_size;
+  const ulong rem = idx / p.inner_size;
+  const ulong seg_idx = rem % p.segment_count;
+  const ulong outer_idx = rem / p.segment_count;
+
+  const ulong off_base = outer_idx * p.offsets_row_stride + seg_idx;
+  const long start = static_cast<long>(offsets[off_base]);
+  const long end = static_cast<long>(offsets[off_base + 1ul]);
+  const long seg_len = end - start;
+
+  float acc = 0.0f;
+  if (p.has_initial != 0u) {
+    acc = p.initial_val;
+  } else if (p.mode == 0u) {
+    acc = -INFINITY;
+  } else if (p.mode == 2u) {
+    acc = INFINITY;
+  } else if (p.mode == 4u) {
+    acc = 1.0f;
+  } else {
+    acc = 0.0f;
+  }
+
+  const ulong row_base = outer_idx * p.data_axis_size * p.inner_size + inner_idx;
+  const long clamped_start = max(start, 0L);
+  const long clamped_end = min(end, static_cast<long>(p.data_axis_size));
+  for (long j = clamped_start; j < clamped_end; ++j) {
+    const float v = static_cast<float>(data[row_base + static_cast<ulong>(j) * p.inner_size]);
+    if (p.mode == 0u) {
+      acc = (isnan(v) || isnan(acc)) ? NAN : max(acc, v);
+    } else if (p.mode == 2u) {
+      acc = (isnan(v) || isnan(acc)) ? NAN : min(acc, v);
+    } else if (p.mode == 4u) {
+      acc *= v;
+    } else {
+      acc += v;
+    }
+  }
+
+  if (p.mode == 1u) {
+    if (seg_len <= 0L) {
+      if (p.has_initial == 0u) {
+        acc = NAN;
+      }
+    } else if (!isnan(acc)) {
+      acc /= static_cast<float>(seg_len);
+    }
+  }
+  out[idx] = static_cast<T>(acc);
+}
+
+template <typename T, typename OffT>
+kernel void segment_reduce_bwd(
+    const device T* grad_out [[buffer(0)]],
+    const device T* output [[buffer(1)]],
+    const device T* data [[buffer(2)]],
+    const device OffT* offsets [[buffer(3)]],
+    device T* grad_in [[buffer(4)]],
+    constant SegmentReduceParams& p [[buffer(5)]],
+    uint tid [[thread_position_in_grid]]) {
+  const ulong total_out = p.outer_size * p.segment_count * p.inner_size;
+  const ulong idx = static_cast<ulong>(tid);
+  if (idx >= total_out) {
+    return;
+  }
+  const ulong inner_idx = idx % p.inner_size;
+  const ulong rem = idx / p.inner_size;
+  const ulong seg_idx = rem % p.segment_count;
+  const ulong outer_idx = rem / p.segment_count;
+
+  const ulong off_base = outer_idx * p.offsets_row_stride + seg_idx;
+  const long start = static_cast<long>(offsets[off_base]);
+  const long end = static_cast<long>(offsets[off_base + 1ul]);
+  const long seg_len = end - start;
+  if (seg_len <= 0L) {
+    return;
+  }
+
+  const ulong row_base = outer_idx * p.data_axis_size * p.inner_size + inner_idx;
+  const long clamped_start = max(start, 0L);
+  const long clamped_end = min(end, static_cast<long>(p.data_axis_size));
+  const float g = static_cast<float>(grad_out[idx]);
+  const float o = static_cast<float>(output[idx]);
+
+  if (p.mode == 3u) {
+    for (long j = clamped_start; j < clamped_end; ++j) {
+      grad_in[row_base + static_cast<ulong>(j) * p.inner_size] = static_cast<T>(g);
+    }
+  } else if (p.mode == 1u) {
+    const float gv = g / static_cast<float>(seg_len);
+    for (long j = clamped_start; j < clamped_end; ++j) {
+      grad_in[row_base + static_cast<ulong>(j) * p.inner_size] = static_cast<T>(gv);
+    }
+  } else if (p.mode == 0u || p.mode == 2u) {
+    uint count = 0u;
+    for (long j = clamped_start; j < clamped_end; ++j) {
+      const float v = static_cast<float>(data[row_base + static_cast<ulong>(j) * p.inner_size]);
+      if (isnan(v) || v == o) {
+        count += 1u;
+      }
+    }
+    const float share = (count > 0u) ? (g / static_cast<float>(count)) : 0.0f;
+    for (long j = clamped_start; j < clamped_end; ++j) {
+      const ulong pos = row_base + static_cast<ulong>(j) * p.inner_size;
+      const float v = static_cast<float>(data[pos]);
+      grad_in[pos] = (isnan(v) || v == o) ? static_cast<T>(share) : static_cast<T>(0.0f);
+    }
+  } else if (p.mode == 4u) {
+    const float init_prod = (p.has_initial != 0u) ? p.initial_val : 1.0f;
+    const float g_out = g * o;
+    for (long j = clamped_start; j < clamped_end; ++j) {
+      const ulong pos = row_base + static_cast<ulong>(j) * p.inner_size;
+      const float v = static_cast<float>(data[pos]);
+      if (isnan(v) || v == 0.0f) {
+        float ex = init_prod;
+        for (long k = clamped_start; k < clamped_end; ++k) {
+          if (k != j) {
+            ex *= static_cast<float>(data[row_base + static_cast<ulong>(k) * p.inner_size]);
+          }
+        }
+        grad_in[pos] = static_cast<T>(g * ex);
+      } else {
+        grad_in[pos] = static_cast<T>(g_out / v);
+      }
+    }
+  }
+}
+
+#define REGISTER_SEGMENT_REDUCE(T, I)                                        \
+  template [[host_name("segment_reduce_fwd_" #T "_" #I)]] kernel void        \
+  segment_reduce_fwd<T, I>(                                                  \
+      const device T * data [[buffer(0)]],                                   \
+      const device I * offsets [[buffer(1)]],                                \
+      device T * out [[buffer(2)]],                                          \
+      constant SegmentReduceParams & p [[buffer(3)]],                        \
+      uint tid [[thread_position_in_grid]]);                                 \
+  template [[host_name("segment_reduce_bwd_" #T "_" #I)]] kernel void        \
+  segment_reduce_bwd<T, I>(                                                  \
+      const device T * grad_out [[buffer(0)]],                               \
+      const device T * output [[buffer(1)]],                                 \
+      const device T * data [[buffer(2)]],                                   \
+      const device I * offsets [[buffer(3)]],                                \
+      device T * grad_in [[buffer(4)]],                                      \
+      constant SegmentReduceParams & p [[buffer(5)]],                        \
+      uint tid [[thread_position_in_grid]]);
+
+REGISTER_SEGMENT_REDUCE(float, int);
+REGISTER_SEGMENT_REDUCE(float, long);
+REGISTER_SEGMENT_REDUCE(half, int);
+REGISTER_SEGMENT_REDUCE(half, long);
+REGISTER_SEGMENT_REDUCE(bfloat, int);
+REGISTER_SEGMENT_REDUCE(bfloat, long);

@@ -27,8 +27,7 @@ bool defined_and_mps(const std::optional<Tensor>& t, const char* op) {
 
 void bind_bag_args(id<MTLComputeCommandEncoder> encoder,
                    const Tensor& t, unsigned idx) {
-  Tensor c = materializeForGraph(t);
-  [encoder setBuffer:mtlBufferOf(c) offset:0 atIndex:idx];
+  [encoder setBuffer:mtlBufferOf(t) offset:0 atIndex:idx];
 }
 
 } // namespace
@@ -81,9 +80,9 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> embedding_bag_kernel(
              "_embedding_bag: weight must be float32/float16/bfloat16");
   }
 
-  Tensor weight_c = weight.is_contiguous() ? weight : weight.contiguous();
-  Tensor indices_c = indices.is_contiguous() ? indices : indices.contiguous();
-  Tensor offsets_c = offsets.is_contiguous() ? offsets : offsets.contiguous();
+  Tensor weight_c = materializeForGraph(weight);
+  Tensor indices_c = num_indices > 0 ? materializeForGraph(indices) : indices;
+  Tensor offsets_c = materializeForGraph(offsets);
 
   std::vector<int64_t> idx_shape = {num_bags};
   Tensor output = Tensor::empty({num_bags, feature_size}, dt, weight.device());
@@ -114,9 +113,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> embedding_bag_kernel(
       per_sample_weights_opt.has_value() && per_sample_weights_opt->defined();
   Tensor per_sample_weights;
   if (use_per_sample_weights) {
-    per_sample_weights = per_sample_weights_opt->is_contiguous()
-        ? *per_sample_weights_opt
-        : per_sample_weights_opt->contiguous();
+    per_sample_weights = materializeForGraph(*per_sample_weights_opt);
   }
   params.use_per_sample_weights = use_per_sample_weights;
   params.per_sample_weights_stride =
@@ -147,7 +144,11 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> embedding_bag_kernel(
           newBufferWithLength:sizeof(p10::metal::ErrorMessages)
                        options:0] autorelease];
       bind_bag_args(computeEncoder, weight_c, 0);
-      bind_bag_args(computeEncoder, indices_c, 1);
+      if (num_indices > 0) {
+        bind_bag_args(computeEncoder, indices_c, 1);
+      } else {
+        [computeEncoder setBuffer:nil offset:0 atIndex:1];
+      }
       bind_bag_args(computeEncoder, offsets_c, 2);
       if (use_per_sample_weights) {
         bind_bag_args(computeEncoder, per_sample_weights, 3);
@@ -155,7 +156,11 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> embedding_bag_kernel(
         [computeEncoder setBuffer:nil offset:0 atIndex:3];
       }
       bind_bag_args(computeEncoder, output, 4);
-      bind_bag_args(computeEncoder, offset2bag, 5);
+      if (num_indices > 0) {
+        bind_bag_args(computeEncoder, offset2bag, 5);
+      } else {
+        [computeEncoder setBuffer:nil offset:0 atIndex:5];
+      }
       bind_bag_args(computeEncoder, bag_size, 6);
       if (mode == 2) {
         bind_bag_args(computeEncoder, max_indices, 7);
@@ -200,15 +205,13 @@ Tensor embedding_bag_dense_backward_kernel(
   Tensor weight_grad =
       Tensor::zeros({num_weights, feature_size}, dt, output_grad_.device());
 
-  Tensor output_grad =
-      output_grad_.is_contiguous() ? output_grad_ : output_grad_.contiguous();
-  Tensor indices = indices_.is_contiguous() ? indices_ : indices_.contiguous();
+  Tensor output_grad = materializeForGraph(output_grad_);
+  Tensor indices = indices_.numel() > 0 ? materializeForGraph(indices_) : indices_;
   Tensor offset2bag =
-      offset2bag_.is_contiguous() ? offset2bag_ : offset2bag_.contiguous();
-  Tensor bag_size = bag_size_.is_contiguous() ? bag_size_ : bag_size_.contiguous();
+      offset2bag_.numel() > 0 ? materializeForGraph(offset2bag_) : offset2bag_;
+  Tensor bag_size = materializeForGraph(bag_size_);
   Tensor max_indices =
-      maximum_indices_.is_contiguous() ? maximum_indices_
-                                       : maximum_indices_.contiguous();
+      (mode == 2) ? materializeForGraph(maximum_indices_) : maximum_indices_;
 
   EmbeddingBagBackwardParams<uint32_t> params{};
   for (int64_t d = 0; d < 2; ++d) {
@@ -225,9 +228,7 @@ Tensor embedding_bag_dense_backward_kernel(
       per_sample_weights_opt.has_value() && per_sample_weights_opt->defined();
   Tensor per_sample_weights;
   if (use_per_sample_weights) {
-    per_sample_weights = per_sample_weights_opt->is_contiguous()
-        ? *per_sample_weights_opt
-        : per_sample_weights_opt->contiguous();
+    per_sample_weights = materializeForGraph(*per_sample_weights_opt);
   }
   params.use_per_sample_weights = use_per_sample_weights;
   params.per_sample_weights_stride =
@@ -258,10 +259,22 @@ Tensor embedding_bag_dense_backward_kernel(
               kernel);
       [computeEncoder setComputePipelineState:PSO];
       bind_bag_args(computeEncoder, output_grad, 0);
-      bind_bag_args(computeEncoder, indices, 1);
-      bind_bag_args(computeEncoder, offset2bag, 2);
+      if (indices.numel() > 0) {
+        bind_bag_args(computeEncoder, indices, 1);
+      } else {
+        [computeEncoder setBuffer:nil offset:0 atIndex:1];
+      }
+      if (offset2bag.numel() > 0) {
+        bind_bag_args(computeEncoder, offset2bag, 2);
+      } else {
+        [computeEncoder setBuffer:nil offset:0 atIndex:2];
+      }
       bind_bag_args(computeEncoder, bag_size, 3);
-      bind_bag_args(computeEncoder, max_indices, 4);
+      if (mode == 2) {
+        bind_bag_args(computeEncoder, max_indices, 4);
+      } else {
+        [computeEncoder setBuffer:nil offset:0 atIndex:4];
+      }
       if (use_per_sample_weights) {
         bind_bag_args(computeEncoder, per_sample_weights, 5);
       } else {
@@ -294,12 +307,10 @@ Tensor embedding_bag_per_sample_weights_backward_kernel(
   Tensor per_sample_weights_grad =
       Tensor::zeros({num_indices}, output_grad_.dtype(), output_grad_.device());
 
-  Tensor output_grad =
-      output_grad_.is_contiguous() ? output_grad_ : output_grad_.contiguous();
-  Tensor weight = weight_.is_contiguous() ? weight_ : weight_.contiguous();
-  Tensor indices = indices_.is_contiguous() ? indices_ : indices_.contiguous();
-  Tensor offset2bag =
-      offset2bag_.is_contiguous() ? offset2bag_ : offset2bag_.contiguous();
+  Tensor output_grad = materializeForGraph(output_grad_);
+  Tensor weight = materializeForGraph(weight_);
+  Tensor indices = materializeForGraph(indices_);
+  Tensor offset2bag = materializeForGraph(offset2bag_);
 
   EmbeddingBagPerSampleWeightsBackwardParams params{};
   for (int64_t d = 0; d < 2; ++d) {

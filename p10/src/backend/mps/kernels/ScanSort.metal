@@ -173,17 +173,33 @@ kernel void scan_rows_inner(
 // threadgroup memory until the slice is whole. The slice's elements are
 // `inner` apart in the contiguous buffer (slice index = threadgroup id).
 
+// Bit-level NaN predicates immune to MTLMathModeFast (-ffinite-math-only).
+template <typename T>
+inline bool scan_is_nan(T /*v*/) {
+  return false;
+}
+inline bool scan_is_nan(float v) {
+  const uint u = as_type<uint>(v);
+  return ((u & 0x7F800000u) == 0x7F800000u) && ((u & 0x007FFFFFu) != 0u);
+}
+inline bool scan_is_nan(half v) {
+  const ushort u = as_type<ushort>(v);
+  return ((u & 0x7C00u) == 0x7C00u) && ((u & 0x03FFu) != 0u);
+}
+inline bool scan_is_nan(bfloat v) {
+  const ushort u = as_type<ushort>(v);
+  return ((u & 0x7F80u) == 0x7F80u) && ((u & 0x007Fu) != 0u);
+}
+
 template <typename T>
 inline bool sort_less(T a, T b, bool desc) {
   // NaN takes the extreme position so the order stays a total order: last
   // ascending, first descending. Without it equal-pair decisions disagree
   // across lanes and the same position can be emitted twice.
-  if IF_CONSTEXPR (metal::is_floating_point_v<T>) {
-    const bool a_nan = a != a;
-    const bool b_nan = b != b;
-    if (a_nan || b_nan) {
-      return desc ? (a_nan && !b_nan) : (b_nan && !a_nan);
-    }
+  const bool a_nan = scan_is_nan(a);
+  const bool b_nan = scan_is_nan(b);
+  if (a_nan || b_nan) {
+    return desc ? (a_nan && !b_nan) : (b_nan && !a_nan);
   }
   return desc ? (a > b) : (a < b);
 }
@@ -449,6 +465,326 @@ kernel void sort_merge_kernel(
   }
 }
 
+// ~~~~~~~~~~~~~~~~~~~~~~~ unbounded GPU bitonic sort ~~~~~~~~~~~~~~~~~~~~~~~~~
+// Handles arbitrary slice lengths > 1024 on GPU with full stability (ties
+// broken by original index via `sort_before`).
+
+constexpr constant uint kBitonicBlockElems = 512u;
+constexpr constant uint kBitonicBlockThreads = 256u;
+
+template <typename T>
+kernel void bitonic_init_kernel(
+    device const T* input [[buffer(0)]],
+    device T* buf_v [[buffer(1)]],
+    device uint* buf_i [[buffer(2)]],
+    constant uint& sort_size [[buffer(3)]],
+    constant uint& padded_size [[buffer(4)]],
+    constant uint& inner [[buffer(5)]],
+    constant uint& num_slices [[buffer(6)]],
+    constant T& sentinel [[buffer(7)]],
+    uint tid [[thread_position_in_grid]]) {
+  const ulong total = ulong(num_slices) * ulong(padded_size);
+  if (ulong(tid) >= total) {
+    return;
+  }
+  const uint slice = uint(ulong(tid) / ulong(padded_size));
+  const uint pos = uint(ulong(tid) - ulong(slice) * ulong(padded_size));
+  if (pos < sort_size) {
+    const ulong base =
+        ulong(slice / inner) * ulong(sort_size) * ulong(inner) +
+        ulong(slice % inner);
+    buf_v[tid] = input[base + ulong(pos) * ulong(inner)];
+    buf_i[tid] = pos;
+  } else {
+    buf_v[tid] = sentinel;
+    buf_i[tid] = 0xFFFFFFFFu;
+  }
+}
+
+template <typename T>
+kernel void bitonic_local_init_kernel(
+    device T* buf_v [[buffer(0)]],
+    device uint* buf_i [[buffer(1)]],
+    constant uint& padded_size [[buffer(2)]],
+    constant uint& descending [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]) {
+  threadgroup T lv[kBitonicBlockElems];
+  threadgroup uint li[kBitonicBlockElems];
+
+  const uint blocks_per_slice = padded_size / kBitonicBlockElems;
+  const uint slice = tgid / blocks_per_slice;
+  const uint local_block = tgid - slice * blocks_per_slice;
+  const uint block_offset = local_block * kBitonicBlockElems;
+  const ulong slice_base = ulong(slice) * ulong(padded_size) + ulong(block_offset);
+
+  lv[tid] = buf_v[slice_base + tid];
+  li[tid] = buf_i[slice_base + tid];
+  lv[tid + kBitonicBlockThreads] = buf_v[slice_base + tid + kBitonicBlockThreads];
+  li[tid + kBitonicBlockThreads] = buf_i[slice_base + tid + kBitonicBlockThreads];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const bool desc = descending != 0u;
+  for (uint k = 2u; k <= kBitonicBlockElems; k <<= 1u) {
+    for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+      const uint low_mask = j - 1u;
+      const uint i0 = ((tid & ~low_mask) << 1u) | (tid & low_mask);
+      const uint i1 = i0 | j;
+      const bool ascending = (((block_offset + i0) & k) == 0u);
+      const T v0 = lv[i0];
+      const uint id0 = li[i0];
+      const T v1 = lv[i1];
+      const uint id1 = li[i1];
+      const bool before = sort_before(v0, id0, v1, id1, desc);
+      if (ascending ? !before : before) {
+        lv[i0] = v1;
+        li[i0] = id1;
+        lv[i1] = v0;
+        li[i1] = id0;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  buf_v[slice_base + tid] = lv[tid];
+  buf_i[slice_base + tid] = li[tid];
+  buf_v[slice_base + tid + kBitonicBlockThreads] = lv[tid + kBitonicBlockThreads];
+  buf_i[slice_base + tid + kBitonicBlockThreads] = li[tid + kBitonicBlockThreads];
+}
+
+template <typename T>
+kernel void bitonic_global_step_kernel(
+    device T* buf_v [[buffer(0)]],
+    device uint* buf_i [[buffer(1)]],
+    constant uint& padded_size [[buffer(2)]],
+    constant uint& num_slices [[buffer(3)]],
+    constant uint& k [[buffer(4)]],
+    constant uint& j [[buffer(5)]],
+    constant uint& descending [[buffer(6)]],
+    uint tid [[thread_position_in_grid]]) {
+  const uint pairs_per_slice = padded_size >> 1u;
+  const ulong total_pairs = ulong(num_slices) * ulong(pairs_per_slice);
+  if (ulong(tid) >= total_pairs) {
+    return;
+  }
+  const uint slice = uint(ulong(tid) / ulong(pairs_per_slice));
+  const uint p = uint(ulong(tid) - ulong(slice) * ulong(pairs_per_slice));
+  const uint low_mask = j - 1u;
+  const uint i0 = ((p & ~low_mask) << 1u) | (p & low_mask);
+  const uint i1 = i0 | j;
+  const bool ascending = ((i0 & k) == 0u);
+  const ulong slice_base = ulong(slice) * ulong(padded_size);
+  const T v0 = buf_v[slice_base + i0];
+  const uint id0 = buf_i[slice_base + i0];
+  const T v1 = buf_v[slice_base + i1];
+  const uint id1 = buf_i[slice_base + i1];
+  const bool before = sort_before(v0, id0, v1, id1, descending != 0u);
+  if (ascending ? !before : before) {
+    buf_v[slice_base + i0] = v1;
+    buf_i[slice_base + i0] = id1;
+    buf_v[slice_base + i1] = v0;
+    buf_i[slice_base + i1] = id0;
+  }
+}
+
+template <typename T>
+kernel void bitonic_local_merge_kernel(
+    device T* buf_v [[buffer(0)]],
+    device uint* buf_i [[buffer(1)]],
+    constant uint& padded_size [[buffer(2)]],
+    constant uint& k [[buffer(3)]],
+    constant uint& descending [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]) {
+  threadgroup T lv[kBitonicBlockElems];
+  threadgroup uint li[kBitonicBlockElems];
+
+  const uint blocks_per_slice = padded_size / kBitonicBlockElems;
+  const uint slice = tgid / blocks_per_slice;
+  const uint local_block = tgid - slice * blocks_per_slice;
+  const uint block_offset = local_block * kBitonicBlockElems;
+  const ulong slice_base = ulong(slice) * ulong(padded_size) + ulong(block_offset);
+
+  lv[tid] = buf_v[slice_base + tid];
+  li[tid] = buf_i[slice_base + tid];
+  lv[tid + kBitonicBlockThreads] = buf_v[slice_base + tid + kBitonicBlockThreads];
+  li[tid + kBitonicBlockThreads] = buf_i[slice_base + tid + kBitonicBlockThreads];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const bool desc = descending != 0u;
+  const bool ascending = ((block_offset & k) == 0u);
+  for (uint j = kBitonicBlockThreads; j > 0u; j >>= 1u) {
+    const uint low_mask = j - 1u;
+    const uint i0 = ((tid & ~low_mask) << 1u) | (tid & low_mask);
+    const uint i1 = i0 | j;
+    const T v0 = lv[i0];
+    const uint id0 = li[i0];
+    const T v1 = lv[i1];
+    const uint id1 = li[i1];
+    const bool before = sort_before(v0, id0, v1, id1, desc);
+    if (ascending ? !before : before) {
+      lv[i0] = v1;
+      li[i0] = id1;
+      lv[i1] = v0;
+      li[i1] = id0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  buf_v[slice_base + tid] = lv[tid];
+  buf_i[slice_base + tid] = li[tid];
+  buf_v[slice_base + tid + kBitonicBlockThreads] = lv[tid + kBitonicBlockThreads];
+  buf_i[slice_base + tid + kBitonicBlockThreads] = li[tid + kBitonicBlockThreads];
+}
+
+template <typename T>
+kernel void bitonic_extract_kernel(
+    device const T* buf_v [[buffer(0)]],
+    device const uint* buf_i [[buffer(1)]],
+    device T* values [[buffer(2)]],
+    device long* indices [[buffer(3)]],
+    constant uint& sort_size [[buffer(4)]],
+    constant uint& padded_size [[buffer(5)]],
+    constant uint& inner [[buffer(6)]],
+    constant uint& num_slices [[buffer(7)]],
+    uint tid [[thread_position_in_grid]]) {
+  const ulong total = ulong(num_slices) * ulong(sort_size);
+  if (ulong(tid) >= total) {
+    return;
+  }
+  const uint slice = uint(ulong(tid) / ulong(sort_size));
+  const uint pos = uint(ulong(tid) - ulong(slice) * ulong(sort_size));
+  const ulong src_off = ulong(slice) * ulong(padded_size) + ulong(pos);
+  const ulong base =
+      ulong(slice / inner) * ulong(sort_size) * ulong(inner) +
+      ulong(slice % inner);
+  const ulong dst_off = base + ulong(pos) * ulong(inner);
+  values[dst_off] = buf_v[src_off];
+  indices[dst_off] = static_cast<long>(buf_i[src_off]);
+}
+
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~ fast small-K topk ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+// Register-only top-K (1 <= K <= 8) without sorting the entire row.
+
+template <typename T>
+inline void topk_insert_reg(thread T (&tv)[8], thread uint (&ti)[8], uint k,
+                            T v, uint idx, bool largest) {
+  if (!sort_before(v, idx, tv[k - 1u], ti[k - 1u], largest)) {
+    return;
+  }
+  uint pos = k - 1u;
+  while (pos > 0u && sort_before(v, idx, tv[pos - 1u], ti[pos - 1u], largest)) {
+    tv[pos] = tv[pos - 1u];
+    ti[pos] = ti[pos - 1u];
+    --pos;
+  }
+  tv[pos] = v;
+  ti[pos] = idx;
+}
+
+// 1 thread per slice for short slices (dim_size <= 256, e.g. MoE top-2 routing).
+template <typename T>
+kernel void topk_small_k_1t_kernel(
+    device const T* input [[buffer(0)]],
+    device T* values [[buffer(1)]],
+    device long* indices [[buffer(2)]],
+    constant uint& dim_size [[buffer(3)]],
+    constant uint& inner [[buffer(4)]],
+    constant uint& num_slices [[buffer(5)]],
+    constant uint& k [[buffer(6)]],
+    constant uint& largest [[buffer(7)]],
+    constant T& sentinel [[buffer(8)]],
+    uint tid [[thread_position_in_grid]]) {
+  if (tid >= num_slices) {
+    return;
+  }
+  const bool desc = largest != 0u;
+  const ulong outer_idx = ulong(tid / inner);
+  const ulong inner_idx = ulong(tid % inner);
+  const ulong in_base = outer_idx * ulong(dim_size) * ulong(inner) + inner_idx;
+  const ulong out_base = outer_idx * ulong(k) * ulong(inner) + inner_idx;
+
+  T tv[8];
+  uint ti[8];
+#pragma unroll
+  for (uint r = 0u; r < 8u; ++r) {
+    tv[r] = sentinel;
+    ti[r] = 0xFFFFFFFFu;
+  }
+  for (uint i = 0u; i < dim_size; ++i) {
+    const T v = input[in_base + ulong(i) * ulong(inner)];
+    topk_insert_reg(tv, ti, k, v, i, desc);
+  }
+  for (uint r = 0u; r < k; ++r) {
+    values[out_base + ulong(r) * ulong(inner)] = tv[r];
+    indices[out_base + ulong(r) * ulong(inner)] = static_cast<long>(ti[r]);
+  }
+}
+
+// 1 SIMD-group (32 threads) per slice for wide slices (dim_size > 256, k <= 8).
+template <typename T>
+kernel void topk_small_k_tg_kernel(
+    device const T* input [[buffer(0)]],
+    device T* values [[buffer(1)]],
+    device long* indices [[buffer(2)]],
+    constant uint& dim_size [[buffer(3)]],
+    constant uint& inner [[buffer(4)]],
+    constant uint& k [[buffer(5)]],
+    constant uint& largest [[buffer(6)]],
+    constant T& sentinel [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_position_in_threadgroup]]) {
+  threadgroup T sh_v[32 * 8];
+  threadgroup uint sh_i[32 * 8];
+
+  const bool desc = largest != 0u;
+  const ulong outer_idx = ulong(tgid / inner);
+  const ulong inner_idx = ulong(tgid % inner);
+  const ulong in_base = outer_idx * ulong(dim_size) * ulong(inner) + inner_idx;
+  const ulong out_base = outer_idx * ulong(k) * ulong(inner) + inner_idx;
+
+  T tv[8];
+  uint ti[8];
+#pragma unroll
+  for (uint r = 0u; r < 8u; ++r) {
+    tv[r] = sentinel;
+    ti[r] = 0xFFFFFFFFu;
+  }
+  for (uint i = lane; i < dim_size; i += 32u) {
+    const T v = input[in_base + ulong(i) * ulong(inner)];
+    topk_insert_reg(tv, ti, k, v, i, desc);
+  }
+  for (uint r = 0u; r < k; ++r) {
+    sh_v[lane * 8u + r] = tv[r];
+    sh_i[lane * 8u + r] = ti[r];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+    if (lane < stride) {
+      const uint other = (lane + stride) * 8u;
+      for (uint r = 0u; r < k; ++r) {
+        const uint oid = sh_i[other + r];
+        if (oid != 0xFFFFFFFFu) {
+          topk_insert_reg(tv, ti, k, sh_v[other + r], oid, desc);
+        }
+      }
+      for (uint r = 0u; r < k; ++r) {
+        sh_v[lane * 8u + r] = tv[r];
+        sh_i[lane * 8u + r] = ti[r];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (lane == 0u) {
+    for (uint r = 0u; r < k; ++r) {
+      values[out_base + ulong(r) * ulong(inner)] = tv[r];
+      indices[out_base + ulong(r) * ulong(inner)] = static_cast<long>(ti[r]);
+    }
+  }
+}
+
 #define REGISTER_CUM_OPS(DTYPE, ACC_DTYPE, PREFIX)                        \
   template [[host_name("cumsum_" #PREFIX)]] kernel void                 \
   cumsum_kernel<DTYPE, ACC_DTYPE>(                                        \
@@ -496,11 +832,45 @@ REGISTER_SCAN_ROWS(bool, int, bool)
       constant int&, constant int&, constant DTYPE&, threadgroup DTYPE*,    \
       threadgroup uint*, uint, uint);
 
-#define REGISTER_SORT(DTYPE)    \
-  REGISTER_SORT_TPTG(DTYPE, 32) \
-  REGISTER_SORT_TPTG(DTYPE, 64) \
-  REGISTER_SORT_TPTG(DTYPE, 128) \
-  REGISTER_SORT_TPTG(DTYPE, 256)
+#define REGISTER_BITONIC_AND_TOPK(DTYPE)                                     \
+  template [[host_name("bitonic_init_" #DTYPE)]] kernel void                 \
+  bitonic_init_kernel<DTYPE>(                                                \
+      device const DTYPE*, device DTYPE*, device uint*, constant uint&,      \
+      constant uint&, constant uint&, constant uint&, constant DTYPE&,       \
+      uint);                                                                 \
+  template [[host_name("bitonic_local_init_" #DTYPE)]] kernel void           \
+  bitonic_local_init_kernel<DTYPE>(                                          \
+      device DTYPE*, device uint*, constant uint&, constant uint&, uint,     \
+      uint);                                                                 \
+  template [[host_name("bitonic_global_step_" #DTYPE)]] kernel void          \
+  bitonic_global_step_kernel<DTYPE>(                                         \
+      device DTYPE*, device uint*, constant uint&, constant uint&,           \
+      constant uint&, constant uint&, constant uint&, uint);                 \
+  template [[host_name("bitonic_local_merge_" #DTYPE)]] kernel void          \
+  bitonic_local_merge_kernel<DTYPE>(                                         \
+      device DTYPE*, device uint*, constant uint&, constant uint&,           \
+      constant uint&, uint, uint);                                           \
+  template [[host_name("bitonic_extract_" #DTYPE)]] kernel void              \
+  bitonic_extract_kernel<DTYPE>(                                             \
+      device const DTYPE*, device const uint*, device DTYPE*, device long*,  \
+      constant uint&, constant uint&, constant uint&, constant uint&, uint); \
+  template [[host_name("topk_small_k_1t_" #DTYPE)]] kernel void              \
+  topk_small_k_1t_kernel<DTYPE>(                                             \
+      device const DTYPE*, device DTYPE*, device long*, constant uint&,      \
+      constant uint&, constant uint&, constant uint&, constant uint&,        \
+      constant DTYPE&, uint);                                                \
+  template [[host_name("topk_small_k_tg_" #DTYPE)]] kernel void              \
+  topk_small_k_tg_kernel<DTYPE>(                                             \
+      device const DTYPE*, device DTYPE*, device long*, constant uint&,      \
+      constant uint&, constant uint&, constant uint&, constant DTYPE&, uint, \
+      uint);
+
+#define REGISTER_SORT(DTYPE)       \
+  REGISTER_SORT_TPTG(DTYPE, 32)    \
+  REGISTER_SORT_TPTG(DTYPE, 64)    \
+  REGISTER_SORT_TPTG(DTYPE, 128)   \
+  REGISTER_SORT_TPTG(DTYPE, 256)   \
+  REGISTER_BITONIC_AND_TOPK(DTYPE)
 
 REGISTER_SORT(float)
 REGISTER_SORT(half)
@@ -510,3 +880,242 @@ REGISTER_SORT(long)
 REGISTER_SORT(short)
 REGISTER_SORT(char)
 REGISTER_SORT(uchar)
+
+// ~~~~~~~~~~~~~~~~~~~~~~~ cummax / cummin / logcumsumexp ~~~~~~~~~~~~~~~~~~~~~
+
+inline float scan_log1p_f(float x) {
+  const float xp1 = 1.0f + x;
+  if (xp1 == 1.0f) {
+    return x;
+  }
+  float rc = ::metal::precise::log(xp1);
+  if (x > -0.5f && x < 0.5f) {
+    rc *= x / (xp1 - 1.0f);
+  }
+  return rc;
+}
+
+template <typename T>
+kernel void cummax_kernel(device const T* input [[buffer(0)]],
+                          device T* values [[buffer(1)]],
+                          device long* indices [[buffer(2)]],
+                          constant int& dim_size [[buffer(3)]],
+                          constant int& inner [[buffer(4)]],
+                          uint2 pos [[thread_position_in_grid]]) {
+  const ulong base =
+      static_cast<ulong>(pos.y) * static_cast<ulong>(dim_size) *
+          static_cast<ulong>(inner) +
+      static_cast<ulong>(pos.x);
+  T best = input[base];
+  long best_i = 0L;
+  values[base] = best;
+  indices[base] = 0L;
+  for (int j = 1; j < dim_size; ++j) {
+    const ulong off = base + static_cast<ulong>(j) * static_cast<ulong>(inner);
+    const T cur = input[off];
+    if (scan_is_nan(cur) || (!scan_is_nan(best) && (cur >= best))) {
+      best = cur;
+      best_i = static_cast<long>(j);
+    }
+    values[off] = best;
+    indices[off] = best_i;
+  }
+}
+
+template <typename T>
+kernel void cummin_kernel(device const T* input [[buffer(0)]],
+                          device T* values [[buffer(1)]],
+                          device long* indices [[buffer(2)]],
+                          constant int& dim_size [[buffer(3)]],
+                          constant int& inner [[buffer(4)]],
+                          uint2 pos [[thread_position_in_grid]]) {
+  const ulong base =
+      static_cast<ulong>(pos.y) * static_cast<ulong>(dim_size) *
+          static_cast<ulong>(inner) +
+      static_cast<ulong>(pos.x);
+  T best = input[base];
+  long best_i = 0L;
+  values[base] = best;
+  indices[base] = 0L;
+  for (int j = 1; j < dim_size; ++j) {
+    const ulong off = base + static_cast<ulong>(j) * static_cast<ulong>(inner);
+    const T cur = input[off];
+    if (scan_is_nan(cur) || (!scan_is_nan(best) && (cur <= best))) {
+      best = cur;
+      best_i = static_cast<long>(j);
+    }
+    values[off] = best;
+    indices[off] = best_i;
+  }
+}
+
+template <typename T>
+kernel void logcumsumexp_kernel(device const T* input [[buffer(0)]],
+                                device T* output [[buffer(1)]],
+                                constant int& dim_size [[buffer(2)]],
+                                constant int& inner [[buffer(3)]],
+                                uint2 pos [[thread_position_in_grid]]) {
+  const ulong base =
+      static_cast<ulong>(pos.y) * static_cast<ulong>(dim_size) *
+          static_cast<ulong>(inner) +
+      static_cast<ulong>(pos.x);
+  float acc = static_cast<float>(input[base]);
+  output[base] = static_cast<T>(acc);
+  for (int j = 1; j < dim_size; ++j) {
+    const ulong off = base + static_cast<ulong>(j) * static_cast<ulong>(inner);
+    const float x = static_cast<float>(input[off]);
+    if (::metal::isnan(acc) || ::metal::isnan(x)) {
+      acc = NAN;
+    } else {
+      const float m = ::metal::max(acc, x);
+      if (::metal::isinf(m)) {
+        acc = m;
+      } else {
+        acc = m + scan_log1p_f(::metal::precise::exp(-::metal::abs(acc - x)));
+      }
+    }
+    output[off] = static_cast<T>(acc);
+  }
+}
+
+// Median / nanmedian pickers over ascending sorted tensors (NaNs sorted last).
+template <typename T>
+inline T scan_nan_value() {
+  return static_cast<T>(0);
+}
+template <>
+inline float scan_nan_value<float>() {
+  return NAN;
+}
+template <>
+inline half scan_nan_value<half>() {
+  return static_cast<half>(NAN);
+}
+template <>
+inline bfloat scan_nan_value<bfloat>() {
+  return static_cast<bfloat>(NAN);
+}
+
+template <typename T>
+kernel void pick_median_1d_kernel(device const T* sorted [[buffer(0)]],
+                                  device T* out [[buffer(1)]],
+                                  constant uint& n [[buffer(2)]],
+                                  constant uint& ignore_nan [[buffer(3)]],
+                                  uint tid [[thread_position_in_grid]]) {
+  if (tid != 0u || n == 0u) {
+    return;
+  }
+  if (ignore_nan == 0u) {
+    if (scan_is_nan(sorted[n - 1u])) {
+      out[0] = scan_nan_value<T>();
+    } else {
+      out[0] = sorted[(n - 1u) / 2u];
+    }
+    return;
+  }
+  // Binary search for first NaN in sorted ascending array.
+  uint lo = 0u;
+  uint hi = n;
+  while (lo < hi) {
+    const uint mid = lo + ((hi - lo) >> 1u);
+    if (scan_is_nan(sorted[mid])) {
+      hi = mid;
+    } else {
+      lo = mid + 1u;
+    }
+  }
+  if (lo == 0u) {
+    out[0] = scan_nan_value<T>();
+  } else {
+    out[0] = sorted[(lo - 1u) / 2u];
+  }
+}
+
+struct NanMedianDimParams {
+  uint num_slices;
+  uint dim_size;
+  uint inner;
+};
+
+template <typename T>
+kernel void pick_nanmedian_dim_kernel(device const T* sorted_val [[buffer(0)]],
+                                      device const long* sorted_idx [[buffer(1)]],
+                                      device T* out_val [[buffer(2)]],
+                                      device long* out_idx [[buffer(3)]],
+                                      constant NanMedianDimParams& p [[buffer(4)]],
+                                      uint si [[thread_position_in_grid]]) {
+  if (si >= p.num_slices) {
+    return;
+  }
+  const ulong o = static_cast<ulong>(si) / static_cast<ulong>(p.inner);
+  const ulong in2 = static_cast<ulong>(si) % static_cast<ulong>(p.inner);
+  const ulong base =
+      o * static_cast<ulong>(p.dim_size) * static_cast<ulong>(p.inner) + in2;
+  uint lo = 0u;
+  uint hi = p.dim_size;
+  while (lo < hi) {
+    const uint mid = lo + ((hi - lo) >> 1u);
+    const ulong off =
+        base + static_cast<ulong>(mid) * static_cast<ulong>(p.inner);
+    if (scan_is_nan(sorted_val[off])) {
+      hi = mid;
+    } else {
+      lo = mid + 1u;
+    }
+  }
+  if (lo == 0u) {
+    out_val[si] = scan_nan_value<T>();
+    out_idx[si] = 0L;
+  } else {
+    const uint pick = (lo - 1u) / 2u;
+    const ulong off =
+        base + static_cast<ulong>(pick) * static_cast<ulong>(p.inner);
+    out_val[si] = sorted_val[off];
+    out_idx[si] = sorted_idx[off];
+  }
+}
+
+#define REGISTER_CUMMINMAX(DTYPE)                                              \
+  template [[host_name("cummax_" #DTYPE)]] kernel void                         \
+  cummax_kernel<DTYPE>(device const DTYPE*, device DTYPE*, device long*,       \
+                       constant int&, constant int&, uint2);                   \
+  template [[host_name("cummin_" #DTYPE)]] kernel void                         \
+  cummin_kernel<DTYPE>(device const DTYPE*, device DTYPE*, device long*,       \
+                       constant int&, constant int&, uint2);
+
+REGISTER_CUMMINMAX(float)
+REGISTER_CUMMINMAX(half)
+REGISTER_CUMMINMAX(bfloat)
+REGISTER_CUMMINMAX(long)
+REGISTER_CUMMINMAX(int)
+REGISTER_CUMMINMAX(short)
+REGISTER_CUMMINMAX(char)
+REGISTER_CUMMINMAX(uchar)
+REGISTER_CUMMINMAX(bool)
+
+#define REGISTER_LOGCUMSUMEXP_AND_NANMED(DTYPE)                                \
+  template [[host_name("logcumsumexp_" #DTYPE)]] kernel void                   \
+  logcumsumexp_kernel<DTYPE>(device const DTYPE*, device DTYPE*,               \
+                             constant int&, constant int&, uint2);             \
+  template [[host_name("pick_nanmedian_dim_" #DTYPE)]] kernel void             \
+  pick_nanmedian_dim_kernel<DTYPE>(                                            \
+      device const DTYPE*, device const long*, device DTYPE*, device long*,    \
+      constant NanMedianDimParams&, uint);
+
+REGISTER_LOGCUMSUMEXP_AND_NANMED(float)
+REGISTER_LOGCUMSUMEXP_AND_NANMED(half)
+REGISTER_LOGCUMSUMEXP_AND_NANMED(bfloat)
+
+#define REGISTER_PICK_MEDIAN_1D(DTYPE)                                         \
+  template [[host_name("pick_median_1d_" #DTYPE)]] kernel void                 \
+  pick_median_1d_kernel<DTYPE>(device const DTYPE*, device DTYPE*,             \
+                               constant uint&, constant uint&, uint);
+
+REGISTER_PICK_MEDIAN_1D(float)
+REGISTER_PICK_MEDIAN_1D(half)
+REGISTER_PICK_MEDIAN_1D(bfloat)
+REGISTER_PICK_MEDIAN_1D(long)
+REGISTER_PICK_MEDIAN_1D(int)
+REGISTER_PICK_MEDIAN_1D(short)
+REGISTER_PICK_MEDIAN_1D(char)
+REGISTER_PICK_MEDIAN_1D(uchar)

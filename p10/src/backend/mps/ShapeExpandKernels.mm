@@ -96,12 +96,11 @@ Tensor repeat_kernel(const Tensor& self, const std::vector<int64_t>& repeats) {
     out_shape[static_cast<size_t>(i)] = src * repeats[static_cast<size_t>(i)];
   }
 
-  Tensor input = self.is_contiguous() ? self : self.contiguous();
+  Tensor input = materializeForGraph(self);
   if (add > 0) {
     std::vector<int64_t> view_shape(static_cast<size_t>(add), 1);
     view_shape.insert(view_shape.end(), in_shape.begin(), in_shape.end());
-    input = ops::reshape(input, view_shape);
-    input = input.is_contiguous() ? input : input.contiguous();
+    input = materializeForGraph(ops::reshape(input, view_shape));
   }
 
   Tensor output = Tensor::empty(out_shape, self.dtype(), self.device());
@@ -109,23 +108,38 @@ Tensor repeat_kernel(const Tensor& self, const std::vector<int64_t>& repeats) {
     return output;
   }
 
+  if (auto result = repeatTileShader(input, out_shape)) {
+    return *result;
+  }
+
+  const std::vector<int64_t> input_shape = tensor_shape(input);
+  const std::string key = graphKey(
+      "repeat", {shapeKey(input_shape), shapeKey(repeats),
+                 dtypeKey(input.dtype())});
+
   @autoreleasepool {
-    MPSGraph* graph = [[MPSGraph new] autorelease];
-    MPSShape* inShape = getMPSShape(tensor_shape(input));
+    MPSShape* inShape = getMPSShape(input_shape);
     MPSShape* outShape = getMPSShape(out_shape);
     const MPSDataType dt = getMPSDataType(input.dtype());
 
-    MPSGraphTensor* xt = [graph placeholderWithShape:inShape
-                                            dataType:dt
-                                                 name:@"input"];
-    NSMutableArray<NSNumber*>* multipliers =
-        [NSMutableArray arrayWithCapacity:static_cast<NSUInteger>(out_ndim)];
-    for (int64_t r : repeats) {
-      [multipliers addObject:@(r)];
+    CachedGraph* entry = findCachedGraph(key);
+    if (!entry) {
+      MPSGraph* graph = [[MPSGraph alloc] init];
+      MPSGraphTensor* xt = [graph placeholderWithShape:inShape
+                                              dataType:dt
+                                                   name:@"input"];
+      NSMutableArray<NSNumber*>* multipliers =
+          [NSMutableArray arrayWithCapacity:static_cast<NSUInteger>(out_ndim)];
+      for (int64_t r : repeats) {
+        [multipliers addObject:@(r)];
+      }
+      MPSGraphTensor* tiled = [graph tileTensor:xt
+                                  withMultiplier:multipliers
+                                           name:@"tiled"];
+      entry = new CachedGraph{graph, [xt retain], nil, nil, [tiled retain]};
+      storeCachedGraph(key, entry);
+      entry = findCachedGraph(key);
     }
-    MPSGraphTensor* tiled = [graph tileTensor:xt
-                                withMultiplier:multipliers
-                                         name:@"tiled"];
 
     id<MTLBuffer> inBuf = mtlBufferOf(input);
     id<MTLBuffer> outBuf = mtlBufferOf(output);
@@ -138,9 +152,9 @@ Tensor repeat_kernel(const Tensor& self, const std::vector<int64_t>& repeats) {
                                                 shape:outShape
                                              dataType:dt] autorelease];
 
-    NSDictionary* feeds = @{xt : inData};
-    NSDictionary* results = @{tiled : outData};
-    getCurrentMPSStream()->executeMPSGraph(graph, feeds, results,
+    NSDictionary* feeds = @{entry->input0 : inData};
+    NSDictionary* results = @{entry->result : outData};
+    getCurrentMPSStream()->executeMPSGraph(entry->graph, feeds, results,
                                           SyncType::COMMIT_ADAPTIVE);
   }
   return output;

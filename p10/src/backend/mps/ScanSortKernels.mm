@@ -3,6 +3,7 @@
 #include "Scalar.h"
 #include "Exception.h"
 #include "TypePromotion.h"
+#include "tensorplay/ops/TPXOpsGenerated.h"
 
 #include "backend/mps/MPSDevice.h"
 #include "backend/mps/MetalShaderLibrary.h"
@@ -54,6 +55,7 @@ DType resolve_scan_dtype(const Tensor& self, std::optional<DType> dtype) {
 void dispatch_scan(const std::string& kernel_name, const Tensor& src,
                const Tensor& result, int64_t d_size, int64_t inner,
                int64_t outer) {
+  Tensor src_c = materializeForGraph(src);
   auto pso = lib.getPipelineStateForFunc(kernel_name);
   const int d_size_i = static_cast<int>(d_size);
   const int inner_i = static_cast<int>(inner);
@@ -63,7 +65,7 @@ void dispatch_scan(const std::string& kernel_name, const Tensor& src,
     @autoreleasepool {
       auto encoder = stream->commandEncoder();
       [encoder setComputePipelineState:pso];
-      mtl_setArgs(encoder, src, result, d_size_i, inner_i);
+      mtl_setArgs(encoder, src_c, result, d_size_i, inner_i);
       const int max_tptg = [pso maxTotalThreadsPerThreadgroup];
       const int tg = std::min(std::max(inner_i, 1), max_tptg);
       [encoder dispatchThreads:MTLSizeMake(inner_i, outer_i, 1)
@@ -77,6 +79,7 @@ void dispatch_scan(const std::string& kernel_name, const Tensor& src,
 // row length up to a full pass; only a whole number of SIMD groups is valid.
 void dispatch_row_scan(const std::string& kernel_name, const Tensor& src,
                        const Tensor& result, int64_t rows, int64_t len) {
+  Tensor src_c = materializeForGraph(src);
   auto pso = lib.getPipelineStateForFunc(kernel_name);
   const std::array<uint32_t, 2> sizes = {static_cast<uint32_t>(rows),
                                          static_cast<uint32_t>(len)};
@@ -95,7 +98,7 @@ void dispatch_row_scan(const std::string& kernel_name, const Tensor& src,
       [encoder setComputePipelineState:pso];
       // One partial per lane, sized for the widest accumulator.
       [encoder setThreadgroupMemoryLength:32 * sizeof(long) atIndex:0];
-      mtl_setArgs(encoder, src, result, sizes);
+      mtl_setArgs(encoder, src_c, result, sizes);
       [encoder dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(rows),
                                                 1, 1)
           threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
@@ -223,24 +226,6 @@ std::tuple<Tensor, Tensor> sort_kernel(const Tensor& self, int64_t dim,
     return std::make_tuple(values, indices);
   }
 
-  // Each thread keeps four elements; the threadgroup covers the slice, and a
-  // slice beyond 256 threads stays on the error path for now.
-  constexpr int64_t kSortLanes = 4;
-  constexpr int64_t kSortMaxTptg = 256;
-  constexpr int64_t kSortMaxSlice = kSortLanes * kSortMaxTptg;
-  if (d_size > kSortMaxSlice) {
-    TP_THROW(NotImplementedError,
-             "sort: slices longer than ", kSortMaxSlice,
-             " are not supported on MPS yet");
-  }
-  int64_t tptg = 32;
-  while (tptg * kSortLanes < d_size) {
-    tptg <<= 1;
-  }
-  auto pso = lib.getPipelineStateForFunc(
-      "sort_merge_" + scalarToMetalTypeString(self_c.dtype()) + "_tptg" +
-      std::to_string(tptg));
-
   const DType dt = self_c.dtype();
   const int desc_i = descending ? 1 : 0;
   // Sentinel value: NaN ascending (it sorts past everything, including +inf),
@@ -258,7 +243,7 @@ std::tuple<Tensor, Tensor> sort_kernel(const Tensor& self, int64_t dim,
   switch (dt) {
     case DType::Float32:
       f_sent = descending ? -std::numeric_limits<float>::infinity()
-                        : std::numeric_limits<float>::quiet_NaN();
+                          : std::numeric_limits<float>::quiet_NaN();
       sentinel_ptr = &f_sent;
       sentinel_size = sizeof(float);
       break;
@@ -270,7 +255,7 @@ std::tuple<Tensor, Tensor> sort_kernel(const Tensor& self, int64_t dim,
       break;
     case DType::BFloat16:
       b_sent = BFloat16(descending ? -std::numeric_limits<float>::infinity()
-                                    : std::numeric_limits<float>::quiet_NaN());
+                                   : std::numeric_limits<float>::quiet_NaN());
       sentinel_ptr = &b_sent;
       sentinel_size = sizeof(BFloat16);
       break;
@@ -308,23 +293,122 @@ std::tuple<Tensor, Tensor> sort_kernel(const Tensor& self, int64_t dim,
       TP_THROW(NotImplementedError, "sort: unsupported dtype on MPS");
   }
 
-  const int d_size_i = static_cast<int>(d_size);
-  const int inner_i = static_cast<int>(inner);
-  const int num_slices_i = static_cast<int>(outer * inner);
-  const size_t val_bytes = tptg * kSortLanes * self_c.itemsize();
-  const size_t idx_bytes = tptg * kSortLanes * sizeof(uint32_t);
+  self_c = materializeForGraph(self_c);
+
+  // Each thread keeps four elements; a single threadgroup covers slices up to
+  // 1024 elements directly in threadgroup memory. Longer slices run the
+  // multi-threadgroup stable GPU bitonic sort with zero CPU sync.
+  constexpr int64_t kSortLanes = 4;
+  constexpr int64_t kSortMaxTptg = 256;
+  constexpr int64_t kSortMaxSlice = kSortLanes * kSortMaxTptg;
+  const std::string dtype_str = scalarToMetalTypeString(dt);
+
+  if (d_size <= kSortMaxSlice) {
+    int64_t tptg = 32;
+    while (tptg * kSortLanes < d_size) {
+      tptg <<= 1;
+    }
+    auto pso = lib.getPipelineStateForFunc(
+        "sort_merge_" + dtype_str + "_tptg" + std::to_string(tptg));
+    const int d_size_i = static_cast<int>(d_size);
+    const int inner_i = static_cast<int>(inner);
+    const int num_slices_i = static_cast<int>(outer * inner);
+    const size_t val_bytes = tptg * kSortLanes * self_c.itemsize();
+    const size_t idx_bytes = tptg * kSortLanes * sizeof(uint32_t);
+
+    MPSStream* stream = getCurrentMPSStream();
+    run_serialized(stream->queue(), ^() {
+      @autoreleasepool {
+        auto encoder = stream->commandEncoder();
+        [encoder setComputePipelineState:pso];
+        mtl_setArgs(encoder, self_c, values, indices, d_size_i, inner_i,
+                    desc_i);
+        [encoder setBytes:sentinel_ptr length:sentinel_size atIndex:6];
+        [encoder setThreadgroupMemoryLength:val_bytes atIndex:0];
+        [encoder setThreadgroupMemoryLength:idx_bytes atIndex:1];
+        [encoder dispatchThreadgroups:MTLSizeMake(num_slices_i, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(tptg), 1,
+                                              1)];
+      }
+    });
+    return std::make_tuple(values, indices);
+  }
+
+  // Unbounded GPU bitonic sort for d_size > 1024 (padded to power of 2 >= 2048).
+  uint32_t padded = 2048u;
+  while (static_cast<int64_t>(padded) < d_size) {
+    TP_CHECK(padded <= (1u << 30),
+             "sort: slice size exceeds 2^30 elements on MPS");
+    padded <<= 1u;
+  }
+  const int64_t num_slices = outer * inner;
+  const uint32_t sort_size_u = static_cast<uint32_t>(d_size);
+  const uint32_t inner_u = static_cast<uint32_t>(inner);
+  const uint32_t num_slices_u = static_cast<uint32_t>(num_slices);
+  const uint32_t desc_u = descending ? 1u : 0u;
+  const uint32_t blocks_per_slice = padded / 512u;
+  const uint32_t total_blocks = num_slices_u * blocks_per_slice;
+  const uint64_t total_padded =
+      static_cast<uint64_t>(num_slices) * static_cast<uint64_t>(padded);
+  const uint64_t total_pairs = total_padded / 2u;
+
+  Tensor buf_v = Tensor::empty({num_slices, static_cast<int64_t>(padded)}, dt,
+                               self_c.device());
+  Tensor buf_i = Tensor::empty({num_slices, static_cast<int64_t>(padded)},
+                               DType::UInt32, self_c.device());
+
+  auto init_pso = lib.getPipelineStateForFunc("bitonic_init_" + dtype_str);
+  auto local_init_pso =
+      lib.getPipelineStateForFunc("bitonic_local_init_" + dtype_str);
+  auto global_step_pso =
+      lib.getPipelineStateForFunc("bitonic_global_step_" + dtype_str);
+  auto local_merge_pso =
+      lib.getPipelineStateForFunc("bitonic_local_merge_" + dtype_str);
+  auto extract_pso =
+      lib.getPipelineStateForFunc("bitonic_extract_" + dtype_str);
 
   MPSStream* stream = getCurrentMPSStream();
   run_serialized(stream->queue(), ^() {
     @autoreleasepool {
       auto encoder = stream->commandEncoder();
-      [encoder setComputePipelineState:pso];
-      mtl_setArgs(encoder, self_c, values, indices, d_size_i, inner_i, desc_i);
-      [encoder setBytes:sentinel_ptr length:sentinel_size atIndex:6];
-      [encoder setThreadgroupMemoryLength:val_bytes atIndex:0];
-      [encoder setThreadgroupMemoryLength:idx_bytes atIndex:1];
-      [encoder dispatchThreadgroups:MTLSizeMake(num_slices_i, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(tptg), 1, 1)];
+
+      // 1. Copy slices into padded buffers with sentinels.
+      [encoder setComputePipelineState:init_pso];
+      mtl_setArgs(encoder, self_c, buf_v, buf_i, sort_size_u, padded, inner_u,
+                  num_slices_u);
+      [encoder setBytes:sentinel_ptr length:sentinel_size atIndex:7];
+      mtl_dispatch1DJob(encoder, init_pso, static_cast<NSUInteger>(total_padded));
+
+      // 2. Local threadgroup bitonic sort for stages k = 2..512.
+      [encoder setComputePipelineState:local_init_pso];
+      mtl_setArgs(encoder, buf_v, buf_i, padded, desc_u);
+      [encoder dispatchThreadgroups:MTLSizeMake(total_blocks, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+      // 3. Global stages for k = 1024..padded.
+      for (uint32_t k = 1024u; k <= padded; k <<= 1u) {
+        [encoder setComputePipelineState:global_step_pso];
+        for (uint32_t j = k >> 1u; j >= 512u; j >>= 1u) {
+          mtl_setArgs(encoder, buf_v, buf_i, padded, num_slices_u, k, j,
+                      desc_u);
+          mtl_dispatch1DJob(encoder, global_step_pso,
+                            static_cast<NSUInteger>(total_pairs));
+        }
+        // Finish j = 256..1 in threadgroup memory.
+        [encoder setComputePipelineState:local_merge_pso];
+        mtl_setArgs(encoder, buf_v, buf_i, padded, k, desc_u);
+        [encoder dispatchThreadgroups:MTLSizeMake(total_blocks, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      }
+
+      // 4. Extract sorted [0..d_size) back into values & int64 indices.
+      [encoder setComputePipelineState:extract_pso];
+      mtl_setArgs(encoder, buf_v, buf_i, values, indices, sort_size_u, padded,
+                  inner_u, num_slices_u);
+      mtl_dispatch1DJob(
+          encoder, extract_pso,
+          static_cast<NSUInteger>(static_cast<uint64_t>(num_slices) *
+                                  static_cast<uint64_t>(d_size)));
     }
   });
   return std::make_tuple(values, indices);
@@ -334,11 +418,166 @@ Tensor argsort_kernel(const Tensor& self, int64_t dim, bool descending) {
   return std::get<1>(sort_kernel(self, dim, descending));
 }
 
+// ---------------------------------------------------------------------------
+// cummax / cummin / logcumsumexp
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void dispatch_cumminmax_into(const Tensor& self, Tensor& values,
+                             Tensor& indices, int64_t dim, bool is_max) {
+  const int64_t nd = self.dim();
+  if (nd == 0) {
+    if (dim != 0 && dim != -1) {
+      TP_THROW(IndexError, "Dimension out of range");
+    }
+    values.copy_(self);
+    indices.fill_(Scalar(static_cast<int64_t>(0)));
+    return;
+  }
+  dim = wrap_scan_dim(dim, nd);
+  if (self.numel() == 0 || self.size(dim) == 0) {
+    return;
+  }
+  const DType dt = self.dtype();
+  const std::string dt_str = scalarToMetalTypeString(dt);
+  const std::string kname = (is_max ? "cummax_" : "cummin_") + dt_str;
+  Tensor src_c = materializeForGraph(self);
+  const auto shape = static_cast<std::vector<int64_t>>(src_c.shape());
+  const int64_t d_size = src_c.size(dim);
+  int64_t outer = 1;
+  int64_t inner = 1;
+  outer_inner(shape, dim, outer, inner);
+
+  const bool val_direct = values.is_contiguous() &&
+                          values.storage_offset() == 0 &&
+                          values.dtype() == dt;
+  const bool idx_direct = indices.is_contiguous() &&
+                          indices.storage_offset() == 0 &&
+                          indices.dtype() == DType::Int64;
+  Tensor val_buf = val_direct ? values : Tensor::empty(shape, dt, src_c.device());
+  Tensor idx_buf =
+      idx_direct ? indices : Tensor::empty(shape, DType::Int64, src_c.device());
+
+  auto pso = lib.getPipelineStateForFunc(kname);
+  const int d_size_i = static_cast<int>(d_size);
+  const int inner_i = static_cast<int>(inner);
+  const int outer_i = static_cast<int>(outer);
+  MPSStream* stream = getCurrentMPSStream();
+  run_serialized(stream->queue(), ^() {
+    @autoreleasepool {
+      auto encoder = stream->commandEncoder();
+      [encoder setComputePipelineState:pso];
+      mtl_setArgs(encoder, src_c, val_buf, idx_buf, d_size_i, inner_i);
+      const int max_tptg = [pso maxTotalThreadsPerThreadgroup];
+      const int tg = std::min(std::max(inner_i, 1), max_tptg);
+      [encoder dispatchThreads:MTLSizeMake(inner_i, outer_i, 1)
+          threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+  });
+  if (!val_direct) {
+    values.copy_(val_buf);
+  }
+  if (!idx_direct) {
+    indices.copy_(idx_buf);
+  }
+}
+
+}  // namespace
+
+std::tuple<Tensor, Tensor> cummax_kernel(const Tensor& self, int64_t dim) {
+  const auto shape = static_cast<std::vector<int64_t>>(self.shape());
+  Tensor values = Tensor::empty(shape, self.dtype(), self.device());
+  Tensor indices = Tensor::empty(shape, DType::Int64, self.device());
+  dispatch_cumminmax_into(self, values, indices, dim, /*is_max=*/true);
+  return std::make_tuple(values, indices);
+}
+
+void cummax_helper_kernel(const Tensor& self, Tensor& values, Tensor& indices,
+                          int64_t dim) {
+  dispatch_cumminmax_into(self, values, indices, dim, /*is_max=*/true);
+}
+
+std::tuple<Tensor, Tensor> cummin_kernel(const Tensor& self, int64_t dim) {
+  const auto shape = static_cast<std::vector<int64_t>>(self.shape());
+  Tensor values = Tensor::empty(shape, self.dtype(), self.device());
+  Tensor indices = Tensor::empty(shape, DType::Int64, self.device());
+  dispatch_cumminmax_into(self, values, indices, dim, /*is_max=*/false);
+  return std::make_tuple(values, indices);
+}
+
+void cummin_helper_kernel(const Tensor& self, Tensor& values, Tensor& indices,
+                          int64_t dim) {
+  dispatch_cumminmax_into(self, values, indices, dim, /*is_max=*/false);
+}
+
+Tensor logcumsumexp_kernel(const Tensor& self, int64_t dim,
+                           std::optional<DType> dtype) {
+  const int64_t nd = self.dim();
+  if (nd == 0) {
+    if (dim != 0 && dim != -1) {
+      TP_THROW(IndexError, "Dimension out of range");
+    }
+    const DType out_dt =
+        dtype.value_or(isFloatingType(self.dtype()) ? self.dtype()
+                                                    : DType::Float32);
+    return (self.dtype() == out_dt) ? self.clone() : self.to(out_dt);
+  }
+  dim = wrap_scan_dim(dim, nd);
+  const DType out_dt =
+      dtype.value_or(isFloatingType(self.dtype()) ? self.dtype()
+                                                  : DType::Float32);
+  if (out_dt != DType::Float32 && out_dt != DType::Float16 &&
+      out_dt != DType::BFloat16) {
+    TP_THROW(NotImplementedError,
+             "logcumsumexp on MPS requires Float32/Float16/BFloat16");
+  }
+  Tensor src = (self.dtype() == out_dt) ? self.contiguous()
+                                        : self.to(out_dt).contiguous();
+  const auto shape = static_cast<std::vector<int64_t>>(src.shape());
+  Tensor result = Tensor::empty(shape, out_dt, src.device());
+  const int64_t d_size = src.size(dim);
+  if (d_size == 0 || src.numel() == 0) {
+    return result;
+  }
+  int64_t outer = 1;
+  int64_t inner = 1;
+  outer_inner(shape, dim, outer, inner);
+  dispatch_scan("logcumsumexp_" + scalarToMetalTypeString(out_dt), src, result,
+                d_size, inner, outer);
+  return result;
+}
+
+Tensor cumsum_backward_kernel(const Tensor& grad, int64_t dim) {
+  namespace ops = tensorplay::tpx::ops;
+  const int64_t nd = grad.dim();
+  if (nd == 0) {
+    if (dim != 0 && dim != -1) {
+      TP_THROW(IndexError, "Dimension out of range");
+    }
+    return grad.clone();
+  }
+  dim = wrap_scan_dim(dim, nd);
+  if (grad.size(dim) == 0 || grad.numel() == 0) {
+    return Tensor::empty(static_cast<std::vector<int64_t>>(grad.shape()),
+                         grad.dtype(), grad.device());
+  }
+  Tensor flipped = ops::flip(grad, {dim});
+  Tensor scanned = cumsum_kernel(flipped, dim, std::nullopt);
+  return ops::flip(scanned, {dim});
+}
+
 TENSORPLAY_LIBRARY_IMPL(MPS, ScanSortKernels) {
   m.impl("cumsum", cumsum_kernel);
+  m.impl("cumsum_backward", cumsum_backward_kernel);
   m.impl("cumprod", cumprod_kernel);
   m.impl("cumsum_", cumsum_inplace_kernel);
   m.impl("cumprod_", cumprod_inplace_kernel);
+  m.impl("cummax", cummax_kernel);
+  m.impl("_cummax_helper", cummax_helper_kernel);
+  m.impl("cummin", cummin_kernel);
+  m.impl("_cummin_helper", cummin_helper_kernel);
+  m.impl("logcumsumexp", logcumsumexp_kernel);
   m.impl("sort", sort_kernel);
   m.impl("argsort", argsort_kernel);
 }

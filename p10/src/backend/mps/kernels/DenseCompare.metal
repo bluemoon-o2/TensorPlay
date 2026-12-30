@@ -1,95 +1,79 @@
-// Unit-stride comparison kernels for operands that already share a shape.
-//
-// The scalar form answers one element per thread: it reads both operands at its
-// own index and writes the predicate into the single byte that a boolean
-// element occupies, so a threadgroup is served by two wide accesses and the
-// whole call is one command over three buffers rather than a graph execution
-// with its feeds and results. The four-wide form below reads one 16-byte vector
-// of each operand per predicate group instead.
-//
-// The comparisons follow the ordering of the types they read: two floats are
-// equal only when neither is NaN, and every ordered comparison against a NaN is
-// false.
+// Unit-stride comparison kernels supporting float, half, bfloat (compared in
+// FP32 for IEEE-754 NaN ordering), int, and long storage types.
 
 #include <metal_stdlib>
 
 #include "common.h"
+#include "utils.h"
 
 using namespace metal;
 using p10::metal::ILP_PER_THREAD;
+using p10::metal::opmath_t;
 
 struct eq_op {
   template <typename T>
   static inline bool apply(T lhs, T rhs) {
-    return lhs == rhs;
+    using acc_t = opmath_t<T>;
+    return static_cast<acc_t>(lhs) == static_cast<acc_t>(rhs);
   }
 };
 
 struct ne_op {
-  // The negation of the equality above rather than a comparison against a
-  // different value, so that a NaN answers that it is not a NaN.
   template <typename T>
   static inline bool apply(T lhs, T rhs) {
-    return !(lhs == rhs);
+    using acc_t = opmath_t<T>;
+    return !(static_cast<acc_t>(lhs) == static_cast<acc_t>(rhs));
   }
 };
 
 struct lt_op {
   template <typename T>
   static inline bool apply(T lhs, T rhs) {
-    return lhs < rhs;
+    using acc_t = opmath_t<T>;
+    return static_cast<acc_t>(lhs) < static_cast<acc_t>(rhs);
   }
 };
 
 struct le_op {
   template <typename T>
   static inline bool apply(T lhs, T rhs) {
-    return lhs <= rhs;
+    using acc_t = opmath_t<T>;
+    return static_cast<acc_t>(lhs) <= static_cast<acc_t>(rhs);
   }
 };
 
 struct gt_op {
   template <typename T>
   static inline bool apply(T lhs, T rhs) {
-    return lhs > rhs;
+    using acc_t = opmath_t<T>;
+    return static_cast<acc_t>(lhs) > static_cast<acc_t>(rhs);
   }
 };
 
 struct ge_op {
   template <typename T>
   static inline bool apply(T lhs, T rhs) {
-    return lhs >= rhs;
+    using acc_t = opmath_t<T>;
+    return static_cast<acc_t>(lhs) >= static_cast<acc_t>(rhs);
   }
 };
 
 template <typename T, typename Op>
 kernel void compare_dense(device bool* out [[buffer(0)]],
-                          constant T* lhs [[buffer(1)]],
-                          constant T* rhs [[buffer(2)]],
+                          device const T* lhs [[buffer(1)]],
+                          device const T* rhs [[buffer(2)]],
                           uint tid [[thread_position_in_grid]]) {
   out[tid] = Op::apply(lhs[tid], rhs[tid]);
 }
 
-// A comparison against one scalar value reads that value from the single
-// element of its buffer and applies it to every operand element, which keeps
-// the operand on the unit-stride path.
 template <typename T, typename Op>
 kernel void compare_scalar_dense(device bool* out [[buffer(0)]],
-                                 constant T* lhs [[buffer(1)]],
-                                 constant T* rhs [[buffer(2)]],
+                                 device const T* lhs [[buffer(1)]],
+                                 device const T* rhs [[buffer(2)]],
                                  uint tid [[thread_position_in_grid]]) {
   out[tid] = Op::apply(lhs[tid], rhs[0]);
 }
 
-// Four-wide form: a thread reads four consecutive floats of each operand as one
-// 16-byte access and writes the four predicate bytes as one 4-byte store. The
-// host only takes this path when the operands hold whole vectors, every base is
-// 16-byte aligned, and the storage type is float; anything else stays with the
-// scalar forms above.
-//
-// Each thread handles one vector: the host sizes the grid to the vector count,
-// and the lanes of a SIMD group address adjacent vectors, so one instruction
-// covers a contiguous span.
 template <typename Op>
 inline uchar4 apply_compare4(float4 lhs, float4 rhs) {
   return uchar4(static_cast<uchar>(Op::apply(lhs.x, rhs.x)),
@@ -100,8 +84,8 @@ inline uchar4 apply_compare4(float4 lhs, float4 rhs) {
 
 template <typename Op>
 kernel void compare_vec(device uchar4* out [[buffer(0)]],
-                        constant float4* lhs [[buffer(1)]],
-                        constant float4* rhs [[buffer(2)]],
+                        device const float4* lhs [[buffer(1)]],
+                        device const float4* rhs [[buffer(2)]],
                         constant uint& nvec [[buffer(3)]],
                         uint tid [[thread_position_in_grid]]) {
   if (tid < nvec) {
@@ -109,12 +93,10 @@ kernel void compare_vec(device uchar4* out [[buffer(0)]],
   }
 }
 
-// The scalar operand is read as one float and broadcast to all four lanes, so
-// the read stays within the single element its buffer holds.
 template <typename Op>
 kernel void compare_scalar_vec(device uchar4* out [[buffer(0)]],
-                               constant float4* lhs [[buffer(1)]],
-                               constant float* rhs [[buffer(2)]],
+                               device const float4* lhs [[buffer(1)]],
+                               device const float* rhs [[buffer(2)]],
                                constant uint& nvec [[buffer(3)]],
                                uint tid [[thread_position_in_grid]]) {
   const float4 scalar = float4(rhs[0]);
@@ -127,15 +109,14 @@ kernel void compare_scalar_vec(device uchar4* out [[buffer(0)]],
   template [[host_name("compare_" #OP "_" #DTYPE)]]        \
   kernel void compare_dense<DTYPE, OP##_op>(               \
       device bool* out [[buffer(0)]],                      \
-      constant DTYPE* lhs [[buffer(1)]],                   \
-      constant DTYPE* rhs [[buffer(2)]],                   \
+      device const DTYPE* lhs [[buffer(1)]],               \
+      device const DTYPE* rhs [[buffer(2)]],               \
       uint tid [[thread_position_in_grid]]);
 
-// Only these three storage types are instantiated. A call over half, bfloat16
-// or a narrow integer is answered by the graph instead, which the host reaches
-// by failing to resolve the kernel name.
 #define REGISTER_COMPARE_DTYPES(OP)       \
   REGISTER_COMPARE_DENSE(OP, float)       \
+  REGISTER_COMPARE_DENSE(OP, half)        \
+  REGISTER_COMPARE_DENSE(OP, bfloat)      \
   REGISTER_COMPARE_DENSE(OP, long)        \
   REGISTER_COMPARE_DENSE(OP, int)
 
@@ -143,12 +124,14 @@ kernel void compare_scalar_vec(device uchar4* out [[buffer(0)]],
   template [[host_name("compare_" #OP "_scalar_" #DTYPE)]] \
   kernel void compare_scalar_dense<DTYPE, OP##_op>(        \
       device bool* out [[buffer(0)]],                      \
-      constant DTYPE* lhs [[buffer(1)]],                   \
-      constant DTYPE* rhs [[buffer(2)]],                   \
+      device const DTYPE* lhs [[buffer(1)]],               \
+      device const DTYPE* rhs [[buffer(2)]],               \
       uint tid [[thread_position_in_grid]]);
 
 #define REGISTER_COMPARE_SCALAR_DTYPES(OP) \
   REGISTER_COMPARE_SCALAR(OP, float)       \
+  REGISTER_COMPARE_SCALAR(OP, half)        \
+  REGISTER_COMPARE_SCALAR(OP, bfloat)      \
   REGISTER_COMPARE_SCALAR(OP, long)        \
   REGISTER_COMPARE_SCALAR(OP, int)
 
@@ -156,8 +139,8 @@ kernel void compare_scalar_vec(device uchar4* out [[buffer(0)]],
   template [[host_name("compare_vec_" #OP "_float")]] \
   kernel void compare_vec<OP##_op>(                   \
       device uchar4* out [[buffer(0)]],               \
-      constant float4* lhs [[buffer(1)]],             \
-      constant float4* rhs [[buffer(2)]],             \
+      device const float4* lhs [[buffer(1)]],         \
+      device const float4* rhs [[buffer(2)]],         \
       constant uint& nvec [[buffer(3)]],              \
       uint tid [[thread_position_in_grid]]);
 
@@ -165,8 +148,8 @@ kernel void compare_scalar_vec(device uchar4* out [[buffer(0)]],
   template [[host_name("compare_vec_" #OP "_scalar_float")]] \
   kernel void compare_scalar_vec<OP##_op>(                   \
       device uchar4* out [[buffer(0)]],                      \
-      constant float4* lhs [[buffer(1)]],                    \
-      constant float* rhs [[buffer(2)]],                     \
+      device const float4* lhs [[buffer(1)]],                \
+      device const float* rhs [[buffer(2)]],                 \
       constant uint& nvec [[buffer(3)]],                     \
       uint tid [[thread_position_in_grid]]);
 
@@ -197,3 +180,75 @@ REGISTER_COMPARE_VEC_SCALAR(lt)
 REGISTER_COMPARE_VEC_SCALAR(le)
 REGISTER_COMPARE_VEC_SCALAR(gt)
 REGISTER_COMPARE_VEC_SCALAR(ge)
+
+// Native Metal isclose over all scalar dtypes (float, half, bfloat, integers, bool).
+struct IsCloseParams {
+  uint numel;
+  float rtol;
+  float atol;
+  uint equal_nan;
+};
+
+template <typename T, ::metal::enable_if_t<::metal::is_floating_point_v<T>, bool> = true>
+inline bool isclose_elem(T a, T b, float rtol, float atol, bool equal_nan) {
+  const float x = static_cast<float>(a);
+  const float y = static_cast<float>(b);
+  if (x == y) {
+    return true;
+  }
+  if (equal_nan && ::metal::isnan(x) && ::metal::isnan(y)) {
+    return true;
+  }
+  const float diff = ::metal::abs(x - y);
+  return ::metal::isfinite(diff) && (diff <= atol + rtol * ::metal::abs(y));
+}
+
+template <typename T, ::metal::enable_if_t<!::metal::is_floating_point_v<T>, bool> = true>
+inline bool isclose_elem(T a, T b, float rtol, float atol, bool /*equal_nan*/) {
+  if (a == b) {
+    return true;
+  }
+  const float x = static_cast<float>(a);
+  const float y = static_cast<float>(b);
+  const float diff = ::metal::abs(x - y);
+  return ::metal::isfinite(diff) && (diff <= atol + rtol * ::metal::abs(y));
+}
+
+template <typename T>
+kernel void dense_isclose(device bool* out [[buffer(0)]],
+                          device const T* lhs [[buffer(1)]],
+                          device const T* rhs [[buffer(2)]],
+                          constant IsCloseParams& p [[buffer(3)]],
+                          uint tid [[thread_position_in_grid]]) {
+  const uint first = tid * ILP_PER_THREAD;
+  const bool eq_nan = (p.equal_nan != 0u);
+  if (first + ILP_PER_THREAD <= p.numel) {
+#pragma unroll
+    for (uint j = 0; j < ILP_PER_THREAD; ++j) {
+      out[first + j] =
+          isclose_elem(lhs[first + j], rhs[first + j], p.rtol, p.atol, eq_nan);
+    }
+  } else {
+    for (uint i = first; i < p.numel; ++i) {
+      out[i] = isclose_elem(lhs[i], rhs[i], p.rtol, p.atol, eq_nan);
+    }
+  }
+}
+
+#define REGISTER_DENSE_ISCLOSE(DTYPE)                                    \
+  template [[host_name("dense_isclose_" #DTYPE)]] kernel void            \
+  dense_isclose<DTYPE>(device bool * out [[buffer(0)]],                  \
+                       device const DTYPE * lhs [[buffer(1)]],           \
+                       device const DTYPE * rhs [[buffer(2)]],           \
+                       constant IsCloseParams & p [[buffer(3)]],         \
+                       uint tid [[thread_position_in_grid]]);
+
+REGISTER_DENSE_ISCLOSE(float)
+REGISTER_DENSE_ISCLOSE(half)
+REGISTER_DENSE_ISCLOSE(bfloat)
+REGISTER_DENSE_ISCLOSE(long)
+REGISTER_DENSE_ISCLOSE(int)
+REGISTER_DENSE_ISCLOSE(short)
+REGISTER_DENSE_ISCLOSE(char)
+REGISTER_DENSE_ISCLOSE(uchar)
+REGISTER_DENSE_ISCLOSE(bool)

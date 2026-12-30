@@ -10,9 +10,11 @@
 
 #include <Metal/Metal.h>
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace tensorplay {
@@ -29,8 +31,9 @@ bool is_mps_tensor(const Tensor& t, const char* op) {
 
 // Returns a contiguous, offset-0 tensor safe for direct buffer binding.
 Tensor shader_tensor(const Tensor& t) {
-  return (t.is_contiguous() && t.storage_offset() == 0) ? t
-                                                        : t.contiguous();
+  return (t.is_contiguous() && t.impl()->storage_offset() == 0)
+      ? t
+      : t.contiguous();
 }
 
 id<MTLBuffer> mtl_buffer_of(const Tensor& t) {
@@ -48,9 +51,10 @@ struct MPSMetadataArguments {
   uint64_t threadgroup_to_chunk[32];
 };
 
-// Chunked multi-tensor dispatch for ampNonFiniteCheckAndUnscale (depth 1).
+// Asynchronous multi-tensor dispatch for ampNonFiniteCheckAndUnscale using
+// zero-allocation direct Metal 3+/4 `gpuAddress` pointer tables (`setBytes:`).
 // Each tensor is processed in 64K-element chunks mapped to threadgroups; up
-// to 32 tensors/chunks per kernel launch.
+// to 32 tensors/chunks per launch, fully coalesced with zero host sync.
 void dispatch_amp_multi(const std::string& kernel_name,
                         const std::vector<Tensor>& tensor_list,
                         Tensor& found_inf,
@@ -60,7 +64,13 @@ void dispatch_amp_multi(const std::string& kernel_name,
     return;
   }
   constexpr int64_t kChunkSize = 65536;
-  constexpr int64_t kmaxThreadGroups = 32;
+  constexpr int64_t kMaxTensors = 32;
+  constexpr int64_t kMaxThreadGroups = 32;
+
+  Tensor found_c = shader_tensor(found_inf);
+  Tensor inv_c = shader_tensor(inv_scale);
+  id<MTLBuffer> found_buf = mtl_buffer_of(found_c);
+  id<MTLBuffer> inv_buf = mtl_buffer_of(inv_c);
 
   MPSStream* mpsStream = getCurrentMPSStream();
   run_serialized(mpsStream->queue(), ^() {
@@ -70,71 +80,59 @@ void dispatch_amp_multi(const std::string& kernel_name,
           MetalShaderLibrary::getBundledLibrary().getPipelineStateForFunc(
               kernel_name);
       [computeEncoder setComputePipelineState:PSO];
-      MTLFunction_t func =
-          MetalShaderLibrary::getBundledLibrary().getFunction(kernel_name);
-      // The kernel reads one pointer array of tensors from its argument buffer.
-      ForeachArguments arguments(computeEncoder, func,
-                                 MPSDevice::getInstance()->device());
-      [func release];
-      id<MTLBuffer> tensorArgumentBuffer = arguments.buffer();
+      const uint32_t maxThreads = [PSO maxTotalThreadsPerThreadgroup];
+      const MTLSize threadGroupSize =
+          MTLSizeMake(std::min(maxThreads, static_cast<uint32_t>(64)), 1, 1);
 
+      GpuAddressTable<kMaxTensors> addressTable(computeEncoder);
       int tensor_loc = 0;
       int threadgroup_loc = 0;
       MPSMetadataArguments metadata_arguments;
-      memset(&metadata_arguments, 0, sizeof(metadata_arguments));
+      std::memset(&metadata_arguments, 0, sizeof(metadata_arguments));
+
+      auto flush_batch = [&]() {
+        addressTable.bindToEncoder(0, kMaxTensors);
+        [computeEncoder setBytes:&metadata_arguments
+                          length:sizeof(MPSMetadataArguments)
+                         atIndex:1];
+        [computeEncoder setBuffer:found_buf offset:0 atIndex:2];
+        [computeEncoder setBuffer:inv_buf offset:0 atIndex:3];
+        [computeEncoder dispatchThreadgroups:MTLSizeMake(threadgroup_loc, 1, 1)
+                       threadsPerThreadgroup:threadGroupSize];
+      };
 
       for (size_t t = 0; t < num_tensors; ++t) {
-        if (tensor_list[t].numel() == 0) {
+        const int64_t numel = tensor_list[t].numel();
+        if (numel == 0) {
           continue;
         }
-        arguments.bind(static_cast<NSUInteger>(tensor_loc),
-                       mtl_buffer_of(tensor_list[t]));
-        metadata_arguments.numels[tensor_loc] =
-            static_cast<uint64_t>(tensor_list[t].numel());
-        const int64_t current_tensor_index = tensor_loc;
+        id<MTLBuffer> t_buf = mtl_buffer_of(tensor_list[t]);
+        addressTable.bind(static_cast<size_t>(tensor_loc), t_buf);
+        metadata_arguments.numels[tensor_loc] = static_cast<uint64_t>(numel);
         tensor_loc++;
-
-        const int64_t numel = tensor_list[t].numel();
         const int64_t chunks =
             numel / kChunkSize + ((numel % kChunkSize) ? 1 : 0);
         for (int64_t chunk = 0; chunk < chunks; ++chunk) {
           metadata_arguments.threadgroup_to_tensor[threadgroup_loc] =
-              static_cast<uint64_t>(current_tensor_index);
+              static_cast<uint64_t>(tensor_loc - 1);
           metadata_arguments.threadgroup_to_chunk[threadgroup_loc] =
               static_cast<uint64_t>(chunk);
           threadgroup_loc++;
 
-          const bool dispatch_now = (threadgroup_loc == kmaxThreadGroups) ||
-              (chunk == chunks - 1);
-          if (dispatch_now) {
+          const bool blocks_full = (threadgroup_loc == kMaxThreadGroups);
+          const bool tensors_full =
+              (tensor_loc == kMaxTensors) && (chunk == chunks - 1);
+          if (blocks_full || tensors_full) {
             const bool partial = (chunk != chunks - 1);
-            uint64_t carried_numels = 0;
-            if (partial) {
-              carried_numels =
-                  metadata_arguments.numels[current_tensor_index];
-            }
+            const uint64_t carried_numels =
+                partial ? metadata_arguments.numels[tensor_loc - 1] : 0;
 
-            [computeEncoder setBuffer:tensorArgumentBuffer offset:0 atIndex:0];
-            [computeEncoder setBytes:&metadata_arguments
-                              length:sizeof(MPSMetadataArguments)
-                               atIndex:1];
-            [computeEncoder setBuffer:mtl_buffer_of(found_inf) offset:0
-                              atIndex:2];
-            [computeEncoder setBuffer:mtl_buffer_of(inv_scale) offset:0
-                              atIndex:3];
-            MTLSize gridSize = MTLSizeMake(threadgroup_loc, 1, 1);
-            const uint32_t maxThreads =
-                [PSO maxTotalThreadsPerThreadgroup];
-            MTLSize threadGroupSize = MTLSizeMake(
-                std::min(maxThreads, static_cast<uint32_t>(64)), 1, 1);
-            [computeEncoder dispatchThreadgroups:gridSize
-                           threadsPerThreadgroup:threadGroupSize];
+            flush_batch();
 
             threadgroup_loc = 0;
-            tensorArgumentBuffer = arguments.buffer();
-
+            addressTable.clear();
             if (partial) {
-              arguments.bind(0, mtl_buffer_of(tensor_list[t]));
+              addressTable.bind(0, t_buf);
               metadata_arguments.numels[0] = carried_numels;
               tensor_loc = 1;
             } else {
@@ -145,30 +143,13 @@ void dispatch_amp_multi(const std::string& kernel_name,
       }
 
       if (threadgroup_loc != 0) {
-        [computeEncoder setBuffer:tensorArgumentBuffer offset:0 atIndex:0];
-        [computeEncoder setBytes:&metadata_arguments
-                          length:sizeof(MPSMetadataArguments)
-                           atIndex:1];
-        [computeEncoder setBuffer:mtl_buffer_of(found_inf) offset:0 atIndex:2];
-        [computeEncoder setBuffer:mtl_buffer_of(inv_scale) offset:0 atIndex:3];
-        MTLSize gridSize = MTLSizeMake(threadgroup_loc, 1, 1);
-        const uint32_t maxThreads = [PSO maxTotalThreadsPerThreadgroup];
-        MTLSize threadGroupSize =
-            MTLSizeMake(std::min(maxThreads, static_cast<uint32_t>(64)), 1, 1);
-        [computeEncoder dispatchThreadgroups:gridSize
-                       threadsPerThreadgroup:threadGroupSize];
+        flush_batch();
       }
-      mpsStream->endKernelCoalescing();
-      // These AMP ops mutate tensors in place; the caller may read the
-      // results immediately, so flush and wait before returning.
-      mpsStream->synchronize(SyncType::COMMIT_AND_WAIT);
     }
   });
 }
 
-// Single-tensor fallback for the non-finite check + unscale.  `scaled_grad`
-// may be non-contiguous or an offset view; the shader writes through a
-// contiguous copy which is copied back afterwards.
+// Asynchronous single-tensor path for non-contiguous or offset views.
 void amp_non_finite_check_and_unscale_single_impl(const Tensor& scaled_grad,
                                                   Tensor& found_inf,
                                                   const Tensor& inv_scale) {
@@ -180,16 +161,16 @@ void amp_non_finite_check_and_unscale_single_impl(const Tensor& scaled_grad,
   }
   Tensor data = shader_tensor(scaled_grad);
   const bool need_copy_back = !(scaled_grad.is_contiguous() &&
-                                scaled_grad.storage_offset() == 0);
+                                scaled_grad.impl()->storage_offset() == 0);
   Tensor found_c = shader_tensor(found_inf);
   Tensor inv_c = shader_tensor(inv_scale);
 
   const std::string kernel = "ampNonFiniteCheckAndUnscaleSingle_" +
       scalarToMetalTypeString(scaled_grad.dtype());
-  const uint32_t threadsPerThreadgroup = 256;
   const uint32_t numel = static_cast<uint32_t>(scaled_grad.numel());
-  MTLSize threadGroupSize = MTLSizeMake(threadsPerThreadgroup, 1, 1);
-  MTLSize gridSize = MTLSizeMake(numel, 1, 1);
+  id<MTLBuffer> data_buf = mtl_buffer_of(data);
+  id<MTLBuffer> found_buf = mtl_buffer_of(found_c);
+  id<MTLBuffer> inv_buf = mtl_buffer_of(inv_c);
 
   MPSStream* mpsStream = getCurrentMPSStream();
   run_serialized(mpsStream->queue(), ^() {
@@ -199,16 +180,15 @@ void amp_non_finite_check_and_unscale_single_impl(const Tensor& scaled_grad,
           MetalShaderLibrary::getBundledLibrary().getPipelineStateForFunc(
               kernel);
       [computeEncoder setComputePipelineState:PSO];
-      mtl_setArgs(computeEncoder, data, found_c, inv_c);
-      [computeEncoder dispatchThreads:gridSize
-                 threadsPerThreadgroup:threadGroupSize];
-      mpsStream->endKernelCoalescing();
-      // Flush and wait so the copy-back below reads updated data.
-      mpsStream->synchronize(SyncType::COMMIT_AND_WAIT);
+      [computeEncoder setBuffer:data_buf offset:0 atIndex:0];
+      [computeEncoder setBuffer:found_buf offset:0 atIndex:1];
+      [computeEncoder setBuffer:inv_buf offset:0 atIndex:2];
+      mtl_dispatch1DJob(computeEncoder, PSO, static_cast<NSUInteger>(numel));
     }
   });
 
   if (need_copy_back) {
+    // Runs asynchronously on the GPU via strided copy in CopyKernels.mm.
     const_cast<Tensor&>(scaled_grad).copy_(data);
   }
 }
@@ -219,6 +199,13 @@ void amp_update_scale_impl(Tensor& self,
                            float scale_growth_factor,
                            float scale_backoff_factor,
                            int32_t growth_interval) {
+  Tensor self_c = shader_tensor(self);
+  Tensor gt_c = shader_tensor(growth_tracker);
+  Tensor found_c = shader_tensor(found_inf);
+  id<MTLBuffer> self_buf = mtl_buffer_of(self_c);
+  id<MTLBuffer> gt_buf = mtl_buffer_of(gt_c);
+  id<MTLBuffer> found_buf = mtl_buffer_of(found_c);
+
   const std::string kernel =
       "ampUpdateScale_" + scalarToMetalTypeString(self.dtype());
   MPSStream* mpsStream = getCurrentMPSStream();
@@ -229,10 +216,13 @@ void amp_update_scale_impl(Tensor& self,
           MetalShaderLibrary::getBundledLibrary().getPipelineStateForFunc(
               kernel);
       [computeEncoder setComputePipelineState:PSO];
-      mtl_setArgs(computeEncoder, self, growth_tracker, found_inf,
-                  scale_growth_factor, scale_backoff_factor, growth_interval);
+      [computeEncoder setBuffer:self_buf offset:0 atIndex:0];
+      [computeEncoder setBuffer:gt_buf offset:0 atIndex:1];
+      [computeEncoder setBuffer:found_buf offset:0 atIndex:2];
+      [computeEncoder setBytes:&scale_growth_factor length:sizeof(float) atIndex:3];
+      [computeEncoder setBytes:&scale_backoff_factor length:sizeof(float) atIndex:4];
+      [computeEncoder setBytes:&growth_interval length:sizeof(int32_t) atIndex:5];
       mtl_dispatch1DJob(computeEncoder, PSO, 1);
-      mpsStream->endKernelCoalescing();
     }
   });
 }
@@ -258,37 +248,30 @@ void amp_foreach_non_finite_check_and_unscale_mps(
              "inv_scale must be float32");
   }
 
-  std::vector<Tensor> fast;
-  fast.reserve(self.size());
+  // Group contiguous offset-0 gradients by dtype so mixed-precision lists
+  // dispatch directly to the matching multi-tensor kernel.
+  std::vector<DType> dtype_order;
+  std::unordered_map<int, std::vector<Tensor>> by_dtype;
   for (const Tensor& t : self) {
     is_mps_tensor(t, "_amp_foreach_non_finite_check_and_unscale_");
-    if (t.is_contiguous() && t.storage_offset() == 0) {
-      fast.push_back(t);
+    if (t.is_contiguous() && t.impl()->storage_offset() == 0) {
+      const int key = static_cast<int>(t.dtype());
+      auto it = by_dtype.find(key);
+      if (it == by_dtype.end()) {
+        dtype_order.push_back(t.dtype());
+      }
+      by_dtype[key].push_back(t);
     } else {
-      // Non-contiguous or offset views go through the single-tensor path.
       amp_non_finite_check_and_unscale_single_impl(t, found_inf, inv_scale);
     }
-  }
-  if (fast.empty()) {
-    return;
   }
 
-  const std::string kernel_name = "ampNonFiniteCheckAndUnscale_" +
-      scalarToMetalTypeString(fast[0].dtype());
-  MTLFunction_t func =
-      MetalShaderLibrary::getBundledLibrary().getFunction(kernel_name);
-  const bool vendsEncoders = argumentEncodersAvailable(func);
-  [func release];
-  if (!vendsEncoders) {
-    // The foreach kernel reads its tensors from an argument buffer, which only
-    // an encoder can fill.  Where the image vends none, every tensor gets its
-    // own launch with direct bindings.
-    for (const Tensor& t : fast) {
-      amp_non_finite_check_and_unscale_single_impl(t, found_inf, inv_scale);
-    }
-    return;
+  for (DType dt : dtype_order) {
+    const std::string kernel_name =
+        "ampNonFiniteCheckAndUnscale_" + scalarToMetalTypeString(dt);
+    dispatch_amp_multi(kernel_name, by_dtype[static_cast<int>(dt)], found_inf,
+                       inv_scale);
   }
-  dispatch_amp_multi(kernel_name, fast, found_inf, inv_scale);
 }
 
 Tensor& amp_update_scale_mps(Tensor& self,

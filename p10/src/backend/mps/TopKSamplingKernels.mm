@@ -4,7 +4,14 @@
 #include "Exception.h"
 
 #include "backend/mps/MPSDevice.h"
+#include "backend/mps/MetalShaderLibrary.h"
+#include "backend/mps/MetalUtils.h"
+#include "backend/mps/MPSStream.h"
 
+#include <Metal/Metal.h>
+
+#include <limits>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -36,10 +43,27 @@ Tensor take_front(const Tensor& t, int64_t dim, int64_t k) {
   return ops::slice(t, dim, 0, k, 1);
 }
 
+bool supports_small_k_topk(DType dt) {
+  switch (dt) {
+    case DType::Float32:
+    case DType::Float16:
+    case DType::BFloat16:
+    case DType::Int64:
+    case DType::Int32:
+    case DType::Int16:
+    case DType::Int8:
+    case DType::UInt8:
+      return true;
+    default:
+      return false;
+  }
+}
+
 } // namespace
 
-// topk via sort + slice: sorting along the requested dim is GPU work
-// (ScanSort shader), slicing is a view.
+// topk: fast register-only Metal path for 1 <= k <= 8 (zero full-row sort,
+// zero temporary allocation — critical for MoE top-2 gating and top-k decoding),
+// falling back to GPU sort + slice for larger k.
 std::tuple<Tensor, Tensor> topk_kernel(const Tensor& self, int64_t k,
                                        int64_t dim, bool largest, bool sorted,
                                        int64_t impl) {
@@ -54,6 +78,131 @@ std::tuple<Tensor, Tensor> topk_kernel(const Tensor& self, int64_t k,
     TP_THROW(RuntimeError,
              "topk(): k (", k, ") must be in the range [0, ", dim_size, "]");
   }
+  std::vector<int64_t> out_shape =
+      static_cast<std::vector<int64_t>>(self.shape());
+  out_shape[static_cast<size_t>(dim)] = k;
+  if (k == 0 || self.numel() == 0) {
+    return {Tensor::empty(out_shape, self.dtype(), self.device()),
+            Tensor::empty(out_shape, DType::Int64, self.device())};
+  }
+
+  // Fast register-only small-K Metal kernel (1 <= k <= 8).
+  if (k <= 8 && supports_small_k_topk(self.dtype()) &&
+      dim_size <= std::numeric_limits<uint32_t>::max()) {
+    Tensor self_c = materializeForGraph(self);
+    int64_t outer = 1;
+    int64_t inner = 1;
+    for (int64_t i = 0; i < dim; ++i) outer *= self_c.size(i);
+    for (int64_t i = dim + 1; i < ndim; ++i) inner *= self_c.size(i);
+    const int64_t num_slices = outer * inner;
+
+    if (num_slices <= std::numeric_limits<uint32_t>::max() &&
+        inner <= std::numeric_limits<uint32_t>::max()) {
+      Tensor values = Tensor::empty(out_shape, self_c.dtype(), self_c.device());
+      Tensor indices = Tensor::empty(out_shape, DType::Int64, self_c.device());
+
+      float f_sent = 0.0f;
+      Half h_sent(0.0f);
+      BFloat16 b_sent(0.0f);
+      int64_t l_sent = 0;
+      int32_t i_sent = 0;
+      int16_t s_sent = 0;
+      int8_t c_sent = 0;
+      uint8_t uc_sent = 0;
+      const void* sentinel_ptr = nullptr;
+      size_t sentinel_size = 0;
+      switch (self_c.dtype()) {
+        case DType::Float32:
+          f_sent = largest ? -std::numeric_limits<float>::infinity()
+                           : std::numeric_limits<float>::quiet_NaN();
+          sentinel_ptr = &f_sent;
+          sentinel_size = sizeof(float);
+          break;
+        case DType::Float16:
+          h_sent = Half(largest ? -std::numeric_limits<float>::infinity()
+                                : std::numeric_limits<float>::quiet_NaN());
+          sentinel_ptr = &h_sent;
+          sentinel_size = sizeof(Half);
+          break;
+        case DType::BFloat16:
+          b_sent = BFloat16(largest ? -std::numeric_limits<float>::infinity()
+                                    : std::numeric_limits<float>::quiet_NaN());
+          sentinel_ptr = &b_sent;
+          sentinel_size = sizeof(BFloat16);
+          break;
+        case DType::Int64:
+          l_sent = largest ? std::numeric_limits<int64_t>::lowest()
+                           : std::numeric_limits<int64_t>::max();
+          sentinel_ptr = &l_sent;
+          sentinel_size = sizeof(int64_t);
+          break;
+        case DType::Int32:
+          i_sent = largest ? std::numeric_limits<int32_t>::lowest()
+                           : std::numeric_limits<int32_t>::max();
+          sentinel_ptr = &i_sent;
+          sentinel_size = sizeof(int32_t);
+          break;
+        case DType::Int16:
+          s_sent = largest ? std::numeric_limits<int16_t>::lowest()
+                           : std::numeric_limits<int16_t>::max();
+          sentinel_ptr = &s_sent;
+          sentinel_size = sizeof(int16_t);
+          break;
+        case DType::Int8:
+          c_sent = largest ? std::numeric_limits<int8_t>::lowest()
+                           : std::numeric_limits<int8_t>::max();
+          sentinel_ptr = &c_sent;
+          sentinel_size = sizeof(int8_t);
+          break;
+        case DType::UInt8:
+          uc_sent = largest ? std::numeric_limits<uint8_t>::lowest()
+                            : std::numeric_limits<uint8_t>::max();
+          sentinel_ptr = &uc_sent;
+          sentinel_size = sizeof(uint8_t);
+          break;
+        default:
+          break;
+      }
+
+      const uint32_t dim_u = static_cast<uint32_t>(dim_size);
+      const uint32_t inner_u = static_cast<uint32_t>(inner);
+      const uint32_t slices_u = static_cast<uint32_t>(num_slices);
+      const uint32_t k_u = static_cast<uint32_t>(k);
+      const uint32_t largest_u = largest ? 1u : 0u;
+      const std::string dt_str = scalarToMetalTypeString(self_c.dtype());
+      auto& lib = MetalShaderLibrary::getBundledLibrary();
+      MPSStream* stream = getCurrentMPSStream();
+
+      if (dim_size <= 256) {
+        auto pso = lib.getPipelineStateForFunc("topk_small_k_1t_" + dt_str);
+        run_serialized(stream->queue(), ^() {
+          @autoreleasepool {
+            auto encoder = stream->commandEncoder();
+            [encoder setComputePipelineState:pso];
+            mtl_setArgs(encoder, self_c, values, indices, dim_u, inner_u,
+                        slices_u, k_u, largest_u);
+            [encoder setBytes:sentinel_ptr length:sentinel_size atIndex:8];
+            mtl_dispatch1DJob(encoder, pso, static_cast<NSUInteger>(slices_u));
+          }
+        });
+      } else {
+        auto pso = lib.getPipelineStateForFunc("topk_small_k_tg_" + dt_str);
+        run_serialized(stream->queue(), ^() {
+          @autoreleasepool {
+            auto encoder = stream->commandEncoder();
+            [encoder setComputePipelineState:pso];
+            mtl_setArgs(encoder, self_c, values, indices, dim_u, inner_u, k_u,
+                        largest_u);
+            [encoder setBytes:sentinel_ptr length:sentinel_size atIndex:7];
+            [encoder dispatchThreadgroups:MTLSizeMake(slices_u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+          }
+        });
+      }
+      return {values, indices};
+    }
+  }
+
   if (!sorted && k == dim_size) {
     // Full slice is already sorted by construction; the flag only affects
     // the ordering guarantee of the returned values.
@@ -183,7 +332,7 @@ Tensor multinomial_kernel(const Tensor& self, int64_t num_samples,
     Tensor totals = ops::unsqueeze(ops::select(cdf, -1, cols - 1), -1);
     Tensor uniform =
         ops::mul(ops::rand(out_shape, DType::Float32, self.device()), totals);
-    Tensor indices = ops::searchsorted(cdf, uniform, false, false,
+    Tensor indices = ops::searchsorted(cdf, uniform, false, true,
                                        std::nullopt, std::nullopt);
     return ops::clamp(indices, Scalar(0), Scalar(cols - 1));
   }
@@ -205,10 +354,90 @@ Tensor multinomial_kernel(const Tensor& self, int64_t num_samples,
   return indices;
 }
 
+// kthvalue: ascending GPU sort + native run-start binary search so equal values
+// and NaNs return the smallest original index with exact tie-breaking.
+std::tuple<Tensor, Tensor> kthvalue_kernel(const Tensor& self, int64_t k,
+                                           int64_t dim, bool keepdim) {
+  if (!self.device().is_mps()) {
+    TP_THROW(RuntimeError, "kthvalue: tensor must be on the MPS device");
+  }
+  const int64_t nd = self.dim();
+  if (nd == 0) {
+    if (dim != 0 && dim != -1) {
+      TP_THROW(IndexError,
+               "Dimension out of range for scalar kthvalue input: ", dim);
+    }
+    if (k != 1) {
+      TP_THROW(RuntimeError,
+               "kthvalue(): selected number k out of range for dim 0");
+    }
+    Tensor values = self.clone();
+    Tensor indices = Tensor::zeros({}, DType::Int64, self.device());
+    return {values, indices};
+  }
+  dim = wrap_dim(dim, nd);
+  const int64_t d_size = self.size(dim);
+  if (k < 1 || k > d_size) {
+    TP_THROW(RuntimeError,
+             "kthvalue(): selected number k out of range for dim ", dim);
+  }
+  std::vector<int64_t> out_shape =
+      static_cast<std::vector<int64_t>>(self.shape());
+  if (keepdim) {
+    out_shape[static_cast<size_t>(dim)] = 1;
+  } else {
+    out_shape.erase(out_shape.begin() + dim);
+  }
+  if (self.numel() == 0) {
+    return {Tensor::empty(out_shape, self.dtype(), self.device()),
+            Tensor::empty(out_shape, DType::Int64, self.device())};
+  }
+
+  const bool is_bool = (self.dtype() == DType::Bool);
+  Tensor work = is_bool ? self.to(DType::UInt8) : self;
+  std::tuple<Tensor, Tensor> sorted_pair =
+      ops::sort(work, dim, /*descending=*/false);
+  Tensor sorted_vals = materializeForGraph(std::get<0>(sorted_pair));
+  Tensor sorted_idx = materializeForGraph(std::get<1>(sorted_pair));
+
+  int64_t outer = 1;
+  int64_t inner = 1;
+  for (int64_t i = 0; i < dim; ++i) outer *= work.size(i);
+  for (int64_t i = dim + 1; i < nd; ++i) inner *= work.size(i);
+  const int64_t n_slices = outer * inner;
+
+  Tensor values_out = Tensor::empty(out_shape, work.dtype(), self.device());
+  Tensor indices_out = Tensor::empty(out_shape, DType::Int64, self.device());
+  const uint64_t n_slices_u = static_cast<uint64_t>(n_slices);
+  const uint64_t d_size_u = static_cast<uint64_t>(d_size);
+  const uint64_t inner_u = static_cast<uint64_t>(inner);
+  const uint64_t k_u = static_cast<uint64_t>(k);
+
+  const std::string kernel =
+      "kthvalue_from_sorted_" + scalarToMetalTypeString(work.dtype());
+  auto pso =
+      MetalShaderLibrary::getBundledLibrary().getPipelineStateForFunc(kernel);
+  MPSStream* stream = getCurrentMPSStream();
+  run_serialized(stream->queue(), ^() {
+    @autoreleasepool {
+      auto encoder = stream->commandEncoder();
+      [encoder setComputePipelineState:pso];
+      mtl_setArgs(encoder, sorted_vals, sorted_idx, values_out, indices_out,
+                  n_slices_u, d_size_u, inner_u, k_u);
+      mtl_dispatch1DJob(encoder, pso, static_cast<NSUInteger>(n_slices));
+    }
+  });
+  if (is_bool) {
+    values_out = values_out.to(DType::Bool);
+  }
+  return {values_out, indices_out};
+}
+
 TENSORPLAY_LIBRARY_IMPL(MPS, TopKSamplingKernels) {
   m.impl("topk", topk_kernel);
   m.impl("sample", sample_kernel);
   m.impl("multinomial", multinomial_kernel);
+  m.impl("kthvalue", kthvalue_kernel);
 }
 
 } // namespace mps

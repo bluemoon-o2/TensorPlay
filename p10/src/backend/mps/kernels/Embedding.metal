@@ -1,6 +1,7 @@
 #include "Embedding.h"
 #include "atomic.h"
 #include "utils.h"
+#include <metal_simdgroup>
 #include <metal_stdlib>
 
 using namespace metal;
@@ -30,7 +31,7 @@ static inline void resolve_outer_offsets(
 
 template <typename I, typename O>
 kernel void embedding_dense_backward_count(
-    constant I* indices [[buffer(0)]],
+    const device I* indices [[buffer(0)]],
     device atomic_uint* counts [[buffer(1)]],
     constant EmbeddingDenseBackwardParams<uint32_t>& params [[buffer(2)]],
     uint tid [[thread_position_in_grid]]) {
@@ -46,9 +47,9 @@ kernel void embedding_dense_backward_count(
 
 template <typename T, typename I, typename O>
 kernel void embedding_dense_backward(
-    constant T* grad [[buffer(0)]],
-    constant I* indices [[buffer(1)]],
-    constant uint* counts [[buffer(2)]],
+    const device T* grad [[buffer(0)]],
+    const device I* indices [[buffer(1)]],
+    const device uint* counts [[buffer(2)]],
     device AtomicType_t<float>* grad_weight [[buffer(3)]],
     constant EmbeddingDenseBackwardParams<uint32_t>& params [[buffer(4)]],
     uint tid [[thread_position_in_grid]]) {
@@ -86,7 +87,7 @@ kernel void embedding_dense_backward(
 #define REGISTER_EMBEDDING_DENSE_BACKWARD_COUNT(I, O, OSUFFIX)                \
   template [[host_name("embedding_dense_backward_count_" #I "_" #OSUFFIX)]]   \
   kernel void embedding_dense_backward_count<I, O>(                           \
-      constant I * indices [[buffer(0)]],                                     \
+      const device I * indices [[buffer(0)]],                                 \
       device atomic_uint * counts [[buffer(1)]],                              \
       constant EmbeddingDenseBackwardParams<uint32_t> & params [[buffer(2)]], \
       uint tid [[thread_position_in_grid]])
@@ -94,9 +95,9 @@ kernel void embedding_dense_backward(
 #define REGISTER_EMBEDDING_DENSE_BACKWARD(T, I, O, OSUFFIX)                   \
   template [[host_name("embedding_dense_backward_" #T "_" #I "_" #OSUFFIX)]]  \
   kernel void embedding_dense_backward<T, I, O>(                              \
-      constant T * grad [[buffer(0)]],                                        \
-      constant I * indices [[buffer(1)]],                                     \
-      constant uint * counts [[buffer(2)]],                                   \
+      const device T * grad [[buffer(0)]],                                    \
+      const device I * indices [[buffer(1)]],                                 \
+      const device uint * counts [[buffer(2)]],                               \
       device AtomicType_t<float> * grad_weight [[buffer(3)]],                 \
       constant EmbeddingDenseBackwardParams<uint32_t> & params [[buffer(4)]], \
       uint tid [[thread_position_in_grid]])
@@ -128,7 +129,7 @@ REGISTER_EMBEDDING_DENSE_BACKWARD(bfloat, long, ulong, 64);
 template <typename I>
 kernel void embedding_forward(
     const device uchar* weight [[buffer(0)]],
-    constant I* indices [[buffer(1)]],
+    const device I* indices [[buffer(1)]],
     device uchar* out [[buffer(2)]],
     constant uint& num_embeddings [[buffer(3)]],
     constant uint& row_bytes [[buffer(4)]],
@@ -169,7 +170,7 @@ kernel void embedding_forward(
   template [[host_name("embedding_forward_" #I)]] kernel void          \
   embedding_forward<I>(                                                \
       const device uchar * weight [[buffer(0)]],                       \
-      constant I * indices [[buffer(1)]],                              \
+      const device I * indices [[buffer(1)]],                          \
       device uchar * out [[buffer(2)]],                                \
       constant uint& num_embeddings [[buffer(3)]],                     \
       constant uint& row_bytes [[buffer(4)]],                          \
@@ -178,3 +179,206 @@ kernel void embedding_forward(
 
 REGISTER_EMBEDDING_FORWARD(int);
 REGISTER_EMBEDDING_FORWARD(long);
+
+// Fast contiguous 2D-grid embedding backward: eliminates N-D coordinate div/mod
+// loops when grad and indices are packed contiguous buffers.
+template <typename I>
+kernel void embedding_dense_backward_count_dense(
+    const device I* indices [[buffer(0)]],
+    device atomic_uint* counts [[buffer(1)]],
+    constant uint& num_indices [[buffer(2)]],
+    constant long& num_weights [[buffer(3)]],
+    constant long& padding_idx [[buffer(4)]],
+    uint tid [[thread_position_in_grid]]) {
+  if (tid >= num_indices) {
+    return;
+  }
+  long weight_idx = static_cast<long>(indices[tid]);
+  if (weight_idx == padding_idx) {
+    return;
+  }
+  if (weight_idx < 0) {
+    weight_idx += num_weights;
+  }
+  if (weight_idx >= 0 && weight_idx < num_weights) {
+    atomic_fetch_add_explicit(counts + weight_idx, 1u, memory_order_relaxed);
+  }
+}
+
+template <typename T, typename I>
+kernel void embedding_dense_backward_dense(
+    const device T* grad [[buffer(0)]],
+    const device I* indices [[buffer(1)]],
+    const device uint* counts [[buffer(2)]],
+    device AtomicType_t<float>* grad_weight [[buffer(3)]],
+    constant uint& feature_size [[buffer(4)]],
+    constant uint& num_indices [[buffer(5)]],
+    constant long& num_weights [[buffer(6)]],
+    constant long& padding_idx [[buffer(7)]],
+    constant uint& scale_by_freq [[buffer(8)]],
+    uint2 tid [[thread_position_in_grid]]) {
+  if (tid.x >= feature_size || tid.y >= num_indices) {
+    return;
+  }
+  long weight_idx = static_cast<long>(indices[tid.y]);
+  if (weight_idx == padding_idx) {
+    return;
+  }
+  if (weight_idx < 0) {
+    weight_idx += num_weights;
+  }
+  if (weight_idx < 0 || weight_idx >= num_weights) {
+    return;
+  }
+  const ulong grad_off = ulong(tid.y) * ulong(feature_size) + ulong(tid.x);
+  float grad_val = static_cast<float>(grad[grad_off]);
+  if (scale_by_freq != 0u) {
+    const uint c = counts[weight_idx];
+    if (c == 0u) {
+      return;
+    }
+    grad_val /= static_cast<float>(c);
+  }
+  AtomicType<float>::atomic_add(
+      grad_weight,
+      static_cast<long>(ulong(weight_idx) * ulong(feature_size) + ulong(tid.x)),
+      grad_val);
+}
+
+#define REGISTER_EMBEDDING_BWD_COUNT_DENSE(I)                                \
+  template [[host_name("embedding_dense_backward_count_dense_" #I)]]         \
+  kernel void embedding_dense_backward_count_dense<I>(                       \
+      const device I* indices [[buffer(0)]],                                 \
+      device atomic_uint* counts [[buffer(1)]],                              \
+      constant uint& num_indices [[buffer(2)]],                              \
+      constant long& num_weights [[buffer(3)]],                              \
+      constant long& padding_idx [[buffer(4)]],                              \
+      uint tid [[thread_position_in_grid]])
+
+#define REGISTER_EMBEDDING_BWD_DENSE(T, I)                                   \
+  template [[host_name("embedding_dense_backward_dense_" #T "_" #I)]]        \
+  kernel void embedding_dense_backward_dense<T, I>(                          \
+      const device T* grad [[buffer(0)]],                                    \
+      const device I* indices [[buffer(1)]],                                 \
+      const device uint* counts [[buffer(2)]],                               \
+      device AtomicType_t<float>* grad_weight [[buffer(3)]],                 \
+      constant uint& feature_size [[buffer(4)]],                             \
+      constant uint& num_indices [[buffer(5)]],                              \
+      constant long& num_weights [[buffer(6)]],                              \
+      constant long& padding_idx [[buffer(7)]],                              \
+      constant uint& scale_by_freq [[buffer(8)]],                            \
+      uint2 tid [[thread_position_in_grid]])
+
+REGISTER_EMBEDDING_BWD_COUNT_DENSE(int);
+REGISTER_EMBEDDING_BWD_COUNT_DENSE(long);
+REGISTER_EMBEDDING_BWD_DENSE(float, int);
+REGISTER_EMBEDDING_BWD_DENSE(float, long);
+REGISTER_EMBEDDING_BWD_DENSE(half, int);
+REGISTER_EMBEDDING_BWD_DENSE(half, long);
+REGISTER_EMBEDDING_BWD_DENSE(bfloat, int);
+REGISTER_EMBEDDING_BWD_DENSE(bfloat, long);
+
+// ---------------------------------------------------------------------------
+// Native GPU embedding_renorm_: 1 threadgroup per unique row index.
+// Computes row p-norm in FP32 via simd_sum + threadgroup reduction and scales
+// the row in place whenever norm > max_norm.
+// ---------------------------------------------------------------------------
+template <typename T, typename I>
+kernel void embedding_renorm(
+    device T* weight [[buffer(0)]],
+    const device I* unique_indices [[buffer(1)]],
+    constant float& max_norm [[buffer(2)]],
+    constant float& norm_type [[buffer(3)]],
+    constant uint& dim [[buffer(4)]],
+    constant uint& num_unique [[buffer(5)]],
+    constant long& num_weights [[buffer(6)]],
+    device long* err [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint tptg [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  if (tgid >= num_unique) {
+    return;
+  }
+  const long raw_idx = static_cast<long>(unique_indices[tgid]);
+  if (raw_idx < 0L || raw_idx >= num_weights) {
+    if (lid == 0u) {
+      err[1] = raw_idx;
+      err[2] = num_weights;
+      err[0] = 1L;
+    }
+    return;
+  }
+  const ulong row_base = static_cast<ulong>(raw_idx) * static_cast<ulong>(dim);
+  const bool is_inf_norm = isinf(norm_type) && norm_type > 0.0f;
+  const bool is_zero_norm = (norm_type == 0.0f);
+
+  float local_acc = 0.0f;
+  for (uint c = lid; c < dim; c += tptg) {
+    const float v = static_cast<float>(weight[row_base + c]);
+    const float av = fabs(v);
+    if (is_inf_norm) {
+      local_acc = max(local_acc, av);
+    } else if (is_zero_norm) {
+      local_acc += (v != 0.0f) ? 1.0f : 0.0f;
+    } else if (norm_type == 1.0f) {
+      local_acc += av;
+    } else if (norm_type == 2.0f) {
+      local_acc += v * v;
+    } else {
+      local_acc += pow(av, norm_type);
+    }
+  }
+
+  threadgroup float smem[32];
+  float sg_val = is_inf_norm ? simd_max(local_acc) : simd_sum(local_acc);
+  if (lane == 0u) {
+    smem[sg] = sg_val;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint num_sg = (tptg + 31u) >> 5u;
+  if (sg == 0u) {
+    float v = (lane < num_sg) ? smem[lane] : 0.0f;
+    float total = is_inf_norm ? simd_max(v) : simd_sum(v);
+    if (lane == 0u) {
+      float norm_val = total;
+      if (!is_inf_norm && !is_zero_norm) {
+        norm_val = (norm_type == 2.0f) ? sqrt(total)
+                 : ((norm_type == 1.0f) ? total : pow(total, 1.0f / norm_type));
+      }
+      smem[0] = (norm_val > max_norm) ? (max_norm / (norm_val + 1e-7f)) : -1.0f;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float scale = smem[0];
+  if (scale >= 0.0f) {
+    for (uint c = lid; c < dim; c += tptg) {
+      const float v = static_cast<float>(weight[row_base + c]);
+      weight[row_base + c] = static_cast<T>(v * scale);
+    }
+  }
+}
+
+#define REGISTER_EMBEDDING_RENORM(T, I)                                      \
+  template [[host_name("embedding_renorm_" #T "_" #I)]] kernel void          \
+  embedding_renorm<T, I>(                                                    \
+      device T * weight [[buffer(0)]],                                       \
+      const device I * unique_indices [[buffer(1)]],                         \
+      constant float & max_norm [[buffer(2)]],                               \
+      constant float & norm_type [[buffer(3)]],                              \
+      constant uint & dim [[buffer(4)]],                                     \
+      constant uint & num_unique [[buffer(5)]],                              \
+      constant long & num_weights [[buffer(6)]],                             \
+      device long * err [[buffer(7)]],                                       \
+      uint tgid [[threadgroup_position_in_grid]],                            \
+      uint lid [[thread_position_in_threadgroup]],                           \
+      uint tptg [[threads_per_threadgroup]],                                 \
+      uint lane [[thread_index_in_simdgroup]],                               \
+      uint sg [[simdgroup_index_in_threadgroup]]);
+
+REGISTER_EMBEDDING_RENORM(float, long);
+REGISTER_EMBEDDING_RENORM(half, long);
+REGISTER_EMBEDDING_RENORM(bfloat, long);

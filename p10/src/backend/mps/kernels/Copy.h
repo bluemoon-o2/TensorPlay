@@ -20,3 +20,34 @@ struct StridedBlockCopyParams {
   uint32_t nbytes;
   uint32_t flat;
 };
+
+// Maximum collapsed rank supported by the general strided / cast copy kernel.
+#ifdef __METAL__
+constant constexpr uint32_t kMaxCopyDims = 16;
+#else
+static constexpr uint32_t kMaxCopyDims = 16;
+#endif
+
+enum CopyDType : uint32_t {
+  kCopyFloat32 = 0,
+  kCopyFloat16 = 1,
+  kCopyBFloat16 = 2,
+  kCopyInt64 = 3,
+  kCopyInt32 = 4,
+  kCopyInt16 = 5,
+  kCopyInt8 = 6,
+  kCopyUInt8 = 7,
+  kCopyBool = 8,
+};
+
+// Parameters for strided_cast_copy (natural 8-byte alignment, 416 bytes).
+struct StridedCopyParams {
+  uint64_t base_index;
+  uint64_t dst_offset;
+  uint64_t src_offset;
+  uint32_t chunk_numel;
+  uint32_t ndim;
+  uint64_t sizes[kMaxCopyDims];
+  int64_t dst_strides[kMaxCopyDims];
+  int64_t src_strides[kMaxCopyDims];
+};
