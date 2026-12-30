@@ -700,6 +700,457 @@ gdn_chunk_scan_bwd_cuda(
   return {grad_v_new, grad_kc, grad_qs, grad_attn, grad_le, grad_kd, d_state};
 }
 
+// ---------------------------------------------------------------------------
+// 4. Fused single-token GDN decode kernels (conv1d+silu & recurrence+GatedRMSNorm)
+// ---------------------------------------------------------------------------
+namespace {
+
+__device__ __forceinline__ float gdn_load_f32_kind(const void* ptr,
+                                                   int kind,
+                                                   int64_t idx) {
+  if (kind == 0) return static_cast<const float*>(ptr)[idx];
+  if (kind == 1) return static_cast<float>(static_cast<const tensorplay::BFloat16*>(ptr)[idx]);
+  return static_cast<float>(static_cast<const tensorplay::Half*>(ptr)[idx]);
+}
+
+__device__ __forceinline__ bool gdn_read_active_flag(const void* ptr,
+                                                     int kind,
+                                                     int64_t b) {
+  if (ptr == nullptr || kind < 0) return true;
+  if (kind == 0) return static_cast<const bool*>(ptr)[b];
+  if (kind == 1) return static_cast<const int64_t*>(ptr)[b] != 0;
+  if (kind == 2) return static_cast<const int32_t*>(ptr)[b] != 0;
+  if (kind == 3) return static_cast<const float*>(ptr)[b] != 0.0f;
+  if (kind == 4) return static_cast<float>(static_cast<const tensorplay::BFloat16*>(ptr)[b]) != 0.0f;
+  return static_cast<float>(static_cast<const tensorplay::Half*>(ptr)[b]) != 0.0f;
+}
+
+inline int gdn_float_kind(DType dt, const char* name) {
+  if (dt == DType::Float32) return 0;
+  if (dt == DType::BFloat16) return 1;
+  if (dt == DType::Float16) return 2;
+  TP_THROW(RuntimeError, std::string(name) + ": expected float32/bfloat16/float16");
+}
+
+inline int gdn_mask_kind(const std::optional<Tensor>& mask_opt,
+                         Tensor& mask_holder,
+                         int64_t B,
+                         const char* name) {
+  if (!mask_opt.has_value() || !mask_opt->defined()) return -1;
+  TP_CHECK(mask_opt->device().is_cuda() && mask_opt->numel() == B,
+           std::string(name) + ": active_mask must be a CUDA tensor with B elements");
+  mask_holder = mask_opt->is_contiguous() ? *mask_opt : mask_opt->contiguous();
+  const DType dt = mask_holder.dtype();
+  if (dt == DType::Bool) return 0;
+  if (dt == DType::Int64) return 1;
+  if (dt == DType::Int32) return 2;
+  if (dt == DType::Float32) return 3;
+  if (dt == DType::BFloat16) return 4;
+  if (dt == DType::Float16) return 5;
+  TP_THROW(RuntimeError, std::string(name) + ": unsupported active_mask dtype");
+}
+
+template <typename T>
+__global__ void __launch_bounds__(256)
+gdn_conv1d_silu_step_kernel(T* __restrict__ conv_state,
+                            const T* __restrict__ x,
+                            const void* __restrict__ weight,
+                            int w_kind,
+                            const void* __restrict__ bias,
+                            int b_kind,
+                            const void* __restrict__ active_mask,
+                            int mask_kind,
+                            T* __restrict__ out,
+                            int64_t B,
+                            int64_t C,
+                            int K) {
+  const int64_t total = B * C;
+  const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  const int km1 = K - 1;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total; idx += stride) {
+    const int64_t b = idx / C;
+    const int64_t c = idx - b * C;
+    const bool active = gdn_read_active_flag(active_mask, mask_kind, b);
+    const float x_val = active ? static_cast<float>(x[idx]) : 0.0f;
+
+    T* st = conv_state + idx * km1;
+    const int64_t w_base = c * K;
+    float acc = (bias != nullptr) ? gdn_load_f32_kind(bias, b_kind, c) : 0.0f;
+    float hist[8];
+    for (int j = 0; j < km1; ++j) {
+      hist[j] = static_cast<float>(st[j]);
+      acc = fmaf(hist[j], gdn_load_f32_kind(weight, w_kind, w_base + j), acc);
+    }
+    acc = fmaf(x_val, gdn_load_f32_kind(weight, w_kind, w_base + km1), acc);
+
+    // SiLU activation
+    const float silu_v = acc / (1.0f + expf(-acc));
+    out[idx] = T(silu_v);
+
+    // In-place shift of conv_state only for active batch rows
+    if (active && km1 > 0) {
+      for (int j = 0; j < km1 - 1; ++j) {
+        st[j] = T(hist[j + 1]);
+      }
+      st[km1 - 1] = T(x_val);
+    }
+  }
+}
+
+template <typename T>
+__global__ void __launch_bounds__(512)
+gdn_decode_step_kernel(const T* __restrict__ q,
+                       const T* __restrict__ k,
+                       const T* __restrict__ v,
+                       const void* __restrict__ a_ptr,
+                       int a_kind,
+                       const void* __restrict__ b_ptr,
+                       int b_kind,
+                       const void* __restrict__ A_log_ptr,
+                       int A_log_kind,
+                       const void* __restrict__ dt_bias_ptr,
+                       int dt_bias_kind,
+                       float* __restrict__ state,
+                       const void* __restrict__ norm_w_ptr,
+                       int norm_w_kind,
+                       const T* __restrict__ z,
+                       const void* __restrict__ active_mask,
+                       int mask_kind,
+                       T* __restrict__ out,
+                       int64_t H_k,
+                       int64_t H_v,
+                       int64_t key_repeat,
+                       int64_t D_k,
+                       int64_t D_v,
+                       float scale,
+                       float eps,
+                       bool output_gate_sigmoid) {
+  const int64_t bh = static_cast<int64_t>(blockIdx.x);
+  const int64_t b = bh / H_v;
+  const int64_t hv = bh - b * H_v;
+  const int64_t hk = hv / key_repeat;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int tx = tid & 127;  // column j in [0, 127]
+  const int ty = tid >> 7;   // row-quarter 0..3 (32 rows per thread -> zero register spill!)
+
+  const bool active = gdn_read_active_flag(active_mask, mask_kind, b);
+
+  __shared__ float sq[128];
+  __shared__ float sk[128];
+  __shared__ float s_mem[4][128];
+  __shared__ float s_out[4][128];
+  __shared__ float s_red[128];
+
+  // 1. Load and L2-normalize q & k for head hk (zero repeat_interleave)
+  const int64_t qk_base = (b * H_k + hk) * D_k;
+  float qv = 0.0f;
+  float kv = 0.0f;
+  if (ty == 0) {
+    if (tx < D_k) {
+      qv = static_cast<float>(q[qk_base + tx]);
+      kv = static_cast<float>(k[qk_base + tx]);
+    }
+    s_red[tx] = qv * qv;
+  }
+  __syncthreads();
+  for (int off = 64; off > 0; off >>= 1) {
+    if (ty == 0 && tx < off) {
+      s_red[tx] += s_red[tx + off];
+    }
+    __syncthreads();
+  }
+  if (ty == 0) {
+    const float q_inv = rsqrtf(s_red[0] + 1e-6f) * scale;
+    sq[tx] = (tx < D_k) ? (qv * q_inv) : 0.0f;
+  }
+  __syncthreads();
+  if (ty == 0) {
+    s_red[tx] = kv * kv;
+  }
+  __syncthreads();
+  for (int off = 64; off > 0; off >>= 1) {
+    if (ty == 0 && tx < off) {
+      s_red[tx] += s_red[tx + off];
+    }
+    __syncthreads();
+  }
+  if (ty == 0) {
+    const float k_inv = active ? rsqrtf(s_red[0] + 1e-6f) : 0.0f;
+    sk[tx] = (tx < D_k) ? (kv * k_inv) : 0.0f;
+  }
+  __syncthreads();
+
+  // 2. Scalar decay & beta for (b, hv)
+  const float a_val = gdn_load_f32_kind(a_ptr, a_kind, bh) +
+                      gdn_load_f32_kind(dt_bias_ptr, dt_bias_kind, hv);
+  const float sp = (a_val > 20.0f) ? a_val : log1pf(expf(a_val));
+  const float log_decay =
+      active ? (-expf(gdn_load_f32_kind(A_log_ptr, A_log_kind, hv)) * sp)
+             : 0.0f;
+  const float decay = expf(log_decay);
+  const float b_val = gdn_load_f32_kind(b_ptr, b_kind, bh);
+  const float beta = active ? (1.0f / (1.0f + expf(-b_val))) : 0.0f;
+
+  // 3. Single-pass 32-reg/thread fully-unrolled in-place state update (ZERO spill, 1R+1W!)
+  float* st_ptr = state + bh * (D_k * D_v);
+  float s_reg[32];
+  float mem_part = 0.0f;
+  const int row_base = ty * 32;
+  if (tx < D_v) {
+#pragma unroll
+    for (int r = 0; r < 32; ++r) {
+      const int row = row_base + r;
+      if (row < D_k) {
+        const float sv = st_ptr[row * D_v + tx] * decay;
+        s_reg[r] = sv;
+        mem_part = fmaf(sk[row], sv, mem_part);
+      }
+    }
+  }
+  if (tx < D_v) {
+    s_mem[ty][tx] = mem_part;
+  }
+  __syncthreads();
+
+  const int64_t vz_base = bh * D_v;
+  if (ty == 0 && tx < D_v) {
+    const float mem = s_mem[0][tx] + s_mem[1][tx] + s_mem[2][tx] + s_mem[3][tx];
+    const float vv = active ? static_cast<float>(v[vz_base + tx]) : 0.0f;
+    s_mem[0][tx] = (vv - mem) * beta;
+  }
+  __syncthreads();
+
+  const float delta_j = (tx < D_v) ? s_mem[0][tx] : 0.0f;
+  float out_part = 0.0f;
+  if (tx < D_v) {
+#pragma unroll
+    for (int r = 0; r < 32; ++r) {
+      const int row = row_base + r;
+      if (row < D_k) {
+        const float sv = fmaf(sk[row], delta_j, s_reg[r]);
+        st_ptr[row * D_v + tx] = sv;
+        out_part = fmaf(sq[row], sv, out_part);
+      }
+    }
+  }
+  if (tx < D_v) {
+    s_out[ty][tx] = out_part;
+  }
+  __syncthreads();
+
+  // 4. Fused GatedRMSNorm in shared memory -> write final BF16/FP16/FP32 output
+  float out_val = 0.0f;
+  if (ty == 0) {
+    if (tx < D_v) {
+      out_val = s_out[0][tx] + s_out[1][tx] + s_out[2][tx] + s_out[3][tx];
+    }
+    s_red[tx] = out_val * out_val;
+  }
+  __syncthreads();
+  for (int off = 64; off > 0; off >>= 1) {
+    if (ty == 0 && tx < off) {
+      s_red[tx] += s_red[tx + off];
+    }
+    __syncthreads();
+  }
+  if (ty == 0 && tx < D_v) {
+    const float rstd = rsqrtf(s_red[0] / static_cast<float>(D_v) + eps);
+    const float nw = gdn_load_f32_kind(norm_w_ptr, norm_w_kind, tx);
+    const float zv = static_cast<float>(z[vz_base + tx]);
+    const float sig = 1.0f / (1.0f + expf(-zv));
+    const float z_act = output_gate_sigmoid ? sig : (zv * sig);
+    out[vz_base + tx] = T(out_val * rstd * nw * z_act);
+  }
+}
+
+}  // namespace
+
+Tensor gdn_conv1d_silu_step_cuda(
+    Tensor& conv_state,
+    const Tensor& x,
+    const Tensor& weight,
+    const std::optional<Tensor>& bias,
+    const std::optional<Tensor>& active_mask) {
+  GdnNoGradGuard no_grad;
+  TP_CHECK(conv_state.device().is_cuda() && conv_state.is_contiguous() &&
+               conv_state.dim() == 3,
+           "gdn_conv1d_silu_step_cuda: conv_state must be contiguous 3D CUDA [B, C, K-1]");
+  const int64_t B = conv_state.size(0);
+  const int64_t C = conv_state.size(1);
+  const int64_t km1 = conv_state.size(2);
+  const int64_t K = km1 + 1;
+  TP_CHECK(K >= 1 && K <= 8,
+           "gdn_conv1d_silu_step_cuda: kernel size K must be in [1, 8]");
+  const DType dt = conv_state.dtype();
+  TP_CHECK(dt == DType::BFloat16 || dt == DType::Float16 || dt == DType::Float32,
+           "gdn_conv1d_silu_step_cuda: expected bf16/fp16/fp32 conv_state");
+  TP_CHECK(x.device() == conv_state.device() && x.dtype() == dt && x.numel() == B * C,
+           "gdn_conv1d_silu_step_cuda: x must match device/dtype and have B*C elements");
+  OptionalCUDAGuard device_guard(conv_state.device());
+
+  Tensor xc = x.is_contiguous() ? x : x.contiguous();
+  Tensor wc = weight.is_contiguous() ? weight : weight.contiguous();
+  TP_CHECK(wc.device() == conv_state.device() && wc.numel() == C * K,
+           "gdn_conv1d_silu_step_cuda: weight must have C*K elements");
+  const int w_kind = gdn_float_kind(wc.dtype(), "gdn_conv1d_silu_step_cuda weight");
+
+  Tensor bc;
+  const void* b_ptr = nullptr;
+  int b_kind = 0;
+  if (bias.has_value() && bias->defined()) {
+    TP_CHECK(bias->device() == conv_state.device() && bias->numel() == C,
+             "gdn_conv1d_silu_step_cuda: bias must have C elements");
+    bc = bias->is_contiguous() ? *bias : bias->contiguous();
+    b_ptr = bc.data_ptr();
+    b_kind = gdn_float_kind(bc.dtype(), "gdn_conv1d_silu_step_cuda bias");
+  }
+
+  Tensor mask_holder;
+  const int mask_kind =
+      gdn_mask_kind(active_mask, mask_holder, B, "gdn_conv1d_silu_step_cuda");
+  const void* mask_ptr = (mask_kind >= 0) ? mask_holder.data_ptr() : nullptr;
+
+  Tensor out = Tensor::empty({B, 1, C}, dt, conv_state.device());
+  const int64_t total = B * C;
+  if (total == 0) return out;
+  const int blocks =
+      static_cast<int>(std::min<int64_t>((total + 255) / 256, 65535));
+  const cudaStream_t stream = getCurrentCUDAStream().stream();
+
+  if (dt == DType::BFloat16) {
+    gdn_conv1d_silu_step_kernel<tensorplay::BFloat16>
+        <<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+            conv_state.data_ptr<tensorplay::BFloat16>(),
+            xc.data_ptr<tensorplay::BFloat16>(), wc.data_ptr(), w_kind, b_ptr,
+            b_kind, mask_ptr, mask_kind, out.data_ptr<tensorplay::BFloat16>(),
+            B, C, static_cast<int>(K));
+  } else if (dt == DType::Float16) {
+    gdn_conv1d_silu_step_kernel<tensorplay::Half>
+        <<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+            conv_state.data_ptr<tensorplay::Half>(),
+            xc.data_ptr<tensorplay::Half>(), wc.data_ptr(), w_kind, b_ptr,
+            b_kind, mask_ptr, mask_kind, out.data_ptr<tensorplay::Half>(), B, C,
+            static_cast<int>(K));
+  } else {
+    gdn_conv1d_silu_step_kernel<float>
+        <<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+            conv_state.data_ptr<float>(), xc.data_ptr<float>(), wc.data_ptr(),
+            w_kind, b_ptr, b_kind, mask_ptr, mask_kind, out.data_ptr<float>(),
+            B, C, static_cast<int>(K));
+  }
+  TP_GDN_CUDA_CHECK(cudaGetLastError());
+  return out;
+}
+
+Tensor gdn_decode_step_cuda(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    const Tensor& a,
+    const Tensor& b,
+    const Tensor& A_log,
+    const Tensor& dt_bias,
+    Tensor& state,
+    const Tensor& norm_weight,
+    const Tensor& z,
+    const std::optional<Tensor>& active_mask,
+    double scale,
+    double eps,
+    bool output_gate_sigmoid) {
+  GdnNoGradGuard no_grad;
+  TP_CHECK(state.device().is_cuda() && state.is_contiguous() &&
+               state.dtype() == DType::Float32 && state.dim() == 4,
+           "gdn_decode_step_cuda: state must be contiguous 4D CUDA float32 [B, Hv, Dk, Dv]");
+  const int64_t B = state.size(0);
+  const int64_t H_v = state.size(1);
+  const int64_t D_k = state.size(2);
+  const int64_t D_v = state.size(3);
+  TP_CHECK(D_k > 0 && D_k <= 128 && D_v > 0 && D_v <= 128,
+           "gdn_decode_step_cuda: D_k and D_v must be in [1, 128]");
+  TP_CHECK(q.dim() == 3 && k.dim() == 3 && v.dim() == 3 && z.dim() == 3,
+           "gdn_decode_step_cuda: q/k [B, Hk, Dk], v/z [B, Hv, Dv] must be 3D");
+  const int64_t H_k = q.size(1);
+  TP_CHECK(q.size(0) == B && q.size(2) == D_k && k.size(0) == B &&
+               k.size(1) == H_k && k.size(2) == D_k && v.size(0) == B &&
+               v.size(1) == H_v && v.size(2) == D_v && z.size(0) == B &&
+               z.size(1) == H_v && z.size(2) == D_v && H_k > 0 && H_v % H_k == 0,
+           "gdn_decode_step_cuda: input shape mismatch");
+  const DType dt = z.dtype();
+  TP_CHECK((dt == DType::BFloat16 || dt == DType::Float16 || dt == DType::Float32) &&
+               q.dtype() == dt && k.dtype() == dt && v.dtype() == dt,
+           "gdn_decode_step_cuda: q, k, v, z must share bf16/fp16/fp32 dtype");
+  OptionalCUDAGuard device_guard(state.device());
+
+  Tensor qc = q.is_contiguous() ? q : q.contiguous();
+  Tensor kc = k.is_contiguous() ? k : k.contiguous();
+  Tensor vc = v.is_contiguous() ? v : v.contiguous();
+  Tensor zc = z.is_contiguous() ? z : z.contiguous();
+  Tensor ac = a.is_contiguous() ? a : a.contiguous();
+  Tensor bc = b.is_contiguous() ? b : b.contiguous();
+  Tensor A_c = A_log.is_contiguous() ? A_log : A_log.contiguous();
+  Tensor dtb_c = dt_bias.is_contiguous() ? dt_bias : dt_bias.contiguous();
+  Tensor nw_c = norm_weight.is_contiguous() ? norm_weight : norm_weight.contiguous();
+
+  TP_CHECK(ac.numel() == B * H_v && bc.numel() == B * H_v &&
+               A_c.numel() == H_v && dtb_c.numel() == H_v && nw_c.numel() == D_v,
+           "gdn_decode_step_cuda: parameter element count mismatch");
+
+  const int a_kind = gdn_float_kind(ac.dtype(), "gdn_decode_step_cuda a");
+  const int b_kind = gdn_float_kind(bc.dtype(), "gdn_decode_step_cuda b");
+  const int A_kind = gdn_float_kind(A_c.dtype(), "gdn_decode_step_cuda A_log");
+  const int dtb_kind = gdn_float_kind(dtb_c.dtype(), "gdn_decode_step_cuda dt_bias");
+  const int nw_kind = gdn_float_kind(nw_c.dtype(), "gdn_decode_step_cuda norm_weight");
+
+  Tensor mask_holder;
+  const int mask_kind =
+      gdn_mask_kind(active_mask, mask_holder, B, "gdn_decode_step_cuda");
+  const void* mask_ptr = (mask_kind >= 0) ? mask_holder.data_ptr() : nullptr;
+
+  Tensor out = Tensor::empty({B, 1, H_v, D_v}, dt, state.device());
+  const int64_t total_heads = B * H_v;
+  if (total_heads == 0) return out;
+  const int64_t key_repeat = H_v / H_k;
+  const cudaStream_t stream = getCurrentCUDAStream().stream();
+
+  if (dt == DType::BFloat16) {
+    gdn_decode_step_kernel<tensorplay::BFloat16>
+        <<<static_cast<unsigned>(total_heads), 512, 0, stream>>>(
+            qc.data_ptr<tensorplay::BFloat16>(),
+            kc.data_ptr<tensorplay::BFloat16>(),
+            vc.data_ptr<tensorplay::BFloat16>(), ac.data_ptr(), a_kind,
+            bc.data_ptr(), b_kind, A_c.data_ptr(), A_kind, dtb_c.data_ptr(),
+            dtb_kind, state.data_ptr<float>(), nw_c.data_ptr(), nw_kind,
+            zc.data_ptr<tensorplay::BFloat16>(), mask_ptr, mask_kind,
+            out.data_ptr<tensorplay::BFloat16>(), H_k, H_v, key_repeat, D_k,
+            D_v, static_cast<float>(scale), static_cast<float>(eps),
+            output_gate_sigmoid);
+  } else if (dt == DType::Float16) {
+    gdn_decode_step_kernel<tensorplay::Half>
+        <<<static_cast<unsigned>(total_heads), 512, 0, stream>>>(
+            qc.data_ptr<tensorplay::Half>(), kc.data_ptr<tensorplay::Half>(),
+            vc.data_ptr<tensorplay::Half>(), ac.data_ptr(), a_kind,
+            bc.data_ptr(), b_kind, A_c.data_ptr(), A_kind, dtb_c.data_ptr(),
+            dtb_kind, state.data_ptr<float>(), nw_c.data_ptr(), nw_kind,
+            zc.data_ptr<tensorplay::Half>(), mask_ptr, mask_kind,
+            out.data_ptr<tensorplay::Half>(), H_k, H_v, key_repeat, D_k, D_v,
+            static_cast<float>(scale), static_cast<float>(eps),
+            output_gate_sigmoid);
+  } else {
+    gdn_decode_step_kernel<float>
+        <<<static_cast<unsigned>(total_heads), 512, 0, stream>>>(
+            qc.data_ptr<float>(), kc.data_ptr<float>(), vc.data_ptr<float>(),
+            ac.data_ptr(), a_kind, bc.data_ptr(), b_kind, A_c.data_ptr(),
+            A_kind, dtb_c.data_ptr(), dtb_kind, state.data_ptr<float>(),
+            nw_c.data_ptr(), nw_kind, zc.data_ptr<float>(), mask_ptr, mask_kind,
+            out.data_ptr<float>(), H_k, H_v, key_repeat, D_k, D_v,
+            static_cast<float>(scale), static_cast<float>(eps),
+            output_gate_sigmoid);
+  }
+  TP_GDN_CUDA_CHECK(cudaGetLastError());
+  return out;
+}
+
 TENSORPLAY_LIBRARY_IMPL(CUDA, GatedDeltaKernels) {
   m.impl("_gdn_chunk_decay", gdn_chunk_decay_fwd_cuda);
   m.impl("_gdn_chunk_decay_backward", gdn_chunk_decay_bwd_cuda);

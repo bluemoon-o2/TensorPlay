@@ -10,7 +10,7 @@ delta rule functional operators:
   the sequence into fixed-size chunks and fold each chunk's updates into a
   unit lower-triangular system inverted once per chunk, dispatching directly
   to native ``p10``/``tpx`` Dispatcher operators (``_gdn_chunk_decay``,
-  ``_gdn_unit_lower_tri_inv``, ``_gdn_chunk_scan``) on CUDA/DCU with exact
+  ``_gdn_unit_lower_tri_inv``, ``_gdn_chunk_scan``) on CUDA/DCU/MPS with exact
   portable tensor math on CPU and other devices.
 * :func:`chunk_kimi_delta_rule` and :func:`recurrent_kimi_delta_rule` implement
   the per-channel decay variant.
@@ -18,6 +18,7 @@ delta rule functional operators:
 
 from __future__ import annotations
 
+import struct
 from typing import Optional
 
 import tensorplay
@@ -38,7 +39,7 @@ def l2norm(x: Tensor, dim: int = -1, eps: float = 1e-6) -> Tensor:
     return x * tensorplay.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
 
 
-def _has_cuda_gdn_ops() -> bool:
+def _has_native_gdn_ops() -> bool:
     c_mod = getattr(tensorplay, "_C", None)
     return (
         c_mod is not None
@@ -46,6 +47,28 @@ def _has_cuda_gdn_ops() -> bool:
         and hasattr(c_mod, "_gdn_unit_lower_tri_inv")
         and hasattr(c_mod, "_gdn_chunk_scan")
     )
+
+
+_has_cuda_gdn_ops = _has_native_gdn_ops
+
+_MPS_GDN_DTYPES: dict[object, str] = {
+    tensorplay.float32: "float",
+    tensorplay.float16: "half",
+    tensorplay.bfloat16: "bfloat",
+}
+_MPS_GDN_FLOAT_KIND: dict[object, int] = {
+    tensorplay.float32: 0,
+    tensorplay.float16: 1,
+    tensorplay.bfloat16: 2,
+}
+_MPS_GDN_MASK_KIND: dict[object, int] = {
+    tensorplay.bool: 1,
+    tensorplay.int32: 2,
+    tensorplay.int64: 3,
+    tensorplay.float32: 4,
+    tensorplay.float16: 5,
+    tensorplay.bfloat16: 6,
+}
 
 
 def _invert_unit_lower_triangular_py(strict_lower: Tensor) -> Tensor:
@@ -86,10 +109,10 @@ def _lower_recurrence(lower: Tensor) -> Tensor:
     """Invert ``(I + tril(lower, -1))`` (i.e. ``(I - tril(-lower, -1))``)."""
     neg_lower = -lower.tril(-1)
     if (
-        neg_lower.device.type == "cuda"
+        neg_lower.device.type in ("cuda", "mps")
         and neg_lower.dtype == tensorplay.float32
         and neg_lower.shape[-1] <= 64
-        and _has_cuda_gdn_ops()
+        and _has_native_gdn_ops()
     ):
         return tensorplay.ops.tp._gdn_unit_lower_tri_inv(neg_lower)
     return _invert_unit_lower_triangular_py(neg_lower)
@@ -146,9 +169,9 @@ def chunk_gated_delta_rule_fast(
     chunks = total // chunk_size
 
     use_native = (
-        q.device.type == "cuda"
+        q.device.type in ("cuda", "mps")
         and chunk_size <= 64
-        and _has_cuda_gdn_ops()
+        and _has_native_gdn_ops()
     )
     mat_dtype = (
         orig_dtype
@@ -517,3 +540,239 @@ def chunk_kimi_delta_rule(
     )
     output = output[:, :, :seq_len].transpose(1, 2).to(initial_dtype)
     return output, state if output_final_state else None
+
+
+def gdn_conv1d_silu_step(
+    conv_state: Tensor,
+    x: Tensor,
+    weight: Tensor,
+    bias: Optional[Tensor] = None,
+    active_mask: Optional[Tensor] = None,
+) -> Tensor:
+    """Fused in-place single-token causal depthwise Conv1d + SiLU decode step.
+
+    Updates ``conv_state`` (``[B, C, K-1]``) in place for active batch rows and
+    returns ``conv_out`` (``[B, 1, C]``) in ``x.dtype``. On CUDA/DCU/MPS,
+    dispatches to a single graph-capture-safe fused kernel with zero temporary
+    allocations.
+    """
+    if (
+        conv_state.device.type in ("cuda", "mps")
+        and conv_state.is_contiguous()
+        and conv_state.dim() == 3
+        and 1 <= conv_state.size(2) + 1 <= 8
+        and conv_state.dtype in (tensorplay.bfloat16, tensorplay.float16, tensorplay.float32)
+    ):
+        if hasattr(tensorplay._C, "_gdn_conv1d_silu_step"):
+            return tensorplay._C._gdn_conv1d_silu_step(
+                conv_state, x, weight, bias, active_mask
+            )
+        if conv_state.device.type == "mps":
+            mps_c = getattr(tensorplay._C, "_mps", None)
+            has_fn = getattr(mps_c, "has_shader_function", None) if mps_c is not None else None
+            launch_fn = getattr(mps_c, "launch_compiled_shader", None) if mps_c is not None else None
+            dt_str = _MPS_GDN_DTYPES.get(conv_state.dtype)
+            kname = f"gdn_conv1d_silu_step_{dt_str}" if dt_str else ""
+            if callable(has_fn) and callable(launch_fn) and kname and has_fn(kname):
+                b, c, km1 = (int(v) for v in conv_state.shape)
+                k_sz = km1 + 1
+                out = tensorplay.empty((b, 1, c), dtype=conv_state.dtype, device=conv_state.device)
+                total = b * c
+                if total > 0:
+                    xc = x if x.is_contiguous() else x.contiguous()
+                    wc = weight if weight.is_contiguous() else weight.contiguous()
+                    w_kind = _MPS_GDN_FLOAT_KIND[wc.dtype]
+                    if bias is not None:
+                        bc = bias if bias.is_contiguous() else bias.contiguous()
+                        has_bias = 1
+                        b_kind = _MPS_GDN_FLOAT_KIND[bc.dtype]
+                    else:
+                        bc = xc
+                        has_bias = 0
+                        b_kind = 0
+                    if active_mask is not None:
+                        mc = active_mask if active_mask.is_contiguous() else active_mask.contiguous()
+                        mask_kind = _MPS_GDN_MASK_KIND[mc.dtype]
+                    else:
+                        mc = xc
+                        mask_kind = 0
+                    params = struct.pack("<8I", b, c, k_sz, w_kind, has_bias, b_kind, mask_kind, 0)
+                    launch_fn(
+                        kname,
+                        [conv_state, xc, wc, bc, mc, out],
+                        [params],
+                        (total, 1, 1),
+                        (0, 0, 0),
+                        False,
+                        -1,
+                    )
+                return out
+
+    # Exact reference fallback (CPU / non-contiguous / K > 8)
+    b, c, km1 = conv_state.shape
+    x_2d = x.reshape(b, c)
+    if active_mask is not None:
+        act = active_mask.reshape(b, 1).to(tensorplay.bool)
+        x_eff = tensorplay.where(act, x_2d, tensorplay.zeros_like(x_2d))
+    else:
+        act = None
+        x_eff = x_2d
+    combined = tensorplay.cat((conv_state, x_eff.unsqueeze(-1)), dim=-1)
+    w = weight.reshape(c, km1 + 1).float().unsqueeze(0)
+    dot = (combined.float() * w).sum(dim=-1)
+    if bias is not None:
+        dot = dot + bias.float().unsqueeze(0)
+    out = F.silu(dot).to(x.dtype).unsqueeze(1)
+    if km1 > 0:
+        shifted = combined[:, :, 1:]
+        if act is not None:
+            conv_state.copy_(tensorplay.where(act.unsqueeze(-1), shifted, conv_state))
+        else:
+            conv_state.copy_(shifted)
+    return out
+
+
+def gdn_decode_step(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    a: Tensor,
+    b: Tensor,
+    A_log: Tensor,
+    dt_bias: Tensor,
+    state: Tensor,
+    norm_weight: Tensor,
+    z: Tensor,
+    active_mask: Optional[Tensor] = None,
+    *,
+    scale: Optional[float] = None,
+    eps: float = 1e-6,
+    output_gate_sigmoid: bool = False,
+) -> Tensor:
+    """Fused single-token GatedDeltaNet decode step + in-place FP32 state update + GatedRMSNorm.
+
+    Replaces ~28 Python/CUDA launches and 6 full-state HBM passes with 1 single
+    wave64/CUDAGraph-safe kernel (1 read + 1 write of ``state``).
+    """
+    dk = int(q.shape[-1])
+    dv = int(v.shape[-1])
+    eff_scale = float(dk**-0.5 if scale is None else scale)
+    if (
+        state.device.type in ("cuda", "mps")
+        and state.is_contiguous()
+        and state.dtype == tensorplay.float32
+        and dk <= 128
+        and dv <= 128
+        and z.dtype in (tensorplay.bfloat16, tensorplay.float16, tensorplay.float32)
+        and q.dtype == z.dtype
+        and k.dtype == z.dtype
+        and v.dtype == z.dtype
+    ):
+        if hasattr(tensorplay._C, "_gdn_decode_step"):
+            return tensorplay._C._gdn_decode_step(
+                q,
+                k,
+                v,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                state,
+                norm_weight,
+                z,
+                active_mask,
+                eff_scale,
+                float(eps),
+                bool(output_gate_sigmoid),
+            )
+        if state.device.type == "mps":
+            mps_c = getattr(tensorplay._C, "_mps", None)
+            has_fn = getattr(mps_c, "has_shader_function", None) if mps_c is not None else None
+            launch_fn = getattr(mps_c, "launch_compiled_shader", None) if mps_c is not None else None
+            dt_str = _MPS_GDN_DTYPES.get(z.dtype)
+            kname = f"gdn_decode_step_{dt_str}" if dt_str else ""
+            if callable(has_fn) and callable(launch_fn) and kname and has_fn(kname):
+                bsz = int(state.shape[0])
+                h_v = int(state.shape[1])
+                h_k = int(q.shape[1])
+                out = tensorplay.empty((bsz, h_v, dv), dtype=z.dtype, device=state.device)
+                total_bh = bsz * h_v
+                if total_bh > 0:
+                    qc = q if q.is_contiguous() else q.contiguous()
+                    kc = k if k.is_contiguous() else k.contiguous()
+                    vc = v if v.is_contiguous() else v.contiguous()
+                    ac = a if a.is_contiguous() else a.contiguous()
+                    bc = b if b.is_contiguous() else b.contiguous()
+                    a_log_c = A_log if A_log.is_contiguous() else A_log.contiguous()
+                    dtb_c = dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()
+                    nw_c = norm_weight if norm_weight.is_contiguous() else norm_weight.contiguous()
+                    zc = z if z.is_contiguous() else z.contiguous()
+                    if active_mask is not None:
+                        mc = active_mask if active_mask.is_contiguous() else active_mask.contiguous()
+                        mask_kind = _MPS_GDN_MASK_KIND[mc.dtype]
+                    else:
+                        mc = qc
+                        mask_kind = 0
+                    params = struct.pack(
+                        "<12I2f",
+                        h_k,
+                        h_v,
+                        h_v // h_k,
+                        dk,
+                        dv,
+                        _MPS_GDN_FLOAT_KIND[ac.dtype],
+                        _MPS_GDN_FLOAT_KIND[bc.dtype],
+                        _MPS_GDN_FLOAT_KIND[a_log_c.dtype],
+                        _MPS_GDN_FLOAT_KIND[dtb_c.dtype],
+                        _MPS_GDN_FLOAT_KIND[nw_c.dtype],
+                        mask_kind,
+                        1 if output_gate_sigmoid else 0,
+                        eff_scale,
+                        float(eps),
+                    )
+                    launch_fn(
+                        kname,
+                        [qc, kc, vc, ac, bc, a_log_c, dtb_c, state, nw_c, zc, mc, out],
+                        [params],
+                        (total_bh, 1, 1),
+                        (512, 1, 1),
+                        True,
+                        -1,
+                    )
+                return out
+
+    # Exact reference fallback
+    batch, h_k, _ = q.shape
+    h_v = int(v.shape[1])
+    qf = q.float()
+    kf = k.float()
+    vf = v.float()
+    qf = qf * tensorplay.rsqrt(qf.square().sum(dim=-1, keepdim=True) + 1e-6)
+    kf = kf * tensorplay.rsqrt(kf.square().sum(dim=-1, keepdim=True) + 1e-6)
+    if active_mask is not None:
+        act_f = active_mask.reshape(batch, 1, 1).to(tensorplay.bool).float()
+        kf = kf * act_f
+        vf = vf * act_f
+    log_decay = -tensorplay.exp(A_log.float()).reshape(1, -1) * F.softplus(
+        a.float() + dt_bias.float().reshape(1, -1)
+    )
+    beta = tensorplay.sigmoid(b.float())
+    if active_mask is not None:
+        act_2 = active_mask.reshape(batch, 1).to(tensorplay.bool).float()
+        log_decay = log_decay * act_2
+        beta = beta * act_2
+    rep = h_v // h_k
+    if rep > 1:
+        qf = qf.repeat_interleave(rep, dim=1)
+        kf = kf.repeat_interleave(rep, dim=1)
+    decay = tensorplay.exp(log_decay)
+    st = state * decay[:, :, None, None]
+    mem = tensorplay.matmul(kf.unsqueeze(-2), st).squeeze(-2)
+    delta = (vf - mem) * beta.unsqueeze(-1)
+    st = st + kf.unsqueeze(-1) * delta.unsqueeze(-2)
+    state.copy_(st)
+    out = tensorplay.matmul((qf * eff_scale).unsqueeze(-2), st).squeeze(-2)
+    nf = F.rms_norm(out.unsqueeze(1), (dv,), norm_weight.float(), eps)
+    zf = z.unsqueeze(1).float()
+    z_act = tensorplay.sigmoid(zf) if output_gate_sigmoid else F.silu(zf)
+    return (nf * z_act).to(z.dtype)

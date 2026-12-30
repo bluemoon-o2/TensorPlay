@@ -54,5 +54,83 @@ gdn_chunk_scan_bwd_cuda(
     const Tensor& states_hist,
     const Tensor& v_new_all);
 
+P10_API Tensor gdn_conv1d_silu_step_cuda(
+    Tensor& conv_state,
+    const Tensor& x,
+    const Tensor& weight,
+    const std::optional<Tensor>& bias,
+    const std::optional<Tensor>& active_mask);
+
+P10_API Tensor gdn_decode_step_cuda(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    const Tensor& a,
+    const Tensor& b,
+    const Tensor& A_log,
+    const Tensor& dt_bias,
+    Tensor& state,
+    const Tensor& norm_weight,
+    const Tensor& z,
+    const std::optional<Tensor>& active_mask,
+    double scale,
+    double eps,
+    bool output_gate_sigmoid);
+
+P10_API Tensor sdpa_decode_gqa_cuda(
+    const Tensor& query,
+    const Tensor& key,
+    const Tensor& value,
+    const std::optional<Tensor>& attn_mask,
+    std::optional<double> scale_opt);
+
+P10_API void kv_cache_update_cuda(
+    Tensor& k_cache,
+    Tensor& v_cache,
+    const Tensor& k_new,
+    const Tensor& v_new,
+    const Tensor& cache_pos);
+
 }  // namespace cuda
+
+namespace mps {
+
+P10_API Tensor gdn_conv1d_silu_step_mps(
+    Tensor& conv_state,
+    const Tensor& x,
+    const Tensor& weight,
+    const std::optional<Tensor>& bias,
+    const std::optional<Tensor>& active_mask);
+
+P10_API Tensor gdn_decode_step_mps(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    const Tensor& a,
+    const Tensor& b,
+    const Tensor& A_log,
+    const Tensor& dt_bias,
+    Tensor& state,
+    const Tensor& norm_weight,
+    const Tensor& z,
+    const std::optional<Tensor>& active_mask,
+    double scale,
+    double eps,
+    bool output_gate_sigmoid);
+
+P10_API void kv_cache_update_mps(
+    Tensor& k_cache,
+    Tensor& v_cache,
+    const Tensor& k_new,
+    const Tensor& v_new,
+    const Tensor& cache_pos);
+
+P10_API std::tuple<Tensor, Tensor> fused_rope_neox_qk_mps(
+    const Tensor& query,
+    const Tensor& key,
+    const Tensor& cos,
+    const Tensor& sin,
+    bool negate_sin = false);
+
+}  // namespace mps
 }  // namespace tensorplay
