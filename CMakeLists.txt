@@ -1990,9 +1990,10 @@ set(TP_DISTRIBUTED_SOURCES
     src/distributed/store/PrefixStore.cpp
     src/distributed/store/Store.cpp
     src/distributed/store/TCPStore.cpp
+    src/distributed/hetero/ProcessGroupHetero.cpp
 )
 set(TP_DISTRIBUTED_LINK p10 pybind11::pybind11)
-set(TP_DISTRIBUTED_DEFINES)
+set(TP_DISTRIBUTED_DEFINES TP_USE_HETERO=1)
 set(TP_DISTRIBUTED_INCLUDES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/distributed"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/distributed/autograd"

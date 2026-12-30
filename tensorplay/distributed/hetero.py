@@ -1,24 +1,21 @@
-"""Heterogeneous cross-accelerator collective bridge (``"hetero"`` backend).
+"""Next-generation Layer-0 heterogeneous distributed runtime (``"hetero"`` backend).
 
-Provides a device-agnostic collective communication layer so ranks running on
-different accelerator families (for example, CUDA + CPU, CUDA + Ascend NPU,
-CUDA + MUSA, MetaX + Hygon DCU) can join one process group and run standard
-``tensorplay.distributed`` collectives without device-type mismatch failures.
-
-Architecture:
+Wafer-thin Python surface delegating directly to the native C++ Layer-0
+``ProcessGroupHetero`` engine (zero Python staging or copy-back loops):
+    - **Native Layer-0 engine** (:class:`NativeHeteroTransport`, priority ``10``):
+      executes CPU and Apple Silicon MPS unified-memory collectives zero-copy,
+      runs persistent multi-slot pinned-host 3-stage async chunked pipelining
+      outside the Python GIL for discrete accelerators (CUDA / NPU / MUSA / DCU
+      / ROCm), provides vectorized adaptive wire compression (``INT8_BLOCK`` and
+      ``FP8_E4M3`` with automatic 16 KiB link-bandwidth probing), native
+      disaggregated KV-cache transfer (:func:`kv_send` / :func:`kv_recv`),
+      non-blocking elastic liveness (:func:`check_hetero_health`), and runtime
+      zero-link-dependency IB/RoCEv2/UCX RDMA capability probing
+      (:func:`probe_rdma_ucx_capabilities`).
     - **Pluggable transport plane** (:class:`HeteroTransport` +
-      :func:`register_hetero_transport`): external zero-copy RDMA / IPC / UCX /
-      C2C plugins can register higher-priority transports without modifying
-      core ``tensorplay.distributed``.
-    - **Built-in universal transport** (:class:`GlooHostStagedTransport`):
-      stages non-CPU device tensors through contiguous host buffers (using
-      Layer 0 :func:`tensorplay.ops.mega.pinned_host_alloc` when available),
-      executes the cross-rank collective over ``ProcessGroupGloo``, and copies
-      results back to each rank's original device upon completion.
-    - **Cluster device topology discovery & telemetry**
-      (:func:`get_hetero_stats`): each rank advertises its active device family
-      through the rendezvous store so callers can inspect whether a group spans
-      heterogeneous hardware and track staged bytes.
+      :func:`register_hetero_transport` + cross-rank transport intersection):
+      allows external custom interconnects to register higher-priority
+      transports cleanly without modifying core ``tensorplay.distributed``.
 """
 
 from __future__ import annotations
@@ -35,18 +32,42 @@ from . import distributed_core as _dc
 from ._store import PrefixStore
 
 __all__ = [
-    "GlooHostStagedTransport",
-    "TBHeteroTransport",
+    "NativeHeteroTransport",
     "HeteroTransport",
     "HeteroTransportStats",
     "HeterogeneousProcessGroup",
+    "check_hetero_health",
     "create_hetero_process_group",
     "get_hetero_stats",
+    "is_hetero_available",
+    "kv_recv",
+    "kv_send",
     "list_hetero_transports",
+    "probe_rdma_ucx_capabilities",
     "register_hetero_backend",
     "register_hetero_transport",
+    "set_hetero_wire_compress",
     "unregister_hetero_transport",
 ]
+
+
+def is_hetero_available() -> bool:
+    """Return ``True`` when the native C++ ``ProcessGroupHetero`` engine is built."""
+    return hasattr(_C, "ProcessGroupHetero")
+
+
+def probe_rdma_ucx_capabilities() -> dict[str, Any]:
+    """Probe Linux IB/RoCEv2, UCX, and macOS TB5 RDMA runtime capabilities."""
+    fn = getattr(_C, "probe_rdma_ucx_capabilities", None)
+    if callable(fn):
+        return dict(fn())
+    return {
+        "available": False,
+        "ibverbs_loaded": False,
+        "ucx_loaded": False,
+        "active_provider": "none",
+        "devices": [],
+    }
 
 
 class HeteroTransport(Protocol):
@@ -153,37 +174,65 @@ class HeteroTransport(Protocol):
 
 @dataclass
 class HeteroTransportStats:
-    """Runtime telemetry for a :class:`HeterogeneousProcessGroup`."""
+    """Cluster-level metadata merged with native C++ ``HeteroNativeStats``."""
 
     transport: str
     rank: int
     world_size: int
     local_device: str
     rank_devices: dict[int, str]
-    collectives: int = 0
-    bytes_staged_d2h: int = 0
-    bytes_staged_h2d: int = 0
-    pinned_staging_hits: int = 0
     wire_transport: str = ""
 
     @property
     def is_heterogeneous_cluster(self) -> bool:
         return len(set(self.rank_devices.values())) > 1
 
-    def as_dict(self) -> dict[str, Any]:
-        return {
+    def as_dict(self, native: Any = None) -> dict[str, Any]:
+        out: dict[str, Any] = {
             "transport": self.transport,
             "wire_transport": self.wire_transport,
+            "active_transport": self.wire_transport,
+            "active_codec": "off",
+            "link_rtt_ms": 0.0,
+            "link_bw_mbps": 0.0,
             "rank": self.rank,
             "world_size": self.world_size,
             "local_device": self.local_device,
             "rank_devices": dict(self.rank_devices),
             "is_heterogeneous_cluster": self.is_heterogeneous_cluster,
-            "collectives": self.collectives,
-            "bytes_staged_d2h": self.bytes_staged_d2h,
-            "bytes_staged_h2d": self.bytes_staged_h2d,
-            "pinned_staging_hits": self.pinned_staging_hits,
+            "collectives": 0,
+            "pipeline_chunks": 0,
+            "bytes_staged_d2h": 0,
+            "bytes_staged_h2d": 0,
+            "pinned_staging_hits": 0,
+            "bytes_wire_raw": 0,
+            "bytes_wire_compressed": 0,
+            "kv_transfers": 0,
+            "rdma_ucx_available": False,
+            "rdma_devices": [],
         }
+        if native is not None:
+            active_tr = str(native.active_transport)
+            out.update(
+                {
+                    "wire_transport": active_tr,
+                    "active_transport": active_tr,
+                    "active_codec": str(native.active_codec),
+                    "link_rtt_ms": float(native.link_rtt_ms),
+                    "link_bw_mbps": float(native.link_bw_mbps),
+                    "collectives": int(native.collectives),
+                    "pipeline_chunks": int(native.pipeline_chunks),
+                    "bytes_staged_d2h": int(native.bytes_staged_d2h),
+                    "bytes_staged_h2d": int(native.bytes_staged_h2d),
+                    "pinned_staging_hits": int(native.pinned_staging_hits),
+                    "bytes_wire_raw": int(native.bytes_wire_raw),
+                    "bytes_wire_compressed": int(native.bytes_wire_compressed),
+                    "kv_transfers": int(native.kv_transfers),
+                    "rdma_ucx_available": bool(native.rdma_ucx_available),
+                    "rdma_devices": list(native.rdma_devices),
+                }
+            )
+        return out
 
 
 _TransportFactory = Callable[[_dc.ProcessGroup, Any, int, int], Any]
@@ -200,8 +249,9 @@ def register_hetero_transport(
     """Register a pluggable transport factory for the ``"hetero"`` backend.
 
     Higher ``priority`` transports are tried before lower ones (the built-in
-    Gloo host-staged transport runs at priority ``0``).  The environment
-    variable ``TP_HETERO_TRANSPORT=<name>`` forces a specific transport.
+    native C++ ``ProcessGroupHetero`` transport runs at priority ``10``).
+    The environment variable ``TP_HETERO_TRANSPORT=<name>`` selects a specific
+    registered transport.
     """
     normalized = str(name).strip().lower()
     if not normalized:
@@ -228,197 +278,21 @@ def list_hetero_transports() -> list[str]:
     return [name for name, _ in items]
 
 
-def _tensor_nbytes(tensor: tp.Tensor) -> int:
-    try:
-        return int(tensor.numel()) * int(tensor.element_size())
-    except Exception:
-        return 0
-
-
-def _alloc_host_stage(
-    shape: Sequence[int],
-    dtype: tp.dtype,
-    *,
-    use_pinned: bool,
-) -> tuple[tp.Tensor, bool]:
-    """Allocate a contiguous host staging buffer, preferring pinned memory."""
-    if use_pinned:
-        try:
-            from tensorplay.ops import mega as _mega
-
-            if _mega.is_pinned_host_supported():
-                buf = _mega.pinned_host_alloc(tuple(shape), dtype)
-                return buf, True
-        except Exception:
-            pass
-    return tp.empty(tuple(shape), dtype=dtype, device="cpu"), False
-
-
-def _stage_to_host(
-    tensor: tp.Tensor,
-    stats: HeteroTransportStats,
-    *,
-    copy_data: bool,
-    use_pinned: bool,
-    direct_device_types: frozenset[str] = frozenset({"cpu"}),
-) -> tuple[tp.Tensor, Optional[Callable[[], None]]]:
-    """Return a transport-ready contiguous tensor and optional writeback."""
-    if tensor.device.type in direct_device_types:
-        if tensor.is_contiguous():
-            return tensor, None
-        contig = tensor.contiguous()
-
-        def _copy_back_direct() -> None:
-            tensor.copy_(contig)
-
-        return contig, _copy_back_direct
-
-    host_buf, pinned = _alloc_host_stage(
-        tensor.shape, tensor.dtype, use_pinned=use_pinned
+def _parse_codec_option(value: Any) -> Any:
+    if isinstance(value, _C.HeteroWireCodec):
+        return value
+    norm = str(value or "auto").strip().lower()
+    if norm in ("off", "none", "0", "false"):
+        return _C.HeteroWireCodec.NONE
+    if norm in ("int8", "int8_block", "1"):
+        return _C.HeteroWireCodec.INT8_BLOCK
+    if norm in ("fp8", "fp8_e4m3", "e4m3", "2"):
+        return _C.HeteroWireCodec.FP8_E4M3
+    if norm in ("auto", "3"):
+        return _C.HeteroWireCodec.AUTO
+    raise ValueError(
+        f"Unsupported hetero wire codec {value!r} (expected off|int8|fp8|auto)"
     )
-    if pinned:
-        stats.pinned_staging_hits += 1
-    nbytes = _tensor_nbytes(tensor)
-    if copy_data and nbytes > 0:
-        host_buf.copy_(tensor.contiguous() if not tensor.is_contiguous() else tensor)
-        stats.bytes_staged_d2h += nbytes
-
-    def _copy_back_device() -> None:
-        if nbytes > 0:
-            tensor.copy_(host_buf)
-            stats.bytes_staged_h2d += nbytes
-
-    return host_buf, _copy_back_device
-
-
-class _StagedWork:
-    """Wrap an underlying transport work object and run host->device writebacks."""
-
-    def __init__(
-        self,
-        inner_work: Any,
-        writebacks: Sequence[Optional[Callable[[], None]]],
-        keepalive: Sequence[Any] = (),
-    ) -> None:
-        self._inner = inner_work
-        self._writebacks = [cb for cb in writebacks if cb is not None]
-        self._keepalive = list(keepalive)
-        self._applied = False
-
-    def _apply_writebacks(self) -> None:
-        if self._applied:
-            return
-        self._applied = True
-        for cb in self._writebacks:
-            cb()
-
-    def is_completed(self) -> bool:
-        done = bool(self._inner.is_completed())
-        if done:
-            self._apply_writebacks()
-        return done
-
-    def wait(self, timeout_ms: int = -1) -> bool:
-        completed = bool(self._inner.wait(timeout_ms))
-        if completed:
-            self._apply_writebacks()
-        return completed
-
-    def source_rank(self) -> int:
-        fn = getattr(self._inner, "source_rank", None)
-        return int(fn()) if callable(fn) else -1
-
-    def abort(self) -> None:
-        fn = getattr(self._inner, "abort", None)
-        if callable(fn):
-            fn()
-
-
-class GlooHostStagedTransport:
-    """Built-in heterogeneous transport backed by C++ ``ProcessGroupGloo``."""
-
-    name = "gloo_host_staged"
-    direct_device_types = frozenset({"cpu"})
-
-    def __init__(
-        self,
-        pg: _dc.ProcessGroup,
-        store: Any,
-        rank: int,
-        world_size: int,
-    ) -> None:
-        if not _dc.is_gloo_available():
-            raise RuntimeError(
-                "GlooHostStagedTransport requires ProcessGroupGloo to be built"
-            )
-        opts = _C.GlooOptions()
-        opts.timeout_ms = int(pg._timeout_s * 1000)
-        opts.add_device(_dc._default_gloo_device())
-        prefixed = PrefixStore(f"tp_hetero_gloo/{pg.group_name}", store)
-        self._gloo = _C.ProcessGroupGloo(
-            store=prefixed,
-            rank=rank,
-            size=world_size,
-            options=opts,
-        )
-
-    def __getattr__(self, item: str) -> Any:
-        return getattr(self._gloo, item)
-
-    def destroy(self) -> None:
-        self._gloo = None
-
-
-class TBHeteroTransport:
-    """Cross-OS heterogeneous transport backed by C++ ``ProcessGroupTB``.
-
-    Connects Linux/macOS and x86_64/arm64 hosts over POSIX TCP (and Thunderbolt
-    5 RDMA between Apple Silicon peers). Apple Silicon ``mps`` tensors run
-    directly in unified memory without a CPU staging copy, while discrete
-    accelerators (e.g. CUDA) stage through pinned host buffers.
-    """
-
-    name = "tb"
-    direct_device_types = frozenset({"cpu", "mps"})
-
-    def __init__(
-        self,
-        pg: _dc.ProcessGroup,
-        store: Any,
-        rank: int,
-        world_size: int,
-    ) -> None:
-        if not _dc.is_tb_available():
-            raise RuntimeError(
-                "TBHeteroTransport requires ProcessGroupTB to be built"
-            )
-        opts = _C.TBOptions()
-        opts.timeout_ms = max(1, int(pg._timeout_s * 1000))
-        opts.group_name = f"tp_hetero_tb/{pg.group_name}"
-        transport_env = os.environ.get("TP_TB_TRANSPORT", "").strip().lower()
-        if transport_env in ("auto", "rdma", "tcp"):
-            opts.transport = transport_env
-        addr_env = os.environ.get("TP_TB_ADDR", "").strip()
-        if addr_env:
-            opts.interface_addr = addr_env
-        prefixed = PrefixStore(f"tp_hetero_tb/{pg.group_name}", store)
-        self._tb = _C.ProcessGroupTB(
-            store=prefixed,
-            rank=rank,
-            size=world_size,
-            options=opts,
-        )
-
-    def __getattr__(self, item: str) -> Any:
-        return getattr(self._tb, item)
-
-    def destroy(self) -> None:
-        tb = self._tb
-        self._tb = None
-        if tb is not None:
-            destroy = getattr(tb, "destroy", None)
-            if callable(destroy):
-                destroy()
 
 
 def _detect_local_device_tag() -> str:
@@ -427,8 +301,67 @@ def _detect_local_device_tag() -> str:
         return env_override.lower()
     try:
         return str(_dc._active_device_type()).lower()
-    except Exception:
+    except (AttributeError, RuntimeError):
         return "cpu"
+
+
+class NativeHeteroTransport:
+    """Primary built-in Layer-0 transport backed directly by C++ ``ProcessGroupHetero``."""
+
+    name = "native"
+    direct_device_types = frozenset(
+        {"cpu", "cuda", "mps", "npu", "musa", "dcu", "rocm"}
+    )
+
+    def __init__(
+        self,
+        pg: _dc.ProcessGroup,
+        store: Any,
+        rank: int,
+        world_size: int,
+    ) -> None:
+        if not is_hetero_available():
+            raise RuntimeError(
+                "NativeHeteroTransport requires C++ ProcessGroupHetero to be built"
+            )
+        opts = _C.HeteroOptions()
+        opts.timeout_ms = max(1, int(pg._timeout_s * 1000))
+        opts.group_name = f"tp_hetero_native/{pg.group_name}"
+        opts.local_device = _detect_local_device_tag()
+        transport_env = os.environ.get("TP_TB_TRANSPORT", "").strip().lower()
+        if transport_env in ("auto", "rdma", "tcp"):
+            opts.transport = transport_env
+        addr_env = os.environ.get("TP_TB_ADDR", "").strip()
+        if addr_env:
+            opts.interface_addr = addr_env
+        chunk_env = os.environ.get("TP_HETERO_CHUNK_BYTES", "").strip()
+        if chunk_env:
+            opts.chunk_bytes = int(chunk_env)
+        codec_env = os.environ.get("TP_HETERO_WIRE_COMPRESS", "").strip()
+        if codec_env:
+            opts.wire_codec = _parse_codec_option(codec_env)
+        ar_comp_env = os.environ.get("TP_HETERO_COMPRESS_ALLREDUCE", "").strip().lower()
+        if ar_comp_env in ("1", "true", "yes", "on"):
+            opts.compress_allreduce = True
+        if os.environ.get("TP_HETERO_PINNED", "1") == "0":
+            opts.use_pinned_staging = False
+
+        prefixed = PrefixStore(f"tp_hetero_native/{pg.group_name}", store)
+        self._native = _C.ProcessGroupHetero(
+            store=prefixed,
+            rank=rank,
+            size=world_size,
+            options=opts,
+        )
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._native, item)
+
+    def destroy(self) -> None:
+        native = self._native
+        self._native = None
+        if native is not None:
+            native.destroy()
 
 
 def _exchange_rank_devices(
@@ -441,15 +374,12 @@ def _exchange_rank_devices(
 ) -> dict[int, str]:
     """Advertise each rank's device family via the rendezvous store."""
     prefix = f"tp_hetero_meta/{group_name}/dev/"
-    try:
-        store.set(f"{prefix}{rank}", local_device)
-        devices: dict[int, str] = {}
-        for r in range(world_size):
-            raw = store.get(f"{prefix}{r}", timeout=timeout_s)
-            devices[r] = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
-        return devices
-    except Exception:
-        return {rank: local_device}
+    store.set(f"{prefix}{rank}", local_device)
+    devices: dict[int, str] = {}
+    for r in range(world_size):
+        raw = store.get(f"{prefix}{r}", timeout=timeout_s)
+        devices[r] = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+    return devices
 
 
 def _negotiate_common_transports(
@@ -460,26 +390,18 @@ def _negotiate_common_transports(
     local_names: Sequence[str],
     timeout_s: float,
 ) -> list[str]:
-    """Intersect locally registered transports across all ranks via the store.
-
-    Guarantees that cross-OS clusters (e.g. Linux with ``[gloo_host_staged, tb]``
-    and macOS with ``[tb]``) deterministically agree on the highest-priority
-    transport available on every rank.
-    """
+    """Intersect locally registered transports across all ranks via the store."""
     prefix = f"tp_hetero_meta/{group_name}/transports/"
-    try:
-        store.set(f"{prefix}{rank}", ",".join(local_names))
-        common = set(local_names)
-        for r in range(world_size):
-            raw = store.get(f"{prefix}{r}", timeout=timeout_s)
-            decoded = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
-            peer_set = {
-                tok.strip().lower() for tok in decoded.split(",") if tok.strip()
-            }
-            common &= peer_set
-        return [name for name in local_names if name in common]
-    except Exception:
-        return list(local_names)
+    store.set(f"{prefix}{rank}", ",".join(local_names))
+    common = set(local_names)
+    for r in range(world_size):
+        raw = store.get(f"{prefix}{r}", timeout=timeout_s)
+        decoded = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        peer_set = {
+            tok.strip().lower() for tok in decoded.split(",") if tok.strip()
+        }
+        common &= peer_set
+    return [name for name in local_names if name in common]
 
 
 def _select_transport(
@@ -527,7 +449,7 @@ def _select_transport(
     for name, factory in candidates:
         try:
             return factory(pg, store, rank, world_size)
-        except Exception as exc:
+        except RuntimeError as exc:
             errors.append(f"{name}: {exc}")
     raise RuntimeError(
         "No heterogeneous collective transport could be initialized: "
@@ -536,7 +458,7 @@ def _select_transport(
 
 
 class HeterogeneousProcessGroup:
-    """Cross-accelerator collective provider compatible with ``distributed_core``."""
+    """Wafer-thin process group delegating directly to C++ ``ProcessGroupHetero``."""
 
     def __init__(self, pg: _dc.ProcessGroup) -> None:
         store = _dc._current_store()
@@ -552,10 +474,6 @@ class HeterogeneousProcessGroup:
             timeout_s=pg._timeout_s,
         )
         self._transport = _select_transport(pg, store, rank, world_size)
-        self._direct_devices = frozenset(
-            getattr(self._transport, "direct_device_types", ("cpu",))
-        )
-        self._use_pinned = os.environ.get("TP_HETERO_PINNED", "1") != "0"
         self._rank = rank
         self._world_size = world_size
         active_fn = getattr(self._transport, "active_transport", None)
@@ -573,82 +491,87 @@ class HeterogeneousProcessGroup:
             rank_devices=rank_devices,
         )
 
-    def _stage_inout(
-        self, tensors: Sequence[tp.Tensor]
-    ) -> tuple[list[tp.Tensor], list[Optional[Callable[[], None]]]]:
-        staged: list[tp.Tensor] = []
-        writebacks: list[Optional[Callable[[], None]]] = []
-        for t in tensors:
-            buf, wb = _stage_to_host(
-                t,
-                self.stats,
-                copy_data=True,
-                use_pinned=self._use_pinned,
-                direct_device_types=self._direct_devices,
-            )
-            staged.append(buf)
-            writebacks.append(wb)
-        return staged, writebacks
+    def stats_dict(self) -> dict[str, Any]:
+        native_fn = getattr(self._transport, "stats", None)
+        native_stats = native_fn() if callable(native_fn) else None
+        return self.stats.as_dict(native=native_stats)
 
-    def _stage_in(self, tensors: Sequence[tp.Tensor]) -> list[tp.Tensor]:
-        staged: list[tp.Tensor] = []
-        for t in tensors:
-            buf, _ = _stage_to_host(
-                t,
-                self.stats,
-                copy_data=True,
-                use_pinned=self._use_pinned,
-                direct_device_types=self._direct_devices,
-            )
-            staged.append(buf)
-        return staged
+    def set_timeout(self, timeout_ms: int) -> None:
+        setter = getattr(self._transport, "set_timeout", None)
+        if callable(setter):
+            setter(int(timeout_ms))
 
-    def _stage_out(
-        self, tensors: Sequence[tp.Tensor]
-    ) -> tuple[list[tp.Tensor], list[Optional[Callable[[], None]]]]:
-        staged: list[tp.Tensor] = []
-        writebacks: list[Optional[Callable[[], None]]] = []
-        for t in tensors:
-            buf, wb = _stage_to_host(
-                t,
-                self.stats,
-                copy_data=False,
-                use_pinned=self._use_pinned,
-                direct_device_types=self._direct_devices,
+    def set_wire_codec(self, codec: Any) -> str:
+        setter = getattr(self._transport, "set_wire_codec", None)
+        if not callable(setter):
+            raise RuntimeError(
+                f"Hetero transport '{self.stats.transport}' does not support wire compression"
             )
-            staged.append(buf)
-            writebacks.append(wb)
-        return staged, writebacks
+        setter(codec)
+        getter = getattr(self._transport, "active_codec", None)
+        return str(getter()) if callable(getter) else str(codec)
 
-    def allreduce(self, tensors: List[tp.Tensor], op: int, timeout_ms: int = 0):
-        self.stats.collectives += 1
-        staged, writebacks = self._stage_inout(tensors)
-        work = self._transport.allreduce(staged, op, timeout_ms)
-        return _StagedWork(work, writebacks, keepalive=staged)
+    def kv_send(
+        self,
+        k_cache: tp.Tensor,
+        v_cache: tp.Tensor,
+        dst: int,
+        tag: int = 0,
+        codec: Any = "auto",
+    ):
+        fn = getattr(self._transport, "kv_send", None)
+        if not callable(fn):
+            raise RuntimeError(
+                f"Hetero transport '{self.stats.transport}' does not support native kv_send"
+            )
+        return fn(k_cache, v_cache, int(dst), int(tag), codec)
+
+    def kv_recv(
+        self,
+        k_cache: tp.Tensor,
+        v_cache: tp.Tensor,
+        src: int,
+        tag: int = 0,
+    ):
+        fn = getattr(self._transport, "kv_recv", None)
+        if not callable(fn):
+            raise RuntimeError(
+                f"Hetero transport '{self.stats.transport}' does not support native kv_recv"
+            )
+        return fn(k_cache, v_cache, int(src), int(tag))
+
+    def check_health(self, timeout_ms: int = 5000) -> bool:
+        fn = getattr(self._transport, "check_health", None)
+        if callable(fn):
+            return bool(fn(int(timeout_ms)))
+        self._transport.barrier(int(timeout_ms)).wait()
+        return True
+
+    def peer_liveness(self, timeout_ms: int = 5000) -> dict[int, dict[str, Any]]:
+        fn = getattr(self._transport, "peer_liveness", None)
+        if callable(fn):
+            return dict(fn(int(timeout_ms)))
+        return {
+            r: {"alive": True, "device": dev, "rtt_ms": 0.0}
+            for r, dev in self.stats.rank_devices.items()
+        }
+
+    def allreduce(self, tensors: List[tp.Tensor], op: int, timeout_ms: int = -1):
+        return self._transport.allreduce(tensors, op, timeout_ms)
 
     def allreduce_coalesced(
-        self, tensors: List[tp.Tensor], op: int, timeout_ms: int = 0
+        self, tensors: List[tp.Tensor], op: int, timeout_ms: int = -1
     ):
-        self.stats.collectives += 1
-        staged, writebacks = self._stage_inout(tensors)
-        work = self._transport.allreduce_coalesced(staged, op, timeout_ms)
-        return _StagedWork(work, writebacks, keepalive=staged)
+        return self._transport.allreduce_coalesced(tensors, op, timeout_ms)
 
     def broadcast(
         self,
         tensors: List[tp.Tensor],
         root: int,
         root_tensor: int = 0,
-        timeout_ms: int = 0,
+        timeout_ms: int = -1,
     ):
-        self.stats.collectives += 1
-        if self._rank == root:
-            staged = self._stage_in(tensors)
-            writebacks: list[Optional[Callable[[], None]]] = []
-        else:
-            staged, writebacks = self._stage_out(tensors)
-        work = self._transport.broadcast(staged, root, root_tensor, timeout_ms)
-        return _StagedWork(work, writebacks, keepalive=staged)
+        return self._transport.broadcast(tensors, root, root_tensor, timeout_ms)
 
     def reduce(
         self,
@@ -656,185 +579,126 @@ class HeterogeneousProcessGroup:
         root: int,
         op: int,
         root_tensor: int = 0,
-        timeout_ms: int = 0,
+        timeout_ms: int = -1,
     ):
-        self.stats.collectives += 1
-        staged, writebacks = self._stage_inout(tensors)
-        if self._rank != root:
-            writebacks = []
-        work = self._transport.reduce(staged, root, op, root_tensor, timeout_ms)
-        return _StagedWork(work, writebacks, keepalive=staged)
+        return self._transport.reduce(tensors, root, op, root_tensor, timeout_ms)
 
     def allgather(
         self,
         output_tensors: List[List[tp.Tensor]],
         input_tensors: List[tp.Tensor],
-        timeout_ms: int = 0,
+        timeout_ms: int = -1,
     ):
-        self.stats.collectives += 1
-        staged_in = self._stage_in(input_tensors)
-        staged_outs: list[list[tp.Tensor]] = []
-        writebacks: list[Optional[Callable[[], None]]] = []
-        for group_out in output_tensors:
-            bufs, wbs = self._stage_out(group_out)
-            staged_outs.append(bufs)
-            writebacks.extend(wbs)
-        work = self._transport.allgather(staged_outs, staged_in, timeout_ms)
-        return _StagedWork(work, writebacks, keepalive=(staged_in, staged_outs))
+        return self._transport.allgather(output_tensors, input_tensors, timeout_ms)
 
     def allgather_coalesced(
         self,
         output_lists: List[List[tp.Tensor]],
         input_tensors: List[tp.Tensor],
-        timeout_ms: int = 0,
+        timeout_ms: int = -1,
     ):
-        self.stats.collectives += 1
-        staged_in = self._stage_in(input_tensors)
-        staged_outs: list[list[tp.Tensor]] = []
-        writebacks: list[Optional[Callable[[], None]]] = []
-        for rank_outs in output_lists:
-            bufs, wbs = self._stage_out(rank_outs)
-            staged_outs.append(bufs)
-            writebacks.extend(wbs)
-        work = self._transport.allgather_coalesced(
-            staged_outs, staged_in, timeout_ms
+        return self._transport.allgather_coalesced(
+            output_lists, input_tensors, timeout_ms
         )
-        return _StagedWork(work, writebacks, keepalive=(staged_in, staged_outs))
 
     def all_gather_single(
-        self, output: tp.Tensor, input_tensor: tp.Tensor, timeout_ms: int = 0
+        self, output: tp.Tensor, input_tensor: tp.Tensor, timeout_ms: int = -1
     ):
-        self.stats.collectives += 1
-        staged_in, _ = _stage_to_host(
-            input_tensor,
-            self.stats,
-            copy_data=True,
-            use_pinned=self._use_pinned,
-            direct_device_types=self._direct_devices,
+        return self._transport.all_gather_single(output, input_tensor, timeout_ms)
+
+    def all_gather_into_tensor(
+        self, output: tp.Tensor, input_tensor: tp.Tensor, timeout_ms: int = -1
+    ):
+        return self._transport.all_gather_into_tensor(
+            output, input_tensor, timeout_ms
         )
-        staged_out, wb = _stage_to_host(
-            output,
-            self.stats,
-            copy_data=False,
-            use_pinned=self._use_pinned,
-            direct_device_types=self._direct_devices,
-        )
-        work = self._transport.all_gather_single(staged_out, staged_in, timeout_ms)
-        return _StagedWork(work, [wb], keepalive=(staged_in, staged_out))
 
     def all_gather_single_coalesced(
         self,
         outputs: List[tp.Tensor],
         inputs: List[tp.Tensor],
-        timeout_ms: int = 0,
+        timeout_ms: int = -1,
     ):
-        self.stats.collectives += 1
-        staged_in = self._stage_in(inputs)
-        staged_out, writebacks = self._stage_out(outputs)
-        work = self._transport.all_gather_single_coalesced(
-            staged_out, staged_in, timeout_ms
+        return self._transport.all_gather_single_coalesced(
+            outputs, inputs, timeout_ms
         )
-        return _StagedWork(work, writebacks, keepalive=(staged_in, staged_out))
 
     def reduce_scatter(
         self,
         outputs: List[tp.Tensor],
         input_lists: List[List[tp.Tensor]],
         op: int,
-        timeout_ms: int = 0,
+        timeout_ms: int = -1,
     ):
-        self.stats.collectives += 1
-        staged_out, writebacks = self._stage_out(outputs)
-        staged_ins = [self._stage_in(lst) for lst in input_lists]
-        work = self._transport.reduce_scatter(
-            staged_out, staged_ins, op, timeout_ms
-        )
-        return _StagedWork(work, writebacks, keepalive=(staged_out, staged_ins))
+        return self._transport.reduce_scatter(outputs, input_lists, op, timeout_ms)
 
     def reduce_scatter_single(
         self,
         output: tp.Tensor,
         input_tensor: tp.Tensor,
         op: int,
-        timeout_ms: int = 0,
+        timeout_ms: int = -1,
     ):
-        self.stats.collectives += 1
-        staged_in, _ = _stage_to_host(
-            input_tensor,
-            self.stats,
-            copy_data=True,
-            use_pinned=self._use_pinned,
-            direct_device_types=self._direct_devices,
+        return self._transport.reduce_scatter_single(
+            output, input_tensor, op, timeout_ms
         )
-        staged_out, wb = _stage_to_host(
-            output,
-            self.stats,
-            copy_data=False,
-            use_pinned=self._use_pinned,
-            direct_device_types=self._direct_devices,
+
+    def reduce_scatter_tensor(
+        self,
+        output: tp.Tensor,
+        input_tensor: tp.Tensor,
+        op: int,
+        timeout_ms: int = -1,
+    ):
+        return self._transport.reduce_scatter_tensor(
+            output, input_tensor, op, timeout_ms
         )
-        work = self._transport.reduce_scatter_single(
-            staged_out, staged_in, op, timeout_ms
-        )
-        return _StagedWork(work, [wb], keepalive=(staged_in, staged_out))
 
     def reduce_scatter_single_coalesced(
         self,
         outputs: List[tp.Tensor],
         inputs: List[tp.Tensor],
         op: int,
-        timeout_ms: int = 0,
+        timeout_ms: int = -1,
     ):
-        self.stats.collectives += 1
-        staged_in = self._stage_in(inputs)
-        staged_out, writebacks = self._stage_out(outputs)
-        work = self._transport.reduce_scatter_single_coalesced(
-            staged_out, staged_in, op, timeout_ms
+        return self._transport.reduce_scatter_single_coalesced(
+            outputs, inputs, op, timeout_ms
         )
-        return _StagedWork(work, writebacks, keepalive=(staged_in, staged_out))
 
     def gather(
         self,
         outputs: List[List[tp.Tensor]],
         inputs: List[tp.Tensor],
         dst: int,
-        timeout_ms: int = 0,
+        timeout_ms: int = -1,
     ):
-        self.stats.collectives += 1
-        staged_in = self._stage_in(inputs)
-        staged_outs: list[list[tp.Tensor]] = []
-        writebacks: list[Optional[Callable[[], None]]] = []
-        for group_out in outputs:
-            bufs, wbs = self._stage_out(group_out)
-            staged_outs.append(bufs)
-            writebacks.extend(wbs)
-        work = self._transport.gather(staged_outs, staged_in, dst, timeout_ms)
-        return _StagedWork(work, writebacks, keepalive=(staged_in, staged_outs))
+        return self._transport.gather(outputs, inputs, dst, timeout_ms)
+
+    def gather_single(
+        self,
+        output: tp.Tensor,
+        input_tensor: tp.Tensor,
+        dst: int,
+        timeout_ms: int = -1,
+    ):
+        return self._transport.gather_single(output, input_tensor, dst, timeout_ms)
 
     def scatter(
         self,
         outputs: List[tp.Tensor],
         inputs: List[List[tp.Tensor]],
         src: int,
-        timeout_ms: int = 0,
+        timeout_ms: int = -1,
     ):
-        self.stats.collectives += 1
-        staged_out, writebacks = self._stage_out(outputs)
-        staged_ins = [self._stage_in(lst) for lst in inputs]
-        work = self._transport.scatter(staged_out, staged_ins, src, timeout_ms)
-        return _StagedWork(work, writebacks, keepalive=(staged_out, staged_ins))
+        return self._transport.scatter(outputs, inputs, src, timeout_ms)
 
     def alltoall(
         self,
         outputs: List[tp.Tensor],
         inputs: List[tp.Tensor],
-        timeout_ms: int = 0,
+        timeout_ms: int = -1,
     ):
-        self.stats.collectives += 1
-        staged_in = self._stage_in(inputs)
-        staged_out, writebacks = self._stage_out(outputs)
-        work = self._transport.alltoall(staged_out, staged_in, timeout_ms)
-        return _StagedWork(work, writebacks, keepalive=(staged_in, staged_out))
+        return self._transport.alltoall(outputs, inputs, timeout_ms)
 
     def all_to_all_single(
         self,
@@ -842,58 +706,31 @@ class HeterogeneousProcessGroup:
         input_tensor: tp.Tensor,
         output_split_sizes: List[int],
         input_split_sizes: List[int],
-        timeout_ms: int = 0,
+        timeout_ms: int = -1,
     ):
-        self.stats.collectives += 1
-        staged_in, _ = _stage_to_host(
-            input_tensor,
-            self.stats,
-            copy_data=True,
-            use_pinned=self._use_pinned,
-            direct_device_types=self._direct_devices,
-        )
-        staged_out, wb = _stage_to_host(
+        return self._transport.all_to_all_single(
             output,
-            self.stats,
-            copy_data=False,
-            use_pinned=self._use_pinned,
-            direct_device_types=self._direct_devices,
-        )
-        work = self._transport.all_to_all_single(
-            staged_out,
-            staged_in,
+            input_tensor,
             output_split_sizes,
             input_split_sizes,
             timeout_ms,
         )
-        return _StagedWork(work, [wb], keepalive=(staged_in, staged_out))
 
     def send(self, tensors: List[tp.Tensor], dst: int, tag: int = 0):
-        self.stats.collectives += 1
-        staged = self._stage_in(tensors)
-        work = self._transport.send(staged, dst, tag)
-        return _StagedWork(work, [], keepalive=staged)
+        return self._transport.send(tensors, dst, tag)
 
     def recv(self, tensors: List[tp.Tensor], src: int, tag: int = 0):
-        self.stats.collectives += 1
-        staged, writebacks = self._stage_out(tensors)
-        work = self._transport.recv(staged, src, tag)
-        return _StagedWork(work, writebacks, keepalive=staged)
+        return self._transport.recv(tensors, src, tag)
 
     def recv_anysource(self, tensors: List[tp.Tensor], tag: int = 0):
-        self.stats.collectives += 1
-        staged, writebacks = self._stage_out(tensors)
-        work = self._transport.recv_anysource(staged, tag)
-        return _StagedWork(work, writebacks, keepalive=staged)
+        return self._transport.recv_anysource(tensors, tag)
 
-    def barrier(self, timeout_ms: int = 0):
-        self.stats.collectives += 1
+    def barrier(self, timeout_ms: int = -1):
         return self._transport.barrier(timeout_ms)
 
     def monitored_barrier(
-        self, timeout_ms: int = 0, wait_all_ranks: bool = False
+        self, timeout_ms: int = -1, wait_all_ranks: bool = False
     ):
-        self.stats.collectives += 1
         return self._transport.monitored_barrier(timeout_ms, wait_all_ranks)
 
     def destroy(self) -> None:
@@ -902,36 +739,105 @@ class HeterogeneousProcessGroup:
             destroy()
 
 
-def create_hetero_process_group(pg: _dc.ProcessGroup) -> HeterogeneousProcessGroup:
-    """Factory used by ``tensorplay.distributed`` for backend ``"hetero"``."""
-    return HeterogeneousProcessGroup(pg)
-
-
-def get_hetero_stats(group=None) -> Optional[dict[str, Any]]:
-    """Return telemetry for a ``"hetero"`` process group, or ``None`` otherwise."""
+def _resolve_hetero_impl(group=None) -> Optional[HeterogeneousProcessGroup]:
     pg = _dc._resolve_group(group)
     if str(pg.backend).lower() != "hetero":
         return None
     impl = pg.device_pg
     if impl is None:
         impl = _dc._cpu_pg(pg)
+    return impl
+
+
+def create_hetero_process_group(pg: _dc.ProcessGroup) -> HeterogeneousProcessGroup:
+    """Factory used by ``tensorplay.distributed`` for backend ``"hetero"``."""
+    return HeterogeneousProcessGroup(pg)
+
+
+def get_hetero_stats(group=None) -> Optional[dict[str, Any]]:
+    """Return Layer-0 telemetry for a ``"hetero"`` process group, or ``None``."""
+    impl = _resolve_hetero_impl(group)
+    if impl is None:
+        return None
+    stats_dict = getattr(impl, "stats_dict", None)
+    if callable(stats_dict):
+        return stats_dict()
     stats = getattr(impl, "stats", None)
     return stats.as_dict() if stats is not None else None
 
 
-def register_hetero_backend() -> None:
-    """Register built-in heterogeneous transports (Gloo / TB) and ``"hetero"``."""
-    if _dc.is_gloo_available() and "gloo_host_staged" not in _TRANSPORTS:
-        register_hetero_transport(
-            "gloo_host_staged",
-            GlooHostStagedTransport,
-            priority=0,
+def set_hetero_wire_compress(codec: Any, group=None) -> str:
+    """Set adaptive wire compression codec (``"off"``, ``"int8"``, ``"fp8"``, ``"auto"``)."""
+    impl = _resolve_hetero_impl(group)
+    if impl is None:
+        raise RuntimeError(
+            "set_hetero_wire_compress requires an active 'hetero' process group"
         )
-    if _dc.is_tb_available() and "tb" not in _TRANSPORTS:
+    return impl.set_wire_codec(codec)
+
+
+def kv_send(
+    k_cache: tp.Tensor,
+    v_cache: tp.Tensor,
+    dst: int,
+    tag: int = 0,
+    codec: Any = "auto",
+    group=None,
+    async_op: bool = False,
+):
+    """Send disaggregated K/V cache tensors via Layer-0 ``ProcessGroupHetero``."""
+    pg = _dc._resolve_group(group)
+    impl = _resolve_hetero_impl(pg)
+    if impl is None:
+        raise RuntimeError("kv_send requires an active 'hetero' process group")
+    _, group_dst = _dc._canonicalize_group_rank(pg, dst, None)
+    work = impl.kv_send(k_cache, v_cache, group_dst, tag=int(tag), codec=codec)
+    if async_op:
+        return pg._retain_p2p_work(_dc._BackendWork(work))
+    work.wait()
+    return None
+
+
+def kv_recv(
+    k_cache: tp.Tensor,
+    v_cache: tp.Tensor,
+    src: int,
+    tag: int = 0,
+    group=None,
+    async_op: bool = False,
+):
+    """Receive disaggregated K/V cache tensors via Layer-0 ``ProcessGroupHetero``."""
+    pg = _dc._resolve_group(group)
+    impl = _resolve_hetero_impl(pg)
+    if impl is None:
+        raise RuntimeError("kv_recv requires an active 'hetero' process group")
+    _, group_src = _dc._canonicalize_group_rank(pg, src, None)
+    work = impl.kv_recv(k_cache, v_cache, group_src, tag=int(tag))
+    if async_op:
+        return pg._retain_p2p_work(_dc._BackendWork(work))
+    work.wait()
+    return None
+
+
+def check_hetero_health(
+    timeout_ms: int = 5000, group=None
+) -> dict[int, dict[str, Any]]:
+    """Query non-blocking per-peer elastic liveness ``{rank: {alive, device, rtt_ms}}``."""
+    impl = _resolve_hetero_impl(group)
+    if impl is None:
+        raise RuntimeError(
+            "check_hetero_health requires an active 'hetero' process group"
+        )
+    return impl.peer_liveness(timeout_ms=int(timeout_ms))
+
+
+def register_hetero_backend() -> None:
+    """Register the native Layer-0 ``ProcessGroupHetero`` transport and ``"hetero"`` backend."""
+    if is_hetero_available() and "native" not in _TRANSPORTS:
         register_hetero_transport(
-            "tb",
-            TBHeteroTransport,
-            priority=-1,
+            "native",
+            NativeHeteroTransport,
+            priority=10,
         )
     if not _TRANSPORTS:
         return

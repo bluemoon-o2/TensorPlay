@@ -22,6 +22,9 @@
 #ifdef TP_USE_TB
 #include "tb/ProcessGroupTB.h"
 #endif
+#ifdef TP_USE_HETERO
+#include "hetero/ProcessGroupHetero.h"
+#endif
 #include "Types.h"
 #include "store/FileStore.h"
 #include "store/HashStore.h"
@@ -44,6 +47,15 @@ using tensorplay::distributed::ProcessGroupTB;
 using tensorplay::distributed::TBOptions;
 using tensorplay::distributed::TBTransportStats;
 using tensorplay::distributed::WorkTB;
+#endif
+#ifdef TP_USE_HETERO
+using tensorplay::distributed::HeteroNativeStats;
+using tensorplay::distributed::HeteroOptions;
+using tensorplay::distributed::HeteroWireCodec;
+using tensorplay::distributed::PeerHealthInfo;
+using tensorplay::distributed::ProcessGroupHetero;
+using tensorplay::distributed::RdmaUcxCapabilities;
+using tensorplay::distributed::WorkHetero;
 #endif
 using tensorplay::distributed::HashStore;
 using tensorplay::distributed::PrefixStore;
@@ -1653,6 +1665,753 @@ void bindTB(py::module_& dist) {
 }
 #endif // TP_USE_TB
 
+#ifdef TP_USE_HETERO
+void bindHetero(py::module_& dist) {
+  py::enum_<HeteroWireCodec>(dist, "HeteroWireCodec")
+      .value("NONE", HeteroWireCodec::NONE)
+      .value("INT8_BLOCK", HeteroWireCodec::INT8_BLOCK)
+      .value("FP8_E4M3", HeteroWireCodec::FP8_E4M3)
+      .value("AUTO", HeteroWireCodec::AUTO);
+
+  py::class_<WorkHetero, std::shared_ptr<WorkHetero>>(dist, "WorkHetero")
+      .def(
+          "wait",
+          [](WorkHetero& work, int64_t timeout_ms) {
+            py::gil_scoped_release release;
+            return work.wait(timeout_ms);
+          },
+          py::arg("timeout_ms") = -1)
+      .def(
+          "abort",
+          [](WorkHetero& work) {
+            py::gil_scoped_release release;
+            work.abort();
+          })
+      .def("is_completed", &WorkHetero::is_completed)
+      .def("source_rank", &WorkHetero::source_rank)
+      .def("op_name", [](const WorkHetero& work) { return work.op_name(); })
+      .def("result", [](WorkHetero& work) { return work.result(); });
+
+  py::class_<HeteroOptions>(dist, "HeteroOptions")
+      .def(py::init<>())
+      .def_property(
+          "timeout_ms",
+          [](const HeteroOptions& opts) { return opts.timeout.count(); },
+          [](HeteroOptions& opts, int64_t timeout_ms) {
+            opts.timeout = std::chrono::milliseconds(timeout_ms);
+          })
+      .def_readwrite("group_name", &HeteroOptions::group_name)
+      .def_readwrite("transport", &HeteroOptions::transport)
+      .def_readwrite("interface_addr", &HeteroOptions::interface_addr)
+      .def_readwrite("chunk_bytes", &HeteroOptions::chunk_bytes)
+      .def_readwrite("wire_codec", &HeteroOptions::wire_codec)
+      .def_readwrite("compress_allreduce", &HeteroOptions::compress_allreduce)
+      .def_readwrite("use_pinned_staging", &HeteroOptions::use_pinned_staging)
+      .def_readwrite("local_device", &HeteroOptions::local_device)
+      .def_readwrite("enable_rdma_probe", &HeteroOptions::enable_rdma_probe);
+
+  py::class_<HeteroNativeStats>(dist, "HeteroNativeStats")
+      .def_readonly("active_transport", &HeteroNativeStats::active_transport)
+      .def_readonly("active_codec", &HeteroNativeStats::active_codec)
+      .def_readonly("link_rtt_ms", &HeteroNativeStats::link_rtt_ms)
+      .def_readonly("link_bw_mbps", &HeteroNativeStats::link_bw_mbps)
+      .def_readonly("collectives", &HeteroNativeStats::collectives)
+      .def_readonly("pipeline_chunks", &HeteroNativeStats::pipeline_chunks)
+      .def_readonly("bytes_staged_d2h", &HeteroNativeStats::bytes_staged_d2h)
+      .def_readonly("bytes_staged_h2d", &HeteroNativeStats::bytes_staged_h2d)
+      .def_readonly(
+          "pinned_staging_hits", &HeteroNativeStats::pinned_staging_hits)
+      .def_readonly("bytes_wire_raw", &HeteroNativeStats::bytes_wire_raw)
+      .def_readonly(
+          "bytes_wire_compressed", &HeteroNativeStats::bytes_wire_compressed)
+      .def_readonly("kv_transfers", &HeteroNativeStats::kv_transfers)
+      .def_readonly(
+          "rdma_ucx_available", &HeteroNativeStats::rdma_ucx_available)
+      .def_readonly("rdma_devices", &HeteroNativeStats::rdma_devices);
+
+  auto capsToDict = [](const RdmaUcxCapabilities& c) {
+    py::dict d;
+    d["available"] = c.available;
+    d["ibverbs_loaded"] = c.ibverbs_loaded;
+    d["ucx_loaded"] = c.ucx_loaded;
+    d["active_provider"] = c.active_provider;
+    d["devices"] = c.devices;
+    return d;
+  };
+
+  dist.def(
+      "probe_rdma_ucx_capabilities",
+      [capsToDict]() {
+        RdmaUcxCapabilities caps;
+        {
+          py::gil_scoped_release release;
+          caps = tensorplay::distributed::probeRdmaUcxCapabilities();
+        }
+        return capsToDict(caps);
+      });
+
+  auto toCodec = [](const py::object& obj) -> HeteroWireCodec {
+    if (py::isinstance<HeteroWireCodec>(obj)) {
+      return obj.cast<HeteroWireCodec>();
+    }
+    if (py::isinstance<py::str>(obj)) {
+      return tensorplay::distributed::parseWireCodec(obj.cast<std::string>());
+    }
+    if (py::isinstance<py::int_>(obj)) {
+      const int val = obj.cast<int>();
+      if (val < 0 || val > 3) {
+        TP_THROW(ValueError, "Invalid HeteroWireCodec value: ", val);
+      }
+      return static_cast<HeteroWireCodec>(val);
+    }
+    TP_THROW(
+        TypeError,
+        "wire_codec must be a HeteroWireCodec, str ('off'|'int8'|'fp8'|'auto'), or int");
+  };
+
+  auto pg_hetero =
+      py::class_<ProcessGroupHetero, std::shared_ptr<ProcessGroupHetero>>(
+          dist, "ProcessGroupHetero")
+          .def(
+              py::init([](std::shared_ptr<Store> store,
+                          int rank,
+                          int size,
+                          HeteroOptions options) {
+                py::gil_scoped_release release;
+                return std::make_shared<ProcessGroupHetero>(
+                    std::move(store), rank, size, std::move(options));
+              }),
+              py::arg("store"),
+              py::arg("rank"),
+              py::arg("size"),
+              py::arg("options") = HeteroOptions{})
+          .def_static(
+              "probe_rdma_ucx_capabilities",
+              [capsToDict]() {
+                RdmaUcxCapabilities caps;
+                {
+                  py::gil_scoped_release release;
+                  caps = ProcessGroupHetero::probeRdmaUcxCapabilities();
+                }
+                return capsToDict(caps);
+              })
+          .def("rank", &ProcessGroupHetero::getRank)
+          .def("size", &ProcessGroupHetero::getSize)
+          .def(
+              "group_name",
+              [](const ProcessGroupHetero& pg) { return pg.groupName(); })
+          .def(
+              "set_timeout",
+              [](ProcessGroupHetero& pg, int64_t timeout_ms) {
+                pg.setTimeout(std::chrono::milliseconds(timeout_ms));
+              },
+              py::arg("timeout_ms"))
+          .def(
+              "sequence_number",
+              &ProcessGroupHetero::getSequenceNumberForGroup)
+          .def("active_transport", &ProcessGroupHetero::activeTransport)
+          .def("active_codec", &ProcessGroupHetero::activeCodec)
+          .def("wire_codec", &ProcessGroupHetero::wireCodec)
+          .def(
+              "set_wire_codec",
+              [toCodec](ProcessGroupHetero& pg, const py::object& codec) {
+                pg.setWireCodec(toCodec(codec));
+              },
+              py::arg("codec"))
+          .def("chunk_bytes", &ProcessGroupHetero::chunkBytes)
+          .def(
+              "set_chunk_bytes",
+              &ProcessGroupHetero::setChunkBytes,
+              py::arg("chunk_bytes"))
+          .def("compress_allreduce", &ProcessGroupHetero::compressAllreduce)
+          .def(
+              "set_compress_allreduce",
+              &ProcessGroupHetero::setCompressAllreduce,
+              py::arg("enable"))
+          .def("stats", &ProcessGroupHetero::getStats)
+          .def(
+              "check_health",
+              [](ProcessGroupHetero& pg, int64_t timeout_ms) {
+                py::gil_scoped_release release;
+                return pg.checkHealth(timeout_ms);
+              },
+              py::arg("timeout_ms") = 5000)
+          .def(
+              "peer_liveness",
+              [](ProcessGroupHetero& pg, int64_t timeout_ms) {
+                std::unordered_map<int, PeerHealthInfo> peers;
+                {
+                  py::gil_scoped_release release;
+                  peers = pg.peerLiveness(timeout_ms);
+                }
+                py::dict out;
+                for (const auto& kv : peers) {
+                  py::dict info;
+                  info["alive"] = kv.second.alive;
+                  info["device"] = kv.second.device;
+                  info["rtt_ms"] = kv.second.rtt_ms;
+                  out[py::int_(kv.first)] = std::move(info);
+                }
+                return out;
+              },
+              py::arg("timeout_ms") = 5000)
+          .def(
+              "kv_send",
+              [toCodec](
+                  ProcessGroupHetero& pg,
+                  Tensor& k_cache,
+                  Tensor& v_cache,
+                  int dst,
+                  int tag,
+                  const py::object& codec) {
+                return pg.kvSend(k_cache, v_cache, dst, tag, toCodec(codec));
+              },
+              py::arg("k_cache"),
+              py::arg("v_cache"),
+              py::arg("dst"),
+              py::arg("tag") = 0,
+              py::arg("codec") = py::cast(HeteroWireCodec::AUTO))
+          .def(
+              "kv_recv",
+              [](ProcessGroupHetero& pg,
+                 Tensor& k_cache,
+                 Tensor& v_cache,
+                 int src,
+                 int tag) { return pg.kvRecv(k_cache, v_cache, src, tag); },
+              py::arg("k_cache"),
+              py::arg("v_cache"),
+              py::arg("src"),
+              py::arg("tag") = 0)
+          .def(
+              "destroy",
+              [](ProcessGroupHetero& pg) {
+                py::gil_scoped_release release;
+                pg.destroy();
+              })
+          .def(
+              "broadcast",
+              [](ProcessGroupHetero& pg,
+                 std::vector<Tensor>& tensors,
+                 int root_rank,
+                 int root_tensor,
+                 int64_t timeout_ms) {
+                return pg.broadcast(
+                    tensors, root_rank, root_tensor, toTimeout(timeout_ms));
+              },
+              py::arg("tensors"),
+              py::arg("root_rank"),
+              py::arg("root_tensor") = 0,
+              py::arg("timeout_ms") = -1)
+          .def(
+              "allreduce",
+              [](ProcessGroupHetero& pg,
+                 std::vector<Tensor>& tensors,
+                 ReduceOp op,
+                 int64_t timeout_ms) {
+                return pg.allreduce(tensors, op, toTimeout(timeout_ms));
+              },
+              py::arg("tensors"),
+              py::arg("op") = ReduceOp(ReduceOp::SUM),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "allreduce_coalesced",
+              [](ProcessGroupHetero& pg,
+                 std::vector<Tensor>& tensors,
+                 ReduceOp op,
+                 int64_t timeout_ms) {
+                return pg.allreduce_coalesced(
+                    tensors, op, toTimeout(timeout_ms));
+              },
+              py::arg("tensors"),
+              py::arg("op") = ReduceOp(ReduceOp::SUM),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "reduce",
+              [](ProcessGroupHetero& pg,
+                 std::vector<Tensor>& tensors,
+                 int root_rank,
+                 ReduceOp op,
+                 int root_tensor,
+                 int64_t timeout_ms) {
+                return pg.reduce(
+                    tensors, root_rank, root_tensor, op, toTimeout(timeout_ms));
+              },
+              py::arg("tensors"),
+              py::arg("root_rank"),
+              py::arg("op") = ReduceOp(ReduceOp::SUM),
+              py::arg("root_tensor") = 0,
+              py::arg("timeout_ms") = -1)
+          .def(
+              "allgather",
+              [](ProcessGroupHetero& pg,
+                 std::vector<std::vector<Tensor>>& outputs,
+                 std::vector<Tensor>& inputs,
+                 int64_t timeout_ms) {
+                return pg.allgather(outputs, inputs, toTimeout(timeout_ms));
+              },
+              py::arg("output_tensor_lists"),
+              py::arg("input_tensor_list"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "all_gather_into_tensor",
+              [](ProcessGroupHetero& pg,
+                 Tensor& output,
+                 Tensor& input,
+                 int64_t timeout_ms) {
+                return pg.all_gather_into_tensor(
+                    output, input, toTimeout(timeout_ms));
+              },
+              py::arg("output"),
+              py::arg("input"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "all_gather_single",
+              [](ProcessGroupHetero& pg,
+                 Tensor& output,
+                 Tensor& input,
+                 int64_t timeout_ms) {
+                return pg.all_gather_single(
+                    output, input, toTimeout(timeout_ms));
+              },
+              py::arg("output"),
+              py::arg("input"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "allgather_coalesced",
+              [](ProcessGroupHetero& pg,
+                 std::vector<std::vector<Tensor>>& outputs,
+                 std::vector<Tensor>& inputs,
+                 int64_t timeout_ms) {
+                return pg.allgather_coalesced(
+                    outputs, inputs, toTimeout(timeout_ms));
+              },
+              py::arg("output_tensor_lists"),
+              py::arg("input_tensor_list"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "all_gather_single_coalesced",
+              [](ProcessGroupHetero& pg,
+                 std::vector<Tensor>& outputs,
+                 std::vector<Tensor>& inputs,
+                 int64_t timeout_ms) {
+                return pg.all_gather_single_coalesced(
+                    outputs, inputs, toTimeout(timeout_ms));
+              },
+              py::arg("outputs"),
+              py::arg("inputs"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "gather",
+              [](ProcessGroupHetero& pg,
+                 std::vector<std::vector<Tensor>>& outputs,
+                 std::vector<Tensor>& inputs,
+                 int root_rank,
+                 int64_t timeout_ms) {
+                return pg.gather(
+                    outputs, inputs, root_rank, toTimeout(timeout_ms));
+              },
+              py::arg("output_tensor_lists"),
+              py::arg("input_tensor_list"),
+              py::arg("root_rank"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "gather_single",
+              [](ProcessGroupHetero& pg,
+                 Tensor& output,
+                 Tensor& input,
+                 int root_rank,
+                 int64_t timeout_ms) {
+                return pg.gather_single(
+                    output, input, root_rank, toTimeout(timeout_ms));
+              },
+              py::arg("output"),
+              py::arg("input"),
+              py::arg("root_rank"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "scatter",
+              [](ProcessGroupHetero& pg,
+                 std::vector<Tensor>& outputs,
+                 std::vector<std::vector<Tensor>>& inputs,
+                 int root_rank,
+                 int64_t timeout_ms) {
+                return pg.scatter(
+                    outputs, inputs, root_rank, toTimeout(timeout_ms));
+              },
+              py::arg("output_tensor_list"),
+              py::arg("input_tensor_lists"),
+              py::arg("root_rank"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "reduce_scatter",
+              [](ProcessGroupHetero& pg,
+                 std::vector<Tensor>& outputs,
+                 std::vector<std::vector<Tensor>>& inputs,
+                 ReduceOp op,
+                 int64_t timeout_ms) {
+                return pg.reduce_scatter(
+                    outputs, inputs, op, toTimeout(timeout_ms));
+              },
+              py::arg("output_tensor_list"),
+              py::arg("input_tensor_lists"),
+              py::arg("op") = ReduceOp(ReduceOp::SUM),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "reduce_scatter_tensor",
+              [](ProcessGroupHetero& pg,
+                 Tensor& output,
+                 Tensor& input,
+                 ReduceOp op,
+                 int64_t timeout_ms) {
+                return pg.reduce_scatter_tensor(
+                    output, input, op, toTimeout(timeout_ms));
+              },
+              py::arg("output"),
+              py::arg("input"),
+              py::arg("op") = ReduceOp(ReduceOp::SUM),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "reduce_scatter_single",
+              [](ProcessGroupHetero& pg,
+                 Tensor& output,
+                 Tensor& input,
+                 ReduceOp op,
+                 int64_t timeout_ms) {
+                return pg.reduce_scatter_single(
+                    output, input, op, toTimeout(timeout_ms));
+              },
+              py::arg("output"),
+              py::arg("input"),
+              py::arg("op") = ReduceOp(ReduceOp::SUM),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "reduce_scatter_single_coalesced",
+              [](ProcessGroupHetero& pg,
+                 std::vector<Tensor>& outputs,
+                 std::vector<Tensor>& inputs,
+                 ReduceOp op,
+                 int64_t timeout_ms) {
+                return pg.reduce_scatter_single_coalesced(
+                    outputs, inputs, op, toTimeout(timeout_ms));
+              },
+              py::arg("outputs"),
+              py::arg("inputs"),
+              py::arg("op") = ReduceOp(ReduceOp::SUM),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "all_to_all_single",
+              [](ProcessGroupHetero& pg,
+                 Tensor& output,
+                 Tensor& input,
+                 std::vector<int64_t> output_counts,
+                 std::vector<int64_t> input_counts,
+                 int64_t timeout_ms) {
+                return pg.all_to_all_single(
+                    output,
+                    input,
+                    std::move(output_counts),
+                    std::move(input_counts),
+                    toTimeout(timeout_ms));
+              },
+              py::arg("output"),
+              py::arg("input"),
+              py::arg("output_counts") = std::vector<int64_t>{},
+              py::arg("input_counts") = std::vector<int64_t>{},
+              py::arg("timeout_ms") = -1)
+          .def(
+              "alltoall",
+              [](ProcessGroupHetero& pg,
+                 std::vector<Tensor>& outputs,
+                 std::vector<Tensor>& inputs,
+                 int64_t timeout_ms) {
+                return pg.alltoall(outputs, inputs, toTimeout(timeout_ms));
+              },
+              py::arg("output_tensor_list"),
+              py::arg("input_tensor_list"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "send",
+              [](ProcessGroupHetero& pg,
+                 std::vector<Tensor>& tensors,
+                 int dst,
+                 int tag) { return pg.send(tensors, dst, tag); },
+              py::arg("tensors"),
+              py::arg("dst"),
+              py::arg("tag"))
+          .def(
+              "send_sync",
+              [](ProcessGroupHetero& pg, const Tensor& tensor, int dst, int tag) {
+                py::gil_scoped_release release;
+                pg.sendSync(tensor, dst, tag);
+              },
+              py::arg("tensor"),
+              py::arg("dst"),
+              py::arg("tag"))
+          .def(
+              "recv",
+              [](ProcessGroupHetero& pg,
+                 std::vector<Tensor>& tensors,
+                 int src,
+                 int tag) { return pg.recv(tensors, src, tag); },
+              py::arg("tensors"),
+              py::arg("src"),
+              py::arg("tag"))
+          .def(
+              "recv_sync",
+              [](ProcessGroupHetero& pg, Tensor& tensor, int src, int tag) {
+                py::gil_scoped_release release;
+                return pg.recvSync(tensor, src, tag);
+              },
+              py::arg("tensor"),
+              py::arg("src"),
+              py::arg("tag"))
+          .def(
+              "recv_anysource",
+              [](ProcessGroupHetero& pg, std::vector<Tensor>& tensors, int tag) {
+                return pg.recvAnysource(tensors, tag);
+              },
+              py::arg("tensors"),
+              py::arg("tag"))
+          .def(
+              "recv_anysource_sync",
+              [](ProcessGroupHetero& pg, Tensor& tensor, int tag) {
+                py::gil_scoped_release release;
+                return pg.recvAnysourceSync(tensor, tag);
+              },
+              py::arg("tensor"),
+              py::arg("tag"))
+          .def(
+              "barrier",
+              [](ProcessGroupHetero& pg, int64_t timeout_ms) {
+                return pg.barrier(toTimeout(timeout_ms));
+              },
+              py::arg("timeout_ms") = -1)
+          .def(
+              "barrier_sync",
+              [](ProcessGroupHetero& pg, int64_t timeout_ms) {
+                py::gil_scoped_release release;
+                pg.barrierSync(toTimeout(timeout_ms));
+              },
+              py::arg("timeout_ms") = -1)
+          .def(
+              "monitored_barrier",
+              [](ProcessGroupHetero& pg, int64_t timeout_ms, bool wait_all_ranks) {
+                py::gil_scoped_release release;
+                pg.monitoredBarrier(toTimeout(timeout_ms), wait_all_ranks);
+              },
+              py::arg("timeout_ms") = -1,
+              py::arg("wait_all_ranks") = false);
+
+  pg_hetero
+      .def(
+          "broadcast",
+          [](ProcessGroupHetero& pg,
+             std::vector<Tensor>& tensors,
+             const BroadcastOptions& options) {
+            return pg.broadcast(tensors, options);
+          },
+          py::arg("tensors"),
+          py::arg("options") = BroadcastOptions{})
+      .def(
+          "allreduce",
+          [](ProcessGroupHetero& pg,
+             std::vector<Tensor>& tensors,
+             const AllreduceOptions& options) {
+            return pg.allreduce(tensors, options);
+          },
+          py::arg("tensors"),
+          py::arg("options") = AllreduceOptions{})
+      .def(
+          "allreduce_coalesced",
+          [](ProcessGroupHetero& pg,
+             std::vector<Tensor>& tensors,
+             const AllreduceCoalescedOptions& options) {
+            return pg.allreduce_coalesced(tensors, options);
+          },
+          py::arg("tensors"),
+          py::arg("options") = AllreduceCoalescedOptions{})
+      .def(
+          "reduce",
+          [](ProcessGroupHetero& pg,
+             std::vector<Tensor>& tensors,
+             const ReduceOptions& options) {
+            return pg.reduce(tensors, options);
+          },
+          py::arg("tensors"),
+          py::arg("options") = ReduceOptions{})
+      .def(
+          "allgather",
+          [](ProcessGroupHetero& pg,
+             std::vector<std::vector<Tensor>>& outputs,
+             std::vector<Tensor>& inputs,
+             const AllgatherOptions& options) {
+            return pg.allgather(outputs, inputs, options);
+          },
+          py::arg("output_tensor_lists"),
+          py::arg("input_tensor_list"),
+          py::arg("options") = AllgatherOptions{})
+      .def(
+          "all_gather_single",
+          [](ProcessGroupHetero& pg,
+             Tensor& output,
+             Tensor& input,
+             const AllgatherOptions& options) {
+            return pg.all_gather_single(output, input, options);
+          },
+          py::arg("output"),
+          py::arg("input"),
+          py::arg("options") = AllgatherOptions{})
+      .def(
+          "all_gather_into_tensor",
+          [](ProcessGroupHetero& pg,
+             Tensor& output,
+             Tensor& input,
+             const AllgatherOptions& options) {
+            return pg.all_gather_into_tensor(output, input, options);
+          },
+          py::arg("output"),
+          py::arg("input"),
+          py::arg("options") = AllgatherOptions{})
+      .def(
+          "allgather_coalesced",
+          [](ProcessGroupHetero& pg,
+             std::vector<std::vector<Tensor>>& outputs,
+             std::vector<Tensor>& inputs,
+             const AllgatherOptions& options) {
+            return pg.allgather_coalesced(outputs, inputs, options);
+          },
+          py::arg("output_tensor_lists"),
+          py::arg("input_tensor_list"),
+          py::arg("options") = AllgatherOptions{})
+      .def(
+          "all_gather_single_coalesced",
+          [](ProcessGroupHetero& pg,
+             std::vector<Tensor>& outputs,
+             std::vector<Tensor>& inputs,
+             const AllgatherOptions& options) {
+            return pg.all_gather_single_coalesced(outputs, inputs, options);
+          },
+          py::arg("outputs"),
+          py::arg("inputs"),
+          py::arg("options") = AllgatherOptions{})
+      .def(
+          "gather",
+          [](ProcessGroupHetero& pg,
+             std::vector<std::vector<Tensor>>& outputs,
+             std::vector<Tensor>& inputs,
+             const GatherOptions& options) {
+            return pg.gather(outputs, inputs, options);
+          },
+          py::arg("output_tensor_lists"),
+          py::arg("input_tensor_list"),
+          py::arg("options") = GatherOptions{})
+      .def(
+          "gather_single",
+          [](ProcessGroupHetero& pg,
+             Tensor& output,
+             Tensor& input,
+             const GatherOptions& options) {
+            return pg.gather_single(
+                output, input, static_cast<int>(options.rootRank), options.timeout);
+          },
+          py::arg("output"),
+          py::arg("input"),
+          py::arg("options") = GatherOptions{})
+      .def(
+          "scatter",
+          [](ProcessGroupHetero& pg,
+             std::vector<Tensor>& outputs,
+             std::vector<std::vector<Tensor>>& inputs,
+             const ScatterOptions& options) {
+            return pg.scatter(outputs, inputs, options);
+          },
+          py::arg("output_tensor_list"),
+          py::arg("input_tensor_lists"),
+          py::arg("options") = ScatterOptions{})
+      .def(
+          "reduce_scatter",
+          [](ProcessGroupHetero& pg,
+             std::vector<Tensor>& outputs,
+             std::vector<std::vector<Tensor>>& inputs,
+             const ReduceScatterOptions& options) {
+            return pg.reduce_scatter(outputs, inputs, options);
+          },
+          py::arg("output_tensor_list"),
+          py::arg("input_tensor_lists"),
+          py::arg("options") = ReduceScatterOptions{})
+      .def(
+          "reduce_scatter_tensor",
+          [](ProcessGroupHetero& pg,
+             Tensor& output,
+             Tensor& input,
+             const ReduceScatterOptions& options) {
+            return pg.reduce_scatter_tensor(output, input, options);
+          },
+          py::arg("output"),
+          py::arg("input"),
+          py::arg("options") = ReduceScatterOptions{})
+      .def(
+          "reduce_scatter_single",
+          [](ProcessGroupHetero& pg,
+             Tensor& output,
+             Tensor& input,
+             const ReduceScatterOptions& options) {
+            return pg.reduce_scatter_single(output, input, options);
+          },
+          py::arg("output"),
+          py::arg("input"),
+          py::arg("options") = ReduceScatterOptions{})
+      .def(
+          "reduce_scatter_single_coalesced",
+          [](ProcessGroupHetero& pg,
+             std::vector<Tensor>& outputs,
+             std::vector<Tensor>& inputs,
+             const ReduceScatterOptions& options) {
+            return pg.reduce_scatter_single_coalesced(outputs, inputs, options);
+          },
+          py::arg("outputs"),
+          py::arg("inputs"),
+          py::arg("options") = ReduceScatterOptions{})
+      .def(
+          "all_to_all_single",
+          [](ProcessGroupHetero& pg,
+             Tensor& output,
+             Tensor& input,
+             std::vector<int64_t> output_counts,
+             std::vector<int64_t> input_counts,
+             const AllToAllOptions& options) {
+            return pg.all_to_all_single(
+                output,
+                input,
+                std::move(output_counts),
+                std::move(input_counts),
+                options);
+          },
+          py::arg("output"),
+          py::arg("input"),
+          py::arg("output_counts") = std::vector<int64_t>{},
+          py::arg("input_counts") = std::vector<int64_t>{},
+          py::arg("options") = AllToAllOptions{})
+      .def(
+          "alltoall",
+          [](ProcessGroupHetero& pg,
+             std::vector<Tensor>& outputs,
+             std::vector<Tensor>& inputs,
+             const AllToAllOptions& options) {
+            return pg.alltoall(outputs, inputs, options);
+          },
+          py::arg("output_tensor_list"),
+          py::arg("input_tensor_list"),
+          py::arg("options") = AllToAllOptions{})
+      .def(
+          "barrier",
+          [](ProcessGroupHetero& pg, const BarrierOptions& options) {
+            return pg.barrier(options);
+          },
+          py::arg("options") = BarrierOptions{});
+}
+#endif // TP_USE_HETERO
+
 void bindMPI(py::module_& dist) {
 #ifdef USE_P10D_MPI
   auto process_group =
@@ -2163,6 +2922,9 @@ void init_gloo_bindings(py::module_& dist) {
 #endif
 #ifdef TP_USE_TB
   bindTB(dist);
+#endif
+#ifdef TP_USE_HETERO
+  bindHetero(dist);
 #endif
 }
 
