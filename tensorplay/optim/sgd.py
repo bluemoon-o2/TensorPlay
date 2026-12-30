@@ -464,37 +464,54 @@ def _multi_tensor_sgd(
 
         if maximize:
             device_grads = tp._foreach_neg(device_grads)
-        if weight_decay != 0:
-            if isinstance(weight_decay, tp.Tensor):
-                device_grads = tp._foreach_add(
-                    device_grads, tp._foreach_mul(device_params, weight_decay)
-                )
-            elif maximize:
-                tp._foreach_add_(device_grads, device_params, alpha=weight_decay)
-            else:
-                device_grads = tp._foreach_add(
-                    device_grads, device_params, alpha=weight_decay
-                )
-        if momentum != 0:
-            bufs = []
-            all_states = all(buf is not None for buf in device_buffers)
-            if all_states:
-                bufs = list(device_buffers)
-                tp._foreach_mul_(bufs, momentum)
-                tp._foreach_add_(bufs, device_grads, alpha=1 - dampening)
-            else:
-                for index, buf in enumerate(device_buffers):
-                    if buf is None:
-                        buf = device_buffers[index] = momentum_buffer_list[
-                            indices[index]
-                        ] = device_grads[index].detach().clone()
-                    else:
-                        buf.mul_(momentum).add_(device_grads[index], alpha=1 - dampening)
-                    bufs.append(buf)
-            if nesterov:
-                tp._foreach_add_(device_grads, bufs, alpha=momentum)
-            else:
-                device_grads = bufs
+        # Steady-state momentum + scalar weight_decay fast path: accumulate
+        # weight decay directly into momentum buffers without allocating a
+        # full cloned gradient list every step.
+        if (
+            momentum != 0
+            and weight_decay != 0
+            and not maximize
+            and not nesterov
+            and not isinstance(weight_decay, tp.Tensor)
+            and all(buf is not None for buf in device_buffers)
+        ):
+            bufs = list(device_buffers)
+            tp._foreach_mul_(bufs, momentum)
+            tp._foreach_add_(bufs, device_grads, alpha=1 - dampening)
+            tp._foreach_add_(bufs, device_params, alpha=(1 - dampening) * weight_decay)
+            device_grads = bufs
+        else:
+            if weight_decay != 0:
+                if isinstance(weight_decay, tp.Tensor):
+                    device_grads = tp._foreach_add(
+                        device_grads, tp._foreach_mul(device_params, weight_decay)
+                    )
+                elif maximize:
+                    tp._foreach_add_(device_grads, device_params, alpha=weight_decay)
+                else:
+                    device_grads = tp._foreach_add(
+                        device_grads, device_params, alpha=weight_decay
+                    )
+            if momentum != 0:
+                bufs = []
+                all_states = all(buf is not None for buf in device_buffers)
+                if all_states:
+                    bufs = list(device_buffers)
+                    tp._foreach_mul_(bufs, momentum)
+                    tp._foreach_add_(bufs, device_grads, alpha=1 - dampening)
+                else:
+                    for index, buf in enumerate(device_buffers):
+                        if buf is None:
+                            buf = device_buffers[index] = momentum_buffer_list[
+                                indices[index]
+                            ] = device_grads[index].detach().clone()
+                        else:
+                            buf.mul_(momentum).add_(device_grads[index], alpha=1 - dampening)
+                        bufs.append(buf)
+                if nesterov:
+                    tp._foreach_add_(device_grads, bufs, alpha=momentum)
+                else:
+                    device_grads = bufs
         if not device_has_sparse_grad:
             if isinstance(lr, tp.Tensor):
                 tp._foreach_add_(device_params, tp._foreach_mul(device_grads, -lr))

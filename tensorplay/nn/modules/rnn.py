@@ -178,6 +178,48 @@ class _FusedLstmGatesMPS(tp.autograd.Function):
         return d_gates, d_cx
 
 
+class _FusedLstmGatesPair(tp.autograd.Function):
+    """Vendor-neutral fused LSTM cell wrapper for accelerators implementing
+    ``_thnn_fused_lstm_cell`` / ``_thnn_fused_lstm_cell_backward_impl``."""
+
+    @staticmethod
+    def forward(ctx, input_gates: Tensor, hidden_gates: Tensor, cx: Tensor):
+        hy, cy, ws = tp._C._thnn_fused_lstm_cell(input_gates, hidden_gates, cx, None, None)
+        ctx.save_for_backward(cx, cy, ws)
+        return hy, cy
+
+    @staticmethod
+    def backward(ctx, grad_hy, grad_cy):
+        cx, cy, ws = ctx.saved_tensors
+        d_gates, d_cx, _ = tp._C._thnn_fused_lstm_cell_backward_impl(
+            grad_hy, grad_cy, cx, cy, ws, False
+        )
+        return d_gates, d_gates, d_cx
+
+
+_NATIVE_LSTM_BACKENDS = {}
+
+
+def register_native_lstm_backend(device_type: str, runner) -> None:
+    """Register an out-of-tree accelerator sequence-LSTM runner."""
+    _NATIVE_LSTM_BACKENDS[str(device_type)] = runner
+
+
+def _can_use_fused_lstm_pair(tensor) -> bool:
+    if not _is_eager_tensor(tensor):
+        return False
+    dt = tensor.device.type
+    if dt in ("cpu", "cuda", "mps"):
+        return False
+    if tensor.dtype not in (tp.float32, tp.float16, tp.bfloat16):
+        return False
+    if _LEN_DISPATCH_MODE is not None and _LEN_DISPATCH_MODE() > 0:
+        return False
+    return hasattr(tp._C, "_thnn_fused_lstm_cell") and hasattr(
+        tp._C, "_thnn_fused_lstm_cell_backward_impl"
+    )
+
+
 _LEN_DISPATCH_MODE = getattr(getattr(tp, "_C", None), "_len_dispatch_mode", None)
 _MPS_LSTM_FWD_FN = getattr(getattr(tp, "_C", None), "_mps_lstm_fwd", None)
 _MPS_LSTM_BWD_FN = getattr(getattr(tp, "_C", None), "_mps_lstm_bwd", None)
@@ -631,7 +673,9 @@ def _layer_scan(step_inputs, hidden, params, cell, pre_compute_input):
     if pre_compute_input:
         first_inp = step_inputs[0] if step_inputs else None
         use_addmm = first_inp is not None and (
-            _is_cuda_tensor(first_inp) or _is_mps_tensor(first_inp)
+            _is_cuda_tensor(first_inp)
+            or _is_mps_tensor(first_inp)
+            or (_is_eager_tensor(first_inp) and first_inp.device.type != "cpu")
         )
         w_hh_t = w_hh.t() if use_addmm else None
         if cell is _lstm_cell:
@@ -756,6 +800,15 @@ def _step_fast(step_input, hidden, params, cell, w_hh_t, w_hr_t, use_addmm):
     w_ih, w_hh, b_ih, b_hh, w_hr = params
     if cell is _lstm_cell:
         hx, cx = hidden
+        if use_addmm and _can_use_fused_lstm_pair(step_input):
+            hgates = hx.matmul(w_hh_t)
+            if tp.is_grad_enabled():
+                hy, cy = _FusedLstmGatesPair.apply(step_input, hgates, cx)
+            else:
+                hy, cy, _ = tp._C._thnn_fused_lstm_cell(step_input, hgates, cx, None, None)
+            if w_hr_t is not None:
+                hy = hy.matmul(w_hr_t)
+            return hy, cy
         H = cx.size(1)
         gates = (
             tp.addmm(step_input, hx, w_hh_t)
@@ -907,7 +960,9 @@ def _packed_layer(
         pre_compute_input = True
 
     use_addmm = pre_compute_input and (
-        _is_cuda_tensor(data) or _is_mps_tensor(data)
+        _is_cuda_tensor(data)
+        or _is_mps_tensor(data)
+        or (_is_eager_tensor(data) and data.device.type != "cpu")
     )
     w_hh_t = params[1].t() if use_addmm else None
     w_hr_t = params[4].t() if (pre_compute_input and params[4] is not None) else None
@@ -971,7 +1026,9 @@ def _reversed_packed_layer(
         pre_compute_input = True
 
     use_addmm = pre_compute_input and (
-        _is_cuda_tensor(data) or _is_mps_tensor(data)
+        _is_cuda_tensor(data)
+        or _is_mps_tensor(data)
+        or (_is_eager_tensor(data) and data.device.type != "cpu")
     )
     w_hh_t = params[1].t() if use_addmm else None
     w_hr_t = params[4].t() if (pre_compute_input and params[4] is not None) else None
@@ -1376,11 +1433,31 @@ def _lstm(input, hx, flat_weights, has_biases, num_layers, dropout_p, train,
           bidirectional, batch_first):
     if len(hx) != 2:
         raise RuntimeError("lstm expects two hidden states")
+    has_projections = hx[0].size(2) != hx[1].size(2)
+    if (
+        not has_projections
+        and _is_eager_tensor(input)
+        and (_LEN_DISPATCH_MODE is None or _LEN_DISPATCH_MODE() == 0)
+    ):
+        backend_runner = _NATIVE_LSTM_BACKENDS.get(input.device.type)
+        if backend_runner is not None:
+            res = backend_runner(
+                input,
+                hx,
+                flat_weights,
+                bool(has_biases),
+                int(num_layers),
+                float(dropout_p),
+                bool(train),
+                bool(bidirectional),
+                bool(batch_first),
+            )
+            if res is not None:
+                return res
     input, hx_cast, flat_weights = _autocast_rnn_tensors(input, hx, flat_weights)
     hx = (hx_cast[0], hx_cast[1])
     _check_attributes(input, flat_weights, hx)
     # if cells are of different size, that means projections are used
-    has_projections = hx[0].size(2) != hx[1].size(2)
     traced = _maybe_trace_native_rnn(
         tp._C.lstm,
         input,

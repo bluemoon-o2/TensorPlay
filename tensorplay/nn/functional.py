@@ -3649,10 +3649,10 @@ def grid_sample(
     mode_enum = GRID_SAMPLE_INTERPOLATION_MODES.index(mode)
     pad_enum = GRID_SAMPLE_PADDING_MODES.index(padding_mode)
 
-    # The native kernels serve the host and CUDA backends; elsewhere the same
-    # walk is assembled from gathers, which keeps the whole pipeline on the
-    # device that owns the operands.
-    native = input.device.type in ("cpu", "cuda", "meta")
+    # Dispatch natively on all backends that register C++ grid_sampler_2d/3d
+    # kernels (CPU, CUDA, Meta, and out-of-tree PrivateUse1 accelerators);
+    # fall back to the gather composition only on MPS.
+    native = input.device.type != "mps"
     if input.dim() == 4:
         if native:
             return _C.grid_sampler_2d(input, grid, mode_enum, pad_enum, align_corners)
