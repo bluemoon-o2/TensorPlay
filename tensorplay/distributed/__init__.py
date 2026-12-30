@@ -42,6 +42,19 @@ else:
     )
     from tensorplay.distributed.remote_device import _remote_device
     from tensorplay.distributed import tensor as tensor
+    from tensorplay.distributed.hetero import (
+        GlooHostStagedTransport,
+        HeteroTransport,
+        HeteroTransportStats,
+        HeterogeneousProcessGroup,
+        get_hetero_stats,
+        list_hetero_transports,
+        register_hetero_backend,
+        register_hetero_transport,
+        unregister_hetero_transport,
+    )
+
+    register_hetero_backend()
 
     __all__ = list(_core.__all__) + [
         "FileStore",
@@ -56,4 +69,13 @@ else:
         "register_rendezvous_handler",
         "rendezvous",
         "tensor",
+        "GlooHostStagedTransport",
+        "HeteroTransport",
+        "HeteroTransportStats",
+        "HeterogeneousProcessGroup",
+        "get_hetero_stats",
+        "list_hetero_transports",
+        "register_hetero_backend",
+        "register_hetero_transport",
+        "unregister_hetero_transport",
     ]
