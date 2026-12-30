@@ -20,7 +20,9 @@ namespace tensorplay {
 namespace mps {
 
 // The bundled Metal shader library (Bucketization.metal).
-static auto& lib = MetalShaderLibrary::getBundledLibrary();
+static inline MetalShaderLibrary& lib() {
+  return MetalShaderLibrary::getBundledLibrary();
+}
 
 namespace {
 
@@ -61,7 +63,7 @@ Tensor searchsorted_impl(const Tensor& seq_in, const Tensor& self_in,
       idim_bd <= std::numeric_limits<int32_t>::max() &&
       numel_in <= kPow2QueryLimit;
   if (pow2) {
-    auto pso = lib.getPipelineStateForFunc(
+    auto pso = lib().getPipelineStateForFunc(
         name + (right ? "_pow2_right" : "_pow2_left"));
     MPSStream* stream = getCurrentMPSStream();
     const uint32_t n_bd = static_cast<uint32_t>(idim_bd);
@@ -79,7 +81,7 @@ Tensor searchsorted_impl(const Tensor& seq_in, const Tensor& self_in,
   }
 
   const std::string kernel = name + (sorter.defined() ? "_sorter" : "");
-  auto pso = lib.getPipelineStateForFunc(kernel);
+  auto pso = lib().getPipelineStateForFunc(kernel);
   const int64_t max_tptg = [pso maxTotalThreadsPerThreadgroup];
   const int64_t tg_size = std::min(max_tptg, numel_in);
   const int64_t num_tg = (numel_in + tg_size - 1) / tg_size;

@@ -29,7 +29,9 @@ namespace mps {
 
 namespace ops = tpx::ops;
 
-static auto& lib = MetalShaderLibrary::getBundledLibrary();
+static inline MetalShaderLibrary& lib() {
+  return MetalShaderLibrary::getBundledLibrary();
+}
 
 namespace {
 
@@ -96,7 +98,7 @@ void dispatch_bounds_check(const Tensor& idx, int64_t dim_size) {
   Tensor idx_c = materializeForGraph(idx);
   const std::string kernel =
       "index_bounds_check_" + scalarToMetalTypeString(idx_c.dtype());
-  auto pso = lib.getPipelineStateForFunc(kernel);
+  auto pso = lib().getPipelineStateForFunc(kernel);
   MPSStream* stream = getCurrentMPSStream();
   run_serialized(stream->queue(), ^() {
     @autoreleasepool {
@@ -119,7 +121,7 @@ void dispatch_indexing(const std::string& kernel, const Tensor& output,
                        int64_t length) {
   Tensor in_c = materializeForGraph(input);
   Tensor idx_c = materializeForGraph(index);
-  auto pso = lib.getPipelineStateForFunc(kernel);
+  auto pso = lib().getPipelineStateForFunc(kernel);
   const int64_t outer = length / (inner * idx_dim);
   MPSStream* stream = getCurrentMPSStream();
   run_serialized(stream->queue(), ^() {
@@ -151,17 +153,17 @@ bool dispatch_index_select_wide(const Tensor& output, const Tensor& input,
   if (row_bytes % 16 == 0 && ((src_bits | dst_bits) & 15) == 0) {
     unit = 16;
     static id<MTLComputePipelineState> pso16 =
-        lib.getPipelineStateForFunc("index_select_vec16_long");
+        lib().getPipelineStateForFunc("index_select_vec16_long");
     pso = pso16;
   } else if (row_bytes % 8 == 0 && ((src_bits | dst_bits) & 7) == 0) {
     unit = 8;
     static id<MTLComputePipelineState> pso8 =
-        lib.getPipelineStateForFunc("index_select_vec8_long");
+        lib().getPipelineStateForFunc("index_select_vec8_long");
     pso = pso8;
   } else if (row_bytes % 4 == 0 && ((src_bits | dst_bits) & 3) == 0) {
     unit = 4;
     static id<MTLComputePipelineState> pso4 =
-        lib.getPipelineStateForFunc("index_select_vec4_long");
+        lib().getPipelineStateForFunc("index_select_vec4_long");
     pso = pso4;
   }
   if (unit == 0) {
@@ -224,7 +226,7 @@ bool dispatch_index_copy_wide(const Tensor& output, const Tensor& src,
   }
   const std::string kernel =
       std::string("index_copy_vec") + suffix + "_long";
-  auto pso = lib.getPipelineStateForFunc(kernel);
+  auto pso = lib().getPipelineStateForFunc(kernel);
   MPSStream* stream = getCurrentMPSStream();
   run_serialized(stream->queue(), ^() {
     @autoreleasepool {
@@ -249,7 +251,7 @@ void dispatch_scatter_value(const std::string& kernel, const Tensor& output,
                             int64_t out_dim, int64_t idx_dim,
                             int64_t outer = -1) {
   Tensor idx_c = materializeForGraph(index);
-  auto pso = lib.getPipelineStateForFunc(kernel);
+  auto pso = lib().getPipelineStateForFunc(kernel);
   const int64_t n_outer =
       (outer >= 0) ? outer : (idx_c.numel() / (inner * idx_dim));
   MPSStream* stream = getCurrentMPSStream();
@@ -272,7 +274,7 @@ void dispatch_masked_fill(const Tensor& out, const Tensor& mask,
                           const Tensor& input, T value) {
   Tensor mask_c = materializeForGraph(mask);
   Tensor in_c = materializeForGraph(input);
-  auto pso = lib.getPipelineStateForFunc(
+  auto pso = lib().getPipelineStateForFunc(
       "masked_fill_scalar_" + scalarToMetalTypeString(out.dtype()));
   MPSStream* stream = getCurrentMPSStream();
   run_serialized(stream->queue(), ^() {
@@ -973,9 +975,9 @@ void index_add_impl(Tensor& dst, int64_t dim, const Tensor& index,
           static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
       if (inner_pairs <= kMaxGrid && n_idx <= kMaxGrid && outer <= kMaxGrid) {
         static id<MTLComputePipelineState> pso_half =
-            lib.getPipelineStateForFunc("index_add_pair16_half_long");
+            lib().getPipelineStateForFunc("index_add_pair16_half_long");
         static id<MTLComputePipelineState> pso_bf16 =
-            lib.getPipelineStateForFunc("index_add_pair16_bfloat_long");
+            lib().getPipelineStateForFunc("index_add_pair16_bfloat_long");
         id<MTLComputePipelineState> pso =
             (dst.dtype() == DType::Float16) ? pso_half : pso_bf16;
         MPSStream* stream = getCurrentMPSStream();
@@ -1199,7 +1201,7 @@ Tensor masked_select_kernel(const Tensor& self, const Tensor& mask) {
   const uint32_t n_u = static_cast<uint32_t>(numel);
   const std::string kernel =
       "masked_select_gather_" + scalarToMetalTypeString(out.dtype());
-  auto pso = lib.getPipelineStateForFunc(kernel);
+  auto pso = lib().getPipelineStateForFunc(kernel);
   MPSStream* stream = getCurrentMPSStream();
   run_serialized(stream->queue(), ^() {
     @autoreleasepool {
@@ -1253,7 +1255,7 @@ Tensor masked_scatter_kernel(const Tensor& self, const Tensor& mask,
   const Tensor src_buf = (src_n_u > 0) ? src_c : self_c;
   const std::string kernel =
       "masked_scatter_write_" + scalarToMetalTypeString(out.dtype());
-  auto pso = lib.getPipelineStateForFunc(kernel);
+  auto pso = lib().getPipelineStateForFunc(kernel);
   MPSStream* stream = getCurrentMPSStream();
   run_serialized(stream->queue(), ^() {
     @autoreleasepool {

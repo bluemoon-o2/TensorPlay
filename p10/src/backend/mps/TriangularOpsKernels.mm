@@ -18,7 +18,9 @@ namespace tensorplay {
 namespace mps {
 
 // The bundled Metal shader library (TriangularOps.metal).
-static auto& lib = MetalShaderLibrary::getBundledLibrary();
+static inline MetalShaderLibrary& lib() {
+  return MetalShaderLibrary::getBundledLibrary();
+}
 
 namespace {
 
@@ -47,7 +49,7 @@ void triu_tril_impl(const Tensor& self, int64_t k, const Tensor& out,
     const uint32_t nvec = static_cast<uint32_t>(self.size(1) / 4);
     const NSUInteger rows = static_cast<NSUInteger>(self.size(0));
     const int diagonal = static_cast<int>(k);
-    auto vec_pso = lib.getPipelineStateForFunc(name + "_dense_vec4_float");
+    auto vec_pso = lib().getPipelineStateForFunc(name + "_dense_vec4_float");
     MPSStream* vec_stream = getCurrentMPSStream();
     run_serialized(vec_stream->queue(), ^() {
       @autoreleasepool {
@@ -70,7 +72,7 @@ void triu_tril_impl(const Tensor& self, int64_t k, const Tensor& out,
   const std::string kernel_name =
       name + (inplace ? "_inplace" : "") + "_int_" +
       scalarToMetalTypeString(self_c.dtype());
-  auto pso = lib.getPipelineStateForFunc(kernel_name);
+  auto pso = lib().getPipelineStateForFunc(kernel_name);
   const uint32_t max_threads_per_group = [pso maxTotalThreadsPerThreadgroup];
   const uint32_t w = sizes[0];
   const uint32_t batch =

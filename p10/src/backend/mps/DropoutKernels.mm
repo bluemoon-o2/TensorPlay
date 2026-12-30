@@ -24,7 +24,9 @@ namespace tensorplay {
 namespace mps {
 
 // The bundled Metal shader library (Dropout.metal).
-static auto& lib = MetalShaderLibrary::getBundledLibrary();
+static inline MetalShaderLibrary& lib() {
+  return MetalShaderLibrary::getBundledLibrary();
+}
 
 namespace {
 
@@ -50,13 +52,13 @@ MTLComputePipelineState_t get_dropout_pso(bool is_bwd, DType dt) {
     if (cache[idx] != nil) {
       return cache[idx];
     }
-    MTLComputePipelineState_t pso = lib.getPipelineStateForFunc(
+    MTLComputePipelineState_t pso = lib().getPipelineStateForFunc(
         (is_bwd ? "dropout_bwd_" : "dropout_fwd_") +
         scalarToMetalTypeString(dt));
     cache[idx] = pso;
     return pso;
   }
-  return lib.getPipelineStateForFunc(
+  return lib().getPipelineStateForFunc(
       (is_bwd ? "dropout_bwd_" : "dropout_fwd_") + scalarToMetalTypeString(dt));
 }
 
@@ -167,7 +169,7 @@ double alpha_dropout_scale(double p) {
 MTLComputePipelineState_t get_bernoulli_mask_pso() {
   thread_local MTLComputePipelineState_t pso = nil;
   if (pso == nil) {
-    pso = lib.getPipelineStateForFunc("dropout_bernoulli_mask_f32");
+    pso = lib().getPipelineStateForFunc("dropout_bernoulli_mask_f32");
   }
   return pso;
 }
@@ -180,12 +182,12 @@ MTLComputePipelineState_t get_feature_dropout_apply_pso(DType dt) {
     if (cache[static_cast<size_t>(slot)] != nil) {
       return cache[static_cast<size_t>(slot)];
     }
-    MTLComputePipelineState_t pso = lib.getPipelineStateForFunc(
+    MTLComputePipelineState_t pso = lib().getPipelineStateForFunc(
         "feature_dropout_apply_" + scalarToMetalTypeString(dt));
     cache[static_cast<size_t>(slot)] = pso;
     return pso;
   }
-  return lib.getPipelineStateForFunc("feature_dropout_apply_" +
+  return lib().getPipelineStateForFunc("feature_dropout_apply_" +
                                      scalarToMetalTypeString(dt));
 }
 
@@ -198,13 +200,13 @@ MTLComputePipelineState_t get_alpha_dropout_pso(bool is_bwd, DType dt) {
     if (cache[idx] != nil) {
       return cache[idx];
     }
-    MTLComputePipelineState_t pso = lib.getPipelineStateForFunc(
+    MTLComputePipelineState_t pso = lib().getPipelineStateForFunc(
         (is_bwd ? "alpha_dropout_bwd_" : "alpha_dropout_fwd_") +
         scalarToMetalTypeString(dt));
     cache[idx] = pso;
     return pso;
   }
-  return lib.getPipelineStateForFunc(
+  return lib().getPipelineStateForFunc(
       (is_bwd ? "alpha_dropout_bwd_" : "alpha_dropout_fwd_") +
       scalarToMetalTypeString(dt));
 }

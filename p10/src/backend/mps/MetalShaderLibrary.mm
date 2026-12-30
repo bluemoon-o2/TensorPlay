@@ -444,10 +444,16 @@ MetalShaderLibrary::MetalShaderLibrary(const std::string& path) {
   source_fingerprint_ = computeFileFingerprint(path);
   @autoreleasepool {
     NSError* error = nil;
+    id<MTLDevice> dev = MPSDevice::getInstance()->device();
+    if (!dev) {
+      TP_THROW(RuntimeError,
+               "Failed to load Metal shader library from ",
+               path,
+               ": MPS device is not available (no Apple Silicon Metal GPU)");
+    }
     NSString* ns_path = [NSString stringWithUTF8String:path.c_str()];
     NSURL* url = [NSURL fileURLWithPath:ns_path];
-    MTLLibrary_t lib =
-        [MPSDevice::getInstance()->device() newLibraryWithURL:url error:&error];
+    MTLLibrary_t lib = [dev newLibraryWithURL:url error:&error];
     if (!lib) {
       TP_THROW(RuntimeError,
                "Failed to load Metal shader library from ",
@@ -472,10 +478,15 @@ MetalShaderLibrary::MetalShaderLibrary(const unsigned char* data,
     : source_fingerprint_(computeDataFingerprint(data, size)) {
   @autoreleasepool {
     NSError* error = nil;
+    id<MTLDevice> dev = MPSDevice::getInstance()->device();
+    if (!dev) {
+      TP_THROW(RuntimeError,
+               "Failed to load embedded metallib: "
+               "MPS device is not available (no Apple Silicon Metal GPU)");
+    }
     dispatch_data_t dd = dispatch_data_create(
         data, size, dispatch_get_main_queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    MTLLibrary_t lib =
-        [MPSDevice::getInstance()->device() newLibraryWithData:dd error:&error];
+    MTLLibrary_t lib = [dev newLibraryWithData:dd error:&error];
     dispatch_release(dd);
     if (!lib) {
       TP_THROW(RuntimeError,

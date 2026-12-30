@@ -41,7 +41,9 @@ namespace mps {
 Tensor mm_kernel(const Tensor& self, const Tensor& mat2);
 
 // The bundled Metal shader library (Quantized.metal).
-static auto& lib = MetalShaderLibrary::getBundledLibrary();
+static inline MetalShaderLibrary& lib() {
+  return MetalShaderLibrary::getBundledLibrary();
+}
 
 // ---------------------------------------------------------------------------
 // Native Metal quantized kernels:
@@ -353,7 +355,7 @@ id<MTLComputePipelineState> get_w4a16_gemv_pso(uint32_t m_tile, DType dt) {
   if (cache[mslot][dslot] == nil) {
     const std::string kname =
         "w4a16_gemv_" + std::to_string(m_tile) + "_" + scalarToMetalTypeString(dt);
-    id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+    id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
     mpsRegisterPsoAccessMask((__bridge void*)pso, 0x1Fu, 0x20u);
     cache[mslot][dslot] = pso;
   }
@@ -373,8 +375,8 @@ id<MTLComputePipelineState> get_w4a16_gemv_fast32_pso(DType dt,
           std::string(scales_ng ? "w4a16_gemv_1_fast32_ng_"
                                 : "w4a16_gemv_1_fast32_gn_") +
           scalarToMetalTypeString(dt);
-      if (lib.hasFunction(kname)) {
-        id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      if (lib().hasFunction(kname)) {
+        id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
         mpsRegisterPsoAccessMask((__bridge void*)pso, 0x1Fu, 0x20u);
         cache[sslot][dslot] = pso;
       }
@@ -392,8 +394,8 @@ id<MTLComputePipelineState> get_w4a16_gemv_fast_pso(DType dt) {
     if (dt == DType::Float16 || dt == DType::BFloat16) {
       const std::string kname =
           "w4a16_gemv_1_fast_" + scalarToMetalTypeString(dt);
-      if (lib.hasFunction(kname)) {
-        id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      if (lib().hasFunction(kname)) {
+        id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
         mpsRegisterPsoAccessMask((__bridge void*)pso, 0x1Fu, 0x20u);
         cache[dslot] = pso;
       }
@@ -415,8 +417,8 @@ id<MTLComputePipelineState> get_w4a16_gemm_nax_staged_pso(int bm_slot, DType dt)
     const std::string kname =
         std::string("w4a16_gemm_nax_staged_") + kBmTag[bm_slot] +
         scalarToMetalTypeString(dt);
-    if (lib.hasFunction(kname)) {
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+    if (lib().hasFunction(kname)) {
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       mpsRegisterPsoAccessMask((__bridge void*)pso, 0x1Fu, 0x20u);
       cache[bm_slot][dslot] = pso;
     }
@@ -437,8 +439,8 @@ id<MTLComputePipelineState> get_w4a16_gemm_mpp_pso(int bm_slot, DType dt) {
     const std::string kname =
         std::string("w4a16_gemm_mpp_") + kBmTag[bm_slot] +
         scalarToMetalTypeString(dt);
-    if (lib.hasFunction(kname)) {
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+    if (lib().hasFunction(kname)) {
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       mpsRegisterPsoAccessMask((__bridge void*)pso, 0x1Fu, 0x20u);
       cache[bm_slot][dslot] = pso;
     }
@@ -452,7 +454,7 @@ id<MTLComputePipelineState> get_w4a16_gemm_pso(DType dt) {
   static id<MTLComputePipelineState> cache[3] = {nil, nil, nil};
   if (cache[dslot] == nil) {
     id<MTLComputePipelineState> pso =
-        lib.getPipelineStateForFunc("w4a16_gemm_" + scalarToMetalTypeString(dt));
+        lib().getPipelineStateForFunc("w4a16_gemm_" + scalarToMetalTypeString(dt));
     mpsRegisterPsoAccessMask((__bridge void*)pso, 0x1Fu, 0x20u);
     cache[dslot] = pso;
   }
@@ -775,7 +777,7 @@ Tensor weight_int8pack_mm_kernel(const Tensor& self, const Tensor& mat2,
           ? "int8pack_mv_" + scalarToMetalTypeString(input_dt)
           : "large_m_int8pack_mm_" + scalarToMetalTypeString(input_dt);
       id<MTLComputePipelineState> PSO =
-          lib.getPipelineStateForFunc(kernel);
+          lib().getPipelineStateForFunc(kernel);
       [computeEncoder setComputePipelineState:PSO];
       mtl_setArgs(computeEncoder, A, B, S, output, sizes);
       if (M < 12) {
@@ -837,7 +839,7 @@ Tensor convert_weight_to_int4pack_kernel(const Tensor& in,
       @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
         id<MTLComputePipelineState> pso =
-            lib.getPipelineStateForFunc("int32_codes_to_int4pack");
+            lib().getPipelineStateForFunc("int32_codes_to_int4pack");
         [enc setComputePipelineState:pso];
         mtl_setArgs(enc, weight, weight_packed, num_bytes);
         mtl_dispatch1DJob(enc, pso, static_cast<NSUInteger>((num_bytes + 3) / 4));
@@ -866,7 +868,7 @@ Tensor convert_weight_to_int4pack_kernel(const Tensor& in,
     @autoreleasepool {
       id<MTLComputeCommandEncoder> computeEncoder = mpsStream->commandEncoder();
       id<MTLComputePipelineState> PSO =
-          lib.getPipelineStateForFunc("weight_to_int4pack");
+          lib().getPipelineStateForFunc("weight_to_int4pack");
       [computeEncoder setComputePipelineState:PSO];
       mtl_setArgs(computeEncoder, weight, weight_packed, sizes);
       [computeEncoder dispatchThreads:MTLSizeMake(N, Kdiv2 / 4, 1)
@@ -1026,7 +1028,7 @@ Tensor quantize_per_tensor_kernel(const Tensor& self, double scale,
     run_serialized(mpsStream->queue(), ^{
       @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-        id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+        id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
         [enc setComputePipelineState:pso];
         mtl_setArgs(enc, input, codes, params);
         mtl_dispatch1DJob(enc, pso, static_cast<NSUInteger>((numel + 3) / 4));
@@ -1141,7 +1143,7 @@ Tensor quantize_per_channel_kernel(const Tensor& self, const Tensor& scales,
     run_serialized(mpsStream->queue(), ^{
       @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-        id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+        id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
         [enc setComputePipelineState:pso];
         mtl_setArgs(enc, input, sc, zp, codes, params);
         mtl_dispatch1DJob(enc, pso, static_cast<NSUInteger>((numel + 3) / 4));
@@ -1233,7 +1235,7 @@ Tensor dequantize_self_kernel(const Tensor& self) {
     run_serialized(mpsStream->queue(), ^{
       @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-        id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+        id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
         [enc setComputePipelineState:pso];
         mtl_setArgs(enc, input, out, params);
         mtl_dispatch1DJob(enc, pso, static_cast<NSUInteger>((numel + 3) / 4));
@@ -1287,7 +1289,7 @@ Tensor dequantize_self_kernel(const Tensor& self) {
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       mtl_setArgs(enc, input, sc, zp, out, params);
       mtl_dispatch1DJob(enc, pso, static_cast<NSUInteger>((numel + 3) / 4));
@@ -1510,7 +1512,7 @@ Tensor& scaled_mm_out_mps_kernel(
           const uint32_t m_tile = (M <= 1) ? 1u : 4u;
           const std::string kname = "fp8_scaled_gemv_nn_" +
                                     std::to_string(m_tile) + "_" + out_suffix;
-          id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+          id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
           [enc setComputePipelineState:pso];
           bind_raw_buffer(enc, self, 0);
           bind_raw_buffer(enc, mat2, 1);
@@ -1528,7 +1530,7 @@ Tensor& scaled_mm_out_mps_kernel(
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
           const std::string kname = "fp8_scaled_gemv_nt_" + out_suffix;
-          id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+          id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
           [enc setComputePipelineState:pso];
           bind_raw_buffer(enc, self, 0);
           bind_raw_buffer(enc, mat2, 1);
@@ -1545,7 +1547,7 @@ Tensor& scaled_mm_out_mps_kernel(
         }
       } else if (is_blockwise) {
         const std::string kname = "fp8_scaled_mm_blk_" + out_suffix;
-        id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+        id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
         [enc setComputePipelineState:pso];
         bind_raw_buffer(enc, self, 0);
         bind_raw_buffer(enc, mat2, 1);
@@ -1565,8 +1567,8 @@ Tensor& scaled_mm_out_mps_kernel(
             std::string(b_col_major ? "fp8_scaled_mm_tr_mpp_nt_"
                                     : "fp8_scaled_mm_tr_mpp_nn_") +
             out_suffix;
-        if (use_mpp && lib.hasFunction(mpp_kname)) {
-          id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(mpp_kname);
+        if (use_mpp && lib().hasFunction(mpp_kname)) {
+          id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(mpp_kname);
           [enc setComputePipelineState:pso];
           bind_raw_buffer(enc, self, 0);
           bind_raw_buffer(enc, mat2, 1);
@@ -1583,7 +1585,7 @@ Tensor& scaled_mm_out_mps_kernel(
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
           const std::string kname = "fp8_scaled_mm_tr_" + out_suffix;
-          id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+          id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
           [enc setComputePipelineState:pso];
           bind_raw_buffer(enc, self, 0);
           bind_raw_buffer(enc, mat2, 1);
@@ -1674,7 +1676,7 @@ std::tuple<Tensor, Tensor> mxfp4_pack_mps_kernel(const Tensor& weight,
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       mtl_setArgs(enc, w, packed, e8m0, params);
       mtl_dispatch1DJob(enc, pso, static_cast<NSUInteger>(num_blocks));
@@ -1713,7 +1715,7 @@ Tensor mxfp4_dequant_mps_kernel(const Tensor& packed, const Tensor& e8m0,
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       mtl_setArgs(enc, pc, sc, out, params);
       mtl_dispatch1DJob(enc, pso, static_cast<NSUInteger>((num_bytes + 3) / 4));
@@ -1764,7 +1766,7 @@ Tensor mxfp4_gemv_mps_kernel(const Tensor& x, const Tensor& packed,
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       mtl_setArgs(enc, xc, pc, sc, out, params);
       const NSUInteger gx = static_cast<NSUInteger>((N + 15) / 16);
@@ -1817,7 +1819,7 @@ std::tuple<Tensor, Tensor, Tensor> nf4_pack_mps_kernel(const Tensor& weight,
     run_serialized(mpsStream->queue(), ^{
       @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-        id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+        id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
         [enc setComputePipelineState:pso];
         mtl_setArgs(enc, w, packed, raw_absmax, params);
         mtl_dispatch1DJob(enc, pso, static_cast<NSUInteger>(num_blocks));
@@ -1836,7 +1838,7 @@ std::tuple<Tensor, Tensor, Tensor> nf4_pack_mps_kernel(const Tensor& weight,
         @autoreleasepool {
           id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
           id<MTLComputePipelineState> pso =
-              lib.getPipelineStateForFunc("nf4_double_quant_row_kernel");
+              lib().getPipelineStateForFunc("nf4_double_quant_row_kernel");
           [enc setComputePipelineState:pso];
           mtl_setArgs(enc, raw_absmax, s1_u8, s2, dims);
           [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(N), 1, 1)
@@ -1910,7 +1912,7 @@ Tensor nf4_dequant_mps_kernel(const Tensor& packed, const Tensor& scale,
     run_serialized(mpsStream->queue(), ^{
       @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-        id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+        id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
         [enc setComputePipelineState:pso];
         mtl_setArgs(enc, pc, sc, qf_bind, zero_mean, zero_mean, out, mparams);
         mtl_dispatch1DJob(enc, pso, static_cast<NSUInteger>((num_bytes + 3) / 4));
@@ -1949,7 +1951,7 @@ Tensor nf4_dequant_mps_kernel(const Tensor& packed, const Tensor& scale,
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       mtl_setArgs(enc, pc, sc, s2_bind, out, params);
       mtl_dispatch1DJob(enc, pso, static_cast<NSUInteger>((num_bytes + 3) / 4));
@@ -2019,7 +2021,7 @@ Tensor nf4_gemv_mps_kernel(const Tensor& x, const Tensor& packed,
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       mtl_setArgs(enc, xc, pc, sc, s2_bind, out, params);
       const NSUInteger gx = static_cast<NSUInteger>((N + 15) / 16);
@@ -2979,7 +2981,7 @@ std::tuple<Tensor, Tensor> fake_quantize_per_tensor_affine_cachemask_mps_kernel(
     run_serialized(mpsStream->queue(), ^{
       @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-        id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+        id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
         [enc setComputePipelineState:pso];
         bind_raw_buffer(enc, in_c, 0);
         bind_raw_buffer(enc, out, 1);
@@ -3063,7 +3065,7 @@ fake_quantize_per_tensor_affine_cachemask_tensor_qparams_mps_kernel(
     run_serialized(mpsStream->queue(), ^{
       @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-        id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+        id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
         [enc setComputePipelineState:pso];
         bind_raw_buffer(enc, in_c, 0);
         bind_raw_buffer(enc, sc, 1);
@@ -3136,7 +3138,7 @@ Tensor fake_quantize_cachemask_backward_mps_kernel(const Tensor& grad,
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, gc, 0);
       bind_raw_buffer(enc, mc, 1);
@@ -3220,7 +3222,7 @@ fake_quantize_learnable_per_tensor_affine_backward_mps_kernel(
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
       id<MTLComputePipelineState> pso =
-          lib.getPipelineStateForFunc("fake_quant_learnable_bwd_f32");
+          lib().getPipelineStateForFunc("fake_quant_learnable_bwd_f32");
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, xc, 0);
       bind_raw_buffer(enc, gc, 1);
@@ -3312,7 +3314,7 @@ fake_quantize_per_channel_affine_cachemask_mps_kernel(
     run_serialized(mpsStream->queue(), ^{
       @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-        id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+        id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
         [enc setComputePipelineState:pso];
         bind_raw_buffer(enc, in_c, 0);
         bind_raw_buffer(enc, sc, 1);
@@ -3430,7 +3432,7 @@ fake_quantize_learnable_per_channel_affine_backward_mps_kernel(
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
       id<MTLComputePipelineState> pso =
-          lib.getPipelineStateForFunc("fake_quant_learnable_bwd_f32");
+          lib().getPipelineStateForFunc("fake_quant_learnable_bwd_f32");
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, xc, 0);
       bind_raw_buffer(enc, gc, 1);
@@ -3569,7 +3571,7 @@ std::tuple<Tensor, Tensor> fused_moving_avg_obs_fq_helper_mps_kernel(
         @autoreleasepool {
           id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
           id<MTLComputePipelineState> pso =
-              lib.getPipelineStateForFunc("moving_avg_minmax_f32");
+              lib().getPipelineStateForFunc("moving_avg_minmax_f32");
           [enc setComputePipelineState:pso];
           bind_raw_buffer(enc, mn, 0);
           bind_raw_buffer(enc, mx, 1);
@@ -3609,7 +3611,7 @@ std::tuple<Tensor, Tensor> fused_moving_avg_obs_fq_helper_mps_kernel(
       @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
         id<MTLComputePipelineState> pso =
-            lib.getPipelineStateForFunc("choose_qparams_f32");
+            lib().getPipelineStateForFunc("choose_qparams_f32");
         [enc setComputePipelineState:pso];
         bind_raw_buffer(enc, fq, 0);
         bind_raw_buffer(enc, rmin_c, 1);
@@ -3642,7 +3644,7 @@ std::tuple<Tensor, Tensor> fused_moving_avg_obs_fq_helper_mps_kernel(
       @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
         id<MTLComputePipelineState> pso =
-            lib.getPipelineStateForFunc("moving_avg_minmax_f32");
+            lib().getPipelineStateForFunc("moving_avg_minmax_f32");
         [enc setComputePipelineState:pso];
         bind_raw_buffer(enc, mn, 0);
         bind_raw_buffer(enc, mx, 1);
@@ -3822,7 +3824,7 @@ Tensor quantize_affine_mps_impl(
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, input, 0);
       bind_raw_buffer(enc, out, 1);
@@ -3912,7 +3914,7 @@ Tensor quantize_affine_float8_mps_kernel(const Tensor& self,
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
       id<MTLComputePipelineState> pso =
-          lib.getPipelineStateForFunc("quantize_affine_float8_group");
+          lib().getPipelineStateForFunc("quantize_affine_float8_group");
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, input, 0);
       bind_raw_buffer(enc, out, 1);
@@ -3970,7 +3972,7 @@ Tensor dequantize_affine_float8_mps_kernel(const Tensor& self,
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
       id<MTLComputePipelineState> pso =
-          lib.getPipelineStateForFunc("dequantize_affine_float8_group");
+          lib().getPipelineStateForFunc("dequantize_affine_float8_group");
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, input, 0);
       bind_raw_buffer(enc, out, 1);
@@ -4028,7 +4030,7 @@ Tensor choose_scale_float8_mps_kernel(
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
       id<MTLComputePipelineState> pso =
-          lib.getPipelineStateForFunc("choose_scale_float8_group");
+          lib().getPipelineStateForFunc("choose_scale_float8_group");
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, input, 0);
       bind_raw_buffer(enc, out, 1);
@@ -4080,7 +4082,7 @@ std::tuple<Tensor, Tensor> quantize_rowwise_int_mps_impl(
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, xc, 0);
       bind_raw_buffer(enc, codes, 1);
@@ -4155,7 +4157,7 @@ std::tuple<Tensor, Tensor> quantize_fp8_rowwise_mps_kernel(const Tensor& self,
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, xc, 0);
       bind_raw_buffer(enc, codes, 1);
@@ -4211,7 +4213,7 @@ Tensor int8_mm_rescale_epilogue_mps_kernel(
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, oc, 0);
       bind_raw_buffer(enc, rs, 1);
@@ -4274,7 +4276,7 @@ Tensor weight_fp8_mm_mps_kernel(const Tensor& self,
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, wc, 0);
       bind_raw_buffer(enc, sc, 1);
@@ -4321,7 +4323,7 @@ std::tuple<Tensor, Tensor, Tensor> nvfp4_pack_mps_kernel(const Tensor& weight) {
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso1 = lib.getPipelineStateForFunc(k1);
+      id<MTLComputePipelineState> pso1 = lib().getPipelineStateForFunc(k1);
       [enc setComputePipelineState:pso1];
       bind_raw_buffer(enc, w, 0);
       bind_raw_buffer(enc, raw_scales, 1);
@@ -4329,7 +4331,7 @@ std::tuple<Tensor, Tensor, Tensor> nvfp4_pack_mps_kernel(const Tensor& weight) {
       [enc setBytes:&nb length:sizeof(nb) atIndex:3];
       mtl_dispatch1DJob(enc, pso1, static_cast<NSUInteger>(num_blocks));
 
-      id<MTLComputePipelineState> pso2 = lib.getPipelineStateForFunc(k2);
+      id<MTLComputePipelineState> pso2 = lib().getPipelineStateForFunc(k2);
       [enc setComputePipelineState:pso2];
       bind_raw_buffer(enc, w, 0);
       bind_raw_buffer(enc, raw_scales, 1);
@@ -4370,7 +4372,7 @@ Tensor nvfp4_dequant_mps_kernel(const Tensor& packed,
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, pc, 0);
       bind_raw_buffer(enc, sc, 1);
@@ -4430,7 +4432,7 @@ Tensor nvfp4_gemv_mps_kernel(const Tensor& self,
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, xc, 0);
       bind_raw_buffer(enc, pc, 1);
@@ -4478,7 +4480,7 @@ std::tuple<Tensor, Tensor> mxfp8_pack_mps_kernel(const Tensor& weight,
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, w, 0);
       bind_raw_buffer(enc, qdata, 1);
@@ -4519,7 +4521,7 @@ Tensor mxfp8_dequant_mps_kernel(const Tensor& qdata,
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, qc, 0);
       bind_raw_buffer(enc, sc, 1);
@@ -4567,7 +4569,7 @@ Tensor mxfp8_gemv_mps_kernel(const Tensor& x,
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, xc, 0);
       bind_raw_buffer(enc, qc, 1);
@@ -4676,7 +4678,7 @@ Tensor dyn_quant_matmul_4bit_mps_kernel(
       @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
         id<MTLComputePipelineState> pso =
-            lib.getPipelineStateForFunc("dyn_quant_matmul_4bit_f32");
+            lib().getPipelineStateForFunc("dyn_quant_matmul_4bit_f32");
         [enc setComputePipelineState:pso];
         bind_raw_buffer(enc, xf, 0);
         bind_raw_buffer(enc, codes, 1);
@@ -4743,7 +4745,7 @@ Tensor quantized_binary_mps_impl(
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, ac, 0);
       bind_raw_buffer(enc, bc, 1);
@@ -4833,7 +4835,7 @@ Tensor quantized_activation_mps_impl(
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, x, 0);
       bind_raw_buffer(enc, out, 1);
@@ -4990,7 +4992,7 @@ Tensor quantized_scalar_mps_kernel(const Tensor& input, double value,
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, x, 0);
       bind_raw_buffer(enc, out, 1);
@@ -5078,7 +5080,7 @@ Tensor quantized_cat_mps_impl(const std::vector<Tensor>& tensors,
       run_serialized(mpsStream->queue(), ^{
         @autoreleasepool {
           id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-          id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+          id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
           [enc setComputePipelineState:pso];
           bind_raw_buffer(enc, tc, 0);
           bind_raw_buffer(enc, out, 1);
@@ -5192,7 +5194,7 @@ Tensor quantized_linear_mps_kernel(
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
       id<MTLComputePipelineState> pso =
-          lib.getPipelineStateForFunc("quant_linear_qint8");
+          lib().getPipelineStateForFunc("quant_linear_qint8");
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, x, 0);
       bind_raw_buffer(enc, w, 1);
@@ -5290,7 +5292,7 @@ Tensor quantized_linear_dynamic_mps_kernel(
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
       id<MTLComputePipelineState> pso1 =
-          lib.getPipelineStateForFunc("quant_dynamic_row_qint8");
+          lib().getPipelineStateForFunc("quant_dynamic_row_qint8");
       [enc setComputePipelineState:pso1];
       bind_raw_buffer(enc, x, 0);
       bind_raw_buffer(enc, xs, 1);
@@ -5300,7 +5302,7 @@ Tensor quantized_linear_dynamic_mps_kernel(
       mtl_dispatch1DJob(enc, pso1, static_cast<NSUInteger>(M));
 
       id<MTLComputePipelineState> pso2 =
-          lib.getPipelineStateForFunc("quant_linear_dynamic_qint8");
+          lib().getPipelineStateForFunc("quant_linear_dynamic_qint8");
       [enc setComputePipelineState:pso2];
       bind_raw_buffer(enc, xq, 0);
       bind_raw_buffer(enc, xzp, 1);
@@ -5414,7 +5416,7 @@ Tensor quantized_conv3d_mps_kernel(
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
       id<MTLComputePipelineState> pso =
-          lib.getPipelineStateForFunc("quant_conv3d_qint8");
+          lib().getPipelineStateForFunc("quant_conv3d_qint8");
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, in_c, 0);
       bind_raw_buffer(enc, w_c, 1);
@@ -5645,7 +5647,7 @@ Tensor quantized_pool_nd_mps_impl(
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, in_c, 0);
       bind_raw_buffer(enc, out, 1);
@@ -5784,7 +5786,7 @@ Tensor quantized_batch_norm_mps_impl(
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, x, 0);
       bind_raw_buffer(enc, w, 1);
@@ -5870,7 +5872,7 @@ Tensor quantized_norm_mps_impl(
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, x, 0);
       bind_raw_buffer(enc, w, 1);
@@ -5960,7 +5962,7 @@ Tensor quantized_softmax_mps_kernel(const Tensor& input,
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, x, 0);
       bind_raw_buffer(enc, out, 1);
@@ -6036,7 +6038,7 @@ Tensor quantized_matmul_mps_kernel(const Tensor& a,
   run_serialized(mpsStream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
-      id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc(kname);
+      id<MTLComputePipelineState> pso = lib().getPipelineStateForFunc(kname);
       [enc setComputePipelineState:pso];
       bind_raw_buffer(enc, ac, 0);
       bind_raw_buffer(enc, bc, 1);
@@ -6069,7 +6071,7 @@ std::tuple<Tensor, Tensor> quantized_weight_prepack_mps_kernel(
       @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
         id<MTLComputePipelineState> pso =
-            lib.getPipelineStateForFunc("quant_pack_weight_codes");
+            lib().getPipelineStateForFunc("quant_pack_weight_codes");
         [enc setComputePipelineState:pso];
         bind_raw_buffer(enc, w, 0);
         bind_raw_buffer(enc, packed, 1);
@@ -6201,7 +6203,7 @@ Tensor quantized_packed_run_mps_kernel(
         id<MTLComputeCommandEncoder> enc = mpsStream->commandEncoder();
         if (use_cols) {
           id<MTLComputePipelineState> pso_col =
-              lib.getPipelineStateForFunc(col_kname);
+              lib().getPipelineStateForFunc(col_kname);
           [enc setComputePipelineState:pso_col];
           bind_raw_buffer(enc, x_c, 0);
           bind_raw_buffer(enc, cols, 1);
@@ -6209,7 +6211,7 @@ Tensor quantized_packed_run_mps_kernel(
           mtl_dispatch1DJob(enc, pso_col, static_cast<NSUInteger>(col_total));
         }
         id<MTLComputePipelineState> pso_run =
-            lib.getPipelineStateForFunc(run_kname);
+            lib().getPipelineStateForFunc(run_kname);
         [enc setComputePipelineState:pso_run];
         bind_raw_buffer(enc, run_x, 0);
         bind_raw_buffer(enc, w_c, 1);

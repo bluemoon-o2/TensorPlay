@@ -193,6 +193,23 @@ class TestDualStandardMetallibAndPackaging:
         assert 'list(APPEND _tp_lib_rpath "${_tp_omp_lib_dir}")' not in root_cmake
         assert 'list(APPEND _tp_ext_rpath "${_tp_omp_lib_dir}")' not in root_cmake
 
+    def test_no_eager_static_metal_shader_library_init(self) -> None:
+        repo = _require_repo_root()
+        mps_dir = repo / "p10" / "src" / "backend" / "mps"
+        bad_pattern = re.compile(
+            r"^\s*static\s+auto&\s+\w+\s*=\s*MetalShaderLibrary::getBundledLibrary\s*\(",
+            re.MULTILINE,
+        )
+        offenders = [
+            p.name
+            for p in sorted(mps_dir.glob("*.mm"))
+            if bad_pattern.search(p.read_text(encoding="utf-8"))
+        ]
+        assert not offenders, (
+            "Eager file-scope MetalShaderLibrary::getBundledLibrary() crashes "
+            f"import on GPU-less macOS hosts: {offenders}"
+        )
+
     def test_p10_cmake_dual_standard_metallib_and_runtime_bundle(self) -> None:
         repo = _require_repo_root()
         p10_cmake = (repo / "p10" / "CMakeLists.txt").read_text(encoding="utf-8")

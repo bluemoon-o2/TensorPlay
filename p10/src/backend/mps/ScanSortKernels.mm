@@ -23,7 +23,9 @@ namespace tensorplay {
 namespace mps {
 
 // The bundled Metal shader library (ScanSort.metal).
-static auto& lib = MetalShaderLibrary::getBundledLibrary();
+static inline MetalShaderLibrary& lib() {
+  return MetalShaderLibrary::getBundledLibrary();
+}
 
 namespace {
 
@@ -56,7 +58,7 @@ void dispatch_scan(const std::string& kernel_name, const Tensor& src,
                const Tensor& result, int64_t d_size, int64_t inner,
                int64_t outer) {
   Tensor src_c = materializeForGraph(src);
-  auto pso = lib.getPipelineStateForFunc(kernel_name);
+  auto pso = lib().getPipelineStateForFunc(kernel_name);
   const int d_size_i = static_cast<int>(d_size);
   const int inner_i = static_cast<int>(inner);
   const int outer_i = static_cast<int>(outer);
@@ -80,7 +82,7 @@ void dispatch_scan(const std::string& kernel_name, const Tensor& src,
 void dispatch_row_scan(const std::string& kernel_name, const Tensor& src,
                        const Tensor& result, int64_t rows, int64_t len) {
   Tensor src_c = materializeForGraph(src);
-  auto pso = lib.getPipelineStateForFunc(kernel_name);
+  auto pso = lib().getPipelineStateForFunc(kernel_name);
   const std::array<uint32_t, 2> sizes = {static_cast<uint32_t>(rows),
                                          static_cast<uint32_t>(len)};
   constexpr uint32_t kReadsPerThread = 4;
@@ -308,7 +310,7 @@ std::tuple<Tensor, Tensor> sort_kernel(const Tensor& self, int64_t dim,
     while (tptg * kSortLanes < d_size) {
       tptg <<= 1;
     }
-    auto pso = lib.getPipelineStateForFunc(
+    auto pso = lib().getPipelineStateForFunc(
         "sort_merge_" + dtype_str + "_tptg" + std::to_string(tptg));
     const int d_size_i = static_cast<int>(d_size);
     const int inner_i = static_cast<int>(inner);
@@ -357,15 +359,15 @@ std::tuple<Tensor, Tensor> sort_kernel(const Tensor& self, int64_t dim,
   Tensor buf_i = Tensor::empty({num_slices, static_cast<int64_t>(padded)},
                                DType::UInt32, self_c.device());
 
-  auto init_pso = lib.getPipelineStateForFunc("bitonic_init_" + dtype_str);
+  auto init_pso = lib().getPipelineStateForFunc("bitonic_init_" + dtype_str);
   auto local_init_pso =
-      lib.getPipelineStateForFunc("bitonic_local_init_" + dtype_str);
+      lib().getPipelineStateForFunc("bitonic_local_init_" + dtype_str);
   auto global_step_pso =
-      lib.getPipelineStateForFunc("bitonic_global_step_" + dtype_str);
+      lib().getPipelineStateForFunc("bitonic_global_step_" + dtype_str);
   auto local_merge_pso =
-      lib.getPipelineStateForFunc("bitonic_local_merge_" + dtype_str);
+      lib().getPipelineStateForFunc("bitonic_local_merge_" + dtype_str);
   auto extract_pso =
-      lib.getPipelineStateForFunc("bitonic_extract_" + dtype_str);
+      lib().getPipelineStateForFunc("bitonic_extract_" + dtype_str);
 
   MPSStream* stream = getCurrentMPSStream();
   run_serialized(stream->queue(), ^() {
@@ -459,7 +461,7 @@ void dispatch_cumminmax_into(const Tensor& self, Tensor& values,
   Tensor idx_buf =
       idx_direct ? indices : Tensor::empty(shape, DType::Int64, src_c.device());
 
-  auto pso = lib.getPipelineStateForFunc(kname);
+  auto pso = lib().getPipelineStateForFunc(kname);
   const int d_size_i = static_cast<int>(d_size);
   const int inner_i = static_cast<int>(inner);
   const int outer_i = static_cast<int>(outer);
