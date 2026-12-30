@@ -80,7 +80,7 @@ P10 采用单字侵入式引用计数，将强引用计数（32 位）、弱引�
 
 \textbf{原生 CuTe FlashAttention 统一内核。} 受 FlashAttention-2 分块片上规约思想~\cite{dao2023fa2} 启发，P10 基于 CuTe 层次化张量抽象实现了统一的前反向注意力内核家族：完整覆盖 32 至 256 的头维度，原生支持分组查询注意力（GQA）、变长紧凑打包序列与嵌套不规则张量（NJT），兼容任意页大小的 128 位异步拷贝分页 KV 缓存，并内置滑动窗口、ALiBi 位置偏置、软截断与确定性反向传播模式；在反向路径上直接以零拷贝融合布局产出合并的 $dQKV$ 梯度，省去三份独立梯度张量的拼接访存。
 
-\textbf{原生复数线性代数与原生 NCCL 进程组。} 针对量子模拟与科学计算中的复数矩阵分解需求，P10 直接对接 cuSOLVER 原生复数例程，在真机基准中较主机回退路径实现 \textbf{1,481$\times$--1,950$\times$} 加速。在多卡通信层，内置原生 C++ NCCL 进程组配备独立看门狗与飞行记录器（Flight Recorder）用于死锁轨迹留存，复数张量以零拷贝双倍浮点视图直通集合通信，并在 SM90+ 硬件上支持原生 FP8 通信传输。
+\textbf{原生复数线性代数、原生线性注意力与无同步集合通信。} 针对量子模拟与科学计算中的复数矩阵分解需求，P10 直接对接 cuSOLVER 原生复数例程，在真机基准中较主机回退路径实现 \textbf{1,481$\times$--1,950$\times$} 加速。针对门控线性注意力（GatedDeltaNet）与双矩阵乘融合路径，P10 将六个分块线性注意力内核（\texttt{\_gdn\_chunk\_decay}、\texttt{\_gdn\_unit\_lower\_tri\_inv}、\texttt{\_gdn\_chunk\_scan} 及其完整反向核）以及融合双矩阵乘累加原语 \texttt{\_mm\_plus\_mm} / \texttt{\_mm\_plus\_mm.out} 晋升为一等原生 C++ 分发算子，内置原生自动微分节点与 Meta 形状推导核；同步泛化 FP8 \texttt{\_scaled\_mm} 分块缩放内核，并针对 CPU 路径深度优化了 \texttt{deform\_conv2d}、融合 RoPE 与 NeoX RoPE 内核。在多卡通信层，内置原生 C++ NCCL 进程组配备独立看门狗与飞行记录器（Flight Recorder）用于死锁轨迹留存，复数张量以零拷贝双倍浮点视图直通集合通信，并在 SM90+ 硬件上支持原生 FP8 通信传输。
 
 \subsection{128 位无锁正交分发与纯 C11 Stable ABI v1.0}
 \label{subsec:core-dispatch-abi}
@@ -89,11 +89,12 @@ P10 采用单字侵入式引用计数，将强引用计数（32 位）、弱引�
 
 \begin{table}[htbp]
   \centering
-  \renewcommand{\arraystretch}{1.06}
+  \renewcommand{\arraystretch}{1.18}
   \caption{TensorPlay 128 位正交分发键位图（85 个已分配键 + 43 个未来扩展预留位）}
   \label{tab:dispatch-keys}
-  \begin{tabularx}{\textwidth}{@{}p{1.9cm}p{2.7cm}p{1.5cm}X@{}}
-    \toprule
+  \begin{tabularx}{\textwidth}{@{}>{\RaggedRight\arraybackslash}p{1.9cm}>{\RaggedRight\arraybackslash}p{2.7cm}>{\RaggedRight\arraybackslash}p{1.4cm}Y@{}}
+    \toprule[1pt]
+    \rowcolor{tptblhead}
     \textbf{位区间} & \textbf{分层类别} & \textbf{键数量} & \textbf{核心语义与执行优先级（高位优先）} \\
     \midrule
     85--127 & 预留扩展区 & 43 & 为未来新型加速器家族与编译变换预留，无需改动 ABI 结构。 \\
@@ -109,7 +110,7 @@ P10 采用单字侵入式引用计数，将强引用计数（32 位）、弱引�
   \end{tabularx}
 \end{table}
 
-在并发调度上，分发器采用“无锁读-拷贝-更新（RCU）开放寻址注册表 + 定长 85 槽原子内核分发表”两级架构，承载 3,250 个算子契约。即时执行热路径全程无需获取互斥锁，仅执行单次原子 Acquire 加载与间接函数调用：在 CPU 即时执行基准中实现 \textbf{1.18$\times$--3.31$\times$} 加速，自定义算子空载分发延迟低至 \textbf{0.31--0.32 $\mu$s}（提速 \textbf{10.24$\times$--10.84$\times$}）。
+在并发调度上，分发器采用“无锁读-拷贝-更新（RCU）开放寻址注册表 + 定长 85 槽原子内核分发表”两级架构，承载 \textbf{3,402 个原生算子契约}。即时执行热路径全程无需获取互斥锁，仅执行单次原子 Acquire 加载与间接函数调用：在 CPU 即时执行基准中实现 \textbf{1.18$\times$--3.31$\times$} 加速，自定义算子空载分发延迟低至 \textbf{0.31--0.32 $\mu$s}（提速 \textbf{10.24$\times$--10.84$\times$}）。
 
 为了使寒武纪、昇腾、摩尔线程与燧原等树外加速器插件不再受宿主编译器升级与 C++ 类布局变动的牵连，TensorPlay 在核引擎与外部扩展之间建立了纯 C11 标准的稳定二进制防火墙（\textbf{Stable ABI v1.0}），如图~\ref{fig:dispatch-abi} 所示。整套接口仅导出 \textbf{84 个纯 C 符号}，不含任何 C++ 标准库模板、RTTI 或跨界异常；所有核心对象封装为不透明指针，错误通过整型状态码加线程局部诊断槽传递，分配器、设备钩子与计时器虚表均携带自身字节长度（\texttt{struct\_size}）以实现向前版本兼容，并提供“批量主机回退注册”原语帮助新芯片在数天内先跑通端到端正确性，再逐热点替换为原生内核。
 
@@ -124,7 +125,7 @@ P10 采用单字侵入式引用计数，将强引用计数（32 位）、弱引�
       \scriptsize 合并输入键集 $\oplus$ 线程局部掩码 $\rightarrow$ 硬件 \texttt{countl\_zero} $O(1)$
     };
     \node[tpcard, minimum width=6.7cm, minimum height=0.88cm, anchor=north west] (rcu) at (0, 2.55) {
-      \textbf{无锁 RCU 算子注册表}（3,250 契约 $\cdot$ 85 槽表）\\[-1pt]
+      \textbf{无锁 RCU 算子注册表}（3,402 契约 $\cdot$ 85 槽表）\\[-1pt]
       \scriptsize 单次原子 Acquire 加载 + 间接调用 $\rightarrow$ 0.31 $\mu$s 空载分发
     };
     \node[tpgreencard, minimum width=3.20cm, minimum height=0.82cm, anchor=north west] (unbox) at (0, 1.20) {
@@ -237,20 +238,32 @@ P10 采用单字侵入式引用计数，将强引用计数（32 位）、弱引�
 将反向微分、前向双数与 \texttt{vmap} 统一建立在 128 位正交分发矩阵之上，而非零散的 Python 装饰器外挂，带来的直接工程红利是\textbf{变换可自由嵌套组合}：算法研究者可以用三行声明式组合同时求取大批量样本的逐样本黑塞-向量积，底层依然沿用无锁 RCU 分发、P10 零同步分组内核与 Stax 图融合，无需为每类二阶优化或物理仿真手写专用 CUDA 代码。
 \end{tpinsight}
 
-表~\ref{tab:core-runtime-summary} 汇总了 TensorPlay 核引擎（P10 与 TPX）的关键体系结构规格与基准实测指标，作为后续编译层与 Mega 生产栈的底座基线。
+\subsection{Layer 0 规范加速原语注册表与设备无关图捕获}
+\label{subsec:core-layer0-ops-graph}
 
-\begin{table}[H]
+在底层的 128 位分发与 C11 稳定二进制边界之上，上层训练、推理、强化学习与编译图服务仍需要一套高于单个基础张量算子、却低于具体模型实现的“融合原语与计算图捕获接缝”。如果各上层引擎各自编写厂商条件分支与专有内核导入，每新增一款加速芯片便须跨仓重复修改。TensorPlay 在 Layer 0 一次性沉淀了两项统一抽象，使 12 个硬件后端“一次注册、全栈复用”。
+
+\textbf{第一，Layer 0 规范加速原语注册表（\texttt{tensorplay.ops.mega}）。} 该模块首先将全生态收敛为 \textbf{12 个规范化后端}（\texttt{CANONICAL\_BACKENDS}：8 个树内后端 \texttt{cpu}、\texttt{cuda}、\texttt{rocm}、\texttt{metax}、\texttt{corex}、\texttt{dcu}、\texttt{vulkan}、\texttt{mps}，加 4 个树外插件 \texttt{mlu}、\texttt{npu}、\texttt{musa}、\texttt{gcu}），并自动归并常见厂商别名（如 \texttt{maca}/\texttt{mx}$\to$\texttt{metax}、\texttt{ascend}/\texttt{cann}$\to$\texttt{npu}、\texttt{hip}$\to$\texttt{rocm}、\texttt{cambricon}$\to$\texttt{mlu}、\texttt{enflame}/\texttt{tops}$\to$\texttt{gcu}、\texttt{hygon}$\to$\texttt{dcu}、\texttt{iluvatar}/\texttt{ix}$\to$\texttt{corex}）以及运行时 \texttt{PrivateUse1} 重命名结果。围绕 12 类硬件，注册表定义了 \textbf{13 个核心规范原语}（\texttt{CANONICAL\_MEGA\_OPS}：\texttt{paged\_attention}、\texttt{varlen\_flash\_attn}、\texttt{rms\_norm}、\texttt{fused\_rope}、\texttt{swiglu}、\texttt{grouped\_mm}、\texttt{w4a16\_mm}、\texttt{fp8\_mm}、\texttt{fused\_ce}、\texttt{fused\_adamw}、\texttt{deform\_conv2d}、\texttt{pinned\_host\_alloc} 与 \texttt{dequantize\_nf4}），并同模块导出配对的 \texttt{quantize\_nf4} 与分块线性注意力原语 \texttt{gated\_delta\_rule}。各硬件插件通过 \texttt{register\_mega\_op} 按优先级注册一次原生融合实现，热路径借由内存级 \texttt{(op\_name, backend)} 解析缓存直达目标内核，缺省后端则透明回退至可移植 TensorPlay 原语组合。
+
+\textbf{第二，设备无关图捕获与重放接口（\texttt{tp.accelerator.Graph}）。} 为消除上层引擎对 \texttt{CUDAGraph} 的硬编码耦合，\texttt{tensorplay.accelerator} 统一暴露了 \texttt{Graph} 类、\texttt{graph()} 上下文管理器、\texttt{graph\_pool\_handle()}、\texttt{is\_current\_stream\_capturing()} 与 \texttt{is\_graph\_supported()}。后端解析优先查询通过 \texttt{register\_graph\_backend()} 显式注册的适配器，随后按统一名称约定自动探测各设备模块中的 \texttt{Graph}、\texttt{CUDAGraph}、\texttt{MPSGraph}、\texttt{ACLGraph}、\texttt{NPUGraph}、\texttt{MUSAGraph} 与 \texttt{GCUGraph}，从而在 NVIDIA CUDA、Apple MPS、华为昇腾 NPU、摩尔线程 MUSA、燧原 GCU 与寒武纪 MLU 上提供完全一致的录制与低开销重放语义。
+
+表~\ref{tab:core-runtime-summary} 汇总了 TensorPlay 核引擎（P10、TPX 与 Layer 0 统一抽象）的关键体系结构规格与基准实测指标，作为后续编译层与 Mega 生产栈的底座基线。
+
+\begin{table}[htbp]
   \centering
-  \caption{TensorPlay 核引擎（P10 运行时与 TPX 自动微分）关键规格与实测基线汇总}
+  \renewcommand{\arraystretch}{1.20}
+  \caption{TensorPlay 核引擎（P10 运行时、TPX 自动微分与 Layer 0 统一抽象）关键规格与实测基线汇总}
   \label{tab:core-runtime-summary}
-  \begin{tabularx}{\textwidth}{@{}p{2.9cm}p{4.3cm}X@{}}
-    \toprule
-    \textbf{核引擎子系统} & \textbf{核心架构约束 / 规格} & \textbf{实测效果与系统意义} \\
+  \begin{tabularx}{\textwidth}{@{}>{\RaggedRight\arraybackslash}p{2.8cm}>{\RaggedRight\arraybackslash}p{4.3cm}>{\columncolor{tptblfeat}\RaggedRight\arraybackslash}X@{}}
+    \toprule[1pt]
+    \rowcolor{tptblhead}
+    \textbf{核引擎子系统} & \textbf{核心架构约束 / 规格} & \textbf{\color{tpblue}实测效果与系统意义} \\
     \midrule
     侵入式张量对象模型 & 64 位单字强弱引用；存储 $\le 96\text{ B}$、形状步长 $= 96\text{ B}$（5 维 SBO）、张量实现 $\le 216\text{ B}$ & 消除 99\% 以上常规张量与视图的堆分配；无引用环跨语言托管，CPU 小算子提速 \textbf{1.18$\times$--3.31$\times$}。 \\
-    分层显存与原生内核 & 流序池（1 MiB 隔离）+ 显式 2 MiB 对齐 CUDA VMM Arena；零 D2H 分组/FP8/2:4 GEMM 与 CuTe FA & 消除外部碎片与 CUDA Graph 地址漂移；原生 cuSOLVER 复数分解较回退路径提速 \textbf{1,481$\times$--1,950$\times$}。 \\
-    128 位分发与 C11 ABI & 双 64 位字 85 正交键（43 预留）+ RCU 3,250 算子表；纯 C11 84 导出符号 + 版本化虚表 & 自定义算子空载分发降至 \textbf{0.31--0.32 $\mu$s}（提速 \textbf{10.24$\times$--10.84$\times$}）；树外国产硬件插件独立二进制演进。 \\
+    分层显存与原生内核 & 流序池 + 2 MiB 对齐 CUDA VMM Arena；零 D2H 分组/FP8/2:4 GEMM、CuTe FA、原生 \texttt{\_gdn\_*} 与 \texttt{\_mm\_plus\_mm} & 消除外部碎片与 CUDA Graph 地址漂移；原生 cuSOLVER 复数分解提速 \textbf{1,481$\times$--1,950$\times$}，线性注意力晋升为一等分发算子。 \\
+    128 位分发与 C11 ABI & 双 64 位字 85 正交键（43 预留）+ RCU 3,402 算子表；纯 C11 84 导出符号 + 版本化虚表 & 自定义算子空载分发降至 \textbf{0.31--0.32 $\mu$s}（提速 \textbf{10.24$\times$--10.84$\times$}）；树外国产硬件插件独立二进制演进。 \\
     TPX 自动微分与变换 & 冻结依赖表无全局锁 DAG + LIFO 序列最大堆；原生 Compiled AD；302 JVP + 322 \texttt{vmap} 规则 & 压低多分支训练峰值梯度显存与 CPU 锁争抢；任意阶前反向嵌套与批处理变换原生可编译组合。 \\
+    Layer 0 原语与设备图 & \texttt{tensorplay.ops.mega}（13 核心原语 + \texttt{quantize\_nf4} + \texttt{gated\_delta\_rule}，12 规范后端）+ \texttt{tp.accelerator.Graph} & 跨 CUDA/MPS/NPU/MUSA/GCU/MLU 统一融合原语与图捕获重放，上层训练、推理与 RL 零厂商硬编码。 \\
     \bottomrule
   \end{tabularx}
 \end{table}

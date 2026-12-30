@@ -10,14 +10,33 @@ import sys
 
 # -- Path setup ------------------------------------------------------------
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _is_repo_root_entry(entry: str) -> bool:
+    try:
+        path = Path.cwd() if entry == "" else Path(entry)
+        return path.resolve() == _REPO_ROOT
+    except OSError:
+        return False
+
+
 # Prefer a built/installed tensorplay over the in-repo Python sources: the
 # package dir here has no version.py or compiled _C, so importing it directly
-# fails without a source build. Only fall back to the repo root when nothing
-# is installed, e.g. for a plain `make html` after an in-place build.
+# fails without a source build. Strip any repo-root entry (including "" when
+# sphinx-build is invoked from the repo root) before trying to import, and
+# only fall back to the repo root when nothing is installed (e.g. an in-place
+# source build).
+_orig_sys_path = list(sys.path)
+sys.path[:] = [p for p in _orig_sys_path if not _is_repo_root_entry(p)]
 try:
     import tensorplay  # noqa: E402,F401
-except ModuleNotFoundError:
-    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+except ModuleNotFoundError as _exc:
+    if _exc.name != "tensorplay":
+        raise
+    sys.path[:] = _orig_sys_path
+    if str(_REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT))
     import tensorplay  # noqa: E402,F401
 
 # The API prose docstrings are attached lazily by this module; autodoc reads
@@ -36,7 +55,6 @@ version = release
 # -- GitHub source link configuration (sphinx.ext.linkcode) ------------------
 
 _GITHUB_REPO_URL = "https://github.com/bluemoon-o2/TensorPlay"
-_REPO_ROOT = Path(__file__).resolve().parents[2]
 _TENSORPLAY_PKG_DIR = Path(tensorplay.__file__).resolve().parent
 # Build-generated files that exist inside installed wheels but are not tracked
 # in the Git repository.

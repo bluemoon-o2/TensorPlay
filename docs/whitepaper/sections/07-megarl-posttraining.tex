@@ -6,7 +6,7 @@
 
 面向复杂数学推理、代码生成与多轮工具调用的强化学习后训练（如 GRPO~\cite{shao2024grpo}、PPO 与在线策略蒸馏），已成为大模型能力跃升的关键阶段。但当前主流后训练框架大多将重型通用任务调度器、独立推理引擎与独立训练框架做同步串行拼接，导致三项沉重系统税：第一，拉起数十个隔离进程与重编译引擎常耗费 2 分钟以上冷启动；第二，同步循环须等待整批最长推理轨迹结束才能进入参数更新，造成超过半数 GPU 长期空转于长尾气泡；第三，每步更新后须把数 GB 至数十 GB 完整权重序列化并全量推送至采样端，且常需在显存中常驻历史基线副本。
 
-Mega 生态的后训练平台 \textbf{megaRL}~\cite{tp2026} 重构了强化学习执行架构，将 MegaInfer 高吞吐采样、megaTrain 分布式策略更新与 \textbf{9 个原生 Rust Crate} 构成的异步控制面、零拷贝数据面和稀疏权重同步织网融为一体。
+Mega 生态的三号产品仓 \textbf{megaRL}~\cite{tp2026} 重构了强化学习执行架构，收敛为精简的 Layer 1 编排运行时 \texttt{OrchestrationRuntime}：直接复用 \texttt{megaTrain.StepExecutor} 执行分布式策略更新与 \texttt{megaInfer/rust/control-plane} 承接高吞吐采样控制面，零第三方张量库依赖，通过 \textbf{9 个原生 Rust Crate}、统一增量权重流协议 \texttt{WeightDeltaStream}（\texttt{MGWS} v1）与统一生命周期管理 \texttt{UnifiedRuntimeLifecycle} 贯通异步控制面、零拷贝数据面与稀疏权重同步织网；同时将 10 篇扩散大语言模型（dLLM）强化学习算法与仿真环境套件 \texttt{rl\_envs} 隔离在可选的 Layer 3 \texttt{recipes/} 包（\texttt{megarl-recipes}）中，保持主干编排引擎轻盈无环。
 
 \subsection{六层异步架构、AReaL 陈旧度预算与 AdamW 权重逆推}
 \label{subsec:megarl-arch}
@@ -81,7 +81,7 @@ megaRL 在系统层严格解耦控制流、轨迹数据流与权重同步流，�
 \subsection{统一策略损失家族与多模态后训练扩展}
 \label{subsec:megarl-algos}
 
-算法层面，megaRL 将主流强化学习与偏好优化目标收敛为高度参数化的\textbf{统一策略损失内核}，统一承载 GRPO~\cite{shao2024grpo}、BNPO、Dr.GRPO、DAPO、PPO、CISPO、SAPO、GSPO、VESPO、DPO 以及在线策略蒸馏（OPD）共 11 种目标函数，并内置 4 种训练-推理对数概率偏差校正估计器。针对前沿应用场景，平台同步提供四类专项扩展：面向多轮工具与搜索智能体的协作分叉协调器（CoForkCoordinator，复用多分支共享 KV 前缀）、面向视觉-语言-动作（VLA）的三层具身智能后训练管线、桌面自主操控智能体框架（CUA 2.0）以及包含 10 个子包的扩散大语言模型（dLLM）后训练套件。
+算法层面，megaRL 主干将主流强化学习与偏好优化目标收敛为高度参数化的\textbf{统一策略损失内核}，统一承载 GRPO~\cite{shao2024grpo}、BNPO、Dr.GRPO、DAPO、PPO、CISPO、SAPO、GSPO、VESPO、DPO 以及在线策略蒸馏（OPD）共 11 种目标函数，并内置 4 种训练-推理对数概率偏差校正估计器。面向前沿垂直应用，协作分叉协调器（CoForkCoordinator，复用多分支共享 KV 前缀）、视觉-语言-动作（VLA）具身智能后训练、桌面自主操控智能体（CUA 2.0）以及包含 10 篇算法的扩散大语言模型（dLLM）与环境套件（\texttt{rl\_envs}）分别通过可选隔离配方包 \texttt{megarl-recipes} 与 \texttt{megainfer-recipes} 模块化交付，既保持核心运行时零冗余依赖，又便于前沿算法快速迭代。
 
 \subsection{真机实测：对比官方 veRL 0.10.0 的端到端耗时拆解}
 \label{subsec:megarl-bench}
@@ -90,26 +90,28 @@ megaRL 在系统层严格解耦控制流、轨迹数据流与权重同步流，�
 
 \begin{figure}[htbp]
   \centering
-  \includegraphics[width=0.84\textwidth]{figures/chart_megarl_vs_verl.pdf}
+  \includegraphics[width=0.62\textwidth]{figures/chart_megarl_vs_verl.pdf}
   \caption{双卡 RTX 5090 上 megaRL 与官方 \texttt{veRL 0.10.0} 的 GRPO 单步耗时三段拆解（Rollout 采样、GRPO+Ref 更新与权重同步）。megaRL 在真实权重 \texttt{Qwen3-1.7B} 与分离式 \texttt{Qwen4-MoE 220M} 场景下分别提速 4.77$\times$ 与 6.55$\times$。}
   \label{fig:megarl-vs-verl}
 \end{figure}
 
-\begin{table}[htbp]
+\vspace{-4pt}
+\begin{table}[H]
   \centering
-  \renewcommand{\arraystretch}{1.06}
+  \renewcommand{\arraystretch}{1.16}
   \caption{双卡 RTX 5090 上 megaRL 全栈与官方 \texttt{veRL 0.10.0} 实测拆解对照}
   \label{tab:megarl-5090}
-  \begin{tabularx}{\textwidth}{@{}p{3.0cm}p{2.3cm}p{2.3cm}p{1.6cm}X@{}}
-    \toprule
-    \textbf{评测维度（2$\times$ 5090）} & \textbf{megaRL 全栈} & \textbf{官方 veRL 0.10.0} & \textbf{提速倍数} & \textbf{核心性能来源} \\
+  \begin{tabularx}{\textwidth}{@{}>{\RaggedRight\arraybackslash}p{3.2cm}>{\columncolor{tptblfeat}\RaggedRight\arraybackslash}p{2.3cm}>{\RaggedRight\arraybackslash}p{2.2cm}>{\columncolor{tptblfeat}\RaggedRight\arraybackslash}p{1.5cm}Y@{}}
+    \toprule[1pt]
+    \rowcolor{tptblhead}
+    \textbf{评测维度（2$\times$ 5090）} & \textbf{\color{tpblue}megaRL 全栈} & \textbf{官方 veRL 0.10.0} & \textbf{\color{tpblue}提速倍数} & \textbf{核心性能来源} \\
     \midrule
     冷启动至首步就绪 & \textbf{2.09 s} & $\sim$120.0 s & \textbf{57.4$\times$} & 零 Ray 集群拉起，MegaInfer 配置优先直启。 \\
     Qwen3-1.7B Rollout 耗时 & \textbf{493.0 ms} & 2,072.6 ms & 4.20$\times$ & 不断裂 CUDA Graph 与零 GIL 连续批调度。 \\
     Qwen3-1.7B 更新耗时 & \textbf{300.0 ms} & 1,200.3 ms & 4.00$\times$ & megaTrain 原地融合交叉熵与紧凑反向图。 \\
     3.44 GB 权重同步耗时 & \textbf{70.4 ms}（48.89 GB/s） & 749.3 ms & \textbf{10.64$\times$} & 零 CPU 拷贝与 VMM 地址稳定热覆写。 \\
     Qwen3-1.7B 整步中位耗时 & \textbf{866.3 ms}（923.5 tok/s/GPU） & 4,134.3 ms（185.3 tok/s/GPU） & \textbf{4.77$\times$} & 单卡吞吐提升 \textbf{4.98$\times$}，全链路零跨栈序列化税。 \\
-    Qwen4-MoE 220M 分离式 & \textbf{60.90 ms}（8.46+43.16+9.26） & 403.03 ms & \textbf{6.55$\times$} & 256 专家零同步分组计算与极速步间通信。 \\
+    Qwen4-MoE 220M 分离式 & \textbf{60.90 ms}（8.46 + 43.16 + 9.26） & 403.03 ms & \textbf{6.55$\times$} & 256 专家零同步分组计算与极速步间通信。 \\
     \bottomrule
   \end{tabularx}
 \end{table}

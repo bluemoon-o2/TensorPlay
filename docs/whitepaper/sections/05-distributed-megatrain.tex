@@ -6,7 +6,7 @@
 
 进入百亿至千亿参数与超长上下文时代，大规模分布式训练面临两重工程复杂度叠加：一方面，数据并行（DDP）、全分片数据并行（FSDP/HSDP）、张量并行（TP）、序列并行（SP）、流水线并行（PP）、上下文并行（CP）与专家并行（EP）七类维度相互耦合，许多传统训练框架把并行通信钩子硬编码进模型定义内部，导致每更换一次网络形态或并行拓扑就要重写大量业务代码；另一方面，大词表输出头、数十 GB 外置词法嵌入表以及数百专家细粒度路由~\cite{deepseek2024mla} 的离散计算，成为压垮单卡显存与拉低硬件算力利用率的三处核心瓶颈。
 
-构建在 TensorPlay 5D 分布式张量原语之上的 \textbf{megaTrain}~\cite{tp2026} 采用纯 Python 声明式设计，与下层框架共享同一套 P10 算子库与 TPX 自动微分引擎，以非侵入式并行组合与针对性内存计算协同优化兼顾研发敏捷性与集群效率。
+构建在 TensorPlay 5D 分布式张量原语之上的 \textbf{megaTrain}~\cite{tp2026} 是 Mega 生态的二号产品仓，采用严格无环包边界划分三个清晰层次：精简的 Layer 1 训练运行时 \texttt{TrainRuntime}（单一 \texttt{StepExecutor}、可组合 \texttt{ParallelPlan}、1F1B \texttt{pipeline}、核心分布式检查点 \texttt{DCP} 与双向 Hugging Face \texttt{safetensors} 互通，以及统一覆盖 CNN/Swin/ViT 视觉模型与 LLM/VLM/MoE 的 \texttt{BaseTrainer.for\_vision}）、位于同仓 \texttt{packages/mega-model} 内的独立隔离 Layer 2 模型与契约子包（纯标准库几何契约 \texttt{mega\_spec} 与纯 \texttt{nn.Module} 实现 \texttt{mega\_models}，仅单向依赖 Layer 0 且零运行时反向依赖），以及可选的 Layer 3 训练配方包 \texttt{recipes/}。全部训练路径共享同一套 P10 算子库、Layer 0 \texttt{tensorplay.ops.mega} 原语与 TPX 自动微分引擎，以非侵入式并行组合与针对性内存计算协同优化兼顾研发敏捷性与集群效率。
 
 \subsection{11 种声明式并行组合与先切分后实例化机制}
 \label{subsec:megatrain-parallel}
@@ -38,18 +38,20 @@ megaTrain 坚持“模型网络定义与并行拓扑解耦”原则。同一份�
 
 \begin{figure}[htbp]
   \centering
-  \includegraphics[width=0.95\textwidth]{figures/chart_megatrain_qwen4.pdf}
+  \includegraphics[width=0.74\textwidth]{figures/chart_megatrain_qwen4.pdf}
   \caption{双卡 RTX 5090 上 megaTrain 与主流基线在 Qwen4 形态 256 专家混合 MoE 模型上的单步训练耗时对比。依托零同步分组矩阵乘与融合前反向原语，megaTrain 在单卡、数据并行与专家并行配置下实现 5.39$\times$ 至 17.30$\times$ 加速。}
   \label{fig:megatrain-qwen4}
 \end{figure}
 
-\begin{table}[htbp]
+\begin{table}[H]
   \centering
+  \renewcommand{\arraystretch}{1.16}
   \caption{megaTrain 在单卡 RTX 3090 与双卡 RTX 5090 上的端到端训练实测汇总}
   \label{tab:megatrain-bench}
-  \begin{tabularx}{\textwidth}{@{}p{2.2cm}p{3.4cm}p{2.2cm}p{2.2cm}X@{}}
-    \toprule
-    \textbf{硬件配置} & \textbf{工作负载与并行拓扑} & \textbf{megaTrain 实测} & \textbf{参考基线实测} & \textbf{相对优势与关键归因} \\
+  \begin{tabularx}{\textwidth}{@{}>{\RaggedRight\arraybackslash}p{2.1cm}>{\RaggedRight\arraybackslash}p{3.2cm}>{\columncolor{tptblfeat}\RaggedRight\arraybackslash}p{2.2cm}>{\RaggedRight\arraybackslash}p{2.2cm}Y@{}}
+    \toprule[1pt]
+    \rowcolor{tptblhead}
+    \textbf{硬件配置} & \textbf{工作负载与并行拓扑} & \textbf{\color{tpblue}megaTrain 实测} & \textbf{参考基线实测} & \textbf{相对优势与关键归因} \\
     \midrule
     1$\times$ RTX 3090 & GPT 160.5M 预训练（BF16） & \textbf{97,791 tok/s} & 70,254 tok/s（Megatron-Core+TE） & 提速 \textbf{1.392$\times$}；原地融合 CE 降显存 2.0 GiB，消除输出头访存墙。 \\
     1$\times$ RTX 5090 & Qwen4 220M MoE（FP32） & \textbf{35.5 ms/步} & 614.0 ms/步 & 提速 \textbf{17.30$\times$}；零 D2H 同步 CUTLASS 分组乘消除 256 专家循环碎片。 \\

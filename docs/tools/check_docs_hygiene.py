@@ -32,6 +32,31 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCS_SOURCE = REPO_ROOT / "docs" / "source"
 
 
+def _is_repo_root_entry(entry: str) -> bool:
+    try:
+        path = Path.cwd() if entry == "" else Path(entry)
+        return path.resolve() == REPO_ROOT
+    except OSError:
+        return False
+
+
+def _ensure_tensorplay_importable() -> None:
+    """Prefer installed site-packages tensorplay over unbuilt repo-root sources."""
+    if "tensorplay" in sys.modules:
+        return
+    orig_sys_path = list(sys.path)
+    sys.path[:] = [p for p in orig_sys_path if not _is_repo_root_entry(p)]
+    try:
+        import tensorplay  # noqa: F401
+    except ModuleNotFoundError as exc:
+        if exc.name != "tensorplay":
+            raise
+        sys.path[:] = orig_sys_path
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        import tensorplay  # noqa: F401
+
+
 def check_no_tracked_build_artifacts() -> list[str]:
     errors: list[str] = []
     res = subprocess.run(
@@ -109,6 +134,7 @@ def _resolve_symbol(fqn: str) -> bool:
 
 
 def check_autosummary_entries() -> tuple[int, list[str]]:
+    _ensure_tensorplay_importable()
     import tensorplay  # noqa: F401
     import tensorplay._C  # noqa: F401
     import tensorplay._docs  # noqa: F401

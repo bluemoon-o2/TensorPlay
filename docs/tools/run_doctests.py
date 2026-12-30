@@ -22,6 +22,31 @@ import traceback
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCS_SOURCE = REPO_ROOT / "docs" / "source"
 
+
+def _is_repo_root_entry(entry: str) -> bool:
+    try:
+        path = Path.cwd() if entry == "" else Path(entry)
+        return path.resolve() == REPO_ROOT
+    except OSError:
+        return False
+
+
+def _ensure_tensorplay_importable() -> None:
+    """Prefer installed site-packages tensorplay over unbuilt repo-root sources."""
+    if "tensorplay" in sys.modules:
+        return
+    orig_sys_path = list(sys.path)
+    sys.path[:] = [p for p in orig_sys_path if not _is_repo_root_entry(p)]
+    try:
+        import tensorplay  # noqa: F401
+    except ModuleNotFoundError as exc:
+        if exc.name != "tensorplay":
+            raise
+        sys.path[:] = orig_sys_path
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        import tensorplay  # noqa: F401
+
 DEFAULT_PAGES = (
     "guide/tensors.md",
     "guide/autograd.md",
@@ -69,6 +94,7 @@ def _should_skip(code: str) -> str | None:
 
 
 def run_page_snippets(page_rel: str, *, verbose: bool = False) -> tuple[int, int, list[str]]:
+    _ensure_tensorplay_importable()
     import tensorplay as tp
 
     page_path = DOCS_SOURCE / page_rel
@@ -110,6 +136,7 @@ def run_page_snippets(page_rel: str, *, verbose: bool = False) -> tuple[int, int
 
 def run_core_cpu_smoke() -> list[str]:
     """Verify core CPU TensorPlay APIs documented in the reference manual."""
+    _ensure_tensorplay_importable()
     import tensorplay as tp
 
     failures: list[str] = []

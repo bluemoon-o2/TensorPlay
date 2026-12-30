@@ -85,10 +85,12 @@
   \label{fig:frontend-aot}
 \end{figure}
 
-\subsection{Stax Gen-3：32 目标注册表与单发射持久协作巨核}
+\subsection{Stax Gen-3：32 目标注册表、瓦片提供者与单发射持久协作巨核}
 \label{subsec:comp-stax-megakernel}
 
-面对多种异构算力后端，为每款芯片复制独立编译器代码树会导致优化规则迅速漂移。TensorPlay 第三代全程序编译器 \textbf{Stax Gen-3} 通过数据驱动的 \textbf{32 目标硬件注册表}消除分叉：注册表精确建模 7 款 NVIDIA GPU、4 款 AMD GPU、15 款国产加速器与 6 类边缘 CPU/DSP/MCU 的计算单元数、共享内存上限、线程束宽度（32 或 64）、解析占用率模型与 16 项能力标志位。在代码生成出口，编译器按优先级在五种内核领域语言间自动协商（TLE 100 $\to$ CuTeDSL 85 $\to$ TileLang 70 $\to$ Triton 60 $\to$ 边缘 C++20 微核 50），免去按芯片硬编码分支；运行时支持生成原生 CUDA C++ 包装器（额外提速 \textbf{1.05$\times$--1.12$\times$}）与 CUDA Graph 树，并借助无界符号整数（Unbacked SymInt）支持数据依赖动态形状（动态 MoE 编译训练单步 \textbf{3.293 ms}，提速 \textbf{1.50$\times$}）。
+面对多种异构算力后端，为每款芯片复制独立编译器代码树会导致优化规则迅速漂移。TensorPlay 第三代全程序编译器 \textbf{Stax Gen-3} 通过数据驱动的 \textbf{32 目标硬件注册表}消除分叉：注册表精确建模 7 款 NVIDIA GPU、4 款 AMD GPU、15 款国产加速器与 6 类边缘 CPU/DSP/MCU 的计算单元数、共享内存上限、线程束宽度（32 或 64）、解析占用率模型与 16 项能力标志位。在代码生成出口，编译器引入\textbf{瓦片优先可插拔提供者协议（Tile-First Pluggable Provider）}——由 \texttt{TileKernelSpec}、\texttt{TileConfig}、\texttt{TileProvider}、\texttt{TritonTileProvider} 以及可插拔 \texttt{CuTeDSLTileProvider} / \texttt{TileLangTileProvider} 钩子构成——按优先级在五种内核领域语言间自动协商（TLE 100 $\to$ CuTeDSL 85 $\to$ TileLang 70 $\to$ Triton 60 $\to$ 边缘 C++20 微核 50），免去按芯片硬编码分支。配套的\textbf{编译期分析型瓦片选型器（\texttt{select\_analytical\_tile\_config}）}直接基于硬件寄存器/共享内存边界推导最优分块配置，大幅削减冷编译期间的穷举自动调优耗时：在 RTX 3090（BF16）真机验证中，\texttt{fused\_swiglu\_gemm} 视觉带偏置负载（$M=1024, K=3584, N=4608$）冷编译耗时由 3,394 ms 骤降至 \textbf{143.8 ms}（快 \textbf{23.6$\times$}），稳态提速 \textbf{1.23$\times$}；稠密负载（$M=512, K=2048, N=5632$）冷编译仅 \textbf{115.2 ms}，稳态提速 \textbf{1.44$\times$}（$M=1024, K=1024, N=2816$ 达 \textbf{1.53$\times$}）。
+
+在图降级与运行时收敛方面，Stax Gen-3 完整支持 \texttt{dynamic=True} 符号形状零重编（覆盖 2D MLP、3D ViT/带偏置 SwiGLU、4D \texttt{Conv2d}/Swin \texttt{roll} 与 SDPA）、\texttt{tp.inference\_mode()} 编译执行、多形状分桶 CUDA Graph 内存池隔离、视觉固定布局卷积的 NHWC（\texttt{channels\_last}）端到端保序降级，以及原生晋升后的 \texttt{\_gdn\_*} 线性注意力与 \texttt{\_mm\_plus\_mm} 图降级；同时支持生成原生 CUDA C++ 包装器（额外提速 \textbf{1.05$\times$--1.12$\times$}）与无界符号整数（Unbacked SymInt）数据依赖动态形状（动态 MoE 编译训练单步 \textbf{3.293 ms}，提速 \textbf{1.50$\times$}）。
 
 针对小批解码与细粒度稀疏 MoE 的 HBM 往返墙，Stax Gen-3 将整层乃至多层连续算子链提升为单次发射的\textbf{持久协作巨核（Persistent Cooperative Megakernel）}，其时空执行对比见图~\ref{fig:megakernel-timeline}。
 
@@ -130,7 +132,7 @@
   \label{fig:megakernel-timeline}
 \end{figure}
 
-持久协作巨核落地跨芯片生产的关键在于攻克两项底层物理难题：第一，\textbf{跨 32/64 线程束宽度的 128 线程不变几何}，按 $\text{num\_warps} = 128 / \text{warp\_size}$ 自动适配 NVIDIA（4 束）与 AMD/沐曦 MetaX（2 束），在 64 宽波前架构上同时实现 100\% 128 位对齐加载与双倍波次驻留；第二，\textbf{编译后实测寄存器与共享内存准入门禁}——源码级估算极易因后端指令重排产生 20\% 以上偏差，而包含全网格屏障的核函数一旦超额发射就会触发不可恢复的 GPU 死锁。Stax Gen-3 在汇编生成完毕后，通过轻量预热从驱动读回真实寄存器数与共享内存字节数，硬性要求零寄存器溢出（\texttt{spills=0}）且网格数严格不超最大常驻块数，否则自动降级为无死锁多步融合。系统目前已覆盖五大巨核家族（稠密 SwiGLU、低比特/批处理张量核心 MLP、14 算子融合 GQA、Paged-KV W4A16 与多层乒乓、160 专家稀疏 MoE）并按负载自动分档提升：在国产 MetaX C550 上 28 层 \texttt{Qwen3-0.6B} 解码提速 \textbf{10.84$\times$}（\textbf{211.8 tok/s}），\texttt{MiniCPM5-15B} 160E MoE 提速 \textbf{23.27$\times$--24.63$\times$}；在 RTX 3090 上 28 层 Paged-KV W4A16 达 \textbf{761.6 tok/s}（\textbf{9.56$\times$}）。
+持久协作巨核落地跨芯片生产的关键在于攻克两项底层物理难题：第一，\textbf{跨 32/64 线程束宽度的 128 线程不变几何}，按 $\text{num\_warps} = 128 / \text{warp\_size}$ 自动适配 NVIDIA（4 束）与 AMD/沐曦 MetaX（2 束），在 64 宽波前架构上同时实现 100\% 128 位对齐加载与双倍波次驻留；第二，\textbf{编译后实测寄存器与共享内存准入门禁}——源码级估算极易因后端指令重排产生 20\% 以上偏差，而包含全网格屏障的核函数一旦超额发射就会触发不可恢复的 GPU 死锁。Stax Gen-3 在汇编生成完毕后，通过轻量预热从驱动读回真实寄存器数与共享内存字节数，硬性要求零寄存器溢出（\texttt{spills=0}）且网格数严格不超最大常驻块数，否则自动降级为无死锁多步融合。系统目前已覆盖五大巨核家族（稠密 SwiGLU、低比特/批处理张量核心 MLP、14 算子融合 GQA、Paged-KV W4A16 与多层乒乓、160 专家稀疏 MoE），并将模式提升由单并发扩展至\textbf{连续批 $B \ge 1$ 全档位自动路由}（$B=1$ 持久协作、$B=2\text{--}16$ 张量核心批处理、$B>16$ 及带偏置 2D/3D 融合 \texttt{fused\_swiglu\_gemm}）且原生兼容 \texttt{tp.accelerator.Graph()} 捕获重放：在 RTX 3090 上，$B=1\text{--}16$ 批处理解码 \texttt{RMSNorm+SwiGLU+Residual} 在设备图内稳定提速 \textbf{1.48$\times$--1.68$\times$}；在国产 MetaX C550 上 28 层 \texttt{Qwen3-0.6B} 解码提速 \textbf{10.84$\times$}（\textbf{211.8 tok/s}），\texttt{MiniCPM5-15B} 160E MoE 提速 \textbf{23.27$\times$--24.63$\times$}；在 RTX 3090 上 28 层 Paged-KV W4A16 达 \textbf{761.6 tok/s}（\textbf{9.56$\times$}）。
 
 \subsection{全程序规划、白盒检查点与三层静态二进制分析}
 \label{subsec:comp-whitebox}
@@ -194,15 +196,17 @@
   \label{fig:playv2-layout}
 \end{figure}
 
-第二条出口是面向 NVIDIA 显卡的原生 \texttt{tensorplay-tensorrt v0.4.0} 集成：内置 80 个强类型 GraphCore 转换器免去 ONNX 中转，支持声明式离线 NVFP4（Block-16）与 SmoothQuant~\cite{xiao2023sq} 训练后量化（将 INT8 量化误差降低 \textbf{35.7$\times$}，余弦相似度 0.9978），通过无环图切分器将未支持的新算子安全交由 Stax 混合执行，并由 C++20 零拷贝 CUDA Graph 运行时直接驱动。表~\ref{tab:trt-v04-bench} 总结了不同精度与硬件上的实测表现。
+第二条出口是面向 NVIDIA 显卡的原生 \texttt{tensorplay-tensorrt v0.4.0} 集成：内置 80 个强类型 GraphCore 转换器免去 ONNX 中转，完整覆盖 CNN、ConvNeXt、MobileNet、Swin、UNet 与 ViT 单引擎降级，支持声明式离线 NVFP4（Block-16）与 SmoothQuant~\cite{xiao2023sq} 训练后量化（将 INT8 量化误差降低 \textbf{35.7$\times$}，余弦相似度 0.9978），通过无环图切分器将未支持的新算子安全交由 Stax 混合执行，支持原地权重热更新 \texttt{refit()}（直接接入第~\ref{sec:megainfer} 章 \texttt{tensorplay.serve.GraphRuntime}），并由 C++20 零拷贝 CUDA Graph 运行时直接驱动。表~\ref{tab:trt-v04-bench} 总结了不同精度与硬件上的实测表现。
 
 \begin{table}[htbp]
   \centering
+  \renewcommand{\arraystretch}{1.20}
   \caption{TensorRT v0.4.0 在 LLaMA Block 与具身运动控制策略上的实测延迟、加速比与精度表现}
   \label{tab:trt-v04-bench}
-  \begin{tabularx}{\textwidth}{@{}p{2.2cm}p{2.8cm}p{1.8cm}p{1.9cm}X@{}}
-    \toprule
-    \textbf{硬件平台} & \textbf{精度与量化配置} & \textbf{实测延迟} & \textbf{相对 Eager FP32} & \textbf{数值保真度与工程说明} \\
+  \begin{tabularx}{\textwidth}{@{}>{\RaggedRight\arraybackslash}p{2.0cm}>{\RaggedRight\arraybackslash}p{2.7cm}>{\RaggedRight\arraybackslash}p{1.9cm}>{\columncolor{tptblfeat}\RaggedRight\arraybackslash}p{2.0cm}Y@{}}
+    \toprule[1pt]
+    \rowcolor{tptblhead}
+    \textbf{硬件平台} & \textbf{精度与量化配置} & \textbf{实测延迟} & \textbf{\color{tpblue}相对 Eager FP32} & \textbf{数值保真度与工程说明} \\
     \midrule
     RTX 5090 & BF16 / FP16 & 0.170 / 0.133 ms & 4.42$\times$ / 5.65$\times$ & FP16 余弦相似度 0.99999，生产默认高精度档位。 \\
     RTX 5090 & FP8 & 0.111 ms & 6.80$\times$ & 兼顾低延迟与宽动态范围，适合大吞吐服务。 \\
@@ -214,6 +218,7 @@
   \end{tabularx}
 \end{table}
 
+\needspace{6\baselineskip}
 \begin{tpinsight}[NVFP4 多层误差累积的客观边界]
 实测中单层矩阵乘开启离线 NVFP4 块量化可取得 0.9910 余弦相似度与 9.62$\times$ 加速，但在未经校准的随机多层连续块上，低比特截断误差逐层叠加会使余弦相似度下降至 0.8719。因此生产环境启用 NVFP4 时，须结合真实业务校准集执行训练后缩放校准或直接配合第~\ref{sec:llm-vmm-quant} 章的量化感知训练（QAT）。
 \end{tpinsight}

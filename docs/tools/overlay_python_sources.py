@@ -75,8 +75,26 @@ def _is_preserved(rel: Path) -> bool:
     return False
 
 
-def _find_installed_pkg() -> Path:
-    spec = importlib.util.find_spec("tensorplay")
+def _is_same_dir(entry: str, target_dir: Path) -> bool:
+    try:
+        path = Path.cwd() if entry == "" else Path(entry)
+        return path.resolve() == target_dir
+    except OSError:
+        return False
+
+
+def _find_installed_pkg(src_pkg: Path | None = None) -> Path:
+    exclude_dir = src_pkg.resolve().parent if src_pkg is not None else None
+    orig_sys_path = list(sys.path)
+    try:
+        if exclude_dir is not None:
+            sys.path[:] = [p for p in orig_sys_path if not _is_same_dir(p, exclude_dir)]
+        spec = importlib.util.find_spec("tensorplay")
+        if spec is None and exclude_dir is not None:
+            sys.path[:] = orig_sys_path
+            spec = importlib.util.find_spec("tensorplay")
+    finally:
+        sys.path[:] = orig_sys_path
     if spec is None or not spec.origin:
         raise RuntimeError(
             "Could not locate an installed 'tensorplay' package. "
@@ -108,15 +126,50 @@ def _is_c_abi_skew(stderr: str) -> bool:
     )
 
 
-def _run_smoke_imports(target_pkg: Path, python_exe: str) -> subprocess.CompletedProcess[str]:
+def _run_smoke_imports(
+    target_pkg: Path,
+    python_exe: str,
+    *,
+    src_pkg: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    target_pkg = target_pkg.resolve()
     parent_dir = str(target_pkg.parent)
+    exclude_dirs: set[str] = set()
+    repo_root = Path(__file__).resolve().parents[2]
+    for candidate in (repo_root, src_pkg.resolve().parent if src_pkg is not None else None):
+        if candidate is not None and candidate != target_pkg.parent:
+            exclude_dirs.add(str(candidate))
+
+    # Avoid repo-root shadowing: `python -c` prepends `""` (cwd) ahead of
+    # PYTHONPATH, which would otherwise import the unbuilt checkout's
+    # `<repo>/tensorplay/` instead of the overlaid wheel in site-packages.
     code = (
-        "import importlib, os\n"
+        "import importlib, os, sys\n"
+        "from pathlib import Path\n"
+        f"target_pkg = Path({str(target_pkg)!r})\n"
+        "target_parent = str(target_pkg.parent)\n"
+        f"exclude_dirs = {sorted(exclude_dirs)!r}\n"
+        "def _is_excluded(entry: str) -> bool:\n"
+        "    if entry == '':\n"
+        "        return True\n"
+        "    try:\n"
+        "        return str(Path(entry).resolve()) in exclude_dirs\n"
+        "    except OSError:\n"
+        "        return False\n"
+        "sys.path[:] = [target_parent] + [\n"
+        "    p for p in sys.path if p != target_parent and not _is_excluded(p)\n"
+        "]\n"
         "os.environ.setdefault('CUDA_VISIBLE_DEVICES', '')\n"
         f"mods = {SMOKE_IMPORTS!r}\n"
         "for m in mods:\n"
         "    importlib.import_module(m)\n"
         "import tensorplay as tp\n"
+        "loaded_dir = Path(tp.__file__).resolve().parent\n"
+        "if loaded_dir != target_pkg:\n"
+        "    raise RuntimeError(\n"
+        "        f'Imported tensorplay from unexpected location {loaded_dir} '\n"
+        "        f'(expected {target_pkg}).'\n"
+        "    )\n"
         "# Exercise basic CPU tensor + autograd + nn.Module construction so\n"
         "# runtime _C ABI skew (e.g. new C++ hooks called inside __init__) is\n"
         "# caught immediately rather than later during doctests.\n"
@@ -127,10 +180,15 @@ def _run_smoke_imports(target_pkg: Path, python_exe: str) -> subprocess.Complete
         "print('Verified import & CPU smoke:', tp.__file__, getattr(tp, '__version__', 'unknown'))\n"
     )
     env = os.environ.copy()
-    existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{parent_dir}{os.pathsep}{existing_pp}" if existing_pp else parent_dir
+    existing_entries = [
+        p
+        for p in env.get("PYTHONPATH", "").split(os.pathsep)
+        if p and not any(_is_same_dir(p, Path(ex)) for ex in exclude_dirs)
+    ]
+    env["PYTHONPATH"] = os.pathsep.join([parent_dir, *[p for p in existing_entries if p != parent_dir]])
     return subprocess.run(
         [python_exe, "-c", code],
+        cwd=tempfile.gettempdir(),
         env=env,
         capture_output=True,
         text=True,
@@ -225,7 +283,7 @@ def overlay_sources(
         if not skip_verify:
             file_re = re.compile(r'File "(' + re.escape(str(target_pkg)) + r'/[^"]+\.py)"')
             for attempt in range(1, max_reverts + 1):
-                res = _run_smoke_imports(target_pkg, python_exe)
+                res = _run_smoke_imports(target_pkg, python_exe, src_pkg=src_pkg)
                 if res.returncode == 0:
                     print(res.stdout.strip())
                     if reverted:
@@ -292,7 +350,7 @@ def main() -> int:
     parser.add_argument("--skip-verify", action="store_true", help="Skip post-overlay smoke imports.")
     args = parser.parse_args()
 
-    target = args.target if args.target is not None else _find_installed_pkg()
+    target = args.target if args.target is not None else _find_installed_pkg(args.src)
     overlay_sources(args.src, target, dry_run=args.dry_run, skip_verify=args.skip_verify)
     return 0
 

@@ -1,14 +1,14 @@
 % ==============================================================================
 % 第 6 章：MegaInfer：配置优先 Day-0 高吞吐推理服务引擎
 % ==============================================================================
-\section{MegaInfer：配置优先 Day-0 高吞吐推理服务引擎}
+\section{MegaInfer 与 \texttt{tensorplay.serve}：双物理推理服务体系}
 \label{sec:megainfer}
 
-主流大语言模型推理服务引擎普遍面临两类结构性摩擦：一是“模型建模文件爆炸”，每当新模型引入混合线性注意力~\cite{yang2024gdn}、细粒度专家路由或外置词法嵌入，推理引擎便须手工编写数十个专属建模文件并维护架构白名单，造成数周的上线滞后；二是“长冷启动与 Python 调度税”，数十 GB 规模模型在启动阶段往往耗费 3 到 6 分钟进行图编译与权重重排，同时高并发分词、流式组装与请求调度若停留在 Python 解释器中，会持续受全局解释器锁（GIL）制约。
+主流 AI 推理服务栈普遍面临三类结构性摩擦：一是“模型建模文件爆炸”，每当新模型引入混合线性注意力~\cite{yang2024gdn}、细粒度专家路由或外置词法嵌入，推理引擎便须手工编写数十个专属建模文件并维护架构白名单，造成数周的上线滞后；二是“长冷启动与 Python 调度税”，数十 GB 规模模型在启动阶段往往耗费 3 到 6 分钟进行图编译与权重重排，同时高并发分词、流式组装与请求调度若停留在 Python 解释器中，会持续受全局解释器锁（GIL）制约；三是“按模态强行拼装”，将无状态空间图（CNN、Swin、独立 ViT、5-D \texttt{Conv3d} 视觉塔与扩散单步）硬塞入为自回归 KV 缓存设计的重型序列调度器，或在独立进程间通过序列化传递视觉特征，制造额外拷贝延迟。
 
-作为 Mega 生态的在线服务引擎，\textbf{MegaInfer}~\cite{tp2026} 以“配置优先 Day-0 编译 + 8 个 Rust Crate 控制面 + TensorPlay 统一执行底座”重构了推理栈，在不编写任何模型专属文件的前提下实现新架构首日运行与十秒级冷启动。
+针对上述问题，TensorPlay 与 Mega 生态确立了\textbf{按执行物理拆分}的双轨推理体系~\cite{tp2026}：有状态自回归序列服务由 \textbf{MegaInfer}（\texttt{TokenRuntime} + 共享 Plane 0.5 Rust 控制面）承接；无状态与定步长空间张量图服务由 Layer 0 进程内运行时 \textbf{\texttt{tensorplay.serve.GraphRuntime}} 承接。二者既可独立对外提供统一网关路由，也能在 VLM 场景下于同一进程内零拷贝协同。
 
-\subsection{Manifest-First Day-0 编译与 Rust+Python 混合运行时}
+\subsection{Manifest-First Day-0 编译与共享 Rust 控制面}
 \label{subsec:megainfer-arch}
 
 MegaInfer 将模型拓扑从硬编码脚本转化为可验证的数据契约。如图~\ref{fig:megainfer-day0} 所示，在拉起任何 GPU 工作进程前，原生 Rust 清单编译器直接读取权重目录的配置与张量文件头，自动推导网络层序、注意力变体比例、专家路由结构、词表切分与张量并行约束，产出带 SHA-256 摘要签名的单一事实来源清单（\texttt{manifest.json}）。在 60 GB \texttt{Qwen4-35B-A3B-FP8} 真实权重上，整个编译校验仅需 \textbf{0.69 秒}，开箱覆盖 80\% 以上主流 LLM 与 VLM 骨干网络，且该契约同时被 MegaInfer、megaRL 与 megaTrain 三套引擎直接消费。
@@ -20,7 +20,7 @@ MegaInfer 将模型拓扑从硬编码脚本转化为可验证的数据契约。�
   \label{fig:megainfer-day0}
 \end{figure}
 
-在进程边界上，MegaInfer 将全部 I/O 密集与调度密集职责剥离至 \textbf{8 个原生 Rust Crate}，移出 Python GIL 竞争区：最外层基于 Axum 0.8 提供覆盖 25 个端点的 OpenAI 与 Anthropic 兼容网关；控制面与 GPU 工作进程间通过 10 字节紧凑二进制协议（MGLM v6）与带密封属性的匿名共享内存描述符（\texttt{memfd} + \texttt{SCM\_RIGHTS}）传递批次元数据与零拷贝句柄，并配备 500 ms 级张量并行健康守护进程实现故障快速隔离与自愈。
+在进程边界与生态分层上，MegaInfer 将全部 I/O 密集与调度密集职责移出 Python GIL 竞争区：对外沉淀为 \textbf{Plane 0.5 共享 5-Crate Rust 控制面}（\texttt{megaInfer/rust/control-plane}：\texttt{protocol}、\texttt{observability}、\texttt{radix}、\texttt{router}、\texttt{gateway}），基于 Axum 0.8 提供 OpenAI/Anthropic 兼容端点并原生挂载独立视觉与图推理路由（\texttt{/v1/vision/infer}、\texttt{/v1/graph/*}）；对内配套 7 个引擎运行时支撑 Crate（覆盖清单编译、分词、流式渲染、引擎客户端与服务端通信），通过 10 字节紧凑二进制协议（MGLM v6）与带密封属性的匿名共享内存描述符（\texttt{memfd} + \texttt{SCM\_RIGHTS}）传递批次元数据与零拷贝句柄，并配备 500 ms 级张量并行健康守护进程实现故障快速隔离与自愈。扩散、具身、物理仿真与桌面智能体等垂直扩展则严格隔离在可选的 Layer 3 \texttt{recipes/} 包（\texttt{megainfer-recipes}）内，避免主干核心运行时膨胀。
 
 \subsection{五级主动内存回收、分级 KV 卸载与零重录热更新}
 \label{subsec:megainfer-systems}
@@ -54,11 +54,13 @@ MegaInfer 将模型拓扑从硬编码脚本转化为可验证的数据契约。�
 
 \begin{table}[htbp]
   \centering
+  \renewcommand{\arraystretch}{1.18}
   \caption{MegaInfer 在双卡 RTX 5090 与国产沐曦 MetaX C550 上的跨平台推理实测汇总}
   \label{tab:megainfer-5090}
-  \begin{tabularx}{\textwidth}{@{}p{2.2cm}p{3.4cm}p{2.3cm}p{2.3cm}X@{}}
-    \toprule
-    \textbf{硬件与模型} & \textbf{评测场景} & \textbf{MegaInfer} & \textbf{对照引擎} & \textbf{对比结论与客观归因} \\
+  \begin{tabularx}{\textwidth}{@{}>{\RaggedRight\arraybackslash}p{2.2cm}>{\RaggedRight\arraybackslash}p{3.2cm}>{\columncolor{tptblfeat}\RaggedRight\arraybackslash}p{2.3cm}>{\RaggedRight\arraybackslash}p{2.2cm}Y@{}}
+    \toprule[1pt]
+    \rowcolor{tptblhead}
+    \textbf{硬件与模型} & \textbf{评测场景} & \textbf{\color{tpblue}MegaInfer} & \textbf{对照引擎} & \textbf{对比结论与客观归因} \\
     \midrule
     2$\times$ RTX 5090 & 端到端冷启动就绪 & \textbf{12.89 s} & 342.70 s（vLLM 0.35） & 快 \textbf{26.59$\times$}；Rust 清单编译 0.69 s，免长时图编译。 \\
     Qwen4-35B-FP8 & Decode $B=1 / B=4$（$S=512$） & \textbf{203.5 / 584.2 tok/s} & 199.9 / 69.0 tok/s & 领先 \textbf{1.02$\times$ / 8.47$\times$}；不断裂 CUDA Graph 与融合 MoE 胜出。 \\
@@ -77,3 +79,32 @@ MegaInfer 将模型拓扑从硬编码脚本转化为可验证的数据契约。�
 \begin{tpinsight}[关于当前推理短板的透明评估]
 MegaInfer 在冷启动速度、$B=1, 4, 16$ 解码吞吐与国产 MetaX 芯片全并发区间扩展上优势显著，但在大批量 Prefill 计算密集段、$B=8$ 中批分块及 $S=2048$ 单并发长上下文全注意力层上仍落后于深度特化的 vLLM 0.35.0。这一差距源于配置优先路线优先打通通用路径的阶段性权衡，后续将在不引入模型专属代码的前提下通过通用分块预填充与自动矩阵分块调度补齐。
 \end{tpinsight}
+
+\subsection{进程内编译图运行时 \texttt{tensorplay.serve} 与多模态协同}
+\label{subsec:serve-graphruntime}
+
+针对 CNN（ResNet、ConvNeXt、MobileNet、UNet）、层次化视觉 Transformer（Swin、MaxViT）、独立 ViT（CLIP、SigLIP、DINOv2）、5-D \texttt{Conv3d} 多模态视觉塔、扩散单步去噪及具身策略头等\textbf{无状态与定步长空间张量图负载}，TensorPlay 在 Layer 0 内置了精简的进程内编译图运行时 \textbf{\texttt{tensorplay.serve}}。该运行时不依赖独立多进程编排框架，直接复用了第~\ref{subsec:core-layer0-ops-graph} 章的 \texttt{tensorplay.ops.mega} 与设备无关 \texttt{tp.accelerator.Graph()}，其核心组件与能力矩阵如下：
+
+\textbf{12 家族 \texttt{backend="auto"} 协商与 \texttt{GraphRuntime} 生命周期。} \texttt{GraphRuntime} 围绕 \texttt{GraphRuntimeConfig} 管理多形状 LRU 编译桶（默认保留 32 个桶，支持 \texttt{dynamic=True} 符号形状与 \texttt{use\_accelerator\_graph=True} 设备图捕获重放），全部前向推理自动运行在 \texttt{tp.inference\_mode()} 下。在后端选择上，\texttt{resolve\_serve\_backend} 基于 \texttt{tensorplay.ops.mega.detect\_backend} 覆盖全部 12 个规范化硬件家族的默认协商优先级：\texttt{cuda}（\texttt{tensorrt}$\to$\texttt{stax}$\to$\texttt{eager}）、\texttt{npu}（\texttt{npu}$\to$\texttt{stax}$\to$\texttt{eager}）、\texttt{musa}（\texttt{musa}$\to$\texttt{stax}$\to$\texttt{eager}）、\texttt{mlu}（\texttt{magicmind}$\to$\texttt{mlu}$\to$\texttt{stax}$\to$\texttt{eager}）、\texttt{gcu}（\texttt{gcu}$\to$\texttt{stax}$\to$\texttt{eager}），以及 \texttt{metax}/\texttt{corex}/\texttt{rocm}/\texttt{dcu}/\texttt{mps}/\texttt{vulkan}/\texttt{cpu}（\texttt{stax}$\to$\texttt{eager}），并开放 \texttt{register\_serve\_backend} 供树外插件一次注册。生命周期原生支持 \texttt{refit()} 原地权重热更新、\texttt{sleep(offload\_weights=True)} / \texttt{wake()}（释放已捕获设备图并经由 \texttt{pinned\_host\_alloc} 将参数卸载至锁页主机内存，适配强化学习与多模型时分复用显存让渡），以及一键导出为 \texttt{.play v2}、TensorRT \texttt{.engine} 或 ONNX 制品。
+
+\textbf{动态批合并（\texttt{DynamicBatcher}）与多阶段 DAG 编排（\texttt{GraphEnsemble}）。} \texttt{DynamicBatcher} 按非批维度形状、数据类型与设备签名自动合并高并发请求（受 \texttt{max\_batch\_size} 与 \texttt{max\_wait\_ms} 双阈约束），单次前向后切片回填各调用方 \texttt{Future}。对于“预处理 $\to$ 视觉编码 $\to$ 投影/后处理”多模型串联场景，\texttt{GraphEnsemble} 将 \texttt{GpuVisionPreprocessor}、\texttt{GraphRuntime}、\texttt{VisionTowerRunner} 或任意 \texttt{nn.Module} 声明为 \texttt{EnsembleNode}，在构造期通过 Kahn 拓扑排序严格验证无环性，在运行期零主机拷贝传递中间设备张量，原子传播 \texttt{sleep()}/\texttt{wake()}/\texttt{close()} 并在 \texttt{EnsembleStats} 中记录逐阶段耗时。
+
+\textbf{GPU 端视觉预处理与 5-D 时空视觉塔。} 为消除高吞吐 VLM 服务中的 CPU PIL 图像预处理瓶颈，\texttt{GpuVisionPreprocessor}（\texttt{VisionPreprocessConfig}）直接在目标加速器上以纯张量执行缩放、中心裁剪、\texttt{uint8}$\to$浮点重标定、通道归一化与时空分块；\texttt{Conv3dVisionTower}（\texttt{VisionTowerSpec}）原生支持 4-D 图像与 5-D \texttt{[B, C, T, H, W]} 时空管块输入及空间词元合并（\texttt{spatial\_merge\_size}）；\texttt{VisionTowerRunner} 将视觉塔与多模态投影头整体纳入 \texttt{GraphRuntime}（提供静态 \texttt{encode()} 与异构多分辨率 \texttt{encode\_dynamic()}），使 \texttt{MegaInfer} 得以在进程内直接零拷贝调用视觉编码，独立视觉服务则经由共享 Rust 控制面 \texttt{/v1/vision/infer} 与 \texttt{/v1/graph/*} 路由统一对外暴露。表~\ref{tab:dual-physics-serving} 总结了双物理推理体系的职责划分与协同契约。
+
+\begin{table}[H]
+  \centering
+  \renewcommand{\arraystretch}{1.18}
+  \caption{TensorPlay 与 Mega 生态双物理推理服务体系职责划分与协同契约}
+  \label{tab:dual-physics-serving}
+  \begin{tabularx}{\textwidth}{@{}>{\RaggedRight\arraybackslash}p{2.4cm}>{\columncolor{tptblfeat}\RaggedRight\arraybackslash}p{5.0cm}Y@{}}
+    \toprule[1pt]
+    \rowcolor{tptblhead}
+    \textbf{服务维度} & \textbf{\color{tpblue}无状态/定步长空间图（\texttt{tensorplay.serve}）} & \textbf{有状态自回归序列（\texttt{MegaInfer}）} \\
+    \midrule
+    典型负载 & CNN、ConvNeXt、Swin、ViT、5-D \texttt{Conv3d} VLM 视觉塔、扩散单步、具身策略头 & LLM、MoE、GDN 混合线性注意力、多轮 VLM 语言解码、Multi-LoRA、投机解码 \\
+    批处理与编排 & \texttt{DynamicBatcher} 同形状微批合并 + \texttt{GraphEnsemble}（Kahn 无环 DAG 零拷贝） & 变长连续批处理、事务型分页/基数前缀 KV（VMM/Slab）与五级主动内存回收 \\
+    编译与硬件协商 & 12 家族 \texttt{backend="auto"}（TRT / Stax / NPU / MUSA / MagicMind / GCU）+ \texttt{tp.accelerator.Graph} & Manifest-First Day-0 编译 + 不断裂设备图 + 共享 Plane 0.5 Rust 控制面 \\
+    显存与热更协同 & \texttt{sleep()}/\texttt{wake()} 锁页卸载 + \texttt{refit()} 原地权重更新；进程内零拷贝嵌入 \texttt{MegaInfer} & VMM 固定虚拟地址零重录权重热更；共享网关统一暴露 \texttt{/v1/chat/*} 与 \texttt{/v1/vision/infer} \\
+    \bottomrule
+  \end{tabularx}
+\end{table}

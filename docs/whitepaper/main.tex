@@ -1,26 +1,64 @@
 % ==============================================================================
 % TensorPlay 核心框架与 Mega 生态技术白皮书（2026 · v1.5.0a0）
-% 编译引擎: xelatex (TeX Live 2024/2026, ctex + Noto CJK SC)
+% 编译引擎: xelatex (TeX Live 2024/2026, IBM Plex Sans/Mono + Noto Sans CJK SC)
 % ==============================================================================
-\documentclass[10.5pt,a4paper,oneside]{article}
+\documentclass[10pt,a4paper,oneside]{article}
 
-% ---------- 页面版式与字体 ----------
-\usepackage[margin=2.2cm, top=2.55cm, bottom=2.45cm, headheight=19pt]{geometry}
-\usepackage[UTF8, heading=true, fontset=none, autoindent=true]{ctex}
-\setCJKmainfont{Noto Serif CJK SC}[BoldFont={Noto Serif CJK SC Bold}, ItalicFont={Noto Serif CJK SC}]
-\setCJKsansfont{Noto Sans CJK SC}[BoldFont={Noto Sans CJK SC Bold}]
-\setCJKmonofont{Noto Sans Mono CJK SC}[BoldFont={Noto Sans Mono CJK SC Bold}]
-\usepackage{indentfirst}
-\setlength{\parindent}{2em}
-\setlength{\parskip}{0.30em}
-\linespread{1.16}
+% ---------- 页面版式与商业出版网格（NVIDIA / Biren 留白比例） ----------
+\usepackage[left=23mm, right=23mm, top=25mm, bottom=24mm, headheight=18pt, footskip=12mm]{geometry}
+\usepackage[UTF8, heading=true, fontset=none, autoindent=false]{ctex}
 
-\usepackage{lmodern}
+% 现代无衬线商业技术出版字体体系（与 tensorplay.cn 网站 VI 同源）
+\setmainfont{IBMPlexSans}[
+  Extension=.otf,
+  UprightFont=*-Regular,
+  BoldFont=*-SemiBold,
+  ItalicFont=*-Italic,
+  BoldItalicFont=*-SemiBoldItalic,
+  Numbers=Lining
+]
+\setsansfont{IBMPlexSans}[
+  Extension=.otf,
+  UprightFont=*-Regular,
+  BoldFont=*-Bold,
+  ItalicFont=*-Italic,
+  BoldItalicFont=*-BoldItalic,
+  Numbers=Lining
+]
+\setmonofont{IBMPlexMono}[
+  Extension=.otf,
+  UprightFont=*-Regular,
+  BoldFont=*-Medium,
+  ItalicFont=*-Italic,
+  Scale=0.85
+]
+\setCJKmainfont{Noto Sans CJK SC}[
+  BoldFont={Noto Sans CJK SC Bold},
+  ItalicFont={Noto Sans CJK SC}
+]
+\setCJKsansfont{Noto Sans CJK SC}[
+  BoldFont={Noto Sans CJK SC Bold}
+]
+\setCJKmonofont{Noto Sans Mono CJK SC}[
+  BoldFont={Noto Sans Mono CJK SC Bold},
+  Scale=0.85
+]
+\newfontfamily\tpdisplaylight{IBMPlexSans-Light.otf}[Ligatures=TeX]
+\newfontfamily\tpdisplaybold{IBMPlexSans-Bold.otf}[Ligatures=TeX]
+\newfontfamily\tpdisplaysemi{IBMPlexSans-SemiBold.otf}[Ligatures=TeX]
+\newfontfamily\tpmono{IBMPlexMono-Regular.otf}
+
+% 商业出版段落节奏：零首行缩进 + 舒展段间距 + 舒适行高
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.56em}
+\linespread{1.34}
+
 \usepackage{textcomp}
 \usepackage[htt]{hyphenat}
 \usepackage[hyphens]{url}
 \usepackage{xurl}
-\usepackage{microtype}
+\usepackage[protrusion=false,expansion=false]{microtype}
+\usepackage{ragged2e}
 
 \makeatletter
 \DeclareUrlCommand\path{\urlstyle{tt}}
@@ -31,21 +69,20 @@
 \def\url{\protect\orig@url}
 \makeatother
 
-% 放宽行内西文断行，同时严控孤寡行与孤立浮动页
-\sloppy
-\setlength{\emergencystretch}{4em}
-\setlength{\tolerance}{2500}
-\hyphenpenalty=500
-\exhyphenpenalty=500
-\hbadness=10000
-\vbadness=10000
+% 克制的断行策略（禁用全局 \sloppy，消除中英混排大字距空洞）
+\setlength{\emergencystretch}{1.8em}
+\tolerance=900
+\hyphenpenalty=400
+\exhyphenpenalty=400
+\hbadness=4000
+\vbadness=4000
 \clubpenalty=10000
 \widowpenalty=10000
 \displaywidowpenalty=10000
-\renewcommand{\topfraction}{0.85}
-\renewcommand{\bottomfraction}{0.75}
-\renewcommand{\textfraction}{0.12}
-\renewcommand{\floatpagefraction}{0.80}
+\renewcommand{\topfraction}{0.88}
+\renewcommand{\bottomfraction}{0.78}
+\renewcommand{\textfraction}{0.10}
+\renewcommand{\floatpagefraction}{0.82}
 
 % ---------- 数学、表格、图形与图表 ----------
 \usepackage{amsmath,amssymb,amsfonts,mathtools}
@@ -54,6 +91,7 @@
 \usepackage{longtable}
 \usepackage{multirow}
 \usepackage{array}
+\usepackage{colortbl}
 \usepackage{graphicx}
 \usepackage{xcolor}
 \usepackage{etoolbox}
@@ -63,7 +101,7 @@
 \usepackage{subcaption}
 \usepackage{float}
 \usepackage{fancyhdr}
-\usepackage{titlesec}
+\usepackage[explicit]{titlesec}
 \usepackage{titletoc}
 \usepackage{multicol}
 \usepackage{listings}
@@ -77,29 +115,38 @@
 \usepackage{hyperref}
 \usepackage{bookmark}
 
-% ---------- 统一品牌与图表色系（与官方博客图表 1:1 统一） ----------
-\definecolor{tpnavy}{RGB}{11,20,38}          % 封面深海蓝
-\definecolor{tpindigo}{RGB}{30,58,138}       % 品牌主深蓝 (#1E3A8A)
-\definecolor{tpblue}{RGB}{37,99,235}         % 皇家蓝主色 (#2563EB，同博客主柱色)
-\definecolor{tpbluelight}{RGB}{239,246,255}  % 极浅蓝底 (#EFF6FF)
-\definecolor{tpbluesoft}{RGB}{147,180,253}   % 柔蓝辅助 (#93B4FD)
-\definecolor{tpcyan}{RGB}{17,181,209}        % 封面青蓝光带 (#11B5D1)
-\definecolor{tpgreen}{RGB}{5,150,105}        % 实证翠绿 (#059669，同博客高亮柱色)
-\definecolor{tpgreenlight}{RGB}{236,253,245} % 极浅翠绿底 (#ECFDF5)
-\definecolor{tpamber}{RGB}{217,119,6}        % 提示琥珀 (#D97706)
-\definecolor{tpamberlight}{RGB}{255,251,235} % 极浅琥珀底
-\definecolor{tpred}{RGB}{185,28,28}          % 警示/瓶颈红
-\definecolor{tpslate}{RGB}{71,85,105}        % 辅助灰蓝 (#475569)
-\definecolor{tpslatelight}{RGB}{248,250,252} % 极浅中性灰底 (#F8FAFC)
-\definecolor{tpborder}{RGB}{203,213,225}     % 中性细边框 (#CBD5E1)
-\definecolor{codebg}{RGB}{248,250,252}       % 附录代码浅底
+% ---------- TensorPlay 商业品牌色系（与 tensorplay.cn VI 1:1 统一） ----------
+\definecolor{tpobsidian}{RGB}{8,9,10}        % 封面黑曜石深底 (#08090A)
+\definecolor{tpsurface}{RGB}{17,20,24}       % 深色展示卡片底 (#111418)
+\definecolor{tpdarkline}{RGB}{34,40,48}      % 深色细网格线 (#222830)
+\definecolor{tplime}{RGB}{180,236,98}        % 深底荧光青绿点缀 (#B4EC62)
+\definecolor{tpnavy}{RGB}{13,15,18}          % 内页主墨色 (#0D0F12)
+\definecolor{tpindigo}{RGB}{30,41,59}        % 次级石墨灰蓝 (#1E293B)
+\definecolor{tpblue}{RGB}{46,110,27}         % 浅底品牌森绿主色 (#2E6E1B)
+\definecolor{tpbluelight}{RGB}{242,247,236}  % 极浅森绿底 (#F2F7EC)
+\definecolor{tpbluesoft}{RGB}{204,226,184}   % 柔和森绿辅底 (#CCE2B8)
+\definecolor{tpcyan}{RGB}{180,236,98}        % 封面荧光青绿 (#B4EC62)
+\definecolor{tpgreen}{RGB}{46,110,27}        % 实证森绿 (#2E6E1B)
+\definecolor{tpgreenlight}{RGB}{238,246,229} % 极浅绿底 (#EEF6E5)
+\definecolor{tpamber}{RGB}{180,83,9}         % 克制赭石提示 (#B45309)
+\definecolor{tpamberlight}{RGB}{251,248,243} % 极浅暖米白 (#FBF8F3)
+\definecolor{tpred}{RGB}{185,28,28}          % 瓶颈临床红 (#B91C1C)
+\definecolor{tpslate}{RGB}{91,99,110}        % 次级注释灰 (#5B636E)
+\definecolor{tpmuted}{RGB}{148,163,184}      % 页眉/编号极淡灰 (#94A3B8)
+\definecolor{tpslatelight}{RGB}{247,248,247} % 极浅中性卡片底 (#F7F8F7)
+\definecolor{tpborder}{RGB}{224,228,224}     % 极细中性分隔线 (#E0E4E0)
+\definecolor{tptblhead}{RGB}{240,245,235}    % 表头柔绿底 (#F0F5EB)
+\definecolor{tptblfeat}{RGB}{245,249,240}    % Biren 风格高亮列极浅底 (#F5F9F0)
+\definecolor{codebg}{RGB}{247,248,247}       % 附录代码浅底
 
-% ---------- 表格全局优化 ----------
-\setlength{\tabcolsep}{4.8pt}
-\renewcommand{\arraystretch}{1.18}
-\AtBeginEnvironment{tabular}{\footnotesize}
-\AtBeginEnvironment{longtable}{\footnotesize}
+% ---------- 商业级表格全局规范（零竖线、柔绿表头、宽裕行高） ----------
+\setlength{\tabcolsep}{5.2pt}
+\renewcommand{\arraystretch}{1.26}
+\arrayrulecolor{tpborder}
+\AtBeginEnvironment{tabular}{\footnotesize\RaggedRight}
+\AtBeginEnvironment{longtable}{\footnotesize\RaggedRight}
 \AtBeginEnvironment{tabularx}{\footnotesize}
+\newcolumntype{Y}{>{\RaggedRight\arraybackslash}X}
 
 % 保护 TikZ 宽图不溢出页宽
 \newenvironment{tpfigurebox}{\begin{adjustbox}{max width=\textwidth, center}}{\end{adjustbox}}
@@ -107,13 +154,13 @@
 % ---------- Hyperref ----------
 \hypersetup{
   colorlinks=true,
-  linkcolor=tpindigo,
+  linkcolor=tpnavy,
   citecolor=tpblue,
   urlcolor=tpblue,
   pdfauthor={TensorPlay Contributors (ohtensorplay)},
   pdftitle={TensorPlay 核心框架与 Mega 生态技术白皮书（v1.5）},
   pdfsubject={开放全栈 AI 基础设施技术白皮书},
-  pdfkeywords={TensorPlay, Mega 生态, P10, 128位分发, C11 Stable ABI, TPX, GraphCore, Stax Gen-3, 持久协作巨核, .play v2, VMM KV, megaTrain, MegaInfer, megaRL, 异构算力}
+  pdfkeywords={TensorPlay, Mega 生态, 四层无环架构, P10, 128位分发, C11 Stable ABI, ops.mega, accelerator.Graph, TPX, GraphCore, Stax Gen-3, 持久协作巨核, .play v2, VMM KV, SlabPagedCache, GraphRuntime, megaTrain, MegaInfer, megaRL, 异构算力}
 }
 
 % ---------- 附录代码清单样式 ----------
@@ -123,13 +170,13 @@
   frame=leftline,
   framerule=2.0pt,
   rulecolor=\color{tpblue},
-  basicstyle=\ttfamily\fontsize{7.8}{9.6}\selectfont,
-  keywordstyle=\color{tpindigo}\bfseries,
-  commentstyle=\color{tpgreen!85!black}\itshape,
+  basicstyle=\ttfamily\fontsize{7.8}{10.4}\selectfont,
+  keywordstyle=\color{tpblue}\bfseries,
+  commentstyle=\color{tpslate}\itshape,
   stringstyle=\color{tpamber!90!black},
   numbers=left,
-  numberstyle=\tiny\color{tpslate},
-  numbersep=7pt,
+  numberstyle=\tiny\color{tpmuted},
+  numbersep=8pt,
   breaklines=true,
   columns=fullflexible,
   keepspaces=true,
@@ -137,7 +184,7 @@
   tabsize=4,
   upquote=true,
   xleftmargin=2.2em, framexleftmargin=1.6em,
-  framesep=5pt,
+  framesep=6pt,
   extendedchars=true
 }
 \lstdefinestyle{shstyle}{
@@ -145,25 +192,25 @@
   backgroundcolor=\color{codebg},
   frame=leftline,
   framerule=2.0pt,
-  rulecolor=\color{tpslate},
-  basicstyle=\ttfamily\fontsize{7.8}{9.6}\selectfont,
-  keywordstyle=\color{tpindigo}\bfseries,
-  commentstyle=\color{tpgreen!85!black}\itshape,
-  stringstyle=\color{tpamber!90!black},
+  rulecolor=\color{tpindigo},
+  basicstyle=\ttfamily\fontsize{7.8}{10.4}\selectfont,
+  keywordstyle=\color{tpnavy}\bfseries,
+  commentstyle=\color{tpslate}\itshape,
+  stringstyle=\color{tpblue},
   numbers=none,
   breaklines=true,
   columns=fullflexible,
   keepspaces=true,
   showstringspaces=false,
   xleftmargin=0.8em,
-  framesep=5pt,
+  framesep=6pt,
   extendedchars=true
 }
 \lstset{style=shstyle}
 
-% ---------- 章节标题与紧凑单页目录样式 ----------
+% ---------- 商业出版章节标题（华为昇腾/壁仞克制大字号编号 + 通栏细线） ----------
 \ctexset{
-  section/name = {第,章},
+  section/name = {,},
   section/number = \arabic{section},
   subsection/name = {,},
   subsubsection/name = {,},
@@ -175,200 +222,250 @@
   appendixname = {附录}
 }
 
+\newcommand{\tpchaplabel}{%
+  \ifnum\value{section}<10 0\thesection\else\thesection\fi%
+}
+
+% 主章：左侧大写眉标 + 醒目主标题，右侧超大淡灰编号，底部通栏深色细线
 \titleformat{\section}[block]
-  {\needspace{4\baselineskip}\normalfont\Large\bfseries\sffamily\color{tpnavy}}
-  {\colorbox{tpblue}{\textcolor{white}{\;\thesection\;}}}{0.75em}{}
-  [\vspace{4pt}{\color{tpblue!55}\titlerule[1.1pt]}]
+  {\needspace{5\baselineskip}\normalfont}
+  {}{0pt}
+  {%
+    \noindent\begin{minipage}[b]{0.86\textwidth}%
+      {\tpdisplaysemi\fontsize{8}{10}\selectfont\color{tpblue} CHAPTER \tpchaplabel}\\[3pt]%
+      {\fontsize{16.5}{21.5}\selectfont\bfseries\sffamily\color{tpnavy}\raggedright #1}%
+    \end{minipage}%
+    \hfill%
+    \begin{minipage}[b]{0.12\textwidth}%
+      \raggedleft{\tpdisplaylight\fontsize{30}{30}\selectfont\color{tpborder!80!tpnavy}\tpchaplabel}%
+    \end{minipage}%
+  }
+  [\vspace{6pt}{\color{tpnavy}\hrule height 0.9pt}\vspace{2pt}]
+
+% 附录切分后用独立样式（保留 A / B 字母编号）
+\newcommand{\setupappendixtitles}{%
+  \titleformat{\section}[block]
+    {\needspace{5\baselineskip}\normalfont}
+    {}{0pt}
+    {%
+      \noindent\begin{minipage}[b]{0.86\textwidth}%
+        {\tpdisplaysemi\fontsize{8}{10}\selectfont\color{tpblue} APPENDIX \thesection}\\[3pt]%
+        {\fontsize{16.5}{21.5}\selectfont\bfseries\sffamily\color{tpnavy}\raggedright ##1}%
+      \end{minipage}%
+      \hfill%
+      \begin{minipage}[b]{0.12\textwidth}%
+        \raggedleft{\tpdisplaylight\fontsize{30}{30}\selectfont\color{tpborder!80!tpnavy}\thesection}%
+      \end{minipage}%
+    }
+    [\vspace{6pt}{\color{tpnavy}\hrule height 0.9pt}\vspace{2pt}]%
+}
 
 \titleformat{\subsection}
-  {\needspace{3\baselineskip}\normalfont\large\bfseries\sffamily\color{tpindigo}}
-  {\textcolor{tpblue}{\thesubsection}}{0.65em}{}
+  {\needspace{3.5\baselineskip}\normalfont\fontsize{12.5}{16}\selectfont\bfseries\sffamily\color{tpnavy}}
+  {\textcolor{tpblue}{\thesubsection}}{0.65em}{#1}
 
 \titleformat{\subsubsection}
-  {\needspace{2\baselineskip}\normalfont\normalsize\bfseries\sffamily\color{tpslate!90!black}}
-  {\thesubsubsection}{0.55em}{}
+  {\needspace{2.5\baselineskip}\normalfont\fontsize{10.5}{14}\selectfont\bfseries\sffamily\color{tpindigo}}
+  {\textcolor{tpslate}{\thesubsubsection}}{0.55em}{#1}
 
-\titlespacing*{\section}{0pt}{0.6ex plus 0.4ex minus .2ex}{1.6ex plus .2ex}
-\titlespacing*{\subsection}{0pt}{2.0ex plus 0.6ex minus .2ex}{0.75ex plus .15ex}
-\titlespacing*{\subsubsection}{0pt}{1.2ex plus 0.4ex minus .1ex}{0.4ex plus .1ex}
+\titlespacing*{\section}{0pt}{0pt}{14pt}
+\titlespacing*{\subsection}{0pt}{15pt plus 4pt minus 2pt}{5pt}
+\titlespacing*{\subsubsection}{0pt}{10pt plus 2pt minus 1pt}{3pt}
 
-% 紧凑单页目录条目间距
-\titlecontents{section}[0em]
-  {\addvspace{2.6pt}\sffamily\bfseries\small\color{tpnavy}}
-  {\contentslabel{3.6em}\hspace{0.2em}}
+% ---------- 现代无点线单页目录（壁仞年报 p.2 极简排布风格） ----------
+\titlecontents{section}[2.0em]
+  {\addvspace{4.0pt}\sffamily\bfseries\fontsize{9.2}{12}\selectfont\color{tpnavy}}
+  {\contentslabel[\textcolor{tpblue}{\thecontentslabel}]{2.0em}}
+  {\hspace*{-2.0em}}
+  {\hfill\textcolor{tpnavy}{\textbf{\thecontentspage}}}
+\titlecontents{subsection}[4.2em]
+  {\addvspace{0.8pt}\sffamily\fontsize{8.2}{10.5}\selectfont\color{tpslate}}
+  {\contentslabel{2.2em}}
   {}
-  {\;\titlerule*[0.65pc]{.}\;\contentspage}
-\titlecontents{subsection}[3.6em]
-  {\addvspace{0.2pt}\sffamily\footnotesize\color{tpslate}}
-  {\contentslabel{2.3em}}
-  {}
-  {\;\titlerule*[0.65pc]{.}\;\contentspage}
+  {\hfill\textcolor{tpslate}{\thecontentspage}}
 
-% ---------- 动态章名页眉与极简页脚 ----------
+% ---------- 极简无横线页眉与页脚（NVIDIA Blackwell / Biren 风格） ----------
 \pagestyle{fancy}
 \fancyhf{}
-\renewcommand{\sectionmark}[1]{\markboth{\thesection\;\;#1}{}}
-\fancyhead[L]{\footnotesize\sffamily\textcolor{tpindigo}{\textbf{TENSORPLAY \& MEGA}}}
-\fancyhead[R]{\footnotesize\sffamily\textcolor{tpslate}{\nouppercase{\leftmark}}}
-\fancyfoot[L]{\footnotesize\sffamily\textcolor{tpslate}{ohtensorplay $\cdot$ v1.5.0a0 $\cdot$ Apache License 2.0}}
-\fancyfoot[C]{\footnotesize\sffamily\textcolor{tpnavy}{\textbf{\thepage}}}
-\fancyfoot[R]{\footnotesize\sffamily\textcolor{tpslate}{\url{https://www.tensorplay.cn}}}
-\renewcommand{\headrulewidth}{0.5pt}
-\renewcommand{\headrule}{\hbox to\headwidth{\color{tpborder}\leaders\hrule height \headrulewidth\hfill}}
-\renewcommand{\footrulewidth}{0.4pt}
-\renewcommand{\footrule}{\hbox to\headwidth{\color{tpborder}\leaders\hrule height \footrulewidth\hfill}}
+\renewcommand{\sectionmark}[1]{\markboth{\thesection\;\;\;#1}{}}
+\fancyhead[L]{\fontsize{7.5}{9}\selectfont\sffamily\textcolor{tpmuted}{TENSORPLAY TECHNICAL WHITEPAPER}}
+\fancyhead[R]{\fontsize{7.5}{9}\selectfont\sffamily\textcolor{tpslate}{\nouppercase{\leftmark}}}
+\fancyfoot[L]{\fontsize{7.5}{9}\selectfont\sffamily\textcolor{tpmuted}{ohtensorplay $\cdot$ v1.5.0a0 $\cdot$ Apache License 2.0}}
+\fancyfoot[R]{\fontsize{8.8}{10}\selectfont\sffamily\textcolor{tpnavy}{\textbf{\thepage}}}
+\renewcommand{\headrulewidth}{0pt}
+\renewcommand{\footrulewidth}{0pt}
 
 % ---------- 图表标题 ----------
-\captionsetup{font={small,sf}, labelfont={bf,color=tpindigo}, justification=raggedright, singlelinecheck=false, skip=6pt}
+\captionsetup{
+  font={small,sf},
+  labelfont={bf,color=tpblue},
+  textfont={color=tpindigo},
+  justification=raggedright,
+  singlelinecheck=false,
+  skip=7pt
+}
 
-% ---------- 统一轻盈语义信息框（左蓝/左翠绿竖线，无笨重框感） ----------
+% ---------- 扁平编辑风语义卡片（零厚边框，左森绿/石墨/赭石细竖条） ----------
 \newtcolorbox{tpdecision}[1][设计权衡]{
   enhanced, breakable,
-  colback=tpbluelight!65, colframe=tpblue!75,
-  fonttitle=\bfseries\sffamily\small, coltitle=tpindigo,
-  colbacktitle=tpbluelight!65,
+  colback=tpslatelight, colframe=tpblue,
+  fonttitle=\bfseries\sffamily\fontsize{9.2}{12}\selectfont, coltitle=tpblue,
+  colbacktitle=tpslatelight,
   title={#1},
-  boxrule=0pt, leftrule=2.8pt, arc=1.5pt,
-  top=5pt, bottom=6pt, left=10pt, right=10pt,
+  boxrule=0pt, leftrule=2.2pt, arc=1pt,
+  top=6pt, bottom=7pt, left=11pt, right=11pt,
   before skip=10pt, after skip=10pt
 }
 \newtcolorbox{tpinvariant}[1][关键不变量]{
   enhanced, breakable,
-  colback=tpgreenlight!65, colframe=tpgreen!80,
-  fonttitle=\bfseries\sffamily\small, coltitle=tpgreen!85!black,
-  colbacktitle=tpgreenlight!65,
+  colback=tpgreenlight!70, colframe=tpblue,
+  fonttitle=\bfseries\sffamily\fontsize{9.2}{12}\selectfont, coltitle=tpblue,
+  colbacktitle=tpgreenlight!70,
   title={#1},
-  boxrule=0pt, leftrule=2.8pt, arc=1.5pt,
-  top=5pt, bottom=6pt, left=10pt, right=10pt,
+  boxrule=0pt, leftrule=2.2pt, arc=1pt,
+  top=6pt, bottom=7pt, left=11pt, right=11pt,
   before skip=10pt, after skip=10pt
 }
 \newtcolorbox{tpinsight}[1][工程边界与洞察]{
   enhanced, breakable,
-  colback=tpamberlight!75, colframe=tpamber!85,
-  fonttitle=\bfseries\sffamily\small, coltitle=tpamber!85!black,
-  colbacktitle=tpamberlight!75,
+  colback=tpamberlight, colframe=tpamber,
+  fonttitle=\bfseries\sffamily\fontsize{9.2}{12}\selectfont, coltitle=tpamber,
+  colbacktitle=tpamberlight,
   title={#1},
-  boxrule=0pt, leftrule=2.8pt, arc=1.5pt,
-  top=5pt, bottom=6pt, left=10pt, right=10pt,
+  boxrule=0pt, leftrule=2.2pt, arc=1pt,
+  top=6pt, bottom=7pt, left=11pt, right=11pt,
   before skip=10pt, after skip=10pt
 }
 \newtcolorbox{tpguide}[1][开发者速查]{
   enhanced, breakable,
-  colback=tpslatelight, colframe=tpindigo!75,
-  fonttitle=\bfseries\sffamily\small, coltitle=white,
-  colbacktitle=tpindigo,
-  title={#1}, attach boxed title to top left={xshift=8pt, yshift=-9pt},
-  boxed title style={arc=2pt, left=5pt, right=5pt, top=1.5pt, bottom=1.5pt},
-  arc=2pt, boxrule=0.6pt, leftrule=2.5pt,
-  top=11pt, bottom=6pt, left=8pt, right=8pt,
-  before skip=9pt, after skip=9pt
+  colback=tpslatelight, colframe=tpborder,
+  fonttitle=\bfseries\sffamily\fontsize{9}{11}\selectfont, coltitle=white,
+  colbacktitle=tpsurface,
+  title={#1},
+  boxrule=0.5pt, leftrule=0.5pt, arc=2pt,
+  top=7pt, bottom=7pt, left=9pt, right=9pt,
+  before skip=10pt, after skip=10pt
 }
 
-% ---------- 全局统一 TikZ 样式（严格匹配官方博客皇家蓝/翠绿/极浅灰风格） ----------
+% ---------- 扁平克制 TikZ 图示规范（华为昇腾 p.12 + NVIDIA 层次感） ----------
 \tikzset{
-  tpcard/.style={draw=tpborder, fill=tpslatelight, rounded corners=4pt, line width=0.8pt, align=center, font=\footnotesize\sffamily, inner sep=6pt},
-  tpbluecard/.style={draw=tpblue!80, fill=tpbluelight, rounded corners=4pt, line width=0.9pt, align=center, font=\footnotesize\sffamily, inner sep=6pt},
-  tpgreencard/.style={draw=tpgreen!80, fill=tpgreenlight, rounded corners=4pt, line width=0.9pt, align=center, font=\footnotesize\sffamily, inner sep=6pt},
-  tpambercard/.style={draw=tpamber!80, fill=tpamberlight, rounded corners=4pt, line width=0.8pt, align=center, font=\footnotesize\sffamily, inner sep=6pt},
-  tparrow/.style={-{Stealth[length=2.1mm, width=1.5mm]}, line width=0.95pt, color=tpslate!85},
-  tpbluearrow/.style={-{Stealth[length=2.1mm, width=1.5mm]}, line width=1.05pt, color=tpblue},
-  tpgreenarrow/.style={-{Stealth[length=2.1mm, width=1.5mm]}, line width=1.05pt, color=tpgreen},
-  tpbiarrow/.style={{Stealth[length=2.0mm]}-{Stealth[length=2.0mm]}, line width=0.95pt, color=tpblue}
+  tpcard/.style={draw=tpborder, fill=tpslatelight, rounded corners=2.5pt, line width=0.55pt, align=center, font=\footnotesize\sffamily, inner sep=6pt},
+  tpbluecard/.style={draw=tpbluesoft, fill=tpbluelight, rounded corners=2.5pt, line width=0.65pt, align=center, font=\footnotesize\sffamily, inner sep=6pt},
+  tpgreencard/.style={draw=tpblue!45, fill=tpgreenlight, rounded corners=2.5pt, line width=0.65pt, align=center, font=\footnotesize\sffamily, inner sep=6pt},
+  tpambercard/.style={draw=tpamber!40, fill=tpamberlight, rounded corners=2.5pt, line width=0.60pt, align=center, font=\footnotesize\sffamily, inner sep=6pt},
+  tparrow/.style={-{Stealth[length=1.9mm, width=1.4mm]}, line width=0.80pt, color=tpslate!80},
+  tpbluearrow/.style={-{Stealth[length=1.9mm, width=1.4mm]}, line width=0.90pt, color=tpblue},
+  tpgreenarrow/.style={-{Stealth[length=1.9mm, width=1.4mm]}, line width=0.90pt, color=tpblue},
+  tpbiarrow/.style={{Stealth[length=1.8mm]}-{Stealth[length=1.8mm]}, line width=0.85pt, color=tpblue}
 }
 
-% ---------- 极简旗舰封面 ----------
+% ---------- 黑曜石旗舰封面（TensorPlay VI + Biren 精密几何构图） ----------
 \newcommand{\tpmegacover}{%
 \begingroup
 \thispagestyle{empty}%
 \begin{tikzpicture}[remember picture, overlay]
-  % 深海靛蓝极简渐变画布
-  \shade[top color=tpnavy, bottom color=tpindigo!78!black]
+  % 全出血黑曜石深底 (#08090A -> #0E1115)
+  \shade[top color=tpobsidian, bottom color=tpsurface]
     (current page.south west) rectangle (current page.north east);
-  % 顶部纤细青蓝光带
-  \fill[tpcyan] ([yshift=-0.18cm]current page.north west) rectangle (current page.north east);
+  % 顶部极细荧光青绿品牌切线 (#B4EC62)
+  \fill[tplime] ([yshift=-0.12cm]current page.north west) rectangle (current page.north east);
 
-  % 克制的几何光线与极淡透视网格
-  \fill[tpcyan, opacity=0.055]
-    (current page.south west) -- ++(13,22) -- ++(3.5,0) -- ++(-13,-22) -- cycle;
-  \fill[white, opacity=0.03]
-    (current page.north east) -- ++(-9.5,-16) -- ++(2.6,0) -- ++(6.9,11.6) -- cycle;
-  \foreach \r in {2.2, 3.6, 5.2, 7.0} {
-    \draw[tpcyan, opacity=0.08, line width=0.55pt]
-      ([xshift=-1.5cm, yshift=-7.2cm]current page.north east) circle (\r cm);
-  }
-  \foreach \x in {0,1.4,...,21} {
-    \draw[tpcyan, opacity=0.055, line width=0.35pt]
-      ([xshift=\x cm]current page.south west) -- ++(2.2cm, 4.4cm);
-  }
-
-  % 顶部极简眉标与版本徽标
-  \node[anchor=north west, text=tpcyan!85!white, font=\footnotesize\sffamily\bfseries]
-    at ([xshift=2.2cm, yshift=-2.0cm]current page.north west)
-    {OHTENSORPLAY \;\;\textcolor{white!35!tpnavy}{|}\;\;\textcolor{white!80!tpnavy}{TECHNICAL WHITEPAPER}};
-
-  \node[anchor=north east, draw=tpcyan!60, fill=tpnavy!65!tpindigo, text=tpcyan!35!white,
-        rounded corners=2.5pt, inner xsep=10pt, inner ysep=4pt, font=\footnotesize\sffamily]
-    at ([xshift=-2.2cm, yshift=-1.88cm]current page.north east)
-    {2026 Edition $\cdot$ v1.5};
-
-  % 主标题区
-  \draw[tpcyan, line width=2.2pt]
-    ([xshift=2.2cm, yshift=-5.6cm]current page.north west) -- ++(1.45cm, 0);
-
-  \node[anchor=north west, text=white, font=\fontsize{46}{50}\selectfont\sffamily\bfseries]
-    at ([xshift=2.2cm, yshift=-6.2cm]current page.north west)
-    {TensorPlay};
-
-  \node[anchor=north west, text=tpcyan!42!white, font=\fontsize{21}{27}\selectfont\sffamily\bfseries]
-    at ([xshift=2.2cm, yshift=-8.35cm]current page.north west)
-    {核心框架与 Mega 生态技术白皮书};
-
-  % 口号与一句自然克制的导语
-  \node[anchor=north west, text=tpcyan!85!white, font=\normalsize\sffamily\itshape]
-    at ([xshift=2.2cm, yshift=-10.35cm]current page.north west)
-    {Travel light. Reach the frontier.};
-
-  \node[anchor=north west, text=white!82!tpnavy, font=\fontsize{11.5}{18.5}\selectfont\sffamily, text width=15.6cm, align=left]
-    at ([xshift=2.2cm, yshift=-11.25cm]current page.north west)
-    {面向前沿大模型与多元异构算力的开放全栈 AI 基础设施。\\
-     以轻量、统一的核心框架为底座，贯通大规模训练、高吞吐推理、\\
-     强化学习后训练与云边端一体化部署。};
-
-  % 中下部：极简三段式架构主轴
-  \begin{scope}[shift={([xshift=2.2cm, yshift=-16.4cm]current page.north west)}]
-    \draw[white!22!tpnavy, line width=0.5pt] (0, 0.55) -- (16.4, 0.55);
-
-    \node[anchor=north west, text=tpcyan, font=\scriptsize\sffamily\bfseries] at (0, 0.15) {01 $\cdot$ CORE FRAMEWORK};
-    \node[anchor=north west, text=white, font=\normalsize\sffamily\bfseries] at (0, -0.42) {TensorPlay 核心底座};
-    \node[anchor=north west, text=white!68!tpnavy, font=\footnotesize\sffamily, text width=4.9cm, align=left]
-      at (0, -1.12) {统一张量运行时、显式图自动微分与全程序编译器，提供开放、透明的计算基石。};
-
-    \node[anchor=north west, text=tpcyan, font=\scriptsize\sffamily\bfseries] at (5.75, 0.15) {02 $\cdot$ MEGA ECOSYSTEM};
-    \node[anchor=north west, text=white, font=\normalsize\sffamily\bfseries] at (5.75, -0.42) {Mega 生产应用生态};
-    \node[anchor=north west, text=white!68!tpnavy, font=\footnotesize\sffamily, text width=4.9cm, align=left]
-      at (5.75, -1.12) {覆盖 megaTrain、MegaInfer、megaRL 与 MegaHub，共享底层算子与模型契约。};
-
-    \node[anchor=north west, text=tpcyan, font=\scriptsize\sffamily\bfseries] at (11.50, 0.15) {03 $\cdot$ HETEROGENEOUS SCALE};
-    \node[anchor=north west, text=white, font=\normalsize\sffamily\bfseries] at (11.50, -0.42) {多元算力与云端同源};
-    \node[anchor=north west, text=white!68!tpnavy, font=\footnotesize\sffamily, text width=4.9cm, align=left]
-      at (11.50, -1.12) {一份代码横跨多种硬件家族，从数据中心多卡集群平滑延伸至零依赖端侧设备。};
-
-    \draw[white!22!tpnavy, line width=0.5pt] (0, -3.05) -- (16.4, -3.05);
+  % 右侧精密等距计算栈几何光栅（克制工程质感，低透明度不抢文字焦点）
+  \begin{scope}[shift={([xshift=-1.6cm, yshift=-14.2cm]current page.north east)}, scale=1.05]
+    % 极淡正交底网格
+    \foreach \i in {-5,...,3} {
+      \draw[white, opacity=0.032, line width=0.35pt] (\i*0.95, -5.0) -- (\i*0.95, 5.2);
+      \draw[white, opacity=0.032, line width=0.35pt] (-5.2, \i*0.95) -- (3.2, \i*0.95);
+    }
+    % 四层精密等距晶圆/软件栈平面（Layer 0 -> Layer 3）
+    \foreach \z/\op/\col in {0/0.22/tplime, 1.55/0.14/white, 3.10/0.11/white, 4.65/0.18/tplime} {
+      \fill[\col, opacity=\op*0.24]
+        (-4.0, \z-1.2) -- (0.2, \z-2.5) -- (3.0, \z-0.8) -- (-1.2, \z+0.5) -- cycle;
+      \draw[\col, opacity=\op, line width=0.75pt]
+        (-4.0, \z-1.2) -- (0.2, \z-2.5) -- (3.0, \z-0.8) -- (-1.2, \z+0.5) -- cycle;
+    }
+    % 垂直无环互连信号线与节点
+    \foreach \px/\py in {-1.2/0.5, 0.2/-2.5, -2.1/-0.85, 1.1/-1.65} {
+      \draw[tplime, opacity=0.22, line width=0.55pt, dashed] (\px, \py) -- (\px, \py+4.65);
+      \fill[tplime, opacity=0.65] (\px, \py) circle (1.6pt);
+      \fill[tplime, opacity=0.50] (\px, \py+4.65) circle (1.6pt);
+    }
+    % 柔和径向光晕
+    \shade[inner color=tplime, outer color=tpobsidian, opacity=0.06]
+      (-0.6, 0.8) circle (4.8cm);
   \end{scope}
 
-  % 底部极简信息栏
-  \node[anchor=south west, text=white!90!tpnavy, font=\small\sffamily\bfseries]
-    at ([xshift=2.2cm, yshift=2.35cm]current page.south west)
+  % 顶部品牌锁标与版本标识
+  \node[anchor=north west, text=white, font=\tpdisplaybold\fontsize{10.5}{12}\selectfont]
+    at ([xshift=2.3cm, yshift=-2.1cm]current page.north west)
+    {TENSORPLAY};
+  \draw[tplime, line width=1.1pt]
+    ([xshift=5.25cm, yshift=-2.12cm]current page.north west) -- ++(0, -0.42cm);
+  \node[anchor=north west, text=tpmuted, font=\tpdisplaysemi\fontsize{8.2}{10}\selectfont]
+    at ([xshift=5.55cm, yshift=-2.16cm]current page.north west)
+    {TECHNICAL WHITEPAPER};
+
+  \node[anchor=north east, draw=tpdarkline, fill=tpsurface, text=tplime,
+        rounded corners=1.5pt, inner xsep=9pt, inner ysep=4pt, font=\tpmono\fontsize{8}{10}\selectfont]
+    at ([xshift=-2.3cm, yshift=-2.02cm]current page.north east)
+    {2026 EDITION $\cdot$ v1.5.0a0};
+
+  % 主标题区（高对比非对称排版）
+  \fill[tplime] ([xshift=2.3cm, yshift=-5.65cm]current page.north west) rectangle ++(1.35cm, 0.08cm);
+
+  \node[anchor=north west, text=white, font=\tpdisplaybold\fontsize{44}{48}\selectfont]
+    at ([xshift=2.3cm, yshift=-6.2cm]current page.north west)
+    {TensorPlay};
+
+  \node[anchor=north west, text=white!90!tpobsidian, font=\fontsize{22}{28}\selectfont\sffamily\bfseries]
+    at ([xshift=2.3cm, yshift=-8.35cm]current page.north west)
+    {核心框架与 Mega 生态技术白皮书};
+
+  \node[anchor=north west, text=tplime, font=\tpmono\fontsize{10.5}{14}\selectfont]
+    at ([xshift=2.3cm, yshift=-10.15cm]current page.north west)
+    {Travel light. Reach the frontier.};
+
+  \node[anchor=north west, text=white!74!tpobsidian, font=\fontsize{11}{18}\selectfont\sffamily, text width=12.6cm, align=left]
+    at ([xshift=2.3cm, yshift=-11.2cm]current page.north west)
+    {面向前沿大模型与多元异构算力的开放全栈 AI 基础设施。\\
+     以四层无环架构与统一 Layer 0 核心底座，贯通大规模训练、\\
+     双物理推理服务、异步强化学习后训练与云边端一体化部署。};
+
+  % 中下部：三段式精简技术主轴（无沉重外框，仅顶部极细线）
+  \begin{scope}[shift={([xshift=2.3cm, yshift=-17.3cm]current page.north west)}]
+    \draw[tpdarkline, line width=0.6pt] (0, 0.55) -- (16.4, 0.55);
+
+    \node[anchor=north west, text=tplime, font=\tpmono\fontsize{7.5}{9}\selectfont] at (0, 0.16) {01 / LAYER 0 CORE};
+    \node[anchor=north west, text=white, font=\fontsize{10.5}{13}\selectfont\sffamily\bfseries] at (0, -0.40) {统一核心与图运行时};
+    \node[anchor=north west, text=tpmuted, font=\fontsize{8.2}{12.5}\selectfont\sffamily, text width=4.9cm, align=left]
+      at (0, -1.10) {P10 128 位无锁分发、C11 稳定 ABI、TPX 显式图自动微分、13 个 \texttt{ops.mega} 原语与进程内 \texttt{GraphRuntime}。};
+
+    \node[anchor=north west, text=tplime, font=\tpmono\fontsize{7.5}{9}\selectfont] at (5.75, 0.16) {02 / STAX GEN-3};
+    \node[anchor=north west, text=white, font=\fontsize{10.5}{13}\selectfont\sffamily\bfseries] at (5.75, -0.40) {全程序编译与云端同源};
+    \node[anchor=north west, text=tpmuted, font=\fontsize{8.2}{12.5}\selectfont\sffamily, text width=4.9cm, align=left]
+      at (5.75, -1.10) {32 目标注册表、瓦片优先提供者与分析型选型、$B\ge 1$ 持久协作巨核、白盒检查点与零 Python \texttt{.play v2}。};
+
+    \node[anchor=north west, text=tplime, font=\tpmono\fontsize{7.5}{9}\selectfont] at (11.50, 0.16) {03 / MEGA STACK};
+    \node[anchor=north west, text=white, font=\fontsize{10.5}{13}\selectfont\sffamily\bfseries] at (11.50, -0.40) {三产品仓四层无环生态};
+    \node[anchor=north west, text=tpmuted, font=\fontsize{8.2}{12.5}\selectfont\sffamily, text width=4.9cm, align=left]
+      at (11.50, -1.10) {严格收敛于 megaTrain、MegaInfer 与 megaRL，横跨 12 个规范化硬件后端家族并附物理真机实证。};
+
+    \draw[tpdarkline, line width=0.6pt] (0, -3.15) -- (16.4, -3.15);
+  \end{scope}
+
+  % 底部出版元信息栏
+  \node[anchor=south west, text=white, font=\fontsize{9.5}{12}\selectfont\sffamily\bfseries]
+    at ([xshift=2.3cm, yshift=2.25cm]current page.south west)
     {TensorPlay Contributors};
-  \node[anchor=south west, text=white!60!tpnavy, font=\footnotesize\sffamily]
-    at ([xshift=2.2cm, yshift=1.75cm]current page.south west)
+  \node[anchor=south west, text=tpmuted, font=\fontsize{8}{10}\selectfont\sffamily]
+    at ([xshift=2.3cm, yshift=1.65cm]current page.south west)
     {ohtensorplay Open AI Infrastructure $\cdot$ Apache License 2.0};
 
-  \node[anchor=south east, text=tpcyan!60!white, font=\small\sffamily]
-    at ([xshift=-2.2cm, yshift=2.35cm]current page.south east)
-    {2026 年 12 月};
-  \node[anchor=south east, text=white!60!tpnavy, font=\footnotesize\sffamily]
-    at ([xshift=-2.2cm, yshift=1.75cm]current page.south east)
+  \node[anchor=south east, text=tplime, font=\tpmono\fontsize{9}{11}\selectfont]
+    at ([xshift=-2.3cm, yshift=2.25cm]current page.south east)
+    {2026-12-29};
+  \node[anchor=south east, text=tpmuted, font=\tpmono\fontsize{8}{10}\selectfont]
+    at ([xshift=-2.3cm, yshift=1.65cm]current page.south east)
     {tensorplay.cn $\cdot$ github.com/ohtensorplay};
 \end{tikzpicture}%
 \clearpage
@@ -379,49 +476,78 @@
 \begin{document}
 \tpmegacover
 
-% ---------- 第 2 页：克制版摘要与阅读导引 ----------
-\markboth{摘要}{}
-\vspace*{1.2em}
-\noindent{\fontsize{20}{24}\selectfont\bfseries\sffamily\color{tpnavy} 摘要}\\[6pt]
-{\small\sffamily\color{tpslate} TensorPlay 核心框架与 Mega 生态技术白皮书 $\cdot$ 主干版本 \texttt{v1.5.0a0}（2026 年 12 月）}
+% ---------- 第 2 页：执行摘要 + 黑曜石关键实测指标板 + 读者导引 ----------
+\begingroup
+\setlength{\parskip}{0.44em}
+\linespread{1.26}\selectfont
+\markboth{执行摘要}{}
+\noindent{\tpdisplaysemi\fontsize{8}{10}\selectfont\color{tpblue} EXECUTIVE SUMMARY}\\[2pt]
+{\fontsize{19}{22}\selectfont\bfseries\sffamily\color{tpnavy} 摘要}\\[3pt]
+{\fontsize{8.2}{10.5}\selectfont\sffamily\color{tpslate} TensorPlay 核心框架与 Mega 生态技术白皮书 $\cdot$ 主干版本 \texttt{v1.5.0a0} $\cdot$ 2026 年 12 月}
 
-\vspace{1.0em}
-{\color{tpblue!55}\hrule height 1.0pt}
-\vspace{1.2em}
+\vspace{4pt}
+{\color{tpnavy}\hrule height 0.9pt}
+\vspace{7pt}
 
 当前大规模 AI 系统的训练、推理、强化学习后训练与端侧部署普遍分散在多套独立软件栈中，各自维护张量内核、显存分配器与模型实现。随着模型架构向混合线性注意力、细粒度稀疏专家路由与超大外置词法嵌入演进，这种拼装格局带来三项日益突出的系统税：跨引擎数值漂移削弱强化学习收敛稳定性，新架构上线受制于多处手工重写而产生数周适配延迟，多元异构芯片的接入则被宿主编译期 ABI 牢牢捆绑。
 
-本文系统阐述开源深度学习核心框架 \textbf{TensorPlay}（约 163 万行代码）及其上层生产应用集群 \textbf{Mega 生态}（涵盖 megaTrain、MegaInfer、megaRL、MegaHub 与可观测性组件）的全栈体系结构。设计围绕三条主线展开：在最底层，通过紧凑的 C++20 对象模型、128 位无锁正交分发器、纯 C11 稳定二进制接口（Stable ABI v1.0）以及无全局锁显式图自动微分引擎，为全部上层引擎提供单一算子与数值底座；在编译与部署层，依托 32 目标 Stax Gen-3 全程序编译器、编译后实测寄存器准入的持久协作巨核以及零 Python 的 \texttt{.play v2} 容器，将同一份模型代码安全下推至云端 GPU、国产异构加速器与端侧芯片等多种硬件家族；在生产应用层，megaTrain、MegaInfer 与 megaRL 共享配置优先的单一模型契约与驱动级虚拟内存地址模型，消除了训练、采样与服务之间的格式转换与进程冷启动气泡。
+本文系统阐述开源深度学习核心框架 \textbf{TensorPlay}（约 163 万行代码）及其上层生产应用集群 \textbf{Mega 生态}（严格收敛在 megaTrain、MegaInfer 与 megaRL 三个产品仓内，形成四层无环包隔离与共享控制面）的全栈体系结构。设计围绕三条主线展开：在最底层（Layer 0），通过紧凑的 C++20 对象模型、128 位无锁正交分发器、纯 C11 稳定二进制接口（Stable ABI v1.0）、无全局锁显式图自动微分引擎，以及统一的规范加速原语（\texttt{tensorplay.ops.mega}）、设备无关图捕获（\texttt{tp.accelerator.Graph}）、VMM/Slab 双轨分页缓存与进程内编译图运行时（\texttt{tensorplay.serve.GraphRuntime}），一次性收敛 12 个规范化硬件后端的算子与数值底座；在编译与部署层，依托 32 目标 Stax Gen-3 全程序编译器、瓦片优先提供者协议与分析型选型、编译后实测寄存器准入的持久协作巨核、Hub v2 声明式视觉制品以及零 Python 的 \texttt{.play v2} 容器，将同一份模型代码安全下推至云端 GPU、国产异构加速器与端侧芯片；在生产应用层，按“有状态序列”与“无状态空间图”执行物理清晰拆分的运行时共享独立模型契约与驱动级虚拟内存地址模型，消除了训练、采样与服务之间的格式转换与进程冷启动气泡。
 
-跨平台真机实测验证了这一统一架构的工程收益：原生编译前端与 Stax Gen-3 持久协作巨核在国产沐曦 MetaX C550 与 NVIDIA RTX 3090 上将小批解码与稀疏 MoE 提速 \textbf{9.56$\times$--24.63$\times$}；megaTrain 在双卡 RTX 5090 混合 MoE 训练中实现 \textbf{5.39$\times$--17.30$\times$} 加速；MegaInfer 凭借零模型文件 Day-0 编译将 60 GB \texttt{Qwen4-35B-A3B-FP8} 冷启动压低至 \textbf{12.89 s}（较 vLLM 0.35 快 \textbf{26.59$\times$}），并在 MetaX C550 全批大小上持续领先；megaRL 依托异步控制面与 AdamW 权重逆推增量同步，在双卡 RTX 5090 GRPO 训练中较官方 veRL 0.10.0 提速 \textbf{4.77$\times$--6.55$\times$}。本文在呈现上述结果的同时，亦在第 8 章完整披露了预填充性能、低比特多层校准及硬件验证覆盖等方面的当前边界。
+跨平台真机实测验证了这一统一架构的工程收益；本文在呈现下述实测指标的同时，亦在第~\ref{sec:hetero-bench} 章完整披露预填充吞吐、低比特多层校准及硬件验证覆盖等方面的当前客观边界。
 
-\vspace{1.2em}
-\noindent{\small\sffamily\bfseries\color{tpindigo} 关键词}\quad{\small TensorPlay $\cdot$ Mega 生态 $\cdot$ 128 位无锁分发 $\cdot$ C11 Stable ABI $\cdot$ 显式图自动微分 $\cdot$ Stax Gen-3 持久协作巨核 $\cdot$ \texttt{.play v2} $\cdot$ VMM KV 服务 $\cdot$ megaTrain $\cdot$ MegaInfer $\cdot$ megaRL $\cdot$ 异构算力}
-
-\vspace{1.8em}
-\begin{tcolorbox}[
-  enhanced, colback=tpslatelight, colframe=tpblue!75,
-  boxrule=0.5pt, leftrule=2.8pt, arc=2pt,
-  left=12pt, right=12pt, top=10pt, bottom=10pt
+% NVIDIA Blackwell p.6 风格：内页黑曜石实测指标展示板
+\noindent\begin{tcolorbox}[
+  enhanced, colback=tpsurface, colframe=tpdarkline,
+  boxrule=0.5pt, arc=2.5pt,
+  left=11pt, right=11pt, top=8pt, bottom=8pt,
+  before skip=5pt, after skip=6pt
 ]
-  {\small\sffamily\bfseries\color{tpnavy} 读者导引与全书结构}\\[6pt]
-  \begin{tabularx}{\linewidth}{@{}p{3.4cm}p{2.3cm}X@{}}
-    \textbf{框架与内核研究者} & 第 1--2、4 章 & 深入 P10 紧凑对象模型、128 位无锁分发、C11 稳定 ABI、TPX 显式图自动微分与 VMM 虚拟内存 KV 服务。 \\[4pt]
-    \textbf{编译器与部署工程师} & 第 3、8 章 & 精读 GraphCore 原生前端、Stax Gen-3 持久协作巨核、白盒检查点、\texttt{.play v2} 零拷贝端侧运行时及多种硬件后端。 \\[4pt]
-    \textbf{训练 / 推理 / RL 架构师} & 第 5--8 章 & 聚焦 megaTrain 声明式并行与融合原语、MegaInfer Day-0 编译与内存回收、megaRL 异步增量同步及客观工程边界。 \\[4pt]
-    \textbf{源码复现与贡献者} & 附录 A--B & 一站式源码路径导航、构建与调优环境变量、自定义算子范例、基准复现命令及缩略语速查。 \\
+  {\tpdisplaysemi\fontsize{7.2}{9}\selectfont\color{tpmuted} VERIFIED PHYSICAL-HARDWARE HIGHLIGHTS $\cdot$ RTX 3090 / 2$\times$5090 / METAX C550 / ARM64}\\[5pt]
+  \renewcommand{\arraystretch}{1.05}
+  \begin{tabularx}{\linewidth}{@{}YYYY@{}}
+    {\tpdisplaybold\fontsize{16}{18}\selectfont\color{tplime} 26.59$\times$} &
+    {\tpdisplaybold\fontsize{16}{18}\selectfont\color{tplime} 24.63$\times$} &
+    {\tpdisplaybold\fontsize{16}{18}\selectfont\color{tplime} 17.30$\times$} &
+    {\tpdisplaybold\fontsize{16}{18}\selectfont\color{tplime} 4.77–6.55$\times$} \\[2pt]
+    {\fontsize{8}{10}\selectfont\sffamily\bfseries\color{white} Day-0 极速冷启动} &
+    {\fontsize{8}{10}\selectfont\sffamily\bfseries\color{white} Stax Gen-3 巨核} &
+    {\fontsize{8}{10}\selectfont\sffamily\bfseries\color{white} megaTrain 混合 MoE} &
+    {\fontsize{8}{10}\selectfont\sffamily\bfseries\color{white} megaRL 异步 GRPO} \\[1pt]
+    {\fontsize{7.1}{9.4}\selectfont\sffamily\color{tpmuted} 60 GB Qwen4-35B 仅 12.89 s\newline（零模型文件 vs vLLM 0.35）} &
+    {\fontsize{7.1}{9.4}\selectfont\sffamily\color{tpmuted} MetaX C550 160E MoE W4A16\newline（9.56$\times$--24.63$\times$，spills=0）} &
+    {\fontsize{7.1}{9.4}\selectfont\sffamily\color{tpmuted} 双卡 5090 256E 混合架构\newline（5.39$\times$--17.30$\times$ 提速）} &
+    {\fontsize{7.1}{9.4}\selectfont\sffamily\color{tpmuted} 双卡 5090 对比 veRL 0.10.0\newline（48.89 GB/s 逆推增量同步）}
   \end{tabularx}
 \end{tcolorbox}
 
+\noindent{\fontsize{8.3}{10.5}\selectfont\sffamily\bfseries\color{tpblue} 关键词}\quad{\fontsize{8.3}{11.2}\selectfont\color{tpslate} TensorPlay $\cdot$ Mega 生态 $\cdot$ 四层无环架构 $\cdot$ 128 位无锁分发 $\cdot$ C11 Stable ABI $\cdot$ \texttt{ops.mega} $\cdot$ Stax Gen-3 $\cdot$ \texttt{.play v2} $\cdot$ VMM/Slab KV $\cdot$ \texttt{GraphRuntime} $\cdot$ megaTrain $\cdot$ MegaInfer $\cdot$ megaRL}
+
+\noindent\begin{tcolorbox}[
+  enhanced, colback=tpslatelight, colframe=tpblue,
+  boxrule=0pt, leftrule=2.2pt, arc=1pt,
+  left=10pt, right=10pt, top=6pt, bottom=6pt,
+  before skip=5pt, after skip=0pt
+]
+  {\fontsize{8.8}{10.5}\selectfont\sffamily\bfseries\color{tpnavy} 读者导引与全书结构}\\[4pt]
+  \renewcommand{\arraystretch}{1.12}
+  \begin{tabularx}{\linewidth}{@{}>{\RaggedRight\arraybackslash}p{3.0cm}>{\RaggedRight\arraybackslash}p{2.0cm}Y@{}}
+    \textbf{框架与内核研究者} & 第 1--2、4 章 & 深入四层无环架构、P10 紧凑对象模型、128 位无锁分发、C11 稳定 ABI、Layer 0 原语与设备无关图、TPX 自动微分及 VMM/Slab 分页 KV 服务。 \\
+    \textbf{编译器与部署工程师} & 第 3、6、8 章 & 精读 GraphCore 前端、Stax Gen-3 瓦片提供者与持久巨核、白盒检查点、\texttt{.play v2}、\texttt{GraphRuntime} 与 12 个规范化硬件后端。 \\
+    \textbf{训练 / 推理 / RL 架构师} & 第 5--8 章 & 聚焦 megaTrain 声明式并行与独立模型包、MegaInfer Day-0 与双物理视觉协同、megaRL 异步增量同步、文档工程与客观边界。 \\
+    \textbf{源码复现与贡献者} & 附录 A--B & 一站式源码路径导航、构建与调优环境变量、自定义算子与 \texttt{GraphRuntime} 范例、基准复现命令及缩略语速查。 \\
+  \end{tabularx}
+\end{tcolorbox}
+\endgroup
+
 \clearpage
 
-% ---------- 第 3 页：单页紧凑目录 ----------
+% ---------- 第 3 页：壁仞风格极简无点线单页目录 ----------
 \markboth{目录}{}
-\vspace*{0.2em}
-\noindent{\fontsize{18}{22}\selectfont\bfseries\sffamily\color{tpnavy} 目录}\\[4pt]
-{\color{tpblue!55}\hrule height 1.0pt}
-\vspace{0.4em}
-{\linespread{1.02}\selectfont\setlength{\parskip}{0pt}%
+\noindent{\tpdisplaysemi\fontsize{8}{10}\selectfont\color{tpblue} CONTENTS}\\[3pt]
+{\fontsize{20}{24}\selectfont\bfseries\sffamily\color{tpnavy} 目录}\\[5pt]
+{\color{tpnavy}\hrule height 0.9pt}
+\vspace{6pt}
+{\linespread{1.05}\selectfont\setlength{\parskip}{0pt}%
 \makeatletter
 \@starttoc{toc}
 \makeatother
@@ -429,7 +555,7 @@
 \clearpage
 
 % ==============================================================================
-% 正文 8 大核心章节（第 4 页起读，每章新页起章，动态章名页眉）
+% 正文 8 大核心章节（第 4 页起读，每章新页起章，无横线极简动态页眉）
 % ==============================================================================
 \input{sections/01-architecture-overview}
 \clearpage
@@ -451,8 +577,14 @@
 \clearpage
 \markboth{参考文献}{}
 \addcontentsline{toc}{section}{参考文献}
+\noindent{\tpdisplaysemi\fontsize{8}{10}\selectfont\color{tpblue} REFERENCES}\\[3pt]
+{\fontsize{18.5}{22}\selectfont\bfseries\sffamily\color{tpnavy} 参考文献}\\[5pt]
+{\color{tpnavy}\hrule height 0.9pt}
+\vspace{6pt}
+\begingroup
+\renewcommand{\section}[2]{}% 隐藏 thebibliography 默认标题，复用上方商业出版标题
 \begin{thebibliography}{14}
-\bibitem{tp2026} TensorPlay Contributors (\texttt{ohtensorplay}), \emph{TensorPlay Core (v1.5.0a0) and Mega Ecosystem Repositories (megaTrain, MegaInfer, megaRL, tensorplay-observability, tensorplay-tensorrt, megatensors, Device Plugins)}, 2026-12-26. \url{https://github.com/ohtensorplay}.
+\bibitem{tp2026} TensorPlay Contributors (\texttt{ohtensorplay}), \emph{TensorPlay Core (v1.5.0a0) and Mega Ecosystem Repositories (megaTrain, MegaInfer, megaRL, tensorplay-observability, tensorplay-tensorrt, megatensors, Device Plugins)}, 2026-12-29. \url{https://github.com/ohtensorplay}.
 \bibitem{griewank2008} A.~Griewank and A.~Walther, \emph{Evaluating Derivatives: Principles and Techniques of Automatic Differentiation}, SIAM, 2nd ed., 2008.
 \bibitem{dao2023fa2} T.~Dao, \emph{FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning}, ICLR 2024.
 \bibitem{kwon2023paged} W.~Kwon, Z.~Li, S.~Zhuang 等, \emph{Efficient Memory Management for Large Language Model Serving with PagedAttention}, SOSP 2023.
@@ -467,14 +599,16 @@
 \bibitem{fu2025areal} W.~Fu 等, \emph{AReaL: A Large-Scale Asynchronous Reinforcement Learning System for Language Reasoning}, 2025.
 \bibitem{cuda2026} NVIDIA, \emph{CUDA C++ Programming Guide \& PTX ISA (CUDA 13.x / cuBLASLt / CUPTI)}, \url{https://docs.nvidia.com/cuda/}, 2026.
 \end{thebibliography}
+\endgroup
 
 % ---------- 附录 A & 附录 B ----------
 \clearpage
 \appendix
 \ctexset{
-  section/name = {附录,},
+  section/name = {,},
   section/number = \Alph{section}
 }
+\setupappendixtitles
 \input{sections/09-appendix-engineering}
 \clearpage
 \input{sections/10-appendix-glossary}
