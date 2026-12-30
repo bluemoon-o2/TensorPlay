@@ -79,7 +79,6 @@ def resolve_android_compiler(
         flags = (
             "-O3",
             "-march=armv8.2-a+dotprod+fp16",
-            "-ffp-contract=off",
             "-fvisibility=hidden",
             "-ffunction-sections",
             "-fdata-sections",

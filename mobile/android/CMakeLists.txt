@@ -56,7 +56,7 @@ if(TP_MOBILE_BUILD_JNI AND ANDROID)
         "${TP_PLAY_INCLUDE_DIR}"
         "${TP_EDGE_CPP_INCLUDE_DIR}"
     )
-    target_compile_options(tp_play_jni PRIVATE ${TP_MOBILE_COMMON_FLAGS} -ffp-contract=off)
+    target_compile_options(tp_play_jni PRIVATE ${TP_MOBILE_COMMON_FLAGS})
     target_link_libraries(tp_play_jni PRIVATE tp_play_mobile ${ANDROID_LOG_LIB})
     target_link_options(tp_play_jni PRIVATE -Wl,--gc-sections)
 endif()

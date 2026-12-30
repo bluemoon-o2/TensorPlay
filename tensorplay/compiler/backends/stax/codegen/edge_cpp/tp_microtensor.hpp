@@ -11,7 +11,11 @@
 #define TP_EDGE_ISA "x86_64-avx512"
 #elif defined(__AVX2__)
 #include <immintrin.h>
+#if defined(__AVXVNNI__)
+#define TP_EDGE_ISA "x86_64-avx2-vnni"
+#else
 #define TP_EDGE_ISA "x86_64-avx2"
+#endif
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
 #if defined(__ARM_FEATURE_DOTPROD)
@@ -273,6 +277,40 @@ inline void quantize_row_q8_0(
     float* __restrict__ xs,
     int n) {
   const int blocks = n / 32;
+#if defined(__AVX2__)
+  const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+  const __m256 vclamp_hi = _mm256_set1_ps(127.0f);
+  const __m256 vclamp_lo = _mm256_set1_ps(-127.0f);
+  for (int b = 0; b < blocks; ++b) {
+    const float* xb = x + b * 32;
+    int8_t* qb = xq + b * 32;
+    __m256 v0 = _mm256_loadu_ps(xb);
+    __m256 v1 = _mm256_loadu_ps(xb + 8);
+    __m256 v2 = _mm256_loadu_ps(xb + 16);
+    __m256 v3 = _mm256_loadu_ps(xb + 24);
+    __m256 m01 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, v0), _mm256_andnot_ps(sign_mask, v1));
+    __m256 m23 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, v2), _mm256_andnot_ps(sign_mask, v3));
+    __m256 m = _mm256_max_ps(m01, m23);
+    __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+    m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+    m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+    const float amax = _mm_cvtss_f32(m128);
+    const float scale = amax > 1e-8f ? (amax / 127.0f) : 1e-8f;
+    const __m256 vinv = _mm256_set1_ps(1.0f / scale);
+    xs[b] = scale;
+    __m256i i0 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(v0, vinv), vclamp_lo), vclamp_hi));
+    __m256i i1 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(v1, vinv), vclamp_lo), vclamp_hi));
+    __m256i i2 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(v2, vinv), vclamp_lo), vclamp_hi));
+    __m256i i3 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(v3, vinv), vclamp_lo), vclamp_hi));
+    __m256i p01 = _mm256_packs_epi32(i0, i1);
+    __m256i p23 = _mm256_packs_epi32(i2, i3);
+    p01 = _mm256_permute4x64_epi64(p01, 0xD8);
+    p23 = _mm256_permute4x64_epi64(p23, 0xD8);
+    __m256i packed = _mm256_packs_epi16(p01, p23);
+    packed = _mm256_permute4x64_epi64(packed, 0xD8);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(qb), packed);
+  }
+#else
   for (int b = 0; b < blocks; ++b) {
     const float* xb = x + b * 32;
     int8_t* qb = xq + b * 32;
@@ -291,6 +329,7 @@ inline void quantize_row_q8_0(
       qb[j] = static_cast<int8_t>(q);
     }
   }
+#endif
 }
 
 inline float dot_q4_0_q8_0_f32(
@@ -301,6 +340,37 @@ inline float dot_q4_0_q8_0_f32(
     int n) {
   float acc = 0.0f;
   const int blocks = n / 32;
+#if defined(__AVX2__) && defined(__FMA__)
+  const __m256i mask0f = _mm256_set1_epi8(0x0F);
+  const __m256i ones8 = _mm256_set1_epi8(8);
+  const __m256i ones16 = _mm256_set1_epi16(1);
+  __m256 vacc = _mm256_setzero_ps();
+  for (int b = 0; b < blocks; ++b) {
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qweights + b * 16));
+    const __m256i raw2 = _mm256_set_m128i(_mm_srli_epi16(raw, 4), raw);
+    const __m256i wu8 = _mm256_and_si256(raw2, mask0f);
+    const __m256i xs8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + b * 32));
+#if defined(__AVXVNNI__) || (defined(__AVX512VL__) && defined(__AVX512VNNI__))
+    // Unsigned nibble x signed int8 via 1-instruction vpdpbusd: sum((w-8)*x) = sum(w*x) - sum(8*x)
+    __m256i dot32 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), wu8, xs8);
+    __m256i corr32 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), ones8, xs8);
+    dot32 = _mm256_sub_epi32(dot32, corr32);
+#else
+    __m256i prod16 = _mm256_maddubs_epi16(wu8, xs8);
+    __m256i corr16 = _mm256_maddubs_epi16(ones8, xs8);
+    __m256i dot32 = _mm256_madd_epi16(_mm256_sub_epi16(prod16, corr16), ones16);
+#endif
+    const __m256 vscale = _mm256_set1_ps(w_scales[b] * x_scales[b]);
+    vacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot32), vscale, vacc);
+  }
+  __m128 lo = _mm256_castps256_ps128(vacc);
+  __m128 hi = _mm256_extractf128_ps(vacc, 1);
+  lo = _mm_add_ps(lo, hi);
+  lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+  lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+  acc = _mm_cvtss_f32(lo);
+  return acc;
+#else
   for (int b = 0; b < blocks; ++b) {
     const uint8_t* qb = qweights + b * 16;
     const int8_t* xb = xq + b * 32;
@@ -327,6 +397,7 @@ inline float dot_q4_0_q8_0_f32(
     acc += static_cast<float>(block_sum) * (w_scales[b] * x_scales[b]);
   }
   return acc;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -390,37 +461,68 @@ inline void gqa_decode_attention_f32(
   const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
   const int seq_len = pos + 1;
 
+  // Parallelize by KV head so each K/V cache row is loaded once and reused across
+  // all `group_size` query heads in the GQA group.
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static)
 #endif
-  for (int h = 0; h < num_heads; ++h) {
-    const int kv = h / group_size;
-    const float* qh = q + static_cast<std::size_t>(h) * head_dim;
+  for (int kv = 0; kv < num_kv_heads; ++kv) {
     const float* kh_base = k_cache + static_cast<std::size_t>(kv) * kv_stride;
     const float* vh_base = v_cache + static_cast<std::size_t>(kv) * kv_stride;
-    float* oh = out + static_cast<std::size_t>(h) * head_dim;
-    for (int d = 0; d < head_dim; ++d) {
-      oh[d] = 0.0f;
+    const int h0 = kv * group_size;
+
+    float m_arr[64];
+    float l_arr[64];
+    for (int g = 0; g < group_size; ++g) {
+      m_arr[g] = -1e30f;
+      l_arr[g] = 0.0f;
+      float* oh = out + static_cast<std::size_t>(h0 + g) * head_dim;
+      for (int d = 0; d < head_dim; ++d) oh[d] = 0.0f;
     }
 
-    float m = -1e30f;
-    float l = 0.0f;
     for (int t = 0; t < seq_len; ++t) {
       const float* kt = kh_base + static_cast<std::size_t>(t) * head_dim;
       const float* vt = vh_base + static_cast<std::size_t>(t) * head_dim;
-      const float score = dot_f32(qh, kt, head_dim) * scale;
-      const float new_m = score > m ? score : m;
-      const float alpha = std::exp(m - new_m);
-      const float p = std::exp(score - new_m);
-      l = l * alpha + p;
-      for (int d = 0; d < head_dim; ++d) {
-        oh[d] = oh[d] * alpha + p * vt[d];
+      for (int g = 0; g < group_size; ++g) {
+        const float* qh = q + static_cast<std::size_t>(h0 + g) * head_dim;
+        float* oh = out + static_cast<std::size_t>(h0 + g) * head_dim;
+        const float score = dot_f32(qh, kt, head_dim) * scale;
+        const float old_m = m_arr[g];
+        const float new_m = score > old_m ? score : old_m;
+        const float alpha = std::exp(old_m - new_m);
+        const float p = std::exp(score - new_m);
+        l_arr[g] = l_arr[g] * alpha + p;
+        m_arr[g] = new_m;
+        int d = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+        const __m256 va = _mm256_set1_ps(alpha);
+        const __m256 vp = _mm256_set1_ps(p);
+        for (; d + 8 <= head_dim; d += 8) {
+          __m256 vo = _mm256_mul_ps(_mm256_loadu_ps(oh + d), va);
+          vo = _mm256_fmadd_ps(vp, _mm256_loadu_ps(vt + d), vo);
+          _mm256_storeu_ps(oh + d, vo);
+        }
+#elif defined(__ARM_NEON)
+        const float32x4_t va = vdupq_n_f32(alpha);
+        const float32x4_t vp = vdupq_n_f32(p);
+        for (; d + 4 <= head_dim; d += 4) {
+          float32x4_t vo = vmulq_f32(vld1q_f32(oh + d), va);
+          vo = vfmaq_f32(vo, vp, vld1q_f32(vt + d));
+          vst1q_f32(oh + d, vo);
+        }
+#endif
+        for (; d < head_dim; ++d) {
+          oh[d] = oh[d] * alpha + p * vt[d];
+        }
       }
-      m = new_m;
     }
-    const float inv_l = l > 0.0f ? (1.0f / l) : 0.0f;
-    for (int d = 0; d < head_dim; ++d) {
-      oh[d] *= inv_l;
+
+    for (int g = 0; g < group_size; ++g) {
+      float* oh = out + static_cast<std::size_t>(h0 + g) * head_dim;
+      const float inv_l = l_arr[g] > 0.0f ? (1.0f / l_arr[g]) : 0.0f;
+      for (int d = 0; d < head_dim; ++d) {
+        oh[d] *= inv_l;
+      }
     }
   }
 }
