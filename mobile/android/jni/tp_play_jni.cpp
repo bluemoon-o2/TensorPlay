@@ -1,14 +1,19 @@
 // Copyright 2026 TensorPlay Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// JNI bridge exposing TensorPlay's zero-Python .play C11 runtime to Android
-// (Kotlin/Java) applications via org.tensorplay.play.PlaySession.
+// JNI bridge exposing TensorPlay's zero-Python .play C11 runtime + W^X-safe
+// pre-linked mobile Q4_0 microkernels to Android (Java/Kotlin) applications
+// via org.tensorplay.play.PlaySession.
 
 #include "tensorplay/play/c_api.h"
+#include "tp_microtensor.hpp"
 
 #include <jni.h>
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -20,6 +25,51 @@
 #endif
 
 namespace {
+
+// Pre-linked W^X-safe Q4_0 SwiGLU MLP kernel (H=512, I=1408) for Android API 29+
+// apps where SELinux blocks dlopen() from writable app cache directories.
+namespace builtin_swiglu_q4_512_1408 {
+constexpr int kH = 512;
+constexpr int kI = 1408;
+const float* g_rms_w = nullptr;
+const uint8_t* g_w_gu_q = nullptr;
+const float* g_w_gu_s = nullptr;
+const uint8_t* g_w_dn_q = nullptr;
+const float* g_w_dn_s = nullptr;
+alignas(64) thread_local float g_scratch[kH + kI];
+
+int set_constants(const void* const* constants) {
+    if (!constants) return -1;
+    g_rms_w = static_cast<const float*>(constants[0]);
+    g_w_gu_q = static_cast<const uint8_t*>(constants[1]);
+    g_w_gu_s = static_cast<const float*>(constants[2]);
+    g_w_dn_q = static_cast<const uint8_t*>(constants[3]);
+    g_w_dn_s = static_cast<const float*>(constants[4]);
+    return 0;
+}
+
+int entry(const void* const* inputs, void* const* outputs, const long*) {
+    if (!inputs || !outputs || !g_rms_w || !g_w_gu_q || !g_w_gu_s || !g_w_dn_q || !g_w_dn_s) {
+        return -1;
+    }
+    const float* x = static_cast<const float*>(inputs[0]);
+    float* out = static_cast<float*>(outputs[0]);
+    tensorplay::edge::swiglu_mlp_q4_0_f32<kH, kI>(
+        x, g_rms_w, g_w_gu_q, g_w_gu_s, g_w_dn_q, g_w_dn_s,
+        g_scratch, g_scratch + kH, out, 1e-6f, true);
+    return 0;
+}
+}  // namespace builtin_swiglu_q4_512_1408
+
+void ensure_builtins_registered() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        tp_play_register_builtin_kernel(
+            "swiglu_q4_0_512_1408",
+            builtin_swiglu_q4_512_1408::set_constants,
+            builtin_swiglu_q4_512_1408::entry);
+    });
+}
 
 jstring to_jstring(JNIEnv* env, const char* text) {
     return env->NewStringUTF(text ? text : "");
@@ -55,11 +105,17 @@ extern "C" {
 
 JNIEXPORT jstring JNICALL
 Java_org_tensorplay_play_PlaySession_nativeAbiVersion(JNIEnv* env, jclass) {
+    ensure_builtins_registered();
     uint32_t major = 0;
     uint32_t minor = 0;
     tp_play_abi_version(&major, &minor);
     std::string version = std::to_string(major) + "." + std::to_string(minor);
     return to_jstring(env, version.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_tensorplay_play_PlaySession_nativeGetIsaTag(JNIEnv* env, jclass) {
+    return to_jstring(env, TP_EDGE_ISA);
 }
 
 JNIEXPORT jstring JNICALL
@@ -83,6 +139,7 @@ Java_org_tensorplay_play_PlaySession_nativeOpen(
     jstring path,
     jstring model_name,
     jboolean verify_crc32) {
+    ensure_builtins_registered();
     std::string path_str = from_jstring(env, path);
     std::string model_str = from_jstring(env, model_name);
 
@@ -112,6 +169,7 @@ Java_org_tensorplay_play_PlaySession_nativeOpenFromBytes(
     jbyteArray bytes,
     jstring model_name,
     jboolean verify_crc32) {
+    ensure_builtins_registered();
     if (!bytes) {
         throw_runtime_error(env, "bytes must not be null");
         return 0;
@@ -224,6 +282,74 @@ Java_org_tensorplay_play_PlaySession_nativeRunFloat(
     }
     env->SetFloatArrayRegion(result, 0, output_numel, out_buf.data());
     return result;
+}
+
+// Runs `warmup` + `iters` native inferences with zero per-step JNI overhead and
+// returns a 3-element double[] {mean_ms, p50_ms, min_ms}.
+JNIEXPORT jdoubleArray JNICALL
+Java_org_tensorplay_play_PlaySession_nativeBenchmarkFloat(
+    JNIEnv* env,
+    jclass,
+    jlong raw_handle,
+    jfloatArray input_arr,
+    jint output_numel,
+    jint warmup,
+    jint iters) {
+    TP_PlayHandle handle = to_handle(raw_handle);
+    if (!handle || !input_arr || output_numel <= 0 || iters <= 0) {
+        throw_runtime_error(env, "invalid benchmark arguments");
+        return nullptr;
+    }
+    jfloat* in_ptr = env->GetFloatArrayElements(input_arr, nullptr);
+    if (!in_ptr) {
+        throw_runtime_error(env, "failed to acquire float input array");
+        return nullptr;
+    }
+
+    std::vector<float> out_buf(static_cast<size_t>(output_numel), 0.0f);
+    const void* inputs[1] = {in_ptr};
+    void* outputs[1] = {out_buf.data()};
+
+    for (int i = 0; i < warmup; ++i) {
+        TP_PlayStatus st = tp_play_run(handle, inputs, outputs, nullptr, nullptr);
+        if (st != TP_PLAY_OK) {
+            env->ReleaseFloatArrayElements(input_arr, in_ptr, JNI_ABORT);
+            throw_runtime_error(env, std::string("warmup failed: ") + tp_play_last_error());
+            return nullptr;
+        }
+    }
+
+    std::vector<double> samples;
+    samples.reserve(static_cast<size_t>(iters));
+    double total_ms = 0.0;
+    for (int i = 0; i < iters; ++i) {
+        auto t0 = std::chrono::steady_clock::now();
+        TP_PlayStatus st = tp_play_run(handle, inputs, outputs, nullptr, nullptr);
+        auto t1 = std::chrono::steady_clock::now();
+        if (st != TP_PLAY_OK) {
+            env->ReleaseFloatArrayElements(input_arr, in_ptr, JNI_ABORT);
+            throw_runtime_error(env, std::string("benchmark failed: ") + tp_play_last_error());
+            return nullptr;
+        }
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        samples.push_back(ms);
+        total_ms += ms;
+    }
+    env->ReleaseFloatArrayElements(input_arr, in_ptr, JNI_ABORT);
+
+    std::sort(samples.begin(), samples.end());
+    double metrics[3] = {
+        total_ms / static_cast<double>(iters),
+        samples[samples.size() / 2],
+        samples.front(),
+    };
+    jdoubleArray out = env->NewDoubleArray(3);
+    if (!out) {
+        throw_runtime_error(env, "failed to allocate metrics array");
+        return nullptr;
+    }
+    env->SetDoubleArrayRegion(out, 0, 3, metrics);
+    return out;
 }
 
 JNIEXPORT void JNICALL

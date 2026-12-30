@@ -146,6 +146,8 @@ def emit_edge_cpp_swiglu_source(
     return f'''// Auto-generated TensorPlay Stax edge_cpp static kernel (FP32, C11 ABI + PlayRuntime)
 #include "tp_microtensor.hpp"
 
+#define TP_EXPORT __attribute__((visibility("default")))
+
 namespace {{
 const float* g_rms_w = nullptr;
 const float* g_w_gu = nullptr;
@@ -155,11 +157,11 @@ alignas(64) thread_local float g_scratch[{hidden_size} + {intermediate_size}];
 
 extern "C" {{
 
-int tp_edge_abi_version() {{ return 1; }}
-const char* tp_edge_isa() {{ return TP_EDGE_ISA; }}
-int tp_edge_scratch_bytes() {{ return ({hidden_size} + {intermediate_size}) * static_cast<int>(sizeof(float)); }}
+TP_EXPORT int tp_edge_abi_version() {{ return 1; }}
+TP_EXPORT const char* tp_edge_isa() {{ return TP_EDGE_ISA; }}
+TP_EXPORT int tp_edge_scratch_bytes() {{ return ({hidden_size} + {intermediate_size}) * static_cast<int>(sizeof(float)); }}
 
-int aoti_set_constants(const void* const* constants) {{
+TP_EXPORT int aoti_set_constants(const void* const* constants) {{
   if (!constants) return -1;
   g_rms_w = static_cast<const float*>(constants[0]);
   g_w_gu = static_cast<const float*>(constants[1]);
@@ -167,7 +169,7 @@ int aoti_set_constants(const void* const* constants) {{
   return 0;
 }}
 
-int aoti_entry(const void* const* inputs, void* const* outputs, const long* /*sizevars*/) {{
+TP_EXPORT int aoti_entry(const void* const* inputs, void* const* outputs, const long* /*sizevars*/) {{
   if (!inputs || !outputs || !g_rms_w || !g_w_gu || !g_w_down) return -1;
   const float* x = static_cast<const float*>(inputs[0]);
   float* out = static_cast<float*>(outputs[0]);
@@ -176,7 +178,7 @@ int aoti_entry(const void* const* inputs, void* const* outputs, const long* /*si
   return 0;
 }}
 
-int tp_edge_launch(void** args) {{
+TP_EXPORT int tp_edge_launch(void** args) {{
   if (!args) return -1;
   const float* x = static_cast<const float*>(args[0]);
   const float* rms_w = static_cast<const float*>(args[1]);
@@ -205,6 +207,8 @@ def emit_edge_cpp_swiglu_q4_0_source(
     return f'''// Auto-generated TensorPlay Stax edge_cpp static kernel (Q4_0, C11 ABI + PlayRuntime)
 #include "tp_microtensor.hpp"
 
+#define TP_EXPORT __attribute__((visibility("default")))
+
 namespace {{
 const float* g_rms_w = nullptr;
 const uint8_t* g_w_gu_q = nullptr;
@@ -216,11 +220,11 @@ alignas(64) thread_local float g_scratch[{hidden_size} + {intermediate_size}];
 
 extern "C" {{
 
-int tp_edge_abi_version() {{ return 1; }}
-const char* tp_edge_isa() {{ return TP_EDGE_ISA; }}
-int tp_edge_scratch_bytes() {{ return ({hidden_size} + {intermediate_size}) * static_cast<int>(sizeof(float)); }}
+TP_EXPORT int tp_edge_abi_version() {{ return 1; }}
+TP_EXPORT const char* tp_edge_isa() {{ return TP_EDGE_ISA; }}
+TP_EXPORT int tp_edge_scratch_bytes() {{ return ({hidden_size} + {intermediate_size}) * static_cast<int>(sizeof(float)); }}
 
-int aoti_set_constants(const void* const* constants) {{
+TP_EXPORT int aoti_set_constants(const void* const* constants) {{
   if (!constants) return -1;
   g_rms_w = static_cast<const float*>(constants[0]);
   g_w_gu_q = static_cast<const uint8_t*>(constants[1]);
@@ -230,7 +234,7 @@ int aoti_set_constants(const void* const* constants) {{
   return 0;
 }}
 
-int aoti_entry(const void* const* inputs, void* const* outputs, const long* /*sizevars*/) {{
+TP_EXPORT int aoti_entry(const void* const* inputs, void* const* outputs, const long* /*sizevars*/) {{
   if (!inputs || !outputs || !g_rms_w || !g_w_gu_q || !g_w_gu_s || !g_w_dn_q || !g_w_dn_s) return -1;
   const float* x = static_cast<const float*>(inputs[0]);
   float* out = static_cast<float*>(outputs[0]);
@@ -240,7 +244,7 @@ int aoti_entry(const void* const* inputs, void* const* outputs, const long* /*si
 }}
 
 // args: [0]=x, [1]=rms_w, [2]=w_gu_q, [3]=w_gu_s, [4]=w_dn_q, [5]=w_dn_s, [6]=scratch, [7]=out
-int tp_edge_launch(void** args) {{
+TP_EXPORT int tp_edge_launch(void** args) {{
   if (!args) return -1;
   const float* x = static_cast<const float*>(args[0]);
   const float* rms_w = static_cast<const float*>(args[1]);

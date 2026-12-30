@@ -11,6 +11,7 @@ option(TP_MOBILE_BUILD_CLI "Build standalone zero-Python .play CLI runner" ON)
 get_filename_component(TP_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(TP_PLAY_INCLUDE_DIR "${TP_REPO_ROOT}/p10/include")
 set(TP_PLAY_RUNTIME_SRC "${TP_REPO_ROOT}/p10/src/PlayRuntime.cpp")
+set(TP_EDGE_CPP_INCLUDE_DIR "${TP_REPO_ROOT}/tensorplay/compiler/backends/stax/codegen/edge_cpp")
 
 if(NOT EXISTS "${TP_PLAY_RUNTIME_SRC}")
     message(FATAL_ERROR "Missing PlayRuntime.cpp at ${TP_PLAY_RUNTIME_SRC}")
@@ -23,6 +24,9 @@ set(TP_MOBILE_COMMON_FLAGS
     -ffunction-sections
     -fdata-sections
 )
+if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
+    list(APPEND TP_MOBILE_COMMON_FLAGS -march=armv8.2-a+dotprod+fp16)
+endif()
 
 # 1. Static runtime library (embeddable into Android/iOS/C++ apps).
 add_library(tp_play_mobile STATIC "${TP_PLAY_RUNTIME_SRC}")
@@ -48,8 +52,11 @@ endif()
 if(TP_MOBILE_BUILD_JNI AND ANDROID)
     find_library(ANDROID_LOG_LIB log REQUIRED)
     add_library(tp_play_jni SHARED "${CMAKE_CURRENT_SOURCE_DIR}/jni/tp_play_jni.cpp")
-    target_include_directories(tp_play_jni PRIVATE "${TP_PLAY_INCLUDE_DIR}")
-    target_compile_options(tp_play_jni PRIVATE ${TP_MOBILE_COMMON_FLAGS})
+    target_include_directories(tp_play_jni PRIVATE
+        "${TP_PLAY_INCLUDE_DIR}"
+        "${TP_EDGE_CPP_INCLUDE_DIR}"
+    )
+    target_compile_options(tp_play_jni PRIVATE ${TP_MOBILE_COMMON_FLAGS} -ffp-contract=off)
     target_link_libraries(tp_play_jni PRIVATE tp_play_mobile ${ANDROID_LOG_LIB})
     target_link_options(tp_play_jni PRIVATE -Wl,--gc-sections)
 endif()

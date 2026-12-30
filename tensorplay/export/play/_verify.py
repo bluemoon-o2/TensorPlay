@@ -121,7 +121,8 @@ def save_multi_bucket_play(
                     entry["binary_nbytes"] = len(bdata)
                 targets_manifest[tname] = entry
 
-                if bin_digest is not None and native_constant_order is not None:
+                has_builtin = bool(entry.get("builtin_kernel"))
+                if (bin_digest is not None or has_builtin) and native_constant_order is not None:
                     slots: list[dict[str, Any]] = []
                     for idx, sh in enumerate(native_input_shapes or ()):
                         sh_l = [int(d) for d in sh]
@@ -172,19 +173,20 @@ def save_multi_bucket_play(
                         media_type="application/json",
                         alignment=64,
                     )
-                    play_runtime_targets.append(
-                        {
-                            "id": tname,
-                            "abi": entry.get("abi", host_abi),
-                            "device_type": entry.get("device_type", "cpu"),
-                            "arch": entry.get("arch", host_arch),
-                            "priority": int(entry.get("priority", 80)),
-                            "entry_so": bin_digest,
-                            "metadata_blob": meta_digest,
-                            "weights_blob": weights_blob_digest or "",
-                            "external_weights": False,
-                        }
-                    )
+                    target_rec: dict[str, Any] = {
+                        "id": tname,
+                        "abi": entry.get("abi", host_abi),
+                        "device_type": entry.get("device_type", "cpu"),
+                        "arch": entry.get("arch", host_arch),
+                        "priority": int(entry.get("priority", 80)),
+                        "entry_so": bin_digest or "",
+                        "metadata_blob": meta_digest,
+                        "weights_blob": weights_blob_digest or "",
+                        "external_weights": False,
+                    }
+                    if has_builtin:
+                        target_rec["builtin_kernel"] = str(entry["builtin_kernel"])
+                    play_runtime_targets.append(target_rec)
 
         bucket_index = {str(k): dict(v) for k, v in sorted(buckets.items())}
         abi_contract_payload = {

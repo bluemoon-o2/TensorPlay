@@ -38,6 +38,30 @@
 
 namespace {
 
+struct BuiltinKernelEntry {
+    TP_PlayBuiltinSetConstantsFn set_constants = nullptr;
+    TP_PlayBuiltinEntryFn entry = nullptr;
+};
+
+std::mutex& builtin_kernel_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::map<std::string, BuiltinKernelEntry>& builtin_kernel_map() {
+    static std::map<std::string, BuiltinKernelEntry> registry;
+    return registry;
+}
+
+bool lookup_builtin_kernel(const std::string& name, BuiltinKernelEntry& out) {
+    if (name.empty()) return false;
+    std::lock_guard<std::mutex> lock(builtin_kernel_mutex());
+    auto it = builtin_kernel_map().find(name);
+    if (it == builtin_kernel_map().end() || !it->second.entry) return false;
+    out = it->second;
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Thread-local error diagnostics
 // ---------------------------------------------------------------------------
@@ -909,8 +933,11 @@ TP_PlayStatus open_play_from_buffer(
     // Parse target metadata JSON (slot table, sizevars, constants offsets, triton kernel count)
     const auto* meta_digest_v = best_target->get("metadata_blob");
     const auto* so_digest_v = best_target->get("entry_so");
-    if (!meta_digest_v || !so_digest_v) {
-        return set_error(TP_PLAY_ERR_FORMAT, "target missing metadata_blob or entry_so");
+    const auto* builtin_v = best_target->get("builtin_kernel");
+    const std::string builtin_name =
+        (builtin_v && builtin_v->is_string()) ? builtin_v->as_string() : std::string();
+    if (!meta_digest_v || (!so_digest_v && builtin_name.empty())) {
+        return set_error(TP_PLAY_ERR_FORMAT, "target missing metadata_blob or entry_so/builtin_kernel");
     }
 
     size_t meta_off = 0, meta_sz = 0;
@@ -933,69 +960,100 @@ TP_PlayStatus open_play_from_buffer(
         }
     }
 
-    // Unpack only model.so and any CUDA .cubin kernels (never weights.bin!)
-    handle->workdir = make_temp_workdir();
-    if (handle->workdir.empty()) {
-        return set_error(TP_PLAY_ERR_IO, "mkdtemp failed for .play runtime staging");
-    }
-
-    size_t so_off = 0, so_sz = 0;
-    if (!lookup_blob_span(*blobs_obj, so_digest_v->as_string(), total_size, so_off, so_sz, span_err)) {
-        return set_error(TP_PLAY_ERR_FORMAT, span_err);
-    }
-    const std::string so_path = handle->workdir + "/model.so";
-    if (!write_bytes_to_file(so_path, base + so_off, so_sz)) {
-        return set_error(TP_PLAY_ERR_IO, "failed to stage model.so");
-    }
-
-    std::string kernels_dir;
     int32_t num_triton = 0;
-    if (const auto* kernels_v = best_target->get("kernels")) {
-        if (const auto* kobj = kernels_v->as_object(); kobj && !kobj->empty()) {
-            kernels_dir = handle->workdir + "/kernels";
-            std::error_code ec;
-            std::filesystem::create_directories(kernels_dir, ec);
-            if (ec) {
-                return set_error(TP_PLAY_ERR_IO, "failed to create kernels directory");
-            }
-            for (const auto& [kname, kdigest_v] : *kobj) {
-                size_t koff = 0, ksz = 0;
-                if (!lookup_blob_span(*blobs_obj, kdigest_v.as_string(), total_size, koff, ksz, span_err)) {
-                    return set_error(TP_PLAY_ERR_FORMAT, span_err);
-                }
-                if (!write_bytes_to_file(kernels_dir + "/" + kname, base + koff, ksz)) {
-                    return set_error(TP_PLAY_ERR_IO, "failed to stage cubin: " + kname);
-                }
-                ++num_triton;
-            }
+    BuiltinKernelEntry builtin_entry{};
+    bool used_builtin = false;
+#if defined(__ANDROID__)
+    // Android API 29+ enforces W^X SELinux rules preventing dlopen from app cache;
+    // prefer a matching pre-linked built-in kernel whenever available.
+    if (!builtin_name.empty() && lookup_builtin_kernel(builtin_name, builtin_entry)) {
+        handle->set_constants_fn = builtin_entry.set_constants;
+        handle->entry_fn = builtin_entry.entry;
+        used_builtin = true;
+    }
+#endif
+    if (!used_builtin && (!so_digest_v || !so_digest_v->is_string() || so_digest_v->as_string().empty())) {
+        if (lookup_builtin_kernel(builtin_name, builtin_entry)) {
+            handle->set_constants_fn = builtin_entry.set_constants;
+            handle->entry_fn = builtin_entry.entry;
+            used_builtin = true;
+        } else {
+            return set_error(TP_PLAY_ERR_NO_TARGET, "builtin_kernel not registered: " + builtin_name);
         }
     }
 
-    handle->so_handle = play_dlopen(so_path.c_str());
-    if (!handle->so_handle) {
-        return set_error(TP_PLAY_ERR_RUNTIME, "dlopen(model.so) failed: " + play_dlerror());
-    }
+    if (!used_builtin) {
+        // Unpack only model.so and any CUDA .cubin kernels (never weights.bin!)
+        handle->workdir = make_temp_workdir();
+        if (handle->workdir.empty()) {
+            return set_error(TP_PLAY_ERR_IO, "mkdtemp failed for .play runtime staging");
+        }
 
-    handle->entry_fn = reinterpret_cast<TP_PlayHandle_::EntryFn>(play_dlsym(handle->so_handle, "aoti_entry"));
-    handle->entry_stream_fn = reinterpret_cast<TP_PlayHandle_::EntryStreamFn>(
-        play_dlsym(handle->so_handle, "aoti_entry_on_stream"));
-    handle->set_constants_fn = reinterpret_cast<TP_PlayHandle_::SetConstantsFn>(
-        play_dlsym(handle->so_handle, "aoti_set_constants"));
-    handle->query_output_shape_fn = reinterpret_cast<TP_PlayHandle_::QueryOutputShapeFn>(
-        play_dlsym(handle->so_handle, "aoti_query_output_shape"));
-    auto set_device_fn = reinterpret_cast<TP_PlayHandle_::SetDeviceFn>(
-        play_dlsym(handle->so_handle, "aoti_set_device"));
-    auto set_kernels_dir_fn = reinterpret_cast<TP_PlayHandle_::SetKernelsDirFn>(
-        play_dlsym(handle->so_handle, "aoti_set_kernels_dir"));
+        size_t so_off = 0, so_sz = 0;
+        if (!lookup_blob_span(*blobs_obj, so_digest_v->as_string(), total_size, so_off, so_sz, span_err)) {
+            return set_error(TP_PLAY_ERR_FORMAT, span_err);
+        }
+        const std::string so_path = handle->workdir + "/model.so";
+        if (!write_bytes_to_file(so_path, base + so_off, so_sz)) {
+            return set_error(TP_PLAY_ERR_IO, "failed to stage model.so");
+        }
 
-    if (!handle->entry_fn && !handle->entry_stream_fn) {
-        return set_error(TP_PLAY_ERR_RUNTIME, "model.so missing aoti_entry symbol");
-    }
-    if (is_cuda && set_device_fn) {
-        set_device_fn(requested_dev_idx);
-    }
-    if (!kernels_dir.empty() && set_kernels_dir_fn) {
-        set_kernels_dir_fn(kernels_dir.c_str());
+        std::string kernels_dir;
+        if (const auto* kernels_v = best_target->get("kernels")) {
+            if (const auto* kobj = kernels_v->as_object(); kobj && !kobj->empty()) {
+                kernels_dir = handle->workdir + "/kernels";
+                std::error_code ec;
+                std::filesystem::create_directories(kernels_dir, ec);
+                if (ec) {
+                    return set_error(TP_PLAY_ERR_IO, "failed to create kernels directory");
+                }
+                for (const auto& [kname, kdigest_v] : *kobj) {
+                    size_t koff = 0, ksz = 0;
+                    if (!lookup_blob_span(*blobs_obj, kdigest_v.as_string(), total_size, koff, ksz, span_err)) {
+                        return set_error(TP_PLAY_ERR_FORMAT, span_err);
+                    }
+                    if (!write_bytes_to_file(kernels_dir + "/" + kname, base + koff, ksz)) {
+                        return set_error(TP_PLAY_ERR_IO, "failed to stage cubin: " + kname);
+                    }
+                    ++num_triton;
+                }
+            }
+        }
+
+        handle->so_handle = play_dlopen(so_path.c_str());
+        if (!handle->so_handle) {
+            if (!builtin_name.empty() && lookup_builtin_kernel(builtin_name, builtin_entry)) {
+                handle->set_constants_fn = builtin_entry.set_constants;
+                handle->entry_fn = builtin_entry.entry;
+                used_builtin = true;
+            } else {
+                return set_error(TP_PLAY_ERR_RUNTIME, "dlopen(model.so) failed: " + play_dlerror());
+            }
+        }
+
+        if (!used_builtin) {
+            handle->entry_fn = reinterpret_cast<TP_PlayHandle_::EntryFn>(play_dlsym(handle->so_handle, "aoti_entry"));
+            handle->entry_stream_fn = reinterpret_cast<TP_PlayHandle_::EntryStreamFn>(
+                play_dlsym(handle->so_handle, "aoti_entry_on_stream"));
+            handle->set_constants_fn = reinterpret_cast<TP_PlayHandle_::SetConstantsFn>(
+                play_dlsym(handle->so_handle, "aoti_set_constants"));
+            handle->query_output_shape_fn = reinterpret_cast<TP_PlayHandle_::QueryOutputShapeFn>(
+                play_dlsym(handle->so_handle, "aoti_query_output_shape"));
+            auto set_device_fn = reinterpret_cast<TP_PlayHandle_::SetDeviceFn>(
+                play_dlsym(handle->so_handle, "aoti_set_device"));
+            auto set_kernels_dir_fn = reinterpret_cast<TP_PlayHandle_::SetKernelsDirFn>(
+                play_dlsym(handle->so_handle, "aoti_set_kernels_dir"));
+
+            if (!handle->entry_fn && !handle->entry_stream_fn) {
+                return set_error(TP_PLAY_ERR_RUNTIME, "model.so missing aoti_entry symbol");
+            }
+            if (is_cuda && set_device_fn) {
+                set_device_fn(requested_dev_idx);
+            }
+            if (!kernels_dir.empty() && set_kernels_dir_fn) {
+                set_kernels_dir_fn(kernels_dir.c_str());
+            }
+        }
     }
 
     // Collect slot metadata and bind weights directly from .play buffer
@@ -1392,6 +1450,19 @@ TP_PLAY_API TP_PlayStatus tp_play_run(
     if (rc != 0) {
         return set_error(TP_PLAY_ERR_RUNTIME, "native aoti_entry returned status " + std::to_string(rc));
     }
+    clear_error();
+    return TP_PLAY_OK;
+}
+
+TP_PLAY_API TP_PlayStatus tp_play_register_builtin_kernel(
+    const char* name,
+    TP_PlayBuiltinSetConstantsFn set_constants,
+    TP_PlayBuiltinEntryFn entry) {
+    if (!name || name[0] == '\0' || !entry) {
+        return set_error(TP_PLAY_ERR_INVALID_ARG, "builtin kernel name and entry must be non-null");
+    }
+    std::lock_guard<std::mutex> lock(builtin_kernel_mutex());
+    builtin_kernel_map()[std::string(name)] = BuiltinKernelEntry{set_constants, entry};
     clear_error();
     return TP_PLAY_OK;
 }

@@ -20,7 +20,7 @@
 #include <stdint.h>
 
 #define TP_PLAY_ABI_VERSION_MAJOR 1u
-#define TP_PLAY_ABI_VERSION_MINOR 1u
+#define TP_PLAY_ABI_VERSION_MINOR 2u
 
 #if defined(TP_STATIC_BUILD)
     #define TP_PLAY_API
@@ -165,6 +165,17 @@ TP_PLAY_API TP_PlayStatus tp_play_run(TP_PlayHandle handle,
                                       void* const* outputs,
                                       const int64_t* sizevars,
                                       void* stream);
+
+/* Register a pre-linked native kernel entry for W^X-restricted platforms
+ * (such as Android API 29+ where dlopen from writable app cache is denied). */
+typedef int (*TP_PlayBuiltinSetConstantsFn)(const void* const* constants);
+typedef int (*TP_PlayBuiltinEntryFn)(const void* const* inputs,
+                                     void* const* outputs,
+                                     const long* sizevars);
+TP_PLAY_API TP_PlayStatus tp_play_register_builtin_kernel(
+    const char* name,
+    TP_PlayBuiltinSetConstantsFn set_constants,
+    TP_PlayBuiltinEntryFn entry);
 
 /* Release all resources, unload native shared object, unmap .play, and clean temp dir. */
 TP_PLAY_API void tp_play_close(TP_PlayHandle handle);
