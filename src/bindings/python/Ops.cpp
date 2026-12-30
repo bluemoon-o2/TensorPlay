@@ -865,6 +865,78 @@ void init_ops(py::module_& m) {
           "logits"_a, "target"_a, "maxes"_a, "sums"_a, "grad_out"_a,
           "ignore_index"_a = -100);
 
+    // Layer 0 native CPU serving primitives (fused_add_rms_norm, SwiGLU, NeoX
+    // RoPE + KV cache scatter, paged decode attention, varlen paged prefill).
+    m.def("_cpu_fused_add_rms_norm",
+          [](const Tensor& x, const Tensor& residual,
+             std::optional<Tensor> weight, double eps) {
+              auto key = tensorplay::computeDispatchKey(x.device());
+              return tensorplay::DispatchStub<
+                  std::tuple<Tensor, Tensor>, const Tensor&, const Tensor&,
+                  const std::optional<Tensor>&, double>::call(
+                  "_cpu_fused_add_rms_norm", key, x, residual, weight, eps);
+          },
+          "x"_a, "residual"_a, "weight"_a = py::none(), "eps"_a = 1e-6);
+
+    m.def("_cpu_swiglu",
+          [](const Tensor& gate_up) {
+              auto key = tensorplay::computeDispatchKey(gate_up.device());
+              return tensorplay::DispatchStub<Tensor, const Tensor&>::call(
+                  "_cpu_swiglu", key, gate_up);
+          },
+          "gate_up"_a);
+
+    m.def("_cpu_rope_and_cache_write",
+          [](const Tensor& query, const Tensor& key_t, const Tensor& value,
+             const Tensor& positions, const Tensor& slot_mapping,
+             const Tensor& cos_cache, const Tensor& sin_cache,
+             const Tensor& key_cache, const Tensor& value_cache,
+             std::optional<Tensor> active) {
+              auto dkey = tensorplay::computeDispatchKey(query.device());
+              return tensorplay::DispatchStub<
+                  Tensor, const Tensor&, const Tensor&, const Tensor&,
+                  const Tensor&, const Tensor&, const Tensor&, const Tensor&,
+                  const Tensor&, const Tensor&,
+                  const std::optional<Tensor>&>::call(
+                  "_cpu_rope_and_cache_write", dkey, query, key_t, value,
+                  positions, slot_mapping, cos_cache, sin_cache, key_cache,
+                  value_cache, active);
+          },
+          "query"_a, "key"_a, "value"_a, "positions"_a, "slot_mapping"_a,
+          "cos_cache"_a, "sin_cache"_a, "key_cache"_a, "value_cache"_a,
+          "active"_a = py::none());
+
+    m.def("_cpu_paged_attention",
+          [](const Tensor& query, const Tensor& key_cache,
+             const Tensor& value_cache, const Tensor& block_tables,
+             const Tensor& sequence_lengths, double scale) {
+              auto dkey = tensorplay::computeDispatchKey(query.device());
+              return tensorplay::DispatchStub<
+                  Tensor, const Tensor&, const Tensor&, const Tensor&,
+                  const Tensor&, const Tensor&, double>::call(
+                  "_cpu_paged_attention", dkey, query, key_cache, value_cache,
+                  block_tables, sequence_lengths, scale);
+          },
+          "query"_a, "key_cache"_a, "value_cache"_a, "block_tables"_a,
+          "sequence_lengths"_a, "scale"_a);
+
+    m.def("_cpu_varlen_paged_attention",
+          [](const Tensor& query, const Tensor& key_cache,
+             const Tensor& value_cache, const Tensor& block_tables,
+             const Tensor& cu_seqlens_q, const Tensor& seqused_k, double scale,
+             bool causal) {
+              auto dkey = tensorplay::computeDispatchKey(query.device());
+              return tensorplay::DispatchStub<
+                  Tensor, const Tensor&, const Tensor&, const Tensor&,
+                  const Tensor&, const Tensor&, const Tensor&, double,
+                  bool>::call(
+                  "_cpu_varlen_paged_attention", dkey, query, key_cache,
+                  value_cache, block_tables, cu_seqlens_q, seqused_k, scale,
+                  causal);
+          },
+          "query"_a, "key_cache"_a, "value_cache"_a, "block_tables"_a,
+          "cu_seqlens_q"_a, "seqused_k"_a, "scale"_a, "causal"_a = true);
+
     // Bind generated functions (includes *_like, transpose, permute, etc.)
     // onto the dedicated op-functions submodule; every bound name is then
     // aliased onto the root module so `from ._C import <op>` keeps resolving

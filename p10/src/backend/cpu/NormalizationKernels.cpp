@@ -74,6 +74,9 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_cpu(
 #if defined(__x86_64__)
 #include <immintrin.h>
 #include <limits>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#include <limits>
 #endif
 
 namespace tensorplay {
@@ -1475,6 +1478,375 @@ std::tuple<Tensor, Tensor, Tensor> native_group_norm_backward_cpu(
         &output_mask);
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+namespace {
+
+inline bool rms_has_avx2_fma() {
+    static const bool ok =
+        __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    return ok;
+}
+
+inline bool rms_has_avx2_fma_f16c() {
+    static const bool ok = __builtin_cpu_supports("avx2") &&
+                           __builtin_cpu_supports("fma") &&
+                           __builtin_cpu_supports("f16c");
+    return ok;
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+static inline float hsum256_ps_rms(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+    return _mm_cvtss_f32(lo);
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+static inline __m256 bf16_load8_to_f32(const uint16_t* p) {
+    return _mm256_castsi256_ps(
+        _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p))), 16));
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+static inline __m256i f32_to_bf16_u32(__m256 v) {
+    const __m256i u = _mm256_castps_si256(v);
+    const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(u, 16), _mm256_set1_epi32(1));
+    const __m256i bias = _mm256_add_epi32(_mm256_set1_epi32(0x7FFF), lsb);
+    const __m256i abs_u = _mm256_and_si256(u, _mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i is_nan = _mm256_cmpgt_epi32(abs_u, _mm256_set1_epi32(0x7F800000));
+    const __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(u, bias), 16);
+    const __m256i nan_val = _mm256_or_si256(_mm256_srli_epi32(u, 16), _mm256_set1_epi32(0x0040));
+    return _mm256_blendv_epi8(rounded, nan_val, is_nan);
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+static inline void bf16_store8_from_f32(uint16_t* dst, __m256 v) {
+    const __m256i u = f32_to_bf16_u32(v);
+    const __m128i lo = _mm256_castsi256_si128(u);
+    const __m128i hi = _mm256_extracti128_si256(u, 1);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm_packus_epi32(lo, hi));
+}
+
+__attribute__((target("avx2,fma"), noinline))
+static void rms_norm_f32_row_avx2(const float* __restrict__ r,
+                                  const float* __restrict__ w,
+                                  float* __restrict__ o,
+                                  int64_t n, float eps) {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int64_t j = 0;
+    for (; j + 16 <= n; j += 16) {
+        const __m256 v0 = _mm256_loadu_ps(r + j);
+        const __m256 v1 = _mm256_loadu_ps(r + j + 8);
+        acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+        acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+    }
+    float acc = hsum256_ps_rms(_mm256_add_ps(acc0, acc1));
+    for (; j < n; ++j) acc += r[j] * r[j];
+    const float inv = 1.0f / std::sqrt(acc / static_cast<float>(n) + eps);
+    const __m256 vinv = _mm256_set1_ps(inv);
+    j = 0;
+    if (w != nullptr) {
+        for (; j + 16 <= n; j += 16) {
+            _mm256_storeu_ps(o + j, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(r + j), vinv), _mm256_loadu_ps(w + j)));
+            _mm256_storeu_ps(o + j + 8, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(r + j + 8), vinv), _mm256_loadu_ps(w + j + 8)));
+        }
+        for (; j < n; ++j) o[j] = r[j] * inv * w[j];
+    } else {
+        for (; j + 16 <= n; j += 16) {
+            _mm256_storeu_ps(o + j, _mm256_mul_ps(_mm256_loadu_ps(r + j), vinv));
+            _mm256_storeu_ps(o + j + 8, _mm256_mul_ps(_mm256_loadu_ps(r + j + 8), vinv));
+        }
+        for (; j < n; ++j) o[j] = r[j] * inv;
+    }
+}
+
+__attribute__((target("avx2,fma"), noinline))
+static void rms_norm_bf16_row_avx2(const uint16_t* __restrict__ r,
+                                   const void* __restrict__ wp,
+                                   int w_kind, // 0=none, 1=bf16, 2=f32
+                                   uint16_t* __restrict__ o,
+                                   int64_t n, float eps) {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int64_t j = 0;
+    for (; j + 16 <= n; j += 16) {
+        const __m256 v0 = bf16_load8_to_f32(r + j);
+        const __m256 v1 = bf16_load8_to_f32(r + j + 8);
+        acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+        acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+    }
+    float acc = hsum256_ps_rms(_mm256_add_ps(acc0, acc1));
+    for (; j < n; ++j) {
+        float v = float(reinterpret_cast<const tensorplay::BFloat16*>(r)[j]);
+        acc += v * v;
+    }
+    const float inv = 1.0f / std::sqrt(acc / static_cast<float>(n) + eps);
+    const __m256 vinv = _mm256_set1_ps(inv);
+    j = 0;
+    if (w_kind == 1) {
+        const auto* wb = static_cast<const uint16_t*>(wp);
+        for (; j + 8 <= n; j += 8) {
+            const __m256 v = _mm256_mul_ps(_mm256_mul_ps(bf16_load8_to_f32(r + j), vinv), bf16_load8_to_f32(wb + j));
+            bf16_store8_from_f32(o + j, v);
+        }
+        for (; j < n; ++j) {
+            float v = float(reinterpret_cast<const tensorplay::BFloat16*>(r)[j]) * inv *
+                      float(reinterpret_cast<const tensorplay::BFloat16*>(wb)[j]);
+            reinterpret_cast<tensorplay::BFloat16*>(o)[j] = tensorplay::BFloat16(v);
+        }
+    } else if (w_kind == 2) {
+        const auto* wf = static_cast<const float*>(wp);
+        for (; j + 8 <= n; j += 8) {
+            const __m256 v = _mm256_mul_ps(_mm256_mul_ps(bf16_load8_to_f32(r + j), vinv), _mm256_loadu_ps(wf + j));
+            bf16_store8_from_f32(o + j, v);
+        }
+        for (; j < n; ++j) {
+            float v = float(reinterpret_cast<const tensorplay::BFloat16*>(r)[j]) * inv * wf[j];
+            reinterpret_cast<tensorplay::BFloat16*>(o)[j] = tensorplay::BFloat16(v);
+        }
+    } else {
+        for (; j + 8 <= n; j += 8) {
+            bf16_store8_from_f32(o + j, _mm256_mul_ps(bf16_load8_to_f32(r + j), vinv));
+        }
+        for (; j < n; ++j) {
+            float v = float(reinterpret_cast<const tensorplay::BFloat16*>(r)[j]) * inv;
+            reinterpret_cast<tensorplay::BFloat16*>(o)[j] = tensorplay::BFloat16(v);
+        }
+    }
+}
+
+__attribute__((target("avx2,fma,f16c"), noinline))
+static void rms_norm_f16_row_avx2(const uint16_t* __restrict__ r,
+                                  const void* __restrict__ wp,
+                                  int w_kind, // 0=none, 1=f16, 2=f32
+                                  uint16_t* __restrict__ o,
+                                  int64_t n, float eps) {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int64_t j = 0;
+    for (; j + 16 <= n; j += 16) {
+        const __m256 v0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(r + j)));
+        const __m256 v1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(r + j + 8)));
+        acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+        acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+    }
+    float acc = hsum256_ps_rms(_mm256_add_ps(acc0, acc1));
+    for (; j < n; ++j) {
+        float v = float(reinterpret_cast<const tensorplay::Half*>(r)[j]);
+        acc += v * v;
+    }
+    const float inv = 1.0f / std::sqrt(acc / static_cast<float>(n) + eps);
+    const __m256 vinv = _mm256_set1_ps(inv);
+    j = 0;
+    if (w_kind == 1) {
+        const auto* wh = static_cast<const uint16_t*>(wp);
+        for (; j + 8 <= n; j += 8) {
+            const __m256 v = _mm256_mul_ps(
+                _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(r + j))), vinv),
+                _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wh + j))));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(o + j),
+                             _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        }
+        for (; j < n; ++j) {
+            float v = float(reinterpret_cast<const tensorplay::Half*>(r)[j]) * inv *
+                      float(reinterpret_cast<const tensorplay::Half*>(wh)[j]);
+            reinterpret_cast<tensorplay::Half*>(o)[j] = tensorplay::Half(v);
+        }
+    } else if (w_kind == 2) {
+        const auto* wf = static_cast<const float*>(wp);
+        for (; j + 8 <= n; j += 8) {
+            const __m256 v = _mm256_mul_ps(
+                _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(r + j))), vinv),
+                _mm256_loadu_ps(wf + j));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(o + j),
+                             _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        }
+        for (; j < n; ++j) {
+            float v = float(reinterpret_cast<const tensorplay::Half*>(r)[j]) * inv * wf[j];
+            reinterpret_cast<tensorplay::Half*>(o)[j] = tensorplay::Half(v);
+        }
+    } else {
+        for (; j + 8 <= n; j += 8) {
+            const __m256 v = _mm256_mul_ps(
+                _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(r + j))), vinv);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(o + j),
+                             _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        }
+        for (; j < n; ++j) {
+            float v = float(reinterpret_cast<const tensorplay::Half*>(r)[j]) * inv;
+            reinterpret_cast<tensorplay::Half*>(o)[j] = tensorplay::Half(v);
+        }
+    }
+}
+
+}  // namespace
+#elif defined(__aarch64__)
+namespace {
+
+static inline float32x4_t rms_neon_bf16_load4_f32(const uint16_t* p) {
+    return vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vld1_u16(p)), 16));
+}
+
+static inline void rms_neon_f32_store4_bf16(uint16_t* dst, float32x4_t v) {
+    const uint32x4_t u = vreinterpretq_u32_f32(v);
+    const uint32x4_t lsb = vandq_u32(vshrq_n_u32(u, 16), vdupq_n_u32(1));
+    const uint32x4_t bias = vaddq_u32(vdupq_n_u32(0x7FFF), lsb);
+    const uint32x4_t abs_u = vandq_u32(u, vdupq_n_u32(0x7FFFFFFF));
+    const uint32x4_t is_nan = vcgtq_u32(abs_u, vdupq_n_u32(0x7F800000));
+    const uint32x4_t rounded = vshrq_n_u32(vaddq_u32(u, bias), 16);
+    const uint32x4_t nan_val = vorrq_u32(vshrq_n_u32(u, 16), vdupq_n_u32(0x0040));
+    vst1_u16(dst, vmovn_u32(vbslq_u32(is_nan, nan_val, rounded)));
+}
+
+static void rms_norm_f32_row_neon(const float* __restrict__ r,
+                                  const float* __restrict__ w,
+                                  float* __restrict__ o,
+                                  int64_t n, float eps) {
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    int64_t j = 0;
+    for (; j + 8 <= n; j += 8) {
+        const float32x4_t v0 = vld1q_f32(r + j);
+        const float32x4_t v1 = vld1q_f32(r + j + 4);
+        acc0 = vfmaq_f32(acc0, v0, v0);
+        acc1 = vfmaq_f32(acc1, v1, v1);
+    }
+    float acc = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; j < n; ++j) acc += r[j] * r[j];
+    const float inv = 1.0f / std::sqrt(acc / static_cast<float>(n) + eps);
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    j = 0;
+    if (w != nullptr) {
+        for (; j + 8 <= n; j += 8) {
+            vst1q_f32(o + j, vmulq_f32(vmulq_f32(vld1q_f32(r + j), vinv), vld1q_f32(w + j)));
+            vst1q_f32(o + j + 4, vmulq_f32(vmulq_f32(vld1q_f32(r + j + 4), vinv), vld1q_f32(w + j + 4)));
+        }
+        for (; j < n; ++j) o[j] = r[j] * inv * w[j];
+    } else {
+        for (; j + 8 <= n; j += 8) {
+            vst1q_f32(o + j, vmulq_f32(vld1q_f32(r + j), vinv));
+            vst1q_f32(o + j + 4, vmulq_f32(vld1q_f32(r + j + 4), vinv));
+        }
+        for (; j < n; ++j) o[j] = r[j] * inv;
+    }
+}
+
+static void rms_norm_bf16_row_neon(const uint16_t* __restrict__ r,
+                                   const void* __restrict__ wp,
+                                   int w_kind, uint16_t* __restrict__ o,
+                                   int64_t n, float eps) {
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    int64_t j = 0;
+    for (; j + 8 <= n; j += 8) {
+        const float32x4_t v0 = rms_neon_bf16_load4_f32(r + j);
+        const float32x4_t v1 = rms_neon_bf16_load4_f32(r + j + 4);
+        acc0 = vfmaq_f32(acc0, v0, v0);
+        acc1 = vfmaq_f32(acc1, v1, v1);
+    }
+    float acc = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; j < n; ++j) {
+        float v = float(reinterpret_cast<const tensorplay::BFloat16*>(r)[j]);
+        acc += v * v;
+    }
+    const float inv = 1.0f / std::sqrt(acc / static_cast<float>(n) + eps);
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    j = 0;
+    if (w_kind == 1) {
+        const auto* wb = static_cast<const uint16_t*>(wp);
+        for (; j + 4 <= n; j += 4) {
+            rms_neon_f32_store4_bf16(o + j, vmulq_f32(vmulq_f32(rms_neon_bf16_load4_f32(r + j), vinv), rms_neon_bf16_load4_f32(wb + j)));
+        }
+        for (; j < n; ++j) {
+            float v = float(reinterpret_cast<const tensorplay::BFloat16*>(r)[j]) * inv *
+                      float(reinterpret_cast<const tensorplay::BFloat16*>(wb)[j]);
+            reinterpret_cast<tensorplay::BFloat16*>(o)[j] = tensorplay::BFloat16(v);
+        }
+    } else if (w_kind == 2) {
+        const auto* wf = static_cast<const float*>(wp);
+        for (; j + 4 <= n; j += 4) {
+            rms_neon_f32_store4_bf16(o + j, vmulq_f32(vmulq_f32(rms_neon_bf16_load4_f32(r + j), vinv), vld1q_f32(wf + j)));
+        }
+        for (; j < n; ++j) {
+            float v = float(reinterpret_cast<const tensorplay::BFloat16*>(r)[j]) * inv * wf[j];
+            reinterpret_cast<tensorplay::BFloat16*>(o)[j] = tensorplay::BFloat16(v);
+        }
+    } else {
+        for (; j + 4 <= n; j += 4) {
+            rms_neon_f32_store4_bf16(o + j, vmulq_f32(rms_neon_bf16_load4_f32(r + j), vinv));
+        }
+        for (; j < n; ++j) {
+            float v = float(reinterpret_cast<const tensorplay::BFloat16*>(r)[j]) * inv;
+            reinterpret_cast<tensorplay::BFloat16*>(o)[j] = tensorplay::BFloat16(v);
+        }
+    }
+}
+
+static void rms_norm_f16_row_neon(const uint16_t* __restrict__ r,
+                                  const void* __restrict__ wp,
+                                  int w_kind, uint16_t* __restrict__ o,
+                                  int64_t n, float eps) {
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    int64_t j = 0;
+    for (; j + 8 <= n; j += 8) {
+        const float32x4_t v0 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(r + j)));
+        const float32x4_t v1 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(r + j + 4)));
+        acc0 = vfmaq_f32(acc0, v0, v0);
+        acc1 = vfmaq_f32(acc1, v1, v1);
+    }
+    float acc = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; j < n; ++j) {
+        float v = float(reinterpret_cast<const tensorplay::Half*>(r)[j]);
+        acc += v * v;
+    }
+    const float inv = 1.0f / std::sqrt(acc / static_cast<float>(n) + eps);
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    j = 0;
+    if (w_kind == 1) {
+        const auto* wh = static_cast<const uint16_t*>(wp);
+        for (; j + 4 <= n; j += 4) {
+            const float32x4_t v = vmulq_f32(
+                vmulq_f32(vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(r + j))), vinv),
+                vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(wh + j))));
+            vst1_u16(o + j, vreinterpret_u16_f16(vcvt_f16_f32(v)));
+        }
+        for (; j < n; ++j) {
+            float v = float(reinterpret_cast<const tensorplay::Half*>(r)[j]) * inv *
+                      float(reinterpret_cast<const tensorplay::Half*>(wh)[j]);
+            reinterpret_cast<tensorplay::Half*>(o)[j] = tensorplay::Half(v);
+        }
+    } else if (w_kind == 2) {
+        const auto* wf = static_cast<const float*>(wp);
+        for (; j + 4 <= n; j += 4) {
+            const float32x4_t v = vmulq_f32(
+                vmulq_f32(vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(r + j))), vinv),
+                vld1q_f32(wf + j));
+            vst1_u16(o + j, vreinterpret_u16_f16(vcvt_f16_f32(v)));
+        }
+        for (; j < n; ++j) {
+            float v = float(reinterpret_cast<const tensorplay::Half*>(r)[j]) * inv * wf[j];
+            reinterpret_cast<tensorplay::Half*>(o)[j] = tensorplay::Half(v);
+        }
+    } else {
+        for (; j + 4 <= n; j += 4) {
+            const float32x4_t v = vmulq_f32(vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(r + j))), vinv);
+            vst1_u16(o + j, vreinterpret_u16_f16(vcvt_f16_f32(v)));
+        }
+        for (; j < n; ++j) {
+            float v = float(reinterpret_cast<const tensorplay::Half*>(r)[j]) * inv;
+            reinterpret_cast<tensorplay::Half*>(o)[j] = tensorplay::Half(v);
+        }
+    }
+}
+
+}  // namespace
+#endif
+
 // rms_norm over the trailing normalized_shape dims: y = x * rsqrt(mean(x^2)+eps) * w.
 // Native single kernel replaces a 6-op python composite that cost ~24 extra
 // dispatches per Llama layer per token in the e2e profile.
@@ -1513,11 +1885,14 @@ Tensor rms_norm_cpu(const Tensor& input, const std::vector<int64_t>& normalized_
         const auto* wp = has_w ? (is_f64 ? static_cast<const void*>(wc.data_ptr<double>())
                                          : static_cast<const void*>(wc.data_ptr<float>()))
                                : nullptr;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        const bool use_avx2 = !is_f64 && rms_has_avx2_fma();
+#endif
         auto body = [&](int64_t b, int64_t e) {
             for (int64_t i = b; i < e; ++i) {
                 const int64_t off = i * inner_size;
-                long double acc = 0.0L;
                 if (is_f64) {
+                    long double acc = 0.0L;
                     const double* r = static_cast<const double*>(in) + off;
                     for (int64_t j = 0; j < inner_size; ++j) acc += static_cast<long double>(r[j]) * r[j];
                     const double inv = 1.0 / std::sqrt(double(acc) / inner_size + eps);
@@ -1526,11 +1901,20 @@ Tensor rms_norm_cpu(const Tensor& input, const std::vector<int64_t>& normalized_
                     for (int64_t j = 0; j < inner_size; ++j) o[j] = r[j] * inv * (w ? w[j] : 1.0);
                 } else {
                     const float* r = static_cast<const float*>(in) + off;
+                    float* o = static_cast<float*>(op) + off;
+                    const float* w = static_cast<const float*>(wp);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                    if (use_avx2) {
+                        rms_norm_f32_row_avx2(r, w, o, inner_size, static_cast<float>(eps));
+                        continue;
+                    }
+#elif defined(__aarch64__)
+                    rms_norm_f32_row_neon(r, w, o, inner_size, static_cast<float>(eps));
+                    continue;
+#endif
                     float acc32 = 0.0f;
                     for (int64_t j = 0; j < inner_size; ++j) acc32 += r[j] * r[j];
                     const float inv = 1.0f / std::sqrt(acc32 / inner_size + (float)eps);
-                    float* o = static_cast<float*>(op) + off;
-                    const float* w = static_cast<const float*>(wp);
                     for (int64_t j = 0; j < inner_size; ++j) o[j] = r[j] * inv * (w ? w[j] : 1.0f);
                 }
             }
@@ -1543,8 +1927,18 @@ Tensor rms_norm_cpu(const Tensor& input, const std::vector<int64_t>& normalized_
         return out;
     }
     if (dt == DType::Float16 || dt == DType::BFloat16) {
-        // fp32 accumulate + scale, store back at input precision.
+        // fp32 accumulate + scale, store back at input precision, parallel + AVX2+FMA.
         const bool is_bf16 = dt == DType::BFloat16;
+        const void* ip = input_c.data_ptr();
+        void* optr = out.data_ptr();
+        const void* wp = has_w ? wc.data_ptr() : nullptr;
+        const bool wb16 = has_w && wc.dtype() == DType::BFloat16;
+        const bool whalf = has_w && wc.dtype() == DType::Float16;
+        const bool wf32 = has_w && wc.dtype() == DType::Float32;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        const bool use_bf16_avx2 = is_bf16 && rms_has_avx2_fma() && (!has_w || wb16 || wf32);
+        const bool use_f16_avx2 = !is_bf16 && rms_has_avx2_fma_f16c() && (!has_w || whalf || wf32);
+#endif
         const auto readv = [&](const void* p, int64_t i) -> float {
             return is_bf16 ? float(static_cast<const tensorplay::BFloat16*>(p)[i])
                            : float(static_cast<const tensorplay::Half*>(p)[i]);
@@ -1553,27 +1947,72 @@ Tensor rms_norm_cpu(const Tensor& input, const std::vector<int64_t>& normalized_
             if (is_bf16) static_cast<tensorplay::BFloat16*>(p)[i] = tensorplay::BFloat16(v);
             else static_cast<tensorplay::Half*>(p)[i] = tensorplay::Half(v);
         };
-        const void* ip = input_c.data_ptr();
-        void* optr = out.data_ptr();
-        const void* wp = has_w ? wc.data_ptr() : nullptr;
-        const bool wb16 = has_w && wc.dtype() == DType::BFloat16;
-        const bool whalf = has_w && wc.dtype() == DType::Float16;
-        for (int64_t i = 0; i < outer_size; ++i) {
-            const int64_t off = i * inner_size;
-            float acc = 0.0f;
-            for (int64_t j = 0; j < inner_size; ++j) { float v = readv(ip, off + j); acc += v * v; }
-            const float inv = 1.0f / std::sqrt(acc / inner_size + (float)eps);
-            for (int64_t j = 0; j < inner_size; ++j) {
-                float v = readv(ip, off + j) * inv;
-                if (has_w) {
-                    float w = wb16 ? float(static_cast<const tensorplay::BFloat16*>(wp)[j])
-                             : whalf ? float(static_cast<const tensorplay::Half*>(wp)[j])
-                                     : static_cast<const float*>(wp)[j];
-                    v *= w;
+        auto body = [&](int64_t b, int64_t e) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (use_bf16_avx2) {
+                const int w_kind = !has_w ? 0 : (wb16 ? 1 : 2);
+                const auto* in16 = static_cast<const uint16_t*>(ip);
+                auto* out16 = static_cast<uint16_t*>(optr);
+                for (int64_t i = b; i < e; ++i) {
+                    const int64_t off = i * inner_size;
+                    rms_norm_bf16_row_avx2(in16 + off, wp, w_kind, out16 + off, inner_size, static_cast<float>(eps));
                 }
-                writev(optr, off + j, v);
+                return;
             }
-        }
+            if (use_f16_avx2) {
+                const int w_kind = !has_w ? 0 : (whalf ? 1 : 2);
+                const auto* in16 = static_cast<const uint16_t*>(ip);
+                auto* out16 = static_cast<uint16_t*>(optr);
+                for (int64_t i = b; i < e; ++i) {
+                    const int64_t off = i * inner_size;
+                    rms_norm_f16_row_avx2(in16 + off, wp, w_kind, out16 + off, inner_size, static_cast<float>(eps));
+                }
+                return;
+            }
+#elif defined(__aarch64__)
+            if (is_bf16 && (!has_w || wb16 || wf32)) {
+                const int w_kind = !has_w ? 0 : (wb16 ? 1 : 2);
+                const auto* in16 = static_cast<const uint16_t*>(ip);
+                auto* out16 = static_cast<uint16_t*>(optr);
+                for (int64_t i = b; i < e; ++i) {
+                    const int64_t off = i * inner_size;
+                    rms_norm_bf16_row_neon(in16 + off, wp, w_kind, out16 + off, inner_size, static_cast<float>(eps));
+                }
+                return;
+            }
+            if (!is_bf16 && (!has_w || whalf || wf32)) {
+                const int w_kind = !has_w ? 0 : (whalf ? 1 : 2);
+                const auto* in16 = static_cast<const uint16_t*>(ip);
+                auto* out16 = static_cast<uint16_t*>(optr);
+                for (int64_t i = b; i < e; ++i) {
+                    const int64_t off = i * inner_size;
+                    rms_norm_f16_row_neon(in16 + off, wp, w_kind, out16 + off, inner_size, static_cast<float>(eps));
+                }
+                return;
+            }
+#endif
+            for (int64_t i = b; i < e; ++i) {
+                const int64_t off = i * inner_size;
+                float acc = 0.0f;
+                for (int64_t j = 0; j < inner_size; ++j) { float v = readv(ip, off + j); acc += v * v; }
+                const float inv = 1.0f / std::sqrt(acc / inner_size + (float)eps);
+                for (int64_t j = 0; j < inner_size; ++j) {
+                    float v = readv(ip, off + j) * inv;
+                    if (has_w) {
+                        float w = wb16 ? float(static_cast<const tensorplay::BFloat16*>(wp)[j])
+                                 : whalf ? float(static_cast<const tensorplay::Half*>(wp)[j])
+                                         : static_cast<const float*>(wp)[j];
+                        v *= w;
+                    }
+                    writev(optr, off + j, v);
+                }
+            }
+        };
+        if (outer_size > 1) {
+            const int64_t th = tensorplay::parallel::get_num_threads();
+            const int64_t grain = std::max<int64_t>(1, outer_size / (th * 4));
+            tensorplay::parallel::parallel_for(0, outer_size, grain, body);
+        } else body(0, outer_size);
         return out;
     }
     TP_THROW(NotImplementedError, "rms_norm_cpu: unsupported dtype");
@@ -1907,6 +2346,174 @@ std::tuple<Tensor, Tensor> fused_rms_norm_backward_cpu(
     }
 }
 
+// Layer 0 fused residual-add + RMSNorm:
+//   updated_residual = residual + x
+//   normed = rms_norm(updated_residual, weight, eps)
+// Single pass over L1d-hot updated_residual eliminates 32 separate tensor-add
+// dispatches per token on Llama-1B/8B CPU decode.
+std::tuple<Tensor, Tensor> cpu_fused_add_rms_norm_kernel(
+        const Tensor& x, const Tensor& residual,
+        const std::optional<Tensor>& weight_opt, double eps) {
+    TP_CHECK(x.dim() >= 1 && x.sizes() == residual.sizes() && x.dtype() == residual.dtype(),
+             "cpu_fused_add_rms_norm: x and residual must match in shape and dtype");
+    const int64_t inner_size = x.size(x.dim() - 1);
+    const int64_t outer_size = x.numel() / std::max<int64_t>(inner_size, 1);
+    const bool has_w = weight_opt.has_value() && weight_opt->defined();
+    const Tensor x_c = x.contiguous();
+    const Tensor res_c = residual.contiguous();
+    const Tensor wc = has_w ? weight_opt->contiguous() : Tensor();
+    Tensor out = Tensor::empty_like(x_c);
+    Tensor upd = Tensor::empty_like(x_c);
+    if (outer_size == 0 || inner_size == 0) return std::make_tuple(out, upd);
+
+    const DType dt = x_c.dtype();
+    const float feps = static_cast<float>(eps);
+    const void* wp = has_w ? wc.data_ptr() : nullptr;
+
+    if (dt == DType::BFloat16) {
+        const auto* xp = static_cast<const uint16_t*>(x_c.data_ptr());
+        const auto* rp = static_cast<const uint16_t*>(res_c.data_ptr());
+        auto* op = static_cast<uint16_t*>(out.data_ptr());
+        auto* up = static_cast<uint16_t*>(upd.data_ptr());
+        const bool wb16 = has_w && wc.dtype() == DType::BFloat16;
+        const bool wf32 = has_w && wc.dtype() == DType::Float32;
+        const int w_kind = !has_w ? 0 : (wb16 ? 1 : (wf32 ? 2 : 3));
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        const bool use_avx2 = rms_has_avx2_fma() && (w_kind <= 2);
+#endif
+        auto body = [&](int64_t b, int64_t e) {
+            thread_local std::vector<float> tl_u;
+            if (static_cast<int64_t>(tl_u.size()) < inner_size) {
+                tl_u.resize(static_cast<size_t>(inner_size));
+            }
+            float* uf = tl_u.data();
+            for (int64_t i = b; i < e; ++i) {
+                const int64_t off = i * inner_size;
+                const uint16_t* xr = xp + off;
+                const uint16_t* rr = rp + off;
+                uint16_t* ur = up + off;
+                uint16_t* orow = op + off;
+#if defined(__aarch64__)
+                if (w_kind <= 2) {
+                    float32x4_t acc0 = vdupq_n_f32(0.0f);
+                    float32x4_t acc1 = vdupq_n_f32(0.0f);
+                    int64_t j = 0;
+                    for (; j + 8 <= inner_size; j += 8) {
+                        const uint16x8_t xraw = vld1q_u16(xr + j);
+                        const uint16x8_t rraw = vld1q_u16(rr + j);
+                        const float32x4_t v0 = vaddq_f32(
+                            vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(xraw)), 16)),
+                            vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(rraw)), 16)));
+                        const float32x4_t v1 = vaddq_f32(
+                            vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(xraw)), 16)),
+                            vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(rraw)), 16)));
+                        const uint32x4_t u0 = vreinterpretq_u32_f32(v0);
+                        const uint32x4_t u1 = vreinterpretq_u32_f32(v1);
+                        const uint32x4_t rb0 = vaddq_u32(u0, vaddq_u32(vdupq_n_u32(0x7FFFu), vandq_u32(vshrq_n_u32(u0, 16), vdupq_n_u32(1))));
+                        const uint32x4_t rb1 = vaddq_u32(u1, vaddq_u32(vdupq_n_u32(0x7FFFu), vandq_u32(vshrq_n_u32(u1, 16), vdupq_n_u32(1))));
+                        const uint16x4_t h0 = vshrn_n_u32(rb0, 16);
+                        const uint16x4_t h1 = vshrn_n_u32(rb1, 16);
+                        vst1q_u16(ur + j, vcombine_u16(h0, h1));
+                        const float32x4_t q0 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(h0), 16));
+                        const float32x4_t q1 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(h1), 16));
+                        vst1q_f32(uf + j, q0);
+                        vst1q_f32(uf + j + 4, q1);
+                        acc0 = vfmaq_f32(acc0, q0, q0);
+                        acc1 = vfmaq_f32(acc1, q1, q1);
+                    }
+                    float acc = vaddvq_f32(vaddq_f32(acc0, acc1));
+                    for (; j < inner_size; ++j) {
+                        const tensorplay::BFloat16 uv(
+                            float(reinterpret_cast<const tensorplay::BFloat16*>(xr)[j]) +
+                            float(reinterpret_cast<const tensorplay::BFloat16*>(rr)[j]));
+                        reinterpret_cast<tensorplay::BFloat16*>(ur)[j] = uv;
+                        const float q = float(uv);
+                        uf[j] = q;
+                        acc += q * q;
+                    }
+                    const float inv = 1.0f / std::sqrt(acc / static_cast<float>(inner_size) + feps);
+                    const float32x4_t vinv = vdupq_n_f32(inv);
+                    j = 0;
+                    if (w_kind == 1) {
+                        const auto* wb = static_cast<const uint16_t*>(wp);
+                        for (; j + 8 <= inner_size; j += 8) {
+                            const uint16x8_t wr = vld1q_u16(wb + j);
+                            const float32x4_t w0 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(wr)), 16));
+                            const float32x4_t w1 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(wr)), 16));
+                            const uint32x4_t o0 = vreinterpretq_u32_f32(vmulq_f32(vmulq_f32(vld1q_f32(uf + j), vinv), w0));
+                            const uint32x4_t o1 = vreinterpretq_u32_f32(vmulq_f32(vmulq_f32(vld1q_f32(uf + j + 4), vinv), w1));
+                            const uint32x4_t r0 = vaddq_u32(o0, vaddq_u32(vdupq_n_u32(0x7FFFu), vandq_u32(vshrq_n_u32(o0, 16), vdupq_n_u32(1))));
+                            const uint32x4_t r1 = vaddq_u32(o1, vaddq_u32(vdupq_n_u32(0x7FFFu), vandq_u32(vshrq_n_u32(o1, 16), vdupq_n_u32(1))));
+                            vst1q_u16(orow + j, vcombine_u16(vshrn_n_u32(r0, 16), vshrn_n_u32(r1, 16)));
+                        }
+                        for (; j < inner_size; ++j) {
+                            reinterpret_cast<tensorplay::BFloat16*>(orow)[j] =
+                                tensorplay::BFloat16(uf[j] * inv * float(reinterpret_cast<const tensorplay::BFloat16*>(wb)[j]));
+                        }
+                    } else if (w_kind == 2) {
+                        const auto* wf = static_cast<const float*>(wp);
+                        for (; j + 4 <= inner_size; j += 4) {
+                            rms_neon_f32_store4_bf16(orow + j, vmulq_f32(vmulq_f32(vld1q_f32(uf + j), vinv), vld1q_f32(wf + j)));
+                        }
+                        for (; j < inner_size; ++j) {
+                            reinterpret_cast<tensorplay::BFloat16*>(orow)[j] = tensorplay::BFloat16(uf[j] * inv * wf[j]);
+                        }
+                    } else {
+                        for (; j + 4 <= inner_size; j += 4) {
+                            rms_neon_f32_store4_bf16(orow + j, vmulq_f32(vld1q_f32(uf + j), vinv));
+                        }
+                        for (; j < inner_size; ++j) {
+                            reinterpret_cast<tensorplay::BFloat16*>(orow)[j] = tensorplay::BFloat16(uf[j] * inv);
+                        }
+                    }
+                    continue;
+                }
+#endif
+                float acc = 0.0f;
+                for (int64_t j = 0; j < inner_size; ++j) {
+                    const tensorplay::BFloat16 uv(
+                        float(reinterpret_cast<const tensorplay::BFloat16*>(xr)[j]) +
+                        float(reinterpret_cast<const tensorplay::BFloat16*>(rr)[j]));
+                    reinterpret_cast<tensorplay::BFloat16*>(ur)[j] = uv;
+                    const float q = float(uv);
+                    uf[j] = q;
+                    acc += q * q;
+                }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (use_avx2) {
+                    rms_norm_bf16_row_avx2(ur, wp, w_kind, orow, inner_size, feps);
+                    continue;
+                }
+#endif
+                const float inv = 1.0f / std::sqrt(acc / static_cast<float>(inner_size) + feps);
+                for (int64_t j = 0; j < inner_size; ++j) {
+                    float v = uf[j] * inv;
+                    if (has_w) {
+                        v *= wb16 ? float(static_cast<const tensorplay::BFloat16*>(wp)[j])
+                           : wf32 ? static_cast<const float*>(wp)[j]
+                                  : float(static_cast<const tensorplay::Half*>(wp)[j]);
+                    }
+                    reinterpret_cast<tensorplay::BFloat16*>(orow)[j] = tensorplay::BFloat16(v);
+                }
+            }
+        };
+        if (outer_size > 1) {
+            const int64_t th = tensorplay::parallel::get_num_threads();
+            const int64_t grain = std::max<int64_t>(1, outer_size / (th * 4));
+            tensorplay::parallel::parallel_for(0, outer_size, grain, body);
+        } else {
+            body(0, outer_size);
+        }
+        return std::make_tuple(out, upd);
+    }
+
+    // Generic fallback (Float32 / Float16 / Float64):
+    Tensor updated = residual + x;
+    std::vector<int64_t> nshape = {inner_size};
+    Tensor normed = rms_norm_cpu(updated, nshape, weight_opt, eps);
+    return std::make_tuple(normed, updated);
+}
+
 // Registration
 TENSORPLAY_LIBRARY_IMPL(CPU, NormalizationKernels) {
     m.impl("layer_norm", layer_norm_cpu);
@@ -1914,6 +2521,7 @@ TENSORPLAY_LIBRARY_IMPL(CPU, NormalizationKernels) {
     m.impl("rms_norm", rms_norm_cpu);
     m.impl("_fused_rms_norm", fused_rms_norm_cpu);
     m.impl("_fused_rms_norm_backward", fused_rms_norm_backward_cpu);
+    m.impl("_cpu_fused_add_rms_norm", cpu_fused_add_rms_norm_kernel);
 
     m.impl("layer_norm_backward", layer_norm_backward_cpu);
     m.impl("group_norm_backward", group_norm_backward_cpu);

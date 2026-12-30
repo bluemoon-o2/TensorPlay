@@ -10559,6 +10559,117 @@ static bool try_argmax_lastdim_real(const void* xv, int64_t* indices,
             });
         return true;
     }
+    if (dt == DType::BFloat16 || dt == DType::Float16) {
+        const bool is_bf16 = (dt == DType::BFloat16);
+        const auto* in16 = static_cast<const uint16_t*>(xv);
+        auto run_rows = [&](int64_t begin, int64_t end) {
+#if defined(__aarch64__)
+            if (is_bf16 && d_size >= 16 && d_size <= INT32_MAX) {
+                const int32x4_t init_i0 = {0, 1, 2, 3};
+                const int32x4_t init_i1 = {4, 5, 6, 7};
+                const int32x4_t step8 = vdupq_n_s32(8);
+                for (int64_t row = begin; row < end; ++row) {
+                    const uint16_t* r = in16 + row * d_size;
+                    float32x4_t b0 = vdupq_n_f32(IsMax ? get_lowest<float>() : get_highest<float>());
+                    float32x4_t b1 = b0;
+                    int32x4_t bi0 = vdupq_n_s32(0), bi1 = vdupq_n_s32(0);
+                    int32x4_t ci0 = init_i0, ci1 = init_i1;
+                    uint32x4_t any_nan = vdupq_n_u32(0);
+                    int64_t j = 0;
+                    for (; j + 8 <= d_size; j += 8) {
+                        const uint16x8_t raw = vld1q_u16(r + j);
+                        const float32x4_t v0 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(raw)), 16));
+                        const float32x4_t v1 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(raw)), 16));
+                        const uint32x4_t n0 = vmvnq_u32(vceqq_f32(v0, v0));
+                        const uint32x4_t n1 = vmvnq_u32(vceqq_f32(v1, v1));
+                        any_nan = vorrq_u32(any_nan, vorrq_u32(n0, n1));
+                        const uint32x4_t m0 = IsMax ? vcgtq_f32(v0, b0) : vcltq_f32(v0, b0);
+                        const uint32x4_t m1 = IsMax ? vcgtq_f32(v1, b1) : vcltq_f32(v1, b1);
+                        b0 = vbslq_f32(m0, v0, b0);
+                        b1 = vbslq_f32(m1, v1, b1);
+                        bi0 = vbslq_s32(m0, ci0, bi0);
+                        bi1 = vbslq_s32(m1, ci1, bi1);
+                        ci0 = vaddq_s32(ci0, step8);
+                        ci1 = vaddq_s32(ci1, step8);
+                    }
+                    if (vmaxvq_u32(any_nan) != 0) {
+                        for (int64_t k = 0; k < d_size; ++k) {
+                            float v = float(reinterpret_cast<const BFloat16*>(r)[k]);
+                            if (std::isnan(v)) { indices[row] = k; break; }
+                        }
+                        continue;
+                    }
+                    alignas(16) float bv[8];
+                    alignas(16) int32_t bx[8];
+                    vst1q_f32(bv, b0); vst1q_f32(bv + 4, b1);
+                    vst1q_s32(bx, bi0); vst1q_s32(bx + 4, bi1);
+                    float best = bv[0];
+                    int64_t best_idx = bx[0];
+                    for (int lane = 1; lane < 8; ++lane) {
+                        if (IsMax ? (bv[lane] > best || (bv[lane] == best && bx[lane] < best_idx))
+                                  : (bv[lane] < best || (bv[lane] == best && bx[lane] < best_idx))) {
+                            best = bv[lane];
+                            best_idx = bx[lane];
+                        }
+                    }
+                    for (; j < d_size; ++j) {
+                        float v = float(reinterpret_cast<const BFloat16*>(r)[j]);
+                        if (std::isnan(v)) { best_idx = j; break; }
+                        if (IsMax ? (v > best) : (v < best)) { best = v; best_idx = j; }
+                    }
+                    indices[row] = best_idx;
+                }
+                return;
+            }
+#endif
+            constexpr int64_t kChunk = 256;
+            alignas(32) float buf[kChunk];
+            for (int64_t row = begin; row < end; ++row) {
+                const uint16_t* r = in16 + row * d_size;
+                float best = IsMax ? get_lowest<float>() : get_highest<float>();
+                int64_t best_idx = 0;
+                bool has_val = false;
+                for (int64_t off = 0; off < d_size; off += kChunk) {
+                    const int64_t len = std::min<int64_t>(kChunk, d_size - off);
+                    int64_t j = 0;
+                    if (is_bf16) {
+                        for (; j < len; ++j) {
+                            uint32_t bits = static_cast<uint32_t>(r[off + j]) << 16;
+                            std::memcpy(&buf[j], &bits, sizeof(float));
+                        }
+                    } else {
+#if defined(__aarch64__)
+                        for (; j + 8 <= len; j += 8) {
+                            const uint16x8_t raw = vld1q_u16(r + off + j);
+                            vst1q_f32(buf + j,     vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(raw))));
+                            vst1q_f32(buf + j + 4, vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(raw))));
+                        }
+#endif
+                        for (; j < len; ++j) {
+                            buf[j] = static_cast<float>(reinterpret_cast<const Half*>(r)[off + j]);
+                        }
+                    }
+                    const auto found = vec::row_extremum<IsMax>(buf, len);
+                    if (std::isnan(found.first)) {
+                        best_idx = off + found.second;
+                        break;
+                    }
+                    if (!has_val || (IsMax ? (found.first > best) : (found.first < best))) {
+                        best = found.first;
+                        best_idx = off + found.second;
+                        has_val = true;
+                    }
+                }
+                indices[row] = best_idx;
+            }
+        };
+        if (outer > 1) {
+            tensorplay::parallel::parallel_for(0, outer, row_grain, run_rows);
+        } else {
+            run_rows(0, outer);
+        }
+        return true;
+    }
     return false;
 }
 
@@ -10713,7 +10824,7 @@ Tensor argmax_kernel_impl(const Tensor& self, std::optional<int64_t> dim, bool k
     std::vector<int64_t> out_shape = compute_reduction_shape(self, {d}, keepdim);
     Tensor out = Tensor::empty(out_shape, DType::Int64, self.device());
     int64_t* out_data = out.data_ptr<int64_t>();
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__)
     if (inner == 1 && try_argmax_lastdim_real<true>(
             sc.data_ptr(), out_data, outer, d_size, sc.dtype())) {
         return out;
@@ -10859,7 +10970,7 @@ Tensor argmin_kernel_impl(const Tensor& self, std::optional<int64_t> dim, bool k
     std::vector<int64_t> out_shape = compute_reduction_shape(self, {d}, keepdim);
     Tensor out = Tensor::empty(out_shape, DType::Int64, self.device());
     int64_t* out_data = out.data_ptr<int64_t>();
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__)
     if (inner == 1 && try_argmax_lastdim_real<false>(
             sc.data_ptr(), out_data, outer, d_size, sc.dtype())) {
         return out;

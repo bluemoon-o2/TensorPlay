@@ -23,6 +23,10 @@
 #include <mkl.h>
 #endif
 
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
+
 namespace tensorplay {
 namespace parallel {
 
@@ -45,6 +49,8 @@ thread_local bool t_is_pool_thread_ = false;
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 inline void cpu_relax() { _mm_pause(); }
+#elif defined(__aarch64__)
+inline void cpu_relax() { asm volatile("isb" ::: "memory"); }
 #else
 inline void cpu_relax() { std::this_thread::yield(); }
 #endif
@@ -208,13 +214,24 @@ bool env_pins_thread_count() {
 // Team-size cap for OpenMP-backed GEMM kernels (oneDNN) on parts with two
 // CPU frequency tiers lives in parallel::internal (see hybrid_thread_cap).
 
-// Persistent pool of worker threads. The calling (master) thread participates
-// in the work itself, so the pool holds nthreads - 1 workers.
+// Persistent lock-free generation-counter pool of worker threads.
+// The calling (master) thread participates in task 0 directly, so the pool
+// holds nthreads - 1 workers.  Hot workers spin on `batch_epoch_` without
+// taking any mutex, allocating std::function closures, or issuing condvar
+// wakeups (sub-microsecond dispatch latency on macOS/Linux ARM64 & x86_64).
 class IntraopThreadPool {
  public:
   explicit IntraopThreadPool(int num_workers) {
+#if defined(__APPLE__)
+    // Promote the master (calling) thread alongside workers so SSH / CLI
+    // invocations are scheduled on Super/Performance cores instead of E-cores.
+    if (static_cast<size_t>(num_workers + 1) < std::thread::hardware_concurrency()) {
+      pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+#endif
+    threads_.reserve(static_cast<size_t>(num_workers));
     for (int i = 0; i < num_workers; ++i) {
-      threads_.emplace_back([this] { worker_loop(); });
+      threads_.emplace_back([this, i] { worker_loop(static_cast<size_t>(i)); });
     }
   }
 
@@ -223,10 +240,10 @@ class IntraopThreadPool {
 
   ~IntraopThreadPool() {
     {
-      std::unique_lock<std::mutex> lk(mutex_);
-      running_ = false;
-      condition_.notify_all();
+      std::lock_guard<std::mutex> lk(sleep_mutex_);
+      running_.store(false, std::memory_order_seq_cst);
     }
+    condition_.notify_all();
     for (auto& t : threads_) {
       t.join();
     }
@@ -234,100 +251,163 @@ class IntraopThreadPool {
 
   size_t size() const { return threads_.size(); }
 
-  template <typename MakeTask>
-  void run_batch(size_t first_id, size_t count, MakeTask&& make_task) {
-    if (count == 0) {
+  // Execute `fn(0)` on the calling thread and `fn(1..num_tasks-1)` across
+  // worker threads, waiting until all tasks complete before returning.
+  template <typename Fn>
+  void run_parallel(size_t num_tasks, Fn&& fn) {
+    if (num_tasks <= 1 || threads_.empty()) {
+      fn(0);
       return;
     }
-    {
-      std::unique_lock<std::mutex> lk(mutex_);
-      for (size_t i = 0; i < count; ++i) {
-        tasks_.push(make_task(first_id + i));
-      }
-      pending_.fetch_add(count, std::memory_order_release);
+    const size_t workers = std::min(num_tasks - 1, threads_.size());
+    while (dispatch_lock_.test_and_set(std::memory_order_acquire)) {
+      cpu_relax();
     }
-    condition_.notify_all();
-  }
+    struct UnlockGuard {
+      std::atomic_flag& flag;
+      ~UnlockGuard() { flag.clear(std::memory_order_release); }
+    } dispatch_guard{dispatch_lock_};
 
-  void run(std::function<void()> func) {
-    {
-      std::unique_lock<std::mutex> lk(mutex_);
-      tasks_.push(std::move(func));
-      pending_.fetch_add(1, std::memory_order_release);
+    using FnT = std::remove_reference_t<Fn>;
+    auto trampoline = +[](void* ctx, size_t task_id) {
+      (*static_cast<FnT*>(ctx))(task_id);
+    };
+    batch_fn_ = trampoline;
+    batch_ctx_ = static_cast<void*>(&fn);
+    batch_workers_ = workers;
+    batch_remaining_.store(workers, std::memory_order_relaxed);
+    master_state_.store(kActive, std::memory_order_relaxed);
+    master_notified_ = false;
+
+    // seq_cst pairs with worker `sleeping_.fetch_add(1, seq_cst)` so no
+    // sleeping worker can ever miss an epoch increment on ARM64.
+    batch_epoch_.fetch_add(1, std::memory_order_seq_cst);
+    if (sleeping_.load(std::memory_order_seq_cst) > 0) {
+      std::lock_guard<std::mutex> lk(sleep_mutex_);
+      condition_.notify_all();
     }
-    // Wake one worker after releasing the queue lock.  Spinning workers poll
-    // pending_ lock-free and only fall through to the condvar when idle for
-    // longer than the spin budget.
-    condition_.notify_one();
+
+    // Master participates directly as task 0 (and any overflow tasks if
+    // num_tasks > threads_.size() + 1).
+    fn(0);
+    for (size_t extra = workers + 1; extra < num_tasks; ++extra) {
+      fn(extra);
+    }
+
+    // Fast lock-free spin wait for sub-300us decode ops before condvar park.
+#if defined(__aarch64__)
+    const int kMasterSpins =
+        (threads_.size() + 1 >= std::thread::hardware_concurrency()) ? 2048 : 65536;
+#else
+    constexpr int kMasterSpins = 4096;
+#endif
+    for (int spin = 0;
+         spin < kMasterSpins &&
+         master_state_.load(std::memory_order_acquire) != kDone;
+         ++spin) {
+      cpu_relax();
+    }
+    if (master_state_.load(std::memory_order_acquire) != kDone) {
+      std::unique_lock<std::mutex> lk(done_mutex_);
+      int expected = kActive;
+      if (master_state_.compare_exchange_strong(
+              expected,
+              kSleeping,
+              std::memory_order_acq_rel,
+              std::memory_order_acquire)) {
+        done_cv_.wait(lk, [this] { return master_notified_; });
+      }
+    }
   }
 
  private:
-  // Steals one queued task if any is visibly pending.  Returns false both
-  // when the queue looks empty and when a peer stole it between our load and
-  // the locked pop; callers simply retry or fall asleep.
-  bool try_pop(std::function<void()>& out) {
-    if (pending_.load(std::memory_order_acquire) == 0) {
-      return false;
-    }
-    std::unique_lock<std::mutex> lk(mutex_);
-    if (tasks_.empty()) {
-      return false;
-    }
-    out = std::move(tasks_.front());
-    tasks_.pop();
-    pending_.fetch_sub(1, std::memory_order_relaxed);
-    return true;
-  }
+  static constexpr int kActive = 0;
+  static constexpr int kSleeping = 1;
+  static constexpr int kDone = 2;
 
-  void worker_loop() {
+  void worker_loop(size_t worker_id) {
     t_is_pool_thread_ = true;
-    // Tiered idle wait.  A pure condvar park costs a futex wakeup (tens of us)
-    // per op burst; an unbounded busy-wait makes idle workers steal physical
-    // cores from tasks that are still computing (fatal once #tasks exceeds
-    // #physical cores).  So: a few microseconds of tight polling to catch
-    // immediate follow-on work, a short yield phase to stay responsive
-    // without burning a core, then park.
-    constexpr size_t kPauseSpins = 128; // ~0.5-2us of _mm_pause polling
-    constexpr size_t kYieldSpins = 96;  // sched_yield decay before parking
-    size_t spins = 0;
+    const bool full_machine =
+        (threads_.size() + 1 >= std::thread::hardware_concurrency());
+#if defined(__APPLE__)
+    pthread_set_qos_class_self_np(
+        full_machine ? QOS_CLASS_USER_INITIATED : QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+#if defined(__aarch64__)
+    const size_t kPauseSpins = full_machine ? 2048 : 65536;
+#else
+    (void)full_machine;
+    constexpr size_t kPauseSpins = 2048;  // ~10-20us of _mm_pause polling
+#endif
+    constexpr size_t kYieldSpins = 64;
+    uint64_t my_epoch = 0;
+
     while (true) {
-      std::function<void()> task;
-      bool got = false;
-      while (spins < kPauseSpins) {
-        if (!running_.load(std::memory_order_acquire)) break;
-        if (try_pop(task)) { got = true; break; }
-        cpu_relax();
-        ++spins;
-      }
-      while (!got && spins < kPauseSpins + kYieldSpins) {
-        if (!running_.load(std::memory_order_acquire)) break;
-        if (try_pop(task)) { got = true; break; }
-        std::this_thread::yield();
-        ++spins;
-      }
-      if (!got) {
-        std::unique_lock<std::mutex> lk(mutex_);
-        condition_.wait(lk, [this] { return !running_ || !tasks_.empty(); });
-        if (!running_ && tasks_.empty()) {
-          return;
+      uint64_t cur = batch_epoch_.load(std::memory_order_acquire);
+      if (cur == my_epoch) {
+        size_t spins = 0;
+        while (spins < kPauseSpins) {
+          cur = batch_epoch_.load(std::memory_order_acquire);
+          if (cur != my_epoch || !running_.load(std::memory_order_acquire)) break;
+          cpu_relax();
+          ++spins;
         }
-        task = std::move(tasks_.front());
-        tasks_.pop();
-        pending_.fetch_sub(1, std::memory_order_relaxed);
+        while (cur == my_epoch && spins < kPauseSpins + kYieldSpins) {
+          if (!running_.load(std::memory_order_acquire)) break;
+          std::this_thread::yield();
+          cur = batch_epoch_.load(std::memory_order_acquire);
+          ++spins;
+        }
+        if (cur == my_epoch) {
+          sleeping_.fetch_add(1, std::memory_order_seq_cst);
+          std::unique_lock<std::mutex> lk(sleep_mutex_);
+          condition_.wait(lk, [this, my_epoch] {
+            return !running_.load(std::memory_order_acquire) ||
+                   batch_epoch_.load(std::memory_order_acquire) != my_epoch;
+          });
+          lk.unlock();
+          sleeping_.fetch_sub(1, std::memory_order_seq_cst);
+          cur = batch_epoch_.load(std::memory_order_acquire);
+          if (cur == my_epoch && !running_.load(std::memory_order_acquire)) {
+            return;
+          }
+        }
       }
-      spins = 0;
-      task();
+      if (cur == my_epoch) {
+        if (!running_.load(std::memory_order_acquire)) return;
+        continue;
+      }
+      my_epoch = cur;
+      if (worker_id < batch_workers_) {
+        batch_fn_(batch_ctx_, worker_id + 1);
+        if (batch_remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          if (master_state_.exchange(kDone, std::memory_order_acq_rel) == kSleeping) {
+            std::lock_guard<std::mutex> lk(done_mutex_);
+            master_notified_ = true;
+            done_cv_.notify_one();
+          }
+        }
+      }
     }
   }
 
-  std::queue<std::function<void()>> tasks_;
   std::vector<std::thread> threads_;
-  mutable std::mutex mutex_;
+  std::atomic_flag dispatch_lock_ = ATOMIC_FLAG_INIT;
+  std::mutex sleep_mutex_;
   std::condition_variable condition_;
+  std::mutex done_mutex_;
+  std::condition_variable done_cv_;
+  bool master_notified_{false};
+
+  void (*batch_fn_)(void*, size_t){nullptr};
+  void* batch_ctx_{nullptr};
+  size_t batch_workers_{0};
+
+  alignas(64) std::atomic<uint64_t> batch_epoch_{0};
+  alignas(64) std::atomic<size_t> batch_remaining_{0};
+  alignas(64) std::atomic<int> master_state_{kDone};
+  alignas(64) std::atomic<int> sleeping_{0};
   std::atomic<bool> running_{true};
-  // Queue length snapshot for lock-free polling by spinning workers; own cache
-  // line so producer mutex/queue traffic doesn't invalidate the polled line.
-  alignas(64) std::atomic<size_t> pending_{0};
 };
 
 int _num_pool_threads(int nthreads) {
@@ -678,31 +758,10 @@ void invoke_parallel_impl(
   int64_t chunk_size = std::max(grain_size, (numiter + num_threads - 1) / num_threads);
   const size_t num_tasks = static_cast<size_t>((numiter + chunk_size - 1) / chunk_size);
 
-  // Three-state completion handshake so the calling thread can return on the
-  // lock-free spin path without destroying `state` while the final worker is
-  // still locking `state.mutex` or notifying `state.cv`:
-  //   kActive   (0): caller has not committed to sleeping on `cv`.
-  //   kSleeping (1): caller holds/waits on `mutex` until `notified == true`.
-  //   kDone     (2): final worker has finished all tasks and transitioned state.
-  // Once `waiter_state.exchange(kDone)` returns `kActive`, the final worker
-  // never accesses `state` again.  If it returns `kSleeping`, the caller
-  // cannot exit `cv.wait` until the worker sets `notified`, calls
-  // `cv.notify_one()`, and releases `mutex`.
-  constexpr int kActive = 0;
-  constexpr int kSleeping = 1;
-  constexpr int kDone = 2;
+  std::atomic_flag err_flag = ATOMIC_FLAG_INIT;
+  std::exception_ptr eptr;
 
-  struct State {
-    std::atomic_flag err_flag = ATOMIC_FLAG_INIT;
-    std::exception_ptr eptr;
-    std::mutex mutex;
-    std::atomic<size_t> remaining{0};
-    std::atomic<int> waiter_state{kActive};
-    bool notified{false};
-    std::condition_variable cv;
-  } state;
-
-  auto run_task = [&state, &f, begin, chunk_size, end](size_t task_id) {
+  auto run_task = [&](size_t task_id) {
     int64_t local_begin = begin + static_cast<int64_t>(task_id) * chunk_size;
     if (local_begin < end) {
       int64_t local_end = std::min(end, chunk_size + local_begin);
@@ -710,48 +769,16 @@ void invoke_parallel_impl(
         ParallelRegionGuard guard(static_cast<int>(task_id));
         f(local_begin, local_end);
       } catch (...) {
-        if (!state.err_flag.test_and_set()) {
-          state.eptr = std::current_exception();
+        if (!err_flag.test_and_set()) {
+          eptr = std::current_exception();
         }
-      }
-    }
-    if (state.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-      if (state.waiter_state.exchange(kDone, std::memory_order_acq_rel) == kSleeping) {
-        std::lock_guard<std::mutex> lk(state.mutex);
-        state.notified = true;
-        state.cv.notify_one();
       }
     }
   };
 
-  state.remaining.store(num_tasks, std::memory_order_relaxed);
-  if (num_tasks > 1) {
-    get_intraop_pool().run_batch(1, num_tasks - 1, [&run_task](size_t id) {
-      return [&run_task, id]() { run_task(id); };
-    });
-  }
-  // Run the first task on the calling thread directly.
-  run_task(0);
-
-  // Brief spin before parking on the condvar for fast sub-10us regions.
-  for (int spin = 0;
-       spin < 128 && state.waiter_state.load(std::memory_order_acquire) != kDone;
-       ++spin) {
-    cpu_relax();
-  }
-  if (state.waiter_state.load(std::memory_order_acquire) != kDone) {
-    std::unique_lock<std::mutex> lk(state.mutex);
-    int expected = kActive;
-    if (state.waiter_state.compare_exchange_strong(
-            expected,
-            kSleeping,
-            std::memory_order_acq_rel,
-            std::memory_order_acquire)) {
-      state.cv.wait(lk, [&state] { return state.notified; });
-    }
-  }
-  if (state.eptr) {
-    std::rethrow_exception(state.eptr);
+  get_intraop_pool().run_parallel(num_tasks, run_task);
+  if (eptr) {
+    std::rethrow_exception(eptr);
   }
 }
 
@@ -773,8 +800,13 @@ void invoke_parallel_balanced_impl(
     // every step a walk takes, so a range never splits a step that a
     // neighbouring range began.
     const int64_t draws = num_threads * 16;
-    const int64_t chunk =
-        std::max<int64_t>(64, ((numiter + draws - 1) / draws + 63) & ~int64_t(63));
+    const int64_t min_chunk = (numiter < num_threads * 64)
+        ? std::max<int64_t>(1, grain_size)
+        : int64_t(64);
+    const int64_t raw_chunk = (numiter + draws - 1) / draws;
+    const int64_t chunk = (min_chunk >= 64)
+        ? std::max<int64_t>(64, (raw_chunk + 63) & ~int64_t(63))
+        : std::max<int64_t>(min_chunk, raw_chunk);
     std::atomic<int64_t> drawn{0};
     std::atomic<bool> failed{false};
     std::atomic_flag err_flag = ATOMIC_FLAG_INIT;
@@ -815,9 +847,51 @@ void invoke_parallel_balanced_impl(
   }
 #endif
 
-  // Without the team there is nothing to balance across, and the split below
-  // hands the walk to the threads it has.
-  invoke_parallel_impl(begin, end, grain_size, f);
+  // Dynamic atomic work-stealing over the lock-free IntraopThreadPool so
+  // heterogeneous Apple Silicon (Super/Performance/Efficiency) & hybrid cores
+  // stay balanced even when OpenMP is inactive.
+  if (in_parallel_region_ || num_threads <= 1 || numiter <= grain_size) {
+    ParallelRegionGuard guard(0);
+    f(begin, end);
+    return;
+  }
+  const int64_t draws = num_threads * 16;
+  const int64_t raw_chunk = (numiter + draws - 1) / draws;
+  const int64_t chunk = (grain_size > 0 && grain_size < 64)
+      ? std::max<int64_t>(grain_size, raw_chunk)
+      : ((numiter < num_threads * 64)
+             ? std::max<int64_t>(std::max<int64_t>(1, grain_size), raw_chunk)
+             : std::max<int64_t>(64, (raw_chunk + 63) & ~int64_t(63)));
+  const size_t team = static_cast<size_t>(
+      std::min<int64_t>(num_threads, (numiter + chunk - 1) / chunk));
+
+  std::atomic<int64_t> drawn{0};
+  std::atomic<bool> failed{false};
+  std::atomic_flag err_flag = ATOMIC_FLAG_INIT;
+  std::exception_ptr eptr;
+
+  get_intraop_pool().run_parallel(team, [&](size_t tid) {
+    ParallelRegionGuard guard(static_cast<int>(tid));
+    for (;;) {
+      if (failed.load(std::memory_order_relaxed)) break;
+      const int64_t index = drawn.fetch_add(1, std::memory_order_relaxed);
+      const int64_t local_begin = begin + index * chunk;
+      if (local_begin >= end) break;
+      const int64_t local_end = std::min(end, local_begin + chunk);
+      try {
+        f(local_begin, local_end);
+      } catch (...) {
+        if (!err_flag.test_and_set()) {
+          eptr = std::current_exception();
+        }
+        failed.store(true, std::memory_order_relaxed);
+        break;
+      }
+    }
+  });
+  if (eptr) {
+    std::rethrow_exception(eptr);
+  }
 }
 
 } // namespace internal

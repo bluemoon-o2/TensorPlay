@@ -1153,11 +1153,18 @@ Tensor int4_mm(const Tensor& input,const Tensor& weight,int64_t group,const Tens
     const int64_t m=input.size(0),n=weight.size(0),k=input.size(1);
     TP_CHECK(weight.size(1)==k/2 && k%2==0 && n%16==0, "Int4 packed weight dimensions do not match the input");
     TP_CHECK((group==32 || group==64 || group==128 || group==256) && k%group==0, "Int4 group size must divide the feature count and be thirty two, sixty four, one hundred twenty eight or two hundred fifty six");
-    TP_CHECK(parameters.dim()==3 && parameters.size(0)==k/group && parameters.size(1)==n && parameters.size(2)==2 && parameters.dtype()==input.dtype() && parameters.device()==input.device(),
+    const bool is_packed_params =
+#if defined(__aarch64__)
+        parameters.dim()==4 && parameters.size(0)==n/16 && parameters.size(1)==k/group && parameters.size(2)==16 && parameters.size(3)==2;
+#else
+        false;
+#endif
+    TP_CHECK(((parameters.dim()==3 && parameters.size(0)==k/group && parameters.size(1)==n && parameters.size(2)==2) || is_packed_params) && parameters.dtype()==input.dtype() && parameters.device()==input.device(),
         "Int4 parameters must contain scale and zero per feature group and output channel");
-    const Tensor params=parameters.contiguous();
+    const Tensor params_holder = parameters.is_contiguous() ? Tensor() : parameters.contiguous();
+    const Tensor& params = parameters.is_contiguous() ? parameters : params_holder;
     Tensor y=Tensor::empty({m,n},input.dtype(),input.device());
-    cpu::quantized_int4_mm_stub(DeviceType::CPU,input.data_ptr(),weight.data_ptr<uint8_t>(),params.data_ptr(),y.data_ptr(),input.dtype(),m,n,k,group);
+    cpu::quantized_int4_mm_stub(DeviceType::CPU,input.data_ptr(),weight.data_ptr<uint8_t>(),params.data_ptr(),y.data_ptr(),input.dtype(),m,n,k,is_packed_params ? -group : group);
     return y;
 }
 

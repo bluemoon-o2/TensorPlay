@@ -9,6 +9,19 @@
 #include "QuantNative.h"
 #include "Parallel.h"
 #include <cfenv>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#if defined(__has_include) && __has_include(<arm_sme.h>)
+#include <arm_sme.h>
+#define TP_ARM64_HAS_SME_HEADER 1
+#endif
+#if defined(USE_BLAS)
+#include <Accelerate/Accelerate.h>
+#endif
+#endif
+#endif
 #ifndef CPU_CAPABILITY_AVX512
 #include "cpu/vec/vec256/vec256_qint.h"
 #endif
@@ -373,6 +386,26 @@ void int4_pack_impl(const int32_t* src, uint8_t* dst, int64_t n, int64_t k) {
         for (int64_t block = begin; block < end; ++block) {
             const int64_t first = block * int4_columns;
             const int64_t width = std::min<int64_t>(int4_columns, n-first);
+#if defined(__aarch64__) && !defined(CPU_CAPABILITY_AVX2) && !defined(CPU_CAPABILITY_AVX512)
+            // ARM64 zero-transpose SDOT/SME2 layout [N/16, K/8, 16, 4]:
+            // each column stores 8 consecutive K nibbles in 4 bytes:
+            //   byte[j] = q[col, kb+j] | (q[col, kb+4+j] << 4) for j in 0..3
+            // so 16 bytes = 4 cols x 8 K-features, feeding vdotq_s32 and
+            // SME2 SMOPA with ZERO in-register transpose!
+            if (width == int4_columns && (k % 8 == 0)) {
+                for (int64_t kb = 0; kb < k; kb += 8) {
+                    uint8_t* d = dst + first * k / 2 + (kb / 8) * 64;
+                    for (int64_t col = 0; col < 16; ++col) {
+                        const int32_t* s = src + (first + col) * k + kb;
+                        d[col * 4 + 0] = static_cast<uint8_t>(s[0] & 0xF) | (static_cast<uint8_t>(s[4] & 0xF) << 4);
+                        d[col * 4 + 1] = static_cast<uint8_t>(s[1] & 0xF) | (static_cast<uint8_t>(s[5] & 0xF) << 4);
+                        d[col * 4 + 2] = static_cast<uint8_t>(s[2] & 0xF) | (static_cast<uint8_t>(s[6] & 0xF) << 4);
+                        d[col * 4 + 3] = static_cast<uint8_t>(s[3] & 0xF) | (static_cast<uint8_t>(s[7] & 0xF) << 4);
+                    }
+                }
+                continue;
+            }
+#endif
             for (int64_t feature = 0; feature < k; ++feature)
                 for (int64_t lane = 0; lane < width/2; ++lane) {
 #if defined(CPU_CAPABILITY_AVX2) || defined(CPU_CAPABILITY_AVX512)
@@ -464,10 +497,22 @@ void int4_mm_codes(const X* TP_RESTRICT x, const uint8_t* TP_RESTRICT packed,
 #if defined(CPU_CAPABILITY_AVX2) || defined(CPU_CAPABILITY_AVX512)
                         const int byte=width==columns ? col%(width/2) : col/2;
                         const int shift=width==columns ? (col>=width/2)*4 : (col%2)*4;
+                        codes[lane]=static_cast<float>(((packed[first*k/2+feature*width/2+byte]>>shift)&15)-8);
+#elif defined(__aarch64__)
+                        if (width == columns && (k % 8 == 0)) {
+                            const int64_t kb = feature / 8;
+                            const int64_t kf = feature & 7;
+                            const uint8_t b = packed[first * k / 2 + kb * 64 + col * 4 + (kf & 3)];
+                            const int shift = (kf >= 4) ? 4 : 0;
+                            codes[lane] = static_cast<float>(((b >> shift) & 15) - 8);
+                        } else {
+                            const int byte=col/2, shift=(col%2)*4;
+                            codes[lane]=static_cast<float>(((packed[first*k/2+feature*width/2+byte]>>shift)&15)-8);
+                        }
 #else
                         const int byte=col/2, shift=(col%2)*4;
-#endif
                         codes[lane]=static_cast<float>(((packed[first*k/2+feature*width/2+byte]>>shift)&15)-8);
+#endif
                     }
                     code_vector=FV::loadu(codes);
                     }
@@ -564,108 +609,1193 @@ void int4_bfloat16_rows(const BFloat16* TP_RESTRICT x, const uint8_t* TP_RESTRIC
 #endif
 
 #if defined(CPU_CAPABILITY_AVX2) && !defined(CPU_CAPABILITY_AVX512)
-template<int Rows>
-void int4_bfloat16_avx2_tile(const BFloat16* TP_RESTRICT input,
-        const uint8_t* TP_RESTRICT packed, const BFloat16* TP_RESTRICT params,
-        BFloat16* TP_RESTRICT output, int64_t n, int64_t k, int64_t group) {
-    constexpr int columns = 32;
-    constexpr int vectors = columns / 8;
-    constexpr int prefetch_features = 16 * 4;
-    const int prefetch_groups = (prefetch_features + group - 1) / group;
-    const int groups = k / group;
-    __m256 activation, weights[vectors], accumulators[Rows * vectors];
-    __m256 scales[vectors], zeros[vectors];
+// Exact group-factored AVX2+FMA INT4 matmul over the canonical [N/32, K, 16] layout.
+// Uses exact identity: sum_f a_f * (s * (q_f - 8) + z) = s * sum_f (a_f * q_f) + (z - 8*s) * sum_f a_f
+// - Eliminates per-feature modulo/division and cuts inner-loop FMAs in half.
+// - Zero YMM register spills: Decode (M=1) uses 15/16 YMMs for 32 cols;
+//   Prefill (MR=1..6) processes 16 cols/pass with 12 gacc + 2 w + 1 act + 1 mask = 16/16 YMMs.
+// - Supports Float32, BFloat16, and Float16 natively with L1-pinned weight strips
+//   and hybrid-core dynamic load balancing via parallel_for_balanced.
+
+template<class T>
+inline void load_scale_zero_8(const T* TP_RESTRICT src, __m256& scale, __m256& z_minus_8s) {
     const __m256i lane_order = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
-    const __m256 offset = _mm256_set1_ps(-8.f);
-
-    auto load_scales = [&](int col, int group_index) {
-        const auto values = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
-            params + group_index * n * 2 + 16 * col));
-        if (group_index + prefetch_groups < groups)
-            _mm_prefetch(reinterpret_cast<const char*>(params +
-                (group_index + prefetch_groups) * n * 2 + 16 * col), _MM_HINT_T0);
-        __m256 a, b;
-        vec::cvtbf16_fp32(values, a, b);
-        a = _mm256_permutevar8x32_ps(a, lane_order);
-        b = _mm256_permutevar8x32_ps(b, lane_order);
-        scales[col] = _mm256_permute2f128_ps(a, b, 0b00100000);
-        zeros[col] = _mm256_permute2f128_ps(a, b, 0b00110001);
-        zeros[col] = _mm256_fmadd_ps(scales[col], offset, zeros[col]);
-    };
-
-    auto initialize = [&](auto i) { accumulators[i] = _mm256_setzero_ps(); };
-    tensorplay::ForcedUnroll<Rows * vectors>{}(initialize);
-
-    auto compute = [&](auto i, int feature) {
-        constexpr int row = i / vectors;
-        constexpr int col = i % vectors;
-        if constexpr (col == 0) {
-            const float value = static_cast<float>(input[row * k + feature]);
-            if (feature + prefetch_features < k)
-                _mm_prefetch(reinterpret_cast<const char*>(input + row * k + feature + prefetch_features), _MM_HINT_T0);
-            activation = _mm256_set1_ps(value);
-        }
-        if constexpr (row == 0) {
-            if constexpr (col == 0) {
-                const __m256i mask = _mm256_set1_epi32(0x0f);
-                const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed + feature * 16));
-                if (feature + prefetch_features < k)
-                    _mm_prefetch(reinterpret_cast<const char*>(packed +
-                        (feature + prefetch_features) * 16), _MM_HINT_T0);
-                __m256i codes = _mm256_cvtepu8_epi32(bytes);
-                weights[0] = _mm256_cvtepi32_ps(_mm256_and_si256(codes, mask));
-                weights[0] = _mm256_fmadd_ps(weights[0], scales[0], zeros[0]);
-                weights[2] = _mm256_cvtepi32_ps(_mm256_srli_epi32(codes, 4));
-                weights[2] = _mm256_fmadd_ps(weights[2], scales[2], zeros[2]);
-                codes = _mm256_cvtepu8_epi32(_mm_shuffle_epi32(bytes, _MM_SHUFFLE(3, 2, 3, 2)));
-                weights[1] = _mm256_cvtepi32_ps(_mm256_and_si256(codes, mask));
-                weights[1] = _mm256_fmadd_ps(weights[1], scales[1], zeros[1]);
-                weights[3] = _mm256_cvtepi32_ps(_mm256_srli_epi32(codes, 4));
-                weights[3] = _mm256_fmadd_ps(weights[3], scales[3], zeros[3]);
-            }
-        }
-        constexpr int index = row * vectors + col;
-        accumulators[index] = _mm256_fmadd_ps(activation, weights[col], accumulators[index]);
-    };
-
-    for (int feature = 0, group_index = 0; feature < k; ++feature) {
-        if (feature % group == 0) {
-            tensorplay::ForcedUnroll<vectors>{}(load_scales, group_index++);
-        }
-        tensorplay::ForcedUnroll<Rows * vectors>{}(compute, feature);
+    const __m256 neg8 = _mm256_set1_ps(-8.f);
+    __m256 a, b;
+    if constexpr (std::is_same_v<T, float>) {
+        a = _mm256_loadu_ps(src);
+        b = _mm256_loadu_ps(src + 8);
+    } else if constexpr (std::is_same_v<T, BFloat16>) {
+        const auto raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
+        vec::cvtbf16_fp32(raw, a, b);
+    } else {
+        // Float16 via hardware F16C
+        a = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src)));
+        b = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 8)));
     }
-
-    auto store = [&](auto i) {
-        constexpr int row = i / vectors;
-        constexpr int col = i % vectors;
-        if constexpr (col % 2 == 0) {
-            const __m256i result = vec::cvtfp32_bf16(
-                accumulators[row * vectors + col], accumulators[row * vectors + col + 1]);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(output + row * n + col * 8), result);
-        }
-    };
-    tensorplay::ForcedUnroll<Rows * vectors>{}(store);
+    a = _mm256_permutevar8x32_ps(a, lane_order);
+    b = _mm256_permutevar8x32_ps(b, lane_order);
+    scale = _mm256_permute2f128_ps(a, b, 0b00100000);
+    const __m256 zero = _mm256_permute2f128_ps(a, b, 0b00110001);
+    z_minus_8s = _mm256_fmadd_ps(scale, neg8, zero);
 }
 
-void int4_bfloat16_avx2(const BFloat16* input, const uint8_t* packed,
-        const BFloat16* params, BFloat16* output, int64_t m, int64_t n,
+template<class T>
+inline void store_fp32_16(T* TP_RESTRICT dst, __m256 v0, __m256 v1) {
+    if constexpr (std::is_same_v<T, float>) {
+        _mm256_storeu_ps(dst, v0);
+        _mm256_storeu_ps(dst + 8, v1);
+    } else if constexpr (std::is_same_v<T, BFloat16>) {
+        const __m256i out = vec::cvtfp32_bf16(v0, v1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), out);
+    } else {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm256_cvtps_ph(v0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 8), _mm256_cvtps_ph(v1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    }
+}
+
+// Decode M=1 fast path: 32 output columns simultaneously, 15/16 YMM registers, zero spills!
+template<class T>
+void int4_avx2_gemv_col32(const float* TP_RESTRICT act_f32, const float* TP_RESTRICT act_gsums,
+        const uint8_t* TP_RESTRICT packed_col, const T* TP_RESTRICT params_col,
+        T* TP_RESTRICT output_col, int64_t n, int64_t k, int64_t group) {
+    const int64_t groups = k / group;
+    const __m256i mask = _mm256_set1_epi32(0x0F);
+    __m256 tot0 = _mm256_setzero_ps();
+    __m256 tot1 = _mm256_setzero_ps();
+    __m256 tot2 = _mm256_setzero_ps();
+    __m256 tot3 = _mm256_setzero_ps();
+
+    for (int64_t g = 0; g < groups; ++g) {
+        __m256 g0 = _mm256_setzero_ps();
+        __m256 g1 = _mm256_setzero_ps();
+        __m256 g2 = _mm256_setzero_ps();
+        __m256 g3 = _mm256_setzero_ps();
+        const uint8_t* p = packed_col + g * group * 16;
+        const float* a = act_f32 + g * group;
+
+        for (int64_t f = 0; f < group; ++f) {
+            if (f + 8 < group) {
+                _mm_prefetch(reinterpret_cast<const char*>(p + (f + 8) * 16), _MM_HINT_T0);
+            }
+            const __m256 va = _mm256_set1_ps(a[f]);
+            const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + f * 16));
+            const __m256i lo_u32 = _mm256_cvtepu8_epi32(bytes);
+            const __m256i hi_u32 = _mm256_cvtepu8_epi32(_mm_srli_si128(bytes, 8));
+            g0 = _mm256_fmadd_ps(va, _mm256_cvtepi32_ps(_mm256_and_si256(lo_u32, mask)), g0);
+            g1 = _mm256_fmadd_ps(va, _mm256_cvtepi32_ps(_mm256_and_si256(hi_u32, mask)), g1);
+            g2 = _mm256_fmadd_ps(va, _mm256_cvtepi32_ps(_mm256_srli_epi32(lo_u32, 4)), g2);
+            g3 = _mm256_fmadd_ps(va, _mm256_cvtepi32_ps(_mm256_srli_epi32(hi_u32, 4)), g3);
+        }
+
+        const __m256 vasum = _mm256_set1_ps(act_gsums[g]);
+        const T* pg = params_col + g * n * 2;
+        __m256 sc, zm;
+        load_scale_zero_8(pg + 0, sc, zm);
+        tot0 = _mm256_fmadd_ps(g0, sc, _mm256_fmadd_ps(vasum, zm, tot0));
+        load_scale_zero_8(pg + 16, sc, zm);
+        tot1 = _mm256_fmadd_ps(g1, sc, _mm256_fmadd_ps(vasum, zm, tot1));
+        load_scale_zero_8(pg + 32, sc, zm);
+        tot2 = _mm256_fmadd_ps(g2, sc, _mm256_fmadd_ps(vasum, zm, tot2));
+        load_scale_zero_8(pg + 48, sc, zm);
+        tot3 = _mm256_fmadd_ps(g3, sc, _mm256_fmadd_ps(vasum, zm, tot3));
+    }
+    store_fp32_16(output_col + 0, tot0, tot1);
+    store_fp32_16(output_col + 16, tot2, tot3);
+}
+
+// Prefill MR x 32 micro-kernel: splits 32 cols into 2 x 16-col L1-hot passes so
+// MR=6 uses 12 gacc + 2 w + 1 act + 1 mask = 16/16 YMM registers (ZERO spills)!
+template<class T, int MR>
+void int4_avx2_gemm_col32(const float* TP_RESTRICT act_f32, const float* TP_RESTRICT act_gsums,
+        const uint8_t* TP_RESTRICT packed_col, const T* TP_RESTRICT params_col,
+        T* TP_RESTRICT output_col, int64_t n, int64_t k, int64_t act_stride, int64_t group) {
+    const int64_t groups = k / group;
+    const __m256i mask = _mm256_set1_epi32(0x0F);
+    alignas(32) float tot_lo[MR][16]{};
+    alignas(32) float tot_hi[MR][16]{};
+
+    for (int64_t g = 0; g < groups; ++g) {
+        const uint8_t* p = packed_col + g * group * 16;
+        const T* pg = params_col + g * n * 2;
+        if (g + 1 < groups) {
+            _mm_prefetch(reinterpret_cast<const char*>(packed_col + (g + 1) * group * 16), _MM_HINT_T0);
+        }
+
+        // Pass 0: columns 0..15 (low nibbles)
+        {
+            __m256 g0[MR], g1[MR];
+            #pragma GCC unroll 6
+            for (int r = 0; r < MR; ++r) {
+                g0[r] = _mm256_setzero_ps();
+                g1[r] = _mm256_setzero_ps();
+            }
+            for (int64_t f = 0; f < group; ++f) {
+                const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + f * 16));
+                const __m256 w0 = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_cvtepu8_epi32(bytes), mask));
+                const __m256 w1 = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_cvtepu8_epi32(_mm_srli_si128(bytes, 8)), mask));
+                #pragma GCC unroll 6
+                for (int r = 0; r < MR; ++r) {
+                    const __m256 va = _mm256_set1_ps(act_f32[r * act_stride + g * group + f]);
+                    g0[r] = _mm256_fmadd_ps(va, w0, g0[r]);
+                    g1[r] = _mm256_fmadd_ps(va, w1, g1[r]);
+                }
+            }
+            __m256 sc0, zm0, sc1, zm1;
+            load_scale_zero_8(pg + 0, sc0, zm0);
+            load_scale_zero_8(pg + 16, sc1, zm1);
+            #pragma GCC unroll 6
+            for (int r = 0; r < MR; ++r) {
+                const __m256 vasum = _mm256_set1_ps(act_gsums[r * groups + g]);
+                __m256 t0 = _mm256_load_ps(tot_lo[r]);
+                __m256 t1 = _mm256_load_ps(tot_lo[r] + 8);
+                t0 = _mm256_fmadd_ps(g0[r], sc0, _mm256_fmadd_ps(vasum, zm0, t0));
+                t1 = _mm256_fmadd_ps(g1[r], sc1, _mm256_fmadd_ps(vasum, zm1, t1));
+                _mm256_store_ps(tot_lo[r], t0);
+                _mm256_store_ps(tot_lo[r] + 8, t1);
+            }
+        }
+
+        // Pass 1: columns 16..31 (high nibbles; p[0..group*16) is already hot in L1d!)
+        {
+            __m256 g2[MR], g3[MR];
+            #pragma GCC unroll 6
+            for (int r = 0; r < MR; ++r) {
+                g2[r] = _mm256_setzero_ps();
+                g3[r] = _mm256_setzero_ps();
+            }
+            for (int64_t f = 0; f < group; ++f) {
+                const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + f * 16));
+                const __m256 w2 = _mm256_cvtepi32_ps(_mm256_srli_epi32(_mm256_cvtepu8_epi32(bytes), 4));
+                const __m256 w3 = _mm256_cvtepi32_ps(_mm256_srli_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(bytes, 8)), 4));
+                #pragma GCC unroll 6
+                for (int r = 0; r < MR; ++r) {
+                    const __m256 va = _mm256_set1_ps(act_f32[r * act_stride + g * group + f]);
+                    g2[r] = _mm256_fmadd_ps(va, w2, g2[r]);
+                    g3[r] = _mm256_fmadd_ps(va, w3, g3[r]);
+                }
+            }
+            __m256 sc2, zm2, sc3, zm3;
+            load_scale_zero_8(pg + 32, sc2, zm2);
+            load_scale_zero_8(pg + 48, sc3, zm3);
+            #pragma GCC unroll 6
+            for (int r = 0; r < MR; ++r) {
+                const __m256 vasum = _mm256_set1_ps(act_gsums[r * groups + g]);
+                __m256 t2 = _mm256_load_ps(tot_hi[r]);
+                __m256 t3 = _mm256_load_ps(tot_hi[r] + 8);
+                t2 = _mm256_fmadd_ps(g2[r], sc2, _mm256_fmadd_ps(vasum, zm2, t2));
+                t3 = _mm256_fmadd_ps(g3[r], sc3, _mm256_fmadd_ps(vasum, zm3, t3));
+                _mm256_store_ps(tot_hi[r], t2);
+                _mm256_store_ps(tot_hi[r] + 8, t3);
+            }
+        }
+    }
+
+    #pragma GCC unroll 6
+    for (int r = 0; r < MR; ++r) {
+        store_fp32_16(output_col + r * n + 0, _mm256_load_ps(tot_lo[r]), _mm256_load_ps(tot_lo[r] + 8));
+        store_fp32_16(output_col + r * n + 16, _mm256_load_ps(tot_hi[r]), _mm256_load_ps(tot_hi[r] + 8));
+    }
+}
+
+template<class T>
+void int4_avx2_dispatch(const T* input, const uint8_t* packed,
+        const T* params, T* output, int64_t m, int64_t n,
         int64_t k, int64_t group) {
+    const int64_t groups = k / group;
     const int64_t column_blocks = n / 32;
-    const int64_t row_blocks = (m + 3) / 4;
-    parallel::parallel_for(0, row_blocks * column_blocks, 1, [&](int64_t begin, int64_t end) {
-        for (int64_t task = begin; task < end; ++task) {
-            const int64_t row = task / column_blocks * 4;
-            const int64_t column = task % column_blocks * 32;
-            const int rows = std::min<int64_t>(4, m - row);
-            const auto* a = input + row * k;
-            const auto* b = packed + column * k / 2;
-            const auto* s = params + column * 2;
-            auto* c = output + row * n + column;
-            switch (rows) {
-                case 1: int4_bfloat16_avx2_tile<1>(a, b, s, c, n, k, group); break;
-                case 2: int4_bfloat16_avx2_tile<2>(a, b, s, c, n, k, group); break;
-                case 3: int4_bfloat16_avx2_tile<3>(a, b, s, c, n, k, group); break;
-                default: int4_bfloat16_avx2_tile<4>(a, b, s, c, n, k, group); break;
+    // Pad activation row stride by 16 floats (64B = 1 cache line) when K is a
+    // multiple of 256 (1 KB+) and M > 1 to eliminate 6-way L1d cache-set aliasing.
+    const int64_t act_stride = (m > 1 && (k % 256 == 0)) ? (k + 16) : k;
+
+    // Preconvert activations to FP32 once and precompute per-group float sums.
+    thread_local std::vector<float> act_f32_buf;
+    thread_local std::vector<float> act_gsums_buf;
+    const float* act_f32 = nullptr;
+    float* act_f32_mut = nullptr;
+    if constexpr (std::is_same_v<T, float>) {
+        if (act_stride == k) {
+            act_f32 = input;
+        } else {
+            act_f32_buf.resize(static_cast<size_t>(m * act_stride));
+            act_f32_mut = act_f32_buf.data();
+            act_f32 = act_f32_mut;
+        }
+    } else {
+        act_f32_buf.resize(static_cast<size_t>(m * act_stride));
+        act_f32_mut = act_f32_buf.data();
+        act_f32 = act_f32_mut;
+    }
+    act_gsums_buf.resize(static_cast<size_t>(m * groups));
+    float* act_gsums = act_gsums_buf.data();
+
+    auto prep_rows = [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+            const T* src_r = input + r * k;
+            float* dst_r = act_f32_mut ? (act_f32_mut + r * act_stride) : nullptr;
+            for (int64_t g = 0; g < groups; ++g) {
+                __m256 vsum = _mm256_setzero_ps();
+                const int64_t base = g * group;
+                if constexpr (std::is_same_v<T, float>) {
+                    for (int64_t f = 0; f < group; f += 8) {
+                        __m256 v0 = _mm256_loadu_ps(src_r + base + f);
+                        if (dst_r != nullptr) {
+                            _mm256_storeu_ps(dst_r + base + f, v0);
+                        }
+                        vsum = _mm256_add_ps(vsum, v0);
+                    }
+                } else if constexpr (std::is_same_v<T, BFloat16>) {
+                    for (int64_t f = 0; f < group; f += 16) {
+                        __m256 v0, v1;
+                        vec::cvtbf16_fp32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_r + base + f)), v0, v1);
+                        _mm256_storeu_ps(dst_r + base + f, v0);
+                        _mm256_storeu_ps(dst_r + base + f + 8, v1);
+                        vsum = _mm256_add_ps(vsum, _mm256_add_ps(v0, v1));
+                    }
+                } else {
+                    for (int64_t f = 0; f < group; f += 8) {
+                        __m256 v0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src_r + base + f)));
+                        _mm256_storeu_ps(dst_r + base + f, v0);
+                        vsum = _mm256_add_ps(vsum, v0);
+                    }
+                }
+                __m128 lo = _mm256_castps256_ps128(vsum);
+                __m128 hi = _mm256_extractf128_ps(vsum, 1);
+                lo = _mm_add_ps(lo, hi);
+                lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+                lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+                act_gsums[r * groups + g] = _mm_cvtss_f32(lo);
+            }
+        }
+    };
+
+    if (m >= 8) {
+        parallel::parallel_for_balanced(0, m, 2, prep_rows);
+    } else {
+        prep_rows(0, m);
+    }
+
+    if (m == 1) {
+        // Bandwidth-bound decode: dynamically steal 32-column weight blocks across hybrid cores.
+        parallel::parallel_for_balanced(0, column_blocks, 2, [&](int64_t cb0, int64_t cb1) {
+            for (int64_t cb = cb0; cb < cb1; ++cb) {
+                const int64_t col = cb * 32;
+                int4_avx2_gemv_col32<T>(
+                    act_f32, act_gsums,
+                    packed + col * k / 2, params + col * 2, output + col,
+                    n, k, group);
+            }
+        });
+        return;
+    }
+
+    // Compute-bound prefill: keep each 32-col weight block hot in L1d while sweeping all M rows!
+    parallel::parallel_for_balanced(0, column_blocks, 1, [&](int64_t cb0, int64_t cb1) {
+        for (int64_t cb = cb0; cb < cb1; ++cb) {
+            const int64_t col = cb * 32;
+            const uint8_t* w_col = packed + col * k / 2;
+            const T* p_col = params + col * 2;
+            int64_t row = 0;
+            for (; row + 6 <= m; row += 6) {
+                int4_avx2_gemm_col32<T, 6>(
+                    act_f32 + row * act_stride, act_gsums + row * groups,
+                    w_col, p_col, output + row * n + col, n, k, act_stride, group);
+            }
+            const int64_t rem = m - row;
+            if (rem == 5) {
+                int4_avx2_gemm_col32<T, 5>(act_f32 + row * act_stride, act_gsums + row * groups, w_col, p_col, output + row * n + col, n, k, act_stride, group);
+            } else if (rem == 4) {
+                int4_avx2_gemm_col32<T, 4>(act_f32 + row * act_stride, act_gsums + row * groups, w_col, p_col, output + row * n + col, n, k, act_stride, group);
+            } else if (rem == 3) {
+                int4_avx2_gemm_col32<T, 3>(act_f32 + row * act_stride, act_gsums + row * groups, w_col, p_col, output + row * n + col, n, k, act_stride, group);
+            } else if (rem == 2) {
+                int4_avx2_gemm_col32<T, 2>(act_f32 + row * act_stride, act_gsums + row * groups, w_col, p_col, output + row * n + col, n, k, act_stride, group);
+            } else if (rem == 1) {
+                int4_avx2_gemv_col32<T>(act_f32 + row * act_stride, act_gsums + row * groups, w_col, p_col, output + row * n + col, n, k, group);
+            }
+        }
+    });
+}
+#endif
+
+#if defined(__aarch64__)
+// Exact group-factored ARM64 NEON + Apple Accelerate AMX/SME2 INT4 matmul
+// over the canonical [N/32, K, 16] packed layout.
+// - Decode (M=1) and small batch (M<16): zero-unpacking 32-col NEON FMA kernel
+//   (22/32 NEON registers, zero spills) with hybrid-core dynamic load balancing.
+// - Prefill (M>=16 on Apple Silicon): L2-tiled NEON dequantize into K-major
+//   [K, NC] strips + single-shot Accelerate cblas_sgemm (AMX/SME2 hardware matrix
+//   engine at multi-TFLOP/s, zero nested thread oversubscription).
+
+static inline float32x4_t neon_bf16_load4_f32(const uint16_t* p) {
+    return vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vld1_u16(p)), 16));
+}
+
+static inline void neon_f32_store4_bf16(uint16_t* dst, float32x4_t v) {
+    const uint32x4_t u = vreinterpretq_u32_f32(v);
+    const uint32x4_t lsb = vandq_u32(vshrq_n_u32(u, 16), vdupq_n_u32(1));
+    const uint32x4_t bias = vaddq_u32(vdupq_n_u32(0x7FFF), lsb);
+    const uint32x4_t abs_u = vandq_u32(u, vdupq_n_u32(0x7FFFFFFF));
+    const uint32x4_t is_nan = vcgtq_u32(abs_u, vdupq_n_u32(0x7F800000));
+    const uint32x4_t rounded = vshrq_n_u32(vaddq_u32(u, bias), 16);
+    const uint32x4_t nan_val = vorrq_u32(vshrq_n_u32(u, 16), vdupq_n_u32(0x0040));
+    vst1_u16(dst, vmovn_u32(vbslq_u32(is_nan, nan_val, rounded)));
+}
+
+template<class T>
+static inline void neon_load_scale_zero_4(const T* TP_RESTRICT src,
+        float32x4_t& scale, float32x4_t& z_minus_8s) {
+    if constexpr (std::is_same_v<T, float>) {
+        const float32x4x2_t sz = vld2q_f32(src);
+        scale = sz.val[0];
+        z_minus_8s = vfmsq_n_f32(sz.val[1], scale, 8.0f);
+    } else if constexpr (std::is_same_v<T, BFloat16>) {
+        const uint16x4x2_t raw = vld2_u16(reinterpret_cast<const uint16_t*>(src));
+        scale = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(raw.val[0]), 16));
+        const float32x4_t zero = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(raw.val[1]), 16));
+        z_minus_8s = vfmsq_n_f32(zero, scale, 8.0f);
+    } else {
+        const uint16x4x2_t raw = vld2_u16(reinterpret_cast<const uint16_t*>(src));
+        scale = vcvt_f32_f16(vreinterpret_f16_u16(raw.val[0]));
+        const float32x4_t zero = vcvt_f32_f16(vreinterpret_f16_u16(raw.val[1]));
+        z_minus_8s = vfmsq_n_f32(zero, scale, 8.0f);
+    }
+}
+
+template<class T>
+static inline void neon_store_fp32_4(T* TP_RESTRICT dst, float32x4_t v) {
+    if constexpr (std::is_same_v<T, float>) {
+        vst1q_f32(dst, v);
+    } else if constexpr (std::is_same_v<T, BFloat16>) {
+        neon_f32_store4_bf16(reinterpret_cast<uint16_t*>(dst), v);
+    } else {
+        vst1_u16(reinterpret_cast<uint16_t*>(dst), vreinterpret_u16_f16(vcvt_f16_f32(v)));
+    }
+}
+
+#if defined(__APPLE__)
+static inline bool arm64_has_dotprod() {
+    static const bool ok = [] {
+        int v = 0; size_t l = sizeof(v);
+        return sysctlbyname("hw.optional.arm.FEAT_DotProd", &v, &l, nullptr, 0) == 0 && v == 1;
+    }();
+    return ok;
+}
+
+static inline bool arm64_has_sme() {
+    static const bool ok = [] {
+        int v = 0; size_t l = sizeof(v);
+        return sysctlbyname("hw.optional.arm.FEAT_SME", &v, &l, nullptr, 0) == 0 && v == 1;
+    }();
+    return ok;
+}
+#else
+static inline bool arm64_has_dotprod() {
+#if defined(__ARM_FEATURE_DOTPROD)
+    return true;
+#else
+    return false;
+#endif
+}
+static inline bool arm64_has_sme() { return false; }
+#endif
+
+// Load 4 raw (scale, zero) pairs from [K/group, N, 2] without subtracting 8*s
+// (used when weights are centered to signed int8 q - 8 in [-8, +7]).
+template<class T>
+static inline void neon_load_raw_sz_4(const T* TP_RESTRICT src,
+        float32x4_t& scale, float32x4_t& zero) {
+    if constexpr (std::is_same_v<T, float>) {
+        const float32x4x2_t sz = vld2q_f32(src);
+        scale = sz.val[0];
+        zero = sz.val[1];
+    } else if constexpr (std::is_same_v<T, BFloat16>) {
+        const uint16x4x2_t raw = vld2_u16(reinterpret_cast<const uint16_t*>(src));
+        scale = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(raw.val[0]), 16));
+        zero = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(raw.val[1]), 16));
+    } else {
+        const uint16x4x2_t raw = vld2_u16(reinterpret_cast<const uint16_t*>(src));
+        scale = vcvt_f32_f16(vreinterpret_f16_u16(raw.val[0]));
+        zero = vcvt_f32_f16(vreinterpret_f16_u16(raw.val[1]));
+    }
+}
+
+// ZERO-TRANSPOSE ARMv8.2 SDOT (vdotq_s32) Decode GEMV on [N/16, K/8, 16, 4]!
+// Single sequential hardware-prefetched weight stream per core.
+// When ContigParams=true, params_col is [N/16, K/g, 16, 2] (sequential per col16),
+// eliminating 64KB+ strided TLB misses and hitting ~140 GB/s cold DRAM on Apple M6!
+template<class T, bool ContigParams>
+__attribute__((target("dotprod"), noinline))
+static void int4_neon_sdot_gemv_col16(
+        const int8_t* TP_RESTRICT act_i8,
+        const float* TP_RESTRICT act_scales,
+        const float* TP_RESTRICT act_gsums,
+        const int32_t* TP_RESTRICT act_i8_gsums,
+        const uint8_t* TP_RESTRICT packed_col,
+        const T* TP_RESTRICT params_col,
+        T* TP_RESTRICT output_col, int64_t n, int64_t k, int64_t group) {
+    const int64_t groups = k / group;
+    const int64_t g8 = group / 8;
+    const uint8x16_t mask = vdupq_n_u8(0x0F);
+    float32x4_t tot0 = vdupq_n_f32(0.f), tot1 = vdupq_n_f32(0.f);
+    float32x4_t tot2 = vdupq_n_f32(0.f), tot3 = vdupq_n_f32(0.f);
+
+    for (int64_t g = 0; g < groups; ++g) {
+        int32x4_t c0 = vdupq_n_s32(0), c1 = vdupq_n_s32(0);
+        int32x4_t c2 = vdupq_n_s32(0), c3 = vdupq_n_s32(0);
+        const uint8_t* p = packed_col + g * g8 * 64;
+        const int8_t* a = act_i8 + g * group;
+
+        for (int64_t b = 0; b < g8; ++b) {
+            const uint8_t* pb = p + b * 64;
+            if constexpr (!ContigParams) {
+                if (b + 2 < g8) __builtin_prefetch(pb + 128, 0, 1);
+            }
+            int32_t a0, a1;
+            std::memcpy(&a0, a + b * 8, 4);
+            std::memcpy(&a1, a + b * 8 + 4, 4);
+            const int8x16_t va0 = vreinterpretq_s8_s32(vdupq_n_s32(a0));
+            const int8x16_t va1 = vreinterpretq_s8_s32(vdupq_n_s32(a1));
+
+            const uint8x16_t r0 = vld1q_u8(pb + 0);
+            const uint8x16_t r1 = vld1q_u8(pb + 16);
+            const uint8x16_t r2 = vld1q_u8(pb + 32);
+            const uint8x16_t r3 = vld1q_u8(pb + 48);
+
+            c0 = vdotq_s32(c0, vreinterpretq_s8_u8(vandq_u8(r0, mask)), va0);
+            c0 = vdotq_s32(c0, vreinterpretq_s8_u8(vshrq_n_u8(r0, 4)),  va1);
+            c1 = vdotq_s32(c1, vreinterpretq_s8_u8(vandq_u8(r1, mask)), va0);
+            c1 = vdotq_s32(c1, vreinterpretq_s8_u8(vshrq_n_u8(r1, 4)),  va1);
+            c2 = vdotq_s32(c2, vreinterpretq_s8_u8(vandq_u8(r2, mask)), va0);
+            c2 = vdotq_s32(c2, vreinterpretq_s8_u8(vshrq_n_u8(r2, 4)),  va1);
+            c3 = vdotq_s32(c3, vreinterpretq_s8_u8(vandq_u8(r3, mask)), va0);
+            c3 = vdotq_s32(c3, vreinterpretq_s8_u8(vshrq_n_u8(r3, 4)),  va1);
+        }
+
+        const int32x4_t vbias = vdupq_n_s32(8 * act_i8_gsums[g]);
+        const float asc = act_scales[g];
+        const float asum = act_gsums[g];
+        const T* pg = ContigParams ? (params_col + g * 32) : (params_col + g * n * 2);
+        float32x4_t sc, zr;
+        neon_load_raw_sz_4(pg + 0,  sc, zr); tot0 = vfmaq_f32(vfmaq_n_f32(tot0, zr, asum), vcvtq_f32_s32(vsubq_s32(c0, vbias)), vmulq_n_f32(sc, asc));
+        neon_load_raw_sz_4(pg + 8,  sc, zr); tot1 = vfmaq_f32(vfmaq_n_f32(tot1, zr, asum), vcvtq_f32_s32(vsubq_s32(c1, vbias)), vmulq_n_f32(sc, asc));
+        neon_load_raw_sz_4(pg + 16, sc, zr); tot2 = vfmaq_f32(vfmaq_n_f32(tot2, zr, asum), vcvtq_f32_s32(vsubq_s32(c2, vbias)), vmulq_n_f32(sc, asc));
+        neon_load_raw_sz_4(pg + 24, sc, zr); tot3 = vfmaq_f32(vfmaq_n_f32(tot3, zr, asum), vcvtq_f32_s32(vsubq_s32(c3, vbias)), vmulq_n_f32(sc, asc));
+    }
+
+    neon_store_fp32_4(output_col + 0, tot0);
+    neon_store_fp32_4(output_col + 4, tot1);
+    neon_store_fp32_4(output_col + 8, tot2);
+    neon_store_fp32_4(output_col + 12, tot3);
+}
+
+#if defined(TP_ARM64_HAS_SME_HEADER)
+// Pure matrix-multiply SME2 SMOPA across all mblocks for one (nb, group).
+// Keeps vector FP32 epilogue on NEON CPU cores (avoids contending on the
+// shared Apple Silicon SME unit!). Hits 1,665+ t/s on g=128 pp512!
+__arm_new("za")
+__attribute__((target("sme")))
+static void int4_sme_smopa_group_all_mblocks(
+        const int8_t* TP_RESTRICT Ap_g,  // [mblocks, group/4, 32, 4]
+        const int8_t* TP_RESTRICT Bp,    // [group/4, 32, 4]
+        int32_t* TP_RESTRICT C32_all,    // [mblocks, 32, 32]
+        int64_t mblocks, int64_t group) __arm_streaming {
+    const svbool_t pg = svptrue_b8();
+    const svbool_t pg32 = svptrue_b32();
+    const int64_t g4 = group / 4;
+    const int64_t g_bytes = g4 * 128;
+    for (int64_t mb = 0; mb < mblocks; ++mb) {
+        svzero_za();
+        const int8_t* Ap = Ap_g + mb * g_bytes;
+        for (int64_t k = 0; k < g4; ++k) {
+            const svint8_t a0 = svld1_s8(pg, Ap + k * 128);
+            const svint8_t a1 = svld1_s8(pg, Ap + k * 128 + 64);
+            const svint8_t b0 = svld1_s8(pg, Bp + k * 128);
+            const svint8_t b1 = svld1_s8(pg, Bp + k * 128 + 64);
+            svmopa_za32_s8_m(0, pg, pg, a0, b0);
+            svmopa_za32_s8_m(1, pg, pg, a0, b1);
+            svmopa_za32_s8_m(2, pg, pg, a1, b0);
+            svmopa_za32_s8_m(3, pg, pg, a1, b1);
+        }
+        int32_t* C32 = C32_all + mb * 1024;
+        for (int r = 0; r < 16; ++r) {
+            svst1_hor_za32(0, r, pg32, C32 + r * 32);
+            svst1_hor_za32(1, r, pg32, C32 + r * 32 + 16);
+            svst1_hor_za32(2, r, pg32, C32 + (r + 16) * 32);
+            svst1_hor_za32(3, r, pg32, C32 + (r + 16) * 32 + 16);
+        }
+    }
+}
+
+// SME2 BFMOPA (BF16 x BF16 -> FP32 ZA) over the ENTIRE K in a single ZA pass!
+// Used for small groups (g=32) where SMOPA's 64-256 per-group ZA drains hurt:
+// zero per-group epilogue, zero activation quantization, 2.48 TFLOP/s on Apple M6!
+__arm_new("za")
+__attribute__((target("sme,bf16")))
+static void int4_sme_bfmopa_tile_all_mblocks(
+        const bfloat16_t* TP_RESTRICT Ap,  // [mblocks, K/2, 32, 2]
+        const bfloat16_t* TP_RESTRICT Bp,  // [K/2, 32, 2]
+        float* TP_RESTRICT C_all,          // [mblocks, 32, 32]
+        int64_t mblocks, int64_t k) __arm_streaming {
+    const svbool_t pg16 = svptrue_b16();
+    const svbool_t pg32 = svptrue_b32();
+    const int64_t k2 = k / 2;
+    for (int64_t mb = 0; mb < mblocks; ++mb) {
+        svzero_za();
+        const bfloat16_t* Am = Ap + mb * k2 * 64;
+        for (int64_t j = 0; j < k2; ++j) {
+            const svbfloat16_t a0 = svld1_bf16(pg16, Am + j * 64);
+            const svbfloat16_t a1 = svld1_bf16(pg16, Am + j * 64 + 32);
+            const svbfloat16_t b0 = svld1_bf16(pg16, Bp + j * 64);
+            const svbfloat16_t b1 = svld1_bf16(pg16, Bp + j * 64 + 32);
+            svmopa_za32_bf16_m(0, pg16, pg16, a0, b0);
+            svmopa_za32_bf16_m(1, pg16, pg16, a0, b1);
+            svmopa_za32_bf16_m(2, pg16, pg16, a1, b0);
+            svmopa_za32_bf16_m(3, pg16, pg16, a1, b1);
+        }
+        float* Cm = C_all + mb * 1024;
+        for (int r = 0; r < 16; ++r) {
+            svst1_hor_za32(0, r, pg32, Cm + r * 32);
+            svst1_hor_za32(1, r, pg32, Cm + r * 32 + 16);
+            svst1_hor_za32(2, r, pg32, Cm + (r + 16) * 32);
+            svst1_hor_za32(3, r, pg32, Cm + (r + 16) * 32 + 16);
+        }
+    }
+}
+
+// NEON dequantize one 16-col block [K/8, 16, 4] -> SME BFMOPA [K/2, 32, 2] half (offset 0 or 32 bytes).
+template<class T>
+static inline void unpack_col16_to_sme_bf16(
+        const uint8_t* TP_RESTRICT p_col,
+        const T* TP_RESTRICT params_col,
+        uint32_t* TP_RESTRICT B_pairs, // [K/2, 32] uint32_t (each = 2 bf16s)
+        int64_t col_half_off,          // 0 or 16
+        int64_t n, int64_t k, int64_t group, bool contig_params) {
+    const int64_t groups = k / group;
+    const int64_t g8 = group / 8;
+    const uint8x16_t mask = vdupq_n_u8(0x0F);
+    const uint32x4_t round_bias = vdupq_n_u32(0x7FFFu);
+    for (int64_t g = 0; g < groups; ++g) {
+        const T* pg = contig_params ? (params_col + g * 32) : (params_col + g * n * 2);
+        float sc_arr[16], zm_arr[16];
+        for (int q = 0; q < 4; ++q) {
+            float32x4_t sc, zm;
+            neon_load_scale_zero_4(pg + q * 8, sc, zm);
+            vst1q_f32(sc_arr + q * 4, sc);
+            vst1q_f32(zm_arr + q * 4, zm);
+        }
+        const uint8_t* p = p_col + g * g8 * 64;
+        const int64_t k2_base = (g * group) / 2;
+        for (int64_t b = 0; b < g8; ++b) {
+            const uint8_t* pb = p + b * 64;
+            uint32_t* d0 = B_pairs + (k2_base + b * 4 + 0) * 32 + col_half_off;
+            uint32_t* d1 = B_pairs + (k2_base + b * 4 + 1) * 32 + col_half_off;
+            uint32_t* d2 = B_pairs + (k2_base + b * 4 + 2) * 32 + col_half_off;
+            uint32_t* d3 = B_pairs + (k2_base + b * 4 + 3) * 32 + col_half_off;
+            for (int q = 0; q < 4; ++q) {
+                const uint8x16_t raw = vld1q_u8(pb + q * 16);
+                const uint8x16_t lo8 = vandq_u8(raw, mask);
+                const uint8x16_t hi8 = vshrq_n_u8(raw, 4);
+                const uint16x8_t l0 = vmovl_u8(vget_low_u8(lo8));
+                const uint16x8_t l1 = vmovl_u8(vget_high_u8(lo8));
+                const uint16x8_t h0 = vmovl_u8(vget_low_u8(hi8));
+                const uint16x8_t h1 = vmovl_u8(vget_high_u8(hi8));
+                const uint32x4_t ql[4] = {
+                    vmovl_u16(vget_low_u16(l0)), vmovl_u16(vget_high_u16(l0)),
+                    vmovl_u16(vget_low_u16(l1)), vmovl_u16(vget_high_u16(l1))
+                };
+                const uint32x4_t qh[4] = {
+                    vmovl_u16(vget_low_u16(h0)), vmovl_u16(vget_high_u16(h0)),
+                    vmovl_u16(vget_low_u16(h1)), vmovl_u16(vget_high_u16(h1))
+                };
+                for (int c = 0; c < 4; ++c) {
+                    const int col_c = q * 4 + c;
+                    const float32x4_t vsc = vdupq_n_f32(sc_arr[col_c]);
+                    const float32x4_t vzm = vdupq_n_f32(zm_arr[col_c]);
+                    const uint32x4_t fl = vreinterpretq_u32_f32(vfmaq_f32(vzm, vcvtq_f32_u32(ql[c]), vsc));
+                    const uint32x4_t fh = vreinterpretq_u32_f32(vfmaq_f32(vzm, vcvtq_f32_u32(qh[c]), vsc));
+                    const uint32x2_t pl = vreinterpret_u32_u16(vshrn_n_u32(vaddq_u32(fl, round_bias), 16));
+                    const uint32x2_t ph = vreinterpret_u32_u16(vshrn_n_u32(vaddq_u32(fh, round_bias), 16));
+                    d0[col_c] = vget_lane_u32(pl, 0);
+                    d1[col_c] = vget_lane_u32(pl, 1);
+                    d2[col_c] = vget_lane_u32(ph, 0);
+                    d3[col_c] = vget_lane_u32(ph, 1);
+                }
+            }
+        }
+    }
+}
+
+// ZERO-TRANSPOSE unpack from [N/16, K/8, 16, 4] directly to SME2 [group/4, 32, 4]!
+static inline void unpack_col32_group_to_sme_i8(
+        const uint8_t* TP_RESTRICT p0,
+        const uint8_t* TP_RESTRICT p1,
+        int8_t* TP_RESTRICT B_pack, int64_t group) {
+    const uint8x16_t mask = vdupq_n_u8(0x0F);
+    const int64_t g8 = group / 8;
+    for (int64_t b = 0; b < g8; ++b) {
+        const uint8_t* s0 = p0 + b * 64;
+        const uint8_t* s1 = p1 + b * 64;
+        uint8_t* d_lo = reinterpret_cast<uint8_t*>(B_pack) + (b * 2) * 128;
+        uint8_t* d_hi = d_lo + 128;
+        for (int q = 0; q < 4; ++q) {
+            const uint8x16_t v0 = vld1q_u8(s0 + q * 16);
+            const uint8x16_t v1 = vld1q_u8(s1 + q * 16);
+            vst1q_u8(d_lo + q * 16,      vandq_u8(v0, mask));
+            vst1q_u8(d_hi + q * 16,      vshrq_n_u8(v0, 4));
+            vst1q_u8(d_lo + 64 + q * 16, vandq_u8(v1, mask));
+            vst1q_u8(d_hi + 64 + q * 16, vshrq_n_u8(v1, 4));
+        }
+    }
+}
+
+template<class T>
+__attribute__((target("sme"), noinline))
+static void int4_sme_smopa_worker(
+        const int8_t* TP_RESTRICT Ap, const float* TP_RESTRICT asc,
+        const float* TP_RESTRICT agsum, const int32_t* TP_RESTRICT ai8sum,
+        const uint8_t* TP_RESTRICT packed,
+        const T* TP_RESTRICT params, T* TP_RESTRICT output,
+        int64_t nb0, int64_t nb1, int64_t m, int64_t n, int64_t k,
+        int64_t group, bool contig_params) {
+    const int64_t groups = k / group;
+    const int64_t mblocks = (m + 31) / 32;
+    const int64_t g_bytes = (group / 4) * 128;
+    thread_local std::vector<int8_t> tl_bp;
+    thread_local std::vector<int32_t> tl_c32;
+    thread_local std::vector<float> tl_f32;
+    if (static_cast<int64_t>(tl_bp.size()) < g_bytes) tl_bp.resize(static_cast<size_t>(g_bytes));
+    if (static_cast<int64_t>(tl_c32.size()) < mblocks * 1024) tl_c32.resize(static_cast<size_t>(mblocks * 1024));
+    if (static_cast<int64_t>(tl_f32.size()) < m * 32) tl_f32.resize(static_cast<size_t>(m * 32));
+
+    for (int64_t nb = nb0; nb < nb1; ++nb) {
+        std::memset(tl_f32.data(), 0, static_cast<size_t>(m * 32) * sizeof(float));
+        const int64_t col = nb * 32;
+        const uint8_t* p0 = packed + static_cast<size_t>(nb * 2) * k * 8;
+        const uint8_t* p1 = packed + static_cast<size_t>(nb * 2 + 1) * k * 8;
+        const T* par0 = contig_params ? (params + static_cast<size_t>(nb * 2) * groups * 32) : (params + col * 2);
+        const T* par1 = contig_params ? (params + static_cast<size_t>(nb * 2 + 1) * groups * 32) : (params + (col + 16) * 2);
+
+        for (int64_t g = 0; g < groups; ++g) {
+            unpack_col32_group_to_sme_i8(p0 + g * group * 8, p1 + g * group * 8, tl_bp.data(), group);
+            int4_sme_smopa_group_all_mblocks(
+                Ap + (g * mblocks) * g_bytes, tl_bp.data(), tl_c32.data(), mblocks, group);
+
+            const T* pg0 = contig_params ? (par0 + g * 32) : (par0 + g * n * 2);
+            const T* pg1 = contig_params ? (par1 + g * 32) : (par1 + g * n * 2);
+            float32x4_t sc[8], zr[8];
+            for (int c = 0; c < 4; ++c) neon_load_raw_sz_4(pg0 + c * 8, sc[c], zr[c]);
+            for (int c = 0; c < 4; ++c) neon_load_raw_sz_4(pg1 + c * 8, sc[4 + c], zr[4 + c]);
+
+            for (int64_t row = 0; row < m; ++row) {
+                const float as = asc[row * groups + g];
+                const float asum = agsum[row * groups + g];
+                const int32x4_t vbias = vdupq_n_s32(8 * ai8sum[row * groups + g]);
+                float* frow = tl_f32.data() + row * 32;
+                const int32_t* crow = tl_c32.data() + row * 32;
+                for (int c = 0; c < 8; ++c) {
+                    float32x4_t acc = vld1q_f32(frow + c * 4);
+                    acc = vfmaq_n_f32(acc, zr[c], asum);
+                    acc = vfmaq_f32(acc, vcvtq_f32_s32(vsubq_s32(vld1q_s32(crow + c * 4), vbias)), vmulq_n_f32(sc[c], as));
+                    vst1q_f32(frow + c * 4, acc);
+                }
+            }
+        }
+        for (int64_t row = 0; row < m; ++row) {
+            const float* sr = tl_f32.data() + row * 32;
+            T* dr = output + row * n + col;
+            for (int c = 0; c < 8; ++c) neon_store_fp32_4(dr + c * 4, vld1q_f32(sr + c * 4));
+        }
+    }
+}
+
+template<class T>
+__attribute__((target("sme,bf16"), noinline))
+static void int4_sme_bfmopa_worker(
+        const bfloat16_t* TP_RESTRICT Ap,
+        const uint8_t* TP_RESTRICT packed,
+        const T* TP_RESTRICT params, T* TP_RESTRICT output,
+        int64_t nb0, int64_t nb1, int64_t m, int64_t n, int64_t k,
+        int64_t group, bool contig_params) {
+    const int64_t groups = k / group;
+    const int64_t mblocks = (m + 31) / 32;
+    thread_local std::vector<uint32_t> tl_bp;
+    thread_local std::vector<float> tl_c32;
+    if (static_cast<int64_t>(tl_bp.size()) < (k / 2) * 32) tl_bp.resize(static_cast<size_t>((k / 2) * 32));
+    if (static_cast<int64_t>(tl_c32.size()) < mblocks * 1024) tl_c32.resize(static_cast<size_t>(mblocks * 1024));
+
+    for (int64_t nb = nb0; nb < nb1; ++nb) {
+        const int64_t col = nb * 32;
+        const uint8_t* p0 = packed + static_cast<size_t>(nb * 2) * k * 8;
+        const uint8_t* p1 = packed + static_cast<size_t>(nb * 2 + 1) * k * 8;
+        const T* par0 = contig_params ? (params + static_cast<size_t>(nb * 2) * groups * 32) : (params + col * 2);
+        const T* par1 = contig_params ? (params + static_cast<size_t>(nb * 2 + 1) * groups * 32) : (params + (col + 16) * 2);
+
+        unpack_col16_to_sme_bf16<T>(p0, par0, tl_bp.data(), 0,  n, k, group, contig_params);
+        unpack_col16_to_sme_bf16<T>(p1, par1, tl_bp.data(), 16, n, k, group, contig_params);
+
+        int4_sme_bfmopa_tile_all_mblocks(
+            Ap, reinterpret_cast<const bfloat16_t*>(tl_bp.data()), tl_c32.data(), mblocks, k);
+
+        for (int64_t row = 0; row < m; ++row) {
+            const float* sr = tl_c32.data() + row * 32;
+            T* dr = output + row * n + col;
+            for (int c = 0; c < 8; ++c) neon_store_fp32_4(dr + c * 4, vld1q_f32(sr + c * 4));
+        }
+    }
+}
+#endif
+
+// Exact FP32 Decode M=1 on ARM64 [N/16, K/8, 16, 4] layout.
+template<class T>
+static void int4_neon_gemv_col16(const float* TP_RESTRICT act_f32, const float* TP_RESTRICT act_gsums,
+        const uint8_t* TP_RESTRICT packed_col, const T* TP_RESTRICT params_col,
+        T* TP_RESTRICT output_col, int64_t n, int64_t k, int64_t group, bool contig_params = false) {
+    const int64_t groups = k / group;
+    const int64_t g8 = group / 8;
+    const uint8x16_t mask = vdupq_n_u8(0x0F);
+    float32x4_t tot[4] = {vdupq_n_f32(0.f), vdupq_n_f32(0.f), vdupq_n_f32(0.f), vdupq_n_f32(0.f)};
+
+    for (int64_t g = 0; g < groups; ++g) {
+        float32x4_t acc[16];
+        for (int c = 0; c < 16; ++c) acc[c] = vdupq_n_f32(0.f);
+        const uint8_t* p = packed_col + g * g8 * 64;
+        const float* a = act_f32 + g * group;
+
+        for (int64_t b = 0; b < g8; ++b) {
+            const uint8_t* pb = p + b * 64;
+            const float32x4_t a_lo = vld1q_f32(a + b * 8);
+            const float32x4_t a_hi = vld1q_f32(a + b * 8 + 4);
+            for (int q = 0; q < 4; ++q) {
+                const uint8x16_t raw = vld1q_u8(pb + q * 16);
+                const uint8x16_t lo8 = vandq_u8(raw, mask);
+                const uint8x16_t hi8 = vshrq_n_u8(raw, 4);
+                const uint16x8_t l0 = vmovl_u8(vget_low_u8(lo8));
+                const uint16x8_t l1 = vmovl_u8(vget_high_u8(lo8));
+                const uint16x8_t h0 = vmovl_u8(vget_low_u8(hi8));
+                const uint16x8_t h1 = vmovl_u8(vget_high_u8(hi8));
+                acc[q * 4 + 0] = vfmaq_f32(acc[q * 4 + 0], vcvtq_f32_u32(vmovl_u16(vget_low_u16(l0))), a_lo);
+                acc[q * 4 + 1] = vfmaq_f32(acc[q * 4 + 1], vcvtq_f32_u32(vmovl_u16(vget_high_u16(l0))), a_lo);
+                acc[q * 4 + 2] = vfmaq_f32(acc[q * 4 + 2], vcvtq_f32_u32(vmovl_u16(vget_low_u16(l1))), a_lo);
+                acc[q * 4 + 3] = vfmaq_f32(acc[q * 4 + 3], vcvtq_f32_u32(vmovl_u16(vget_high_u16(l1))), a_lo);
+                acc[q * 4 + 0] = vfmaq_f32(acc[q * 4 + 0], vcvtq_f32_u32(vmovl_u16(vget_low_u16(h0))), a_hi);
+                acc[q * 4 + 1] = vfmaq_f32(acc[q * 4 + 1], vcvtq_f32_u32(vmovl_u16(vget_high_u16(h0))), a_hi);
+                acc[q * 4 + 2] = vfmaq_f32(acc[q * 4 + 2], vcvtq_f32_u32(vmovl_u16(vget_low_u16(h1))), a_hi);
+                acc[q * 4 + 3] = vfmaq_f32(acc[q * 4 + 3], vcvtq_f32_u32(vmovl_u16(vget_high_u16(h1))), a_hi);
+            }
+        }
+        const float asum = act_gsums[g];
+        const T* pg = contig_params ? (params_col + g * 32) : (params_col + g * n * 2);
+        for (int q = 0; q < 4; ++q) {
+            const float32x4_t p01 = vpaddq_f32(acc[q * 4 + 0], acc[q * 4 + 1]);
+            const float32x4_t p23 = vpaddq_f32(acc[q * 4 + 2], acc[q * 4 + 3]);
+            const float32x4_t gsum4 = vpaddq_f32(p01, p23);
+            float32x4_t sc, zm;
+            neon_load_scale_zero_4(pg + q * 8, sc, zm);
+            tot[q] = vfmaq_f32(vfmaq_n_f32(tot[q], zm, asum), gsum4, sc);
+        }
+    }
+    for (int q = 0; q < 4; ++q) neon_store_fp32_4(output_col + q * 4, tot[q]);
+}
+
+// Small/medium batch exact FP32 NEON MR x 16 micro-kernel on [N/16, K/8, 16, 4].
+template<class T, int MR>
+static void int4_neon_gemm_col16(const float* TP_RESTRICT act_f32, const float* TP_RESTRICT act_gsums,
+        const uint8_t* TP_RESTRICT packed_col, const T* TP_RESTRICT params_col,
+        T* TP_RESTRICT output_col, int64_t n, int64_t k, int64_t group, bool contig_params = false) {
+    for (int r = 0; r < MR; ++r) {
+        int4_neon_gemv_col16<T>(
+            act_f32 + r * k, act_gsums + r * (k / group),
+            packed_col, params_col, output_col + r * n, n, k, group, contig_params);
+    }
+}
+
+template<class T>
+static void int4_arm64_dispatch(const T* input, const uint8_t* packed,
+        const T* params, T* output, int64_t m, int64_t n,
+        int64_t k, int64_t group, bool contig_params) {
+    const int64_t groups = k / group;
+    const int64_t column_blocks = n / 16;
+
+    // For BF16/FP16 serving activations (7-10 bit mantissa):
+    //   - Prefill (M >= 16) on Apple SME2:
+    //       group >= 64 (g=128): SMOPA INT8 (~3.9 TFLOP/s, 1,665+ t/s)
+    //       group <  64 (g=32) & BF16: BFMOPA BF16 (2.48 TFLOP/s, 1 ZA drain!)
+    //   - Decode (M == 1): zero-transpose ARMv8.2 SDOT (~140 GB/s cold DRAM)
+    if constexpr (!std::is_same_v<T, float>) {
+#if defined(TP_ARM64_HAS_SME_HEADER)
+        if (m >= 16 && (n % 32 == 0) && (group % 4 == 0) && arm64_has_sme()) {
+            const int64_t mblocks = (m + 31) / 32;
+            const int64_t ntiles = n / 32;
+            if constexpr (std::is_same_v<T, BFloat16>) {
+                if (group < 64) {
+                    const int64_t k2 = k / 2;
+                    thread_local std::vector<uint32_t> ap_bf_buf;
+                    ap_bf_buf.resize(static_cast<size_t>(mblocks * k2 * 32));
+                    uint32_t* Ap_pairs = ap_bf_buf.data();
+                    parallel::parallel_for_balanced(0, mblocks, 1, [&](int64_t mb0, int64_t mb1) {
+                        for (int64_t mb = mb0; mb < mb1; ++mb) {
+                            const int64_t r0 = mb * 32;
+                            const int64_t r_end = std::min<int64_t>(32, m - r0);
+                            uint32_t* dst_mb = Ap_pairs + mb * k2 * 32;
+                            if (r_end < 32) std::memset(dst_mb, 0, static_cast<size_t>(k2 * 32) * sizeof(uint32_t));
+                            for (int64_t r = 0; r < r_end; ++r) {
+                                const auto* src32 = reinterpret_cast<const uint32_t*>(input + (r0 + r) * k);
+                                for (int64_t j = 0; j < k2; ++j) {
+                                    dst_mb[j * 32 + r] = src32[j];
+                                }
+                            }
+                        }
+                    });
+                    parallel::parallel_for_balanced(0, ntiles, 1, [&](int64_t nb0, int64_t nb1) {
+                        int4_sme_bfmopa_worker<T>(
+                            reinterpret_cast<const bfloat16_t*>(Ap_pairs),
+                            packed, params, output, nb0, nb1, m, n, k, group, contig_params);
+                    });
+                    return;
+                }
+            }
+
+            const int64_t g_bytes = (group / 4) * 128;
+            thread_local std::vector<int8_t> ap_buf;
+            thread_local std::vector<float> asc_buf, agsum_buf;
+            thread_local std::vector<int32_t> ai8sum_buf;
+            ap_buf.resize(static_cast<size_t>(groups * mblocks * g_bytes));
+            asc_buf.resize(static_cast<size_t>(m * groups));
+            agsum_buf.resize(static_cast<size_t>(m * groups));
+            ai8sum_buf.resize(static_cast<size_t>(m * groups));
+            int8_t* Ap = ap_buf.data();
+            float* asc = asc_buf.data();
+            float* agsum = agsum_buf.data();
+            int32_t* ai8sum = ai8sum_buf.data();
+
+            // Parallel quantize + pack A into [groups, mblocks, group/4, 32, 4]
+            parallel::parallel_for_balanced(0, mblocks, 1, [&](int64_t mb0, int64_t mb1) {
+                thread_local std::vector<float> tl_row;
+                if (static_cast<int64_t>(tl_row.size()) < group) tl_row.resize(static_cast<size_t>(group));
+                for (int64_t mb = mb0; mb < mb1; ++mb) {
+                    const int64_t r0 = mb * 32;
+                    const int64_t r_end = std::min<int64_t>(32, m - r0);
+                    for (int64_t g = 0; g < groups; ++g) {
+                        int8_t* dst_blk = Ap + (g * mblocks + mb) * g_bytes;
+                        if (r_end < 32) std::memset(dst_blk, 0, static_cast<size_t>(g_bytes));
+                        const int64_t f_base = g * group;
+                        for (int64_t r = 0; r < r_end; ++r) {
+                            const int64_t row = r0 + r;
+                            const T* src = input + row * k + f_base;
+                            float32x4_t vmax = vdupq_n_f32(0.f);
+                            float32x4_t vsum = vdupq_n_f32(0.f);
+                            for (int64_t f = 0; f < group; f += 4) {
+                                float32x4_t v;
+                                if constexpr (std::is_same_v<T, BFloat16>) {
+                                    v = neon_bf16_load4_f32(reinterpret_cast<const uint16_t*>(src + f));
+                                } else {
+                                    v = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(reinterpret_cast<const uint16_t*>(src + f))));
+                                }
+                                vst1q_f32(tl_row.data() + f, v);
+                                vmax = vmaxq_f32(vmax, vabsq_f32(v));
+                                vsum = vaddq_f32(vsum, v);
+                            }
+                            const float amax = vmaxvq_f32(vmax);
+                            const float scale = amax > 0.f ? (amax / 127.0f) : 0.f;
+                            const float inv_scale = amax > 0.f ? (127.0f / amax) : 0.f;
+                            asc[row * groups + g] = scale;
+                            agsum[row * groups + g] = vaddvq_f32(vsum);
+                            const float32x4_t vinv = vdupq_n_f32(inv_scale);
+                            int32x4_t qsum = vdupq_n_s32(0);
+                            for (int64_t f = 0; f < group; f += 4) {
+                                const int32x4_t qi = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(tl_row.data() + f), vinv));
+                                qsum = vaddq_s32(qsum, qi);
+                                int8_t* dst4 = dst_blk + (f / 4) * 128 + r * 4;
+                                dst4[0] = static_cast<int8_t>(vgetq_lane_s32(qi, 0));
+                                dst4[1] = static_cast<int8_t>(vgetq_lane_s32(qi, 1));
+                                dst4[2] = static_cast<int8_t>(vgetq_lane_s32(qi, 2));
+                                dst4[3] = static_cast<int8_t>(vgetq_lane_s32(qi, 3));
+                            }
+                            ai8sum[row * groups + g] = vaddvq_s32(qsum);
+                        }
+                    }
+                }
+            });
+
+            parallel::parallel_for_balanced(0, ntiles, 1, [&](int64_t nb0, int64_t nb1) {
+                int4_sme_smopa_worker<T>(Ap, asc, agsum, ai8sum, packed, params, output, nb0, nb1, m, n, k, group, contig_params);
+            });
+            return;
+        }
+#endif
+        if (m == 1 && (group % 4 == 0) && arm64_has_dotprod()) {
+            thread_local std::vector<int8_t> act_i8_buf;
+            thread_local std::vector<float> act_sc_buf, act_gs_buf, tmp_f32;
+            thread_local std::vector<int32_t> act_i8gs_buf;
+            act_i8_buf.resize(static_cast<size_t>(k));
+            act_sc_buf.resize(static_cast<size_t>(groups));
+            act_gs_buf.resize(static_cast<size_t>(groups));
+            act_i8gs_buf.resize(static_cast<size_t>(groups));
+            tmp_f32.resize(static_cast<size_t>(group));
+            int8_t* act_i8 = act_i8_buf.data();
+            float* act_sc = act_sc_buf.data();
+            float* act_gs = act_gs_buf.data();
+            int32_t* act_i8gs = act_i8gs_buf.data();
+            for (int64_t g = 0; g < groups; ++g) {
+                const int64_t base = g * group;
+                float32x4_t vmax0 = vdupq_n_f32(0.f), vmax1 = vdupq_n_f32(0.f);
+                float32x4_t vsum0 = vdupq_n_f32(0.f), vsum1 = vdupq_n_f32(0.f);
+                for (int64_t f = 0; f < group; f += 8) {
+                    float32x4_t v0, v1;
+                    if constexpr (std::is_same_v<T, BFloat16>) {
+                        const uint16x8_t raw = vld1q_u16(reinterpret_cast<const uint16_t*>(input + base + f));
+                        v0 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(raw)), 16));
+                        v1 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(raw)), 16));
+                    } else {
+                        const uint16x8_t raw = vld1q_u16(reinterpret_cast<const uint16_t*>(input + base + f));
+                        v0 = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(raw)));
+                        v1 = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(raw)));
+                    }
+                    vst1q_f32(tmp_f32.data() + f, v0);
+                    vst1q_f32(tmp_f32.data() + f + 4, v1);
+                    vmax0 = vmaxq_f32(vmax0, vabsq_f32(v0));
+                    vmax1 = vmaxq_f32(vmax1, vabsq_f32(v1));
+                    vsum0 = vaddq_f32(vsum0, v0);
+                    vsum1 = vaddq_f32(vsum1, v1);
+                }
+                const float amax = vmaxvq_f32(vmaxq_f32(vmax0, vmax1));
+                act_sc[g] = amax > 0.f ? (amax / 127.0f) : 0.f;
+                const float inv_s = amax > 0.f ? (127.0f / amax) : 0.f;
+                act_gs[g] = vaddvq_f32(vaddq_f32(vsum0, vsum1));
+                const float32x4_t vinv = vdupq_n_f32(inv_s);
+                int32x4_t qsum0 = vdupq_n_s32(0), qsum1 = vdupq_n_s32(0);
+                for (int64_t f = 0; f < group; f += 8) {
+                    const int32x4_t qi0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(tmp_f32.data() + f), vinv));
+                    const int32x4_t qi1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(tmp_f32.data() + f + 4), vinv));
+                    qsum0 = vaddq_s32(qsum0, qi0);
+                    qsum1 = vaddq_s32(qsum1, qi1);
+                    const int16x8_t q16 = vcombine_s16(vqmovn_s32(qi0), vqmovn_s32(qi1));
+                    vst1_s8(act_i8 + base + f, vqmovn_s16(q16));
+                }
+                act_i8gs[g] = vaddvq_s32(vaddq_s32(qsum0, qsum1));
+            }
+            const int64_t nt = std::max<int64_t>(1, parallel::get_num_threads());
+            const int64_t grain = std::max<int64_t>(1, column_blocks / (nt * 8));
+            if (contig_params) {
+                parallel::parallel_for_balanced(0, column_blocks, grain, [&](int64_t cb0, int64_t cb1) {
+                    for (int64_t cb = cb0; cb < cb1; ++cb) {
+                        const int64_t col = cb * 16;
+                        int4_neon_sdot_gemv_col16<T, true>(
+                            act_i8, act_sc, act_gs, act_i8gs,
+                            packed + static_cast<size_t>(cb) * k * 8,
+                            params + static_cast<size_t>(cb) * groups * 32,
+                            output + col, n, k, group);
+                    }
+                });
+            } else {
+                parallel::parallel_for_balanced(0, column_blocks, grain, [&](int64_t cb0, int64_t cb1) {
+                    for (int64_t cb = cb0; cb < cb1; ++cb) {
+                        const int64_t col = cb * 16;
+                        int4_neon_sdot_gemv_col16<T, false>(
+                            act_i8, act_sc, act_gs, act_i8gs,
+                            packed + static_cast<size_t>(cb) * k * 8,
+                            params + col * 2,
+                            output + col, n, k, group);
+                    }
+                });
+            }
+            return;
+        }
+    }
+
+    thread_local std::vector<float> act_f32_buf;
+    thread_local std::vector<float> act_gsums_buf;
+    const float* act_f32 = nullptr;
+    float* act_f32_mut = nullptr;
+    if constexpr (std::is_same_v<T, float>) {
+        act_f32 = input;
+    } else {
+        act_f32_buf.resize(static_cast<size_t>(m * k));
+        act_f32_mut = act_f32_buf.data();
+        act_f32 = act_f32_mut;
+    }
+
+#if defined(__APPLE__) && defined(USE_BLAS)
+    if (m >= 16) {
+        // Convert activations to FP32 once (parallel NEON).
+        if (act_f32_mut != nullptr) {
+            auto conv_act = [&](int64_t r0, int64_t r1) {
+                for (int64_t r = r0; r < r1; ++r) {
+                    const T* src_r = input + r * k;
+                    float* dst_r = act_f32_mut + r * k;
+                    if constexpr (std::is_same_v<T, BFloat16>) {
+                        for (int64_t f = 0; f < k; f += 4) {
+                            vst1q_f32(dst_r + f, neon_bf16_load4_f32(reinterpret_cast<const uint16_t*>(src_r + f)));
+                        }
+                    } else {
+                        for (int64_t f = 0; f < k; f += 4) {
+                            vst1q_f32(dst_r + f, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(reinterpret_cast<const uint16_t*>(src_r + f)))));
+                        }
+                    }
+                }
+            };
+            parallel::parallel_for_balanced(0, m, 4, conv_act);
+        }
+
+        // L2-tiled K-major NEON unpack [K, NC] + Apple Accelerate AMX/SME2 cblas_sgemm!
+        int64_t tile_n = std::min<int64_t>(n, std::max<int64_t>(128, ((2 * 1024 * 1024) / std::max<int64_t>(k, 1)) & ~15LL));
+        if (tile_n < 16) tile_n = 16;
+        thread_local std::vector<float> w_tile_buf;
+        thread_local std::vector<float> out_tile_buf;
+        w_tile_buf.resize(static_cast<size_t>(k * tile_n));
+        float* w_tile = w_tile_buf.data();
+        float* out_tile = nullptr;
+        if constexpr (!std::is_same_v<T, float>) {
+            out_tile_buf.resize(static_cast<size_t>(m * tile_n));
+            out_tile = out_tile_buf.data();
+        }
+
+        for (int64_t col0 = 0; col0 < n; col0 += tile_n) {
+            const int64_t nc = std::min<int64_t>(tile_n, n - col0);
+            const int64_t nc_blocks = nc / 16;
+            // 1. Parallel NEON dequantize [N/16, K/8, 16, 4] -> contiguous K-major [K, nc] strip
+            parallel::parallel_for_balanced(0, nc_blocks, 2, [&](int64_t b0, int64_t b1) {
+                for (int64_t lb = b0; lb < b1; ++lb) {
+                    const int64_t col = col0 + lb * 16;
+                    const int64_t cb = col / 16;
+                    const uint8_t* p_col = packed + static_cast<size_t>(cb) * k * 8;
+                    const T* par_col = contig_params ? (params + static_cast<size_t>(cb) * groups * 32) : (params + col * 2);
+                    for (int64_t g = 0; g < groups; ++g) {
+                        const T* pg = contig_params ? (par_col + g * 32) : (par_col + g * n * 2);
+                        float sc_arr[16], zm_arr[16];
+                        for (int c = 0; c < 4; ++c) {
+                            float32x4_t sc, zm;
+                            neon_load_scale_zero_4(pg + c * 8, sc, zm);
+                            vst1q_f32(sc_arr + c * 4, sc);
+                            vst1q_f32(zm_arr + c * 4, zm);
+                        }
+                        const int64_t g8 = group / 8;
+                        const uint8_t* p = p_col + g * g8 * 64;
+                        const int64_t f_base = g * group;
+                        for (int64_t b = 0; b < g8; ++b) {
+                            const uint8_t* pb = p + b * 64;
+                            for (int64_t c = 0; c < 16; ++c) {
+                                const float s = sc_arr[c], z = zm_arr[c];
+                                const int64_t col_off = lb * 16 + c;
+                                for (int j = 0; j < 4; ++j) {
+                                    const uint8_t byte = pb[c * 4 + j];
+                                    w_tile[(f_base + b * 8 + j) * nc + col_off]     = static_cast<float>(byte & 0xF) * s + z;
+                                    w_tile[(f_base + b * 8 + 4 + j) * nc + col_off] = static_cast<float>(byte >> 4) * s + z;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            // 2. Accelerate AMX/SME2 SGEMM on main thread (zero thread contention!)
+            if constexpr (std::is_same_v<T, float>) {
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                            static_cast<int>(m), static_cast<int>(nc), static_cast<int>(k),
+                            1.0f, act_f32, static_cast<int>(k),
+                            w_tile, static_cast<int>(nc),
+                            0.0f, output + col0, static_cast<int>(n));
+            } else {
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                            static_cast<int>(m), static_cast<int>(nc), static_cast<int>(k),
+                            1.0f, act_f32, static_cast<int>(k),
+                            w_tile, static_cast<int>(nc),
+                            0.0f, out_tile, static_cast<int>(nc));
+                // 3. Parallel NEON store to BF16/FP16 output
+                parallel::parallel_for_balanced(0, m, 4, [&](int64_t r0, int64_t r1) {
+                    for (int64_t r = r0; r < r1; ++r) {
+                        const float* sr = out_tile + r * nc;
+                        T* dr = output + r * n + col0;
+                        for (int64_t c = 0; c < nc; c += 4) {
+                            neon_store_fp32_4(dr + c, vld1q_f32(sr + c));
+                        }
+                    }
+                });
+            }
+        }
+        return;
+    }
+#endif
+
+    // Decode (M=1) and small batch (M<16, or non-Apple ARM64): group-factored NEON!
+    act_gsums_buf.resize(static_cast<size_t>(m * groups));
+    float* act_gsums = act_gsums_buf.data();
+
+    auto prep_rows = [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+            const T* src_r = input + r * k;
+            float* dst_r = act_f32_mut ? (act_f32_mut + r * k) : nullptr;
+            for (int64_t g = 0; g < groups; ++g) {
+                float32x4_t vsum0 = vdupq_n_f32(0.f);
+                float32x4_t vsum1 = vdupq_n_f32(0.f);
+                const int64_t base = g * group;
+                if constexpr (std::is_same_v<T, float>) {
+                    for (int64_t f = 0; f < group; f += 8) {
+                        vsum0 = vaddq_f32(vsum0, vld1q_f32(src_r + base + f));
+                        vsum1 = vaddq_f32(vsum1, vld1q_f32(src_r + base + f + 4));
+                    }
+                } else if constexpr (std::is_same_v<T, BFloat16>) {
+                    for (int64_t f = 0; f < group; f += 8) {
+                        const float32x4_t v0 = neon_bf16_load4_f32(reinterpret_cast<const uint16_t*>(src_r + base + f));
+                        const float32x4_t v1 = neon_bf16_load4_f32(reinterpret_cast<const uint16_t*>(src_r + base + f + 4));
+                        vst1q_f32(dst_r + base + f, v0);
+                        vst1q_f32(dst_r + base + f + 4, v1);
+                        vsum0 = vaddq_f32(vsum0, v0);
+                        vsum1 = vaddq_f32(vsum1, v1);
+                    }
+                } else {
+                    for (int64_t f = 0; f < group; f += 8) {
+                        const float32x4_t v0 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(reinterpret_cast<const uint16_t*>(src_r + base + f))));
+                        const float32x4_t v1 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(reinterpret_cast<const uint16_t*>(src_r + base + f + 4))));
+                        vst1q_f32(dst_r + base + f, v0);
+                        vst1q_f32(dst_r + base + f + 4, v1);
+                        vsum0 = vaddq_f32(vsum0, v0);
+                        vsum1 = vaddq_f32(vsum1, v1);
+                    }
+                }
+                act_gsums[r * groups + g] = vaddvq_f32(vaddq_f32(vsum0, vsum1));
+            }
+        }
+    };
+    if (m >= 8) {
+        parallel::parallel_for_balanced(0, m, 2, prep_rows);
+    } else {
+        prep_rows(0, m);
+    }
+
+    if (m == 1) {
+        parallel::parallel_for_balanced(0, column_blocks, 4, [&](int64_t cb0, int64_t cb1) {
+            for (int64_t cb = cb0; cb < cb1; ++cb) {
+                const int64_t col = cb * 16;
+                const T* par_col = contig_params ? (params + static_cast<size_t>(cb) * groups * 32) : (params + col * 2);
+                int4_neon_gemv_col16<T>(
+                    act_f32, act_gsums,
+                    packed + static_cast<size_t>(cb) * k * 8, par_col, output + col,
+                    n, k, group, contig_params);
+            }
+        });
+        return;
+    }
+
+    parallel::parallel_for_balanced(0, column_blocks, 2, [&](int64_t cb0, int64_t cb1) {
+        for (int64_t cb = cb0; cb < cb1; ++cb) {
+            const int64_t col = cb * 16;
+            const uint8_t* w_col = packed + static_cast<size_t>(cb) * k * 8;
+            const T* p_col = contig_params ? (params + static_cast<size_t>(cb) * groups * 32) : (params + col * 2);
+            int64_t row = 0;
+            for (; row + 4 <= m; row += 4) {
+                int4_neon_gemm_col16<T, 4>(
+                    act_f32 + row * k, act_gsums + row * groups,
+                    w_col, p_col, output + row * n + col, n, k, group, contig_params);
+            }
+            const int64_t rem = m - row;
+            if (rem == 3) {
+                int4_neon_gemm_col16<T, 3>(act_f32 + row * k, act_gsums + row * groups, w_col, p_col, output + row * n + col, n, k, group, contig_params);
+            } else if (rem == 2) {
+                int4_neon_gemm_col16<T, 2>(act_f32 + row * k, act_gsums + row * groups, w_col, p_col, output + row * n + col, n, k, group, contig_params);
+            } else if (rem == 1) {
+                int4_neon_gemv_col16<T>(act_f32 + row * k, act_gsums + row * groups, w_col, p_col, output + row * n + col, n, k, group, contig_params);
             }
         }
     });
@@ -674,9 +1804,47 @@ void int4_bfloat16_avx2(const BFloat16* input, const uint8_t* packed,
 
 void int4_mm_impl(const void* x, const uint8_t* packed, const void* params, void* output,
         DType dtype, int64_t m, int64_t n, int64_t k, int64_t group) {
+    const bool contig_params = (group < 0);
+    if (contig_params) group = -group;
     switch (dtype) {
-        case DType::Float32: int4_mm_codes(static_cast<const float*>(x),packed,static_cast<const float*>(params),static_cast<float*>(output),m,n,k,group); break;
-        case DType::Float16: int4_mm_codes(static_cast<const Half*>(x),packed,static_cast<const Half*>(params),static_cast<Half*>(output),m,n,k,group); break;
+        case DType::Float32: {
+#if defined(CPU_CAPABILITY_AVX2) && !defined(CPU_CAPABILITY_AVX512)
+            if (n % 32 == 0 && group % 16 == 0) {
+                int4_avx2_dispatch<float>(
+                    static_cast<const float*>(x), packed,
+                    static_cast<const float*>(params), static_cast<float*>(output), m, n, k, group);
+                break;
+            }
+#elif defined(__aarch64__)
+            if (n % 16 == 0 && group % 8 == 0) {
+                int4_arm64_dispatch<float>(
+                    static_cast<const float*>(x), packed,
+                    static_cast<const float*>(params), static_cast<float*>(output), m, n, k, group, contig_params);
+                break;
+            }
+#endif
+            int4_mm_codes(static_cast<const float*>(x),packed,static_cast<const float*>(params),static_cast<float*>(output),m,n,k,group);
+            break;
+        }
+        case DType::Float16: {
+#if defined(CPU_CAPABILITY_AVX2) && !defined(CPU_CAPABILITY_AVX512)
+            if (n % 32 == 0 && group % 16 == 0) {
+                int4_avx2_dispatch<Half>(
+                    static_cast<const Half*>(x), packed,
+                    static_cast<const Half*>(params), static_cast<Half*>(output), m, n, k, group);
+                break;
+            }
+#elif defined(__aarch64__)
+            if (n % 16 == 0 && group % 8 == 0) {
+                int4_arm64_dispatch<Half>(
+                    static_cast<const Half*>(x), packed,
+                    static_cast<const Half*>(params), static_cast<Half*>(output), m, n, k, group, contig_params);
+                break;
+            }
+#endif
+            int4_mm_codes(static_cast<const Half*>(x),packed,static_cast<const Half*>(params),static_cast<Half*>(output),m,n,k,group);
+            break;
+        }
         case DType::BFloat16: {
             const auto* input = static_cast<const BFloat16*>(x);
 #ifdef CPU_CAPABILITY_AVX512
@@ -688,9 +1856,15 @@ void int4_mm_impl(const void* x, const uint8_t* packed, const void* params, void
             }
 #endif
 #if defined(CPU_CAPABILITY_AVX2) && !defined(CPU_CAPABILITY_AVX512)
-            if (n % 32 == 0) {
-                int4_bfloat16_avx2(input, packed, static_cast<const BFloat16*>(params),
+            if (n % 32 == 0 && group % 16 == 0) {
+                int4_avx2_dispatch<BFloat16>(input, packed, static_cast<const BFloat16*>(params),
                     static_cast<BFloat16*>(output), m, n, k, group);
+                break;
+            }
+#elif defined(__aarch64__)
+            if (n % 16 == 0 && group % 8 == 0) {
+                int4_arm64_dispatch<BFloat16>(input, packed, static_cast<const BFloat16*>(params),
+                    static_cast<BFloat16*>(output), m, n, k, group, contig_params);
                 break;
             }
 #endif

@@ -1958,6 +1958,272 @@ for _op_name, _impl in (
     register_mega_op(_op_name, "default", _impl, priority=-100)
 
 
+_CPU_W4A16_PACK_CACHE: dict[tuple[Any, ...], tuple[Tensor, Tensor]] = {}
+_CPU_W4A16_PACK_CACHE_LOCK = threading.Lock()
+
+
+def _cpu_w4a16_mm(
+    x: Tensor,
+    qweight: Tensor,
+    scales: Tensor,
+    zeros: Tensor | None = None,
+    *,
+    group_size: int = 128,
+    bias: Tensor | None = None,
+    out_dtype: Any = None,
+) -> Tensor:
+    """Native Layer 0 CPU W4A16 matmul backed by p10 ``_weight_int4pack_mm_for_cpu``."""
+    compute_dtype = out_dtype if out_dtype is not None else x.dtype
+    n_out = int(qweight.shape[0])
+    if (
+        group_size not in (32, 64, 128, 256)
+        or n_out % 16 != 0
+        or compute_dtype not in (tp.float32, tp.bfloat16, tp.float16)
+        or qweight.dtype not in (tp.uint8, tp.int32)
+    ):
+        return _default_w4a16_mm(
+            x,
+            qweight,
+            scales,
+            zeros,
+            group_size=group_size,
+            bias=bias,
+            out_dtype=out_dtype,
+        )
+
+    k_in = int(qweight.shape[1]) * (2 if qweight.dtype == tp.uint8 else 8)
+    if k_in % group_size != 0:
+        return _default_w4a16_mm(
+            x,
+            qweight,
+            scales,
+            zeros,
+            group_size=group_size,
+            bias=bias,
+            out_dtype=out_dtype,
+        )
+
+    key = (
+        int(qweight.data_ptr()),
+        int(scales.data_ptr()),
+        int(zeros.data_ptr()) if zeros is not None else 0,
+        qweight.shape,
+        qweight.dtype,
+        compute_dtype,
+        group_size,
+    )
+    with _CPU_W4A16_PACK_CACHE_LOCK:
+        cached = _CPU_W4A16_PACK_CACHE.get(key)
+    if cached is None:
+        if qweight.dtype == tp.uint8:
+            lo = (qweight & 0x0F).to(tp.int32)
+            hi = ((qweight >> 4) & 0x0F).to(tp.int32)
+            codes = tp.stack((lo, hi), dim=-1).reshape(n_out, k_in).contiguous()
+        else:
+            nibbles = [((qweight >> (4 * i)) & 0x0F).to(tp.int32) for i in range(8)]
+            codes = tp.stack(nibbles, dim=-1).reshape(n_out, k_in).contiguous()
+        packed = tp._C._convert_weight_to_int4pack_for_cpu(codes, 2)
+        s_t = scales.to(compute_dtype).t().contiguous()
+        if zeros is None:
+            z_off = tp.zeros_like(s_t)
+        else:
+            z_off = ((8.0 - zeros.to(tp.float32)) * scales.to(tp.float32)).to(compute_dtype).t().contiguous()
+        scale_zero = tp.stack((s_t, z_off), dim=-1).contiguous()
+        with _CPU_W4A16_PACK_CACHE_LOCK:
+            if len(_CPU_W4A16_PACK_CACHE) >= 256:
+                _CPU_W4A16_PACK_CACHE.clear()
+            _CPU_W4A16_PACK_CACHE[key] = (packed, scale_zero)
+    else:
+        packed, scale_zero = cached
+
+    orig_shape = x.shape
+    x_2d = x.reshape(-1, k_in).to(compute_dtype).contiguous()
+    out = tp._C._weight_int4pack_mm_for_cpu(x_2d, packed, group_size, scale_zero)
+    if bias is not None:
+        out = out + bias.to(compute_dtype)
+    return out.reshape(*orig_shape[:-1], n_out)
+
+
+register_mega_op("w4a16_mm", "cpu", _cpu_w4a16_mm, priority=10)
+
+
+_CPU_MEGA_FLOAT_DTYPES = (tp.float32, tp.bfloat16, tp.float16)
+
+
+def _cpu_swiglu(x_or_gate: Tensor, up: Tensor | None = None) -> Tensor:
+    if up is None and x_or_gate.dtype in _CPU_MEGA_FLOAT_DTYPES and int(x_or_gate.shape[-1]) % 2 == 0:
+        return tp._C._cpu_swiglu(x_or_gate)
+    return _default_swiglu(x_or_gate, up)
+
+
+def _cpu_rope_and_cache_write(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    positions: Tensor,
+    slot_mapping: Tensor,
+    cos_cache: Tensor,
+    sin_cache: Tensor,
+    key_cache: Tensor,
+    value_cache: Tensor,
+    active: Tensor | None = None,
+) -> Tensor:
+    if (
+        query.dim() == 3
+        and key.dim() == 3
+        and value.dim() == 3
+        and query.dtype in _CPU_MEGA_FLOAT_DTYPES
+        and key_cache.dtype in _CPU_MEGA_FLOAT_DTYPES
+        and value_cache.dtype in _CPU_MEGA_FLOAT_DTYPES
+        and cos_cache.dtype in _CPU_MEGA_FLOAT_DTYPES
+        and int(query.shape[-1]) % 2 == 0
+    ):
+        return tp._C._cpu_rope_and_cache_write(
+            query,
+            key,
+            value,
+            positions,
+            slot_mapping,
+            cos_cache,
+            sin_cache,
+            key_cache,
+            value_cache,
+            active,
+        )
+    return _default_rope_and_cache_write(
+        query,
+        key,
+        value,
+        positions,
+        slot_mapping,
+        cos_cache,
+        sin_cache,
+        key_cache,
+        value_cache,
+        active,
+    )
+
+
+def _cpu_paged_attention(
+    query: Tensor,
+    key_cache: Tensor,
+    value_cache: Tensor,
+    block_table: Tensor,
+    seqused_k: Tensor,
+    *,
+    scale: float | None = None,
+    causal: bool = True,
+    window_size: tuple[int, int] = (-1, -1),
+    softcap: float = 0.0,
+    seqused_k_host: tuple[int, ...] | None = None,
+) -> Tensor:
+    del seqused_k_host
+    if (
+        query.dim() == 3
+        and softcap == 0.0
+        and window_size == (-1, -1)
+        and query.dtype in _CPU_MEGA_FLOAT_DTYPES
+        and key_cache.dtype in _CPU_MEGA_FLOAT_DTYPES
+        and value_cache.dtype in _CPU_MEGA_FLOAT_DTYPES
+    ):
+        attn_scale = (1.0 / math.sqrt(int(query.shape[-1]))) if scale is None else float(scale)
+        return tp._C._cpu_paged_attention(
+            query,
+            key_cache,
+            value_cache,
+            block_table,
+            seqused_k,
+            attn_scale,
+        )
+    return _default_paged_attention(
+        query,
+        key_cache,
+        value_cache,
+        block_table,
+        seqused_k,
+        scale=scale,
+        causal=causal,
+        window_size=window_size,
+        softcap=softcap,
+    )
+
+
+def _cpu_varlen_flash_attn(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    cu_seqlens_q: Tensor,
+    cu_seqlens_k: Tensor | None,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    *,
+    scale: float | None = None,
+    causal: bool = True,
+    window_size: tuple[int, int] = (-1, -1),
+    enable_gqa: bool = False,
+    seqused_k: Tensor | None = None,
+    block_table: Tensor | None = None,
+    return_aux: Any = None,
+) -> Any:
+    if (
+        block_table is not None
+        and seqused_k is not None
+        and return_aux is None
+        and window_size == (-1, -1)
+        and query.dim() == 3
+        and key.dim() == 4
+        and value.dim() == 4
+        and query.dtype in _CPU_MEGA_FLOAT_DTYPES
+        and key.dtype in _CPU_MEGA_FLOAT_DTYPES
+        and value.dtype in _CPU_MEGA_FLOAT_DTYPES
+    ):
+        attn_scale = (1.0 / math.sqrt(int(query.shape[-1]))) if scale is None else float(scale)
+        return tp._C._cpu_varlen_paged_attention(
+            query,
+            key,
+            value,
+            block_table,
+            cu_seqlens_q,
+            seqused_k,
+            attn_scale,
+            bool(causal),
+        )
+    return _default_varlen_flash_attn(
+        query,
+        key,
+        value,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        scale=scale,
+        causal=causal,
+        window_size=window_size,
+        enable_gqa=enable_gqa,
+        seqused_k=seqused_k,
+        block_table=block_table,
+        return_aux=return_aux,
+    )
+
+
+def _cpu_fused_add_rms_norm(
+    x: Tensor,
+    residual: Tensor,
+    weight: Tensor | None = None,
+    eps: float = 1e-6,
+) -> tuple[Tensor, Tensor]:
+    if hasattr(tp._C, "_cpu_fused_add_rms_norm"):
+        return tp._C._cpu_fused_add_rms_norm(x, residual, weight, float(eps))
+    return _default_fused_add_rms_norm(x, residual, weight=weight, eps=eps)
+
+
+register_mega_op("fused_add_rms_norm", "cpu", _cpu_fused_add_rms_norm, priority=10)
+register_mega_op("swiglu", "cpu", _cpu_swiglu, priority=10)
+register_mega_op("rope_and_cache_write", "cpu", _cpu_rope_and_cache_write, priority=10)
+register_mega_op("paged_attention", "cpu", _cpu_paged_attention, priority=10)
+register_mega_op("varlen_flash_attn", "cpu", _cpu_varlen_flash_attn, priority=10)
+
+
 def _auto_register_mps_mega_ops() -> None:
     try:
         from tensorplay.mps.mega_ops import register_mps_mega_ops

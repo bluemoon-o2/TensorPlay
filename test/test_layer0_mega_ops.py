@@ -369,3 +369,73 @@ def test_all_twelve_backends_mega_ops_and_serve_auto():
 
         reg = resolve_serve_backend("auto", device=backend)
         assert reg.name in ("tensorrt", "npu", "musa", "magicmind", "mlu", "gcu", "stax", "eager")
+
+
+def test_cpu_native_layer0_mega_ops_registered_and_parity() -> None:
+    """Verify native CPU Layer 0 mega ops are registered and match portable defaults."""
+    import tensorplay.ops.mega as mega_ops
+
+    for op_name in (
+        "w4a16_mm",
+        "swiglu",
+        "rope_and_cache_write",
+        "paged_attention",
+        "varlen_flash_attn",
+    ):
+        assert "cpu" in mega_ops.registered_backends(op_name)
+
+    tp.manual_seed(123)
+    for dt, tol in ((tp.float32, 1e-4), (tp.bfloat16, 0.065), (tp.float16, 2e-2)):
+        # RMSNorm (p10 parallel AVX2+FMA BF16/FP16/FP32)
+        x = tp.randn(8, 256, dtype=tp.float32).to(dt)
+        w = tp.randn(256, dtype=tp.float32).to(dt)
+        y_rms = tp.rms_norm(x, (256,), weight=w, eps=1e-5)
+        xf = x.float()
+        y_rms_ref = (xf * tp.rsqrt(xf.square().mean(dim=-1, keepdim=True) + 1e-5) * w.float()).to(dt)
+        assert (y_rms.float() - y_rms_ref.float()).abs().max().item() <= tol
+
+        # SwiGLU
+        gu = tp.randn(7, 512, dtype=tp.float32).to(dt)
+        assert (mega_ops.swiglu(gu).float() - mega_ops._default_swiglu(gu).float()).abs().max().item() <= tol
+
+        # NeoX RoPE + paged KV cache write (including strided QKV view & active mask)
+        T, Hq, Hkv, D = 9, 8, 2, 64
+        qkv = tp.randn(T, (Hq + 2 * Hkv) * D, dtype=tp.float32).to(dt)
+        q_raw, k_raw, v_raw = qkv.split((Hq * D, Hkv * D, Hkv * D), dim=-1)
+        q3, k3, v3 = q_raw.view(T, Hq, D), k_raw.view(T, Hkv, D), v_raw.view(T, Hkv, D)
+        pos = tp.arange(T, dtype=tp.int64)
+        slots = tp.tensor([i * 2 + 1 for i in range(T)], dtype=tp.int64)
+        cos = tp.randn(32, D // 2, dtype=tp.float32)
+        sin = tp.randn(32, D // 2, dtype=tp.float32)
+        kc1, vc1 = tp.zeros(4, 16, Hkv, D, dtype=dt), tp.zeros(4, 16, Hkv, D, dtype=dt)
+        kc2, vc2 = tp.zeros(4, 16, Hkv, D, dtype=dt), tp.zeros(4, 16, Hkv, D, dtype=dt)
+        act = tp.tensor([i % 4 != 0 for i in range(T)], dtype=tp.bool)
+        qr1 = mega_ops.rope_and_cache_write(q3, k3, v3, pos, slots, cos, sin, kc1, vc1, act)
+        qr2 = mega_ops._default_rope_and_cache_write(q3, k3, v3, pos, slots, cos, sin, kc2, vc2, act)
+        assert (qr1.float() - qr2.float()).abs().max().item() <= tol
+        assert (kc1.float() - kc2.float()).abs().max().item() <= tol
+        assert (vc1.float() - vc2.float()).abs().max().item() <= tol
+
+        # Paged decode attention
+        kc = tp.randn(16, 16, Hkv, D, dtype=tp.float32).to(dt)
+        vc = tp.randn(16, 16, Hkv, D, dtype=tp.float32).to(dt)
+        bt = tp.tensor([[0, 2, 5, 1], [4, 7, 3, 6]], dtype=tp.int32)
+        sl = tp.tensor([21, 53], dtype=tp.int32)
+        qd = tp.randn(2, Hq, D, dtype=tp.float32).to(dt)
+        od1 = mega_ops.paged_attention(qd, kc, vc, bt, sl, causal=True)
+        od2 = mega_ops._default_paged_attention(qd, kc, vc, bt, sl, causal=True)
+        assert (od1.float() - od2.float()).abs().max().item() <= tol
+
+        # Varlen paged prefill/mixed attention
+        cu_q = tp.tensor([0, 1, 18], dtype=tp.int32)
+        qp = tp.randn(18, Hq, D, dtype=tp.float32).to(dt)
+        op1 = mega_ops.varlen_flash_attn(
+            qp, kc, vc, cu_q, None, 17, 53, causal=True, seqused_k=sl, block_table=bt
+        )
+        refs = []
+        for b, (qs, qe) in enumerate(((0, 1), (1, 18))):
+            qb4 = qp[qs:qe].transpose(0, 1).unsqueeze(0)
+            ob4 = mega_ops._default_paged_attention(qb4, kc, vc, bt[b : b + 1], sl[b : b + 1], causal=True)
+            refs.append(ob4.squeeze(0).transpose(0, 1))
+        op2 = tp.cat(refs, dim=0)
+        assert (op1.float() - op2.float()).abs().max().item() <= tol
