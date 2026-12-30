@@ -1,27 +1,43 @@
-"""Ahead-of-time C++20 static micro-tensor backend for edge/CPU/DSP/MCU targets."""
+"""Ahead-of-time C++20 static micro-tensor backend for edge/mobile/DSP/MCU targets."""
 
 from .emitter import (
     HEADER_PATH,
     EdgeCppArtifact,
+    EdgeCppDecoderQ4Runner,
+    EdgeCppDecoderRunner,
     EdgeCppQ4Runner,
     EdgeCppRunner,
+    compile_edge_cpp_decoder_layer,
+    compile_edge_cpp_decoder_layer_q4_0,
     compile_edge_cpp_swiglu,
     compile_edge_cpp_swiglu_q4_0,
     dequantize_q4_0_numpy,
+    detect_android_ndk,
+    emit_edge_cpp_decoder_layer_q4_0_source,
+    emit_edge_cpp_decoder_layer_source,
     emit_edge_cpp_swiglu_q4_0_source,
     emit_edge_cpp_swiglu_source,
     quantize_pack_q4_0_numpy,
+    resolve_android_compiler,
 )
 
 __all__ = [
     "EdgeCppArtifact",
+    "EdgeCppDecoderQ4Runner",
+    "EdgeCppDecoderRunner",
     "EdgeCppQ4Runner",
     "EdgeCppRunner",
     "HEADER_PATH",
+    "compile_edge_cpp_decoder_layer",
+    "compile_edge_cpp_decoder_layer_q4_0",
     "compile_edge_cpp_swiglu",
     "compile_edge_cpp_swiglu_q4_0",
     "dequantize_q4_0_numpy",
+    "detect_android_ndk",
+    "emit_edge_cpp_decoder_layer_q4_0_source",
+    "emit_edge_cpp_decoder_layer_source",
     "emit_edge_cpp_swiglu_q4_0_source",
     "emit_edge_cpp_swiglu_source",
     "quantize_pack_q4_0_numpy",
+    "resolve_android_compiler",
 ]

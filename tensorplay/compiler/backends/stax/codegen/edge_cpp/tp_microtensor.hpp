@@ -14,7 +14,11 @@
 #define TP_EDGE_ISA "x86_64-avx2"
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
+#if defined(__ARM_FEATURE_DOTPROD)
+#define TP_EDGE_ISA "aarch64-neon-dotprod"
+#else
 #define TP_EDGE_ISA "aarch64-neon"
+#endif
 #elif defined(__riscv_vector)
 #include <riscv_vector.h>
 #define TP_EDGE_ISA "riscv64-rvv"
@@ -256,6 +260,377 @@ inline void swiglu_mlp_q4_0_f32(
         scratch_hidden,
         I);
     out[row] = has_residual ? (v + x[row]) : v;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mobile ARMv8.2 dotprod Q8_0 activation quantization & Q4_0 x Q8_0 dot
+// ---------------------------------------------------------------------------
+
+inline void quantize_row_q8_0(
+    const float* __restrict__ x,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xs,
+    int n) {
+  const int blocks = n / 32;
+  for (int b = 0; b < blocks; ++b) {
+    const float* xb = x + b * 32;
+    int8_t* qb = xq + b * 32;
+    float amax = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+      float av = std::fabs(xb[j]);
+      if (av > amax) amax = av;
+    }
+    const float scale = amax > 1e-8f ? (amax / 127.0f) : 1e-8f;
+    const float inv_scale = 1.0f / scale;
+    xs[b] = scale;
+    for (int j = 0; j < 32; ++j) {
+      int q = static_cast<int>(std::lrintf(xb[j] * inv_scale));
+      if (q > 127) q = 127;
+      if (q < -127) q = -127;
+      qb[j] = static_cast<int8_t>(q);
+    }
+  }
+}
+
+inline float dot_q4_0_q8_0_f32(
+    const uint8_t* __restrict__ qweights,
+    const float* __restrict__ w_scales,
+    const int8_t* __restrict__ xq,
+    const float* __restrict__ x_scales,
+    int n) {
+  float acc = 0.0f;
+  const int blocks = n / 32;
+  for (int b = 0; b < blocks; ++b) {
+    const uint8_t* qb = qweights + b * 16;
+    const int8_t* xb = xq + b * 32;
+    int32_t block_sum = 0;
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    const uint8x16_t bytes = vld1q_u8(qb);
+    const uint8x16_t mask = vdupq_n_u8(0x0F);
+    const int8x16_t eight = vdupq_n_s8(8);
+    const int8x16_t w_lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(bytes, mask)), eight);
+    const int8x16_t w_hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(bytes, 4)), eight);
+    const int8x16_t x_lo = vld1q_s8(xb);
+    const int8x16_t x_hi = vld1q_s8(xb + 16);
+    int32x4_t acc_vec = vdotq_s32(vdupq_n_s32(0), w_lo, x_lo);
+    acc_vec = vdotq_s32(acc_vec, w_hi, x_hi);
+    block_sum = vaddvq_s32(acc_vec);
+#else
+    for (int j = 0; j < 16; ++j) {
+      uint8_t packed = qb[j];
+      int32_t q0 = static_cast<int32_t>(packed & 0x0F) - 8;
+      int32_t q1 = static_cast<int32_t>((packed >> 4) & 0x0F) - 8;
+      block_sum += q0 * static_cast<int32_t>(xb[j]) + q1 * static_cast<int32_t>(xb[j + 16]);
+    }
+#endif
+    acc += static_cast<float>(block_sum) * (w_scales[b] * x_scales[b]);
+  }
+  return acc;
+}
+
+// ---------------------------------------------------------------------------
+// Mobile LLM Decoder Primitives: NeoX RoPE, Static-KV GQA Decode & Full Block
+// ---------------------------------------------------------------------------
+
+inline void rope_inplace_f32(
+    float* __restrict__ x,
+    int num_heads,
+    int head_dim,
+    int pos,
+    float theta) {
+  const int half = head_dim / 2;
+  const float fpos = static_cast<float>(pos);
+  for (int i = 0; i < half; ++i) {
+    const float inv_freq =
+        std::pow(theta, -static_cast<float>(2 * i) / static_cast<float>(head_dim));
+    const float angle = fpos * inv_freq;
+    const float c = std::cos(angle);
+    const float s = std::sin(angle);
+    for (int h = 0; h < num_heads; ++h) {
+      float* head = x + static_cast<std::size_t>(h) * head_dim;
+      const float x0 = head[i];
+      const float x1 = head[i + half];
+      head[i] = x0 * c - x1 * s;
+      head[i + half] = x1 * c + x0 * s;
+    }
+  }
+}
+
+// Single-token GQA decode with online softmax (O(1) scratch independent of max_seq).
+// k_cache / v_cache layout: [num_kv_heads, max_seq, head_dim].
+inline void gqa_decode_attention_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ k_cur,
+    const float* __restrict__ v_cur,
+    float* __restrict__ k_cache,
+    float* __restrict__ v_cache,
+    float* __restrict__ out,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int max_seq,
+    int pos) {
+  const std::size_t kv_stride = static_cast<std::size_t>(max_seq) * head_dim;
+  const std::size_t pos_off = static_cast<std::size_t>(pos) * head_dim;
+
+  // Append current K/V token into the static KV cache at slot `pos`.
+  for (int kv = 0; kv < num_kv_heads; ++kv) {
+    float* kc = k_cache + static_cast<std::size_t>(kv) * kv_stride + pos_off;
+    float* vc = v_cache + static_cast<std::size_t>(kv) * kv_stride + pos_off;
+    const float* ks = k_cur + static_cast<std::size_t>(kv) * head_dim;
+    const float* vs = v_cur + static_cast<std::size_t>(kv) * head_dim;
+    for (int d = 0; d < head_dim; ++d) {
+      kc[d] = ks[d];
+      vc[d] = vs[d];
+    }
+  }
+
+  const int group_size = num_heads / num_kv_heads;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+  const int seq_len = pos + 1;
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+  for (int h = 0; h < num_heads; ++h) {
+    const int kv = h / group_size;
+    const float* qh = q + static_cast<std::size_t>(h) * head_dim;
+    const float* kh_base = k_cache + static_cast<std::size_t>(kv) * kv_stride;
+    const float* vh_base = v_cache + static_cast<std::size_t>(kv) * kv_stride;
+    float* oh = out + static_cast<std::size_t>(h) * head_dim;
+    for (int d = 0; d < head_dim; ++d) {
+      oh[d] = 0.0f;
+    }
+
+    float m = -1e30f;
+    float l = 0.0f;
+    for (int t = 0; t < seq_len; ++t) {
+      const float* kt = kh_base + static_cast<std::size_t>(t) * head_dim;
+      const float* vt = vh_base + static_cast<std::size_t>(t) * head_dim;
+      const float score = dot_f32(qh, kt, head_dim) * scale;
+      const float new_m = score > m ? score : m;
+      const float alpha = std::exp(m - new_m);
+      const float p = std::exp(score - new_m);
+      l = l * alpha + p;
+      for (int d = 0; d < head_dim; ++d) {
+        oh[d] = oh[d] * alpha + p * vt[d];
+      }
+      m = new_m;
+    }
+    const float inv_l = l > 0.0f ? (1.0f / l) : 0.0f;
+    for (int d = 0; d < head_dim; ++d) {
+      oh[d] *= inv_l;
+    }
+  }
+}
+
+template <int H, int I, int NumHeads, int NumKVHeads, int HeadDim>
+inline constexpr int decoder_scratch_floats() {
+  constexpr int q_dim = NumHeads * HeadDim;
+  constexpr int kv_dim = NumKVHeads * HeadDim;
+  return H + 2 * q_dim + 2 * kv_dim + I;
+}
+
+template <int H, int I, int NumHeads, int NumKVHeads, int HeadDim>
+inline void transformer_decoder_layer_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ attn_norm_w,
+    const float* __restrict__ w_q,
+    const float* __restrict__ w_k,
+    const float* __restrict__ w_v,
+    const float* __restrict__ w_o,
+    const float* __restrict__ ffn_norm_w,
+    const float* __restrict__ w_gu,
+    const float* __restrict__ w_down,
+    float* __restrict__ k_cache,
+    float* __restrict__ v_cache,
+    float* __restrict__ scratch,
+    float* __restrict__ out,
+    int max_seq,
+    int pos,
+    float eps,
+    float rope_theta) {
+  constexpr int q_dim = NumHeads * HeadDim;
+  constexpr int kv_dim = NumKVHeads * HeadDim;
+
+  float* xnorm = scratch;
+  float* q = xnorm + H;
+  float* k = q + q_dim;
+  float* v = k + kv_dim;
+  float* attn_out = v + kv_dim;
+  float* ffn_hidden = attn_out + q_dim;
+
+  // 1. Pre-attention RMSNorm
+  rmsnorm_f32<H>(x, attn_norm_w, xnorm, eps);
+
+  // 2. Q / K / V projections
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+  for (int row = 0; row < q_dim; ++row) {
+    q[row] = dot_f32(w_q + static_cast<std::size_t>(row) * H, xnorm, H);
+  }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+  for (int row = 0; row < kv_dim; ++row) {
+    k[row] = dot_f32(w_k + static_cast<std::size_t>(row) * H, xnorm, H);
+    v[row] = dot_f32(w_v + static_cast<std::size_t>(row) * H, xnorm, H);
+  }
+
+  // 3. NeoX RoPE on Q and K
+  rope_inplace_f32(q, NumHeads, HeadDim, pos, rope_theta);
+  rope_inplace_f32(k, NumKVHeads, HeadDim, pos, rope_theta);
+
+  // 4. Static-KV GQA Decode Attention
+  gqa_decode_attention_f32(
+      q, k, v, k_cache, v_cache, attn_out,
+      NumHeads, NumKVHeads, HeadDim, max_seq, pos);
+
+  // 5. Output projection + residual into `out`
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+  for (int row = 0; row < H; ++row) {
+    out[row] = x[row] + dot_f32(w_o + static_cast<std::size_t>(row) * q_dim, attn_out, q_dim);
+  }
+
+  // 6. Post-attention RMSNorm + SwiGLU MLP + residual (in-place via xnorm scratch)
+  for (int i = 0; i < H; ++i) {
+    xnorm[i] = out[i];
+  }
+  // Use `q` slice (size q_dim >= H in standard models; compute norm directly into ffn_hidden?
+  // Safer: compute residual base directly from `out` into `out` after SwiGLU.)
+  float rms_buf_sq = dot_f32(out, out, H);
+  float rms_inv = 1.0f / std::sqrt(rms_buf_sq / static_cast<float>(H) + eps);
+  for (int i = 0; i < H; ++i) {
+    xnorm[i] = out[i] * rms_inv * ffn_norm_w[i];
+  }
+  const float* w_gate = w_gu;
+  const float* w_up = w_gu + static_cast<std::size_t>(I) * H;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+  for (int row = 0; row < I; ++row) {
+    float g = dot_f32(w_gate + static_cast<std::size_t>(row) * H, xnorm, H);
+    float u = dot_f32(w_up + static_cast<std::size_t>(row) * H, xnorm, H);
+    ffn_hidden[row] = silu_f32(g) * u;
+  }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+  for (int row = 0; row < H; ++row) {
+    out[row] += dot_f32(w_down + static_cast<std::size_t>(row) * I, ffn_hidden, I);
+  }
+}
+
+template <int H, int I, int NumHeads, int NumKVHeads, int HeadDim>
+inline void transformer_decoder_layer_q4_0_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ attn_norm_w,
+    const uint8_t* __restrict__ w_q_q, const float* __restrict__ w_q_s,
+    const uint8_t* __restrict__ w_k_q, const float* __restrict__ w_k_s,
+    const uint8_t* __restrict__ w_v_q, const float* __restrict__ w_v_s,
+    const uint8_t* __restrict__ w_o_q, const float* __restrict__ w_o_s,
+    const float* __restrict__ ffn_norm_w,
+    const uint8_t* __restrict__ w_gu_q, const float* __restrict__ w_gu_s,
+    const uint8_t* __restrict__ w_dn_q, const float* __restrict__ w_dn_s,
+    float* __restrict__ k_cache,
+    float* __restrict__ v_cache,
+    float* __restrict__ scratch,
+    float* __restrict__ out,
+    int max_seq,
+    int pos,
+    float eps,
+    float rope_theta) {
+  constexpr int q_dim = NumHeads * HeadDim;
+  constexpr int kv_dim = NumKVHeads * HeadDim;
+  constexpr std::size_t q_stride_h = static_cast<std::size_t>(H) / 2;
+  constexpr std::size_t s_stride_h = static_cast<std::size_t>(H) / 32;
+  constexpr std::size_t q_stride_q = static_cast<std::size_t>(q_dim) / 2;
+  constexpr std::size_t s_stride_q = static_cast<std::size_t>(q_dim) / 32;
+  constexpr std::size_t q_stride_i = static_cast<std::size_t>(I) / 2;
+  constexpr std::size_t s_stride_i = static_cast<std::size_t>(I) / 32;
+
+  float* xnorm = scratch;
+  float* q = xnorm + H;
+  float* k = q + q_dim;
+  float* v = k + kv_dim;
+  float* attn_out = v + kv_dim;
+  float* ffn_hidden = attn_out + q_dim;
+
+  // 1. Pre-attention RMSNorm
+  rmsnorm_f32<H>(x, attn_norm_w, xnorm, eps);
+
+  // 2. Q / K / V Q4_0 projections
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+  for (int row = 0; row < q_dim; ++row) {
+    q[row] = dot_q4_0_f32(
+        w_q_q + static_cast<std::size_t>(row) * q_stride_h,
+        w_q_s + static_cast<std::size_t>(row) * s_stride_h,
+        xnorm, H);
+  }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+  for (int row = 0; row < kv_dim; ++row) {
+    k[row] = dot_q4_0_f32(
+        w_k_q + static_cast<std::size_t>(row) * q_stride_h,
+        w_k_s + static_cast<std::size_t>(row) * s_stride_h,
+        xnorm, H);
+    v[row] = dot_q4_0_f32(
+        w_v_q + static_cast<std::size_t>(row) * q_stride_h,
+        w_v_s + static_cast<std::size_t>(row) * s_stride_h,
+        xnorm, H);
+  }
+
+  // 3. NeoX RoPE on Q and K
+  rope_inplace_f32(q, NumHeads, HeadDim, pos, rope_theta);
+  rope_inplace_f32(k, NumKVHeads, HeadDim, pos, rope_theta);
+
+  // 4. Static-KV GQA Decode Attention
+  gqa_decode_attention_f32(
+      q, k, v, k_cache, v_cache, attn_out,
+      NumHeads, NumKVHeads, HeadDim, max_seq, pos);
+
+  // 5. Output Q4_0 projection + residual
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+  for (int row = 0; row < H; ++row) {
+    out[row] = x[row] + dot_q4_0_f32(
+        w_o_q + static_cast<std::size_t>(row) * q_stride_q,
+        w_o_s + static_cast<std::size_t>(row) * s_stride_q,
+        attn_out, q_dim);
+  }
+
+  // 6. Post-attention RMSNorm + SwiGLU Q4_0 MLP + residual
+  rmsnorm_f32<H>(out, ffn_norm_w, xnorm, eps);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+  for (int row = 0; row < I; ++row) {
+    float g = dot_q4_0_f32(
+        w_gu_q + static_cast<std::size_t>(row) * q_stride_h,
+        w_gu_s + static_cast<std::size_t>(row) * s_stride_h,
+        xnorm, H);
+    float u = dot_q4_0_f32(
+        w_gu_q + static_cast<std::size_t>(row + I) * q_stride_h,
+        w_gu_s + static_cast<std::size_t>(row + I) * s_stride_h,
+        xnorm, H);
+    ffn_hidden[row] = silu_f32(g) * u;
+  }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+  for (int row = 0; row < H; ++row) {
+    out[row] += dot_q4_0_f32(
+        w_dn_q + static_cast<std::size_t>(row) * q_stride_i,
+        w_dn_s + static_cast<std::size_t>(row) * s_stride_i,
+        ffn_hidden, I);
   }
 }
 
