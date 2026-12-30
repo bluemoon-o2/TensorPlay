@@ -44,6 +44,7 @@ else:
     from tensorplay.distributed import tensor as tensor
     from tensorplay.distributed.hetero import (
         GlooHostStagedTransport,
+        TBHeteroTransport,
         HeteroTransport,
         HeteroTransportStats,
         HeterogeneousProcessGroup,
@@ -70,6 +71,7 @@ else:
         "rendezvous",
         "tensor",
         "GlooHostStagedTransport",
+        "TBHeteroTransport",
         "HeteroTransport",
         "HeteroTransportStats",
         "HeterogeneousProcessGroup",

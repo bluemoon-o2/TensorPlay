@@ -36,6 +36,7 @@ from ._store import PrefixStore
 
 __all__ = [
     "GlooHostStagedTransport",
+    "TBHeteroTransport",
     "HeteroTransport",
     "HeteroTransportStats",
     "HeterogeneousProcessGroup",
@@ -163,6 +164,7 @@ class HeteroTransportStats:
     bytes_staged_d2h: int = 0
     bytes_staged_h2d: int = 0
     pinned_staging_hits: int = 0
+    wire_transport: str = ""
 
     @property
     def is_heterogeneous_cluster(self) -> bool:
@@ -171,6 +173,7 @@ class HeteroTransportStats:
     def as_dict(self) -> dict[str, Any]:
         return {
             "transport": self.transport,
+            "wire_transport": self.wire_transport,
             "rank": self.rank,
             "world_size": self.world_size,
             "local_device": self.local_device,
@@ -257,17 +260,18 @@ def _stage_to_host(
     *,
     copy_data: bool,
     use_pinned: bool,
+    direct_device_types: frozenset[str] = frozenset({"cpu"}),
 ) -> tuple[tp.Tensor, Optional[Callable[[], None]]]:
-    """Return a CPU contiguous view/buffer and an optional copy-back callback."""
-    if tensor.device.type == "cpu":
+    """Return a transport-ready contiguous tensor and optional writeback."""
+    if tensor.device.type in direct_device_types:
         if tensor.is_contiguous():
             return tensor, None
         contig = tensor.contiguous()
 
-        def _copy_back_cpu() -> None:
+        def _copy_back_direct() -> None:
             tensor.copy_(contig)
 
-        return contig, _copy_back_cpu
+        return contig, _copy_back_direct
 
     host_buf, pinned = _alloc_host_stage(
         tensor.shape, tensor.dtype, use_pinned=use_pinned
@@ -334,6 +338,7 @@ class GlooHostStagedTransport:
     """Built-in heterogeneous transport backed by C++ ``ProcessGroupGloo``."""
 
     name = "gloo_host_staged"
+    direct_device_types = frozenset({"cpu"})
 
     def __init__(
         self,
@@ -362,6 +367,58 @@ class GlooHostStagedTransport:
 
     def destroy(self) -> None:
         self._gloo = None
+
+
+class TBHeteroTransport:
+    """Cross-OS heterogeneous transport backed by C++ ``ProcessGroupTB``.
+
+    Connects Linux/macOS and x86_64/arm64 hosts over POSIX TCP (and Thunderbolt
+    5 RDMA between Apple Silicon peers). Apple Silicon ``mps`` tensors run
+    directly in unified memory without a CPU staging copy, while discrete
+    accelerators (e.g. CUDA) stage through pinned host buffers.
+    """
+
+    name = "tb"
+    direct_device_types = frozenset({"cpu", "mps"})
+
+    def __init__(
+        self,
+        pg: _dc.ProcessGroup,
+        store: Any,
+        rank: int,
+        world_size: int,
+    ) -> None:
+        if not _dc.is_tb_available():
+            raise RuntimeError(
+                "TBHeteroTransport requires ProcessGroupTB to be built"
+            )
+        opts = _C.TBOptions()
+        opts.timeout_ms = max(1, int(pg._timeout_s * 1000))
+        opts.group_name = f"tp_hetero_tb/{pg.group_name}"
+        transport_env = os.environ.get("TP_TB_TRANSPORT", "").strip().lower()
+        if transport_env in ("auto", "rdma", "tcp"):
+            opts.transport = transport_env
+        addr_env = os.environ.get("TP_TB_ADDR", "").strip()
+        if addr_env:
+            opts.interface_addr = addr_env
+        prefixed = PrefixStore(f"tp_hetero_tb/{pg.group_name}", store)
+        self._tb = _C.ProcessGroupTB(
+            store=prefixed,
+            rank=rank,
+            size=world_size,
+            options=opts,
+        )
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._tb, item)
+
+    def destroy(self) -> None:
+        tb = self._tb
+        self._tb = None
+        if tb is not None:
+            destroy = getattr(tb, "destroy", None)
+            if callable(destroy):
+                destroy()
 
 
 def _detect_local_device_tag() -> str:
@@ -395,6 +452,36 @@ def _exchange_rank_devices(
         return {rank: local_device}
 
 
+def _negotiate_common_transports(
+    store: Any,
+    group_name: str,
+    rank: int,
+    world_size: int,
+    local_names: Sequence[str],
+    timeout_s: float,
+) -> list[str]:
+    """Intersect locally registered transports across all ranks via the store.
+
+    Guarantees that cross-OS clusters (e.g. Linux with ``[gloo_host_staged, tb]``
+    and macOS with ``[tb]``) deterministically agree on the highest-priority
+    transport available on every rank.
+    """
+    prefix = f"tp_hetero_meta/{group_name}/transports/"
+    try:
+        store.set(f"{prefix}{rank}", ",".join(local_names))
+        common = set(local_names)
+        for r in range(world_size):
+            raw = store.get(f"{prefix}{r}", timeout=timeout_s)
+            decoded = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            peer_set = {
+                tok.strip().lower() for tok in decoded.split(",") if tok.strip()
+            }
+            common &= peer_set
+        return [name for name in local_names if name in common]
+    except Exception:
+        return list(local_names)
+
+
 def _select_transport(
     pg: _dc.ProcessGroup,
     store: Any,
@@ -412,11 +499,28 @@ def _select_transport(
                 )
             candidates = [(requested, entry[1])]
         else:
+            ordered = sorted(
+                _TRANSPORTS.items(), key=lambda kv: (-kv[1][0], kv[0])
+            )
+            local_names = [name for name, _ in ordered]
+            common_names = _negotiate_common_transports(
+                store,
+                pg.group_name,
+                rank,
+                world_size,
+                local_names,
+                timeout_s=pg._timeout_s,
+            )
+            if not common_names:
+                raise RuntimeError(
+                    "No common heterogeneous transport across ranks "
+                    f"(local={local_names})"
+                )
+            common_set = set(common_names)
             candidates = [
                 (name, fn)
-                for name, (_, fn) in sorted(
-                    _TRANSPORTS.items(), key=lambda kv: (-kv[1][0], kv[0])
-                )
+                for name, (_, fn) in ordered
+                if name in common_set
             ]
 
     errors: list[str] = []
@@ -448,11 +552,21 @@ class HeterogeneousProcessGroup:
             timeout_s=pg._timeout_s,
         )
         self._transport = _select_transport(pg, store, rank, world_size)
+        self._direct_devices = frozenset(
+            getattr(self._transport, "direct_device_types", ("cpu",))
+        )
         self._use_pinned = os.environ.get("TP_HETERO_PINNED", "1") != "0"
         self._rank = rank
         self._world_size = world_size
+        active_fn = getattr(self._transport, "active_transport", None)
+        wire_transport = (
+            str(active_fn())
+            if callable(active_fn)
+            else str(getattr(self._transport, "name", "custom"))
+        )
         self.stats = HeteroTransportStats(
             transport=str(getattr(self._transport, "name", "custom")),
+            wire_transport=wire_transport,
             rank=rank,
             world_size=world_size,
             local_device=local_device,
@@ -466,7 +580,11 @@ class HeterogeneousProcessGroup:
         writebacks: list[Optional[Callable[[], None]]] = []
         for t in tensors:
             buf, wb = _stage_to_host(
-                t, self.stats, copy_data=True, use_pinned=self._use_pinned
+                t,
+                self.stats,
+                copy_data=True,
+                use_pinned=self._use_pinned,
+                direct_device_types=self._direct_devices,
             )
             staged.append(buf)
             writebacks.append(wb)
@@ -476,7 +594,11 @@ class HeterogeneousProcessGroup:
         staged: list[tp.Tensor] = []
         for t in tensors:
             buf, _ = _stage_to_host(
-                t, self.stats, copy_data=True, use_pinned=self._use_pinned
+                t,
+                self.stats,
+                copy_data=True,
+                use_pinned=self._use_pinned,
+                direct_device_types=self._direct_devices,
             )
             staged.append(buf)
         return staged
@@ -488,7 +610,11 @@ class HeterogeneousProcessGroup:
         writebacks: list[Optional[Callable[[], None]]] = []
         for t in tensors:
             buf, wb = _stage_to_host(
-                t, self.stats, copy_data=False, use_pinned=self._use_pinned
+                t,
+                self.stats,
+                copy_data=False,
+                use_pinned=self._use_pinned,
+                direct_device_types=self._direct_devices,
             )
             staged.append(buf)
             writebacks.append(wb)
@@ -580,10 +706,18 @@ class HeterogeneousProcessGroup:
     ):
         self.stats.collectives += 1
         staged_in, _ = _stage_to_host(
-            input_tensor, self.stats, copy_data=True, use_pinned=self._use_pinned
+            input_tensor,
+            self.stats,
+            copy_data=True,
+            use_pinned=self._use_pinned,
+            direct_device_types=self._direct_devices,
         )
         staged_out, wb = _stage_to_host(
-            output, self.stats, copy_data=False, use_pinned=self._use_pinned
+            output,
+            self.stats,
+            copy_data=False,
+            use_pinned=self._use_pinned,
+            direct_device_types=self._direct_devices,
         )
         work = self._transport.all_gather_single(staged_out, staged_in, timeout_ms)
         return _StagedWork(work, [wb], keepalive=(staged_in, staged_out))
@@ -626,10 +760,18 @@ class HeterogeneousProcessGroup:
     ):
         self.stats.collectives += 1
         staged_in, _ = _stage_to_host(
-            input_tensor, self.stats, copy_data=True, use_pinned=self._use_pinned
+            input_tensor,
+            self.stats,
+            copy_data=True,
+            use_pinned=self._use_pinned,
+            direct_device_types=self._direct_devices,
         )
         staged_out, wb = _stage_to_host(
-            output, self.stats, copy_data=False, use_pinned=self._use_pinned
+            output,
+            self.stats,
+            copy_data=False,
+            use_pinned=self._use_pinned,
+            direct_device_types=self._direct_devices,
         )
         work = self._transport.reduce_scatter_single(
             staged_out, staged_in, op, timeout_ms
@@ -704,10 +846,18 @@ class HeterogeneousProcessGroup:
     ):
         self.stats.collectives += 1
         staged_in, _ = _stage_to_host(
-            input_tensor, self.stats, copy_data=True, use_pinned=self._use_pinned
+            input_tensor,
+            self.stats,
+            copy_data=True,
+            use_pinned=self._use_pinned,
+            direct_device_types=self._direct_devices,
         )
         staged_out, wb = _stage_to_host(
-            output, self.stats, copy_data=False, use_pinned=self._use_pinned
+            output,
+            self.stats,
+            copy_data=False,
+            use_pinned=self._use_pinned,
+            direct_device_types=self._direct_devices,
         )
         work = self._transport.all_to_all_single(
             staged_out,
@@ -770,12 +920,18 @@ def get_hetero_stats(group=None) -> Optional[dict[str, Any]]:
 
 
 def register_hetero_backend() -> None:
-    """Register the built-in Gloo transport and the ``"hetero"`` backend."""
+    """Register built-in heterogeneous transports (Gloo / TB) and ``"hetero"``."""
     if _dc.is_gloo_available() and "gloo_host_staged" not in _TRANSPORTS:
         register_hetero_transport(
             "gloo_host_staged",
             GlooHostStagedTransport,
             priority=0,
+        )
+    if _dc.is_tb_available() and "tb" not in _TRANSPORTS:
+        register_hetero_transport(
+            "tb",
+            TBHeteroTransport,
+            priority=-1,
         )
     if not _TRANSPORTS:
         return
@@ -783,7 +939,7 @@ def register_hetero_backend() -> None:
         _dc.Backend.register_backend(
             "hetero",
             create_hetero_process_group,
-            devices=["cpu", "cuda"],
+            devices=["cpu", "cuda", "mps"],
             _backend_type="hetero",
         )
     _dc.register_device_backend("hetero", create_hetero_process_group)

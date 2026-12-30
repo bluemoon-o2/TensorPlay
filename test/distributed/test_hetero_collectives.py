@@ -24,14 +24,20 @@ import tensorplay as tp
 import tensorplay.distributed as dist
 
 pytestmark = pytest.mark.skipif(
-    not dist.is_available() or not dist.is_gloo_available(),
-    reason="distributed Gloo runtime required for hetero backend tests",
+    not dist.is_available()
+    or not (dist.is_gloo_available() or dist.is_tb_available()),
+    reason="distributed Gloo or TB runtime required for hetero backend tests",
 )
 
 
 def test_hetero_backend_registered_and_transport_priority():
     assert dist.is_backend_available("hetero")
-    assert "gloo_host_staged" in dist.list_hetero_transports()
+    expected_builtin = (
+        "gloo_host_staged" if dist.is_gloo_available() else "tb"
+    )
+    assert expected_builtin in dist.list_hetero_transports()
+    if dist.is_tb_available():
+        assert "tb" in dist.list_hetero_transports()
 
     def _dummy_factory(pg, store, rank, world_size):
         raise RuntimeError("dummy")
@@ -40,7 +46,7 @@ def test_hetero_backend_registered_and_transport_priority():
     try:
         transports = dist.list_hetero_transports()
         assert transports[0] == "mock_rdma_high"
-        assert "gloo_host_staged" in transports
+        assert expected_builtin in transports
     finally:
         dist.unregister_hetero_transport("mock_rdma_high")
 
@@ -53,9 +59,14 @@ def _hetero_worker(
     store_path: str,
     device_str: str,
     result_queue: mp.Queue,
+    transport_override: str = "",
 ) -> None:
     try:
         os.environ["TP_HETERO_LOCAL_DEVICE"] = device_str.split(":", 1)[0]
+        if transport_override:
+            os.environ["TP_HETERO_TRANSPORT"] = transport_override
+        else:
+            os.environ.pop("TP_HETERO_TRANSPORT", None)
         store = dist.FileStore(store_path, world_size)
         dist.init_process_group(
             backend="hetero",
@@ -155,14 +166,18 @@ def _hetero_worker(
         result_queue.put((rank, False, f"{exc}\n{traceback.format_exc()}"))
 
 
-def _run_two_rank(tmp_path: Path, devices: tuple[str, str]) -> dict[int, dict]:
+def _run_two_rank(
+    tmp_path: Path,
+    devices: tuple[str, str],
+    transport_override: str = "",
+) -> dict[int, dict]:
     ctx = mp.get_context("spawn")
     queue: mp.Queue = ctx.Queue()
     store_path = str(tmp_path / "hetero_store")
     procs = [
         ctx.Process(
             target=_hetero_worker,
-            args=(rank, 2, store_path, devices[rank], queue),
+            args=(rank, 2, store_path, devices[rank], queue, transport_override),
         )
         for rank in range(2)
     ]
@@ -182,10 +197,74 @@ def _run_two_rank(tmp_path: Path, devices: tuple[str, str]) -> dict[int, dict]:
 
 def test_hetero_collectives_two_rank_cpu(tmp_path: Path):
     stats_by_rank = _run_two_rank(tmp_path, ("cpu", "cpu"))
-    assert stats_by_rank[0]["transport"] == "gloo_host_staged"
+    expected = "gloo_host_staged" if dist.is_gloo_available() else "tb"
+    assert stats_by_rank[0]["transport"] == expected
     assert stats_by_rank[0]["collectives"] >= 9
     assert stats_by_rank[0]["rank_devices"] == {0: "cpu", 1: "cpu"}
     assert stats_by_rank[0]["is_heterogeneous_cluster"] is False
+
+
+@pytest.mark.skipif(not dist.is_tb_available(), reason="ProcessGroupTB required")
+def test_hetero_tb_transport_two_rank_cpu(tmp_path: Path):
+    stats_by_rank = _run_two_rank(
+        tmp_path, ("cpu", "cpu"), transport_override="tb"
+    )
+    assert stats_by_rank[0]["transport"] == "tb"
+    assert stats_by_rank[1]["transport"] == "tb"
+    assert stats_by_rank[0]["collectives"] >= 9
+
+
+@pytest.mark.skipif(
+    not (dist.is_tb_available() and tp.cuda.is_available()),
+    reason="ProcessGroupTB and CUDA required",
+)
+def test_hetero_tb_transport_cuda_plus_cpu(tmp_path: Path):
+    stats_by_rank = _run_two_rank(
+        tmp_path, ("cuda:0", "cpu"), transport_override="tb"
+    )
+    assert stats_by_rank[0]["transport"] == "tb"
+    assert stats_by_rank[0]["is_heterogeneous_cluster"] is True
+    assert stats_by_rank[0]["rank_devices"] == {0: "cuda", 1: "cpu"}
+    assert stats_by_rank[0]["bytes_staged_d2h"] > 0
+    assert stats_by_rank[0]["bytes_staged_h2d"] > 0
+    assert stats_by_rank[1]["bytes_staged_d2h"] == 0
+    assert stats_by_rank[1]["bytes_staged_h2d"] == 0
+
+
+@pytest.mark.skipif(
+    not (
+        dist.is_tb_available()
+        and hasattr(tp, "mps")
+        and tp.mps.is_available()
+    ),
+    reason="ProcessGroupTB and MPS required",
+)
+def test_hetero_tb_transport_mps_plus_cpu_zero_copy(tmp_path: Path):
+    stats_by_rank = _run_two_rank(
+        tmp_path, ("mps", "cpu"), transport_override="tb"
+    )
+    assert stats_by_rank[0]["transport"] == "tb"
+    assert stats_by_rank[0]["is_heterogeneous_cluster"] is True
+    assert stats_by_rank[0]["rank_devices"] == {0: "mps", 1: "cpu"}
+    # Apple Silicon unified memory runs directly through ProcessGroupTB without CPU staging.
+    assert stats_by_rank[0]["bytes_staged_d2h"] == 0
+    assert stats_by_rank[0]["bytes_staged_h2d"] == 0
+
+
+def test_hetero_transport_intersection_negotiation():
+    from tensorplay.distributed.hetero import _negotiate_common_transports
+
+    store = dist.HashStore()
+    store.set("tp_hetero_meta/g0/transports/1", "tb")
+    chosen = _negotiate_common_transports(
+        store,
+        "g0",
+        rank=0,
+        world_size=2,
+        local_names=["gloo_host_staged", "tb"],
+        timeout_s=5.0,
+    )
+    assert chosen == ["tb"]
 
 
 @pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required for CUDA+CPU hetero test")
