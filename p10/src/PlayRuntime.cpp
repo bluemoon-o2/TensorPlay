@@ -485,8 +485,32 @@ CudaDynApi& cuda_dyn() {
     return api;
 }
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 std::string host_abi_string() {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__ANDROID__)
+#if defined(__aarch64__)
+    return "android-arm64";
+#elif defined(__x86_64__)
+    return "android-x86_64";
+#elif defined(__arm__)
+    return "android-armeabi-v7a";
+#else
+    return "android-unknown";
+#endif
+#elif defined(__APPLE__)
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+    return "ios-arm64";
+#elif defined(__aarch64__)
+    return "darwin-arm64";
+#elif defined(__x86_64__)
+    return "darwin-x86_64";
+#else
+    return "darwin-unknown";
+#endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
     return "linux-aarch64";
 #elif defined(__x86_64__) || defined(_M_X64)
     return "linux-x86_64";
@@ -500,6 +524,8 @@ std::string host_cpu_arch() {
     return "aarch64";
 #elif defined(__x86_64__) || defined(_M_X64)
     return "x86_64";
+#elif defined(__arm__)
+    return "armv7";
 #else
     return "unknown";
 #endif
@@ -540,9 +566,17 @@ std::string make_temp_workdir() {
     }
     return {};
 #else
+    const char* env_cache = std::getenv("TP_PLAY_CACHE_DIR");
     const char* env_tmp = std::getenv("TMPDIR");
+#if defined(__ANDROID__)
+    const char* fallback_tmp = "/data/local/tmp";
+#else
+    const char* fallback_tmp = "/tmp";
+#endif
     std::string base_dir =
-        (env_tmp && env_tmp[0] != '\0') ? std::string(env_tmp) : std::string("/tmp");
+        (env_cache && env_cache[0] != '\0') ? std::string(env_cache)
+        : (env_tmp && env_tmp[0] != '\0')   ? std::string(env_tmp)
+                                            : std::string(fallback_tmp);
     while (base_dir.size() > 1 && base_dir.back() == '/') {
         base_dir.pop_back();
     }
