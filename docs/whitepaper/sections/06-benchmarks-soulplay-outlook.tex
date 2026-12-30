@@ -1,0 +1,103 @@
+\chapter{跨平台实证、三大国产生态闭环与演进展望}\label{ch:benchmarks-outlook}
+
+计算架构的真正价值，从来不由纸面峰值指标定义，而只能由真实硬件、真实权重与完整生产闭环下的有效算力来检验。过去一年间，人工智能基础设施的竞争焦点已全面从单卡算子演示跨越至跨硬件系统效率、生态成熟度与端到端交付能力。本章汇总 TensorPlay v1.5 在全球主流与国产异构算力平台上的实证成绩，重点呈现三大国产 128 GB 算力平台上的 27B 模型全生命周期同源闭环及 \tpterm{SoulPlay-27B} 开源交付实证，并秉持工程诚信如实界定现阶段技术边界，阐明面向长期主义的演进路线。
+
+\section{跨平台真机成绩单与科研领域生态}
+
+依托第~\ref{ch:core} 章确立的 128 位无锁分发、84 符号 C11 稳定 ABI 与 Layer 0 统一加速契约，以及第~\ref{ch:compiler} 章的 Stax Gen-3 多目标编译体系，TensorPlay 已实现覆盖 12 类硬件后端（8 个树内后端与 4 个树外插件后端）的一致性运行与持续真机回归。
+
+以国产沐曦 MetaX C550（HPCC 3.8.2.5、64 线程束架构）为例，图~\ref{fig:metax-scaling} 展示了 \tpterm{Qwen3-0.6B} 从单并发 $B=1$ 扩展至大批量 $B=256$ 的解码吞吐曲线。MegaInfer 在全部 \tpnum{11/11} 批大小档位均稳定超越参考引擎 vLLM-Mars：在 $B=256$ 时，纯解码吞吐攀升至 \tpnum{15,869 tok/s}（相对 vLLM-Mars 的 \tpnum{9,631 tok/s} 提速 \tpnum{1.65$\times$}），包含网关与调度开销的端到端服务吞吐亦达到 \tpnum{11,144 tok/s}（提速 \tpnum{1.16$\times$}），且冷启动时间由 \tpnum{158.21 s} 压降至 \tpnum{11.50 s}（提速 \tpnum{13.76$\times$}）。在更广泛的多架构真机矩阵中，NVIDIA RTX 5090 与 RTX 3090、海光 DCU BW1000（126/126 测试全绿、BF16 达 \tpnum{335.26 TFLOPS}、FlashAttention-2 提速 \tpnum{7.74$\times$--9.78$\times$}）、华为昇腾 A3、摩尔线程 MUSA（实测显存带宽 \tpnum{505.1 GB/s}）以及 ARM64 NEON 边缘设备（\tpcode{.play v2} 零 Python 体积缩减 \tpnum{6.40$\times$} 且误差严格归零）均在统一代码主干下完成了可复现的实机验证。
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.92\textwidth]{figures/chart_metax_scaling.pdf}
+  \caption{沐曦 MetaX C550 上 Qwen3-0.6B 全批大小解码吞吐扩展曲线}\label{fig:metax-scaling}
+\end{figure}
+
+在通用大模型训练与服务之外，TensorPlay 同步构建了原生科研与视觉领域套件，并以严苛的工程门禁保障社区可持续交付：
+
+\begin{itemize}
+  \item \textbf{视觉与多模态中心（\tpcode{tensorplay.vision}）：}基于 Hub v2 声明式 TOML 索引，收录 \tpnum{25} 个经典与前沿视觉家族（17 类图像分类、3 类语义分割、4 类视频识别与 1 类光流）共 \tpnum{139} 份预训练制品，全程执行 SHA-256 校验、离线优先、零加载期代码执行与多镜像源切换，配套主机 SIMD 及设备硬件并行图像批编解码。
+  \item \textbf{科学计算与前沿探索套件：}脉冲神经网络模块 \tpcode{tensorplay.snn} 原生提供 15 种替代梯度与多步反向传播（CUDA 吞吐约 \tpnum{31 Gspikes/s}、CPU 约 \tpnum{250 Mspikes/s}）；量子计算模块 \tpcode{tensorplay.quantum} 支持量子线路、变分 ansatz、局部 Kraus 噪声信道、Lindblad 演化与解析参数移位梯度；机制可解释性模块 \tpcode{tensorplay.lumen} 提供 \tpnum{80+} 标准接口（涵盖积分梯度、DeepLIFT、SHAP、稀疏自编码器 SAE、跨层转码器、归因图与因果追踪）；评测指标套件 \tpcode{tensorplay.metrics} 覆盖 8 大领域，CPU 融合双输入归约在 MSE、MAE 与 Kendall tau-b 上分别提速 \tpnum{3.3$\times$}、\tpnum{2.8$\times$} 与 \tpnum{26$\times$}。
+  \item \textbf{工程质量门禁与供应链安全：}核心代码库持续运行 \tpnum{18,814} 项 pytest 自动化测试与 \tpnum{129} 项核心算子契约测试；CI 矩阵覆盖 Linux、macOS 与 Windows 及多代异构工具链（含 19 个 CPU 分片、49 个自托管 GPU 分片及 macOS MPS 性能底线看护）；全线发布制品通过 Sigstore Cosign 无密钥签名与 SLSA 供应链溯源验证，并同步维护面向人类与智能体检索的同源文档体系。
+\end{itemize}
+
+\section{标杆实证：SoulPlay-27B 与三大国产算力同源闭环}
+
+中国本土人工智能算力生态正在跨越最关键的行业分水岭：从单点芯片的算子适配，迈向“多厂商异构国产硬件、单一开源软件基座、前沿混合大模型全生命周期交付”的体系化成熟阶段。为以最严苛的标准检验 TensorPlay 作为跨芯片公共软件底座的真实成色，社区于 2026 年 12 月锁定同一组主干提交，在完全脱离任何外部第三方框架依赖的纯原生条件下，将同一套 64 层 \tpnum{27.11B} 混合大模型完整贯通于\textbf{华为昇腾 A3}、\textbf{海光 DCU BW1000} 与\textbf{沐曦 MetaX C550} 三大国产双卡 \tpnum{128 GB} HBM 算力平台。
+
+三平台严格执行同一套几何规格与六段测量协议：模型采用 3:1 混合架构（48 层 Gated DeltaNet 线性状态空间层与 16 层全注意力层，隐藏维度 $H=5120$、中间维度 $I=17408$、词表大小 $248,320$，总参数 \tpnum{27,113,577,984}，LoRA $r=32$ 可训练参数 \tpnum{217,579,520}，BF16 精度），依次贯通双芯屋顶线实测、逐层前反向拆解、Stage-1 监督微调 1F1B 流水、Stage-2 APO-zero 偏好对齐、Stage-3 GSPO 序列级强化更新与 Stage-4 批处理自回归解码（提示词 256 词元、新生成 32 词元）。表~\ref{tab:domestic-three-platforms} 完整呈现了三大国产平台的实测对照结果与透明边界脚注。
+
+\begin{table}[tbp]
+  \centering
+  \caption{三大国产 128 GB 算力平台 27.11B 混合模型全生命周期同源闭环实测对照}\label{tab:domestic-three-platforms}
+  \fontsize{7.3}{9.6}\selectfont
+  \renewcommand{\arraystretch}{1.02}
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabularx}{\textwidth}{P{2.45cm} L L L}
+    \tptoprule
+    \tpheadrow \tpth{评测维度} & \tpth{华为昇腾 A3（双芯）} & \tpth{海光 DCU BW1000} & \tpth{沐曦 MetaX C550} \\
+    \tpmidrule
+    硬件与驱动栈 & 2$\times$64 GB HBM，CANN 9.2.0，aarch64 & 2$\times$64 GB HBM，DTK 26.04（HIP 6.3） & 2$\times$64 GB HBM2e，HPCC 3.8.2.5，aarch64 \\
+    权重口径 & 真实 56 GB Qwen3.6-27B，0 回退 & 真实 18 分片 Qwen3.8-27B，0 回退 & 严格同构 27.11B 合成几何（注 1） \\
+    VMM 可扩展段 & 支持并启用 & DTK 26.04 预留 OOM，关闭后 0 OOM & 支持并启用（99.6\% 分配效率） \\
+    双芯 Roofline & BF16 \tpnum{677.21 TF}；HBM \tpnum{2,511.6 GB/s}；HCCS \tpnum{202.8 GB/s} & BF16 \tpnum{796.79 TF}；HBM \tpnum{2,678.2 GB/s}；P2P \tpnum{173.7 GB/s} & BF16 \tpnum{548.62 TF}；HBM \tpnum{2,736.5 GB/s}；P2P \tpnum{56.9 GB/s} \\
+    逐层拆解 $L=2048$ & GDN \tpnum{33.39}、Attn \tpnum{19.58}、CE \tpnum{74.25 ms} & 基线 Attn 51.41；BF16-MFMA 降至 \tpnum{22.82 ms} & 基线 GDN 55.00；原生核 \tpnum{48.41 ms}（1.23$\times$） \\
+    Stage-1 SFT 同基线 & \tpnum{1,135.5 tok/s}（\textbf{1.318$\times$}，MFU 27.35\%，95.20 GB） & \tpnum{888.1 tok/s}（\textbf{1.361$\times$}，MFU 18.13\%，97.24 GB） & \tpnum{645.4 tok/s}（\textbf{1.205$\times$}，MFU 19.32\%，63.35 GB） \\
+    Stage-1 SFT 峰值 & 同上（100\% AICore；$gc=1$ 达 1,045.0） & \tpnum{1,047.3 tok/s}（$ga=8$，MFU \textbf{21.39\%}，96.65 GB） & \tpnum{817.2 tok/s}（原生 GDN，MFU \textbf{24.23\%}，96.19 GB） \\
+    Stage-2 APO-zero & \tpnum{1.06 pairs/s}（\textbf{1.536$\times$}，94.98 GB） & \tpnum{0.87}（\textbf{1.475$\times$}）至峰值 \tpnum{0.88 pairs/s} & \tpnum{0.60}（1.364$\times$）至峰值 \tpnum{0.75 pairs/s}（\textbf{1.531$\times$}） \\
+    Stage-3 GSPO 更新 & \tpnum{2.14 seq/s}，\tpnum{1,093.1 tok/s}（\textbf{2.038$\times$}，113.46 GB） & \tpnum{1.70}（\textbf{2.881$\times$}）至峰值 \tpnum{1.78 seq/s}，\tpnum{913.6 tok/s} & \tpnum{1.11}（\textbf{2.775$\times$}）至峰值 \tpnum{1.52 seq/s}，\tpnum{776.6 tok/s}（1.652$\times$） \\
+    Stage-4 生产解码 & 48-GDN ACLGraph（0 误差）：$B=1,8,16,24$ 达 \tpnum{12.6, 81.7, 144.0, 188.6 tok/s} & 全 64L HIPGraph（\textbf{31/31} 一致）：$B=1\text{--}32$ 达 \tpnum{11.3, 98.6, 129.9, 132.7, 262.4 tok/s} & 48-GDN 静态图（\textbf{0 误差}）：$B=8,16,24$ 达 \tpnum{60.1, 102.3, 146.9 tok/s}；$B=1$ 3.7 \\
+    Stage-4 原型全图 & --- & 已达生产精确（见上行） & $B=1\text{--}32$ 达 18.0, 98.4, 154.1, 188.6, 213.1（注 2） \\
+    \tpbottomrule
+  \end{tabularx}
+  \tptablenote{注 1：三平台锁定同一主干提交（\tpcode{tensorplay-main@56e5bfef} 等），纯原生零外部框架依赖。因 C550 节点本地权重分片未完整，六段压测采用严格同构 27.11B 合成几何与 2.176 亿 LoRA 参数；真实权重完整产线见下节 SoulPlay-27B。注 2：C550 全 64L 原型图仅作吞吐摸底，单步存在 3.61 最大 logit 偏差（多步 3.83--3.93），生产精确口径以 48-GDN 零误差路径为准。注 3：昇腾 A3 上 \tpcode{tensorplay-npu 0.2.0} 相对参考昇腾栈 2.10.0.post7 在 38 项成对基准取得 24 胜 11 平 0 错（几何均值 \tpnum{1.168$\times$}），17 项前沿模型 Eager 提速 \tpnum{1.18$\times$--2.14$\times$}，ACLGraph 视觉与三维卷积提速 \tpnum{1.01$\times$--3.14$\times$}。}
+\end{table}
+
+这组跨越三家芯片架构、三种互联协议与两套指令集（aarch64 与 x86\_64）的实证数据表明：通过同一套 1F1B 流水与原生图捕获体系，昇腾 A3、海光 BW1000 与沐曦 C550 均在 128 GB 显存边界内实现了超过 \tpnum{88\%} 显存利用率下的稳定 GSPO 强化学习更新（流水线加速达 \tpnum{2.038$\times$--2.881$\times$}），并在生产精确解码路径上稳定释放批处理扩展红利。同一套训练与服务脚本无需为三家国产硬件改写模型代码，标志着异构国产算力的软件抽象层已真正跨越可用与好用之间的鸿沟。
+
+\subsection{从同源验证到公开交付：SoulPlay-27B 开源实证}
+
+衡量基础设施成熟度的终极试金石，在于其能否在国产算力产线上独立跑通真实模型产品，并接受公开基准的客观检验。2026 年 12 月，基于 \tpterm{Qwen/Qwen3.8-27B} 基座打造的 27B 中英双语多模态日常对话模型 \tpterm{SoulPlay-27B} 以 Apache-2.0 协议正式面向全球开源（同步发布于 Hugging Face、魔搭社区与 MegaHub）。该模型的后训练、偏好对齐、低比特量化与多格式导出全链路均在\textbf{国产沐曦 MetaX C550} 平台上依托 TensorPlay、megaTrain、MegaInfer 与 megaRL 原生栈端到端完成。
+
+在官方 EQ-Bench 50 题确定性公开评测协议（\tpcode{temperature=0.0}，\tpcode{max\_tokens=2048}）下，\tpterm{SoulPlay-27B}（BF16 全精度）取得 \tpnum{76.80} 分，解析率达 \tpnum{100\%}（50/50），平均绝对误差（MAE）低至 \tpnum{1.160}；较同基座对照模型 \tpterm{OmniDimen-e}（BF16 得分 \tpnum{73.60}、MAE \tpnum{1.320}；Q4\_K\_M 得分 \tpnum{72.80}、解析率 \tpnum{98\%}）领先 \tpnum{+3.20} 分且 MAE 降低 \tpnum{0.160}。秉持严谨的评测披露原则，需特别说明：\tpnum{76.80} 分为 BF16 全精度实测成绩，4-bit 量化发行版本尚未单独完成同套 50 题评测。为覆盖从数据中心到个人工作站的全谱系部署需求，SoulPlay-27B 同步交付三类均保留多模态图像理解能力的开源制品：BF16 全精度版（\tpnum{51.75 GiB}，适配 80 GB 单卡或双卡 48 GB）、原生 \tpcode{.mega} W4A16 量化版（\tpnum{18.12 GiB}，适配单卡 24 GB NVIDIA GPU 或沐曦 C550）以及附带 \tpcode{mmproj-F16} 视觉投影的 GGUF 通用发行版（\tpnum{15.84 GiB} \tpcode{Q4\_K\_M} 至 \tpnum{27.05 GiB} \tpcode{Q8\_0}，适配 24 GB 显存个人电脑或 32 GB 统一内存 Mac 设备）。
+
+\section{坦诚工程边界与待解挑战}
+
+技术白皮书的公信力不仅来自领先数字，同样来自对短板的清醒认知。表~\ref{tab:engineering-boundaries} 如实汇总了 TensorPlay v1.5 在当前版本中的六项已确认工程边界，并明确对应的后续攻关方向。
+
+\begin{table}[!htbp]
+  \centering
+  \caption{TensorPlay v1.5 现阶段已确认工程边界与演进规划}\label{tab:engineering-boundaries}
+  \fontsize{7.4}{9.6}\selectfont
+  \renewcommand{\arraystretch}{1.02}
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabularx}{\textwidth}{P{2.2cm} L >{\raggedright\arraybackslash}p{4.5cm}}
+    \tptoprule
+    \tpheadrow \tpth{受限维度} & \tpth{当前实测边界与根因} & \tpth{下一阶段演进方向} \\
+    \tpmidrule
+    MegaInfer 预填充与 $B=8$ & 2$\times$RTX 5090 大尺寸 Prefill（6.7k--12.9k vs 14.4k--24.0k tok/s）、$B=8$（0.88$\times$）与 $B=1, S=2048$（138.1 vs 200.5 tok/s）暂落后于特化引擎。 & 落地通用分块预填充与自动专家 GEMM 分块，坚持零硬编码。 \\
+    前沿注意力与巨核重叠 & 尚未内置绑定 Hopper FA-3 与 Blackwell FA-4（2-CTA MMA、TMEM、TMA），多卡巨核内计算通信重叠仍在研。 & 将前沿硬件原语接入 Stax 多 DSL 后端，补齐核内通信重叠。 \\
+    TensorRT NVFP4 校准 & 离线未校准 NVFP4 单层余弦相似度达 0.9910，但多层连续块衰减至 \tpnum{0.8719}。 & 生产启用须配合校准集 PTQ 或 QAT，强化自动敏感度护栏。 \\
+    树外插件与驱动边角 & 4 大插件纯 C11 边界切换持续推进；海光 DTK 26.04 下 HIP VMM 预留存在 OOM（关闭后 0 OOM）；C550 全 64L 原型图存 3.61 单步偏差。 & 推进厂商驱动协同修复与全量实机回归，完成 C550 全图数值收口。 \\
+    动态维与移动 NPU & 含数据依赖无界动态维度的子图自动跳过设备图捕获；\tpcode{.play v2} 移动 NPU 委派（QNN、CoreML、Ethos-U）尚在路线图阶段。 & 扩展符号形状边界推导覆盖面，分批开放移动 NPU 委派。 \\
+    公共 GPU 池与复数核 & 公开托管 CI 缺免费 GPU 池（49 个 GPU 分片运行于自托管集群）；GPU 线代后端暂缺非对称复数特征分解原生例程。 & 扩大社区共享算力验证节点，补全非对称复数特征分解内核。 \\
+    \tpbottomrule
+  \end{tabularx}
+\end{table}
+
+\FloatBarrier
+
+\section{长期主义与演进展望}
+
+人工智能基础设施的全球演进，是一场以十年为尺度的马拉松，而非一时一地的短跑。当模型参数、上下文长度与智能体交互轮次不断刷新上限，单点技巧与临时胶水终将在架构代际更迭中迅速折旧；唯有扎根于简洁的数学抽象、严谨的硬件物理与开放的工程标准，才能在漫长的技术周期中形成复利。
+
+站在 v1.5 这一里程碑之上，TensorPlay 社区将坚持长期主义，沿三条战略主线持续深耕：
+
+\begin{itemize}
+  \item \textbf{向架构深水区迈进，贯通新一代硬件物理：}持续深化 Stax Gen-3 多 DSL 编译器与底层微架构协同，全面释放新一代超节点高速互联、片上张量内存与微缩放 FP4 引擎潜能，在坚持统一中间表示的前提下不断逼近硬件物理极限。
+  \item \textbf{做厚跨芯片开放生态，加速国产算力正循环：}依托 84 符号 C11 稳定 ABI 与四层无环契约，持续深化与华为昇腾、海光 DCU、沐曦、寒武纪、摩尔线程、燧原等算力伙伴的联合研发，推动国产硬件与前沿模型从“单点适配”全面迈向“原生共设计”，以可复现的真实交付降低每一份有效算力的综合成本。
+  \item \textbf{面向智能体、具身智能与科学计算，构筑统一计算底座：}沿着双物理推理服务、训推数值同源异步强化学习与零 Python 端侧容器的技术路径，进一步打通云端大规模后训练与端侧亚毫秒级实时控制的边界，让开发者以一套清晰、透明、自主可控的开源基础设施，从容奔赴下一代通用智能时代。
+\end{itemize}
+
+从单卡峰值到系统级有效算力，从单一平台验证到三大国产算力同源闭环，TensorPlay 的每一步演进都以真实代码与真机数据为锚。我们诚邀全球研究者、系统工程师与硬件伙伴共同参与这场面向未来的基础软件长跑，以开放协作铸就历久弥新的计算基石。

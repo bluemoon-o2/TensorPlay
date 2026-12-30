@@ -1,0 +1,140 @@
+\chapter{全程序编译与云边端同源交付}
+\label{ch:compiler}
+
+动态执行赋予了算法研发极高的灵活性，但在生产负载中，频繁的 Python 解释器调度、细碎的内核启动以及逐算子往返高带宽显存，往往会吞噬掉硬件绝大部分理论性能。要让同一份模型代码既保留即时研发的直观体验，又能在云端异构卡与边缘设备上压榨出接近硬件极限的吞吐，必须依靠一套贯通前后端的全程序编译与交付体系。
+
+TensorPlay 的编译栈沿着“零开销前端捕获 $\to$ 中端图优化与显存最小割 $\to$ Stax Gen-3 多 DSL 持久协作巨核 $\to$ 零 Python 端侧与原生 TensorRT 混合执行”的主线构建。如图~\ref{fig:pipeline} 所示，动态路径与编译路径共享同一套 P10 运行时与 C11 稳定接口，彻底消除了“研发一套代码、上线重写一套”的工程断层。
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{../images/architecture/tp-pipeline-zh-light.png}
+  \caption{TensorPlay 动态执行与 Stax Gen-3 全程序编译双路径六阶段流水线}
+  \label{fig:pipeline}
+\end{figure}
+
+\section{低开销全程序图捕获与编译前端}
+
+编译器能否在真实生产中大规模启用，首要瓶颈往往不是生成代码的稳态速度，而是前端捕获、守卫校验与冷编译延迟是否足够低，以至于不会在动态形状、控制流分支或高频重启场景下反噬整体收益。
+
+\subsection{C++20 GraphCore IR、PEP 523 拦截与纳秒级守卫}
+
+TensorPlay 放弃了纯 Python 层的缓慢图表示，直接在 C++20 中实现了紧凑中间表示 \tpcode{GraphCore} IR，并通过 Python PEP 523 帧评估钩子直接拦截字节码执行。配合基于字典变更通知（\tpcode{PyDict\_Watch}）的守卫求值器，稳态帧校验与分发开销被压入纳秒区间：
+
+\begin{itemize}
+  \item \tpterm{极速图构建与模式匹配}：在 RTX 3090 同机对比参考框架 2.13.0+cu130，子图匹配速度提升 \tpnum{19.76$\times$}（0.0775 ms 对比 1.532 ms），符号形状环境推导提速 \tpnum{3.85$\times$}，完整构图、死代码消除与静态校验链路提速 \tpnum{2.24$\times$}。
+  \item \tpterm{纳秒级守卫与帧分发}：守卫求值耗时仅 \tpnum{34.1 ns}（提速 \tpnum{5.43$\times$}）；PEP 523 帧评估与编译帧分发分别提速 \tpnum{10.79$\times$}（0.715 $\mu$s，纯分发 68.8 ns）与 \tpnum{7.24$\times$}（1.255 $\mu$s，纯分发 55.6 ns）。
+  \item \tpterm{冷编译延迟压缩一个数量级}：单图冷编译耗时仅 \tpnum{0.956 ms}（对比 19.698 ms，提速 \tpnum{20.61$\times$}），含双子图断图（Graph Break）的冷编译仅 \tpnum{1.378 ms}（对比 43.311 ms，提速 \tpnum{31.44$\times$}）。
+\end{itemize}
+
+\subsection{距离加权最小割重物化与分布代价模型}
+
+面对深层 Transformer 与混合专家模型的显存压力，AOT 联合前反向编译层采用基于 Edmonds--Karp 最大流的距离加权最小割算法，在“保留激活占显存”与“反向重算耗算力”之间自动求取全局帕累托最优切分。每个候选张量节点 $v$ 的割边权重由字节占用、重算系数与复用距离共同决定：
+\begin{equation}
+  w(v) = \alpha(v)\,\left\lfloor \mathrm{nbytes}(v) \cdot 1.1^{\mathrm{clamp}(\mathrm{dist}(v),\,1,\,100)} \right\rfloor
+\end{equation}
+该模型倾向于重算廉价且跨越长距离才被再次消费的逐元素中间态，而保留高代价矩阵乘输出。在 4 层 Llama 加分类头与交叉熵的 BF16 训练中（$B=4, S=512, V=32\mathrm{k}$），这一策略直接将峰值显存由 644.9 MiB 压低至 \tpnum{609.2 MiB}（降幅 5.5\%），同时保持更快单步执行。
+
+在多卡编译场景下，编译器进一步引入跨卡 SBP 重切分通信代价模型：
+\begin{equation}
+  T_{\mathrm{reshard}}(S_{\mathrm{src}} \to S_{\mathrm{dst}}) = \alpha_{\mathrm{lat}} + \frac{\gamma(S_{\mathrm{src}}, S_{\mathrm{dst}}) \cdot \mathrm{nbytes}(T)}{B_{\mathrm{link}}}
+\end{equation}
+借助链路延迟 $\alpha_{\mathrm{lat}}$、拓扑通信因子 $\gamma$ 与实测互联带宽 $B_{\mathrm{link}}$，编译期即可自动规避冗余的全聚合与重分区通信。
+
+表~\ref{tab:graphcore-bench} 汇总了 GraphCore 编译栈在 RTX 3090 上跨越 11 项典型场景的实测表现，对应可视化结果见图~\ref{fig:compiler-trt} 左图。
+
+\begin{table}[htbp]
+  \centering
+  \caption{GraphCore 前端与中端编译链路实测对比（RTX 3090，除注明外为 BF16）}
+  \label{tab:graphcore-bench}
+  \begin{tabularx}{\textwidth}{L R R H}
+    \tptoprule
+    \tpheadrow
+    \tpth{基准场景} & \tpth{TensorPlay} & \tpth{参考框架 2.13.0} & \tpth{实测增益} \\
+    \tpmidrule
+    子图模式匹配 / 形状推导 & \tpnum{0.0775 / 0.145 ms} & 1.532 / 0.556 ms & \tpnum{19.76$\times$ / 3.85$\times$} \\
+    守卫求值 / PEP 523 帧分发 & \tpnum{34.1 ns / 0.715 $\mu$s} & 185 ns / 7.710 $\mu$s & \tpnum{5.43$\times$ / 10.79$\times$} \\
+    冷编译（单图 / 双子图断图） & \tpnum{0.956 / 1.378 ms} & 19.698 / 43.311 ms & \tpnum{20.61$\times$ / 31.44$\times$} \\
+    双子图断图 CUDA 推理 / 训练 & \tpnum{0.032 / 0.223 ms} & 0.040 / 0.517 ms & \tpnum{1.25$\times$ / 2.31$\times$} \\
+    4L Llama + LMHead + CE（低开销模式） & \tpnum{17.16 ms}（609.2 MiB） & 18.31 ms（644.9 MiB） & \tpnum{1.07$\times$}，峰值显存降 5.5\% \\
+    LLM CrossEntropy（$4096 \times 32000$） & \tpnum{1.31 ms} & 1.44 ms & \tpnum{1.09$\times$}（前向加反向） \\
+    ViT/BERT ($B=8$) / ResNet-50 ($B=32$) & \tpnum{1.84 / 0.88 ms} & 1.98 / 1.14 ms & \tpnum{1.07$\times$ / 1.29$\times$} \\
+    EfficientNet-B0 训练（FP32） & \tpnum{4.17 ms} & 15.26 ms & \tpnum{3.66$\times$} \\
+    Unbacked SymInt 动态 MoE 训练（8 专家） & \tpnum{3.293 ms} & 4.95 ms（Eager） & \tpnum{1.50$\times$} \\
+    分析型瓦片选型（视觉融合冷编译） & \tpnum{143.8 ms} & 3,394 ms（穷举调优） & 冷编译 \tpnum{23.6$\times$}，稳态 \tpnum{1.23$\times$} \\
+    \tpbottomrule
+  \end{tabularx}
+  \tptablenote{注：参考框架版本为 2.13.0+cu130；CUDA C++ Wrapper 在 10L 链与动态 4L MLP 上分别实现 1.12$\times$ 与 1.05$\times$ 提速；分析型瓦片选型在稠密矩阵乘上冷编译仅 115.2 ms、稳态达 1.44$\times$--1.53$\times$。}
+\end{table}
+
+\section{Stax Gen-3 多 DSL 融合与持久协作巨核}
+
+面对 32 线程束的 NVIDIA 架构与 64 线程束的 AMD、沐曦、海光架构并存的异构现实，传统单一代码生成后端极易陷入“为某一芯片手写特化、在其余芯片性能腰斩”的泥潭。Stax Gen-3 通过统一硬件描述、多内核语言无分叉协商与硬件安全底线门禁，将跨架构代码生成推进到工程可验证阶段。
+
+\subsection{32 目标硬件注册表与五类 DSL 无分叉协商}
+
+Stax Gen-3 内置覆盖 \tpnum{32} 种计算目标的统一硬件注册表（包含 7 款 NVIDIA GPU、4 款 AMD GPU、15 款国产智能加速器与 6 款边缘 CPU），以 16 项能力标志精确刻画矩阵核心、低比特指令、共享内存容量与波前宽度。
+
+在代码生成层，Stax Gen-3 不绑定单一领域语言，而是根据目标硬件与算子形态在 \tpterm{Triton、TileLang、CuTeDSL、TLE 与 Edge C++20} 五类内核 DSL 之间自动完成无分叉协商，并基于硬件缓存层级与带宽模型执行分析型瓦片选型，用百毫秒级静态推导替代数秒级的穷举自动调优。实机已在 CUDA 与沐曦 C550 上验证 TileLang 与 CuTeDSL 零拷贝 DLPack 互通，相对误差严格控制在 $6.45 \times 10^{-3}$ 以内。
+
+\subsection{两项硬件安全底线与白盒编译治理}
+
+将整层乃至多层 Transformer 与稀疏 MoE 融合为单个\tpterm{持久协作巨核}（Persistent Cooperative Megakernel），可大幅削减内核启动次数与全局显存往返，但也伴随着全网格屏障死锁与寄存器溢出暴跌的工程风险。Stax Gen-3 为此设立两道不可逾越的硬件安全底线：
+
+\begin{itemize}
+  \item \tpterm{线程束无关的 128 线程几何}：编译器按 $\mathrm{num\_warps} = 128 / \mathrm{warp\_size}$ 自动适配波前宽度——在 32 线程束架构上发射 4 束，在 64 线程束的 AMD 与沐曦架构上自动发射 2 束，彻底消除跨架构共享内存冲突与同步失衡。
+  \item \tpterm{编译后实测驻留准入门禁}：拒绝仅凭经验估算决定巨核并发度。编译器在完成底层二进制汇编后，直接读取驱动级实测寄存器占用（\tpcode{n\_regs}）与共享内存用量，强制校验\tpterm{寄存器零溢出（\tpcode{spills=0}）}且常驻活跃网格不超越多处理器物理槽位上限，从物理层面杜绝全网格协作死锁。
+\end{itemize}
+
+配合六阶段编译检查点、覆盖调度至底层汇编指令（SASS 与 HPCC LLIR）的三层静态分析器、固定桶复用暂存区（每桶约 18.67 MB）以及 8 目标异构泛化寻优门禁，Stax Gen-3 实现了完全白盒、可审计的高性能内核生成。如图~\ref{fig:stax-gen3} 所示，在 64 线程束国产沐曦 C550 上，160 专家稀疏 MoE 巨核单步提速高达 \tpnum{24.63$\times$}（W4A16 仅 178.4 $\mu$s），28 层 Qwen3-0.6B 解码内核启动次数从 392 次压至 28 次、提速 \tpnum{10.84$\times$}；在 RTX 3090 上，Paged-KV W4A16 28 层解码提速 \tpnum{9.56$\times$}（761.6 tok/s），Prefill 融合 SwiGLU 矩阵乘较 cuBLASLt 加 Triton 基线再快 1.05$\times$--1.27$\times$。
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/chart_stax_gen3.pdf}
+  \caption{Stax Gen-3 持久协作巨核在国产沐曦 C550、RTX 3090 与 ARM64 端侧的实测加速比}
+  \label{fig:stax-gen3}
+\end{figure}
+
+\section{零 Python \tpcode{.play v2} 端侧交付与原生 TensorRT 混合引擎}
+
+编译器的终点不仅是云端数据中心，更是机器人控制板、工业视觉终端与端侧移动计算平台。TensorPlay 通过统一二进制容器与原生推理引擎插件，打通了从云端训练到端侧脱机运行的最后一公里。
+
+\subsection{\tpcode{.play v2} 统一二进制容器与纯 C11 零 Python 运行时}
+
+\tpcode{.play v2} 是面向云边端同源交付设计的开放二进制容器格式：文件头按 64 字节对齐，权重张量与预编译硬件胖二进制按 4 KB 操作系统页边界严格对齐；容器彻底杜绝 pickle 任意代码执行风险，内建基于 SHA-256 的权重去重与全文 CRC32 完整性校验。
+
+在边缘与嵌入式目标上，纯 C11 零依赖运行时通过操作系统零拷贝内存映射（\tpcode{mmap}）直接挂载权重页，调度针对 AVX-512、AVX2、ARM64 NEON 与 RISC-V RVV 静态特化的零堆分配微核。实测表明，在 ARM64 平台上运行 Qwen3-0.6B 首层 \tpcode{Q4\_0} 量化解码，单层耗时从 FP32 的 0.672 ms 降至 \tpnum{0.367 ms}（\tpnum{1.83$\times$}），文件体积从 36 MB 级压至 \tpnum{5.62 MB}（压缩 \tpnum{6.40$\times$}），且与离线参考反量化数值误差严格为 \tpnum{0.00e+00}；面向机载控制端的静态机器人运动策略 AOT 产物更可小至 \tpnum{24 KB}，实现亚毫秒级零 Python 确定性控制。
+
+\subsection{原生 TensorRT v0.4.0 混合切分引擎}
+
+针对 NVIDIA 生产集群与具身视觉高吞吐场景，\tpcode{tensorplay-tensorrt} v0.4.0 提供 \tpnum{80} 个强类型算子转换器，可将卷积网络（CNN、ConvNeXt、MobileNet）、视觉 Transformer（Swin、ViT）、扩散 UNet 及大语言模型骨干直接编译为单一引擎，同时支持无环 TensorRT 与 Stax 混合子图切分——将不支持的动态控制流或前沿自定义算子留在原生 Stax 路径，其余主体以全速 TensorRT 引擎运行，并通过 \tpcode{refit()} 支持推理期权重原地热更新~\cite{cuda2026}。
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/chart_compiler_trt.pdf}
+  \caption{GraphCore 前端编译收益（左）与原生 TensorRT v0.4.0 多精度 LLaMA Block 提速（右）}
+  \label{fig:compiler-trt}
+\end{figure}
+
+表~\ref{tab:stax-trt-bench} 综合呈现了 Stax Gen-3 巨核、ARM64 零 Python 端侧与原生 TensorRT v0.4.0 的真机验证数据。需要坦诚指出的是，在 RTX 5090 的 NVFP4 块量化路径中，单层矩阵乘余弦相似度虽达 0.9910，但未经校准的离线多层块会降至 0.8719，因此在生产环境启用 4-bit 推理时建议配套校准集后训练量化或量化感知训练（QAT）。
+
+\begin{table}[htbp]
+  \centering
+  \caption{Stax Gen-3 持久协作巨核、端侧 \tpcode{.play v2} 与 TensorRT v0.4.0 实测总览}
+  \label{tab:stax-trt-bench}
+  \begin{tabularx}{\textwidth}{p{2.35cm} L R H}
+    \tptoprule
+    \tpheadrow
+    \tpth{硬件平台} & \tpth{执行路径与模型负载} & \tpth{实测延迟 / 吞吐} & \tpth{加速比与保真度校验} \\
+    \tpmidrule
+    MetaX C550 & MiniCPM5-15B 160E MoE（BF16 / W4A16） & \tpnum{188.8 / 178.4 $\mu$s} & \tpnum{23.27$\times$ / 24.63$\times$}（\tpcode{spills=0}，1 启动） \\
+    MetaX C550 & Qwen3-0.6B 28L 解码（Mega 1L / Paged W4A16） & \tpnum{211.8 / 195.5 tok/s} & \tpnum{10.84$\times$ / 10.01$\times$}（误差 $3.3 \times 10^{-3}$） \\
+    MetaX C550 & Qwen3-0.6B L0 批解码 MLP（$B=8$） & \tpnum{78.2 $\mu$s}（241.3 GB/s） & \tpnum{5.29$\times$}（$B=1$ 达 3.87$\times$--4.10$\times$） \\
+    RTX 3090 & Qwen3-0.6B 28L Paged-KV W4A16 解码 & \tpnum{1.313 ms}（761.6 tok/s） & \tpnum{9.56$\times$}（显存复用 2.75$\times$） \\
+    ARM64 NEON & Qwen3-0.6B L0 \tpcode{Q4\_0} \tpcode{.play v2} & \tpnum{0.367 ms}（5.62 MB） & \tpnum{1.83$\times$}，体积缩 \tpnum{6.40$\times$}，误差 \tpnum{0.00e+00} \\
+    RTX 5090 & TensorRT LLaMA Block（FP16 / FP8 / INT8+SQ） & \tpnum{0.133 / 0.111 / 0.095 ms} & \tpnum{5.65$\times$ / 6.80$\times$ / 7.97$\times$}（CosSim $\ge 0.9978$） \\
+    RTX 5090 & TensorRT LLaMA Block（NVFP4 Block-16） & \tpnum{0.078 ms}（7.15 MB） & \tpnum{9.62$\times$}（未校准多层 0.8719，需校准/QAT） \\
+    RTX 3090 & TensorRT LLaMA Block（FP16 / INT8+SQ） & \tpnum{0.366 / 0.252 ms} & \tpnum{6.95$\times$ / 10.10$\times$}（SmoothQuant 降噪 35.7$\times$） \\
+    \tpbottomrule
+  \end{tabularx}
+  \tptablenote{注：全部 GPU 巨核均通过编译后实测驱动级 \tpcode{n\_regs}/\tpcode{shared} 驻留门禁且寄存器零溢出；RTX 5090 TensorRT BF16 实测 0.170 ms（4.42$\times$）。}
+\end{table}

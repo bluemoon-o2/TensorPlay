@@ -1,0 +1,115 @@
+\chapter{大规模训练与异步强化学习闭环}\label{ch:training-rl}
+
+基础模型的能力边界正从单次静态预训练，快速转向持续后训练与长思维链强化学习。这一范式迁移使传统训练基础设施暴露出两处深层断层：在训练侧，超多专家稀疏混合架构与大词表引发严重的显存尖峰与内核碎片化；在强化学习侧，将异构推理引擎与独立训练框架硬性拼装，不仅带来沉重的进程启动与参数同步开销，更因跨栈数值舍入差异导致长序列策略优化发生漂移。TensorPlay 通过声明式分布式训练框架 \tpterm{megaTrain} 与全异步强化学习编排引擎 \tpterm{megaRL}，在同一底层算子与显存基座上彻底弥合这两道断层。
+
+\section{声明式多维并行与混合稀疏训练突破}
+
+大规模训练的工程复杂度往往不在于算法本身，而在于并行策略与模型定义的强耦合。每当集群拓扑、显存容量或模型结构变化，传统流程常需侵入式改写模型前向代码。megaTrain 将模型定义隔离于仅单向依赖 Layer 0 的纯净契约包，使并行切分、显存治理与优化器实例化彻底声明化。
+
+\subsection{声明式并行拓扑与零尖峰初始化}
+
+megaTrain 通过统一的 \tpcode{ParallelPlan} 抽象覆盖 \tpnum{11} 种主流并行组合——包括单卡、数据并行（DDP）、全分片数据并行（FSDP）、混合分片（HSDP）、张量并行（TP）、TP 与 FSDP 联合、流水线并行（PP）、PP 与 FSDP 联合、上下文并行（CP）、专家并行（EP）及高维复合拓扑——并正交提供序列并行（SP）、ZeRO-1、词表并行与稀疏逐层词法嵌入（PLE）分片 4 项开关，以及 \tpcode{Schedule1F1B}、\tpcode{ZeroBubble} 与 \tpcode{ScheduleDualPipeV} 三类流水调度器。
+
+在初始化路径上，系统严格执行“先按 \tpcode{DeviceMesh} 完成参数分片、后实例化本地优化器状态”的顺序协议，从根源消除多卡启动期的瞬时显存尖峰。针对长稳训练与下游微调，megaTrain 原生提供基于 \tpcode{.mega} 格式的原子化分布式检查点（完整保留设备、主机与数据加载器随机数状态，并与 Hugging Face \tpcode{safetensors} 双向互通），以及包含 LoRA、QLoRA（实现 \tpnum{3.85$\times$} 显存压缩）、DoRA 与 LoRA+ 的正交高效微调套件。
+
+\subsection{面向混合 MoE 架构的三大热路径突破}
+
+针对稀疏多专家与线性注意力混合模型在真实训练中的显存与算力瓶颈，megaTrain 落地了三项直击硬件热路径的核心优化：
+
+\begin{itemize}
+  \item \textbf{原地融合输出头与交叉熵：}跳过 $[B\times S, V]$ 巨型 logits 中间张量的显存物化，直接在片上分块完成矩阵投影、对数和指数归约与梯度回传。实测在 160M 稠密模型上提速 \tpnum{1.239$\times$} 并节省 \tpnum{2.0 GiB} 显存；在 151,936 大词表的 Qwen3-4B 与 Qwen3-8B 上直接削减峰值显存 \tpnum{10.6 GB}。
+  \item \textbf{外置逐层词法嵌入（PLE）零显存卸载：}针对 Qwen4 形态中体积高达 \tpnum{40 GB} 的 BF16 逐层词法嵌入表，系统将其全量驻留于锁页主机内存，加速器静态显存占用严格为 \tpnum{0 B}；前向仅经异步 DMA 搬运当前批次命中的稀疏行，反向直接在主机侧完成原地更新。
+  \item \textbf{固定词元预算打包与零同步分组 GEMM：}采用定额词元紧凑打包彻底消除变长样本的补零空转，并结合 Layer 0 零设备到主机同步的持久化 CUTLASS 分组矩阵乘核，将 256 专家路由循环收敛为单次满载核发射。
+\end{itemize}
+
+如图~\ref{fig:megatrain-qwen4} 与表~\ref{tab:megatrain-bench} 所示，在 NVIDIA RTX 3090 上，megaTrain 预训练 160.5M GPT 模型吞吐达 \tpnum{97,791 tok/s}，较 Megatron-Core 结合 Transformer Engine 基线（\tpnum{70,254 tok/s}）提速 \tpnum{1.392$\times$} 且显存降低 \tpnum{2.0 GiB}。在 2$\times$RTX 5090 面向 Qwen4 形态 256 专家 MoE 负载的评测中，megaTrain 在单卡、双卡 DDP 与双卡 EP 模式下分别实现 \tpnum{17.30$\times$}、\tpnum{12.52$\times$} 与 \tpnum{5.39$\times$} 加速；面对每卡承载 \tpnum{1.81B} 参数的 Qwen4-35B-A3B 单 3:1 混合块（4 层、$H=2048$、256 专家 Top-8、BF16），megaTrain 以每卡仅 \tpnum{20.4 GiB} 显存取得 \tpnum{99.6 ms} 单步耗时，较对比基线提速 \tpnum{11.68$\times$}（且基线在单卡下发生显存溢出）。在国产沐曦 MetaX C550 上，16K 长上下文 Qwen3-4B 全参微调与 Qwen3-8B LoRA 微调亦分别录得 \tpnum{115.6 TFLOPS} 与 \tpnum{132.3 TFLOPS} 的稳定有效算力。
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.92\textwidth]{figures/chart_megatrain_qwen4.pdf}
+  \caption{megaTrain 在 Qwen4 形态 256 专家 MoE 训练中的单步耗时对比}\label{fig:megatrain-qwen4}
+\end{figure}
+
+\begin{table}[tbp]
+  \centering
+  \caption{megaTrain 跨硬件平台大规模训练真机基准汇总}\label{tab:megatrain-bench}
+  \footnotesize
+  \renewcommand{\arraystretch}{1.15}
+  \setlength{\tabcolsep}{4.5pt}
+  \begin{tabularx}{\textwidth}{L r r H}
+    \tptoprule
+    \tpheadrow \tpth{硬件配置与训练负载} & \tpth{megaTrain} & \tpth{对照基线} & \tpth{实测增益与显存表现} \\
+    \tpmidrule
+    1$\times$RTX 3090 · GPT 160.5M 预训练（BF16） & \tpnum{97,791 tok/s} & 70,254 tok/s & \textbf{1.392$\times$}（对比 Megatron-Core+TE，省 2.0 GiB） \\
+    1$\times$RTX 5090 · Qwen4 220M 256E MoE（FP32） & \tpnum{35.5 ms/步} & 614.0 ms/步 & \textbf{17.30$\times$} \\
+    2$\times$RTX 5090 · Qwen4 220M 256E（2$\times$DDP） & \tpnum{50.4 ms/步} & 631.0 ms/步 & \textbf{12.52$\times$} \\
+    2$\times$RTX 5090 · Qwen4 220M 256E（2$\times$EP） & \tpnum{34.7 ms/步} & 187.0 ms/步 & \textbf{5.39$\times$} \\
+    2$\times$RTX 5090 · Qwen4-35B-A3B 3:1 块（2$\times$EP） & \tpnum{99.6 ms/步} & 1,164.0 ms/步 & \textbf{11.68$\times$}（20.4 GiB每卡，基线单卡 OOM） \\
+    1$\times$MetaX C550 · Qwen3-4B 全参（16K BF16） & \tpnum{3,742 tok/s} & --- & \textbf{115.6 TFLOPS}（融合 CE 省 10.6 GB） \\
+    1$\times$MetaX C550 · Qwen3-8B LoRA（16K BF16） & \tpnum{2,787 tok/s} & --- & \textbf{132.3 TFLOPS}（GQA \tpcode{with\_lse}） \\
+    \tpbottomrule
+  \end{tabularx}
+  \tptablenote{注：Qwen4-35B-A3B 单 3:1 混合块包含 4 层（$H=2048$，256 专家 Top-8，BF16，每卡承载 1.81B 参数）。}
+\end{table}
+
+\section{训推数值同源：长思维链强化学习的根本解法}
+
+在大规模推理模型后训练中，强化学习已演变为计算占比最高、系统最脆弱的环节。主流开源方案通常将外部分布式调度框架、独立推理引擎与独立训练栈通过序列化边界强行拼装，由此埋下难以根除的数值隐患：由于推理侧与训练侧采用截然不同的注意力实现、归一化累加顺序与低比特反量化路径，两者计算出的对数概率（log-prob）在单步上虽仅有微小舍入误差，但当强化学习扩展至数千词元的长思维链（Long-CoT）轨迹时，微差会沿自回归序列指数级累积，致使重要性采样比值失真、优势估计偏离真实策略分布，最终引发奖励塌缩或被迫大幅收紧裁剪阈值。
+
+TensorPlay 从架构根源解决了这一顽疾。\tpterm{megaRL} 不再拼装第三方引擎，而是直接复用 \tpterm{MegaInfer} 承担轨迹采样、直接复用 \tpterm{megaTrain}（\tpcode{StepExecutor}）执行策略梯度更新，两者共享同一份 Day-0 校验的 \tpcode{manifest.json} 模型契约，并全部下沉至完全相同的 Layer 0 \tpcode{P10} 算子与低比特内核。这种\textbf{训推数值同源}的设计使采样分布与更新分布在结构上保持一致，无需为跨引擎差异付出高昂的校准代价；即便在刻意启用更低比特量化采样以进一步压低推理成本的场景下，框架亦内置 4 种训推对数概率偏差校正估计器，以可控误差边界保障长思维链策略收敛的稳定性。
+
+\section{全异步强化学习解耦与零拷贝权重同步}
+
+解决数值漂移之后，制约大规模强化学习吞吐的核心瓶颈便集中于“采样长尾空等”与“权重同步停顿”。同步强化学习循环要求所有采样轨迹全部生成完毕后方能启动训练更新，少量超长推理样本即可令整群计算卡长期闲置；而每次策略更新后经由主机内存序列化再广播至推理侧，又会在显存占用与互联带宽上形成双重瓶颈。
+
+\subsection{陈旧度预算准入与零副本解析权重逆推}
+
+受异步强化学习调度理论启发 \cite{fu2025areal}，megaRL 采用完全解耦的异步架构：采样节点持续流式产出轨迹，训练节点按固定微批持续迭代，两者之间通过受控的陈旧度预算准入机制维持吞吐与策略新鲜度的动态平衡：
+
+\begin{equation}\label{eq:staleness-budget}
+  N_{\mathrm{inflight}} + N_{\mathrm{ready}} \le \left(\eta_{\mathrm{max}} + 1\right) \cdot B_{\mathrm{train}}
+\end{equation}
+
+其中 $N_{\mathrm{inflight}}$ 与 $N_{\mathrm{ready}}$ 分别表示正在生成的在途轨迹数与已就绪轨迹数，$B_{\mathrm{train}}$ 为单次策略更新所需批大小，$\eta_{\mathrm{max}}$ 为允许的最大策略版本陈旧度上限。该约束既消除了同步栅栏导致的长尾气泡，又防止过旧轨迹污染梯度方向。
+
+在训练侧向采样侧分发新权重的路径上，若要在不引入额外显存拷贝的前提下仅传输增量变化，传统方案不得不预先保留一份完整的更新前 FP32 权重副本。megaRL 利用 AdamW 优化器更新方程的可逆性，提出\textbf{零副本解析权重逆推}机制：在优化器原地完成参数更新后，利用当前参数 $\theta_t$ 与优化器已驻留的一阶、二阶偏差校正矩估计 $\hat{m}_t$、$\hat{v}_t$，直接解析还原更新前参数 $\theta_{t-1}$ 并求取参数增量：
+
+\begin{equation}\label{eq:adamw-inverse}
+  \theta_{t-1} = \frac{\theta_t + \alpha_t \cdot \dfrac{\hat{m}_t}{\sqrt{\hat{v}_t} + \epsilon}}{1 - \alpha_t \lambda}
+\end{equation}
+
+其中 $\alpha_t$ 为当前步学习率，$\lambda$ 为权重衰减系数，$\epsilon$ 为数值稳定项。借助该解析逆推，系统无需在显存中维护任何更新前权重副本；稀疏增量流经 \tpcode{WeightDeltaStream}（\tpcode{MGWS} v1 协议）可将同步网络流量压缩至全量 BF16 权重的 \tpnum{1\%--3\%}，并在接收端以零主机拷贝方式直接覆写驱动级 VMM 映射的物理页，令采样侧已捕获的 CUDA Graph 全程保持不断裂。
+
+\subsection{统一策略优化族与 veRL 0.10.0 实证对比}
+
+在算法表达层，megaRL 将主流后训练与强化学习范式收敛为单一策略优化套件，原生内置 \tpnum{11} 种策略目标——涵盖 GRPO \cite{shao2024grpo}、BNPO、Dr.GRPO、DAPO、PPO、CISPO、SAPO、GSPO、VESPO、DPO 与 OPD——并配合 \tpcode{CoFork} 共享前缀分叉调度显著降低多候选采样计算冗余。针对前沿研究方向，独立隔离配方仓 \tpcode{megarl-recipes} 已覆盖 10 篇扩散语言模型（dLLM）强化学习算法、视觉语言动作模型（VLA）、计算机操控智能体（CUA 2.0）及标准化交互环境套件 \tpcode{rl\_envs}。
+
+图~\ref{fig:megarl-vs-verl} 与表~\ref{tab:megarl-bench} 呈现了 megaRL 全栈在 2$\times$RTX 5090 实机上与官方 \tpterm{veRL 0.10.0}（基于 Ray 与 vLLM 组合）的端到端对比。在真实权重 \tpterm{Qwen3-1.7B} GRPO 闭环中，megaRL 将冷启动至首步就绪耗时由约 \tpnum{120.0 s} 压降至 \tpnum{2.09 s}（提速 \tpnum{57.4$\times$}）；3.44 GB 权重同步耗时由 \tpnum{749.3 ms} 降至 \tpnum{70.4 ms}（有效带宽达 \tpnum{48.89 GB/s}，提速 \tpnum{10.64$\times$}）；整步中位耗时由 \tpnum{4,134.3 ms} 降至 \tpnum{866.3 ms}（提速 \tpnum{4.77$\times$}），单卡有效吞吐达 \tpnum{923.5 tok/s/GPU}（提速 \tpnum{4.98$\times$}）。在 \tpterm{Qwen4-MoE 220M} 分离式 GRPO 场景下，单步总耗时由 \tpnum{403.03 ms} 压缩至 \tpnum{60.90 ms}（提速 \tpnum{6.55$\times$}）。此外，该完整闭环亦已在 ARM64 架构的国产沐曦 MetaX C550 节点上完成 \tpterm{Qwen3-0.6B} 端到端 GRPO 验证（16 条轨迹采样后 \tpnum{512.5 ms} 完成 LoRA 策略更新）。
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.92\textwidth]{figures/chart_megarl_vs_verl.pdf}
+  \caption{megaRL 与官方 veRL 0.10.0 的 GRPO 分阶段耗时对比}\label{fig:megarl-vs-verl}
+\end{figure}
+
+\begin{table}[tbp]
+  \centering
+  \caption{megaRL 全栈与官方 veRL 0.10.0 真机性能对比}\label{tab:megarl-bench}
+  \footnotesize
+  \renewcommand{\arraystretch}{1.15}
+  \setlength{\tabcolsep}{4.5pt}
+  \begin{tabularx}{\textwidth}{L r r H}
+    \tptoprule
+    \tpheadrow \tpth{评测维度与工作负载} & \tpth{megaRL 全栈} & \tpth{veRL 0.10.0} & \tpth{实测提速与备注} \\
+    \tpmidrule
+    冷启动至首步就绪（2$\times$RTX 5090） & \tpnum{2.09 s} & 约 120.0 s & \textbf{57.4$\times$} \\
+    Qwen3-1.7B Rollout 轨迹采样 & \tpnum{493.0 ms} & 2,072.6 ms & \textbf{4.20$\times$} \\
+    Qwen3-1.7B GRPO 与 Ref 策略更新 & \tpnum{300.0 ms} & 1,200.3 ms & \textbf{4.00$\times$} \\
+    3.44 GB 跨引擎权重同步 & \tpnum{70.4 ms} & 749.3 ms & \textbf{10.64$\times$}（带宽 \tpnum{48.89 GB/s}） \\
+    Qwen3-1.7B 整步中位耗时与单卡吞吐 & \tpnum{866.3 ms} & 4,134.3 ms & \textbf{4.77$\times$}（923.5 vs 185.3 tok/s/GPU，\textbf{4.98$\times$}） \\
+    Qwen4-MoE 220M 分离式 GRPO 整步 & \tpnum{60.90 ms} & 403.03 ms & \textbf{6.55$\times$}（8.46 + 43.16 + 9.26 ms） \\
+    MetaX C550（ARM64）Qwen3-0.6B 闭环 & \tpnum{512.5 ms} 更新 & --- & 16 条轨迹端到端 LoRA GRPO 闭环通过 \\
+    \tpbottomrule
+  \end{tabularx}
+  \tptablenote{注：veRL 0.10.0 基线运行于官方 Ray 结合 vLLM 架构；Qwen4-MoE 220M 分离式整步三段分解依次为 Rollout 采样、策略更新与权重同步。}
+\end{table}

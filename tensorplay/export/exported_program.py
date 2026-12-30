@@ -52,8 +52,8 @@ class ModuleCallSignature:
         """Rename references to ``original_node`` with ``new_node`` across inputs and outputs.
 
         Args:
-            original_node (Node | str): Original node or node name to replace.
-            new_node (Node | str): Replacement node or node name.
+            original_node (tensorplay.graph.Node | str): Original node or node name to replace.
+            new_node (tensorplay.graph.Node | str): Replacement node or node name.
         """
         old_name = getattr(original_node, "name", original_node)
         new_name = getattr(new_node, "name", new_node)

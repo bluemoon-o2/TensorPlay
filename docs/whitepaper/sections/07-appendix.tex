@@ -1,0 +1,90 @@
+\tpunnumberedchapter{附录\hspace{0.55em}核心技术规格与术语速查}\label{app:reference}
+
+本附录集中收录 TensorPlay v1.5 公开仓库与模块映射、核心构建及运行时环境变量、标准安装与复现验证命令，以及全书高频技术缩略语速查表，供工程集成与基准复现快速查阅。
+
+\subsection{核心模块与仓库架构映射}
+
+{\fontsize{7.5}{10.0}\selectfont
+\renewcommand{\arraystretch}{1.05}
+\setlength{\tabcolsep}{4pt}
+\noindent\begin{tabularx}{\textwidth}{P{3.3cm} L}
+  \tptoprule
+  \tpheadrow \tpth{仓库或模块层} & \tpth{核心职责与公开子目录映射} \\
+  \tpmidrule
+  核心底座（\tpcode{tensorplay-main}） & \tpcode{p10/}（张量模型、128 位分发、\tpcode{stable/c\_api.h} 84 符号、VMM 与融合核）；\tpcode{tpx/}（显式 DAG 反向与前向 AD）；\tpcode{ops/mega.py}（13 加速契约）；\tpcode{accelerator/graphs.py}（设备无关图）；\tpcode{compiler/backends/stax/}（Stax Gen-3）；\tpcode{export/play/}（\tpcode{.play v2}）；\tpcode{serve/}（\tpcode{GraphRuntime}、\tpcode{DynamicBatcher}、\tpcode{GraphEnsemble}）；\tpcode{nn/}（VMM 与 Slab 缓存）；\tpcode{ao}、\tpcode{vision}、\tpcode{snn}、\tpcode{quantum}、\tpcode{lumen} 与 \tpcode{metrics}。 \\
+  分布式训练（\tpcode{megaTrain}） & \tpcode{src/megatrain/}（\tpcode{TrainRuntime}、\tpcode{StepExecutor}、\tpcode{ParallelPlan}、\tpcode{BaseTrainer.for\_vision}）；\tpcode{packages/mega-model/}（纯标准库 \tpcode{mega\_spec} 与纯模型 \tpcode{mega\_models}）；\tpcode{recipes/}（隔离训练配方）。 \\
+  推理服务（\tpcode{megaInfer}） & \tpcode{src/megainfer/}（\tpcode{TokenRuntime}、\tpcode{DraftSource}）；\tpcode{rust/control-plane/}（5 个 Rust Crates：\tpcode{protocol}、\tpcode{observability}、\tpcode{radix}、\tpcode{router}、\tpcode{gateway}）；\tpcode{recipes/}（扩散、具身、物理与 CUA 配方）。 \\
+  强化学习（\tpcode{megaRL}） & \tpcode{src/megarl/}（\tpcode{OrchestrationRuntime}、\tpcode{WeightDeltaStream} \tpcode{MGWS} v1、\tpcode{UnifiedRuntimeLifecycle}、\tpcode{CoForkCoordinator}）；\tpcode{rust/}（9 个底层 Crates）；\tpcode{recipes/}（10 篇 dLLM RL、VLA、CUA 2.0 与 \tpcode{rl\_envs}）。 \\
+  观测、编译与插件生态 & \tpcode{tensorplay-observability/}（\tpcode{EvidenceLedger} 与 \tpcode{EvidenceSearch}）；\tpcode{tensorplay-tensorrt/}（v0.4.0，80 转换器）；\tpcode{megatensors/}（\tpcode{.mega} 开放格式）；\tpcode{tensorplay-\{npu,musa,mlu,gcu\}/}（4 大树外插件）。 \\
+  \tpbottomrule
+\end{tabularx}}
+
+\subsection{关键构建开关与运行时环境变量}
+
+{\fontsize{7.5}{10.0}\selectfont
+\renewcommand{\arraystretch}{1.05}
+\setlength{\tabcolsep}{4pt}
+\noindent\begin{tabularx}{\textwidth}{P{5.4cm} L}
+  \tptoprule
+  \tpheadrow \tpth{变量或编译开关} & \tpth{作用范围与典型取值说明} \\
+  \tpmidrule
+  \tpcode{USE\_CUDA}、\tpcode{USE\_ROCM}、\tpcode{USE\_METAX}、\tpcode{USE\_COREX}、\tpcode{USE\_DCU} & 树内五选一互斥主加速后端开关；搭配可独立共存的 \tpcode{USE\_VULKAN}、\tpcode{USE\_MPS} 及通用库开关 \tpcode{USE\_BLAS}、\tpcode{USE\_ONEDNN}。 \\
+  \tpcode{TP\_CUDA\_ARCH\_LIST} & 指定目标 CUDA 计算能力列表，例如 \tpcode{"7.5;8.0;8.6;9.0;10.0;12.0"}。 \\
+  \tpcode{TP\_MACA\_OFFLOAD\_COMPRESS} & 设为 \tpcode{ON} 开启沐曦设备代码压缩，将 \tpcode{libp10.so} 缩减 10$\times$ 至 223.5 MB。 \\
+  \tpcode{TP\_CUDA\_ALLOC\_CONF} 与 \tpcode{TP\_NPU\_ALLOC\_CONF} & 显存分配策略；设 \tpcode{expandable\_segments:True} 启用可扩展虚拟段（海光 DTK 26.04 建议关闭）。 \\
+  \tpcode{TP\_TUNABLEOP\_*} & 在线算子寻优控制组，含 \tpcode{ENABLED}、\tpcode{TUNING} 与持久化路径 \tpcode{FILENAME}。 \\
+  \tpcode{TP\_NCCL\_TRACE\_BUFFER\_SIZE} & 配置原生 NCCL 飞行记录器环形缓冲区容量，便于死锁与通信故障回溯。 \\
+  {\fontsize{6.8}{9.2}\selectfont\tpcode{TENSORPLAY\_DEVICE\_BACKEND\_AUTOLOAD}} & 控制树外 \tpcode{PrivateUse1} 硬件插件自动发现与按需加载。 \\
+  {\fontsize{6.8}{9.2}\selectfont\tpcode{TENSORPLAY\_VISION\_MANIFEST}} 与 {\fontsize{6.8}{9.2}\selectfont\tpcode{TENSORPLAY\_VISION\_MIRROR}} & 覆盖 Hub v2 视觉清单路径与镜像源协议（支持 \tpcode{https://}、\tpcode{mega://} 与 \tpcode{file://}）。 \\
+  \tpcode{MAX\_JOBS} 与 \tpcode{DEBUG} & 控制源码并行编译并发度与调试符号开关。 \\
+  \tpbottomrule
+\end{tabularx}}
+
+\subsection{标准安装与复现验证命令摘要}
+
+{\fontsize{7.5}{10.2}\selectfont
+\renewcommand{\arraystretch}{1.08}
+\setlength{\tabcolsep}{4pt}
+\noindent\begin{tabularx}{\textwidth}{P{3.0cm} L}
+  \tptoprule
+  \tpheadrow \tpth{操作场景} & \tpth{标准命令与参数说明} \\
+  \tpmidrule
+  核心与异构安装 & {\ttfamily pip install tensorplay --upgrade}；CUDA 13.2 与 ROCm 10.2 附加 {\ttfamily --index-url https://download.tensorplay.cn/whl/cu132/}（或 {\ttfamily rocm102/}）；树外插件执行 {\ttfamily pip install tensorplay-\{npu,mlu,musa,gcu\}}。 \\
+  测试与编译器门禁 & 全量单测：{\ttfamily pytest test/ -q}；Stax 静态剖析：{\ttfamily python3 -m tensorplay.compiler.backends.stax.analyze ./triton\_cache --target auto}；容器校验：{\ttfamily python3 -m tensorplay.export.play verify model\_fat.play}；泛化门禁：{\ttfamily python3 -m tools.tp\_opt gate-generalization}。 \\
+  核心基准复现 & 位于 {\ttfamily benchmark/} 目录，依次运行 {\ttfamily bench\_nextgen\_proof.py}、{\ttfamily bench\_graph\_vs\_fx.py}、{\ttfamily bench\_compile\_vs\_inductor.py} 与 {\ttfamily bench\_ao\_nextgen.py}，附加 {\ttfamily --json-out} 导出原始记录。 \\
+  \tpbottomrule
+\end{tabularx}}
+
+\subsection{核心缩略语速查表}
+
+{\fontsize{7.4}{9.8}\selectfont
+\renewcommand{\arraystretch}{1.05}
+\setlength{\tabcolsep}{3.5pt}
+\noindent\begin{tabularx}{\textwidth}{P{1.15cm} L P{1.15cm} L P{1.15cm} L}
+  \tptoprule
+  \tpheadrow \tpth{缩写} & \tpth{中文释义} & \tpth{缩写} & \tpth{中文释义} & \tpth{缩写} & \tpth{中文释义} \\
+  \tpmidrule
+  ABI & 应用程序二进制接口 & GQA & 分组查询注意力 & PLE & 逐层词法嵌入 \\
+  AD & 自动微分 & GRPO & 组相对策略优化 & PP & 流水线并行 \\
+  AMP & 自动混合精度 & GSPO & 组序列级策略优化 & PTQ & 训练后量化 \\
+  AOT & 提前编译 & HSDP & 混合分片数据并行 & QAT & 量化感知训练 \\
+  BPTT & 随时间反向传播 & IR & 中间表示 & RCU & 读拷贝更新无锁同步 \\
+  CoW & 写时复制 & JVP & 雅可比向量积（前向） & RoPE & 旋转位置编码 \\
+  CP & 上下文并行 & KV & 注意力键值缓存 & SBO & 空间块偏移调度 \\
+  CSA & 压缩稀疏注意力 & LSE & 对数和指数归约统计量 & SBP & 切分广播部分和签名 \\
+  CUA & 计算机操控智能体 & MCP & 模型上下文协议 & SDPA & 缩放点积注意力 \\
+  DAG & 有向无环图 & MFU & 模型算力利用率 & SNN & 脉冲神经网络 \\
+  DCE & 死代码消除 & MLA & 多头潜在注意力 & SP & 序列并行 \\
+  DCP & 分布式检查点 & MoE & 混合专家架构 & TOML & 显式配置标记语言 \\
+  DDP & 分布式数据并行 & MTP & 多词元预测 & TP & 张量并行 \\
+  dLLM & 扩散大语言模型 & NHWC & 通道在后张量布局 & TPOT & 每输出词元耗时 \\
+  DPO & 直接偏好优化 & NJT & 嵌套锯齿张量 & VJP & 向量雅可比积（反向） \\
+  DSL & 领域特定语言 & OPD & 在线策略蒸馏 & VLA & 视觉语言动作模型 \\
+  EP & 专家并行 & OTLP & 开放遥测线协议 & VLM & 视觉语言多模态模型 \\
+  FSDP & 全分片数据并行 & PDL & 程序级依赖发射 & VMM & 驱动级虚拟内存管理 \\
+  GDN & 门控增量网络 & & & & \\
+  \tpbottomrule
+\end{tabularx}}
+
+\vfill
+\tpcolophon

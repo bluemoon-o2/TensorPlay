@@ -1,0 +1,131 @@
+\chapter{统一执行底座与异构硬件抽象}
+\label{ch:core}
+
+无论上层编译器与分布式系统如何演进，每一次张量创建、每一次算子分发、每一次显存回收与梯度累加，最终都要落回运行时底座。若底座存在对象膨胀、全局锁争用或脆弱的跨语言耦合，高并发与多卡扩展就会在微秒级开销的累积下迅速失速。
+
+TensorPlay 的 Layer 0 执行底座由张量核心 P10 与自动微分引擎 TPX 共同构成。围绕“极简内存布局、零锁高并发分发、稳定二进制边界、统一硬件契约”四项原则，底座为上层全部训练、推理与强化学习系统提供了确定性的性能基线。
+
+\section{紧凑张量对象模型与双通道显存治理}
+
+在高频动态执行场景中，主机端 CPU 往往先于加速卡触及瓶颈。优化主机开销的起点，是将最核心的张量对象严格压入现代处理器的缓存行预算之内，并消除不必要的堆分配与原子争用。
+
+\subsection{单字侵入式引用计数与缓存行对齐布局}
+
+P10 为全部核心运行时对象统一采用 64 位单字侵入式引用计数：低 32 位记录强引用，次 31 位记录弱引用，最高位（bit 63）作为跨语言对象保留标志。当对象为唯一强引用持有者且未置保留标志时，析构路径直接跳过原子写回，消除缓存一致性风暴，同时在机制上根绝了 Python 与 C++ 之间的跨语言引用环。
+
+在对象体积上，P10 实施严格的编译期静态字节预算约束：
+
+\begin{itemize}
+  \item \tpterm{存储句柄（StorageImpl）$\le 96$ 字节}：内嵌删除器与无分支写时复制（CoW）状态，支持跨设备共享底层缓冲区。
+  \item \tpterm{形状与步长（SizesAndStrides）$= 96$ 字节}：5 维及以下张量完全内联，零额外堆分配，直接覆盖 99\% 以上的常规张量操作。
+  \item \tpterm{张量实现（TensorImpl）$\le 216$ 字节}：内联缓存 128 位分发键集与延迟视图标志，将自动微分元数据、命名维度等冷字段通过单指针隔离，确保热路径访问高度局部化。
+  \item \tpterm{七阶段统一张量迭代器（TensorIterator）}：将广播推导、类型提升、内存重叠检测、步长重排、连续维合并与 32 位快速索引切分收束至同一条流水线，为逐元素与归约算子提供一致的访存带宽上限。
+\end{itemize}
+
+\subsection{流序缓存池与驱动级固定虚拟地址空间}
+
+面向异构计算图录制与超长上下文负载，P10 在显存层实施\tpterm{物理隔离的双通道治理}：
+
+\begin{itemize}
+  \item \tpterm{流序缓存分配器}：按 1 MiB 阈值隔离大小块，在同计算流内实现零主机同步的即时复用；在显存高压区间启用驱动级可扩展虚拟内存段，显著缓解碎片引起的假性显存溢出。
+  \item \tpterm{驱动级 VMM Arena}：为分页 KV 缓存与静态工作区预留 2 MiB 对齐的具名固定虚拟地址窗口，与动态流序张量池物理隔离。由于虚拟地址在显存换出与恢复期间恒定不变，已录制的计算图无需重新捕获即可直接安全复播。
+\end{itemize}
+
+\section{128-bit 无锁分发与纯 C11 Stable ABI}
+
+支撑 12 个异构硬件后端与三千余个算子契约，同时不牺牲单算子微秒级延迟，核心在于一套正交可扩展的无锁分发机制，以及一条永不因 C++ 编译器或标准库变化而断裂的二进制边界。
+
+\subsection{128-bit 正交分发键集与 RCU 无锁注册}
+
+P10 的分发键集由一对 64 位寄存器字构成，借助硬件前导零计数指令在 $O(1)$ 时间内完成最高优先级分发键解析。128 位空间当前规范分配了 \tpnum{85} 个功能键，并预留 \tpnum{43} 个演进位：
+
+\begin{itemize}
+  \item \tpterm{底层硬件与视图层（bits 0--19）}：涵盖 17 个物理与虚拟后端键及 3 个延迟视图键。
+  \item \tpterm{语言与自动变换层（bits 20--74）}：依次排布 4 个语言拦截器键、17 个自动微分键、17 个自动混合精度（AMP）键与 17 个向量化批处理（\tpcode{vmap}）键。
+  \item \tpterm{回退与高阶函数层（bits 75--84）}：包含 4 个复合回退键与 6 个高阶函数变换键，其余 bits 85--127 面向未来架构演进保持洁净预留。
+\end{itemize}
+
+算子注册表采用无锁读拷贝更新（RCU）结构配合 85 槽原子分发表，完整承载 \tpnum{3,402} 个原生算子契约。实测表明，自定义算子空载分发耗时仅 \tpnum{0.31--0.32 $\mu$s}，较参考框架 2.13.0+cu130 提速 \tpnum{10.24$\times$--10.84$\times$}；在 CPU、CUDA 与 Vulkan 路径上，框架分发自身引入的开销均低于 \tpnum{1\%}。
+
+\subsection{84 符号纯 C11 Stable ABI 与 12 类硬件生态}
+
+传统深度学习框架的树外芯片插件长期受困于 C++ ABI 脆弱性：一旦宿主机切换编译器、调整标准库版本或修改内部类成员布局，所有外部插件都必须重新适配编译。TensorPlay 选择以\tpterm{纯 C11 Stable ABI v1.0}彻底终结这一顽疾。
+
+该边界仅导出 \tpnum{84} 个纯 C 符号，严格禁止任何 C++ STL 容器、RTTI 类型信息与跨边界异常穿透；全部对象交互通过不透明句柄、整型状态码、线程局部诊断文本与带尺寸字段的自描述虚表完成，并内建批量主机回退通道，允许新芯片在适配初期以极低门槛跑通完整模型，再逐个替换为原生高性能核。
+
+如表~\ref{tab:backends} 所示，这一边界支撑了 8 个树内后端与 4 个树外独立硬件插件的统一接入，覆盖商用 GPU、通用处理器与主流国产智能计算卡。
+
+\begin{table}[htbp]
+  \centering
+  \caption{TensorPlay v1.5 十二类规范化硬件后端架构与交付状态总览}
+  \label{tab:backends}
+  \begin{tabularx}{\textwidth}{p{1.65cm} p{2.35cm} L H}
+    \tptoprule
+    \tpheadrow
+    \tpth{接入形态} & \tpth{后端名称} & \tpth{目标硬件与原生工具链} & \tpth{核心工程与实测表现} \\
+    \tpmidrule
+    树内通用 & CPU & x86\_64、aarch64、RISC-V（SIMD、oneDNN、BLAS） & 小算子即时执行 \tpnum{1.18$\times$--3.31$\times$}；指标归约最高 26$\times$ \\
+    树内互斥 & CUDA & NVIDIA SM 7.5--12.0（CUDA 13.2、cuBLASLt、CuTe） & 复数线代 1,481$\times$--1,950$\times$；2:4 稀疏与原生分组 GEMM \\
+    树内互斥 & ROCm / HIP & AMD gfx90a--gfx1201（ROCm 10.2、MIOpen） & 共享 64 线程束波前几何优化与编译通路 \\
+    树内互斥 & MetaX（沐曦） & C550 / C500（HPCC 3.8.2.5、MACA、HCCL） & FP16 270.8 TF；库体缩 10$\times$ 至 223.5 MB；24/24 验证通过 \\
+    树内互斥 & CoreX（天数） & 天垓、智铠（CoreX SDK、Clang 管线） & 原生后端集成，自动拆解 64 位原子归约 \\
+    树内互斥 & Hygon DCU & BW1000 / K100-AI（DTK 26.04/26.10、RCCL） & FA-2 提速 7.74$\times$--9.78$\times$；BF16 335.26 TF；126/126 全绿 \\
+    树内共存 & Vulkan & 任意 Vulkan 1.0+ 图形处理器 & 576 算子注册 + 302 GLSL 计算着色器；分发开销 $<1\%$ \\
+    树内共存 & Apple MPS & Apple Silicon / Metal（macOS 默认内置） & 282 算子原生 Metal 实现，CI 性能底线看护 \\
+    树外插件 & 华为昇腾 NPU & 昇腾 910 系列（CANN 9.2.0、ACLGraph、HCCL） & A3 成对基准 \tpnum{1.168$\times$} 几何均值；双芯 27B 闭环验证 \\
+    树外插件 & 寒武纪 MLU & 思元系列（Neuware、CNNL、CNCL、MagicMind） & 经 C11 Stable ABI 与 Layer 0 四大统一接缝接入 \\
+    树外插件 & 摩尔线程 MUSA & MTT 系列（MUSA 5.2、muBLASLt、MUSAGraph） & 实测带宽 \tpnum{505.1 GB/s}，接入 Stax 编译路径 \\
+    树外插件 & 燧原 GCU & 邃思系列（TopsRider SDK、ECCL、GCUGraph） & 对接 Tops 计算库与剖析接口，缺省安全回退 \\
+    \tpbottomrule
+  \end{tabularx}
+  \tptablenote{注：5 个树内独立 GPU 后端采用单二进制互斥编译构建，Vulkan 与 Apple MPS 支持与任意主后端共存；4 个树外插件经 \tpcode{PrivateUse1} 与 C11 Stable ABI 解耦交付。}
+\end{table}
+
+\section{TPX 显式 DAG 无锁自动微分与原生算子支柱}
+
+传统动态反向传播引擎常因全局任务队列锁争用与深度计算图中的激活驻留失控，在复杂分支模型上引入显著调度延迟。TPX 将反向求导重构为四阶段显式有向无环图（DAG）执行流水~\cite{griewank2008}：
+
+\begin{enumerate}
+  \item \tpterm{拓扑编号剪枝}：前向建图即赋予单调拓扑编号，反向入口以 $O(1)$ 遍历快速剪除不可达分支，生成只读冻结依赖表，彻底消除执行期拓扑探测开销。
+  \item \tpterm{逆序最大堆调度}：按拓扑编号逆序弹出就绪节点，优先消费最深层中间激活，持续压低反向传播阶段的峰值显存水位。
+  \item \tpterm{无全局锁梯度累加}：单入边节点完全无锁直接传递；多分支扇入仅对目标节点的局部累加槽加细粒度锁，多核并行执行零全局争用。
+  \item \tpterm{版本守卫与流安全回收}：所有保存张量绑定单调版本计数器，即时拦截非法原地修改；中间激活在 CPU 侧即时释放、在 GPU 侧按流事件安全点回收。
+\end{enumerate}
+
+在此基础上，TPX 进一步提供三项高阶求导能力：\tpterm{Compiled Autograd} 可将整张动态反向图直接馈入编译器执行跨算子融合；\tpterm{前向自动微分（JVP）} 内置 \tpnum{302} 条显式微分规则，对长尾算子自动应用双反向恒等式
+\begin{equation}
+  \mathrm{JVP}(f, x, v) = \left.\frac{\partial}{\partial u}\left\langle u,\; \mathrm{VJP}(f, x, u_{\mathrm{dummy}}) \right\rangle\right|_{u \mapsto v}
+\end{equation}
+实现零遗漏覆盖；\tpterm{向量化批处理（\tpcode{vmap}）} 覆盖跨 6 类后端的 \tpnum{322} 条批处理规则，为科学计算、雅可比矩阵求取与集成采样提供原生加速。
+
+在算子与通信支柱层面，底座内置了五组关键原生内核：零主机同步的持久调度分组矩阵乘（支持 4 种转置布局与计算图录制）、SM86 2:4 半结构化稀疏核、统一 CuTe FlashAttention（头维 32 至 256，原生涵盖 GQA、变长序列、分页 KV、滑动窗口与确定性反向~\cite{dao2023fa2}）、一等原生分块门控增量网络（GatedDeltaNet，GDN）前反向核~\cite{yang2024gdn}、较主机回退提速 \tpnum{1,481$\times$--1,950$\times$} 的 cuSOLVER 复数线性代数，以及内置独立看门狗、环形飞行记录器与原生 FP8 集合通信的 NCCL 进程组。
+
+\section{Layer 0 统一硬件原语与设备无关图捕获}
+
+为避免每个上层训练、推理或强化学习框架都针对 12 种硬件重复编写分支适配代码，TensorPlay 在 Layer 0 沉淀了\tpterm{两项全栈共享的硬件抽象契约}：
+
+\begin{itemize}
+  \item \tpterm{13 项标准加速原语}：在 \tpcode{tensorplay.ops.mega} 命名空间下统一定义均方根归一化、融合门控激活、融合旋转位置编码、分页注意力、变长 FlashAttention、分组矩阵乘、W4A16 与 FP8 量化矩阵乘、NF4 反量化、融合交叉熵、融合 AdamW、可变形卷积与锁页主机内存分配（含一等分块 GDN 快速路径）。任意硬件后端只需完成一次原语注册，上层 \tpcode{megaTrain}、\tpcode{MegaInfer}、\tpcode{megaRL} 与 \tpcode{GraphRuntime} 即可自动受益。
+  \item \tpterm{设备无关计算图抽象}：通过统一的图捕获接口 \tpcode{tp.accelerator.Graph()}，同一份模型执行逻辑即可在 CUDA、Apple MPS、昇腾 ACLGraph、摩尔线程 MUSAGraph、燧原 GCUGraph 与寒武纪等后端之间无缝切换，彻底消除上层代码中的厂商条件分支。
+\end{itemize}
+
+表~\ref{tab:core-bench} 汇总了 P10 与 TPX 核心底座在标准微基准下的实测数据。
+
+\begin{table}[htbp]
+  \centering
+  \caption{Layer 0 执行底座（P10 与 TPX）核心性能实测汇总}
+  \label{tab:core-bench}
+  \begin{tabularx}{\textwidth}{L R R H}
+    \tptoprule
+    \tpheadrow
+    \tpth{评测项} & \tpth{TensorPlay v1.5} & \tpth{对照基线} & \tpth{实测增益与说明} \\
+    \tpmidrule
+    自定义算子空载分发延迟 & \tpnum{0.31--0.32 $\mu$s} & 3.17--3.47 $\mu$s & \tpnum{10.24$\times$--10.84$\times$}（参考框架 2.13.0+cu130） \\
+    CPU 即时小算子执行 & — & — & \tpnum{1.18$\times$--3.31$\times$}（分发开销 $<1\%$） \\
+    TPX 反向传播（CPU 200$\times$ 链） & \tpnum{0.38 ms} & 1.28 ms & \tpnum{3.39$\times$}（显式无锁 DAG 调度） \\
+    TPX 反向传播（CUDA 30$\times$ 菱形） & \tpnum{0.47 ms} & 0.81 ms & \tpnum{1.73$\times$}（无全局锁梯度累加） \\
+    GPU 复数线性代数（cuSOLVER） & 原生设备执行 & 主机回退路径 & \tpnum{1,481$\times$--1,950$\times$} 加速 \\
+    \tpbottomrule
+  \end{tabularx}
+  \tptablenote{注：分发与自动微分微基准在同机环境对照参考框架 2.13.0+cu130 测得；复数线代对比无原生例程时的主机回退执行路径。}
+\end{table}

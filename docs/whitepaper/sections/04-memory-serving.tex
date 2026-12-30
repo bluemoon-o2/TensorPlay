@@ -1,0 +1,128 @@
+\chapter{超长上下文显存与双物理推理服务}\label{ch:memory-serving}
+
+随着基础模型跨越十万级上下文窗口、稀疏混合专家架构与多轮智能体工作流，生产级推理的核心约束已发生根本转移。算力瓶颈不再仅仅取决于单卡矩阵乘法峰值，而日益受限于显存带宽利用率、键值缓存驻留效率以及异构集群下的冷启动敏捷度。传统方案往往将注意力算子、显存池化、低比特量化与服务网关拼接于多套独立代码库之上，导致控制面割裂、显存碎片堆积与跨引擎拷贝失控。TensorPlay 从底层原语、驱动级虚拟显存治理、可编译低比特量化到按执行物理拆分的双运行时服务进行全栈协同设计，在统一的 Rust 控制面与 Layer 0 显存底座上实现单栈闭环。
+
+\section{混合架构原语与驱动级分页显存}
+
+现代大语言模型与多模态模型已全面脱离单一标准注意力范式，演进为全注意力、低秩潜在注意力与线性状态空间门控网络交织的混合拓扑。为避免每个新架构在推理与训练栈中反复重写底层胶水代码，TensorPlay 将核心注意力与路由原语直接下沉为原生可编译模块。
+
+\subsection{混合注意力原语与块稀疏编译}
+
+框架原生内置多类主流混合架构核心原语，并在底层统一对接高性能融合内核与零同步路由调度：
+
+\begin{itemize}
+  \item \textbf{多范式注意力与状态空间算子：}原生提供分组查询注意力（\tpterm{GroupedQueryAttention}）、支持低秩权重吸收的多头潜在注意力（\tpterm{MultiheadLatentAttention}，MLA）\cite{deepseek2024mla}、一等原生分块门控增量网络（\tpterm{GatedDeltaNet}，GDN）\cite{yang2024gdn}、\tpterm{KimiDeltaAttention}，以及配套闪电索引器的压缩稀疏注意力（\tpterm{CompressedSparseAttention}，CSA）。
+  \item \textbf{长上下文位置编码与零同步路由：}内置 6 种长上下文旋转位置编码（RoPE）缩放策略，并配合零主机同步的混合专家（MoE）路由分发与持久分组矩阵乘核，消除稀疏路由中的设备到主机同步停顿。
+  \item \textbf{块稀疏弹性注意力编译：}针对因果掩码、滑动窗口、文档打包与前缀共享等复杂掩码形态，\tpcode{flex\_attention} 在编译期将逐位置掩码逻辑降级为 $128\times 128$ 二维块稀疏网格。完整有效块直接执行满速 FlashAttention \cite{dao2023fa2} 而免于逐位掩码判定，全空块整块跳过，仅在边界部分块内执行逐位置掩码求值，兼顾表达灵活性与硬件计算密度（见图~\ref{fig:block-mask}）。
+\end{itemize}
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.82\textwidth]{figures/10-block-mask.png}
+  \caption{逐位置因果掩码与 $128\times 128$ 块稀疏注意力网格划分示意}\label{fig:block-mask}
+\end{figure}
+
+\subsection{驱动级 VMM 分页缓存与跨硬件可移植架构}
+
+传统用户态分页注意力通过逻辑块表消除连续显存预留浪费 \cite{kwon2023paged}，但在超长上下文、高频前缀共享与服务挂起恢复场景下，依然面临两重结构性限制：其一，逻辑块映射仍需额外地址翻译与离散索引；其二，当推理服务因训推切换或闲置缩容而释放显存时，重建缓冲池会改变底层虚拟地址，导致已录制的计算图全部失效并触发漫长重录。
+
+TensorPlay 引入驱动级虚拟内存管理分页缓存（\tpcode{VMMPagedCache} 与 \tpcode{VMMPrefixCache}），将虚拟地址空间预留与物理显存页分配彻底解耦，构建三阶段确定性生命周期：
+
+\begin{itemize}
+  \item \textbf{活跃推理阶段：}启动期仅预留连续固定虚拟地址窗口，物理显存占用严格为 \tpnum{0 B}；随着序列增长按需映射 \tpnum{2 MiB} 物理页，并结合前缀树实现页级写时复制（CoW）共享 \cite{zheng2024radix}。
+  \item \textbf{挂起让渡阶段：}在训练接管算力或服务休眠时，驱动层直接解除物理页映射，使物理显存占用严格归零，同时保持虚拟地址空间恒定不变。
+  \item \textbf{瞬时恢复阶段：}恢复服务时仅需向原虚拟地址重映射物理页，已捕获的 CUDA Graph 指针 \tpnum{100\%} 保持有效，无需任何计算图重录。
+\end{itemize}
+
+在 NVIDIA RTX 3090 实机环境下，针对 4 层 Llama 共享前缀工作负载（批大小 $B=16$、共享前缀长度 $P=4096$）的端到端对比验证表明：驱动级 VMM 分页缓存将物理键值缓存显存从 \tpnum{264.2 MiB} 降至 \tpnum{24.0 MiB}（降低 \tpnum{11.01$\times$}），端到端服务延迟从 \tpnum{186.7 ms} 压低至 \tpnum{71.8 ms}（提速 \tpnum{2.60$\times$}），预填充提速 \tpnum{3.90$\times$}，投机解码验证提速 \tpnum{1.87$\times$--6.10$\times$}，且挂起与恢复耗时较传统池重建缩短 \tpnum{4.8$\times$--9.6$\times$}。
+
+面向不提供同类 CUDA 驱动级虚拟内存接口的异构平台（包括 CPU、ROCm、Apple MPS、Vulkan 及部分树外国产加速卡），Layer 0 同步提供语义等价的 \tpcode{SlabPagedCache}，完整支持定长页池、前缀共享、写时复制与主机内存卸载。上层引擎通过统一工厂接口 \tpcode{create\_paged\_cache} 自动协商最优实现，在不修改服务逻辑的前提下实现跨硬件可移植。
+
+\section{全链路可编译低比特量化体系}
+
+面向百亿至千亿级参数的生产部署，低比特压缩不能停留在离线权重量化的单点技巧，而必须贯通权重存储、动态激活、键值缓存与训练优化器状态，并全程保持编译器可见与图捕获安全。TensorPlay 在 \tpcode{tensorplay.ao} 中构建了基于编译安全张量子类的全链路低比特基础设施：
+
+\begin{itemize}
+  \item \textbf{12 类编译安全权重子类：}原生覆盖 \tpterm{NVFP4}（16 元素块双层缩放，实测反量化延迟仅 \tpnum{29.7 $\mu$s}）、符合 OCP 标准的微缩放格式 \tpterm{MXFP4}（每权重 \tpnum{4.25 bit}）与 \tpterm{MXFP8} \cite{ocpmx2023}、分组 \tpterm{Int4}（反量化 \tpnum{26.6 $\mu$s}）、\tpterm{NF4}、按通道与按张量 \tpterm{Int8} 及 \tpterm{Float8}，并提供支持延迟动态缩放的可训练 \tpcode{Float8Linear}。
+  \item \textbf{敏感度感知校准与半结构化稀疏：}提供基于信噪比（SQNR）敏感度分析的混合精度路由，统一集成 GPTQ \cite{frantar2023gptq}、AWQ \cite{lin2024awq}、SmoothQuant \cite{xiao2023sq} 与量化感知训练（QAT），并在 SM86 及以上架构对接 CUTLASS 2:4 半结构化稀疏矩阵乘核。
+  \item \textbf{键值缓存与优化器联合压缩：}推理侧支持原生 FP8 键值缓存，直接将长上下文显存体积减半；训练侧提供单核融合 CUDA 优化器 \tpcode{AdamW8bit} 与 \tpcode{AdamW4bit}，分别将优化器状态显存占用降低 \tpnum{74\%} 与 \tpnum{86\%}。
+\end{itemize}
+
+\section{按执行物理拆分的双运行时服务架构}
+
+多模态与智能体时代对推理系统提出了截然不同的调度要求。业内常见做法是按业务模态拆分服务，为文本模型与视觉模型分别维护独立的进程、协议栈与显存池，结果造成进程间拷贝激增与运维体系翻倍。TensorPlay 确立了一项核心架构判断：\textbf{推理运行时应当按执行物理拆分，而非按业务模态拆分}，同时共享同一套位于 Plane 0.5 的 Rust 五组件控制面（\tpcode{protocol}、\tpcode{observability}、\tpcode{radix}、\tpcode{router}、\tpcode{gateway}，基于 Axum 0.8 构建）与 Layer 0 统一显存底座。
+
+\subsection{有状态自回归序列运行时：MegaInfer}
+
+自回归文本与多模态生成具有强状态性、变长输出与访存受限特征，由 \tpterm{MegaInfer} 承担执行。其核心设计围绕零模型胶水适配与确定性显存治理展开：
+
+\begin{itemize}
+  \item \textbf{配置优先的 Day-0 免白名单编译：}传统推理引擎往往需要为每个模型家族手工维护数十个模型实现文件。MegaInfer 通过 Rust 编写的 Manifest-First 编译器，在冷启动期直接解析权重目录中的 \tpcode{config.json} 与 \tpcode{safetensors} 文件头，自动推导出层序、注意力拓扑、MoE 布局与并行约束，生成经 SHA-256 摘要校验的 \tpcode{manifest.json} 与统一 \tpcode{ExecutionPlan}（见图~\ref{fig:day0-pipeline}）。实测针对 \tpnum{60.16 GB} 的 \tpterm{Qwen4-35B-A3B-FP8} 权重，清单推导与 SHA-256 校验仅耗时 \tpnum{0.69 s}，且以零模型专属文件覆盖 \tpnum{80\%+} 主流语言与多模态骨干网络；服务就绪后热路径彻底消除按模型名分支与在线搜索。
+  \item \textbf{高可靠零拷贝控制通道：}采用紧凑二进制协议与基于 \tpcode{memfd} 及 \tpcode{SCM\_RIGHTS} 的进程间零拷贝传递；内置 \tpnum{500 ms} 张量并行健康守护，配合六阶段确定性启动与驱动级 VMM 零重录热更新，保障长稳生产运行。
+  \item \textbf{五级主动显存回收状态机：}面向高并发长上下文压力，MegaInfer 在触发显存溢出前依次执行五级渐进式治理：（1）淘汰空闲前缀缓存块；（2）将冷键值页异步换出至显存、锁页主机内存与本地高速文件构成的三层分级存储；（3）对非活跃请求执行分页压缩，并支持 6 种在线键值量化模式与随机哈达玛变换以抑制离群值；（4）适度退让局部解码批次规模；（5）安全抢占低优先级请求并在资源恢复后无损续跑。
+  \item \textbf{多租户与投机加速：}支持固定槽位多 LoRA 适配器热切换池，以及通过统一 \tpcode{DraftSource} 抽象接入的树形投机解码框架。
+\end{itemize}
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.90\textwidth]{figures/config-first-day0-zh.pdf}
+  \caption{配置优先的 Day-0 模型契约推导与全栈执行流水线}\label{fig:day0-pipeline}
+\end{figure}
+
+\subsection{无状态与定步长空间图运行时：GraphRuntime}
+
+与自回归解码相反，视觉编码器、扩散模型单步去噪、具身策略头与物理算子网络具有无状态或定步长、强计算密集与规则张量形状的特征。若强行套用令牌级连续批调度器，不仅引入无谓的调度延迟，还会破坏图级算子融合与硬件加速引擎的静态优化空间。
+
+TensorPlay 在 Layer 0 原生内置进程内空间图引擎 \tpcode{tensorplay.serve.GraphRuntime}，专职承载 CNN、ConvNeXt、Swin、ViT、五维 \tpcode{Conv3d} 视觉语言编码塔、扩散去噪步与具身策略头。该引擎具备四项关键能力：一是在 12 类硬件家族上经 \tpcode{backend="auto"} 自动协商最优执行后端（涵盖原生 TensorRT、华为昇腾 ACLGraph、寒武纪 MagicMind、摩尔线程、燧原、Stax 编译器与即时执行路径）；二是通过多形状桶与同形状动态微批兼顾高吞吐与确定性图捕获；三是支持 \tpcode{sleep(offload\_weights=True)} 与 \tpcode{wake()} 权重原地刷新，以及在构造期完成拓扑排序无环检验的零拷贝多模型编排器 \tpcode{GraphEnsemble}；四是内置设备侧纯张量图像预处理与五维时空管块切分，既可直接嵌入 MegaInfer 进程内实现多模态视觉编码零拷贝直连，也可经由共享 Rust 控制面统一暴露 \tpcode{/v1/vision/infer} 与 \tpcode{/v1/graph/*} 服务接口。
+
+\section{四阶段零硬编码解码演进与实证表现}
+
+架构设计的价值最终体现在真实权重与真实硬件上的端到端吞吐。以两张 NVIDIA RTX 5090 承载 \tpnum{60.16 GB} 真实权重的 \tpterm{Qwen4-35B-A3B-FP8} 混合专家模型（张量并行 $\mathrm{TP}=2$ 且专家并行 $\mathrm{EP}=2$，单并发 $B=1$，上下文长度 $S=512$）为例，MegaInfer 在全程保持零模型专属硬编码的前提下，通过四阶段系统级演进实现了单步解码延迟（TPOT）从 \tpnum{40.07 ms} 至 \tpnum{4.91 ms} 的 \tpnum{8.16$\times$} 跨越（见图~\ref{fig:megainfer-waterfall}）：
+
+\begin{itemize}
+  \item \textbf{阶段 0（Eager Manifest-First 基线）：}纯声明式契约驱动执行，单步包含 \tpnum{120} 次全归约通信，TPOT 为 \tpnum{40.07 ms}（\tpnum{25.0 tok/s}，基线 \tpnum{1.00$\times$}）。
+  \item \textbf{阶段 1（不断裂整图与双核 FP8 MoE）：}将逐层词法嵌入（PLE）前置以消除图内宿主交互断点，打通完整不断裂 CUDA Graph，并将单步通信压降至 \tpnum{80} 次全归约，TPOT 骤降至 \tpnum{6.26 ms}（\tpnum{159.7 tok/s}，提速 \tpnum{6.40$\times$}）。
+  \item \textbf{阶段 2（路由并行原子融合与打包 GDN）：}引入路由并行原子化 FP8 MoE、融合残差门控与激活算子、打包式门控增量网络核及词表并行输出头，TPOT 进一步降至 \tpnum{5.34 ms}（\tpnum{187.3 tok/s}，提速 \tpnum{7.50$\times$}）。
+  \item \textbf{阶段 3（窥孔融合与低延迟集合通信）：}结合窥孔算子融合、GDN 块宽调优（$BV=16$）、中继解码流水与 NCCL 2.30.7 低延迟协议，最终收官于 \tpnum{4.91 ms}（\tpnum{203.5 tok/s}，累计提速 \tpnum{8.16$\times$}），且前 \tpnum{50/50} 输出词元与官方 vLLM 0.35.0 逐位一致。
+\end{itemize}
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.78\textwidth]{figures/chart_megainfer_waterfall.pdf}
+  \caption{MegaInfer 四阶段零硬编码解码延迟优化演进（2$\times$RTX 5090）}\label{fig:megainfer-waterfall}
+\end{figure}
+
+图~\ref{fig:megainfer-vs-vllm} 与表~\ref{tab:megainfer-bench} 给出了 MegaInfer 在 NVIDIA 2$\times$RTX 5090 与国产沐曦 MetaX C550 两套物理硬件上的端到端对照成绩。在 2$\times$RTX 5090 上，MegaInfer 凭借免白名单清单编译将端到端冷启动就绪时间从 vLLM 0.35.0（含 48 个模型文件）的 \tpnum{342.70 s} 压缩至 \tpnum{12.89 s}（提速 \tpnum{26.59$\times$}），并在 $B=1$、$B=4$ 与 $B=16$ 档位全面领先（$B=16$ W8A8 达 \tpnum{1,579.8 tok/s}，提速 \tpnum{3.21$\times$}）。与此同时，表~\ref{tab:megainfer-bench} 也如实披露当前阶段在中批 $B=8$（暂落后 \tpnum{12\%}）、长序列单并发（$B=1, S=2048$）以及大尺寸预填充上的差距，相关通用分块调度优化正纳入下一阶段演进，同时坚持零模型专属硬编码原则。在国产沐曦 MetaX C550 平台上，MegaInfer 在 \tpterm{Qwen3-0.6B} 的全部 11 组批大小中实现全胜，冷启动加速 \tpnum{13.76$\times$}；在 \tpterm{Qwen3-8B} 上单并发解码实测访存带宽达 \tpnum{1,413.7 GB/s}（触达 HBM2e 物理峰值的 \tpnum{94.2\%}），预填充计算吞吐达 \tpnum{215.2 TFLOPS}（占硬件算力峰值的 \tpnum{79.7\%}），充分印证了原生单栈对国产算力的压榨能力。
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.80\textwidth]{figures/megainfer-vs-vllm-zh.png}
+  \caption{MegaInfer 与 vLLM 0.35.0 解码总吞吐对比（Qwen4-35B-A3B-FP8）}\label{fig:megainfer-vs-vllm}
+\end{figure}
+
+\begin{table}[tbp]
+  \centering
+  \caption{MegaInfer 跨平台真机推理核心基准对照}\label{tab:megainfer-bench}
+  \fontsize{7.8}{10.4}\selectfont
+  \renewcommand{\arraystretch}{1.05}
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{4.9cm} r r H}
+    \tptoprule
+    \tpheadrow \tpth{硬件平台与测试场景} & \tpth{MegaInfer} & \tpth{对照引擎} & \tpth{相对表现与说明} \\
+    \tpmidrule
+    2$\times$5090 · Qwen4-35B-A3B 冷启动 & \tpnum{12.89 s} & 342.70 s & \textbf{快 26.59$\times$}（清单 0.69 s） \\
+    2$\times$5090 · Decode $B=1$（$S=512$） & \tpnum{203.5 tok/s} & 199.9 tok/s & \textbf{1.02$\times$}（50/50 词元一致） \\
+    2$\times$5090 · Decode $B=4$（$S=512$） & \tpnum{584.2 tok/s} & 69.0 tok/s & \textbf{8.47$\times$} \\
+    2$\times$5090 · Decode $B=8$（$S=512$） & 981.4 tok/s & \tpnum{1,114.0 tok/s} & 0.88$\times$（中批分块待调优） \\
+    2$\times$5090 · Decode $B=16$（W8A8） & \tpnum{1,579.8 tok/s} & 491.5 tok/s & \textbf{3.21$\times$}（FP8 1,526.3，3.11$\times$） \\
+    2$\times$5090 · Decode $B=1, S=2048$ & 138.1 tok/s & \tpnum{200.5 tok/s} & 暂落后（长序读带宽待优化） \\
+    2$\times$5090 · Prefill 多长度综合 & 6.7k--12.9k tok/s & \tpnum{14.4k--24.0k tok/s} & 暂落后（分块预填充待优化） \\
+    C550 · Qwen3-0.6B 冷启动 & \tpnum{11.50 s} & 158.21 s & \textbf{快 13.76$\times$}（vs vLLM-Mars） \\
+    C550 · Qwen3-0.6B Prefill $4\times 2048$ & \tpnum{85,580 tok/s} & 67,622 tok/s & \textbf{+26.6\%}（$8\times 2048$ +8.4\%） \\
+    C550 · Qwen3-0.6B Decode $B=256$ & \tpnum{11,143.8 tok/s} & 9,631.4 tok/s & \textbf{+15.7\%}（纯解码 15,868.7） \\
+    C550 · Qwen3-8B Decode $B=1$ & \tpnum{86.1 tok/s} & 76.7 tok/s & \textbf{+12.3\%}（94.2\% HBM 带宽） \\
+    C550 · Qwen3-8B Prefill $8\times 2048$ & \tpnum{215.2 TF} & 14.58k tok/s & \textbf{79.7\% 硬件算力峰值} \\
+    \tpbottomrule
+  \end{tabularx}
+  \tptablenote{注：2$\times$RTX 5090（$\mathrm{TP}=2, \mathrm{EP}=2$）对照官方 vLLM 0.35.0（48 模型文件），$B=16$ 序列长 $S=256$；1$\times$MetaX C550（HPCC 3.8.2.5，64 GB HBM2e）对照 vLLM-Mars，Qwen3-0.6B 全 11 档批大小全胜，Qwen3-8B 单并发访存 1,413.7 GB/s。}
+\end{table}
