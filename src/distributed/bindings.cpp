@@ -13,8 +13,15 @@
 
 #include "python_bindings.h"
 
+#ifdef USE_P10D_GLOO
 #include "gloo/ProcessGroupGloo.h"
+#endif
+#ifdef USE_P10D_MPI
 #include "mpi/ProcessGroupMPI.h"
+#endif
+#ifdef TP_USE_TB
+#include "tb/ProcessGroupTB.h"
+#endif
 #include "Types.h"
 #include "store/FileStore.h"
 #include "store/HashStore.h"
@@ -24,12 +31,22 @@
 namespace py = pybind11;
 using namespace tensorplay;
 using tensorplay::distributed::FileStore;
+#ifdef USE_P10D_GLOO
 using tensorplay::distributed::GlooOptions;
 using tensorplay::distributed::GlooWork;
+using tensorplay::distributed::ProcessGroupGloo;
+#endif
+#ifdef USE_P10D_MPI
+using tensorplay::distributed::ProcessGroupMPI;
+#endif
+#ifdef TP_USE_TB
+using tensorplay::distributed::ProcessGroupTB;
+using tensorplay::distributed::TBOptions;
+using tensorplay::distributed::TBTransportStats;
+using tensorplay::distributed::WorkTB;
+#endif
 using tensorplay::distributed::HashStore;
 using tensorplay::distributed::PrefixStore;
-using tensorplay::distributed::ProcessGroupGloo;
-using tensorplay::distributed::ProcessGroupMPI;
 using tensorplay::distributed::ReduceOp;
 using tensorplay::distributed::Store;
 using tensorplay::distributed::TCPStore;
@@ -99,6 +116,7 @@ std::vector<uint8_t> waitOrThrow(
 // timed-out wait reports failure instead of throwing.
 constexpr auto kStorePollInterval = std::chrono::milliseconds(10);
 
+#ifdef USE_P10D_GLOO
 void bindWork(py::module_& dist) {
   py::class_<GlooWork, std::shared_ptr<GlooWork>>(dist, "GlooWork")
       .def("wait",
@@ -116,6 +134,7 @@ void bindWork(py::module_& dist) {
       .def("op_name", [](const GlooWork& work) { return work.op_name(); })
       .def("result", [](GlooWork& work) { return work.result(); });
 }
+#endif
 
 // Binds the key/value stores. Values cross the boundary as `bytes`; the
 // Python layer keeps its seconds-based timeout convention, so the store
@@ -440,6 +459,7 @@ void bindOptions(py::module_& dist) {
       .def_readwrite("asyncOp", &BarrierOptions::asyncOp);
 }
 
+#ifdef USE_P10D_GLOO
 void bindGloo(py::module_& dist) {
   py::class_<GlooOptions>(
       dist, "GlooOptions")
@@ -1016,6 +1036,622 @@ void bindGloo(py::module_& dist) {
           },
           py::arg("options") = BarrierOptions{});
 }
+#endif // USE_P10D_GLOO
+
+#ifdef TP_USE_TB
+void bindTB(py::module_& dist) {
+  py::class_<WorkTB, std::shared_ptr<WorkTB>>(dist, "WorkTB")
+      .def(
+          "wait",
+          [](WorkTB& work, int64_t timeout_ms) {
+            py::gil_scoped_release release;
+            return work.wait(timeout_ms);
+          },
+          py::arg("timeout_ms") = -1)
+      .def(
+          "abort",
+          [](WorkTB& work) {
+            py::gil_scoped_release release;
+            work.abort();
+          })
+      .def("is_completed", &WorkTB::is_completed)
+      .def("source_rank", &WorkTB::source_rank)
+      .def("op_name", [](const WorkTB& work) { return work.op_name(); })
+      .def("result", [](WorkTB& work) { return work.result(); });
+
+  py::class_<TBOptions>(dist, "TBOptions")
+      .def(py::init<>())
+      .def_property(
+          "timeout_ms",
+          [](const TBOptions& options) { return options.timeout.count(); },
+          [](TBOptions& options, int64_t timeout_ms) {
+            options.timeout = std::chrono::milliseconds(timeout_ms);
+          })
+      .def_readwrite("group_name", &TBOptions::group_name)
+      .def_readwrite("transport", &TBOptions::transport)
+      .def_readwrite("interface_addr", &TBOptions::interface_addr)
+      .def_readwrite("num_stripes", &TBOptions::num_stripes);
+
+  py::class_<TBTransportStats>(dist, "TBTransportStats")
+      .def_readonly("active_transport", &TBTransportStats::active_transport)
+      .def_readonly("all_reduces", &TBTransportStats::all_reduces)
+      .def_readonly("p2p_sends", &TBTransportStats::p2p_sends)
+      .def_readonly("p2p_recvs", &TBTransportStats::p2p_recvs)
+      .def_readonly("bytes_sent", &TBTransportStats::bytes_sent)
+      .def_readonly("bytes_received", &TBTransportStats::bytes_received)
+      .def_readonly("rdma_direct_ops", &TBTransportStats::rdma_direct_ops)
+      .def_readonly("striped_ops", &TBTransportStats::striped_ops);
+
+  auto pg_tb =
+      py::class_<ProcessGroupTB, std::shared_ptr<ProcessGroupTB>>(
+          dist, "ProcessGroupTB")
+          .def(
+              py::init([](std::shared_ptr<Store> store,
+                          int rank,
+                          int size,
+                          TBOptions options) {
+                py::gil_scoped_release release;
+                return std::make_shared<ProcessGroupTB>(
+                    std::move(store), rank, size, std::move(options));
+              }),
+              py::arg("store"),
+              py::arg("rank"),
+              py::arg("size"),
+              py::arg("options") = TBOptions{})
+          .def_static(
+              "is_rdma_available", &ProcessGroupTB::isRdmaRuntimeAvailable)
+          .def_static(
+              "probe_rdma_devices", &ProcessGroupTB::probeRdmaDeviceNames)
+          .def_static(
+              "page_aligned_size",
+              &ProcessGroupTB::pageAlignedSize,
+              py::arg("nbytes"))
+          .def_static(
+              "select_stripe_count",
+              &ProcessGroupTB::selectStripeCount,
+              py::arg("nbytes"),
+              py::arg("available_links"))
+          .def("rank", &ProcessGroupTB::getRank)
+          .def("size", &ProcessGroupTB::getSize)
+          .def("group_name", [](const ProcessGroupTB& pg) { return pg.groupName(); })
+          .def(
+              "set_timeout",
+              [](ProcessGroupTB& pg, int64_t timeout_ms) {
+                pg.setTimeout(std::chrono::milliseconds(timeout_ms));
+              },
+              py::arg("timeout_ms"))
+          .def("sequence_number", &ProcessGroupTB::getSequenceNumberForGroup)
+          .def("active_transport", &ProcessGroupTB::activeTransport)
+          .def("rdma_available", &ProcessGroupTB::rdmaAvailable)
+          .def("rdma_device_names", &ProcessGroupTB::rdmaDeviceNames)
+          .def("stats", &ProcessGroupTB::getStats)
+          .def(
+              "destroy",
+              [](ProcessGroupTB& pg) {
+                py::gil_scoped_release release;
+                pg.destroy();
+              })
+          .def(
+              "broadcast",
+              [](ProcessGroupTB& pg,
+                 std::vector<Tensor>& tensors,
+                 int root_rank,
+                 int root_tensor,
+                 int64_t timeout_ms) {
+                return pg.broadcast(
+                    tensors, root_rank, root_tensor, toTimeout(timeout_ms));
+              },
+              py::arg("tensors"),
+              py::arg("root_rank"),
+              py::arg("root_tensor") = 0,
+              py::arg("timeout_ms") = -1)
+          .def(
+              "allreduce",
+              [](ProcessGroupTB& pg,
+                 std::vector<Tensor>& tensors,
+                 ReduceOp op,
+                 int64_t timeout_ms) {
+                return pg.allreduce(tensors, op, toTimeout(timeout_ms));
+              },
+              py::arg("tensors"),
+              py::arg("op") = ReduceOp(ReduceOp::SUM),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "allreduce_coalesced",
+              [](ProcessGroupTB& pg,
+                 std::vector<Tensor>& tensors,
+                 ReduceOp op,
+                 int64_t timeout_ms) {
+                return pg.allreduce_coalesced(tensors, op, toTimeout(timeout_ms));
+              },
+              py::arg("tensors"),
+              py::arg("op") = ReduceOp(ReduceOp::SUM),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "reduce",
+              [](ProcessGroupTB& pg,
+                 std::vector<Tensor>& tensors,
+                 int root_rank,
+                 ReduceOp op,
+                 int root_tensor,
+                 int64_t timeout_ms) {
+                return pg.reduce(
+                    tensors, root_rank, root_tensor, op, toTimeout(timeout_ms));
+              },
+              py::arg("tensors"),
+              py::arg("root_rank"),
+              py::arg("op") = ReduceOp(ReduceOp::SUM),
+              py::arg("root_tensor") = 0,
+              py::arg("timeout_ms") = -1)
+          .def(
+              "allgather",
+              [](ProcessGroupTB& pg,
+                 std::vector<std::vector<Tensor>>& outputs,
+                 std::vector<Tensor>& inputs,
+                 int64_t timeout_ms) {
+                return pg.allgather(outputs, inputs, toTimeout(timeout_ms));
+              },
+              py::arg("output_tensor_lists"),
+              py::arg("input_tensor_list"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "all_gather_into_tensor",
+              [](ProcessGroupTB& pg,
+                 Tensor& output,
+                 Tensor& input,
+                 int64_t timeout_ms) {
+                return pg.all_gather_into_tensor(
+                    output, input, toTimeout(timeout_ms));
+              },
+              py::arg("output"),
+              py::arg("input"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "all_gather_single",
+              [](ProcessGroupTB& pg,
+                 Tensor& output,
+                 Tensor& input,
+                 int64_t timeout_ms) {
+                return pg.all_gather_single(output, input, toTimeout(timeout_ms));
+              },
+              py::arg("output"),
+              py::arg("input"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "allgather_coalesced",
+              [](ProcessGroupTB& pg,
+                 std::vector<std::vector<Tensor>>& outputs,
+                 std::vector<Tensor>& inputs,
+                 int64_t timeout_ms) {
+                return pg.allgather_coalesced(
+                    outputs, inputs, toTimeout(timeout_ms));
+              },
+              py::arg("output_tensor_lists"),
+              py::arg("input_tensor_list"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "all_gather_single_coalesced",
+              [](ProcessGroupTB& pg,
+                 std::vector<Tensor>& outputs,
+                 std::vector<Tensor>& inputs,
+                 int64_t timeout_ms) {
+                return pg.all_gather_single_coalesced(
+                    outputs, inputs, toTimeout(timeout_ms));
+              },
+              py::arg("outputs"),
+              py::arg("inputs"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "gather",
+              [](ProcessGroupTB& pg,
+                 std::vector<std::vector<Tensor>>& outputs,
+                 std::vector<Tensor>& inputs,
+                 int root_rank,
+                 int64_t timeout_ms) {
+                return pg.gather(
+                    outputs, inputs, root_rank, toTimeout(timeout_ms));
+              },
+              py::arg("output_tensor_lists"),
+              py::arg("input_tensor_list"),
+              py::arg("root_rank"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "gather_single",
+              [](ProcessGroupTB& pg,
+                 Tensor& output,
+                 Tensor& input,
+                 int root_rank,
+                 int64_t timeout_ms) {
+                return pg.gather_single(
+                    output, input, root_rank, toTimeout(timeout_ms));
+              },
+              py::arg("output"),
+              py::arg("input"),
+              py::arg("root_rank"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "scatter",
+              [](ProcessGroupTB& pg,
+                 std::vector<Tensor>& outputs,
+                 std::vector<std::vector<Tensor>>& inputs,
+                 int root_rank,
+                 int64_t timeout_ms) {
+                return pg.scatter(
+                    outputs, inputs, root_rank, toTimeout(timeout_ms));
+              },
+              py::arg("output_tensor_list"),
+              py::arg("input_tensor_lists"),
+              py::arg("root_rank"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "reduce_scatter",
+              [](ProcessGroupTB& pg,
+                 std::vector<Tensor>& outputs,
+                 std::vector<std::vector<Tensor>>& inputs,
+                 ReduceOp op,
+                 int64_t timeout_ms) {
+                return pg.reduce_scatter(
+                    outputs, inputs, op, toTimeout(timeout_ms));
+              },
+              py::arg("output_tensor_list"),
+              py::arg("input_tensor_lists"),
+              py::arg("op") = ReduceOp(ReduceOp::SUM),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "reduce_scatter_tensor",
+              [](ProcessGroupTB& pg,
+                 Tensor& output,
+                 Tensor& input,
+                 ReduceOp op,
+                 int64_t timeout_ms) {
+                return pg.reduce_scatter_tensor(
+                    output, input, op, toTimeout(timeout_ms));
+              },
+              py::arg("output"),
+              py::arg("input"),
+              py::arg("op") = ReduceOp(ReduceOp::SUM),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "reduce_scatter_single",
+              [](ProcessGroupTB& pg,
+                 Tensor& output,
+                 Tensor& input,
+                 ReduceOp op,
+                 int64_t timeout_ms) {
+                return pg.reduce_scatter_single(
+                    output, input, op, toTimeout(timeout_ms));
+              },
+              py::arg("output"),
+              py::arg("input"),
+              py::arg("op") = ReduceOp(ReduceOp::SUM),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "reduce_scatter_single_coalesced",
+              [](ProcessGroupTB& pg,
+                 std::vector<Tensor>& outputs,
+                 std::vector<Tensor>& inputs,
+                 ReduceOp op,
+                 int64_t timeout_ms) {
+                return pg.reduce_scatter_single_coalesced(
+                    outputs, inputs, op, toTimeout(timeout_ms));
+              },
+              py::arg("outputs"),
+              py::arg("inputs"),
+              py::arg("op") = ReduceOp(ReduceOp::SUM),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "all_to_all_single",
+              [](ProcessGroupTB& pg,
+                 Tensor& output,
+                 Tensor& input,
+                 std::vector<int64_t> output_counts,
+                 std::vector<int64_t> input_counts,
+                 int64_t timeout_ms) {
+                return pg.all_to_all_single(
+                    output,
+                    input,
+                    std::move(output_counts),
+                    std::move(input_counts),
+                    toTimeout(timeout_ms));
+              },
+              py::arg("output"),
+              py::arg("input"),
+              py::arg("output_counts") = std::vector<int64_t>{},
+              py::arg("input_counts") = std::vector<int64_t>{},
+              py::arg("timeout_ms") = -1)
+          .def(
+              "alltoall",
+              [](ProcessGroupTB& pg,
+                 std::vector<Tensor>& outputs,
+                 std::vector<Tensor>& inputs,
+                 int64_t timeout_ms) {
+                return pg.alltoall(outputs, inputs, toTimeout(timeout_ms));
+              },
+              py::arg("output_tensor_list"),
+              py::arg("input_tensor_list"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "send",
+              [](ProcessGroupTB& pg,
+                 std::vector<Tensor>& tensors,
+                 int dst,
+                 int tag) { return pg.send(tensors, dst, tag); },
+              py::arg("tensors"),
+              py::arg("dst"),
+              py::arg("tag"))
+          .def(
+              "send_sync",
+              [](ProcessGroupTB& pg, const Tensor& tensor, int dst, int tag) {
+                py::gil_scoped_release release;
+                pg.sendSync(tensor, dst, tag);
+              },
+              py::arg("tensor"),
+              py::arg("dst"),
+              py::arg("tag"))
+          .def(
+              "recv",
+              [](ProcessGroupTB& pg,
+                 std::vector<Tensor>& tensors,
+                 int src,
+                 int tag) { return pg.recv(tensors, src, tag); },
+              py::arg("tensors"),
+              py::arg("src"),
+              py::arg("tag"))
+          .def(
+              "recv_sync",
+              [](ProcessGroupTB& pg, Tensor& tensor, int src, int tag) {
+                py::gil_scoped_release release;
+                return pg.recvSync(tensor, src, tag);
+              },
+              py::arg("tensor"),
+              py::arg("src"),
+              py::arg("tag"))
+          .def(
+              "recv_anysource",
+              [](ProcessGroupTB& pg, std::vector<Tensor>& tensors, int tag) {
+                return pg.recvAnysource(tensors, tag);
+              },
+              py::arg("tensors"),
+              py::arg("tag"))
+          .def(
+              "recv_anysource_sync",
+              [](ProcessGroupTB& pg, Tensor& tensor, int tag) {
+                py::gil_scoped_release release;
+                return pg.recvAnysourceSync(tensor, tag);
+              },
+              py::arg("tensor"),
+              py::arg("tag"))
+          .def(
+              "barrier",
+              [](ProcessGroupTB& pg, int64_t timeout_ms) {
+                return pg.barrier(toTimeout(timeout_ms));
+              },
+              py::arg("timeout_ms") = -1)
+          .def(
+              "barrier_sync",
+              [](ProcessGroupTB& pg, int64_t timeout_ms) {
+                py::gil_scoped_release release;
+                pg.barrierSync(toTimeout(timeout_ms));
+              },
+              py::arg("timeout_ms") = -1)
+          .def(
+              "monitored_barrier",
+              [](ProcessGroupTB& pg, int64_t timeout_ms, bool wait_all_ranks) {
+                py::gil_scoped_release release;
+                pg.monitoredBarrier(toTimeout(timeout_ms), wait_all_ranks);
+              },
+              py::arg("timeout_ms") = -1,
+              py::arg("wait_all_ranks") = false);
+
+  pg_tb
+      .def(
+          "broadcast",
+          [](ProcessGroupTB& pg,
+             std::vector<Tensor>& tensors,
+             const BroadcastOptions& options) {
+            return pg.broadcast(tensors, options);
+          },
+          py::arg("tensors"),
+          py::arg("options") = BroadcastOptions{})
+      .def(
+          "allreduce",
+          [](ProcessGroupTB& pg,
+             std::vector<Tensor>& tensors,
+             const AllreduceOptions& options) {
+            return pg.allreduce(tensors, options);
+          },
+          py::arg("tensors"),
+          py::arg("options") = AllreduceOptions{})
+      .def(
+          "allreduce_coalesced",
+          [](ProcessGroupTB& pg,
+             std::vector<Tensor>& tensors,
+             const AllreduceCoalescedOptions& options) {
+            return pg.allreduce_coalesced(tensors, options);
+          },
+          py::arg("tensors"),
+          py::arg("options") = AllreduceCoalescedOptions{})
+      .def(
+          "reduce",
+          [](ProcessGroupTB& pg,
+             std::vector<Tensor>& tensors,
+             const ReduceOptions& options) {
+            return pg.reduce(tensors, options);
+          },
+          py::arg("tensors"),
+          py::arg("options") = ReduceOptions{})
+      .def(
+          "allgather",
+          [](ProcessGroupTB& pg,
+             std::vector<std::vector<Tensor>>& outputs,
+             std::vector<Tensor>& inputs,
+             const AllgatherOptions& options) {
+            return pg.allgather(outputs, inputs, options);
+          },
+          py::arg("output_tensor_lists"),
+          py::arg("input_tensor_list"),
+          py::arg("options") = AllgatherOptions{})
+      .def(
+          "all_gather_single",
+          [](ProcessGroupTB& pg,
+             Tensor& output,
+             Tensor& input,
+             const AllgatherOptions& options) {
+            return pg.all_gather_single(output, input, options);
+          },
+          py::arg("output"),
+          py::arg("input"),
+          py::arg("options") = AllgatherOptions{})
+      .def(
+          "all_gather_into_tensor",
+          [](ProcessGroupTB& pg,
+             Tensor& output,
+             Tensor& input,
+             const AllgatherOptions& options) {
+            return pg.all_gather_into_tensor(output, input, options);
+          },
+          py::arg("output"),
+          py::arg("input"),
+          py::arg("options") = AllgatherOptions{})
+      .def(
+          "allgather_coalesced",
+          [](ProcessGroupTB& pg,
+             std::vector<std::vector<Tensor>>& outputs,
+             std::vector<Tensor>& inputs,
+             const AllgatherOptions& options) {
+            return pg.allgather_coalesced(outputs, inputs, options);
+          },
+          py::arg("output_tensor_lists"),
+          py::arg("input_tensor_list"),
+          py::arg("options") = AllgatherOptions{})
+      .def(
+          "all_gather_single_coalesced",
+          [](ProcessGroupTB& pg,
+             std::vector<Tensor>& outputs,
+             std::vector<Tensor>& inputs,
+             const AllgatherOptions& options) {
+            return pg.all_gather_single_coalesced(outputs, inputs, options);
+          },
+          py::arg("outputs"),
+          py::arg("inputs"),
+          py::arg("options") = AllgatherOptions{})
+      .def(
+          "gather",
+          [](ProcessGroupTB& pg,
+             std::vector<std::vector<Tensor>>& outputs,
+             std::vector<Tensor>& inputs,
+             const GatherOptions& options) {
+            return pg.gather(outputs, inputs, options);
+          },
+          py::arg("output_tensor_lists"),
+          py::arg("input_tensor_list"),
+          py::arg("options") = GatherOptions{})
+      .def(
+          "gather_single",
+          [](ProcessGroupTB& pg,
+             Tensor& output,
+             Tensor& input,
+             const GatherOptions& options) {
+            return pg.gather_single(
+                output, input, static_cast<int>(options.rootRank), options.timeout);
+          },
+          py::arg("output"),
+          py::arg("input"),
+          py::arg("options") = GatherOptions{})
+      .def(
+          "scatter",
+          [](ProcessGroupTB& pg,
+             std::vector<Tensor>& outputs,
+             std::vector<std::vector<Tensor>>& inputs,
+             const ScatterOptions& options) {
+            return pg.scatter(outputs, inputs, options);
+          },
+          py::arg("output_tensor_list"),
+          py::arg("input_tensor_lists"),
+          py::arg("options") = ScatterOptions{})
+      .def(
+          "reduce_scatter",
+          [](ProcessGroupTB& pg,
+             std::vector<Tensor>& outputs,
+             std::vector<std::vector<Tensor>>& inputs,
+             const ReduceScatterOptions& options) {
+            return pg.reduce_scatter(outputs, inputs, options);
+          },
+          py::arg("output_tensor_list"),
+          py::arg("input_tensor_lists"),
+          py::arg("options") = ReduceScatterOptions{})
+      .def(
+          "reduce_scatter_tensor",
+          [](ProcessGroupTB& pg,
+             Tensor& output,
+             Tensor& input,
+             const ReduceScatterOptions& options) {
+            return pg.reduce_scatter_tensor(output, input, options);
+          },
+          py::arg("output"),
+          py::arg("input"),
+          py::arg("options") = ReduceScatterOptions{})
+      .def(
+          "reduce_scatter_single",
+          [](ProcessGroupTB& pg,
+             Tensor& output,
+             Tensor& input,
+             const ReduceScatterOptions& options) {
+            return pg.reduce_scatter_single(output, input, options);
+          },
+          py::arg("output"),
+          py::arg("input"),
+          py::arg("options") = ReduceScatterOptions{})
+      .def(
+          "reduce_scatter_single_coalesced",
+          [](ProcessGroupTB& pg,
+             std::vector<Tensor>& outputs,
+             std::vector<Tensor>& inputs,
+             const ReduceScatterOptions& options) {
+            return pg.reduce_scatter_single_coalesced(outputs, inputs, options);
+          },
+          py::arg("outputs"),
+          py::arg("inputs"),
+          py::arg("options") = ReduceScatterOptions{})
+      .def(
+          "all_to_all_single",
+          [](ProcessGroupTB& pg,
+             Tensor& output,
+             Tensor& input,
+             std::vector<int64_t> output_counts,
+             std::vector<int64_t> input_counts,
+             const AllToAllOptions& options) {
+            return pg.all_to_all_single(
+                output,
+                input,
+                std::move(output_counts),
+                std::move(input_counts),
+                options);
+          },
+          py::arg("output"),
+          py::arg("input"),
+          py::arg("output_counts") = std::vector<int64_t>{},
+          py::arg("input_counts") = std::vector<int64_t>{},
+          py::arg("options") = AllToAllOptions{})
+      .def(
+          "alltoall",
+          [](ProcessGroupTB& pg,
+             std::vector<Tensor>& outputs,
+             std::vector<Tensor>& inputs,
+             const AllToAllOptions& options) {
+            return pg.alltoall(outputs, inputs, options);
+          },
+          py::arg("output_tensor_list"),
+          py::arg("input_tensor_list"),
+          py::arg("options") = AllToAllOptions{})
+      .def(
+          "barrier",
+          [](ProcessGroupTB& pg, const BarrierOptions& options) {
+            return pg.barrier(options);
+          },
+          py::arg("options") = BarrierOptions{});
+}
+#endif // TP_USE_TB
 
 void bindMPI(py::module_& dist) {
 #ifdef USE_P10D_MPI
@@ -1489,11 +2125,13 @@ void bindMPI(py::module_& dist) {
           },
           py::arg("options") = BarrierOptions{});
 #else
-  py::class_<ProcessGroupMPI, std::shared_ptr<ProcessGroupMPI>>(
+#ifdef USE_P10D_GLOO
+  struct UnavailableProcessGroupMPI {};
+  py::class_<UnavailableProcessGroupMPI, std::shared_ptr<UnavailableProcessGroupMPI>>(
       dist, "ProcessGroupMPI")
       .def_static(
           "create",
-          [](std::vector<int> ranks) {
+          [](std::vector<int> ranks) -> std::shared_ptr<UnavailableProcessGroupMPI> {
             (void)ranks;
             TP_THROW(
                 RuntimeError,
@@ -1502,6 +2140,9 @@ void bindMPI(py::module_& dist) {
                 "installed.");
           },
           py::arg("ranks") = std::vector<int>{});
+#else
+  (void)dist;
+#endif
 #endif
 }
 
@@ -1515,9 +2156,14 @@ void init_mpi_bindings(py::module_& dist);
 
 void init_gloo_bindings(py::module_& dist) {
   bindStores(dist);
-  bindWork(dist);
   bindOptions(dist);
+#ifdef USE_P10D_GLOO
+  bindWork(dist);
   bindGloo(dist);
+#endif
+#ifdef TP_USE_TB
+  bindTB(dist);
+#endif
 }
 
 void init_mpi_bindings(py::module_& dist) {

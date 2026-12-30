@@ -65,6 +65,7 @@ __all__ = [
     "get_group_rank",
     "get_process_group_ranks",
     "get_rank",
+    "get_tb_transport_stats",
     "get_world_size",
     "GradBucket",
     "init_process_group",
@@ -75,6 +76,7 @@ __all__ = [
     "is_initialized",
     "is_mpi_available",
     "is_nccl_available",
+    "is_tb_available",
     "monitored_barrier",
     "new_group",
     "new_subgroups",
@@ -113,6 +115,9 @@ class Backend(str):
     NCCL = "nccl"
     GLOO = "gloo"
     MPI = "mpi"
+    TB = "tb"
+    MPS = "mps"
+    METAL = "metal"
 
     BACKENDS = [GLOO, MPI, NCCL]
     backend_list = [UNDEFINED, GLOO, NCCL, MPI]
@@ -130,6 +135,9 @@ class Backend(str):
         GLOO: GLOO,
         NCCL: NCCL,
         MPI: MPI,
+        TB: TB,
+        MPS: TB,
+        METAL: TB,
     }
     _plugins: dict[str, tuple[Callable[..., Any], bool]] = {}
     BACKEND_TO_MAP: dict[str, Any] = {NCCL: None}
@@ -322,6 +330,23 @@ for _option_name in (
 del _option_name, _native_option
 
 
+def _active_device_type() -> str:
+    if tp.cuda.is_available():
+        return "cuda"
+    mps_mod = getattr(tp, "mps", None)
+    if (
+        mps_mod is not None
+        and callable(getattr(mps_mod, "is_available", None))
+        and mps_mod.is_available()
+    ):
+        return "mps"
+    return "cpu"
+
+
+def _is_tb_backend(backend: str) -> bool:
+    return str(backend).lower() in (Backend.TB, Backend.MPS, Backend.METAL)
+
+
 class BackendConfig:
     """Map device types to the backend selected for each device."""
 
@@ -329,12 +354,16 @@ class BackendConfig:
         self.device_backend_map: dict[str, str] = {}
         normalized = str(backend).lower()
         if normalized == Backend.UNDEFINED:
-            device = "cuda" if tp.cuda.is_available() else "cpu"
-            self.device_backend_map[device] = Backend.default_device_backend_map[
-                device
-            ]
+            device = _active_device_type()
+            self.device_backend_map[device] = (
+                Backend.default_device_backend_map.get(device)
+                or (Backend.TB if device == "mps" else Backend.GLOO)
+            )
             return
         if ":" not in normalized:
+            if _is_tb_backend(normalized):
+                self.device_backend_map = {"mps": normalized, "cpu": normalized}
+                return
             Backend._ensure_backend_registered(normalized)
             if normalized not in Backend.backend_list:
                 raise ValueError(f"Unknown backend: '{backend}'")
@@ -353,9 +382,10 @@ class BackendConfig:
             device, backend_name = pieces
             if device in self.device_backend_map:
                 raise ValueError(f"Duplicate device type '{device}'")
-            Backend._ensure_backend_registered(backend_name)
-            if backend_name not in Backend.backend_list:
-                raise ValueError(f"Unknown backend: '{backend_name}'")
+            if not _is_tb_backend(backend_name):
+                Backend._ensure_backend_registered(backend_name)
+                if backend_name not in Backend.backend_list:
+                    raise ValueError(f"Unknown backend: '{backend_name}'")
             self.device_backend_map[device] = backend_name
 
     def __repr__(self) -> str:
@@ -439,10 +469,11 @@ class ProcessGroup:
         self.backend = backend
         self._backend_config = str(backend)
         # Native NCCL process group (cuda backends) / C++ process group
-        # (gloo, mpi).
+        # (gloo, mpi, tb).
         self.comm = None
         self.gloo_pg = None
         self.mpi_pg = None
+        self.tb_pg = None
         # Provider object for a device backend registered through
         # ``register_device_backend`` (None for gloo / MPI / NCCL).
         self.device_pg = None
@@ -497,6 +528,8 @@ class ProcessGroup:
             self.comm.set_timeout(int(self._timeout_s * 1000))
         if self.gloo_pg is not None:
             self.gloo_pg.set_timeout(int(self._timeout_s * 1000))
+        if self.tb_pg is not None:
+            self.tb_pg.set_timeout(int(self._timeout_s * 1000))
         if self.device_pg is not None:
             setter = getattr(self.device_pg, "set_timeout", None)
             if callable(setter):
@@ -524,6 +557,10 @@ if hasattr(_C, "ProcessGroupGloo"):
     Backend.BACKEND_TO_MAP[Backend.GLOO] = _C.ProcessGroupGloo
 if hasattr(_C, "ProcessGroupMPI"):
     Backend.BACKEND_TO_MAP[Backend.MPI] = _C.ProcessGroupMPI
+if hasattr(_C, "ProcessGroupTB"):
+    Backend.BACKEND_TO_MAP[Backend.TB] = _C.ProcessGroupTB
+    Backend.BACKEND_TO_MAP[Backend.MPS] = _C.ProcessGroupTB
+    Backend.BACKEND_TO_MAP[Backend.METAL] = _C.ProcessGroupTB
 
 # Native NCCL work type (absent in builds without CUDA / NCCL).
 _WorkNCCL = getattr(_C, "WorkNCCL", None)
@@ -598,7 +635,12 @@ def record_comm(name: str):
 
 
 def is_available() -> bool:
-    return _C.is_available()
+    return (
+        _C.is_available()
+        or is_tb_available()
+        or is_gloo_available()
+        or is_mpi_available()
+    )
 
 
 def is_nccl_available() -> bool:
@@ -613,6 +655,10 @@ def is_mpi_available() -> bool:
     return hasattr(_C, "ProcessGroupMPI")
 
 
+def is_tb_available() -> bool:
+    return hasattr(_C, "ProcessGroupTB")
+
+
 def _validate_backend(backend: str) -> str:
     """Check that ``backend`` is known and usable, and return it.
 
@@ -621,7 +667,7 @@ def _validate_backend(backend: str) -> str:
     its word, since it owns the check.
     """
     if backend == Backend.NCCL:
-        if not is_available():
+        if not is_nccl_available():
             raise RuntimeError(
                 "Distributed package is not available (NCCL library could "
                 "not be loaded)"
@@ -640,11 +686,17 @@ def _validate_backend(backend: str) -> str:
                 "only included when the host has an MPI runtime"
             )
         return backend
+    if _is_tb_backend(backend):
+        if not is_tb_available():
+            raise RuntimeError(
+                "The native TB/MPS backend was not compiled into this build"
+            )
+        return backend
     if Backend._plugins.get(backend.upper()) is not None:
         return backend
     raise ValueError(
         f"Invalid backend: '{backend}'. TensorPlay currently supports: "
-        f"'{Backend.NCCL}', '{Backend.GLOO}', '{Backend.MPI}'"
+        f"'{Backend.NCCL}', '{Backend.GLOO}', '{Backend.MPI}', '{Backend.TB}'"
     )
 
 
@@ -662,6 +714,8 @@ def is_backend_available(backend: str) -> bool:
             available = is_mpi_available()
         elif backend_name == Backend.NCCL:
             available = is_nccl_available()
+        elif _is_tb_backend(backend_name):
+            available = is_tb_available()
         else:
             plugin = Backend._plugins.get(str(backend_name).upper())
             available = plugin is not None
@@ -715,12 +769,13 @@ def get_backend_config(group=None) -> str:
 
 def get_default_backend_for_device(device) -> str:
     device_name = _device_type(device)
-    try:
+    if device_name in Backend.default_device_backend_map:
         return Backend.default_device_backend_map[device_name]
-    except KeyError as exc:
-        raise ValueError(
-            f"Default backend not registered for device: {device}"
-        ) from exc
+    if device_name == "mps":
+        return Backend.TB
+    raise ValueError(
+        f"Default backend not registered for device: {device}"
+    )
 
 
 def set_timeout(timeout: _dt.timedelta, group=None) -> None:
@@ -820,11 +875,70 @@ def _teardown_device_pg(pg: ProcessGroup) -> None:
         destroy()
 
 
+def _ensure_tb_comm(pg: ProcessGroup) -> object:
+    tb_pg = pg.tb_pg
+    if tb_pg is not None:
+        return tb_pg
+    with pg._lock:
+        if pg.tb_pg is not None:
+            return pg.tb_pg
+        from ._store import PrefixStore
+
+        opts = _C.TBOptions()
+        opts.group_name = pg.group_name
+        opts.timeout_ms = max(1, int(pg._timeout_s * 1000))
+        transport_env = os.environ.get("TP_TB_TRANSPORT", "").strip().lower()
+        if transport_env in ("auto", "rdma", "tcp"):
+            opts.transport = transport_env
+        addr_env = os.environ.get("TP_TB_ADDR", "").strip()
+        if addr_env:
+            opts.interface_addr = addr_env
+        store = PrefixStore(f"tp_tb/{pg.group_name}", _current_store())
+        pg.tb_pg = _C.ProcessGroupTB(
+            store=store,
+            rank=pg.group_rank(_global_rank()),
+            size=pg.size(),
+            options=opts,
+        )
+        return pg.tb_pg
+
+
+def get_tb_transport_stats(group=None) -> Optional[dict[str, Any]]:
+    """Return Layer 0 ProcessGroupTB transport telemetry for ``group`` if active."""
+    pg = _resolve_group(group)
+    if not _is_tb_backend(pg.backend):
+        return None
+    tb_pg = _ensure_tb_comm(pg)
+    raw = tb_pg.stats()
+    return {
+        "active_transport": str(raw.active_transport),
+        "rdma_available": bool(tb_pg.rdma_available()),
+        "rdma_devices": list(tb_pg.rdma_device_names()),
+        "all_reduces": int(raw.all_reduces),
+        "p2p_sends": int(raw.p2p_sends),
+        "p2p_recvs": int(raw.p2p_recvs),
+        "bytes_sent": int(raw.bytes_sent),
+        "bytes_received": int(raw.bytes_received),
+        "rdma_direct_ops": int(raw.rdma_direct_ops),
+        "striped_ops": int(raw.striped_ops),
+    }
+
+
+def _destroy_tb_comm(pg: ProcessGroup) -> None:
+    tb_pg = pg.tb_pg
+    if tb_pg is None:
+        return
+    pg.tb_pg = None
+    destroy = getattr(tb_pg, "destroy", None)
+    if callable(destroy):
+        destroy()
+
+
 def _cpu_pg(pg: ProcessGroup):
     """Returns the collective provider for a non-NCCL backend.
 
-    The CPU backends (gloo / MPI) hand back their C++ process group; any
-    other backend that registered itself through
+    The CPU/MPS backends (gloo / MPI / TB) hand back their C++ process group;
+    any other backend that registered itself through
     :func:`register_device_backend` supplies its own object with the same
     method surface.
     """
@@ -832,6 +946,8 @@ def _cpu_pg(pg: ProcessGroup):
         return _ensure_gloo_comm(pg)
     if pg.backend == Backend.MPI:
         return _ensure_mpi_comm(pg)
+    if _is_tb_backend(pg.backend):
+        return _ensure_tb_comm(pg)
     factory = _DEVICE_PG_FACTORIES.get(str(pg.backend).lower())
     if factory is not None:
         with pg._lock:
@@ -1105,13 +1221,15 @@ def init_process_group(
     if len(backend_config.device_backend_map) == 1:
         backend = next(iter(backend_config.device_backend_map.values()))
     else:
-        active_device = "cuda" if tp.cuda.is_available() else "cpu"
-        try:
+        active_device = _active_device_type()
+        if active_device in backend_config.device_backend_map:
             backend = backend_config.device_backend_map[active_device]
-        except KeyError as exc:
+        elif "cpu" in backend_config.device_backend_map:
+            backend = backend_config.device_backend_map["cpu"]
+        else:
             raise ValueError(
                 f"No backend configured for active device '{active_device}'"
-            ) from exc
+            )
     backend = str(backend).lower()
     _validate_backend(backend)
 
@@ -1169,6 +1287,7 @@ def destroy_process_group(group=None) -> None:
             _destroy_nccl_comm(pg)
             pg.gloo_pg = None
             pg.mpi_pg = None
+            _destroy_tb_comm(pg)
             _teardown_device_pg(pg)
             pg._release_p2p_works()
         _world_group = None
@@ -1181,6 +1300,7 @@ def destroy_process_group(group=None) -> None:
     _destroy_nccl_comm(pg)
     pg.gloo_pg = None
     pg.mpi_pg = None
+    _destroy_tb_comm(pg)
     _teardown_device_pg(pg)
     pg._release_p2p_works()
     if pg is _world_group:
@@ -1351,6 +1471,7 @@ def shrink_group(ranks_to_exclude, group=None, shrink_flags=SHRINK_DEFAULT,
             _destroy_nccl_comm(candidate)
             candidate.gloo_pg = None
             candidate.mpi_pg = None
+            _destroy_tb_comm(candidate)
         _groups.clear()
         _world_group = child
         GroupMember.WORLD = child
@@ -1376,13 +1497,15 @@ def new_group(ranks: Optional[List[int]] = None,
     if len(backend_config.device_backend_map) == 1:
         backend = next(iter(backend_config.device_backend_map.values()))
     else:
-        active_device = "cuda" if tp.cuda.is_available() else "cpu"
-        try:
+        active_device = _active_device_type()
+        if active_device in backend_config.device_backend_map:
             backend = backend_config.device_backend_map[active_device]
-        except KeyError as exc:
+        elif "cpu" in backend_config.device_backend_map:
+            backend = backend_config.device_backend_map["cpu"]
+        else:
             raise ValueError(
                 f"No backend configured for active device '{active_device}'"
-            ) from exc
+            )
     backend = str(backend).lower()
     _validate_backend(backend)
     if ranks is None:
@@ -1565,6 +1688,16 @@ def all_reduce(tensor: tp.Tensor, op: int = ReduceOp.SUM, group=None,
         and tensor.is_contiguous()
     ):
         comm.all_reduce(tensor, int(op), False)
+        return None
+    tb_pg = pg.tb_pg
+    if (
+        tb_pg is not None
+        and not async_op
+        and not tensor.is_complex()
+        and not tensor.is_sparse
+        and tensor.is_contiguous()
+    ):
+        tb_pg.allreduce([tensor], int(op), int(pg._timeout_s * 1000)).wait(-1)
         return None
     if tensor.is_complex() and not supports_complex(op):
         raise RuntimeError("reduction operation does not support complex tensors")
@@ -1965,17 +2098,19 @@ def send(
         pg = _world_group
         if (
             pg is not None
-            and pg.backend == Backend.GLOO
-            and pg.gloo_pg is not None
             and not tensor.is_sparse
             and not tensor.is_complex()
             and tensor.is_contiguous()
             and pg.rank() != dst
         ):
-            send_sync = getattr(pg.gloo_pg, "send_sync", None)
-            if send_sync is not None:
-                send_sync(tensor, dst, tag)
+            if pg.tb_pg is not None:
+                pg.tb_pg.send_sync(tensor, dst, tag)
                 return
+            if pg.backend == Backend.GLOO and pg.gloo_pg is not None:
+                send_sync = getattr(pg.gloo_pg, "send_sync", None)
+                if send_sync is not None:
+                    send_sync(tensor, dst, tag)
+                    return
     _check_p2p_tensor(tensor)
     if _rank_not_in_group(group):
         _warn_not_in_group("send")
@@ -1984,6 +2119,11 @@ def send(
     _, normalized_group_dst = _canonicalize_group_rank(pg, dst, group_dst)
     if pg.rank() == normalized_group_dst:
         raise ValueError("synchronous send cannot target the current rank")
+    if _is_tb_backend(pg.backend):
+        tb_pg = _ensure_tb_comm(pg)
+        buf, _ = _contiguous_view(_collective_view(tensor))
+        tb_pg.send_sync(buf, normalized_group_dst, tag)
+        return
     if pg.backend == Backend.GLOO:
         gloo_pg = pg.gloo_pg
         if gloo_pg is None:
@@ -2019,21 +2159,41 @@ def recv(
         pg = _world_group
         if (
             pg is not None
-            and pg.backend == Backend.GLOO
-            and pg.gloo_pg is not None
             and not tensor.is_sparse
             and not tensor.is_complex()
             and tensor.is_contiguous()
         ):
-            recv_sync = getattr(pg.gloo_pg, "recv_sync", None)
-            if recv_sync is not None:
-                recv_sync(tensor, src, tag)
+            if pg.tb_pg is not None:
+                pg.tb_pg.recv_sync(tensor, src, tag)
                 return src
+            if pg.backend == Backend.GLOO and pg.gloo_pg is not None:
+                recv_sync = getattr(pg.gloo_pg, "recv_sync", None)
+                if recv_sync is not None:
+                    recv_sync(tensor, src, tag)
+                    return src
     _check_p2p_tensor(tensor)
     if _rank_not_in_group(group):
         _warn_not_in_group("recv")
         return -1
     pg = _resolve_group(group)
+    if _is_tb_backend(pg.backend):
+        tb_pg = _ensure_tb_comm(pg)
+        if src is None and group_src is None:
+            buf, restore = _contiguous_view(_collective_view(tensor))
+            source_group_rank = tb_pg.recv_anysource_sync(buf, tag)
+            if restore is not None:
+                restore()
+            if source_group_rank < 0:
+                return -1
+            return pg.global_rank(source_group_rank)
+        _, resolved_group_src = _canonicalize_group_rank(pg, src, group_src)
+        buf, restore = _contiguous_view(_collective_view(tensor))
+        tb_pg.recv_sync(buf, resolved_group_src, tag)
+        if restore is not None:
+            restore()
+        if src is not None:
+            return src
+        return pg.global_rank(resolved_group_src)
     if pg.backend == Backend.GLOO:
         gloo_pg = pg.gloo_pg
         if gloo_pg is None:
@@ -2074,13 +2234,20 @@ def recv(
 def barrier(group=None, async_op: bool = False, device_ids: Optional[List[int]] = None):
     if group is None and not async_op:
         pg = _world_group
-        if pg is not None and pg.backend == Backend.GLOO and pg.gloo_pg is not None:
-            barrier_sync = getattr(pg.gloo_pg, "barrier_sync", None)
-            if barrier_sync is not None:
-                barrier_sync(_cpu_timeout_ms(pg))
+        if pg is not None:
+            if pg.tb_pg is not None:
+                pg.tb_pg.barrier_sync(_cpu_timeout_ms(pg))
                 return None
+            if pg.backend == Backend.GLOO and pg.gloo_pg is not None:
+                barrier_sync = getattr(pg.gloo_pg, "barrier_sync", None)
+                if barrier_sync is not None:
+                    barrier_sync(_cpu_timeout_ms(pg))
+                    return None
     pg = _resolve_group(group)
     if pg.backend != Backend.NCCL:
+        if not async_op and _is_tb_backend(pg.backend):
+            _ensure_tb_comm(pg).barrier_sync(_cpu_timeout_ms(pg))
+            return None
         if not async_op and pg.backend == Backend.GLOO:
             gloo_pg = pg.gloo_pg
             if gloo_pg is None:
@@ -2240,7 +2407,7 @@ def all_gather_single(output_tensor: tp.Tensor, input_tensor: tp.Tensor,
         or input_tensor.dtype == tp.complex64
         or input_tensor.dtype == tp.complex128
     )
-    if pg.backend == Backend.GLOO or (
+    if pg.backend == Backend.GLOO or _is_tb_backend(pg.backend) or (
         pg.backend == Backend.MPI and direct_cpu_complex
     ):
         out_t, out_restore = _contiguous_view(output_tensor)
@@ -2334,7 +2501,7 @@ def all_gather_single_coalesced(
         or tensor.dtype == tp.complex128
         for tensor in input_tensor_list
     )
-    if pg.backend == Backend.GLOO or (
+    if pg.backend == Backend.GLOO or _is_tb_backend(pg.backend) or (
         pg.backend == Backend.MPI and direct_cpu_complex
     ):
         output_buffers = []
@@ -2779,7 +2946,7 @@ def monitored_barrier(group=None, timeout=None, wait_all_ranks: bool = False):
         raise RuntimeError(
             "monitored_barrier is only supported by the gloo and nccl backends"
         )
-    if pg.backend == Backend.GLOO:
+    if pg.backend == Backend.GLOO or _is_tb_backend(pg.backend):
         if timeout is None:
             timeout_s = default_pg_timeout.total_seconds()
         elif isinstance(timeout, _dt.timedelta):

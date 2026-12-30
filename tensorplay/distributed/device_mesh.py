@@ -314,11 +314,19 @@ class DeviceMesh:
             range(size) if axis != dim else (0,)
             for axis, size in enumerate(self._sizes)
         ]
+        effective_backend = self._backend_override
+        if (
+            effective_backend is None
+            and self.device_type == "mps"
+            and dist.get_backend() not in ("tb", "mps", "metal")
+            and dist.is_backend_available("tb")
+        ):
+            effective_backend = dist.get_default_backend_for_device("mps")
         for line_coords in product(*other_ranges):
             ranks = self._ranks_along_dim(dim, tuple(line_coords))
             kwargs = {"ranks": ranks}
-            if self._backend_override is not None:
-                kwargs["backend"] = self._backend_override
+            if effective_backend is not None:
+                kwargs["backend"] = effective_backend
             candidate = dist.new_group(**kwargs)
             if my_global in ranks:
                 group = candidate
@@ -649,7 +657,13 @@ class DeviceMesh:
     def from_group(cls, group, device_type=None, mesh=None,
                    mesh_dim_names=None) -> "DeviceMesh":
         """Construct a DeviceMesh from one or more existing process groups."""
-        device_type = device_type or "cuda"
+        if device_type is None:
+            if tp.cuda.is_available():
+                device_type = "cuda"
+            elif hasattr(tp, "mps") and tp.mps.is_available():
+                device_type = "mps"
+            else:
+                device_type = "cpu"
         groups = list(group) if isinstance(group, (list, tuple)) else [group]
         if not groups:
             raise ValueError("at least one process group is required")

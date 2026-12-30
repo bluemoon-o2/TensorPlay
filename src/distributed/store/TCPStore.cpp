@@ -68,7 +68,11 @@ using Ssize = ssize_t;
 void winsock_init() {}
 int close_socket(int fd) { return ::close(fd); }
 
+#if defined(MSG_NOSIGNAL)
 constexpr int kMsgNoSignal = MSG_NOSIGNAL;
+#else
+constexpr int kMsgNoSignal = 0;
+#endif
 constexpr int kShutdownBoth = SHUT_RDWR;
 
 #endif
@@ -475,6 +479,9 @@ bool TCPStore::Server::readRequest(int fd, Request* request) {
 void TCPStore::Server::handleConnection(int fd) {
   int one = 1;
   socket_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#if defined(SO_NOSIGPIPE)
+  socket_setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stop_) {
@@ -772,6 +779,9 @@ class TCPStoreClientHelper {
               fd, rp->ai_addr, static_cast<socklen_t>(rp->ai_addrlen)) == 0) {
         int one = 1;
         socket_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#if defined(SO_NOSIGPIPE)
+        socket_setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
         return fd;
       }
       close_socket(fd);
