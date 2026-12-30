@@ -235,9 +235,18 @@ def _get_scalar_dtype(is_fused=None):
 
 def _get_capturable_supported_devices(supports_xla=True):
     """Return the device type list that supports capturable optimizer."""
-
-    # TensorPlay currently has CUDA as its only graph-capturable backend.
-    return ["cuda"]
+    devices = ["cuda"]
+    getter = getattr(
+        getattr(tp, "_C", None), "_get_privateuse1_backend_name", None
+    )
+    if callable(getter):
+        try:
+            privateuse1 = getter()
+        except Exception:
+            privateuse1 = None
+        if isinstance(privateuse1, str) and privateuse1 and privateuse1 not in devices:
+            devices.append(privateuse1)
+    return devices
 
 
 def _to_scalar(value):

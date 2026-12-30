@@ -244,7 +244,25 @@ def _capture_autocast_states() -> list[tuple[str, bool, Any, bool]]:
     except Exception:
         cache_enabled = True
 
-    for device_type in ("cuda", "cpu", "mps", "privateuse1"):
+    device_types: list[str] = ["cuda", "cpu", "mps"]
+    getter = getattr(
+        getattr(tp, "_C", None), "_get_privateuse1_backend_name", None
+    )
+    if callable(getter):
+        try:
+            privateuse1_name = getter()
+        except Exception:
+            privateuse1_name = None
+        if (
+            isinstance(privateuse1_name, str)
+            and privateuse1_name
+            and privateuse1_name not in device_types
+        ):
+            device_types.append(privateuse1_name)
+    if "privateuse1" not in device_types:
+        device_types.append("privateuse1")
+
+    for device_type in device_types:
         try:
             avail_fn = getattr(tp.amp, "is_autocast_available", None)
             if callable(avail_fn) and not avail_fn(device_type):

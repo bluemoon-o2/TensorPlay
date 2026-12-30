@@ -5,14 +5,35 @@ from tensorplay import Tensor
 from tensorplay.autograd.grad_mode import no_grad
 
 
+def _privateuse1_device_name() -> str | None:
+    getter = getattr(
+        getattr(tp, "_C", None), "_get_privateuse1_backend_name", None
+    )
+    if getter is None:
+        return None
+    try:
+        name = getter()
+    except Exception:
+        return None
+    return name if isinstance(name, str) and name else None
+
+
 def _get_foreach_kernels_supported_devices() -> list[str]:
     r"""Return the device type list that supports foreach kernels."""
-    return ["cuda"]
+    devices = ["cuda"]
+    privateuse1 = _privateuse1_device_name()
+    if privateuse1 is not None and privateuse1 not in devices:
+        devices.append(privateuse1)
+    return devices
 
 
 def _get_fused_kernels_supported_devices() -> list[str]:
     r"""Return the device type list that supports fused kernels in optimizer."""
-    return ["cuda", "cpu"]
+    devices = ["mps", "cuda", "cpu"]
+    privateuse1 = _privateuse1_device_name()
+    if privateuse1 is not None and privateuse1 not in devices:
+        devices.append(privateuse1)
+    return devices
 
 
 TensorListList: TypeAlias = list[list[Tensor | None]]
