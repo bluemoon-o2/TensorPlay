@@ -7,6 +7,9 @@ namespace ops = tensorplay::tpx::ops;
 #include "TensorImpl.h"
 #include "CUDARuntime.h"
 #include "PrivateUse1Hooks.h"
+#if defined(USE_MPS) && !defined(USE_CUDA)
+#include "backend/mps/MPSAllocator.h"
+#endif
 #include "Storage.h"
 #include "Quantizer.h"
 #include "SparseKernels.h"
@@ -522,7 +525,7 @@ namespace {
 // Allocator for host memory pinned for the active accelerator, or null when
 // the build has none.
 Allocator* pinned_host_allocator() {
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_MPS)
     if (Allocator* allocator = getPinnedMemoryAllocator()) return allocator;
 #endif
     if (is_privateuse1_hooks_registered()) {

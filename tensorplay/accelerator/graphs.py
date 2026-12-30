@@ -43,6 +43,7 @@ _GRAPH_LOCK = threading.RLock()
 _GRAPH_ATTR_NAMES = (
     "Graph",
     "CUDAGraph",
+    "MPSGraph",
     "ACLGraph",
     "NPUGraph",
     "MUSAGraph",
@@ -333,6 +334,9 @@ class Graph:
         return self
 
     def __exit__(self, *exc_info: object) -> None:
+        if exc_info and exc_info[0] is not None and self._backend_name == "mps":
+            self.reset()
+            return
         self.capture_end()
 
 
@@ -364,3 +368,21 @@ def graph(
         yield graph_obj
     finally:
         graph_obj.capture_end()
+
+
+def _register_builtin_graph_backends() -> None:
+    try:
+        from tensorplay.mps import graphs as mps_graphs
+
+        register_graph_backend(
+            "mps",
+            mps_graphs.MPSGraph,
+            pool_handle_fn=mps_graphs.graph_pool_handle,
+            is_capturing_fn=mps_graphs.is_current_stream_capturing,
+            context_fn=mps_graphs.graph,
+        )
+    except Exception:
+        pass
+
+
+_register_builtin_graph_backends()

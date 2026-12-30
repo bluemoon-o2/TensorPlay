@@ -9,119 +9,139 @@
 namespace tensorplay {
 namespace mps {
 
+namespace {
+
+bool isOSVersionAtLeast(NSInteger major, NSInteger minor) {
+  @autoreleasepool {
+    NSOperatingSystemVersion ver = {major, minor, 0};
+    return [[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:ver];
+  }
+}
+
+unsigned queryAGXCoreCount() {
+  io_iterator_t iterator = 0;
+  io_registry_entry_t entry = 0;
+  int core_count = 0;
+  CFMutableDictionaryRef matching_dict = IOServiceMatching("AGXAccelerator");
+  if (!matching_dict) {
+    return 0;
+  }
+  const kern_return_t status =
+      IOServiceGetMatchingServices(kIOMainPortDefault, matching_dict, &iterator);
+  if (status != KERN_SUCCESS) {
+    return 0;
+  }
+  while ((entry = IOIteratorNext(iterator)) != 0) {
+    CFTypeRef property = IORegistryEntryCreateCFProperty(
+        entry, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+    bool found = false;
+    if (property) {
+      found = CFNumberGetValue(static_cast<CFNumberRef>(property),
+                               kCFNumberIntType, &core_count);
+      CFRelease(property);
+    }
+    IOObjectRelease(entry);
+    if (found) {
+      break;
+    }
+  }
+  IOObjectRelease(iterator);
+  return core_count > 0 ? static_cast<unsigned>(core_count) : 0;
+}
+
+uint32_t detectAppleGPUFamily(id<MTLDevice> dev) {
+  if ([dev supportsFamily:static_cast<MTLGPUFamily>(AppleGPUFamily::APPLE_10_PLUS)]) {
+    return 10;
+  }
+  if ([dev supportsFamily:static_cast<MTLGPUFamily>(AppleGPUFamily::APPLE_9_PLUS)]) {
+    return 9;
+  }
+  if ([dev supportsFamily:static_cast<MTLGPUFamily>(AppleGPUFamily::APPLE_8_PLUS)]) {
+    return 8;
+  }
+  if ([dev supportsFamily:static_cast<MTLGPUFamily>(AppleGPUFamily::APPLE_7_PLUS)]) {
+    return 7;
+  }
+  return 0;
+}
+
+bool detectTimestampCounterSampling(id<MTLDevice> dev) {
+  if (![dev respondsToSelector:@selector(newCounterSampleBufferWithDescriptor:error:)]) {
+    return false;
+  }
+  NSArray<id<MTLCounterSet>>* sets = [dev counterSets];
+  if (!sets) {
+    return false;
+  }
+  for (id<MTLCounterSet> cs in sets) {
+    if ([[cs name] isEqualToString:MTLCommonCounterSetTimestamp]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+} // namespace
+
 MPSDevice* MPSDevice::getInstance() {
   static MPSDevice mps_device;
   return &mps_device;
 }
 
 MPSDevice::~MPSDevice() {
-  [_mtl_device release];
-  _mtl_device = nil;
+  if (_mtl_device) {
+    [_mtl_device release];
+    _mtl_device = nil;
+  }
 }
 
-MPSDevice::MPSDevice() : _mtl_device(nil) {
-  // The MPS backend relies on the Metal Performance Shaders Graph API.
-  // Verify that the MPSGraph class and the HermiteanToRealFFTWithTensor
-  // selector (introduced in macOS 14.0) are present before adopting the
-  // device, matching the supported OS baseline of the backend.
-  id mpsCD = NSClassFromString(@"MPSGraph");
-  if ([mpsCD instancesRespondToSelector:@selector(HermiteanToRealFFTWithTensor:axes:descriptor:name:)] == NO) {
-    return;
-  }
-
+MPSDevice::MPSDevice() : _mtl_device(nil), _caps{} {
   @autoreleasepool {
-    NSArray* devices = [MTLCopyAllDevices() autorelease];
-    for (unsigned long i = 0; i < [devices count]; i++) {
-      id<MTLDevice> device = devices[i];
-      if ([device isLowPower]) { // exclude Intel GPUs
-        continue;
-      }
-      if (![device supportsFamily:MTLGPUFamilyMac2]) {
-        // Exclude devices that do not support Metal 2.0; virtualised MPS
-        // devices on macOS 12.6 fail this check.
-        continue;
-      }
-      _mtl_device = [device retain];
-      break;
+    // MTLCreateSystemDefaultDevice returns a +1 retained object under MRC.
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) {
+      return;
     }
-  }
-  if (!_mtl_device) {
-    // No usable Metal device; the backend stays unavailable. Callers gate
-    // on is_available() so this is a soft failure, not a hard abort.
-    return;
-  }
-}
-
-bool MPSDevice::isMacOS13Plus(MacOSVersion version) const {
-  auto is_os_version_at_least = [](int major, int minor) {
-    @autoreleasepool {
-      NSProcessInfo* processInfo = [[NSProcessInfo new] autorelease];
-      return [processInfo
-          isOperatingSystemAtLeastVersion:{.majorVersion = major, .minorVersion = minor, .patchVersion = 0}];
+    // Require Apple Silicon (MTLGPUFamilyApple7+, M1 and newer).
+    if (![dev supportsFamily:MTLGPUFamilyApple7]) {
+      [dev release];
+      return;
     }
-  };
-  static bool _macos_14_4_plus = is_os_version_at_least(14, 4);
-  static bool _macos_15_0_plus = is_os_version_at_least(15, 0);
-  static bool _macos_15_1_plus = is_os_version_at_least(15, 1);
-  static bool _macos_15_2_plus = is_os_version_at_least(15, 2);
-  static bool _macos_26_0_plus = is_os_version_at_least(26, 0);
-  static bool _macos_26_2_plus = is_os_version_at_least(26, 2);
-  static bool _macos_26_4_plus = is_os_version_at_least(26, 4);
-  static bool _macos_27_0_plus = is_os_version_at_least(27, 0);
 
-  switch (version) {
-    case MacOSVersion::MACOS_14_4:
-      return _macos_14_4_plus;
-    case MacOSVersion::MACOS_15_0:
-      return _macos_15_0_plus;
-    case MacOSVersion::MACOS_15_1:
-      return _macos_15_1_plus;
-    case MacOSVersion::MACOS_15_2:
-      return _macos_15_2_plus;
-    case MacOSVersion::MACOS_26_0:
-      return _macos_26_0_plus;
-    case MacOSVersion::MACOS_26_2:
-      return _macos_26_2_plus;
-    case MacOSVersion::MACOS_26_4:
-      return _macos_26_4_plus;
-    case MacOSVersion::MACOS_27_0:
-      return _macos_27_0_plus;
-    default:
-      return false;
+    _mtl_device = dev;
+
+    _caps.gpuFamily = detectAppleGPUFamily(_mtl_device);
+    _caps.coreCount = queryAGXCoreCount();
+    _caps.hasMetal4 =
+        [_mtl_device respondsToSelector:@selector(newMTL4CommandQueue)];
+    _caps.hasMPP = is_macos_at_least(MacOSVersion::MACOS_26_2);
+    _caps.hasResidencySet =
+        [_mtl_device respondsToSelector:@selector(newResidencySetWithDescriptor:error:)];
+    _caps.hasCounterSampling = detectTimestampCounterSampling(_mtl_device);
+    _caps.maxThreadgroupMemory =
+        static_cast<size_t>([_mtl_device maxThreadgroupMemoryLength]);
+    _caps.recommendedWorkingSetSize =
+        static_cast<size_t>([_mtl_device recommendedMaxWorkingSetSize]);
+    _caps.maxBufferLength =
+        static_cast<size_t>([_mtl_device maxBufferLength]);
   }
 }
 
 std::string MPSDevice::getName() const {
+  if (!_mtl_device) {
+    return {};
+  }
   @autoreleasepool {
-    return [[_mtl_device name] UTF8String];
+    NSString* name = [_mtl_device name];
+    return name ? std::string([name UTF8String]) : std::string{};
   }
 }
 
 unsigned MPSDevice::getCoreCount() const {
-  io_iterator_t iterator = 0;
-  io_registry_entry_t entry = 0;
-  int core_count = 0;
-  auto matchingDict = IOServiceMatching("AGXAccelerator");
-  if (!matchingDict) {
-    return 0;
+  if (_caps.coreCount > 0) {
+    return _caps.coreCount;
   }
-  const auto status = IOServiceGetMatchingServices(kIOMainPortDefault, matchingDict, &iterator);
-  if (status != KERN_SUCCESS) {
-    return 0;
-  }
-  while ((entry = IOIteratorNext(iterator)) != 0) {
-    auto property = IORegistryEntryCreateCFProperty(entry, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
-    if (property) {
-      auto found = CFNumberGetValue(static_cast<CFNumberRef>(property), kCFNumberIntType, &core_count);
-      CFRelease(property);
-      if (found) {
-        break;
-      }
-    }
-    IOObjectRelease(entry);
-  }
-  IOObjectRelease(iterator);
-  return core_count;
+  return queryAGXCoreCount();
 }
 
 Allocator* GetMPSAllocator() {
@@ -133,17 +153,43 @@ bool is_available() {
 }
 
 bool is_macos_at_least(MacOSVersion version) {
-  return MPSDevice::getInstance()->isMacOS13Plus(version);
+  static const bool macos_15_0 = isOSVersionAtLeast(15, 0);
+  static const bool macos_26_0 = isOSVersionAtLeast(26, 0);
+  static const bool macos_26_2 = isOSVersionAtLeast(26, 2);
+  static const bool macos_27_0 = isOSVersionAtLeast(27, 0);
+
+  switch (version) {
+    case MacOSVersion::MACOS_15_0:
+      return macos_15_0;
+    case MacOSVersion::MACOS_26_0:
+      return macos_26_0;
+    case MacOSVersion::MACOS_26_2:
+      return macos_26_2;
+    case MacOSVersion::MACOS_27_0:
+      return macos_27_0;
+    default:
+      return false;
+  }
 }
 
 bool is_apple_family_or_newer(AppleGPUFamily family) {
-  auto mtl_family = static_cast<MTLGPUFamily>(family);
-  return [MPSDevice::getInstance()->device() supportsFamily:mtl_family];
+  id<MTLDevice> dev = MPSDevice::getInstance()->device();
+  if (!dev) {
+    return false;
+  }
+  return [dev supportsFamily:static_cast<MTLGPUFamily>(family)];
 }
 
 bool has_mpp() {
-  // MetalPerformancePrimitives matmul2d (cooperative tensors) needs macOS 26.2+.
-  return is_macos_at_least(MacOSVersion::MACOS_26_2);
+  return MPSDevice::getInstance()->caps().hasMPP;
+}
+
+bool has_metal4() {
+  return MPSDevice::getInstance()->caps().hasMetal4;
+}
+
+const MPSDeviceCaps& getDeviceCaps() {
+  return MPSDevice::getInstance()->caps();
 }
 
 } // namespace mps

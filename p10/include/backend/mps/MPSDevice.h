@@ -4,12 +4,14 @@
 #include "Device.h"
 #include "Macros.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
 #ifdef __OBJC__
 // Metal.h pulls in Foundation.h, which transitively includes CarbonCore
-// headers that emit a flood of -Wdeprecated-declarations on recent macOS
-// SDKs; the diagnostic is scoped to the include and popped immediately.
+// headers that emit -Wdeprecated-declarations on recent macOS SDKs; scope the
+// suppression strictly to the system include.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #include <Metal/Metal.h>
@@ -22,70 +24,83 @@ typedef void* MTLDevice_t;
 namespace tensorplay {
 namespace mps {
 
-// Helper enum to check if a MPSGraph op is supported in a given macOS version
+// Modern macOS 15+ baseline version checks for SDK-gated features.
 enum class MacOSVersion : uint32_t {
-  MACOS_14_4 = 0,
-  MACOS_15_0,
-  MACOS_15_1,
-  MACOS_15_2,
-  MACOS_26_0,
-  MACOS_26_2,
-  MACOS_26_4,
-  MACOS_27_0,
+  MACOS_15_0 = 1500,
+  MACOS_26_0 = 2600,
+  MACOS_26_2 = 2602,
+  MACOS_27_0 = 2700,
 };
 
-// Helper enum for GPU-family-gated workarounds
+// Apple Silicon GPU family identifiers (matching MTLGPUFamilyApple*).
 enum class AppleGPUFamily : uint32_t {
-  APPLE_7_PLUS = 1007,  // M1
-  APPLE_8_PLUS = 1008,  // M2
-  APPLE_9_PLUS = 1009,  // M3 / M4
-  APPLE_10_PLUS = 1010, // M5
+  APPLE_7_PLUS = 1007,   // M1
+  APPLE_8_PLUS = 1008,   // M2
+  APPLE_9_PLUS = 1009,   // M3 / M4
+  APPLE_10_PLUS = 1010,  // M5
+};
+
+// Hardware and Metal runtime capabilities probed once at device initialization.
+struct P10_API MPSDeviceCaps {
+  uint32_t gpuFamily = 0;                // 7..10 for Apple7..Apple10
+  uint32_t coreCount = 0;                // GPU core count from IOKit
+  bool hasMetal4 = false;                // MTL4CommandQueue support
+  bool hasMPP = false;                   // MetalPerformancePrimitives support
+  bool hasResidencySet = false;          // MTLResidencySet support
+  bool hasCounterSampling = false;       // Timestamp counter set support
+  size_t maxThreadgroupMemory = 0;       // bytes per threadgroup
+  size_t recommendedWorkingSetSize = 0;  // bytes
+  size_t maxBufferLength = 0;            // bytes
 };
 
 //-----------------------------------------------------------------
 //  MPSDevice
 //
-// MPSDevice is a singleton class that returns the default device.
-// macOS exposes a single Metal device per process, so the "device index"
-// concept reduces to index 0; the class exists to keep the MTLDevice
-// handle and capability queries in one place.
+// Process-wide singleton managing the Apple Silicon Metal device and its
+// cached capability profile.
 //-----------------------------------------------------------------
 class P10_API MPSDevice {
  public:
-  MPSDevice(MPSDevice& other) = delete;
-  void operator=(const MPSDevice&) = delete;
+  MPSDevice(const MPSDevice&) = delete;
+  MPSDevice& operator=(const MPSDevice&) = delete;
 
-  // Gets single instance of the Device.
+  // Returns the process-wide singleton instance.
   static MPSDevice* getInstance();
 
-  // Returns the single device.
-  MTLDevice_t device() {
+  // Returns the underlying MTLDevice handle (nil if unavailable).
+  MTLDevice_t device() const {
     return _mtl_device;
   }
 
-  // Returns whether running on the given macOS version or newer.
-  bool isMacOS13Plus(MacOSVersion version) const;
+  // Returns the cached capability snapshot for this device.
+  const MPSDeviceCaps& caps() const {
+    return _caps;
+  }
 
-  // Returns device name.
+  // Returns the device marketing name (empty if unavailable).
   std::string getName() const;
 
-  // Returns number of GPU cores.
+  // Returns the GPU core count reported by AGXAccelerator.
   unsigned getCoreCount() const;
 
   ~MPSDevice();
 
  private:
-  static MPSDevice* _device;
-  MTLDevice_t _mtl_device;
+  MTLDevice_t _mtl_device = nullptr;
+  MPSDeviceCaps _caps{};
   MPSDevice();
 };
 
-// Whether a Metal device is usable on this machine.
+// Whether an Apple Silicon Metal device (Apple7+) is available.
 P10_API bool is_available();
 P10_API bool is_macos_at_least(MacOSVersion version);
 P10_API bool is_apple_family_or_newer(AppleGPUFamily family);
 // Whether MetalPerformancePrimitives (cooperative tensors) is usable.
 P10_API bool has_mpp();
+// Whether Metal 4 command queues and encoders are usable on this device.
+P10_API bool has_metal4();
+// Returns the cached device capability snapshot.
+P10_API const MPSDeviceCaps& getDeviceCaps();
 P10_API Allocator* GetMPSAllocator();
 
 } // namespace mps

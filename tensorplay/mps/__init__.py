@@ -15,8 +15,17 @@ import tensorplay._C
 from tensorplay._C import Device
 from tensorplay._C import _mps as _lmps
 
+from . import graphs as graphs
 from . import profiler as profiler
 from .event import Event
+from .graphs import (
+    Graph,
+    MPSCommandGraph,
+    MPSGraph,
+    graph,
+    graph_pool_handle,
+    is_current_stream_capturing,
+)
 from .streams import (
     Stream,
     StreamContext,
@@ -211,17 +220,62 @@ def memory_stats_as_nested_dict() -> dict:
     return result
 
 
+class _MPSDeviceProperties(dict):
+    r"""Dict-compatible MPS device properties with attribute access for compiler queries."""
+
+    @property
+    def name(self) -> str:
+        return str(self.get("name", ""))
+
+    @property
+    def core_count(self) -> int:
+        return int(self.get("core_count", 0))
+
+    @property
+    def multi_processor_count(self) -> int:
+        cores = int(self.get("core_count", 0))
+        return cores if cores > 0 else 16
+
+    @property
+    def recommended_max_memory(self) -> int:
+        return int(self.get("recommended_max_memory", 0))
+
+    @property
+    def total_memory(self) -> int:
+        return int(self.get("recommended_max_memory", 0))
+
+    @property
+    def max_threads_per_block(self) -> int:
+        return 1024
+
+    @property
+    def warp_size(self) -> int:
+        return 32
+
+    @property
+    def major(self) -> int:
+        fn = getattr(_lmps, "has_metal4", None)
+        return 4 if (callable(fn) and fn()) else 3
+
+    @property
+    def minor(self) -> int:
+        fn = getattr(_lmps, "has_metal4", None)
+        return 0 if (callable(fn) and fn()) else 2
+
+
 def get_device_properties(device: Any = None) -> dict:
     r"""Return what the device reports about itself.
 
     MPS exposes a single device, so there is no per-index table to index into.
     """
     _lazy_init()
-    return {
-        "name": _lmps.get_device_name(),
-        "core_count": _lmps.get_core_count(),
-        "recommended_max_memory": _lmps.recommended_max_memory(),
-    }
+    return _MPSDeviceProperties(
+        {
+            "name": _lmps.get_device_name(),
+            "core_count": _lmps.get_core_count(),
+            "recommended_max_memory": _lmps.recommended_max_memory(),
+        }
+    )
 
 
 def compile_shader(source: str) -> list:
@@ -249,6 +303,50 @@ def load_metallib(path: str) -> list:
     """
     _lazy_init()
     return _lmps.load_metallib(path)
+
+
+def launch_compiled_shader(
+    function_name: str,
+    buffers,
+    scalars=(),
+    grid=(1, 1, 1),
+    threadgroup=(0, 0, 0),
+    dispatch_threadgroups: bool = False,
+    stream: Any = None,
+) -> None:
+    r"""Dispatch a compiled Metal compute shader on an MPS stream.
+
+    Args:
+        function_name (str): name of the compiled Metal kernel function.
+        buffers (Sequence[Tensor]): contiguous MPS tensors bound sequentially
+            starting at ``[[buffer(0)]]``.
+        scalars (Sequence[bytes], optional): packed scalar byte payloads bound
+            sequentially after ``buffers``.
+        grid (tuple[int, int, int], optional): total thread counts (or
+            threadgroup counts when ``dispatch_threadgroups=True``).
+        threadgroup (tuple[int, int, int], optional): threads per threadgroup;
+            ``(0, 0, 0)`` selects an automatic pipeline-bounded shape.
+        dispatch_threadgroups (bool, optional): dispatch by threadgroups instead
+            of total threads.
+        stream (Stream or int, optional): target MPS stream or stream id
+            (defaults to the calling thread's current stream).
+    """
+    _lazy_init()
+    if stream is None:
+        stream_id = -1
+    elif isinstance(stream, int):
+        stream_id = stream
+    else:
+        stream_id = int(getattr(stream, "stream_id", -1))
+    _lmps.launch_compiled_shader(
+        str(function_name),
+        list(buffers),
+        list(scalars),
+        tuple(int(v) for v in grid),
+        tuple(int(v) for v in threadgroup),
+        bool(dispatch_threadgroups),
+        int(stream_id),
+    )
 
 
 def _get_default_mps_generator():
@@ -387,6 +485,7 @@ __all__ = [
     "seed",
     "compile_shader",
     "load_metallib",
+    "launch_compiled_shader",
     "Stream",
     "StreamContext",
     "current_stream",
@@ -394,5 +493,12 @@ __all__ = [
     "set_stream",
     "stream",
     "Event",
+    "Graph",
+    "MPSGraph",
+    "MPSCommandGraph",
+    "graph",
+    "graph_pool_handle",
+    "is_current_stream_capturing",
+    "graphs",
     "profiler",
 ]

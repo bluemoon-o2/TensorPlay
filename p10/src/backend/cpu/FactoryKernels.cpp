@@ -14,6 +14,9 @@
 #include "cpu/RangeKernels.h"
 #include "cpu/vec/intrinsics.h"
 #include "TensorIterator.h"
+#if defined(USE_MPS) && !defined(USE_CUDA)
+#include "backend/mps/MPSAllocator.h"
+#endif
 #include <vector>
 #include <cmath>
 #include <type_traits>
@@ -30,7 +33,7 @@ namespace cpu {
 Tensor& fill_kernel(Tensor& self, const Scalar& value);
 
 Tensor allocate_cpu_tensor(const std::vector<int64_t>& size, DType dtype, bool pin_memory) {
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_MPS)
     if (pin_memory) {
         const size_t nbytes = static_cast<size_t>(
             subByteStorageSize(size, dtype));
@@ -39,7 +42,7 @@ Tensor allocate_cpu_tensor(const std::vector<int64_t>& size, DType dtype, bool p
     }
 #else
     if (pin_memory) {
-        TP_THROW(RuntimeError, "pin_memory requires a CUDA-enabled TensorPlay build");
+        TP_THROW(RuntimeError, "pin_memory requires a CUDA- or MPS-enabled TensorPlay build");
     }
 #endif
     return Tensor(size, dtype, Device(DeviceType::CPU));

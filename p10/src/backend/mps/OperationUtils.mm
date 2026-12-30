@@ -13,15 +13,41 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+// Autoreleased lease that keeps a CachedGraph alive until the caller's
+// @autoreleasepool drains, even if another thread evicts it from the LRU cache.
+@interface TPCachedGraphLease : NSObject {
+  std::shared_ptr<tensorplay::mps::CachedGraph> _entry;
+}
+- (instancetype)initWithEntry:
+    (std::shared_ptr<tensorplay::mps::CachedGraph>)entry;
+@end
+
+@implementation TPCachedGraphLease
+- (instancetype)initWithEntry:
+    (std::shared_ptr<tensorplay::mps::CachedGraph>)entry {
+  if ((self = [super init])) {
+    _entry = std::move(entry);
+  }
+  return self;
+}
+- (void)dealloc {
+  _entry.reset();
+  [super dealloc];
+}
+@end
 
 namespace tensorplay {
 namespace mps {
@@ -119,22 +145,12 @@ void runGraph(MPSGraph* graph, MPSShape* shape, MPSDataType inDataType,
 
 namespace {
 
-// One entry per distinct graph structure, for the process lifetime. Nothing is
-// evicted: a workload with fixed shapes needs a handful, a workload that varies
-// them still needs one per shape, and keeping every entry alive is what makes a
-// pointer handed out by findCachedGraph safe to use while another thread
-// populates the cache.
-std::mutex& graphCacheMutex() {
-  static std::mutex mutex;
-  return mutex;
-}
-
-std::unordered_map<std::string, CachedGraph*>& graphCache() {
-  static std::unordered_map<std::string, CachedGraph*> cache;
-  return cache;
-}
+constexpr size_t kMaxCachedGraphs = 512;
 
 void releaseCachedGraph(CachedGraph* entry) {
+  if (!entry) {
+    return;
+  }
   [entry->graph release];
   [entry->input0 release];
   [entry->input1 release];
@@ -144,21 +160,56 @@ void releaseCachedGraph(CachedGraph* entry) {
   delete entry;
 }
 
+struct GraphLruState {
+  using ListEntry = std::pair<std::string, std::shared_ptr<CachedGraph>>;
+  std::mutex mutex;
+  std::list<ListEntry> lru;
+  std::unordered_map<std::string, std::list<ListEntry>::iterator> index;
+};
+
+GraphLruState& graphCacheState() {
+  static GraphLruState state;
+  return state;
+}
+
 } // namespace
 
 CachedGraph* findCachedGraph(const std::string& key) {
-  std::lock_guard<std::mutex> guard(graphCacheMutex());
-  auto it = graphCache().find(key);
-  return it == graphCache().end() ? nullptr : it->second;
+  std::shared_ptr<CachedGraph> hit;
+  {
+    auto& state = graphCacheState();
+    std::lock_guard<std::mutex> guard(state.mutex);
+    auto it = state.index.find(key);
+    if (it == state.index.end()) {
+      return nullptr;
+    }
+    state.lru.splice(state.lru.begin(), state.lru, it->second);
+    hit = it->second->second;
+  }
+  [[[TPCachedGraphLease alloc] initWithEntry:hit] autorelease];
+  return hit.get();
 }
 
 void storeCachedGraph(const std::string& key, CachedGraph* entry) {
-  std::lock_guard<std::mutex> guard(graphCacheMutex());
-  auto inserted = graphCache().emplace(key, entry);
-  if (!inserted.second) {
-    // Another thread built the same graph first; keep its entry and drop the
-    // duplicate.
-    releaseCachedGraph(entry);
+  std::shared_ptr<CachedGraph> owned(entry, releaseCachedGraph);
+  std::vector<std::shared_ptr<CachedGraph>> evicted;
+  {
+    auto& state = graphCacheState();
+    std::lock_guard<std::mutex> guard(state.mutex);
+    auto it = state.index.find(key);
+    if (it != state.index.end()) {
+      state.lru.splice(state.lru.begin(), state.lru, it->second);
+      evicted.push_back(std::move(owned));
+    } else {
+      state.lru.emplace_front(key, std::move(owned));
+      state.index.emplace(key, state.lru.begin());
+      while (state.lru.size() > kMaxCachedGraphs) {
+        auto& back = state.lru.back();
+        state.index.erase(back.first);
+        evicted.push_back(std::move(back.second));
+        state.lru.pop_back();
+      }
+    }
   }
 }
 
@@ -377,19 +428,17 @@ MTLComputePipelineState_t pipelineFromMemo(void* pipeline) {
   return (__bridge MTLComputePipelineState_t)pipeline;
 }
 
-// The pipeline for `op` over `dtype`, or nil when the shader is not built for
-// that combination. Half, bfloat and the narrow integers are absent from
-// BroadcastElementwise.metal because their operation math type is not the
-// storage type; a call with one of them belongs with the graph, which builds
-// the cast and the operation together. The list below and the instantiations at
-// the bottom of that file are checked in the same order: dtype first, so a
-// missing name is only possible if the two get out of step. `ilp` selects the
-// form that takes a run of consecutive elements per thread; the same
-// operations are instantiated in both forms.
+bool isShaderFloatDType(DType dtype) {
+  return dtype == DType::Float32 || dtype == DType::Float16 ||
+         dtype == DType::BFloat16;
+}
+
 MTLComputePipelineState_t broadcastShaderPipeline(const std::string& op,
                                                   DType dtype, bool ilp) {
   switch (dtype) {
     case DType::Float32:
+    case DType::Float16:
+    case DType::BFloat16:
     case DType::Int64:
     case DType::Int32:
       break;
@@ -401,16 +450,13 @@ MTLComputePipelineState_t broadcastShaderPipeline(const std::string& op,
                              (ilp ? "_ilp" : ""));
 }
 
-// The pipeline for a unit-stride form of `op` over `dtype`, or nil when the
-// shader is not built for that combination. The dense forms live in
-// BroadcastElementwise.metal next to the stride-addressed ones; the dtype list
-// matches theirs, and an operation without a dense form (integral div) is
-// answered by a missing kernel name, which resolves to nil.
 MTLComputePipelineState_t denseBinaryShaderPipeline(const std::string& op,
                                                     DType dtype,
                                                     bool scalar_rhs) {
   switch (dtype) {
     case DType::Float32:
+    case DType::Float16:
+    case DType::BFloat16:
     case DType::Int64:
     case DType::Int32:
       break;
@@ -467,28 +513,21 @@ std::optional<std::array<int32_t, kShaderMaxNdims>> broadcastShaderStrides(
   return offsets;
 }
 
-// The pipeline for `op` over `dtype` in UnaryElementwise.metal, or nil when the
-// shader is not built for that combination. Float is the only storage type that
-// file instantiates for these operations, so a half, bfloat or integral input
-// belongs with the graph, which builds the cast around the operation.
 MTLComputePipelineState_t unaryShaderPipeline(const std::string& op,
                                               DType dtype) {
-  if (dtype != DType::Float32) {
+  if (!isShaderFloatDType(dtype)) {
     return nil;
   }
   return shaderPipelineNamed("unary_" + op + "_" +
                              scalarToMetalTypeString(dtype));
 }
 
-// The pipeline for `op` over `dtype` in DenseCompare.metal, or nil when the
-// shader is not built for that combination. The list below and the
-// instantiations at the bottom of that file are checked in the same order, so a
-// missing name is only possible if the two get out of step; every dtype outside
-// it is answered by the graph.
 MTLComputePipelineState_t compareShaderPipeline(const std::string& op,
                                                 DType dtype, bool scalar_rhs) {
   switch (dtype) {
     case DType::Float32:
+    case DType::Float16:
+    case DType::BFloat16:
     case DType::Int64:
     case DType::Int32:
       break;
@@ -812,7 +851,8 @@ std::optional<Tensor> denseScalarBinaryShader(const std::string& op,
   const uint32_t per_group = denseThreadsPerGroup(
       total, elements,
       static_cast<uint32_t>([active_pso maxTotalThreadsPerThreadgroup]));
-  // The scalar is converted once, in the storage type the kernel reads.
+  // The scalar travels in opmath_t<T>: float for float/half/bfloat, int64_t
+  // for int64, int32_t for int32.
   float value_f = 0.0f;
   int64_t value_l = 0;
   int32_t value_i = 0;
@@ -820,6 +860,8 @@ std::optional<Tensor> denseScalarBinaryShader(const std::string& op,
   size_t value_size = 0;
   switch (self.dtype()) {
     case DType::Float32:
+    case DType::Float16:
+    case DType::BFloat16:
       value_f = other.to<float>();
       value = &value_f;
       value_size = sizeof(value_f);
@@ -866,6 +908,8 @@ std::optional<Tensor> broadcastTernaryShader(
   }
   switch (self.dtype()) {
     case DType::Float32:
+    case DType::Float16:
+    case DType::BFloat16:
     case DType::Int64:
     case DType::Int32:
       break;
@@ -942,7 +986,7 @@ std::optional<Tensor> broadcastTernaryShader(
       [encoder setBuffer:(__bridge id<MTLBuffer>)self_buf offset:0 atIndex:1];
       [encoder setBuffer:(__bridge id<MTLBuffer>)lhs_buf offset:0 atIndex:2];
       [encoder setBuffer:(__bridge id<MTLBuffer>)rhs_buf offset:0 atIndex:3];
-      if (self.dtype() == DType::Float32) {
+      if (isShaderFloatDType(self.dtype())) {
         const float factor = value.to<float>();
         [encoder setBytes:&factor length:sizeof(factor) atIndex:4];
       } else if (self.dtype() == DType::Int64) {
@@ -1053,7 +1097,7 @@ std::optional<Tensor> clampShader(const Tensor& self,
   if (!self.device().is_mps()) {
     return std::nullopt;
   }
-  if (self.dtype() != DType::Float32) {
+  if (!isShaderFloatDType(self.dtype())) {
     return std::nullopt;
   }
   // A complex bound that the float storage cannot hold goes to the graph.
@@ -1073,8 +1117,15 @@ std::optional<Tensor> clampShader(const Tensor& self,
   static thread_local PipelineMemo memo;
   const PipelinePair pipelines = resolvePipelines(
       memo, "clamp", self.dtype(),
-      [] { return shaderPipelineNamed("clamp_elementwise_float"); },
-      [] { return shaderPipelineNamed("clamp_elementwise_vec_float"); });
+      [&] {
+        return shaderPipelineNamed("clamp_elementwise_" +
+                                   scalarToMetalTypeString(self.dtype()));
+      },
+      [&] {
+        return self.dtype() == DType::Float32
+                   ? shaderPipelineNamed("clamp_elementwise_vec_float")
+                   : nil;
+      });
   MTLComputePipelineState_t pso = pipelineFromMemo(pipelines.plain);
   if (!pso) {
     return std::nullopt;
@@ -1141,11 +1192,14 @@ constexpr uint32_t kRowReduceSimdgroup = p10::metal::simdgroup_size;
 void dispatchRowReduce(MTLComputePipelineState_t pso, void* out_buf,
                        void* in_buf, uint32_t rows, uint32_t length,
                        const std::optional<float>& divisor) {
-  const uint32_t threads =
+  const uint32_t max_threads =
       std::min(kRowReduceThreads,
                static_cast<uint32_t>([pso maxTotalThreadsPerThreadgroup]) /
                    kRowReduceSimdgroup * kRowReduceSimdgroup);
-  const uint32_t rows_per_group = threads / kRowReduceSimdgroup;
+  const uint32_t max_rows_per_group =
+      std::max<uint32_t>(1u, max_threads / kRowReduceSimdgroup);
+  const uint32_t rows_per_group = std::min(rows, max_rows_per_group);
+  const uint32_t threads = rows_per_group * kRowReduceSimdgroup;
   const uint32_t groups = (rows + rows_per_group - 1) / rows_per_group;
   // The shader reads the two as one pair, so they travel as one argument. A
   // block copies what it captures, which an object of class type survives and a
@@ -1239,12 +1293,16 @@ bool rowReduceSpan(const Tensor& self, DType in_dtype,
 std::optional<Tensor> rowSumShader(const Tensor& self,
                                    const std::vector<int64_t>& out_shape,
                                    float divisor) {
-  uint32_t rows = 0;
-  uint32_t length = 0;
-  if (!rowReduceSpan(self, DType::Float32, out_shape, rows, length)) {
+  if (!isShaderFloatDType(self.dtype())) {
     return std::nullopt;
   }
-  MTLComputePipelineState_t pso = shaderPipelineNamed("rowsum_float");
+  uint32_t rows = 0;
+  uint32_t length = 0;
+  if (!rowReduceSpan(self, self.dtype(), out_shape, rows, length)) {
+    return std::nullopt;
+  }
+  MTLComputePipelineState_t pso =
+      shaderPipelineNamed("rowsum_" + scalarToMetalTypeString(self.dtype()));
   if (!pso) {
     return std::nullopt;
   }
@@ -1252,7 +1310,7 @@ std::optional<Tensor> rowSumShader(const Tensor& self,
   if (!in_buf) {
     return std::nullopt;
   }
-  Tensor output = emptyMPS(out_shape, DType::Float32, self.device());
+  Tensor output = emptyMPS(out_shape, self.dtype(), self.device());
   void* out_buf = getMTLBufferFromPointer(output.data_ptr());
   if (!out_buf) {
     return std::nullopt;
@@ -1261,14 +1319,75 @@ std::optional<Tensor> rowSumShader(const Tensor& self,
   return output;
 }
 
-std::optional<Tensor> softmaxRowShader(const Tensor& self, int64_t dim,
-                                       DType out_dtype) {
-  if (!self.device().is_mps() || self.dtype() != DType::Float32 ||
-      out_dtype != DType::Float32) {
+namespace {
+
+struct SoftmaxPsoSet {
+  MTLComputePipelineState_t simd = nil;
+  MTLComputePipelineState_t vec8 = nil;
+  MTLComputePipelineState_t reg = nil;
+  MTLComputePipelineState_t large = nil;
+  uint32_t max_tptg_vec8 = 512;
+  uint32_t max_tptg_reg = 512;
+  uint32_t max_tptg_large = 256;
+};
+
+int softmaxDTypeSlot(DType dt) {
+  switch (dt) {
+    case DType::Float32: return 0;
+    case DType::Float16: return 1;
+    case DType::BFloat16: return 2;
+    default: return -1;
+  }
+}
+
+const SoftmaxPsoSet& getSoftmaxPsos(DType dt, bool is_log_softmax) {
+  static std::mutex mu;
+  static SoftmaxPsoSet cache[6];
+  static std::atomic<bool> ready[6]{};
+  const int idx = softmaxDTypeSlot(dt) + (is_log_softmax ? 3 : 0);
+  if (ready[idx].load(std::memory_order_acquire)) {
+    return cache[idx];
+  }
+  std::lock_guard<std::mutex> lock(mu);
+  if (!ready[idx].load(std::memory_order_relaxed)) {
+    const std::string dt_str = scalarToMetalTypeString(dt);
+    const std::string prefix = is_log_softmax ? "log_softmax_row_" : "softmax_row_";
+    SoftmaxPsoSet s;
+    s.simd = shaderPipelineNamed(prefix + "simd_" + dt_str);
+    s.vec8 = shaderPipelineNamed(prefix + "vec8_" + dt_str);
+    s.reg = shaderPipelineNamed(prefix + "reg_" + dt_str);
+    s.large = shaderPipelineNamed(prefix + "large_" + dt_str);
+    if (s.vec8) {
+      s.max_tptg_vec8 = std::max<uint32_t>(
+          32u, (static_cast<uint32_t>([s.vec8 maxTotalThreadsPerThreadgroup]) /
+                32u) *
+                   32u);
+    }
+    if (s.reg) {
+      s.max_tptg_reg = std::max<uint32_t>(
+          32u, (static_cast<uint32_t>([s.reg maxTotalThreadsPerThreadgroup]) /
+                32u) *
+                   32u);
+    }
+    if (s.large) {
+      s.max_tptg_large = std::max<uint32_t>(
+          32u, (static_cast<uint32_t>([s.large maxTotalThreadsPerThreadgroup]) /
+                32u) *
+                   32u);
+    }
+    cache[idx] = s;
+    ready[idx].store(true, std::memory_order_release);
+  }
+  return cache[idx];
+}
+
+std::optional<Tensor> softmaxRowShaderImpl(const Tensor& self, int64_t dim,
+                                           DType out_dtype,
+                                           bool is_log_softmax) {
+  if (!self.device().is_mps() || !isShaderFloatDType(self.dtype()) ||
+      out_dtype != self.dtype()) {
     return std::nullopt;
   }
-  // The kernel walks one row after another through storage, so the operand has
-  // to be that run from its start.
   if (!self.is_contiguous() || self.storage_offset() != 0) {
     return std::nullopt;
   }
@@ -1296,43 +1415,365 @@ std::optional<Tensor> softmaxRowShader(const Tensor& self, int64_t dim,
   }
   const uint32_t rows = static_cast<uint32_t>(rows64);
   const uint32_t length = static_cast<uint32_t>(length64);
-  MTLComputePipelineState_t pso = shaderPipelineNamed("softmax_row_float");
+  const SoftmaxPsoSet& psos = getSoftmaxPsos(self.dtype(), is_log_softmax);
+
+  void* in_buf = getMTLBufferFromPointer(self.data_ptr());
+  if (!in_buf) {
+    return std::nullopt;
+  }
+  Tensor output = emptyMPS(shape, self.dtype(), self.device());
+  void* out_buf = getMTLBufferFromPointer(output.data_ptr());
+  if (!out_buf) {
+    return std::nullopt;
+  }
+
+  // Tier 1: small rows (n <= 256), 1 simdgroup per row, zero barriers & zero
+  // threadgroup memory.
+  if (length <= 256u && psos.simd) {
+    dispatchRowReduce(psos.simd, out_buf, in_buf, rows, length, std::nullopt);
+    return output;
+  }
+
+  const std::array<uint32_t, 2> sizes = {rows, length};
+  MPSStream* stream = getCurrentMPSStream();
+
+  // Tier 2: vectorized 128-bit register-cached single-read softmax for aligned
+  // medium rows (n % 8 == 0, 256 < n <= 4096, e.g. 512/1024/2048/4096).
+  const bool vec8_ok =
+      (length <= 4096u) && ((length & 7u) == 0u) && psos.vec8 &&
+      (reinterpret_cast<uintptr_t>(self.data_ptr()) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0) &&
+      ((length >> 3u) <= std::min<uint32_t>(512u, psos.max_tptg_vec8));
+  if (vec8_ok) {
+    const uint32_t num_vec8 = length >> 3u;
+    const uint32_t tptg = std::max<uint32_t>(
+        32u, ((num_vec8 + 31u) / 32u) * 32u);
+    MTLComputePipelineState_t pso = psos.vec8;
+    run_serialized(stream->queue(), ^() {
+      @autoreleasepool {
+        auto encoder = stream->commandEncoder();
+        [encoder setComputePipelineState:pso];
+        [encoder setBuffer:(__bridge id<MTLBuffer>)out_buf offset:0 atIndex:0];
+        [encoder setBuffer:(__bridge id<MTLBuffer>)in_buf offset:0 atIndex:1];
+        [encoder setBytes:sizes.data() length:sizeof(sizes) atIndex:2];
+        [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(tptg, 1, 1)];
+      }
+    });
+    return output;
+  }
+
+  // Tier 3: general unaligned register-cached softmax (256 < n <= 4096).
+  const uint32_t reg_needed = (length + 7u) >> 3u;
+  const uint32_t reg_tptg = std::max<uint32_t>(
+      32u, ((reg_needed + 31u) / 32u) * 32u);
+  if (length <= 4096u && psos.reg &&
+      reg_tptg <= std::min<uint32_t>(512u, psos.max_tptg_reg)) {
+    MTLComputePipelineState_t pso = psos.reg;
+    run_serialized(stream->queue(), ^() {
+      @autoreleasepool {
+        auto encoder = stream->commandEncoder();
+        [encoder setComputePipelineState:pso];
+        [encoder setBuffer:(__bridge id<MTLBuffer>)out_buf offset:0 atIndex:0];
+        [encoder setBuffer:(__bridge id<MTLBuffer>)in_buf offset:0 atIndex:1];
+        [encoder setBytes:sizes.data() length:sizeof(sizes) atIndex:2];
+        [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(reg_tptg, 1, 1)];
+      }
+    });
+    return output;
+  }
+
+  // Tier 4: streaming large-row softmax (n > 4096), 1 threadgroup (256 threads)
+  // per row with 128-bit vectorized loads/stores when aligned.
+  if (!psos.large) {
+    return std::nullopt;
+  }
+  const uint32_t large_tptg = std::min<uint32_t>(256u, psos.max_tptg_large);
+  MTLComputePipelineState_t large_pso = psos.large;
+  run_serialized(stream->queue(), ^() {
+    @autoreleasepool {
+      auto encoder = stream->commandEncoder();
+      [encoder setComputePipelineState:large_pso];
+      [encoder setBuffer:(__bridge id<MTLBuffer>)out_buf offset:0 atIndex:0];
+      [encoder setBuffer:(__bridge id<MTLBuffer>)in_buf offset:0 atIndex:1];
+      [encoder setBytes:sizes.data() length:sizeof(sizes) atIndex:2];
+      [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(large_tptg, 1, 1)];
+    }
+  });
+  return output;
+}
+
+} // namespace
+
+std::optional<Tensor> softmaxRowShader(const Tensor& self, int64_t dim,
+                                       DType out_dtype) {
+  return softmaxRowShaderImpl(self, dim, out_dtype, /*is_log_softmax=*/false);
+}
+
+std::optional<Tensor> logSoftmaxRowShader(const Tensor& self, int64_t dim,
+                                          DType out_dtype) {
+  return softmaxRowShaderImpl(self, dim, out_dtype, /*is_log_softmax=*/true);
+}
+
+std::optional<Tensor> softmaxBackwardRowShader(const Tensor& grad_output,
+                                               const Tensor& output,
+                                               int64_t dim,
+                                               bool is_log_softmax) {
+  if (!grad_output.device().is_mps() || !output.device().is_mps() ||
+      !isShaderFloatDType(output.dtype())) {
+    return std::nullopt;
+  }
+  const int64_t nd = output.dim();
+  if (nd == 0) {
+    return Tensor::zeros(static_cast<std::vector<int64_t>>(output.shape()),
+                         output.dtype(), output.device());
+  }
+  if (dim < 0) {
+    dim += nd;
+  }
+  if (dim < 0 || dim >= nd) {
+    TP_THROW(IndexError, "Dimension out of range");
+  }
+  Tensor dy = (grad_output.dtype() == output.dtype())
+                  ? grad_output
+                  : grad_output.to(output.dtype());
+  Tensor y = output;
+  const bool transposed = (dim != nd - 1);
+  if (transposed) {
+    dy = dy.transpose(dim, nd - 1);
+    y = y.transpose(dim, nd - 1);
+  }
+  dy = materializeForGraph(dy);
+  y = materializeForGraph(y);
+  const std::vector<int64_t> work_shape =
+      static_cast<std::vector<int64_t>>(y.shape());
+  const int64_t length64 = work_shape.back();
+  const int64_t numel = y.numel();
+  if (numel == 0) {
+    Tensor empty = emptyMPS(static_cast<std::vector<int64_t>>(output.shape()),
+                            output.dtype(), output.device());
+    return empty;
+  }
+  if (length64 <= 0 || length64 > std::numeric_limits<uint32_t>::max()) {
+    return std::nullopt;
+  }
+  const int64_t rows64 = numel / length64;
+  if (rows64 > std::numeric_limits<uint32_t>::max()) {
+    return std::nullopt;
+  }
+
+  const std::string kernel =
+      std::string(is_log_softmax ? "log_softmax_backward_row_"
+                                 : "softmax_backward_row_") +
+      scalarToMetalTypeString(y.dtype());
+  MTLComputePipelineState_t pso = shaderPipelineNamed(kernel);
   if (!pso) {
     return std::nullopt;
   }
-  // A threadgroup caches one row per SIMD group in it. As many groups as the
-  // threadgroup memory budget seats run together; a row too long for one group
-  // to cache is left to the graph.
-  uint32_t groups =
-      std::min(kRowReduceThreads,
-               static_cast<uint32_t>([pso maxTotalThreadsPerThreadgroup])) /
-      kRowReduceSimdgroup;
-  const uint64_t cache_limit =
-      static_cast<uint64_t>([[pso device] maxThreadgroupMemoryLength]);
-  while (groups > 1 &&
-         static_cast<uint64_t>(groups) * length * sizeof(float) >
-             cache_limit) {
-    groups >>= 1;
+
+  void* dy_buf = getMTLBufferFromPointer(dy.data_ptr());
+  void* y_buf = getMTLBufferFromPointer(y.data_ptr());
+  if (!dy_buf || !y_buf) {
+    return std::nullopt;
   }
-  if (groups == 0 ||
-      static_cast<uint64_t>(groups) * length * sizeof(float) >
-          cache_limit) {
+  Tensor dx = emptyMPS(work_shape, y.dtype(), y.device());
+  void* dx_buf = getMTLBufferFromPointer(dx.data_ptr());
+  if (!dx_buf) {
+    return std::nullopt;
+  }
+
+  const uint32_t rows = static_cast<uint32_t>(rows64);
+  const uint32_t length = static_cast<uint32_t>(length64);
+  const uint32_t threads =
+      std::min(kRowReduceThreads,
+               static_cast<uint32_t>([pso maxTotalThreadsPerThreadgroup]) /
+                   kRowReduceSimdgroup * kRowReduceSimdgroup);
+  const uint32_t rows_per_group = threads / kRowReduceSimdgroup;
+  const uint32_t groups = (rows + rows_per_group - 1) / rows_per_group;
+  const std::array<uint32_t, 2> sizes = {rows, length};
+  MPSStream* stream = getCurrentMPSStream();
+  run_serialized(stream->queue(), ^() {
+    @autoreleasepool {
+      auto encoder = stream->commandEncoder();
+      [encoder setComputePipelineState:pso];
+      [encoder setBuffer:(__bridge id<MTLBuffer>)dx_buf offset:0 atIndex:0];
+      [encoder setBuffer:(__bridge id<MTLBuffer>)dy_buf offset:0 atIndex:1];
+      [encoder setBuffer:(__bridge id<MTLBuffer>)y_buf offset:0 atIndex:2];
+      [encoder setBytes:sizes.data() length:sizeof(sizes) atIndex:3];
+      [encoder dispatchThreads:MTLSizeMake(groups * threads, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    }
+  });
+  if (transposed) {
+    dx = dx.transpose(dim, nd - 1).contiguous();
+  }
+  return dx;
+}
+
+std::optional<Tensor> activationBackwardShader(const std::string& op,
+                                               const Tensor& grad_output,
+                                               const Tensor& self) {
+  if (!grad_output.device().is_mps() || !self.device().is_mps() ||
+      !isShaderFloatDType(self.dtype())) {
+    return std::nullopt;
+  }
+  Tensor dy = (grad_output.dtype() == self.dtype())
+                  ? grad_output
+                  : grad_output.to(self.dtype());
+  const std::vector<int64_t> out_shape = broadcast_shapes(
+      static_cast<std::vector<int64_t>>(dy.shape()),
+      static_cast<std::vector<int64_t>>(self.shape()));
+  Tensor dy_c =
+      (static_cast<std::vector<int64_t>>(dy.shape()) == out_shape)
+          ? materializeForGraph(dy)
+          : materializeForGraph(dy.expand(out_shape));
+  Tensor x_c =
+      (static_cast<std::vector<int64_t>>(self.shape()) == out_shape)
+          ? materializeForGraph(self)
+          : materializeForGraph(self.expand(out_shape));
+  const int64_t numel = x_c.numel();
+  if (numel == 0) {
+    return emptyMPS(out_shape, self.dtype(), self.device());
+  }
+  if (numel > std::numeric_limits<uint32_t>::max()) {
+    return std::nullopt;
+  }
+  MTLComputePipelineState_t pso = shaderPipelineNamed(
+      op + "_" + scalarToMetalTypeString(self.dtype()));
+  if (!pso) {
+    return std::nullopt;
+  }
+  void* dy_buf = getMTLBufferFromPointer(dy_c.data_ptr());
+  void* x_buf = getMTLBufferFromPointer(x_c.data_ptr());
+  if (!dy_buf || !x_buf) {
+    return std::nullopt;
+  }
+  Tensor out = emptyMPS(out_shape, self.dtype(), self.device());
+  void* out_buf = getMTLBufferFromPointer(out.data_ptr());
+  if (!out_buf) {
+    return std::nullopt;
+  }
+  const uint32_t elements = static_cast<uint32_t>(numel);
+  const uint32_t total = denseSpanThreads(elements, /*vector_form=*/false);
+  const uint32_t per_group = denseThreadsPerGroup(
+      total, elements,
+      static_cast<uint32_t>([pso maxTotalThreadsPerThreadgroup]));
+  MPSStream* stream = getCurrentMPSStream();
+  run_serialized(stream->queue(), ^() {
+    @autoreleasepool {
+      auto encoder = stream->commandEncoder();
+      [encoder setComputePipelineState:pso];
+      [encoder setBuffer:(__bridge id<MTLBuffer>)out_buf offset:0 atIndex:0];
+      [encoder setBuffer:(__bridge id<MTLBuffer>)dy_buf offset:0 atIndex:1];
+      [encoder setBuffer:(__bridge id<MTLBuffer>)x_buf offset:0 atIndex:2];
+      [encoder setBytes:&elements length:sizeof(elements) atIndex:3];
+      [encoder dispatchThreads:MTLSizeMake(total, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(per_group, 1, 1)];
+    }
+  });
+  return out;
+}
+
+std::optional<Tensor> rowVarStdShader(const Tensor& self,
+                                      const std::vector<int64_t>& out_shape,
+                                      int64_t correction, bool is_std) {
+  if (!isShaderFloatDType(self.dtype())) {
+    return std::nullopt;
+  }
+  uint32_t rows = 0;
+  uint32_t length = 0;
+  if (!rowReduceSpan(self, self.dtype(), out_shape, rows, length)) {
+    return std::nullopt;
+  }
+  const std::string kernel =
+      std::string(is_std ? "rowstd_" : "rowvar_") +
+      scalarToMetalTypeString(self.dtype());
+  MTLComputePipelineState_t pso = shaderPipelineNamed(kernel);
+  if (!pso) {
     return std::nullopt;
   }
   void* in_buf = getMTLBufferFromPointer(self.data_ptr());
   if (!in_buf) {
     return std::nullopt;
   }
-  Tensor output = emptyMPS(shape, DType::Float32, self.device());
+  Tensor output = emptyMPS(out_shape, self.dtype(), self.device());
   void* out_buf = getMTLBufferFromPointer(output.data_ptr());
   if (!out_buf) {
     return std::nullopt;
   }
-  const uint32_t threads = groups * kRowReduceSimdgroup;
-  const uint32_t threadgroups = (rows + groups - 1) / groups;
-  const std::array<uint32_t, 2> sizes = {rows, length};
-  const NSUInteger cache_bytes =
-      static_cast<NSUInteger>(groups) * length * sizeof(float);
+  const int64_t dof_i =
+      std::max<int64_t>(0, static_cast<int64_t>(length) - correction);
+  const float denom = static_cast<float>(dof_i);
+  dispatchRowReduce(pso, out_buf, in_buf, rows, length, denom);
+  return output;
+}
+
+std::optional<Tensor> repeatTileShader(const Tensor& input,
+                                       const std::vector<int64_t>& out_shape) {
+  if (!input.device().is_mps() || !input.is_contiguous() ||
+      input.storage_offset() != 0) {
+    return std::nullopt;
+  }
+  const size_t ndim = out_shape.size();
+  if (ndim == 0 || ndim > kShaderMaxNdims ||
+      static_cast<size_t>(input.dim()) != ndim) {
+    return std::nullopt;
+  }
+  int64_t total64 = 1;
+  for (int64_t s : out_shape) {
+    total64 *= s;
+  }
+  if (total64 <= 0 || total64 > std::numeric_limits<uint32_t>::max()) {
+    return std::nullopt;
+  }
+  const char* suffix = nullptr;
+  switch (input.itemsize()) {
+    case 1: suffix = "b1"; break;
+    case 2: suffix = "b2"; break;
+    case 4: suffix = "b4"; break;
+    case 8: suffix = "b8"; break;
+    default: return std::nullopt;
+  }
+  MTLComputePipelineState_t pso =
+      shaderPipelineNamed(std::string("repeat_tile_") + suffix);
+  if (!pso) {
+    return std::nullopt;
+  }
+  void* in_buf = getMTLBufferFromPointer(input.data_ptr());
+  if (!in_buf) {
+    return std::nullopt;
+  }
+  Tensor output = emptyMPS(out_shape, input.dtype(), input.device());
+  void* out_buf = getMTLBufferFromPointer(output.data_ptr());
+  if (!out_buf) {
+    return std::nullopt;
+  }
+  const std::vector<int64_t> in_shape =
+      static_cast<std::vector<int64_t>>(input.shape());
+  const std::vector<int64_t> in_strides_v = input.strides();
+  std::array<uint32_t, kShaderMaxNdims> out_sizes{};
+  std::array<uint32_t, kShaderMaxNdims> in_sizes{};
+  std::array<uint32_t, kShaderMaxNdims> in_strides{};
+  for (size_t i = 0; i < ndim; ++i) {
+    const size_t rev = ndim - 1 - i;
+    if (out_shape[i] > std::numeric_limits<uint32_t>::max() ||
+        in_shape[i] <= 0 ||
+        in_shape[i] > std::numeric_limits<uint32_t>::max() ||
+        in_strides_v[i] < 0 ||
+        in_strides_v[i] > std::numeric_limits<uint32_t>::max()) {
+      return std::nullopt;
+    }
+    out_sizes[rev] = static_cast<uint32_t>(out_shape[i]);
+    in_sizes[rev] = static_cast<uint32_t>(in_shape[i]);
+    in_strides[rev] = static_cast<uint32_t>(in_strides_v[i]);
+  }
+  const uint32_t ndim_u = static_cast<uint32_t>(ndim);
+  const uint32_t total = static_cast<uint32_t>(total64);
+  const uint32_t per_group = denseThreadsPerGroup(
+      total, total,
+      static_cast<uint32_t>([pso maxTotalThreadsPerThreadgroup]));
   MPSStream* stream = getCurrentMPSStream();
   run_serialized(stream->queue(), ^() {
     @autoreleasepool {
@@ -1340,10 +1781,13 @@ std::optional<Tensor> softmaxRowShader(const Tensor& self, int64_t dim,
       [encoder setComputePipelineState:pso];
       [encoder setBuffer:(__bridge id<MTLBuffer>)out_buf offset:0 atIndex:0];
       [encoder setBuffer:(__bridge id<MTLBuffer>)in_buf offset:0 atIndex:1];
-      [encoder setBytes:sizes.data() length:sizeof(sizes) atIndex:2];
-      [encoder setThreadgroupMemoryLength:cache_bytes atIndex:0];
-      [encoder dispatchThreads:MTLSizeMake(threadgroups * threads, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+      [encoder setBytes:&ndim_u length:sizeof(ndim_u) atIndex:2];
+      [encoder setBytes:out_sizes.data() length:sizeof(out_sizes) atIndex:3];
+      [encoder setBytes:in_sizes.data() length:sizeof(in_sizes) atIndex:4];
+      [encoder setBytes:in_strides.data() length:sizeof(in_strides) atIndex:5];
+      [encoder setBytes:&total length:sizeof(total) atIndex:6];
+      [encoder dispatchThreads:MTLSizeMake(total, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(per_group, 1, 1)];
     }
   });
   return output;
@@ -1351,12 +1795,16 @@ std::optional<Tensor> softmaxRowShader(const Tensor& self, int64_t dim,
 
 std::optional<Tensor> logsumexpRowShader(const Tensor& self,
                                          const std::vector<int64_t>& out_shape) {
-  uint32_t rows = 0;
-  uint32_t length = 0;
-  if (!rowReduceSpan(self, DType::Float32, out_shape, rows, length)) {
+  if (!isShaderFloatDType(self.dtype())) {
     return std::nullopt;
   }
-  MTLComputePipelineState_t pso = shaderPipelineNamed("logsumexp_row_float");
+  uint32_t rows = 0;
+  uint32_t length = 0;
+  if (!rowReduceSpan(self, self.dtype(), out_shape, rows, length)) {
+    return std::nullopt;
+  }
+  MTLComputePipelineState_t pso = shaderPipelineNamed(
+      "logsumexp_row_" + scalarToMetalTypeString(self.dtype()));
   if (!pso) {
     return std::nullopt;
   }
@@ -1364,7 +1812,7 @@ std::optional<Tensor> logsumexpRowShader(const Tensor& self,
   if (!in_buf) {
     return std::nullopt;
   }
-  Tensor output = emptyMPS(out_shape, DType::Float32, self.device());
+  Tensor output = emptyMPS(out_shape, self.dtype(), self.device());
   void* out_buf = getMTLBufferFromPointer(output.data_ptr());
   if (!out_buf) {
     return std::nullopt;
@@ -1376,13 +1824,17 @@ std::optional<Tensor> logsumexpRowShader(const Tensor& self,
 std::optional<Tensor> rowArgReduceShader(const Tensor& self,
                                          const std::vector<int64_t>& out_shape,
                                          bool is_max) {
+  if (!isShaderFloatDType(self.dtype())) {
+    return std::nullopt;
+  }
   uint32_t rows = 0;
   uint32_t length = 0;
-  if (!rowReduceSpan(self, DType::Float32, out_shape, rows, length)) {
+  if (!rowReduceSpan(self, self.dtype(), out_shape, rows, length)) {
     return std::nullopt;
   }
   MTLComputePipelineState_t pso = shaderPipelineNamed(
-      is_max ? "argmax_float" : "argmin_float");
+      std::string(is_max ? "argmax_" : "argmin_") +
+      scalarToMetalTypeString(self.dtype()));
   if (!pso) {
     return std::nullopt;
   }
@@ -1402,13 +1854,17 @@ std::optional<Tensor> rowArgReduceShader(const Tensor& self,
 std::optional<Tensor> rowExtremumShader(const Tensor& self,
                                         const std::vector<int64_t>& out_shape,
                                         bool is_max) {
+  if (!isShaderFloatDType(self.dtype())) {
+    return std::nullopt;
+  }
   uint32_t rows = 0;
   uint32_t length = 0;
-  if (!rowReduceSpan(self, DType::Float32, out_shape, rows, length)) {
+  if (!rowReduceSpan(self, self.dtype(), out_shape, rows, length)) {
     return std::nullopt;
   }
   MTLComputePipelineState_t pso = shaderPipelineNamed(
-      is_max ? "rowmax_float" : "rowmin_float");
+      std::string(is_max ? "rowmax_" : "rowmin_") +
+      scalarToMetalTypeString(self.dtype()));
   if (!pso) {
     return std::nullopt;
   }
@@ -1416,7 +1872,7 @@ std::optional<Tensor> rowExtremumShader(const Tensor& self,
   if (!in_buf) {
     return std::nullopt;
   }
-  Tensor output = emptyMPS(out_shape, DType::Float32, self.device());
+  Tensor output = emptyMPS(out_shape, self.dtype(), self.device());
   void* out_buf = getMTLBufferFromPointer(output.data_ptr());
   if (!out_buf) {
     return std::nullopt;
@@ -1438,7 +1894,8 @@ constexpr uint32_t kChunkedRowChunk = 8192;
 // The span of a reduce-everything call: one unit-stride run of floats and a
 // result that holds one value.
 bool wholeRowSpan(const Tensor& self, DType in_dtype,
-                  const std::vector<int64_t>& out_shape, uint32_t& numel) {
+                  const std::vector<int64_t>& out_shape, uint32_t& numel,
+                  uint32_t min_elements = 1u) {
   if (!self.device().is_mps() || self.dtype() != in_dtype) {
     return false;
   }
@@ -1450,7 +1907,7 @@ bool wholeRowSpan(const Tensor& self, DType in_dtype,
     out_numel *= size;
   }
   const int64_t elements = self.numel();
-  if (out_numel != 1 || elements < kChunkedRowMin ||
+  if (out_numel != 1 || elements < static_cast<int64_t>(min_elements) ||
       elements > std::numeric_limits<uint32_t>::max() - kChunkedRowChunk) {
     return false;
   }
@@ -1486,37 +1943,59 @@ void dispatchChunkReduce(MTLComputePipelineState_t pso, void* out_buf,
 }
 
 // Encodes the chunk pass and the fold pass over one long unit-stride float
-// operand and returns the single-element result. `chunk_kernel` selects what
-// each chunk accumulates (the elements or their squares); both forms fold the
-// partials with the same per-row sum kernel.
+// operand and returns the single-element result. For short non-square sums
+// (`numel < kChunkedRowMin`), executes in a single native row-sum dispatch so
+// small full-tensor reductions stay in the active compute encoder without
+// falling back to MPSGraph.
 std::optional<Tensor> chunked_row_reduce(const Tensor& self,
                                          const std::vector<int64_t>& out_shape,
-                                         const char* chunk_kernel,
-                                         float divisor) {
+                                         const char* chunk_prefix,
+                                         float divisor,
+                                         bool is_square) {
+  if (!isShaderFloatDType(self.dtype())) {
+    return std::nullopt;
+  }
   uint32_t numel = 0;
-  if (!wholeRowSpan(self, DType::Float32, out_shape, numel)) {
+  const uint32_t min_el = is_square ? kChunkedRowMin : 1u;
+  if (!wholeRowSpan(self, self.dtype(), out_shape, numel, min_el)) {
     return std::nullopt;
   }
-  const uint32_t groups =
-      p10::metal::ceil_div<uint32_t>(numel, kChunkedRowChunk);
-  MTLComputePipelineState_t chunk_pso = shaderPipelineNamed(chunk_kernel);
-  MTLComputePipelineState_t fold_pso = shaderPipelineNamed("rowsum_float");
-  if (!chunk_pso || !fold_pso) {
-    return std::nullopt;
-  }
+  const std::string dt_str = scalarToMetalTypeString(self.dtype());
   void* in_buf = getMTLBufferFromPointer(self.data_ptr());
   if (!in_buf) {
     return std::nullopt;
   }
-  // The partials live only until the two launches are encoded; the serial
-  // queue keeps any later reuse of their block behind both of them.
+  if (!is_square && numel < kChunkedRowMin) {
+    MTLComputePipelineState_t single_pso =
+        shaderPipelineNamed("rowsum_" + dt_str);
+    if (!single_pso) {
+      return std::nullopt;
+    }
+    Tensor output = emptyMPS(out_shape, self.dtype(), self.device());
+    void* out_buf = getMTLBufferFromPointer(output.data_ptr());
+    if (!out_buf) {
+      return std::nullopt;
+    }
+    dispatchRowReduce(single_pso, out_buf, in_buf, 1u, numel, divisor);
+    return output;
+  }
+  const uint32_t groups =
+      p10::metal::ceil_div<uint32_t>(numel, kChunkedRowChunk);
+  MTLComputePipelineState_t chunk_pso =
+      shaderPipelineNamed(std::string(chunk_prefix) + dt_str);
+  MTLComputePipelineState_t fold_pso = shaderPipelineNamed(
+      self.dtype() == DType::Float32 ? std::string("rowsum_float")
+                                     : ("rowsum_f32_to_" + dt_str));
+  if (!chunk_pso || !fold_pso) {
+    return std::nullopt;
+  }
   Tensor partials = emptyMPS({static_cast<int64_t>(groups)}, DType::Float32,
                              self.device());
   void* partial_buf = getMTLBufferFromPointer(partials.data_ptr());
   if (!partial_buf) {
     return std::nullopt;
   }
-  Tensor output = emptyMPS(out_shape, DType::Float32, self.device());
+  Tensor output = emptyMPS(out_shape, self.dtype(), self.device());
   void* out_buf = getMTLBufferFromPointer(output.data_ptr());
   if (!out_buf) {
     return std::nullopt;
@@ -1532,31 +2011,54 @@ std::optional<Tensor> chunked_row_reduce(const Tensor& self,
 std::optional<Tensor> chunkedRowSumShader(const Tensor& self,
                                           const std::vector<int64_t>& out_shape,
                                           float divisor) {
-  return chunked_row_reduce(self, out_shape, "sumchunk_float", divisor);
+  return chunked_row_reduce(self, out_shape, "sumchunk_", divisor,
+                            /*is_square=*/false);
 }
 
 std::optional<Tensor> chunkedRowSquareSumShader(
     const Tensor& self, const std::vector<int64_t>& out_shape) {
-  return chunked_row_reduce(self, out_shape, "sumsqchunk_float", 0.0f);
+  return chunked_row_reduce(self, out_shape, "sumsqchunk_", 0.0f,
+                            /*is_square=*/true);
 }
 
 std::optional<Tensor> chunkedRowExtremumShader(
     const Tensor& self, const std::vector<int64_t>& out_shape, bool is_max) {
-  uint32_t numel = 0;
-  if (!wholeRowSpan(self, DType::Float32, out_shape, numel)) {
+  if (!isShaderFloatDType(self.dtype())) {
     return std::nullopt;
+  }
+  uint32_t numel = 0;
+  if (!wholeRowSpan(self, self.dtype(), out_shape, numel, 1u)) {
+    return std::nullopt;
+  }
+  const std::string dt_str = scalarToMetalTypeString(self.dtype());
+  void* in_buf = getMTLBufferFromPointer(self.data_ptr());
+  if (!in_buf) {
+    return std::nullopt;
+  }
+  if (numel < kChunkedRowMin) {
+    MTLComputePipelineState_t single_pso = shaderPipelineNamed(
+        std::string(is_max ? "rowmax_" : "rowmin_") + dt_str);
+    if (!single_pso) {
+      return std::nullopt;
+    }
+    Tensor output = emptyMPS(out_shape, self.dtype(), self.device());
+    void* out_buf = getMTLBufferFromPointer(output.data_ptr());
+    if (!out_buf) {
+      return std::nullopt;
+    }
+    dispatchRowReduce(single_pso, out_buf, in_buf, 1u, numel, std::nullopt);
+    return output;
   }
   const uint32_t groups =
       p10::metal::ceil_div<uint32_t>(numel, kChunkedRowChunk);
-  MTLComputePipelineState_t chunk_pso =
-      shaderPipelineNamed(is_max ? "maxchunk_float" : "minchunk_float");
-  MTLComputePipelineState_t fold_pso =
-      shaderPipelineNamed(is_max ? "rowmax_float" : "rowmin_float");
+  MTLComputePipelineState_t chunk_pso = shaderPipelineNamed(
+      std::string(is_max ? "maxchunk_" : "minchunk_") + dt_str);
+  MTLComputePipelineState_t fold_pso = shaderPipelineNamed(
+      self.dtype() == DType::Float32
+          ? std::string(is_max ? "rowmax_float" : "rowmin_float")
+          : (std::string(is_max ? "rowmax_f32_to_" : "rowmin_f32_to_") +
+             dt_str));
   if (!chunk_pso || !fold_pso) {
-    return std::nullopt;
-  }
-  void* in_buf = getMTLBufferFromPointer(self.data_ptr());
-  if (!in_buf) {
     return std::nullopt;
   }
   Tensor partials = emptyMPS({static_cast<int64_t>(groups)}, DType::Float32,
@@ -1565,7 +2067,7 @@ std::optional<Tensor> chunkedRowExtremumShader(
   if (!partial_buf) {
     return std::nullopt;
   }
-  Tensor output = emptyMPS(out_shape, DType::Float32, self.device());
+  Tensor output = emptyMPS(out_shape, self.dtype(), self.device());
   void* out_buf = getMTLBufferFromPointer(output.data_ptr());
   if (!out_buf) {
     return std::nullopt;
@@ -1578,13 +2080,17 @@ std::optional<Tensor> chunkedRowExtremumShader(
 
 std::optional<std::tuple<Tensor, Tensor>> rowValueIndexShader(
     const Tensor& self, const std::vector<int64_t>& out_shape, bool is_max) {
+  if (!isShaderFloatDType(self.dtype())) {
+    return std::nullopt;
+  }
   uint32_t rows = 0;
   uint32_t length = 0;
-  if (!rowReduceSpan(self, DType::Float32, out_shape, rows, length)) {
+  if (!rowReduceSpan(self, self.dtype(), out_shape, rows, length)) {
     return std::nullopt;
   }
   MTLComputePipelineState_t pso = shaderPipelineNamed(
-      is_max ? "rowmaxidx_float" : "rowminidx_float");
+      std::string(is_max ? "rowmaxidx_" : "rowminidx_") +
+      scalarToMetalTypeString(self.dtype()));
   if (!pso) {
     return std::nullopt;
   }
@@ -1592,7 +2098,7 @@ std::optional<std::tuple<Tensor, Tensor>> rowValueIndexShader(
   if (!in_buf) {
     return std::nullopt;
   }
-  Tensor values = emptyMPS(out_shape, DType::Float32, self.device());
+  Tensor values = emptyMPS(out_shape, self.dtype(), self.device());
   Tensor indices = emptyMPS(out_shape, DType::Int64, self.device());
   void* value_buf = getMTLBufferFromPointer(values.data_ptr());
   void* index_buf = getMTLBufferFromPointer(indices.data_ptr());
@@ -1605,11 +2111,13 @@ std::optional<std::tuple<Tensor, Tensor>> rowValueIndexShader(
 
 std::optional<Tensor> rowPredicateShader(
     const Tensor& self, const std::vector<int64_t>& out_shape, bool is_all) {
-  // A row of either type is read as so many nonzero elements, which is what a
-  // test against zero of the operand's own type answers.
   const char* type_name = nullptr;
   if (self.dtype() == DType::Float32) {
     type_name = "float";
+  } else if (self.dtype() == DType::Float16) {
+    type_name = "half";
+  } else if (self.dtype() == DType::BFloat16) {
+    type_name = "bfloat";
   } else if (self.dtype() == DType::Bool) {
     type_name = "bool";
   } else {
@@ -1935,38 +2443,50 @@ Tensor whereOp(const Tensor& condition, const Tensor& self,
     return output;
   }
 
+  const std::string key = graphKey(
+      "where", {shapeKey(out_shape), dtypeKey(cond_c.dtype()),
+                dtypeKey(self_c.dtype()), dtypeKey(other_c.dtype()),
+                dtypeKey(common)});
+
   @autoreleasepool {
-    MPSGraph* graph = [[MPSGraph new] autorelease];
     MPSShape* shape = getMPSShape(out_shape);
     const MPSDataType cond_dt = getMPSDataType(cond_c.dtype());
     const MPSDataType self_dt = getMPSDataType(self_c.dtype());
     const MPSDataType other_dt = getMPSDataType(other_c.dtype());
     const MPSDataType common_dt = getMPSDataType(common);
 
-    MPSGraphTensor* cond = [graph placeholderWithShape:shape
-                                             dataType:cond_dt
-                                                  name:@"cond"];
-    MPSGraphTensor* t = [graph placeholderWithShape:shape
-                                           dataType:self_dt
-                                                name:@"t"];
-    MPSGraphTensor* f = [graph placeholderWithShape:shape
-                                          dataType:other_dt
-                                               name:@"f"];
-    MPSGraphTensor* condBool =
-        (cond_c.dtype() == DType::Bool)
-        ? cond
-        : [graph castTensor:cond toType:MPSDataTypeBool name:@"cast_cond"];
-    MPSGraphTensor* tc = (self_c.dtype() == common)
-        ? t
-        : [graph castTensor:t toType:common_dt name:@"cast_t"];
-    MPSGraphTensor* fc = (other_c.dtype() == common)
-        ? f
-        : [graph castTensor:f toType:common_dt name:@"cast_f"];
-    MPSGraphTensor* result =
-        [graph selectWithPredicateTensor:condBool
-                     truePredicateTensor:tc
-                    falsePredicateTensor:fc
-                                    name:nil];
+    CachedGraph* entry = findCachedGraph(key);
+    if (!entry) {
+      MPSGraph* graph = [[MPSGraph alloc] init];
+      MPSGraphTensor* cond = [graph placeholderWithShape:shape
+                                               dataType:cond_dt
+                                                    name:@"cond"];
+      MPSGraphTensor* t = [graph placeholderWithShape:shape
+                                             dataType:self_dt
+                                                  name:@"t"];
+      MPSGraphTensor* f = [graph placeholderWithShape:shape
+                                            dataType:other_dt
+                                                 name:@"f"];
+      MPSGraphTensor* condBool =
+          (cond_c.dtype() == DType::Bool)
+          ? cond
+          : [graph castTensor:cond toType:MPSDataTypeBool name:@"cast_cond"];
+      MPSGraphTensor* tc = (self_c.dtype() == common)
+          ? t
+          : [graph castTensor:t toType:common_dt name:@"cast_t"];
+      MPSGraphTensor* fc = (other_c.dtype() == common)
+          ? f
+          : [graph castTensor:f toType:common_dt name:@"cast_f"];
+      MPSGraphTensor* result =
+          [graph selectWithPredicateTensor:condBool
+                       truePredicateTensor:tc
+                      falsePredicateTensor:fc
+                                      name:nil];
+      entry = new CachedGraph{graph, [cond retain], [t retain], [f retain],
+                              [result retain]};
+      storeCachedGraph(key, entry);
+      entry = findCachedGraph(key);
+    }
 
     id<MTLBuffer> condBuf = mtlBufferOf(cond_c);
     id<MTLBuffer> tBuf = mtlBufferOf(self_c);
@@ -1990,9 +2510,10 @@ Tensor whereOp(const Tensor& condition, const Tensor& self,
                                                 shape:shape
                                              dataType:common_dt] autorelease];
 
-    NSDictionary* feeds = @{cond : condData, t : tData, f : fData};
-    NSDictionary* results = @{result : outData};
-    getCurrentMPSStream()->executeMPSGraph(graph, feeds, results,
+    NSDictionary* feeds = @{entry->input0 : condData, entry->input1 : tData,
+                            entry->input2 : fData};
+    NSDictionary* results = @{entry->result : outData};
+    getCurrentMPSStream()->executeMPSGraph(entry->graph, feeds, results,
                                           SyncType::COMMIT_ADAPTIVE);
   }
   return output;

@@ -21,6 +21,9 @@
 #include "SizesAndStrides.h"
 #include "Storage.h"
 #include "Allocator.h"
+#if defined(USE_MPS) && !defined(USE_CUDA)
+#include "backend/mps/MPSAllocator.h"
+#endif
 
 #include <cstdint>
 #include <algorithm>
@@ -190,7 +193,7 @@ bool is_pinned_kernel(const Tensor& self, std::optional<Device> device) {
     if (!self.defined()) {
         return false;
     }
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_MPS)
     intrusive_ptr<TensorImpl> impl = self.unsafeGetTensorImpl();
     return impl->device().is_cpu() && impl->has_storage() &&
            impl->storage().allocator() == getPinnedMemoryAllocator();
@@ -210,7 +213,7 @@ Tensor pin_memory_kernel(const Tensor& self, std::optional<Device> device) {
         TP_THROW(RuntimeError, "cannot pin a tensor on " + self.device().toString() +
                                "; only dense CPU tensors can be pinned");
     }
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_MPS)
     if (is_pinned_kernel(self, std::nullopt)) {
         return self;
     }
@@ -223,7 +226,7 @@ Tensor pin_memory_kernel(const Tensor& self, std::optional<Device> device) {
     result.copy_(self);
     return result;
 #else
-    TP_THROW(RuntimeError, "pin_memory requires a CUDA-enabled TensorPlay build");
+    TP_THROW(RuntimeError, "pin_memory requires a CUDA- or MPS-enabled TensorPlay build");
 #endif
 }
 

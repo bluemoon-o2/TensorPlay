@@ -2,8 +2,8 @@
 
 // Shared helpers for dispatching Metal compute kernels from the MPS backend.
 
-#include "Tensor.h"
 #include "Exception.h"
+#include "Tensor.h"
 
 #include "backend/mps/MPSAllocator.h"
 #include "backend/mps/MPSStream.h"
@@ -11,9 +11,10 @@
 
 #include <Metal/Metal.h>
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstring>
-#include <exception>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -46,14 +47,16 @@ inline std::string scalarToMetalTypeString(DType dtype) {
     case DType::Bool:
       return "bool";
     default:
-      TP_THROW(RuntimeError, "unsupported dtype for Metal shader: ",
+      TP_THROW(RuntimeError,
+               "unsupported dtype for Metal shader: ",
                toString(dtype));
   }
 }
 
 // Binds a contiguous, offset-0 tensor's storage to a shader buffer slot.
 inline void set_shader_arg(id<MTLComputeCommandEncoder> encoder,
-                           const Tensor& t, unsigned idx) {
+                           const Tensor& t,
+                           unsigned idx) {
   const Tensor c = (t.is_contiguous() && t.storage_offset() == 0)
       ? t
       : materializeForGraph(t);
@@ -66,12 +69,14 @@ inline void set_shader_arg(id<MTLComputeCommandEncoder> encoder,
 }
 
 inline void set_shader_arg(id<MTLComputeCommandEncoder> encoder,
-                           id<MTLBuffer> val, unsigned idx) {
+                           id<MTLBuffer> val,
+                           unsigned idx) {
   [encoder setBuffer:val offset:0 atIndex:idx];
 }
 
 template <typename T>
-inline void set_shader_arg(id<MTLComputeCommandEncoder> encoder, const T& val,
+inline void set_shader_arg(id<MTLComputeCommandEncoder> encoder,
+                           const T& val,
                            unsigned idx) {
   static_assert(std::is_trivially_copyable_v<T>, "shader arg must be POD");
   [encoder setBytes:&val length:sizeof(T) atIndex:idx];
@@ -79,13 +84,15 @@ inline void set_shader_arg(id<MTLComputeCommandEncoder> encoder, const T& val,
 
 template <typename T, size_t N>
 inline void set_shader_arg(id<MTLComputeCommandEncoder> encoder,
-                           const std::array<T, N>& values, unsigned idx) {
+                           const std::array<T, N>& values,
+                           unsigned idx) {
   [encoder setBytes:values.data() length:sizeof(T) * values.size() atIndex:idx];
 }
 
 template <typename T, typename Alloc>
 inline void set_shader_arg(id<MTLComputeCommandEncoder> encoder,
-                           const std::vector<T, Alloc>& values, unsigned idx) {
+                           const std::vector<T, Alloc>& values,
+                           unsigned idx) {
   [encoder setBytes:values.data() length:sizeof(T) * values.size() atIndex:idx];
 }
 
@@ -95,7 +102,8 @@ inline void mtl_setArgs(id<MTLComputeCommandEncoder> encoder, const T& val) {
 }
 
 template <unsigned idx = 0, typename T, typename... Args>
-inline void mtl_setArgs(id<MTLComputeCommandEncoder> encoder, const T& val,
+inline void mtl_setArgs(id<MTLComputeCommandEncoder> encoder,
+                        const T& val,
                         Args&&... args) {
   set_shader_arg(encoder, val, idx);
   mtl_setArgs<idx + 1>(encoder, std::forward<Args>(args)...);
@@ -117,7 +125,9 @@ inline void mtl_dispatch1DJob(id<MTLComputeCommandEncoder> encoder,
 // pipeline's thread limit.
 inline void mtl_dispatch3DJob(id<MTLComputeCommandEncoder> encoder,
                               id<MTLComputePipelineState> cplState,
-                              NSUInteger x, NSUInteger y, NSUInteger z) {
+                              NSUInteger x,
+                              NSUInteger y,
+                              NSUInteger z) {
   const auto maxThreadsPerGroup = [cplState maxTotalThreadsPerThreadgroup];
   x = std::max<NSUInteger>(x, 1);
   y = std::max<NSUInteger>(y, 1);
@@ -131,78 +141,158 @@ inline void mtl_dispatch3DJob(id<MTLComputeCommandEncoder> encoder,
       threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
 }
 
-// Whether this GPU vends the argument encoders that foreach kernels depend on.
-// Such a kernel reads the tensors it updates out of an argument buffer, and an
-// encoder is the only way to put a buffer's device address into one: the
-// addresses differ from the pointers the host uses, so the buffer cannot be
-// filled by hand.  The image shipped with macOS 14 has no encoders at all, and
-// asking for one raises rather than returning nil, so the request is the probe.
-inline bool vendsArgumentEncoder(id<MTLFunction> func) {
-  @try {
-    id<MTLArgumentEncoder> encoder = [func newArgumentEncoderWithBufferIndex:0];
-    const bool vends = encoder != nil;
-    [encoder release];
-    return vends;
-  } @catch (NSException* exception) {
-    return false;
+// Apple Silicon Metal 3.2+/4 natively supports Tier 2 indirect GPU virtual
+// address tables (`buffer.gpuAddress`), so multi-tensor foreach dispatch is
+// always available without allocating an MTLArgumentEncoder.
+inline constexpr bool argumentEncodersAvailable(id<MTLFunction>) {
+  return true;
+}
+
+// Zero-allocation Metal 3+/4 direct GPU virtual address pointer table for
+// multi-tensor kernels. Packs 64-bit `buffer.gpuAddress` values inline and
+// binds them via `setBytes:` (<= 4096 bytes) without allocating a per-launch
+// MTLArgumentEncoder or MTLBuffer, while declaring resource residency via
+// `useResource:usage:`.
+template <size_t MaxSlots = 256>
+class GpuAddressTable {
+ public:
+  explicit GpuAddressTable(id<MTLComputeCommandEncoder> computeEncoder)
+      : computeEncoder_(computeEncoder) {
+    addresses_.fill(0);
   }
-}
 
-// The capability belongs to the GPU device, so the first answer holds for the
-// whole process.
-inline bool argumentEncodersAvailable(id<MTLFunction> func) {
-  static const bool available = vendsArgumentEncoder(func);
-  return available;
-}
+  void clear() {
+    addresses_.fill(0);
+    used_slots_ = 0;
+  }
 
-// Binds the tensor pointers a foreach kernel reads out of an argument buffer.
-// Only usable once argumentEncodersAvailable() has reported a device that vends
-// an encoder.
+  void bind(size_t index,
+            id<MTLBuffer> storage,
+            uint64_t byte_offset = 0,
+            MTLResourceUsage usage =
+                MTLResourceUsageRead | MTLResourceUsageWrite) {
+    if (index >= MaxSlots) {
+      TP_THROW(RuntimeError,
+               "GpuAddressTable slot index ",
+               index,
+               " exceeds capacity ",
+               MaxSlots);
+    }
+    addresses_[index] =
+        storage != nil ? ([storage gpuAddress] + byte_offset) : 0ULL;
+    if (index + 1 > used_slots_) {
+      used_slots_ = index + 1;
+    }
+    if (storage != nil) {
+      [computeEncoder_ useResource:storage usage:usage];
+    }
+  }
+
+  const uint64_t* data() const {
+    return addresses_.data();
+  }
+
+  size_t byteSize(size_t slot_count = MaxSlots) const {
+    return std::min(slot_count, MaxSlots) * sizeof(uint64_t);
+  }
+
+  void bindToEncoder(unsigned buffer_index,
+                     size_t slot_count = MaxSlots,
+                     id<MTLDevice> device = nil) const {
+    const size_t bytes = byteSize(slot_count);
+    if (bytes <= 4096) {
+      [computeEncoder_ setBytes:addresses_.data()
+                         length:bytes
+                        atIndex:buffer_index];
+      return;
+    }
+    id<MTLDevice> dev = device != nil ? device : [computeEncoder_ device];
+    id<MTLBuffer> buf =
+        [[dev newBufferWithBytes:addresses_.data()
+                          length:bytes
+                         options:MTLResourceStorageModeShared] autorelease];
+    [computeEncoder_ setBuffer:buf offset:0 atIndex:buffer_index];
+  }
+
+ private:
+  id<MTLComputeCommandEncoder> computeEncoder_ = nil;
+  std::array<uint64_t, MaxSlots> addresses_{};
+  size_t used_slots_ = 0;
+};
+
+// Multi-tensor argument-buffer packer backed directly by Metal 3+/4 64-bit
+// `MTLBuffer.gpuAddress` device pointers (no per-launch MTLArgumentEncoder).
+// On Apple Silicon Tier 2 argument buffers, `metal::array<device T*, N>`
+// fields lay out contiguously as 8-byte GPU virtual addresses indexed by slot.
 class ForeachArguments {
  public:
-  // The accessor hands back an owned encoder.  `computeEncoder` is the encoder
-  // the launches are encoded on; it is borrowed for as long as this object.
+  static constexpr NSUInteger kDefaultSlotCapacity = 256;
+
+  // `computeEncoder` is borrowed for the lifetime of this object.
+  // `func` is accepted for call-site compatibility and is not queried for an
+  // MTLArgumentEncoder.
   ForeachArguments(id<MTLComputeCommandEncoder> computeEncoder,
-                   id<MTLFunction> func,
-                   id<MTLDevice> device)
+                   id<MTLFunction> /*func*/,
+                   id<MTLDevice> device,
+                   NSUInteger slot_capacity = kDefaultSlotCapacity)
       : computeEncoder_(computeEncoder),
         device_(device),
-        encoder_([func newArgumentEncoderWithBufferIndex:0]) {
-    bytes_ = [encoder_ encodedLength];
-  }
-  ~ForeachArguments() {
-    [encoder_ release];
-  }
+        slot_capacity_(slot_capacity),
+        bytes_(slot_capacity * sizeof(uint64_t)) {}
+
+  ~ForeachArguments() = default;
   ForeachArguments(const ForeachArguments&) = delete;
   ForeachArguments& operator=(const ForeachArguments&) = delete;
 
-  // A fresh buffer for one launch's bindings, with the slots this launch leaves
-  // unbound reading as null pointers.
+  // Allocates a fresh zero-initialized pointer table buffer for one launch's
+  // bindings (unbound slots read as null device pointers).
   id<MTLBuffer> buffer() const {
     id<MTLBuffer> argument_buffer =
-        [[device_ newBufferWithLength:bytes_ options:0] autorelease];
-    memset(argument_buffer.contents, 0, bytes_);
-    [encoder_ setArgumentBuffer:argument_buffer offset:0];
+        [[device_ newBufferWithLength:bytes_
+                              options:MTLResourceStorageModeShared] autorelease];
+    if (!argument_buffer) {
+      TP_THROW(RuntimeError,
+               "Failed to allocate Metal foreach pointer table buffer (",
+               static_cast<size_t>(bytes_),
+               " bytes)");
+    }
+    std::memset(argument_buffer.contents, 0, bytes_);
+    current_slots_ = static_cast<uint64_t*>(argument_buffer.contents);
     return argument_buffer;
   }
 
-  // Binds one tensor into the buffer most recently handed out.  The launch
-  // reaches the tensor through a pointer that sits inside the argument buffer,
-  // where the command encoder cannot see it, so the storage has to be claimed
-  // as a resource by hand: unclaimed, its block may be recycled while the
-  // launch still reads it, and the tensors that land in a recycled block are
-  // updated somewhere else.
-  void bind(NSUInteger index, id<MTLBuffer> storage) const {
-    [encoder_ setBuffer:storage offset:0 atIndex:index];
-    [computeEncoder_ useResource:storage
-                           usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+  // Writes `storage.gpuAddress + offset` directly into slot `index` of the
+  // most recently allocated buffer and declares residency/hazard usage on the
+  // compute encoder.
+  void bind(NSUInteger index,
+            id<MTLBuffer> storage,
+            NSUInteger offset = 0) const {
+    if (!current_slots_) {
+      TP_THROW(RuntimeError,
+               "ForeachArguments::bind called before ForeachArguments::buffer");
+    }
+    if (index >= slot_capacity_) {
+      TP_THROW(RuntimeError,
+               "ForeachArguments slot index ",
+               static_cast<size_t>(index),
+               " exceeds capacity ",
+               static_cast<size_t>(slot_capacity_));
+    }
+    current_slots_[index] =
+        storage != nil ? ([storage gpuAddress] + offset) : 0ULL;
+    if (storage != nil) {
+      [computeEncoder_ useResource:storage
+                             usage:MTLResourceUsageRead |
+                                   MTLResourceUsageWrite];
+    }
   }
 
  private:
   id<MTLComputeCommandEncoder> computeEncoder_ = nil;
   id<MTLDevice> device_ = nil;
-  id<MTLArgumentEncoder> encoder_ = nil;
-  NSUInteger bytes_ = 0;
+  NSUInteger slot_capacity_ = kDefaultSlotCapacity;
+  NSUInteger bytes_ = kDefaultSlotCapacity * sizeof(uint64_t);
+  mutable uint64_t* current_slots_ = nullptr;
 };
 
 // Runs an encoding block against the stream that owns `queue`, keeping

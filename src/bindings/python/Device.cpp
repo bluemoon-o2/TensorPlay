@@ -9,6 +9,7 @@
 #include "VMMArena.h"
 #include "cpu/vec/intrinsics.h"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <mutex>
@@ -139,6 +140,7 @@ static const CudaDeviceProperties& cached_device_properties(int device) {
 #include "backend/mps/MPSCapture.h"
 #include "backend/mps/MPSDevice.h"
 #include "backend/mps/MPSEvent.h"
+#include "backend/mps/MPSGraphCapture.h"
 #include "backend/mps/MPSRuntime.h"
 #include "backend/mps/MPSShaderCompiler.h"
 #include "backend/mps/MPSStream.h"
@@ -1230,6 +1232,50 @@ void init_device(py::module_& m) {
         tensorplay::mps::emptyShaderCache();
     });
 
+    mps_mod.def(
+        "launch_compiled_shader",
+        [](const std::string& function_name,
+           const std::vector<Tensor>& buffers,
+           const std::vector<py::bytes>& scalars,
+           std::array<uint64_t, 3> grid,
+           std::array<uint64_t, 3> threadgroup,
+           bool dispatch_threadgroups,
+           int32_t stream_id) {
+            std::vector<std::vector<uint8_t>> raw_scalars;
+            raw_scalars.reserve(scalars.size());
+            for (const auto& item : scalars) {
+                char* ptr = nullptr;
+                py::ssize_t len = 0;
+                if (PyBytes_AsStringAndSize(item.ptr(), &ptr, &len) != 0) {
+                    throw py::error_already_set();
+                }
+                const auto* uptr = reinterpret_cast<const uint8_t*>(ptr);
+                raw_scalars.emplace_back(uptr, uptr + static_cast<size_t>(len));
+            }
+            std::optional<tensorplay::Stream> target_stream;
+            if (stream_id >= 0) {
+                target_stream = tensorplay::Stream(
+                    tensorplay::Stream::UNSAFE,
+                    Device(DeviceType::MPS, 0),
+                    static_cast<uint64_t>(stream_id));
+            }
+            tensorplay::mps::launchCompiledShader(
+                function_name,
+                buffers,
+                raw_scalars,
+                grid,
+                threadgroup,
+                target_stream,
+                dispatch_threadgroups);
+        },
+        "function_name"_a,
+        "buffers"_a,
+        "scalars"_a = std::vector<py::bytes>{},
+        "grid"_a = std::array<uint64_t, 3>{1, 1, 1},
+        "threadgroup"_a = std::array<uint64_t, 3>{0, 0, 0},
+        "dispatch_threadgroups"_a = false,
+        "stream_id"_a = static_cast<int32_t>(-1));
+
     mps_mod.def("is_capture_enabled", []() {
         return tensorplay::mps::isCaptureEnabled();
     });
@@ -1245,6 +1291,45 @@ void init_device(py::module_& m) {
     mps_mod.def("stop_capture", []() {
         tensorplay::mps::stopCapture();
     });
+
+    mps_mod.def("has_metal4", []() {
+        return tensorplay::mps::has_metal4();
+    });
+
+    mps_mod.def("graph_pool_handle", []() {
+        return tensorplay::mps::graph_pool_handle();
+    });
+
+    mps_mod.def("is_current_stream_capturing", []() {
+        return tensorplay::mps::is_current_stream_capturing();
+    });
+
+    py::class_<tensorplay::mps::MPSCommandGraph>(mps_mod, "Graph")
+        .def(py::init<>())
+        .def("capture_begin",
+             &tensorplay::mps::MPSCommandGraph::capture_begin,
+             "pool"_a = static_cast<uint64_t>(0),
+             "capture_error_mode"_a = std::string("global"),
+             "stream_id"_a = static_cast<int32_t>(-1))
+        .def("capture_end", &tensorplay::mps::MPSCommandGraph::capture_end)
+        .def("instantiate", &tensorplay::mps::MPSCommandGraph::instantiate)
+        .def("replay", &tensorplay::mps::MPSCommandGraph::replay,
+             "stream_id"_a = static_cast<int32_t>(-1))
+        .def("stage_and_launch",
+             &tensorplay::mps::MPSCommandGraph::stage_and_launch,
+             "static_inputs"_a, "inputs"_a,
+             "stream_id"_a = static_cast<int32_t>(-1))
+        .def("reset", &tensorplay::mps::MPSCommandGraph::reset)
+        .def("pool_id", &tensorplay::mps::MPSCommandGraph::pool_id)
+        .def("is_captured", &tensorplay::mps::MPSCommandGraph::is_captured)
+        .def("is_capturing", &tensorplay::mps::MPSCommandGraph::is_capturing)
+        .def("num_nodes", &tensorplay::mps::MPSCommandGraph::num_nodes)
+        .def("uses_metal4_replay",
+             &tensorplay::mps::MPSCommandGraph::uses_metal4_replay)
+        .def("enable_debug_mode",
+             &tensorplay::mps::MPSCommandGraph::enable_debug_mode)
+        .def("debug_dump", &tensorplay::mps::MPSCommandGraph::debug_dump,
+             "path"_a);
 #else
     mps_mod.def("is_available", []() { return false; });
     mps_mod.def("device_count", []() { return 0; });
@@ -1318,12 +1403,35 @@ void init_device(py::module_& m) {
         throw std::runtime_error("MPS is not available");
     }, "name"_a);
     mps_mod.def("empty_shader_cache", []() {});
+    mps_mod.def(
+        "launch_compiled_shader",
+        [](const std::string&,
+           const std::vector<Tensor>&,
+           const std::vector<py::bytes>&,
+           std::array<uint64_t, 3>,
+           std::array<uint64_t, 3>,
+           bool,
+           int32_t) {
+            throw std::runtime_error("MPS is not available");
+        },
+        "function_name"_a,
+        "buffers"_a,
+        "scalars"_a = std::vector<py::bytes>{},
+        "grid"_a = std::array<uint64_t, 3>{1, 1, 1},
+        "threadgroup"_a = std::array<uint64_t, 3>{0, 0, 0},
+        "dispatch_threadgroups"_a = false,
+        "stream_id"_a = static_cast<int32_t>(-1));
     mps_mod.def("is_capture_enabled", []() { return false; });
     mps_mod.def("is_capturing", []() { return false; });
     mps_mod.def("start_capture", [](const std::string&) {
         throw std::runtime_error("MPS is not available");
     }, "name"_a);
     mps_mod.def("stop_capture", []() {});
+    mps_mod.def("has_metal4", []() { return false; });
+    mps_mod.def("graph_pool_handle", []() -> uint64_t {
+        throw std::runtime_error("MPS is not available");
+    });
+    mps_mod.def("is_current_stream_capturing", []() { return false; });
 #endif
 
     py::module_ vulkan_mod =

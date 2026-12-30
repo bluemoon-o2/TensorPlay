@@ -29,10 +29,12 @@ class P10_API MPSEvent {
   MPSEvent(uint32_t id, MPSStream* stream, bool enable_timing);
   ~MPSEvent();
 
-  // Records the event on its stream.
+  // Records the event on its associated stream (or on `stream` if given).
   void record(bool needs_lock, bool sync_event = false);
+  void record(MPSStream* stream, bool needs_lock, bool sync_event = false);
   // Makes all future work submitted to the stream wait for this event.
   bool wait(bool needs_lock, bool sync_event = false);
+  bool wait(MPSStream* stream, bool needs_lock, bool sync_event = false);
   // Schedules a notification callback for the event.
   bool notify(bool needs_lock, MTLSharedEventNotificationBlock block);
   // Whether the work captured by the event has completed.
@@ -47,6 +49,9 @@ class P10_API MPSEvent {
   uint32_t event_id() const {
     return m_id;
   }
+  MPSStream* stream() const {
+    return m_stream;
+  }
   // Host timestamp captured when the event's notification fired.
   uint64_t completion_time() const {
     return m_completion_time;
@@ -58,18 +63,19 @@ class P10_API MPSEvent {
   uint32_t m_id;
   // Records the host time at which the event completed.
   bool m_enable_timing;
+  bool m_recorded = false;
   uint64_t m_signal_counter = 0;
   MPSStream* m_stream = nullptr;
   MTLSharedEvent_t m_event = nullptr;
   MTLSharedEventListener* m_listener = nullptr;
-  // Syncs the notification thread with the caller of synchronize().
+  // Syncs the notification thread with callers waiting on timing completion.
   std::mutex m_cpu_sync_mutex{};
   std::condition_variable m_cpu_sync_cv{};
   bool m_cpu_sync_completed = false;
   uint64_t m_completion_time = 0;
 
   void record_locked(bool sync_event);
-  bool wait_locked(bool sync_event);
+  bool wait_locked(MPSStream* target_stream, bool sync_event);
   bool notify_locked(MTLSharedEventNotificationBlock block);
   void notify_cpu_sync();
   static uint64_t get_time() {

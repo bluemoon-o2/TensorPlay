@@ -190,6 +190,25 @@ std::optional<Tensor> rowSumShader(const Tensor& self,
 std::optional<Tensor> softmaxRowShader(const Tensor& self, int64_t dim,
                                        DType out_dtype);
 
+std::optional<Tensor> logSoftmaxRowShader(const Tensor& self, int64_t dim,
+                                          DType out_dtype);
+
+std::optional<Tensor> softmaxBackwardRowShader(const Tensor& grad_output,
+                                               const Tensor& output,
+                                               int64_t dim,
+                                               bool is_log_softmax);
+
+std::optional<Tensor> activationBackwardShader(const std::string& op,
+                                               const Tensor& grad_output,
+                                               const Tensor& self);
+
+std::optional<Tensor> rowVarStdShader(const Tensor& self,
+                                      const std::vector<int64_t>& out_shape,
+                                      int64_t correction, bool is_std);
+
+std::optional<Tensor> repeatTileShader(const Tensor& input,
+                                       const std::vector<int64_t>& out_shape);
+
 // The sum, or the extremum, of one long unit-stride float operand whose result
 // holds a single value. The operand is split into fixed-size chunks, one
 // SIMD group each, and the partials are folded by a second dispatch, so the
