@@ -69,9 +69,13 @@ else:
         DeviceCommContext,
         DeviceCommStats,
         SymmetricBuffer,
+        close_cuda_ipc_handle,
+        export_cuda_ipc_handle,
         fused_mm_all_reduce,
         fused_mm_reduce_scatter,
+        is_cuda_ipc_available,
         is_triton_device_comm_available,
+        open_cuda_ipc_handle,
     )
 
     register_hetero_backend()
@@ -92,9 +96,13 @@ else:
         "DeviceCommContext",
         "DeviceCommStats",
         "SymmetricBuffer",
+        "close_cuda_ipc_handle",
+        "export_cuda_ipc_handle",
         "fused_mm_all_reduce",
         "fused_mm_reduce_scatter",
+        "is_cuda_ipc_available",
         "is_triton_device_comm_available",
+        "open_cuda_ipc_handle",
         "NativeHeteroTransport",
         "HeteroTransport",
         "HeteroTransportStats",

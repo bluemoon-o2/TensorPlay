@@ -399,6 +399,22 @@ def test_triton_gpu_device_put_and_fused_matmul_put() -> None:
     ref = tp.matmul(a, b)
     max_err = float((sym_mm.tensor.cpu() - ref.cpu()).abs().max().item())
     assert max_err < 1e-4, f"fused_matmul_put_signal max_err={max_err}"
+
+    # 3. FP16 Tensor Core autotuned fused GEMM+put+signal & CUDA IPC handle export
+    if dev.type == "cuda":
+        a16 = tp.randn((256, 256), dtype=tp.float16, device=dev)
+        b16 = tp.randn((256, 256), dtype=tp.float16, device=dev)
+        sym16 = ctx.alloc_symmetric((256, 256), dtype=tp.float16)
+        tiles16 = ctx.fused_matmul_put_signal(a16, b16, sym16, signal_idx=7)
+        tp.cuda.synchronize()
+        assert sym16.read_signal(7) == tiles16
+        ref16 = tp.matmul(a16, b16)
+        err16 = float((sym16.tensor.cpu().float() - ref16.cpu().float()).abs().max().item())
+        assert err16 < 1e-1, f"FP16 fused_matmul_put_signal err={err16}"
+        if dist.is_cuda_ipc_available():
+            h_t, h_s = sym16.export_ipc_handles()
+            assert len(h_t) == 64 and len(h_s) == 64
+
     if dist.is_triton_device_comm_available():
         assert ctx.stats.triton_launches >= 2
 
