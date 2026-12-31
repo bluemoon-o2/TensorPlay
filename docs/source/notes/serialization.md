@@ -252,8 +252,9 @@ for k, v in fake_sd.items():
     print(f"key={k}, checkpoint_offset={v.untyped_storage()._checkpoint_offset}")
 ```
 
-For more information, [this tutorial](https://www.tensorplay.cn/docs/unstable/gpu_direct_storage.html)
-offers a comprehensive example of using these features to manipulate a checkpoint.
+Combining `mmap=True`, `FakeTensorMode`, and `_checkpoint_offset` allows
+inspecting and manipulating checkpoint storage offsets without eagerly loading
+tensor data into host memory.
 
 (weights-only)=
 

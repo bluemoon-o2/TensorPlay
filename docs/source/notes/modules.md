@@ -372,7 +372,7 @@ print('evaluation mode output: {}'.format(m(x)))
 ```
 Training neural networks can often be tricky. For more information, check out:
 
-- Using Optimizers: [https://www.tensorplay.cn/docs/beginner/tensorplay_with_examples.html](https://www.tensorplay.cn/docs/beginner/tensorplay_with_examples.html)
+- Using Optimizers: [https://www.tensorplay.cn/guide/tutorials](https://www.tensorplay.cn/guide/tutorials)
 - Neural network training: [https://www.tensorplay.cn/guide/tutorials](https://www.tensorplay.cn/guide/tutorials)
 - Introduction to autograd: [https://www.tensorplay.cn/guide/tutorials](https://www.tensorplay.cn/guide/tutorials)
 
@@ -570,8 +570,7 @@ in these areas for your custom module by conforming to the convention demonstrat
 - Provide a `dtype` constructor kwarg that applies to any parameters / floating-point buffers registered by
   the module.
 - Only use initialization functions (i.e. functions from {mod}`tensorplay.nn.init`) on parameters and buffers within the
-  module's constructor. Note that this is only required to use {func}`~tensorplay.nn.utils.skip_init`; see
-  [this page](https://www.tensorplay.cn/docs/generated/tensorplay.nn.utils.skip_init.html) for an explanation.
+  module's constructor. Note that this is only required when using {func}`~tensorplay.nn.utils.skip_init`.
 
 ## Module Hooks
 
