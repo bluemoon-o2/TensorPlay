@@ -2378,3 +2378,11 @@ def reorder_compute_and_comm_for_overlap(
         order = p(order)  # type: ignore[operator]
     # pyrefly: ignore [bad-return]
     return order
+
+
+from .device_comm import (  # noqa: E402,F401
+    FuseDeviceCommStats,
+    emit_triton_fused_mm_put_source,
+    emit_triton_put_signal_source,
+    fuse_compute_and_device_comm,
+)
