@@ -198,6 +198,7 @@ runs:
         MPS_REFERENCE_REQUIREMENT: ${{ inputs.mps-reference-requirement }}
         MPS_REFERENCE_SKIP_CASES: ${{ inputs.mps-reference-skip-cases }}
         PYTORCH_MPS_HIGH_WATERMARK_RATIO: "0.0"
+        KMP_DUPLICATE_LIB_OK: "TRUE"
       run: |
         set -euo pipefail
         mkdir -p benchmark-results
@@ -236,6 +237,8 @@ runs:
     - name: Run Next-Gen MPS E2E suite (optional)
       if: ${{ inputs.mode == 'mps' && inputs.mps-run-nextgen-e2e == 'true' }}
       shell: bash
+      env:
+        KMP_DUPLICATE_LIB_OK: "TRUE"
       run: |
         set -euo pipefail
         python benchmark/bench_mps_nextgen_e2e.py --suite all --dtype bf16 \
@@ -250,6 +253,7 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.gh-token }}
         ENFORCE_FLOOR: ${{ inputs.enforce-floor }}
+        KMP_DUPLICATE_LIB_OK: "TRUE"
       run: |
         set -euo pipefail
         rm -rf bench-data-history

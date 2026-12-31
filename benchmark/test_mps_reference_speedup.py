@@ -1,6 +1,9 @@
 """Regression checks for the MPS speedup gate and the paired case inventory."""
 
 import contextlib
+import os
+
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 import io
 import json
 import tempfile

@@ -34,6 +34,9 @@ Usage: bench_mps_operator.py --suite short --reps 5 --json-out results.json
 """
 
 import argparse
+import os
+
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 import faulthandler
 import json
 import math
