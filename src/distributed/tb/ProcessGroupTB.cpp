@@ -2952,7 +2952,31 @@ void ProcessGroupTB::establishMesh() {
   addr.sin_family = AF_INET;
   addr.sin_port = 0;
   addr.sin_addr.s_addr = bind_loopback ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY);
-  if (::bind(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+  bool bound_ok = false;
+  if (!bind_loopback) {
+    if (const char* port_env = std::getenv("TP_TB_PORT"); port_env && port_env[0]) {
+      const long base_port = std::strtol(port_env, nullptr, 10);
+      if (base_port > 0 && base_port < 65536) {
+        for (int off = 0; off < 16; ++off) {
+          const long cand = base_port + off;
+          if (cand >= 65536) break;
+          addr.sin_port = htons(static_cast<uint16_t>(cand));
+          if (::bind(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0) {
+            bound_ok = true;
+            break;
+          }
+          if (errno != EADDRINUSE) {
+            break;
+          }
+        }
+      }
+      if (!bound_ok) {
+        addr.sin_port = 0;
+      }
+    }
+  }
+  if (!bound_ok &&
+      ::bind(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
     const int err = errno;
     ::close(listen_fd);
     TP_THROW(

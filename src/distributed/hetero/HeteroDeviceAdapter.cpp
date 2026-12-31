@@ -34,7 +34,7 @@ std::string normalizeFamily(const std::string& s) {
   return out;
 }
 
-#if defined(__linux__) || (!defined(_WIN32) && defined(USE_CUDA))
+#if !defined(_WIN32)
 void* dlopenFirst(const char* const* candidates, size_t count) {
   // Prefer already-loaded shared libraries via RTLD_NOLOAD (handles Python
   // extensions loaded with RTLD_LOCAL) before loading fresh handles.
@@ -97,44 +97,57 @@ struct CudaAdapterState {
   static CudaAdapterState& instance() {
     static CudaAdapterState st = []() {
       CudaAdapterState s;
-#if !defined(_WIN32) && defined(USE_CUDA)
-      auto bindAll = [&](void* h) -> bool {
-        s.set_device =
-            reinterpret_cast<SetDeviceFn>(::dlsym(h, "cudaSetDevice"));
-        s.stream_create = reinterpret_cast<StreamCreateWithFlagsFn>(
-            ::dlsym(h, "cudaStreamCreateWithFlags"));
+#if !defined(_WIN32)
+      auto bindPrefixed = [&](void* h, const char* pfx, const char* host_alloc_sym, const char* host_free_sym) -> bool {
+        auto sym = [&](const char* suffix) {
+          std::string name = std::string(pfx) + suffix;
+          return ::dlsym(h, name.c_str());
+        };
+        s.set_device = reinterpret_cast<SetDeviceFn>(sym("SetDevice"));
+        s.stream_create =
+            reinterpret_cast<StreamCreateWithFlagsFn>(sym("StreamCreateWithFlags"));
         s.stream_destroy =
-            reinterpret_cast<StreamDestroyFn>(::dlsym(h, "cudaStreamDestroy"));
+            reinterpret_cast<StreamDestroyFn>(sym("StreamDestroy"));
         s.stream_sync =
-            reinterpret_cast<StreamSyncFn>(::dlsym(h, "cudaStreamSynchronize"));
-        s.event_create = reinterpret_cast<EventCreateWithFlagsFn>(
-            ::dlsym(h, "cudaEventCreateWithFlags"));
+            reinterpret_cast<StreamSyncFn>(sym("StreamSynchronize"));
+        s.event_create =
+            reinterpret_cast<EventCreateWithFlagsFn>(sym("EventCreateWithFlags"));
         s.event_destroy =
-            reinterpret_cast<EventDestroyFn>(::dlsym(h, "cudaEventDestroy"));
-        s.event_record =
-            reinterpret_cast<EventRecordFn>(::dlsym(h, "cudaEventRecord"));
-        s.event_sync =
-            reinterpret_cast<EventSyncFn>(::dlsym(h, "cudaEventSynchronize"));
-        s.memcpy_async =
-            reinterpret_cast<MemcpyAsyncFn>(::dlsym(h, "cudaMemcpyAsync"));
+            reinterpret_cast<EventDestroyFn>(sym("EventDestroy"));
+        s.event_record = reinterpret_cast<EventRecordFn>(sym("EventRecord"));
+        s.event_sync = reinterpret_cast<EventSyncFn>(sym("EventSynchronize"));
+        s.memcpy_async = reinterpret_cast<MemcpyAsyncFn>(sym("MemcpyAsync"));
         s.host_alloc =
-            reinterpret_cast<HostAllocFn>(::dlsym(h, "cudaHostAlloc"));
-        s.free_host = reinterpret_cast<FreeHostFn>(::dlsym(h, "cudaFreeHost"));
+            reinterpret_cast<HostAllocFn>(::dlsym(h, host_alloc_sym));
+        s.free_host = reinterpret_cast<FreeHostFn>(::dlsym(h, host_free_sym));
         return s.set_device && s.stream_create && s.stream_destroy &&
             s.stream_sync && s.event_create && s.event_destroy &&
             s.event_record && s.event_sync && s.memcpy_async;
       };
-      if (bindAll(RTLD_DEFAULT)) {
+      if (bindPrefixed(RTLD_DEFAULT, "cuda", "cudaHostAlloc", "cudaFreeHost")) {
+        s.loaded = true;
+      } else if (bindPrefixed(RTLD_DEFAULT, "hc", "hcHostAlloc", "hcFreeHost")) {
         s.loaded = true;
       } else {
-        static constexpr const char* kLibs[] = {
+        static constexpr const char* kCudaLibs[] = {
             "libcudart.so.13",
             "libcudart.so.12",
             "libcudart.so.11.0",
             "libcudart.so",
+            "libruntime_cu.so",
         };
-        if (void* h = dlopenFirst(kLibs, 4)) {
-          s.loaded = bindAll(h);
+        if (void* h = dlopenFirst(kCudaLibs, 5)) {
+          s.loaded = bindPrefixed(h, "cuda", "cudaHostAlloc", "cudaFreeHost");
+        }
+        if (!s.loaded) {
+          static constexpr const char* kHpccLibs[] = {
+              "libhcruntime.so",
+              "libmcruntime.so",
+          };
+          if (void* h = dlopenFirst(kHpccLibs, 2)) {
+            s.loaded = bindPrefixed(h, "hc", "hcHostAlloc", "hcFreeHost") ||
+                bindPrefixed(h, "mc", "mcHostAlloc", "mcFreeHost");
+          }
         }
       }
       if (s.loaded) {
@@ -655,7 +668,7 @@ struct AdapterRegistry {
 
 std::string preferredNativeCclBackend(const std::string& device_family) {
   const std::string fam = normalizeFamily(device_family);
-  if (fam == "cuda" || fam == "rocm" || fam == "dcu") return "nccl";
+  if (fam == "cuda" || fam == "metax" || fam == "rocm" || fam == "dcu") return "nccl";
   if (fam == "mps" || fam == "cpu") return "tb";
   if (fam == "npu") return "hccl";
   if (fam == "musa") return "mccl";
@@ -710,6 +723,11 @@ void ensureBuiltinHeteroDeviceAdapters() {
       cuda.free_pinned = cudaFreePinnedCb;
       cuda.export_dmabuf_fd = cudaExportDmaBufCb;
       reg.insertUnlocked(cuda);
+      // Also register under "metax" when MetaX HPCC/MACA CUDA-compatible runtime is loaded.
+      HeteroDeviceAdapterV1 metax = cuda;
+      metax.device_family = "metax";
+      metax.native_ccl_backend = "nccl";
+      reg.insertUnlocked(metax);
     }
 
     // Apple Silicon MPS unified-memory adapter.

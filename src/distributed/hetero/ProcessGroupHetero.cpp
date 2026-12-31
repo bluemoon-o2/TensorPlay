@@ -32,6 +32,7 @@
 
 #if !defined(_WIN32)
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -2544,21 +2545,43 @@ void ProcessGroupHetero::discoverHierarchicalTopology() {
   }
 
   const std::string pfx = "hetero_topo/" + options_.group_name + "/dev/";
+  const std::string hpfx = "hetero_topo/" + options_.group_name + "/host/";
+  std::string local_host = "host";
+#if !defined(_WIN32)
+  {
+    char hbuf[256] = {};
+    if (::gethostname(hbuf, sizeof(hbuf) - 1) == 0 && hbuf[0]) {
+      local_host = hbuf;
+    }
+  }
+#endif
   store_->set(
       pfx + std::to_string(rank_),
       std::vector<uint8_t>(local_device_.begin(), local_device_.end()));
+  store_->set(
+      hpfx + std::to_string(rank_),
+      std::vector<uint8_t>(local_host.begin(), local_host.end()));
   std::unordered_map<std::string, std::vector<int>> by_dev;
+  std::unordered_map<int, std::string> rank_hosts;
   for (int r = 0; r < size_; ++r) {
     std::string dev;
+    std::string hname;
     if (r == rank_) {
       dev = local_device_;
+      hname = local_host;
     } else {
       const std::string key = pfx + std::to_string(r);
       (void)store_->wait({key}, options_.timeout);
       const auto raw = store_->get(key);
       dev = toLowerCopy(std::string(raw.begin(), raw.end()));
+
+      const std::string hkey = hpfx + std::to_string(r);
+      (void)store_->wait({hkey}, options_.timeout);
+      const auto hraw = store_->get(hkey);
+      hname = std::string(hraw.begin(), hraw.end());
     }
     topo_.rank_devices[r] = dev;
+    rank_hosts[r] = hname;
     by_dev[dev].push_back(r);
   }
 
@@ -2631,11 +2654,42 @@ void ProcessGroupHetero::discoverHierarchicalTopology() {
     };
 
     if (topo_.domain_ranks.size() > 1) {
-      intra_tb_ = makeSubTb(
+      bool same_host_domain = true;
+      const std::string& ref_host = rank_hosts[topo_.domain_ranks.front()];
+      for (int r : topo_.domain_ranks) {
+        if (rank_hosts[r] != ref_host) {
+          same_host_domain = false;
+          break;
+        }
+      }
+      auto intra_store = std::make_shared<PrefixStore>(
           "hetero_intra/" + options_.group_name + "/d" +
               std::to_string(topo_.domain_id),
+          store_);
+      TBOptions intra_opts;
+      intra_opts.timeout = options_.timeout;
+      intra_opts.group_name = "hetero_intra/" + options_.group_name + "/d" +
+          std::to_string(topo_.domain_id);
+      if (same_host_domain) {
+        // All domain peers live on the same host: keep intra-domain traffic
+        // strictly on local loopback (never bouncing through NAT/SSH tunnels).
+        intra_opts.interface_addr = "127.0.0.1";
+      } else if (!options_.interface_addr.empty()) {
+        intra_opts.interface_addr = options_.interface_addr;
+      } else if (const char* env = std::getenv("TP_TB_ADDR"); env && env[0]) {
+        intra_opts.interface_addr = env;
+      }
+      std::string tr = toLowerCopy(options_.transport);
+      if (const char* env = std::getenv("TP_TB_TRANSPORT"); env && env[0]) {
+        tr = toLowerCopy(env);
+      }
+      intra_opts.transport =
+          (tr == "rdma" || tr == "tcp" || tr == "auto") ? tr : "auto";
+      intra_tb_ = std::make_unique<ProcessGroupTB>(
+          std::move(intra_store),
           topo_.domain_local_rank,
-          static_cast<int>(topo_.domain_ranks.size()));
+          static_cast<int>(topo_.domain_ranks.size()),
+          std::move(intra_opts));
     }
     if (topo_.is_domain_leader) {
       c2c_tb_ = makeSubTb(

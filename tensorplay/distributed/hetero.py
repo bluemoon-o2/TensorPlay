@@ -344,7 +344,15 @@ def _detect_local_device_tag() -> str:
     if env_override:
         return env_override.lower()
     try:
-        return str(_dc._active_device_type()).lower()
+        dev_type = str(_dc._active_device_type()).lower()
+        if dev_type == "cuda" and hasattr(tp, "cuda") and tp.cuda.is_available():
+            try:
+                name = str(tp.cuda.get_device_name(0)).lower()
+                if any(tok in name for tok in ("mars", "metax", "c500", "c550", "mx")):
+                    return "metax"
+            except Exception:
+                pass
+        return dev_type
     except (AttributeError, RuntimeError):
         return "cpu"
 
@@ -752,8 +760,9 @@ class HeterogeneousProcessGroup:
     def _intra_device_matches(self, tensors: List[tp.Tensor]) -> bool:
         if self._intra_pg is None or not tensors:
             return False
-        dom_dev = str(self._topo.get("domain_device", ""))
-        return all(str(t.device.type).lower() == dom_dev for t in tensors)
+        dom_dev = str(self._topo.get("domain_device", "")).lower()
+        accepted = {"cuda"} if dom_dev in ("cuda", "metax", "rocm", "dcu") else {dom_dev}
+        return all(str(t.device.type).lower() in accepted for t in tensors)
 
     def check_health(self, timeout_ms: int = 5000) -> bool:
         fn = getattr(self._transport, "check_health", None)
