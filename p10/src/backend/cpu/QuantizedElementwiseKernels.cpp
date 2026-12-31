@@ -1025,7 +1025,11 @@ static inline void neon_load_raw_sz_4(const T* TP_RESTRICT src,
 // When ContigParams=true, params_col is [N/16, K/g, 16, 2] (sequential per col16),
 // eliminating 64KB+ strided TLB misses and hitting ~140 GB/s cold DRAM on Apple M6!
 template<class T, bool ContigParams>
+#if defined(__clang__)
 __attribute__((target("dotprod"), noinline))
+#else
+__attribute__((target("+dotprod"), noinline))
+#endif
 static void int4_neon_sdot_gemv_col16(
         const int8_t* TP_RESTRICT act_i8,
         const float* TP_RESTRICT act_scales,
